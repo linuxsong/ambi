@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"math"
 	"runtime"
@@ -531,18 +532,27 @@ func TestEditableTextKeyboardAndClipboard(t *testing.T) {
 	hc.win.sendKey(KeyEvent{Key: "a", Modifiers: mod})
 	hc.win.sendKey(KeyEvent{Key: "c", Modifiers: mod})
 	hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
-	if st.PeekText() != "" || hc.app.clipboard.read() != "ab" {
-		t.Fatalf("cut failed: text=%q clip=%q", st.PeekText(), hc.app.clipboard.read())
+	var cutClip string
+	hc.app.ReadClipboard(context.Background(), DataFormatText, func(pkg DataPackage, _ error) { cutClip = pkg.Text })
+	hc.Settle()
+	if st.PeekText() != "" || cutClip != "ab" {
+		t.Fatalf("cut failed: text=%q clip=%q", st.PeekText(), cutClip)
 	}
 	// OnPaste blocks "BLOCK".
-	hc.app.clipboard.write("BLOCK")
+	if err := hc.app.WriteClipboard(TextPackage("BLOCK")); err != nil {
+		t.Fatal(err)
+	}
 	hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+	hc.Settle()
 	if st.PeekText() != "" || len(pasted) != 1 {
 		t.Fatalf("OnPaste did not block paste: text=%q pasted=%v", st.PeekText(), pasted)
 	}
 	// Normal paste passes through.
-	hc.app.clipboard.write("hello")
+	if err := hc.app.WriteClipboard(TextPackage("hello")); err != nil {
+		t.Fatal(err)
+	}
 	hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+	hc.Settle()
 	if st.PeekText() != "hello" {
 		t.Fatalf("paste failed: text=%q", st.PeekText())
 	}
@@ -2284,25 +2294,33 @@ func TestEditableTextR5Regressions(t *testing.T) {
 		}
 
 		// P2-2: Rejected and invalid-UTF-8 Mod+X preserve clipboard and text; accepted Mod+X writes clipboard.
-		app.clipboard.write("ORIG")
+		readClipText := func() string {
+			var txt string
+			app.ReadClipboard(context.Background(), DataFormatText, func(pkg DataPackage, _ error) { txt = pkg.Text })
+			hc.Settle()
+			return txt
+		}
+		if err := app.WriteClipboard(TextPackage("ORIG")); err != nil {
+			t.Fatal(err)
+		}
 		st.SetSelection(TextSelection{Anchor: 0, Focus: 4})
 		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
 		hc.Settle()
-		if app.clipboard.read() != "ORIG" || st.PeekText() != "keep" {
-			t.Fatalf("rejected Mod+X polluted clipboard/text: clip=%q text=%q", app.clipboard.read(), st.PeekText())
+		if got := readClipText(); got != "ORIG" || st.PeekText() != "keep" {
+			t.Fatalf("rejected Mod+X polluted clipboard/text: clip=%q text=%q", got, st.PeekText())
 		}
 		filterMode = "bad_utf8"
 		errBefore := len(hc.Errors())
 		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
 		hc.Settle()
-		if len(hc.Errors()) <= errBefore || app.clipboard.read() != "ORIG" || st.PeekText() != "keep" {
-			t.Fatalf("errored Mod+X polluted clipboard/text: clip=%q text=%q errs=%v", app.clipboard.read(), st.PeekText(), hc.Errors()[errBefore:])
+		if got := readClipText(); len(hc.Errors()) <= errBefore || got != "ORIG" || st.PeekText() != "keep" {
+			t.Fatalf("errored Mod+X polluted clipboard/text: clip=%q text=%q errs=%v", got, st.PeekText(), hc.Errors()[errBefore:])
 		}
 		filterMode = "accept"
 		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
 		hc.Settle()
-		if app.clipboard.read() != "keep" || st.PeekText() != "" {
-			t.Fatalf("accepted Mod+X failed: clip=%q text=%q", app.clipboard.read(), st.PeekText())
+		if got := readClipText(); got != "keep" || st.PeekText() != "" {
+			t.Fatalf("accepted Mod+X failed: clip=%q text=%q", got, st.PeekText())
 		}
 	})
 }

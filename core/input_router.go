@@ -1358,17 +1358,13 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 		if f.nodeID == target && !f.focusVisible && f.pending.kind == focusIntentNone {
 			return
 		}
-		f.pending = pendingFocusIntent{kind: focusIntentNode, source: focusSourcePointer, nodeID: target, visible: false}
-		f.pendingSeq++
-		r.win.wakeIfNeedsNextFrame()
+		r.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourcePointer, nodeID: target, visible: false})
 		return
 	}
 	if f.nodeID == 0 && !f.focusVisible && f.pending.kind == focusIntentNone {
 		return
 	}
-	f.pending = pendingFocusIntent{kind: focusIntentBlur, source: focusSourcePointer}
-	f.pendingSeq++
-	r.win.wakeIfNeedsNextFrame()
+	r.win.setPendingFocus(pendingFocusIntent{kind: focusIntentBlur, source: focusSourcePointer})
 }
 
 func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {

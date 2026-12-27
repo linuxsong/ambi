@@ -81,6 +81,12 @@ type HeadlessHandle interface {
 	WindowInsets() WindowInsets
 	SetWindowInsets(in WindowInsets)
 	SetWindowState(state uint8)
+	SetClipboardData(data ClipboardDataDTO) error
+	ClipboardData() ClipboardDataDTO
+	ClearClipboardExternal()
+	SetClipboardWriteError(err error)
+	EnableAsyncClipboardMode(enabled bool)
+	SettleAsyncClipboardWrite(err error) bool
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

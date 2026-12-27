@@ -1,6 +1,9 @@
 package core_test
 
 import (
+	"context"
+	"errors"
+	"image"
 	"testing"
 	"time"
 
@@ -321,4 +324,95 @@ func TestPublicAPIContracts(t *testing.T) {
 		(*core.StyleBuilder).DefaultBackground,
 		(*core.Painter).TextColor,
 	)
+
+	// Lock M1.6c-1b FileHandle, DataPackage, error sentinels, clipboard, and
+	// Resource[T] WithDispose(nil) exported signatures.
+	if !errors.Is(core.ErrUnsupported, errors.ErrUnsupported) {
+		t.Fatal("core.ErrUnsupported must match errors.ErrUnsupported")
+	}
+	sentinels := []error{
+		core.ErrUnsupported,
+		core.ErrUnavailable,
+		core.ErrCanceled,
+		core.ErrDataTooLarge,
+		core.ErrPermissionDenied,
+	}
+	for i, sErr := range sentinels {
+		if sErr == nil {
+			t.Fatalf("sentinel[%d] must be non-nil", i)
+		}
+		for j := i + 1; j < len(sentinels); j++ {
+			if errors.Is(sErr, sentinels[j]) {
+				t.Fatalf("sentinel[%d] and sentinel[%d] must be distinct", i, j)
+			}
+		}
+	}
+	m16c1b := struct {
+		localFile      func(string) core.FileHandle
+		textPkg        func(string) core.DataPackage
+		htmlPkg        func(string, string) core.DataPackage
+		imagePkg       func(image.Image) core.DataPackage
+		filesPkg       func(...core.FileHandle) core.DataPackage
+		urlsPkg        func(...string) core.DataPackage
+		pkgFormats     func(core.DataPackage) core.DataFormat
+		pkgIsEmpty     func(core.DataPackage) bool
+		pkgClose       func(core.DataPackage) error
+		appWriteClip   func(*core.App, core.DataPackage) error
+		appClearClip   func(*core.App) error
+		appReadClip    func(*core.App, context.Context, core.DataFormat, func(core.DataPackage, error))
+		appClipFormats func(*core.App) core.DataFormat
+		appOwnsClip    func(*core.App) bool
+		appOnClipChg   func(*core.App, func(core.DataFormat)) func()
+		cxWriteClip    func(*core.Cx, core.DataPackage) error
+		cxClearClip    func(*core.Cx) error
+		cxReadClip     func(*core.Cx, context.Context, core.DataFormat, func(*core.Cx, core.DataPackage, error))
+		cxClipFormats  func(*core.Cx) core.DataFormat
+		cxOwnsClip     func(*core.Cx) bool
+		disposeFile    func(func(core.FileHandle)) core.ResourceOption[core.FileHandle]
+		disposeFiles   func(func([]core.FileHandle)) core.ResourceOption[[]core.FileHandle]
+		disposePkg     func(func(core.DataPackage)) core.ResourceOption[core.DataPackage]
+		formats        core.DataFormat
+	}{
+		localFile:      core.LocalFile,
+		textPkg:        core.TextPackage,
+		htmlPkg:        core.HTMLPackage,
+		imagePkg:       core.ImagePackage,
+		filesPkg:       core.FilesPackage,
+		urlsPkg:        core.URLsPackage,
+		pkgFormats:     core.DataPackage.Formats,
+		pkgIsEmpty:     core.DataPackage.IsEmpty,
+		pkgClose:       core.DataPackage.Close,
+		appWriteClip:   (*core.App).WriteClipboard,
+		appClearClip:   (*core.App).ClearClipboard,
+		appReadClip:    (*core.App).ReadClipboard,
+		appClipFormats: (*core.App).ClipboardFormats,
+		appOwnsClip:    (*core.App).OwnsClipboard,
+		appOnClipChg:   (*core.App).OnClipboardChange,
+		cxWriteClip:    (*core.Cx).WriteClipboard,
+		cxClearClip:    (*core.Cx).ClearClipboard,
+		cxReadClip:     (*core.Cx).ReadClipboard,
+		cxClipFormats:  (*core.Cx).ClipboardFormats,
+		cxOwnsClip:     (*core.Cx).OwnsClipboard,
+		disposeFile:    core.WithDispose[core.FileHandle],
+		disposeFiles:   core.WithDispose[[]core.FileHandle],
+		disposePkg:     core.WithDispose[core.DataPackage],
+		formats:        core.DataFormatText | core.DataFormatImage | core.DataFormatHTML | core.DataFormatURLs | core.DataFormatFiles | core.DataFormatCustom,
+	}
+	if m16c1b.localFile == nil || m16c1b.textPkg == nil || m16c1b.htmlPkg == nil ||
+		m16c1b.imagePkg == nil || m16c1b.filesPkg == nil || m16c1b.urlsPkg == nil ||
+		m16c1b.pkgFormats == nil || m16c1b.pkgIsEmpty == nil || m16c1b.pkgClose == nil ||
+		m16c1b.appWriteClip == nil || m16c1b.appClearClip == nil || m16c1b.appReadClip == nil ||
+		m16c1b.appClipFormats == nil || m16c1b.appOwnsClip == nil || m16c1b.appOnClipChg == nil ||
+		m16c1b.cxWriteClip == nil || m16c1b.cxClearClip == nil || m16c1b.cxReadClip == nil ||
+		m16c1b.cxClipFormats == nil || m16c1b.cxOwnsClip == nil ||
+		m16c1b.disposeFile == nil || m16c1b.disposeFiles == nil || m16c1b.disposePkg == nil ||
+		m16c1b.formats == 0 {
+		t.Fatal("M1.6c-1b exported signatures must be non-nil")
+	}
+	if m16c1b.pkgIsEmpty(m16c1b.textPkg("")) || m16c1b.pkgFormats(m16c1b.textPkg("")) != core.DataFormatText {
+		t.Fatal("TextPackage(\"\") must report DataFormatText and IsEmpty() == false")
+	}
+	_ = m16c1b.disposeFile(nil)
+	_ = m16c1b.disposeFiles(nil)
+	_ = m16c1b.disposePkg(nil)
 }

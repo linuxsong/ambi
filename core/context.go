@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const maxEffectFlushDepth = 32
@@ -322,7 +324,8 @@ type App struct {
 	drainableWinCount     int
 	extPosts              extPostState
 	agentHooks            []agentHookEntry
-	clipboard             appClipboard
+	plat                  platform.Platform
+	clipboard             appClipboardState
 	uiGID                 atomic.Uint64
 	exclusivePhase        atomic.Uint32
 }
@@ -470,6 +473,35 @@ func NewApp() *App {
 	a.theme = LightTheme()
 	a.layoutDir = LayoutDirectionLeftToRight
 	return a
+}
+
+// attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
+// cleanly detaching old AsyncClipboard/ClipboardWatcher callbacks and clearing
+// any synchronous last-write cache before wiring the new backend.
+func (a *App) attachPlatform(p platform.Platform) {
+	if a == nil {
+		return
+	}
+	a.checkUIThread("App.attachPlatform")
+	old := a.plat
+	a.clipboard.clearLast()
+	a.clipboard.watcherAttached = false
+	a.plat = p
+	if old != nil {
+		if w, ok := old.(platform.ClipboardWatcher); ok {
+			w.WatchClipboard(nil)
+		}
+		if ac, ok := old.(platform.AsyncClipboard); ok {
+			ac.SetClipboardWriteHandler(nil)
+		}
+	}
+	if a.plat != p || p == nil {
+		return
+	}
+	if ac, ok := p.(platform.AsyncClipboard); ok {
+		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+	}
+	a.ensureClipboardWatcherAttached()
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.

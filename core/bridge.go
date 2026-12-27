@@ -96,7 +96,7 @@ func (a *App) canAcceptWindow() bool {
 	return ok
 }
 
-func (a *App) postExternal(fn func()) bool {
+func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 	if a == nil || fn == nil {
 		return false
 	}
@@ -105,10 +105,17 @@ func (a *App) postExternal(fn func()) bool {
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{fn: fn})
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+		fn:     fn,
+		onDrop: onDrop,
+	})
 	a.postMu.Unlock()
 	a.signalExtWake()
 	return true
+}
+
+func (a *App) postExternal(fn func()) bool {
+	return a.postExternalWithDrop(fn, nil)
 }
 
 func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
@@ -666,7 +673,6 @@ func (a *App) finishCloseApp(firstPanic any) {
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
 	a.pendingOverflowWake = false
-	a.clipboard.clear()
 	a.postMu.Unlock()
 
 	a.clearPendingEffectsAndSelectors()
@@ -694,6 +700,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 			}
 		}
 	}
+	a.clipboard.closeAll(a)
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any

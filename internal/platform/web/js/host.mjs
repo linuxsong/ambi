@@ -4079,7 +4079,7 @@ export function createHostController(env = {}) {
         if (!isPasteItemValid(item)) continue;
         const img = await readBoundedPasteImage(item);
         if (!isPasteItemValid(item)) continue;
-        if (!img && item.text === "" && item.html === "" && item.urls.length === 0) {
+        if (!img && !item.hasText && item.text === "" && item.html === "" && item.urls.length === 0) {
           continue;
         }
         postWorkerStructured({
@@ -4088,6 +4088,7 @@ export function createHostController(env = {}) {
           sessionGen: item.sessionGen,
           policyGen: item.policyGen,
           async: true,
+          hasText: Boolean(item.hasText),
           text: item.text,
           html: item.html,
           urls: item.urls,
@@ -4116,13 +4117,16 @@ export function createHostController(env = {}) {
     }
     const cd = ev?.clipboardData;
     if (!cd) return;
+    let hasText = false;
     let text = "";
     let html = "";
     let urls = [];
     if (typeof cd.getData === "function") {
+      const hasPlainType = Array.from(cd.types ?? []).includes("text/plain");
       const rawText = cd.getData("text/plain");
       if (typeof rawText === "string" && textEncoder.encode(rawText).byteLength <= MAX_CLIP_DATA_BYTES) {
         text = rawText;
+        hasText = hasPlainType || rawText !== "";
       }
       const rawHTML = cd.getData("text/html");
       if (typeof rawHTML === "string" && textEncoder.encode(rawHTML).byteLength <= MAX_CLIP_DATA_BYTES) {
@@ -4134,7 +4138,7 @@ export function createHostController(env = {}) {
     const policyGen = appliedPolicyGen;
     const picked = pickPasteImageFile(cd);
     if (!picked) {
-      if (text === "" && html === "" && urls.length === 0) return;
+      if (!hasText && text === "" && html === "" && urls.length === 0) return;
       // Non-image paste bypasses pasteQueue and posts synchronously (0ms).
       postWorkerStructured({
         type: "paste",
@@ -4142,6 +4146,7 @@ export function createHostController(env = {}) {
         sessionGen,
         policyGen,
         async: false,
+        hasText,
         text,
         html,
         urls,
@@ -4157,6 +4162,7 @@ export function createHostController(env = {}) {
       targetEpoch: pasteTargetEpoch,
       sessionGen,
       policyGen,
+      hasText,
       text,
       html,
       urls,
@@ -4183,6 +4189,7 @@ export function createHostController(env = {}) {
       type: "clipboardReadResult",
       reqID,
       errCode: Number(errCode) & 0xff,
+      hasText: Boolean(extra.hasText),
       text: extra.text ?? "",
       html: extra.html ?? "",
       imageType: extra.imageType ?? "",
@@ -4338,6 +4345,7 @@ export function createHostController(env = {}) {
     if (finalized) return;
 
     const wantMask = op.wantMask;
+    let hasText = false;
     let text = "";
     let html = "";
     let imageType = "";
@@ -4350,7 +4358,7 @@ export function createHostController(env = {}) {
     for (let i = 0; i < (items?.length ?? 0); i += 1) {
       const item = items[i];
       const types = Array.isArray(item?.types) ? item.types : [];
-      if ((wantMask & CLIP_FMT_TEXT) !== 0 && text === "" && types.includes("text/plain")) {
+      if ((wantMask & CLIP_FMT_TEXT) !== 0 && !hasText && types.includes("text/plain")) {
         const blob = await item.getType("text/plain");
         const res = await readTextBlobBounded(blob);
         if (res.errCode !== CLIP_ERR_NONE) {
@@ -4358,6 +4366,7 @@ export function createHostController(env = {}) {
           return;
         }
         text = res.text;
+        hasText = true;
       }
       if ((wantMask & CLIP_FMT_HTML) !== 0 && html === "" && types.includes("text/html")) {
         const blob = await item.getType("text/html");
@@ -4416,7 +4425,7 @@ export function createHostController(env = {}) {
       }
     }
     if (imageBytes) transfer.push(imageBytes.buffer);
-    replyOnce(CLIP_ERR_NONE, { text, html, imageType, imageBytes, customEntries }, transfer);
+    replyOnce(CLIP_ERR_NONE, { hasText, text, html, imageType, imageBytes, customEntries }, transfer);
   }
 
   async function runOneClipOp(op) {

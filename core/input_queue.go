@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"slices"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const (
@@ -26,15 +28,24 @@ const (
 	inputKindText
 	inputKindSemantic
 	inputKindWheel
+	inputKindPaste
+	inputKindAsyncPaste
 )
 
+type pendingAsyncPaste struct {
+	pasteContext
+	text string
+}
+
 type pendingInput struct {
-	kind     pendingInputKind
-	pointer  PointerEvent
-	key      KeyEvent
-	text     string
-	semantic semanticInput
-	wheel    WheelEvent
+	kind       pendingInputKind
+	pointer    PointerEvent
+	key        KeyEvent
+	text       string
+	semantic   semanticInput
+	wheel      WheelEvent
+	paste      platform.PasteData
+	asyncPaste *pendingAsyncPaste
 }
 
 type discreteFlushState struct {
@@ -251,6 +262,33 @@ func (w *Window) sendText(text string) {
 	w.drainPendingInputsAtSafeExit()
 }
 
+// deliverPaste accepts a native paste payload (e.g. Web DOM paste event or
+// desktop edit menu paste), gating at top level via isVisibleActive() with zero
+// enqueue when inactive/hidden/blocked and sharing the EditableText paste kernel.
+func (w *Window) deliverPaste(pd platform.PasteData) {
+	if w == nil {
+		return
+	}
+	w.app.checkUIThread("Window.deliverPaste")
+	if w.closed {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.deliverPaste")
+	if !w.isVisibleActive() {
+		return
+	}
+	cloned := pd.Clone()
+	r := &w.input
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(pendingInput{kind: inputKindPaste, paste: cloned})
+		return
+	}
+	if deferred := w.dispatchPasteSync(cloned); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
 func (w *Window) sendKey(ev KeyEvent) {
 	if !w.isVisibleActive() {
 		return
@@ -395,6 +433,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			_, deferred = w.dispatchSemanticSync(ev.semantic)
 		case inputKindWheel:
 			deferred = w.dispatchWheelSync(ev.wheel)
+		case inputKindPaste:
+			deferred = w.dispatchPasteSync(ev.paste)
+		case inputKindAsyncPaste:
+			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
 		default:
 			continue
 		}

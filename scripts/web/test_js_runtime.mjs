@@ -2131,15 +2131,29 @@ async function testTextBridgeDualPaths(mod) {
   assert.equal(ecHost1.style.left, "15px");
   assert.equal(ecHost1.style.width, "100px");
 
-  // R2 P2-1: negative control coordinates clip strictly to the canvas visible rect.
+  // R2 P2-1 & R3 P2-2: negative control coordinates clip strictly to the canvas visible rect,
+  // and completely off-screen canvases clamp cleanly inside the viewport without out-of-bounds origins.
   canvas._rect = { left: 10, top: 20, width: 640, height: 480 };
   workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: -15, y: -10, w: 100, h: 30, caretX: 5, caretY: 5, caretH: 18 } });
   assert.equal(ecHost1.style.left, "10px");
   assert.equal(ecHost1.style.top, "20px");
   assert.equal(ecHost1.style.width, "85px");
   assert.equal(ecHost1.style.height, "20px");
+  canvas._rect = { left: 800, top: 600, width: 400, height: 300 };
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 5, y: 6, w: 100, h: 30, caretX: 12, caretY: 8, caretH: 18 } });
+  assert.equal(ecHost1.style.left, "639px");
+  assert.equal(ecHost1.style.top, "479px");
+  assert.equal(ecHost1.style.width, "1px");
+  assert.equal(ecHost1.style.height, "1px");
+  canvas._rect = { left: -500, top: -400, width: 200, height: 200 };
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 5, y: 6, w: 100, h: 30, caretX: 12, caretY: 8, caretH: 18 } });
+  assert.equal(ecHost1.style.left, "0px");
+  assert.equal(ecHost1.style.top, "0px");
+  assert.equal(ecHost1.style.width, "1px");
+  assert.equal(ecHost1.style.height, "1px");
 
   // Restore positive control rect for subsequent bounds/resize assertions.
+  canvas._rect = { left: 10, top: 20, width: 640, height: 480 };
   workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 5, y: 6, w: 100, h: 30, caretX: 12, caretY: 8, caretH: 18 } });
   // Resize refreshes bounds using single-direction lastSnap cache.
   canvas._rect = { left: 20, top: 30, width: 700, height: 480 };
@@ -3743,6 +3757,14 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
         return child;
       },
       removeChild(child) {
+        if (activeDocRef?.activeElement && activeDocRef.body) {
+          for (let cur = activeDocRef.activeElement; cur; cur = cur.parentNode) {
+            if (cur === child) {
+              activeDocRef.activeElement = activeDocRef.body;
+              break;
+            }
+          }
+        }
         const idx = el.childNodes.indexOf(child);
         if (idx >= 0) el.childNodes.splice(idx, 1);
         const eIdx = el.children.indexOf(child);
@@ -3752,6 +3774,8 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
       remove() {
         if (el.parentNode && typeof el.parentNode.removeChild === "function") {
           el.parentNode.removeChild(el);
+        } else if (activeDocRef?.activeElement === el && activeDocRef.body) {
+          activeDocRef.activeElement = activeDocRef.body;
         }
         el.removed = true;
       },
@@ -3845,7 +3869,8 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   workerRef.onmessage({
     data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, textBridgeNodeID: 10, textBridgeLinkSeq: 1, x: 1, y: 2, w: 80, h: 24, caretX: 1, caretY: 2, caretH: 18 },
   });
-  const editHost = wrapper.children.find((e) => e.className === "ambi-edit-host");
+  const getEditHost = () => wrapper.children.find((e) => e.className === "ambi-edit-host");
+  let editHost = getEditHost();
   assert.ok(editHost && editHost.tagName === "DIV");
   assert.equal(canvas.editContext, null);
   assert.equal(editHost.parentNode, ariaLayer.parentNode);
@@ -3865,7 +3890,7 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   assert.equal(editHost.getAttribute("aria-label"), "Name");
 
   // During composition, patch text is deferred; Esc cancel compositionend flushes deferred text immediately.
-  const ec = editHost.editContext;
+  let ec = editHost.editContext;
   ec.emit("compositionstart", {});
   workerRef.onmessage({
     data: {
@@ -3880,53 +3905,116 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   ec.emit("compositionend", { timeStamp: 5 });
   assert.equal(editHost.childNodes.filter((n) => n.nodeType === 3)[0]?.nodeValue, "Deferred");
 
-  // R1 P1-5 & R2 P1-1: OS blur while actively composing enters COMP_DISCARDED:
-  // refocusing mid-composition drops trailing textupdate/compositionend without commit,
-  // unfocused compositionstart enters COMP_DISCARDED, and normal input resumes after compositionend.
+  // R3: Silent win.blur while composing physically replaces the editHost without stealing focus,
+  // aborts the old EditContext (dropping late compositionend), flushes deferred text to the new host,
+  // and lets post-refocus input without keydown commit immediately (no lockup).
   ec.emit("compositionstart", {});
+  const oldWinBlurHost = editHost;
+  const oldWinBlurEC = ec;
+  const beforeWinBlur = posted.length;
   osFocused = false;
-  const beforeBlurCompTU = posted.length;
-  ec.text = "should-not-preedit";
-  ec.emit("textupdate", { timeStamp: 5.5 });
-  assert.equal(ec.text, "");
-  assert.equal(new Uint8Array(posted[beforeBlurCompTU])[0], 9);
-  assert.equal(new DataView(posted[beforeBlurCompTU]).getUint16(2, true), 0);
-  // Refocus before compositionend: trailing textupdate and compositionend must NOT commit.
+  winT.emit("blur", { timeStamp: 5.2 });
+  editHost = getEditHost();
+  ec = editHost.editContext;
+  assert.notEqual(editHost, oldWinBlurHost);
+  assert.equal(oldWinBlurHost.removed, true);
+  assert.equal(doc.activeElement, doc.body); // HTML Focus Fixup Rule; never steals focus back
+  assert.equal(editHost.childNodes.filter((n) => n.nodeType === 3)[0]?.nodeValue, "Deferred");
+  assert.equal(new Uint8Array(posted[beforeWinBlur])[0], 9);
+  assert.equal(new DataView(posted[beforeWinBlur]).getUint16(2, true), 0);
+  // Late compositionend on aborted EditContext must drop silently.
+  const beforeLateOldEC = posted.length;
+  oldWinBlurEC.text = "late-after-win-blur";
+  oldWinBlurEC.emit("compositionend", { timeStamp: 5.3 });
+  assert.equal(posted.length, beforeLateOldEC);
+  // Refocus without keydown: orphan !composing compositionend never commits; plain/dictation input commits cleanly.
   osFocused = true;
-  const beforeRefocusEC = posted.length;
-  ec.text = "stale-mid";
-  ec.emit("textupdate", { timeStamp: 5.6 });
+  doc.activeElement = editHost;
+  const beforeOrphanEC = posted.length;
+  ec.text = "orphan-end";
+  ec.emit("compositionend", { timeStamp: 5.4 });
   assert.equal(ec.text, "");
-  assert.equal(posted.length, beforeRefocusEC);
-  ec.text = "stale-end";
-  ec.emit("compositionend", { timeStamp: 5.7 });
-  assert.equal(ec.text, "");
-  assert.equal(new Uint8Array(posted[beforeRefocusEC])[0], 9);
-  assert.equal(new DataView(posted[beforeRefocusEC]).getUint16(2, true), 0);
-  // Unfocused compositionstart also enters COMP_DISCARDED and drops post-refocus commit.
-  osFocused = false;
-  const beforeBlurStart = posted.length;
+  assert.equal(new Uint8Array(posted[beforeOrphanEC])[0], 9);
+  assert.equal(new DataView(posted[beforeOrphanEC]).getUint16(2, true), 0);
+  const beforeDictationEC = posted.length;
+  ec.text = "你好";
+  ec.emit("textupdate", { timeStamp: 5.5 });
+  assert.equal(new Uint8Array(posted[beforeDictationEC])[0], 10);
+
+  // Same-document focusout to canvas while composing triggers replace without truncating doc.focusout or stealing focus.
+  let sawDocFocusout = 0;
+  docT.addEventListener("focusout", () => { sawDocFocusout += 1; });
   ec.emit("compositionstart", {});
+  const oldFocusoutHost = editHost;
+  const oldFocusoutEC = ec;
+  const beforeFocusout = posted.length;
+  doc.activeElement = canvas;
+  docT.emit("focusout", { target: oldFocusoutHost, relatedTarget: canvas, timeStamp: 5.6 });
+  editHost = getEditHost();
+  ec = editHost.editContext;
+  assert.equal(sawDocFocusout, 1);
+  assert.notEqual(editHost, oldFocusoutHost);
+  assert.equal(oldFocusoutHost.removed, true);
+  assert.equal(doc.activeElement, canvas);
+  assert.equal(new Uint8Array(posted[beforeFocusout])[0], 9);
+  assert.equal(new DataView(posted[beforeFocusout]).getUint16(2, true), 0);
+  const beforeOldFocusoutEnd = posted.length;
+  oldFocusoutEC.text = "late-focusout";
+  oldFocusoutEC.emit("compositionend", { timeStamp: 5.7 });
+  assert.equal(posted.length, beforeOldFocusoutEnd);
+
+  // visibilitychange hidden while composing also discards by replacing host.
+  doc.activeElement = editHost;
+  ec.emit("compositionstart", {});
+  const oldHiddenHost = editHost;
+  const beforeHidden = posted.length;
+  doc.visibilityState = "hidden";
+  docT.emit("visibilitychange", { timeStamp: 5.8 });
+  editHost = getEditHost();
+  ec = editHost.editContext;
+  assert.notEqual(editHost, oldHiddenHost);
+  assert.equal(new Uint8Array(posted[beforeHidden])[0], 9);
+  assert.equal(new DataView(posted[beforeHidden]).getUint16(2, true), 0);
+  doc.visibilityState = "visible";
+  docT.emit("visibilitychange", { timeStamp: 5.85 });
+
+  // Unfocused compositionstart and unfocused textupdate with composition range replace the host;
+  // unfocused plain textupdate clears slot in place without replacing the host.
+  osFocused = false;
+  const beforeBlurPlainTU = posted.length;
+  const hostBeforePlainTU = editHost;
+  ec.text = "plain-blur";
+  ec.emit("textupdate", { timeStamp: 5.9 });
+  assert.equal(getEditHost(), hostBeforePlainTU);
+  assert.equal(ec.text, "");
+  assert.equal(posted.length, beforeBlurPlainTU);
+
+  const hostBeforeCompRange = editHost;
+  const beforeBlurCompRange = posted.length;
+  ec.text = "range-blur";
+  ec.emit("textupdate", { compositionStart: 0, compositionEnd: 5, timeStamp: 6.0 });
+  editHost = getEditHost();
+  ec = editHost.editContext;
+  assert.notEqual(editHost, hostBeforeCompRange);
+  assert.equal(new Uint8Array(posted[beforeBlurCompRange])[0], 9);
+  assert.equal(new DataView(posted[beforeBlurCompRange]).getUint16(2, true), 0);
+
+  const hostBeforeBlurStart = editHost;
+  const beforeBlurStart = posted.length;
+  ec.emit("compositionstart", { timeStamp: 6.1 });
+  editHost = getEditHost();
+  ec = editHost.editContext;
+  assert.notEqual(editHost, hostBeforeBlurStart);
   assert.equal(new Uint8Array(posted[beforeBlurStart])[0], 9);
   assert.equal(new DataView(posted[beforeBlurStart]).getUint16(2, true), 0);
   osFocused = true;
-  const beforeAfterBlurStart = posted.length;
-  ec.text = "leaked-after-start";
-  ec.emit("compositionend", { timeStamp: 6.2 });
-  assert.equal(ec.text, "");
-  assert.equal(new Uint8Array(posted[beforeAfterBlurStart])[0], 9);
-  // Normal plain commit resumes cleanly after discarded compositionend returns to COMP_IDLE.
+  doc.activeElement = editHost;
+
+  // Normal plain commit resumes cleanly on the fresh host.
   const beforeResumeEC = posted.length;
   ec.text = "Z";
   ec.emit("textupdate", { timeStamp: 6.5 });
   assert.equal(new Uint8Array(posted[beforeResumeEC])[0], 10);
-  // Blurred compositionend clears cleanly back to COMP_IDLE.
-  ec.emit("compositionstart", {});
-  osFocused = false;
-  ec.text = "leaked2";
-  ec.emit("compositionend", { timeStamp: 7 });
-  assert.equal(ec.text, "");
-  osFocused = true;
 
   // Transition #10 from leaf to parent combobox with child listbox #11 (unhighlighted: activeDescID=0).
   // Clears stale aria-hidden on placeholder #10 and bridges aria-owns/aria-controls on editHost.
@@ -3941,6 +4029,7 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
       removes: [],
     },
   });
+  editHost = getEditHost();
   assert.equal(placeholder10.hasAttribute("aria-hidden"), false);
   assert.equal(placeholder10.hasAttribute("role"), false);
   assert.equal(editHost.getAttribute("role"), "combobox");
@@ -4064,69 +4153,95 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
     },
   });
   cWorker.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 1, textBridgeNodeID: 20, textBridgeLinkSeq: 1, x: 1, y: 2, w: 80, h: 40, caretX: 1, caretY: 2, caretH: 20 } });
-  const cTA = cBody.children.find((e) => e.className === "ambi-edit-host");
+  const getCHost = () => cBody.children.find((e) => e.className === "ambi-edit-host");
+  let cTA = getCHost();
   assert.equal(cTA.tagName, "TEXTAREA");
   assert.equal(cTA.hasAttribute("role"), false); // W3C ARIA in HTML 1.2
   assert.equal(cTA.value, "");
   assert.equal(cTA.childNodes.length, 0);
-  // R1 P1-5 & R2 P1-1: OS blur while composing on C-2 enters COMP_DISCARDED:
-  // intercepts compositionupdate/input(isComposing), drops post-refocus input/compositionupdate/compositionend,
-  // handles unfocused compositionstart, and resumes normal input after matching compositionend.
+
+  // R3: Blur/focusout during native composition physically replaces <textarea>,
+  // drops late compositionend on old host, rejects orphan !composing compositionend,
+  // and lets post-refocus plain input without keydown commit immediately.
   cTA.emit("compositionstart", {});
+  const oldCUpdHost = cTA;
   cOSFocused = false;
   const beforeCBlurCompUpd = cPosted.length;
   cTA.value = "drop-upd";
   cTA.emit("compositionupdate", { data: "drop-upd", timeStamp: 9 });
-  assert.equal(cTA.value, "");
+  cTA = getCHost();
+  assert.notEqual(cTA, oldCUpdHost);
+  assert.equal(oldCUpdHost.removed, true);
   assert.equal(new Uint8Array(cPosted[beforeCBlurCompUpd])[0], 9);
   assert.equal(new DataView(cPosted[beforeCBlurCompUpd]).getUint16(2, true), 0);
-  // Refocus mid-composition: remaining compositionupdate/input/compositionend must NOT commit.
-  cOSFocused = true;
-  const beforeCRefocus = cPosted.length;
-  cTA.value = "stale-c-upd";
-  cTA.emit("compositionupdate", { data: "stale-c-upd", timeStamp: 9.1 });
-  assert.equal(cTA.value, "");
-  assert.equal(cPosted.length, beforeCRefocus);
-  cTA.value = "stale-c-in";
-  cTA.emit("input", { isComposing: false, timeStamp: 9.2 });
-  assert.equal(cTA.value, "");
-  assert.equal(cPosted.length, beforeCRefocus);
-  cTA.value = "stale-c-end";
-  cTA.emit("compositionend", { timeStamp: 9.3 });
-  assert.equal(cTA.value, "");
-  assert.equal(new Uint8Array(cPosted[beforeCRefocus])[0], 9);
-  assert.equal(new DataView(cPosted[beforeCRefocus]).getUint16(2, true), 0);
-  // Unfocused compositionstart enters COMP_DISCARDED and drops post-refocus commit.
-  cOSFocused = false;
+  const beforeCLateOld = cPosted.length;
+  oldCUpdHost.value = "late-old-c";
+  oldCUpdHost.emit("compositionend", { timeStamp: 9.1 });
+  assert.equal(cPosted.length, beforeCLateOld);
+
+  // Unfocused compositionstart replaces the host.
+  const hostBeforeCStart = cTA;
   const beforeCBlurStart = cPosted.length;
-  cTA.emit("compositionstart", {});
+  cTA.emit("compositionstart", { timeStamp: 9.2 });
+  cTA = getCHost();
+  assert.notEqual(cTA, hostBeforeCStart);
   assert.equal(new Uint8Array(cPosted[beforeCBlurStart])[0], 9);
+  assert.equal(new DataView(cPosted[beforeCBlurStart]).getUint16(2, true), 0);
+
+  // Unfocused plain input clears slot without replacing host; orphan !composing compositionend never commits.
+  const hostBeforeCPlain = cTA;
+  const beforeCPlain = cPosted.length;
+  cTA.value = "drop";
+  cTA.emit("input", { isComposing: false, timeStamp: 9.3 });
+  assert.equal(getCHost(), hostBeforeCPlain);
+  assert.equal(cTA.value, "");
+  assert.equal(cPosted.length, beforeCPlain);
+
   cOSFocused = true;
-  const beforeCAfterStart = cPosted.length;
-  cTA.value = "leaked-c-start";
+  cDoc.activeElement = cTA;
+  const beforeCOrphan = cPosted.length;
+  cTA.value = "orphan-c";
   cTA.emit("compositionend", { timeStamp: 9.4 });
   assert.equal(cTA.value, "");
-  assert.equal(new Uint8Array(cPosted[beforeCAfterStart])[0], 9);
-  // Normal commit resumes after COMP_IDLE restored.
+  assert.equal(new Uint8Array(cPosted[beforeCOrphan])[0], 9);
+  assert.equal(new DataView(cPosted[beforeCOrphan]).getUint16(2, true), 0);
+
+  // Normal plain commit resumes without keydown.
   const beforeCResume = cPosted.length;
   cTA.value = "Q";
   cTA.emit("input", { isComposing: false, timeStamp: 9.45 });
   assert.equal(new Uint8Array(cPosted[beforeCResume])[0], 10);
-  // Blurred composing input(isComposing:true) and plain blurred input/compositionend.
-  cTA.emit("compositionstart", {});
+
+  // Unfocused input(isComposing:true) replaces host.
+  const hostBeforeCCompIn = cTA;
   cOSFocused = false;
   const beforeCBlurCompIn = cPosted.length;
   cTA.value = "drop-in";
   cTA.emit("input", { isComposing: true, timeStamp: 9.5 });
-  assert.equal(cTA.value, "");
+  cTA = getCHost();
+  assert.notEqual(cTA, hostBeforeCCompIn);
   assert.equal(new Uint8Array(cPosted[beforeCBlurCompIn])[0], 9);
   assert.equal(new DataView(cPosted[beforeCBlurCompIn]).getUint16(2, true), 0);
-  cTA.value = "drop";
-  cTA.emit("input", { isComposing: false, timeStamp: 10 });
-  assert.equal(cTA.value, "");
-  cTA.value = "drop2";
-  cTA.emit("compositionend", { timeStamp: 11 });
-  assert.equal(cTA.value, "");
+
+  // Silent win.blur and same-doc focusout while composing on C-2 also replace without stealing focus.
+  cOSFocused = true;
+  cDoc.activeElement = cTA;
+  cTA.emit("compositionstart", {});
+  const hostBeforeCFocusout = cTA;
+  cDoc.activeElement = cCanvas;
+  cDocT.emit("focusout", { target: hostBeforeCFocusout, relatedTarget: cCanvas, timeStamp: 10 });
+  cTA = getCHost();
+  assert.notEqual(cTA, hostBeforeCFocusout);
+  assert.equal(cDoc.activeElement, cCanvas);
+
+  cDoc.activeElement = cTA;
+  cTA.emit("compositionstart", {});
+  const hostBeforeCWinBlur = cTA;
+  cOSFocused = false;
+  cWinT.emit("blur", { timeStamp: 10.5 });
+  cTA = getCHost();
+  assert.notEqual(cTA, hostBeforeCWinBlur);
+  assert.equal(cDoc.activeElement, cBody);
   assert.equal(ariaHiddenViolations, 0);
   cCtrl.finalize(0, "");
 }
@@ -4217,21 +4332,21 @@ async function main() {
     ["host:focus_arbiter_focusout_related", hostCov, hostSource, "syncFocusState(ev.relatedTarget);", "function bindInputs() {"],
     ["host:isPlainPrintableKey_emoji_guard", hostCov, hostSource, "if (cp === undefined || k.length !== (cp > 0xffff ? 2 : 1)) return false;", "export function isPlainPrintableKey(ev, isMac) {", "return false;"],
     ["host:truncateUTF8Bytes_loop", hostCov, hostSource, "if (used + bytes > maxBytes) break;", "export function truncateUTF8Bytes(raw, maxBytes) {", "break;"],
-    ["host:editcontext_textupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
-    ["host:editcontext_textupdate_empty_return", hostCov, hostSource, "if (raw.length === 0) return;", "function activateEditContext(snap) {", "return;"],
-    ["host:editcontext_textupdate_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateEditContext(snap) {"],
-    ["host:editcontext_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
+    ["host:editcontext_textupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateEditContext(snap, allowAutoFocus = true) {"],
+    ["host:editcontext_textupdate_empty_return", hostCov, hostSource, "if (raw.length === 0) return;", "function activateEditContext(snap, allowAutoFocus = true) {", "return;"],
+    ["host:editcontext_textupdate_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateEditContext(snap, allowAutoFocus = true) {"],
+    ["host:editcontext_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateEditContext(snap, allowAutoFocus = true) {"],
     ["host:destroyEditContext_clear", hostCov, hostSource, "clearEditContextValue(ec);", "function teardownDetachedHost(host, hostTag, ec) {"],
     ["host:destroyEditContext_unbind", hostCov, hostSource, "host.editContext = null;", "function teardownDetachedHost(host, hostTag, ec) {"],
     ["host:handleKeyDown_bridgeTarget_check", hostCov, hostSource, "const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;", "function handleKeyDown(ev) {"],
     ["host:focusin_redirect_textarea", hostCov, hostSource, "if (preferred && preferred !== canvas && focusArbiter.focusTarget(preferred)) {", "function bindInputs() {"],
     ["host:handleKeyDown_clear_suppressed", hostCov, hostSource, "textBridge?.consumeSuppressedCode(code);", "function handleKeyDown(ev) {"],
     ["host:handleKeyDown_clear_pending", hostCov, hostSource, '} else if (!ISOLATED_MODIFIER_KEYS.has(typeof ev?.key === "string" ? ev.key : "")) {\n      clearPendingKey();\n    }', "function handleKeyDown(ev) {", "clearPendingKey();"],
-    ["host:textarea_beforeinput_block", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function activateTextarea(snap) {"],
-    ["host:textarea_compupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
-    ["host:textarea_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
-    ["host:textarea_input_composing_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
-    ["host:textarea_input_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateTextarea(snap) {"],
+    ["host:textarea_beforeinput_block", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function activateTextarea(snap, allowAutoFocus = true) {"],
+    ["host:textarea_compupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));", "function activateTextarea(snap, allowAutoFocus = true) {"],
+    ["host:textarea_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateTextarea(snap, allowAutoFocus = true) {"],
+    ["host:textarea_input_composing_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateTextarea(snap, allowAutoFocus = true) {"],
+    ["host:textarea_input_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateTextarea(snap, allowAutoFocus = true) {"],
     ["host:textarea_mousedown_no_steal", hostCov, hostSource, "if (typeof ev?.preventDefault === \"function\") ev.preventDefault();", "function handleCanvasMouseDown(ev) {"],
     ["host:composing_suppressed_keyup", hostCov, hostSource, "if (textBridge?.consumeSuppressedCode(code)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
     ["worker:readSafeU64_reject_unsafe", workerCov, workerSource, "if (hi > MAX_SAFE_JS_INT_HI) return -1;", "function readSafeU64(dv, offset) {", "return -1;"],
@@ -4349,26 +4464,29 @@ async function main() {
     ["worker:ax_clear_post", workerCov, workerSource, 'type: "axClear",', "axClear(patchSeq, textBridgeLinkSeq = 0) {"],
     ["worker:ax_announce_post", workerCov, workerSource, 'type: "axAnnounce",', "axAnnounce(message, assertive) {"],
 
-    // New 4A-2 checks (31 anchors, D3612 precise coverage including R1 & R2 fixes).
+    // New 4A-2 checks (33 anchors, D3612 precise coverage including R1 & R3 physical host-replacement fixes).
     ["host:4a2_shared_parent_container", hostCov, hostSource, "const c = getCanvas();\n  return (c && c.parentNode)", "function resolveSharedParentContainer(getCanvas, getContainer, doc) {", "return (c && c.parentNode)"],
     ["host:4a2_focus_target_strip_hidden", hostCov, hostSource, 'removeAttrCompat(target, "aria-hidden");', "function focusTarget(target) {"],
-    ["host:4a2_before_focus_hook", hostCov, hostSource, "onBeforeFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {"],
-    ["host:4a2_after_focus_hook", hostCov, hostSource, "onAfterFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {"],
+    ["host:4a2_before_focus_hook", hostCov, hostSource, "onBeforeFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl, allowAutoFocus = true) {"],
+    ["host:4a2_after_focus_hook", hostCov, hostSource, "onAfterFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl, allowAutoFocus = true) {"],
     ["host:4a2_before_deactivate_hook", hostCov, hostSource, "onBeforeDeactivateEditHost?.(old, oldTag);", "function destroyEditHost(restoreFocus) {"],
     ["host:4a2_ec_host_bounds_sync", hostCov, hostSource, "if (activeHost) {\n        positionEditHost(activeHost, snap, true);\n      }", "function updateBounds(snap) {"],
-    ["host:4a2_ec_control_clip_canvas", hostCov, hostSource, "if (useControl && rect.width > 0 && rect.height > 0) {\n      minX = Math.max(0, rect.left);", "function positionEditHost(el, snap, useControl = false) {", "minX = Math.max(0, rect.left);"],
-    ["host:4a2_ec_compstart_blur_discard", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_DISCARDED);\n        return;\n      }", "function activateEditContext(snap) {", "COMP_DISCARDED"],
-    ["host:4a2_ec_textupdate_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);\n        return;\n      }", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);"],
-    ["host:4a2_ec_textupdate_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, ec);\n        return;\n      }", "function activateEditContext(snap) {", "clearHostSlot(nextHost, ec);"],
-    ["host:4a2_ec_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);\n        return;\n      }", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);"],
-    ["host:4a2_ec_compend_discarded_finish", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        finishDiscardedComposition(nextHost, ec, activeGen, ev);\n        return;\n      }", "function activateEditContext(snap) {", "finishDiscardedComposition(nextHost, ec, activeGen, ev);"],
-    ["host:4a2_c2_compstart_blur_discard", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);\n        return;\n      }\n      compositionPhase = COMP_ACTIVE;", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);"],
-    ["host:4a2_c2_compupdate_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);\n        return;\n      }\n      if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);"],
-    ["host:4a2_c2_compupdate_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap) {", "clearHostSlot(nextHost, null);"],
-    ["host:4a2_c2_input_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);\n        return;\n      }", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);"],
-    ["host:4a2_c2_input_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = String(nextHost.value ?? \"\");", "function activateTextarea(snap) {", "clearHostSlot(nextHost, null);"],
-    ["host:4a2_c2_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);\n        return;\n      }", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);"],
-    ["host:4a2_c2_compend_discarded_finish", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        finishDiscardedComposition(nextHost, null, activeGen, ev);\n        return;\n      }", "function activateTextarea(snap) {", "finishDiscardedComposition(nextHost, null, activeGen, ev);"],
+    ["host:4a2_ec_control_clip_canvas", hostCov, hostSource, "if (useControl && rect.width > 0 && rect.height > 0) {\n      minX = clamp(rect.left, 0, Math.max(0, vw - 1));", "function positionEditHost(el, snap, useControl = false) {", "minX = clamp(rect.left, 0, Math.max(0, vw - 1));"],
+    ["host:4a2_clear_unfocused_plain", hostCov, hostSource, "clearHostSlot(host, ec);\n    clearPendingKey();", "function clearUnfocusedPlainInput(host, ec) {"],
+    ["host:4a2_clear_rejected_compend", hostCov, hostSource, "composing = false;\n    clearPendingKey();\n    onPasteInvalidate?.();\n    onCompositionEnd?.();\n    sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function clearRejectedCompositionEnd(host, ec, activeGen, ev) {"],
+    ["host:4a2_discard_replace_host", hostCov, hostSource, "abortSession();\n    clearPendingKey();\n    onPasteInvalidate?.();", "function discardCompositionByReplacingHost(ev) {"],
+    ["host:4a2_discard_on_blur_win", hostCov, hostSource, "clearSuppressedTransientKeys();\n      textBridge?.discardCompositionOnBlur(ev);\n      syncFocusState();", "function bindWindowInputs(signal) {", "textBridge?.discardCompositionOnBlur(ev);"],
+    ["host:4a2_discard_on_blur_focusout", hostCov, hostSource, "if (textBridge?.isOwnNode(ev?.target)) {\n            textBridge.discardCompositionOnBlur(ev);\n          }", "function bindInputs() {", "textBridge.discardCompositionOnBlur(ev);"],
+    ["host:4a2_discard_on_blur_hidden", hostCov, hostSource, "textBridge?.discardCompositionOnBlur(ev);\n            textBridge?.clearComposingSuppression();", "function bindInputs() {", "textBridge?.discardCompositionOnBlur(ev);"],
+    ["host:4a2_ec_compstart_blur_replace", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        discardCompositionByReplacingHost(ev);\n        return;\n      }\n      composing = true;", "function activateEditContext(snap, allowAutoFocus = true) {", "discardCompositionByReplacingHost(ev);"],
+    ["host:4a2_ec_textupdate_blur_replace", hostCov, hostSource, "if (composing || hasCompRange) {\n          discardCompositionByReplacingHost(ev);\n          return;\n        }", "function activateEditContext(snap, allowAutoFocus = true) {", "discardCompositionByReplacingHost(ev);"],
+    ["host:4a2_ec_textupdate_blur_plain", hostCov, hostSource, "clearUnfocusedPlainInput(nextHost, ec);\n        return;", "function activateEditContext(snap, allowAutoFocus = true) {", "clearUnfocusedPlainInput(nextHost, ec);"],
+    ["host:4a2_ec_compend_reject_orphan", hostCov, hostSource, "if (!isHostFocused(nextHost) || !composing) {\n        clearRejectedCompositionEnd(nextHost, ec, activeGen, ev);\n        return;\n      }", "function activateEditContext(snap, allowAutoFocus = true) {", "clearRejectedCompositionEnd(nextHost, ec, activeGen, ev);"],
+    ["host:4a2_c2_compstart_blur_replace", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        discardCompositionByReplacingHost(ev);\n        return;\n      }\n      composing = true;", "function activateTextarea(snap, allowAutoFocus = true) {", "discardCompositionByReplacingHost(ev);"],
+    ["host:4a2_c2_compupdate_blur_replace", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        discardCompositionByReplacingHost(ev);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap, allowAutoFocus = true) {", "discardCompositionByReplacingHost(ev);"],
+    ["host:4a2_c2_input_blur_replace", hostCov, hostSource, "if (composing || ev?.isComposing) {\n          discardCompositionByReplacingHost(ev);\n          return;\n        }", "function activateTextarea(snap, allowAutoFocus = true) {", "discardCompositionByReplacingHost(ev);"],
+    ["host:4a2_c2_input_blur_plain", hostCov, hostSource, "clearUnfocusedPlainInput(nextHost, null);\n        return;", "function activateTextarea(snap, allowAutoFocus = true) {", "clearUnfocusedPlainInput(nextHost, null);"],
+    ["host:4a2_c2_compend_reject_orphan", hostCov, hostSource, "if (!isHostFocused(nextHost) || !composing) {\n        clearRejectedCompositionEnd(nextHost, null, activeGen, ev);\n        return;\n      }", "function activateTextarea(snap, allowAutoFocus = true) {", "clearRejectedCompositionEnd(nextHost, null, activeGen, ev);"],
     ["host:4a2_apply_text_link_reject_invalid", hostCov, hostSource, "if (!isPositiveSafeInt(linkSeq)) return false;", "function applyTextLink(nodeID, linkSeq) {"],
     ["host:4a2_apply_text_link_reject_stale", hostCov, hostSource, "if (linkSeq < appliedTextLinkSeq) return false;", "function applyTextLink(nodeID, linkSeq) {", "return false;"],
     ["host:4a2_suppress_degrade_focused_leaf", hostCov, hostSource, 'if (!setAriaHiddenSafe(el, true, doc)) {\n        removeAttrCompat(el, "role");', "function suppressPlaceholder(rec) {", 'removeAttrCompat(el, "role");'],
@@ -4380,7 +4498,7 @@ async function main() {
     ["host:4a2_removes_reconcile_mirror", hostCov, hostSource, "if (removedLinked) {\n        reconcileEditHostMirror();\n      }", "function applyPatch(msg) {"],
     ["host:4a2_ax_clear_teardown_mirror", hostCov, hostSource, "clearActiveHostMirror();", "function clear(patchSeq, textBridgeLinkSeq = 0) {"],
     ["host:4a2_textarea_omit_non_textbox_role", hostCov, hostSource, 'if (hostTag === "textarea" && rec.role !== "textbox") {\n      removeAttrCompat(host, "role");', "function mirrorNodeToHost(host, hostTag, rec) {"],
-    ["host:4a2_ec_compend_flush_deferred", hostCov, hostSource, "onCompositionEnd?.();", "function activateEditContext(snap) {"],
+    ["host:4a2_ec_compend_flush_deferred", hostCov, hostSource, "onCompositionEnd?.();", "function activateEditContext(snap, allowAutoFocus = true) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

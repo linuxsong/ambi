@@ -908,7 +908,7 @@ func applyStateAttrs(spec *axRenderSpec, n *platform.AXNode, role string, nc axN
 	setAttrIfNonEmpty(spec.attrs, "aria-sort", n.SortDirection)
 	if live := axplan.EffectiveLive(n); live != "" {
 		spec.attrs["aria-live"] = live
-	} else if n.Live == "off" && (role == "status" || role == "alert") {
+	} else if n.Live == "off" {
 		spec.attrs["aria-live"] = "off"
 	}
 	if n.LiveAtomic {
@@ -2084,7 +2084,7 @@ func isAXTextComposing(targetID string, handler platform.Handler, knownFocusedFi
 	if !focused {
 		return false
 	}
-	if workerComposing {
+	if workerComposing && knownFocusedFieldID == targetID {
 		return true
 	}
 	if handler == nil {

@@ -554,13 +554,20 @@ func TestAXStage4A2GridEnterScrollerLiveRangeAndSaturation(t *testing.T) {
 	alOff := &platform.AXNode{ID: "al-off", Role: "alert", Live: "off"}
 	stDef := &platform.AXNode{ID: "st-def", Role: "status"}
 	alDef := &platform.AXNode{ID: "al-def", Role: "alert"}
+	liveRegion := &platform.AXNode{
+		ID:       "reg-assert",
+		Role:     "region",
+		Label:    "Live",
+		Live:     "assertive",
+		Children: []*platform.AXNode{{ID: "grp-muted", Role: "group", Label: "Muted", Live: "off"}},
+	}
 	bigText := &platform.AXNode{ID: "big-t", Role: "statictext", Value: strings.Repeat("你", MaxAXValueBytes)}
 	minOnly := &platform.AXNode{ID: "sl-min", Role: "slider", Min: new(1.0), Value: "2", Actions: []string{"set_value"}}
 	equalRange := &platform.AXNode{ID: "sl-eq", Role: "slider", Min: new(5.0), Max: new(5.0), Value: "5", Actions: []string{"set_value"}}
 	busyRange := &platform.AXNode{ID: "sl-busy", Role: "slider", Min: new(0.0), Max: new(10.0), Value: "5", Busy: true, Actions: []string{"set_value"}}
 	secRange := &platform.AXNode{ID: "sl-sec", Role: "slider", Min: new(0.0), Max: new(10.0), Secure: true, Actions: []string{"set_value"}}
 	sb := newActiveAXState()
-	pb, _, _ := sb.sync(&platform.AXNode{ID: "br", Role: "window", Children: []*platform.AXNode{cb, stOff, alOff, stDef, alDef, bigText, minOnly, equalRange, busyRange, secRange}})
+	pb, _, _ := sb.sync(&platform.AXNode{ID: "br", Role: "window", Children: []*platform.AXNode{cb, stOff, alOff, stDef, alDef, liveRegion, bigText, minOnly, equalRange, busyRange, secRange}})
 	if u, _ := upsertBySemID(sb, pb, "cb-ed"); u.attrs["aria-autocomplete"] != "list" {
 		t.Fatalf("editable combobox missing aria-autocomplete=list: %v", u.attrs)
 	}
@@ -569,6 +576,12 @@ func TestAXStage4A2GridEnterScrollerLiveRangeAndSaturation(t *testing.T) {
 	}
 	if u, _ := upsertBySemID(sb, pb, "al-off"); u.attrs["aria-live"] != "off" {
 		t.Fatalf("alert Live=off got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "reg-assert"); u.attrs["aria-live"] != "assertive" {
+		t.Fatalf("region Live=assertive got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "grp-muted"); u.attrs["aria-live"] != "off" {
+		t.Fatalf("nested group Live=off got %q, want off", u.attrs["aria-live"])
 	}
 	if u, _ := upsertBySemID(sb, pb, "st-def"); u.attrs["aria-live"] != "polite" {
 		t.Fatalf("status default live got %q", u.attrs["aria-live"])
@@ -701,8 +714,15 @@ func TestAXActionEpochActionsAndSetValue(t *testing.T) {
 	}
 	tfE := s.bySemanticID["tf"]
 	fh := &fakeAXTextFocusHandler{focusedID: "tf", markStart: -1}
-	if _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fh, "other", true); ok {
-		t.Fatal("authoritative TextInputFocused must block worker-composing target even if knownFocusedFieldID differs")
+	if id, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fh, "other", true); !ok || id != "tf" {
+		t.Fatalf("worker composing on another field must not block target without native mark, got (%q,%t)", id, ok)
+	}
+	if _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fh, "tf", true); ok {
+		t.Fatal("worker composing on matching focused target must be blocked")
+	}
+	fhMark := &fakeAXTextFocusHandler{focusedID: "tf", markStart: 0}
+	if _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fhMark, "other", false); ok {
+		t.Fatal("native TextState composing mark must block focused target even if workerComposing is false")
 	}
 	if id, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", nil, "other", true); !ok || id != "tf" {
 		t.Fatal("unfocused text set_value must remain allowed while another field composes")

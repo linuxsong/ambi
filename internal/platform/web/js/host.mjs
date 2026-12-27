@@ -177,9 +177,6 @@ const SYNC_POLICY_VALID_MASK = 0x01;
 
 const BRIDGE_OFF = 0;
 const BRIDGE_ACTIVE = 1;
-const COMP_IDLE = 0;
-const COMP_ACTIVE = 1;
-const COMP_DISCARDED = 2;
 
 const FIXED_ALLOW_KEYS = new Set(["F5", "F6", "F11", "F12", "Escape", "Esc"]);
 const BROWSER_KEEP_LETTERS = new Set(["r", "t", "w", "n", "l"]);
@@ -2374,7 +2371,7 @@ function createTextBridge(deps) {
   // SSOT row 5: rebuilt per sessionGen with a dedicated AbortController.
   let state = BRIDGE_OFF;
   let sessionGen = 0;
-  let compositionPhase = COMP_IDLE;
+  let composing = false;
   let lastSnap = null;
   const suppressedComposingCodes = new Set();
   let editContext = null;
@@ -2387,7 +2384,7 @@ function createTextBridge(deps) {
       bridgeAbortCtrl.abort();
       bridgeAbortCtrl = null;
     }
-    compositionPhase = COMP_IDLE;
+    composing = false;
     suppressedComposingCodes.clear();
   }
 
@@ -2422,22 +2419,40 @@ function createTextBridge(deps) {
     }
   }
 
-  function clearFocusedInputViolation(host, ec, activeGen, ev, nextCompPhase = COMP_IDLE) {
+  function clearUnfocusedPlainInput(host, ec) {
     clearHostSlot(host, ec);
     clearPendingKey();
-    compositionPhase = nextCompPhase;
+    onPasteInvalidate?.();
+  }
+
+  function clearRejectedCompositionEnd(host, ec, activeGen, ev) {
+    clearHostSlot(host, ec);
+    composing = false;
+    clearPendingKey();
     onPasteInvalidate?.();
     onCompositionEnd?.();
     sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
   }
 
-  function finishDiscardedComposition(host, ec, activeGen, ev) {
-    clearHostSlot(host, ec);
+  function discardCompositionByReplacingHost(ev) {
+    if (state !== BRIDGE_ACTIVE || !lastSnap) return;
+    const snap = lastSnap;
+    const activeGen = sessionGen;
+    abortSession();
     clearPendingKey();
-    compositionPhase = COMP_IDLE;
     onPasteInvalidate?.();
+    if (backend === "editcontext") {
+      activateEditContext(snap, false);
+    } else {
+      activateTextarea(snap, false);
+    }
     onCompositionEnd?.();
     sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
+  }
+
+  function discardCompositionOnBlur(ev) {
+    if (state !== BRIDGE_ACTIVE || !composing) return;
+    discardCompositionByReplacingHost(ev);
   }
 
   function teardownDetachedHost(host, hostTag, ec) {
@@ -2522,17 +2537,15 @@ function createTextBridge(deps) {
     let maxX = vw;
     let maxY = vh;
     if (useControl && rect.width > 0 && rect.height > 0) {
-      minX = Math.max(0, rect.left);
-      minY = Math.max(0, rect.top);
-      maxX = Math.min(vw, rect.left + rect.width);
-      maxY = Math.min(vh, rect.top + rect.height);
+      minX = clamp(rect.left, 0, Math.max(0, vw - 1));
+      minY = clamp(rect.top, 0, Math.max(0, vh - 1));
+      maxX = clamp(rect.left + rect.width, minX, vw);
+      maxY = clamp(rect.top + rect.height, minY, vh);
     }
-    const rightLimit = Math.max(minX, maxX);
-    const bottomLimit = Math.max(minY, maxY);
-    const left = clamp(box.x, minX, Math.max(minX, rightLimit - 1));
-    const top = clamp(box.y, minY, Math.max(minY, bottomLimit - 1));
-    const width = Math.max(1, Math.min(box.x + box.w, rightLimit) - left);
-    const height = Math.max(1, Math.min(box.y + box.h, bottomLimit) - top);
+    const left = clamp(box.x, minX, Math.max(minX, maxX - 1));
+    const top = clamp(box.y, minY, Math.max(minY, maxY - 1));
+    const width = Math.max(1, Math.min(box.x + box.w, maxX) - left);
+    const height = Math.max(1, Math.min(box.y + box.h, maxY) - top);
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     el.style.width = `${width}px`;
@@ -2568,11 +2581,11 @@ function createTextBridge(deps) {
     destroyEditHost(restoreCanvasFocus);
   }
 
-  function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {
+  function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl, allowAutoFocus = true) {
     const oldHost = activeHost;
     const oldTag = editHostTag;
     const oldEC = editContext;
-    const shouldFocus = shouldAutoFocus();
+    const shouldFocus = allowAutoFocus && shouldAutoFocus();
     const parent = resolveSharedParentContainer(getCanvas, getContainer, doc);
     if (parent && typeof parent.appendChild === "function") {
       parent.appendChild(nextHost);
@@ -2604,7 +2617,7 @@ function createTextBridge(deps) {
     });
   }
 
-  function activateEditContext(snap) {
+  function activateEditContext(snap, allowAutoFocus = true) {
     abortSession();
     clearPendingKey();
 
@@ -2626,10 +2639,10 @@ function createTextBridge(deps) {
     ec.addEventListener("compositionstart", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_DISCARDED);
+        discardCompositionByReplacingHost(ev);
         return;
       }
-      compositionPhase = COMP_ACTIVE;
+      composing = true;
       clearPendingKey();
       onPasteInvalidate?.();
     }, { signal });
@@ -2637,16 +2650,16 @@ function createTextBridge(deps) {
     ec.addEventListener("textupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;
-        clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);
-        return;
-      }
-      if (compositionPhase === COMP_DISCARDED) {
-        clearHostSlot(nextHost, ec);
+        const hasCompRange = typeof ev?.compositionEnd === "number" && ev.compositionEnd > (ev?.compositionStart ?? 0);
+        if (composing || hasCompRange) {
+          discardCompositionByReplacingHost(ev);
+          return;
+        }
+        clearUnfocusedPlainInput(nextHost, ec);
         return;
       }
       const raw = String(ec.text ?? "");
-      if (compositionPhase === COMP_ACTIVE) {
+      if (composing) {
         const selEnd = typeof ev?.selectionEnd === "number" ? ev.selectionEnd : null;
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
@@ -2660,15 +2673,11 @@ function createTextBridge(deps) {
 
     ec.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
-      if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);
+      if (!isHostFocused(nextHost) || !composing) {
+        clearRejectedCompositionEnd(nextHost, ec, activeGen, ev);
         return;
       }
-      if (compositionPhase === COMP_DISCARDED) {
-        finishDiscardedComposition(nextHost, ec, activeGen, ev);
-        return;
-      }
-      compositionPhase = COMP_IDLE;
+      composing = false;
       onPasteInvalidate?.();
       onCompositionEnd?.();
       const finalText = String(ec.text ?? "");
@@ -2681,10 +2690,10 @@ function createTextBridge(deps) {
       sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
     }, { signal });
 
-    mountAndSwapEditHost(nextHost, "div", snap, ec, ctrl);
+    mountAndSwapEditHost(nextHost, "div", snap, ec, ctrl, allowAutoFocus);
   }
 
-  function activateTextarea(snap) {
+  function activateTextarea(snap, allowAutoFocus = true) {
     abortSession();
     clearPendingKey();
 
@@ -2711,7 +2720,7 @@ function createTextBridge(deps) {
     nextHost.addEventListener("beforeinput", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const inputType = typeof ev?.inputType === "string" ? ev.inputType : "";
-      if (compositionPhase !== COMP_ACTIVE && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
+      if (!composing && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
       }
     }, { signal });
@@ -2719,10 +2728,10 @@ function createTextBridge(deps) {
     nextHost.addEventListener("compositionstart", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);
+        discardCompositionByReplacingHost(ev);
         return;
       }
-      compositionPhase = COMP_ACTIVE;
+      composing = true;
       clearPendingKey();
       onPasteInvalidate?.();
     }, { signal });
@@ -2730,11 +2739,7 @@ function createTextBridge(deps) {
     nextHost.addEventListener("compositionupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);
-        return;
-      }
-      if (compositionPhase === COMP_DISCARDED) {
-        clearHostSlot(nextHost, null);
+        discardCompositionByReplacingHost(ev);
         return;
       }
       const raw = typeof ev?.data === "string" ? ev.data : String(nextHost.value ?? "");
@@ -2743,15 +2748,11 @@ function createTextBridge(deps) {
 
     nextHost.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
-      if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);
+      if (!isHostFocused(nextHost) || !composing) {
+        clearRejectedCompositionEnd(nextHost, null, activeGen, ev);
         return;
       }
-      if (compositionPhase === COMP_DISCARDED) {
-        finishDiscardedComposition(nextHost, null, activeGen, ev);
-        return;
-      }
-      compositionPhase = COMP_IDLE;
+      composing = false;
       onPasteInvalidate?.();
       onCompositionEnd?.();
       const committed = String(nextHost.value ?? "");
@@ -2767,16 +2768,15 @@ function createTextBridge(deps) {
     nextHost.addEventListener("input", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;
-        clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);
-        return;
-      }
-      if (compositionPhase === COMP_DISCARDED) {
-        clearHostSlot(nextHost, null);
+        if (composing || ev?.isComposing) {
+          discardCompositionByReplacingHost(ev);
+          return;
+        }
+        clearUnfocusedPlainInput(nextHost, null);
         return;
       }
       const raw = String(nextHost.value ?? "");
-      if (compositionPhase === COMP_ACTIVE || ev?.isComposing) {
+      if (composing || ev?.isComposing) {
         const selEnd = typeof nextHost.selectionEnd === "number" ? nextHost.selectionEnd : null;
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
@@ -2788,7 +2788,7 @@ function createTextBridge(deps) {
       if (buf) sendControl(buf);
     }, { signal });
 
-    mountAndSwapEditHost(nextHost, tag, snap, null, ctrl);
+    mountAndSwapEditHost(nextHost, tag, snap, null, ctrl, allowAutoFocus);
   }
 
   function applySnapshot(snap) {
@@ -2837,7 +2837,8 @@ function createTextBridge(deps) {
       }
     },
     isActive: () => state === BRIDGE_ACTIVE,
-    isComposing: () => compositionPhase === COMP_ACTIVE,
+    isComposing: () => composing,
+    discardCompositionOnBlur,
     getSessionGen: () => sessionGen,
     hasEditHost: () => activeHost !== null,
     getEditHost: () => activeHost,
@@ -4969,11 +4970,12 @@ export function createHostController(env = {}) {
       syncFocusState();
       sendLocaleIfChanged();
     }, { signal });
-    win.addEventListener("blur", () => {
+    win.addEventListener("blur", (ev) => {
       osWindowFocused = false;
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
       clearSuppressedTransientKeys();
+      textBridge?.discardCompositionOnBlur(ev);
       syncFocusState();
     }, { signal });
     win.addEventListener("languagechange", () => {
@@ -5075,6 +5077,9 @@ export function createHostController(env = {}) {
         "focusout",
         (ev) => {
           if (internalFocusTransfer > 0) return;
+          if (textBridge?.isOwnNode(ev?.target)) {
+            textBridge.discardCompositionOnBlur(ev);
+          }
           if (ev && ev.relatedTarget != null) {
             syncFocusState(ev.relatedTarget);
             return;
@@ -5085,7 +5090,7 @@ export function createHostController(env = {}) {
       );
       doc.addEventListener(
         "visibilitychange",
-        () => {
+        (ev) => {
           const visible = doc.visibilityState === "visible";
           if (!visible) {
             bumpForegroundEpoch();
@@ -5093,6 +5098,7 @@ export function createHostController(env = {}) {
             clearSuppressedTransientKeys();
             releaseAllPointersAndGestures();
             clearPendingKey();
+            textBridge?.discardCompositionOnBlur(ev);
             textBridge?.clearComposingSuppression();
           } else {
             sendLocaleIfChanged();

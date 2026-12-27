@@ -1223,14 +1223,17 @@ func TestSurfacePresentNonFatalAndRecoveryLoop(t *testing.T) {
 		if err := s.Render(surfaceFrame(), nil); err != nil {
 			t.Fatal(err)
 		}
-		cfgCount := 0
+		wantTrace := []string{"ConfigureSurface", "CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+		if got := lifecycle(d.Calls); !slices.Equal(got, wantTrace) {
+			t.Fatalf("resize+Render trace = %v, want %v", got, wantTrace)
+		}
 		for _, call := range d.Calls {
 			if call.Method == "ConfigureSurface" {
-				cfgCount++
+				cfg := call.Descriptor.(webgpu.SurfaceConfiguration)
+				if cfg.Width != 64 || cfg.Height != 48 {
+					t.Fatalf("ConfigureSurface size = %dx%d, want 64x48", cfg.Width, cfg.Height)
+				}
 			}
-		}
-		if cfgCount != 1 {
-			t.Fatalf("ConfigureSurface count = %d, want 1 (resize must absorb pending reconfigure)", cfgCount)
 		}
 
 		// Configure(0, 0) revoked leaves recovery intact; allowed clears recovery.
@@ -1391,6 +1394,45 @@ func TestSurfacePresentNonFatalAndRecoveryLoop(t *testing.T) {
 		}
 	})
 
+	t.Run("present_optimal_and_suboptimal_with_fault_preserve_failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status webgpu.SurfaceStatus
+		}{
+			{"optimal", webgpu.SurfaceStatusOptimal},
+			{"suboptimal", webgpu.SurfaceStatusSuboptimal},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := webgputest.New()
+				base.Strict = true
+				dev := &hookDevice{
+					Device: base,
+					afterPresent: func(webgpu.Surface) {
+						base.InjectFault(errors.New("validation fault during presented frame"))
+					},
+				}
+				c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				s := recordingSurface(t, c, 32, 32)
+				s.recovery.failures = 2
+				base.PresentStatus = tc.status
+				err = s.Render(surfaceFrame(), nil)
+				if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+					t.Fatalf("status %d err = %v, want StageDevice", tc.status, err)
+				}
+				if s.recovery.failures != 2 || s.recovery.reconfigurePending {
+					t.Fatalf("status %d faulted present mutated recovery: %+v, want failures=2 pending=false", tc.status, s.recovery)
+				}
+				if len(base.Violations) != 0 {
+					t.Fatalf("strict violations: %v", base.Violations)
+				}
+			})
+		}
+	})
+
 	t.Run("present_lost_and_unknown_abandon_and_skip_release_texture", func(t *testing.T) {
 		for _, status := range []webgpu.SurfaceStatus{webgpu.SurfaceStatusLost, webgpu.SurfaceStatus(99)} {
 			c, d := recordingContext(t)
@@ -1408,6 +1450,37 @@ func TestSurfacePresentNonFatalAndRecoveryLoop(t *testing.T) {
 			if got := lifecycle(d.Calls); !slices.Equal(got, want) {
 				t.Fatalf("status %d calls = %v, want %v", status, got, want)
 			}
+		}
+	})
+
+	t.Run("recreate_checks_device_lost_before_clearing_handle", func(t *testing.T) {
+		base := webgputest.New()
+		base.Strict = true
+		dev := &hookDevice{Device: base}
+		c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			dev.lostOnly = false
+			c.Close()
+		}()
+		s := recordingSurface(t, c, 32, 32)
+		origHandle := s.nativeHandle()
+		base.Calls = nil
+		dev.lostOnly = true
+		err = s.recreate(nil)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDeviceLost {
+			t.Fatalf("recreate err = %v, want StageDeviceLost", err)
+		}
+		if s.nativeHandle() != origHandle {
+			t.Fatalf("recreate cleared handle on DeviceLost: got %d, want %d", s.nativeHandle(), origHandle)
+		}
+		if got := lifecycle(base.Calls); len(got) != 0 {
+			t.Fatalf("recreate touched native device while DeviceLost: %v", got)
+		}
+		if len(base.Violations) != 0 {
+			t.Fatalf("strict violations: %v", base.Violations)
 		}
 	})
 }

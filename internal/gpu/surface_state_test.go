@@ -66,6 +66,15 @@ func TestSurfaceRecoveryStates(t *testing.T) {
 			},
 		},
 		{
+			name: "outdated present circuit breaker clears reconfigurePending",
+			steps: []step{
+				{acquire: webgpu.SurfaceStatusOptimal, present: webgpu.SurfaceStatusOutdated, wantAction: actionPresent, wantPending: true, wantFailures: 1},
+				{acquire: webgpu.SurfaceStatusOptimal, present: webgpu.SurfaceStatusOutdated, consumePending: true, wantAction: actionPresent, wantPending: true, wantFailures: 2},
+				{acquire: webgpu.SurfaceStatusOptimal, present: webgpu.SurfaceStatusOutdated, consumePending: true, wantAction: actionPresent, wantPending: true, wantFailures: 3},
+				{acquire: webgpu.SurfaceStatusOptimal, present: webgpu.SurfaceStatusOutdated, wantAction: actionPresent, wantPresErr: true, wantPending: false, wantFailures: 4},
+			},
+		},
+		{
 			name: "more than three consecutive acquire failures is an error",
 			steps: []step{
 				{acquire: webgpu.SurfaceStatusOutdated, wantAction: actionReconfigure, wantFailures: 1},

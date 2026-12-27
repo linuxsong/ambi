@@ -282,6 +282,12 @@ func (s *Surface) configure(width, height int, valid func() bool) error {
 // recreate replaces a lost native surface with a new one for the same target.
 func (s *Surface) recreate(valid func() bool) error {
 	c := s.c
+	if _, err := s.liveHandle(); err != nil {
+		return err
+	}
+	if c.draw.DeviceLost() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost before surface recreate"))
+	}
 	s.mu.Lock()
 	old, st := s.handle, s.ownership
 	if st == surfaceLive {
@@ -567,8 +573,11 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, acquireStatus webg
 	case webgpu.SurfaceStatusOptimal, webgpu.SurfaceStatusSuboptimal:
 		s.markPresentationPresented()
 		release()
+		if err := c.fault(); err != nil {
+			return c.stageSurfaceErr(err)
+		}
 		_ = s.recovery.onPresent(acquireStatus, status)
-		return c.stageSurfaceErr(c.fault())
+		return nil
 	case webgpu.SurfaceStatusOccluded, webgpu.SurfaceStatusTimeout, webgpu.SurfaceStatusOutdated:
 		if err := c.fault(); err != nil {
 			return c.stageSurfaceErr(err)
@@ -703,12 +712,12 @@ func (r *surfaceRecovery) onPresent(acquireStatus, presentStatus webgpu.SurfaceS
 		r.suboptimalSeen = false
 		r.failures++
 		if r.failures > maxSurfaceFailures {
+			r.reconfigurePending = false
 			return fmt.Errorf("gpu: surface still unusable after %d recoveries (status %d)", r.failures-1, presentStatus)
 		}
 		r.reconfigurePending = true
 		return nil
-	case webgpu.SurfaceStatusLost, webgpu.SurfaceStatusError:
+	default:
 		return fmt.Errorf("gpu: surface present failed (status %d)", presentStatus)
 	}
-	return fmt.Errorf("gpu: surface present failed (status %d)", presentStatus)
 }

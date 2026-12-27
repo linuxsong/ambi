@@ -483,6 +483,9 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 }
 
 func (p *framePipeline) runFrame() {
+	if p != nil && p.tree != nil {
+		checkFrameStartAllowed(p.tree.app, p, "runFrame")
+	}
 	budgets := defaultTurnTimerBudgets()
 	_, _ = p.runFrameWithTimerBudget(&budgets, false)
 }
@@ -491,11 +494,17 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 	if p == nil || p.tree == nil {
 		return 0, time.Time{}
 	}
-	checkFrameStartAllowed(p.tree.app, p, "runFrame")
+	checkFrameStartAllowedCore(p.tree.app, p, "runFrame")
 	p.prepareFrameRecoveryState()
 	app := p.tree.app
+	if app != nil {
+		app.frameTurnDepth++
+	}
 	completed := false
 	defer func() {
+		if app != nil {
+			app.frameTurnDepth--
+		}
 		if hitMask != 0 && p.win != nil && !p.win.closed {
 			p.win.timers.discardDueByMask(limitNow, hitMask)
 		}
@@ -503,10 +512,16 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			app.flushOverflowStateWakes()
 		}
 		if completed {
+			if app != nil {
+				app.flushDirtyCursors()
+			}
 			p.win.wakeIfNeedsNextFrame()
 			return
 		}
 		p.win.wakeIfPendingDeferredWork()
+		if app != nil {
+			app.wakeWindowsWithPendingSideEffectsSafe()
+		}
 	}()
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
 		limitNow = p.win.currentNow()
@@ -669,6 +684,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
+		p.win.markCursorDirtyAfterFrameCommit()
 	}
 	scrollChanged := false
 	if !p.verifyOnly {

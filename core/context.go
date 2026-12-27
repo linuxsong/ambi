@@ -158,7 +158,7 @@ func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	}
 }
 
-func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
 	checkWindowRunAllowed(app, p, op)
 	if app != nil {
 		if eff := app.effectivePhase(); eff != phaseIdle {
@@ -170,6 +170,13 @@ func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
 		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
+	}
+}
+
+func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+	checkFrameStartAllowedCore(app, p, op)
+	if app != nil && app.frameTurnDepth > 0 {
+		panic(lifecyclePhaseError{op: op, phase: "frameTurn"})
 	}
 }
 
@@ -304,6 +311,8 @@ type App struct {
 	componentStylesDep    sourceCore
 	windows               []*Window
 	windowRunDepth        int
+	inputDispatchDepth    int
+	frameTurnDepth        int
 	closeBarrier          appCloseBarrier
 	pendingImageUpdates   []pendingImageUpdate
 	postMu                sync.Mutex
@@ -391,11 +400,13 @@ func (a *App) finishPostWork(completed bool) {
 	if !completed {
 		a.schedulePostOnUnwind()
 		a.flushOverflowStateWakes()
+		a.wakeWindowsWithPendingSideEffectsSafe()
 		return
 	}
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
+	a.flushDirtyCursors()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -404,6 +415,11 @@ func (a *App) exitDeferralScope(completed bool) {
 	}
 	if !a.hasPendingPostWork() {
 		a.flushOverflowStateWakes()
+		if completed {
+			a.flushDirtyCursors()
+		} else {
+			a.wakeWindowsWithPendingSideEffectsSafe()
+		}
 		return
 	}
 	if completed {
@@ -412,6 +428,7 @@ func (a *App) exitDeferralScope(completed bool) {
 	}
 	a.schedulePostOnUnwind()
 	a.flushOverflowStateWakes()
+	a.wakeWindowsWithPendingSideEffectsSafe()
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -815,6 +832,7 @@ func (a *App) invokePostHook() {
 		a.inPostHook = false
 		if !completed {
 			a.postScheduled = false
+			a.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	a.postHook()
@@ -851,15 +869,22 @@ func (a *App) schedulePost(unwinding bool) {
 		a.invokePostHook()
 		return
 	}
+	completedLoop := false
 	for range maxEffectFlushDepth {
 		if a.postHook == nil {
 			a.postScheduled = true
-			return
+			completedLoop = true
+			break
 		}
 		a.invokePostHook()
 		if !a.canSchedulePostNow() || !a.hasPendingMicrotasks() {
-			return
+			completedLoop = true
+			break
 		}
+	}
+	if completedLoop {
+		a.flushDirtyCursors()
+		return
 	}
 	// Clear runaway microtask queues after trampoline cap so follow-up work can self-recover.
 	a.clearPendingEffectsAndSelectors()
@@ -870,6 +895,7 @@ func (a *App) schedulePost(unwinding bool) {
 	if !a.hasHeadlessWindow() {
 		_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
 	}
+	a.flushDirtyCursors()
 }
 
 func (a *App) post(fn func()) bool {
@@ -903,6 +929,7 @@ func (a *App) drainPost() {
 			if !completed {
 				a.schedulePostOnUnwind()
 				a.flushOverflowStateWakes()
+				a.wakeWindowsWithPendingSideEffectsSafe()
 			}
 		}()
 		a.drainPostQueue()

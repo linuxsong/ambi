@@ -23,7 +23,7 @@ import (
 // privacy bits (needed if a Phase 1 ErrorBoundary crashes before reconciling
 // oldChildren and captures deep-content .Private() into faultModalState; all
 // surviving nodes overwrite flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagOwnPrivate | flagPrivate
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagOwnPrivate | flagPrivate
 
 type oracleMismatchError struct {
 	msg string

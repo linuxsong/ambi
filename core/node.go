@@ -123,6 +123,7 @@ const (
 	flagScrollable                            // node is an active scroll container
 	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
 	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
+	flagHasDragging                           // node is the active in-app drag target (D4470 #4)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable

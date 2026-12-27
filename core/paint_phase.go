@@ -152,9 +152,16 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
+func (p *framePipeline) liveApp() *App {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return nil
+	}
+	return p.tree.app
+}
+
 func (p *framePipeline) flushLiveOverflowStateWakes() {
-	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
-		p.tree.app.flushOverflowStateWakes()
+	if app := p.liveApp(); app != nil {
+		app.flushOverflowStateWakes()
 	}
 }
 
@@ -164,6 +171,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		p.flushLiveOverflowStateWakes()
 		if !completed && p != nil && !p.verifyOnly {
 			p.win.wakeIfPendingDeferredWork()
+			if app := p.liveApp(); app != nil {
+				app.wakeWindowsWithPendingSideEffectsSafe()
+			}
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
@@ -171,6 +181,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	p.flushLiveOverflowStateWakes()
 	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
 		p.win.drainPendingInputsAtSafeExit()
+	}
+	if app := p.liveApp(); app != nil {
+		app.flushDirtyCursors()
 	}
 }
 
@@ -298,6 +311,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
+		p.win.markCursorDirtyAfterFrameCommit()
 	}
 	scrollChanged := false
 	if !p.verifyOnly {

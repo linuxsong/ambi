@@ -31,15 +31,7 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		r.leaveInputDispatch()
-		if r.dispatchDepth != 0 {
-			return
-		}
-		if completed {
-			w.flushPostEventsIfSafe()
-			return
-		}
-		w.wakeIfPendingDeferredWork()
+		w.finishInputDispatch(completed)
 	}()
 	w.dispatchTextEvent(s)
 	completed = true

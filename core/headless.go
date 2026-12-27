@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
@@ -32,6 +33,7 @@ var (
 type Window struct {
 	id             uint64
 	app            *App
+	plat           platform.Window
 	pipeline       *framePipeline
 	fonts          *text.FontSystem
 	active         bool
@@ -41,6 +43,7 @@ type Window struct {
 	hideGen        uint64
 	onNeedsFrame   atomic.Pointer[func()]
 	input          inputRouter
+	cursor         windowCursorState
 	focus          focusState
 	timers         timerQueue
 	async          windowAsyncState
@@ -621,6 +624,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if app == nil {
 		win.async.closedAtomic.Store(true)
 	}
+	win.cursor.resetOnClose()
 	win.closeCanvasResources()
 	win.timers.closeAll()
 	win.async.cancelAllTasks()
@@ -706,6 +710,11 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				merged = mergePanic(merged, callRecover(func() {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
+			}
+			if !outerPanicking && merged == nil && app.canAcceptWindow() {
+				merged = mergePanic(merged, callRecover(app.flushDirtyCursors))
+			} else {
+				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
 		}
 		return merged
@@ -870,6 +879,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	}
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
+	hc.win.markCursorDirty()
 	hc.Frame()
 }
 
@@ -1265,28 +1275,7 @@ func (hc *headlessCore) Blur() {
 }
 
 func (hc *headlessCore) isInNonSettleableContext() bool {
-	if hc == nil || hc.app == nil || hc.win == nil || hc.win.pipeline == nil {
-		return false
-	}
-	a := hc.app
-	w := hc.win
-	p := w.pipeline
-	return a.batchDepth > 0 ||
-		a.flushingSelDepth > 0 ||
-		a.draining ||
-		a.isExtDraining() ||
-		a.inOnError ||
-		a.inPostHook ||
-		a.panicUnwindDepth > 0 ||
-		a.hasAnyWindowEngineBusy() ||
-		w.input.dispatchDepth > 0 ||
-		w.input.flush.phase != flushIdle ||
-		w.input.queue.draining ||
-		w.timers.draining ||
-		w.async.runDepth > 0 ||
-		p.producingFrame ||
-		p.lifecycle.drainingPostEvents ||
-		p.lifecycle.drainingUnmounts
+	return hc != nil && hc.win != nil && hc.win.isEngineBusyForSideEffects()
 }
 
 func (hc *headlessCore) hasPendingWorkIgnoringTimers() bool {
@@ -1299,7 +1288,8 @@ func (hc *headlessCore) hasPendingWorkIgnoringTimers() bool {
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
 		(p.manualClock && p.needsAnimationFrame()) ||
-		hc.win.input.canDrainPendingInputs()
+		hc.win.input.canDrainPendingInputs() ||
+		hc.win.hasPendingWindowSideEffects()
 }
 
 func (hc *headlessCore) hasPendingSettleWork() bool {
@@ -1511,6 +1501,25 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		win.reportWindowError(fmt.Errorf("%w: negative Advance duration %v", ErrInvalidInput, d))
 		return
 	}
+	app := win.app
+	if app != nil {
+		app.frameTurnDepth++
+	}
+	completed := false
+	defer func() {
+		if app != nil {
+			app.frameTurnDepth--
+			if completed {
+				app.flushDirtyCursors()
+			}
+			app.wakeWindowsWithPendingSideEffectsSafe()
+		}
+	}()
+	hc.advanceBody(win, pipe, d)
+	completed = true
+}
+
+func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {
 	if !win.drainAppWork() {
 		return
 	}
@@ -1587,7 +1596,8 @@ func (hc *headlessCore) VerifyIncremental() error {
 		hc.isInNonSettleableContext() ||
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
-		hc.win.input.hasPendingWork() {
+		hc.win.input.hasPendingWork() ||
+		hc.win.hasPendingWindowSideEffects() {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)

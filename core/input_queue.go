@@ -71,7 +71,8 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
-		w.pipeline.needsAnimationFrame() {
+		w.pipeline.needsAnimationFrame() ||
+		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -85,7 +86,8 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
-		w.pipeline.needsAnimationFrame() {
+		w.pipeline.needsAnimationFrame() ||
+		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -93,6 +95,9 @@ func (w *Window) wakeIfNeedsNextFrame() {
 func (w *Window) flushPostAndPendingAtSafeExit() {
 	w.flushPostEventsIfSafe()
 	w.drainPendingInputsAtSafeExit()
+	if w != nil && w.app != nil {
+		w.app.flushDirtyCursors()
+	}
 }
 
 func (r *inputRouter) hasPendingInputs() bool {
@@ -326,10 +331,18 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 	}
 	r := &w.input
 	r.queue.draining = true
+	completed := false
 	defer func() {
 		r.queue.draining = false
 		if w.closed {
 			r.discardPendingInputsOnExit()
+			if w.app != nil {
+				if completed {
+					w.app.flushDirtyCursors()
+				} else {
+					w.app.wakeWindowsWithPendingSideEffectsSafe()
+				}
+			}
 			return
 		}
 		if r.queue.head > 0 {
@@ -337,6 +350,13 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			clear(r.queue.events[rem:])
 			r.queue.events = r.queue.events[:rem]
 			r.queue.head = 0
+		}
+		if w.app != nil {
+			if completed {
+				w.app.flushDirtyCursors()
+			} else {
+				w.app.wakeWindowsWithPendingSideEffectsSafe()
+			}
 		}
 		w.wakeIfNeedsNextFrame()
 	}()
@@ -347,6 +367,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.clearPendingInputsSlice()
 			r.retireAll(deliveryNotify)
 			w.flushPostEventsIfSafe()
+			completed = true
 			return
 		}
 		if r.queue.head >= len(r.queue.events) {
@@ -385,6 +406,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 	}
+	completed = true
 }
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
@@ -404,6 +426,11 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		r.flush = discreteFlushState{}
 		if w.app != nil {
 			w.app.flushOverflowStateWakes()
+			if completed {
+				w.app.flushDirtyCursors()
+			} else {
+				w.app.wakeWindowsWithPendingSideEffectsSafe()
+			}
 		}
 		if flushed || !completed {
 			w.wakeIfNeedsNextFrame()
@@ -593,6 +620,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.hoverScratch = r.hoverScratch[:0]
 	r.lastClick = clickRecord{}
 	r.escapeConsumedByOverlay = false
+	r.resetCursorVisual()
 
 	kept := 0
 	for i := range r.pointers {
@@ -625,7 +653,7 @@ func (r *inputRouter) retireForFlushAbort() {
 			}
 		}
 		for _, id := range flags {
-			if r.syncActiveFlag(id) {
+			if r.syncInteractionFlags(id) {
 				needWake = true
 			}
 		}

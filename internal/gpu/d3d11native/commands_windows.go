@@ -14,6 +14,7 @@ type cmdKind uint8
 
 const (
 	cmdRenderPass cmdKind = iota + 1
+	cmdCopyTexToTex
 	cmdCopyTexToBuf
 )
 
@@ -43,27 +44,36 @@ type passOp struct {
 	firstInstance uint32
 }
 
+type copyTexToTexCmd struct {
+	srcTex    *textureRes
+	dstTex    *textureRes
+	srcOrigin webgpu.Origin3D
+	dstOrigin webgpu.Origin3D
+	extent    webgpu.Extent3D
+}
+
 type copyTexToBufCmd struct {
-	srcTex   *textureRes
-	dstBuf   *bufferRes
-	origin   webgpu.Origin3D
-	extent   webgpu.Extent3D
-	layout   webgpu.TextureDataLayout
-	rowBytes uint32
+	srcTex       *textureRes
+	dstBuf       *bufferRes
+	origin       webgpu.Origin3D
+	extent       webgpu.Extent3D
+	layout       webgpu.TextureDataLayout
+	rowBytes     uint32
+	effectiveBPR uint32
 }
 
 type recordedCmd struct {
-	kind cmdKind
-	pass *renderPassRes
-	copy copyTexToBufCmd
+	kind    cmdKind
+	pass    *renderPassRes
+	texCopy copyTexToTexCmd
+	copy    copyTexToBufCmd
 }
 
 type encoderRes struct {
-	cmds         []recordedCmd
-	activePass   *renderPassRes
-	failed       bool
-	hasCopyToBuf bool
-	refs         uint32
+	cmds       []recordedCmd
+	activePass *renderPassRes
+	failed     bool
+	refs       uint32
 }
 
 type renderPassRes struct {
@@ -102,7 +112,6 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	enc.cmds = enc.cmds[:0]
 	enc.activePass = nil
 	enc.failed = false
-	enc.hasCopyToBuf = false
 	enc.refs = 1
 	return webgpu.CommandEncoder(d.insertHandleLocked(enc))
 }
@@ -331,6 +340,15 @@ func validateDrawState(pass *renderPassRes, vertexCount, instanceCount, firstVer
 	return nil
 }
 
+func findBoundEntry(bg *bindGroupRes, binding uint32) (*resolvedBindEntry, bool) {
+	for i := range bg.entryCount {
+		if bg.entries[i].binding == binding {
+			return &bg.entries[i], true
+		}
+	}
+	return nil, false
+}
+
 func validateDrawBindGroups(pass *renderPassRes, pipe *renderPipelineRes) error {
 	rtvTex := pass.rtvView.tex
 	for g := range pipe.layout.count {
@@ -341,13 +359,31 @@ func validateDrawBindGroups(pass *renderPassRes, pipe *renderPipelineRes) error 
 		if bg.layout != pipe.layout.groups[g] {
 			return fmt.Errorf("d3d11native: Draw bind group %d layout mismatch", g)
 		}
-		for i := range bg.entryCount {
-			e := &bg.entries[i]
-			if e.view != nil && e.view.tex == rtvTex {
+	}
+	for i := range pipe.expect.bindings {
+		exp := &pipe.expect.bindings[i]
+		e, ok := findBoundEntry(pass.curGroups[exp.group], exp.binding)
+		if !ok {
+			return fmt.Errorf("d3d11native: Draw missing group %d binding %d", exp.group, exp.binding)
+		}
+		switch exp.kind {
+		case bindingTexture:
+			if e.view == nil || e.view.srv == 0 {
+				return fmt.Errorf("d3d11native: Draw group %d binding %d missing SRV", exp.group, exp.binding)
+			}
+			if e.view.tex == rtvTex {
 				return errors.New("d3d11native: Draw RTV==SRV texture hazard")
 			}
-			if e.buf != nil && e.buf.role == roleUniformDynamic && e.resolvedSize < pipe.expect.minCBBytes {
-				return fmt.Errorf("d3d11native: Draw CB size %d < min %d", e.resolvedSize, pipe.expect.minCBBytes)
+		case bindingBuffer:
+			if e.buf == nil {
+				return fmt.Errorf("d3d11native: Draw group %d binding %d missing buffer", exp.group, exp.binding)
+			}
+			if exp.minSize > 0 && e.resolvedSize < exp.minSize {
+				return fmt.Errorf("d3d11native: Draw CB size %d < min %d", e.resolvedSize, exp.minSize)
+			}
+		case bindingSampler:
+			if e.sampler == nil {
+				return fmt.Errorf("d3d11native: Draw group %d binding %d missing sampler", exp.group, exp.binding)
 			}
 		}
 	}
@@ -374,7 +410,24 @@ func (d *Device) EndRenderPass(handle webgpu.RenderPassEncoder) {
 	enc.cmds = append(enc.cmds, recordedCmd{kind: cmdRenderPass, pass: pass})
 }
 
-func (d *Device) CopyTextureToTexture(encHandle webgpu.CommandEncoder, _, _ webgpu.TextureCopy, _ webgpu.Extent3D) {
+func validateTexRegion(op string, tex *textureRes, orig webgpu.Origin3D, size webgpu.Extent3D) error {
+	if orig.Z != 0 || size.DepthOrArrayLayers != 1 {
+		return fmt.Errorf("d3d11native: %s invalid depth/origin %+v %+v", op, orig, size)
+	}
+	if uint64(orig.X)+uint64(size.Width) > uint64(tex.width) ||
+		uint64(orig.Y)+uint64(size.Height) > uint64(tex.height) {
+		return fmt.Errorf("d3d11native: %s region out of bounds", op)
+	}
+	return nil
+}
+
+func rectsOverlap(a, b webgpu.Origin3D, size webgpu.Extent3D) bool {
+	overlapX := uint64(a.X) < uint64(b.X)+uint64(size.Width) && uint64(b.X) < uint64(a.X)+uint64(size.Width)
+	overlapY := uint64(a.Y) < uint64(b.Y)+uint64(size.Height) && uint64(b.Y) < uint64(a.Y)+uint64(size.Height)
+	return overlapX && overlapY
+}
+
+func (d *Device) CopyTextureToTexture(encHandle webgpu.CommandEncoder, src, dst webgpu.TextureCopy, size webgpu.Extent3D) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.canOperateLocked("CopyTextureToTexture") {
@@ -385,8 +438,47 @@ func (d *Device) CopyTextureToTexture(encHandle webgpu.CommandEncoder, _, _ webg
 		d.recordFault(fmt.Errorf("d3d11native: CopyTextureToTexture invalid encoder %d", encHandle))
 		return
 	}
-	// Deferred to Stage 1B; fail explicitly rather than silently no-op.
-	d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture is not implemented in Stage 1A"))
+	if enc.activePass != nil {
+		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture inside render pass"))
+		return
+	}
+	srcTex, ok := d.lookupTextureLocked(src.Texture)
+	if !ok || srcTex.usage&webgpu.TextureUsageCopySource == 0 {
+		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture invalid source texture"))
+		return
+	}
+	dstTex, ok := d.lookupTextureLocked(dst.Texture)
+	if !ok || dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
+		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture invalid destination texture"))
+		return
+	}
+	if srcTex.format != dstTex.format {
+		d.failEncoderLocked(enc, fmt.Errorf("d3d11native: CopyTextureToTexture format mismatch (%d vs %d)", srcTex.format, dstTex.format))
+		return
+	}
+	if err := validateTexRegion("CopyTextureToTexture", srcTex, src.Origin, size); err != nil {
+		d.failEncoderLocked(enc, err)
+		return
+	}
+	if err := validateTexRegion("CopyTextureToTexture", dstTex, dst.Origin, size); err != nil {
+		d.failEncoderLocked(enc, err)
+		return
+	}
+	if srcTex == dstTex && rectsOverlap(src.Origin, dst.Origin, size) {
+		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture overlapping copy on same texture"))
+		return
+	}
+	if size.Width == 0 || size.Height == 0 {
+		return
+	}
+	srcTex.addRef()
+	dstTex.addRef()
+	enc.cmds = append(enc.cmds, recordedCmd{
+		kind: cmdCopyTexToTex,
+		texCopy: copyTexToTexCmd{
+			srcTex: srcTex, dstTex: dstTex, srcOrigin: src.Origin, dstOrigin: dst.Origin, extent: size,
+		},
+	})
 }
 
 func (d *Device) CopyTextureToBuffer(encHandle webgpu.CommandEncoder, src webgpu.TextureCopy, dst webgpu.BufferCopy, size webgpu.Extent3D) {
@@ -414,62 +506,79 @@ func (d *Device) CopyTextureToBuffer(encHandle webgpu.CommandEncoder, src webgpu
 		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToBuffer invalid destination buffer"))
 		return
 	}
-	if enc.hasCopyToBuf {
-		d.failEncoderLocked(enc, errors.New("d3d11native: Stage 1A does not support multiple CopyTextureToBuffer per encoder"))
+	if dstBuf.mappedCount > 0 {
+		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToBuffer destination buffer is currently mapped"))
 		return
 	}
-	rowBytes, err := validateCopyTexToBuf(srcTex, src.Origin, dstBuf, dst.Layout, size)
+	rowBytes, effectiveBPR, empty, err := validateCopyTexToBuf(srcTex, src.Origin, dstBuf, dst.Layout, size)
 	if err != nil {
 		d.failEncoderLocked(enc, err)
 		return
 	}
-	enc.hasCopyToBuf = true
+	if empty {
+		return
+	}
 	srcTex.addRef()
 	dstBuf.addRef()
 	enc.cmds = append(enc.cmds, recordedCmd{
 		kind: cmdCopyTexToBuf,
 		copy: copyTexToBufCmd{
-			srcTex: srcTex, dstBuf: dstBuf, origin: src.Origin, extent: size, layout: dst.Layout, rowBytes: rowBytes,
+			srcTex: srcTex, dstBuf: dstBuf, origin: src.Origin, extent: size,
+			layout: dst.Layout, rowBytes: rowBytes, effectiveBPR: effectiveBPR,
 		},
 	})
 }
 
-func validateCopyTexToBuf(src *textureRes, origin webgpu.Origin3D, dst *bufferRes, layout webgpu.TextureDataLayout, size webgpu.Extent3D) (uint32, error) {
+func validateCopyTexToBuf(src *textureRes, origin webgpu.Origin3D, dst *bufferRes, layout webgpu.TextureDataLayout, size webgpu.Extent3D) (rowBytes, effectiveBPR uint32, empty bool, err error) {
 	_, bpp, ok := dxgiFormatFor(src.format)
 	if !ok {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer unsupported format %d", src.format)
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer unsupported format %d", src.format)
 	}
-	if size.Width == 0 || size.Height == 0 || size.DepthOrArrayLayers != 1 || origin.Z != 0 {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer invalid extent/origin %+v %+v", origin, size)
+	if err := validateTexRegion("CopyTextureToBuffer", src, origin, size); err != nil {
+		return 0, 0, false, err
 	}
-	if origin.X > src.width || size.Width > src.width-origin.X ||
-		origin.Y > src.height || size.Height > src.height-origin.Y {
-		return 0, errors.New("d3d11native: CopyTextureToBuffer region out of bounds")
+	if layout.Offset%uint64(bpp) != 0 {
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer offset %d must align to texel size %d", layout.Offset, bpp)
 	}
-	if layout.BytesPerRow == 0 || layout.BytesPerRow%readbackRowAlign != 0 {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d must be non-zero multiple of 256", layout.BytesPerRow)
-	}
-	rowBytes64 := uint64(size.Width) * uint64(bpp)
-	if uint64(layout.BytesPerRow) < rowBytes64 {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d < rowBytes=%d", layout.BytesPerRow, rowBytes64)
+	if layout.BytesPerRow != 0 && layout.BytesPerRow%readbackRowAlign != 0 {
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d must be multiple of 256", layout.BytesPerRow)
 	}
 	if layout.RowsPerImage != 0 && layout.RowsPerImage < size.Height {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer RowsPerImage=%d < Height=%d", layout.RowsPerImage, size.Height)
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer RowsPerImage=%d < Height=%d", layout.RowsPerImage, size.Height)
 	}
 	if layout.Offset > dst.size {
-		return 0, errors.New("d3d11native: CopyTextureToBuffer offset exceeds destination buffer")
+		return 0, 0, false, errors.New("d3d11native: CopyTextureToBuffer offset exceeds destination buffer")
+	}
+	if size.Width == 0 || size.Height == 0 {
+		return 0, 0, true, nil
+	}
+	rowBytes64 := uint64(size.Width) * uint64(bpp)
+	bpr := uint64(layout.BytesPerRow)
+	if bpr == 0 {
+		if size.Height != 1 {
+			return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=0 requires Height==1 (got %d)", size.Height)
+		}
+		bpr = rowBytes64
+	}
+	if bpr < rowBytes64 {
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d < rowBytes=%d", bpr, rowBytes64)
+	}
+	if bpr%uint64(bpp) != 0 {
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d must align to texel size %d", bpr, bpp)
+	}
+	if bpr > math.MaxUint32 {
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer BytesPerRow=%d exceeds uint32", bpr)
 	}
 	avail := dst.size - layout.Offset
 	prevRows := uint64(size.Height - 1)
-	bpr := uint64(layout.BytesPerRow)
 	if prevRows > 0 && bpr > math.MaxUint64/prevRows {
-		return 0, errors.New("d3d11native: CopyTextureToBuffer stride overflow")
+		return 0, 0, false, errors.New("d3d11native: CopyTextureToBuffer stride overflow")
 	}
 	need := prevRows*bpr + rowBytes64
 	if need > avail {
-		return 0, fmt.Errorf("d3d11native: CopyTextureToBuffer destination too small (%d < %d)", avail, need)
+		return 0, 0, false, fmt.Errorf("d3d11native: CopyTextureToBuffer destination too small (%d < %d)", avail, need)
 	}
-	return uint32(rowBytes64), nil
+	return uint32(rowBytes64), uint32(bpr), false, nil
 }
 
 func (d *Device) Finish(handle webgpu.CommandEncoder) webgpu.CommandBuffer {
@@ -530,13 +639,19 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 		d.recordFault(err)
 		return
 	}
+	targetSeq := d.nextSeq + 1
 	for i := range cb.cmds {
 		cmd := &cb.cmds[i]
 		switch cmd.kind {
 		case cmdRenderPass:
-			d.replayRenderPassLocked(cmd.pass)
+			if !d.replayRenderPassLocked(cmd.pass) {
+				d.immediatePending = true
+				return
+			}
+		case cmdCopyTexToTex:
+			d.replayCopyTexToTexLocked(&cmd.texCopy)
 		case cmdCopyTexToBuf:
-			if err := d.replayCopyTexToBufLocked(&cmd.copy); err != nil {
+			if err := d.replayCopyTexToBufLocked(&cmd.copy, targetSeq); err != nil {
 				if i > 0 {
 					d.immediatePending = true
 				}
@@ -590,19 +705,21 @@ func groupHasMappedBuffer(group *bindGroupRes) bool {
 }
 
 type passReplayState struct {
-	pipe     *renderPipelineRes
-	blend    uintptr
-	scissor  d3d11Rect
-	vsCB0    uintptr
-	psSRV0   uintptr
-	psSRV1   uintptr
-	psSamp1  uintptr
-	vb       uintptr
-	vbStride uint32
-	vbOffset uint32
+	pipe      *renderPipelineRes
+	blend     uintptr
+	scissor   d3d11Rect
+	vsCB0     uintptr
+	vsCBFirst uint32
+	vsCBNum   uint32
+	psSRV0    uintptr
+	psSRV1    uintptr
+	psSamp1   uintptr
+	vb        uintptr
+	vbStride  uint32
+	vbOffset  uint32
 }
 
-func (d *Device) replayRenderPassLocked(pass *renderPassRes) {
+func (d *Device) replayRenderPassLocked(pass *renderPassRes) bool {
 	tex := pass.rtvView.tex
 	rtv := pass.rtvView.rtv
 	ctxOMSetRenderTargets(d.d3dCtx, 1, &rtv, 0)
@@ -643,13 +760,16 @@ func (d *Device) replayRenderPassLocked(pass *renderPassRes) {
 		case passOpSetScissor:
 			desiredScissor = op.scissor
 		case passOpDraw:
-			d.flushDrawState(&state, desiredPipe, desiredGroups, desiredVB, desiredVBOff, desiredScissor)
+			if !d.flushDrawState(&state, desiredPipe, desiredGroups, desiredVB, desiredVBOff, desiredScissor) {
+				return false
+			}
 			ctxDrawInstanced(d.d3dCtx, op.vertexCount, op.instanceCount, op.firstVertex, op.firstInstance)
 		}
 	}
+	return true
 }
 
-func (d *Device) flushDrawState(state *passReplayState, pipe *renderPipelineRes, groups [2]*bindGroupRes, vb *bufferRes, vbOff uint32, scissor d3d11Rect) {
+func (d *Device) flushDrawState(state *passReplayState, pipe *renderPipelineRes, groups [2]*bindGroupRes, vb *bufferRes, vbOff uint32, scissor d3d11Rect) bool {
 	if state.pipe != pipe {
 		ctxVSSetShader(d.d3dCtx, pipe.vs)
 		ctxPSSetShader(d.d3dCtx, pipe.ps)
@@ -665,27 +785,35 @@ func (d *Device) flushDrawState(state *passReplayState, pipe *renderPipelineRes,
 		state.scissor = scissor
 	}
 	var cb0, srv0, srv1, samp1 uintptr
-	for g, bg := range groups {
-		if uint32(g) >= pipe.layout.count || bg == nil {
-			break
+	var cbFirst, cbNum, cbWidth uint32
+	for i := range pipe.expect.bindings {
+		exp := &pipe.expect.bindings[i]
+		e, ok := findBoundEntry(groups[exp.group], exp.binding)
+		if !ok {
+			continue
 		}
-		for i := range bg.entryCount {
-			e := &bg.entries[i]
-			switch {
-			case g == 0 && e.binding == 0 && e.buf != nil:
-				cb0 = e.buf.d3dBuf
-			case g == 0 && e.binding == 1 && e.view != nil:
-				srv1 = e.view.srv
-			case g == 1 && e.binding == 0 && e.view != nil:
-				srv0 = e.view.srv
-			case g == 1 && e.binding == 1 && e.sampler != nil:
-				samp1 = e.sampler.d3dSampler
+		switch {
+		case exp.group == 0 && exp.binding == 0 && e.buf != nil:
+			var bindOK bool
+			cb0, cbFirst, cbNum, cbWidth, bindOK = d.resolveUniformBindingTargetLocked(e)
+			if !bindOK {
+				return false
 			}
+		case exp.group == 0 && exp.binding == 1 && e.view != nil:
+			srv1 = e.view.srv
+		case exp.group == 1 && exp.binding == 0 && e.view != nil:
+			srv0 = e.view.srv
+		case exp.group == 1 && exp.binding == 1 && e.sampler != nil:
+			samp1 = e.sampler.d3dSampler
 		}
 	}
-	if state.vsCB0 != cb0 {
-		ctxVSSetConstantBuffers(d.d3dCtx, 0, 1, &cb0)
-		state.vsCB0 = cb0
+	if state.vsCB0 != cb0 || state.vsCBFirst != cbFirst || state.vsCBNum != cbNum {
+		if cbFirst == 0 && cbNum*16 == cbWidth {
+			ctxVSSetConstantBuffers(d.d3dCtx, 0, 1, &cb0)
+		} else {
+			ctx1VSSetConstantBuffers1(d.d3dCtx4, 0, 1, &cb0, &cbFirst, &cbNum)
+		}
+		state.vsCB0, state.vsCBFirst, state.vsCBNum = cb0, cbFirst, cbNum
 	}
 	if state.psSRV0 != srv0 || state.psSRV1 != srv1 {
 		srvs := [2]uintptr{srv0, srv1}
@@ -703,53 +831,119 @@ func (d *Device) flushDrawState(state *passReplayState, pipe *renderPipelineRes,
 		ctxIASetVertexBuffers(d.d3dCtx, 0, 1, &vbHandle, &stride, &vbOff)
 		state.vb, state.vbStride, state.vbOffset = vbHandle, stride, vbOff
 	}
+	return true
 }
 
-func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd) error {
+func (d *Device) replayCopyTexToTexLocked(cp *copyTexToTexCmd) {
+	box := d3d11Box{
+		Left: cp.srcOrigin.X, Top: cp.srcOrigin.Y,
+		Right: cp.srcOrigin.X + cp.extent.Width, Bottom: cp.srcOrigin.Y + cp.extent.Height, Back: 1,
+	}
+	ctxCopySubresourceRegion(d.d3dCtx, cp.dstTex.d3dTex, 0, cp.dstOrigin.X, cp.dstOrigin.Y, 0, cp.srcTex.d3dTex, 0, &box)
+}
+
+func sameStagingLayout(old stagingMeta, cp *copyTexToBufCmd, dxgiFmt uint32) bool {
+	return old.dstOffset == cp.layout.Offset &&
+		old.dstBytesPerRow == cp.effectiveBPR &&
+		old.width == cp.extent.Width &&
+		old.height == cp.extent.Height &&
+		old.dxgiFormat == dxgiFmt
+}
+
+func coversPrevStaging(old stagingMeta, cp *copyTexToBufCmd) bool {
+	return cp.layout.Offset == old.dstOffset &&
+		cp.effectiveBPR == old.dstBytesPerRow &&
+		cp.rowBytes >= old.rowBytes &&
+		cp.extent.Height >= old.height
+}
+
+func allReadbackOpsCompleted(ops []readbackOp, completedSeq uint64) bool {
+	for i := range ops {
+		if ops[i].submitSeq > completedSeq {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd, submitSeq uint64) error {
 	dst := cp.dstBuf
 	src := cp.srcTex
-	if dst.stagingTex != 0 && (dst.stagingMeta.width != cp.extent.Width ||
-		dst.stagingMeta.height != cp.extent.Height ||
-		dst.stagingMeta.dxgiFormat != src.dxgiFormat) {
-		comRelease(dst.stagingTex)
-		dst.stagingTex = 0
-	}
-	if dst.stagingTex == 0 {
-		td := d3d11Texture2DDesc{
-			Width: cp.extent.Width, Height: cp.extent.Height,
-			MipLevels: 1, ArraySize: 1, Format: src.dxgiFormat,
-			SampleDesc: dxgiSampleDesc{Count: 1}, Usage: d3d11UsageStaging, CPUAccessFlags: d3d11CPUAccessRead,
-		}
-		var st uintptr
-		var hr uint32
-		if d.hooks != nil && d.hooks.createTexture2D != nil {
-			hr = d.hooks.createTexture2D(d.d3dDev, &td, nil, &st)
-		} else {
-			hr = devCreateTexture2D(d.d3dDev, &td, nil, &st)
-		}
-		if int32(hr) < 0 || st == 0 {
-			d.recordHRFault("CreateTexture2D(staging)", hr)
-			return d.Fault()
-		}
-		dst.stagingTex = st
-	}
-	box := d3d11Box{
-		Left: cp.origin.X, Top: cp.origin.Y,
-		Right: cp.origin.X + cp.extent.Width, Bottom: cp.origin.Y + cp.extent.Height, Back: 1,
-	}
-	ctxCopySubresourceRegion(d.d3dCtx, dst.stagingTex, 0, 0, 0, 0, src.d3dTex, 0, &box)
-	dst.stagingMeta = stagingMeta{
+	newMeta := stagingMeta{
 		width:          cp.extent.Width,
 		height:         cp.extent.Height,
 		format:         src.format,
 		dxgiFormat:     src.dxgiFormat,
 		dstOffset:      cp.layout.Offset,
-		dstBytesPerRow: cp.layout.BytesPerRow,
+		dstBytesPerRow: cp.effectiveBPR,
 		dstRowsPerImg:  cp.layout.RowsPerImage,
 		rowBytes:       cp.rowBytes,
 		totalBytes:     dst.size,
 	}
+	box := d3d11Box{
+		Left: cp.origin.X, Top: cp.origin.Y,
+		Right: cp.origin.X + cp.extent.Width, Bottom: cp.origin.Y + cp.extent.Height, Back: 1,
+	}
+
+	// Steady-state single-op fast paths (only when no folded cpuBacking exists).
+	if len(dst.cpuBacking) == 0 && len(dst.readbackOps) == 1 {
+		op := &dst.readbackOps[0]
+		if sameStagingLayout(op.meta, cp, src.dxgiFormat) {
+			ctxCopySubresourceRegion(d.d3dCtx, op.stagingTex, 0, 0, 0, 0, src.d3dTex, 0, &box)
+			op.meta = newMeta
+			op.submitSeq = submitSeq
+			return nil
+		}
+		if coversPrevStaging(op.meta, cp) {
+			st, err := d.createStagingTexLocked(cp.extent.Width, cp.extent.Height, src.dxgiFormat)
+			if err != nil {
+				return err
+			}
+			comRelease(op.stagingTex)
+			ctxCopySubresourceRegion(d.d3dCtx, st, 0, 0, 0, 0, src.d3dTex, 0, &box)
+			op.stagingTex = st
+			op.meta = newMeta
+			op.submitSeq = submitSeq
+			return nil
+		}
+	}
+
+	if len(dst.readbackOps) >= maxPendingReadbackOps && allReadbackOpsCompleted(dst.readbackOps, d.completedSeq) {
+		if err := d.collapseReadbackOpsLocked(dst); err != nil {
+			return err
+		}
+	}
+	st, err := d.createStagingTexLocked(cp.extent.Width, cp.extent.Height, src.dxgiFormat)
+	if err != nil {
+		return err
+	}
+	ctxCopySubresourceRegion(d.d3dCtx, st, 0, 0, 0, 0, src.d3dTex, 0, &box)
+	dst.readbackOps = append(dst.readbackOps, readbackOp{
+		stagingTex: st,
+		meta:       newMeta,
+		submitSeq:  submitSeq,
+	})
 	return nil
+}
+
+func (d *Device) createStagingTexLocked(w, h, dxgiFmt uint32) (uintptr, error) {
+	td := d3d11Texture2DDesc{
+		Width: w, Height: h,
+		MipLevels: 1, ArraySize: 1, Format: dxgiFmt,
+		SampleDesc: dxgiSampleDesc{Count: 1}, Usage: d3d11UsageStaging, CPUAccessFlags: d3d11CPUAccessRead,
+	}
+	var st uintptr
+	var hr uint32
+	if d.hooks != nil && d.hooks.createTexture2D != nil {
+		hr = d.hooks.createTexture2D(d.d3dDev, &td, nil, &st)
+	} else {
+		hr = devCreateTexture2D(d.d3dDev, &td, nil, &st)
+	}
+	if int32(hr) < 0 || st == 0 {
+		d.recordHRFault("CreateTexture2D(staging)", hr)
+		return 0, d.Fault()
+	}
+	return st, nil
 }
 
 func (d *Device) dropOpenPassLocked(enc *encoderRes) {
@@ -779,7 +973,6 @@ func (d *Device) releaseEncoderContentsLocked(enc *encoderRes) {
 	}
 	enc.cmds = enc.cmds[:0]
 	enc.failed = false
-	enc.hasCopyToBuf = false
 }
 
 func (d *Device) releasePassContentsLocked(pass *renderPassRes) {
@@ -816,6 +1009,9 @@ func (d *Device) releaseCmdContentsLocked(cmd *recordedCmd) {
 	case cmdRenderPass:
 		d.releasePassContentsLocked(cmd.pass)
 		d.passPool = append(d.passPool, cmd.pass)
+	case cmdCopyTexToTex:
+		d.releaseRefLocked(cmd.texCopy.srcTex)
+		d.releaseRefLocked(cmd.texCopy.dstTex)
 	case cmdCopyTexToBuf:
 		d.releaseRefLocked(cmd.copy.srcTex)
 		d.releaseRefLocked(cmd.copy.dstBuf)

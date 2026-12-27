@@ -31,7 +31,7 @@ var (
 	iidID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [8]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
 )
 
-// Exact 47 active COM vtable slots used by Stage 1A (verified against
+// Exact 48 active COM vtable slots used by Stage 1B (verified against
 // testdata/abi_oracle_snapshot.json in TestWindowsActiveCOMSlotsMatchOracle).
 const (
 	slotIUnknownQueryInterface uintptr = 0
@@ -60,28 +60,29 @@ const (
 	slotID3D11DeviceGetDeviceRemovedReason  uintptr = 39
 	slotID3D11Device5CreateFence            uintptr = 68
 
-	slotID3D11CtxVSSetConstantBuffers  uintptr = 7
-	slotID3D11CtxPSSetShaderResources  uintptr = 8
-	slotID3D11CtxPSSetShader           uintptr = 9
-	slotID3D11CtxPSSetSamplers         uintptr = 10
-	slotID3D11CtxVSSetShader           uintptr = 11
-	slotID3D11CtxMap                   uintptr = 14
-	slotID3D11CtxUnmap                 uintptr = 15
-	slotID3D11CtxIASetInputLayout      uintptr = 17
-	slotID3D11CtxIASetVertexBuffers    uintptr = 18
-	slotID3D11CtxDrawInstanced         uintptr = 21
-	slotID3D11CtxIASetPrimitiveTopo    uintptr = 24
-	slotID3D11CtxOMSetRenderTargets    uintptr = 33
-	slotID3D11CtxOMSetBlendState       uintptr = 35
-	slotID3D11CtxOMSetDepthStencil     uintptr = 36
-	slotID3D11CtxRSSetState            uintptr = 43
-	slotID3D11CtxRSSetViewports        uintptr = 44
-	slotID3D11CtxRSSetScissorRects     uintptr = 45
-	slotID3D11CtxCopySubresourceRegion uintptr = 46
-	slotID3D11CtxUpdateSubresource     uintptr = 48
-	slotID3D11CtxClearRenderTargetView uintptr = 50
-	slotID3D11CtxFlush                 uintptr = 111
-	slotID3D11Ctx4Signal               uintptr = 147
+	slotID3D11CtxVSSetConstantBuffers   uintptr = 7
+	slotID3D11CtxPSSetShaderResources   uintptr = 8
+	slotID3D11CtxPSSetShader            uintptr = 9
+	slotID3D11CtxPSSetSamplers          uintptr = 10
+	slotID3D11CtxVSSetShader            uintptr = 11
+	slotID3D11CtxMap                    uintptr = 14
+	slotID3D11CtxUnmap                  uintptr = 15
+	slotID3D11CtxIASetInputLayout       uintptr = 17
+	slotID3D11CtxIASetVertexBuffers     uintptr = 18
+	slotID3D11CtxDrawInstanced          uintptr = 21
+	slotID3D11CtxIASetPrimitiveTopo     uintptr = 24
+	slotID3D11CtxOMSetRenderTargets     uintptr = 33
+	slotID3D11CtxOMSetBlendState        uintptr = 35
+	slotID3D11CtxOMSetDepthStencil      uintptr = 36
+	slotID3D11CtxRSSetState             uintptr = 43
+	slotID3D11CtxRSSetViewports         uintptr = 44
+	slotID3D11CtxRSSetScissorRects      uintptr = 45
+	slotID3D11CtxCopySubresourceRegion  uintptr = 46
+	slotID3D11CtxUpdateSubresource      uintptr = 48
+	slotID3D11CtxClearRenderTargetView  uintptr = 50
+	slotID3D11CtxFlush                  uintptr = 111
+	slotID3D11Ctx1VSSetConstantBuffers1 uintptr = 119
+	slotID3D11Ctx4Signal                uintptr = 147
 
 	slotID3D11FenceGetCompletedValue    uintptr = 8
 	slotID3D11FenceSetEventOnCompletion uintptr = 9
@@ -145,6 +146,7 @@ var (
 		"ID3D11DeviceContext.UpdateSubresource":      int(slotID3D11CtxUpdateSubresource),
 		"ID3D11DeviceContext.ClearRenderTargetView":  int(slotID3D11CtxClearRenderTargetView),
 		"ID3D11DeviceContext.Flush":                  int(slotID3D11CtxFlush),
+		"ID3D11DeviceContext1.VSSetConstantBuffers1": int(slotID3D11Ctx1VSSetConstantBuffers1),
 		"ID3D11DeviceContext4.Signal":                int(slotID3D11Ctx4Signal),
 		"ID3D11Fence.GetCompletedValue":              int(slotID3D11FenceGetCompletedValue),
 		"ID3D11Fence.SetEventOnCompletion":           int(slotID3D11FenceSetEventOnCompletion),
@@ -526,6 +528,14 @@ func dev5CreateFence(dev5 uintptr, initial uint64, flags uint32, iid *windows.GU
 
 func ctxVSSetConstantBuffers(ctx uintptr, start, num uint32, bufs *uintptr) {
 	_, _, _ = syscall.SyscallN(comVtableFn(ctx, slotID3D11CtxVSSetConstantBuffers), ctx, uintptr(start), uintptr(num), uintptr(unsafe.Pointer(bufs)))
+}
+
+func ctx1VSSetConstantBuffers1(ctx1 uintptr, start, num uint32, bufs *uintptr, firstConst, numConst *uint32) {
+	_, _, _ = syscall.SyscallN(
+		comVtableFn(ctx1, slotID3D11Ctx1VSSetConstantBuffers1),
+		ctx1, uintptr(start), uintptr(num),
+		uintptr(unsafe.Pointer(bufs)), uintptr(unsafe.Pointer(firstConst)), uintptr(unsafe.Pointer(numConst)),
+	)
 }
 
 func ctxPSSetShaderResources(ctx uintptr, start, num uint32, srvs *uintptr) {

@@ -688,21 +688,24 @@ func syncRichVisualsFromStyle(tc *textCold, th *Theme) (paintDirty, summaryDirty
 }
 
 func (t *treeStore) reconcilePlainTextCold(st *phase1State, node *RenderNode, c *nodeCold, content string) {
+	detachedLinks := false
+	if len(node.children) > 0 {
+		for _, old := range node.children {
+			st.queueSubtreeDetach(old)
+		}
+		clear(node.children)
+		node.children = nil
+		t.ids.dirty = true
+		detachedLinks = true
+	}
 	if c.text == nil {
 		c.text = &textCold{content: content}
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
-	if c.text.rich != nil {
+	if c.text.rich != nil || detachedLinks {
 		c.text.content = content
 		c.text.rich = nil
-		if len(node.children) > 0 {
-			for _, old := range node.children {
-				st.queueSubtreeDetach(old)
-			}
-			node.children = nil
-			t.ids.dirty = true
-		}
 		c.text.para = nil
 		if t.layout != nil && node.layoutID != invalidLayoutID {
 			t.layout.MarkDirty(node.layoutID)

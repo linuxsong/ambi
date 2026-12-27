@@ -8,9 +8,17 @@ import (
 	"github.com/linuxsong/ambi/dev"
 )
 
+func assertVerifyIncremental(t *testing.T, h *dev.Headless, step string) {
+	t.Helper()
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("%s: VerifyIncremental failed: %v", step, err)
+	}
+}
+
 func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 	isPrivate := core.NewState(false)
 	showExtra := core.NewState(false)
+	plainMode := core.NewState(false)
 	narrow := core.NewState(false)
 	dark := core.NewState(false)
 	scrollCtrl := core.NewScrollController()
@@ -31,21 +39,26 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 		if maxLines > 0 {
 			st = core.NewStyle().Width(width).MaxLines(maxLines).Build()
 		}
-		spans := []core.TextSpan{
-			core.Span("Read ").AlternativeText("Read "),
-			core.Span("guide").Bold().SemanticRole(core.SpanRoleStrong).
-				Background(core.ColorSurface).Border(1, core.ColorBorder).Radius(4).PaddingX(3).
-				Link(func(*core.Cx) { linkClicks++ }).Href("https://example.com/guide"),
+		var docEl *core.TextElement
+		if plainMode.Get(cx) {
+			docEl = core.Text("plain fallback text").Style(st).ID("doc")
+		} else {
+			spans := []core.TextSpan{
+				core.Span("Read ").AlternativeText("Read "),
+				core.Span("guide").Bold().SemanticRole(core.SpanRoleStrong).
+					Background(core.ColorSurface).Border(1, core.ColorBorder).Radius(4).PaddingX(3).
+					Link(func(*core.Cx) { linkClicks++ }).Href("https://example.com/guide"),
+			}
+			if showExtra.Get(cx) {
+				spans = append(spans,
+					core.Span(" and "),
+					core.Span("spec").Mono().SemanticRole(core.SpanRoleCode).Href("https://example.com/spec"),
+				)
+			}
+			docEl = core.Rich(spans...).Style(st).ID("doc")
 		}
-		if showExtra.Get(cx) {
-			spans = append(spans,
-				core.Span(" and "),
-				core.Span("spec").Mono().SemanticRole(core.SpanRoleCode).Href("https://example.com/spec"),
-			)
-		}
-		richEl := core.Rich(spans...).Style(st).ID("doc")
 		if isPrivate.Get(cx) {
-			richEl = richEl.Private()
+			docEl = docEl.Private()
 		}
 		var theme *core.Theme
 		if dark.Get(cx) {
@@ -66,7 +79,7 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 					Controller: scrollCtrl,
 					Child: core.Column(
 						core.Div().Style(core.NewStyle().Width(280).Height(20).Build()),
-						richEl,
+						docEl,
 						core.Div().Style(core.NewStyle().Width(280).Height(160).Build()),
 					),
 				}).Style(core.NewStyle().Width(300).Height(90).Build()),
@@ -92,6 +105,7 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 	)
 	defer h.Close()
 	h.App().OnError(func(err error) { reported = append(reported, err) })
+	assertVerifyIncremental(t, h, "initial frame")
 
 	// 1. SemanticTree and AccessibilityTree projection.
 	docSem, ok := h.Find("doc")
@@ -109,22 +123,27 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 
 	// 2. Tab + Enter activates link; Space does not activate and bubbles.
 	h.Press(core.KeyTab)
+	assertVerifyIncremental(t, h, "KeyTab")
 	h.Press(core.KeySpace)
+	assertVerifyIncremental(t, h, "KeySpace")
 	if linkClicks != 0 || parentSpaces != 1 {
 		t.Fatalf("KeySpace on link mismatch: clicks=%d spaces=%d", linkClicks, parentSpaces)
 	}
 	h.Press(core.KeyEnter)
+	assertVerifyIncremental(t, h, "KeyEnter")
 	if linkClicks != 1 {
 		t.Fatalf("KeyEnter on link mismatch: clicks=%d", linkClicks)
 	}
 
 	// 3. Scroll + click link inside active overlay.
 	h.Scroll(60, 40, 0, 12)
+	assertVerifyIncremental(t, h, "Scroll")
 	ovLinkSem, ok := h.Find("ov-doc/link0")
 	if !ok || ovLinkSem.Bounds().Empty() {
 		t.Fatal("expected visible ov-doc/link0 in active overlay")
 	}
 	h.ClickAt(ovLinkSem.Bounds().Center())
+	assertVerifyIncremental(t, h, "Overlay click")
 	if ovClicks != 1 {
 		t.Fatalf("overlay link click = %d, want 1", ovClicks)
 	}
@@ -133,6 +152,7 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 	showExtra.Set(true)
 	dark.Set(true)
 	h.Frame()
+	assertVerifyIncremental(t, h, "add span + theme switch")
 	specLink, ok := h.Find("doc/link1")
 	if !ok || specLink.Value() != "https://example.com/spec" {
 		t.Fatalf("doc/link1 mismatch: ok=%v val=%q", ok, specLink.Value())
@@ -140,6 +160,7 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 	if err := h.ClickPath("doc/link1"); err != nil {
 		t.Fatalf("ClickPath(doc/link1) failed: %v", err)
 	}
+	assertVerifyIncremental(t, h, "ClickPath doc/link1")
 	if len(reported) == 0 || !errors.Is(reported[len(reported)-1], core.ErrUnsupported) {
 		t.Fatalf("expected core.ErrUnsupported from href-only link, got %v", reported)
 	}
@@ -147,6 +168,7 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 	// 5. Dynamic Private toggle + Redacted() COW verification.
 	isPrivate.Set(true)
 	h.Frame()
+	assertVerifyIncremental(t, h, "Private toggle")
 	origSem := h.SemanticTree()
 	redSem := origSem.Redacted()
 	redDoc, _ := redSem.Find("doc")
@@ -158,15 +180,37 @@ func TestHeadlessRichTextEndToEndWithOracle(t *testing.T) {
 		t.Fatalf("original immutable SemanticTree mutated by Redacted(): count=%d", origDoc.InlineSemanticCount())
 	}
 
-	// 6. Narrow + MaxLines(1) truncation collapses links, restoring width revives them cleanly.
+	// 6. Narrow + MaxLines(1) truncation collapses links (triggering ADR-100 focus recovery), restoring width revives them cleanly.
 	narrow.Set(true)
-	h.Frame()
+	h.Settle()
+	assertVerifyIncremental(t, h, "narrow truncate")
 	if _, found := h.Find("doc/link1"); found {
 		t.Fatal("truncated doc/link1 must disappear from SemanticTree")
 	}
 	narrow.Set(false)
-	h.Frame()
+	h.Settle()
+	assertVerifyIncremental(t, h, "restore width")
 	if _, found := h.Find("doc/link1"); !found {
 		t.Fatal("restored doc/link1 must reappear in SemanticTree")
+	}
+
+	// 7. Rich(linked) -> Text("plain") -> Rich(linked) round-trip under Oracle (guards P1-1).
+	plainMode.Set(true)
+	h.Settle()
+	assertVerifyIncremental(t, h, "Rich(linked)->Text")
+	if _, found := h.Find("doc/link0"); found {
+		t.Fatal("Rich(linked)->Text must remove doc/link0 from SemanticTree")
+	}
+	plainMode.Set(false)
+	h.Settle()
+	assertVerifyIncremental(t, h, "Text->Rich(linked)")
+	if _, found := h.Find("doc/link0"); !found {
+		t.Fatal("Text->Rich(linked) must restore doc/link0 in SemanticTree")
+	}
+
+	// 8. Verify h.Errors() contains ONLY the expected core.ErrUnsupported from href-only activation.
+	errs := h.Errors()
+	if len(errs) != 1 || !errors.Is(errs[0], core.ErrUnsupported) {
+		t.Fatalf("h.Errors() = %v, want single core.ErrUnsupported", errs)
 	}
 }

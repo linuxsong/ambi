@@ -3,6 +3,7 @@
 package core
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -525,6 +526,133 @@ func TestRichLinkHoverSwitchZeroAllocs(t *testing.T) {
 	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
 		t.Fatalf("rich link press/release caused renders/layouts: R %d->%d L %d->%d",
 			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+
+	// Fast-path boundary: exactly 16 boxed link runs on one line must stay 0 allocs/op on hover & press.
+	spans16 := make([]TextSpan, 16)
+	for i := range spans16 {
+		spans16[i] = Span("L"+strconv.Itoa(i)).
+			Link(func(*Cx) {}).
+			Background(RGB(0xeef5ff)).
+			Border(1, RGB(0x4477aa)).
+			Radius(2)
+	}
+	hc16 := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 Rich(spans16...).Style(NewStyle().Width(900).Build()).ID("rich16"),
+		Width:                960,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc16.Close()
+	pipe16 := hc16.win.pipeline
+	tree16 := pipe16.tree
+	lk16A := tree16.arena.resolve(tree16.ids.resolveByPath("rich16/link0"))
+	lk16B := tree16.arena.resolve(tree16.ids.resolveByPath("rich16/link15"))
+	if lk16A == nil || lk16B == nil || len(lk16A.cold.textLink.hits) == 0 || len(lk16B.cold.textLink.hits) == 0 {
+		t.Fatal("expected 16-link boundary hits")
+	}
+	pt16A := lk16A.cold.textLink.hits[0].Center()
+	pt16B := lk16B.cold.textLink.hits[0].Center()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt16A})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt16A})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt16A})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt16B})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt16A})
+	pipe16.runFrame()
+
+	r16Before := pipe16.counters.Renders
+	l16Before := pipe16.counters.Layouts
+	flip16 := false
+	hoverAllocs16 := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe16.counters.Paints
+		flip16 = !flip16
+		pt := pt16A
+		if flip16 {
+			pt = pt16B
+		}
+		hc16.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe16.runFrame()
+		if pipe16.counters.Paints != prevPaints+1 {
+			t.Fatalf("16-boxed-link hover Paints did not advance by 1: %d -> %d", prevPaints, pipe16.counters.Paints)
+		}
+	})
+	if hoverAllocs16 != 0 {
+		t.Fatalf("16-boxed-link hover switch allocated %v allocs/op, want 0", hoverAllocs16)
+	}
+	if pipe16.counters.Renders != r16Before || pipe16.counters.Layouts != l16Before {
+		t.Fatalf("16-boxed-link hover switch caused renders/layouts: R %d->%d L %d->%d",
+			r16Before, pipe16.counters.Renders, l16Before, pipe16.counters.Layouts)
+	}
+
+	// Steady press/release on already-focused link 0 among 16 boxed link runs must also stay 0 allocs/op.
+	hc16.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt16A})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt16A})
+	pipe16.runFrame()
+	hc16.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt16A})
+	pipe16.runFrame()
+	r16Before = pipe16.counters.Renders
+	l16Before = pipe16.counters.Layouts
+	pressAllocs16 := testing.AllocsPerRun(100, func() {
+		hc16.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt16A})
+		pipe16.runFrame()
+		hc16.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt16A})
+		pipe16.runFrame()
+	})
+	if pressAllocs16 != 0 {
+		t.Fatalf("16-boxed-link press/release allocated %v allocs/op, want 0", pressAllocs16)
+	}
+	if pipe16.counters.Renders != r16Before || pipe16.counters.Layouts != l16Before {
+		t.Fatalf("16-boxed-link press/release caused renders/layouts: R %d->%d L %d->%d",
+			r16Before, pipe16.counters.Renders, l16Before, pipe16.counters.Layouts)
+	}
+
+	// Slow-path boundary (17 boxed link runs): overflows 16-entry inline buffers cleanly and hits link 16.
+	clicks17 := 0
+	spans17 := make([]TextSpan, 17)
+	for i := range spans17 {
+		idx := i
+		spans17[i] = Span("S"+strconv.Itoa(i)).
+			Link(func(*Cx) {
+				if idx == 16 {
+					clicks17++
+				}
+			}).
+			Background(RGB(0xf5f5ff)).
+			Border(1, RGB(0x4455aa))
+	}
+	hc17 := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 Rich(spans17...).Style(NewStyle().Width(960).Build()).ID("rich17"),
+		Width:                1020,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc17.Close()
+	tree17 := hc17.win.pipeline.tree
+	lk17Last := tree17.arena.resolve(tree17.ids.resolveByPath("rich17/link16"))
+	if lk17Last == nil || len(lk17Last.cold.textLink.hits) == 0 {
+		t.Fatal("expected 17th link (slow path) placed with valid hit rect")
+	}
+	pt17 := lk17Last.cold.textLink.hits[0].Center()
+	if hit := hitTestTree(tree17, pt17); hit != lk17Last {
+		t.Fatalf("17th link hit-test got %+v, want %+v", hit, lk17Last)
+	}
+	hc17.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt17})
+	hc17.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt17})
+	hc17.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt17})
+	hc17.win.pipeline.runFrame()
+	if clicks17 != 1 {
+		t.Fatalf("17th link slow-path click = %d, want 1", clicks17)
 	}
 }
 

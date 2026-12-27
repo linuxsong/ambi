@@ -17,8 +17,9 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func newTestHeadlessRich(root Element, w, h, scale float32) *headlessCore {
-	return newHeadlessCore(corebridge.HeadlessConfig{
+func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32) *headlessCore {
+	t.Helper()
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
 		Root:                 root,
 		Width:                w,
 		Height:               h,
@@ -27,6 +28,19 @@ func newTestHeadlessRich(root Element, w, h, scale float32) *headlessCore {
 		VerifyIncremental:    true,
 		VerifyIncrementalSet: true,
 	})
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		hc.Close()
+		t.Fatalf("initial frame VerifyIncremental failed: %v", err)
+	}
+	return hc
+}
+
+func runRichFrame(t *testing.T, hc *headlessCore) {
+	t.Helper()
+	hc.win.pipeline.runFrame()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("VerifyIncremental failed after runFrame: %v", err)
+	}
 }
 
 func findRichNodeByPath(tree *treeStore, idPath string) *RenderNode {
@@ -125,7 +139,7 @@ func TestRichSpanCOWUnderlineAndLangRunMaterialization(t *testing.T) {
 			Span(" normal").FontFamily(FontFamilies(FontSansSerif)),
 		).ID("rich")
 	})
-	hc := newTestHeadlessRich(root, 400, 120, 2)
+	hc := newTestHeadlessRich(t, root, 400, 120, 2)
 	defer hc.Close()
 	rn := findRichNodeByPath(hc.win.pipeline.tree, "rich")
 	if rn == nil || rn.cold == nil || rn.cold.text == nil || rn.cold.text.rich == nil {
@@ -145,7 +159,7 @@ func TestRichSpanCOWUnderlineAndLangRunMaterialization(t *testing.T) {
 	}
 	prevPara := rn.cold.text.para
 	langState.Set("zh-Hant")
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if rn.cold.text.rich.runsScratch[0].Lang != "zh-Hant" {
 		t.Fatalf("Lang run not updated: got %q", rn.cold.text.rich.runsScratch[0].Lang)
 	}
@@ -153,21 +167,26 @@ func TestRichSpanCOWUnderlineAndLangRunMaterialization(t *testing.T) {
 		t.Fatal("changing only Span.Lang must trigger metricsDirty and rebuild paragraph")
 	}
 
-	// 3. Ellipsis g.Run == len(spans) safety and 5-state underline priority matrix.
+	// 3. Ellipsis g.Run == len(spans) safety, 5-state underline priority, and explicit TextColor link priority.
 	hostDashed := NewStyle().Width(520).Underline(UnderlineDashed).TextColor(RGB(0x222222)).Build()
+	explicitLinkCol := RGB(0x9933cc)
 	hoverLinkRef := NewRef()
-	disabledHost := NewStyle().Width(520).Build()
-	hcUL := newTestHeadlessRich(
+	disabledHost := NewStyle().Width(520).TextColor(RGB(0x555555)).Build()
+	hcUL := newTestHeadlessRich(t,
 		Column(
 			Rich(
 				Span("inherit "),
 				Span("none ").Underline(UnderlineNone),
 				Span("dotted ").Underline(UnderlineDotted),
 				Span("solid ").Underline(UnderlineSolid),
-				Span("link-none").Underline(UnderlineNone).Link(func(*Cx) {}),
+				Span("link-none ").Underline(UnderlineNone).Link(func(*Cx) {}),
+				Span("link-col").TextColor(explicitLinkCol).Underline(UnderlineNone).Link(func(*Cx) {}),
 			).Style(hostDashed).ID("ul-row").Ref(hoverLinkRef),
 			Div().Disabled(true).Child(
-				Rich(Span("disabled-link").Underline(UnderlineNone).Link(func(*Cx) {})).Style(disabledHost).ID("dis-row"),
+				Rich(
+					Span("disabled-link ").Underline(UnderlineNone).Link(func(*Cx) {}),
+					Span("disabled-col").TextColor(explicitLinkCol).Underline(UnderlineNone).Link(func(*Cx) {}),
+				).Style(disabledHost).ID("dis-row"),
 			),
 			Rich(
 				Span("very long truncated rich text that definitely overflows a narrow width box"),
@@ -180,21 +199,23 @@ func TestRichSpanCOWUnderlineAndLangRunMaterialization(t *testing.T) {
 	ulNode := findRichNodeByPath(hcUL.win.pipeline.tree, "ul-row")
 	res := ulNode.cold.text.rich.resolved
 	if res[0].underline != UnderlineDashed || res[1].underline != UnderlineNone ||
-		res[2].underline != UnderlineDotted || res[3].underline != UnderlineSolid || res[4].underline != UnderlineNone {
+		res[2].underline != UnderlineDotted || res[3].underline != UnderlineSolid ||
+		res[4].underline != UnderlineNone || res[5].underline != UnderlineNone {
 		t.Fatalf("unexpected resolved underline matrix: %+v", res)
 	}
 
 	// Verify hot link overrides explicit Underline(UnderlineNone) with UnderlineSolid.
 	linkNode := findRichNodeByPath(hcUL.win.pipeline.tree, "ul-row/link0")
-	if linkNode == nil || len(linkNode.cold.textLink.hits) == 0 {
-		t.Fatal("expected ul-row/link0 with non-empty hits")
+	linkColNode := findRichNodeByPath(hcUL.win.pipeline.tree, "ul-row/link1")
+	if linkNode == nil || len(linkNode.cold.textLink.hits) == 0 || linkColNode == nil || len(linkColNode.cold.textLink.hits) == 0 {
+		t.Fatal("expected ul-row/link0 and ul-row/link1 with non-empty hits")
 	}
-	_, ulCold, _ := resolveRichRunPaintStyle(ulNode, ulNode.cold.text, 4, false)
-	if ulCold != UnderlineNone {
-		t.Fatalf("non-hot link with explicit UnderlineNone got %v, want UnderlineNone", ulCold)
+	colAccent, ulCold, _ := resolveRichRunPaintStyle(ulNode, ulNode.cold.text, 4, false)
+	if ulCold != UnderlineNone || colAccent != toSceneColor(ulNode.cold.text.rich.accentColor) {
+		t.Fatalf("non-hot default link got col=%+v ul=%v, want accentColor and UnderlineNone", colAccent, ulCold)
 	}
 	hcUL.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: linkNode.cold.textLink.hits[0].Center()})
-	hcUL.win.pipeline.runFrame()
+	runRichFrame(t, hcUL)
 	colHot, ulHot, _ := resolveRichRunPaintStyle(ulNode, ulNode.cold.text, 4, false)
 	if ulHot != UnderlineSolid {
 		t.Fatalf("hot link must force UnderlineSolid even with UnderlineNone, got %v", ulHot)
@@ -203,11 +224,27 @@ func TestRichSpanCOWUnderlineAndLangRunMaterialization(t *testing.T) {
 		t.Fatalf("hot link color = %+v, want linkHoverColor %+v", colHot, ulNode.cold.text.rich.linkHoverColor)
 	}
 
-	// Disabled link drops back to host text color and never shows hot underline.
+	// Verify color priority: disabled > explicit TextColor > hover > accent.
+	wantExplicitCol := toSceneColor(explicitLinkCol.Resolve(hcUL.app.Theme()))
+	colExpCold, ulExpCold, _ := resolveRichRunPaintStyle(ulNode, ulNode.cold.text, 5, false)
+	if colExpCold != wantExplicitCol || ulExpCold != UnderlineNone {
+		t.Fatalf("non-hot explicit TextColor link got col=%+v ul=%v, want explicit %+v & UnderlineNone", colExpCold, ulExpCold, wantExplicitCol)
+	}
+	hcUL.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: linkColNode.cold.textLink.hits[0].Center()})
+	runRichFrame(t, hcUL)
+	colExpHot, ulExpHot, _ := resolveRichRunPaintStyle(ulNode, ulNode.cold.text, 5, false)
+	if colExpHot != wantExplicitCol || ulExpHot != UnderlineSolid {
+		t.Fatalf("hot explicit TextColor link must keep explicit color and force UnderlineSolid: got col=%+v ul=%v", colExpHot, ulExpHot)
+	}
+
+	// Disabled link drops back to host text color (beating explicit TextColor, hover, and accent) and never shows hot underline.
 	disNode := findRichNodeByPath(hcUL.win.pipeline.tree, "dis-row")
+	wantDisHost := toSceneColor(disNode.cold.text.color)
 	colDis, ulDis, _ := resolveRichRunPaintStyle(disNode, disNode.cold.text, 0, true)
-	if colDis != toSceneColor(disNode.cold.text.color) || ulDis != UnderlineNone {
-		t.Fatalf("disabled link got col=%+v ul=%v, want host color and UnderlineNone", colDis, ulDis)
+	colDisExp, ulDisExp, _ := resolveRichRunPaintStyle(disNode, disNode.cold.text, 1, true)
+	if colDis != wantDisHost || ulDis != UnderlineNone || colDisExp != wantDisHost || ulDisExp != UnderlineNone {
+		t.Fatalf("disabled link must drop to host color %+v and UnderlineNone: plain=(%+v,%v) explicit=(%+v,%v)",
+			wantDisHost, colDis, ulDis, colDisExp, ulDisExp)
 	}
 
 	// Verify truncated ellipsis glyph has g.Run == len(spans) and safely falls back to host style.
@@ -249,7 +286,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 			ID("box-rich")
 	})
 
-	hc := newTestHeadlessRich(root, 400, 200, 1)
+	hc := newTestHeadlessRich(t, root, 400, 200, 1)
 	defer hc.Close()
 	fonts := hc.win.pipeline.fonts
 	rn := findRichNodeByPath(hc.win.pipeline.tree, "box-rich")
@@ -257,13 +294,13 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 		t.Fatalf("expected initial resolved rich visuals with visible box on frame 1")
 	}
 	// Run one steady frame so PaintBindings short-circuit path would be armed.
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	shapesBase := fonts.ShapeCalls()
 
 	// Mutate box color/underline with PaddingX == 0 -> ShapeCalls == 0.
 	bgState.Set(RGB(0xaaeeff))
 	ulState.Set(UnderlineDotted)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if got := fonts.ShapeCalls(); got != shapesBase {
 		t.Fatalf("PaddingX==0 visual change shaped text: %d -> %d", shapesBase, got)
 	}
@@ -273,7 +310,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 
 	// Pure linksDirty transition (span becomes link without metric change) -> ShapeCalls == 0 and valid link hits.
 	linkEnabled.Set(true)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if got := fonts.ShapeCalls(); got != shapesBase {
 		t.Fatalf("pure linksDirty shaped text: %d -> %d", shapesBase, got)
 	}
@@ -282,20 +319,42 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 		t.Fatalf("linksDirty did not place link hits/focusable: %+v", lk)
 	}
 
+	// Mutating dynamic PaintBindings TextColor updates uncolored span color with ShapeCalls == 0.
+	nextHostColor := RGB(0x557799)
+	dynColor.Set(nextHostColor)
+	runRichFrame(t, hc)
+	if got := fonts.ShapeCalls(); got != shapesBase {
+		t.Fatalf("PaintBindings TextColor update shaped text: %d -> %d", shapesBase, got)
+	}
+	wantDynCol := toSceneColor(nextHostColor.Resolve(hc.app.Theme()))
+	if gotCol, _, _ := resolveRichRunPaintStyle(rn, rn.cold.text, 0, false); gotCol != wantDynCol {
+		t.Fatalf("uncolored span did not inherit updated PaintBindings TextColor: got %+v want %+v", gotCol, wantDynCol)
+	}
+	sawDynGlyph := false
+	for _, g := range hc.win.pipeline.render.presentedScene().Glyphs {
+		if g.Color == wantDynCol {
+			sawDynGlyph = true
+			break
+		}
+	}
+	if !sawDynGlyph {
+		t.Fatalf("presented scene missing glyphs painted with updated PaintBindings TextColor %+v", wantDynCol)
+	}
+
 	// Dynamic theme switch (Light -> Dark) updates semantic colors with 0 extra layout/shape.
 	semRoot := Func(func(cx *Cx) Element {
 		return Rich(
 			Span("token").Background(ColorSurface).Border(1, ColorBorder).TextColor(ColorAccent),
 		).Style(NewStyle().Width(240).Build()).ID("theme-rich")
 	})
-	hcTheme := newTestHeadlessRich(semRoot, 300, 120, 1)
+	hcTheme := newTestHeadlessRich(t, semRoot, 300, 120, 1)
 	defer hcTheme.Close()
 	thNode := findRichNodeByPath(hcTheme.win.pipeline.tree, "theme-rich")
 	lightBg := thNode.cold.text.rich.resolved[0].bgColor
 	layoutsBefore := hcTheme.win.pipeline.counters.Layouts
 	shapesBefore := hcTheme.win.pipeline.fonts.ShapeCalls()
 	hcTheme.app.SetTheme(DarkTheme())
-	hcTheme.win.pipeline.runFrame()
+	runRichFrame(t, hcTheme)
 	darkBg := thNode.cold.text.rich.resolved[0].bgColor
 	if darkBg == lightBg {
 		t.Fatalf("theme switch did not re-resolve span semantic bg: %+v", darkBg)
@@ -306,7 +365,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 	}
 
 	// 2. PaddingX > 0 wrap across 3 lines + Bidi split + truncation -> AddBorderQuad open edges & AddQuad closed.
-	hcWrap := newTestHeadlessRich(
+	hcWrap := newTestHeadlessRich(t,
 		Column(
 			Rich(
 				Span("alpha beta gamma delta epsilon zeta eta theta iota kappa").
@@ -343,7 +402,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 		for i := range spans {
 			spans[i] = Span("a").Background(RGB(0xddeeff)).Border(1, RGB(0x334455))
 		}
-		hcCap := newTestHeadlessRich(
+		hcCap := newTestHeadlessRich(t,
 			Rich(spans...).Style(NewStyle().Width(800).Build()).ID("cap"),
 			900, 100, 1,
 		)
@@ -358,7 +417,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 		for i := range spans {
 			spans[i] = Span("w ").Background(RGB(0xeef5dd)).Border(1, RGB(0x446622))
 		}
-		hcTrunc := newTestHeadlessRich(
+		hcTrunc := newTestHeadlessRich(t,
 			Rich(spans...).Style(NewStyle().Width(120).MaxLines(1).Build()).ID("trunc"),
 			200, 80, 1,
 		)
@@ -372,7 +431,7 @@ func TestRichBoxSliceWrapBidiAndSlowPaths(t *testing.T) {
 
 func TestRichTwoPassOrderGreekingUnderlineClipAndCombining(t *testing.T) {
 	// 1. Two-pass ordering: all decoration box quads precede all glyph commands across multiple lines.
-	hcOrder := newTestHeadlessRich(
+	hcOrder := newTestHeadlessRich(t,
 		Rich(
 			Span("first line words with box ").Background(RGB(0xffeedd)).PaddingY(4),
 			Span("second line words with box").Background(RGB(0xddeeff)).PaddingY(4),
@@ -438,7 +497,7 @@ func TestRichTwoPassOrderGreekingUnderlineClipAndCombining(t *testing.T) {
 
 	// 3. Ellipsis excluded from underline, 50,000px dashed/dotted clipped to O(clipW/step), combining marks, transparent host + visible span, inkBounds expansion.
 	longText := strings.Repeat("abcdefghij", 800)
-	hcLong := newTestHeadlessRich(
+	hcLong := newTestHeadlessRich(t,
 		Column(
 			Div().Style(NewStyle().Width(200).Height(40).OverflowHidden().Build()).Child(
 				Rich(
@@ -448,7 +507,7 @@ func TestRichTwoPassOrderGreekingUnderlineClipAndCombining(t *testing.T) {
 			),
 			Rich(
 				Span("e\u0301\u0327 a\u0300\u0302 שָׁלוֹם").Underline(UnderlineSolid).Strikethrough(),
-			).Style(NewStyle().Width(300).Build()).ID("combining"),
+			).Style(NewStyle().Width(300).Padding(16).Build()).ID("combining"),
 			Rich(
 				Span("host-transparent-span-visible").TextColor(RGB(0xcc2222)).Background(RGB(0xffeeee)).Underline(UnderlineSolid),
 			).Style(NewStyle().Width(280).TextColor(RGBA(0, 0)).Build()).ID("trans-host"),
@@ -493,10 +552,102 @@ func TestRichTwoPassOrderGreekingUnderlineClipAndCombining(t *testing.T) {
 	if transNode.inkBounds.Height <= 0 || transNode.inkBounds.Width < transNode.bounds.Width {
 		t.Fatalf("unexpected inkBounds on trans-host: ink=%+v bounds=%+v", transNode.inkBounds, transNode.bounds)
 	}
-	// Verify ellipsis does not receive underline quad extending across ellipsis glyph.
+	// Verify ellipsis does not receive underline quad extending across ellipsis glyph (P1-3 geometry proof).
 	truncNode := findRichNodeByPath(hcLong.win.pipeline.tree, "trunc-ul")
 	if !truncNode.cold.text.para.Truncated {
 		t.Fatal("expected trunc-ul to be truncated")
+	}
+	var scTrunc scene.Scene
+	scTrunc.Reset(400, 360, scene.Color{A: 1})
+	hcLong.win.pipeline.paintTextNode(&scTrunc, truncNode, 1)
+	truncLine := &truncNode.cold.text.para.Lines[0]
+	truncContentX, truncContentY, truncAvailW := textContentBox(truncNode)
+	truncOriginX, _, _, truncBaseY := richLineMetrics(truncNode.cold.text, truncLine, truncContentX, truncContentY, truncAvailW, 1)
+	var contentMaxX, ellipsisMinX float32
+	hasContentGlyph, hasEllipsisGlyph := false, false
+	for _, g := range truncLine.Glyphs {
+		gx0 := truncOriginX + g.X
+		gx1 := gx0 + g.Advance
+		if g.Cluster < truncLine.End {
+			if !hasContentGlyph || max(gx0, gx1) > contentMaxX {
+				contentMaxX = max(gx0, gx1)
+				hasContentGlyph = true
+			}
+		} else {
+			if !hasEllipsisGlyph || min(gx0, gx1) < ellipsisMinX {
+				ellipsisMinX = min(gx0, gx1)
+				hasEllipsisGlyph = true
+			}
+		}
+	}
+	if !hasContentGlyph || !hasEllipsisGlyph {
+		t.Fatalf("expected both content and ellipsis glyphs on trunc-ul: content=%v ellipsis=%v", hasContentGlyph, hasEllipsisGlyph)
+	}
+	truncULCount := 0
+	for _, q := range scTrunc.Quads {
+		if q.Bounds.Y > truncBaseY && q.Bounds.W > 0 {
+			truncULCount++
+			if q.Bounds.X+q.Bounds.W > ellipsisMinX+1e-3 || q.Bounds.X+q.Bounds.W > contentMaxX+1e-3 {
+				t.Fatalf("trunc-ul underline extended into ellipsis: quadRight=%v contentMaxX=%v ellipsisMinX=%v",
+					q.Bounds.X+q.Bounds.W, contentMaxX, ellipsisMinX)
+			}
+		}
+	}
+	if truncULCount == 0 {
+		t.Fatalf("expected at least one underline quad on trunc-ul, quads=%+v", scTrunc.Quads)
+	}
+
+	// Verify combining marks & RTL cluster envelope: underline and strikethrough quads cover full [minX, maxX].
+	combNode := findRichNodeByPath(hcLong.win.pipeline.tree, "combining")
+	var scComb scene.Scene
+	scComb.Reset(400, 360, scene.Color{A: 1})
+	hcLong.win.pipeline.paintTextNode(&scComb, combNode, 1)
+	combLine := &combNode.cold.text.para.Lines[0]
+	combContentX, combContentY, combAvailW := textContentBox(combNode)
+	combOriginX, _, _, combBaseY := richLineMetrics(combNode.cold.text, combLine, combContentX, combContentY, combAvailW, 1)
+	wantCombMinX, wantCombMaxX := glyphSliceSpanX(combLine.Glyphs, combOriginX, 1)
+	sawCombUL, sawCombStrike := false, false
+	for _, q := range scComb.Quads {
+		leftDiff := math.Abs(float64(q.Bounds.X - wantCombMinX))
+		rightDiff := math.Abs(float64((q.Bounds.X + q.Bounds.W) - wantCombMaxX))
+		if q.Bounds.Y > combBaseY {
+			sawCombUL = true
+			if leftDiff > 1e-3 || rightDiff > 1e-3 {
+				t.Fatalf("combining underline bounds [%v,%v] != cluster envelope [%v,%v]",
+					q.Bounds.X, q.Bounds.X+q.Bounds.W, wantCombMinX, wantCombMaxX)
+			}
+		} else if q.Bounds.Y < combBaseY {
+			sawCombStrike = true
+			if leftDiff > 1e-3 || rightDiff > 1e-3 {
+				t.Fatalf("combining strikethrough bounds [%v,%v] != cluster envelope [%v,%v]",
+					q.Bounds.X, q.Bounds.X+q.Bounds.W, wantCombMinX, wantCombMaxX)
+			}
+		}
+	}
+	if !sawCombUL || !sawCombStrike {
+		t.Fatalf("combining node missing underline or strikethrough quads: ul=%v strike=%v quads=%+v", sawCombUL, sawCombStrike, scComb.Quads)
+	}
+
+	// Direct unit verification of stripEllipsisGlyphs (head, tail, both, all, none) and glyphSliceSpanX negative offsets.
+	if got := stripEllipsisGlyphs([]text.Glyph{{Cluster: 5}, {Cluster: 1}, {Cluster: 2}}, 5); len(got) != 2 || got[0].Cluster != 1 {
+		t.Fatalf("stripEllipsisGlyphs head failed: %+v", got)
+	}
+	if got := stripEllipsisGlyphs([]text.Glyph{{Cluster: 1}, {Cluster: 2}, {Cluster: 5}}, 5); len(got) != 2 || got[1].Cluster != 2 {
+		t.Fatalf("stripEllipsisGlyphs tail failed: %+v", got)
+	}
+	if got := stripEllipsisGlyphs([]text.Glyph{{Cluster: 5}, {Cluster: 1}, {Cluster: 5}}, 5); len(got) != 1 || got[0].Cluster != 1 {
+		t.Fatalf("stripEllipsisGlyphs head+tail failed: %+v", got)
+	}
+	if got := stripEllipsisGlyphs([]text.Glyph{{Cluster: 5}, {Cluster: 6}}, 5); len(got) != 0 {
+		t.Fatalf("stripEllipsisGlyphs all-ellipsis failed: %+v", got)
+	}
+	negMinX, negMaxX := glyphSliceSpanX([]text.Glyph{
+		{X: 10, Advance: 6},
+		{X: 12, Advance: -8}, // negative advance extends left to 4
+		{X: 2, Advance: 0},   // negative-offset combining mark left of base
+	}, 20, 1)
+	if negMinX != 22 || negMaxX != 36 {
+		t.Fatalf("glyphSliceSpanX negative offset = [%v,%v], want [22,36]", negMinX, negMaxX)
 	}
 
 	// Verify extreme coordinate dotted/dashed underline completes immediately with bounded quads and zero-clip early return.
@@ -595,16 +746,16 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			runSecret := func(secret string) []byte {
-				hc := newTestHeadlessRich(tc.build(secret, nil), 260, 120, tc.scale)
+				hc := newTestHeadlessRich(t, tc.build(secret, nil), 260, 120, tc.scale)
 				defer hc.Close()
 				if lk := findRichNodeByPath(hc.win.pipeline.tree, "priv-link/link0"); lk != nil {
 					// Focus link via Tab and advance one extra frame so settled focusVisible paints the multi-rect focus ring.
 					hc.win.sendKey(KeyEvent{Key: KeyTab})
-					hc.win.pipeline.runFrame()
+					runRichFrame(t, hc)
 					if hc.win.focus.nodeID != lk.id || !hc.win.focus.focusVisible {
 						t.Fatalf("expected priv-link/link0 focused with focusVisible, got node=%d vis=%v", hc.win.focus.nodeID, hc.win.focus.focusVisible)
 					}
-					hc.win.pipeline.runFrame()
+					runRichFrame(t, hc)
 					scCheck := hc.win.pipeline.render.presentedScene()
 					focusCol := toSceneColor(hc.app.Theme().Focus.Resolve(hc.app.Theme()))
 					sawFocusRing := false
@@ -637,7 +788,7 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 		})
 	}
 	// Extra overhang proof at scale=2: bold negative-InkLeft 'W' secret in bright magenta leaves 0 magenta pixels.
-	hcOver := newTestHeadlessRich(
+	hcOver := newTestHeadlessRich(t,
 		Div().Style(NewStyle().SizeFull().Background(RGB(0xffffff)).Padding(6).Build()).Child(
 			Rich(Span("WWW-SECRET-WWW-ITALIC").Bold().Italic().TextColor(RGB(0xff00ff))).Private().Style(NewStyle().Width(120).Build()),
 		),
@@ -653,7 +804,7 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 	}
 
 	// Off-screen clipped Private Rich must not emit ghost 2x2 redaction quads.
-	hcOff := newTestHeadlessRich(
+	hcOff := newTestHeadlessRich(t,
 		Div().Style(NewStyle().Width(100).Height(30).OverflowHidden().Build()).Child(
 			Column(
 				Div().Style(NewStyle().Width(100).Height(80).Shrink(0).Build()),
@@ -677,7 +828,7 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 	// Dynamic PaintBindings Rich toggling Private() via applyDynamicDiffDirty immediately repaints Redact quad.
 	isPriv := NewState(false)
 	dynBg := NewState(RGB(0xeeeeee))
-	hcDynPriv := newTestHeadlessRich(
+	hcDynPriv := newTestHeadlessRich(t,
 		Func(func(cx *Cx) Element {
 			el := Rich(Span("dynamic-secret")).Style(NewStyle().Width(160).Build()).Paint(PaintBindings{Background: dynBg})
 			if isPriv.Get(cx) {
@@ -692,13 +843,13 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 		t.Fatal("non-private dynamic Rich should not have redaction initially")
 	}
 	isPriv.Set(true)
-	hcDynPriv.win.pipeline.runFrame()
+	runRichFrame(t, hcDynPriv)
 	if !hcDynPriv.win.pipeline.render.presentedScene().HasRedaction() {
 		t.Fatal("toggling Private() on dynamic Rich must mark dirtyPaint and emit Redact quad")
 	}
 
 	// Mode A: Private Rich inside ErrorBoundary fallback is 0x0 redacted with zero glyphs, boxes, or links.
-	hcModeA := newTestHeadlessRich(
+	hcModeA := newTestHeadlessRich(t,
 		ErrorBoundary(
 			func(*Cx) Element { panic("boom") },
 			func(error, func()) Element {
@@ -739,6 +890,25 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 	if semH2, ok := hcModeA.win.pipeline.tree.sem.tree.Find("fb-h2"); !ok || semH2.InlineSemanticCount() != 0 || semH2.Level() != 2 {
 		t.Fatalf("Mode A redacted heading Rich must preserve level=2 while clearing inlineSemantics: ok=%v count=%d level=%d", ok, semH2.InlineSemanticCount(), semH2.Level())
 	}
+	// Mode A redacted link must be absent from both SemanticTree and AccessibilityTree.
+	if _, found := hcModeA.win.pipeline.tree.sem.tree.Find("fb-priv/link0"); found {
+		t.Fatal("Mode A redacted link must not appear in SemanticTree")
+	}
+	hcModeA.win.pipeline.tree.sem.axEnabled = true
+	hcModeA.win.pipeline.runSemanticsExportPhase(hcModeA.win.pipeline.tree.rootNode(), 240, 120, true)
+	var walkAX func(*platform.AXNode)
+	walkAX = func(ax *platform.AXNode) {
+		if ax == nil {
+			return
+		}
+		if ax.ID == "fb-priv/link0" || ax.Role == string(RoleLink) {
+			t.Fatalf("Mode A redacted link leaked into AccessibilityTree: %+v", ax)
+		}
+		for _, ch := range ax.Children {
+			walkAX(ch)
+		}
+	}
+	walkAX(hcModeA.win.pipeline.tree.sem.axRoot)
 }
 
 func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
@@ -758,7 +928,7 @@ func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
 			} else {
 				children = append(children, richA, explicitColl)
 			}
-			hc := newTestHeadlessRich(Column(children...), 400, 240, 1)
+			hc := newTestHeadlessRich(t, Column(children...), 400, 240, 1)
 			defer hc.Close()
 			tree := hc.win.pipeline.tree
 
@@ -861,12 +1031,12 @@ func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
 		return Div().Child(el)
 	})
 
-	hc := newTestHeadlessRich(root, 400, 160, 1)
+	hc := newTestHeadlessRich(t, root, 400, 160, 1)
 	defer hc.Close()
 	hc.app.OnError(func(err error) { reported = append(reported, err) })
 	hc.app.RegisterActions(openAct)
 	hc.app.On(openAct.Handle(func(*Cx) error { actFired++; return nil }))
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 
 	tree := hc.win.pipeline.tree
 	if tree.textLinkCount != 3 {
@@ -876,7 +1046,7 @@ func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
 	sendMouseClick(hc.win, findRichNodeByPath(tree, "mig/link0").cold.textLink.hits[0].Center())
 	sendMouseClick(hc.win, findRichNodeByPath(tree, "mig/link1").cold.textLink.hits[0].Center())
 	sendMouseClick(hc.win, findRichNodeByPath(tree, "mig/link2").cold.textLink.hits[0].Center())
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 1 || actFired != 1 {
 		t.Fatalf("clicks=%d actFired=%d, want 1, 1", clicks, actFired)
 	}
@@ -896,7 +1066,7 @@ func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
 	// Migrate via GlobalKey, drop middle link, swap closure on link0.
 	link0Before := findRichNodeByPath(tree, "mig/link0").id
 	mode.Set(1)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if tree.textLinkCount != 2 {
 		t.Fatalf("after shrink textLinkCount = %d, want 2", tree.textLinkCount)
 	}
@@ -905,42 +1075,42 @@ func TestSyntheticRichLinkIDsCollisionsAndLifecycle(t *testing.T) {
 		t.Fatalf("expected GlobalKey link0 NodeID preserved across migration")
 	}
 	sendMouseClick(hc.win, link0After.cold.textLink.hits[0].Center())
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 11 {
 		t.Fatalf("swapped closure did not fire: clicks=%d want 11", clicks)
 	}
 
 	// Drop trailing link while staying Rich (hits trailing detach loop).
 	mode.Set(2)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if tree.textLinkCount != 1 {
 		t.Fatalf("after dropping trailing link textLinkCount = %d, want 1", tree.textLinkCount)
 	}
 	// Remove last remaining link while staying Rich (hits len(nextChildren)==0 && len(oldChildren)>0).
 	mode.Set(3)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if tree.textLinkCount != 0 || len(findRichNodeByPath(tree, "mig").children) != 0 {
 		t.Fatalf("clearing all links in Rich failed: count=%d", tree.textLinkCount)
 	}
 	// Switch Rich -> plain Text -> in-place plain Text update -> Rich(0 links).
 	mode.Set(4)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	migNode := findRichNodeByPath(tree, "mig")
 	if migNode.cold.text.rich != nil || len(migNode.children) != 0 {
 		t.Fatal("Rich->Text must clear rich cold and detach all link children")
 	}
 	mode.Set(5)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if migNode.cold.text.content != "plain updated" {
 		t.Fatalf("plain Text in-place update failed: got %q", migNode.cold.text.content)
 	}
 	mode.Set(6)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if migNode.cold.text.rich == nil || tree.textLinkCount != 1 {
 		t.Fatalf("Text->Rich(linked) transition failed: count=%d", tree.textLinkCount)
 	}
 	mode.Set(7)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if migNode.cold.text.rich != nil || tree.textLinkCount != 0 || len(migNode.children) != 0 {
 		t.Fatalf("direct Rich(linked)->Text must detach all links: count=%d children=%d", tree.textLinkCount, len(migNode.children))
 	}
@@ -1001,7 +1171,7 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 		))
 	})
 
-	hc := newTestHeadlessRich(root, 420, 260, 1)
+	hc := newTestHeadlessRich(t, root, 420, 260, 1)
 	defer hc.Close()
 	tree := hc.win.pipeline.tree
 	lk := findRichNodeByPath(tree, "wrap-rich/link0")
@@ -1024,19 +1194,19 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	layouts0 := hc.win.pipeline.counters.Layouts
 	paints0 := hc.win.pipeline.counters.Paints
 	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: p0})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if lk.flags&flagHasHover == 0 || hc.win.pipeline.counters.Paints <= paints0 {
 		t.Fatal("hovering kindTextLink must set flagHasHover and repaint parent")
 	}
 	paints1 := hc.win.pipeline.counters.Paints
 	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: p0})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if lk.flags&flagHasActive == 0 || hc.win.pipeline.counters.Paints <= paints1 {
 		t.Fatal("pressing kindTextLink must set flagHasActive and repaint parent")
 	}
 	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Buttons: PointerButtonsPrimary, Position: p1})
 	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: p1})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 1 {
 		t.Fatalf("cross-piece press/release clicks = %d, want 1", clicks)
 	}
@@ -1048,7 +1218,7 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: p0})
 	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Buttons: PointerButtonsPrimary, Position: Point{X: 390, Y: 250}})
 	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 390, Y: 250}})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 1 || lk.flags&(flagHasHover|flagHasActive) != 0 {
 		t.Fatalf("drag-out release failed: clicks=%d flags=%#x", clicks, lk.flags)
 	}
@@ -1056,7 +1226,7 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	// Hover and press dynamic-styled btn so non-link hover/active style dirty paths remain covered.
 	btnNode := findRichNodeByPath(tree, "btn")
 	sendMouseClick(hc.win, btnNode.bounds.Center())
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if btnClicks != 1 {
 		t.Fatalf("btn click = %d, want 1", btnClicks)
 	}
@@ -1065,74 +1235,74 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	// Shift link hit rects in-place (same piece count, moved X) to cover recordLinkSegmentHit in-place update.
 	origHit0 := lk.cold.textLink.hits[0]
 	prefixText.Set("longer intro ")
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if lk.cold.textLink.hits[0] == origHit0 {
 		t.Fatal("expected shifted prefix to update link hit rect in place")
 	}
 	prefixText.Set("intro ")
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 
 	// 2. Keyboard activation contract (Q7=A): RoleLink activates on Enter ONLY; Space (incl. Repeat) does NOT activate and bubbles.
 	// Clicking lk earlier gave it pointer focus (focusVisible=false); Shift+Tab or Tab around / reset focus to test Tab entry cleanly.
 	hc.win.requestBlur()
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	hc.win.sendKey(KeyEvent{Key: KeyTab})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if hc.win.focus.nodeID != lk.id || !hc.win.focus.focusVisible {
 		t.Fatalf("expected Tab to focus wrap-rich/link0 with focusVisible, got %d (%v)", hc.win.focus.nodeID, hc.win.focus.focusVisible)
 	}
 	hc.win.sendKey(KeyEvent{Key: KeySpace})
 	hc.win.sendKey(KeyEvent{Key: KeySpace, Repeat: true})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 1 || parentSpaces != 2 {
 		t.Fatalf("KeySpace on kindTextLink must not activate and must bubble: clicks=%d parentSpaces=%d", clicks, parentSpaces)
 	}
 	hc.win.sendKey(KeyEvent{Key: KeyEnter})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if clicks != 2 {
 		t.Fatalf("KeyEnter on kindTextLink must activate: clicks=%d want 2", clicks)
 	}
 
 	// Control: normal focusable button DOES activate on KeySpace; explicit RoleLink does NOT.
 	hc.win.sendKey(KeyEvent{Key: KeyTab}) // -> btn
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	hc.win.sendKey(KeyEvent{Key: KeySpace})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if btnClicks != 1 {
 		t.Fatalf("normal button must activate on KeySpace: btnClicks=%d", btnClicks)
 	}
 	hc.win.sendKey(KeyEvent{Key: KeyTab}) // -> explicit-link
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	spacesBefore := parentSpaces
 	hc.win.sendKey(KeyEvent{Key: KeySpace})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if btnClicks != 1 || parentSpaces != spacesBefore+1 {
 		t.Fatalf("explicit RoleLink must exclude KeySpace and bubble: btnClicks=%d spaces=%d", btnClicks, parentSpaces)
 	}
 	hc.win.sendKey(KeyEvent{Key: KeyEnter})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if btnClicks != 101 {
 		t.Fatalf("explicit RoleLink must activate on KeyEnter: btnClicks=%d", btnClicks)
 	}
 
 	// 3. MaxLines(1) truncation hides link in both main tree and active overlay + ADR-100 focus recovery.
 	hc.win.requestFocusNode(lk.id)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	ovLk := findRichNodeByPath(tree, "ov-rich/link0")
 	if ovLk == nil || len(ovLk.cold.textLink.hits) == 0 {
 		t.Fatal("expected active overlay link hits")
 	}
 	sendMouseClick(hc.win, ovLk.cold.textLink.hits[0].Center())
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if ovClicks != 1 {
 		t.Fatalf("overlay link click failed: %d", ovClicks)
 	}
 	// Focus wrap-rich/link0 again and narrow+MaxLines(1) so only "intro…" fits and link is fully truncated.
 	hc.win.requestFocusNode(lk.id)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	wrapW.Set(38)
 	maxLines.Set(1)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if lk.flags&(flagCollapsed|flagHidden) != flagCollapsed|flagHidden || lk.flags&flagFocusable != 0 || len(lk.cold.textLink.hits) != 0 {
 		t.Fatalf("fully truncated link must collapse and clear hits/focusable: flags=%#x hits=%d", lk.flags, len(lk.cold.textLink.hits))
 	}
@@ -1142,14 +1312,14 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	// Restore width and verify link recovers cleanly.
 	wrapW.Set(180)
 	maxLines.Set(0)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if lk.flags&flagHidden != 0 || lk.flags&flagFocusable == 0 || len(lk.cold.textLink.hits) == 0 {
 		t.Fatalf("untruncated link did not recover cleanly: flags=%#x hits=%d", lk.flags, len(lk.cold.textLink.hits))
 	}
 
 	// 4. OverflowRow collapse/expand + setSubtreeCollapsed protection on truncated link.
 	rowW := NewState(float32(280))
-	hcOvRow := newTestHeadlessRich(
+	hcOvRow := newTestHeadlessRich(t,
 		Func(func(cx *Cx) Element {
 			return OverflowRow(OverflowRowSpec{
 				Items: []OverflowItemSpec{
@@ -1177,9 +1347,9 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 	}
 	// Collapse via narrow OverflowRow then restore width -> truncated link must remain collapsed (never falsely revived).
 	rowW.Set(100)
-	hcOvRow.win.pipeline.runFrame()
+	runRichFrame(t, hcOvRow)
 	rowW.Set(280)
-	hcOvRow.win.pipeline.runFrame()
+	runRichFrame(t, hcOvRow)
 	if ovTruncLk.flags&flagCollapsed == 0 || ovTruncLk.flags&flagFocusable != 0 {
 		t.Fatalf("OverflowRow restore must not revive truncated link: flags=%#x", ovTruncLk.flags)
 	}
@@ -1196,42 +1366,110 @@ func TestRichLinksHitFocusHoverActiveKeySpaceOverflowAndOpacityZero(t *testing.T
 
 func TestOpacityZeroRichLinkMatchesCoreBaseline(t *testing.T) {
 	linkClicks := 0
+	ancClicks := 0
 	behindClicks := 0
-	hc := newTestHeadlessRich(
-		Div().Style(NewStyle().Width(220).Height(80).Build()).Children(
-			Div().OnClick(func(*Cx) { behindClicks++ }).Style(NewStyle().Width(200).Height(40).Build()),
-			Rich(Span("ghost-link").Link(func(*Cx) { linkClicks++ })).
-				Style(NewStyle().Width(200).Height(40).Opacity(0).Build()).ID("op0-rich"),
-		),
-		240, 100, 1,
+	reenterClicks := 0
+	showSelfDestroy := NewState(true)
+
+	hc := newTestHeadlessRich(t,
+		Func(func(cx *Cx) Element {
+			var selfDestroyEl Element
+			if showSelfDestroy.Get(cx) {
+				selfDestroyEl = Rich(
+					Span("remove-me").Link(func(*Cx) {
+						reenterClicks++
+						showSelfDestroy.Set(false)
+					}),
+				).Style(NewStyle().Width(200).Height(24).Build()).ID("reenter-rich")
+			} else {
+				selfDestroyEl = Div().Style(NewStyle().Width(200).Height(24).Build())
+			}
+			return Column(
+				Div().Style(NewStyle().Width(220).Height(40).Build()).Children(
+					Div().OnClick(func(*Cx) { behindClicks++ }).Style(NewStyle().Width(200).Height(40).Build()),
+					Rich(Span("ghost-link").Link(func(*Cx) { linkClicks++ })).
+						Style(NewStyle().Width(200).Height(40).Opacity(0).Build()).ID("op0-rich"),
+				),
+				Div().Style(NewStyle().Width(220).Height(30).Opacity(0).Build()).Child(
+					Rich(Span("anc-ghost-link").Link(func(*Cx) { ancClicks++ })).
+						Style(NewStyle().Width(200).Height(30).Build()).ID("anc-op0-rich"),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Build(),
+					Div().ID("btn-op0").Child(
+						Rich(Span("hidden-by-opacity")).Private().Style(NewStyle().Opacity(0).Build()),
+					),
+				),
+				selfDestroyEl,
+			)
+		}),
+		260, 180, 1,
 	)
 	defer hc.Close()
 	tree := hc.win.pipeline.tree
 	lk := findRichNodeByPath(tree, "op0-rich/link0")
-	if lk == nil || len(lk.cold.textLink.hits) == 0 {
-		t.Fatal("Opacity(0) rich link must retain hit geometry per core baseline")
+	ancLk := findRichNodeByPath(tree, "anc-op0-rich/link0")
+	if lk == nil || len(lk.cold.textLink.hits) == 0 || ancLk == nil || len(ancLk.cold.textLink.hits) == 0 {
+		t.Fatal("self and ancestor Opacity(0) rich links must retain hit geometry per core baseline")
 	}
 	// Hit-testable and focusable, matching core/hittest.go:99 and core/focus.go:88.
 	if hit := hitTestTree(tree, lk.cold.textLink.hits[0].Center()); hit != lk {
-		t.Fatalf("Opacity(0) rich link must remain hit-testable, got %+v", hit)
+		t.Fatalf("self Opacity(0) rich link must remain hit-testable, got %+v", hit)
 	}
-	if !canReceiveFocus(tree, lk) {
-		t.Fatal("Opacity(0) rich link must remain focusable per core baseline")
+	if hit := hitTestTree(tree, ancLk.cold.textLink.hits[0].Center()); hit != ancLk {
+		t.Fatalf("ancestor Opacity(0) rich link must remain hit-testable, got %+v", hit)
+	}
+	if !canReceiveFocus(tree, lk) || !canReceiveFocus(tree, ancLk) {
+		t.Fatal("self and ancestor Opacity(0) rich links must remain focusable per core baseline")
 	}
 	sendMouseClick(hc.win, lk.cold.textLink.hits[0].Center())
-	hc.win.pipeline.runFrame()
-	if linkClicks != 1 || behindClicks != 0 {
-		t.Fatalf("Opacity(0) rich link click/occlusion mismatch: link=%d behind=%d", linkClicks, behindClicks)
+	sendMouseClick(hc.win, ancLk.cold.textLink.hits[0].Center())
+	runRichFrame(t, hc)
+	if linkClicks != 1 || ancClicks != 1 || behindClicks != 0 {
+		t.Fatalf("Opacity(0) rich link click/occlusion mismatch: self=%d anc=%d behind=%d", linkClicks, ancClicks, behindClicks)
 	}
-	// Excluded from painting and semantic tree export.
-	if len(hc.win.pipeline.render.presentedScene().Glyphs) != 0 {
-		t.Fatal("Opacity(0) rich text must skip painting glyphs")
-	}
+	// Self and ancestor Opacity(0) rich text must be excluded from SemanticTree and Button collectText.
 	if _, found := tree.sem.tree.Find("op0-rich"); found {
 		t.Fatal("Opacity(0) rich text must be excluded from SemanticTree")
 	}
 	if _, found := tree.sem.tree.Find("op0-rich/link0"); found {
 		t.Fatal("Opacity(0) rich link must be excluded from SemanticTree")
+	}
+	if _, found := tree.sem.tree.Find("anc-op0-rich"); found {
+		t.Fatal("ancestor Opacity(0) rich text must be excluded from SemanticTree")
+	}
+	if _, found := tree.sem.tree.Find("anc-op0-rich/link0"); found {
+		t.Fatal("ancestor Opacity(0) rich link must be excluded from SemanticTree")
+	}
+	btnOp0, ok := tree.sem.tree.Find("btn-op0")
+	if !ok || btnOp0.Label() != "" || btnOp0.Private() {
+		t.Fatalf("Button(Rich.Opacity(0)) collectText must skip Opacity(0) Rich: ok=%v label=%q private=%v", ok, btnOp0.Label(), btnOp0.Private())
+	}
+
+	// Reentrant self-removal inside KeyEnter callback: link unmounts cleanly, zero dangling focus, Oracle green.
+	reLk := findRichNodeByPath(tree, "reenter-rich/link0")
+	if reLk == nil {
+		t.Fatal("expected reenter-rich/link0")
+	}
+	reLkID := reLk.id
+	hc.win.requestFocusNode(reLkID)
+	runRichFrame(t, hc)
+	if hc.win.focus.nodeID != reLkID {
+		t.Fatalf("expected focus on reenter-rich/link0, got %d", hc.win.focus.nodeID)
+	}
+	hc.win.sendKey(KeyEvent{Key: KeyEnter})
+	runRichFrame(t, hc)
+	if reenterClicks != 1 {
+		t.Fatalf("KeyEnter reentrant click = %d, want 1", reenterClicks)
+	}
+	if tree.arena.resolve(reLkID) != nil {
+		t.Fatal("self-removed link NodeID must be dead after KeyEnter reentrant unmount")
+	}
+	if hc.win.focus.nodeID == reLkID {
+		t.Fatal("dangling focus remained on self-removed link after KeyEnter")
+	}
+	// After removing reenter-rich, only Opacity(0) rich texts remain, so presented scene emits 0 glyphs.
+	if len(hc.win.pipeline.render.presentedScene().Glyphs) != 0 {
+		t.Fatal("Opacity(0) rich texts must skip painting glyphs")
 	}
 }
 
@@ -1254,10 +1492,22 @@ func TestRichAlternativeTextInlineSemanticsRareCOWAndAXIsolation(t *testing.T) {
 
 	// 2. AlternativeText (non-empty and explicit empty ""), link label/href updates, invalid UTF-8 circuit breaker, explicit Label override, Button collectText dedupe + Private propagation.
 	roleState := NewState(SpanRoleCode)
+	rangeMode := NewState(0) // 0: [2,4) Code; 1: [1,4) Code (Start changed); 2: [1,3) Code (End changed); 3: [1,3) Mark (Role changed)
 	linkAlt := NewState("Open docs")
 	linkHref := NewState("https://example.com/v1")
 
 	root := Func(func(cx *Cx) Element {
+		var rangeSpans []TextSpan
+		switch rangeMode.Get(cx) {
+		case 0:
+			rangeSpans = []TextSpan{Span("ab"), Span("cd").SemanticRole(SpanRoleCode)}
+		case 1:
+			rangeSpans = []TextSpan{Span("a"), Span("bcd").SemanticRole(SpanRoleCode)}
+		case 2:
+			rangeSpans = []TextSpan{Span("a"), Span("bc").SemanticRole(SpanRoleCode), Span("d")}
+		default:
+			rangeSpans = []TextSpan{Span("a"), Span("bc").SemanticRole(SpanRoleMark), Span("d")}
+		}
 		return Column(
 			Rich(
 				Span("✓ ").AlternativeText("Read "),
@@ -1266,6 +1516,7 @@ func TestRichAlternativeTextInlineSemanticsRareCOWAndAXIsolation(t *testing.T) {
 				Span(" "),
 				Span("link").AlternativeText(linkAlt.Get(cx)).Href(linkHref.Get(cx)),
 			).ID("sem-rich"),
+			Rich(rangeSpans...).Style(NewStyle().Width(100).Height(20).Build()).ID("range-iso"),
 			Div().ID("sibling").Style(NewStyle().Width(40).Height(20).Build()),
 			Rich(
 				Span("valid").SemanticRole(SpanRoleStrong),
@@ -1293,7 +1544,7 @@ func TestRichAlternativeTextInlineSemanticsRareCOWAndAXIsolation(t *testing.T) {
 		)
 	})
 
-	hc := newTestHeadlessRich(root, 400, 300, 1)
+	hc := newTestHeadlessRich(t, root, 400, 300, 1)
 	defer hc.Close()
 	tree := hc.win.pipeline.tree
 	// Enable AX export so we can verify AXHash stability and sibling pointer sharing.
@@ -1364,7 +1615,7 @@ func TestRichAlternativeTextInlineSemanticsRareCOWAndAXIsolation(t *testing.T) {
 		}
 	}
 	roleState.Set(SpanRoleEmphasis)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	if tree.sem.tree.Rev() != revBefore+1 {
 		t.Fatalf("SpanRole-only change must bump SemanticTree.Rev: %d -> %d", revBefore, tree.sem.tree.Rev())
 	}
@@ -1381,10 +1632,37 @@ func TestRichAlternativeTextInlineSemanticsRareCOWAndAXIsolation(t *testing.T) {
 		t.Fatal("unchanged sibling *platform.AXNode pointer was not shared across SpanRole update")
 	}
 
+	// Independently mutating InlineSemanticSpan Start, End, and Role with constant Label="abcd"
+	// must bump SemanticTree.Rev each time while keeping axHash strictly unchanged.
+	for _, tc := range []struct {
+		mode int
+		want InlineSemanticSpan
+		desc string
+	}{
+		{1, InlineSemanticSpan{Start: 1, End: 4, Role: SpanRoleCode}, "Start"},
+		{2, InlineSemanticSpan{Start: 1, End: 3, Role: SpanRoleCode}, "End"},
+		{3, InlineSemanticSpan{Start: 1, End: 3, Role: SpanRoleMark}, "Role"},
+	} {
+		rev0 := tree.sem.tree.Rev()
+		ax0 := tree.sem.axHash
+		rangeMode.Set(tc.mode)
+		runRichFrame(t, hc)
+		if tree.sem.tree.Rev() != rev0+1 {
+			t.Fatalf("changing InlineSemanticSpan %s must bump SemanticTree.Rev: %d -> %d", tc.desc, rev0, tree.sem.tree.Rev())
+		}
+		if tree.sem.axHash != ax0 {
+			t.Fatalf("changing InlineSemanticSpan %s must keep axHash unchanged: %d -> %d", tc.desc, ax0, tree.sem.axHash)
+		}
+		rnIso, _ := tree.sem.tree.Find("range-iso")
+		if rnIso.Label() != "abcd" || rnIso.InlineSemanticCount() != 1 || rnIso.InlineSemantic(0) != tc.want {
+			t.Fatalf("range-iso after %s change: label=%q span=%+v want %+v", tc.desc, rnIso.Label(), rnIso.InlineSemantic(0), tc.want)
+		}
+	}
+
 	// Updating link AlternativeText and Href updates SemNode.Label and Value live.
 	linkAlt.Set("Read v2")
 	linkHref.Set("https://example.com/v2")
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	semLink2, _ := tree.sem.tree.Find("sem-rich/link0")
 	if semLink2.Label() != "Read v2" || semLink2.Value() != "https://example.com/v2" {
 		t.Fatalf("updated link sem mismatch: label=%q val=%q", semLink2.Label(), semLink2.Value())
@@ -1429,7 +1707,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	// 1. Cover scroll + active overlay + clipped link hit projections under Oracle.
 	scCtrl := NewScrollController()
 	ovVisible := NewState(true)
-	hc := newTestHeadlessRich(
+	hc := newTestHeadlessRich(t,
 		Func(func(cx *Cx) Element {
 			var ov Element
 			if ovVisible.Get(cx) {
@@ -1461,14 +1739,14 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	)
 	defer hc.Close()
 	hc.win.sendWheel(WheelEvent{Position: Point{X: 60, Y: 35}, Delta: Point{Y: 15}})
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 	// Verify rectToWindowCoords edge cases.
 	if r := rectToWindowCoords(nil, nil, Rect{Width: 10, Height: 10}); !r.Empty() {
 		t.Fatalf("rectToWindowCoords(nil) = %+v, want empty", r)
 	}
 	// Close overlay to exercise inactive overlay skipping in walkLiveTextLinks.
 	ovVisible.Set(false)
-	hc.win.pipeline.runFrame()
+	runRichFrame(t, hc)
 
 	// 2. White-box coverage for Oracle mismatch branches and defensive edge guards.
 	tMain := newTreeStore(NewApp())
@@ -1702,7 +1980,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	for i := range manyLinks {
 		manyLinks[i] = Span("L" + strconv.Itoa(i) + " ").Link(func(*Cx) {})
 	}
-	hcMany := newTestHeadlessRich(
+	hcMany := newTestHeadlessRich(t,
 		Rich(manyLinks...).Style(NewStyle().Width(600).Build()).ID("many"),
 		640, 120, 1,
 	)
@@ -1724,7 +2002,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	hcMany.win.pipeline.paintTextLinkFocusRings(&scTmp, &RenderNode{kind: kindTextLink}, LightTheme())
 
 	// Cover clearOverlaySubtreeBounds on a failed/empty overlay containing a Rich link.
-	ovEmpty := newTestHeadlessRich(
+	ovEmpty := newTestHeadlessRich(t,
 		Overlay(OverlaySpec{
 			Position: &Point{X: 10, Y: 10},
 			Content: func(*Cx) Element {
@@ -1739,7 +2017,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	}
 
 	// Cover applyDerivedLinkCommon stale explicitID clearing & clearHoverFlag/syncActiveFlag on link with focus+active.
-	hcFlag := newTestHeadlessRich(
+	hcFlag := newTestHeadlessRich(t,
 		Rich(Span("clickme").Link(func(*Cx) {})).Style(NewStyle().Width(200).Build()).ID("fl"),
 		240, 80, 1,
 	)

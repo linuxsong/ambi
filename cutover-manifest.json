@@ -1387,8 +1387,12 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/chart",
       "target_stage": "M2.5",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "VERIFIED",
+      "verification_tests": [
+        "internal/cmd/importcheck/rules_test.go:TestChartRejectsProductionReflect",
+        "internal/cmd/importcheck/rules_test.go:TestChartAllowsTestOnlyReflect",
+        "chart/xy_test.go:TestXYLayerTypedNilNoReflect"
+      ]
     },
     {
       "id": "zero-prod-reflect-deepequal",

@@ -61,7 +61,7 @@ func TestOverlayBlackBoxGeometryCutoffAndReject(t *testing.T) {
 		t.Parallel()
 		h := dev.NewHeadless(
 			core.Overlay(core.OverlaySpec{
-				Modal: true,
+				SurfacePolicy: core.OverlayNativeIfAvailable,
 				Content: func(*core.Cx) core.Element {
 					return core.Div().Style(core.NewStyle().Width(40).Height(20).Build()).ID("must-not-exist")
 				},
@@ -73,7 +73,7 @@ func TestOverlayBlackBoxGeometryCutoffAndReject(t *testing.T) {
 			t.Fatal("rejected overlay must not expose content node")
 		}
 		if len(h.Errors()) == 0 {
-			t.Fatal("expected diagnostic error for rejected modal overlay")
+			t.Fatal("expected diagnostic error for rejected native surface policy overlay")
 		}
 	})
 }

@@ -108,7 +108,7 @@ func nodeHasLiveRoving(n *RenderNode) bool {
 	return n != nil &&
 		!n.isOverlayHost() &&
 		n.flags&(flagDead|flagHidden|flagDisabled) == 0 &&
-		!nodeBlockedByOverlay(n) &&
+		!nodeBlockedByOwnOverlay(n) &&
 		n.cold != nil &&
 		n.cold.roving != nil
 }

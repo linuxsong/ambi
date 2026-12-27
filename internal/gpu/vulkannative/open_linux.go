@@ -144,7 +144,7 @@ func openWithOptionsWith(
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: %s", webgpu.ErrNoAdapter, FormatCandidateSummary(diags)))
 	}
 
-	dev, selectedIdx, openErr := openFirstPlannedDevice(instAPI, devices, planned, diags, probeScratch, newScratch)
+	dev, selectedIdx, openErr := openFirstPlannedDevice(instAPI, devices, planned, diags, probeScratch, newScratch, maxInFlight)
 	if openErr != nil {
 		return finishErr(webgpu.StageDevice, openErr)
 	}
@@ -177,6 +177,7 @@ func openFirstPlannedDevice(
 	diags []CandidateDiagnostic,
 	probeScratch *vkABIScratch,
 	newScratch func() (*vkABIScratch, error),
+	maxInFlight int,
 ) (*Device, int, error) {
 	var deepestErr error
 	for _, idx := range planned {
@@ -207,7 +208,7 @@ func openFirstPlannedDevice(
 			deepestErr = scratchErr
 			continue
 		}
-		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil)
+		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil, maxInFlight)
 		if devErr != nil {
 			devScratch.free()
 			devAPI.destroyDevice(vkDev)

@@ -16,7 +16,7 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyPaint | subDirtyPaint |
 	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
-	subDirtyOverlay
+	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
 	unmountSlots        []*componentSlot
@@ -29,7 +29,7 @@ type lifecycleHub struct {
 	postHead            int
 	drainingPostEvents  bool
 	drainingUnmounts    bool
-	onUnmountBatchDone  func()
+	onUnmountBatchDone  []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -114,6 +114,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	seedMode boundarySeedMode,
 	s *overlayScratch,
 	tx *presentRestartState,
+	capCtx faultModalCaptureCtx,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -123,6 +124,22 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
+	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx, tx)
+	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
+		survivingHostOvID := enclosingOverlayID(bn)
+		var meta purgedFaultMeta
+		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+		for _, id := range capCtx.deadBoundaryIDs {
+			meta.deadBoundaryIDs = appendUniqueNodeID(meta.deadBoundaryIDs, id)
+		}
+		for _, id := range capCtx.deadOverlayIDs {
+			meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
+		}
+		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
+		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
+		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
 		p.purgeSubtreeFromOverlayMaps(bn.children, s)
@@ -131,6 +148,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.children = nil
 	b.failed = true
 	b.err = err
+	b.faultModal = captured
 	trackPhase := p.shouldTrackPhase()
 	if trackPhase {
 		p.enqueueBoundaryError(b.onError, err)
@@ -157,6 +175,9 @@ func (p *framePipeline) recoverBoundaryTx(
 	}
 	p.seedBoundaryMaps(st, seedMode, s, tx)
 	defer func() {
+		if tx != nil && (b.faultModal != nil || enclosingOverlay(bn) != nil) && len(st.detachedRoots) > 0 {
+			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		}
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
@@ -175,11 +196,13 @@ func (p *framePipeline) recoverBoundaryTx(
 			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
 			syncOverlayScratchScrollControllersAfterRecovery(p.tree, bn, st, s)
 		}
+		tx.importPhase1FaultTracking(st)
 		if tx != nil {
 			tx.markNeedLiveRefCommit()
 			tx.markNeedLiveScrollCtrlCommit()
 		} else {
 			p.tree.commitLiveRefs(p.tree.rootNode())
+			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
 			p.tree.commitLiveScrollControllers(p.tree.rootNode())
 		}
 	}()
@@ -216,6 +239,20 @@ func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase
 			s.ovPendingRefs[r] = id
 		}
 	}
+	for os, id := range st.seenOverflowStates {
+		if t.arena.resolve(id) == nil {
+			delete(s.frameOverflowStates, os)
+			continue
+		}
+		s.frameOverflowStates[os] = id
+	}
+	for ts, id := range st.seenTextStates {
+		if t.arena.resolve(id) == nil {
+			delete(s.seenTextStates, ts)
+			continue
+		}
+		s.seenTextStates[ts] = id
+	}
 }
 
 func syncOverlayScratchScrollControllersAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
@@ -243,6 +280,16 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 				st.recordSeenRef(r, id)
 			}
 		}
+		for os, id := range s.frameOverflowStates {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenOverflowState(os, id)
+			}
+		}
+		for ts, id := range s.seenTextStates {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenTextState(ts, id)
+			}
+		}
 		for c, id := range s.frameScrollControllers {
 			if p.tree.arena.resolve(id) != nil {
 				st.recordSeenScrollController(c, id)
@@ -262,6 +309,12 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		}
 		if r := nodeRef(n); r != nil {
 			st.recordSeenRef(r, n.id)
+		}
+		if os := nodeOverflowState(n); os != nil {
+			st.recordSeenOverflowState(os, n.id)
+		}
+		if ts := nodeTextFieldState(n); ts != nil {
+			st.recordSeenTextState(ts, n.id)
 		}
 		if c := nodeScrollController(n); c != nil {
 			st.recordSeenScrollController(c, n.id)
@@ -359,10 +412,12 @@ func (p *framePipeline) hasFrameWork() bool {
 	}
 	if p.tree.rootSub.needsRun(p.tree.app) ||
 		p.tree.ids.dirty ||
+		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
+		p.hasOverlaySubPaintDirty() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -379,10 +434,12 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p.tree.rootSub == nil ||
 		p.tree.rootSub.state != computedClean ||
 		p.tree.ids.dirty ||
+		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
+		p.hasOverlaySubPaintDirty() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -400,10 +457,10 @@ func (p *framePipeline) runIdleOracleCheck() {
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
-	app.beginBatch()
+	tok := app.beginBatch()
 	completed := false
 	defer func() {
-		app.endBatch(completed)
+		app.endBatch(completed, tok)
 	}()
 	if !needFrame {
 		app.withPhase(phaseDraining, p.drainPostEvents)
@@ -431,6 +488,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 		if hitLimit && p.win != nil && !p.win.closed {
 			p.win.timers.discardDue(limitNow)
 		}
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
 		if completed {
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -440,7 +500,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
 		limitNow = p.win.currentNow()
 		hitLimit = p.win.drainDueTimers(limitNow, budget)
-		if !p.win.drainAppWork() || p.win.closed {
+		drained := p.win.drainAppWork()
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		if !drained || p.win.closed {
 			completed = true
 			return hitLimit, limitNow
 		}
@@ -462,13 +526,28 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	if needFrame || hasDrainablePostEvents {
 		p.runBatchedFrameWork(app, needFrame)
 	}
-	if p.win == nil || !p.win.drainAppWork() {
+	if p.win == nil {
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		completed = true
+		return hitLimit, limitNow
+	}
+	drained := p.win.drainAppWork()
+	if app != nil {
+		app.flushOverflowStateWakes()
+	}
+	if !drained {
 		completed = true
 		return hitLimit, limitNow
 	}
 	if p.win.input.canDrainPendingInputs() {
 		p.win.drainPendingInputsAtSafeExit()
-		if !p.win.drainAppWork() {
+		drainedAfterInputs := p.win.drainAppWork()
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		if !drainedAfterInputs {
 			completed = true
 			return hitLimit, limitNow
 		}
@@ -489,6 +568,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
 		}
+		p.flushStaleCanvasImagesAfterOracle()
 	}()
 	var baseCx *Cx
 	th := app.Theme()
@@ -520,7 +600,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
+			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
 	}()
@@ -534,8 +616,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
 		presentSt.phase1ScrollControllers = st.seenScrollControllers
 		presentSt.phase1ScrollPending = true
 		p.appendLifecycleFromPhase1(st)
@@ -553,12 +638,14 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
 	}
+	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
 		if p.tree.canTrackAnim() {
 			p.tree.reconcileAnimatingState(root)
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
+		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
@@ -577,6 +664,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.enqueueOverlayPlacedEvents()
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	if !p.verifyOnly {
+		p.commitOverflowStates(root)
+	}
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
 
@@ -622,21 +712,21 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.tree.app.withPhase(phaseDraining, func() {
-		for _, slot := range discardSlots {
-			slot.discard()
-		}
+		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+		var unmountPanic any
+		var finalizerPanic any
 		func() {
 			p.lifecycle.drainingUnmounts = true
 			defer func() {
 				p.lifecycle.drainingUnmounts = false
-				done := p.lifecycle.onUnmountBatchDone
-				p.lifecycle.onUnmountBatchDone = nil
-				if done != nil {
-					done()
-				}
+				outerPanicking := discardPanic != nil || unmountPanic != nil
+				finalizerPanic = drainUnmountFinalizers(&p.lifecycle, outerPanicking)
 			}()
-			runComponentUnmounts(unmountSlots)
+			unmountPanic = runComponentUnmountsCollectPanic(p.tree.app, unmountSlots)
 		}()
+		if merged := mergePanic(mergePanic(discardPanic, unmountPanic), finalizerPanic); merged != nil {
+			panic(merged)
+		}
 		for _, id := range mount {
 			if p.win != nil && p.win.closed {
 				return
@@ -707,29 +797,48 @@ func (p *framePipeline) drainPostEvents() {
 	}
 }
 
-func callSlotUnmount(slot *componentSlot) (panicVal any) {
-	defer func() {
-		if r := recover(); r != nil {
-			panicVal = r
+func drainUnmountFinalizers(l *lifecycleHub, outerPanicking bool) any {
+	var merged any
+	for len(l.onUnmountBatchDone) > 0 {
+		queue := l.onUnmountBatchDone
+		l.onUnmountBatchDone = nil
+		for i, fn := range queue {
+			queue[i] = nil
+			if fn == nil {
+				continue
+			}
+			pv := callRecover(func() { fn(outerPanicking || merged != nil) })
+			merged = mergePanic(merged, pv)
 		}
-	}()
-	slot.commitUnmount()
-	return nil
+	}
+	return merged
 }
 
-func runComponentUnmounts(slots []*componentSlot) {
-	var firstPanic any
-	hasPanic := false
+func runSlotDiscardsCollectPanic(slots []*componentSlot) any {
+	var merged any
 	for _, slot := range slots {
 		if slot == nil {
 			continue
 		}
-		if pv := callSlotUnmount(slot); pv != nil && !hasPanic {
-			firstPanic = pv
-			hasPanic = true
+		merged = mergePanic(merged, callRecover(slot.discard))
+	}
+	return merged
+}
+
+func runComponentUnmountsCollectPanic(app *App, slots []*componentSlot) any {
+	if len(slots) == 0 {
+		return nil
+	}
+	tok := app.beginBatch()
+	var merged any
+	defer func() {
+		app.endBatch(merged == nil, tok)
+	}()
+	for _, slot := range slots {
+		if slot == nil {
+			continue
 		}
+		merged = mergePanic(merged, callRecover(slot.commitUnmount))
 	}
-	if hasPanic {
-		panic(firstPanic)
-	}
+	return merged
 }

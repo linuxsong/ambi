@@ -310,7 +310,9 @@ func defaultSemanticRole(kind nodeKind) SemanticRole {
 	switch kind {
 	case kindText:
 		return RoleText
-	case kindDiv, kindComponent, kindFunc, kindScrollView:
+	case kindEditableText:
+		return RoleTextField
+	case kindDiv, kindOverflowRow, kindComponent, kindFunc, kindScrollView, kindCanvas:
 		return RoleGroup
 	case kindErrorBoundary, kindOverlay:
 		return RoleNone
@@ -343,10 +345,14 @@ func exportSemanticRole(n *RenderNode) SemanticRole {
 	if r := declaredSemanticRole(n); r != RoleNone {
 		return r
 	}
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		return RoleText
+	case kindEditableText:
+		return RoleTextField
+	default:
+		return RoleNone
 	}
-	return RoleNone
 }
 
 // inspectSemanticRole returns the role reported by Window.inspectNode,

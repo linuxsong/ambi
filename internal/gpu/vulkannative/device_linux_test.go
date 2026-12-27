@@ -37,8 +37,8 @@ func TestOpenWithOptionsAndAdapterSelectionLavapipe(t *testing.T) {
 	if dev == nil || rep == nil {
 		t.Fatalf("unexpected nil dev/rep: dev=%v rep=%v", dev, rep)
 	}
-	if dev.OpenReport() != rep || rep.Backend != webgpu.BackendVulkan || rep.MaxInFlight != 3 {
-		t.Fatalf("unexpected report: %+v", rep)
+	if dev.OpenReport() != rep || rep.Backend != webgpu.BackendVulkan || rep.MaxInFlight != 3 || dev.MaxInFlight() != 3 || dev.Epoch() == 0 {
+		t.Fatalf("unexpected report/tracker: rep=%+v maxInFlight=%d epoch=%d", rep, dev.MaxInFlight(), dev.Epoch())
 	}
 	info := dev.AdapterInfo()
 	if info.Backend != webgpu.BackendVulkan || info.Name == "" || rep.DeviceUUID == "" || rep.ChannelBFeatures == nil {
@@ -454,7 +454,7 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		wantTail := []string{
 			"destroyRenderPass", "destroyRenderPass", "destroyRenderPass",
 			"destroyRenderPass", "destroyRenderPass", "destroyRenderPass",
-			"destroyFence", "destroyCommandPool",
+			"destroySemaphore", "destroySemaphore", "destroyCommandPool",
 			"freeMemory", "freeMemory",
 			"destroyDevice", "destroyDebugMessenger", "destroyInstance",
 		}

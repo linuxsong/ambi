@@ -85,3 +85,65 @@ uint32_t abi_test_viewport_neg_height(const AbiViewport *vp, uint32_t *out_bits)
     memcpy(&out_bits[5], &vp->max_depth, sizeof(uint32_t));
     return 1;
 }
+
+static uint32_t last_sem_probe_mask = 0;
+
+// Exact Vulkan 1.2 Timeline Semaphore prototypes for amd64/arm64 ABI checks.
+int32_t abi_test_create_semaphore(
+    void *dev,
+    const void *create_info,
+    const void *alloc,
+    uint64_t *out_sem) {
+    if (dev != abi_marker_dev || create_info != abi_marker_mem || alloc != NULL || out_sem == NULL) {
+        return -1;
+    }
+    *out_sem = UINT64_C(0x1122334455667788);
+    last_sem_probe_mask |= (1u << 0);
+    return 0;
+}
+
+void abi_test_destroy_semaphore(
+    void *dev,
+    uint64_t sem,
+    const void *alloc) {
+    if (dev == abi_marker_dev && sem == UINT64_C(0x1122334455667788) && alloc == NULL) {
+        last_sem_probe_mask |= (1u << 1);
+    }
+}
+
+int32_t abi_test_wait_semaphores(
+    void *dev,
+    const void *wait_info,
+    uint64_t timeout) {
+    if (dev != abi_marker_dev || wait_info != abi_marker_buf || timeout != UINT64_C(0xfedcba9876543210)) {
+        return -1;
+    }
+    last_sem_probe_mask |= (1u << 2);
+    return 2; // VK_TIMEOUT sentinel verifies signed int32 return
+}
+
+int32_t abi_test_signal_semaphore(
+    void *dev,
+    const void *signal_info) {
+    if (dev != abi_marker_dev || signal_info != abi_marker_img) {
+        return -1;
+    }
+    last_sem_probe_mask |= (1u << 3);
+    return 0;
+}
+
+int32_t abi_test_get_semaphore_counter_value(
+    void *dev,
+    uint64_t sem,
+    uint64_t *out_val) {
+    if (dev != abi_marker_dev || sem != UINT64_C(0x1122334455667788) || out_val == NULL) {
+        return -1;
+    }
+    *out_val = UINT64_C(0xa5a55a5a0f0ff0f0);
+    last_sem_probe_mask |= (1u << 4);
+    return 0;
+}
+
+uint32_t abi_test_sem_probe_mask(void) {
+    return last_sem_probe_mask;
+}

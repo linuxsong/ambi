@@ -35,3 +35,23 @@ func TestMaxScaleShear(t *testing.T) {
 		}
 	}
 }
+
+func TestAffineTransformNormalizesNegativeZero(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+
+	uniform := AffineTransform(2, negZero, negZero, 2, negZero, negZero)
+	a, b, c, d, tx, ty := uniform.Matrix()
+	for name, v := range map[string]float64{"a": a, "b": b, "c": c, "d": d, "tx": tx, "ty": ty} {
+		if math.Signbit(v) {
+			t.Fatalf("uniform %s retained -0.0 sign bit", name)
+		}
+	}
+
+	general := AffineTransform(negZero, 1, negZero, negZero, negZero, negZero)
+	a, b, c, d, tx, ty = general.Matrix()
+	for name, v := range map[string]float64{"a": a, "b": b, "c": c, "d": d, "tx": tx, "ty": ty} {
+		if math.Signbit(v) {
+			t.Fatalf("general %s retained -0.0 sign bit", name)
+		}
+	}
+}

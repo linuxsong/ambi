@@ -132,9 +132,10 @@ func TestComponentStyles58SlotsMergeReplaceAndZeroNormalization(t *testing.T) {
 		innerStyle := NewStyle().Padding(float32(i + 201)).Build()
 		innerClone := NewStyle().Padding(float32(i + 201)).Build()
 
-		var appOpts, outerOpts, innerOpts, innerCloneOpts ComponentStylesOptions
+		var appOpts, outerOpts, outerOnlyOpts, innerOpts, innerCloneOpts ComponentStylesOptions
 		slot.set(&appOpts, appStyle)
 		slot.set(&outerOpts, outerStyle)
+		slot.set(&outerOnlyOpts, outerStyle)
 		slot.set(&innerOpts, innerStyle)
 		slot.set(&innerCloneOpts, innerClone)
 
@@ -145,13 +146,17 @@ func TestComponentStyles58SlotsMergeReplaceAndZeroNormalization(t *testing.T) {
 
 		appCS := NewComponentStyles(appOpts)
 		outerCS := NewComponentStyles(outerOpts)
+		outerOnlyCS := NewComponentStyles(outerOnlyOpts)
 		innerCS := NewComponentStyles(innerOpts)
 		innerCloneCS := NewComponentStyles(innerCloneOpts)
-		if appCS == nil || outerCS == nil || innerCS == nil {
+		if appCS == nil || outerCS == nil || outerOnlyCS == nil || innerCS == nil {
 			t.Fatalf("slot %s: expected non-nil ComponentStyles", slot.name)
 		}
 		if !componentStylesEqual(innerCS, innerCloneCS) {
 			t.Fatalf("slot %s: equal value handles compared unequal", slot.name)
+		}
+		if componentStylesEqual(outerOnlyCS, innerCS) {
+			t.Fatalf("slot %s: single-slot distinct handles compared equal", slot.name)
 		}
 		if componentStylesEqual(outerCS, innerCS) {
 			t.Fatalf("slot %s: distinct handles compared equal", slot.name)
@@ -355,6 +360,47 @@ func TestComponentStylesReplaceToggleInlineOracleAndStackSlowPath(t *testing.T) 
 			}
 		}
 
+		// Directly verify inline stack buffer stays heap==nil at cap=8 and spills to heap at 9.
+		var layerBuf componentStylesLayerBuf
+		for i := range componentStylesStackCap {
+			layerBuf.push(makeLayer(i, float32(i+1)))
+		}
+		if layerBuf.heap != nil || len(layerBuf.slice()) != componentStylesStackCap {
+			t.Fatalf("cap=%d must stay inline without heap spill: heap=%v len=%d",
+				componentStylesStackCap, layerBuf.heap != nil, len(layerBuf.slice()))
+		}
+		layerBuf.push(makeLayer(componentStylesStackCap, float32(componentStylesStackCap+1)))
+		if layerBuf.heap == nil || len(layerBuf.slice()) != componentStylesStackCap+1 {
+			t.Fatalf("cap+1=%d must spill to heap: heap=%v len=%d",
+				componentStylesStackCap+1, layerBuf.heap != nil, len(layerBuf.slice()))
+		}
+
+		// Verify 0-layer and 1-layer (*Cx).ComponentStyles() perform 0 heap allocations on an untracked Cx.
+		zeroApp := NewApp()
+		cx0 := &Cx{app: zeroApp}
+		if allocs0 := testing.AllocsPerRun(50, func() {
+			if cs := cx0.ComponentStyles(); cs != nil {
+				t.Fatalf("expected nil for 0 layers, got %v", cs)
+			}
+		}); allocs0 != 0 {
+			t.Fatalf("0-layer Cx.ComponentStyles() allocated %.1f allocs/op, want 0", allocs0)
+		}
+		oneCS := makeLayer(0, 5)
+		cx1 := &Cx{
+			app: zeroApp,
+			env: &envScope{
+				keyID: componentStylesEnvKey.id,
+				val:   componentStylesScopeVal{styles: oneCS, replace: false},
+			},
+		}
+		if allocs1 := testing.AllocsPerRun(50, func() {
+			if cs := cx1.ComponentStyles(); cs != oneCS {
+				t.Fatalf("expected exact handle for 1 layer, got %v", cs)
+			}
+		}); allocs1 != 0 {
+			t.Fatalf("1-layer Cx.ComponentStyles() allocated %.1f allocs/op, want 0", allocs1)
+		}
+
 		// Also verify overlapping slot precedence across 9 layers (innermost wins over outermost + App).
 		app := NewApp()
 		app.SetComponentStyles(NewComponentStyles(ComponentStylesOptions{Tooltip: NewStyle().Padding(1).Build()}))
@@ -416,11 +462,11 @@ func TestPartSkipHoverActive4CombinationMatrix(t *testing.T) {
 	inst := PartStyle{Base: instBase, Checked: instChecked, Selected: instSel, Highlighted: instHL}
 
 	cases := []struct {
-		name           string
-		flags          PartStyleFlags
-		wantHover      bool
-		wantBaseHover  bool
-		wantActive     bool
+		name          string
+		flags         PartStyleFlags
+		wantHover     bool
+		wantBaseHover bool
+		wantActive    bool
 	}{
 		{
 			name:          "PartSelected only keeps base and selected hover and active",
@@ -515,6 +561,13 @@ func TestControlSizeAndComponentStylesNoopPassThroughAndSingleSlotGuard(t *testi
 	if got := WithControlSize(ControlSizeInherit, IfElse(false, leaf, nil)); got != emptySlotSingleton {
 		t.Fatal("WithControlSize(Inherit, empty IfElse) must return emptySlotSingleton")
 	}
+	if got := WithControlSize(ControlSizeInherit, WithID("empty", When(false, leaf))); got != emptySlotSingleton {
+		t.Fatal("WithControlSize(Inherit, WithID empty When) must return emptySlotSingleton")
+	}
+	// Non-empty wrapper shell around an empty slot exercises unwrapNoopSingleSlot !hasContent branch.
+	if got := WithControlSize(ControlSizeInherit, WithID("empty", &singleSlotGuard{child: nil})); got != emptySlotSingleton {
+		t.Fatal("WithControlSize(Inherit, non-empty empty-slot wrapper) must return emptySlotSingleton")
+	}
 	if got := WithComponentStyles(nil, When(false, leaf)); got != emptySlotSingleton {
 		t.Fatal("WithComponentStyles(nil, empty When) must return emptySlotSingleton")
 	}
@@ -572,6 +625,7 @@ func TestSameNodeInPlaceNestedSameKeyScopeAppendAndRemove(t *testing.T) {
 	s2 := NewComponentStyles(ComponentStylesOptions{Toast: NewStyle().Padding(8).Build()})
 
 	addInner := NewState(false)
+	outerSize := NewState(ControlSizeCompact)
 	builds := 0
 	var gotSize ControlSize
 	var gotCS *ComponentStyles
@@ -590,7 +644,7 @@ func TestSameNodeInPlaceNestedSameKeyScopeAppendAndRemove(t *testing.T) {
 		if addInner.Get(cx) {
 			inner = WithControlSize(ControlSizeLarge, WithComponentStyles(s2, probe))
 		}
-		return WithControlSize(ControlSizeCompact, WithComponentStyles(s1, inner))
+		return WithControlSize(outerSize.Get(cx), WithComponentStyles(s1, inner))
 	})
 
 	app := NewApp()
@@ -619,6 +673,13 @@ func TestSameNodeInPlaceNestedSameKeyScopeAppendAndRemove(t *testing.T) {
 	hc.Frame()
 	if builds != 3 || gotSize != ControlSizeCompact || gotCS != s1 {
 		t.Fatalf("frame 3 remove inner same-key failed: builds=%d size=%v cs=%+v", builds, gotSize, gotCS)
+	}
+
+	// Mutate outer ControlSize in place on the same node (Compact -> Large) to exercise controlSizeEnvEqual == false.
+	outerSize.Set(ControlSizeLarge)
+	hc.Frame()
+	if builds != 4 || gotSize != ControlSizeLarge || gotCS != s1 {
+		t.Fatalf("frame 4 in-place ControlSize change failed: builds=%d size=%v cs=%+v", builds, gotSize, gotCS)
 	}
 	if len(hc.win.pipeline.tree.defaultEnvDeps) != 0 {
 		t.Fatalf("defaultEnvDeps must remain empty, got %d entries", len(hc.win.pipeline.tree.defaultEnvDeps))

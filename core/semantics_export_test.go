@@ -1359,6 +1359,54 @@ func TestRedactSemNodeRareCOWDoesNotMutateOriginalAndPreservesGridCoords(t *test
 	if redNoRare.n.rare != nil || redNoRare.Value() != "" {
 		t.Fatalf("redacted priv-no-rare unexpected state: rare=%+v val=%q", redNoRare.n.rare, redNoRare.Value())
 	}
+
+	// Build-time flagRedacted via ErrorBoundary fallback under Private ancestor:
+	// Range-only node drops rare to nil; Range+Index(0) clears Range while preserving Index(0).
+	ebRoot := Div().Private().Children(
+		ErrorBoundary(
+			func(*Cx) Element { panic("boom-redact") },
+			func(error, func()) Element {
+				return Column(
+					WithSemantics(
+						NewSemantics().Role(RoleSlider).Label("EB-RangeOnly").Range(5, 15).Build(),
+						Div().ID("eb-range-only"),
+					),
+					WithSemantics(
+						NewSemantics().Role(RoleGridCell).Label("EB-RangeAndIdx0").Range(5, 15).Index(0).Build(),
+						Div().ID("eb-range-idx0"),
+					),
+				)
+			},
+		),
+	)
+	hcEB := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 ebRoot,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hcEB.Close()
+
+	ebTree := hcEB.win.pipeline.tree.sem.tree
+	ebRangeOnly, ok := ebTree.Find("eb-range-only")
+	if !ok {
+		t.Fatal("missing eb-range-only in ErrorBoundary fallback")
+	}
+	if _, _, has := ebRangeOnly.Range(); has || ebRangeOnly.n.rare != nil || ebRangeOnly.Label() != "" {
+		t.Fatalf("flagRedacted range-only node must clear Range/Label and nil rare: has=%v rare=%+v label=%q",
+			has, ebRangeOnly.n.rare, ebRangeOnly.Label())
+	}
+	ebRangeIdx, ok := ebTree.Find("eb-range-idx0")
+	if !ok {
+		t.Fatal("missing eb-range-idx0 in ErrorBoundary fallback")
+	}
+	if _, _, has := ebRangeIdx.Range(); has {
+		t.Fatal("flagRedacted Range+Index(0) node must clear Range")
+	}
+	if idx, ok := ebRangeIdx.Index(); !ok || idx != 0 || ebRangeIdx.n.rare == nil {
+		t.Fatalf("flagRedacted Range+Index(0) node must preserve Index(0): idx=(%d,%v) rare=%+v", idx, ok, ebRangeIdx.n.rare)
+	}
 }
 
 func TestAnonymousActiveDescendantCommittedAliasAndIncrementalCache(t *testing.T) {
@@ -1429,6 +1477,56 @@ func TestAnonymousActiveDescendantCommittedAliasAndIncrementalCache(t *testing.T
 		}
 	})
 
+	t.Run("shared anon target deduplicates across multiple hosts and unrelated export reuses prevAnon map", func(t *testing.T) {
+		optRef := NewRef()
+		btnLabel := NewState("Before")
+		root := Func(func(cx *Cx) Element {
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(optRef).Build(), Div().ID("host-a")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(optRef).Build(), Div().ID("host-b")),
+				WithSemantics(NewSemantics().Role(RoleOption).Label("SharedOpt").Build(), Div().Ref(optRef)),
+				WithSemantics(NewSemantics().Role(RoleButton).Label(btnLabel.Get(cx)).Build(), Div().ID("unrelated-btn")),
+			)
+		})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		_ = tree.ensureAXExported()
+		if len(tree.sem.tree.anonAXIDByNode) != 1 {
+			t.Fatalf("expected deduplicated 1 anon target, got %+v", tree.sem.tree.anonAXIDByNode)
+		}
+		hostA, _ := tree.sem.tree.Find("host-a")
+		hostB, _ := tree.sem.tree.Find("host-b")
+		if hostA.ActiveDescendantID() == "" || hostA.ActiveDescendantID() != hostB.ActiveDescendantID() {
+			t.Fatalf("shared hosts alias mismatch: a=%q b=%q", hostA.ActiveDescendantID(), hostB.ActiveDescendantID())
+		}
+		alias := hostA.ActiveDescendantID()
+		optSemBefore, _ := findSemByLabel(tree.sem.tree.Root(), "SharedOpt")
+		optAXBefore := findAXByID(tree.sem.axRoot, alias)
+
+		// Mutate an unrelated button's label: Phase 4b runs normally, hits maps.Equal(prevAnon, nextAnon) == true,
+		// reuses prevAnon, and keeps the cached anonymous target SemNode & AXNode pointers intact.
+		btnLabel.Set("After")
+		hc.Frame()
+		optSemAfter, _ := findSemByLabel(tree.sem.tree.Root(), "SharedOpt")
+		optAXAfter := findAXByID(tree.sem.axRoot, alias)
+		if optSemAfter != optSemBefore || optAXAfter != optAXBefore {
+			t.Fatal("unrelated semantic export invalidated unchanged anonymous target cache")
+		}
+		btn, _ := tree.sem.tree.Find("unrelated-btn")
+		if btn.Label() != "After" {
+			t.Fatalf("unrelated button label = %q, want After", btn.Label())
+		}
+	})
+
 	t.Run("explicit ID collision plus anon siblings div and div#2 resolve deterministically in O(K)", func(t *testing.T) {
 		ref1, ref2 := NewRef(), NewRef()
 		// End-to-end collision against explicit IDs matching both base and base#2 under full Oracle.
@@ -1475,6 +1573,19 @@ func TestAnonymousActiveDescendantCommittedAliasAndIncrementalCache(t *testing.T
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("collision VerifyIncremental: %v", err)
+		}
+
+		// Oracle paired-binding negative test: swapping two anonymous targets' AXNode.IDs must return mismatch.
+		if err := verifyAXIDUniquenessAndAnonTargets(tree.sem.tree.root, axRoot, tree.sem.tree.anonAXIDByNode); err != nil {
+			t.Fatalf("valid paired tree failed verifyAXIDUniquenessAndAnonTargets: %v", err)
+		}
+		ax1 := findAXByID(axRoot, want1)
+		ax2 := findAXByID(axRoot, want2)
+		ax1.ID, ax2.ID = ax2.ID, ax1.ID
+		swapErr := verifyAXIDUniquenessAndAnonTargets(tree.sem.tree.root, axRoot, tree.sem.tree.anonAXIDByNode)
+		ax1.ID, ax2.ID = ax2.ID, ax1.ID
+		if swapErr == nil {
+			t.Fatal("swapping two anonymous targets' AXNode.IDs must fail paired Oracle check")
 		}
 
 		// Deterministic O(K) reservedBase + taken skip check when two anonymous paths are "div" and "div#2"

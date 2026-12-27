@@ -2544,40 +2544,53 @@ func verifyAnonActiveDescInvariants(t *treeStore, st *SemanticTree, axRoot *plat
 			return mismatchf("anonAXIDByNode[%d] = %q lacks prefix %q", nid, alias, anonActiveDescPrefix)
 		}
 		sn := exported[nid]
-		if sn == nil || sn.id != "" {
+		if sn == nil {
+			return mismatchf("anonAXIDByNode[%d] missing from exported SemNode tree", nid)
+		}
+		if sn.id != "" {
 			return mismatchf("anonAXIDByNode[%d] must remain anonymous on SemNode (SemNode.ID=%q)", nid, sn.id)
 		}
 	}
 
 	if axEnabled && axRoot != nil {
-		if err := verifyAXIDUniquenessAndAnonTargets(axRoot, st.anonAXIDByNode); err != nil {
+		if err := verifyAXIDUniquenessAndAnonTargets(st.root, axRoot, st.anonAXIDByNode); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyAXIDUniquenessAndAnonTargets(axRoot *platform.AXNode, anonMap map[NodeID]string) error {
+func verifyAXIDUniquenessAndAnonTargets(semRoot *semNode, axRoot *platform.AXNode, anonMap map[NodeID]string) error {
 	seenAXIDs := make(map[string]struct{})
-	var walk func(n *platform.AXNode) error
-	walk = func(n *platform.AXNode) error {
-		if n == nil {
+	var walk func(path string, sn *semNode, ax *platform.AXNode) error
+	walk = func(path string, sn *semNode, ax *platform.AXNode) error {
+		if (sn == nil) != (ax == nil) {
+			return mismatchf("%s sem/ax nil mismatch: sem=%v ax=%v", path, sn == nil, ax == nil)
+		}
+		if sn == nil {
 			return nil
 		}
-		if n.ID != "" {
-			if _, dup := seenAXIDs[n.ID]; dup {
-				return mismatchf("duplicate AXNode.ID %q in exported accessibility tree", n.ID)
+		if ax.ID != "" {
+			if _, dup := seenAXIDs[ax.ID]; dup {
+				return mismatchf("duplicate AXNode.ID %q in exported accessibility tree", ax.ID)
 			}
-			seenAXIDs[n.ID] = struct{}{}
+			seenAXIDs[ax.ID] = struct{}{}
 		}
-		for _, ch := range n.Children {
-			if err := walk(ch); err != nil {
+		wantID := effectiveAXID(sn, anonMap)
+		if ax.ID != wantID {
+			return mismatchf("%s paired AXNode.ID = %q, want %q (nodeID=%d semID=%q)", path, ax.ID, wantID, sn.nodeID, sn.id)
+		}
+		if len(sn.children) != len(ax.Children) {
+			return mismatchf("%s sem/ax children len mismatch: sem=%d ax=%d", path, len(sn.children), len(ax.Children))
+		}
+		for i := range sn.children {
+			if err := walk(path+"/"+strconv.Itoa(i), sn.children[i], ax.Children[i]); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := walk(axRoot); err != nil {
+	if err := walk("root", semRoot, axRoot); err != nil {
 		return err
 	}
 	for nid, alias := range anonMap {

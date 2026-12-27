@@ -428,16 +428,25 @@ func TestInternalTimerUnifiedHeadQuotaIsolationAndRearm(t *testing.T) {
 		if !(g1 < g2 && g2 < g3) {
 			t.Fatalf("expected monotonic gen: g1=%d g2=%d g3=%d", g1, g2, g3)
 		}
-
-		// Rearm key 3 earlier (40ms -> 10ms) to exercise siftUpInternal.
-		g3Early := w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 3, base.Add(10*time.Millisecond), 0, func(*Window) { fired = append(fired, 30) })
-		if g3Early <= g3 {
-			t.Fatalf("rearm did not bump gen: old=%d new=%d", g3, g3Early)
+		if w.timers.internalEntries[0].key != 1 {
+			t.Fatalf("initial heap head key = %d, want 1", w.timers.internalEntries[0].key)
 		}
-		// Rearm key 1 later (20ms -> 50ms) to exercise siftDownInternal.
+
+		// Delay heap-top non-leaf key 1 (20ms -> 50ms) first so siftDownInternal(0) returns true and skips siftUpInternal.
 		g1Late := w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 1, base.Add(50*time.Millisecond), 0, func(*Window) { fired = append(fired, 10) })
-		if g1Late <= g3Early {
-			t.Fatalf("second rearm did not bump gen: prev=%d new=%d", g3Early, g1Late)
+		if g1Late <= g3 {
+			t.Fatalf("delay rearm did not bump gen: old=%d new=%d", g3, g1Late)
+		}
+		if w.timers.internalEntries[0].key != 2 {
+			t.Fatalf("heap head after delaying key 1 = %d, want 2 (30ms)", w.timers.internalEntries[0].key)
+		}
+		// Advance leaf key 3 earlier (40ms -> 10ms) to exercise siftUpInternal.
+		g3Early := w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 3, base.Add(10*time.Millisecond), 0, func(*Window) { fired = append(fired, 30) })
+		if g3Early <= g1Late {
+			t.Fatalf("advance rearm did not bump gen: prev=%d new=%d", g1Late, g3Early)
+		}
+		if w.timers.internalEntries[0].key != 3 {
+			t.Fatalf("heap head after advancing key 3 = %d, want 3 (10ms)", w.timers.internalEntries[0].key)
 		}
 		// Cancel key 2 and recreate it at 25ms; gen must still strictly increase.
 		if !w.timers.cancelInternalTimer(internalTimerScrollbar, 2) {
@@ -447,8 +456,8 @@ func TestInternalTimerUnifiedHeadQuotaIsolationAndRearm(t *testing.T) {
 			t.Fatal("cancelInternalTimer returned true for already-canceled entry")
 		}
 		g2Rebuilt := w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 2, base.Add(25*time.Millisecond), 0, func(*Window) { fired = append(fired, 20) })
-		if g2Rebuilt <= g1Late {
-			t.Fatalf("cancel+rebuild gen not monotonic: prev=%d rebuilt=%d", g1Late, g2Rebuilt)
+		if g2Rebuilt <= g3Early {
+			t.Fatalf("cancel+rebuild gen not monotonic: prev=%d rebuilt=%d", g3Early, g2Rebuilt)
 		}
 
 		hc.Advance(60 * time.Millisecond)
@@ -513,23 +522,51 @@ func TestInternalTimerUnifiedHeadQuotaIsolationAndRearm(t *testing.T) {
 		idA := tree.refs[refA]
 		idB := tree.refs[refB]
 
-		// 1. Dual cancel*ByOwner isolation: cancelByOwner(idA) keeps internal; cancelInternalByOwner(idA) keeps user.
+		// 1. Dual cancel*ByOwner isolation + multi-owner compaction, no-match early return, and Floyd heapify.
 		userAFired := false
-		intAFired := false
 		w.timers.schedule(w, base.Add(10*time.Millisecond), idA, func(*Cx) { userAFired = true })
-		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 1, base.Add(10*time.Millisecond), idA, func(*Window) { intAFired = true })
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 1, base.Add(10*time.Millisecond), idA, func(*Window) {})
 		w.timers.cancelByOwner(idA)
 		if len(w.timers.entries) != 0 || len(w.timers.internalEntries) != 1 {
 			t.Fatalf("cancelByOwner touched internalEntries: user=%d internal=%d", len(w.timers.entries), len(w.timers.internalEntries))
 		}
 		w.timers.schedule(w, base.Add(10*time.Millisecond), idA, func(*Cx) { userAFired = true })
+		// Populate multi-owner internal heap: idA owns head (10ms) and middle (25ms),
+		// while idB/0 own 40ms, 20ms, 30ms so compaction shifts elements and rebuilds min-heap.
+		var keptOrder []int
+		idACanceledFired := false
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 1, base.Add(10*time.Millisecond), idA, func(*Window) { idACanceledFired = true })
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 2, base.Add(40*time.Millisecond), idB, func(*Window) { keptOrder = append(keptOrder, 40) })
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 3, base.Add(25*time.Millisecond), idA, func(*Window) { idACanceledFired = true })
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 4, base.Add(20*time.Millisecond), 0, func(*Window) { keptOrder = append(keptOrder, 20) })
+		w.timers.scheduleInternalTimer(w, internalTimerScrollbar, 5, base.Add(30*time.Millisecond), idB, func(*Window) { keptOrder = append(keptOrder, 30) })
+
+		// Unrelated owner hits kept == len(q.internalEntries) early return without altering entries.
+		w.timers.cancelInternalByOwner(NodeID(999999))
+		if len(w.timers.internalEntries) != 5 {
+			t.Fatalf("no-match cancelInternalByOwner altered heap len=%d, want 5", len(w.timers.internalEntries))
+		}
+
+		// Canceling idA removes only idA's 2 entries, compacts remaining 3 entries, Floyd-heapifies,
+		// and does not touch the user timer heap.
 		w.timers.cancelInternalByOwner(idA)
-		if len(w.timers.entries) != 1 || len(w.timers.internalEntries) != 0 {
-			t.Fatalf("cancelInternalByOwner touched user entries: user=%d internal=%d", len(w.timers.entries), len(w.timers.internalEntries))
+		if len(w.timers.entries) != 1 || len(w.timers.internalEntries) != 3 {
+			t.Fatalf("cancelInternalByOwner mismatch: user=%d internal=%d, want 1 and 3", len(w.timers.entries), len(w.timers.internalEntries))
+		}
+		if w.timers.internalEntries[0].key != 4 {
+			t.Fatalf("post-heapify head key = %d, want 4 (20ms)", w.timers.internalEntries[0].key)
 		}
 		w.timers.cancelByOwner(idA)
 		_ = userAFired
-		_ = intAFired
+
+		hc.Advance(45 * time.Millisecond)
+		if idACanceledFired {
+			t.Fatal("canceled idA internal timer fired after cancelInternalByOwner")
+		}
+		if !slices.Equal(keptOrder, []int{20, 30, 40}) {
+			t.Fatalf("remaining multi-owner internal timers fired in order %v, want [20 30 40]", keptOrder)
+		}
+		base = w.currentNow()
 
 		// 2. Pop-then-recheck liveness: first same-timestamp internal callback marks owner-b dead before second runs.
 		deadSkipped := true
@@ -549,20 +586,25 @@ func TestInternalTimerUnifiedHeadQuotaIsolationAndRearm(t *testing.T) {
 		if nb := tree.arena.resolve(idB); nb != nil {
 			nb.flags &^= flagDead
 		}
+		base = w.currentNow()
 
-		// 3. markNodeDead automatically cancels internal timers owned by unmounted nodes.
+		// 3. markNodeDead automatically cancels internal timers owned by unmounted nodes while preserving owner=0 timers.
 		unmountFired := false
+		windowOwnedFired := false
 		w.timers.scheduleInternalTimer(w, internalTimerCaretBlink, 42, base.Add(20*time.Millisecond), idA, func(*Window) {
 			unmountFired = true
 		})
+		w.timers.scheduleInternalTimer(w, internalTimerCaretBlink, 43, base.Add(20*time.Millisecond), 0, func(*Window) {
+			windowOwnedFired = true
+		})
 		show.Set(false)
 		hc.Frame()
-		if len(w.timers.internalEntries) != 0 {
-			t.Fatalf("markNodeDead left %d internal timers behind", len(w.timers.internalEntries))
+		if len(w.timers.internalEntries) != 1 || w.timers.internalEntries[0].key != 43 {
+			t.Fatalf("markNodeDead internalEntries = %+v, want only owner=0 key 43", w.timers.internalEntries)
 		}
 		hc.Advance(25 * time.Millisecond)
-		if unmountFired {
-			t.Fatal("unmounted node's internal timer fired after markNodeDead")
+		if unmountFired || !windowOwnedFired {
+			t.Fatalf("after markNodeDead: unmountFired=%v windowOwnedFired=%v, want false/true", unmountFired, windowOwnedFired)
 		}
 	})
 }

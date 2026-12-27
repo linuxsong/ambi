@@ -10,23 +10,23 @@ import (
 // (19 new exports + 3 associated locked types/constructors).
 var (
 	// 1. ControlSize (5 symbols)
-	_ core.ControlSize                                 = core.ControlSizeInherit
-	_ core.ControlSize                                 = core.ControlSizeCompact
-	_ core.ControlSize                                 = core.ControlSizeRegular
-	_ core.ControlSize                                 = core.ControlSizeLarge
-	_ func(*core.App) core.ControlSize                 = (*core.App).ControlSize
-	_ func(*core.App, core.ControlSize)                = (*core.App).SetControlSize
-	_ func(*core.Cx) core.ControlSize                  = (*core.Cx).ControlSize
+	_ core.ControlSize                                  = core.ControlSizeInherit
+	_ core.ControlSize                                  = core.ControlSizeCompact
+	_ core.ControlSize                                  = core.ControlSizeRegular
+	_ core.ControlSize                                  = core.ControlSizeLarge
+	_ func(*core.App) core.ControlSize                  = (*core.App).ControlSize
+	_ func(*core.App, core.ControlSize)                 = (*core.App).SetControlSize
+	_ func(*core.Cx) core.ControlSize                   = (*core.Cx).ControlSize
 	_ func(core.ControlSize, core.Element) core.Element = core.WithControlSize
 
 	// 2. ComponentStyles (7 symbols)
-	_ *core.ComponentStyles                                        = (*core.ComponentStyles)(nil)
-	_ func(core.ComponentStylesOptions) *core.ComponentStyles      = core.NewComponentStyles
-	_ func(*core.App) *core.ComponentStyles                        = (*core.App).ComponentStyles
-	_ func(*core.App, *core.ComponentStyles)                       = (*core.App).SetComponentStyles
-	_ func(*core.Cx) *core.ComponentStyles                         = (*core.Cx).ComponentStyles
-	_ func(*core.ComponentStyles, core.Element) core.Element       = core.WithComponentStyles
-	_ func(*core.ComponentStyles, core.Element) core.Element       = core.WithComponentStylesReplace
+	_ *core.ComponentStyles                                   = (*core.ComponentStyles)(nil)
+	_ func(core.ComponentStylesOptions) *core.ComponentStyles = core.NewComponentStyles
+	_ func(*core.App) *core.ComponentStyles                   = (*core.App).ComponentStyles
+	_ func(*core.App, *core.ComponentStyles)                  = (*core.App).SetComponentStyles
+	_ func(*core.Cx) *core.ComponentStyles                    = (*core.Cx).ComponentStyles
+	_ func(*core.ComponentStyles, core.Element) core.Element  = core.WithComponentStyles
+	_ func(*core.ComponentStyles, core.Element) core.Element  = core.WithComponentStylesReplace
 
 	// 3. PartSkipHoverActive (1 symbol)
 	_ core.PartStyleFlags = core.PartSkipHoverActive

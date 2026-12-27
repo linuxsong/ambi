@@ -89,16 +89,16 @@ type semanticsSpec struct {
 	sortDirection SortDirection
 	live          LivePoliteness
 
-	selected           bool
-	expanded           bool
-	hasExpanded        bool
-	liveAtomic         bool
-	invalid            bool
-	required           bool
-	readOnly           bool
-	secure             bool
-	busy               bool
-	modal              bool
+	selected                bool
+	expanded                bool
+	hasExpanded             bool
+	liveAtomic              bool
+	invalid                 bool
+	required                bool
+	readOnly                bool
+	secure                  bool
+	busy                    bool
+	modal                   bool
 	multiselectable         bool
 	hidden                  bool
 	excludeDescendants      bool

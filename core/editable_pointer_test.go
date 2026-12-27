@@ -1,0 +1,933 @@
+package core
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func sendEditMouseDown(hc *headlessCore, pos Point, mods Modifiers, clicks int) {
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerDown,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Button:    PointerButtonPrimary,
+		Buttons:   PointerButtonsPrimary,
+		Modifiers: mods,
+		Clicks:    clicks,
+		Position:  pos,
+	})
+}
+
+func sendEditMouseMove(hc *headlessCore, pos Point) {
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerMove,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Buttons:   PointerButtonsPrimary,
+		Position:  pos,
+	})
+}
+
+func sendEditMouseUp(hc *headlessCore, pos Point) {
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerUp,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Button:    PointerButtonPrimary,
+		Position:  pos,
+	})
+}
+
+func newManualClockEditableHC(root Element, w, h, scale float32) *headlessCore {
+	return newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 root,
+		Width:                w,
+		Height:               h,
+		Scale:                scale,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+}
+
+func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
+	t.Run("unfocused_click_multiclick_shift_and_drag_modes", func(t *testing.T) {
+		st := NewTextFieldState("hello world! foo\nsecond line here\n")
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(3, 5),
+				ScrollController: ctrl,
+			}).ID("ed").Style(NewStyle().Width(260).Height(90).Padding(4).Build())
+		}), 320, 200, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		b := edNode.bounds
+		ptWord := Point{X: b.X + 16, Y: b.Y + 12}
+
+		// 1. Unfocused click focuses editor and accepts keyboard typing after Settle.
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		hc.Settle()
+		if hc.FocusedNode() != uint64(edID) {
+			t.Fatalf("click unfocused editable did not focus: got %d want %d", hc.FocusedNode(), edID)
+		}
+
+		// 2. Multi-click progression across Frame() with ev.Clicks==0:
+		// 1=char, 2=word, 3=paragraph, 4=char (mod 3).
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		hc.Frame() // Frame() must preserve editable.lastClick!
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("1st click must collapse selection, got %+v", st.PeekSelection())
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		rng2 := st.PeekSelection().Range()
+		if st.PeekText()[rng2.Start:rng2.End] != "hello" {
+			t.Fatalf("2nd click selected %q, want \"hello\"", st.PeekText()[rng2.Start:rng2.End])
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		rng3 := st.PeekSelection().Range()
+		if st.PeekText()[rng3.Start:rng3.End] != "hello world! foo\n" {
+			t.Fatalf("3rd click selected %q, want first paragraph", st.PeekText()[rng3.Start:rng3.End])
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("4th click (mod 3) must return to char caret, got %+v", st.PeekSelection())
+		}
+
+		// 3. Shift+click extends selection and clears lastClick so immediate next click is single click.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		shiftPt := Point{X: b.X + 70, Y: b.Y + 12}
+		sendEditMouseDown(hc, shiftPt, ModifierShift, 0)
+		sendEditMouseUp(hc, shiftPt)
+		if st.PeekSelection().Anchor != 0 || st.PeekSelection().Focus <= 0 {
+			t.Fatalf("Shift+click did not extend from anchor 0: %+v", st.PeekSelection())
+		}
+		sendEditMouseDown(hc, shiftPt, ModifierNone, 0)
+		sendEditMouseUp(hc, shiftPt)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("click after Shift+click must not escalate to double-click: %+v", st.PeekSelection())
+		}
+
+		// 4. Programmatic SetText+Frame invalidates lastClick via textRev; scrolling invalidates via targetScroll.
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		st.SetText("alpha beta gamma\nsecond line\nthird\nfourth\nfifth\nsixth\n")
+		hc.Settle()
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("SetText+Frame must invalidate editable.lastClick: %+v", st.PeekSelection())
+		}
+
+		hc.SendWheel(corebridge.WheelInput{PositionX: ptWord.X, PositionY: ptWord.Y, DeltaY: 20})
+		hc.Settle()
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("own scroll must invalidate editable.lastClick: %+v", st.PeekSelection())
+		}
+
+		// 5. Explicit rawClicks=2 word drag forward, backward, and back inside initial anchor unit.
+		hc.SendWheel(corebridge.WheelInput{PositionX: ptWord.X, PositionY: ptWord.Y, DeltaY: -5000})
+		hc.Settle()
+		ptMid := Point{X: b.X + 55, Y: b.Y + 12} // inside "beta"
+		sendEditMouseDown(hc, ptMid, ModifierNone, 2)
+		initSel := st.PeekSelection()
+		if initSel.Collapsed() {
+			t.Fatal("rawClicks=2 must select word")
+		}
+		// Forward extend right.
+		sendEditMouseMove(hc, Point{X: b.X + 120, Y: b.Y + 12})
+		if st.PeekSelection().Focus <= initSel.Focus {
+			t.Fatalf("forward word drag failed: init=%+v now=%+v", initSel, st.PeekSelection())
+		}
+		// Backward extend left.
+		sendEditMouseMove(hc, Point{X: b.X + 8, Y: b.Y + 12})
+		if st.PeekSelection().Anchor != initSel.Focus || st.PeekSelection().Focus >= initSel.Anchor {
+			t.Fatalf("backward word drag failed: init=%+v now=%+v", initSel, st.PeekSelection())
+		}
+		// Return inside initial word unit -> preserves full anchor word.
+		sendEditMouseMove(hc, ptMid)
+		if st.PeekSelection() != initSel {
+			t.Fatalf("word drag back inside anchor unit: got %+v want %+v", st.PeekSelection(), initSel)
+		}
+		sendEditMouseUp(hc, ptMid)
+
+		// 6. Paragraph drag & char drag + Leave/Key/Text clearing lastClick.
+		sendEditMouseDown(hc, ptMid, ModifierNone, 3)
+		sendEditMouseMove(hc, Point{X: b.X + 40, Y: b.Y + 34})
+		if st.PeekSelection().Range().End <= len("alpha beta gamma\n") {
+			t.Fatalf("paragraph drag did not extend into second paragraph: %+v", st.PeekSelection())
+		}
+		sendEditMouseUp(hc, Point{X: b.X + 40, Y: b.Y + 34})
+
+		// Leave clears lastClick; Key clears lastClick; Text clears lastClick.
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerMouse, PointerID: MousePointerID, Position: ptWord})
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatal("PointerLeave must clear editable.lastClick")
+		}
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatal("dispatchKeyEvent must clear editable.lastClick")
+		}
+		hc.SendText("x")
+		hc.Settle()
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatal("dispatchTextEvent must clear editable.lastClick")
+		}
+
+		// Unit tests for editableWordRangeAt & editableUnitRange edge cases:
+		// empty, punctuation/space fallback to WordAt, end-of-text trailing punctuation, single-line paragraph.
+		if a, z := editableWordRangeAt("", 0); a != 0 || z != 0 {
+			t.Fatalf("empty word range = (%d,%d)", a, z)
+		}
+		if a, z := editableWordRangeAt("a   b", 2); a != 1 || z != 4 {
+			t.Fatalf("space word range = (%d,%d), want (1,4)", a, z)
+		}
+		if a, z := editableWordRangeAt("hi!", 3); a != 2 || z != 3 {
+			t.Fatalf("trailing punct word range = (%d,%d), want (2,3)", a, z)
+		}
+		if a, z := editableUnitRange("abc def", 2, false, editableSelectParagraph); a != 0 || z != 7 {
+			t.Fatalf("single-line paragraph range = (%d,%d), want (0,7)", a, z)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("hit_offset_empty_hidden_stale_hidpi_outer_scroll_readonly_and_singleline_committed_scrollx", func(t *testing.T) {
+		// 1. Empty text + hidden node + stale blocks + HiDPI 2x + outer ScrollView + ReadOnly.
+		stML := NewTextFieldState("")
+		outerCtrl := NewScrollController()
+		hideEd := NewState(false)
+		hcML := newManualClockEditableHC(Func(func(cx *Cx) Element {
+			stStyle := NewStyle().Width(200).Height(90).Padding(4)
+			if hideEd.Get(cx) {
+				stStyle = stStyle.Hidden(true)
+			}
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: Column(
+					Div().Style(NewStyle().Width(200).Height(60).Build()),
+					EditableText(EditableTextSpec{
+						State:      stML,
+						LineLimits: MultiLine(3, 5),
+						ReadOnly:   true,
+					}).ID("ro_ed").Style(stStyle.Build()),
+					Div().Style(NewStyle().Width(200).Height(200).Build()),
+				),
+			}).Style(NewStyle().Width(240).Height(160).Build())
+		}), 300, 220, 2)
+		defer hcML.Close()
+
+		roID, _ := hcML.win.pipeline.tree.lookupByID("ro_ed")
+		roNode := hcML.win.pipeline.tree.arena.resolve(roID)
+		// Empty text hit returns (0, Strong, true).
+		if idx, _, ok := hcML.win.input.editableHitOffset(hcML.win.pipeline.tree, roNode, Point{X: 20, Y: 70}); !ok || idx != 0 {
+			t.Fatalf("empty editableHitOffset = (%d, %v), want (0, true)", idx, ok)
+		}
+		// Set ReadOnly text, scroll outer ScrollView, click & drag selects on ReadOnly at 2x DPI.
+		stML.SetText("readonly line one\nreadonly line two\n")
+		hcML.Settle()
+		hcML.SendWheel(corebridge.WheelInput{PositionX: 20, PositionY: 20, DeltaY: 40})
+		hcML.Settle()
+		wb, ok := nodeWindowBounds(hcML.win.pipeline.tree, roNode)
+		if !ok {
+			t.Fatal("expected visible window bounds")
+		}
+		sendEditMouseDown(hcML, Point{X: wb.X + 8, Y: wb.Y + 10}, ModifierNone, 0)
+		sendEditMouseMove(hcML, Point{X: wb.X + 90, Y: wb.Y + 10})
+		sendEditMouseUp(hcML, Point{X: wb.X + 90, Y: wb.Y + 10})
+		if stML.PeekSelection().Collapsed() {
+			t.Fatal("ReadOnly editable must support pointer drag selection")
+		}
+		// Stale multi-line blocks fallback (mutate text without Frame).
+		stML.SetText("stale-new")
+		stML.SetSelection(CollapsedSelection(4))
+		if idx, _, ok := hcML.win.input.editableHitOffset(hcML.win.pipeline.tree, roNode, Point{X: wb.X + 10, Y: wb.Y + 10}); !ok || idx != 4 {
+			t.Fatalf("stale multi-line editableHitOffset = (%d, %v), want (4, true)", idx, ok)
+		}
+		// Hidden node returns ok=false.
+		hideEd.Set(true)
+		hcML.Settle()
+		if _, _, ok := hcML.win.input.editableHitOffset(hcML.win.pipeline.tree, roNode, Point{X: 10, Y: 10}); ok {
+			t.Fatal("hidden node editableHitOffset must return ok=false")
+		}
+
+		// 2. Single-line overflowing unfocused committedScrollX + projToOrigOffset (contains '\n') + stale single-line fallback.
+		stSL := NewTextFieldState("abc\ndefghijklmnopqrstuvwxyz0123456789")
+		hcSL := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stSL,
+				LineLimits: SingleLine(),
+			}).ID("sl").Style(NewStyle().Width(80).Height(28).Padding(2).Build())
+		}), 200, 100, 1)
+		defer hcSL.Close()
+		slID, _ := hcSL.win.pipeline.tree.lookupByID("sl")
+		slNode := hcSL.win.pipeline.tree.arena.resolve(slID)
+		sb := slNode.bounds
+		// Click inside unfocused single-line -> hits single-line editableHitOffset with projToOrigOffset.
+		sendEditMouseDown(hcSL, Point{X: sb.X + 45, Y: sb.Y + 14}, ModifierNone, 0)
+		sendEditMouseUp(hcSL, Point{X: sb.X + 45, Y: sb.Y + 14})
+		hcSL.Settle()
+		if stSL.PeekSelection().Focus <= 0 || stSL.PeekSelection().Focus > len(stSL.PeekText()) {
+			t.Fatalf("single-line hit offset out of range: %+v", stSL.PeekSelection())
+		}
+		// Stale single-line fallback.
+		stSL.SetText("fresh")
+		stSL.SetSelection(CollapsedSelection(2))
+		if idx, _, ok := hcSL.win.input.editableHitOffset(hcSL.win.pipeline.tree, slNode, Point{X: sb.X + 10, Y: sb.Y + 10}); !ok || idx != 2 {
+			t.Fatalf("stale single-line editableHitOffset = (%d, %v), want (2, true)", idx, ok)
+		}
+	})
+}
+
+func TestEditableExclusivePointerGestureAndOuterInterplay(t *testing.T) {
+	t.Run("exclusive_gesture_flagHasDragging_isolation_cursor_and_outer_interplay", func(t *testing.T) {
+		st := NewTextFieldState("editable drag selection text here")
+		outerClicks, outerDbl, outerDrags := 0, 0, 0
+		outerDowns, outerMoves, outerUps := 0, 0, 0
+		dragWasStoppedOnOuterUp := false
+		interceptDown := false
+		hoverConsumesMove := false
+		showPopup := NewState(false)
+		var hc *headlessCore
+
+		hc = newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                360,
+			Height:               240,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var kids []Element
+				kids = append(kids,
+					Div().ID("card").
+						Style(NewStyle().Width(260).Height(110).Padding(8).
+							Dragging(NewStyle().Opacity(0.5).Build()).Build()).
+						OnClick(func(*Cx) { outerClicks++ }).
+						OnDoubleClick(func(*Cx) { outerDbl++ }).
+						OnDrag(func(*Cx, DragEvent) { outerDrags++ }).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							switch ev.Phase {
+							case PointerDown:
+								outerDowns++
+								if interceptDown {
+									return true
+								}
+							case PointerMove:
+								outerMoves++
+							case PointerUp:
+								outerUps++
+								dragWasStoppedOnOuterUp = !hc.win.input.editable.drag.active
+								hc.Frame() // reentrant Frame inside outer OnPointer(Up)
+							}
+							return false
+						}).
+						Children(
+							EditableText(EditableTextSpec{
+								State:      st,
+								LineLimits: SingleLine(),
+							}).ID("ed").Style(NewStyle().Width(200).Height(32).
+								Dragging(NewStyle().Opacity(0.25).Build()).Build()),
+						),
+					Div().ID("btn").Style(NewStyle().Width(80).Height(30).Cursor(CursorPointer).Build()).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							return hoverConsumesMove && ev.Phase == PointerMove
+						}),
+				)
+				if showPopup.Get(cx) {
+					kids = append(kids, Overlay(OverlaySpec{
+						Modal:                 false,
+						Position:              &Point{X: 280, Y: 10},
+						DismissOnOutsideClick: true,
+						ConsumeOutsideClick:   true,
+						OnDismiss:             func(*Cx) { showPopup.Set(false) },
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(50).Height(30).Build())
+						},
+					}))
+				}
+				return Column(kids...)
+			}),
+		})
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		cardID, _ := hc.win.pipeline.tree.lookupByID("card")
+		btnID, _ := hc.win.pipeline.tree.lookupByID("btn")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		cardNode := hc.win.pipeline.tree.arena.resolve(cardID)
+		eb := edNode.bounds
+		cb := cardNode.bounds
+		bb := hc.win.pipeline.tree.arena.resolve(btnID).bounds
+
+		// 1. Click/drag inside editable -> 0 outer Click/DoubleClick/Drag, outer OnPointer paired Down/Move/Up,
+		// flagHasDragging == 0, .Dragging(...) inactive, activeCursorOwner unset, CursorText maintained outside box!
+		startPt := Point{X: eb.X + 10, Y: eb.Y + 14}
+		btnPt := Point{X: bb.X + 20, Y: bb.Y + 15}
+		outsideWinPt := Point{X: 400, Y: 300}
+
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		hoverConsumesMove = true
+		// Drag out over btn (whose OnPointer(Move) returns true and cursor is CursorPointer) ->
+		// drag continues unblocked AND window cursor remains CursorText!
+		sendEditMouseMove(hc, btnPt)
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("unrelated OnPointer(Move) returning true must not block editable drag")
+		}
+		if edNode.flags&flagHasDragging != 0 || cardNode.flags&flagHasDragging != 0 {
+			t.Fatalf("editable drag must never set flagHasDragging: ed=%v card=%v", edNode.flags, cardNode.flags)
+		}
+		if _, hasOwner := hc.win.input.activeCursorOwner(); hasOwner {
+			t.Fatal("editable drag must not claim generic activeCursorOwner")
+		}
+		if hc.win.cursor.committed != CursorText {
+			t.Fatalf("non-touch editable drag outside box over CursorPointer button must keep CursorText, got %v", hc.win.cursor.committed)
+		}
+		// Drag even outside window viewport -> still CursorText while dragging!
+		sendEditMouseMove(hc, outsideWinPt)
+		if hc.win.cursor.committed != CursorText {
+			t.Fatalf("non-touch editable drag outside window must keep CursorText, got %v", hc.win.cursor.committed)
+		}
+		// Move back inside over CursorPointer button while still dragging -> still CursorText; then release -> reverts to CursorPointer!
+		sendEditMouseMove(hc, btnPt)
+		if hc.win.cursor.committed != CursorText {
+			t.Fatalf("non-touch editable drag back over CursorPointer button must keep CursorText, got %v", hc.win.cursor.committed)
+		}
+		sendEditMouseUp(hc, btnPt)
+		hoverConsumesMove = false
+		hc.Settle()
+		if hc.win.cursor.committed != CursorPointer {
+			t.Fatalf("cursor after mouse up over CursorPointer button = %v, want CursorPointer", hc.win.cursor.committed)
+		}
+		// While already focused (no pending focus-reveal scroll command), drag out over button and release ->
+		// cursor restores to CursorPointer synchronously on PointerUp without even needing Settle()!
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseMove(hc, btnPt)
+		if hc.win.cursor.committed != CursorText {
+			t.Fatalf("focused editable drag over CursorPointer button must keep CursorText, got %v", hc.win.cursor.committed)
+		}
+		sendEditMouseUp(hc, btnPt)
+		if hc.win.cursor.committed != CursorPointer {
+			t.Fatalf("sync cursor restore on mouse up = %v, want CursorPointer", hc.win.cursor.committed)
+		}
+		// Drag again and release inside card -> verify handleUp stopped editable drag BEFORE outer OnPointer(Up)!
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: eb.X + 40, Y: eb.Y + 14})
+		sendEditMouseUp(hc, Point{X: eb.X + 40, Y: eb.Y + 14})
+		if !dragWasStoppedOnOuterUp {
+			t.Fatal("handleUp must stop editable drag BEFORE outer OnPointer(Up) runs")
+		}
+		if outerClicks != 0 || outerDbl != 0 || outerDrags != 0 {
+			t.Fatalf("editable gesture leaked to outer card: clicks=%d dbl=%d drags=%d", outerClicks, outerDbl, outerDrags)
+		}
+		if outerDowns == 0 || outerMoves == 0 || outerUps == 0 {
+			t.Fatalf("outer OnPointer missing paired events: down=%d move=%d up=%d", outerDowns, outerMoves, outerUps)
+		}
+
+		// 2. Touch drag does NOT override mouse cursor with CursorText.
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 7, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: startPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 7, Primary: true, Buttons: PointerButtonsPrimary, Position: btnPt})
+		if hc.win.cursor.committed != CursorPointer {
+			t.Fatalf("touch editable drag must not force CursorText, got %v", hc.win.cursor.committed)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 7, Primary: true, Button: PointerButtonPrimary, Position: btnPt})
+
+		// 3. Alternating card -> editable -> card within 500ms must NOT fire outer OnDoubleClick.
+		cardOnlyPt := Point{X: cb.X + cb.Width - 10, Y: cb.Y + cb.Height - 10}
+		sendEditMouseDown(hc, cardOnlyPt, ModifierNone, 0)
+		sendEditMouseUp(hc, cardOnlyPt)
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		sendEditMouseDown(hc, cardOnlyPt, ModifierNone, 0)
+		sendEditMouseUp(hc, cardOnlyPt)
+		if outerDbl != 0 {
+			t.Fatalf("alternating card <-> editable clicks falsely fired outer OnDoubleClick: %d", outerDbl)
+		}
+
+		// 4. Secondary touch (Primary=false) and chorded primary button (prevVisibleButtons!=0) do not hijack.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 10, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: cardOnlyPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 11, Primary: false, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: startPt})
+		if hc.win.input.editable.drag.active {
+			t.Fatal("non-primary touch must not start editable drag")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 11, Primary: false, Button: PointerButtonPrimary, Position: startPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 10, Primary: true, Button: PointerButtonPrimary, Position: cardOnlyPt})
+
+		// Chorded primary while secondary held.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonSecondary, Buttons: PointerButtonsSecondary, Position: startPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary | PointerButtonsPrimary, Position: startPt})
+		if hc.win.input.editable.drag.active {
+			t.Fatal("chorded primary press must not start editable drag")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: startPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonSecondary, Position: startPt})
+
+		// 5. OnPointer(Down) returning true clears editable.lastClick & skips editable gesture.
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		interceptDown = true
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		interceptDown = false
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatal("intercepted OnPointer(Down) must clear editable.lastClick")
+		}
+
+		// 6. Modal LightDismiss overlay (recordConsumedOutsideDown) & re-down stopping active regular/editable drags.
+		// First: active Div.OnDrag interrupted by Modal LightDismiss outside click hits recordConsumedOutsideDown abortExistingDrag,
+		// and a second Div.OnDrag interrupted by synthetic re-down hits handleDown abortExistingDrag!
+		sendEditMouseDown(hc, cardOnlyPt, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: cardOnlyPt.X - 20, Y: cardOnlyPt.Y})
+		showPopup.Set(true)
+		hc.Settle()
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		// Synthetic re-down during active Div.OnDrag hits handleDown abortExistingDrag.
+		sendEditMouseDown(hc, cardOnlyPt, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: cardOnlyPt.X - 20, Y: cardOnlyPt.Y})
+		sendEditMouseDown(hc, cardOnlyPt, ModifierNone, 0)
+		sendEditMouseUp(hc, cardOnlyPt)
+		// Active editable drag interrupted by Modal LightDismiss outside click hits recordConsumedOutsideDown stopEditableDrag!
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("expected active editable drag")
+		}
+		showPopup.Set(true)
+		hc.Settle()
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("consumed outside click must stop editable drag")
+		}
+		// Re-down directly on editable without intermediate Up (synthetic missing Up):
+		// handleDown stops the old drag cleanly and refuses to start a chorded drag (prevVisibleButtons != 0).
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("expected active editable drag before synthetic re-down")
+		}
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("re-down primary with button still held must stop old drag cleanly")
+		}
+		sendEditMouseUp(hc, startPt)
+
+		// 7. dispatchPasteEvent clears editable.lastClick symmetrically with dispatchTextEvent.
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		sendEditMouseUp(hc, startPt)
+		if hc.win.input.editable.lastClick.count == 0 {
+			t.Fatal("expected non-zero editable.lastClick before paste")
+		}
+		hc.win.dispatchPasteSync(platform.PasteData{Text: "P", HasText: true})
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatal("dispatchPasteEvent must clear editable.lastClick")
+		}
+
+		// 8. Settle after paste and verify incremental Oracle equivalence.
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
+	t.Run("edge_scroll_anti_starvation_reverse_budget_discard_and_outer_isolation", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(60))
+		ctrl := NewScrollController()
+		outerCtrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: Column(
+					EditableText(EditableTextSpec{
+						State:            st,
+						LineLimits:       MultiLine(3, 4),
+						ScrollController: ctrl,
+					}).ID("ed").Style(NewStyle().Width(220).Height(80).Padding(4).Build()),
+					Div().Style(NewStyle().Width(220).Height(400).Build()),
+				),
+			}).Style(NewStyle().Width(260).Height(150).Build())
+		}), 320, 220, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		eb := hc.win.pipeline.tree.arena.resolve(edID).bounds
+		insidePt := Point{X: eb.X + 20, Y: eb.Y + 20}
+		belowPt := Point{X: eb.X + 20, Y: eb.Y + eb.Height + 60}
+		abovePt := Point{X: eb.X + 20, Y: eb.Y - 60}
+
+		// Unit check velocity & canScrollFurther boundaries.
+		if editableEdgeScrollVelocity(0) != 0 || editableEdgeScrollVelocity(float32(math.NaN())) != 0 {
+			t.Fatal("velocity non-positive/NaN must return 0")
+		}
+		if v60 := editableEdgeScrollVelocity(60); v60 <= 120 || v60 >= 900 {
+			t.Fatalf("mid velocity = %v, want in (120, 900)", v60)
+		}
+		if editableEdgeScrollVelocity(300) != 900 {
+			t.Fatalf("clamped max velocity = %v, want 900", editableEdgeScrollVelocity(300))
+		}
+		if editableEdgeCanScrollFurther(nil, 1) || editableEdgeCanScrollFurther(&scrollCold{canScrollY: true}, 0) {
+			t.Fatal("canScrollFurther nil/dir=0 must return false")
+		}
+
+		// 1. Start drag and move below viewport -> high-frequency 8ms PointerMove must NOT starve 16ms tick!
+		sendEditMouseDown(hc, insidePt, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge scroll internal timer armed")
+		}
+		for range 5 {
+			hc.Advance(8 * time.Millisecond)
+			sendEditMouseMove(hc, Point{X: belowPt.X + 1, Y: belowPt.Y + 1})
+		}
+		hc.Frame()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("high-frequency 8ms moves starved edge auto-scroll: offset=%v", ctrl.Offset().Y)
+		}
+		if outerCtrl.Offset().Y != 0 {
+			t.Fatalf("edge auto-scroll must not scroll outer ScrollView: outer=%v", outerCtrl.Offset().Y)
+		}
+
+		// 2. Scroll to bottom -> timer auto-disarms; directly drag above top -> re-arms and scrolls upward!
+		for range 140 {
+			hc.Advance(20 * time.Millisecond)
+		}
+		hc.Frame()
+		if !ctrl.Info().AtBottom() {
+			t.Fatalf("expected bottom reached, got %+v", ctrl.Info())
+		}
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("edge scroll timer must disarm at bottom boundary")
+		}
+		bottomY := ctrl.Offset().Y
+		sendEditMouseMove(hc, abovePt)
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("reversing drag to top edge must immediately re-arm timer")
+		}
+		hc.Advance(50 * time.Millisecond)
+		hc.Frame()
+		if ctrl.Offset().Y >= bottomY {
+			t.Fatalf("upward edge auto-scroll failed: bottom=%v now=%v", bottomY, ctrl.Offset().Y)
+		}
+
+		// 3. Queue SSOT recovery after single-turn timer budget discardInternalDue (512 earlier internal timers):
+		// budget exhaustion discards the due edge-scroll entry without firing its callback,
+		// and the next Move sees hasInternalTimer==false and immediately re-arms with zero deadlock!
+		edgeAt, ok := hc.win.timers.peekNextAt()
+		if !ok {
+			t.Fatal("expected pending edge scroll timer deadline")
+		}
+		earlier := edgeAt.Add(-time.Millisecond)
+		for i := range maxInternalTimersPerTurn + 16 {
+			hc.win.timers.scheduleInternalTimer(hc.win, internalTimerScrollbar, uint64(i+100), earlier, 0, func(*Window) {})
+		}
+		if !hc.win.timers.hasInternalTimer(internalTimerScrollbar, uint64(100)) {
+			t.Fatal("hasInternalTimer must match scheduled scrollbar timer kind+key")
+		}
+		turnBudget := defaultTurnTimerBudgets()
+		hc.win.drainDueTimers(edgeAt, &turnBudget) // 512 earlier scrollbar timers exhaust budget and discardInternalDue(edgeAt) drops edge scroll!
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) ||
+			hc.win.timers.hasInternalTimer(internalTimerScrollbar, uint64(100)) {
+			t.Fatal("expected budget overflow to discard due edge scroll and drain scrollbar timers")
+		}
+		sendEditMouseMove(hc, abovePt)
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("Move after discardInternalDue must re-arm via queue SSOT hasInternalTimer")
+		}
+
+		// Release cleanly, then also test word-mode drag (rawClicks=2) with edge auto-scroll tick!
+		sendEditMouseUp(hc, abovePt)
+		sendEditMouseDown(hc, insidePt, ModifierNone, 2)
+		sendEditMouseMove(hc, belowPt)
+		hc.Advance(40 * time.Millisecond)
+		sendEditMouseUp(hc, belowPt)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("reentrancy_gen_textRev_callbacks_and_all_teardown_paths", func(t *testing.T) {
+		// 1. OnSelectionChange inside beginEditablePointerGesture & Move mutates text via SetText("x") ->
+		// textRev mismatch immediately stops drag without out-of-bounds selection or ghost timer.
+		st := NewTextFieldState("alpha beta\n" + makeNumberedLines(25))
+		ctrl := NewScrollController()
+		var selAction string
+		var hc *headlessCore
+		mountEd := NewState(true)
+		multiMode := NewState(true)
+
+		hc = newManualClockEditableHC(Func(func(cx *Cx) Element {
+			if !mountEd.Get(cx) {
+				return Div().ID("gone").Style(NewStyle().Width(200).Height(80).Build())
+			}
+			lim := SingleLine()
+			if multiMode.Get(cx) {
+				lim = MultiLine(3, 4)
+			}
+			return Column(
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       lim,
+					ScrollController: ctrl,
+					OnSelectionChange: func(cx *Cx, _ TextSelection) {
+						switch selAction {
+						case "shrink_text":
+							selAction = ""
+							st.SetText("x")
+						case "capture_and_restart":
+							selAction = ""
+							btnID, _ := hc.win.pipeline.tree.lookupByID("cap_btn")
+							_ = hc.win.capturePointer(btnID, MousePointerID, nil)
+						case "unmount_in_move":
+							selAction = ""
+							mountEd.Set(false)
+							hc.Frame()
+						case "tick_deactivate":
+							selAction = ""
+							hc.SetWindowActive(false)
+						case "tick_hide":
+							selAction = ""
+							hc.win.hide()
+						case "tick_panic":
+							selAction = ""
+							panic("tick-boom")
+						}
+					},
+				}).ID("ed").Style(NewStyle().Width(220).Height(80).Padding(4).Build()),
+				Div().ID("cap_btn").OnPointer(func(*Cx, PointerEvent) bool { return false }).
+					Style(NewStyle().Width(40).Height(20).Build()),
+			)
+		}), 300, 220, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		eb := hc.win.pipeline.tree.arena.resolve(edID).bounds
+		pt1 := Point{X: eb.X + 12, Y: eb.Y + 12}
+		pt2 := Point{X: eb.X + 60, Y: eb.Y + 12}
+		belowPt := Point{X: eb.X + 20, Y: eb.Y + eb.Height + 50}
+
+		// A. SetText("x") during beginEditablePointerGesture callback stops drag immediately.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		selAction = "shrink_text"
+		sendEditMouseDown(hc, pt2, ModifierNone, 0)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("SetText inside beginEditablePointerGesture OnSelectionChange must stop drag via textRev check")
+		}
+		sendEditMouseUp(hc, pt2)
+
+		// B. SetText("x") during Move OnSelectionChange stops drag & prevents ghost timer.
+		st.SetText("alpha beta\n" + makeNumberedLines(25))
+		hc.Settle()
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		selAction = "shrink_text"
+		sendEditMouseMove(hc, belowPt)
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("SetText during Move must stop drag and disarm edge scroll timer")
+		}
+		sendEditMouseUp(hc, belowPt)
+
+		// C. CapturePointer inside Move OnSelectionChange resets editable interaction cleanly + handleCapturedDown
+		// (also exercise handleCapturedDown abortExistingDrag & stopEditableDrag guards directly).
+		st.SetText("alpha beta\n" + makeNumberedLines(25))
+		hc.Settle()
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		selAction = "capture_and_restart"
+		sendEditMouseMove(hc, pt2)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("CapturePointer during Move must stop editable drag")
+		}
+		// Captured primary down clears lastClick and defensively aborts any lingering drag state.
+		if idx := hc.win.input.findSessionIdx(MousePointerID, PointerMouse); idx >= 0 {
+			hc.win.input.pointers[idx].drag.state = dragPending
+			hc.win.input.editable.drag = editableDragSession{active: true, pointerID: MousePointerID, pointerType: PointerMouse}
+		}
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseUp(hc, pt1)
+
+		// D. Live switch multi-line -> single-line during drag: retireEditableOnCommit disarms timer while keeping drag alive!
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected armed edge scroll timer before switch to single-line")
+		}
+		multiMode.Set(false)
+		hc.Settle()
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("live switch to single-line should keep drag selection alive")
+		}
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("retireEditableOnCommit must disarm edge scroll timer when switching to single-line")
+		}
+		sendEditMouseUp(hc, belowPt)
+		multiMode.Set(true)
+		hc.Settle()
+
+		// E. Move OnSelectionChange unmounts node via Frame() -> stops drag cleanly.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		selAction = "unmount_in_move"
+		sendEditMouseMove(hc, pt2)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("unmounting editable inside Move must stop drag")
+		}
+		sendEditMouseUp(hc, pt2)
+		mountEd.Set(true)
+		hc.Settle()
+
+		// F. Tick reentrancy: deactivate, hide, and panic inside onEditableEdgeScrollTick callback.
+		edID, _ = hc.win.pipeline.tree.lookupByID("ed")
+		eb = hc.win.pipeline.tree.arena.resolve(edID).bounds
+		pt1 = Point{X: eb.X + 12, Y: eb.Y + 12}
+		belowPt = Point{X: eb.X + 20, Y: eb.Y + eb.Height + 120}
+
+		// F1. Deactivate during tick.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		selAction = "tick_deactivate"
+		hc.Advance(80 * time.Millisecond)
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("SetWindowActive(false) during tick must stop drag and disarm timer")
+		}
+		hc.SetWindowActive(true)
+		hc.Settle()
+
+		// F2. Hide during tick.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		selAction = "tick_hide"
+		hc.Advance(80 * time.Millisecond)
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("hide() during tick must stop drag and disarm timer")
+		}
+		hc.win.show()
+		hc.Settle()
+
+		// F3. Panic during tick -> defer stops drag cleanly with 0 ghost timer.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		selAction = "tick_panic"
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			hc.Advance(80 * time.Millisecond)
+		}()
+		if !panicked || hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("tick panic recovery failed: panicked=%v active=%v hasTimer=%v",
+				panicked, hc.win.input.editable.drag.active, hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		sendEditMouseUp(hc, belowPt)
+
+		// G. Teardown paths: handleFullCancel, handleSingleButtonCancel, abortDragOnMovePanic (even with missing session),
+		// retireForFlushAbort, and direct onEditableEdgeScrollTick stale/inactive/disarm guards.
+		// G1. Full cancel.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		hc.win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonNone, Position: pt1})
+		if hc.win.input.editable.drag.active {
+			t.Fatal("handleFullCancel must stop editable drag")
+		}
+		// G2. Single button cancel (with primary editable drag).
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		hc.win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt1})
+		if hc.win.input.editable.drag.active {
+			t.Fatal("handleSingleButtonCancel must stop editable drag")
+		}
+		// G3. abortDragOnMovePanic before sessIdx < 0.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		hc.win.input.pointers = hc.win.input.pointers[:0]
+		hc.win.input.abortDragOnMovePanic(MousePointerID, PointerMouse)
+		if hc.win.input.editable.drag.active {
+			t.Fatal("abortDragOnMovePanic must stop editable drag even when session missing")
+		}
+		// G4. retireForFlushAbort resets editable interaction.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		hc.win.input.retireForFlushAbort()
+		if hc.win.input.editable.drag.active || hc.win.input.editable.lastClick.count != 0 {
+			t.Fatal("retireForFlushAbort must reset editable drag & lastClick")
+		}
+		// G5. Direct onEditableEdgeScrollTick guards: inactive window, stale/dead drag, non-scrollable, and inside viewport.
+		hc.SetWindowActive(false)
+		hc.win.onEditableEdgeScrollTick()
+		hc.SetWindowActive(true)
+		hc.Settle()
+		hc.win.onEditableEdgeScrollTick() // inactive drag -> resolveLiveEditableForDrag returns nil
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		hc.win.onEditableEdgeScrollTick() // lastPos inside viewport -> dir == 0 -> disarms
+		// Non-scrollable node guard inside onEditableEdgeScrollTick & syncEditableEdgeScrollTimer + editableWindowPadBox hidden guard.
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		origFlags := edNode.flags
+		edNode.flags &^= flagScrollable
+		hc.win.onEditableEdgeScrollTick()
+		hc.win.input.syncEditableEdgeScrollTimer(edNode, belowPt)
+		edNode.flags |= flagHidden
+		if _, ok := editableWindowPadBox(hc.win.pipeline.tree, edNode); ok {
+			t.Fatal("hidden node editableWindowPadBox must return ok=false")
+		}
+		hc.win.input.beginEditablePointerGesture(edNode, PointerEvent{Position: pt1}, 0)
+		edNode.flags = origFlags
+		// Also test updateEditableDragOnMove stale textRev guard.
+		st.SetText("mutated-before-move")
+		hc.win.input.updateEditableDragOnMove(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt2})
+		if hc.win.input.editable.drag.active {
+			t.Fatal("stale textRev on updateEditableDragOnMove must stop drag")
+		}
+		// Verify empty retireEditableOnCommit when lastClick becomes dead/unmounted.
+		st.SetText("alpha beta\n" + makeNumberedLines(10))
+		hc.Settle()
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseUp(hc, pt1)
+		mountEd.Set(false)
+		hc.Settle()
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatal("retireEditableOnCommit must clear lastClick when node unmounts")
+		}
+		if strings.Contains(st.PeekText(), "impossible") {
+			t.Fatal("unreachable")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

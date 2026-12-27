@@ -1,0 +1,2205 @@
+package core
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+func makeNumberedLines(n int) string {
+	var b strings.Builder
+	b.Grow(n * 18)
+	for i := range n {
+		fmt.Fprintf(&b, "line%03d wordA wordB\n", i)
+	}
+	return b.String()
+}
+
+func makeBiDiAlternatingLine(segments int) string {
+	var b strings.Builder
+	for i := range segments {
+		if i%2 == 0 {
+			b.WriteString("a")
+		} else {
+			b.WriteString("א")
+		}
+	}
+	return b.String()
+}
+
+func dispatchEditableKeyOS(hc *headlessCore, edID NodeID, ev KeyEvent, goos string) bool {
+	w := hc.win
+	t := w.pipeline.tree
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	w.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	defer w.input.leaveInputDispatch()
+	return w.dispatchKeyL15EditableForOS(t, edID, w.focus.pendingSeq, ev, goos)
+}
+
+func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
+	t.Run("multiline_flags_and_outer_scrollview_isolation", func(t *testing.T) {
+		for _, hideOverflow := range []bool{false, true} {
+			st := NewTextFieldState(makeNumberedLines(80))
+			outerCtrl := NewScrollController()
+			innerCtrl := NewScrollController()
+			hc := newEditableTestHC(Func(func(*Cx) Element {
+				edStyle := NewStyle().Width(200).Height(90)
+				if hideOverflow {
+					edStyle = edStyle.OverflowHidden()
+				}
+				return ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: outerCtrl,
+					Child: Column(
+						EditableText(EditableTextSpec{
+							State:            st,
+							LineLimits:       MultiLine(3, 5),
+							ScrollController: innerCtrl,
+						}).ID("ed").Style(edStyle.Build()),
+						Div().Style(NewStyle().Width(200).Height(50).Build()),
+					),
+				}).ID("outer").Style(NewStyle().Width(240).Height(180).Build())
+			}), nil, 300, 260, 1, LayoutDirectionLeftToRight, true)
+
+			edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+			edNode := hc.win.pipeline.tree.arena.resolve(edID)
+			sc := edNode.scrollCold()
+			if edNode.flags&flagScrollable == 0 || edNode.flags&flagClips == 0 || sc == nil || sc.canScrollX || !sc.canScrollY {
+				hc.Close()
+				t.Fatalf("hideOverflow=%v: expected scrollable+clipped multi-line node, flags=%v sc=%+v", hideOverflow, edNode.flags, sc)
+			}
+			// Outer ScrollView has total child height 90+50=140 <= viewport 180 -> max.Y must stay 0.
+			if outerInfo := outerCtrl.Info(); outerInfo.Max.Y != 0 {
+				hc.Close()
+				t.Fatalf("hideOverflow=%v: inner multi-line EditableText inflated outer ScrollView max.Y=%v", hideOverflow, outerInfo.Max.Y)
+			}
+			if innerInfo := innerCtrl.Info(); !innerInfo.CanScrollY() || innerInfo.Max.Y <= 0 {
+				hc.Close()
+				t.Fatalf("hideOverflow=%v: expected positive inner max.Y, got %+v", hideOverflow, innerInfo)
+			}
+			err := hc.VerifyIncremental()
+			hc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("single_line_overflow_scroll_and_dynamic_config_clear", func(t *testing.T) {
+		stPlain := NewTextFieldState("single line text")
+		hcPlain := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stPlain,
+				LineLimits: SingleLine(),
+			}).ID("sl").Style(NewStyle().Width(120).Height(28).OverflowYScroll().Build())
+		}), nil, 240, 120, 1, LayoutDirectionLeftToRight, true)
+		defer hcPlain.Close()
+		slID, _ := hcPlain.win.pipeline.tree.lookupByID("sl")
+		slNode := hcPlain.win.pipeline.tree.arena.resolve(slID)
+		if slNode.flags&flagScrollable != 0 || slNode.scrollCold() != nil {
+			t.Fatalf("unconfigured single-line with OverflowScroll must stay non-scrollable with nil scrollCold, flags=%v sc=%+v", slNode.flags, slNode.scrollCold())
+		}
+
+		// Multi-line with controller+OnScroll+ScrollChainContain dynamically switches to unconfigured single-line.
+		st := NewTextFieldState(makeNumberedLines(30))
+		ctrl := NewScrollController()
+		multiMode := NewState(true)
+		withCfg := NewState(true)
+		onScrollCount := 0
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			spec := EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+			}
+			if multiMode.Get(cx) {
+				spec.LineLimits = MultiLine(2, 4)
+			}
+			if withCfg.Get(cx) {
+				spec.ScrollController = ctrl
+				spec.ScrollChain = ScrollChainContain
+				spec.OnScroll = func(*Cx, ScrollInfo) { onScrollCount++ }
+			}
+			return EditableText(spec).ID("dyn").Style(NewStyle().Width(200).Height(80).Build())
+		}), nil, 280, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		dynID, _ := hc.win.pipeline.tree.lookupByID("dyn")
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: 50})
+		hc.Settle()
+		if !ctrl.Attached() || ctrl.Offset().Y <= 0 || onScrollCount == 0 {
+			t.Fatalf("expected attached controller with scroll offset & OnScroll: attached=%v off=%v count=%d", ctrl.Attached(), ctrl.Offset(), onScrollCount)
+		}
+
+		// Drop config and switch to single-line -> config fields cleared, scrollCold preserved, controller detached, offset zeroed.
+		multiMode.Set(false)
+		withCfg.Set(false)
+		hc.Settle()
+		dynNode := hc.win.pipeline.tree.arena.resolve(dynID)
+		sc := dynNode.scrollCold()
+		if dynNode.flags&flagScrollable != 0 || ctrl.Attached() {
+			t.Fatalf("expected detached & non-scrollable after switch: flags=%v attached=%v", dynNode.flags, ctrl.Attached())
+		}
+		if sc == nil || sc.controller != nil || sc.onScroll != nil || sc.chain != ScrollChainPropagate || sc.offset != (Point{}) {
+			t.Fatalf("scrollCold config/runtime not cleared cleanly: %+v", sc)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Switch back to multi-line without config -> still scrollable with clean offset=0.
+		multiMode.Set(true)
+		hc.Settle()
+		if dynNode.flags&flagScrollable == 0 || dynNode.scrollCold().offset != (Point{}) {
+			t.Fatalf("expected restored multi-line scrollability with zero offset")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("duplicate_controller_panic_does_not_pollute_seen_text_states", func(t *testing.T) {
+		ctrl := NewScrollController()
+		st1 := NewTextFieldState("one")
+		st2 := NewTextFieldState("two")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:            st1,
+					LineLimits:       SingleLine(),
+					ScrollController: ctrl,
+				}).ID("first").Style(NewStyle().Width(120).Height(28).Build()),
+				ErrorBoundary(
+					func(*Cx) Element {
+						// Collides on ctrl before recordSeenTextState(st2), so fallback can legally host st2.
+						return EditableText(EditableTextSpec{
+							State:            st2,
+							LineLimits:       SingleLine(),
+							ScrollController: ctrl,
+						}).ID("dup").Style(NewStyle().Width(120).Height(28).Build())
+					},
+					func(error, func()) Element {
+						return EditableText(EditableTextSpec{
+							State:      st2,
+							LineLimits: SingleLine(),
+						}).ID("fallback_ok").Style(NewStyle().Width(120).Height(28).Build())
+					},
+				),
+			)
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		if _, err := hc.win.pipeline.tree.lookupByID("fallback_ok"); err != nil {
+			t.Fatalf("fallback hosting st2 failed (seenTextStates polluted?): %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("controller_commands_pending_priority_and_scroll_chain", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(40))
+		ctrl := NewScrollController()
+		deadCtrl := NewScrollController()
+		outerCtrl := NewScrollController()
+		chainMode := NewState(ScrollChainPropagate)
+		showOv := NewState(false)
+		mountDead := NewState(true)
+		var runCmd func(*Cx)
+
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			var kids []Element
+			kids = append(kids,
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: outerCtrl,
+					Child: Column(
+						EditableText(EditableTextSpec{
+							State:            st,
+							LineLimits:       MultiLine(3, 5),
+							ScrollController: ctrl,
+							ScrollChain:      chainMode.Get(cx),
+						}).ID("ed").Style(NewStyle().Width(200).Height(80).Build()),
+						Div().Style(NewStyle().Width(200).Height(400).Build()),
+					),
+				}).ID("outer").Style(NewStyle().Width(240).Height(150).Build()),
+				Div().ID("btn").OnClick(func(cx *Cx) {
+					if runCmd != nil {
+						runCmd(cx)
+					}
+				}).Style(NewStyle().Width(40).Height(20).Build()),
+			)
+			if mountDead.Get(cx) {
+				kids = append(kids, EditableText(EditableTextSpec{
+					State:            NewTextFieldState("x\ny\nz\nw\nu\nv"),
+					LineLimits:       MultiLine(2, 2),
+					ScrollController: deadCtrl,
+				}).ID("dead_ed").Style(NewStyle().Width(100).Height(40).Build()))
+			}
+			if showOv.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(20).Height(20).Build())
+					},
+				}))
+			}
+			return Column(kids...)
+		}), nil, 320, 260, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		btnID, _ := hc.win.pipeline.tree.lookupByID("btn")
+		clickBtn := func(fn func(*Cx)) {
+			runCmd = fn
+			b := hc.win.pipeline.tree.arena.resolve(btnID).bounds
+			pt := Point{X: b.X + 5, Y: b.Y + 5}
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+			hc.Settle()
+		}
+
+		// No overlay (phase1ScrollPending path): ScrollToY, ScrollBy, ScrollToBottom, ScrollToTop.
+		clickBtn(func(cx *Cx) { ctrl.ScrollToY(cx, 60, ScrollOptions{}) })
+		if ctrl.Offset().Y != 60 {
+			t.Fatalf("ScrollToY(60) got %v", ctrl.Offset().Y)
+		}
+		clickBtn(func(cx *Cx) { ctrl.ScrollBy(cx, Point{Y: 25}, ScrollOptions{}) })
+		if ctrl.Offset().Y != 85 {
+			t.Fatalf("ScrollBy(25) got %v", ctrl.Offset().Y)
+		}
+		clickBtn(func(cx *Cx) { ctrl.ScrollToBottom(cx, ScrollOptions{}) })
+		if !ctrl.Info().AtBottom() {
+			t.Fatalf("ScrollToBottom failed: %+v", ctrl.Info())
+		}
+		clickBtn(func(cx *Cx) { ctrl.ScrollToTop(cx, ScrollOptions{}) })
+		if !ctrl.Info().AtTop() {
+			t.Fatalf("ScrollToTop failed: %+v", ctrl.Info())
+		}
+
+		// ScrollChainPropagate chains boundary wheel to outer ScrollView; ScrollChainContain blocks it.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: 5000})
+		hc.Settle()
+		if outerCtrl.Offset().Y <= 0 {
+			t.Fatalf("ScrollChainPropagate did not chain excess wheel to outer ScrollView: outer=%v", outerCtrl.Offset().Y)
+		}
+		clickBtn(func(cx *Cx) { outerCtrl.ScrollToTop(cx, ScrollOptions{}) })
+		chainMode.Set(ScrollChainContain)
+		hc.Settle()
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: 5000})
+		hc.Settle()
+		if outerCtrl.Offset().Y != 0 {
+			t.Fatalf("ScrollChainContain leaked excess wheel to outer ScrollView: outer=%v", outerCtrl.Offset().Y)
+		}
+
+		// Overlay slow path -> needLiveScrollCtrlCommit=true: test both live controller hit and unmounted controller miss (0).
+		settledDead := true
+		clickBtn(func(cx *Cx) {
+			showOv.Set(true)
+			mountDead.Set(false)
+			ctrl.ScrollToY(cx, 35, ScrollOptions{})
+			deadCtrl.ScrollToY(cx, 10, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settledDead = ok }})
+		})
+		if ctrl.Offset().Y != 35 {
+			t.Fatalf("needLiveScrollCtrlCommit live hit failed: got %v, want 35", ctrl.Offset().Y)
+		}
+		if settledDead {
+			t.Fatal("unmounted deadCtrl command under needLiveScrollCtrlCommit must settle false")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("state_swap_hidden_prevoffset_and_placeholder_preserves_preferredX", func(t *testing.T) {
+		st1 := NewTextFieldState(makeNumberedLines(30))
+		st2 := NewTextFieldState(makeNumberedLines(30))
+		curState := NewState(st1)
+		hidden := NewState(false)
+		ph := NewState("first")
+		ctrl := NewScrollController()
+
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			stStyle := NewStyle().Width(200).Height(80)
+			if hidden.Get(cx) {
+				stStyle = stStyle.Hidden(true)
+			}
+			return EditableText(EditableTextSpec{
+				State:            curState.Get(cx),
+				LineLimits:       MultiLine(3, 5),
+				Placeholder:      ph.Get(cx),
+				ScrollController: ctrl,
+			}).ID("sw").Style(stStyle.Build())
+		}), nil, 280, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("sw")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		// Establish preferredX, then change placeholder only -> preferredX must survive.
+		st1.SetSelection(CollapsedSelection(10))
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: KeyDown})
+		hc.Settle()
+		if !edNode.editableCold().preferredX.valid {
+			t.Fatal("expected valid preferredX after Down")
+		}
+		ph.Set("second")
+		hc.Settle()
+		if !edNode.editableCold().preferredX.valid {
+			t.Fatal("placeholderChanged must not clear preferredX")
+		}
+
+		// Scroll down, hide node, swap state while hidden -> offset & prevOffset both reset cleanly.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: 80})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 || edNode.scrollCold().prevOffset.Y <= 0 {
+			t.Fatalf("expected non-zero offset & prevOffset before swap: off=%v prev=%v", ctrl.Offset(), edNode.scrollCold().prevOffset)
+		}
+		hidden.Set(true)
+		curState.Set(st2)
+		hc.Settle()
+		sc := edNode.scrollCold()
+		if sc.offset != (Point{}) || sc.prevOffset != (Point{}) || edNode.editableCold().preferredX.valid {
+			t.Fatalf("Hidden(true)+stateSwapped failed to reset offset/prevOffset/preferredX: off=%v prev=%v pref=%+v",
+				sc.offset, sc.prevOffset, edNode.editableCold().preferredX)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("wrap_width_hidpi_fractional_layoutcheck_disabled_redacted", func(t *testing.T) {
+		// Table-driven editableWrapWidthPx finite/non-positive guards.
+		for _, tc := range []struct {
+			w, s, want float32
+		}{
+			{float32(math.NaN()), 1, 1},
+			{float32(math.Inf(1)), 1, 1},
+			{float32(math.Inf(-1)), 1, 1},
+			{100, float32(math.NaN()), 1},
+			{0, 2, 1},
+			{-10, 2, 1},
+			{0.1, 1, 1},
+			{100, 1.25, 125},
+		} {
+			if got := editableWrapWidthPx(tc.w, tc.s); got != tc.want {
+				t.Fatalf("editableWrapWidthPx(%v,%v)=%v, want %v", tc.w, tc.s, got, tc.want)
+			}
+		}
+
+		// HiDPI scales including 1.25x zero phantom max.Y + trailing newline virtual line.
+		for _, scale := range []float32{1, 1.25, 1.5, 2, 3} {
+			stFit := NewTextFieldState("aaa\nbbb\nccc")
+			ctrlFit := NewScrollController()
+			hcFit := newEditableTestHC(Func(func(*Cx) Element {
+				return EditableText(EditableTextSpec{
+					State:            stFit,
+					LineLimits:       MultiLine(3, 5),
+					ScrollController: ctrlFit,
+				}).ID("fit").Style(NewStyle().Width(200).Build())
+			}), nil, 300, 240, scale, LayoutDirectionLeftToRight, true)
+			if got := ctrlFit.Info().Max.Y; got != 0 {
+				hcFit.Close()
+				t.Fatalf("scale=%v: 3-line fit produced phantom max.Y=%v", scale, got)
+			}
+			hcFit.Close()
+		}
+
+		// Fractional width/padding + sibling resize under ambi_layoutcheck + trailing newline virtual line
+		// + auto-width multi-line inside definite container (AvailableDefinite) + shrinking text clamps scroll offset.
+		sibW := NewState(float32(40))
+		stFrac := NewTextFieldState("one two three four five six seven eight nine ten\n")
+		ctrlFrac := NewScrollController()
+		stAuto := NewTextFieldState(makeNumberedLines(20))
+		ctrlAuto := NewScrollController()
+		hcFrac := newEditableTestHC(Func(func(cx *Cx) Element {
+			return Column(
+				Row(
+					EditableText(EditableTextSpec{
+						State:            stFrac,
+						LineLimits:       MultiLine(2, 2),
+						ScrollController: ctrlFrac,
+					}).ID("frac").Style(NewStyle().Width(100.2).Padding(0.1).Build()),
+					Div().Style(NewStyle().Width(sibW.Get(cx)).Height(20).Build()),
+				),
+				Column(
+					EditableText(EditableTextSpec{
+						State:            stAuto,
+						LineLimits:       MultiLine(2, 3),
+						ScrollController: ctrlAuto,
+					}).ID("auto_ed"),
+				).Style(NewStyle().Width(180).AlignItems(Start).Build()),
+			)
+		}), nil, 300, 260, 2, LayoutDirectionLeftToRight, true)
+		defer hcFrac.Close()
+		if ctrlFrac.Info().Max.Y <= 0 {
+			t.Fatalf("fractional wrapped text + trailing newline expected positive max.Y, got %+v", ctrlFrac.Info())
+		}
+		// Scroll auto_ed down, then shrink text so syncPlacedEditableScrollMetrics clamps sc.offset & marks scrollOffsetDirty.
+		autoID, _ := hcFrac.win.pipeline.tree.lookupByID("auto_ed")
+		ab := hcFrac.win.pipeline.tree.arena.resolve(autoID).bounds
+		hcFrac.SendWheel(corebridge.WheelInput{PositionX: ab.X + 20, PositionY: ab.Y + 10, DeltaY: 500})
+		hcFrac.Settle()
+		if ctrlAuto.Offset().Y <= 0 {
+			t.Fatalf("expected positive offset on auto_ed before shrink, got %v", ctrlAuto.Offset().Y)
+		}
+		stAuto.SetText("short")
+		sibW.Set(60)
+		hcFrac.Settle()
+		if ctrlAuto.Offset().Y != 0 {
+			t.Fatalf("shrinking text did not clamp scroll offset to 0, got %v", ctrlAuto.Offset().Y)
+		}
+		if err := hcFrac.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+		// Direct unit verification for resolveEditableMultiWidthPx across all AvailableSpace kinds and known width.
+		if got := resolveEditableMultiWidthPx(120, layout.MaxContent(), 2); got != 240 {
+			t.Fatalf("resolveEditableMultiWidthPx(known=120, scale=2) = %v, want 240", got)
+		}
+		if got := resolveEditableMultiWidthPx(float32(math.NaN()), layout.Definite(120), 2); got != 240 {
+			t.Fatalf("resolveEditableMultiWidthPx(Definite(120), scale=2) = %v, want 240", got)
+		}
+		if got := resolveEditableMultiWidthPx(float32(math.NaN()), layout.MinContent(), 2); got != 1 {
+			t.Fatalf("resolveEditableMultiWidthPx(MinContent) = %v, want 1", got)
+		}
+		if got := resolveEditableMultiWidthPx(float32(math.NaN()), layout.MaxContent(), 2); got != 0 {
+			t.Fatalf("resolveEditableMultiWidthPx(MaxContent) = %v, want 0", got)
+		}
+
+		// Disabled editable passes wheel through to outer ScrollView while allowing programmatic scroll.
+		stDis := NewTextFieldState(makeNumberedLines(30))
+		disCtrl := NewScrollController()
+		outerDisCtrl := NewScrollController()
+		var runDis func(*Cx)
+		hcDis := newEditableTestHC(Func(func(*Cx) Element {
+			return Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: outerDisCtrl,
+					Child: Column(
+						EditableText(EditableTextSpec{
+							State:            stDis,
+							LineLimits:       MultiLine(3, 4),
+							ScrollController: disCtrl,
+						}).ID("dis_ed").Disabled(true).Style(NewStyle().Width(200).Height(80).Build()),
+						Div().Style(NewStyle().Width(200).Height(300).Build()),
+					),
+				}).Style(NewStyle().Width(220).Height(120).Build()),
+				Div().ID("dis_btn").OnClick(func(cx *Cx) {
+					if runDis != nil {
+						runDis(cx)
+					}
+				}).Style(NewStyle().Width(30).Height(20).Build()),
+			)
+		}), nil, 300, 220, 1, LayoutDirectionLeftToRight, true)
+		defer hcDis.Close()
+		hcDis.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: 60})
+		hcDis.Settle()
+		if disCtrl.Offset().Y != 0 || outerDisCtrl.Offset().Y <= 0 {
+			t.Fatalf("Disabled editable wheel routing wrong: inner=%v outer=%v", disCtrl.Offset().Y, outerDisCtrl.Offset().Y)
+		}
+		disBtnID, _ := hcDis.win.pipeline.tree.lookupByID("dis_btn")
+		b := hcDis.win.pipeline.tree.arena.resolve(disBtnID).bounds
+		runDis = func(cx *Cx) { disCtrl.ScrollToY(cx, 40, ScrollOptions{}) }
+		pt := Point{X: b.X + 5, Y: b.Y + 5}
+		hcDis.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		hcDis.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		hcDis.Settle()
+		if disCtrl.Offset().Y != 40 {
+			t.Fatalf("Disabled editable programmatic scroll failed: got %v want 40", disCtrl.Offset().Y)
+		}
+
+		// Redacted multi-line editable (Private + ErrorBoundary fallback): !flagScrollable, !flagClips, redacted inspect.
+		stRed := NewTextFieldState(makeNumberedLines(20))
+		hcRed := newEditableTestHC(Func(func(*Cx) Element {
+			return Div(
+				ErrorBoundary(
+					func(*Cx) Element { panic("boom") },
+					func(error, func()) Element {
+						return EditableText(EditableTextSpec{
+							State:      stRed,
+							LineLimits: MultiLine(3, 5),
+						}).ID("red").Style(NewStyle().Width(200).Height(80).Build())
+					},
+				),
+			).Private()
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hcRed.Close()
+		redID, _ := hcRed.win.pipeline.tree.lookupByID("red")
+		redNode := hcRed.win.pipeline.tree.arena.resolve(redID)
+		if redNode.flags&(flagScrollable|flagClips) != 0 {
+			t.Fatalf("redacted multi-line must clear flagScrollable and flagClips, got %v", redNode.flags)
+		}
+		ins := buildInspectEditableText(redNode, redNode.editableCold())
+		if !ins.Redacted || ins.Content != "" {
+			t.Fatalf("redacted inspect leaked content: %+v", ins)
+		}
+		if err := hcRed.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestEditablePaintViewportCullingAndRangeExtentSlowPath(t *testing.T) {
+	t.Run("viewport_culling_border_radius_and_virtual_caret", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(500))
+		ctrl := NewScrollController()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(4, 6),
+				ScrollController: ctrl,
+			}).ID("ml500").Style(NewStyle().Width(220).Height(100).Padding(4).Radius(8).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ml500")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		// Scroll to middle so top lines and bottom lines are both culled, and caret at 0 is above viewport.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 40, DeltaY: 2000})
+		hc.Settle()
+
+		sc := hc.win.pipeline.render.presentedScene()
+		// 500 lines * ~18 glyphs/line = ~9000 glyphs total; visible ~5 lines should emit < 250 glyphs.
+		if len(sc.Glyphs) == 0 || len(sc.Glyphs) > 400 {
+			t.Fatalf("viewport culling failed: emitted %d glyphs for 500-line editor", len(sc.Glyphs))
+		}
+		// Multi-line uses paintNodeTx padBox rounded clip, never pushing a redundant inner contentRect clip.
+		cr := editableContentRect(edNode)
+		if sceneHasClipRect(sc, cr) {
+			t.Fatalf("multi-line EditableText must not push redundant contentRect clip %+v", cr)
+		}
+		// Caret at offset 0 is scrolled above viewport -> no thin caret quad emitted.
+		if sceneHasThinCaretQuad(sc) {
+			t.Fatal("caret above scrolled viewport must be culled")
+		}
+		// Caret at end of text (virtual empty line after '\n') scrolled below viewport -> culled;
+		// then scroll to bottom -> virtual empty line caret is rendered.
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+		if sceneHasThinCaretQuad(hc.win.pipeline.render.presentedScene()) {
+			t.Fatal("caret below scrolled viewport must be culled")
+		}
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 40, DeltaY: 50000})
+		hc.Settle()
+		if !sceneHasThinCaretQuad(hc.win.pipeline.render.presentedScene()) {
+			t.Fatal("expected caret quad on trailing virtual empty line when scrolled to bottom")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("empty_padbox_short_large_padding_and_empty_caret_cull", func(t *testing.T) {
+		// Zero-height padBox hits early return cleanly.
+		stZero := NewTextFieldState("hello\nworld")
+		hcZero := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stZero,
+				LineLimits: MultiLine(2, 2),
+			}).ID("z").Style(NewStyle().Width(0).Height(0).Build())
+		}), nil, 200, 100, 1, LayoutDirectionLeftToRight, true)
+		defer hcZero.Close()
+		if len(hcZero.win.pipeline.render.presentedScene().Glyphs) != 0 {
+			t.Fatal("zero-size multi-line padBox must emit 0 glyphs")
+		}
+
+		// Large padding where contentRect.Height==0 but padBox.Height>0 must still render glyphs (no contentRect.Empty early return).
+		stPad := NewTextFieldState("visible-in-padbox\nline2")
+		hcPad := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stPad,
+				LineLimits: MultiLine(1, 2),
+			}).ID("lp").Style(NewStyle().Width(200).Height(20).PaddingY(12).Build())
+		}), nil, 240, 120, 1, LayoutDirectionLeftToRight, true)
+		defer hcPad.Close()
+		lpID, _ := hcPad.win.pipeline.tree.lookupByID("lp")
+		lpNode := hcPad.win.pipeline.tree.arena.resolve(lpID)
+		if cr := editableContentRect(lpNode); cr.Height != 0 {
+			t.Fatalf("expected contentRect.Height==0 for test setup, got %v", cr.Height)
+		}
+		if len(hcPad.win.pipeline.render.presentedScene().Glyphs) == 0 {
+			t.Fatal("multi-line with padBox.Height>0 and contentRect.Height==0 must still paint")
+		}
+
+		// Empty multi-line caret: visible normally, culled when top padding pushes caret below padBox.
+		stEmpty := NewTextFieldState("")
+		padTop := NewState(float32(2))
+		hcEmpty := newEditableTestHC(Func(func(cx *Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:       stEmpty,
+				LineLimits:  MultiLine(1, 2),
+				Placeholder: "hint",
+			}).ID("emp").Style(NewStyle().Width(180).Height(24).PaddingTop(padTop.Get(cx)).Build())
+		}), nil, 240, 120, 1, LayoutDirectionLeftToRight, true)
+		defer hcEmpty.Close()
+		empID, _ := hcEmpty.win.pipeline.tree.lookupByID("emp")
+		hcEmpty.Focus(uint64(empID))
+		hcEmpty.Settle()
+		if !sceneHasThinCaretQuad(hcEmpty.win.pipeline.render.presentedScene()) {
+			t.Fatal("expected empty multi-line caret quad when visible")
+		}
+		padTop.Set(40)
+		hcEmpty.Settle()
+		if sceneHasThinCaretQuad(hcEmpty.win.pipeline.render.presentedScene()) {
+			t.Fatal("expected empty multi-line caret quad culled below padBox")
+		}
+	})
+
+	t.Run("range_extents_stack_cap16_and_slow_path_cap17", func(t *testing.T) {
+		for _, multi := range []bool{false, true} {
+			for _, segs := range []int{16, 17} {
+				// Alternating LTR/RTL runs produce >= segs discontinuous range extents when selecting a subset across runs.
+				// Select every other character? No, a single contiguous range in alternating BiDi text still creates
+				// multiple visual extents; to guarantee >16 extents in AppendRangeExtents, interleave with spaces/LTR/RTL
+				// and select interior range covering alternating runs.
+				line := makeBiDiAlternatingLine(segs * 2)
+				st := NewTextFieldState(line)
+				limits := SingleLine()
+				if multi {
+					limits = MultiLine(1, 3)
+				}
+				hc := newEditableTestHC(Func(func(*Cx) Element {
+					return EditableText(EditableTextSpec{
+						State:      st,
+						LineLimits: limits,
+					}).ID("bidi").Style(NewStyle().Width(800).Height(60).Build())
+				}), nil, 900, 120, 1, LayoutDirectionLeftToRight, true)
+				edID, _ := hc.win.pipeline.tree.lookupByID("bidi")
+				hc.Focus(uint64(edID))
+				// Select interior range to maximize BiDi split extents across cap=16 and cap+1=17.
+				st.SetSelection(TextSelection{Anchor: 1, Focus: len(line) - 1})
+				hc.Settle()
+				sc := hc.win.pipeline.render.presentedScene()
+				if len(sc.Quads) == 0 {
+					hc.Close()
+					t.Fatalf("multi=%v segs=%d: expected selection quads", multi, segs)
+				}
+				if err := hc.VerifyIncremental(); err != nil {
+					hc.Close()
+					t.Fatal(err)
+				}
+				hc.Close()
+			}
+		}
+	})
+}
+
+func TestEditableCaretRevealAndArbitration(t *testing.T) {
+	t.Run("editing_selection_affinity_and_wheel_cancel", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(40))
+		ctrl := NewScrollController()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(3, 4),
+				ScrollController: ctrl,
+			}).ID("ed").Style(NewStyle().Width(220).Height(80).Padding(4).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		// Programmatic SetSelection must NOT trigger reveal.
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("programmatic SetSelection must not reveal caret, got offset=%v", ctrl.Offset().Y)
+		}
+		// Programmatic SetText must NOT trigger reveal.
+		st.SetText(makeNumberedLines(42))
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("programmatic SetText must not reveal caret, got offset=%v", ctrl.Offset().Y)
+		}
+
+		// User typing at bottom triggers caret reveal -> scrolls down so caret is visible.
+		hc.SendText("Z")
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("typing off-screen caret did not reveal: offset=%v", ctrl.Offset().Y)
+		}
+
+		// Scroll back to top via wheel, then boundary no-op arrow key (Right at end) still reveals!
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("expected top offset=0, got %v", ctrl.Offset().Y)
+		}
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("boundary key press at end did not reveal caret: offset=%v", ctrl.Offset().Y)
+		}
+
+		// 1) ADR-092 SendText -> SendWheel: SendText marks logical dirty so SendWheel flushes
+		// the reveal first, then applies wheel DeltaY relative to that revealed offset.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		hc.SendText("!")
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -20})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 || ctrl.Info().AtBottom() {
+			t.Fatalf("ADR-092 SendText->SendWheel(-20) expected revealed then scrolled up 20px, got %+v", ctrl.Info())
+		}
+
+		// 2) Same unsettled batch dispatchWheelEvent at top boundary (DeltaY=-10) cancels pending reveal.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hc.win.dispatchWheelEvent(WheelEvent{Position: Point{X: 50, Y: 30}, Delta: Point{Y: -10}})
+		hc.win.input.leaveInputDispatch()
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("same-batch wheel at top boundary must cancel pending reveal, got offset=%v", ctrl.Offset().Y)
+		}
+
+		// Delete, Undo, Redo all reveal caret; duplicate reveals in one batch dedup to last.
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("Backspace did not reveal caret: offset=%v", ctrl.Offset().Y)
+		}
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: "z", Modifiers: modKey()})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("Undo did not reveal caret: offset=%v", ctrl.Offset().Y)
+		}
+
+		// Affinity-only flip (sel unchanged) still triggers reveal.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hc.win.applyEditableSelectionMode(hc.win.pipeline.tree, edID, st.PeekSelection(), text.AffinityBefore, false, 0, true)
+		hc.win.input.leaveInputDispatch()
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("affinity-only selection change did not reveal caret: offset=%v", ctrl.Offset().Y)
+		}
+
+		// Defensive guard coverage for invalid/closed reveal enqueue & cancel.
+		var nilWin *Window
+		nilWin.enqueueRevealEditableCaret(edID)
+		nilWin.cancelPendingEditableReveal(edID)
+		hc.win.enqueueRevealEditableCaret(0)
+		hc.win.cancelPendingEditableReveal(0)
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("fifo_arbitration_and_focus_settlement_parity", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(40))
+		ctrl := NewScrollController()
+		otherScrollCtrl := NewScrollController()
+		otherRef := NewRef()
+		ovEdRef := NewRef()
+		mode := "scroll_top_after"
+		openModal := NewState(false)
+		openOv := NewState(false)
+
+		var hc *headlessCore
+		hc = newEditableTestHC(Func(func(cx *Cx) Element {
+			var kids []Element
+			kids = append(kids,
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrl,
+					OnChange: func(cx *Cx, _ string) {
+						switch mode {
+						case "scroll_top_after":
+							otherScrollCtrl.ScrollTo(cx, Point{Y: 10}, ScrollOptions{})
+							ctrl.ScrollToTop(cx, ScrollOptions{})
+						case "blur":
+							cx.Blur()
+						case "focus_other":
+							otherRef.Focus(cx)
+						case "focus_disabled":
+							disID, _ := hc.win.pipeline.tree.lookupByID("dis_other")
+							cx.Focus(disID)
+						case "focus_ov_ref":
+							openOv.Set(true)
+							ovEdRef.Focus(cx)
+						case "open_modal":
+							openModal.Set(true)
+						}
+					},
+				}).ID("ed").Style(NewStyle().Width(220).Height(80).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: otherScrollCtrl,
+					Child:      Div().Style(NewStyle().Width(40).Height(120).Build()),
+				}).Style(NewStyle().Width(40).Height(30).Build()),
+				Div().ID("other").Ref(otherRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+				Div().Disabled(true).Children(
+					Div().ID("dis_other").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+				),
+			)
+			if openOv.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 120},
+					Content: func(*Cx) Element {
+						return Div().Ref(ovEdRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+					},
+				}))
+			}
+			if openModal.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Modal:       true,
+					FocusOnOpen: true,
+					Content: func(*Cx) Element {
+						return Div().ID("mbtn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+					},
+				}))
+			}
+			return Column(kids...)
+		}), nil, 320, 260, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+
+		// 1. Pre-consumed command + reveal + OnChange ScrollToTop (j < i) -> hits consumed[j] skip & supersedes earlier reveal.
+		mode = "scroll_top_after"
+		ctrl.enqueueCmd(hc.win.pipeline.tree.baseCx(), scrollCommand{kind: scrollCmdToY, offset: Point{Y: 10}}, ScrollOptions{}, "test")
+		hc.SendText("A")
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("OnChange ScrollToTop must supersede earlier reveal, got offset=%v", ctrl.Offset().Y)
+		}
+
+		// 2. Explicit ScrollToTop queued BEFORE key input (j > i) -> FIFO reveal wins after ScrollToTop.
+		mode = "none"
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: 50})
+		hc.Settle()
+		ctrl.enqueueCmd(hc.win.pipeline.tree.baseCx(), scrollCommand{kind: scrollCmdToTop}, ScrollOptions{}, "test")
+		hc.SendText("B")
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("reveal queued after ScrollToTop must win in FIFO order, got offset=%v", ctrl.Offset().Y)
+		}
+
+		// 3. OnChange Blur -> settled focus != ed -> reveal dropped.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		mode = "blur"
+		hc.SendText("C")
+		hc.Settle()
+		if ctrl.Offset().Y != 0 || hc.FocusedNode() != 0 {
+			t.Fatalf("OnChange Blur must drop reveal: off=%v focus=%d", ctrl.Offset().Y, hc.FocusedNode())
+		}
+
+		// 4. OnChange Focus(inheritedDisabled) -> focus stays on ed -> reveal executes!
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		mode = "focus_disabled"
+		hc.SendText("D")
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 || hc.FocusedNode() != uint64(edID) {
+			t.Fatalf("Focus(disabled) must keep focus on ed and reveal: off=%v focus=%d", ctrl.Offset().Y, hc.FocusedNode())
+		}
+
+		// 5. OnChange Focus(otherRef) -> settled focus moves to other -> reveal dropped.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		mode = "focus_other"
+		hc.SendText("E")
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("Focus(otherRef) must drop reveal, got off=%v", ctrl.Offset().Y)
+		}
+
+		// 6. OnChange opens overlay & FocusRef(ovEdRef) -> needLiveRefCommit resolves new overlay ref -> reveal dropped.
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		mode = "focus_ov_ref"
+		hc.SendText("F")
+		hc.Settle()
+		if ctrl.Offset().Y != 0 || hc.FocusedNode() == uint64(edID) {
+			t.Fatalf("FocusRef(newOverlayRef) must drop reveal: off=%v focus=%d", ctrl.Offset().Y, hc.FocusedNode())
+		}
+
+		// 7. OnChange opens FocusOnOpen modal -> focus stolen by modal -> reveal dropped.
+		openOv.Set(false)
+		hc.Settle()
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		mode = "open_modal"
+		hc.SendText("G")
+		hc.Settle()
+		if ctrl.Offset().Y != 0 || hc.FocusedNode() == uint64(edID) {
+			t.Fatalf("FocusOnOpen modal must drop reveal: off=%v focus=%d", ctrl.Offset().Y, hc.FocusedNode())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("same_frame_roving_anchor_trigger_ref_rebind_and_restore", func(t *testing.T) {
+		// Exercise full resolveRef chain: roving ActiveRef, nested roving fallback, Overlay AnchorRef/TriggerRef,
+		// RestoreFocus, and needLiveRefCommit hit & miss (0).
+		st := NewTextFieldState(makeNumberedLines(35))
+		ctrl := NewScrollController()
+		activeRef := NewRef()
+		anchorRef := NewRef()
+		trigRef := NewRef()
+		staleRef := NewRef()
+		useSecond := NewState(false)
+		hideEd := NewState(false)
+		showPop := NewState(true)
+		showNested := NewState(true)
+		useActiveRef := NewState(true)
+		var focusStale bool
+
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			rebind := useSecond.Get(cx)
+			rOpts := RovingOptions{Orientation: RovingHorizontal}
+			if useActiveRef.Get(cx) {
+				rOpts.ActiveRef = activeRef
+			}
+			var r1Ref, r2Ref *Ref
+			if !rebind {
+				r1Ref = activeRef
+			} else {
+				r2Ref = activeRef
+			}
+			var a1Ref, a2Ref *Ref
+			if !rebind {
+				a1Ref = anchorRef
+			} else {
+				a2Ref = anchorRef
+			}
+			var t1Ref, t2Ref *Ref
+			if !rebind {
+				t1Ref = trigRef
+			} else {
+				t2Ref = trigRef
+			}
+			var rowKids []Element
+			if !hideEd.Get(cx) {
+				rowKids = append(rowKids, EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrl,
+					OnChange: func(cx *Cx, _ string) {
+						if focusStale {
+							staleRef.Focus(cx)
+						}
+					},
+				}).ID("ed").Ref(r1Ref).Style(NewStyle().Width(180).Height(70).Build()))
+			}
+			rowKids = append(rowKids, Div().ID("r2").Ref(r2Ref).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()))
+			if showNested.Get(cx) {
+				rowKids = append(rowKids, RovingGroup(RovingOptions{Orientation: RovingVertical},
+					Div().ID("sub_item").Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+				))
+			}
+			var rootKids []Element
+			rootKids = append(rootKids,
+				RovingGroup(rOpts, Row(rowKids...)),
+				Div().ID("a1").Ref(a1Ref).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+				Div().ID("a2").Ref(a2Ref).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+				Div().ID("t1").Ref(t1Ref).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+				Div().ID("t2").Ref(t2Ref).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+			)
+			if showPop.Get(cx) {
+				rootKids = append(rootKids,
+					Overlay(OverlaySpec{
+						AnchorRef:    anchorRef,
+						TriggerRef:   trigRef,
+						RestoreFocus: true,
+						FocusOnOpen:  true,
+						Content: func(*Cx) Element {
+							return Div().ID("pop_btn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+						},
+					}),
+					Overlay(OverlaySpec{
+						AnchorRef: anchorRef,
+						Content: func(*Cx) Element {
+							return Div().ID("anchor_only_btn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+						},
+					}),
+				)
+			}
+			return Column(rootKids...)
+		}), nil, 360, 260, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		// Focus ed, put caret at end, then rebind ActiveRef/AnchorRef/TriggerRef while closing popup -> RestoreFocus resolves new trigRef (t2) via resolveRef!
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+
+		// Focus staleRef (unbound) under Overlay slow path -> hits resolvePendingRef needLiveRefCommit miss returning 0, focus stays on ed -> reveal succeeds.
+		focusStale = true
+		useSecond.Set(true)
+		hc.SendText("1")
+		hc.Settle()
+		focusStale = false
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("unbound staleRef Focus must leave focus on ed and reveal, got off=%v", ctrl.Offset().Y)
+		}
+
+		// Focus popup button, then close popup + rebind trigRef in same frame while another editable queues reveal -> RestoreFocus wins.
+		popID, _ := hc.win.pipeline.tree.lookupByID("pop_btn")
+		hc.Focus(uint64(popID))
+		hc.Settle()
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 20, DeltaY: -50000})
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		showPop.Set(false)
+		useSecond.Set(false)
+		hc.Settle()
+		t1ID, _ := hc.win.pipeline.tree.lookupByID("t1")
+		if hc.FocusedNode() != uint64(t1ID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("RestoreFocus to rebound t1 mismatch: focus=%d want=%d off=%v", hc.FocusedNode(), t1ID, ctrl.Offset().Y)
+		}
+
+		// Test lost-focus recovery inside RovingGroup with ActiveRef removed (hits firstRovingSlotWithLookup & nested rovingStopWithLookup).
+		showPop.Set(true)
+		useActiveRef.Set(false)
+		hc.Settle()
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideEd.Set(true)
+		hc.Settle()
+		if hc.FocusedNode() == 0 {
+			t.Fatal("lost-focus recovery inside roving group must recover to surviving sibling")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("focus_settlement_deep_overlay_modal_and_nested_roving_paths", func(t *testing.T) {
+		// Cover every upgraded resolveRef/workStack branch in focus.go & roving.go under L582 predictSettledFocus:
+		// 1) Nested RovingGroup (firstRovingSlotWithLookup & rovingStopWithLookup directSub + resolveRef!=nil fallback)
+		// 2) Overlay AnchorRef-only tab plan under resolveRef!=nil
+		// 3) Inactive overlay (plan.count == 0 -> collectTabStops with roving group)
+		// 4) Modal tab stops (collectModalTabStops), dual-modal close chain (collectClosedModalChainRestore),
+		//    unrelated active modal clearing lost focus (computeFocusSettlement)
+		// 5) Overlay own tab stops recovery & empty overlay fallback to RestoreFocus (recoverLostFocusInOverlay)
+		// 6) Trigger inside RovingGroup disabled/unmounted fallback (resolveOverlayRestoreCandidate roving branches)
+		// 7) Pointer-opened FocusOnOpen overlay with nested RovingGroup & child focus targets
+		//    (selectOverlayReturnFocus pointerHandled, firstOverlayFocusTarget, firstOverlayDescendantFocusTarget, sortOverlayFocusStack)
+		// 8) Same overlay swapping TriggerRef (syncAndPruneOverlayStack specChanged).
+		st := NewTextFieldState(makeNumberedLines(30))
+		ctrl := NewScrollController()
+		trigA := NewRef()
+		trigB := NewRef()
+		anchorOnly := NewRef()
+		cycRef1 := NewRef()
+		cycRef2 := NewRef()
+		cycInnerRovRef := NewRef()
+		showInactiveOv := NewState(true)
+		showAnchorOv := NewState(false)
+		showCycleOvs := NewState(false)
+		showEmptyFocusOv := NewState(false)
+		showNoFocusModal := NewState(false)
+		showModal1 := NewState(false)
+		showModal2 := NewState(false)
+		hideModal2Btn1 := NewState(false)
+		showPopA := NewState(false)
+		showPopB := NewState(false)
+		useTrigB := NewState(false)
+		disableTrigA := NewState(false)
+		hideTrigA := NewState(false)
+		hidePopItem1 := NewState(false)
+		hidePopItem2 := NewState(false)
+		hideMainFocused := NewState(false)
+		popFocusRovingRoot := NewState(false)
+
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			var kids []Element
+			kids = append(kids,
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrl,
+				}).ID("ed").Style(NewStyle().Width(180).Height(70).Build()),
+				Div().ID("anchor_host").Ref(anchorOnly).Style(NewStyle().Width(20).Height(10).Build()),
+			)
+			var mainSlot []Element
+			if !hideMainFocused.Get(cx) {
+				mainSlot = append(mainSlot, Div().ID("main_btn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()))
+			}
+			kids = append(kids, Column(mainSlot...))
+			// Outer RovingGroup with nested RovingGroup and trigger items.
+			var trigRow []Element
+			if !hideTrigA.Get(cx) {
+				trigRow = append(trigRow, Div().Key("trigA").ID("trigA").Ref(trigA).Focusable(true).Disabled(disableTrigA.Get(cx)).
+					OnClick(func(*Cx) { showPopA.Set(true); showPopB.Set(true) }).
+					Style(NewStyle().Width(40).Height(20).Build()))
+			}
+			trigRow = append(trigRow,
+				Div().Key("nested_rov").Child(
+					RovingGroup(RovingOptions{Orientation: RovingVertical},
+						Column(
+							Div().ID("nested_slot").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+						),
+					),
+				),
+				Div().Key("trigB").ID("trigB").Ref(trigB).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+			)
+			kids = append(kids, RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(trigRow...)))
+
+			if showInactiveOv.Get(cx) {
+				// Disabled overlay host is registered in t.overlays but !isOverlayInteractive -> plan.count == 0.
+				kids = append(kids, Div().Disabled(true).Child(Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(20).Height(20).Build())
+					},
+				})))
+			}
+			if showAnchorOv.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					AnchorRef: anchorOnly, // no TriggerRef -> hits resolveOverlayTabAnchorNodeWithLookup
+					Content: func(*Cx) Element {
+						return Div().ID("anch_ov_btn").Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+					},
+				}))
+			}
+			if showCycleOvs.Get(cx) {
+				// cyc0 targets nested roving inside cyc1; cyc1 <-> cyc2 form a cycle -> Pass 2 emits cycle (1,2) then fallback emits cyc0 (L298).
+				kids = append(kids,
+					Overlay(OverlaySpec{
+						TriggerRef: cycInnerRovRef,
+						Position:   &Point{X: 10, Y: 170},
+						Content: func(*Cx) Element {
+							return Div().ID("cyc0_btn").Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+						},
+					}),
+					Overlay(OverlaySpec{
+						TriggerRef: cycRef2,
+						Position:   &Point{X: 10, Y: 140},
+						Content: func(*Cx) Element {
+							return Column(
+								Div().ID("cyc1_btn").Ref(cycRef1).Focusable(true).Style(NewStyle().Width(30).Height(20).Build()),
+								RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+									RovingGroup(RovingOptions{Orientation: RovingVertical},
+										Div().ID("cyc1_inner").Ref(cycInnerRovRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()),
+									),
+								),
+							)
+						},
+					}),
+					Overlay(OverlaySpec{
+						TriggerRef: cycRef1,
+						Position:   &Point{X: 60, Y: 140},
+						Content: func(*Cx) Element {
+							return Div().ID("cyc2_btn").Ref(cycRef2).Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+						},
+					}),
+				)
+			}
+			if showEmptyFocusOv.Get(cx) {
+				// FocusOnOpen overlay containing only a roving group with no enabled slots -> hits firstOverlayDescendantFocusTarget return 0 & enterNewOverlaysOnCommit fallback.
+				kids = append(kids, Overlay(OverlaySpec{
+					FocusOnOpen: true,
+					Position:    &Point{X: 120, Y: 140},
+					Content: func(*Cx) Element {
+						return Column(
+							RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+								Div().Disabled(true).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()),
+							),
+						)
+					},
+				}))
+			}
+			if showNoFocusModal.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Modal:       true,
+					FocusOnOpen: false,
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(30).Height(20).Build())
+					},
+				}))
+			}
+			if showPopA.Get(cx) {
+				tRef := trigA
+				if useTrigB.Get(cx) {
+					tRef = trigB
+				}
+				kids = append(kids, Overlay(OverlaySpec{
+					TriggerRef:   tRef,
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Position:     &Point{X: 20, Y: 100},
+					Content: func(cx *Cx) Element {
+						if popFocusRovingRoot.Get(cx) {
+							return RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+								Row(Div().ID("pop_rov_root").Focusable(true).Style(NewStyle().Width(30).Height(20).Build())),
+							)
+						}
+						var popKids []Element
+						if !hidePopItem1.Get(cx) {
+							popKids = append(popKids, RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+								Row(Div().ID("pop_item1").Focusable(true).Style(NewStyle().Width(30).Height(20).Build())),
+							))
+						}
+						if !hidePopItem2.Get(cx) {
+							popKids = append(popKids, Div().ID("pop_item2").Focusable(true).Style(NewStyle().Width(30).Height(20).Build()))
+						}
+						return Column(popKids...)
+					},
+				}))
+			}
+			if showPopB.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Position:     &Point{X: 80, Y: 100},
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Content: func(*Cx) Element {
+						return Column(Div().Child(Div().ID("popB_btn").Focusable(true).Style(NewStyle().Width(30).Height(20).Build())))
+					},
+				}))
+			}
+			if showModal1.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Modal:        true,
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Content: func(*Cx) Element {
+						return Column(Div().ID("m1_btn").Focusable(true).Style(NewStyle().Width(30).Height(20).Build()))
+					},
+				}))
+			}
+			if showModal2.Get(cx) {
+				kids = append(kids, Overlay(OverlaySpec{
+					Modal:        true,
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Content: func(cx *Cx) Element {
+						var m2Kids []Element
+						if !hideModal2Btn1.Get(cx) {
+							m2Kids = append(m2Kids, Div().ID("m2_btn1").Focusable(true).Style(NewStyle().Width(30).Height(20).Build()))
+						}
+						m2Kids = append(m2Kids, Div().ID("m2_btn2").Focusable(true).Style(NewStyle().Width(30).Height(20).Build()))
+						return Column(m2Kids...)
+					},
+				}))
+			}
+			return Column(kids...)
+		}), nil, 360, 260, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		mainBtnID, _ := hc.win.pipeline.tree.lookupByID("main_btn")
+		nestedID, _ := hc.win.pipeline.tree.lookupByID("nested_slot")
+
+		// A. Lost focus on main_btn with inactive overlay (plan.count == 0 -> collectTabStops + rovingStopWithLookup
+		//    with lastFocused inside nested RovingGroup -> directSub != nil, plus resolveRef != nil fallback).
+		hc.Focus(uint64(nestedID))
+		hc.Settle()
+		hc.Focus(uint64(mainBtnID))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideMainFocused.Set(true)
+		hc.Settle()
+		hideMainFocused.Set(false)
+		hc.Settle()
+
+		// B. Same with anchor-only overlay active (hits buildOverlayTabPlan resolveOverlayTabAnchorNodeWithLookup)
+		//    and outer roving group having no lastFocused (hits firstRovingSlotWithLookup nested subgroup & resolveRef!=nil).
+		showAnchorOv.Set(true)
+		hc.Settle()
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		hc.Focus(uint64(mainBtnID))
+		hc.Settle()
+		// Clear outer roving lastFocused so rovingStopWithLookup falls through to firstRovingSlotWithLookup(resolveRef!=nil).
+		nestedID, _ = hc.win.pipeline.tree.lookupByID("nested_slot")
+		nestedNode := hc.win.pipeline.tree.arena.resolve(nestedID)
+		for p := nestedNode.parentPtr; p != nil; p = p.parentPtr {
+			if p.cold != nil && p.cold.roving != nil {
+				p.cold.roving.lastFocused = 0
+			}
+		}
+		// Disable trigA temporarily so firstRovingSlotWithLookup enters nested_slot subgroup!
+		disableTrigA.Set(true)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideMainFocused.Set(true)
+		hc.Settle()
+		disableTrigA.Set(false)
+		hideMainFocused.Set(false)
+		showAnchorOv.Set(false)
+		hc.Settle()
+
+		// C. Pointer click on trigA opens BOTH popA & popB in one frame -> hits pointerHandled selectOverlayReturnFocus,
+		//    sortOverlayFocusStack, firstOverlayFocusTarget, firstOverlayDescendantFocusTarget (with roving & child).
+		trigAID, _ := hc.win.pipeline.tree.lookupByID("trigA")
+		tb := hc.win.pipeline.tree.arena.resolve(trigAID).bounds
+		pt := Point{X: tb.X + 5, Y: tb.Y + 5}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: pt})
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Settle()
+
+		// D. While popA stays open, swap its TriggerRef (specChanged=true); close popB.
+		showPopB.Set(false)
+		useTrigB.Set(true)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Settle()
+
+		// E. Inside popA: focus pop_item1, hide pop_item1 -> recoverLostFocusInOverlay hits collectOverlayOwnTabStops -> pop_item2;
+		//    then hide pop_item2 too -> empty overlay falls back to findOverlayFocusEntryIn + resolveOverlayRestoreCandidate!
+		pop1ID, _ := hc.win.pipeline.tree.lookupByID("pop_item1")
+		hc.Focus(uint64(pop1ID))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hidePopItem1.Set(true)
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hidePopItem2.Set(true)
+		hc.Settle()
+
+		// F. Reset popA with trigA, focus popA, disable trigA (rovingTabOwner(trig) branch) then close popA;
+		//    reopen popA with popFocusRovingRoot=true (hits rovingTabOwner(visRoot)), hide trigA (triggerRovingGroup branch) and close popA!
+		showPopA.Set(false)
+		useTrigB.Set(false)
+		hidePopItem1.Set(false)
+		hidePopItem2.Set(false)
+		hc.Settle()
+		showPopA.Set(true)
+		hc.Settle()
+		disableTrigA.Set(true)
+		showPopA.Set(false)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Settle()
+		disableTrigA.Set(false)
+		popFocusRovingRoot.Set(true)
+		showPopA.Set(true)
+		hc.Settle()
+		hideTrigA.Set(true)
+		showPopA.Set(false)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Settle()
+		hideTrigA.Set(false)
+		popFocusRovingRoot.Set(false)
+		hc.Settle()
+
+		// G. Dual modals M1 -> M2:
+		//    1) Focus ed, open M1 while hiding main_btn -> test unrelated activeModalID clearing lost focus;
+		//    2) Open M2 on top of M1, hide m2_btn1 while focused -> hits collectModalTabStops;
+		//    3) Close M2 + M1 together -> hits collectClosedModalChainRestore & inheritedFallback!
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		hc.Focus(uint64(mainBtnID))
+		hc.Settle()
+		showModal1.Set(true)
+		hc.Settle()
+		showModal2.Set(true)
+		hc.Settle()
+		m2b1, _ := hc.win.pipeline.tree.lookupByID("m2_btn1")
+		hc.Focus(uint64(m2b1))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideModal2Btn1.Set(true)
+		hc.Settle()
+		// Close M2 while focus is elsewhere (m2_btn2), then close M1+M2 chain via prevActiveModalID.
+		hc.win.enqueueRevealEditableCaret(edID)
+		showModal2.Set(false)
+		showModal1.Set(false)
+		hc.Settle()
+
+		// Unrelated activeModalID when main focused node disappears while modal opens without FocusOnOpen:
+		// Focus mainBtn, open non-FocusOnOpen modal M1? Here M1 has FocusOnOpen=true, so focus mainBtn,
+		// open M1, manually focus mainBtn? Wait: instead hide mainBtn in same frame M1 opens with programmatic focus cleared.
+		hideModal2Btn1.Set(false)
+		showModal1.Set(true)
+		hc.Settle()
+		// Clear focus to 0 then close M1 to exercise prevActiveModalID branch with empty prevFocusOverlays.
+		hc.Blur()
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		showModal1.Set(false)
+		hc.Settle()
+
+		// H. Cycle-hosted overlays (Pass 2 of emitRemainingPlanOverlays).
+		showCycleOvs.Set(true)
+		hc.Settle()
+		// Also directly verify Pass 2 defensive fallback when an entry's insertAfter node is unreachable from its host overlay traversal.
+		if ovs := hc.win.pipeline.tree.overlays; len(ovs) >= 3 {
+			ov0 := hc.win.pipeline.tree.arena.resolve(ovs[len(ovs)-3])
+			ov1 := hc.win.pipeline.tree.arena.resolve(ovs[len(ovs)-2])
+			ov2 := hc.win.pipeline.tree.arena.resolve(ovs[len(ovs)-1])
+			var plan overlayTabPlan
+			plan.count = 3
+			plan.entries[0] = overlayTabPlanEntry{ovID: ov0.id, ovNode: ov0, insertAfter: NodeID(999999), insertAfterHostOverlay: ov1.id}
+			plan.entries[1] = overlayTabPlanEntry{ovID: ov1.id, ovNode: ov1, insertAfter: NodeID(999998), insertAfterHostOverlay: ov2.id}
+			plan.entries[2] = overlayTabPlanEntry{ovID: ov2.id, ovNode: ov2, insertAfter: NodeID(999997), insertAfterHostOverlay: ov1.id}
+			gotStops := emitRemainingPlanOverlays(hc.win.pipeline.tree, &plan, nil, nil)
+			if !plan.entries[0].emitted || !plan.entries[1].emitted || !plan.entries[2].emitted || len(gotStops) == 0 {
+				t.Fatalf("emitRemainingPlanOverlays Pass 2 fallback must emit all overlays: e0=%v e1=%v e2=%v stops=%v",
+					plan.entries[0].emitted, plan.entries[1].emitted, plan.entries[2].emitted, gotStops)
+			}
+		}
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		hc.Focus(uint64(mainBtnID))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideMainFocused.Set(true)
+		hc.Settle()
+		hideMainFocused.Set(false)
+		showCycleOvs.Set(false)
+		hc.Settle()
+
+		// I. FocusOnOpen overlay with disabled-only RovingGroup (firstOverlayDescendantFocusTarget return 0 & enterNewOverlaysOnCommit fallback).
+		hc.win.enqueueRevealEditableCaret(edID)
+		showEmptyFocusOv.Set(true)
+		hc.Settle()
+		showEmptyFocusOv.Set(false)
+		hc.Settle()
+
+		// J. Unrelated activeModalID (FocusOnOpen: false) opens while main_btn disappears -> Step 5 else clears focus to 0.
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		hc.Focus(uint64(mainBtnID))
+		hc.Settle()
+		hc.win.enqueueRevealEditableCaret(edID)
+		hideMainFocused.Set(true)
+		showNoFocusModal.Set(true)
+		hc.Settle()
+		showNoFocusModal.Set(false)
+		hideMainFocused.Set(false)
+		hc.Settle()
+
+		// Guard nil Window on settleFocusOnCommit.
+		(*Window)(nil).settleFocusOnCommit(nil, false, 0)
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("paint_restart_bidirectional_rollback_and_reapply", func(t *testing.T) {
+		// Direction 1: Round 1 temp FocusOnOpen overlay rejects reveal -> paint panic triggers errOverlayTopologyRestart
+		// closing temp overlay -> Round 2 focus returns to ed -> reveal executes!
+		stA := NewTextFieldState(makeNumberedLines(40))
+		ctrlA := NewScrollController()
+		boomA := NewState(false)
+		hcA := newEditableTestHC(Func(func(cx *Cx) Element {
+			shouldBoom := boomA.Get(cx)
+			return Column(
+				EditableText(EditableTextSpec{
+					State:            stA,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrlA,
+					OnChange: func(*Cx, string) {
+						boomA.Set(true)
+					},
+				}).ID("edA").Style(NewStyle().Width(200).Height(80).Build()),
+				ErrorBoundary(
+					func(*Cx) Element {
+						var kids []Element
+						if shouldBoom {
+							kids = append(kids, Overlay(OverlaySpec{
+								FocusOnOpen: true,
+								Position:    &Point{X: 10, Y: 100},
+								Content: func(*Cx) Element {
+									return Div().ID("tmp_ov").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+								},
+							}))
+						}
+						kids = append(kids, Canvas(func(_ *Painter) {
+							if shouldBoom {
+								panic("paint-boom-A")
+							}
+						}).Style(NewStyle().Width(20).Height(20).Build()))
+						return Column(kids...)
+					},
+					func(error, func()) Element {
+						return Div().ID("fbA").Style(NewStyle().Width(20).Height(20).Build())
+					},
+				),
+			)
+		}), nil, 300, 220, 1, LayoutDirectionLeftToRight, true)
+		defer hcA.Close()
+
+		edAID, _ := hcA.win.pipeline.tree.lookupByID("edA")
+		hcA.Focus(uint64(edAID))
+		stA.SetSelection(CollapsedSelection(len(stA.PeekText())))
+		hcA.Settle()
+		hcA.SendText("X")
+		hcA.Settle()
+		if ctrlA.Offset().Y <= 0 {
+			t.Fatalf("Direction 1 restart must un-reject reveal and scroll caret into view, got off=%v", ctrlA.Offset().Y)
+		}
+		if err := hcA.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Direction 2 (both main-tree and overlay-hosted editable): Round 1 reveal mutates offset ->
+		// paint panic spawns FocusOnOpen modal via ErrorBoundary fallback -> errOverlayTopologyRestart
+		// rolls back offset/consumed/droppedReveal/ovDirty symmetrically on main & Oracle!
+		for _, inOverlay := range []bool{false, true} {
+			stB := NewTextFieldState(makeNumberedLines(40))
+			ctrlB := NewScrollController()
+			boomB := NewState(false)
+			hcB := newEditableTestHC(Func(func(cx *Cx) Element {
+				shouldBoom := boomB.Get(cx)
+				editor := EditableText(EditableTextSpec{
+					State:            stB,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrlB,
+					OnChange: func(*Cx, string) {
+						boomB.Set(true)
+					},
+				}).ID("edB").Style(NewStyle().Width(200).Height(80).Build())
+
+				var host Element = editor
+				if inOverlay {
+					host = Overlay(OverlaySpec{
+						Position: &Point{X: 10, Y: 10},
+						Content:  func(*Cx) Element { return editor },
+					})
+				}
+				return Column(
+					host,
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Canvas(func(_ *Painter) {
+								if shouldBoom {
+									panic("paint-boom-B")
+								}
+							}).Style(NewStyle().Width(20).Height(20).Build())
+						},
+						func(error, func()) Element {
+							return Overlay(OverlaySpec{
+								Modal:       true,
+								FocusOnOpen: true,
+								Content: func(*Cx) Element {
+									return Div().ID("modal_btn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+								},
+							})
+						},
+					),
+				)
+			}), nil, 320, 240, 1, LayoutDirectionLeftToRight, true)
+
+			edBID, _ := hcB.win.pipeline.tree.lookupByID("edB")
+			hcB.Focus(uint64(edBID))
+			stB.SetSelection(CollapsedSelection(len(stB.PeekText())))
+			hcB.Settle()
+			hcB.SendText("Y")
+			hcB.Settle()
+			if ctrlB.Offset().Y != 0 {
+				hcB.Close()
+				t.Fatalf("inOverlay=%v: Direction 2 restart must rollback reveal offset to 0, got %v", inOverlay, ctrlB.Offset().Y)
+			}
+			modalBtnID, _ := hcB.win.pipeline.tree.lookupByID("modal_btn")
+			if hcB.FocusedNode() != uint64(modalBtnID) {
+				hcB.Close()
+				t.Fatalf("inOverlay=%v: expected modal focus %d, got %d", inOverlay, modalBtnID, hcB.FocusedNode())
+			}
+			if inOverlay {
+				ovHost := enclosingOverlay(hcB.win.pipeline.tree.arena.resolve(edBID))
+				if ov := ovHost.overlayCold(); ov.ovDirty != 0 {
+					hcB.Close()
+					t.Fatalf("inOverlay=true: residual ovDirty=%v after restart rollback", ov.ovDirty)
+				}
+			}
+			if err := hcB.VerifyIncremental(); err != nil {
+				hcB.Close()
+				t.Fatal(err)
+			}
+			hcB.Close()
+		}
+
+		// Direction 2b: ErrorBoundary fallback unmounts the editable that revealed in Round 1 ->
+		// rollback skips dead node cleanly without panic and Oracle stays clean.
+		stDead := NewTextFieldState(makeNumberedLines(40))
+		ctrlDead := NewScrollController()
+		boomDead := NewState(false)
+		hcDead := newEditableTestHC(Func(func(cx *Cx) Element {
+			shouldBoom := boomDead.Get(cx)
+			return ErrorBoundary(
+				func(*Cx) Element {
+					return Column(
+						EditableText(EditableTextSpec{
+							State:            stDead,
+							LineLimits:       MultiLine(3, 4),
+							ScrollController: ctrlDead,
+							OnChange: func(*Cx, string) {
+								boomDead.Set(true)
+							},
+						}).ID("edDead").Style(NewStyle().Width(200).Height(80).Build()),
+						Canvas(func(_ *Painter) {
+							if shouldBoom {
+								panic("paint-boom-dead")
+							}
+						}).Style(NewStyle().Width(20).Height(20).Build()),
+					)
+				},
+				func(error, func()) Element {
+					return Overlay(OverlaySpec{
+						Modal:       true,
+						FocusOnOpen: true,
+						Content: func(*Cx) Element {
+							return Div().ID("dead_fb").Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+						},
+					})
+				},
+			)
+		}), nil, 300, 220, 1, LayoutDirectionLeftToRight, true)
+		defer hcDead.Close()
+		edDeadID, _ := hcDead.win.pipeline.tree.lookupByID("edDead")
+		hcDead.Focus(uint64(edDeadID))
+		stDead.SetSelection(CollapsedSelection(len(stDead.PeekText())))
+		hcDead.Settle()
+		hcDead.SendText("K")
+		hcDead.Settle()
+		if err := hcDead.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("hidden_inactive_overlay_pure_reveal_and_short_viewport", func(t *testing.T) {
+		// Hidden window queues reveal and commits frame -> show() displays caret in view (no w.hidden gate).
+		stHid := NewTextFieldState(makeNumberedLines(35))
+		ctrlHid := NewScrollController()
+		hcHid := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            stHid,
+				LineLimits:       MultiLine(3, 4),
+				ScrollController: ctrlHid,
+			}).ID("hed").Style(NewStyle().Width(200).Height(80).Build())
+		}), nil, 280, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hcHid.Close()
+		hedID, _ := hcHid.win.pipeline.tree.lookupByID("hed")
+		hcHid.Focus(uint64(hedID))
+		stHid.SetSelection(CollapsedSelection(len(stHid.PeekText())))
+		hcHid.Settle()
+		hcHid.win.hide()
+		hcHid.win.enqueueRevealEditableCaret(hedID)
+		hcHid.Frame()
+		hcHid.win.show()
+		hcHid.Settle()
+		if ctrlHid.Offset().Y <= 0 {
+			t.Fatalf("hidden-window reveal was dropped, offset=%v", ctrlHid.Offset().Y)
+		}
+
+		// Inactive window commits reveal, then activating window keeps caret visible.
+		hcHid.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: -50000})
+		hcHid.Settle()
+		hcHid.SetWindowActive(false)
+		hcHid.Settle()
+		hcHid.win.enqueueRevealEditableCaret(hedID)
+		hcHid.Frame()
+		hcHid.SetWindowActive(true)
+		hcHid.Settle()
+		if ctrlHid.Offset().Y <= 0 {
+			t.Fatalf("inactive-window reveal was dropped, offset=%v", ctrlHid.Offset().Y)
+		}
+
+		// Overlay-hosted editable pure reveal (root.dirty == 0) triggers repaint, settles !hasFrameWork & ovDirty==0.
+		stOv := NewTextFieldState(makeNumberedLines(35))
+		ctrlOv := NewScrollController()
+		hcOv := newEditableTestHC(Func(func(*Cx) Element {
+			return Column(
+				Div().Style(NewStyle().Width(40).Height(20).Build()),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return EditableText(EditableTextSpec{
+							State:            stOv,
+							LineLimits:       MultiLine(3, 4),
+							ScrollController: ctrlOv,
+						}).ID("ov_ed").Style(NewStyle().Width(200).Height(80).Build())
+					},
+				}),
+			)
+		}), nil, 300, 220, 1, LayoutDirectionLeftToRight, true)
+		defer hcOv.Close()
+		ovEdID, _ := hcOv.win.pipeline.tree.lookupByID("ov_ed")
+		ovHost := enclosingOverlay(hcOv.win.pipeline.tree.arena.resolve(ovEdID))
+		hcOv.Focus(uint64(ovEdID))
+		stOv.SetSelection(CollapsedSelection(len(stOv.PeekText())))
+		hcOv.Settle()
+		paintsBefore := hcOv.Counters().Paints
+		hcOv.win.enqueueRevealEditableCaret(ovEdID)
+		hcOv.Settle()
+		if ctrlOv.Offset().Y <= 0 {
+			t.Fatalf("overlay pure reveal did not scroll, offset=%v", ctrlOv.Offset().Y)
+		}
+		if hcOv.Counters().Paints <= paintsBefore {
+			t.Fatal("overlay pure reveal must trigger repaint")
+		}
+		if ov := ovHost.overlayCold(); ov.ovDirty != 0 {
+			t.Fatalf("overlay pure reveal left residual ovDirty=%v", ov.ovDirty)
+		}
+		if hcOv.win.pipeline.hasFrameWork() {
+			t.Fatal("overlay pure reveal left unsettled frame work")
+		}
+		if err := hcOv.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Empty text reveal + computeEditableCaretRevealY edge cases (maxY<=minY, large-padding short box up/down, ultra-short viewport monotonic top-align).
+		stEmp := NewTextFieldState("")
+		hcEmp := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stEmp,
+				LineLimits: MultiLine(2, 2),
+			}).ID("emp_rev").Style(NewStyle().Width(120).Height(40).Build())
+		}), nil, 200, 120, 1, LayoutDirectionLeftToRight, true)
+		defer hcEmp.Close()
+		empID, _ := hcEmp.win.pipeline.tree.lookupByID("emp_rev")
+		hcEmp.Focus(uint64(empID))
+		hcEmp.Settle()
+		hcEmp.win.enqueueRevealEditableCaret(empID)
+		hcEmp.Settle()
+
+		// Non-scrollable clamp.
+		if got := computeEditableCaretRevealY(0, 20, 4, 4, 28, 0, 40, 0, 0); got != 0 {
+			t.Fatalf("non-scrollable reveal=%v, want 0", got)
+		}
+		// Normal viewport scrolling up & down.
+		if got := computeEditableCaretRevealY(10, 30, 4, 4, 200, 50, 80, 0, 120); got != 10 {
+			t.Fatalf("normal reveal up=%v, want 10", got)
+		}
+		if got := computeEditableCaretRevealY(120, 140, 4, 4, 200, 0, 80, 0, 120); got != 68 {
+			t.Fatalf("normal reveal down=%v, want 68", got)
+		}
+		// Large padding short box (paddedH > viewportH, rawH <= viewportH): up & down.
+		if got := computeEditableCaretRevealY(20, 36, 12, 12, 200, 60, 24, 0, 176); got != 32 {
+			t.Fatalf("short-padded reveal up=%v, want 32", got)
+		}
+		if got := computeEditableCaretRevealY(80, 96, 12, 12, 200, 0, 24, 0, 176); got != 84 {
+			t.Fatalf("short-padded reveal down=%v, want 84", got)
+		}
+		// Ultra-short viewport (rawH > viewportH): monotonic top-align.
+		y0 := computeEditableCaretRevealY(0, 20, 0, 0, 200, 50, 10, 0, 190)
+		y1 := computeEditableCaretRevealY(20, 40, 0, 0, 200, y0, 10, 0, 190)
+		y2 := computeEditableCaretRevealY(40, 60, 0, 0, 200, y1, 10, 0, 190)
+		if !(y0 == 0 && y1 == 20 && y2 == 40) {
+			t.Fatalf("ultra-short monotonic top-align failed: y0=%v y1=%v y2=%v", y0, y1, y2)
+		}
+	})
+}
+
+func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
+	t.Run("full_os_cartesian_matrix_and_nontext_guard", func(t *testing.T) {
+		for _, goos := range []string{"darwin", "linux", "windows", "android", "ios"} {
+			isMac := goos == "darwin"
+			// Multi-line setup.
+			stML := NewTextFieldState(makeNumberedLines(30))
+			ctrlML := NewScrollController()
+			submitML := 0
+			hcML := newEditableTestHC(Func(func(*Cx) Element {
+				return EditableText(EditableTextSpec{
+					State:            stML,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrlML,
+					OnSubmit:         func(*Cx) { submitML++ },
+				}).ID("ml").Style(NewStyle().Width(220).Height(80).Build())
+			}), nil, 300, 220, 1, LayoutDirectionLeftToRight, true)
+			mlID, _ := hcML.win.pipeline.tree.lookupByID("ml")
+			hcML.Focus(uint64(mlID))
+			stML.SetSelection(CollapsedSelection(25))
+			hcML.Settle()
+
+			// Bare End & Home.
+			beforeSel := stML.PeekSelection()
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd}, goos) {
+				t.Fatalf("%s multi bare End must be consumed", goos)
+			}
+			hcML.Settle()
+			if isMac {
+				if stML.PeekSelection() != beforeSel || !ctrlML.Info().AtBottom() {
+					t.Fatalf("darwin multi bare End: sel=%+v want=%+v atBottom=%v", stML.PeekSelection(), beforeSel, ctrlML.Info().AtBottom())
+				}
+			} else if stML.PeekSelection().Focus == beforeSel.Focus {
+				t.Fatalf("%s multi bare End must move caret to line end", goos)
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome}, goos) {
+				t.Fatalf("%s multi bare Home must be consumed", goos)
+			}
+			hcML.Settle()
+			if isMac && !ctrlML.Info().AtTop() {
+				t.Fatalf("darwin multi bare Home must scroll to top, got %+v", ctrlML.Info())
+			}
+
+			// Shift+End / Shift+Home.
+			stML.SetSelection(CollapsedSelection(25))
+			hcML.Settle()
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, goos) {
+				t.Fatalf("%s multi Shift+End must be consumed", goos)
+			}
+			if isMac && stML.PeekSelection().Focus != len(stML.PeekText()) {
+				t.Fatalf("darwin Shift+End must extend to doc end, got %+v", stML.PeekSelection())
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome, Modifiers: ModifierShift}, goos) {
+				t.Fatalf("%s multi Shift+Home must be consumed", goos)
+			}
+			if isMac && stML.PeekSelection().Focus != 0 {
+				t.Fatalf("darwin Shift+Home must extend to doc start, got %+v", stML.PeekSelection())
+			}
+
+			// Ctrl+Home/End: false on darwin (even with Text:"x"), doc start/end on non-darwin.
+			txtBefore := stML.PeekText()
+			gotCtrlEnd := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd, Modifiers: ModifierControl, Text: "x"}, goos)
+			if gotCtrlEnd == isMac || stML.PeekText() != txtBefore {
+				t.Fatalf("%s Ctrl+End got=%v textChanged=%v", goos, gotCtrlEnd, stML.PeekText() != txtBefore)
+			}
+			gotCtrlHome := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome, Modifiers: ModifierControl, Text: "x"}, goos)
+			if gotCtrlHome == isMac || stML.PeekText() != txtBefore {
+				t.Fatalf("%s Ctrl+Home got=%v", goos, gotCtrlHome)
+			}
+
+			// Out-of-table modifiers with non-empty Text:"x" must return false and insert nothing.
+			for _, bad := range []KeyEvent{
+				{Key: KeyHome, Modifiers: ModifierCommand, Text: "x"},
+				{Key: KeyEnd, Modifiers: ModifierAlt, Text: "x"},
+				{Key: KeyUp, Modifiers: ModifierAlt, Text: "x"},
+				{Key: KeyDown, Modifiers: ModifierControl, Text: "x"},
+				{Key: KeyPageUp, Modifiers: ModifierCommand, Text: "x"},
+				{Key: KeyPageDown, Modifiers: ModifierControl, Text: "x"},
+			} {
+				if dispatchEditableKeyOS(hcML, mlID, bad, goos) || stML.PeekText() != txtBefore {
+					t.Fatalf("%s out-of-table %+v leaked or inserted text", goos, bad)
+				}
+			}
+
+			// Cmd+(Shift+)Up/Down: darwin doc start/end, non-darwin false.
+			stML.SetSelection(CollapsedSelection(25))
+			hcML.Settle()
+			gotCmdDown := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyDown, Modifiers: ModifierCommand, Text: "x"}, goos)
+			if gotCmdDown != isMac || stML.PeekText() != txtBefore {
+				t.Fatalf("%s Cmd+Down got=%v want=%v", goos, gotCmdDown, isMac)
+			}
+			if isMac && stML.PeekSelection().Focus != len(stML.PeekText()) {
+				t.Fatalf("darwin Cmd+Down focus=%d want=%d", stML.PeekSelection().Focus, len(stML.PeekText()))
+			}
+			gotCmdShiftUp := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyUp, Modifiers: ModifierCommand | ModifierShift}, goos)
+			if gotCmdShiftUp != isMac {
+				t.Fatalf("%s Cmd+Shift+Up got=%v want=%v", goos, gotCmdShiftUp, isMac)
+			}
+			if isMac && (stML.PeekSelection().Focus != 0 || stML.PeekSelection().Anchor != len(stML.PeekText())) {
+				t.Fatalf("darwin Cmd+Shift+Up sel=%+v", stML.PeekSelection())
+			}
+
+			// PageDown/PageUp: bare, Shift, Opt.
+			stML.SetSelection(CollapsedSelection(0))
+			hcML.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: -50000})
+			hcML.Settle()
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyPageDown}, goos) {
+				t.Fatalf("%s bare PageDown must be consumed", goos)
+			}
+			hcML.Settle()
+			if ctrlML.Offset().Y <= 0 {
+				t.Fatalf("%s bare PageDown must scroll viewport", goos)
+			}
+			if isMac && stML.PeekSelection().Focus != 0 {
+				t.Fatalf("darwin bare PageDown must not move caret, got %+v", stML.PeekSelection())
+			}
+			if !isMac && stML.PeekSelection().Focus == 0 {
+				t.Fatalf("%s bare PageDown must move caret", goos)
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierShift}, goos) {
+				t.Fatalf("%s Shift+PageDown must be consumed", goos)
+			}
+			if stML.PeekSelection().Collapsed() {
+				t.Fatalf("%s Shift+PageDown must extend selection", goos)
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyPageUp, Modifiers: ModifierShift}, goos) {
+				t.Fatalf("%s Shift+PageUp must be consumed", goos)
+			}
+			gotOptPage := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierAlt, Text: "x"}, goos)
+			if gotOptPage != isMac || stML.PeekText() != txtBefore {
+				t.Fatalf("%s Opt+PageDown got=%v want=%v", goos, gotOptPage, isMac)
+			}
+			gotOptPageUp := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyPageUp, Modifiers: ModifierAlt}, goos)
+			if gotOptPageUp != isMac {
+				t.Fatalf("%s Opt+PageUp got=%v want=%v", goos, gotOptPageUp, isMac)
+			}
+
+			// mod+A hits applyEditableSelection wrapper; non-Shift Left/Right collapses selection;
+			// darwin Cmd+Left/Right hits editableLineEdge; bare Enter inserts '\n' on multi-line;
+			// Alt+printable on non-darwin hits isEditableNonTextKey=false + !textInputModifiersAllowed.
+			mod := modKeyForOS(goos)
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnter, Modifiers: mod, Text: "x"}, goos) || submitML != 1 || stML.PeekText() != txtBefore {
+				t.Fatalf("%s multi mod+Enter failed: submit=%d textChanged=%v", goos, submitML, stML.PeekText() != txtBefore)
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: "a", Modifiers: mod}, goos) || stML.PeekSelection().Focus != len(txtBefore) {
+				t.Fatalf("%s mod+A failed", goos)
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyRight}, goos) || !stML.PeekSelection().Collapsed() || stML.PeekSelection().Focus != len(txtBefore) {
+				t.Fatalf("%s Right on non-collapsed selection must collapse to end", goos)
+			}
+			if isMac {
+				if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyLeft, Modifiers: ModifierCommand}, goos) {
+					t.Fatal("darwin Cmd+Left failed")
+				}
+			}
+			if !isMac {
+				if dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: "a", Modifiers: ModifierAlt, Text: "a"}, goos) {
+					t.Fatalf("%s Alt+a text input must return false", goos)
+				}
+			}
+			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnter}, goos) || stML.PeekText() != txtBefore+"\n" {
+				t.Fatalf("%s multi bare Enter must insert newline", goos)
+			}
+			hcML.Close()
+
+			// Single-line checks for same GOOS.
+			stSL := NewTextFieldState("hello world")
+			hcSL := newEditableTestHC(Func(func(*Cx) Element {
+				return EditableText(EditableTextSpec{
+					State:      stSL,
+					LineLimits: SingleLine(),
+				}).ID("sl").Style(NewStyle().Width(200).Height(30).Build())
+			}), nil, 260, 100, 1, LayoutDirectionLeftToRight, true)
+			slID, _ := hcSL.win.pipeline.tree.lookupByID("sl")
+			hcSL.Focus(uint64(slID))
+			stSL.SetSelection(CollapsedSelection(5))
+			hcSL.Settle()
+
+			if !dispatchEditableKeyOS(hcSL, slID, KeyEvent{Key: KeyHome}, goos) {
+				t.Fatalf("%s single bare Home must be consumed", goos)
+			}
+			if isMac && stSL.PeekSelection().Focus != 5 {
+				t.Fatalf("darwin single bare Home must not move caret, got %d", stSL.PeekSelection().Focus)
+			}
+			if !isMac && stSL.PeekSelection().Focus != 0 {
+				t.Fatalf("%s single bare Home must move to 0, got %d", goos, stSL.PeekSelection().Focus)
+			}
+			if !dispatchEditableKeyOS(hcSL, slID, KeyEvent{Key: KeyPageDown}, goos) {
+				t.Fatalf("%s single bare PageDown must be consumed", goos)
+			}
+			if isMac && stSL.PeekSelection().Focus != 5 {
+				t.Fatalf("darwin single bare PageDown must not move caret, got %d", stSL.PeekSelection().Focus)
+			}
+			if !isMac && stSL.PeekSelection().Focus != len(stSL.PeekText()) {
+				t.Fatalf("%s single bare PageDown must move to end, got %d", goos, stSL.PeekSelection().Focus)
+			}
+			if !dispatchEditableKeyOS(hcSL, slID, KeyEvent{Key: KeyPageUp, Modifiers: ModifierShift}, goos) {
+				t.Fatalf("%s single Shift+PageUp must be consumed", goos)
+			}
+			if stSL.PeekSelection().Focus != 0 {
+				t.Fatalf("%s single Shift+PageUp must extend to 0, got %+v", goos, stSL.PeekSelection())
+			}
+			if !dispatchEditableKeyOS(hcSL, slID, KeyEvent{Key: KeyDown, Modifiers: ModifierShift}, goos) || stSL.PeekSelection().Focus != len(stSL.PeekText()) {
+				t.Fatalf("%s single Shift+Down must extend to end", goos)
+			}
+			// Single-line mod+Enter with Text:"x" returns false and inserts nothing.
+			if dispatchEditableKeyOS(hcSL, slID, KeyEvent{Key: KeyEnter, Modifiers: mod, Text: "x"}, goos) || stSL.PeekText() != "hello world" {
+				t.Fatalf("%s single mod+Enter must return false with 0 insert", goos)
+			}
+			hcSL.Close()
+		}
+	})
+
+	t.Run("page_lines_formula_preferredX_dpi_boundary_stale_and_l5_skip", func(t *testing.T) {
+		// Exact pageLines step, cross-DPI preferredX, boundary clearing, programmatic auto-invalidation,
+		// stale !hasFreshBlocks PageUp/Down fallback, and dispatchKeyL5Scroll skip.
+		st := NewTextFieldState("0123456789\nab\n0123456789\n0123456789\n0123456789\n0123456789\n0123456789\n")
+		ctrl := NewScrollController()
+		outerCtrl := NewScrollController()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: Column(
+					EditableText(EditableTextSpec{
+						State:            st,
+						LineLimits:       MultiLine(3, 3),
+						ScrollController: ctrl,
+					}).ID("ed").Style(NewStyle().Width(220).Height(70).Build()),
+					Div().Style(NewStyle().Width(220).Height(300).Build()),
+				),
+			}).Style(NewStyle().Width(260).Height(120).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		ec := edNode.editableCold()
+		hc.Focus(uint64(edID))
+		// Place caret at column 8 of line 0 ("01234567|89").
+		st.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+
+		// Move Down onto short line "ab" -> preferredX remembers column 8 in logical px.
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		hc.Settle()
+		if !ec.preferredX.valid {
+			t.Fatal("expected valid preferredX on short middle line")
+		}
+		savedLogicalX := ec.preferredX.x
+		// Change DPI scale 1 -> 2, then move Down onto line 2 ("0123456789") -> lands near column 8!
+		hc.Resize(300, 200, 2)
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		hc.Settle()
+		line2Start := len("0123456789\nab\n")
+		if gotCol := st.PeekSelection().Focus - line2Start; gotCol < 6 || gotCol > 10 {
+			t.Fatalf("cross-DPI preferredX drifted: savedX=%v landed col=%d (sel=%+v)", savedLogicalX, gotCol, st.PeekSelection())
+		}
+
+		// Programmatic SetSelection automatically invalidates preferredX.
+		st.SetSelection(CollapsedSelection(line2Start + 1))
+		hc.Settle()
+		if _, ok := ec.activePreferredX(); ok {
+			t.Fatal("programmatic SetSelection must auto-invalidate preferredX")
+		}
+
+		// Hitting top boundary (Up from line 0) clears preferredX.
+		st.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyUp}, "linux")
+		if !ec.preferredX.valid {
+			t.Fatal("expected preferredX valid on line 0 before hitting boundary")
+		}
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyUp}, "linux")
+		if ec.preferredX.valid || st.PeekSelection().Focus != 0 {
+			t.Fatalf("Up past line 0 must clamp to 0 and clear preferredX: valid=%v sel=%+v", ec.preferredX.valid, st.PeekSelection())
+		}
+
+		// Hitting bottom boundary (Down from trailing virtual line) clears preferredX and tests virtual branch of editableVerticalStepCrossesBoundary.
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+		if !editableVerticalStepCrossesBoundary(ec.blocks, len(st.PeekText()), text.AffinityStrong, 1) {
+			t.Fatal("stepping down from trailing virtual line must cross boundary")
+		}
+		if editableVerticalStepCrossesBoundary(ec.blocks, len(st.PeekText()), text.AffinityStrong, -1) {
+			t.Fatal("stepping up from trailing virtual line must not cross boundary")
+		}
+
+		// Exact pageLines calculation check on Linux PageDown from line 0.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		pageH := editablePageHeight(edNode)
+		lineH := ec.blocks.LineHeight() / normalizeScale(ec.resolvedSig.scale)
+		wantLines := min(max(1, int(math.Floor(float64(pageH)/float64(lineH)))), max(1, ec.blocks.LineCount()))
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown}, "linux")
+		kAfter, liAfter, _ := ec.blocks.LineOf(st.PeekSelection().Focus, st.affinity)
+		gotLine := 0
+		for p := range kAfter {
+			para, _, _ := ec.blocks.Paragraph(p)
+			gotLine += len(para.Lines)
+		}
+		gotLine += liAfter
+		if gotLine != wantLines {
+			t.Fatalf("PageDown moved %d lines, want %d (pageH=%v lineH=%v)", gotLine, wantLines, pageH, lineH)
+		}
+
+		// Stale !hasFreshBlocks() PageDown/PageUp & Up/Down nil-safe fallbacks + scrollEditableViewportBy non-scrollable early return + fallback editablePageHeight.
+		st.SetText("stale0\nstale1\nstale2") // layoutTextRev != textRev -> !hasFreshBlocks()
+		st.SetSelection(CollapsedSelection(8))
+		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux") || !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyUp}, "linux") {
+			t.Fatal("stale Up/Down hard-line fallback failed")
+		}
+		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierShift}, "linux") || st.PeekSelection().Focus != len(st.PeekText()) {
+			t.Fatalf("stale Shift+PageDown fallback failed: sel=%+v", st.PeekSelection())
+		}
+		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageUp}, "linux") || st.PeekSelection().Focus != 0 {
+			t.Fatalf("stale PageUp fallback failed: sel=%+v", st.PeekSelection())
+		}
+		// Non-scrollable scrollEditableViewportBy early return & editablePageHeight contentRect fallback.
+		origFlags := edNode.flags
+		origVP := edNode.scrollCold().viewport
+		edNode.flags &^= flagScrollable
+		edNode.scrollCold().viewport = Size{}
+		_ = editablePageHeight(edNode)
+		hc.win.scrollEditableViewportBy(hc.win.pipeline.tree, edNode, 10)
+		edNode.flags = origFlags
+		edNode.scrollCold().viewport = origVP
+
+		// dispatchKeyL5Scroll skips kindEditableText directly (never scrolls outer ScrollView).
+		if hc.win.dispatchKeyL5Scroll(hc.win.pipeline.tree, edID, KeyEvent{Key: KeyPageDown}) {
+			t.Fatal("dispatchKeyL5Scroll must skip kindEditableText")
+		}
+		if outerCtrl.Offset().Y != 0 {
+			t.Fatalf("outer ScrollView must not scroll on editable keys, got %v", outerCtrl.Offset().Y)
+		}
+	})
+}
+
+func TestEditableUAX29WordNavigationAndDelete(t *testing.T) {
+	samples := []struct {
+		name string
+		text string
+	}{
+		{"contraction", "don't stop"},
+		{"decimal", "pi 3.14 end"},
+		{"cjk", "你好世界 hello"},
+		{"emoji_zwj", "a 👨‍👩‍👧‍👦 b"},
+		{"combining", "cafe\u0301 test"},
+	}
+	for _, tc := range samples {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewTextFieldState(tc.text)
+			hc := newEditableTestHC(Func(func(*Cx) Element {
+				return EditableText(EditableTextSpec{
+					State:      st,
+					LineLimits: SingleLine(),
+				}).ID("w").Style(NewStyle().Width(240).Height(30).Build())
+			}), nil, 300, 100, 1, LayoutDirectionLeftToRight, true)
+			defer hc.Close()
+
+			edID, _ := hc.win.pipeline.tree.lookupByID("w")
+			hc.Focus(uint64(edID))
+			st.SetSelection(CollapsedSelection(0))
+			hc.Settle()
+
+			// Forward Opt+Right (darwin) & Ctrl+Right (linux) match text.NextWordEnd exactly.
+			wantNext := text.NextWordEnd(tc.text, 0)
+			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyRight, Modifiers: ModifierAlt}, "darwin") {
+				t.Fatal("darwin Opt+Right not handled")
+			}
+			if got := st.PeekSelection().Focus; got != wantNext {
+				t.Fatalf("%s Opt+Right = %d, want NextWordEnd %d", tc.name, got, wantNext)
+			}
+
+			// Backward Ctrl+Left (linux) matches text.PrevWordStart exactly.
+			wantPrev := text.PrevWordStart(tc.text, wantNext)
+			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyLeft, Modifiers: ModifierControl}, "linux") {
+				t.Fatal("linux Ctrl+Left not handled")
+			}
+			if got := st.PeekSelection().Focus; got != wantPrev {
+				t.Fatalf("%s Ctrl+Left = %d, want PrevWordStart %d", tc.name, got, wantPrev)
+			}
+
+			// Forward word delete (Opt+Delete) matches NextWordEnd slice removal.
+			st.SetSelection(CollapsedSelection(0))
+			hc.Settle()
+			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDelete, Modifiers: ModifierAlt}, "darwin") {
+				t.Fatal("darwin Opt+Delete not handled")
+			}
+			if got := st.PeekText(); got != tc.text[wantNext:] {
+				t.Fatalf("%s Opt+Delete = %q, want %q", tc.name, got, tc.text[wantNext:])
+			}
+
+			// Backward word delete (Ctrl+Backspace) from end matches PrevWordStart.
+			st.SetText(tc.text)
+			st.SetSelection(CollapsedSelection(len(tc.text)))
+			hc.Settle()
+			wantTailPrev := text.PrevWordStart(tc.text, len(tc.text))
+			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyBackspace, Modifiers: ModifierControl}, "linux") {
+				t.Fatal("linux Ctrl+Backspace not handled")
+			}
+			if got := st.PeekText(); got != tc.text[:wantTailPrev] {
+				t.Fatalf("%s Ctrl+Backspace = %q, want %q", tc.name, got, tc.text[:wantTailPrev])
+			}
+		})
+	}
+}

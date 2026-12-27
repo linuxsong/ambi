@@ -1,7 +1,11 @@
 package dev_test
 
 import (
+	"fmt"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
@@ -137,4 +141,184 @@ func TestHeadlessTextAPIs(t *testing.T) {
 	}
 	hType.Close()
 	hType.Type("after-close")
+}
+
+func TestHeadlessEditableMultiLineScrollPointerAndKeys(t *testing.T) {
+	var b strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&b, "alpha%02d beta%02d gamma%02d\n", i, i, i)
+	}
+	st := core.NewTextFieldState(b.String())
+	ctrl := core.NewScrollController()
+	var scrollInfos []core.ScrollInfo
+	var ctrlAction func(cx *core.Cx)
+
+	h := dev.NewHeadless(
+		core.Column(
+			core.EditableText(core.EditableTextSpec{
+				State:            st,
+				LineLimits:       core.MultiLine(3, 5),
+				ScrollController: ctrl,
+				ScrollChain:      core.ScrollChainContain,
+				OnScroll: func(_ *core.Cx, info core.ScrollInfo) {
+					scrollInfos = append(scrollInfos, info)
+				},
+			}).ID("ed").Style(core.NewStyle().Width(240).Height(96).Padding(4).Build()),
+			core.Div().ID("trigger").OnClick(func(cx *core.Cx) {
+				if ctrlAction != nil {
+					ctrlAction(cx)
+				}
+			}).Style(core.NewStyle().Width(40).Height(20).Build()),
+		),
+		dev.WithSize(360, 260),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	info, err := dev.Inspect(h, "ed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Scroll == nil || info.Scroll.Max.Y <= 0 {
+		t.Fatalf("expected scrollable multi-line EditableText, got Scroll=%+v", info.Scroll)
+	}
+
+	// Wheel scroll updates inspect ScrollInfo and delivers OnScroll.
+	scrollBefore := len(scrollInfos)
+	cxPos := info.Bounds.X + info.Bounds.Width/2
+	cyPos := info.Bounds.Y + info.Bounds.Height/2
+	h.Scroll(cxPos, cyPos, 0, 80)
+	h.Settle()
+	infoAfterWheel, err := dev.Inspect(h, "ed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if infoAfterWheel.Scroll.Offset.Y <= 0 || len(scrollInfos) <= scrollBefore {
+		t.Fatalf("wheel scroll failed: offset=%v onScrollCount=%d->%d", infoAfterWheel.Scroll.Offset.Y, scrollBefore, len(scrollInfos))
+	}
+
+	// ScrollController programmatic bottom/top via event Cx.
+	ctrlAction = func(cx *core.Cx) { ctrl.ScrollToBottom(cx, core.ScrollOptions{}) }
+	if err := h.Click("trigger"); err != nil {
+		t.Fatal(err)
+	}
+	if !ctrl.Info().AtBottom() {
+		t.Fatalf("ScrollToBottom did not reach bottom: %+v", ctrl.Info())
+	}
+	ctrlAction = func(cx *core.Cx) { ctrl.ScrollToTop(cx, core.ScrollOptions{}) }
+	if err := h.Click("trigger"); err != nil {
+		t.Fatal(err)
+	}
+	if !ctrl.Info().AtTop() {
+		t.Fatalf("ScrollToTop did not reach top: %+v", ctrl.Info())
+	}
+
+	// Click unfocused editor -> focuses and accepts typing.
+	if err := h.Click("ed"); err != nil {
+		t.Fatal(err)
+	}
+	if h.FocusedNode() != info.NodeID {
+		t.Fatalf("click unfocused editable did not focus: got %d want %d", h.FocusedNode(), info.NodeID)
+	}
+
+	// Drag selection across first line.
+	from := core.Point{X: info.Bounds.X + 8, Y: info.Bounds.Y + 10}
+	to := core.Point{X: info.Bounds.X + 90, Y: info.Bounds.Y + 10}
+	h.Drag(from, to, 4)
+	_, caretDrag, anchorDrag, ok := h.FieldText("ed")
+	if !ok || caretDrag == anchorDrag {
+		t.Fatalf("drag did not select text: anchor=%d caret=%d ok=%v", anchorDrag, caretDrag, ok)
+	}
+
+	// DoubleClick selects a word.
+	if err := h.DoubleClick("ed"); err != nil {
+		t.Fatal(err)
+	}
+	txt, caretDbl, anchorDbl, _ := h.FieldText("ed")
+	if caretDbl == anchorDbl {
+		t.Fatalf("DoubleClick did not select word: anchor=%d caret=%d", anchorDbl, caretDbl)
+	}
+	selWord := txt[min(anchorDbl, caretDbl):max(anchorDbl, caretDbl)]
+	if strings.Contains(selWord, "\n") {
+		t.Fatalf("DoubleClick selected across newline: %q", selWord)
+	}
+
+	// Triple-click via SendPointer selects the whole paragraph (including '\n').
+	clickPt := core.Point{X: info.Bounds.X + 12, Y: info.Bounds.Y + 12}
+	for range 3 {
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerDown,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  clickPt,
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerUp,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  clickPt,
+		})
+	}
+	h.Settle()
+	txt, caretTri, anchorTri, _ := h.FieldText("ed")
+	triSel := txt[min(anchorTri, caretTri):max(anchorTri, caretTri)]
+	if !strings.HasSuffix(triSel, "\n") || len(triSel) < 10 {
+		t.Fatalf("triple-click did not select paragraph: %q", triSel)
+	}
+
+	// Edge auto-scroll via manual clock Advance while dragging below viewport.
+	ctrlAction = func(cx *core.Cx) { ctrl.ScrollToTop(cx, core.ScrollOptions{}) }
+	if err := h.Click("trigger"); err != nil {
+		t.Fatal(err)
+	}
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerDown,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Button:    core.PointerButtonPrimary,
+		Position:  clickPt,
+	})
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerMove,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Buttons:   core.PointerButtonsPrimary,
+		Position:  core.Point{X: clickPt.X, Y: info.Bounds.Y + info.Bounds.Height + 40},
+	})
+	h.Advance(80 * time.Millisecond)
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerUp,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Position:  core.Point{X: clickPt.X, Y: info.Bounds.Y + info.Bounds.Height + 40},
+	})
+	h.Settle()
+	if ctrl.Offset().Y <= 0 {
+		t.Fatalf("edge auto-scroll did not scroll downward: offset=%v", ctrl.Offset().Y)
+	}
+
+	// Platform PageUp/PageDown, Home/End, and darwin Cmd+Up/Down via Press.
+	h.Press(core.KeyPageDown)
+	h.Press(core.KeyPageUp)
+	h.Press(core.KeyEnd)
+	h.Press(core.KeyHome)
+	if runtime.GOOS == "darwin" {
+		h.Press(core.KeyDown, core.ModifierCommand)
+		_, cEnd, _, _ := h.FieldText("ed")
+		if cEnd != len(st.PeekText()) {
+			t.Fatalf("darwin Cmd+Down caret=%d, want %d", cEnd, len(st.PeekText()))
+		}
+		h.Press(core.KeyUp, core.ModifierCommand)
+		_, cStart, _, _ := h.FieldText("ed")
+		if cStart != 0 {
+			t.Fatalf("darwin Cmd+Up caret=%d, want 0", cStart)
+		}
+	}
+
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
 }

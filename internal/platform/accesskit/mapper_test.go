@@ -1808,3 +1808,231 @@ func TestReadOnlyFlagMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestMapperRelationIndexLazyInit(t *testing.T) {
+	var m mapper
+	// Nil-safe deletion and resolution on zero-value mapper.
+	m.removeRelationHostIndex(&entry{relTargetKeys: []nodeKey{{id: "x"}}})
+	var rf relFrameState
+	var u treeUpdate
+	m.resolveRelations(&rf, &u)
+	if m.rel.lastResolved != 0 {
+		t.Fatalf("lastResolved = %d, want 0", m.rel.lastResolved)
+	}
+	// Direct syncRelationHostIndex lazily allocates maps.
+	e := &entry{node: node{id: 42}}
+	src := &platform.AXNode{ID: "h", Role: "textfield", LabelledByIDs: []string{"t"}, LabelFromRelation: true}
+	m.syncRelationHostIndex(e, src, roleTextInput)
+	if m.rel.hosts[42] != e || len(m.rel.targetToHosts[nodeKey{id: "t"}]) != 1 {
+		t.Fatalf("syncRelationHostIndex failed lazy init: hosts=%v rev=%v", m.rel.hosts, m.rel.targetToHosts)
+	}
+	// First-frame updateTree binds relations cleanly (Codex P1-4).
+	var m2 mapper
+	root := windowTree(
+		&platform.AXNode{ID: "lbl", Role: "statictext", Label: "User", Checked: -1},
+		&platform.AXNode{ID: "fld", Role: "textfield", Label: "User", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true, Checked: -1},
+	)
+	up := m2.updateWindows(root, nil)
+	fn := nodeWithID(t, up, m2.id("fld"))
+	if !slices.Equal(fn.labelledBy, []uint64{m2.id("lbl")}) || fn.label != "" {
+		t.Fatalf("first-frame updateTree failed to bind: %+v", fn)
+	}
+}
+
+func TestMapperLabelledByDescribedByAndTargetRename(t *testing.T) {
+	// 1. Per-field wantsNative* guards (Codex P1-2): explicit non-empty Label("Save") and empty Label("")
+	//    with LabelFromRelation=false + DescFromRelation=true must NEVER bind labelledBy or overwrite label.
+	t.Run("per_field_guards", func(t *testing.T) {
+		var m mapper
+		root := windowTree(
+			&platform.AXNode{ID: "x", Role: "button", Label: "X", Checked: -1},
+			&platform.AXNode{ID: "y", Role: "button", Label: "Y", Checked: -1},
+			&platform.AXNode{
+				ID: "save", Role: "button", Label: "Save", Description: "Y",
+				LabelledByIDs: []string{"x"}, LabelFromRelation: false,
+				DescribedByIDs: []string{"y"}, DescFromRelation: true, Checked: -1,
+			},
+			&platform.AXNode{
+				ID: "empty-lbl", Role: "button", Label: "", Description: "Y",
+				LabelledByIDs: []string{"x"}, LabelFromRelation: false,
+				DescribedByIDs: []string{"y"}, DescFromRelation: true, Checked: -1,
+			},
+			&platform.AXNode{
+				ID: "manual-desc", Role: "button", Label: "X", Description: "Manual",
+				LabelledByIDs: []string{"x"}, LabelFromRelation: true,
+				DescribedByIDs: []string{"y"}, DescFromRelation: false, Checked: -1,
+			},
+		)
+		up := m.update(root, nil)
+		save := nodeWithID(t, up, m.id("save"))
+		if save.labelledBy != nil || save.label != "Save" || !slices.Equal(save.describedBy, []uint64{m.id("y")}) || save.description != "Y" {
+			t.Fatalf("save per-field guard failed: %+v", save)
+		}
+		el := nodeWithID(t, up, m.id("empty-lbl"))
+		if el.labelledBy != nil || el.label != "" || !slices.Equal(el.describedBy, []uint64{m.id("y")}) {
+			t.Fatalf("empty-lbl per-field guard failed: %+v", el)
+		}
+		md := nodeWithID(t, up, m.id("manual-desc"))
+		if !slices.Equal(md.labelledBy, []uint64{m.id("x")}) || md.label != "" || md.describedBy != nil || md.description != "Manual" {
+			t.Fatalf("manual-desc per-field guard failed: %+v", md)
+		}
+	})
+
+	// 2. Item-by-item filtering (Codex P1-3): [a, b] with b retired keeps a; both empty falls back; b restored rejoins.
+	t.Run("item_by_item_filtering_and_declaration_order", func(t *testing.T) {
+		var m mapper
+		ta := &platform.AXNode{ID: "z", Role: "button", Label: "Alpha", Checked: -1}
+		tb := &platform.AXNode{ID: "a", Role: "button", Label: "Beta", Checked: -1}
+		tnameless := &platform.AXNode{ID: "empty", Role: "button", Label: "", Checked: -1}
+		// Reverse lexicographical declaration order ["", "z", "missing", "host", "empty", "a", "z"] exercises every continue path.
+		host := &platform.AXNode{
+			ID: "host", Role: "textfield", Label: "Alpha Beta",
+			LabelledByIDs: []string{"", "z", "missing", "host", "empty", "a", "z"}, LabelFromRelation: true, Checked: -1,
+		}
+		up1 := m.update(windowTree(ta, tb, tnameless, host), nil)
+		h1 := nodeWithID(t, up1, m.id("host"))
+		if !slices.Equal(h1.labelledBy, []uint64{m.id("z"), m.id("a")}) || h1.label != "" {
+			t.Fatalf("declaration order or filtering wrong: %+v (want [%d %d])", h1, m.id("z"), m.id("a"))
+		}
+		// Retire b ("a") -> surviving target z MUST remain bound (not dropped to scalar).
+		host2 := *host
+		host2.Label = "Alpha"
+		up2 := m.update(windowTree(ta, tnameless, &host2), nil)
+		h2 := nodeWithID(t, up2, m.id("host"))
+		if !slices.Equal(h2.labelledBy, []uint64{m.id("z")}) || h2.label != "" {
+			t.Fatalf("retiring one of two targets dropped surviving target: %+v", h2)
+		}
+		// Rename z to empty -> zero surviving targets -> falls back to scalar.
+		taEmpty := *ta
+		taEmpty.Label = ""
+		host3 := *host
+		host3.Label = "Fallback"
+		up3 := m.update(windowTree(&taEmpty, tnameless, &host3), nil)
+		h3 := nodeWithID(t, up3, m.id("host"))
+		if h3.labelledBy != nil || h3.label != "Fallback" {
+			t.Fatalf("all targets empty did not fall back to scalar: %+v", h3)
+		}
+		// Restore both -> rebinds [id(z), id(a)] in declaration order.
+		up4 := m.update(windowTree(ta, tb, tnameless, host), nil)
+		h4 := nodeWithID(t, up4, m.id("host"))
+		if !slices.Equal(h4.labelledBy, []uint64{m.id("z"), m.id("a")}) || h4.label != "" {
+			t.Fatalf("restore failed: %+v", h4)
+		}
+	})
+
+	// 3. Disassembly-verified Role::Label mode split & direct helper guards (v5 Codex P1-1 rejection).
+	t.Run("label_value_mode_split_and_direct_helpers", func(t *testing.T) {
+		lblEmptyVal := &platform.AXNode{ID: "l1", Role: "statictext", Label: "Name", Value: "", Checked: -1}
+		lblOtherVal := &platform.AXNode{ID: "l2", Role: "statictext", Label: "Name", Value: "Other", Checked: -1}
+		h1 := &platform.AXNode{ID: "h1", Role: "textfield", Label: "Name", LabelledByIDs: []string{"l1"}, LabelFromRelation: true, Checked: -1}
+		h2 := &platform.AXNode{ID: "h2", Role: "textfield", Label: "Name", LabelledByIDs: []string{"l2"}, LabelFromRelation: true, Checked: -1}
+		tree := windowTree(lblEmptyVal, lblOtherVal, h1, h2)
+
+		var winM, macM mapper
+		wu := winM.updateWindows(tree, nil)
+		if n := nodeWithID(t, wu, winM.id("h1")); !slices.Equal(n.labelledBy, []uint64{winM.id("l1")}) || n.label != "" {
+			t.Fatalf("updateWindows l1 wrong: %+v", n)
+		}
+		if n := nodeWithID(t, wu, winM.id("h2")); !slices.Equal(n.labelledBy, []uint64{winM.id("l2")}) || n.label != "" {
+			t.Fatalf("updateWindows l2 wrong: %+v", n)
+		}
+		mu := macM.update(tree, nil)
+		if n := nodeWithID(t, mu, macM.id("h1")); n.labelledBy != nil || n.label != "Name" {
+			t.Fatalf("update(macOS) l1 must fall back to scalar: %+v", n)
+		}
+		if n := nodeWithID(t, mu, macM.id("h2")); n.labelledBy != nil || n.label != "Name" {
+			t.Fatalf("update(macOS) l2 must fall back to scalar: %+v", n)
+		}
+		// Direct accesskitDirectNameFrom checks (including synthetic mismatched roleLabel value).
+		if accesskitDirectName(nil) != "" || accesskitDirectNameFrom(nil, node{}) != "" {
+			t.Fatal("nil source/target must return empty")
+		}
+		if accesskitDirectNameFrom(&platform.AXNode{Label: "Name", LabelFromRelation: true}, node{role: roleButton, label: "Name"}) != "" {
+			t.Fatal("chained LabelFromRelation target must return empty")
+		}
+		if accesskitDirectNameFrom(&platform.AXNode{Label: "Name"}, node{role: roleLabel, value: "Other"}) != "" {
+			t.Fatal("mismatched roleLabel value must return empty")
+		}
+		if wantsNativeLabelledBy(nil, roleTextInput) || wantsNativeDescribedBy(nil) {
+			t.Fatal("nil source must return false")
+		}
+		if wantsNativeLabelledBy(&platform.AXNode{LabelFromRelation: true, LabelledByIDs: []string{"x"}}, roleLabel) {
+			t.Fatal("roleLabel host must not declare native labelledBy")
+		}
+	})
+
+	// 4. Same-frame explicit ID reparent + focused host combining ActiveDescendantID and LabelledBy in single output node.
+	t.Run("reparent_and_focus_active_descendant_merge", func(t *testing.T) {
+		var m mapper
+		lbl := &platform.AXNode{ID: "rep-lbl", Role: "button", Label: "Moved", Checked: -1}
+		opt := &platform.AXNode{ID: "opt1", Role: "option", Label: "Option 1", Checked: -1}
+		combo := &platform.AXNode{
+			ID: "combo", Role: "combobox", Focused: true, ActiveDescendantID: "opt1",
+			Label: "Moved", LabelledByIDs: []string{"rep-lbl"}, LabelFromRelation: true, Checked: -1,
+		}
+		g1 := &platform.AXNode{ID: "g1", Role: "group", Children: []*platform.AXNode{lbl}, Checked: -1}
+		g2 := &platform.AXNode{ID: "g2", Role: "group", Checked: -1}
+		_ = m.update(windowTree(g1, g2, opt, combo), nil)
+		// Reparent lbl from g1 to g2 in same frame; retire guard (:763) must keep lbl alive.
+		g1b := &platform.AXNode{ID: "g1", Role: "group", Checked: -1}
+		g2b := &platform.AXNode{ID: "g2", Role: "group", Children: []*platform.AXNode{lbl}, Checked: -1}
+		up := m.update(windowTree(g1b, g2b, opt, combo), nil)
+		c := m.byID[m.id("combo")].node
+		if !slices.Equal(c.labelledBy, []uint64{m.id("rep-lbl")}) || c.activeDescendant != m.id("opt1") {
+			t.Fatalf("reparent/activeDesc merge failed: %+v", c)
+		}
+		// Ensure focused node appears at most once in update.nodes.
+		count := 0
+		for _, n := range up.nodes {
+			if n.id == m.id("combo") {
+				count++
+			}
+		}
+		if count > 1 {
+			t.Fatalf("combo appeared %d times in update.nodes", count)
+		}
+		// Remove host relation to verify removeRelationHostIndex cleanup.
+		comboClear := *combo
+		comboClear.LabelledByIDs = nil
+		comboClear.LabelFromRelation = false
+		_ = m.update(windowTree(g1b, g2b, opt, &comboClear), nil)
+		if m.rel.hosts[m.id("combo")] != nil {
+			t.Fatal("cleared host still registered in m.rel.hosts")
+		}
+	})
+}
+
+func TestMapperRelationExtraGuards(t *testing.T) {
+	// wantsNativeLabelledBy with empty slice and LabelFromRelation=true.
+	if wantsNativeLabelledBy(&platform.AXNode{LabelFromRelation: true}, roleTextInput) {
+		t.Fatal("empty LabelledByIDs must return false")
+	}
+	// Host target change removes old reverse index entry and deletes empty sub-map; deleting host exercises retire cleanup.
+	var m mapper
+	t1 := &platform.AXNode{ID: "t1", Role: "button", Label: "One", Checked: -1}
+	t2 := &platform.AXNode{ID: "t2", Role: "button", Label: "Two", Checked: -1}
+	h1 := &platform.AXNode{ID: "host", Role: "textfield", Label: "One", LabelledByIDs: []string{"t1"}, LabelFromRelation: true, Checked: -1}
+	_ = m.update(windowTree(t1, t2, h1), nil)
+	if len(m.rel.targetToHosts[nodeKey{id: "t1"}]) != 1 {
+		t.Fatal("expected t1 reverse index entry")
+	}
+	h2 := &platform.AXNode{ID: "host", Role: "textfield", Label: "Two", LabelledByIDs: []string{"t2"}, LabelFromRelation: true, Checked: -1}
+	_ = m.update(windowTree(t1, t2, h2), nil)
+	if _, ok := m.rel.targetToHosts[nodeKey{id: "t1"}]; ok {
+		t.Fatal("stale t1 reverse index entry remained")
+	}
+	// Retire active host directly by removing it from the tree.
+	_ = m.update(windowTree(t1, t2), nil)
+	if len(m.rel.hosts) != 0 || len(m.rel.targetToHosts) != 0 {
+		t.Fatalf("retire failed to clear host/reverse index: hosts=%v rev=%v", m.rel.hosts, m.rel.targetToHosts)
+	}
+	// resolveRelations skips nil/retired entries in candidate list cleanly.
+	m.rel.hosts[9999] = nil
+	var rf relFrameState
+	rf.visitedHosts = []uint64{9999}
+	var u treeUpdate
+	m.resolveRelations(&rf, &u)
+	if m.rel.lastResolved != 0 {
+		t.Fatalf("nil host entry counted as resolved: %d", m.rel.lastResolved)
+	}
+}

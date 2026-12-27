@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -21,6 +22,8 @@ type node struct {
 	role             role
 	bounds           rect
 	activeDescendant uint64 // AccessKit projects focus to a table row or an editable field's suggestion
+	labelledBy       []uint64
+	describedBy      []uint64
 	children         []uint64
 	actions          []action
 
@@ -74,6 +77,7 @@ func sameTable(a, b *tableProperties) bool {
 
 func sameNode(a, b node) bool {
 	return a.role == b.role && a.bounds == b.bounds && sameTable(a.table, b.table) && a.activeDescendant == b.activeDescendant &&
+		slices.Equal(a.labelledBy, b.labelledBy) && slices.Equal(a.describedBy, b.describedBy) &&
 		sameSlice(a.children, b.children) && slices.Equal(a.actions, b.actions) &&
 		a.label == b.label && a.description == b.description && a.value == b.value && a.hasEditorValue == b.hasEditorValue &&
 		a.placeholder == b.placeholder && a.disabled == b.disabled && a.busy == b.busy &&
@@ -164,13 +168,34 @@ func (h *tableHeaders) rowIndex(row *platform.AXNode) *int {
 }
 
 type entry struct {
-	key        nodeKey
-	source     *platform.AXNode
-	node       node
-	generation uint64
-	collection collectionContext
-	focus      uint64
-	scroll     *scrollEntry // a scroll container's; nil for other nodes
+	key           nodeKey
+	source        *platform.AXNode
+	node          node
+	generation    uint64
+	collection    collectionContext
+	focus         uint64
+	scroll        *scrollEntry // a scroll container's; nil for other nodes
+	relTargetKeys []nodeKey
+	relLabelNames []string
+}
+
+type relIndex struct {
+	hosts         map[uint64]*entry               // active relation hosts
+	targetToHosts map[nodeKey]map[uint64]struct{} // reverse index: declared target key -> host IDs
+	lastResolved  int                             // hosts resolved in last updateTree (telemetry)
+}
+
+// relFrameState lives strictly on the updateTree stack frame (zero cross-frame state).
+type relFrameState struct {
+	visitedHosts []uint64
+	dirtyTargets map[nodeKey]struct{}
+}
+
+func (rf *relFrameState) markDirtyTarget(key nodeKey) {
+	if rf.dirtyTargets == nil {
+		rf.dirtyTargets = make(map[nodeKey]struct{})
+	}
+	rf.dirtyTargets[key] = struct{}{}
 }
 
 // scrollEntry is what a scroll container's edge-only visit needs (ADR-096):
@@ -194,6 +219,7 @@ type mapper struct {
 	content    int                      // the scroll containers being visited
 	lastFocus  uint64
 	announce   announceSlot
+	rel        relIndex
 }
 
 type announceStep struct {
@@ -386,6 +412,7 @@ func (m *mapper) updateTree(root *platform.AXNode, labelAsValue, applyAnnounce b
 	if m.byID == nil {
 		m.byKey = make(map[nodeKey]*entry)
 		m.byID = map[uint64]*entry{rootID: {node: node{id: rootID}}}
+		m.ensureRelMaps()
 		m.next = max(m.next, rootID)
 		result.root = rootID
 	}
@@ -394,11 +421,16 @@ func (m *mapper) updateTree(root *platform.AXNode, labelAsValue, applyAnnounce b
 	}
 	m.generation++
 	var removed []uint64
+	var rf relFrameState
 	e := m.byID[rootID]
-	m.visit(e, root, bounds(root.X, root.Y, root.W, root.H), collectionContext{}, tablePosition{}, labelAsValue, &result, &removed)
+	m.visit(e, root, bounds(root.X, root.Y, root.W, root.H), collectionContext{}, tablePosition{}, labelAsValue, &result, &removed, &rf)
 	for _, id := range removed {
-		m.retire(id)
+		m.retire(id, &rf)
 	}
+	// Resolve LabelledBy/DescribedBy strictly AFTER all visit/visitEdges/retire
+	// calls and BEFORE focus/ActiveDescendant post-resolution; both stages merge
+	// into result.nodes via result.setMappedNode so every changed node appears once.
+	m.resolveRelations(&rf, &result)
 	result.focus = e.focus
 	if result.focus == 0 {
 		result.focus = rootID
@@ -450,7 +482,7 @@ func explicitCoordinate(coordinate *int) *int {
 	return nil
 }
 
-func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection collectionContext, position tablePosition, labelAsValue bool, result *treeUpdate, removed *[]uint64) {
+func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection collectionContext, position tablePosition, labelAsValue bool, result *treeUpdate, removed *[]uint64, rf *relFrameState) {
 	e.generation = m.generation
 	b := bounds(source.X, source.Y, source.W, source.H)
 	if m.content > 0 && !b.overlaps(clip) {
@@ -498,6 +530,13 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		// Keep the old relation until update resolves the new target.
 		n.activeDescendant = e.node.activeDescendant
 	}
+	if wantsNativeLabelledBy(source, n.role) && len(e.node.labelledBy) > 0 {
+		n.labelledBy = e.node.labelledBy
+		n.label = e.node.label
+	}
+	if wantsNativeDescribedBy(source) && len(e.node.describedBy) > 0 {
+		n.describedBy = e.node.describedBy
+	}
 	tableRow := n.role == roleRow && isTableCollectionRole(collection.role)
 	n.gridView = source.GridView || n.role == roleRow && collection.gridView
 	rowCount, columnCount := explicitCoordinate(source.RowCount), explicitCoordinate(source.ColumnCount)
@@ -541,13 +580,13 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 	if source.Scroller {
 		m.content++
 		if axis, ok := m.edgeAxis(e, source, b, sameContext && !tableRow && !trackSelection && !isTableCollectionRole(n.role)); ok {
-			m.visitEdges(e, source, b, axis, collection, labelAsValue, result, removed)
+			m.visitEdges(e, source, b, axis, collection, labelAsValue, result, removed, rf)
 			m.content--
 			n.children = e.node.children
 			if e.focus == 0 {
 				e.focus = e.scroll.focus
 			}
-			m.commit(e, source, n, result)
+			m.commit(e, source, n, result, rf)
 			return
 		}
 	}
@@ -563,7 +602,7 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 			childPosition = tablePosition{row: position.row, column: new(column)}
 			column++
 		}
-		m.visit(child, c, b, collection, childPosition, labelAsValue, result, removed)
+		m.visit(child, c, b, collection, childPosition, labelAsValue, result, removed, rf)
 		n.children = append(n.children, child.node.id)
 		if trackSelection && c.Role == "row" && c.Selected {
 			selectedRows++
@@ -589,11 +628,11 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		m.content--
 		e.scroll = &scrollEntry{clip: b, focus: childFocus, sorted: [2]bool{sortedChildren(source.Children, 0), sortedChildren(source.Children, 1)}}
 	}
-	m.commit(e, source, n, result)
+	m.commit(e, source, n, result, rf)
 }
 
 // commit publishes n when it changed and records the visit.
-func (m *mapper) commit(e *entry, source *platform.AXNode, n node, result *treeUpdate) {
+func (m *mapper) commit(e *entry, source *platform.AXNode, n node, result *treeUpdate, rf *relFrameState) {
 	if e.source == nil || !sameNode(n, e.node) {
 		result.nodes = append(result.nodes, n)
 	}
@@ -608,7 +647,18 @@ func (m *mapper) commit(e *entry, source *platform.AXNode, n node, result *treeU
 	}
 	// Cache the incoming role. A shared row can move between collections
 	// and need a different role even when its AXNode hasn't changed.
+	if e.key.id != "" && len(m.rel.targetToHosts[e.key]) > 0 {
+		if e.source == nil || accesskitDirectNameFrom(e.source, e.node) != accesskitDirectNameFrom(source, n) {
+			rf.markDirtyTarget(e.key)
+		}
+	}
 	e.source, e.node = source, n
+	if hasDeclarableRelation(source, n.role) {
+		m.syncRelationHostIndex(e, source, n.role)
+		rf.visitedHosts = append(rf.visitedHosts, e.node.id)
+	} else if m.rel.hosts[e.node.id] != nil {
+		m.removeRelationHostIndex(e)
+	}
 }
 
 // edgeAxis reports whether a scroll container's visit can skip the children
@@ -638,7 +688,7 @@ func (m *mapper) edgeAxis(e *entry, source *platform.AXNode, clip rect, eligible
 // the same side of each edge as before, so its clipped bounds, and with
 // them its subtree's, are unchanged; its entry and the container's child
 // list stay as they are.
-func (m *mapper) visitEdges(e *entry, source *platform.AXNode, clip rect, axis int, collection collectionContext, labelAsValue bool, result *treeUpdate, removed *[]uint64) {
+func (m *mapper) visitEdges(e *entry, source *platform.AXNode, clip rect, axis int, collection collectionContext, labelAsValue bool, result *treeUpdate, removed *[]uint64, rf *relFrameState) {
 	was0, was1 := e.scroll.clip.edges(axis)
 	now0, now1 := clip.edges(axis)
 	e.scroll.clip = clip
@@ -660,7 +710,7 @@ func (m *mapper) visitEdges(e *entry, source *platform.AXNode, clip rect, axis i
 			if start, _ := childBounds(c).edges(axis); start > band[1] {
 				break
 			}
-			m.visit(m.child(e.node.id, i, c), c, clip, collection, tablePosition{}, labelAsValue, result, removed)
+			m.visit(m.child(e.node.id, i, c), c, clip, collection, tablePosition{}, labelAsValue, result, removed, rf)
 		}
 	}
 }
@@ -758,17 +808,245 @@ func (h *tableHeaders) reuse(previous *tableHeaders) *tableHeaders {
 	return h
 }
 
-func (m *mapper) retire(id uint64) {
+func (m *mapper) retire(id uint64, rf *relFrameState) {
 	e := m.byID[id]
 	if e == nil || e.generation == m.generation {
 		return // a later visit found this node under another parent
 	}
 	for _, child := range e.node.children {
-		m.retire(child)
+		m.retire(child, rf)
+	}
+	if m.rel.hosts[id] != nil {
+		m.removeRelationHostIndex(e)
+	}
+	if e.key.id != "" && len(m.rel.targetToHosts[e.key]) > 0 {
+		rf.markDirtyTarget(e.key)
 	}
 	delete(m.byID, id)
 	delete(m.byKey, e.key)
 	if m.textFields != nil && hasFieldText(e.source) {
 		delete(m.textFields, id)
 	}
+}
+
+func (m *mapper) ensureRelMaps() {
+	if m.rel.hosts == nil {
+		m.rel.hosts = make(map[uint64]*entry)
+	}
+	if m.rel.targetToHosts == nil {
+		m.rel.targetToHosts = make(map[nodeKey]map[uint64]struct{})
+	}
+}
+
+func wantsNativeLabelledBy(source *platform.AXNode, r role) bool {
+	if source == nil {
+		return false
+	}
+	if !source.LabelFromRelation {
+		return false
+	}
+	if len(source.LabelledByIDs) == 0 {
+		return false
+	}
+	if r == roleLabel {
+		return false
+	}
+	return true
+}
+
+func wantsNativeDescribedBy(source *platform.AXNode) bool {
+	if source == nil {
+		return false
+	}
+	if !source.DescFromRelation {
+		return false
+	}
+	return len(source.DescribedByIDs) > 0
+}
+
+func hasDeclarableRelation(source *platform.AXNode, r role) bool {
+	if wantsNativeLabelledBy(source, r) {
+		return true
+	}
+	return wantsNativeDescribedBy(source)
+}
+
+// collectDeclaredRelTargetKeys strictly respects wantsNativeLabelledBy and
+// wantsNativeDescribedBy per field (closing Codex P1-2); keys are sorted only
+// for targetToHosts reverse-index maintenance and NEVER for output order.
+func collectDeclaredRelTargetKeys(source *platform.AXNode, r role) []nodeKey {
+	var keys []nodeKey
+	if wantsNativeLabelledBy(source, r) {
+		for _, sid := range source.LabelledByIDs {
+			if sid != "" {
+				keys = append(keys, nodeKey{id: sid})
+			}
+		}
+	}
+	if wantsNativeDescribedBy(source) {
+		for _, sid := range source.DescribedByIDs {
+			if sid != "" {
+				keys = append(keys, nodeKey{id: sid})
+			}
+		}
+	}
+	if len(keys) <= 1 {
+		return keys
+	}
+	slices.SortFunc(keys, func(a, b nodeKey) int { return strings.Compare(a.id, b.id) })
+	return slices.Compact(keys)
+}
+
+func (m *mapper) syncRelationHostIndex(e *entry, source *platform.AXNode, r role) {
+	m.ensureRelMaps()
+	nextKeys := collectDeclaredRelTargetKeys(source, r)
+	if m.rel.hosts[e.node.id] == e && slices.Equal(e.relTargetKeys, nextKeys) {
+		return
+	}
+	for _, oldKey := range e.relTargetKeys {
+		if subs := m.rel.targetToHosts[oldKey]; subs != nil {
+			delete(subs, e.node.id)
+			if len(subs) == 0 {
+				delete(m.rel.targetToHosts, oldKey)
+			}
+		}
+	}
+	for _, key := range nextKeys {
+		subs := m.rel.targetToHosts[key]
+		if subs == nil {
+			subs = make(map[uint64]struct{})
+			m.rel.targetToHosts[key] = subs
+		}
+		subs[e.node.id] = struct{}{}
+	}
+	e.relTargetKeys = nextKeys
+	m.rel.hosts[e.node.id] = e
+}
+
+func (m *mapper) removeRelationHostIndex(e *entry) {
+	for _, oldKey := range e.relTargetKeys {
+		if subs := m.rel.targetToHosts[oldKey]; subs != nil {
+			delete(subs, e.node.id)
+			if len(subs) == 0 {
+				delete(m.rel.targetToHosts, oldKey)
+			}
+		}
+	}
+	e.relTargetKeys = nil
+	e.relLabelNames = nil
+	delete(m.rel.hosts, e.node.id)
+}
+
+func accesskitDirectNameFrom(source *platform.AXNode, n node) string {
+	if source == nil {
+		return ""
+	}
+	if source.LabelFromRelation {
+		return ""
+	}
+	if n.role == roleLabel {
+		// Disassembly of accesskit_consumer 0.23.2 (0xff1c cmp w8, #0x3):
+		// Role::Label reads Node::value() exclusively, never Node::label().
+		if n.value == "" {
+			return ""
+		}
+		if n.value != source.Label {
+			return ""
+		}
+		return n.value
+	}
+	return n.label
+}
+
+func accesskitDirectName(target *entry) string {
+	if target == nil {
+		return ""
+	}
+	return accesskitDirectNameFrom(target.source, target.node)
+}
+
+// resolveAccessKitRelationList walks ids in declaration order and filters out
+// empty, missing, self-referential, nameless, or duplicate targets item-by-item
+// (aligning with ADR-104:234-238 and Core evalRefList; closing Codex P1-3).
+// It falls back to scalar only when ZERO surviving valid targets remain.
+func (m *mapper) resolveAccessKitRelationList(host *entry, ids []string) (outIDs []uint64, outNames []string, ok bool) {
+	outIDs = make([]uint64, 0, len(ids))
+	outNames = make([]string, 0, len(ids))
+	for _, sid := range ids {
+		if sid == "" {
+			continue
+		}
+		target := m.byKey[nodeKey{id: sid}]
+		if target == nil {
+			continue
+		}
+		if target.node.id == host.node.id {
+			continue
+		}
+		name := accesskitDirectName(target)
+		if name == "" {
+			continue
+		}
+		if slices.Contains(outIDs, target.node.id) {
+			continue
+		}
+		outIDs = append(outIDs, target.node.id)
+		outNames = append(outNames, name)
+	}
+	if len(outIDs) == 0 {
+		return nil, nil, false
+	}
+	return outIDs, outNames, true
+}
+
+func (m *mapper) resolveRelations(rf *relFrameState, result *treeUpdate) {
+	if len(rf.visitedHosts) == 0 && len(rf.dirtyTargets) == 0 {
+		m.rel.lastResolved = 0
+		return
+	}
+	candidates := make([]uint64, 0, len(rf.visitedHosts))
+	candidates = append(candidates, rf.visitedHosts...)
+	for key := range rf.dirtyTargets {
+		for hostID := range m.rel.targetToHosts[key] {
+			candidates = append(candidates, hostID)
+		}
+	}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+	resolved := 0
+	for _, hostID := range candidates {
+		e := m.rel.hosts[hostID]
+		if e == nil || e.source == nil {
+			continue
+		}
+		resolved++
+		var wantLabelledBy []uint64
+		var wantLabelNames []string
+		wantLabel := e.source.Label
+		if wantsNativeLabelledBy(e.source, e.node.role) {
+			if ids, names, ok := m.resolveAccessKitRelationList(e, e.source.LabelledByIDs); ok {
+				wantLabelledBy = ids
+				wantLabelNames = names
+				wantLabel = ""
+			}
+		}
+		var wantDescribedBy []uint64
+		if wantsNativeDescribedBy(e.source) {
+			if ids, _, ok := m.resolveAccessKitRelationList(e, e.source.DescribedByIDs); ok {
+				wantDescribedBy = ids
+			}
+		}
+		changed := !slices.Equal(e.node.labelledBy, wantLabelledBy) ||
+			!slices.Equal(e.relLabelNames, wantLabelNames) ||
+			e.node.label != wantLabel ||
+			!slices.Equal(e.node.describedBy, wantDescribedBy)
+		if changed {
+			e.node.labelledBy = wantLabelledBy
+			e.relLabelNames = wantLabelNames
+			e.node.label = wantLabel
+			e.node.describedBy = wantDescribedBy
+			result.setMappedNode(e.node, len(result.nodes), true)
+		}
+	}
+	m.rel.lastResolved = resolved
 }

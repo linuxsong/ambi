@@ -1379,9 +1379,9 @@ func TestGraphemeWindowBoundaryAndFallback(t *testing.T) {
 	}
 
 	// 1. Inline stack capacity threshold: cap (128 runes) vs cap+1 (129 runes).
-	atCap := "a" + strings.Repeat("\u0301", graphemeInlineCap-2) + "b"
-	overCap := "a" + strings.Repeat("\u0301", graphemeInlineCap-1) + "b"
-	if utf8.RuneCountInString(atCap) != graphemeInlineCap || utf8.RuneCountInString(overCap) != graphemeInlineCap+1 {
+	atCap := "a" + strings.Repeat("\u0301", 128-2) + "b"
+	overCap := "a" + strings.Repeat("\u0301", 128-1) + "b"
+	if utf8.RuneCountInString(atCap) != 128 || utf8.RuneCountInString(overCap) != 129 {
 		t.Fatalf("unexpected test rune counts")
 	}
 	checkMatchesFull(t, "inlineCap", atCap)

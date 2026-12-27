@@ -703,3 +703,145 @@ func TestPlainTextSteadyZeroRegression(t *testing.T) {
 			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
 	}
 }
+
+func TestWithSemanticsRelationsHoverSwitchZeroAllocs(t *testing.T) {
+	hoverStyle := NewStyle().Width(100).Height(40).Background(RGB(0x202020)).
+		Hover(NewStyle().Background(RGB(0x804020)).Build()).
+		Build()
+	lblRef, descRef := NewRef(), NewRef()
+	rootEl := Row(
+		Text("Email").Ref(lblRef),
+		Text("Work address").Ref(descRef),
+		WithSemantics(
+			NewSemantics().Role(RoleTextField).LabelledBy(lblRef).DescribedBy(descRef).Build(),
+			Div().ID("field").Style(hoverStyle),
+		),
+		Div().ID("other").Style(hoverStyle),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                400,
+		Height:               300,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	_ = hc.win.pipeline.tree.ensureAXExported()
+
+	pipe := hc.win.pipeline
+	ptA := Point{X: 50, Y: 20}
+	ptB := Point{X: 150, Y: 20}
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptB})
+	pipe.runFrame()
+
+	toB := false
+	revBefore := pipe.tree.sem.tree.Rev()
+	allocs := testing.AllocsPerRun(100, func() {
+		toB = !toB
+		pt := ptA
+		if toB {
+			pt = ptB
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe.runFrame()
+	})
+	if allocs != 0 {
+		t.Fatalf("WithSemantics relations hover switch allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.tree.sem.tree.Rev() != revBefore {
+		t.Fatalf("hover paint-only switch bumped SemanticTree.Rev: %d -> %d", revBefore, pipe.tree.sem.tree.Rev())
+	}
+}
+
+func TestEvalHostRelationsAndMatchZeroAllocs(t *testing.T) {
+	r1, r2, r3, r4 := NewRef(), NewRef(), NewRef(), NewRef()
+	tStore := newTreeStore(NewApp())
+	tStore.refs = map[*Ref]NodeID{r1: 1, r2: 2, r3: 3, r4: 4}
+	host := &RenderNode{id: 10}
+	spec := &semanticsSpec{
+		labelledBy:  makeSemRefList([]*Ref{r1, r2, r3, r4}),
+		describedBy: makeSemRefList([]*Ref{r1}),
+	}
+	// 1 non-empty + 3 empty text targets within cap=4 stack buffer => strict 0 allocs/op.
+	relTargets := map[NodeID]resolvedRelTarget{
+		1: {axID: "t1", text: "One"},
+		2: {axID: "t2", text: ""},
+		3: {axID: "t3", text: ""},
+		4: {axID: "t4", text: ""},
+	}
+	// Guard paths.
+	var guardOut resolvedHostRel
+	evalHostRelations(tStore, nil, spec, relTargets, &guardOut)
+	evalHostRelations(tStore, &RenderNode{flags: flagRedacted}, spec, relTargets, &guardOut)
+	evalHostRelations(tStore, host, nil, relTargets, &guardOut)
+	evalHostRelations(tStore, host, spec, nil, &guardOut)
+
+	cached := &semNode{
+		present:     semHasLabelledBy | semHasDescribedBy,
+		label:       "One",
+		description: "One",
+		flags:       semFlagLabelFromRelation | semFlagDescFromRelation,
+		rare: &semNodeRare{
+			labelledByIDs:  []string{"t1", "t2", "t3", "t4"},
+			describedByIDs: []string{"t1"},
+		},
+	}
+	var rel resolvedHostRel
+	allocs := testing.AllocsPerRun(200, func() {
+		rel = resolvedHostRel{}
+		evalHostRelations(tStore, host, spec, relTargets, &rel)
+		if !semNodeRelationsMatch(cached, false, false, false, &rel) {
+			t.Fatal("expected cached match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("evalHostRelations + semNodeRelationsMatch fast path allocated %v allocs/op, want 0", allocs)
+	}
+}
+
+func TestEvalHostRelationsMultiTextAndOverflowSlowPaths(t *testing.T) {
+	r1, r2, r3, r4, r5 := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	tStore := newTreeStore(NewApp())
+	tStore.refs = map[*Ref]NodeID{r1: 1, r2: 2, r3: 3, r4: 4, r5: 5}
+	host := &RenderNode{id: 10}
+	spec := &semanticsSpec{
+		labelledBy: makeSemRefList([]*Ref{r1, r2, r3, r4, r5}),
+	}
+	relTargets := map[NodeID]resolvedRelTarget{
+		1: {axID: "t1", text: "One"},
+		2: {axID: "t2", text: "Two", private: true},
+		3: {axID: "t3", text: "Three"},
+		4: {axID: "t4", text: "Four"},
+		5: {axID: "t5", text: "Five"},
+	}
+	var out resolvedHostRel
+	evalHostRelations(tStore, host, spec, relTargets, &out)
+	if len(out.labelledByIDs) != 5 || out.derivedLabel != "One Two Three Four Five" || !out.derivedLabelPriv {
+		t.Fatalf("cap+1=5 overflow slow path wrong: ids=%v label=%q priv=%v", out.labelledByIDs, out.derivedLabel, out.derivedLabelPriv)
+	}
+	// Duplicate and self-referential skipping.
+	specDup := &semanticsSpec{
+		labelledBy: makeSemRefList([]*Ref{r1, r2}),
+	}
+	tStore.refs[r2] = 10 // self
+	var dupOut resolvedHostRel
+	evalHostRelations(tStore, host, specDup, relTargets, &dupOut)
+	if len(dupOut.labelledByIDs) != 1 || dupOut.derivedLabel != "One" {
+		t.Fatalf("self-skip wrong: %+v", dupOut)
+	}
+	// Duplicate axID mapped from two different NodeIDs.
+	tStore.refs[r2] = 2
+	relTargetsDup := map[NodeID]resolvedRelTarget{
+		1: {axID: "same", text: "One"},
+		2: {axID: "same", text: "Two"},
+	}
+	var dupIDOut resolvedHostRel
+	evalHostRelations(tStore, host, specDup, relTargetsDup, &dupIDOut)
+	if len(dupIDOut.labelledByIDs) != 1 || dupIDOut.derivedLabel != "One" {
+		t.Fatalf("dup axID skip wrong: %+v", dupIDOut)
+	}
+}

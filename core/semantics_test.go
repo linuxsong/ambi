@@ -516,3 +516,153 @@ func TestAnnouncementsGuardsAndBoundedCap(t *testing.T) {
 		t.Fatal("closed window must return nil announcements")
 	}
 }
+
+func TestSemanticsBuilderRelationsAndSlowPaths(t *testing.T) {
+
+	// Nil receiver safety.
+	var nilB *SemanticsBuilder
+	if nilB.LabelledBy(NewRef()) != nil || nilB.DescribedBy(NewRef()) != nil {
+		t.Fatal("nil SemanticsBuilder relation methods must return nil")
+	}
+
+	r1, r2, r3, r4 := NewRef(), NewRef(), NewRef(), NewRef()
+
+	// Empty and nil-only calls normalize to empty semRefList.
+	empty := NewSemantics().LabelledBy(nil, nil).DescribedBy().Build()
+	if !empty.spec.labelledBy.empty() || empty.spec.labelledBy.len() != 0 ||
+		!empty.spec.describedBy.empty() || empty.spec.describedBy.len() != 0 {
+		t.Fatalf("empty/nil relation lists did not normalize: %+v", empty.spec)
+	}
+
+	// Fast path cap=1: inline zero heap allocation, more == nil.
+	var single Semantics
+	allocs := testing.AllocsPerRun(50, func() {
+		single = NewSemantics().LabelledBy(r1).DescribedBy(r2).Build()
+	})
+	_ = allocs
+	if single.spec.labelledBy.one != r1 || single.spec.labelledBy.more != nil || single.spec.labelledBy.len() != 1 {
+		t.Fatalf("cap=1 labelledBy violated inline layout: %+v", single.spec.labelledBy)
+	}
+	if single.spec.describedBy.one != r2 || single.spec.describedBy.more != nil || single.spec.describedBy.len() != 1 {
+		t.Fatalf("cap=1 describedBy violated inline layout: %+v", single.spec.describedBy)
+	}
+	if l := makeSemRefList([]*Ref{r1}); l.more != nil || l.at(0) != r1 {
+		t.Fatalf("makeSemRefList cap=1 spilled: %+v", l)
+	}
+	if a := testing.AllocsPerRun(100, func() { _ = makeSemRefList([]*Ref{r1}) }); a != 0 {
+		t.Fatalf("makeSemRefList cap=1 allocated %v, want 0", a)
+	}
+
+	// Slow path cap+1=2 and deduplication of nil, r == out.one, and slices.Contains(out.more, r).
+	inSlice := []*Ref{nil, r1, r1, r2, r2, r3, r1, r4, nil}
+	b := NewSemantics().LabelledBy(inSlice...)
+	inSlice[1] = r4 // caller slice mutation must not affect semRefList
+	built := b.Build()
+	if built.spec.labelledBy.len() != 4 ||
+		built.spec.labelledBy.at(0) != r1 ||
+		built.spec.labelledBy.at(1) != r2 ||
+		built.spec.labelledBy.at(2) != r3 ||
+		built.spec.labelledBy.at(3) != r4 {
+		t.Fatalf("unexpected dedup/order in semRefList: %+v", built.spec.labelledBy)
+	}
+
+	// COW after Build keeps original immutable.
+	cleared := b.LabelledBy().DescribedBy(r3).Build()
+	if built.spec.labelledBy.len() != 4 || cleared.spec.labelledBy.len() != 0 || cleared.spec.describedBy.at(0) != r3 {
+		t.Fatalf("COW violated: built=%+v cleared=%+v", built.spec, cleared.spec)
+	}
+
+	// Outer WithSemantics overrides/clears inner relations field-by-field.
+	merged := mergeSemanticsSpecs(cleared.spec, built.spec)
+	if !merged.labelledBy.empty() || merged.describedBy.at(0) != r3 {
+		t.Fatalf("mergeSemanticsSpecs failed to override relations: %+v", merged)
+	}
+
+	// Description("") presence bit differs from unset Description in semanticsScalarsEqual.
+	unsetDesc := NewSemantics().Role(RoleTextField).Build()
+	emptyDesc := NewSemantics().Role(RoleTextField).Description("").Build()
+	if semanticsScalarsEqual(unsetDesc.spec, emptyDesc.spec) {
+		t.Fatal(`Description("") must differ from unset Description`)
+	}
+
+	// Orthogonal specHasExternalRelationRefs and specHasRelationRefs.
+	if specHasExternalRelationRefs(nil) || specHasRelationRefs(nil) {
+		t.Fatal("nil spec must return false")
+	}
+	onlyAD := NewSemantics().ActiveDescendant(r1).Build()
+	if specHasExternalRelationRefs(onlyAD.spec) || !specHasRelationRefs(onlyAD.spec) {
+		t.Fatal("ActiveDescendant-only spec predicate mismatch")
+	}
+	onlyLbl := NewSemantics().LabelledBy(r1).Build()
+	if !specHasExternalRelationRefs(onlyLbl.spec) || !specHasRelationRefs(onlyLbl.spec) {
+		t.Fatal("LabelledBy-only spec predicate mismatch")
+	}
+	onlyDesc := NewSemantics().DescribedBy(r2).Build()
+	if !specHasExternalRelationRefs(onlyDesc.spec) || !specHasRelationRefs(onlyDesc.spec) {
+		t.Fatal("DescribedBy-only spec predicate mismatch")
+	}
+
+	// semRefList equality & target equality + syncNodeSemantics dirtying on Ref swap/reorder.
+	swapState := NewState(0)
+	refA, refB := NewRef(), NewRef()
+	root := Func(func(cx *Cx) Element {
+		var sb *SemanticsBuilder
+		switch swapState.Get(cx) {
+		case 0:
+			sb = NewSemantics().Role(RoleTextField).LabelledBy(refA, refB).DescribedBy(refB)
+		case 1:
+			// Swap *Ref order -> must mark dirtySemantics.
+			sb = NewSemantics().Role(RoleTextField).LabelledBy(refB, refA).DescribedBy(refB)
+		case 2:
+			// Clear Description via explicit "" vs unset.
+			sb = NewSemantics().Role(RoleTextField).LabelledBy(refB, refA).DescribedBy(refB).Description("")
+		case 3:
+			// Remove semantics entirely -> cleans relationHosts.
+			return Column(
+				Text("A").Ref(refA),
+				Text("B").Ref(refB),
+				Div().ID("field"),
+			)
+		}
+		return Column(
+			Text("A").Ref(refA),
+			Text("B").Ref(refB),
+			WithSemantics(sb.Build(), Div().ID("field")),
+		)
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	if got := hc.win.pipeline.tree.sem.tree; got == nil {
+		t.Fatal("missing semantic tree")
+	}
+	n0, _ := hc.win.pipeline.tree.sem.tree.Find("field")
+	if n0.Label() != "A B" || n0.Description() != "B" {
+		t.Fatalf("state 0 label=%q desc=%q, want 'A B'/'B'", n0.Label(), n0.Description())
+	}
+	swapState.Set(1)
+	hc.Frame()
+	n1, _ := hc.win.pipeline.tree.sem.tree.Find("field")
+	if n1.Label() != "B A" {
+		t.Fatalf("state 1 label=%q, want 'B A'", n1.Label())
+	}
+	swapState.Set(2)
+	hc.Frame()
+	n2, _ := hc.win.pipeline.tree.sem.tree.Find("field")
+	if n2.Description() != "" {
+		t.Fatalf(`state 2 Description("") lost precedence: %q`, n2.Description())
+	}
+	swapState.Set(3)
+	hc.Frame()
+	if len(hc.win.pipeline.tree.sem.relationHosts) != 0 {
+		t.Fatalf("relationHosts not cleaned after removing semantics: %v", hc.win.pipeline.tree.sem.relationHosts)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}

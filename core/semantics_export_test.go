@@ -1595,7 +1595,7 @@ func TestAnonymousActiveDescendantCommittedAliasAndIncrementalCache(t *testing.T
 		tree.ids.pathByID[id1] = "div"
 		tree.ids.pathByID[id2] = "div#2"
 		tree.ids.semNodeByID[anonActiveDescPrefix+"div"] = tree.ids.semNodeByID["host1"]
-		gotMap := computeAnonActiveDescMap(tree)
+		gotMap := computeAnonRelationAliasMap(tree)
 		delete(tree.ids.semNodeByID, anonActiveDescPrefix+"div")
 		tree.ids.pathByID[id1], tree.ids.pathByID[id2] = origP1, origP2
 		if gotMap[id1] != anonActiveDescPrefix+"div#3" || gotMap[id2] != anonActiveDescPrefix+"div#2" {
@@ -1953,5 +1953,826 @@ func TestSemanticsFlagBitOwnershipAndHighBitHashOracle(t *testing.T) {
 	axScroll := buildAXNodeWithChildren(scrollSN, nil, nil)
 	if !axScroll.Scroller || !axScroll.Editable {
 		t.Fatalf("buildAXNodeWithChildren failed to map Scroller/Editable: %+v", axScroll)
+	}
+}
+
+func TestSemanticsRelationsDerivationAndPrecedence(t *testing.T) {
+	lblRef, descRef, paraRef, grpRef, bareDivRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	emptyLblRef, privRef := NewRef(), NewRef()
+	root := Column(
+		Text("Email").Ref(lblRef),
+		Text("Enter work email").Ref(descRef),
+		WithSemantics(NewSemantics().Role(RoleParagraph).Build(), Div().Ref(paraRef).Children(Text("Required"))),
+		WithSemantics(NewSemantics().Role(RoleGroup).Build(), Row(Text("Org"), WithSemantics(NewSemantics().Hidden(true).Build(), Text(" *"))).Ref(grpRef)),
+		Div().Ref(bareDivRef),
+		WithSemantics(NewSemantics().Label("").Build(), Text("Ignored").Ref(emptyLblRef)),
+		WithSemantics(NewSemantics().Label("Secret Name").Build(), Div().ID("priv-src").Private().Ref(privRef)),
+		// Explicit Label("") / Description("") win over relations.
+		WithSemantics(NewSemantics().Role(RoleTextField).Label("").Description("").LabelledBy(lblRef).DescribedBy(descRef).Build(), Div().ID("explicit-empty")),
+		// Paragraph/group/bare-div/empty-label targets.
+		WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(paraRef, bareDivRef, emptyLblRef).DescribedBy(grpRef).Build(), Div().ID("container-host")),
+		// Landmark link host tested via white-box applySemNodeTextAndProps below.
+		// Landmark region exposed via relation-derived label.
+		WithSemantics(NewSemantics().Role(RoleRegion).LabelledBy(lblRef).Build(), Div().ID("region-rel")),
+		// Direct TextLink target as label source.
+		WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(privRef).Build(), Div().ID("priv-host")),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	axRoot := tree.ensureAXExported()
+	st := tree.sem.tree
+
+	ee, _ := st.Find("explicit-empty")
+	if ee.Label() != "" || ee.Description() != "" || ee.LabelledByIDCount() != 1 || ee.DescribedByIDCount() != 1 {
+		t.Fatalf("explicit empty override failed: label=%q desc=%q lbl=%d desc=%d", ee.Label(), ee.Description(), ee.LabelledByIDCount(), ee.DescribedByIDCount())
+	}
+	eeAX := findAXByID(axRoot, "explicit-empty")
+	if eeAX == nil || eeAX.LabelFromRelation || eeAX.DescFromRelation {
+		t.Fatalf("explicit empty AX flags wrong: %+v", eeAX)
+	}
+
+	ch, _ := st.Find("container-host")
+	if ch.Label() != "Required" || ch.Description() != "Org" || ch.LabelledByIDCount() != 2 || ch.DescribedByIDCount() != 1 {
+		t.Fatalf("container-host unexpected: label=%q desc=%q lbl=%d desc=%d", ch.Label(), ch.Description(), ch.LabelledByIDCount(), ch.DescribedByIDCount())
+	}
+	chAX := findAXByID(axRoot, "container-host")
+	if chAX == nil || !chAX.LabelFromRelation || !chAX.DescFromRelation {
+		t.Fatalf("container-host AX relation flags missing: %+v", chAX)
+	}
+	bridge := projectAXToBridge(chAX)
+	if !slices.Equal(bridge.LabelledBy, chAX.LabelledByIDs) || !slices.Equal(bridge.DescribedBy, chAX.DescribedByIDs) {
+		t.Fatalf("projectAXToBridge failed to copy relation IDs")
+	}
+	if len(bridge.LabelledBy) > 0 {
+		bridge.LabelledBy[0] = "mutated"
+		if chAX.LabelledByIDs[0] == "mutated" {
+			t.Fatal("projectAXToBridge did not clone LabelledBy")
+		}
+	}
+
+	// TextLink href preserved symmetrically with explicit Value(...) override (4 combinations).
+	linkRN := &RenderNode{kind: kindTextLink, cold: &nodeCold{textLink: &textLinkCold{label: "OldLabel", href: "https://a.example"}}}
+	relDocs := &resolvedHostRel{labelledByIDs: []string{"docs"}, derivedLabel: "Docs", derivedLabelPriv: true}
+	var sn1, sn2, sn3, sn4 semNode
+	applySemNodeTextAndProps(&sn1, linkRN, nil, RoleLink, relDocs)
+	if sn1.label != "Docs" || sn1.value != "https://a.example" || sn1.flags&(semFlagLabelFromRelation|semFlagLabelDerivedPrivate) != (semFlagLabelFromRelation|semFlagLabelDerivedPrivate) {
+		t.Fatalf("link-rel-href = (%q, %q, %#x)", sn1.label, sn1.value, sn1.flags)
+	}
+	specVal := NewSemantics().Value("custom-val").Build().spec
+	applySemNodeTextAndProps(&sn2, linkRN, specVal, RoleLink, relDocs)
+	if sn2.label != "Docs" || sn2.value != "custom-val" {
+		t.Fatalf("link-rel-val = (%q, %q)", sn2.label, sn2.value)
+	}
+	applySemNodeTextAndProps(&sn3, linkRN, nil, RoleLink, nil)
+	if sn3.label != "OldLabel" || sn3.value != "https://a.example" {
+		t.Fatalf("link-plain = (%q, %q)", sn3.label, sn3.value)
+	}
+	applySemNodeTextAndProps(&sn4, linkRN, specVal, RoleLink, nil)
+	if sn4.label != "OldLabel" || sn4.value != "custom-val" {
+		t.Fatalf("link-plain-val = (%q, %q)", sn4.label, sn4.value)
+	}
+
+	rg, _ := st.Find("region-rel")
+	if rg.Role() != RoleRegion || rg.Label() != "Email" {
+		t.Fatalf("region-rel = (%v, %q)", rg.Role(), rg.Label())
+	}
+
+	// TextLink as target of extractDirectRelationText (both public and private).
+	if txt, priv := extractDirectRelationText(linkRN); txt != "OldLabel" || priv {
+		t.Fatalf("extractDirectRelationText(linkRN) = (%q, %v), want (OldLabel, false)", txt, priv)
+	}
+	privLinkRN := &RenderNode{kind: kindTextLink, flags: flagPrivate, cold: &nodeCold{textLink: &textLinkCold{label: "SecretLink", href: "https://s.example"}}}
+	if txt, priv := extractDirectRelationText(privLinkRN); txt != "SecretLink" || !priv {
+		t.Fatalf("extractDirectRelationText(privLinkRN) = (%q, %v), want (SecretLink, true)", txt, priv)
+	}
+
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func TestSemNodeRelationsMatchRedactedAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// Exercise every single-condition branch of nodeIsSemRedacted (D3612).
+	if nodeIsSemRedacted(nil) {
+		t.Fatal("nil node must not be redacted")
+	}
+	if !nodeIsSemRedacted(&RenderNode{flags: flagRedacted}) {
+		t.Fatal("flagRedacted node must be redacted")
+	}
+	if nodeIsSemRedacted(&RenderNode{kind: kindDiv}) {
+		t.Fatal("plain div must not be redacted")
+	}
+	if nodeIsSemRedacted(&RenderNode{kind: kindText}) {
+		t.Fatal("text without cold must not be redacted")
+	}
+	if nodeIsSemRedacted(&RenderNode{kind: kindText, cold: &nodeCold{}}) {
+		t.Fatal("text without textCold must not be redacted")
+	}
+	if nodeIsSemRedacted(&RenderNode{kind: kindText, cold: &nodeCold{text: &textCold{redacted: false}}}) {
+		t.Fatal("unredacted text must not be redacted")
+	}
+	if !nodeIsSemRedacted(&RenderNode{kind: kindText, cold: &nodeCold{text: &textCold{redacted: true}}}) {
+		t.Fatal("redacted text must be redacted")
+	}
+	if extractDirectRelationTextNil, _ := extractDirectRelationText(nil); extractDirectRelationTextNil != "" {
+		t.Fatal("nil extractDirectRelationText must return empty")
+	}
+	if txt, _ := extractDirectRelationText(&RenderNode{kind: kindTextLink}); txt != "" {
+		t.Fatal("empty textLink must return empty")
+	}
+	if txt, _ := extractDirectRelationText(&RenderNode{kind: kindDiv}); txt != "" {
+		t.Fatal("empty div must return empty")
+	}
+	if txt, _ := extractDirectRelationText(&RenderNode{kind: kindText}); txt != "" {
+		t.Fatal("empty text must return empty")
+	}
+
+	// Exercise every single-condition guard in semNodeMatchesFullRedaction (15 branches).
+	if semNodeMatchesFullRedaction(nil) {
+		t.Fatal("nil must return false")
+	}
+	if !semNodeMatchesFullRedaction(&semNode{}) {
+		t.Fatal("clean redacted node with nil rare must match")
+	}
+	if !semNodeMatchesFullRedaction(&semNode{present: semHasIndex, rare: &semNodeRare{index: 1}}) {
+		t.Fatal("redacted node preserving index rare must match")
+	}
+	badRedacted := []*semNode{
+		{label: "x"},
+		{value: "x"},
+		{valueText: "x"},
+		{description: "x"},
+		{placeholder: "x"},
+		{present: semHasRange},
+		{flags: semFlagLabelFromRelation},
+		{rare: &semNodeRare{}}, // empty rare shell
+		{present: semHasIndex, rare: &semNodeRare{minVal: 1}},
+		{present: semHasIndex, rare: &semNodeRare{maxVal: 1}},
+		{present: semHasIndex, rare: &semNodeRare{inlineSemantics: []InlineSemanticSpan{{Start: 0, End: 1, Role: SpanRoleCode}}}},
+		{present: semHasIndex, rare: &semNodeRare{labelledByIDs: []string{"a"}}},
+		{present: semHasIndex, rare: &semNodeRare{describedByIDs: []string{"b"}}},
+	}
+	for i, sn := range badRedacted {
+		if semNodeMatchesFullRedaction(sn) {
+			t.Fatalf("badRedacted[%d] unexpectedly matched full redaction", i)
+		}
+	}
+
+	// Exercise every single-condition guard in semNodeRelationsMatch.
+	if !semNodeRelationsMatch(&semNode{}, true, false, false, nil) {
+		t.Fatal("hostRedacted clean node must match")
+	}
+	if semNodeRelationsMatch(nil, false, false, false, &resolvedHostRel{}) {
+		t.Fatal("nil cachedSem must return false")
+	}
+	if semNodeRelationsMatch(&semNode{}, false, false, false, nil) {
+		t.Fatal("nil rel must return false")
+	}
+	if semNodeRelationsMatch(&semNode{present: semHasLabelledBy}, false, false, false, &resolvedHostRel{}) {
+		t.Fatal("labelledBy presence mismatch must return false")
+	}
+	if semNodeRelationsMatch(&semNode{present: semHasDescribedBy}, false, false, false, &resolvedHostRel{}) {
+		t.Fatal("describedBy presence mismatch must return false")
+	}
+	relLbl := &resolvedHostRel{labelledByIDs: []string{"a"}, derivedLabel: "L", derivedLabelPriv: true}
+	relDesc := &resolvedHostRel{describedByIDs: []string{"b"}, derivedDesc: "D", derivedDescPriv: true}
+	if semNodeRelationsMatch(&semNode{present: semHasLabelledBy, rare: &semNodeRare{labelledByIDs: []string{"z"}}}, false, false, false, relLbl) {
+		t.Fatal("labelledBy ID mismatch must return false")
+	}
+	if semNodeRelationsMatch(&semNode{present: semHasDescribedBy, rare: &semNodeRare{describedByIDs: []string{"z"}}}, false, false, false, relDesc) {
+		t.Fatal("describedBy ID mismatch must return false")
+	}
+	if semNodeRelationsMatch(&semNode{present: semHasLabelledBy, rare: &semNodeRare{labelledByIDs: []string{"a"}}}, false, false, false, relLbl) {
+		t.Fatal("flags mismatch must return false")
+	}
+	matchLbl := &semNode{
+		present: semHasLabelledBy,
+		label:   "L",
+		flags:   semFlagLabelFromRelation | semFlagLabelDerivedPrivate,
+		rare:    &semNodeRare{labelledByIDs: []string{"a"}},
+	}
+	if !semNodeRelationsMatch(matchLbl, false, false, false, relLbl) {
+		t.Fatal("matching labelledBy node failed")
+	}
+	badLblText := *matchLbl
+	badLblText.label = "Wrong"
+	if semNodeRelationsMatch(&badLblText, false, false, false, relLbl) {
+		t.Fatal("mismatched derivedLabel must return false")
+	}
+	matchDesc := &semNode{
+		present:     semHasDescribedBy,
+		description: "D",
+		flags:       semFlagDescFromRelation | semFlagDescDerivedPrivate,
+		rare:        &semNodeRare{describedByIDs: []string{"b"}},
+	}
+	if !semNodeRelationsMatch(matchDesc, false, false, false, relDesc) {
+		t.Fatal("matching describedBy node failed")
+	}
+	badDescText := *matchDesc
+	badDescText.description = "Wrong"
+	if semNodeRelationsMatch(&badDescText, false, false, false, relDesc) {
+		t.Fatal("mismatched derivedDesc must return false")
+	}
+
+	// Ensure semNodeNeedsRedaction handles nil and derived private flags.
+	if semNodeNeedsRedaction(nil) {
+		t.Fatal("nil semNode must not need redaction")
+	}
+	if !semNodeNeedsRedaction(&semNode{flags: semFlagLabelDerivedPrivate}) {
+		t.Fatal("semFlagLabelDerivedPrivate must need redaction")
+	}
+	if !semNodeNeedsRedaction(&semNode{flags: semFlagDescDerivedPrivate}) {
+		t.Fatal("semFlagDescDerivedPrivate must need redaction")
+	}
+}
+
+func TestSemanticsRelationsAnonCrossSubtreeAndOverlay(t *testing.T) {
+	sharedOptRef, relOnlyRef, ovLblRef := NewRef(), NewRef(), NewRef()
+	ovOpen := NewState(true)
+	root := Func(func(cx *Cx) Element {
+		kids := []Element{
+			WithSemantics(NewSemantics().Role(RoleOption).Label("OptA").Build(), Div().Ref(sharedOptRef)),
+			Text("HelpOnly").Ref(relOnlyRef),
+			// Explicit IDs intentionally carrying both prefixes must never collide with anon aliases.
+			WithSemantics(NewSemantics().Role(RoleButton).Label("ColliderAD").Build(), Div().ID(anonActiveDescPrefix+"~div[1]")),
+			WithSemantics(NewSemantics().Role(RoleButton).Label("ColliderRel").Build(), Div().ID(anonRelationPrefix+"~text[1]")),
+			WithSemantics(
+				NewSemantics().Role(RoleComboBox).ActiveDescendant(sharedOptRef).LabelledBy(sharedOptRef).DescribedBy(relOnlyRef).Build(),
+				Div().ID("main-host"),
+			),
+		}
+		if ovOpen.Get(cx) {
+			kids = append(kids, Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 100},
+				Content: func(*Cx) Element {
+					return WithSemantics(
+						NewSemantics().Role(RoleTextField).LabelledBy(relOnlyRef).DescribedBy(ovLblRef).Build(),
+						Div().ID("ov-host"),
+					)
+				},
+			}))
+		}
+		kids = append(kids, Text("OverlayDesc").Ref(ovLblRef))
+		return Column(kids...)
+	})
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	st := tree.sem.tree
+	host, _ := st.Find("main-host")
+	adAlias := host.ActiveDescendantID()
+	if !strings.HasPrefix(adAlias, anonActiveDescPrefix) {
+		t.Fatalf("expected Pass 1 __ambi_ad: alias, got %q", adAlias)
+	}
+	if host.LabelledByID(0) != adAlias {
+		t.Fatalf("Pass 2 must reuse Pass 1 alias %q, got %q", adAlias, host.LabelledByID(0))
+	}
+	relAlias := host.DescribedByID(0)
+	if !strings.HasPrefix(relAlias, anonRelationPrefix) {
+		t.Fatalf("expected Pass 2 __ambi_rel: alias, got %q", relAlias)
+	}
+	if _, collides := st.Find(adAlias); collides {
+		t.Fatalf("Pass 1 alias %q collided with st.byID", adAlias)
+	}
+	if _, collides := st.Find(relAlias); collides {
+		t.Fatalf("Pass 2 alias %q collided with st.byID", relAlias)
+	}
+	ovHost, ok := st.Find("ov-host")
+	if !ok || ovHost.Label() != "HelpOnly" || ovHost.Description() != "OverlayDesc" {
+		t.Fatalf("overlay cross-subtree host = (%v, %q, %q)", ok, ovHost.Label(), ovHost.Description())
+	}
+	// Closing overlay retires cross-layer host cleanly.
+	ovOpen.Set(false)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after overlay close: %v", err)
+	}
+}
+
+func TestSemanticsRelationsCycleSelfAndRedaction(t *testing.T) {
+	refA, refB, redHostRef, redTargetRef, privLblRef, privDescRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	redTarget := WithSemantics(NewSemantics().Label("HiddenRed").Build(), Div().ID("red-tgt").Ref(redTargetRef))
+	root := Column(
+		// Mutual cycle A <-> B + self-reference on A; terminates one-hop.
+		WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(refA, refB).Build(), Div().ID("cyc-a").Ref(refA)),
+		WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(refA).Build(), Div().ID("cyc-b").Ref(refB)),
+		// Redacted host clears relation IDs, flags, and anon aliases.
+		WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(redTargetRef).Build(), Div().ID("red-host").Ref(redHostRef)),
+		redTarget,
+		// Private source label/description -> D4478 A'-3 field-precise redaction without flipping host Private().
+		WithSemantics(NewSemantics().Label("SecretLabel").Build(), Div().ID("p-lbl").Private().Ref(privLblRef)),
+		WithSemantics(NewSemantics().Label("SecretDesc").Build(), Div().ID("p-desc").Private().Ref(privDescRef)),
+		WithSemantics(
+			NewSemantics().Role(RoleTextField).Value("PublicValue").LabelledBy(privLblRef).DescribedBy(privDescRef).Build(),
+			Div().ID("derived-host"),
+		),
+		// WebView with derived private label still clears Value on Redacted().
+		WithSemantics(NewSemantics().Role(RoleWebView).Value("https://wv.example").LabelledBy(privLblRef).Build(), Div().ID("wv-derived")),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	// Mark red-host and red-tgt as flagRedacted and re-export.
+	redHostRN := tree.arena.resolve(tree.refs[redHostRef])
+	redHostRN.flags |= flagRedacted
+	redTargetRN := tree.arena.resolve(tree.refs[redTargetRef])
+	redTargetRN.flags |= flagRedacted
+	tree.markDirty(redHostRN, dirtySemantics)
+	tree.markDirty(redTargetRN, dirtySemantics)
+	hc.win.pipeline.runSemanticsExportPhase(tree.rootNode(), 400, 300, true)
+
+	st := tree.sem.tree
+	cycA, _ := st.Find("cyc-a")
+	if cycA.LabelledByIDCount() != 1 || cycA.LabelledByID(0) != "cyc-b" || cycA.Label() != "" {
+		t.Fatalf("cyc-a unexpected: count=%d id=%q label=%q", cycA.LabelledByIDCount(), cycA.LabelledByID(0), cycA.Label())
+	}
+	redHost, _ := st.Find("red-host")
+	if redHost.LabelledByIDCount() != 0 || redHost.Label() != "" {
+		t.Fatalf("red-host leaked relations or label: count=%d label=%q", redHost.LabelledByIDCount(), redHost.Label())
+	}
+	// D4478 A'-3: derived host keeps Private() == false, Redacted() clears only derived text.
+	dh, _ := st.Find("derived-host")
+	if dh.Private() {
+		t.Fatal("derived-host must NOT flip Private() per D4478 A'-3")
+	}
+	if dh.Label() != "SecretLabel" || dh.Description() != "SecretDesc" || dh.Value() != "PublicValue" {
+		t.Fatalf("unredacted derived-host wrong: label=%q desc=%q val=%q", dh.Label(), dh.Description(), dh.Value())
+	}
+	redTree := st.Redacted()
+	rdh, _ := redTree.Find("derived-host")
+	if rdh.Label() != "" || rdh.Description() != "" || rdh.Value() != "PublicValue" || rdh.Private() {
+		t.Fatalf("Redacted derived-host wrong: label=%q desc=%q val=%q priv=%v", rdh.Label(), rdh.Description(), rdh.Value(), rdh.Private())
+	}
+	if rdh.LabelledByIDCount() != 1 || rdh.DescribedByIDCount() != 1 {
+		t.Fatalf("Redacted must preserve structural relation IDs: lbl=%d desc=%d", rdh.LabelledByIDCount(), rdh.DescribedByIDCount())
+	}
+	rwv, _ := redTree.Find("wv-derived")
+	if rwv.Label() != "" || rwv.Value() != "" {
+		t.Fatalf("Redacted webview leaked label or value: label=%q val=%q", rwv.Label(), rwv.Value())
+	}
+	if err := verifyRelationAndAnonInvariants(tree, st, tree.sem.axRoot, true); err != nil {
+		t.Fatalf("verifyRelationAndAnonInvariants failed: %v", err)
+	}
+}
+
+func TestProjectSemNodeRelationsAndPrefixPublicID(t *testing.T) {
+	anonLblRef, anonDescRef, pubADRef, pubRelRef, privLblRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	step := NewState(0)
+	root := Func(func(cx *Cx) Element {
+		var hostSem Semantics
+		if step.Get(cx) == 0 {
+			hostSem = NewSemantics().Role(RoleTextField).
+				LabelledBy(anonLblRef, pubADRef, privLblRef).
+				DescribedBy(anonDescRef, pubRelRef).
+				Build()
+		} else {
+			hostSem = NewSemantics().Role(RoleTextField).Build()
+		}
+		return Column(
+			Text("AnonL").Ref(anonLblRef),
+			Text("AnonD").Ref(anonDescRef),
+			WithSemantics(NewSemantics().Label("PubAD").Build(), Div().ID(anonActiveDescPrefix+"public").Ref(pubADRef)),
+			WithSemantics(NewSemantics().Label("PubRel").Build(), Div().ID(anonRelationPrefix+"public").Ref(pubRelRef)),
+			WithSemantics(NewSemantics().Label("PrivSrc").Build(), Div().ID("priv-lbl").Private().Ref(privLblRef)),
+			WithSemantics(hostSem, Div().ID("host")),
+		)
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Width: 300, Height: 200, Root: root})
+	defer hc.Close()
+
+	// Guard paths.
+	projectSemNodeRelations(nil, nil, nil)
+	projectSemNodeRelations(&semNode{}, nil, nil)
+	var snap corebridge.AgentNodeSnapshot
+	st := hc.win.pipeline.tree.sem.tree
+	host, _ := st.Find("host")
+	projectSemNodeRelations(host.n, st.byID, &snap)
+	if !slices.Equal(snap.LabelledBy, []string{anonActiveDescPrefix + "public", "priv-lbl"}) {
+		t.Fatalf("LabelledBy = %#v, want explicit prefixed public IDs without anon alias", snap.LabelledBy)
+	}
+	if !slices.Equal(snap.DescribedBy, []string{anonRelationPrefix + "public"}) {
+		t.Fatalf("DescribedBy = %#v, want explicit prefixed public ID", snap.DescribedBy)
+	}
+	if !snap.LabelDerivedPrivate || snap.DescriptionDerivedPrivate {
+		t.Fatalf("provenance flags wrong: lblPriv=%v descPriv=%v", snap.LabelDerivedPrivate, snap.DescriptionDerivedPrivate)
+	}
+
+	// Second frame clears relations on the exact same dst snapshot (unconditional overwrite).
+	step.Set(1)
+	hc.Frame()
+	st2 := hc.win.pipeline.tree.sem.tree
+	host2, _ := st2.Find("host")
+	projectSemNodeRelations(host2.n, st2.byID, &snap)
+	if snap.LabelledBy != nil || snap.DescribedBy != nil || snap.LabelDerivedPrivate || snap.DescriptionDerivedPrivate {
+		t.Fatalf("projectSemNodeRelations failed to overwrite previous snapshot: %+v", snap)
+	}
+}
+
+func TestVerifyIncrementalRelationOracleMismatches(t *testing.T) {
+	lblRef, descRef, anonRef, adRef := NewRef(), NewRef(), NewRef(), NewRef()
+	root := Column(
+		Text("PubL").ID("pub-l").Ref(lblRef),
+		Text("PubD").ID("pub-d").Ref(descRef),
+		Text("AnonT").Ref(anonRef),
+		WithSemantics(NewSemantics().Role(RoleOption).Label("Opt").Build(), Div().Ref(adRef)),
+		WithSemantics(
+			NewSemantics().Role(RoleComboBox).
+				ActiveDescendant(adRef).
+				LabelledBy(lblRef, anonRef).
+				DescribedBy(descRef).
+				Build(),
+			Div().ID("host"),
+		),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	tree := hc.win.pipeline.tree
+	axRoot := tree.ensureAXExported()
+	st := tree.sem.tree
+	host, _ := st.Find("host")
+	hostRN := tree.arena.resolve(host.n.nodeID)
+
+	// 1. compareNodeSemantics mismatch paths.
+	fakeRN := *hostRN
+	fakeCold := *hostRN.cold
+	fakeSem := *hostRN.cold.semantics
+	fakeSem.spec.labelledBy = makeSemRefList([]*Ref{descRef})
+	fakeCold.semantics = &fakeSem
+	fakeRN.cold = &fakeCold
+	idMap := map[NodeID]NodeID{hostRN.id: hostRN.id, tree.refs[lblRef]: tree.refs[lblRef], tree.refs[descRef]: tree.refs[descRef], tree.refs[anonRef]: tree.refs[anonRef], tree.refs[adRef]: tree.refs[adRef]}
+	if compareNodeSemantics("host", tree, tree, hostRN, &fakeRN, idMap) == nil {
+		t.Fatal("expected labelledBy refs mismatch")
+	}
+	fakeSem2 := *hostRN.cold.semantics
+	fakeSem2.spec.describedBy = makeSemRefList([]*Ref{lblRef})
+	fakeCold.semantics = &fakeSem2
+	if compareNodeSemantics("host", tree, tree, hostRN, &fakeRN, idMap) == nil {
+		t.Fatal("expected describedBy refs mismatch")
+	}
+	// Same refs but different target mapping in refTree.
+	refTree := newTreeStore(NewApp())
+	refTree.refs = map[*Ref]NodeID{lblRef: 99, anonRef: 98, descRef: tree.refs[descRef]}
+	if compareNodeSemantics("host", tree, refTree, hostRN, hostRN, idMap) == nil {
+		t.Fatal("expected labelledBy targets mismatch")
+	}
+	refTree2 := newTreeStore(NewApp())
+	refTree2.refs = map[*Ref]NodeID{lblRef: tree.refs[lblRef], anonRef: tree.refs[anonRef], descRef: 97}
+	if compareNodeSemantics("host", tree, refTree2, hostRN, hostRN, idMap) == nil {
+		t.Fatal("expected describedBy targets mismatch")
+	}
+
+	// 2. compareRelationHosts mismatch paths.
+	mHosts := map[NodeID]struct{}{10: {}}
+	if compareRelationHosts(mHosts, nil, map[NodeID]NodeID{10: 10}) == nil {
+		t.Fatal("expected len mismatch")
+	}
+	if compareRelationHosts(mHosts, map[NodeID]struct{}{10: {}}, nil) == nil {
+		t.Fatal("expected missing mainToRef mismatch")
+	}
+	if compareRelationHosts(mHosts, map[NodeID]struct{}{20: {}}, map[NodeID]NodeID{10: 10}) == nil {
+		t.Fatal("expected missing ref node mismatch")
+	}
+
+	// 3. checkHostExternalRelations & verifyAnonAliasMap mismatch paths.
+	origLbl := slices.Clone(host.n.rare.labelledByIDs)
+	origDesc := slices.Clone(host.n.rare.describedByIDs)
+	host.n.rare.labelledByIDs = []string{"wrong"}
+	if verifyRelationAndAnonInvariants(tree, st, axRoot, true) == nil {
+		t.Fatal("expected labelledByIDs mismatch")
+	}
+	host.n.rare.labelledByIDs = origLbl
+	host.n.rare.describedByIDs = []string{"wrong"}
+	if verifyRelationAndAnonInvariants(tree, st, axRoot, true) == nil {
+		t.Fatal("expected describedByIDs mismatch")
+	}
+	host.n.rare.describedByIDs = origDesc
+
+	// Redacted host retaining relation IDs.
+	hostRN.flags |= flagRedacted
+	if verifyRelationAndAnonInvariants(tree, st, axRoot, true) == nil {
+		t.Fatal("expected redacted host retaining relation IDs mismatch")
+	}
+	hostRN.flags &^= flagRedacted
+
+	// Prefix mismatch and st.byID collision in verifyAnonAliasMap.
+	anonNID := tree.refs[anonRef]
+	origAlias := st.anonAXIDByNode[anonNID]
+	st.anonAXIDByNode[anonNID] = "bad_prefix"
+	exported := map[NodeID]*semNode{anonNID: {nodeID: anonNID}}
+	if verifyAnonAliasMap(st, exported, nil, map[NodeID]struct{}{anonNID: {}}) == nil {
+		t.Fatal("expected bad prefix mismatch")
+	}
+	st.anonAXIDByNode[anonNID] = "pub-l"
+	if verifyAnonAliasMap(st, exported, nil, map[NodeID]struct{}{anonNID: {}}) == nil {
+		t.Fatal("expected st.byID collision mismatch")
+	}
+	st.anonAXIDByNode[anonNID] = origAlias
+
+	// 4. compareSemNodeFields & compareAXNodeFields mismatches.
+	otherSem := *host.n
+	otherRare := *host.n.rare
+	otherRare.labelledByIDs = []string{"diff"}
+	otherSem.rare = &otherRare
+	if compareSemNodeFields("host", host.n, &otherSem) == nil {
+		t.Fatal("expected semNode labelledByIDs mismatch")
+	}
+	otherRare2 := *host.n.rare
+	otherRare2.describedByIDs = []string{"diff"}
+	otherSem.rare = &otherRare2
+	if compareSemNodeFields("host", host.n, &otherSem) == nil {
+		t.Fatal("expected semNode describedByIDs mismatch")
+	}
+	hostAX := findAXByID(axRoot, "host")
+	otherAX := *hostAX
+	otherAX.LabelFromRelation = !hostAX.LabelFromRelation
+	if compareAXNodeFields("host", hostAX, &otherAX) == nil {
+		t.Fatal("expected axNode LabelFromRelation mismatch")
+	}
+	otherAX2 := *hostAX
+	otherAX2.LabelledByIDs = []string{"diff"}
+	if compareAXNodeFields("host", hostAX, &otherAX2) == nil {
+		t.Fatal("expected axNode LabelledByIDs mismatch")
+	}
+}
+
+func TestSemanticsRelationsStableReexportPointerReuse(t *testing.T) {
+	lblRef := NewRef()
+	tick := NewState(0)
+	root := Func(func(cx *Cx) Element {
+		return Column(
+			Text("StableLabel").Ref(lblRef),
+			WithSemantics(NewSemantics().Role(RoleTextField).LabelledBy(lblRef).Build(), Div().ID("host")),
+			Text("Tick "+string(rune('0'+tick.Get(cx)))).ID("tick"),
+		)
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	h0, _ := hc.win.pipeline.tree.sem.tree.Find("host")
+	tick.Set(1)
+	hc.Frame()
+	h1, _ := hc.win.pipeline.tree.sem.tree.Find("host")
+	if h0 != h1 {
+		t.Fatal("unchanged relation host pointer must be reused across unrelated sibling updates")
+	}
+}
+
+func TestSemanticsRelationsCachePropagation(t *testing.T) {
+	extLblRef, adOptRef := NewRef(), NewRef()
+	extLabel := NewState("Initial")
+	adLabel := NewState("Opt1")
+	unrelated := NewState(0)
+
+	root := Func(func(cx *Cx) Element {
+		// Unsemantic nested Div/Row wrappers force propagation through buildSplicedOut (Codex P1-1).
+		wrappedRelHost := Div(Row(
+			WithSemantics(
+				NewSemantics().Role(RoleTextField).LabelledBy(extLblRef).Build(),
+				Div().ID("wrapped-rel-host"),
+			),
+		))
+		wrappedADHost := Div(Row(
+			WithSemantics(
+				NewSemantics().Role(RoleComboBox).ActiveDescendant(adOptRef).Build(),
+				Div().ID("wrapped-ad-host"),
+			),
+		))
+		var lblEl Element
+		if extLabel.Get(cx) != "" {
+			lblEl = Text(extLabel.Get(cx)).Ref(extLblRef)
+		}
+		return Column(
+			lblEl,
+			WithSemantics(NewSemantics().Role(RoleOption).Label(adLabel.Get(cx)).Build(), Div().ID("ad-opt").Ref(adOptRef)),
+			wrappedRelHost,
+			wrappedADHost,
+			Text("U "+string(rune('0'+unrelated.Get(cx)))).ID("u"),
+		)
+	})
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	st0 := hc.win.pipeline.tree.sem.tree
+	rh0, _ := st0.Find("wrapped-rel-host")
+	if rh0.Label() != "Initial" {
+		t.Fatalf("initial wrapped-rel-host label = %q, want Initial", rh0.Label())
+	}
+	adh0, _ := st0.Find("wrapped-ad-host")
+	if adh0.ActiveDescendantID() != "ad-opt" {
+		t.Fatalf("initial wrapped-ad-host ad = %q, want ad-opt", adh0.ActiveDescendantID())
+	}
+
+	// External relation target rename propagates through unsemantic wrapper chain.
+	extLabel.Set("Renamed")
+	hc.Frame()
+	rh1, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-rel-host")
+	if rh1.Label() != "Renamed" {
+		t.Fatalf("after rename wrapped-rel-host label = %q, want Renamed", rh1.Label())
+	}
+
+	// External relation target removal clears relation ID and derived label.
+	extLabel.Set("")
+	hc.Frame()
+	rh2, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-rel-host")
+	if rh2.Label() != "" || rh2.LabelledByIDCount() != 0 {
+		t.Fatalf("after removal wrapped-rel-host = (%q, %d), want empty/0", rh2.Label(), rh2.LabelledByIDCount())
+	}
+
+	// External relation target restoration rebinds cleanly.
+	extLabel.Set("Restored")
+	hc.Frame()
+	rh3, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-rel-host")
+	if rh3.Label() != "Restored" || rh3.LabelledByIDCount() != 1 {
+		t.Fatalf("after restore wrapped-rel-host = (%q, %d), want Restored/1", rh3.Label(), rh3.LabelledByIDCount())
+	}
+
+	// ActiveDescendant-only subtree retains hasActiveDesc propagation independently.
+	adLabel.Set("Opt2")
+	unrelated.Set(1)
+	hc.Frame()
+	adh1, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-ad-host")
+	if adh1.ActiveDescendantID() != "ad-opt" {
+		t.Fatalf("after opt update wrapped-ad-host ad = %q, want ad-opt", adh1.ActiveDescendantID())
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func TestSemanticsRelationsExtraGuardsAndExports(t *testing.T) {
+	// appendAnonTarget empty path, assignAnonAliases tie-break + semNodeByID collision, resolveRefListTargets empty axID.
+	tStore := newTreeStore(NewApp())
+	tr1, tr2, tr3 := NewRef(), NewRef(), NewRef()
+	root := Column(
+		Text("T1").Ref(tr1),
+		Text("T2").Ref(tr2),
+		Text("T3").Ref(tr3),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Width: 300, Height: 200, Root: root})
+	defer hc.Close()
+	tree := hc.win.pipeline.tree
+	n1 := tree.arena.resolve(tree.refs[tr1])
+	n2 := tree.arena.resolve(tree.refs[tr2])
+	n3 := tree.arena.resolve(tree.refs[tr3])
+	var seen map[NodeID]struct{}
+	var dst []anonRelationTarget
+	origP1 := tree.ids.pathByID[n1.id]
+	tree.ids.pathByID[n1.id] = ""
+	appendAnonTarget(tree, n1, &seen, &dst)
+	tree.ids.pathByID[n1.id] = origP1
+	if len(dst) != 0 {
+		t.Fatal("empty path target should be skipped")
+	}
+	// assignAnonAliases tie-break on identical path + semNodeByID collision loop.
+	taken := make(map[string]struct{})
+	nextAnon := make(map[NodeID]string)
+	tree.ids.semNodeByID[anonRelationPrefix+"same"] = n3.id
+	tree.ids.semNodeByID[anonRelationPrefix+"same#2"] = n3.id
+	assignAnonAliases(tree, []anonRelationTarget{
+		{id: n2.id, path: "same"},
+		{id: n1.id, path: "same"},
+	}, anonRelationPrefix, taken, nextAnon)
+	delete(tree.ids.semNodeByID, anonRelationPrefix+"same")
+	delete(tree.ids.semNodeByID, anonRelationPrefix+"same#2")
+	if nextAnon[n1.id] != anonRelationPrefix+"same#3" || nextAnon[n2.id] != anonRelationPrefix+"same#4" {
+		t.Fatalf("assignAnonAliases tie-break/collision = (%q, %q)", nextAnon[n1.id], nextAnon[n2.id])
+	}
+	// resolveRefListTargets skips target with empty semID and missing anonMap entry.
+	rAnon := NewRef()
+	tree.refs[rAnon] = n1.id
+	list := makeSemRefList([]*Ref{rAnon})
+	var resMap map[NodeID]resolvedRelTarget
+	resolveRefListTargets(tree, n2.id, &list, nil, &resMap)
+	if len(resMap) != 0 {
+		t.Fatalf("expected missing axID target skipped, got %+v", resMap)
+	}
+
+	// compareSemanticExports mismatch branches (core/verify_incremental.go:2684..2699).
+	makePipe := func() *framePipeline {
+		app := NewApp()
+		ts := newTreeStore(app)
+		fp := newFramePipeline(ts, nil)
+		ts.sem.tree = &SemanticTree{root: &semNode{role: RoleWindow}, byID: map[string]*semNode{}}
+		return fp
+	}
+	pMain, pRef := makePipe(), makePipe()
+	pMain.tree.sem.tree.needsRedaction = true
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected needsRedaction mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.tree.root.role = RoleGroup
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected compareSemNodeTrees mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.tree.byID["a"] = &semNode{nodeID: 1, id: "a"}
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected compareSemByID mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.tree.anonAXIDByNode = map[NodeID]string{1: anonRelationPrefix + "x"}
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected compareAnonAXIDMaps mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.relationHosts = map[NodeID]struct{}{1: {}}
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected compareRelationHosts mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.tree.anonAXIDByNode = map[NodeID]string{999: anonRelationPrefix + "ghost"}
+	pRef.tree.sem.tree.anonAXIDByNode = map[NodeID]string{999: anonRelationPrefix + "ghost"}
+	if compareSemanticExports(pMain, pRef, map[NodeID]NodeID{999: 999}) == nil {
+		t.Fatal("expected verifyRelationAndAnonInvariants mismatch")
+	}
+	pMain, pRef = makePipe(), makePipe()
+	pMain.tree.sem.semHash = 1
+	pRef.tree.sem.semHash = 2
+	if compareSemanticExports(pMain, pRef, nil) == nil {
+		t.Fatal("expected semHash mismatch")
+	}
+
+	// expectedRelationIDs empty/dup skip, verifyAnonAliasMap extra branches, verifyRelationAndAnonInvariants AX mismatch.
+	r1 := NewRef()
+	tStore.refs = map[*Ref]NodeID{r1: n1.id}
+	dupList := makeSemRefList([]*Ref{r1})
+	exported := map[NodeID]*semNode{n1.id: {nodeID: n1.id, id: ""}}
+	if got := expectedRelationIDs(tStore, &SemanticTree{}, exported, n2.id, &dupList, nil, map[NodeID]struct{}{}); len(got) != 0 {
+		t.Fatalf("expected empty id skipped, got %v", got)
+	}
+	badAnonSt := &SemanticTree{anonAXIDByNode: map[NodeID]string{1: anonRelationPrefix + "a", 2: anonRelationPrefix + "b"}}
+	if verifyAnonAliasMap(badAnonSt, nil, map[NodeID]struct{}{1: {}}, nil) == nil {
+		t.Fatal("expected anonAXIDByNode len mismatch")
+	}
+	ghostSt := &SemanticTree{anonAXIDByNode: map[NodeID]string{1: anonRelationPrefix + "a"}}
+	if verifyAnonAliasMap(ghostSt, nil, map[NodeID]struct{}{2: {}}, nil) == nil {
+		t.Fatal("expected ghost anonAXIDByNode mismatch")
+	}
+	missingExportSt := &SemanticTree{anonAXIDByNode: map[NodeID]string{1: anonRelationPrefix + "a"}}
+	if verifyAnonAliasMap(missingExportSt, map[NodeID]*semNode{}, nil, map[NodeID]struct{}{1: {}}) == nil {
+		t.Fatal("expected missing exported node mismatch")
+	}
+	nonAnonSt := &SemanticTree{anonAXIDByNode: map[NodeID]string{1: anonRelationPrefix + "a"}}
+	if verifyAnonAliasMap(nonAnonSt, map[NodeID]*semNode{1: {nodeID: 1, id: "explicit"}}, nil, map[NodeID]struct{}{1: {}}) == nil {
+		t.Fatal("expected non-anonymous node mismatch")
+	}
+	badPrefixSt := &SemanticTree{anonAXIDByNode: map[NodeID]string{1: "bad_prefix"}}
+	if verifyAnonAliasMap(badPrefixSt, map[NodeID]*semNode{1: {nodeID: 1}}, nil, map[NodeID]struct{}{1: {}}) == nil {
+		t.Fatal("expected bad prefix mismatch")
+	}
+	collideSt := &SemanticTree{
+		byID:           map[string]*semNode{anonRelationPrefix + "a": {nodeID: 2}},
+		anonAXIDByNode: map[NodeID]string{1: anonRelationPrefix + "a"},
+	}
+	if verifyAnonAliasMap(collideSt, map[NodeID]*semNode{1: {nodeID: 1}}, nil, map[NodeID]struct{}{1: {}}) == nil {
+		t.Fatal("expected byID collision mismatch")
+	}
+	badAXSt := &SemanticTree{root: &semNode{role: RoleWindow}}
+	if verifyRelationAndAnonInvariants(tree, badAXSt, &platform.AXNode{ID: "wrong-root"}, true) == nil {
+		t.Fatal("expected verifyAXIDUniquenessAndAnonTargets mismatch")
 	}
 }

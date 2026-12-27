@@ -1125,6 +1125,26 @@ type metricsPass struct {
 	args []string
 }
 
+// existingPkgDirs returns the subset of package patterns whose backing
+// directory exists under workDir. Trailing "/..." wildcards are stripped only
+// for the existence check while preserving the original pattern string.
+func existingPkgDirs(workDir string, pkgs ...string) []string {
+	var out []string
+	for _, pkg := range pkgs {
+		rel := strings.TrimPrefix(pkg, "./")
+		rel = strings.TrimSuffix(rel, "/...")
+		rel = strings.TrimSuffix(rel, "/")
+		dir := workDir
+		if rel != "" && rel != "." {
+			dir = filepath.Join(workDir, filepath.FromSlash(rel))
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			out = append(out, pkg)
+		}
+	}
+	return out
+}
+
 func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 	raceTriggered := ctx.isRaceTriggered()
 	baseArgs := []string{}
@@ -1141,11 +1161,14 @@ func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 		targetOS = runtime.GOOS
 	}
 
+	hasUI := len(existingPkgDirs(ctx.workDir, "./ui")) > 0
 	var passes []metricsPass
 	if r.Config.Get("AMBI_TEST_METRICS_ALL") == "1" {
-		passes = append(passes, withArgs(nil, "./ui", "./internal/gpu", "./internal/cmd/profile-summary"))
+		if allPkgs := existingPkgDirs(ctx.workDir, "./ui", "./internal/gpu", "./internal/cmd/profile-summary"); len(allPkgs) > 0 {
+			passes = append(passes, withArgs(nil, allPkgs...))
+		}
 	} else {
-		for _, pkg := range []string{"./ui", "./internal/gpu"} {
+		for _, pkg := range existingPkgDirs(ctx.workDir, "./ui", "./internal/gpu") {
 			pkgDir := filepath.Join(ctx.workDir, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
 			tests, err := DiscoverMetricsTestsForPlatform(pkgDir, targetOS, runtime.GOARCH)
 			if err != nil {
@@ -1158,7 +1181,9 @@ func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 			}
 			passes = append(passes, withArgs(nil, "-run", FormatTestRunRegex(tests), pkg))
 		}
-		passes = append(passes, withArgs(nil, "./internal/cmd/profile-summary"))
+		if summaryPkgs := existingPkgDirs(ctx.workDir, "./internal/cmd/profile-summary"); len(summaryPkgs) > 0 {
+			passes = append(passes, withArgs(nil, summaryPkgs...))
+		}
 	}
 	platform, err := platformMetricsPasses(ctx.workDir, targetOS)
 	if err != nil {
@@ -1168,7 +1193,7 @@ func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 	for _, pp := range platform {
 		passes = append(passes, withArgs(nil, pp...))
 	}
-	if raceTriggered {
+	if raceTriggered && hasUI {
 		// Cover the cross-cutting concurrency intersection under -race +
 		// -tags ambi_metrics + AMBI_VERIFY_INCREMENTAL=1 without re-running the
 		// entire non-concurrent ui suite under -race.
@@ -1177,6 +1202,10 @@ func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 		passes = append(passes,
 			withArgs(incEnv, "-run", concRegex, "./ui"),
 			withArgs(incEnv, "-run", "^TestIncrementalRandomChanges$/^threaded$", "./ui"))
+	}
+	if len(passes) == 0 {
+		fmt.Fprintln(out, "metrics: no matching package directories present, skipped")
+		return 0
 	}
 
 	if treeHasGoTest(ctx.workDir) {
@@ -1245,16 +1274,24 @@ func platformMetricsRun(workDir, pkg, goos, frameSignalTest string) (string, err
 func (r *Runner) runLayoutCheck(ctx *stepContext, includeUI bool, out io.Writer) int {
 	extra := []string{"AMBI_LAYOUT_SEEDS=" + r.Config.Get("AMBI_TEST_LAYOUTCHECK_SEEDS")}
 	timeout := r.Config.Get("AMBI_TEST_LAYOUTCHECK_TIMEOUT")
-	if rc := r.execStepCmd(ctx, extra, out, []string{
-		"go", "test",
-		"-tags", "ambi_layoutcheck",
-		"-count=1",
-		"-timeout", timeout,
-		"./internal/layout",
-	}); rc != 0 {
-		return rc
+	if len(existingPkgDirs(ctx.workDir, "./internal/layout")) > 0 {
+		if rc := r.execStepCmd(ctx, extra, out, []string{
+			"go", "test",
+			"-tags", "ambi_layoutcheck",
+			"-count=1",
+			"-timeout", timeout,
+			"./internal/layout",
+		}); rc != 0 {
+			return rc
+		}
+	} else {
+		fmt.Fprintln(out, "layoutcheck: ./internal/layout not present, skipped")
 	}
 	if !includeUI {
+		return 0
+	}
+	if len(existingPkgDirs(ctx.workDir, "./ui")) == 0 {
+		fmt.Fprintln(out, "layoutcheck: ./ui not present, skipped")
 		return 0
 	}
 	return r.execStepCmd(ctx, extra, out, []string{
@@ -1277,12 +1314,22 @@ func filterPrefix(files []string, prefix string) []string {
 }
 
 func (r *Runner) runFuzz(ctx *stepContext, seeds string, out io.Writer) int {
+	var pkg string
+	switch {
+	case len(existingPkgDirs(ctx.workDir, "./ui")) > 0:
+		pkg = "./ui"
+	case len(existingPkgDirs(ctx.workDir, "./core")) > 0:
+		pkg = "./core"
+	default:
+		fmt.Fprintln(out, "fuzz: neither ./ui nor ./core present, skipped")
+		return 0
+	}
 	extra := []string{"AMBI_INCREMENTAL_STEPS=" + r.Config.Get("AMBI_TEST_FUZZ_STEPS")}
 	if seeds != "" {
 		extra = append(extra, "AMBI_INCREMENTAL_SEEDS="+seeds)
 	}
 	return r.execStepCmd(ctx, extra, out, []string{
-		"go", "test", "./ui",
+		"go", "test", pkg,
 		"-run", r.Config.Get("AMBI_TEST_FUZZ_TESTS"),
 		"-count=1",
 		"-timeout", r.Config.Get("AMBI_TEST_FUZZ_TIMEOUT"),

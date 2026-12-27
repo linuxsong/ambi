@@ -781,6 +781,7 @@ func initTestGitRepoWithMetrics(t *testing.T) string {
 		"ui/plain.go":                                       "package ui\nfunc Plain() int { return 1 }\n",
 		"ui/metrics_sample_test.go":                         "//go:build ambi_metrics\n\npackage ui\n\nimport \"testing\"\n\nfunc TestUIMetricsSample(t *testing.T) {}\n",
 		"internal/gpu/timing_sample_test.go":                "//go:build ambi_metrics\n\npackage gpu\n\nimport \"testing\"\n\nfunc TestGPUMetricsSample(t *testing.T) {}\n",
+		"internal/cmd/profile-summary/main.go":              "package main\nfunc main() {}\n",
 		"internal/platform/darwin/feedback_sample_test.go":  "//go:build darwin && ambi_metrics\n\npackage darwin\n\nimport \"testing\"\n\nfunc TestDarwinFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/wayland/feedback_sample_test.go": "//go:build linux && ambi_metrics\n\npackage wayland\n\nimport \"testing\"\n\nfunc TestWaylandFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/x11/input_time_sample_test.go":   "//go:build linux && ambi_metrics\n\npackage x11\n\nimport \"testing\"\n\nfunc TestX11InputTimeSample(t *testing.T) {}\n",
@@ -5199,6 +5200,9 @@ func TestRunnerLayoutCheckSteps(t *testing.T) {
 		return rc, out.String(), recs
 	}
 
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "layout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := exec.Command("git", "-C", repo, "branch", "base").Run(); err != nil {
 		t.Fatal(err)
 	}

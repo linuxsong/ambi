@@ -33,6 +33,29 @@ fi
 	if err := os.WriteFile(known, []byte("TestKnown\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	scriptSrc, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "verify-notify.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fixture repository with ./ui present exercises the full JSON validation logic.
+	repoWithUI := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoWithUI, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoWithUI, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoWithUI, "scripts", "verify-notify.sh"), scriptSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Fixture repository without ./ui, ./examples, or ./internal/loads skips cleanly.
+	repoEmpty := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoEmpty, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoEmpty, "scripts", "verify-notify.sh"), scriptSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	const passed = `{"Action":"run","Package":"github.com/linuxsong/ambi/ui","Test":"TestOK"}
 {"Action":"pass","Package":"github.com/linuxsong/ambi/ui","Test":"TestOK"}
 `
@@ -64,11 +87,36 @@ fi
 		{"new failure", passed + failed + pkgFail, os.DevNull, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runGateScript(t, dir, "verify-notify.sh", tc.want, "_AMBI_TEST_ENV_READY=1",
-				"AMBI_TEST_NOTIFY_SKIP=", "AMBI_TEST_NOTIFY_KNOWN="+tc.known,
-				"EVENTS="+tc.events, "DRIVER="+strconv.Itoa(tc.driver))
+			cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repoWithUI, "scripts", "verify-notify.sh"))
+			cmd.Env = []string{
+				"PATH=" + dir + ":" + os.Getenv("PATH"),
+				"TMPDIR=" + dir,
+				"_AMBI_TEST_ENV_READY=1",
+				"AMBI_TEST_NOTIFY_SKIP=",
+				"AMBI_TEST_NOTIFY_KNOWN=" + tc.known,
+				"EVENTS=" + tc.events,
+				"DRIVER=" + strconv.Itoa(tc.driver),
+			}
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.want {
+				t.Fatalf("verify-notify.sh: %v, want exit %d\n%s", err, tc.want, out)
+			}
 		})
 	}
+	t.Run("missing ui skips cleanly", func(t *testing.T) {
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repoEmpty, "scripts", "verify-notify.sh"))
+		cmd.Env = []string{
+			"PATH=" + dir + ":" + os.Getenv("PATH"),
+			"TMPDIR=" + dir,
+			"_AMBI_TEST_ENV_READY=1",
+			"AMBI_TEST_NOTIFY_SKIP=",
+			"AMBI_TEST_NOTIFY_KNOWN=" + known,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "./ui not present, skipped") {
+			t.Fatalf("missing ui verify-notify: err=%v out=%s", err, out)
+		}
+	})
 }
 
 func TestMacGUIScript(t *testing.T) {

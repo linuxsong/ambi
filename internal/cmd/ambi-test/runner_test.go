@@ -22,6 +22,11 @@ func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	for _, d := range []string{"ui", "internal/gpu", "internal/cmd/profile-summary"} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +50,63 @@ func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
 	}
 	if len(calls) != 1 || !slices.Equal(calls[0], want) {
 		t.Fatalf("metrics calls = %q, want one call %q", calls, want)
+	}
+
+	// Without ./ui (origin/next layout), skip ./ui and its race intersection passes.
+	if err := os.RemoveAll(filepath.Join(dir, "ui")); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if rc := r.runMetrics(&stepContext{workDir: dir, raceTriggered: true}, io.Discard); rc != 0 {
+		t.Fatalf("metrics without ui returned %d", rc)
+	}
+	wantNoUI := []string{"scripts/test.sh", "gotest", "-race", "-count=1", "-tags", "ambi_metrics", "./internal/gpu", "./internal/cmd/profile-summary"}
+	if len(calls) != 1 || !slices.Equal(calls[0], wantNoUI) {
+		t.Fatalf("metrics without ui calls = %q, want %q", calls, wantNoUI)
+	}
+}
+
+func TestRunnerSkipsMissingUnmountedPackageDirs(t *testing.T) {
+	cfg, err := LoadConfig(DefaultManifest(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := t.TempDir()
+	var calls [][]string
+	var out bytes.Buffer
+	r := &Runner{OS: "windows", Config: cfg}
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		calls = append(calls, slices.Clone(argv))
+		return 0
+	}
+	sc := &stepContext{workDir: emptyDir}
+
+	if rc := r.runMetrics(sc, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
+		t.Fatalf("empty metrics: rc=%d calls=%v out=%q", rc, calls, out.String())
+	}
+	out.Reset()
+	if rc := r.runLayoutCheck(sc, true, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "./ui not present") {
+		t.Fatalf("empty layoutcheck: rc=%d calls=%v out=%q", rc, calls, out.String())
+	}
+	out.Reset()
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
+		t.Fatalf("empty fuzz: rc=%d calls=%v out=%q", rc, calls, out.String())
+	}
+
+	// Fuzz falls back to ./core when ./ui is absent, and uses ./ui when present.
+	coreDir := filepath.Join(emptyDir, "core")
+	if err := os.MkdirAll(coreDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 1 || calls[0][2] != "./core" {
+		t.Fatalf("core fuzz fallback: rc=%d calls=%v", rc, calls)
+	}
+	calls = nil
+	if err := os.MkdirAll(filepath.Join(emptyDir, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 1 || calls[0][2] != "./ui" {
+		t.Fatalf("ui fuzz preference: rc=%d calls=%v", rc, calls)
 	}
 }
 

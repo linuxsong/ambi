@@ -212,7 +212,7 @@ type presentRestartState struct {
 	phase1Ran                bool
 	hadPhase1                bool
 	mainRecovered            bool
-	hadRecovery              bool
+	hadOverlayReconcile      bool
 	vpChanged                bool
 	vpChangedEver            bool
 	overlayOrderPublished    bool
@@ -517,7 +517,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		p.runStylePhaseTx(root, st.baseTheme, st.baseDir, forceStyle, st)
 		if p.frameRecoveryRounds != prevRounds {
 			st.mainRecovered = true
-			st.hadRecovery = true
 		}
 		if st.trackOracle {
 			st.oracleStyleDone = true
@@ -532,7 +531,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		p.runLayoutPhaseTx(root, st.width, st.height, st.scale, forceLayout, st)
 		if p.frameRecoveryRounds != prevRounds {
 			st.mainRecovered = true
-			st.hadRecovery = true
 		}
 		if st.trackOracle {
 			st.oracleLayoutDone = true
@@ -568,7 +566,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				}
 				if res.mainRecovered {
 					st.mainRecovered = true
-					st.hadRecovery = true
 				}
 				if len(res.deactivated) > 0 {
 					st.deactivatedOverlays = append(st.deactivatedOverlays, res.deactivated...)
@@ -576,7 +573,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				if res.needMainRestart {
 					st.phase1Ran = false
 					st.mainRecovered = true
-					st.hadRecovery = true
 					continue
 				}
 				st.phase1Ran = false
@@ -604,7 +600,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			return finalRoot
 		}
 		st.mainRecovered = true
-		st.hadRecovery = true
 	}
 }
 
@@ -1205,6 +1200,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		if !builtOK {
 			s.ovProcessed[ovNode.id] = struct{}{}
 			return ovStepRejectedOrInactive
+		}
+		if tx != nil {
+			tx.hadOverlayReconcile = true
 		}
 		if len(overlayContentChildren(ovNode)) == 0 && !ov.faultBoundaryID.Valid() {
 			p.deactivateOverlay(ovNode, overlayInactive, s, tx)

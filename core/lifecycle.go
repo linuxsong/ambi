@@ -471,7 +471,7 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 		phaseTok := app.enterPhase(phaseDraining)
 		drainDone := false
 		defer func() {
-			app.leavePhase(phaseTok, drainDone)
+			phaseTok.leave(drainDone)
 		}()
 		p.drainPostEvents()
 		drainDone = true
@@ -739,10 +739,11 @@ func (p *framePipeline) drainCommitLifecycle(
 	baseCx *Cx,
 	canDrainPost bool,
 ) {
-	phaseTok := p.tree.app.enterPhase(phaseDraining)
+	app := p.tree.app
+	phaseTok := app.enterPhase(phaseDraining)
 	completed := false
 	defer func() {
-		p.tree.app.leavePhase(phaseTok, completed)
+		phaseTok.leave(completed)
 	}()
 	if len(discardSlots) > 0 || len(unmountSlots) > 0 {
 		p.drainDiscardAndUnmountSlots(discardSlots, unmountSlots)

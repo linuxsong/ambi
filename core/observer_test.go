@@ -54,81 +54,124 @@ func assertObserverRatioNear(t *testing.T, got, want, tol float32) {
 func TestObserverPureThemeAndDirChangeRefreshesCommittedCxWithoutEval(t *testing.T) {
 	t.Parallel()
 
-	show := NewState(true)
-	var visEvents []VisibilityInfo
-	var sizeEvents []Size
-	var removalTheme *Theme
-	var removalDir LayoutDirection
+	t.Run("pureThemeRefreshBeforeUnmount", func(t *testing.T) {
+		t.Parallel()
 
-	// Root does not read Theme/LayoutDirection in Build so SetTheme avoids Phase 1 and Layout.
-	root := Func(func(cx *Cx) Element {
-		if !show.Get(cx) {
-			return Div().Style(NewStyle().Width(200).Height(200).Build())
+		show := NewState(true)
+		var visEvents []VisibilityInfo
+		var sizeEvents []Size
+		var removalTheme *Theme
+
+		// Root does not read Theme in Build so SetTheme avoids Phase 1 and Layout.
+		root := Func(func(cx *Cx) Element {
+			if !show.Get(cx) {
+				return Div().Style(NewStyle().Width(200).Height(200).Build())
+			}
+			return Div(
+				Div().
+					Style(NewStyle().Width(100).Height(50).Build()).
+					OnSizeChange(func(_ *Cx, sz Size) {
+						sizeEvents = append(sizeEvents, sz)
+					}).
+					OnVisibilityChange(VisibilityOptions{}, func(cbCx *Cx, info VisibilityInfo) {
+						visEvents = append(visEvents, info)
+						if !info.Visible {
+							removalTheme = cbCx.Theme()
+						}
+					}),
+			).Style(NewStyle().Width(200).Height(200).Build())
+		})
+
+		hc := newObserverTestWindow(t, root, 400, 300)
+		if len(sizeEvents) != 1 || sizeEvents[0] != (Size{Width: 100, Height: 50}) {
+			t.Fatalf("initial sizeEvents = %+v, want [{100 50}]", sizeEvents)
 		}
-		return Div(
-			Div().
-				Style(NewStyle().Width(100).Height(50).Build()).
-				OnSizeChange(func(_ *Cx, sz Size) {
-					sizeEvents = append(sizeEvents, sz)
-				}).
-				OnVisibilityChange(VisibilityOptions{}, func(cbCx *Cx, info VisibilityInfo) {
-					visEvents = append(visEvents, info)
-					if !info.Visible {
-						removalTheme = cbCx.Theme()
-						removalDir = cbCx.LayoutDirection()
-					}
-				}),
-		).Style(NewStyle().Width(200).Height(200).Build())
+		if len(visEvents) != 1 || !visEvents[0].Visible {
+			t.Fatalf("initial visEvents = %+v, want [Visible:true]", visEvents)
+		}
+
+		// Pure App.SetTheme must NOT re-evaluate geometry or run renders/layouts, yet must refresh lastCommittedCx.
+		rendersBefore := hc.Counters().Renders
+		layoutsBefore := hc.Counters().Layouts
+		hc.Run(func(app any) {
+			app.(*App).SetTheme(DarkTheme())
+		})
+		if hc.Counters().Renders != rendersBefore || hc.Counters().Layouts != layoutsBefore {
+			t.Fatalf("SetTheme unexpectedly ran renders/layouts: %+v vs (%d,%d)", hc.Counters(), rendersBefore, layoutsBefore)
+		}
+		if len(sizeEvents) != 1 || len(visEvents) != 1 {
+			t.Fatalf("SetTheme must emit 0 geometry callbacks, got size=%d vis=%d", len(sizeEvents), len(visEvents))
+		}
+
+		// Immediately unmount (without calling SetLayoutDirection) to prove refreshObserverCommittedCxOnly took effect.
+		hc.Run(func(any) {
+			show.Set(false)
+		})
+		if len(sizeEvents) != 1 {
+			t.Fatalf("unmount must keep OnSizeChange silent, got %+v", sizeEvents)
+		}
+		if len(visEvents) != 2 || visEvents[1] != (VisibilityInfo{Visible: false, Ratio: 0}) {
+			t.Fatalf("unmount visEvents = %+v, want [true, {false 0}]", visEvents)
+		}
+		if removalTheme == nil || *removalTheme != *DarkTheme() {
+			t.Fatalf("removal cx.Theme() did not reflect updated DarkTheme")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
 	})
 
-	hc := newObserverTestWindow(t, root, 400, 300)
-	if len(sizeEvents) != 1 || sizeEvents[0] != (Size{Width: 100, Height: 50}) {
-		t.Fatalf("initial sizeEvents = %+v, want [{100 50}]", sizeEvents)
-	}
-	if len(visEvents) != 1 || !visEvents[0].Visible {
-		t.Fatalf("initial visEvents = %+v, want [Visible:true]", visEvents)
-	}
+	t.Run("layoutDirRefreshBeforeUnmount", func(t *testing.T) {
+		t.Parallel()
 
-	// Pure App.SetTheme must NOT re-evaluate geometry or emit callbacks, yet must refresh lastCommittedCx.
-	rendersBefore := hc.Counters().Renders
-	layoutsBefore := hc.Counters().Layouts
-	hc.Run(func(app any) {
-		app.(*App).SetTheme(DarkTheme())
-	})
-	if hc.Counters().Renders != rendersBefore || hc.Counters().Layouts != layoutsBefore {
-		t.Fatalf("SetTheme unexpectedly ran renders/layouts: %+v vs (%d,%d)", hc.Counters(), rendersBefore, layoutsBefore)
-	}
-	if len(sizeEvents) != 1 || len(visEvents) != 1 {
-		t.Fatalf("SetTheme must emit 0 geometry callbacks, got size=%d vis=%d", len(sizeEvents), len(visEvents))
-	}
+		show := NewState(true)
+		var visEvents []VisibilityInfo
+		var sizeEvents []Size
+		var removalDir LayoutDirection
 
-	// Pure App.SetLayoutDirection updates committed direction without spurious callbacks.
-	hc.Run(func(app any) {
-		app.(*App).SetLayoutDirection(LayoutDirectionRightToLeft)
-	})
-	if len(sizeEvents) != 1 || len(visEvents) != 1 {
-		t.Fatalf("SetLayoutDirection must emit 0 geometry callbacks, got size=%d vis=%d", len(sizeEvents), len(visEvents))
-	}
+		root := Func(func(cx *Cx) Element {
+			if !show.Get(cx) {
+				return Div().Style(NewStyle().Width(200).Height(200).Build())
+			}
+			return Div(
+				Div().
+					Style(NewStyle().Width(100).Height(50).Build()).
+					OnSizeChange(func(_ *Cx, sz Size) {
+						sizeEvents = append(sizeEvents, sz)
+					}).
+					OnVisibilityChange(VisibilityOptions{}, func(cbCx *Cx, info VisibilityInfo) {
+						visEvents = append(visEvents, info)
+						if !info.Visible {
+							removalDir = cbCx.LayoutDirection()
+						}
+					}),
+			).Style(NewStyle().Width(200).Height(200).Build())
+		})
 
-	// Unmounting now must deliver Visible: false carrying the latest DarkTheme and RTL direction.
-	hc.Run(func(any) {
-		show.Set(false)
+		hc := newObserverTestWindow(t, root, 400, 300)
+		hc.Run(func(app any) {
+			app.(*App).SetLayoutDirection(LayoutDirectionRightToLeft)
+		})
+		if len(sizeEvents) != 1 || len(visEvents) != 1 {
+			t.Fatalf("SetLayoutDirection must emit 0 geometry callbacks, got size=%d vis=%d", len(sizeEvents), len(visEvents))
+		}
+
+		hc.Run(func(any) {
+			show.Set(false)
+		})
+		if len(sizeEvents) != 1 {
+			t.Fatalf("unmount must keep OnSizeChange silent, got %+v", sizeEvents)
+		}
+		if len(visEvents) != 2 || visEvents[1] != (VisibilityInfo{Visible: false, Ratio: 0}) {
+			t.Fatalf("unmount visEvents = %+v, want [true, {false 0}]", visEvents)
+		}
+		if removalDir != LayoutDirectionRightToLeft {
+			t.Fatalf("removal cx.LayoutDirection() = %v, want RTL", removalDir)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
 	})
-	if len(sizeEvents) != 1 {
-		t.Fatalf("unmount must keep OnSizeChange silent, got %+v", sizeEvents)
-	}
-	if len(visEvents) != 2 || visEvents[1] != (VisibilityInfo{Visible: false, Ratio: 0}) {
-		t.Fatalf("unmount visEvents = %+v, want [true, {false 0}]", visEvents)
-	}
-	if removalTheme == nil || *removalTheme != *DarkTheme() {
-		t.Fatalf("removal cx.Theme() did not reflect updated DarkTheme")
-	}
-	if removalDir != LayoutDirectionRightToLeft {
-		t.Fatalf("removal cx.LayoutDirection() = %v, want RTL", removalDir)
-	}
-	if err := hc.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental failed: %v", err)
-	}
 }
 
 func TestObserverUncomparableEnvKeyMatchesLiveAndRebuilds(t *testing.T) {
@@ -267,7 +310,62 @@ func TestObserverOverlayDeactivateEmitsVisFalseAndSizeSilent(t *testing.T) {
 		t.Fatalf("initial overlay size = %+v, want [{100 40}]", ovSizes)
 	}
 
-	// Relocating overlay anchor triggers relocatedLen > 0 evaluation without error.
+	// Relocating overlay panel out of and back into effective viewport (Right:-160 => X in [0,140]):
+	// triggers real Visible true -> false -> true flips via relocation.
+	ovVisOpts := VisibilityOptions{Margin: EdgeMargins{Right: -160}}
+	relocRef := NewRef()
+	var relocVis []VisibilityInfo
+	scrollCtrl := NewScrollController()
+	relocRoot := Column(
+		ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: scrollCtrl,
+			Child: Row(
+				Div().Style(NewStyle().Width(20).Height(20).Shrink(0).Build()),
+				Div().Ref(relocRef).Style(NewStyle().Width(40).Height(20).Shrink(0).Build()),
+				Div().Style(NewStyle().Width(300).Height(20).Shrink(0).Build()),
+			),
+		}).Style(NewStyle().Width(300).Height(40).Build()),
+		Overlay(OverlaySpec{
+			AnchorRef: relocRef,
+			Placement: OverlayBelow,
+			Content: func(*Cx) Element {
+				return Div().
+					Style(NewStyle().Width(80).Height(30).Build()).
+					OnVisibilityChange(ovVisOpts, func(_ *Cx, info VisibilityInfo) {
+						relocVis = append(relocVis, info)
+					})
+			},
+		}),
+	).Style(NewStyle().Width(300).Height(200).Build())
+	hcReloc := newObserverTestWindow(t, relocRoot, 300, 200)
+	if len(relocVis) != 1 || !relocVis[0].Visible {
+		t.Fatalf("initial relocated overlay vis = %+v, want [true]", relocVis)
+	}
+	// Move anchor right to X=200 via white-box pure relocatedLen > 0 commit (hadPhase1==false, scrollChanged==false).
+	ovHost := hcReloc.win.pipeline.tree.arena.resolve(hcReloc.win.pipeline.tree.overlays[0])
+	ovLeaf := ovHost.children[0]
+	ovLeaf.bounds.X = 200
+	hcReloc.win.pipeline.commitGeometryObservers(
+		hcReloc.win.pipeline.tree.rootNode(),
+		&presentRestartState{relocatedLen: 1, width: 300, height: 200},
+		false,
+	)
+	hcReloc.win.pipeline.drainPostEvents()
+	if len(relocVis) != 2 || relocVis[1].Visible {
+		t.Fatalf("pure relocatedLen > 0 moving overlay outside effective viewport must flip false, got %+v", relocVis)
+	}
+	ovLeaf.bounds.X = 20
+	hcReloc.win.pipeline.commitGeometryObservers(
+		hcReloc.win.pipeline.tree.rootNode(),
+		&presentRestartState{relocatedLen: 1, width: 300, height: 200},
+		false,
+	)
+	hcReloc.win.pipeline.drainPostEvents()
+	if len(relocVis) != 3 || !relocVis[2].Visible {
+		t.Fatalf("pure relocatedLen > 0 moving overlay back inside viewport must flip true, got %+v", relocVis)
+	}
+	// Also exercise anchorX change in the primary overlay window.
 	hc.Run(func(any) {
 		anchorX.Set(60)
 	})
@@ -370,6 +468,15 @@ func TestObserverRegGenAntiABAAndSmoothRebuildNoReset(t *testing.T) {
 			}, func(_ *Cx, info VisibilityInfo) {
 				visCalls = append(visCalls, "inv2:"+visTag(info))
 			})
+		case "invalidMarginOnly":
+			div.OnSizeChange(func(_ *Cx, sz Size) {
+				sizeCalls = append(sizeCalls, "invM:"+sizeTag(sz))
+			}).OnVisibilityChange(VisibilityOptions{
+				Threshold: 0.5,
+				Margin:    EdgeMargins{Top: float32(math.Inf(1))},
+			}, func(_ *Cx, info VisibilityInfo) {
+				visCalls = append(visCalls, "invM:"+visTag(info))
+			})
 		case "clearVisOnly":
 			// Passing fn == nil ignores invalid opts (no error) and keeps OnSizeChange intact.
 			div.OnSizeChange(func(_ *Cx, sz Size) {
@@ -431,6 +538,18 @@ func TestObserverRegGenAntiABAAndSmoothRebuildNoReset(t *testing.T) {
 		t.Fatalf("invalidBoth should report only the new margin bit, total ErrInvalidInput = %d, want 2", errs2)
 	}
 
+	// Fix Threshold while keeping invalid Margin -> invalidVisMask shrinks to obsInvalidMargin (0 new errors).
+	hc.Run(func(any) { mode.Set("invalidMarginOnly") })
+	if got := countInvalidInputErrors(hc.Errors()); got != errs2 {
+		t.Fatalf("invalidMarginOnly should stay deduped for margin, got %d want %d", got, errs2)
+	}
+	// Break Threshold again while Margin stays invalid -> must report Threshold again!
+	hc.Run(func(any) { mode.Set("invalidBoth") })
+	errs2b := countInvalidInputErrors(hc.Errors())
+	if errs2b != errs2+1 {
+		t.Fatalf("re-invalidating fixed Threshold field must report again: got %d want %d", errs2b, errs2+1)
+	}
+
 	// Restore valid opts -> invalidVisMask cleared, fresh visRegGen, fresh initial true.
 	hc.Run(func(any) { mode.Set("init") })
 	genRestored := oc.visRegGen
@@ -447,8 +566,8 @@ func TestObserverRegGenAntiABAAndSmoothRebuildNoReset(t *testing.T) {
 	// Invalid again after recovery -> must report ErrInvalidInput again!
 	hc.Run(func(any) { mode.Set("invalidThreshold") })
 	errs3 := countInvalidInputErrors(hc.Errors())
-	if errs3 != 3 {
-		t.Fatalf("invalid after valid recovery must report again: got %d want 3", errs3)
+	if errs3 != errs2b+1 {
+		t.Fatalf("invalid after valid recovery must report again: got %d want %d", errs3, errs2b+1)
 	}
 
 	// Recover valid, then clearVisOnly with invalid opts + nil fn -> no new error, emits false, keeps size intact.
@@ -1115,30 +1234,21 @@ func TestObserverStaticClipSeparateFromMarginAndZeroAreaSentinelAndSlowPaths(t *
 		}
 
 		// Step to cap+1 (17 ancestors, 9 nested scroll views) -> hits both heap slow paths!
-		hc.Run(func(any) {
-			ancDepth.Set(17)
-			scrollDepth.Set(9)
-		})
-		if !ancVis[len(ancVis)-1].Visible || !scrollVis[len(scrollVis)-1].Visible {
-			t.Fatalf("cap+1 slow paths must report Visible: true; anc=%+v scroll=%+v", ancVis, scrollVis)
-		}
-
-		// Step to 18 ancestors / 10 nested scroll views to exercise scratch reuse after spill,
-		// then back down to <= cap and up again.
-		hc.Run(func(any) {
-			ancDepth.Set(18)
-			scrollDepth.Set(10)
-		})
-		hc.Run(func(any) {
-			ancDepth.Set(4)
-			scrollDepth.Set(2)
-		})
-		hc.Run(func(any) {
-			ancDepth.Set(17)
-			scrollDepth.Set(9)
-		})
-		if !ancVis[len(ancVis)-1].Visible || !scrollVis[len(scrollVis)-1].Visible {
-			t.Fatalf("cross-frame slow path reuse failed: anc=%+v scroll=%+v", ancVis, scrollVis)
+		// Changing depth unmounts the old leaf (false) and mounts a fresh leaf (true): +2 events each step.
+		steps := [][2]int{{17, 9}, {18, 10}, {4, 2}, {17, 9}}
+		for i, step := range steps {
+			prevAncLen := len(ancVis)
+			prevScrollLen := len(scrollVis)
+			hc.Run(func(any) {
+				ancDepth.Set(step[0])
+				scrollDepth.Set(step[1])
+			})
+			if len(ancVis) != prevAncLen+2 || ancVis[prevAncLen].Visible || !ancVis[prevAncLen+1].Visible {
+				t.Fatalf("step %d (anc=%d): expected [false, true] delta, got %+v", i, step[0], ancVis[prevAncLen:])
+			}
+			if len(scrollVis) != prevScrollLen+2 || scrollVis[prevScrollLen].Visible || !scrollVis[prevScrollLen+1].Visible {
+				t.Fatalf("step %d (scroll=%d): expected [false, true] delta, got %+v", i, step[1], scrollVis[prevScrollLen:])
+			}
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental failed: %v", err)
@@ -1197,15 +1307,28 @@ func TestObserverNestedScrollViewportOutsideOuterNotResurrectedByMargin(t *testi
 }
 
 type observerScopeComp struct {
-	sawScope *bool
+	sawSizeScope       *bool
+	sawVisLiveScope    *bool
+	sawVisRemovalScope *bool
 }
 
 func (c *observerScopeComp) Build(*Cx) Element {
 	return Div().
 		Style(NewStyle().Width(60).Height(30).Build()).
 		OnSizeChange(func(cx *Cx, _ Size) {
-			if c.sawScope != nil {
-				*c.sawScope = cx.scope != nil
+			if c.sawSizeScope != nil {
+				*c.sawSizeScope = cx.scope != nil
+			}
+		}).
+		OnVisibilityChange(VisibilityOptions{}, func(cx *Cx, info VisibilityInfo) {
+			if info.Visible {
+				if c.sawVisLiveScope != nil {
+					*c.sawVisLiveScope = cx.scope != nil
+				}
+				return
+			}
+			if c.sawVisRemovalScope != nil {
+				*c.sawVisRemovalScope = cx.scope != nil
 			}
 		})
 }
@@ -1296,7 +1419,9 @@ func TestObserverCloseSilencePanicRetentionAndSyncFrameSymmetry(t *testing.T) {
 	t.Run("componentScopeAndRunSyncFrameSymmetry", func(t *testing.T) {
 		t.Parallel()
 
-		sawScope := false
+		sawSizeScope := false
+		sawVisLiveScope := false
+		sawVisRemovalScope := true
 		app := NewApp()
 		tree := newTreeStore(app)
 		pipe := newFramePipeline(tree, nil)
@@ -1309,8 +1434,16 @@ func TestObserverCloseSilencePanicRetentionAndSyncFrameSymmetry(t *testing.T) {
 		var visEvents []VisibilityInfo
 		show := NewState(true)
 		root := Func(func(cx *Cx) Element {
+			var compEl Element
 			var tail Element
 			if show.Get(cx) {
+				compEl = Mount(func(*InitContext) *observerScopeComp {
+					return &observerScopeComp{
+						sawSizeScope:       &sawSizeScope,
+						sawVisLiveScope:    &sawVisLiveScope,
+						sawVisRemovalScope: &sawVisRemovalScope,
+					}
+				})
 				tail = Div().
 					Style(NewStyle().Width(50).Height(50).Build()).
 					OnVisibilityChange(VisibilityOptions{}, func(cbCx *Cx, info VisibilityInfo) {
@@ -1318,15 +1451,15 @@ func TestObserverCloseSilencePanicRetentionAndSyncFrameSymmetry(t *testing.T) {
 						visTimes = append(visTimes, cbCx.frameTime())
 					})
 			}
-			return Column(
-				Mount(func(*InitContext) *observerScopeComp { return &observerScopeComp{sawScope: &sawScope} }),
-				tail,
-			).Style(NewStyle().Width(200).Height(200).Build())
+			return Column(compEl, tail).Style(NewStyle().Width(200).Height(200).Build())
 		})
 
 		pipe.runSyncFrame(root, 200, 200, 1)
-		if !sawScope {
-			t.Fatal("live observer inside Component must receive non-nil component Scope")
+		if !sawSizeScope {
+			t.Fatal("live OnSizeChange inside Component must receive non-nil component Scope")
+		}
+		if !sawVisLiveScope {
+			t.Fatal("live OnVisibilityChange inside Component must receive non-nil component Scope")
 		}
 		if len(visEvents) != 1 || !visEvents[0].Visible || !visTimes[0].Equal(t0) {
 			t.Fatalf("runSyncFrame initial vis = %+v times=%v", visEvents, visTimes)
@@ -1335,8 +1468,72 @@ func TestObserverCloseSilencePanicRetentionAndSyncFrameSymmetry(t *testing.T) {
 		pipe.now = t1
 		show.Set(false)
 		pipe.runSyncFrame(root, 200, 200, 1)
+		if sawVisRemovalScope {
+			t.Fatal("removal OnVisibilityChange must receive nil Scope")
+		}
 		if len(visEvents) != 2 || visEvents[1].Visible || !visTimes[1].Equal(t1) {
 			t.Fatalf("runSyncFrame removal vis = %+v times=%v", visEvents, visTimes)
+		}
+
+		// White-box: poisoned inner componentSlot falls back to surviving outer componentSlot.
+		outerNode := tree.arena.alloc()
+		outerNode.kind = kindComponent
+		outerSlot := &componentSlot{ownerTree: tree, ownerNodeID: outerNode.id}
+		outerNode.ensureCold().comp = outerSlot
+		innerNode := tree.arena.alloc()
+		innerNode.kind = kindComponent
+		innerNode.parentPtr = outerNode
+		innerSlot := &componentSlot{ownerTree: tree, ownerNodeID: innerNode.id, unmounted: true}
+		innerNode.ensureCold().comp = innerSlot
+		leafNode := tree.arena.alloc()
+		leafNode.kind = kindDiv
+		leafNode.parentPtr = innerNode
+		leafOc := &observerCold{}
+		leafNode.ensureCold().observer = leafOc
+		syncObserverCommittedCx(tree, leafNode, leafOc)
+		if leafOc.lastCommittedComp != outerSlot {
+			t.Fatalf("poisoned inner componentSlot must fall back to outerSlot: got %p want %p", leafOc.lastCommittedComp, outerSlot)
+		}
+
+		// White-box: verify arena (refTree) must never write nextRegGen, pendingVisRemoved, or app errors.
+		refApp := NewApp()
+		refTree := newVerifyTreeStore(refApp)
+		refNode := refTree.arena.alloc()
+		refNode.kind = kindDiv
+		refTree.root = refNode.id
+		refTree.syncDivObserverConfig(refNode, &divInteract{
+			observer: &divObserverConfig{
+				onSizeChange: func(*Cx, Size) {},
+				onVisibility: func(*Cx, VisibilityInfo) {},
+				visOpts:      VisibilityOptions{Threshold: 0},
+			},
+		})
+		// Inject invalid opts on refTree -> must NOT record app error or bump nextRegGen.
+		refTree.syncDivObserverConfig(refNode, &divInteract{
+			observer: &divObserverConfig{
+				onVisibility: func(*Cx, VisibilityInfo) {},
+				visOpts:      VisibilityOptions{Threshold: 2},
+			},
+		})
+		// Re-register valid, force notifiedVis = true, then retire and prune on refTree.
+		refTree.syncDivObserverConfig(refNode, &divInteract{
+			observer: &divObserverConfig{
+				onVisibility: func(*Cx, VisibilityInfo) {},
+				visOpts:      VisibilityOptions{Threshold: 0},
+			},
+		})
+		refNode.observerCold().notifiedVis = visStateTrue
+		refNode.observerCold().lastVisReport = func(*Cx, VisibilityInfo) {}
+		refTree.root = 0
+		refTree.pruneOrphanObservers()
+		if refTree.observers.nextRegGen != 0 {
+			t.Fatalf("refTree mutated nextRegGen = %d, want 0", refTree.observers.nextRegGen)
+		}
+		if len(refTree.observers.pendingVisRemoved) != 0 {
+			t.Fatalf("refTree mutated pendingVisRemoved len = %d, want 0", len(refTree.observers.pendingVisRemoved))
+		}
+		if len(refApp.errLedger.entries) != 0 {
+			t.Fatalf("refTree emitted app errors: %v", refApp.errLedger.entries)
 		}
 	})
 
@@ -1416,4 +1613,251 @@ func TestObserverCloseSilencePanicRetentionAndSyncFrameSymmetry(t *testing.T) {
 			t.Fatal("closing window during observer drain must prevent subsequent callbacks")
 		}
 	})
+}
+
+type cleanOverlayObserverComp struct {
+	builds *int
+	onSize func(*Cx, Size)
+	onVis  func(*Cx, VisibilityInfo)
+}
+
+func (c *cleanOverlayObserverComp) Build(*Cx) Element {
+	*c.builds++
+	return Div().
+		Style(NewStyle().Width(80).Height(30).Build()).
+		OnSizeChange(c.onSize).
+		OnVisibilityChange(VisibilityOptions{}, c.onVis)
+}
+
+func TestObserverOverlayPrePublishPanicPreservesCleanChildObservers(t *testing.T) {
+	t.Parallel()
+
+	openA := NewState(false)
+	openB := NewState(false)
+	compBuilds := 0
+	var sizes []Size
+	var vis []VisibilityInfo
+
+	root := Func(func(cx *Cx) Element {
+		var contentA func(*Cx) Element
+		if openA.Get(cx) {
+			contentA = func(*Cx) Element {
+				return Mount(func(*InitContext) *cleanOverlayObserverComp {
+					return &cleanOverlayObserverComp{
+						builds: &compBuilds,
+						onSize: func(_ *Cx, sz Size) { sizes = append(sizes, sz) },
+						onVis:  func(_ *Cx, info VisibilityInfo) { vis = append(vis, info) },
+					}
+				})
+			}
+		}
+		var contentB func(*Cx) Element
+		if openB.Get(cx) {
+			contentB = func(*Cx) Element {
+				panic("uncaught OverlayB content panic before publishOverlayOrder")
+			}
+		}
+		return Column(
+			Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content:  contentA,
+			}),
+			Overlay(OverlaySpec{
+				Position: &Point{X: 120, Y: 10},
+				Content:  contentB,
+			}),
+		).Style(NewStyle().Width(300).Height(200).Build())
+	})
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 root,
+		Width:                300,
+		Height:               200,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hc.Close)
+
+	// Frame 1: open OverlayA (builds clean Component child, still pre-publish) AND panic in OverlayB.
+	openA.Set(true)
+	openB.Set(true)
+	var caught any
+	func() {
+		defer func() { caught = recover() }()
+		hc.Frame()
+	}()
+	if caught == nil {
+		t.Fatal("expected uncaught panic from OverlayB")
+	}
+	if compBuilds != 1 {
+		t.Fatalf("OverlayA clean Component builds = %d after Frame 1, want 1", compBuilds)
+	}
+
+	// Frame 2: stop OverlayB panic and settle. OverlayA reuses its clean Component without rebuilding,
+	// so pruneOrphanObservers MUST have preserved its observer!
+	openB.Set(false)
+	hc.Settle()
+
+	if compBuilds != 1 {
+		t.Fatalf("clean Component inside OverlayA unexpectedly rebuilt: builds = %d, want 1", compBuilds)
+	}
+	if !slices.Equal(sizes, []Size{{Width: 80, Height: 30}}) {
+		t.Fatalf("OverlayA clean child OnSizeChange = %+v, want [{80 30}]", sizes)
+	}
+	if len(vis) != 1 || !vis[0].Visible {
+		t.Fatalf("OverlayA clean child OnVisibilityChange = %+v, want [Visible:true]", vis)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after pre-publish panic recovery failed: %v", err)
+	}
+}
+
+func TestObserverOverlayLocalRebuildReordersDocOrder(t *testing.T) {
+	t.Parallel()
+
+	// All three states are read ONLY inside Overlay.Content so the main tree never runs Phase 1.
+	orderRev := NewState(false)
+	widthState := NewState(float32(50))
+	showItems := NewState(true)
+
+	var sizeOrder []string
+	var removalOrder []string
+
+	makeItem := func(key string, w float32) Element {
+		return Div().
+			Key(key).
+			Style(NewStyle().Width(w).Height(20).Build()).
+			OnSizeChange(func(*Cx, Size) {
+				sizeOrder = append(sizeOrder, key)
+			}).
+			OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+				if !info.Visible {
+					removalOrder = append(removalOrder, key)
+				}
+			})
+	}
+
+	root := Column(
+		Div().Style(NewStyle().Width(100).Height(20).Build()),
+		Overlay(OverlaySpec{
+			Position: &Point{X: 10, Y: 10},
+			Content: func(cx *Cx) Element {
+				if !showItems.Get(cx) {
+					return Div().Style(NewStyle().Width(120).Height(60).Build())
+				}
+				w := widthState.Get(cx)
+				if orderRev.Get(cx) {
+					return Column(makeItem("B", w), makeItem("A", w)).Style(NewStyle().Width(120).Height(60).Build())
+				}
+				return Column(makeItem("A", w), makeItem("B", w)).Style(NewStyle().Width(120).Height(60).Build())
+			},
+		}),
+	).Style(NewStyle().Width(300).Height(200).Build())
+
+	hc := newObserverTestWindow(t, root, 300, 200)
+	if !slices.Equal(sizeOrder, []string{"A", "B"}) {
+		t.Fatalf("initial overlay sizeOrder = %v, want [A B]", sizeOrder)
+	}
+
+	// Reorder [A, B] -> [B, A] and resize solely inside Overlay.Content (main tree Renders MUST stay unchanged).
+	sizeOrder = sizeOrder[:0]
+	rendersBefore := hc.Counters().Renders
+	hc.Run(func(any) {
+		orderRev.Set(true)
+		widthState.Set(80)
+	})
+	if hc.Counters().Renders != rendersBefore {
+		t.Fatalf("overlay-local rebuild unexpectedly bumped main tree Renders: %d -> %d", rendersBefore, hc.Counters().Renders)
+	}
+	if !slices.Equal(sizeOrder, []string{"B", "A"}) {
+		t.Fatalf("reordered overlay sizeOrder = %v, want [B A]", sizeOrder)
+	}
+
+	// Simultaneously unmount both observers solely via overlay-local rebuild -> removal order must follow [B, A].
+	hc.Run(func(any) {
+		showItems.Set(false)
+	})
+	if hc.Counters().Renders != rendersBefore {
+		t.Fatalf("overlay-local unmount unexpectedly bumped main tree Renders: %d -> %d", rendersBefore, hc.Counters().Renders)
+	}
+	if !slices.Equal(removalOrder, []string{"B", "A"}) {
+		t.Fatalf("reordered overlay removalOrder = %v, want [B A]", removalOrder)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestObserverInPlacePaintFallbackReevaluatesAndReorders(t *testing.T) {
+	t.Parallel()
+
+	gkA := NewGlobalKey()
+	gkB := NewGlobalKey()
+	// boomPaint is read ONLY inside Canvas paint so flipping it triggers a pure Phase 4a repaint
+	// with zero Phase 1 / Phase 3a runs; ErrorBoundary recovers in-place inside runFallbackInPaintTx
+	// without restarting the present loop (p.frameRecoveryRounds > 0, hadPhase1 == false).
+	boomPaint := NewState(false)
+	var sizeOrder []string
+	var sizesByKey = make(map[string]Size)
+
+	recordSize := func(name string) func(*Cx, Size) {
+		return func(_ *Cx, sz Size) {
+			sizeOrder = append(sizeOrder, name)
+			sizesByKey[name] = sz
+		}
+	}
+
+	root := Div(
+		ErrorBoundary(
+			func(*Cx) Element {
+				return Column(
+					Canvas(func(p *Painter) {
+						if boomPaint.Get(p) {
+							panic("in-place paint boom")
+						}
+					}).Style(NewStyle().Width(20).Height(10).Build()),
+					Div().GlobalKey(gkA).Style(NewStyle().Width(40).Height(20).Build()).OnSizeChange(recordSize("A")),
+					Div().GlobalKey(gkB).Style(NewStyle().Width(40).Height(20).Build()).OnSizeChange(recordSize("B")),
+				).Style(NewStyle().Width(120).Height(80).Build())
+			},
+			func(error, func()) Element {
+				return Column(
+					Div().GlobalKey(gkB).Style(NewStyle().Width(60).Height(20).Build()).OnSizeChange(recordSize("B")),
+					Div().GlobalKey(gkA).Style(NewStyle().Width(60).Height(20).Build()).OnSizeChange(recordSize("A")),
+				).Style(NewStyle().Width(120).Height(80).Build())
+			},
+		),
+	).Style(NewStyle().Width(120).Height(80).Build())
+
+	hc := newObserverTestWindow(t, root, 200, 200)
+	if !slices.Equal(sizeOrder, []string{"A", "B"}) {
+		t.Fatalf("initial order = %v, want [A B]", sizeOrder)
+	}
+
+	sizeOrder = sizeOrder[:0]
+	rendersBefore := hc.Counters().Renders
+	layoutsBefore := hc.Counters().Layouts
+	hc.Run(func(any) {
+		boomPaint.Set(true)
+	})
+	if hc.Counters().Renders != rendersBefore {
+		t.Fatalf("in-place paint fallback unexpectedly ran main Phase 1: Renders %d -> %d", rendersBefore, hc.Counters().Renders)
+	}
+	if hc.Counters().Layouts != layoutsBefore {
+		t.Fatalf("in-place paint fallback unexpectedly restarted main Phase 3a layout: Layouts %d -> %d", layoutsBefore, hc.Counters().Layouts)
+	}
+	if !slices.Equal(sizeOrder, []string{"B", "A"}) {
+		t.Fatalf("in-place paint fallback sizeOrder = %v, want [B A]", sizeOrder)
+	}
+	if sizesByKey["B"] != (Size{Width: 60, Height: 20}) || sizesByKey["A"] != (Size{Width: 60, Height: 20}) {
+		t.Fatalf("in-place paint fallback sizes = %+v, want B/A={60 20}", sizesByKey)
+	}
+
+	// Settle any deferred layout dirty flag left by runFallbackInPaintTx, then verify Oracle.
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after in-place paint fallback failed: %v", err)
+	}
 }

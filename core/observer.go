@@ -333,7 +333,7 @@ func syncObserverInvalidDiag(t *treeStore, oc *observerCold, hasVis, visValid bo
 		return
 	}
 	newBits := invalidMask &^ oc.invalidVisMask
-	oc.invalidVisMask |= newBits
+	oc.invalidVisMask = invalidMask
 	if newBits != 0 {
 		reportObserverInvalidDiag(t, newBits)
 	}
@@ -400,12 +400,6 @@ func (t *treeStore) pruneOrphanObservers() {
 			return
 		}
 		reachable[n.id] = struct{}{}
-		if n.isOverlayHost() {
-			ov := n.overlayCold()
-			if ov == nil || ov.state != overlayActive {
-				return
-			}
-		}
 		for _, ch := range n.children {
 			walk(ch)
 		}
@@ -601,7 +595,7 @@ func resolveObserverTargetContext(t *treeStore, n *RenderNode, anc []*RenderNode
 				th = ov
 			}
 		}
-		if comp == nil && cur.kind == kindComponent && cur.flags&flagDead == 0 && cur.cold != nil && cur.cold.comp != nil {
+		if comp == nil && cur.kind == kindComponent && cur.flags&flagDead == 0 && cur.cold != nil && cur.cold.comp.isAliveForTree(t) {
 			comp = cur.cold.comp
 		}
 	}
@@ -1056,7 +1050,7 @@ func (p *framePipeline) commitGeometryObservers(root *RenderNode, st *presentRes
 	themeVerChanged := themeVer != obs.lastCommittedThemeVer
 	dirChanged := dir != obs.lastCommittedDir
 
-	if st != nil && (st.hadPhase1 || st.hadRecovery || st.overlayOrderPublished || len(st.deactivatedOverlays) > 0) {
+	if p.frameRecoveryRounds > 0 || (st != nil && (st.hadPhase1 || st.hadOverlayReconcile || st.overlayOrderPublished || len(st.deactivatedOverlays) > 0)) {
 		obs.orderDirty = true
 	}
 
@@ -1073,8 +1067,9 @@ func (p *framePipeline) commitGeometryObservers(root *RenderNode, st *presentRes
 		obs.orderDirty ||
 		hadRemoved ||
 		scrollChanged ||
+		p.frameRecoveryRounds > 0 ||
 		(st != nil && (st.hadPhase1 ||
-			st.hadRecovery ||
+			st.hadOverlayReconcile ||
 			st.overlayOrderPublished ||
 			st.mainLayoutsChanged ||
 			st.overlayLayoutsChanged ||

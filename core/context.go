@@ -574,17 +574,18 @@ func (a *App) enterPhaseOp(p framePhase, op string) phaseToken {
 	return tok
 }
 
-func (a *App) leavePhase(tok phaseToken, completed bool) {
-	if tok.app == nil {
+func (tok phaseToken) leave(completed bool) {
+	app := tok.app
+	if app == nil {
 		return
 	}
 	defer popActiveUIApp(tok.activeTok)
-	a.phase = tok.prevPhase
-	a.verifyCtx = tok.prevVRC
-	a.exclusivePhase.Store(tok.prevExclusive)
+	app.phase = tok.prevPhase
+	app.verifyCtx = tok.prevVRC
+	app.exclusivePhase.Store(tok.prevExclusive)
 	if !isExclusivePhase(tok.entered) {
-		a.flushPendingImageUpdatesIfWritable()
-		a.exitDeferralScope(completed)
+		app.flushPendingImageUpdatesIfWritable()
+		app.exitDeferralScope(completed)
 	}
 }
 
@@ -598,7 +599,7 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	tok := a.enterPhaseOp(p, "App.withPhase")
 	completed := false
 	defer func() {
-		a.leavePhase(tok, completed)
+		tok.leave(completed)
 	}()
 	fn()
 	completed = true

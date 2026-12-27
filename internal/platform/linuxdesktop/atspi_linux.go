@@ -204,6 +204,7 @@ func (c *managedDBusConn) close() {
 		c.stopCtx()
 		c.stopCtx = nil
 	}
+	c.writeFailCh = nil
 	if c.mc != nil {
 		_ = c.mc.Close()
 		c.mc = nil
@@ -1031,7 +1032,7 @@ func (l *watcherLoop) connectSession() {
 }
 
 func setupSessionMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
-	setup, cancel := context.WithTimeout(parent, 5*time.Second)
+	setup, cancel := context.WithTimeout(parent, dbusHandshakeTimeout)
 	defer cancel()
 	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(dbusName),
@@ -1294,7 +1295,7 @@ func (l *watcherLoop) connectRegistry(addr string) {
 }
 
 func setupRegistryMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
-	setup, cancel := context.WithTimeout(parent, 5*time.Second)
+	setup, cancel := context.WithTimeout(parent, dbusHandshakeTimeout)
 	defer cancel()
 	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(registryName),

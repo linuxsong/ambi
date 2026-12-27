@@ -431,14 +431,20 @@ func watchPortalBus(ctx context.Context, groups []string, publish func(portalVal
 		case <-ctx.Done():
 			return false
 		case <-writeFailCh:
-			return true
+			return ctx.Err() == nil
 		case <-conn.Context().Done():
-			return true
+			return ctx.Err() == nil
 		case <-retry:
 			retry = nil
+			if ctx.Err() != nil {
+				return false
+			}
 			readAll()
 		case <-queue.wake:
 		case completed = <-result:
+		}
+		if ctx.Err() != nil {
+			return false
 		}
 		for _, sig := range queue.drain() {
 			// GetNameOwner already observed every earlier ownership transition.

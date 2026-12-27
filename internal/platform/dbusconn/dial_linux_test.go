@@ -121,42 +121,76 @@ func TestResolveSessionBusAddress(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores_autolaunch_and_escapes_xdg_bus_path", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "runtime dir")
+	t.Run("mixed_autolaunch_env_filters_autolaunch_segments", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"autolaunch:;unix:path=/tmp/foo", "unix:path=/tmp/foo"},
+			{"unix:path=/tmp/foo;autolaunch:scope=install-path", "unix:path=/tmp/foo"},
+			{"autolaunch:;unix:path=/tmp/a;;unix:path=/tmp/b;autolaunch:", "unix:path=/tmp/a;unix:path=/tmp/b"},
+		} {
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", tc.raw)
+			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			got, err := ResolveSessionBusAddress()
+			if err != nil || got != tc.want {
+				t.Fatalf("ResolveSessionBusAddress(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+			}
+			if os.Getenv("DBUS_SESSION_BUS_ADDRESS") != tc.raw {
+				t.Fatalf("unexpected env mutation: %q", os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+			}
+		}
+	})
+
+	t.Run("ignores_autolaunch_and_escapes_xdg_bus_socket", func(t *testing.T) {
+		// Cover space, %, comma, and non-ASCII bytes while keeping sun_path < 108 bytes.
+		dir := filepath.Join(t.TempDir(), "rt %dir,中文")
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		busFile := filepath.Join(dir, "bus")
-		if err := os.WriteFile(busFile, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		for _, envVal := range []string{"", "autolaunch:", "autolaunch:scope=install-path"} {
+		busSock := filepath.Join(dir, "bus")
+		served, _, stop := startStallingDBusServer(t, busSock)
+		defer stop()
+
+		for _, envVal := range []string{"", "autolaunch:", "autolaunch:;autolaunch:scope=install-path"} {
 			t.Setenv("DBUS_SESSION_BUS_ADDRESS", envVal)
 			t.Setenv("XDG_RUNTIME_DIR", dir)
 			got, err := ResolveSessionBusAddress()
-			want := "unix:path=" + dbus.EscapeBusAddressValue(busFile)
+			want := "unix:path=" + dbus.EscapeBusAddressValue(busSock)
 			if err != nil || got != want {
 				t.Fatalf("env=%q: ResolveSessionBusAddress() = (%q, %v), want (%q, nil)", envVal, got, err, want)
 			}
 			eps, err := ParseUnixBusAddress(got)
-			if err != nil || len(eps) != 1 || eps[0].DialAddr != busFile {
-				t.Fatalf("ParseUnixBusAddress(%q) = (%+v, %v), want DialAddr=%q", got, eps, err, busFile)
+			if err != nil || len(eps) != 1 || eps[0].DialAddr != busSock {
+				t.Fatalf("ParseUnixBusAddress(%q) = (%+v, %v), want DialAddr=%q", got, eps, err, busSock)
 			}
 			if os.Getenv("DBUS_SESSION_BUS_ADDRESS") != envVal {
 				t.Fatalf("ResolveSessionBusAddress mutated DBUS_SESSION_BUS_ADDRESS from %q to %q", envVal, os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
 			}
 		}
+
+		// Verify the escaped socket address actually connects via DialManagedSessionBus.
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "autolaunch:")
+		t.Setenv("XDG_RUNTIME_DIR", dir)
+		mc, err := DialManagedSessionBus(context.Background(), DialOptions{WriteTimeout: 500 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("DialManagedSessionBus on escaped XDG socket failed: %v", err)
+		}
+		<-served
+		if err := mc.Close(); err != nil {
+			t.Fatalf("mc.Close() = %v, want nil", err)
+		}
 	})
 
-	t.Run("falls_back_to_dbus_session_file_and_ignores_autolaunch_lines", func(t *testing.T) {
+	t.Run("skips_regular_file_bus_and_falls_back_to_dbus_session", func(t *testing.T) {
 		dir := t.TempDir()
-		// A directory named "bus" must not be treated as a Unix socket.
-		if err := os.Mkdir(filepath.Join(dir, "bus"), 0o700); err != nil {
+		// A regular file named "bus" must be skipped because ModeSocket is unset.
+		if err := os.WriteFile(filepath.Join(dir, "bus"), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		content := "DBUS_SESSION_BUS_ADDRESS=autolaunch:\r\n" +
 			"DBUS_SESSION_BUS_ADDRESS=\r\n" +
-			"DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/dbus-legacy\r\n" +
+			"DBUS_SESSION_BUS_ADDRESS=autolaunch:;unix:abstract=/tmp/dbus-legacy\r\n" +
 			"DBUS_SESSION_BUS_PID=42\n"
 		if err := os.WriteFile(filepath.Join(dir, "dbus-session"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
@@ -169,17 +203,33 @@ func TestResolveSessionBusAddress(t *testing.T) {
 		}
 	})
 
-	t.Run("empty_xdg_uses_uid_fallback_and_missing_errors", func(t *testing.T) {
-		gotUID := -1
-		_, err := resolveSessionBusAddress(func(string) string { return "" }, func() int {
-			gotUID = 65534
-			return gotUID
-		})
-		if gotUID != 65534 {
-			t.Fatalf("getuid not invoked for empty XDG_RUNTIME_DIR fallback: got %d", gotUID)
-		}
-		if err == nil {
-			t.Log("host unexpectedly had /run/user/65534 bus")
+	t.Run("empty_or_relative_xdg_uses_uid_fallback_and_missing_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			xdg  string
+			uid  int
+		}{
+			{"empty", "", 65534},
+			{"relative", "relative/runtime", 65533},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotUID := -1
+				_, err := resolveSessionBusAddress(func(key string) string {
+					if key == "XDG_RUNTIME_DIR" {
+						return tc.xdg
+					}
+					return ""
+				}, func() int {
+					gotUID = tc.uid
+					return gotUID
+				})
+				if gotUID != tc.uid {
+					t.Fatalf("getuid not invoked for XDG_RUNTIME_DIR=%q: got %d, want %d", tc.xdg, gotUID, tc.uid)
+				}
+				if err == nil {
+					t.Logf("host unexpectedly had /run/user/%d bus", tc.uid)
+				}
+			})
 		}
 
 		dir := t.TempDir()
@@ -580,6 +630,95 @@ func TestManagedConnCloseOnContextUnblocksStalledWrite(t *testing.T) {
 			t.Fatalf("Emit failed after detached context cancelled: %v", err)
 		}
 	})
+}
+
+func TestManagedConnOnWriteFailCallsCloseWithoutDeadlock(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+	sockPath := filepath.Join(t.TempDir(), "writefail-close.sock")
+	served, _, stopServer := startStallingDBusServer(t, sockPath)
+
+	closedDone := make(chan error, 1)
+	var failCalls atomic.Int32
+	var mcPtr atomic.Pointer[ManagedConn]
+	mc, err := DialManagedUnix(context.Background(), "unix:path="+sockPath, DialOptions{
+		WriteTimeout: 40 * time.Millisecond,
+		OnWriteFail: func() {
+			failCalls.Add(1)
+			closedDone <- mcPtr.Load().Close()
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialManagedUnix failed: %v", err)
+	}
+	mcPtr.Store(mc)
+	<-served
+
+	if raw, err := mc.uconn.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+		})
+	}
+	payload := strings.Repeat("W", 64*1024)
+	var emitErr error
+	for range 256 {
+		if err := mc.Conn().Emit("/org/test", "org.test.Timeout", payload); err != nil {
+			emitErr = err
+			break
+		}
+	}
+	if emitErr == nil {
+		t.Fatal("expected write timeout error on stalled socket")
+	}
+	select {
+	case err := <-closedDone:
+		if err != nil {
+			t.Fatalf("mc.Close() inside OnWriteFail = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnWriteFail calling ManagedConn.Close deadlocked or did not run")
+	}
+	if got := failCalls.Load(); got != 1 {
+		t.Fatalf("OnWriteFail count = %d, want 1", got)
+	}
+	stopServer()
+	waitGoroutines(t, baseGoroutines)
+}
+
+func TestManagedConnCloseDoesNotTriggerOnWriteFail(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+	sockPath := filepath.Join(t.TempDir(), "manual-close.sock")
+	served, _, stopServer := startStallingDBusServer(t, sockPath)
+
+	var failCalls atomic.Int32
+	mc, err := DialManagedUnix(context.Background(), "unix:path="+sockPath, DialOptions{
+		WriteTimeout: 5 * time.Second,
+		OnWriteFail: func() {
+			failCalls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialManagedUnix failed: %v", err)
+	}
+	<-served
+
+	emitErr := waitEmitStalled(t, mc)
+	if err := mc.Close(); err != nil {
+		t.Fatalf("mc.Close() = %v, want nil", err)
+	}
+	select {
+	case err := <-emitErr:
+		if err == nil {
+			t.Fatal("stalled Emit returned nil after manual Close")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("stalled Emit did not unblock within 500ms after manual Close")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := failCalls.Load(); got != 0 {
+		t.Fatalf("manual Close erroneously fired OnWriteFail %d time(s)", got)
+	}
+	stopServer()
+	waitGoroutines(t, baseGoroutines)
 }
 
 func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {

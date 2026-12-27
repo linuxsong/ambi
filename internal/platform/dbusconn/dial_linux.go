@@ -143,7 +143,10 @@ func (r *guardedUnixRWC) Write(p []byte) (int, error) {
 	r.deadlineMu.Lock()
 	if err != nil || n != len(p) {
 		r.failed = true
-		fn := r.onWriteFail
+		var fn func()
+		if !r.closed {
+			fn = r.onWriteFail
+		}
 		_ = r.closeSocketLocked()
 		r.deadlineMu.Unlock()
 		r.notifyWriteFail(fn)
@@ -258,25 +261,43 @@ func ResolveSessionBusAddress() (string, error) {
 	return resolveSessionBusAddress(os.Getenv, os.Getuid)
 }
 
+func filterNonAutolaunchAddress(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "autolaunch:") {
+		return raw
+	}
+	var kept []string
+	for part := range strings.SplitSeq(raw, ";") {
+		if part == "" || strings.HasPrefix(part, "autolaunch:") {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, ";")
+}
+
 func resolveSessionBusAddress(getenv func(string) string, getuid func() int) (string, error) {
-	if addr := getenv("DBUS_SESSION_BUS_ADDRESS"); addr != "" && !strings.HasPrefix(addr, "autolaunch:") {
+	if addr := filterNonAutolaunchAddress(getenv("DBUS_SESSION_BUS_ADDRESS")); addr != "" {
 		return addr, nil
 	}
 	runtimeDir := getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
+	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
 		runtimeDir = fmt.Sprintf("/run/user/%d", getuid())
 	}
 	busPath := filepath.Join(runtimeDir, "bus")
-	if info, err := os.Stat(busPath); err == nil && !info.IsDir() {
+	if info, err := os.Stat(busPath); err == nil && info.Mode()&os.ModeSocket != 0 {
 		return "unix:path=" + dbus.EscapeBusAddressValue(busPath), nil
 	}
 	sessionFile := filepath.Join(runtimeDir, "dbus-session")
 	if data, err := os.ReadFile(sessionFile); err == nil {
 		for line := range strings.SplitSeq(string(data), "\n") {
 			line = strings.TrimRight(line, "\r")
-			if addr, ok := strings.CutPrefix(line, "DBUS_SESSION_BUS_ADDRESS="); ok &&
-				addr != "" && !strings.HasPrefix(addr, "autolaunch:") {
-				return addr, nil
+			if raw, ok := strings.CutPrefix(line, "DBUS_SESSION_BUS_ADDRESS="); ok {
+				if addr := filterNonAutolaunchAddress(raw); addr != "" {
+					return addr, nil
+				}
 			}
 		}
 	}

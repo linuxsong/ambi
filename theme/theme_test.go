@@ -3,6 +3,7 @@ package theme_test
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/theme"
@@ -841,4 +842,106 @@ func assertAccentContrast(t *testing.T, th *core.Theme, hc bool) {
 	if th.SelectionInactive == (core.Color{}) {
 		t.Error("SelectionInactive must not be zero")
 	}
+}
+
+func TestCoreAndThemeDefaultPalettesExactParity(t *testing.T) {
+	t.Parallel()
+	if got, want := *core.LightTheme(), *theme.Light(); got != want {
+		t.Fatalf("core.LightTheme() != theme.Light():\ncore=%+v\ntheme=%+v", got, want)
+	}
+	if got, want := *core.DarkTheme(), *theme.Dark(); got != want {
+		t.Fatalf("core.DarkTheme() != theme.Dark():\ncore=%+v\ntheme=%+v", got, want)
+	}
+}
+
+func TestWithAccentDirtyBaseSparseTransparentNoOpAndNilBase(t *testing.T) {
+	t.Parallel()
+
+	// nil base + Transparent accent returns a Light() copy.
+	nilTrans := theme.WithAccent(nil, core.Transparent)
+	if *nilTrans != *theme.Light() {
+		t.Fatalf("WithAccent(nil, Transparent) != theme.Light(): got=%+v", nilTrans)
+	}
+
+	// Sparse valid custom base (AccentFill/DangerFill unset) + Transparent or NaN-alpha accent
+	// must stay an exact field-by-field no-op copy without synthesizing unset fallback tokens.
+	sparse := theme.Light()
+	sparse.AccentFill = core.Color{}
+	sparse.DangerFill = core.Color{}
+	sparse.DangerHover = core.Color{}
+	sparse.DangerActive = core.Color{}
+	sparse.DangerText = core.Color{}
+	sparse.SuccessFill = core.Color{}
+	sparse.WarningFill = core.Color{}
+	origSparse := *sparse
+
+	for _, tc := range []struct {
+		name   string
+		accent core.Color
+	}{
+		{"Transparent", core.Transparent},
+		{"NaNAlpha", core.RGBA(0xff0000, float32(math.NaN()))},
+	} {
+		got := theme.WithAccent(sparse, tc.accent)
+		if got == sparse {
+			t.Fatalf("%s: returned base pointer instead of independent copy", tc.name)
+		}
+		if *got != origSparse {
+			t.Fatalf("%s: sparse valid base mutated or synthesized unset tokens:\ngot=%+v\nwant=%+v",
+				tc.name, got, origSparse)
+		}
+	}
+
+	// Dirty base (NaN/±Inf/negative metrics & durations + mutual semantic cycle Surface <-> Background)
+	// must be sanitized via core.SanitizeTheme for both transparent and valid accents without synthesizing
+	// unrelated unset fallback slots.
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	dirty := theme.Light()
+	dirty.Background = core.ColorSurface
+	dirty.Surface = core.ColorBackground
+	dirty.FontSize = -4
+	dirty.ControlHeight = nan
+	dirty.RadiusSmall = negInf
+	dirty.Radius = -2
+	dirty.RadiusLarge = posInf
+	dirty.RadiusExtraLarge = nan
+	dirty.Spacing = core.Spacing{
+		ExtraSmall: nan,
+		Small:      -1,
+		Medium:     posInf,
+		Large:      negInf,
+		ExtraLarge: float32(math.Copysign(0, -1)),
+	}
+	dirty.DurationFast = -10 * time.Millisecond
+	dirty.DurationMedium = -20 * time.Millisecond
+	dirty.DurationSlow = -30 * time.Millisecond
+	dirty.DangerFill = core.Color{}
+	dirty.SuccessFill = core.Color{}
+	dirty.WarningFill = core.Color{}
+
+	cleanNoop := theme.WithAccent(dirty, core.Transparent)
+	if cleanNoop.FontSize != 14 || cleanNoop.ControlHeight != 30 ||
+		cleanNoop.RadiusSmall != 4 || cleanNoop.Radius != 6 ||
+		cleanNoop.RadiusLarge != 8 || cleanNoop.RadiusExtraLarge != 12 ||
+		cleanNoop.DurationFast != 0 || cleanNoop.DurationMedium != 0 || cleanNoop.DurationSlow != 0 {
+		t.Fatalf("WithAccent(dirty, Transparent) did not sanitize metrics/durations: %+v", cleanNoop)
+	}
+	if cleanNoop.DangerFill != (core.Color{}) || cleanNoop.SuccessFill != (core.Color{}) || cleanNoop.WarningFill != (core.Color{}) {
+		t.Fatalf("WithAccent(dirty, Transparent) synthesized unrelated unset fallback slots")
+	}
+	if cleanNoop.Background != core.ColorSurface || cleanNoop.Surface != core.ColorBackground {
+		t.Fatal("WithAccent(dirty, Transparent) broke preserved semantic references")
+	}
+
+	cleanDerived := theme.WithAccent(dirty, core.RGB(0x2563eb))
+	if cleanDerived.FontSize != 14 || cleanDerived.ControlHeight != 30 || cleanDerived.DurationFast != 0 {
+		t.Fatalf("WithAccent(dirty, valid) did not sanitize metrics/durations: %+v", cleanDerived)
+	}
+	if cleanDerived.DangerFill != (core.Color{}) || cleanDerived.SuccessFill != (core.Color{}) || cleanDerived.WarningFill != (core.Color{}) {
+		t.Fatalf("WithAccent(dirty, valid) synthesized unrelated unset fallback slots")
+	}
+	assertDerivedAccentLiteral(t, cleanDerived)
+	assertAccentContrast(t, cleanDerived, false)
 }

@@ -859,11 +859,11 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 	if deadRec == nil {
 		t.Fatal("expected ephemeral node in tree after Update")
 	}
-	b.structEvents = append(b.structEvents, uiaStructEvent{kind: uiaStructChildrenInvalidated, sender: deadRec, senderRuntimeID: deadRec.runtimeID})
+	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{kind: uiaEventStruct, structKind: uiaStructChildrenInvalidated, sender: deadRec, senderRuntimeID: deadRec.runtimeID})
 	deadRec.retired = true
-	if blocked := w.flushUIAStructEvents(b); blocked || b.hasStructEvents() || deadRec.comBase != 0 {
+	if blocked := w.flushUIAEvents(b); blocked || b.hasEvents() || deadRec.comBase != 0 {
 		t.Fatalf("retired sender drain unexpected: blocked=%v pending=%v comBase=%#x",
-			blocked, b.hasStructEvents(), deadRec.comBase)
+			blocked, b.hasEvents(), deadRec.comBase)
 	}
 
 	// 6. Navigate(99) returns E_INVALIDARG; clearWithGen fails all methods
@@ -901,12 +901,12 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 		p.axFlushPosted = true
 		return true
 	}
-	b.structEvents = append(b.structEvents, uiaStructEvent{kind: uiaStructChildrenInvalidated, sender: b.tree.root, senderRuntimeID: 0})
+	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{kind: uiaEventStruct, structKind: uiaStructChildrenInvalidated, sender: b.tree.root, senderRuntimeID: 0})
 	w.ax.updateNeeded = true
 	p.axFlushPosted = false
 	p.flushAccessibility()
-	if !p.uia.retry.armed || retryCount != 1 || !b.hasStructEvents() {
-		t.Fatalf("backoff did not arm: armed=%v retries=%d pendingEv=%v", p.uia.retry.armed, retryCount, b.hasStructEvents())
+	if !p.uia.retry.armed || retryCount != 1 || !b.hasEvents() {
+		t.Fatalf("backoff did not arm: armed=%v retries=%d pendingEv=%v", p.uia.retry.armed, retryCount, b.hasEvents())
 	}
 	p.axFlushPosted = false
 	p.maybeScheduleAccessibilityFlush()
@@ -917,8 +917,8 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 	p.onUIARetry(armedTok)
 	p.axFlushPosted = false
 	p.flushAccessibility()
-	if p.uia.retry.armed || b.hasStructEvents() {
-		t.Fatalf("retry did not clear and drain: armed=%v pendingEv=%v", p.uia.retry.armed, b.hasStructEvents())
+	if p.uia.retry.armed || b.hasEvents() {
+		t.Fatalf("retry did not clear and drain: armed=%v pendingEv=%v", p.uia.retry.armed, b.hasEvents())
 	}
 	p.uia.inSendMessage = nil
 	p.uia.scheduleRetry = nil

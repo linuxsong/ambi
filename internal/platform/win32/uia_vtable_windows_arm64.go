@@ -132,33 +132,14 @@ func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
 		tbl[id].kind = kind
 		tbl[id].outArg = outArg
 	}
-	// Fragment stubs (Navigate=10 and GetRuntimeId=11 are custom handlers)
+	// Fragment (Navigate=10, GetRuntimeId=11, SetFocus=14 are custom handlers)
 	mark(13, uiaA64StubOutPtr, 1)
-	mark(14, uiaA64StubNoOut, 0)
 	// FragmentRoot (GetFocus=20 is a custom handler)
-	// Invoke / Toggle
-	mark(24, uiaA64StubNoOut, 0)
-	mark(28, uiaA64StubNoOut, 0)
-	mark(29, uiaA64StubOutI32, 1)
-	// Selection / SelectionItem
+	// Invoke / Toggle / SelectionItem / ExpandCollapse / Value / RangeValue are custom handlers.
+	// Selection
 	mark(33, uiaA64StubOutPtr, 1)
 	mark(34, uiaA64StubOutI32, 1)
 	mark(35, uiaA64StubOutI32, 1)
-	mark(39, uiaA64StubNoOut, 0)
-	mark(40, uiaA64StubNoOut, 0)
-	mark(41, uiaA64StubNoOut, 0)
-	mark(42, uiaA64StubOutI32, 1)
-	mark(43, uiaA64StubOutPtr, 1)
-	// ExpandCollapse / Value / RangeValue
-	mark(47, uiaA64StubNoOut, 0)
-	mark(48, uiaA64StubNoOut, 0)
-	mark(49, uiaA64StubOutI32, 1)
-	mark(55, uiaA64StubOutI32, 1)
-	mark(61, uiaA64StubOutI32, 1)
-	mark(62, uiaA64StubOutF64, 1)
-	mark(63, uiaA64StubOutF64, 1)
-	mark(64, uiaA64StubOutF64, 1)
-	mark(65, uiaA64StubOutF64, 1)
 	// Grid / GridItem / Table / TableItem
 	mark(69, uiaA64StubOutPtr, 3)
 	mark(70, uiaA64StubOutI32, 1)
@@ -247,6 +228,8 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleGetRuntimeID(f.r[0], f.r[1])
 	case 12:
 		return uiaHandleGetBoundingRectangle(f.r[0], f.r[1])
+	case 14:
+		return uiaHandleFragmentSetFocus(f.r[0])
 	case 15:
 		return uiaHandleGetFragmentRoot(f.r[0], f.r[1])
 	case 19:
@@ -254,15 +237,49 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleElemFromPointBits(f.r[0], uintptr(math.Float64bits(f.f0)), uintptr(math.Float64bits(f.f1)), f.r[1])
 	case 20:
 		return uiaHandleGetFocus(f.r[0], f.r[1])
+	case 24:
+		return uiaHandleInvoke(f.r[0])
+	case 28:
+		return uiaHandleToggle(f.r[0])
+	case 29:
+		return uiaHandleGetToggleState(f.r[0], f.r[1])
+	case 39:
+		return uiaHandleSelectionItemSelect(f.r[0])
+	case 40:
+		return uiaHandleSelectionItemAddToSelection(f.r[0])
+	case 41:
+		return uiaHandleSelectionItemRemoveFromSelection(f.r[0])
+	case 42:
+		return uiaHandleSelectionItemGetIsSelected(f.r[0], f.r[1])
+	case 43:
+		return uiaHandleSelectionItemGetContainer(f.r[0], f.r[1])
+	case 47:
+		return uiaHandleExpand(f.r[0])
+	case 48:
+		return uiaHandleCollapse(f.r[0])
+	case 49:
+		return uiaHandleGetExpandCollapseState(f.r[0], f.r[1])
 	case 53:
 		return uiaHandleValueSetValue(f.r[0], f.r[1])
 	case 54:
 		return uiaHandleValueGetValue(f.r[0], f.r[1])
+	case 55:
+		return uiaHandleValueIsReadOnly(f.r[0], f.r[1])
 	case 59:
 		// AAPCS64: X0=this, D0=val
 		return uiaHandleRangeSetValBits(f.r[0], uintptr(math.Float64bits(f.f0)))
 	case 60:
 		return uiaHandleRangeGetValue(f.r[0], f.r[1])
+	case 61:
+		return uiaHandleRangeIsReadOnly(f.r[0], f.r[1])
+	case 62:
+		return uiaHandleRangeGetMaximum(f.r[0], f.r[1])
+	case 63:
+		return uiaHandleRangeGetMinimum(f.r[0], f.r[1])
+	case 64:
+		return uiaHandleRangeGetLargeChange(f.r[0], f.r[1])
+	case 65:
+		return uiaHandleRangeGetSmallChange(f.r[0], f.r[1])
 	case 106, 107:
 		return uiaHandleTextEmptySafeArray(f.r[0], f.r[1])
 	case 109:

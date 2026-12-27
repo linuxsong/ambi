@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 type uiaPlatformActivationState uint8
@@ -32,9 +33,6 @@ const (
 
 const (
 	ismexNoSend uintptr = 0
-
-	uiaNodeRootMask  uint32 = (1 << uiaSlotSimple) | (1 << uiaSlotFragment) | (1 << uiaSlotFragmentRoot)
-	uiaNodeChildMask uint32 = (1 << uiaSlotSimple) | (1 << uiaSlotFragment)
 )
 
 var (
@@ -78,12 +76,12 @@ func (p *plat) anyWindowInFrame() bool {
 	return false
 }
 
-func (p *plat) hasPendingUIAStructEvents() bool {
+func (p *plat) hasPendingUIAEvents() bool {
 	for _, w := range p.order {
 		if w == nil || w.closed || w.ax == nil {
 			continue
 		}
-		if b, ok := w.ax.adapter.(*uiaBridge); ok && b.hasStructEvents() {
+		if b, ok := w.ax.adapter.(*uiaBridge); ok && b.hasEvents() {
 			return true
 		}
 	}
@@ -134,7 +132,7 @@ func (p *plat) finishUIARetry(eventsBlocked, disconnectBlocked bool) {
 	if p == nil || p.shuttingDown || p.dead {
 		return
 	}
-	hasPending := p.uia.disconnectQueue.len() > 0 || p.hasPendingUIAStructEvents()
+	hasPending := p.uia.disconnectQueue.len() > 0 || p.hasPendingUIAEvents()
 	if tok, sched := p.uia.retry.finish(eventsBlocked, disconnectBlocked, hasPending); sched {
 		p.scheduleUIARetry(tok)
 	}
@@ -286,33 +284,39 @@ func (p *plat) shutdownUIA() {
 	p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase)
 }
 
-// uiaBridge implements accessKitBridge for native Windows UIA stage 1
-// (on-demand activation, 64-role tree, 27 properties, StructureChanged events).
+// uiaBridge implements accessKitBridge for native Windows UIA stage 2A
+// (on-demand activation, 64-role tree, 27 properties, 6 interaction patterns,
+// SetFocus, axplan/D4640 integration, and deferred outbound event queue).
 type uiaBridge struct {
 	w *window
 
-	state              uiaBridgeState
-	exposedPlaceholder bool
-	refuseNonClient    bool
-	focused            bool
-	scale              float64
+	state                uiaBridgeState
+	exposedPlaceholder   bool
+	refuseNonClient      bool
+	focused              bool
+	focusDirty           bool
+	lastNotifiedFocusRID int32
+	scale                float64
 
-	tree         uiaTree
-	stagedRoot   *platform.AXNode
-	rootDirty    bool
-	structEvents []uiaStructEvent
+	tree       uiaTree
+	stagedRoot *platform.AXNode
+	stagedSeq  uint64
+	appliedSeq uint64
+	rootDirty  bool
+	eventQueue []uiaQueuedEvent
 }
 
 var _ accessKitBridge = (*uiaBridge)(nil)
 
 func newUIABridge(w *window) *uiaBridge {
 	return &uiaBridge{
-		w:               w,
-		state:           uiaBridgeInactive,
-		refuseNonClient: w.overlay(),
-		focused:         w.axFocused(),
-		scale:           normalizeUIAScale(float64(w.scale())),
-		tree:            newUIATree(),
+		w:                    w,
+		state:                uiaBridgeInactive,
+		refuseNonClient:      w.overlay(),
+		focused:              w.axFocused(),
+		lastNotifiedFocusRID: -1,
+		scale:                normalizeUIAScale(float64(w.scale())),
+		tree:                 newUIATree(),
 	}
 }
 
@@ -327,28 +331,33 @@ func (b *uiaBridge) Publishes() bool {
 	return b.state == uiaBridgePlaceholder || b.state == uiaBridgeActive
 }
 
-func (b *uiaBridge) hasStructEvents() bool {
-	return len(b.structEvents) > 0
+func (b *uiaBridge) hasEvents() bool {
+	return len(b.eventQueue) > 0
 }
 
 func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgeClosed || b.state == uiaBridgeInactive {
 		return false
 	}
-	if len(b.structEvents) > 0 {
+	if len(b.eventQueue) > 0 {
 		return true
 	}
 	if b.state == uiaBridgePlaceholder {
 		return b.rootDirty && b.stagedRoot != nil
 	}
-	return b.rootDirty
+	return b.rootDirty || b.focusDirty
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
+	b.setRootWithSeq(root, b.stagedSeq+1)
+}
+
+func (b *uiaBridge) setRootWithSeq(root *platform.AXNode, seq uint64) {
 	if b.state == uiaBridgeClosed {
 		return
 	}
 	b.stagedRoot = root
+	b.stagedSeq = max(seq, b.stagedSeq+1)
 	b.rootDirty = true
 }
 
@@ -368,6 +377,28 @@ func (b *uiaBridge) SetFocused(focused bool) {
 		return
 	}
 	b.focused = focused
+	if !focused {
+		b.lastNotifiedFocusRID = -1
+		b.focusDirty = false
+		b.dropQueuedFocusEvents()
+		return
+	}
+	b.focusDirty = true
+}
+
+func (b *uiaBridge) dropQueuedFocusEvents() {
+	if len(b.eventQueue) == 0 {
+		return
+	}
+	dst := b.eventQueue[:0]
+	for _, ev := range b.eventQueue {
+		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+			continue
+		}
+		dst = append(dst, ev)
+	}
+	clear(b.eventQueue[len(dst):])
+	b.eventQueue = dst
 }
 
 func (b *uiaBridge) Announce(string, bool) {}
@@ -388,9 +419,11 @@ func (b *uiaBridge) ensureCOM(rec *uiaNodeRecord) (uintptr, error) {
 	if rec.comBase != 0 {
 		return rec.comBase, nil
 	}
-	mask := uiaNodeChildMask
+	mask := rec.patternMask
 	if rec == b.tree.root {
 		mask = uiaNodeRootMask
+	} else {
+		mask |= uiaNodeChildMask
 	}
 	base, err := newUIANodeCOM(mask, &uiaBridgeNode{bridge: b, rec: rec})
 	if err != nil {
@@ -447,54 +480,72 @@ func (b *uiaBridge) applyStagedRoot(promoteInvalidate, suppressEvents bool) {
 	root := b.stagedRoot
 	b.stagedRoot = nil
 	b.rootDirty = false
+	b.appliedSeq = b.stagedSeq
 	cw, ch := b.logicalClientSize()
 	retired, events := b.tree.apply(root, cw, ch, promoteInvalidate, suppressEvents)
 	for _, rec := range retired {
 		b.retireNodeCOM(rec)
 	}
 	if len(events) > 0 {
-		b.structEvents = append(b.structEvents, events...)
+		b.eventQueue = append(b.eventQueue, events...)
 	}
 }
 
-// Update runs pure semantic diff and queues StructureChanged events without
-// invoking reentrant UIA outbound calls.
+// Update runs pure semantic diff and queues StructureChanged, PropertyChanged,
+// and Automation events without invoking reentrant UIA outbound calls.
 func (b *uiaBridge) Update() {
 	if b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive {
 		return
 	}
-	if !b.rootDirty {
+	if !b.rootDirty && !b.focusDirty {
 		return
 	}
-	if b.state == uiaBridgePlaceholder {
-		if b.stagedRoot == nil {
-			b.rootDirty = false
-			return
+	if b.rootDirty {
+		if b.state == uiaBridgePlaceholder {
+			if b.stagedRoot == nil {
+				b.rootDirty = false
+				b.focusDirty = false
+				return
+			}
+			promoteInvalidate := b.exposedPlaceholder
+			b.exposedPlaceholder = false
+			b.state = uiaBridgeActive
+			b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
+		} else {
+			b.applyStagedRoot(false, false)
 		}
-		promoteInvalidate := b.exposedPlaceholder
-		b.exposedPlaceholder = false
-		b.state = uiaBridgeActive
-		b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
-		return
 	}
-	b.applyStagedRoot(false, false)
+	if b.state == uiaBridgeActive && b.focused {
+		target := b.tree.focusTarget()
+		if target != nil && target.runtimeID != b.lastNotifiedFocusRID {
+			b.dropQueuedFocusEvents()
+			b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
+				kind:            uiaEventAutomation,
+				eventID:         uiaEventIDFocusChanged,
+				sender:          target,
+				senderRuntimeID: target.runtimeID,
+			})
+			b.lastNotifiedFocusRID = target.runtimeID
+		}
+	}
+	b.focusDirty = false
 }
 
-func (b *uiaBridge) popStructEvent() uiaStructEvent {
-	ev := b.structEvents[0]
-	n := len(b.structEvents)
+func (b *uiaBridge) popEvent() uiaQueuedEvent {
+	ev := b.eventQueue[0]
+	n := len(b.eventQueue)
 	if n <= 1 {
-		b.structEvents[0] = uiaStructEvent{}
-		b.structEvents = b.structEvents[:0]
+		b.eventQueue[0] = uiaQueuedEvent{}
+		b.eventQueue = b.eventQueue[:0]
 		return ev
 	}
-	copy(b.structEvents, b.structEvents[1:])
-	b.structEvents[n-1] = uiaStructEvent{}
-	b.structEvents = b.structEvents[:n-1]
+	copy(b.eventQueue, b.eventQueue[1:])
+	b.eventQueue[n-1] = uiaQueuedEvent{}
+	b.eventQueue = b.eventQueue[:n-1]
 	return ev
 }
 
-func (b *uiaBridge) isEventSenderAlive(ev uiaStructEvent) bool {
+func (b *uiaBridge) isEventSenderAlive(ev uiaQueuedEvent) bool {
 	rec := ev.sender
 	if rec == nil || rec.retired || rec.runtimeID != ev.senderRuntimeID {
 		return false
@@ -511,28 +562,62 @@ func (b *uiaBridge) isEventSenderAlive(ev uiaStructEvent) bool {
 	return true
 }
 
-func raiseUIAStructureChangedEvent(base uintptr, ev uiaStructEvent) {
+func raiseUIAStructureChangedEvent(base uintptr, ev uiaQueuedEvent) {
 	if procUiaRaiseStructureChangedEvent.Find() != nil {
 		return
 	}
-	if ev.kind == uiaStructChildRemoved {
-		rid := [2]int32{uiaAppendRuntimeID, ev.removedRuntimeID}
+	if ev.structKind == uiaStructChildRemoved {
+		rid := [2]int32{uiaAppendRuntimeID, ev.removedRID}
 		call(procUiaRaiseStructureChangedEvent, base, uintptr(uiaStructChildRemoved), uintptr(unsafe.Pointer(&rid[0])), 2)
 		runtime.KeepAlive(&rid)
 		return
 	}
 	// Per Microsoft StructureChangeType remarks: ChildAdded passes the newly added
 	// child provider with (nil, 0); ChildrenReordered/Invalidated pass parent with (nil, 0).
-	call(procUiaRaiseStructureChangedEvent, base, uintptr(ev.kind), 0, 0)
+	call(procUiaRaiseStructureChangedEvent, base, uintptr(ev.structKind), 0, 0)
 }
 
-func (w *window) flushUIAStructEvents(b *uiaBridge) (blocked bool) {
-	if b == nil || !b.hasStructEvents() {
+func raiseUIAAutomationEvent(base uintptr, eventID int32) {
+	if procUiaRaiseAutomationEvent.Find() != nil {
+		return
+	}
+	call(procUiaRaiseAutomationEvent, base, uintptr(uint32(eventID)))
+}
+
+func raiseUIAPropertyChangedEvent(base uintptr, propID int32, oldVal, newVal uiaPropValue) {
+	if procUiaRaiseAutomationPropertyChangedEvent.Find() != nil {
+		return
+	}
+	var oldVar, newVar uiaVariant
+	defer uiaFreeVariant(&oldVar)
+	defer uiaFreeVariant(&newVar)
+	if failed(uiaFillVariant(oldVal, &oldVar)) || failed(uiaFillVariant(newVal, &newVar)) {
+		return
+	}
+	call(procUiaRaiseAutomationPropertyChangedEvent, base, uintptr(uint32(propID)),
+		uintptr(unsafe.Pointer(&oldVar)), uintptr(unsafe.Pointer(&newVar)))
+	runtime.KeepAlive(&oldVar)
+	runtime.KeepAlive(&newVar)
+}
+
+func raiseUIAEvent(base uintptr, ev uiaQueuedEvent) {
+	switch ev.kind {
+	case uiaEventStruct:
+		raiseUIAStructureChangedEvent(base, ev)
+	case uiaEventProperty:
+		raiseUIAPropertyChangedEvent(base, ev.propID, ev.oldVal, ev.newVal)
+	case uiaEventAutomation:
+		raiseUIAAutomationEvent(base, ev.eventID)
+	}
+}
+
+func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
+	if b == nil || !b.hasEvents() {
 		return false
 	}
 	p := w.p
 	kit := w.ax
-	for b.hasStructEvents() {
+	for b.hasEvents() {
 		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() {
 			return false
 		}
@@ -540,19 +625,24 @@ func (w *window) flushUIAStructEvents(b *uiaBridge) (blocked bool) {
 			return true
 		}
 		if !uiaClientsListening() {
-			clear(b.structEvents)
-			b.structEvents = b.structEvents[:0]
+			clear(b.eventQueue)
+			b.eventQueue = b.eventQueue[:0]
 			return false
 		}
-		ev := b.popStructEvent()
+		ev := b.popEvent()
 		if !b.isEventSenderAlive(ev) {
 			continue
+		}
+		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+			if !b.focused || ev.sender != b.tree.focusTarget() {
+				continue
+			}
 		}
 		base, err := b.ensureCOM(ev.sender)
 		if err != nil || uiaNodeAddRefBase(base) == 0 {
 			continue
 		}
-		raiseUIAStructureChangedEvent(base, ev)
+		raiseUIAEvent(base, ev)
 		uiaNodeReleaseBase(base)
 	}
 	return false
@@ -611,6 +701,12 @@ func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool
 		b.exposedPlaceholder = false
 		b.state = uiaBridgeActive
 		b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
+		if b.focused {
+			b.lastNotifiedFocusRID = b.tree.focusTarget().runtimeID
+		} else {
+			b.lastNotifiedFocusRID = -1
+		}
+		b.focusDirty = false
 	}
 	// Step 7 & 8: mark exposedPlaceholder if still Placeholder and return rootBase.
 	return b.returnRootProvider(wParam, lParam)
@@ -641,13 +737,16 @@ func (b *uiaBridge) Close() {
 	}
 	b.state = uiaBridgeClosed
 	b.exposedPlaceholder = false
+	b.focusDirty = false
+	b.lastNotifiedFocusRID = -1
 	b.stagedRoot = nil
 	b.rootDirty = false
-	clear(b.structEvents)
-	b.structEvents = nil
+	clear(b.eventQueue)
+	b.eventQueue = nil
 	for key, rec := range b.tree.nodes {
 		delete(b.tree.nodes, key)
 		rec.retired = true
+		uiaResetNodeLinks(rec)
 		if rec == b.tree.root {
 			continue
 		}
@@ -657,6 +756,172 @@ func (b *uiaBridge) Close() {
 		b.retireNodeCOM(b.tree.root)
 	}
 	b.tree.root = nil
+}
+
+type uiaPendingAction struct {
+	key       uiaNodeKey
+	runtimeID int32
+	comGen    uint32
+	source    *platform.AXNode
+	intent    uiaPendingIntent
+	value     string
+	fromRange bool
+	rangeVal  float64
+}
+
+func (w *window) isIMETargetComposing(targetID string) bool {
+	return w != nil && targetID != "" && w.ime.field && w.ime.id == targetID && w.composing()
+}
+
+func (b *uiaBridge) knownFocusedFieldID() string {
+	return b.knownFocusedFieldIDFor(b.focused)
+}
+
+func (b *uiaBridge) knownFocusedFieldIDFor(windowFocused bool) string {
+	if b.w != nil && b.w.ime.field && b.w.ime.id != "" {
+		return b.w.ime.id
+	}
+	if windowFocused {
+		if ft := b.tree.focusTarget(); ft != nil {
+			return ft.key.id
+		}
+	}
+	return ""
+}
+
+func (b *uiaBridge) postAction(rec *uiaNodeRecord, act uiaPendingAction) {
+	act.key = rec.key
+	act.runtimeID = rec.runtimeID
+	act.comGen = rec.comGen
+	act.source = rec.source
+	b.w.p.Post(func() {
+		b.executePostedAction(act)
+	})
+}
+
+func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
+	w := b.w
+	if w == nil || w.closed || w.ax == nil || w.ax.adapter != b || b.state != uiaBridgeActive || w.h == nil {
+		return
+	}
+	rec := b.tree.nodes[act.key]
+	if rec == nil || rec.retired || rec.runtimeID != act.runtimeID || rec.comGen != act.comGen {
+		return
+	}
+	liveSrc, ok := uiaResolvePendingSource(
+		act.key.id,
+		act.source,
+		rec.source,
+		w.ax.rootChanged,
+		w.ax.root,
+		b.rootDirty,
+		b.stagedRoot,
+	)
+	if !ok {
+		return
+	}
+	liveTreeSeq := b.appliedSeq
+	liveMask := rec.patternMask
+	ctx := uiaPendingContext{
+		found:         true,
+		isRoot:        rec == b.tree.root,
+		hasContainer:  rec.selContainer != nil,
+		targetIsFocus: rec.key == b.tree.focusKey,
+	}
+	ctx.parentCtx.multiselectable = rec.pat.inMultiselectable
+	if ctx.hasContainer {
+		ctx.selectedCount = rec.selContainer.selectedCount
+	}
+	if w.ax.rootChanged {
+		liveTreeSeq = w.ax.rootSeq
+		ctx = uiaPendingTargetContext(w.ax.root, liveSrc)
+		if !ctx.found {
+			return
+		}
+		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
+	} else if b.rootDirty {
+		liveTreeSeq = b.stagedSeq
+		ctx = uiaPendingTargetContext(b.stagedRoot, liveSrc)
+		if !ctx.found {
+			return
+		}
+		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
+	}
+	windowFocused := b.focused
+	if w.ax.focusChanged {
+		windowFocused = w.axFocused()
+	}
+	wantSlot, slotOK := uiaSlotForIntent(act.intent, act.fromRange)
+	if !slotOK || liveMask&(1<<wantSlot) == 0 {
+		return
+	}
+	if act.intent == uiaIntentSetValue {
+		vh, ok := w.h.(platform.AXValueHandler)
+		if !ok || !axplan.CanAXSetValue(liveSrc) {
+			return
+		}
+		if axplan.IsTextFieldLike(liveSrc) {
+			knownID := ""
+			if w.ime.field && w.ime.id != "" {
+				knownID = w.ime.id
+			} else if windowFocused && ctx.targetIsFocus {
+				knownID = act.key.id
+			}
+			if w.isIMETargetComposing(act.key.id) || axplan.TargetIsComposing(act.key.id, w.h, knownID) {
+				return
+			}
+		}
+		if act.fromRange {
+			if liveSrc.Role == "progressbar" || !axplan.IsRangedControl(liveSrc) || act.rangeVal < *liveSrc.Min || act.rangeVal > *liveSrc.Max {
+				return
+			}
+		}
+		vh.AXSetValue(act.key.id, act.value)
+		return
+	}
+	b.executePostedIntent(act, rec, liveSrc, ctx, liveTreeSeq, windowFocused)
+}
+
+func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode, ctx uiaPendingContext, liveTreeSeq uint64, windowFocused bool) {
+	w := b.w
+	if rec.inflightFallbackGen == liveTreeSeq && uiaSameDirectedIntent(rec.inflightFallbackIntent, act.intent) {
+		return
+	}
+	actionName, dispatch := uiaReplanIntentAction(
+		act.intent,
+		liveSrc,
+		act.key.id,
+		ctx.parentCtx.multiselectable,
+		ctx.hasContainer,
+		ctx.selectedCount,
+		windowFocused,
+		ctx.targetIsFocus,
+	)
+	if !dispatch {
+		return
+	}
+	if uiaIsInflightFallback(act.intent, actionName) {
+		rec.inflightFallbackIntent = act.intent
+		rec.inflightFallbackGen = liveTreeSeq
+	}
+	w.h.AXAction(act.key.id, actionName)
+	if act.intent != uiaIntentInvoke {
+		return
+	}
+	if w.closed || w.ax == nil || w.ax.adapter != b || b.state != uiaBridgeActive {
+		return
+	}
+	cur := b.tree.nodes[act.key]
+	if cur == nil || cur.retired || cur.runtimeID != act.runtimeID {
+		return
+	}
+	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
+		kind:            uiaEventAutomation,
+		eventID:         uiaEventIDInvokeInvoked,
+		sender:          cur,
+		senderRuntimeID: cur.runtimeID,
+	})
+	w.scheduleAccessibilityFlush()
 }
 
 type uiaBridgeNode struct {
@@ -674,31 +939,7 @@ func (n *uiaBridgeNode) propertyValue(propID int32, out *uiaVariant) uint32 {
 	isFocusTarget := n.rec.key == b.tree.focusKey
 	forceOffscreen := b.w != nil && (b.w.hidden || b.w.minimized)
 	val := n.rec.props.lookup(propID, uiaProcessID, windowFocused, isFocusTarget, forceOffscreen)
-	switch val.kind {
-	case uiaPropI4:
-		out.vt = uiaVariantTypeI4
-		out.data[0] = uint64(uint32(val.i4))
-		out.data[1] = 0
-	case uiaPropBool:
-		out.vt = uiaVariantTypeBool
-		if val.b {
-			out.data[0] = 0xFFFF
-		} else {
-			out.data[0] = 0
-		}
-		out.data[1] = 0
-	case uiaPropBSTR:
-		bstr := uiaAllocBSTR(val.str)
-		if bstr == 0 {
-			return uiaEOutOfMemory
-		}
-		out.vt = uiaVariantTypeBSTR
-		out.data[0] = uint64(bstr)
-		out.data[1] = 0
-	default:
-		*out = uiaVariant{}
-	}
-	return 0
+	return uiaFillVariant(val, out)
 }
 
 func (n *uiaBridgeNode) hostRawElementProvider(out *uintptr) uint32 {
@@ -799,10 +1040,325 @@ func (n *uiaBridgeNode) getFocus(out *uintptr) uint32 {
 	return n.returnFragment(n.bridge.tree.focusTarget(), uiaSlotFragment, out)
 }
 
-func (*uiaBridgeNode) rangeValueSetValue(float64) uint32  { return uiaENotImpl }
-func (*uiaBridgeNode) rangeValueGetValue(*float64) uint32 { return uiaENotImpl }
-func (*uiaBridgeNode) valueSetValue(string, bool) uint32  { return uiaENotImpl }
-func (*uiaBridgeNode) valueGetValue(*uintptr) uint32      { return uiaENotImpl }
+func (n *uiaBridgeNode) liveReady() (*uiaBridge, *uiaNodeRecord, bool) {
+	b := n.bridge
+	rec := n.rec
+	if b == nil || b.w == nil || b.w.closed || (b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive) || rec == nil || rec.retired {
+		return nil, nil, false
+	}
+	return b, rec, true
+}
+
+func boolToCOM(b bool) int32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (n *uiaBridgeNode) fragmentSetFocus() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	dispatch, noop, hr := uiaPlanSetFocus(&rec.pat, rec.key.id, b.focused, rec.key == b.tree.focusKey)
+	if hr != 0 || noop {
+		return hr
+	}
+	if dispatch {
+		if b.w.h == nil {
+			return uiaEInvalidOperation
+		}
+		b.postAction(rec, uiaPendingAction{intent: uiaIntentFocus})
+	}
+	return 0
+}
+
+func (n *uiaBridgeNode) invoke() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, hr := uiaPlanInvoke(&rec.pat, rec.key.id)
+	if hr != 0 {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentInvoke})
+	return 0
+}
+
+func (n *uiaBridgeNode) toggle() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, hr := uiaPlanToggle(&rec.pat, rec.key.id)
+	if hr != 0 {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentToggle})
+	return 0
+}
+
+func (n *uiaBridgeNode) toggleGetState(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.pat.toggleState()
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionItemSelect() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, noop, hr := uiaPlanSelect(&rec.pat, rec.key.id)
+	if hr != 0 || noop {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentSelect})
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionItemAddToSelection() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	var hasContainer bool
+	var selCount int
+	if rec.selContainer != nil {
+		hasContainer = true
+		selCount = rec.selContainer.selectedCount
+	}
+	_, noop, hr := uiaPlanAddToSelection(&rec.pat, rec.key.id, hasContainer, selCount)
+	if hr != 0 || noop {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentAddSelection})
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionItemRemoveFromSelection() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, noop, hr := uiaPlanRemoveFromSelection(&rec.pat, rec.key.id)
+	if hr != 0 || noop {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentRemoveSelection})
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionItemGetIsSelected(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(rec.pat.isSelected())
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionItemGetContainer(out *uintptr) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if c := rec.selContainer; c != nil && !c.retired && c.patternMask&(1<<uiaSlotSelection) != 0 {
+		return n.returnFragment(c, uiaSlotSimple, out)
+	}
+	*out = 0
+	return 0
+}
+
+func (n *uiaBridgeNode) expandCollapseExpand() uint32 {
+	return n.expandCollapseOp(true)
+}
+
+func (n *uiaBridgeNode) expandCollapseCollapse() uint32 {
+	return n.expandCollapseOp(false)
+}
+
+func (n *uiaBridgeNode) expandCollapseOp(expand bool) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, noop, hr := uiaPlanExpandCollapse(&rec.pat, rec.key.id, expand)
+	if hr != 0 || noop {
+		return hr
+	}
+	if b.w.h == nil {
+		return uiaEInvalidOperation
+	}
+	intent := uiaIntentCollapse
+	if expand {
+		intent = uiaIntentExpand
+	}
+	b.postAction(rec, uiaPendingAction{intent: intent})
+	return 0
+}
+
+func (n *uiaBridgeNode) expandCollapseGetState(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.pat.expandCollapseState()
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueSetValue(val float64) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, hasVH := b.w.h.(platform.AXValueHandler)
+	norm, formatted, hr := uiaPlanRangeSetValue(&rec.pat, rec.key.id, val, hasVH)
+	if hr != 0 {
+		return hr
+	}
+	b.postAction(rec, uiaPendingAction{
+		intent:    uiaIntentSetValue,
+		value:     formatted,
+		fromRange: true,
+		rangeVal:  norm,
+	})
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueGetValue(out *float64) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.pat.numVal
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueIsReadOnly(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(rec.pat.rangeIsReadOnly())
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueGetMaximum(out *float64) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.pat.maxVal
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueGetMinimum(out *float64) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.pat.minVal
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueGetLargeChange(out *float64) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, large := uiaRangeSteps(rec.pat.role, rec.pat.minVal, rec.pat.maxVal)
+	*out = large
+	return 0
+}
+
+func (n *uiaBridgeNode) rangeValueGetSmallChange(out *float64) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	small, _ := uiaRangeSteps(rec.pat.role, rec.pat.minVal, rec.pat.maxVal)
+	*out = small
+	return 0
+}
+
+func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	w := b.w
+	_, hasVH := w.h.(platform.AXValueHandler)
+	if hr := uiaPlanSetValue(&rec.pat, rec.key.id, valid, hasVH); hr != 0 {
+		return hr
+	}
+	if rec.pat.isTextFieldLike {
+		if w.isIMETargetComposing(rec.key.id) {
+			return uiaEInvalidOperation
+		}
+		p := w.p
+		if p != nil && !w.closed && !p.shuttingDown && !p.dead && !p.ffiTripped() &&
+			!w.inFrame && p.uiBusy == 0 && !p.axFlushing && w.h != nil {
+			windowFocused := b.focused
+			if w.ax != nil && w.ax.focusChanged {
+				windowFocused = w.axFocused()
+			}
+			p.enterUI()
+			composing := axplan.TargetIsComposing(rec.key.id, w.h, b.knownFocusedFieldIDFor(windowFocused))
+			p.leaveUI()
+			if w.closed || b.state != uiaBridgeActive || rec.retired || w.ax == nil || w.ax.adapter != b {
+				return hrUIAElementNotAvailable
+			}
+			if composing {
+				return uiaEInvalidOperation
+			}
+		}
+	}
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentSetValue, value: val})
+	return 0
+}
+
+func (n *uiaBridgeNode) valueGetValue(out *uintptr) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	bstr := uiaAllocBSTR(rec.pat.effectiveValue())
+	if bstr == 0 {
+		return uiaEOutOfMemory
+	}
+	*out = bstr
+	return 0
+}
+
+func (n *uiaBridgeNode) valueIsReadOnly(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(rec.pat.valueIsReadOnly())
+	return 0
+}
 func (*uiaBridgeNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {
 	return uiaENotImpl
 }

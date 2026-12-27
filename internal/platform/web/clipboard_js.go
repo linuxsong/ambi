@@ -60,11 +60,19 @@ func (p *Platform) WriteClipboardText(text string) error {
 	return p.writeClipboard(platform.ClipboardData{Text: text}, true)
 }
 
+// SetClipboardWriteHandler implements platform.AsyncClipboard.
+func (p *Platform) SetClipboardWriteHandler(fn func(platform.ClipboardWriteResult)) {
+	if p == nil {
+		return
+	}
+	p.clip.writeHandler = fn
+}
+
 // WriteClipboardData validates d synchronously (rejecting URLs/Files with
 // ErrUnsupported and oversized payloads with ErrDataTooLarge) and queues a
 // single combined write on the lossless main-thread FIFO.
 func (p *Platform) WriteClipboardData(d platform.ClipboardData) error {
-	return p.writeClipboard(d, d.Text != "")
+	return p.writeClipboard(d, d.HasText || d.Text != "")
 }
 
 func (p *Platform) isRunning() bool {
@@ -179,11 +187,36 @@ func (p *Platform) drainPendingClipDeliveriesBatch() {
 	}
 }
 
+func (p *Platform) notifyClipWriteResult(res platform.ClipboardWriteResult) {
+	if !p.isRunning() || p.clip.writeHandler == nil {
+		return
+	}
+	fn := p.clip.writeHandler
+	fn(res)
+}
+
+func (p *Platform) handleClipFocusLost() {
+	reads, abortedStaging := p.clip.onFocusLost()
+	p.sendReadDispatches(reads)
+	if abortedStaging {
+		p.notifyClipWriteResult(platform.ClipboardWriteResult{
+			Kind: platform.ClipboardWriteSet,
+			Err:  platform.ErrUnavailable,
+		})
+	}
+}
+
 func (p *Platform) applyEncodeSettlement(s clipEncodeSettlement) {
 	if s.sendWrite {
 		p.sendClipboardWrite(s.writeGen, s.writeSnap)
 	}
 	p.sendReadDispatches(s.releaseReads)
+	if s.writeErr != nil {
+		p.notifyClipWriteResult(platform.ClipboardWriteResult{
+			Kind: platform.ClipboardWriteSet,
+			Err:  s.writeErr,
+		})
+	}
 	if s.scheduleDelivery {
 		p.drainPendingClipDeliveriesBatch()
 	}
@@ -385,6 +418,23 @@ func (p *Platform) handleJSClipboard(args []js.Value) any {
 	return nil
 }
 
+func parseJSOptionalBool(v js.Value) (bool, bool) {
+	if v.Type() == js.TypeUndefined {
+		return false, true
+	}
+	if v.Type() != js.TypeBoolean {
+		return false, false
+	}
+	return v.Bool(), true
+}
+
+func clampClipErrCode(code uint64) uint8 {
+	if code <= 255 {
+		return uint8(code)
+	}
+	return ClipErrUnavailable
+}
+
 func (p *Platform) enqueueJSPaste(msg js.Value) {
 	if _, ok := parseSafeJSUint(msg.Get("seq"), 1); !ok {
 		return
@@ -399,6 +449,10 @@ func (p *Platform) enqueueJSPaste(msg js.Value) {
 	}
 	asyncVal := msg.Get("async")
 	if asyncVal.Type() != js.TypeBoolean {
+		return
+	}
+	hasTextProp, ok := parseJSOptionalBool(msg.Get("hasText"))
+	if !ok {
 		return
 	}
 	text, ok := parseJSStringOpt(msg.Get("text"), platform.MaxDataPackageBytes)
@@ -424,7 +478,11 @@ func (p *Platform) enqueueJSPaste(msg js.Value) {
 	if len(imgBytes) > 0 && !isAllowedImageMIME(imgType) {
 		return
 	}
+	hasText := hasTextProp || text != ""
 	estBytes := len(text) + len(html) + urlBytes + len(imgBytes)
+	if estBytes == 0 && hasText {
+		estBytes = clipPlaceholderEstBytes
+	}
 	if estBytes <= 0 {
 		return
 	}
@@ -432,6 +490,7 @@ func (p *Platform) enqueueJSPaste(msg js.Value) {
 		sessionGen: sessionGen,
 		policyGen:  policyGen,
 		async:      asyncVal.Bool(),
+		hasText:    hasText,
 		text:       text,
 		html:       html,
 		urls:       urls,
@@ -467,12 +526,15 @@ func (p *Platform) enqueueJSWriteResult(msg js.Value) {
 		res.ok = okVal.Bool()
 		if mask, maskOK := parseSafeJSUint(msg.Get("writtenMask"), 0); maskOK {
 			res.writtenMask = platform.ClipboardFormat(mask) & webWriteFormatsMask
+			if code, codeOK := parseSafeJSUint(msg.Get("errCode"), 0); codeOK {
+				res.errCode = clampClipErrCode(code)
+			}
 		} else {
 			res.ok = false
 			res.errCode = ClipErrUnavailable
 		}
-		if code, codeOK := parseSafeJSUint(msg.Get("errCode"), 0); codeOK {
-			res.errCode = uint8(code)
+		if !res.ok && res.errCode == ClipErrNone {
+			res.errCode = ClipErrUnavailable
 		}
 	} else {
 		res.ok = false
@@ -507,16 +569,17 @@ func (p *Platform) enqueueJSReadResult(msg js.Value) {
 		return
 	}
 	if errCodeVal != uint64(ClipErrNone) {
-		code := ClipErrUnavailable
-		if errCodeVal <= 255 {
-			code = uint8(errCodeVal)
-		}
 		p.enqueueClipResult(webClipResult{
 			kind:     clipResRead,
 			reqID:    reqID,
-			errCode:  code,
+			errCode:  clampClipErrCode(errCodeVal),
 			estBytes: clipPlaceholderEstBytes,
 		})
+		return
+	}
+	hasTextProp, ok := parseJSOptionalBool(msg.Get("hasText"))
+	if !ok {
+		p.enqueueClipResult(fallback(ClipErrUnavailable))
 		return
 	}
 	text, ok := parseJSStringOpt(msg.Get("text"), platform.MaxDataPackageBytes)
@@ -553,6 +616,7 @@ func (p *Platform) enqueueJSReadResult(msg js.Value) {
 		kind:       clipResRead,
 		reqID:      reqID,
 		errCode:    ClipErrNone,
+		hasText:    hasTextProp || text != "",
 		text:       text,
 		html:       html,
 		imageType:  imgType,
@@ -572,7 +636,11 @@ func (p *Platform) enqueueClipResult(res webClipResult) {
 }
 
 func (p *Platform) applyClipResult(res webClipResult) {
-	if resolved, ok := p.clip.applyResult(res); ok && resolved.done != nil {
-		resolved.done(resolved.data, resolved.err)
+	resolvedRead, okRead, resolvedWrite, okWrite := p.clip.applyResult(res)
+	if okRead && resolvedRead.done != nil {
+		resolvedRead.done(resolvedRead.data, resolvedRead.err)
+	}
+	if okWrite {
+		p.notifyClipWriteResult(resolvedWrite.result)
 	}
 }

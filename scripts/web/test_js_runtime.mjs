@@ -1305,6 +1305,12 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
       clipCalls.push(["read"]);
       if (readMode === "empty") return Promise.reject({ name: "DataError" });
       if (readMode === "deny") return Promise.reject({ name: "NotAllowedError" });
+      if (readMode === "empty-plain") {
+        return Promise.resolve([{
+          types: ["text/plain"],
+          getType: async () => ({ size: 0, text: async () => "" }),
+        }]);
+      }
       if (readMode === "huge-utf8") {
         return Promise.resolve([{
           types: ["text/plain"],
@@ -1422,6 +1428,7 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
     isTrusted: false,
     target: body,
     clipboardData: {
+      types: ["text/plain", "text/html", "text/uri-list"],
       getData: (t) => (t === "text/plain" ? "hello" : t === "text/html" ? "<b>h</b>" : t === "text/uri-list" ? "https://example.com\nfile:///etc/passwd\n#comment" : ""),
       items: [],
       files: [],
@@ -1431,7 +1438,45 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   assert.equal(syncPasteEv.defaultPrevented, true);
   assert.equal(posted[beforeSyncPaste].type, "paste");
   assert.equal(posted[beforeSyncPaste].async, false);
+  assert.equal(posted[beforeSyncPaste].hasText, true);
   assert.deepEqual(posted[beforeSyncPaste].urls, ["https://example.com"]);
+
+  // Empty text/plain sync paste carries hasText: true and text: "".
+  const beforeEmptySyncPaste = posted.length;
+  const emptySyncPasteEv = makePreventableEvent({
+    isTrusted: false,
+    target: body,
+    clipboardData: {
+      types: ["text/plain"],
+      getData: () => "",
+      items: [],
+      files: [],
+    },
+  });
+  docTarget.emit("paste", emptySyncPasteEv);
+  assert.equal(posted[beforeEmptySyncPaste].type, "paste");
+  assert.equal(posted[beforeEmptySyncPaste].async, false);
+  assert.equal(posted[beforeEmptySyncPaste].hasText, true);
+  assert.equal(posted[beforeEmptySyncPaste].text, "");
+
+  // Async pasteQueue with empty text/plain + failed image read still posts hasText: true.
+  const beforeEmptyQueuePaste = posted.length;
+  const failFile = { size: 2, type: "image/png", arrayBuffer: () => Promise.reject(new Error("empty-plain-img-fail")) };
+  docTarget.emit("paste", makePreventableEvent({
+    isTrusted: false,
+    target: canvas,
+    clipboardData: {
+      types: ["text/plain"],
+      getData: () => "",
+      items: [{ kind: "file", type: "image/png", getAsFile: () => failFile }],
+      files: [failFile],
+    },
+  }));
+  await new Promise((r) => setTimeout(r, 15));
+  const emptyQueueMsg = posted.slice(beforeEmptyQueuePaste).find((m) => m.type === "paste" && m.async === true);
+  assert.ok(emptyQueueMsg, "expected async paste message for empty text/plain");
+  assert.equal(emptyQueueMsg.hasText, true);
+  assert.equal(emptyQueueMsg.text, "");
 
   // Async image pasteQueue: cap 4 (5th dropped), oversized >64MiB skipped, arrayBuffer error caught without wedging.
   let releaseImg1 = null;
@@ -1453,7 +1498,7 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   releaseImg1();
   await new Promise((r) => setTimeout(r, 20));
   const asyncPastes = posted.filter((m) => m.type === "paste" && m.async === true);
-  assert.equal(asyncPastes.length, 2); // item 1 active + items 2/3/4 queued (=4 total); items 5/6 dropped.
+  assert.equal(asyncPastes.length, 3); // 1 empty-plain queue paste + items 1 and 4 from batch above.
 
   // Focus loss (doc.hasFocus()=false without blur event) during item 1 aborts
   // item 2 before arrayBuffer() is called and drains pasteQueue cleanly.
@@ -1466,7 +1511,7 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(item2ReadCalls, 0);
   assert.equal(ctrl.getState().pasteQueueLen, 0);
-  assert.equal(posted.filter((m) => m.type === "paste" && m.async === true).length, 2);
+  assert.equal(posted.filter((m) => m.type === "paste" && m.async === true).length, 3);
   docFocused = true;
   winTarget.emit("focus");
   doc.activeElement = canvas;
@@ -1618,12 +1663,20 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   readMode = "huge-utf8";
   workerRef.onmessage({ data: { type: "readClipboard", reqID: 4, wantMask: 1 } });
   await new Promise((r) => setTimeout(r, 15));
+  readMode = "empty-plain";
+  workerRef.onmessage({ data: { type: "readClipboard", reqID: 5, wantMask: 1 } });
+  await new Promise((r) => setTimeout(r, 15));
   const r2 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 2);
   const r3 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 3);
   const r4 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 4);
+  const r5 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 5);
   assert.equal(r2.errCode, 0);
+  assert.equal(r2.hasText, false);
   assert.equal(r3.errCode, 1);
   assert.equal(r4.errCode, 2);
+  assert.equal(r5.errCode, 0);
+  assert.equal(r5.hasText, true);
+  assert.equal(r5.text, "");
 
   // clipOps cap 96 rejects overflow with ClipErrDataTooLarge.
   readMode = "ok";
@@ -1741,17 +1794,30 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   assert.equal(clipRecv[0].type, "paste");
   assert.equal(prefsRecv[2][0], 5); // Focus delivered strictly after paste!
 
+  // Empty text paste with hasText: true is accounted with CLIP_PLACEHOLDER_BYTES;
+  // invalid non-boolean hasText on paste is dropped; invalid non-boolean hasText on clipboardReadResult degrades to placeholder.
+  rt.enqueueStructuredMessage({ type: "paste", seq: 2, sessionGen: 0, policyGen: 0, async: false, hasText: "bad", text: "drop" });
+  rt.enqueueStructuredMessage({ type: "paste", seq: 3, sessionGen: 0, policyGen: 0, async: false, hasText: true, text: "", html: "", urls: [], imageType: "", imageBytes: null });
+  await flushMicrotasks();
+  assert.equal(clipRecv.some((m) => m.type === "paste" && m.seq === 2), false);
+  const emptyPasteRecv = clipRecv.find((m) => m.type === "paste" && m.seq === 3);
+  assert.ok(emptyPasteRecv && emptyPasteRecv.hasText === true && emptyPasteRecv.text === "");
+
   // Overload placeholder on clipResultQueue (64 normal + 1 overflow).
   for (let i = 0; i < 64; i += 1) {
     rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: i + 1, errCode: 0, text: "x" });
   }
   rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: 999, errCode: 0, text: "overflow" });
   rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: 1000, errCode: "bad" });
+  rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: 1001, errCode: 0, hasText: "bad", text: "x" });
   await flushMicrotasks();
   const r999 = clipRecv.find((m) => m.reqID === 999);
   const r1000 = clipRecv.find((m) => m.reqID === 1000);
+  const r1001 = clipRecv.find((m) => m.reqID === 1001);
   assert.equal(r999.errCode, 2);
   assert.equal(r1000.errCode, 1);
+  assert.equal(r1001.errCode, 1);
+  assert.equal(r1001.hasText, false);
 
   // Transferable: real WebAssembly.Memory backing buffer and subarray view MUST be copied before transfer.
   const wMemPosts = [];
@@ -3768,7 +3834,15 @@ async function main() {
     ["worker:prefs_merge_appearance", workerCov, workerSource, "pendingPrefs[1] = (pendingPrefs[1] & ~0x03) | (u8[1] ? 1 : 0) | (u8[2] ? 2 : 0);", "function enqueueMessage(buf) {"],
     ["worker:paste_waits_clip_handler", workerCov, workerSource, "if (edgeQueue[0].kind === \"paste\" && clipboardHandler === null) {\n          break;\n        }", "function drainInbox() {", "break;"],
     ["worker:fairness_k4_yield", workerCov, workerSource, "clipResultBurst = otherReady ? clipResultBurst + 1 : 0;", "function drainInbox() {"],
-    ["worker:clip_result_overload_placeholder", workerCov, workerSource, "enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);", "function enqueueStructuredMessage(data) {"],
+    ["worker:clip_result_overload_placeholder", workerCov, workerSource, "enqueueClipResultPlaceholder(true, data.reqID, (validErr && validHasText) ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);", "function enqueueStructuredMessage(data) {"],
+
+    // New M1.6c-1b checks (D3612 precise coverage).
+    ["host:paste_empty_plain_has_text", hostCov, hostSource, "async: false,\n        hasText,", "function handlePaste(ev) {"],
+    ["host:paste_queue_empty_plain_has_text", hostCov, hostSource, "hasText: Boolean(item.hasText),", "async function pumpPasteQueue() {"],
+    ["host:clip_read_empty_plain_has_text", hostCov, hostSource, "text = res.text;\n        hasText = true;", "async function execClipRead(op, replyOnce) {"],
+    ["worker:estimate_paste_empty_has_text", workerCov, workerSource, "if (total === 0 && msg.hasText === true) {\n    return CLIP_PLACEHOLDER_BYTES;\n  }", "function estimatePasteBytes(msg) {", "return CLIP_PLACEHOLDER_BYTES;"],
+    ["worker:paste_invalid_has_text_drop", workerCov, workerSource, "if (data.hasText !== undefined && typeof data.hasText !== \"boolean\") {\n        return;\n      }", "function enqueueStructuredMessage(data) {", "return;"],
+    ["worker:clip_read_invalid_has_text_placeholder", workerCov, workerSource, "enqueueClipResultPlaceholder(true, data.reqID, (validErr && validHasText) ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);", "function enqueueStructuredMessage(data) {", "CLIP_ERR_UNAVAILABLE"],
     ["worker:transfer_independent_copy", workerCov, workerSource, "if (!isValidStandaloneUint8(view, wasmMemory)) {\n    out = view.slice();\n  }", "function toIndependentUint8(raw, wasmMemory, transferSet) {"],
     ["worker:writeClipboard_post", workerCov, workerSource, 'type: "writeClipboard",', "writeClipboard(writeGen, payload) {"],
     ["worker:clearClipboard_post", workerCov, workerSource, 'type: "clearClipboard",', "clearClipboard(writeGen) {"],

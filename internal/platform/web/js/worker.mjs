@@ -594,6 +594,9 @@ function estimatePasteBytes(msg) {
   if (img && typeof img.byteLength === "number" && img.byteLength > 0) {
     total += img.byteLength;
   }
+  if (total === 0 && msg.hasText === true) {
+    return CLIP_PLACEHOLDER_BYTES;
+  }
   return total;
 }
 
@@ -1023,6 +1026,7 @@ export function createWorkerRuntime(deps = {}) {
         type: "clipboardReadResult",
         reqID: id,
         errCode,
+        hasText: false,
         text: "",
         html: "",
         imageType: "",
@@ -1051,6 +1055,9 @@ export function createWorkerRuntime(deps = {}) {
       ) {
         return;
       }
+      if (data.hasText !== undefined && typeof data.hasText !== "boolean") {
+        return;
+      }
       const bytes = estimatePasteBytes(data);
       if (bytes <= 0 || bytes > PASTE_QUEUE_MAX_BYTES || pasteQueueCount >= PASTE_QUEUE_MAX || pasteQueueBytes + bytes > PASTE_QUEUE_MAX_BYTES) {
         return;
@@ -1076,10 +1083,11 @@ export function createWorkerRuntime(deps = {}) {
       if (!isPositiveSafeInt(data.reqID)) return;
       const estBytes = estimateReadResultBytes(data);
       const validErr = isNonNegSafeInt(data.errCode);
+      const validHasText = data.hasText === undefined || typeof data.hasText === "boolean";
       const imgLen = data.imageBytes && typeof data.imageBytes.byteLength === "number" ? data.imageBytes.byteLength : 0;
-      const valid = validErr && estBytes <= CLIP_RESULT_QUEUE_MAX_BYTES && imgLen <= MAX_CLIP_IMAGE_BYTES;
+      const valid = validErr && validHasText && estBytes <= CLIP_RESULT_QUEUE_MAX_BYTES && imgLen <= MAX_CLIP_IMAGE_BYTES;
       if (!valid || normalClipResultCount >= CLIP_RESULT_QUEUE_MAX || clipResultBytes + estBytes > CLIP_RESULT_QUEUE_MAX_BYTES) {
-        enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
+        enqueueClipResultPlaceholder(true, data.reqID, (validErr && validHasText) ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
       } else {
         pushClipResult(data, estBytes, false);
       }

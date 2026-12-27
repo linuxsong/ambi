@@ -161,7 +161,7 @@ func (a *app) WriteClipboardText(text string) error {
 // WriteClipboardData implements platform.Clipboard.
 func (a *app) WriteClipboardData(d platform.ClipboardData) error {
 	assertMain("WriteClipboardData")
-	return a.writeClipboard(d, d.Text != "")
+	return a.writeClipboard(d, d.HasText || d.Text != "")
 }
 
 func (a *app) writeClipboard(d platform.ClipboardData, hasText bool) error {
@@ -558,7 +558,8 @@ func readPasteboardData(pb objc.ID, want platform.ClipboardFormat) (platform.Cli
 }
 
 func isDarwinClipboardDataEmpty(d platform.ClipboardData) bool {
-	return d.Text == "" &&
+	return !d.HasText &&
+		d.Text == "" &&
 		d.HTML == "" &&
 		len(d.ImageBytes) == 0 &&
 		len(d.Files) == 0 &&
@@ -592,6 +593,7 @@ func readPasteboardDataWithOptions(pb objc.ID, want platform.ClipboardFormat, al
 				}
 			} else {
 				d.Text = string(b)
+				d.HasText = true
 			}
 		} else if str := send(pb, "stringForType:", nsPasteboardTypeString); str != 0 {
 			s, err := goStringLimited(str, platform.MaxDataPackageBytes)
@@ -601,6 +603,7 @@ func readPasteboardDataWithOptions(pb objc.ID, want platform.ClipboardFormat, al
 				}
 			} else {
 				d.Text = s
+				d.HasText = true
 			}
 		}
 	}

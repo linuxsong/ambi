@@ -101,7 +101,7 @@ func (p *plat) WriteClipboardText(text string) error {
 
 // WriteClipboardData implements platform.Clipboard.
 func (p *plat) WriteClipboardData(d platform.ClipboardData) error {
-	return p.writeClipboardData(d, d.Text != "")
+	return p.writeClipboardData(d, d.HasText || d.Text != "")
 }
 
 func (p *plat) writeClipboardData(d platform.ClipboardData, hasText bool) error {
@@ -322,8 +322,9 @@ func (p *plat) readClipboardData(want platform.ClipboardFormat) (platform.Clipbo
 		return d, nil
 	}
 	if owner == p.helper && p.clip.owned {
-		if want&platform.ClipboardText != 0 {
+		if want&platform.ClipboardText != 0 && p.clip.hasText {
 			d.Text = p.clip.text
+			d.HasText = true
 		}
 		if want&platform.ClipboardHTML != 0 {
 			d.HTML = p.clip.html
@@ -382,11 +383,12 @@ func (p *plat) readClipboardData(want platform.ClipboardFormat) (platform.Clipbo
 			target = info.textTarget
 		}
 		if target != 0 {
-			txt, _, txtErr := p.readForeignText(target, overallDeadline)
+			txt, hasText, txtErr := p.readForeignText(target, overallDeadline)
 			if txtErr != nil {
 				return d, txtErr
 			}
 			d.Text = txt
+			d.HasText = hasText
 		}
 	}
 	if want&platform.ClipboardHTML != 0 && hasTargets && info.htmlTarget != 0 {

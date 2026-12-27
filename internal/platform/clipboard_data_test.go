@@ -363,3 +363,36 @@ func TestFormatFileURI(t *testing.T) {
 		}
 	}
 }
+
+func TestClipboardDataHasTextEmptyRoundTrip(t *testing.T) {
+	emptyWithText := ClipboardData{Text: "", HasText: true}
+	if got := ClipboardDataFormats(emptyWithText); got != ClipboardText {
+		t.Fatalf("ClipboardDataFormats(empty HasText=true) = %v, want ClipboardText", got)
+	}
+	filteredText := FilterClipboardData(emptyWithText, ClipboardText)
+	if !filteredText.HasText || filteredText.Text != "" {
+		t.Fatalf("FilterClipboardData(empty HasText=true, ClipboardText) = %+v, want HasText=true", filteredText)
+	}
+	filteredHTML := FilterClipboardData(emptyWithText, ClipboardHTML)
+	if filteredHTML.HasText || filteredHTML.Text != "" {
+		t.Fatalf("FilterClipboardData(empty HasText=true, ClipboardHTML) = %+v, want HasText=false", filteredHTML)
+	}
+
+	emptyWithoutText := ClipboardData{}
+	if got := ClipboardDataFormats(emptyWithoutText); got != 0 {
+		t.Fatalf("ClipboardDataFormats(empty HasText=false) = %v, want 0", got)
+	}
+	filteredNone := FilterClipboardData(emptyWithoutText, ClipboardText)
+	if filteredNone.HasText || filteredNone.Text != "" {
+		t.Fatalf("FilterClipboardData(empty HasText=false, ClipboardText) = %+v, want HasText=false", filteredNone)
+	}
+
+	nonEmptyImplicit := ClipboardData{Text: "hello"}
+	if got := ClipboardDataFormats(nonEmptyImplicit); got != ClipboardText {
+		t.Fatalf("ClipboardDataFormats(non-empty) = %v, want ClipboardText", got)
+	}
+	filteredImplicit := FilterClipboardData(nonEmptyImplicit, ClipboardText)
+	if !filteredImplicit.HasText || filteredImplicit.Text != "hello" {
+		t.Fatalf("FilterClipboardData(non-empty, ClipboardText) = %+v, want HasText=true Text=hello", filteredImplicit)
+	}
+}

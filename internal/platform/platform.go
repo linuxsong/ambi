@@ -253,10 +253,12 @@ const (
 
 // ClipboardData is clipboard content crossing the platform boundary (ADR-024, ADR-083).
 // Empty fields are not offered when writing and were not present when
-// reading.
+// reading, except when HasText explicitly marks empty text presence (D4470).
 type ClipboardData struct {
 	Text string
-	HTML string
+	// HasText reports explicit text presence, including empty text (D4470).
+	HasText bool
+	HTML    string
 	// Image is written: a PNG the ui encodes off the UI thread.
 	Image PendingImage
 	// ImageBytes is read: the image as the clipboard holds it, encoded as
@@ -276,6 +278,17 @@ type ClipboardData struct {
 // than text. A write or clear rejected before replacing the selection keeps
 // the previous selection and ownership.
 //
+// Platform protocol semantics vs. Go interface capabilities (D4471):
+//   - macOS, Windows, X11, and Headless commit synchronously; ClearClipboard
+//     leaves HasText == false.
+//   - Linux Wayland's underlying wl_data_device.set_selection is arbitrated by
+//     the compositor; in this stage Wayland still integrates through synchronous
+//     Clipboard and does not implement AsyncClipboard.
+//   - Web executes writes and clears asynchronously via navigator.clipboard
+//     (ClearClipboard clears local ownership/formats and overwrites the system
+//     clipboard with writeText("")); Web and Headless async test mode implement
+//     AsyncClipboard.
+//
 // When the application quits, an image still encoding is waited for, at
 // most ClipboardQuitWait: on macOS and Windows to put it on the clipboard,
 // which outlives the process; on X11 and Wayland only to answer requests
@@ -287,15 +300,15 @@ type Clipboard interface {
 	// WriteClipboardText replaces the clipboard with one text representation,
 	// even when text is empty.
 	WriteClipboardText(text string) error
-	// WriteClipboardData replaces the clipboard before it returns: from
-	// then on every paste gets d. Text is written at once. d.Image may
-	// still be encoding: a request for it waits (macOS, Windows) or is
-	// answered when encoding ends (X11). When encoding ends macOS puts
-	// the PNG on the clipboard; Windows keeps it for later requests and
-	// quit, since setting it would notify clipboard listeners again. Once
-	// d has been replaced, the image is only given to the requests waiting
-	// for it, and canceled when none is. On Windows it fails while another
-	// program keeps the clipboard open.
+	// WriteClipboardData replaces the clipboard before it returns on synchronous
+	// backends (or queues the write on AsyncClipboard backends): from then on
+	// every paste gets d. Text is written at once. d.Image may still be encoding:
+	// a request for it waits (macOS, Windows) or is answered when encoding ends
+	// (X11). When encoding ends macOS puts the PNG on the clipboard; Windows
+	// keeps it for later requests and quit, since setting it would notify
+	// clipboard listeners again. Once d has been replaced, the image is only
+	// given to the requests waiting for it, and canceled when none is. On Windows
+	// it fails while another program keeps the clipboard open.
 	WriteClipboardData(d ClipboardData) error
 	// ReadClipboardData requests the representations in want during the call
 	// and calls done on the UI thread after it returns. A backend may finish
@@ -308,6 +321,36 @@ type Clipboard interface {
 	// OwnsClipboard reports whether the clipboard still holds what this
 	// application last wrote. It does not read the content.
 	OwnsClipboard() bool
+}
+
+// ClipboardWriteKind identifies whether an asynchronous clipboard settlement
+// came from a write or a clear operation.
+type ClipboardWriteKind uint8
+
+const (
+	ClipboardWriteSet ClipboardWriteKind = iota
+	ClipboardWriteClear
+)
+
+// ClipboardWriteResult reports the terminal outcome of an asynchronous
+// clipboard write or clear after the backend has settled ownership/formats.
+type ClipboardWriteResult struct {
+	Kind    ClipboardWriteKind
+	Formats ClipboardFormat
+	Err     error
+}
+
+// AsyncClipboard is optionally implemented by platforms whose clipboard writes
+// and clears complete asynchronously after WriteClipboard*/ClearClipboard
+// return nil (first phase: Web; Headless async simulation in tests).
+type AsyncClipboard interface {
+	SetClipboardWriteHandler(fn func(ClipboardWriteResult))
+}
+
+// ClipboardWatcher is optionally implemented by platforms that can notify
+// when external clipboard changes occur.
+type ClipboardWatcher interface {
+	WatchClipboard(changed func())
 }
 
 // ClipboardQuitWait is how long quitting waits for a clipboard image that

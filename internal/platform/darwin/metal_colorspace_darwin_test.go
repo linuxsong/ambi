@@ -48,17 +48,17 @@ func loadCGColorSpaceTestAPI(t *testing.T) cgColorSpaceTestAPI {
 	return api
 }
 
-func assertLayerColorSpaceSRGB(t *testing.T, label string, layer objc.ID, api cgColorSpaceTestAPI) {
-	t.Helper()
+func checkLayerColorSpaceSRGB(label string, layer objc.ID, api cgColorSpaceTestAPI) error {
 	cs := uintptr(send(layer, "colorspace"))
 	if cs == 0 {
-		t.Fatalf("%s: CAMetalLayer.colorspace = 0, want kCGColorSpaceSRGB", label)
+		return fmt.Errorf("%s: CAMetalLayer.colorspace = 0, want kCGColorSpaceSRGB", label)
 	}
 	// CGColorSpaceGetName follows the Get Rule: never CFRelease its return value.
 	name := api.getName(cs)
 	if name == 0 || api.cfEqual(name, api.srgbName) == 0 {
-		t.Fatalf("%s: CAMetalLayer.colorspace name = %#x, want kCGColorSpaceSRGB (%#x)", label, name, api.srgbName)
+		return fmt.Errorf("%s: CAMetalLayer.colorspace name = %#x, want kCGColorSpaceSRGB (%#x)", label, name, api.srgbName)
 	}
+	return nil
 }
 
 func TestApplyMetalLayerColorSpaceOwnershipAndGuards(t *testing.T) {
@@ -68,7 +68,7 @@ func TestApplyMetalLayerColorSpaceOwnershipAndGuards(t *testing.T) {
 		withPool(func() {
 			bareLayer := send(class("CAMetalLayer"), "layer")
 			if bareLayer == 0 {
-				t.Fatal("CAMetalLayer layer returned 0")
+				panic("CAMetalLayer layer returned 0")
 			}
 			send(bareLayer, "retain")
 			defer send(bareLayer, "release")
@@ -85,25 +85,25 @@ func TestApplyMetalLayerColorSpaceOwnershipAndGuards(t *testing.T) {
 			// Guard 1: zero layer must not create or release.
 			applyMetalLayerColorSpace(0, api.srgbName, fakeCreate, fakeRelease)
 			if createCount != 0 || releaseCount != 0 {
-				t.Fatalf("zero layer: create=%d release=%d, want 0/0", createCount, releaseCount)
+				panic(fmt.Errorf("zero layer: create=%d release=%d, want 0/0", createCount, releaseCount))
 			}
 
 			// Guard 2: zero color space name must not create or release.
 			applyMetalLayerColorSpace(uintptr(bareLayer), 0, fakeCreate, fakeRelease)
 			if createCount != 0 || releaseCount != 0 {
-				t.Fatalf("zero name: create=%d release=%d, want 0/0", createCount, releaseCount)
+				panic(fmt.Errorf("zero name: create=%d release=%d, want 0/0", createCount, releaseCount))
 			}
 
 			// Guard 3: nil create must not release.
 			applyMetalLayerColorSpace(uintptr(bareLayer), api.srgbName, nil, fakeRelease)
 			if releaseCount != 0 {
-				t.Fatalf("nil create: release=%d, want 0", releaseCount)
+				panic(fmt.Errorf("nil create: release=%d, want 0", releaseCount))
 			}
 
 			// Guard 4: nil release must return before calling create to prevent leaks/panics.
 			applyMetalLayerColorSpace(uintptr(bareLayer), api.srgbName, fakeCreate, nil)
 			if createCount != 0 {
-				t.Fatalf("nil release: create=%d, want 0", createCount)
+				panic(fmt.Errorf("nil release: create=%d, want 0", createCount))
 			}
 
 			// Guard 5: create returning 0 must neither release nor mutate layer.colorspace.
@@ -113,10 +113,10 @@ func TestApplyMetalLayerColorSpaceOwnershipAndGuards(t *testing.T) {
 			}
 			applyMetalLayerColorSpace(uintptr(bareLayer), api.srgbName, zeroCreate, fakeRelease)
 			if createCount != 1 || releaseCount != 0 {
-				t.Fatalf("create=0: create=%d release=%d, want 1/0", createCount, releaseCount)
+				panic(fmt.Errorf("create=0: create=%d release=%d, want 1/0", createCount, releaseCount))
 			}
 			if got := send(bareLayer, "colorspace"); got != 0 {
-				t.Fatalf("create=0 mutated colorspace to %#x, want 0", got)
+				panic(fmt.Errorf("create=0 mutated colorspace to %#x, want 0", got))
 			}
 
 			// Normal path: exactly one create paired with one release and retained on layer.
@@ -137,20 +137,34 @@ func TestApplyMetalLayerColorSpaceOwnershipAndGuards(t *testing.T) {
 				},
 			)
 			if createCount != 1 || releaseCount != 1 || createdCS == 0 || releasedCS != createdCS {
-				t.Fatalf("normal path ownership mismatch: create=%d release=%d created=%#x released=%#x",
-					createCount, releaseCount, createdCS, releasedCS)
+				panic(fmt.Errorf("normal path ownership mismatch: create=%d release=%d created=%#x released=%#x",
+					createCount, releaseCount, createdCS, releasedCS))
 			}
-			assertLayerColorSpaceSRGB(t, "applyMetalLayerColorSpace", bareLayer, api)
+			if err := checkLayerColorSpaceSRGB("applyMetalLayerColorSpace", bareLayer, api); err != nil {
+				panic(err)
+			}
+
+			// Guard 5 (populated layer): create=0 must preserve an existing colorspace.
+			createCount, releaseCount = 0, 0
+			applyMetalLayerColorSpace(uintptr(bareLayer), api.srgbName, zeroCreate, fakeRelease)
+			if createCount != 1 || releaseCount != 0 {
+				panic(fmt.Errorf("create=0 on populated layer: create=%d release=%d, want 1/0", createCount, releaseCount))
+			}
+			if err := checkLayerColorSpaceSRGB("create=0 preserves existing sRGB", bareLayer, api); err != nil {
+				panic(err)
+			}
 
 			// Default helper path against the runtime-bound CoreGraphics symbols.
 			defaultLayer := send(class("CAMetalLayer"), "layer")
 			if defaultLayer == 0 {
-				t.Fatal("default CAMetalLayer layer returned 0")
+				panic("default CAMetalLayer layer returned 0")
 			}
 			send(defaultLayer, "retain")
 			defer send(defaultLayer, "release")
 			applyDefaultMetalLayerColorSpace(defaultLayer)
-			assertLayerColorSpaceSRGB(t, "applyDefaultMetalLayerColorSpace", defaultLayer, api)
+			if err := checkLayerColorSpaceSRGB("applyDefaultMetalLayerColorSpace", defaultLayer, api); err != nil {
+				panic(err)
+			}
 		})
 	})
 }
@@ -167,9 +181,13 @@ func TestGUIMetalLayerDefaultSRGBColorSpace(t *testing.T) {
 			Hidden: true,
 		}, &recorder{})
 		onMain(t, func() {
-			assertLayerColorSpaceSRGB(t, "initial window", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("initial window", w.layer, api); err != nil {
+				panic(err)
+			}
 			w.syncLayer(320, 200, 2)
-			assertLayerColorSpaceSRGB(t, "after syncLayer", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("after syncLayer", w.layer, api); err != nil {
+				panic(err)
+			}
 		})
 	})
 
@@ -179,9 +197,13 @@ func TestGUIMetalLayerDefaultSRGBColorSpace(t *testing.T) {
 			Height: 180,
 		}, &panelTrayHandler{}, &recorder{})
 		onMain(t, func() {
-			assertLayerColorSpaceSRGB(t, "initial tray panel", panel.layer, api)
+			if err := checkLayerColorSpaceSRGB("initial tray panel", panel.layer, api); err != nil {
+				panic(err)
+			}
 			panel.syncLayer(280, 220, 2)
-			assertLayerColorSpaceSRGB(t, "tray panel after syncLayer", panel.layer, api)
+			if err := checkLayerColorSpaceSRGB("tray panel after syncLayer", panel.layer, api); err != nil {
+				panic(err)
+			}
 		})
 	})
 }
@@ -214,7 +236,9 @@ func TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends(t *testing.T) {
 			})
 		})
 		onMain(t, func() {
-			assertLayerColorSpaceSRGB(t, "metalnative before configure", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("metalnative before configure", w.layer, api); err != nil {
+				panic(err)
+			}
 			target := w.Target()
 			var serr error
 			surf, serr = dev.CreateSurface(target)
@@ -237,7 +261,9 @@ func TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends(t *testing.T) {
 			if ferr := dev.Fault(); ferr != nil {
 				panic(ferr)
 			}
-			assertLayerColorSpaceSRGB(t, "metalnative after configure", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("metalnative after configure", w.layer, api); err != nil {
+				panic(err)
+			}
 		})
 	})
 
@@ -261,20 +287,24 @@ func TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends(t *testing.T) {
 			surf *gpu.Surface
 		)
 		t.Cleanup(func() {
+			var devErr error
 			onMain(t, func() {
 				if surf != nil {
 					surf.Close()
 				}
 				if ctx != nil {
-					if err := ctx.DeviceError(); err != nil {
-						t.Errorf("wgpunative device error: %v", err)
-					}
+					devErr = ctx.DeviceError()
 					ctx.Close()
 				}
 			})
+			if devErr != nil {
+				t.Errorf("wgpunative device error: %v", devErr)
+			}
 		})
 		onMain(t, func() {
-			assertLayerColorSpaceSRGB(t, "wgpunative before configure", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("wgpunative before configure", w.layer, api); err != nil {
+				panic(err)
+			}
 			target := w.Target()
 			device, oerr := wgpunative.Open(lib, &target)
 			if oerr != nil {
@@ -298,7 +328,9 @@ func TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends(t *testing.T) {
 			if send(w.layer, "device") == 0 {
 				panic("wgpunative did not configure the window's CAMetalLayer")
 			}
-			assertLayerColorSpaceSRGB(t, "wgpunative after configure", w.layer, api)
+			if err := checkLayerColorSpaceSRGB("wgpunative after configure", w.layer, api); err != nil {
+				panic(err)
+			}
 		})
 	})
 }

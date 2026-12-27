@@ -1136,6 +1136,7 @@ func TestDerivedCacheScaleRejectionAndSlowPathCounterexamples(t *testing.T) {
 		{name: "non_dyadic_140_120", scale: 140.0 / 120.0, fx: 3, tx: 5},
 		{name: "non_dyadic_1_3", scale: 1.3, fx: 3, tx: 5},
 		{name: "sub_grid_2_minus_33", scale: math.Exp2(-33), fx: 4, tx: 0},
+		{name: "mantissa_30bit_1_plus_2_minus_29", scale: 1 + math.Exp2(-29), fx: 1, tx: 0},
 		// ARM64 FMADDD vs FMULD+FADDD counterexamples (> 29 significand bits).
 		{name: "fma_1_plus_2_minus_32", scale: 1 + math.Exp2(-32), fx: float32(1 + math.Exp2(-23)), tx: -1},
 		{name: "fma_2197360685520_2_minus_32", scale: 2197360685520 * math.Exp2(-32), fx: float32(8394955 * math.Exp2(-32)), tx: -1},
@@ -1177,37 +1178,46 @@ func TestDerivedCacheScaleRejectionAndSlowPathCounterexamples(t *testing.T) {
 		})
 	}
 
-	t.Run("scale_exact_max_2p18_allowed", func(t *testing.T) {
-		sc := float64(1 << 18)
-		if !isSafeDerivedScale(sc) {
-			t.Fatalf("isSafeDerivedScale(2^18) = false, want true")
-		}
-		c := NewPathDerivedCache()
-		c.SetMinVerbs(4)
-		p := NewPathCap(5, 10)
-		p.MoveTo(0, 0)
-		p.LineTo(float32(math.Exp2(-18)), 0)
-		p.LineTo(float32(math.Exp2(-18)), float32(math.Exp2(-18)))
-		p.LineTo(0, float32(math.Exp2(-18)))
-		p.Close()
-		op := Operation{
-			Path:         &p,
-			Transform:    Transform{Scale: sc, DX: 10, DY: 20},
-			FillRule:     FillNonZero,
-			Paint:        solid,
-			Tolerance:    0.25,
-			DerivedCache: c,
-			PathID:       600,
-		}
-		r := image.Rect(0, 0, 64, 64)
-		assertOpMatchesUncached(t, "scale_2p18_cold", op, r)
-		before := c.Stats()
-		assertOpMatchesUncached(t, "scale_2p18_hit", op, r)
-		after := c.Stats()
-		if after.BoundsHits != before.BoundsHits+1 || after.KeyHits != before.KeyHits+2 {
-			t.Fatalf("scale=2^18 failed to hit: before=%+v after=%+v", before, after)
-		}
-	})
+	for i, tc := range []struct {
+		name  string
+		scale float64
+		coord float32
+	}{
+		{name: "scale_exact_max_2p18_allowed", scale: float64(1 << 18), coord: float32(math.Exp2(-18))},
+		{name: "scale_exact_min_2_minus_32_allowed", scale: math.Exp2(-32), coord: 1},
+		{name: "scale_exact_29bit_1_plus_2_minus_28_allowed", scale: 1 + math.Exp2(-28), coord: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isSafeDerivedScale(tc.scale) {
+				t.Fatalf("isSafeDerivedScale(%g) = false, want true", tc.scale)
+			}
+			c := NewPathDerivedCache()
+			c.SetMinVerbs(4)
+			p := NewPathCap(5, 10)
+			p.MoveTo(0, 0)
+			p.LineTo(tc.coord, 0)
+			p.LineTo(tc.coord, tc.coord)
+			p.LineTo(0, tc.coord)
+			p.Close()
+			op := Operation{
+				Path:         &p,
+				Transform:    Transform{Scale: tc.scale, DX: 10, DY: 20},
+				FillRule:     FillNonZero,
+				Paint:        solid,
+				Tolerance:    0.25,
+				DerivedCache: c,
+				PathID:       uint64(600 + i),
+			}
+			r := image.Rect(0, 0, 64, 64)
+			assertOpMatchesUncached(t, tc.name+"_cold", op, r)
+			before := c.Stats()
+			assertOpMatchesUncached(t, tc.name+"_hit", op, r)
+			after := c.Stats()
+			if after.BoundsHits != before.BoundsHits+1 || after.KeyHits != before.KeyHits+2 {
+				t.Fatalf("%s failed to hit: before=%+v after=%+v", tc.name, before, after)
+			}
+		})
+	}
 
 	t.Run("scale_2_625_point_disqualification", func(t *testing.T) {
 		for _, tc := range []struct {

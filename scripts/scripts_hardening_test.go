@@ -563,6 +563,177 @@ exit 0
 	}
 }
 
+func TestCachedGoToolHashCoversInternalDeps(t *testing.T) {
+	scriptBytes, err := os.ReadFile(filepath.Join("lib", "cached-go-tool.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(scriptBytes)
+	for _, want := range []string{"recipe=v2", "go version", "go env GOOS GOARCH", "go.mod", "go.sum", `"$d"/*.go`, "internal/nativedeps", "unset GOOS GOARCH GOFLAGS", "mktemp"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("cached-go-tool.sh missing %s", want)
+		}
+	}
+
+	// Guard: structcheck, importcheck, and ambi-test must not acquire unhashed internal deps.
+	const prefix = "github.com/linuxsong/ambi/"
+	allowedDeps := map[string]map[string]bool{
+		"./internal/cmd/structcheck": {},
+		"./internal/cmd/importcheck": {},
+		"./internal/cmd/ambi-test":   {prefix + "internal/nativedeps": true},
+	}
+	for _, pkg := range []string{"./internal/cmd/structcheck", "./internal/cmd/importcheck", "./internal/cmd/ambi-test"} {
+		self := prefix + strings.TrimPrefix(pkg, "./")
+		depsCmd := exec.Command("go", "list", "-deps", pkg)
+		depsCmd.Dir = ".."
+		out, err := depsCmd.Output()
+		if err != nil {
+			t.Fatalf("go list -deps %s: %v", pkg, err)
+		}
+		for dep := range strings.FieldsSeq(string(out)) {
+			if strings.HasPrefix(dep, prefix) && dep != self && !allowedDeps[pkg][dep] {
+				t.Fatalf("%s acquired internal dependency %s not covered by cached-go-tool.sh hash", pkg, dep)
+			}
+		}
+	}
+
+	// Empirical check: reuse cache on unchanged inputs; clear GOOS/GOARCH/GOFLAGS on build;
+	// invalidate on source, go.sum, and go version/GOOS changes; fallback uses 0700 private dir.
+	repo := t.TempDir()
+	for _, d := range []string{"scripts/lib", "internal/cmd/sampletool"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "scripts", "lib", "cached-go-tool.sh"), scriptBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/tool\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.sum"), []byte("sum-v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	toolSrc := filepath.Join(repo, "internal", "cmd", "sampletool", "main.go")
+	if err := os.WriteFile(toolSrc, []byte("package main\nfunc main(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubBin := t.TempDir()
+	buildLog := filepath.Join(stubBin, "build.log")
+	goStub := filepath.Join(stubBin, "go")
+	goScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == version ]]; then
+  echo "${MOCK_GO_VERSION:-go version go1.27.0}"
+  exit 0
+fi
+if [[ $1 == env ]]; then
+  echo "${MOCK_GO_OS:-darwin}"
+  echo "${MOCK_GO_ARCH:-arm64}"
+  exit 0
+fi
+if [[ $1 == build ]]; then
+  if [[ -n ${GOOS+x} || -n ${GOARCH+x} || -n ${GOFLAGS+x} ]]; then
+    echo "build inherited GOOS/GOARCH/GOFLAGS" >&2
+    exit 9
+  fi
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [[ $prev == -o ]]; then out=$a; fi
+    prev=$a
+  done
+  printf '%s\n' "$out" >>"$MOCK_BUILD_LOG"
+  printf '#!/usr/bin/env bash\necho ran\n' >"$out"
+  chmod +x "$out"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	runOnce := func(goVer, goOS, customState string) []string {
+		if err := os.WriteFile(buildLog, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "scripts/lib/cached-go-tool.sh", "./internal/cmd/sampletool")
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"AMBI_TEST_STATE_DIR="+customState,
+			"MOCK_BUILD_LOG="+buildLog,
+			"MOCK_GO_VERSION="+goVer,
+			"MOCK_GO_OS="+goOS,
+			"GOOS=plan9",
+			"GOARCH=386",
+			"GOFLAGS=-bogus",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cached-go-tool.sh failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "ran" {
+			t.Fatalf("unexpected tool output: %q", out)
+		}
+		raw, err := os.ReadFile(buildLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Fields(string(raw))
+	}
+
+	b1 := runOnce("go version go1.27.0", "darwin", stateDir)
+	if len(b1) != 1 {
+		t.Fatalf("first run builds=%d, want 1", len(b1))
+	}
+	if b1Hit := runOnce("go version go1.27.0", "darwin", stateDir); len(b1Hit) != 0 {
+		t.Fatalf("second run should reuse cache, got builds=%v", b1Hit)
+	}
+	if err := os.WriteFile(toolSrc, []byte("package main\nfunc main(){ _ = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b2 := runOnce("go version go1.27.0", "darwin", stateDir)
+	if len(b2) != 1 || filepath.Base(b2[0]) == filepath.Base(b1[0]) {
+		t.Fatalf("source change did not invalidate hash: b1=%v b2=%v", b1, b2)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.sum"), []byte("sum-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b3 := runOnce("go version go1.27.0", "darwin", stateDir)
+	if len(b3) != 1 || filepath.Base(b3[0]) == filepath.Base(b2[0]) {
+		t.Fatalf("go.sum change did not invalidate hash: b2=%v b3=%v", b2, b3)
+	}
+	b4 := runOnce("go version go1.27.1", "darwin", stateDir)
+	if len(b4) != 1 || filepath.Base(b4[0]) == filepath.Base(b3[0]) {
+		t.Fatalf("go version change did not invalidate hash: b3=%v b4=%v", b3, b4)
+	}
+	b5 := runOnce("go version go1.27.1", "linux", stateDir)
+	if len(b5) != 1 || filepath.Base(b5[0]) == filepath.Base(b4[0]) {
+		t.Fatalf("GOOS change did not invalidate hash: b4=%v b5=%v", b4, b5)
+	}
+
+	// Unwritable cache base falls back to a private 0700 temp dir and cleans it up.
+	blockedFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockedFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fb := runOnce("go version go1.27.1", "linux", blockedFile)
+	if len(fb) != 1 {
+		t.Fatalf("fallback run builds=%d, want 1", len(fb))
+	}
+	fbDir := filepath.Dir(fb[0])
+	if !strings.Contains(filepath.Base(fbDir), "ambi-test-tools-") {
+		t.Fatalf("fallback did not use per-user temp dir: %s", fbDir)
+	}
+	if _, err := os.Stat(fbDir); !os.IsNotExist(err) {
+		t.Fatalf("fallback temp dir was not cleaned up: %s err=%v", fbDir, err)
+	}
+}
+
 func TestAtspiScriptsPythonUnitTests(t *testing.T) {
 	py, err := exec.LookPath("python3")
 	if err != nil {

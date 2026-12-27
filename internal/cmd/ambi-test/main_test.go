@@ -781,6 +781,8 @@ func initTestGitRepoWithMetrics(t *testing.T) string {
 		"ui/plain.go":                                       "package ui\nfunc Plain() int { return 1 }\n",
 		"ui/metrics_sample_test.go":                         "//go:build ambi_metrics\n\npackage ui\n\nimport \"testing\"\n\nfunc TestUIMetricsSample(t *testing.T) {}\n",
 		"internal/gpu/timing_sample_test.go":                "//go:build ambi_metrics\n\npackage gpu\n\nimport \"testing\"\n\nfunc TestGPUMetricsSample(t *testing.T) {}\n",
+		"internal/cmd/profile-summary/main.go":              "package main\nfunc main() {}\n",
+		"internal/layout/tree.go":                           "package layout\n",
 		"internal/platform/darwin/feedback_sample_test.go":  "//go:build darwin && ambi_metrics\n\npackage darwin\n\nimport \"testing\"\n\nfunc TestDarwinFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/wayland/feedback_sample_test.go": "//go:build linux && ambi_metrics\n\npackage wayland\n\nimport \"testing\"\n\nfunc TestWaylandFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/x11/input_time_sample_test.go":   "//go:build linux && ambi_metrics\n\npackage x11\n\nimport \"testing\"\n\nfunc TestX11InputTimeSample(t *testing.T) {}\n",
@@ -2662,32 +2664,43 @@ func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mockBin := t.TempDir()
-	// Mock `go` to return malformed output on go list (triggering awk exit 1 inside run_target).
-	mockGo := filepath.Join(mockBin, "go")
-	if err := os.WriteFile(mockGo, []byte("#!/bin/sh\nif [ \"$1\" = \"env\" ]; then echo darwin/arm64/0; exit 0; fi\nif [ \"$1\" = \"list\" ]; then echo \"malformed_single_col\"; exit 0; fi\nexit 0\n"), 0o755); err != nil {
+	checkSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "check.sh"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "check.sh"))
+	tmpRepo := t.TempDir()
+	scriptsDir := filepath.Join(tmpRepo, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptsDir, "check.sh"), checkSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub scripts/test.sh to fail on check-matrix and verify check.sh propagates non-zero exit.
+	stubTestSh := filepath.Join(scriptsDir, "test.sh")
+	if err := os.WriteFile(stubTestSh, []byte("#!/bin/sh\nif [ \"$1\" = \"check-matrix\" ]; then echo \"matrix failed\" >&2; exit 1; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", filepath.Join(scriptsDir, "check.sh"))
 	env := make([]string, 0, len(os.Environ())+3)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "AMBI_CHECK_SKIP_MATRIX=") || strings.HasPrefix(kv, "AMBI_CHECK_ONLY_MATRIX=") {
+		if strings.HasPrefix(kv, "AMBI_CHECK_") {
 			continue
 		}
 		env = append(env, kv)
 	}
 	env = append(env,
-		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"AMBI_CHECK_DRYRUN=1",
+		"AMBI_CHECK_ONLY_MATRIX=1",
 		"AMBI_CHECK_JOBS=1",
 	)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("expected AMBI_CHECK_JOBS=1 check.sh to fail on malformed awk input, got exit 0:\n%s", string(out))
+		t.Fatalf("expected AMBI_CHECK_JOBS=1 check.sh to propagate check-matrix failure, got exit 0:\n%s", string(out))
 	}
-	if !strings.Contains(string(out), "malformed go list output row") {
-		t.Fatalf("expected malformed go list output row error in serial mode, got:\n%s", string(out))
+	if !strings.Contains(string(out), "matrix failed") {
+		t.Fatalf("expected matrix failed stderr in output, got:\n%s", string(out))
 	}
 }
 
@@ -2699,11 +2712,6 @@ func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mockBin := t.TempDir()
-	mockGo := filepath.Join(mockBin, "go")
-	if err := os.WriteFile(mockGo, []byte("#!/bin/sh\nif [ \"$1\" = \"env\" ]; then echo darwin/arm64/0; exit 0; fi\nif [ \"$1\" = \"list\" ]; then echo \"github.com/linuxsong/ambi/ui\tfoo.go|foo_test.go|\"; exit 0; fi\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	baseEnv := make([]string, 0, len(os.Environ())+4)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "AMBI_CHECK_") {
@@ -2712,7 +2720,6 @@ func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
 		baseEnv = append(baseEnv, kv)
 	}
 	baseEnv = append(baseEnv,
-		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"AMBI_CHECK_DRYRUN=1",
 		"AMBI_CHECK_ONLY_MATRIX=1",
 		"AMBI_CHECK_JOBS=1",
@@ -5200,6 +5207,9 @@ func TestRunnerLayoutCheckSteps(t *testing.T) {
 		return rc, out.String(), recs
 	}
 
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "layout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := exec.Command("git", "-C", repo, "branch", "base").Run(); err != nil {
 		t.Fatal(err)
 	}

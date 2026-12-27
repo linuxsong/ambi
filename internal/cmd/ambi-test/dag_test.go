@@ -21,6 +21,11 @@ import (
 func newDAGTestRunner(t *testing.T, extraEnv ...string) (*Runner, *bytes.Buffer, string, string) {
 	t.Helper()
 	repo := initTestGitRepo(t)
+	for _, rel := range []string{"ui", "internal/layout"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stateDir := t.TempDir()
 	env := append([]string{
 		"HOME=" + stateDir,
@@ -456,6 +461,7 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 	// gui:darwin after heavy & windows VM (may overlap gui:linux-remote), maxConcurrent >= 3.
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/layout/tree.go", "package layout\n")
 	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	r, out := env.newRunner(
@@ -1082,6 +1088,7 @@ func TestDAGPrestartAbortNilSafe(t *testing.T) {
 	}
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/layout/tree.go", "package layout\n")
 	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
@@ -1318,8 +1325,9 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 	// under KEEP_GOING=0 is preserved as fuzz-explore=0 while bench is bench=not-run.
 	r, out, repo, stateDir := newDAGTestRunner(t, "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
 	for rel, content := range map[string]string{
-		"ui/m_test.go":           "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
-		"internal/gpu/m_test.go": "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/layout/tree.go": "package layout\n",
+		"ui/m_test.go":            "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/gpu/m_test.go":  "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
 	} {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

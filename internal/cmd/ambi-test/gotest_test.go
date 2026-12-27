@@ -133,29 +133,37 @@ func TestPlanShardsHashCoversEveryNameOnce(t *testing.T) {
 
 func TestMergeDurationHistoryKeepsPlanThroughNoise(t *testing.T) {
 	now := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC)
-	old := &durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", Tests: map[string]float64{"TestA": 10, "TestB": 10}, Parallel: []string{"TestP"}}
-	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 12, "TestB": 12}, []string{"TestP"}, 0, now); changed || got != old {
+	old := &durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", Tests: map[string]float64{"TestA": 10, "TestB": 10}, Parallel: []string{"TestP"}, TestFileCount: 16}
+	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 12, "TestB": 12}, []string{"TestP"}, 0, 16, now); changed || got != old {
 		t.Errorf("20%% drift replaced the history")
 	}
-	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 14, "TestB": 12}, []string{"TestP"}, 0, now); !changed || got.Tests["TestA"] != 14 {
+	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 14, "TestB": 12}, []string{"TestP"}, 0, 16, now); !changed || got.Tests["TestA"] != 14 {
 		t.Errorf("30%% drift kept the history")
 	}
-	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestC": 10}, []string{"TestP"}, 0, now); !changed {
+	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestC": 10}, []string{"TestP"}, 0, 16, now); !changed {
 		t.Errorf("a changed test set kept the history")
 	}
-	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestB": 10}, nil, 0, now); !changed {
+	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestB": 10}, nil, 0, 16, now); !changed {
 		t.Errorf("a changed parallel set kept the history")
 	}
-	got, changed := mergeDurationHistory(nil, "p", "v", map[string]float64{"TestA": 1}, []string{"TestQ", "TestP"}, 2<<30, now)
-	if !changed || got.Version != shardPlanVersion || !slices.Equal(got.Parallel, []string{"TestP", "TestQ"}) || got.Updated != "2026-12-06T21:00:00Z" || got.PeakRSS != 2<<30 {
+	if got, changed := mergeDurationHistory(old, "p", "v", old.Tests, old.Parallel, 0, 20, now); !changed || got.TestFileCount != 20 {
+		t.Errorf("25%% test file growth kept the old history: changed=%v count=%d", changed, got.TestFileCount)
+	}
+	legacy := *old
+	legacy.TestFileCount = 0
+	if got, changed := mergeDurationHistory(&legacy, "p", "v", old.Tests, old.Parallel, 0, 16, now); !changed || got.TestFileCount != 16 {
+		t.Errorf("legacy history without test_file_count did not refresh: changed=%v count=%d", changed, got.TestFileCount)
+	}
+	got, changed := mergeDurationHistory(nil, "p", "v", map[string]float64{"TestA": 1}, []string{"TestQ", "TestP"}, 2<<30, 16, now)
+	if !changed || got.Version != shardPlanVersion || !slices.Equal(got.Parallel, []string{"TestP", "TestQ"}) || got.Updated != "2026-12-06T21:00:00Z" || got.PeakRSS != 2<<30 || got.TestFileCount != 16 {
 		t.Errorf("first history = %+v", got)
 	}
 	withRSS := *old
 	withRSS.PeakRSS = 1 << 30
-	if _, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 1<<30+1<<28, now); changed {
+	if _, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 1<<30+1<<28, 16, now); changed {
 		t.Errorf("a peak memory 25%% higher replaced the history")
 	}
-	if h, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 2<<30, now); !changed || h.PeakRSS != 2<<30 {
+	if h, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 2<<30, 16, now); !changed || h.PeakRSS != 2<<30 {
 		t.Errorf("a doubled peak memory kept the history")
 	}
 
@@ -1098,31 +1106,31 @@ func TestShouldShardPackage(t *testing.T) {
 	}{
 		{
 			name: "multi_shard",
-			g:    &goTester{repoDir: repo},
+			g:    &goTester{repoDir: repo, shardPkgs: []string{"fixture/big"}},
 			p:    &goTestPass{shards: 2},
 			want: true,
 		},
 		{
 			name: "slice_active",
-			g:    &goTester{repoDir: repo, slice: shardSlice{index: 1, total: 2}},
+			g:    &goTester{repoDir: repo, shardPkgs: []string{"fixture/big"}, slice: shardSlice{index: 1, total: 2}},
 			p:    &goTestPass{shards: 1},
 			want: true,
 		},
 		{
 			name: "single_shard_no_replay",
-			g:    &goTester{repoDir: repo},
+			g:    &goTester{repoDir: repo, shardPkgs: []string{"fixture/big"}},
 			p:    &goTestPass{shards: 1},
 			want: false,
 		},
 		{
 			name: "replay_match",
-			g:    &goTester{repoDir: repo, replay: plan},
+			g:    &goTester{repoDir: repo, shardPkgs: []string{"fixture/big"}, replay: plan},
 			p:    &goTestPass{shards: 1},
 			want: true,
 		},
 		{
 			name: "replay_variant_mismatch",
-			g:    &goTester{repoDir: repo, replay: plan},
+			g:    &goTester{repoDir: repo, shardPkgs: []string{"fixture/big"}, replay: plan},
 			p:    &goTestPass{shards: 1, args: goTestArgs{race: true}},
 			want: false,
 		},
@@ -1133,6 +1141,60 @@ func TestShouldShardPackage(t *testing.T) {
 				t.Fatalf("shouldShardPackage() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestShouldAutoShard(t *testing.T) {
+	makeFiles := func(n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = fmt.Sprintf("f%d_test.go", i)
+		}
+		return out
+	}
+	cases := []struct {
+		name        string
+		files       int
+		hist        *durationHistory
+		sliceActive bool
+		want        bool
+	}{
+		{"cold_below_threshold", 14, nil, false, false},
+		{"cold_at_threshold", 15, nil, false, true},
+		{"history_promote_slow", 4, &durationHistory{Tests: map[string]float64{"TestA": 7, "TestB": 5}, TestFileCount: 4}, false, true},
+		{"history_demote_fast", 16, &durationHistory{Tests: map[string]float64{"TestA": 4, "TestB": 3}, TestFileCount: 16}, false, false},
+		{"history_resample_25pct_growth", 20, &durationHistory{Tests: map[string]float64{"TestA": 2}, TestFileCount: 16}, false, true},
+		{"history_no_resample_small_growth", 19, &durationHistory{Tests: map[string]float64{"TestA": 2}, TestFileCount: 16}, false, false},
+		{"history_legacy_zero_file_count_resamples", 16, &durationHistory{Tests: map[string]float64{"TestA": 2}, TestFileCount: 0}, false, true},
+		{"slice_ignores_slow_history_small_pkg", 4, &durationHistory{Tests: map[string]float64{"TestA": 60}, TestFileCount: 4}, true, false},
+		{"slice_uses_cold_file_threshold", 15, &durationHistory{Tests: map[string]float64{"TestA": 1}, TestFileCount: 15}, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lp := listedPackage{ImportPath: "example.com/p", TestGoFiles: makeFiles(tc.files)}
+			if got := shouldAutoShard(lp, tc.hist, tc.sliceActive); got != tc.want {
+				t.Fatalf("shouldAutoShard(files=%d, slice=%v) = %v, want %v", tc.files, tc.sliceActive, got, tc.want)
+			}
+		})
+	}
+
+	// Verify goTester auto-mode reads history when !slice.active() and ignores it when slice.active().
+	stateDir := t.TempDir()
+	repo := t.TempDir()
+	lp := listedPackage{ImportPath: "example.com/big", Dir: filepath.Join(repo, "big"), TestGoFiles: makeFiles(16)}
+	if err := writeDurationHistory(durationHistoryPath(stateDir, "big"), &durationHistory{
+		Version: shardPlanVersion, Package: "example.com/big", Variant: "big",
+		Tests: map[string]float64{"TestFast": 1.5}, TestFileCount: 16,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g := &goTester{repoDir: repo, stateDir: stateDir}
+	if g.shouldShardPackage(&goTestPass{shards: 2}, lp) {
+		t.Fatal("auto mode should demote fast 16-file package based on duration history")
+	}
+	gSlice := &goTester{repoDir: repo, stateDir: stateDir, slice: shardSlice{index: 1, total: 2}}
+	if !gSlice.shouldShardPackage(&goTestPass{shards: 1}, lp) {
+		t.Fatal("sliced auto mode must ignore fast local history and apply deterministic cold threshold")
 	}
 }
 

@@ -121,7 +121,18 @@ unattended() { [[ ${AMBI_TEST_UNATTENDED:-0} == 1 || ${AMBI_AUTO_FETCH:-1} == 0 
 
 qemu_pid=
 work=
+_vm_bg_pids=()
 cleanup() {
+	if ((${#_vm_bg_pids[@]} > 0)); then
+		local bp
+		for bp in "${_vm_bg_pids[@]}"; do
+			if kill -0 "$bp" 2>/dev/null; then
+				kill "$bp" 2>/dev/null || true
+				wait "$bp" 2>/dev/null || true
+			fi
+		done
+		_vm_bg_pids=()
+	fi
 	if [[ $qemu_pid ]] && kill -0 "$qemu_pid" 2>/dev/null; then
 		kill "$qemu_pid" 2>/dev/null || true
 	fi
@@ -446,8 +457,38 @@ stage_dep() {
 
 # build_job puts the test binaries, the module's files and run.cmd into
 # $work/job/ambi-job.
+wait_build_batch() {
+	local pids_name=$1 logs_name=$2 fail_msg=$3
+	local -a _pids _logs
+	eval "_pids=(\"\${${pids_name}[@]+\"\${${pids_name}[@]}\"}\")"
+	eval "_logs=(\"\${${logs_name}[@]+\"\${${logs_name}[@]}\"}\")"
+	local k rc fail=0
+	for k in "${!_pids[@]}"; do
+		rc=0
+		wait "${_pids[$k]}" || rc=$?
+		if ((rc != 0)); then
+			fail=1
+			if [[ -f ${_logs[$k]} ]]; then
+				cat "${_logs[$k]}" >&2
+			fi
+		fi
+	done
+	eval "${pids_name}=()"
+	eval "${logs_name}=()"
+	_vm_bg_pids=()
+	((fail == 0)) || die "$fail_msg"
+}
+
+build_parallel_limit() {
+	local ncpu
+	ncpu=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+	[[ $ncpu =~ ^[1-9][0-9]*$ ]] || ncpu=4
+	if ((ncpu > 4)); then ncpu=4; fi
+	echo "$ncpu"
+}
+
 build_job() {
-	local job=$work/job/ambi-job list path pkgdir rel exe f module files app
+	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local tags=()
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
@@ -462,15 +503,19 @@ build_job() {
 	else
 		mkdir -p "$job/bin" "$job/src"
 	fi
-	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}} {{.Dir}}{{end}}' "$@" | sed '/^$/d')
+	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
 	# Tests read their sources and testdata (also a parent's) relative to the
 	# package directory. docs/ is left out: FAT may not keep its file names.
-	git ls-files -co --exclude-standard -- . ':(exclude)docs' | while IFS= read -r f; do
-		[[ -f $f ]] || continue
-		mkdir -p "$job/src/$(dirname "$f")"
-		cp "$f" "$job/src/$f"
-	done
+	git ls-files -z -co --exclude-standard -- . ':(exclude)docs' |
+		while IFS= read -r -d '' f; do
+			if [[ -f $f ]]; then
+				printf '%s\0' "$f"
+			fi
+		done >"$work/src-files"
+	if [[ -s $work/src-files ]]; then
+		COPYFILE_DISABLE=1 tar --no-xattrs --no-recursion --null -h -cf - -T "$work/src-files" | tar -xf - -C "$job/src"
+	fi
 	if [[ $vm_arch == amd64 ]]; then
 		cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
 		cp "$webview_dll" "$job/src/$webview_dir/"
@@ -499,7 +544,7 @@ build_job() {
 	# e2e starts example applications, which the guest cannot build: the
 	# ones its Windows test files start are prebuilt into bin/e2e.
 	module=$(go list -m)
-	if grep -q "^$module/e2e " <<<"$list"; then
+	if grep -q "^$module/e2e	" <<<"$list"; then
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		mkdir -p "$job/bin/e2e"
 		# The guest has no Go or network. Give it the distributable zip
@@ -516,8 +561,15 @@ build_job() {
 		cp "$accesskit_dll" "$job/bin/e2e/accesskit.dll"
 		cp "$accesskit_src/VERSION" "$job/bin/e2e/accesskit.dll.VERSION"
 		files=$(GOOS=windows GOARCH=amd64 go list -f '{{join .TestGoFiles " "}}' ./e2e)
+		local max_build_jobs e2e_pids=() e2e_logs=() e2e_log_dir="$work/e2e-build"
+		local e2e_seq=0
+		max_build_jobs=$(build_parallel_limit)
+		mkdir -p "$e2e_log_dir"
 		# shellcheck disable=SC2086 # file names without spaces
 		for app in $(cd e2e && grep -ho -E '(start|build)\(t, "[^"]+"' $files | sed -E 's/.*"(.*)"/\1/' | sort -u); do
+			if ((${#e2e_pids[@]} >= max_build_jobs)); then
+				wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
+			fi
 			log "building $app for e2e"
 			# idlecheck reads diagnostic counters, which exist only in
 			# ambi_metrics builds; the other applications stay default builds.
@@ -525,15 +577,31 @@ build_job() {
 			if [[ $app == internal/cmd/idlecheck ]]; then
 				tags=(-tags ambi_metrics)
 			fi
-			GOOS=windows GOARCH=amd64 go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.exe" "./$app"
+			e2e_seq=$((e2e_seq + 1))
+			local e2e_log="$e2e_log_dir/app-$e2e_seq.log"
+			GOOS=windows GOARCH=amd64 go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.exe" "./$app" >"$e2e_log" 2>&1 &
+			e2e_pids[${#e2e_pids[@]}]=$!
+			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
+			e2e_logs[${#e2e_logs[@]}]=$e2e_log
 		done
 		# buildMetrics (the load runner, the startup examples) takes
 		# ambi_metrics builds, which record profile sessions (D1170, D1177).
 		# shellcheck disable=SC2086 # file names without spaces
 		for app in $(cd e2e && grep -ho -E 'buildMetrics\(t, "[^"]+"' $files | sed -E 's/.*"(.*)"/\1/' | sort -u); do
+			if ((${#e2e_pids[@]} >= max_build_jobs)); then
+				wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
+			fi
 			log "building $app (ambi_metrics) for e2e"
-			GOOS=windows GOARCH=amd64 go build -tags ambi_metrics -o "$job/bin/e2e/${app//\//_}_metrics.exe" "./$app"
+			e2e_seq=$((e2e_seq + 1))
+			local e2e_log="$e2e_log_dir/metrics-$e2e_seq.log"
+			GOOS=windows GOARCH=amd64 go build -tags ambi_metrics -o "$job/bin/e2e/${app//\//_}_metrics.exe" "./$app" >"$e2e_log" 2>&1 &
+			e2e_pids[${#e2e_pids[@]}]=$!
+			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
+			e2e_logs[${#e2e_logs[@]}]=$e2e_log
 		done
+		if ((${#e2e_pids[@]} > 0)); then
+			wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
+		fi
 		printf 'set "AMBI_E2E_BIN=%%work%%\\bin\\e2e"\r\n' >>"$job/run.cmd"
 		# The VM desktop is controlled, so an idle-check attention is a failure.
 		printf 'set AMBI_E2E_STRICT_IDLE=1\r\n' >>"$job/run.cmd"
@@ -568,17 +636,67 @@ build_job() {
 		printf 'if not exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION" (echo vm-test: missing accesskit.dll.VERSION in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
 		printf 'set /p AKVER=<"%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION"\r\necho ACCESSKIT_VERSION=%%AKVER%%\r\n' >>"$job/run.cmd"
 	fi
-	while read -r path pkgdir; do
+	# Group packages into basename-unique batches and compile batches in parallel
+	# while preserving `-c ${go_tags[@]}` argument order and original run.cmd ordering.
+	local batch_root="$work/test-batches"
+	local batch_map="$batch_root/map.tsv"
+	local batch_pids=() batch_logs=() max_test_jobs
+	max_test_jobs=$(build_parallel_limit)
+	mkdir -p "$batch_root"
+	awk -F'\t' -v prefix="$batch_root/batch." '
+		NF < 2 || $1 == "" { next }
+		{
+			imp = $1
+			n = split(imp, parts, "/")
+			base = parts[n]
+			if (base ~ /^v([2-9][0-9]*|1[0-9]+)$/ && n > 1) {
+				base = parts[n - 1]
+			}
+			key = tolower(base)
+			idx = ++seen[key]
+			print idx "\t" imp "\t" $2 "\t" base
+			print imp > (prefix idx)
+		}
+	' <<<"$list" >"$batch_map"
+	local bf bdir b_log batch_pkgs=()
+	for bf in "$batch_root"/batch.*; do
+		[[ -e $bf ]] || continue
+		idx=${bf##*.}
+		bdir="$batch_root/out.$idx"
+		b_log="$batch_root/log.$idx"
+		batch_pkgs=()
+		while IFS= read -r path; do
+			[[ -n $path ]] && batch_pkgs[${#batch_pkgs[@]}]=$path
+		done <"$bf"
+		if ((${#batch_pkgs[@]} == 0)); then
+			continue
+		fi
+		mkdir -p "$bdir"
+		if ((${#batch_pids[@]} >= max_test_jobs)); then
+			wait_build_batch batch_pids batch_logs "building Windows test batch failed"
+		fi
+		log "building batch $idx (${#batch_pkgs[@]} package(s))"
+		GOOS=windows GOARCH="$vm_arch" go test -c ${go_tags[@]+"${go_tags[@]}"} -o "$bdir/" "${batch_pkgs[@]}" >"$b_log" 2>&1 &
+		batch_pids[${#batch_pids[@]}]=$!
+		_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
+		batch_logs[${#batch_logs[@]}]=$b_log
+	done
+	if ((${#batch_pids[@]} > 0)); then
+		wait_build_batch batch_pids batch_logs "building Windows test batch failed"
+	fi
+	while IFS=$'\t' read -r idx path pkgdir base; do
+		[[ -n $path ]] || continue
 		rel=${pkgdir#"$root"}
 		rel=${rel#/}
 		exe=$(echo "${rel:-root}" | tr '/' '_').test.exe
-		log "building $path"
-		GOOS=windows GOARCH="$vm_arch" go test -c ${go_tags[@]+"${go_tags[@]}"} -o "$job/bin/$exe" "$path"
+		local built_bin="$batch_root/out.$idx/${base}.test.exe"
+		[[ -f $built_bin ]] || die "missing compiled test binary for $path: $built_bin"
+		mv "$built_bin" "$job/bin/$exe"
 		# errorlevel 1 is false for the negative NTSTATUS codes of a crash.
 		# The start time matches the package to the times in foreground.log.
 		printf 'echo.\r\necho ### %s\r\necho started at %%time%%\r\ncd /d "%%work%%\\src\\%s"\r\n"%%work%%\\bin\\%s" -test.v -test.timeout=20m %s\r\nif %%errorlevel%% neq 0 set rc=1\r\n' \
 			"$path" "${rel//\//\\}" "$exe" "${AMBI_VM_TEST_ARGS:-}" >>"$job/run.cmd"
-	done <<<"$list"
+	done <"$batch_map"
 	# Stop the watcher and give it a moment to write its last line.
 	printf 'echo.>"%%~dp0foreground.stop"\r\nping -n 2 127.0.0.1 >nul\r\nexit /b %%rc%%\r\n' >>"$job/run.cmd"
 }

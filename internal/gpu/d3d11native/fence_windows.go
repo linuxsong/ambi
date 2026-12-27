@@ -172,12 +172,13 @@ func (d *Device) LoseDevice() {
 }
 
 // DestroyForTest simulates terminal device loss for integration tests without touching d3dDev.
+// Matches the webgpu.Device helper contract: returns nil once the lost fault is latched.
 func (d *Device) DestroyForTest() error {
 	if d == nil {
 		return nil
 	}
 	d.recordDeviceLost(errors.New("d3d11native: device destroyed for test"), 0)
-	return d.Fault()
+	return nil
 }
 
 func (d *Device) signalWakeup() {
@@ -319,7 +320,9 @@ func (d *Device) runFenceWaiter() {
 	idleHandles := [3]windows.Handle{d.waiter.stopEvent, d.waiter.removedEvent, d.waiter.submitEvent}
 	inFlightHandles := [3]windows.Handle{d.waiter.stopEvent, d.waiter.removedEvent, d.waiter.fenceEvent}
 	for {
-		if d.closeState.Load() != uint32(deviceOpen) || d.DeviceLost() {
+		// Exit only on terminal DeviceLost (or stopEvent in wait helpers) so Close()
+		// can drain published submissions during deviceClosingDraining without deadlocking.
+		if d.DeviceLost() {
 			return
 		}
 		last := d.waiter.lastSubmittedSeq.Load()
@@ -463,6 +466,22 @@ func (d *Device) waitForSeq(target uint64) {
 	d.waiter.waitMu.Lock()
 	for d.waiter.completedSeq.Load() < target &&
 		d.closeState.Load() == uint32(deviceOpen) &&
+		!d.DeviceLost() &&
+		!d.waiter.waiterFaulted.Load() {
+		d.waiter.waitCond.Wait()
+	}
+	d.waiter.waitMu.Unlock()
+}
+
+// waitForDrain blocks during Close() until completedSeq >= target, the device
+// is lost, or waiterFaulted is latched. Unlike waitForSeq, it intentionally
+// continues waiting while closeState is deviceClosingDraining.
+func (d *Device) waitForDrain(target uint64) {
+	if d == nil || d.waiter.waitCond == nil {
+		return
+	}
+	d.waiter.waitMu.Lock()
+	for d.waiter.completedSeq.Load() < target &&
 		!d.DeviceLost() &&
 		!d.waiter.waiterFaulted.Load() {
 		d.waiter.waitCond.Wait()

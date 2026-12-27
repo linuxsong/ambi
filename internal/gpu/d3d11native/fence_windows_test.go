@@ -548,7 +548,9 @@ func TestD3D11InFlightRingBackpressureAndConcurrentCloseLose(t *testing.T) {
 			}()
 			go func() {
 				defer wg.Done()
-				_ = dev.DestroyForTest()
+				if err := dev.DestroyForTest(); err != nil {
+					t.Errorf("DestroyForTest() = %v, want nil", err)
+				}
 			}()
 			wg.Wait()
 			if !dev.Closed() || dev.Fault() == nil || !dev.DeviceLost() {
@@ -1232,4 +1234,282 @@ func TestD3D11Soak(t *testing.T) {
 	}
 	t.Logf("TestD3D11Soak passed: frames=%d dur=%v handles=%d->%d completed=%d",
 		frames, dur, baseHandles, afterHandles, dev.CompletedSeq())
+}
+
+func TestD3D11DestroyForTestContract(t *testing.T) {
+	dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, nil)
+	if err := dev.DestroyForTest(); err != nil {
+		t.Fatalf("DestroyForTest() = %v, want nil", err)
+	}
+	if !dev.DeviceLost() {
+		t.Fatal("expected DeviceLost() == true after DestroyForTest()")
+	}
+	ferr := dev.Fault()
+	if ferr == nil {
+		t.Fatal("expected non-nil Fault() after DestroyForTest()")
+	}
+	if st, ok := webgpu.StageOf(ferr); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("Fault() stage = (%v, %v), want StageDeviceLost (err=%v)", st, ok, ferr)
+	}
+}
+
+func TestD3D11CloseDrainAndNonBlockingStates(t *testing.T) {
+	t.Run("healthy_close_drains_inflight_and_immediate_and_rejects_concurrent", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		enteredCh := make(chan struct{}, 1)
+		var gateOn atomic.Bool
+		var fenceEv atomic.Uintptr
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 3}, &testRuntimeHooks{
+			fenceSetEvent: func(fence uintptr, val uint64, ev uintptr) uint32 {
+				fenceEv.Store(ev)
+				return fenceSetEventOnCompletion(fence, val, ev)
+			},
+			waitForMultiple: func(handles []windows.Handle, timeoutMS uint32) (uint32, error) {
+				if ev := windows.Handle(fenceEv.Load()); ev != 0 && handles[2] == ev && gateOn.Load() {
+					select {
+					case enteredCh <- struct{}{}:
+					default:
+					}
+					<-releaseCh
+				}
+				return windows.WaitForMultipleObjects(handles, false, timeoutMS)
+			},
+		})
+		gateOn.Store(true)
+		vb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: 16})
+		rb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 16})
+		enc2 := dev.CreateCommandEncoder()
+		c2 := dev.Finish(enc2)
+		c1 := submitEmptyCmd(dev)
+		<-enteredCh
+		// Record an immediate default-buffer write while seq=1 is in flight and leave immediatePending=true
+		// so Close() itself must emit seq=2 and drain both seq=1 and seq=2.
+		dev.WriteBuffer(vb, 0, []byte{1, 2, 3, 4})
+		dev.ReleaseBuffer(vb)
+		dev.ReleaseCommandBuffer(c1)
+		dev.mu.Lock()
+		defWhileInFlight := len(dev.inFlight.deferred)
+		immBeforeClose := dev.immediatePending
+		dev.mu.Unlock()
+		if defWhileInFlight != 1 || !immBeforeClose {
+			t.Fatalf("expected WriteBuffer+ReleaseBuffer to defer 1 COM object with immediatePending=true, got def=%d imm=%v", defWhileInFlight, immBeforeClose)
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for deviceCloseState(dev.closeState.Load()) != deviceClosingDraining {
+			if time.Now().After(deadline) {
+				t.Fatal("Close did not enter deviceClosingDraining")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case <-closeDone:
+			t.Fatal("healthy Close returned before draining in-flight GPU work")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Concurrent Submit and MapRead during Close drain must reject immediately without blocking.
+		dev.Submit(c2)
+		var mapErr error
+		dev.MapRead(rb, 0, 16, func(_ []byte, err error) { mapErr = err })
+		if mapErr == nil {
+			t.Fatal("expected MapRead during Close drain to return closed error")
+		}
+		dev.mu.Lock()
+		_, c2StillHeld := dev.handles[uint64(c2)]
+		dev.mu.Unlock()
+		if !c2StillHeld {
+			t.Fatal("Submit during Close drain must not consume command buffer handle")
+		}
+
+		gateOn.Store(false)
+		close(releaseCh)
+		<-closeDone
+		if dev.CompletedSeq() != dev.LastSubmittedSeq() || dev.CompletedSeq() < 2 || dev.immediatePending {
+			t.Fatalf("Close did not finish draining: completed=%d last=%d imm=%v",
+				dev.CompletedSeq(), dev.LastSubmittedSeq(), dev.immediatePending)
+		}
+		if len(dev.inFlight.deferred) != 0 || !dev.Closed() || dev.d3dDev != 0 || dev.waiter.stopEvent != 0 {
+			t.Fatalf("Close left residual state: deferred=%d closed=%v dev=%#x stop=%#x",
+				len(dev.inFlight.deferred), dev.Closed(), dev.d3dDev, dev.waiter.stopEvent)
+		}
+		dev.ReleaseCommandBuffer(c2)
+		dev.ReleaseBuffer(rb)
+	})
+
+	t.Run("lost_close_skips_drain_without_blocking", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		enteredCh := make(chan struct{}, 1)
+		var fenceEv atomic.Uintptr
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, &testRuntimeHooks{
+			fenceSetEvent: func(fence uintptr, val uint64, ev uintptr) uint32 {
+				fenceEv.Store(ev)
+				return fenceSetEventOnCompletion(fence, val, ev)
+			},
+			waitForMultiple: func(handles []windows.Handle, timeoutMS uint32) (uint32, error) {
+				if ev := windows.Handle(fenceEv.Load()); ev != 0 && handles[2] == ev {
+					select {
+					case enteredCh <- struct{}{}:
+					default:
+					}
+					<-releaseCh
+				}
+				return windows.WaitForMultipleObjects(handles, false, timeoutMS)
+			},
+		})
+		cmd := submitEmptyCmd(dev)
+		dev.ReleaseCommandBuffer(cmd)
+		<-enteredCh
+		dev.LoseDevice()
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		// Unblock hook right after confirming Close does not wait for completion advancement.
+		close(releaseCh)
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked after LoseDevice")
+		}
+		if dev.CompletedSeq() != 0 || !dev.Closed() {
+			t.Fatalf("lost Close state: completed=%d closed=%v", dev.CompletedSeq(), dev.Closed())
+		}
+	})
+
+	t.Run("waiter_faulted_close_skips_drain_without_blocking", func(t *testing.T) {
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, &testRuntimeHooks{
+			fenceSetEvent: func(_ uintptr, _ uint64, _ uintptr) uint32 { return hrOutOfMemory },
+		})
+		cmd := submitEmptyCmd(dev)
+		dev.ReleaseCommandBuffer(cmd)
+		dev.WaitIdle()
+		if !dev.waiter.waiterFaulted.Load() {
+			t.Fatal("expected waiterFaulted == true")
+		}
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked on waiterFaulted device")
+		}
+		if !dev.Closed() {
+			t.Fatal("expected closed")
+		}
+	})
+}
+
+func TestD3D11ImmediateWriteDeferredReleaseAndReapOnOwnerEntry(t *testing.T) {
+	t.Run("write_buffer_and_write_texture_three_branches_defer_until_waitidle", func(t *testing.T) {
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 3}, nil)
+		// Uniform dynamic writes touch only CPU shadow memory and must not bump lastSubmitSeq.
+		ub := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.WriteBuffer(ub, 0, []byte{1, 2, 3, 4})
+		dev.mu.Lock()
+		ubRes, _ := dev.lookupBufferLocked(ub)
+		ubSeq := ubRes.lastSubmitSeq
+		dev.mu.Unlock()
+		if ubSeq != 0 {
+			t.Fatalf("roleUniformDynamic WriteBuffer bumped lastSubmitSeq to %d, want 0", ubSeq)
+		}
+		dev.ReleaseBuffer(ub)
+
+		// Default buffer WriteBuffer + immediate ReleaseBuffer must defer COM release.
+		vb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.WriteBuffer(vb, 0, []byte{5, 6, 7, 8})
+		dev.ReleaseBuffer(vb)
+
+		// WriteTexture Branch 1 (tightly packed single row), Branch 2 (full padded rows), Branch 3 (truncated final row).
+		tex1 := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination, Size: webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex1}, make([]byte, 16), webgpu.TextureDataLayout{BytesPerRow: 16}, webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+		dev.ReleaseTexture(tex1)
+
+		tex2 := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination, Size: webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex2}, make([]byte, 64), webgpu.TextureDataLayout{BytesPerRow: 32}, webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
+		dev.ReleaseTexture(tex2)
+
+		tex3 := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination, Size: webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex3}, make([]byte, 32+16), webgpu.TextureDataLayout{BytesPerRow: 32}, webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
+		dev.ReleaseTexture(tex3)
+
+		dev.mu.Lock()
+		defBefore := len(dev.inFlight.deferred)
+		immBefore := dev.immediatePending
+		dev.mu.Unlock()
+		if !immBefore || defBefore != 4 {
+			t.Fatalf("expected immediatePending=true and 4 deferred COM objects (vb+tex1+tex2+tex3), got imm=%v def=%d", immBefore, defBefore)
+		}
+		dev.WaitIdle()
+		dev.mu.Lock()
+		defAfter := len(dev.inFlight.deferred)
+		dev.mu.Unlock()
+		if defAfter != 0 {
+			t.Fatalf("deferred COM objects not released after WaitIdle: len=%d", defAfter)
+		}
+	})
+
+	t.Run("reap_on_release_handle_and_mapread_entry", func(t *testing.T) {
+		makeDummy := func(dev *Device) uintptr {
+			desc := d3d11BufferDesc{ByteWidth: 64, Usage: d3d11UsageDefault, BindFlags: d3d11BindVertexBuf}
+			var ptr uintptr
+			if hr := devCreateBuffer(dev.d3dDev, &desc, nil, &ptr); int32(hr) < 0 || ptr == 0 {
+				t.Fatalf("devCreateBuffer failed: %#x", hr)
+			}
+			return ptr
+		}
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, nil)
+		c1 := submitEmptyCmd(dev)
+		dev.ReleaseCommandBuffer(c1)
+		dev.WaitIdle()
+		comp := dev.CompletedSeq()
+
+		// 1. Completed deferred item is reaped by ReleaseBuffer(other).
+		other := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.mu.Lock()
+		dev.inFlight.deferred = append(dev.inFlight.deferred, deferredCOM{ptr: makeDummy(dev), seq: comp})
+		dev.inFlight.deferredMinSeq = comp
+		dev.mu.Unlock()
+		dev.ReleaseBuffer(other)
+		dev.mu.Lock()
+		if len(dev.inFlight.deferred) != 0 {
+			dev.mu.Unlock()
+			t.Fatalf("releaseHandle did not reap completed deferred COM: len=%d", len(dev.inFlight.deferred))
+		}
+		dev.mu.Unlock()
+
+		// 2. Completed deferred item is reaped by MapRead entry.
+		rb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.mu.Lock()
+		dev.inFlight.deferred = append(dev.inFlight.deferred, deferredCOM{ptr: makeDummy(dev), seq: comp})
+		dev.inFlight.deferredMinSeq = comp
+		dev.mu.Unlock()
+		dev.MapRead(rb, 0, 0, func(_ []byte, err error) {
+			if err != nil {
+				t.Fatalf("MapRead err: %v", err)
+			}
+		})
+		dev.mu.Lock()
+		if len(dev.inFlight.deferred) != 0 {
+			dev.mu.Unlock()
+			t.Fatalf("MapRead did not reap completed deferred COM: len=%d", len(dev.inFlight.deferred))
+		}
+		dev.mu.Unlock()
+		dev.ReleaseBuffer(rb)
+	})
 }

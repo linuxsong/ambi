@@ -779,6 +779,7 @@ func (d *Device) releaseHandle(h uint64) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	obj, ok := d.handles[h]
 	if !ok {
 		return
@@ -883,6 +884,11 @@ func (d *Device) releaseRefLocked(obj any) {
 	}
 }
 
+func (d *Device) markImmediateWriteLocked(lastSubmitSeq *uint64) {
+	d.immediatePending = true
+	markSeqMax(lastSubmitSeq, d.waiter.lastSubmittedSeq.Load()+1)
+}
+
 func (d *Device) WriteBuffer(handle webgpu.Buffer, offset uint64, data []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -918,13 +924,14 @@ func (d *Device) WriteBuffer(handle webgpu.Buffer, offset uint64, data []byte) {
 		return
 	}
 	if buf.role == roleUniformDynamic {
+		// CPU-side shadow update only; GPU chunk upload occurs later during flushUniformChunkLocked.
 		markUniformDirtyLocked(buf, offset, data)
 		d.immediatePending = true
 		return
 	}
 	box := d3d11Box{Left: uint32(offset), Right: uint32(offset + uint64(len(data))), Bottom: 1, Back: 1}
 	ctxUpdateSubresource(d.d3dCtx, buf.d3dBuf, 0, &box, unsafe.Pointer(&data[0]), uint32(len(data)), 0)
-	d.immediatePending = true
+	d.markImmediateWriteLocked(&buf.lastSubmitSeq)
 }
 
 func isEmptyExtent(size webgpu.Extent3D) bool {
@@ -963,7 +970,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 		}
 		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(rowBytes), 0)
-		d.immediatePending = true
+		d.markImmediateWriteLocked(&tex.lastSubmitSeq)
 		return
 	}
 	// Branch 2: multiple rows with full trailing padding on the final row.
@@ -974,7 +981,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 		}
 		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(bytesPerRow), 0)
-		d.immediatePending = true
+		d.markImmediateWriteLocked(&tex.lastSubmitSeq)
 		return
 	}
 	// Branch 3: multiple rows with truncated final row (no trailing padding).
@@ -990,7 +997,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 		Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 	}
 	ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &lastBox, unsafe.Pointer(&data[lastOff]), uint32(rowBytes), 0)
-	d.immediatePending = true
+	d.markImmediateWriteLocked(&tex.lastSubmitSeq)
 }
 
 func validateWriteTextureArgs(tex *textureRes, origin webgpu.Origin3D, data []byte, layout webgpu.TextureDataLayout, size webgpu.Extent3D, bpp uint32) error {
@@ -1151,7 +1158,24 @@ func (d *Device) Close() {
 		return
 	}
 	d.closeState.Store(uint32(deviceClosingDraining))
+	var drainTarget uint64
+	shouldDrain := !d.DeviceLost() && !d.waiter.waiterFaulted.Load()
+	if shouldDrain {
+		if d.immediatePending {
+			_, _, _ = d.signalFenceAsyncLocked()
+			shouldDrain = !d.DeviceLost() && !d.waiter.waiterFaulted.Load()
+		}
+		drainTarget = d.waiter.lastSubmittedSeq.Load()
+	}
 	d.mu.Unlock()
+
+	// Wake external callers blocked in waitForSeq immediately so they fail as closed.
+	d.broadcastWaiters()
+	d.signalWakeup()
+
+	if shouldDrain && drainTarget > d.CompletedSeq() {
+		d.waitForDrain(drainTarget)
+	}
 
 	// Stop the fence waiter without holding d.mu so no lock-order inversion can occur.
 	d.signalStopOnce()
@@ -1255,6 +1279,7 @@ func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]
 		return
 	}
 	d.mu.Lock()
+	d.reapCompletedLocked()
 	buf, err := d.validateMapReadLocked(handle, offset, size)
 	if err != nil {
 		d.mu.Unlock()

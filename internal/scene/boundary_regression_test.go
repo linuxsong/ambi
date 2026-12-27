@@ -56,7 +56,7 @@ func TestSceneNonFiniteRectImageAndLayerBoundaries(t *testing.T) {
 	sc.PushLayer(Layer{Bounds: Rect{X: 0, Y: 0, W: 100, H: 100}, Opacity: 0.5, Scale: 1})
 	sc.Clips[sc.layerStack[0].mark.pos.clips].Rect = Rect{X: 0, Y: 0, W: inf, H: inf}
 	sc.Quads = append(sc.Quads, Quad{Bounds: Rect{X: 0, Y: 0, W: inf, H: 10}, Fill: Color{A: 1}})
-	sc.extend(CmdQuads, len(sc.Quads))
+	sc.extendRangeWithPrivacy(CmdQuads, len(sc.Quads)-1, len(sc.Quads), cmdPublic)
 	var prims [maxElidePrimitives]elidePrim
 	if _, ok := sc.collectElidePrimitives(sc.layerStack[0], Rect{X: 0, Y: 0, W: inf, H: inf}, &prims); ok {
 		t.Fatal("collectElidePrimitives accepted Inf box")

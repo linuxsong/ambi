@@ -1430,3 +1430,303 @@ func TestDarwinShareEdgeContracts(t *testing.T) {
 		}
 	})
 }
+
+func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	drainApp := func(a *app) {
+		a.drainPostedBatch(func() {})
+	}
+
+	t.Run("pre-Run-preserved-and-validation-settles-once", func(t *testing.T) {
+		onAnyMain(t, func() {
+			a := &app{}
+			var preErr, badURLErr, badFileErr, badRevealErr, badTrashErr error
+			var preCalls, badURLCalls, badFileCalls, badRevealCalls, badTrashCalls int
+			a.openWorkspace = func(_ objc.ID, report func(error)) {
+				report(nil)
+				// Duplicate completion from NSWorkspace must not deliver twice.
+				report(errors.New("duplicate"))
+			}
+			a.OpenURL(context.Background(), "https://example.com/pre", nil, func(err error) {
+				preCalls++
+				preErr = err
+			})
+			a.OpenURL(context.Background(), "   ", nil, func(err error) {
+				badURLCalls++
+				badURLErr = err
+			})
+			a.OpenFile(context.Background(), "", nil, func(err error) {
+				badFileCalls++
+				badFileErr = err
+			})
+			a.RevealFile(context.Background(), "", nil, func(err error) {
+				badRevealCalls++
+				badRevealErr = err
+			})
+			a.TrashFile(context.Background(), "", nil, func(err error) {
+				badTrashCalls++
+				badTrashErr = err
+			})
+			// First Run sees dead == false and must NOT reset pending pre-Run work.
+			a.prepareOutboundForRun()
+			if a.outbound.PendingCount() != 5 {
+				t.Errorf("first prepareOutboundForRun dropped pre-Run pending: got %d, want 5", a.outbound.PendingCount())
+			}
+			drainApp(a)
+			if preCalls != 1 || preErr != nil {
+				t.Errorf("pre-Run OpenURL = (calls=%d err=%v), want (1, nil)", preCalls, preErr)
+			}
+			for name, got := range map[string]struct {
+				calls int
+				err   error
+			}{
+				"badURL":    {badURLCalls, badURLErr},
+				"badFile":   {badFileCalls, badFileErr},
+				"badReveal": {badRevealCalls, badRevealErr},
+				"badTrash":  {badTrashCalls, badTrashErr},
+			} {
+				if got.calls != 1 || got.err == nil {
+					t.Errorf("%s = (calls=%d err=%v), want (1, non-nil)", name, got.calls, got.err)
+				}
+			}
+
+			// Pre-Run Quit must also survive the first prepareOutboundForRun.
+			aPreQuit := &app{}
+			var openCalled bool
+			aPreQuit.openWorkspace = func(objc.ID, func(error)) { openCalled = true }
+			aPreQuit.Quit()
+			aPreQuit.prepareOutboundForRun()
+			if !aPreQuit.outbound.IsQuitting() {
+				t.Error("first prepareOutboundForRun cleared pre-Run Quit state")
+			}
+			var canceledErr error
+			aPreQuit.OpenURL(context.Background(), "https://example.com/after-pre-quit", nil, func(err error) {
+				canceledErr = err
+			})
+			// Fire-and-forget while Quitting performs zero side effects.
+			aPreQuit.OpenURL(context.Background(), "https://example.com/ff-quit", nil, nil)
+			drainApp(aPreQuit)
+			if openCalled || !errors.Is(canceledErr, platform.ErrCanceled) {
+				t.Errorf("pre-Run Quit failed: openCalled=%v err=%v", openCalled, canceledErr)
+			}
+		})
+	})
+
+	t.Run("shutdown-drain-ffi-abort-and-second-run-reset", func(t *testing.T) {
+		onAnyMain(t, func() {
+			a := &app{}
+			var reports []func(error)
+			a.openWorkspace = func(_ objc.ID, report func(error)) { reports = append(reports, report) }
+			var got1, got2 error
+			var calls1, calls2 int
+			a.OpenURL(context.Background(), "https://example.com/1", nil, func(err error) {
+				calls1++
+				got1 = err
+			})
+			a.OpenURL(context.Background(), "https://example.com/2", nil, func(err error) {
+				calls2++
+				got2 = err
+			})
+			// Settle #1 before shutdown; leave #2 pending until DrainOnShutdown.
+			reports[0](nil)
+			a.shutdown()
+			if calls1 != 1 || got1 != nil || calls2 != 1 || !errors.Is(got2, platform.ErrCanceled) {
+				t.Errorf("shutdown drain = (1:%d/%v, 2:%d/%v)", calls1, got1, calls2, got2)
+			}
+			if !a.dead.Load() || !a.outbound.IsShuttingDown() || a.outbound.PendingCount() != 0 {
+				t.Errorf("post-shutdown state unexpected: dead=%v shutting=%v pending=%d",
+					a.dead.Load(), a.outbound.IsShuttingDown(), a.outbound.PendingCount())
+			}
+
+			// Quit while dead is an atomic no-op (no queue insertion, no phase regression).
+			a.Quit()
+			if len(a.queue) != 0 {
+				t.Errorf("Quit while dead enqueued %d callback(s)", len(a.queue))
+			}
+
+			// Second Run sees wasDead == true and resets outbound to Open.
+			a.shuttingDown = false
+			a.prepareOutboundForRun()
+			if a.outbound.IsQuitting() || a.outbound.IsShuttingDown() {
+				t.Error("second prepareOutboundForRun did not reset outbound barrier")
+			}
+			// Stale Run-1 completion arriving after Reset must neither re-invoke Run-1 nor pollute Run-2.
+			reports[1](nil)
+			if calls2 != 1 || !errors.Is(got2, platform.ErrCanceled) || a.outbound.PendingCount() != 0 {
+				t.Errorf("stale Run-1 completion leaked into Run-2: calls2=%d err2=%v pending=%d",
+					calls2, got2, a.outbound.PendingCount())
+			}
+			var run2Err error
+			var run2Calls int
+			a.OpenURL(context.Background(), "https://example.com/r2", nil, func(err error) {
+				run2Calls++
+				run2Err = err
+			})
+			// Fire-and-forget in Open executes side effect.
+			var ffRan bool
+			a.openWorkspace = func(_ objc.ID, report func(error)) {
+				ffRan = true
+				report(nil)
+			}
+			a.OpenURL(context.Background(), "https://example.com/r2-ff", nil, nil)
+			if !ffRan {
+				t.Error("fire-and-forget OpenURL did not execute in Open phase")
+			}
+			a.shutdown()
+			if run2Calls != 1 || !errors.Is(run2Err, platform.ErrCanceled) {
+				t.Errorf("run2 shutdown = (calls=%d err=%v), want (1, ErrCanceled)", run2Calls, run2Err)
+			}
+
+			// drainOutboundOnShutdown stops before invoking subsequent callbacks when ffiTripped() turns true.
+			aFFI := &app{}
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			aFFI.ffi = g
+			var ffiOrder []int
+			aFFI.openWorkspace = func(objc.ID, func(error)) {}
+			aFFI.OpenURL(context.Background(), "https://example.com/f1", nil, func(error) {
+				ffiOrder = append(ffiOrder, 1)
+				g.Catch("darwin-drain-boom")
+			})
+			aFFI.OpenURL(context.Background(), "https://example.com/f2", nil, func(error) {
+				ffiOrder = append(ffiOrder, 2)
+			})
+			aFFI.drainOutboundOnShutdown()
+			if !slices.Equal(ffiOrder, []int{1}) {
+				t.Errorf("drainOutboundOnShutdown ignored ffiTripped: order=%v", ffiOrder)
+			}
+
+			// abortFromFFI and minimalTeardownOnFatal discard pending handles with zero callbacks.
+			aAbort := &app{}
+			var abortRan bool
+			aAbort.openWorkspace = func(objc.ID, func(error)) {}
+			aAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
+			aAbort.abortFromFFI()
+			aAbort.minimalTeardownOnFatal()
+			if abortRan || aAbort.outbound.PendingCount() != 0 || !aAbort.outbound.IsShuttingDown() {
+				t.Errorf("abortFromFFI/minimalTeardownOnFatal leaked callback or pending: ran=%v pending=%d",
+					abortRan, aAbort.outbound.PendingCount())
+			}
+
+			// Quit() after BeginShutdown() (including inside drainOutboundOnShutdown) or abortFromFFI() never enqueues.
+			aPostShutdown := &app{}
+			aPostShutdown.openWorkspace = func(objc.ID, func(error)) {}
+			aPostShutdown.OpenURL(context.Background(), "https://example.com/ps", nil, func(error) {
+				aPostShutdown.Quit()
+			})
+			aPostShutdown.outbound.BeginShutdown()
+			aPostShutdown.Quit()
+			if len(aPostShutdown.queue) != 0 {
+				t.Errorf("Quit after BeginShutdown enqueued %d callback(s)", len(aPostShutdown.queue))
+			}
+			aPostShutdown.drainOutboundOnShutdown()
+			if len(aPostShutdown.queue) != 0 {
+				t.Errorf("Quit inside drainOutboundOnShutdown enqueued %d callback(s)", len(aPostShutdown.queue))
+			}
+			aAbort.Quit()
+			if len(aAbort.queue) != 0 {
+				t.Errorf("Quit after abortFromFFI enqueued %d callback(s)", len(aAbort.queue))
+			}
+		})
+	})
+
+	t.Run("concurrent-quit-between-begin-and-nsworkspace", func(t *testing.T) {
+		tmpFile := filepath.Join(t.TempDir(), "shell-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		onAnyMain(t, func() {
+			for _, tc := range []struct {
+				name      string
+				triggerAt int32
+				invoke    func(a *app, ctx context.Context, done func(error))
+			}{
+				{
+					name:      "OpenURL",
+					triggerAt: 3,
+					invoke: func(a *app, ctx context.Context, done func(error)) {
+						a.OpenURL(ctx, "https://example.com/q", nil, done)
+					},
+				},
+				{
+					name:      "OpenFile",
+					triggerAt: 3,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.OpenFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "RevealFile-after-lstat",
+					triggerAt: 3,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "RevealFile-before-nsworkspace",
+					triggerAt: 4,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "TrashFile-after-lstat",
+					triggerAt: 3,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "TrashFile-before-nsworkspace",
+					triggerAt: 4,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
+				},
+			} {
+				for _, withDone := range []bool{true, false} {
+					a := &app{}
+					var wsCalled bool
+					a.openWorkspace = func(objc.ID, func(error)) { wsCalled = true }
+					a.revealWorkspace = func(objc.ID) { wsCalled = true }
+					a.trashWorkspace = func(objc.ID, func(error)) { wsCalled = true }
+
+					baseCtx, cancel := context.WithCancel(context.Background())
+					gc := &darwinQuitGateCtx{
+						Context:   baseCtx,
+						triggerAt: tc.triggerAt,
+						onTrigger: a.Quit,
+					}
+					var gotErr error
+					var calls int
+					var done func(error)
+					if withDone {
+						done = func(err error) {
+							calls++
+							gotErr = err
+						}
+					}
+					tc.invoke(a, gc, done)
+					cancel()
+					drainApp(a)
+					if got := gc.checks.Load(); got != tc.triggerAt {
+						t.Errorf("%s (withDone=%v): ctx.Err() checks = %d, want %d", tc.name, withDone, got, tc.triggerAt)
+					}
+					if wsCalled {
+						t.Errorf("%s (withDone=%v): NSWorkspace called despite concurrent Quit before dispatch", tc.name, withDone)
+					}
+					if withDone && (calls != 1 || !errors.Is(gotErr, platform.ErrCanceled)) {
+						t.Errorf("%s: done = (calls=%d err=%v), want (1, ErrCanceled)", tc.name, calls, gotErr)
+					}
+				}
+			}
+		})
+	})
+}
+
+type darwinQuitGateCtx struct {
+	context.Context
+	checks    atomic.Int32
+	triggerAt int32
+	once      sync.Once
+	onTrigger func()
+}
+
+func (c *darwinQuitGateCtx) Err() error {
+	if c.checks.Add(1) == c.triggerAt {
+		c.once.Do(c.onTrigger)
+	}
+	return c.Context.Err()
+}

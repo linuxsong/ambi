@@ -498,8 +498,8 @@ func TestLayerTransformsRewindCloneReset(t *testing.T) {
 		t.Fatal("Clone shares LayerTransforms")
 	}
 	s.AddQuad(Quad{Bounds: Rect{0, 0, 5, 5}, Redact: true})
-	if r := s.Redacted(); len(r.LayerTransforms) != 1 || &r.LayerTransforms[0] != &s.LayerTransforms[0] {
-		t.Fatal("Redacted copy lost LayerTransforms")
+	if r := s.Redacted(); len(r.LayerTransforms) != 1 || r.LayerTransforms[0] != s.LayerTransforms[0] || &r.LayerTransforms[0] == &s.LayerTransforms[0] {
+		t.Fatal("Redacted copy lost or shared LayerTransforms")
 	}
 
 	if a := testing.AllocsPerRun(100, fill); a != 0 {

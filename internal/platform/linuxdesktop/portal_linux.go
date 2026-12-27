@@ -142,6 +142,9 @@ func callPortalRequest(
 		dbus.WithMatchObjectPath(expectedPath),
 	}
 	if err := conn.AddMatchSignalContext(ctx, matchOpts...); err != nil {
+		if ctx.Err() != nil {
+			return 0, nil, platform.ErrCanceled
+		}
 		return 0, nil, err
 	}
 	defer func() {

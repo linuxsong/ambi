@@ -218,6 +218,7 @@ var (
 		`internal/gpu/`,
 		`internal/inputinject/(chord|inputinject|other)\.go$`,
 		`internal/cmd/inputprobe/main\.go$`,
+		`internal/platform/outbound_barrier\.go$`,
 		`internal/platform/shell_share\.go$`,
 		`internal/text/`,
 		`internal/nativedeps/manifest\.go$`,

@@ -5,11 +5,12 @@ package wayland
 import (
 	"context"
 	"runtime"
-	"sync/atomic"
+	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
 const (
@@ -35,142 +36,84 @@ type seatDragState struct {
 	op       platform.DragOperation
 }
 
-type pendingOutboundItem struct {
-	p       *Platform
-	done    func(error)
-	err     error
-	claimed atomic.Bool
+func (p *Platform) outboundPost() func(func()) {
+	if p.Services != nil {
+		if post := p.Services.PostFunc(); post != nil {
+			return post
+		}
+	}
+	return p.Post
 }
 
-func (p *Platform) trackOutbound(done func(error), defaultErr error) *pendingOutboundItem {
-	if done == nil || p.isShuttingDown() {
-		return nil
-	}
-	item := &pendingOutboundItem{p: p, done: done, err: defaultErr}
-	if p.pendingOutbound == nil {
-		p.pendingOutbound = make(map[*pendingOutboundItem]struct{})
-	}
-	p.pendingOutbound[item] = struct{}{}
-	return item
-}
-
-func (p *Platform) scheduleOutboundErr(done func(error), err error) {
-	item := p.trackOutbound(done, err)
-	if item == nil {
+func (p *Platform) launchWithActivation(
+	ctx context.Context,
+	from platform.Window,
+	done func(error),
+	op func(opCtx context.Context, svc *linuxdesktop.Services, token string) error,
+) {
+	post := p.outboundPost()
+	h, ok := p.outbound.Begin(ctx, post, done)
+	if !ok {
 		return
 	}
-	p.Post(func() { p.deliverOutbound(item, item.err) })
-}
-
-func (p *Platform) scheduleOutboundItem(item *pendingOutboundItem, err error) {
-	if item == nil {
+	svc := p.Services
+	if svc == nil {
+		h.Settle(platform.ErrUnavailable, post)
 		return
 	}
-	item.err = err
-	p.Post(func() { p.deliverOutbound(item, err) })
-}
-
-func (p *Platform) claimOutbound(item *pendingOutboundItem) func(error) {
-	if item == nil || !item.claimed.CompareAndSwap(false, true) {
-		return nil
-	}
-	if p.pendingOutbound != nil {
-		delete(p.pendingOutbound, item)
-	}
-	return item.done
-}
-
-func (p *Platform) deliverOutbound(item *pendingOutboundItem, err error) {
-	if done := p.claimOutbound(item); done != nil {
-		done(err)
-	}
-}
-
-func (p *Platform) flushPendingOutbound() {
-	if len(p.pendingOutbound) == 0 {
-		return
-	}
-	pending := make([]*pendingOutboundItem, 0, len(p.pendingOutbound))
-	for item := range p.pendingOutbound {
-		pending = append(pending, item)
-	}
-	for _, item := range pending {
-		p.deliverOutbound(item, item.err)
-	}
-}
-
-func (p *Platform) guardOutbound(ctx context.Context, done func(error)) bool {
-	if done == nil {
-		return false
-	}
-	if p.isShuttingDown() {
-		// Shutdown drain rejects late retries synchronously without queueing or
-		// calling done so terminating callbacks cannot re-populate pendingOutbound.
-		return false
-	}
-	if p.isQuitting() {
-		p.scheduleOutboundErr(done, platform.ErrCanceled)
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		p.scheduleOutboundErr(done, platform.ErrCanceled)
-		return false
-	}
-	if p.Services == nil {
-		p.scheduleOutboundErr(done, platform.ErrUnavailable)
-		return false
-	}
-	return true
-}
-
-func (p *Platform) launchWithActivation(ctx context.Context, from platform.Window, done func(error), send func(token string, done func(error))) {
-	if !p.guardOutbound(ctx, done) {
-		return
-	}
-	item := p.trackOutbound(done, platform.ErrCanceled)
-	p.requestExternalActivationToken(ctx, from, func(token string, canceled bool) {
-		if canceled {
-			p.scheduleOutboundItem(item, platform.ErrCanceled)
+	opCtx, stop := p.outbound.OperationContext(ctx)
+	var stopOnce sync.Once
+	stopCtx := func() { stopOnce.Do(stop) }
+	p.requestExternalActivationToken(opCtx, from, func(token string, canceled bool) {
+		if canceled || opCtx.Err() != nil {
+			stopCtx()
+			h.Settle(platform.ErrCanceled, post)
 			return
 		}
-		// Hand off to Services and untrack from pendingOutbound so shutdown never overwrites
-		// results already queued or in flight.
-		if claimed := p.claimOutbound(item); claimed != nil {
-			send(token, claimed)
-		}
+		// Keep h tracked across handoff so DrainOnShutdown preserves real settled
+		// results while still settling unanswered operations with ErrCanceled.
+		go func() {
+			defer stopCtx()
+			h.Settle(op(opCtx, svc, token), post)
+		}()
 	})
 }
 
 // OpenURL implements platform.Launcher, requesting an xdg_activation_token_v1
 // when available and forwarding to Linux desktop services (Portal OpenURI / xdg-open).
 func (p *Platform) OpenURL(ctx context.Context, rawURL string, from platform.Window, done func(error)) {
-	p.launchWithActivation(ctx, from, done, func(token string, done func(error)) {
-		p.Services.OpenExternalURL(ctx, rawURL, "", token, done)
+	p.launchWithActivation(ctx, from, done, func(opCtx context.Context, svc *linuxdesktop.Services, token string) error {
+		return svc.RunExternalURL(opCtx, rawURL, "", token)
 	})
 }
 
 // OpenFile implements platform.Launcher, requesting an xdg_activation_token_v1
 // when available and forwarding to Linux desktop services (Portal OpenURI / xdg-open).
 func (p *Platform) OpenFile(ctx context.Context, path string, from platform.Window, done func(error)) {
-	p.launchWithActivation(ctx, from, done, func(token string, done func(error)) {
-		p.Services.OpenExternalFile(ctx, path, "", token, done)
+	p.launchWithActivation(ctx, from, done, func(opCtx context.Context, svc *linuxdesktop.Services, token string) error {
+		return svc.RunExternalFile(opCtx, path, "", token)
 	})
 }
 
 // RevealFile implements platform.ShellFiles, requesting an xdg_activation_token_v1
 // when available and forwarding to Linux desktop services.
 func (p *Platform) RevealFile(ctx context.Context, path string, from platform.Window, done func(error)) {
-	p.launchWithActivation(ctx, from, done, func(token string, done func(error)) {
-		p.Services.RevealExternalFile(ctx, path, "", token, done)
+	p.launchWithActivation(ctx, from, done, func(opCtx context.Context, svc *linuxdesktop.Services, token string) error {
+		return svc.RunRevealExternalFile(opCtx, path, "", token)
 	})
 }
 
 // TrashFile implements platform.ShellFiles by forwarding to Linux desktop services.
 func (p *Platform) TrashFile(ctx context.Context, path string, _ platform.Window, done func(error)) {
-	if !p.guardOutbound(ctx, done) {
+	post := p.outboundPost()
+	svc := p.Services
+	if svc == nil {
+		p.outbound.SettleImmediate(ctx, post, done, platform.ErrUnavailable)
 		return
 	}
-	p.Services.TrashExternalFile(ctx, path, done)
+	p.outbound.RunOperation(ctx, post, done, func(opCtx context.Context) error {
+		return svc.RunTrashExternalFile(opCtx, path)
+	})
 }
 
 // ShareSupport implements platform.ShareTarget; Wayland desktop has no system share sheet.
@@ -180,14 +123,7 @@ func (p *Platform) ShareSupport(_ platform.Window) platform.CapabilitySupport {
 
 // Share implements platform.ShareTarget and asynchronously reports platform.ErrUnsupported.
 func (p *Platform) Share(ctx context.Context, _ platform.Window, _ platform.ShareData, _ platform.Rect, done func(error)) {
-	if done == nil {
-		return
-	}
-	err := platform.ErrUnsupported
-	if p.isQuitting() || (ctx != nil && ctx.Err() != nil) {
-		err = platform.ErrCanceled
-	}
-	p.scheduleOutboundErr(done, err)
+	p.outbound.SettleImmediate(ctx, p.outboundPost(), done, platform.ErrUnsupported)
 }
 
 func wlDndActionsToPlatform(actions uint32) platform.DragOperation {

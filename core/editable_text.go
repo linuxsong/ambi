@@ -1015,6 +1015,9 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 		if padBox.Empty() {
 			return
 		}
+		if n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0 {
+			sc.AddPrivateMask(toSceneRect(padBox))
+		}
 		var scrollY float32
 		if scroll := n.scrollCold(); scroll != nil {
 			scrollY = scroll.presentedScrollShift(scale).Y
@@ -1028,6 +1031,9 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 	}
 	sc.PushClip(toSceneRect(contentRect))
 	defer sc.PopClip()
+	if n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0 {
+		sc.AddPrivateMask(toSceneRect(contentRect))
+	}
 	p.paintEditableSingleLine(sc, ec, contentRect, scale, invScale, focused)
 }
 

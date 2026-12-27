@@ -118,6 +118,7 @@ type plat struct {
 	lastPrefSnap               platform.SystemPreferencesSnapshot
 
 	*linuxdesktop.Services
+	outbound platform.OutboundBarrier
 	identity platform.AppIdentity
 
 	// Shared with Post and Quit, which may run on any goroutine.
@@ -413,12 +414,14 @@ func (p *plat) ffiTripped() bool {
 
 func (p *plat) abortFromFFI() {
 	p.advanceLifecycle(lifecycleQuitting)
+	p.outbound.Abort()
 	p.wakeWrite()
 }
 
 func (p *plat) minimalTeardownOnFatal() {
 	p.running = false
 	p.advanceLifecycle(lifecycleAbandoning)
+	p.outbound.Abort()
 	p.mu.Lock()
 	p.wakeMu.Lock()
 	p.advanceLifecycle(lifecycleDead)
@@ -912,6 +915,7 @@ func (p *plat) Post(fn func()) {
 // Quit implements platform.Platform. Safe from any goroutine.
 func (p *plat) Quit() {
 	p.advanceLifecycle(lifecycleQuitting)
+	p.outbound.BeginQuit()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.isDead() {
@@ -983,6 +987,7 @@ func (p *plat) shutdown() {
 	}
 	p.running = false
 	p.advanceLifecycle(lifecycleShuttingDown)
+	p.outbound.BeginShutdown()
 	p.WatchDisplays(nil)
 	if p.ffiTripped() {
 		p.minimalTeardownOnFatal()
@@ -1029,6 +1034,12 @@ func (p *plat) shutdown() {
 		p.minimalTeardownOnFatal()
 		return
 	}
+	p.outbound.DrainOnShutdown(p.ffiTripped)
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
+	p.outbound.MarkDead()
 	if p.xi != nil {
 		p.xi.gesture = xiScrollGesture{}
 		p.xi.pinch = xiPinch{}

@@ -48,14 +48,14 @@ type Platform struct {
 	cursorState
 	activationState
 	xdgForeignState
-	pendingOutbound map[*pendingOutboundItem]struct{}
-	identity        platform.AppIdentity
-	client          *client
-	dispatchSingle  func(display, queue uintptr) int32
-	display         uintptr
-	registry        uintptr
-	err             error
-	running         bool
+	outbound       platform.OutboundBarrier
+	identity       platform.AppIdentity
+	client         *client
+	dispatchSingle func(display, queue uintptr) int32
+	display        uintptr
+	registry       uintptr
+	err            error
+	running        bool
 
 	compositor, shell, viewporter, outputManager    uintptr
 	fractional, decorations, presentation           uintptr
@@ -495,12 +495,14 @@ func (p *Platform) ffiTripped() bool {
 
 func (p *Platform) abortFromFFI() {
 	p.advanceLifecycle(lifecycleQuitting)
+	p.outbound.Abort()
 	p.wakeLoop()
 }
 
 func (p *Platform) minimalTeardownOnFatal() {
 	p.running = false
 	p.advanceLifecycle(lifecycleAbandoning)
+	p.outbound.Abort()
 	p.mu.Lock()
 	p.wakeMu.Lock()
 	p.advanceLifecycle(lifecycleDead)
@@ -772,9 +774,10 @@ func (p *Platform) prepareReadAll() bool {
 }
 
 func (p *Platform) Quit() {
+	p.advanceLifecycle(lifecycleQuitting)
+	p.outbound.BeginQuit()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.advanceLifecycle(lifecycleQuitting)
 	if !p.isDead() {
 		p.wakeLoop()
 	}
@@ -878,6 +881,7 @@ func (p *Platform) shutdown() {
 	}
 	p.running = false
 	p.advanceLifecycle(lifecycleShuttingDown)
+	p.outbound.BeginShutdown()
 	if p.input != nil {
 		p.input.discardPendingMotion()
 	}
@@ -919,7 +923,7 @@ func (p *Platform) shutdown() {
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
-	p.flushPendingOutbound()
+	p.outbound.DrainOnShutdown(p.ffiTripped)
 	if p.ffiTripped() {
 		p.minimalTeardownOnFatal()
 		return
@@ -940,11 +944,12 @@ func (p *Platform) shutdown() {
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
-	p.flushPendingOutbound()
+	p.outbound.DrainOnShutdown(p.ffiTripped)
 	if p.ffiTripped() {
 		p.minimalTeardownOnFatal()
 		return
 	}
+	p.outbound.MarkDead()
 	// Terminal native-cleanup decision point: crossing this with skipNativeCleanup
 	// true permanently latches lifecycleAbandoning so late hold releases never flip
 	// back to native destruction.

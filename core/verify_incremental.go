@@ -641,6 +641,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifySourceTree = mainTree
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
+	refTree.verifyInsets = mainTree.win.currentWindowInsets()
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq

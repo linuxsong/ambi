@@ -44,6 +44,9 @@ type Window struct {
 	onNeedsFrame   atomic.Pointer[func()]
 	input          inputRouter
 	cursor         windowCursorState
+	meta           windowMeta
+	env            *windowEnvValues
+	pendingInsets  *WindowInsets
 	focus          focusState
 	timers         timerQueue
 	async          windowAsyncState
@@ -624,7 +627,11 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if app == nil {
 		win.async.closedAtomic.Store(true)
 	}
+	win.pendingInsets = nil
 	win.cursor.resetOnClose()
+	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
+	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
+	envKBNotify := envKBChanged || win.envKBHasSubscribers()
 	win.closeCanvasResources()
 	win.timers.closeAll()
 	win.async.cancelAllTasks()
@@ -709,6 +716,12 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
+				}))
+			}
+			if (envSafeNotify || envKBNotify) && !closeOwnedApp && app.canAcceptWindow() {
+				unwinding := outerPanicking || merged != nil
+				merged = mergePanic(merged, callRecover(func() {
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {

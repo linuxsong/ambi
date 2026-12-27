@@ -1140,6 +1140,30 @@ func (cx *Cx) recordRead(dep depNode) {
 	cx.readTarget.record(dep)
 }
 
+func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
+	if cx == nil {
+		return false
+	}
+	for s := cx.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			return true
+		}
+	}
+	return false
+}
+
+func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
+	if cx == nil || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+		return
+	}
+	dep := cx.defaultEnvDeps[keyID]
+	if dep == nil {
+		dep = &sourceCore{ownerApp: cx.app}
+		cx.defaultEnvDeps[keyID] = dep
+	}
+	cx.recordRead(dep)
+}
+
 func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
 	if cx == nil {
 		return nil, false
@@ -1231,14 +1255,7 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	if val, ok := cx.lookupEnvScope(keyID, "ReadEnvironment"); ok {
 		return val, true
 	}
-	if cx.defaultEnvDeps != nil && cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
-		dep := cx.defaultEnvDeps[keyID]
-		if dep == nil {
-			dep = &sourceCore{ownerApp: cx.app}
-			cx.defaultEnvDeps[keyID] = dep
-		}
-		cx.recordRead(dep)
-	}
+	cx.recordDefaultEnvDep(keyID)
 	return nil, false
 }
 

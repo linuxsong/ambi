@@ -523,6 +523,13 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			app.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
+	if p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
+			completed = true
+			return hitMask, limitNow
+		}
+	}
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
 		limitNow = p.win.currentNow()
 		hitMask = p.win.drainDueTimers(limitNow, budgets)
@@ -531,6 +538,13 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			app.flushOverflowStateWakes()
 		}
 		if !drained || p.win.closed {
+			completed = true
+			return hitMask, limitNow
+		}
+	}
+	if p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
 			completed = true
 			return hitMask, limitNow
 		}
@@ -556,6 +570,13 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if app != nil {
 			app.flushOverflowStateWakes()
 		}
+		completed = true
+		return hitMask, limitNow
+	}
+	if !p.win.closed {
+		p.win.drainPendingInsets()
+	}
+	if p.win.closed {
 		completed = true
 		return hitMask, limitNow
 	}

@@ -683,7 +683,9 @@ func (a *App) finishCloseApp(firstPanic any) {
 
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
+			w.pendingInsets = nil
 			w.cursor.resetOnClose()
+			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
@@ -741,7 +743,9 @@ func (a *App) closeApp() {
 		}
 		if !w.closed {
 			w.closed = true
+			w.pendingInsets = nil
 			w.cursor.resetOnClose()
+			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()

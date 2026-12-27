@@ -165,6 +165,13 @@ func (p *framePipeline) flushLiveOverflowStateWakes() {
 	}
 }
 
+func (p *framePipeline) liveOpenWindow() *Window {
+	if p == nil || p.verifyOnly || p.win == nil || p.win.closed {
+		return nil
+	}
+	return p.win
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
@@ -178,9 +185,12 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
 	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInsets()
+	}
 	p.flushLiveOverflowStateWakes()
-	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
-		p.win.drainPendingInputsAtSafeExit()
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInputsAtSafeExit()
 	}
 	if app := p.liveApp(); app != nil {
 		app.flushDirtyCursors()
@@ -198,6 +208,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
+	if !p.verifyOnly && p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
+			return
+		}
+	}
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}

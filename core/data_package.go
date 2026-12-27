@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	"reflect"
 	"slices"
 
@@ -142,34 +143,32 @@ func isTypedNilImage(img image.Image) bool {
 	}
 }
 
-func validatePackageImage(img image.Image) (err error) {
+func validateAndClonePackageImage(img image.Image) (dst image.Image, err error) {
 	if isTypedNilImage(img) {
-		return fmt.Errorf("%w: nil image", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: nil image", ErrInvalidInput)
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("%w: image Bounds panicked: %v", ErrInvalidInput, r)
+			dst = nil
+			err = fmt.Errorf("%w: clipboard image read panicked: %v", ErrInvalidInput, r)
 		}
 	}()
 	b := img.Bounds()
 	dx, dy := b.Dx(), b.Dy()
 	if dx <= 0 || dy <= 0 {
-		return fmt.Errorf("%w: empty image dimensions %dx%d", ErrInvalidInput, dx, dy)
+		return nil, fmt.Errorf("%w: empty image dimensions %dx%d", ErrInvalidInput, dx, dy)
 	}
 	if dx > maxPackageImageDim || dy > maxPackageImageDim || dx > maxPackageImagePixels/dy {
-		return fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrDataTooLarge, dx, dy)
+		return nil, fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrDataTooLarge, dx, dy)
 	}
-	return nil
+	rgba := image.NewRGBA(b)
+	draw.Draw(rgba, b, img, b.Min, draw.Src)
+	return rgba, nil
 }
 
-func validateDataPackage(pkg DataPackage) error {
+func validateAndCloneDataPackage(pkg DataPackage) (image.Image, error) {
 	if pkg.IsEmpty() {
-		return fmt.Errorf("%w: empty DataPackage", ErrInvalidInput)
-	}
-	if pkg.Image != nil {
-		if err := validatePackageImage(pkg.Image); err != nil {
-			return err
-		}
+		return nil, fmt.Errorf("%w: empty DataPackage", ErrInvalidInput)
 	}
 	totalPathBytes := 0
 	for _, h := range pkg.Files {
@@ -178,7 +177,7 @@ func validateDataPackage(pkg DataPackage) error {
 		}
 		n := len(h.Path())
 		if n > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-n {
-			return fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
+			return nil, fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
 		}
 		totalPathBytes += n
 	}
@@ -192,11 +191,14 @@ func validateDataPackage(pkg DataPackage) error {
 	}
 	if err := platform.ValidateClipboardData(cd); err != nil {
 		if errors.Is(err, ErrDataTooLarge) {
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
-	return nil
+	if pkg.Image == nil {
+		return nil, nil
+	}
+	return validateAndClonePackageImage(pkg.Image)
 }
 
 func validateReadableDataPackage(d platform.ClipboardData) error {

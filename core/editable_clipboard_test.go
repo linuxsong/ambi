@@ -5,6 +5,7 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -472,17 +473,17 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	hc.app.post(func() {
 		hc.win.pipeline.enqueuePostEvent(func() {})
 	})
-	deferredSeq := hc.win.async.pasteFIFO.allocSeq()
-	hc.win.onEditablePasteReadDone(
-		deferredSeq,
-		edID,
-		st,
-		hc.win.focus.activeEdit.pasteEpoch,
-		st.pasteEditRev,
-		hc.win.focus.pendingSeq,
-		TextPackage("+"),
-		nil,
-	)
+	deferredEntry := &asyncPasteEntry{
+		ctx: pasteContext{
+			targetID: edID,
+			state:    st,
+			epoch:    hc.win.focus.activeEdit.pasteEpoch,
+			editRev:  st.pasteEditRev,
+			focusSeq: hc.win.focus.pendingSeq,
+		},
+	}
+	hc.win.async.pasteQueue = append(hc.win.async.pasteQueue, deferredEntry)
+	hc.win.onEditablePasteReadDone(deferredEntry, TextPackage("+"), nil)
 	if !hc.win.input.hasPendingInputs() || st.PeekText() != "dom!?" {
 		t.Fatalf("expected onEditablePasteReadDone to defer via postEvents: pending=%t text=%q", hc.win.input.hasPendingInputs(), st.PeekText())
 	}
@@ -490,13 +491,16 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	if st.PeekText() != "dom!?+" {
 		t.Fatalf("deferred async paste text = %q, want dom!?+", st.PeekText())
 	}
+	staleCtx := pasteContext{
+		targetID: edID,
+		state:    st,
+		epoch:    hc.win.focus.activeEdit.pasteEpoch + 99,
+		editRev:  st.pasteEditRev,
+		focusSeq: hc.win.focus.pendingSeq,
+	}
 	staleAP := &pendingAsyncPaste{
-		targetID:         edID,
-		origState:        st,
-		capturedEpoch:    hc.win.focus.activeEdit.pasteEpoch + 99,
-		capturedEditRev:  st.pasteEditRev,
-		capturedFocusSeq: hc.win.focus.pendingSeq,
-		text:             "stale",
+		pasteContext: staleCtx,
+		text:         "stale",
 	}
 	if deferred := hc.win.dispatchAsyncPasteSync(staleAP); deferred || st.PeekText() != "dom!?+" {
 		t.Fatalf("stale dispatchAsyncPasteSync mutated text: deferred=%t text=%q", deferred, st.PeekText())
@@ -610,7 +614,13 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 		t.Fatal("isCutCommitStillValid must reject mismatched TextFieldState")
 	}
 	otherState := NewTextFieldState("mismatch")
-	hc.win.applyEditablePastePayload(hc.win.pipeline.tree, edID, otherState, "x", hc.win.focus.activeEdit.pasteEpoch, otherState.pasteEditRev, hc.win.focus.pendingSeq)
+	hc.win.applyEditablePastePayload(hc.win.pipeline.tree, pasteContext{
+		targetID: edID,
+		state:    otherState,
+		epoch:    hc.win.focus.activeEdit.pasteEpoch,
+		editRev:  otherState.pasteEditRev,
+		focusSeq: hc.win.focus.pendingSeq,
+	}, "x")
 	hc.win.applyEditablePasteInsert(hc.win.pipeline.tree, NodeID(999999), "x")
 	hc.win.finishPasteInputDispatch(true)
 	if st.PeekText() != textBefore || len(hc.Errors()) != errsBefore {
@@ -772,25 +782,280 @@ func TestEditableTextAsyncPasteFIFOOrderingAndSyncCancel(t *testing.T) {
 		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
 		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
 		doneOld1, doneOld2 := plat.heldDones[0], plat.heldDones[1]
-		// Buffer doneOld2 in FIFO before sync deliverPaste arrives.
+		// Buffer doneOld2 in pasteQueue before sync deliverPaste arrives.
 		doneOld2(platform.ClipboardData{Text: "OLD2", HasText: true}, nil)
 		hc.SettleSync()
-		if len(hc.win.async.pasteFIFO.ready) != 1 {
-			t.Fatalf("expected 1 buffered FIFO entry, got %d", len(hc.win.async.pasteFIFO.ready))
+		if len(hc.win.async.pasteQueue) != 2 || !hc.win.async.pasteQueue[1].ready {
+			t.Fatalf("expected 2 entries with entry[1] ready in pasteQueue, got len=%d", len(hc.win.async.pasteQueue))
 		}
 
-		// Sync deliverPaste commits immediately and cancels both earlier async reads.
+		// Sync deliverPaste commits immediately, aborts both earlier reads, and drops pending to 0 WITHOUT invoking doneOld1!
 		hc.win.deliverPaste(textPasteData("SYNC"))
-		if st.PeekText() != "XSYNC" || len(hc.win.async.pasteFIFO.ready) != 0 {
-			t.Fatalf("sync deliverPaste state: text=%q buffered=%d", st.PeekText(), len(hc.win.async.pasteFIFO.ready))
+		if st.PeekText() != "XSYNC" || len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+			t.Fatalf("sync deliverPaste state: text=%q queued=%d pending=%d",
+				st.PeekText(), len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
 		}
 
-		// Late completion of doneOld1 is dropped silently via reqSeq < nextCommitSeq.
+		// Late completion of doneOld1 is dropped silently.
 		doneOld1(platform.ClipboardData{Text: "OLD1", HasText: true}, nil)
 		hc.Settle()
 		if st.PeekText() != "XSYNC" || len(hc.Errors()) != 0 {
 			t.Fatalf("stale async paste leaked after sync deliverPaste: text=%q errs=%v", st.PeekText(), hc.Errors())
 		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("incremental verify error: %v", err)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+}
+
+func TestEditableTextPasteQueueTriggersAndReentrancyR3(t *testing.T) {
+	// Size guard: windowAsyncState MUST stay exactly 88 B on 64-bit platforms (0 B bloat).
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if got := unsafe.Sizeof(windowAsyncState{}); got != 88 {
+			t.Fatalf("windowAsyncState size = %d B, want 88 B", got)
+		}
+	}
+
+	mod := modKeyForOS(runtime.GOOS)
+
+	// Trigger A1: Focused EditableText with GlobalKey migrates from Component A to Component B
+	// while Mod+V #1 is pending -> Component A unmounts without killing #1 -> Mod+V #2
+	// completes before #1 -> strict FIFO "XAB" with zero false-kill and zero head-of-line block.
+	t.Run("trigger_A_global_key_migration_no_false_kill", func(t *testing.T) {
+		st := NewTextFieldState("X")
+		st.SetSelection(CollapsedSelection(1))
+		gk := NewGlobalKey()
+		inCompA := NewState(true)
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			makeEditor := func(*Cx) Element {
+				return EditableText(EditableTextSpec{State: st}).GlobalKey(gk).ID("ed").Style(NewStyle().Width(200).Height(32).Build())
+			}
+			if inCompA.Get(cx) {
+				return Mount(func(*InitContext) *pasteWrapperComp {
+					return &pasteWrapperComp{build: makeEditor}
+				}).Key("compA")
+			}
+			return Mount(func(*InitContext) *pasteWrapperComp {
+				return &pasteWrapperComp{build: makeEditor}
+			}).Key("compB")
+		}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		plat := &stubRichPlatform{holdRead: true}
+		hc.app.attachPlatform(plat)
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		// Mod+V #1 inside Component A (stays pending).
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		// Migrate GlobalKey EditableText from Component A to Component B (Component A unmounts).
+		inCompA.Set(false)
+		hc.SettleSync()
+		// Mod+V #2 inside Component B; #2 returns before #1.
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		if len(plat.heldDones) != 2 {
+			t.Fatalf("expected 2 held reads across GlobalKey migration, got %d", len(plat.heldDones))
+		}
+		done1, done2 := plat.heldDones[0], plat.heldDones[1]
+		done2(platform.ClipboardData{Text: "B", HasText: true}, nil)
+		hc.SettleSync()
+		if st.PeekText() != "X" {
+			t.Fatalf("#2 committed before #1: %q", st.PeekText())
+		}
+		done1(platform.ClipboardData{Text: "A", HasText: true}, nil)
+		hc.Settle()
+		if st.PeekText() != "XAB" || len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+			t.Fatalf("GlobalKey migration FIFO failed: text=%q q=%d pending=%d",
+				st.PeekText(), len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("incremental verify error: %v", err)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	// Trigger A2: White-box aborted head op1 (op1.abortLifecycle()) is automatically
+	// skipped when #2 completes, plus cancelByOwner keeps non-matching entries and
+	// handleEditablePaste returns cleanly without enqueuing when op == nil.
+	t.Run("trigger_A_dead_head_auto_skip_and_owner_prune", func(t *testing.T) {
+		st := NewTextFieldState("X")
+		st.SetSelection(CollapsedSelection(1))
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{State: st}).ID("ed").Style(NewStyle().Width(200).Height(32).Build())
+		}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		plat := &stubRichPlatform{holdRead: true}
+		hc.app.attachPlatform(plat)
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		// Cancel a different owner ID while pasteQueue is non-empty -> keeps both live entries!
+		hc.win.async.cancelByOwner(NodeID(999999))
+		if len(hc.win.async.pasteQueue) != 2 {
+			t.Fatalf("cancelByOwner(unrelated) dropped entries: %d", len(hc.win.async.pasteQueue))
+		}
+		// Abort head op1 directly; when #2 finishes, flushAsyncPasteQueue skips dead head and commits "XB".
+		hc.win.async.pasteQueue[0].op.abortLifecycle()
+		plat.heldDones[1](platform.ClipboardData{Text: "B", HasText: true}, nil)
+		hc.Settle()
+		if st.PeekText() != "XB" || len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+			t.Fatalf("dead-head skip failed: text=%q q=%d pending=%d",
+				st.PeekText(), len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+		}
+
+		// handleEditablePaste when async is unavailable (op == nil) must NOT enqueue orphan entries.
+		fn := hc.win.pipeline.tree.arena.resolve(edID)
+		hc.win.async.closedAtomic.Store(true)
+		hc.win.handleEditablePaste(fn, fn.cold.editable)
+		hc.win.async.closedAtomic.Store(false)
+		if len(hc.win.async.pasteQueue) != 0 {
+			t.Fatalf("op==nil enqueued orphan paste entry: %d", len(hc.win.async.pasteQueue))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("incremental verify error: %v", err)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	// Trigger B: Same focus session Mod+V #1 pending -> invalidate via (1) edit/SetSelection
+	// (pasteEditRev++) or (2) same-node Focus(edID)+SettleSync (pendingSeq++) -> Mod+V #2
+	// prunes & aborts #1 immediately, commits #2, and drops late #1 (both text and ErrUnavailable) with 0 errors.
+	for _, kind := range []string{"edit_rev", "focus_seq"} {
+		for _, staleErr := range []error{nil, ErrUnavailable} {
+			name := "trigger_B_" + kind
+			if staleErr != nil {
+				name += "_stale_err"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := NewTextFieldState("X")
+				st.SetSelection(CollapsedSelection(1))
+				hc := newEditableTestHC(Func(func(*Cx) Element {
+					return EditableText(EditableTextSpec{State: st}).ID("ed").Style(NewStyle().Width(200).Height(32).Build())
+				}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+				defer hc.Close()
+
+				plat := &stubRichPlatform{holdRead: true}
+				hc.app.attachPlatform(plat)
+				edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+				hc.Focus(uint64(edID))
+				hc.Settle()
+
+				// Mod+V #1 stays pending.
+				hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+				wantPrefix := "X"
+				if kind == "edit_rev" {
+					hc.SendText("Y")
+					hc.SettleSync()
+					wantPrefix = "XY"
+				} else {
+					hc.Focus(uint64(edID))
+					hc.SettleSync()
+				}
+				// Mod+V #2 prunes and aborts #1 immediately before starting #2!
+				hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+				if len(hc.win.async.pasteQueue) != 1 || hc.win.async.pending.Load() != 1 {
+					t.Fatalf("pruneInvalidPasteQueue did not abort stale #1: q=%d pending=%d",
+						len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+				}
+				// #2 completes -> commits immediately and pending drops to 0.
+				plat.heldDones[1](platform.ClipboardData{Text: "2", HasText: true}, nil)
+				hc.Settle()
+				if st.PeekText() != wantPrefix+"2" || hc.win.async.pending.Load() != 0 {
+					t.Fatalf("after #2: text=%q want=%q pending=%d", st.PeekText(), wantPrefix+"2", hc.win.async.pending.Load())
+				}
+				// Late #1 (text or ErrUnavailable) is silently dropped with 0 window errors.
+				errBefore := len(hc.Errors())
+				if staleErr != nil {
+					plat.heldDones[0](platform.ClipboardData{}, staleErr)
+				} else {
+					plat.heldDones[0](platform.ClipboardData{Text: "STALE1", HasText: true}, nil)
+				}
+				hc.Settle()
+				if st.PeekText() != wantPrefix+"2" || len(hc.Errors()) != errBefore {
+					t.Fatalf("late #1 leaked: text=%q errs=%d->%d", st.PeekText(), errBefore, len(hc.Errors()))
+				}
+				if err := hc.win.pipeline.lastVerifyErr; err != nil {
+					t.Fatalf("incremental verify error: %v", err)
+				}
+				assertNoVerifyErr(t, hc)
+			})
+		}
+	}
+
+	// Reentrancy & zero pending leak:
+	// (1) Synchronous completion inside OnPaste hits pasteQueueFlushing guard and preserves FIFO.
+	// (2) setActive(false) drops pending to 0 immediately without needing platform callback.
+	t.Run("reentrant_onpaste_flush_guard_and_inactive_zero_pending", func(t *testing.T) {
+		st := NewTextFieldState("X")
+		st.SetSelection(CollapsedSelection(1))
+		var onPasteHook func()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State: st,
+				OnPaste: func(*Cx, PasteEvent) bool {
+					if onPasteHook != nil {
+						fn := onPasteHook
+						onPasteHook = nil
+						fn()
+					}
+					return false
+				},
+			}).ID("ed").Style(NewStyle().Width(200).Height(32).Build())
+		}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		plat := &stubRichPlatform{holdRead: true}
+		hc.app.attachPlatform(plat)
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		entry2 := hc.win.async.pasteQueue[1]
+		onPasteHook = func() {
+			// Synchronously invoke onEditablePasteReadDone for entry2 while outer flushAsyncPasteQueue
+			// is active (pasteQueueFlushing == true): inner call returns immediately and outer loop
+			// drains entry2 strictly after entry1!
+			hc.win.onEditablePasteReadDone(entry2, TextPackage("B"), nil)
+		}
+		plat.heldDones[0](platform.ClipboardData{Text: "A", HasText: true}, nil)
+		hc.Settle()
+		if st.PeekText() != "XAB" || len(hc.win.async.pasteQueue) != 0 {
+			t.Fatalf("reentrant OnPaste FIFO failed: text=%q q=%d", st.PeekText(), len(hc.win.async.pasteQueue))
+		}
+		// Clean up entry2's underlying op before next assertion.
+		entry2.abort()
+
+		// Trigger stale err directly via processAsyncPasteResult to confirm stale err is silently dropped.
+		errBefore := len(hc.Errors())
+		hc.win.processAsyncPasteResult(&asyncPasteEntry{
+			ctx: pasteContext{targetID: edID, state: st, epoch: hc.win.focus.activeEdit.pasteEpoch + 77},
+			err: ErrUnavailable,
+		})
+		if len(hc.Errors()) != errBefore {
+			t.Fatalf("stale error entry reported error: %v", hc.Errors())
+		}
+
+		// Mod+V pending followed by setActive(false) aborts queue and drops pending to 0 immediately!
+		hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+		if hc.win.async.pending.Load() != 1 || len(hc.win.async.pasteQueue) != 1 {
+			t.Fatalf("expected 1 pending paste before deactivate, got pending=%d q=%d",
+				hc.win.async.pending.Load(), len(hc.win.async.pasteQueue))
+		}
+		hc.win.setActive(false)
+		if hc.win.async.pending.Load() != 0 || len(hc.win.async.pasteQueue) != 0 {
+			t.Fatalf("setActive(false) leaked pending=%d q=%d",
+				hc.win.async.pending.Load(), len(hc.win.async.pasteQueue))
+		}
+		hc.win.setActive(true)
+		hc.Settle()
 		if err := hc.win.pipeline.lastVerifyErr; err != nil {
 			t.Fatalf("incremental verify error: %v", err)
 		}

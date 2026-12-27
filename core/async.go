@@ -123,52 +123,54 @@ func (e *taskEntry) releasePending() {
 	}
 }
 
-type asyncPasteResult struct {
-	targetID         NodeID
-	origState        *TextFieldState
-	capturedEpoch    uint64
-	capturedEditRev  uint64
-	capturedFocusSeq uint64
-	pkg              DataPackage
-	err              error
+type pasteContext struct {
+	targetID NodeID
+	state    *TextFieldState
+	epoch    uint64
+	editRev  uint64
+	focusSeq uint64
 }
 
-type asyncPasteFIFO struct {
-	nextReqSeq    uint64
-	nextCommitSeq uint64
-	ready         map[uint64]asyncPasteResult
+type asyncPasteEntry struct {
+	ctx   pasteContext
+	op    *clipboardReadOp
+	ready bool
+	pkg   DataPackage
+	err   error
 }
 
-func (f *asyncPasteFIFO) allocSeq() uint64 {
-	f.nextReqSeq++
-	return f.nextReqSeq
-}
-
-func (f *asyncPasteFIFO) reset() {
-	clear(f.ready)
-	f.ready = nil
-	f.nextCommitSeq = f.nextReqSeq + 1
+func (e *asyncPasteEntry) abort() {
+	if e != nil && e.op != nil {
+		e.op.unregisterOnUI()
+		e.op.abortLifecycle()
+	}
 }
 
 type windowAsyncState struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	tasks            map[taskKey]*taskEntry
-	clipReads        map[uint64]*clipboardReadOp
-	pasteFIFO        asyncPasteFIFO
-	runDepth         int
-	closedAtomic     atomic.Bool
-	countedDrainable bool // guarded by App.postMu
-	pending          atomic.Int64
+	ctx                context.Context
+	cancel             context.CancelFunc
+	tasks              map[taskKey]*taskEntry
+	clipReads          map[uint64]*clipboardReadOp
+	pasteQueue         []*asyncPasteEntry
+	runDepth           int
+	closedAtomic       atomic.Bool
+	countedDrainable   bool // guarded by App.postMu
+	pasteQueueFlushing bool
+	pending            atomic.Int64
 }
 
 func (s *windowAsyncState) init() {
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
-	if s.pasteFIFO.nextCommitSeq == 0 {
-		s.pasteFIFO.nextCommitSeq = 1
+}
+
+func (s *windowAsyncState) abortPasteQueue() {
+	for i, e := range s.pasteQueue {
+		e.abort()
+		s.pasteQueue[i] = nil
 	}
+	s.pasteQueue = nil
 }
 
 func (s *windowAsyncState) ensureCtx() context.Context {
@@ -196,7 +198,7 @@ func (s *windowAsyncState) cancelAllTasks() {
 	}
 	clear(s.clipReads)
 	s.clipReads = nil
-	s.pasteFIFO.reset()
+	s.abortPasteQueue()
 }
 
 func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {
@@ -215,6 +217,21 @@ func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {
 		}
 		delete(s.clipReads, id)
 		op.abortLifecycle()
+	}
+	if len(s.pasteQueue) > 0 {
+		keep := s.pasteQueue[:0]
+		for _, e := range s.pasteQueue {
+			if e.ctx.targetID == ownerNodeID || (!e.ready && (e.op == nil || e.op.settled.Load())) {
+				continue
+			}
+			keep = append(keep, e)
+		}
+		clear(s.pasteQueue[len(keep):])
+		if len(keep) == 0 {
+			s.pasteQueue = nil
+		} else {
+			s.pasteQueue = keep
+		}
 	}
 }
 

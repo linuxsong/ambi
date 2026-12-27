@@ -407,6 +407,39 @@ func (h nanComparableFileHandle) Close() error {
 	return nil
 }
 
+type sameStringerInt int
+
+func (sameStringerInt) String() string { return "identical" }
+
+type nanPtrFieldBox struct {
+	x int
+}
+
+type nanCollisionHandle struct {
+	score float64
+	ptr   *nanPtrFieldBox
+	tag   sameStringerInt
+	extra any
+}
+
+func (nanCollisionHandle) Name() string                       { return "col" }
+func (nanCollisionHandle) MIMEType() string                   { return "text/plain" }
+func (nanCollisionHandle) Size() int64                        { return 0 }
+func (nanCollisionHandle) Path() string                       { return "" }
+func (nanCollisionHandle) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
+func (nanCollisionHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
+func (nanCollisionHandle) Close() error                       { return nil }
+
+func makeLocalNamedTypeA(v int) any {
+	type localTag struct{ n int }
+	return localTag{n: v}
+}
+
+func makeLocalNamedTypeB(v int) any {
+	type localTag struct{ n int }
+	return localTag{n: v}
+}
+
 func TestOwnershipNaNReflexiveIdentityAndResourceMutateInPlace(t *testing.T) {
 	var closedA, closedB atomic.Int32
 	negZero32 := float32(math.Copysign(0, -1))
@@ -435,12 +468,12 @@ func TestOwnershipNaNReflexiveIdentityAndResourceMutateInPlace(t *testing.T) {
 	hB.f64 = 3.25
 	hB.closed = &closedB
 
-	// Reflexive key & deduplication on dedupFileHandles and DataPackage.Close.
-	k1, ok1 := fileHandleIdentityKey(hA1)
-	k2, ok2 := fileHandleIdentityKey(hA2)
-	k3, ok3 := fileHandleIdentityKey(hB)
-	if !ok1 || !ok2 || !ok3 || k1 != k2 || k1 == k3 {
-		t.Fatalf("NaN reflexive keys failed: ok=(%t,%t,%t) eq12=%t eq13=%t", ok1, ok2, ok3, k1 == k2, k1 == k3)
+	// NaN values bypass map key and deduplicate reflexively via safeValueEqual (seenNaN slow path).
+	if _, ok := fileHandleIdentityKey(hA1); ok {
+		t.Fatal("fileHandleIdentityKey must return false for NaN-containing value handle")
+	}
+	if !sameFileHandleSlot(hA1, hA2) || sameFileHandleSlot(hA1, hB) {
+		t.Fatal("sameFileHandleSlot failed NaN reflexivity/distinction")
 	}
 	deduped := dedupFileHandles([]FileHandle{hA1, hA2, hB})
 	if len(deduped) != 2 {
@@ -453,21 +486,30 @@ func TestOwnershipNaNReflexiveIdentityAndResourceMutateInPlace(t *testing.T) {
 		t.Fatalf("NaN duplicate Close counts = (%d,%d), want 1/1", closedA.Load(), closedB.Load())
 	}
 
-	// Cover valueContainsNaN branches for array-only NaN, interface-only NaN, and complex-only NaN.
-	type arrOnlyHandle struct {
-		nanComparableFileHandle
+	// Anti-collision regressions on seenNaN + safeValueEqual:
+	// (1) Same-value different-address pointer fields must NOT collide.
+	box1 := &nanPtrFieldBox{x: 7}
+	box2 := &nanPtrFieldBox{x: 7}
+	hp1 := nanCollisionHandle{score: math.NaN(), ptr: box1}
+	hp2 := nanCollisionHandle{score: math.NaN(), ptr: box2}
+	if len(dedupFileHandles([]FileHandle{hp1, hp2})) != 2 || sameFileHandleSlot(hp1, hp2) {
+		t.Fatal("NaN handles with distinct pointer addresses collided")
 	}
-	hArrOnly := arrOnlyHandle{nanComparableFileHandle{arr: [2]float32{0, float32(math.NaN())}}}
-	if _, ok := fileHandleIdentityKey(hArrOnly); !ok {
-		t.Fatal("arrOnlyHandle identity key failed")
+	// (2) Named int with fmt.Stringer returning identical string must NOT collide.
+	hs1 := nanCollisionHandle{score: math.NaN(), tag: sameStringerInt(1)}
+	hs2 := nanCollisionHandle{score: math.NaN(), tag: sameStringerInt(2)}
+	if len(dedupFileHandles([]FileHandle{hs1, hs2})) != 2 || sameFileHandleSlot(hs1, hs2) {
+		t.Fatal("NaN handles with distinct fmt.Stringer values collided")
 	}
-	hCplxOnly := nanComparableFileHandle{c128: complex(1, math.NaN())}
-	if _, ok := fileHandleIdentityKey(hCplxOnly); !ok {
-		t.Fatal("complex-only NaN identity key failed")
+	// (3) Distinct locally-declared types with identical Type().String() in any field must NOT collide.
+	ht1 := nanCollisionHandle{score: math.NaN(), extra: makeLocalNamedTypeA(1)}
+	ht2 := nanCollisionHandle{score: math.NaN(), extra: makeLocalNamedTypeB(1)}
+	if len(dedupFileHandles([]FileHandle{ht1, ht2})) != 2 || sameFileHandleSlot(ht1, ht2) {
+		t.Fatal("NaN handles with distinct local same-named types collided")
 	}
-	hIfaceOnly := nanComparableFileHandle{opt: math.NaN()}
-	if _, ok := fileHandleIdentityKey(hIfaceOnly); !ok {
-		t.Fatal("interface-only NaN identity key failed")
+	// Identical NaN collision handle still deduplicates cleanly.
+	if len(dedupFileHandles([]FileHandle{hp1, hp1})) != 1 || !sameFileHandleSlot(hp1, hp1) {
+		t.Fatal("identical NaN collision handle failed to deduplicate")
 	}
 
 	// Resource[DataPackage].MutateInPlace preserves unchanged NaN handle without false positive

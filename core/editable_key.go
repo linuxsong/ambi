@@ -71,7 +71,13 @@ func (w *Window) dispatchPasteEvent(pd platform.PasteData) {
 	// synchronous deliverPaste never races or reorders behind stale reads.
 	w.bumpActiveEditPasteEpoch()
 	st := fn.cold.editable.state
-	w.applyEditablePastePayload(t, fn.id, st, pd.Text, w.focus.activeEdit.pasteEpoch, st.pasteEditRev, w.focus.pendingSeq)
+	w.applyEditablePastePayload(t, pasteContext{
+		targetID: fn.id,
+		state:    st,
+		epoch:    w.focus.activeEdit.pasteEpoch,
+		editRev:  st.pasteEditRev,
+		focusSeq: w.focus.pendingSeq,
+	}, pd.Text)
 }
 
 func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
@@ -84,7 +90,7 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 		r.pushFrontPendingInput(in)
 		return true
 	}
-	if !w.isPasteContextValid(ap.targetID, ap.origState, ap.capturedEpoch, ap.capturedEditRev, ap.capturedFocusSeq) {
+	if !w.isPasteContextValid(ap.pasteContext) {
 		return false
 	}
 	tok := pushActiveUIApp(w.app)
@@ -95,7 +101,7 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 		w.finishPasteInputDispatch(completed)
 	}()
 	if t := r.tree(); t != nil {
-		w.applyEditablePastePayload(t, ap.targetID, ap.origState, ap.text, ap.capturedEpoch, ap.capturedEditRev, ap.capturedFocusSeq)
+		w.applyEditablePastePayload(t, ap.pasteContext, ap.text)
 	}
 	completed = true
 	return false
@@ -478,112 +484,138 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
-func enclosingComponentSlot(n *RenderNode) *componentSlot {
-	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
-		if cur.kind == kindComponent && cur.flags&flagDead == 0 && cur.cold != nil && cur.cold.comp != nil {
-			return cur.cold.comp
-		}
-	}
-	return nil
+func (w *Window) isPasteContextValid(pc pasteContext) bool {
+	return pc.state != nil &&
+		w.isVisibleActive() &&
+		w.focus.pendingSeq == pc.focusSeq &&
+		w.focus.pending.kind == focusIntentNone &&
+		w.focus.nodeID == pc.targetID &&
+		w.focus.activeEdit.pasteEpoch == pc.epoch &&
+		pc.state.pasteEditRev == pc.editRev
 }
 
-func (w *Window) isPasteContextValid(targetID NodeID, origState *TextFieldState, capturedEpoch, capturedEditRev, capturedFocusSeq uint64) bool {
-	return w.isVisibleActive() &&
-		w.focus.pendingSeq == capturedFocusSeq &&
-		w.focus.pending.kind == focusIntentNone &&
-		w.focus.nodeID == targetID &&
-		w.focus.activeEdit.pasteEpoch == capturedEpoch &&
-		origState.pasteEditRev == capturedEditRev
+func (w *Window) isPasteEntryDeadOrInvalid(e *asyncPasteEntry) bool {
+	if !w.isPasteContextValid(e.ctx) {
+		return true
+	}
+	return !e.ready && (e.op == nil || e.op.settled.Load())
+}
+
+func (w *Window) pruneInvalidPasteQueue() {
+	q := w.async.pasteQueue
+	if len(q) == 0 {
+		return
+	}
+	keep := q[:0]
+	for _, e := range q {
+		if w.isPasteEntryDeadOrInvalid(e) {
+			e.abort()
+			continue
+		}
+		keep = append(keep, e)
+	}
+	clear(q[len(keep):])
+	if len(keep) == 0 {
+		w.async.pasteQueue = nil
+		return
+	}
+	w.async.pasteQueue = keep
+}
+
+func (w *Window) popPasteQueueHead() *asyncPasteEntry {
+	q := w.async.pasteQueue
+	head := q[0]
+	copy(q, q[1:])
+	q[len(q)-1] = nil
+	if len(q) == 1 {
+		w.async.pasteQueue = nil
+	} else {
+		w.async.pasteQueue = q[:len(q)-1]
+	}
+	return head
 }
 
 func (w *Window) handleEditablePaste(fn *RenderNode, ec *editableCold) {
-	targetID := fn.id
-	origState := ec.state
-	capturedEpoch := w.focus.activeEdit.pasteEpoch
-	capturedEditRev := origState.pasteEditRev
-	capturedFocusSeq := w.focus.pendingSeq
-	ownerSlot := enclosingComponentSlot(fn)
-	reqSeq := w.async.pasteFIFO.allocSeq()
-	w.app.readClipboardForWindow(w, targetID, ownerSlot, w.async.ensureCtx(), DataFormatText, func(pkg DataPackage, err error) {
-		w.onEditablePasteReadDone(reqSeq, targetID, origState, capturedEpoch, capturedEditRev, capturedFocusSeq, pkg, err)
+	w.pruneInvalidPasteQueue()
+	entry := &asyncPasteEntry{
+		ctx: pasteContext{
+			targetID: fn.id,
+			state:    ec.state,
+			epoch:    w.focus.activeEdit.pasteEpoch,
+			editRev:  ec.state.pasteEditRev,
+			focusSeq: w.focus.pendingSeq,
+		},
+	}
+	op := w.app.newClipboardReadOpForWindow(w, fn.id, nil, w.async.ensureCtx(), DataFormatText, func(pkg DataPackage, err error) {
+		w.onEditablePasteReadDone(entry, pkg, err)
 	})
-}
-
-func (w *Window) onEditablePasteReadDone(
-	reqSeq uint64,
-	targetID NodeID,
-	origState *TextFieldState,
-	capturedEpoch, capturedEditRev, capturedFocusSeq uint64,
-	pkg DataPackage,
-	err error,
-) {
-	fifo := &w.async.pasteFIFO
-	if reqSeq < fifo.nextCommitSeq {
+	if op == nil {
 		return
 	}
-	if fifo.ready == nil {
-		fifo.ready = make(map[uint64]asyncPasteResult)
-	}
-	fifo.ready[reqSeq] = asyncPasteResult{
-		targetID:         targetID,
-		origState:        origState,
-		capturedEpoch:    capturedEpoch,
-		capturedEditRev:  capturedEditRev,
-		capturedFocusSeq: capturedFocusSeq,
-		pkg:              pkg,
-		err:              err,
-	}
-	w.flushAsyncPasteFIFO()
+	entry.op = op
+	w.async.pasteQueue = append(w.async.pasteQueue, entry)
+	w.app.startClipboardRead(op)
 }
 
-func (w *Window) flushAsyncPasteFIFO() {
-	fifo := &w.async.pasteFIFO
+func (w *Window) onEditablePasteReadDone(entry *asyncPasteEntry, pkg DataPackage, err error) {
+	entry.pkg = pkg
+	entry.err = err
+	entry.ready = true
+	w.flushAsyncPasteQueue()
+}
+
+func (w *Window) flushAsyncPasteQueue() {
+	if w.async.pasteQueueFlushing {
+		return
+	}
+	w.async.pasteQueueFlushing = true
 	drained := false
 	deferred := false
-	for {
-		res, ok := fifo.ready[fifo.nextCommitSeq]
-		if !ok {
-			break
+	func() {
+		defer func() {
+			w.async.pasteQueueFlushing = false
+		}()
+		for len(w.async.pasteQueue) > 0 {
+			head := w.async.pasteQueue[0]
+			if !head.ready {
+				if w.isPasteEntryDeadOrInvalid(head) {
+					w.popPasteQueueHead().abort()
+					continue
+				}
+				break
+			}
+			w.popPasteQueueHead()
+			drained = true
+			if w.processAsyncPasteResult(head) {
+				deferred = true
+			}
 		}
-		delete(fifo.ready, fifo.nextCommitSeq)
-		fifo.nextCommitSeq++
-		drained = true
-		if w.processAsyncPasteResult(res) {
-			deferred = true
-		}
-	}
-	if len(fifo.ready) == 0 {
-		fifo.ready = nil
-	}
+	}()
 	if drained && !deferred {
 		w.drainPendingInputsAtSafeExit()
 	}
 }
 
-func (w *Window) processAsyncPasteResult(res asyncPasteResult) (deferred bool) {
-	if res.err != nil {
-		if !errors.Is(res.err, ErrCanceled) {
-			w.reportWindowError(res.err)
+func (w *Window) processAsyncPasteResult(entry *asyncPasteEntry) (deferred bool) {
+	if !w.isPasteContextValid(entry.ctx) {
+		return false
+	}
+	if entry.err != nil {
+		if !errors.Is(entry.err, ErrCanceled) {
+			w.reportWindowError(entry.err)
 		}
 		return false
 	}
-	if !w.isPasteContextValid(res.targetID, res.origState, res.capturedEpoch, res.capturedEditRev, res.capturedFocusSeq) {
+	if !(entry.pkg.hasText || entry.pkg.Text != "") {
 		return false
 	}
-	if !(res.pkg.hasText || res.pkg.Text != "") {
-		return false
-	}
-	if !utf8.ValidString(res.pkg.Text) {
+	if !utf8.ValidString(entry.pkg.Text) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return false
 	}
 	ap := &pendingAsyncPaste{
-		targetID:         res.targetID,
-		origState:        res.origState,
-		capturedEpoch:    res.capturedEpoch,
-		capturedEditRev:  res.capturedEditRev,
-		capturedFocusSeq: res.capturedFocusSeq,
-		text:             res.pkg.Text,
+		pasteContext: entry.ctx,
+		text:         entry.pkg.Text,
 	}
 	r := &w.input
 	if !r.canAcceptSyncInput() {
@@ -593,18 +625,12 @@ func (w *Window) processAsyncPasteResult(res asyncPasteResult) (deferred bool) {
 	return w.dispatchAsyncPasteSync(ap)
 }
 
-func (w *Window) applyEditablePastePayload(
-	t *treeStore,
-	targetID NodeID,
-	origState *TextFieldState,
-	clipText string,
-	capturedEpoch, capturedEditRev, capturedFocusSeq uint64,
-) {
-	if !w.isPasteContextValid(targetID, origState, capturedEpoch, capturedEditRev, capturedFocusSeq) {
+func (w *Window) applyEditablePastePayload(t *treeStore, pc pasteContext, clipText string) {
+	if !w.isPasteContextValid(pc) {
 		return
 	}
-	fn := w.input.resolveLiveEditable(targetID)
-	if !isWritableEditableForState(fn, origState) {
+	fn := w.input.resolveLiveEditable(pc.targetID)
+	if !isWritableEditableForState(fn, pc.state) {
 		return
 	}
 	ec := fn.cold.editable
@@ -614,16 +640,16 @@ func (w *Window) applyEditablePastePayload(
 		w.input.withNodeEventCx(t, fn, func(cx *Cx) {
 			handled = cb(cx, PasteEvent{Text: clipText})
 		})
-		if handled || w.input.dispatchRevoked() || !w.isPasteContextValid(targetID, origState, capturedEpoch, capturedEditRev, capturedFocusSeq) {
+		if handled || w.input.dispatchRevoked() || !w.isPasteContextValid(pc) {
 			return
 		}
-		fn = w.input.resolveLiveEditable(targetID)
-		if !isWritableEditableForState(fn, origState) {
+		fn = w.input.resolveLiveEditable(pc.targetID)
+		if !isWritableEditableForState(fn, pc.state) {
 			return
 		}
 	}
 	if clipText != "" {
-		w.applyEditablePasteInsert(t, targetID, clipText)
+		w.applyEditablePasteInsert(t, pc.targetID, clipText)
 	}
 }
 

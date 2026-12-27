@@ -1705,3 +1705,57 @@ func TestClipboardR2ImageCloneRacePanicAndSplitBrainPrevention(t *testing.T) {
 	}
 	unsubPlain()
 }
+
+func TestClipboardR3TOCTOUBoundsImageAllEntries(t *testing.T) {
+	newGrow := func() *toctouBoundsImage {
+		return &toctouBoundsImage{
+			first:  image.Rect(0, 0, 2, 2),
+			later:  image.Rect(0, 0, 20000, 20000),
+			pixelC: color.RGBA{R: 77, G: 88, B: 99, A: 255},
+		}
+	}
+	newShrink := func() *toctouBoundsImage {
+		return &toctouBoundsImage{
+			first: image.Rect(0, 0, 9000, 1),
+			later: image.Rect(0, 0, 2, 2),
+		}
+	}
+
+	// 1. Headless WriteClipboard.
+	hc := newAsyncTestHeadless(t, Div(), nil)
+	if err := hc.app.WriteClipboard(ImagePackage(newGrow())); err != nil {
+		t.Fatalf("headless TOCTOU grow write: %v", err)
+	}
+	got := hc.ClipboardData().Image
+	if got == nil || got.Bounds() != image.Rect(0, 0, 2, 2) {
+		t.Fatalf("headless TOCTOU grow bounds = %v, want 2x2", got)
+	}
+	if err := hc.app.WriteClipboard(ImagePackage(newShrink())); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("headless TOCTOU shrink write = %v, want ErrDataTooLarge", err)
+	}
+
+	// 2. Bridge SetClipboardData.
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Image: newGrow()}); err != nil {
+		t.Fatalf("bridge TOCTOU grow SetClipboardData: %v", err)
+	}
+	gotBridge := hc.ClipboardData().Image
+	if gotBridge == nil || gotBridge.Bounds() != image.Rect(0, 0, 2, 2) {
+		t.Fatalf("bridge TOCTOU grow bounds = %v, want 2x2", gotBridge)
+	}
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Image: newShrink()}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("bridge TOCTOU shrink SetClipboardData = %v, want ErrDataTooLarge", err)
+	}
+
+	// 3. Native rich WriteClipboard.
+	rich := &stubRichPlatform{}
+	hc.app.attachPlatform(rich)
+	if err := hc.app.WriteClipboard(ImagePackage(newGrow())); err != nil {
+		t.Fatalf("native TOCTOU grow write: %v", err)
+	}
+	if rich.lastWriteData.Image == nil || rich.lastWriteData.Image.Image().Bounds() != image.Rect(0, 0, 2, 2) {
+		t.Fatalf("native TOCTOU grow PendingImage bounds = %v, want 2x2", rich.lastWriteData.Image)
+	}
+	if err := hc.app.WriteClipboard(ImagePackage(newShrink())); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("native TOCTOU shrink write = %v, want ErrDataTooLarge", err)
+	}
+}

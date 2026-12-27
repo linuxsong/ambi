@@ -33,12 +33,8 @@ const (
 )
 
 type pendingAsyncPaste struct {
-	targetID         NodeID
-	origState        *TextFieldState
-	capturedEpoch    uint64
-	capturedEditRev  uint64
-	capturedFocusSeq uint64
-	text             string
+	pasteContext
+	text string
 }
 
 type pendingInput struct {

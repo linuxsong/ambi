@@ -442,19 +442,15 @@ func sameFileHandleSlot(before, after FileHandle) bool {
 	if bNil {
 		return true
 	}
-	bKey, bOK := fileHandleIdentityKey(before)
-	aKey, aOK := fileHandleIdentityKey(after)
-	if bOK && aOK {
-		return bKey == aKey
-	}
-	// Zero-sized pointers share runtime.zerobase (fileHandleIdentityKey returns false);
-	// compare their concrete type and pointer directly, while failing closed on
-	// dynamically incomparable non-pointer values.
 	rb, ra := reflect.ValueOf(before), reflect.ValueOf(after)
-	if rb.Kind() == reflect.Pointer && ra.Kind() == reflect.Pointer {
-		return rb.Type() == ra.Type() && rb.Pointer() == ra.Pointer()
+	if rb.Kind() == reflect.Pointer || ra.Kind() == reflect.Pointer {
+		return rb.Kind() == reflect.Pointer && ra.Kind() == reflect.Pointer &&
+			rb.Type() == ra.Type() && rb.Pointer() == ra.Pointer()
 	}
-	return false
+	if rb.Type() != ra.Type() || !rb.Comparable() || !ra.Comparable() {
+		return false
+	}
+	return safeValueEqual(rb, ra)
 }
 
 func builtinFilesIdentityChanged(origFiles, curFiles []FileHandle) bool {

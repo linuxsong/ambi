@@ -1021,7 +1021,7 @@ func (w *Window) bumpActiveEditPasteEpoch() {
 	if w == nil {
 		return
 	}
-	w.async.pasteFIFO.reset()
+	w.async.abortPasteQueue()
 	if !w.focus.activeEdit.nodeID.Valid() {
 		return
 	}
@@ -1070,7 +1070,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		f.nextPasteEpoch++
 		nextEpoch = f.nextPasteEpoch
 	}
-	w.async.pasteFIFO.reset()
+	w.async.abortPasteQueue()
 	f.activeEdit = activeEditSession{
 		nodeID:     newEditNode,
 		state:      newState,

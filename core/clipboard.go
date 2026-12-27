@@ -108,19 +108,6 @@ func cloneClipboardImage(src image.Image) image.Image {
 	return dst
 }
 
-func cloneClipboardImageSafe(src image.Image) (dst image.Image, err error) {
-	if src == nil {
-		return nil, nil
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			dst = nil
-			err = fmt.Errorf("%w: clipboard image read panicked: %v", ErrInvalidInput, r)
-		}
-	}()
-	return cloneClipboardImage(src), nil
-}
-
 func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 	var out DataPackage
 	out.Sensitive = s.sensitive
@@ -960,16 +947,13 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if !a.canAcceptWindow() {
 		return ErrUnavailable
 	}
-	if err := validateDataPackage(pkg); err != nil {
+	clonedImg, err := validateAndCloneDataPackage(pkg)
+	if err != nil {
 		return err
 	}
 	// 1. Headless mode: sole authority is memClipboard (0 writes to last).
 	if a.plat == nil {
 		fileEntries, err := extractMemFileEntries(pkg.Files)
-		if err != nil {
-			return err
-		}
-		clonedImg, err := cloneClipboardImageSafe(pkg.Image)
 		if err != nil {
 			return err
 		}
@@ -985,7 +969,7 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	}
 	// 2. Native rich clipboard backend.
 	if cb, ok := a.plat.(platform.Clipboard); ok {
-		return a.writeNativeRichClipboard(cb, pkg)
+		return a.writeNativeRichClipboard(cb, pkg, clonedImg)
 	}
 	// 3. Plain-text fallback platform: reject non-text formats, never write last.
 	if pkg.Formats() != DataFormatText {
@@ -996,7 +980,7 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	return nil
 }
 
-func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) error {
+func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage, clonedImg image.Image) error {
 	// Plain-text fast path is strictly forbidden when Sensitive == true.
 	if pkg.Formats() == DataFormatText && !pkg.Sensitive {
 		if err := cb.WriteClipboardText(pkg.Text); err != nil {
@@ -1011,10 +995,6 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) e
 		return nil
 	}
 	paths, fileEntries, err := extractPlatformFilePaths(pkg.Files)
-	if err != nil {
-		return err
-	}
-	clonedImg, err := cloneClipboardImageSafe(pkg.Image)
 	if err != nil {
 		return err
 	}
@@ -1154,21 +1134,21 @@ func (a *App) startClipboardRead(op *clipboardReadOp) {
 	op.postResult(tok, nil)
 }
 
-func (a *App) readClipboardForWindow(
+func (a *App) newClipboardReadOpForWindow(
 	w *Window,
 	ownerNodeID NodeID,
 	slot *componentSlot,
 	ctx context.Context,
 	want DataFormat,
 	done func(DataPackage, error),
-) {
+) *clipboardReadOp {
 	if a == nil || w == nil || done == nil || !a.canAcceptWindow() || w.isAsyncUnavailable() {
-		return
+		return nil
 	}
 	if ctx == nil {
 		ctx = w.async.ensureCtx()
 	}
-	op := &clipboardReadOp{
+	return &clipboardReadOp{
 		app:         a,
 		win:         w,
 		ownerNodeID: ownerNodeID,
@@ -1177,7 +1157,19 @@ func (a *App) readClipboardForWindow(
 		want:        want,
 		appDone:     done,
 	}
-	a.startClipboardRead(op)
+}
+
+func (a *App) readClipboardForWindow(
+	w *Window,
+	ownerNodeID NodeID,
+	slot *componentSlot,
+	ctx context.Context,
+	want DataFormat,
+	done func(DataPackage, error),
+) {
+	if op := a.newClipboardReadOpForWindow(w, ownerNodeID, slot, ctx, want, done); op != nil {
+		a.startClipboardRead(op)
+	}
 }
 
 // WriteClipboard writes pkg to the clipboard. Callers retain ownership of any

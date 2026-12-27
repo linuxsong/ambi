@@ -45,7 +45,8 @@ func TestUIALayoutTableMathAndWindowPlanners(t *testing.T) {
 	// 2. Rect half-open containment and DPI round-trip / overflow rejection.
 	r := uiaRectF{x: 10, y: 20, w: 30, h: 40}
 	if !r.contains(10, 20) || !r.contains(39.9, 59.9) || r.contains(40, 20) || r.contains(10, 60) ||
-		r.contains(math.NaN(), 25) || (uiaRectF{}).contains(0, 0) {
+		r.contains(math.NaN(), 25) || (uiaRectF{}).contains(0, 0) ||
+		(uiaRectF{x: 1e308, w: 1e308, h: 10}).contains(1e308, 0) {
 		t.Fatal("uiaRectF.contains boundary mismatch")
 	}
 	if _, _, _, _, ok := uiaClientToScreenRect(uiaRectF{}, 10, 20, 1.5); ok {
@@ -53,6 +54,9 @@ func TestUIALayoutTableMathAndWindowPlanners(t *testing.T) {
 	}
 	if _, _, _, _, ok := uiaClientToScreenRect(uiaRectF{x: 1, y: 2, w: math.MaxFloat64, h: 10}, 0, 0, 2); ok {
 		t.Fatal("overflowing rect should fail client-to-screen")
+	}
+	if _, _, _, _, ok := uiaClientToScreenRect(uiaRectF{x: 1e308, w: 1e308, h: 10}, 0, 0, 1); ok {
+		t.Fatal("far-edge overflowing rect should fail client-to-screen")
 	}
 	l, top, w, h, ok := uiaClientToScreenRect(r, 100, 200, 1.5)
 	if !ok || l != 115 || top != 230 || w != 45 || h != 60 {
@@ -143,6 +147,28 @@ func TestUIALayoutTableMathAndWindowPlanners(t *testing.T) {
 	}
 	if !ws.markDirtyIfChanged(1, 2) || !ws.dirty {
 		t.Fatal("changed visual state should mark dirty")
+	}
+	if ws.effectiveVisual(uiaWindowVisualNormal) != uiaWindowVisualNormal {
+		t.Fatal("effectiveVisual should return current state when nothing pending")
+	}
+	if !ws.queueVisual(uiaWindowVisualMaximized) {
+		t.Fatal("first queueVisual should request post")
+	}
+	if ws.queueVisual(uiaWindowVisualNormal) {
+		t.Fatal("second queueVisual should coalesce without extra post")
+	}
+	if ws.effectiveVisual(uiaWindowVisualMaximized) != uiaWindowVisualNormal {
+		t.Fatal("effectiveVisual should return coalesced pending target")
+	}
+	ws.lockBaseline(uiaWindowVisualNormal, 2)
+	if !ws.hasPendingVisual || ws.pendingVisual != uiaWindowVisualNormal {
+		t.Fatal("lockBaseline should preserve pending visual target")
+	}
+	if target, ok := ws.takePendingVisual(); !ok || target != uiaWindowVisualNormal {
+		t.Fatalf("takePendingVisual = (%d, %v), want (0, true)", target, ok)
+	}
+	if _, ok := ws.takePendingVisual(); ok {
+		t.Fatal("second takePendingVisual should report empty")
 	}
 	if uiaWindowVisualState(true, true, true) != uiaWindowVisualMinimized ||
 		uiaWindowVisualState(false, false, true) != uiaWindowVisualMaximized ||
@@ -358,5 +384,72 @@ func TestUIATreeHitTestTablePlanAndPersistentRootMask(t *testing.T) {
 	}
 	if !uiaIsTablePassthroughWrapper(&platform.AXNode{Role: "rowgroup"}, uiaCollectionContext{kind: uiaCollTable}) {
 		t.Fatal("nil tablePlan fallback should treat rowgroup as wrapper")
+	}
+
+	// 3. Dynamic non-saturated table diff: verify all 5 property events
+	// (30060, 30062, 30063, 30064, 30065) with exact oldVal/newVal payloads,
+	// plus sibling Multiselectable wrapper rollup.
+	dynTree := newUIATree()
+	buildDyn := func(rc, cc, rIdx, cIdx int, multi bool) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 600, H: 400, Checked: -1,
+			Children: []*platform.AXNode{
+				{
+					ID: "dtbl", Role: "table", RowCount: &rc, ColumnCount: &cc, Checked: -1,
+					Children: []*platform.AXNode{
+						{
+							ID: "drow", Role: "row", RowIndex: &rIdx, Selected: true, Checked: -1,
+							Children: []*platform.AXNode{
+								{ID: "dcell", Role: "cell", ColumnIndex: &cIdx, Checked: -1},
+							},
+						},
+						{
+							ID: "dw", Role: "group", Multiselectable: multi, Checked: -1,
+							Children: []*platform.AXNode{{ID: "drow2", Role: "row", Checked: -1}},
+						},
+					},
+				},
+			},
+		}
+	}
+	dynTree.apply(buildDyn(2, 2, 1, 0, false), 600, 400, false, true)
+	_, dynEvs := dynTree.apply(buildDyn(3, 3, 2, 1, true), 600, 400, false, false)
+	dtblRec := dynTree.nodes[uiaNodeKey{id: "dtbl"}]
+	if !dtblRec.canSelectMultiple {
+		t.Fatal("sibling wrapper Multiselectable did not roll up to dtbl")
+	}
+	drowPat := dynTree.nodes[uiaNodeKey{id: "drow"}].pat
+	if dtblRec.canSelectMultiple {
+		drowPat.inMultiselectable = true
+	}
+	if _, _, hr := uiaPlanAddToSelection(&drowPat, "drow", true, 2); hr != 0 {
+		t.Fatalf("sibling-wrapper multi table rejected AddToSelection: hr=%#x", hr)
+	}
+	wantProps := map[int32]struct {
+		id     string
+		oldVal uiaPropValue
+		newVal uiaPropValue
+	}{
+		uiaPropSelectionCanSelectMultiple: {"dtbl", uiaBoolProp(false), uiaBoolProp(true)},
+		uiaPropGridRowCount:               {"dtbl", uiaI4Prop(2), uiaI4Prop(3)},
+		uiaPropGridColumnCount:            {"dtbl", uiaI4Prop(2), uiaI4Prop(3)},
+		uiaPropGridItemRow:                {"dcell", uiaI4Prop(1), uiaI4Prop(2)},
+		uiaPropGridItemColumn:             {"dcell", uiaI4Prop(0), uiaI4Prop(1)},
+	}
+	gotProps := make(map[int32]uiaQueuedEvent)
+	for _, ev := range dynEvs {
+		if ev.kind == uiaEventProperty {
+			gotProps[ev.propID] = ev
+		}
+	}
+	for pid, want := range wantProps {
+		ev, ok := gotProps[pid]
+		if !ok {
+			t.Fatalf("missing PropertyChanged event %d in %+v", pid, dynEvs)
+		}
+		if ev.sender.key.id != want.id || ev.oldVal != want.oldVal || ev.newVal != want.newVal {
+			t.Fatalf("event %d mismatch: got sender=%q old=%+v new=%+v, want %+v",
+				pid, ev.sender.key.id, ev.oldVal, ev.newVal, want)
+		}
 	}
 }

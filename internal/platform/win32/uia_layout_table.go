@@ -48,12 +48,15 @@ type uiaClip struct {
 }
 
 // uiaWindowSyncState tracks the last synced IWindowProvider visual and
-// interaction states while the bridge is Active.
+// interaction states while the bridge is Active, plus a single coalesced
+// pending visual-state target queued on the UI thread.
 type uiaWindowSyncState struct {
-	synced      bool
-	dirty       bool
-	visual      int32
-	interaction int32
+	synced           bool
+	dirty            bool
+	hasPendingVisual bool
+	visual           int32
+	interaction      int32
+	pendingVisual    int32
 }
 
 func (s *uiaWindowSyncState) lockBaseline(visual, interaction int32) {
@@ -69,6 +72,29 @@ func (s *uiaWindowSyncState) markDirtyIfChanged(visual, interaction int32) bool 
 		return true
 	}
 	return false
+}
+
+func (s *uiaWindowSyncState) effectiveVisual(curVisual int32) int32 {
+	if s.hasPendingVisual {
+		return s.pendingVisual
+	}
+	return curVisual
+}
+
+func (s *uiaWindowSyncState) queueVisual(target int32) (needPost bool) {
+	needPost = !s.hasPendingVisual
+	s.hasPendingVisual = true
+	s.pendingVisual = target
+	return needPost
+}
+
+func (s *uiaWindowSyncState) takePendingVisual() (target int32, ok bool) {
+	if !s.hasPendingVisual {
+		return 0, false
+	}
+	target = s.pendingVisual
+	s.hasPendingVisual = false
+	return target, true
 }
 
 func uiaFiniteFloat64(v float64) bool {
@@ -94,6 +120,7 @@ func clampUIACount(n int) int32 {
 
 func (r uiaRectF) contains(x, y float64) bool {
 	return !r.empty() && uiaFiniteFloat64(x) && uiaFiniteFloat64(y) &&
+		uiaFiniteFloat64(r.x+r.w) && uiaFiniteFloat64(r.y+r.h) &&
 		x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
 }
 
@@ -106,7 +133,8 @@ func uiaClientToScreenRect(cb uiaRectF, originX, originY int32, scale float64) (
 	top = float64(originY) + cb.y*s
 	width = cb.w * s
 	height = cb.h * s
-	if !uiaFiniteFloat64(left) || !uiaFiniteFloat64(top) || !uiaFiniteFloat64(width) || !uiaFiniteFloat64(height) || width <= 0 || height <= 0 {
+	if !uiaFiniteFloat64(left) || !uiaFiniteFloat64(top) || !uiaFiniteFloat64(width) || !uiaFiniteFloat64(height) ||
+		!uiaFiniteFloat64(left+width) || !uiaFiniteFloat64(top+height) || width <= 0 || height <= 0 {
 		return 0, 0, 0, 0, false
 	}
 	return left, top, width, height, true

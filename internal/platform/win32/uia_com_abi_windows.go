@@ -1915,13 +1915,14 @@ func uiaAllocI4PairSafeArray(a, b int32) (uintptr, uint32) {
 			call(procUiaSafeArrayDestroy, sa)
 		}
 	}()
-	if hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr)))); failed(hr) || dataPtr == 0 {
-		if failed(hr) {
-			return 0, hr
-		}
-		return 0, uiaEFail
+	hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr))))
+	if failed(hr) {
+		return 0, hr
 	}
 	accessed = true
+	if dataPtr == 0 {
+		return 0, uiaEFail
+	}
 	dst := unsafe.Slice((*int32)(addrPointer(dataPtr)), 2)
 	dst[0] = a
 	dst[1] = b
@@ -1964,13 +1965,14 @@ func uiaAllocNodeSimpleSafeArray(bases []uintptr, addRef func(uintptr) uint32) (
 			call(procUiaSafeArrayDestroy, sa)
 		}
 	}()
-	if hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr)))); failed(hr) || dataPtr == 0 {
-		if failed(hr) {
-			return 0, hr
-		}
-		return 0, uiaEFail
+	hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr))))
+	if failed(hr) {
+		return 0, hr
 	}
 	accessed = true
+	if dataPtr == 0 {
+		return 0, uiaEFail
+	}
 	dst := unsafe.Slice((*uintptr)(addrPointer(dataPtr)), len(bases))
 	for i, base := range bases {
 		if base == 0 || addRef(base) == 0 {

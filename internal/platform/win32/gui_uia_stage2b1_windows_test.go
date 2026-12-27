@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -25,6 +26,8 @@ import (
 
 const (
 	win32UIANativeStage2B1ClientEnv = "AMBI_WIN32_UIA_STAGE2B1_CLIENT_FIXTURE"
+
+	uiaVtblAutoElemFromPt = 7
 
 	uiaPatternSelection uintptr = 10001
 	uiaPatternGrid      uintptr = 10006
@@ -92,6 +95,78 @@ var (
 
 type stage2B1Fixture struct {
 	HWND uintptr `json:"hwnd"`
+}
+
+var (
+	stage2B1OnModalShow func(owner uintptr) uint32
+	stage2B1FakeDialog  = sync.OnceValue(func() comObject {
+		var vtbl [24]uintptr
+		vtbl[unknownQueryInterface] = syscall.NewCallback(stage2B1FakeDlgQI)
+		vtbl[fileDialogClose] = syscall.NewCallback(stage2B1FakeDlgClose)
+		vtbl[modalWindowShow] = syscall.NewCallback(stage2B1FakeDlgShow)
+		ptr := allocOffHeapVtable(vtbl[:])
+		if ptr == 0 {
+			return 0
+		}
+		objPtr := uiaAllocZeroed(unsafe.Sizeof(uintptr(0)))
+		if objPtr == 0 {
+			return 0
+		}
+		*(*uintptr)(addrPointer(objPtr)) = ptr
+		return comObject(objPtr)
+	})
+)
+
+func stage2B1FakeDlgQI(_, _, out uintptr) uintptr {
+	uiaClearPtr(out)
+	return uintptr(uiaENoInterface)
+}
+
+func stage2B1FakeDlgClose(_, _ uintptr) uintptr {
+	return 0
+}
+
+func stage2B1FakeDlgShow(_, owner uintptr) uintptr {
+	if stage2B1OnModalShow != nil {
+		return uintptr(stage2B1OnModalShow(owner))
+	}
+	return uintptr(hrCancelled)
+}
+
+func pumpWin32MessagesFor(d time.Duration) {
+	deadline := time.Now().Add(d)
+	var m msg
+	for {
+		for peekMessage(&m, 0, 0, 0, pmRemove) {
+			call(procTranslateMessage, uintptr(unsafe.Pointer(&m)))
+			call(procDispatchMessageW, uintptr(unsafe.Pointer(&m)))
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitWin32Cond(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	var m msg
+	for time.Now().Before(deadline) {
+		for peekMessage(&m, 0, 0, 0, pmRemove) {
+			call(procTranslateMessage, uintptr(unsafe.Pointer(&m)))
+			call(procDispatchMessageW, uintptr(unsafe.Pointer(&m)))
+		}
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func packScreenPoint(x, y int32) uintptr {
+	return uintptr(uint32(x)) | (uintptr(uint32(y)) << 32)
 }
 
 func buildStage2B1Tree() *platform.AXNode {
@@ -220,6 +295,7 @@ func TestWin32UIANativeStage2B1EndToEnd(t *testing.T) {
 	installSkipDisconnectAllGuard(t, p)
 
 	var mainWin *window
+	var ptWin *window
 	ready := make(chan uintptr, 1)
 	errCh := make(chan error, 4)
 	go func() {
@@ -282,6 +358,7 @@ func TestWin32UIANativeStage2B1EndToEnd(t *testing.T) {
 		childLog.WriteString(line)
 		childLog.WriteByte('\n')
 		if tag, ok := strings.CutPrefix(line, "SYNC:"); ok {
+			reply := "OK\n"
 			done := make(chan struct{})
 			p.Post(func() {
 				switch tag {
@@ -289,11 +366,34 @@ func TestWin32UIANativeStage2B1EndToEnd(t *testing.T) {
 					mainWin.SetModalBlocked(true)
 				case "UNBLOCK_MODAL":
 					mainWin.SetModalBlocked(false)
+				case "OPEN_POINT_WIN":
+					pw, err := p.NewWindow(platform.WindowOptions{
+						Title: "Ambi Stage2B1 Point", Width: 300, Height: 200, Hidden: false,
+					}, &recorder{})
+					if err != nil {
+						reply = "ERR:" + err.Error() + "\n"
+					} else {
+						ptWin = pw.(*window)
+						call(procSetWindowPos, ptWin.hwnd, hwndTopmost, 120, 120, 0, 0, swpNoSize|swpNoActivate)
+						ptWin.SetAccessibility(&platform.AXNode{
+							ID: "ptwin", Role: "window", X: 0, Y: 0, W: 300, H: 200, Checked: -1,
+							Children: []*platform.AXNode{
+								{ID: "pt-btn", Role: "button", Label: "Target", X: 40, Y: 40, W: 140, H: 80, Checked: -1},
+							},
+						})
+						ptWin.Activate()
+						reply = fmt.Sprintf("%d\n", ptWin.hwnd)
+					}
+				case "CLOSE_POINT_WIN":
+					if ptWin != nil && !ptWin.closed {
+						ptWin.Close()
+						ptWin = nil
+					}
 				}
 				close(done)
 			})
 			<-done
-			_, _ = io.WriteString(stdin, "OK\n")
+			_, _ = io.WriteString(stdin, reply)
 		}
 	}
 	_ = stdin.Close()
@@ -301,6 +401,9 @@ func TestWin32UIANativeStage2B1EndToEnd(t *testing.T) {
 
 	closed := make(chan struct{})
 	p.Post(func() {
+		if ptWin != nil && !ptWin.closed {
+			ptWin.Close()
+		}
 		if mainWin != nil && !mainWin.closed {
 			mainWin.Close()
 		}
@@ -345,12 +448,14 @@ func runWin32UIANativeStage2B1Client(t *testing.T, raw string) {
 		return el
 	}
 
-	syncHost := func(tag string) {
+	syncReader := bufio.NewReader(os.Stdin)
+	syncHost := func(tag string) string {
 		fmt.Printf("SYNC:%s\n", tag)
-		br := bufio.NewReader(os.Stdin)
-		if _, err := br.ReadString('\n'); err != nil {
+		line, err := syncReader.ReadString('\n')
+		if err != nil {
 			t.Fatalf("sync %s failed: %v", tag, err)
 		}
+		return strings.TrimSpace(line)
 	}
 
 	// 1. ISelectionProvider whitelist and empty/single/multi selections.
@@ -587,6 +692,68 @@ func runWin32UIANativeStage2B1Client(t *testing.T, raw string) {
 	if hr := winPat.call(uiaClientWinClose); hr != 0 {
 		t.Fatalf("Close hr=%#x, want 0", hr)
 	}
+
+	// 4. Cross-process IUIAutomation::ElementFromPoint on a real visible topmost window.
+	ptResp := syncHost("OPEN_POINT_WIN")
+	if strings.HasPrefix(ptResp, "ERR:") {
+		t.Fatalf("OPEN_POINT_WIN failed: %s", ptResp)
+	}
+	var ptHWND uintptr
+	if _, err := fmt.Sscanf(ptResp, "%d", &ptHWND); err != nil || ptHWND == 0 {
+		t.Fatalf("bad point window HWND %q: %v", ptResp, err)
+	}
+	defer syncHost("CLOSE_POINT_WIN")
+	ptRoot, err := client.elementFromHandle(ptHWND)
+	if err != nil {
+		t.Fatalf("point window ElementFromHandle: %v", err)
+	}
+	defer ptRoot.release()
+	if ptWP := uiaPattern(ptRoot, uiaPatternWindow, &iidUIAWindowPatternClient); ptWP == 0 {
+		t.Fatal("missing WindowPattern on point window")
+	} else {
+		var top int32
+		if hr := ptWP.call(uiaClientWinIsTopmost, uintptr(unsafe.Pointer(&top))); failed(hr) || top == 0 {
+			ptWP.release()
+			t.Fatalf("point window IsTopmost = (%#x, %d), want (0, 1)", hr, top)
+		}
+		ptWP.release()
+	}
+	var ptBtn comObject
+	var lastBR rect
+	var lastHR uint32
+	var lastHitID string
+	dl := time.Now().Add(6 * time.Second)
+	for time.Now().Before(dl) {
+		nodes, free := client.walkAll(ptRoot)
+		for _, n := range nodes {
+			if getElemPropString(n.Elem, uiaPropAutomationID) == "pt-btn" {
+				ptBtn = n.Elem
+				break
+			}
+		}
+		if ptBtn != 0 {
+			var br rect
+			if hr := ptBtn.call(uiaElemBoundingRectangle, uintptr(unsafe.Pointer(&br))); !failed(hr) && br.right > br.left && br.bottom > br.top {
+				lastBR = br
+				sx := (br.left + br.right) / 2
+				sy := (br.top + br.bottom) / 2
+				var hit comObject
+				lastHR = client.auto.call(uiaVtblAutoElemFromPt, packScreenPoint(sx, sy), uintptr(unsafe.Pointer(&hit)))
+				if !failed(lastHR) && hit != 0 {
+					lastHitID = getElemPropString(hit, uiaPropAutomationID)
+					hit.release()
+					if lastHitID == "pt-btn" {
+						free()
+						return
+					}
+				}
+			}
+		}
+		free()
+		ptBtn = 0
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("IUIAutomation::ElementFromPoint did not resolve pt-btn (lastBR=%+v lastHR=%#x lastHitID=%q)", lastBR, lastHR, lastHitID)
 }
 
 func collectElementsByID(t *testing.T, client *uiaClient, root comObject) (map[string]comObject, func()) {
@@ -646,26 +813,26 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 	defer runtime.UnlockOSThread()
 
 	p, anc, stop := newUIATestWindow(t, platform.WindowOptions{
-		Title: "Stage2B1 Ancestor", Width: 400, Height: 300, Resizable: true, Hidden: true,
+		Title: "Stage2B1 Ancestor", Width: 640, Height: 480, Resizable: true, Hidden: true,
 	}, &recorder{})
 	installSkipDisconnectAllGuard(t, p)
 	defer stop()
 
 	// Activate ancestor UIA bridge via WM_GETOBJECT(-25).
 	anc.SetAccessibility(&platform.AXNode{
-		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		ID: "win", Role: "window", W: 640, H: 480, Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "above", Role: "button", X: 20, Y: -20, W: 60, H: 15, Checked: -1},
 			{ID: "straddle", Role: "button", X: 100, Y: -20, W: 40, H: 40, Checked: -1},
 			{
 				ID: "wrap", Role: "group", Label: "Wrap", X: 0, Y: 0, W: 0, H: 0, Checked: -1,
-				Children: []*platform.AXNode{{ID: "pop", Role: "button", X: 50, Y: 60, W: 80, H: 40, Checked: -1}},
+				Children: []*platform.AXNode{{ID: "pop", Role: "button", X: 40, Y: 60, W: 80, H: 40, Checked: -1}},
 			},
 			{
-				ID: "sc", Role: "scrollarea", X: 200, Y: 20, W: 100, H: 80, ShiftY: -100, Scroller: true, Checked: -1,
+				ID: "sc", Role: "scrollarea", X: 160, Y: 20, W: 100, H: 80, ShiftY: -100, Scroller: true, Checked: -1,
 				Children: []*platform.AXNode{
-					{ID: "sc-vis", Role: "button", X: 210, Y: 130, W: 60, H: 30, Checked: -1},
-					{ID: "sc-hid", Role: "button", X: 210, Y: 20, W: 60, H: 30, Checked: -1},
+					{ID: "sc-vis", Role: "button", X: 170, Y: 130, W: 60, H: 30, Checked: -1},
+					{ID: "sc-hid", Role: "button", X: 170, Y: 20, W: 60, H: 30, Checked: -1},
 				},
 			},
 		},
@@ -681,7 +848,7 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 		t.Fatalf("regular window missing uiaSlotWindow: %#x", b.tree.rootPatternMask)
 	}
 
-	// Regression #3 + P2-1/P2-2 + DPI round-trip (100% / 150% / 200%).
+	// Regression #3 + P2-1/P2-2 + real COM vtable ElementProviderFromPoint across 100%/150%/200% DPI.
 	var origin point
 	if call(procClientToScreen, anc.hwnd, uintptr(unsafe.Pointer(&origin))) == 0 {
 		t.Fatal("ClientToScreen failed")
@@ -692,34 +859,57 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 	}
 	anc.hidden = false
 	froot := comObject(rootBase + uintptr(uiaSlotFragmentRoot)*unsafe.Sizeof(uintptr(0)))
+	hitByVtbl := func(sx, sy float64) string {
+		t.Helper()
+		var hitPtr uintptr
+		if hr := uiaCallElemFromPointVtbl(uintptr(froot), sx, sy, &hitPtr); hr != 0 {
+			t.Fatalf("vtable ElemFromPoint(%v,%v) hr=%#x", sx, sy, hr)
+		}
+		if hitPtr == 0 {
+			return ""
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(hitPtr, uiaSlotFragment))
+		comObject(hitPtr).release()
+		if !ok {
+			t.Fatalf("ElemFromPoint(%v,%v) returned non-live node", sx, sy)
+		}
+		return h.(*uiaBridgeNode).rec.key.id
+	}
 	for _, scale := range []float64{1.0, 1.5, 2.0} {
 		// Set scale after flush because flush syncs scale back to w.scale().
 		// Client bounds are in logical space so moving/scaling does not rebuild.
 		b.SetScale(scale)
-		popNode := &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "pop"}]}
-		var br uiaRect
-		if hr := popNode.boundingRect(&br); hr != 0 {
-			t.Fatalf("boundingRect(scale=%v) hr=%#x", scale, hr)
+		for _, tc := range []struct {
+			id       string
+			wantRect [4]float64
+		}{
+			{"pop", [4]float64{40, 60, 80, 40}},
+			{"sc-vis", [4]float64{170, 30, 60, 30}},
+		} {
+			node := &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: tc.id}]}
+			var br uiaRect
+			if hr := node.boundingRect(&br); hr != 0 {
+				t.Fatalf("boundingRect(%s, scale=%v) hr=%#x", tc.id, scale, hr)
+			}
+			wantL := float64(origin.x) + tc.wantRect[0]*scale
+			wantT := float64(origin.y) + tc.wantRect[1]*scale
+			wantW := tc.wantRect[2] * scale
+			wantH := tc.wantRect[3] * scale
+			if math.Abs(br.left-wantL) > 1 || math.Abs(br.top-wantT) > 1 || math.Abs(br.width-wantW) > 1 || math.Abs(br.height-wantH) > 1 {
+				t.Fatalf("%s boundingRect(scale=%v) = %+v, want (%v,%v,%v,%v)", tc.id, scale, br, wantL, wantT, wantW, wantH)
+			}
+			if got := hitByVtbl(br.left+br.width/2, br.top+br.height/2); got != tc.id {
+				t.Fatalf("ElemFromPoint(%s, scale=%v) = %q, want %q", tc.id, scale, got, tc.id)
+			}
 		}
-		var hitPtr uintptr
-		sx := br.left + br.width/2
-		sy := br.top + br.height/2
-		if hr := uiaHandleElemFromPointBits(uintptr(froot), uintptr(math.Float64bits(sx)), uintptr(math.Float64bits(sy)), uintptr(unsafe.Pointer(&hitPtr))); hr != 0 || hitPtr == 0 {
-			t.Fatalf("ElemFromPoint(scale=%v) = (%#x, %#x)", scale, hr, hitPtr)
+		// Clipped-out sc-hid area (y=25 inside sc before sc-vis starts at y=30) must hit sc, not sc-hid.
+		if got := hitByVtbl(float64(origin.x)+180*scale, float64(origin.y)+25*scale); got != "sc" {
+			t.Fatalf("clipped sc-hid spot(scale=%v) = %q, want sc", scale, got)
 		}
-		_, h, _ := uiaLookupLiveNode(uiaNodeBase(hitPtr, uiaSlotFragment))
-		hitRec := h.(*uiaBridgeNode)
-		comObject(hitPtr).release()
-		if hitRec.rec.key.id != "pop" {
-			t.Fatalf("ElemFromPoint(scale=%v) hit %q, want pop", scale, hitRec.rec.key.id)
-		}
-		// Offscreen node (y=-20,h=15) and straddling node above client (y=-10) must miss.
-		for _, ly := range []float64{-12, -10} {
-			var missPtr uintptr
-			tx := float64(origin.x) + 115*scale
-			ty := float64(origin.y) + ly*scale
-			if hr := uiaHandleElemFromPointBits(uintptr(froot), uintptr(math.Float64bits(tx)), uintptr(math.Float64bits(ty)), uintptr(unsafe.Pointer(&missPtr))); hr != 0 || missPtr != 0 {
-				t.Fatalf("outside-client ElemFromPoint(scale=%v, ly=%v) = (%#x, %#x), want (0, 0)", scale, ly, hr, missPtr)
+		// Offscreen node above (lx=50, ly=-12) and straddling node above client (lx=115, ly=-10) must miss.
+		for _, pt := range [][2]float64{{50, -12}, {115, -10}} {
+			if got := hitByVtbl(float64(origin.x)+pt[0]*scale, float64(origin.y)+pt[1]*scale); got != "" {
+				t.Fatalf("outside-client ElemFromPoint(scale=%v, %v) = %q, want empty", scale, pt, got)
 			}
 		}
 	}
@@ -780,7 +970,8 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 		t.Fatal("math.MaxInt column cell unexpectedly gained gridItem")
 	}
 
-	// Regression #1: closing child window that owned a native file dialog restores ancestor from 3 to 2.
+	// Regression #1: real showOwned + child.Close()/finishDestroy() restores ancestor from 3 to 2
+	// and emits WindowInteractionState (30076) PropertyChanged both ways without manual calls.
 	childRaw, err := p.NewWindow(platform.WindowOptions{
 		Title: "Stage2B1 Child", Width: 200, Height: 120, Parent: anc, Hidden: true,
 	}, &recorder{})
@@ -788,38 +979,58 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := childRaw.(*window)
-	var fakeDlgVtbl [24]uintptr
-	fakeDlgVtbl[unknownQueryInterface] = syscall.NewCallback(func(_, _, out uintptr) uintptr {
-		uiaClearPtr(out)
-		return uintptr(uiaENoInterface)
-	})
-	fakeDlgVtbl[fileDialogClose] = syscall.NewCallback(func(_, _ uintptr) uintptr {
-		return 0
-	})
-	fakeDlgObj := &fakeDlgVtbl[0]
-	defer runtime.KeepAlive(&fakeDlgVtbl)
-	p.dialog = comObject(uintptr(unsafe.Pointer(&fakeDlgObj)))
-	p.dialogOwner = child.hwnd
-	p.syncAccessibilityWindowStates()
-	var inter int32
-	if hr := rootBN.windowGetInteractionState(&inter); hr != 0 || inter != uiaWindowInteractionBlockedByModal {
-		t.Fatalf("ancestor interaction while child owns dialog = (%#x, %d), want (0, 3)", hr, inter)
+	fakeDlg := stage2B1FakeDialog()
+	if fakeDlg == 0 {
+		t.Fatal("failed to allocate fake dialog COM object")
 	}
-	p.axFlushPosted = false
-	p.flushAccessibility()
-	// Simulate child closing during nested modal loop (detaches parent link).
-	child.Close()
-	p.dialog = 0
-	p.dialogOwner = 0
-	p.syncAccessibilityWindowStates()
+	var inter int32
+	var sawEnter30076, sawExit30076 bool
+	stage2B1OnModalShow = func(owner uintptr) uint32 {
+		if owner != child.hwnd || p.dialog != fakeDlg || p.dialogOwner != child.hwnd {
+			t.Errorf("unexpected dialog state in Show: owner=%#x dialog=%#x dialogOwner=%#x", owner, p.dialog, p.dialogOwner)
+		}
+		if hr := rootBN.windowGetInteractionState(&inter); hr != 0 || inter != uiaWindowInteractionBlockedByModal {
+			t.Errorf("ancestor interaction inside Show = (%#x, %d), want (0, 3)", hr, inter)
+		}
+		b.Update()
+		for _, ev := range b.eventQueue {
+			if ev.kind == uiaEventProperty && ev.propID == uiaPropWindowInteractionState && ev.oldVal == uiaI4Prop(2) && ev.newVal == uiaI4Prop(3) {
+				sawEnter30076 = true
+			}
+		}
+		clear(b.eventQueue)
+		b.eventQueue = b.eventQueue[:0]
+		child.Close()
+		child.finishDestroy()
+		if child.parent != nil {
+			t.Errorf("expected child.parent == nil after Close()+finishDestroy()")
+		}
+		return hrCancelled
+	}
+	defer func() { stage2B1OnModalShow = nil }()
+	if _, _, err := p.showOwned(context.Background(), fakeDlg, child); err != nil {
+		t.Fatalf("showOwned failed: %v", err)
+	}
+	if !sawEnter30076 {
+		t.Fatal("missing WindowInteractionState 30076 (2->3) event during showOwned")
+	}
 	if hr := rootBN.windowGetInteractionState(&inter); hr != 0 || inter != uiaWindowInteractionReady {
-		t.Fatalf("ancestor interaction after dialog cleared = (%#x, %d), want (0, 2)", hr, inter)
+		t.Fatalf("ancestor interaction after showOwned return = (%#x, %d), want (0, 2)", hr, inter)
 	}
 	if !b.winState.dirty {
-		t.Fatal("expected winState.dirty after dialog cleared on ancestor")
+		t.Fatal("expected winState.dirty after showOwned cleared dialog")
 	}
-	p.axFlushPosted = false
-	p.flushAccessibility()
+	b.Update()
+	for _, ev := range b.eventQueue {
+		if ev.kind == uiaEventProperty && ev.propID == uiaPropWindowInteractionState && ev.oldVal == uiaI4Prop(3) && ev.newVal == uiaI4Prop(2) {
+			sawExit30076 = true
+		}
+	}
+	clear(b.eventQueue)
+	b.eventQueue = b.eventQueue[:0]
+	if !sawExit30076 {
+		t.Fatal("missing WindowInteractionState 30076 (3->2) event after showOwned return")
+	}
 
 	// SAFEARRAY(VT_UNKNOWN) empty short-circuit and element-2 failure/panic rollback.
 	emptySA, hr := uiaAllocNodeSimpleSafeArray(nil, uiaNodeAddRefBase)
@@ -994,6 +1205,129 @@ func TestWin32UIANativeStage2B1EdgesAndRegressions(t *testing.T) {
 	}
 	uiaNodeReleaseBase(rtBase)
 
+	stop()
+	uiaDrainPools(t)
+}
+
+func TestWin32UIANativeStage2B1WindowStateTransitionsAndClose(t *testing.T) {
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	prevListen := uiaClientsListening
+	uiaClientsListening = func() bool { return true }
+	t.Cleanup(func() { uiaClientsListening = prevListen })
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rec := &recorder{allowClose: false}
+	p, visWin, stop := newUIATestWindow(t, platform.WindowOptions{
+		Title: "Stage2B1 WindowState", Width: 480, Height: 360, Resizable: true,
+	}, rec)
+	installSkipDisconnectAllGuard(t, p)
+	defer stop()
+
+	// Make the window genuinely visible for SetMaximized / SetFullScreen / Minimize.
+	visWin.hidden = false
+	call(procShowWindow, visWin.hwnd, swShowNormal)
+	pumpWin32MessagesFor(40 * time.Millisecond)
+
+	visWin.SetAccessibility(&platform.AXNode{ID: "win", Role: "window", W: 480, H: 360, Checked: -1})
+	if err := triggerRealWMGetObject(visWin.hwnd); err != nil {
+		t.Fatalf("triggerRealWMGetObject: %v", err)
+	}
+	b := visWin.ax.adapter.(*uiaBridge)
+	rootBN := &uiaBridgeNode{bridge: b, rec: b.tree.root}
+
+	// P1-1: rapid Max -> Normal before runPosted coalesces to Normal without losing final intent.
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualMaximized); hr != 0 {
+		t.Fatalf("queued Max hr=%#x", hr)
+	}
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualNormal); hr != 0 {
+		t.Fatalf("queued Normal hr=%#x", hr)
+	}
+	if !b.winState.hasPendingVisual || b.winState.pendingVisual != uiaWindowVisualNormal {
+		t.Fatalf("pending visual mismatch: %+v", b.winState)
+	}
+	p.runPosted()
+	pumpWin32MessagesFor(30 * time.Millisecond)
+	if call(procIsZoomed, visWin.hwnd) != 0 || b.winState.hasPendingVisual {
+		t.Fatalf("coalesced Max->Normal left window zoomed=%v pending=%v", call(procIsZoomed, visWin.hwnd) != 0, b.winState.hasPendingVisual)
+	}
+
+	expect30075 := func(oldV, newV int32) {
+		t.Helper()
+		b.Update()
+		found := false
+		for _, ev := range b.eventQueue {
+			if ev.kind == uiaEventProperty && ev.propID == uiaPropWindowVisualState && ev.oldVal == uiaI4Prop(oldV) && ev.newVal == uiaI4Prop(newV) {
+				found = true
+			}
+		}
+		clear(b.eventQueue)
+		b.eventQueue = b.eventQueue[:0]
+		if !found {
+			t.Fatalf("missing WindowVisualState 30075 (%d->%d)", oldV, newV)
+		}
+	}
+
+	// P1-3: Normal -> Maximized -> Normal -> Minimized -> Maximized -> FullScreen -> Normal.
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualMaximized); hr != 0 {
+		t.Fatalf("Normal->Max hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "maximized", func() bool { return call(procIsZoomed, visWin.hwnd) != 0 })
+	expect30075(uiaWindowVisualNormal, uiaWindowVisualMaximized)
+
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualNormal); hr != 0 {
+		t.Fatalf("Max->Normal hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "restored normal", func() bool { return call(procIsZoomed, visWin.hwnd) == 0 && call(procIsIconic, visWin.hwnd) == 0 })
+	expect30075(uiaWindowVisualMaximized, uiaWindowVisualNormal)
+
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualMinimized); hr != 0 {
+		t.Fatalf("Normal->Min hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "minimized", func() bool { return call(procIsIconic, visWin.hwnd) != 0 })
+	expect30075(uiaWindowVisualNormal, uiaWindowVisualMinimized)
+
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualMaximized); hr != 0 {
+		t.Fatalf("Min->Max hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "min->max zoomed", func() bool { return call(procIsIconic, visWin.hwnd) == 0 && call(procIsZoomed, visWin.hwnd) != 0 })
+	expect30075(uiaWindowVisualMinimized, uiaWindowVisualMaximized)
+
+	visWin.SetFullScreen(true)
+	waitWin32Cond(t, "fullscreen", func() bool { return visWin.geomPhase.isFullScreen() })
+	// VisualState already maps FullScreen -> Maximized (1), so move out via Normal.
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualNormal); hr != 0 {
+		t.Fatalf("FullScreen->Normal hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "exit fullscreen to normal", func() bool {
+		return !visWin.geomPhase.isFullScreen() && call(procIsZoomed, visWin.hwnd) == 0 && call(procIsIconic, visWin.hwnd) == 0
+	})
+
+	// P1-2: Placeholder state must still honor queued windowSetVisualState (not drop silently).
+	b.state = uiaBridgePlaceholder
+	if hr := rootBN.windowSetVisualState(uiaWindowVisualMaximized); hr != 0 {
+		t.Fatalf("Placeholder SetVisualState(Max) hr=%#x", hr)
+	}
+	p.runPosted()
+	waitWin32Cond(t, "placeholder maximized", func() bool { return call(procIsZoomed, visWin.hwnd) != 0 })
+	b.state = uiaBridgeActive
+
+	// P1-3: windowClose posts real WM_CLOSE observable via CloseRequested.
+	if hr := rootBN.windowClose(); hr != 0 {
+		t.Fatalf("windowClose hr=%#x", hr)
+	}
+	waitWin32Cond(t, "CloseRequested from WM_CLOSE", func() bool { return rec.closeRequests == 1 })
+	rec.allowClose = true
+	visWin.Close()
+	p.flushPendingDestroys()
 	stop()
 	uiaDrainPools(t)
 }

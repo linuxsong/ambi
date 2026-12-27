@@ -865,6 +865,9 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	}
 	ctx.parentCtx.multiselectable = rec.pat.inMultiselectable
 	if ctx.hasContainer {
+		if rec.selContainer.canSelectMultiple {
+			ctx.parentCtx.multiselectable = true
+		}
 		ctx.selectedCount = len(rec.selContainer.selectedItems)
 	}
 	if w.ax.rootChanged {
@@ -1253,11 +1256,15 @@ func (n *uiaBridgeNode) selectionItemAddToSelection() uint32 {
 	}
 	var hasContainer bool
 	var selCount int
+	pat := rec.pat
 	if rec.selContainer != nil {
 		hasContainer = true
 		selCount = len(rec.selContainer.selectedItems)
+		if rec.selContainer.canSelectMultiple {
+			pat.inMultiselectable = true
+		}
 	}
-	_, noop, hr := uiaPlanAddToSelection(&rec.pat, rec.key.id, hasContainer, selCount)
+	_, noop, hr := uiaPlanAddToSelection(&pat, rec.key.id, hasContainer, selCount)
 	if hr != 0 || noop {
 		return hr
 	}
@@ -1566,7 +1573,7 @@ func (n *uiaBridgeNode) gridItemGetContainingGrid(out *uintptr) uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	if rec.gridItem == nil || rec.gridItem.table == nil || rec.gridItem.table.retired {
+	if rec.gridItem == nil || rec.gridItem.table == nil || rec.gridItem.table.retired || rec.gridItem.table.patternMask&(1<<uiaSlotGrid) == 0 {
 		return hrUIAElementNotAvailable
 	}
 	return n.returnFragment(rec.gridItem.table, uiaSlotSimple, out)
@@ -1631,16 +1638,27 @@ func (w *window) currentWindowUIAStates() (visual, interaction int32) {
 	return visual, interaction
 }
 
+func (b *uiaBridge) drainPendingWindowVisualState() {
+	target, ok := b.winState.takePendingVisual()
+	if !ok {
+		return
+	}
+	b.applyWindowVisualState(target)
+}
+
 func (b *uiaBridge) applyWindowVisualState(target int32) {
 	canRun := func() bool {
 		return b.w != nil && !b.w.closed && !b.w.hidden && !b.w.effectiveModalBlocked() &&
-			b.w.panel == nil && b.w.hwnd != 0 && b.state == uiaBridgeActive &&
+			b.w.panel == nil && b.w.hwnd != 0 && b.Publishes() &&
 			b.w.ax != nil && b.w.ax.adapter == b
 	}
 	if !canRun() {
 		return
 	}
 	w := b.w
+	if curVis, _ := w.currentWindowUIAStates(); curVis == target {
+		return
+	}
 	switch target {
 	case uiaWindowVisualMinimized:
 		w.Minimize()
@@ -1682,21 +1700,22 @@ func (n *uiaBridgeNode) windowSetVisualState(state int32) uint32 {
 		return uiaEInvalidOperation
 	}
 	curVis, _ := b.w.currentWindowUIAStates()
+	effectiveCur := b.winState.effectiveVisual(curVis)
 	noop, hr := uiaPlanWindowSetVisualState(
 		state,
 		b.w.panel != nil,
 		b.w.hidden,
 		b.w.effectiveModalBlocked(),
-		curVis,
+		effectiveCur,
 		b.w.canMaximize(),
 		b.w.style&wsMinimizeBox != 0,
 	)
 	if hr != 0 || noop {
 		return hr
 	}
-	b.w.p.Post(func() {
-		b.applyWindowVisualState(state)
-	})
+	if b.winState.queueVisual(state) {
+		b.w.p.Post(b.drainPendingWindowVisualState)
+	}
 	return 0
 }
 

@@ -1709,13 +1709,6 @@ func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promote
 		s.focusedActive = root.ActiveDescendantID
 	}
 	nextCtx := uiaNextCollectionContext(root, t.root, uiaCollectionContext{})
-	if nextCtx.tablePlan != nil && nextCtx.container == t.root {
-		t.root.table = &uiaTableState{
-			rowCount: clampUIACount(nextCtx.tablePlan.RowCount),
-			colCount: clampUIACount(nextCtx.tablePlan.ColumnCount),
-		}
-		t.root.canSelectMultiple = t.root.canSelectMultiple || nextCtx.tablePlan.DataListMultiselectable
-	}
 	s.visitChildren(root.Children, t.root, nextCtx, nextClip, nextDX, nextDY, 0)
 
 	retired = s.collectRetired()

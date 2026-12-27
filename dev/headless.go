@@ -123,7 +123,9 @@ func NewHeadless(root core.Element, opts ...HeadlessOption) *Headless {
 	var hc headlessConfig
 	hc.cfg.Root = root
 	applyOptions(&hc, opts)
-	return &Headless{handle: corebridge.NewHeadless(hc.cfg)}
+	h := &Headless{handle: corebridge.NewHeadless(hc.cfg)}
+	ensureSoftwareScreenshotFactory(corebridge.AppBridge(h.App()))
+	return h
 }
 
 // NewHeadlessApp creates a headless window attached to an existing *core.App
@@ -137,7 +139,9 @@ func NewHeadlessApp(app *core.App, opts ...HeadlessOption) *Headless {
 	var hc headlessConfig
 	hc.cfg.App = app
 	applyOptions(&hc, opts)
-	return &Headless{handle: corebridge.NewHeadless(hc.cfg)}
+	h := &Headless{handle: corebridge.NewHeadless(hc.cfg)}
+	ensureSoftwareScreenshotFactory(corebridge.AppBridge(h.App()))
+	return h
 }
 
 func (h *Headless) isNil() bool {

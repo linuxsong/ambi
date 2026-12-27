@@ -113,7 +113,6 @@ type observerTreeState struct {
 	dirty                 bool
 	ancScratch            []*RenderNode
 	visAncScratch         []*RenderNode
-	visVpScratch          []Rect
 	lastCommittedThemeVer uint64
 	lastCommittedDir      LayoutDirection
 	pendingVisRemoved     []visRemovalRecord
@@ -138,7 +137,6 @@ func (o *observerTreeState) reset() {
 	o.ancScratch = nil
 	clear(o.visAncScratch)
 	o.visAncScratch = nil
-	o.visVpScratch = nil
 	o.lastCommittedThemeVer = 0
 	o.lastCommittedDir = LayoutDirectionAutomatic
 	clear(o.pendingVisRemoved)
@@ -674,8 +672,7 @@ func evalNodeSizeObserver(n *RenderNode) (size Size, shouldEval bool) {
 }
 
 const (
-	obsAncStackCap        = 16
-	obsVpStackCap         = 8
+	obsAncStackCap         = 16
 	fullThresholdTolerance = 1e-6
 )
 
@@ -742,12 +739,38 @@ func expandRect64(r rect64, m EdgeMargins, closed bool) (rect64, bool) {
 	return out, true
 }
 
+func finalizeVisibilityIntersection(
+	elem64 rect64,
+	elemArea float64,
+	isSentinel bool,
+	hasStaticClip bool,
+	staticClip rect64,
+	eff rect64,
+	threshold float32,
+) VisibilityInfo {
+	cur := elem64
+	if hasStaticClip {
+		var ok bool
+		cur, ok = intersectRect64(cur, staticClip, isSentinel)
+		if !ok {
+			return VisibilityInfo{}
+		}
+	}
+	inter, ok := intersectRect64(cur, eff, isSentinel)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	if isSentinel {
+		return VisibilityInfo{Visible: true, Ratio: 1}
+	}
+	return finalizePositiveAreaVisibility(inter, elemArea, threshold)
+}
+
 func computeVisibilityRect(
 	elem Rect,
 	hasStaticClip bool,
 	staticClip Rect,
 	layerRootClip Rect,
-	scrollVps []Rect,
 	opts VisibilityOptions,
 ) VisibilityInfo {
 	if layerRootClip.Empty() {
@@ -769,61 +792,18 @@ func computeVisibilityRect(
 	if isSentinel && opts.Threshold != 0 {
 		return VisibilityInfo{}
 	}
-
-	cur := elem64
+	var sc64 rect64
 	if hasStaticClip {
-		sc64, scOK := toRect64(staticClip)
-		if !scOK {
-			return VisibilityInfo{}
-		}
-		cur, ok = intersectRect64(cur, sc64, isSentinel)
+		sc64, ok = toRect64(staticClip)
 		if !ok {
 			return VisibilityInfo{}
 		}
 	}
-
-	eff, ok := computeEffectiveViewport64(root64, scrollVps, opts.Margin, isSentinel)
+	eff, ok := expandRect64(root64, opts.Margin, isSentinel)
 	if !ok {
 		return VisibilityInfo{}
 	}
-
-	inter, ok := intersectRect64(cur, eff, isSentinel)
-	if !ok {
-		return VisibilityInfo{}
-	}
-	if isSentinel {
-		return VisibilityInfo{Visible: true, Ratio: 1}
-	}
-	return finalizePositiveAreaVisibility(inter, elemArea, opts.Threshold)
-}
-
-func computeEffectiveViewport64(root64 rect64, scrollVps []Rect, margin EdgeMargins, isSentinel bool) (rect64, bool) {
-	rawVp := root64
-	eff, ok := expandRect64(root64, margin, isSentinel)
-	if !ok {
-		return rect64{}, false
-	}
-	for _, vp := range scrollVps {
-		vp64, vpOK := toRect64(vp)
-		if !vpOK {
-			return rect64{}, false
-		}
-		// Intersect unexpanded scroll viewports first so outer Margin never
-		// resurrects an inner scroll container already clipped out by an outer one.
-		rawVp, ok = intersectRect64(rawVp, vp64, isSentinel)
-		if !ok {
-			return rect64{}, false
-		}
-		expVp, expOK := expandRect64(vp64, margin, isSentinel)
-		if !expOK {
-			return rect64{}, false
-		}
-		eff, ok = intersectRect64(eff, expVp, isSentinel)
-		if !ok {
-			return rect64{}, false
-		}
-	}
-	return eff, true
+	return finalizeVisibilityIntersection(elem64, elemArea, isSentinel, hasStaticClip, sc64, eff, opts.Threshold)
 }
 
 func finalizePositiveAreaVisibility(inter rect64, elemArea float64, threshold float32) VisibilityInfo {
@@ -899,53 +879,54 @@ func nodePaddingBoxInWindow(a *RenderNode, shift Point) Rect {
 	return shiftRect(paddingBoxRect(a.bounds, borderW), -shift.X, -shift.Y)
 }
 
-type visViewportBuf struct {
-	inline   [obsVpStackCap]Rect
-	n        int
-	overflow []Rect
-}
-
-func (b *visViewportBuf) push(vp Rect, scratch *[]Rect) {
-	if b.overflow != nil {
-		b.overflow = append(b.overflow, vp)
-		return
-	}
-	if b.n < len(b.inline) {
-		b.inline[b.n] = vp
-		b.n++
-		return
-	}
-	buf := (*scratch)[:0]
-	buf = append(buf, b.inline[:]...)
-	buf = append(buf, vp)
-	b.overflow = buf
-}
-
-func (b *visViewportBuf) slice() []Rect {
-	if b.overflow != nil {
-		return b.overflow
-	}
-	return b.inline[:b.n]
-}
-
-func (b *visViewportBuf) release(scratch *[]Rect) {
-	if b.overflow != nil {
-		*scratch = b.overflow[:0]
-		b.overflow = nil
-	}
-}
-
-func accumulateStaticClip(staticClip *Rect, hasStaticClip *bool, scRect Rect) bool {
-	if scRect.Empty() {
-		return false
-	}
+func accumulateStaticClip64(staticClip *rect64, hasStaticClip *bool, sc64 rect64) bool {
 	if !*hasStaticClip {
-		*staticClip = scRect
+		*staticClip = sc64
 		*hasStaticClip = true
 		return true
 	}
-	*staticClip = staticClip.Intersect(scRect)
-	return !staticClip.Empty()
+	next, ok := intersectRect64(*staticClip, sc64, false)
+	if !ok {
+		return false
+	}
+	*staticClip = next
+	return true
+}
+
+func advanceScrollViewport64(
+	rawVp *rect64,
+	eff *rect64,
+	vp64 rect64,
+	hasStaticClip bool,
+	staticClip rect64,
+	margin EdgeMargins,
+	isSentinel bool,
+) bool {
+	// Container physical survival is always strict positive area (closed=false),
+	// even for zero-area sentinels, preventing resurrection across tangent static clips.
+	nextRaw, ok := intersectRect64(*rawVp, vp64, false)
+	if !ok {
+		return false
+	}
+	if hasStaticClip {
+		nextRaw, ok = intersectRect64(nextRaw, staticClip, false)
+		if !ok {
+			return false
+		}
+	}
+	// Expand/contract Margin from the unexpanded surviving viewport nextRaw so
+	// negative Margin shrinks against the visible scroll opening without double-shrinking.
+	expVp, ok := expandRect64(nextRaw, margin, isSentinel)
+	if !ok {
+		return false
+	}
+	nextEff, ok := intersectRect64(*eff, expVp, isSentinel)
+	if !ok {
+		return false
+	}
+	*rawVp = nextRaw
+	*eff = nextEff
+	return true
 }
 
 func computeNodeVisibilityFromAncestors(
@@ -955,25 +936,52 @@ func computeNodeVisibilityFromAncestors(
 	layerRootClip Rect,
 	opts VisibilityOptions,
 ) VisibilityInfo {
-	// Step 3: walk outer-to-inner separating scroll viewports from static clips.
-	var shift Point
+	// O(1) pre-check on layerRootClip and target finite non-negative size (translation preserves width/height).
+	if layerRootClip.Empty() {
+		return VisibilityInfo{}
+	}
+	root64, ok := toRect64(layerRootClip)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	elemW := float64(n.bounds.Width)
+	elemH := float64(n.bounds.Height)
+	if !isFinite64(elemW) || !isFinite64(elemH) || elemW < 0 || elemH < 0 {
+		return VisibilityInfo{}
+	}
+	elemArea := elemW * elemH
+	if !isFinite64(elemArea) {
+		return VisibilityInfo{}
+	}
+	isSentinel := elemArea == 0
+	if isSentinel && opts.Threshold != 0 {
+		return VisibilityInfo{}
+	}
+
+	rawVp := root64
+	eff, ok := expandRect64(root64, opts.Margin, isSentinel)
+	if !ok {
+		return VisibilityInfo{}
+	}
 	hasStaticClip := false
-	var staticClip Rect
-	var vps visViewportBuf
+	var staticClip rect64
+	var shift Point
 	scale := normalizeScale(t.presentedScale)
 
+	// Single outer-to-inner streaming pass preserving exact nesting order of static clips and scroll viewports.
 	for _, a := range slices.Backward(anc) {
 		if a.flags&(flagDead|flagHidden) != 0 {
-			vps.release(&t.observers.visVpScratch)
 			return VisibilityInfo{}
 		}
 		if a.flags&flagScrollable != 0 {
 			vp := nodePaddingBoxInWindow(a, shift)
 			if vp.Empty() {
-				vps.release(&t.observers.visVpScratch)
 				return VisibilityInfo{}
 			}
-			vps.push(vp, &t.observers.visVpScratch)
+			vp64, vpOK := toRect64(vp)
+			if !vpOK || !advanceScrollViewport64(&rawVp, &eff, vp64, hasStaticClip, staticClip, opts.Margin, isSentinel) {
+				return VisibilityInfo{}
+			}
 			if sc := a.scrollCold(); sc != nil {
 				d := sc.presentedScrollShift(scale)
 				shift.X += d.X
@@ -983,25 +991,27 @@ func computeNodeVisibilityFromAncestors(
 		}
 		if a.flags&flagClips != 0 {
 			scRect := nodePaddingBoxInWindow(a, shift)
-			if !accumulateStaticClip(&staticClip, &hasStaticClip, scRect) {
-				vps.release(&t.observers.visVpScratch)
+			if scRect.Empty() {
+				return VisibilityInfo{}
+			}
+			sc64, scOK := toRect64(scRect)
+			if !scOK || !accumulateStaticClip64(&staticClip, &hasStaticClip, sc64) {
 				return VisibilityInfo{}
 			}
 		}
 	}
 
-	// Step 4: project target rect preserving zero-area sentinel coordinates.
-	elem := Rect{
+	// Project target rect preserving zero-area sentinel coordinates.
+	elem64, ok := toRect64(Rect{
 		X:      n.bounds.X - shift.X,
 		Y:      n.bounds.Y - shift.Y,
 		Width:  n.bounds.Width,
 		Height: n.bounds.Height,
+	})
+	if !ok {
+		return VisibilityInfo{}
 	}
-
-	// Step 5: compute float64 intersection against staticClip, rawVp, and expanded viewports.
-	res := computeVisibilityRect(elem, hasStaticClip, staticClip, layerRootClip, vps.slice(), opts)
-	vps.release(&t.observers.visVpScratch)
-	return res
+	return finalizeVisibilityIntersection(elem64, elemArea, isSentinel, hasStaticClip, staticClip, eff, opts.Threshold)
 }
 
 func (p *framePipeline) promotePendingVisRemovals() bool {

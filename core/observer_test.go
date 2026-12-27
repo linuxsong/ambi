@@ -149,6 +149,12 @@ func TestObserverPureThemeAndDirChangeRefreshesCommittedCxWithoutEval(t *testing
 		})
 
 		hc := newObserverTestWindow(t, root, 400, 300)
+		if len(sizeEvents) != 1 || sizeEvents[0] != (Size{Width: 100, Height: 50}) {
+			t.Fatalf("initial sizeEvents = %+v, want [{100 50}]", sizeEvents)
+		}
+		if len(visEvents) != 1 || !visEvents[0].Visible {
+			t.Fatalf("initial visEvents = %+v, want [Visible:true]", visEvents)
+		}
 		hc.Run(func(app any) {
 			app.(*App).SetLayoutDirection(LayoutDirectionRightToLeft)
 		})
@@ -744,7 +750,7 @@ func TestObserverOrphanPruneInvalidatesQueuedAndPersistedUnmountWakesAfterPanic(
 			for i := range count {
 				idx := i
 				rows[i] = Div().
-					Key(string(rune('A'+(i%26))) + "-" + string(rune('0'+(i/26)))).
+					Key(string(rune('A'+(i%26)))+"-"+string(rune('0'+(i/26)))).
 					Style(NewStyle().Width(10).Height(1).Build()).
 					OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
 						if info.Visible {
@@ -1186,7 +1192,7 @@ func TestObserverStaticClipSeparateFromMarginAndZeroAreaSentinelAndSlowPaths(t *
 			},
 		}
 		for _, tc := range cases {
-			got := computeVisibilityRect(tc.elem, tc.hasStaticClip, tc.staticClip, tc.rootClip, nil, tc.opts)
+			got := computeVisibilityRect(tc.elem, tc.hasStaticClip, tc.staticClip, tc.rootClip, tc.opts)
 			if got.Visible != tc.wantVis {
 				t.Errorf("%s: Visible = %v, want %v (got=%+v)", tc.name, got.Visible, tc.wantVis, got)
 			}
@@ -1860,4 +1866,295 @@ func TestObserverInPlacePaintFallbackReevaluatesAndReorders(t *testing.T) {
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after in-place paint fallback failed: %v", err)
 	}
+}
+
+func TestObserverStreamingStaticClipAndScrollNestingSemantics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("outerStaticClipKillsOffscreenInnerScrollViewPositiveAndSentinelAndTangent", func(t *testing.T) {
+		t.Parallel()
+
+		// Outer OverflowHidden [0,0,200,200] clips inner horizontal ScrollView placed at
+		// X=200 (exact tangent edge) and X=250 (strictly offscreen), scrolled right with
+		// positive Margin{Left: 200}. Neither positive-area nor 0-area sentinel targets
+		// may resurrect through the clipped-out inner scroll viewport.
+		for _, innerX := range []float32{200, 250} {
+			ctrl := NewScrollController()
+			var posVis []VisibilityInfo
+			var sentinelVis []VisibilityInfo
+
+			root := Div(
+				Row(
+					Div().Style(NewStyle().Width(innerX).Height(200).Shrink(0).Build()),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: ctrl,
+						Child: Row(
+							Div().Style(NewStyle().Width(100).Height(200).Shrink(0).Build()),
+							Div().
+								Style(NewStyle().Width(40).Height(40).Shrink(0).Build()).
+								OnVisibilityChange(VisibilityOptions{
+									Threshold: 0,
+									Margin:    EdgeMargins{Left: 200},
+								}, func(_ *Cx, info VisibilityInfo) {
+									posVis = append(posVis, info)
+								}),
+							Div().
+								Style(NewStyle().Width(0).Height(40).Shrink(0).Build()).
+								OnVisibilityChange(VisibilityOptions{
+									Threshold: 0,
+									Margin:    EdgeMargins{Left: 200},
+								}, func(_ *Cx, info VisibilityInfo) {
+									sentinelVis = append(sentinelVis, info)
+								}),
+							Div().Style(NewStyle().Width(400).Height(200).Shrink(0).Build()),
+						),
+					}).Style(NewStyle().Width(200).Height(200).Shrink(0).Build()),
+				),
+			).Style(NewStyle().Width(200).Height(200).OverflowHidden().Build())
+
+			hc := newObserverTestWindow(t, root, 500, 300)
+			// Scroll inner ScrollView so target shifts leftward toward X=200 / X=180 in window coords.
+			hc.Run(func(any) {
+				ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 140, ScrollOptions{})
+			})
+			hc.Settle()
+
+			for i, info := range posVis {
+				if info.Visible || info.Ratio != 0 {
+					t.Fatalf("innerX=%v positive target resurrected at [%d]: %+v", innerX, i, info)
+				}
+			}
+			for i, info := range sentinelVis {
+				if info.Visible || info.Ratio != 0 {
+					t.Fatalf("innerX=%v zero-area sentinel resurrected at [%d]: %+v", innerX, i, info)
+				}
+			}
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("innerX=%v VerifyIncremental failed: %v", innerX, err)
+			}
+		}
+	})
+
+	t.Run("outerStaticClipPartiallyClipsInnerScrollViewPositiveAndNegativeMargin", func(t *testing.T) {
+		t.Parallel()
+
+		// Outer OverflowHidden [0,0,200,200] partially clips inner horizontal ScrollView [150,0,250,200],
+		// leaving physical visible scroll opening [150,200] (width 50).
+		// 1) Positive Margin{Left: 30} preloads target shifted to X=130..145 (inside outer clip [0,200],
+		//    left of visible opening [150,200] by 5px).
+		// 2) Negative Margin{Right: -30} shrinks visible opening [150,200] to [150,170]:
+		//    target at X=175..195 must be false, while target at X=155..165 must be true.
+		ctrl := NewScrollController()
+		var preloadVis []VisibilityInfo
+		var shrinkOutVis []VisibilityInfo
+		var shrinkInVis []VisibilityInfo
+
+		root := Div(
+			Row(
+				Div().Style(NewStyle().Width(150).Height(200).Shrink(0).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: ctrl,
+					Child: Row(
+						// Initially at local X=0..15 (window X=150..165); after ScrollToX(20) shifts to X=130..145.
+						Div().
+							Style(NewStyle().Width(15).Height(40).Shrink(0).Build()).
+							OnVisibilityChange(VisibilityOptions{
+								Threshold: 0,
+								Margin:    EdgeMargins{Left: 30},
+							}, func(_ *Cx, info VisibilityInfo) {
+								preloadVis = append(preloadVis, info)
+							}),
+						// Initially at local X=15..25 (window X=165..175); after ScrollToX(10) shifts to X=155..165 (inside [150,170]).
+						Div().
+							Style(NewStyle().Width(10).Height(40).Shrink(0).Build()).
+							OnVisibilityChange(VisibilityOptions{
+								Threshold: 0,
+								Margin:    EdgeMargins{Right: -30},
+							}, func(_ *Cx, info VisibilityInfo) {
+								shrinkInVis = append(shrinkInVis, info)
+							}),
+						// Initially at local X=25..45 (window X=175..195): outside [150,170] even though inside [150,200]!
+						Div().
+							Style(NewStyle().Width(20).Height(40).Shrink(0).Build()).
+							OnVisibilityChange(VisibilityOptions{
+								Threshold: 0,
+								Margin:    EdgeMargins{Right: -30},
+							}, func(_ *Cx, info VisibilityInfo) {
+								shrinkOutVis = append(shrinkOutVis, info)
+							}),
+						Div().Style(NewStyle().Width(400).Height(200).Shrink(0).Build()),
+					),
+				}).Style(NewStyle().Width(250).Height(200).Shrink(0).Build()),
+			),
+		).Style(NewStyle().Width(200).Height(200).OverflowHidden().Build())
+
+		hc := newObserverTestWindow(t, root, 500, 300)
+		if len(preloadVis) != 1 || !preloadVis[0].Visible {
+			t.Fatalf("initial preloadVis = %+v, want [true]", preloadVis)
+		}
+		if len(shrinkInVis) != 1 || !shrinkInVis[0].Visible {
+			t.Fatalf("initial shrinkInVis (X=165..175 intersects [150,170]) = %+v, want [true]", shrinkInVis)
+		}
+		if len(shrinkOutVis) != 1 || shrinkOutVis[0].Visible {
+			t.Fatalf("shrinkOutVis at X=175..195 must be false under visible opening [150,200] shrunk Right:-30 to [150,170], got %+v", shrinkOutVis)
+		}
+
+		// Scroll right by 20px: preload target shifts to X=130..145 (left of [150,200], still within Margin{Left:30} & outer clip [0,200]).
+		// Meanwhile shrinkOut target shifts to X=155..175 -> enters [150,170] and flips true!
+		hc.Run(func(any) {
+			ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 20, ScrollOptions{})
+		})
+		hc.Settle()
+		if len(preloadVis) != 1 || !preloadVis[0].Visible {
+			t.Fatalf("preload target at X=130..145 must stay Visible: true under Margin{Left:30}, got %+v", preloadVis)
+		}
+		if len(shrinkOutVis) != 2 || !shrinkOutVis[1].Visible {
+			t.Fatalf("shrinkOut target shifted to X=155..175 must flip Visible: true, got %+v", shrinkOutVis)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("staticClipCardInsideScrollViewKeepsPositiveMarginPreload", func(t *testing.T) {
+		t.Parallel()
+
+		// ScrollView [0,0,200,100] contains an OverflowHidden card at Y=140..190 (below viewport,
+		// within Margin{Bottom: 80} preload range [0,180]). Inner staticClip must NOT truncate rawVp.
+		var cardChildVis []VisibilityInfo
+		root := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisVertical,
+			Child: Column(
+				Div().Style(NewStyle().Width(180).Height(140).Shrink(0).Build()),
+				Div(
+					Div().
+						Style(NewStyle().Width(100).Height(30).Shrink(0).Build()).
+						OnVisibilityChange(VisibilityOptions{
+							Threshold: 0,
+							Margin:    EdgeMargins{Bottom: 80},
+						}, func(_ *Cx, info VisibilityInfo) {
+							cardChildVis = append(cardChildVis, info)
+						}),
+				).Style(NewStyle().Width(120).Height(50).OverflowHidden().Shrink(0).Build()),
+				Div().Style(NewStyle().Width(180).Height(200).Shrink(0).Build()),
+			),
+		}).Style(NewStyle().Width(200).Height(100).Build())
+
+		hc := newObserverTestWindow(t, root, 200, 100)
+		if len(cardChildVis) != 1 || !cardChildVis[0].Visible {
+			t.Fatalf("OverflowHidden card inside ScrollView must keep Margin{Bottom:80} preload, got %+v", cardChildVis)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("nestedScrollViewsNegativeMarginDoesNotDoubleShrink", func(t *testing.T) {
+		t.Parallel()
+
+		// Two nested ScrollViews both at [0,0,200,200] with negative Margin Left:-20, Right:-20.
+		// Effective visible X band must be [20, 180], NOT double-shrunk to [40, 160].
+		var inside25Vis []VisibilityInfo
+		var outside5Vis []VisibilityInfo
+		opts := VisibilityOptions{
+			Threshold: 0,
+			Margin:    EdgeMargins{Left: -20, Right: -20},
+		}
+		root := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisBoth,
+			Child: ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisBoth,
+				Child: Row(
+					Div().Style(NewStyle().Width(5).Height(40).Shrink(0).Build()),
+					// X=[5, 15]: outside [20, 180] -> false.
+					Div().
+						Style(NewStyle().Width(10).Height(40).Shrink(0).Build()).
+						OnVisibilityChange(opts, func(_ *Cx, info VisibilityInfo) {
+							outside5Vis = append(outside5Vis, info)
+						}),
+					Div().Style(NewStyle().Width(10).Height(40).Shrink(0).Build()),
+					// X=[25, 35]: inside [20, 180] (would be false if double-shrunk to [40, 160]!).
+					Div().
+						Style(NewStyle().Width(10).Height(40).Shrink(0).Build()).
+						OnVisibilityChange(opts, func(_ *Cx, info VisibilityInfo) {
+							inside25Vis = append(inside25Vis, info)
+						}),
+					Div().Style(NewStyle().Width(300).Height(300).Shrink(0).Build()),
+				),
+			}).Style(NewStyle().Width(200).Height(200).Shrink(0).Build()),
+		}).Style(NewStyle().Width(200).Height(200).Build())
+
+		hc := newObserverTestWindow(t, root, 200, 200)
+		if len(outside5Vis) != 1 || outside5Vis[0].Visible {
+			t.Fatalf("X=[5,15] must be invisible under Left:-20, got %+v", outside5Vis)
+		}
+		if len(inside25Vis) != 1 || !inside25Vis[0].Visible {
+			t.Fatalf("X=[25,35] must stay visible (no double-shrink to [40,160]), got %+v", inside25Vis)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("zeroWidthScrollAndZeroWidthStaticClipAndEmptyViewportDefensiveBranches", func(t *testing.T) {
+		t.Parallel()
+
+		tree := newTreeStore(NewApp())
+		viewport := Rect{Width: 200, Height: 200}
+
+		// 1) Empty layerRootClip pre-check.
+		leaf := &RenderNode{id: 1, kind: kindDiv, bounds: Rect{Width: 20, Height: 20}}
+		if got := computeNodeVisibility(tree, leaf, Rect{}, VisibilityOptions{}); got != (VisibilityInfo{}) {
+			t.Fatalf("empty viewport must return empty VisibilityInfo, got %+v", got)
+		}
+
+		// 2) Sentinel with Threshold > 0 pre-check in streaming path.
+		sentinel := &RenderNode{id: 2, kind: kindDiv, bounds: Rect{X: 10, Y: 10, Width: 0, Height: 20}}
+		if got := computeNodeVisibility(tree, sentinel, viewport, VisibilityOptions{Threshold: 0.25}); got != (VisibilityInfo{}) {
+			t.Fatalf("sentinel with Threshold>0 must return empty, got %+v", got)
+		}
+
+		// 3) Negative Margin collapsing root viewport in streaming path.
+		if got := computeNodeVisibility(tree, leaf, viewport, VisibilityOptions{Margin: UniformMargins(-150)}); got != (VisibilityInfo{}) {
+			t.Fatalf("collapsed root viewport must return empty, got %+v", got)
+		}
+
+		// 4) Zero-width ScrollView ancestor (vp.Empty()).
+		zeroScroll := &RenderNode{id: 3, kind: kindScrollView, flags: flagScrollable | flagClips, bounds: Rect{Width: 0, Height: 100}}
+		leafInZeroScroll := &RenderNode{id: 4, kind: kindDiv, parentPtr: zeroScroll, bounds: Rect{Width: 20, Height: 20}}
+		if got := computeNodeVisibility(tree, leafInZeroScroll, viewport, VisibilityOptions{Margin: UniformMargins(50)}); got != (VisibilityInfo{}) {
+			t.Fatalf("zero-width scroll viewport must return empty, got %+v", got)
+		}
+
+		// 5) Zero-width static clip ancestor (scRect.Empty()).
+		zeroClip := &RenderNode{id: 5, kind: kindDiv, flags: flagClips, bounds: Rect{Width: 0, Height: 100}}
+		leafInZeroClip := &RenderNode{id: 6, kind: kindDiv, parentPtr: zeroClip, bounds: Rect{Width: 20, Height: 20}}
+		if got := computeNodeVisibility(tree, leafInZeroClip, viewport, VisibilityOptions{Margin: UniformMargins(50)}); got != (VisibilityInfo{}) {
+			t.Fatalf("zero-width static clip must return empty, got %+v", got)
+		}
+
+		// 6) Disjoint nested static clips (accumulateStaticClip64 returns false).
+		outerClip := &RenderNode{id: 7, kind: kindDiv, flags: flagClips, bounds: Rect{X: 0, Y: 0, Width: 50, Height: 50}}
+		innerClip := &RenderNode{id: 8, kind: kindDiv, parentPtr: outerClip, flags: flagClips, bounds: Rect{X: 100, Y: 0, Width: 50, Height: 50}}
+		leafInDisjointClips := &RenderNode{id: 9, kind: kindDiv, parentPtr: innerClip, bounds: Rect{X: 110, Y: 10, Width: 10, Height: 10}}
+		if got := computeNodeVisibility(tree, leafInDisjointClips, viewport, VisibilityOptions{Margin: UniformMargins(100)}); got != (VisibilityInfo{}) {
+			t.Fatalf("disjoint static clips must return empty, got %+v", got)
+		}
+
+		// 7) Hidden ancestor inside streaming loop.
+		hiddenAnc := &RenderNode{id: 10, kind: kindDiv, flags: flagHidden | flagStyleHidden, bounds: Rect{Width: 100, Height: 100}}
+		leafInHidden := &RenderNode{id: 11, kind: kindDiv, parentPtr: hiddenAnc, bounds: Rect{Width: 20, Height: 20}}
+		if got := computeNodeVisibility(tree, leafInHidden, viewport, VisibilityOptions{}); got != (VisibilityInfo{}) {
+			t.Fatalf("hidden ancestor must return empty, got %+v", got)
+		}
+
+		// 8) Negative Margin collapsing inner scroll viewport in advanceScrollViewport64.
+		smallScroll := &RenderNode{id: 12, kind: kindScrollView, flags: flagScrollable | flagClips, bounds: Rect{X: 10, Y: 10, Width: 30, Height: 30}}
+		leafInSmallScroll := &RenderNode{id: 13, kind: kindDiv, parentPtr: smallScroll, bounds: Rect{X: 15, Y: 15, Width: 10, Height: 10}}
+		if got := computeNodeVisibility(tree, leafInSmallScroll, viewport, VisibilityOptions{Margin: UniformMargins(-20)}); got != (VisibilityInfo{}) {
+			t.Fatalf("collapsed inner scroll viewport must return empty, got %+v", got)
+		}
+	})
 }

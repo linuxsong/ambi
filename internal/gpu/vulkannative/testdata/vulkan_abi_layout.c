@@ -1,6 +1,26 @@
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__has_include) && __has_include(<X11/Xlib.h>)
+#include <X11/Xlib.h>
+#define VK_USE_PLATFORM_XLIB_KHR
+#endif
 #include <vulkan/vulkan.h>
+
+#ifndef VK_USE_PLATFORM_XLIB_KHR
+typedef struct _AbiXDisplay AbiXDisplay;
+typedef unsigned long AbiXWindow;
+typedef VkFlags VkXlibSurfaceCreateFlagsKHR;
+typedef struct VkXlibSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void *pNext;
+    VkXlibSurfaceCreateFlagsKHR flags;
+    AbiXDisplay *dpy;
+    AbiXWindow window;
+} VkXlibSurfaceCreateInfoKHR;
+#ifndef VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR
+#define VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR 1000004000
+#endif
+#endif
 
 typedef struct {
     const char *name;
@@ -97,6 +117,11 @@ static const AbiStructLayout kLayouts[] = {
     LAYOUT(VkBufferImageCopy),
     LAYOUT(VkImageCopy),
     LAYOUT(VkViewport),
+    LAYOUT(VkXlibSurfaceCreateInfoKHR),
+    LAYOUT(VkSurfaceCapabilitiesKHR),
+    LAYOUT(VkSurfaceFormatKHR),
+    LAYOUT(VkSwapchainCreateInfoKHR),
+    LAYOUT(VkPresentInfoKHR),
 };
 
 static const AbiFieldOffset kOffsets[] = {
@@ -634,6 +659,54 @@ static const AbiFieldOffset kOffsets[] = {
     FIELD(VkViewport, height),
     FIELD(VkViewport, minDepth),
     FIELD(VkViewport, maxDepth),
+
+    FIELD(VkXlibSurfaceCreateInfoKHR, sType),
+    FIELD(VkXlibSurfaceCreateInfoKHR, pNext),
+    FIELD(VkXlibSurfaceCreateInfoKHR, flags),
+    FIELD(VkXlibSurfaceCreateInfoKHR, dpy),
+    FIELD(VkXlibSurfaceCreateInfoKHR, window),
+
+    FIELD(VkSurfaceCapabilitiesKHR, minImageCount),
+    FIELD(VkSurfaceCapabilitiesKHR, maxImageCount),
+    FIELD(VkSurfaceCapabilitiesKHR, currentExtent),
+    FIELD(VkSurfaceCapabilitiesKHR, minImageExtent),
+    FIELD(VkSurfaceCapabilitiesKHR, maxImageExtent),
+    FIELD(VkSurfaceCapabilitiesKHR, maxImageArrayLayers),
+    FIELD(VkSurfaceCapabilitiesKHR, supportedTransforms),
+    FIELD(VkSurfaceCapabilitiesKHR, currentTransform),
+    FIELD(VkSurfaceCapabilitiesKHR, supportedCompositeAlpha),
+    FIELD(VkSurfaceCapabilitiesKHR, supportedUsageFlags),
+
+    FIELD(VkSurfaceFormatKHR, format),
+    FIELD(VkSurfaceFormatKHR, colorSpace),
+
+    FIELD(VkSwapchainCreateInfoKHR, sType),
+    FIELD(VkSwapchainCreateInfoKHR, pNext),
+    FIELD(VkSwapchainCreateInfoKHR, flags),
+    FIELD(VkSwapchainCreateInfoKHR, surface),
+    FIELD(VkSwapchainCreateInfoKHR, minImageCount),
+    FIELD(VkSwapchainCreateInfoKHR, imageFormat),
+    FIELD(VkSwapchainCreateInfoKHR, imageColorSpace),
+    FIELD(VkSwapchainCreateInfoKHR, imageExtent),
+    FIELD(VkSwapchainCreateInfoKHR, imageArrayLayers),
+    FIELD(VkSwapchainCreateInfoKHR, imageUsage),
+    FIELD(VkSwapchainCreateInfoKHR, imageSharingMode),
+    FIELD(VkSwapchainCreateInfoKHR, queueFamilyIndexCount),
+    FIELD(VkSwapchainCreateInfoKHR, pQueueFamilyIndices),
+    FIELD(VkSwapchainCreateInfoKHR, preTransform),
+    FIELD(VkSwapchainCreateInfoKHR, compositeAlpha),
+    FIELD(VkSwapchainCreateInfoKHR, presentMode),
+    FIELD(VkSwapchainCreateInfoKHR, clipped),
+    FIELD(VkSwapchainCreateInfoKHR, oldSwapchain),
+
+    FIELD(VkPresentInfoKHR, sType),
+    FIELD(VkPresentInfoKHR, pNext),
+    FIELD(VkPresentInfoKHR, waitSemaphoreCount),
+    FIELD(VkPresentInfoKHR, pWaitSemaphores),
+    FIELD(VkPresentInfoKHR, swapchainCount),
+    FIELD(VkPresentInfoKHR, pSwapchains),
+    FIELD(VkPresentInfoKHR, pImageIndices),
+    FIELD(VkPresentInfoKHR, pResults),
 };
 
 typedef struct {
@@ -778,6 +851,21 @@ static const AbiConstant kConstants[] = {
     { "VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT },
     { "VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT },
     { "VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT },
+    { "VK_SUBOPTIMAL_KHR", VK_SUBOPTIMAL_KHR },
+    { "VK_ERROR_SURFACE_LOST_KHR", VK_ERROR_SURFACE_LOST_KHR },
+    { "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR", VK_ERROR_NATIVE_WINDOW_IN_USE_KHR },
+    { "VK_ERROR_OUT_OF_DATE_KHR", VK_ERROR_OUT_OF_DATE_KHR },
+    { "VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR", VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR },
+    { "VK_STRUCTURE_TYPE_PRESENT_INFO_KHR", VK_STRUCTURE_TYPE_PRESENT_INFO_KHR },
+    { "VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR", VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR },
+    { "VK_IMAGE_LAYOUT_PRESENT_SRC_KHR", VK_IMAGE_LAYOUT_PRESENT_SRC_KHR },
+    { "VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT },
+    { "VK_COLOR_SPACE_SRGB_NONLINEAR_KHR", VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    { "VK_PRESENT_MODE_FIFO_KHR", VK_PRESENT_MODE_FIFO_KHR },
+    { "VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR", VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR },
+    { "VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR", VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR },
+    { "VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR", VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR },
+    { "VK_FORMAT_UNDEFINED", VK_FORMAT_UNDEFINED },
 };
 
 size_t abi_layout_count(void) { return sizeof(kLayouts) / sizeof(kLayouts[0]); }

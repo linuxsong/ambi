@@ -147,3 +147,52 @@ int32_t abi_test_get_semaphore_counter_value(
 uint32_t abi_test_sem_probe_mask(void) {
     return last_sem_probe_mask;
 }
+
+static uint32_t last_wsi_probe_mask = 0;
+
+int32_t abi_test_create_xlib_surface_khr(
+    void *inst,
+    const void *create_info,
+    const void *alloc,
+    uint64_t *out_surface) {
+    if (inst != abi_marker_dev || create_info != abi_marker_mem || alloc != NULL || out_surface == NULL) {
+        return -1;
+    }
+    *out_surface = UINT64_C(0x2233445566778899);
+    last_wsi_probe_mask |= (1u << 0);
+    return 0;
+}
+
+int32_t abi_test_acquire_next_image_khr(
+    void *dev,
+    uint64_t swapchain,
+    uint64_t timeout,
+    uint64_t sem,
+    uint64_t fence,
+    uint32_t *out_image_index) {
+    if (dev != abi_marker_dev ||
+        swapchain != UINT64_C(0x0123456789abcdef) ||
+        timeout != UINT64_C(0xfedcba9876543210) ||
+        sem != UINT64_C(0x1111222233334444) ||
+        fence != UINT64_C(0x5555666677778888) ||
+        out_image_index == NULL) {
+        return -1;
+    }
+    *out_image_index = 2u;
+    last_wsi_probe_mask |= (1u << 1);
+    return 1000001003; // VK_SUBOPTIMAL_KHR sentinel
+}
+
+int32_t abi_test_queue_present_khr(
+    void *queue,
+    const void *present_info) {
+    if (queue != abi_marker_cmd || present_info != abi_marker_buf) {
+        return -1;
+    }
+    last_wsi_probe_mask |= (1u << 2);
+    return -1000001004; // VK_ERROR_OUT_OF_DATE_KHR sentinel
+}
+
+uint32_t abi_test_wsi_probe_mask(void) {
+    return last_wsi_probe_mask;
+}

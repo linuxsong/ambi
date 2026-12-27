@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const (
@@ -39,6 +40,7 @@ type OpenOptions struct {
 	AdapterOverride         string
 	MaxInFlight             int
 	SuppressDiagnosticPrint bool
+	CompatibleSurface       *platform.SurfaceTarget
 }
 
 // CandidateDiagnostic describes one enumerated Vulkan device and its selection outcome.
@@ -85,6 +87,8 @@ type OpenReport struct {
 	NonCoherentAtomSize      uint64
 	MaxMemoryAllocationSize  uint64
 	ChannelBFeatures         *ChannelBFeatures
+	XlibWSIEnabled           bool
+	SwapchainEnabled         bool
 	Candidates               []CandidateDiagnostic
 	ErrorStage               webgpu.Stage
 	Error                    string
@@ -163,6 +167,9 @@ func writeReportBody(b *strings.Builder, r *OpenReport) {
 		fmt.Fprintf(b, "  channel_b_features: ycbcr=%v ext_mem_fd=%v dmabuf=%v drm_modifier=%v ext_sem_fd=%v foreign_queue=%v formats=%d\n",
 			cb.SamplerYCbCrConversion, cb.HasExternalMemoryFD, cb.HasExternalMemoryDMABuf,
 			cb.HasDRMFormatModifier, cb.HasExternalSemaphoreFD, cb.HasQueueFamilyForeign, len(cb.Formats))
+	}
+	if r.XlibWSIEnabled || r.SwapchainEnabled {
+		fmt.Fprintf(b, "  wsi: xlib=%v swapchain=%v\n", r.XlibWSIEnabled, r.SwapchainEnabled)
 	}
 	if r.Error != "" {
 		fmt.Fprintf(b, "  error: stage=%s %s\n", r.ErrorStage, r.Error)

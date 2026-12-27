@@ -71,6 +71,11 @@ func openWithOptionsWith(
 		return nil, rep, tagged
 	}
 
+	if opts.CompatibleSurface != nil {
+		if err := validateXlibTarget(*opts.CompatibleSurface); err != nil {
+			return finishErr(webgpu.StageSurface, err)
+		}
+	}
 	if webgpu.ConsumeFault(webgpu.FaultInstance) {
 		return finishErr(webgpu.StageLibrary, errors.New("gpu: Vulkan instance init failed (injected fault)"))
 	}
@@ -88,12 +93,32 @@ func openWithOptionsWith(
 		return finishErr(webgpu.StageLibrary, err)
 	}
 
+	if enableValidation {
+		if err := ensureValidationLayer(api, probeScratch); err != nil {
+			return finishErr(webgpu.StageLibrary, err)
+		}
+	}
+	instExts, extErr := queryInstanceExtensions(api, probeScratch, enableValidation)
+	if extErr != nil && opts.CompatibleSurface != nil {
+		return finishErr(webgpu.StageSurface, extErr)
+	}
+	if extErr != nil && enableValidation {
+		return finishErr(webgpu.StageLibrary, extErr)
+	}
+	enableXlibWSI := extErr == nil && instExts.hasKHRSurface && instExts.hasKHRXlibSurface
+	if opts.CompatibleSurface != nil && !enableXlibWSI {
+		return finishErr(webgpu.StageSurface, errors.New("vulkannative: VK_KHR_surface or VK_KHR_xlib_surface is unavailable"))
+	}
+
 	var collector *debugCollector
 	var collectorToken uintptr
 	keepInstance := false
 	if enableValidation {
-		if err := ensureValidationSupport(api, probeScratch); err != nil {
-			return finishErr(webgpu.StageLibrary, err)
+		if !instExts.hasDebugUtils {
+			return finishErr(webgpu.StageLibrary, fmt.Errorf("%w: %s", errDebugUtilsExtUnavailable, vkExtDebugUtilsName))
+		}
+		if !instExts.hasValFeatures {
+			return finishErr(webgpu.StageLibrary, fmt.Errorf("%w: %s", errValidationFeaturesUnavailable, vkExtValidationFeaturesName))
 		}
 		collector = &debugCollector{}
 		collectorToken = registerDebugCollector(collector)
@@ -104,7 +129,7 @@ func openWithOptionsWith(
 		}()
 	}
 
-	instance, instAPI, messenger, err := createVulkanInstance(api, probeScratch, "ambi", enableValidation, collectorToken)
+	instance, instAPI, messenger, err := createVulkanInstance(api, probeScratch, "ambi", enableValidation, enableXlibWSI, collectorToken)
 	defer func() {
 		if keepInstance {
 			return
@@ -127,10 +152,24 @@ func openWithOptionsWith(
 		collector.setSyncValEnabled(true)
 	}
 
+	var probeSurface uint64
+	if opts.CompatibleSurface != nil {
+		probeSurface, err = createXlibSurfaceWithScratch(instAPI, instance, *opts.CompatibleSurface, probeScratch)
+		if err != nil {
+			return finishErr(webgpu.StageSurface, err)
+		}
+		// Registered after destroyInstance defer so LIFO teardown destroys probeSurface first (VUID-00629).
+		defer func() {
+			if probeSurface != 0 {
+				instAPI.destroySurfaceKHR(instance, probeSurface)
+			}
+		}()
+	}
+
 	if webgpu.ConsumeFault(webgpu.FaultAdapter) {
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: Vulkan adapter enumeration failed (injected fault)", webgpu.ErrNoAdapter))
 	}
-	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, probeScratch)
+	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, probeSurface, probeScratch)
 	if err != nil {
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: %w", webgpu.ErrNoAdapter, err))
 	}
@@ -144,7 +183,7 @@ func openWithOptionsWith(
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: %s", webgpu.ErrNoAdapter, FormatCandidateSummary(diags)))
 	}
 
-	dev, selectedIdx, openErr := openFirstPlannedDevice(instAPI, devices, planned, diags, probeScratch, newScratch, maxInFlight)
+	dev, selectedIdx, openErr := openFirstPlannedDevice(instAPI, devices, planned, diags, probeScratch, newScratch, enableXlibWSI, maxInFlight)
 	if openErr != nil {
 		return finishErr(webgpu.StageDevice, openErr)
 	}
@@ -157,6 +196,8 @@ func openWithOptionsWith(
 	rep.NonCoherentAtomSize = sel.snap.nonCoherentAtomSize
 	rep.MaxMemoryAllocationSize = sel.snap.maxMemoryAllocationSize
 	rep.ChannelBFeatures = sel.snap.channelBFeatures()
+	rep.XlibWSIEnabled = dev.wsiCaps.hasXlibWSI
+	rep.SwapchainEnabled = dev.wsiCaps.hasSwapchain
 
 	dev.instance = instance
 	dev.instFn = instAPI
@@ -177,6 +218,7 @@ func openFirstPlannedDevice(
 	diags []CandidateDiagnostic,
 	probeScratch *vkABIScratch,
 	newScratch func() (*vkABIScratch, error),
+	enableXlibWSI bool,
 	maxInFlight int,
 ) (*Device, int, error) {
 	var deepestErr error
@@ -190,7 +232,8 @@ func openFirstPlannedDevice(
 			continue
 		}
 		sel := devices[idx]
-		vkDev, devAPI, err := createVulkanDevice(instAPI, sel.phys, sel.snap.graphicsQueueFamily, probeScratch)
+		enableSwapchain := enableXlibWSI && sel.snap.hasSwapchain
+		vkDev, devAPI, err := createVulkanDevice(instAPI, sel.phys, sel.snap.graphicsQueueFamily, enableSwapchain, probeScratch)
 		if err != nil {
 			diags[idx].Status = "failed"
 			diags[idx].Reason = err.Error()
@@ -208,7 +251,11 @@ func openFirstPlannedDevice(
 			deepestErr = scratchErr
 			continue
 		}
-		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil, maxInFlight)
+		wsiCaps := deviceWSICaps{
+			hasXlibWSI:   enableXlibWSI,
+			hasSwapchain: enableSwapchain,
+		}
+		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil, maxInFlight, wsiCaps)
 		if devErr != nil {
 			devScratch.free()
 			devAPI.destroyDevice(vkDev)

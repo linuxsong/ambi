@@ -744,20 +744,13 @@ func renderGoFile(wgslSHA256, jsSHA256 string) ([]byte, error) {
 
 package browser
 
-import _ "embed"
-
-// WebGL2ShadersJS holds the generated ES module containing GLSL ES 3.00 shaders,
-// pipeline reflection metadata, and a pure-JS FIPS 180-4 SHA-256 helper.
-//
-//go:embed js/webgl2_shaders_gen.mjs
-var WebGL2ShadersJS string
-
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
-	// shaderSource used to generate WebGL2ShadersJS.
+	// shaderSource used to generate js/webgl2_shaders_gen.mjs.
 	ExpectedWGSLSHA256 = %q
 
-	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of WebGL2ShadersJS.
+	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of
+	// js/webgl2_shaders_gen.mjs.
 	ExpectedWebGL2ShadersJSSHA256 = %q
 )
 `, wgslSHA256, jsSHA256)

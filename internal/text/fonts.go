@@ -1,7 +1,6 @@
 package text
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"math"
@@ -13,6 +12,7 @@ import (
 	ot "github.com/go-text/typesetting/font/opentype"
 	"github.com/go-text/typesetting/font/opentype/tables"
 	"github.com/go-text/typesetting/harfbuzz"
+	"github.com/linuxsong/ambi/internal/sha256"
 )
 
 var (

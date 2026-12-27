@@ -1,4 +1,4 @@
-//go:build js
+//go:build js && !ambi_web_no_gofont
 
 package text
 

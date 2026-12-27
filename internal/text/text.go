@@ -35,8 +35,9 @@ import (
 // Options configures a FontSystem.
 type Options struct {
 	// System discovers platform fonts (latin UI font, CJK, symbols). When
-	// false only the bundled Go fonts are used, which keeps measurements
-	// identical on every machine (decision D008).
+	// false only the bundled Go fonts are used (omitted on js/wasm when built
+	// with -tags ambi_web_no_gofont), which keeps measurements identical on
+	// every machine (decision D008).
 	System bool
 	// Languages are the preferred languages, most preferred first, as BCP
 	// 47 tags. Text without a language (Style.Lang "") uses them to pick
@@ -383,17 +384,11 @@ const (
 	// Hard limits of the caches when they grow to hold the text of recent
 	// frames (see lru), and how many frames count as recent. Several
 	// windows each advance the frame, so keep spans a few of them.
-	layoutCacheHard      = 1 << 16
-	shapeCacheHard       = 1 << 15
-	layoutCacheBytes     = 32 << 20 // 32 MiB resident budget for layouts
-	layoutCacheBytesHard = 64 << 20 // 64 MiB frame hard ceiling
-	layoutCacheMaxEntry  = 32 << 20 // skip global cache for giant paragraphs
-	shapeCacheBytes      = 32 << 20 // 32 MiB resident budget for shapes
-	shapeCacheBytesHard  = 64 << 20 // 64 MiB frame hard ceiling
-	shapeCacheMaxEntry   = 32 << 20 // skip global cache for giant inputs
-	cacheKeepFrames      = 4
-	maxFontSize          = 4096 // px; larger sizes are clamped
-	textEngineEnv        = "AMBI_TEXT_ENGINE"
+	layoutCacheHard = 1 << 16
+	shapeCacheHard  = 1 << 15
+	cacheKeepFrames = 4
+	maxFontSize     = 4096 // px; larger sizes are clamped
+	textEngineEnv   = "AMBI_TEXT_ENGINE"
 )
 
 // textEngineDisabledByEnv reports whether AMBI_TEXT_ENGINE forces the pure-Go
@@ -419,7 +414,7 @@ type FontSystem struct {
 	cmaps map[fontKey]*cmapEntry
 
 	sans, serif, mono, korean, emoji, symbols family // discovered system families
-	goSans, goMono                            family // bundled Go fonts, always present
+	goSans, goMono                            family // bundled Go fonts (omitted under js/wasm && ambi_web_no_gofont)
 	scripts                                   []family
 	// cjk holds the CJK family of each Han convention (index cjkLocale;
 	// cjkNone is unused). Locales without a family of their own use
@@ -477,9 +472,10 @@ type FontSystem struct {
 	runBuf  []byte                   // reused run-key scratch buffer (under mu)
 }
 
-// NewFontSystem creates a font system. The Go fonts are always available as
-// the last fallback; with opts.System, platform fonts found on disk are
-// placed before them. Missing system fonts only shorten the fallback chain.
+// NewFontSystem creates a font system. The Go fonts are bundled as the last
+// fallback unless built for js/wasm with -tags ambi_web_no_gofont; with
+// opts.System, platform fonts found on disk are placed before them. Missing
+// system fonts only shorten the fallback chain.
 func NewFontSystem(opts Options) (*FontSystem, error) {
 	fs := &FontSystem{
 		recs:            map[recKey]*faceRec{},

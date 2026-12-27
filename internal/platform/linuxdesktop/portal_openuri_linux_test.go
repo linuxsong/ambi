@@ -474,27 +474,48 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 			t.Fatalf("result overwritten after irreversible point: got %v, want nil", launchErr)
 		}
 
-		// Portal session failure with ctx canceled returns (true, ErrCanceled) instead of falling back to xdg-open.
+		// Portal session failure with ctx canceled returns ErrCanceled without falling back to xdg-open.
 		_ = os.Remove(logFile)
 		if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\necho \"$1\" >> "+logFile+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		sampleFile := filepath.Join(dir, "sample.txt")
+		if err := os.WriteFile(sampleFile, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var runSvc Services
 		for _, tc := range []struct {
 			name string
-			fn   func(context.Context) (bool, error)
+			fn   func(context.Context) error
 		}{
-			{"OpenURL session cancel", func(ctx context.Context) (bool, error) { return portalOpenURL(ctx, "https://example.com/s", "", "") }},
-			{"OpenFile session cancel", func(ctx context.Context) (bool, error) { return portalOpenFile(ctx, "/tmp/x", "", "") }},
+			{"RunExternalURL session cancel", func(ctx context.Context) error { return runSvc.RunExternalURL(ctx, "https://example.com/s", "", "") }},
+			{"RunExternalFile session cancel", func(ctx context.Context) error { return runSvc.RunExternalFile(ctx, sampleFile, "", "") }},
 		} {
-			base, cancel := context.WithCancel(context.Background())
-			fc := &flipCancelCtx{Context: base, flipAt: 2, cancel: cancel}
-			if handled, err := tc.fn(fc); !handled || !errors.Is(err, platform.ErrCanceled) {
-				t.Fatalf("%s = (%v, %v), want (true, ErrCanceled)", tc.name, handled, err)
+			hit := false
+			for flipAt := int32(3); flipAt <= 6; flipAt++ {
+				base, cancel := context.WithCancel(context.Background())
+				fc := &flipCancelCtx{Context: base, flipAt: flipAt, cancel: cancel}
+				err := tc.fn(fc)
+				cancel()
+				if errors.Is(err, platform.ErrCanceled) {
+					hit = true
+				}
 			}
-			cancel()
+			if !hit {
+				t.Fatalf("%s never mapped cancellation to ErrCanceled", tc.name)
+			}
+		}
+
+		// Canceling during lookPath right before cmd.Start() aborts launchXDGOpen without starting xdg-open.
+		cancelBeforeStartCtx, cancelBeforeStart := context.WithCancel(context.Background())
+		if err := launchXDGOpen(cancelBeforeStartCtx, "https://example.com/before-start", "", func(string) (string, error) {
+			cancelBeforeStart()
+			return xdgOpen, nil
+		}); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("launchXDGOpen canceled before cmd.Start() = %v, want ErrCanceled", err)
 		}
 		if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
-			t.Fatalf("canceled portal request fell back to xdg-open: %q", raw)
+			t.Fatalf("canceled portal/launchXDGOpen request invoked xdg-open: %q", raw)
 		}
 	})
 
@@ -507,32 +528,48 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 	if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\necho \"$1\" >> "+logFile+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	sampleFile := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(sampleFile, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
+	var runSvc Services
 	for _, tc := range []struct {
 		name string
-		fn   func(context.Context) (bool, error)
+		fn   func(context.Context) error
 	}{
-		{"OpenURL version cancel", func(ctx context.Context) (bool, error) { return portalOpenURL(ctx, "https://example.com/v", "", "") }},
-		{"OpenFile version cancel", func(ctx context.Context) (bool, error) { return portalOpenFile(ctx, "/tmp/x", "", "") }},
+		{"RunExternalURL version cancel", func(ctx context.Context) error { return runSvc.RunExternalURL(ctx, "https://example.com/v", "", "") }},
+		{"RunExternalFile version cancel", func(ctx context.Context) error { return runSvc.RunExternalFile(ctx, sampleFile, "", "") }},
 	} {
-		// Start at flipAt=3 (after openPortalSession's initial Err check) and run
-		// across the portalInterfaceVersion window without stopping at session cancel.
+		// Sweep across openPortalSession and portalInterfaceVersion (flipAt=4..14).
+		// Stop once flipAt exceeds the number of Err() polls so uncanceled runs are
+		// not conflated with canceled fallback violations.
 		hit := false
-		for flipAt := int32(3); flipAt <= 12; flipAt++ {
+		for flipAt := int32(4); flipAt <= 14; flipAt++ {
+			_ = os.Remove(logFile)
 			base, cancel := context.WithCancel(context.Background())
 			fc := &flipCancelCtx{Context: base, flipAt: flipAt, cancel: cancel}
-			handled, err := tc.fn(fc)
+			err := tc.fn(fc)
+			canceled := base.Err() != nil
 			cancel()
-			if handled && errors.Is(err, platform.ErrCanceled) {
-				hit = true
+			if !canceled {
+				break
 			}
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("%s flipAt=%d canceled but returned %v, want ErrCanceled", tc.name, flipAt, err)
+			}
+			if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
+				t.Fatalf("%s flipAt=%d fell back to xdg-open after cancel: %q", tc.name, flipAt, raw)
+			}
+			hit = true
 		}
 		if !hit {
-			t.Fatalf("%s never mapped cancellation to (true, ErrCanceled)", tc.name)
+			t.Fatalf("%s never mapped cancellation to ErrCanceled", tc.name)
 		}
 	}
 
 	// portal_linux.go AddMatchSignalContext failure with ctx canceled returns ErrCanceled.
+	_ = os.Remove(logFile)
 	conn := testBusConn(t)
 	_ = conn.Close()
 	base, cancel := context.WithCancel(context.Background())

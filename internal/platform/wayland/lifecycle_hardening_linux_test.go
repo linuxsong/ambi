@@ -269,7 +269,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		return p
 	}
 
-	t.Run("quit-keeps-async-delivery-and-shutdown-flushes-pendingOutbound", func(t *testing.T) {
+	t.Run("quit-keeps-async-delivery-and-shutdown-flushes-outbound-barrier", func(t *testing.T) {
 		p := newTestPlat()
 		var urlErr, afterURLErr, afterFileErr, shareErr error
 		var urlCalls, afterURLCalls, afterFileCalls, shareCalls int
@@ -355,7 +355,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 				t.Errorf("request removed from pendingExternal before onDone finished: len=%d", len(p.pendingExternal))
 			}
 			// Reentrant finish and cancelPendingExternalActivations must not block (no sync.Once deadlock),
-			// and shuttingDown rejects new pendingOutbound registrations instead of looping.
+			// and shuttingDown rejects new outbound barrier registrations instead of looping.
 			req.finish("nested", false)
 			p.cancelPendingExternalActivations()
 			p.Share(context.Background(), nil, platform.ShareData{Clipboard: platform.ClipboardData{Text: "nested"}}, platform.Rect{}, func(err error) {
@@ -383,7 +383,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			if !errors.Is(err, platform.ErrCanceled) {
 				t.Errorf("shutdown err = %v, want ErrCanceled", err)
 			}
-			// Callback retrying OpenURL/Share during shutdown must not re-enter pendingOutbound or loop.
+			// Callback retrying OpenURL/Share during shutdown must not re-enter the outbound barrier or loop.
 			p.OpenURL(context.Background(), "https://example.com/retry", nil, retryFn)
 			p.Share(context.Background(), nil, platform.ShareData{Clipboard: platform.ClipboardData{Text: "retry"}}, platform.Rect{}, retryFn)
 		}
@@ -446,7 +446,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			t.Fatalf("pending outbound len=%d, want 2", p.outbound.PendingCount())
 		}
 
-		// Wait specifically for Services.TrashExternalFile (ignoring 150ms activation timers).
+		// Wait specifically for TrashFile settlement (ignoring 150ms activation timers).
 		posted := waitServicesPosted(p, servicesPosted)
 
 		p.Quit()

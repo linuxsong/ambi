@@ -228,6 +228,9 @@ func launchXDGOpen(ctx context.Context, target, activationToken string, lookPath
 	if activationToken != "" {
 		cmd.Env = append(os.Environ(), "XDG_ACTIVATION_TOKEN="+activationToken)
 	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("linuxdesktop: xdg-open: %w", err)
 	}

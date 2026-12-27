@@ -1540,11 +1540,23 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 					a.dead.Load(), a.outbound.IsShuttingDown(), a.outbound.PendingCount())
 			}
 
+			// Quit while dead is an atomic no-op (no queue insertion, no phase regression).
+			a.Quit()
+			if len(a.queue) != 0 {
+				t.Errorf("Quit while dead enqueued %d callback(s)", len(a.queue))
+			}
+
 			// Second Run sees wasDead == true and resets outbound to Open.
 			a.shuttingDown = false
 			a.prepareOutboundForRun()
 			if a.outbound.IsQuitting() || a.outbound.IsShuttingDown() {
 				t.Error("second prepareOutboundForRun did not reset outbound barrier")
+			}
+			// Stale Run-1 completion arriving after Reset must neither re-invoke Run-1 nor pollute Run-2.
+			reports[1](nil)
+			if calls2 != 1 || !errors.Is(got2, platform.ErrCanceled) || a.outbound.PendingCount() != 0 {
+				t.Errorf("stale Run-1 completion leaked into Run-2: calls2=%d err2=%v pending=%d",
+					calls2, got2, a.outbound.PendingCount())
 			}
 			var run2Err error
 			var run2Calls int

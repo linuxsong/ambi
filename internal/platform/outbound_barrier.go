@@ -27,6 +27,10 @@ const (
 
 // OutboundBarrier coordinates outbound shell/launcher operations across
 // platform quit and shutdown transitions. Its zero value is ready in Open phase.
+// While the platform is live, ctx cancellation follows ADR-083 (preserve the real
+// host outcome past the irreversible point); during platform exit,
+// DrainOnShutdown force-drains undelivered handles without blocking on remote
+// host calls, preserving settled outcomes and canceling still-pending ones.
 type OutboundBarrier struct {
 	mu         sync.Mutex
 	phase      atomic.Uint32 // mirrors locked phase for lock-free reads
@@ -34,7 +38,12 @@ type OutboundBarrier struct {
 	nextSeq    uint64        // monotonic FIFO order for deterministic DrainOnShutdown
 	quitCtx    context.Context
 	quitCancel context.CancelFunc
+	cancels    map[*cancelEntry]struct{}
 	pending    map[*OutboundHandle]struct{}
+}
+
+type cancelEntry struct {
+	cancel context.CancelFunc
 }
 
 // OutboundHandle represents one tracked outbound operation admitted by an
@@ -56,23 +65,44 @@ type drainedOutbound struct {
 
 func noopStop() {}
 
+func isPlainRootContext(ctx context.Context) bool {
+	return ctx == nil || ctx == context.Background() || ctx == context.TODO()
+}
+
 func (b *OutboundBarrier) ensureQuitCtxLocked() context.Context {
 	if b.quitCtx == nil {
-		b.quitCtx, b.quitCancel = context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(context.Background())
 		if outboundPhase(b.phase.Load()) >= outboundQuitting {
-			b.quitCancel()
+			cancel()
+			b.quitCtx = ctx
+			return ctx
 		}
+		b.quitCtx = ctx
+		b.quitCancel = cancel
 	}
 	return b.quitCtx
+}
+
+// cancelAllLocked synchronously cancels the epoch quit context and every
+// derived operation context while holding b.mu. stdlib context.WithCancel's
+// cancel func only touches its internal leaf lock and runs AfterFunc listeners
+// on new goroutines, so it never re-enters barrier or platform locks.
+func (b *OutboundBarrier) cancelAllLocked() {
+	if b.quitCancel != nil {
+		b.quitCancel()
+		b.quitCancel = nil
+	}
+	for e := range b.cancels {
+		e.cancel()
+	}
+	b.cancels = nil
 }
 
 func (b *OutboundBarrier) advanceLocked(target outboundPhase) {
 	if outboundPhase(b.phase.Load()) < target {
 		b.phase.Store(uint32(target))
 	}
-	if b.quitCancel != nil {
-		b.quitCancel()
-	}
+	b.cancelAllLocked()
 }
 
 func (b *OutboundBarrier) enqueueLocked(done func(error), state outboundHandleState, err error) *OutboundHandle {
@@ -124,13 +154,21 @@ func (b *OutboundBarrier) BeginShutdown() {
 
 // DrainOnShutdown advances to at least ShuttingDown, atomically claims all
 // undelivered handles in FIFO sequence order, and invokes callbacks outside
-// the lock. Settled handles preserve their real error; pending handles settle
-// with ErrCanceled. Iteration stops before the next callback when stop returns true.
+// the lock. Unlike live ctx cancellation, it does not wait for unanswered
+// remote host calls: settled handles preserve their real error, pending handles
+// settle with ErrCanceled, and late settlements are discarded. Iteration stops
+// before the next callback when stop returns true.
 func (b *OutboundBarrier) DrainOnShutdown(stop func() bool) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
+	if outboundPhase(b.phase.Load()) == outboundDead {
+		b.cancelAllLocked()
+		b.clearPendingLocked()
+		b.mu.Unlock()
+		return
+	}
 	b.advanceLocked(outboundShuttingDown)
 	var items []drainedOutbound
 	if len(b.pending) > 0 {
@@ -163,20 +201,21 @@ func (b *OutboundBarrier) DrainOnShutdown(stop func() bool) {
 	}
 }
 
-// MarkDead advances the barrier to Dead and cancels the current epoch quit
-// context without invoking user callbacks.
+// MarkDead advances the barrier to Dead, cancels every derived context, and
+// discards any remaining pending handles without invoking user callbacks.
 func (b *OutboundBarrier) MarkDead() {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	b.advanceLocked(outboundDead)
+	b.clearPendingLocked()
 	b.mu.Unlock()
 }
 
-// Abort immediately transitions to Dead, cancels the quit context, and discards
-// all pending handles without invoking user callbacks. Intended for FFI fatal
-// abort and minimal teardown paths.
+// Abort immediately transitions to Dead, cancels every derived context, and
+// discards all pending handles without invoking user callbacks. Intended for
+// FFI fatal abort and minimal teardown paths.
 func (b *OutboundBarrier) Abort() {
 	if b == nil {
 		return
@@ -194,11 +233,8 @@ func (b *OutboundBarrier) Reset() {
 		return
 	}
 	b.mu.Lock()
-	if b.quitCancel != nil {
-		b.quitCancel()
-	}
+	b.cancelAllLocked()
 	b.quitCtx = nil
-	b.quitCancel = nil
 	b.clearPendingLocked()
 	b.gen++
 	b.phase.Store(uint32(outboundOpen))
@@ -266,34 +302,31 @@ func (b *OutboundBarrier) SettleImmediate(ctx context.Context, post func(func())
 	}
 }
 
-func deriveOperationContext(userCtx, quitCtx context.Context, quitting bool) (context.Context, func()) {
-	if userCtx == nil || userCtx == context.Background() || userCtx == context.TODO() {
-		return quitCtx, noopStop
-	}
-	if userCtx.Err() != nil {
-		return userCtx, noopStop
-	}
-	if quitting {
-		opCtx, cancel := context.WithCancel(userCtx)
-		cancel()
-		return opCtx, noopStop
+// deriveOpenOperationContextLocked must be called with b.mu held while in
+// outboundOpen, and after the caller has checked that any non-root userCtx has
+// Err() == nil.
+func (b *OutboundBarrier) deriveOpenOperationContextLocked(userCtx context.Context) (context.Context, func()) {
+	if isPlainRootContext(userCtx) {
+		return b.ensureQuitCtxLocked(), noopStop
 	}
 	opCtx, cancel := context.WithCancel(userCtx)
-	stopAfter := context.AfterFunc(quitCtx, cancel)
-	if quitCtx.Err() != nil {
-		stopAfter()
-		cancel()
-		return opCtx, noopStop
+	entry := &cancelEntry{cancel: cancel}
+	if b.cancels == nil {
+		b.cancels = make(map[*cancelEntry]struct{})
 	}
-	return opCtx, func() {
-		stopAfter()
+	b.cancels[entry] = struct{}{}
+	stop := func() {
+		b.mu.Lock()
+		delete(b.cancels, entry)
+		b.mu.Unlock()
 		cancel()
 	}
+	return opCtx, stop
 }
 
-// OperationContext derives a context canceled by either userCtx or the current
-// epoch quit context while preserving userCtx values and deadlines.
-// Call stop when the operation finishes to avoid retaining AfterFunc links.
+// OperationContext derives a context canceled synchronously by BeginQuit,
+// BeginShutdown, Abort, MarkDead, Reset, or userCtx while preserving userCtx
+// values and deadlines. Call stop when the operation finishes to release entry.
 func (b *OutboundBarrier) OperationContext(userCtx context.Context) (opCtx context.Context, stop func()) {
 	if b == nil {
 		if userCtx == nil {
@@ -301,15 +334,29 @@ func (b *OutboundBarrier) OperationContext(userCtx context.Context) (opCtx conte
 		}
 		return userCtx, noopStop
 	}
+	if !isPlainRootContext(userCtx) && userCtx.Err() != nil {
+		return userCtx, noopStop
+	}
 	b.mu.Lock()
-	quitCtx := b.ensureQuitCtxLocked()
-	quitting := outboundPhase(b.phase.Load()) >= outboundQuitting
+	if outboundPhase(b.phase.Load()) >= outboundQuitting {
+		if isPlainRootContext(userCtx) {
+			ctx := b.ensureQuitCtxLocked()
+			b.mu.Unlock()
+			return ctx, noopStop
+		}
+		b.mu.Unlock()
+		opCtx, cancel := context.WithCancel(userCtx)
+		cancel()
+		return opCtx, noopStop
+	}
+	opCtx, stop = b.deriveOpenOperationContextLocked(userCtx)
 	b.mu.Unlock()
-	return deriveOperationContext(userCtx, quitCtx, quitting)
+	return opCtx, stop
 }
 
-// RunOperation atomically admits ctx, captures the current epoch quit context
-// before launching the worker goroutine, and settles the real result of op.
+// RunOperation atomically admits ctx, derives the same-epoch operation context,
+// and registers the handle under one lock acquisition before launching the
+// worker goroutine.
 func (b *OutboundBarrier) RunOperation(ctx context.Context, post func(func()), done func(error), op func(opCtx context.Context) error) {
 	if b == nil || op == nil {
 		return
@@ -332,14 +379,13 @@ func (b *OutboundBarrier) RunOperation(ctx context.Context, post func(func()), d
 		}
 		return
 	}
-	quitCtx := b.ensureQuitCtxLocked()
+	opCtx, stop := b.deriveOpenOperationContextLocked(ctx)
 	var h *OutboundHandle
 	if done != nil {
 		h = b.enqueueLocked(done, handlePending, nil)
 	}
 	b.mu.Unlock()
 
-	opCtx, stop := deriveOperationContext(ctx, quitCtx, false)
 	go func() {
 		defer stop()
 		h.Settle(op(opCtx), post)
@@ -374,12 +420,12 @@ func (h *OutboundHandle) deliver() {
 	}
 	b := h.barrier
 	b.mu.Lock()
-	if h.state == handleDelivered {
+	if h.gen != b.gen || h.state == handleDelivered || outboundPhase(b.phase.Load()) == outboundDead || h.done == nil {
 		b.mu.Unlock()
 		return
 	}
 	h.state = handleDelivered
-	if h.gen == b.gen && b.pending != nil {
+	if b.pending != nil {
 		delete(b.pending, h)
 	}
 	done, err := h.done, h.err

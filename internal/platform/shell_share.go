@@ -40,7 +40,9 @@ const (
 // RunShellOperation; macOS calls NSWorkspace on the main thread and checks ctx
 // in the same run-loop turn, which gives the same contract. TrashFile never
 // falls back to permanent deletion and leaves the source intact whenever it
-// fails.
+// fails. During platform shutdown, OutboundBarrier.DrainOnShutdown may settle
+// still-pending operations with ErrCanceled without blocking on unanswered host
+// calls while preserving outcomes that have already settled.
 type ShellFiles interface {
 	RevealFile(ctx context.Context, path string, from Window, done func(error))
 	TrashFile(ctx context.Context, path string, from Window, done func(error))
@@ -61,7 +63,9 @@ func ShellCanceled(ctx context.Context) error {
 // availability probes first, calls ShellCanceled right before the irreversible
 // host call, and then returns the real outcome; a later cancellation never
 // replaces that outcome. A ctx that has already ended reports ErrCanceled
-// without running op.
+// without running op. This describes live ctx cancellation; platform exit
+// uses OutboundBarrier.DrainOnShutdown to settle unanswered handles without
+// blocking shutdown while preserving already-settled outcomes.
 func RunShellOperation(ctx context.Context, post func(func()), done func(error), op func() error) {
 	report := func(err error) {
 		if done != nil {

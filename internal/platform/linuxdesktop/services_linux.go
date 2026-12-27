@@ -160,6 +160,9 @@ func (p *Services) RunRevealExternalFile(ctx context.Context, path, parentWindow
 	if path == "" || strings.ContainsRune(path, '\x00') {
 		return errors.New("linuxdesktop: empty or invalid path")
 	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
 	return revealFile(ctx, path, parentWindow, activationToken, exec.LookPath)
 }
 
@@ -169,6 +172,9 @@ func (p *Services) RunRevealExternalFile(ctx context.Context, path, parentWindow
 func (p *Services) RunTrashExternalFile(ctx context.Context, path string) error {
 	if path == "" || strings.ContainsRune(path, '\x00') {
 		return errors.New("linuxdesktop: empty or invalid path")
+	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
 	}
 	return trashFile(ctx, path, trashEnv{})
 }

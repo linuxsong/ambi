@@ -453,13 +453,13 @@ func (a *app) FlushPendingDestroys() {
 	a.reclaimPendingDestroys()
 }
 
+// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
 func (a *app) prepareOutboundForRun() {
 	a.mu.Lock()
-	wasDead := a.dead.Swap(false)
-	a.mu.Unlock()
-	if wasDead {
+	if a.dead.Swap(false) {
 		a.outbound.Reset()
 	}
+	a.mu.Unlock()
 }
 
 func (a *app) drainOutboundOnShutdown() {
@@ -536,13 +536,14 @@ func (a *app) shutdown() {
 		a.minimalTeardownOnFatal()
 		return
 	}
+	// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
 	a.mu.Lock()
 	a.dead.Store(true)
 	q := a.queue
 	a.queue = nil
+	a.outbound.MarkDead()
 	a.mu.Unlock()
 	clear(q)
-	a.outbound.MarkDead()
 	a.share.completionsPosted = false
 	a.drainShareCompletions()
 	if len(a.pendingReleases) > 0 {
@@ -582,13 +583,29 @@ func (a *app) cancelPointerStreams() {
 }
 
 // Quit stops the event loop; Run returns afterwards. Safe from any goroutine.
+// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
 func (a *app) Quit() {
+	a.mu.Lock()
+	if a.dead.Load() {
+		a.mu.Unlock()
+		return
+	}
 	a.outbound.BeginQuit()
-	a.Post(func() {
+	wasEmpty := a.postLocked(func() {
 		send(a.nsApp, "stop:", objc.ID(0))
 		// -stop: is only noticed after the next event is dispatched.
 		send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
 	})
+	a.mu.Unlock()
+	if wasEmpty {
+		a.wake()
+	}
+}
+
+func (a *app) postLocked(fn func()) bool {
+	wasEmpty := len(a.queue) == 0
+	a.queue = append(a.queue, fn)
+	return wasEmpty
 }
 
 // Post appends fn to the queue and wakes the main run loop through a
@@ -602,8 +619,7 @@ func (a *app) Post(fn func()) {
 		a.mu.Unlock()
 		return
 	}
-	wasEmpty := len(a.queue) == 0
-	a.queue = append(a.queue, fn)
+	wasEmpty := a.postLocked(fn)
 	a.mu.Unlock()
 	if wasEmpty {
 		a.wake()

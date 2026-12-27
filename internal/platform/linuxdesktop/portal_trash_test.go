@@ -720,4 +720,13 @@ func TestRunTrashAndRevealValidationAndCancelNoFallback(t *testing.T) {
 	if log, _ := os.ReadFile(xdgLog); len(log) != 0 {
 		t.Fatalf("canceled revealFile invoked xdg-open: %q", log)
 	}
+
+	// Canceled ctx with a missing path returns ErrCanceled rather than ENOENT.
+	missing := filepath.Join(dir, "does-not-exist")
+	if err := svc.RunRevealExternalFile(canceled, missing, "", ""); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("canceled RunRevealExternalFile(missing) = %v, want ErrCanceled", err)
+	}
+	if err := svc.RunTrashExternalFile(canceled, missing); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("canceled RunTrashExternalFile(missing) = %v, want ErrCanceled", err)
+	}
 }

@@ -198,31 +198,39 @@ func TestOutboundBarrierOperationContextAllPaths(t *testing.T) {
 	}
 	stopDead()
 
-	// 4. Synchronous race double-check path inside deriveOperationContext.
-	preQuit, cancelPreQuit := context.WithCancel(context.Background())
-	cancelPreQuit()
+	// 4. Normal path cancels synchronously when BeginQuit runs (no polling), and
+	// stop removes the entry from b.cancels cleanly.
 	dl := time.Now().Add(time.Minute)
 	userWithDL, cancelDL := context.WithDeadline(context.WithValue(context.Background(), key{}, "race"), dl)
 	defer cancelDL()
-	opRace, stopRace := deriveOperationContext(userWithDL, preQuit, false)
-	if opRace.Err() == nil || opRace.Value(key{}) != "race" {
-		t.Fatalf("double-check race path failed: err=%v val=%v", opRace.Err(), opRace.Value(key{}))
+	opDL, stopDL := b.OperationContext(userWithDL)
+	if opDL.Err() != nil || opDL.Value(key{}) != "race" {
+		t.Fatalf("open deadline opCtx = (err=%v val=%v)", opDL.Err(), opDL.Value(key{}))
 	}
-	if gotDL, ok := opRace.Deadline(); !ok || !gotDL.Equal(dl) {
-		t.Fatalf("double-check deadline = (%v, %v), want %v", gotDL, ok, dl)
+	if gotDL, ok := opDL.Deadline(); !ok || !gotDL.Equal(dl) {
+		t.Fatalf("open deadline = (%v, %v), want %v", gotDL, ok, dl)
 	}
-	stopRace()
-
-	// 5. Normal path cancels synchronously when BeginQuit runs, and stop unregisters cleanly.
 	b.BeginQuit()
-	deadline := time.Now().Add(2 * time.Second)
-	for opVal.Err() == nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if opVal.Err() == nil {
-		t.Fatal("opVal was not canceled by BeginQuit")
+	if opVal.Err() == nil || opDL.Err() == nil {
+		t.Fatalf("BeginQuit did not synchronously cancel derived contexts: val=%v dl=%v", opVal.Err(), opDL.Err())
 	}
 	stopVal()
+	stopDL()
+
+	// 5. BeginShutdown, Abort, and Reset also cancel synchronously.
+	for name, trigger := range map[string]func(*OutboundBarrier){
+		"BeginShutdown": func(ob *OutboundBarrier) { ob.BeginShutdown() },
+		"Abort":         func(ob *OutboundBarrier) { ob.Abort() },
+		"Reset":         func(ob *OutboundBarrier) { ob.Reset() },
+	} {
+		var ob OutboundBarrier
+		ctx, stop := ob.OperationContext(context.WithValue(context.Background(), key{}, name))
+		trigger(&ob)
+		if ctx.Err() == nil {
+			t.Fatalf("%s did not synchronously cancel derived context", name)
+		}
+		stop()
+	}
 
 	// 6. Calling OperationContext after BeginQuit returns synchronously canceled ctx preserving Value + Deadline.
 	opAfter, stopAfter := b.OperationContext(userWithDL)
@@ -243,7 +251,7 @@ func TestOutboundBarrierOperationContextAllPaths(t *testing.T) {
 	}
 	stopLate()
 
-	// 8. Normal stop path before BeginQuit must keep quitCtx unaffected.
+	// 8. Normal stop path before BeginQuit removes the entry and leaves quitCtx unaffected.
 	var live OutboundBarrier
 	opLive, stopLive := live.OperationContext(context.WithValue(context.Background(), key{}, "clean"))
 	stopLive()
@@ -324,35 +332,60 @@ func TestOutboundBarrierAbortMarkDeadAndResetGenIsolation(t *testing.T) {
 		t.Fatal("Abort delivered a user callback")
 	}
 
-	// MarkDead sets dead phase and cancels quitCtx without invoking callbacks.
+	// MarkDead sets dead phase, cancels derived contexts, clears pending, and
+	// suppresses deliver and DrainOnShutdown without invoking callbacks.
 	var m OutboundBarrier
 	var mRan atomic.Bool
-	m.Begin(context.Background(), nil, func(error) { mRan.Store(true) })
+	hGen0, ok0 := m.Begin(context.Background(), nil, func(error) { mRan.Store(true) })
+	if hGen0 == nil || !ok0 {
+		t.Fatalf("gen0 Begin = (%v, %v), want (handle, true)", hGen0, ok0)
+	}
 	mCtx, stopM := m.OperationContext(context.Background())
 	defer stopM()
 	m.MarkDead()
-	if mCtx.Err() == nil || !m.IsShuttingDown() || mRan.Load() {
-		t.Fatalf("after MarkDead: ctxErr=%v shutting=%v ran=%v", mCtx.Err(), m.IsShuttingDown(), mRan.Load())
+	if mCtx.Err() == nil || !m.IsShuttingDown() || m.PendingCount() != 0 || mRan.Load() {
+		t.Fatalf("after MarkDead: ctxErr=%v shutting=%v pending=%d ran=%v",
+			mCtx.Err(), m.IsShuttingDown(), m.PendingCount(), mRan.Load())
+	}
+	hGen0.deliver()
+	m.DrainOnShutdown(nil)
+	if mRan.Load() || m.PendingCount() != 0 {
+		t.Fatalf("MarkDead allowed late deliver or DrainOnShutdown: ran=%v pending=%d", mRan.Load(), m.PendingCount())
 	}
 
 	// Reset increments gen, cancels previous quitCtx, clears stale pending, and reopens barrier.
-	hGen1, _ := m.Begin(context.Background(), nil, func(error) { mRan.Store(true) })
-	_ = hGen1
 	m.Reset()
 	if m.IsQuitting() || m.IsShuttingDown() || m.PendingCount() != 0 {
 		t.Fatalf("after Reset: quitting=%v shutting=%v pending=%d", m.IsQuitting(), m.IsShuttingDown(), m.PendingCount())
 	}
-	// Stale handle from gen 1 cannot settle or enter gen 2.
-	hOld.Settle(nil, func(func()) { callbackRan.Store(true) })
-	var gen2Err error
-	hGen2, ok := m.Begin(context.Background(), nil, func(err error) { gen2Err = err })
-	if hGen2 == nil || !ok || m.PendingCount() != 1 {
-		t.Fatalf("gen2 Begin = (%v, %v, pending=%d)", hGen2, ok, m.PendingCount())
+	// Real gen-0 handle must neither settle nor deliver nor affect gen-1 pending count.
+	hGen0.Settle(nil, func(func()) { mRan.Store(true) })
+	hGen0.deliver()
+	if mRan.Load() || m.PendingCount() != 0 {
+		t.Fatalf("stale gen0 handle leaked into gen1: ran=%v pending=%d", mRan.Load(), m.PendingCount())
 	}
-	// Reset clears pending gen2 handles silently too.
+
+	var gen1Err error
+	hGen1, ok1 := m.Begin(context.Background(), nil, func(err error) { gen1Err = err })
+	if hGen1 == nil || !ok1 || m.PendingCount() != 1 {
+		t.Fatalf("gen1 Begin = (%v, %v, pending=%d)", hGen1, ok1, m.PendingCount())
+	}
+	// Reset clears pending gen1 handles silently and isolates gen1 from gen2.
 	m.Reset()
-	if m.PendingCount() != 0 || gen2Err != nil || mRan.Load() || callbackRan.Load() {
+	hGen1.Settle(nil, func(func()) { mRan.Store(true) })
+	hGen1.deliver()
+	if m.PendingCount() != 0 || gen1Err != nil || mRan.Load() || callbackRan.Load() {
 		t.Fatalf("second Reset leaked callback or pending: pending=%d", m.PendingCount())
+	}
+	hGen2, ok2 := m.Begin(context.Background(), nil, func(error) {})
+	if hGen2 == nil || !ok2 || m.PendingCount() != 1 {
+		t.Fatalf("gen2 Begin = (%v, %v, pending=%d)", hGen2, ok2, m.PendingCount())
+	}
+	// Stale gen0/gen1 handles must not disturb gen2's pending entry.
+	hGen0.Settle(nil, func(func()) { mRan.Store(true) })
+	hGen1.deliver()
+	if m.PendingCount() != 1 || mRan.Load() {
+		t.Fatalf("stale handle disturbed gen2: pending=%d ran=%v", m.PendingCount(), mRan.Load())
 	}
 
 	// Reset on a fresh barrier with a live quitCtx cancels it cleanly.
@@ -367,12 +400,16 @@ func TestOutboundBarrierAbortMarkDeadAndResetGenIsolation(t *testing.T) {
 
 func TestOutboundBarrierRunOperationAndConcurrentRace(t *testing.T) {
 	var b OutboundBarrier
-	var wg sync.WaitGroup
-	var fired atomic.Int32
-	postedCh := make(chan func(), 128)
-	post := func(fn func()) { postedCh <- fn }
+	var postMu sync.Mutex
+	var posted []func()
+	post := func(fn func()) {
+		postMu.Lock()
+		posted = append(posted, fn)
+		postMu.Unlock()
+	}
 
 	// Fire-and-forget RunOperation runs op in Open phase.
+	var fired atomic.Int32
 	ffDone := make(chan struct{})
 	b.RunOperation(context.Background(), post, nil, func(opCtx context.Context) error {
 		if opCtx.Err() != nil {
@@ -387,13 +424,34 @@ func TestOutboundBarrierRunOperationAndConcurrentRace(t *testing.T) {
 		t.Fatalf("fire-and-forget fired=%d pending=%d", fired.Load(), b.PendingCount())
 	}
 
-	// Concurrent RunOperation + BeginQuit + DrainOnShutdown must never race or double-deliver.
-	const n = 32
-	var delivered [n]atomic.Int32
-	for i := range n {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+	// Group A: started in Open phase so op is guaranteed to enter before BeginQuit.
+	const nOpen = 8
+	const nRace = 32
+	var delivered [nOpen + nRace]atomic.Int32
+	var enteredWG, opWG sync.WaitGroup
+	enteredWG.Add(nOpen)
+	opWG.Add(nOpen)
+	for i := range nOpen {
+		b.RunOperation(context.Background(), post, func(error) {
+			delivered[i].Add(1)
+		}, func(opCtx context.Context) error {
+			defer opWG.Done()
+			enteredWG.Done()
+			select {
+			case <-opCtx.Done():
+				return ErrCanceled
+			case <-time.After(time.Second):
+				return nil
+			}
+		})
+	}
+	enteredWG.Wait()
+
+	// Group B: launched concurrently with BeginQuit; all calls finish before DrainOnShutdown.
+	var raceWG sync.WaitGroup
+	for i := range nRace {
+		idx := nOpen + i
+		raceWG.Go(func() {
 			b.RunOperation(context.Background(), post, func(error) {
 				delivered[idx].Add(1)
 			}, func(opCtx context.Context) error {
@@ -404,20 +462,23 @@ func TestOutboundBarrierRunOperationAndConcurrentRace(t *testing.T) {
 					return nil
 				}
 			})
-		}(i)
+		})
 	}
-	time.Sleep(2 * time.Millisecond)
 	b.BeginQuit()
-	wg.Wait()
+	raceWG.Wait()
+	opWG.Wait()
 	b.DrainOnShutdown(nil)
 
-	close(postedCh)
-	for fn := range postedCh {
+	postMu.Lock()
+	queue := posted
+	posted = nil
+	postMu.Unlock()
+	for _, fn := range queue {
 		fn()
 	}
-	for i := range n {
-		if c := delivered[i].Load(); c > 1 {
-			t.Fatalf("op %d delivered %d times, want <= 1", i, c)
+	for i := range nOpen + nRace {
+		if c := delivered[i].Load(); c != 1 {
+			t.Fatalf("op %d delivered %d times, want 1", i, c)
 		}
 	}
 	if b.PendingCount() != 0 {

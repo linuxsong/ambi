@@ -23,12 +23,18 @@ type pendingInputKind uint8
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
+	inputKindText
+	inputKindSemantic
+	inputKindWheel
 )
 
 type pendingInput struct {
-	kind    pendingInputKind
-	pointer PointerEvent
-	key     KeyEvent
+	kind     pendingInputKind
+	pointer  PointerEvent
+	key      KeyEvent
+	text     string
+	semantic semanticInput
+	wheel    WheelEvent
 }
 
 type discreteFlushState struct {
@@ -61,6 +67,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
 		w.pipeline.needsAnimationFrame() {
@@ -219,6 +226,25 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	w.drainPendingInputsAtSafeExit()
 }
 
+func (w *Window) sendText(text string) {
+	if w == nil || w.closed || text == "" {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
+	r := &w.input
+	if !w.isVisibleActive() {
+		return
+	}
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
+		return
+	}
+	if deferred := w.dispatchTextSync(text); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
 func (w *Window) sendKey(ev KeyEvent) {
 	if !w.isVisibleActive() {
 		return
@@ -341,6 +367,12 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
 			deferred = w.dispatchKeySync(ev.key)
+		case inputKindText:
+			deferred = w.dispatchTextSync(ev.text)
+		case inputKindSemantic:
+			_, deferred = w.dispatchSemanticSync(ev.semantic)
+		case inputKindWheel:
+			deferred = w.dispatchWheelSync(ev.wheel)
 		default:
 			continue
 		}
@@ -369,11 +401,18 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
 		if flushed || !completed {
 			w.wakeIfNeedsNextFrame()
 		}
 	}()
-	if !w.drainAppWork() || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+	drainedPre := w.drainAppWork()
+	if w.app != nil {
+		w.app.flushOverflowStateWakes()
+	}
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
 		completed = true
 		return false
 	}
@@ -390,6 +429,9 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		w.pipeline.executeFramePipeline(w.app, true)
 	})
 	_ = w.drainAppWork()
+	if w.app != nil {
+		w.app.flushOverflowStateWakes()
+	}
 	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
 	completed = true
 	return !aborted
@@ -403,8 +445,10 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
+		t.editableNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true
@@ -428,37 +472,7 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		return false
 	}
 	if n.isOverlayHost() {
-		ov := n.overlayCold()
-		if ov == nil {
-			n.dirty &^= subDirtyOverlay
-			return false
-		}
-		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtyLayout|ovDirtySummary) != 0 {
-			return true
-		}
-		if nodeBuildSubNeedsRun(n, t.app) {
-			return true
-		}
-		childHasOverlayDirty := false
-		if len(n.children) == 1 && n.children[0] != nil {
-			contentRoot := n.children[0]
-			if contentRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, contentRoot) {
-				return true
-			}
-			ov.ovDirty &^= ovDirtySubReconcile
-			if contentRoot.dirty&subDirtyOverlay != 0 {
-				if resolveOverlayLogicalWork(t, contentRoot) {
-					return true
-				}
-				childHasOverlayDirty = contentRoot.dirty&subDirtyOverlay != 0
-			}
-		} else {
-			ov.ovDirty &^= ovDirtySubReconcile
-		}
-		if ov.ovDirty == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
-			n.dirty &^= subDirtyOverlay
-		}
-		return false
+		return resolveSingleOverlayLogicalWork(t, n)
 	}
 	anyChildHasOverlayDirty := false
 	for _, ch := range n.children {
@@ -473,6 +487,57 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		}
 	}
 	if !anyChildHasOverlayDirty {
+		n.dirty &^= subDirtyOverlay
+	}
+	return false
+}
+
+func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	ov := n.overlayCold()
+	if ov == nil {
+		n.dirty &^= subDirtyOverlay
+		return false
+	}
+	phase := faultDismissPhaseOf(t, n)
+	if phase.isPendingOrRetrying() {
+		return true
+	}
+	if phase == faultDismissForced {
+		if ov.faultBoundaryID.Valid() {
+			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
+				return true
+			}
+		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+			return true
+		}
+		ov.ovDirty = 0
+		ov.pendingInhMask = 0
+		n.dirty &^= subDirtyOverlay
+		return false
+	}
+	if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtyLayout|ovDirtySummary) != 0 {
+		return true
+	}
+	if nodeBuildSubNeedsRun(n, t.app) {
+		return true
+	}
+	childHasOverlayDirty := false
+	for _, ch := range overlayContentChildren(n) {
+		if ch == nil {
+			continue
+		}
+		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, ch) {
+			return true
+		}
+		if ch.dirty&subDirtyOverlay != 0 {
+			if resolveOverlayLogicalWork(t, ch) {
+				return true
+			}
+			childHasOverlayDirty = childHasOverlayDirty || ch.dirty&subDirtyOverlay != 0
+		}
+	}
+	ov.ovDirty &^= ovDirtySubReconcile
+	if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 		n.dirty &^= subDirtyOverlay
 	}
 	return false

@@ -39,35 +39,49 @@ func (rb *renderBridge) swap() {
 }
 
 type framePipeline struct {
-	win                 *Window
-	tree                *treeStore
-	rootEl              Element
-	lifecycle           lifecycleHub
-	layoutScratch       []layout.NodeID
-	ovScratch           overlayScratch
-	fonts               *text.FontSystem
-	render              renderBridge
-	counters            corebridge.FrameCounters
-	paintRC             paintReadCtx
-	styleScratch        resolvedStyle
-	viewWidth           float32
-	viewHeight          float32
-	viewScale           float32
-	now                 time.Time
-	lastFrameNow        time.Time
-	hasCommittedFrame   bool
-	manualClock         bool
-	verifyIncremental   bool
-	oracle              *frameOracleRun
-	lastVerifyErr       error
-	layoutScale         float32
-	lastWidth           float32
-	lastHeight          float32
-	lastScale           float32
-	verifyOnly          bool
-	producingFrame      bool
-	layoutResetInPaint  bool
-	frameRecoveryRounds uint8
+	win                     *Window
+	tree                    *treeStore
+	rootEl                  Element
+	lifecycle               lifecycleHub
+	dirtyScrollPrev         []NodeID
+	layoutScratch           []layout.NodeID
+	ovScratch               overlayScratch
+	overflowCommit          overflowCommitScratch
+	fonts                   *text.FontSystem
+	render                  renderBridge
+	canvasImages            canvasImageTracker
+	paths                   *pathCache
+	pendingCheckPanic       *pendingCheckPanic
+	pendingCanvasSubLog     []*nodeSubscriber
+	pendingCanvasAnimLog    []NodeID
+	pendingDrawnCanvasLog   []NodeID
+	drawnCanvasIDs          map[NodeID]struct{}
+	nextDrawnCanvasIDs      map[NodeID]struct{}
+	pendingCanvasRecordings []pendingCanvasRec
+	committedCanvasTape     map[string]*canvasSceneRecording
+	verifyCanvasAnimIDs     map[NodeID]struct{}
+	canvasPaintTxActive     bool
+	counters                corebridge.FrameCounters
+	paintRC                 paintReadCtx
+	styleScratch            resolvedStyle
+	viewWidth               float32
+	viewHeight              float32
+	viewScale               float32
+	now                     time.Time
+	lastFrameNow            time.Time
+	hasCommittedFrame       bool
+	manualClock             bool
+	verifyIncremental       bool
+	oracle                  *frameOracleRun
+	lastVerifyErr           error
+	layoutScale             float32
+	lastWidth               float32
+	lastHeight              float32
+	lastScale               float32
+	verifyOnly              bool
+	producingFrame          bool
+	layoutResetInPaint      bool
+	frameRecoveryRounds     uint8
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -138,15 +152,23 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
+		p.tree.app.flushOverflowStateWakes()
+	}
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
+		p.flushLiveOverflowStateWakes()
 		if !completed && p != nil && !p.verifyOnly {
 			p.win.wakeIfPendingDeferredWork()
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
 	completed = true
+	p.flushLiveOverflowStateWakes()
 	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
 		p.win.drainPendingInputsAtSafeExit()
 	}
@@ -171,9 +193,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	batched := p.shouldTrackPhase()
 	completed := false
 	if batched {
-		app.beginBatch()
+		tok := app.beginBatch()
 		defer func() {
-			app.endBatch(completed)
+			app.endBatch(completed, tok)
 		}()
 	}
 	if !p.verifyOnly {
@@ -183,6 +205,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			if p.win != nil {
 				p.win.input.clearPreFrameSnapshots()
 			}
+			p.flushStaleCanvasImagesAfterOracle()
 		}()
 	}
 	var preTree *treeStore
@@ -196,11 +219,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.prepareAnimationConsumersForFrame()
 	normalReturn := false
-	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-		}
-	}()
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
@@ -212,6 +230,15 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseTheme: th,
 		baseDir:   dir,
 	}
+	defer func() {
+		if !normalReturn {
+			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
+			p.tree.pruneDeadScrollControllers()
+			p.unbindDeadOverflowStatesOnUnwind()
+			p.rollbackScrollFrameMutations(&presentSt)
+		}
+	}()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -226,8 +253,13 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
+		presentSt.phase1ScrollControllers = st.seenScrollControllers
+		presentSt.phase1ScrollPending = true
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -240,34 +272,44 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
 	if p.tree.ids.dirty {
-		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+		p.tree.rebuildIDIndex()
 	}
+	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, p.now, preTree, oracle.tape, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, preTree, oracle.tape, false, &presentSt.scrollBatch)
 	}
+	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
 		if p.tree.canTrackAnim() {
 			p.tree.reconcileAnimatingState(root)
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
+		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
-		p.win.settleFocusOnCommit(root)
+		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
 	}
 	if !p.verifyOnly {
+		p.commitDirtyScrollPrev()
+		if p.win != nil {
+			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
+		}
 		p.enqueueOverlayPlacedEvents()
 	}
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}
-	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
+	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	if !p.verifyOnly {
+		p.commitOverflowStates(root)
+	}
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -287,6 +329,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 }
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	p.clearEmptyCanvasState()
 	if p.tree.canTrackAnim() {
 		p.tree.anim.reset()
 	}
@@ -308,9 +351,395 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	sc.Reset(physW, physH, clearColor)
 	sc.SetTransform(scene.Transform{Scale: scale})
 	p.render.swap()
+	if !p.verifyOnly && p.paths != nil {
+		p.paths.endFrame()
+	}
 	p.render.hasPresented = false
 	p.counters.Paints++
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+}
+
+type paintCanvasTxMark struct {
+	subLogLen   int
+	imageLogLen int
+	animLogLen  int
+	drawnLogLen int
+	recLogLen   int
+}
+
+func (p *framePipeline) beginCanvasPaintTx() {
+	clear(p.pendingCanvasSubLog)
+	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
+	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:0]
+	clear(p.pendingCanvasRecordings)
+	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
+	if !p.verifyOnly {
+		p.canvasPaintTxActive = true
+		p.canvasImages.begin()
+		if p.paths != nil {
+			p.paths.beginFrame()
+		}
+	}
+}
+
+func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
+	return paintCanvasTxMark{
+		subLogLen:   len(p.pendingCanvasSubLog),
+		imageLogLen: p.canvasImages.mark(),
+		animLogLen:  len(p.pendingCanvasAnimLog),
+		drawnLogLen: len(p.pendingDrawnCanvasLog),
+		recLogLen:   len(p.pendingCanvasRecordings),
+	}
+}
+
+func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
+	if m.subLogLen < len(p.pendingCanvasSubLog) {
+		for i := len(p.pendingCanvasSubLog) - 1; i >= m.subLogLen; i-- {
+			if sub := p.pendingCanvasSubLog[i]; sub != nil {
+				sub.abortRecord()
+			}
+		}
+		clear(p.pendingCanvasSubLog[m.subLogLen:])
+		p.pendingCanvasSubLog = p.pendingCanvasSubLog[:m.subLogLen]
+	}
+	if !p.verifyOnly {
+		p.canvasImages.rewind(m.imageLogLen)
+	}
+	if m.animLogLen < len(p.pendingCanvasAnimLog) {
+		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:m.animLogLen]
+	}
+	if m.drawnLogLen < len(p.pendingDrawnCanvasLog) {
+		p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:m.drawnLogLen]
+	}
+	if m.recLogLen < len(p.pendingCanvasRecordings) {
+		clear(p.pendingCanvasRecordings[m.recLogLen:])
+		p.pendingCanvasRecordings = p.pendingCanvasRecordings[:m.recLogLen]
+	}
+}
+
+func (p *framePipeline) rollbackCanvasPaintTx() {
+	p.rewindCanvasPaintTx(paintCanvasTxMark{})
+	if !p.verifyOnly {
+		p.canvasPaintTxActive = false
+		p.canvasImages.rollback()
+		if p.paths != nil {
+			p.paths.rollbackFrame()
+		}
+	}
+}
+
+func (p *framePipeline) commitCanvasPaintTx() {
+	if p.verifyOnly {
+		if len(p.pendingCanvasAnimLog) == 0 {
+			if len(p.verifyCanvasAnimIDs) > 0 {
+				clear(p.verifyCanvasAnimIDs)
+			}
+			return
+		}
+		if p.verifyCanvasAnimIDs == nil {
+			p.verifyCanvasAnimIDs = make(map[NodeID]struct{}, len(p.pendingCanvasAnimLog))
+		} else {
+			clear(p.verifyCanvasAnimIDs)
+		}
+		for _, id := range p.pendingCanvasAnimLog {
+			p.verifyCanvasAnimIDs[id] = struct{}{}
+		}
+		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+		return
+	}
+	for _, sub := range p.pendingCanvasSubLog {
+		if sub != nil {
+			sub.commitRecord()
+		}
+	}
+	clear(p.pendingCanvasSubLog)
+	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
+
+	p.canvasImages.commit(p.win)
+	if p.tree != nil && p.tree.canTrackAnim() {
+		p.tree.anim.replaceCanvasMoving(p.pendingCanvasAnimLog)
+	}
+	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.commitDrawnCanvasSubs()
+
+	if p.verifyIncremental {
+		if len(p.pendingCanvasRecordings) == 0 {
+			clear(p.committedCanvasTape)
+			p.committedCanvasTape = nil
+		} else {
+			if p.committedCanvasTape == nil {
+				p.committedCanvasTape = make(map[string]*canvasSceneRecording, len(p.pendingCanvasRecordings))
+			} else {
+				clear(p.committedCanvasTape)
+			}
+			for _, item := range p.pendingCanvasRecordings {
+				p.committedCanvasTape[item.path] = item.rec
+			}
+		}
+	}
+	clear(p.pendingCanvasRecordings)
+	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
+
+	p.canvasPaintTxActive = false
+	if p.paths != nil {
+		p.paths.commitFrame()
+	}
+}
+
+func (p *framePipeline) commitDrawnCanvasSubs() {
+	if len(p.pendingDrawnCanvasLog) == 0 && len(p.drawnCanvasIDs) == 0 {
+		return
+	}
+	if len(p.pendingDrawnCanvasLog) > 0 && p.nextDrawnCanvasIDs == nil {
+		p.nextDrawnCanvasIDs = make(map[NodeID]struct{}, max(len(p.drawnCanvasIDs), len(p.pendingDrawnCanvasLog)))
+	} else {
+		clear(p.nextDrawnCanvasIDs)
+	}
+	for _, id := range p.pendingDrawnCanvasLog {
+		if id != 0 {
+			p.nextDrawnCanvasIDs[id] = struct{}{}
+		}
+	}
+	if p.tree != nil {
+		for id := range p.drawnCanvasIDs {
+			if _, stillDrawn := p.nextDrawnCanvasIDs[id]; stillDrawn {
+				continue
+			}
+			if n := p.tree.arena.resolve(id); n != nil && n.cold != nil && n.cold.canvas != nil && n.cold.canvas.sub != nil {
+				n.cold.canvas.sub.clearDeps()
+			}
+		}
+	}
+	clear(p.drawnCanvasIDs)
+	p.drawnCanvasIDs, p.nextDrawnCanvasIDs = p.nextDrawnCanvasIDs, p.drawnCanvasIDs
+	p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:0]
+}
+
+func (p *framePipeline) clearEmptyCanvasState() {
+	if p == nil {
+		return
+	}
+	p.pendingCheckPanic = nil
+	if p.verifyOnly {
+		clear(p.verifyCanvasAnimIDs)
+		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+		return
+	}
+	p.rollbackCanvasPaintTx()
+	if p.tree != nil {
+		for id := range p.drawnCanvasIDs {
+			if n := p.tree.arena.resolve(id); n != nil && n.cold != nil && n.cold.canvas != nil && n.cold.canvas.sub != nil {
+				n.cold.canvas.sub.clearDeps()
+			}
+		}
+		if p.tree.canTrackAnim() {
+			p.tree.anim.replaceCanvasMoving(nil)
+		}
+	}
+	clear(p.drawnCanvasIDs)
+	clear(p.nextDrawnCanvasIDs)
+	p.drawnCanvasIDs = nil
+	p.nextDrawnCanvasIDs = nil
+	p.canvasImages.clearAll(p.win)
+	clear(p.committedCanvasTape)
+	p.committedCanvasTape = nil
+	clear(p.pendingCanvasRecordings)
+	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
+}
+
+func (p *framePipeline) flushStaleCanvasImagesAfterOracle() {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return
+	}
+	p.canvasImages.flushStale(p.tree, p.win)
+}
+
+func (p *framePipeline) hasOverlaySubPaintDirty() bool {
+	if p == nil || p.tree == nil || len(p.tree.overlays) == 0 {
+		return false
+	}
+	for _, ovID := range p.tree.overlays {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		if ov := ovNode.overlayCold(); ov != nil && ov.state == overlayActive && ov.ovDirty&ovDirtySubPaint != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) runCanvasCheckOnlyPreScan(root *RenderNode, viewport Rect, scale float32) bool {
+	app := p.tree.app
+	trackPhase := p.shouldTrackPhase()
+	var prevPhase framePhase
+	if trackPhase {
+		prevPhase = app.phase
+		app.phase = phasePaint
+	}
+	completed := false
+	defer func() {
+		if trackPhase {
+			app.phase = prevPhase
+			app.exitDeferralScope(completed)
+		}
+	}()
+	needsPaint := p.resolveCanvasCheckSubsTx(root, viewport, scale)
+	completed = true
+	return needsPaint
+}
+
+func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect, scale float32) bool {
+	if root != nil && root.dirty&subDirtyCanvasCheck != 0 {
+		if p.walkCanvasCheckSubtree(root, 1, viewport, scale) {
+			return true
+		}
+	}
+	for _, ovID := range p.tree.overlays {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 {
+			continue
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive || ov.ovDirty&ovDirtySubPaint == 0 {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) childViewportForCanvasCheck(n *RenderNode, viewport Rect, scale float32) (Rect, bool) {
+	childViewport := viewport
+	if n.flags&flagClips != 0 {
+		rs, _ := n.effectiveResolvedStyle()
+		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
+		inner := paddingBoxRect(n.bounds, borderW)
+		visInner := inner
+		if !viewport.Empty() {
+			visInner = inner.Intersect(viewport)
+		}
+		if visInner.Empty() {
+			return Rect{}, true
+		}
+		childViewport = visInner
+	}
+	if n.flags&flagScrollable != 0 {
+		if scCold := n.scrollCold(); scCold != nil {
+			snapX, snapY := scCold.snappedPhysicalShift(scale)
+			if snapX != 0 || snapY != 0 {
+				inv := 1 / normalizeScale(scale)
+				childViewport = Rect{
+					X:      childViewport.X + snapX*inv - inv,
+					Y:      childViewport.Y + snapY*inv - inv,
+					Width:  childViewport.Width + 2*inv,
+					Height: childViewport.Height + 2*inv,
+				}
+			}
+		}
+	}
+	return childViewport, false
+}
+
+func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32) bool {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() || n.dirty&subDirtyCanvasCheck == 0 {
+		return false
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale) {
+				return true
+			}
+		}
+		return false
+	}
+	effOpacity := parentOpacity * n.opacity
+	if effOpacity <= 0 {
+		return false
+	}
+	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
+		return false
+	}
+	if n.kind == kindCanvas {
+		return p.checkSingleCanvasSub(n)
+	}
+	if len(n.children) == 0 {
+		return false
+	}
+	childViewport, skipChildren := p.childViewportForCanvasCheck(n, viewport, scale)
+	if skipChildren {
+		return false
+	}
+	for _, ch := range n.children {
+		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) checkSingleCanvasSub(n *RenderNode) bool {
+	if !canvasWouldPaint(n) || !canvasVisibleInClip(n) {
+		return false
+	}
+	cc := n.cold.canvas
+	if cc.sub == nil || cc.sub.state == computedClean {
+		return false
+	}
+	if cc.sub.state == computedDirty {
+		return true
+	}
+	needs, pep := checkCanvasSubNeedsRun(n.id, cc.sub, p.tree.app)
+	if pep != nil {
+		p.pendingCheckPanic = &pendingCheckPanic{nodeID: n.id, err: pep.err}
+		return true
+	}
+	return needs
+}
+
+func checkCanvasSubNeedsRun(nodeID NodeID, sub *nodeSubscriber, app *App) (needs bool, pep *phaseErrorPanic) {
+	defer func() {
+		if r := recover(); r != nil {
+			if pErr, ok := r.(phaseErrorPanic); ok {
+				pep = &pErr
+				return
+			}
+			panic(r)
+		}
+	}()
+	return callPaintSubNeedsRun(nodeID, sub, app), nil
+}
+
+func (p *framePipeline) clearAllCanvasCheckDirty(root *RenderNode) {
+	clearCanvasCheckDirty(root)
+	for _, ovID := range p.tree.overlays {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		if ov := ovNode.overlayCold(); ov != nil {
+			ov.ovDirty &^= ovDirtySubPaint
+		}
+		for _, ch := range ovNode.children {
+			clearCanvasCheckDirty(ch)
+		}
+	}
+}
+
+func clearCanvasCheckDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+		return
+	}
+	n.dirty &^= subDirtyCanvasCheck
+	for _, ch := range n.children {
+		clearCanvasCheckDirty(ch)
+	}
 }
 
 func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height, scale float32) {
@@ -323,17 +752,26 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		return false
 	}
 	p.layoutResetInPaint = false
-	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
+	p.pendingCheckPanic = nil
+	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
+	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
+	if !hasDefinitePaint && !hasCheckOnly {
 		return false
 	}
 	scale = normalizeScale(scale)
+	viewport := Rect{Width: width, Height: height}
+	if !hasDefinitePaint && hasCheckOnly {
+		if !p.runCanvasCheckOnlyPreScan(root, viewport, scale) {
+			p.clearAllCanvasCheckDirty(root)
+			return false
+		}
+	}
 	physW := int(math.Round(float64(width) * float64(scale)))
 	physH := int(math.Round(float64(height) * float64(scale)))
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)
 	sc.SetTransform(scene.Transform{Scale: scale})
-	viewport := Rect{Width: width, Height: height}
 	app := p.tree.app
 	swapped := false
 	trackPhase := p.shouldTrackPhase()
@@ -344,8 +782,10 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	defer func() {
 		r := recover()
+		p.pendingCheckPanic = nil
 		if !swapped {
 			p.render.visualStale = true
+			p.rollbackCanvasPaintTx()
 		}
 		if trackPhase {
 			app.phase = prevPhase
@@ -359,22 +799,89 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 			panic(r)
 		}
 	}()
+	if p.oracle != nil && p.oracle.tape != nil && !p.oracle.tape.replayOnly {
+		p.oracle.tape.canvasDidPaint = true
+	}
+	p.beginCanvasPaintTx()
 	// Clear paint dirty flags before walking so Phase 4a recovery re-marks survive.
 	clearPaintDirty(root)
 	for _, ovID := range p.tree.overlays {
 		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
 	}
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
+	scrimHostID := topScrimHostID(p.tree)
+	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(p.tree)
 	for _, ovID := range p.tree.overlays {
-		if p.paintOverlayLayerTx(sc, p.tree.arena.resolve(ovID), th, viewport, scale, tx) {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovID == scrimHostID && ovNode != nil {
+			p.paintModalScrim(sc, ovNode.overlayCold(), th, viewport)
+		}
+		var skipClose *RenderNode
+		if ovNode == escapeModal {
+			skipClose = escapeCloseBtn
+		}
+		if p.paintOverlayLayerTx(sc, ovNode, th, viewport, scale, tx, skipClose) {
 			return true
 		}
 	}
+	if escapeCloseBtn != nil {
+		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
+	}
 	p.render.swap()
+	p.commitCanvasPaintTx()
 	p.render.hasPresented = true
 	p.counters.Paints++
 	swapped = true
 	return false
+}
+
+func (p *framePipeline) paintModalScrim(sc *scene.Scene, ov *overlayCold, baseTheme *Theme, viewport Rect) {
+	if ov == nil || viewport.Empty() {
+		return
+	}
+	ovTheme := overlayInheritedCtx(ov, p.tree).theme
+	if ovTheme == nil {
+		ovTheme = baseTheme
+	}
+	if ovTheme == nil {
+		return
+	}
+	col := ovTheme.Scrim.Resolve(ovTheme)
+	if col.A <= 0 {
+		return
+	}
+	sc.AddQuad(scene.Quad{
+		Bounds: toSceneRect(viewport),
+		Fill:   toSceneColor(col),
+	})
+}
+
+func (p *framePipeline) paintFaultEscapeCloseChromeTx(
+	sc *scene.Scene,
+	escapeModal *RenderNode,
+	closeBtn *RenderNode,
+	baseTheme *Theme,
+	viewport Rect,
+	scale float32,
+	tx *presentRestartState,
+) {
+	if escapeModal == nil || closeBtn == nil || closeBtn.flags&(flagDead|flagHidden) != 0 {
+		return
+	}
+	escTheme := overlayInheritedCtx(escapeModal.overlayCold(), p.tree).theme
+	if escTheme == nil {
+		escTheme = baseTheme
+	}
+	m := sc.Mark()
+	done := false
+	defer func() {
+		if !done {
+			sc.Rewind(m)
+		}
+	}()
+	p.paintNodeTx(sc, closeBtn, escTheme, 1, viewport, scale, tx)
+	sc.ReleaseMark(m)
+	done = true
 }
 
 func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState) {
@@ -421,7 +928,12 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	if rs != nil || (n.flags&flagRedacted != 0 && !n.bounds.Empty()) {
 		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii)
 	}
+	if n.kind == kindCanvas {
+		p.paintCanvasNode(sc, n, nodeTheme, viewport, scale)
+	}
 	pushedClip := false
+	childViewport := viewport
+	skipChildren := false
 	if n.flags&flagClips != 0 {
 		inner := paddingBoxRect(n.bounds, borderW)
 		if inner.Empty() || !hasPositiveRadius(radii) {
@@ -432,12 +944,25 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			sc.PushInsetClip(toSceneRect(inner), radii, borderW)
 		}
 		pushedClip = true
+		visInner := inner
+		if !viewport.Empty() {
+			visInner = inner.Intersect(viewport)
+		}
+		if visInner.Empty() {
+			skipChildren = true
+		} else {
+			childViewport = visInner
+		}
 	}
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.paintTextNode(sc, n, scale)
+	case kindEditableText:
+		p.paintEditableTextNode(sc, n, scale)
+	default:
 	}
-	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, viewport, scale, tx)
+	if !skipChildren && len(n.children) > 0 {
+		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
 	}
 	if pushedClip {
 		sc.PopClip()
@@ -455,6 +980,41 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	}
 }
 
+func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState) {
+	if n.flags&flagScrollable == 0 {
+		for _, ch := range n.children {
+			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		}
+		return
+	}
+	scCold := n.scrollCold()
+	if scCold == nil {
+		for _, ch := range n.children {
+			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		}
+		return
+	}
+	snapX, snapY := scCold.snappedPhysicalShift(scale)
+	prevXF := sc.Transform()
+	if snapX != 0 || snapY != 0 {
+		nextXF := prevXF
+		nextXF.X -= snapX
+		nextXF.Y -= snapY
+		sc.SetTransform(nextXF)
+		defer sc.SetTransform(prevXF)
+		inv := 1 / normalizeScale(scale)
+		childViewport = Rect{
+			X:      childViewport.X + snapX*inv - inv,
+			Y:      childViewport.Y + snapY*inv - inv,
+			Width:  childViewport.Width + 2*inv,
+			Height: childViewport.Height + 2*inv,
+		}
+	}
+	for _, ch := range n.children {
+		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+	}
+}
+
 func (p *framePipeline) paintErrorBoundaryTx(
 	sc *scene.Scene,
 	n *RenderNode,
@@ -467,12 +1027,14 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	origBounds := n.bounds
 	origClip := n.clipRect
 	m := sc.Mark()
+	txMark := p.markCanvasPaintTx()
 	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx)
 	if panicVal == nil {
 		sc.ReleaseMark(m)
 		return
 	}
 	sc.Rewind(m)
+	p.rewindCanvasPaintTx(txMark)
 	if isOverlayTopologyRestart(panicVal) || isUncatchablePanic(panicVal) {
 		panic(panicVal)
 	}
@@ -533,9 +1095,11 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	tx *presentRestartState,
 ) (fbErr error) {
 	m2 := sc.Mark()
+	txMark2 := p.markCanvasPaintTx()
 	defer func() {
 		if r := recover(); r != nil {
 			sc.Rewind(m2)
+			p.rewindCanvasPaintTx(txMark2)
 			if isUncatchablePanic(r) {
 				panic(r)
 			}
@@ -570,15 +1134,23 @@ func (p *framePipeline) runFallbackInPaintTx(
 	tx *presentRestartState,
 ) error {
 	const seedMode = seedAllActiveOverlays
+	wasCollapsed := n.flags&flagCollapsed != 0
 	committed := false
 	defer func() {
 		if committed {
 			return
 		}
+		if tx != nil && len(n.children) > 0 {
+			if nb := n.boundaryCold(); (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
+				recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+			}
+		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
+		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadScrollControllers()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}
@@ -586,7 +1158,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx); fbErr != nil {
+	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
@@ -604,9 +1176,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return errOverlayTopologyRestart
 	}
 	vp := visualParent(n)
-	if vp == nil && ov != nil {
+	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
 		if ovCold := ov.overlayCold(); ovCold != nil {
-			ovCold.ovDirty |= ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 		}
 		p.tree.markOverlaySubDirty(ov)
 		p.render.visualStale = true
@@ -630,10 +1202,14 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}
 	if isWindowVisualRoot {
 		if fbLID == invalidLayoutID || viewport.Empty() {
+			p.syncNodeCollapsed(n, false)
+			for _, ch := range n.children {
+				p.setSubtreeCollapsed(ch, false)
+			}
 			n.bounds = Rect{}
 			n.contentSize = Size{}
 		} else {
-			p.placeNode(n, 0, 0, scale)
+			p.placeNode(n, 0, 0, scale, false)
 		}
 		for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 			cur.bounds = n.bounds
@@ -641,6 +1217,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.summarizeNode(p.tree.rootNode(), appTheme, viewport, false)
 		clearWindowRootFallbackDirty(n)
 		p.counters.Layouts++
+		p.resolveEditableInSubtree(n, scale)
 		if fbLID != invalidLayoutID && !viewport.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, viewport, scale, false, Rect{}, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
@@ -655,10 +1232,11 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return nil
 	}
 	if targetRect.Width > 0 && targetRect.Height > 0 && fbLID != invalidLayoutID {
-		p.placeNode(n, targetRect.X, targetRect.Y, scale)
+		p.placeNode(n, targetRect.X, targetRect.Y, scale, wasCollapsed)
 		p.syncVisualParentChildren(vp)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
+		p.resolveEditableInSubtree(n, scale)
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, fbClip, scale, true, targetRect, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
@@ -670,15 +1248,23 @@ func (p *framePipeline) runFallbackInPaintTx(
 			}
 		}
 	} else {
+		p.syncNodeCollapsed(n, wasCollapsed)
+		for _, ch := range n.children {
+			p.setSubtreeCollapsed(ch, wasCollapsed)
+		}
 		n.bounds = Rect{}
 		n.contentSize = Size{}
 		n.inkBounds = Rect{}
 		n.clipRect = Rect{}
 		n.hitExtent = Rect{}
 		p.syncVisualParentChildren(vp)
+		p.resolveEditableInSubtree(n, scale)
 	}
 	if ov != nil {
 		for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {
+			if sc := cur.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
 			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeChildClip(cur, cur.clipRect))
 		}
 		p.aggregateNodeSummary(ov, nodeEffectiveTheme(ov, appTheme), ov.clipRect)
@@ -694,7 +1280,7 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 	}
 	clearLayoutDirty(n)
 	clearPaintDirty(n)
-	const mask = dirtyLayout | subDirtyLayout | dirtyPaint | subDirtyPaint
+	const mask = dirtyLayout | subDirtyLayout | dirtyPaint | subDirtyPaint | subDirtyCanvasCheck
 	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 		cur.dirty &^= mask
 	}
@@ -873,7 +1459,7 @@ func clearPaintDirty(n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return
 	}
-	n.dirty &^= dirtyPaint | subDirtyPaint
+	n.dirty &^= dirtyPaint | subDirtyPaint | subDirtyCanvasCheck
 	for _, ch := range n.children {
 		clearPaintDirty(ch)
 	}

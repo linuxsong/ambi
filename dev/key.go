@@ -20,9 +20,10 @@ func (h *Headless) SendKey(ev core.KeyEvent) {
 }
 
 // Press combines mods with bitwise OR (defaulting to core.ModifierNone), sends
-// a single KeyEvent for key via SendKey, and calls Settle without advancing the
-// manual clock. Calling Press from a non-settleable context panics; use SendKey
-// there instead.
+// a single KeyEvent for key via SendKey, and settles synchronous frame work
+// without advancing the manual clock or waiting for background
+// Cx.Task/Resource[T] work. Calling Press from a non-settleable context panics;
+// use SendKey there instead.
 func (h *Headless) Press(key core.KeyName, mods ...core.Modifiers) {
 	if h.isNil() {
 		return
@@ -32,7 +33,7 @@ func (h *Headless) Press(key core.KeyName, mods ...core.Modifiers) {
 		mask |= m
 	}
 	h.SendKey(core.KeyEvent{Key: key, Modifiers: mask})
-	h.Settle()
+	h.handle.SettleSync()
 }
 
 // FocusOrder returns a read-only snapshot copy of the current DFS Tab focus

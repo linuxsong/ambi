@@ -214,6 +214,95 @@ func (d *DivElement) OnKeyDown(fn KeyHandler) *DivElement {
 	return d
 }
 
+// OnWheel sets the wheel event callback for this container; passing nil clears it.
+func (d *DivElement) OnWheel(fn WheelHandler) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onWheel = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+func (d *DivElement) ensureScrollConfig() *divScrollConfig {
+	di := d.ensureInteract()
+	if di.scroll == nil {
+		di.scroll = &divScrollConfig{}
+	}
+	return di.scroll
+}
+
+func (d *DivElement) pruneScrollConfig() {
+	if d.interact == nil {
+		return
+	}
+	if d.interact.scroll.isEmpty() {
+		d.interact.scroll = nil
+	}
+	d.pruneInteract()
+}
+
+// ScrollController binds c 1:1 to this container; passing nil clears it.
+func (d *DivElement) ScrollController(c *ScrollController) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if c == nil && (d.interact == nil || d.interact.scroll == nil) {
+		return d
+	}
+	d.ensureScrollConfig().controller = c
+	if c == nil {
+		d.pruneScrollConfig()
+	}
+	return d
+}
+
+// OnScroll sets the scroll observation callback for this container; passing nil clears it.
+func (d *DivElement) OnScroll(fn func(cx *Cx, info ScrollInfo)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && (d.interact == nil || d.interact.scroll == nil) {
+		return d
+	}
+	d.ensureScrollConfig().onScroll = fn
+	if fn == nil {
+		d.pruneScrollConfig()
+	}
+	return d
+}
+
+// StickToBottom enables automatic bottom-anchoring when content grows while already at the bottom.
+func (d *DivElement) StickToBottom(v bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if !v && (d.interact == nil || d.interact.scroll == nil) {
+		return d
+	}
+	d.ensureScrollConfig().stickToBottom = v
+	if !v {
+		d.pruneScrollConfig()
+	}
+	return d
+}
+
+// ScrollChain sets the scroll chaining behavior at this container's boundaries.
+func (d *DivElement) ScrollChain(behavior ScrollChainBehavior) *DivElement {
+	if d == nil {
+		return nil
+	}
+	sc := d.ensureScrollConfig()
+	sc.chain = behavior
+	sc.hasScrollChain = true
+	return d
+}
+
 // On appends a valid action handler to this container in declaration order.
 // When multiple handlers are attached for the same Action on one container,
 // the later declaration wins (matching OnClick, OnKeyDown, Style, and App.On).

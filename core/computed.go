@@ -213,6 +213,7 @@ func checkWritablePhaseApp(ownerApp, expectedApp *App, op string) {
 		return
 	}
 	phaseApp.checkUIThread(op)
+	checkNotDisposing(phaseApp, op)
 	if phaseApp.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
@@ -346,6 +347,9 @@ func resolvePullApp(ownerApp *App, deps []depRecord, expectedApp *App, peekOp, o
 		expectedApp.checkUIThread(op)
 		resolved = expectedApp
 	}
+	if resolved != nil {
+		checkNotDisposing(resolved, op)
+	}
 	if resolved != nil && parent == nil && peekOp != "" {
 		checkPeekAllowed(resolved, peekOp)
 		peekOp = ""
@@ -391,6 +395,7 @@ func evalComputed[T any](
 	}
 	c.evaluating = true
 	ctx := computedContext{app: initialApp, expectedApp: expectedApp, parent: parent, sink: sink, peekOp: nextPeekOp}
+	defer ctx.popActiveApp()
 	ctx.begin(phaseApp)
 	succeeded := false
 	defer func() {
@@ -440,6 +445,7 @@ func evalReadOnlyWithCache[T any](
 	}
 	vrc.checks[c] = verifyInProgressSentinel
 	ctx := computedContext{app: resolved, readOnly: true, verifyCtx: vrc}
+	defer ctx.popActiveApp()
 	ctx.begin(resolved)
 	defer func() {
 		if vrc.checks[c] == verifyInProgressSentinel {
@@ -495,7 +501,12 @@ func newComputedWithEqual[T any](fn func(rc ReadContext) T, equal func(a, b T) b
 	}
 	c.core.peekVersionRO = func(vrc *verifyReadContext) uint64 {
 		next := c.getReadOnly(vrc)
-		if !c.core.hasValue || !c.equal(c.value, next) {
+		if !c.core.hasValue {
+			return c.core.version + 1
+		}
+		tok := pushActiveUIApp(requireVerifyReadApp(vrc))
+		defer popActiveUIApp(tok)
+		if !c.equal(c.value, next) {
 			return c.core.version + 1
 		}
 		return c.core.version
@@ -558,12 +569,15 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
+	checkReadAllowed(rc, "Computed.Get")
 	app, vrc, track, isNil := inspectReadContext(rc)
 	if isNil {
 		return c.Peek()
 	}
+	checkNotDisposing(c.core.ownerApp, "Computed.Get")
 	if vrc != nil {
-		checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
+		nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
+		checkNotDisposing(nodeApp, "Computed.Get")
 		return c.getReadOnly(vrc)
 	}
 	checkWritableComputedContext(rc, "Computed.Get")
@@ -575,8 +589,11 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		return val
 	}
 	if app == nil {
-		if nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, nil, "Computed.Get"); nodeApp != nil && nodeApp.isVerifyReadOnly() {
-			return c.getReadOnly(nodeApp.verifyCtxForReadOnly())
+		if nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, nil, "Computed.Get"); nodeApp != nil {
+			checkNotDisposing(nodeApp, "Computed.Get")
+			if nodeApp.isVerifyReadOnly() {
+				return c.getReadOnly(nodeApp.verifyCtxForReadOnly())
+			}
 		}
 	}
 	if track && app != nil {

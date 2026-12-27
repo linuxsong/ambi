@@ -37,8 +37,7 @@ type PlacedOverlay struct {
 }
 
 // OverlaySpec declares an overlay layer positioned relative to an anchor.
-// Modal, Scrim, TrapFocus, and non-default SurfacePolicy remain rejected
-// fail-closed until M1.3b-2c / ADR-087.
+// Non-default SurfacePolicy remains rejected fail-closed until M1.7 / ADR-087.
 type OverlaySpec struct {
 	Content     func(*Cx) Element
 	AnchorNode  NodeID
@@ -61,15 +60,16 @@ type OverlaySpec struct {
 	TriggerNode           NodeID
 	OnDismiss             func(*Cx)
 
-	// Deferred modal and native surface fields rejected fail-closed in M1.3b-2b.
+	// Modal and surface fields. SurfacePolicy != OverlayInWindow remains rejected fail-closed.
 	Modal         bool
 	Scrim         bool
-	TrapFocus     bool
 	SurfacePolicy OverlaySurfacePolicy
 }
 
 type overlayElement struct {
-	spec overlaySnapshot
+	spec            overlaySnapshot
+	ownPrivate      bool
+	faultBoundaryID NodeID
 }
 
 func (*overlayElement) isElement() {}
@@ -99,7 +99,20 @@ const (
 	overlayDismissInFlight
 )
 
-type overlayDirtyFlags uint8
+type faultDismissPhase uint8
+
+const (
+	faultDismissIdle faultDismissPhase = iota
+	faultDismissPending
+	faultDismissRetrying
+	faultDismissForced
+)
+
+func (p faultDismissPhase) isPendingOrRetrying() bool {
+	return p == faultDismissPending || p == faultDismissRetrying
+}
+
+type overlayDirtyFlags uint16
 
 const (
 	ovDirtySpec overlayDirtyFlags = 1 << iota
@@ -109,6 +122,8 @@ const (
 	ovDirtyLayout
 	ovDirtySummary
 	ovDirtyPaint
+	ovDirtySemantics
+	ovDirtySubPaint
 )
 
 type overlayRejectCode uint8
@@ -128,6 +143,7 @@ const (
 	ovRejectMissingOnDismiss
 	ovRejectPassThroughConflict
 	ovRejectInvalidConsumeOutsideClick
+	ovRejectScrimRequiresModal
 )
 
 type overlayDiagSig struct {
@@ -136,10 +152,7 @@ type overlayDiagSig struct {
 }
 
 const (
-	ovFieldModal uint64 = 1 << iota
-	ovFieldScrim
-	ovFieldTrapFocus
-	ovFieldSurfacePolicy
+	ovFieldSurfacePolicy uint64 = 1 << iota
 )
 
 type overlaySnapshot struct {
@@ -165,7 +178,6 @@ type overlaySnapshot struct {
 	onDismiss             func(*Cx)
 	modal                 bool
 	scrim                 bool
-	trapFocus             bool
 	surfacePolicy         OverlaySurfacePolicy
 }
 
@@ -189,7 +201,6 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 		onDismiss:             spec.OnDismiss,
 		modal:                 spec.Modal,
 		scrim:                 spec.Scrim,
-		trapFocus:             spec.TrapFocus,
 		surfacePolicy:         spec.SurfacePolicy,
 	}
 	if spec.AnchorRect != nil {
@@ -205,15 +216,6 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 
 func (s overlaySnapshot) deferredFieldMask() uint64 {
 	var mask uint64
-	if s.modal {
-		mask |= ovFieldModal
-	}
-	if s.scrim {
-		mask |= ovFieldScrim
-	}
-	if s.trapFocus {
-		mask |= ovFieldTrapFocus
-	}
 	if s.surfacePolicy != OverlayInWindow {
 		mask |= ovFieldSurfacePolicy
 	}
@@ -243,7 +245,6 @@ func overlaySpecEqual(a, b overlaySnapshot) bool {
 		(a.onDismiss != nil) == (b.onDismiss != nil) &&
 		a.modal == b.modal &&
 		a.scrim == b.scrim &&
-		a.trapFocus == b.trapFocus &&
 		a.surfacePolicy == b.surfacePolicy
 }
 
@@ -270,8 +271,9 @@ var (
 	errOverlayMaxLayersExceeded          = errors.New("core: active overlay count exceeded maximum limit")
 	errOverlayConflictingTrigger         = errors.New("core: overlay cannot set both TriggerRef and TriggerNode")
 	errOverlayMissingOnDismiss           = errors.New("core: overlay dismiss options require OnDismiss")
-	errOverlayPassThroughConflict        = errors.New("core: pass-through overlay cannot enable FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
+	errOverlayPassThroughConflict        = errors.New("core: pass-through overlay cannot enable Modal, FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
 	errOverlayInvalidConsumeOutsideClick = errors.New("core: ConsumeOutsideClick requires DismissOnOutsideClick or Modal")
+	errOverlayScrimRequiresModal         = errors.New("core: overlay Scrim requires Modal")
 	errOverlayTopologyRestart            = errors.New("core: overlay topology restart")
 )
 
@@ -291,7 +293,7 @@ func (s overlaySnapshot) missingOnDismissMask() uint64 {
 	if s.dismissOnEscape {
 		mask |= 1 << 1
 	}
-	if s.consumeOutsideClick {
+	if s.consumeOutsideClick && !s.modal {
 		mask |= 1 << 2
 	}
 	return mask
@@ -308,6 +310,9 @@ func (s overlaySnapshot) passThroughConflictMask() uint64 {
 	if s.consumeOutsideClick {
 		mask |= 1 << 2
 	}
+	if s.modal {
+		mask |= 1 << 3
+	}
 	return mask
 }
 
@@ -323,6 +328,9 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 	if mask := s.deferredFieldMask(); mask != 0 {
 		return overlayDiagSig{code: ovRejectDeferredField, detail: mask},
 			fmt.Errorf("%w: mask=0x%x", errOverlayDeferredField, mask)
+	}
+	if s.scrim && !s.modal {
+		return overlayDiagSig{code: ovRejectScrimRequiresModal}, errOverlayScrimRequiresModal
 	}
 	if s.hasPosition && (!isFinite(s.position.X) || !isFinite(s.position.Y)) {
 		return overlayDiagSig{code: ovRejectInvalidPosition}, errOverlayInvalidPosition
@@ -374,10 +382,15 @@ const (
 	anchorInvalid anchorKind = iota
 	anchorResolved
 	anchorRootFallback
+	anchorModalViewportCenter
 	anchorDeferKnown
 	anchorDeferUnbound
 	anchorSelfRejected
 )
+
+func (k anchorKind) isResolved() bool {
+	return k == anchorResolved || k == anchorRootFallback || k == anchorModalViewportCenter
+}
 
 type anchorGeometry struct {
 	kind        anchorKind
@@ -495,11 +508,13 @@ func clampAxis(pos, size, limit float32) float32 {
 func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc reconcileContext) *RenderNode {
 	// Per 2a-Q6=A, direct interaction wrappers around Overlay(...) are ignored on the host slot.
 	rc.meta.pointerHandlers = nil
+	rc.meta.wheelHandlers = nil
 	rc.meta.contextMenuHandlers = nil
 	rc.meta.keyDownHandlers = nil
 	rc.meta.actionHandlers = nil
 	rc.meta.hasRoving = false
 	rc.meta.roving = RovingOptions{}
+	rc.meta.semantics = nil
 
 	node, migrated := t.matchCandidate(st, &rc, kindOverlay, nil, nil)
 	created := node == nil
@@ -527,13 +542,23 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	ov := c.overlay
 	prevSpec := ov.spec
 	ov.spec = elem.spec
+	ov.faultBoundaryID = elem.faultBoundaryID
 
-	t.applyNodeCommon(st, node, rc, nil, false, false, false, nil, migrated)
+	t.applyNodeCommon(st, node, rc, nil, elem.ownPrivate, false, false, nil, migrated)
 	ov.pendingParentMigrated = ov.pendingParentMigrated || migrated || rc.parentMigrated
 
 	specChanged := created || !overlaySpecEqual(prevSpec, ov.spec)
 	if specChanged {
 		ov.ovDirty |= ovDirtySpec
+		if prevSpec.passThrough != ov.spec.passThrough {
+			t.sem.dirty = true
+		}
+	}
+	if prevSpec.scrim != ov.spec.scrim || prevSpec.modal != ov.spec.modal {
+		ov.ovDirty |= ovDirtyPaint
+	}
+	if prevSpec.modal != ov.spec.modal {
+		t.markDirty(node, dirtyStyle)
 	}
 	// Re-evaluating the parent declaration always refreshes overlay content,
 	// matching Func semantics so closures capturing updated locals stay current.

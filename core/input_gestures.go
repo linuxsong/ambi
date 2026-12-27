@@ -143,8 +143,8 @@ func nodeHasDragHandler(n *RenderNode) bool {
 	return n != nil && n.cold != nil && n.cold.interact != nil && n.cold.interact.onDrag != nil
 }
 
-func nodeCanReceiveDrag(n *RenderNode) bool {
-	return nodeEligibleForPointer(n) && nodeHasDragHandler(n)
+func nodeCanReceiveDrag(t *treeStore, n *RenderNode) bool {
+	return nodeEligibleForPointer(t, n) && nodeHasDragHandler(n)
 }
 
 func hasNonNilContextMenuWrapper(wraps []ContextMenuHandler) bool {
@@ -164,12 +164,8 @@ func nodeHasContextMenuHandler(n *RenderNode) bool {
 	return ic.onContextMenu != nil || hasNonNilContextMenuWrapper(ic.wrapContextMenus)
 }
 
-func nodeVisibleRect(n *RenderNode) Rect {
-	geom := eventGeometryNode(n)
-	if geom == nil || geom.flags&flagHidden != 0 {
-		return Rect{}
-	}
-	return geom.bounds.Intersect(geom.clipRect)
+func nodeVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	return nodeWindowVisibleRect(tree, n)
 }
 
 func (r *inputRouter) postEventsLen() int {
@@ -186,7 +182,7 @@ func (r *inputRouter) findDragTarget(chain []NodeID) NodeID {
 	}
 	for _, id := range slices.Backward(chain) {
 		n := t.arena.resolve(id)
-		if nodeCanReceiveDrag(n) {
+		if nodeCanReceiveDrag(t, n) {
 			return n.id
 		}
 	}
@@ -201,7 +197,7 @@ func (r *inputRouter) initPendingDrag(sess *pointerSession, chain []NodeID, pos 
 	t := r.tree()
 	var localStart Point
 	if t != nil {
-		if bounds, valid := nodeLiveBounds(t.arena.resolve(dragTarget)); valid {
+		if bounds, valid := nodeLiveBounds(t, t.arena.resolve(dragTarget)); valid {
 			localStart = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
 		}
 	}
@@ -291,7 +287,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 			return
 		}
 		n := t.arena.resolve(sess.drag.targetID)
-		if !nodeCanReceiveDrag(n) {
+		if !nodeCanReceiveDrag(t, n) {
 			return
 		}
 		prevPos := sess.drag.lastPos
@@ -310,7 +306,7 @@ func (r *inputRouter) startDragAndMove(sessIdx int, ev PointerEvent) {
 	sess := &r.pointers[sessIdx]
 	dragTarget := sess.drag.targetID
 	targetNode := t.arena.resolve(dragTarget)
-	if !nodeCanReceiveDrag(targetNode) {
+	if !nodeCanReceiveDrag(t, targetNode) {
 		sess.drag = pointerDrag{}
 		return
 	}
@@ -347,7 +343,7 @@ func (r *inputRouter) startDragAndMove(sessIdx int, ev PointerEvent) {
 		return
 	}
 	targetNode = t.arena.resolve(dragTarget)
-	if !nodeCanReceiveDrag(targetNode) {
+	if !nodeCanReceiveDrag(t, targetNode) {
 		return
 	}
 	sess.drag.lastPos = ev.Position
@@ -368,7 +364,7 @@ func (r *inputRouter) invokeDrag(
 	delta Point,
 	translation Point,
 ) {
-	bounds, valid := nodeLiveBounds(n)
+	bounds, valid := nodeLiveBounds(t, n)
 	ev := DragEvent{
 		Phase:       phase,
 		PointerType: typ,
@@ -425,7 +421,7 @@ func (r *inputRouter) tryDeliverDragEnd(drag *upDragState, ev PointerEvent) {
 		return
 	}
 	n := t.arena.resolve(drag.targetID)
-	if !nodeCanReceiveDrag(n) {
+	if !nodeCanReceiveDrag(t, n) {
 		return
 	}
 	drag.delivered = true
@@ -461,14 +457,14 @@ func (r *inputRouter) retireSessionDrag(batch retireBatch, s *pointerSession, t 
 	}
 	n := t.arena.resolve(s.drag.targetID)
 	if s.drag.state == dragPending {
-		if !nodeCanReceiveDrag(n) {
+		if !nodeCanReceiveDrag(t, n) {
 			s.drag = pointerDrag{}
 		}
 		return batch
 	}
 	preSnap, hadSnap := r.lookupPreFrameSnapshot(s.drag.targetID)
 	droppedHandler := hadSnap && preSnap.hasDragHandler() && !nodeHasDragHandler(n)
-	if nodeEligibleForPointer(n) && !droppedHandler {
+	if nodeEligibleForPointer(t, n) && !droppedHandler {
 		return batch
 	}
 	d := s.drag
@@ -496,7 +492,7 @@ func (r *inputRouter) retireSessionSecondary(s *pointerSession, t *treeStore) {
 	// both must survive until the physical matching Up, a new Down on the same button,
 	// Cancel, or retireAll.
 	for i := range s.secondary.pending {
-		if s.secondary.pending[i].active && !nodeEligibleForPointer(t.arena.resolve(s.secondary.pending[i].anchorID)) {
+		if s.secondary.pending[i].active && !nodeEligibleForPointer(t, t.arena.resolve(s.secondary.pending[i].anchorID)) {
 			s.secondary.pending[i] = contextMenuPending{}
 		}
 	}
@@ -537,8 +533,8 @@ func (r *inputRouter) deliverDeferredDragCancel(ob dragCancelObligation) {
 	}
 	t := r.tree()
 	if ob.livePref && t != nil {
-		if n := t.arena.resolve(ob.targetID); nodeCanReceiveDrag(n) {
-			if bounds, valid := nodeLiveBounds(n); valid {
+		if n := t.arena.resolve(ob.targetID); nodeCanReceiveDrag(t, n) {
+			if bounds, valid := nodeLiveBounds(t, n); valid {
 				ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
 				ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
 			}
@@ -625,7 +621,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 	if t == nil {
 		return false
 	}
-	anchorRect := nodeVisibleRect(t.arena.resolve(anchorID))
+	anchorRect := nodeVisibleRect(t, t.arena.resolve(anchorID))
 	prevPhase, prevBtn := r.activePhase, r.activeButton
 	r.activePhase = 0
 	r.activeButton = PointerButtonNone
@@ -639,9 +635,9 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			return false
 		}
 		n := t.arena.resolve(id)
-		eligible := nodeEligibleForPointer(n)
-		if source == ContextMenuKeyboard {
-			eligible = nodeEligibleForKeyOrAction(n)
+		eligible := nodeEligibleForPointer(t, n)
+		if source == ContextMenuKeyboard || source == ContextMenuSemantic {
+			eligible = nodeEligibleForKeyInput(t, n)
 		}
 		if !eligible || !nodeHasContextMenuHandler(n) {
 			continue
@@ -659,7 +655,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			AnchorRect: anchorRect,
 			Position:   pos,
 		}
-		if bounds, valid := nodeLiveBounds(n); valid {
+		if bounds, valid := nodeLiveBounds(t, n); valid {
 			ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
 		}
 		if r.invokeNodeContextMenu(t, n, ev, onMenu, wraps) {

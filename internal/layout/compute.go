@@ -240,9 +240,6 @@ func computeScrollableOverflowContribution(location Point[float32], size Size[fl
 	if propagatesY {
 		endHeight = f32Max(size.Height, scrollableOverflowRect.Bottom)
 	}
-	if endWidth <= 0 || endHeight <= 0 {
-		return Rect[float32]{}
-	}
 	var startX, startY float32
 	if propagatesX {
 		startX = f32Min(0, scrollableOverflowRect.Left)
@@ -250,16 +247,29 @@ func computeScrollableOverflowContribution(location Point[float32], size Size[fl
 	if propagatesY {
 		startY = f32Min(0, scrollableOverflowRect.Top)
 	}
-	contribution := Rect[float32]{
-		Left:   location.X + startX,
-		Right:  location.X + endWidth,
-		Top:    location.Y + startY,
-		Bottom: location.Y + endHeight,
+	// Evaluate each axis independently so a zero forward extent on one axis
+	// never discards negative overflow on the other axis.
+	hasX := endWidth > 0 || startX < 0
+	hasY := endHeight > 0 || startY < 0
+	if !hasX && !hasY {
+		return Rect[float32]{}
 	}
-	if parentIsScrollContainer && (contribution.Right <= 0 || contribution.Bottom <= 0) {
-		// Taffy's forward extent excludes boxes wholly before the origin.
-		// Keep their inline-start edge for ambi's signed scroll range.
-		return Rect[float32]{Left: contribution.Left}
+	var contribution Rect[float32]
+	if hasX {
+		contribution.Left = location.X + startX
+		contribution.Right = location.X + endWidth
+	}
+	if hasY {
+		contribution.Top = location.Y + startY
+		contribution.Bottom = location.Y + endHeight
+	}
+	if parentIsScrollContainer {
+		return Rect[float32]{
+			Left:   f32Min(0, contribution.Left),
+			Right:  f32Max(0, contribution.Right),
+			Top:    f32Min(0, contribution.Top),
+			Bottom: f32Max(0, contribution.Bottom),
+		}
 	}
 	return contribution
 }

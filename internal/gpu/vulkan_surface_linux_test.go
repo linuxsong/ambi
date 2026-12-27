@@ -74,12 +74,10 @@ func TestVulkanSurfaceXlibEndToEnd(t *testing.T) {
 
 	// Dual-thread resize check (UI thread resizes X window while render thread renders).
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		x.resize(target.XDisplay, target.XWindow, 96, 80)
 		x.sync(target.XDisplay, 0)
-	}()
+	})
 	wg.Wait()
 	if err := s.Configure(96, 80); err != nil {
 		c.Close()

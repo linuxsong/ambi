@@ -846,7 +846,6 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 }
 
 func findReusableSlot(slots []acquireSlot, completed uint64) (slotIdx int, minWaitIdx int) {
-	slotIdx = -1
 	minWaitIdx = -1
 	var minWaitSeq uint64
 	for i := range slots {

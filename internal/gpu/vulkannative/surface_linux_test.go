@@ -17,7 +17,7 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func newFakeWSIVulkan(imgCount int) *fakeVulkanState {
+func newFakeWSIVulkan() *fakeVulkanState {
 	f := newDefaultFakeVulkan()
 	f.instanceExts = []string{
 		vkExtDebugUtilsName,
@@ -43,7 +43,7 @@ func newFakeWSIVulkan(imgCount int) *fakeVulkanState {
 		{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
 	}
 	f.surfacePresentModes = []uint32{vkPresentModeFIFOKHR}
-	f.swapchainImgCount = imgCount
+	f.swapchainImgCount = 2
 	return f
 }
 
@@ -103,7 +103,7 @@ func recordMinimalDrawCmd(t *testing.T, d *Device, tex webgpu.Texture, format we
 
 func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 	t.Run("compatible_surface_nil_8_vs_6_templates", func(t *testing.T) {
-		fakeWSI := newFakeWSIVulkan(2)
+		fakeWSI := newFakeWSIVulkan()
 		dev, rep, err := openFakeWSIDevice(t, fakeWSI, OpenOptions{}, true)
 		if err != nil {
 			t.Fatal(err)
@@ -122,7 +122,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 		dev.Close()
 
 		// Instance has Xlib WSI, device lacks VK_KHR_swapchain -> 6 templates, no swapchain ext.
-		fakeNoDev := newFakeWSIVulkan(2)
+		fakeNoDev := newFakeWSIVulkan()
 		fakeNoDev.physDevices[2].extensions = nil
 		dev2, rep2, err := openFakeWSIDevice(t, fakeNoDev, OpenOptions{}, false)
 		if err != nil {
@@ -154,7 +154,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 			{Kind: platform.SurfaceXlib, XDisplay: 0, XWindow: 1},
 			{Kind: platform.SurfaceXlib, XDisplay: 1, XWindow: 0},
 		} {
-			fake := newFakeWSIVulkan(2)
+			fake := newFakeWSIVulkan()
 			_, rep, err := openFakeWSIDevice(t, fake, OpenOptions{CompatibleSurface: &bad}, false)
 			if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface || rep.ErrorStage != webgpu.StageSurface {
 				t.Fatalf("bad target %+v: stage=(%v,%v) err=%v", bad, st, ok, err)
@@ -169,7 +169,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 		}
 
 		// Probe surface creation failure returns StageSurface.
-		fakeFailSurf := newFakeWSIVulkan(2)
+		fakeFailSurf := newFakeWSIVulkan()
 		fakeFailSurf.failCreateXlibSurface = vkErrorOutOfHostMemory
 		_, _, err = openFakeWSIDevice(t, fakeFailSurf, OpenOptions{CompatibleSurface: &target}, false)
 		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
@@ -177,7 +177,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 		}
 
 		// Early exit destroys probeSurface before destroyInstance (LIFO, VUID-00629).
-		fakeEarly := newFakeWSIVulkan(2)
+		fakeEarly := newFakeWSIVulkan()
 		fakeEarly.failEnumPhys = vkErrorOutOfHostMemory
 		_, _, err = openFakeWSIDevice(t, fakeEarly, OpenOptions{CompatibleSurface: &target}, false)
 		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter {
@@ -192,7 +192,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 
 	t.Run("multi_gpu_and_multiple_graphics_queue_families", func(t *testing.T) {
 		target := testXlibTarget()
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		// Card 0x33 lacks VK_KHR_swapchain; Card 0x44 has swapchain and only gfx family 1 supports surface.
 		fake.physDevices[2].extensions = nil
 		fake.physDevices = append(fake.physDevices, fakePhysDevice{
@@ -219,7 +219,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 		}
 
 		// All candidates incompatible -> StageAdapter + ErrNoAdapter.
-		fakeNone := newFakeWSIVulkan(2)
+		fakeNone := newFakeWSIVulkan()
 		fakeNone.surfaceSupportFunc = func(_ uintptr, _ uint32, _ uint64) (uint32, int32) { return 0, vkSuccess }
 		_, _, err = openFakeWSIDevice(t, fakeNone, OpenOptions{CompatibleSurface: &target}, false)
 		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter || !errors.Is(err, webgpu.ErrNoAdapter) {
@@ -242,7 +242,7 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 			t.Fatalf("stage=(%v,%v)", st, ok)
 		}
 
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -268,7 +268,7 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 	})
 
 	t.Run("surface_capabilities_filtering_and_errors", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -369,7 +369,7 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 	})
 
 	t.Run("configure_validation_resize_retire_and_races", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -507,7 +507,7 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 
 func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 	t.Run("recovery_from_minimized_and_need_recreate", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -595,7 +595,7 @@ func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				fake := newFakeWSIVulkan(2)
+				fake := newFakeWSIVulkan()
 				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 				if err != nil {
 					t.Fatal(err)
@@ -632,7 +632,7 @@ func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 	})
 
 	t.Run("acquire_slot_reset_order_path_a_wait_recheck_and_oob_index", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		fake.semManual = true
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{MaxInFlight: 2}, false)
 		if err != nil {
@@ -762,7 +762,7 @@ func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 	})
 
 	t.Run("detached_and_view_unbind_guards_all_entrypoints", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -878,7 +878,7 @@ func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 
 func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 	t.Run("pure_and_extended_paths_draw0_preinit_and_multi_surface_reject", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{MaxInFlight: 2}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1178,7 +1178,7 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 	})
 
 	t.Run("present_statuses_bare_present_path_ab_and_6step_order", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1273,7 +1273,7 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 	})
 
 	t.Run("retire_active_bundle_converges_completion_and_signals_wakeup", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		fake.semManual = true
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
@@ -1321,7 +1321,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 	t.Run("wsi_orphaned_blocks_all_4_entrypoints_and_close_destroy", func(t *testing.T) {
 		for _, mode := range []string{"retire_qwi_oom", "retire_fence_timeout", "acquire_fence_timeout"} {
 			t.Run(mode, func(t *testing.T) {
-				fake := newFakeWSIVulkan(2)
+				fake := newFakeWSIVulkan()
 				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 				if err != nil {
 					t.Fatal(err)
@@ -1334,16 +1334,17 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 					Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 32, Height: 32,
 				})
 				s := dev.handles[uint64(surf)].(*surfaceRes)
-				if mode == "retire_qwi_oom" {
+				switch mode {
+				case "retire_qwi_oom":
 					tView, _ := dev.CurrentTexture(surf)
 					_ = dev.CreateTextureView(tView)
 					fake.failQueueWaitIdle = vkErrorOutOfHostMemory
 					dev.UnconfigureSurface(surf)
-				} else if mode == "retire_fence_timeout" {
+				case "retire_fence_timeout":
 					s.activeBundle.acquireSlots[0].fenceArmed = true
 					fake.failWaitForFences = vkTimeout
 					dev.UnconfigureSurface(surf)
-				} else {
+				default:
 					s.activeBundle.acquireSlots[0].fenceArmed = true
 					s.activeBundle.acquireSlots[0].waitSeq = 1
 					dev.timeline.completedSeq.Store(1)
@@ -1379,7 +1380,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		}
 
 		// Overlay DEVICE_LOST on wsiOrphaned -> Close() still skips drainAllOnLostLocked and all vkDestroy*.
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1398,7 +1399,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		}
 
 		// Present DEVICE_LOST latches native hardware loss.
-		fakeP := newFakeWSIVulkan(2)
+		fakeP := newFakeWSIVulkan()
 		devP, _, err := openFakeWSIDevice(t, fakeP, OpenOptions{}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1421,7 +1422,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 
 		// Acquire waitForFences / resetFences / acquireNextImageKHR / retire DEVICE_LOST latch native loss.
 		for _, kind := range []string{"wait_fence", "reset_fence", "acquire", "retire_qwi", "retire_fence"} {
-			fakeF := newFakeWSIVulkan(2)
+			fakeF := newFakeWSIVulkan()
 			devF, _, err := openFakeWSIDevice(t, fakeF, OpenOptions{}, false)
 			if err != nil {
 				t.Fatal(err)
@@ -1466,7 +1467,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		// without recreating a swapchain or overwriting s.state to surfaceLost.
 		for _, path := range []string{"configure_normal", "configure_same_shape_degraded", "recover_normal", "recover_degraded"} {
 			t.Run("retire_unusable_guard_"+path, func(t *testing.T) {
-				fakeU := newFakeWSIVulkan(2)
+				fakeU := newFakeWSIVulkan()
 				devU, _, err := openFakeWSIDevice(t, fakeU, OpenOptions{}, false)
 				if err != nil {
 					t.Fatal(err)
@@ -1523,7 +1524,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 
 	t.Run("soft_loss_idle_clean_close_vs_oom_orphan", func(t *testing.T) {
 		// Idle soft loss: Close() drains cleanly with 0 leak and never advances completedSeq.
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		fake.semManual = true
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 		if err != nil {
@@ -1563,7 +1564,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		}
 
 		// Soft loss + vkDeviceWaitIdle OOM with unresolved in-flight work -> controlled orphan (#102).
-		fake2 := newFakeWSIVulkan(2)
+		fake2 := newFakeWSIVulkan()
 		fake2.semManual = true
 		dev2, _, err := openFakeWSIDevice(t, fake2, OpenOptions{}, false)
 		if err != nil {
@@ -1586,7 +1587,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		}
 
 		// Soft loss + vkDeviceWaitIdle OOM BUT timeline counter confirms completion -> clean retire without advancing completedSeq.
-		fake3 := newFakeWSIVulkan(2)
+		fake3 := newFakeWSIVulkan()
 		fake3.semManual = true
 		dev3, _, err := openFakeWSIDevice(t, fake3, OpenOptions{}, false)
 		if err != nil {
@@ -1612,7 +1613,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 	})
 
 	t.Run("fake_wsi_active_race_check", func(t *testing.T) {
-		fake := newFakeWSIVulkan(2)
+		fake := newFakeWSIVulkan()
 		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{MaxInFlight: 2}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1626,9 +1627,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 		})
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -1640,7 +1639,7 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 					_ = dev.CompletedSeq()
 				}
 			}
-		}()
+		})
 		for range 32 {
 			tex, st := dev.CurrentTexture(surf)
 			if tex == 0 || st != webgpu.SurfaceStatusOptimal {
@@ -1869,14 +1868,12 @@ func TestSurfaceXlibLavapipeValidationAndPixels(t *testing.T) {
 	// Concurrent stress sanity check under -race.
 	var wg sync.WaitGroup
 	var done atomic.Bool
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for !done.Load() {
 			_ = dev.Fault()
 			_ = dev.DeviceLost()
 		}
-	}()
+	})
 	done.Store(true)
 	wg.Wait()
 }

@@ -531,7 +531,6 @@ type fakeVulkanState struct {
 	presentModesCalls      int
 	surfaceCapsCalls       int
 	wsiBinarySems          map[uint64]bool
-	enableDefaultWSI       bool
 }
 
 type fakePhysDevice struct {

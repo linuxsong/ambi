@@ -174,15 +174,16 @@ func (b *tablePlanBuilder) visitChild(c *platform.AXNode, inDataList bool, depth
 
 func (b *tablePlanBuilder) addRow(row *platform.AXNode, inDataList bool) {
 	headings, cells := tableCellCounts(row)
+	totalCells := saturatingAdd(headings, cells)
 	isHeader := b.plan.DataList == nil && headings > 0
 	var pos CellPos
 	if isHeader {
 		pos = CellPos{HasRow: true, Row: b.plan.HeaderCount}
 		b.plan.HeaderCount++
-		b.headerCols = max(b.headerCols, headings)
+		b.headerCols = max(b.headerCols, totalCells)
 		b.recordColumnHeaders(row, pos)
 	} else {
-		b.realizedCols = max(b.realizedCols, cells)
+		b.realizedCols = max(b.realizedCols, totalCells)
 		if inDataList && b.plan.TrackSelection && row.Selected && row.ID != "" {
 			b.selectedCount++
 			b.singleSelID = row.ID
@@ -198,10 +199,13 @@ func (b *tablePlanBuilder) addRow(row *platform.AXNode, inDataList bool) {
 func (b *tablePlanBuilder) recordColumnHeaders(row *platform.AXNode, rowPos CellPos) {
 	colSeq := 0
 	for _, part := range row.Children {
-		if part == nil || part.Role != "columnheader" {
+		if part == nil || !IsTableCellRole(part.Role) {
 			continue
 		}
 		pos := NextCellPos(rowPos, part, &colSeq, 1, 1, nil)
+		if part.Role != "columnheader" {
+			continue
+		}
 		if b.plan.ColumnHeaderIndices == nil {
 			b.plan.ColumnHeaderIndices = make(map[*platform.AXNode]int)
 		}
@@ -218,11 +222,11 @@ func (b *tablePlanBuilder) finalize(table *platform.AXNode) TablePlan {
 			continue
 		}
 		if !tc.IsHeader {
-			rowIdx := b.plan.HeaderCount + dataSeq
+			rowIdx := saturatingAdd(b.plan.HeaderCount, dataSeq)
 			if tc.Node.RowIndex != nil && *tc.Node.RowIndex >= 0 {
 				rowIdx = *tc.Node.RowIndex
 			} else if tc.Node.Index != nil && *tc.Node.Index >= 0 {
-				rowIdx = b.plan.HeaderCount + *tc.Node.Index
+				rowIdx = saturatingAdd(b.plan.HeaderCount, *tc.Node.Index)
 			}
 			tc.RowPos = CellPos{HasRow: true, Row: rowIdx}
 			dataSeq++
@@ -232,7 +236,7 @@ func (b *tablePlanBuilder) finalize(table *platform.AXNode) TablePlan {
 		}
 		b.plan.RowPos[tc.Node] = tc.RowPos
 	}
-	observedRows := b.plan.HeaderCount + dataSeq
+	observedRows := saturatingAdd(b.plan.HeaderCount, dataSeq)
 	observedCols := max(b.headerCols, b.realizedCols)
 	b.plan.ColumnCount = b.resolveColCount(table, observedCols)
 	b.plan.RowCount = b.resolveRowCount(table, observedRows)
@@ -265,7 +269,7 @@ func (b *tablePlanBuilder) resolveRowCount(table *platform.AXNode, observedRows 
 		return max(*table.Count, observedRows)
 	}
 	if b.plan.DataList != nil && b.plan.DataList.Count != nil && *b.plan.DataList.Count >= 0 {
-		return max(b.plan.HeaderCount+*b.plan.DataList.Count, observedRows)
+		return max(saturatingAdd(b.plan.HeaderCount, *b.plan.DataList.Count), observedRows)
 	}
 	return observedRows
 }
@@ -299,6 +303,9 @@ func NextCellPos(parentRow CellPos, cell *platform.AXNode, colSeq *int, rowSpan,
 	if cell.RowIndex != nil && *cell.RowIndex >= 0 {
 		rowIdx = *cell.RowIndex
 		hasRow = true
+	}
+	if hasRow && rowIdx < 0 {
+		rowIdx = 0
 	}
 	colIdx := 0
 	if colSeq != nil && *colSeq >= 0 {

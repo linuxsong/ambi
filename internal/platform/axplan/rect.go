@@ -5,13 +5,6 @@ type Rect struct {
 	X, Y, W, H float32
 }
 
-func cleanFinite32(v float32) float32 {
-	if !isFinite64(float64(v)) {
-		return 0
-	}
-	return v
-}
-
 // CleanRect sanitizes (x, y, w, h) by rejecting NaN, Inf, non-positive sizes,
 // and coordinates whose far edge overflows float32.
 func CleanRect(x, y, w, h float32) (Rect, bool) {
@@ -52,13 +45,23 @@ func ClipRect(r, clip Rect) (Rect, bool) {
 }
 
 // EnterScroller transitions clip and accumulated scroll offset into a scroll
-// container's content space (ADR-096, ADR-136 §4.6). When curHasClip is false,
-// nodeRect itself seeds the child clip. Non-finite shifts sanitize to 0.
+// container's content space (ADR-096, ADR-136 §4.6, D4640). When curHasClip is
+// false, nodeRect itself seeds the child clip. If shiftX, shiftY, dx, dy, or
+// the accumulated offset (dx+shiftX, dy+shiftY) is non-finite (including
+// float32 overflow), EnterScroller fails closed by returning (Rect{}, false,
+// 0, 0). Callers must keep propagating curHasClip=true and curClip=Rect{} into
+// descendants of an invisible subtree so nested child scrollers cannot
+// resurrect visibility.
 func EnterScroller(nodeRect Rect, shiftX, shiftY float32, curClip Rect, curHasClip bool, dx, dy float32) (childClip Rect, childVisible bool, nextDX, nextDY float32) {
-	sx := cleanFinite32(shiftX)
-	sy := cleanFinite32(shiftY)
-	nextDX = cleanFinite32(dx + sx)
-	nextDY = cleanFinite32(dy + sy)
+	if !isFinite64(float64(shiftX)) || !isFinite64(float64(shiftY)) ||
+		!isFinite64(float64(dx)) || !isFinite64(float64(dy)) {
+		return Rect{}, false, 0, 0
+	}
+	nextDX = dx + shiftX
+	nextDY = dy + shiftY
+	if !isFinite64(float64(nextDX)) || !isFinite64(float64(nextDY)) {
+		return Rect{}, false, 0, 0
+	}
 
 	var visRect Rect
 	var vis bool
@@ -70,6 +73,9 @@ func EnterScroller(nodeRect Rect, shiftX, shiftY float32, curClip Rect, curHasCl
 	if !vis {
 		return Rect{}, false, nextDX, nextDY
 	}
-	childClip, childVisible = CleanRect(visRect.X-sx, visRect.Y-sy, visRect.W, visRect.H)
+	childClip, childVisible = CleanRect(visRect.X-shiftX, visRect.Y-shiftY, visRect.W, visRect.H)
+	if !childVisible {
+		return Rect{}, false, 0, 0
+	}
 	return childClip, childVisible, nextDX, nextDY
 }

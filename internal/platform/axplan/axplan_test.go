@@ -250,25 +250,66 @@ func TestPlanTableDepthLimitAndCycleGuard(t *testing.T) {
 		t.Fatalf("dataList past MaxTableWalkDepth expected RowCount=0, got %d", limitPlan.RowCount)
 	}
 
-	// Exceeding MaxTableWalkDepth stops descent without stack overflow.
+	// Exceeding MaxTableWalkDepth (257 wrappers) stops descent without stack overflow.
 	deep := &platform.AXNode{ID: "deep-row", Role: "row"}
 	cur := deep
-	for range axplan.MaxTableWalkDepth + 5 {
+	for range axplan.MaxTableWalkDepth + 1 {
 		cur = &platform.AXNode{Role: "group", Children: []*platform.AXNode{cur}}
 	}
 	deepPlan := axplan.PlanTable(&platform.AXNode{Role: "table", Children: []*platform.AXNode{cur}})
 	if deepPlan.RowCount != 0 {
-		t.Fatalf("depth > MaxTableWalkDepth expected RowCount=0, got %d", deepPlan.RowCount)
+		t.Fatalf("depth == MaxTableWalkDepth+1 expected RowCount=0, got %d", deepPlan.RowCount)
 	}
 
-	// Exactly MaxTableWalkDepth wrapper levels still finds the row.
+	// Exactly MaxTableWalkDepth (256 wrappers) still finds the row.
 	exact := &platform.AXNode{ID: "ok-row", Role: "row"}
-	for range axplan.MaxTableWalkDepth - 1 {
+	for range axplan.MaxTableWalkDepth {
 		exact = &platform.AXNode{Role: "group", Children: []*platform.AXNode{exact}}
 	}
 	okPlan := axplan.PlanTable(&platform.AXNode{Role: "table", Children: []*platform.AXNode{exact}})
 	if okPlan.RowCount != 1 {
 		t.Fatalf("depth == MaxTableWalkDepth expected RowCount=1, got %d", okPlan.RowCount)
+	}
+}
+
+func TestPlanTableMixedHeaderAndDataRow(t *testing.T) {
+	h1 := &platform.AXNode{ID: "h1", Role: "columnheader"}
+	h2 := &platform.AXNode{ID: "h2", Role: "columnheader"}
+	mixedHeader := &platform.AXNode{
+		ID:       "hr",
+		Role:     "row",
+		Children: []*platform.AXNode{{Role: "gridcell"}, nil, {Role: "statictext"}, h1, h2},
+	}
+	dataRow := &platform.AXNode{
+		ID:       "dr",
+		Role:     "row",
+		Children: []*platform.AXNode{{Role: "cell"}, {Role: "cell"}, {Role: "cell"}, {Role: "columnheader"}},
+	}
+	table := &platform.AXNode{
+		Role: "table",
+		Children: []*platform.AXNode{
+			mixedHeader,
+			{Role: "list", Children: []*platform.AXNode{dataRow}},
+		},
+	}
+	plan := axplan.PlanTable(table)
+	if plan.HeaderCount != 1 {
+		t.Fatalf("HeaderCount = %d, want 1", plan.HeaderCount)
+	}
+	if plan.ColumnCount != 4 {
+		t.Fatalf("ColumnCount = %d, want 4 (headings+cells on data row)", plan.ColumnCount)
+	}
+	if len(plan.ColumnHeaders) != 2 || plan.ColumnHeaderIndices[h1] != 1 || plan.ColumnHeaderIndices[h2] != 2 {
+		t.Fatalf("mixed header indices = %+v (headers=%d), want h1=1 h2=2", plan.ColumnHeaderIndices, len(plan.ColumnHeaders))
+	}
+
+	// Verify header-only mixed row also counts leading non-columnheader cells.
+	hdrOnly := axplan.PlanTable(&platform.AXNode{
+		Role:     "table",
+		Children: []*platform.AXNode{mixedHeader},
+	})
+	if hdrOnly.ColumnCount != 3 {
+		t.Fatalf("mixed header-only ColumnCount = %d, want 3", hdrOnly.ColumnCount)
 	}
 }
 
@@ -308,22 +349,27 @@ func TestNextCellPosSpansAndOverflow(t *testing.T) {
 	colSeq = math.MaxInt - 1
 	edgeSpans := []axplan.CellSpan{}
 	pMax := axplan.NextCellPos(axplan.CellPos{HasRow: true, Row: math.MaxInt}, &platform.AXNode{Role: "cell"}, &colSeq, math.MaxInt, math.MaxInt, &edgeSpans)
-	if pMax.Col != math.MaxInt-1 || colSeq != math.MaxInt {
+	if pMax != (axplan.CellPos{HasRow: true, HasCol: true, Row: math.MaxInt, Col: math.MaxInt - 1}) || colSeq != math.MaxInt {
 		t.Fatalf("pMax = %+v colSeq=%d", pMax, colSeq)
 	}
-	if edgeSpans[0].RowEnd != math.MaxInt || edgeSpans[0].ColEnd != math.MaxInt {
-		t.Fatalf("saturated span = %+v", edgeSpans[0])
+	wantEdge0 := axplan.CellSpan{RowStart: math.MaxInt, RowEnd: math.MaxInt, ColStart: math.MaxInt - 1, ColEnd: math.MaxInt}
+	if len(edgeSpans) != 1 || edgeSpans[0] != wantEdge0 {
+		t.Fatalf("saturated span = %+v, want %+v", edgeSpans, wantEdge0)
 	}
 	colSeq = math.MaxInt - 1
 	pSat := axplan.NextCellPos(axplan.CellPos{HasRow: true, Row: math.MaxInt}, &platform.AXNode{Role: "cell"}, &colSeq, 1, 1, &edgeSpans)
-	if pSat.Col != math.MaxInt {
+	if pSat != (axplan.CellPos{HasRow: true, HasCol: true, Row: math.MaxInt, Col: math.MaxInt}) {
 		t.Fatalf("skipping saturated span = %+v, want Col=MaxInt", pSat)
 	}
-	// Negative start and span inputs saturate cleanly without underflow.
+	// Negative start and span inputs clamp cleanly to zero without underflow.
 	colSeq = -3
 	negPos := axplan.NextCellPos(axplan.CellPos{HasRow: true, Row: -1}, &platform.AXNode{Role: "cell"}, &colSeq, 2, 2, &edgeSpans)
-	if negPos.Col != 0 || colSeq != 2 {
-		t.Fatalf("negative start pos = %+v colSeq=%d", negPos, colSeq)
+	if negPos != (axplan.CellPos{HasRow: true, HasCol: true, Row: 0, Col: 0}) || colSeq != 2 {
+		t.Fatalf("negative start pos = %+v colSeq=%d, want Row=0 Col=0 colSeq=2", negPos, colSeq)
+	}
+	wantEdge1 := axplan.CellSpan{RowStart: 0, RowEnd: 1, ColStart: 0, ColEnd: 1}
+	if len(edgeSpans) != 2 || edgeSpans[1] != wantEdge1 {
+		t.Fatalf("clamped span = %+v, want %+v", edgeSpans, wantEdge1)
 	}
 }
 
@@ -334,34 +380,39 @@ func TestPredicates(t *testing.T) {
 		t.Fatal("HasAction mismatch")
 	}
 
-	// SameActionTarget (including ReadOnly mismatch).
+	// SameActionTarget rejects nil and every single-field mutation.
 	base := &platform.AXNode{ID: "t1", Role: "textfield", Actions: []string{"set_value"}}
 	same := &platform.AXNode{ID: "t1", Role: "textfield", Actions: []string{"set_value"}}
 	if !axplan.SameActionTarget(base, same) {
 		t.Fatal("identical targets should match")
 	}
-	diffRO := *same
-	diffRO.ReadOnly = true
-	if axplan.SameActionTarget(base, &diffRO) {
-		t.Fatal("ReadOnly mismatch must return false")
-	}
-	diffDis := *same
-	diffDis.Disabled = true
-	if axplan.SameActionTarget(base, &diffDis) {
-		t.Fatal("Disabled target must return false")
-	}
-	diffBusy := *same
-	diffBusy.Busy = true
-	if axplan.SameActionTarget(base, &diffBusy) {
-		t.Fatal("Busy mismatch must return false")
-	}
-	diffModal := *same
-	diffModal.Modal = true
-	if axplan.SameActionTarget(base, &diffModal) {
-		t.Fatal("Modal mismatch must return false")
-	}
-	if axplan.SameActionTarget(nil, base) {
+	if axplan.SameActionTarget(nil, base) || axplan.SameActionTarget(base, nil) {
 		t.Fatal("nil target must return false")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(a, b *platform.AXNode)
+	}{
+		{"id", func(_, b *platform.AXNode) { b.ID = "t2" }},
+		{"role", func(_, b *platform.AXNode) { b.Role = "searchbox" }},
+		{"read_only", func(_, b *platform.AXNode) { b.ReadOnly = true }},
+		{"disabled_a", func(a, _ *platform.AXNode) { a.Disabled = true }},
+		{"disabled_b", func(_, b *platform.AXNode) { b.Disabled = true }},
+		{"busy", func(_, b *platform.AXNode) { b.Busy = true }},
+		{"secure", func(_, b *platform.AXNode) { b.Secure = true }},
+		{"editable", func(_, b *platform.AXNode) { b.Editable = true }},
+		{"modal", func(_, b *platform.AXNode) { b.Modal = true }},
+		{"multiline", func(_, b *platform.AXNode) { b.Multiline = true }},
+		{"highlightable", func(_, b *platform.AXNode) { b.HighlightableSuggestion = true }},
+		{"actions_len", func(_, b *platform.AXNode) { b.Actions = []string{"set_value", "focus"} }},
+		{"actions_elem", func(_, b *platform.AXNode) { b.Actions = []string{"focus"} }},
+	} {
+		a := *base
+		b := *same
+		tc.mutate(&a, &b)
+		if axplan.SameActionTarget(&a, &b) {
+			t.Fatalf("SameActionTarget mutation %q must return false", tc.name)
+		}
 	}
 
 	// IsInteractiveList excludes dynamic Selected state.
@@ -546,19 +597,45 @@ func TestRectMath(t *testing.T) {
 		t.Fatal("invalid clip must be invisible")
 	}
 
-	// EnterScroller without existing clip seeds from nodeRect; non-finite shift sanitizes to 0.
-	clip, vis, nx, ny := axplan.EnterScroller(axplan.Rect{X: 10, Y: 20, W: 100, H: 50}, -5, inf, axplan.Rect{}, false, 2, 3)
-	if !vis || clip != (axplan.Rect{X: 15, Y: 20, W: 100, H: 50}) || nx != -3 || ny != 3 {
+	// EnterScroller without existing clip seeds from nodeRect when all offsets are finite.
+	clip, vis, nx, ny := axplan.EnterScroller(axplan.Rect{X: 10, Y: 20, W: 100, H: 50}, -5, 4, axplan.Rect{}, false, 2, 3)
+	if !vis || clip != (axplan.Rect{X: 15, Y: 16, W: 100, H: 50}) || nx != -3 || ny != 7 {
 		t.Fatalf("EnterScroller unclipped = (%+v, %v, %v, %v)", clip, vis, nx, ny)
+	}
+	// D4640 DE-1: non-finite shifts, incoming offsets, or float32 sum overflow fail closed.
+	for _, tc := range []struct {
+		name           string
+		sx, sy, dx, dy float32
+	}{
+		{"nan_shift_x", nan, 0, 0, 0},
+		{"inf_shift_y", 0, inf, 0, 0},
+		{"nan_dx", 0, 0, nan, 0},
+		{"inf_dy", 0, 0, 0, inf},
+		{"overflow_dx_sum", math.MaxFloat32, 0, math.MaxFloat32, 0},
+		{"overflow_dy_sum", 0, -math.MaxFloat32, 0, -math.MaxFloat32},
+	} {
+		clip, vis, nx, ny = axplan.EnterScroller(axplan.Rect{X: 10, Y: 20, W: 100, H: 50}, tc.sx, tc.sy, axplan.Rect{}, false, tc.dx, tc.dy)
+		if vis || clip != (axplan.Rect{}) || nx != 0 || ny != 0 {
+			t.Fatalf("EnterScroller(%s) = (%+v, %v, %v, %v), want zero/false/0/0", tc.name, clip, vis, nx, ny)
+		}
+	}
+	// Shifted clip overflow fails closed as invisible.
+	clip, vis, nx, ny = axplan.EnterScroller(axplan.Rect{X: -math.MaxFloat32, Y: 0, W: 100, H: 50}, math.MaxFloat32, 0, axplan.Rect{}, false, 0, 0)
+	if vis || clip != (axplan.Rect{}) || nx != 0 || ny != 0 {
+		t.Fatalf("EnterScroller shifted clip overflow = (%+v, %v, %v, %v), want zero/false/0/0", clip, vis, nx, ny)
 	}
 	// EnterScroller with existing clip intersects then shifts.
 	clip, vis, nx, ny = axplan.EnterScroller(axplan.Rect{X: 10, Y: 20, W: 100, H: 50}, 4, 6, axplan.Rect{X: 30, Y: 20, W: 40, H: 30}, true, 1, 2)
 	if !vis || clip != (axplan.Rect{X: 26, Y: 14, W: 40, H: 30}) || nx != 5 || ny != 8 {
 		t.Fatalf("EnterScroller clipped = (%+v, %v, %v, %v)", clip, vis, nx, ny)
 	}
-	// Invisible scroller returns childVisible=false while still advancing finite offsets.
+	// Invisible scroller propagated with curHasClip=true, curClip=Rect{} cannot be resurrected by nested scrollers.
 	clip, vis, nx, ny = axplan.EnterScroller(axplan.Rect{X: 0, Y: 0, W: 10, H: 10}, 2, 3, axplan.Rect{X: 50, Y: 50, W: 10, H: 10}, true, 1, 1)
 	if vis || clip != (axplan.Rect{}) || nx != 3 || ny != 4 {
 		t.Fatalf("EnterScroller invisible = (%+v, %v, %v, %v)", clip, vis, nx, ny)
+	}
+	nestedClip, nestedVis, _, _ := axplan.EnterScroller(axplan.Rect{X: 0, Y: 0, W: 100, H: 100}, 0, 0, clip, true, nx, ny)
+	if nestedVis || nestedClip != (axplan.Rect{}) {
+		t.Fatalf("nested EnterScroller resurrected invisible subtree: (%+v, %v)", nestedClip, nestedVis)
 	}
 }

@@ -106,6 +106,29 @@ func TestHeadlessScreenshotNormalAndPNGCodec(t *testing.T) {
 	}
 }
 
+func hasSolidBlackInRect(img *image.RGBA, r image.Rectangle) bool {
+	r = r.Intersect(img.Bounds())
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if img.RGBAAt(x, y) == (color.RGBA{0, 0, 0, 255}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func assertHasSolidBlackInRect(t *testing.T, img *image.RGBA, r image.Rectangle, label string) {
+	t.Helper()
+	if !hasSolidBlackInRect(img, r) {
+		t.Fatalf("%s: expected solid black RGBA(0,0,0,255) pixel inside %v, found none", label, r)
+	}
+}
+
+func toImgRect(r core.Rect) image.Rectangle {
+	return image.Rect(int(math.Floor(float64(r.X))), int(math.Floor(float64(r.Y))), int(math.Ceil(float64(r.X+r.Width))), int(math.Ceil(float64(r.Y+r.Height))))
+}
+
 func TestHeadlessScreenshotPrivacyTextImageCanvasAndOverflow(t *testing.T) {
 	publicCanvasDraws := 0
 	buildScene := func(secret string) *dev.Headless {
@@ -113,9 +136,14 @@ func TestHeadlessScreenshotPrivacyTextImageCanvasAndOverflow(t *testing.T) {
 		root := core.Div().Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Padding(6).Build()).Child(
 			core.Column(
 				// Transparent large Private container holding small secret text: blank area must stay white.
-				core.Div().Private().Style(core.NewStyle().Width(220).Height(32).Build()).Child(
-					core.Text(secret).Style(core.NewStyle().Width(90).TextColor(core.RGB(0xff0000)).Underline(core.UnderlineSolid).Build()),
+				core.Div().Private().Style(core.NewStyle().Width(220).Height(26).Build()).Child(
+					core.Text(secret).ID("priv-text").Style(core.NewStyle().Width(110).TextColor(core.RGB(0xff0000)).Underline(core.UnderlineSolid).Build()),
 				),
+				// Narrow unclipped Private Text (single unbreakable monospace token, no MaxLines truncation)
+				// whose glyphs genuinely overflow n.bounds horizontally to the right with identical line width
+				// across equal-length secrets.
+				core.Text("OVERFLOW"+secret+"TAIL").Private().ID("priv-overflow").Style(core.NewStyle().
+					Width(28).FontFamily(core.FontFamilies(core.FontMonospace)).TextColor(core.RGB(0xff0000)).Build()),
 				// Private box with shadow and focus ring.
 				core.Div().Private().Focusable(true).ID("priv-box").Style(core.NewStyle().
 					Width(60).Height(22).
@@ -123,34 +151,33 @@ func TestHeadlessScreenshotPrivacyTextImageCanvasAndOverflow(t *testing.T) {
 					Shadow(core.BoxShadow{Blur: 4, Spread: 2, Color: core.RGBA(0xff0000, 0.9)}).
 					Build()),
 				// Private EditableText.
-				core.EditableText(core.EditableTextSpec{State: ed}).Private().Style(core.NewStyle().
+				core.EditableText(core.EditableTextSpec{State: ed}).Private().ID("priv-edit").Style(core.NewStyle().
 					Width(120).Height(24).TextColor(core.RGB(0xff0000)).Build()),
 				// Private Canvas + Public Canvas side-by-side.
 				core.Row(
 					core.Canvas(func(p *core.Painter) {
 						p.FillRect(0, 0, 40, 20, core.RGB(0xff0000))
-					}).Private().Style(core.NewStyle().Width(40).Height(20).Build()),
+					}).Private().ID("priv-canvas").Style(core.NewStyle().Width(40).Height(20).Build()),
 					core.Canvas(func(p *core.Painter) {
 						publicCanvasDraws++
 						p.FillRect(0, 0, 40, 20, core.RGB(0x00aa22))
-					}).Style(core.NewStyle().Width(40).Height(20).Build()),
+					}).ID("pub-canvas").Style(core.NewStyle().Width(40).Height(20).Build()),
 				).Style(core.NewStyle().Gap(12).Build()),
 				// Transparent host Func wrapping Private text.
 				core.Func(func(*core.Cx) core.Element {
-					return core.Text(secret).Private().Style(core.NewStyle().Width(90).TextColor(core.RGB(0xff00ff)).Build())
+					return core.Text(secret).Private().ID("priv-func-text").Style(core.NewStyle().Width(110).TextColor(core.RGB(0xff00ff)).Build())
 				}),
 			).Style(core.NewStyle().Gap(8).Build()),
 		)
-		h := dev.NewHeadless(root, dev.WithSize(260, 220), dev.WithScale(1), dev.WithVerifyIncremental(true))
-		return h
+		return dev.NewHeadless(root, dev.WithSize(280, 240), dev.WithScale(1), dev.WithVerifyIncremental(true))
 	}
 
-	h1 := buildScene("SECRET-AAA-111")
+	h1 := buildScene("SECRETAAA111")
 	defer h1.Close()
 	h1.Press(core.KeyTab)
 	h1.Frame()
 
-	h2 := buildScene("SECRET-ZZZ-999")
+	h2 := buildScene("SECRETZZZ999")
 	defer h2.Close()
 	h2.Press(core.KeyTab)
 	h2.Frame()
@@ -190,9 +217,43 @@ func TestHeadlessScreenshotPrivacyTextImageCanvasAndOverflow(t *testing.T) {
 			}
 		}
 	}
-	// 3. Transparent large Private container blank area (x=200, y=14) must stay pure white (not blacked out).
+	// 3. P1-5 positive black-mask presence assertions across all private element regions + overflow proof.
+	inspectBounds := func(id string) core.Rect {
+		info, err := dev.Inspect(h1, id)
+		if err != nil {
+			t.Fatalf("Inspect(%q): %v", id, err)
+		}
+		return info.Bounds
+	}
+	textRect := toImgRect(inspectBounds("priv-text"))
+	assertHasSolidBlackInRect(t, pngRed1, textRect, "private text & underline")
+
+	ovBounds := inspectBounds("priv-overflow")
+	ovRightRect := image.Rect(int(math.Ceil(float64(ovBounds.X+ovBounds.Width)))+4, int(ovBounds.Y), int(ovBounds.X+ovBounds.Width)+90, int(math.Ceil(float64(ovBounds.Y+ovBounds.Height))))
+	// First prove plaintext actually painted red glyph pixels past the narrow right bound.
+	if !hasNonBgPixelsInRect(pngPlain1, ovRightRect, color.RGBA{255, 255, 255, 255}, 20) {
+		t.Fatalf("plaintext narrow unclipped text did not overflow past right bound %v", ovRightRect)
+	}
+	assertHasSolidBlackInRect(t, pngRed1, ovRightRect, "private unclipped text right overflow")
+
+	boxBounds := inspectBounds("priv-box")
+	boxImgRect := toImgRect(boxBounds)
+	assertHasSolidBlackInRect(t, pngRed1, boxImgRect, "private box interior")
+	// Shadow & focus-ring outer band outside box right edge (dx = +1..+6).
+	shadowRingBand := image.Rect(boxImgRect.Max.X+1, boxImgRect.Min.Y, boxImgRect.Max.X+6, boxImgRect.Max.Y)
+	assertHasSolidBlackInRect(t, pngRed1, shadowRingBand, "private box shadow/focus-ring outer extent")
+
+	assertHasSolidBlackInRect(t, pngRed1, toImgRect(inspectBounds("priv-edit")), "private EditableText")
+	assertHasSolidBlackInRect(t, pngRed1, toImgRect(inspectBounds("priv-canvas")), "private Canvas")
+	assertHasSolidBlackInRect(t, pngRed1, toImgRect(inspectBounds("priv-func-text")), "private Func-hosted Text")
+
+	// Public green Canvas stays visible green (not redacted).
+	pubCanvasRect := toImgRect(inspectBounds("pub-canvas"))
+	assertColorNear(t, pngRed1, (pubCanvasRect.Min.X+pubCanvasRect.Max.X)/2, (pubCanvasRect.Min.Y+pubCanvasRect.Max.Y)/2, color.RGBA{0x00, 0xaa, 0x22, 255}, 2)
+
+	// 4. Transparent large Private container blank area (x=200, y=14) must stay pure white (not blacked out).
 	assertColorNear(t, pngRed1, 200, 14, color.RGBA{255, 255, 255, 255}, 0)
-	// 4. Plaintext Screenshot still renders red secret box pixels.
+	// 5. Plaintext Screenshot still renders red secret box pixels.
 	if bytes.Equal(pngPlain1.Pix, pngRed1.Pix) {
 		t.Fatal("plain Screenshot unexpectedly identical to ScreenshotRedacted")
 	}
@@ -253,7 +314,9 @@ func TestHeadlessScreenshotPrivacyLayerOpacityAndSelfOpacity(t *testing.T) {
 						Background(core.RGB(secretRGB)).
 						Build()),
 				),
-				// 3. Rotated & scaled ancestor layer wrapping Private node.
+				// 3. RotationEffect/ScaleEffect style box wrapping Private node (core layer transform
+				// wiring is deferred to the animation phase; scene-level rotated/perspective redaction
+				// geometry is verified in internal/swscreenshot).
 				core.Div().Style(core.NewStyle().
 					Width(44).Height(44).
 					RotationEffect(float32(math.Pi/6)).
@@ -339,6 +402,93 @@ func TestHeadlessScreenshotPrivacySiblingZOrderAndOverlay(t *testing.T) {
 	assertColorNear(t, pngImg, 30, 30, color.RGBA{255, 255, 0, 255}, 1)
 	// Private-hosted Overlay at (165, 35) inherits Private and redacts to solid black.
 	assertColorNear(t, pngImg, 165, 35, color.RGBA{0, 0, 0, 255}, 0)
+
+	// P1-3: private fault modal shell Close escape button remains visible and unredacted
+	// while private background content is still redacted to solid black.
+	t.Run("PrivateFaultModalEscapeCloseVisible", func(t *testing.T) {
+		crash := core.NewState(false)
+		hFault := dev.NewHeadless(
+			core.Div().Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Build()).Children(
+				core.Div().Private().ID("priv-bg").Style(core.NewStyle().Width(80).Height(60).Background(core.RGB(0xff0000)).Build()),
+				core.ErrorBoundary(
+					func(cx *core.Cx) core.Element {
+						if crash.Get(cx) {
+							panic("private-fault-modal-boom")
+						}
+						return core.Overlay(core.OverlaySpec{
+							Modal: true,
+							Scrim: true,
+							Content: func(*core.Cx) core.Element {
+								return core.Div().Private().Style(core.NewStyle().Width(60).Height(40).Background(core.RGB(0x00ff00)).Build())
+							},
+						})
+					},
+					func(error, func()) core.Element {
+						return core.Div().Style(core.NewStyle().Width(80).Height(30).Background(core.RGB(0xdddddd)).Build())
+					},
+				),
+			),
+			dev.WithSize(260, 160),
+			dev.WithScale(1),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hFault.Close()
+		crash.Set(true)
+		hFault.Frame()
+		if !hFault.ModalActive() {
+			t.Fatal("expected private fault modal active after boundary crash")
+		}
+		var closeBounds core.Rect
+		var walk func(n core.SemNode)
+		walk = func(n core.SemNode) {
+			if n.Label() == "Close" && !n.Bounds().Empty() {
+				closeBounds = n.Bounds()
+				return
+			}
+			for ch := range n.Children() {
+				walk(ch)
+			}
+		}
+		walk(hFault.SemanticTree().Root())
+		if closeBounds.Empty() {
+			t.Fatal("failed to locate shell Close escape button bounds in SemanticTree")
+		}
+		plainImg, err := hFault.Screenshot()
+		if err != nil {
+			t.Fatalf("fault plain Screenshot: %v", err)
+		}
+		redImg, err := hFault.ScreenshotRedacted()
+		if err != nil {
+			t.Fatalf("fault ScreenshotRedacted: %v", err)
+		}
+		pngPlain := decodePNG(t, plainImg)
+		pngRed := decodePNG(t, redImg)
+
+		// Private background under scrim must contain zero red secret pixels and match black-under-scrim (achromatic).
+		bgPix := pngRed.RGBAAt(20, 20)
+		if bgPix.R != bgPix.G || bgPix.G != bgPix.B {
+			t.Fatalf("private background under fault modal scrim leaked color: %+v", bgPix)
+		}
+		// Shell Close button region must be pixel-identical between plain Screenshot and ScreenshotRedacted
+		// and must NOT be obliterated into a solid black block.
+		cr := toImgRect(closeBounds).Intersect(pngRed.Bounds())
+		nonBlackCount := 0
+		for y := cr.Min.Y; y < cr.Max.Y; y++ {
+			for x := cr.Min.X; x < cr.Max.X; x++ {
+				rp := pngRed.RGBAAt(x, y)
+				pp := pngPlain.RGBAAt(x, y)
+				if rp != pp {
+					t.Fatalf("shell Close button pixel(%d,%d) redacted=%+v != plain=%+v", x, y, rp, pp)
+				}
+				if rp != (color.RGBA{0, 0, 0, 255}) {
+					nonBlackCount++
+				}
+			}
+		}
+		if nonBlackCount == 0 {
+			t.Fatalf("shell Close button region %v was blacked out", cr)
+		}
+	})
 }
 
 func TestHeadlessScreenshotSharedAppMultiWindowAndErrors(t *testing.T) {

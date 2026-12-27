@@ -126,7 +126,25 @@ func TestFontSystemGlyphInkBoundsCoversRasterizedMask(t *testing.T) {
 		t.Fatalf("warm GlyphInkBounds allocated %v allocs/op, want 0", allocs)
 	}
 
-	// 4. Synthetic bold expansion directly verified against RasterizeGlyph.
+	// 4. Pure rasterizer expansion logic (P1-2: native DW/FreeType 1px grid-fit & small-size syntheticBold floor)
+	// plus direct synthetic bold expansion verified against RasterizeGlyph at both normal and small (<24px) sizes.
+	baseBox := box{x0: 1, y0: -10, x1: 9, y1: 2}
+	if x0, y0, x1, y1 := expandGlyphInkBoxForRasterizer(baseBox, 16, false, false); x0 != 1 || y0 != -10 || x1 != 10 || y1 != 2 {
+		t.Fatalf("plain expansion = (%d,%d,%d,%d), want (1,-10,10,2)", x0, y0, x1, y1)
+	}
+	if x0, y0, x1, y1 := expandGlyphInkBoxForRasterizer(baseBox, 16, true, false); x0 != 0 || y0 != -11 || x1 != 11 || y1 != 3 {
+		t.Fatalf("nativeGridFit expansion = (%d,%d,%d,%d), want (0,-11,11,3)", x0, y0, x1, y1)
+	}
+	if x0, y0, x1, y1 := expandGlyphInkBoxForRasterizer(baseBox, 12, false, true); x0 != 0 || y0 != -11 || x1 != 11 || y1 != 3 {
+		t.Fatalf("small syntheticBold expansion = (%d,%d,%d,%d), want (0,-11,11,3)", x0, y0, x1, y1)
+	}
+	if x0, y0, x1, y1 := expandGlyphInkBoxForRasterizer(baseBox, 12, true, true); x0 != -1 || y0 != -12 || x1 != 12 || y1 != 4 {
+		t.Fatalf("nativeGridFit + small syntheticBold expansion = (%d,%d,%d,%d), want (-1,-12,12,4)", x0, y0, x1, y1)
+	}
+	if x0, y0, x1, y1 := expandGlyphInkBoxForRasterizer(baseBox, 28, false, true); x0 != 1 || y0 != -10 || x1 != 10 || y1 != 2 {
+		t.Fatalf("large syntheticBold expansion = (%d,%d,%d,%d), want (1,-10,10,2)", x0, y0, x1, y1)
+	}
+
 	fs.mu.Lock()
 	origRec := fs.faces[sampleGlyph.Face-1]
 	origBold := origRec.syntheticBold
@@ -135,20 +153,24 @@ func TestFontSystemGlyphInkBoundsCoversRasterizedMask(t *testing.T) {
 		origRec.spec.syntheticBold = true
 	}
 	fs.mu.Unlock()
-	bx0, by0, bx1, by1, bok := fs.GlyphInkBounds(sampleGlyph)
-	if !bok {
-		t.Fatal("synthetic bold GlyphInkBounds returned ok=false")
-	}
-	for sub := range uint8(scene.SubpixelPhases) {
-		k := sampleGlyph
-		k.SubX = sub
-		m, ox, oy, rok := fs.RasterizeGlyph(k)
-		if !rok {
-			t.Fatalf("synthetic bold RasterizeGlyph(%+v) failed", k)
+	for _, sz := range []float32{sampleGlyph.Size, 12} {
+		probe := sampleGlyph
+		probe.Size = sz
+		bx0, by0, bx1, by1, bok := fs.GlyphInkBounds(probe)
+		if !bok {
+			t.Fatalf("synthetic bold size=%v GlyphInkBounds returned ok=false", sz)
 		}
-		if bx0 > ox || by0 > oy || bx1 < ox+m.Bounds().Dx() || by1 < oy+m.Bounds().Dy() {
-			t.Fatalf("synthetic bold bounds [%d,%d)x[%d,%d) missed mask [%d,%d)x[%d,%d)",
-				bx0, bx1, by0, by1, ox, ox+m.Bounds().Dx(), oy, oy+m.Bounds().Dy())
+		for sub := range uint8(scene.SubpixelPhases) {
+			k := probe
+			k.SubX = sub
+			m, ox, oy, rok := fs.RasterizeGlyph(k)
+			if !rok {
+				t.Fatalf("synthetic bold RasterizeGlyph(%+v) failed", k)
+			}
+			if bx0 > ox || by0 > oy || bx1 < ox+m.Bounds().Dx() || by1 < oy+m.Bounds().Dy() {
+				t.Fatalf("synthetic bold size=%v bounds [%d,%d)x[%d,%d) missed mask [%d,%d)x[%d,%d)",
+					sz, bx0, bx1, by0, by1, ox, ox+m.Bounds().Dx(), oy, oy+m.Bounds().Dy())
+			}
 		}
 	}
 	fs.mu.Lock()

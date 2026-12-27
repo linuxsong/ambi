@@ -126,9 +126,28 @@ func TestWindowScreenshotLifecycleAndErrorPaths(t *testing.T) {
 		Scale:  1,
 	})
 
-	// 3. No factory configured -> errNoScreenshotRenderer.
-	if _, err := hc.Screenshot(false); !errors.Is(err, errNoScreenshotRenderer) {
+	// 3. No factory configured -> errNoScreenshotRenderer BEFORE redaction projection (P1-4).
+	presented := hc.win.pipeline.render.presentedScene()
+	presented.AddImage(scene.Image{
+		Bounds:      scene.Rect{X: 0, Y: 0, W: 8, H: 8},
+		Src:         image.NewRGBA(image.Rect(0, 0, 2, 2)),
+		Key:         555,
+		Opacity:     1,
+		HostPrivate: true,
+	})
+	if _, err := hc.Screenshot(true); !errors.Is(err, errNoScreenshotRenderer) {
 		t.Fatalf("without factory err = %v, want errNoScreenshotRenderer", err)
+	}
+	redAllocs := testing.AllocsPerRun(20, func() {
+		_ = presented.Redacted()
+	})
+	if redAllocs < 3 {
+		t.Fatalf("HostPrivate Redacted() expected >=3 allocs/op, got %v", redAllocs)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_, _ = hc.Screenshot(true)
+	}); allocs >= redAllocs || allocs > 1 {
+		t.Fatalf("missing-factory Screenshot(true) allocated %v allocs/op (Redacted=%v), want <=1 and < Redacted", allocs, redAllocs)
 	}
 
 	// 4. Factory returning untyped nil or any nillable typed-nil -> errNoScreenshotRenderer.
@@ -173,9 +192,17 @@ func TestWindowScreenshotLifecycleAndErrorPaths(t *testing.T) {
 	if err != nil || img1.Bounds().Dx() != 64 || cap1 == nil || cap1.renderCnt != 1 || cap1.lastGlyphs != hc.win.fonts {
 		t.Fatalf("capture screenshot failed: img=%v err=%v cap=%+v", img1, err, cap1)
 	}
-	// Second screenshot reuses cached per-window rasterizer.
+	if cap1.lastScene == nil || cap1.lastScene.HasHostPrivate() || len(cap1.lastScene.Images) != 0 {
+		t.Fatalf("Screenshot(false) leaked HostPrivate image: hasHost=%v images=%d",
+			cap1.lastScene.HasHostPrivate(), len(cap1.lastScene.Images))
+	}
+	// Second screenshot reuses cached per-window rasterizer and projects via single Redacted() pass.
 	if _, err := hc.Screenshot(true); err != nil || cap1.renderCnt != 2 {
 		t.Fatalf("second screenshot did not reuse rasterizer: err=%v cnt=%d", err, cap1.renderCnt)
+	}
+	if cap1.lastScene == nil || cap1.lastScene.HasHostPrivate() || len(cap1.lastScene.Images) != 0 {
+		t.Fatalf("Screenshot(true) leaked HostPrivate image: hasHost=%v images=%d",
+			cap1.lastScene.HasHostPrivate(), len(cap1.lastScene.Images))
 	}
 	var cap2 *captureOffscreenRasterizer
 	cfg.SetOffscreenRasterizerFactory(func() corebridge.OffscreenRasterizer {
@@ -430,7 +457,11 @@ func TestPaintNodePrivateAccurateFootprints(t *testing.T) {
 					Rich(Span("bold-rich").Bold().Italic().Underline(UnderlineSolid).Strikethrough().TextColor(RGB(0x0088ff))).
 						Private().Style(NewStyle().Width(160).Build()),
 				),
-			).Style(NewStyle().Width(300).Height(270).Gap(4).Build()),
+				// Scrollable container hosting private child verifies privacy propagation through scroll path.
+				ScrollView(ScrollViewSpec{
+					Child: Text("scrolled-priv").Private().Style(NewStyle().TextColor(RGB(0xcc0000)).Build()),
+				}).Style(NewStyle().Width(120).Height(22).Build()),
+			).Style(NewStyle().Width(300).Height(280).Gap(4).Build()),
 		),
 		Width:                320,
 		Height:               290,
@@ -475,6 +506,53 @@ func TestPaintNodePrivateAccurateFootprints(t *testing.T) {
 	}
 	if !sawRoundedBoxMask || !sawExpandedRingMask {
 		t.Fatalf("expected rounded box mask (%v) and expanded focus ring mask (%v)", sawRoundedBoxMask, sawExpandedRingMask)
+	}
+
+	// 3. P1-3: private fault modal shell Close button keeps flagPrivate while exempting itself
+	// from privacy redaction (paintFaultEscapeCloseChromeTx passes exemptPrivacy=true).
+	crashFault := NewState(false)
+	plainBox := NewStyle().Width(80).Height(30).Background(RGB(0xdd2222)).Build()
+	hcFault := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ErrorBoundary(
+			func(cx *Cx) Element {
+				if crashFault.Get(cx) {
+					panic("trigger-private-fault-modal")
+				}
+				return Overlay(OverlaySpec{
+					Modal: true,
+					Scrim: true,
+					Content: func(*Cx) Element {
+						return Div().Private().Style(plainBox)
+					},
+				})
+			},
+			func(error, func()) Element {
+				return Div().Style(NewStyle().Width(100).Height(40).Background(RGB(0xeeeeee)).Build())
+			},
+		),
+		Width:                240,
+		Height:               160,
+		Scale:                1,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hcFault.Close()
+	crashFault.Set(true)
+	hcFault.Frame()
+	if !hcFault.ModalActive() {
+		t.Fatal("expected synthetic private fault modal active")
+	}
+	_, closeBtn := activeFaultEscapeCloseNode(hcFault.win.pipeline.tree)
+	if closeBtn == nil || closeBtn.flags&flagPrivate == 0 || closeBtn.flags&flagRedacted != 0 {
+		t.Fatalf("closeBtn flags = 0x%x, want flagPrivate preserved and flagRedacted clear", closeBtn.flags)
+	}
+	scFault := hcFault.win.pipeline.render.presentedScene()
+	if scFault.PrivateDepth() != 0 {
+		t.Fatalf("fault modal leaked PrivateDepth = %d, want 0", scFault.PrivateDepth())
+	}
+	redFault := scFault.Redacted()
+	if len(redFault.Glyphs) == 0 {
+		t.Fatal("private fault modal shell Close button text glyphs were wrongly redacted")
 	}
 }
 

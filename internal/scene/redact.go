@@ -74,6 +74,7 @@ func (s *Scene) addRawPrivateMask(phys Rect, physRadii [4]float32) {
 	if !rectFinite(phys) || phys.Empty() || s.clippedOut(phys) {
 		return
 	}
+	physRadii = NormalizeRadii(phys, physRadii)
 	snapped := pixelFootprint(phys)
 	s.Quads = append(s.Quads, Quad{
 		Bounds: snapped,
@@ -236,11 +237,24 @@ func (s *Scene) Redacted() *Scene {
 func (s *Scene) redactLegacyOnly() *Scene {
 	c := *s
 	c.Quads = slices.Clone(s.Quads)
+	c.borderEdges = slices.Clone(s.borderEdges)
+	c.Glyphs = slices.Clone(s.Glyphs)
+	c.Shadows = slices.Clone(s.Shadows)
+	c.Images = slices.Clone(s.Images)
+	c.Masks = slices.Clone(s.Masks)
+	c.GradMasks = slices.Clone(s.GradMasks)
+	c.Clips = slices.Clone(s.Clips)
+	c.ClipMasks = slices.Clone(s.ClipMasks)
+	c.Layers = slices.Clone(s.Layers)
+	c.LayerTransforms = slices.Clone(s.LayerTransforms)
+	c.Cmds = slices.Clone(s.Cmds)
 	for j := range c.Quads {
 		if q := &c.Quads[j]; q.Redact {
 			q.Fill.A = 1
 		}
 	}
+	c.privateDepth = 0
+	c.layerRanges = nil
 	c.clipStack, c.layerStack, c.clipUndo, c.layerUndo = nil, nil, nil, nil
 	c.copyMaskMap, c.copyEpoch = nil, 0
 	return &c

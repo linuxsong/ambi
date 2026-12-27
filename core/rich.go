@@ -1229,7 +1229,7 @@ func (p *framePipeline) paintRichTextNode(
 	focusVis := p.focusVisible()
 	xfScale := sc.Transform().Scale
 	var privateFonts *text.FontSystem
-	if isPrivateRichText(n) || sc.PrivateDepth() > 0 {
+	if sc.PrivateDepth() > 0 {
 		privateFonts = p.fonts
 	}
 	for li := range tc.para.Lines {

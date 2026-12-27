@@ -505,11 +505,27 @@ func (fs *FontSystem) validFaceLocked(face uint32) bool {
 	return !fs.closed && face != 0 && uint64(face) <= uint64(len(fs.faces))
 }
 
+func expandGlyphInkBoxForRasterizer(b box, size float64, nativeGridFit, syntheticBold bool) (x0, y0, x1, y1 int) {
+	pad := 0
+	if nativeGridFit {
+		// Align with shape.go: grid-fitted DirectWrite/FreeType rasterizers can
+		// expand masks up to 1 px past unhinted design bounds on every side.
+		pad = 1
+	}
+	if syntheticBold && size < 24 {
+		// Small-size synthetic bold under native rasterizers guarantees at least
+		// 1 px integer dilation (ceil(size/48) >= 1) beyond fractional size/24.
+		pad++
+	}
+	return b.x0 - pad, b.y0 - pad, b.x1 + 1 + pad, b.y1 + pad
+}
+
 // GlyphInkBounds returns the conservative integer pixel bounding box
 // [x0, x1) x [y0, y1) relative to the glyph pen origin on the baseline across
 // all subpixel phases, sharing the same glyphInkBox / rasterSpecs / built-in
 // icon authority as RasterizeGlyph (including COLR layers, synthetic oblique
-// skew, and synthetic bold size/24 expansion) without allocating a mask.
+// skew, synthetic bold size/24 expansion, and native grid-fit padding) without
+// allocating a mask.
 func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok bool) {
 	if n, ok, handled := builtinIconBounds(key); handled {
 		return 0, 0, n, n, ok
@@ -541,7 +557,8 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 		if !ok {
 			return 0, 0, 0, 0, false
 		}
-		return b.x0, b.y0, b.x1 + 1, b.y1, true
+		x0, y0, x1, y1 = expandGlyphInkBoxForRasterizer(b, size, spec.dw != nil || spec.ftSpec != nil, spec.syntheticBold)
+		return x0, y0, x1, y1, true
 	}
 	if face := fs.load(r); face == nil || fs.closed {
 		return 0, 0, 0, 0, false
@@ -550,7 +567,8 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
-	return b.x0, b.y0, b.x1 + 1, b.y1, true
+	x0, y0, x1, y1 = expandGlyphInkBoxForRasterizer(b, size, r.dw != nil || r.ft != nil, r.syntheticBold)
+	return x0, y0, x1, y1, true
 }
 
 // RasterizeGlyph renders an 8-bit coverage mask for key. The mask origin

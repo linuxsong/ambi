@@ -277,6 +277,34 @@ func TestRasterizerRedactedClipMaskChainAndSegment(t *testing.T) {
 	for _, pt := range [][2]int{{12, 12}, {107, 12}, {12, 107}, {107, 107}} {
 		assertPixelRGBA(t, pngImg, pt[0], pt[1], color.RGBA{255, 255, 255, 255}, 1)
 	}
+
+	// P1-1: oversized corner radii on fractional Rect{0,0,9.001,9.001} normalized before
+	// pixelFootprint must preserve r=4.5005 rather than expanding to r=5.0 on snapped 10x10.
+	// Compare redacted coverage against the original red pill so every original corner pixel
+	// is covered with equal-or-greater opacity (at (2,0) center (2.5,0.5), r=4.5005 yields
+	// sdf=-0.028 => gray ~120 vs broken r=5.0 sdf=+0.148 => gray ~165; interior (2,1) is solid black).
+	var scPill scene.Scene
+	scPill.Reset(16, 16, scene.Color{R: 1, G: 1, B: 1, A: 1})
+	scPill.BeginPrivate()
+	scPill.AddPrivateRoundedMask(srect(0, 0, 9.001, 9.001), scene.UniformRadii(100))
+	scPill.AddQuad(scene.Quad{Bounds: srect(0, 0, 9.001, 9.001), Radii: scene.UniformRadii(100), Fill: scene.Color{R: 1, A: 1}})
+	scPill.EndPrivate()
+	plainPill, err := ras.RenderImage(&scPill, nil)
+	if err != nil {
+		t.Fatalf("plain pill RenderImage: %v", err)
+	}
+	redPill, err := ras.RenderImage(scPill.Redacted(), nil)
+	if err != nil {
+		t.Fatalf("redacted pill RenderImage: %v", err)
+	}
+	redPillPNG := roundTripPNG(t, redPill)
+	assertPixelRGBA(t, redPillPNG, 2, 1, color.RGBA{0, 0, 0, 255}, 0)
+	// At (2,0) original red pill has coverage ~0.528 (plainPill.G ~120); redacted mask must be <= plainPill.G (and <= 125).
+	gotEdge := redPillPNG.RGBAAt(2, 0)
+	plainEdge := plainPill.RGBAAt(2, 0)
+	if gotEdge.R != gotEdge.G || gotEdge.G != gotEdge.B || gotEdge.R > plainEdge.G || gotEdge.R > 125 {
+		t.Fatalf("pill edge pixel(2,0) = %+v (plain=%+v), want achromatic <= min(plain.G, 125)", gotEdge, plainEdge)
+	}
 }
 
 func TestRasterizerRedactedTransformedAndPerspectiveLayers(t *testing.T) {
@@ -305,6 +333,11 @@ func TestRasterizerRedactedTransformedAndPerspectiveLayers(t *testing.T) {
 	}
 	png2D := roundTripPNG(t, img2D)
 	assertPixelRGBA(t, png2D, 80, 80, color.RGBA{0, 0, 0, 255}, 0)
+	// P2-2: distinguish rotated diamond geometry from unrotated rect (50..110, 50..110):
+	// (80, 42) is outside unrotated box yet inside 45-deg rotated diamond -> opaque black;
+	// (52, 52) is inside unrotated box yet rotated outside diamond -> pure white.
+	assertPixelRGBA(t, png2D, 80, 42, color.RGBA{0, 0, 0, 255}, 0)
+	assertPixelRGBA(t, png2D, 52, 52, color.RGBA{255, 255, 255, 255}, 0)
 	// Corner outside the rotated diamond must remain white.
 	assertPixelRGBA(t, png2D, 10, 10, color.RGBA{255, 255, 255, 255}, 0)
 

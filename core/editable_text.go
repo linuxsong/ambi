@@ -959,7 +959,7 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 	}
 	sc.PushClip(toSceneRect(contentRect))
 	defer sc.PopClip()
-	if n.flags&flagPrivate != 0 {
+	if n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0 {
 		sc.AddPrivateMask(toSceneRect(contentRect))
 	}
 	focused := n.flags&flagHasFocus != 0 && p.windowActive()

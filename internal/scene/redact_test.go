@@ -120,6 +120,8 @@ func TestScenePrivateExtendRangeBreakAndNesting(t *testing.T) {
 	s.SetTransform(Transform{Scale: 2, X: 5, Y: 7})
 	s.AddPrivateRoundedMask(Rect{10.1, 10.2, 5.2, 6.3}, [4]float32{2, 3, -1, float32(math.NaN())})
 	s.SetTransform(Identity)
+	// P1-1: oversized corner radii must normalize against pre-snap phys bounds before pixelFootprint.
+	s.AddPrivateRoundedMask(Rect{0, 0, 9.001, 9.001}, UniformRadii(100))
 
 	// HostPrivate image must never merge with public image.
 	img := makeOpaqueTestRGBA(4, 4, 255, 0, 0)
@@ -135,7 +137,7 @@ func TestScenePrivateExtendRangeBreakAndNesting(t *testing.T) {
 		cmdPrivateMask,    // exclusive mask inside BeginPrivate
 		cmdPrivateContent, // private quad 5
 		cmdPublic,         // public quad 6
-		cmdPrivateMask,    // scaled rounded mask 7
+		cmdPrivateMask,    // scaled rounded mask 7 + pre-snap normalized mask 8
 		cmdPublic,         // public image 0
 		cmdHostPrivate,    // host-private image 1
 		cmdPublic,         // public image 2
@@ -152,6 +154,9 @@ func TestScenePrivateExtendRangeBreakAndNesting(t *testing.T) {
 	}
 	if got := s.Quads[7].Radii; got != ([4]float32{4, 6, 0, 0}) {
 		t.Fatalf("2x rounded mask radii = %+v, want [4 6 0 0]", got)
+	}
+	if got := s.Quads[8]; got.Bounds != (Rect{0, 0, 10, 10}) || got.Radii[0] > 4.500501 || got.Radii[0] < 4.5 {
+		t.Fatalf("pre-snap normalized rounded mask = %+v, want Bounds {0 0 10 10} and Radii <= 4.5005", got)
 	}
 
 	// Reset and reuse backing array of cmdPrivacy (hits cap(s.cmdPrivacy) >= n branch).
@@ -564,13 +569,26 @@ func TestSceneRedactedStructureAndLegacyCompat(t *testing.T) {
 		t.Fatalf("public fast path allocs = %v, want 0", allocs)
 	}
 
-	// 2. Legacy-only Quad.Redact preserves exact fast path.
+	// 2. Legacy-only Quad.Redact preserves exact fast path, clones structural slices,
+	// and zeroes privateDepth on snapshot isolation even with an unclosed empty BeginPrivate.
 	var leg Scene
 	leg.Reset(100, 100, Color{})
+	leg.PushRoundedClip(Rect{0, 0, 80, 80}, UniformRadii(6))
 	leg.AddQuad(Quad{Bounds: Rect{0, 0, 10, 10}, Fill: Color{G: 1, A: 0}, Redact: true})
+	leg.PopClip()
+	leg.BeginPrivate() // empty open scope: still legacy-only since no private commands recorded
 	rLeg := leg.Redacted()
 	if rLeg == &leg || !rLeg.Quads[0].Redact || rLeg.Quads[0].Fill.A != 1 || leg.Quads[0].Fill.A != 0 {
 		t.Fatalf("legacy redact mismatch: orig=%+v red=%+v", leg.Quads, rLeg.Quads)
+	}
+	if rLeg.PrivateDepth() != 0 {
+		t.Fatalf("legacy snapshot leaked PrivateDepth = %d, want 0", rLeg.PrivateDepth())
+	}
+	legClips := slices.Clone(rLeg.Clips)
+	legCmds := slices.Clone(rLeg.Cmds)
+	leg.Reset(10, 10, Color{})
+	if !reflect.DeepEqual(rLeg.Clips, legClips) || !reflect.DeepEqual(rLeg.Cmds, legCmds) {
+		t.Fatal("Reset on legacy Scene mutated redactLegacyOnly snapshot slices")
 	}
 
 	// 3. Full mixed scene testing all 6 primitive types, nonuniform borderEdges remapping,

@@ -6,6 +6,7 @@ import (
 	"reflect"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 var (
@@ -49,10 +50,6 @@ func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 	if sc == nil || sc.Width <= 0 || sc.Height <= 0 || (!w.pipeline.hasCommittedFrame && !w.pipeline.render.hasPresented) {
 		return nil, errNoPresentedFrame
 	}
-	target := sc.RedactHostPrivate()
-	if redactPrivate {
-		target = sc.Redacted()
-	}
 	if w.offscreenRaster == nil {
 		if w.app == nil || w.app.offscreenRasterFactory == nil {
 			return nil, errNoScreenshotRenderer
@@ -62,6 +59,12 @@ func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 			return nil, errNoScreenshotRenderer
 		}
 		w.offscreenRaster = r
+	}
+	var target *scene.Scene
+	if redactPrivate {
+		target = sc.Redacted()
+	} else {
+		target = sc.RedactHostPrivate()
 	}
 	var gr any
 	if w.fonts != nil {

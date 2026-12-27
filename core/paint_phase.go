@@ -885,12 +885,16 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 			sc.Rewind(m)
 		}
 	}()
-	p.paintNodeTx(sc, closeBtn, escTheme, 1, viewport, scale, tx)
+	p.paintNodeWithPrivacyTx(sc, closeBtn, escTheme, 1, viewport, scale, tx, true)
 	sc.ReleaseMark(m)
 	done = true
 }
 
 func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState) {
+	p.paintNodeWithPrivacyTx(sc, n, th, parentOpacity, viewport, scale, tx, false)
+}
+
+func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
 	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 || n.isOverlayHost() {
 		return
 	}
@@ -901,12 +905,12 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		nodeTheme = ov
 	}
 	if n.kind == kindErrorBoundary {
-		p.paintErrorBoundaryTx(sc, n, nodeTheme, parentOpacity, viewport, scale, tx)
+		p.paintErrorBoundaryTx(sc, n, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		return
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx)
+			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		}
 		return
 	}
@@ -921,7 +925,7 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		p.paintTextLinkFocusRings(sc, n, nodeTheme)
 		return
 	}
-	isPrivate := n.flags&flagPrivate != 0
+	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
 	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
 	if enteredPrivate {
 		sc.BeginPrivate()
@@ -972,7 +976,7 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			childViewport = visInner
 		}
 	}
-	privateRich := isPrivateRichText(n)
+	privateRich := isPrivate && isPrivateRichText(n)
 	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
@@ -982,7 +986,7 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	default:
 	}
 	if !skipChildren && len(n.children) > 0 {
-		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
+		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 	}
 	if privateRich {
 		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
@@ -1011,17 +1015,14 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	}
 }
 
-func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState) {
-	if n.flags&flagScrollable == 0 {
-		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
-		}
-		return
+func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
+	var scCold *scrollCold
+	if n.flags&flagScrollable != 0 {
+		scCold = n.scrollCold()
 	}
-	scCold := n.scrollCold()
 	if scCold == nil {
 		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 		}
 		return
 	}
@@ -1042,7 +1043,7 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		}
 	}
 	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 	}
 }
 
@@ -1054,12 +1055,13 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) {
 	origBounds := n.bounds
 	origClip := n.clipRect
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
-	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx)
+	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	if panicVal == nil {
 		sc.ReleaseMark(m)
 		return
@@ -1090,9 +1092,10 @@ func (p *framePipeline) paintBoundaryChildrenTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) {
 	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, th, parentOpacity, viewport, scale, tx)
+		p.paintNodeWithPrivacyTx(sc, ch, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	}
 }
 
@@ -1104,13 +1107,14 @@ func (p *framePipeline) paintBoundaryChildrenSafeTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) (panicVal any) {
 	defer func() {
 		if r := recover(); r != nil {
 			panicVal = r
 		}
 	}()
-	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, viewport, scale, tx)
+	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	return nil
 }
 
@@ -1144,7 +1148,7 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	if pushClip {
 		sc.PushClip(toSceneRect(clipRect))
 	}
-	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx)
+	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx, false)
 	if pushClip {
 		sc.PopClip()
 	}
@@ -1483,7 +1487,7 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 		return Rect{}
 	}
 	invScale := 1 / scale
-	isPrivate := n.flags&flagPrivate != 0
+	isPrivate := n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0
 	var textInk Rect
 	for i := range tc.para.Lines {
 		line := &tc.para.Lines[i]

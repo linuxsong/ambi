@@ -149,8 +149,8 @@ func (ts *targetExecState) markFailed(rc int, msg string) {
 	ts.mu.Unlock()
 }
 
-func detectHostTriple(repoDir string, env []string) (string, error) {
-	cmd := exec.Command("go", "env", "GOOS", "GOARCH", "CGO_ENABLED")
+func detectHostTriple(ctx context.Context, repoDir string, env []string) (string, error) {
+	cmd := exec.CommandContext(ctx, "go", "env", "GOOS", "GOARCH", "CGO_ENABLED")
 	cmd.Dir = repoDir
 	cmd.Env = env
 	out, err := cmd.Output()
@@ -182,7 +182,7 @@ func runCheckMatrixCommand(args, rawEnv []string, repoDir string, stdout, stderr
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	hostTriple, err := detectHostTriple(repoDir, rawEnv)
+	hostTriple, err := detectHostTriple(context.Background(), repoDir, rawEnv)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -245,7 +245,8 @@ func formatMatrixArgs(item matrixWorkItem, p int) []string {
 		args = append(args, "-o", "<tmp>/")
 		return append(args, item.pkgs...)
 	case workTagBuild:
-		args := []string{"build", "-tags", item.tags, "-p", pStr}
+		args := make([]string, 0, 5+len(item.pkgs))
+		args = append(args, "build", "-tags", item.tags, "-p", pStr)
 		return append(args, item.pkgs...)
 	case workTagMainBuild:
 		return []string{"build", "-tags", item.tags, "-p", pStr, "-o", "<tmp>/main", item.pkgs[0]}
@@ -255,7 +256,8 @@ func formatMatrixArgs(item matrixWorkItem, p int) []string {
 }
 
 func printMatrixDryrun(w io.Writer, plan *matrixPlan, p int) {
-	for _, tp := range plan.targets {
+	for i := range plan.targets {
+		tp := &plan.targets[i]
 		fmt.Fprintf(w, "=== dryrun: %s ===\n", tp.target)
 		prefix := fmt.Sprintf("DRYRUN: GOOS=%s GOARCH=%s CGO_ENABLED=0 go ", tp.goos, tp.goarch)
 		items := append(phase1ItemsFor(0, tp), phase2ItemsFor(0, tp)...)
@@ -265,14 +267,14 @@ func printMatrixDryrun(w io.Writer, plan *matrixPlan, p int) {
 	}
 }
 
-func phase1ItemsFor(targetIdx int, tp targetPlan) []matrixWorkItem {
+func phase1ItemsFor(targetIdx int, tp *targetPlan) []matrixWorkItem {
 	if tp.isIOS {
 		return []matrixWorkItem{{targetIdx: targetIdx, kind: workIOSBuild, pkgs: tp.iosPkgs}}
 	}
 	return []matrixWorkItem{{targetIdx: targetIdx, kind: workWarmBuild}}
 }
 
-func phase2ItemsFor(targetIdx int, tp targetPlan) []matrixWorkItem {
+func phase2ItemsFor(targetIdx int, tp *targetPlan) []matrixWorkItem {
 	if tp.isIOS {
 		return nil
 	}
@@ -322,10 +324,11 @@ func executeMatrixPlanWithRunner(
 		queue []matrixWorkItem
 		done  int
 	)
-	for i, tp := range plan.targets {
+	for i := range plan.targets {
+		tp := &plan.targets[i]
 		p1 := phase1ItemsFor(i, tp)
 		p2 := phase2ItemsFor(i, tp)
-		states[i] = &targetExecState{plan: tp, rem: len(p1) + len(p2)}
+		states[i] = &targetExecState{plan: *tp, rem: len(p1) + len(p2)}
 		queue = append(queue, p1...)
 	}
 	totalTargets := len(plan.targets)
@@ -399,7 +402,7 @@ func executeMatrixPlanWithRunner(
 		if ctx.Err() != nil || ts.isFailed() {
 			dropped := 1
 			if item.kind == workWarmBuild {
-				dropped += len(phase2ItemsFor(item.targetIdx, ts.plan))
+				dropped += len(phase2ItemsFor(item.targetIdx, &ts.plan))
 			}
 			finishTarget(ts, dropped)
 			continue
@@ -415,7 +418,7 @@ func executeMatrixPlanWithRunner(
 			if st.isFailed() || ctx.Err() != nil {
 				dropped := 1
 				if it.kind == workWarmBuild {
-					dropped += len(phase2ItemsFor(it.targetIdx, st.plan))
+					dropped += len(phase2ItemsFor(it.targetIdx, &st.plan))
 				}
 				finishTarget(st, dropped)
 				return
@@ -426,13 +429,13 @@ func executeMatrixPlanWithRunner(
 				st.markFailed(rc, "")
 				dropped := 1
 				if it.kind == workWarmBuild {
-					dropped += len(phase2ItemsFor(it.targetIdx, st.plan))
+					dropped += len(phase2ItemsFor(it.targetIdx, &st.plan))
 				}
 				finishTarget(st, dropped)
 				return
 			}
 			if it.kind == workWarmBuild {
-				enqueue(phase2ItemsFor(it.targetIdx, st.plan))
+				enqueue(phase2ItemsFor(it.targetIdx, &st.plan))
 			}
 			finishTarget(st, 1)
 		}(item, grant, ts)
@@ -514,8 +517,7 @@ func runGoMatrixItem(ctx context.Context, repoDir string, baseEnv []string, tp t
 	if err == nil {
 		return buf.Bytes(), 0
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return buf.Bytes(), exitErr.ExitCode()
 	}
 	buf.WriteString(err.Error())

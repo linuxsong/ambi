@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -389,7 +390,7 @@ func TestMatrixCorePoolTailExpansionAndWarmOrdering(t *testing.T) {
 	pool.wakeAll()
 	select {
 	case aErr := <-acqErrCh:
-		if aErr != context.Canceled {
+		if !errors.Is(aErr, context.Canceled) {
 			t.Fatalf("canceled acquire err = %v, want context.Canceled", aErr)
 		}
 	case <-time.After(2 * time.Second):

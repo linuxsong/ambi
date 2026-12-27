@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -206,11 +207,11 @@ func (v *repoVFS) walkDir(dir, importPath string, isRoot bool) error {
 		name := e.Name()
 		isDir := e.IsDir()
 		if e.Type()&fs.ModeSymlink != 0 {
-			if st, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
-				isDir = st.IsDir()
-			} else {
+			st, statErr := os.Stat(filepath.Join(dir, name))
+			if statErr != nil {
 				continue
 			}
+			isDir = st.IsDir()
 		}
 		if isDir {
 			infos = append(infos, memFileInfo{name: name, isDir: true})
@@ -341,7 +342,7 @@ func computeViewSnapshotHash(view map[string]pkgSnapshot) string {
 		_, _ = h.Write([]byte(s))
 	}
 	writeList := func(items []string) {
-		writeField(fmt.Sprintf("%d", len(items)))
+		writeField(strconv.Itoa(len(items)))
 		for _, item := range items {
 			writeField(item)
 		}
@@ -381,7 +382,8 @@ func batchByBasename(pkgs []string) [][]string {
 func computeTagJob(base, tagView map[string]pkgSnapshot, modulePath, tags string) tagJobPlan {
 	prodSeeds := make(map[string]bool)
 	directChanged := make(map[string]bool)
-	for imp, basePkg := range base {
+	for imp := range base {
+		basePkg := base[imp]
 		tagPkg, ok := tagView[imp]
 		if !ok {
 			// Package vanished under tag: seed reverse-dep lookup so remaining
@@ -404,7 +406,8 @@ func computeTagJob(base, tagView map[string]pkgSnapshot, modulePath, tags string
 	}
 
 	revDeps := make(map[string][]string, len(tagView))
-	for imp, pkg := range tagView {
+	for imp := range tagView {
+		pkg := tagView[imp]
 		for _, dep := range pkg.imports {
 			if dep == modulePath || strings.HasPrefix(dep, modulePath+"/") {
 				revDeps[dep] = append(revDeps[dep], imp)
@@ -512,7 +515,8 @@ func planTarget(vfs *repoVFS, modulePath, hostTriple, target string) (targetPlan
 		runVet: goos+"/"+goarch+"/0" != hostTriple,
 	}
 	if tp.isIOS {
-		for imp, pkg := range baseView {
+		for imp := range baseView {
+			pkg := baseView[imp]
 			if pkg.name != "main" && len(pkg.goFiles) > 0 {
 				tp.iosPkgs = append(tp.iosPkgs, imp)
 			}
@@ -525,7 +529,8 @@ func planTarget(vfs *repoVFS, modulePath, hostTriple, target string) (targetPlan
 	}
 
 	var baseTestPkgs []string
-	for imp, pkg := range baseView {
+	for imp := range baseView {
+		pkg := baseView[imp]
 		if pkg.hasTests() {
 			baseTestPkgs = append(baseTestPkgs, imp)
 		}
@@ -567,7 +572,7 @@ func parseMatrixTargets(raw string, isSet bool) ([]string, error) {
 	}
 	normalized := strings.ReplaceAll(raw, ",", " ")
 	var targets []string
-	for _, req := range strings.Fields(normalized) {
+	for req := range strings.FieldsSeq(normalized) {
 		if !slices.Contains(defaultMatrixTargets, req) {
 			return nil, fmt.Errorf("check.sh: unknown target in AMBI_CHECK_TARGETS: %s", req)
 		}

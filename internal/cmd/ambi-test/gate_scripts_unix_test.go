@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -190,9 +189,6 @@ exit "${MOCK_WM_RC:-0}"
 }
 
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash script test runs on unix hosts")
-	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)

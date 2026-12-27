@@ -91,6 +91,7 @@ type app struct {
 	trashWorkspace  func(urls objc.ID, done func(error))
 	showSharePicker func(picker objc.ID, rect nsRect)
 	share           shareState
+	outbound        platform.OutboundBarrier
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
@@ -224,9 +225,7 @@ func (a *app) Run(ready func()) error {
 	a.shuttingDown = false
 	a.invalidateDisplayCache()
 	a.abortModalWakes.Store(0)
-	a.mu.Lock()
-	a.dead.Store(false)
-	a.mu.Unlock()
+	a.prepareOutboundForRun()
 	a.running = true
 	g := platform.NewFFIGuard(a.abortFromFFI)
 	a.ffi = g
@@ -454,12 +453,31 @@ func (a *app) FlushPendingDestroys() {
 	a.reclaimPendingDestroys()
 }
 
+// Lock order: a.mu -> a.outbound.mu (leaf lock).
+func (a *app) prepareOutboundForRun() {
+	a.mu.Lock()
+	if a.dead.Swap(false) {
+		a.outbound.Reset()
+	}
+	a.mu.Unlock()
+}
+
+func (a *app) drainOutboundOnShutdown() {
+	a.enterCallback()
+	defer a.leaveCallback()
+	a.outbound.DrainOnShutdown(a.ffiTripped)
+}
+
 func (a *app) shutdown() {
 	if a.ffiTripped() {
 		a.minimalTeardownOnFatal()
 		return
 	}
 	a.shuttingDown = true
+	// Lock order: a.mu -> a.outbound.mu (leaf lock).
+	a.mu.Lock()
+	a.outbound.BeginShutdown()
+	a.mu.Unlock()
 	a.cancelAllFilePanels()
 	if a.ffiTripped() {
 		a.minimalTeardownOnFatal()
@@ -516,10 +534,17 @@ func (a *app) shutdown() {
 		a.minimalTeardownOnFatal()
 		return
 	}
+	a.drainOutboundOnShutdown()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
+	// Lock order: a.mu -> a.outbound.mu (leaf lock).
 	a.mu.Lock()
 	a.dead.Store(true)
 	q := a.queue
 	a.queue = nil
+	a.outbound.MarkDead()
 	a.mu.Unlock()
 	clear(q)
 	a.share.completionsPosted = false
@@ -561,12 +586,29 @@ func (a *app) cancelPointerStreams() {
 }
 
 // Quit stops the event loop; Run returns afterwards. Safe from any goroutine.
+// Lock order: a.mu -> a.outbound.mu (leaf lock).
 func (a *app) Quit() {
-	a.Post(func() {
+	a.mu.Lock()
+	if a.dead.Load() || a.outbound.IsShuttingDown() {
+		a.mu.Unlock()
+		return
+	}
+	a.outbound.BeginQuit()
+	wasEmpty := a.postLocked(func() {
 		send(a.nsApp, "stop:", objc.ID(0))
 		// -stop: is only noticed after the next event is dispatched.
 		send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
 	})
+	a.mu.Unlock()
+	if wasEmpty {
+		a.wake()
+	}
+}
+
+func (a *app) postLocked(fn func()) bool {
+	wasEmpty := len(a.queue) == 0
+	a.queue = append(a.queue, fn)
+	return wasEmpty
 }
 
 // Post appends fn to the queue and wakes the main run loop through a
@@ -580,8 +622,7 @@ func (a *app) Post(fn func()) {
 		a.mu.Unlock()
 		return
 	}
-	wasEmpty := len(a.queue) == 0
-	a.queue = append(a.queue, fn)
+	wasEmpty := a.postLocked(fn)
 	a.mu.Unlock()
 	if wasEmpty {
 		a.wake()
@@ -644,6 +685,7 @@ func (a *app) abortFromFFI() {
 	if a == nil {
 		return
 	}
+	a.outbound.Abort()
 	if !isMainThread() || a.nsApp == 0 {
 		a.wake()
 		return
@@ -676,6 +718,7 @@ func (a *app) unwindOnMainForFatal() {
 }
 
 func (a *app) minimalTeardownOnFatal() {
+	a.outbound.Abort()
 	a.running = false
 	a.dead.Store(true)
 	a.invalidateDisplayCache()

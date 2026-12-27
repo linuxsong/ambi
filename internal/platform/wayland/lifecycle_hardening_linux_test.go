@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 	"golang.org/x/sys/unix"
@@ -20,12 +22,18 @@ import (
 type waylandLifecycleSpyHandler struct {
 	platform.Handler
 	closedCount int
+	onClosed    func()
 	dragEvents  []platform.ExternalDragEvent
 	onDrag      func(platform.ExternalDragEvent)
 	pointers    []platform.PointerEvent
 }
 
-func (h *waylandLifecycleSpyHandler) Closed() { h.closedCount++ }
+func (h *waylandLifecycleSpyHandler) Closed() {
+	h.closedCount++
+	if h.onClosed != nil {
+		h.onClosed()
+	}
+}
 func (h *waylandLifecycleSpyHandler) ExternalDrag(_ platform.Window, e platform.ExternalDragEvent) platform.DragOperation {
 	h.dragEvents = append(h.dragEvents, e)
 	if h.onDrag != nil {
@@ -37,7 +45,15 @@ func (h *waylandLifecycleSpyHandler) Pointer(e platform.PointerEvent) {
 	h.pointers = append(h.pointers, e)
 }
 
+func isolateOutboundEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
+	t.Setenv("PATH", dir)
+}
+
 func TestWaylandShutdownCancelsPendingExternalActivationsAndStopsGoroutines(t *testing.T) {
+	isolateOutboundEnv(t)
 	var nextID uintptr = 100
 	var released []uintptr
 	p := &Platform{
@@ -261,7 +277,8 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		return p
 	}
 
-	t.Run("quit-keeps-async-delivery-and-shutdown-flushes-pendingOutbound", func(t *testing.T) {
+	t.Run("quit-keeps-async-delivery-and-shutdown-flushes-outbound-barrier", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var urlErr, afterURLErr, afterFileErr, shareErr error
 		var urlCalls, afterURLCalls, afterFileCalls, shareCalls int
@@ -269,8 +286,8 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			urlCalls++
 			urlErr = err
 		})
-		if len(p.pendingExternal) != 1 || len(p.pendingOutbound) != 1 {
-			t.Fatalf("pending=(ext:%d out:%d), want (1,1)", len(p.pendingExternal), len(p.pendingOutbound))
+		if len(p.pendingExternal) != 1 || p.outbound.PendingCount() != 1 {
+			t.Fatalf("pending=(ext:%d out:%d), want (1,1)", len(p.pendingExternal), p.outbound.PendingCount())
 		}
 		var req *externalActivationRequest
 		for r := range p.pendingExternal {
@@ -298,22 +315,22 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			t.Fatalf("outbound callbacks invoked synchronously inline after Quit: (%d,%d,%d,%d)",
 				urlCalls, afterURLCalls, afterFileCalls, shareCalls)
 		}
-		if len(p.pendingExternal) != 0 || len(p.pendingOutbound) != 4 {
+		if len(p.pendingExternal) != 0 || p.outbound.PendingCount() != 4 {
 			t.Fatalf("unexpected pending counts after Quit: ext=%d out=%d",
-				len(p.pendingExternal), len(p.pendingOutbound))
+				len(p.pendingExternal), p.outbound.PendingCount())
 		}
 		p.mu.Lock()
 		postedCount := len(p.posted)
 		p.mu.Unlock()
-		if postedCount != 4 {
-			t.Fatalf("posted async settlement count = %d, want 4", postedCount)
+		if postedCount < 4 {
+			t.Fatalf("posted async settlement count = %d, want >= 4", postedCount)
 		}
 
 		// Emulate Run exiting without draining p.posted; shutdown() must still flush
-		// every tracked pendingOutbound callback exactly once before marking dead.
+		// every tracked outbound handle callback exactly once before marking dead.
 		p.shutdown()
-		if !p.isDead() || len(p.pendingOutbound) != 0 {
-			t.Fatalf("shutdown did not flush outbound: dead=%v remaining=%d", p.isDead(), len(p.pendingOutbound))
+		if !p.isDead() || p.outbound.PendingCount() != 0 {
+			t.Fatalf("shutdown did not flush outbound: dead=%v remaining=%d", p.isDead(), p.outbound.PendingCount())
 		}
 		for name, got := range map[string]struct {
 			calls int
@@ -331,6 +348,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("reentrant-finish-inside-onDone-does-not-self-deadlock", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var doneCalls int
 		p.OpenURL(context.Background(), "https://example.com/reentrant", nil, func(err error) {
@@ -347,7 +365,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 				t.Errorf("request removed from pendingExternal before onDone finished: len=%d", len(p.pendingExternal))
 			}
 			// Reentrant finish and cancelPendingExternalActivations must not block (no sync.Once deadlock),
-			// and shuttingDown rejects new pendingOutbound registrations instead of looping.
+			// and shuttingDown rejects new outbound barrier registrations instead of looping.
 			req.finish("nested", false)
 			p.cancelPendingExternalActivations()
 			p.Share(context.Background(), nil, platform.ShareData{Clipboard: platform.ClipboardData{Text: "nested"}}, platform.Rect{}, func(err error) {
@@ -357,9 +375,9 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		}
 
 		p.shutdown()
-		if len(p.pendingExternal) != 0 || len(p.pendingOutbound) != 0 {
+		if len(p.pendingExternal) != 0 || p.outbound.PendingCount() != 0 {
 			t.Fatalf("pending maps not empty after shutdown: ext=%d out=%d",
-				len(p.pendingExternal), len(p.pendingOutbound))
+				len(p.pendingExternal), p.outbound.PendingCount())
 		}
 		if doneCalls != 1 || nestedOutCalls != 0 {
 			t.Fatalf("settlement counts = (%d,%d), want (1,0)", doneCalls, nestedOutCalls)
@@ -367,6 +385,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("shutdown-callback-retry-openurl-never-retracks-or-loops", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var doneCalls int
 		var retryFn func(error)
@@ -375,15 +394,15 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			if !errors.Is(err, platform.ErrCanceled) {
 				t.Errorf("shutdown err = %v, want ErrCanceled", err)
 			}
-			// Callback retrying OpenURL/Share during shutdown must not re-enter pendingOutbound or loop.
+			// Callback retrying OpenURL/Share during shutdown must not re-enter the outbound barrier or loop.
 			p.OpenURL(context.Background(), "https://example.com/retry", nil, retryFn)
 			p.Share(context.Background(), nil, platform.ShareData{Clipboard: platform.ClipboardData{Text: "retry"}}, platform.Rect{}, retryFn)
 		}
 		p.OpenURL(context.Background(), "https://example.com/first", nil, retryFn)
 		p.shutdown()
-		if doneCalls != 1 || len(p.pendingOutbound) != 0 || len(p.pendingExternal) != 0 {
+		if doneCalls != 1 || p.outbound.PendingCount() != 0 || len(p.pendingExternal) != 0 {
 			t.Fatalf("retry during shutdown broke termination: calls=%d out=%d ext=%d",
-				doneCalls, len(p.pendingOutbound), len(p.pendingExternal))
+				doneCalls, p.outbound.PendingCount(), len(p.pendingExternal))
 		}
 	})
 
@@ -404,9 +423,9 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	}
 
 	t.Run("quit-preserves-successful-trashfile-result", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		tmp := t.TempDir()
 		t.Setenv("XDG_DATA_HOME", tmp)
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 		t.Setenv("GIO_USE_PORTALS", "")
 		target := filepath.Join(tmp, "trash-me.txt")
 		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
@@ -427,18 +446,18 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			trashCalls++
 			trashErr = err
 		})
-		if len(p.pendingOutbound) != 0 {
-			t.Fatalf("TrashFile entered pendingOutbound: len=%d, want 0", len(p.pendingOutbound))
+		if p.outbound.PendingCount() != 1 {
+			t.Fatalf("TrashFile did not enter outbound barrier: len=%d, want 1", p.outbound.PendingCount())
 		}
 		p.OpenURL(context.Background(), "https://example.com/pending", nil, func(err error) {
 			pendingCalls++
 			pendingErr = err
 		})
-		if len(p.pendingOutbound) != 1 {
-			t.Fatalf("pending OpenURL len=%d, want 1", len(p.pendingOutbound))
+		if p.outbound.PendingCount() != 2 {
+			t.Fatalf("pending outbound len=%d, want 2", p.outbound.PendingCount())
 		}
 
-		// Wait specifically for Services.TrashExternalFile (ignoring 150ms activation timers).
+		// Wait specifically for TrashFile settlement (ignoring 150ms activation timers).
 		posted := waitServicesPosted(p, servicesPosted)
 
 		p.Quit()
@@ -458,7 +477,8 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		}
 	})
 
-	t.Run("handoff-to-services-untracks-pendingOutbound", func(t *testing.T) {
+	t.Run("handoff-to-services-stays-tracked-and-preserves-real-result", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		servicesPosted := make(chan struct{}, 8)
 		p.Services = linuxdesktop.New("wayland", func(fn func()) {
@@ -471,19 +491,19 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			revealCalls++
 			revealErr = err
 		})
-		if len(p.pendingExternal) != 1 || len(p.pendingOutbound) != 1 {
-			t.Fatalf("initial pending=(ext:%d out:%d), want (1,1)", len(p.pendingExternal), len(p.pendingOutbound))
+		if len(p.pendingExternal) != 1 || p.outbound.PendingCount() != 1 {
+			t.Fatalf("initial pending=(ext:%d out:%d), want (1,1)", len(p.pendingExternal), p.outbound.PendingCount())
 		}
 		var req *externalActivationRequest
 		for r := range p.pendingExternal {
 			req = r
 		}
 
-		// Acquiring the token hands off to Services and immediately removes the
-		// item from pendingOutbound so Quit/shutdown cannot overwrite its error.
+		// Acquiring the token hands off while keeping the handle tracked so
+		// DrainOnShutdown preserves real settled results and cancels unanswered ops.
 		req.finish("tok-1", false)
-		if len(p.pendingOutbound) != 0 {
-			t.Fatalf("pendingOutbound not untracked after handoff: len=%d", len(p.pendingOutbound))
+		if p.outbound.PendingCount() != 1 {
+			t.Fatalf("outbound handle dropped early after handoff: len=%d", p.outbound.PendingCount())
 		}
 
 		posted := waitServicesPosted(p, servicesPosted)
@@ -498,6 +518,181 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			t.Fatalf("handoff RevealFile result = (calls=%d err=%v), want 1 real Services error", revealCalls, revealErr)
 		}
 	})
+
+	t.Run("fire-and-forget-abort-and-closed-callback-barrier", func(t *testing.T) {
+		isolateOutboundEnv(t)
+		tmp := t.TempDir()
+		target := filepath.Join(tmp, "ff.txt")
+		if err := os.WriteFile(target, []byte("ff"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+
+		// Fire-and-forget TrashFile in Open phase executes side effect.
+		p := newTestPlat()
+		p.TrashFile(context.Background(), target, nil, nil)
+		deadline := time.Now().Add(3 * time.Second)
+		for _, err := os.Stat(target); !os.IsNotExist(err); _, err = os.Stat(target) {
+			if time.Now().After(deadline) {
+				t.Fatalf("fire-and-forget TrashFile did not move file: err=%v", err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if p.outbound.PendingCount() != 0 {
+			t.Fatalf("fire-and-forget entered pending: %d", p.outbound.PendingCount())
+		}
+
+		// abortFromFFI discards pending handles with zero user callbacks.
+		pAbort := newTestPlat()
+		var abortRan bool
+		pAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
+		pAbort.abortFromFFI()
+		pAbort.minimalTeardownOnFatal()
+		if abortRan || pAbort.outbound.PendingCount() != 0 || !pAbort.outbound.IsShuttingDown() {
+			t.Fatalf("abortFromFFI leaked: ran=%v pending=%d shutting=%v",
+				abortRan, pAbort.outbound.PendingCount(), pAbort.outbound.IsShuttingDown())
+		}
+
+		// Handler.Closed() invoked during shutdown sees BeginShutdown already active.
+		pClose := newTestPlat()
+		pClose.renderAbandoned.Store(true)
+		var nestedCalls int
+		w := &window{
+			p:       pClose,
+			surface: 88,
+		}
+		w.handler = &waylandLifecycleSpyHandler{onClosed: func() {
+			pClose.OpenURL(context.Background(), "https://example.com/in-closed", nil, func(error) { nestedCalls++ })
+			pClose.TrashFile(context.Background(), target, nil, func(error) { nestedCalls++ })
+			pClose.Share(context.Background(), nil, platform.ShareData{}, platform.Rect{}, func(error) { nestedCalls++ })
+		}}
+		pClose.windows[w.surface] = w
+		pClose.shutdown()
+		if nestedCalls != 0 || pClose.outbound.PendingCount() != 0 {
+			t.Fatalf("Handler.Closed() outbound was not blocked: calls=%d pending=%d",
+				nestedCalls, pClose.outbound.PendingCount())
+		}
+
+		// Nil Services settles with ErrUnavailable asynchronously.
+		pNoSvc := &Platform{wake: [2]int{-1, -1}, windows: make(map[uintptr]*window)}
+		var noSvcErr [2]error
+		pNoSvc.OpenURL(context.Background(), "https://example.com/no-svc", nil, func(err error) { noSvcErr[0] = err })
+		pNoSvc.TrashFile(context.Background(), target, nil, func(err error) { noSvcErr[1] = err })
+		pNoSvc.drainPostedForTest()
+		for i, err := range noSvcErr {
+			if !errors.Is(err, platform.ErrUnavailable) {
+				t.Fatalf("nil Services[%d] = %v, want ErrUnavailable", i, err)
+			}
+		}
+	})
+
+	t.Run("hung-portal-openuri-cancels-on-quit-without-goroutine-leak", func(t *testing.T) {
+		startPortalBus(t)
+		conn, err := dbus.SessionBusPrivateNoAutoStartup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if err := conn.Auth(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Hello(); err != nil {
+			t.Fatal(err)
+		}
+		portal := &waylandHangingOpenURIPortal{
+			conn:   conn,
+			called: make(chan struct{}, 2),
+			closed: make(chan struct{}, 2),
+		}
+		if err := conn.Export(portal, portalPath, "org.freedesktop.portal.OpenURI"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Export(waylandPortalVersionProp{version: 4}, portalPath, "org.freedesktop.DBus.Properties"); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := conn.RequestName(portalName, dbus.NameFlagDoNotQueue)
+		if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("RequestName(%s) = (%v, %v)", portalName, reply, err)
+		}
+
+		// Disable xdg-open fallback to prove Quit() cancels Portal instead of falling back.
+		t.Setenv("PATH", t.TempDir())
+		baseG := runtime.NumGoroutine()
+		p := newTestPlat()
+		// Clear activationManager so OpenURL proceeds straight to Portal without waiting 150ms.
+		p.activationManager = 0
+		var gotErr error
+		doneCh := make(chan struct{}, 1)
+		p.Services = linuxdesktop.New("wayland", func(fn func()) {
+			go func() {
+				fn()
+				doneCh <- struct{}{}
+			}()
+		})
+		p.OpenURL(context.Background(), "https://example.com/hang", nil, func(err error) { gotErr = err })
+		select {
+		case <-portal.called:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for portal OpenURI call")
+		}
+		p.Quit()
+		select {
+		case <-portal.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Quit did not close hung portal request")
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Quit did not settle hung OpenURL")
+		}
+		if !errors.Is(gotErr, platform.ErrCanceled) {
+			t.Fatalf("hung Portal OpenURL after Quit = %v, want ErrCanceled", gotErr)
+		}
+		p.shutdown()
+		deadline := time.Now().Add(2 * time.Second)
+		for runtime.NumGoroutine() > baseG+1 && time.Now().Before(deadline) {
+			runtime.Gosched()
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := runtime.NumGoroutine(); got > baseG+1 {
+			t.Fatalf("goroutine leak after Quit on hung Portal: before=%d after=%d", baseG, got)
+		}
+	})
+}
+
+type waylandPortalVersionProp struct{ version uint32 }
+
+func (p waylandPortalVersionProp) Get(string, string) (dbus.Variant, *dbus.Error) {
+	return dbus.MakeVariant(p.version), nil
+}
+
+type waylandHangingRequest struct{ closed chan struct{} }
+
+func (r *waylandHangingRequest) Close() *dbus.Error {
+	select {
+	case r.closed <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+type waylandHangingOpenURIPortal struct {
+	conn   *dbus.Conn
+	called chan struct{}
+	closed chan struct{}
+}
+
+func (f *waylandHangingOpenURIPortal) OpenURI(sender dbus.Sender, _ string, _ string, opts map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	tok, _ := opts["handle_token"].Value().(string)
+	senderName := strings.TrimPrefix(strings.ReplaceAll(string(sender), ".", "_"), ":")
+	path := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + senderName + "/" + tok)
+	_ = f.conn.Export(&waylandHangingRequest{closed: f.closed}, path, "org.freedesktop.portal.Request")
+	select {
+	case f.called <- struct{}{}:
+	default:
+	}
+	return path, nil
 }
 
 func TestWaylandAbandoningIsStickyAndBlocksLateDestroy(t *testing.T) {

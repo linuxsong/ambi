@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +71,14 @@ func New(backend string, post func(func())) *Services {
 	return &Services{backend: backend, post: post}
 }
 
+// PostFunc returns the UI-thread poster bound to s, or nil when s is nil.
+func (s *Services) PostFunc() func(func()) {
+	if s == nil {
+		return nil
+	}
+	return s.post
+}
+
 func (p *Services) postUI(fn func()) {
 	if fn == nil || p.post == nil {
 		return
@@ -102,41 +112,67 @@ func (p *Services) Close() {
 // SetAppHandler installs the application's desktop event receiver.
 func (p *Services) SetAppHandler(h platform.AppHandler) { p.AppHandler = h }
 
-// OpenExternalURL opens rawURL via org.freedesktop.portal.OpenURI when available,
-// falling back to xdg-open. done is posted to the UI thread.
-func (p *Services) OpenExternalURL(ctx context.Context, rawURL, parentWindow, activationToken string, done func(error)) {
-	p.openOutboundTarget(ctx, rawURL, parentWindow, activationToken, false, done)
-}
-
-// OpenExternalFile opens path via org.freedesktop.portal.OpenURI.OpenFile when
-// available, falling back to xdg-open. done is posted to the UI thread.
-func (p *Services) OpenExternalFile(ctx context.Context, path, parentWindow, activationToken string, done func(error)) {
-	p.openOutboundTarget(ctx, path, parentWindow, activationToken, true, done)
-}
-
-// RevealExternalFile shows path in the file manager (Portal OpenDirectory,
-// then FileManager1.ShowItems, then xdg-open on the parent directory). done is
-// posted to the UI thread exactly once.
-func (p *Services) RevealExternalFile(ctx context.Context, path, parentWindow, activationToken string, done func(error)) {
-	p.runShellFile(ctx, path, done, func() error {
-		return revealFile(ctx, path, parentWindow, activationToken, exec.LookPath)
-	})
-}
-
-// TrashExternalFile moves path to the trash (Portal Trash.TrashFile, then gio
-// trash, then a FreeDesktop Trash 1.0 same-filesystem rename) and never deletes
-// it permanently. done is posted to the UI thread exactly once.
-func (p *Services) TrashExternalFile(ctx context.Context, path string, done func(error)) {
-	p.runShellFile(ctx, path, done, func() error {
-		return trashFile(ctx, path, trashEnv{})
-	})
-}
-
-func (p *Services) runShellFile(ctx context.Context, path string, done func(error), op func() error) {
-	if path == "" || strings.ContainsRune(path, '\x00') {
-		op = func() error { return errors.New("linuxdesktop: empty or invalid path") }
+// RunExternalURL synchronously validates and opens rawURL via
+// org.freedesktop.portal.OpenURI, falling back to xdg-open. It performs no
+// internal barrier tracking so platform hosts can own a single barrier.
+func (p *Services) RunExternalURL(ctx context.Context, rawURL, parentWindow, activationToken string) error {
+	if strings.TrimSpace(rawURL) == "" || strings.ContainsRune(rawURL, '\x00') {
+		return errors.New("linuxdesktop: empty or invalid target")
 	}
-	platform.RunShellOperation(ctx, p.post, done, op)
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
+	if handled, err := portalOpenURL(ctx, rawURL, parentWindow, activationToken); handled {
+		return err
+	}
+	return launchXDGOpen(ctx, rawURL, activationToken, exec.LookPath)
+}
+
+// RunExternalFile synchronously validates and opens path via
+// org.freedesktop.portal.OpenURI.OpenFile, falling back to xdg-open. It
+// performs no internal barrier tracking so platform hosts can own a single barrier.
+func (p *Services) RunExternalFile(ctx context.Context, path, parentWindow, activationToken string) error {
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') {
+		return errors.New("linuxdesktop: empty or invalid target")
+	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
+	// Bind the path before dispatch so both backends see the same file
+	// and xdg-open cannot interpret a leading dash as an option.
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("linuxdesktop: open %q: %w", path, err)
+	}
+	if handled, err := portalOpenFile(ctx, absPath, parentWindow, activationToken); handled {
+		return err
+	}
+	return launchXDGOpen(ctx, absPath, activationToken, exec.LookPath)
+}
+
+// RunRevealExternalFile synchronously validates and shows path in the file
+// manager without trimming spaces so trailing-space filenames remain valid.
+func (p *Services) RunRevealExternalFile(ctx context.Context, path, parentWindow, activationToken string) error {
+	if path == "" || strings.ContainsRune(path, '\x00') {
+		return errors.New("linuxdesktop: empty or invalid path")
+	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
+	return revealFile(ctx, path, parentWindow, activationToken, exec.LookPath)
+}
+
+// RunTrashExternalFile synchronously validates and moves path to the trash
+// without trimming spaces so trailing-space filenames remain valid and empty
+// paths never resolve to os.Getwd().
+func (p *Services) RunTrashExternalFile(ctx context.Context, path string) error {
+	if path == "" || strings.ContainsRune(path, '\x00') {
+		return errors.New("linuxdesktop: empty or invalid path")
+	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
+	return trashFile(ctx, path, trashEnv{})
 }
 
 // OpenFiles implements platform.Platform via org.freedesktop.portal.FileChooser

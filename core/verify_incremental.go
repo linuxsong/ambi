@@ -23,7 +23,7 @@ import (
 // privacy bits (needed if a Phase 1 ErrorBoundary crashes before reconciling
 // oldChildren and captures deep-content .Private() into faultModalState; all
 // surviving nodes overwrite flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagOwnPrivate | flagPrivate
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagOwnPrivate | flagPrivate
 
 type oracleMismatchError struct {
 	msg string
@@ -643,6 +643,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifySourceTree = mainTree
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
+	refTree.verifyInsets = mainTree.win.currentWindowInsets()
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq

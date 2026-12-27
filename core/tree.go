@@ -718,6 +718,7 @@ type treeStore struct {
 	verifySourceTree     *treeStore
 	verifyMainToRef      map[NodeID]NodeID
 	verifyFocusVisible   bool
+	verifyInsets         WindowInsets
 	ids                  idIndex
 	sem                  semExportState
 	observers            observerTreeState

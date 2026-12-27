@@ -84,6 +84,88 @@ func WithAllowDuplicateIDs(allow bool) HeadlessOption {
 	}
 }
 
+// WithTitle sets the initial window title before the first frame renders.
+func WithTitle(title string) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.Title = title
+	}
+}
+
+// WithMinSize sets the initial minimum logical content size constraint before
+// the first frame renders.
+func WithMinSize(width, height float32) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.MinWidth = width
+		c.cfg.MinHeight = height
+	}
+}
+
+// WithMaxSize sets the initial maximum logical content size constraint before
+// the first frame renders.
+func WithMaxSize(width, height float32) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.MaxWidth = width
+		c.cfg.MaxHeight = height
+	}
+}
+
+// WithWindowInsets sets the initial SafeArea and Keyboard window insets before
+// the first frame renders.
+func WithWindowInsets(insets core.WindowInsets) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.Insets = toBridgeWindowInsets(insets)
+	}
+}
+
+// WithWindowState sets the initial headless window presentation state label
+// before the first frame renders (ADR-066 §4.8).
+func WithWindowState(state core.WindowState) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.State = uint8(state)
+	}
+}
+
+func toBridgeEdgeInsets(in core.EdgeInsets) corebridge.EdgeInsets {
+	return corebridge.EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func fromBridgeEdgeInsets(in corebridge.EdgeInsets) core.EdgeInsets {
+	return core.EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func toBridgeWindowInsets(in core.WindowInsets) corebridge.WindowInsets {
+	return corebridge.WindowInsets{
+		SafeArea: toBridgeEdgeInsets(in.SafeArea),
+		Keyboard: toBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
+func fromBridgeWindowInsets(in corebridge.WindowInsets) core.WindowInsets {
+	return core.WindowInsets{
+		SafeArea: fromBridgeEdgeInsets(in.SafeArea),
+		Keyboard: fromBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
+func mapBridgeCursorToCore(c uint8) core.Cursor {
+	switch c {
+	case 1:
+		return core.CursorPointer
+	case 2:
+		return core.CursorText
+	case 3:
+		return core.CursorResizeEW
+	case 4:
+		return core.CursorResizeNS
+	case 5:
+		return core.CursorGrab
+	case 6:
+		return core.CursorGrabbing
+	default:
+		return core.CursorDefault
+	}
+}
+
 func mapConfigDirection(dir core.LayoutDirection) uint8 {
 	switch dir {
 	case core.LayoutDirectionLeftToRight:
@@ -343,4 +425,95 @@ func (h *Headless) VerifyIncremental() error {
 		return errNilHeadless
 	}
 	return h.handle.VerifyIncremental()
+}
+
+// Cursor returns the currently committed pointer cursor shape for this window,
+// or CursorDefault for nil, zero-value, or closed windows.
+func (h *Headless) Cursor() core.Cursor {
+	if h.isNil() {
+		return core.CursorDefault
+	}
+	return mapBridgeCursorToCore(h.handle.Cursor())
+}
+
+// Title returns the window's title, or "" for nil, zero-value, or closed windows.
+func (h *Headless) Title() string {
+	if h.isNil() {
+		return ""
+	}
+	return h.handle.Title()
+}
+
+// SetTitle updates the window title without forcing an immediate frame render.
+func (h *Headless) SetTitle(title string) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SetTitle(title)
+}
+
+// Size returns the window's current logical content size, or zero for nil,
+// zero-value, or closed windows.
+func (h *Headless) Size() core.Size {
+	if h.isNil() {
+		return core.Size{}
+	}
+	w, ht := h.handle.Size()
+	return core.Size{Width: w, Height: ht}
+}
+
+// MinSize returns the normalized minimum logical content size, or zero for nil,
+// zero-value, or closed windows.
+func (h *Headless) MinSize() core.Size {
+	if h.isNil() {
+		return core.Size{}
+	}
+	w, ht := h.handle.MinSize()
+	return core.Size{Width: w, Height: ht}
+}
+
+// MaxSize returns the normalized maximum logical content size, or zero for nil,
+// zero-value, or closed windows.
+func (h *Headless) MaxSize() core.Size {
+	if h.isNil() {
+		return core.Size{}
+	}
+	w, ht := h.handle.MaxSize()
+	return core.Size{Width: w, Height: ht}
+}
+
+// SetSizeLimits updates normalized min/max logical content size constraints
+// without forcing an immediate frame render.
+func (h *Headless) SetSizeLimits(minSize, maxSize core.Size) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SetSizeLimits(minSize.Width, minSize.Height, maxSize.Width, maxSize.Height)
+}
+
+// WindowInsets returns the current window insets snapshot, or zero for nil,
+// zero-value, or closed windows.
+func (h *Headless) WindowInsets() core.WindowInsets {
+	if h.isNil() {
+		return core.WindowInsets{}
+	}
+	return fromBridgeWindowInsets(h.handle.WindowInsets())
+}
+
+// SetWindowInsets delivers a simulated window insets update on the UI thread
+// without forcing an immediate frame render.
+func (h *Headless) SetWindowInsets(insets core.WindowInsets) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SetWindowInsets(toBridgeWindowInsets(insets))
+}
+
+// SetWindowState updates the headless window's presentation state label without
+// altering viewport dimensions or forcing an immediate frame render (ADR-066 §4.8).
+func (h *Headless) SetWindowState(state core.WindowState) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SetWindowState(uint8(state))
 }

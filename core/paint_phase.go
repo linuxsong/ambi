@@ -152,25 +152,48 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
-func (p *framePipeline) flushLiveOverflowStateWakes() {
-	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
-		p.tree.app.flushOverflowStateWakes()
+func (p *framePipeline) liveApp() *App {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return nil
 	}
+	return p.tree.app
+}
+
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if app := p.liveApp(); app != nil {
+		app.flushOverflowStateWakes()
+	}
+}
+
+func (p *framePipeline) liveOpenWindow() *Window {
+	if p == nil || p.verifyOnly || p.win == nil || p.win.closed {
+		return nil
+	}
+	return p.win
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
-		p.flushLiveOverflowStateWakes()
-		if !completed && p != nil && !p.verifyOnly {
-			p.win.wakeIfPendingDeferredWork()
+		if completed {
+			p.flushLiveOverflowStateWakes()
+			return
+		}
+		if p != nil && !p.verifyOnly {
+			wakeOnUnwindSafe(p.win, p.liveApp(), false)
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
-	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInsets()
+	}
 	p.flushLiveOverflowStateWakes()
-	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
-		p.win.drainPendingInputsAtSafeExit()
+	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInputsAtSafeExit()
+	}
+	if app := p.liveApp(); app != nil {
+		app.flushDirtyCursors()
 	}
 }
 
@@ -185,6 +208,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
+	if !p.verifyOnly && p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
+			return
+		}
+	}
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
@@ -298,6 +327,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
+		p.win.markCursorDirtyAfterFrameCommit()
 	}
 	scrollChanged := false
 	if !p.verifyOnly {

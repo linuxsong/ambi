@@ -501,10 +501,35 @@ func (hc *headlessCore) pipeline() *framePipeline {
 	return hc.win.pipeline
 }
 
+func toBridgeEdgeInsets(in EdgeInsets) corebridge.EdgeInsets {
+	return corebridge.EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func fromBridgeEdgeInsets(in corebridge.EdgeInsets) EdgeInsets {
+	return EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func toBridgeWindowInsets(in WindowInsets) corebridge.WindowInsets {
+	return corebridge.WindowInsets{
+		SafeArea: toBridgeEdgeInsets(in.SafeArea),
+		Keyboard: toBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
+func fromBridgeWindowInsets(in corebridge.WindowInsets) WindowInsets {
+	return WindowInsets{
+		SafeArea: fromBridgeEdgeInsets(in.SafeArea),
+		Keyboard: fromBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
 func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
-	w := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
-	h := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
+	rawW := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
+	rawH := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
 	scale := normalizeScale(cfg.Scale)
+	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(cfg.MinWidth, cfg.MinHeight, cfg.MaxWidth, cfg.MaxHeight)
+	initState := normalizeWindowState(cfg.State)
+	w, h := platform.ClampContentSize(rawW, rawH, minW, minH, maxW, maxH)
 
 	var app *App
 	ownsApp := false
@@ -567,6 +592,13 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		fonts:    fonts,
 		active:   true,
 		headless: true,
+		meta: windowMeta{
+			title:         cfg.Title,
+			minSize:       Size{Width: minW, Height: minH},
+			maxSize:       Size{Width: maxW, Height: maxH},
+			headlessState: initState,
+		},
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets)),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -1652,6 +1684,79 @@ func (hc *headlessCore) ClearAnnouncements() {
 		return
 	}
 	hc.win.clearAnnouncements()
+}
+
+func (hc *headlessCore) Cursor() uint8 {
+	if hc.isClosed() {
+		return 0
+	}
+	return mapBridgeCursor(hc.win.cursor.committed)
+}
+
+func (hc *headlessCore) Title() string {
+	if hc.isClosed() {
+		return ""
+	}
+	return hc.win.Title()
+}
+
+func (hc *headlessCore) SetTitle(title string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.SetTitle(title)
+}
+
+func (hc *headlessCore) Size() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.Size()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) MinSize() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.MinSize()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) MaxSize() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.MaxSize()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) SetSizeLimits(minW, minH, maxW, maxH float32) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.SetSizeLimits(Size{Width: minW, Height: minH}, Size{Width: maxW, Height: maxH})
+}
+
+func (hc *headlessCore) WindowInsets() corebridge.WindowInsets {
+	if hc.isClosed() {
+		return corebridge.WindowInsets{}
+	}
+	return toBridgeWindowInsets(hc.win.Insets())
+}
+
+func (hc *headlessCore) SetWindowInsets(in corebridge.WindowInsets) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.applyWindowInsets(fromBridgeWindowInsets(in))
+}
+
+func (hc *headlessCore) SetWindowState(state uint8) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setHeadlessWindowState(WindowState(state))
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

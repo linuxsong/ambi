@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
 
 sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

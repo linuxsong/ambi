@@ -1327,7 +1327,7 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 	for rel, content := range map[string]string{
 		"internal/layout/tree.go": "package layout\n",
 		"ui/m_test.go":            "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
-		"internal/gpu/m_test.go": "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/gpu/m_test.go":  "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
 	} {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

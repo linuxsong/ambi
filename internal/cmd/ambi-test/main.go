@@ -15,6 +15,7 @@
 //	scripts/test.sh lock-status [-wait|--wait]
 //	scripts/test.sh gotest PASS [--- PASS]...
 //	scripts/test.sh check-matrix
+//	scripts/test.sh metrics-affected TARGET...
 //	scripts/test.sh -h
 package main
 
@@ -56,6 +57,9 @@ the manifest, defaults and policies live in internal/cmd/ambi-test.
   scripts/test.sh check-matrix           run the cross-platform vet/build/test-
                                          compile matrix with an in-memory VFS
                                          and dynamic core pool (used by check.sh)
+  scripts/test.sh metrics-affected TARGET...
+                                         list target packages affected by
+                                         ambi_metrics including transitive deps
   scripts/test.sh -h                     this help, the steps, the settings
 
 Exit 0: every step passed. 1: a step failed. 2: nothing failed, but a
@@ -107,6 +111,9 @@ func runCLI(args []string, rawEnv []string, repoDir string, stdout, stderr io.Wr
 
 	case "check-matrix":
 		return runCheckMatrixCommand(args[1:], rawEnv, repoDir, stdout, stderr)
+
+	case "metrics-affected":
+		return runMetricsAffectedCommand(args[1:], rawEnv, repoDir, stdout, stderr)
 
 	case "status":
 		if len(args) > 1 {

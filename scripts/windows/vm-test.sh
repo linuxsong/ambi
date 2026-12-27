@@ -121,7 +121,18 @@ unattended() { [[ ${AMBI_TEST_UNATTENDED:-0} == 1 || ${AMBI_AUTO_FETCH:-1} == 0 
 
 qemu_pid=
 work=
+_vm_bg_pids=()
 cleanup() {
+	if ((${#_vm_bg_pids[@]} > 0)); then
+		local bp
+		for bp in "${_vm_bg_pids[@]}"; do
+			if kill -0 "$bp" 2>/dev/null; then
+				kill "$bp" 2>/dev/null || true
+				wait "$bp" 2>/dev/null || true
+			fi
+		done
+		_vm_bg_pids=()
+	fi
 	if [[ $qemu_pid ]] && kill -0 "$qemu_pid" 2>/dev/null; then
 		kill "$qemu_pid" 2>/dev/null || true
 	fi
@@ -464,6 +475,7 @@ wait_build_batch() {
 	done
 	eval "${pids_name}=()"
 	eval "${logs_name}=()"
+	_vm_bg_pids=()
 	((fail == 0)) || die "$fail_msg"
 }
 
@@ -491,7 +503,7 @@ build_job() {
 	else
 		mkdir -p "$job/bin" "$job/src"
 	fi
-	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}} {{.Dir}}{{end}}' "$@" | sed '/^$/d')
+	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
 	# Tests read their sources and testdata (also a parent's) relative to the
 	# package directory. docs/ is left out: FAT may not keep its file names.
@@ -532,7 +544,7 @@ build_job() {
 	# e2e starts example applications, which the guest cannot build: the
 	# ones its Windows test files start are prebuilt into bin/e2e.
 	module=$(go list -m)
-	if grep -q "^$module/e2e " <<<"$list"; then
+	if grep -q "^$module/e2e	" <<<"$list"; then
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		mkdir -p "$job/bin/e2e"
 		# The guest has no Go or network. Give it the distributable zip
@@ -569,6 +581,7 @@ build_job() {
 			local e2e_log="$e2e_log_dir/app-$e2e_seq.log"
 			GOOS=windows GOARCH=amd64 go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.exe" "./$app" >"$e2e_log" 2>&1 &
 			e2e_pids[${#e2e_pids[@]}]=$!
+			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
 			e2e_logs[${#e2e_logs[@]}]=$e2e_log
 		done
 		# buildMetrics (the load runner, the startup examples) takes
@@ -583,6 +596,7 @@ build_job() {
 			local e2e_log="$e2e_log_dir/metrics-$e2e_seq.log"
 			GOOS=windows GOARCH=amd64 go build -tags ambi_metrics -o "$job/bin/e2e/${app//\//_}_metrics.exe" "./$app" >"$e2e_log" 2>&1 &
 			e2e_pids[${#e2e_pids[@]}]=$!
+			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
 			e2e_logs[${#e2e_logs[@]}]=$e2e_log
 		done
 		if ((${#e2e_pids[@]} > 0)); then
@@ -629,13 +643,17 @@ build_job() {
 	local batch_pids=() batch_logs=() max_test_jobs
 	max_test_jobs=$(build_parallel_limit)
 	mkdir -p "$batch_root"
-	awk -v prefix="$batch_root/batch." '
-		NF < 2 { next }
+	awk -F'\t' -v prefix="$batch_root/batch." '
+		NF < 2 || $1 == "" { next }
 		{
 			imp = $1
-			base = imp
-			sub(/.*\//, "", base)
-			idx = ++seen[base]
+			n = split(imp, parts, "/")
+			base = parts[n]
+			if (base ~ /^v[2-9][0-9]*$/ && n > 1) {
+				base = parts[n - 1]
+			}
+			key = tolower(base)
+			idx = ++seen[key]
 			print idx "\t" imp "\t" $2 "\t" base
 			print imp > (prefix idx)
 		}
@@ -660,6 +678,7 @@ build_job() {
 		log "building batch $idx (${#batch_pkgs[@]} package(s))"
 		GOOS=windows GOARCH="$vm_arch" go test -c ${go_tags[@]+"${go_tags[@]}"} -o "$bdir/" "${batch_pkgs[@]}" >"$b_log" 2>&1 &
 		batch_pids[${#batch_pids[@]}]=$!
+		_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
 		batch_logs[${#batch_logs[@]}]=$b_log
 	done
 	if ((${#batch_pids[@]} > 0)); then

@@ -149,20 +149,12 @@ list_host_buildable_dirs() {
 	done <<<"$pkg_list"
 }
 
-dir_has_metrics_constraint() {
-	local dir=$1
-	local f
-	for f in "$dir"/*.go; do
-		[[ -f $f ]] || continue
-		if awk '
-			/^[[:space:]]*package[[:space:]]/ { exit 1 }
-			/^[[:space:]]*\/\/(go:build|[[:space:]]*\+build)[[:space:]].*ambi_metrics([^A-Za-z0-9_]|$)/ { found = 1; exit 0 }
-			END { exit(found ? 0 : 1) }
-		' "$f"; then
-			return 0
-		fi
-	done
-	return 1
+find_metrics_affected() {
+	local out
+	if ! out=$(ambi_run_cached_go_tool ./internal/cmd/ambi-test metrics-affected "$@"); then
+		return 1
+	fi
+	printf '%s\n' "$out"
 }
 
 match_changed_dirs() {
@@ -366,15 +358,13 @@ if [[ $explicit_targets -eq 0 ]]; then
 		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
 	done <<<"$matched_default"
 
-	metrics_candidates=()
+	raw_targets=()
 	while IFS= read -r dir; do
-		[[ -n $dir ]] || continue
-		if dir_has_metrics_constraint "$dir"; then
-			metrics_candidates[${#metrics_candidates[@]}]=$dir
-		fi
+		[[ -n $dir ]] && raw_targets[${#raw_targets[@]}]=$dir
 	done <<<"$raw_sorted"
-	if [[ ${#metrics_candidates[@]} -gt 0 ]]; then
-		metrics_sorted=$(printf '%s\n' "${metrics_candidates[@]}" | LC_ALL=C sort -u)
+	metrics_raw=$(find_metrics_affected "${raw_targets[@]}") || exit 1
+	if [[ -n $metrics_raw ]]; then
+		metrics_sorted=$(printf '%s\n' "$metrics_raw" | LC_ALL=C sort -u)
 		host_metrics_dirs=$(list_host_buildable_dirs "ambi_metrics")
 		matched_metrics=$(match_changed_dirs "$metrics_sorted" "$host_metrics_dirs")
 		while IFS= read -r dir; do
@@ -387,23 +377,12 @@ else
 		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
 	done <<<"$matched_default"
 
-	metrics_targets=()
-	has_wildcard=0
-	for p in "${pkgs[@]}"; do
-		if [[ $p == *"..."* ]]; then
-			has_wildcard=1
-			break
-		fi
-		if [[ -d $p ]] && dir_has_metrics_constraint "$p"; then
-			metrics_targets[${#metrics_targets[@]}]=$p
-		fi
-	done
-	if [[ $has_wildcard -eq 1 ]]; then
-		matched_metrics=$(filter_explicit_targets "ambi_metrics" "${pkgs[@]}")
+	metrics_raw=$(find_metrics_affected "${pkgs[@]}") || exit 1
+	if [[ -n $metrics_raw ]]; then
+		metrics_targets=()
 		while IFS= read -r dir; do
-			[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
-		done <<<"$matched_metrics"
-	elif [[ ${#metrics_targets[@]} -gt 0 ]]; then
+			[[ -n $dir ]] && metrics_targets[${#metrics_targets[@]}]=$dir
+		done <<<"$metrics_raw"
 		matched_metrics=$(filter_explicit_targets "ambi_metrics" "${metrics_targets[@]}")
 		while IFS= read -r dir; do
 			[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir

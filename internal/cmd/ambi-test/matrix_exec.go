@@ -41,10 +41,10 @@ func newMatrixCorePool(totalCores, maxJobs int) *matrixCorePool {
 	return p
 }
 
-func (p *matrixCorePool) acquire(ctx context.Context, readyCount func() int) (int, error) {
+func (p *matrixCorePool) acquire(ctx context.Context, queuedCount func() int) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for p.used >= p.total {
+	for p.used >= p.total || p.running >= p.maxJobs {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
@@ -54,16 +54,16 @@ func (p *matrixCorePool) acquire(ctx context.Context, readyCount func() int) (in
 		return 0, ctx.Err()
 	}
 	free := p.total - p.used
-	want := p.total
 	pending := 1
-	if readyCount != nil {
-		pending = max(1, readyCount())
+	if queuedCount != nil {
+		pending += max(0, queuedCount())
 	}
-	active := max(1, min(p.maxJobs, p.running+pending))
-	if !(p.running == 0 && pending == 1) {
-		want = max(1, p.total/active)
+	slotsLeft := max(1, min(p.maxJobs-p.running, pending))
+	grant := free
+	if !(slotsLeft == 1 && p.running == 0) {
+		want := (free + slotsLeft - 1) / slotsLeft
+		grant = max(1, min(free, want))
 	}
-	grant := max(1, min(free, want))
 	p.used += grant
 	p.running++
 	return grant, nil
@@ -149,19 +149,44 @@ func (ts *targetExecState) markFailed(rc int, msg string) {
 	ts.mu.Unlock()
 }
 
-func detectHostTriple(ctx context.Context, repoDir string, env []string) (string, error) {
+func stripEnvKeys(baseEnv []string, keys ...string) []string {
+	out := make([]string, 0, len(baseEnv))
+	for _, kv := range baseEnv {
+		drop := false
+		for _, k := range keys {
+			if strings.HasPrefix(kv, k+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func detectHostEnv(ctx context.Context, repoDir string, env []string) (goos, goarch, cgo string, err error) {
 	cmd := exec.CommandContext(ctx, "go", "env", "GOOS", "GOARCH", "CGO_ENABLED")
 	cmd.Dir = repoDir
-	cmd.Env = env
+	cmd.Env = stripEnvKeys(env, "GOFLAGS")
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("check.sh: go env GOOS GOARCH CGO_ENABLED: %w", err)
+		return "", "", "", fmt.Errorf("check.sh: go env GOOS GOARCH CGO_ENABLED: %w", err)
 	}
 	lines := strings.Fields(string(out))
 	if len(lines) != 3 {
-		return "", fmt.Errorf("check.sh: unexpected go env output: %q", strings.TrimSpace(string(out)))
+		return "", "", "", fmt.Errorf("check.sh: unexpected go env output: %q", strings.TrimSpace(string(out)))
 	}
-	return lines[0] + "/" + lines[1] + "/" + lines[2], nil
+	return lines[0], lines[1], lines[2], nil
+}
+
+func detectHostTriple(ctx context.Context, repoDir string, env []string) (string, error) {
+	goos, goarch, cgo, err := detectHostEnv(ctx, repoDir, env)
+	if err != nil {
+		return "", err
+	}
+	return goos + "/" + goarch + "/" + cgo, nil
 }
 
 func runCheckMatrixCommand(args, rawEnv []string, repoDir string, stdout, stderr io.Writer) int {
@@ -458,6 +483,10 @@ func executeMatrixPlanWithRunner(
 	if failed {
 		return 1
 	}
+	if ctx.Err() != nil {
+		fmt.Fprintf(stderr, "check.sh: matrix canceled: %v\n", ctx.Err())
+		return 1
+	}
 	return 0
 }
 
@@ -480,16 +509,7 @@ func runGoMatrixItem(ctx context.Context, repoDir string, baseEnv []string, tp t
 			}
 		}
 	}
-	env := make([]string, 0, len(baseEnv)+4)
-	for _, kv := range baseEnv {
-		if strings.HasPrefix(kv, "GOOS=") ||
-			strings.HasPrefix(kv, "GOARCH=") ||
-			strings.HasPrefix(kv, "CGO_ENABLED=") ||
-			strings.HasPrefix(kv, "GOMAXPROCS=") {
-			continue
-		}
-		env = append(env, kv)
-	}
+	env := stripEnvKeys(baseEnv, "GOOS", "GOARCH", "CGO_ENABLED", "GOMAXPROCS", "GOFLAGS")
 	env = append(env,
 		"GOOS="+tp.goos,
 		"GOARCH="+tp.goarch,

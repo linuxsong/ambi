@@ -110,7 +110,7 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
   pass1_log="$work/x11-pass1.log"
   # shellcheck disable=SC2086
-  if ! go test -p 1 -count=1 "${tags[@]}" "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
+  if ! go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
     exit 1
   fi
   if [[ -n ${AMBI_X11_PKGS:-} ]]; then
@@ -122,7 +122,7 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   fi
   if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
     onf_log="$work/x11-on-next-frame.log"
-    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 "${tags[@]}" -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
+    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
       exit 1
     fi
     if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
@@ -200,7 +200,7 @@ done
 if (( ! has_v )); then
   wm_args=(-v "${wm_args[@]}")
 fi
-if ! AMBI_X11_TEST_WM=1 go test -p 1 -count=1 "${tags[@]}" "${wm_args[@]}" -run '^TestX11(TitleBar|Geometry)WithWM$' ./internal/platform/x11/ 2>&1 | tee "$wm_log"; then
+if ! AMBI_X11_TEST_WM=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} "${wm_args[@]}" -run '^TestX11(TitleBar|Geometry)WithWM$' ./internal/platform/x11/ 2>&1 | tee "$wm_log"; then
   exit 1
 fi
 if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$wm_log"; then

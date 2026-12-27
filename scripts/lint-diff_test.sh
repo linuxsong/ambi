@@ -123,10 +123,19 @@ fi
 
 echo "=== 2. Filter non-host-buildable / nested go.mod packages while still running structcheck ==="
 t2_repo="$work/t2_repo"
-mkdir -p "$t2_repo/scripts/lib" "$t2_repo/internal/cmd/structcheck" "$t2_repo/okpkg" "$t2_repo/winonly" "$t2_repo/nestedmod"
+mkdir -p "$t2_repo/scripts/lib" "$t2_repo/internal/cmd/structcheck" "$t2_repo/internal/cmd/ambi-test" "$t2_repo/internal/nativedeps" "$t2_repo/okpkg" "$t2_repo/winonly" "$t2_repo/nestedmod"
 cp "$repo_root/scripts/lint-diff.sh" "$t2_repo/scripts/"
 cp "$repo_root/scripts/lib/cached-go-tool.sh" "$t2_repo/scripts/lib/"
 cp "$repo_root"/internal/cmd/structcheck/*.go "$t2_repo/internal/cmd/structcheck/"
+for f in "$repo_root"/internal/cmd/ambi-test/*.go; do
+	[[ $f == *_test.go ]] && continue
+	sed 's|github.com/linuxsong/ambi/internal/nativedeps|example.com/lintdifftest/internal/nativedeps|g' "$f" >"$t2_repo/internal/cmd/ambi-test/$(basename "$f")"
+done
+for f in "$repo_root"/internal/nativedeps/*.go; do
+	[[ $f == *_test.go ]] && continue
+	cp "$f" "$t2_repo/internal/nativedeps/"
+done
+export AMBI_TEST_STATE_DIR="$work/t2_state"
 cat >"$t2_repo/go.mod" <<'EOF'
 module example.com/lintdifftest
 
@@ -344,17 +353,36 @@ if [[ $got_args != "$want_args" ]]; then
 	exit 1
 fi
 first_builds=$(wc -l <"$t2e_build_log" | tr -d ' ')
-if [[ $first_builds -ne 1 ]]; then
-	echo "case 2e expected 1 initial structcheck build, got $first_builds" >&2
+if [[ $first_builds -ne 2 ]]; then
+	echo "case 2e expected 2 initial tool builds (ambi-test + structcheck), got $first_builds" >&2
 	exit 1
 fi
 : >"$lint_log"
 AMBI_TEST_STATE_DIR="$t2e_state" PATH="$t2e_go_bin:$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2e_2.out"
 second_builds=$(wc -l <"$t2e_build_log" | tr -d ' ')
-if [[ $second_builds -ne 1 ]]; then
-	echo "case 2e expected cached structcheck hit (1 total build), got $second_builds" >&2
+if [[ $second_builds -ne 2 ]]; then
+	echo "case 2e expected cached tool hits (2 total builds), got $second_builds" >&2
 	exit 1
 fi
+# Case 2f: BOM, block comment before package, transitive dependency (wayland/input_time
+# pattern), and explicit full import path.
+mkdir -p "$t2_repo/bompkg" "$t2_repo/blkpkg" "$t2_repo/mbase" "$t2_repo/mconsumer"
+printf '\357\273\277//go:build ambi_metrics\n\npackage bompkg\nfunc B() {}\n' >"$t2_repo/bompkg/b.go"
+printf '/*\npackage fake\n*/\n//go:build ambi_metrics\n\npackage blkpkg\nfunc K() {}\n' >"$t2_repo/blkpkg/k.go"
+printf '//go:build !ambi_metrics\n\npackage mbase\nconst Flag = false\n' >"$t2_repo/mbase/off.go"
+printf '//go:build ambi_metrics\n\npackage mbase\nconst Flag = true\n' >"$t2_repo/mbase/on.go"
+printf 'package mconsumer\nimport "example.com/lintdifftest/mbase"\nfunc Use() bool { return mbase.Flag }\n' >"$t2_repo/mconsumer/c.go"
+: >"$lint_log"
+AMBI_TEST_STATE_DIR="$t2e_state" PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./okpkg example.com/lintdifftest/mconsumer ./bompkg ./blkpkg >"$work/t2f.out"
+got_args=$(cat "$lint_log")
+want_args=$(printf 'run --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer')
+# Note: blkpkg and bompkg have only ambi_metrics files, so default pass excludes them.
+want_args=$(printf 'run --new-from-merge-base=origin/main ./mconsumer ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer')
+if [[ $got_args != "$want_args" ]]; then
+	echo "case 2f args mismatch: got=$got_args want=$want_args" >&2
+	exit 1
+fi
+rm -rf "$t2_repo/bompkg" "$t2_repo/blkpkg" "$t2_repo/mbase" "$t2_repo/mconsumer"
 # Clean up Case 2e files and confirm zero metrics-constrained packages skip the second go list.
 rm -rf "$t2_repo/mixedpkg" "$t2_repo/metricsonly" "$t2_repo/nometrics"
 t2e_list_log="$work/t2e_list.log"

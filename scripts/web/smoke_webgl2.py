@@ -39,6 +39,9 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXECUTOR_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "gpu_executor.mjs"
 WEBGL2_EXECUTOR_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "webgl2_executor.mjs"
@@ -1045,7 +1048,7 @@ def run_bench_mode(args: argparse.Namespace) -> int:
             "engines": {},
         }
 
-        with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+        with http.server.HTTPServer(("127.0.0.1", 0), handler) as httpd:
             port = httpd.server_address[1]
             base_url = f"http://127.0.0.1:{port}/bench"
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)

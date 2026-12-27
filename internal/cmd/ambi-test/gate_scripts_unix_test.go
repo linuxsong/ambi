@@ -132,10 +132,10 @@ func TestX11OnlyWMMode(t *testing.T) {
 printf '%s' "$MOCK_WM_OUT"
 exit "${MOCK_WM_RC:-0}"
 `)
-	runX11 := func(extraEnv ...string) (int, string) {
+	runX11WithBash := func(bashBin string, extraEnv ...string) (int, string) {
 		_ = os.Remove(goLog)
 		_ = os.Remove(xorgLog)
-		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join("..", "..", "..", "scripts", "linux", "x11-test.sh"))
+		cmd := exec.CommandContext(t.Context(), bashBin, filepath.Join("..", "..", "..", "scripts", "linux", "x11-test.sh"))
 		cmd.Env = append([]string{"PATH=" + dir + ":" + os.Getenv("PATH"), "TMPDIR=" + dir}, extraEnv...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -145,6 +145,9 @@ exit "${MOCK_WM_RC:-0}"
 			return cmd.ProcessState.ExitCode(), string(out)
 		}
 		return 0, string(out)
+	}
+	runX11 := func(extraEnv ...string) (int, string) {
+		return runX11WithBash("bash", extraEnv...)
 	}
 
 	// 1. Conflict with AMBI_X11_OPENBOX=0 exits 2 before starting Xorg.
@@ -186,6 +189,91 @@ exit "${MOCK_WM_RC:-0}"
 	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+onlyOnePass); rc != 1 || !strings.Contains(out, "did not report PASS") {
 		t.Fatalf("ONLY_WM missing second pass rc=%d want 1:\n%s", rc, out)
 	}
+
+	// 5. Verify empty tags array under /bin/bash (bash 3.2 on macOS) + set -u does not fail unbound.
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		if rc, out := runX11WithBash("/bin/bash", "AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+bothPass); rc != 0 {
+			t.Fatalf("/bin/bash ONLY_WM empty tags rc=%d want 0:\n%s", rc, out)
+		}
+		if rc, out := runX11WithBash("/bin/bash", "AMBI_X11_OPENBOX=0", "MOCK_WM_OUT=ok\n"); rc != 0 {
+			t.Fatalf("/bin/bash pass1 empty tags rc=%d want 0:\n%s", rc, out)
+		}
+	}
+}
+
+func TestContainerTestX11WMOnlyWMFlag(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initTestGitRepo(t)
+	writeFile := func(rel, content string, mode os.FileMode) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"scripts/linux/container-test.sh", "scripts/lib/native-deps.sh", "scripts/lib/container-prune.sh"} {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(rel, string(data), 0o755)
+	}
+	writeFile("scripts/linux/gui.Dockerfile", "FROM ubuntu:26.10\n", 0o644)
+	writeFile("scripts/linux/ime.Dockerfile", "ARG BASE\nFROM ${BASE}\n", 0o644)
+	writeFile("third_party/wgpu/linux-amd64/libwgpu_native.so", "so", 0o644)
+	writeFile("third_party/accesskit/linux-amd64/libaccesskit.so", "so", 0o644)
+
+	mockBin := t.TempDir()
+	dockerLog := filepath.Join(mockBin, "docker.log")
+	writeScript(t, mockBin, "go", `case "$*" in
+  *"-components wgpu"*) echo "$PWD/third_party/wgpu/linux-amd64/libwgpu_native.so" ;;
+  *"-components accesskit"*) echo "$PWD/third_party/accesskit/linux-amd64/libaccesskit.so" ;;
+esac
+`)
+	writeScript(t, mockBin, "docker", `case "$1" in
+  info) echo 8589934592 ;;
+  image) exit 0 ;;
+  ps) exit 0 ;;
+  inspect) echo false ;;
+  cp) exit 1 ;;
+  rm) exit 0 ;;
+  run) printf 'RUN %s\n' "$*" >>"`+dockerLog+`"; cat >/dev/null ;;
+esac
+`)
+	runCT := func(groups ...string) string {
+		_ = os.Remove(dockerLog)
+		args := append([]string{filepath.Join(repo, "scripts", "linux", "container-test.sh"), "--arch", "amd64"}, groups...)
+		cmd := exec.CommandContext(t.Context(), "bash", args...)
+		cmd.Env = []string{
+			"PATH=" + mockBin + ":" + os.Getenv("PATH"),
+			"DOCKER_HOST=unix:///tmp/mock.sock",
+			"AMBI_TEST_UNATTENDED=1",
+			"AMBI_AUTO_FETCH=0",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("container-test.sh %v failed: %v\n%s", groups, err, out)
+		}
+		data, err := os.ReadFile(dockerLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	both := runCT("x11", "x11-wm")
+	if !strings.Contains(both, "-e AMBI_X11_ONLY_WM=1") {
+		t.Fatalf("x11 + x11-wm should pass AMBI_X11_ONLY_WM=1 to docker run:\n%s", both)
+	}
+	onlyWM := runCT("x11-wm")
+	if strings.Contains(onlyWM, "-e AMBI_X11_ONLY_WM=1") {
+		t.Fatalf("standalone x11-wm must NOT pass -e AMBI_X11_ONLY_WM=1:\n%s", onlyWM)
+	}
 }
 
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
@@ -193,7 +281,21 @@ func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := initTestGitRepo(t)
+	baseDir := filepath.Join(t.TempDir(), "repo with spaces")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(baseDir, "ambi")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"config", "user.name", "t"}, {"config", "user.email", "t@e"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
 	writeFile := func(rel, content string, mode os.FileMode) {
 		p := filepath.Join(repo, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

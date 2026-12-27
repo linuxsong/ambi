@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/build"
 	"io"
 	"os"
 	"os/exec"
@@ -91,6 +92,21 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 
 	for _, target := range defaultMatrixTargets {
 		goos, goarch, _ := strings.Cut(target, "/")
+		// Verify normalized ToolTags match real `go list` exactly (using ./core).
+		ttCmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{join context.ToolTags ","}}`, "./core")
+		ttCmd.Dir = repoRoot
+		ttCmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+		ttOut, err := ttCmd.Output()
+		if err != nil {
+			t.Fatalf("go list ToolTags (%s): %v", target, err)
+		}
+		wantTT := splitBuildTags(strings.TrimSpace(string(ttOut)))
+		gotTT := normalizeToolTags(build.Default.ToolTags, goos, goarch)
+		slices.Sort(wantTT)
+		slices.Sort(gotTT)
+		if !slices.Equal(gotTT, wantTT) {
+			t.Fatalf("%s ToolTags mismatch:\ngot : %v\nwant: %v", target, gotTT, wantTT)
+		}
 		if goos == "ios" {
 			// ios/arm64 library packages match go list -e filtering (non-main, len(GoFiles) > 0).
 			baseView, _, err := vfs.evaluateView(goos, goarch, "")
@@ -177,11 +193,27 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	writeTestFile(t, repo, "mid/mid.go", "package mid\nimport \"example.com/mat/lib\"\nfunc Mid() int { return lib.Lib() }\n")
 	writeTestFile(t, repo, "mid/mid_test.go", "package mid\nimport \"testing\"\nfunc TestMid(t *testing.T) {}\n")
 	writeTestFile(t, repo, "cmd/app/main.go", "package main\nimport \"example.com/mat/mid\"\nfunc main() { _ = mid.Mid() }\n")
-	// Duplicate basename packages for batch splitting.
-	writeTestFile(t, repo, "a/util/u.go", "package util\n")
-	writeTestFile(t, repo, "a/util/u_test.go", "package util\nimport \"testing\"\nfunc TestU(t *testing.T) {}\n")
+	// Duplicate basename packages (including case collision and /v2 suffix) for batch splitting.
+	writeTestFile(t, repo, "a/Util/u.go", "package util\n")
+	writeTestFile(t, repo, "a/Util/u_test.go", "package util\nimport \"testing\"\nfunc TestU(t *testing.T) {}\n")
 	writeTestFile(t, repo, "b/util/u.go", "package util\n")
 	writeTestFile(t, repo, "b/util/u_test.go", "package util\nimport \"testing\"\nfunc TestU(t *testing.T) {}\n")
+	writeTestFile(t, repo, "c/util/v2/u.go", "package util\n")
+	writeTestFile(t, repo, "c/util/v2/u_test.go", "package util\nimport \"testing\"\nfunc TestU(t *testing.T) {}\n")
+	// Multi-hop prod reverse dep through a test-only-changed intermediate package:
+	// hopA (prod diff) <- hopB (test-only diff) <- hopC (no tag diff).
+	writeTestFile(t, repo, "hopA/a.go", "//go:build !ambi_metrics\n\npackage hopA\nfunc A() int { return 0 }\n")
+	writeTestFile(t, repo, "hopA/a_on.go", "//go:build ambi_metrics\n\npackage hopA\nfunc A() int { return 1 }\n")
+	writeTestFile(t, repo, "hopB/b.go", "package hopB\nimport \"example.com/mat/hopA\"\nfunc B() int { return hopA.A() }\n")
+	writeTestFile(t, repo, "hopB/b_test.go", "//go:build ambi_metrics\n\npackage hopB\nimport \"testing\"\nfunc TestB(t *testing.T) {}\n")
+	writeTestFile(t, repo, "hopC/c.go", "package hopC\nimport \"example.com/mat/hopB\"\nfunc C() int { return hopB.B() }\n")
+	// Directory symlink pointing to a conflicting package directory must NOT be followed.
+	conflictDir := t.TempDir()
+	writeTestFile(t, conflictDir, "x.go", "package one\n")
+	writeTestFile(t, conflictDir, "y.go", "package two\n")
+	if err := os.Symlink(conflictDir, filepath.Join(repo, "symdir")); err != nil {
+		t.Fatal(err)
+	}
 	// Metal native tag without gpufault intersection -> composite tag matches ambi_metal_native.
 	writeTestFile(t, repo, "gfx/gfx_metal.go", "//go:build darwin && arm64 && ambi_metal_native\n\npackage gfx\nfunc Metal() {}\n")
 	// Nested module must be skipped completely (even with multiple packages inside).
@@ -198,10 +230,11 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	if darwinTP.runVet {
 		t.Fatal("host target darwin/arm64/0 must skip go vet")
 	}
-	if len(darwinTP.baseTests) != 2 {
-		t.Fatalf("duplicate basename util must split into 2 batches, got %v", darwinTP.baseTests)
+	if len(darwinTP.baseTests) != 3 {
+		t.Fatalf("case-folded and /v2 duplicate basename util must split into 3 batches, got %v", darwinTP.baseTests)
 	}
-	// Check ambi_metrics job picked up base (test), lib (build), mid (revDep build), cmd/app (revDep main build).
+	// Check ambi_metrics job picked up base (test), lib (build), mid (revDep build), cmd/app (revDep main build),
+	// and multi-hop hopA -> hopB(test-only diff) -> hopC(revDep build).
 	var metricsJob *tagJobPlan
 	for i := range darwinTP.tagJobs {
 		if darwinTP.tagJobs[i].tags == "ambi_metrics" {
@@ -213,9 +246,10 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	}
 	if !slices.Contains(metricsJob.buildPkgs, "example.com/mat/lib") ||
 		!slices.Contains(metricsJob.buildPkgs, "example.com/mat/mid") ||
+		!slices.Contains(metricsJob.buildPkgs, "example.com/mat/hopC") ||
 		!slices.Equal(metricsJob.mainBuildPkgs, []string{"example.com/mat/cmd/app"}) ||
-		metricsJob.revDepCount < 2 {
-		t.Fatalf("unexpected ambi_metrics job (reverse deps / main build): %+v", *metricsJob)
+		metricsJob.revDepCount < 3 {
+		t.Fatalf("unexpected ambi_metrics job (multi-hop reverse deps / main build): %+v", *metricsJob)
 	}
 	// Check composite tag skip: ambi_metal_native,ambi_gpufault matches ambi_metal_native.
 	var sawCompositeSkip, sawBaseSkip bool
@@ -373,16 +407,76 @@ func TestMatrixCorePoolTailExpansionAndWarmOrdering(t *testing.T) {
 
 	// Single-item tail expansion must grant all 8 cores.
 	pool := newMatrixCorePool(8, 4)
-	g, err := pool.acquire(context.Background(), func() int { return 1 })
+	g, err := pool.acquire(context.Background(), func() int { return 0 })
 	if err != nil || g != 8 {
 		t.Fatalf("single tail acquire = (%d, %v), want (8, nil)", g, err)
 	}
+	pool.release(g)
 
-	// Canceled context must wake a blocked acquire via wakeAll.
+	// Two ready tasks (1 popped + 1 queued) must split 8 cores 4/4, not 8/wait.
+	pairPool := newMatrixCorePool(8, 4)
+	g1, err := pairPool.acquire(context.Background(), func() int { return 1 })
+	if err != nil || g1 != 4 {
+		t.Fatalf("first of two ready tasks acquire = (%d, %v), want (4, nil)", g1, err)
+	}
+	g2, err := pairPool.acquire(context.Background(), func() int { return 0 })
+	if err != nil || g2 != 4 {
+		t.Fatalf("second of two ready tasks acquire = (%d, %v), want (4, nil)", g2, err)
+	}
+	pairPool.release(g1)
+	pairPool.release(g2)
+
+	// Ceiling division avoids leaving remainder cores idle (10 / 4 -> 3).
+	ceilPool := newMatrixCorePool(10, 4)
+	gc, err := ceilPool.acquire(context.Background(), func() int { return 3 })
+	if err != nil || gc != 3 {
+		t.Fatalf("ceil acquire(10, 4 slots) = (%d, %v), want (3, nil)", gc, err)
+	}
+	ceilPool.release(gc)
+
+	// maxJobs caps concurrency even when free cores remain.
+	capPool := newMatrixCorePool(16, 2)
+	c1, err := capPool.acquire(context.Background(), func() int { return 2 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := capPool.acquire(context.Background(), func() int { return 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedDone := make(chan struct{})
+	go func() {
+		defer close(blockedDone)
+		c3, aErr := capPool.acquire(context.Background(), func() int { return 0 })
+		if aErr != nil {
+			t.Errorf("third acquire after release failed: %v", aErr)
+			return
+		}
+		capPool.release(c3)
+	}()
+	select {
+	case <-blockedDone:
+		t.Fatal("acquire exceeded maxJobs=2 despite free cores")
+	case <-time.After(30 * time.Millisecond):
+	}
+	capPool.release(c1)
+	select {
+	case <-blockedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquire stayed blocked after release")
+	}
+	capPool.release(c2)
+
+	// Canceled context must wake a blocked acquire via wakeAll and executeMatrixPlan must not return 0.
+	pool = newMatrixCorePool(8, 4)
+	g, err = pool.acquire(context.Background(), func() int { return 0 })
+	if err != nil || g != 8 {
+		t.Fatalf("acquire before cancel = (%d, %v), want (8, nil)", g, err)
+	}
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	acqErrCh := make(chan error, 1)
 	go func() {
-		_, aErr := pool.acquire(cancelCtx, func() int { return 1 })
+		_, aErr := pool.acquire(cancelCtx, func() int { return 0 })
 		acqErrCh <- aErr
 	}()
 	time.Sleep(15 * time.Millisecond)
@@ -397,6 +491,16 @@ func TestMatrixCorePoolTailExpansionAndWarmOrdering(t *testing.T) {
 		t.Fatal("blocked acquire was not woken by wakeAll")
 	}
 	pool.release(g)
+
+	var cancelBuf bytes.Buffer
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if rc := executeMatrixPlanWithRunner(preCanceled, plan, nil, 4, 2, &cancelBuf,
+		func(context.Context, string, []string, targetPlan, matrixWorkItem, int) ([]byte, int) {
+			return nil, 0
+		}); rc == 0 || !strings.Contains(cancelBuf.String(), "matrix canceled") {
+		t.Fatalf("canceled executeMatrixPlan rc=%d stderr=%q, want non-zero with canceled message", rc, cancelBuf.String())
+	}
 
 	// Failure propagation inside executeMatrixPlanWithRunner prints target header.
 	var errBuf bytes.Buffer
@@ -430,6 +534,11 @@ func TestCheckMatrixSubcommandDryrunAndIndependentMain(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("dryrun rc=%d stderr=%s", rc, stderr.String())
 	}
+	// Strip GOFLAGS must prevent inherited bad flags from breaking subprocesses.
+	stripped := stripEnvKeys([]string{"PATH=/bin", "GOFLAGS=-tags=bad", "GOOS=plan9"}, "GOFLAGS", "GOOS")
+	if !slices.Equal(stripped, []string{"PATH=/bin"}) {
+		t.Fatalf("stripEnvKeys = %v, want [PATH=/bin]", stripped)
+	}
 	out := stdout.String()
 	if !strings.Contains(out, "=== dryrun: linux/amd64 ===") ||
 		!strings.Contains(out, "=== dryrun: ios/arm64 ===") ||
@@ -456,5 +565,55 @@ func TestCheckMatrixSubcommandDryrunAndIndependentMain(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repo, "m")); !os.IsNotExist(err) {
 			t.Fatalf("tagged main build polluted repo root with binary m: %v", err)
 		}
+	}
+}
+
+func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
+	repo := t.TempDir()
+	writeTestFile(t, repo, "go.mod", "module example.com/ma\n\ngo 1.27\n")
+	writeTestFile(t, repo, "plain/p.go", "package plain\nfunc P() {}\n")
+	writeTestFile(t, repo, "bom/b.go", "\xef\xbb\xbf//go:build ambi_metrics\n\npackage bom\nfunc B() {}\n")
+	writeTestFile(t, repo, "blk/b.go", "/*\npackage fake\n*/\n//go:build ambi_metrics\n\npackage blk\nfunc B() {}\n")
+	writeTestFile(t, repo, "plat/flag_off.go", "//go:build !ambi_metrics\n\npackage plat\nconst Enabled = false\n")
+	writeTestFile(t, repo, "plat/flag_on.go", "//go:build ambi_metrics\n\npackage plat\nconst Enabled = true\n")
+	writeTestFile(t, repo, "consumer/c.go", "package consumer\nimport \"example.com/ma/plat\"\nfunc C() bool { return plat.Enabled }\n")
+	writeTestFile(t, repo, "tconsumer/tc_test.go", "package tconsumer\nimport (\n\t\"testing\"\n\t\"example.com/ma/plat\"\n)\nfunc TestTC(t *testing.T) { _ = plat.Enabled }\n")
+
+	got, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{
+		"./plain",
+		"./bom",
+		"./blk",
+		"example.com/ma/consumer",
+		"./tconsumer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"./blk", "./bom", "./consumer", "./tconsumer"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("computeMetricsAffectedDirs = %v, want %v", got, want)
+	}
+
+	// Wildcard ./... returns all affected packages including plat itself.
+	allGot, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allWant := []string{"./blk", "./bom", "./consumer", "./plat", "./tconsumer"}
+	if !slices.Equal(allGot, allWant) {
+		t.Fatalf("wildcard computeMetricsAffectedDirs = %v, want %v", allGot, allWant)
+	}
+
+	// MultiplePackageError fails closed.
+	writeTestFile(t, repo, "bad/a.go", "package one\n")
+	writeTestFile(t, repo, "bad/b.go", "package two\n")
+	if _, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{"./bad"}); err == nil {
+		t.Fatal("expected MultiplePackageError to fail closed")
+	}
+
+	// Subcommand CLI returns exit 2 without args.
+	var stdout, stderr bytes.Buffer
+	if rc := runMetricsAffectedCommand(nil, os.Environ(), repo, &stdout, &stderr); rc != 2 {
+		t.Fatalf("empty args rc=%d, want 2", rc)
 	}
 }

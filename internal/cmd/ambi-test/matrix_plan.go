@@ -9,9 +9,11 @@ import (
 	"go/build"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,6 +89,7 @@ type pkgSnapshot struct {
 	xTestGoFiles []string
 	sFiles       []string
 	imports      []string
+	testImports  []string
 }
 
 func (p pkgSnapshot) hasTests() bool {
@@ -208,10 +211,11 @@ func (v *repoVFS) walkDir(dir, importPath string, isRoot bool) error {
 		isDir := e.IsDir()
 		if e.Type()&fs.ModeSymlink != 0 {
 			st, statErr := os.Stat(filepath.Join(dir, name))
-			if statErr != nil {
+			if statErr != nil || st.IsDir() {
+				// Never follow directory symlinks (matches cmd/go ./... traversal).
 				continue
 			}
-			isDir = st.IsDir()
+			isDir = false
 		}
 		if isDir {
 			infos = append(infos, memFileInfo{name: name, isDir: true})
@@ -246,11 +250,80 @@ func (v *repoVFS) walkDir(dir, importPath string, isRoot bool) error {
 	return nil
 }
 
-func (v *repoVFS) buildContext(goos, goarch string, tags []string) build.Context {
+func isMajorVersionSegment(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' || seg[1] < '2' || seg[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// testBinaryBaseName mirrors cmd/go's basename choice for `go test -c -o dir/`:
+// major-version suffixes (/v2, /v3, ...) use the preceding path element.
+func testBinaryBaseName(importPath string) string {
+	base := path.Base(importPath)
+	if isMajorVersionSegment(base) {
+		parent := path.Dir(importPath)
+		if parent != "." && parent != "/" {
+			return path.Base(parent)
+		}
+	}
+	return base
+}
+
+func normalizeToolTags(defaultTags []string, goos, goarch string) []string {
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		return slices.Clone(defaultTags)
+	}
+	out := make([]string, 0, len(defaultTags)+4)
+	for _, tag := range defaultTags {
+		switch {
+		case strings.HasPrefix(tag, "amd64."),
+			strings.HasPrefix(tag, "arm64."),
+			strings.HasPrefix(tag, "wasm."),
+			tag == "goexperiment.dwarf5",
+			tag == "goexperiment.regabiwrappers",
+			tag == "goexperiment.regabiargs":
+			continue
+		default:
+			out = append(out, tag)
+		}
+	}
+	if goos != "js" && (goarch == "amd64" || goarch == "arm64") {
+		out = append(out, "goexperiment.regabiwrappers", "goexperiment.regabiargs")
+	}
+	if goos == "linux" || goos == "windows" || goos == "android" || goos == "js" {
+		out = append(out, "goexperiment.dwarf5")
+	}
+	switch goarch {
+	case "amd64":
+		level := os.Getenv("GOAMD64")
+		if level == "" {
+			level = "v1"
+		}
+		out = append(out, "amd64."+level)
+	case "arm64":
+		level := os.Getenv("GOARM64")
+		if level == "" {
+			level = "v8.0"
+		}
+		out = append(out, "arm64."+level)
+	case "wasm":
+		out = append(out, "wasm.satconv", "wasm.signext")
+	}
+	return out
+}
+
+func (v *repoVFS) buildContext(goos, goarch string, cgoEnabled bool, tags []string) build.Context {
 	ctx := build.Default
 	ctx.GOOS = goos
 	ctx.GOARCH = goarch
-	ctx.CgoEnabled = false
+	ctx.CgoEnabled = cgoEnabled
+	ctx.ToolTags = normalizeToolTags(build.Default.ToolTags, goos, goarch)
 	ctx.Dir = v.root
 	ctx.BuildTags = slices.Clone(tags)
 	ctx.JoinPath = filepath.Join
@@ -296,7 +369,11 @@ func splitBuildTags(raw string) []string {
 // in the in-memory VFS. Any non-NoGoError (including MultiplePackageError and
 // syntax or build-constraint errors) fails closed.
 func (v *repoVFS) evaluateView(goos, goarch, rawTags string) (map[string]pkgSnapshot, string, error) {
-	ctx := v.buildContext(goos, goarch, splitBuildTags(rawTags))
+	return v.evaluateViewWithCgo(goos, goarch, false, rawTags)
+}
+
+func (v *repoVFS) evaluateViewWithCgo(goos, goarch string, cgoEnabled bool, rawTags string) (map[string]pkgSnapshot, string, error) {
+	ctx := v.buildContext(goos, goarch, cgoEnabled, splitBuildTags(rawTags))
 	view := make(map[string]pkgSnapshot, len(v.pkgDirs))
 	for _, entry := range v.pkgDirs {
 		pkg, err := ctx.ImportDir(entry.dir, 0)
@@ -306,6 +383,11 @@ func (v *repoVFS) evaluateView(goos, goarch, rawTags string) (map[string]pkgSnap
 			}
 			return nil, "", fmt.Errorf("%s/%s tags=%q %s: %w", goos, goarch, rawTags, entry.importPath, err)
 		}
+		testImps := make([]string, 0, len(pkg.TestImports)+len(pkg.XTestImports))
+		testImps = append(testImps, pkg.TestImports...)
+		testImps = append(testImps, pkg.XTestImports...)
+		slices.Sort(testImps)
+		testImps = slices.Compact(testImps)
 		snap := pkgSnapshot{
 			importPath:   entry.importPath,
 			name:         pkg.Name,
@@ -314,6 +396,7 @@ func (v *repoVFS) evaluateView(goos, goarch, rawTags string) (map[string]pkgSnap
 			xTestGoFiles: slices.Clone(pkg.XTestGoFiles),
 			sFiles:       slices.Clone(pkg.SFiles),
 			imports:      slices.Clone(pkg.Imports),
+			testImports:  testImps,
 		}
 		slices.Sort(snap.goFiles)
 		slices.Sort(snap.testGoFiles)
@@ -359,8 +442,9 @@ func computeViewSnapshotHash(view map[string]pkgSnapshot) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// batchByBasename partitions pkgs so no two packages in the same batch share
-// the same path.Base(importPath), preventing collisions in `go test -c -o dir/`.
+// batchByBasename partitions pkgs so no two packages in the same batch collide
+// in `go test -c -o dir/` (including /vN major-version paths and case-folded
+// collisions on case-insensitive filesystems).
 func batchByBasename(pkgs []string) [][]string {
 	var batches [][]string
 	seen := make(map[string]int, len(pkgs))
@@ -368,7 +452,7 @@ func batchByBasename(pkgs []string) [][]string {
 		if pkg == "" {
 			continue
 		}
-		base := path.Base(pkg)
+		base := strings.ToLower(testBinaryBaseName(pkg))
 		idx := seen[base]
 		seen[base] = idx + 1
 		for len(batches) <= idx {
@@ -414,6 +498,9 @@ func computeTagJob(base, tagView map[string]pkgSnapshot, modulePath, tags string
 			}
 		}
 	}
+	// Track BFS visitation independently of directChanged so test-only changes
+	// in an intermediate package never truncate multi-hop prod reverse deps.
+	visited := maps.Clone(prodSeeds)
 	revAffected := make(map[string]bool)
 	queue := make([]string, 0, len(prodSeeds))
 	for seed := range prodSeeds {
@@ -423,10 +510,13 @@ func computeTagJob(base, tagView map[string]pkgSnapshot, modulePath, tags string
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
 		for _, importer := range revDeps[cur] {
-			if directChanged[importer] || revAffected[importer] {
+			if visited[importer] {
 				continue
 			}
-			revAffected[importer] = true
+			visited[importer] = true
+			if !directChanged[importer] {
+				revAffected[importer] = true
+			}
 			queue = append(queue, importer)
 		}
 	}

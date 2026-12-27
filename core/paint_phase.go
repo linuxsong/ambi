@@ -175,20 +175,20 @@ func (p *framePipeline) liveOpenWindow() *Window {
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
-		p.flushLiveOverflowStateWakes()
-		if !completed && p != nil && !p.verifyOnly {
-			p.win.wakeIfPendingDeferredWork()
-			if app := p.liveApp(); app != nil {
-				app.wakeWindowsWithPendingSideEffectsSafe()
-			}
+		if completed {
+			p.flushLiveOverflowStateWakes()
+			return
+		}
+		if p != nil && !p.verifyOnly {
+			wakeOnUnwindSafe(p.win, p.liveApp(), false)
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
-	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInsets()
 	}
 	p.flushLiveOverflowStateWakes()
+	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
 	}

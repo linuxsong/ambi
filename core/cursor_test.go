@@ -1939,3 +1939,354 @@ func TestCursorFSMReentryCrossWindowAndAllSafeExits(t *testing.T) {
 		wAct.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 	})
 }
+
+func TestCursorUnwindSafeDedupeSideEffectsMatrixAndAdvanceSingleWake(t *testing.T) {
+	t.Run("panic_onNeedsFrame_preserves_orig_panic_dedupes_self_and_wakes_siblings", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+
+		var hcSelf, hcSib1, hcSib2 *headlessCore
+		selfWakes, sib1Wakes, sib2Wakes := 0, 0, 0
+
+		hcSib1 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Cursor(CursorPointer).Build()),
+		})
+		defer hcSib1.Close()
+		hcSib1.win.setOnNeedsFrame(func() {
+			sib1Wakes++
+			panic("sib1-wake-boom")
+		})
+
+		hcSib2 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Cursor(CursorGrab).Build()),
+		})
+		defer hcSib2.Close()
+		hcSib2.win.setOnNeedsFrame(func() {
+			sib2Wakes++
+		})
+
+		panicOnPtr := false
+		hcSelf = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Cursor(CursorText).Build()).
+				OnPointer(func(*Cx, PointerEvent) bool {
+					if panicOnPtr {
+						hcSelf.win.markCursorDirty()
+						p1 := WindowInsets{SafeArea: EdgeInsets{Top: 1}}
+						p2 := WindowInsets{SafeArea: EdgeInsets{Top: 2}}
+						hcSib1.win.pendingInsets = &p1
+						hcSib2.win.pendingInsets = &p2
+						panic("orig-input-boom")
+					}
+					return true
+				}),
+		})
+		defer hcSelf.Close()
+		panicSelfWake := false
+		hcSelf.win.setOnNeedsFrame(func() {
+			if panicSelfWake {
+				selfWakes++
+				panic("self-wake-boom")
+			}
+		})
+
+		// 1. includeFrameWork == false via finishInputDispatch panic unwind.
+		selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+		panicSelfWake = true
+		panicOnPtr = true
+		var pvInput any
+		func() {
+			defer func() { pvInput = recover() }()
+			hcSelf.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}})
+		}()
+		panicOnPtr = false
+		panicSelfWake = false
+		if pvInput != "orig-input-boom" {
+			t.Fatalf("finishInputDispatch panic overwritten: got %#v, want orig-input-boom", pvInput)
+		}
+		if selfWakes != 1 || sib1Wakes != 1 || sib2Wakes != 1 {
+			t.Fatalf("finishInputDispatch unwind wakes: self=%d sib1=%d sib2=%d, want 1/1/1", selfWakes, sib1Wakes, sib2Wakes)
+		}
+
+		// 2. includeFrameWork == true via drainPendingInputsAtSafeExit panic unwind.
+		hcSib1.win.pendingInsets = nil
+		hcSib2.win.pendingInsets = nil
+		hcSelf.win.input.enqueuePendingInput(pendingInput{
+			kind:    inputKindPointer,
+			pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}},
+		})
+		selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+		panicSelfWake = true
+		panicOnPtr = true
+		var pvQueue any
+		func() {
+			defer func() { pvQueue = recover() }()
+			hcSelf.win.drainPendingInputsAtSafeExit()
+		}()
+		panicOnPtr = false
+		panicSelfWake = false
+		if pvQueue != "orig-input-boom" {
+			t.Fatalf("drainPendingInputsAtSafeExit panic overwritten: got %#v, want orig-input-boom", pvQueue)
+		}
+		// Inner finishInputDispatch + outer drainPendingInputsAtSafeExit each run wakeOnUnwindSafe
+		// once with self-deduplication (1 wake per layer, equal for self and each sibling).
+		if selfWakes != 2 || sib1Wakes != 2 || sib2Wakes != 2 {
+			t.Fatalf("drainPendingInputsAtSafeExit unwind wakes: self=%d sib1=%d sib2=%d, want 2/2/2", selfWakes, sib1Wakes, sib2Wakes)
+		}
+
+		// Direct single-layer wakeOnUnwindSafe dedupe check for both includeFrameWork modes.
+		for _, includeFrameWork := range []bool{false, true} {
+			selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+			hcSelf.win.cursor.dirty = true
+			pA := WindowInsets{SafeArea: EdgeInsets{Top: 1}}
+			pB := WindowInsets{SafeArea: EdgeInsets{Top: 2}}
+			hcSib1.win.pendingInsets = &pA
+			hcSib2.win.pendingInsets = &pB
+			panicSelfWake = true
+			wakeOnUnwindSafe(hcSelf.win, app, includeFrameWork)
+			panicSelfWake = false
+			if selfWakes != 1 || sib1Wakes != 1 || sib2Wakes != 1 {
+				t.Fatalf("wakeOnUnwindSafe(includeFrameWork=%v): self=%d sib1=%d sib2=%d, want 1/1/1",
+					includeFrameWork, selfWakes, sib1Wakes, sib2Wakes)
+			}
+		}
+
+		// 3. includeFrameWork == false via Window.Run panic unwind.
+		selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+		hcSelf.win.cursor.dirty = true
+		p1 := WindowInsets{SafeArea: EdgeInsets{Top: 3}}
+		p2 := WindowInsets{SafeArea: EdgeInsets{Top: 4}}
+		hcSib1.win.pendingInsets = &p1
+		hcSib2.win.pendingInsets = &p2
+		panicSelfWake = true
+		var pvRun any
+		func() {
+			defer func() { pvRun = recover() }()
+			hcSelf.win.Run(func(*Cx) { panic("orig-run-boom") })
+		}()
+		panicSelfWake = false
+		if pvRun != "orig-run-boom" {
+			t.Fatalf("Window.Run panic overwritten: got %#v, want orig-run-boom", pvRun)
+		}
+		if selfWakes != 1 || sib1Wakes != 1 || sib2Wakes != 1 {
+			t.Fatalf("Window.Run unwind wakes: self=%d sib1=%d sib2=%d, want 1/1/1", selfWakes, sib1Wakes, sib2Wakes)
+		}
+
+		// 4. includeFrameWork == true via prepareDiscreteInput panic unwind.
+		selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+		hcSelf.win.cursor.dirty = false
+		hcSib1.win.pendingInsets = nil
+		hcSib2.win.pendingInsets = nil
+		app.postExternal(func() {
+			hcSelf.win.markCursorDirty()
+			p3 := WindowInsets{SafeArea: EdgeInsets{Top: 5}}
+			p4 := WindowInsets{SafeArea: EdgeInsets{Top: 6}}
+			hcSib1.win.pendingInsets = &p3
+			hcSib2.win.pendingInsets = &p4
+			panic("orig-prep-boom")
+		})
+		panicSelfWake = true
+		var pvPrep any
+		func() {
+			defer func() { pvPrep = recover() }()
+			hcSelf.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		}()
+		panicSelfWake = false
+		if pvPrep != "orig-prep-boom" {
+			t.Fatalf("prepareDiscreteInput panic overwritten: got %#v, want orig-prep-boom", pvPrep)
+		}
+		// Inner drainExternalPosts + outer prepareDiscreteInput each wake once with self-dedup.
+		if selfWakes != 2 || sib1Wakes != 2 || sib2Wakes != 2 {
+			t.Fatalf("prepareDiscreteInput unwind wakes: self=%d sib1=%d sib2=%d, want 2/2/2", selfWakes, sib1Wakes, sib2Wakes)
+		}
+
+		// 5. includeFrameWork == false via runFrameWithTimerBudget panic unwind.
+		selfWakes, sib1Wakes, sib2Wakes = 0, 0, 0
+		hcSib1.win.pendingInsets = nil
+		hcSib2.win.pendingInsets = nil
+		hcSelf.win.pipeline.rootEl = Func(func(*Cx) Element {
+			hcSelf.win.markCursorDirty()
+			p5 := WindowInsets{SafeArea: EdgeInsets{Top: 7}}
+			p6 := WindowInsets{SafeArea: EdgeInsets{Top: 8}}
+			hcSib1.win.pendingInsets = &p5
+			hcSib2.win.pendingInsets = &p6
+			panic("orig-frame-boom")
+		})
+		hcSelf.win.pipeline.tree.rootSub.state = computedDirty
+		panicSelfWake = true
+		var pvFrame any
+		func() {
+			defer func() { pvFrame = recover() }()
+			hcSelf.Frame()
+		}()
+		panicSelfWake = false
+		if pvFrame != "orig-frame-boom" {
+			t.Fatalf("runFrameWithTimerBudget panic overwritten: got %#v, want orig-frame-boom", pvFrame)
+		}
+		// Inner endBatch(false) wakes siblings (pendingInsets) while frameTurnDepth==1 withholds self cursor.dirty;
+		// outer runFrameWithTimerBudget decrements frameTurnDepth to 0 and wakes self (once) + siblings (second).
+		if selfWakes != 1 || sib1Wakes != 2 || sib2Wakes != 2 {
+			t.Fatalf("runFrameWithTimerBudget unwind wakes: self=%d sib1=%d sib2=%d, want 1/2/2", selfWakes, sib1Wakes, sib2Wakes)
+		}
+	})
+
+	t.Run("hasPendingWindowSideEffects_and_checkFrameStartAllowedCore_matrix", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Build()),
+		})
+		defer hc.Close()
+		w := hc.win
+		p := w.pipeline
+
+		// Clean state.
+		w.cursor.dirty = false
+		w.cursor.phase = cursorFlushIdle
+		w.pendingInsets = nil
+		app.frameTurnDepth = 0
+		if w.hasPendingWindowSideEffects() {
+			t.Fatal("clean window must report hasPendingWindowSideEffects == false")
+		}
+
+		// frameTurnDepth == 0 vs > 0 matrix across dirty / cursorFlushDeferred / pendingInsets.
+		in := WindowInsets{SafeArea: EdgeInsets{Top: 8}}
+		matrix := []struct {
+			name    string
+			depth   int
+			dirty   bool
+			phase   cursorFlushPhase
+			pending *WindowInsets
+			want    bool
+		}{
+			{"depth0_dirty", 0, true, cursorFlushIdle, nil, true},
+			{"depth0_deferred", 0, false, cursorFlushDeferred, nil, true},
+			{"depth0_pendingInsets", 0, false, cursorFlushIdle, &in, true},
+			{"depth1_dirty_only", 1, true, cursorFlushIdle, nil, false},
+			{"depth1_deferred", 1, false, cursorFlushDeferred, nil, true},
+			{"depth1_pendingInsets", 1, false, cursorFlushIdle, &in, true},
+		}
+		for _, tc := range matrix {
+			app.frameTurnDepth = tc.depth
+			w.cursor.dirty = tc.dirty
+			w.cursor.phase = tc.phase
+			w.pendingInsets = tc.pending
+			if got := w.hasPendingWindowSideEffects(); got != tc.want {
+				t.Fatalf("%s: hasPendingWindowSideEffects() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+		app.frameTurnDepth = 0
+		w.cursor.dirty = false
+		w.cursor.phase = cursorFlushIdle
+		w.pendingInsets = nil
+
+		// checkFrameStartAllowedCore vs checkFrameStartAllowed positive matrix.
+		app.frameTurnDepth = 1
+		checkFrameStartAllowedCore(app, p, "runFrame") // MUST succeed during internal Advance turn!
+		var pvOuter any
+		func() {
+			defer func() { pvOuter = recover() }()
+			checkFrameStartAllowed(app, p, "runFrame")
+		}()
+		app.frameTurnDepth = 0
+		if lpe, ok := pvOuter.(lifecyclePhaseError); !ok || lpe.phase != "frameTurn" {
+			t.Fatalf("checkFrameStartAllowed(frameTurnDepth=1) = %#v, want frameTurn", pvOuter)
+		}
+
+		// Core guards still reject producingFrame, non-idle phase, timers.draining, and Window.Run.
+		coreGuards := []struct {
+			name  string
+			setup func()
+			clear func()
+			phase string
+		}{
+			{"producingFrame", func() { p.producingFrame = true }, func() { p.producingFrame = false }, "producingFrame"},
+			{"phaseDraining", func() { app.phase = phaseDraining }, func() { app.phase = phaseIdle }, phaseDraining.String()},
+			{"timersDraining", func() { w.timers.draining = true }, func() { w.timers.draining = false }, phaseDraining.String()},
+			{"windowRun", func() { w.async.runDepth = 1 }, func() { w.async.runDepth = 0 }, "Window.Run"},
+		}
+		for _, g := range coreGuards {
+			g.setup()
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				checkFrameStartAllowedCore(app, p, "runFrame")
+			}()
+			g.clear()
+			if lpe, ok := pv.(lifecyclePhaseError); !ok || lpe.phase != g.phase {
+				t.Fatalf("checkFrameStartAllowedCore(%s) = %#v, want phase %q", g.name, pv, g.phase)
+			}
+		}
+	})
+
+	t.Run("advance_eight_pass_exhaustion_single_wake_and_no_swallow_on_normal_exit", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 120, Height: 60, ManualClock: true,
+			Root: Row(
+				Div().Style(NewStyle().Width(60).Height(60).Cursor(CursorPointer).Build()),
+				Div().Style(NewStyle().Width(60).Height(60).Cursor(CursorGrab).Build()),
+			),
+		})
+		defer hc.Close()
+		w := hc.win
+		fp := newFakeCursorPlat()
+		w.plat = fp
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}})
+
+		wakes := 0
+		w.setOnNeedsFrame(func() { wakes++ })
+
+		reDirty := 0
+		fp.onSetCursor = func(platform.Cursor) {
+			if reDirty < maxCursorFlushPasses {
+				reDirty++
+				if reDirty%2 == 1 {
+					w.input.cursorVisual.pos = Point{X: 80, Y: 10}
+				} else {
+					w.input.cursorVisual.pos = Point{X: 10, Y: 10}
+				}
+				w.markCursorDirty()
+			}
+		}
+
+		w.pipeline.tree.baseCx().After(5*time.Millisecond, func(*Cx) {
+			w.cursor.committed = CursorDefault
+			w.markCursorDirty()
+		})
+		wakes = 0
+		hc.Advance(10 * time.Millisecond)
+		if w.cursor.phase != cursorFlushDeferred {
+			t.Fatalf("Advance 8-pass exhaustion phase = %v, want cursorFlushDeferred", w.cursor.phase)
+		}
+		if wakes != 1 {
+			t.Fatalf("Advance 8-pass exhaustion wakes = %d, want exactly 1 (no redundant wake)", wakes)
+		}
+		hc.Settle()
+		if w.cursor.phase != cursorFlushIdle || w.cursor.dirty {
+			t.Fatalf("after Settle post-Advance: phase=%v dirty=%v, want idle/false", w.cursor.phase, w.cursor.dirty)
+		}
+
+		// Normal Advance exit does NOT swallow panic thrown by onNeedsFrame inside flushDirtyCursors -> deferCursorFlush.
+		reDirty = 0
+		w.setOnNeedsFrame(func() { panic("advance-normal-wake-boom") })
+		w.pipeline.tree.baseCx().After(5*time.Millisecond, func(*Cx) {
+			w.cursor.committed = CursorDefault
+			w.markCursorDirty()
+		})
+		var normalWakePV any
+		func() {
+			defer func() { normalWakePV = recover() }()
+			hc.Advance(10 * time.Millisecond)
+		}()
+		if normalWakePV != "advance-normal-wake-boom" {
+			t.Fatalf("Advance normal exit swallowed onNeedsFrame panic: got %#v, want advance-normal-wake-boom", normalWakePV)
+		}
+		w.setOnNeedsFrame(nil)
+		hc.Settle()
+	})
+}

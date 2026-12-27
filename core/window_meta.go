@@ -52,12 +52,23 @@ func (w *Window) Title() string {
 	return w.meta.title
 }
 
+func (w *Window) checkMetaWriteEntry(op string) bool {
+	if w == nil {
+		return false
+	}
+	w.app.checkUIThread(op)
+	if w.closed {
+		return false
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, op)
+	return true
+}
+
 // SetTitle updates the window title on the UI thread.
 func (w *Window) SetTitle(title string) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetTitle") {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.SetTitle")
 	if w.meta.title == title {
 		return
 	}
@@ -145,29 +156,32 @@ func (w *Window) applyHeadlessViewportSize(width, height float32) bool {
 // SetMinSize updates the minimum logical content size while preserving the
 // current maximum size constraint.
 func (w *Window) SetMinSize(minSize Size) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetMinSize") {
 		return
 	}
-	w.SetSizeLimits(minSize, w.meta.maxSize)
+	w.applySizeLimits(minSize, w.meta.maxSize)
 }
 
 // SetMaxSize updates the maximum logical content size while preserving the
 // current minimum size constraint.
 func (w *Window) SetMaxSize(maxSize Size) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetMaxSize") {
 		return
 	}
-	w.SetSizeLimits(w.meta.minSize, maxSize)
+	w.applySizeLimits(w.meta.minSize, maxSize)
 }
 
 // SetSizeLimits updates normalized min/max logical content size constraints.
 // On headless windows in WindowStateNormal, the current viewport is clamped
 // immediately without caching a synthetic normal size (ADR-066 §4.8).
 func (w *Window) SetSizeLimits(minSize, maxSize Size) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetSizeLimits") {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.SetSizeLimits")
+	w.applySizeLimits(minSize, maxSize)
+}
+
+func (w *Window) applySizeLimits(minSize, maxSize Size) {
 	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(minSize.Width, minSize.Height, maxSize.Width, maxSize.Height)
 	nextMin := Size{Width: minW, Height: minH}
 	nextMax := Size{Width: maxW, Height: maxH}
@@ -191,10 +205,9 @@ func (w *Window) SetSizeLimits(minSize, maxSize Size) {
 // SetSize requests a new logical content size while in WindowStateNormal.
 // Non-positive or non-finite dimensions are ignored as a whole.
 func (w *Window) SetSize(size Size) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetSize") {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.SetSize")
 	if !(size.Width > 0) || !isFinite(size.Width) || !(size.Height > 0) || !isFinite(size.Height) {
 		return
 	}
@@ -216,10 +229,9 @@ func (w *Window) SetSize(size Size) {
 }
 
 func (w *Window) setHeadlessWindowState(state WindowState) {
-	if w == nil || w.closed {
+	if !w.checkMetaWriteEntry("Window.SetWindowState") {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.SetWindowState")
 	if state > WindowStateMinimized {
 		return
 	}

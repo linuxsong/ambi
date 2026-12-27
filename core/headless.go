@@ -664,17 +664,22 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
-	win.closeCanvasResources()
-	win.timers.closeAll()
-	win.async.cancelAllTasks()
+	var closePanic any
+	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
+	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
+	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
 	}
 	if app != nil {
-		app.removeWindowActions(win)
+		closePanic = mergePanic(closePanic, callRecover(func() {
+			app.removeWindowActions(win)
+		}))
 	}
-	win.input.retireAll(deliverySilent)
+	closePanic = mergePanic(closePanic, callRecover(func() {
+		win.input.retireAll(deliverySilent)
+	}))
 	closeTok := pushActiveUIApp(app)
 	defer popActiveUIApp(closeTok)
 	batchTok := app.beginBatch()
@@ -775,7 +780,6 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			}
 		})
 	}
-	var closePanic any
 	completed := false
 	defer func() {
 		var outerPanic any
@@ -862,7 +866,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		app.withPhase(phaseDraining, func() {
 			discardPanic := runSlotDiscardsCollectPanic(discardSlots)
 			unmountPanic := runComponentUnmountsCollectPanic(app, unmountSlots)
-			closePanic = mergePanic(discardPanic, unmountPanic)
+			closePanic = mergePanic(closePanic, mergePanic(discardPanic, unmountPanic))
 		})
 		if !wasDrainingUnmounts {
 			pipe.lifecycle.drainingUnmounts = false
@@ -1556,8 +1560,9 @@ func (hc *headlessCore) Advance(d time.Duration) {
 			app.frameTurnDepth--
 			if completed {
 				app.flushDirtyCursors()
+			} else {
+				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
-			app.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	hc.advanceBody(win, pipe, d)

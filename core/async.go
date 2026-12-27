@@ -285,10 +285,7 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 				}
 				w.wakeIfNeedsNextFrame()
 			} else {
-				w.wakeIfPendingDeferredWork()
-				if app != nil {
-					app.wakeWindowsWithPendingSideEffectsSafe()
-				}
+				wakeOnUnwindSafe(w, app, false)
 			}
 		}
 	}()

@@ -351,14 +351,14 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.queue.events = r.queue.events[:rem]
 			r.queue.head = 0
 		}
-		if w.app != nil {
-			if completed {
+		if completed {
+			if w.app != nil {
 				w.app.flushDirtyCursors()
-			} else {
-				w.app.wakeWindowsWithPendingSideEffectsSafe()
 			}
+			w.wakeIfNeedsNextFrame()
+			return
 		}
-		w.wakeIfNeedsNextFrame()
+		wakeOnUnwindSafe(w, w.app, true)
 	}()
 	for drained := 0; drained < maxPendingInputsPerTurn; {
 		if r.queue.overflow {
@@ -424,17 +424,17 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
-		if w.app != nil {
-			w.app.flushOverflowStateWakes()
-			if completed {
+		if completed {
+			if w.app != nil {
+				w.app.flushOverflowStateWakes()
 				w.app.flushDirtyCursors()
-			} else {
-				w.app.wakeWindowsWithPendingSideEffectsSafe()
 			}
+			if flushed {
+				w.wakeIfNeedsNextFrame()
+			}
+			return
 		}
-		if flushed || !completed {
-			w.wakeIfNeedsNextFrame()
-		}
+		wakeOnUnwindSafe(w, w.app, true)
 	}()
 	drainedPre := w.drainAppWork()
 	if w.app != nil {

@@ -143,14 +143,19 @@ func (w *Window) envKBHasSubscribers() bool {
 }
 
 func notifyClosedWindowEnv(app *App, env *windowEnvValues, notifySafe, notifyKB, unwinding bool) {
-	if env == nil || app == nil || !app.canAcceptWindow() || (!notifySafe && !notifyKB) {
+	if env == nil || app == nil || !app.canAcceptWindow() {
+		return
+	}
+	hasSafe := notifySafe && env.safeArea.src.subs.len() > 0
+	hasKB := notifyKB && env.keyboard.src.subs.len() > 0
+	if !hasSafe && !hasKB {
 		return
 	}
 	emit := func() {
-		if notifySafe {
+		if hasSafe {
 			env.safeArea.src.notifyChanged()
 		}
-		if notifyKB {
+		if hasKB {
 			env.keyboard.src.notifyChanged()
 		}
 		app.pendingOverflowWake = true
@@ -169,6 +174,7 @@ func notifyClosedWindowEnv(app *App, env *windowEnvValues, notifySafe, notifyKB,
 // checkClosedSourceRead validates UI thread, read phase, and cross-App owner
 // BEFORE reading non-atomic w.closed, while registering zero subscriptions.
 func checkClosedSourceRead(owner *App, rc ReadContext, op string) {
+	owner.checkUIThread(op)
 	checkReadAllowed(rc, op)
 	checkNotDisposing(owner, op)
 	app, vrc, _, isNil := inspectReadContext(rc)
@@ -307,6 +313,7 @@ func (cx *Cx) readWindowEdgeInset(
 	if cx == nil {
 		return EdgeInsets{}
 	}
+	cx.app.checkUIThread(op)
 	checkReadAllowed(cx, op)
 	// 1. Closed window ALWAYS returns zero (even inside explicit WithSafeAreaInsets)
 	//    with zero readScope / recordRead / defaultEnvDeps mutations.
@@ -387,6 +394,7 @@ func (w *Window) applyWindowInsets(in WindowInsets) {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.applyWindowInsets")
+	w.pendingInsets = nil
 	w.commitWindowInsets(cp)
 }
 

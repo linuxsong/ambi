@@ -639,13 +639,31 @@ func (w *Window) hasPendingWindowSideEffects() bool {
 }
 
 func (a *App) wakeWindowsWithPendingSideEffectsSafe() {
+	a.wakeOtherWindowsWithPendingSideEffectsSafe(nil)
+}
+
+func (a *App) wakeOtherWindowsWithPendingSideEffectsSafe(skip *Window) {
 	if a == nil || !a.isAlive() {
 		return
 	}
 	for _, win := range a.windows {
-		if win != nil && !win.closed && win.hasPendingWindowSideEffects() {
+		if win != nil && win != skip && !win.closed && win.hasPendingWindowSideEffects() {
 			_ = callRecover(func() { win.wakeIfPendingDeferredWork() })
 		}
+	}
+}
+
+func wakeOnUnwindSafe(w *Window, app *App, includeFrameWork bool) {
+	if w != nil {
+		if includeFrameWork {
+			_ = callRecover(w.wakeIfNeedsNextFrame)
+		} else {
+			_ = callRecover(w.wakeIfPendingDeferredWork)
+		}
+	}
+	if app != nil {
+		app.wakeOtherWindowsWithPendingSideEffectsSafe(w)
+		_ = callRecover(app.flushOverflowStateWakes)
 	}
 }
 
@@ -793,8 +811,5 @@ func (w *Window) finishInputDispatch(completed bool) {
 		}
 		return
 	}
-	w.wakeIfPendingDeferredWork()
-	if w.app != nil {
-		w.app.wakeWindowsWithPendingSideEffectsSafe()
-	}
+	wakeOnUnwindSafe(w, w.app, false)
 }

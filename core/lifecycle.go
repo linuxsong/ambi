@@ -508,20 +508,15 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if hitMask != 0 && p.win != nil && !p.win.closed {
 			p.win.timers.discardDueByMask(limitNow, hitMask)
 		}
-		if app != nil {
-			app.flushOverflowStateWakes()
-		}
 		if completed {
 			if app != nil {
+				app.flushOverflowStateWakes()
 				app.flushDirtyCursors()
 			}
 			p.win.wakeIfNeedsNextFrame()
 			return
 		}
-		p.win.wakeIfPendingDeferredWork()
-		if app != nil {
-			app.wakeWindowsWithPendingSideEffectsSafe()
-		}
+		wakeOnUnwindSafe(p.win, app, false)
 	}()
 	if p.win != nil {
 		p.win.drainPendingInsets()

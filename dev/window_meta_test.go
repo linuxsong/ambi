@@ -144,3 +144,64 @@ func TestHeadlessOptionsMetaCursorInsetsAndWindowState(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadlessWindowStateOptionAndSetterAffectViewportPolicy(t *testing.T) {
+	// 1. WithWindowState(Maximized) freezes viewport against SetSizeLimits clamping,
+	//    while still recording normalized limits; SetWindowState(Normal) keeps the
+	//    current viewport intact (ADR-066 §4.8) and restores clamping on subsequent calls.
+	hMax := dev.NewHeadless(
+		core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
+		dev.WithSize(400, 300),
+		dev.WithWindowState(core.WindowStateMaximized),
+	)
+	defer hMax.Close()
+
+	hMax.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 250, Height: 200})
+	if hMax.Size() != (core.Size{Width: 400, Height: 300}) {
+		t.Fatalf("Maximized WithWindowState must freeze viewport against SetSizeLimits clamp: got %+v, want {400 300}", hMax.Size())
+	}
+	if hMax.MinSize() != (core.Size{Width: 100, Height: 100}) || hMax.MaxSize() != (core.Size{Width: 250, Height: 200}) {
+		t.Fatalf("Maximized SetSizeLimits did not record limits: min=%+v max=%+v", hMax.MinSize(), hMax.MaxSize())
+	}
+	hMax.SetWindowState(core.WindowStateNormal)
+	if hMax.Size() != (core.Size{Width: 400, Height: 300}) {
+		t.Fatalf("SetWindowState(Normal) must not alter viewport directly: got %+v, want {400 300}", hMax.Size())
+	}
+	hMax.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 260, Height: 210})
+	if hMax.Size() != (core.Size{Width: 260, Height: 210}) {
+		t.Fatalf("after restoring Normal, SetSizeLimits must clamp viewport: got %+v, want {260 210}", hMax.Size())
+	}
+
+	// 2. Out-of-range WithWindowState(99) normalizes to WindowStateNormal so
+	//    SetSizeLimits immediately clamps the viewport.
+	hOOB := dev.NewHeadless(
+		core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
+		dev.WithSize(400, 300),
+		dev.WithWindowState(core.WindowState(99)),
+	)
+	defer hOOB.Close()
+
+	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 250, Height: 200})
+	if hOOB.Size() != (core.Size{Width: 250, Height: 200}) {
+		t.Fatalf("out-of-range WithWindowState(99) must fall back to Normal clamping: got %+v, want {250 200}", hOOB.Size())
+	}
+
+	// 3. Out-of-range SetWindowState(99) is ignored without clearing Maximized freeze;
+	//    Resize while Maximized + SetWindowState(Normal) preserves Resize dimensions
+	//    and resumes Normal clamping on subsequent SetSizeLimits.
+	hOOB.SetWindowState(core.WindowStateMaximized)
+	hOOB.SetWindowState(core.WindowState(99))
+	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 180, Height: 140})
+	if hOOB.Size() != (core.Size{Width: 250, Height: 200}) {
+		t.Fatalf("out-of-range SetWindowState(99) broke Maximized freeze: got %+v, want {250 200}", hOOB.Size())
+	}
+	hOOB.Resize(640, 480, 2)
+	hOOB.SetWindowState(core.WindowStateNormal)
+	if hOOB.Size() != (core.Size{Width: 640, Height: 480}) {
+		t.Fatalf("SetWindowState(Normal) altered Maximized Resize viewport: got %+v, want {640 480}", hOOB.Size())
+	}
+	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 320, Height: 240})
+	if hOOB.Size() != (core.Size{Width: 320, Height: 240}) {
+		t.Fatalf("restored Normal SetSizeLimits clamp = %+v, want {320 240}", hOOB.Size())
+	}
+}

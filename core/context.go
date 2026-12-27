@@ -399,8 +399,7 @@ func (a *App) finishPostWork(completed bool) {
 	}
 	if !completed {
 		a.schedulePostOnUnwind()
-		a.flushOverflowStateWakes()
-		a.wakeWindowsWithPendingSideEffectsSafe()
+		wakeOnUnwindSafe(nil, a, false)
 		return
 	}
 	a.flushPendingOnErrors()
@@ -414,11 +413,11 @@ func (a *App) exitDeferralScope(completed bool) {
 		return
 	}
 	if !a.hasPendingPostWork() {
-		a.flushOverflowStateWakes()
 		if completed {
+			a.flushOverflowStateWakes()
 			a.flushDirtyCursors()
 		} else {
-			a.wakeWindowsWithPendingSideEffectsSafe()
+			wakeOnUnwindSafe(nil, a, false)
 		}
 		return
 	}
@@ -427,8 +426,7 @@ func (a *App) exitDeferralScope(completed bool) {
 		return
 	}
 	a.schedulePostOnUnwind()
-	a.flushOverflowStateWakes()
-	a.wakeWindowsWithPendingSideEffectsSafe()
+	wakeOnUnwindSafe(nil, a, false)
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -928,8 +926,7 @@ func (a *App) drainPost() {
 			a.draining = false
 			if !completed {
 				a.schedulePostOnUnwind()
-				a.flushOverflowStateWakes()
-				a.wakeWindowsWithPendingSideEffectsSafe()
+				wakeOnUnwindSafe(nil, a, false)
 			}
 		}()
 		a.drainPostQueue()

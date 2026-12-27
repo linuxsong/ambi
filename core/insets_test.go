@@ -3,7 +3,9 @@ package core
 import (
 	"errors"
 	"math"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
@@ -522,6 +524,110 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			t.Fatalf("anchor ②B runSyncFrame failed: pending=%v insets=%+v", hcSync.win.pendingInsets, hcSync.win.Insets())
 		}
 
+		// P1-4 regression: immediate applyWindowInsets(B) clears stale pendingInsets(A) left
+		// by a prior frame panic so the next Frame keeps B instead of rolling back to A.
+		var sawAfterB WindowInsets
+		panicStageA := false
+		tickB := NewState(0)
+		var hcStale *headlessCore
+		hcStale = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 100, Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				_ = tickB.Get(cx)
+				sawAfterB = cx.WindowInsets()
+				if panicStageA && !IsVerifyReadOnly(cx) {
+					hcStale.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 11}})
+					panic("stage-a-boom")
+				}
+				return Div().Style(NewStyle().Width(100).Height(80).Build())
+			}),
+		})
+		defer hcStale.Close()
+		panicStageA = true
+		tickB.Set(1)
+		func() { defer func() { _ = recover() }(); hcStale.Frame() }()
+		panicStageA = false
+		if hcStale.win.pendingInsets == nil || hcStale.win.pendingInsets.SafeArea.Top != 11 {
+			t.Fatalf("expected stale pendingInsets A={Top:11}, got %+v", hcStale.win.pendingInsets)
+		}
+		wantB := WindowInsets{SafeArea: EdgeInsets{Top: 42}, Keyboard: EdgeInsets{Bottom: 180}}
+		hcStale.win.applyWindowInsets(wantB)
+		if hcStale.win.pendingInsets != nil || hcStale.win.Insets() != wantB {
+			t.Fatalf("immediate apply B must clear stale pending A: pending=%+v insets=%+v", hcStale.win.pendingInsets, hcStale.win.Insets())
+		}
+		hcStale.Frame()
+		if hcStale.win.pendingInsets != nil || hcStale.win.Insets() != wantB || sawAfterB != wantB {
+			t.Fatalf("next Frame after B must preserve B (never revert to A): pending=%+v insets=%+v saw=%+v",
+				hcStale.win.pendingInsets, hcStale.win.Insets(), sawAfterB)
+		}
+
+		// P1-3 regression: panic inside anchor ②B runSyncFrame drainPendingInsets callback
+		// must NOT bypass the unwind defer wake for self and sibling windows.
+		appSyncPanic := NewApp()
+		defer appSyncPanic.closeApp()
+		appSyncPanic.postHook = func() { appSyncPanic.drainPost() }
+		hcSyncSib := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appSyncPanic, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Build()),
+		})
+		defer hcSyncSib.Close()
+		syncSibWakes := 0
+		hcSyncSib.win.setOnNeedsFrame(func() { syncSibWakes++ })
+
+		hcSyncBoom := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appSyncPanic, Width: 100, Height: 80,
+			Root: Div().Style(NewStyle().Width(100).Height(80).Build()),
+		})
+		defer hcSyncBoom.Close()
+		syncBoomSrc := hcSyncBoom.win.SafeAreaInsetsSource()
+		panicSyncWake := false
+		syncBoomWakes := 0
+		hcSyncBoom.win.setOnNeedsFrame(func() {
+			if panicSyncWake {
+				syncBoomWakes++
+				panic("sync-boom-wake-panic")
+			}
+		})
+		hcSyncEffect := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appSyncPanic, Width: 80, Height: 60,
+			Root: Mount(func(ic *InitContext) *mountHookComp {
+				Effect(ic, func(cx *Cx) func() {
+					if syncBoomSrc.Get(cx).Top == 55 {
+						sibP := WindowInsets{SafeArea: EdgeInsets{Top: 7}}
+						hcSyncSib.win.pendingInsets = &sibP
+						hcSyncBoom.win.markCursorDirty()
+						panicSyncWake = true
+						panic("sync-drain-insets-boom")
+					}
+					return nil
+				})
+				return &mountHookComp{}
+			}),
+		})
+		defer hcSyncEffect.Close()
+		hcSyncBoom.win.pipeline.tree.rootSub.state = computedDirty
+		syncSibWakes = 0
+		var syncDrainPV any
+		func() {
+			defer func() { syncDrainPV = recover() }()
+			hcSyncBoom.win.pipeline.runSyncFrame(Func(func(cx *Cx) Element {
+				if !IsVerifyReadOnly(cx) {
+					hcSyncBoom.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 55}})
+					hcSyncBoom.win.markCursorDirty()
+				}
+				return Div().Style(NewStyle().Width(100).Height(80).Build())
+			}), 100, 80, 1)
+		}()
+		if syncDrainPV != "sync-drain-insets-boom" {
+			t.Fatalf("anchor ②B drainPendingInsets panic = %#v, want sync-drain-insets-boom", syncDrainPV)
+		}
+		if syncSibWakes == 0 {
+			t.Fatal("anchor ②B drainPendingInsets panic bypassed defer sibling wake")
+		}
+		if syncBoomWakes == 0 {
+			t.Fatal("anchor ②B drainPendingInsets panic bypassed defer self wake")
+		}
+
 		// Bare winless pipeline (p.win == nil) runs runFrameWithTimerBudget & runSyncFrame with 0 nil-deref.
 		bareTree := newTreeStore(app)
 		barePipe := newFramePipeline(bareTree, nil)
@@ -555,7 +661,7 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			defer app.closeApp()
 			renders := 0
 			hc := newHeadlessCore(corebridge.HeadlessConfig{
-				App: app, Width: 100, Height: 80,
+				App: app, Width: 100, Height: 80, ManualClock: true,
 				Root: Func(func(*Cx) Element {
 					renders++
 					return Div().Style(NewStyle().Width(100).Height(80).Build())
@@ -564,12 +670,26 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			hcObs := attachCloseOnTopEffect(app, hc, 77)
 			defer hcObs.Close()
 
+			timerRan := false
+			hc.win.pipeline.tree.baseCx().After(0, func(*Cx) { timerRan = true })
+			resolveCalls := 0
+			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
+				if w == hc.win {
+					resolveCalls++
+				}
+			}})
+			if err != nil {
+				t.Fatalf("AttachAgentHook: %v", err)
+			}
+			defer unreg()
+
 			beforeRenders := renders
 			pending := WindowInsets{SafeArea: EdgeInsets{Top: 77}}
 			hc.win.pendingInsets = &pending
 			hc.Frame()
-			if !hc.isClosed() || renders != beforeRenders {
-				t.Fatalf("anchor ①A-1 close guard: closed=%v renders=%d->%d", hc.isClosed(), beforeRenders, renders)
+			if !hc.isClosed() || renders != beforeRenders || timerRan || resolveCalls != 0 {
+				t.Fatalf("anchor ①A-1 close guard: closed=%v renders=%d->%d timerRan=%v resolves=%d",
+					hc.isClosed(), beforeRenders, renders, timerRan, resolveCalls)
 			}
 		})
 
@@ -588,40 +708,82 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			hcObs := attachCloseOnTopEffect(app, hc, 88)
 			defer hcObs.Close()
 
+			timerRan := false
+			postRan := false
+			hc.win.pipeline.enqueuePostEvent(func() { postRan = true })
 			hc.win.pipeline.tree.baseCx().After(0, func(*Cx) {
+				timerRan = true
 				pending := WindowInsets{SafeArea: EdgeInsets{Top: 88}}
 				hc.win.pendingInsets = &pending
 			})
+			resolveCalls := 0
+			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
+				if w == hc.win {
+					resolveCalls++
+				}
+			}})
+			if err != nil {
+				t.Fatalf("AttachAgentHook: %v", err)
+			}
+			defer unreg()
+
 			beforeRenders := renders
 			hc.Frame()
-			if !hc.isClosed() || renders != beforeRenders {
-				t.Fatalf("anchor ①A-2 close guard: closed=%v renders=%d->%d", hc.isClosed(), beforeRenders, renders)
+			if !hc.isClosed() || !timerRan || renders != beforeRenders || postRan || resolveCalls != 0 {
+				t.Fatalf("anchor ①A-2 close guard: closed=%v timerRan=%v renders=%d->%d postRan=%v resolves=%d",
+					hc.isClosed(), timerRan, beforeRenders, renders, postRan, resolveCalls)
 			}
 		})
 
 		// Anchor ②A: Build stages pendingInsets; after executeFramePipeline finishes, anchor ②A drains it
-		// and sync postHook Effect closes window -> exits runFrameWithTimerBudget cleanly without drainAppWork on dead win.
+		// and sync postHook Effect closes window -> exits runFrameWithTimerBudget cleanly without running post-frame stages.
 		t.Run("anchor_2A_close_guard", func(t *testing.T) {
 			app := NewApp()
 			defer app.closeApp()
 			var hc *headlessCore
 			trigger := NewState(false)
+			liveRenders := 0
+			inputRan := false
 			hc = newHeadlessCore(corebridge.HeadlessConfig{
 				App: app, Width: 100, Height: 80,
 				Root: Func(func(cx *Cx) Element {
+					if !IsVerifyReadOnly(cx) {
+						liveRenders++
+					}
 					if trigger.Get(cx) && !IsVerifyReadOnly(cx) {
 						hc.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 66}})
+						hc.win.input.enqueuePendingInput(pendingInput{
+							kind:    inputKindPointer,
+							pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}},
+						})
 					}
-					return Div().Style(NewStyle().Width(100).Height(80).Build())
+					return Div().Style(NewStyle().Width(100).Height(80).Build()).
+						OnPointer(func(*Cx, PointerEvent) bool {
+							inputRan = true
+							return true
+						})
 				}),
 			})
 			hcObs := attachCloseOnTopEffect(app, hc, 66)
 			defer hcObs.Close()
 
+			resolveCalls := 0
+			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
+				if w == hc.win {
+					resolveCalls++
+				}
+			}})
+			if err != nil {
+				t.Fatalf("AttachAgentHook: %v", err)
+			}
+			defer unreg()
+
+			beforeRenders := liveRenders
 			trigger.Set(true)
 			hc.Frame()
-			if !hc.isClosed() {
-				t.Fatal("anchor ②A close guard expected window closed")
+			if !hc.isClosed() || liveRenders != beforeRenders+1 || inputRan || resolveCalls != 0 || hc.win.pendingInsets != nil {
+				t.Fatalf("anchor ②A close guard: closed=%v liveRenders=%d->%d inputRan=%v resolves=%d pending=%v",
+					hc.isClosed(), beforeRenders, liveRenders, inputRan, resolveCalls, hc.win.pendingInsets)
 			}
 		})
 
@@ -630,26 +792,51 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			app := NewApp()
 			defer app.closeApp()
 			renders := 0
+			inputRan := false
 			hc := newHeadlessCore(corebridge.HeadlessConfig{
-				App: app, Width: 100, Height: 80,
+				App: app, Width: 100, Height: 80, ManualClock: true,
 				Root: Func(func(*Cx) Element {
 					renders++
-					return Div().Style(NewStyle().Width(100).Height(80).Build())
+					return Div().Style(NewStyle().Width(100).Height(80).Build()).
+						OnPointer(func(*Cx, PointerEvent) bool {
+							inputRan = true
+							return true
+						})
 				}),
 			})
 			hcObs := attachCloseOnTopEffect(app, hc, 99)
 			defer hcObs.Close()
 
+			prevFrameNow := hc.win.pipeline.lastFrameNow
+			hc.win.pipeline.now = prevFrameNow.Add(50 * time.Millisecond)
+			hc.win.input.enqueuePendingInput(pendingInput{
+				kind:    inputKindPointer,
+				pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}},
+			})
 			beforeRenders := renders
 			pending := WindowInsets{SafeArea: EdgeInsets{Top: 99}}
 			hc.win.pendingInsets = &pending
 			hc.win.pipeline.tree.rootSub.state = computedDirty
 			hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 100, 80, 1)
-			if !hc.isClosed() || renders != beforeRenders {
-				t.Fatalf("anchor ①B close guard: closed=%v renders=%d->%d", hc.isClosed(), beforeRenders, renders)
+			if !hc.isClosed() || renders != beforeRenders || inputRan || !hc.win.pipeline.lastFrameNow.Equal(prevFrameNow) {
+				t.Fatalf("anchor ①B close guard: closed=%v renders=%d->%d inputRan=%v lastFrameNow=%v want=%v",
+					hc.isClosed(), beforeRenders, renders, inputRan, hc.win.pipeline.lastFrameNow, prevFrameNow)
 			}
 		})
 	})
+}
+
+type testResolveHook struct {
+	onResolve func(any)
+}
+
+func (testResolveHook) OnWindowAdded(any)   {}
+func (testResolveHook) OnWindowRemoved(any) {}
+func (testResolveHook) OnAppClosing()       {}
+func (h testResolveHook) OnResolveWaiters(w any) {
+	if h.onResolve != nil {
+		h.onResolve(w)
+	}
 }
 
 func TestCloseWindowEnvEarlyZeroReadSourceAndBareWindowSilent(t *testing.T) {
@@ -801,15 +988,104 @@ func TestCloseWindowEnvEarlyZeroReadSourceAndBareWindowSilent(t *testing.T) {
 		})
 		hcNested.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 48}})
 		nSrc = hcNested.win.SafeAreaInsetsSource()
+		var nestedSibVal EdgeInsets
+		nestedSibWakes := 0
+		hcNestedSib := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Func(func(cx *Cx) Element {
+				nestedSibVal = nSrc.Get(cx)
+				return Div().Style(NewStyle().Width(80).Height(60).Build())
+			}),
+		})
+		defer hcNestedSib.Close()
+		hcNestedSib.win.setOnNeedsFrame(func() { nestedSibWakes++ })
+		if nestedSibVal != (EdgeInsets{Top: 48}) {
+			t.Fatalf("nested sibling initial SafeArea = %+v, want {Top:48}", nestedSibVal)
+		}
+
 		// Trigger unmount of second child while pipeline is draining unmounts -> closes hcNested during drainingUnmounts!
+		nestedSibWakes = 0
 		hcNested.win.pipeline.tree.rootSub.state = computedDirty
 		hcNested.win.pipeline.rootEl = Div().Style(NewStyle().Width(100).Height(80).Build())
 		hcNested.Frame()
 		if !nRan || nSawInsets != (WindowInsets{}) || nSawCx != (EdgeInsets{}) || nSawSrc != (EdgeInsets{}) {
 			t.Fatalf("wasDrainingUnmounts nested read: ran=%v insets=%+v cx=%+v src=%+v", nRan, nSawInsets, nSawCx, nSawSrc)
 		}
-		if hcNested.win.envSafeHasSubscribers() {
-			t.Fatal("nested OnUnmount ReadSource.Get must NOT subscribe to closed window")
+		if nestedSibWakes == 0 {
+			t.Fatal("wasDrainingUnmounts deferred finalizeClose must wake live sibling subscriber")
+		}
+		hcNestedSib.Frame()
+		if nestedSibVal != (EdgeInsets{}) || hcNested.win.envSafeHasSubscribers() {
+			t.Fatalf("wasDrainingUnmounts sibling after Frame: val=%+v subs=%v", nestedSibVal, hcNested.win.envSafeHasSubscribers())
+		}
+
+		// P2-2 regression: closing a window with non-zero insets and only self-subscribers (zero live cross-window
+		// subscribers after teardown) must NOT set pendingOverflowWake or disturb unrelated sibling windows.
+		hcLocalOnly := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Func(func(cx *Cx) Element {
+				_ = cx.SafeAreaInsets()
+				_ = cx.KeyboardInsets()
+				return Div().Style(NewStyle().Width(80).Height(60).Build())
+			}),
+		})
+		hcLocalOnly.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 30}, Keyboard: EdgeInsets{Bottom: 200}})
+		hcLocalOnly.Frame()
+		unrelatedWakes := 0
+		hcUnrelated := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Div().Style(NewStyle().Width(80).Height(60).Build()),
+		})
+		defer hcUnrelated.Close()
+		hcUnrelated.win.setOnNeedsFrame(func() { unrelatedWakes++ })
+		hcLocalOnly.Close()
+		if unrelatedWakes != 0 || app.pendingOverflowWake {
+			t.Fatalf("closing self-only insets window disturbed unrelated sibling: wakes=%d pendingOverflowWake=%v",
+				unrelatedWakes, app.pendingOverflowWake)
+		}
+
+		// P1-5 regression: panic inside early closeInternal cleanup (async.cancelAllTasks)
+		// must still run OnUnmount, finalizeClose (removeWindow + sibling env invalidation), and rethrow the original panic.
+		earlyUnmounted := false
+		hcEarlyBoom := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Mount(func(*InitContext) *mountHookComp {
+				return &mountHookComp{onUnmount: func() { earlyUnmounted = true }}
+			}),
+		})
+		hcEarlyBoom.win.applyWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 28}, Keyboard: EdgeInsets{Bottom: 140}})
+		earlySafeSrc := hcEarlyBoom.win.SafeAreaInsetsSource()
+		var earlySibVal EdgeInsets
+		earlySibWakes := 0
+		hcEarlySib := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Width: 80, Height: 60,
+			Root: Func(func(cx *Cx) Element {
+				earlySibVal = earlySafeSrc.Get(cx)
+				return Div().Style(NewStyle().Width(80).Height(60).Build())
+			}),
+		})
+		defer hcEarlySib.Close()
+		hcEarlySib.win.setOnNeedsFrame(func() { earlySibWakes++ })
+		hcEarlyBoom.win.async.cancel = func() { panic("early-cancel-boom") }
+
+		earlySibWakes = 0
+		var earlyPV any
+		func() { defer func() { earlyPV = recover() }(); hcEarlyBoom.Close() }()
+		if earlyPV != "early-cancel-boom" {
+			t.Fatalf("early cancelAllTasks panic = %#v, want early-cancel-boom", earlyPV)
+		}
+		if !earlyUnmounted {
+			t.Fatal("early cleanup panic skipped component OnUnmount")
+		}
+		if slices.Contains(app.windows, hcEarlyBoom.win) {
+			t.Fatal("early cleanup panic left half-closed window registered in app.windows")
+		}
+		if earlySibWakes == 0 {
+			t.Fatal("early cleanup panic skipped sibling env invalidation wake")
+		}
+		hcEarlySib.Frame()
+		if earlySibVal != (EdgeInsets{}) || hcEarlyBoom.win.envSafeHasSubscribers() {
+			t.Fatalf("sibling after early panic close: val=%+v subs=%v", earlySibVal, hcEarlyBoom.win.envSafeHasSubscribers())
 		}
 
 		// Close hcInner and verify its OnUnmount saw zero + sibling updated.

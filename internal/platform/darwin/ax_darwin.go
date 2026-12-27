@@ -11,6 +11,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 // axState projects the semantic tree onto NSAccessibilityElement objects
@@ -151,8 +152,12 @@ type axActionTarget struct {
 	elemID        uint64
 	id            string
 	role          string
+	disabled      bool
+	readOnly      bool
+	busy          bool
 	editable      bool
 	secure        bool
+	modal         bool
 	multiline     bool
 	highlightable bool
 	actions       []string
@@ -953,11 +958,20 @@ func axRecordLive(r axRecord) bool {
 }
 
 func sameAXActionTarget(fp axActionTarget, n *platform.AXNode) bool {
-	return n != nil && !n.Disabled && n.ID == fp.id &&
-		n.Role == fp.role && n.Editable == fp.editable &&
-		n.Secure == fp.secure && n.Multiline == fp.multiline &&
-		n.HighlightableSuggestion == fp.highlightable &&
-		slices.Equal(n.Actions, fp.actions)
+	snap := platform.AXNode{
+		ID:                      fp.id,
+		Role:                    fp.role,
+		Disabled:                fp.disabled,
+		ReadOnly:                fp.readOnly,
+		Busy:                    fp.busy,
+		Secure:                  fp.secure,
+		Editable:                fp.editable,
+		Modal:                   fp.modal,
+		Multiline:               fp.multiline,
+		HighlightableSuggestion: fp.highlightable,
+		Actions:                 fp.actions,
+	}
+	return axplan.SameActionTarget(&snap, n)
 }
 
 func axActionAllowed(action string, n *platform.AXNode) bool {
@@ -974,42 +988,102 @@ func axActionAllowed(action string, n *platform.AXNode) bool {
 	case "collapse":
 		return n.Expanded != nil && *n.Expanded && (hasAction(n, "expand") || hasAction(n, "collapse"))
 	case "set_value":
-		return hasAction(n, "set_value") && !n.Secure && !isTextInputRole(n.Role)
+		return n.ID != "" && n.Role != "progressbar" && axplan.CanAXSetValue(n)
 	default:
 		return false
 	}
 }
 
+const maxAXLookupDepth = 512
+
+// findAXNodeByID scans the entire tree iteratively and fails closed (returning
+// nil) if the tree exceeds maxAXLookupDepth, contains a cycle or duplicated
+// *platform.AXNode pointer, or contains more than one node matching id.
 func findAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
 	if root == nil || id == "" {
 		return nil
 	}
-	if root.ID == id {
-		return root
+	type frame struct {
+		node  *platform.AXNode
+		depth int
 	}
-	for _, child := range root.Children {
-		if found := findAXNodeByID(child, id); found != nil {
-			return found
+	stack := []frame{{node: root, depth: 1}}
+	seen := make(map[*platform.AXNode]struct{}, 16)
+	var found *platform.AXNode
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.depth > maxAXLookupDepth {
+			return nil
+		}
+		if _, dup := seen[cur.node]; dup {
+			return nil
+		}
+		seen[cur.node] = struct{}{}
+		if cur.node.ID == id {
+			if found != nil {
+				return nil
+			}
+			found = cur.node
+		}
+		nextDepth := cur.depth + 1
+		for _, child := range slices.Backward(cur.node.Children) {
+			if child != nil {
+				stack = append(stack, frame{node: child, depth: nextDepth})
+			}
 		}
 	}
-	return nil
+	return found
 }
 
-func (w *window) axActionLive(fp axActionTarget, action string) bool {
+func isAXRangeValueNode(n *platform.AXNode) bool {
+	return n != nil && (n.Role == "slider" || n.Role == "spinbutton" || axplan.IsRangedControl(n))
+}
+
+func (w *window) axLiveNode(fp axActionTarget, action string) (*platform.AXNode, bool) {
 	if !w.live() || !w.ax.active {
-		return false
+		return nil, false
 	}
 	info := w.ax.nodes[fp.key]
 	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
-		return false
+		return nil, false
 	}
-	if w.ax.updateNeeded {
-		staged := findAXNodeByID(w.ax.root, fp.id)
-		if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
-			return false
+	if !w.ax.updateNeeded {
+		return info.node, true
+	}
+	staged := findAXNodeByID(w.ax.root, fp.id)
+	if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
+		return nil, false
+	}
+	return staged, true
+}
+
+func (w *window) axActionLive(fp axActionTarget, action string) bool {
+	_, ok := w.axLiveNode(fp, action)
+	return ok
+}
+
+func (w *window) axSetValueTarget(fp axActionTarget, value string) (*platform.AXNode, bool) {
+	node, ok := w.axLiveNode(fp, "set_value")
+	if !ok {
+		return nil, false
+	}
+	if isAXRangeValueNode(node) {
+		if _, ok := axplan.ParseFiniteNumber(value); !ok {
+			return nil, false
 		}
 	}
-	return true
+	return node, true
+}
+
+func (w *window) axKnownFocusedFieldID(fp axActionTarget, liveNode *platform.AXNode) string {
+	if w.ime.drawn && w.ime.id != "" {
+		return w.ime.id
+	}
+	if liveNode != nil && liveNode.Focused && (axplan.IsTextFieldLike(liveNode) || liveNode.Role == "spinbutton") {
+		return fp.id
+	}
+	return ""
 }
 
 // axEnqueue never touches UI state; the action runs later on the UI thread
@@ -1032,14 +1106,26 @@ func axEnqueueValue(r axRecord, value string) {
 	if w == nil || w.app == nil {
 		return
 	}
+	a := w.app
 	fp := r.target
-	w.app.Post(func() {
-		if !w.axActionLive(fp, "set_value") {
+	a.Post(func() {
+		a.enterCallback()
+		defer a.leaveCallback()
+		vh, ok := w.h.(platform.AXValueHandler)
+		if !ok {
 			return
 		}
-		if vh, ok := w.h.(platform.AXValueHandler); ok {
-			vh.AXSetValue(fp.id, value)
+		liveNode, ok := w.axSetValueTarget(fp, value)
+		if !ok {
+			return
 		}
+		if axplan.TargetIsComposing(fp.id, w.h, w.axKnownFocusedFieldID(fp, liveNode)) {
+			return
+		}
+		if _, ok := w.axSetValueTarget(fp, value); !ok {
+			return
+		}
+		vh.AXSetValue(fp.id, value)
 	})
 }
 
@@ -1138,6 +1224,9 @@ func axValueArg(v objc.ID) (string, bool) {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return "", false
 		}
+		if f == 0 {
+			f = 0 // normalize -0.0 to "0"
+		}
 		return strconv.FormatFloat(f, 'g', -1, 64), true
 	}
 	return axStringArg(v)
@@ -1149,10 +1238,15 @@ func axSetValue(self objc.ID, _ objc.SEL, v objc.ID) {
 		return
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
-	if r.disabled || !r.hasSetValue {
+	if r.id == "" || r.disabled || r.ext.busy || !r.hasSetValue {
 		return
 	}
-	val, ok := axValueArg(v)
+	var val string
+	if axplan.IsTextFieldLike(&platform.AXNode{Role: r.target.role, Editable: r.target.editable}) {
+		val, ok = axStringArg(v)
+	} else {
+		val, ok = axValueArg(v)
+	}
 	if !ok {
 		return
 	}

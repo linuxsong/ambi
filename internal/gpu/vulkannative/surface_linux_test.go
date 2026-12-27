@@ -150,7 +150,7 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 
 	t.Run("invalid_target_missing_ext_and_lifo_probe_surface_destroy", func(t *testing.T) {
 		for _, bad := range []platform.SurfaceTarget{
-			{Kind: platform.SurfaceWayland, WaylandDisplay: 1, WaylandSurface: 2},
+			{Kind: platform.SurfaceMetalLayer, MetalLayer: 1},
 			{Kind: platform.SurfaceXlib, XDisplay: 0, XWindow: 1},
 			{Kind: platform.SurfaceXlib, XDisplay: 1, XWindow: 0},
 		} {

@@ -101,20 +101,24 @@ func (s *surfaceRes) orphanGoStateLocked() {
 	}
 }
 
-func validateXlibTarget(target platform.SurfaceTarget) error {
-	if target.Kind != platform.SurfaceXlib {
-		return fmt.Errorf("vulkannative: unsupported surface kind %d (want Xlib)", target.Kind)
+func validateSurfaceTarget(target platform.SurfaceTarget) error {
+	switch target.Kind {
+	case platform.SurfaceXlib:
+		if target.XDisplay == 0 || target.XWindow == 0 {
+			return errors.New("vulkannative: Xlib surface target requires non-zero XDisplay and XWindow")
+		}
+		return nil
+	case platform.SurfaceWayland:
+		if target.WaylandDisplay == 0 || target.WaylandSurface == 0 {
+			return errors.New("vulkannative: Wayland surface target requires non-zero WaylandDisplay and WaylandSurface")
+		}
+		return nil
+	default:
+		return fmt.Errorf("vulkannative: unsupported surface kind %d (want Xlib or Wayland)", target.Kind)
 	}
-	if target.XDisplay == 0 || target.XWindow == 0 {
-		return errors.New("vulkannative: Xlib surface target requires non-zero XDisplay and XWindow")
-	}
-	return nil
 }
 
 func createXlibSurfaceWithScratch(instAPI vkInstanceAPI, instance uintptr, target platform.SurfaceTarget, s *vkABIScratch) (uint64, error) {
-	if err := validateXlibTarget(target); err != nil {
-		return 0, err
-	}
 	s.reset()
 	defer s.reset()
 	info, infoAddr, err := allocStruct[vkXlibSurfaceCreateInfoKHR](s)
@@ -139,6 +143,45 @@ func createXlibSurfaceWithScratch(instAPI vkInstanceAPI, instance uintptr, targe
 	return *out, nil
 }
 
+func createWaylandSurfaceWithScratch(instAPI vkInstanceAPI, instance uintptr, target platform.SurfaceTarget, s *vkABIScratch) (uint64, error) {
+	s.reset()
+	defer s.reset()
+	info, infoAddr, err := allocStruct[vkWaylandSurfaceCreateInfoKHR](s)
+	if err != nil {
+		return 0, err
+	}
+	*info = vkWaylandSurfaceCreateInfoKHR{
+		sType:   vkStructureTypeWaylandSurfaceCreateInfoKHR,
+		display: target.WaylandDisplay,
+		surface: target.WaylandSurface,
+	}
+	out, outAddr, err := allocStruct[uint64](s)
+	if err != nil {
+		return 0, err
+	}
+	if res := instAPI.createWaylandSurfaceKHR(instance, infoAddr, outAddr); res != vkSuccess {
+		return 0, fmt.Errorf("vulkannative: vkCreateWaylandSurfaceKHR: VkResult %d", res)
+	}
+	if *out == 0 {
+		return 0, errors.New("vulkannative: vkCreateWaylandSurfaceKHR returned null surface")
+	}
+	return *out, nil
+}
+
+func createSurfaceWithScratch(instAPI vkInstanceAPI, instance uintptr, target platform.SurfaceTarget, s *vkABIScratch) (uint64, error) {
+	if err := validateSurfaceTarget(target); err != nil {
+		return 0, err
+	}
+	switch target.Kind {
+	case platform.SurfaceXlib:
+		return createXlibSurfaceWithScratch(instAPI, instance, target, s)
+	case platform.SurfaceWayland:
+		return createWaylandSurfaceWithScratch(instAPI, instance, target, s)
+	default:
+		return 0, fmt.Errorf("vulkannative: unsupported surface kind %d (want Xlib or Wayland)", target.Kind)
+	}
+}
+
 func swapchainSteadyLayout(u webgpu.TextureUsage) uint32 {
 	if u == webgpu.TextureUsageRenderAttachment {
 		return vkImageLayoutPresentSrcKHR
@@ -157,8 +200,8 @@ func swapchainWaitDstStage(u webgpu.TextureUsage) uint32 {
 	return stage
 }
 
-// CreateSurface creates a VkSurfaceKHR for an Xlib window after verifying
-// queue family presentation support.
+// CreateSurface creates a VkSurfaceKHR for an Xlib or Wayland window after
+// verifying queue family presentation support.
 func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, error) {
 	if d == nil {
 		return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: nil device"))
@@ -168,10 +211,28 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 	if d.unusableLocked() {
 		return 0, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
-	if !d.wsiCaps.hasSwapchain || d.instFn == nil || d.instance == 0 {
-		return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: VK_KHR_xlib_surface or VK_KHR_swapchain is unavailable"))
+	if err := validateSurfaceTarget(target); err != nil {
+		return 0, webgpu.WrapStage(webgpu.StageSurface, err)
 	}
-	vkSurf, err := createXlibSurfaceWithScratch(d.instFn, d.instance, target, d.scratch)
+	if !d.wsiCaps.hasSwapchain || d.instFn == nil || d.instance == 0 {
+		return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: VK_KHR_swapchain or instance WSI is unavailable"))
+	}
+	switch target.Kind {
+	case platform.SurfaceXlib:
+		if !d.wsiCaps.hasXlibWSI {
+			return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: VK_KHR_xlib_surface is unavailable"))
+		}
+	case platform.SurfaceWayland:
+		if !d.wsiCaps.hasWaylandWSI {
+			return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: VK_KHR_wayland_surface is unavailable"))
+		}
+	default:
+		return 0, webgpu.WrapStage(webgpu.StageSurface, fmt.Errorf("vulkannative: unsupported surface kind %d", target.Kind))
+	}
+	if target.Kind == platform.SurfaceWayland && !d.queryWaylandPresentationSupportLocked(d.limits.graphicsQueueFamily, target.WaylandDisplay) {
+		return 0, webgpu.WrapStage(webgpu.StageSurface, errors.New("vulkannative: graphics queue family does not support Wayland presentation"))
+	}
+	vkSurf, err := createSurfaceWithScratch(d.instFn, d.instance, target, d.scratch)
 	if err != nil {
 		return 0, webgpu.WrapStage(webgpu.StageSurface, err)
 	}
@@ -185,6 +246,10 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 	}
 	id := d.registerLocked(&surfaceRes{vkSurface: vkSurf, state: surfaceUnconfigured})
 	return webgpu.Surface(id), nil
+}
+
+func (d *Device) queryWaylandPresentationSupportLocked(queueFamily uint32, display uintptr) bool {
+	return d.instFn.getPhysicalDeviceWaylandPresentationSupportKHR(d.physDevice, queueFamily, display) == vkTrue
 }
 
 func (d *Device) unusableSurfaceErr() error {

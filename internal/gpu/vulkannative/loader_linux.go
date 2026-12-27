@@ -19,28 +19,39 @@ type vkGlobalProcs struct {
 	createInstance                       uintptr
 }
 
+type wsiInstanceExts struct {
+	xlib    bool
+	wayland bool
+}
+
+func (w wsiInstanceExts) any() bool {
+	return w.xlib || w.wayland
+}
+
 type vkInstanceProcs struct {
-	destroyInstance                    uintptr
-	enumeratePhysicalDevices           uintptr
-	getPhysicalDeviceProperties        uintptr
-	getPhysicalDeviceProperties2       uintptr
-	getPhysicalDeviceFeatures2         uintptr
-	getPhysicalDeviceMemoryProperties  uintptr
-	getPhysicalDeviceQueueFamilyProps  uintptr
-	enumerateDeviceExtensionProperties uintptr
-	getPhysicalDeviceFormatProperties  uintptr
-	getPhysicalDeviceFormatProperties2 uintptr
-	getPhysicalDeviceImageFormatProps2 uintptr
-	createDevice                       uintptr
-	getDeviceProcAddr                  uintptr
-	createDebugUtilsMessengerEXT       uintptr
-	destroyDebugUtilsMessengerEXT      uintptr
-	destroySurfaceKHR                  uintptr
-	getPhysicalDeviceSurfaceSupportKHR uintptr
-	getPhysicalDeviceSurfaceCapsKHR    uintptr
-	getPhysicalDeviceSurfaceFormatsKHR uintptr
-	getPhysicalDeviceSurfaceModesKHR   uintptr
-	createXlibSurfaceKHR               uintptr
+	destroyInstance                        uintptr
+	enumeratePhysicalDevices               uintptr
+	getPhysicalDeviceProperties            uintptr
+	getPhysicalDeviceProperties2           uintptr
+	getPhysicalDeviceFeatures2             uintptr
+	getPhysicalDeviceMemoryProperties      uintptr
+	getPhysicalDeviceQueueFamilyProps      uintptr
+	enumerateDeviceExtensionProperties     uintptr
+	getPhysicalDeviceFormatProperties      uintptr
+	getPhysicalDeviceFormatProperties2     uintptr
+	getPhysicalDeviceImageFormatProps2     uintptr
+	createDevice                           uintptr
+	getDeviceProcAddr                      uintptr
+	createDebugUtilsMessengerEXT           uintptr
+	destroyDebugUtilsMessengerEXT          uintptr
+	destroySurfaceKHR                      uintptr
+	getPhysicalDeviceSurfaceSupportKHR     uintptr
+	getPhysicalDeviceSurfaceCapsKHR        uintptr
+	getPhysicalDeviceSurfaceFormatsKHR     uintptr
+	getPhysicalDeviceSurfaceModesKHR       uintptr
+	createXlibSurfaceKHR                   uintptr
+	createWaylandSurfaceKHR                uintptr
+	getPhysicalDeviceWaylandPresSupportKHR uintptr
 }
 
 type vkDeviceProcs struct {
@@ -199,7 +210,7 @@ func resolveProcTable(getter, obj uintptr, entries []procEntry, s *vkABIScratch)
 	return nil
 }
 
-func loadInstanceProcsWith(getter, instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceProcs, error) {
+func loadInstanceProcsWith(getter, instance uintptr, enableValidation bool, wsi wsiInstanceExts, s *vkABIScratch) (vkInstanceProcs, error) {
 	var p vkInstanceProcs
 	required := []procEntry{
 		{"vkDestroyInstance", &p.destroyInstance},
@@ -230,16 +241,32 @@ func loadInstanceProcsWith(getter, instance uintptr, enableValidation, enableXli
 			return p, err
 		}
 	}
-	if enableXlibWSI {
+	if wsi.any() {
 		wsiEntries := []procEntry{
 			{"vkDestroySurfaceKHR", &p.destroySurfaceKHR},
 			{"vkGetPhysicalDeviceSurfaceSupportKHR", &p.getPhysicalDeviceSurfaceSupportKHR},
 			{"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", &p.getPhysicalDeviceSurfaceCapsKHR},
 			{"vkGetPhysicalDeviceSurfaceFormatsKHR", &p.getPhysicalDeviceSurfaceFormatsKHR},
 			{"vkGetPhysicalDeviceSurfacePresentModesKHR", &p.getPhysicalDeviceSurfaceModesKHR},
-			{"vkCreateXlibSurfaceKHR", &p.createXlibSurfaceKHR},
 		}
 		if err := resolveProcTable(getter, instance, wsiEntries, s); err != nil {
+			return p, err
+		}
+	}
+	if wsi.xlib {
+		xlibEntries := []procEntry{
+			{"vkCreateXlibSurfaceKHR", &p.createXlibSurfaceKHR},
+		}
+		if err := resolveProcTable(getter, instance, xlibEntries, s); err != nil {
+			return p, err
+		}
+	}
+	if wsi.wayland {
+		waylandEntries := []procEntry{
+			{"vkCreateWaylandSurfaceKHR", &p.createWaylandSurfaceKHR},
+			{"vkGetPhysicalDeviceWaylandPresentationSupportKHR", &p.getPhysicalDeviceWaylandPresSupportKHR},
+		}
+		if err := resolveProcTable(getter, instance, waylandEntries, s); err != nil {
 			return p, err
 		}
 	}
@@ -343,7 +370,7 @@ type vkProbeAPI interface {
 	createInstance(infoAddr, allocAddr, outInstanceAddr uintptr) int32
 	// loadInstance must destroy instance and return a nil API on failure so
 	// callers never invoke zero proc pointers or leak the handle.
-	loadInstance(instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceAPI, error)
+	loadInstance(instance uintptr, enableValidation bool, wsi wsiInstanceExts, s *vkABIScratch) (vkInstanceAPI, error)
 }
 
 type vkInstanceAPI interface {
@@ -356,6 +383,8 @@ type vkInstanceAPI interface {
 	getPhysicalDeviceSurfaceFormatsKHR(phys uintptr, surface uint64, countAddr, formatsAddr uintptr) int32
 	getPhysicalDeviceSurfacePresentModesKHR(phys uintptr, surface uint64, countAddr, modesAddr uintptr) int32
 	createXlibSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32
+	createWaylandSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32
+	getPhysicalDeviceWaylandPresentationSupportKHR(phys uintptr, queueFamily uint32, display uintptr) uint32
 	enumeratePhysicalDevices(instance, countAddr, devsAddr uintptr) int32
 	getPhysicalDeviceProperties(phys, propsAddr uintptr)
 	getPhysicalDeviceProperties2(phys, props2Addr uintptr)
@@ -472,11 +501,11 @@ func (a realVKProbeAPI) createInstance(infoAddr, allocAddr, outInstanceAddr uint
 	return int32(r)
 }
 
-func (a realVKProbeAPI) loadInstance(instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceAPI, error) {
+func (a realVKProbeAPI) loadInstance(instance uintptr, enableValidation bool, wsi wsiInstanceExts, s *vkABIScratch) (vkInstanceAPI, error) {
 	if instance == 0 {
 		return nil, errors.New("vulkannative: null VkInstance")
 	}
-	procs, err := loadInstanceProcsWith(a.loader.getInstanceProcAddr, instance, enableValidation, enableXlibWSI, s)
+	procs, err := loadInstanceProcsWith(a.loader.getInstanceProcAddr, instance, enableValidation, wsi, s)
 	if err != nil {
 		if procs.destroyInstance != 0 {
 			_, _, _ = purego.SyscallN(procs.destroyInstance, instance, 0)
@@ -530,6 +559,16 @@ func (a realVKInstanceAPI) getPhysicalDeviceSurfacePresentModesKHR(phys uintptr,
 func (a realVKInstanceAPI) createXlibSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32 {
 	r, _, _ := purego.SyscallN(a.procs.createXlibSurfaceKHR, instance, infoAddr, 0, outSurfaceAddr)
 	return int32(r)
+}
+
+func (a realVKInstanceAPI) createWaylandSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createWaylandSurfaceKHR, instance, infoAddr, 0, outSurfaceAddr)
+	return int32(r)
+}
+
+func (a realVKInstanceAPI) getPhysicalDeviceWaylandPresentationSupportKHR(phys uintptr, queueFamily uint32, display uintptr) uint32 {
+	r, _, _ := purego.SyscallN(a.procs.getPhysicalDeviceWaylandPresSupportKHR, phys, uintptr(queueFamily), display)
+	return uint32(r)
 }
 
 func (a realVKInstanceAPI) enumeratePhysicalDevices(instance, countAddr, devsAddr uintptr) int32 {

@@ -61,6 +61,7 @@ const (
 	vkStructureTypeSwapchainCreateInfoKHR                   uint32 = 1000001000
 	vkStructureTypePresentInfoKHR                           uint32 = 1000001001
 	vkStructureTypeXlibSurfaceCreateInfoKHR                 uint32 = 1000004000
+	vkStructureTypeWaylandSurfaceCreateInfoKHR              uint32 = 1000006000
 	vkStructureTypePhysicalDeviceFeatures2                  uint32 = 1000059000
 	vkStructureTypePhysicalDeviceProperties2                uint32 = 1000059001
 	vkStructureTypeFormatProperties2                        uint32 = 1000059002
@@ -205,7 +206,10 @@ const (
 	vkDebugUtilsMessageTypePerformanceBitEXT uint32 = 0x00000004
 
 	vkColorSpaceSRGBNonlinearKHR     uint32 = 0
+	vkPresentModeImmediateKHR        uint32 = 0
+	vkPresentModeMailboxKHR          uint32 = 1
 	vkPresentModeFIFOKHR             uint32 = 2
+	vkPresentModeFIFORelaxedKHR      uint32 = 3
 	vkSurfaceTransformIdentityBitKHR uint32 = 0x00000001
 	vkCompositeAlphaOpaqueBitKHR     uint32 = 0x00000001
 	vkCompositeAlphaInheritBitKHR    uint32 = 0x00000008
@@ -213,6 +217,7 @@ const (
 	vkValidationLayerName           = "VK_LAYER_KHRONOS_validation"
 	vkKhrSurfaceName                = "VK_KHR_surface"
 	vkKhrXlibSurfaceName            = "VK_KHR_xlib_surface"
+	vkKhrWaylandSurfaceName         = "VK_KHR_wayland_surface"
 	vkKhrSwapchainName              = "VK_KHR_swapchain"
 	vkExtDebugUtilsName             = "VK_EXT_debug_utils"
 	vkExtValidationFeaturesName     = "VK_EXT_validation_features"
@@ -1253,6 +1258,15 @@ type vkXlibSurfaceCreateInfoKHR struct {
 	flags  uint32
 	dpy    uintptr
 	window uint64
+}
+
+type vkWaylandSurfaceCreateInfoKHR struct {
+	_       structs.HostLayout
+	sType   uint32
+	pNext   uintptr
+	flags   uint32
+	display uintptr
+	surface uintptr
 }
 
 type vkSurfaceCapabilitiesKHR struct {

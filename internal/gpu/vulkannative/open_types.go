@@ -88,6 +88,7 @@ type OpenReport struct {
 	MaxMemoryAllocationSize  uint64
 	ChannelBFeatures         *ChannelBFeatures
 	XlibWSIEnabled           bool
+	WaylandWSIEnabled        bool
 	SwapchainEnabled         bool
 	Candidates               []CandidateDiagnostic
 	ErrorStage               webgpu.Stage
@@ -168,8 +169,8 @@ func writeReportBody(b *strings.Builder, r *OpenReport) {
 			cb.SamplerYCbCrConversion, cb.HasExternalMemoryFD, cb.HasExternalMemoryDMABuf,
 			cb.HasDRMFormatModifier, cb.HasExternalSemaphoreFD, cb.HasQueueFamilyForeign, len(cb.Formats))
 	}
-	if r.XlibWSIEnabled || r.SwapchainEnabled {
-		fmt.Fprintf(b, "  wsi: xlib=%v swapchain=%v\n", r.XlibWSIEnabled, r.SwapchainEnabled)
+	if r.XlibWSIEnabled || r.WaylandWSIEnabled || r.SwapchainEnabled {
+		fmt.Fprintf(b, "  wsi: xlib=%v wayland=%v swapchain=%v\n", r.XlibWSIEnabled, r.WaylandWSIEnabled, r.SwapchainEnabled)
 	}
 	if r.Error != "" {
 		fmt.Fprintf(b, "  error: stage=%s %s\n", r.ErrorStage, r.Error)

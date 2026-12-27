@@ -163,7 +163,33 @@ func (w *window) accessibilityScaleChanged() {
 	if w.closed || w.ax == nil {
 		return
 	}
+	if uia, ok := w.ax.adapter.(*uiaBridge); ok {
+		uia.SetScale(float64(w.scale()))
+	}
 	w.scheduleAccessibilityFlush()
+}
+
+func (w *window) syncAccessibilityWindowState() {
+	if w == nil || w.closed || w.panel != nil || w.ax == nil {
+		return
+	}
+	b, ok := w.ax.adapter.(*uiaBridge)
+	if !ok || b.state != uiaBridgeActive {
+		return
+	}
+	vis, inter := w.currentWindowUIAStates()
+	if b.winState.markDirtyIfChanged(vis, inter) {
+		w.scheduleAccessibilityFlush()
+	}
+}
+
+func (p *plat) syncAccessibilityWindowStates() {
+	if p == nil {
+		return
+	}
+	for _, w := range p.order {
+		w.syncAccessibilityWindowState()
+	}
 }
 
 func (w *window) scheduleAccessibilityFlush() {

@@ -578,9 +578,9 @@ func TestUIAGridTablePassthroughAndSizeOfSetScoping(t *testing.T) {
 		t.Fatalf("sr selContainer = %v, want sel-list", byID("sr").selContainer)
 	}
 	// Dynamic Selected alone must not promote list to listbox (axplan.IsInteractiveList).
-	if byID("dr").selContainer != nil || byID("dyn-list").selectedCount != 0 {
+	if byID("dr").selContainer != nil || len(byID("dyn-list").selectedItems) != 0 {
 		t.Fatalf("dynamic-only list promoted unexpectedly: selContainer=%v count=%d",
-			byID("dr").selContainer, byID("dyn-list").selectedCount)
+			byID("dr").selContainer, len(byID("dyn-list").selectedItems))
 	}
 	if byID("gr").props.controlType != uiaControlTypeDataItem || byID("gr").props.sizeOfSet != 12 {
 		t.Fatalf("grid row through scrollarea unexpected: %+v", byID("gr").props)

@@ -1019,6 +1019,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 				refTree.pruneDeadRefs()
 				refTree.pruneDeadTextFieldHosts()
 				refTree.pruneDeadScrollControllers()
+				refTree.pruneOrphanObservers()
 			}
 		}()
 		refBaseCx := refTree.baseCx()
@@ -1205,6 +1206,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareScrollControllers(mainTree, refTree, mainToRef); err != nil {
 		return err
 	}
+	if err := compareTreeObservers(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
 		return err
 	}
@@ -1291,6 +1295,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeInteract(path, mn, rn); err != nil {
+		return err
+	}
+	if err := compareNodeObserver(path, mn, rn); err != nil {
 		return err
 	}
 	if err := compareNodeRoving(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
@@ -1748,6 +1755,50 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		return err
 	}
 	return compareActionCall(path, mi.actionCall, ri.actionCall)
+}
+
+func compareNodeObserver(path string, mn, rn *RenderNode) error {
+	var mo, ro *observerCold
+	if mn.cold != nil {
+		mo = mn.cold.observer
+	}
+	if rn.cold != nil {
+		ro = rn.cold.observer
+	}
+	if (mo == nil) != (ro == nil) {
+		return mismatchf("%s observer presence mismatch: main=%v ref=%v", path, mo != nil, ro != nil)
+	}
+	if mo == nil {
+		return nil
+	}
+	if (mo.onSizeChange == nil) != (ro.onSizeChange == nil) ||
+		(mo.onVisibility == nil) != (ro.onVisibility == nil) ||
+		mo.hasVis != ro.hasVis ||
+		mo.visValid != ro.visValid ||
+		!visibilityOptionsEqual(mo.visOpts, ro.visOpts) {
+		return mismatchf("%s observer declarative mismatch: main=(size=%v vis=%v hasVis=%v valid=%v opts=%+v) ref=(size=%v vis=%v hasVis=%v valid=%v opts=%+v)",
+			path,
+			mo.onSizeChange != nil, mo.onVisibility != nil, mo.hasVis, mo.visValid, mo.visOpts,
+			ro.onSizeChange != nil, ro.onVisibility != nil, ro.hasVis, ro.visValid, ro.visOpts)
+	}
+	return nil
+}
+
+func compareTreeObservers(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	ma, ra := mainTree.observers.active, refTree.observers.active
+	if len(ma) != len(ra) {
+		return mismatchf("observers.active len main=%d ref=%d", len(ma), len(ra))
+	}
+	for mid := range ma {
+		rid, okM := mainToRef[mid]
+		if !okM {
+			return mismatchf("observers.active main=%d missing in mainToRef", mid)
+		}
+		if _, okR := ra[rid]; !okR {
+			return mismatchf("observers.active main=%d mapped=%d missing in ref", mid, rid)
+		}
+	}
+	return nil
 }
 
 func compareActionHandlers(path, field string, mainHandlers, refHandlers []ActionHandler) error {

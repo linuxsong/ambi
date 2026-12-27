@@ -790,6 +790,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	tree.presentedScale = 0
 	tree.ids.reset()
 	tree.sem.reset()
+	tree.observers.reset()
 	clear(win.announcements)
 	win.announcements = nil
 	pipe.dirtyScrollPrev = nil

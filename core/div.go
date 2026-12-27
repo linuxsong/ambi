@@ -303,6 +303,68 @@ func (d *DivElement) ScrollChain(behavior ScrollChainBehavior) *DivElement {
 	return d
 }
 
+func (d *DivElement) ensureObserverConfig() *divObserverConfig {
+	di := d.ensureInteract()
+	if di.observer == nil {
+		di.observer = &divObserverConfig{}
+	}
+	return di.observer
+}
+
+func (d *DivElement) pruneObserverConfig() {
+	if d.interact == nil {
+		return
+	}
+	if d.interact.observer.isEmpty() {
+		d.interact.observer = nil
+	}
+	d.pruneInteract()
+}
+
+// OnSizeChange registers a post-commit border-box size observer on d (no .ID required).
+// Passing fn == nil clears the size observer without affecting OnVisibilityChange.
+//
+// The *Cx passed to fn is valid only during that callback invocation and must
+// not be retained or reused after fn returns.
+func (d *DivElement) OnSizeChange(fn func(cx *Cx, size Size)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && (d.interact == nil || d.interact.observer == nil) {
+		return d
+	}
+	d.ensureObserverConfig().onSizeChange = fn
+	if fn == nil {
+		d.pruneObserverConfig()
+	}
+	return d
+}
+
+// OnVisibilityChange registers a post-commit viewport visibility observer on d.
+// Passing fn == nil clears the visibility observer, ignores opts (no allocation,
+// no ErrInvalidInput), and does not affect OnSizeChange.
+//
+// The *Cx passed to fn is valid only during that callback invocation and must
+// not be retained or reused after fn returns.
+func (d *DivElement) OnVisibilityChange(opts VisibilityOptions, fn func(cx *Cx, info VisibilityInfo)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil {
+		if d.interact == nil || d.interact.observer == nil {
+			return d
+		}
+		d.interact.observer.onVisibility = nil
+		d.interact.observer.visOpts = VisibilityOptions{}
+		d.pruneObserverConfig()
+		return d
+	}
+	oc := d.ensureObserverConfig()
+	oc.onVisibility = fn
+	oc.visOpts = opts
+	return d
+}
+
 // On appends a valid action handler to this container in declaration order.
 // When multiple handlers are attached for the same Action on one container,
 // the later declaration wins (matching OnClick, OnKeyDown, Style, and App.On).

@@ -1601,6 +1601,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
 	t.syncDivScrollConfig(st, node, elem.interact)
+	t.syncDivObserverConfig(node, elem.interact)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}

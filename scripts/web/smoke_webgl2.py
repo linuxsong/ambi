@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import functools
 import hashlib
 import http.server
+import io
 import json
 import math
 import os
-import socketserver
 import statistics
 import struct
 import subprocess
@@ -31,10 +32,15 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXECUTOR_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "gpu_executor.mjs"
@@ -1042,7 +1048,7 @@ def run_bench_mode(args: argparse.Namespace) -> int:
             "engines": {},
         }
 
-        with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+        with http.server.HTTPServer(("127.0.0.1", 0), handler) as httpd:
             port = httpd.server_address[1]
             base_url = f"http://127.0.0.1:{port}/bench"
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -1127,6 +1133,10 @@ def run_bench_mode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_workers(cap: int) -> int:
+    return min(cap, max(1, (os.cpu_count() or 2) // 2))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="WebGL2 fallback executor smoke gate and A/B benchmark")
     parser.add_argument("--bench", action="store_true", help="Run alternating A/B browser benchmark")
@@ -1137,68 +1147,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--draws", type=int, default=300, help="Steady-state draws per frame (default: 300)")
     parser.add_argument("--frames", type=int, default=30, help="Measured frames per round (default: 30)")
     parser.add_argument("--output", default="", help="Optional JSON output path for --bench")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=_default_workers(5),
+        help="Concurrent smoke worker processes (1 for serial; default min(5, max(1, cpu//2)); ignored in --bench)",
+    )
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    if args.bench:
-        return run_bench_mode(args)
-    wasm_exec_path = find_wasm_exec()
-    with tempfile.TemporaryDirectory(prefix="ambi-webgl2-exec-smoke-") as tmp_str:
-        tmp = Path(tmp_str)
-        wasm_path = tmp / "smoke.wasm"
-        print("Building internal/cmd/web-gpu-smoke (js/wasm)...", flush=True)
-        build_smoke_wasm(wasm_path)
-
-        routes = {
-            "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
-            "/worker.mjs": ("text/javascript; charset=utf-8", WORKER_MJS.encode("utf-8")),
-            "/gpu_executor.mjs": ("text/javascript; charset=utf-8", EXECUTOR_JS.read_bytes()),
-            "/webgl2_executor.mjs": ("text/javascript; charset=utf-8", WEBGL2_EXECUTOR_JS.read_bytes()),
-            "/webgl2_shaders_gen.mjs": ("text/javascript; charset=utf-8", WEBGL2_SHADERS_JS.read_bytes()),
-            "/wasm_exec.js": ("text/javascript; charset=utf-8", wasm_exec_path.read_bytes()),
-            "/smoke.wasm": ("application/wasm", wasm_path.read_bytes()),
-        }
-        counts: dict[str, int] = {}
-        counts_lock = threading.Lock()
-        handler = functools.partial(CountingHandler, routes=routes, counts=counts, counts_lock=counts_lock)
-
-        hw_name = "chromium-metal" if sys.platform == "darwin" else "chromium-hw"
-        hw_angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
-        summary: list[dict] = []
-        webgpu_frames: dict[str, tuple[int, int, bytes]] = {}
-        hw_webgl2_frames: dict[str, tuple[int, int, bytes]] = {}
-
-        with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
-            port = httpd.server_address[1]
-            base_url = f"http://127.0.0.1:{port}/"
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-            thread.start()
-            try:
-                with sync_playwright() as p:
-                    # 1. Chromium hardware WebGPU baseline + lazy-zero assertion.
-                    with counts_lock:
-                        counts.clear()
+def _run_webgl2_smoke_worker(task: tuple[str, str, str, str, str, str]) -> dict:
+    name, url, def_url, hw_name, hw_angle, worker_tmp_str = task
+    worker_tmp = Path(worker_tmp_str)
+    worker_tmp.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    err_tb = ""
+    entry = None
+    frames = None
+    try:
+        with contextlib.redirect_stdout(buf):
+            with sync_playwright() as p:
+                if name == "baseline":
                     wg_browser = p.chromium.launch(
                         headless=True,
                         args=["--enable-unsafe-webgpu", f"--use-angle={hw_angle}"],
                     )
                     try:
-                        wg_res = run_page(wg_browser, f"{base_url}?dump=1", capture_canvas=False)
+                        wg_res = run_page(wg_browser, f"{url}?dump=1", capture_canvas=False)
                         check_common_smoke("webgpu-baseline", wg_res)
-                        webgpu_frames = parse_dumps(wg_res["dumps"])
-                        if len(webgpu_frames) != 6:
-                            raise AssertionError(f"[webgpu-baseline] expected 6 frame dumps, got {sorted(webgpu_frames)}")
-                        with counts_lock:
-                            snap = dict(counts)
-                        for neg in ("/webgl2_executor.mjs", "/webgl2_shaders_gen.mjs"):
-                            if snap.get(neg, 0) != 0:
-                                raise AssertionError(f"[webgpu-baseline] unexpected request to {neg}: {snap}")
-                        print(f"[webgpu-baseline] PASS 6 dumps, 0 lazy WebGL2 requests, counts={snap}", flush=True)
+                        frames = parse_dumps(wg_res["dumps"])
+                        if len(frames) != 6:
+                            raise AssertionError(f"[webgpu-baseline] expected 6 frame dumps, got {sorted(frames)}")
 
-                        # Independent default-attrs page (preserveDrawingBuffer omitted => false).
-                        def_res = run_page(wg_browser, f"{base_url}?backend=webgl2&probeAttrs=1", capture_canvas=False)
+                        # Independent default-attrs page (preserveDrawingBuffer omitted => false);
+                        # served from webgl2_httpd so baseline_httpd tracks only the WebGPU run.
+                        def_res = run_page(wg_browser, f"{def_url}?backend=webgl2&probeAttrs=1", capture_canvas=False)
                         check_common_smoke("webgl2-default-attrs", def_res)
                         da = def_res["glAttrs"]
                         if da != {
@@ -1212,92 +1195,185 @@ def main() -> int:
                         print(f"[webgl2-default-attrs] PASS attrs={da}", flush=True)
                     finally:
                         wg_browser.close()
-
-                    # 2. Four WebGL2 engines with preserveDrawingBuffer=true.
-                    engines = [
-                        (hw_name, lambda: p.chromium.launch(
+                else:
+                    t0 = time.monotonic()
+                    if name == hw_name:
+                        browser = p.chromium.launch(
                             headless=True,
                             channel="chromium",
                             args=["--use-gl=angle", f"--use-angle={hw_angle}"],
-                        )),
-                        ("chromium-swiftshader", lambda: p.chromium.launch(
+                        )
+                    elif name == "chromium-swiftshader":
+                        browser = p.chromium.launch(
                             headless=True,
                             channel="chromium",
                             args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-                        )),
-                        ("firefox-nightly", lambda: p.firefox.launch(
+                        )
+                    elif name == "firefox-nightly":
+                        browser = p.firefox.launch(
                             headless=True,
-                            env=_firefox_env(tmp),
-                        )),
-                        ("webkit", lambda: p.webkit.launch(headless=True)),
-                    ]
-                    for name, launcher in engines:
-                        t0 = time.monotonic()
-                        browser = launcher()
-                        try:
-                            res = run_page(
-                                browser,
-                                f"{base_url}?backend=webgl2&preserve=1&dump=1&probeAttrs=1",
-                                capture_canvas=True,
-                            )
-                        finally:
-                            browser.close()
-                        elapsed = time.monotonic() - t0
-                        check_common_smoke(name, res)
-                        attrs = res["glAttrs"]
-                        if attrs != {
-                            "alpha": False,
-                            "antialias": False,
-                            "depth": False,
-                            "stencil": False,
-                            "preserveDrawingBuffer": True,
-                        }:
-                            raise AssertionError(f"[{name}] unexpected context attrs: {attrs}")
+                            env=_firefox_env(worker_tmp),
+                        )
+                    elif name == "webkit":
+                        browser = p.webkit.launch(headless=True)
+                    else:
+                        raise ValueError(f"unknown webgl2 worker: {name}")
+                    try:
+                        res = run_page(
+                            browser,
+                            f"{url}?backend=webgl2&preserve=1&dump=1&probeAttrs=1",
+                            capture_canvas=True,
+                        )
+                    finally:
+                        browser.close()
+                    elapsed = time.monotonic() - t0
+                    check_common_smoke(name, res)
+                    attrs = res["glAttrs"]
+                    if attrs != {
+                        "alpha": False,
+                        "antialias": False,
+                        "depth": False,
+                        "stencil": False,
+                        "preserveDrawingBuffer": True,
+                    }:
+                        raise AssertionError(f"[{name}] unexpected context attrs: {attrs}")
 
-                        frames = parse_dumps(res["dumps"])
-                        if len(frames) != 6:
-                            raise AssertionError(f"[{name}] expected 6 frame dumps, got {sorted(frames)}")
+                    parsed = parse_dumps(res["dumps"])
+                    if len(parsed) != 6:
+                        raise AssertionError(f"[{name}] expected 6 frame dumps, got {sorted(parsed)}")
 
-                        six_rmse, six_max = diff_stats(frames["six_gpu"][2], frames["six_sw"][2])
-                        clip_rmse, clip_max = diff_stats(frames["quad_clip_gpu"][2], frames["quad_clip_sw"][2])
-                        atlas_rmse, atlas_max = diff_stats(frames["atlas_gpu"][2], frames["atlas_sw"][2])
-                        if six_rmse >= 8.0 or six_max > 7:
-                            raise AssertionError(f"[{name}] six vs swrender exceeded threshold: RMSE={six_rmse:.3f} maxDiff={six_max}")
-                        if clip_rmse >= 2.0 or clip_max > 2:
-                            raise AssertionError(f"[{name}] quad_clip vs swrender exceeded threshold: RMSE={clip_rmse:.3f} maxDiff={clip_max}")
-                        if atlas_rmse >= 2.0 or atlas_max > 2:
-                            raise AssertionError(f"[{name}] atlas vs swrender exceeded threshold: RMSE={atlas_rmse:.3f} maxDiff={atlas_max}")
+                    six_rmse, six_max = diff_stats(parsed["six_gpu"][2], parsed["six_sw"][2])
+                    clip_rmse, clip_max = diff_stats(parsed["quad_clip_gpu"][2], parsed["quad_clip_sw"][2])
+                    atlas_rmse, atlas_max = diff_stats(parsed["atlas_gpu"][2], parsed["atlas_sw"][2])
+                    if six_rmse >= 8.0 or six_max > 7:
+                        raise AssertionError(f"[{name}] six vs swrender exceeded threshold: RMSE={six_rmse:.3f} maxDiff={six_max}")
+                    if clip_rmse >= 2.0 or clip_max > 2:
+                        raise AssertionError(f"[{name}] quad_clip vs swrender exceeded threshold: RMSE={clip_rmse:.3f} maxDiff={clip_max}")
+                    if atlas_rmse >= 2.0 or atlas_max > 2:
+                        raise AssertionError(f"[{name}] atlas vs swrender exceeded threshold: RMSE={atlas_rmse:.3f} maxDiff={atlas_max}")
 
-                        pw, ph, p_rgba = decode_png_rgba(res["canvasPng"])
-                        verify_quad_clip_rgba(name, pw, ph, p_rgba)
+                    pw, ph, p_rgba = decode_png_rgba(res["canvasPng"])
+                    verify_quad_clip_rgba(name, pw, ph, p_rgba)
 
-                        entry = {
-                            "engine": name,
-                            "elapsed_s": round(elapsed, 2),
-                            "six_vs_sw_rmse": round(six_rmse, 4),
-                            "six_vs_sw_max": six_max,
-                            "clip_vs_sw_rmse": round(clip_rmse, 4),
-                            "clip_vs_sw_max": clip_max,
-                            "atlas_vs_sw_rmse": round(atlas_rmse, 4),
-                            "atlas_vs_sw_max": atlas_max,
-                            "canvas_screenshot": "PASS",
-                        }
-                        summary.append(entry)
-                        print(f"[{name}] PASS {json.dumps(entry)}", flush=True)
-                        if name == hw_name:
-                            hw_webgl2_frames = frames
+                    entry = {
+                        "engine": name,
+                        "elapsed_s": round(elapsed, 2),
+                        "six_vs_sw_rmse": round(six_rmse, 4),
+                        "six_vs_sw_max": six_max,
+                        "clip_vs_sw_rmse": round(clip_rmse, 4),
+                        "clip_vs_sw_max": clip_max,
+                        "atlas_vs_sw_rmse": round(atlas_rmse, 4),
+                        "atlas_vs_sw_max": atlas_max,
+                        "canvas_screenshot": "PASS",
+                    }
+                    print(f"[{name}] PASS {json.dumps(entry)}", flush=True)
+                    if name == hw_name:
+                        frames = parsed
+    except BaseException:
+        err_tb = traceback.format_exc()
+    return {"name": name, "stdout": buf.getvalue(), "entry": entry, "frames": frames, "error": err_tb}
 
-                    # 3. Chromium Metal WebGPU <-> WebGL2 pixel equivalence.
-                    for key in ("six_gpu", "quad_clip_gpu", "atlas_gpu"):
-                        rmse, max_d = diff_stats(webgpu_frames[key][2], hw_webgl2_frames[key][2])
-                        print(f"[metal-webgpu-vs-webgl2:{key}] RMSE={rmse:.4f} maxDiff={max_d}", flush=True)
-                        if rmse >= 1.0 or max_d > 2:
-                            raise AssertionError(
-                                f"[metal-webgpu-vs-webgl2:{key}] exceeded threshold: RMSE={rmse:.4f} maxDiff={max_d}"
-                            )
+
+def main() -> int:
+    args = parse_args()
+    if args.bench:
+        return run_bench_mode(args)
+    if args.workers < 1:
+        raise SystemExit(f"invalid --workers={args.workers}; must be >= 1")
+    wasm_exec_path = find_wasm_exec()
+    with tempfile.TemporaryDirectory(prefix="ambi-webgl2-exec-smoke-") as tmp_str:
+        tmp = Path(tmp_str)
+        wasm_path = tmp / "smoke.wasm"
+        print(f"Building internal/cmd/web-gpu-smoke (js/wasm)... (workers={args.workers})", flush=True)
+        build_smoke_wasm(wasm_path)
+
+        routes = {
+            "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
+            "/worker.mjs": ("text/javascript; charset=utf-8", WORKER_MJS.encode("utf-8")),
+            "/gpu_executor.mjs": ("text/javascript; charset=utf-8", EXECUTOR_JS.read_bytes()),
+            "/webgl2_executor.mjs": ("text/javascript; charset=utf-8", WEBGL2_EXECUTOR_JS.read_bytes()),
+            "/webgl2_shaders_gen.mjs": ("text/javascript; charset=utf-8", WEBGL2_SHADERS_JS.read_bytes()),
+            "/wasm_exec.js": ("text/javascript; charset=utf-8", wasm_exec_path.read_bytes()),
+            "/smoke.wasm": ("application/wasm", wasm_path.read_bytes()),
+        }
+        # Physically isolate the WebGPU baseline port so concurrent WebGL2 workers
+        # can never contaminate the 0 lazy /webgl2_* request count assertion.
+        baseline_counts: dict[str, int] = {}
+        baseline_counts_lock = threading.Lock()
+        baseline_handler = functools.partial(
+            CountingHandler, routes=routes, counts=baseline_counts, counts_lock=baseline_counts_lock
+        )
+        webgl2_handler = functools.partial(CountingHandler, routes=routes, counts=None, counts_lock=None)
+
+        hw_name = "chromium-metal" if sys.platform == "darwin" else "chromium-hw"
+        hw_angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
+        summary: list[dict] = []
+        webgpu_frames: dict[str, tuple[int, int, bytes]] = {}
+        hw_webgl2_frames: dict[str, tuple[int, int, bytes]] = {}
+
+        with (
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), baseline_handler) as baseline_httpd,
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), webgl2_handler) as webgl2_httpd,
+        ):
+            baseline_url = f"http://127.0.0.1:{baseline_httpd.server_address[1]}/"
+            webgl2_url = f"http://127.0.0.1:{webgl2_httpd.server_address[1]}/"
+            baseline_thread = threading.Thread(target=baseline_httpd.serve_forever, daemon=True)
+            webgl2_thread = threading.Thread(target=webgl2_httpd.serve_forever, daemon=True)
+            baseline_thread.start()
+            webgl2_thread.start()
+            try:
+                tasks = [
+                    ("baseline", baseline_url, webgl2_url, hw_name, hw_angle, str(tmp / "worker-baseline")),
+                    (hw_name, webgl2_url, webgl2_url, hw_name, hw_angle, str(tmp / f"worker-{hw_name}")),
+                    ("chromium-swiftshader", webgl2_url, webgl2_url, hw_name, hw_angle, str(tmp / "worker-chromium-swiftshader")),
+                    ("firefox-nightly", webgl2_url, webgl2_url, hw_name, hw_angle, str(tmp / "worker-firefox-nightly")),
+                    ("webkit", webgl2_url, webgl2_url, hw_name, hw_angle, str(tmp / "worker-webkit")),
+                ]
+                if args.workers == 1:
+                    results = [_run_webgl2_smoke_worker(t) for t in tasks]
+                else:
+                    with ProcessPoolExecutor(max_workers=min(args.workers, len(tasks))) as pool:
+                        results = list(pool.map(_run_webgl2_smoke_worker, tasks))
+
+                with baseline_counts_lock:
+                    snap = dict(baseline_counts)
+
+                failed = False
+                for res in results:
+                    if res["name"] == "baseline" and not res["error"]:
+                        for neg in ("/webgl2_executor.mjs", "/webgl2_shaders_gen.mjs"):
+                            if snap.get(neg, 0) != 0:
+                                raise AssertionError(f"[webgpu-baseline] unexpected request to {neg}: {snap}")
+                        print(f"[webgpu-baseline] PASS 6 dumps, 0 lazy WebGL2 requests, counts={snap}", flush=True)
+                    if res["stdout"]:
+                        sys.stdout.write(res["stdout"])
+                        sys.stdout.flush()
+                    if res["error"]:
+                        sys.stderr.write(f"[worker:{res['name']}] FAILED:\n{res['error']}\n")
+                        sys.stderr.flush()
+                        failed = True
+                    elif res["name"] == "baseline":
+                        webgpu_frames = res["frames"]
+                    else:
+                        summary.append(res["entry"])
+                        if res["name"] == hw_name:
+                            hw_webgl2_frames = res["frames"]
+                if failed:
+                    raise SystemExit(1)
+
+                # 3. Chromium Metal WebGPU <-> WebGL2 pixel equivalence.
+                for key in ("six_gpu", "quad_clip_gpu", "atlas_gpu"):
+                    rmse, max_d = diff_stats(webgpu_frames[key][2], hw_webgl2_frames[key][2])
+                    print(f"[metal-webgpu-vs-webgl2:{key}] RMSE={rmse:.4f} maxDiff={max_d}", flush=True)
+                    if rmse >= 1.0 or max_d > 2:
+                        raise AssertionError(
+                            f"[metal-webgpu-vs-webgl2:{key}] exceeded threshold: RMSE={rmse:.4f} maxDiff={max_d}"
+                        )
             finally:
-                httpd.shutdown()
-                thread.join(timeout=5)
+                baseline_httpd.shutdown()
+                webgl2_httpd.shutdown()
+                baseline_thread.join(timeout=5)
+                webgl2_thread.join(timeout=5)
 
     print(json.dumps({"status": "PASS", "engines": len(summary), "skipped": 0, "summary": summary}))
     return 0

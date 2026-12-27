@@ -24,6 +24,13 @@ type HeadlessConfig struct {
 	VerifyIncremental    bool
 	VerifyIncrementalSet bool
 	AllowDuplicateIDs    bool
+	Title                string
+	MinWidth             float32
+	MinHeight            float32
+	MaxWidth             float32
+	MaxHeight            float32
+	Insets               WindowInsets
+	State                uint8
 }
 
 // HeadlessHandle is the core M1.2 headless window bridge contract backed by
@@ -64,6 +71,16 @@ type HeadlessHandle interface {
 	AccessibilityTree() *AccessibilityNode
 	Announcements() []Announcement
 	ClearAnnouncements()
+	Cursor() uint8
+	Title() string
+	SetTitle(title string)
+	Size() (width, height float32)
+	MinSize() (width, height float32)
+	MaxSize() (width, height float32)
+	SetSizeLimits(minW, minH, maxW, maxH float32)
+	WindowInsets() WindowInsets
+	SetWindowInsets(in WindowInsets)
+	SetWindowState(state uint8)
 	SetClipboardData(data ClipboardDataDTO) error
 	ClipboardData() ClipboardDataDTO
 	ClearClipboardExternal()

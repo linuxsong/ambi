@@ -29,15 +29,16 @@ echo "=== 1. Tool discovery (GOBIN, multi-entry GOPATH) and version parsing ==="
 bin_empty="$work/bin_empty"
 mkdir -p "$bin_empty"
 # Link essential system utilities without exposing any system golangci-lint.
-for tool in bash git go grep cat sed awk sort comm printf dirname basename mkdir rm mktemp cp tr find xargs; do
+for tool in bash git go grep cat sed awk sort comm printf dirname basename mkdir rm mktemp cp mv chmod tr find xargs shasum sha256sum; do
 	if found=$(command -v "$tool" 2>/dev/null); then
 		ln -sf "$found" "$bin_empty/$tool"
 	fi
 done
 
 t1_repo="$work/t1_repo"
-mkdir -p "$t1_repo/scripts"
+mkdir -p "$t1_repo/scripts/lib"
 cp "$repo_root/scripts/lint-diff.sh" "$t1_repo/scripts/"
+cp "$repo_root/scripts/lib/cached-go-tool.sh" "$t1_repo/scripts/lib/"
 
 # GOBIN lookup when not on PATH.
 gobin_dir="$work/gobin"
@@ -122,9 +123,19 @@ fi
 
 echo "=== 2. Filter non-host-buildable / nested go.mod packages while still running structcheck ==="
 t2_repo="$work/t2_repo"
-mkdir -p "$t2_repo/scripts" "$t2_repo/internal/cmd/structcheck" "$t2_repo/okpkg" "$t2_repo/winonly" "$t2_repo/nestedmod"
+mkdir -p "$t2_repo/scripts/lib" "$t2_repo/internal/cmd/structcheck" "$t2_repo/internal/cmd/ambi-test" "$t2_repo/internal/nativedeps" "$t2_repo/okpkg" "$t2_repo/winonly" "$t2_repo/nestedmod"
 cp "$repo_root/scripts/lint-diff.sh" "$t2_repo/scripts/"
+cp "$repo_root/scripts/lib/cached-go-tool.sh" "$t2_repo/scripts/lib/"
 cp "$repo_root"/internal/cmd/structcheck/*.go "$t2_repo/internal/cmd/structcheck/"
+for f in "$repo_root"/internal/cmd/ambi-test/*.go; do
+	[[ $f == *_test.go ]] && continue
+	sed 's|github.com/linuxsong/ambi/internal/nativedeps|example.com/lintdifftest/internal/nativedeps|g' "$f" >"$t2_repo/internal/cmd/ambi-test/$(basename "$f")"
+done
+for f in "$repo_root"/internal/nativedeps/*.go; do
+	[[ $f == *_test.go ]] && continue
+	cp "$f" "$t2_repo/internal/nativedeps/"
+done
+export AMBI_TEST_STATE_DIR="$work/t2_state"
 cat >"$t2_repo/go.mod" <<'EOF'
 module example.com/lintdifftest
 
@@ -239,7 +250,7 @@ EOF
 : >"$lint_log"
 PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2b.out"
 got_args=$(cat "$lint_log")
-want_args=$(printf 'run --new-from-merge-base=origin/main ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./okpkg')
+want_args="run --new-from-merge-base=origin/main ./okpkg"
 if [[ $got_args != "$want_args" ]]; then
 	echo "expected golangci-lint args:" >&2
 	printf '%s\n' "$want_args" >&2
@@ -303,13 +314,102 @@ if [[ $got_args != "$want_args" ]]; then
 	exit 1
 fi
 
+# Case 2e: Mixed diff (okpkg without ambi_metrics constraint + mixedpkg with one)
+# runs the default pass on both, runs --build-tags=ambi_metrics ONLY on ./mixedpkg,
+# and reuses the cached structcheck binary on repeat invocations without rebuilding.
+mkdir -p "$t2_repo/mixedpkg"
+cat >"$t2_repo/mixedpkg/base.go" <<'EOF'
+package mixedpkg
+
+func baseFn() {}
+EOF
+cat >"$t2_repo/mixedpkg/m.go" <<'EOF'
+//go:build ambi_metrics
+
+package mixedpkg
+
+func metricsFn() {}
+EOF
+t2e_state="$work/t2e_state"
+t2e_build_log="$work/t2e_build.log"
+t2e_go_bin="$work/t2e_go_bin"
+mkdir -p "$t2e_go_bin"
+real_go=$(command -v go)
+cat >"$t2e_go_bin/go" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == "build" ]]; then
+	printf '%s\n' "\$*" >>"$t2e_build_log"
+fi
+exec "$real_go" "\$@"
+EOF
+chmod +x "$t2e_go_bin/go"
+: >"$lint_log"
+: >"$t2e_build_log"
+AMBI_TEST_STATE_DIR="$t2e_state" PATH="$t2e_go_bin:$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2e_1.out"
+got_args=$(cat "$lint_log")
+want_args=$(printf 'run --new-from-merge-base=origin/main ./mixedpkg ./nometrics ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./metricsonly ./mixedpkg')
+if [[ $got_args != "$want_args" ]]; then
+	echo "case 2e mixed args mismatch: got=$got_args want=$want_args" >&2
+	exit 1
+fi
+first_builds=$(wc -l <"$t2e_build_log" | tr -d ' ')
+if [[ $first_builds -ne 2 ]]; then
+	echo "case 2e expected 2 initial tool builds (ambi-test + structcheck), got $first_builds" >&2
+	exit 1
+fi
+: >"$lint_log"
+AMBI_TEST_STATE_DIR="$t2e_state" PATH="$t2e_go_bin:$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2e_2.out"
+second_builds=$(wc -l <"$t2e_build_log" | tr -d ' ')
+if [[ $second_builds -ne 2 ]]; then
+	echo "case 2e expected cached tool hits (2 total builds), got $second_builds" >&2
+	exit 1
+fi
+# Case 2f: BOM, block comment before package, transitive dependency (wayland/input_time
+# pattern), and explicit full import path.
+mkdir -p "$t2_repo/bompkg" "$t2_repo/blkpkg" "$t2_repo/mbase" "$t2_repo/mconsumer"
+printf '\357\273\277//go:build ambi_metrics\n\npackage bompkg\nfunc B() {}\n' >"$t2_repo/bompkg/b.go"
+printf '/*\npackage fake\n*/\n//go:build ambi_metrics\n\npackage blkpkg\nfunc K() {}\n' >"$t2_repo/blkpkg/k.go"
+printf '//go:build !ambi_metrics\n\npackage mbase\nconst Flag = false\n' >"$t2_repo/mbase/off.go"
+printf '//go:build ambi_metrics\n\npackage mbase\nconst Flag = true\n' >"$t2_repo/mbase/on.go"
+printf 'package mconsumer\nimport "example.com/lintdifftest/mbase"\nfunc Use() bool { return mbase.Flag }\n' >"$t2_repo/mconsumer/c.go"
+: >"$lint_log"
+AMBI_TEST_STATE_DIR="$t2e_state" PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./okpkg example.com/lintdifftest/mconsumer ./bompkg ./blkpkg >"$work/t2f.out"
+got_args=$(cat "$lint_log")
+# Note: blkpkg and bompkg have only ambi_metrics files, so default pass excludes them.
+want_args=$(printf 'run --new-from-merge-base=origin/main ./mconsumer ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer')
+if [[ $got_args != "$want_args" ]]; then
+	echo "case 2f args mismatch: got=$got_args want=$want_args" >&2
+	exit 1
+fi
+rm -rf "$t2_repo/bompkg" "$t2_repo/blkpkg" "$t2_repo/mbase" "$t2_repo/mconsumer"
+# Clean up Case 2e files and confirm zero metrics-constrained packages skip the second go list.
+rm -rf "$t2_repo/mixedpkg" "$t2_repo/metricsonly" "$t2_repo/nometrics"
+t2e_list_log="$work/t2e_list.log"
+cat >"$t2e_go_bin/go" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == "list" && \${2:-} != "-m" ]]; then
+	printf '%s\n' "\$*" >>"$t2e_list_log"
+fi
+exec "$real_go" "\$@"
+EOF
+chmod +x "$t2e_go_bin/go"
+: >"$lint_log"
+: >"$t2e_list_log"
+AMBI_TEST_STATE_DIR="$t2e_state" PATH="$t2e_go_bin:$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2e_skip.out"
+list_calls=$(wc -l <"$t2e_list_log" | tr -d ' ')
+if [[ $list_calls -ne 1 ]]; then
+	echo "case 2e expected 1 go list call when zero metrics-constrained packages changed, got $list_calls: $(cat "$t2e_list_log")" >&2
+	exit 1
+fi
+
 echo "=== 3. CI base resolution 5 scenarios ==="
 ci_remote="$work/ci_remote.git"
 ci_local="$work/ci_local"
 git init --bare -q -b main "$ci_remote"
 LC_ALL=C git clone -q "$ci_remote" "$ci_local"
-mkdir -p "$ci_local/scripts" "$ci_local/internal/cmd/structcheck" "$ci_local/p"
+mkdir -p "$ci_local/scripts/lib" "$ci_local/internal/cmd/structcheck" "$ci_local/p"
 cp "$repo_root/scripts/lint-diff.sh" "$ci_local/scripts/"
+cp "$repo_root/scripts/lib/cached-go-tool.sh" "$ci_local/scripts/lib/"
 cp "$repo_root"/internal/cmd/structcheck/*.go "$ci_local/internal/cmd/structcheck/"
 cat >"$ci_local/go.mod" <<'EOF'
 module example.com/citest
@@ -461,8 +561,10 @@ EOF
 
 echo "=== 4. check.sh AMBI_CHECK_REQUIRE_LINT=1 without git baseline ==="
 t4_repo="$work/t4_repo"
-mkdir -p "$t4_repo/scripts" "$t4_repo/ui"
+mkdir -p "$t4_repo/scripts/lib" "$t4_repo/ui" "$t4_repo/internal/cmd/structcheck"
 cp "$repo_root/scripts/check.sh" "$repo_root/scripts/lint-diff.sh" "$t4_repo/scripts/"
+cp "$repo_root/scripts/lib/cached-go-tool.sh" "$t4_repo/scripts/lib/"
+printf 'package main\nfunc main() {}\n' >"$t4_repo/internal/cmd/structcheck/main.go"
 for s in check-docs.sh test.sh check-imports.sh profile-selfcheck.sh; do
 	printf '#!/bin/sh\nexit 0\n' >"$t4_repo/scripts/$s"
 	chmod +x "$t4_repo/scripts/$s"
@@ -497,14 +599,27 @@ fi
 
 # Git repo with AMBI_TEST_BASE fallback when AMBI_LINT_BASE is unset.
 t4_go_log="$work/t4_go.log"
-cat >"$t4_bin/go" <<EOF
+export MOCK_T4_GO_LOG="$t4_go_log"
+cat >"$t4_bin/go" <<'EOF'
 #!/bin/sh
-if [ "\$1" = "run" ] && [ "\$2" = "./internal/cmd/structcheck" ]; then
-	printf '%s\n' "\$*" >>"$t4_go_log"
+if [ "$1" = "version" ]; then
+	echo "go version go1.27.0"
+	exit 0
+fi
+if [ "$1" = "build" ] && [ "$2" = "-o" ]; then
+	out=$3
+	cat >"$out" <<'STUB'
+#!/bin/sh
+printf 'run ./internal/cmd/structcheck %s\n' "$*" >>"$MOCK_T4_GO_LOG"
+exit 0
+STUB
+	chmod +x "$out"
+	exit 0
 fi
 exit 0
 EOF
 chmod +x "$t4_bin/go"
+export AMBI_TEST_STATE_DIR="$work/t4_state"
 (
 	cd "$t4_repo"
 	git init -q -b dev

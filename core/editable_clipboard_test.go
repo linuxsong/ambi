@@ -405,7 +405,7 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	if st.PeekText() != "dom" || !hc.win.input.hasPendingInputs() {
 		t.Fatalf("busy deliverPaste did not queue: text=%q pending=%t", st.PeekText(), hc.win.input.hasPendingInputs())
 	}
-	hc.win.finishPasteInputDispatch(true)
+	hc.win.finishInputDispatch(true)
 	hc.win.drainPendingInputsAtSafeExit()
 	if st.PeekText() != "dom!" {
 		t.Fatalf("queued deliverPaste did not replay: text=%q, want dom!", st.PeekText())
@@ -438,7 +438,7 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	hc.Blur()
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	hc.win.dispatchPasteEvent(textPasteData("blur"))
-	hc.win.finishPasteInputDispatch(true)
+	hc.win.finishInputDispatch(true)
 	if st.PeekText() != "dom!?" {
 		t.Fatalf("paste during pending blur mutated text: %q", st.PeekText())
 	}
@@ -505,11 +505,11 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	if deferred := hc.win.dispatchAsyncPasteSync(staleAP); deferred || st.PeekText() != "dom!?+" {
 		t.Fatalf("stale dispatchAsyncPasteSync mutated text: deferred=%t text=%q", deferred, st.PeekText())
 	}
-	// Nested dispatchDepth > 0 and !completed branches of finishPasteInputDispatch.
+	// Nested dispatchDepth > 0 and !completed branches of finishInputDispatch.
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
-	hc.win.finishPasteInputDispatch(true)  // dispatchDepth == 1 -> early return
-	hc.win.finishPasteInputDispatch(false) // dispatchDepth == 0, !completed -> wakeIfPendingDeferredWork
+	hc.win.finishInputDispatch(true)  // dispatchDepth == 1 -> early return
+	hc.win.finishInputDispatch(false) // dispatchDepth == 0, !completed -> wakeIfPendingDeferredWork
 	hc.Settle()
 	if err := hc.win.pipeline.lastVerifyErr; err != nil {
 		t.Fatalf("deliverPaste incremental verify error: %v", err)
@@ -622,7 +622,7 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 		focusSeq: hc.win.focus.pendingSeq,
 	}, "x")
 	hc.win.applyEditablePasteInsert(hc.win.pipeline.tree, NodeID(999999), "x")
-	hc.win.finishPasteInputDispatch(true)
+	hc.win.finishInputDispatch(true)
 	if st.PeekText() != textBefore || len(hc.Errors()) != errsBefore {
 		t.Fatalf("missing/mismatched guard checks had side effects: text=%q->%q errs=%d->%d", textBefore, st.PeekText(), errsBefore, len(hc.Errors()))
 	}
@@ -643,7 +643,7 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 		t.Fatal("isCutCommitStillValid must reject focused missing node")
 	}
 	hc.win.focus.nodeID = savedFocus
-	hc.win.finishPasteInputDispatch(true)
+	hc.win.finishInputDispatch(true)
 	if st.PeekText() != textBefore || len(hc.Errors()) != errsBefore {
 		t.Fatalf("non-editable/missing node guard check had side effects: text=%q errs=%d", st.PeekText(), len(hc.Errors()))
 	}

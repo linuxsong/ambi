@@ -157,6 +157,7 @@ type inputRouter struct {
 	hoverType    PointerType
 	hoverChain   []NodeID
 	hoverScratch []NodeID
+	cursorVisual cursorVisualState
 	lastClick    clickRecord
 
 	// nil means not captured yet; emptyPreFrameSnapshots means captured with zero live targets.
@@ -190,6 +191,9 @@ func (r *inputRouter) wakeIfNeeded(needWake bool) {
 
 func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) {
 	r.dispatchDepth++
+	if r.win != nil && r.win.app != nil {
+		r.win.app.inputDispatchDepth++
+	}
 	r.activePointerID = id
 	r.activePointerType = typ
 	r.activePhase = phase
@@ -206,6 +210,9 @@ func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase Po
 func (r *inputRouter) leaveInputDispatch() {
 	if r.dispatchDepth > 0 {
 		r.dispatchDepth--
+		if r.win != nil && r.win.app != nil && r.win.app.inputDispatchDepth > 0 {
+			r.win.app.inputDispatchDepth--
+		}
 	}
 	if r.dispatchDepth == 0 {
 		r.activePointerID = 0
@@ -337,7 +344,17 @@ func (r *inputRouter) isActiveFlagTarget(id NodeID) bool {
 	return false
 }
 
-func (r *inputRouter) syncActiveFlag(id NodeID) bool {
+func (r *inputRouter) isDraggingFlagTarget(id NodeID) bool {
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		if s.drag.state == dragActive && s.drag.targetID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) syncInteractionFlags(id NodeID) bool {
 	t := r.tree()
 	if t == nil || !id.Valid() {
 		return false
@@ -346,20 +363,37 @@ func (r *inputRouter) syncActiveFlag(id NodeID) bool {
 	if n == nil || n.flags&flagDead != 0 {
 		return false
 	}
-	want := r.isActiveFlagTarget(id)
-	had := n.flags&flagHasActive != 0
-	if want == had {
+	wantActive := r.isActiveFlagTarget(id)
+	hadActive := n.flags&flagHasActive != 0
+	wantDrag := r.isDraggingFlagTarget(id)
+	hadDrag := n.flags&flagHasDragging != 0
+	if wantActive == hadActive && wantDrag == hadDrag {
 		return false
 	}
-	if want {
-		n.flags |= flagHasActive
-		if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
-			t.markDirty(n, dirtyStyle)
+	updateFlag(&n.flags, flagHasActive, wantActive)
+	updateFlag(&n.flags, flagHasDragging, wantDrag)
+	r.win.markCursorDirty()
+
+	if n.kind == kindTextLink {
+		if wantActive != hadActive && (!wantActive || nodeEligibleForPointer(t, n)) {
+			markTextLinkVisualDirty(t, n, false)
+			return true
 		}
 		return false
 	}
-	n.flags &^= flagHasActive
-	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasActive != 0 {
+
+	var clearedMask nodeFlags
+	if hadActive && !wantActive {
+		clearedMask |= flagHasActive
+	}
+	if hadDrag && !wantDrag {
+		clearedMask |= flagHasDragging
+	}
+	added := (wantActive && !hadActive) || (wantDrag && !hadDrag)
+	if added && nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
+		t.markDirty(n, dirtyStyle)
+	}
+	if clearedMask != 0 && n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&clearedMask != 0 {
 		t.markDirty(n, dirtyStyle)
 		return true
 	}
@@ -376,6 +410,11 @@ func (r *inputRouter) clearHoverFlag(id NodeID) bool {
 		return false
 	}
 	n.flags &^= flagHasHover
+	r.win.markCursorDirty()
+	if n.kind == kindTextLink {
+		markTextLinkVisualDirty(t, n, false)
+		return true
+	}
 	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasHover != 0 {
 		t.markDirty(n, dirtyStyle)
 		return true
@@ -393,8 +432,15 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 		return
 	}
 	n.flags |= flagHasHover
-	if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
-		t.markDirty(n, dirtyStyle)
+	r.win.markCursorDirty()
+	if nodeEligibleForPointer(t, n) {
+		if n.kind == kindTextLink {
+			markTextLinkVisualDirty(t, n, false)
+			return
+		}
+		if !n.hasStaticStyleOnly() {
+			t.markDirty(n, dirtyStyle)
+		}
 	}
 }
 
@@ -674,6 +720,9 @@ func nodeEligibleForPointer(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
 		return false
 	}
+	if n.kind == kindTextLink && (n.cold == nil || n.cold.textLink == nil || len(n.cold.textLink.hits) == 0) {
+		return false
+	}
 	geom := eventGeometryNode(n)
 	return geom != nil && geom.flags&(flagDead|flagHidden|flagDisabled) == 0
 }
@@ -883,15 +932,7 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
 	completed := false
 	defer func() {
-		r.leaveInputDispatch()
-		if r.dispatchDepth != 0 {
-			return
-		}
-		if completed {
-			w.flushPostEventsIfSafe()
-			return
-		}
-		w.wakeIfPendingDeferredWork()
+		w.finishInputDispatch(completed)
 	}()
 	switch norm.Phase {
 	case PointerMove:
@@ -972,6 +1013,7 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		gen:       gen,
 		onLost:    onLost,
 	}
+	w.markCursorDirty()
 	var oldTarget NodeID
 	if btnIdx, valid := buttonIndex(owningBtn); valid {
 		press := &sess.presses[btnIdx]
@@ -984,9 +1026,9 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		// Preserve press.downNotified so subsequent Cancel still notifies Down listeners.
 	}
 	if oldTarget.Valid() {
-		r.syncActiveFlag(oldTarget)
+		r.syncInteractionFlags(oldTarget)
 	}
-	r.syncActiveFlag(target)
+	r.syncInteractionFlags(target)
 	return CaptureHandle{winID: w.id, pointerID: sess.id, target: target, gen: gen}
 }
 
@@ -1010,7 +1052,8 @@ func (w *Window) releasePointer(h CaptureHandle) {
 		}
 		capInfo := s.capture
 		s.capture = pointerCapture{}
-		r.syncActiveFlag(capInfo.targetID)
+		w.markCursorDirty()
+		r.syncInteractionFlags(capInfo.targetID)
 		if capInfo.onLost != nil {
 			r.enqueueLostObligation(lostObligation{
 				targetID: capInfo.targetID,
@@ -1108,6 +1151,7 @@ func (r *inputRouter) handleMove(ev PointerEvent) {
 }
 
 func (r *inputRouter) handleMoveBody(ev PointerEvent) {
+	r.updateCursorVisualMoveOrDown(ev)
 	sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
 	sess := &r.pointers[sessIdx]
 	sess.lastPos = ev.Position
@@ -1164,6 +1208,7 @@ func (r *inputRouter) recordConsumedOutsideDown(sess *pointerSession, btnIdx int
 }
 
 func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
+	r.updateCursorVisualMoveOrDown(ev)
 	mask, _ := ev.Button.Mask()
 	btnIdx, _ := buttonIndex(ev.Button)
 
@@ -1275,7 +1320,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 		sess.presses[btnIdx].startPos = ev.Position
 		sess.presses[btnIdx].clicks = ev.Clicks
 		sess.presses[btnIdx].clickEligible = ev.Button == PointerButtonPrimary && !suppressTriggerClick
-		r.syncActiveFlag(clickTarget)
+		r.syncInteractionFlags(clickTarget)
 	}
 	if ev.Button == PointerButtonPrimary && !suppressTriggerClick {
 		r.initPendingDrag(sess, chain, ev.Position)
@@ -1459,7 +1504,8 @@ func (r *inputRouter) handleConsumedOutsideUp(sessIdx, btnIdx int, mask PointerB
 	if sess.capture.targetID.Valid() && (ev.Button == sess.capture.owningBtn || sess.downButtons == 0) {
 		capInfo := sess.capture
 		sess.capture = pointerCapture{}
-		r.syncActiveFlag(capInfo.targetID)
+		r.win.markCursorDirty()
+		r.syncInteractionFlags(capInfo.targetID)
 		if capInfo.onLost != nil {
 			r.enqueueLostObligation(lostObligation{
 				targetID: capInfo.targetID,
@@ -1482,6 +1528,7 @@ func (r *inputRouter) handleConsumedOutsideUp(sessIdx, btnIdx int, mask PointerB
 }
 
 func (r *inputRouter) handleUp(ev PointerEvent) {
+	r.updateCursorVisualUp(ev)
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	if sessIdx < 0 {
 		return
@@ -1533,7 +1580,7 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 		ev.Pressure = 0.5
 	}
 	if press.active && press.targetID.Valid() {
-		r.syncActiveFlag(press.targetID)
+		r.syncInteractionFlags(press.targetID)
 	}
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
@@ -1599,7 +1646,8 @@ func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons,
 		return
 	}
 	sess.capture = pointerCapture{}
-	r.syncActiveFlag(capInfo.targetID)
+	r.win.markCursorDirty()
+	r.syncInteractionFlags(capInfo.targetID)
 	var lostOb *lostObligation
 	if capInfo.onLost != nil {
 		ob := lostObligation{
@@ -1689,6 +1737,7 @@ func (r *inputRouter) handleCancel(ev PointerEvent) {
 }
 
 func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
+	r.updateCursorVisualFullCancel(ev)
 	var cancels []cancelObligation
 	var dragCancels []dragCancelObligation
 	var losts []lostObligation
@@ -1697,15 +1746,18 @@ func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
 	var seenLeave map[retireKey]struct{}
 	var flagTargets [nodeChainStackCap]NodeID
 	flags := flagTargets[:0]
+	hadCursorOwner := false
 
 	if sessIdx >= 0 {
 		s := r.pointers[sessIdx]
 		cancels, _ = r.collectSessionCancels(cancels, seenCancel, &s, PointerButtonNone, 0, ev.Position, true)
 		if s.drag.state == dragActive {
+			hadCursorOwner = true
 			flags = appendUniqueID(flags, s.drag.targetID)
 			dragCancels = append(dragCancels, r.makeDragCancelObligation(s.id, s.typ, s.drag, ev.Modifiers))
 		}
 		if s.capture.targetID.Valid() {
+			hadCursorOwner = true
 			flags = appendUniqueID(flags, s.capture.targetID)
 			if s.capture.onLost != nil {
 				losts = append(losts, lostObligation{
@@ -1735,6 +1787,9 @@ func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
 		default:
 		}
 	}
+	if hadCursorOwner {
+		r.win.markCursorDirty()
+	}
 	r.lastClick = clickRecord{}
 	if ev.Type != PointerTouch && r.isHoverOwner(ev.PointerID, ev.Type) {
 		var hBuf [nodeChainStackCap]NodeID
@@ -1747,7 +1802,7 @@ func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
 		leaves, _ = r.collectLeaves(leaves, seenLeave, ev.PointerID, ev.Type, ev.Primary, 0, ev.Position, oldHover)
 	}
 	for _, id := range flags {
-		r.syncActiveFlag(id)
+		r.syncInteractionFlags(id)
 	}
 	r.enqueueRetireObligations(cancels, dragCancels, losts, leaves)
 }
@@ -1788,6 +1843,7 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 		d := sess.drag
 		sess.drag = pointerDrag{}
 		if d.state == dragActive {
+			r.win.markCursorDirty()
 			flags = appendUniqueID(flags, d.targetID)
 			dragCancels = append(dragCancels, r.makeDragCancelObligation(sess.id, sess.typ, d, ev.Modifiers))
 		}
@@ -1795,6 +1851,7 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	if hasCap {
 		capInfo := sess.capture
 		sess.capture = pointerCapture{}
+		r.win.markCursorDirty()
 		flags = appendUniqueID(flags, capInfo.targetID)
 		cancels, seenCancel = r.appendCancelIfNeeded(cancels, seenCancel, sess.id, sess.typ, sess.primary, ev.Button, remainingButtons, ev.Position, capInfo.targetID, true)
 		if capInfo.onLost != nil {
@@ -1825,7 +1882,7 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 		}
 	}
 	for _, id := range flags {
-		r.syncActiveFlag(id)
+		r.syncInteractionFlags(id)
 	}
 	r.enqueueRetireObligations(cancels, dragCancels, losts, leaves)
 }
@@ -1847,6 +1904,7 @@ func isPenSessionIdle(s *pointerSession) bool {
 }
 
 func (r *inputRouter) handleLeave(ev PointerEvent) {
+	r.updateCursorVisualLeave(ev)
 	r.lastClick = clickRecord{}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
@@ -2013,7 +2071,7 @@ func (r *inputRouter) clearPressSlot(sess *pointerSession, btnIdx int) {
 	old := sess.presses[btnIdx]
 	sess.presses[btnIdx] = buttonPress{}
 	if old.active && old.targetID.Valid() {
-		r.syncActiveFlag(old.targetID)
+		r.syncInteractionFlags(old.targetID)
 	}
 }
 
@@ -2160,6 +2218,7 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	r.primaryTouchActive = false
 	r.lastClick = clickRecord{}
 	r.escapeConsumedByOverlay = false
+	r.resetCursorVisual()
 	if delivery == deliverySilent {
 		r.clearPreFrameSnapshots()
 	}
@@ -2172,7 +2231,7 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 			}
 		}
 		for _, id := range flags {
-			if r.syncActiveFlag(id) {
+			if r.syncInteractionFlags(id) {
 				needWake = true
 			}
 		}
@@ -2248,7 +2307,7 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 		}
 	}
 	for _, id := range batch.flags {
-		if r.syncActiveFlag(id) {
+		if r.syncInteractionFlags(id) {
 			needWake = true
 		}
 	}
@@ -2280,6 +2339,7 @@ func (r *inputRouter) retireSessionCapture(batch retireBatch, s *pointerSession,
 	}
 	capInfo := s.capture
 	s.capture = pointerCapture{}
+	r.win.markCursorDirty()
 	batch.flags = appendUniqueID(batch.flags, capInfo.targetID)
 	snap := r.resolveFrozenForRetire(t, capInfo.targetID, now)
 	if snap.hasPointerHandler() {

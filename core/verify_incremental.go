@@ -23,7 +23,7 @@ import (
 // privacy bits (needed if a Phase 1 ErrorBoundary crashes before reconciling
 // oldChildren and captures deep-content .Private() into faultModalState; all
 // surviving nodes overwrite flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagOwnPrivate | flagPrivate
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagOwnPrivate | flagPrivate
 
 type oracleMismatchError struct {
 	msg string
@@ -626,6 +626,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.eachMap != nil ||
 		c.roving != nil ||
 		c.editable != nil ||
+		c.textLink != nil ||
+		src.kind == kindTextLink ||
 		c.scroll != nil ||
 		src.kind == kindScrollView
 }
@@ -641,6 +643,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifySourceTree = mainTree
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
+	refTree.verifyInsets = mainTree.win.currentWindowInsets()
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq
@@ -681,6 +684,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		if src.kind == kindEditableText {
 			refTree.editableNodeCount++
+		}
+		if src.kind == kindTextLink {
+			refTree.textLinkCount++
 		}
 		if src.kind == kindOverflowRow {
 			refTree.overflowRowIDs = append(refTree.overflowRowIDs, dst.id)
@@ -830,6 +836,12 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				state:            sc.editable.state,
 				committedScrollX: sc.editable.committedScrollX,
 				frameScrollX:     sc.editable.committedScrollX,
+			}
+		}
+		if sc.textLink != nil {
+			dc.textLink = &textLinkCold{
+				spanIndex: sc.textLink.spanIndex,
+				linkIndex: sc.textLink.linkIndex,
 			}
 		}
 		if sc.canvas != nil {
@@ -1190,6 +1202,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareOverflowRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
 		return err
 	}
+	if err := compareTextLinkCount(mainTree, refTree, mv); err != nil {
+		return err
+	}
 	for ref, wantID := range lastMainIDByRef {
 		if ref.NodeID() != wantID || ref.ownerTree != mainTree {
 			return mismatchf("Ref binding mismatch: ref=(node=%d owner=%p) want=(node=%d owner=%p)", ref.NodeID(), ref.ownerTree, wantID, mainTree)
@@ -1287,6 +1302,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeText(path, mn, rn); err != nil {
+		return err
+	}
+	if err := compareNodeTextLink(path, mn, rn); err != nil {
 		return err
 	}
 	if err := compareNodeEditable(path, mn, rn); err != nil {
@@ -1596,7 +1614,88 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 			}
 		}
 	}
-	return compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef)
+	if err := compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef); err != nil {
+		return err
+	}
+	return compareTextLinkHitProjections(mainTree, refTree, mainToRef)
+}
+
+func compareTextLinkCount(mainTree, refTree *treeStore, mv oracleTreeView) error {
+	liveCount := 0
+	for _, path := range mv.order {
+		if mv.entries[path].node.kind == kindTextLink {
+			liveCount++
+		}
+	}
+	if mainTree.textLinkCount != refTree.textLinkCount || mainTree.textLinkCount != liveCount {
+		return mismatchf("textLinkCount mismatch: main=%d ref=%d live=%d", mainTree.textLinkCount, refTree.textLinkCount, liveCount)
+	}
+	return nil
+}
+
+func walkLiveTextLinks(tree *treeStore, fn func(*RenderNode) error) error {
+	var walk func(n *RenderNode) error
+	walk = func(n *RenderNode) error {
+		if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+			return nil
+		}
+		if n.kind == kindTextLink {
+			return fn(n)
+		}
+		for _, ch := range n.children {
+			if err := walk(ch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(tree.rootNode()); err != nil {
+		return err
+	}
+	for _, ovID := range tree.overlays {
+		ovNode := tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 {
+			continue
+		}
+		if ov := ovNode.overlayCold(); ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, ch := range overlayContentChildren(ovNode) {
+			if err := walk(ch); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compareTextLinkHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	return walkLiveTextLinks(mainTree, func(ln *RenderNode) error {
+		if ln.cold == nil || ln.cold.textLink == nil {
+			return nil
+		}
+		for _, r := range ln.cold.textLink.hits {
+			vis := rectToWindowCoords(mainTree, ln, r)
+			if vis.Empty() {
+				continue
+			}
+			dx := min(float32(1), vis.Width/4)
+			dy := min(float32(1), vis.Height/4)
+			pts := [5]Point{
+				vis.Center(),
+				{X: vis.X + dx, Y: vis.Y + dy},
+				{X: vis.X + vis.Width - dx, Y: vis.Y + dy},
+				{X: vis.X + dx, Y: vis.Y + vis.Height - dy},
+				{X: vis.X + vis.Width - dx, Y: vis.Y + vis.Height - dy},
+			}
+			for _, pt := range pts {
+				if err := compareHitPoint(mainTree, refTree, pt, mainToRef, "text-link"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func compareScrollHitProjections(mainTree, refTree *treeStore, n *RenderNode, mainToRef map[NodeID]NodeID) error {
@@ -2227,6 +2326,9 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 		mt.redacted != rt.redacted {
 		return mismatchf("%s text semantics mismatch", path)
 	}
+	if !richTextColdEqual(mt.rich, rt.rich) {
+		return mismatchf("%s richTextCold mismatch", path)
+	}
 	if mn.flags&flagHidden != 0 {
 		return nil
 	}
@@ -2247,6 +2349,104 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 
 func paragraphsEqual(a, b *text.Paragraph) bool {
 	return text.ParagraphEqual(a, b)
+}
+
+func spanLinkOracleEqual(a, b *spanLink) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	return (a.onClick == nil) == (b.onClick == nil) &&
+		actionCallMeta(a.actionCall) == actionCallMeta(b.actionCall) &&
+		a.href == b.href &&
+		a.child == b.child
+}
+
+func textSpanOracleEqual(a, b TextSpan) bool {
+	if a.text != b.text ||
+		a.color != b.color ||
+		!float32Equal(a.size, b.size) ||
+		a.weight != b.weight ||
+		a.family != b.family ||
+		a.lang != b.lang ||
+		a.semanticRole != b.semanticRole ||
+		a.flags != b.flags ||
+		a.hasAltText() != b.hasAltText() ||
+		a.altText() != b.altText() ||
+		!float32Equal(a.boxPadX(), b.boxPadX()) ||
+		!spanBoxVisualEqual(a.box(), b.box()) {
+		return false
+	}
+	var la, lb *spanLink
+	if a.extra != nil {
+		la = a.extra.link
+	}
+	if b.extra != nil {
+		lb = b.extra.link
+	}
+	return spanLinkOracleEqual(la, lb)
+}
+
+func richTextColdEqual(a, b *richTextCold) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if len(a.spans) != len(b.spans) ||
+		!slices.Equal(a.resolved, b.resolved) ||
+		a.accentColor != b.accentColor ||
+		a.linkHoverColor != b.linkHoverColor ||
+		a.hasVisibleBox != b.hasVisibleBox ||
+		!float32Equal(a.maxBoxPadY, b.maxBoxPadY) ||
+		!float32Equal(a.maxBoxBorderW, b.maxBoxBorderW) ||
+		a.semLabel != b.semLabel ||
+		a.hasAltText != b.hasAltText ||
+		!slices.Equal(a.inlineSemantics, b.inlineSemantics) {
+		return false
+	}
+	for i := range a.spans {
+		if !textSpanOracleEqual(a.spans[i], b.spans[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func textLinkColdEqual(a, b *textLinkCold) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if a.spanIndex != b.spanIndex || a.linkIndex != b.linkIndex ||
+		a.label != b.label || a.href != b.href || len(a.hits) != len(b.hits) {
+		return false
+	}
+	for i := range a.hits {
+		if !rectBitsEqual(a.hits[i], b.hits[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNodeTextLink(path string, mn, rn *RenderNode) error {
+	var ml, rl *textLinkCold
+	if mn.cold != nil {
+		ml = mn.cold.textLink
+	}
+	if rn.cold != nil {
+		rl = rn.cold.textLink
+	}
+	if !textLinkColdEqual(ml, rl) {
+		return mismatchf("%s textLinkCold mismatch", path)
+	}
+	return nil
 }
 
 func compareNodeEditable(path string, mn, rn *RenderNode) error {
@@ -2728,6 +2928,9 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	if mr.index != rr.index || mr.count != rr.count || mr.rowIndex != rr.rowIndex ||
 		mr.columnIndex != rr.columnIndex || mr.rowCount != rr.rowCount || mr.columnCount != rr.columnCount {
 		return mismatchf("%s semNode coords mismatch", path)
+	}
+	if !slices.Equal(mr.inlineSemantics, rr.inlineSemantics) {
+		return mismatchf("%s semNode inlineSemantics mismatch", path)
 	}
 	return nil
 }

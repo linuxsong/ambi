@@ -29,6 +29,7 @@ var ErrUnsupported = errors.New("gpu: native d3d11 backend requires windows/amd6
 
 const (
 	defaultMaxInFlight = 1
+	maxInFlightLimit   = 4
 )
 
 // OpenOptions controls adapter filtering and command queue depth during OpenWithOptions.
@@ -36,7 +37,7 @@ type OpenOptions struct {
 	ExcludeSoftware         bool
 	ForceSoftware           bool
 	AdapterOverride         string
-	MaxInFlight             int // Stage 1A always normalizes to 1 (synchronous K=1).
+	MaxInFlight             int // Normalized into [1, 4]; values <= 1 default to 1.
 	SuppressDiagnosticPrint bool
 }
 
@@ -89,8 +90,14 @@ func adapterFilterRaw(opts OpenOptions) string {
 }
 
 func normalizeOpenOptions(opts OpenOptions) (adapterFilter string, maxInFlight int) {
-	// Stage 1A executes synchronously with K=1; MaxInFlight normalizes to 1 across all inputs.
-	return adapterFilterRaw(opts), defaultMaxInFlight
+	adapterFilter = adapterFilterRaw(opts)
+	maxInFlight = opts.MaxInFlight
+	if maxInFlight <= defaultMaxInFlight {
+		maxInFlight = defaultMaxInFlight
+	} else if maxInFlight > maxInFlightLimit {
+		maxInFlight = maxInFlightLimit
+	}
+	return adapterFilter, maxInFlight
 }
 
 // FormatDiagnosticReport formats a versioned diagnostic report for AMBI_GPU_INFO=1.

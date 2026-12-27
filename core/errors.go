@@ -243,8 +243,11 @@ func (a *App) flushPendingOnErrors() {
 	a.inOnError = true
 	defer func() {
 		a.inOnError = false
-		if !completed {
+		if completed {
+			a.flushDirtyCursors()
+		} else {
 			a.schedulePostOnUnwind()
+			a.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	drained := 0

@@ -511,7 +511,11 @@ func (a *App) drainExternalPosts() {
 		toDrop := a.finishDrainExternalPostsLocked()
 		dropPanic := a.runDropCallbacksCollectPanic(toDrop)
 		if finalPanic := mergePanic(activePanic, dropPanic); finalPanic != nil {
+			a.wakeWindowsWithPendingSideEffectsSafe()
 			panic(finalPanic)
+		}
+		if completed && !abortedByClose {
+			a.flushDirtyCursors()
 		}
 	}()
 
@@ -685,6 +689,9 @@ func (a *App) finishCloseApp(firstPanic any) {
 
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
+			w.pendingInsets = nil
+			w.cursor.resetOnClose()
+			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
@@ -743,6 +750,9 @@ func (a *App) closeApp() {
 		}
 		if !w.closed {
 			w.closed = true
+			w.pendingInsets = nil
+			w.cursor.resetOnClose()
+			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()

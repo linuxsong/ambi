@@ -273,7 +273,7 @@ func (b *Blocks) breakLocked(blk *block) bool {
 		return false
 	}
 	p := b.fs.layoutShaped(blk.sh, b.st, b.opt)
-	if b.fs.closed {
+	if b.fs.closed || len(p.Lines) == 0 {
 		return false
 	}
 	blk.p = p
@@ -292,6 +292,9 @@ func (b *Blocks) breakLocked(blk *block) bool {
 // Shaped glyphs are in logical order, so explicit runs come first and
 // any base-style glyphs come last, even for bidi text. Blocks never truncate.
 func (sh *shaped) needsRunRemap(runsMoved, baseMoved bool) bool {
+	if sh == nil {
+		return false
+	}
 	gs := sh.glyphs
 	return len(gs) > 0 && (runsMoved && gs[0].run != sh.base || baseMoved && gs[len(gs)-1].run == sh.base)
 }

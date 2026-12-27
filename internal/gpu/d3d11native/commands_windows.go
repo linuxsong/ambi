@@ -92,8 +92,9 @@ type renderPassRes struct {
 }
 
 type cmdBufRes struct {
-	cmds []recordedCmd
-	refs uint32
+	cmds      []recordedCmd
+	submitted bool
+	refs      uint32
 }
 
 func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
@@ -606,6 +607,7 @@ func (d *Device) Finish(handle webgpu.CommandEncoder) webgpu.CommandBuffer {
 		cb = &cmdBufRes{}
 	}
 	cb.cmds = append(cb.cmds[:0], enc.cmds...)
+	cb.submitted = false
 	cb.refs = 1
 	enc.cmds = enc.cmds[:0]
 	enc.activePass = nil
@@ -616,36 +618,67 @@ func (d *Device) Finish(handle webgpu.CommandEncoder) webgpu.CommandBuffer {
 func (d *Device) ReleaseCommandEncoder(h webgpu.CommandEncoder) { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseCommandBuffer(h webgpu.CommandBuffer)   { d.releaseHandle(uint64(h)) }
 
+func (d *Device) validateSubmitCmdBufLocked(handle webgpu.CommandBuffer) (*cmdBufRes, bool) {
+	if !d.canOperateLocked("Submit") {
+		return nil, false
+	}
+	cb, ok := d.lookupCmdBufLocked(handle)
+	if !ok {
+		d.recordFault(fmt.Errorf("d3d11native: Submit invalid command buffer %d", handle))
+		return nil, false
+	}
+	if cb.submitted {
+		d.recordFault(fmt.Errorf("d3d11native: Submit command buffer %d already submitted", handle))
+		return nil, false
+	}
+	if err := checkCmdBufNoMappedBuffers(cb); err != nil {
+		d.recordFault(err)
+		return nil, false
+	}
+	return cb, true
+}
+
 func (d *Device) Submit(handle webgpu.CommandBuffer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.canOperateLocked("Submit") {
 		return
 	}
-	// Submit(0) flushes pending immediate writes without clearing immediatePending.
+	// Submit(0) flushes pending immediate writes without occupying a slot or clearing immediatePending.
 	if handle == 0 {
 		ctxFlush(d.d3dCtx)
 		return
 	}
-	cb, ok := d.lookupCmdBufLocked(handle)
+	d.reapCompletedLocked()
+	cb, ok := d.validateSubmitCmdBufLocked(handle)
 	if !ok {
-		d.recordFault(fmt.Errorf("d3d11native: Submit invalid command buffer %d", handle))
 		return
 	}
-	delete(d.handles, uint64(handle))
-	defer d.releaseRefLocked(cb)
+	for d.inFlight.full() {
+		oldestSeq := d.inFlight.oldestSeq()
+		d.mu.Unlock()
+		d.waitForSeq(oldestSeq)
+		d.mu.Lock()
+		d.reapCompletedLocked()
+		cb, ok = d.validateSubmitCmdBufLocked(handle)
+		if !ok {
+			return
+		}
+	}
 
-	if err := checkCmdBufNoMappedBuffers(cb); err != nil {
-		d.recordFault(err)
+	curLast := d.waiter.lastSubmittedSeq.Load()
+	if curLast >= math.MaxUint64-1 {
+		d.recordDeviceLost(errors.New("d3d11native: fence sequence exhausted"), d.queryRemovedReason())
 		return
 	}
-	targetSeq := d.nextSeq + 1
+	targetSeq := curLast + 1
 	for i := range cb.cmds {
 		cmd := &cb.cmds[i]
 		switch cmd.kind {
 		case cmdRenderPass:
 			if !d.replayRenderPassLocked(cmd.pass) {
 				d.immediatePending = true
+				markCmdBufResourcesSeqLocked(cb.cmds[:i+1], targetSeq)
 				return
 			}
 		case cmdCopyTexToTex:
@@ -654,6 +687,7 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 			if err := d.replayCopyTexToBufLocked(&cmd.copy, targetSeq); err != nil {
 				if i > 0 {
 					d.immediatePending = true
+					markCmdBufResourcesSeqLocked(cb.cmds[:i], targetSeq)
 				}
 				return
 			}
@@ -662,7 +696,18 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 	if len(cb.cmds) > 0 {
 		d.immediatePending = true
 	}
-	_ = d.signalAndWaitFenceLocked()
+	seq, committed, _ := d.signalFenceAsyncLocked()
+	if !committed {
+		if len(cb.cmds) > 0 {
+			markCmdBufResourcesSeqLocked(cb.cmds, targetSeq)
+		}
+		return
+	}
+	// Mark every referenced resource with seq before releasing command-buffer contents into pools.
+	markCmdBufResourcesSeqLocked(cb.cmds, seq)
+	d.inFlight.push(seq)
+	d.releaseCmdBufContentsLocked(cb)
+	cb.submitted = true
 }
 
 func checkCmdBufNoMappedBuffers(cb *cmdBufRes) error {
@@ -889,7 +934,19 @@ func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd, submitSeq uint64)
 	if len(dst.cpuBacking) == 0 && len(dst.readbackOps) == 1 {
 		op := &dst.readbackOps[0]
 		if sameStagingLayout(op.meta, cp, src.dxgiFormat) {
-			ctxCopySubresourceRegion(d.d3dCtx, op.stagingTex, 0, 0, 0, 0, src.d3dTex, 0, &box)
+			if op.submitSeq <= d.CompletedSeq() {
+				ctxCopySubresourceRegion(d.d3dCtx, op.stagingTex, 0, 0, 0, 0, src.d3dTex, 0, &box)
+				op.meta = newMeta
+				op.submitSeq = submitSeq
+				return nil
+			}
+			st, err := d.createStagingTexLocked(cp.extent.Width, cp.extent.Height, src.dxgiFormat)
+			if err != nil {
+				return err
+			}
+			d.deferReleaseCOMLocked(op.stagingTex, op.submitSeq)
+			ctxCopySubresourceRegion(d.d3dCtx, st, 0, 0, 0, 0, src.d3dTex, 0, &box)
+			op.stagingTex = st
 			op.meta = newMeta
 			op.submitSeq = submitSeq
 			return nil
@@ -899,7 +956,7 @@ func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd, submitSeq uint64)
 			if err != nil {
 				return err
 			}
-			comRelease(op.stagingTex)
+			d.deferReleaseCOMLocked(op.stagingTex, op.submitSeq)
 			ctxCopySubresourceRegion(d.d3dCtx, st, 0, 0, 0, 0, src.d3dTex, 0, &box)
 			op.stagingTex = st
 			op.meta = newMeta
@@ -908,7 +965,7 @@ func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd, submitSeq uint64)
 		}
 	}
 
-	if len(dst.readbackOps) >= maxPendingReadbackOps && allReadbackOpsCompleted(dst.readbackOps, d.completedSeq) {
+	if len(dst.readbackOps) >= maxPendingReadbackOps && allReadbackOpsCompleted(dst.readbackOps, d.CompletedSeq()) {
 		if err := d.collapseReadbackOpsLocked(dst); err != nil {
 			return err
 		}

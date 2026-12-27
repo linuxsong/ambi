@@ -341,9 +341,12 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 		w.async.runDepth--
 		if w.async.runDepth == 0 {
 			if completed {
+				if app != nil {
+					app.flushDirtyCursors()
+				}
 				w.wakeIfNeedsNextFrame()
 			} else {
-				w.wakeIfPendingDeferredWork()
+				wakeOnUnwindSafe(w, app, false)
 			}
 		}
 	}()

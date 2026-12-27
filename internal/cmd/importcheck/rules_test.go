@@ -1565,6 +1565,7 @@ func TestBuildLoadSpecsIncludesWindowsArm64AndD3D11Tags(t *testing.T) {
 		"windows/arm64|":                               false,
 		"windows/arm64|ambi_d3d11_native":              false,
 		"windows/arm64|ambi_metrics,ambi_d3d11_native": false,
+		"js/wasm|ambi_web_no_gofont":                   false,
 	}
 	for _, s := range specs {
 		if s.cgoEnabled != "0" {
@@ -1657,6 +1658,200 @@ func TestChartAllowsTestOnlyReflect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := checkLoadedSet(loadedSet{spec: spec, pkgs: []pkgInfo{tc.pkg}}); len(got) > 0 {
 				t.Fatalf("expected no violations for test-only reflect in %s, got %+v", tc.pkg.ImportPath, got)
+			}
+		})
+	}
+}
+
+func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
+	shaPkg := modPrefix + "/internal/sha256"
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	linux := target{goos: "linux", goarch: "amd64"}
+	js := target{goos: "js", goarch: "wasm"}
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "sha256_allows_non_crypto_stdlib_and_self_test",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   shaPkg,
+				Imports:      []string{"encoding/binary", "math/bits"},
+				TestImports:  []string{"crypto/sha256", "testing"},
+				XTestImports: []string{shaPkg, "crypto/sha256", "testing"},
+			},
+		},
+		{
+			name:     "sha256_rejects_crypto_stdlib",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Imports: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 uses non-crypto standard library only",
+		},
+		{
+			name:     "sha256_rejects_third_party",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 uses non-crypto standard library only",
+		},
+		{
+			name:     "sha256_rejects_transitive_crypto_dep",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Deps: []string{"crypto/internal/fips140"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 must depend on non-crypto standard library only",
+		},
+		{
+			name:     "sha256_rejects_transitive_third_party_dep",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Deps: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 must depend on non-crypto standard library only",
+		},
+		{
+			name:     "text_subpkg_rejects_sha256_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text/sub", Imports: []string{shaPkg}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256",
+		},
+		{
+			name:     "js_browser_rejects_embed_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{"embed"}},
+			wantFail: true,
+			wantSub:  "js browser and platform/web production code must not import embed",
+		},
+		{
+			name:     "js_platform_web_rejects_embed_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{"embed"}},
+			wantFail: true,
+			wantSub:  "js browser and platform/web production code must not import embed",
+		},
+		{
+			name: "js_browser_allows_embed_test_import",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/browser", TestImports: []string{"embed", "testing"}},
+		},
+		{
+			name:     "js_core_no_gofont_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, tags: "ambi_web_no_gofont", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js core default build must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name: "text_allows_internal_sha256_and_test_crypto_sha256",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/internal/text",
+				Imports:     []string{shaPkg},
+				TestImports: []string{"crypto/sha256", "testing"},
+				TestDeps:    []string{"crypto/sha256", "crypto/internal/fips140/sha256"},
+			},
+		},
+		{
+			name: "web_gpu_smoke_allows_internal_sha256",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke",
+				Imports:    []string{"fmt", shaPkg, gpuPkg, gpuPkg + "/browser"},
+			},
+		},
+		{
+			name:     "non_allowlisted_rejects_sha256_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{shaPkg}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256",
+		},
+		{
+			name:     "non_allowlisted_rejects_sha256_test_import",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/ambi-web", TestImports: []string{shaPkg}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke tests may import internal/sha256",
+		},
+		{
+			name:     "text_rejects_crypto_sha256_dep_all_platforms",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "internal/text must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "text_rejects_fips140deps_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text", Deps: []string{"crypto/internal/fips140deps/byteorder"}},
+			wantFail: true,
+			wantSub:  "internal/text must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_core_default_rejects_fips140only",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/internal/fips140only"}},
+			wantFail: true,
+			wantSub:  "js core default build must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name: "js_core_ambi_dev_allows_crypto_sha256",
+			spec: loadSpec{target: js, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/sha256", "crypto/fips140"}},
+		},
+		{
+			name: "desktop_core_allows_crypto_sha256",
+			spec: loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/sha256"}},
+		},
+		{
+			name:     "js_browser_rejects_crypto_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Deps: []string{"crypto/fips140"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_platform_web_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_gpu_smoke_rejects_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Deps: []string{"crypto/internal/fips140/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_platform_smoke_rejects_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-platform-smoke", Deps: []string{"crypto/fips140"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
 			}
 		})
 	}

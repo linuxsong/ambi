@@ -7,17 +7,18 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-// TextElement describes a text leaf node produced by Text.
+// TextElement describes a text leaf node produced by Text or Rich.
 type TextElement struct {
 	content   string
+	spans     []TextSpan
 	style     styleChain
 	paint     *PaintBindings
 	ref       *Ref
 	id        string
 	scopeID   string
 	key       string
-	hasKey    bool
 	globalKey GlobalKey
+	hasKey    bool
 	private   bool
 }
 
@@ -201,7 +202,13 @@ func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, lay
 	if tc.redacted {
 		content = ""
 	}
-	para := fonts.Layout(content, st, opt)
+	var para *text.Paragraph
+	if tc.rich != nil && len(tc.rich.spans) > 0 && !tc.redacted {
+		tc.rich.runsScratch = buildTextRuns(tc.rich.spans, scale, tc.rich.runsScratch[:0])
+		para = fonts.LayoutRuns(content, tc.rich.runsScratch, st, opt)
+	} else {
+		para = fonts.Layout(content, st, opt)
+	}
 	tc.para = para
 	tc.lastWidthMode = mode
 	tc.layoutW = layoutW

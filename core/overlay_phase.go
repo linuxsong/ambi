@@ -2894,7 +2894,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	}
 
 	prevPlaced := ov.placed
-	if !p.verifyOnly && p.win != nil && len(p.tree.overflowRowIDs) > 0 {
+	if p.needsLayoutPreFrameSnapshots() {
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
@@ -2991,6 +2991,10 @@ func clearOverlaySubtreeLayoutDirty(n *RenderNode) {
 
 func (p *framePipeline) clearOverlaySubtreeBounds(n *RenderNode) {
 	if isOverlaySubtreeBoundary(n) {
+		return
+	}
+	if n.kind == kindTextLink {
+		p.clearTextLinkVisibility(n)
 		return
 	}
 	if n.bounds != (Rect{}) {

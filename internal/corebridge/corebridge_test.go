@@ -108,6 +108,18 @@ func (h *dummyHeadless) SemanticTree() any                     { return nil }
 func (h *dummyHeadless) AccessibilityTree() *AccessibilityNode { return nil }
 func (h *dummyHeadless) Announcements() []Announcement         { return nil }
 func (h *dummyHeadless) ClearAnnouncements()                   {}
+func (h *dummyHeadless) Cursor() uint8                         { return 0 }
+func (h *dummyHeadless) Title() string                         { return h.cfg.Title }
+func (h *dummyHeadless) SetTitle(title string)                 { h.cfg.Title = title }
+func (h *dummyHeadless) Size() (width, height float32)         { return h.cfg.Width, h.cfg.Height }
+func (h *dummyHeadless) MinSize() (width, height float32)      { return h.cfg.MinWidth, h.cfg.MinHeight }
+func (h *dummyHeadless) MaxSize() (width, height float32)      { return h.cfg.MaxWidth, h.cfg.MaxHeight }
+func (h *dummyHeadless) SetSizeLimits(minW, minH, maxW, maxH float32) {
+	h.cfg.MinWidth, h.cfg.MinHeight, h.cfg.MaxWidth, h.cfg.MaxHeight = minW, minH, maxW, maxH
+}
+func (h *dummyHeadless) WindowInsets() WindowInsets      { return h.cfg.Insets }
+func (h *dummyHeadless) SetWindowInsets(in WindowInsets) { h.cfg.Insets = in }
+func (h *dummyHeadless) SetWindowState(state uint8)      { h.cfg.State = state }
 func (h *dummyHeadless) SetClipboardData(d ClipboardDataDTO) error {
 	h.clip = d
 	return h.clipErr
@@ -484,6 +496,19 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 		Direction:            LayoutDirectionRightToLeft,
 		VerifyIncremental:    false,
 		VerifyIncrementalSet: true,
+		Title:                "Test",
+		MinWidth:             100,
+		MinHeight:            80,
+		MaxWidth:             800,
+		MaxHeight:            600,
+		Insets: WindowInsets{
+			SafeArea: EdgeInsets{Top: 20},
+			Keyboard: EdgeInsets{Bottom: 150},
+		},
+		State: WindowStateMaximized,
+	}
+	if WindowStateNormal != 0 || WindowStateMaximized != 1 || WindowStateFullScreen != 2 || WindowStateMinimized != 3 {
+		t.Fatalf("unexpected WindowState constants")
 	}
 	if PointerPhaseMove != 1 || PointerPhaseDown != 2 || PointerPhaseUp != 3 || PointerPhaseEnter != 4 || PointerPhaseLeave != 5 || PointerPhaseCancel != 6 {
 		t.Fatalf("unexpected PointerPhase constants")
@@ -526,6 +551,19 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 		t.Fatalf("unexpected dummyHeadless accessibility getters")
 	}
 	dh.ClearAnnouncements()
+	dh.SetTitle("BridgeTitle")
+	dh.SetSizeLimits(120, 90, 900, 700)
+	dh.SetWindowInsets(WindowInsets{SafeArea: EdgeInsets{Top: 12}, Keyboard: EdgeInsets{Bottom: 200}})
+	dh.SetWindowState(WindowStateFullScreen)
+	minW, minH := dh.MinSize()
+	maxW, maxH := dh.MaxSize()
+	szW, szH := dh.Size()
+	if dh.Cursor() != 0 || dh.Title() != "BridgeTitle" || szW != 0 || szH != 0 ||
+		minW != 120 || minH != 90 || maxW != 900 || maxH != 700 ||
+		dh.WindowInsets().SafeArea.Top != 12 || dh.WindowInsets().Keyboard.Bottom != 200 ||
+		dh.cfg.State != WindowStateFullScreen {
+		t.Fatalf("unexpected dummyHeadless window meta/insets state: %+v", dh.cfg)
+	}
 	if err := dh.SetClipboardData(ClipboardDataDTO{
 		Text:    "clip",
 		HasText: true,

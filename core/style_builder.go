@@ -381,7 +381,7 @@ func (b *StyleBuilder) DragOverFunc(fn func(*StyleBuilder)) *StyleBuilder {
 	return b.applyStateFunc("DragOverFunc", stateSlotDragOver, fn)
 }
 
-// --- Orthogonal style property setters (139 methods) ---
+// --- Orthogonal style property setters (140 methods) ---
 
 // Hidden removes the element from layout and painting (display: none).
 func (b *StyleBuilder) Hidden(hidden bool) *StyleBuilder {
@@ -589,7 +589,7 @@ func (b *StyleBuilder) FlexWrap() *StyleBuilder {
 
 // Gap sets the spacing between children in both directions.
 func (b *StyleBuilder) Gap(v float32) *StyleBuilder {
-	v = normFiniteZero(v)
+	v = sanitizeNonNegative(v)
 	s := b.ensureWritable()
 	s.gapX, s.gapY = v, v
 	s.set[0] |= sGapX | sGapY
@@ -599,7 +599,7 @@ func (b *StyleBuilder) Gap(v float32) *StyleBuilder {
 // GapX sets the horizontal spacing between children.
 func (b *StyleBuilder) GapX(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.gapX = normFiniteZero(v)
+	s.gapX = sanitizeNonNegative(v)
 	s.set[0] |= sGapX
 	return b
 }
@@ -607,14 +607,14 @@ func (b *StyleBuilder) GapX(v float32) *StyleBuilder {
 // GapY sets the vertical spacing between children.
 func (b *StyleBuilder) GapY(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.gapY = normFiniteZero(v)
+	s.gapY = sanitizeNonNegative(v)
 	s.set[0] |= sGapY
 	return b
 }
 
 // Padding sets padding on all four sides.
 func (b *StyleBuilder) Padding(v float32) *StyleBuilder {
-	v = normFiniteZero(v)
+	v = sanitizeNonNegative(v)
 	s := b.ensureWritable()
 	s.padding = [4]float32{v, v, v, v}
 	s.set[0] |= sPadding
@@ -623,7 +623,7 @@ func (b *StyleBuilder) Padding(v float32) *StyleBuilder {
 
 // PaddingX sets left and right padding.
 func (b *StyleBuilder) PaddingX(v float32) *StyleBuilder {
-	v = normFiniteZero(v)
+	v = sanitizeNonNegative(v)
 	s := b.ensureWritable()
 	s.padding[1], s.padding[3] = v, v
 	s.set[0] |= sPadRight | sPadLeft
@@ -632,7 +632,7 @@ func (b *StyleBuilder) PaddingX(v float32) *StyleBuilder {
 
 // PaddingY sets top and bottom padding.
 func (b *StyleBuilder) PaddingY(v float32) *StyleBuilder {
-	v = normFiniteZero(v)
+	v = sanitizeNonNegative(v)
 	s := b.ensureWritable()
 	s.padding[0], s.padding[2] = v, v
 	s.set[0] |= sPadTop | sPadBottom
@@ -642,7 +642,7 @@ func (b *StyleBuilder) PaddingY(v float32) *StyleBuilder {
 // PaddingTop sets top padding.
 func (b *StyleBuilder) PaddingTop(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.padding[0] = normFiniteZero(v)
+	s.padding[0] = sanitizeNonNegative(v)
 	s.set[0] |= sPadTop
 	return b
 }
@@ -650,7 +650,7 @@ func (b *StyleBuilder) PaddingTop(v float32) *StyleBuilder {
 // PaddingRight sets right padding.
 func (b *StyleBuilder) PaddingRight(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.padding[1] = normFiniteZero(v)
+	s.padding[1] = sanitizeNonNegative(v)
 	s.set[0] |= sPadRight
 	return b
 }
@@ -658,7 +658,7 @@ func (b *StyleBuilder) PaddingRight(v float32) *StyleBuilder {
 // PaddingBottom sets bottom padding.
 func (b *StyleBuilder) PaddingBottom(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.padding[2] = normFiniteZero(v)
+	s.padding[2] = sanitizeNonNegative(v)
 	s.set[0] |= sPadBottom
 	return b
 }
@@ -666,7 +666,7 @@ func (b *StyleBuilder) PaddingBottom(v float32) *StyleBuilder {
 // PaddingLeft sets left padding.
 func (b *StyleBuilder) PaddingLeft(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.padding[3] = normFiniteZero(v)
+	s.padding[3] = sanitizeNonNegative(v)
 	s.set[0] |= sPadLeft
 	return b
 }
@@ -675,7 +675,7 @@ func (b *StyleBuilder) PaddingLeft(v float32) *StyleBuilder {
 func (b *StyleBuilder) PaddingStart(v float32) *StyleBuilder {
 	s := b.ensureWritable()
 	l := s.layoutRareValues()
-	l.paddingLogical[0] = normFiniteZero(v)
+	l.paddingLogical[0] = sanitizeNonNegative(v)
 	s.setLayoutRare(l)
 	s.set[1] |= sPadStart
 	return b
@@ -685,7 +685,7 @@ func (b *StyleBuilder) PaddingStart(v float32) *StyleBuilder {
 func (b *StyleBuilder) PaddingEnd(v float32) *StyleBuilder {
 	s := b.ensureWritable()
 	l := s.layoutRareValues()
-	l.paddingLogical[1] = normFiniteZero(v)
+	l.paddingLogical[1] = sanitizeNonNegative(v)
 	s.setLayoutRare(l)
 	s.set[1] |= sPadEnd
 	return b
@@ -773,7 +773,7 @@ func (b *StyleBuilder) MarginEnd(v float32) *StyleBuilder {
 // Width sets a fixed logical width.
 func (b *StyleBuilder) Width(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.width = px(v)
+	s.width = nonNegPx(v)
 	s.set[0] |= sWidth
 	return b
 }
@@ -781,7 +781,7 @@ func (b *StyleBuilder) Width(v float32) *StyleBuilder {
 // Height sets a fixed logical height.
 func (b *StyleBuilder) Height(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.height = px(v)
+	s.height = nonNegPx(v)
 	s.set[0] |= sHeight
 	return b
 }
@@ -804,7 +804,7 @@ func (b *StyleBuilder) HeightAuto() *StyleBuilder {
 
 // Size sets a fixed logical width and height.
 func (b *StyleBuilder) Size(v float32) *StyleBuilder {
-	lv := px(v)
+	lv := nonNegPx(v)
 	s := b.ensureWritable()
 	s.width, s.height = lv, lv
 	s.set[0] |= sWidth | sHeight
@@ -814,7 +814,7 @@ func (b *StyleBuilder) Size(v float32) *StyleBuilder {
 // WidthPercent sets the width as a percentage (0..100) of the parent.
 func (b *StyleBuilder) WidthPercent(p float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.width = sanitizePercent(p)
+	s.width = sanitizeNonNegPercent(p)
 	s.set[0] |= sWidth
 	return b
 }
@@ -822,7 +822,7 @@ func (b *StyleBuilder) WidthPercent(p float32) *StyleBuilder {
 // HeightPercent sets the height as a percentage (0..100) of the parent.
 func (b *StyleBuilder) HeightPercent(p float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.height = sanitizePercent(p)
+	s.height = sanitizeNonNegPercent(p)
 	s.set[0] |= sHeight
 	return b
 }
@@ -839,7 +839,7 @@ func (b *StyleBuilder) SizeFull() *StyleBuilder { return b.WidthPercent(100).Hei
 // MinWidth sets the minimum logical width.
 func (b *StyleBuilder) MinWidth(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.minW = px(v)
+	s.minW = nonNegPx(v)
 	s.set[0] |= sMinW
 	return b
 }
@@ -847,7 +847,7 @@ func (b *StyleBuilder) MinWidth(v float32) *StyleBuilder {
 // MinHeight sets the minimum logical height.
 func (b *StyleBuilder) MinHeight(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.minH = px(v)
+	s.minH = nonNegPx(v)
 	s.set[0] |= sMinH
 	return b
 }
@@ -855,7 +855,7 @@ func (b *StyleBuilder) MinHeight(v float32) *StyleBuilder {
 // MaxWidth sets the maximum logical width.
 func (b *StyleBuilder) MaxWidth(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.maxW = px(v)
+	s.maxW = nonNegPx(v)
 	s.set[0] |= sMaxW
 	return b
 }
@@ -863,7 +863,7 @@ func (b *StyleBuilder) MaxWidth(v float32) *StyleBuilder {
 // MaxHeight sets the maximum logical height.
 func (b *StyleBuilder) MaxHeight(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.maxH = px(v)
+	s.maxH = nonNegPx(v)
 	s.set[0] |= sMaxH
 	return b
 }
@@ -887,7 +887,7 @@ func (b *StyleBuilder) MaxHeightNone() *StyleBuilder {
 // Grow sets flex-grow.
 func (b *StyleBuilder) Grow(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.grow = normFiniteZero(v)
+	s.grow = sanitizeNonNegative(v)
 	s.set[0] |= sGrow
 	return b
 }
@@ -895,7 +895,7 @@ func (b *StyleBuilder) Grow(v float32) *StyleBuilder {
 // Shrink sets flex-shrink.
 func (b *StyleBuilder) Shrink(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.shrink = normFiniteZero(v)
+	s.shrink = sanitizeNonNegative(v)
 	s.set[0] |= sShrink
 	return b
 }
@@ -903,7 +903,7 @@ func (b *StyleBuilder) Shrink(v float32) *StyleBuilder {
 // Basis sets flex-basis in logical pixels.
 func (b *StyleBuilder) Basis(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.basis = px(v)
+	s.basis = nonNegPx(v)
 	s.set[0] |= sBasis
 	return b
 }
@@ -1133,6 +1133,16 @@ func (b *StyleBuilder) Background(c Color) *StyleBuilder {
 	return b
 }
 
+// DefaultBackground sets an internal flat surface fallback color when no
+// explicit Background declaration has been set on the builder (sBg == 0),
+// preserving ADR-101 three-tier precedence (explicit Background > Elevation
+// surface > DefaultBackground). Explicit Background (including transparent
+// Color{}) is never overwritten, and sBg and sDefaultBg remain mutually exclusive.
+func (b *StyleBuilder) DefaultBackground(c Color) *StyleBuilder {
+	b.ensureWritable().setDefaultBg(c)
+	return b
+}
+
 // Border sets a uniform inside border width and color.
 func (b *StyleBuilder) Border(width float32, c Color) *StyleBuilder {
 	return b.BorderWidth(width).BorderColor(c)
@@ -1337,7 +1347,7 @@ func (b *StyleBuilder) TextColor(c Color) *StyleBuilder {
 // FontSize sets the logical font size (inherited).
 func (b *StyleBuilder) FontSize(v float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.fontSize = normFiniteZero(v)
+	s.fontSize = sanitizeNonNegative(v)
 	s.set[0] |= sFontSize
 	return b
 }
@@ -1415,13 +1425,16 @@ func (b *StyleBuilder) TextAlign(a Align) *StyleBuilder {
 // LineHeight sets the line height as a multiple of font size (inherited).
 func (b *StyleBuilder) LineHeight(multiple float32) *StyleBuilder {
 	s := b.ensureWritable()
-	s.lineHeight = normFiniteZero(multiple)
+	s.lineHeight = sanitizeNonNegative(multiple)
 	s.set[0] |= sLineHeight
 	return b
 }
 
 // MaxLines limits wrapped text to n lines with an ellipsis (inherited).
 func (b *StyleBuilder) MaxLines(n int) *StyleBuilder {
+	if n < 0 {
+		n = 0
+	}
 	s := b.ensureWritable()
 	s.maxLines = n
 	s.set[0] |= sMaxLines

@@ -13,8 +13,14 @@ import (
 	"time"
 )
 
+type unsupportedError struct{}
+
+func (unsupportedError) Error() string { return "platform: unsupported" }
+func (unsupportedError) Unwrap() error { return errors.ErrUnsupported }
+
 // ErrUnsupported is returned for features a platform does not provide.
-var ErrUnsupported = errors.New("platform: unsupported")
+// It unwraps to errors.ErrUnsupported while preserving the "platform: unsupported" message.
+var ErrUnsupported error = unsupportedError{}
 
 // ErrUnavailable is returned when a feature requires runtime prerequisites
 // that are absent in the current environment (for example an unpackaged binary

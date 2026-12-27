@@ -152,25 +152,48 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
-func (p *framePipeline) flushLiveOverflowStateWakes() {
-	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
-		p.tree.app.flushOverflowStateWakes()
+func (p *framePipeline) liveApp() *App {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return nil
 	}
+	return p.tree.app
+}
+
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if app := p.liveApp(); app != nil {
+		app.flushOverflowStateWakes()
+	}
+}
+
+func (p *framePipeline) liveOpenWindow() *Window {
+	if p == nil || p.verifyOnly || p.win == nil || p.win.closed {
+		return nil
+	}
+	return p.win
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
-		p.flushLiveOverflowStateWakes()
-		if !completed && p != nil && !p.verifyOnly {
-			p.win.wakeIfPendingDeferredWork()
+		if completed {
+			p.flushLiveOverflowStateWakes()
+			return
+		}
+		if p != nil && !p.verifyOnly {
+			wakeOnUnwindSafe(p.win, p.liveApp(), false)
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
-	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInsets()
+	}
 	p.flushLiveOverflowStateWakes()
-	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
-		p.win.drainPendingInputsAtSafeExit()
+	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInputsAtSafeExit()
+	}
+	if app := p.liveApp(); app != nil {
+		app.flushDirtyCursors()
 	}
 }
 
@@ -185,6 +208,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
+	if !p.verifyOnly && p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
+			return
+		}
+	}
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
@@ -298,6 +327,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
+		p.win.markCursorDirtyAfterFrameCommit()
 	}
 	scrollChanged := false
 	if !p.verifyOnly {
@@ -917,6 +947,10 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
 		return
 	}
+	if n.kind == kindTextLink {
+		p.paintTextLinkFocusRings(sc, n, nodeTheme)
+		return
+	}
 	pushedLayer := false
 	if n.opacity < 1 {
 		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
@@ -960,15 +994,28 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			childViewport = visInner
 		}
 	}
+	privateRich := isPrivateRichText(n)
+	pushedRedactLayer := false
+	if privateRich && sc.ActiveMaskDepth() > 0 {
+		sc.PushLayer(scene.Layer{Opacity: 1, Scale: 1})
+		pushedRedactLayer = true
+	}
+	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
-		p.paintTextNode(sc, n, scale)
+		richPaintExtent = p.paintTextNode(sc, n, scale)
 	case kindEditableText:
 		p.paintEditableTextNode(sc, n, scale)
 	default:
 	}
 	if !skipChildren && len(n.children) > 0 {
 		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
+	}
+	if privateRich {
+		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
+	}
+	if pushedRedactLayer {
+		sc.PopLayer()
 	}
 	if pushedClip {
 		sc.PopClip()
@@ -1294,32 +1341,23 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 }
 
 func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32) {
-	if rs != nil && rs.set[1]&sShadow != 0 {
-		sh := rs.paintRareValues().shadow
-		scCol := sh.Color.Resolve(th)
-		if scCol.A > 0 {
-			sc.AddShadow(scene.Shadow{
-				Bounds: toSceneRect(Rect{
-					X:      n.bounds.X + sh.Offset.X,
-					Y:      n.bounds.Y + sh.Offset.Y,
-					Width:  n.bounds.Width,
-					Height: n.bounds.Height,
-				}),
-				Radii:  radii,
-				Blur:   sh.Blur,
-				Spread: sh.Spread,
-				Color:  toSceneColor(scCol),
-			})
-		}
+	elev := resolveElevation(rs, th)
+	if elev.shadowSet {
+		sh := elev.shadow
+		sc.AddShadow(scene.Shadow{
+			Bounds: toSceneRect(Rect{
+				X:      n.bounds.X + sh.Offset.X,
+				Y:      n.bounds.Y + sh.Offset.Y,
+				Width:  n.bounds.Width,
+				Height: n.bounds.Height,
+			}),
+			Radii:  radii,
+			Blur:   sh.Blur,
+			Spread: sh.Spread,
+			Color:  toSceneColor(elev.shadowColor),
+		})
 	}
-	var bg ResolvedColor
-	if rs != nil && rs.set[0]&(sBg|sDefaultBg) != 0 {
-		if isResolved {
-			bg = rs.bg
-		} else {
-			bg = rs.resolveBg(th)
-		}
-	}
+	bg := elev.bg
 	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
 	var borderC ResolvedColor
 	if rawHasBorder && rs != nil {
@@ -1330,8 +1368,9 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		}
 	}
 	hasBorder := rawHasBorder && borderC.A > 0
+	useInnerBorder := !hasBorder && elev.innerBorderW > 0
 	redacted := n.flags&flagRedacted != 0 && !n.bounds.Empty()
-	if bg.A <= 0 && !hasBorder && !redacted {
+	if bg.A <= 0 && !hasBorder && !useInnerBorder && !redacted {
 		return
 	}
 	q := scene.Quad{
@@ -1341,6 +1380,14 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		Redact: redacted,
 	}
 	if !hasBorder {
+		if useInnerBorder {
+			ib := elev.innerBorder
+			if elev.precompositeHighlight {
+				ib = blendColorOver(ib, bg)
+			}
+			q.BorderColor = toSceneColor(ib)
+			q.BorderWidth = elev.innerBorderW
+		}
 		sc.AddQuad(q)
 		return
 	}
@@ -1353,34 +1400,30 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 	sc.AddBorderQuad(q, borderW)
 }
 
-func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) {
+func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) Rect {
 	if n.cold == nil || n.cold.text == nil {
-		return
+		return Rect{}
 	}
 	tc := n.cold.text
 	if tc.redacted {
-		return
+		return Rect{}
 	}
 	scale = normalizeScale(scale)
-	rs, _ := n.effectiveResolvedStyle()
-	dir := n.effectiveLayoutDir()
-	pad := resolvedPadding(rs, dir)
-	border := resolvedBorderWidths(rs, dir)
-	contentX := n.bounds.X + pad[3] + border[3]
-	contentY := n.bounds.Y + pad[0] + border[0]
-	contentW := n.bounds.Width - pad[3] - pad[1] - border[3] - border[1]
+	contentX, contentY, availW := textContentBox(n)
 	if tc.para == nil {
-		p.layoutTextForWidth(n, contentW, scale)
+		p.layoutTextForWidth(n, availW, scale)
 	}
 	if tc.para == nil {
-		return
+		return Rect{}
+	}
+	if tc.rich != nil && len(tc.rich.spans) > 0 {
+		return p.paintRichTextNode(sc, n, tc, scale, contentX, contentY, availW)
 	}
 	col := toSceneColor(tc.color)
 	if col.A <= 0 {
-		return
+		return Rect{}
 	}
 	invScale := 1 / scale
-	availW := max(contentW, 0)
 	for i := range tc.para.Lines {
 		line := &tc.para.Lines[i]
 		lineW := line.Width * invScale
@@ -1406,6 +1449,7 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 			paintTextUnderline(sc, originX, baseY, lineW, tc.fontSize, tc.underline, col)
 		}
 	}
+	return Rect{}
 }
 
 func alignedLineOffsetX(availW, lineW float32, align Align, rtl bool) float32 {
@@ -1527,4 +1571,8 @@ func toSceneColor(c ResolvedColor) scene.Color {
 
 func toSceneRect(r Rect) scene.Rect {
 	return scene.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height}
+}
+
+func fromSceneRect(r scene.Rect) Rect {
+	return Rect{X: r.X, Y: r.Y, Width: r.W, Height: r.H}
 }

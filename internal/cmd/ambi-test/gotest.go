@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -39,9 +40,6 @@ import (
 // under it. Without it they go to a temporary directory that is removed when
 // the package passes.
 const gotestLogDirEnv = "_AMBI_TEST_LOG_DIR"
-
-// defaultShardPackages are the packages that gotest splits (D3403).
-var defaultShardPackages = []string{"github.com/linuxsong/ambi/ui"}
 
 // defaultGoTestTimeout is go test's default -timeout.
 const defaultGoTestTimeout = 10 * time.Minute
@@ -209,7 +207,6 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 		stateDir:   cfg.Get("AMBI_TEST_STATE_DIR"),
 		keepLogDir: parseEnvSlice(rawEnv)[gotestLogDirEnv],
 		slice:      slice,
-		shardPkgs:  defaultShardPackages,
 		exclPkg:    defaultExclusivePkg,
 		memBudget:  mem / 4,
 		maxProcs:   max(2, runtime.NumCPU()/2),
@@ -453,9 +450,13 @@ type passRun struct {
 	p *goTestPass
 	// rc is the result of the shared phase's plain go test and of the
 	// sharded packages that did not get as far as their shards.
-	rc    int
-	runs  []*shardedRun
-	plain plainExclusive
+	rc             int
+	runs           []*shardedRun
+	plain          plainExclusive
+	plainPkgs      []listedPackage
+	plainDurations map[string]float64
+	plainRC        int
+	plainOnly      bool
 }
 
 // plainExclusive is what the exclusive phase runs from the packages of a
@@ -510,14 +511,25 @@ func (g *goTester) packageVariant(p *goTestPass, lp listedPackage) (rel, variant
 }
 
 func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
-	if p.shards > 1 || g.slice.active() {
+	_, variant := g.packageVariant(p, lp)
+	if g.replay != nil && lp.ImportPath == g.replay.Package && variant == g.replay.Variant {
 		return true
 	}
-	if g.replay == nil {
+	if p.shards <= 1 && !g.slice.active() {
 		return false
 	}
-	_, variant := g.packageVariant(p, lp)
-	return lp.ImportPath == g.replay.Package && variant == g.replay.Variant
+	if len(g.shardPkgs) > 0 {
+		return slices.Contains(g.shardPkgs, lp.ImportPath)
+	}
+	var hist *durationHistory
+	if !g.slice.active() && g.stateDir != "" {
+		var err error
+		hist, err = loadDurationHistory(durationHistoryPath(g.stateDir, variant), lp.ImportPath, variant)
+		if err != nil {
+			hist = nil
+		}
+	}
+	return shouldAutoShard(lp, hist, g.slice.active())
 }
 
 // runShared runs the shared phase of one pass: its sharded packages through
@@ -549,7 +561,7 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 	}
 	var sharded, plain []listedPackage
 	for _, lp := range pkgs {
-		if !plainOnly && slices.Contains(g.shardPkgs, lp.ImportPath) && g.shouldShardPackage(p, lp) {
+		if !plainOnly && g.shouldShardPackage(p, lp) {
 			sharded = append(sharded, lp)
 		} else {
 			plain = append(plain, lp)
@@ -566,6 +578,9 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 		return pr
 	}
 
+	pr.plainOnly = plainOnly
+	pr.plainPkgs = plain
+	var obs *plainDurationObserver
 	restRC := make(chan int, 1)
 	if len(plain) > 0 {
 		args := slices.Clone(p.args.flags)
@@ -575,7 +590,8 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 		for _, lp := range plain {
 			args = append(args, lp.ImportPath)
 		}
-		go func() { restRC <- g.goTest(ctx, p.sharedEnv, args, p.out) }()
+		obs = &plainDurationObserver{dst: p.out}
+		go func() { restRC <- g.goTestWithObserver(ctx, p.sharedEnv, args, p.out, obs) }()
 	} else {
 		restRC <- 0
 	}
@@ -594,6 +610,10 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 		sr.wg.Wait()
 	}
 	pr.rc = <-restRC
+	pr.plainRC = pr.rc
+	if obs != nil {
+		pr.plainDurations = obs.durations
+	}
 	if pr.rc == 0 && !ok {
 		pr.rc = 1
 	}
@@ -725,15 +745,72 @@ func (g *goTester) runExclusive(ctx context.Context, pr *passRun) (int, time.Dur
 			rc = 1
 		}
 	}
+	plainExclRC := 0
 	if pr.plain.re != "" && ctx.Err() == nil {
-		if prc := g.runPlainExclusive(ctx, pr); prc != 0 && rc == 0 {
-			rc = prc
+		plainExclRC = g.runPlainExclusive(ctx, pr)
+		if plainExclRC != 0 && rc == 0 {
+			rc = plainExclRC
 		}
 	}
+	g.recordPlainDurations(ctx, pr, plainExclRC)
 	if n == 0 {
 		return rc, 0
 	}
 	return rc, g.now().Sub(start)
+}
+
+// recordPlainDurations persists normalized plain-batch durations for small
+// packages that crossed the auto-sharding trigger (including hysteresis after
+// a previous demotion). It runs on the main goroutine in runExclusive so
+// duration history files are never written concurrently.
+func (g *goTester) recordPlainDurations(ctx context.Context, pr *passRun, plainExclRC int) {
+	p := pr.p
+	if pr.plainRC != 0 || (pr.plain.re != "" && plainExclRC != 0) || ctx.Err() != nil ||
+		pr.plainOnly || p.shards <= 1 || len(pr.plainPkgs) == 0 ||
+		g.slice.active() || g.stateDir == "" || len(g.shardPkgs) > 0 ||
+		strings.Contains(p.args.run, "/") || len(pr.plainDurations) == 0 {
+		return
+	}
+	count, _ := strconv.Atoi(p.args.count)
+	divisor := float64(max(1, count))
+	for _, lp := range pr.plainPkgs {
+		dur, ok := pr.plainDurations[lp.ImportPath]
+		if !ok || dur <= 0 {
+			continue
+		}
+		normDur := dur / divisor
+		_, variant := g.packageVariant(p, lp)
+		histPath := durationHistoryPath(g.stateDir, variant)
+		old, err := loadDurationHistory(histPath, lp.ImportPath, variant)
+		if err != nil {
+			fmt.Fprintf(p.out, "gotest: ignoring %v\n", err)
+			old = nil
+		}
+		trigger := autoShardDurationThreshold
+		if old != nil && old.DemotedPlainDuration > 0 {
+			trigger = max(trigger, old.DemotedPlainDuration*(1+autoShardGrowthRatio))
+		}
+		if normDur < trigger {
+			continue
+		}
+		next := &durationHistory{
+			Version:       shardPlanVersion,
+			Package:       lp.ImportPath,
+			Variant:       variant,
+			Updated:       g.now().UTC().Format(time.RFC3339),
+			PlainDuration: normDur,
+			TestFileCount: len(lp.testFiles()),
+		}
+		if old != nil {
+			next.Tests = maps.Clone(old.Tests)
+			next.Parallel = slices.Clone(old.Parallel)
+			next.PeakRSS = old.PeakRSS
+			next.DemotedPlainDuration = old.DemotedPlainDuration
+		}
+		if err := writeDurationHistory(histPath, next); err != nil {
+			fmt.Fprintf(p.out, "gotest: write %s: %v\n", histPath, err)
+		}
+	}
 }
 
 // goTestEvent is one line of go test -json output.
@@ -864,8 +941,110 @@ func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
 	return rc
 }
 
+const maxPlainObserverLineBytes = 4096
+
+// plainDurationObserver passes writes straight through to dst with no extra
+// buffering delay while scanning complete lines (bounded to 4096 bytes) for
+// non-cached package durations. It is single-writer and lock-free.
+type plainDurationObserver struct {
+	dst       io.Writer
+	line      []byte
+	overflow  bool
+	durations map[string]float64
+}
+
+func (o *plainDurationObserver) Write(p []byte) (int, error) {
+	n, err := o.dst.Write(p)
+	o.feed(p[:n])
+	return n, err
+}
+
+func (o *plainDurationObserver) feed(p []byte) {
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			o.appendFragment(p)
+			return
+		}
+		o.appendFragment(p[:i])
+		o.commitLine()
+		p = p[i+1:]
+	}
+}
+
+func (o *plainDurationObserver) appendFragment(chunk []byte) {
+	if o.overflow {
+		return
+	}
+	if len(o.line)+len(chunk) > maxPlainObserverLineBytes {
+		o.overflow = true
+		o.line = o.line[:0]
+		return
+	}
+	o.line = append(o.line, chunk...)
+}
+
+func (o *plainDurationObserver) commitLine() {
+	if !o.overflow && len(o.line) > 0 {
+		if pkg, secs, ok := parseGoTestPackageDuration(string(o.line)); ok {
+			if o.durations == nil {
+				o.durations = map[string]float64{}
+			}
+			o.durations[pkg] = secs
+		}
+	}
+	o.line = o.line[:0]
+	o.overflow = false
+}
+
+func (o *plainDurationObserver) flush() {
+	o.commitLine()
+}
+
+// parseGoTestPackageDuration parses a passing non-cached `go test` summary
+// line ("ok  \t<pkg>\t<dur>[\tcoverage: ...]").
+func parseGoTestPackageDuration(line string) (pkg string, secs float64, ok bool) {
+	line = strings.TrimRight(line, "\r\n")
+	rest, found := strings.CutPrefix(line, "ok  \t")
+	if !found {
+		return "", 0, false
+	}
+	pkg, rest, found = strings.Cut(rest, "\t")
+	if !found || pkg == "" {
+		return "", 0, false
+	}
+	if strings.Contains(rest, "(cached)") ||
+		strings.Contains(rest, "[no tests to run]") ||
+		strings.Contains(rest, "[no test files]") ||
+		strings.Contains(rest, "[no fuzz tests to fuzz]") ||
+		strings.Contains(rest, "[-fuzz ") {
+		return "", 0, false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", 0, false
+	}
+	tok := fields[0]
+	divisor := 1.0
+	num, hasUnit := strings.CutSuffix(tok, "ms")
+	if hasUnit {
+		divisor = 1000
+	} else if num, hasUnit = strings.CutSuffix(tok, "s"); !hasUnit {
+		return "", 0, false
+	}
+	v, err := strconv.ParseFloat(num, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return "", 0, false
+	}
+	return pkg, v / divisor, true
+}
+
 // goTest runs a plain go test.
 func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer) int {
+	return g.goTestWithObserver(ctx, env, args, out, nil)
+}
+
+func (g *goTester) goTestWithObserver(ctx context.Context, env, args []string, out io.Writer, obs *plainDurationObserver) int {
 	stopBudget := g.watchCancelBudget(ctx)
 	defer stopBudget()
 	if ctx.Err() != nil {
@@ -894,15 +1073,22 @@ func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer
 		fmt.Fprintf(out, "gotest: go test: %v\n", err)
 		return 1
 	}
+	dst := out
+	if obs != nil {
+		dst = obs
+	}
 	copyDone := make(chan struct{})
 	go func() {
 		defer close(copyDone)
 		defer pipeR.Close()
-		_, _ = io.Copy(out, pipeR)
+		_, _ = io.Copy(dst, pipeR)
 	}()
 	err := cmd.Wait()
 	_ = pipeW.Close()
 	<-copyDone
+	if obs != nil {
+		obs.flush()
+	}
 	group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	var exitErr *exec.ExitError
 	switch {
@@ -1278,7 +1464,7 @@ func (g *goTester) finishSharded(ctx context.Context, sr *shardedRun) bool {
 	}
 	fmt.Fprintf(&report, "ok  \t%s\t%.3fs (shards=%d)\n", sr.pkg.ImportPath, elapsed, len(sr.plan.Shards))
 	if !g.slice.active() {
-		if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, g.now()); changed {
+		if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, len(sr.pkg.testFiles()), g.now()); changed {
 			if err := writeDurationHistory(sr.histPath, next); err != nil {
 				fmt.Fprintf(&report, "gotest: write %s: %v\n", sr.histPath, err)
 			}

@@ -12,6 +12,7 @@ import (
 )
 
 func TestDiscoverMetricsTests(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	writeFile := func(name, body string) {
@@ -194,6 +195,7 @@ func TestWindowsSuffixOnly(t *testing.T) {}
 }
 
 func TestRequiresPositiveTagThreshold14And15(t *testing.T) {
+	t.Parallel()
 	// Exercise both the truth-table fast path (others == 14) and the
 	// three-valued evalTriConstraint slow path (others == 15) across &&, ||, !,
 	// and contradictory expressions.
@@ -259,6 +261,7 @@ func TestRequiresPositiveTagThreshold14And15(t *testing.T) {
 }
 
 func TestDiscoverMetricsTestsEmptyDir(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	got, err := DiscoverMetricsTests(dir)
 	if err != nil {
@@ -273,6 +276,7 @@ func TestDiscoverMetricsTestsEmptyDir(t *testing.T) {
 }
 
 func TestDiscoverMetricsTestsRepoPackages(t *testing.T) {
+	t.Parallel()
 	// Verify discovery finds actual ambi_metrics tests in the real repo packages
 	// without executing `go test` during discovery.
 	repoRoot := filepath.Join("..", "..", "..")

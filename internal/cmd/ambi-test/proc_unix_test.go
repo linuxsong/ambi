@@ -82,6 +82,7 @@ func newExecTestRunner(t *testing.T, env ...string) *Runner {
 // grandchild that ignores SIGTERM and holds the output pipe gets SIGKILL
 // after the grace, and Wait does not block on the pipe it holds.
 func TestExecCmdTimeoutStopsProcessGroup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	leaderPID := filepath.Join(dir, "leader.pid")
 	grandPID := filepath.Join(dir, "grandchild.pid")
@@ -123,6 +124,7 @@ sleep 60
 // A leader that exits leaving a background process on its output still
 // succeeds, but the leftover process is stopped and reported.
 func TestExecCmdStopsLeftoverBackgroundProcess(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	leaderPID := filepath.Join(dir, "leader.pid")
 	grandPID := filepath.Join(dir, "grandchild.pid")
@@ -158,6 +160,7 @@ echo done
 // A timed-out step fails with a note in the summary, its process group is
 // gone, and the following steps still run (D2089).
 func TestRunTierStepTimeoutContinuesWithOtherSteps(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	work := t.TempDir()
 	leaderPID := filepath.Join(work, "leader.pid")
@@ -530,6 +533,7 @@ done
 }
 
 func TestStopRestWithDeadlineExpiredStillSendsSIGKILL(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
 	killGroupOnCleanup(t, pidFile)
@@ -846,6 +850,7 @@ sleep 60
 }
 
 func TestLockStatusWaitSignalExitCode(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	work := t.TempDir()
 	lockPath := filepath.Join(work, "exclusive.lock")
@@ -927,4 +932,23 @@ func TestLockStatusWaitSignalExitCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartCaffeinateCmdStopAndReap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "keepawake.pid")
+	killGroupOnCleanup(t, pidFile)
+	wrapper := writeScript(t, dir, "record-caffeinate.sh", "echo $$ >"+pidFile+"\nexec sleep 60\n")
+	stop := startCaffeinateCmd(t.Context(), wrapper)
+	defer stop()
+	pid := waitPID(t, pidFile)
+	stop()
+	// Second call must be a safe idempotent no-op.
+	stop()
+	if !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		t.Fatalf("process %d survived stop()", pid)
+	}
+	// Missing binary returns a safe no-op stop function.
+	startCaffeinateCmd(t.Context(), filepath.Join(dir, "nonexistent-caffeinate"))()
 }

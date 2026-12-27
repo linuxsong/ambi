@@ -126,8 +126,8 @@ func TestCreateBufferThreeWayDispatchWriteBufferAndSubmitZero(t *testing.T) {
 	}
 	// WaitIdle must advance fence and clear immediatePending.
 	dev.WaitIdle()
-	if dev.immediatePending || dev.completedSeq == 0 {
-		t.Fatalf("WaitIdle failed to flush fence: pending=%v completed=%d", dev.immediatePending, dev.completedSeq)
+	if dev.immediatePending || dev.CompletedSeq() == 0 {
+		t.Fatalf("WaitIdle failed to flush fence: pending=%v completed=%d", dev.immediatePending, dev.CompletedSeq())
 	}
 
 	// Default buffer: pure CopyDestination (BindFlags=0), Vertex, Storage.
@@ -407,9 +407,11 @@ func TestMapReadUnpackNonZeroOffsetAndCopyValidation(t *testing.T) {
 
 func TestFenceErrorClassificationSeamHooks(t *testing.T) {
 	cases := []struct {
-		name     string
-		hooks    testRuntimeHooks
-		wantLost bool
+		name              string
+		hooks             testRuntimeHooks
+		asyncWaiter       bool
+		wantLost          bool
+		wantWaiterFaulted bool
 	}{
 		{
 			name: "signal_oom_fault_only",
@@ -431,7 +433,9 @@ func TestFenceErrorClassificationSeamHooks(t *testing.T) {
 			hooks: testRuntimeHooks{
 				fenceSetEvent: func(_ uintptr, _ uint64, _ uintptr) uint32 { return hrOutOfMemory },
 			},
-			wantLost: false,
+			asyncWaiter:       true,
+			wantLost:          false,
+			wantWaiterFaulted: true,
 		},
 		{
 			name: "set_event_removed_lost",
@@ -439,14 +443,17 @@ func TestFenceErrorClassificationSeamHooks(t *testing.T) {
 				fenceSetEvent:    func(_ uintptr, _ uint64, _ uintptr) uint32 { return dxgiErrorDeviceHung },
 				getRemovedReason: func(_ uintptr) uint32 { return dxgiErrorDeviceHung },
 			},
-			wantLost: true,
+			asyncWaiter: true,
+			wantLost:    true,
 		},
 		{
 			name: "wait_non_object0_fault_only",
 			hooks: testRuntimeHooks{
-				waitForEvent: func(_ uintptr, _ uint32) (uint32, error) { return 0x102, nil }, // WAIT_TIMEOUT
+				waitForMultiple: func(_ []windows.Handle, _ uint32) (uint32, error) { return 0x102, nil }, // WAIT_TIMEOUT
 			},
-			wantLost: false,
+			asyncWaiter:       true,
+			wantLost:          false,
+			wantWaiterFaulted: true,
 		},
 		{
 			name: "completed_uint64_max_lost",
@@ -454,21 +461,34 @@ func TestFenceErrorClassificationSeamHooks(t *testing.T) {
 				fenceCompleted:   func(_ uintptr) uint64 { return math.MaxUint64 },
 				getRemovedReason: func(_ uintptr) uint32 { return dxgiErrorDriverIntern },
 			},
-			wantLost: true,
+			asyncWaiter: true,
+			wantLost:    true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dev, _ := openTestDevice(t, &tc.hooks)
-			dev.mu.Lock()
-			err := dev.signalAndWaitFenceLocked()
-			dev.mu.Unlock()
-			if err == nil {
-				t.Fatal("expected error from injected fence fault")
+			if tc.asyncWaiter {
+				enc := dev.CreateCommandEncoder()
+				cmd := dev.Finish(enc)
+				dev.Submit(cmd)
+				dev.ReleaseCommandBuffer(cmd)
+				dev.WaitIdle()
+				dev.waiter.waiterWG.Wait()
+			} else {
+				dev.mu.Lock()
+				_, _, err := dev.signalFenceAsyncLocked()
+				dev.mu.Unlock()
+				if err == nil {
+					t.Fatal("expected error from injected fence fault")
+				}
 			}
 			if dev.DeviceLost() != tc.wantLost {
-				t.Fatalf("DeviceLost() = %v, want %v (err=%v)", dev.DeviceLost(), tc.wantLost, err)
+				t.Fatalf("DeviceLost() = %v, want %v (fault=%v)", dev.DeviceLost(), tc.wantLost, dev.Fault())
+			}
+			if dev.waiter.waiterFaulted.Load() != tc.wantWaiterFaulted {
+				t.Fatalf("waiterFaulted = %v, want %v (fault=%v)", dev.waiter.waiterFaulted.Load(), tc.wantWaiterFaulted, dev.Fault())
 			}
 			if dev.Fault() == nil {
 				t.Fatal("expected Fault() to be latched")
@@ -895,7 +915,7 @@ func TestR1FaultedBlocksOpsWaitIdleAndSignalPreservesPending(t *testing.T) {
 			opsLen: len(p.ops), curPipe: p.curPipe, groups: p.curGroups,
 			curVB: p.curVB, vbOff: p.curVBOff, vbSize: p.curVBSize,
 			failed: e.failed, cmdsLen: len(e.cmds),
-			nextSeq: dev.nextSeq, doneSeq: dev.completedSeq,
+			nextSeq: dev.LastSubmittedSeq(), doneSeq: dev.CompletedSeq(),
 		}
 	}
 	before := snap()
@@ -1271,15 +1291,16 @@ func TestSubmitRenderPassSignalFailureRetainsDrainPending(t *testing.T) {
 		t.Fatalf("Finish failed: %v", dev.Fault())
 	}
 	dev.Submit(cmd)
-	if signalCalls != 1 || !dev.immediatePending || dev.completedSeq != 0 || dev.Fault() == nil {
+	if signalCalls != 1 || !dev.immediatePending || dev.CompletedSeq() != 0 || dev.Fault() == nil {
 		t.Fatalf("after failed render-pass Submit: calls=%d pending=%v completed=%d fault=%v",
-			signalCalls, dev.immediatePending, dev.completedSeq, dev.Fault())
+			signalCalls, dev.immediatePending, dev.CompletedSeq(), dev.Fault())
 	}
 	dev.WaitIdle()
-	if signalCalls != 2 || dev.immediatePending || dev.completedSeq != 1 {
+	if signalCalls != 2 || dev.immediatePending || dev.CompletedSeq() != 1 {
 		t.Fatalf("after WaitIdle drain: calls=%d pending=%v completed=%d",
-			signalCalls, dev.immediatePending, dev.completedSeq)
+			signalCalls, dev.immediatePending, dev.CompletedSeq())
 	}
+	dev.ReleaseCommandBuffer(cmd)
 }
 
 func TestCreateRenderPipelineRejectsWrongBindingVisibility(t *testing.T) {
@@ -1921,6 +1942,7 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 		webgpu.BufferCopy{Buffer: rbSingle, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 0}},
 		webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
 	dev.Submit(dev.Finish(enc))
+	dev.WaitIdle()
 	dev.mu.Lock()
 	rbSingleRes, _ := dev.lookupBufferLocked(rbSingle)
 	firstStaging := rbSingleRes.readbackOps[0].stagingTex
@@ -1933,6 +1955,7 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 		webgpu.BufferCopy{Buffer: rbSingle, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 0}},
 		webgpu.Extent3D{Width: 0, Height: 1, DepthOrArrayLayers: 1})
 	dev.Submit(dev.Finish(encEmpty))
+	dev.WaitIdle()
 	dev.mu.Lock()
 	if len(rbSingleRes.readbackOps) != 1 || rbSingleRes.readbackOps[0].stagingTex != firstStaging {
 		dev.mu.Unlock()
@@ -2012,6 +2035,7 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 			webgpu.BufferCopy{Buffer: rbMulti, Layout: webgpu.TextureDataLayout{Offset: off, BytesPerRow: 256}},
 			webgpu.Extent3D{Width: 2, Height: 1, DepthOrArrayLayers: 1})
 		dev.Submit(dev.Finish(encM))
+		dev.WaitIdle()
 		srcOff := sy*32 + sx*4
 		copy(wantBuf[off:off+8], px[srcOff:srcOff+8])
 	}
@@ -2077,6 +2101,7 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 			copy(want[off:off+4], px[srcOff:srcOff+4])
 		}
 		sDev.Submit(sDev.Finish(enc1))
+		sDev.WaitIdle()
 		if mapReadCalls != 0 {
 			t.Fatalf("single Submit of 18 copies prematurely triggered %d Map(READ) calls", mapReadCalls)
 		}

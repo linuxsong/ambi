@@ -18,19 +18,6 @@ func (r *inputRouter) resolveLiveEditable(id NodeID) *RenderNode {
 	return n
 }
 
-func (w *Window) finishPasteInputDispatch(completed bool) {
-	r := &w.input
-	r.leaveInputDispatch()
-	if r.dispatchDepth != 0 {
-		return
-	}
-	if completed {
-		w.flushPostEventsIfSafe()
-		return
-	}
-	w.wakeIfPendingDeferredWork()
-}
-
 func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	r := &w.input
 	in := pendingInput{kind: inputKindPaste, paste: pd}
@@ -46,7 +33,7 @@ func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		w.finishPasteInputDispatch(completed)
+		w.finishInputDispatch(completed)
 	}()
 	w.dispatchPasteEvent(pd)
 	completed = true
@@ -98,7 +85,7 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		w.finishPasteInputDispatch(completed)
+		w.finishInputDispatch(completed)
 	}()
 	if t := r.tree(); t != nil {
 		w.applyEditablePastePayload(t, ap.pasteContext, ap.text)
@@ -122,15 +109,7 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		r.leaveInputDispatch()
-		if r.dispatchDepth != 0 {
-			return
-		}
-		if completed {
-			w.flushPostEventsIfSafe()
-			return
-		}
-		w.wakeIfPendingDeferredWork()
+		w.finishInputDispatch(completed)
 	}()
 	w.dispatchTextEvent(s)
 	completed = true

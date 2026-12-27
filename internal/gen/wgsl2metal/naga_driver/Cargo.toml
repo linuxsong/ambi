@@ -1,0 +1,8 @@
+[package]
+name = "wgsl2metal_naga_driver"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+naga = { version = "=29.0.3", default-features = false, features = ["wgsl-in", "msl-out"] }

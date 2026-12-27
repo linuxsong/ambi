@@ -29,7 +29,7 @@ func WithAccent(base *core.Theme, accent core.Color) *core.Theme {
 	if base == nil {
 		out = *Light()
 	} else {
-		out = *base
+		out = *core.SanitizeTheme(base)
 	}
 	// Resolve against an immutable snapshot of the original base so semantic
 	// inputs such as core.ColorAccent never loop against mutated fields of out.

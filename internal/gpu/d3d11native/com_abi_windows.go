@@ -31,7 +31,7 @@ var (
 	iidID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [8]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
 )
 
-// Exact 48 active COM vtable slots used by Stage 1B (verified against
+// Exact 50 active COM vtable slots used by Stage 2 (verified against
 // testdata/abi_oracle_snapshot.json in TestWindowsActiveCOMSlotsMatchOracle).
 const (
 	slotIUnknownQueryInterface uintptr = 0
@@ -43,22 +43,24 @@ const (
 	slotIDXGIAdapter1GetDesc1             uintptr = 10
 	slotIDXGIDeviceGetAdapter             uintptr = 7
 
-	slotID3D11DeviceCreateBuffer            uintptr = 3
-	slotID3D11DeviceCreateTexture2D         uintptr = 5
-	slotID3D11DeviceCreateSRV               uintptr = 7
-	slotID3D11DeviceCreateRTV               uintptr = 9
-	slotID3D11DeviceCreateInputLayout       uintptr = 11
-	slotID3D11DeviceCreateVertexShader      uintptr = 12
-	slotID3D11DeviceCreatePixelShader       uintptr = 15
-	slotID3D11DeviceCreateBlendState        uintptr = 20
-	slotID3D11DeviceCreateDepthStencilState uintptr = 21
-	slotID3D11DeviceCreateRasterizerState   uintptr = 22
-	slotID3D11DeviceCreateSamplerState      uintptr = 23
-	slotID3D11DeviceCheckFormatSupport      uintptr = 29
-	slotID3D11DeviceCheckFeatureSupport     uintptr = 33
-	slotID3D11DeviceGetFeatureLevel         uintptr = 37
-	slotID3D11DeviceGetDeviceRemovedReason  uintptr = 39
-	slotID3D11Device5CreateFence            uintptr = 68
+	slotID3D11DeviceCreateBuffer                uintptr = 3
+	slotID3D11DeviceCreateTexture2D             uintptr = 5
+	slotID3D11DeviceCreateSRV                   uintptr = 7
+	slotID3D11DeviceCreateRTV                   uintptr = 9
+	slotID3D11DeviceCreateInputLayout           uintptr = 11
+	slotID3D11DeviceCreateVertexShader          uintptr = 12
+	slotID3D11DeviceCreatePixelShader           uintptr = 15
+	slotID3D11DeviceCreateBlendState            uintptr = 20
+	slotID3D11DeviceCreateDepthStencilState     uintptr = 21
+	slotID3D11DeviceCreateRasterizerState       uintptr = 22
+	slotID3D11DeviceCreateSamplerState          uintptr = 23
+	slotID3D11DeviceCheckFormatSupport          uintptr = 29
+	slotID3D11DeviceCheckFeatureSupport         uintptr = 33
+	slotID3D11DeviceGetFeatureLevel             uintptr = 37
+	slotID3D11DeviceGetDeviceRemovedReason      uintptr = 39
+	slotID3D11Device4RegisterDeviceRemovedEvent uintptr = 65
+	slotID3D11Device4UnregisterDeviceRemoved    uintptr = 66
+	slotID3D11Device5CreateFence                uintptr = 68
 
 	slotID3D11CtxVSSetConstantBuffers   uintptr = 7
 	slotID3D11CtxPSSetShaderResources   uintptr = 8
@@ -124,6 +126,8 @@ var (
 		"ID3D11Device.CheckFeatureSupport":           int(slotID3D11DeviceCheckFeatureSupport),
 		"ID3D11Device.GetFeatureLevel":               int(slotID3D11DeviceGetFeatureLevel),
 		"ID3D11Device.GetDeviceRemovedReason":        int(slotID3D11DeviceGetDeviceRemovedReason),
+		"ID3D11Device4.RegisterDeviceRemovedEvent":   int(slotID3D11Device4RegisterDeviceRemovedEvent),
+		"ID3D11Device4.UnregisterDeviceRemoved":      int(slotID3D11Device4UnregisterDeviceRemoved),
 		"ID3D11Device5.CreateFence":                  int(slotID3D11Device5CreateFence),
 		"ID3D11DeviceContext.VSSetConstantBuffers":   int(slotID3D11CtxVSSetConstantBuffers),
 		"ID3D11DeviceContext.PSSetShaderResources":   int(slotID3D11CtxPSSetShaderResources),
@@ -519,6 +523,15 @@ func devGetFeatureLevel(dev uintptr) uint32 {
 func devGetDeviceRemovedReason(dev uintptr) uint32 {
 	r, _, _ := syscall.SyscallN(comVtableFn(dev, slotID3D11DeviceGetDeviceRemovedReason), dev)
 	return uint32(r)
+}
+
+func dev4RegisterDeviceRemovedEvent(dev4 uintptr, ev windows.Handle, cookie *uint32) uint32 {
+	r, _, _ := syscall.SyscallN(comVtableFn(dev4, slotID3D11Device4RegisterDeviceRemovedEvent), dev4, uintptr(ev), uintptr(unsafe.Pointer(cookie)))
+	return uint32(r)
+}
+
+func dev4UnregisterDeviceRemoved(dev4 uintptr, cookie uint32) {
+	_, _, _ = syscall.SyscallN(comVtableFn(dev4, slotID3D11Device4UnregisterDeviceRemoved), dev4, uintptr(cookie))
 }
 
 func dev5CreateFence(dev5 uintptr, initial uint64, flags uint32, iid *windows.GUID, out *uintptr) uint32 {

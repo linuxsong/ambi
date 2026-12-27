@@ -14,7 +14,9 @@ Runs:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -22,12 +24,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
 
 sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -1910,6 +1915,96 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
     print(f"SESSION_G1_ARIA_PASS label={label} backend={expect_backend}", flush=True)
 
 
+def _default_workers(cap: int) -> int:
+    return min(cap, max(1, (os.cpu_count() or 2) // 2))
+
+
+def _launch_chromium(p, extra_args: list[str]):
+    launch_args = ["--enable-unsafe-webgpu"]
+    if sys.platform == "darwin":
+        launch_args.append("--use-angle=metal")
+    launch_args.extend(extra_args)
+    launch_kwargs = {"headless": True, "args": launch_args}
+    try:
+        return p.chromium.launch(channel="chromium", **launch_kwargs)
+    except Exception as exc:
+        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
+        return p.chromium.launch(**launch_kwargs)
+
+
+def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
+    name, url, metrics_url, worker_tmp_str = task
+    worker_tmp = Path(worker_tmp_str)
+    worker_tmp.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    meta: dict[str, str] = {}
+    err_tb = ""
+    try:
+        with contextlib.redirect_stdout(buf):
+            with sync_playwright() as p:
+                if name == "chromium_main":
+                    chromium = _launch_chromium(p, [])
+                    try:
+                        bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
+                        run_session_b(chromium, url)
+                        run_session_a(chromium, metrics_url, expect_metrics=True)
+                        run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
+                        run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=worker_tmp)
+                        run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        meta = {
+                            "bfcache_verified": bfcache_verified,
+                            "unload_verified": unload_verified,
+                            "visibility_trigger": visibility_trigger,
+                        }
+                    finally:
+                        chromium.close()
+                elif name == "chromium_aux":
+                    chromium = _launch_chromium(p, [])
+                    try:
+                        run_session_f_2a2b(chromium, "chromium-fallback", url, mode="chromium-fallback", tmp=worker_tmp)
+                    finally:
+                        chromium.close()
+                    chromium_ta = _launch_chromium(p, ["--disable-blink-features=EditContext"])
+                    try:
+                        run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                        run_session_g1_aria(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                    finally:
+                        chromium_ta.close()
+                elif name == "firefox":
+                    ff_app = worker_tmp / "firefox-app-data"
+                    ff_local = worker_tmp / "firefox-local-data"
+                    ff_app.mkdir(parents=True, exist_ok=True)
+                    ff_local.mkdir(parents=True, exist_ok=True)
+                    ff_env = dict(os.environ)
+                    ff_env["MOZ_APP_DATA"] = str(ff_app)
+                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+                    firefox = p.firefox.launch(headless=True, env=ff_env)
+                    try:
+                        run_session_c(firefox, "firefox", url)
+                        run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
+                        run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=worker_tmp)
+                        run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                    finally:
+                        firefox.close()
+                elif name == "webkit":
+                    webkit = p.webkit.launch(headless=True)
+                    try:
+                        run_session_c(webkit, "webkit", url)
+                        run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
+                        run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=worker_tmp)
+                        run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                    finally:
+                        webkit.close()
+                else:
+                    raise ValueError(f"unknown platform worker: {name}")
+    except BaseException:
+        err_tb = traceback.format_exc()
+    return {"name": name, "stdout": buf.getvalue(), "meta": meta, "error": err_tb}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ADR-084 cross-browser platform smoke test")
     parser.add_argument(
@@ -1917,7 +2012,15 @@ def main() -> int:
         default="chromium,firefox,webkit",
         help="Comma-separated list of browsers to test (chromium,firefox,webkit)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=_default_workers(4),
+        help="Concurrent browser worker processes (1 for serial; default min(4, max(1, cpu//2)))",
+    )
     args = parser.parse_args()
+    if args.workers < 1:
+        raise SystemExit(f"invalid --workers={args.workers}; must be >= 1")
     selected = {b.strip().lower() for b in args.browsers.split(",") if b.strip()}
     valid = {"chromium", "firefox", "webkit"}
     unknown = selected - valid
@@ -1931,74 +2034,39 @@ def main() -> int:
         bin_path, bundle_dir, metrics_dir = build_ambi_web_and_bundles(tmp)
         proc, url = start_server(bin_path, bundle_dir)
         metrics_proc, metrics_url = start_server(bin_path, metrics_dir)
-        print(f"Serving default bundle at {url} and metrics bundle at {metrics_url}", flush=True)
+        print(f"Serving default bundle at {url} and metrics bundle at {metrics_url} (workers={args.workers})", flush=True)
         bfcache_verified = "skipped"
         unload_verified = "skipped"
         visibility_trigger = "skipped"
         try:
-            with sync_playwright() as p:
-                if "chromium" in selected:
-                    launch_args = ["--enable-unsafe-webgpu"]
-                    if sys.platform == "darwin":
-                        launch_args.append("--use-angle=metal")
-                    launch_kwargs = {"headless": True, "args": launch_args}
-                    try:
-                        chromium = p.chromium.launch(channel="chromium", **launch_kwargs)
-                    except Exception as exc:
-                        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
-                        chromium = p.chromium.launch(**launch_kwargs)
-                    try:
-                        bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
-                        run_session_b(chromium, url)
-                        run_session_a(chromium, metrics_url, expect_metrics=True)
-                        run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
-                        run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
-                        run_session_f_2a2b(chromium, "chromium-fallback", url, mode="chromium-fallback", tmp=tmp)
-                        run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=tmp)
-                        run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
-                    finally:
-                        chromium.close()
-
-                    ta_launch_kwargs = {"headless": True, "args": launch_args + ["--disable-blink-features=EditContext"]}
-                    try:
-                        chromium_ta = p.chromium.launch(channel="chromium", **ta_launch_kwargs)
-                    except Exception as exc:
-                        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
-                        chromium_ta = p.chromium.launch(**ta_launch_kwargs)
-                    try:
-                        run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
-                        run_session_g1_aria(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
-                    finally:
-                        chromium_ta.close()
-
-                if "firefox" in selected:
-                    ff_app = tmp / "firefox-app-data"
-                    ff_local = tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    firefox = p.firefox.launch(headless=True, env=ff_env)
-                    try:
-                        run_session_c(firefox, "firefox", url)
-                        run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
-                        run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
-                        run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=tmp)
-                        run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
-                    finally:
-                        firefox.close()
-
-                if "webkit" in selected:
-                    webkit = p.webkit.launch(headless=True)
-                    try:
-                        run_session_c(webkit, "webkit", url)
-                        run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
-                        run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
-                        run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=tmp)
-                        run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
-                    finally:
-                        webkit.close()
+            worker_names: list[str] = []
+            if "chromium" in selected:
+                worker_names.extend(["chromium_main", "chromium_aux"])
+            if "firefox" in selected:
+                worker_names.append("firefox")
+            if "webkit" in selected:
+                worker_names.append("webkit")
+            tasks = [(name, url, metrics_url, str(tmp / f"worker-{name}")) for name in worker_names]
+            if args.workers == 1 or len(tasks) <= 1:
+                results = [_run_platform_worker(t) for t in tasks]
+            else:
+                with ProcessPoolExecutor(max_workers=min(args.workers, len(tasks))) as pool:
+                    results = list(pool.map(_run_platform_worker, tasks))
+            failed = False
+            for res in results:
+                if res["stdout"]:
+                    sys.stdout.write(res["stdout"])
+                    sys.stdout.flush()
+                if res["error"]:
+                    sys.stderr.write(f"[worker:{res['name']}] FAILED:\n{res['error']}\n")
+                    sys.stderr.flush()
+                    failed = True
+                elif res["name"] == "chromium_main":
+                    bfcache_verified = res["meta"].get("bfcache_verified", bfcache_verified)
+                    unload_verified = res["meta"].get("unload_verified", unload_verified)
+                    visibility_trigger = res["meta"].get("visibility_trigger", visibility_trigger)
+            if failed:
+                raise SystemExit(1)
         finally:
             for sp in (proc, metrics_proc):
                 sp.terminate()

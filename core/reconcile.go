@@ -64,6 +64,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindEditableText {
 		st.tree.editableNodeCount++
 	}
+	if kind == kindTextLink {
+		st.tree.textLinkCount++
+	}
 	if kind == kindOverflowRow {
 		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
 	}
@@ -1500,7 +1503,7 @@ func (t *treeStore) markStyleDiffDirty(n *RenderNode, oldRS *resolvedStyle, oldH
 	if inh := diffInheritedMask(oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw); inh != 0 {
 		n.addInhDirtyMask(inh)
 	}
-	if paintRemoved || !stylesPaintCompatible(oldRS, newRS, t.app.Theme()) {
+	if paintRemoved || !stylesPaintCompatible(oldRS, newRS, nodeEffectiveTheme(n, t.app.Theme())) {
 		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 		return
 	}
@@ -1732,16 +1735,10 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, false, false, nil, migrated)
 	c := node.ensureCold()
-	if c.text == nil {
-		c.text = &textCold{content: elem.content}
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-	} else if c.text.content != elem.content {
-		c.text.content = elem.content
-		c.text.para = nil
-		if t.layout != nil && node.layoutID != invalidLayoutID {
-			t.layout.MarkDirty(node.layoutID)
-		}
-		t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	if len(elem.spans) == 0 {
+		t.reconcilePlainTextCold(st, node, c, elem.content)
+	} else {
+		t.reconcileRichTextCold(st, node, c, elem.content, elem.spans)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile

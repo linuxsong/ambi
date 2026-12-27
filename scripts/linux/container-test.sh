@@ -517,6 +517,13 @@ git ls-files -z -co --exclude-standard -- . ":(exclude)third_party/wgpu/linux-$a
 COPYFILE_DISABLE=1 tar --no-xattrs --no-recursion --null -cf "$scratch/payload.tar" -T "$scratch/files" || exit 1
 COPYFILE_DISABLE=1 tar --no-xattrs -rf "$scratch/payload.tar" -C "$scratch/deps" third_party || exit 1
 
+has_x11_group=0
+for group in ${groups[@]+"${groups[@]}"}; do
+  if [[ $group == x11 ]]; then
+    has_x11_group=1
+  fi
+done
+
 run_group() {
   local group=$1 limit rc=0 start=$SECONDS state
   local docker_env=()
@@ -544,6 +551,9 @@ run_group() {
   fi
   if [[ $group == gpu ]]; then
     docker_env+=(-e "AMBI_GPU_TEST_TIMEOUT=${AMBI_GPU_TEST_TIMEOUT:-18m}")
+  fi
+  if [[ $group == x11-wm && $has_x11_group == 1 ]]; then
+    docker_env+=(-e "AMBI_X11_ONLY_WM=1")
   fi
   local go_build_volume
   if [[ $arch == arm64 ]]; then
@@ -610,7 +620,11 @@ run_group() {
               go test -p 1 -count=1 -v -timeout 1400s -run "$AMBI_LOAD_RUN" ./e2e/
             ;;
           x11-wm)
-            dbus-run-session -- env AMBI_X11_OPENBOX=1 AMBI_X11_STRICT=1 scripts/linux/x11-test.sh -v -timeout 900s
+            if [[ ${AMBI_X11_ONLY_WM:-0} == 1 ]]; then
+              dbus-run-session -- env AMBI_X11_OPENBOX=1 AMBI_X11_ONLY_WM=1 AMBI_X11_STRICT=1 scripts/linux/x11-test.sh -v -timeout 900s
+            else
+              dbus-run-session -- env AMBI_X11_OPENBOX=1 AMBI_X11_STRICT=1 scripts/linux/x11-test.sh -v -timeout 900s
+            fi
             ;;
           wayland)
             scripts/linux/wayland-atspi-test.sh

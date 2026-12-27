@@ -58,6 +58,9 @@ func TestDerivedCacheFootprintAndStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(Path{}); got != 48 {
 		t.Fatalf("unsafe.Sizeof(Path{}) = %d, want 48", got)
 	}
+	if got := unsafe.Sizeof(derivedPathSlot{}); got != 88 {
+		t.Fatalf("unsafe.Sizeof(derivedPathSlot{}) = %d, want 88", got)
+	}
 	c := NewPathDerivedCache()
 	if c.Capacity() != derivedCacheSets*derivedCacheWays {
 		t.Fatalf("Capacity() = %d, want %d", c.Capacity(), derivedCacheSets*derivedCacheWays)
@@ -347,7 +350,7 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 	// Return to A: still matches uncached precisely.
 	assertOpMatchesUncached(t, "A_after_B", base2, rShift.Add(image.Pt(30, 30)))
 
-	// Dynamic fallbacks: ForceUncached, ClipPolys, FillEvenOdd, Dash, StrokeInUserSpace, fractional DX, 1.25x scale.
+	// Dynamic fallbacks: ForceUncached, ClipPolys, FillEvenOdd, Dash, StrokeInUserSpace, fractional DX, non-dyadic 140/120 scale.
 	fallbacks := []struct {
 		name string
 		mod  func(*Operation)
@@ -358,12 +361,17 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 		{"dash", func(op *Operation) { op.Stroke = &StrokeStyle{Width: 2, Dash: []float64{4, 2}} }},
 		{"stroke_user", func(op *Operation) { op.StrokeInUserSpace = true }},
 		{"frac_dx", func(op *Operation) { op.Transform.DX = 10.25 }},
-		{"scale_1_25", func(op *Operation) { op.Transform = Transform{Scale: 1.25, DX: 10, DY: 20} }},
+		{"scale_140_120", func(op *Operation) { op.Transform = Transform{Scale: 140.0 / 120.0, DX: 10, DY: 20} }},
 	}
 	for _, tc := range fallbacks {
 		op := base2
 		tc.mod(&op)
+		before := c.Stats()
 		assertOpMatchesUncached(t, tc.name, op, rFull)
+		after := c.Stats()
+		if after.BoundsFallbacks <= before.BoundsFallbacks || after.KeyFallbacks <= before.KeyFallbacks {
+			t.Fatalf("%s expected both bounds and key fallbacks to increment: before=%+v after=%+v", tc.name, before, after)
+		}
 	}
 
 	// Span 65535 / 65536 / 65537 real paths through TileRegion (65536 is TileRegion limit).
@@ -513,7 +521,7 @@ func TestDerivedCachePCGMatrixEquivalence(t *testing.T) {
 		paths[i] = p
 	}
 
-	scales := []float64{1, 2, 1.25, 1.5}
+	scales := []float64{0.5, 1, 1.25, 1.3, 140.0 / 120.0, 1.5, 1.75, 2, 2.25, 2.5, 2.625, 2.75, 3, 3.5, 4}
 	grad := &Gradient{X0: 0, Y0: 0, X1: 120, Y1: 240, Stops: []Stop{{Offset: 0, Color: scene.Color{R: 0.9, G: 0.2, B: 0.1, A: 1}}, {Offset: 1, Color: scene.Color{R: 0.1, G: 0.2, B: 0.9, A: 0}}}}
 	poly := [][]Pt{{{X: -100, Y: -100}, {X: 400, Y: -100}, {X: 400, Y: 400}, {X: -100, Y: 400}}}
 	for step := range 4000 {
@@ -1057,6 +1065,189 @@ func TestOperationKeyFloorAnchorAndRegionDecoupling(t *testing.T) {
 		}
 		if op.CoverageKey(r1) == op.CoverageKey(r2) {
 			t.Fatalf("CoverageKey collided between Dx=1 and Dx=(1<<32)+1")
+		}
+	})
+}
+
+func TestDerivedCacheFractionalDyadicScalesHitRateAndBitExact(t *testing.T) {
+	commonScales := []float64{1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.625, 2.75, 3, 3.5}
+	for _, id := range []uint64{1, 7, 42} {
+		seen := make(map[int]float64, len(commonScales))
+		for _, sc := range commonScales {
+			idx := derivedSetIndex(id, math.Float64bits(sc))
+			if prev, dup := seen[idx]; dup {
+				t.Fatalf("id=%d derivedSetIndex collision at set %d between scales %g and %g", id, idx, prev, sc)
+			}
+			seen[idx] = sc
+		}
+	}
+
+	c := NewPathDerivedCache()
+	p := buildPolylinePath(60, 0.25, -0.5, 1.5, 12.25)
+	solid := Paint{Color: scene.Color{R: 0.2, G: 0.6, B: 0.85, A: 1}}
+	stroke := &StrokeStyle{Width: 2, Cap: CapRound, Join: JoinRound}
+	fracScales := []float64{1.25, 1.5, 1.75, 2.25, 2.5, 2.625, 2.75, 3, 3.5}
+
+	const rounds = 200
+	for round := range rounds {
+		for _, sc := range fracScales {
+			dx := float64(round - 50)
+			dy := float64((round % 17) - 8)
+			op := Operation{
+				Path:         &p,
+				Transform:    Transform{Scale: sc, DX: dx, DY: dy},
+				Stroke:       stroke,
+				Paint:        solid,
+				Tolerance:    0.25,
+				DerivedCache: c,
+				PathID:       7,
+			}
+			r := image.Rect(int(dx), int(dy), int(dx)+400, int(dy)+200)
+			assertOpMatchesUncached(t, fmt.Sprintf("scale_%g_round_%d", sc, round), op, r)
+		}
+	}
+	st := c.Stats()
+	if st.ActiveSlots != len(fracScales) || st.Evictions != 0 || st.Disqualified != 0 {
+		t.Fatalf("coexisting %d dyadic scales stats = %+v, want ActiveSlots=%d Evictions=0 Disqualified=0",
+			len(fracScales), st, len(fracScales))
+	}
+	boundsRate := float64(st.BoundsHits) / float64(st.BoundsHits+st.BoundsMisses)
+	keyRate := float64(st.KeyHits) / float64(st.KeyHits+st.KeyMisses)
+	if boundsRate <= 0.99 || keyRate <= 0.99 {
+		t.Fatalf("hit rates below 99%%: bounds=%.4f key=%.4f stats=%+v", boundsRate, keyRate, st)
+	}
+}
+
+func TestDerivedCacheScaleRejectionAndSlowPathCounterexamples(t *testing.T) {
+	solid := Paint{Color: scene.Color{R: 0.7, G: 0.3, B: 0.2, A: 1}}
+	rejected := []struct {
+		name  string
+		scale float64
+		fx    float32
+		tx    float64
+	}{
+		{name: "nan", scale: math.NaN(), fx: 1, tx: 0},
+		{name: "pos_inf", scale: math.Inf(1), fx: 1, tx: 0},
+		{name: "neg_inf", scale: math.Inf(-1), fx: 1, tx: 0},
+		{name: "zero", scale: 0, fx: 1, tx: 0},
+		{name: "neg_zero", scale: math.Copysign(0, -1), fx: 1, tx: 0},
+		{name: "negative_dyadic", scale: -1.25, fx: 1, tx: 0},
+		{name: "over_max_2p18", scale: float64(1<<18) + 1, fx: 1, tx: 0},
+		{name: "non_dyadic_140_120", scale: 140.0 / 120.0, fx: 3, tx: 5},
+		{name: "non_dyadic_1_3", scale: 1.3, fx: 3, tx: 5},
+		{name: "sub_grid_2_minus_33", scale: math.Exp2(-33), fx: 4, tx: 0},
+		// ARM64 FMADDD vs FMULD+FADDD counterexamples (> 29 significand bits).
+		{name: "fma_1_plus_2_minus_32", scale: 1 + math.Exp2(-32), fx: float32(1 + math.Exp2(-23)), tx: -1},
+		{name: "fma_2197360685520_2_minus_32", scale: 2197360685520 * math.Exp2(-32), fx: float32(8394955 * math.Exp2(-32)), tx: -1},
+	}
+
+	for i, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if isSafeDerivedScale(tc.scale) {
+				t.Fatalf("isSafeDerivedScale(%g) = true, want false", tc.scale)
+			}
+			c := NewPathDerivedCache()
+			c.SetMinVerbs(4)
+			p := NewPathCap(6, 12)
+			p.MoveTo(tc.fx, 1)
+			p.LineTo(tc.fx+2, 3)
+			p.LineTo(tc.fx+4, 2)
+			p.LineTo(tc.fx+6, 5)
+			p.Close()
+			op := Operation{
+				Path:         &p,
+				Transform:    Transform{Scale: tc.scale, DX: tc.tx, DY: 0},
+				FillRule:     FillNonZero,
+				Paint:        solid,
+				Tolerance:    0.25,
+				DerivedCache: c,
+				PathID:       uint64(500 + i),
+			}
+			r := image.Rect(-16, -16, 64, 64)
+			assertOpMatchesUncached(t, tc.name, op, r)
+			st := c.Stats()
+			// Bounds returns early on !Transform.Finite() before consulting DerivedCache.
+			wantBoundsFB := uint64(1)
+			if !finite(tc.scale) {
+				wantBoundsFB = 0
+			}
+			if st.ActiveSlots != 0 || st.BoundsFallbacks != wantBoundsFB || st.KeyFallbacks != 2 {
+				t.Fatalf("%s stats = %+v, want ActiveSlots=0 BoundsFallbacks=%d KeyFallbacks=2", tc.name, st, wantBoundsFB)
+			}
+		})
+	}
+
+	t.Run("scale_exact_max_2p18_allowed", func(t *testing.T) {
+		sc := float64(1 << 18)
+		if !isSafeDerivedScale(sc) {
+			t.Fatalf("isSafeDerivedScale(2^18) = false, want true")
+		}
+		c := NewPathDerivedCache()
+		c.SetMinVerbs(4)
+		p := NewPathCap(5, 10)
+		p.MoveTo(0, 0)
+		p.LineTo(float32(math.Exp2(-18)), 0)
+		p.LineTo(float32(math.Exp2(-18)), float32(math.Exp2(-18)))
+		p.LineTo(0, float32(math.Exp2(-18)))
+		p.Close()
+		op := Operation{
+			Path:         &p,
+			Transform:    Transform{Scale: sc, DX: 10, DY: 20},
+			FillRule:     FillNonZero,
+			Paint:        solid,
+			Tolerance:    0.25,
+			DerivedCache: c,
+			PathID:       600,
+		}
+		r := image.Rect(0, 0, 64, 64)
+		assertOpMatchesUncached(t, "scale_2p18_cold", op, r)
+		before := c.Stats()
+		assertOpMatchesUncached(t, "scale_2p18_hit", op, r)
+		after := c.Stats()
+		if after.BoundsHits != before.BoundsHits+1 || after.KeyHits != before.KeyHits+2 {
+			t.Fatalf("scale=2^18 failed to hit: before=%+v after=%+v", before, after)
+		}
+	})
+
+	t.Run("scale_2_625_point_disqualification", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			x    float32
+		}{
+			{name: "subgrid_2_minus_31", x: float32(math.Exp2(-31))},
+			{name: "overflow_2_17", x: float32(1 << 17)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewPathDerivedCache()
+				c.SetMinVerbs(4)
+				p := NewPathCap(5, 10)
+				p.MoveTo(0, 0)
+				p.LineTo(tc.x, 1)
+				p.LineTo(tc.x, 2)
+				p.LineTo(0, 2)
+				p.Close()
+				op := Operation{
+					Path:         &p,
+					Transform:    Transform{Scale: 2.625, DX: 0, DY: 0},
+					FillRule:     FillNonZero,
+					Paint:        solid,
+					Tolerance:    0.25,
+					DerivedCache: c,
+					PathID:       610,
+				}
+				r := image.Rect(0, 0, 64, 64)
+				assertOpMatchesUncached(t, tc.name+"_cold", op, r)
+				stCold := c.Stats()
+				if stCold.Disqualified != 1 {
+					t.Fatalf("%s expected Disqualified=1, got %+v", tc.name, stCold)
+				}
+				before := c.Stats()
+				assertOpMatchesUncached(t, tc.name+"_repeat", op, r)
+				after := c.Stats()
+				if after.BoundsFallbacks != before.BoundsFallbacks+1 || after.KeyFallbacks != before.KeyFallbacks+2 {
+					t.Fatalf("%s repeat expected fallbacks: before=%+v after=%+v", tc.name, before, after)
+				}
+			})
 		}
 	})
 }

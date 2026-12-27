@@ -950,7 +950,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		regConn := dialPrivateBus(t, regAddr)
 		staleRegCall := &dbus.Call{ResponseSequence: 11}
 		lReg := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, owner: ":1.1", ownerSeq: 5, readCall: staleRegCall, ready: true, count: 1, dirty: true}
+		lReg.reg = registryWatcher{conn: &managedDBusConn{conn: regConn}, queue: regQueue, owner: ":1.1", ownerSeq: 5, readCall: staleRegCall, ready: true, count: 1, dirty: true}
 		regQueue.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
 		lReg.onRegReply(staleRegCall)
 		if lReg.reg.owner != "" || lReg.reg.ownerSeq != 10 || lReg.reg.eventsSeq != 0 || lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil || lReg.reg.dirty {
@@ -962,7 +962,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		sessConn := dialPrivateBus(t, sessAddr)
 		oldPropCall := &dbus.Call{ResponseSequence: 21}
 		lProp := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lProp.sess = sessionWatcher{conn: sessConn, queue: sessQueue, owner: ":1.5", ownerSeq: 10, propSeq: 15, prop: rpcRetrySlot{call: oldPropCall}}
+		lProp.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, queue: sessQueue, owner: ":1.5", ownerSeq: 10, propSeq: 15, prop: rpcRetrySlot{call: oldPropCall}}
 		sessQueue.DeliverSignal("", "", &dbus.Signal{
 			Sequence: 20, Sender: ":1.5", Path: a11yBusPath, Name: propsChangedSignal,
 			Body: []any{a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"}},
@@ -981,7 +981,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		addrQueue := &portalSignals{wake: make(chan struct{}, 1)}
 		oldAddrCall := &dbus.Call{ResponseSequence: 31}
 		lAddr := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lAddr.sess = sessionWatcher{conn: sessConn, queue: addrQueue, owner: ":1.5", ownerSeq: 10, addr: rpcRetrySlot{call: oldAddrCall}}
+		lAddr.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, queue: addrQueue, owner: ":1.5", ownerSeq: 10, addr: rpcRetrySlot{call: oldAddrCall}}
 		addrQueue.DeliverSignal("", "", &dbus.Signal{
 			Sequence: 30, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, ":1.5", ""},
 		})
@@ -1054,7 +1054,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 			genCtx: t.Context(),
 			myGen:  1,
 			reg: registryWatcher{
-				conn:        regConn,
+				conn:        &managedDBusConn{conn: regConn},
 				queue:       &portalSignals{wake: make(chan struct{}, 1)},
 				owner:       ":1.999999",
 				ownerSeq:    12,
@@ -1287,7 +1287,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		l := &watcherLoop{w: wWB, genCtx: t.Context(), myGen: 1}
 		l.reg.backoffTimer.start(time.Second)
 		defer l.reg.backoffTimer.stop()
-		l.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addr: rpcRetrySlot{call: emptyCall}}
+		l.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, owner: ":1.1", addr: rpcRetrySlot{call: emptyCall}}
 		l.onAddrReply(emptyCall)
 		if !l.needAddr() || l.sess.addr.retryPending() || wbRetryCalls.Load() != 0 {
 			t.Fatalf("empty addr reply armed retry while reg backing off: needAddr=%v retry=%v calls=%d", l.needAddr(), l.sess.addr.retryPending(), wbRetryCalls.Load())
@@ -1464,7 +1464,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		wAddr.subs[1] = &atspiSub{ctx: fullCtx, compatRegistryOnly: false, wake: make(chan struct{}, 1)}
 		cAddr := newFailedCall(noReply)
 		lAddr := &watcherLoop{w: wAddr, genCtx: t.Context(), myGen: 1}
-		lAddr.sess = sessionWatcher{conn: sessConn, owner: ":1.1", ready: true, isEnabled: false, addr: rpcRetrySlot{call: cAddr}}
+		lAddr.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, owner: ":1.1", ready: true, isEnabled: false, addr: rpcRetrySlot{call: cAddr}}
 		lAddr.onAddrReply(cAddr)
 		if lAddr.sess.addr.retryPending() || addrRetryCalls.Load() != 0 {
 			t.Fatalf("addr failure after compat exit armed retry: pending=%v calls=%d", lAddr.sess.addr.retryPending(), addrRetryCalls.Load())
@@ -1478,7 +1478,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		cancelGen()
 		cAddr2 := newFailedCall(noReply)
 		lAddrCancelled := &watcherLoop{w: wAddr, genCtx: cancelledGen, myGen: 1}
-		lAddrCancelled.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addr: rpcRetrySlot{call: cAddr2}}
+		lAddrCancelled.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, owner: ":1.1", addr: rpcRetrySlot{call: cAddr2}}
 		lAddrCancelled.onAddrReply(cAddr2)
 		if lAddrCancelled.sess.addr.retryPending() || addrRetryCalls.Load() != 0 {
 			t.Fatalf("cancelled genCtx armed addr retry: pending=%v calls=%d", lAddrCancelled.sess.addr.retryPending(), addrRetryCalls.Load())
@@ -1492,7 +1492,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		wProp.subs[1] = &atspiSub{ctx: compatCtx, compatRegistryOnly: true, wake: make(chan struct{}, 1)}
 		cProp := newFailedCall(noReply)
 		lProp := &watcherLoop{w: wProp, genCtx: t.Context(), myGen: 1}
-		lProp.sess = sessionWatcher{conn: sessConn, owner: ":1.1", prop: rpcRetrySlot{call: cProp}}
+		lProp.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, owner: ":1.1", prop: rpcRetrySlot{call: cProp}}
 		lProp.onPropReply(cProp)
 		if lProp.needSession() || lProp.sess.prop.retryPending() || propRetryCalls.Load() != 0 {
 			t.Fatalf("prop failure after full exit armed retry: needSession=%v pending=%v calls=%d", lProp.needSession(), lProp.sess.prop.retryPending(), propRetryCalls.Load())
@@ -1502,7 +1502,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		wProp.subs[2] = &atspiSub{ctx: fullCtx, compatRegistryOnly: false, wake: make(chan struct{}, 1)}
 		cProp2 := newFailedCall(noReply)
 		lPropCancelled := &watcherLoop{w: wProp, genCtx: cancelledGen, myGen: 1}
-		lPropCancelled.sess = sessionWatcher{conn: sessConn, owner: ":1.1", prop: rpcRetrySlot{call: cProp2}}
+		lPropCancelled.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, owner: ":1.1", prop: rpcRetrySlot{call: cProp2}}
 		lPropCancelled.onPropReply(cProp2)
 		if lPropCancelled.sess.prop.retryPending() || propRetryCalls.Load() != 0 {
 			t.Fatalf("cancelled genCtx armed prop retry: pending=%v calls=%d", lPropCancelled.sess.prop.retryPending(), propRetryCalls.Load())
@@ -1626,7 +1626,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		sessConn := dialPrivateBus(t, sessAddr)
 		queue := &portalSignals{wake: make(chan struct{}, 1)}
 		l := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1, hasFull: true}
-		l.sess = sessionWatcher{conn: sessConn, queue: queue, ownerSeq: 5}
+		l.sess = sessionWatcher{conn: &managedDBusConn{conn: sessConn}, queue: queue, ownerSeq: 5}
 		queue.DeliverSignal("", "", &dbus.Signal{
 			Sequence: 6, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, "", ":1.99"},
 		})

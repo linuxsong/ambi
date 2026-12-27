@@ -207,6 +207,7 @@ func TestDefaultAndResolveExclusiveLockPath(t *testing.T) {
 }
 
 func TestResolveLockWait(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	loadWait := func(extra ...string) (time.Duration, error) {
 		env := append([]string{
@@ -245,6 +246,7 @@ func TestResolveLockWait(t *testing.T) {
 }
 
 func TestExclusiveLockMutualExclusionAndMetadata(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -357,6 +359,7 @@ func TestExclusiveLockMutualExclusionAndMetadata(t *testing.T) {
 }
 
 func TestSharedLocksConcurrentAndMutuallyExclusiveWithEx(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -417,6 +420,7 @@ func TestSharedLocksConcurrentAndMutuallyExclusiveWithEx(t *testing.T) {
 }
 
 func TestExclusiveLockBoundedWaitSucceedsOnRelease(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -437,6 +441,7 @@ func TestExclusiveLockBoundedWaitSucceedsOnRelease(t *testing.T) {
 }
 
 func TestLockFDNotInheritedByChildProcess(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -464,12 +469,18 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 		_ = f.Close()
 	}
 
-	next, err := AcquireLock(lockPath, true, LockMeta{Step: "next"}, 0, &buf)
+	// Under parallel tests, an unrelated goroutine's fork()->execve() window can
+	// briefly hold a duplicate of the O_CLOEXEC FD until execve closes it. Poll
+	// briefly instead of probing once with wait=0, then assert child is still
+	// alive so a real FD leak to the 30s-sleeping child still fails deterministically.
+	next, err := acquireLockWith(lockPath, true, LockMeta{Step: "next"}, 2*time.Second, 20*time.Millisecond, &buf, time.Now, nil)
 	if err != nil {
 		t.Fatalf("child inherited lock FD after parent closed fd: %v", err)
 	}
 	next.Release()
-	_ = child.Process.Kill()
+	if err := child.Process.Kill(); err != nil {
+		t.Fatalf("child exited before verifying lock release: %v", err)
+	}
 	_ = child.Wait()
 }
 
@@ -530,6 +541,7 @@ func TestExternalLockDirPreservesPermissionsAndDefaultPrivateLocksDown(t *testin
 }
 
 func TestResolveRunnerLockWait(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if got, err := resolveRunnerLockWait(nil); err != nil || got != 10*time.Minute {
 		t.Fatalf("nil cfg resolveRunnerLockWait = (%s, %v), want 10m", got, err)
@@ -566,6 +578,7 @@ func TestResolveRunnerLockWait(t *testing.T) {
 }
 
 func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires file flock")
 	}
@@ -654,6 +667,7 @@ func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
 }
 
 func TestLockBusyErrorWrapping(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires kernel file locks")
 	}
@@ -696,6 +710,7 @@ func TestLockBusyErrorWrapping(t *testing.T) {
 }
 
 func TestDowngradeToSharedAtomicEntryCancelAndNonAtomicPaths(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires kernel file locks")
 	}

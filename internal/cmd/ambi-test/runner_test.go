@@ -17,6 +17,7 @@ import (
 )
 
 func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "internal", "cmd", "ambi-test", "gotest.go")
 	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
@@ -67,6 +68,7 @@ func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
 }
 
 func TestRunnerSkipsMissingUnmountedPackageDirs(t *testing.T) {
+	t.Parallel()
 	cfg, err := LoadConfig(DefaultManifest(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +118,7 @@ func TestRunnerSkipsMissingUnmountedPackageDirs(t *testing.T) {
 }
 
 func TestLinuxWPEBridgeKeepsNativeGroups(t *testing.T) {
+	t.Parallel()
 	cmd := []string{"scripts/linux/container-test.sh", "all"}
 	for _, tc := range []struct {
 		changed []string
@@ -141,6 +144,7 @@ func TestLinuxWPEBridgeKeepsNativeGroups(t *testing.T) {
 }
 
 func TestBenchStepTimeoutOverridesZeroExit(t *testing.T) {
+	t.Parallel()
 	ctx := &stepContext{tier: TierStage, logDir: t.TempDir()}
 	var out bytes.Buffer
 	r := &Runner{Config: &Config{}, Stdout: &out}
@@ -155,6 +159,7 @@ func TestBenchStepTimeoutOverridesZeroExit(t *testing.T) {
 }
 
 func TestCleanupStackPushScopedConcurrencyAndIdempotency(t *testing.T) {
+	t.Parallel()
 	// 1. Nil stack returns a once-wrapped normal cleanup.
 	var nilStack *cleanupStack
 	nilRuns := 0
@@ -252,6 +257,7 @@ func TestCleanupStackPushScopedConcurrencyAndIdempotency(t *testing.T) {
 }
 
 func TestSignalHandlerClaimAndFinish(t *testing.T) {
+	t.Parallel()
 	// 1. Claimed window ignores first signal for cleanup, exits on second signal.
 	h := &signalHandler{sigCh: make(chan os.Signal, 2), doneCh: make(chan struct{})}
 	var stack cleanupStack
@@ -327,6 +333,7 @@ func TestSignalHandlerClaimAndFinish(t *testing.T) {
 }
 
 func TestHoldExclusiveLockCancelExitsImmediately(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires kernel file locks")
 	}
@@ -363,6 +370,7 @@ func TestHoldExclusiveLockCancelExitsImmediately(t *testing.T) {
 }
 
 func TestDailyFirstRunDoesNotWriteBenchBaseUntilFinish(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	cfg, err := LoadConfig(DefaultManifest(), []string{
 		"HOME=" + stateDir,

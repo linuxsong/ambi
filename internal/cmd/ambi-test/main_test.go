@@ -25,6 +25,7 @@ import (
 )
 
 func TestLoadConfigPrecedenceAndSanitize(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	localConf := filepath.Join(dir, "test.conf")
 	content := `
@@ -110,6 +111,7 @@ AMBI_WGPU_LIB=/opt/libwgpu.dylib
 }
 
 func TestParseLocalConfigRejectsOldBashSyntax(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		body string
@@ -129,6 +131,7 @@ func TestParseLocalConfigRejectsOldBashSyntax(t *testing.T) {
 }
 
 func TestLoadConfigRejectsUnknownLocalKey(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	localConf := filepath.Join(dir, "test.conf")
 	if err := os.WriteFile(localConf, []byte("AMBI_TEST_MAX_AGE=12\n"), 0o644); err != nil {
@@ -144,6 +147,7 @@ func TestLoadConfigRejectsUnknownLocalKey(t *testing.T) {
 }
 
 func TestLoadConfigUnknownPolicy(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_, err := LoadConfig(DefaultManifest(), []string{
 		"HOME=" + dir,
@@ -156,6 +160,7 @@ func TestLoadConfigUnknownPolicy(t *testing.T) {
 }
 
 func TestEvalConcurrencyNineCases(t *testing.T) {
+	t.Parallel()
 	re := regexp.MustCompile(DefaultRacePattern)
 	workFiles := map[string]string{
 		"docs/DECISIONS.md":          "plain doc\n",
@@ -218,6 +223,7 @@ func TestEvalConcurrencyNineCases(t *testing.T) {
 }
 
 func TestEvalGUINineCases(t *testing.T) {
+	t.Parallel()
 	osPats := map[string][]string{
 		"darwin":  DefaultGUIPathsDarwin,
 		"linux":   DefaultGUIPathsLinux,
@@ -263,6 +269,7 @@ func TestEvalGUINineCases(t *testing.T) {
 }
 
 func TestSummarizeAndNormalizeExitCodes(t *testing.T) {
+	t.Parallel()
 	if c, l := NormalizeExitCode(0); c != 0 || l != "pass" {
 		t.Fatalf("NormalizeExitCode(0) = (%d, %q)", c, l)
 	}
@@ -295,6 +302,7 @@ func TestSummarizeAndNormalizeExitCodes(t *testing.T) {
 }
 
 func TestDailyStatusAndAcceptBench(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	now := time.Unix(1_700_000_000, 0)
 	cfg, err := LoadConfig(DefaultManifest(), []string{"HOME=" + stateDir, "AMBI_TEST_STEPS_DAILY=race notify bench"})
@@ -350,6 +358,7 @@ func TestDailyStatusAndAcceptBench(t *testing.T) {
 }
 
 func TestDailyCoverageSettings(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	plan := func(extra ...string) dailyPlan {
 		t.Helper()
@@ -376,6 +385,7 @@ func TestDailyCoverageSettings(t *testing.T) {
 }
 
 func TestShouldAdvanceLastPass(t *testing.T) {
+	t.Parallel()
 	planned := []string{"race", "metrics", "notify", "fuzz-explore", "bench"}
 	allPass := []StepResult{
 		{Name: "race", Code: 0},
@@ -401,6 +411,7 @@ func TestShouldAdvanceLastPass(t *testing.T) {
 }
 
 func TestResolveStepsPoliciesAndCustom(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stateDir := filepath.Join(dir, "state")
 
@@ -447,6 +458,7 @@ func TestResolveStepsPoliciesAndCustom(t *testing.T) {
 }
 
 func TestListJSON(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
 	rc := runCLI([]string{"list", "-json"}, []string{
@@ -524,6 +536,7 @@ func TestListJSON(t *testing.T) {
 }
 
 func TestRunnerKeepGoingAndDailyStateInGitRepo(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepoWithMetrics(t)
 	stateDir := t.TempDir()
 
@@ -685,6 +698,7 @@ func TestRunnerKeepGoingAndDailyStateInGitRepo(t *testing.T) {
 }
 
 func TestFormatShellEnvRoundTripInBash(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
@@ -791,6 +805,7 @@ func initTestGitRepoWithMetrics(t *testing.T) string {
 }
 
 func TestRunnerStageRaceScopeAndMetricsDiscovery(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepoWithMetrics(t)
 	stateDir := t.TempDir()
 
@@ -1003,6 +1018,7 @@ func TestRunnerStageRaceScopeAndMetricsDiscovery(t *testing.T) {
 }
 
 func TestRunnerProfileOverheadExclusiveLock(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -1074,6 +1090,7 @@ func TestRunnerProfileOverheadExclusiveLock(t *testing.T) {
 }
 
 func TestRunnerLoadsStep(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires process spawning")
 	}
@@ -1127,6 +1144,7 @@ func TestRunnerLoadsStep(t *testing.T) {
 }
 
 func TestLinkThirdPartyFallbackToMainRepo(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("symlink test uses Unix symlinks without elevated privilege")
 	}
@@ -1255,6 +1273,7 @@ func TestLinkThirdPartyFallbackToMainRepo(t *testing.T) {
 }
 
 func TestCleanupStackConcurrentLIFOAndIdempotent(t *testing.T) {
+	t.Parallel()
 	// Edge checks on nil stack / nil fn must not panic.
 	var nilStack *cleanupStack
 	nilStack.push(func() {})()
@@ -1309,6 +1328,7 @@ func TestCleanupStackConcurrentLIFOAndIdempotent(t *testing.T) {
 }
 
 func TestDefaultFuzzTestsStaticGuard(t *testing.T) {
+	t.Parallel()
 	fuzzRe := regexp.MustCompile(DefaultFuzzTests)
 	uiDir := filepath.Join("..", "..", "..", "ui")
 	entries, err := os.ReadDir(uiDir)
@@ -1406,6 +1426,7 @@ func TestDefaultFuzzTestsStaticGuard(t *testing.T) {
 }
 
 func TestInputInjectionLinuxGUIGroups(t *testing.T) {
+	t.Parallel()
 	step, ok := findStep(DefaultManifest(), "gui-if-touched")
 	if !ok {
 		t.Fatal("missing gui-if-touched")
@@ -1429,6 +1450,7 @@ func TestInputInjectionLinuxGUIGroups(t *testing.T) {
 }
 
 func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
+	t.Parallel()
 	osPats := map[string][]string{
 		"darwin":  DefaultGUIPathsDarwin,
 		"linux":   DefaultGUIPathsLinux,
@@ -1588,6 +1610,7 @@ func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
 }
 
 func TestDefaultBenchGroupsValidation(t *testing.T) {
+	t.Parallel()
 	if len(DefaultBenchGroups) != 27 {
 		t.Fatalf("len(DefaultBenchGroups) = %d, want 27", len(DefaultBenchGroups))
 	}
@@ -1681,6 +1704,7 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 }
 
 func TestProbeHostReadOnlyAllPaths(t *testing.T) {
+	t.Parallel()
 	fakeStat := func(files map[string]int64) func(string) (os.FileInfo, error) {
 		return func(p string) (os.FileInfo, error) {
 			sz, ok := files[filepath.ToSlash(p)]
@@ -1808,6 +1832,7 @@ func TestProbeHostReadOnlyAllPaths(t *testing.T) {
 // DOCKER_HOST or DOCKER_CONTEXT, else the dedicated colima instance when its
 // profile exists, else docker's current context; and it needs enough memory.
 func TestProbeLinuxContainerHost(t *testing.T) {
+	t.Parallel()
 	const profile = "/home/u/.colima/ambi-atspi/colima.yaml"
 	const ambiHost = "DOCKER_HOST=unix:///home/u/.colima/ambi-atspi/docker.sock"
 	enough := strconv.FormatInt(minDockerMemoryMiB<<20, 10) + "\n"
@@ -1982,6 +2007,7 @@ func TestProbeHostRespectsSanitizedConfigEnv(t *testing.T) {
 }
 
 func TestResolveStepsForcesBenchBeforeGUI(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stateDir := filepath.Join(dir, "state")
 
@@ -2024,6 +2050,7 @@ func TestResolveStepsForcesBenchBeforeGUI(t *testing.T) {
 }
 
 func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires file flock")
 	}
@@ -2322,6 +2349,7 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 }
 
 func TestShellHelpersNativeDepsAndContainerPrune(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
@@ -2563,6 +2591,7 @@ esac
 }
 
 func TestLoadConfigBlocksUnattendedReinstallAndCanonicalizesVMDir(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// Verify AMBI_VM_REINSTALL is always stripped even when listed in AMBI_TEST_KEEP_ENV.
 	cfg, err := LoadConfig(DefaultManifest(), []string{
@@ -2603,6 +2632,7 @@ func TestLoadConfigBlocksUnattendedReinstallAndCanonicalizesVMDir(t *testing.T) 
 }
 
 func TestRunnerGUIFlushesPerHostLogAndReportsWriteErrors(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	stateDir := t.TempDir()
 	cfg, err := LoadConfig(DefaultManifest(), []string{
@@ -2657,6 +2687,7 @@ func TestRunnerGUIFlushesPerHostLogAndReportsWriteErrors(t *testing.T) {
 }
 
 func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
@@ -2705,6 +2736,7 @@ func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
 }
 
 func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
@@ -2712,14 +2744,15 @@ func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseEnv := make([]string, 0, len(os.Environ())+4)
+	baseEnv := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "AMBI_CHECK_") {
+		if strings.HasPrefix(kv, "AMBI_CHECK_") || strings.HasPrefix(kv, "AMBI_TEST_STATE_DIR=") {
 			continue
 		}
 		baseEnv = append(baseEnv, kv)
 	}
 	baseEnv = append(baseEnv,
+		"AMBI_TEST_STATE_DIR="+t.TempDir(),
 		"AMBI_CHECK_DRYRUN=1",
 		"AMBI_CHECK_ONLY_MATRIX=1",
 		"AMBI_CHECK_JOBS=1",
@@ -2758,6 +2791,7 @@ func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
 // Results are recorded only when no signal interrupted the run, and a signal
 // that arrives while they are recorded waits for them.
 func TestSignalHandlerFinishGate(t *testing.T) {
+	t.Parallel()
 	h := &signalHandler{}
 	ran := false
 	if !h.finish(func() { ran = true }) || !ran {
@@ -2781,6 +2815,7 @@ func TestSignalHandlerFinishGate(t *testing.T) {
 // through a symlink, as AMBI_TEST_REV's temporary worktree is on macOS
 // (/var -> /private/var); otherwise bench skips every group.
 func TestEvalDepsOfThroughSymlinkedPath(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")
 	}
@@ -2830,6 +2865,7 @@ func TestEvalDepsOfFailsWhenClosureMissesThePackage(t *testing.T) {
 }
 
 func TestRemoveSessionContainersByLabel(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg, err := LoadConfig(DefaultManifest(), []string{
 		"HOME=" + dir,
@@ -2890,6 +2926,7 @@ func TestRemoveSessionContainersByLabel(t *testing.T) {
 // TestContainerAndVMScriptsWithMocks runs container-test.sh and vm-test.sh
 // against mock docker, QEMU and ambi-dependencies binaries.
 func TestContainerAndVMScriptsWithMocks(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the scripts run on macOS and Linux hosts")
 	}
@@ -3002,25 +3039,136 @@ func main() {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
+	// Pre-populate untracked native libraries before launching parallel subtests
+	// so mainRepo stays strictly read-only; subtests needing no third_party clone mainRepo.
+	for _, rel := range []string{
+		"wgpu/linux-arm64/libwgpu_native.so", "accesskit/linux-arm64/libaccesskit.so",
+		"wgpu/linux-amd64/libwgpu_native.so", "accesskit/linux-amd64/libaccesskit.so",
+	} {
+		writeRepoFile("third_party/"+rel, "lib:"+rel, 0o644)
+	}
+	for _, rel := range []string{
+		"wgpu/windows-amd64/wgpu_native.dll",
+		"webview2/windows-amd64/WebView2Loader.dll",
+		"accesskit/windows-amd64/accesskit.dll",
+		"accesskit/windows-amd64/VERSION",
+	} {
+		writeRepoFile("third_party/"+rel, "dll:"+rel, 0o644)
+	}
 	wtDir := filepath.Join(t.TempDir(), "wt")
 	if out, err := exec.Command("git", "-C", mainRepo, "worktree", "add", "--detach", "-q", wtDir, "HEAD").CombinedOutput(); err != nil {
 		t.Fatalf("worktree add: %v\n%s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command("git", "-C", mainRepo, "worktree", "remove", "--force", wtDir).Run() })
 
-	mockRoot := t.TempDir()
-	mockBin := filepath.Join(mockRoot, "bin")
-	dockerLog := filepath.Join(mockRoot, "docker.log")
-	extractRoot := filepath.Join(mockRoot, "extracted")
-	writeMock := func(name, body string) {
-		if err := os.MkdirAll(mockBin, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(mockBin, name), []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
-			t.Fatal(err)
+	// Build a minimal real flock tool so run.lock semantics run hermetically on macOS and Linux.
+	flockSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(flockSrc, "go.mod"), []byte("module flockmock\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flockSrc, "main.go"), []byte(`package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+func recordLock(fd int) {
+	logPath := os.Getenv("MOCK_FLOCK_LOG")
+	root := os.Getenv("MOCK_FLOCK_ROOT")
+	if logPath == "" || root == "" {
+		return
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return
+	}
+	for _, name := range []string{"sweep.lock", "run.lock"} {
+		if fi, err := os.Stat(filepath.Join(root, name)); err == nil {
+			if pst, ok := fi.Sys().(*syscall.Stat_t); ok && pst.Dev == st.Dev && pst.Ino == st.Ino {
+				if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+					_, _ = f.WriteString(name + "\n")
+					_ = f.Close()
+				}
+				return
+			}
 		}
 	}
-	writeMock("docker", `set -euo pipefail
+}
+
+func main() {
+	nonblock := false
+	waitSec := 0
+	var fdArg string
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-n":
+			nonblock = true
+		case "-w":
+			if i+1 < len(args) {
+				waitSec, _ = strconv.Atoi(args[i+1])
+				i++
+			}
+		default:
+			fdArg = args[i]
+		}
+	}
+	fd, err := strconv.Atoi(fdArg)
+	if err != nil {
+		os.Exit(1)
+	}
+	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+	for {
+		if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+			recordLock(fd)
+			return
+		}
+		if nonblock || time.Now().After(deadline) {
+			os.Exit(1)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flockBin := filepath.Join(t.TempDir(), "flock")
+	flockBuild := exec.Command("go", "build", "-o", flockBin, ".")
+	flockBuild.Dir = flockSrc
+	if out, err := flockBuild.CombinedOutput(); err != nil {
+		t.Fatalf("build mock flock: %v\n%s", err, out)
+	}
+	// Verify uname -m inference and Linux RAM+swap threshold with isolated mock uname.
+	unameBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(unameBin, "uname"), []byte(`#!/usr/bin/env bash
+case "${1:-}" in
+  -s) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
+  -m) printf '%s\n' "${MOCK_UNAME_M:-x86_64}" ;;
+  *) /usr/bin/uname "$@" ;;
+esac
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	colimaHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(colimaHome, ".colima", "ambi-atspi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(colimaHome, ".colima", "ambi-atspi", "colima.yaml"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ambiHost := "unix://" + filepath.Join(colimaHome, ".colima", "ambi-atspi", "docker.sock")
+	goExe, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testGoCache := t.TempDir()
+	unattended := []string{"AMBI_TEST_UNATTENDED=1", "AMBI_TEST_SESSION=sess-1"}
+	const mockDockerScript = `set -euo pipefail
 printf '%s\n' "$*" >>"$MOCK_DOCKER_LOG"
 case "$1" in
   info)
@@ -3190,883 +3338,848 @@ exit ${MOCK_DOCKER_RUN_EXIT:-1}" bash "$group" "${MOCK_CONTAINER_CGROUP_OOM:-${p
     exit "${MOCK_DOCKER_RUN_EXIT:-0}"
     ;;
 esac
-`)
-	// Build a minimal real flock tool so run.lock semantics run hermetically on macOS and Linux.
-	flockSrc := t.TempDir()
-	if err := os.WriteFile(filepath.Join(flockSrc, "go.mod"), []byte("module flockmock\n\ngo 1.24\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(flockSrc, "main.go"), []byte(`package main
+`
 
-import (
-	"os"
-	"path/filepath"
-	"strconv"
-	"syscall"
-	"time"
-)
+	type subHarness struct {
+		mockRoot    string
+		mockBin     string
+		dockerLog   string
+		extractRoot string
+		unamePath   string
+		writeMock   func(name, body string)
+		writeDir    func(dir, name, body string)
+		writeMem    func(memMiB, swapMiB int64) string
+		runInRepo   func(repoDir, bashBin, script string, args, env []string) (int, string)
+		runWithBash func(bashBin, script string, args, env []string) (int, string)
+		run         func(script string, args, env []string) (int, string)
+	}
+	newSubHarness := func(t *testing.T) subHarness {
+		t.Helper()
+		subMockRoot := t.TempDir()
+		subMockBin := filepath.Join(subMockRoot, "bin")
+		dockerLog := filepath.Join(subMockRoot, "docker.log")
+		extractRoot := filepath.Join(subMockRoot, "extracted")
+		if err := os.MkdirAll(subMockBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(flockBin, filepath.Join(subMockBin, "flock")); err != nil {
+			t.Fatal(err)
+		}
+		writeDir := func(dir, name, body string) {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeMock := func(name, body string) {
+			writeDir(subMockBin, name, body)
+		}
+		writeMock("docker", mockDockerScript)
+		writeMem := func(memMiB, swapMiB int64) string {
+			p := filepath.Join(t.TempDir(), "meminfo")
+			content := fmt.Sprintf("MemTotal: %d kB\nSwapTotal: %d kB\n", memMiB*1024, swapMiB*1024)
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		runInRepo := func(repoDir, bashBin, script string, args, env []string) (int, string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bashBin, append([]string{filepath.Join(repoDir, filepath.FromSlash(script))}, args...)...)
+			cmd.WaitDelay = 5 * time.Second
+			cmd.Dir = t.TempDir()
+			cmd.Env = append([]string{
+				"PATH=" + subMockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + t.TempDir(),
+				"TMPDIR=" + t.TempDir(),
+				"GOCACHE=" + testGoCache,
+				"GOFLAGS=-mod=mod",
+				"AMBI_PROC_MEMINFO=/nonexistent",
+				"MOCK_DOCKER_LOG=" + dockerLog,
+				"MOCK_EXTRACT_ROOT=" + extractRoot,
+				"AMBI_VM_TIMEOUT=60",
+			}, env...)
+			out, err := cmd.CombinedOutput()
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				return exitErr.ExitCode(), string(out)
+			}
+			if err != nil {
+				t.Fatalf("run %s (%s): %v", script, bashBin, err)
+			}
+			return 0, string(out)
+		}
+		runWithBash := func(bashBin, script string, args, env []string) (int, string) {
+			return runInRepo(wtDir, bashBin, script, args, env)
+		}
+		return subHarness{
+			mockRoot:    subMockRoot,
+			mockBin:     subMockBin,
+			dockerLog:   dockerLog,
+			extractRoot: extractRoot,
+			unamePath:   "PATH=" + unameBin + string(os.PathListSeparator) + subMockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			writeMock:   writeMock,
+			writeDir:    writeDir,
+			writeMem:    writeMem,
+			runInRepo:   runInRepo,
+			runWithBash: runWithBash,
+			run: func(script string, args, env []string) (int, string) {
+				return runWithBash("bash", script, args, env)
+			},
+		}
+	}
 
-func recordLock(fd int) {
-	logPath := os.Getenv("MOCK_FLOCK_LOG")
-	root := os.Getenv("MOCK_FLOCK_ROOT")
-	if logPath == "" || root == "" {
-		return
-	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		return
-	}
-	for _, name := range []string{"sweep.lock", "run.lock"} {
-		if fi, err := os.Stat(filepath.Join(root, name)); err == nil {
-			if pst, ok := fi.Sys().(*syscall.Stat_t); ok && pst.Dev == st.Dev && pst.Ino == st.Ino {
-				if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-					_, _ = f.WriteString(name + "\n")
-					_ = f.Close()
+	t.Run("container_probes_and_staging", func(st *testing.T) {
+		st.Parallel()
+		h := newSubHarness(st)
+		dockerLog, extractRoot, run := h.dockerLog, h.extractRoot, h.run
+		if rc, out := run("scripts/linux/container-test.sh", []string{"prepare"}, unattended); rc != 2 {
+			st.Fatalf("unattended prepare rc=%d, want 2\n%s", rc, out)
+		}
+		if rc, out := run("scripts/linux/container-test.sh", []string{"wpe"}, nil); rc != 2 || !strings.Contains(out, "WPEPlatform") {
+			st.Fatalf("wpe without AMBI_LINUX_WPE_IMAGE rc=%d, want 2\n%s", rc, out)
+		}
+
+		// The Docker daemon and its memory (the wpe group stops right after the
+		// check, at the missing WPE image).
+		for _, tc := range []struct {
+			name     string
+			env      []string
+			rc       int
+			want     string
+			wantHost string
+		}{
+			{"current context", nil, 2, "WPEPlatform", ""},
+			{"dedicated instance", []string{"HOME=" + colimaHome}, 2, "WPEPlatform", ambiHost},
+			{"explicit DOCKER_HOST", []string{"HOME=" + colimaHome, "DOCKER_HOST=unix:///x.sock"}, 2, "WPEPlatform", "unix:///x.sock"},
+			{"explicit DOCKER_CONTEXT", []string{"HOME=" + colimaHome, "DOCKER_CONTEXT=other"}, 2, "WPEPlatform", ""},
+			{"stopped instance", []string{"HOME=" + colimaHome, "MOCK_DOCKER_DOWN=1"}, 2, "colima instance ambi-atspi is not running; start it with: colima start ambi-atspi", ambiHost},
+			{"daemon down", []string{"MOCK_DOCKER_DOWN=1"}, 2, "Docker is unavailable via docker's current context", ""},
+			{"memory at the threshold", []string{"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(minDockerMemoryMiB<<20, 10)}, 2, "WPEPlatform", ""},
+			{"memory below the threshold", []string{"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(minDockerMemoryMiB<<20-1, 10)}, 2, fmt.Sprintf("%d MiB of memory, less than the %d MiB", minDockerMemoryMiB-1, minDockerMemoryMiB), ""},
+		} {
+			_ = os.Remove(dockerLog)
+			rc, out := run("scripts/linux/container-test.sh", []string{"wpe"}, tc.env)
+			logData, _ := os.ReadFile(dockerLog)
+			if rc != tc.rc || !strings.Contains(out, tc.want) || !strings.Contains(string(logData), "info DOCKER_HOST="+tc.wantHost+"\n") {
+				st.Fatalf("%s: rc=%d, want %d with %q and DOCKER_HOST=%q\n%s\ndocker calls:\n%s", tc.name, rc, tc.rc, tc.want, tc.wantHost, out, logData)
+			}
+		}
+		// A missing image is not built in an unattended run.
+		rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{"MOCK_DOCKER_NO_IMAGE=1"}, unattended...))
+		if rc != 2 || !strings.Contains(out, "prepare once by hand") || strings.Contains(out, "UNEXPECTED_DOCKER_BUILD") {
+			st.Fatalf("unattended missing image rc=%d, want 2 with the prepare hint\n%s", rc, out)
+		}
+		// Missing native libraries are not downloaded in an unattended run.
+		// Clone mainRepo so mainRepo stays strictly read-only and third_party/ is absent.
+		noDepsRepo := filepath.Join(st.TempDir(), "no-deps")
+		if out, err := exec.Command("git", "clone", "-q", mainRepo, noDepsRepo).CombinedOutput(); err != nil {
+			st.Fatalf("git clone mainRepo: %v\n%s", err, out)
+		}
+		if rc, out := h.runInRepo(noDepsRepo, "bash", "scripts/linux/container-test.sh", []string{"x11"}, unattended); rc != 2 || !strings.Contains(out, "ambi-dependencies download") {
+			st.Fatalf("unattended missing libraries rc=%d, want 2 with the download hint\n%s", rc, out)
+		}
+
+		// Libraries found in the main repository are staged into the payload, never
+		// into the worktree; every container carries the session label and the
+		// exit trap removes the session's containers.
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/container-test.sh", []string{"--arch", "arm64", "all"}, unattended); rc != 0 {
+			st.Fatalf("container-test --arch arm64 all rc=%d, want 0\n%s", rc, out)
+		}
+		if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("container-test wrote to the worktree's third_party: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(extractRoot, "x11", "third_party", "wgpu", "linux-arm64", "libwgpu_native.so")); err != nil || string(data) != "lib:wgpu/linux-arm64/libwgpu_native.so" {
+			st.Fatalf("staged library in the payload = %q, %v", data, err)
+		}
+		logData, err := os.ReadFile(dockerLog)
+		if err != nil {
+			st.Fatal(err)
+		}
+		runs := 0
+		for line := range strings.SplitSeq(string(logData), "\n") {
+			if strings.HasPrefix(line, "run ") {
+				runs++
+				if !strings.Contains(line, "--label ambi.test.session=sess-1") || !strings.Contains(line, "--pull=never") {
+					st.Fatalf("docker run without the session label or --pull=never: %s", line)
 				}
-				return
 			}
 		}
-	}
-}
-
-func main() {
-	nonblock := false
-	waitSec := 0
-	var fdArg string
-	args := os.Args[1:]
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-n":
-			nonblock = true
-		case "-w":
-			if i+1 < len(args) {
-				waitSec, _ = strconv.Atoi(args[i+1])
-				i++
-			}
-		default:
-			fdArg = args[i]
+		if runs != 6 {
+			st.Fatalf("container-test all started %d containers, want 6 (x11 x11-wm wayland sway ime gpu)\n%s", runs, logData)
 		}
-	}
-	fd, err := strconv.Atoi(fdArg)
-	if err != nil {
-		os.Exit(1)
-	}
-	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
-	for {
-		if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-			recordLock(fd)
-			return
+		if !strings.Contains(string(logData), "ps -aq --filter label=ambi.test.session=sess-1") {
+			st.Fatalf("exit trap did not look up the session's containers:\n%s", logData)
 		}
-		if nonblock || time.Now().After(deadline) {
-			os.Exit(1)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	flockBuild := exec.Command("go", "build", "-o", filepath.Join(mockBin, "flock"), ".")
-	flockBuild.Dir = flockSrc
-	if out, err := flockBuild.CombinedOutput(); err != nil {
-		t.Fatalf("build mock flock: %v\n%s", err, out)
-	}
-	testGoCache := t.TempDir()
-	runWithBash := func(bashBin, script string, args, env []string) (int, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bashBin, append([]string{filepath.Join(wtDir, filepath.FromSlash(script))}, args...)...)
-		cmd.WaitDelay = 5 * time.Second
-		cmd.Dir = t.TempDir()
-		cmd.Env = append([]string{
-			"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
-			"HOME=" + t.TempDir(),
-			"TMPDIR=" + t.TempDir(),
-			"GOCACHE=" + testGoCache,
-			"GOFLAGS=-mod=mod",
-			"AMBI_PROC_MEMINFO=/nonexistent",
-			"MOCK_DOCKER_LOG=" + dockerLog,
-			"MOCK_EXTRACT_ROOT=" + extractRoot,
-			"AMBI_VM_TIMEOUT=60",
-		}, env...)
-		out, err := cmd.CombinedOutput()
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), string(out)
-		}
+		// gpu group must pass -p 1, -timeout, ./internal/gpu/..., AMBI_REQUIRE_GPU=1,
+		// and forward AMBI_GPU_TEST_TIMEOUT into the container (ADR-098 Q9).
+		gpuArgs, err := os.ReadFile(filepath.Join(extractRoot, "gpu.args"))
 		if err != nil {
-			t.Fatalf("run %s (%s): %v", script, bashBin, err)
+			st.Fatalf("read gpu.args: %v", err)
 		}
-		return 0, string(out)
-	}
-	run := func(script string, args, env []string) (int, string) {
-		return runWithBash("bash", script, args, env)
-	}
-	unattended := []string{"AMBI_TEST_UNATTENDED=1", "AMBI_TEST_SESSION=sess-1"}
-
-	if rc, out := run("scripts/linux/container-test.sh", []string{"prepare"}, unattended); rc != 2 {
-		t.Fatalf("unattended prepare rc=%d, want 2\n%s", rc, out)
-	}
-	if rc, out := run("scripts/linux/container-test.sh", []string{"wpe"}, nil); rc != 2 || !strings.Contains(out, "WPEPlatform") {
-		t.Fatalf("wpe without AMBI_LINUX_WPE_IMAGE rc=%d, want 2\n%s", rc, out)
-	}
-
-	// The Docker daemon and its memory (the wpe group stops right after the
-	// check, at the missing WPE image).
-	colimaHome := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(colimaHome, ".colima", "ambi-atspi"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(colimaHome, ".colima", "ambi-atspi", "colima.yaml"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ambiHost := "unix://" + filepath.Join(colimaHome, ".colima", "ambi-atspi", "docker.sock")
-	for _, tc := range []struct {
-		name     string
-		env      []string
-		rc       int
-		want     string
-		wantHost string
-	}{
-		{"current context", nil, 2, "WPEPlatform", ""},
-		{"dedicated instance", []string{"HOME=" + colimaHome}, 2, "WPEPlatform", ambiHost},
-		{"explicit DOCKER_HOST", []string{"HOME=" + colimaHome, "DOCKER_HOST=unix:///x.sock"}, 2, "WPEPlatform", "unix:///x.sock"},
-		{"explicit DOCKER_CONTEXT", []string{"HOME=" + colimaHome, "DOCKER_CONTEXT=other"}, 2, "WPEPlatform", ""},
-		{"stopped instance", []string{"HOME=" + colimaHome, "MOCK_DOCKER_DOWN=1"}, 2, "colima instance ambi-atspi is not running; start it with: colima start ambi-atspi", ambiHost},
-		{"daemon down", []string{"MOCK_DOCKER_DOWN=1"}, 2, "Docker is unavailable via docker's current context", ""},
-		{"memory at the threshold", []string{"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(minDockerMemoryMiB<<20, 10)}, 2, "WPEPlatform", ""},
-		{"memory below the threshold", []string{"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(minDockerMemoryMiB<<20-1, 10)}, 2, fmt.Sprintf("%d MiB of memory, less than the %d MiB", minDockerMemoryMiB-1, minDockerMemoryMiB), ""},
-	} {
-		_ = os.Remove(dockerLog)
-		rc, out := run("scripts/linux/container-test.sh", []string{"wpe"}, tc.env)
-		logData, _ := os.ReadFile(dockerLog)
-		if rc != tc.rc || !strings.Contains(out, tc.want) || !strings.Contains(string(logData), "info DOCKER_HOST="+tc.wantHost+"\n") {
-			t.Fatalf("%s: rc=%d, want %d with %q and DOCKER_HOST=%q\n%s\ndocker calls:\n%s", tc.name, rc, tc.rc, tc.want, tc.wantHost, out, logData)
-		}
-	}
-	// A missing image is not built in an unattended run.
-	rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{"MOCK_DOCKER_NO_IMAGE=1"}, unattended...))
-	if rc != 2 || !strings.Contains(out, "prepare once by hand") || strings.Contains(out, "UNEXPECTED_DOCKER_BUILD") {
-		t.Fatalf("unattended missing image rc=%d, want 2 with the prepare hint\n%s", rc, out)
-	}
-	// Missing native libraries are not downloaded in an unattended run.
-	if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, unattended); rc != 2 || !strings.Contains(out, "ambi-dependencies download") {
-		t.Fatalf("unattended missing libraries rc=%d, want 2 with the download hint\n%s", rc, out)
-	}
-
-	// Libraries found in the main repository are staged into the payload, never
-	// into the worktree; every container carries the session label and the
-	// exit trap removes the session's containers.
-	for _, rel := range []string{
-		"wgpu/linux-arm64/libwgpu_native.so", "accesskit/linux-arm64/libaccesskit.so",
-		"wgpu/linux-amd64/libwgpu_native.so", "accesskit/linux-amd64/libaccesskit.so",
-	} {
-		writeRepoFile("third_party/"+rel, "lib:"+rel, 0o644)
-	}
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/container-test.sh", []string{"--arch", "arm64", "all"}, unattended); rc != 0 {
-		t.Fatalf("container-test --arch arm64 all rc=%d, want 0\n%s", rc, out)
-	}
-	if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("container-test wrote to the worktree's third_party: %v", err)
-	}
-	if data, err := os.ReadFile(filepath.Join(extractRoot, "x11", "third_party", "wgpu", "linux-arm64", "libwgpu_native.so")); err != nil || string(data) != "lib:wgpu/linux-arm64/libwgpu_native.so" {
-		t.Fatalf("staged library in the payload = %q, %v", data, err)
-	}
-	logData, err := os.ReadFile(dockerLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runs := 0
-	for _, line := range strings.Split(string(logData), "\n") {
-		if strings.HasPrefix(line, "run ") {
-			runs++
-			if !strings.Contains(line, "--label ambi.test.session=sess-1") || !strings.Contains(line, "--pull=never") {
-				t.Fatalf("docker run without the session label or --pull=never: %s", line)
+		gpuArgsStr := string(gpuArgs)
+		for _, want := range []string{
+			"-e AMBI_GPU_TEST_TIMEOUT=",
+			"AMBI_REQUIRE_GPU=1",
+			"go test -p 1 -json -count=1 -timeout",
+			"./internal/gpu/...",
+			"scripts/check-no-gpu-skip.sh /tmp/gpu.log",
+		} {
+			if !strings.Contains(gpuArgsStr, want) {
+				st.Fatalf("gpu group args missing %q:\n%s", want, gpuArgsStr)
 			}
 		}
-	}
-	if runs != 6 {
-		t.Fatalf("container-test all started %d containers, want 6 (x11 x11-wm wayland sway ime gpu)\n%s", runs, logData)
-	}
-	if !strings.Contains(string(logData), "ps -aq --filter label=ambi.test.session=sess-1") {
-		t.Fatalf("exit trap did not look up the session's containers:\n%s", logData)
-	}
-	// gpu group must pass -p 1, -timeout, ./internal/gpu/..., AMBI_REQUIRE_GPU=1,
-	// and forward AMBI_GPU_TEST_TIMEOUT into the container (ADR-098 Q9).
-	gpuArgs, err := os.ReadFile(filepath.Join(extractRoot, "gpu.args"))
-	if err != nil {
-		t.Fatalf("read gpu.args: %v", err)
-	}
-	gpuArgsStr := string(gpuArgs)
-	for _, want := range []string{
-		"-e AMBI_GPU_TEST_TIMEOUT=",
-		"AMBI_REQUIRE_GPU=1",
-		"go test -p 1 -json -count=1 -timeout",
-		"./internal/gpu/...",
-		"scripts/check-no-gpu-skip.sh /tmp/gpu.log",
-	} {
-		if !strings.Contains(gpuArgsStr, want) {
-			t.Fatalf("gpu group args missing %q:\n%s", want, gpuArgsStr)
-		}
-	}
 
-	// Architecture flags (--arch, --arch=), AMBI_LINUX_ARCH, uname -m inference,
-	// prepare option stripping, invalid arch, and Linux host RAM+swap threshold.
-	archCases := []struct {
-		name     string
-		args     []string
-		env      []string
-		rc       int
-		wantOut  string
-		wantLog  string
-		wantFile string
-	}{
-		{
-			name:     "--arch amd64 all",
-			args:     []string{"--arch", "amd64", "all"},
-			env:      unattended,
-			rc:       0,
-			wantLog:  "--platform linux/amd64",
-			wantFile: filepath.Join(extractRoot, "x11", "third_party", "wgpu", "linux-amd64", "libwgpu_native.so"),
-		},
-		{
-			name:     "--arch=amd64 x11",
-			args:     []string{"--arch=amd64", "x11"},
-			env:      unattended,
-			rc:       0,
-			wantLog:  "-v ambi-gui-go-build-amd64:/cache/build",
-			wantFile: filepath.Join(extractRoot, "x11", "third_party", "accesskit", "linux-amd64", "libaccesskit.so"),
-		},
-		{
-			name:    "AMBI_LINUX_ARCH=amd64",
-			args:    []string{"ime"},
-			env:     append([]string{"AMBI_LINUX_ARCH=amd64"}, unattended...),
-			rc:      0,
-			wantLog: "ambi-ime-linux-amd64:",
-		},
-		{
-			name:    "CLI --arch overrides AMBI_LINUX_ARCH",
-			args:    []string{"--arch", "arm64", "x11"},
-			env:     append([]string{"AMBI_LINUX_ARCH=amd64"}, unattended...),
-			rc:      0,
-			wantLog: "-v ambi-gui-go-build:/cache/build",
-		},
-		{
-			name:    "invalid --arch",
-			args:    []string{"--arch", "386", "x11"},
-			env:     unattended,
-			rc:      1,
-			wantOut: "unsupported Linux architecture",
-		},
-		{
-			name:    "empty --arch=",
-			args:    []string{"--arch=", "x11"},
-			env:     unattended,
-			rc:      1,
-			wantOut: "--arch= requires amd64 or arm64",
-		},
-		{
-			name:    "invalid AMBI_LINUX_ARCH",
-			args:    []string{"x11"},
-			env:     append([]string{"AMBI_LINUX_ARCH=riscv64"}, unattended...),
-			rc:      1,
-			wantOut: "unsupported Linux architecture",
-		},
-		{
-			name:    "prepare mixed with group fails",
-			args:    []string{"--arch", "amd64", "prepare", "x11"},
-			env:     nil,
-			rc:      1,
-			wantOut: "Usage:",
-		},
-		{
-			name:    "group mixed with prepare fails",
-			args:    []string{"x11", "prepare"},
-			env:     nil,
-			rc:      1,
-			wantOut: "Usage:",
-		},
-		{
-			name:    "--arch without group fails",
-			args:    []string{"--arch", "amd64"},
-			env:     nil,
-			rc:      1,
-			wantOut: "Usage:",
-		},
-	}
-	for _, tc := range archCases {
-		_ = os.Remove(dockerLog)
-		_ = os.RemoveAll(extractRoot)
-		rc, out := run("scripts/linux/container-test.sh", tc.args, tc.env)
-		if rc != tc.rc {
-			t.Fatalf("%s: rc=%d, want %d\n%s", tc.name, rc, tc.rc, out)
-		}
-		if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
-			t.Fatalf("%s: output missing %q\n%s", tc.name, tc.wantOut, out)
-		}
-		if tc.wantLog != "" {
-			data, _ := os.ReadFile(dockerLog)
-			if !strings.Contains(string(data), tc.wantLog) {
-				t.Fatalf("%s: docker log missing %q\n%s", tc.name, tc.wantLog, data)
-			}
-		}
-		if tc.wantFile != "" {
-			if _, err := os.Stat(tc.wantFile); err != nil {
-				t.Fatalf("%s: missing staged file %s: %v", tc.name, tc.wantFile, err)
-			}
-		}
-	}
-
-	// --arch amd64 prepare builds linux/amd64 images and downloads linux-amd64 deps.
-	_ = os.Remove(dockerLog)
-	depsLog := filepath.Join(mockRoot, "deps.log")
-	rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "prepare"}, []string{
-		"MOCK_DOCKER_NO_IMAGE=1",
-		"MOCK_ALLOW_BUILD=1",
-		"MOCK_DEPS_LOG=" + depsLog,
 	})
-	if rc != 0 {
-		t.Fatalf("--arch amd64 prepare rc=%d, want 0\n%s", rc, out)
-	}
-	prepDocker, _ := os.ReadFile(dockerLog)
-	if !strings.Contains(string(prepDocker), "build --platform linux/amd64 -t ambi-gui-linux-amd64:") ||
-		!strings.Contains(string(prepDocker), "build --platform linux/amd64 --build-arg BASE=ambi-gui-linux-amd64:") ||
-		!strings.Contains(string(prepDocker), "ambi-ime-linux-amd64:") {
-		t.Fatalf("--arch amd64 prepare unexpected docker build calls:\n%s", prepDocker)
-	}
-	prepDeps, _ := os.ReadFile(depsLog)
-	if !strings.Contains(string(prepDeps), "download -target linux-amd64 -components wgpu,accesskit") {
-		t.Fatalf("--arch amd64 prepare deps log = %q", prepDeps)
-	}
-	if rc, out := run("scripts/linux/container-test.sh", []string{"prepare", "--arch=amd64"}, []string{
-		"MOCK_DOCKER_NO_IMAGE=1",
-		"MOCK_ALLOW_BUILD=1",
-	}); rc != 0 {
-		t.Fatalf("prepare --arch=amd64 rc=%d, want 0\n%s", rc, out)
-	}
 
-	// prepare with AMBI_AUTO_FETCH=0 builds images without calling ambi-dependencies download.
-	_ = os.Remove(depsLog)
-	if rc, out := run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "prepare"}, []string{
-		"MOCK_DOCKER_NO_IMAGE=1",
-		"MOCK_ALLOW_BUILD=1",
-		"AMBI_AUTO_FETCH=0",
-		"MOCK_DEPS_LOG=" + depsLog,
-	}); rc != 0 {
-		t.Fatalf("prepare --arch=amd64 with AMBI_AUTO_FETCH=0 rc=%d, want 0\n%s", rc, out)
-	}
-	if depData, err := os.ReadFile(depsLog); !errors.Is(err, os.ErrNotExist) && strings.Contains(string(depData), "download") {
-		t.Fatalf("prepare with AMBI_AUTO_FETCH=0 unexpectedly downloaded deps:\n%s", depData)
-	}
-
-	// Container OOM detection: both docker inspect OOMKilled=true and container cgroup memory.events oom_kill > 0.
-	oomMarkerDocker := filepath.Join(mockRoot, "oom-docker.marker")
-	rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
-		"MOCK_DOCKER_OOM_KILLED=true",
-		"MOCK_DOCKER_RUN_EXIT=137",
-		"AMBI_TEST_OOM_MARKER=" + oomMarkerDocker,
-	}, unattended...))
-	if rc != 1 || !strings.Contains(out, "container-test: oom-detected group=x11 source=docker-state") {
-		t.Fatalf("docker OOMKilled detection rc=%d, want 1 with oom-detected docker-state\n%s", rc, out)
-	}
-	if markerData, err := os.ReadFile(oomMarkerDocker); err != nil || !strings.Contains(string(markerData), "group=x11") {
-		t.Fatalf("docker OOM marker = %q, %v", markerData, err)
-	}
-	if x11Args, err := os.ReadFile(filepath.Join(extractRoot, "x11.args")); err != nil || strings.Contains(string(x11Args), "--rm ") {
-		t.Fatalf("container-test must omit --rm before docker inspect OOMKilled: %v\n%s", err, x11Args)
-	}
-
-	fakeCgroupEvents := filepath.Join(mockRoot, "memory.events")
-	if err := os.WriteFile(fakeCgroupEvents, []byte("low 0\nhigh 0\nmax 1\noom 1\noom_kill 2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mockContainerOOM := filepath.Join(mockRoot, "container-cgroup-oom")
-	_ = os.Remove(mockContainerOOM)
-	oomMarkerCgroup := filepath.Join(mockRoot, "oom-cgroup.marker")
-	rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
-		"MOCK_DOCKER_CGROUP_EVENTS=" + fakeCgroupEvents,
-		"MOCK_CONTAINER_CGROUP_OOM=" + mockContainerOOM,
-		"MOCK_DOCKER_RUN_EXIT=0",
-		"AMBI_TEST_OOM_MARKER=" + oomMarkerCgroup,
-	}, unattended...))
-	if rc != 1 || !strings.Contains(out, "container-test: oom-detected group=x11 source=cgroup oom_kill=2") {
-		t.Fatalf("cgroup oom_kill detection rc=%d, want 1 with cgroup oom-detected\n%s", rc, out)
-	}
-	if _, err := os.Stat(mockContainerOOM); err != nil {
-		t.Fatalf("container trap did not write /tmp/.ambi-cgroup-oom: %v", err)
-	}
-	if markerData, err := os.ReadFile(oomMarkerCgroup); err != nil || !strings.Contains(string(markerData), "group=x11") {
-		t.Fatalf("cgroup OOM marker = %q, %v", markerData, err)
-	}
-	if dlog, _ := os.ReadFile(dockerLog); !strings.Contains(string(dlog), "cp ambi-gui-x11-") || !strings.Contains(string(dlog), ":/tmp/.ambi-cgroup-oom.") || !strings.Contains(string(dlog), "cgroup-oom.x11") {
-		t.Fatalf("host did not probe per-session cgroup oom marker via docker cp:\n%s", dlog)
-	}
-
-	// Pre-seeded OOM marker inside a base/custom image must be removed before test run when oom_kill=0.
-	noOOMEvents := filepath.Join(mockRoot, "memory-no-oom.events")
-	if err := os.WriteFile(noOOMEvents, []byte("low 0\nhigh 0\noom_kill 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(mockContainerOOM, []byte("stale=1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(oomMarkerCgroup)
-	rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
-		"MOCK_DOCKER_CGROUP_EVENTS=" + noOOMEvents,
-		"MOCK_CONTAINER_CGROUP_OOM=" + mockContainerOOM,
-		"MOCK_DOCKER_RUN_EXIT=0",
-		"AMBI_TEST_OOM_MARKER=" + oomMarkerCgroup,
-	}, unattended...))
-	if rc != 0 {
-		t.Fatalf("pre-seeded OOM marker without oom_kill rc=%d, want 0\n%s", rc, out)
-	}
-	if _, err := os.Stat(mockContainerOOM); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("pre-seeded container OOM marker was not cleared at start: %v", err)
-	}
-	if _, err := os.Stat(oomMarkerCgroup); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("false OOM marker written without oom_kill: %v", err)
-	}
-
-	// Verify uname -m inference and Linux RAM+swap threshold with isolated mock uname.
-	unameBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(unameBin, "uname"), []byte(`#!/usr/bin/env bash
-case "${1:-}" in
-  -s) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
-  -m) printf '%s\n' "${MOCK_UNAME_M:-x86_64}" ;;
-  *) /usr/bin/uname "$@" ;;
-esac
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	unamePath := "PATH=" + unameBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")
-
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=x86_64"}, unattended...)); rc != 0 {
-		t.Fatalf("uname -m x86_64 inference rc=%d, want 0\n%s", rc, out)
-	} else {
-		dlog, _ := os.ReadFile(dockerLog)
-		if !strings.Contains(string(dlog), "--platform linux/amd64") {
-			t.Fatalf("uname -m x86_64 did not select linux/amd64:\n%s", dlog)
-		}
-	}
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=aarch64"}, unattended...)); rc != 0 {
-		t.Fatalf("uname -m aarch64 inference rc=%d, want 0\n%s", rc, out)
-	} else {
-		dlog, _ := os.ReadFile(dockerLog)
-		if !strings.Contains(string(dlog), "--platform linux/arm64") || !strings.Contains(string(dlog), "-v ambi-gui-go-build:/cache/build") {
-			t.Fatalf("uname -m aarch64 did not select linux/arm64:\n%s", dlog)
-		}
-	}
-	if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=mips64"}, unattended...)); rc != 1 || !strings.Contains(out, "unsupported Linux architecture") {
-		t.Fatalf("unknown uname -m mips64 rc=%d, want 1\n%s", rc, out)
-	}
-
-	writeMeminfo := func(memMiB, swapMiB int64) string {
-		p := filepath.Join(t.TempDir(), "meminfo")
-		content := fmt.Sprintf("MemTotal: %d kB\nSwapTotal: %d kB\n", memMiB*1024, swapMiB*1024)
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	memCases := []struct {
-		name    string
-		env     []string
-		rc      int
-		wantOut string
-	}{
-		{
-			name: "linux host 3915 MiB + 8192 MiB swap passes",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+	t.Run("container_arch_prepare_oom_mem", func(st *testing.T) {
+		st.Parallel()
+		h := newSubHarness(st)
+		mockRoot, dockerLog, extractRoot, unamePath := h.mockRoot, h.dockerLog, h.extractRoot, h.unamePath
+		run, runWithBash, writeMeminfo := h.run, h.runWithBash, h.writeMem
+		// Architecture flags (--arch, --arch=), AMBI_LINUX_ARCH, uname -m inference,
+		// prepare option stripping, invalid arch, and Linux host RAM+swap threshold.
+		archCases := []struct {
+			name     string
+			args     []string
+			env      []string
+			rc       int
+			wantOut  string
+			wantLog  string
+			wantFile string
+		}{
+			{
+				name:     "--arch amd64 all",
+				args:     []string{"--arch", "amd64", "all"},
+				env:      unattended,
+				rc:       0,
+				wantLog:  "--platform linux/amd64",
+				wantFile: filepath.Join(extractRoot, "x11", "third_party", "wgpu", "linux-amd64", "libwgpu_native.so"),
 			},
-			rc:      0,
-			wantOut: "3915 MiB RAM + 8192 MiB swap",
-		},
-		{
-			name: "linux host boundary 3072 + 2560 = 5632 MiB passes",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3072<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3072, 2560),
+			{
+				name:     "--arch=amd64 x11",
+				args:     []string{"--arch=amd64", "x11"},
+				env:      unattended,
+				rc:       0,
+				wantLog:  "-v ambi-gui-go-build-amd64:/cache/build",
+				wantFile: filepath.Join(extractRoot, "x11", "third_party", "accesskit", "linux-amd64", "libaccesskit.so"),
 			},
-			rc: 0,
-		},
-		{
-			name: "linux host RAM below 3072 MiB fails",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3071<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3071, 8192),
+			{
+				name:    "AMBI_LINUX_ARCH=amd64",
+				args:    []string{"ime"},
+				env:     append([]string{"AMBI_LINUX_ARCH=amd64"}, unattended...),
+				rc:      0,
+				wantLog: "ambi-ime-linux-amd64:",
 			},
-			rc:      2,
-			wantOut: "less than the 3072 MiB",
-		},
-		{
-			name: "linux host RAM+swap below 5632 MiB fails",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3072<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3072, 2559),
+			{
+				name:    "CLI --arch overrides AMBI_LINUX_ARCH",
+				args:    []string{"--arch", "arm64", "x11"},
+				env:     append([]string{"AMBI_LINUX_ARCH=amd64"}, unattended...),
+				rc:      0,
+				wantLog: "-v ambi-gui-go-build:/cache/build",
 			},
-			rc:      2,
-			wantOut: "less than the 5632 MiB",
-		},
-		{
-			name: "colima VM ignores host swap and enforces 5632 MiB RAM",
-			env: []string{
-				unamePath,
-				"HOME=" + colimaHome,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=arm64",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(5631<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+			{
+				name:    "invalid --arch",
+				args:    []string{"--arch", "386", "x11"},
+				env:     unattended,
+				rc:      1,
+				wantOut: "unsupported Linux architecture",
 			},
-			rc:      2,
-			wantOut: "less than the 5632 MiB",
-		},
-		{
-			name: "AMBI_MIN_DOCKER_MEMORY_MIB override lowers limit",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3500<<20, 10),
-				"AMBI_MIN_DOCKER_MEMORY_MIB=3500",
+			{
+				name:    "empty --arch=",
+				args:    []string{"--arch=", "x11"},
+				env:     unattended,
+				rc:      1,
+				wantOut: "--arch= requires amd64 or arm64",
 			},
-			rc: 0,
-		},
-		{
-			name: "AMBI_MIN_DOCKER_MEMORY_MIB override enforces higher RAM limit",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
-				"AMBI_MIN_DOCKER_MEMORY_MIB=4096",
+			{
+				name:    "invalid AMBI_LINUX_ARCH",
+				args:    []string{"x11"},
+				env:     append([]string{"AMBI_LINUX_ARCH=riscv64"}, unattended...),
+				rc:      1,
+				wantOut: "unsupported Linux architecture",
 			},
-			rc:      2,
-			wantOut: "less than the 4096 MiB",
-		},
-		{
-			name: "remote ssh docker context endpoint ignores host swap",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_CONTEXT_ENDPOINT=ssh://remote-docker",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+			{
+				name:    "prepare mixed with group fails",
+				args:    []string{"--arch", "amd64", "prepare", "x11"},
+				env:     nil,
+				rc:      1,
+				wantOut: "Usage:",
 			},
-			rc:      2,
-			wantOut: "less than the 5632 MiB",
-		},
-		{
-			name: "colima context endpoint ignores host swap",
-			env: []string{
-				unamePath,
-				"MOCK_UNAME_S=Linux",
-				"MOCK_UNAME_M=x86_64",
-				"MOCK_DOCKER_CONTEXT_ENDPOINT=unix:///home/testuser/.colima/default/docker.sock",
-				"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
-				"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+			{
+				name:    "group mixed with prepare fails",
+				args:    []string{"x11", "prepare"},
+				env:     nil,
+				rc:      1,
+				wantOut: "Usage:",
 			},
-			rc:      2,
-			wantOut: "less than the 5632 MiB",
-		},
-		{
-			name: "leading-zero AMBI_MIN_DOCKER_MEMORY_MIB rejected as invalid base-10",
-			env: []string{
-				"AMBI_MIN_DOCKER_MEMORY_MIB=0800",
+			{
+				name:    "--arch without group fails",
+				args:    []string{"--arch", "amd64"},
+				env:     nil,
+				rc:      1,
+				wantOut: "Usage:",
 			},
-			rc:      1,
-			wantOut: "invalid AMBI_MIN_DOCKER_MEMORY_MIB",
-		},
-	}
-	for _, tc := range memCases {
-		rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append(tc.env, unattended...))
-		if rc != tc.rc || (tc.wantOut != "" && !strings.Contains(out, tc.wantOut)) {
-			t.Fatalf("%s: rc=%d, want %d with %q\n%s", tc.name, rc, tc.rc, tc.wantOut, out)
 		}
-	}
-
-	// Verify macOS /bin/bash (3.2) runtime compatibility when available.
-	if _, err := os.Stat("/bin/bash"); err == nil {
-		if rc, out := runWithBash("/bin/bash", "scripts/linux/container-test.sh", []string{"--arch", "amd64", "all"}, unattended); rc != 0 {
-			t.Fatalf("/bin/bash 3.2 container-test --arch amd64 all rc=%d, want 0\n%s", rc, out)
-		}
-	}
-
-	// Test remote-host-sweep.sh with mock systemctl, docker, git bare repo, and expired data.
-	sweepRoot := t.TempDir()
-	for _, sub := range []string{"sessions", "runs/live-sess", "runs/expired-sess", "runs/unit-only-live"} {
-		if err := os.MkdirAll(filepath.Join(sweepRoot, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "live-sess.alive"), []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "run-a-b.alive"), []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "build-linux-gui.alive"), []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldTime15m := time.Now().Add(-15 * time.Minute)
-	for _, staleName := range []string{"stale-sess.alive", "stale-user.alive", "run-a.alive", "build.alive", "bare-unit.alive"} {
-		p := filepath.Join(sweepRoot, "sessions", staleName)
-		if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(p, oldTime15m, oldTime15m); err != nil {
-			t.Fatal(err)
-		}
-	}
-	staleAlive := filepath.Join(sweepRoot, "sessions", "stale-sess.alive")
-	oldTime15d := time.Now().Add(-15 * 24 * time.Hour)
-	for _, oldRun := range []string{"expired-sess", "unit-only-live"} {
-		if err := os.Chtimes(filepath.Join(sweepRoot, "runs", oldRun), oldTime15d, oldTime15d); err != nil {
-			t.Fatal(err)
-		}
-	}
-	bareRepo := filepath.Join(sweepRoot, "repo.git")
-	if out, err := exec.Command("git", "init", "--bare", "-q", bareRepo).CombinedOutput(); err != nil {
-		t.Fatalf("git init bare: %v\n%s", err, out)
-	}
-	if out, err := exec.Command("git", "-C", mainRepo, "push", "-q", bareRepo, "HEAD:refs/heads/seed").CombinedOutput(); err != nil {
-		t.Fatalf("push seed: %v\n%s", err, out)
-	}
-	treeOut, err := exec.Command("git", "-C", mainRepo, "rev-parse", "HEAD^{tree}").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	treeHash := strings.TrimSpace(string(treeOut))
-	createSnapshotRef := func(refName string, commitDate time.Time, looseMtime *time.Time) string {
-		commitCmd := exec.Command("git", "-C", bareRepo, "commit-tree", treeHash, "-m", refName)
-		commitCmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_AUTHOR_DATE="+commitDate.UTC().Format(time.RFC3339),
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e", "GIT_COMMITTER_DATE="+commitDate.UTC().Format(time.RFC3339),
-		)
-		cidOut, err := commitCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("commit-tree: %v\n%s", err, cidOut)
-		}
-		cid := strings.TrimSpace(string(cidOut))
-		if out, err := exec.Command("git", "-C", bareRepo, "update-ref", refName, cid).CombinedOutput(); err != nil {
-			t.Fatalf("update-ref: %v\n%s", err, out)
-		}
-		if looseMtime != nil {
-			loosePath := filepath.Join(bareRepo, filepath.FromSlash(refName))
-			if err := os.Chtimes(loosePath, *looseMtime, *looseMtime); err != nil {
-				t.Fatal(err)
+		for _, tc := range archCases {
+			_ = os.Remove(dockerLog)
+			_ = os.RemoveAll(extractRoot)
+			rc, out := run("scripts/linux/container-test.sh", tc.args, tc.env)
+			if rc != tc.rc {
+				st.Fatalf("%s: rc=%d, want %d\n%s", tc.name, rc, tc.rc, out)
+			}
+			if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
+				st.Fatalf("%s: output missing %q\n%s", tc.name, tc.wantOut, out)
+			}
+			if tc.wantLog != "" {
+				data, _ := os.ReadFile(dockerLog)
+				if !strings.Contains(string(data), tc.wantLog) {
+					st.Fatalf("%s: docker log missing %q\n%s", tc.name, tc.wantLog, data)
+				}
+			}
+			if tc.wantFile != "" {
+				if _, err := os.Stat(tc.wantFile); err != nil {
+					st.Fatalf("%s: missing staged file %s: %v", tc.name, tc.wantFile, err)
+				}
 			}
 		}
-		return cid
-	}
-	createSnapshotRef("refs/ambi-test/recent-wt", time.Now(), nil)
-	createSnapshotRef("refs/ambi-test/old-commit-fresh-ref", oldTime15d, nil)
-	oldRefTime := time.Now().Add(-15 * 24 * time.Hour)
-	createSnapshotRef("refs/ambi-test/old-wt", oldTime15d, &oldRefTime)
-	createSnapshotRef("refs/ambi-test/packed-wt", oldTime15d, &oldRefTime)
-	// Pack packed-wt only (no loose file and no reflog -> missing trustworthy update time -> preserved).
-	if out, err := exec.Command("git", "-C", bareRepo, "pack-refs", "--all").CombinedOutput(); err != nil {
-		t.Fatalf("pack-refs: %v\n%s", err, out)
-	}
-	// Recreate the loose refs for the three loose test cases with controlled mtimes.
-	for _, item := range []struct {
-		name  string
-		mtime *time.Time
-	}{
-		{"refs/ambi-test/recent-wt", nil},
-		{"refs/ambi-test/old-commit-fresh-ref", nil},
-		{"refs/ambi-test/old-wt", &oldRefTime},
-	} {
-		oidOut, err := exec.Command("git", "-C", bareRepo, "rev-parse", item.name).Output()
-		if err != nil {
-			t.Fatal(err)
+
+		// --arch amd64 prepare builds linux/amd64 images and downloads linux-amd64 deps.
+		_ = os.Remove(dockerLog)
+		depsLog := filepath.Join(mockRoot, "deps.log")
+		rc, out := run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "prepare"}, []string{
+			"MOCK_DOCKER_NO_IMAGE=1",
+			"MOCK_ALLOW_BUILD=1",
+			"MOCK_DEPS_LOG=" + depsLog,
+		})
+		if rc != 0 {
+			st.Fatalf("--arch amd64 prepare rc=%d, want 0\n%s", rc, out)
 		}
-		loosePath := filepath.Join(bareRepo, filepath.FromSlash(item.name))
-		if err := os.MkdirAll(filepath.Dir(loosePath), 0o755); err != nil {
-			t.Fatal(err)
+		prepDocker, _ := os.ReadFile(dockerLog)
+		if !strings.Contains(string(prepDocker), "build --platform linux/amd64 -t ambi-gui-linux-amd64:") ||
+			!strings.Contains(string(prepDocker), "build --platform linux/amd64 --build-arg BASE=ambi-gui-linux-amd64:") ||
+			!strings.Contains(string(prepDocker), "ambi-ime-linux-amd64:") {
+			st.Fatalf("--arch amd64 prepare unexpected docker build calls:\n%s", prepDocker)
 		}
-		if err := os.WriteFile(loosePath, oidOut, 0o644); err != nil {
-			t.Fatal(err)
+		prepDeps, _ := os.ReadFile(depsLog)
+		if !strings.Contains(string(prepDeps), "download -target linux-amd64 -components wgpu,accesskit") {
+			st.Fatalf("--arch amd64 prepare deps log = %q", prepDeps)
 		}
-		if item.mtime != nil {
-			if err := os.Chtimes(loosePath, *item.mtime, *item.mtime); err != nil {
-				t.Fatal(err)
+		if rc, out := run("scripts/linux/container-test.sh", []string{"prepare", "--arch=amd64"}, []string{
+			"MOCK_DOCKER_NO_IMAGE=1",
+			"MOCK_ALLOW_BUILD=1",
+		}); rc != 0 {
+			st.Fatalf("prepare --arch=amd64 rc=%d, want 0\n%s", rc, out)
+		}
+
+		// prepare with AMBI_AUTO_FETCH=0 builds images without calling ambi-dependencies download.
+		_ = os.Remove(depsLog)
+		if rc, out := run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "prepare"}, []string{
+			"MOCK_DOCKER_NO_IMAGE=1",
+			"MOCK_ALLOW_BUILD=1",
+			"AMBI_AUTO_FETCH=0",
+			"MOCK_DEPS_LOG=" + depsLog,
+		}); rc != 0 {
+			st.Fatalf("prepare --arch=amd64 with AMBI_AUTO_FETCH=0 rc=%d, want 0\n%s", rc, out)
+		}
+		if depData, err := os.ReadFile(depsLog); !errors.Is(err, os.ErrNotExist) && strings.Contains(string(depData), "download") {
+			st.Fatalf("prepare with AMBI_AUTO_FETCH=0 unexpectedly downloaded deps:\n%s", depData)
+		}
+
+		// Container OOM detection: both docker inspect OOMKilled=true and container cgroup memory.events oom_kill > 0.
+		oomMarkerDocker := filepath.Join(mockRoot, "oom-docker.marker")
+		rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
+			"MOCK_DOCKER_OOM_KILLED=true",
+			"MOCK_DOCKER_RUN_EXIT=137",
+			"AMBI_TEST_OOM_MARKER=" + oomMarkerDocker,
+		}, unattended...))
+		if rc != 1 || !strings.Contains(out, "container-test: oom-detected group=x11 source=docker-state") {
+			st.Fatalf("docker OOMKilled detection rc=%d, want 1 with oom-detected docker-state\n%s", rc, out)
+		}
+		if markerData, err := os.ReadFile(oomMarkerDocker); err != nil || !strings.Contains(string(markerData), "group=x11") {
+			st.Fatalf("docker OOM marker = %q, %v", markerData, err)
+		}
+		if x11Args, err := os.ReadFile(filepath.Join(extractRoot, "x11.args")); err != nil || strings.Contains(string(x11Args), "--rm ") {
+			st.Fatalf("container-test must omit --rm before docker inspect OOMKilled: %v\n%s", err, x11Args)
+		}
+
+		fakeCgroupEvents := filepath.Join(mockRoot, "memory.events")
+		if err := os.WriteFile(fakeCgroupEvents, []byte("low 0\nhigh 0\nmax 1\noom 1\noom_kill 2\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		mockContainerOOM := filepath.Join(mockRoot, "container-cgroup-oom")
+		_ = os.Remove(mockContainerOOM)
+		oomMarkerCgroup := filepath.Join(mockRoot, "oom-cgroup.marker")
+		rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
+			"MOCK_DOCKER_CGROUP_EVENTS=" + fakeCgroupEvents,
+			"MOCK_CONTAINER_CGROUP_OOM=" + mockContainerOOM,
+			"MOCK_DOCKER_RUN_EXIT=0",
+			"AMBI_TEST_OOM_MARKER=" + oomMarkerCgroup,
+		}, unattended...))
+		if rc != 1 || !strings.Contains(out, "container-test: oom-detected group=x11 source=cgroup oom_kill=2") {
+			st.Fatalf("cgroup oom_kill detection rc=%d, want 1 with cgroup oom-detected\n%s", rc, out)
+		}
+		if _, err := os.Stat(mockContainerOOM); err != nil {
+			st.Fatalf("container trap did not write /tmp/.ambi-cgroup-oom: %v", err)
+		}
+		if markerData, err := os.ReadFile(oomMarkerCgroup); err != nil || !strings.Contains(string(markerData), "group=x11") {
+			st.Fatalf("cgroup OOM marker = %q, %v", markerData, err)
+		}
+		if dlog, _ := os.ReadFile(dockerLog); !strings.Contains(string(dlog), "cp ambi-gui-x11-") || !strings.Contains(string(dlog), ":/tmp/.ambi-cgroup-oom.") || !strings.Contains(string(dlog), "cgroup-oom.x11") {
+			st.Fatalf("host did not probe per-session cgroup oom marker via docker cp:\n%s", dlog)
+		}
+
+		// Pre-seeded OOM marker inside a base/custom image must be removed before test run when oom_kill=0.
+		noOOMEvents := filepath.Join(mockRoot, "memory-no-oom.events")
+		if err := os.WriteFile(noOOMEvents, []byte("low 0\nhigh 0\noom_kill 0\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(mockContainerOOM, []byte("stale=1\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(oomMarkerCgroup)
+		rc, out = run("scripts/linux/container-test.sh", []string{"--arch", "amd64", "x11"}, append([]string{
+			"MOCK_DOCKER_CGROUP_EVENTS=" + noOOMEvents,
+			"MOCK_CONTAINER_CGROUP_OOM=" + mockContainerOOM,
+			"MOCK_DOCKER_RUN_EXIT=0",
+			"AMBI_TEST_OOM_MARKER=" + oomMarkerCgroup,
+		}, unattended...))
+		if rc != 0 {
+			st.Fatalf("pre-seeded OOM marker without oom_kill rc=%d, want 0\n%s", rc, out)
+		}
+		if _, err := os.Stat(mockContainerOOM); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("pre-seeded container OOM marker was not cleared at start: %v", err)
+		}
+		if _, err := os.Stat(oomMarkerCgroup); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("false OOM marker written without oom_kill: %v", err)
+		}
+
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=x86_64"}, unattended...)); rc != 0 {
+			st.Fatalf("uname -m x86_64 inference rc=%d, want 0\n%s", rc, out)
+		} else {
+			dlog, _ := os.ReadFile(dockerLog)
+			if !strings.Contains(string(dlog), "--platform linux/amd64") {
+				st.Fatalf("uname -m x86_64 did not select linux/amd64:\n%s", dlog)
 			}
 		}
-	}
-	_ = exec.Command("git", "-C", bareRepo, "update-ref", "-d", "refs/heads/seed").Run()
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=aarch64"}, unattended...)); rc != 0 {
+			st.Fatalf("uname -m aarch64 inference rc=%d, want 0\n%s", rc, out)
+		} else {
+			dlog, _ := os.ReadFile(dockerLog)
+			if !strings.Contains(string(dlog), "--platform linux/arm64") || !strings.Contains(string(dlog), "-v ambi-gui-go-build:/cache/build") {
+				st.Fatalf("uname -m aarch64 did not select linux/arm64:\n%s", dlog)
+			}
+		}
+		if rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append([]string{unamePath, "MOCK_UNAME_S=Darwin", "MOCK_UNAME_M=mips64"}, unattended...)); rc != 1 || !strings.Contains(out, "unsupported Linux architecture") {
+			st.Fatalf("unknown uname -m mips64 rc=%d, want 1\n%s", rc, out)
+		}
 
-	stoppedUnitsFile := filepath.Join(mockRoot, "stopped_units.txt")
-	systemctlLog := filepath.Join(mockRoot, "systemctl.log")
-	writeMock("systemctl", `set -euo pipefail
-printf '%s\n' "$*" >>"$MOCK_SYSTEMCTL_LOG"
-is_user=0
-if [[ ${1:-} == --user ]]; then
-  is_user=1
-  shift
-fi
-stopped_file=${MOCK_SYSTEMCTL_STOPPED:-}
-emit_unit() {
-  local unit=$1 line=$2
-  if [[ -n $stopped_file && -f $stopped_file ]] && grep -Fxq -- "$unit" "$stopped_file"; then
-    return 0
-  fi
-  printf '%s\n' "$line"
-}
-case "${1:-}" in
-  list-units)
-    [[ ${MOCK_SYSTEMCTL_LIST_FAIL:-0} == 1 ]] && exit 1
-    if (( is_user )); then
-      emit_unit "ambi-test-stale-user-linux-gui.service" "ambi-test-stale-user-linux-gui.service loaded active running stale user test"
-    else
-      emit_unit "ambi-test-stale-sess-linux-gui.service" "ambi-test-stale-sess-linux-gui.service loaded active running stale test"
-      emit_unit "ambi-test-live-sess-linux-gui.service" "ambi-test-live-sess-linux-gui.service loaded active running live test"
-      emit_unit "ambi-test-unit-only-live-linux-gui.service" "ambi-test-unit-only-live-linux-gui.service loaded active running unit only live"
-      emit_unit "ambi-test-run-a-linux-gui.service" "ambi-test-run-a-linux-gui.service loaded active running run-a test"
-      emit_unit "ambi-test-run-a-b-linux-gui.service" "ambi-test-run-a-b-linux-gui.service loaded active running run-a-b test"
-      emit_unit "ambi-test-build-linux-gui-linux-gui.service" "ambi-test-build-linux-gui-linux-gui.service loaded active running build-linux-gui test"
-      emit_unit "ambi-test-bare-unit.service" "ambi-test-bare-unit.service loaded active running bare custom unit"
-      emit_unit "ambi-test-stale-busy-linux-gui.service" "ambi-test-stale-busy-linux-gui.service loaded active running stale busy test"
-      emit_unit "ambi-test-run-a.timer" "ambi-test-run-a.timer loaded active waiting timer"
-    fi
-    ;;
-  stop)
-    [[ ${MOCK_SYSTEMCTL_STOP_FAIL:-0} == 1 ]] && exit 1
-    shift
-    if [[ -n $stopped_file ]]; then
-      for u in "$@"; do
-        [[ $u == -* ]] && continue
-        printf '%s\n' "$u" >>"$stopped_file"
-      done
-    fi
-    exit 0
-    ;;
-  reset-failed)
-    exit 0
-    ;;
-esac
-`)
-	newDigest := strings.Repeat("a", 64)
-	oldDigest := strings.Repeat("b", 64)
-	inUseDigest := strings.Repeat("c", 64)
-	imagesListFile := filepath.Join(mockRoot, "images.txt")
-	if err := os.WriteFile(imagesListFile, []byte(strings.Join([]string{
-		"ambi-gui-linux-amd64|" + newDigest + "|imgnew1111111",
-		"ambi-gui-linux-amd64|" + oldDigest + "|imgold2222222",
-		"ambi-gui-linux-amd64|" + inUseDigest + "|imguse3333333",
-		"ambi-gui-linux-amd64|dev|imgdev4444444",
-		"crbot-linux-amd64|" + oldDigest + "|imgcrbot55555",
-	}, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	psListFile := filepath.Join(mockRoot, "ps.txt")
-	if err := os.WriteFile(psListFile, []byte(strings.Join([]string{
-		"cid-live|live-sess|running|ambi-gui-x11-live",
-		"cid-unit-only|unit-only-live|running|ambi-gui-x11-unit",
-		"cid-run-ab|run-a-b|running|ambi-gui-x11-run-ab",
-		"cid-orphan|orphan-sess|exited|ambi-gui-x11-orphan",
-		"cid-created|created-orphan|created|ambi-gui-x11-created",
-		"cid-stale|stale-sess|running|ambi-gui-x11-stale",
-	}, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	dfListFile := filepath.Join(mockRoot, "df.txt")
-	if err := os.WriteFile(dfListFile, []byte("Local Volumes space usage:\nVOLUME NAME       LINKS     SIZE\nambi-gui-go-build-amd64   0   5.0MB\nambi-gui-go-build-arm64   0   9.0GB\nambi-gui-go-build-backup   0   9.0GB\nambi-gui-go-mod   0   64MB\n\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	volCacheRoot := filepath.Join(mockRoot, "vol-cache")
-	volAmd64 := filepath.Join(volCacheRoot, "ambi-gui-go-build-amd64")
-	if err := os.MkdirAll(filepath.Join(volAmd64, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(volAmd64, "empty_dir"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldCacheObj := filepath.Join(volAmd64, "sub", "old.obj")
-	newCacheObj := filepath.Join(volAmd64, "sub", "new.obj")
-	if err := os.WriteFile(oldCacheObj, make([]byte, 3*1048576), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(newCacheObj, make([]byte, 2*1048576), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldCacheTime := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(oldCacheObj, oldCacheTime, oldCacheTime); err != nil {
-		t.Fatal(err)
-	}
-	trimBin := filepath.Join(mockRoot, "trim-bin")
-	if err := os.MkdirAll(trimBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(trimBin, "du"), []byte(`#!/usr/bin/env bash
-set -euo pipefail
-if [[ ${1:-} == -sb ]]; then
-  dir=$2
-  total=0
-  while IFS= read -r -d '' f; do
-    sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f")
-    total=$((total + sz))
-  done < <(/usr/bin/find "$dir" -type f -print0)
-  printf '%d\t%s\n' "$total" "$dir"
-  exit 0
-fi
-exec /usr/bin/du "$@"
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(trimBin, "find"), []byte(`#!/usr/bin/env bash
-set -euo pipefail
-if [[ $* == *"-printf"* ]]; then
-  dir=$1
-  while IFS= read -r -d '' f; do
-    meta=$(stat -c '%Y %s %n' "$f" 2>/dev/null || stat -f '%m %z %N' "$f")
-    printf '%s\0' "$meta"
-  done < <(/usr/bin/find "$dir" -type f -print0)
-  exit 0
-fi
-exec /usr/bin/find "$@"
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
+		memCases := []struct {
+			name    string
+			env     []string
+			rc      int
+			wantOut string
+		}{
+			{
+				name: "linux host 3915 MiB + 8192 MiB swap passes",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+				},
+				rc:      0,
+				wantOut: "3915 MiB RAM + 8192 MiB swap",
+			},
+			{
+				name: "linux host boundary 3072 + 2560 = 5632 MiB passes",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3072<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3072, 2560),
+				},
+				rc: 0,
+			},
+			{
+				name: "linux host RAM below 3072 MiB fails",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3071<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3071, 8192),
+				},
+				rc:      2,
+				wantOut: "less than the 3072 MiB",
+			},
+			{
+				name: "linux host RAM+swap below 5632 MiB fails",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3072<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3072, 2559),
+				},
+				rc:      2,
+				wantOut: "less than the 5632 MiB",
+			},
+			{
+				name: "colima VM ignores host swap and enforces 5632 MiB RAM",
+				env: []string{
+					unamePath,
+					"HOME=" + colimaHome,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=arm64",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(5631<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+				},
+				rc:      2,
+				wantOut: "less than the 5632 MiB",
+			},
+			{
+				name: "AMBI_MIN_DOCKER_MEMORY_MIB override lowers limit",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3500<<20, 10),
+					"AMBI_MIN_DOCKER_MEMORY_MIB=3500",
+				},
+				rc: 0,
+			},
+			{
+				name: "AMBI_MIN_DOCKER_MEMORY_MIB override enforces higher RAM limit",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+					"AMBI_MIN_DOCKER_MEMORY_MIB=4096",
+				},
+				rc:      2,
+				wantOut: "less than the 4096 MiB",
+			},
+			{
+				name: "remote ssh docker context endpoint ignores host swap",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_CONTEXT_ENDPOINT=ssh://remote-docker",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+				},
+				rc:      2,
+				wantOut: "less than the 5632 MiB",
+			},
+			{
+				name: "colima context endpoint ignores host swap",
+				env: []string{
+					unamePath,
+					"MOCK_UNAME_S=Linux",
+					"MOCK_UNAME_M=x86_64",
+					"MOCK_DOCKER_CONTEXT_ENDPOINT=unix:///home/testuser/.colima/default/docker.sock",
+					"MOCK_DOCKER_MEMORY=" + strconv.FormatInt(3915<<20, 10),
+					"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+				},
+				rc:      2,
+				wantOut: "less than the 5632 MiB",
+			},
+			{
+				name: "leading-zero AMBI_MIN_DOCKER_MEMORY_MIB rejected as invalid base-10",
+				env: []string{
+					"AMBI_MIN_DOCKER_MEMORY_MIB=0800",
+				},
+				rc:      1,
+				wantOut: "invalid AMBI_MIN_DOCKER_MEMORY_MIB",
+			},
+		}
+		for _, tc := range memCases {
+			rc, out := run("scripts/linux/container-test.sh", []string{"x11"}, append(tc.env, unattended...))
+			if rc != tc.rc || (tc.wantOut != "" && !strings.Contains(out, tc.wantOut)) {
+				st.Fatalf("%s: rc=%d, want %d with %q\n%s", tc.name, rc, tc.rc, tc.wantOut, out)
+			}
+		}
 
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(systemctlLog)
-	sweepEnv := []string{
-		"MOCK_SYSTEMCTL_LOG=" + systemctlLog,
-		"MOCK_SYSTEMCTL_STOPPED=" + stoppedUnitsFile,
-		"MOCK_DOCKER_IMAGES_FILE=" + imagesListFile,
-		"MOCK_DOCKER_PS_FILE=" + psListFile,
-		"MOCK_DOCKER_PS_IDS=cid-live",
-		"MOCK_DOCKER_USED_IMAGES=ambi-gui-linux-amd64:" + inUseDigest,
-		"MOCK_DOCKER_INSPECT_IMAGES=sha256:imguse3333333",
-		"MOCK_DOCKER_VOLUMES=ambi-gui-go-build-amd64\nambi-gui-go-build-arm64\nambi-gui-go-build-backup\nambi-gui-go-mod",
-		"MOCK_DOCKER_DF_FILE=" + dfListFile,
-		"MOCK_SWEEP_VOL_ROOT=" + volCacheRoot,
-		"MOCK_TRIM_BIN=" + trimBin,
-		"AMBI_SWEEP_GO_CACHE_MAX_MIB=4",
-		"AMBI_SWEEP_MOCK_USER_BUS=" + filepath.Join(mockRoot, "xdg"),
-		"AMBI_SWEEP_DISK_WARN_MIB=999999999",
+		// Verify macOS /bin/bash (3.2) runtime compatibility when available.
+		if _, err := os.Stat("/bin/bash"); err == nil {
+			if rc, out := runWithBash("/bin/bash", "scripts/linux/container-test.sh", []string{"--arch", "amd64", "all"}, unattended); rc != 0 {
+				st.Fatalf("/bin/bash 3.2 container-test --arch amd64 all rc=%d, want 0\n%s", rc, out)
+			}
+		}
+
+	})
+
+	t.Run("remote_host_sweep", func(st *testing.T) {
+		st.Parallel()
+		h := newSubHarness(st)
+		mockRoot, mockBin, dockerLog := h.mockRoot, h.mockBin, h.dockerLog
+		writeMock, run, runWithBash := h.writeMock, h.run, h.runWithBash
+		// Test remote-host-sweep.sh with mock systemctl, docker, git bare repo, and expired data.
+		sweepRoot := st.TempDir()
+		for _, sub := range []string{"sessions", "runs/live-sess", "runs/expired-sess", "runs/unit-only-live"} {
+			if err := os.MkdirAll(filepath.Join(sweepRoot, sub), 0o755); err != nil {
+				st.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "live-sess.alive"), []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "run-a-b.alive"), []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sweepRoot, "sessions", "build-linux-gui.alive"), []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		oldTime15m := time.Now().Add(-15 * time.Minute)
+		for _, staleName := range []string{"stale-sess.alive", "stale-user.alive", "run-a.alive", "build.alive", "bare-unit.alive"} {
+			p := filepath.Join(sweepRoot, "sessions", staleName)
+			if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
+				st.Fatal(err)
+			}
+			if err := os.Chtimes(p, oldTime15m, oldTime15m); err != nil {
+				st.Fatal(err)
+			}
+		}
+		staleAlive := filepath.Join(sweepRoot, "sessions", "stale-sess.alive")
+		oldTime15d := time.Now().Add(-15 * 24 * time.Hour)
+		for _, oldRun := range []string{"expired-sess", "unit-only-live"} {
+			if err := os.Chtimes(filepath.Join(sweepRoot, "runs", oldRun), oldTime15d, oldTime15d); err != nil {
+				st.Fatal(err)
+			}
+		}
+		bareRepo := filepath.Join(sweepRoot, "repo.git")
+		if out, err := exec.Command("git", "init", "--bare", "-q", bareRepo).CombinedOutput(); err != nil {
+			st.Fatalf("git init bare: %v\n%s", err, out)
+		}
+		if out, err := exec.Command("git", "-C", mainRepo, "push", "-q", bareRepo, "HEAD:refs/heads/seed").CombinedOutput(); err != nil {
+			st.Fatalf("push seed: %v\n%s", err, out)
+		}
+		treeOut, err := exec.Command("git", "-C", mainRepo, "rev-parse", "HEAD^{tree}").Output()
+		if err != nil {
+			st.Fatal(err)
+		}
+		treeHash := strings.TrimSpace(string(treeOut))
+		createSnapshotRef := func(refName string, commitDate time.Time, looseMtime *time.Time) {
+			commitCmd := exec.Command("git", "-C", bareRepo, "commit-tree", treeHash, "-m", refName)
+			commitCmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_AUTHOR_DATE="+commitDate.UTC().Format(time.RFC3339),
+				"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e", "GIT_COMMITTER_DATE="+commitDate.UTC().Format(time.RFC3339),
+			)
+			cidOut, err := commitCmd.CombinedOutput()
+			if err != nil {
+				st.Fatalf("commit-tree: %v\n%s", err, cidOut)
+			}
+			cid := strings.TrimSpace(string(cidOut))
+			if out, err := exec.Command("git", "-C", bareRepo, "update-ref", refName, cid).CombinedOutput(); err != nil {
+				st.Fatalf("update-ref: %v\n%s", err, out)
+			}
+			if looseMtime != nil {
+				loosePath := filepath.Join(bareRepo, filepath.FromSlash(refName))
+				if err := os.Chtimes(loosePath, *looseMtime, *looseMtime); err != nil {
+					st.Fatal(err)
+				}
+			}
+		}
+		createSnapshotRef("refs/ambi-test/recent-wt", time.Now(), nil)
+		createSnapshotRef("refs/ambi-test/old-commit-fresh-ref", oldTime15d, nil)
+		oldRefTime := time.Now().Add(-15 * 24 * time.Hour)
+		createSnapshotRef("refs/ambi-test/old-wt", oldTime15d, &oldRefTime)
+		createSnapshotRef("refs/ambi-test/packed-wt", oldTime15d, &oldRefTime)
+		// Pack packed-wt only (no loose file and no reflog -> missing trustworthy update time -> preserved).
+		if out, err := exec.Command("git", "-C", bareRepo, "pack-refs", "--all").CombinedOutput(); err != nil {
+			st.Fatalf("pack-refs: %v\n%s", err, out)
+		}
+		// Recreate the loose refs for the three loose test cases with controlled mtimes.
+		for _, item := range []struct {
+			name  string
+			mtime *time.Time
+		}{
+			{"refs/ambi-test/recent-wt", nil},
+			{"refs/ambi-test/old-commit-fresh-ref", nil},
+			{"refs/ambi-test/old-wt", &oldRefTime},
+		} {
+			oidOut, err := exec.Command("git", "-C", bareRepo, "rev-parse", item.name).Output()
+			if err != nil {
+				st.Fatal(err)
+			}
+			loosePath := filepath.Join(bareRepo, filepath.FromSlash(item.name))
+			if err := os.MkdirAll(filepath.Dir(loosePath), 0o755); err != nil {
+				st.Fatal(err)
+			}
+			if err := os.WriteFile(loosePath, oidOut, 0o644); err != nil {
+				st.Fatal(err)
+			}
+			if item.mtime != nil {
+				if err := os.Chtimes(loosePath, *item.mtime, *item.mtime); err != nil {
+					st.Fatal(err)
+				}
+			}
+		}
+		_ = exec.Command("git", "-C", bareRepo, "update-ref", "-d", "refs/heads/seed").Run()
+
+		stoppedUnitsFile := filepath.Join(mockRoot, "stopped_units.txt")
+		systemctlLog := filepath.Join(mockRoot, "systemctl.log")
+		writeMock("systemctl", `set -euo pipefail
+	printf '%s\n' "$*" >>"$MOCK_SYSTEMCTL_LOG"
+	is_user=0
+	if [[ ${1:-} == --user ]]; then
+	  is_user=1
+	  shift
+	fi
+	stopped_file=${MOCK_SYSTEMCTL_STOPPED:-}
+	emit_unit() {
+	  local unit=$1 line=$2
+	  if [[ -n $stopped_file && -f $stopped_file ]] && grep -Fxq -- "$unit" "$stopped_file"; then
+	    return 0
+	  fi
+	  printf '%s\n' "$line"
 	}
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot}, sweepEnv); rc != 0 {
-		t.Fatalf("remote-host-sweep.sh rc=%d, want 0\n%s", rc, out)
-	} else {
-		if !strings.Contains(out, "stopped stale unit ambi-test-stale-sess-linux-gui.service") ||
+	case "${1:-}" in
+	  list-units)
+	    [[ ${MOCK_SYSTEMCTL_LIST_FAIL:-0} == 1 ]] && exit 1
+	    if (( is_user )); then
+	      emit_unit "ambi-test-stale-user-linux-gui.service" "ambi-test-stale-user-linux-gui.service loaded active running stale user test"
+	    else
+	      emit_unit "ambi-test-stale-sess-linux-gui.service" "ambi-test-stale-sess-linux-gui.service loaded active running stale test"
+	      emit_unit "ambi-test-live-sess-linux-gui.service" "ambi-test-live-sess-linux-gui.service loaded active running live test"
+	      emit_unit "ambi-test-unit-only-live-linux-gui.service" "ambi-test-unit-only-live-linux-gui.service loaded active running unit only live"
+	      emit_unit "ambi-test-run-a-linux-gui.service" "ambi-test-run-a-linux-gui.service loaded active running run-a test"
+	      emit_unit "ambi-test-run-a-b-linux-gui.service" "ambi-test-run-a-b-linux-gui.service loaded active running run-a-b test"
+	      emit_unit "ambi-test-build-linux-gui-linux-gui.service" "ambi-test-build-linux-gui-linux-gui.service loaded active running build-linux-gui test"
+	      emit_unit "ambi-test-bare-unit.service" "ambi-test-bare-unit.service loaded active running bare custom unit"
+	      emit_unit "ambi-test-stale-busy-linux-gui.service" "ambi-test-stale-busy-linux-gui.service loaded active running stale busy test"
+	      emit_unit "ambi-test-run-a.timer" "ambi-test-run-a.timer loaded active waiting timer"
+	    fi
+	    ;;
+	  stop)
+	    [[ ${MOCK_SYSTEMCTL_STOP_FAIL:-0} == 1 ]] && exit 1
+	    shift
+	    if [[ -n $stopped_file ]]; then
+	      for u in "$@"; do
+	        [[ $u == -* ]] && continue
+	        printf '%s\n' "$u" >>"$stopped_file"
+	      done
+	    fi
+	    exit 0
+	    ;;
+	  reset-failed)
+	    exit 0
+	    ;;
+	esac
+	`)
+		newDigest := strings.Repeat("a", 64)
+		oldDigest := strings.Repeat("b", 64)
+		inUseDigest := strings.Repeat("c", 64)
+		imagesListFile := filepath.Join(mockRoot, "images.txt")
+		if err := os.WriteFile(imagesListFile, []byte(strings.Join([]string{
+			"ambi-gui-linux-amd64|" + newDigest + "|imgnew1111111",
+			"ambi-gui-linux-amd64|" + oldDigest + "|imgold2222222",
+			"ambi-gui-linux-amd64|" + inUseDigest + "|imguse3333333",
+			"ambi-gui-linux-amd64|dev|imgdev4444444",
+			"crbot-linux-amd64|" + oldDigest + "|imgcrbot55555",
+		}, "\n")+"\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		psListFile := filepath.Join(mockRoot, "ps.txt")
+		if err := os.WriteFile(psListFile, []byte(strings.Join([]string{
+			"cid-live|live-sess|running|ambi-gui-x11-live",
+			"cid-unit-only|unit-only-live|running|ambi-gui-x11-unit",
+			"cid-run-ab|run-a-b|running|ambi-gui-x11-run-ab",
+			"cid-orphan|orphan-sess|exited|ambi-gui-x11-orphan",
+			"cid-created|created-orphan|created|ambi-gui-x11-created",
+			"cid-stale|stale-sess|running|ambi-gui-x11-stale",
+		}, "\n")+"\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		dfListFile := filepath.Join(mockRoot, "df.txt")
+		if err := os.WriteFile(dfListFile, []byte("Local Volumes space usage:\nVOLUME NAME       LINKS     SIZE\nambi-gui-go-build-amd64   0   5.0MB\nambi-gui-go-build-arm64   0   9.0GB\nambi-gui-go-build-backup   0   9.0GB\nambi-gui-go-mod   0   64MB\n\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		volCacheRoot := filepath.Join(mockRoot, "vol-cache")
+		volAmd64 := filepath.Join(volCacheRoot, "ambi-gui-go-build-amd64")
+		if err := os.MkdirAll(filepath.Join(volAmd64, "sub"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(volAmd64, "empty_dir"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		oldCacheObj := filepath.Join(volAmd64, "sub", "old.obj")
+		newCacheObj := filepath.Join(volAmd64, "sub", "new.obj")
+		if err := os.WriteFile(oldCacheObj, make([]byte, 3*1048576), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(newCacheObj, make([]byte, 2*1048576), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		oldCacheTime := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(oldCacheObj, oldCacheTime, oldCacheTime); err != nil {
+			st.Fatal(err)
+		}
+		trimBin := filepath.Join(mockRoot, "trim-bin")
+		if err := os.MkdirAll(trimBin, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(trimBin, "du"), []byte(`#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ ${1:-} == -sb ]]; then
+	  dir=$2
+	  total=0
+	  while IFS= read -r -d '' f; do
+	    sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f")
+	    total=$((total + sz))
+	  done < <(/usr/bin/find "$dir" -type f -print0)
+	  printf '%d\t%s\n' "$total" "$dir"
+	  exit 0
+	fi
+	exec /usr/bin/du "$@"
+	`), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(trimBin, "find"), []byte(`#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ $* == *"-printf"* ]]; then
+	  dir=$1
+	  while IFS= read -r -d '' f; do
+	    meta=$(stat -c '%Y %s %n' "$f" 2>/dev/null || stat -f '%m %z %N' "$f")
+	    printf '%s\0' "$meta"
+	  done < <(/usr/bin/find "$dir" -type f -print0)
+	  exit 0
+	fi
+	exec /usr/bin/find "$@"
+	`), 0o755); err != nil {
+			st.Fatal(err)
+		}
+
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(systemctlLog)
+		sweepEnv := []string{
+			"MOCK_SYSTEMCTL_LOG=" + systemctlLog,
+			"MOCK_SYSTEMCTL_STOPPED=" + stoppedUnitsFile,
+			"MOCK_DOCKER_IMAGES_FILE=" + imagesListFile,
+			"MOCK_DOCKER_PS_FILE=" + psListFile,
+			"MOCK_DOCKER_PS_IDS=cid-live",
+			"MOCK_DOCKER_USED_IMAGES=ambi-gui-linux-amd64:" + inUseDigest,
+			"MOCK_DOCKER_INSPECT_IMAGES=sha256:imguse3333333",
+			"MOCK_DOCKER_VOLUMES=ambi-gui-go-build-amd64\nambi-gui-go-build-arm64\nambi-gui-go-build-backup\nambi-gui-go-mod",
+			"MOCK_DOCKER_DF_FILE=" + dfListFile,
+			"MOCK_SWEEP_VOL_ROOT=" + volCacheRoot,
+			"MOCK_TRIM_BIN=" + trimBin,
+			"AMBI_SWEEP_GO_CACHE_MAX_MIB=4",
+			"AMBI_SWEEP_MOCK_USER_BUS=" + filepath.Join(mockRoot, "xdg"),
+			"AMBI_SWEEP_DISK_WARN_MIB=999999999",
+		}
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot}, sweepEnv); rc != 0 {
+			st.Fatalf("remote-host-sweep.sh rc=%d, want 0\n%s", rc, out)
+		} else if !strings.Contains(out, "stopped stale unit ambi-test-stale-sess-linux-gui.service") ||
 			!strings.Contains(out, "stopped stale unit ambi-test-stale-user-linux-gui.service") ||
 			!strings.Contains(out, "stopped stale unit ambi-test-run-a-linux-gui.service") ||
 			!strings.Contains(out, "removed stale heartbeat build.alive") ||
@@ -4080,1044 +4193,1041 @@ exec /usr/bin/find "$@"
 			!strings.Contains(out, "trimmed Go build cache volume ambi-gui-go-build-amd64") ||
 			!strings.Contains(out, "trimmed_volumes=1") ||
 			!strings.Contains(out, "WARN low disk space") {
-			t.Fatalf("remote-host-sweep.sh missing expected actions:\n%s", out)
+			st.Fatalf("remote-host-sweep.sh missing expected actions:\n%s", out)
 		}
-	}
-	sysLogData, _ := os.ReadFile(systemctlLog)
-	if strings.Contains(string(sysLogData), "stop ambi-test-run-a-b-linux-gui.service") ||
-		strings.Contains(string(sysLogData), "stop ambi-test-build-linux-gui") ||
-		strings.Contains(string(sysLogData), "stop ambi-test-bare-unit.service") ||
-		strings.Contains(string(sysLogData), "stop ambi-test-run-a.timer") ||
-		strings.Contains(string(sysLogData), "stop ambi-test-live-sess-linux-gui.service") ||
-		strings.Contains(string(sysLogData), "stop ambi-test-unit-only-live-linux-gui.service") {
-		t.Fatalf("sweep stopped an active, bare, or non-service unit:\n%s", sysLogData)
-	}
-	if _, err := os.Stat(staleAlive); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale.alive should have been removed: %v", err)
-	}
-	for _, kept := range []string{
-		filepath.Join(sweepRoot, "sessions", "live-sess.alive"),
-		filepath.Join(sweepRoot, "sessions", "run-a-b.alive"),
-		filepath.Join(sweepRoot, "sessions", "build-linux-gui.alive"),
-		filepath.Join(sweepRoot, "runs", "live-sess"),
-		filepath.Join(sweepRoot, "runs", "unit-only-live"),
-	} {
-		if _, err := os.Stat(kept); err != nil {
-			t.Fatalf("active path %s should be preserved: %v", kept, err)
+		sysLogData, _ := os.ReadFile(systemctlLog)
+		if strings.Contains(string(sysLogData), "stop ambi-test-run-a-b-linux-gui.service") ||
+			strings.Contains(string(sysLogData), "stop ambi-test-build-linux-gui") ||
+			strings.Contains(string(sysLogData), "stop ambi-test-bare-unit.service") ||
+			strings.Contains(string(sysLogData), "stop ambi-test-run-a.timer") ||
+			strings.Contains(string(sysLogData), "stop ambi-test-live-sess-linux-gui.service") ||
+			strings.Contains(string(sysLogData), "stop ambi-test-unit-only-live-linux-gui.service") {
+			st.Fatalf("sweep stopped an active, bare, or non-service unit:\n%s", sysLogData)
 		}
-	}
-	if _, err := os.Stat(filepath.Join(sweepRoot, "runs", "expired-sess")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("runs/expired-sess should have been removed: %v", err)
-	}
-	for _, keptRef := range []string{"refs/ambi-test/recent-wt", "refs/ambi-test/old-commit-fresh-ref", "refs/ambi-test/packed-wt"} {
-		if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", keptRef).Run(); err != nil {
-			t.Fatalf("ref %s should be preserved: %v", keptRef, err)
+		if _, err := os.Stat(staleAlive); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("stale.alive should have been removed: %v", err)
 		}
-	}
-	if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-wt").Run(); err == nil {
-		t.Fatalf("old ref refs/ambi-test/old-wt should have been deleted")
-	}
-	sweepDocker, _ := os.ReadFile(dockerLog)
-	if strings.Contains(string(sweepDocker), "rm -f cid-live") ||
-		strings.Contains(string(sweepDocker), "rm -f cid-unit-only") ||
-		strings.Contains(string(sweepDocker), "rm -f cid-run-ab") ||
-		!strings.Contains(string(sweepDocker), "rm -f cid-orphan") ||
-		!strings.Contains(string(sweepDocker), "rm -f cid-created") ||
-		!strings.Contains(string(sweepDocker), "rm -f cid-stale") ||
-		!strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+oldDigest) ||
-		!strings.Contains(string(sweepDocker), "-v ambi-gui-go-build-amd64:/cache/build") ||
-		strings.Contains(string(sweepDocker), "ambi-gui-go-build-arm64") ||
-		strings.Contains(string(sweepDocker), "ambi-gui-go-build-backup") ||
-		strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+newDigest) ||
-		strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+inUseDigest) ||
-		strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:dev") ||
-		strings.Contains(string(sweepDocker), "crbot-linux-amd64") {
-		t.Fatalf("sweep docker operations violated whitelist:\n%s", sweepDocker)
-	}
-	if _, err := os.Stat(oldCacheObj); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("trimmed Go cache should delete old.obj: %v", err)
-	}
-	if _, err := os.Stat(newCacheObj); err != nil {
-		t.Fatalf("trimmed Go cache should preserve new.obj: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(volAmd64, "empty_dir")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("trimmed Go cache should delete empty_dir: %v", err)
-	}
-	if sweepLogData, err := os.ReadFile(filepath.Join(sweepRoot, "sweep.log")); err != nil || !strings.Contains(string(sweepLogData), "sweep: summary") {
-		t.Fatalf("sweep.log missing summary: %v\n%s", err, sweepLogData)
-	}
-
-	// Verify sweep boundary guards: invalid --root, symlinked --root/runs, list-units/stop failures, run.lock contention, volume ps failure.
-	for _, badRoot := range []string{"/", "/var", "/tmp/../bad"} {
-		if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", badRoot, "--no-log-file"}, nil); rc != 1 {
-			t.Fatalf("sweep --root %q rc=%d, want 1", badRoot, rc)
+		for _, kept := range []string{
+			filepath.Join(sweepRoot, "sessions", "live-sess.alive"),
+			filepath.Join(sweepRoot, "sessions", "run-a-b.alive"),
+			filepath.Join(sweepRoot, "sessions", "build-linux-gui.alive"),
+			filepath.Join(sweepRoot, "runs", "live-sess"),
+			filepath.Join(sweepRoot, "runs", "unit-only-live"),
+		} {
+			if _, err := os.Stat(kept); err != nil {
+				st.Fatalf("active path %s should be preserved: %v", kept, err)
+			}
 		}
-	}
-	symlinkRoot := filepath.Join(t.TempDir(), "symroot")
-	if err := os.Symlink(sweepRoot, symlinkRoot); err != nil {
-		t.Fatal(err)
-	}
-	if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symlinkRoot, "--no-log-file"}, nil); rc != 1 {
-		t.Fatalf("sweep symlink root rc=%d, want 1", rc)
-	}
-	symRunsRoot := t.TempDir()
-	if err := os.Symlink(t.TempDir(), filepath.Join(symRunsRoot, "runs")); err != nil {
-		t.Fatal(err)
-	}
-	if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symRunsRoot, "--no-log-file"}, nil); rc != 1 {
-		t.Fatalf("sweep symlink runs/ rc=%d, want 1", rc)
-	}
-
-	// Re-create stale-sess.alive for failure-preservation tests.
-	if err := os.WriteFile(staleAlive, []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(staleAlive, oldTime15m, oldTime15m); err != nil {
-		t.Fatal(err)
-	}
-	rmCmdRe := regexp.MustCompile(`(?m)^rm -f `)
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_SYSTEMCTL_LIST_FAIL=1"}, sweepEnv...)); rc != 0 {
-		t.Fatalf("sweep list-units fail rc=%d, want 0\n%s", rc, out)
-	} else if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) {
-		t.Fatalf("sweep removed containers when list-units failed:\n%s", dlog)
-	}
-	if _, err := os.Stat(staleAlive); err != nil {
-		t.Fatalf("stale.alive should be preserved when list-units failed: %v", err)
-	}
-
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(stoppedUnitsFile)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_SYSTEMCTL_STOP_FAIL=1"}, sweepEnv...)); rc != 0 {
-		t.Fatalf("sweep stop fail rc=%d, want 0\n%s", rc, out)
-	} else if dlog, _ := os.ReadFile(dockerLog); strings.Contains(string(dlog), "rm -f cid-stale") {
-		t.Fatalf("sweep removed cid-stale when systemctl stop failed:\n%s", dlog)
-	}
-	if _, err := os.Stat(staleAlive); err != nil {
-		t.Fatalf("stale.alive should be preserved when systemctl stop failed: %v", err)
-	}
-
-	// Volume ps failure must never be treated as empty/idle; rmi failure must not increment pruned_images.
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_DOCKER_RMI_FAIL=1"}, sweepEnv...)); rc != 0 || !strings.Contains(out, "pruned_images=0") {
-		t.Fatalf("sweep rmi failure rc=%d\n%s", rc, out)
-	}
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_DOCKER_VOL_PS_FAIL=1"}, sweepEnv...)); rc != 0 || !strings.Contains(out, "skipped Go build cache trim for ambi-gui-go-build-amd64 (docker ps failed)") {
-		t.Fatalf("sweep volume ps failure rc=%d\n%s", rc, out)
-	} else if dlog, _ := os.ReadFile(dockerLog); strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
-		t.Fatalf("sweep trimmed volume despite docker ps failure:\n%s", dlog)
-	}
-
-	// Pre-lock Step 1 (sweep.lock only) vs run.lock behavior:
-	// Case A: A dead orchestrator left an orphaned stale unit holding run.lock.
-	// Step 1 stops the stale unit before run.lock, unblocking flock -w 5 so Steps 2-5 run.
-	liveLockAlive := filepath.Join(sweepRoot, "sessions", "live-sess.alive")
-	if err := os.WriteFile(liveLockAlive, []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	staleBusyAlive := filepath.Join(sweepRoot, "sessions", "stale-busy.alive")
-	if err := os.WriteFile(staleBusyAlive, []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(staleBusyAlive, oldTime15m, oldTime15m); err != nil {
-		t.Fatal(err)
-	}
-	expiredBusyRun := filepath.Join(sweepRoot, "runs", "expired-busy")
-	if err := os.MkdirAll(expiredBusyRun, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(expiredBusyRun, oldTime15d, oldTime15d); err != nil {
-		t.Fatal(err)
-	}
-	createSnapshotRef("refs/ambi-test/old-busy-wt", oldTime15d, &oldRefTime)
-
-	expiredIncoming := filepath.Join(sweepRoot, "deps-cache", ".incoming", "expired-incoming-sess")
-	if err := os.MkdirAll(expiredIncoming, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(expiredIncoming, "part"), []byte("stale"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(expiredIncoming, oldTime15d, oldTime15d); err != nil {
-		t.Fatal(err)
-	}
-
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(systemctlLog)
-	unwedgeCmd := exec.Command("bash", "-c", `
-		exec 9>"$1"
-		flock -n 9 || exit 1
-		printf 'LOCKED\n'
-		for _ in $(seq 1 100); do
-			if [[ -f "$2" ]] && grep -Fxq -- "ambi-test-stale-busy-linux-gui.service" "$2"; then
-				exit 0
-			fi
-			sleep 0.05
-		done
-		exit 2
-	`, "_", filepath.Join(sweepRoot, "run.lock"), stoppedUnitsFile)
-	unwedgeCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
-	unwedgeOut, err := unwedgeCmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := unwedgeCmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 7)
-	if _, err := io.ReadFull(unwedgeOut, buf); err != nil || string(buf) != "LOCKED\n" {
-		_ = unwedgeCmd.Process.Kill()
-		t.Fatalf("failed acquiring unwedge run.lock: %v %q", err, string(buf))
-	}
-	rc, out = run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
-	if err := unwedgeCmd.Wait(); err != nil {
-		t.Fatalf("unwedge lock holder exited unexpectedly: %v", err)
-	}
-	if rc != 0 || strings.Contains(out, "run.lock busy") {
-		t.Fatalf("expected stale unit stop to release run.lock for flock -w 5, got rc=%d\n%s", rc, out)
-	}
-	if slog, _ := os.ReadFile(systemctlLog); !strings.Contains(string(slog), "stop ambi-test-stale-busy-linux-gui.service") || strings.Contains(string(slog), "stop ambi-test-live-sess-linux-gui.service") {
-		t.Fatalf("sweep should stop stale-busy without stopping live-sess:\n%s", slog)
-	}
-	if _, err := os.Stat(staleBusyAlive); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale-busy.alive should be removed: %v", err)
-	}
-	if _, err := os.Stat(liveLockAlive); err != nil {
-		t.Fatalf("fresh live-sess.alive should be preserved: %v", err)
-	}
-	if _, err := os.Stat(expiredBusyRun); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("runs/expired-busy should be removed once unwedged: %v", err)
-	}
-	if _, err := os.Stat(expiredIncoming); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("deps-cache/.incoming/expired-incoming-sess should be removed once unwedged: %v", err)
-	}
-	if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt").Run(); err == nil {
-		t.Fatalf("refs/ambi-test/old-busy-wt should be removed once unwedged")
-	}
-
-	// Case B: An active live session holds run.lock with no stale units;
-	// Step 1 must preserve live-sess and Steps 2-5 must immediately skip with run.lock busy.
-	expiredBusyRun2 := filepath.Join(sweepRoot, "runs", "expired-busy-2")
-	if err := os.MkdirAll(expiredBusyRun2, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(expiredBusyRun2, oldTime15d, oldTime15d); err != nil {
-		t.Fatal(err)
-	}
-	createSnapshotRef("refs/ambi-test/old-busy-wt-2", oldTime15d, &oldRefTime)
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(systemctlLog)
-	lockCmd := exec.Command("bash", "-c", `exec 9>"$1"; flock -n 9 || exit 1; printf 'LOCKED\n'; read -r || true`, "_", filepath.Join(sweepRoot, "run.lock"))
-	lockCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
-	lockIn, err := lockCmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	lockOut, err := lockCmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lockCmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(lockOut, buf); err != nil || string(buf) != "LOCKED\n" {
-		_ = lockCmd.Process.Kill()
-		t.Fatalf("failed acquiring test run.lock: %v %q", err, string(buf))
-	}
-	rc, out = run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
-	_ = lockIn.Close()
-	if err := lockCmd.Wait(); err != nil {
-		t.Fatalf("run.lock holder exited unexpectedly: %v", err)
-	}
-	if rc != 0 || !strings.Contains(out, "run.lock busy") {
-		t.Fatalf("sweep under held run.lock rc=%d\n%s", rc, out)
-	}
-	if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
-		t.Fatalf("sweep stopped fresh units while run.lock was held:\n%s", slog)
-	}
-	if _, err := os.Stat(liveLockAlive); err != nil {
-		t.Fatalf("live-sess.alive removed while run.lock was held: %v", err)
-	}
-	if _, err := os.Stat(expiredBusyRun2); err != nil {
-		t.Fatalf("runs/expired-busy-2 removed while run.lock was held: %v", err)
-	}
-	if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt-2").Run(); err != nil {
-		t.Fatalf("refs/ambi-test/old-busy-wt-2 removed while run.lock was held: %v", err)
-	}
-	if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) || strings.Contains(string(dlog), "rmi ") || strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
-		t.Fatalf("sweep mutated docker state while run.lock was held:\n%s", dlog)
-	}
-
-	// --no-log-file --root <nonexistent> must still acquire sweep.lock BEFORE run.lock.
-	freshSweepRoot := filepath.Join(t.TempDir(), "fresh-sweep")
-	flockOrderLog := filepath.Join(mockRoot, "flock-order.log")
-	_ = os.Remove(flockOrderLog)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", freshSweepRoot, "--no-log-file"}, append([]string{
-		"MOCK_FLOCK_ROOT=" + freshSweepRoot,
-		"MOCK_FLOCK_LOG=" + flockOrderLog,
-	}, sweepEnv...)); rc != 0 {
-		t.Fatalf("--no-log-file nonexistent root rc=%d\n%s", rc, out)
-	}
-	if flockOrder, err := os.ReadFile(flockOrderLog); err != nil || !strings.HasPrefix(string(flockOrder), "sweep.lock\nrun.lock\n") {
-		t.Fatalf("expected sweep.lock before run.lock for fresh --no-log-file root, got err=%v %q", err, flockOrder)
-	}
-
-	// Unavailable outer sweep.lock (symlink or read-only or held) must prevent ALL cleanups.
-	symLockRoot := t.TempDir()
-	for _, sub := range []string{"sessions", "runs/expired-outer"} {
-		if err := os.MkdirAll(filepath.Join(symLockRoot, sub), 0o755); err != nil {
-			t.Fatal(err)
+		if _, err := os.Stat(filepath.Join(sweepRoot, "runs", "expired-sess")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("runs/expired-sess should have been removed: %v", err)
 		}
-	}
-	outerStaleAlive := filepath.Join(symLockRoot, "sessions", "stale-sess.alive")
-	if err := os.WriteFile(outerStaleAlive, []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chtimes(outerStaleAlive, oldTime15m, oldTime15m)
-	_ = os.Chtimes(filepath.Join(symLockRoot, "runs", "expired-outer"), oldTime15d, oldTime15d)
-	if err := os.Symlink(filepath.Join(t.TempDir(), "target"), filepath.Join(symLockRoot, "sweep.lock")); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(systemctlLog)
-	_ = os.Remove(stoppedUnitsFile)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symLockRoot, "--no-log-file"}, sweepEnv); rc != 1 || !strings.Contains(out, "refusing symlink") || !strings.Contains(out, "sweep.lock") {
-		t.Fatalf("symlink sweep.lock rc=%d\n%s", rc, out)
-	}
-	if _, err := os.Stat(filepath.Join(symLockRoot, "runs", "expired-outer")); err != nil {
-		t.Fatalf("expired run deleted despite symlink sweep.lock: %v", err)
-	}
-	if _, err := os.Stat(outerStaleAlive); err != nil {
-		t.Fatalf("stale alive removed despite symlink sweep.lock: %v", err)
-	}
-	if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
-		t.Fatalf("unit stopped despite symlink sweep.lock:\n%s", slog)
-	}
-	if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) || strings.Contains(string(dlog), "rmi ") || strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
-		t.Fatalf("docker mutated despite symlink sweep.lock:\n%s", dlog)
-	}
-
-	roLockRoot := t.TempDir()
-	for _, sub := range []string{"sessions", "runs/expired-ro"} {
-		if err := os.MkdirAll(filepath.Join(roLockRoot, sub), 0o755); err != nil {
-			t.Fatal(err)
+		for _, keptRef := range []string{"refs/ambi-test/recent-wt", "refs/ambi-test/old-commit-fresh-ref", "refs/ambi-test/packed-wt"} {
+			if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", keptRef).Run(); err != nil {
+				st.Fatalf("ref %s should be preserved: %v", keptRef, err)
+			}
 		}
-	}
-	_ = os.Chtimes(filepath.Join(roLockRoot, "runs", "expired-ro"), oldTime15d, oldTime15d)
-	roSweepLock := filepath.Join(roLockRoot, "sweep.lock")
-	if err := os.Mkdir(roSweepLock, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(dockerLog)
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", roLockRoot, "--no-log-file"}, sweepEnv); rc != 0 || !strings.Contains(out, "cannot open") {
-		t.Fatalf("unwritable sweep.lock rc=%d\n%s", rc, out)
-	}
-	if _, err := os.Stat(filepath.Join(roLockRoot, "runs", "expired-ro")); err != nil {
-		t.Fatalf("expired run deleted despite unwritable sweep.lock: %v", err)
-	}
-
-	// Active outer sweep.lock held by another sweep must also skip all cleanups (including Step 1).
-	_ = os.Remove(dockerLog)
-	_ = os.Remove(systemctlLog)
-	staleHeldAlive := filepath.Join(sweepRoot, "sessions", "stale-sweep-held.alive")
-	if err := os.WriteFile(staleHeldAlive, []byte("ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(staleHeldAlive, oldTime15m, oldTime15m); err != nil {
-		t.Fatal(err)
-	}
-	sweepLockCmd := exec.Command("bash", "-c", `exec 8>"$1"; flock -n 8 || exit 1; printf 'LOCKED\n'; read -r || true`, "_", filepath.Join(sweepRoot, "sweep.lock"))
-	sweepLockCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
-	sweepLockIn, err := sweepLockCmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sweepLockOut, err := sweepLockCmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sweepLockCmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(sweepLockOut, buf); err != nil || string(buf) != "LOCKED\n" {
-		_ = sweepLockCmd.Process.Kill()
-		t.Fatalf("failed acquiring test sweep.lock: %v %q", err, string(buf))
-	}
-	rc, out = run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
-	_ = sweepLockIn.Close()
-	if err := sweepLockCmd.Wait(); err != nil {
-		t.Fatalf("sweep.lock holder exited unexpectedly: %v", err)
-	}
-	if rc != 0 || !strings.Contains(out, "another sweep holds") {
-		t.Fatalf("held sweep.lock rc=%d\n%s", rc, out)
-	}
-	if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
-		t.Fatalf("sweep stopped units while sweep.lock was held:\n%s", slog)
-	}
-	if _, err := os.Stat(staleHeldAlive); err != nil {
-		t.Fatalf("stale-sweep-held.alive removed while sweep.lock was held: %v", err)
-	}
-	if _, err := os.Stat(expiredBusyRun2); err != nil {
-		t.Fatalf("runs/expired-busy-2 removed while sweep.lock was held: %v", err)
-	}
-	if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt-2").Run(); err != nil {
-		t.Fatalf("refs/ambi-test/old-busy-wt-2 removed while sweep.lock was held: %v", err)
-	}
-
-	if _, err := os.Stat("/bin/bash"); err == nil {
-		if rc, out := runWithBash("/bin/bash", "scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv); rc != 0 {
-			t.Fatalf("/bin/bash 3.2 remote-host-sweep.sh rc=%d, want 0\n%s", rc, out)
+		if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-wt").Run(); err == nil {
+			st.Fatalf("old ref refs/ambi-test/old-wt should have been deleted")
 		}
-	}
-
-	// Case C: AMBI_SWEEP_RETENTION_DAYS=0 still enforces a >= 3600s protection window on deps-cache/.incoming.
-	freshInc := filepath.Join(sweepRoot, "deps-cache", ".incoming", "fresh-incoming-sess")
-	staleInc := filepath.Join(sweepRoot, "deps-cache", ".incoming", "stale-incoming-sess")
-	for _, p := range []string{freshInc, staleInc} {
-		if err := os.MkdirAll(p, 0o755); err != nil {
-			t.Fatal(err)
+		sweepDocker, _ := os.ReadFile(dockerLog)
+		if strings.Contains(string(sweepDocker), "rm -f cid-live") ||
+			strings.Contains(string(sweepDocker), "rm -f cid-unit-only") ||
+			strings.Contains(string(sweepDocker), "rm -f cid-run-ab") ||
+			!strings.Contains(string(sweepDocker), "rm -f cid-orphan") ||
+			!strings.Contains(string(sweepDocker), "rm -f cid-created") ||
+			!strings.Contains(string(sweepDocker), "rm -f cid-stale") ||
+			!strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+oldDigest) ||
+			!strings.Contains(string(sweepDocker), "-v ambi-gui-go-build-amd64:/cache/build") ||
+			strings.Contains(string(sweepDocker), "ambi-gui-go-build-arm64") ||
+			strings.Contains(string(sweepDocker), "ambi-gui-go-build-backup") ||
+			strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+newDigest) ||
+			strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:"+inUseDigest) ||
+			strings.Contains(string(sweepDocker), "rmi ambi-gui-linux-amd64:dev") ||
+			strings.Contains(string(sweepDocker), "crbot-linux-amd64") {
+			st.Fatalf("sweep docker operations violated whitelist:\n%s", sweepDocker)
 		}
-	}
-	nowInc := time.Now()
-	freshIncTime := nowInc.Add(-1800 * time.Second)
-	staleIncTime := nowInc.Add(-4000 * time.Second)
-	if err := os.Chtimes(freshInc, freshIncTime, freshIncTime); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(staleInc, staleIncTime, staleIncTime); err != nil {
-		t.Fatal(err)
-	}
-	if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{
-		"AMBI_SWEEP_RETENTION_DAYS=0",
-	}, sweepEnv...)); rc != 0 {
-		t.Fatalf("retention=0 sweep rc=%d\n%s", rc, out)
-	}
-	if _, err := os.Stat(freshInc); err != nil {
-		t.Fatalf("1800s-old .incoming dir deleted under retention=0 (< 3600s protection): %v", err)
-	}
-	if _, err := os.Stat(staleInc); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("4000s-old .incoming dir should be removed under retention=0 (> 3600s): %v", err)
-	}
-
-	// Test remote-host-setup.sh CLI validation, private-key rejection, isolated root swap safety, and stdin-consuming --host mock SSH.
-	if rc, _ := run("scripts/linux/remote-host-setup.sh", []string{"--help"}, nil); rc != 0 {
-		t.Fatalf("remote-host-setup.sh --help rc=%d, want 0", rc)
-	}
-	for _, badArgs := range [][]string{
-		{"--arch", "386"},
-		{"--root", "relative/path"},
-		{"--root", "/"},
-		{"--root", "/var"},
-		{"--root", "/tmp/../bad"},
-		{"--root", "/tmp/ambi root"},
-		{"--root", "/tmp/a'b"},
-		{"--root", `/tmp/a"b`},
-		{"--root", `/tmp/a\b`},
-		{"--root", "/tmp/a%b"},
-		{"--swap-file", "/swap file"},
-		{"--swap-mib", "0800"},
-	} {
-		if rc, _ := run("scripts/linux/remote-host-setup.sh", badArgs, nil); rc != 1 {
-			t.Fatalf("remote-host-setup.sh %v rc=%d, want 1", badArgs, rc)
+		if _, err := os.Stat(oldCacheObj); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("trimmed Go cache should delete old.obj: %v", err)
 		}
-	}
-
-	writeDirMock := func(dir, name, body string) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
+		if _, err := os.Stat(newCacheObj); err != nil {
+			st.Fatalf("trimmed Go cache should preserve new.obj: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
-			t.Fatal(err)
+		if _, err := os.Stat(filepath.Join(volAmd64, "empty_dir")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("trimmed Go cache should delete empty_dir: %v", err)
 		}
-	}
-
-	// Isolated fake-root harness: tests zero-command path validation rejection, swap activation failure safety, and loginctl error propagation.
-	rootMockBin := filepath.Join(mockRoot, "root-bin")
-	rootOpsLog := filepath.Join(mockRoot, "root-ops.log")
-	writeDirMock(rootMockBin, "id", `case "${1:-}" in
-  -u) echo 0 ;;
-  -nG) echo "docker" ;;
-  *) echo "uid=999(ambi-ci)" ;;
-esac
-`)
-	writeDirMock(rootMockBin, "getent", `printf 'ambi-ci:x:999:988::%s:/bin/bash\n' "$MOCK_CI_HOME"
-`)
-	writeDirMock(rootMockBin, "dpkg", "printf 'dpkg %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
-	writeDirMock(rootMockBin, "apt-get", "printf 'apt-get %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
-	writeDirMock(rootMockBin, "useradd", "printf 'useradd %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
-	writeDirMock(rootMockBin, "usermod", "printf 'usermod %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
-	writeDirMock(rootMockBin, "chown", "printf 'chown %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
-	writeDirMock(rootMockBin, "chmod", "exit 0\n")
-	writeDirMock(rootMockBin, "install", `printf 'install %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
-src="" dst=""
-for a in "$@"; do src=$dst; dst=$a; done
-# Handle "-m 0755 -o user -g group src dst": copy src to dst cleanly without chown.
-mkdir -p "$(dirname "$dst")"
-cp "$src" "$dst"
-`)
-	writeDirMock(rootMockBin, "runuser", `printf 'runuser %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
-while [[ $# -gt 0 ]]; do
-  if [[ $1 == -- ]]; then shift; break; fi
-  shift
-done
-exec "$@"
-`)
-	writeDirMock(rootMockBin, "systemctl", `printf 'systemctl %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
-`)
-	writeDirMock(rootMockBin, "loginctl", `printf 'loginctl %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
-if [[ ${1:-} == show-user ]]; then
-  printf '%s\n' "${MOCK_LOGINCTL_LINGER:-yes}"
-  exit 0
-fi
-if [[ ${1:-} == enable-linger && ${MOCK_LOGINCTL_FAIL:-0} == 1 ]]; then
-  echo "loginctl enable-linger failed" >&2
-  exit 1
-fi
-exit 0
-`)
-	writeDirMock(rootMockBin, "stat", `if [[ ${1:-} == -c && ${2:-} == %s ]]; then
-  wc -c <"$3" | tr -d '[:space:]'
-  printf '\n'
-  exit 0
-fi
-exec /usr/bin/stat "$@"
-`)
-	writeDirMock(rootMockBin, "df", `printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n'
-printf '/dev/vda1 50000 10000 %s 25%% /\n' "${MOCK_DF_AVAIL_MIB:-30000}"
-`)
-	writeDirMock(rootMockBin, "fallocate", `printf 'fallocate %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
-for a in "$@"; do last=$a; done
-printf 'newswap' >"$last"
-`)
-	writeDirMock(rootMockBin, "mkswap", `printf 'mkswap %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
-`)
-	writeDirMock(rootMockBin, "swapon", `printf 'swapon %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
-if [[ ${1:-} == --show=* ]]; then
-  printf '%b' "${MOCK_SWAPON_LINES:-}"
-  exit 0
-fi
-if [[ ${MOCK_SWAPON_NEW_FAIL:-0} == 1 && ${1:-} == *.new.* ]]; then
-  echo "swapon rejected staged swapfile $1" >&2
-  exit 1
-fi
-exit 0
-`)
-	writeDirMock(rootMockBin, "swapoff", `printf 'swapoff %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
-`)
-	writeDirMock(rootMockBin, "getconf", `if [[ ${1:-} == PAGESIZE ]]; then echo 4096; exit 0; fi
-exec /usr/bin/getconf "$@"
-`)
-
-	rootTestDir := t.TempDir()
-	rootEtcDir := filepath.Join(rootTestDir, "etc")
-	rootCiHome := filepath.Join(rootTestDir, "home")
-	rootLocalVar := filepath.Join(rootTestDir, "ambi-ci")
-	rootSwapDir := filepath.Join(rootTestDir, "swapdir")
-	if err := os.MkdirAll(rootEtcDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(rootCiHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(rootSwapDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldSwapFile := filepath.Join(rootSwapDir, "swapfile")
-	if err := os.WriteFile(oldSwapFile, []byte("oldswap"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	initFstab := oldSwapFile + " none swap sw 0 0\n"
-	fstabPath := filepath.Join(rootEtcDir, "fstab")
-	if err := os.WriteFile(fstabPath, []byte(initFstab), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fakeRootEnv := []string{
-		"PATH=" + rootMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"MOCK_UNAME_S=Linux",
-		"MOCK_UNAME_M=x86_64",
-		"MOCK_ROOT_OPS_LOG=" + rootOpsLog,
-		"MOCK_CI_HOME=" + rootCiHome,
-		"AMBI_REMOTE_ETC_DIR=" + rootEtcDir,
-	}
-
-	// Fake root with relative --root must fail validation BEFORE invoking any provisioning command.
-	_ = os.Remove(rootOpsLog)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", "relative/path", "--no-copy-root-keys"}, fakeRootEnv); rc != 1 || !strings.Contains(out, "must be a clean absolute path") {
-		t.Fatalf("fake-root relative --root rc=%d, want 1 with path diagnostic\n%s", rc, out)
-	}
-	if opsData, err := os.ReadFile(rootOpsLog); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("fake-root invalid --root executed provisioning commands:\n%s", opsData)
-	}
-
-	// Existing 2 GiB swap when new swapfile activation fails: old swap must never be swapped off or deleted, fstab untouched.
-	_ = os.Remove(rootOpsLog)
-	failSwapEnv := append(slices.Clone(fakeRootEnv),
-		"MOCK_SWAPON_LINES="+oldSwapFile+" 2147483648\n",
-		"MOCK_SWAPON_NEW_FAIL=1",
-		"MOCK_DF_AVAIL_MIB=30000",
-	)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, failSwapEnv); rc == 0 || !strings.Contains(out, "failed activating new swapfile") {
-		t.Fatalf("failed new swapon rc=%d, want !=0\n%s", rc, out)
-	}
-	if opsData, _ := os.ReadFile(rootOpsLog); strings.Contains(string(opsData), "swapoff") {
-		t.Fatalf("old swap was deactivated despite new swapon failure:\n%s", opsData)
-	}
-	if oldData, err := os.ReadFile(oldSwapFile); err != nil || string(oldData) != "oldswap" {
-		t.Fatalf("old swapfile was modified or deleted on failed new swapon: err=%v data=%q", err, oldData)
-	}
-	if fstabData, err := os.ReadFile(fstabPath); err != nil || string(fstabData) != initFstab {
-		t.Fatalf("fstab changed despite new swapon failure: err=%v data=%q", err, fstabData)
-	}
-	if entries, _ := os.ReadDir(rootSwapDir); len(entries) != 1 || entries[0].Name() != "swapfile" {
-		t.Fatalf("unexpected files left in swap dir after failure: %v", entries)
-	}
-
-	// loginctl enable-linger failures must propagate rather than being swallowed.
-	_ = os.Remove(rootOpsLog)
-	failLingerEnv := append(slices.Clone(fakeRootEnv),
-		"MOCK_SWAPON_LINES="+oldSwapFile+" 8589934592\n",
-		"MOCK_LOGINCTL_LINGER=no",
-		"MOCK_LOGINCTL_FAIL=1",
-	)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, failLingerEnv); rc == 0 {
-		t.Fatalf("loginctl enable-linger failure was swallowed (rc=0)\n%s", out)
-	}
-
-	// Successful swap expansion activates staged swap BEFORE updating fstab and retiring old swap.
-	_ = os.Remove(rootOpsLog)
-	okSwapEnv := append(slices.Clone(fakeRootEnv),
-		"MOCK_SWAPON_LINES="+oldSwapFile+" 2147483648\n",
-		"MOCK_SWAPON_NEW_FAIL=0",
-		"MOCK_DF_AVAIL_MIB=30000",
-	)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, okSwapEnv); rc != 0 {
-		t.Fatalf("successful local swap expansion rc=%d\n%s", rc, out)
-	}
-	opsStr := func() string {
-		b, _ := os.ReadFile(rootOpsLog)
-		return string(b)
-	}()
-	newOnIdx := strings.Index(opsStr, "swapon "+oldSwapFile+".new.")
-	offIdx := strings.Index(opsStr, "swapoff "+oldSwapFile)
-	if newOnIdx < 0 || offIdx < 0 || newOnIdx > offIdx {
-		t.Fatalf("expected swapon <new> before swapoff <old>:\n%s", opsStr)
-	}
-	if _, err := os.Stat(oldSwapFile); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("old swapfile should be retired after switching to new swap: %v", err)
-	}
-	if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), oldSwapFile+".new.") || strings.Contains(string(fstabData), oldSwapFile+" ") {
-		t.Fatalf("fstab not updated to new staged swapfile:\n%s", fstabData)
-	}
-
-	// Dual-active rerun with old 2G listed FIRST and staged 8G listed SECOND must keep the 8G file and retire the 2G file.
-	dualSwapDir := t.TempDir()
-	dualOld2G := filepath.Join(dualSwapDir, "swapfile")
-	dualNew8G := filepath.Join(dualSwapDir, "swapfile.new.prev8g")
-	for _, p := range []string{dualOld2G, dualNew8G} {
-		if err := os.WriteFile(p, []byte("swap"), 0o600); err != nil {
-			t.Fatal(err)
+		if sweepLogData, err := os.ReadFile(filepath.Join(sweepRoot, "sweep.log")); err != nil || !strings.Contains(string(sweepLogData), "sweep: summary") {
+			st.Fatalf("sweep.log missing summary: %v\n%s", err, sweepLogData)
 		}
-	}
-	if err := os.WriteFile(fstabPath, []byte(dualOld2G+" none swap sw 0 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(rootOpsLog)
-	dualEnv := append(slices.Clone(fakeRootEnv),
-		"MOCK_SWAPON_LINES="+dualOld2G+" 2147483648\n"+dualNew8G+" 8589934592\n",
-	)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", dualOld2G, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, dualEnv); rc != 0 {
-		t.Fatalf("dual-active swap rerun rc=%d\n%s", rc, out)
-	}
-	if opsData, _ := os.ReadFile(rootOpsLog); !strings.Contains(string(opsData), "swapoff "+dualOld2G) || strings.Contains(string(opsData), "swapoff "+dualNew8G) {
-		t.Fatalf("dual-active rerun retired wrong swap:\n%s", opsData)
-	}
-	if _, err := os.Stat(dualOld2G); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("old 2G swapfile should be removed: %v", err)
-	}
-	if _, err := os.Stat(dualNew8G); err != nil {
-		t.Fatalf("new 8G swapfile should be preserved: %v", err)
-	}
-	if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), dualNew8G) || strings.Contains(string(fstabData), dualOld2G+" ") {
-		t.Fatalf("fstab should switch to 8G swapfile:\n%s", fstabData)
-	}
-	if timerData, err := os.ReadFile(filepath.Join(rootEtcDir, "systemd", "system", "ambi-ci-sweep.timer")); err != nil || !strings.Contains(string(timerData), "OnUnitActiveSec=5min") || !strings.Contains(string(timerData), "AccuracySec=30s") {
-		t.Fatalf("ambi-ci-sweep.timer missing 5min/30s cadence: err=%v\n%s", err, timerData)
-	}
 
-	// Literal glob metacharacters (e.g. swap[1]) must never glob-expand and delete sibling swap1 files.
-	globSwapDir := t.TempDir()
-	globOld := filepath.Join(globSwapDir, "swap[1]")
-	globOldStaged := filepath.Join(globSwapDir, "swap[1].new.old")
-	globKeep8G := filepath.Join(globSwapDir, "swap[1].new.keep8g")
-	sibling1 := filepath.Join(globSwapDir, "swap1")
-	sibling1Staged := filepath.Join(globSwapDir, "swap1.new.old")
-	for _, p := range []string{globOld, globOldStaged, globKeep8G, sibling1, sibling1Staged} {
-		if err := os.WriteFile(p, []byte("swap"), 0o600); err != nil {
-			t.Fatal(err)
+		// Verify sweep boundary guards: invalid --root, symlinked --root/runs, list-units/stop failures, run.lock contention, volume ps failure.
+		for _, badRoot := range []string{"/", "/var", "/tmp/../bad"} {
+			if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", badRoot, "--no-log-file"}, nil); rc != 1 {
+				st.Fatalf("sweep --root %q rc=%d, want 1", badRoot, rc)
+			}
 		}
-	}
-	if err := os.WriteFile(fstabPath, []byte(globOld+" none swap sw 0 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(rootOpsLog)
-	globEnv := append(slices.Clone(fakeRootEnv),
-		"MOCK_SWAPON_LINES="+globOld+" 2147483648\n"+globOldStaged+" 1073741824\n"+globKeep8G+" 8589934592\n",
-	)
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", globOld, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, globEnv); rc != 0 {
-		t.Fatalf("literal bracket swapfile rc=%d\n%s", rc, out)
-	}
-	if opsData, _ := os.ReadFile(rootOpsLog); strings.Contains(string(opsData), "swapoff "+sibling1) {
-		t.Fatalf("literal glob swapfile touched sibling swap1:\n%s", opsData)
-	}
-	for _, mustKeep := range []string{globKeep8G, sibling1, sibling1Staged} {
-		if _, err := os.Stat(mustKeep); err != nil {
-			t.Fatalf("file %s should be preserved untouched: %v", mustKeep, err)
+		symlinkRoot := filepath.Join(st.TempDir(), "symroot")
+		if err := os.Symlink(sweepRoot, symlinkRoot); err != nil {
+			st.Fatal(err)
 		}
-	}
-	for _, mustDrop := range []string{globOld, globOldStaged} {
-		if _, err := os.Stat(mustDrop); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("retired managed swap %s should be removed: %v", mustDrop, err)
+		if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symlinkRoot, "--no-log-file"}, nil); rc != 1 {
+			st.Fatalf("sweep symlink root rc=%d, want 1", rc)
 		}
-	}
-	if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), globKeep8G) || strings.Contains(string(fstabData), globOld+" ") {
-		t.Fatalf("fstab should reference literal globKeep8G:\n%s", fstabData)
-	}
-
-	// Control-host --host mock SSH harness: must consume real stdin on bash -s heredocs (never </dev/null), run deps upload + prepare, and be idempotent.
-	sshLog := filepath.Join(mockRoot, "ssh.log")
-	sshStdinLog := filepath.Join(mockRoot, "ssh-stdin.log")
-	remoteStage := filepath.Join(mockRoot, "remote-stage")
-	remoteHostRoot := filepath.Join(t.TempDir(), "ambi-ci")
-	sshMockBin := filepath.Join(mockRoot, "ssh-bin")
-	writeDirMock(sshMockBin, "stat", `if [[ ${1:-} == -c && ${2:-} == %s ]]; then
-  wc -c <"$3" | tr -d '[:space:]'
-  printf '\n'
-  exit 0
-fi
-exec /usr/bin/stat "$@"
-`)
-	writeDirMock(sshMockBin, "sha256sum", `if command -v /usr/bin/sha256sum >/dev/null 2>&1; then
-  exec /usr/bin/sha256sum "$@"
-fi
-exec shasum -a 256 "$@"
-`)
-	writeDirMock(sshMockBin, "chown", "exit 0\n")
-	writeDirMock(sshMockBin, "runuser", `while [[ $# -gt 0 ]]; do
-  if [[ $1 == -- ]]; then shift; break; fi
-  shift
-done
-exec "$@"
-`)
-	writeDirMock(sshMockBin, "env", `args=()
-for a in "$@"; do
-  if [[ $a == PATH=* && -n ${MOCK_PREPEND_PATH:-} ]]; then
-    args+=("PATH=${MOCK_PREPEND_PATH}:${a#PATH=}")
-  else
-    args+=("$a")
-  fi
-done
-exec /usr/bin/env "${args[@]}"
-`)
-	writeDirMock(sshMockBin, "ssh", `set -euo pipefail
-printf '%s\n' "$*" >>"$MOCK_SSH_LOG"
-for a in "$@"; do
-  case "$a" in
-    -G) exit 0 ;;
-    exit) exit 0 ;;
-  esac
-done
-for cmd in "$@"; do :; done
-case "$cmd" in
-  true)
-    exit 0
-    ;;
-  "id && docker info"*)
-    printf 'uid=999(ambi-ci)\ndocker_mem=%s\n' "${MOCK_DOCKER_MEMORY:-4105560064}"
-    exit 0
-    ;;
-  *mktemp*)
-    mkdir -p "$MOCK_REMOTE_STAGE"
-    printf '%s\n' "$MOCK_REMOTE_STAGE"
-    ;;
-  *"tar --no-xattrs"*"-xf -"*)
-    tar -xf - -C "$MOCK_REMOTE_STAGE"
-    ;;
-  *"cat >"*)
-    cat >"$MOCK_REMOTE_STAGE/pubkeys"
-    ;;
-  *remote-host-setup.sh*)
-    exit 0
-    ;;
-  *"bash -s"*)
-    body=$(cat)
-    if [[ -z $body ]]; then
-      echo "MOCK_SSH_EMPTY_STDIN: $cmd" >&2
-      exit 91
-    fi
-    printf '=== CMD: %s ===\n%s\n' "$cmd" "$body" >>"$MOCK_SSH_STDIN_LOG"
-    eval "$cmd" <<<"$body"
-    ;;
-  *recv_chunk.sh*)
-    eval "$cmd"
-    ;;
-  *)
-    cat >/dev/null || true
-    exit 0
-    ;;
-esac
-`)
-
-	// Reject private key passed to --ssh-pubkey BEFORE invoking ssh.
-	privKeyFile := filepath.Join(t.TempDir(), "id_ed25519")
-	if err := os.WriteFile(privKeyFile, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(sshLog)
-	goExe, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPath := sshMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")
-	sshEnv := []string{
-		"PATH=" + sshPath,
-		"MOCK_PREPEND_PATH=" + sshMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + filepath.Dir(goExe),
-		"MOCK_SSH_LOG=" + sshLog,
-		"MOCK_SSH_STDIN_LOG=" + sshStdinLog,
-		"MOCK_REMOTE_STAGE=" + remoteStage,
-		"MOCK_UNAME_S=Linux",
-		"MOCK_UNAME_M=x86_64",
-		"MOCK_ALLOW_BUILD=1",
-		"MOCK_DOCKER_MEMORY=4105560064",
-		"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
-	}
-	if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--host", "mock-vps-root", "--ssh-pubkey", privKeyFile, "--skip-deps", "--skip-prepare"}, sshEnv); rc != 1 || !strings.Contains(out, "refusing private key") {
-		t.Fatalf("private key in --ssh-pubkey rc=%d, want 1\n%s", rc, out)
-	}
-	if _, err := os.Stat(sshLog); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("ssh was called despite private key in --ssh-pubkey")
-	}
-
-	pubKeyFile := filepath.Join(t.TempDir(), "id_ed25519.pub")
-	if err := os.WriteFile(pubKeyFile, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForUnitTestsOnly test@local\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(sshLog)
-	_ = os.Remove(sshStdinLog)
-	setupHostArgs := []string{"--host", "mock-vps-root", "--ci-host", "mock-vps", "--ssh-pubkey", pubKeyFile, "--root", remoteHostRoot}
-	if rc, out := run("scripts/linux/remote-host-setup.sh", setupHostArgs, sshEnv); rc != 0 {
-		t.Fatalf("remote-host-setup.sh --host default rc=%d, want 0\n%s", rc, out)
-	} else if !strings.Contains(out, "uploaded wgpu/linux-amd64/libwgpu_native.so") ||
-		!strings.Contains(out, "container-test: images ready") ||
-		!strings.Contains(out, "remote provisioning of mock-vps-root completed") {
-		t.Fatalf("default --host run missed deps upload or prepare:\n%s", out)
-	}
-	if sshData, err := os.ReadFile(sshLog); err != nil || !strings.Contains(string(sshData), "mock-vps-root") || !strings.Contains(string(sshData), "mock-vps") {
-		t.Fatalf("mock ssh log unexpected: %v\n%s", err, sshData)
-	}
-	if stdinData, err := os.ReadFile(sshStdinLog); err != nil ||
-		!strings.Contains(string(stdinData), "chown -R") ||
-		!strings.Contains(string(stdinData), "container-test.sh --arch") {
-		t.Fatalf("ssh stdin log did not capture non-empty deps-finish and prepare heredoc bodies: %v\n%s", err, stdinData)
-	}
-	if _, err := os.Stat(filepath.Join(remoteHostRoot, "deps-cache", "wgpu", "linux-amd64", "libwgpu_native.so")); err != nil {
-		t.Fatalf("uploaded remote deps file missing: %v", err)
-	}
-
-	// Repeat idempotently: remote SHA-256 matches without re-uploading chunks, and prepare succeeds again.
-	if rc, out := run("scripts/linux/remote-host-setup.sh", setupHostArgs, sshEnv); rc != 0 {
-		t.Fatalf("remote-host-setup.sh --host second idempotent run rc=%d, want 0\n%s", rc, out)
-	} else if !strings.Contains(out, "cached remotely: wgpu/linux-amd64/libwgpu_native.so") ||
-		!strings.Contains(out, "container-test: images ready") ||
-		!strings.Contains(out, "remote provisioning of mock-vps-root completed") {
-		t.Fatalf("idempotent --host run unexpected output:\n%s", out)
-	}
-
-	// vm-test.sh: no install in an unattended run.
-	writeMock("qemu-system-aarch64", `set -euo pipefail
-printf 'VM status: paused (shutdown)\n'
-while IFS= read -r cmd; do [[ $cmd == quit ]] && break; done
-exit 0
-`)
-	writeMock("mformat", "exit 0\n")
-	writeMock("qemu-img", "for a in \"$@\"; do last=$a; done; touch \"$last\"\n")
-	// mcopy hands out a passing result log; mtype then stands in for another
-	// run publishing its failing log to the shared last-result.log meanwhile.
-	writeMock("mcopy", `for a in "$@"; do last=$a; done
-for a in "$@"; do
-  if [[ -n ${MOCK_RUN_CMD_OUT:-} && -d $a && -f $a/run.cmd ]]; then
-    cp "$a/run.cmd" "$MOCK_RUN_CMD_OUT"
-  fi
-  if [[ -n ${MOCK_JOB_DIR_OUT:-} && -d $a && -f $a/run.cmd ]]; then
-    rm -rf "$MOCK_JOB_DIR_OUT"
-    cp -R "$a" "$MOCK_JOB_DIR_OUT"
-  fi
-  if [[ $a == ::/ambi-job/result.log ]]; then
-    if [[ -n ${MOCK_VM_RESULT:-} ]]; then
-      printf '%s' "$MOCK_VM_RESULT" >"$last"
-    else
-      printf '### pkg\nPASS\n' >"$last"
-    fi
-  fi
-done
-exit 0
-`)
-	writeMock("mtype", `printf -- '--- SKIP: TestX (no GPU renderer)\nFAIL\n' >"$AMBI_VM_DIR/last-result.log"
-echo 0
-`)
-	fwDir := filepath.Join(mockRoot, "share", "qemu")
-	if err := os.MkdirAll(fwDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"edk2-aarch64-code.fd", "edk2-arm-vars.fd"} {
-		if err := os.WriteFile(filepath.Join(fwDir, name), []byte("fw"), 0o644); err != nil {
-			t.Fatal(err)
+		symRunsRoot := st.TempDir()
+		if err := os.Symlink(st.TempDir(), filepath.Join(symRunsRoot, "runs")); err != nil {
+			st.Fatal(err)
 		}
-	}
-	for _, rel := range []string{
-		"wgpu/windows-amd64/wgpu_native.dll",
-		"webview2/windows-amd64/WebView2Loader.dll",
-		"accesskit/windows-amd64/accesskit.dll",
-		"accesskit/windows-amd64/VERSION",
-	} {
-		writeRepoFile("third_party/"+rel, "dll:"+rel, 0o644)
-	}
-	vmDir := t.TempDir()
-	vmEnv := append([]string{"AMBI_VM_ACCEL=hvf", "AMBI_VM_DIR=" + vmDir}, unattended...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 2 || !strings.Contains(out, "run scripts/windows/vm-test.sh once by hand") {
-		t.Fatalf("unattended missing base image rc=%d, want 2\n%s", rc, out)
-	}
-	// The verdict comes from the run's own copy of the result, not from the
-	// last-result.log another run may overwrite.
-	for _, name := range []string{"windows.qcow2", "windows-vars.fd"} {
-		if err := os.WriteFile(filepath.Join(vmDir, name), []byte("image"), 0o644); err != nil {
-			t.Fatal(err)
+		if rc, _ := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symRunsRoot, "--no-log-file"}, nil); rc != 1 {
+			st.Fatalf("sweep symlink runs/ rc=%d, want 1", rc)
 		}
-	}
-	runCmdOut := filepath.Join(t.TempDir(), "run.cmd")
-	vmPassEnv := append([]string{"MOCK_RUN_CMD_OUT=" + runCmdOut}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmPassEnv); rc != 0 || !strings.Contains(out, "passed") {
-		t.Fatalf("vm-test rc=%d, want 0 from its own result\n%s", rc, out)
-	}
-	runCmdData, err := os.ReadFile(runCmdOut)
-	if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
-		t.Fatalf("run.cmd missing set AMBI_REQUIRE_GPU=1: err=%v\n%s", err, runCmdData)
-	}
-	if !strings.Contains(string(runCmdData), "AMBI_VM_ARCH=amd64\r\n") {
-		t.Fatalf("run.cmd missing AMBI_VM_ARCH=amd64:\n%s", runCmdData)
-	}
-	if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
-		t.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
-	}
 
-	// Verify AMBI_VM_ARCH rejects unsupported architectures.
-	vmBadArchEnv := append([]string{"AMBI_VM_ARCH=riscv64"}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadArchEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ARCH must be amd64 or arm64") {
-		t.Fatalf("vm-test invalid arch rc=%d, want 1\n%s", rc, out)
-	}
-
-	// Verify AMBI_VM_ARCH=arm64 skips x64 DLL staging/checks, passes GOARCH=arm64
-	// and -tags ambi_metrics to go list/test, and stages zero x64 DLLs.
-	arm64GoLog := filepath.Join(t.TempDir(), "go.log")
-	arm64JobDir := filepath.Join(t.TempDir(), "arm64-job")
-	arm64MockBin := filepath.Join(mockRoot, "arm64-go-bin")
-	writeDirMock(arm64MockBin, "go", `printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
-exec "$MOCK_REAL_GO" "$@"
-`)
-	arm64RunCmdOut := filepath.Join(t.TempDir(), "run-arm64.cmd")
-	vmArm64Env := append([]string{
-		"PATH=" + arm64MockBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"MOCK_REAL_GO=" + goExe,
-		"MOCK_GO_LOG=" + arm64GoLog,
-		"MOCK_JOB_DIR_OUT=" + arm64JobDir,
-		"AMBI_VM_ARCH=arm64",
-		"AMBI_VM_GO_TAGS=ambi_metrics",
-		"MOCK_RUN_CMD_OUT=" + arm64RunCmdOut,
-	}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
-		t.Fatalf("vm-test arm64 rc=%d, want 0\n%s", rc, out)
-	}
-	arm64RunCmd, err := os.ReadFile(arm64RunCmdOut)
-	if err != nil {
-		t.Fatalf("read arm64 run.cmd: %v", err)
-	}
-	arm64Text := string(arm64RunCmd)
-	if !strings.Contains(arm64Text, "echo AMBI_VM_ARCH=arm64\r\n") {
-		t.Fatalf("arm64 run.cmd missing AMBI_VM_ARCH=arm64:\n%s", arm64Text)
-	}
-	if strings.Contains(arm64Text, "set AMBI_REQUIRE_GPU=1") || strings.Contains(arm64Text, "accesskit.dll") {
-		t.Fatalf("arm64 run.cmd unexpectedly requires x64 GPU/AccessKit DLLs:\n%s", arm64Text)
-	}
-	goLogData, err := os.ReadFile(arm64GoLog)
-	if err != nil {
-		t.Fatalf("read arm64 go.log: %v", err)
-	}
-	goLogText := string(goLogData)
-	if !strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=list -tags ambi_metrics") ||
-		!strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=test -c -tags ambi_metrics") {
-		t.Fatalf("arm64 go invocations missing expected GOARCH/tags:\n%s", goLogText)
-	}
-	for _, forbidden := range []string{
-		filepath.Join(arm64JobDir, "bin", "accesskit.dll"),
-		filepath.Join(arm64JobDir, "src", "third_party", "accesskit"),
-		filepath.Join(arm64JobDir, "src", "third_party", "wgpu"),
-		filepath.Join(arm64JobDir, "src", "third_party", "webview2"),
-	} {
-		if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("arm64 job staged unexpected x64 artifact %s: %v", forbidden, err)
+		// Re-create stale-sess.alive for failure-preservation tests.
+		if err := os.WriteFile(staleAlive, []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
 		}
-	}
+		if err := os.Chtimes(staleAlive, oldTime15m, oldTime15m); err != nil {
+			st.Fatal(err)
+		}
+		rmCmdRe := regexp.MustCompile(`(?m)^rm -f `)
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_SYSTEMCTL_LIST_FAIL=1"}, sweepEnv...)); rc != 0 {
+			st.Fatalf("sweep list-units fail rc=%d, want 0\n%s", rc, out)
+		} else if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) {
+			st.Fatalf("sweep removed containers when list-units failed:\n%s", dlog)
+		}
+		if _, err := os.Stat(staleAlive); err != nil {
+			st.Fatalf("stale.alive should be preserved when list-units failed: %v", err)
+		}
 
-	// Verify AMBI_VM_ARCH=arm64 rejects e2e packages before launching the VM.
-	e2eDir := filepath.Join(wtDir, "e2e")
-	if err := os.MkdirAll(e2eDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte("package e2e\nimport \"testing\"\nfunc TestE2EPlaceholder(t *testing.T) {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if rc, out := run("scripts/windows/vm-test.sh", []string{"./e2e"}, vmArm64Env); rc != 1 || !strings.Contains(out, "does not support e2e") {
-		_ = os.RemoveAll(e2eDir)
-		t.Fatalf("vm-test arm64 ./e2e rc=%d, want 1\n%s", rc, out)
-	}
-	_ = os.RemoveAll(e2eDir)
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(stoppedUnitsFile)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_SYSTEMCTL_STOP_FAIL=1"}, sweepEnv...)); rc != 0 {
+			st.Fatalf("sweep stop fail rc=%d, want 0\n%s", rc, out)
+		} else if dlog, _ := os.ReadFile(dockerLog); strings.Contains(string(dlog), "rm -f cid-stale") {
+			st.Fatalf("sweep removed cid-stale when systemctl stop failed:\n%s", dlog)
+		}
+		if _, err := os.Stat(staleAlive); err != nil {
+			st.Fatalf("stale.alive should be preserved when systemctl stop failed: %v", err)
+		}
 
-	// Verify vm-test.sh rejects "no tests to run" without a run filter, allows
-	// per-package warnings when another package matches a run filter, and
-	// rejects filtered runs with zero PASS lines.
-	vmNoTestsEnv := append([]string{"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n"}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
-		t.Fatalf("vm-test no tests to run rc=%d, want 1\n%s", rc, out)
-	}
-	vmMultiPkgFilterEnv := append([]string{
-		"AMBI_VM_TEST_ARGS=-test.run \"^TestMatch\"",
-		"MOCK_VM_RESULT=### pkgA\n=== RUN   TestMatch\n--- PASS: TestMatch (0.00s)\nPASS\n### pkgB\ntesting: warning: no tests to run\nPASS\n",
-	}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmMultiPkgFilterEnv); rc != 0 || !strings.Contains(out, "passed") {
-		t.Fatalf("vm-test multi-package filtered run rc=%d, want 0\n%s", rc, out)
-	}
-	vmFilterAllWarnEnv := append([]string{
-		"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
-		"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n",
-	}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmFilterAllWarnEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
-		t.Fatalf("vm-test filtered run with only no-tests warnings rc=%d, want 1\n%s", rc, out)
-	}
-	vmEmptyFilterEnv := append([]string{
-		"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
-		"MOCK_VM_RESULT=### pkg\nPASS\n",
-	}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
-		t.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
-	}
+		// Volume ps failure must never be treated as empty/idle; rmi failure must not increment pruned_images.
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_DOCKER_RMI_FAIL=1"}, sweepEnv...)); rc != 0 || !strings.Contains(out, "pruned_images=0") {
+			st.Fatalf("sweep rmi failure rc=%d\n%s", rc, out)
+		}
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{"MOCK_DOCKER_VOL_PS_FAIL=1"}, sweepEnv...)); rc != 0 || !strings.Contains(out, "skipped Go build cache trim for ambi-gui-go-build-amd64 (docker ps failed)") {
+			st.Fatalf("sweep volume ps failure rc=%d\n%s", rc, out)
+		} else if dlog, _ := os.ReadFile(dockerLog); strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
+			st.Fatalf("sweep trimmed volume despite docker ps failure:\n%s", dlog)
+		}
 
-	vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
-		t.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)
-	}
-	if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("vm-test wrote to the worktree's third_party: %v", err)
-	}
+		// Pre-lock Step 1 (sweep.lock only) vs run.lock behavior:
+		// Case A: A dead orchestrator left an orphaned stale unit holding run.lock.
+		// Step 1 stops the stale unit before run.lock, unblocking flock -w 5 so Steps 2-5 run.
+		liveLockAlive := filepath.Join(sweepRoot, "sessions", "live-sess.alive")
+		if err := os.WriteFile(liveLockAlive, []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		staleBusyAlive := filepath.Join(sweepRoot, "sessions", "stale-busy.alive")
+		if err := os.WriteFile(staleBusyAlive, []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(staleBusyAlive, oldTime15m, oldTime15m); err != nil {
+			st.Fatal(err)
+		}
+		expiredBusyRun := filepath.Join(sweepRoot, "runs", "expired-busy")
+		if err := os.MkdirAll(expiredBusyRun, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(expiredBusyRun, oldTime15d, oldTime15d); err != nil {
+			st.Fatal(err)
+		}
+		createSnapshotRef("refs/ambi-test/old-busy-wt", oldTime15d, &oldRefTime)
+
+		expiredIncoming := filepath.Join(sweepRoot, "deps-cache", ".incoming", "expired-incoming-sess")
+		if err := os.MkdirAll(expiredIncoming, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(expiredIncoming, "part"), []byte("stale"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(expiredIncoming, oldTime15d, oldTime15d); err != nil {
+			st.Fatal(err)
+		}
+
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(systemctlLog)
+		unwedgeCmd := exec.Command("bash", "-c", `
+			exec 9>"$1"
+			flock -n 9 || exit 1
+			printf 'LOCKED\n'
+			for _ in $(seq 1 100); do
+				if [[ -f "$2" ]] && grep -Fxq -- "ambi-test-stale-busy-linux-gui.service" "$2"; then
+					exit 0
+				fi
+				sleep 0.05
+			done
+			exit 2
+		`, "_", filepath.Join(sweepRoot, "run.lock"), stoppedUnitsFile)
+		unwedgeCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
+		unwedgeOut, err := unwedgeCmd.StdoutPipe()
+		if err != nil {
+			st.Fatal(err)
+		}
+		if err := unwedgeCmd.Start(); err != nil {
+			st.Fatal(err)
+		}
+		buf := make([]byte, 7)
+		if _, err := io.ReadFull(unwedgeOut, buf); err != nil || string(buf) != "LOCKED\n" {
+			_ = unwedgeCmd.Process.Kill()
+			st.Fatalf("failed acquiring unwedge run.lock: %v %q", err, string(buf))
+		}
+		rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
+		if err := unwedgeCmd.Wait(); err != nil {
+			st.Fatalf("unwedge lock holder exited unexpectedly: %v", err)
+		}
+		if rc != 0 || strings.Contains(out, "run.lock busy") {
+			st.Fatalf("expected stale unit stop to release run.lock for flock -w 5, got rc=%d\n%s", rc, out)
+		}
+		if slog, _ := os.ReadFile(systemctlLog); !strings.Contains(string(slog), "stop ambi-test-stale-busy-linux-gui.service") || strings.Contains(string(slog), "stop ambi-test-live-sess-linux-gui.service") {
+			st.Fatalf("sweep should stop stale-busy without stopping live-sess:\n%s", slog)
+		}
+		if _, err := os.Stat(staleBusyAlive); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("stale-busy.alive should be removed: %v", err)
+		}
+		if _, err := os.Stat(liveLockAlive); err != nil {
+			st.Fatalf("fresh live-sess.alive should be preserved: %v", err)
+		}
+		if _, err := os.Stat(expiredBusyRun); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("runs/expired-busy should be removed once unwedged: %v", err)
+		}
+		if _, err := os.Stat(expiredIncoming); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("deps-cache/.incoming/expired-incoming-sess should be removed once unwedged: %v", err)
+		}
+		if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt").Run(); err == nil {
+			st.Fatalf("refs/ambi-test/old-busy-wt should be removed once unwedged")
+		}
+
+		// Case B: An active live session holds run.lock with no stale units;
+		// Step 1 must preserve live-sess and Steps 2-5 must immediately skip with run.lock busy.
+		expiredBusyRun2 := filepath.Join(sweepRoot, "runs", "expired-busy-2")
+		if err := os.MkdirAll(expiredBusyRun2, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(expiredBusyRun2, oldTime15d, oldTime15d); err != nil {
+			st.Fatal(err)
+		}
+		createSnapshotRef("refs/ambi-test/old-busy-wt-2", oldTime15d, &oldRefTime)
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(systemctlLog)
+		lockCmd := exec.Command("bash", "-c", `exec 9>"$1"; flock -n 9 || exit 1; printf 'LOCKED\n'; read -r || true`, "_", filepath.Join(sweepRoot, "run.lock"))
+		lockCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
+		lockIn, err := lockCmd.StdinPipe()
+		if err != nil {
+			st.Fatal(err)
+		}
+		lockOut, err := lockCmd.StdoutPipe()
+		if err != nil {
+			st.Fatal(err)
+		}
+		if err := lockCmd.Start(); err != nil {
+			st.Fatal(err)
+		}
+		if _, err := io.ReadFull(lockOut, buf); err != nil || string(buf) != "LOCKED\n" {
+			_ = lockCmd.Process.Kill()
+			st.Fatalf("failed acquiring test run.lock: %v %q", err, string(buf))
+		}
+		rc, out = run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
+		_ = lockIn.Close()
+		if err := lockCmd.Wait(); err != nil {
+			st.Fatalf("run.lock holder exited unexpectedly: %v", err)
+		}
+		if rc != 0 || !strings.Contains(out, "run.lock busy") {
+			st.Fatalf("sweep under held run.lock rc=%d\n%s", rc, out)
+		}
+		if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
+			st.Fatalf("sweep stopped fresh units while run.lock was held:\n%s", slog)
+		}
+		if _, err := os.Stat(liveLockAlive); err != nil {
+			st.Fatalf("live-sess.alive removed while run.lock was held: %v", err)
+		}
+		if _, err := os.Stat(expiredBusyRun2); err != nil {
+			st.Fatalf("runs/expired-busy-2 removed while run.lock was held: %v", err)
+		}
+		if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt-2").Run(); err != nil {
+			st.Fatalf("refs/ambi-test/old-busy-wt-2 removed while run.lock was held: %v", err)
+		}
+		if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) || strings.Contains(string(dlog), "rmi ") || strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
+			st.Fatalf("sweep mutated docker state while run.lock was held:\n%s", dlog)
+		}
+
+		// --no-log-file --root <nonexistent> must still acquire sweep.lock BEFORE run.lock.
+		freshSweepRoot := filepath.Join(st.TempDir(), "fresh-sweep")
+		flockOrderLog := filepath.Join(mockRoot, "flock-order.log")
+		_ = os.Remove(flockOrderLog)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", freshSweepRoot, "--no-log-file"}, append([]string{
+			"MOCK_FLOCK_ROOT=" + freshSweepRoot,
+			"MOCK_FLOCK_LOG=" + flockOrderLog,
+		}, sweepEnv...)); rc != 0 {
+			st.Fatalf("--no-log-file nonexistent root rc=%d\n%s", rc, out)
+		}
+		if flockOrder, err := os.ReadFile(flockOrderLog); err != nil || !strings.HasPrefix(string(flockOrder), "sweep.lock\nrun.lock\n") {
+			st.Fatalf("expected sweep.lock before run.lock for fresh --no-log-file root, got err=%v %q", err, flockOrder)
+		}
+
+		// Unavailable outer sweep.lock (symlink or read-only or held) must prevent ALL cleanups.
+		symLockRoot := st.TempDir()
+		for _, sub := range []string{"sessions", "runs/expired-outer"} {
+			if err := os.MkdirAll(filepath.Join(symLockRoot, sub), 0o755); err != nil {
+				st.Fatal(err)
+			}
+		}
+		outerStaleAlive := filepath.Join(symLockRoot, "sessions", "stale-sess.alive")
+		if err := os.WriteFile(outerStaleAlive, []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Chtimes(outerStaleAlive, oldTime15m, oldTime15m)
+		_ = os.Chtimes(filepath.Join(symLockRoot, "runs", "expired-outer"), oldTime15d, oldTime15d)
+		if err := os.Symlink(filepath.Join(st.TempDir(), "target"), filepath.Join(symLockRoot, "sweep.lock")); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(systemctlLog)
+		_ = os.Remove(stoppedUnitsFile)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", symLockRoot, "--no-log-file"}, sweepEnv); rc != 1 || !strings.Contains(out, "refusing symlink") || !strings.Contains(out, "sweep.lock") {
+			st.Fatalf("symlink sweep.lock rc=%d\n%s", rc, out)
+		}
+		if _, err := os.Stat(filepath.Join(symLockRoot, "runs", "expired-outer")); err != nil {
+			st.Fatalf("expired run deleted despite symlink sweep.lock: %v", err)
+		}
+		if _, err := os.Stat(outerStaleAlive); err != nil {
+			st.Fatalf("stale alive removed despite symlink sweep.lock: %v", err)
+		}
+		if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
+			st.Fatalf("unit stopped despite symlink sweep.lock:\n%s", slog)
+		}
+		if dlog, _ := os.ReadFile(dockerLog); rmCmdRe.Match(dlog) || strings.Contains(string(dlog), "rmi ") || strings.Contains(string(dlog), "--label ambi.test.sweep=1") {
+			st.Fatalf("docker mutated despite symlink sweep.lock:\n%s", dlog)
+		}
+
+		roLockRoot := st.TempDir()
+		for _, sub := range []string{"sessions", "runs/expired-ro"} {
+			if err := os.MkdirAll(filepath.Join(roLockRoot, sub), 0o755); err != nil {
+				st.Fatal(err)
+			}
+		}
+		_ = os.Chtimes(filepath.Join(roLockRoot, "runs", "expired-ro"), oldTime15d, oldTime15d)
+		roSweepLock := filepath.Join(roLockRoot, "sweep.lock")
+		if err := os.Mkdir(roSweepLock, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(dockerLog)
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", roLockRoot, "--no-log-file"}, sweepEnv); rc != 0 || !strings.Contains(out, "cannot open") {
+			st.Fatalf("unwritable sweep.lock rc=%d\n%s", rc, out)
+		}
+		if _, err := os.Stat(filepath.Join(roLockRoot, "runs", "expired-ro")); err != nil {
+			st.Fatalf("expired run deleted despite unwritable sweep.lock: %v", err)
+		}
+
+		// Active outer sweep.lock held by another sweep must also skip all cleanups (including Step 1).
+		_ = os.Remove(dockerLog)
+		_ = os.Remove(systemctlLog)
+		staleHeldAlive := filepath.Join(sweepRoot, "sessions", "stale-sweep-held.alive")
+		if err := os.WriteFile(staleHeldAlive, []byte("ok\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(staleHeldAlive, oldTime15m, oldTime15m); err != nil {
+			st.Fatal(err)
+		}
+		sweepLockCmd := exec.Command("bash", "-c", `exec 8>"$1"; flock -n 8 || exit 1; printf 'LOCKED\n'; read -r || true`, "_", filepath.Join(sweepRoot, "sweep.lock"))
+		sweepLockCmd.Env = []string{"PATH=" + mockBin + string(os.PathListSeparator) + os.Getenv("PATH")}
+		sweepLockIn, err := sweepLockCmd.StdinPipe()
+		if err != nil {
+			st.Fatal(err)
+		}
+		sweepLockOut, err := sweepLockCmd.StdoutPipe()
+		if err != nil {
+			st.Fatal(err)
+		}
+		if err := sweepLockCmd.Start(); err != nil {
+			st.Fatal(err)
+		}
+		if _, err := io.ReadFull(sweepLockOut, buf); err != nil || string(buf) != "LOCKED\n" {
+			_ = sweepLockCmd.Process.Kill()
+			st.Fatalf("failed acquiring test sweep.lock: %v %q", err, string(buf))
+		}
+		rc, out = run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv)
+		_ = sweepLockIn.Close()
+		if err := sweepLockCmd.Wait(); err != nil {
+			st.Fatalf("sweep.lock holder exited unexpectedly: %v", err)
+		}
+		if rc != 0 || !strings.Contains(out, "another sweep holds") {
+			st.Fatalf("held sweep.lock rc=%d\n%s", rc, out)
+		}
+		if slog, _ := os.ReadFile(systemctlLog); strings.Contains(string(slog), "stop ") {
+			st.Fatalf("sweep stopped units while sweep.lock was held:\n%s", slog)
+		}
+		if _, err := os.Stat(staleHeldAlive); err != nil {
+			st.Fatalf("stale-sweep-held.alive removed while sweep.lock was held: %v", err)
+		}
+		if _, err := os.Stat(expiredBusyRun2); err != nil {
+			st.Fatalf("runs/expired-busy-2 removed while sweep.lock was held: %v", err)
+		}
+		if err := exec.Command("git", "-C", bareRepo, "show-ref", "--verify", "--quiet", "refs/ambi-test/old-busy-wt-2").Run(); err != nil {
+			st.Fatalf("refs/ambi-test/old-busy-wt-2 removed while sweep.lock was held: %v", err)
+		}
+
+		if _, err := os.Stat("/bin/bash"); err == nil {
+			if rc, out := runWithBash("/bin/bash", "scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, sweepEnv); rc != 0 {
+				st.Fatalf("/bin/bash 3.2 remote-host-sweep.sh rc=%d, want 0\n%s", rc, out)
+			}
+		}
+
+		// Case C: AMBI_SWEEP_RETENTION_DAYS=0 still enforces a >= 3600s protection window on deps-cache/.incoming.
+		freshInc := filepath.Join(sweepRoot, "deps-cache", ".incoming", "fresh-incoming-sess")
+		staleInc := filepath.Join(sweepRoot, "deps-cache", ".incoming", "stale-incoming-sess")
+		for _, p := range []string{freshInc, staleInc} {
+			if err := os.MkdirAll(p, 0o755); err != nil {
+				st.Fatal(err)
+			}
+		}
+		nowInc := time.Now()
+		freshIncTime := nowInc.Add(-1800 * time.Second)
+		staleIncTime := nowInc.Add(-4000 * time.Second)
+		if err := os.Chtimes(freshInc, freshIncTime, freshIncTime); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Chtimes(staleInc, staleIncTime, staleIncTime); err != nil {
+			st.Fatal(err)
+		}
+		if rc, out := run("scripts/linux/remote-host-sweep.sh", []string{"--root", sweepRoot, "--no-log-file"}, append([]string{
+			"AMBI_SWEEP_RETENTION_DAYS=0",
+		}, sweepEnv...)); rc != 0 {
+			st.Fatalf("retention=0 sweep rc=%d\n%s", rc, out)
+		}
+		if _, err := os.Stat(freshInc); err != nil {
+			st.Fatalf("1800s-old .incoming dir deleted under retention=0 (< 3600s protection): %v", err)
+		}
+		if _, err := os.Stat(staleInc); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("4000s-old .incoming dir should be removed under retention=0 (> 3600s): %v", err)
+		}
+
+	})
+
+	t.Run("remote_host_setup", func(st *testing.T) {
+		st.Parallel()
+		h := newSubHarness(st)
+		mockRoot := h.mockRoot
+		run, writeMeminfo := h.run, h.writeMem
+		// Test remote-host-setup.sh CLI validation, private-key rejection, isolated root swap safety, and stdin-consuming --host mock SSH.
+		if rc, _ := run("scripts/linux/remote-host-setup.sh", []string{"--help"}, nil); rc != 0 {
+			st.Fatalf("remote-host-setup.sh --help rc=%d, want 0", rc)
+		}
+		for _, badArgs := range [][]string{
+			{"--arch", "386"},
+			{"--root", "relative/path"},
+			{"--root", "/"},
+			{"--root", "/var"},
+			{"--root", "/tmp/../bad"},
+			{"--root", "/tmp/ambi root"},
+			{"--root", "/tmp/a'b"},
+			{"--root", `/tmp/a"b`},
+			{"--root", `/tmp/a\b`},
+			{"--root", "/tmp/a%b"},
+			{"--swap-file", "/swap file"},
+			{"--swap-mib", "0800"},
+		} {
+			if rc, _ := run("scripts/linux/remote-host-setup.sh", badArgs, nil); rc != 1 {
+				st.Fatalf("remote-host-setup.sh %v rc=%d, want 1", badArgs, rc)
+			}
+		}
+
+		// Isolated fake-root harness: tests zero-command path validation rejection, swap activation failure safety, and loginctl error propagation.
+		rootMockBin := filepath.Join(mockRoot, "root-bin")
+		rootOpsLog := filepath.Join(mockRoot, "root-ops.log")
+		h.writeDir(rootMockBin, "id", `case "${1:-}" in
+	  -u) echo 0 ;;
+	  -nG) echo "docker" ;;
+	  *) echo "uid=999(ambi-ci)" ;;
+	esac
+	`)
+		h.writeDir(rootMockBin, "getent", `printf 'ambi-ci:x:999:988::%s:/bin/bash\n' "$MOCK_CI_HOME"
+	`)
+		h.writeDir(rootMockBin, "dpkg", "printf 'dpkg %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
+		h.writeDir(rootMockBin, "apt-get", "printf 'apt-get %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
+		h.writeDir(rootMockBin, "useradd", "printf 'useradd %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
+		h.writeDir(rootMockBin, "usermod", "printf 'usermod %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
+		h.writeDir(rootMockBin, "chown", "printf 'chown %s\\n' \"$*\" >>\"$MOCK_ROOT_OPS_LOG\"; exit 0\n")
+		h.writeDir(rootMockBin, "chmod", "exit 0\n")
+		h.writeDir(rootMockBin, "install", `printf 'install %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
+	src="" dst=""
+	for a in "$@"; do src=$dst; dst=$a; done
+	# Handle "-m 0755 -o user -g group src dst": copy src to dst cleanly without chown.
+	mkdir -p "$(dirname "$dst")"
+	cp "$src" "$dst"
+	`)
+		h.writeDir(rootMockBin, "runuser", `printf 'runuser %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
+	while [[ $# -gt 0 ]]; do
+	  if [[ $1 == -- ]]; then shift; break; fi
+	  shift
+	done
+	exec "$@"
+	`)
+		h.writeDir(rootMockBin, "systemctl", `printf 'systemctl %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
+	`)
+		h.writeDir(rootMockBin, "loginctl", `printf 'loginctl %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
+	if [[ ${1:-} == show-user ]]; then
+	  printf '%s\n' "${MOCK_LOGINCTL_LINGER:-yes}"
+	  exit 0
+	fi
+	if [[ ${1:-} == enable-linger && ${MOCK_LOGINCTL_FAIL:-0} == 1 ]]; then
+	  echo "loginctl enable-linger failed" >&2
+	  exit 1
+	fi
+	exit 0
+	`)
+		h.writeDir(rootMockBin, "stat", `if [[ ${1:-} == -c && ${2:-} == %s ]]; then
+	  wc -c <"$3" | tr -d '[:space:]'
+	  printf '\n'
+	  exit 0
+	fi
+	exec /usr/bin/stat "$@"
+	`)
+		h.writeDir(rootMockBin, "df", `printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n'
+	printf '/dev/vda1 50000 10000 %s 25%% /\n' "${MOCK_DF_AVAIL_MIB:-30000}"
+	`)
+		h.writeDir(rootMockBin, "fallocate", `printf 'fallocate %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
+	for a in "$@"; do last=$a; done
+	printf 'newswap' >"$last"
+	`)
+		h.writeDir(rootMockBin, "mkswap", `printf 'mkswap %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
+	`)
+		h.writeDir(rootMockBin, "swapon", `printf 'swapon %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"
+	if [[ ${1:-} == --show=* ]]; then
+	  printf '%b' "${MOCK_SWAPON_LINES:-}"
+	  exit 0
+	fi
+	if [[ ${MOCK_SWAPON_NEW_FAIL:-0} == 1 && ${1:-} == *.new.* ]]; then
+	  echo "swapon rejected staged swapfile $1" >&2
+	  exit 1
+	fi
+	exit 0
+	`)
+		h.writeDir(rootMockBin, "swapoff", `printf 'swapoff %s\\n' "$*" >>"$MOCK_ROOT_OPS_LOG"; exit 0
+	`)
+		h.writeDir(rootMockBin, "getconf", `if [[ ${1:-} == PAGESIZE ]]; then echo 4096; exit 0; fi
+	exec /usr/bin/getconf "$@"
+	`)
+
+		rootTestDir := st.TempDir()
+		rootEtcDir := filepath.Join(rootTestDir, "etc")
+		rootCiHome := filepath.Join(rootTestDir, "home")
+		rootLocalVar := filepath.Join(rootTestDir, "ambi-ci")
+		rootSwapDir := filepath.Join(rootTestDir, "swapdir")
+		if err := os.MkdirAll(rootEtcDir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(rootCiHome, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(rootSwapDir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		oldSwapFile := filepath.Join(rootSwapDir, "swapfile")
+		if err := os.WriteFile(oldSwapFile, []byte("oldswap"), 0o600); err != nil {
+			st.Fatal(err)
+		}
+		initFstab := oldSwapFile + " none swap sw 0 0\n"
+		fstabPath := filepath.Join(rootEtcDir, "fstab")
+		if err := os.WriteFile(fstabPath, []byte(initFstab), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		fakeRootEnv := []string{
+			"PATH=" + rootMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"MOCK_UNAME_S=Linux",
+			"MOCK_UNAME_M=x86_64",
+			"MOCK_ROOT_OPS_LOG=" + rootOpsLog,
+			"MOCK_CI_HOME=" + rootCiHome,
+			"AMBI_REMOTE_ETC_DIR=" + rootEtcDir,
+		}
+
+		// Fake root with relative --root must fail validation BEFORE invoking any provisioning command.
+		_ = os.Remove(rootOpsLog)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", "relative/path", "--no-copy-root-keys"}, fakeRootEnv); rc != 1 || !strings.Contains(out, "must be a clean absolute path") {
+			st.Fatalf("fake-root relative --root rc=%d, want 1 with path diagnostic\n%s", rc, out)
+		}
+		if opsData, err := os.ReadFile(rootOpsLog); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("fake-root invalid --root executed provisioning commands:\n%s", opsData)
+		}
+
+		// Existing 2 GiB swap when new swapfile activation fails: old swap must never be swapped off or deleted, fstab untouched.
+		_ = os.Remove(rootOpsLog)
+		failSwapEnv := append(slices.Clone(fakeRootEnv),
+			"MOCK_SWAPON_LINES="+oldSwapFile+" 2147483648\n",
+			"MOCK_SWAPON_NEW_FAIL=1",
+			"MOCK_DF_AVAIL_MIB=30000",
+		)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, failSwapEnv); rc == 0 || !strings.Contains(out, "failed activating new swapfile") {
+			st.Fatalf("failed new swapon rc=%d, want !=0\n%s", rc, out)
+		}
+		if opsData, _ := os.ReadFile(rootOpsLog); strings.Contains(string(opsData), "swapoff") {
+			st.Fatalf("old swap was deactivated despite new swapon failure:\n%s", opsData)
+		}
+		if oldData, err := os.ReadFile(oldSwapFile); err != nil || string(oldData) != "oldswap" {
+			st.Fatalf("old swapfile was modified or deleted on failed new swapon: err=%v data=%q", err, oldData)
+		}
+		if fstabData, err := os.ReadFile(fstabPath); err != nil || string(fstabData) != initFstab {
+			st.Fatalf("fstab changed despite new swapon failure: err=%v data=%q", err, fstabData)
+		}
+		if entries, _ := os.ReadDir(rootSwapDir); len(entries) != 1 || entries[0].Name() != "swapfile" {
+			st.Fatalf("unexpected files left in swap dir after failure: %v", entries)
+		}
+
+		// loginctl enable-linger failures must propagate rather than being swallowed.
+		_ = os.Remove(rootOpsLog)
+		failLingerEnv := append(slices.Clone(fakeRootEnv),
+			"MOCK_SWAPON_LINES="+oldSwapFile+" 8589934592\n",
+			"MOCK_LOGINCTL_LINGER=no",
+			"MOCK_LOGINCTL_FAIL=1",
+		)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, failLingerEnv); rc == 0 {
+			st.Fatalf("loginctl enable-linger failure was swallowed (rc=0)\n%s", out)
+		}
+
+		// Successful swap expansion activates staged swap BEFORE updating fstab and retiring old swap.
+		_ = os.Remove(rootOpsLog)
+		okSwapEnv := append(slices.Clone(fakeRootEnv),
+			"MOCK_SWAPON_LINES="+oldSwapFile+" 2147483648\n",
+			"MOCK_SWAPON_NEW_FAIL=0",
+			"MOCK_DF_AVAIL_MIB=30000",
+		)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", oldSwapFile, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, okSwapEnv); rc != 0 {
+			st.Fatalf("successful local swap expansion rc=%d\n%s", rc, out)
+		}
+		opsStr := func() string {
+			b, _ := os.ReadFile(rootOpsLog)
+			return string(b)
+		}()
+		newOnIdx := strings.Index(opsStr, "swapon "+oldSwapFile+".new.")
+		offIdx := strings.Index(opsStr, "swapoff "+oldSwapFile)
+		if newOnIdx < 0 || offIdx < 0 || newOnIdx > offIdx {
+			st.Fatalf("expected swapon <new> before swapoff <old>:\n%s", opsStr)
+		}
+		if _, err := os.Stat(oldSwapFile); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("old swapfile should be retired after switching to new swap: %v", err)
+		}
+		if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), oldSwapFile+".new.") || strings.Contains(string(fstabData), oldSwapFile+" ") {
+			st.Fatalf("fstab not updated to new staged swapfile:\n%s", fstabData)
+		}
+
+		// Dual-active rerun with old 2G listed FIRST and staged 8G listed SECOND must keep the 8G file and retire the 2G file.
+		dualSwapDir := st.TempDir()
+		dualOld2G := filepath.Join(dualSwapDir, "swapfile")
+		dualNew8G := filepath.Join(dualSwapDir, "swapfile.new.prev8g")
+		for _, p := range []string{dualOld2G, dualNew8G} {
+			if err := os.WriteFile(p, []byte("swap"), 0o600); err != nil {
+				st.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(fstabPath, []byte(dualOld2G+" none swap sw 0 0\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(rootOpsLog)
+		dualEnv := append(slices.Clone(fakeRootEnv),
+			"MOCK_SWAPON_LINES="+dualOld2G+" 2147483648\n"+dualNew8G+" 8589934592\n",
+		)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", dualOld2G, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, dualEnv); rc != 0 {
+			st.Fatalf("dual-active swap rerun rc=%d\n%s", rc, out)
+		}
+		if opsData, _ := os.ReadFile(rootOpsLog); !strings.Contains(string(opsData), "swapoff "+dualOld2G) || strings.Contains(string(opsData), "swapoff "+dualNew8G) {
+			st.Fatalf("dual-active rerun retired wrong swap:\n%s", opsData)
+		}
+		if _, err := os.Stat(dualOld2G); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("old 2G swapfile should be removed: %v", err)
+		}
+		if _, err := os.Stat(dualNew8G); err != nil {
+			st.Fatalf("new 8G swapfile should be preserved: %v", err)
+		}
+		if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), dualNew8G) || strings.Contains(string(fstabData), dualOld2G+" ") {
+			st.Fatalf("fstab should switch to 8G swapfile:\n%s", fstabData)
+		}
+		if timerData, err := os.ReadFile(filepath.Join(rootEtcDir, "systemd", "system", "ambi-ci-sweep.timer")); err != nil || !strings.Contains(string(timerData), "OnUnitActiveSec=5min") || !strings.Contains(string(timerData), "AccuracySec=30s") {
+			st.Fatalf("ambi-ci-sweep.timer missing 5min/30s cadence: err=%v\n%s", err, timerData)
+		}
+
+		// Literal glob metacharacters (e.g. swap[1]) must never glob-expand and delete sibling swap1 files.
+		globSwapDir := st.TempDir()
+		globOld := filepath.Join(globSwapDir, "swap[1]")
+		globOldStaged := filepath.Join(globSwapDir, "swap[1].new.old")
+		globKeep8G := filepath.Join(globSwapDir, "swap[1].new.keep8g")
+		sibling1 := filepath.Join(globSwapDir, "swap1")
+		sibling1Staged := filepath.Join(globSwapDir, "swap1.new.old")
+		for _, p := range []string{globOld, globOldStaged, globKeep8G, sibling1, sibling1Staged} {
+			if err := os.WriteFile(p, []byte("swap"), 0o600); err != nil {
+				st.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(fstabPath, []byte(globOld+" none swap sw 0 0\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(rootOpsLog)
+		globEnv := append(slices.Clone(fakeRootEnv),
+			"MOCK_SWAPON_LINES="+globOld+" 2147483648\n"+globOldStaged+" 1073741824\n"+globKeep8G+" 8589934592\n",
+		)
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--root", rootLocalVar, "--swap-file", globOld, "--swap-mib", "8192", "--no-copy-root-keys", "--skip-deps", "--skip-prepare"}, globEnv); rc != 0 {
+			st.Fatalf("literal bracket swapfile rc=%d\n%s", rc, out)
+		}
+		if opsData, _ := os.ReadFile(rootOpsLog); strings.Contains(string(opsData), "swapoff "+sibling1) {
+			st.Fatalf("literal glob swapfile touched sibling swap1:\n%s", opsData)
+		}
+		for _, mustKeep := range []string{globKeep8G, sibling1, sibling1Staged} {
+			if _, err := os.Stat(mustKeep); err != nil {
+				st.Fatalf("file %s should be preserved untouched: %v", mustKeep, err)
+			}
+		}
+		for _, mustDrop := range []string{globOld, globOldStaged} {
+			if _, err := os.Stat(mustDrop); !errors.Is(err, os.ErrNotExist) {
+				st.Fatalf("retired managed swap %s should be removed: %v", mustDrop, err)
+			}
+		}
+		if fstabData, err := os.ReadFile(fstabPath); err != nil || !strings.Contains(string(fstabData), globKeep8G) || strings.Contains(string(fstabData), globOld+" ") {
+			st.Fatalf("fstab should reference literal globKeep8G:\n%s", fstabData)
+		}
+
+		// Control-host --host mock SSH harness: must consume real stdin on bash -s heredocs (never </dev/null), run deps upload + prepare, and be idempotent.
+		sshLog := filepath.Join(mockRoot, "ssh.log")
+		sshStdinLog := filepath.Join(mockRoot, "ssh-stdin.log")
+		remoteStage := filepath.Join(mockRoot, "remote-stage")
+		remoteHostRoot := filepath.Join(st.TempDir(), "ambi-ci")
+		sshMockBin := filepath.Join(mockRoot, "ssh-bin")
+		h.writeDir(sshMockBin, "stat", `if [[ ${1:-} == -c && ${2:-} == %s ]]; then
+	  wc -c <"$3" | tr -d '[:space:]'
+	  printf '\n'
+	  exit 0
+	fi
+	exec /usr/bin/stat "$@"
+	`)
+		h.writeDir(sshMockBin, "sha256sum", `if command -v /usr/bin/sha256sum >/dev/null 2>&1; then
+	  exec /usr/bin/sha256sum "$@"
+	fi
+	exec shasum -a 256 "$@"
+	`)
+		h.writeDir(sshMockBin, "chown", "exit 0\n")
+		h.writeDir(sshMockBin, "runuser", `while [[ $# -gt 0 ]]; do
+	  if [[ $1 == -- ]]; then shift; break; fi
+	  shift
+	done
+	exec "$@"
+	`)
+		h.writeDir(sshMockBin, "env", `args=()
+	for a in "$@"; do
+	  if [[ $a == PATH=* && -n ${MOCK_PREPEND_PATH:-} ]]; then
+	    args+=("PATH=${MOCK_PREPEND_PATH}:${a#PATH=}")
+	  else
+	    args+=("$a")
+	  fi
+	done
+	exec /usr/bin/env "${args[@]}"
+	`)
+		h.writeDir(sshMockBin, "ssh", `set -euo pipefail
+	printf '%s\n' "$*" >>"$MOCK_SSH_LOG"
+	for a in "$@"; do
+	  case "$a" in
+	    -G) exit 0 ;;
+	    exit) exit 0 ;;
+	  esac
+	done
+	for cmd in "$@"; do :; done
+	case "$cmd" in
+	  true)
+	    exit 0
+	    ;;
+	  "id && docker info"*)
+	    printf 'uid=999(ambi-ci)\ndocker_mem=%s\n' "${MOCK_DOCKER_MEMORY:-4105560064}"
+	    exit 0
+	    ;;
+	  *mktemp*)
+	    mkdir -p "$MOCK_REMOTE_STAGE"
+	    printf '%s\n' "$MOCK_REMOTE_STAGE"
+	    ;;
+	  *"tar --no-xattrs"*"-xf -"*)
+	    tar -xf - -C "$MOCK_REMOTE_STAGE"
+	    ;;
+	  *"cat >"*)
+	    cat >"$MOCK_REMOTE_STAGE/pubkeys"
+	    ;;
+	  *remote-host-setup.sh*)
+	    exit 0
+	    ;;
+	  *"bash -s"*)
+	    body=$(cat)
+	    if [[ -z $body ]]; then
+	      echo "MOCK_SSH_EMPTY_STDIN: $cmd" >&2
+	      exit 91
+	    fi
+	    printf '=== CMD: %s ===\n%s\n' "$cmd" "$body" >>"$MOCK_SSH_STDIN_LOG"
+	    eval "$cmd" <<<"$body"
+	    ;;
+	  *recv_chunk.sh*)
+	    eval "$cmd"
+	    ;;
+	  *)
+	    cat >/dev/null || true
+	    exit 0
+	    ;;
+	esac
+	`)
+
+		// Reject private key passed to --ssh-pubkey BEFORE invoking ssh.
+		privKeyFile := filepath.Join(st.TempDir(), "id_ed25519")
+		if err := os.WriteFile(privKeyFile, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(sshLog)
+		sshPath := sshMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH")
+		sshEnv := []string{
+			"PATH=" + sshPath,
+			"MOCK_PREPEND_PATH=" + sshMockBin + string(os.PathListSeparator) + unameBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + filepath.Dir(goExe),
+			"MOCK_SSH_LOG=" + sshLog,
+			"MOCK_SSH_STDIN_LOG=" + sshStdinLog,
+			"MOCK_REMOTE_STAGE=" + remoteStage,
+			"MOCK_UNAME_S=Linux",
+			"MOCK_UNAME_M=x86_64",
+			"MOCK_ALLOW_BUILD=1",
+			"MOCK_DOCKER_MEMORY=4105560064",
+			"AMBI_PROC_MEMINFO=" + writeMeminfo(3915, 8192),
+		}
+		if rc, out := run("scripts/linux/remote-host-setup.sh", []string{"--host", "mock-vps-root", "--ssh-pubkey", privKeyFile, "--skip-deps", "--skip-prepare"}, sshEnv); rc != 1 || !strings.Contains(out, "refusing private key") {
+			st.Fatalf("private key in --ssh-pubkey rc=%d, want 1\n%s", rc, out)
+		}
+		if _, err := os.Stat(sshLog); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("ssh was called despite private key in --ssh-pubkey")
+		}
+
+		pubKeyFile := filepath.Join(st.TempDir(), "id_ed25519.pub")
+		if err := os.WriteFile(pubKeyFile, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForUnitTestsOnly test@local\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		_ = os.Remove(sshLog)
+		_ = os.Remove(sshStdinLog)
+		setupHostArgs := []string{"--host", "mock-vps-root", "--ci-host", "mock-vps", "--ssh-pubkey", pubKeyFile, "--root", remoteHostRoot}
+		if rc, out := run("scripts/linux/remote-host-setup.sh", setupHostArgs, sshEnv); rc != 0 {
+			st.Fatalf("remote-host-setup.sh --host default rc=%d, want 0\n%s", rc, out)
+		} else if !strings.Contains(out, "uploaded wgpu/linux-amd64/libwgpu_native.so") ||
+			!strings.Contains(out, "container-test: images ready") ||
+			!strings.Contains(out, "remote provisioning of mock-vps-root completed") {
+			st.Fatalf("default --host run missed deps upload or prepare:\n%s", out)
+		}
+		if sshData, err := os.ReadFile(sshLog); err != nil || !strings.Contains(string(sshData), "mock-vps-root") || !strings.Contains(string(sshData), "mock-vps") {
+			st.Fatalf("mock ssh log unexpected: %v\n%s", err, sshData)
+		}
+		if stdinData, err := os.ReadFile(sshStdinLog); err != nil ||
+			!strings.Contains(string(stdinData), "chown -R") ||
+			!strings.Contains(string(stdinData), "container-test.sh --arch") {
+			st.Fatalf("ssh stdin log did not capture non-empty deps-finish and prepare heredoc bodies: %v\n%s", err, stdinData)
+		}
+		if _, err := os.Stat(filepath.Join(remoteHostRoot, "deps-cache", "wgpu", "linux-amd64", "libwgpu_native.so")); err != nil {
+			st.Fatalf("uploaded remote deps file missing: %v", err)
+		}
+
+		// Repeat idempotently: remote SHA-256 matches without re-uploading chunks, and prepare succeeds again.
+		if rc, out := run("scripts/linux/remote-host-setup.sh", setupHostArgs, sshEnv); rc != 0 {
+			st.Fatalf("remote-host-setup.sh --host second idempotent run rc=%d, want 0\n%s", rc, out)
+		} else if !strings.Contains(out, "cached remotely: wgpu/linux-amd64/libwgpu_native.so") ||
+			!strings.Contains(out, "container-test: images ready") ||
+			!strings.Contains(out, "remote provisioning of mock-vps-root completed") {
+			st.Fatalf("idempotent --host run unexpected output:\n%s", out)
+		}
+
+	})
+
+	t.Run("vm_script_mocks", func(st *testing.T) {
+		st.Parallel()
+		h := newSubHarness(st)
+		mockRoot := h.mockRoot
+		writeMock, run := h.writeMock, h.run
+		// vm-test.sh: no install in an unattended run.
+		writeMock("qemu-system-aarch64", `set -euo pipefail
+	printf 'VM status: paused (shutdown)\n'
+	while IFS= read -r cmd; do [[ $cmd == quit ]] && break; done
+	exit 0
+	`)
+		writeMock("mformat", "exit 0\n")
+		writeMock("qemu-img", "for a in \"$@\"; do last=$a; done; touch \"$last\"\n")
+		// mcopy hands out a passing result log; mtype then stands in for another
+		// run publishing its failing log to the shared last-result.log meanwhile.
+		writeMock("mcopy", `for a in "$@"; do last=$a; done
+	for a in "$@"; do
+	  if [[ -n ${MOCK_RUN_CMD_OUT:-} && -d $a && -f $a/run.cmd ]]; then
+	    cp "$a/run.cmd" "$MOCK_RUN_CMD_OUT"
+	  fi
+	  if [[ -n ${MOCK_JOB_DIR_OUT:-} && -d $a && -f $a/run.cmd ]]; then
+	    rm -rf "$MOCK_JOB_DIR_OUT"
+	    cp -R "$a" "$MOCK_JOB_DIR_OUT"
+	  fi
+	  if [[ $a == ::/ambi-job/result.log ]]; then
+	    if [[ -n ${MOCK_VM_RESULT:-} ]]; then
+	      printf '%s' "$MOCK_VM_RESULT" >"$last"
+	    else
+	      printf '### pkg\nPASS\n' >"$last"
+	    fi
+	  fi
+	done
+	exit 0
+	`)
+		writeMock("mtype", `printf -- '--- SKIP: TestX (no GPU renderer)\nFAIL\n' >"$AMBI_VM_DIR/last-result.log"
+	echo 0
+	`)
+		fwDir := filepath.Join(mockRoot, "share", "qemu")
+		if err := os.MkdirAll(fwDir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		for _, name := range []string{"edk2-aarch64-code.fd", "edk2-arm-vars.fd"} {
+			if err := os.WriteFile(filepath.Join(fwDir, name), []byte("fw"), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		vmDir := st.TempDir()
+		vmEnv := append([]string{"AMBI_VM_ACCEL=hvf", "AMBI_VM_DIR=" + vmDir}, unattended...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 2 || !strings.Contains(out, "run scripts/windows/vm-test.sh once by hand") {
+			st.Fatalf("unattended missing base image rc=%d, want 2\n%s", rc, out)
+		}
+		// The verdict comes from the run's own copy of the result, not from the
+		// last-result.log another run may overwrite.
+		for _, name := range []string{"windows.qcow2", "windows-vars.fd"} {
+			if err := os.WriteFile(filepath.Join(vmDir, name), []byte("image"), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		runCmdOut := filepath.Join(st.TempDir(), "run.cmd")
+		vmPassEnv := append([]string{"MOCK_RUN_CMD_OUT=" + runCmdOut}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmPassEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test rc=%d, want 0 from its own result\n%s", rc, out)
+		}
+		runCmdData, err := os.ReadFile(runCmdOut)
+		if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
+			st.Fatalf("run.cmd missing set AMBI_REQUIRE_GPU=1: err=%v\n%s", err, runCmdData)
+		}
+		if !strings.Contains(string(runCmdData), "AMBI_VM_ARCH=amd64\r\n") {
+			st.Fatalf("run.cmd missing AMBI_VM_ARCH=amd64:\n%s", runCmdData)
+		}
+		if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
+			st.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
+		}
+
+		// Verify AMBI_VM_ARCH rejects unsupported architectures.
+		vmBadArchEnv := append([]string{"AMBI_VM_ARCH=riscv64"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadArchEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ARCH must be amd64 or arm64") {
+			st.Fatalf("vm-test invalid arch rc=%d, want 1\n%s", rc, out)
+		}
+
+		// Verify AMBI_VM_ARCH=arm64 skips x64 DLL staging/checks, passes GOARCH=arm64
+		// and -tags ambi_metrics to go list/test, and stages zero x64 DLLs.
+		arm64GoLog := filepath.Join(st.TempDir(), "go.log")
+		arm64JobDir := filepath.Join(st.TempDir(), "arm64-job")
+		arm64MockBin := filepath.Join(mockRoot, "arm64-go-bin")
+		h.writeDir(arm64MockBin, "go", `printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
+	exec "$MOCK_REAL_GO" "$@"
+	`)
+		arm64RunCmdOut := filepath.Join(st.TempDir(), "run-arm64.cmd")
+		vmArm64Env := append([]string{
+			"PATH=" + arm64MockBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"MOCK_REAL_GO=" + goExe,
+			"MOCK_GO_LOG=" + arm64GoLog,
+			"MOCK_JOB_DIR_OUT=" + arm64JobDir,
+			"AMBI_VM_ARCH=arm64",
+			"AMBI_VM_GO_TAGS=ambi_metrics",
+			"MOCK_RUN_CMD_OUT=" + arm64RunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test arm64 rc=%d, want 0\n%s", rc, out)
+		}
+		arm64RunCmd, err := os.ReadFile(arm64RunCmdOut)
+		if err != nil {
+			st.Fatalf("read arm64 run.cmd: %v", err)
+		}
+		arm64Text := string(arm64RunCmd)
+		if !strings.Contains(arm64Text, "echo AMBI_VM_ARCH=arm64\r\n") {
+			st.Fatalf("arm64 run.cmd missing AMBI_VM_ARCH=arm64:\n%s", arm64Text)
+		}
+		if strings.Contains(arm64Text, "set AMBI_REQUIRE_GPU=1") || strings.Contains(arm64Text, "accesskit.dll") {
+			st.Fatalf("arm64 run.cmd unexpectedly requires x64 GPU/AccessKit DLLs:\n%s", arm64Text)
+		}
+		goLogData, err := os.ReadFile(arm64GoLog)
+		if err != nil {
+			st.Fatalf("read arm64 go.log: %v", err)
+		}
+		goLogText := string(goLogData)
+		if !strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=list -tags ambi_metrics") ||
+			!strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=test -c -tags ambi_metrics") {
+			st.Fatalf("arm64 go invocations missing expected GOARCH/tags:\n%s", goLogText)
+		}
+		for _, forbidden := range []string{
+			filepath.Join(arm64JobDir, "bin", "accesskit.dll"),
+			filepath.Join(arm64JobDir, "src", "third_party", "accesskit"),
+			filepath.Join(arm64JobDir, "src", "third_party", "wgpu"),
+			filepath.Join(arm64JobDir, "src", "third_party", "webview2"),
+		} {
+			if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
+				st.Fatalf("arm64 job staged unexpected x64 artifact %s: %v", forbidden, err)
+			}
+		}
+
+		// Verify AMBI_VM_ARCH=arm64 rejects e2e packages before launching the VM.
+		// Clone mainRepo so parallel subtests never mutate the shared worktree or mainRepo.
+		e2eRepo := filepath.Join(st.TempDir(), "e2e-repo")
+		if out, err := exec.Command("git", "clone", "-q", mainRepo, e2eRepo).CombinedOutput(); err != nil {
+			st.Fatalf("git clone mainRepo: %v\n%s", err, out)
+		}
+		e2eDir := filepath.Join(e2eRepo, "e2e")
+		if err := os.MkdirAll(e2eDir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte("package e2e\nimport \"testing\"\nfunc TestE2EPlaceholder(t *testing.T) {}\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmArm64Env); rc != 1 || !strings.Contains(out, "does not support e2e") {
+			st.Fatalf("vm-test arm64 ./e2e rc=%d, want 1\n%s", rc, out)
+		}
+
+		// Verify vm-test.sh rejects "no tests to run" without a run filter, allows
+		// per-package warnings when another package matches a run filter, and
+		// rejects filtered runs with zero PASS lines.
+		vmNoTestsEnv := append([]string{"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
+			st.Fatalf("vm-test no tests to run rc=%d, want 1\n%s", rc, out)
+		}
+		vmMultiPkgFilterEnv := append([]string{
+			"AMBI_VM_TEST_ARGS=-test.run \"^TestMatch\"",
+			"MOCK_VM_RESULT=### pkgA\n=== RUN   TestMatch\n--- PASS: TestMatch (0.00s)\nPASS\n### pkgB\ntesting: warning: no tests to run\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmMultiPkgFilterEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test multi-package filtered run rc=%d, want 0\n%s", rc, out)
+		}
+		vmFilterAllWarnEnv := append([]string{
+			"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
+			"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmFilterAllWarnEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+			st.Fatalf("vm-test filtered run with only no-tests warnings rc=%d, want 1\n%s", rc, out)
+		}
+		vmEmptyFilterEnv := append([]string{
+			"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
+			"MOCK_VM_RESULT=### pkg\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+			st.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
+		}
+
+		vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
+			st.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)
+		}
+		if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("vm-test wrote to the worktree's third_party: %v", err)
+		}
+
+	})
 }
 
 type fakeFileInfo struct {
@@ -5133,6 +5243,7 @@ func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
 
 func TestEvalLayoutCheck(t *testing.T) {
+	t.Parallel()
 	if needed, _, err := EvalLayoutCheck(false, nil, DefaultLayoutCheckPaths); err != nil || !needed {
 		t.Fatalf("missing base = (%v, %v), want (true, nil)", needed, err)
 	}
@@ -5151,6 +5262,7 @@ func TestEvalLayoutCheck(t *testing.T) {
 }
 
 func TestRunnerLayoutCheckSteps(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	commit := func(rel, body string) {
 		t.Helper()
@@ -5253,6 +5365,7 @@ func TestRunnerLayoutCheckSteps(t *testing.T) {
 var _ = errors.Is
 
 func TestRunnerMetricsRunsOneGoTestCallWhenTheTreeHasIt(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepoWithMetrics(t)
 	marker := filepath.Join(repo, "internal", "cmd", "ambi-test")
 	if err := os.MkdirAll(marker, 0o755); err != nil {
@@ -5325,6 +5438,7 @@ func TestRunnerMetricsRunsOneGoTestCallWhenTheTreeHasIt(t *testing.T) {
 }
 
 func TestLockStatusSubcommandAndOwnerExemption(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires file flock")
 	}
@@ -5395,6 +5509,7 @@ func TestLockStatusSubcommandAndOwnerExemption(t *testing.T) {
 }
 
 func TestHoldExclusiveLockInjectsOwnerPIDIntoChildProcess(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix shell script")
 	}

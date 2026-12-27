@@ -312,8 +312,9 @@ func (r *Runner) RunTier(explicitTier string) int {
 	// Keep macOS awake during long test runs.
 	if r.OS == "darwin" {
 		if path, err := exec.LookPath("caffeinate"); err == nil {
-			cmd := exec.Command(path, "-i", "-w", strconv.Itoa(os.Getpid()))
-			_ = cmd.Start()
+			stopCaffeinate := startCaffeinateCmd(rootCtx, path, "-i", "-w", strconv.Itoa(os.Getpid()))
+			runOrYieldCaffeinate := cleanups.pushScoped(stopCaffeinate, stopCaffeinate)
+			defer runOrYieldCaffeinate()
 		}
 	}
 
@@ -435,6 +436,25 @@ func (r *Runner) RunTier(explicitTier string) int {
 	}
 	cleanups.runAll()
 	return overall
+}
+
+// startCaffeinateCmd starts the keep-awake command and returns an idempotent
+// stop function that kills and reaps the child process.
+func startCaffeinateCmd(ctx context.Context, name string, args ...string) func() {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if err := cmd.Start(); err != nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if cmd.Process != nil {
+				// Ignore os.ErrProcessDone; Wait below still reaps the child.
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		})
+	}
 }
 
 func (r *Runner) runTierSerial(

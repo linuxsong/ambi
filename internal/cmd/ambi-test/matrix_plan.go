@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,12 +12,13 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,7 +49,9 @@ var darwinArm64ExtraTags = []string{
 }
 
 // matrixPlan is the immutable cross-platform build/vet/test-compile plan built
-// once from an in-memory read-only repository snapshot (zero `go list` calls).
+// once from an in-memory read-only repository snapshot (zero repository
+// `go list ./...` scans; per-target ToolTags resolved once in parallel via
+// `go list errors`).
 type matrixPlan struct {
 	repoDir    string
 	modulePath string
@@ -279,112 +283,32 @@ func testBinaryBaseName(importPath string) string {
 	return base
 }
 
-func expandAMD64ToolTags(level string) []string {
-	if level == "" {
-		level = "v1"
+// resolveTargetToolTags queries cmd/go directly for the authoritative ToolTags
+// of (goos, goarch) under rawEnv, avoiding manual reimplementation of buildcfg.
+func resolveTargetToolTags(ctx context.Context, goos, goarch string, rawEnv []string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "go", "list", "-f", `{{join context.ToolTags ","}}`, "errors")
+	cmd.Env = append(stripEnvKeys(rawEnv, "GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOWORK"),
+		"GOOS="+goos,
+		"GOARCH="+goarch,
+		"CGO_ENABLED=0",
+		"GOWORK=off",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("check.sh: resolve ToolTags for %s/%s: %w: %s", goos, goarch, err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("check.sh: resolve ToolTags for %s/%s: %w", goos, goarch, err)
 	}
-	maxVer := 1
-	if len(level) == 2 && level[0] == 'v' && level[1] >= '1' && level[1] <= '4' {
-		maxVer = int(level[1] - '0')
-	}
-	out := make([]string, 0, maxVer)
-	for v := 1; v <= maxVer; v++ {
-		out = append(out, "amd64.v"+strconv.Itoa(v))
-	}
-	return out
+	return splitBuildTags(strings.TrimSpace(string(out))), nil
 }
 
-func expandARM64ToolTags(raw string) []string {
-	level, _, _ := strings.Cut(raw, ",")
-	if level == "" {
-		level = "v8.0"
-	}
-	majorStr, minorStr, ok := strings.Cut(strings.TrimPrefix(level, "v"), ".")
-	major, err1 := strconv.Atoi(majorStr)
-	minor, err2 := strconv.Atoi(minorStr)
-	if !ok || err1 != nil || err2 != nil || minor < 0 || (major != 8 && major != 9) {
-		return []string{"arm64." + level}
-	}
-	var out []string
-	if major == 9 {
-		for m := 0; m <= minor; m++ {
-			out = append(out, fmt.Sprintf("arm64.v9.%d", m))
-		}
-		for m := 0; m <= minor+5; m++ {
-			out = append(out, fmt.Sprintf("arm64.v8.%d", m))
-		}
-		return out
-	}
-	for m := 0; m <= minor; m++ {
-		out = append(out, fmt.Sprintf("arm64.v8.%d", m))
-	}
-	return out
-}
-
-func parseGoExperimentDwarf5(raw string, goos string) (keepDefaults bool, wantDwarf5 bool) {
-	keepDefaults = true
-	wantDwarf5 = goos == "linux" || goos == "windows" || goos == "android" || goos == "js"
-	if strings.TrimSpace(raw) == "" {
-		return keepDefaults, wantDwarf5
-	}
-	for tok := range strings.SplitSeq(raw, ",") {
-		switch strings.TrimSpace(tok) {
-		case "none":
-			keepDefaults = false
-			wantDwarf5 = false
-		case "nodwarf5":
-			wantDwarf5 = false
-		case "dwarf5":
-			wantDwarf5 = true
-		}
-	}
-	return keepDefaults, wantDwarf5
-}
-
-func normalizeToolTags(defaultTags []string, goos, goarch string) []string {
-	if goos == runtime.GOOS && goarch == runtime.GOARCH {
-		return slices.Clone(defaultTags)
-	}
-	keepDefaults, wantDwarf5 := parseGoExperimentDwarf5(os.Getenv("GOEXPERIMENT"), goos)
-	out := make([]string, 0, len(defaultTags)+8)
-	if keepDefaults {
-		for _, tag := range defaultTags {
-			switch {
-			case strings.HasPrefix(tag, "amd64."),
-				strings.HasPrefix(tag, "arm64."),
-				strings.HasPrefix(tag, "wasm."),
-				tag == "goexperiment.dwarf5",
-				tag == "goexperiment.regabiwrappers",
-				tag == "goexperiment.regabiargs":
-				continue
-			default:
-				out = append(out, tag)
-			}
-		}
-	}
-	if goos != "js" && (goarch == "amd64" || goarch == "arm64") {
-		out = append(out, "goexperiment.regabiwrappers", "goexperiment.regabiargs")
-	}
-	if wantDwarf5 {
-		out = append(out, "goexperiment.dwarf5")
-	}
-	switch goarch {
-	case "amd64":
-		out = append(out, expandAMD64ToolTags(os.Getenv("GOAMD64"))...)
-	case "arm64":
-		out = append(out, expandARM64ToolTags(os.Getenv("GOARM64"))...)
-	case "wasm":
-		out = append(out, "wasm.satconv", "wasm.signext")
-	}
-	return out
-}
-
-func (v *repoVFS) buildContext(goos, goarch string, cgoEnabled bool, tags []string) build.Context {
+func (v *repoVFS) buildContext(goos, goarch string, cgoEnabled bool, toolTags, tags []string) build.Context {
 	ctx := build.Default
 	ctx.GOOS = goos
 	ctx.GOARCH = goarch
 	ctx.CgoEnabled = cgoEnabled
-	ctx.ToolTags = normalizeToolTags(build.Default.ToolTags, goos, goarch)
+	ctx.ToolTags = slices.Clone(toolTags)
 	ctx.Dir = v.root
 	ctx.BuildTags = slices.Clone(tags)
 	ctx.JoinPath = filepath.Join
@@ -429,12 +353,12 @@ func splitBuildTags(raw string) []string {
 // evaluateView runs go/build.Context.ImportDir over every candidate directory
 // in the in-memory VFS. Any non-NoGoError (including MultiplePackageError and
 // syntax or build-constraint errors) fails closed.
-func (v *repoVFS) evaluateView(goos, goarch, rawTags string) (map[string]pkgSnapshot, string, error) {
-	return v.evaluateViewWithCgo(goos, goarch, false, rawTags)
+func (v *repoVFS) evaluateView(goos, goarch string, toolTags []string, rawTags string) (map[string]pkgSnapshot, string, error) {
+	return v.evaluateViewWithCgo(goos, goarch, false, toolTags, rawTags)
 }
 
-func (v *repoVFS) evaluateViewWithCgo(goos, goarch string, cgoEnabled bool, rawTags string) (map[string]pkgSnapshot, string, error) {
-	ctx := v.buildContext(goos, goarch, cgoEnabled, splitBuildTags(rawTags))
+func (v *repoVFS) evaluateViewWithCgo(goos, goarch string, cgoEnabled bool, toolTags []string, rawTags string) (map[string]pkgSnapshot, string, error) {
+	ctx := v.buildContext(goos, goarch, cgoEnabled, toolTags, splitBuildTags(rawTags))
 	view := make(map[string]pkgSnapshot, len(v.pkgDirs))
 	for _, entry := range v.pkgDirs {
 		pkg, err := ctx.ImportDir(entry.dir, 0)
@@ -634,23 +558,89 @@ func targetTagsFor(goos, goarch string) []string {
 	return tags
 }
 
-func buildMatrixPlan(repoDir string, targets []string, hostTriple string) (*matrixPlan, error) {
-	modulePath, err := readModulePath(repoDir)
-	if err != nil {
-		return nil, err
+type targetSpec struct {
+	target string
+	goos   string
+	goarch string
+}
+
+func buildMatrixPlan(ctx context.Context, repoDir string, targets []string, hostTriple string, rawEnv []string) (*matrixPlan, error) {
+	unique := make([]targetSpec, 0, len(targets))
+	specs := make([]targetSpec, 0, len(targets))
+	seen := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		goos, goarch, ok := strings.Cut(target, "/")
+		if !ok || goos == "" || goarch == "" {
+			return nil, fmt.Errorf("check.sh: invalid target %q", target)
+		}
+		spec := targetSpec{target: target, goos: goos, goarch: goarch}
+		specs = append(specs, spec)
+		if !seen[target] {
+			seen[target] = true
+			unique = append(unique, spec)
+		}
 	}
-	vfs, err := scanRepoVFS(repoDir, modulePath)
-	if err != nil {
-		return nil, err
+
+	// Resolve per-target ToolTags in parallel with the in-memory VFS scan.
+	toolCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg         sync.WaitGroup
+		errMu      sync.Mutex
+		firstErr   error
+		modulePath string
+		vfs        *repoVFS
+		toolTagsMu sync.Mutex
+		toolTagsBy = make(map[string][]string, len(unique))
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
 	}
+
+	wg.Go(func() {
+		mod, err := readModulePath(repoDir)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		scanned, err := scanRepoVFS(repoDir, mod)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		modulePath = mod
+		vfs = scanned
+	})
+	for _, tp := range unique {
+		wg.Go(func() {
+			tags, err := resolveTargetToolTags(toolCtx, tp.goos, tp.goarch, rawEnv)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			toolTagsMu.Lock()
+			toolTagsBy[tp.target] = tags
+			toolTagsMu.Unlock()
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
 	plan := &matrixPlan{
 		repoDir:    vfs.root,
 		modulePath: modulePath,
 		hostTriple: hostTriple,
 		targets:    make([]targetPlan, 0, len(targets)),
 	}
-	for _, target := range targets {
-		tp, err := planTarget(vfs, modulePath, hostTriple, target)
+	for _, spec := range specs {
+		tp, err := planTarget(vfs, modulePath, hostTriple, spec, toolTagsBy[spec.target])
 		if err != nil {
 			return nil, err
 		}
@@ -659,12 +649,9 @@ func buildMatrixPlan(repoDir string, targets []string, hostTriple string) (*matr
 	return plan, nil
 }
 
-func planTarget(vfs *repoVFS, modulePath, hostTriple, target string) (targetPlan, error) {
-	goos, goarch, ok := strings.Cut(target, "/")
-	if !ok || goos == "" || goarch == "" {
-		return targetPlan{}, fmt.Errorf("check.sh: invalid target %q", target)
-	}
-	baseView, baseHash, err := vfs.evaluateView(goos, goarch, "")
+func planTarget(vfs *repoVFS, modulePath, hostTriple string, spec targetSpec, toolTags []string) (targetPlan, error) {
+	goos, goarch, target := spec.goos, spec.goarch, spec.target
+	baseView, baseHash, err := vfs.evaluateView(goos, goarch, toolTags, "")
 	if err != nil {
 		return targetPlan{}, err
 	}
@@ -704,7 +691,7 @@ func planTarget(vfs *repoVFS, modulePath, hostTriple, target string) (targetPlan
 
 	seenHashes := map[string]string{baseHash: "base"}
 	for _, tags := range targetTagsFor(goos, goarch) {
-		tagView, tagHash, err := vfs.evaluateView(goos, goarch, tags)
+		tagView, tagHash, err := vfs.evaluateView(goos, goarch, toolTags, tags)
 		if err != nil {
 			return targetPlan{}, err
 		}

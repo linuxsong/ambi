@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"go/build"
 	"io"
 	"maps"
 	"path"
@@ -21,7 +22,7 @@ func runMetricsAffectedCommand(args, rawEnv []string, repoDir string, stdout, st
 		return 1
 	}
 	cgoEnabled := cgoStr == "1"
-	dirs, err := computeMetricsAffectedDirs(repoDir, goos, goarch, cgoEnabled, args)
+	dirs, err := computeMetricsAffectedDirs(context.Background(), repoDir, goos, goarch, cgoEnabled, rawEnv, args)
 	if err != nil {
 		fmt.Fprintf(stderr, "ambi-test metrics-affected: %v\n", err)
 		return 1
@@ -36,7 +37,18 @@ func runMetricsAffectedCommand(args, rawEnv []string, repoDir string, stdout, st
 // the sorted subset of requested targets affected by ambi_metrics (including
 // UTF-8 BOM, block comments before package, full import paths, and transitive
 // reverse dependencies across both base and ambi_metrics import graphs).
-func computeMetricsAffectedDirs(repoDir, goos, goarch string, cgoEnabled bool, targets []string) ([]string, error) {
+// Host-target queries reuse build.Default.ToolTags to avoid spawning `go list`.
+func computeMetricsAffectedDirs(ctx context.Context, repoDir, goos, goarch string, cgoEnabled bool, rawEnv, targets []string) ([]string, error) {
+	var toolTags []string
+	if goos == build.Default.GOOS && goarch == build.Default.GOARCH {
+		toolTags = build.Default.ToolTags
+	} else {
+		var err error
+		toolTags, err = resolveTargetToolTags(ctx, goos, goarch, rawEnv)
+		if err != nil {
+			return nil, err
+		}
+	}
 	modPath, err := readModulePath(repoDir)
 	if err != nil {
 		return nil, err
@@ -45,11 +57,11 @@ func computeMetricsAffectedDirs(repoDir, goos, goarch string, cgoEnabled bool, t
 	if err != nil {
 		return nil, err
 	}
-	baseView, _, err := vfs.evaluateViewWithCgo(goos, goarch, cgoEnabled, "")
+	baseView, _, err := vfs.evaluateViewWithCgo(goos, goarch, cgoEnabled, toolTags, "")
 	if err != nil {
 		return nil, err
 	}
-	metricsView, _, err := vfs.evaluateViewWithCgo(goos, goarch, cgoEnabled, metricsBuildTag)
+	metricsView, _, err := vfs.evaluateViewWithCgo(goos, goarch, cgoEnabled, toolTags, metricsBuildTag)
 	if err != nil {
 		return nil, err
 	}

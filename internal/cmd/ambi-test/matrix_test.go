@@ -104,7 +104,7 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 
 	for _, target := range defaultMatrixTargets {
 		goos, goarch, _ := strings.Cut(target, "/")
-		// Verify normalized ToolTags match real `go list` exactly (using ./core).
+		// Verify resolveTargetToolTags matches real `go list` on ./core exactly.
 		ttCmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{join context.ToolTags ","}}`, "./core")
 		ttCmd.Dir = repoRoot
 		ttCmd.Env = append(stripEnvKeys(os.Environ(), "GOFLAGS"), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
@@ -113,7 +113,10 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 			t.Fatalf("go list ToolTags (%s): %v", target, err)
 		}
 		wantTT := splitBuildTags(strings.TrimSpace(string(ttOut)))
-		gotTT := normalizeToolTags(build.Default.ToolTags, goos, goarch)
+		gotTT, err := resolveTargetToolTags(t.Context(), goos, goarch, os.Environ())
+		if err != nil {
+			t.Fatalf("resolveTargetToolTags(%s): %v", target, err)
+		}
 		slices.Sort(wantTT)
 		slices.Sort(gotTT)
 		if !slices.Equal(gotTT, wantTT) {
@@ -121,7 +124,7 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 		}
 		if goos == "ios" {
 			// ios/arm64 library packages match go list -e filtering (non-main, len(GoFiles) > 0).
-			baseView, _, err := vfs.evaluateView(goos, goarch, "")
+			baseView, _, err := vfs.evaluateView(goos, goarch, gotTT, "")
 			if err != nil {
 				t.Fatalf("evaluateView(%s): %v", target, err)
 			}
@@ -149,7 +152,7 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 
 		tagsList := append([]string{""}, targetTagsFor(goos, goarch)...)
 		for _, rawTags := range tagsList {
-			gotView, _, err := vfs.evaluateView(goos, goarch, rawTags)
+			gotView, _, err := vfs.evaluateView(goos, goarch, gotTT, rawTags)
 			if err != nil {
 				t.Fatalf("evaluateView(%s tags=%q): %v", target, rawTags, err)
 			}
@@ -242,7 +245,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	writeTestFile(t, repo, "nested/b.go", "package two\n")
 
 	// Verify darwin/arm64 plan.
-	plan, err := buildMatrixPlan(repo, []string{"darwin/arm64", "windows/amd64"}, "darwin/arm64/0")
+	plan, err := buildMatrixPlan(t.Context(), repo, []string{"darwin/arm64", "windows/amd64"}, "darwin/arm64/0", os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +293,11 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	darwinBase, _, err := vfs.evaluateView("darwin", "arm64", "")
+	darwinTT, err := resolveTargetToolTags(t.Context(), "darwin", "arm64", os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	darwinBase, _, err := vfs.evaluateView("darwin", "arm64", darwinTT, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +310,11 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	if slices.Contains(darwinBase["example.com/mat/base"].goFiles, "prec_on.go") {
 		t.Fatalf("//go:build ambi_metrics must override // +build !ambi_metrics")
 	}
-	winBase, _, err := vfs.evaluateView("windows", "amd64", "")
+	winTT, err := resolveTargetToolTags(t.Context(), "windows", "amd64", os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	winBase, _, err := vfs.evaluateView("windows", "amd64", winTT, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +330,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	writeTestFile(t, badRepo, "go.mod", "module example.com/bad\n\ngo 1.27\n")
 	writeTestFile(t, badRepo, "dup/a.go", "package alpha\n")
 	writeTestFile(t, badRepo, "dup/b.go", "package beta\n")
-	if _, err := buildMatrixPlan(badRepo, []string{"linux/amd64"}, "darwin/arm64/0"); err == nil || !strings.Contains(err.Error(), "found packages") {
+	if _, err := buildMatrixPlan(t.Context(), badRepo, []string{"linux/amd64"}, "darwin/arm64/0", os.Environ()); err == nil || !strings.Contains(err.Error(), "found packages") {
 		t.Fatalf("expected MultiplePackageError fail-closed, got: %v", err)
 	}
 
@@ -327,7 +338,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	synRepo := t.TempDir()
 	writeTestFile(t, synRepo, "go.mod", "module example.com/syn\n\ngo 1.27\n")
 	writeTestFile(t, synRepo, "p/bad.go", "//go:build (\n\npackage p\n")
-	if _, err := buildMatrixPlan(synRepo, []string{"linux/amd64"}, "darwin/arm64/0"); err == nil {
+	if _, err := buildMatrixPlan(t.Context(), synRepo, []string{"linux/amd64"}, "darwin/arm64/0", os.Environ()); err == nil {
 		t.Fatal("expected invalid //go:build syntax error to fail closed")
 	}
 }
@@ -599,7 +610,7 @@ func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
 	writeTestFile(t, repo, "consumer/c.go", "package consumer\nimport \"example.com/ma/plat\"\nfunc C() bool { return plat.Enabled }\n")
 	writeTestFile(t, repo, "tconsumer/tc_test.go", "package tconsumer\nimport (\n\t\"testing\"\n\t\"example.com/ma/plat\"\n)\nfunc TestTC(t *testing.T) { _ = plat.Enabled }\n")
 
-	got, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{
+	got, err := computeMetricsAffectedDirs(t.Context(), repo, runtime.GOOS, runtime.GOARCH, false, os.Environ(), []string{
 		"./plain",
 		"./bom",
 		"./blk",
@@ -615,7 +626,7 @@ func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
 	}
 
 	// Wildcard ./... returns all affected packages including plat itself.
-	allGot, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{"./..."})
+	allGot, err := computeMetricsAffectedDirs(t.Context(), repo, runtime.GOOS, runtime.GOARCH, false, os.Environ(), []string{"./..."})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,10 +635,23 @@ func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
 		t.Fatalf("wildcard computeMetricsAffectedDirs = %v, want %v", allGot, allWant)
 	}
 
+	// Cross-target query exercises resolveTargetToolTags (non-host goos/goarch).
+	crossOS, crossArch := "linux", "amd64"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		crossOS, crossArch = "darwin", "arm64"
+	}
+	crossGot, err := computeMetricsAffectedDirs(t.Context(), repo, crossOS, crossArch, false, os.Environ(), []string{"./plain", "./bom", "./blk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(crossGot, []string{"./blk", "./bom"}) {
+		t.Fatalf("cross-target (%s/%s) computeMetricsAffectedDirs = %v, want [./blk ./bom]", crossOS, crossArch, crossGot)
+	}
+
 	// MultiplePackageError fails closed.
 	writeTestFile(t, repo, "bad/a.go", "package one\n")
 	writeTestFile(t, repo, "bad/b.go", "package two\n")
-	if _, err := computeMetricsAffectedDirs(repo, runtime.GOOS, runtime.GOARCH, false, []string{"./bad"}); err == nil {
+	if _, err := computeMetricsAffectedDirs(t.Context(), repo, runtime.GOOS, runtime.GOARCH, false, os.Environ(), []string{"./bad"}); err == nil {
 		t.Fatal("expected MultiplePackageError to fail closed")
 	}
 
@@ -637,34 +661,87 @@ func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
 		t.Fatalf("empty args rc=%d, want 2", rc)
 	}
 
-	// cgoEnabled=true: ambi_metrics file with import "C" triggers direct hit and transitive rev-dep.
-	cgoRepo := t.TempDir()
-	writeTestFile(t, cgoRepo, "go.mod", "module example.com/cgo\n\ngo 1.27\n")
-	writeTestFile(t, cgoRepo, "clib/c_on.go", "//go:build ambi_metrics\n\npackage clib\nimport \"C\"\nfunc Probe() int { return 1 }\n")
-	writeTestFile(t, cgoRepo, "cuser/u.go", "package cuser\nimport \"example.com/cgo/clib\"\nfunc Use() int { return clib.Probe() }\n")
-	cgoGot, err := computeMetricsAffectedDirs(cgoRepo, runtime.GOOS, runtime.GOARCH, true, []string{"./clib", "./cuser"})
+	// cgoEnabled=true: baseline files keep clib and nlib in both views so
+	// prodEqual and computeViewSnapshotHash must detect cgoFiles-only and
+	// nativeFiles-only diffs directly (no "new package" bypass).
+	cgoOnlyRepo := t.TempDir()
+	writeTestFile(t, cgoOnlyRepo, "go.mod", "module example.com/cgo\n\ngo 1.27\n")
+	writeTestFile(t, cgoOnlyRepo, "clib/base.go", "package clib\nfunc Base() int { return 0 }\n")
+	writeTestFile(t, cgoOnlyRepo, "clib/c_on.go", "//go:build ambi_metrics\n\npackage clib\nimport \"C\"\nfunc Probe() int { return 1 }\n")
+	writeTestFile(t, cgoOnlyRepo, "cuser/u.go", "package cuser\nimport \"example.com/cgo/clib\"\nfunc Use() int { return clib.Base() }\n")
+
+	cgoVFS, err := scanRepoVFS(cgoOnlyRepo, "example.com/cgo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgoBaseView, cgoBaseHash, err := cgoVFS.evaluateViewWithCgo(runtime.GOOS, runtime.GOARCH, true, build.Default.ToolTags, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgoMetricsView, cgoMetricsHash, err := cgoVFS.evaluateViewWithCgo(runtime.GOOS, runtime.GOARCH, true, build.Default.ToolTags, metricsBuildTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := cgoBaseView["example.com/cgo/clib"]
+	cm := cgoMetricsView["example.com/cgo/clib"]
+	if cb.name == "" || cm.name == "" || !slices.Equal(cb.goFiles, cm.goFiles) || !slices.Equal(cb.sFiles, cm.sFiles) || !slices.Equal(cb.nativeFiles, cm.nativeFiles) || cb.prodEqual(cm) {
+		t.Fatalf("expected cgoFiles-only prodEqual diff: base=%+v metrics=%+v", cb, cm)
+	}
+	if cgoBaseHash == cgoMetricsHash {
+		t.Fatalf("expected cgoFiles-only diff to change snapshot hash, both=%s", cgoBaseHash)
+	}
+	cgoGot, err := computeMetricsAffectedDirs(t.Context(), cgoOnlyRepo, runtime.GOOS, runtime.GOARCH, true, os.Environ(), []string{"./clib", "./cuser"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(cgoGot, []string{"./clib", "./cuser"}) {
 		t.Fatalf("cgoEnabled=true computeMetricsAffectedDirs = %v, want [./clib ./cuser]", cgoGot)
 	}
-	cgoOff, err := computeMetricsAffectedDirs(cgoRepo, runtime.GOOS, runtime.GOARCH, false, []string{"./clib", "./cuser"})
+	cgoOff, err := computeMetricsAffectedDirs(t.Context(), cgoOnlyRepo, runtime.GOOS, runtime.GOARCH, false, os.Environ(), []string{"./clib", "./cuser"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cgoOff) != 0 {
 		t.Fatalf("cgoEnabled=false should exclude import \"C\" file, got %v", cgoOff)
 	}
+
+	nativeOnlyRepo := t.TempDir()
+	writeTestFile(t, nativeOnlyRepo, "go.mod", "module example.com/nat\n\ngo 1.27\n")
+	writeTestFile(t, nativeOnlyRepo, "nlib/base.go", "package nlib\nfunc Base() int { return 0 }\n")
+	writeTestFile(t, nativeOnlyRepo, "nlib/helper.c", "//go:build ambi_metrics\n\nint helper(void) { return 1; }\n")
+	writeTestFile(t, nativeOnlyRepo, "nuser/u.go", "package nuser\nimport \"example.com/nat/nlib\"\nfunc Use() int { return nlib.Base() }\n")
+
+	natVFS, err := scanRepoVFS(nativeOnlyRepo, "example.com/nat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	natBaseView, natBaseHash, err := natVFS.evaluateViewWithCgo(runtime.GOOS, runtime.GOARCH, true, build.Default.ToolTags, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	natMetricsView, natMetricsHash, err := natVFS.evaluateViewWithCgo(runtime.GOOS, runtime.GOARCH, true, build.Default.ToolTags, metricsBuildTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := natBaseView["example.com/nat/nlib"]
+	nm := natMetricsView["example.com/nat/nlib"]
+	if nb.name == "" || nm.name == "" || !slices.Equal(nb.goFiles, nm.goFiles) || !slices.Equal(nb.cgoFiles, nm.cgoFiles) || !slices.Equal(nb.sFiles, nm.sFiles) || nb.prodEqual(nm) {
+		t.Fatalf("expected nativeFiles-only prodEqual diff: base=%+v metrics=%+v", nb, nm)
+	}
+	if natBaseHash == natMetricsHash {
+		t.Fatalf("expected nativeFiles-only diff to change snapshot hash, both=%s", natBaseHash)
+	}
+	natGot, err := computeMetricsAffectedDirs(t.Context(), nativeOnlyRepo, runtime.GOOS, runtime.GOARCH, true, os.Environ(), []string{"./nlib", "./nuser"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(natGot, []string{"./nlib", "./nuser"}) {
+		t.Fatalf("nativeFiles-only computeMetricsAffectedDirs = %v, want [./nlib ./nuser]", natGot)
+	}
 }
 
-func TestNormalizeToolTagsOverrides(t *testing.T) {
-	base := []string{
-		"goexperiment.regabiwrappers",
-		"goexperiment.regabiargs",
-		"goexperiment.jsonv2",
-		"arm64.v8.0",
-	}
+func TestResolveTargetToolTagsOverrides(t *testing.T) {
+	baseEnv := stripEnvKeys(os.Environ(), "GOAMD64", "GOARM64", "GOEXPERIMENT", "GOFLAGS")
 	cases := []struct {
 		name      string
 		goos      string
@@ -680,7 +757,7 @@ func TestNormalizeToolTagsOverrides(t *testing.T) {
 			goos:      "linux",
 			goarch:    "amd64",
 			goamd64:   "v3",
-			wantHas:   []string{"amd64.v1", "amd64.v2", "amd64.v3", "goexperiment.dwarf5", "goexperiment.jsonv2"},
+			wantHas:   []string{"amd64.v1", "amd64.v2", "amd64.v3", "goexperiment.dwarf5"},
 			wantAvoid: []string{"amd64.v4", "arm64.v8.0"},
 		},
 		{
@@ -708,11 +785,19 @@ func TestNormalizeToolTagsOverrides(t *testing.T) {
 			wantAvoid: []string{"arm64.v9.1", "arm64.v8.6"},
 		},
 		{
+			name:      "arm64_v95_caps_v8_at_v89",
+			goos:      "linux",
+			goarch:    "arm64",
+			goarm64:   "v9.5",
+			wantHas:   []string{"arm64.v9.5", "arm64.v8.9"},
+			wantAvoid: []string{"arm64.v8.10"},
+		},
+		{
 			name:      "goexperiment_nodwarf5",
 			goos:      "linux",
 			goarch:    "amd64",
 			goexp:     "nodwarf5",
-			wantHas:   []string{"amd64.v1", "goexperiment.jsonv2"},
+			wantHas:   []string{"amd64.v1"},
 			wantAvoid: []string{"goexperiment.dwarf5"},
 		},
 		{
@@ -723,17 +808,31 @@ func TestNormalizeToolTagsOverrides(t *testing.T) {
 			wantHas:   []string{"amd64.v1", "goexperiment.regabiwrappers", "goexperiment.regabiargs"},
 			wantAvoid: []string{"goexperiment.dwarf5", "goexperiment.jsonv2"},
 		},
+		{
+			name:      "goexperiment_none_jsonv2",
+			goos:      "linux",
+			goarch:    "amd64",
+			goexp:     "none,jsonv2",
+			wantHas:   []string{"amd64.v1", "goexperiment.jsonv2"},
+			wantAvoid: []string{"goexperiment.dwarf5"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GOAMD64", tc.goamd64)
-			t.Setenv("GOARM64", tc.goarm64)
-			t.Setenv("GOEXPERIMENT", tc.goexp)
-			// Use a non-host target so normalizeToolTags executes the cross-target path.
-			if tc.goos == runtime.GOOS && tc.goarch == runtime.GOARCH {
-				t.Skip("requires cross-target goos/goarch")
+			env := slices.Clone(baseEnv)
+			if tc.goamd64 != "" {
+				env = append(env, "GOAMD64="+tc.goamd64)
 			}
-			got := normalizeToolTags(base, tc.goos, tc.goarch)
+			if tc.goarm64 != "" {
+				env = append(env, "GOARM64="+tc.goarm64)
+			}
+			if tc.goexp != "" {
+				env = append(env, "GOEXPERIMENT="+tc.goexp)
+			}
+			got, err := resolveTargetToolTags(t.Context(), tc.goos, tc.goarch, env)
+			if err != nil {
+				t.Fatalf("resolveTargetToolTags(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
 			for _, w := range tc.wantHas {
 				if !slices.Contains(got, w) {
 					t.Errorf("got=%v missing %q", got, w)
@@ -745,11 +844,6 @@ func TestNormalizeToolTagsOverrides(t *testing.T) {
 				}
 			}
 		})
-	}
-	// Also confirm direct dwarf5 override works on a cross target.
-	t.Setenv("GOEXPERIMENT", "dwarf5")
-	if got := normalizeToolTags(base, "windows", "arm64"); !slices.Contains(got, "goexperiment.dwarf5") {
-		t.Errorf("GOEXPERIMENT=dwarf5 missing dwarf5: %v", got)
 	}
 	// Confirm isMajorVersionSegment covers v2..v9 and v10+ while rejecting v0, v1, v02.
 	for _, ok := range []string{"v2", "v9", "v10", "v19", "v20"} {

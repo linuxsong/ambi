@@ -209,7 +209,7 @@ func runCheckMatrixCommand(args, rawEnv []string, repoDir string, stdout, stderr
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	plan, err := buildMatrixPlan(repoDir, targets, hostTriple)
+	plan, err := buildMatrixPlan(context.Background(), repoDir, targets, hostTriple, rawEnv)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

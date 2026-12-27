@@ -174,16 +174,43 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	if ev.Type != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
 	}
+	completed := false
+	defer func() {
+		if !completed && r.editable.drag.active && r.editable.drag.gen == gen {
+			r.stopEditableDrag()
+			r.clearEditableClickRecord()
+		}
+	}()
 	r.win.applyEditableSelectionMode(t, target.id, nextSel, nextAff, false, 0, true)
-	if r.dispatchRevoked() || !r.editable.drag.active || r.editable.drag.gen != gen ||
-		r.editable.drag.state != state || state.textRev != textRev {
-		r.stopEditableDrag()
-	}
+	completed = true
+	_ = r.validateEditableDragAfterCallback(gen, target.id, state, textRev, false)
 }
 
 func (r *inputRouter) isEditableDragPointer(id PointerID, typ PointerType) bool {
 	d := &r.editable.drag
 	return d.active && d.pointerID == id && d.pointerType == typ
+}
+
+func (r *inputRouter) stopEditableDragIfGen(gen uint64) {
+	if r.editable.drag.active && r.editable.drag.gen == gen {
+		r.stopEditableDrag()
+	}
+}
+
+func (r *inputRouter) validateEditableDragAfterCallback(
+	gen uint64, targetID NodeID, state *TextFieldState, textRev uint64, requireVisibleActive bool,
+) *RenderNode {
+	d := &r.editable.drag
+	if !d.active || d.gen != gen {
+		return nil // already stopped or replaced by a newer drag session; never kill replacement
+	}
+	live := r.resolveLiveEditableForDrag(r.tree(), d)
+	if live == nil || (requireVisibleActive && !r.win.isVisibleActive()) || r.dispatchRevoked() ||
+		d.targetID != targetID || d.state != state || state.textRev != textRev {
+		r.stopEditableDrag()
+		return nil
+	}
+	return live
 }
 
 func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
@@ -193,6 +220,9 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 	if n == nil {
 		r.stopEditableDrag()
 		return
+	}
+	if r.editable.lastClick.count > 0 && distSq(ev.Position, r.editable.lastClick.pos) > doubleClickMaxDistSq {
+		r.clearEditableClickRecord()
 	}
 	d.lastPos = ev.Position
 	d.lastMods = ev.Modifiers
@@ -205,17 +235,17 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 	if idx, aff, ok := r.editableHitOffset(t, n, ev.Position); ok {
 		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
 		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
+		if nextSel != state.sel {
+			r.clearEditableClickRecord()
+		}
 		nextAff := aff
 		if mode != editableSelectChar {
 			nextAff = text.AffinityStrong
 		}
 		r.win.applyEditableSelectionMode(t, targetID, nextSel, nextAff, false, 0, false)
 	}
-	live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag)
-	if r.dispatchRevoked() || !r.editable.drag.active || r.editable.drag.gen != gen ||
-		r.editable.drag.targetID != targetID || r.editable.drag.state != state ||
-		state.textRev != textRev || live == nil {
-		r.stopEditableDrag()
+	live := r.validateEditableDragAfterCallback(gen, targetID, state, textRev, false)
+	if live == nil {
 		return
 	}
 	r.syncEditableEdgeScrollTimer(live, ev.Position)
@@ -424,11 +454,22 @@ func editableWindowPadBox(t *treeStore, n *RenderNode) (Rect, bool) {
 	}, true
 }
 
-func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
-	t := r.tree()
+func editableScrollablePadBox(t *treeStore, n *RenderNode) (Rect, *scrollCold, bool) {
 	sc := n.scrollCold()
 	winPadBox, ok := editableWindowPadBox(t, n)
 	if !ok || t == nil || n.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY {
+		return Rect{}, nil, false
+	}
+	return winPadBox, sc, true
+}
+
+func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
+	r.syncEditableEdgeScrollTimerAt(n, winPos, r.eventNow())
+}
+
+func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
+	winPadBox, sc, ok := editableScrollablePadBox(r.tree(), n)
+	if !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}
@@ -440,7 +481,13 @@ func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
 	// Queue SSOT anti-starvation (Subtraction 2): only arm when absent from queue;
 	// high-frequency moves update lastPos without pushing back the 16ms fire deadline.
 	if !r.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
-		r.armEditableEdgeScrollTimer(n.id, r.eventNow())
+		r.armEditableEdgeScrollTimer(n.id, now)
+	}
+}
+
+func (r *inputRouter) rearmEditableEdgeScrollAfterDiscard(now time.Time) {
+	if live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag); live != nil {
+		r.syncEditableEdgeScrollTimerAt(live, r.editable.drag.lastPos, now)
 	}
 }
 
@@ -469,9 +516,8 @@ func (w *Window) onEditableEdgeScrollTick() {
 		r.stopEditableDrag()
 		return
 	}
-	sc := n.scrollCold()
-	winPadBox, ok := editableWindowPadBox(t, n)
-	if !ok || n.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY {
+	winPadBox, sc, ok := editableScrollablePadBox(t, n)
+	if !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}
@@ -511,7 +557,7 @@ func (w *Window) onEditableEdgeScrollTick() {
 	defer func() {
 		r.leaveInputDispatch()
 		if !completed {
-			r.stopEditableDrag()
+			r.stopEditableDragIfGen(gen)
 		}
 		w.wakeIfNeedsNextFrame()
 	}()
@@ -527,11 +573,8 @@ func (w *Window) onEditableEdgeScrollTick() {
 	}
 	completed = true
 
-	live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag)
-	if !w.isVisibleActive() || r.dispatchRevoked() || !r.editable.drag.active ||
-		r.editable.drag.gen != gen || r.editable.drag.targetID != targetID ||
-		r.editable.drag.state != state || state.textRev != textRev || live == nil {
-		r.stopEditableDrag()
+	live := r.validateEditableDragAfterCallback(gen, targetID, state, textRev, true)
+	if live == nil {
 		return
 	}
 	r.syncEditableEdgeScrollTimer(live, r.editable.drag.lastPos)

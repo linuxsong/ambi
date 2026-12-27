@@ -1058,6 +1058,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 			w.enqueueRevealFocus(curFocus)
 		}
 	}
+	if w.input.editable.drag.active && w.input.editable.drag.targetID != curFocus {
+		w.input.stopEditableDrag()
+	}
 	// Migrate active edit session unconditionally before any early return so
 	// same-node TextFieldState swaps and OnEditEnd updates still settle.
 	w.migrateActiveEditSession(tree, curFocus)

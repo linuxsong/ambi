@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -196,7 +197,8 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 		t.Fatalf("windows system keys len = %d, want 2", len(winSys))
 	}
 
-	// Cover App.KeyUses and App.KeyConflicts wrappers directly.
+	// Cover App.KeyUses, PreviewKeyBindings.KeyUses, and App.KeyConflicts wrappers directly,
+	// including darwin-only Command+Arrow / Command+Backspace / Command+Delete text editing parity.
 	app := NewApp()
 	if err := app.BindKeys(tabCtrl.Bind(a1), (Keystroke{Key: KeyEscape}).Bind(a2)); err != nil {
 		t.Fatalf("BindKeys err = %v", err)
@@ -206,6 +208,31 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 	}
 	if !slices.Equal(app.KeyConflicts(), []Keystroke{tabCtrl}) {
 		t.Fatalf("App.KeyConflicts mismatch: %+v", app.KeyConflicts())
+	}
+	preview := app.PreviewKeyBindings(tabCtrl.Bind(a1))
+	wantMacCmd := runtime.GOOS == "darwin"
+	for _, ks := range []Keystroke{
+		{Modifiers: ModifierCommand, Key: KeyLeft},
+		{Modifiers: ModifierCommand, Key: KeyRight},
+		{Modifiers: ModifierCommand, Key: KeyUp},
+		{Modifiers: ModifierCommand, Key: KeyDown},
+		{Modifiers: ModifierCommand | ModifierShift, Key: KeyUp},
+		{Modifiers: ModifierCommand | ModifierShift, Key: KeyDown},
+		{Modifiers: ModifierCommand, Key: KeyBackspace},
+		{Modifiers: ModifierCommand, Key: KeyDelete},
+	} {
+		if got := hasBuiltinKey(app.KeyUses(ks), "text editing", ks.Modifiers, ks.Key); got != wantMacCmd {
+			t.Fatalf("App.KeyUses(%+v) text editing = %v, want %v (GOOS=%s)", ks, got, wantMacCmd, runtime.GOOS)
+		}
+		if got := hasBuiltinKey(preview.KeyUses(ks), "text editing", ks.Modifiers, ks.Key); got != wantMacCmd {
+			t.Fatalf("PreviewKeyBindings.KeyUses(%+v) text editing = %v, want %v (GOOS=%s)", ks, got, wantMacCmd, runtime.GOOS)
+		}
+		if !hasBuiltinKey(keyUsesForBindings(nil, ks, "darwin", true), "text editing", ks.Modifiers, ks.Key) {
+			t.Fatalf("keyUsesForBindings(darwin, %+v) missing text editing", ks)
+		}
+		if hasBuiltinKey(keyUsesForBindings(nil, ks, "linux", false), "text editing", ks.Modifiers, ks.Key) {
+			t.Fatalf("keyUsesForBindings(linux, %+v) unexpectedly has text editing", ks)
+		}
 	}
 }
 

@@ -2,7 +2,6 @@ package core
 
 import (
 	"math"
-	"strings"
 	"testing"
 	"time"
 
@@ -147,6 +146,23 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		sendEditMouseUp(hc, ptWord)
 		if !st.PeekSelection().Collapsed() {
 			t.Fatalf("own scroll must invalidate editable.lastClick: %+v", st.PeekSelection())
+		}
+
+		// 4b. Dragging beyond click tolerance (or changing selection) clears editable.lastClick so a follow-up click
+		// within 500ms at the same position never escalates to double-click word selection (P2-1).
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: ptWord.X + 40, Y: ptWord.Y})
+		sendEditMouseMove(hc, ptWord)
+		sendEditMouseUp(hc, ptWord)
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("dragging past click tolerance must clear editable.lastClick, got %+v", hc.win.input.editable.lastClick)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptWord, ModifierNone, 0)
+		sendEditMouseUp(hc, ptWord)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("click within 500ms after drag must stay collapsed, got %+v", st.PeekSelection())
 		}
 
 		// 5. Explicit rawClicks=2 word drag forward, backward, and back inside initial anchor unit.
@@ -649,9 +665,10 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 			t.Fatalf("upward edge auto-scroll failed: bottom=%v now=%v", bottomY, ctrl.Offset().Y)
 		}
 
-		// 3. Queue SSOT recovery after single-turn timer budget discardInternalDue (512 earlier internal timers):
-		// budget exhaustion discards the due edge-scroll entry without firing its callback,
-		// and the next Move sees hasInternalTimer==false and immediately re-arms with zero deadlock!
+		// 3. Queue SSOT auto-recovery after single-turn timer budget discardInternalDue (512 earlier internal timers):
+		// budget exhaustion discards due timers without firing the discarded edge-scroll callback,
+		// and drainDueTimers immediately re-arms the next edge-scroll tick (+16ms) for active drags so
+		// stationary pointers keep auto-scrolling with ZERO additional PointerMove events!
 		edgeAt, ok := hc.win.timers.peekNextAt()
 		if !ok {
 			t.Fatal("expected pending edge scroll timer deadline")
@@ -664,14 +681,25 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 			t.Fatal("hasInternalTimer must match scheduled scrollbar timer kind+key")
 		}
 		turnBudget := defaultTurnTimerBudgets()
-		hc.win.drainDueTimers(edgeAt, &turnBudget) // 512 earlier scrollbar timers exhaust budget and discardInternalDue(edgeAt) drops edge scroll!
-		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) ||
-			hc.win.timers.hasInternalTimer(internalTimerScrollbar, uint64(100)) {
-			t.Fatal("expected budget overflow to discard due edge scroll and drain scrollbar timers")
+		hc.win.drainDueTimers(edgeAt, &turnBudget) // 512 earlier scrollbar timers exhaust budget -> discardInternalDue -> auto re-arm edge scroll!
+		if hc.win.timers.hasInternalTimer(internalTimerScrollbar, uint64(100)) {
+			t.Fatal("expected budget overflow to drain/discard scrollbar timers")
 		}
-		sendEditMouseMove(hc, abovePt)
 		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
-			t.Fatal("Move after discardInternalDue must re-arm via queue SSOT hasInternalTimer")
+			t.Fatal("active editable drag must immediately re-arm edge scroll timer after budget discard")
+		}
+		offAfterDiscard := ctrl.Offset().Y
+		selAfterDiscard := st.PeekSelection()
+		// Without sending ANY new PointerMove, advancing time must keep scrolling upward and extending selection!
+		hc.Advance(80 * time.Millisecond)
+		hc.Frame()
+		if ctrl.Offset().Y >= offAfterDiscard {
+			t.Fatalf("stationary pointer must keep auto-scrolling after budget discard without new Move: before=%v after=%v",
+				offAfterDiscard, ctrl.Offset().Y)
+		}
+		if st.PeekSelection().Focus >= selAfterDiscard.Focus {
+			t.Fatalf("stationary pointer must keep extending selection upward after budget discard: before=%+v after=%+v",
+				selAfterDiscard, st.PeekSelection())
 		}
 
 		// Release cleanly, then also test word-mode drag (rawClicks=2) with edge auto-scroll tick!
@@ -713,6 +741,20 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 						case "shrink_text":
 							selAction = ""
 							st.SetText("x")
+						case "down_panic":
+							selAction = ""
+							panic("down-boom")
+						case "replace_drag_same_node":
+							selAction = ""
+							edID2, _ := hc.win.pipeline.tree.lookupByID("ed")
+							edN2 := hc.win.pipeline.tree.arena.resolve(edID2)
+							eb2 := edN2.bounds
+							hc.win.input.stopEditableDrag()
+							hc.win.input.beginEditablePointerGesture(edN2, PointerEvent{
+								Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+								Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+								Position: Point{X: eb2.X + 12, Y: eb2.Y + 12},
+							}, 0)
 						case "capture_and_restart":
 							selAction = ""
 							btnID, _ := hc.win.pipeline.tree.lookupByID("cap_btn")
@@ -733,16 +775,19 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 						}
 					},
 				}).ID("ed").Style(NewStyle().Width(220).Height(80).Padding(4).Build()),
-				Div().ID("cap_btn").OnPointer(func(*Cx, PointerEvent) bool { return false }).
-					Style(NewStyle().Width(40).Height(20).Build()),
+				Div().ID("cap_btn").Focusable(true).OnPointer(func(*Cx, PointerEvent) bool { return false }).
+					Style(NewStyle().Width(40).Height(20).Cursor(CursorPointer).Build()),
 			)
 		}), 300, 220, 1)
 		defer hc.Close()
 
 		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		capBtnID, _ := hc.win.pipeline.tree.lookupByID("cap_btn")
 		eb := hc.win.pipeline.tree.arena.resolve(edID).bounds
+		cb := hc.win.pipeline.tree.arena.resolve(capBtnID).bounds
 		pt1 := Point{X: eb.X + 12, Y: eb.Y + 12}
 		pt2 := Point{X: eb.X + 60, Y: eb.Y + 12}
+		btnPt := Point{X: cb.X + 10, Y: cb.Y + 10}
 		belowPt := Point{X: eb.X + 20, Y: eb.Y + eb.Height + 50}
 
 		// A. SetText("x") during beginEditablePointerGesture callback stops drag immediately.
@@ -754,6 +799,88 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 			t.Fatal("SetText inside beginEditablePointerGesture OnSelectionChange must stop drag via textRev check")
 		}
 		sendEditMouseUp(hc, pt2)
+
+		// A2. Panic during beginEditablePointerGesture OnSelectionChange rolls back drag, timer, lastClick & cursor (P1-2).
+		st.SetText("alpha beta\n" + makeNumberedLines(25))
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		selAction = "down_panic"
+		downPanicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					downPanicked = true
+				}
+			}()
+			sendEditMouseDown(hc, pt2, ModifierNone, 0)
+		}()
+		hc.Frame()
+		hc.Advance(40 * time.Millisecond)
+		if !downPanicked || hc.win.input.editable.drag.active || hc.win.input.editable.lastClick.count != 0 ||
+			hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("down panic rollback failed: panicked=%v active=%v clicks=%d hasTimer=%v",
+				downPanicked, hc.win.input.editable.drag.active, hc.win.input.editable.lastClick.count,
+				hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		sendEditMouseUp(hc, btnPt)
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
+		if cur, ok := resolveWindowCursor(hc.win); !ok || cur == CursorText {
+			t.Fatalf("cursor after down panic rollback over button must not force CursorText, got cur=%v ok=%v", cur, ok)
+		}
+
+		// A3. Reentrant replacement drag gen2 started inside OnSelectionChange on same node must NOT be killed by old gen1 return (P1-1).
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		gen1 := hc.win.input.editable.drag.gen
+		selAction = "replace_drag_same_node"
+		sendEditMouseMove(hc, belowPt)
+		if !hc.win.input.editable.drag.active || hc.win.input.editable.drag.gen <= gen1 {
+			t.Fatalf("old Move return must not kill replacement drag gen2: active=%v gen=%d gen1=%d",
+				hc.win.input.editable.drag.active, hc.win.input.editable.drag.gen, gen1)
+		}
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("old Move return must not arm ghost edge timer for replaced in-bounds drag session")
+		}
+		sendEditMouseUp(hc, belowPt)
+
+		// A4. Focus settlement Blur() and transfer to another control stops active editable drag & edge timer (P1-3).
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		if !hc.win.input.editable.drag.active || !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected active drag and edge timer before Blur")
+		}
+		hc.Blur()
+		hc.Settle()
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("Blur()+Settle() must stop editable drag and disarm edge timer")
+		}
+		offBlur, selBlur := ctrl.Offset().Y, st.PeekSelection()
+		hc.Advance(60 * time.Millisecond)
+		if ctrl.Offset().Y != offBlur || st.PeekSelection() != selBlur {
+			t.Fatalf("Advance after Blur must not scroll or change selection: off %v->%v sel %+v->%+v",
+				offBlur, ctrl.Offset().Y, selBlur, st.PeekSelection())
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
+		if cur, ok := resolveWindowCursor(hc.win); !ok || cur == CursorText {
+			t.Fatalf("cursor over button after Blur stopped drag must not stay CursorText: cur=%v ok=%v", cur, ok)
+		}
+		sendEditMouseUp(hc, belowPt)
+
+		// Focus transfer to cap_btn while dragging stops drag & timer immediately on Settle().
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		hc.Focus(uint64(capBtnID))
+		hc.Settle()
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("transferring focus to another control must stop editable drag and disarm edge timer")
+		}
+		offXfer, selXfer := ctrl.Offset().Y, st.PeekSelection()
+		hc.Advance(60 * time.Millisecond)
+		if ctrl.Offset().Y != offXfer || st.PeekSelection() != selXfer {
+			t.Fatalf("Advance after focus transfer must not scroll or change selection: off %v->%v", offXfer, ctrl.Offset().Y)
+		}
+		sendEditMouseUp(hc, belowPt)
 
 		// B. SetText("x") during Move OnSelectionChange stops drag & prevents ghost timer.
 		st.SetText("alpha beta\n" + makeNumberedLines(25))
@@ -776,12 +903,31 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		if hc.win.input.editable.drag.active {
 			t.Fatal("CapturePointer during Move must stop editable drag")
 		}
-		// Captured primary down clears lastClick and defensively aborts any lingering drag state.
-		if idx := hc.win.input.findSessionIdx(MousePointerID, PointerMouse); idx >= 0 {
-			hc.win.input.pointers[idx].drag.state = dragPending
-			hc.win.input.editable.drag = editableDragSession{active: true, pointerID: MousePointerID, pointerType: PointerMouse}
+		// Settle pending focus/selection work first so prepareDiscreteInput does not flush a frame before handleCapturedDown.
+		hc.Settle()
+		// Captured primary down clears lastClick and defensively aborts any lingering drag state & edge timer (P1-4).
+		idx := hc.win.input.findSessionIdx(MousePointerID, PointerMouse)
+		if idx < 0 || !hc.win.input.pointers[idx].capture.targetID.Valid() {
+			t.Fatalf("expected active pointer capture before handleCapturedDown, idx=%d", idx)
 		}
+		hc.win.input.pointers[idx].drag.state = dragPending
+		hc.win.input.editable.drag = editableDragSession{
+			active:      true,
+			gen:         hc.win.input.editable.nextDragGen + 1,
+			pointerID:   MousePointerID,
+			pointerType: PointerMouse,
+			targetID:    edID,
+			state:       st,
+			textRev:     st.textRev,
+		}
+		hc.win.input.armEditableEdgeScrollTimer(edID, hc.win.currentNow())
 		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("handleCapturedDown primary press must immediately stop matching editable drag and disarm edge timer before Up")
+		}
+		if hc.win.input.pointers[idx].drag.state != dragIdle {
+			t.Fatalf("handleCapturedDown primary press must abort regular drag, got state=%v", hc.win.input.pointers[idx].drag.state)
+		}
 		sendEditMouseUp(hc, pt1)
 
 		// D. Live switch multi-line -> single-line during drag: retireEditableOnCommit disarms timer while keeping drag alive!
@@ -913,18 +1059,19 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		if hc.win.input.editable.drag.active {
 			t.Fatal("stale textRev on updateEditableDragOnMove must stop drag")
 		}
-		// Verify empty retireEditableOnCommit when lastClick becomes dead/unmounted.
+		sendEditMouseUp(hc, pt2)
+		// Verify retireEditableOnCommit clears lastClick when node unmounts.
 		st.SetText("alpha beta\n" + makeNumberedLines(10))
 		hc.Settle()
 		sendEditMouseDown(hc, pt1, ModifierNone, 0)
 		sendEditMouseUp(hc, pt1)
+		if hc.win.input.editable.lastClick.count == 0 {
+			t.Fatal("expected non-zero editable.lastClick before unmount")
+		}
 		mountEd.Set(false)
 		hc.Settle()
 		if hc.win.input.editable.lastClick.count != 0 {
 			t.Fatal("retireEditableOnCommit must clear lastClick when node unmounts")
-		}
-		if strings.Contains(st.PeekText(), "impossible") {
-			t.Fatal("unreachable")
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)

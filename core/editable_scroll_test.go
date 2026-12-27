@@ -20,16 +20,33 @@ func makeNumberedLines(n int) string {
 	return b.String()
 }
 
-func makeBiDiAlternatingLine(segments int) string {
+// makeNestedBiDiIsolateLine constructs a single-line string using UAX #9 explicit
+// directional isolates (RLI U+2067 / LRI U+2066 / PDI U+2069) so that selecting
+// logical byte range [0, selEnd) produces exactly `depth` visually disjoint
+// selection extents (tested at stack inline cap=16 and heap slow-path cap+1=17).
+func makeNestedBiDiIsolateLine(depth int) (line string, selEnd int) {
 	var b strings.Builder
-	for i := range segments {
-		if i%2 == 0 {
-			b.WriteString("a")
+	for k := range depth {
+		if k%2 == 0 {
+			b.WriteString("a\u2067")
 		} else {
-			b.WriteString("א")
+			b.WriteString("א\u2066")
 		}
 	}
-	return b.String()
+	selEnd = b.Len()
+	if depth%2 == 0 {
+		b.WriteString("m")
+	} else {
+		b.WriteString("ג")
+	}
+	for k := depth - 1; k >= 0; k-- {
+		if k%2 == 0 {
+			b.WriteString("\u2069b")
+		} else {
+			b.WriteString("\u2069ב")
+		}
+	}
+	return b.String(), selEnd
 }
 
 func dispatchEditableKeyOS(hc *headlessCore, edID NodeID, ev KeyEvent, goos string) bool {
@@ -656,13 +673,9 @@ func TestEditablePaintViewportCullingAndRangeExtentSlowPath(t *testing.T) {
 
 	t.Run("range_extents_stack_cap16_and_slow_path_cap17", func(t *testing.T) {
 		for _, multi := range []bool{false, true} {
-			for _, segs := range []int{16, 17} {
-				// Alternating LTR/RTL runs produce >= segs discontinuous range extents when selecting a subset across runs.
-				// Select every other character? No, a single contiguous range in alternating BiDi text still creates
-				// multiple visual extents; to guarantee >16 extents in AppendRangeExtents, interleave with spaces/LTR/RTL
-				// and select interior range covering alternating runs.
-				line := makeBiDiAlternatingLine(segs * 2)
-				st := NewTextFieldState(line)
+			for _, wantSegs := range []int{16, 17} {
+				lineStr, selEnd := makeNestedBiDiIsolateLine(wantSegs)
+				st := NewTextFieldState(lineStr)
 				limits := SingleLine()
 				if multi {
 					limits = MultiLine(1, 3)
@@ -671,17 +684,48 @@ func TestEditablePaintViewportCullingAndRangeExtentSlowPath(t *testing.T) {
 					return EditableText(EditableTextSpec{
 						State:      st,
 						LineLimits: limits,
-					}).ID("bidi").Style(NewStyle().Width(800).Height(60).Build())
-				}), nil, 900, 120, 1, LayoutDirectionLeftToRight, true)
+					}).ID("bidi").Style(NewStyle().Width(1400).Height(60).Build())
+				}), nil, 1500, 120, 1, LayoutDirectionLeftToRight, true)
 				edID, _ := hc.win.pipeline.tree.lookupByID("bidi")
 				hc.Focus(uint64(edID))
-				// Select interior range to maximize BiDi split extents across cap=16 and cap+1=17.
-				st.SetSelection(TextSelection{Anchor: 1, Focus: len(line) - 1})
+				st.SetSelection(TextSelection{Anchor: 0, Focus: selEnd})
 				hc.Settle()
-				sc := hc.win.pipeline.render.presentedScene()
-				if len(sc.Quads) == 0 {
+
+				edNode := hc.win.pipeline.tree.arena.resolve(edID)
+				ec := edNode.editableCold()
+				var layoutLine *text.Line
+				if multi {
+					para, _, _ := ec.blocks.Paragraph(0)
+					if len(para.Lines) != 1 {
+						hc.Close()
+						t.Fatalf("multi=true wantSegs=%d: expected single visual line, got %d", wantSegs, len(para.Lines))
+					}
+					layoutLine = &para.Lines[0]
+				} else {
+					layoutLine = &ec.para.Lines[0]
+				}
+				extents := layoutLine.RangeExtents(0, selEnd)
+				if wantSegs == 16 && len(extents) != 16 {
 					hc.Close()
-					t.Fatalf("multi=%v segs=%d: expected selection quads", multi, segs)
+					t.Fatalf("multi=%v wantSegs=16: len(RangeExtents)=%d, want exact 16", multi, len(extents))
+				}
+				if wantSegs == 17 && len(extents) < 17 {
+					hc.Close()
+					t.Fatalf("multi=%v wantSegs=17: len(RangeExtents)=%d, want >= 17 to exercise heap slow path", multi, len(extents))
+				}
+
+				// Count only selection-colored quads (excluding any caret/background quads).
+				selCol := toSceneColor(ec.selectionColor)
+				sc := hc.win.pipeline.render.presentedScene()
+				selQuads := 0
+				for _, q := range sc.Quads {
+					if q.Fill == selCol {
+						selQuads++
+					}
+				}
+				if selQuads != len(extents) {
+					hc.Close()
+					t.Fatalf("multi=%v wantSegs=%d: selection quads=%d, want exact len(extents)=%d", multi, wantSegs, selQuads, len(extents))
 				}
 				if err := hc.VerifyIncremental(); err != nil {
 					hc.Close()
@@ -1306,6 +1350,13 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
 		mainBtnID, _ := hc.win.pipeline.tree.lookupByID("main_btn")
 		nestedID, _ := hc.win.pipeline.tree.lookupByID("nested_slot")
+		// Put caret off-screen at document end so any reveal settled onto ed produces ctrl.Offset().Y > 0,
+		// while focus settled onto any other node or 0 must keep ctrl.Offset().Y == 0.
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("setup expected offset 0, got %v", ctrl.Offset().Y)
+		}
 
 		// A. Lost focus on main_btn with inactive overlay (plan.count == 0 -> collectTabStops + rovingStopWithLookup
 		//    with lastFocused inside nested RovingGroup -> directSub != nil, plus resolveRef != nil fallback).
@@ -1316,6 +1367,10 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.enqueueRevealEditableCaret(edID)
 		hideMainFocused.Set(true)
 		hc.Settle()
+		nestedID, _ = hc.win.pipeline.tree.lookupByID("nested_slot")
+		if hc.FocusedNode() != uint64(nestedID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("A: expected focus on nested_slot(%d) and offset 0, got focus=%d off=%v", nestedID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		hideMainFocused.Set(false)
 		hc.Settle()
 
@@ -1339,6 +1394,10 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.enqueueRevealEditableCaret(edID)
 		hideMainFocused.Set(true)
 		hc.Settle()
+		nestedID, _ = hc.win.pipeline.tree.lookupByID("nested_slot")
+		if hc.FocusedNode() != uint64(nestedID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("B: expected focus on nested_slot(%d) and offset 0, got focus=%d off=%v", nestedID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		disableTrigA.Set(false)
 		hideMainFocused.Set(false)
 		showAnchorOv.Set(false)
@@ -1353,24 +1412,40 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: pt})
 		hc.win.enqueueRevealEditableCaret(edID)
 		hc.Settle()
+		popBID, _ := hc.win.pipeline.tree.lookupByID("popB_btn")
+		if hc.FocusedNode() != uint64(popBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("C: expected focus on top FocusOnOpen popB_btn(%d) and offset 0, got focus=%d off=%v", popBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 
-		// D. While popA stays open, swap its TriggerRef (specChanged=true); close popB.
+		// D. While popA stays open, swap its TriggerRef (specChanged=true); close popB -> RestoreFocus returns to trigA.
 		showPopB.Set(false)
 		useTrigB.Set(true)
 		hc.win.enqueueRevealEditableCaret(edID)
 		hc.Settle()
+		trigAID, _ = hc.win.pipeline.tree.lookupByID("trigA")
+		if hc.FocusedNode() != uint64(trigAID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("D: expected popB RestoreFocus on trigA(%d) and offset 0, got focus=%d off=%v", trigAID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 
 		// E. Inside popA: focus pop_item1, hide pop_item1 -> recoverLostFocusInOverlay hits collectOverlayOwnTabStops -> pop_item2;
-		//    then hide pop_item2 too -> empty overlay falls back to findOverlayFocusEntryIn + resolveOverlayRestoreCandidate!
+		//    then hide pop_item2 too -> empty overlay falls back to findOverlayFocusEntryIn + resolveOverlayRestoreCandidate -> trigB!
 		pop1ID, _ := hc.win.pipeline.tree.lookupByID("pop_item1")
 		hc.Focus(uint64(pop1ID))
 		hc.Settle()
 		hc.win.enqueueRevealEditableCaret(edID)
 		hidePopItem1.Set(true)
 		hc.Settle()
+		pop2ID, _ := hc.win.pipeline.tree.lookupByID("pop_item2")
+		if hc.FocusedNode() != uint64(pop2ID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("E1: expected focus on pop_item2(%d) and offset 0, got focus=%d off=%v", pop2ID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		hc.win.enqueueRevealEditableCaret(edID)
 		hidePopItem2.Set(true)
 		hc.Settle()
+		trigBID, _ := hc.win.pipeline.tree.lookupByID("trigB")
+		if hc.FocusedNode() != uint64(trigBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("E2: expected empty popA fallback focus on rebound trigB(%d) and offset 0, got focus=%d off=%v", trigBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 
 		// F. Reset popA with trigA, focus popA, disable trigA (rovingTabOwner(trig) branch) then close popA;
 		//    reopen popA with popFocusRovingRoot=true (hits rovingTabOwner(visRoot)), hide trigA (triggerRovingGroup branch) and close popA!
@@ -1381,31 +1456,69 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.Settle()
 		showPopA.Set(true)
 		hc.Settle()
+		pop1ID, _ = hc.win.pipeline.tree.lookupByID("pop_item1")
+		if hc.FocusedNode() != uint64(pop1ID) {
+			t.Fatalf("F0: expected popA FocusOnOpen on pop_item1(%d), got %d", pop1ID, hc.FocusedNode())
+		}
 		disableTrigA.Set(true)
 		showPopA.Set(false)
 		hc.win.enqueueRevealEditableCaret(edID)
 		hc.Settle()
+		trigBID, _ = hc.win.pipeline.tree.lookupByID("trigB")
+		if hc.FocusedNode() != uint64(trigBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("F1: expected disabled trigA roving restore onto trigB(%d) and offset 0, got focus=%d off=%v", trigBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		disableTrigA.Set(false)
 		popFocusRovingRoot.Set(true)
 		showPopA.Set(true)
 		hc.Settle()
+		popRovID, _ := hc.win.pipeline.tree.lookupByID("pop_rov_root")
+		if hc.FocusedNode() != uint64(popRovID) {
+			t.Fatalf("F2: expected popA roving-root FocusOnOpen on pop_rov_root(%d), got %d", popRovID, hc.FocusedNode())
+		}
 		hideTrigA.Set(true)
 		showPopA.Set(false)
 		hc.win.enqueueRevealEditableCaret(edID)
 		hc.Settle()
+		trigBID, _ = hc.win.pipeline.tree.lookupByID("trigB")
+		if hc.FocusedNode() != uint64(trigBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("F3: expected hidden trigA triggerRovingGroup restore onto trigB(%d) and offset 0, got focus=%d off=%v", trigBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		hideTrigA.Set(false)
 		popFocusRovingRoot.Set(false)
 		hc.Settle()
 
+		// F4. Positive control: closing popB when returnFocus is ed settles focus onto ed -> reveal scrolls ctrl.Offset().Y > 0!
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		showPopB.Set(true)
+		hc.Settle()
+		showPopB.Set(false)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Settle()
+		if hc.FocusedNode() != uint64(edID) || ctrl.Offset().Y <= 0 {
+			t.Fatalf("F4: RestoreFocus returning to ed(%d) must execute caret reveal: focus=%d off=%v", edID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
+		// Reset scroll to 0 for remaining assertions.
+		hc.SendWheel(corebridge.WheelInput{PositionX: 40, PositionY: 30, DeltaY: -50000})
+		hc.Settle()
+		if ctrl.Offset().Y != 0 {
+			t.Fatalf("reset wheel expected offset 0, got %v", ctrl.Offset().Y)
+		}
+
 		// G. Dual modals M1 -> M2:
-		//    1) Focus ed, open M1 while hiding main_btn -> test unrelated activeModalID clearing lost focus;
-		//    2) Open M2 on top of M1, hide m2_btn1 while focused -> hits collectModalTabStops;
-		//    3) Close M2 + M1 together -> hits collectClosedModalChainRestore & inheritedFallback!
+		//    1) Open M1 -> M2, hide m2_btn1 while focused -> hits collectModalTabStops -> m2_btn2;
+		//    2) Close M2 + M1 together -> hits collectClosedModalChainRestore & inheritedFallback -> main_btn;
+		//    3) Blur inside M1 then close M1 -> stays 0.
 		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
 		hc.Focus(uint64(mainBtnID))
 		hc.Settle()
 		showModal1.Set(true)
 		hc.Settle()
+		m1ID, _ := hc.win.pipeline.tree.lookupByID("m1_btn")
+		if hc.FocusedNode() != uint64(m1ID) {
+			t.Fatalf("G0: expected M1 focus on m1_btn(%d), got %d", m1ID, hc.FocusedNode())
+		}
 		showModal2.Set(true)
 		hc.Settle()
 		m2b1, _ := hc.win.pipeline.tree.lookupByID("m2_btn1")
@@ -1414,24 +1527,33 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.enqueueRevealEditableCaret(edID)
 		hideModal2Btn1.Set(true)
 		hc.Settle()
-		// Close M2 while focus is elsewhere (m2_btn2), then close M1+M2 chain via prevActiveModalID.
+		m2b2, _ := hc.win.pipeline.tree.lookupByID("m2_btn2")
+		if hc.FocusedNode() != uint64(m2b2) || ctrl.Offset().Y != 0 {
+			t.Fatalf("G1: expected modal tab stop recovery onto m2_btn2(%d) and offset 0, got focus=%d off=%v", m2b2, hc.FocusedNode(), ctrl.Offset().Y)
+		}
+		// Close M2 + M1 chain -> restores focus back to main_btn.
 		hc.win.enqueueRevealEditableCaret(edID)
 		showModal2.Set(false)
 		showModal1.Set(false)
 		hc.Settle()
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		if hc.FocusedNode() != uint64(mainBtnID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("G2: expected dual-modal chain restore onto main_btn(%d) and offset 0, got focus=%d off=%v", mainBtnID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 
-		// Unrelated activeModalID when main focused node disappears while modal opens without FocusOnOpen:
-		// Focus mainBtn, open non-FocusOnOpen modal M1? Here M1 has FocusOnOpen=true, so focus mainBtn,
-		// open M1, manually focus mainBtn? Wait: instead hide mainBtn in same frame M1 opens with programmatic focus cleared.
+		// Clear focus to 0 inside M1 then close M1 -> prevActiveModalID restores focus to main_btn, reveal dropped.
 		hideModal2Btn1.Set(false)
 		showModal1.Set(true)
 		hc.Settle()
-		// Clear focus to 0 then close M1 to exercise prevActiveModalID branch with empty prevFocusOverlays.
 		hc.Blur()
 		hc.Settle()
 		hc.win.enqueueRevealEditableCaret(edID)
 		showModal1.Set(false)
 		hc.Settle()
+		mainBtnID, _ = hc.win.pipeline.tree.lookupByID("main_btn")
+		if hc.FocusedNode() != uint64(mainBtnID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("G3: expected prevActiveModalID restore to main_btn(%d) and offset 0 after closing blurred M1, got focus=%d off=%v", mainBtnID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 
 		// H. Cycle-hosted overlays (Pass 2 of emitRemainingPlanOverlays).
 		showCycleOvs.Set(true)
@@ -1458,6 +1580,10 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.enqueueRevealEditableCaret(edID)
 		hideMainFocused.Set(true)
 		hc.Settle()
+		trigBID, _ = hc.win.pipeline.tree.lookupByID("trigB")
+		if hc.FocusedNode() != uint64(trigBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("H: expected focus on roving active trigB(%d) and offset 0, got focus=%d off=%v", trigBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		hideMainFocused.Set(false)
 		showCycleOvs.Set(false)
 		hc.Settle()
@@ -1466,6 +1592,9 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hc.win.enqueueRevealEditableCaret(edID)
 		showEmptyFocusOv.Set(true)
 		hc.Settle()
+		if hc.FocusedNode() != uint64(trigBID) || ctrl.Offset().Y != 0 {
+			t.Fatalf("I: empty FocusOnOpen overlay must leave focus on trigB(%d) and offset 0, got focus=%d off=%v", trigBID, hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		showEmptyFocusOv.Set(false)
 		hc.Settle()
 
@@ -1477,6 +1606,9 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		hideMainFocused.Set(true)
 		showNoFocusModal.Set(true)
 		hc.Settle()
+		if hc.FocusedNode() != 0 || ctrl.Offset().Y != 0 {
+			t.Fatalf("J: unrelated activeModalID with lost focus must clear focus to 0 and offset 0, got focus=%d off=%v", hc.FocusedNode(), ctrl.Offset().Y)
+		}
 		showNoFocusModal.Set(false)
 		hideMainFocused.Set(false)
 		hc.Settle()
@@ -1838,30 +1970,63 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 			}
 
 			// Shift+End / Shift+Home.
+			line1Start := strings.IndexByte(stML.PeekText(), '\n') + 1
+			line1End := line1Start + strings.IndexByte(stML.PeekText()[line1Start:], '\n')
 			stML.SetSelection(CollapsedSelection(25))
 			hcML.Settle()
 			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, goos) {
 				t.Fatalf("%s multi Shift+End must be consumed", goos)
 			}
-			if isMac && stML.PeekSelection().Focus != len(stML.PeekText()) {
-				t.Fatalf("darwin Shift+End must extend to doc end, got %+v", stML.PeekSelection())
+			if isMac {
+				if got := stML.PeekSelection(); got != (TextSelection{Anchor: 25, Focus: len(stML.PeekText())}) {
+					t.Fatalf("darwin Shift+End must extend to doc end, got %+v", got)
+				}
+			} else if got := stML.PeekSelection(); got != (TextSelection{Anchor: 25, Focus: line1End}) {
+				t.Fatalf("%s Shift+End must extend to visual line end %d, got %+v", goos, line1End, got)
 			}
 			if !dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome, Modifiers: ModifierShift}, goos) {
 				t.Fatalf("%s multi Shift+Home must be consumed", goos)
 			}
-			if isMac && stML.PeekSelection().Focus != 0 {
-				t.Fatalf("darwin Shift+Home must extend to doc start, got %+v", stML.PeekSelection())
+			if isMac {
+				if got := stML.PeekSelection(); got != (TextSelection{Anchor: 25, Focus: 0}) {
+					t.Fatalf("darwin Shift+Home must extend to doc start, got %+v", got)
+				}
+			} else if got := stML.PeekSelection(); got != (TextSelection{Anchor: 25, Focus: line1Start}) {
+				t.Fatalf("%s Shift+Home must extend to visual line start %d, got %+v", goos, line1Start, got)
 			}
 
-			// Ctrl+Home/End: false on darwin (even with Text:"x"), doc start/end on non-darwin.
+			// Ctrl+(Shift+)Home/End: false on darwin (even with Text:"x"), doc start/end on non-darwin.
 			txtBefore := stML.PeekText()
+			stML.SetSelection(CollapsedSelection(25))
+			hcML.Settle()
 			gotCtrlEnd := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd, Modifiers: ModifierControl, Text: "x"}, goos)
 			if gotCtrlEnd == isMac || stML.PeekText() != txtBefore {
 				t.Fatalf("%s Ctrl+End got=%v textChanged=%v", goos, gotCtrlEnd, stML.PeekText() != txtBefore)
 			}
+			if !isMac && stML.PeekSelection() != CollapsedSelection(len(txtBefore)) {
+				t.Fatalf("%s Ctrl+End sel=%+v want collapsed doc end %d", goos, stML.PeekSelection(), len(txtBefore))
+			}
 			gotCtrlHome := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome, Modifiers: ModifierControl, Text: "x"}, goos)
 			if gotCtrlHome == isMac || stML.PeekText() != txtBefore {
 				t.Fatalf("%s Ctrl+Home got=%v", goos, gotCtrlHome)
+			}
+			if !isMac && stML.PeekSelection() != CollapsedSelection(0) {
+				t.Fatalf("%s Ctrl+Home sel=%+v want collapsed 0", goos, stML.PeekSelection())
+			}
+			stML.SetSelection(CollapsedSelection(25))
+			gotCtrlShiftEnd := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift}, goos)
+			if gotCtrlShiftEnd == isMac {
+				t.Fatalf("%s Ctrl+Shift+End got=%v", goos, gotCtrlShiftEnd)
+			}
+			if !isMac && stML.PeekSelection() != (TextSelection{Anchor: 25, Focus: len(txtBefore)}) {
+				t.Fatalf("%s Ctrl+Shift+End sel=%+v want {25 %d}", goos, stML.PeekSelection(), len(txtBefore))
+			}
+			gotCtrlShiftHome := dispatchEditableKeyOS(hcML, mlID, KeyEvent{Key: KeyHome, Modifiers: ModifierControl | ModifierShift}, goos)
+			if gotCtrlShiftHome == isMac {
+				t.Fatalf("%s Ctrl+Shift+Home got=%v", goos, gotCtrlShiftHome)
+			}
+			if !isMac && stML.PeekSelection() != (TextSelection{Anchor: 25, Focus: 0}) {
+				t.Fatalf("%s Ctrl+Shift+Home sel=%+v want {25 0}", goos, stML.PeekSelection())
 			}
 
 			// Out-of-table modifiers with non-empty Text:"x" must return false and insert nothing.
@@ -2084,22 +2249,76 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 			t.Fatal("stepping up from trailing virtual line must not cross boundary")
 		}
 
-		// Exact pageLines calculation check on Linux PageDown from line 0.
+		// Exact pageLines calculation check for Linux bare/Shift PageDown and macOS Opt+(Shift+)PageDown,
+		// plus non-darwin soft-wrap visual line End AffinityBefore.
+		visualLineIndex := func(pos int, aff text.Affinity) int {
+			k, li, _ := ec.blocks.LineOf(pos, aff)
+			idx := 0
+			for p := range k {
+				para, _, _ := ec.blocks.Paragraph(p)
+				idx += len(para.Lines)
+			}
+			return idx + li
+		}
 		st.SetSelection(CollapsedSelection(0))
 		hc.Settle()
 		pageH := editablePageHeight(edNode)
 		lineH := ec.blocks.LineHeight() / normalizeScale(ec.resolvedSig.scale)
 		wantLines := min(max(1, int(math.Floor(float64(pageH)/float64(lineH)))), max(1, ec.blocks.LineCount()))
 		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown}, "linux")
-		kAfter, liAfter, _ := ec.blocks.LineOf(st.PeekSelection().Focus, st.affinity)
-		gotLine := 0
-		for p := range kAfter {
-			para, _, _ := ec.blocks.Paragraph(p)
-			gotLine += len(para.Lines)
+		if gotLine := visualLineIndex(st.PeekSelection().Focus, st.affinity); gotLine != wantLines {
+			t.Fatalf("linux PageDown moved %d lines, want %d (pageH=%v lineH=%v)", gotLine, wantLines, pageH, lineH)
 		}
-		gotLine += liAfter
-		if gotLine != wantLines {
-			t.Fatalf("PageDown moved %d lines, want %d (pageH=%v lineH=%v)", gotLine, wantLines, pageH, lineH)
+		// Non-darwin Shift+PageDown preserves anchor and moves focus by exact pageLines.
+		st.SetSelection(CollapsedSelection(2))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierShift}, "linux")
+		if sel := st.PeekSelection(); sel.Anchor != 2 || visualLineIndex(sel.Focus, st.affinity) != wantLines {
+			t.Fatalf("linux Shift+PageDown sel=%+v line=%d, want anchor=2 line=%d", sel, visualLineIndex(sel.Focus, st.affinity), wantLines)
+		}
+		// macOS Opt+PageDown moves collapsed caret by exact pageLines; Opt+Shift+PageDown extends from anchor.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierAlt}, "darwin")
+		if sel := st.PeekSelection(); !sel.Collapsed() || visualLineIndex(sel.Focus, st.affinity) != wantLines {
+			t.Fatalf("darwin Opt+PageDown sel=%+v line=%d, want collapsed line=%d", sel, visualLineIndex(sel.Focus, st.affinity), wantLines)
+		}
+		st.SetSelection(CollapsedSelection(3))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown, Modifiers: ModifierAlt | ModifierShift}, "darwin")
+		if sel := st.PeekSelection(); sel.Anchor != 3 || visualLineIndex(sel.Focus, st.affinity) != wantLines {
+			t.Fatalf("darwin Opt+Shift+PageDown sel=%+v line=%d, want anchor=3 line=%d", sel, visualLineIndex(sel.Focus, st.affinity), wantLines)
+		}
+		// Non-darwin Shift+End on soft-wrapped line stays on visual line 0 and matches editableLineEdge exact focus & affinity.
+		st.SetText("alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma")
+		st.SetSelection(CollapsedSelection(2))
+		hc.Settle()
+		para0, _, _ := ec.blocks.Paragraph(0)
+		if len(para0.Lines) < 2 {
+			t.Fatalf("expected soft-wrapped multi-line paragraph, got %d visual lines", len(para0.Lines))
+		}
+		wantPos, wantAff := editableLineEdge(ec, 2, text.AffinityStrong, true)
+		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
+			t.Fatal("linux Shift+End on soft-wrapped line must be consumed")
+		}
+		if sel := st.PeekSelection(); sel.Anchor != 2 || sel.Focus != wantPos || st.affinity != wantAff || visualLineIndex(sel.Focus, st.affinity) != 0 {
+			t.Fatalf("linux soft-wrap Shift+End: sel=%+v aff=%v line=%d, want {2 %d} aff=%v line=0",
+				sel, st.affinity, visualLineIndex(sel.Focus, st.affinity), wantPos, wantAff)
+		}
+		// BiDi soft-wrap boundary (LTR prefix + RTL run wrapping to line 1): Shift+End lands at Lines[0].End with AffinityBefore.
+		st.SetText("abcde שלום עולם שלום עולם שלום עולם שלום")
+		st.SetSelection(CollapsedSelection(1))
+		hc.Settle()
+		paraBidi, _, _ := ec.blocks.Paragraph(0)
+		if len(paraBidi.Lines) >= 2 {
+			wantBidiPos, wantBidiAff := editableLineEdge(ec, 1, text.AffinityStrong, true)
+			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
+				t.Fatal("linux BiDi soft-wrap Shift+End must be consumed")
+			}
+			if sel := st.PeekSelection(); sel.Anchor != 1 || sel.Focus != wantBidiPos || st.affinity != wantBidiAff || visualLineIndex(sel.Focus, st.affinity) != 0 {
+				t.Fatalf("linux BiDi soft-wrap Shift+End: sel=%+v aff=%v, want {1 %d} aff=%v on line 0",
+					sel, st.affinity, wantBidiPos, wantBidiAff)
+			}
 		}
 
 		// Stale !hasFreshBlocks() PageDown/PageUp & Up/Down nil-safe fallbacks + scrollEditableViewportBy non-scrollable early return + fallback editablePageHeight.

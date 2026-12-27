@@ -755,6 +755,9 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 				if budgets.internal <= 0 {
 					hitMask |= timerLimitInternal
 					w.timers.discardInternalDue(limitNow)
+					if w.input.editable.drag.active {
+						w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
+					}
 					w.reportWindowError(errTimerLimitExceeded)
 					continue
 				}

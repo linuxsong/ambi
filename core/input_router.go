@@ -1401,8 +1401,13 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	r.clearEditableClickRecord()
-	if ev.Button == PointerButtonPrimary && sess.drag.state != dragIdle {
-		r.abortExistingDrag(sess)
+	if ev.Button == PointerButtonPrimary {
+		if sess.drag.state != dragIdle {
+			r.abortExistingDrag(sess)
+		}
+		if r.isEditableDragPointer(ev.PointerID, ev.Type) {
+			r.stopEditableDrag()
+		}
 	}
 	ev.Clicks = r.resolveDownClicks(ev, 0)
 	ev.Buttons = visibleButtons(sess)

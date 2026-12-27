@@ -503,4 +503,71 @@ func TestCheckDXBCSyncRealRepoAssetsIfPresent(t *testing.T) {
 		})
 	}
 	var _ fs.FS = base
+
+	// [P1-3] Tampering HLSL content (and matching manifest SHA) must still fail validateHLSLSM50 in checkDXBCSync.
+	t.Run("hlsl_sm50_check_rejects_disallowed_syntax", func(t *testing.T) {
+		fsys := cloneMapFS(base)
+		var m hlslManifest
+		if err := json.Unmarshal(fsys[hlslManifestRel].Data, &m); err != nil {
+			t.Fatal(err)
+		}
+		var target *hlslModuleSpec
+		for i := range m.Modules {
+			if m.Modules[i].Stage == stageFragment && m.Modules[i].Entry == "fs_image" {
+				target = &m.Modules[i]
+				break
+			}
+		}
+		if target == nil {
+			t.Fatal("missing fragment:fs_image in hlsl_manifest")
+		}
+		hlslPath := hlslOutDirRel + "/" + target.File
+		mut := []byte(strings.Replace(string(fsys[hlslPath].Data), "register(s1)", "register(s1, space1)", 1))
+		fsys[hlslPath].Data = mut
+		target.SHA256 = sha256Hex(mut)
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fsys[hlslManifestRel].Data = raw
+		if err := checkDXBCSync(fsys); err == nil || !strings.Contains(err.Error(), "register space") {
+			t.Fatalf("expected checkDXBCSync register space rejection, got %v", err)
+		}
+	})
+}
+
+func TestValidateHLSLSM50Negatives(t *testing.T) {
+	psContract := expectedModuleContracts["fragment:fs_image"]
+	validPS := `
+Texture2D<float4> _14 : register(t1);
+Texture2D<float4> _16 : register(t0);
+SamplerState _17 : register(s1);
+float4 main() : SV_Target0 { return _16.SampleLevel(_17, float2(0, 0), 0); }
+`
+	if err := validateHLSLSM50(psContract, []byte(validPS)); err != nil {
+		t.Fatalf("valid PS rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"register_space", strings.Replace(validPS, "register(s1)", "register(s1, space1)", 1), "register space"},
+		{"naga_sampler_heap_mixed_case", validPS + "\nSamplerState NagaSamplerHeap : register(s2);\n", "nagaSamplerHeap"},
+		{"sampler_array", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState _17[2] : register(s1);", 1), "SamplerState array"},
+		{"sampler_dynamic_index", strings.Replace(validPS, "_16.SampleLevel(_17,", "_16.SampleLevel(_17[0],", 1), "sampler indexing"},
+		{"extra_register", validPS + "\nSamplerState _extra : register(s2);\n", "register set mismatch"},
+		{"missing_register", strings.Replace(validPS, "SamplerState _17 : register(s1);", "", 1), "register set mismatch"},
+		{"unbound_resource", validPS + "\nTexture2D<float4> unbound;\n", "missing register binding"},
+		{"missing_main", strings.Replace(validPS, "main()", "not_main()", 1), "missing entry point"},
+		{"sv_instanceid", validPS + "\nuint id : SV_InstanceID;\n", "SV_InstanceID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateHLSLSM50(psContract, []byte(tc.src))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.want)
+			}
+		})
+	}
 }

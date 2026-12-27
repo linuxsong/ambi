@@ -85,9 +85,39 @@ func isSoftwareDXGIAdapter(vendorID, deviceID, flags uint32) bool {
 	return flags&dxgiAdapterFlagSoftware != 0 || (vendorID == warpVendorID && deviceID == warpDeviceID)
 }
 
-func classifyD3D11Adapter(vendorID, deviceID, flags uint32, dedicatedVideoBytes uint64) (webgpu.AdapterType, bool) {
+func isVirtualDXGIAdapter(vendorID uint32, name string) bool {
+	switch vendorID {
+	case 0x15AD, // VMware
+		0x80EE, // VirtualBox
+		0x1AF4, // VirtIO / Red Hat
+		0x1234, // QEMU
+		0x1AB8: // Parallels
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, tok := range []string{
+		"vmware",
+		"virtualbox",
+		"virtio",
+		"parallels",
+		"hyper-v",
+		"remote display",
+		"basic display",
+		"basic render",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyD3D11Adapter(vendorID, deviceID, flags uint32, dedicatedVideoBytes uint64, name string) (webgpu.AdapterType, bool) {
 	if isSoftwareDXGIAdapter(vendorID, deviceID, flags) {
 		return webgpu.AdapterTypeSoftware, true
+	}
+	if isVirtualDXGIAdapter(vendorID, name) {
+		return webgpu.AdapterTypeVirtual, false
 	}
 	if dedicatedVideoBytes == 0 {
 		return webgpu.AdapterTypeIntegrated, false

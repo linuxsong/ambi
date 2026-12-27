@@ -309,10 +309,6 @@ func (d *Device) createHardwareBufferLocked(desc webgpu.BufferDescriptor, role b
 		d3dDesc.Usage = d3d11UsageDynamic
 		d3dDesc.CPUAccessFlags = d3d11CPUAccessWrite
 	} else {
-		if desc.Size > math.MaxUint32 {
-			d.recordFault(fmt.Errorf("d3d11native: buffer size %d exceeds uint32", desc.Size))
-			return 0
-		}
 		byteWidth64 = desc.Size
 	}
 	d3dDesc.ByteWidth = uint32(byteWidth64)
@@ -704,6 +700,10 @@ func validatePipelineLayoutMatches(pl *pipelineLayoutRes, expect []bindingExpect
 		if layoutEntryKind(entry) != exp.kind || entry.Buffer != exp.bufferType ||
 			entry.TextureSample != exp.textureSample || entry.Sampler != exp.samplerType {
 			return fmt.Errorf("d3d11native: pipeline layout group %d binding %d mismatch", exp.group, exp.binding)
+		}
+		if entry.Visibility&exp.stages != exp.stages {
+			return fmt.Errorf("d3d11native: pipeline layout group %d binding %d visibility %#x missing required stages %#x",
+				exp.group, exp.binding, entry.Visibility, exp.stages)
 		}
 	}
 	return nil

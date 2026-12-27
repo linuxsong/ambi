@@ -71,10 +71,12 @@ type mappedReadNode struct {
 // branches (D3612) while keeping the nil-pointer production hot path allocation-free.
 type testRuntimeHooks struct {
 	queryFactory6      func(factory uintptr) (uintptr, uint32)
+	queryDevice5       func(dev uintptr, iid *windows.GUID, out *uintptr) uint32
 	checkFormatSupport func(dev uintptr, format uint32, support *uint32) uint32
 	createBlendState   func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
 	createTexture2D    func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
 	mapResource        func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
+	unmapResource      func(ctx, res uintptr, subres uint32)
 	fenceSignal        func(ctx4, fence uintptr, val uint64) uint32
 	fenceSetEvent      func(fence uintptr, val uint64, ev uintptr) uint32
 	fenceCompleted     func(fence uintptr) uint64
@@ -353,7 +355,7 @@ func readDXGIAdapterCandidate(ad uintptr) (d3d11AdapterCandidate, error) {
 		return d3d11AdapterCandidate{}, hrErr("IDXGIAdapter1.GetDesc1", hr)
 	}
 	name := windows.UTF16ToString(desc.Description[:])
-	at, isSW := classifyD3D11Adapter(desc.VendorID, desc.DeviceID, desc.Flags, uint64(desc.DedicatedVideoMemory))
+	at, isSW := classifyD3D11Adapter(desc.VendorID, desc.DeviceID, desc.Flags, uint64(desc.DedicatedVideoMemory), name)
 	return d3d11AdapterCandidate{
 		handle:     ad,
 		driverType: d3dDriverTypeUnknown,
@@ -368,6 +370,7 @@ func readDXGIAdapterCandidate(ad uintptr) (d3d11AdapterCandidate, error) {
 			Backend:               webgpu.BackendD3D11,
 			Type:                  at,
 			Software:              isSW,
+			Virtual:               at == webgpu.AdapterTypeVirtual,
 			VendorID:              desc.VendorID,
 			DeviceID:              desc.DeviceID,
 			MaxTextureDimension2D: d3d11MaxTextureDim2D,
@@ -427,8 +430,14 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device4)", hr)
 	}
 	defer comRelease(dev4)
-	if hr := comQueryInterface(d3dDev, &iidID3D11Device5, &dev5); int32(hr) < 0 || dev5 == 0 {
-		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device5)", hr)
+	var hr5 uint32
+	if hooks != nil && hooks.queryDevice5 != nil {
+		hr5 = hooks.queryDevice5(d3dDev, &iidID3D11Device5, &dev5)
+	} else {
+		hr5 = comQueryInterface(d3dDev, &iidID3D11Device5, &dev5)
+	}
+	if int32(hr5) < 0 || dev5 == 0 {
+		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device5)", hr5)
 	}
 	defer comRelease(dev5)
 	if hr := comQueryInterface(d3dCtx, &iidID3D11DeviceContext4, &ctx4); int32(hr) < 0 || ctx4 == 0 {
@@ -1268,7 +1277,7 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		return
 	}
 	if mapped.PData == 0 {
-		ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+		d.unmapStagingLocked(buf.stagingTex)
 		d.recordFault(errors.New("d3d11native: Map(staging READ) returned NULL pData"))
 		err := d.Fault()
 		d.mu.Unlock()
@@ -1287,7 +1296,7 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		d.mu.Unlock()
 		defer func() {
 			d.mu.Lock()
-			ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+			d.unmapStagingLocked(buf.stagingTex)
 			d.mu.Unlock()
 			finishNode()
 		}()
@@ -1311,7 +1320,7 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 	}
 	unpackStagingToBuffer(dst, unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(meta.height))), mapped.RowPitch, meta, offset)
 	// Unmap immediately before invoking the re-entrant callback.
-	ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+	d.unmapStagingLocked(buf.stagingTex)
 	d.mu.Unlock()
 	defer func() {
 		if usingScratch {
@@ -1322,6 +1331,14 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		finishNode()
 	}()
 	done(dst, nil)
+}
+
+func (d *Device) unmapStagingLocked(tex uintptr) {
+	if d.hooks != nil && d.hooks.unmapResource != nil {
+		d.hooks.unmapResource(d.d3dCtx, tex, 0)
+		return
+	}
+	ctxUnmap(d.d3dCtx, tex, 0)
 }
 
 func unpackStagingToBuffer(dst, src []byte, stagingRowPitch uint32, meta stagingMeta, offset uint64) {

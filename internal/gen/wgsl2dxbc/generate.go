@@ -65,6 +65,9 @@ func generateHLSLAssets(ctx context.Context, rootDir string) error {
 		if len(hlslRaw) == 0 {
 			return fmt.Errorf("%s: spirv-cross produced empty HLSL", m.canonicalKey())
 		}
+		if err := validateHLSLSM50(contract, hlslRaw); err != nil {
+			return err
+		}
 		fileName := contract.hlslFileName()
 		if err := os.WriteFile(filepath.Join(outDir, fileName), hlslRaw, 0o644); err != nil {
 			return err
@@ -379,7 +382,10 @@ func checkHLSLModuleSpec(fsys fs.FS, mod *hlslModuleSpec, seen map[string]bool) 
 		return fmt.Errorf("read HLSL %s: %w", mod.File, err)
 	}
 	if got := sha256Hex(data); got != mod.SHA256 {
-		return fmt.Errorf("HLSL %s SHA-256 mismatch: got %s, manifest %s", mod.File, got, mod.SHA256)
+		return fmt.Errorf("HLSL %s SHA-256 mismatch: got %s, manifest %s", key, got, mod.SHA256)
+	}
+	if err := validateHLSLSM50(contract, data); err != nil {
+		return err
 	}
 	return validateManifestBindings(key, contract, mod.Bindings)
 }

@@ -544,6 +544,9 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 			}
 		}
 	}
+	if len(cb.cmds) > 0 {
+		d.immediatePending = true
+	}
 	_ = d.signalAndWaitFenceLocked()
 }
 

@@ -51,9 +51,12 @@ func TestStageErrorWrapAndExtract(t *testing.T) {
 			t.Fatalf("empty string for adapter type %d", at)
 		}
 	}
-	for _, b := range []Backend{BackendD3D12, BackendMetal, BackendVulkan, BackendUndefined} {
+	for _, b := range []Backend{BackendD3D11, BackendD3D12, BackendMetal, BackendVulkan, BackendUndefined} {
 		if b.String() == "" {
 			t.Fatalf("empty string for backend %d", b)
 		}
+	}
+	if got := BackendD3D11.String(); got != "D3D11" {
+		t.Fatalf("BackendD3D11.String() = %q, want D3D11", got)
 	}
 }

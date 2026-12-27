@@ -1101,6 +1101,104 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantFail: true,
 			wantSub:  "js core has no desktop backend or purego binding",
 		},
+		// ADR-133 Stage 1A: gpu/d3d11native isolation rules.
+		{
+			name: "d3d11native_windows_amd64_allows_stdlib_webgpu_platform_xsys",
+			spec: loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{"unsafe", "syscall", gpuPkg + "/webgpu", modPrefix + "/internal/platform", "golang.org/x/sys/windows"}},
+		},
+		{
+			name: "d3d11native_windows_arm64_allows_stdlib_webgpu_platform_xsys",
+			spec: loadSpec{target: target{goos: "windows", goarch: "arm64"}, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{"unsafe", "syscall", gpuPkg + "/webgpu", modPrefix + "/internal/platform", "golang.org/x/sys/windows"}},
+		},
+		{
+			name:     "d3d11native_windows_rejects_win32",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{modPrefix + "/internal/platform/win32"}},
+			wantFail: true,
+			wantSub:  "native D3D11 backend depends on stdlib, webgpu, platform and x/sys/windows only",
+		},
+		{
+			name:     "d3d11native_windows_rejects_gpu_root",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{gpuPkg}},
+			wantFail: true,
+			wantSub:  "native D3D11 backend depends on stdlib, webgpu, platform and x/sys/windows only",
+		},
+		{
+			name:     "d3d11native_windows_rejects_purego",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{puregoPkg}},
+			wantFail: true,
+			wantSub:  "native D3D11 backend depends on stdlib, webgpu, platform and x/sys/windows only",
+		},
+		{
+			name:     "d3d11native_darwin_rejects_xsys_windows",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{"golang.org/x/sys/windows"}},
+			wantFail: true,
+			wantSub:  "non-windows D3D11 stub depends on webgpu only",
+		},
+		{
+			name:     "d3d11native_linux_rejects_platform",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/d3d11native", Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "non-windows D3D11 stub depends on webgpu only",
+		},
+		{
+			name:     "d3d11native_default_build_disallows_dep",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{gpuPkg + "/d3d11native"}},
+			wantFail: true,
+			wantSub:  "default build must not depend on d3d11native",
+		},
+		{
+			name: "d3d11_tag_core_allows_d3d11native",
+			spec: loadSpec{target: windows, tags: "ambi_d3d11_native", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{gpuPkg + "/d3d11native"}},
+		},
+		{
+			name:     "d3d11_tag_non_core_rejects_d3d11native",
+			spec:     loadSpec{target: windows, tags: "ambi_d3d11_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/desktop", Imports: []string{gpuPkg + "/d3d11native"}},
+			wantFail: true,
+			wantSub:  "only core assembles d3d11native under ambi_d3d11_native",
+		},
+		{
+			name:     "d3d11_tag_core_rejects_wgpunative_dep",
+			spec:     loadSpec{target: windows, tags: "ambi_d3d11_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{gpuPkg + "/wgpunative"}},
+			wantFail: true,
+			wantSub:  "ambi_d3d11_native packages outside gpu-device-cost must not depend on wgpunative",
+		},
+		{
+			name:     "d3d11_metrics_tag_core_tests_reject_wgpunative",
+			spec:     loadSpec{target: target{goos: "windows", goarch: "arm64"}, tags: "ambi_metrics,ambi_d3d11_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestImports: []string{gpuPkg + "/wgpunative"}},
+			wantFail: true,
+			wantSub:  "ambi_metrics,ambi_d3d11_native core tests must not import wgpunative",
+		},
+		{
+			name: "d3d11_tag_gpu_device_cost_exempt_from_wgpunative_ban",
+			spec: loadSpec{target: windows, tags: "ambi_d3d11_native", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/cmd/gpu-device-cost", Imports: []string{gpuPkg + "/wgpunative"}, Deps: []string{gpuPkg + "/wgpunative"}},
+		},
+		{
+			name:     "gpu_rejects_d3d11native",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg, Imports: []string{gpuPkg + "/d3d11native"}},
+			wantFail: true,
+			wantSub:  "renderer and interface are backend-independent",
+		},
+		{
+			name:     "js_core_transitive_d3d11native_rejected",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{gpuPkg + "/d3d11native"}},
+			wantFail: true,
+			wantSub:  "js core has no desktop backend or purego binding",
+		},
 		{
 			name:     "inputinject_caller_rejected",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
@@ -1381,5 +1479,31 @@ func TestRulesMatrixTable(t *testing.T) {
 				t.Fatalf("expected no violations, got %+v", got)
 			}
 		})
+	}
+}
+
+func TestBuildLoadSpecsIncludesWindowsArm64AndD3D11Tags(t *testing.T) {
+	specs := buildLoadSpecs()
+	want := map[string]bool{
+		"windows/amd64|":                               false,
+		"windows/amd64|ambi_d3d11_native":              false,
+		"windows/amd64|ambi_metrics,ambi_d3d11_native": false,
+		"windows/arm64|":                               false,
+		"windows/arm64|ambi_d3d11_native":              false,
+		"windows/arm64|ambi_metrics,ambi_d3d11_native": false,
+	}
+	for _, s := range specs {
+		if s.cgoEnabled != "0" {
+			continue
+		}
+		key := s.target.String() + "|" + s.tags
+		if _, ok := want[key]; ok {
+			want[key] = true
+		}
+	}
+	for key, found := range want {
+		if !found {
+			t.Fatalf("buildLoadSpecs missing required target/tag entry %q", key)
+		}
 	}
 }

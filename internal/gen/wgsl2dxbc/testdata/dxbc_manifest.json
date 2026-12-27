@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "expected_wgsl_sha256": "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea",
+  "expected_spirv_sha256": "4ebf0f1a1df8f6fa118f2dc7864eceb05922462e1f923f369af7de3525a31216",
+  "expected_dxbc_sha256": "ff383ca0c3b193ed01ec65ee161525986b0144cb700bd773525e5cfb4e76e2b4",
+  "compiler_dll_path": "C:\\WINDOWS\\SYSTEM32\\d3dcompiler_47.dll",
+  "compiler_dll_version": "10.0.26100.9457",
+  "compiler_dll_sha256": "f3448e24e83671da4db96f98356928a0a54b0294470308fdc8a8919cb8108a7a",
+  "compile_opt_flags": 32768,
+  "strip_flags": 15,
+  "modules": [
+    {
+      "stage": "fragment",
+      "entry": "fs_atlas",
+      "file": "fragment_fs_atlas.dxbc",
+      "bytes": 716,
+      "sha256": "15e485133e306f59ca30a28e12f4deb568c1d17367cbbc3f4443a24fec50641e",
+      "registers": [
+        "t0"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_glyph",
+      "file": "fragment_fs_glyph.dxbc",
+      "bytes": 19532,
+      "sha256": "4d4ae7d2328c57c142997937440617ab88c80d5a83b14a1fa30d3b61bc552da7",
+      "registers": [
+        "t0",
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_grad_mask",
+      "file": "fragment_fs_grad_mask.dxbc",
+      "bytes": 19788,
+      "sha256": "466048dc00273596d18dc0e479a9bda414a338543bdcee7021bdbf5bdcaf67b3",
+      "registers": [
+        "t0",
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_image",
+      "file": "fragment_fs_image.dxbc",
+      "bytes": 21536,
+      "sha256": "a0476d64f8a9ffd2d7a4695a17c7a9077ee9b738885b70a492dcf9d0545c3911",
+      "registers": [
+        "s1",
+        "t0",
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_layer",
+      "file": "fragment_fs_layer.dxbc",
+      "bytes": 20980,
+      "sha256": "d84974e2956b837a177cafc6bd80e958ad52c74964a9a9aadc9ba26994e1f5e1",
+      "registers": [
+        "s1",
+        "t0",
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_quad",
+      "file": "fragment_fs_quad.dxbc",
+      "bytes": 24224,
+      "sha256": "0e6a1ac275fe1e701ed83f4a1ad55b02d8b0c2e85c813f4b7c1df67e77a81bdf",
+      "registers": [
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_shadow",
+      "file": "fragment_fs_shadow.dxbc",
+      "bytes": 21548,
+      "sha256": "693d6d7c507bada8e3072d69e09228082a9303ae3fb6247c91ac73075874c638",
+      "registers": [
+        "t1"
+      ],
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_glyph",
+      "file": "vertex_vs_glyph.dxbc",
+      "bytes": 860,
+      "sha256": "eecd9b31dc4e2852fecb6a37159c78bdef88f21789e655510e7d7885a29be22d",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 3,
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_grad_mask",
+      "file": "vertex_vs_grad_mask.dxbc",
+      "bytes": 1132,
+      "sha256": "30948f8f40ab534883f65c46da045dbd2816d538bb513b68dc4b045fc99aa54d",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 5,
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_image",
+      "file": "vertex_vs_image.dxbc",
+      "bytes": 2076,
+      "sha256": "83dc23152c037df5a6b1ef68a6bb70688d90c0239a6a7be6dae130cb833497da",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 6,
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_layer",
+      "file": "vertex_vs_layer.dxbc",
+      "bytes": 3204,
+      "sha256": "e07bf34d92e2b039125b6171e45733bef2d521b7e7602546433ef1e5578fec28",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 5,
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_quad",
+      "file": "vertex_vs_quad.dxbc",
+      "bytes": 2120,
+      "sha256": "e55283c7f475f7d38447071c425161b54611919588bed71c18f1ffeed2602523",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 6,
+      "deterministic": true,
+      "disasm_checked": true
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_shadow",
+      "file": "vertex_vs_shadow.dxbc",
+      "bytes": 1048,
+      "sha256": "9d1296a36ded3d791328db3a62de0344ae4918e17f1944815a36e20b2a4f818e",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 4,
+      "deterministic": true,
+      "disasm_checked": true
+    }
+  ]
+}

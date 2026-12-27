@@ -69,6 +69,8 @@ func TestCheckNoGPUSkip(t *testing.T) {
 		"no Metal GPU device available",
 		"failed to create Metal command queue",
 		"no Vulkan adapter for the X11 surface",
+		"D3D11 unavailable: no adapter",
+		"no D3D11 adapter",
 	}
 	for i, phrase := range badPhrases {
 		logPath := filepath.Join(dir, fmt.Sprintf("bad-%d.log", i))

@@ -18,7 +18,7 @@ if [[ ! -f $log || ! -r $log ]]; then
   exit 2
 fi
 
-pattern='^[[:space:]]+[^[:space:]]+_test\.go:[0-9]+:.*(gpu unavailable:|no usable GPU adapter|library not found|no GPU renderer|real wgpu-native renderer unavailable|GPU backend unavailable|wgpu-native unavailable|wgpu-native not installed|no GPU adapter|CAMetalLayer unavailable|QuartzCore:|no surface texture acquired|Metal framework unavailable|no Metal GPU device available|failed to create Metal command queue|no Vulkan adapter)'
+pattern='^[[:space:]]+[^[:space:]]+_test\.go:[0-9]+:.*(gpu unavailable:|no usable GPU adapter|library not found|no GPU renderer|real wgpu-native renderer unavailable|GPU backend unavailable|wgpu-native unavailable|wgpu-native not installed|no GPU adapter|CAMetalLayer unavailable|QuartzCore:|no surface texture acquired|Metal framework unavailable|no Metal GPU device available|failed to create Metal command queue|no Vulkan adapter|D3D11 unavailable:|no D3D11 adapter)'
 rc=0
 grep -E -- "$pattern" "$log" || rc=$?
 if (( rc == 0 )); then

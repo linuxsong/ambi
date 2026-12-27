@@ -149,7 +149,7 @@ SOFTWARE.
 The language direction tables in `internal/text/locale_direction_gen.go`
 are derived from CLDR 49 `likelySubtags.xml`, `scriptMetadata.txt`, and
 `supplementalMetadata.xml`. The date controls' regional tables in
-`internal/cldr` are derived from CLDR 49 date and supplemental data, using
+`internal/cldr` and `internal/localedata` are derived from CLDR 49 date and supplemental data, using
 CLDR coverage levels to select the locales.
 
 ```

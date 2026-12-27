@@ -5,9 +5,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/localedata"
 )
 
-//go:generate python3 ../gen/date_locale.py
+//go:generate python3 -B ../gen/date_locale.py
 
 // NameWidth selects one of the CLDR widths for a calendar name.
 type NameWidth uint8
@@ -70,22 +72,10 @@ type localeProfile struct {
 // DateData is the Gregorian date resource set selected for a locale.
 type DateData uint16
 
-// normalizeTag canonicalizes a locale identifier for table lookups: it trims
-// surrounding whitespace, strips optional "@..." keywords and ".charset"
-// suffixes, replaces underscores with hyphens, and lowercases ASCII letters.
-func normalizeTag(regionalFormat string) string {
-	tag := strings.TrimSpace(regionalFormat)
-	if i := strings.IndexAny(tag, "@."); i >= 0 {
-		tag = tag[:i]
-	}
-	tag = strings.ReplaceAll(tag, "_", "-")
-	return strings.ToLower(tag)
-}
-
 // DateLocale finds a locale's resolved Gregorian data. Missing tags fall
 // back through parent tags, then to English.
 func DateLocale(regionalFormat string) DateData {
-	tag := normalizeTag(regionalFormat)
+	tag := localedata.NormalizeTag(regionalFormat)
 	for tag != "" {
 		index, ok := slices.BinarySearchFunc(dateLocales[:], tag, func(entry localeProfile, key string) int {
 			return strings.Compare(entry.tag, key)

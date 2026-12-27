@@ -48,6 +48,9 @@ const (
 	semSetOnDecrement
 	semSetOnSetValue
 	semSetOnExpand
+	semSetEditable
+	semSetHighlightableSuggestion
+	semSetGridView
 )
 
 // invalidMask bits record rejected caller inputs on a SemanticsBuilder so
@@ -96,9 +99,12 @@ type semanticsSpec struct {
 	secure             bool
 	busy               bool
 	modal              bool
-	multiselectable    bool
-	hidden             bool
-	excludeDescendants bool
+	multiselectable         bool
+	hidden                  bool
+	excludeDescendants      bool
+	editable                bool
+	highlightableSuggestion bool
+	gridView                bool
 
 	headingLevel uint8
 	level        int
@@ -508,6 +514,39 @@ func (b *SemanticsBuilder) Multiselectable(multi bool) *SemanticsBuilder {
 	return b
 }
 
+// Editable marks a control (such as an editable combobox) as directly text-editable.
+func (b *SemanticsBuilder) Editable(editable bool) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetEditable
+	s.editable = editable
+	return b
+}
+
+// HighlightableSuggestion marks an option as a highlightable autocomplete/completion suggestion.
+func (b *SemanticsBuilder) HighlightableSuggestion(highlightable bool) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetHighlightableSuggestion
+	s.highlightableSuggestion = highlightable
+	return b
+}
+
+// GridView marks a collection or cell as using grid-view layout semantics.
+func (b *SemanticsBuilder) GridView(gridView bool) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetGridView
+	s.gridView = gridView
+	return b
+}
+
 // Hidden excludes the node and its same-layer descendants from the semantic
 // and accessibility trees without affecting visual layout or hit testing.
 func (b *SemanticsBuilder) Hidden(hidden bool) *SemanticsBuilder {
@@ -894,6 +933,15 @@ func mergeSemanticsBoolFlags(out, outer *semanticsSpec, m uint64) {
 	if m&semSetExcludeDescendants != 0 {
 		out.excludeDescendants = outer.excludeDescendants
 	}
+	if m&semSetEditable != 0 {
+		out.editable = outer.editable
+	}
+	if m&semSetHighlightableSuggestion != 0 {
+		out.highlightableSuggestion = outer.highlightableSuggestion
+	}
+	if m&semSetGridView != 0 {
+		out.gridView = outer.gridView
+	}
 }
 
 func mergeSemanticsCoordsAndHandlers(out, outer *semanticsSpec, m uint64) {
@@ -1043,7 +1091,10 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		a.modal == b.modal &&
 		a.multiselectable == b.multiselectable &&
 		a.hidden == b.hidden &&
-		a.excludeDescendants == b.excludeDescendants
+		a.excludeDescendants == b.excludeDescendants &&
+		a.editable == b.editable &&
+		a.highlightableSuggestion == b.highlightableSuggestion &&
+		a.gridView == b.gridView
 }
 
 func semanticsCoordsEqual(a, b *semanticsSpec) bool {
@@ -1086,6 +1137,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 		}
 		visChanged := oldCold.spec.hidden || oldCold.spec.excludeDescendants
 		c.semantics = nil
+		t.setActiveDescHost(n.id, false)
 		t.markDirty(n, dirtySemantics)
 		if visChanged {
 			t.ids.dirty = true
@@ -1099,6 +1151,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 			spec:    norm,
 			diagSig: diagMask,
 		}
+		t.setActiveDescHost(n.id, norm.activeDescendant != nil)
 		reportSemanticsInvalidDiag(t, diagMask)
 		t.markDirty(n, dirtySemantics)
 		if norm.hidden || norm.excludeDescendants {
@@ -1118,6 +1171,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 	changed := !semanticsSpecEquivalent(&oldSpec, &norm, oldTarget, nextTarget) || oldSpec.activeDescendant != norm.activeDescendant
 	// Always store the latest spec so closure pointers and activeDescendant stay fresh.
 	oldCold.spec = norm
+	t.setActiveDescHost(n.id, norm.activeDescendant != nil)
 	if changed {
 		t.markDirty(n, dirtySemantics)
 	}

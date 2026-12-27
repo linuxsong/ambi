@@ -84,6 +84,19 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 	}
 }
 
+func TestSemNodeSizeAndPtrData(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(semNode{}); got != 200 {
+		t.Fatalf("sizeof(semNode) = %d, want 200", got)
+	}
+	if got := typePtrData(reflect.TypeFor[semNode]()); got != 184 {
+		t.Fatalf("ptrdata(semNode) = %d, want 184", got)
+	}
+}
+
 func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {
 	t.Parallel()
 	semanticStyle := NewStyle().Background(ColorSurface).TextColor(ColorTextMuted).BorderColor(ColorBorder).Build()

@@ -246,6 +246,7 @@ type idIndex struct {
 	semNodeByID      map[string]NodeID
 	prevSemIDByNode  map[NodeID]string
 	duplicateErrors  []error
+	rev              uint64
 	dirty            bool
 }
 
@@ -330,6 +331,7 @@ func (idx *idIndex) reset() {
 	clear(idx.semIDByNode)
 	clear(idx.semNodeByID)
 	clear(idx.prevSemIDByNode)
+	idx.rev = 0
 	idx.dirty = false
 }
 
@@ -345,6 +347,7 @@ func (t *treeStore) rebuildIDIndex() {
 	idx.resetMaps()
 	clear(idx.duplicateErrors)
 	idx.duplicateErrors = idx.duplicateErrors[:0]
+	idx.rev++
 	idx.dirty = false
 
 	root := t.rootNode()
@@ -1542,6 +1545,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			t.win.async.cancelByOwner(n.id)
 		}
 	}
+	delete(t.sem.activeDescHosts, n.id)
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {
 			t.layout.Remove(n.layoutID)

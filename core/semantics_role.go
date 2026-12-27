@@ -62,6 +62,7 @@ const (
 	RoleAlertDialog      SemanticRole = "alertdialog"
 	RoleAlert            SemanticRole = "alert"
 	RoleStatus           SemanticRole = "status"
+	RoleTooltip          SemanticRole = "tooltip"
 	RoleImage            SemanticRole = "image"
 	RoleWebView          SemanticRole = "webview"
 

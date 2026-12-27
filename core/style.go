@@ -207,7 +207,7 @@ const (
 )
 
 const (
-	sControlSize uint64 = 1 << (16 + iota)
+	_ uint64 = 1 << (16 + iota) // reserved former sControlSize bit
 	sGridColumns
 	sGridRows
 	sGridColumn
@@ -226,7 +226,7 @@ const (
 	sBorderSides  = sBorderTop | sBorderRight | sBorderBottom | sBorderLeft
 	sGridBits     = sGridColumns | sGridRows | sGridColumn | sGridRow | sGridColumnSpan | sGridRowSpan |
 		sJustifyItems | sJustifySelf | sGridAutoRows | sGridAutoFlow | sGridAutoColumns
-	layoutRareBits = sLogicalEdges | sControlSize | sGridBits
+	layoutRareBits = sLogicalEdges | sGridBits
 )
 
 const (
@@ -357,7 +357,6 @@ type layoutRareStyle struct {
 	gridAutoFlow    GridAutoFlow
 	justifyItems    Align
 	justifySelf     Align
-	controlSize     ControlSize
 }
 
 // paintRareStyle holds sparsely set paint declarations (56 B on 64-bit, within the 64 B span).
@@ -578,9 +577,6 @@ func (s *resolvedStyle) applyLayoutRare(r *resolvedStyle, m1 uint64) {
 	}
 	if m1&sGridBits != 0 {
 		applyGridFields(&v, &rv, m1)
-	}
-	if m1&sControlSize != 0 {
-		v.controlSize = rv.controlSize
 	}
 	s.setLayoutRare(v)
 }

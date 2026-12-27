@@ -1198,7 +1198,7 @@ func (t *treeStore) markDepSubscribersInSubtree(ancestor *RenderNode, dep *sourc
 func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub subscriber) {
 	switch s := sub.(type) {
 	case *nodeSubscriber:
-		if s == nil {
+		if s == nil || s.tree != t {
 			return
 		}
 		if s.isRoot {
@@ -1237,7 +1237,14 @@ func (t *treeStore) findEnvDep(parent *envScope, keyID uint32) *sourceCore {
 			return s.dep
 		}
 	}
-	return t.defaultEnvDeps[keyID]
+	switch keyID {
+	case controlSizeEnvKey.id:
+		return t.app.ensureControlSizeDep()
+	case componentStylesEnvKey.id:
+		return t.app.ensureComponentStylesDep()
+	default:
+		return t.defaultEnvDeps[keyID]
+	}
 }
 
 func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {

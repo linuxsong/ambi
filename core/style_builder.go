@@ -579,19 +579,6 @@ func (b *StyleBuilder) LayoutDirection(d LayoutDirection) *StyleBuilder {
 	return b
 }
 
-// ControlSize sets the local control density for this element and its subtree.
-func (b *StyleBuilder) ControlSize(size ControlSize) *StyleBuilder {
-	if size > ControlSizeLarge {
-		size = ControlSizeInherit
-	}
-	s := b.ensureWritable()
-	l := s.layoutRareValues()
-	l.controlSize = size
-	s.setLayoutRare(l)
-	s.set[1] |= sControlSize
-	return b
-}
-
 // FlexWrap lets children wrap onto multiple lines.
 func (b *StyleBuilder) FlexWrap() *StyleBuilder {
 	s := b.ensureWritable()

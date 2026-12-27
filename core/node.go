@@ -37,12 +37,12 @@ const (
 	inhDisabled
 	inhHidden
 	inhPrivate
-	inhControlSize
+	_ // tombstone: retired inhControlSize bit (preserves inhLayoutDir/inhFallback bit positions)
 	inhLayoutDir
 	inhFallback
 )
 
-const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhControlSize | inhLayoutDir | inhFallback
+const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhLayoutDir | inhFallback
 
 const (
 	arenaFlagDirShift = 0

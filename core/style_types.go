@@ -87,11 +87,12 @@ const (
 	ElevationModal
 )
 
-// ControlSize selects the local density tier for controls within a subtree.
+// ControlSize selects the density tier for controls via App.SetControlSize,
+// WithControlSize, and (*Cx).ControlSize.
 type ControlSize uint8
 
 const (
-	// ControlSizeInherit inherits the enclosing ancestor's density (default).
+	// ControlSizeInherit inherits the enclosing scope's density (App default resolves to ControlSizeRegular).
 	ControlSizeInherit ControlSize = iota
 	// ControlSizeCompact uses denser dimensions for toolbars and inspectors.
 	ControlSizeCompact

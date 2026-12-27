@@ -19,7 +19,6 @@ type inheritedStyleCtx struct {
 	disabled            bool
 	private             bool
 	inErrorFallback     bool
-	controlSize         ControlSize
 }
 
 func baseInheritedStyleCtx(th *Theme, dir LayoutDirection) inheritedStyleCtx {
@@ -774,19 +773,7 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 		ctx.family = rs.fontFamily
 		ctx.hasExplicitFamily = rs.fontFamily != 0
 	}
-	if rs.set[1]&sControlSize != 0 {
-		if cs := rs.layoutRareValues().controlSize; cs != ControlSizeInherit {
-			ctx.controlSize = cs
-		}
-	}
 	return ctx
-}
-
-func (s *resolvedStyle) controlSizeValue() ControlSize {
-	if s == nil || s.set[1]&sControlSize == 0 {
-		return ControlSizeInherit
-	}
-	return s.layoutRareValues().controlSize
 }
 
 func diffInheritedMask(old *resolvedStyle, oldHasRaw bool, oldRaw Color, next *resolvedStyle, nextHasRaw bool, nextRaw Color) inheritedDirtyMask {
@@ -811,9 +798,6 @@ func diffInheritedMask(old *resolvedStyle, oldHasRaw bool, oldRaw Color, next *r
 	nextHidden := next.set[0]&sDisplay != 0 && next.hidden
 	if oldHidden != nextHidden {
 		mask |= inhHidden
-	}
-	if old.set[1]&sControlSize != next.set[1]&sControlSize || old.controlSizeValue() != next.controlSizeValue() {
-		mask |= inhControlSize
 	}
 	if old.set[0]&sLayoutDirection != next.set[0]&sLayoutDirection || old.layoutDirection != next.layoutDirection {
 		mask |= inhLayoutDir

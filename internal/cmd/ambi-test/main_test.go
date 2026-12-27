@@ -782,6 +782,7 @@ func initTestGitRepoWithMetrics(t *testing.T) string {
 		"ui/metrics_sample_test.go":                         "//go:build ambi_metrics\n\npackage ui\n\nimport \"testing\"\n\nfunc TestUIMetricsSample(t *testing.T) {}\n",
 		"internal/gpu/timing_sample_test.go":                "//go:build ambi_metrics\n\npackage gpu\n\nimport \"testing\"\n\nfunc TestGPUMetricsSample(t *testing.T) {}\n",
 		"internal/cmd/profile-summary/main.go":              "package main\nfunc main() {}\n",
+		"internal/layout/tree.go":                           "package layout\n",
 		"internal/platform/darwin/feedback_sample_test.go":  "//go:build darwin && ambi_metrics\n\npackage darwin\n\nimport \"testing\"\n\nfunc TestDarwinFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/wayland/feedback_sample_test.go": "//go:build linux && ambi_metrics\n\npackage wayland\n\nimport \"testing\"\n\nfunc TestWaylandFeedbackSample(t *testing.T) {}\n",
 		"internal/platform/x11/input_time_sample_test.go":   "//go:build linux && ambi_metrics\n\npackage x11\n\nimport \"testing\"\n\nfunc TestX11InputTimeSample(t *testing.T) {}\n",

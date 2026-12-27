@@ -428,68 +428,77 @@ func uiaPositiveInt(p *int) int {
 	return *p
 }
 
-func uiaNextCollectionContext(src *platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext) uiaCollectionContext {
+func uiaAdvanceCollection(src *platform.AXNode, parentCtx uiaCollectionContext) (next uiaCollectionContext, isNewContainer bool) {
 	if parentCtx.kind.isTableLike() {
 		switch src.Role {
 		case "list", "group", "scrollarea":
-			next := parentCtx
+			next = parentCtx
 			next.multiselectable = next.multiselectable || src.Multiselectable
 			if n := uiaPositiveInt(src.Count); n > 0 {
 				next.setSize = n
 			}
-			return next
+			return next, false
 		case "row":
 			return uiaCollectionContext{
 				kind:            uiaCollTableRow,
 				container:       parentCtx.container,
 				multiselectable: parentCtx.multiselectable,
-			}
+			}, false
 		}
 	}
 	if parentCtx.kind.isNonTableSelectContainer() && (src.Role == "group" || src.Role == "scrollarea") {
-		next := parentCtx
+		next = parentCtx
 		next.multiselectable = next.multiselectable || src.Multiselectable
 		if n := uiaPositiveInt(src.Count); n > 0 {
 			next.setSize = n
 		}
-		return next
+		return next, false
 	}
 	if parentCtx.kind == uiaCollTree && src.Role == "treeitem" {
 		return uiaCollectionContext{
 			kind:            uiaCollTree,
 			container:       parentCtx.container,
 			multiselectable: parentCtx.multiselectable,
-		}
+		}, false
 	}
 	if uiaIsCollectionMemberRole(src.Role) || src.Role == "cell" || src.Role == "gridcell" || src.Role == "columnheader" {
-		return uiaCollectionContext{}
+		return uiaCollectionContext{}, false
 	}
+	var kind uiaCollectionKind
 	switch src.Role {
 	case "table":
-		return uiaCollectionContext{kind: uiaCollTable, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollTable
 	case "treegrid":
-		return uiaCollectionContext{kind: uiaCollTreeGrid, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollTreeGrid
 	case "grid":
-		return uiaCollectionContext{kind: uiaCollGrid, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollGrid
 	case "listbox":
-		return uiaCollectionContext{kind: uiaCollListBox, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollListBox
 	case "list":
-		kind := uiaCollList
+		kind = uiaCollList
 		if axplan.IsInteractiveList(src) {
 			kind = uiaCollListBox
 		}
-		return uiaCollectionContext{kind: kind, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
 	case "tree":
-		return uiaCollectionContext{kind: uiaCollTree, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollTree
 	case "tablist":
-		return uiaCollectionContext{kind: uiaCollTabList, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollTabList
 	case "radiogroup":
-		return uiaCollectionContext{kind: uiaCollRadioGroup, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollRadioGroup
 	case "menu", "menubar":
-		return uiaCollectionContext{kind: uiaCollMenu, container: parent, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}
+		kind = uiaCollMenu
 	default:
-		return uiaCollectionContext{}
+		return uiaCollectionContext{}, false
 	}
+	return uiaCollectionContext{kind: kind, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}, true
+}
+
+func uiaNextCollectionContext(src *platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext) uiaCollectionContext {
+	next, isNew := uiaAdvanceCollection(src, parentCtx)
+	if isNew {
+		next.container = parent
+	}
+	return next
 }
 
 func escapeUIAAriaValue(s string) string {
@@ -899,12 +908,13 @@ type uiaBuildState struct {
 	seenBuild  map[*platform.AXNode]bool
 	clientRect uiaRectF
 
-	prevChildren  map[*uiaNodeRecord][]*uiaNodeRecord
-	prevParents   map[*uiaNodeRecord]*uiaNodeRecord
-	prevIsControl map[*uiaNodeRecord]bool
-	prevProps     map[*uiaNodeRecord]uiaNodeProps
-	prevPat       map[*uiaNodeRecord]uiaPatternState
-	prevAnon      map[*uiaNodeRecord][]uiaAnonEntry
+	prevChildren      map[*uiaNodeRecord][]*uiaNodeRecord
+	prevParents       map[*uiaNodeRecord]*uiaNodeRecord
+	prevIsControl     map[*uiaNodeRecord]bool
+	prevProps         map[*uiaNodeRecord]uiaNodeProps
+	prevPat           map[*uiaNodeRecord]uiaPatternState
+	prevSelectedCount map[*uiaNodeRecord]int
+	prevAnon          map[*uiaNodeRecord][]uiaAnonEntry
 
 	replaced      []*uiaNodeRecord
 	replacedSet   map[*uiaNodeRecord]bool
@@ -973,6 +983,7 @@ func (s *uiaBuildState) capturePrevious() {
 		s.prevIsControl[rec] = rec.props.isControl
 		s.prevProps[rec] = rec.props
 		s.prevPat[rec] = rec.pat
+		s.prevSelectedCount[rec] = rec.selectedCount
 		if len(rec.anonSig) > 0 {
 			s.prevAnon[rec] = slices.Clone(rec.anonSig)
 		}
@@ -1264,7 +1275,11 @@ func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) [
 		return int(a.runtimeID - b.runtimeID)
 	})
 	for _, rec := range live {
-		events = appendNodePropAndSelectionEvents(events, rec, s.prevProps[rec], s.prevPat[rec])
+		prevContainerCount := 0
+		if rec.selContainer != nil {
+			prevContainerCount = s.prevSelectedCount[rec.selContainer]
+		}
+		events = appendNodePropAndSelectionEvents(events, rec, s.prevProps[rec], s.prevPat[rec], prevContainerCount)
 	}
 	return events
 }
@@ -1289,7 +1304,7 @@ func appendAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, eventID 
 	})
 }
 
-func appendNodePropAndSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState) []uiaQueuedEvent {
+func appendNodePropAndSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState, prevContainerCount int) []uiaQueuedEvent {
 	newProps := rec.props
 	newPat := rec.pat
 	mask := rec.patternMask
@@ -1335,24 +1350,31 @@ func appendNodePropAndSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecor
 		}
 	}
 	if mask&(1<<uiaSlotSelectionItem) != 0 {
-		events = appendSelectionEvents(events, rec, prevPat, newPat)
+		events = appendSelectionEvents(events, rec, prevPat, newPat, prevContainerCount)
 	}
 	return events
 }
 
-func appendSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevPat, newPat uiaPatternState) []uiaQueuedEvent {
+func appendSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevPat, newPat uiaPatternState, prevContainerCount int) []uiaQueuedEvent {
 	prevSel, newSel := prevPat.isSelected(), newPat.isSelected()
+	c := rec.selContainer
 	if prevSel == newSel {
+		// Per Microsoft UIA ISelectionItemProvider: when removing other items
+		// from a multi-select container leaves exactly one selected item, raise
+		// ElementSelected for that sole survivor.
+		if newSel && newPat.inMultiselectable && c != nil && prevContainerCount > 1 && c.selectedCount == 1 {
+			return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
+		}
 		return events
 	}
 	events = appendPropChangedEvent(events, rec, uiaPropSelectionItemIsSelect, uiaBoolProp(prevSel), uiaBoolProp(newSel))
 	if newSel {
-		if newPat.inMultiselectable {
+		if newPat.inMultiselectable && (c == nil || c.selectedCount > 1) {
 			return appendAutomationEvent(events, rec, uiaEventIDElementAddedToSelection)
 		}
 		return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
 	}
-	if newPat.inMultiselectable || (rec.selContainer != nil && rec.selContainer.selectedCount == 0) {
+	if newPat.inMultiselectable || (c != nil && c.selectedCount == 0) {
 		return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
 	}
 	return events
@@ -1430,19 +1452,20 @@ func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promote
 	hadContent := t.hasContent
 	t.treeGen++
 	s := uiaBuildState{
-		tree:          t,
-		idCounts:      uiaScanUniqueIDs(root),
-		seenBuild:     map[*platform.AXNode]bool{root: true},
-		clientRect:    uiaRectF{w: max(0, clientW), h: max(0, clientH)},
-		prevChildren:  make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
-		prevParents:   make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
-		prevIsControl: make(map[*uiaNodeRecord]bool, len(t.nodes)),
-		prevProps:     make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
-		prevPat:       make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
-		prevAnon:      make(map[*uiaNodeRecord][]uiaAnonEntry),
-		replacedSet:   make(map[*uiaNodeRecord]bool),
-		newNodeSet:    make(map[*uiaNodeRecord]bool),
-		invalidated:   make(map[*uiaNodeRecord]bool),
+		tree:              t,
+		idCounts:          uiaScanUniqueIDs(root),
+		seenBuild:         map[*platform.AXNode]bool{root: true},
+		clientRect:        uiaRectF{w: max(0, clientW), h: max(0, clientH)},
+		prevChildren:      make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
+		prevParents:       make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
+		prevIsControl:     make(map[*uiaNodeRecord]bool, len(t.nodes)),
+		prevProps:         make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
+		prevPat:           make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
+		prevSelectedCount: make(map[*uiaNodeRecord]int, len(t.nodes)),
+		prevAnon:          make(map[*uiaNodeRecord][]uiaAnonEntry),
+		replacedSet:       make(map[*uiaNodeRecord]bool),
+		newNodeSet:        make(map[*uiaNodeRecord]bool),
+		invalidated:       make(map[*uiaNodeRecord]bool),
 	}
 	s.capturePrevious()
 

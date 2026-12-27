@@ -284,6 +284,8 @@ type stage2AHostHandler struct {
 	expanded  bool
 	sel       string
 	val       string
+	rangeMin  float64
+	rangeMax  float64
 	rangeVal  float64
 	focused   string
 	composing bool
@@ -357,10 +359,14 @@ func (h *stage2AHostHandler) buildTree() *platform.AXNode {
 	exp := h.expanded
 	sel := h.sel
 	val := h.val
+	minV := h.rangeMin
+	maxV := h.rangeMax
+	if maxV == 0 && minV == 0 {
+		minV, maxV = 5.0, 100.0
+	}
 	rv := h.rangeVal
 	foc := h.focused
 	h.mu.Unlock()
-	minV, maxV := 0.0, 100.0
 	return &platform.AXNode{
 		ID: "win", Role: "window", Label: "Ambi Stage2A", W: 480, H: 360, Checked: -1,
 		Children: []*platform.AXNode{
@@ -395,6 +401,8 @@ func TestWin32UIANativeStage2AEndToEnd(t *testing.T) {
 		expanded: false,
 		sel:      "opt1",
 		val:      "init",
+		rangeMin: 5,
+		rangeMax: 100,
 		rangeVal: 20,
 		focused:  "btn",
 	}
@@ -472,7 +480,19 @@ func TestWin32UIANativeStage2AEndToEnd(t *testing.T) {
 		line := scanner.Text()
 		childLog.WriteString(line)
 		childLog.WriteByte('\n')
-		if strings.HasPrefix(line, "SYNC:") {
+		if tag, ok := strings.CutPrefix(line, "SYNC:"); ok {
+			if tag == "RANGE_BOUNDS" {
+				done := make(chan struct{})
+				p.Post(func() {
+					h.mu.Lock()
+					h.rangeMin = 7
+					h.rangeMax = 80
+					h.mu.Unlock()
+					mainWin.SetAccessibility(h.buildTree())
+					close(done)
+				})
+				<-done
+			}
 			_, _ = io.WriteString(stdin, "OK\n")
 		}
 	}
@@ -532,19 +552,28 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 	}
 	defer focusH.release()
 
-	for _, eid := range []int32{
+	eventIDs := []int32{
 		uiaEventIDInvokeInvoked,
 		uiaEventIDElementSelected,
 		uiaEventIDElementRemovedFromSelected,
-	} {
+	}
+	var registeredEIDs []int32
+	defer func() {
+		for _, eid := range slices.Backward(registeredEIDs) {
+			client.auto.call(uiaVtblAutoRemEvent, uintptr(uint32(eid)), uintptr(root), uintptr(autoH))
+		}
+	}()
+	for _, eid := range eventIDs {
 		if hr := client.auto.call(uiaVtblAutoAddEvent, uintptr(uint32(eid)), uintptr(root), uiaTreeScopeSubtree, 0, uintptr(autoH)); failed(hr) {
 			t.Fatalf("AddAutomationEventHandler(%d): %#x", eid, hr)
 		}
-		defer client.auto.call(uiaVtblAutoRemEvent, uintptr(uint32(eid)), uintptr(root), uintptr(autoH))
+		registeredEIDs = append(registeredEIDs, eid)
 	}
 	propIDs := [...]int32{
 		uiaPropValueValue,
 		uiaPropRangeValueValue,
+		uiaPropRangeValueMinimum,
+		uiaPropRangeValueMaximum,
 		uiaPropToggleState,
 		uiaPropExpandCollapseState,
 		uiaPropSelectionItemIsSelect,
@@ -720,7 +749,13 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 		})
 	})
 
-	// 7. RangeValue: steps, out-of-range E_INVALIDARG, valid SetValue float64 ABI.
+	// 7. RangeValue: 30049=Min/30050=Max property IDs, steps, out-of-range E_INVALIDARG, valid SetValue float64 ABI.
+	if gotMin, ok := getElemPropR8(byID["sl"].Elem, 30049); !ok || gotMin != 5 {
+		t.Fatalf("GetPropertyValue(30049 RangeValue.Minimum) = (%v, %v), want (5, true)", gotMin, ok)
+	}
+	if gotMax, ok := getElemPropR8(byID["sl"].Elem, 30050); !ok || gotMax != 100 {
+		t.Fatalf("GetPropertyValue(30050 RangeValue.Maximum) = (%v, %v), want (100, true)", gotMax, ok)
+	}
 	rngPat := uiaPattern(byID["sl"].Elem, uiaPatternRangeValue, &iidUIARangePattern)
 	if rngPat == 0 {
 		t.Fatal("missing RangeValue on sl")
@@ -730,9 +765,9 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 		rngPat.release()
 		t.Fatalf("SmallChange = (%#x, %v), want (0, 1)", hr, small)
 	}
-	if hr := rngPat.call(uiaRangeCurrentLarge, uintptr(unsafe.Pointer(&large))); failed(hr) || large != 10 {
+	if hr := rngPat.call(uiaRangeCurrentLarge, uintptr(unsafe.Pointer(&large))); failed(hr) || large != 9.5 {
 		rngPat.release()
-		t.Fatalf("LargeChange = (%#x, %v), want (0, 10)", hr, large)
+		t.Fatalf("LargeChange = (%#x, %v), want (0, 9.5)", hr, large)
 	}
 	if hr := uiaRangeSetFloat(rngPat, 150); hr != uiaEInvalidArg {
 		rngPat.release()
@@ -748,6 +783,18 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 			return e.propID == uiaPropRangeValueValue && e.autoID == "sl" && e.r8V == 62.5
 		})
 	})
+	stdin := bufio.NewReader(os.Stdin)
+	fmt.Println("SYNC:RANGE_BOUNDS")
+	_, _ = stdin.ReadString('\n')
+	waitLog("RangeValue.Minimum(30049)=7 and Maximum(30050)=80", func() bool {
+		sawMin := slices.ContainsFunc(evLog.propEvents, func(e stage2APropEv) bool {
+			return e.propID == 30049 && e.autoID == "sl" && e.r8V == 7
+		})
+		sawMax := slices.ContainsFunc(evLog.propEvents, func(e stage2APropEv) bool {
+			return e.propID == 30050 && e.autoID == "sl" && e.r8V == 80
+		})
+		return sawMin && sawMax
+	})
 
 	// 8. Fragment::SetFocus moves focus to ed and emits FocusChanged.
 	if hr := byID["ed"].Elem.call(uiaVtblElemSetFocus); failed(hr) {
@@ -756,6 +803,18 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 	waitLog("FocusChanged(ed)", func() bool {
 		return slices.Contains(evLog.focusEvents, "ed")
 	})
+}
+
+func getElemPropR8(el comObject, propID int32) (float64, bool) {
+	v, ok := getElemPropVariant(el, propID)
+	if !ok {
+		return 0, false
+	}
+	defer clearTestVariant(&v)
+	if v.vt != uiaVariantTypeR8 {
+		return 0, false
+	}
+	return math.Float64frombits(v.data[0]), true
 }
 
 func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
@@ -912,6 +971,62 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 		t.Fatalf("SetAccessibility(nil) did not drop queued invoke: %v", h.actions)
 	}
 
+	// 7b. Double Select() on a toggle-backed option replans by intent on dequeue
+	// and never dispatches a second "toggle" that would deselect the item.
+	togOptHandler := &stage2AToggleSelectHandler{w: w}
+	w.h = togOptHandler
+	w.SetAccessibility(togOptHandler.tree())
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	tOptRec := b.tree.nodes[uiaNodeKey{id: "topt"}]
+	tOptNode := &uiaBridgeNode{bridge: b, rec: tOptRec}
+	if hr := tOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("first toggle-backed Select hr=%#x", hr)
+	}
+	if hr := tOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("second toggle-backed Select hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(togOptHandler.actions) != 1 || togOptHandler.actions[0] != "topt:toggle" || !togOptHandler.selected {
+		t.Fatalf("double Select toggled back: actions=%v selected=%v", togOptHandler.actions, togOptHandler.selected)
+	}
+	// Target-state idempotency without matching actions returns S_OK with zero dispatch.
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	expTrue := true
+	expFalse := false
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "sel-na", Role: "option", Selected: true, Checked: -1},
+			{ID: "unsel-na", Role: "option", Selected: false, Checked: -1},
+			{ID: "exp-na", Role: "treeitem", Expanded: &expTrue, Checked: -1},
+			{ID: "col-na", Role: "treeitem", Expanded: &expFalse, Checked: -1},
+		},
+	})
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	togOptHandler.actions = nil
+	for _, tc := range []struct {
+		name string
+		hr   uint32
+	}{
+		{"Select(selected,no-action)", (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "sel-na"}]}).selectionItemSelect()},
+		{"AddToSelection(selected,no-action)", (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "sel-na"}]}).selectionItemAddToSelection()},
+		{"RemoveFromSelection(unselected,no-action)", (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "unsel-na"}]}).selectionItemRemoveFromSelection()},
+		{"Expand(expanded,no-action)", (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "exp-na"}]}).expandCollapseExpand()},
+		{"Collapse(collapsed,no-action)", (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "col-na"}]}).expandCollapseCollapse()},
+	} {
+		if tc.hr != 0 {
+			t.Fatalf("idempotent %s hr=%#x, want 0", tc.name, tc.hr)
+		}
+	}
+	p.runPosted()
+	if len(togOptHandler.actions) != 0 {
+		t.Fatalf("idempotent calls dispatched actions: %v", togOptHandler.actions)
+	}
+	w.h = h
+
 	// 8. Reentrant close inside enterUI TextState returns ELEMENTNOTAVAILABLE.
 	w.SetAccessibility(h.buildTree())
 	p.axFlushPosted = false
@@ -965,4 +1080,33 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 
 	stop()
 	uiaDrainPools(t)
+}
+
+type stage2AToggleSelectHandler struct {
+	recorder
+	w        *window
+	selected bool
+	actions  []string
+}
+
+func (h *stage2AToggleSelectHandler) tree() *platform.AXNode {
+	return &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "lb", Role: "listbox", W: 200, H: 60, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "topt", Role: "option", Selected: h.selected, Actions: []string{"toggle"}, Checked: -1},
+				},
+			},
+		},
+	}
+}
+
+func (h *stage2AToggleSelectHandler) AXAction(id, action string) {
+	h.actions = append(h.actions, id+":"+action)
+	if id == "topt" && action == "toggle" {
+		h.selected = !h.selected
+		h.w.SetAccessibility(h.tree())
+	}
 }

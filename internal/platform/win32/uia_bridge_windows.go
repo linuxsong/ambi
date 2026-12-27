@@ -733,24 +733,15 @@ func (b *uiaBridge) Close() {
 	b.tree.root = nil
 }
 
-type uiaPendingOp uint8
-
-const (
-	uiaOpAXAction uiaPendingOp = iota + 1
-	uiaOpSetValue
-)
-
 type uiaPendingAction struct {
-	key         uiaNodeKey
-	runtimeID   int32
-	comGen      uint32
-	source      *platform.AXNode
-	op          uiaPendingOp
-	actionName  string
-	value       string
-	fromRange   bool
-	rangeVal    float64
-	emitInvoked bool
+	key       uiaNodeKey
+	runtimeID int32
+	comGen    uint32
+	source    *platform.AXNode
+	intent    uiaPendingIntent
+	value     string
+	fromRange bool
+	rangeVal  float64
 }
 
 func (w *window) isIMETargetComposing(targetID string) bool {
@@ -800,37 +791,7 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	if !ok {
 		return
 	}
-	switch act.op {
-	case uiaOpAXAction:
-		if liveSrc.Busy {
-			return
-		}
-		if act.actionName == "highlight_suggestion" {
-			if !liveSrc.HighlightableSuggestion {
-				return
-			}
-		} else if !axplan.HasAction(liveSrc, act.actionName) {
-			return
-		}
-		w.h.AXAction(act.key.id, act.actionName)
-		if !act.emitInvoked {
-			return
-		}
-		if w.closed || w.ax == nil || w.ax.adapter != b || b.state != uiaBridgeActive {
-			return
-		}
-		cur := b.tree.nodes[act.key]
-		if cur == nil || cur.retired || cur.runtimeID != act.runtimeID {
-			return
-		}
-		b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
-			kind:            uiaEventAutomation,
-			eventID:         uiaEventIDInvokeInvoked,
-			sender:          cur,
-			senderRuntimeID: cur.runtimeID,
-		})
-		w.scheduleAccessibilityFlush()
-	case uiaOpSetValue:
+	if act.intent == uiaIntentSetValue {
 		vh, ok := w.h.(platform.AXValueHandler)
 		if !ok || !axplan.CanAXSetValue(liveSrc) {
 			return
@@ -846,7 +807,55 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 			}
 		}
 		vh.AXSetValue(act.key.id, act.value)
+		return
 	}
+	b.executePostedIntent(act, rec, liveSrc)
+}
+
+func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode) {
+	w := b.w
+	inMulti := rec.pat.inMultiselectable
+	hasContainer := rec.selContainer != nil
+	selCount := 0
+	if hasContainer {
+		selCount = rec.selContainer.selectedCount
+	}
+	if w.ax.rootChanged {
+		inMulti, hasContainer, selCount = uiaPendingContainerStats(w.ax.root, act.key.id)
+	} else if b.rootDirty {
+		inMulti, hasContainer, selCount = uiaPendingContainerStats(b.stagedRoot, act.key.id)
+	}
+	actionName, dispatch := uiaReplanIntentAction(
+		act.intent,
+		liveSrc,
+		act.key.id,
+		inMulti,
+		hasContainer,
+		selCount,
+		b.focused,
+		rec.key == b.tree.focusKey,
+	)
+	if !dispatch {
+		return
+	}
+	w.h.AXAction(act.key.id, actionName)
+	if act.intent != uiaIntentInvoke {
+		return
+	}
+	if w.closed || w.ax == nil || w.ax.adapter != b || b.state != uiaBridgeActive {
+		return
+	}
+	cur := b.tree.nodes[act.key]
+	if cur == nil || cur.retired || cur.runtimeID != act.runtimeID {
+		return
+	}
+	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
+		kind:            uiaEventAutomation,
+		eventID:         uiaEventIDInvokeInvoked,
+		sender:          cur,
+		senderRuntimeID: cur.runtimeID,
+	})
+	w.scheduleAccessibilityFlush()
 }
 
 type uiaBridgeNode struct {
@@ -994,7 +1003,7 @@ func (n *uiaBridgeNode) fragmentSetFocus() uint32 {
 		if b.w.h == nil {
 			return uiaEInvalidOperation
 		}
-		b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: "focus"})
+		b.postAction(rec, uiaPendingAction{intent: uiaIntentFocus})
 	}
 	return 0
 }
@@ -1004,14 +1013,14 @@ func (n *uiaBridgeNode) invoke() uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	act, hr := uiaPlanInvoke(&rec.pat, rec.key.id)
+	_, hr := uiaPlanInvoke(&rec.pat, rec.key.id)
 	if hr != 0 {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act, emitInvoked: true})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentInvoke})
 	return 0
 }
 
@@ -1020,14 +1029,14 @@ func (n *uiaBridgeNode) toggle() uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	act, hr := uiaPlanToggle(&rec.pat, rec.key.id)
+	_, hr := uiaPlanToggle(&rec.pat, rec.key.id)
 	if hr != 0 {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentToggle})
 	return 0
 }
 
@@ -1045,14 +1054,14 @@ func (n *uiaBridgeNode) selectionItemSelect() uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	act, noop, hr := uiaPlanSelect(&rec.pat, rec.key.id)
+	_, noop, hr := uiaPlanSelect(&rec.pat, rec.key.id)
 	if hr != 0 || noop {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentSelect})
 	return 0
 }
 
@@ -1067,14 +1076,14 @@ func (n *uiaBridgeNode) selectionItemAddToSelection() uint32 {
 		hasContainer = true
 		selCount = rec.selContainer.selectedCount
 	}
-	act, noop, hr := uiaPlanAddToSelection(&rec.pat, rec.key.id, hasContainer, selCount)
+	_, noop, hr := uiaPlanAddToSelection(&rec.pat, rec.key.id, hasContainer, selCount)
 	if hr != 0 || noop {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentAddSelection})
 	return 0
 }
 
@@ -1083,14 +1092,14 @@ func (n *uiaBridgeNode) selectionItemRemoveFromSelection() uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	act, noop, hr := uiaPlanRemoveFromSelection(&rec.pat, rec.key.id)
+	_, noop, hr := uiaPlanRemoveFromSelection(&rec.pat, rec.key.id)
 	if hr != 0 || noop {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentRemoveSelection})
 	return 0
 }
 
@@ -1130,14 +1139,18 @@ func (n *uiaBridgeNode) expandCollapseOp(expand bool) uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	act, noop, hr := uiaPlanExpandCollapse(&rec.pat, rec.key.id, expand)
+	_, noop, hr := uiaPlanExpandCollapse(&rec.pat, rec.key.id, expand)
 	if hr != 0 || noop {
 		return hr
 	}
 	if b.w.h == nil {
 		return uiaEInvalidOperation
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpAXAction, actionName: act})
+	intent := uiaIntentCollapse
+	if expand {
+		intent = uiaIntentExpand
+	}
+	b.postAction(rec, uiaPendingAction{intent: intent})
 	return 0
 }
 
@@ -1161,7 +1174,7 @@ func (n *uiaBridgeNode) rangeValueSetValue(val float64) uint32 {
 		return hr
 	}
 	b.postAction(rec, uiaPendingAction{
-		op:        uiaOpSetValue,
+		intent:    uiaIntentSetValue,
 		value:     formatted,
 		fromRange: true,
 		rangeVal:  norm,
@@ -1253,7 +1266,7 @@ func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
 			}
 		}
 	}
-	b.postAction(rec, uiaPendingAction{op: uiaOpSetValue, value: val})
+	b.postAction(rec, uiaPendingAction{intent: uiaIntentSetValue, value: val})
 	return 0
 }
 

@@ -371,26 +371,30 @@ func TestUIAPostDFSEventsSecureAndFirstFrame(t *testing.T) {
 	}
 
 	// 3. Single-select clear (selectedCount == 0) emits ElementRemovedFromSelection,
-	// and RangeValue min/max mutations emit RangeValueMinimum/RangeValueMaximum events.
-	min1, max20 := 1.0, 20.0
+	// and RangeValue min/max mutations emit exact UIA Property IDs 30049 (Min) / 30050 (Max).
+	if uiaPropRangeValueMinimum != 30049 || uiaPropRangeValueMaximum != 30050 {
+		t.Fatalf("RangeValue prop IDs reversed: min=%d max=%d, want 30049/30050",
+			uiaPropRangeValueMinimum, uiaPropRangeValueMaximum)
+	}
+	min3, max25 := 3.0, 25.0
 	fMinMax := makeFrame(false, false, false, "", true, "W2", "b", true, 5, 1, true, false)
 	for _, c := range fMinMax.Children {
 		if c.ID == "sl" {
-			c.Min, c.Max = &min1, &max20
+			c.Min, c.Max = &min3, &max25
 		}
 	}
 	_, evs = tree.apply(fMinMax, 400, 300, false, false)
 	var sawMin, sawMax bool
 	for _, ev := range evs {
-		if ev.kind == uiaEventProperty && ev.propID == uiaPropRangeValueMinimum && ev.oldVal == uiaR8Prop(0) && ev.newVal == uiaR8Prop(1) {
+		if ev.kind == uiaEventProperty && ev.propID == 30049 && ev.oldVal == uiaR8Prop(0) && ev.newVal == uiaR8Prop(3) {
 			sawMin = true
 		}
-		if ev.kind == uiaEventProperty && ev.propID == uiaPropRangeValueMaximum && ev.oldVal == uiaR8Prop(10) && ev.newVal == uiaR8Prop(20) {
+		if ev.kind == uiaEventProperty && ev.propID == 30050 && ev.oldVal == uiaR8Prop(10) && ev.newVal == uiaR8Prop(25) {
 			sawMax = true
 		}
 	}
 	if !sawMin || !sawMax {
-		t.Fatalf("RangeValue min/max events missing: min=%v max=%v evs=%+v", sawMin, sawMax, evs)
+		t.Fatalf("RangeValue min(30049)/max(30050) events missing: min=%v max=%v evs=%+v", sawMin, sawMax, evs)
 	}
 	if !slices.ContainsFunc(evs, func(ev uiaQueuedEvent) bool {
 		return ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDElementRemovedFromSelected && ev.sender.key.id == "opt2"
@@ -398,22 +402,96 @@ func TestUIAPostDFSEventsSecureAndFirstFrame(t *testing.T) {
 		t.Fatalf("single-select clear did not emit ElementRemovedFromSelection: %+v", evs)
 	}
 
-	// 4. Multi-select add & remove emit ElementAddedToSelection & ElementRemovedFromSelection.
+	// 4. Multi-select full transition table: 0->1, 1->2, 2->1, 1->0, 3->2, 0->2.
 	_ = expFalse
 	_ = expTrue
-	mtree := newUIATree()
-	mtree.apply(makeFrame(false, false, true, "", false, "W", "a", false, 1, 0, false, true), 400, 300, false, true)
-	_, evs = mtree.apply(makeFrame(true, false, true, "", false, "W", "a", false, 1, 0, false, true), 400, 300, false, false)
-	if !slices.ContainsFunc(evs, func(ev uiaQueuedEvent) bool {
-		return ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDElementAddedToSelection && ev.sender.key.id == "opt1"
-	}) {
-		t.Fatalf("multi-select add did not emit ElementAddedToSelection: %+v", evs)
+	type selEventWant struct {
+		id      string
+		eventID int32
 	}
-	_, evs = mtree.apply(makeFrame(false, false, true, "", false, "W", "a", false, 1, 0, false, true), 400, 300, false, false)
-	if !slices.ContainsFunc(evs, func(ev uiaQueuedEvent) bool {
-		return ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDElementRemovedFromSelected && ev.sender.key.id == "opt1"
-	}) {
-		t.Fatalf("multi-select remove did not emit ElementRemovedFromSelection: %+v", evs)
+	makeMulti := func(sel ...string) *platform.AXNode {
+		var kids []*platform.AXNode
+		for _, id := range []string{"m1", "m2", "m3"} {
+			kids = append(kids, &platform.AXNode{
+				ID: id, Role: "option", Selected: slices.Contains(sel, id), Checked: -1,
+			})
+		}
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "mlb", Role: "listbox", Multiselectable: true, W: 200, H: 120, Checked: -1, Children: kids},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		prev []string
+		next []string
+		want []selEventWant
+	}{
+		{
+			name: "0_to_1_emits_Selected",
+			prev: nil,
+			next: []string{"m1"},
+			want: []selEventWant{{"m1", uiaEventIDElementSelected}},
+		},
+		{
+			name: "1_to_2_emits_AddedToSelection",
+			prev: []string{"m1"},
+			next: []string{"m1", "m2"},
+			want: []selEventWant{{"m2", uiaEventIDElementAddedToSelection}},
+		},
+		{
+			name: "2_to_3_emits_AddedToSelection",
+			prev: []string{"m1", "m2"},
+			next: []string{"m1", "m2", "m3"},
+			want: []selEventWant{{"m3", uiaEventIDElementAddedToSelection}},
+		},
+		{
+			name: "3_to_2_emits_only_Removed",
+			prev: []string{"m1", "m2", "m3"},
+			next: []string{"m1", "m2"},
+			want: []selEventWant{{"m3", uiaEventIDElementRemovedFromSelected}},
+		},
+		{
+			name: "2_to_1_emits_Removed_and_sole_survivor_Selected",
+			prev: []string{"m1", "m2"},
+			next: []string{"m2"},
+			want: []selEventWant{
+				{"m1", uiaEventIDElementRemovedFromSelected},
+				{"m2", uiaEventIDElementSelected},
+			},
+		},
+		{
+			name: "1_to_0_emits_Removed",
+			prev: []string{"m2"},
+			next: nil,
+			want: []selEventWant{{"m2", uiaEventIDElementRemovedFromSelected}},
+		},
+		{
+			name: "0_to_2_emits_Added_for_both",
+			prev: nil,
+			next: []string{"m1", "m2"},
+			want: []selEventWant{
+				{"m1", uiaEventIDElementAddedToSelection},
+				{"m2", uiaEventIDElementAddedToSelection},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mtree := newUIATree()
+			mtree.apply(makeMulti(tc.prev...), 400, 300, false, true)
+			_, gotEvs := mtree.apply(makeMulti(tc.next...), 400, 300, false, false)
+			var got []selEventWant
+			for _, ev := range gotEvs {
+				if ev.kind == uiaEventAutomation {
+					got = append(got, selEventWant{id: ev.sender.key.id, eventID: ev.eventID})
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("multi-select %s got=%+v, want=%+v", tc.name, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -531,8 +609,8 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	if act, noop, hr := uiaPlanSelect(&uiaPatternState{highlightableSuggestion: true, actions: uiaActSelect}, "s"); hr != 0 || noop || act != "highlight_suggestion" {
 		t.Fatalf("select highlight = (%q, %v, %#x)", act, noop, hr)
 	}
-	if _, noop, hr := uiaPlanSelect(&uiaPatternState{selected: true, actions: uiaActSelect}, ""); hr != 0 || !noop {
-		t.Fatalf("select idempotent = (%v, %#x)", noop, hr)
+	if _, noop, hr := uiaPlanSelect(&uiaPatternState{selected: true}, ""); hr != 0 || !noop {
+		t.Fatalf("select no-action idempotent = (%v, %#x)", noop, hr)
 	}
 	if _, _, hr := uiaPlanSelect(&uiaPatternState{selected: false, actions: uiaActSelect}, ""); hr != uiaEInvalidOperation {
 		t.Fatalf("select empty id hr=%#x", hr)
@@ -546,8 +624,8 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	if _, _, hr := uiaPlanAddToSelection(&uiaPatternState{inMultiselectable: true, actions: uiaActSelect}, "", true, 0); hr != uiaEInvalidOperation {
 		t.Fatalf("add empty id hr=%#x", hr)
 	}
-	if _, noop, hr := uiaPlanAddToSelection(&uiaPatternState{inMultiselectable: false, selected: true, actions: uiaActSelect}, "o", true, 1); hr != 0 || !noop {
-		t.Fatalf("add single-select self idempotent = (%v, %#x)", noop, hr)
+	if _, noop, hr := uiaPlanAddToSelection(&uiaPatternState{inMultiselectable: false, selected: true}, "o", true, 1); hr != 0 || !noop {
+		t.Fatalf("add single-select self no-action idempotent = (%v, %#x)", noop, hr)
 	}
 	if _, _, hr := uiaPlanAddToSelection(&uiaPatternState{disabled: true}, "o", false, 0); hr != hrUIAElementNotEnabled {
 		t.Fatalf("add disabled hr=%#x", hr)
@@ -561,6 +639,9 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	if _, _, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "option", selected: true, actions: uiaActDeselect}, ""); hr != uiaEInvalidOperation {
 		t.Fatalf("remove empty id hr=%#x", hr)
 	}
+	if _, _, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "option", selected: true}, "o"); hr != uiaEInvalidOperation {
+		t.Fatalf("remove selected without deselect hr=%#x", hr)
+	}
 	if _, _, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "radio", actions: uiaActDeselect, checked: 1}, "r"); hr != uiaEInvalidOperation {
 		t.Fatalf("remove radio hr=%#x", hr)
 	}
@@ -570,19 +651,22 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	if act, noop, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "option", selected: true, actions: uiaActDeselect}, "o"); hr != 0 || noop || act != "deselect" {
 		t.Fatalf("remove option = (%q, %v, %#x)", act, noop, hr)
 	}
-	if _, noop, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "option", selected: false, actions: uiaActDeselect}, ""); hr != 0 || !noop {
-		t.Fatalf("remove idempotent = (%v, %#x)", noop, hr)
+	if _, noop, hr := uiaPlanRemoveFromSelection(&uiaPatternState{role: "option", selected: false}, ""); hr != 0 || !noop {
+		t.Fatalf("remove no-action idempotent = (%v, %#x)", noop, hr)
 	}
 
-	// ExpandCollapse one-way action idempotency and LeafNode rejection.
+	// ExpandCollapse target-state idempotency (even with zero actions) and LeafNode rejection.
 	if _, _, hr := uiaPlanExpandCollapse(&uiaPatternState{disabled: true}, "e", true); hr != hrUIAElementNotEnabled {
 		t.Fatalf("expand disabled hr=%#x", hr)
 	}
 	if _, _, hr := uiaPlanExpandCollapse(&uiaPatternState{hasExpanded: false, actions: uiaActExpand}, "e", true); hr != uiaEInvalidOperation {
 		t.Fatalf("expand leaf hr=%#x", hr)
 	}
-	if _, noop, hr := uiaPlanExpandCollapse(&uiaPatternState{hasExpanded: true, expanded: true, actions: uiaActCollapse}, "", true); hr != 0 || !noop {
-		t.Fatalf("expand already-expanded idempotent = (%v, %#x)", noop, hr)
+	if _, noop, hr := uiaPlanExpandCollapse(&uiaPatternState{hasExpanded: true, expanded: true}, "", true); hr != 0 || !noop {
+		t.Fatalf("expand already-expanded no-action idempotent = (%v, %#x)", noop, hr)
+	}
+	if _, noop, hr := uiaPlanExpandCollapse(&uiaPatternState{hasExpanded: true, expanded: false}, "", false); hr != 0 || !noop {
+		t.Fatalf("collapse already-collapsed no-action idempotent = (%v, %#x)", noop, hr)
 	}
 	if _, _, hr := uiaPlanExpandCollapse(&uiaPatternState{hasExpanded: true, expanded: false, actions: uiaActExpand}, "", true); hr != uiaEInvalidOperation {
 		t.Fatalf("expand empty id hr=%#x", hr)
@@ -689,5 +773,94 @@ func TestUIAFindUniqueNodeAndDualTreeTOCTOU(t *testing.T) {
 	// Fallback to materialized rec.source when neither dirty flag is set.
 	if got, ok := uiaResolvePendingSource("x", a, a, false, nil, false, nil); !ok || got != a {
 		t.Fatalf("materialized fallback = (%p, %v)", got, ok)
+	}
+}
+
+func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
+	expFalse, expTrue := false, true
+	// Double Select() falling back to "toggle": first dispatches "toggle", second sees Selected==true and skips.
+	optOff := &platform.AXNode{ID: "opt", Role: "option", Selected: false, Actions: []string{"toggle"}, Checked: -1}
+	optOn := &platform.AXNode{ID: "opt", Role: "option", Selected: true, Actions: []string{"toggle"}, Checked: -1}
+	if act, disp := uiaReplanIntentAction(uiaIntentSelect, optOff, "opt", false, true, 0, true, false); !disp || act != "toggle" {
+		t.Fatalf("first Select replan = (%q, %v), want (toggle, true)", act, disp)
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentSelect, optOn, "opt", false, true, 1, true, false); disp || act != "" {
+		t.Fatalf("second Select replan = (%q, %v), want skip", act, disp)
+	}
+	// Remaining intents.
+	if act, disp := uiaReplanIntentAction(uiaIntentInvoke, &platform.AXNode{ID: "b", Role: "button", Actions: []string{"press"}, Checked: -1}, "b", false, false, 0, true, false); !disp || act != "press" {
+		t.Fatalf("invoke replan = (%q, %v)", act, disp)
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentToggle, &platform.AXNode{ID: "c", Role: "checkbox", Actions: []string{"toggle"}}, "c", false, false, 0, true, false); !disp || act != "toggle" {
+		t.Fatalf("toggle replan = (%q, %v)", act, disp)
+	}
+	if _, disp := uiaReplanIntentAction(uiaIntentAddSelection, optOff, "opt", false, true, 1, true, false); disp {
+		t.Fatal("single-select AddSelection conflict should not dispatch")
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentAddSelection, optOff, "opt", true, true, 1, true, false); !disp || act != "toggle" {
+		t.Fatalf("multi-select AddSelection = (%q, %v)", act, disp)
+	}
+	if _, disp := uiaReplanIntentAction(uiaIntentRemoveSelection, optOff, "opt", true, true, 0, true, false); disp {
+		t.Fatal("unselected RemoveSelection should skip")
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentRemoveSelection, &platform.AXNode{ID: "o", Role: "option", Selected: true, Actions: []string{"deselect"}, Checked: -1}, "o", true, true, 1, true, false); !disp || act != "deselect" {
+		t.Fatalf("selected RemoveSelection = (%q, %v)", act, disp)
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentExpand, &platform.AXNode{ID: "e", Role: "treeitem", Expanded: &expFalse, Actions: []string{"expand"}, Checked: -1}, "e", false, false, 0, true, false); !disp || act != "expand" {
+		t.Fatalf("expand replan = (%q, %v)", act, disp)
+	}
+	if _, disp := uiaReplanIntentAction(uiaIntentExpand, &platform.AXNode{ID: "e", Role: "treeitem", Expanded: &expTrue, Actions: []string{"expand"}, Checked: -1}, "e", false, false, 0, true, false); disp {
+		t.Fatal("already-expanded Expand should skip")
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentCollapse, &platform.AXNode{ID: "e", Role: "treeitem", Expanded: &expTrue, Actions: []string{"collapse"}, Checked: -1}, "e", false, false, 0, true, false); !disp || act != "collapse" {
+		t.Fatalf("collapse replan = (%q, %v)", act, disp)
+	}
+	if act, disp := uiaReplanIntentAction(uiaIntentFocus, &platform.AXNode{ID: "f", Role: "button", Actions: []string{"focus"}, Checked: -1}, "f", false, false, 0, false, false); !disp || act != "focus" {
+		t.Fatalf("focus replan = (%q, %v)", act, disp)
+	}
+	if _, disp := uiaReplanIntentAction(uiaIntentFocus, &platform.AXNode{ID: "f", Role: "button", Checked: -1}, "f", false, false, 0, true, true); disp {
+		t.Fatal("focus noop should not dispatch")
+	}
+	if _, disp := uiaReplanIntentAction(uiaPendingIntent(99), optOff, "opt", false, false, 0, false, false); disp {
+		t.Fatal("unknown intent should not dispatch")
+	}
+
+	// uiaPendingContainerStats matches uiaTree propagation (table->list(multi)->row and cell isolation).
+	root := &platform.AXNode{
+		ID: "win", Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "tbl", Role: "table", Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "tlist", Role: "list", Multiselectable: true, Checked: -1,
+						Children: []*platform.AXNode{
+							{
+								ID: "tr1", Role: "row", Selected: true, Checked: -1,
+								Children: []*platform.AXNode{
+									{ID: "c1", Role: "cell", Checked: -1, Children: []*platform.AXNode{
+										{ID: "nested-lb", Role: "list", Checked: -1, Children: []*platform.AXNode{
+											{ID: "nested-row", Role: "row", Actions: []string{"select"}, Checked: -1},
+										}},
+									}},
+								},
+							},
+							{ID: "tr2", Role: "row", Selected: true, Checked: -1},
+						},
+					},
+				},
+			},
+		},
+	}
+	inMulti, hasC, cnt := uiaPendingContainerStats(root, "tr2")
+	if !inMulti || !hasC || cnt != 2 {
+		t.Fatalf("tr2 stats = (multi=%v, hasC=%v, cnt=%d), want (true, true, 2)", inMulti, hasC, cnt)
+	}
+	inMulti, hasC, cnt = uiaPendingContainerStats(root, "nested-row")
+	if inMulti || !hasC || cnt != 0 {
+		t.Fatalf("nested-row stats = (multi=%v, hasC=%v, cnt=%d), want (false, true, 0)", inMulti, hasC, cnt)
+	}
+	if _, hasC, _ := uiaPendingContainerStats(nil, "tr2"); hasC {
+		t.Fatal("nil root should report hasContainer=false")
 	}
 }

@@ -49,8 +49,8 @@ const (
 	uiaPropValueIsReadOnly       int32 = 30046
 	uiaPropRangeValueValue       int32 = 30047
 	uiaPropRangeValueIsReadOnly  int32 = 30048
-	uiaPropRangeValueMaximum     int32 = 30049
-	uiaPropRangeValueMinimum     int32 = 30050
+	uiaPropRangeValueMinimum     int32 = 30049
+	uiaPropRangeValueMaximum     int32 = 30050
 	uiaPropExpandCollapseState   int32 = 30070
 	uiaPropSelectionItemIsSelect int32 = 30079
 	uiaPropToggleState           int32 = 30086
@@ -441,14 +441,11 @@ func uiaPlanSelect(pat *uiaPatternState, keyID string) (action string, noop bool
 	if pat.busy {
 		return "", false, uiaEInvalidOperation
 	}
-	act := uiaPickSelectAction(pat)
-	if act == "" {
-		return "", false, uiaEInvalidOperation
-	}
 	if pat.isSelected() {
 		return "", true, 0
 	}
-	if keyID == "" {
+	act := uiaPickSelectAction(pat)
+	if act == "" || keyID == "" {
 		return "", false, uiaEInvalidOperation
 	}
 	return act, false, 0
@@ -471,13 +468,13 @@ func uiaPlanRemoveFromSelection(pat *uiaPatternState, keyID string) (action stri
 	if pat.disabled {
 		return "", false, hrUIAElementNotEnabled
 	}
-	if pat.busy || pat.role == "radio" || pat.role == "menuitemradio" || !pat.hasAction(uiaActDeselect) {
+	if pat.busy || pat.role == "radio" || pat.role == "menuitemradio" {
 		return "", false, uiaEInvalidOperation
 	}
 	if !pat.isSelected() {
 		return "", true, 0
 	}
-	if keyID == "" {
+	if keyID == "" || !pat.hasAction(uiaActDeselect) {
 		return "", false, uiaEInvalidOperation
 	}
 	return "deselect", false, 0
@@ -487,7 +484,7 @@ func uiaPlanExpandCollapse(pat *uiaPatternState, keyID string, expand bool) (act
 	if pat.disabled {
 		return "", false, hrUIAElementNotEnabled
 	}
-	if pat.busy || !pat.hasExpanded || !(pat.hasAction(uiaActExpand) || pat.hasAction(uiaActCollapse)) {
+	if pat.busy || !pat.hasExpanded {
 		return "", false, uiaEInvalidOperation
 	}
 	if expand == pat.expanded {
@@ -553,6 +550,10 @@ func uiaPlanSetFocus(pat *uiaPatternState, keyID string, windowFocused, isFocusT
 	return false, false, uiaEInvalidOperation
 }
 
+func uiaSkipNodeWalk(n *platform.AXNode, depth int, seen map[*platform.AXNode]bool) bool {
+	return n == nil || depth > uiaMaxTreeDepth || seen[n]
+}
+
 // uiaFindUniqueNodeByID scans the entire tree without early exit so duplicate
 // IDs anywhere in the tree are always rejected.
 func uiaFindUniqueNodeByID(root *platform.AXNode, id string) *platform.AXNode {
@@ -564,7 +565,7 @@ func uiaFindUniqueNodeByID(root *platform.AXNode, id string) *platform.AXNode {
 	seen := make(map[*platform.AXNode]bool)
 	var walk func(n *platform.AXNode, depth int)
 	walk = func(n *platform.AXNode, depth int) {
-		if n == nil || depth > uiaMaxTreeDepth || seen[n] {
+		if uiaSkipNodeWalk(n, depth, seen) {
 			return
 		}
 		seen[n] = true
@@ -611,4 +612,114 @@ func uiaResolvePendingSource(
 		return nil, false
 	}
 	return live, true
+}
+
+// uiaPendingIntent captures the semantic UIA request queued across thread/post
+// boundaries so dequeue replans against live node state instead of replaying a
+// stale fallback action name (such as calling "toggle" twice for two Select calls).
+type uiaPendingIntent uint8
+
+const (
+	uiaIntentInvoke uiaPendingIntent = iota + 1
+	uiaIntentToggle
+	uiaIntentSelect
+	uiaIntentAddSelection
+	uiaIntentRemoveSelection
+	uiaIntentExpand
+	uiaIntentCollapse
+	uiaIntentFocus
+	uiaIntentSetValue
+)
+
+func uiaReplanIntentAction(
+	intent uiaPendingIntent,
+	liveSrc *platform.AXNode,
+	keyID string,
+	inMultiselectable bool,
+	hasContainer bool,
+	containerSelectedCount int,
+	windowFocused bool,
+	isFocusTarget bool,
+) (action string, dispatch bool) {
+	pat := uiaBuildPatternState(liveSrc)
+	pat.inMultiselectable = inMultiselectable
+	switch intent {
+	case uiaIntentInvoke:
+		act, hr := uiaPlanInvoke(&pat, keyID)
+		return act, hr == 0 && act != ""
+	case uiaIntentToggle:
+		act, hr := uiaPlanToggle(&pat, keyID)
+		return act, hr == 0 && act != ""
+	case uiaIntentSelect:
+		act, noop, hr := uiaPlanSelect(&pat, keyID)
+		return act, hr == 0 && !noop && act != ""
+	case uiaIntentAddSelection:
+		act, noop, hr := uiaPlanAddToSelection(&pat, keyID, hasContainer, containerSelectedCount)
+		return act, hr == 0 && !noop && act != ""
+	case uiaIntentRemoveSelection:
+		act, noop, hr := uiaPlanRemoveFromSelection(&pat, keyID)
+		return act, hr == 0 && !noop && act != ""
+	case uiaIntentExpand:
+		act, noop, hr := uiaPlanExpandCollapse(&pat, keyID, true)
+		return act, hr == 0 && !noop && act != ""
+	case uiaIntentCollapse:
+		act, noop, hr := uiaPlanExpandCollapse(&pat, keyID, false)
+		return act, hr == 0 && !noop && act != ""
+	case uiaIntentFocus:
+		disp, noop, hr := uiaPlanSetFocus(&pat, keyID, windowFocused, isFocusTarget)
+		if hr == 0 && disp && !noop {
+			return "focus", true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// uiaPendingContainerStats computes the freshest selection-container context
+// and selected-item count for targetID inside an unmaterialized AXNode tree,
+// reusing uiaAdvanceCollection so propagation matches uiaTree.apply exactly.
+func uiaPendingContainerStats(root *platform.AXNode, targetID string) (inMultiselectable, hasContainer bool, selectedCount int) {
+	if root == nil || targetID == "" {
+		return false, false, 0
+	}
+	var targetContainer *platform.AXNode
+	counts := make(map[*platform.AXNode]int)
+	seen := make(map[*platform.AXNode]bool)
+	var walk func(n *platform.AXNode, parentCtx uiaCollectionContext, container *platform.AXNode, depth int)
+	walk = func(n *platform.AXNode, parentCtx uiaCollectionContext, container *platform.AXNode, depth int) {
+		if uiaSkipNodeWalk(n, depth, seen) {
+			return
+		}
+		seen[n] = true
+		if depth > 0 && container != nil && uiaRoleMatchesCollectionContainer(n.Role, parentCtx.kind) {
+			mask := uiaComputePatternMask(n, false, parentCtx)
+			if mask&(1<<uiaSlotSelectionItem) != 0 {
+				pat := uiaBuildPatternState(n)
+				if pat.isSelected() {
+					counts[container]++
+				}
+				if n.ID == targetID {
+					targetContainer = container
+					inMultiselectable = parentCtx.multiselectable
+					hasContainer = true
+				}
+			}
+		}
+		nextCtx, isNew := uiaAdvanceCollection(n, parentCtx)
+		nextContainer := container
+		if isNew {
+			nextContainer = n
+		} else if nextCtx.kind == uiaCollNone {
+			nextContainer = nil
+		}
+		for _, c := range n.Children {
+			walk(c, nextCtx, nextContainer, depth+1)
+		}
+	}
+	walk(root, uiaCollectionContext{}, nil, 0)
+	if hasContainer {
+		selectedCount = counts[targetContainer]
+	}
+	return inMultiselectable, hasContainer, selectedCount
 }

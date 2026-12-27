@@ -1511,8 +1511,8 @@ func TestTimerAndAnimNilDefensivePaths(t *testing.T) {
 	if nilWin.animating() || nilWin.hasDueTimersNow() {
 		t.Fatal("nil Window animating/hasDueTimersNow must be false")
 	}
-	if nilWin.drainDueTimers(time.Now(), nil) {
-		t.Fatal("nil Window drainDueTimers must be false")
+	if nilWin.drainDueTimers(time.Now(), nil) != 0 {
+		t.Fatal("nil Window drainDueTimers must be 0")
 	}
 	var nilPipe *framePipeline
 	if !nilPipe.oracleNow().IsZero() || nilPipe.needsAnimationFrame() {

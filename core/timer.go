@@ -7,9 +7,47 @@ import (
 )
 
 const (
-	maxTimersPerTurn    = 256
-	maxTimersPerAdvance = 1024
+	maxTimersPerTurn            = 256
+	maxTimersPerAdvance         = 1024
+	maxInternalTimersPerTurn    = 512
+	maxInternalTimersPerAdvance = 2048
 )
+
+type internalTimerKind uint8
+
+const (
+	internalTimerScrollbar internalTimerKind = iota
+	internalTimerMotion
+	internalTimerEdgeScroll
+	internalTimerCaretBlink
+	internalTimerTextSelect
+)
+
+type timerLimitMask uint8
+
+const (
+	timerLimitUser timerLimitMask = 1 << iota
+	timerLimitInternal
+)
+
+type timerBudgets struct {
+	user     int
+	internal int
+}
+
+func defaultTurnTimerBudgets() timerBudgets {
+	return timerBudgets{
+		user:     maxTimersPerTurn,
+		internal: maxInternalTimersPerTurn,
+	}
+}
+
+func defaultAdvanceTimerBudgets() timerBudgets {
+	return timerBudgets{
+		user:     maxTimersPerAdvance,
+		internal: maxInternalTimersPerAdvance,
+	}
+}
 
 var (
 	errNoWindowForTimer   = errors.New("core: Cx.After requires a window")
@@ -106,15 +144,45 @@ func timerEntryLess(a, b timerEntry) bool {
 	return a.id < b.id
 }
 
+type internalTimerEntry struct {
+	id          uint64
+	gen         uint64
+	at          time.Time
+	kind        internalTimerKind
+	key         uint64
+	ownerNodeID NodeID
+	fn          func(*Window)
+}
+
+func internalTimerEntryLess(a, b internalTimerEntry) bool {
+	if a.at.Before(b.at) {
+		return true
+	}
+	if b.at.Before(a.at) {
+		return false
+	}
+	return a.id < b.id
+}
+
+type dueTimerChoice uint8
+
+const (
+	dueTimerNone dueTimerChoice = iota
+	dueTimerUser
+	dueTimerInternal
+)
+
 type timerQueue struct {
 	win *Window
 
-	// UI-thread-exclusive min-heap and drain guard.
-	entries            []timerEntry
-	nextID             uint64
-	draining           bool
-	drainNow           time.Time
-	lastWallHitLimitAt time.Time
+	// UI-thread-exclusive min-heaps (user and internal) and drain guard.
+	entries              []timerEntry
+	internalEntries      []internalTimerEntry
+	nextID               uint64
+	draining             bool
+	drainNow             time.Time
+	lastWallHitLimitAt   time.Time
+	lastWallHitLimitMask timerLimitMask
 
 	// Wall-clock driver guarded by mu; never nested with App.postMu.
 	mu        sync.Mutex
@@ -124,22 +192,36 @@ type timerQueue struct {
 	closed    bool
 }
 
-func (q *timerQueue) peek() (timerEntry, bool) {
-	if len(q.entries) == 0 {
-		return timerEntry{}, false
+func (q *timerQueue) peekNextAt() (time.Time, bool) {
+	hasU := len(q.entries) > 0
+	hasI := len(q.internalEntries) > 0
+	switch {
+	case hasU && hasI:
+		if q.entries[0].at.Before(q.internalEntries[0].at) {
+			return q.entries[0].at, true
+		}
+		return q.internalEntries[0].at, true
+	case hasU:
+		return q.entries[0].at, true
+	case hasI:
+		return q.internalEntries[0].at, true
+	default:
+		return time.Time{}, false
 	}
-	return q.entries[0], true
+}
+
+func (q *timerQueue) syncWallTimerIfHeadChanged(prevAt time.Time, hadPrev bool) {
+	nextAt, hasNext := q.peekNextAt()
+	if hadPrev != hasNext || (hasNext && !prevAt.Equal(nextAt)) {
+		q.syncWallTimer()
+	}
 }
 
 func (q *timerQueue) schedule(w *Window, at time.Time, ownerNodeID NodeID, fn func(*Cx)) uint64 {
 	q.win = w
+	prevAt, hadPrev := q.peekNextAt()
 	q.nextID++
 	id := q.nextID
-	hadHead := len(q.entries) > 0
-	var oldHeadID uint64
-	if hadHead {
-		oldHeadID = q.entries[0].id
-	}
 	q.entries = append(q.entries, timerEntry{
 		id:          id,
 		at:          at,
@@ -147,9 +229,47 @@ func (q *timerQueue) schedule(w *Window, at time.Time, ownerNodeID NodeID, fn fu
 		fn:          fn,
 	})
 	q.siftUp(len(q.entries) - 1)
-	if !hadHead || q.entries[0].id != oldHeadID {
-		q.syncWallTimer()
+	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
+	return id
+}
+
+// scheduleInternalTimer schedules or re-arms in place the internal timer keyed
+// by (kind, key), returning the monotonically increasing generation token.
+func (q *timerQueue) scheduleInternalTimer(w *Window, kind internalTimerKind, key uint64, at time.Time, ownerNodeID NodeID, fn func(*Window)) uint64 {
+	q.win = w
+	prevAt, hadPrev := q.peekNextAt()
+	q.nextID++
+	id := q.nextID
+	for i := range q.internalEntries {
+		if q.internalEntries[i].kind != kind || q.internalEntries[i].key != key {
+			continue
+		}
+		q.internalEntries[i] = internalTimerEntry{
+			id:          id,
+			gen:         id,
+			at:          at,
+			kind:        kind,
+			key:         key,
+			ownerNodeID: ownerNodeID,
+			fn:          fn,
+		}
+		if !q.siftDownInternal(i) {
+			q.siftUpInternal(i)
+		}
+		q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
+		return id
 	}
+	q.internalEntries = append(q.internalEntries, internalTimerEntry{
+		id:          id,
+		gen:         id,
+		at:          at,
+		kind:        kind,
+		key:         key,
+		ownerNodeID: ownerNodeID,
+		fn:          fn,
+	})
+	q.siftUpInternal(len(q.internalEntries) - 1)
+	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 	return id
 }
 
@@ -212,24 +332,95 @@ func (q *timerQueue) siftDown(i int) bool {
 	return i > start
 }
 
+func (q *timerQueue) popInternal() internalTimerEntry {
+	top := q.internalEntries[0]
+	last := len(q.internalEntries) - 1
+	q.internalEntries[0] = q.internalEntries[last]
+	q.internalEntries[last] = internalTimerEntry{}
+	q.internalEntries = q.internalEntries[:last]
+	if len(q.internalEntries) > 0 {
+		q.siftDownInternal(0)
+	}
+	return top
+}
+
+func (q *timerQueue) removeInternalAt(idx int) {
+	last := len(q.internalEntries) - 1
+	if idx == last {
+		q.internalEntries[last] = internalTimerEntry{}
+		q.internalEntries = q.internalEntries[:last]
+		return
+	}
+	q.internalEntries[idx] = q.internalEntries[last]
+	q.internalEntries[last] = internalTimerEntry{}
+	q.internalEntries = q.internalEntries[:last]
+	if !q.siftDownInternal(idx) {
+		q.siftUpInternal(idx)
+	}
+}
+
+func (q *timerQueue) siftUpInternal(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !internalTimerEntryLess(q.internalEntries[i], q.internalEntries[parent]) {
+			return
+		}
+		q.internalEntries[i], q.internalEntries[parent] = q.internalEntries[parent], q.internalEntries[i]
+		i = parent
+	}
+}
+
+func (q *timerQueue) siftDownInternal(i int) bool {
+	start := i
+	n := len(q.internalEntries)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && internalTimerEntryLess(q.internalEntries[right], q.internalEntries[left]) {
+			smallest = right
+		}
+		if !internalTimerEntryLess(q.internalEntries[smallest], q.internalEntries[i]) {
+			break
+		}
+		q.internalEntries[i], q.internalEntries[smallest] = q.internalEntries[smallest], q.internalEntries[i]
+		i = smallest
+	}
+	return i > start
+}
+
 func (q *timerQueue) cancelByID(id uint64) {
 	for i := range q.entries {
 		if q.entries[i].id != id {
 			continue
 		}
-		wasHead := i == 0
+		prevAt, hadPrev := q.peekNextAt()
 		q.removeAt(i)
-		if wasHead {
-			q.syncWallTimer()
-		}
+		q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 		return
 	}
+}
+
+func (q *timerQueue) cancelInternalTimer(kind internalTimerKind, key uint64) bool {
+	for i := range q.internalEntries {
+		if q.internalEntries[i].kind != kind || q.internalEntries[i].key != key {
+			continue
+		}
+		prevAt, hadPrev := q.peekNextAt()
+		q.removeInternalAt(i)
+		q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
+		return true
+	}
+	return false
 }
 
 func (q *timerQueue) cancelByOwner(owner NodeID) {
 	if owner == 0 || len(q.entries) == 0 {
 		return
 	}
+	prevAt, hadPrev := q.peekNextAt()
 	kept := 0
 	for i := range q.entries {
 		if q.entries[i].ownerNodeID == owner {
@@ -248,7 +439,33 @@ func (q *timerQueue) cancelByOwner(owner NodeID) {
 	for i := len(q.entries)/2 - 1; i >= 0; i-- {
 		q.siftDown(i)
 	}
-	q.syncWallTimer()
+	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
+}
+
+func (q *timerQueue) cancelInternalByOwner(owner NodeID) {
+	if owner == 0 || len(q.internalEntries) == 0 {
+		return
+	}
+	prevAt, hadPrev := q.peekNextAt()
+	kept := 0
+	for i := range q.internalEntries {
+		if q.internalEntries[i].ownerNodeID == owner {
+			continue
+		}
+		if kept != i {
+			q.internalEntries[kept] = q.internalEntries[i]
+		}
+		kept++
+	}
+	if kept == len(q.internalEntries) {
+		return
+	}
+	clear(q.internalEntries[kept:])
+	q.internalEntries = q.internalEntries[:kept]
+	for i := len(q.internalEntries)/2 - 1; i >= 0; i-- {
+		q.siftDownInternal(i)
+	}
+	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 }
 
 func (q *timerQueue) discardDue(limitNow time.Time) {
@@ -262,12 +479,52 @@ func (q *timerQueue) discardDue(limitNow time.Time) {
 	}
 }
 
+func (q *timerQueue) discardInternalDue(limitNow time.Time) {
+	dropped := false
+	for len(q.internalEntries) > 0 && !q.internalEntries[0].at.After(limitNow) {
+		q.popInternal()
+		dropped = true
+	}
+	if dropped {
+		q.syncWallTimer()
+	}
+}
+
+func (q *timerQueue) discardDueByMask(limitNow time.Time, mask timerLimitMask) {
+	if mask&timerLimitUser != 0 {
+		q.discardDue(limitNow)
+	}
+	if mask&timerLimitInternal != 0 {
+		q.discardInternalDue(limitNow)
+	}
+}
+
+func (q *timerQueue) nextEligibleDue(limitNow time.Time, hitMask timerLimitMask) dueTimerChoice {
+	userDue := hitMask&timerLimitUser == 0 && len(q.entries) > 0 && !q.entries[0].at.After(limitNow)
+	internalDue := hitMask&timerLimitInternal == 0 && len(q.internalEntries) > 0 && !q.internalEntries[0].at.After(limitNow)
+	switch {
+	case userDue && internalDue:
+		// Same timestamp prioritizes internal timers over user timers.
+		if q.entries[0].at.Before(q.internalEntries[0].at) {
+			return dueTimerUser
+		}
+		return dueTimerInternal
+	case internalDue:
+		return dueTimerInternal
+	case userDue:
+		return dueTimerUser
+	default:
+		return dueTimerNone
+	}
+}
+
 func (q *timerQueue) syncWallTimer() {
 	w := q.win
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.manualClock || q.draining {
 		return
 	}
-	if len(q.entries) == 0 {
+	nextAt, ok := q.peekNextAt()
+	if !ok {
 		q.mu.Lock()
 		if q.wallTimer != nil {
 			q.wallTimer.Stop()
@@ -278,7 +535,6 @@ func (q *timerQueue) syncWallTimer() {
 		q.mu.Unlock()
 		return
 	}
-	nextAt := q.entries[0].at
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -326,6 +582,10 @@ func (q *timerQueue) closeAll() {
 
 	clear(q.entries)
 	q.entries = nil
+	clear(q.internalEntries)
+	q.internalEntries = nil
+	q.lastWallHitLimitAt = time.Time{}
+	q.lastWallHitLimitMask = 0
 }
 
 func (q *timerQueue) isCurrentWallEpoch(epoch uint64) bool {
@@ -372,8 +632,8 @@ func (w *Window) hasDueTimersNow() bool {
 	if w == nil || w.closed || w.pipeline == nil {
 		return false
 	}
-	top, ok := w.timers.peek()
-	return ok && !top.at.After(w.currentNow())
+	nextAt, ok := w.timers.peekNextAt()
+	return ok && !nextAt.After(w.currentNow())
 }
 
 func (w *Window) runWallTimerCallback(epoch uint64) {
@@ -387,11 +647,23 @@ func (w *Window) runWallTimerCallback(epoch uint64) {
 	defer w.wakeIfNeedsNextFrame()
 	defer w.timers.syncWallTimer()
 
-	budget := maxTimersPerTurn
+	budgets := defaultTurnTimerBudgets()
 	limitNow := w.currentNow()
-	if w.drainDueTimers(limitNow, &budget) {
+	if hitMask := w.drainDueTimers(limitNow, &budgets); hitMask != 0 {
 		w.timers.lastWallHitLimitAt = limitNow
+		w.timers.lastWallHitLimitMask = hitMask
 	}
+}
+
+func (w *Window) isInternalTimerOwnerLive(ownerNodeID NodeID) bool {
+	if ownerNodeID == 0 {
+		return true
+	}
+	if w == nil || w.pipeline == nil || w.pipeline.tree == nil {
+		return false
+	}
+	n := w.pipeline.tree.arena.resolve(ownerNodeID)
+	return n != nil && n.flags&flagDead == 0
 }
 
 func (w *Window) buildTimerCallbackCx(entry timerEntry) (*Cx, bool) {
@@ -422,18 +694,22 @@ func (w *Window) buildTimerCallbackCx(entry timerEntry) (*Cx, bool) {
 	return &cbCx, true
 }
 
-func (w *Window) drainDueTimers(limitNow time.Time, budget *int) (hitLimit bool) {
+func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitMask timerLimitMask) {
 	if w == nil || w.closed || w.pipeline == nil || w.timers.draining {
-		return false
+		return 0
 	}
-	if top, ok := w.timers.peek(); !ok || top.at.After(limitNow) {
-		return false
+	if nextAt, ok := w.timers.peekNextAt(); !ok || nextAt.After(limitNow) {
+		return 0
+	}
+	if budgets == nil {
+		def := defaultTurnTimerBudgets()
+		budgets = &def
 	}
 	w.timers.draining = true
 	w.timers.drainNow = limitNow
 	defer func() {
-		if hitLimit && !w.closed {
-			w.timers.discardDue(limitNow)
+		if hitMask != 0 && !w.closed {
+			w.timers.discardDueByMask(limitNow, hitMask)
 		}
 		w.timers.draining = false
 		w.timers.drainNow = time.Time{}
@@ -441,24 +717,38 @@ func (w *Window) drainDueTimers(limitNow time.Time, budget *int) (hitLimit bool)
 	}()
 	w.app.withPhase(phaseDraining, func() {
 		for !w.closed && w.app.isAlive() && w.pipeline != nil {
-			top, ok := w.timers.peek()
-			if !ok || top.at.After(limitNow) {
+			switch w.timers.nextEligibleDue(limitNow, hitMask) {
+			case dueTimerNone:
 				return
+			case dueTimerUser:
+				if budgets.user <= 0 {
+					hitMask |= timerLimitUser
+					w.timers.discardDue(limitNow)
+					w.reportWindowError(errTimerLimitExceeded)
+					continue
+				}
+				budgets.user--
+				entry := w.timers.pop()
+				cbCx, ok := w.buildTimerCallbackCx(entry)
+				if !ok || entry.fn == nil {
+					continue
+				}
+				entry.fn(cbCx)
+			case dueTimerInternal:
+				if budgets.internal <= 0 {
+					hitMask |= timerLimitInternal
+					w.timers.discardInternalDue(limitNow)
+					w.reportWindowError(errTimerLimitExceeded)
+					continue
+				}
+				budgets.internal--
+				entry := w.timers.popInternal()
+				if entry.fn == nil || !w.isInternalTimerOwnerLive(entry.ownerNodeID) {
+					continue
+				}
+				entry.fn(w)
 			}
-			if *budget <= 0 {
-				hitLimit = true
-				w.timers.discardDue(limitNow)
-				w.reportWindowError(errTimerLimitExceeded)
-				return
-			}
-			*budget--
-			entry := w.timers.pop()
-			cbCx, ok := w.buildTimerCallbackCx(entry)
-			if !ok || entry.fn == nil {
-				continue
-			}
-			entry.fn(cbCx)
 		}
 	})
-	return hitLimit
+	return hitMask
 }

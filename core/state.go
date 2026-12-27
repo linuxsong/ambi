@@ -621,3 +621,45 @@ func (s *CustomState[T]) Update(fn func(T) T) {
 	s.value = next
 	s.src.notifyChanged()
 }
+
+// UpdateWith replaces the current value with fn(current) under cx's window and
+// App phase guards. An unbound CustomState binds to cx's App only after all
+// cross-app and phase checks pass. Panics if fn is nil.
+func (s *CustomState[T]) UpdateWith(cx *Cx, fn func(cur T) T) {
+	if fn == nil {
+		panic("core: CustomState.UpdateWith requires a non-nil function")
+	}
+	if s == nil {
+		return
+	}
+	var cxApp *App
+	var pipe *framePipeline
+	if cx != nil {
+		cxApp = cx.app
+		if cx.win != nil {
+			if cxApp == nil {
+				cxApp = cx.win.app
+			}
+			pipe = cx.win.pipeline
+		}
+	}
+	if s.src.ownerApp != nil && cxApp != nil {
+		checkOwnerMatch(s.src.ownerApp, cxApp, "CustomState.UpdateWith")
+	}
+	targetApp := cxApp
+	if targetApp == nil {
+		targetApp = s.src.ownerApp
+	}
+	checkWindowRunAllowed(targetApp, pipe, "CustomState.UpdateWith")
+	if s.src.ownerApp == nil && cxApp != nil {
+		s.src.ownerApp = cxApp
+	}
+	tok := pushActiveUIApp(targetApp)
+	defer popActiveUIApp(tok)
+	next := fn(s.value)
+	if s.equal(s.value, next) {
+		return
+	}
+	s.value = next
+	s.src.notifyChanged()
+}

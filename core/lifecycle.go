@@ -472,21 +472,21 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 }
 
 func (p *framePipeline) runFrame() {
-	budget := maxTimersPerTurn
-	_, _ = p.runFrameWithTimerBudget(&budget, false)
+	budgets := defaultTurnTimerBudgets()
+	_, _ = p.runFrameWithTimerBudget(&budgets, false)
 }
 
-func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool) (hitLimit bool, limitNow time.Time) {
+func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressTimers bool) (hitMask timerLimitMask, limitNow time.Time) {
 	if p == nil || p.tree == nil {
-		return false, time.Time{}
+		return 0, time.Time{}
 	}
 	checkFrameStartAllowed(p.tree.app, p, "runFrame")
 	p.prepareFrameRecoveryState()
 	app := p.tree.app
 	completed := false
 	defer func() {
-		if hitLimit && p.win != nil && !p.win.closed {
-			p.win.timers.discardDue(limitNow)
+		if hitMask != 0 && p.win != nil && !p.win.closed {
+			p.win.timers.discardDueByMask(limitNow, hitMask)
 		}
 		if app != nil {
 			app.flushOverflowStateWakes()
@@ -499,14 +499,14 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	}()
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
 		limitNow = p.win.currentNow()
-		hitLimit = p.win.drainDueTimers(limitNow, budget)
+		hitMask = p.win.drainDueTimers(limitNow, budgets)
 		drained := p.win.drainAppWork()
 		if app != nil {
 			app.flushOverflowStateWakes()
 		}
 		if !drained || p.win.closed {
 			completed = true
-			return hitLimit, limitNow
+			return hitMask, limitNow
 		}
 	}
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
@@ -518,7 +518,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 			p.runIdleOracleCheck()
 		}
 		completed = true
-		return hitLimit, limitNow
+		return hitMask, limitNow
 	}
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
@@ -531,7 +531,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 			app.flushOverflowStateWakes()
 		}
 		completed = true
-		return hitLimit, limitNow
+		return hitMask, limitNow
 	}
 	drained := p.win.drainAppWork()
 	if app != nil {
@@ -539,7 +539,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	}
 	if !drained {
 		completed = true
-		return hitLimit, limitNow
+		return hitMask, limitNow
 	}
 	if p.win.input.canDrainPendingInputs() {
 		p.win.drainPendingInputsAtSafeExit()
@@ -549,12 +549,12 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 		}
 		if !drainedAfterInputs {
 			completed = true
-			return hitLimit, limitNow
+			return hitMask, limitNow
 		}
 	}
 	app.notifyResolveWaiters(p.win)
 	completed = true
-	return hitLimit, limitNow
+	return hitMask, limitNow
 }
 
 func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {

@@ -1542,6 +1542,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.anim.clearNode(n.id)
 		if t.win != nil {
 			t.win.timers.cancelByOwner(n.id)
+			t.win.timers.cancelInternalByOwner(n.id)
 			t.win.async.cancelByOwner(n.id)
 		}
 	}

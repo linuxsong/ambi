@@ -757,10 +757,9 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
 	ink = n.bounds
 	hit = n.bounds
-	if rs, _ := n.effectiveResolvedStyle(); rs != nil && rs.set[1]&sShadow != 0 {
-		sh := rs.resolveShadow(nodeTheme)
-		if sh.Color.Resolve(nodeTheme).A > 0 {
-			ink = ink.Union(shadowExtentRect(n.bounds, sh))
+	if rs, _ := n.effectiveResolvedStyle(); rs != nil {
+		if elev := resolveElevation(rs, nodeTheme); elev.shadowSet {
+			ink = ink.Union(shadowExtentRect(n.bounds, elev.shadow))
 		}
 	}
 	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {

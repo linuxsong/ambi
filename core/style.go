@@ -874,45 +874,15 @@ func (s *resolvedStyle) applyMotion(r *resolvedStyle, m uint64) {
 	s.setMotion(v)
 }
 
-func elevationSurfaceIsDark(s *resolvedStyle, th *Theme) bool {
-	if th == nil {
-		th = &lightThemeBase
-	}
-	backdrop := th.Background.Resolve(th)
-	if backdrop.A == 0 {
-		backdrop = ResolvedColor{R: 1, G: 1, B: 1, A: 1}
-	}
-	surface := th.Surface.Resolve(th)
-	if surface.A == 0 {
-		surface = backdrop
-	} else if surface.A < 1 {
-		surface = blendColorOver(surface, backdrop)
-	}
-	if s != nil && s.set[0]&(sBg|sDefaultBg) != 0 {
-		bg := s.resolveBg(th)
-		if bg.A > 0 {
-			if bg.A < 1 {
-				under := surface
-				if s.set[0]&sBg == 0 {
-					under = backdrop
-				}
-				bg = blendColorOver(bg, under)
-			}
-			surface = bg
-		}
-	}
-	return relativeLuminance(surface) < 0.2
-}
-
 // paintCompatible reports whether switching from style a to b can stay on the
 // paint-only fast path without relayout or ink-bounds recomputation.
-// It ignores colorTokens differences and rejects Elevation background changes
-// whose resolved surface crosses the 0.2 relative luminance dark-mode threshold.
+// It ignores colorTokens differences and rejects Elevation changes whose
+// resolved default shadow changes (for example crossing the 0.2 luminance threshold).
 func paintCompatible(a, b *resolvedStyle, th *Theme) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	const allowed = sBg | sBorderC | sCursor | sTextColor | sUnderline
+	const allowed = sBg | sDefaultBg | sBorderC | sCursor | sTextColor | sUnderline
 	ca, cb := *a, *b
 	ca.set[0] &^= allowed
 	cb.set[0] &^= allowed
@@ -935,9 +905,8 @@ func paintCompatible(a, b *resolvedStyle, th *Theme) bool {
 	if ca != cb {
 		return false
 	}
-	if a.set[1]&sElevation != 0 && a.elevationValue() != ElevationNone {
-		bgChanged := (a.set[0]&sBg != b.set[0]&sBg) || a.resolveBg(th) != b.resolveBg(th)
-		if bgChanged && elevationSurfaceIsDark(a, th) != elevationSurfaceIsDark(b, th) {
+	if a.elevationValue() != ElevationNone && a.set[1]&sShadow == 0 {
+		if resolveElevation(a, th).shadow != resolveElevation(b, th).shadow {
 			return false
 		}
 	}

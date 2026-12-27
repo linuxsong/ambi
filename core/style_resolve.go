@@ -400,7 +400,7 @@ func (p *framePipeline) markStaticStyleDirty(
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
-	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
+	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
@@ -713,6 +713,10 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if isPaintOnlyStyleChange(old, next, th) {
+		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
+			p.tree.markDirty(n, dirtyPaint|dirtySummary)
+			return
+		}
 		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
 			p.tree.markDirty(n, dirtyPaint)
 		}
@@ -870,6 +874,10 @@ func styleUsesThemeShadow(rs *resolvedStyle) bool {
 	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
 }
 
+func styleUsesThemeElevation(rs *resolvedStyle) bool {
+	return rs != nil && rs.elevationValue() != ElevationNone
+}
+
 func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs == nil {
 		return false
@@ -877,14 +885,11 @@ func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs.colorTokens != 0 {
 		return true
 	}
-	return styleUsesThemeShadow(rs)
+	return styleUsesThemeShadow(rs) || styleUsesThemeElevation(rs)
 }
 
 func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 	if rs == nil || n.flags&flagStyleHidden != 0 || n.opacity < 1 {
-		return false
-	}
-	if rs.set[0]&(sBg|sDefaultBg) == 0 {
 		return false
 	}
 	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
@@ -897,7 +902,8 @@ func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 			return false
 		}
 	}
-	return rs.resolveBg(th).A >= 1
+	elev := resolveElevation(rs, th)
+	return elev.bgSet && elev.bg.A >= 1
 }
 
 func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {

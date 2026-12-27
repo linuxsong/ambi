@@ -246,6 +246,7 @@ type idIndex struct {
 	semNodeByID      map[string]NodeID
 	prevSemIDByNode  map[NodeID]string
 	duplicateErrors  []error
+	rev              uint64
 	dirty            bool
 }
 
@@ -330,6 +331,7 @@ func (idx *idIndex) reset() {
 	clear(idx.semIDByNode)
 	clear(idx.semNodeByID)
 	clear(idx.prevSemIDByNode)
+	idx.rev = 0
 	idx.dirty = false
 }
 
@@ -345,6 +347,7 @@ func (t *treeStore) rebuildIDIndex() {
 	idx.resetMaps()
 	clear(idx.duplicateErrors)
 	idx.duplicateErrors = idx.duplicateErrors[:0]
+	idx.rev++
 	idx.dirty = false
 
 	root := t.rootNode()
@@ -1202,7 +1205,7 @@ func (t *treeStore) markDepSubscribersInSubtree(ancestor *RenderNode, dep *sourc
 func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub subscriber) {
 	switch s := sub.(type) {
 	case *nodeSubscriber:
-		if s == nil {
+		if s == nil || s.tree != t {
 			return
 		}
 		if s.isRoot {
@@ -1241,7 +1244,14 @@ func (t *treeStore) findEnvDep(parent *envScope, keyID uint32) *sourceCore {
 			return s.dep
 		}
 	}
-	return t.defaultEnvDeps[keyID]
+	switch keyID {
+	case controlSizeEnvKey.id:
+		return t.app.ensureControlSizeDep()
+	case componentStylesEnvKey.id:
+		return t.app.ensureComponentStylesDep()
+	default:
+		return t.defaultEnvDeps[keyID]
+	}
 }
 
 func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
@@ -1536,9 +1546,11 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.anim.clearNode(n.id)
 		if t.win != nil {
 			t.win.timers.cancelByOwner(n.id)
+			t.win.timers.cancelInternalByOwner(n.id)
 			t.win.async.cancelByOwner(n.id)
 		}
 	}
+	delete(t.sem.activeDescHosts, n.id)
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {
 			t.layout.Remove(n.layoutID)

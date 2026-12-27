@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Breaking:** Removed `(*StyleBuilder).ControlSize` in favor of tree-scoped environment propagation via `(*App).SetControlSize`, `WithControlSize`, and `(*Cx).ControlSize`. Migrate callers setting density on styles to wrap subtrees with `WithControlSize` or configure the application default via `(*App).SetControlSize`.
+
 ## [0.1.0-alpha.9] - 2026-12-21
 
 Navigation stack & history, local control density with semantic form/group/card containers, Windows native font fallback, zero-hash candidate-frame truth isolation, smoother high-density chart scrolling, and cross-platform/Metal reliability hardening — zero breaking API changes relative to `v0.1.0-alpha.8`.

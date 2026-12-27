@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -1200,4 +1201,757 @@ func TestSemanticsR1RegressionsAndBranchCoverage(t *testing.T) {
 			t.Fatalf("empty root Resize bounds = %+v, want 800x600", gotB)
 		}
 	})
+}
+
+func findAXByID(n *platform.AXNode, id string) *platform.AXNode {
+	if n == nil || id == "" {
+		return nil
+	}
+	if n.ID == id {
+		return n
+	}
+	for _, ch := range n.Children {
+		if found := findAXByID(ch, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func findSemByLabel(n SemNode, label string) (SemNode, bool) {
+	if !n.Valid() {
+		return SemNode{}, false
+	}
+	if n.Label() == label {
+		return n, true
+	}
+	for d := range n.Descendants() {
+		if d.Label() == label {
+			return d, true
+		}
+	}
+	return SemNode{}, false
+}
+
+func TestRedactSemNodeRareCOWDoesNotMutateOriginalAndPreservesGridCoords(t *testing.T) {
+	t.Parallel()
+
+	anonRef := NewRef()
+	root := Column(
+		// Private node with Range + zero-valued grid coordinates + Level.
+		WithSemantics(
+			NewSemantics().
+				Role(RoleGridCell).
+				Label("Secret cell").
+				Value("top-secret").
+				Description("Private desc").
+				Placeholder("Private ph").
+				Range(1, 10).
+				Index(0).
+				Count(5).
+				RowIndex(0).
+				ColumnIndex(0).
+				RowCount(3).
+				ColumnCount(4).
+				Level(2).
+				Build(),
+			Div().ID("priv-grid").Private(),
+		),
+		// Private node with Range only (no coords, level == 0) must collapse rare to nil after redaction.
+		WithSemantics(
+			NewSemantics().Role(RoleSlider).Label("Secret slider").Range(2, 8).Build(),
+			Div().ID("priv-range-only").Private(),
+		),
+		// Private node without any rare fields (rare == nil).
+		WithSemantics(
+			NewSemantics().Role(RoleTextField).Label("Secret input").Value("pwd").Build(),
+			Div().ID("priv-no-rare").Private(),
+		),
+		// ActiveDescendant host pointing to an anonymous option so anonAXIDByNode is populated.
+		WithSemantics(
+			NewSemantics().Role(RoleComboBox).ActiveDescendant(anonRef).Build(),
+			Div().ID("combo"),
+		),
+		WithSemantics(
+			NewSemantics().Role(RoleOption).Label("AnonOpt").Build(),
+			Div().Ref(anonRef),
+		),
+	)
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	orig := hc.win.pipeline.tree.sem.tree
+	if orig == nil || len(orig.anonAXIDByNode) != 1 {
+		t.Fatalf("expected 1 anonAXIDByNode entry, got %+v", orig.anonAXIDByNode)
+	}
+	red := orig.Redacted()
+	if red == orig {
+		t.Fatal("expected Redacted() to return distinct redacted SemanticTree")
+	}
+	if !maps.Equal(red.anonAXIDByNode, orig.anonAXIDByNode) {
+		t.Fatalf("Redacted() failed to preserve anonAXIDByNode: red=%+v orig=%+v", red.anonAXIDByNode, orig.anonAXIDByNode)
+	}
+
+	// Original node rare must remain unmutated.
+	origGrid, ok := orig.Find("priv-grid")
+	if !ok {
+		t.Fatal("missing priv-grid in original tree")
+	}
+	if minV, maxV, has := origGrid.Range(); !has || minV != 1 || maxV != 10 {
+		t.Fatalf("original priv-grid Range mutated: (%v, %v, %v)", minV, maxV, has)
+	}
+
+	// Redacted grid cell must strip range + text while preserving 0-valued Index/RowIndex/ColumnIndex + Level.
+	redGrid, ok := red.Find("priv-grid")
+	if !ok {
+		t.Fatal("missing priv-grid in redacted tree")
+	}
+	if redGrid.n.rare == origGrid.n.rare {
+		t.Fatal("COW violation: redacted priv-grid shares rare pointer with original")
+	}
+	if _, _, has := redGrid.Range(); has {
+		t.Fatal("redacted priv-grid must clear Range")
+	}
+	if redGrid.Label() != "" || redGrid.Value() != "" || redGrid.Description() != "" || redGrid.Placeholder() != "" {
+		t.Fatal("redacted priv-grid must clear sensitive strings")
+	}
+	if idx, ok := redGrid.Index(); !ok || idx != 0 {
+		t.Fatalf("redacted Index() = (%d, %v), want (0, true)", idx, ok)
+	}
+	if cnt, ok := redGrid.Count(); !ok || cnt != 5 {
+		t.Fatalf("redacted Count() = (%d, %v), want (5, true)", cnt, ok)
+	}
+	if rIdx, ok := redGrid.RowIndex(); !ok || rIdx != 0 {
+		t.Fatalf("redacted RowIndex() = (%d, %v), want (0, true)", rIdx, ok)
+	}
+	if cIdx, ok := redGrid.ColumnIndex(); !ok || cIdx != 0 {
+		t.Fatalf("redacted ColumnIndex() = (%d, %v), want (0, true)", cIdx, ok)
+	}
+	if rCnt, ok := redGrid.RowCount(); !ok || rCnt != 3 {
+		t.Fatalf("redacted RowCount() = (%d, %v), want (3, true)", rCnt, ok)
+	}
+	if cCnt, ok := redGrid.ColumnCount(); !ok || cCnt != 4 {
+		t.Fatalf("redacted ColumnCount() = (%d, %v), want (4, true)", cCnt, ok)
+	}
+	if redGrid.Level() != 2 {
+		t.Fatalf("redacted Level() = %d, want 2", redGrid.Level())
+	}
+
+	// Range-only private node must drop rare to nil after redaction without mutating original.
+	origRange, _ := orig.Find("priv-range-only")
+	redRange, _ := red.Find("priv-range-only")
+	if minV, maxV, has := origRange.Range(); !has || minV != 2 || maxV != 8 {
+		t.Fatalf("original priv-range-only Range mutated: (%v, %v, %v)", minV, maxV, has)
+	}
+	if _, _, has := redRange.Range(); has || redRange.n.rare != nil {
+		t.Fatalf("redacted priv-range-only must have nil rare, got rare=%+v has=%v", redRange.n.rare, has)
+	}
+
+	// Nil-rare private node stays nil-rare safely.
+	redNoRare, _ := red.Find("priv-no-rare")
+	if redNoRare.n.rare != nil || redNoRare.Value() != "" {
+		t.Fatalf("redacted priv-no-rare unexpected state: rare=%+v val=%q", redNoRare.n.rare, redNoRare.Value())
+	}
+
+	// Build-time flagRedacted via ErrorBoundary fallback under Private ancestor:
+	// Range-only node drops rare to nil; Range+Index(0) clears Range while preserving Index(0).
+	ebRoot := Div().Private().Children(
+		ErrorBoundary(
+			func(*Cx) Element { panic("boom-redact") },
+			func(error, func()) Element {
+				return Column(
+					WithSemantics(
+						NewSemantics().Role(RoleSlider).Label("EB-RangeOnly").Range(5, 15).Build(),
+						Div().ID("eb-range-only"),
+					),
+					WithSemantics(
+						NewSemantics().Role(RoleGridCell).Label("EB-RangeAndIdx0").Range(5, 15).Index(0).Build(),
+						Div().ID("eb-range-idx0"),
+					),
+				)
+			},
+		),
+	)
+	hcEB := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 ebRoot,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hcEB.Close()
+
+	ebTree := hcEB.win.pipeline.tree.sem.tree
+	ebRangeOnly, ok := ebTree.Find("eb-range-only")
+	if !ok {
+		t.Fatal("missing eb-range-only in ErrorBoundary fallback")
+	}
+	if _, _, has := ebRangeOnly.Range(); has || ebRangeOnly.n.rare != nil || ebRangeOnly.Label() != "" {
+		t.Fatalf("flagRedacted range-only node must clear Range/Label and nil rare: has=%v rare=%+v label=%q",
+			has, ebRangeOnly.n.rare, ebRangeOnly.Label())
+	}
+	ebRangeIdx, ok := ebTree.Find("eb-range-idx0")
+	if !ok {
+		t.Fatal("missing eb-range-idx0 in ErrorBoundary fallback")
+	}
+	if _, _, has := ebRangeIdx.Range(); has {
+		t.Fatal("flagRedacted Range+Index(0) node must clear Range")
+	}
+	if idx, ok := ebRangeIdx.Index(); !ok || idx != 0 || ebRangeIdx.n.rare == nil {
+		t.Fatalf("flagRedacted Range+Index(0) node must preserve Index(0): idx=(%d,%v) rare=%+v", idx, ok, ebRangeIdx.n.rare)
+	}
+}
+
+func TestAnonymousActiveDescendantCommittedAliasAndIncrementalCache(t *testing.T) {
+	t.Run("zero conflict uses bare base alias, lazy ensureAXExported, SemNode.ID stays empty, and removal clears cache", func(t *testing.T) {
+		optRef := NewRef()
+		attachAD := NewState(true)
+		root := Func(func(cx *Cx) Element {
+			cb := NewSemantics().Role(RoleComboBox)
+			if attachAD.Get(cx) {
+				cb = cb.ActiveDescendant(optRef)
+			}
+			return Column(
+				WithSemantics(cb.Build(), Div().ID("combo")),
+				WithSemantics(NewSemantics().Role(RoleOption).Label("OptA").Build(), Div().Ref(optRef)),
+			)
+		})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		if tree.sem.axEnabled || tree.sem.axRoot != nil {
+			t.Fatal("expected lazy AX export initially disabled")
+		}
+		optNodeID := tree.refs[optRef]
+		wantAlias := anonActiveDescPrefix + tree.ids.pathByID[optNodeID]
+		if strings.HasSuffix(wantAlias, "#2") {
+			t.Fatalf("unexpected #2 suffix on zero-conflict path %q", wantAlias)
+		}
+
+		combo, ok := tree.sem.tree.Find("combo")
+		if !ok || combo.ActiveDescendantID() != wantAlias {
+			t.Fatalf("combo.ActiveDescendantID() = %q, want %q", combo.ActiveDescendantID(), wantAlias)
+		}
+		optSem, ok := findSemByLabel(tree.sem.tree.Root(), "OptA")
+		if !ok || optSem.ID() != "" {
+			t.Fatalf("anonymous target SemNode.ID() = %q, want empty", optSem.ID())
+		}
+		if _, found := tree.sem.tree.Find(wantAlias); found {
+			t.Fatal("SemanticTree.Find must not index anonymous AX alias")
+		}
+
+		// Lazy ensureAXExported projects the committed anonAXIDByNode alias onto AXNode.ID.
+		axRoot := tree.ensureAXExported()
+		axOpt := findAXByID(axRoot, wantAlias)
+		axCombo := findAXByID(axRoot, "combo")
+		if axOpt == nil || axOpt.Label != "OptA" || axCombo == nil || axCombo.ActiveDescendantID != wantAlias {
+			t.Fatalf("lazy AX projection mismatch: axOpt=%+v axCombo=%+v", axOpt, axCombo)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after lazy AX: %v", err)
+		}
+
+		// Detaching ActiveDescendant removes the alias and clears AXNode.ID in sem.cache.
+		attachAD.Set(false)
+		hc.Frame()
+		if len(tree.sem.anonAXIDByNode) != 0 {
+			t.Fatalf("expected empty anonAXIDByNode after detach, got %+v", tree.sem.anonAXIDByNode)
+		}
+		if findAXByID(tree.sem.axRoot, wantAlias) != nil {
+			t.Fatal("stale anonymous AXNode.ID remained in axRoot after ActiveDescendant detach")
+		}
+	})
+
+	t.Run("shared anon target deduplicates across multiple hosts and unrelated export reuses prevAnon map", func(t *testing.T) {
+		optRef := NewRef()
+		btnLabel := NewState("Before")
+		root := Func(func(cx *Cx) Element {
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(optRef).Build(), Div().ID("host-a")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(optRef).Build(), Div().ID("host-b")),
+				WithSemantics(NewSemantics().Role(RoleOption).Label("SharedOpt").Build(), Div().Ref(optRef)),
+				WithSemantics(NewSemantics().Role(RoleButton).Label(btnLabel.Get(cx)).Build(), Div().ID("unrelated-btn")),
+			)
+		})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		_ = tree.ensureAXExported()
+		if len(tree.sem.tree.anonAXIDByNode) != 1 {
+			t.Fatalf("expected deduplicated 1 anon target, got %+v", tree.sem.tree.anonAXIDByNode)
+		}
+		hostA, _ := tree.sem.tree.Find("host-a")
+		hostB, _ := tree.sem.tree.Find("host-b")
+		if hostA.ActiveDescendantID() == "" || hostA.ActiveDescendantID() != hostB.ActiveDescendantID() {
+			t.Fatalf("shared hosts alias mismatch: a=%q b=%q", hostA.ActiveDescendantID(), hostB.ActiveDescendantID())
+		}
+		alias := hostA.ActiveDescendantID()
+		optSemBefore, _ := findSemByLabel(tree.sem.tree.Root(), "SharedOpt")
+		optAXBefore := findAXByID(tree.sem.axRoot, alias)
+
+		// Mutate an unrelated button's label: Phase 4b runs normally, hits maps.Equal(prevAnon, nextAnon) == true,
+		// reuses prevAnon, and keeps the cached anonymous target SemNode & AXNode pointers intact.
+		btnLabel.Set("After")
+		hc.Frame()
+		optSemAfter, _ := findSemByLabel(tree.sem.tree.Root(), "SharedOpt")
+		optAXAfter := findAXByID(tree.sem.axRoot, alias)
+		if optSemAfter != optSemBefore || optAXAfter != optAXBefore {
+			t.Fatal("unrelated semantic export invalidated unchanged anonymous target cache")
+		}
+		btn, _ := tree.sem.tree.Find("unrelated-btn")
+		if btn.Label() != "After" {
+			t.Fatalf("unrelated button label = %q, want After", btn.Label())
+		}
+	})
+
+	t.Run("explicit ID collision plus anon siblings div and div#2 resolve deterministically in O(K)", func(t *testing.T) {
+		ref1, ref2 := NewRef(), NewRef()
+		// End-to-end collision against explicit IDs matching both base and base#2 under full Oracle.
+		root := Column(
+			WithSemantics(NewSemantics().Role(RoleOption).Label("Anon1").Build(), Div().Ref(ref1)),
+			WithSemantics(NewSemantics().Role(RoleOption).Label("Anon2").Build(), Div().Ref(ref2)),
+			WithSemantics(NewSemantics().Role(RoleButton).Label("Collider1").Build(), Div().ID(anonActiveDescPrefix+"~div[1]")),
+			WithSemantics(NewSemantics().Role(RoleButton).Label("Collider2").Build(), Div().ID(anonActiveDescPrefix+"~div[1]#2")),
+			WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(ref1).Build(), Div().ID("host1")),
+			WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(ref2).Build(), Div().ID("host2")),
+		)
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		axRoot := tree.ensureAXExported()
+		p1 := tree.ids.pathByID[tree.refs[ref1]]
+		p2 := tree.ids.pathByID[tree.refs[ref2]]
+		if p1 != "~div[1]" || p2 != "~div[2]" {
+			t.Fatalf("unexpected Track A paths: p1=%q p2=%q", p1, p2)
+		}
+		host1, _ := tree.sem.tree.Find("host1")
+		host2, _ := tree.sem.tree.Find("host2")
+		want1 := anonActiveDescPrefix + "~div[1]#3"
+		want2 := anonActiveDescPrefix + "~div[2]"
+		if host1.ActiveDescendantID() != want1 {
+			t.Fatalf("host1.ActiveDescendantID() = %q, want %q", host1.ActiveDescendantID(), want1)
+		}
+		if host2.ActiveDescendantID() != want2 {
+			t.Fatalf("host2.ActiveDescendantID() = %q, want %q", host2.ActiveDescendantID(), want2)
+		}
+		if findAXByID(axRoot, anonActiveDescPrefix+"~div[1]") == nil ||
+			findAXByID(axRoot, anonActiveDescPrefix+"~div[1]#2") == nil ||
+			findAXByID(axRoot, want1) == nil ||
+			findAXByID(axRoot, want2) == nil {
+			t.Fatal("expected explicit colliders and both anonymous aliases in AX tree")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("collision VerifyIncremental: %v", err)
+		}
+
+		// Oracle paired-binding negative test: swapping two anonymous targets' AXNode.IDs must return mismatch.
+		if err := verifyAXIDUniquenessAndAnonTargets(tree.sem.tree.root, axRoot, tree.sem.tree.anonAXIDByNode); err != nil {
+			t.Fatalf("valid paired tree failed verifyAXIDUniquenessAndAnonTargets: %v", err)
+		}
+		ax1 := findAXByID(axRoot, want1)
+		ax2 := findAXByID(axRoot, want2)
+		ax1.ID, ax2.ID = ax2.ID, ax1.ID
+		swapErr := verifyAXIDUniquenessAndAnonTargets(tree.sem.tree.root, axRoot, tree.sem.tree.anonAXIDByNode)
+		ax1.ID, ax2.ID = ax2.ID, ax1.ID
+		if swapErr == nil {
+			t.Fatal("swapping two anonymous targets' AXNode.IDs must fail paired Oracle check")
+		}
+
+		// Deterministic O(K) reservedBase + taken skip check when two anonymous paths are "div" and "div#2"
+		// and an explicit ID occupies "__ambi_ad:div".
+		id1, id2 := tree.refs[ref1], tree.refs[ref2]
+		origP1, origP2 := tree.ids.pathByID[id1], tree.ids.pathByID[id2]
+		tree.ids.pathByID[id1] = "div"
+		tree.ids.pathByID[id2] = "div#2"
+		tree.ids.semNodeByID[anonActiveDescPrefix+"div"] = tree.ids.semNodeByID["host1"]
+		gotMap := computeAnonActiveDescMap(tree)
+		delete(tree.ids.semNodeByID, anonActiveDescPrefix+"div")
+		tree.ids.pathByID[id1], tree.ids.pathByID[id2] = origP1, origP2
+		if gotMap[id1] != anonActiveDescPrefix+"div#3" || gotMap[id2] != anonActiveDescPrefix+"div#2" {
+			t.Fatalf("reservedBase collision resolution = (%q, %q), want (%q, %q)",
+				gotMap[id1], gotMap[id2], anonActiveDescPrefix+"div#3", anonActiveDescPrefix+"div#2")
+		}
+	})
+
+	t.Run("upstream rebuildIDIndex before Phase 4b breaks early return via idIndex.rev and steady hover is 0 alloc", func(t *testing.T) {
+		refA := NewRef()
+		swapped := NewState(false)
+		hoverStyle := NewStyle().Width(80).Height(24).
+			HoverFunc(func(s *StyleBuilder) { s.Background(RGB(0x224466)) }).Build()
+
+		root := Func(func(cx *Cx) Element {
+			optA := WithSemantics(NewSemantics().Role(RoleOption).Label("A").Build(), Div().Key("kA").Ref(refA))
+			optB := WithSemantics(NewSemantics().Role(RoleOption).Label("B").Build(), Div().Key("kB"))
+			var list Element
+			if swapped.Get(cx) {
+				list = Column(optB, optA)
+			} else {
+				list = Column(optA, optB)
+			}
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refA).Build(), Div().ID("combo")),
+				list,
+				Div().ID("hover-box").Style(hoverStyle),
+			)
+		})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		_ = tree.ensureAXExported()
+		combo1, _ := tree.sem.tree.Find("combo")
+		aliasBefore := combo1.ActiveDescendantID()
+		if aliasBefore == "" {
+			t.Fatal("expected initial anonymous alias")
+		}
+
+		// Reorder keyed anonymous siblings: upstream runSyncFrame/executeFramePipeline calls rebuildIDIndex()
+		// clearing ids.dirty BEFORE runSemanticsExportPhase, so idIndex.rev != lastIDRev must trigger recompute.
+		swapped.Set(true)
+		hc.Frame()
+		combo2, _ := tree.sem.tree.Find("combo")
+		aliasAfter := combo2.ActiveDescendantID()
+		if aliasAfter == "" || aliasAfter == aliasBefore {
+			t.Fatalf("anonymous sibling reorder failed to refresh alias: before=%q after=%q", aliasBefore, aliasAfter)
+		}
+		if axTarget := findAXByID(tree.sem.axRoot, aliasAfter); axTarget == nil || axTarget.Label != "A" {
+			t.Fatalf("reordered target AXNode missing or stale: %+v", axTarget)
+		}
+
+		// Steady-state pure hover paint frame must hit early return with 0 allocs in runSemanticsExportPhase.
+		hoverNode := tree.arena.resolve(tree.ids.semNodeByID["hover-box"])
+		if hoverNode == nil {
+			t.Fatal("missing hover-box node")
+		}
+		pipe := hc.win.pipeline
+		allocs := testing.AllocsPerRun(50, func() {
+			hoverNode.flags ^= flagHasHover
+			tree.markDirty(hoverNode, dirtyPaint)
+			pipe.runSemanticsExportPhase(tree.rootNode(), 300, 200, false)
+		})
+		if allocs != 0 {
+			t.Fatalf("steady hover paint runSemanticsExportPhase allocated %.1f allocs/op, want 0", allocs)
+		}
+	})
+
+	t.Run("visibility pruning, self ExcludeDescendants, Button text absorption, and Overlay independent layer", func(t *testing.T) {
+		// Case 1: hidden host (style Hidden / semHidden / Opacity(0)) must not create ghost alias.
+		for _, tc := range []struct {
+			name string
+			wrap func(Element) Element
+		}{
+			{"style Hidden", func(el Element) Element { return Div(el).Style(NewStyle().Hidden(true).Build()) }},
+			{"semHidden", func(el Element) Element {
+				return WithSemantics(NewSemantics().Hidden(true).Build(), Div(el))
+			}},
+			{"opacity zero", func(el Element) Element { return Div(el).Style(NewStyle().Opacity(0).Build()) }},
+		} {
+			t.Run("hidden host "+tc.name, func(t *testing.T) {
+				targetRef := NewRef()
+				root := Column(
+					tc.wrap(WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(targetRef).Build(), Div().ID("hid-host"))),
+					WithSemantics(NewSemantics().Role(RoleOption).Label("VisibleOpt").Build(), Div().Ref(targetRef)),
+				)
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Width:                300,
+					Height:               200,
+					Root:                 root,
+					VerifyIncremental:    true,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+				_ = hc.win.pipeline.tree.ensureAXExported()
+				if len(hc.win.pipeline.tree.sem.tree.anonAXIDByNode) != 0 {
+					t.Fatalf("hidden host created ghost alias: %+v", hc.win.pipeline.tree.sem.tree.anonAXIDByNode)
+				}
+			})
+		}
+
+		// Case 2: target pruned by ancestor semHidden/opacity==0/ExcludeDescendants vs self ExcludeDescendants allowed vs Button text absorbed.
+		refAncSemHidden := NewRef()
+		refAncOpZero := NewRef()
+		refAncExcl := NewRef()
+		refSelfExcl := NewRef()
+		refBtnText := NewRef()
+		refOvOpt := NewRef()
+		showOv := NewState(true)
+
+		root := Func(func(cx *Cx) Element {
+			var ov Element
+			if showOv.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return WithSemantics(NewSemantics().Role(RoleOption).Label("OvAnonOpt").Build(), Div().Ref(refOvOpt))
+					},
+				})
+			}
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refAncSemHidden).Build(), Div().ID("h-semhid")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refAncOpZero).Build(), Div().ID("h-op0")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refAncExcl).Build(), Div().ID("h-ancexcl")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refSelfExcl).Build(), Div().ID("h-selfexcl")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refBtnText).Build(), Div().ID("h-btntxt")),
+				WithSemantics(NewSemantics().Role(RoleComboBox).ActiveDescendant(refOvOpt).Build(), Div().ID("h-ov")),
+
+				WithSemantics(NewSemantics().Hidden(true).Build(), Div(
+					WithSemantics(NewSemantics().Role(RoleOption).Label("T1").Build(), Div().Ref(refAncSemHidden)),
+				)),
+				Div(
+					WithSemantics(NewSemantics().Role(RoleOption).Label("T2").Build(), Div().Ref(refAncOpZero)),
+					// Overlay hosted under opacity==0 parent starts an independent layer!
+					ov,
+				).Style(NewStyle().Opacity(0).Build()),
+				WithSemantics(NewSemantics().Role(RoleGroup).ExcludeDescendants(true).Build(), Div(
+					WithSemantics(NewSemantics().Role(RoleOption).Label("T3").Build(), Div().Ref(refAncExcl)),
+				)),
+				WithSemantics(NewSemantics().Role(RoleOption).Label("SelfExclOpt").ExcludeDescendants(true).Build(),
+					Div(Text("pruned-child")).Ref(refSelfExcl),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Build(), Div(
+					Text("Absorbed").Ref(refBtnText),
+				)),
+			)
+		})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Root:                 root,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		_ = tree.ensureAXExported()
+		for _, id := range []string{"h-semhid", "h-op0", "h-ancexcl", "h-btntxt"} {
+			n, _ := tree.sem.tree.Find(id)
+			if n.ActiveDescendantID() != "" {
+				t.Fatalf("%s must have empty ActiveDescendantID, got %q", id, n.ActiveDescendantID())
+			}
+		}
+		hSelfExcl, _ := tree.sem.tree.Find("h-selfexcl")
+		hOv, _ := tree.sem.tree.Find("h-ov")
+		if hSelfExcl.ActiveDescendantID() == "" {
+			t.Fatal("target with own ExcludeDescendants(true) must receive anonymous alias")
+		}
+		if hOv.ActiveDescendantID() == "" {
+			t.Fatal("overlay anonymous option under opacity==0 parent must receive anonymous alias")
+		}
+		if len(tree.sem.tree.anonAXIDByNode) != 2 {
+			t.Fatalf("expected exactly 2 anonAXIDByNode entries, got %+v", tree.sem.tree.anonAXIDByNode)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental with active overlay: %v", err)
+		}
+
+		// Close overlay: overlay alias must disappear cleanly.
+		showOv.Set(false)
+		hc.Frame()
+		hOvClosed, _ := tree.sem.tree.Find("h-ov")
+		if hOvClosed.ActiveDescendantID() != "" || len(tree.sem.tree.anonAXIDByNode) != 1 {
+			t.Fatalf("closing overlay left stale alias: ad=%q map=%+v", hOvClosed.ActiveDescendantID(), tree.sem.tree.anonAXIDByNode)
+		}
+	})
+}
+
+func TestRoleTooltipLabelBoundary(t *testing.T) {
+	t.Parallel()
+
+	root := WithSemantics(NewSemantics().Role(RoleButton).Build(),
+		Div(
+			Text("Save"),
+			WithSemantics(NewSemantics().Role(RoleTooltip).Build(),
+				Div().ID("tip").Child(Text("Shortcut Ctrl+S")),
+			),
+		).ID("save-btn"),
+	)
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	btn, ok := tree.sem.tree.Find("save-btn")
+	if !ok {
+		t.Fatal("missing save-btn")
+	}
+	if btn.Label() != "Save" {
+		t.Fatalf("Button.Label() = %q, want %q (RoleTooltip must stop collectText)", btn.Label(), "Save")
+	}
+
+	tip, ok := tree.sem.tree.Find("tip")
+	if !ok {
+		t.Fatal("missing tooltip node")
+	}
+	if tip.Role() != RoleTooltip {
+		t.Fatalf("tip.Role() = %q, want %q", tip.Role(), RoleTooltip)
+	}
+	// RoleTooltip is not a label-text control role, so its own Label stays empty while its child Text exports.
+	if tip.Label() != "" {
+		t.Fatalf("RoleTooltip must not absorb child text into Label, got %q", tip.Label())
+	}
+	if tip.ChildCount() != 1 || tip.Child(0).Role() != RoleText || tip.Child(0).Label() != "Shortcut Ctrl+S" {
+		t.Fatalf("RoleTooltip must reset inLabelScope and export child Text, got children=%d", tip.ChildCount())
+	}
+}
+
+func TestSemanticsFlagBitOwnershipAndHighBitHashOracle(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver safety on new SemanticsBuilder methods.
+	var nilBuilder *SemanticsBuilder
+	if nilBuilder.Editable(true) != nil || nilBuilder.HighlightableSuggestion(true) != nil || nilBuilder.GridView(true) != nil {
+		t.Fatal("nil SemanticsBuilder mutators must return nil")
+	}
+
+	// Copy-on-write after Build + outer override in WithSemantics.
+	b := NewSemantics().Role(RoleComboBox).Editable(true)
+	s1 := b.Build()
+	s2 := b.Editable(false).HighlightableSuggestion(true).GridView(true).Build()
+	if !s1.spec.editable || s1.spec.highlightableSuggestion || s1.spec.gridView {
+		t.Fatal("SemanticsBuilder COW violated for new flags")
+	}
+	if s2.spec.editable || !s2.spec.highlightableSuggestion || !s2.spec.gridView {
+		t.Fatal("SemanticsBuilder post-Build mutation mismatch")
+	}
+
+	editableSt := NewState(false)
+	suggSt := NewState(false)
+	gridSt := NewState(false)
+
+	root := Func(func(cx *Cx) Element {
+		inner := NewSemantics().Role(RoleOption).Editable(true).HighlightableSuggestion(true).GridView(true).Build()
+		outer := NewSemantics().
+			Editable(editableSt.Get(cx)).
+			HighlightableSuggestion(suggSt.Get(cx)).
+			GridView(gridSt.Get(cx)).
+			Build()
+		return WithSemantics(outer, WithSemantics(inner, Div().ID("flags-node")))
+	})
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               200,
+		Root:                 root,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	_ = tree.ensureAXExported()
+
+	checkFlags := func(wantEditable, wantSugg, wantGrid bool) (uint64, uint64, uint64) {
+		t.Helper()
+		sn, ok := tree.sem.tree.Find("flags-node")
+		if !ok {
+			t.Fatal("missing flags-node")
+		}
+		if sn.Editable() != wantEditable || sn.Multiline() || sn.HighlightableSuggestion() != wantSugg || sn.GridView() != wantGrid {
+			t.Fatalf("SemNode flags=(ed=%v ml=%v hs=%v gv=%v), want (%v, false, %v, %v)",
+				sn.Editable(), sn.Multiline(), sn.HighlightableSuggestion(), sn.GridView(),
+				wantEditable, wantSugg, wantGrid)
+		}
+		ax := findAXByID(tree.sem.axRoot, "flags-node")
+		if ax == nil || ax.Editable != wantEditable || ax.Multiline || ax.HighlightableSuggestion != wantSugg || ax.GridView != wantGrid || ax.Scroller {
+			t.Fatalf("AXNode flags mismatch: %+v", ax)
+		}
+		bridge := projectAXToBridge(ax)
+		if bridge.Editable != wantEditable || bridge.Multiline || bridge.HighlightableSuggestion != wantSugg || bridge.GridView != wantGrid || bridge.Scroller {
+			t.Fatalf("AccessibilityNode bridge flags mismatch: %+v", bridge)
+		}
+		return tree.sem.semHash, tree.sem.axHash, tree.sem.tree.Rev()
+	}
+
+	sh0, ah0, rev0 := checkFlags(false, false, false)
+
+	// Toggle bit 13 (Editable), bit 16 (HighlightableSuggestion), bit 17 (GridView):
+	// each must alter both semHash and axHash and bump Rev (proving uint32 hashing without 16-bit truncation).
+	editableSt.Set(true)
+	hc.Frame()
+	sh1, ah1, rev1 := checkFlags(true, false, false)
+	if sh1 == sh0 || ah1 == ah0 || rev1 <= rev0 {
+		t.Fatalf("Editable toggle failed to update hashes/rev: sem=%x/%x ax=%x/%x rev=%d/%d", sh0, sh1, ah0, ah1, rev0, rev1)
+	}
+
+	suggSt.Set(true)
+	hc.Frame()
+	sh2, ah2, rev2 := checkFlags(true, true, false)
+	if sh2 == sh1 || ah2 == ah1 || rev2 <= rev1 {
+		t.Fatalf("HighlightableSuggestion (bit 16) toggle failed to update hashes/rev: sem=%x/%x ax=%x/%x rev=%d/%d", sh1, sh2, ah1, ah2, rev1, rev2)
+	}
+
+	gridSt.Set(true)
+	hc.Frame()
+	sh3, ah3, rev3 := checkFlags(true, true, true)
+	if sh3 == sh2 || ah3 == ah2 || rev3 <= rev2 {
+		t.Fatalf("GridView (bit 17) toggle failed to update hashes/rev: sem=%x/%x ax=%x/%x rev=%d/%d", sh2, sh3, ah2, ah3, rev2, rev3)
+	}
+
+	// Verify semFlagScroller (bit 15) is excluded from computeSemHash yet included in computeAXHash,
+	// computeAXHashStandalone, and buildAXNodeWithChildren.
+	baseSN := &semNode{nodeID: 7, id: "sc", role: RoleScrollArea, flags: semFlagEditable}
+	scrollSN := &semNode{nodeID: 7, id: "sc", role: RoleScrollArea, flags: semFlagEditable | semFlagScroller}
+	var sb semBuilder
+	if sb.computeSemHash(baseSN, nil) != sb.computeSemHash(scrollSN, nil) {
+		t.Fatal("computeSemHash must mask out semFlagScroller")
+	}
+	baseAXH := sb.computeAXHash(baseSN, nil)
+	scrollAXH := sb.computeAXHash(scrollSN, nil)
+	if baseAXH == scrollAXH {
+		t.Fatal("computeAXHash must include semFlagScroller")
+	}
+	standaloneH, _ := computeAXHashStandalone(nil, scrollSN, nil, nil)
+	if standaloneH != scrollAXH {
+		t.Fatalf("computeAXHashStandalone (0x%x) != computeAXHash (0x%x)", standaloneH, scrollAXH)
+	}
+	axScroll := buildAXNodeWithChildren(scrollSN, nil, nil)
+	if !axScroll.Scroller || !axScroll.Editable {
+		t.Fatalf("buildAXNodeWithChildren failed to map Scroller/Editable: %+v", axScroll)
+	}
 }

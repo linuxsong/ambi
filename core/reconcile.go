@@ -1378,7 +1378,7 @@ func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envSc
 		if i < len(old) {
 			removed = append(removed, old[i].scope.dep)
 		}
-		// Notify consumers reading the shadowed key from curParent (or defaultEnvDeps when unset).
+		// Notify consumers reading the shadowed key from curParent (or App-level / defaultEnvDeps when unset).
 		if shadowed := t.findEnvDep(curParent, spec.keyID); shadowed != nil {
 			t.markDepSubscribersInSubtree(n, shadowed)
 		}

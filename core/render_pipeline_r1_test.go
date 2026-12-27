@@ -678,25 +678,4 @@ func TestR1IndividualInheritanceChannelWithdrawals(t *testing.T) {
 			tc.check(t, app, leaf, false)
 		})
 	}
-
-	t.Run("ControlSize diffInheritedMask and inheritFromCleanNode", func(t *testing.T) {
-		compact := NewStyle().ControlSize(ControlSizeCompact).Build()
-		large := NewStyle().ControlSize(ControlSizeLarge).Build()
-		if mask := diffInheritedMask(nil, false, Color{}, &compact.spec.core, false, Color{}); mask&inhControlSize == 0 {
-			t.Fatalf("expected inhControlSize on set, got %#x", mask)
-		}
-		if mask := diffInheritedMask(&compact.spec.core, false, Color{}, &large.spec.core, false, Color{}); mask&inhControlSize == 0 {
-			t.Fatalf("expected inhControlSize on change, got %#x", mask)
-		}
-		if mask := diffInheritedMask(&large.spec.core, false, Color{}, nil, false, Color{}); mask&inhControlSize == 0 {
-			t.Fatalf("expected inhControlSize on withdrawal, got %#x", mask)
-		}
-		_, tree, pipe := newTestPipeline()
-		rootEl := Div(Text("cs")).Style(compact)
-		pipe.runSyncFrame(rootEl, 200, 100, 1)
-		got := inheritFromCleanNode(tree.rootNode(), baseInheritedStyleCtx(LightTheme(), LayoutDirectionLeftToRight))
-		if got.controlSize != ControlSizeCompact {
-			t.Fatalf("inheritFromCleanNode controlSize = %v, want ControlSizeCompact", got.controlSize)
-		}
-	})
 }

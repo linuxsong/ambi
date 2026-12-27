@@ -2616,9 +2616,6 @@ func diffInheritedStyleCtx(oldCtx, nextCtx inheritedStyleCtx, hadOld bool) inher
 	if oldCtx.inErrorFallback != nextCtx.inErrorFallback {
 		m |= inhFallback
 	}
-	if oldCtx.controlSize != nextCtx.controlSize {
-		m |= inhControlSize
-	}
 	return m
 }
 

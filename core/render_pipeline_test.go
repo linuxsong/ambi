@@ -358,7 +358,6 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 			LineHeight(1.6).
 			Mono().
 			TextAlign(End).
-			ControlSize(ControlSizeCompact).
 			Build()
 
 		build := func(cx *Cx) Element {

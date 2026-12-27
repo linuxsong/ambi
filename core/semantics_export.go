@@ -1,9 +1,11 @@
 package core
 
 import (
+	"cmp"
 	"encoding/binary"
 	"hash/maphash"
 	"iter"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -37,7 +39,12 @@ const (
 	semHasColumnCount
 )
 
-type semNodeFlags uint16
+const semRarePresentMask = semHasRange | semHasIndex | semHasCount |
+	semHasRowIndex | semHasColumnIndex | semHasRowCount | semHasColumnCount
+
+const anonActiveDescPrefix = "__ambi_ad:"
+
+type semNodeFlags uint32
 
 const (
 	semFlagDisabled semNodeFlags = 1 << iota
@@ -53,6 +60,11 @@ const (
 	semFlagMultiselectable
 	semFlagLiveAtomic
 	semFlagExpandedVal
+	semFlagEditable
+	semFlagMultiline // reserved; always false in M1.6-prep-a
+	semFlagScroller  // reserved; always false in M1.6-prep-a
+	semFlagHighlightableSuggestion
+	semFlagGridView
 )
 
 type semActionMask uint16
@@ -231,6 +243,19 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 	return out
 }
 
+type semNodeRare struct {
+	minVal      float64
+	maxVal      float64
+	level       int
+	index       int
+	count       int
+	rowIndex    int
+	columnIndex int
+	rowCount    int
+	columnCount int
+}
+
+// semNode is the immutable exported semantic tree node (200 B / ptrdata 184 B on 64-bit).
 type semNode struct {
 	nodeID             NodeID
 	id                 string
@@ -243,19 +268,10 @@ type semNode struct {
 	activeDescendantID string
 
 	bounds Rect
-	minVal float64
-	maxVal float64
+	rare   *semNodeRare
 
-	level       int
-	index       int
-	count       int
-	rowIndex    int
-	columnIndex int
-	rowCount    int
-	columnCount int
-
-	present    semFieldPresence
 	flags      semNodeFlags
+	present    semFieldPresence
 	actionMask semActionMask
 
 	checked       TriState
@@ -265,6 +281,13 @@ type semNode struct {
 	live          LivePoliteness
 
 	children []*semNode
+}
+
+func (n *semNode) ensureRare() *semNodeRare {
+	if n.rare == nil {
+		n.rare = &semNodeRare{}
+	}
+	return n.rare
 }
 
 func (n *semNode) isPrivate() bool {
@@ -351,10 +374,10 @@ func (s SemNode) Placeholder() string {
 
 // Range returns the numeric [min, max] range bounds and whether a range is set.
 func (s SemNode) Range() (minVal, maxVal float64, ok bool) {
-	if s.n == nil || s.n.present&semHasRange == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasRange == 0 {
 		return 0, 0, false
 	}
-	return s.n.minVal, s.n.maxVal, true
+	return s.n.rare.minVal, s.n.rare.maxVal, true
 }
 
 // Bounds returns the logical window-space bounds of s.
@@ -429,10 +452,10 @@ func (s SemNode) LiveAtomic() bool {
 
 // Level returns the 1-based heading or hierarchy depth (0 when unset).
 func (s SemNode) Level() int {
-	if s.n == nil {
+	if s.n == nil || s.n.rare == nil {
 		return 0
 	}
-	return s.n.level
+	return s.n.rare.level
 }
 
 // Disabled reports whether s is disabled.
@@ -470,52 +493,73 @@ func (s SemNode) Multiselectable() bool {
 	return s.n != nil && s.n.flags&semFlagMultiselectable != 0
 }
 
+// Editable reports whether s is directly text-editable.
+func (s SemNode) Editable() bool {
+	return s.n != nil && s.n.flags&semFlagEditable != 0
+}
+
+// Multiline reports whether s is a multiline text input.
+// Reserved in M1.6-prep-a; always returns false until multiline editable wiring lands.
+func (s SemNode) Multiline() bool {
+	return s.n != nil && s.n.flags&semFlagMultiline != 0
+}
+
+// HighlightableSuggestion reports whether s is a highlightable completion/combobox suggestion.
+func (s SemNode) HighlightableSuggestion() bool {
+	return s.n != nil && s.n.flags&semFlagHighlightableSuggestion != 0
+}
+
+// GridView reports whether s participates in grid-view layout semantics.
+func (s SemNode) GridView() bool {
+	return s.n != nil && s.n.flags&semFlagGridView != 0
+}
+
 // Index returns the 0-based position in set and whether it is present.
 func (s SemNode) Index() (int, bool) {
-	if s.n == nil || s.n.present&semHasIndex == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasIndex == 0 {
 		return 0, false
 	}
-	return s.n.index, true
+	return s.n.rare.index, true
 }
 
 // Count returns the collection size and whether it is present.
 func (s SemNode) Count() (int, bool) {
-	if s.n == nil || s.n.present&semHasCount == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasCount == 0 {
 		return 0, false
 	}
-	return s.n.count, true
+	return s.n.rare.count, true
 }
 
 // RowIndex returns the 0-based row index and whether it is present.
 func (s SemNode) RowIndex() (int, bool) {
-	if s.n == nil || s.n.present&semHasRowIndex == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasRowIndex == 0 {
 		return 0, false
 	}
-	return s.n.rowIndex, true
+	return s.n.rare.rowIndex, true
 }
 
 // ColumnIndex returns the 0-based column index and whether it is present.
 func (s SemNode) ColumnIndex() (int, bool) {
-	if s.n == nil || s.n.present&semHasColumnIndex == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasColumnIndex == 0 {
 		return 0, false
 	}
-	return s.n.columnIndex, true
+	return s.n.rare.columnIndex, true
 }
 
 // RowCount returns the row count and whether it is present.
 func (s SemNode) RowCount() (int, bool) {
-	if s.n == nil || s.n.present&semHasRowCount == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasRowCount == 0 {
 		return 0, false
 	}
-	return s.n.rowCount, true
+	return s.n.rare.rowCount, true
 }
 
 // ColumnCount returns the column count and whether it is present.
 func (s SemNode) ColumnCount() (int, bool) {
-	if s.n == nil || s.n.present&semHasColumnCount == 0 {
+	if s.n == nil || s.n.rare == nil || s.n.present&semHasColumnCount == 0 {
 		return 0, false
 	}
-	return s.n.columnCount, true
+	return s.n.rare.columnCount, true
 }
 
 // ActionCount returns the number of enabled semantic actions on s.
@@ -698,6 +742,7 @@ type SemanticTree struct {
 	root           *semNode
 	rev            uint64
 	byID           map[string]*semNode
+	anonAXIDByNode map[NodeID]string
 	needsRedaction bool
 	redactedOnce   sync.Once
 	redacted       *SemanticTree
@@ -750,6 +795,7 @@ func (t *SemanticTree) Redacted() *SemanticTree {
 			root:           redRoot,
 			rev:            t.rev,
 			byID:           redByID,
+			anonAXIDByNode: t.anonAXIDByNode,
 			needsRedaction: false,
 		}
 	})
@@ -762,6 +808,19 @@ func (t *SemanticTree) String() string {
 		return ""
 	}
 	return SemNode{n: t.root}.String()
+}
+
+func cloneRareForRedaction(r *semNodeRare, present semFieldPresence) *semNodeRare {
+	if r == nil {
+		return nil
+	}
+	cloned := *r
+	cloned.minVal = 0
+	cloned.maxVal = 0
+	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 {
+		return nil
+	}
+	return &cloned
 }
 
 func redactSemNode(n *semNode) *semNode {
@@ -793,8 +852,7 @@ func redactSemNode(n *semNode) *semNode {
 		cp.valueText = ""
 		cp.description = ""
 		cp.placeholder = ""
-		cp.minVal = 0
-		cp.maxVal = 0
+		cp.rare = cloneRareForRedaction(n.rare, cp.present)
 		cp.present &^= semHasRange
 	} else if cp.role == RoleWebView {
 		cp.value = ""
@@ -839,16 +897,19 @@ type semOut struct {
 }
 
 type semExportState struct {
-	dirty     bool
-	axEnabled bool
-	cache     map[NodeID]*semOut
-	tree      *SemanticTree
-	axRoot    *platform.AXNode
-	semHash   uint64
-	axHash    uint64
-	rev       uint64
-	lastViewW float32
-	lastViewH float32
+	dirty           bool
+	axEnabled       bool
+	cache           map[NodeID]*semOut
+	tree            *SemanticTree
+	axRoot          *platform.AXNode
+	semHash         uint64
+	axHash          uint64
+	rev             uint64
+	lastIDRev       uint64
+	lastViewW       float32
+	lastViewH       float32
+	activeDescHosts map[NodeID]struct{}
+	anonAXIDByNode  map[NodeID]string
 }
 
 func (s *semExportState) reset() {
@@ -864,8 +925,26 @@ func (s *semExportState) reset() {
 	s.semHash = 0
 	s.axHash = 0
 	s.rev = 0
+	s.lastIDRev = 0
 	s.lastViewW = 0
 	s.lastViewH = 0
+	clear(s.activeDescHosts)
+	s.activeDescHosts = nil
+	s.anonAXIDByNode = nil
+}
+
+func (t *treeStore) setActiveDescHost(id NodeID, has bool) {
+	if t == nil || !id.Valid() {
+		return
+	}
+	if has {
+		if t.sem.activeDescHosts == nil {
+			t.sem.activeDescHosts = make(map[NodeID]struct{})
+		}
+		t.sem.activeDescHosts[id] = struct{}{}
+		return
+	}
+	delete(t.sem.activeDescHosts, id)
 }
 
 type semPruneReason uint8
@@ -930,8 +1009,8 @@ func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReaso
 }
 
 // resolveActiveDescendantID resolves ref against the single source of truth:
-// treeStore.refs + liveness + Track B treeStore.ids.semIDByNode (requires
-// !t.ids.dirty).
+// treeStore.refs + liveness + Track B treeStore.ids.semIDByNode, falling back
+// to the committed anonymous alias table t.sem.anonAXIDByNode (requires !t.ids.dirty).
 func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
 	if t == nil || ref == nil || len(t.refs) == 0 {
 		return ""
@@ -944,7 +1023,23 @@ func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
 	if target == nil || target.flags&flagDead != 0 {
 		return ""
 	}
-	return t.ids.semIDByNode[target.id]
+	if id := t.ids.semIDByNode[target.id]; id != "" {
+		return id
+	}
+	return t.sem.anonAXIDByNode[target.id]
+}
+
+func effectiveAXID(sn *semNode, anonMap map[NodeID]string) string {
+	if sn == nil {
+		return ""
+	}
+	if sn.id != "" {
+		return sn.id
+	}
+	if len(anonMap) == 0 || !sn.nodeID.Valid() {
+		return ""
+	}
+	return anonMap[sn.nodeID]
 }
 
 func overlaySemAncCtx(t *treeStore, ovNode *RenderNode) semAncCtx {
@@ -956,7 +1051,7 @@ func overlaySemAncCtx(t *treeStore, ovNode *RenderNode) semAncCtx {
 func semanticLabelBoundary(n *RenderNode) bool {
 	role := exportSemanticRole(n)
 	switch role {
-	case RoleDocument, RoleArticle, RoleParagraph, RoleBlockquote, RoleListItem, RoleCode, RoleStatus, RoleAlert, RoleList:
+	case RoleDocument, RoleArticle, RoleParagraph, RoleBlockquote, RoleListItem, RoleCode, RoleStatus, RoleAlert, RoleList, RoleTooltip:
 		return true
 	default:
 	}
@@ -1070,11 +1165,193 @@ func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc s
 		nodeHasContextMenuHandler(n)
 }
 
+func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
+	childAnc := semAncCtx{
+		opacityZero:      advanceOpacityZero(n, anc.opacityZero),
+		semHidden:        anc.semHidden || nodeSemHidden(n),
+		excludeDesc:      false,
+		inLabelScope:     anc.inLabelScope,
+		blockedByOverlay: anc.blockedByOverlay,
+	}
+	if exportSelf {
+		effRole := expRole
+		if effRole == RoleNone {
+			effRole = RoleGroup
+		}
+		if isLabelTextControlRole(effRole) {
+			childAnc.inLabelScope = true
+		} else if semanticLabelBoundary(n) {
+			childAnc.inLabelScope = false
+		}
+	}
+	return childAnc
+}
+
+// canExportSemNode checks whether n will be exported by exportNode using the
+// exact same layer-boundary, visibility, label-scope, and strict-ancestor
+// ExcludeDescendants rules (allowing n itself to set ExcludeDescendants(true)).
+func canExportSemNode(t *treeStore, n *RenderNode) bool {
+	if t == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+		return false
+	}
+	if t.ids.pathByID[n.id] == "" {
+		return false
+	}
+	var chainBuf [16]*RenderNode
+	chain := chainBuf[:0]
+	var anc semAncCtx
+	reachedLayerTop := false
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.flags&flagDead != 0 {
+			return false
+		}
+		if cur.isOverlayHost() {
+			if _, ok := isActiveVisibleOverlayHost(cur); !ok || !slices.Contains(t.overlays, cur.id) {
+				return false
+			}
+			anc = overlaySemAncCtx(t, cur)
+			reachedLayerTop = true
+			break
+		}
+		chain = append(chain, cur)
+	}
+	if !reachedLayerTop {
+		if len(chain) == 0 || chain[len(chain)-1] != t.rootNode() {
+			return false
+		}
+		anc = semAncCtx{blockedByOverlay: activeModalNode(t) != nil}
+	}
+	for i, node := range slices.Backward(chain) {
+		if node.flags&(flagDead|flagHidden) != 0 {
+			return false
+		}
+		if advanceOpacityZero(node, anc.opacityZero) || anc.semHidden || nodeSemHidden(node) {
+			return false
+		}
+		semID := t.ids.semIDByNode[node.id]
+		expRole := exportSemanticRole(node)
+		exportSelf := nodeShouldExportToSem(node, semID, expRole, anc)
+		if i == 0 {
+			return exportSelf
+		}
+		if nodeSemExcludeDescendants(node) {
+			return false
+		}
+		anc = advanceSemAncCtx(node, anc, exportSelf, expRole)
+	}
+	return false
+}
+
+type anonActiveDescTarget struct {
+	id   NodeID
+	path string
+}
+
+func collectAnonActiveDescTargets(t *treeStore) []anonActiveDescTarget {
+	if len(t.sem.activeDescHosts) == 0 || len(t.refs) == 0 {
+		return nil
+	}
+	var targets []anonActiveDescTarget
+	var seen map[NodeID]struct{}
+	for hostID := range t.sem.activeDescHosts {
+		host := t.arena.resolve(hostID)
+		if !canExportSemNode(t, host) || host.cold == nil || host.cold.semantics == nil {
+			continue
+		}
+		ref := host.cold.semantics.spec.activeDescendant
+		if ref == nil {
+			continue
+		}
+		target := t.arena.resolve(t.refs[ref])
+		if !canExportSemNode(t, target) || t.ids.semIDByNode[target.id] != "" {
+			continue
+		}
+		path := t.ids.pathByID[target.id]
+		if path == "" {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[NodeID]struct{})
+		}
+		if _, dup := seen[target.id]; dup {
+			continue
+		}
+		seen[target.id] = struct{}{}
+		targets = append(targets, anonActiveDescTarget{id: target.id, path: path})
+	}
+	return targets
+}
+
+// computeAnonActiveDescMap assigns deterministic O(K) collision-free AX aliases
+// for exported anonymous ActiveDescendant targets without copying semNodeByID.
+func computeAnonActiveDescMap(t *treeStore) map[NodeID]string {
+	targets := collectAnonActiveDescTargets(t)
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.SortFunc(targets, func(a, b anonActiveDescTarget) int {
+		if c := strings.Compare(a.path, b.path); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	reservedBase := make(map[string]struct{}, len(targets))
+	for _, tg := range targets {
+		reservedBase[anonActiveDescPrefix+tg.path] = struct{}{}
+	}
+	taken := make(map[string]struct{}, len(targets))
+	nextAnon := make(map[NodeID]string, len(targets))
+	for _, tg := range targets {
+		base := anonActiveDescPrefix + tg.path
+		_, inExplicit := t.ids.semNodeByID[base]
+		_, inTaken := taken[base]
+		if !inExplicit && !inTaken {
+			taken[base] = struct{}{}
+			nextAnon[tg.id] = base
+			continue
+		}
+		for n := 2; ; n++ {
+			cand := base + "#" + strconv.Itoa(n)
+			if _, ok := t.ids.semNodeByID[cand]; ok {
+				continue
+			}
+			if _, ok := taken[cand]; ok {
+				continue
+			}
+			if _, ok := reservedBase[cand]; ok {
+				continue
+			}
+			taken[cand] = struct{}{}
+			nextAnon[tg.id] = cand
+			break
+		}
+	}
+	return nextAnon
+}
+
+func markAnonAXIDDiffDirty(t *treeStore, prevAnon, nextAnon map[NodeID]string) {
+	for nid, nextID := range nextAnon {
+		if prevID, ok := prevAnon[nid]; !ok || prevID != nextID {
+			if n := t.arena.resolve(nid); n != nil {
+				t.markSemanticsDirtyOnly(n)
+			}
+		}
+	}
+	for nid := range prevAnon {
+		if _, still := nextAnon[nid]; !still {
+			if n := t.arena.resolve(nid); n != nil {
+				t.markSemanticsDirtyOnly(n)
+			}
+		}
+	}
+}
+
 type semBuilder struct {
-	tree   *treeStore
-	wantAX bool
-	force  bool
-	buf    []byte
+	tree           *treeStore
+	wantAX         bool
+	force          bool
+	anonAXIDByNode map[NodeID]string
+	buf            []byte
 }
 
 func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
@@ -1127,24 +1404,7 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
 	excludeDesc := nodeSemExcludeDescendants(n)
 
-	childAnc := semAncCtx{
-		opacityZero:      effOpacityZero,
-		semHidden:        effSemHidden,
-		excludeDesc:      false,
-		inLabelScope:     anc.inLabelScope,
-		blockedByOverlay: anc.blockedByOverlay,
-	}
-	if exportSelf {
-		effRole := expRole
-		if effRole == RoleNone {
-			effRole = RoleGroup
-		}
-		if isLabelTextControlRole(effRole) {
-			childAnc.inLabelScope = true
-		} else if semanticLabelBoundary(n) {
-			childAnc.inLabelScope = false
-		}
-	}
+	childAnc := advanceSemAncCtx(n, anc, exportSelf, expRole)
 
 	var childEntries []semEntry
 	anyChildActiveDesc := false
@@ -1228,7 +1488,7 @@ func (b *semBuilder) buildExportedOut(
 		!cached.spliced &&
 		cached.anc == anc &&
 		len(cached.items) == 1 &&
-		(!b.wantAX || cached.hasAX) &&
+		(!b.wantAX || (cached.hasAX && cached.items[0].ax != nil && cached.items[0].ax.ID == effectiveAXID(cached.items[0].sem, b.anonAXIDByNode))) &&
 		cached.items[0].sem.activeDescendantID == activeDescID &&
 		semChildrenMatch(cached.items[0].sem.children, cached.items[0].ax, childEntries, b.wantAX)
 	if canReuseCached {
@@ -1247,7 +1507,7 @@ func (b *semBuilder) buildExportedOut(
 	axH := b.computeAXHash(sn, childEntries)
 	var ax *platform.AXNode
 	if b.wantAX {
-		ax = buildAXNodeFromSem(sn, childEntries)
+		ax = buildAXNodeFromSem(sn, b.anonAXIDByNode, childEntries)
 	}
 	out := &semOut{
 		anc:           anc,
@@ -1376,6 +1636,15 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 			sn.flags |= semFlagExpandedVal
 		}
 	}
+	if spec.editable {
+		sn.flags |= semFlagEditable
+	}
+	if spec.highlightableSuggestion {
+		sn.flags |= semFlagHighlightableSuggestion
+	}
+	if spec.gridView {
+		sn.flags |= semFlagGridView
+	}
 }
 
 func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, role SemanticRole) {
@@ -1388,8 +1657,9 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		sn.valueText = spec.valueText
 		if spec.hasRange {
 			sn.present |= semHasRange
-			sn.minVal = spec.minVal
-			sn.maxVal = spec.maxVal
+			r := sn.ensureRare()
+			r.minVal = spec.minVal
+			r.maxVal = spec.maxVal
 		}
 		sn.checked = spec.checked
 		sn.hasPopup = spec.hasPopup
@@ -1397,10 +1667,12 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		sn.sortDirection = spec.sortDirection
 		sn.live = effectiveLivePoliteness(role, spec.live)
 		// HeadingLevel(1..6) takes precedence over Level when role is RoleHeading.
+		level := spec.level
 		if role == RoleHeading && spec.headingLevel >= 1 && spec.headingLevel <= 6 {
-			sn.level = int(spec.headingLevel)
-		} else {
-			sn.level = spec.level
+			level = int(spec.headingLevel)
+		}
+		if level != 0 {
+			sn.ensureRare().level = level
 		}
 		applySemNodeCoords(sn, spec)
 	} else {
@@ -1429,27 +1701,27 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 func applySemNodeCoords(sn *semNode, spec *semanticsSpec) {
 	if spec.hasIndex {
 		sn.present |= semHasIndex
-		sn.index = spec.index
+		sn.ensureRare().index = spec.index
 	}
 	if spec.hasCount {
 		sn.present |= semHasCount
-		sn.count = spec.count
+		sn.ensureRare().count = spec.count
 	}
 	if spec.hasRowIndex {
 		sn.present |= semHasRowIndex
-		sn.rowIndex = spec.rowIndex
+		sn.ensureRare().rowIndex = spec.rowIndex
 	}
 	if spec.hasColumnIndex {
 		sn.present |= semHasColumnIndex
-		sn.columnIndex = spec.columnIndex
+		sn.ensureRare().columnIndex = spec.columnIndex
 	}
 	if spec.hasRowCount {
 		sn.present |= semHasRowCount
-		sn.rowCount = spec.rowCount
+		sn.ensureRare().rowCount = spec.rowCount
 	}
 	if spec.hasColumnCount {
 		sn.present |= semHasColumnCount
-		sn.columnCount = spec.columnCount
+		sn.ensureRare().columnCount = spec.columnCount
 	}
 }
 
@@ -1465,13 +1737,18 @@ func applySemNodeRedactionAndSecure(sn *semNode, n *RenderNode) {
 		sn.valueText = ""
 		sn.description = ""
 		sn.placeholder = ""
-		sn.minVal = 0
-		sn.maxVal = 0
+		if sn.rare != nil {
+			sn.rare.minVal = 0
+			sn.rare.maxVal = 0
+			if sn.present&(semRarePresentMask&^semHasRange) == 0 && sn.rare.level == 0 {
+				sn.rare = nil
+			}
+		}
 		sn.present &^= semHasRange
 	}
 }
 
-func buildAXNodeFromSem(sn *semNode, childEntries []semEntry) *platform.AXNode {
+func buildAXNodeFromSem(sn *semNode, anonMap map[NodeID]string, childEntries []semEntry) *platform.AXNode {
 	var kids []*platform.AXNode
 	if len(childEntries) > 0 {
 		kids = make([]*platform.AXNode, len(childEntries))
@@ -1479,46 +1756,51 @@ func buildAXNodeFromSem(sn *semNode, childEntries []semEntry) *platform.AXNode {
 			kids[i] = e.ax
 		}
 	}
-	return buildAXNodeWithChildren(sn, kids)
+	return buildAXNodeWithChildren(sn, anonMap, kids)
 }
 
-func buildAXNodeWithChildren(sn *semNode, kids []*platform.AXNode) *platform.AXNode {
-	ax := &platform.AXNode{
-		ID:                 sn.id,
-		Role:               string(sn.role),
-		Label:              sn.label,
-		Value:              sn.value,
-		ValueText:          sn.valueText,
-		X:                  sn.bounds.X,
-		Y:                  sn.bounds.Y,
-		W:                  sn.bounds.Width,
-		H:                  sn.bounds.Height,
-		Checked:            sn.checked.axChecked(),
-		Disabled:           sn.flags&semFlagDisabled != 0,
-		ReadOnly:           sn.flags&semFlagReadOnly != 0,
-		Focused:            sn.flags&semFlagFocused != 0,
-		Selected:           sn.flags&semFlagSelected != 0,
-		Secure:             sn.flags&semFlagSecure != 0,
-		Description:        sn.description,
-		Modal:              sn.flags&semFlagModal != 0,
-		Busy:               sn.flags&semFlagBusy != 0,
-		Placeholder:        sn.placeholder,
-		Required:           sn.flags&semFlagRequired != 0,
-		Invalid:            sn.flags&semFlagInvalid != 0,
-		Orientation:        sn.orientation.String(),
-		SortDirection:      sn.sortDirection.String(),
-		Live:               sn.live.String(),
-		LiveAtomic:         sn.flags&semFlagLiveAtomic != 0,
-		ActiveDescendantID: sn.activeDescendantID,
-		HasPopup:           sn.hasPopup.String(),
-		Level:              sn.level,
-		Multiselectable:    sn.flags&semFlagMultiselectable != 0,
-		Actions:            axActionSets[semMaskToAXMask(sn.actionMask)],
-		Children:           kids,
+func buildAXNodeWithChildren(sn *semNode, anonMap map[NodeID]string, kids []*platform.AXNode) *platform.AXNode {
+	level := 0
+	if sn.rare != nil {
+		level = sn.rare.level
 	}
-	if sn.present&semHasRange != 0 {
-		ax.Min = &sn.minVal
-		ax.Max = &sn.maxVal
+	ax := &platform.AXNode{
+		ID:                      effectiveAXID(sn, anonMap),
+		Role:                    string(sn.role),
+		Label:                   sn.label,
+		Value:                   sn.value,
+		ValueText:               sn.valueText,
+		X:                       sn.bounds.X,
+		Y:                       sn.bounds.Y,
+		W:                       sn.bounds.Width,
+		H:                       sn.bounds.Height,
+		Scroller:                sn.flags&semFlagScroller != 0,
+		Checked:                 sn.checked.axChecked(),
+		Disabled:                sn.flags&semFlagDisabled != 0,
+		ReadOnly:                sn.flags&semFlagReadOnly != 0,
+		Focused:                 sn.flags&semFlagFocused != 0,
+		Selected:                sn.flags&semFlagSelected != 0,
+		Secure:                  sn.flags&semFlagSecure != 0,
+		Description:             sn.description,
+		Modal:                   sn.flags&semFlagModal != 0,
+		Busy:                    sn.flags&semFlagBusy != 0,
+		Placeholder:             sn.placeholder,
+		Required:                sn.flags&semFlagRequired != 0,
+		Invalid:                 sn.flags&semFlagInvalid != 0,
+		Orientation:             sn.orientation.String(),
+		SortDirection:           sn.sortDirection.String(),
+		Editable:                sn.flags&semFlagEditable != 0,
+		Multiline:               sn.flags&semFlagMultiline != 0,
+		HighlightableSuggestion: sn.flags&semFlagHighlightableSuggestion != 0,
+		Live:                    sn.live.String(),
+		LiveAtomic:              sn.flags&semFlagLiveAtomic != 0,
+		ActiveDescendantID:      sn.activeDescendantID,
+		HasPopup:                sn.hasPopup.String(),
+		Level:                   level,
+		GridView:                sn.flags&semFlagGridView != 0,
+		Multiselectable:         sn.flags&semFlagMultiselectable != 0,
+		Actions:                 axActionSets[semMaskToAXMask(sn.actionMask)],
+		Children:                kids,
 	}
 	if sn.present&semHasExpanded != 0 {
 		if sn.flags&semFlagExpandedVal != 0 {
@@ -1527,23 +1809,29 @@ func buildAXNodeWithChildren(sn *semNode, kids []*platform.AXNode) *platform.AXN
 			ax.Expanded = &semBoolFalse
 		}
 	}
-	if sn.present&semHasIndex != 0 {
-		ax.Index = &sn.index
-	}
-	if sn.present&semHasCount != 0 {
-		ax.Count = &sn.count
-	}
-	if sn.present&semHasRowIndex != 0 {
-		ax.RowIndex = &sn.rowIndex
-	}
-	if sn.present&semHasColumnIndex != 0 {
-		ax.ColumnIndex = &sn.columnIndex
-	}
-	if sn.present&semHasRowCount != 0 {
-		ax.RowCount = &sn.rowCount
-	}
-	if sn.present&semHasColumnCount != 0 {
-		ax.ColumnCount = &sn.columnCount
+	if r := sn.rare; r != nil {
+		if sn.present&semHasRange != 0 {
+			ax.Min = &r.minVal
+			ax.Max = &r.maxVal
+		}
+		if sn.present&semHasIndex != 0 {
+			ax.Index = &r.index
+		}
+		if sn.present&semHasCount != 0 {
+			ax.Count = &r.count
+		}
+		if sn.present&semHasRowIndex != 0 {
+			ax.RowIndex = &r.rowIndex
+		}
+		if sn.present&semHasColumnIndex != 0 {
+			ax.ColumnIndex = &r.columnIndex
+		}
+		if sn.present&semHasRowCount != 0 {
+			ax.RowCount = &r.rowCount
+		}
+		if sn.present&semHasColumnCount != 0 {
+			ax.ColumnCount = &r.columnCount
+		}
 	}
 	return ax
 }
@@ -1553,8 +1841,8 @@ func appendHashString(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
-func appendSemNodeCommonHash(buf []byte, sn *semNode) []byte {
-	buf = appendHashString(buf, sn.id)
+func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id string) []byte {
+	buf = appendHashString(buf, id)
 	buf = appendHashString(buf, string(sn.role))
 	buf = appendHashString(buf, sn.label)
 	buf = appendHashString(buf, sn.value)
@@ -1563,37 +1851,44 @@ func appendSemNodeCommonHash(buf []byte, sn *semNode) []byte {
 	buf = appendHashString(buf, sn.placeholder)
 	buf = appendHashString(buf, sn.activeDescendantID)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.present))
-	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.flags))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(flags))
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.actionMask))
 	buf = append(buf, byte(sn.checked), byte(sn.hasPopup), byte(sn.orientation), byte(sn.sortDirection), byte(sn.live))
-	if sn.present&semHasRange != 0 {
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(sn.minVal))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(sn.maxVal))
+	r := sn.rare
+	if sn.present&semHasRange != 0 && r != nil {
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(r.minVal))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(r.maxVal))
 	}
-	buf = binary.AppendVarint(buf, int64(sn.level))
-	if sn.present&semHasIndex != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.index))
+	level := 0
+	if r != nil {
+		level = r.level
 	}
-	if sn.present&semHasCount != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.count))
-	}
-	if sn.present&semHasRowIndex != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.rowIndex))
-	}
-	if sn.present&semHasColumnIndex != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.columnIndex))
-	}
-	if sn.present&semHasRowCount != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.rowCount))
-	}
-	if sn.present&semHasColumnCount != 0 {
-		buf = binary.AppendVarint(buf, int64(sn.columnCount))
+	buf = binary.AppendVarint(buf, int64(level))
+	if r != nil {
+		if sn.present&semHasIndex != 0 {
+			buf = binary.AppendVarint(buf, int64(r.index))
+		}
+		if sn.present&semHasCount != 0 {
+			buf = binary.AppendVarint(buf, int64(r.count))
+		}
+		if sn.present&semHasRowIndex != 0 {
+			buf = binary.AppendVarint(buf, int64(r.rowIndex))
+		}
+		if sn.present&semHasColumnIndex != 0 {
+			buf = binary.AppendVarint(buf, int64(r.columnIndex))
+		}
+		if sn.present&semHasRowCount != 0 {
+			buf = binary.AppendVarint(buf, int64(r.rowCount))
+		}
+		if sn.present&semHasColumnCount != 0 {
+			buf = binary.AppendVarint(buf, int64(r.columnCount))
+		}
 	}
 	return buf
 }
 
 func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
-	buf := appendSemNodeCommonHash(b.buf[:0], sn)
+	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags&^semFlagScroller, sn.id)
 	buf = binary.AppendUvarint(buf, uint64(len(kids)))
 	for _, k := range kids {
 		buf = binary.LittleEndian.AppendUint64(buf, k.semHash)
@@ -1603,7 +1898,7 @@ func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
 }
 
 func (b *semBuilder) computeAXHash(sn *semNode, kids []semEntry) uint64 {
-	buf := appendSemNodeCommonHash(b.buf[:0], sn)
+	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags, effectiveAXID(sn, b.anonAXIDByNode))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))
@@ -1616,8 +1911,8 @@ func (b *semBuilder) computeAXHash(sn *semNode, kids []semEntry) uint64 {
 	return maphash.Bytes(semHashSeed, buf)
 }
 
-func computeAXHashStandalone(buf []byte, sn *semNode, childAXHashes []uint64) (uint64, []byte) {
-	buf = appendSemNodeCommonHash(buf[:0], sn)
+func computeAXHashStandalone(buf []byte, sn *semNode, anonMap map[NodeID]string, childAXHashes []uint64) (uint64, []byte) {
+	buf = appendSemNodeCommonHash(buf[:0], sn, sn.flags, effectiveAXID(sn, anonMap))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))
@@ -1652,6 +1947,8 @@ func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height 
 	if t.ids.dirty {
 		t.rebuildIDIndex()
 	}
+	idIndexChanged := t.ids.rev != t.sem.lastIDRev
+	hasAnonADWork := len(t.sem.activeDescHosts) > 0 || len(t.sem.anonAXIDByNode) > 0
 	wantAX := forceAX || t.sem.axEnabled
 	force := p.verifyOnly
 	viewChanged := t.sem.lastViewW != width || t.sem.lastViewH != height
@@ -1662,14 +1959,30 @@ func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height 
 		!viewChanged &&
 		!rootDirty &&
 		!t.hasDirtyOverlaySemantics() &&
-		(!wantAX || t.sem.axRoot != nil) {
+		(!wantAX || t.sem.axRoot != nil) &&
+		!(idIndexChanged && hasAnonADWork) {
+		t.sem.lastIDRev = t.ids.rev
 		return
 	}
 
+	prevAnon := t.sem.anonAXIDByNode
+	var nextAnon map[NodeID]string
+	if hasAnonADWork {
+		nextAnon = computeAnonActiveDescMap(t)
+		if maps.Equal(prevAnon, nextAnon) {
+			nextAnon = prevAnon
+		} else {
+			markAnonAXIDDiffDirty(t, prevAnon, nextAnon)
+		}
+	}
+	t.sem.anonAXIDByNode = nextAnon
+	t.sem.lastIDRev = t.ids.rev
+
 	b := semBuilder{
-		tree:   t,
-		wantAX: wantAX,
-		force:  force,
+		tree:           t,
+		wantAX:         wantAX,
+		force:          force,
+		anonAXIDByNode: nextAnon,
 	}
 	var topEntries []semEntry
 	if root != nil {
@@ -1716,10 +2029,11 @@ func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height 
 		root:           winSem,
 		rev:            t.sem.rev,
 		byID:           byID,
+		anonAXIDByNode: nextAnon,
 		needsRedaction: needsRed,
 	}
 	if wantAX {
-		t.sem.axRoot = buildAXNodeFromSem(winSem, topEntries)
+		t.sem.axRoot = buildAXNodeFromSem(winSem, nextAnon, topEntries)
 		t.sem.axHash = nextAXHash
 	} else {
 		t.sem.axRoot = nil
@@ -1746,7 +2060,7 @@ type semAXPair struct {
 	axHash uint64
 }
 
-func projectSemTreeToAX(root *semNode, cache map[NodeID]*semOut) (*platform.AXNode, uint64) {
+func projectSemTreeToAX(root *semNode, anonMap map[NodeID]string, cache map[NodeID]*semOut) (*platform.AXNode, uint64) {
 	if root == nil {
 		return nil, 0
 	}
@@ -1766,9 +2080,9 @@ func projectSemTreeToAX(root *semNode, cache map[NodeID]*semOut) (*platform.AXNo
 				childAX[i], childHashes[i] = walk(ch)
 			}
 		}
-		ax := buildAXNodeWithChildren(sn, childAX)
+		ax := buildAXNodeWithChildren(sn, anonMap, childAX)
 		var h uint64
-		h, buf = computeAXHashStandalone(buf, sn, childHashes)
+		h, buf = computeAXHashStandalone(buf, sn, anonMap, childHashes)
 		if axBySem != nil {
 			axBySem[sn] = semAXPair{ax: ax, axHash: h}
 		}
@@ -1825,7 +2139,7 @@ func (t *treeStore) ensureAXExported() *platform.AXNode {
 		if t.sem.tree == nil || t.sem.tree.root == nil {
 			return nil
 		}
-		axRoot, _ := projectSemTreeToAX(t.sem.tree.root, nil)
+		axRoot, _ := projectSemTreeToAX(t.sem.tree.root, t.sem.tree.anonAXIDByNode, nil)
 		return axRoot
 	}
 	t.sem.axEnabled = true
@@ -1835,7 +2149,7 @@ func (t *treeStore) ensureAXExported() *platform.AXNode {
 	if t.sem.tree == nil || t.sem.tree.root == nil {
 		return nil
 	}
-	axRoot, axHash := projectSemTreeToAX(t.sem.tree.root, t.sem.cache)
+	axRoot, axHash := projectSemTreeToAX(t.sem.tree.root, t.sem.tree.anonAXIDByNode, t.sem.cache)
 	t.sem.axRoot = axRoot
 	t.sem.axHash = axHash
 	return axRoot

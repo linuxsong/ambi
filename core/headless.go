@@ -1309,14 +1309,14 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
 }
 
-func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, framesLeft *int) (aborted bool) {
+func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimitMask, framesLeft *int) (aborted bool) {
 	win := hc.win
 	pipe := win.pipeline
 	for {
 		if !win.drainAppWork() {
 			return false
 		}
-		win.timers.discardDue(limitNow)
+		win.timers.discardDueByMask(limitNow, mask)
 		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
 			return false
 		}
@@ -1325,10 +1325,10 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, framesLeft *in
 			return true
 		}
 		*framesLeft--
-		zero := 0
+		var zero timerBudgets
 		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
-			win.timers.discardDue(limitNow)
+			win.timers.discardDueByMask(limitNow, mask)
 		}
 	}
 }
@@ -1356,10 +1356,11 @@ func (hc *headlessCore) drainReadyAppWorkBounded() (alive, exhausted bool) {
 	return true, false
 }
 
-func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int) (hitLimit, aborted bool) {
+func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining *timerBudgets, framesLeft *int) (hitLimit, aborted bool) {
 	win := hc.win
 	pipe := win.pipeline
 	win.timers.lastWallHitLimitAt = time.Time{}
+	win.timers.lastWallHitLimitMask = 0
 	for {
 		alive, exhausted := hc.drainReadyAppWorkBounded()
 		if !alive || hc.isClosed() {
@@ -1368,9 +1369,11 @@ func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int)
 		if exhausted {
 			return false, true
 		}
-		if limitNow := win.timers.lastWallHitLimitAt; !limitNow.IsZero() {
+		if mask := win.timers.lastWallHitLimitMask; mask != 0 {
+			limitNow := win.timers.lastWallHitLimitAt
 			win.timers.lastWallHitLimitAt = time.Time{}
-			return true, hc.settleAfterTimerLimit(limitNow, framesLeft)
+			win.timers.lastWallHitLimitMask = 0
+			return true, hc.settleAfterTimerLimit(limitNow, mask, framesLeft)
 		}
 		if !hc.hasPendingSettleWork() {
 			return false, false
@@ -1380,16 +1383,16 @@ func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int)
 			return false, true
 		}
 		*framesLeft--
-		if hit, limitNow := pipe.runFrameWithTimerBudget(remaining, false); hit {
+		if hitMask, limitNow := pipe.runFrameWithTimerBudget(remaining, false); hitMask != 0 {
 			if hc.isClosed() {
 				return true, false
 			}
-			return true, hc.settleAfterTimerLimit(limitNow, framesLeft)
+			return true, hc.settleAfterTimerLimit(limitNow, hitMask, framesLeft)
 		}
 	}
 }
 
-func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bool) {
+func (hc *headlessCore) settleAtCurrentNow(remaining *timerBudgets) (hitLimit, aborted bool) {
 	framesLeft := maxHeadlessSettleFrames
 	return hc.settleAtCurrentNowWithBudget(remaining, &framesLeft)
 }
@@ -1436,9 +1439,9 @@ func (hc *headlessCore) SettleSync() {
 		return
 	}
 	hc.checkSettleContextAllowed()
-	budget := maxTimersPerTurn
+	budgets := defaultTurnTimerBudgets()
 	framesLeft := maxHeadlessSettleFrames
-	hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+	hc.settleAtCurrentNowWithBudget(&budgets, &framesLeft)
 }
 
 func (hc *headlessCore) settleAsyncDone(hitLimit, aborted bool) bool {
@@ -1450,9 +1453,9 @@ func (hc *headlessCore) Settle() {
 		return
 	}
 	hc.checkSettleContextAllowed()
-	budget := maxTimersPerTurn
+	budgets := defaultTurnTimerBudgets()
 	framesLeft := maxHeadlessSettleFrames
-	hitLimit, aborted := hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+	hitLimit, aborted := hc.settleAtCurrentNowWithBudget(&budgets, &framesLeft)
 	if hc.settleAsyncDone(hitLimit, aborted) {
 		return
 	}
@@ -1467,21 +1470,21 @@ func (hc *headlessCore) Settle() {
 	closedCh := hc.app.closedCh
 	for !hc.isClosed() && hc.hasPendingAsyncWork() {
 		if hc.hasPendingSettleWork() {
-			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budgets, &framesLeft)
 			if hc.settleAsyncDone(hitLimit, aborted) {
 				return
 			}
 		}
 		select {
 		case <-wakeCh:
-			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budgets, &framesLeft)
 			if hitLimit || aborted {
 				return
 			}
 		case <-closedCh:
 			return
 		case <-timer.C:
-			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budgets, &framesLeft)
 			if hc.settleAsyncDone(hitLimit, aborted) {
 				return
 			}
@@ -1512,7 +1515,7 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		return
 	}
 	target := pipe.now.Add(d)
-	remaining := maxTimersPerAdvance
+	remaining := defaultAdvanceTimerBudgets()
 	if hc.hasPendingWorkIgnoringTimers() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
 		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
@@ -1520,19 +1523,19 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		}
 	}
 	for {
-		next, ok := win.timers.peek()
-		if !ok || next.at.After(target) {
+		nextAt, ok := win.timers.peekNextAt()
+		if !ok || nextAt.After(target) {
 			break
 		}
-		stepAt := next.at
+		stepAt := nextAt
 		if stepAt.Before(pipe.now) {
 			stepAt = pipe.now
 		}
 		pipe.now = stepAt
-		if win.drainDueTimers(stepAt, &remaining) {
+		if hitMask := win.drainDueTimers(stepAt, &remaining); hitMask != 0 {
 			if !hc.isClosed() {
 				framesLeft := maxHeadlessSettleFrames
-				hc.settleAfterTimerLimit(stepAt, &framesLeft)
+				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)
 			}
 			return
 		}

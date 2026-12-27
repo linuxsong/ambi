@@ -298,6 +298,10 @@ type App struct {
 	actionHandlers        map[string]ActionHandler
 	theme                 *Theme
 	layoutDir             LayoutDirection
+	controlSize           ControlSize
+	controlSizeDep        sourceCore
+	componentStyles       *ComponentStyles
+	componentStylesDep    sourceCore
 	windows               []*Window
 	windowRunDepth        int
 	closeBarrier          appCloseBarrier
@@ -433,10 +437,13 @@ func (a *App) isBusyOrPending() bool {
 
 func newApp() *App {
 	a := &App{
-		lifeState: appAlive,
-		closedCh:  make(chan struct{}),
-		extWakeCh: make(chan struct{}, 1),
+		lifeState:   appAlive,
+		closedCh:    make(chan struct{}),
+		extWakeCh:   make(chan struct{}, 1),
+		controlSize: ControlSizeRegular,
 	}
+	a.controlSizeDep.ownerApp = a
+	a.componentStylesDep.ownerApp = a
 	a.uiGID.Store(currentGoroutineID())
 	a.bindUIThread()
 	return a
@@ -518,6 +525,99 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 			w.onAppLayoutDirectionChanged()
 		}
 	})
+}
+
+func effectiveAppControlSize(size ControlSize) ControlSize {
+	if size >= ControlSizeCompact && size <= ControlSizeLarge {
+		return size
+	}
+	return ControlSizeRegular
+}
+
+func (a *App) ensureControlSizeDep() *sourceCore {
+	if a == nil {
+		return nil
+	}
+	if a.controlSizeDep.ownerApp == nil && !a.isVerifyReadOnly() {
+		a.controlSizeDep.ownerApp = a
+	}
+	return &a.controlSizeDep
+}
+
+func (a *App) ensureComponentStylesDep() *sourceCore {
+	if a == nil {
+		return nil
+	}
+	if a.componentStylesDep.ownerApp == nil && !a.isVerifyReadOnly() {
+		a.componentStylesDep.ownerApp = a
+	}
+	return &a.componentStylesDep
+}
+
+// ControlSize returns the application default ControlSize, falling back to ControlSizeRegular.
+func (a *App) ControlSize() ControlSize {
+	if a != nil {
+		checkNotDisposing(a, "App.ControlSize")
+	}
+	if a == nil {
+		return ControlSizeRegular
+	}
+	return effectiveAppControlSize(a.controlSize)
+}
+
+// SetControlSize updates the application default ControlSize.
+// ControlSizeInherit and out-of-range values normalize to ControlSizeRegular.
+// Guarded by UI-thread and writable-phase checks.
+func (a *App) SetControlSize(size ControlSize) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetControlSize")
+	next := effectiveAppControlSize(size)
+	if effectiveAppControlSize(a.controlSize) == next {
+		return
+	}
+	a.controlSize = next
+	dep := a.ensureControlSizeDep()
+	a.Batch(func() {
+		dep.notifyChanged()
+	})
+	for _, w := range slices.Clone(a.windows) {
+		w.wakeIfNeedsNextFrame()
+	}
+}
+
+// ComponentStyles returns the application default ComponentStyles handle, or nil when unset.
+func (a *App) ComponentStyles() *ComponentStyles {
+	if a != nil {
+		checkNotDisposing(a, "App.ComponentStyles")
+	}
+	if a == nil {
+		return nil
+	}
+	return normalizeComponentStyles(a.componentStyles)
+}
+
+// SetComponentStyles updates the application default ComponentStyles handle.
+// All-zero handles normalize to nil; semantic equality across all 58 leaf Style slots
+// suppresses redundant notifications. Guarded by UI-thread and writable-phase checks.
+func (a *App) SetComponentStyles(styles *ComponentStyles) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetComponentStyles")
+	next := normalizeComponentStyles(styles)
+	if componentStylesEqual(a.componentStyles, next) {
+		return
+	}
+	a.componentStyles = next
+	dep := a.ensureComponentStylesDep()
+	a.Batch(func() {
+		dep.notifyChanged()
+	})
+	for _, w := range slices.Clone(a.windows) {
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 func (a *App) isVerifyReadOnly() bool {
@@ -1013,11 +1113,11 @@ func (cx *Cx) recordRead(dep depNode) {
 	cx.readTarget.record(dep)
 }
 
-func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
+func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
 	if cx == nil {
 		return nil, false
 	}
-	checkReadAllowed(cx, "ReadEnvironment")
+	checkReadAllowed(cx, op)
 	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		cx.readTarget.readScope = true
 	}
@@ -1028,6 +1128,81 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 			}
 			return s.val, true
 		}
+	}
+	return nil, false
+}
+
+// ControlSize returns the effective ControlSize for cx, subscribing to the active
+// local scope or application default dependency when tracked.
+func (cx *Cx) ControlSize() ControlSize {
+	if cx == nil {
+		return ControlSizeRegular
+	}
+	if val, ok := cx.lookupEnvScope(controlSizeEnvKey.id, "Cx.ControlSize"); ok {
+		if cs, ok := val.(ControlSize); ok && cs >= ControlSizeCompact && cs <= ControlSizeLarge {
+			return cs
+		}
+	}
+	if cx.app != nil {
+		cx.recordRead(cx.app.ensureControlSizeDep())
+		return effectiveAppControlSize(cx.app.controlSize)
+	}
+	return ControlSizeRegular
+}
+
+// ComponentStyles returns the effective ComponentStyles for cx by merging enclosing
+// WithComponentStyles scopes (stopping at the nearest WithComponentStylesReplace)
+// over App.ComponentStyles. Returns nil when no non-zero overrides are active.
+func (cx *Cx) ComponentStyles() *ComponentStyles {
+	if cx == nil {
+		return nil
+	}
+	checkReadAllowed(cx, "Cx.ComponentStyles")
+	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+		cx.readTarget.readScope = true
+	}
+	var buf componentStylesLayerBuf
+	replaced := false
+	for s := cx.env; s != nil; s = s.parent {
+		if s.keyID != componentStylesEnvKey.id {
+			continue
+		}
+		if s.dep != nil {
+			cx.recordRead(s.dep)
+		}
+		if sv, ok := s.val.(componentStylesScopeVal); ok {
+			buf.push(normalizeComponentStyles(sv.styles))
+			if sv.replace {
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced && cx.app != nil {
+		cx.recordRead(cx.app.ensureComponentStylesDep())
+		buf.push(normalizeComponentStyles(cx.app.componentStyles))
+	}
+	layers := buf.slice()
+	switch len(layers) {
+	case 0:
+		return nil
+	case 1:
+		return layers[0]
+	default:
+		var merged ComponentStylesOptions
+		for _, cs := range slices.Backward(layers) {
+			mergeComponentStylesOptions(&merged, &cs.opts)
+		}
+		return NewComponentStyles(merged)
+	}
+}
+
+func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
+	if cx == nil {
+		return nil, false
+	}
+	if val, ok := cx.lookupEnvScope(keyID, "ReadEnvironment"); ok {
+		return val, true
 	}
 	if cx.defaultEnvDeps != nil && cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		dep := cx.defaultEnvDeps[keyID]

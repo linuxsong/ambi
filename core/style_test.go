@@ -226,7 +226,6 @@ func TestStyleBuilderSanitizesNonFiniteAndCoversSetters(t *testing.T) {
 		GridColumn(1).GridRow(2).GridColumnAuto().GridRowAuto().
 		GridColumnSpan(2).GridRowSpan(3).JustifySelf(End).
 		LayoutDirection(LayoutDirectionRightToLeft).
-		ControlSize(ControlSizeCompact).ControlSize(ControlSize(99)).
 		FlexWrap().
 		Gap(nan).GapX(inf).GapY(ninf).
 		Padding(nan).PaddingX(4).PaddingY(6).PaddingTop(1).PaddingRight(2).PaddingBottom(3).PaddingLeft(4).
@@ -693,7 +692,6 @@ func TestResolvedStyleApplyMergesRareAndMotionGroups(t *testing.T) {
 		GridAutoRows(TrackAuto).GridAutoColumns(TrackAuto).
 		GridColumn(0).GridRow(0).GridColumnSpan(1).GridRowSpan(1).
 		GridAutoFlow(GridAutoFlowRow).JustifyItems(Start).JustifySelf(Start).
-		ControlSize(ControlSizeRegular).
 		Shadow(BoxShadow{Blur: 4, Color: ColorScrim.ScaleAlpha(0.5)}).
 		Elevation(ElevationRaised).RadiusTopStart(2).
 		ScaleEffect(1.1).RotationEffect(0.2).EffectOrigin(0.2, 0.3).
@@ -722,7 +720,6 @@ func TestResolvedStyleApplyMergesRareAndMotionGroups(t *testing.T) {
 		GridAutoRows(TrackFixed(20)).GridAutoColumns(TrackFixed(40)).
 		GridColumn(2).GridRow(3).GridColumnSpan(2).GridRowSpan(2).
 		GridAutoFlow(GridAutoFlowColumnDense).JustifyItems(End).JustifySelf(Center).
-		ControlSize(ControlSizeLarge).
 		Shadow(BoxShadow{Blur: 8, Color: ColorDanger.WithAlpha(0.4)}).
 		Elevation(ElevationModal).RadiusBottomEnd(6).
 		ScaleEffect(0.9).RotationEffect(0.5).EffectOrigin(0.5, 0.5).
@@ -750,7 +747,7 @@ func TestResolvedStyleApplyMergesRareAndMotionGroups(t *testing.T) {
 	if merged.padding != [4]float32{6, 2, 2, 2} || merged.margin != [4]float32{1, 1, 5, 1} {
 		t.Fatalf("merged box sides mismatch: pad=%+v mar=%+v", merged.padding, merged.margin)
 	}
-	if merged.layoutRareValues().gridColumn != 3 || merged.layoutRareValues().controlSize != ControlSizeLarge {
+	if merged.layoutRareValues().gridColumn != 3 {
 		t.Fatalf("merged layoutRare mismatch: %+v", merged.layoutRareValues())
 	}
 	if merged.paintRareValues().elevation != ElevationModal || merged.paintRareValues().radiiLogical[2] != 6 {

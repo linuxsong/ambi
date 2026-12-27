@@ -454,11 +454,10 @@ func TestUIAPostDFSEventsSecureAndFirstFrame(t *testing.T) {
 			want: []selEventWant{{"m3", uiaEventIDElementRemovedFromSelected}},
 		},
 		{
-			name: "2_to_1_emits_Removed_and_sole_survivor_Selected",
+			name: "2_to_1_emits_only_sole_survivor_Selected",
 			prev: []string{"m1", "m2"},
 			next: []string{"m2"},
 			want: []selEventWant{
-				{"m1", uiaEventIDElementRemovedFromSelected},
 				{"m2", uiaEventIDElementSelected},
 			},
 		},
@@ -493,6 +492,95 @@ func TestUIAPostDFSEventsSecureAndFirstFrame(t *testing.T) {
 			}
 		})
 	}
+
+	// 5. P1-3 & P1-4: removing a selected sibling down to 1 emits only ElementSelected
+	// on the survivor; new selected items inside a stable container emit SelectionItem
+	// automation events without PropertyChanged; new containers stay silent.
+	t.Run("2_to_1_by_removal_emits_only_Selected", func(t *testing.T) {
+		mtree := newUIATree()
+		mtree.apply(makeMulti("m1", "m2"), 400, 300, false, true)
+		_, gotEvs := mtree.apply(&platform.AXNode{
+			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "mlb", Role: "listbox", Multiselectable: true, W: 200, H: 120, Checked: -1, Children: []*platform.AXNode{
+					{ID: "m2", Role: "option", Selected: true, Checked: -1},
+				}},
+			},
+		}, 400, 300, false, false)
+		var auto []selEventWant
+		for _, ev := range gotEvs {
+			if ev.kind == uiaEventAutomation {
+				auto = append(auto, selEventWant{id: ev.sender.key.id, eventID: ev.eventID})
+			}
+		}
+		if !slices.Equal(auto, []selEventWant{{"m2", uiaEventIDElementSelected}}) {
+			t.Fatalf("2->1 removal auto events = %+v, want [m2:Selected]", auto)
+		}
+	})
+	t.Run("stable_container_new_selected_child", func(t *testing.T) {
+		makeWith := func(extraSel, includeExtra bool) *platform.AXNode {
+			kids := []*platform.AXNode{{ID: "m1", Role: "option", Selected: false, Checked: -1}}
+			if includeExtra {
+				kids = append(kids, &platform.AXNode{ID: "mNew", Role: "option", Selected: extraSel, Checked: -1})
+			}
+			return &platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{{ID: "mlb", Role: "listbox", Multiselectable: true, W: 200, H: 120, Checked: -1, Children: kids}},
+			}
+		}
+		mtree := newUIATree()
+		mtree.apply(makeWith(false, false), 400, 300, false, true)
+		_, gotEvs := mtree.apply(makeWith(true, true), 400, 300, false, false)
+		var auto []selEventWant
+		for _, ev := range gotEvs {
+			if ev.kind == uiaEventProperty && ev.sender.key.id == "mNew" {
+				t.Fatalf("new child emitted unexpected PropertyChanged: %+v", ev)
+			}
+			if ev.kind == uiaEventAutomation {
+				auto = append(auto, selEventWant{id: ev.sender.key.id, eventID: ev.eventID})
+			}
+		}
+		if !slices.Equal(auto, []selEventWant{{"mNew", uiaEventIDElementSelected}}) {
+			t.Fatalf("new sole selected auto = %+v, want [mNew:Selected]", auto)
+		}
+		// Add another selected child into stable container (selectedCount -> 2): emits Added without PropertyChanged.
+		_, gotEvs = mtree.apply(&platform.AXNode{
+			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{{ID: "mlb", Role: "listbox", Multiselectable: true, W: 200, H: 120, Checked: -1, Children: []*platform.AXNode{
+				{ID: "m1", Role: "option", Selected: false, Checked: -1},
+				{ID: "mNew", Role: "option", Selected: true, Checked: -1},
+				{ID: "mNew2", Role: "option", Selected: true, Checked: -1},
+			}}},
+		}, 400, 300, false, false)
+		auto = nil
+		for _, ev := range gotEvs {
+			if ev.kind == uiaEventProperty && ev.sender.key.id == "mNew2" {
+				t.Fatalf("new child mNew2 emitted unexpected PropertyChanged: %+v", ev)
+			}
+			if ev.kind == uiaEventAutomation {
+				auto = append(auto, selEventWant{id: ev.sender.key.id, eventID: ev.eventID})
+			}
+		}
+		if !slices.Equal(auto, []selEventWant{{"mNew2", uiaEventIDElementAddedToSelection}}) {
+			t.Fatalf("new 2nd selected auto = %+v, want [mNew2:Added]", auto)
+		}
+	})
+	t.Run("standalone_option_without_container", func(t *testing.T) {
+		stree := newUIATree()
+		stree.apply(&platform.AXNode{
+			ID: "win", Role: "window", W: 200, H: 100, Checked: -1,
+			Children: []*platform.AXNode{{ID: "solo", Role: "option", Selected: false, Checked: -1}},
+		}, 200, 100, false, true)
+		_, gotEvs := stree.apply(&platform.AXNode{
+			ID: "win", Role: "window", W: 200, H: 100, Checked: -1,
+			Children: []*platform.AXNode{{ID: "solo", Role: "option", Selected: true, Checked: -1}},
+		}, 200, 100, false, false)
+		if !slices.ContainsFunc(gotEvs, func(ev uiaQueuedEvent) bool {
+			return ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDElementSelected && ev.sender.key.id == "solo"
+		}) {
+			t.Fatalf("standalone option select missing ElementSelected: %+v", gotEvs)
+		}
+	})
 }
 
 func formatFloat(v float64) string {
@@ -715,6 +803,12 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	if _, _, hr := uiaPlanRangeSetValue(&uiaPatternState{role: "slider", hasRange: true, minVal: 0, maxVal: 10, actions: uiaActSetValue}, "r", 5, false); hr != uiaEInvalidOperation {
 		t.Fatalf("range no handler hr=%#x", hr)
 	}
+	if !(&uiaPatternState{secure: true, role: "slider", actions: uiaActSetValue}).rangeIsReadOnly() {
+		t.Fatal("secure range must report rangeIsReadOnly=true")
+	}
+	if _, _, hr := uiaPlanRangeSetValue(&uiaPatternState{role: "slider", secure: true, hasRange: true, minVal: 0, maxVal: 10, actions: uiaActSetValue}, "r", 5, true); hr != uiaEInvalidOperation {
+		t.Fatalf("secure range SetValue hr=%#x, want INVALIDOPERATION", hr)
+	}
 	if _, _, hr := uiaPlanRangeSetValue(&uiaPatternState{role: "progressbar", hasRange: true, minVal: 0, maxVal: 10, actions: uiaActSetValue}, "r", 5, true); hr != uiaEInvalidOperation {
 		t.Fatalf("range progressbar hr=%#x", hr)
 	}
@@ -729,6 +823,9 @@ func TestUIAPatternPlannersL1ToL4AndRangeSteps(t *testing.T) {
 	}
 	if _, _, hr := uiaPlanSetFocus(&uiaPatternState{busy: true}, "f", true, true); hr != uiaEInvalidOperation {
 		t.Fatalf("setFocus busy hr=%#x", hr)
+	}
+	if disp, noop, hr := uiaPlanSetFocus(&uiaPatternState{actions: uiaActFocus}, "f", true, true); hr != 0 || disp || !noop {
+		t.Fatalf("setFocus already focused with focus action must be noop: (%v, %v, %#x)", disp, noop, hr)
 	}
 	if disp, noop, hr := uiaPlanSetFocus(&uiaPatternState{actions: uiaActFocus}, "f", false, false); hr != 0 || !disp || noop {
 		t.Fatalf("setFocus dispatch = (%v, %v, %#x)", disp, noop, hr)
@@ -825,12 +922,15 @@ func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
 		t.Fatal("unknown intent should not dispatch")
 	}
 
-	// uiaPendingContainerStats matches uiaTree propagation (table->list(multi)->row and cell isolation).
+	// uiaPendingTargetContext matches uiaTree propagation (table->list(multi)->row,
+	// cell isolation, and ActiveDescendantID focus resolution).
+	nestedRow := &platform.AXNode{ID: "nested-row", Role: "row", Actions: []string{"select"}, Checked: -1}
+	tr2 := &platform.AXNode{ID: "tr2", Role: "row", Selected: true, Checked: -1}
 	root := &platform.AXNode{
 		ID: "win", Role: "window", Checked: -1,
 		Children: []*platform.AXNode{
 			{
-				ID: "tbl", Role: "table", Checked: -1,
+				ID: "tbl", Role: "table", Focused: true, ActiveDescendantID: "tr2", Checked: -1,
 				Children: []*platform.AXNode{
 					{
 						ID: "tlist", Role: "list", Multiselectable: true, Checked: -1,
@@ -839,28 +939,57 @@ func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
 								ID: "tr1", Role: "row", Selected: true, Checked: -1,
 								Children: []*platform.AXNode{
 									{ID: "c1", Role: "cell", Checked: -1, Children: []*platform.AXNode{
-										{ID: "nested-lb", Role: "list", Checked: -1, Children: []*platform.AXNode{
-											{ID: "nested-row", Role: "row", Actions: []string{"select"}, Checked: -1},
-										}},
+										{ID: "nested-lb", Role: "list", Checked: -1, Children: []*platform.AXNode{nestedRow}},
 									}},
 								},
 							},
-							{ID: "tr2", Role: "row", Selected: true, Checked: -1},
+							tr2,
 						},
 					},
 				},
 			},
 		},
 	}
-	inMulti, hasC, cnt := uiaPendingContainerStats(root, "tr2")
-	if !inMulti || !hasC || cnt != 2 {
-		t.Fatalf("tr2 stats = (multi=%v, hasC=%v, cnt=%d), want (true, true, 2)", inMulti, hasC, cnt)
+	ctx := uiaPendingTargetContext(root, tr2)
+	if !ctx.found || !ctx.parentCtx.multiselectable || !ctx.hasContainer || ctx.selectedCount != 2 || !ctx.targetIsFocus {
+		t.Fatalf("tr2 ctx = %+v, want found/multi/hasC/cnt=2/focus", ctx)
 	}
-	inMulti, hasC, cnt = uiaPendingContainerStats(root, "nested-row")
-	if inMulti || !hasC || cnt != 0 {
-		t.Fatalf("nested-row stats = (multi=%v, hasC=%v, cnt=%d), want (false, true, 0)", inMulti, hasC, cnt)
+	ctx = uiaPendingTargetContext(root, nestedRow)
+	if !ctx.found || ctx.parentCtx.multiselectable || !ctx.hasContainer || ctx.selectedCount != 0 || ctx.targetIsFocus {
+		t.Fatalf("nested-row ctx = %+v, want found/!multi/hasC/cnt=0/!focus", ctx)
 	}
-	if _, hasC, _ := uiaPendingContainerStats(nil, "tr2"); hasC {
-		t.Fatal("nil root should report hasContainer=false")
+	if uiaPendingTargetContext(nil, tr2).found || uiaPendingTargetContext(root, &platform.AXNode{ID: "absent"}).found {
+		t.Fatal("nil root or absent node should report found=false")
+	}
+
+	// Slot mapping and inflight fallback guards.
+	for _, tc := range []struct {
+		intent    uiaPendingIntent
+		fromRange bool
+		wantSlot  int
+		wantOK    bool
+	}{
+		{uiaIntentInvoke, false, uiaSlotInvoke, true},
+		{uiaIntentToggle, false, uiaSlotToggle, true},
+		{uiaIntentSelect, false, uiaSlotSelectionItem, true},
+		{uiaIntentExpand, false, uiaSlotExpandCollapse, true},
+		{uiaIntentFocus, false, uiaSlotFragment, true},
+		{uiaIntentSetValue, false, uiaSlotValue, true},
+		{uiaIntentSetValue, true, uiaSlotRangeValue, true},
+		{uiaPendingIntent(99), false, -1, false},
+	} {
+		got, ok := uiaSlotForIntent(tc.intent, tc.fromRange)
+		if got != tc.wantSlot || ok != tc.wantOK {
+			t.Fatalf("uiaSlotForIntent(%d, %v) = (%d, %v), want (%d, %v)", tc.intent, tc.fromRange, got, ok, tc.wantSlot, tc.wantOK)
+		}
+	}
+	if !uiaIsInflightFallback(uiaIntentSelect, "toggle") || !uiaIsInflightFallback(uiaIntentAddSelection, "press") ||
+		uiaIsInflightFallback(uiaIntentToggle, "toggle") || uiaIsInflightFallback(uiaIntentInvoke, "press") ||
+		uiaIsInflightFallback(uiaIntentSelect, "select") {
+		t.Fatal("uiaIsInflightFallback classification mismatch")
+	}
+	if !uiaSameDirectedIntent(uiaIntentSelect, uiaIntentAddSelection) || !uiaSameDirectedIntent(uiaIntentExpand, uiaIntentExpand) ||
+		uiaSameDirectedIntent(uiaIntentSelect, uiaIntentRemoveSelection) || uiaSameDirectedIntent(0, uiaIntentSelect) {
+		t.Fatal("uiaSameDirectedIntent classification mismatch")
 	}
 }

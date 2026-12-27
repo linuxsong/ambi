@@ -579,8 +579,10 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 		uiaPropSelectionItemIsSelect,
 	}
 	if hr := client.auto.call(uiaVtblAutoAddPropNat, uintptr(root), uiaTreeScopeSubtree, 0, uintptr(propH), uintptr(unsafe.Pointer(&propIDs[0])), uintptr(len(propIDs))); failed(hr) {
+		runtime.KeepAlive(&propIDs)
 		t.Fatalf("AddPropertyChangedEventHandlerNativeArray: %#x", hr)
 	}
+	runtime.KeepAlive(&propIDs)
 	defer client.auto.call(uiaVtblAutoRemProp, uintptr(root), uintptr(propH))
 	if hr := client.auto.call(uiaVtblAutoAddFocus, 0, uintptr(focusH)); failed(hr) {
 		t.Fatalf("AddFocusChangedEventHandler: %#x", hr)
@@ -1025,6 +1027,111 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 	if len(togOptHandler.actions) != 0 {
 		t.Fatalf("idempotent calls dispatched actions: %v", togOptHandler.actions)
 	}
+
+	// 7c. P1-2: Async RequestFrame double Select() on toggle-backed option suppresses
+	// second dispatch within the same treeGen; explicit Toggle() is never coalesced;
+	// new treeGen clears the inflight guard.
+	asyncOptHandler := &stage2AAsyncToggleHandler{}
+	w.h = asyncOptHandler
+	asyncTree := func(selected bool) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "lb", Role: "listbox", W: 200, H: 60, Checked: -1, Children: []*platform.AXNode{
+					{ID: "aopt", Role: "option", Selected: selected, Actions: []string{"toggle"}, Checked: -1},
+				}},
+			},
+		}
+	}
+	w.SetAccessibility(asyncTree(false))
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	aOptNode := &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "aopt"}]}
+	if hr := aOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("async Select #1 hr=%#x", hr)
+	}
+	if hr := aOptNode.selectionItemAddToSelection(); hr != 0 {
+		t.Fatalf("async AddToSelection #2 hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 1 || asyncOptHandler.actions[0] != "aopt:toggle" {
+		t.Fatalf("async double Select/Add dispatched twice: %v", asyncOptHandler.actions)
+	}
+	// New treeGen (still unselected) clears inflight guard.
+	w.SetAccessibility(asyncTree(false))
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	aOptNode = &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "aopt"}]}
+	if hr := aOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("async Select after new treeGen hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 2 {
+		t.Fatalf("new treeGen did not clear inflight guard: %v", asyncOptHandler.actions)
+	}
+	// Explicit Toggle() is never coalesced within the same treeGen.
+	asyncOptHandler.actions = nil
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{{ID: "chk", Role: "checkbox", Checked: 0, Actions: []string{"toggle"}}},
+	})
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	chkNode := &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "chk"}]}
+	if hr := chkNode.toggle(); hr != 0 {
+		t.Fatalf("toggle #1 hr=%#x", hr)
+	}
+	if hr := chkNode.toggle(); hr != 0 {
+		t.Fatalf("toggle #2 hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 2 {
+		t.Fatalf("explicit Toggle() was unexpectedly coalesced: %v", asyncOptHandler.actions)
+	}
+
+	// 7d. P1-5 & P1-7: Dequeue revalidates live pattern slot and live focus target.
+	minV, maxV := 0.0, 100.0
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tbtn", Role: "button", Checked: 0, Actions: []string{"toggle"}},
+			{ID: "gc", Role: "gridcell", GridView: true, Actions: []string{"press"}, Checked: -1},
+			{ID: "rsl", Role: "slider", Value: "10", Min: &minV, Max: &maxV, Actions: []string{"set_value"}, Checked: -1},
+			{ID: "fbtn", Role: "button", Focused: false, Actions: []string{"focus"}, Checked: -1},
+		},
+	})
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	asyncOptHandler.actions = nil
+	asyncOptHandler.values = nil
+	if hr := (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "tbtn"}]}).toggle(); hr != 0 {
+		t.Fatalf("tbtn.toggle hr=%#x", hr)
+	}
+	if hr := (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "gc"}]}).selectionItemSelect(); hr != 0 {
+		t.Fatalf("gc.select hr=%#x", hr)
+	}
+	if hr := (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "rsl"}]}).rangeValueSetValue(25); hr != 0 {
+		t.Fatalf("rsl.setValue hr=%#x", hr)
+	}
+	if hr := (&uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "fbtn"}]}).fragmentSetFocus(); hr != 0 {
+		t.Fatalf("fbtn.setFocus hr=%#x", hr)
+	}
+	// Mutate pending tree: drop Toggle (Checked:-1), drop SelectionItem (GridView:false),
+	// drop RangeValue (Value:"NaN"), and make fbtn already focused.
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tbtn", Role: "button", Checked: -1, Actions: []string{"toggle"}},
+			{ID: "gc", Role: "gridcell", GridView: false, Actions: []string{"press"}, Checked: -1},
+			{ID: "rsl", Role: "slider", Value: "NaN", Min: &minV, Max: &maxV, Actions: []string{"set_value"}, Checked: -1},
+			{ID: "fbtn", Role: "button", Focused: true, Actions: []string{"focus"}, Checked: -1},
+		},
+	})
+	b.focused = true
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 0 || len(asyncOptHandler.values) != 0 {
+		t.Fatalf("stale slot/focus actions dispatched: actions=%v values=%v", asyncOptHandler.actions, asyncOptHandler.values)
+	}
 	w.h = h
 
 	// 8. Reentrant close inside enterUI TextState returns ELEMENTNOTAVAILABLE.
@@ -1109,4 +1216,18 @@ func (h *stage2AToggleSelectHandler) AXAction(id, action string) {
 		h.selected = !h.selected
 		h.w.SetAccessibility(h.tree())
 	}
+}
+
+type stage2AAsyncToggleHandler struct {
+	recorder
+	actions []string
+	values  []string
+}
+
+func (h *stage2AAsyncToggleHandler) AXAction(id, action string) {
+	h.actions = append(h.actions, id+":"+action)
+}
+
+func (h *stage2AAsyncToggleHandler) AXSetValue(id, value string) {
+	h.values = append(h.values, id+"="+value)
 }

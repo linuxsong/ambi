@@ -791,6 +791,35 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	if !ok {
 		return
 	}
+	hasPendingTree := w.ax.rootChanged || b.rootDirty
+	liveMask := rec.patternMask
+	ctx := uiaPendingContext{
+		found:         true,
+		isRoot:        rec == b.tree.root,
+		hasContainer:  rec.selContainer != nil,
+		targetIsFocus: rec.key == b.tree.focusKey,
+	}
+	ctx.parentCtx.multiselectable = rec.pat.inMultiselectable
+	if ctx.hasContainer {
+		ctx.selectedCount = rec.selContainer.selectedCount
+	}
+	if w.ax.rootChanged {
+		ctx = uiaPendingTargetContext(w.ax.root, liveSrc)
+		if !ctx.found {
+			return
+		}
+		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
+	} else if b.rootDirty {
+		ctx = uiaPendingTargetContext(b.stagedRoot, liveSrc)
+		if !ctx.found {
+			return
+		}
+		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
+	}
+	wantSlot, slotOK := uiaSlotForIntent(act.intent, act.fromRange)
+	if !slotOK || liveMask&(1<<wantSlot) == 0 {
+		return
+	}
 	if act.intent == uiaIntentSetValue {
 		vh, ok := w.h.(platform.AXValueHandler)
 		if !ok || !axplan.CanAXSetValue(liveSrc) {
@@ -809,34 +838,30 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 		vh.AXSetValue(act.key.id, act.value)
 		return
 	}
-	b.executePostedIntent(act, rec, liveSrc)
+	b.executePostedIntent(act, rec, liveSrc, ctx, hasPendingTree)
 }
 
-func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode) {
+func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode, ctx uiaPendingContext, hasPendingTree bool) {
 	w := b.w
-	inMulti := rec.pat.inMultiselectable
-	hasContainer := rec.selContainer != nil
-	selCount := 0
-	if hasContainer {
-		selCount = rec.selContainer.selectedCount
-	}
-	if w.ax.rootChanged {
-		inMulti, hasContainer, selCount = uiaPendingContainerStats(w.ax.root, act.key.id)
-	} else if b.rootDirty {
-		inMulti, hasContainer, selCount = uiaPendingContainerStats(b.stagedRoot, act.key.id)
+	if !hasPendingTree && rec.inflightFallbackGen == rec.treeGen && uiaSameDirectedIntent(rec.inflightFallbackIntent, act.intent) {
+		return
 	}
 	actionName, dispatch := uiaReplanIntentAction(
 		act.intent,
 		liveSrc,
 		act.key.id,
-		inMulti,
-		hasContainer,
-		selCount,
+		ctx.parentCtx.multiselectable,
+		ctx.hasContainer,
+		ctx.selectedCount,
 		b.focused,
-		rec.key == b.tree.focusKey,
+		ctx.targetIsFocus,
 	)
 	if !dispatch {
 		return
+	}
+	if !hasPendingTree && uiaIsInflightFallback(act.intent, actionName) {
+		rec.inflightFallbackIntent = act.intent
+		rec.inflightFallbackGen = rec.treeGen
 	}
 	w.h.AXAction(act.key.id, actionName)
 	if act.intent != uiaIntentInvoke {
@@ -1117,10 +1142,8 @@ func (n *uiaBridgeNode) selectionItemGetContainer(out *uintptr) uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	for p := rec.parent; p != nil; p = p.parent {
-		if !p.retired && p.patternMask&(1<<uiaSlotSelection) != 0 {
-			return n.returnFragment(p, uiaSlotSimple, out)
-		}
+	if c := rec.selContainer; c != nil && !c.retired && c.patternMask&(1<<uiaSlotSelection) != 0 {
+		return n.returnFragment(c, uiaSlotSimple, out)
 	}
 	*out = 0
 	return 0

@@ -260,11 +260,13 @@ type uiaNodeRecord struct {
 	props        uiaNodeProps
 	clientBounds uiaRectF
 
-	patternMask   uint32
-	pat           uiaPatternState
-	source        *platform.AXNode
-	selContainer  *uiaNodeRecord
-	selectedCount int
+	patternMask            uint32
+	pat                    uiaPatternState
+	source                 *platform.AXNode
+	selContainer           *uiaNodeRecord
+	selectedCount          int
+	inflightFallbackIntent uiaPendingIntent
+	inflightFallbackGen    uint64
 
 	comBase uintptr //nolint:unused // Used by uia_bridge_windows.go.
 	comSlot int32   //nolint:unused // Used by uia_bridge_windows.go.
@@ -1051,6 +1053,8 @@ func (s *uiaBuildState) claimChild(key uiaNodeKey, isAnon, anonChanged bool, new
 		old.children = old.children[:0]
 		old.selContainer = nil
 		old.selectedCount = 0
+		old.inflightFallbackIntent = 0
+		old.inflightFallbackGen = 0
 		if prevP := s.prevParents[old]; prevP != nil && prevP != parent {
 			s.movedNodes = append(s.movedNodes, uiaMoveRecord{node: old, oldParent: prevP})
 		}
@@ -1114,6 +1118,8 @@ func uiaResetNodeLinks(rec *uiaNodeRecord) {
 	rec.source = nil
 	rec.selContainer = nil
 	rec.selectedCount = 0
+	rec.inflightFallbackIntent = 0
+	rec.inflightFallbackGen = 0
 }
 
 func (s *uiaBuildState) collectRetired() []*uiaNodeRecord {
@@ -1263,23 +1269,50 @@ func (s *uiaBuildState) planEvents(retired []*uiaNodeRecord, promoteInvalidate, 
 	return events
 }
 
+func (s *uiaBuildState) isNewSelectedInStableContainer(rec *uiaNodeRecord) bool {
+	return s.newNodeSet[rec] &&
+		rec.patternMask&(1<<uiaSlotSelectionItem) != 0 &&
+		rec.selContainer != nil &&
+		!s.newNodeSet[rec.selContainer] &&
+		rec.pat.isSelected()
+}
+
 func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) []uiaQueuedEvent {
-	var live []*uiaNodeRecord
+	var ordered []*uiaNodeRecord
+	changedContainers := make(map[*uiaNodeRecord]bool)
 	for _, rec := range s.tree.nodes {
-		if rec == nil || rec.retired || s.newNodeSet[rec] {
+		if rec == nil || rec.retired {
 			continue
 		}
-		live = append(live, rec)
+		isNewSelected := s.isNewSelectedInStableContainer(rec)
+		if s.newNodeSet[rec] && !isNewSelected {
+			continue
+		}
+		ordered = append(ordered, rec)
+		if c := rec.selContainer; c != nil {
+			prevSel := false
+			if !isNewSelected {
+				prevPat := s.prevPat[rec]
+				prevSel = prevPat.isSelected()
+			}
+			if prevSel != rec.pat.isSelected() || s.prevSelectedCount[c] != c.selectedCount {
+				changedContainers[c] = true
+			}
+		}
 	}
-	slices.SortFunc(live, func(a, b *uiaNodeRecord) int {
+	slices.SortFunc(ordered, func(a, b *uiaNodeRecord) int {
 		return int(a.runtimeID - b.runtimeID)
 	})
-	for _, rec := range live {
-		prevContainerCount := 0
-		if rec.selContainer != nil {
-			prevContainerCount = s.prevSelectedCount[rec.selContainer]
+	for _, rec := range ordered {
+		if s.newNodeSet[rec] {
+			events = appendSelectionAutomationEvent(events, rec, false, rec.pat.isSelected(), rec.pat.inMultiselectable, changedContainers[rec.selContainer])
+			continue
 		}
-		events = appendNodePropAndSelectionEvents(events, rec, s.prevProps[rec], s.prevPat[rec], prevContainerCount)
+		prevPat := s.prevPat[rec]
+		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat)
+		if rec.patternMask&(1<<uiaSlotSelectionItem) != 0 {
+			events = appendSelectionAutomationEvent(events, rec, prevPat.isSelected(), rec.pat.isSelected(), rec.pat.inMultiselectable, changedContainers[rec.selContainer])
+		}
 	}
 	return events
 }
@@ -1304,7 +1337,7 @@ func appendAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, eventID 
 	})
 }
 
-func appendNodePropAndSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState, prevContainerCount int) []uiaQueuedEvent {
+func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState) []uiaQueuedEvent {
 	newProps := rec.props
 	newPat := rec.pat
 	mask := rec.patternMask
@@ -1350,34 +1383,54 @@ func appendNodePropAndSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecor
 		}
 	}
 	if mask&(1<<uiaSlotSelectionItem) != 0 {
-		events = appendSelectionEvents(events, rec, prevPat, newPat, prevContainerCount)
+		if prevSel, newSel := prevPat.isSelected(), newPat.isSelected(); prevSel != newSel {
+			events = appendPropChangedEvent(events, rec, uiaPropSelectionItemIsSelect, uiaBoolProp(prevSel), uiaBoolProp(newSel))
+		}
 	}
 	return events
 }
 
-func appendSelectionEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevPat, newPat uiaPatternState, prevContainerCount int) []uiaQueuedEvent {
-	prevSel, newSel := prevPat.isSelected(), newPat.isSelected()
+// appendSelectionAutomationEvent classifies SelectionItem automation events by
+// the container's final selected set: when selectedCount == 1, only the sole
+// final selected item emits ElementSelected and same-frame Added/Removed events
+// are suppressed regardless of Multiselectable.
+func appendSelectionAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, prevSel, newSel, inMulti, containerChanged bool) []uiaQueuedEvent {
 	c := rec.selContainer
-	if prevSel == newSel {
-		// Per Microsoft UIA ISelectionItemProvider: when removing other items
-		// from a multi-select container leaves exactly one selected item, raise
-		// ElementSelected for that sole survivor.
-		if newSel && newPat.inMultiselectable && c != nil && prevContainerCount > 1 && c.selectedCount == 1 {
+	if c == nil {
+		if prevSel == newSel {
+			return events
+		}
+		if newSel {
+			if inMulti {
+				return appendAutomationEvent(events, rec, uiaEventIDElementAddedToSelection)
+			}
 			return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
+		}
+		if inMulti {
+			return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
 		}
 		return events
 	}
-	events = appendPropChangedEvent(events, rec, uiaPropSelectionItemIsSelect, uiaBoolProp(prevSel), uiaBoolProp(newSel))
-	if newSel {
-		if newPat.inMultiselectable && (c == nil || c.selectedCount > 1) {
+	switch c.selectedCount {
+	case 0:
+		if prevSel && !newSel {
+			return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
+		}
+		return events
+	case 1:
+		if newSel && (prevSel != newSel || containerChanged) {
+			return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
+		}
+		return events
+	default:
+		if !prevSel && newSel {
 			return appendAutomationEvent(events, rec, uiaEventIDElementAddedToSelection)
 		}
-		return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
+		if prevSel && !newSel {
+			return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
+		}
+		return events
 	}
-	if newPat.inMultiselectable || (c != nil && c.selectedCount == 0) {
-		return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
-	}
-	return events
 }
 
 func uiaCommonOrderChanged(prevKids, newKids []*uiaNodeRecord) bool {

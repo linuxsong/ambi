@@ -183,7 +183,7 @@ func (p *uiaPatternState) valueIsReadOnly() bool {
 }
 
 func (p *uiaPatternState) rangeIsReadOnly() bool {
-	return p.role == "progressbar" || p.derivedReadOnly || !p.hasAction(uiaActSetValue)
+	return p.secure || p.role == "progressbar" || p.derivedReadOnly || !p.hasAction(uiaActSetValue)
 }
 
 func (p *uiaPatternState) canSetValue() bool {
@@ -541,11 +541,11 @@ func uiaPlanSetFocus(pat *uiaPatternState, keyID string, windowFocused, isFocusT
 	if pat.busy {
 		return false, false, uiaEInvalidOperation
 	}
-	if keyID != "" && pat.hasAction(uiaActFocus) {
-		return true, false, 0
-	}
 	if windowFocused && isFocusTarget {
 		return false, true, 0
+	}
+	if keyID != "" && pat.hasAction(uiaActFocus) {
+		return true, false, 0
 	}
 	return false, false, uiaEInvalidOperation
 }
@@ -676,14 +676,72 @@ func uiaReplanIntentAction(
 	}
 }
 
-// uiaPendingContainerStats computes the freshest selection-container context
-// and selected-item count for targetID inside an unmaterialized AXNode tree,
-// reusing uiaAdvanceCollection so propagation matches uiaTree.apply exactly.
-func uiaPendingContainerStats(root *platform.AXNode, targetID string) (inMultiselectable, hasContainer bool, selectedCount int) {
-	if root == nil || targetID == "" {
-		return false, false, 0
+func uiaSlotForIntent(intent uiaPendingIntent, fromRange bool) (slot int, ok bool) {
+	switch intent {
+	case uiaIntentInvoke:
+		return uiaSlotInvoke, true
+	case uiaIntentToggle:
+		return uiaSlotToggle, true
+	case uiaIntentSelect, uiaIntentAddSelection, uiaIntentRemoveSelection:
+		return uiaSlotSelectionItem, true
+	case uiaIntentExpand, uiaIntentCollapse:
+		return uiaSlotExpandCollapse, true
+	case uiaIntentFocus:
+		return uiaSlotFragment, true
+	case uiaIntentSetValue:
+		if fromRange {
+			return uiaSlotRangeValue, true
+		}
+		return uiaSlotValue, true
+	default:
+		return -1, false
+	}
+}
+
+func uiaIsInflightFallback(intent uiaPendingIntent, action string) bool {
+	if action != "toggle" && action != "press" {
+		return false
+	}
+	switch intent {
+	case uiaIntentSelect, uiaIntentAddSelection, uiaIntentRemoveSelection, uiaIntentExpand, uiaIntentCollapse:
+		return true
+	default:
+		return false
+	}
+}
+
+func uiaSameDirectedIntent(a, b uiaPendingIntent) bool {
+	if a == 0 || b == 0 {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	selA := a == uiaIntentSelect || a == uiaIntentAddSelection
+	selB := b == uiaIntentSelect || b == uiaIntentAddSelection
+	return selA && selB
+}
+
+// uiaPendingContext captures the live tree context for targetNode in an
+// unmaterialized AXNode tree (used for pattern-slot checks, container counts,
+// and focus resolution during dequeue replanning).
+type uiaPendingContext struct {
+	found         bool
+	isRoot        bool
+	parentCtx     uiaCollectionContext
+	hasContainer  bool
+	selectedCount int
+	targetIsFocus bool
+}
+
+func uiaPendingTargetContext(root, targetNode *platform.AXNode) uiaPendingContext {
+	var out uiaPendingContext
+	if root == nil || targetNode == nil {
+		return out
 	}
 	var targetContainer *platform.AXNode
+	var focusedNode *platform.AXNode
+	var focusedActive string
 	counts := make(map[*platform.AXNode]int)
 	seen := make(map[*platform.AXNode]bool)
 	var walk func(n *platform.AXNode, parentCtx uiaCollectionContext, container *platform.AXNode, depth int)
@@ -692,6 +750,15 @@ func uiaPendingContainerStats(root *platform.AXNode, targetID string) (inMultise
 			return
 		}
 		seen[n] = true
+		if n.Focused && (focusedNode == nil || focusedNode == root) {
+			focusedNode = n
+			focusedActive = n.ActiveDescendantID
+		}
+		if n == targetNode {
+			out.found = true
+			out.isRoot = depth == 0
+			out.parentCtx = parentCtx
+		}
 		if depth > 0 && container != nil && uiaRoleMatchesCollectionContainer(n.Role, parentCtx.kind) {
 			mask := uiaComputePatternMask(n, false, parentCtx)
 			if mask&(1<<uiaSlotSelectionItem) != 0 {
@@ -699,10 +766,9 @@ func uiaPendingContainerStats(root *platform.AXNode, targetID string) (inMultise
 				if pat.isSelected() {
 					counts[container]++
 				}
-				if n.ID == targetID {
+				if n == targetNode {
 					targetContainer = container
-					inMultiselectable = parentCtx.multiselectable
-					hasContainer = true
+					out.hasContainer = true
 				}
 			}
 		}
@@ -718,8 +784,20 @@ func uiaPendingContainerStats(root *platform.AXNode, targetID string) (inMultise
 		}
 	}
 	walk(root, uiaCollectionContext{}, nil, 0)
-	if hasContainer {
-		selectedCount = counts[targetContainer]
+	if !out.found {
+		return uiaPendingContext{}
 	}
-	return inMultiselectable, hasContainer, selectedCount
+	if out.hasContainer {
+		out.selectedCount = counts[targetContainer]
+	}
+	finalFocus := focusedNode
+	if finalFocus == nil {
+		finalFocus = root
+	} else if focusedActive != "" {
+		if activeTarget := uiaFindUniqueNodeByID(root, focusedActive); activeTarget != nil {
+			finalFocus = activeTarget
+		}
+	}
+	out.targetIsFocus = finalFocus == targetNode
+	return out
 }

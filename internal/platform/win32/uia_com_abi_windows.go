@@ -1536,6 +1536,7 @@ func uiaFreeVariant(v *uiaVariant) {
 	}
 	if procUiaVariantClear.Find() == nil {
 		call(procUiaVariantClear, uintptr(unsafe.Pointer(v)))
+		runtime.KeepAlive(v)
 		return
 	}
 	if v.vt == uiaVariantTypeBSTR && v.data[0] != 0 && procUiaSysFreeString.Find() == nil {

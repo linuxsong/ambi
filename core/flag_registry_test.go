@@ -166,4 +166,71 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 				maxTimersPerTurn, maxTimersPerAdvance, maxInternalTimersPerTurn, maxInternalTimersPerAdvance)
 		}
 	})
+
+	t.Run("textSpanFlags bit positions and SpanRole order", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(textSpanFlags(0)); got != 1 {
+			t.Fatalf("sizeof(textSpanFlags) = %d, want 1 (uint8)", got)
+		}
+		entries := []struct {
+			name string
+			bit  textSpanFlags
+			want textSpanFlags
+		}{
+			{"spanFlagHasColor", spanFlagHasColor, 1 << 0},
+			{"spanFlagItalic", spanFlagItalic, 1 << 1},
+			{"spanFlagUnderline", spanFlagUnderline, 1 << 2},
+			{"spanFlagStrike", spanFlagStrike, 1 << 3},
+			{"spanUnderlineMask", spanUnderlineMask, 0x7 << 4},
+		}
+		var union textSpanFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit in %#x", e.name, union)
+			}
+			union |= e.bit
+		}
+		if spanUnderlineShift != 4 {
+			t.Fatalf("spanUnderlineShift = %d, want 4", spanUnderlineShift)
+		}
+		if SpanRoleNone != 0 || SpanRoleCode != 1 || SpanRoleEmphasis != 2 || SpanRoleStrong != 3 ||
+			SpanRoleMark != 4 || SpanRoleInsertion != 5 || SpanRoleDeletion != 6 {
+			t.Fatalf("SpanRole enum drift: %d %d %d %d %d %d %d",
+				SpanRoleNone, SpanRoleCode, SpanRoleEmphasis, SpanRoleStrong,
+				SpanRoleMark, SpanRoleInsertion, SpanRoleDeletion)
+		}
+	})
+
+	t.Run("nodeKind iota order", func(t *testing.T) {
+		t.Parallel()
+		kinds := []struct {
+			name string
+			got  nodeKind
+			want nodeKind
+			tag  string
+		}{
+			{"kindDiv", kindDiv, 0, "div"},
+			{"kindText", kindText, 1, "text"},
+			{"kindComponent", kindComponent, 2, "component"},
+			{"kindFunc", kindFunc, 3, "func"},
+			{"kindErrorBoundary", kindErrorBoundary, 4, "error-boundary"},
+			{"kindOverlay", kindOverlay, 5, "overlay"},
+			{"kindEditableText", kindEditableText, 6, "editable-text"},
+			{"kindScrollView", kindScrollView, 7, "scroll-view"},
+			{"kindCanvas", kindCanvas, 8, "canvas"},
+			{"kindOverflowRow", kindOverflowRow, 9, "overflow-row"},
+			{"kindTextLink", kindTextLink, 10, "link"},
+		}
+		for _, k := range kinds {
+			if k.got != k.want {
+				t.Fatalf("%s = %d, want %d", k.name, k.got, k.want)
+			}
+			if gotTag := kindTagName(k.got); gotTag != k.tag {
+				t.Fatalf("kindTagName(%s) = %q, want %q", k.name, gotTag, k.tag)
+			}
+		}
+	})
 }

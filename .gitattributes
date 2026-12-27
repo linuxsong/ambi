@@ -2,6 +2,7 @@
 # core.autocrlf defaults to true) stay byte-identical for scripts, generators,
 # multiline regexes, and go:embed SHA-256 digests (including shaders and Go).
 * text=auto eol=lf
+*.metal text eol=lf
 # cmd.exe misparses labels in batch files with LF line endings.
 *.cmd text eol=crlf
 *.bat text eol=crlf

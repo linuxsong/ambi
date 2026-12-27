@@ -72,6 +72,7 @@ const (
 	kindScrollView
 	kindCanvas
 	kindOverflowRow
+	kindTextLink
 )
 
 func kindTagName(k nodeKind) string {
@@ -96,6 +97,8 @@ func kindTagName(k nodeKind) string {
 		return "canvas"
 	case kindOverflowRow:
 		return "overflow-row"
+	case kindTextLink:
+		return "link"
 	default:
 		return "node"
 	}
@@ -205,6 +208,7 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	rich           *richTextCold
 }
 
 type eachSlotKey struct {
@@ -238,6 +242,7 @@ type nodeCold struct {
 
 	// Text payload.
 	text     *textCold
+	textLink *textLinkCold
 	editable *editableCold
 
 	// Canvas payload (nil for non-canvas nodes).

@@ -40,9 +40,6 @@ import (
 // the package passes.
 const gotestLogDirEnv = "_AMBI_TEST_LOG_DIR"
 
-// defaultShardPackages are the packages that gotest splits (D3403).
-var defaultShardPackages = []string{"github.com/linuxsong/ambi/ui"}
-
 // defaultGoTestTimeout is go test's default -timeout.
 const defaultGoTestTimeout = 10 * time.Minute
 
@@ -209,7 +206,6 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 		stateDir:   cfg.Get("AMBI_TEST_STATE_DIR"),
 		keepLogDir: parseEnvSlice(rawEnv)[gotestLogDirEnv],
 		slice:      slice,
-		shardPkgs:  defaultShardPackages,
 		exclPkg:    defaultExclusivePkg,
 		memBudget:  mem / 4,
 		maxProcs:   max(2, runtime.NumCPU()/2),
@@ -510,14 +506,25 @@ func (g *goTester) packageVariant(p *goTestPass, lp listedPackage) (rel, variant
 }
 
 func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
-	if p.shards > 1 || g.slice.active() {
+	_, variant := g.packageVariant(p, lp)
+	if g.replay != nil && lp.ImportPath == g.replay.Package && variant == g.replay.Variant {
 		return true
 	}
-	if g.replay == nil {
+	if p.shards <= 1 && !g.slice.active() {
 		return false
 	}
-	_, variant := g.packageVariant(p, lp)
-	return lp.ImportPath == g.replay.Package && variant == g.replay.Variant
+	if len(g.shardPkgs) > 0 {
+		return slices.Contains(g.shardPkgs, lp.ImportPath)
+	}
+	var hist *durationHistory
+	if !g.slice.active() && g.stateDir != "" {
+		var err error
+		hist, err = loadDurationHistory(durationHistoryPath(g.stateDir, variant), lp.ImportPath, variant)
+		if err != nil {
+			hist = nil
+		}
+	}
+	return shouldAutoShard(lp, hist, g.slice.active())
 }
 
 // runShared runs the shared phase of one pass: its sharded packages through
@@ -549,7 +556,7 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 	}
 	var sharded, plain []listedPackage
 	for _, lp := range pkgs {
-		if !plainOnly && slices.Contains(g.shardPkgs, lp.ImportPath) && g.shouldShardPackage(p, lp) {
+		if !plainOnly && g.shouldShardPackage(p, lp) {
 			sharded = append(sharded, lp)
 		} else {
 			plain = append(plain, lp)
@@ -1278,7 +1285,7 @@ func (g *goTester) finishSharded(ctx context.Context, sr *shardedRun) bool {
 	}
 	fmt.Fprintf(&report, "ok  \t%s\t%.3fs (shards=%d)\n", sr.pkg.ImportPath, elapsed, len(sr.plan.Shards))
 	if !g.slice.active() {
-		if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, g.now()); changed {
+		if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, len(sr.pkg.testFiles()), g.now()); changed {
 			if err := writeDurationHistory(sr.histPath, next); err != nil {
 				fmt.Fprintf(&report, "gotest: write %s: %v\n", sr.histPath, err)
 			}

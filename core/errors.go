@@ -8,6 +8,9 @@ import (
 	"sync"
 )
 
+// ErrUnsupported reports that an operation is not yet supported by the runtime.
+var ErrUnsupported = errors.ErrUnsupported
+
 const (
 	maxErrorLedgerCap      = 256
 	maxOnErrorDrainPerTurn = 256

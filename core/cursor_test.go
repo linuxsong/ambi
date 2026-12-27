@@ -2290,3 +2290,62 @@ func TestCursorUnwindSafeDedupeSideEffectsMatrixAndAdvanceSingleWake(t *testing.
 		hc.Settle()
 	})
 }
+
+func TestCursorTextLinkHoverActiveDirtyAndCursorSync(t *testing.T) {
+	clicked := 0
+	var textRef Ref
+	hc := newPointerTestHeadless(t, Rich(
+		Span("open link").Link(func(*Cx) { clicked++ }),
+	).Ref(&textRef), 200, 80)
+	defer hc.Close()
+
+	w := hc.win
+	w.plat = newFakeCursorPlat()
+	parentText := w.pipeline.tree.arena.resolve(textRef.NodeID())
+	if parentText == nil || len(parentText.children) != 1 || parentText.children[0].kind != kindTextLink {
+		t.Fatalf("expected single kindTextLink child under Rich text, got %+v", parentText)
+	}
+	linkNode := parentText.children[0]
+	if linkNode.cold == nil || linkNode.cold.textLink == nil || len(linkNode.cold.textLink.hits) == 0 {
+		t.Fatal("expected hit rect on kindTextLink")
+	}
+	hit := linkNode.cold.textLink.hits[0]
+	center := Point{X: hit.X + hit.Width/2, Y: hit.Y + hit.Height/2}
+
+	// 1. Hover into kindTextLink: setHoverFlag marks parent kindText dirtyPaint AND resolves CursorPointer.
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: center})
+	if linkNode.flags&flagHasHover == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
+		t.Fatalf("link hover: hover=%v dirtyPaint=%v cursor=%v",
+			linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+	}
+	hc.Frame()
+
+	// 2. Press on kindTextLink: syncInteractionFlags marks dirtyPaint AND marks cursor dirty.
+	w.cursor.committed = CursorDefault
+	w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
+	if linkNode.flags&flagHasActive == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
+		t.Fatalf("link active: active=%v dirtyPaint=%v cursor=%v",
+			linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+	}
+	hc.Frame()
+
+	// 3. Release on kindTextLink: syncInteractionFlags clears active, marks dirtyPaint, fires click, and marks cursor dirty.
+	w.cursor.committed = CursorDefault
+	w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
+	if linkNode.flags&flagHasActive != 0 || parentText.dirty&dirtyPaint == 0 || clicked != 1 || w.cursor.committed != CursorPointer {
+		t.Fatalf("link release: active=%v dirtyPaint=%v clicked=%d cursor=%v",
+			linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, clicked, w.cursor.committed)
+	}
+	hc.Frame()
+
+	// 4. Move outside link: clearHoverFlag clears hover, marks dirtyPaint, and restores Default cursor.
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 190, Y: 70}})
+	if linkNode.flags&flagHasHover != 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorDefault {
+		t.Fatalf("link leave: hover=%v dirtyPaint=%v cursor=%v",
+			linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+	}
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after link cursor cycle: %v", err)
+	}
+}

@@ -218,6 +218,9 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 	if fn == nil || !keyActivatable(t, fn) {
 		return false
 	}
+	if ev.Key == KeySpace && isLinkSemanticNode(fn) {
+		return false
+	}
 	if ev.Repeat {
 		return true
 	}

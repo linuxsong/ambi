@@ -251,10 +251,24 @@ type idIndex struct {
 }
 
 type idEntry struct {
-	id         NodeID
-	rawPath    string
-	bareID     string
-	isExplicit bool
+	id           NodeID
+	parentID     NodeID // non-zero only when isSynthetic == true
+	rawPath      string
+	bareID       string
+	syntheticSeg string // e.g., "link0"
+	isExplicit   bool
+	isSynthetic  bool
+}
+
+func textLinkSyntheticSeg(n *RenderNode) (NodeID, string, bool) {
+	if n == nil || n.kind != kindTextLink || n.cold == nil || n.cold.textLink == nil {
+		return 0, "", false
+	}
+	p := n.parentPtr
+	if p == nil || p.cold == nil || p.cold.explicitID == "" {
+		return 0, "", false
+	}
+	return p.id, "link" + strconv.Itoa(n.cold.textLink.linkIndex), true
 }
 
 type idScope struct {
@@ -367,14 +381,15 @@ func (t *treeStore) rebuildTrackA(root *RenderNode) {
 	collectIDEntries(root, idScope{}, scopeCounts, &entries, reserved)
 
 	taken := make(map[string]struct{}, len(entries))
+	// Pass 1: user-explicit IDs (never displaced by synthetic link IDs).
 	for _, entry := range entries {
-		finalPath, suffix := assignUniqueIDPath(entry.rawPath, entry.isExplicit, taken, reserved)
-		taken[finalPath] = struct{}{}
-		idx.pathByID[entry.id] = finalPath
-		idx.idByPath[finalPath] = entry.id
 		if !entry.isExplicit {
 			continue
 		}
+		finalPath, suffix := assignUniqueIDPath(entry.rawPath, true, taken, reserved)
+		taken[finalPath] = struct{}{}
+		idx.pathByID[entry.id] = finalPath
+		idx.idByPath[finalPath] = entry.id
 		idx.explicitByBareID[entry.bareID] = append(idx.explicitByBareID[entry.bareID], entry.id)
 		if suffix != "" {
 			disambig := entry.bareID + suffix
@@ -383,6 +398,29 @@ func (t *treeStore) rebuildTrackA(root *RenderNode) {
 				idx.byDisambigID[disambig] = entry.id
 			}
 		}
+	}
+	// Pass 2: synthetic link IDs derived from their parent's final path.
+	for _, entry := range entries {
+		if !entry.isSynthetic {
+			continue
+		}
+		if parentFinal := idx.pathByID[entry.parentID]; parentFinal != "" {
+			candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
+			finalPath, _ := assignUniqueIDPath(candBase, false, taken, reserved)
+			taken[finalPath] = struct{}{}
+			idx.pathByID[entry.id] = finalPath
+			idx.idByPath[finalPath] = entry.id
+		}
+	}
+	// Pass 3: anonymous paths yield to both explicit and synthetic paths.
+	for _, entry := range entries {
+		if entry.isExplicit || entry.isSynthetic {
+			continue
+		}
+		finalPath, _ := assignUniqueIDPath(entry.rawPath, false, taken, reserved)
+		taken[finalPath] = struct{}{}
+		idx.pathByID[entry.id] = finalPath
+		idx.idByPath[finalPath] = entry.id
 	}
 }
 
@@ -403,11 +441,28 @@ func (t *treeStore) rebuildTrackB(root *RenderNode) {
 	}
 
 	semTaken := make(map[string]struct{}, len(semEntries))
+	// Pass 1: user-explicit semantic IDs (may emit duplicateErrors).
 	for _, entry := range semEntries {
+		if !entry.isExplicit {
+			continue
+		}
 		finalPath, _ := idx.assignTrackBPath(entry, semTaken, semReserved, t.allowDuplicateIDs)
 		semTaken[finalPath] = struct{}{}
 		idx.semIDByNode[entry.id] = finalPath
 		idx.semNodeByID[finalPath] = entry.id
+	}
+	// Pass 2: synthetic link semantic IDs yield to explicit IDs without duplicateErrors.
+	for _, entry := range semEntries {
+		if !entry.isSynthetic {
+			continue
+		}
+		if parentFinal := idx.semIDByNode[entry.parentID]; parentFinal != "" {
+			candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
+			finalPath, _ := assignUniqueIDPath(candBase, false, semTaken, semReserved)
+			semTaken[finalPath] = struct{}{}
+			idx.semIDByNode[entry.id] = finalPath
+			idx.semNodeByID[finalPath] = entry.id
+		}
 	}
 }
 
@@ -495,7 +550,14 @@ func collectSemIDEntries(
 	if n.cold != nil {
 		nodeScope = advanceNodeIDScope(scope, n.cold)
 	}
-	if n.cold != nil && n.cold.explicitID != "" {
+	if parentID, seg, ok := textLinkSyntheticSeg(n); ok {
+		*entries = append(*entries, idEntry{
+			id:           n.id,
+			parentID:     parentID,
+			syntheticSeg: seg,
+			isSynthetic:  true,
+		})
+	} else if n.cold != nil && n.cold.explicitID != "" {
 		rawPath := joinScopeAndName(nodeScope.prefix, nodeScope.hasScope, n.cold.explicitID)
 		reserved[rawPath] = struct{}{}
 		*entries = append(*entries, idEntry{
@@ -531,18 +593,27 @@ func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[n
 	if n.cold != nil {
 		nodeScope = advanceNodeIDScope(scope, n.cold)
 	}
-	rawPath, isExplicit := computeNodeRawPath(n, nodeScope, scopeCounts)
-	var bareID string
-	if isExplicit {
-		reserved[rawPath] = struct{}{}
-		bareID = n.cold.explicitID
+	if parentID, seg, ok := textLinkSyntheticSeg(n); ok {
+		*entries = append(*entries, idEntry{
+			id:           n.id,
+			parentID:     parentID,
+			syntheticSeg: seg,
+			isSynthetic:  true,
+		})
+	} else {
+		rawPath, isExplicit := computeNodeRawPath(n, nodeScope, scopeCounts)
+		var bareID string
+		if isExplicit {
+			reserved[rawPath] = struct{}{}
+			bareID = n.cold.explicitID
+		}
+		*entries = append(*entries, idEntry{
+			id:         n.id,
+			rawPath:    rawPath,
+			bareID:     bareID,
+			isExplicit: isExplicit,
+		})
 	}
-	*entries = append(*entries, idEntry{
-		id:         n.id,
-		rawPath:    rawPath,
-		bareID:     bareID,
-		isExplicit: isExplicit,
-	})
 	for _, ch := range n.children {
 		collectIDEntries(ch, nodeScope, scopeCounts, entries, reserved)
 	}
@@ -640,6 +711,7 @@ type treeStore struct {
 	overflowStates       map[*OverflowState]NodeID
 	overflowSlotScratch  []overflowSlotMeta
 	editableNodeCount    int
+	textLinkCount        int
 	editableNeedsResolve bool
 	presentedScale       float32
 	verifyWindowActive   bool
@@ -1565,10 +1637,17 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	if n.kind == kindEditableText {
 		t.editableNodeCount--
 	}
+	if n.kind == kindTextLink {
+		t.textLinkCount--
+	}
 	if n.kind == kindOverflowRow {
 		t.removeOverflowRowID(n.id)
 	}
 	if c := n.cold; c != nil {
+		if c.text != nil {
+			c.text.rich = nil
+		}
+		c.textLink = nil
 		if c.editable != nil {
 			c.editable.clearLayoutCache()
 			c.editable.leaf = nil

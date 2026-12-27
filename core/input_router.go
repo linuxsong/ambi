@@ -374,6 +374,14 @@ func (r *inputRouter) syncInteractionFlags(id NodeID) bool {
 	updateFlag(&n.flags, flagHasDragging, wantDrag)
 	r.win.markCursorDirty()
 
+	if n.kind == kindTextLink {
+		if wantActive != hadActive && (!wantActive || nodeEligibleForPointer(t, n)) {
+			markTextLinkVisualDirty(t, n, false)
+			return true
+		}
+		return false
+	}
+
 	var clearedMask nodeFlags
 	if hadActive && !wantActive {
 		clearedMask |= flagHasActive
@@ -403,6 +411,10 @@ func (r *inputRouter) clearHoverFlag(id NodeID) bool {
 	}
 	n.flags &^= flagHasHover
 	r.win.markCursorDirty()
+	if n.kind == kindTextLink {
+		markTextLinkVisualDirty(t, n, false)
+		return true
+	}
 	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasHover != 0 {
 		t.markDirty(n, dirtyStyle)
 		return true
@@ -421,8 +433,14 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 	}
 	n.flags |= flagHasHover
 	r.win.markCursorDirty()
-	if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
-		t.markDirty(n, dirtyStyle)
+	if nodeEligibleForPointer(t, n) {
+		if n.kind == kindTextLink {
+			markTextLinkVisualDirty(t, n, false)
+			return
+		}
+		if !n.hasStaticStyleOnly() {
+			t.markDirty(n, dirtyStyle)
+		}
 	}
 }
 
@@ -700,6 +718,9 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 
 func nodeEligibleForPointer(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
+		return false
+	}
+	if n.kind == kindTextLink && (n.cold == nil || n.cold.textLink == nil || len(n.cold.textLink.hits) == 0) {
 		return false
 	}
 	geom := eventGeometryNode(n)

@@ -416,6 +416,15 @@ func (q *timerQueue) cancelInternalTimer(kind internalTimerKind, key uint64) boo
 	return false
 }
 
+func (q *timerQueue) hasInternalTimer(kind internalTimerKind, key uint64) bool {
+	for i := range q.internalEntries {
+		if q.internalEntries[i].kind == kind && q.internalEntries[i].key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *timerQueue) cancelByOwner(owner NodeID) {
 	if owner == 0 || len(q.entries) == 0 {
 		return

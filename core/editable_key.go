@@ -49,6 +49,7 @@ func (w *Window) dispatchPasteEvent(pd platform.PasteData) {
 	if t == nil || r.dispatchRevoked() || !(pd.HasText || pd.Text != "") {
 		return
 	}
+	r.clearEditableClickRecord()
 	if !utf8.ValidString(pd.Text) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
@@ -125,6 +126,7 @@ func (w *Window) dispatchTextEvent(s string) {
 	if t == nil || r.dispatchRevoked() || s == "" {
 		return
 	}
+	r.clearEditableClickRecord()
 	if !utf8.ValidString(s) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return

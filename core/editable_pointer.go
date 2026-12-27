@@ -1,0 +1,538 @@
+package core
+
+import (
+	"slices"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+const (
+	editableEdgeScrollTimerKey uint64 = 1
+	editableEdgeScrollInterval        = 16 * time.Millisecond
+)
+
+type editableSelectMode uint8
+
+const (
+	editableSelectChar editableSelectMode = iota
+	editableSelectWord
+	editableSelectParagraph
+)
+
+type editableClickRecord struct {
+	pointerID    PointerID
+	pointerType  PointerType
+	targetID     NodeID
+	state        *TextFieldState
+	textRev      uint64 // invalidates multi-click across programmatic SetText/Replace
+	targetOrigin Point  // nodeWindowBounds origin; invalidates across ancestor scroll/relayout
+	targetScroll Point  // own scrollCold.offset; invalidates across own scroll
+	pos          Point
+	at           time.Time
+	count        int
+}
+
+type editableDragSession struct {
+	active       bool
+	gen          uint64 // monotonic session generation; re-checked after every callback
+	pointerID    PointerID
+	pointerType  PointerType
+	targetID     NodeID
+	state        *TextFieldState
+	textRev      uint64 // TextFieldState.textRev captured at drag start; mismatch immediately stops drag
+	mode         editableSelectMode
+	anchorStart  int
+	anchorEnd    int
+	lastPos      Point
+	lastMods     Modifiers
+	edgeLastTick time.Time
+	// No shadow timer boolean: w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) is the sole SSOT.
+}
+
+type editableInputState struct {
+	nextDragGen uint64
+	lastClick   editableClickRecord
+	drag        editableDragSession
+}
+
+func isLiveEditablePointerNode(t *treeStore, n *RenderNode) bool {
+	if !nodeEligibleForPointer(t, n) || n.kind != kindEditableText || n.flags&flagRedacted != 0 {
+		return false
+	}
+	ec := n.editableCold()
+	return ec != nil && ec.state != nil
+}
+
+func (r *inputRouter) findEditablePointerTarget(chain []NodeID) *RenderNode {
+	t := r.tree()
+	for _, id := range slices.Backward(chain) {
+		n := t.arena.resolve(id)
+		if isLiveEditablePointerNode(t, n) {
+			return n
+		}
+	}
+	return nil
+}
+
+func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
+	var origin Point
+	if wb, ok := nodeWindowBounds(t, target); ok {
+		origin = Point{X: wb.X, Y: wb.Y}
+	}
+	var scrollOff Point
+	if sc := target.scrollCold(); sc != nil {
+		scrollOff = sc.offset
+	}
+	now := r.eventNow()
+	clicks := 1
+	if rawClicks >= 1 {
+		clicks = rawClicks
+	} else {
+		prev := r.editable.lastClick
+		dt := now.Sub(prev.at)
+		sameTarget := prev.count > 0 &&
+			prev.pointerID == ev.PointerID &&
+			prev.pointerType == ev.Type &&
+			prev.targetID == target.id &&
+			prev.state == state &&
+			prev.textRev == state.textRev &&
+			prev.targetOrigin == origin &&
+			prev.targetScroll == scrollOff
+		if sameTarget && dt >= 0 && dt <= doubleClickMaxInterval && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
+			clicks = prev.count + 1
+		}
+	}
+	r.editable.lastClick = editableClickRecord{
+		pointerID:    ev.PointerID,
+		pointerType:  ev.Type,
+		targetID:     target.id,
+		state:        state,
+		textRev:      state.textRev,
+		targetOrigin: origin,
+		targetScroll: scrollOff,
+		pos:          ev.Position,
+		at:           now,
+		count:        clicks,
+	}
+	return clicks
+}
+
+func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev PointerEvent, rawClicks int) {
+	t := r.tree()
+	ec := target.editableCold()
+	state := ec.state
+	// Clear regular Div lastClick so alternating card <-> editable clicks never trigger outer OnDoubleClick.
+	r.lastClick = clickRecord{}
+
+	idx, aff, ok := r.editableHitOffset(t, target, ev.Position)
+	if !ok {
+		return
+	}
+	multi := ec.effectiveMultiLine()
+	var mode editableSelectMode
+	var anchorStart, anchorEnd int
+	var nextSel TextSelection
+	nextAff := aff
+	if ev.Modifiers.Shift() {
+		r.clearEditableClickRecord()
+		mode = editableSelectChar
+		anchorStart = state.sel.Anchor
+		anchorEnd = state.sel.Anchor
+		nextSel = TextSelection{Anchor: anchorStart, Focus: idx}
+	} else {
+		clicks := r.resolveEditableDownClicks(t, target, state, ev, rawClicks)
+		mode = editableSelectMode((clicks - 1) % 3)
+		if mode == editableSelectChar {
+			anchorStart, anchorEnd = idx, idx
+			nextSel = CollapsedSelection(idx)
+		} else {
+			anchorStart, anchorEnd = editableUnitRange(state.text, idx, multi, mode)
+			nextSel = TextSelection{Anchor: anchorStart, Focus: anchorEnd}
+			nextAff = text.AffinityStrong
+		}
+	}
+
+	r.stopEditableDrag()
+	r.editable.nextDragGen++
+	gen := r.editable.nextDragGen
+	textRev := state.textRev
+	r.editable.drag = editableDragSession{
+		active:      true,
+		gen:         gen,
+		pointerID:   ev.PointerID,
+		pointerType: ev.Type,
+		targetID:    target.id,
+		state:       state,
+		textRev:     textRev,
+		mode:        mode,
+		anchorStart: anchorStart,
+		anchorEnd:   anchorEnd,
+		lastPos:     ev.Position,
+		lastMods:    ev.Modifiers,
+	}
+	if ev.Type != PointerTouch && r.win != nil {
+		r.win.markCursorDirty()
+	}
+	r.win.applyEditableSelectionMode(t, target.id, nextSel, nextAff, false, 0, true)
+	if r.dispatchRevoked() || !r.editable.drag.active || r.editable.drag.gen != gen ||
+		r.editable.drag.state != state || state.textRev != textRev {
+		r.stopEditableDrag()
+	}
+}
+
+func (r *inputRouter) isEditableDragPointer(id PointerID, typ PointerType) bool {
+	d := &r.editable.drag
+	return d.active && d.pointerID == id && d.pointerType == typ
+}
+
+func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
+	t := r.tree()
+	d := &r.editable.drag
+	n := r.resolveLiveEditableForDrag(t, d)
+	if n == nil {
+		r.stopEditableDrag()
+		return
+	}
+	d.lastPos = ev.Position
+	d.lastMods = ev.Modifiers
+	r.win.cancelPendingEditableReveal(n.id)
+
+	gen, targetID, state, textRev := d.gen, d.targetID, d.state, d.textRev
+	mode, anchorStart, anchorEnd := d.mode, d.anchorStart, d.anchorEnd
+	multi := n.editableCold().effectiveMultiLine()
+
+	if idx, aff, ok := r.editableHitOffset(t, n, ev.Position); ok {
+		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
+		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
+		nextAff := aff
+		if mode != editableSelectChar {
+			nextAff = text.AffinityStrong
+		}
+		r.win.applyEditableSelectionMode(t, targetID, nextSel, nextAff, false, 0, false)
+	}
+	live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag)
+	if r.dispatchRevoked() || !r.editable.drag.active || r.editable.drag.gen != gen ||
+		r.editable.drag.targetID != targetID || r.editable.drag.state != state ||
+		state.textRev != textRev || live == nil {
+		r.stopEditableDrag()
+		return
+	}
+	r.syncEditableEdgeScrollTimer(live, ev.Position)
+}
+
+func (r *inputRouter) stopEditableDrag() {
+	wasActive := r.editable.drag.active
+	prevType := r.editable.drag.pointerType
+	r.disarmEditableEdgeScrollTimer()
+	r.editable.drag = editableDragSession{}
+	if wasActive && prevType != PointerTouch && r.win != nil {
+		r.win.markCursorDirty()
+	}
+}
+
+func (r *inputRouter) disarmEditableEdgeScrollTimer() {
+	if r.win != nil {
+		r.win.timers.cancelInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey)
+	}
+	r.editable.drag.edgeLastTick = time.Time{}
+}
+
+func (r *inputRouter) clearEditableClickRecord() {
+	r.editable.lastClick = editableClickRecord{}
+}
+
+func (r *inputRouter) resetEditableInteraction() {
+	r.stopEditableDrag()
+	r.clearEditableClickRecord()
+}
+
+func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
+	if r.editable.lastClick.targetID.Valid() {
+		var n *RenderNode
+		if t != nil {
+			n = t.arena.resolve(r.editable.lastClick.targetID)
+		}
+		if !isLiveEditablePointerNode(t, n) || n.editableCold().state != r.editable.lastClick.state {
+			r.clearEditableClickRecord()
+		}
+	}
+	if !r.editable.drag.active {
+		return
+	}
+	n := r.resolveLiveEditableForDrag(t, &r.editable.drag)
+	if n == nil {
+		r.stopEditableDrag()
+		return
+	}
+	// If the live editable switched to single-line (or lost scrollability),
+	// keep drag selection alive while immediately disarming edge auto-scroll.
+	if n.flags&flagScrollable == 0 || !n.editableCold().effectiveMultiLine() {
+		r.disarmEditableEdgeScrollTimer()
+	}
+}
+
+func (r *inputRouter) resolveLiveEditableForDrag(t *treeStore, d *editableDragSession) *RenderNode {
+	if t == nil || !d.active {
+		return nil
+	}
+	n := t.arena.resolve(d.targetID)
+	if !isLiveEditablePointerNode(t, n) {
+		return nil
+	}
+	ec := n.editableCold()
+	if ec.state != d.state || ec.state.textRev != d.textRev {
+		return nil
+	}
+	return n
+}
+
+func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
+	winBounds, ok := nodeWindowBounds(t, n)
+	if !ok {
+		return 0, text.AffinityStrong, false
+	}
+	ec := n.editableCold()
+	state := ec.state
+	if state.text == "" {
+		return 0, text.AffinityStrong, true
+	}
+	localPadBox, localContentRect, pad := editablePaddingAndContentRect(n)
+	dx := winBounds.X - n.bounds.X
+	dy := winBounds.Y - n.bounds.Y
+	contentX := localContentRect.X + dx
+	contentY := localContentRect.Y + dy
+	padBoxY := localPadBox.Y + dy
+	scale := normalizeScale(t.presentedScale)
+
+	if ec.effectiveMultiLine() {
+		if !ec.hasFreshBlocks() {
+			return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+		}
+		var scrollY float32
+		if sc := n.scrollCold(); sc != nil {
+			scrollY = sc.presentedScrollShift(scale).Y
+		}
+		textOriginY := padBoxY + pad[0] - scrollY
+		shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
+		idx, aff := ec.blocks.IndexAt((winPos.X-contentX)*scale, (winPos.Y-textOriginY)*scale, shiftFn)
+		return idx, aff, true
+	}
+	if ec.para == nil || len(ec.para.Lines) == 0 || ec.layoutTextRev != state.textRev {
+		return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+	}
+	line := &ec.para.Lines[0]
+	winContentRect := Rect{
+		X:      contentX,
+		Y:      contentY,
+		Width:  localContentRect.Width,
+		Height: localContentRect.Height,
+	}
+	focused := n.flags&flagHasFocus != 0 && r.win.active
+	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, ec.committedScrollX)
+	projIdx, aff := line.IndexAtX((winPos.X - originX) * scale)
+	return projToOrigOffset(projIdx, ec.breakMap), aff, true
+}
+
+func editableWordRangeAt(s string, idx int) (start, end int) {
+	if s == "" {
+		return 0, 0
+	}
+	idx = snapToGraphemeBoundary(s, idx)
+	if a, b, isWord := text.WordAround(s, idx); isWord {
+		return a, b
+	}
+	if idx == len(s) {
+		idx = text.PrevGrapheme(s, idx)
+	}
+	a, b, _ := text.WordAt(s, idx)
+	return a, b
+}
+
+func editableUnitRange(s string, idx int, multi bool, mode editableSelectMode) (start, end int) {
+	switch mode {
+	case editableSelectWord:
+		return editableWordRangeAt(s, idx)
+	case editableSelectParagraph:
+		if !multi {
+			return 0, len(s)
+		}
+		return text.ParagraphAround(s, idx)
+	default:
+		return idx, idx
+	}
+}
+
+func computeEditableDragSelection(mode editableSelectMode, anchorStart, anchorEnd, curIdx, unitStart, unitEnd int) TextSelection {
+	if mode == editableSelectChar {
+		return TextSelection{Anchor: anchorStart, Focus: curIdx}
+	}
+	if unitStart < anchorStart {
+		return TextSelection{Anchor: anchorEnd, Focus: unitStart}
+	}
+	if unitEnd > anchorEnd {
+		return TextSelection{Anchor: anchorStart, Focus: unitEnd}
+	}
+	return TextSelection{Anchor: anchorStart, Focus: anchorEnd}
+}
+
+func editableEdgeScrollDirection(padBox Rect, pointerY float32) (dir int, dist float32) {
+	if pointerY < padBox.Y {
+		return -1, padBox.Y - pointerY
+	}
+	bottom := padBox.Y + padBox.Height
+	if pointerY > bottom {
+		return 1, pointerY - bottom
+	}
+	return 0, 0
+}
+
+func editableEdgeCanScrollFurther(sc *scrollCold, dir int) bool {
+	if sc == nil || !sc.canScrollY {
+		return false
+	}
+	if dir < 0 {
+		return sc.offset.Y > sc.min.Y
+	}
+	if dir > 0 {
+		return sc.offset.Y < sc.max.Y
+	}
+	return false
+}
+
+// editableEdgeScrollVelocity maps distance outside the vertical viewport edge
+// to a linear ramp in [120, 900] logical px/s over 120 px.
+func editableEdgeScrollVelocity(dist float32) float32 {
+	if !(dist > 0) || !isFinite(dist) {
+		return 0
+	}
+	t := min(dist/120, 1)
+	return 120 + t*(900-120)
+}
+
+func editableWindowPadBox(t *treeStore, n *RenderNode) (Rect, bool) {
+	winBounds, ok := nodeWindowBounds(t, n)
+	if !ok {
+		return Rect{}, false
+	}
+	localPadBox, _, _ := editablePaddingAndContentRect(n)
+	return Rect{
+		X:      localPadBox.X + (winBounds.X - n.bounds.X),
+		Y:      localPadBox.Y + (winBounds.Y - n.bounds.Y),
+		Width:  localPadBox.Width,
+		Height: localPadBox.Height,
+	}, true
+}
+
+func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
+	t := r.tree()
+	sc := n.scrollCold()
+	winPadBox, ok := editableWindowPadBox(t, n)
+	if !ok || t == nil || n.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY {
+		r.disarmEditableEdgeScrollTimer()
+		return
+	}
+	dir, _ := editableEdgeScrollDirection(winPadBox, winPos.Y)
+	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
+		r.disarmEditableEdgeScrollTimer()
+		return
+	}
+	// Queue SSOT anti-starvation (Subtraction 2): only arm when absent from queue;
+	// high-frequency moves update lastPos without pushing back the 16ms fire deadline.
+	if !r.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+		r.armEditableEdgeScrollTimer(n.id, r.eventNow())
+	}
+}
+
+func (r *inputRouter) armEditableEdgeScrollTimer(targetID NodeID, now time.Time) {
+	r.editable.drag.edgeLastTick = now
+	r.win.timers.scheduleInternalTimer(
+		r.win,
+		internalTimerEdgeScroll,
+		editableEdgeScrollTimerKey,
+		now.Add(editableEdgeScrollInterval),
+		targetID,
+		(*Window).onEditableEdgeScrollTick,
+	)
+}
+
+func (w *Window) onEditableEdgeScrollTick() {
+	r := &w.input
+	if !w.isVisibleActive() {
+		r.stopEditableDrag()
+		return
+	}
+	t := r.tree()
+	d := &r.editable.drag
+	n := r.resolveLiveEditableForDrag(t, d)
+	if n == nil {
+		r.stopEditableDrag()
+		return
+	}
+	sc := n.scrollCold()
+	winPadBox, ok := editableWindowPadBox(t, n)
+	if !ok || n.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY {
+		r.disarmEditableEdgeScrollTimer()
+		return
+	}
+	dir, dist := editableEdgeScrollDirection(winPadBox, d.lastPos.Y)
+	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
+		r.disarmEditableEdgeScrollTimer()
+		return
+	}
+
+	now := w.currentNow()
+	dt := editableEdgeScrollInterval
+	if !d.edgeLastTick.IsZero() {
+		if elapsed := now.Sub(d.edgeLastTick); elapsed > 0 {
+			dt = min(elapsed, 100*time.Millisecond)
+		}
+	}
+	d.edgeLastTick = now
+	step := editableEdgeScrollVelocity(dist) * float32(dt.Seconds()) * float32(dir)
+	w.cancelPendingEditableReveal(n.id)
+	nextY := clampScrollAxis(sc.offset.Y+step, sc.min.Y, sc.max.Y)
+	if nextY != sc.offset.Y {
+		sc.offset.Y = nextY
+		t.markScrollOffsetDirty(n)
+		w.pipeline.markScrollPrevDirty(n)
+		w.scroll.offsetsDirty = true
+	}
+
+	gen, targetID, state, textRev := d.gen, d.targetID, d.state, d.textRev
+	mode, anchorStart, anchorEnd := d.mode, d.anchorStart, d.anchorEnd
+	lastPos := d.lastPos
+	multi := n.editableCold().effectiveMultiLine()
+
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	r.enterInputDispatch(d.pointerID, d.pointerType, PointerMove, PointerButtonNone)
+	completed := false
+	defer func() {
+		r.leaveInputDispatch()
+		if !completed {
+			r.stopEditableDrag()
+		}
+		w.wakeIfNeedsNextFrame()
+	}()
+
+	if idx, aff, hitOK := r.editableHitOffset(t, n, lastPos); hitOK {
+		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
+		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
+		nextAff := aff
+		if mode != editableSelectChar {
+			nextAff = text.AffinityStrong
+		}
+		w.applyEditableSelectionMode(t, targetID, nextSel, nextAff, false, 0, false)
+	}
+	completed = true
+
+	live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag)
+	if !w.isVisibleActive() || r.dispatchRevoked() || !r.editable.drag.active ||
+		r.editable.drag.gen != gen || r.editable.drag.targetID != targetID ||
+		r.editable.drag.state != state || state.textRev != textRev || live == nil {
+		r.stopEditableDrag()
+		return
+	}
+	r.syncEditableEdgeScrollTimer(live, r.editable.drag.lastPos)
+}

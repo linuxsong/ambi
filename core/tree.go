@@ -404,15 +404,13 @@ func (t *treeStore) rebuildTrackA(root *RenderNode) {
 		if !entry.isSynthetic {
 			continue
 		}
-		parentFinal, ok := idx.pathByID[entry.parentID]
-		if !ok || parentFinal == "" {
-			continue
+		if parentFinal := idx.pathByID[entry.parentID]; parentFinal != "" {
+			candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
+			finalPath, _ := assignUniqueIDPath(candBase, false, taken, reserved)
+			taken[finalPath] = struct{}{}
+			idx.pathByID[entry.id] = finalPath
+			idx.idByPath[finalPath] = entry.id
 		}
-		candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
-		finalPath, _ := assignUniqueIDPath(candBase, false, taken, reserved)
-		taken[finalPath] = struct{}{}
-		idx.pathByID[entry.id] = finalPath
-		idx.idByPath[finalPath] = entry.id
 	}
 	// Pass 3: anonymous paths yield to both explicit and synthetic paths.
 	for _, entry := range entries {
@@ -458,15 +456,13 @@ func (t *treeStore) rebuildTrackB(root *RenderNode) {
 		if !entry.isSynthetic {
 			continue
 		}
-		parentFinal, ok := idx.semIDByNode[entry.parentID]
-		if !ok || parentFinal == "" {
-			continue
+		if parentFinal := idx.semIDByNode[entry.parentID]; parentFinal != "" {
+			candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
+			finalPath, _ := assignUniqueIDPath(candBase, false, semTaken, semReserved)
+			semTaken[finalPath] = struct{}{}
+			idx.semIDByNode[entry.id] = finalPath
+			idx.semNodeByID[finalPath] = entry.id
 		}
-		candBase := parentFinal + "/" + EscapePathSegment(entry.syntheticSeg)
-		finalPath, _ := assignUniqueIDPath(candBase, false, semTaken, semReserved)
-		semTaken[finalPath] = struct{}{}
-		idx.semIDByNode[entry.id] = finalPath
-		idx.semNodeByID[finalPath] = entry.id
 	}
 }
 

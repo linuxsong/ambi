@@ -439,3 +439,139 @@ func TestWithSemanticsHoverSwitchZeroAllocs(t *testing.T) {
 		t.Fatalf("hover paint-only switch bumped SemanticTree.Rev: %d -> %d", revBefore, pipe.tree.sem.tree.Rev())
 	}
 }
+
+func TestRichLinkHoverSwitchZeroAllocs(t *testing.T) {
+	rootEl := Rich(
+		Span("Read ").Background(RGB(0xf0f4f8)).Padding(2),
+		Span("Guide").Link(func(*Cx) {}).Background(RGB(0xeef5ff)).Border(1, RGB(0x4477aa)).Radius(3),
+		Span(" or "),
+		Span("API").Link(func(*Cx) {}).Background(RGB(0xfff4ee)).Border(1, RGB(0xaa6644)).Radius(3),
+	).Style(NewStyle().Width(320).Build()).ID("alloc-rich")
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                400,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	pipe := hc.win.pipeline
+	tree := pipe.tree
+	lkA := tree.arena.resolve(tree.ids.resolveByPath("alloc-rich/link0"))
+	lkB := tree.arena.resolve(tree.ids.resolveByPath("alloc-rich/link1"))
+	if lkA == nil || lkB == nil || len(lkA.cold.textLink.hits) == 0 || len(lkB.cold.textLink.hits) == 0 {
+		t.Fatal("expected two placed links for zero-alloc hover/active test")
+	}
+	ptA := lkA.cold.textLink.hits[0].Center()
+	ptB := lkB.cold.textLink.hits[0].Center()
+
+	// Warm hover/press chains and both double-buffered scenes.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptB})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	paintsBefore := pipe.counters.Paints
+	toB := false
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toB = !toB
+		pt := ptA
+		if toB {
+			pt = ptB
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe.runFrame()
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("rich link hover Paints did not advance by 1: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("rich link hover switch allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("rich link hover switch caused renders/layouts: R %d->%d L %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+	if pipe.counters.Paints <= paintsBefore {
+		t.Fatalf("expected Paints to advance: %d -> %d", paintsBefore, pipe.counters.Paints)
+	}
+
+	// Steady press/release toggle on link A must also remain 0 allocs/op.
+	rendersBefore = pipe.counters.Renders
+	layoutsBefore = pipe.counters.Layouts
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+	pressAllocs := testing.AllocsPerRun(100, func() {
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptA})
+		pipe.runFrame()
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptA})
+		pipe.runFrame()
+	})
+	if pressAllocs != 0 {
+		t.Fatalf("rich link press/release allocated %v allocs/op, want 0", pressAllocs)
+	}
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("rich link press/release caused renders/layouts: R %d->%d L %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+}
+
+func TestPlainTextSteadyZeroRegression(t *testing.T) {
+	col := NewState(RGB(0x111111))
+	alt := RGB(0x445566)
+	base := RGB(0x111111)
+	rootEl := Text("plain steady text").Style(NewStyle().Width(200).Build()).Paint(PaintBindings{TextColor: col})
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                300,
+		Height:               100,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	pipe := hc.win.pipeline
+	root := pipe.tree.rootNode()
+	if root.cold.text.rich != nil || len(root.children) != 0 {
+		t.Fatal("plain Text must keep textCold.rich == nil and 0 children")
+	}
+
+	col.Set(alt)
+	pipe.runFrame()
+	col.Set(base)
+	pipe.runFrame()
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	toggle := false
+	allocs := testing.AllocsPerRun(100, func() {
+		toggle = !toggle
+		if toggle {
+			col.Set(alt)
+		} else {
+			col.Set(base)
+		}
+		pipe.runFrame()
+	})
+	if allocs != 0 {
+		t.Fatalf("plain Text steady color update allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("plain Text steady update caused renders/layouts: R %d->%d L %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+}

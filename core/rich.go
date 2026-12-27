@@ -980,6 +980,13 @@ func recordLinkSegmentHit(tl *textLinkCold, st *linkPlaceState, r Rect, minClust
 	}
 }
 
+func liveChildTextLink(n *RenderNode) *textLinkCold {
+	if n == nil || n.flags&flagDead != 0 || n.cold == nil {
+		return nil
+	}
+	return n.cold.textLink
+}
+
 func (p *framePipeline) placeTextLinks(n *RenderNode, scale float32, ancestorCollapsed bool) {
 	if n == nil || len(n.children) == 0 {
 		return
@@ -1017,12 +1024,9 @@ func (p *framePipeline) placeTextLinks(n *RenderNode, scale float32, ancestorCol
 			if sg.Run < 0 || sg.Run >= len(spans) {
 				continue
 			}
-			sp := spans[sg.Run]
-			if !sp.isLink() {
-				continue
-			}
-			ord := sp.extra.link.child
-			if ord < 0 || ord >= len(n.children) {
+			ln := linkNodeForSpan(n, spans[sg.Run])
+			tl := liveChildTextLink(ln)
+			if tl == nil {
 				continue
 			}
 			r := Rect{
@@ -1034,20 +1038,16 @@ func (p *framePipeline) placeTextLinks(n *RenderNode, scale float32, ancestorCol
 			if r.Empty() {
 				continue
 			}
-			ln := n.children[ord]
-			if ln == nil || ln.cold == nil || ln.cold.textLink == nil {
-				continue
-			}
-			recordLinkSegmentHit(ln.cold.textLink, &states[ord], r, sg.MinCluster)
+			recordLinkSegmentHit(tl, &states[spans[sg.Run].extra.link.child], r, sg.MinCluster)
 		}
 	}
 
 	for ord, ln := range n.children {
-		if ln == nil || ln.flags&flagDead != 0 || ln.cold == nil || ln.cold.textLink == nil {
+		tl := liveChildTextLink(ln)
+		if tl == nil {
 			continue
 		}
 		st := &states[ord]
-		tl := ln.cold.textLink
 		if st.count != len(tl.hits) {
 			tl.hits = tl.hits[:st.count]
 			st.hitsChanged = true
@@ -1114,9 +1114,6 @@ func textLinkSummaryBounds(n *RenderNode, nodeTheme *Theme, focusVisible bool) (
 	}
 	showFocus := focusRingVisibleFor(n, nodeTheme, focusVisible)
 	for _, r := range n.cold.textLink.hits {
-		if r.Empty() {
-			continue
-		}
 		hit = hit.Union(r)
 		if showFocus {
 			ink = ink.Union(expandRect(r, focusRingWidth))
@@ -1177,9 +1174,6 @@ func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, 
 	}
 	focusCol := toSceneColor(nodeTheme.Focus.Resolve(nodeTheme))
 	for _, r := range n.cold.textLink.hits {
-		if r.Empty() {
-			continue
-		}
 		sc.AddQuad(scene.Quad{
 			Bounds:      toSceneRect(expandRect(r, focusRingWidth)),
 			BorderColor: focusCol,
@@ -1199,9 +1193,7 @@ func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderN
 			continue
 		}
 		for _, r := range ch.cold.textLink.hits {
-			if !r.Empty() {
-				redactLogical = redactLogical.Union(expandRect(r, focusRingWidth))
-			}
+			redactLogical = redactLogical.Union(expandRect(r, focusRingWidth))
 		}
 	}
 	emitPrivateRichRedact(sc, redactLogical)
@@ -1541,6 +1533,15 @@ func paintTextUnderlineClipped(
 	return Rect{X: visStart, Y: y, Width: visEnd - visStart, Height: thickness}
 }
 
+func sameRichGlyphGroup(g text.Glyph, run0 int, sz0 float32, greek0 bool, invScale, hostFontSize, xfScale float32) bool {
+	if g.Run != run0 {
+		return false
+	}
+	sz := glyphLogicalSize(g.Size, invScale, hostFontSize)
+	greek := sz*xfScale < 2
+	return greek == greek0 && (!greek0 || sz == sz0)
+}
+
 func paintRichLine(
 	sc *scene.Scene,
 	n *RenderNode,
@@ -1567,12 +1568,7 @@ func paintRichLine(
 		greek0 := sz0*xfScale < 2
 		run0 := g0.Run
 		j := i + 1
-		for j < len(glyphs) && glyphs[j].Run == run0 {
-			szJ := glyphLogicalSize(glyphs[j].Size, invScale, tc.fontSize)
-			greekJ := szJ*xfScale < 2
-			if greekJ != greek0 || (greek0 && szJ != sz0) {
-				break
-			}
+		for j < len(glyphs) && sameRichGlyphGroup(glyphs[j], run0, sz0, greek0, invScale, tc.fontSize, xfScale) {
 			j++
 		}
 		slice := glyphs[i:j]

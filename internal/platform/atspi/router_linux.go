@@ -1103,11 +1103,11 @@ func handleScrollToPoint(body []any) ([]any, error) {
 	if len(body) != 3 {
 		return nil, makeDBusError(errInvalidArgs, "ScrollToPoint expects (uii)")
 	}
-	_, ok1 := body[0].(uint32)
+	coord, ok1 := body[0].(uint32)
 	_, ok2 := body[1].(int32)
 	_, ok3 := body[2].(int32)
-	if !ok1 || !ok2 || !ok3 {
-		return nil, makeDBusError(errInvalidArgs, "ScrollToPoint expects (uii)")
+	if !ok1 || !ok2 || !ok3 || !validCoordType(coord) {
+		return nil, makeDBusError(errInvalidArgs, "ScrollToPoint expects (uii) with valid coordType")
 	}
 	return []any{false}, nil
 }

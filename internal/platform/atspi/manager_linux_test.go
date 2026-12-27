@@ -141,6 +141,13 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 			}
 		}
 	}
+	waitPosted := func(desc string, cond func() bool) {
+		t.Helper()
+		waitUntil(t, desc, func() bool {
+			drainPosted()
+			return cond()
+		})
+	}
 	var changes atomic.Int32
 	post := func(fn func()) { posted <- fn }
 	changed := func() { changes.Add(1) }
@@ -171,11 +178,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 	statusBus.push(linuxdesktop.ATSPIStatus{
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner1, ListenerCount: 1,
 	})
-	waitUntil(t, "w1 target active", func() bool {
+	waitPosted("w1 target active", func() bool {
 		active, _, _ := mgr.windowTarget(w1.winID)
-		return active
+		return active && w1.Publishes()
 	})
-	drainPosted()
 	w1.Update()
 	if !w1.Publishes() || regSrv.embedCount() != 1 {
 		t.Fatalf("Pending->Active publishes=%v embeds=%d", w1.Publishes(), regSrv.embedCount())
@@ -189,11 +195,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 	// Open second window while w1 is active: w1 keeps its epoch and continues publishing updates.
 	w2 := newWindowAdapter(mgr, nil, 1, post, changed)
 	w2.SetRoot(&platform.AXNode{ID: "w2", Role: "window", Label: "Win2", W: 100, H: 100, Checked: -1})
-	waitUntil(t, "w2 target active", func() bool {
+	waitPosted("w2 target active", func() bool {
 		active, _, _ := mgr.windowTarget(w2.winID)
-		return active
+		return active && w2.Publishes()
 	})
-	drainPosted()
 	w2.Update()
 	if w1.winEpoch != w1Epoch {
 		t.Fatalf("opening w2 changed w1 epoch: %d -> %d", w1Epoch, w1.winEpoch)
@@ -222,11 +227,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 	statusBus.push(linuxdesktop.ATSPIStatus{
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner1, ListenerCount: 0,
 	})
-	waitUntil(t, "Pending after listener drop", func() bool {
+	waitPosted("Pending after listener drop", func() bool {
 		active, _, _ := mgr.windowTarget(w2.winID)
-		return !active
+		return !active && !w2.Publishes() && w2.root == nil
 	})
-	drainPosted()
 	if w2.Publishes() || regSrv.embedCount() != 1 || w2.root != nil {
 		t.Fatalf("Active->Pending publishes=%v embeds=%d root=%v", w2.Publishes(), regSrv.embedCount(), w2.root)
 	}
@@ -234,11 +238,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 	statusBus.push(linuxdesktop.ATSPIStatus{
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner1, ListenerCount: 1,
 	})
-	waitUntil(t, "Active restored", func() bool {
+	waitPosted("Active restored", func() bool {
 		active, _, _ := mgr.windowTarget(w2.winID)
-		return active
+		return active && w2.Publishes()
 	})
-	drainPosted()
 	w2.Update()
 	if err := clientConn.Object(appRef.Name, appRootPath).Call(accessibleIface+".GetChildren", 0).Store(&kids); err != nil || len(kids) != 0 {
 		t.Fatalf("reactivation without SetRoot published stale tree: (%v, %v)", kids, err)
@@ -264,11 +267,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner2, ListenerCount: 1,
 	})
 	waitUntil(t, "Embed on new registry owner", func() bool { return regSrv2.embedCount() == 1 })
-	waitUntil(t, "w2 recovered active on new epoch", func() bool {
+	waitPosted("w2 recovered active on new epoch", func() bool {
 		active, ep, _ := mgr.windowTarget(w2.winID)
-		return active && ep > oldW2Epoch
+		return active && ep > oldW2Epoch && w2.Publishes() && w2.winEpoch > oldW2Epoch
 	})
-	drainPosted()
 	// Coalesced registry switch may either enter the deactivation branch (clearing
 	// w2.root) or the same-state epoch-swap branch (preserving w2.root). Re-stage
 	// explicitly and verify publication onto the new registry owner and epoch.
@@ -368,7 +370,7 @@ func TestWindowAdapterSameStateEpochSwapAndCloseUnsynced(t *testing.T) {
 		t.Fatalf("Update after epoch swap did not publish epoch 101: %+v", snap)
 	}
 	// Focus toggle on a static window refreshes StateActive immediately without Update(),
-	// and SetRoot(nil)+Update clears the window tree.
+	// SetWindowBounds skips eager rebuild while dirty=true, and findAXNodeByID skips webview subtrees.
 	a.SetFocused(true)
 	snapFocused := mgr.snapshot.Load()
 	if snapFocused == nil || snapFocused.windows[101] == nil {
@@ -382,6 +384,29 @@ func TestWindowAdapterSameStateEpochSwapAndCloseUnsynced(t *testing.T) {
 	rootNode = mgr.snapshot.Load().windows[101].nodes[mgr.snapshot.Load().windows[101].rootID]
 	if rootNode == nil || (rootNode.states[0]&(1<<uint32(StateActive))) != 0 {
 		t.Fatalf("SetFocused(false) did not immediately clear StateActive: %+v", rootNode)
+	}
+	a.SetRoot(&platform.AXNode{ID: "r2", Role: "window", Label: "BoundsDirty", W: 60, H: 60, Checked: -1})
+	if !a.dirty {
+		t.Fatal("expected SetRoot to mark dirty=true")
+	}
+	prevSnap := mgr.snapshot.Load()
+	a.SetWindowBounds(image.Rect(5, 6, 65, 66), image.Rect(5, 6, 65, 66))
+	if mgr.snapshot.Load() != prevSnap || !a.dirty {
+		t.Fatal("SetWindowBounds eagerly published while dirty=true")
+	}
+	a.Update()
+	if a.dirty || mgr.snapshot.Load() == prevSnap {
+		t.Fatal("Update did not flush dirty bounds snapshot")
+	}
+	// findAXNodeByID must skip nodes inside webview subtrees.
+	webRoot := &platform.AXNode{
+		ID: "w", Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "wv", Role: "webview", Checked: -1, Children: []*platform.AXNode{{ID: "dup", Role: "button", Checked: -1}}},
+		},
+	}
+	if got := findAXNodeByID(webRoot, "dup"); got != nil {
+		t.Fatalf("findAXNodeByID leaked into webview subtree: %+v", got)
 	}
 	a.SetRoot(nil)
 	a.Update()

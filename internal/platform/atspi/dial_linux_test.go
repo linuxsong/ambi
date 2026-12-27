@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"image"
 	"io"
 	"net"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestParseUnixBusAddress(t *testing.T) {
@@ -598,20 +600,27 @@ func TestGuardedUnixRWC(t *testing.T) {
 	t.Run("set_write_deadline_error_branch", func(t *testing.T) {
 		client, _ := newPair(t)
 		var failCalls atomic.Int32
+		failCh := make(chan struct{}, 1)
 		rwc := newGuardedUnixRWC(client, 50*time.Millisecond, func() {
 			failCalls.Add(1)
+			failCh <- struct{}{}
 		})
 		// Close the underlying UnixConn behind guardedUnixRWC to hit SetWriteDeadline error.
 		_ = client.Close()
 		if _, err := rwc.Write([]byte("boom")); err == nil {
 			t.Fatal("expected SetWriteDeadline error on closed underlying socket")
 		}
+		select {
+		case <-failCh:
+		case <-time.After(time.Second):
+			t.Fatal("async onWriteFail was not invoked")
+		}
 		if failCalls.Load() != 1 {
 			t.Fatalf("onWriteFail count = %d, want 1", failCalls.Load())
 		}
 	})
 
-	t.Run("attach_write_fail_rejects_failed_or_closed", func(t *testing.T) {
+	t.Run("commit_candidate_rejects_failed_or_terminated", func(t *testing.T) {
 		client, _ := newPair(t)
 		rwc := newGuardedUnixRWC(client, 50*time.Millisecond, nil)
 		_ = client.Close()
@@ -619,82 +628,219 @@ func TestGuardedUnixRWC(t *testing.T) {
 			t.Fatal("expected Write error")
 		}
 		called := false
-		if rwc.attachWriteFail(func() { called = true }) {
-			t.Fatal("attachWriteFail unexpectedly succeeded after failure")
+		if rwc.commitCandidate(func() { called = true }) {
+			t.Fatal("commitCandidate unexpectedly succeeded after failure")
 		}
 		if called {
-			t.Fatal("attachWriteFail must not invoke callback on rejected attach")
+			t.Fatal("commitCandidate must not invoke callback on rejected commit")
+		}
+
+		client2, _ := newPair(t)
+		rwc2 := newGuardedUnixRWC(client2, 50*time.Millisecond, nil)
+		if rwc2.recordTerminate() {
+			t.Fatal("uncommitted recordTerminate must not forward")
+		}
+		if rwc2.commitCandidate(func() { called = true }) {
+			t.Fatal("commitCandidate unexpectedly succeeded after terminate")
+		}
+		if called {
+			t.Fatal("commitCandidate must not invoke callback after terminate")
 		}
 	})
 }
 
-func TestDialManagedUnixWriteFailIsolationAcrossCandidates(t *testing.T) {
-	badSock := filepath.Join(t.TempDir(), "bad.sock")
-	goodSock := filepath.Join(t.TempDir(), "good.sock")
-	lnBad, err := net.ListenUnix("unix", &net.UnixAddr{Name: badSock, Net: "unix"})
+type termSignalHandler struct {
+	terminated atomic.Int32
+}
+
+func (h *termSignalHandler) DeliverSignal(string, string, *dbus.Signal) {}
+func (h *termSignalHandler) Terminate()                                 { h.terminated.Add(1) }
+
+func TestDialManagedUnixWriteFailAndTerminatorIsolation(t *testing.T) {
+	startRejectingAuthServer := func(t *testing.T, sock string) func() {
+		t.Helper()
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			// Drop connection right after client starts AUTH so real dbus.Conn.Auth fails and closes.
+			buf := make([]byte, 32)
+			_, _ = c.Read(buf)
+			_ = c.Close()
+		})
+		return func() {
+			_ = ln.Close()
+			wg.Wait()
+		}
+	}
+
+	t.Run("auth_failure_does_not_terminate_shared_router_or_signal_handler", func(t *testing.T) {
+		badSock := filepath.Join(t.TempDir(), "bad-auth.sock")
+		stopBad := startRejectingAuthServer(t, badSock)
+		defer stopBad()
+
+		goodAddr := startIsolatedBus(t)
+		regConn := dialPrivateBus(t, goodAddr)
+		clientConn := dialPrivateBus(t, goodAddr)
+
+		var snapPtr atomic.Pointer[busSnapshot]
+		var nextID, nextInc atomic.Uint64
+		q := newEpochWriteQueue(2, 11)
+		btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
+		win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
+		ws, _ := buildWindowSnapshot(1, 11, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+		ws.queue = q
+		snapPtr.Store(&busSnapshot{connGen: 2, windows: map[uint64]*winSnapshot{11: ws}, rootEpochs: []uint64{11}, sortedEpochs: []uint64{11}})
+		var btnID uint64
+		for _, n := range ws.nodes {
+			if n.accessibleID == "btn" {
+				btnID = n.id
+			}
+		}
+
+		var axCalls atomic.Int32
+		router := newConnRouter(2, &snapPtr, func(_ uint64, queue *epochWriteQueue) {
+			go func() {
+				if slot := queue.drainReady(); slot != nil {
+					axCalls.Add(1)
+					queue.settle(slot.seq, true)
+				}
+			}()
+		}, 500*time.Millisecond, func() {})
+		sigHandler := &termSignalHandler{}
+		var failCalls atomic.Int32
+
+		rawAddr := "unix:path=" + badSock + ";" + goodAddr
+		mc, err := DialManagedUnix(context.Background(), rawAddr, DialOptions{
+			Handler:             router,
+			SignalHandler:       sigHandler,
+			IncomingInterceptor: router.IncomingInterceptor,
+			WriteTimeout:        300 * time.Millisecond,
+			OnWriteFail:         func() { failCalls.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("DialManagedUnix fallback failed: %v", err)
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failing candidate 1 poisoned OnWriteFail: %d", failCalls.Load())
+		}
+		if router.terminated.Load() || sigHandler.terminated.Load() != 0 {
+			t.Fatalf("failing candidate 1 terminated shared handlers: router=%v sig=%d", router.terminated.Load(), sigHandler.terminated.Load())
+		}
+		select {
+		case <-router.done:
+			t.Fatal("router.done was closed by failing candidate 1")
+		default:
+		}
+
+		busName := mc.Conn().Names()[0]
+		router.setBusName(busName)
+		router.setExpectedRegistryOwner(regConn.Names()[0])
+		if err := regConn.Object(busName, appRootPath).Call(propsIface+".Set", 0, applicationIface, "Id", dbus.MakeVariant(int32(9))).Err; err != nil {
+			t.Fatalf("Properties.Set(Application.Id) failed on candidate 2: %v", err)
+		}
+		var focused bool
+		if err := clientConn.Object(busName, formatNodePath(11, btnID)).Call(componentIface+".GrabFocus", 0).Store(&focused); err != nil || !focused || axCalls.Load() != 1 {
+			t.Fatalf("GrabFocus on candidate 2 = (%v, err=%v, axCalls=%d)", focused, err, axCalls.Load())
+		}
+
+		// Closing the committed candidate 2 must forward Terminate() to both handlers.
+		if err := mc.Close(); err != nil {
+			t.Fatalf("mc.Close() err = %v", err)
+		}
+		if !router.terminated.Load() || sigHandler.terminated.Load() != 1 {
+			t.Fatalf("committed close did not forward Terminate: router=%v sig=%d", router.terminated.Load(), sigHandler.terminated.Load())
+		}
+	})
+
+	t.Run("commit_candidate_failure_does_not_terminate_shared_handlers", func(t *testing.T) {
+		goodSock := filepath.Join(t.TempDir(), "good.sock")
+		_, _, stopGood := startStallingDBusServer(t, goodSock)
+		defer stopGood()
+
+		origConnect := connectUnixHook
+		defer func() { connectUnixHook = origConnect }()
+		connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+			conn, err := origConnect(rwc, opts...)
+			if err != nil {
+				return nil, err
+			}
+			rwc.deadlineMu.Lock()
+			rwc.failed = true
+			rwc.deadlineMu.Unlock()
+			return conn, nil
+		}
+
+		var snapPtr atomic.Pointer[busSnapshot]
+		router := newConnRouter(1, &snapPtr, nil, 50*time.Millisecond, func() {})
+		sigHandler := &termSignalHandler{}
+		var failCalls atomic.Int32
+
+		mc, err := DialManagedUnix(context.Background(), "unix:path="+goodSock, DialOptions{
+			Handler:       router,
+			SignalHandler: sigHandler,
+			WriteTimeout:  200 * time.Millisecond,
+			OnWriteFail:   func() { failCalls.Add(1) },
+		})
+		if err == nil || mc != nil {
+			t.Fatalf("expected DialManagedUnix error when commitCandidate fails, got (%v, %v)", mc, err)
+		}
+		if failCalls.Load() != 0 || router.terminated.Load() || sigHandler.terminated.Load() != 0 {
+			t.Fatalf("commitCandidate failure leaked teardown: fail=%d router=%v sig=%d",
+				failCalls.Load(), router.terminated.Load(), sigHandler.terminated.Load())
+		}
+	})
+}
+
+func TestGuardedUnixRWCWriteFailCallbackClosesManagedConnWithoutDeadlock(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "stall-cb.sock")
+	served, _, stopServer := startStallingDBusServer(t, sock)
+	defer stopServer()
+
+	closedCh := make(chan error, 1)
+	var mcPtr atomic.Pointer[ManagedConn]
+	mc, err := DialManagedUnix(context.Background(), "unix:path="+sock, DialOptions{
+		WriteTimeout: 40 * time.Millisecond,
+		OnWriteFail: func() {
+			if m := mcPtr.Load(); m != nil {
+				closedCh <- m.Close()
+			}
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lnBad.Close()
-	go func() {
-		c, err := lnBad.AcceptUnix()
-		if err != nil {
-			return
-		}
-		// Immediately close during Auth so the first candidate fails on write/read.
-		_ = c.Close()
-	}()
-	served, _, stopGood := startStallingDBusServer(t, goodSock)
-	defer stopGood()
-
-	var failCalls atomic.Int32
-	origConnect := connectUnixHook
-	defer func() { connectUnixHook = origConnect }()
-	attempt := 0
-	connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
-		attempt++
-		if attempt == 1 {
-			// Force a write failure on candidate 1 before Auth returns.
-			_ = rwc.uconn.Close()
-			_, _ = rwc.Write([]byte("auth-fail"))
-			return nil, errors.New("candidate 1 write failed")
-		}
-		return origConnect(rwc, opts...)
-	}
-
-	rawAddr := "unix:path=" + badSock + ";unix:path=" + goodSock
-	mc, err := DialManagedUnix(context.Background(), rawAddr, DialOptions{
-		WriteTimeout: 200 * time.Millisecond,
-		OnWriteFail:  func() { failCalls.Add(1) },
-	})
-	if err != nil {
-		t.Fatalf("DialManagedUnix fallback failed: %v", err)
-	}
-	defer mc.Close()
+	mcPtr.Store(mc)
 	<-served
-	if failCalls.Load() != 0 {
-		t.Fatalf("failing candidate 1 poisoned OnWriteFail: calls=%d, want 0", failCalls.Load())
-	}
 
-	// Verify candidate 2 attaches cleanly after handshake succeeds.
-	connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
-		conn, err := origConnect(rwc, opts...)
-		if err != nil {
-			return nil, err
+	if raw, err := mc.uconn.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+		})
+	}
+	payload := strings.Repeat("Q", 64*1024)
+	var emitErr error
+	for range 128 {
+		if err := mc.Conn().Emit("/org/test", "org.test.Stall", payload); err != nil {
+			emitErr = err
+			break
 		}
-		// Simulate a post-Hello write error before DialManagedUnix attaches OnWriteFail.
-		rwc.deadlineMu.Lock()
-		rwc.failed = true
-		rwc.deadlineMu.Unlock()
-		return conn, nil
 	}
-	if mc2, err := DialManagedUnix(context.Background(), "unix:path="+goodSock, DialOptions{
-		WriteTimeout: 200 * time.Millisecond,
-		OnWriteFail:  func() { failCalls.Add(1) },
-	}); err == nil || mc2 != nil {
-		t.Fatalf("expected DialManagedUnix error when rwc failed during handshake, got (%v, %v)", mc2, err)
+	if emitErr == nil {
+		t.Fatal("expected stalled Emit to fail on write timeout")
 	}
-	if failCalls.Load() != 0 {
-		t.Fatalf("post-handshake failed rwc invoked OnWriteFail: calls=%d, want 0", failCalls.Load())
+	select {
+	case err := <-closedCh:
+		if err != nil {
+			t.Fatalf("mc.Close() inside async OnWriteFail returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mc.Close() inside OnWriteFail deadlocked or did not run")
 	}
 }

@@ -78,15 +78,15 @@ func clampInt32(v int64) int32 {
 }
 
 // roundRectI32 rounds both edges with math.Round so clipped and shifted boxes
-// stay edge-consistent; empty or collapsed boxes normalize to (0,0,0,0).
+// stay edge-consistent; empty, NaN, or collapsed boxes normalize to (0,0,0,0).
 func roundRectI32(r rectF) rectI32 {
-	if r.x2 <= r.x1 || r.y2 <= r.y1 {
+	if !(r.x2 > r.x1 && r.y2 > r.y1) {
 		return rectI32{}
 	}
-	x1 := int64(math.Round(r.x1))
-	y1 := int64(math.Round(r.y1))
-	x2 := int64(math.Round(r.x2))
-	y2 := int64(math.Round(r.y2))
+	x1 := roundCoordInt64(r.x1)
+	y1 := roundCoordInt64(r.y1)
+	x2 := roundCoordInt64(r.x2)
+	y2 := roundCoordInt64(r.y2)
 	if x2 <= x1 || y2 <= y1 {
 		return rectI32{}
 	}
@@ -313,12 +313,14 @@ func (bc *buildContext) computeCoords(n *platform.AXNode, isRoot bool, gf geoFra
 		if isRoot {
 			parent = screen
 		} else {
-			parent = roundRectI32(rectF{
-				x1: visWin.x1 - gf.parentRawX1,
-				y1: visWin.y1 - gf.parentRawY1,
-				x2: visWin.x2 - gf.parentRawX1,
-				y2: visWin.y2 - gf.parentRawY1,
-			})
+			px := roundCoordInt64(gf.parentRawX1)
+			py := roundCoordInt64(gf.parentRawY1)
+			parent = rectI32{
+				x: clampInt32(int64(window.x) - px),
+				y: clampInt32(int64(window.y) - py),
+				w: window.w,
+				h: window.h,
+			}
 		}
 	}
 	childGeo = geoFrame{

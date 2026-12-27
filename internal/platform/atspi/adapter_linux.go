@@ -151,7 +151,7 @@ func (a *WindowAdapter) SetWindowBounds(outer, inner image.Rectangle) {
 	a.hasBounds = true
 	a.outer = outer
 	a.inner = inner
-	if a.active && a.root != nil {
+	if a.active && a.root != nil && !a.dirty {
 		a.publishCurrentTree()
 	}
 }
@@ -233,7 +233,7 @@ func (a *WindowAdapter) sameActionTarget(req writeRequest) bool {
 }
 
 func findAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
-	if root == nil || id == "" {
+	if root == nil || root.Role == "webview" || id == "" {
 		return nil
 	}
 	if root.ID == id {

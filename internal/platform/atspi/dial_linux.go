@@ -43,6 +43,8 @@ type guardedUnixRWC struct {
 	deadlineMu   sync.Mutex
 	closed       bool
 	failed       bool
+	committed    bool
+	terminated   bool
 	writeTimeout time.Duration
 	credSent     bool
 	onWriteFail  func()
@@ -86,21 +88,30 @@ func (r *guardedUnixRWC) Close() error {
 	return r.closeSocket()
 }
 
-func (r *guardedUnixRWC) attachWriteFail(fn func()) bool {
+func (r *guardedUnixRWC) commitCandidate(onWriteFail func()) bool {
 	r.deadlineMu.Lock()
-	if r.failed || r.closed {
+	if r.failed || r.closed || r.terminated {
 		_ = r.closeSocketLocked()
 		r.deadlineMu.Unlock()
 		return false
 	}
-	r.onWriteFail = fn
+	r.onWriteFail = onWriteFail
+	r.committed = true
 	r.deadlineMu.Unlock()
 	return true
 }
 
+func (r *guardedUnixRWC) recordTerminate() bool {
+	r.deadlineMu.Lock()
+	r.terminated = true
+	forward := r.committed
+	r.deadlineMu.Unlock()
+	return forward
+}
+
 func (r *guardedUnixRWC) notifyWriteFail(fn func()) {
 	if fn != nil {
-		r.failOnce.Do(fn)
+		r.failOnce.Do(func() { go fn() })
 	}
 }
 
@@ -328,13 +339,12 @@ func DialManagedUnix(handshakeCtx context.Context, rawAddr string, opts DialOpti
 	if err != nil {
 		return nil, err
 	}
-	connOpts := buildConnOptions(opts)
 	var lastErr error
 	for _, ep := range endpoints {
 		if err := handshakeCtx.Err(); err != nil {
 			return nil, err
 		}
-		mc, err := dialManagedEndpoint(handshakeCtx, ep, opts, connOpts)
+		mc, err := dialManagedEndpoint(handshakeCtx, ep, opts)
 		if err == nil {
 			return mc, nil
 		}
@@ -346,13 +356,45 @@ func DialManagedUnix(handshakeCtx context.Context, rawAddr string, opts DialOpti
 	return nil, lastErr
 }
 
-func buildConnOptions(opts DialOptions) []dbus.ConnOption {
+type gatedHandler struct {
+	dbus.Handler
+	rwc  *guardedUnixRWC
+	term dbus.Terminator
+}
+
+func (h gatedHandler) Terminate() {
+	if h.rwc.recordTerminate() && h.term != nil {
+		h.term.Terminate()
+	}
+}
+
+type gatedSignalHandler struct {
+	dbus.SignalHandler
+	rwc  *guardedUnixRWC
+	term dbus.Terminator
+}
+
+func (h gatedSignalHandler) Terminate() {
+	if h.rwc.recordTerminate() && h.term != nil {
+		h.term.Terminate()
+	}
+}
+
+func buildCandidateConnOptions(opts DialOptions, rwc *guardedUnixRWC) []dbus.ConnOption {
 	var connOpts []dbus.ConnOption
 	if opts.Handler != nil {
-		connOpts = append(connOpts, dbus.WithHandler(opts.Handler))
+		h := opts.Handler
+		if term, ok := h.(dbus.Terminator); ok {
+			h = gatedHandler{Handler: h, rwc: rwc, term: term}
+		}
+		connOpts = append(connOpts, dbus.WithHandler(h))
 	}
 	if opts.SignalHandler != nil {
-		connOpts = append(connOpts, dbus.WithSignalHandler(opts.SignalHandler))
+		sh := opts.SignalHandler
+		if term, ok := sh.(dbus.Terminator); ok {
+			sh = gatedSignalHandler{SignalHandler: sh, rwc: rwc, term: term}
+		}
+		connOpts = append(connOpts, dbus.WithSignalHandler(sh))
 	}
 	if opts.IncomingInterceptor != nil {
 		connOpts = append(connOpts, dbus.WithIncomingInterceptor(opts.IncomingInterceptor))
@@ -360,7 +402,7 @@ func buildConnOptions(opts DialOptions) []dbus.ConnOption {
 	return connOpts
 }
 
-func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, opts DialOptions, connOpts []dbus.ConnOption) (*ManagedConn, error) {
+func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, opts DialOptions) (*ManagedConn, error) {
 	rawConn, err := dialUnixHook(handshakeCtx, ep.DialAddr)
 	if err != nil {
 		return nil, err
@@ -370,9 +412,10 @@ func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, opts Dia
 		_ = rawConn.Close()
 		return nil, errors.New("atspi: dialed connection is not *net.UnixConn")
 	}
-	// Defer attaching OnWriteFail until handshake succeeds so a failing
-	// candidate endpoint never poisons the session's shared write-fail signal.
+	// Gate both OnWriteFail and Terminator forwarding on commitCandidate so a
+	// failing candidate never poisons shared handlers or later endpoints.
 	rwc := newGuardedUnixRWC(uconn, opts.WriteTimeout, nil)
+	connOpts := buildCandidateConnOptions(opts, rwc)
 	stop := context.AfterFunc(handshakeCtx, func() {
 		_ = rwc.closeSocket()
 	})
@@ -387,7 +430,7 @@ func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, opts Dia
 		_ = mc.Close()
 		return nil, handshakeCtx.Err()
 	}
-	if !rwc.attachWriteFail(opts.OnWriteFail) {
+	if !rwc.commitCandidate(opts.OnWriteFail) {
 		_ = mc.Close()
 		return nil, errors.New("atspi: connection failed during handshake")
 	}

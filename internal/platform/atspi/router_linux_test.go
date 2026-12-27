@@ -394,11 +394,14 @@ func TestRouterWireSignaturesErrorsAndGrabFocus(t *testing.T) {
 	if err := clientConn.Object(busName, formatNodePath(10, ws.rootID)).Call(componentIface+".GetAccessibleAtPoint", 0, int32(999), int32(999), uint32(CoordWindow)).Store(&hitRef); err != nil || hitRef != nullRef {
 		t.Fatalf("GetAccessibleAtPoint miss = (%+v, %v), want nullRef", hitRef, err)
 	}
-	if err := clientConn.Object(busName, btnPath).Call(componentIface+".ScrollTo", 0, uint32(0)).Store(&okBool); err != nil || okBool {
-		t.Fatalf("ScrollTo = (%v, %v), want (false, nil)", okBool, err)
+	if err := clientConn.Object(busName, btnPath).Call(componentIface+".ScrollTo", 0, uint32(6)).Store(&okBool); err != nil || okBool {
+		t.Fatalf("ScrollTo(6) = (%v, %v), want (false, nil)", okBool, err)
 	}
 	if err := clientConn.Object(busName, btnPath).Call(componentIface+".ScrollToPoint", 0, uint32(0), int32(1), int32(2)).Store(&okBool); err != nil || okBool {
 		t.Fatalf("ScrollToPoint = (%v, %v), want (false, nil)", okBool, err)
+	}
+	if err := dbusErrName(clientConn.Object(busName, btnPath).Call(componentIface+".ScrollToPoint", 0, uint32(3), int32(1), int32(2)).Err); err != errInvalidArgs {
+		t.Fatalf("ScrollToPoint(coord=3) err = %s, want InvalidArgs", err)
 	}
 
 	// GrabFocus succeeds normally and increments ExternalEventAccessibility.
@@ -669,6 +672,42 @@ func TestGetLayerAndAccessibleAtPointSemantics(t *testing.T) {
 	// math.MaxInt32 + positive parentOrigin must NOT wrap/clamp into a false hit.
 	if got := hitTestChildren(wsOff, subPanelN, math.MaxInt32, math.MaxInt32, uint32(CoordParent)); got != 0 {
 		t.Fatalf("MaxInt32 CoordParent overflowed into hit %d", got)
+	}
+
+	// Fractional scale=1.25 3-level nesting preserves parentRect additivity with parentOrigin and GetAccessibleAtPoint.
+	fracLeaf := &platform.AXNode{ID: "fl", Role: "button", X: 3.1, Y: 5.1, W: 11.4, H: 9.4, Checked: -1}
+	fracMid := &platform.AXNode{ID: "fm", Role: "group", Label: "FM", X: 2.3, Y: 4.3, W: 40, H: 30, Checked: -1, Children: []*platform.AXNode{fracLeaf}}
+	fracOuter := &platform.AXNode{ID: "fo", Role: "group", Label: "FO", X: 1.3, Y: 2.3, W: 80, H: 80, Checked: -1, Children: []*platform.AXNode{fracMid}}
+	fracWin := &platform.AXNode{ID: "fw", Role: "window", Label: "FW", X: 0, Y: 0, W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{fracOuter}}
+	wsFrac, _ := buildWindowSnapshot(1, 5, 1, 1, fracWin, true, 1.25, true, image.Rect(0, 0, 125, 125), nil, &nextID, &nextInc)
+	var foN, fmN, flN *pubNode
+	for _, n := range wsFrac.nodes {
+		switch n.accessibleID {
+		case "fo":
+			foN = n
+		case "fm":
+			fmN = n
+		case "fl":
+			flN = n
+		}
+	}
+	if int64(flN.parentRect.x)+flN.parentOriginX != int64(flN.windowRect.x) ||
+		int64(flN.parentRect.y)+flN.parentOriginY != int64(flN.windowRect.y) ||
+		flN.parentRect.w != flN.windowRect.w || flN.parentRect.h != flN.windowRect.h {
+		t.Fatalf("fractional parentRect not additive: parent=%+v origin=(%d,%d) win=%+v",
+			flN.parentRect, flN.parentOriginX, flN.parentOriginY, flN.windowRect)
+	}
+	if int64(fmN.parentRect.x)+fmN.parentOriginX != int64(fmN.windowRect.x) || fmN.parentOriginX == 0 {
+		t.Fatalf("fractional mid parentRect not additive: mid=%+v outer=%+v", fmN, foN)
+	}
+	// On fm, CoordParent is relative to fm's unclipped parent origin (foN).
+	queryX := int32(int64(flN.windowRect.x) - fmN.parentOriginX)
+	queryY := int32(int64(flN.windowRect.y) - fmN.parentOriginY)
+	if got := hitTestChildren(wsFrac, fmN, queryX, queryY, uint32(CoordParent)); got != flN.id {
+		t.Fatalf("fractional CoordParent hit = %d, want fl (%d)", got, flN.id)
+	}
+	if got := roundRectI32(rectF{x1: math.NaN(), y1: 0, x2: 10, y2: 10}); got != (rectI32{}) {
+		t.Fatalf("roundRectI32(NaN) = %+v, want zero", got)
 	}
 }
 

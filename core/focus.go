@@ -72,6 +72,7 @@ type activeEditSession struct {
 	state            *TextFieldState
 	onEditEnd        func(cx *Cx, ev EditEndEvent)
 	editedSinceFocus bool
+	pasteEpoch       uint64
 }
 
 type focusState struct {
@@ -83,6 +84,7 @@ type focusState struct {
 	overlayStack      []overlayFocusEntry
 	snap              preFrameFocusSnapshot
 	activeEdit        activeEditSession
+	nextPasteEpoch    uint64
 }
 
 func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
@@ -1011,6 +1013,17 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	w.migrateActiveEditSession(tree, curFocus)
 }
 
+// bumpActiveEditPasteEpoch advances activeEdit.pasteEpoch while an editable
+// session is active, invalidating any in-flight asynchronous paste reads.
+// Shared across Window.setActive(false), Window.hide(), and modal panel guards.
+func (w *Window) bumpActiveEditPasteEpoch() {
+	if w == nil || !w.focus.activeEdit.nodeID.Valid() {
+		return
+	}
+	w.focus.nextPasteEpoch++
+	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+}
+
 func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	f := &w.focus
 	old := f.activeEdit
@@ -1041,10 +1054,16 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 			tree.markDirty(newN, dirtyStyle|dirtyPaint)
 		}
 	}
+	var nextEpoch uint64
+	if newEditNode.Valid() {
+		f.nextPasteEpoch++
+		nextEpoch = f.nextPasteEpoch
+	}
 	f.activeEdit = activeEditSession{
-		nodeID:    newEditNode,
-		state:     newState,
-		onEditEnd: newOnEditEnd,
+		nodeID:     newEditNode,
+		state:      newState,
+		onEditEnd:  newOnEditEnd,
+		pasteEpoch: nextEpoch,
 	}
 	if old.onEditEnd == nil || w.pipeline == nil {
 		return

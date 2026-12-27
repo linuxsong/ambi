@@ -575,8 +575,8 @@ func TestClipboardPlainFallbackMixedWantReturnsText(t *testing.T) {
 func TestHeadlessClipboardSyncAsyncModeSwitchNoSplitBrain(t *testing.T) {
 	hc := newAsyncTestHeadless(t, Div(), nil)
 	app := hc.app
-	if app.isAsyncClipboardBackend() || app.clipboard.read() != "" {
-		t.Fatal("initial headless clipboard must be sync and empty")
+	if app.isAsyncClipboardBackend() {
+		t.Fatal("initial headless clipboard must be sync")
 	}
 	mem := app.clipboard.ensureMem(app)
 

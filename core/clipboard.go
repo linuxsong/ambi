@@ -789,23 +789,6 @@ func (c *appClipboardState) ensureMem(a *App) *memClipboard {
 	return c.mem
 }
 
-// Temporary compatibility helpers removed in Commit 4 once EditableText switches
-// to asynchronous clipboard reads and writeClipboardTextInternal.
-func (c *appClipboardState) read() string {
-	if c.mem == nil {
-		return ""
-	}
-	return c.mem.confirmed.text
-}
-
-func (c *appClipboardState) write(text string) {
-	if c.mem == nil {
-		c.mem = &memClipboard{}
-	}
-	c.mem.confirmed = clipboardSnapshot{text: strings.Clone(text), hasText: true}
-	c.mem.owned = true
-}
-
 func (c *appClipboardState) closeAll(a *App) {
 	if a != nil && a.plat != nil {
 		if c.watcherAttached {
@@ -988,6 +971,10 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) e
 		a.notifyClipboardChange()
 	}
 	return nil
+}
+
+func (a *App) writeClipboardTextInternal(text string) error {
+	return a.writeClipboardInternal(TextPackage(text))
 }
 
 func (a *App) clearClipboardInternal() error {

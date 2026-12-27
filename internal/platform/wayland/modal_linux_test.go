@@ -239,7 +239,6 @@ func newModalMockPlatform(t *testing.T, mc *modalMockClient) *Platform {
 	}
 	p.input.p = p
 	p.Services = linuxdesktop.New("wayland", p.Post)
-	p.Services.BindOutboundBarrier(&p.outbound)
 	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	return p
 }

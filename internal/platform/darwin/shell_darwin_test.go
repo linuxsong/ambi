@@ -1645,34 +1645,34 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 			}{
 				{
 					name:      "OpenURL",
-					triggerAt: 4,
+					triggerAt: 3,
 					invoke: func(a *app, ctx context.Context, done func(error)) {
 						a.OpenURL(ctx, "https://example.com/q", nil, done)
 					},
 				},
 				{
 					name:      "OpenFile",
-					triggerAt: 4,
+					triggerAt: 3,
 					invoke:    func(a *app, ctx context.Context, done func(error)) { a.OpenFile(ctx, tmpFile, nil, done) },
 				},
 				{
 					name:      "RevealFile-after-lstat",
-					triggerAt: 4,
+					triggerAt: 3,
 					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
 				},
 				{
 					name:      "RevealFile-before-nsworkspace",
-					triggerAt: 5,
+					triggerAt: 4,
 					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
 				},
 				{
 					name:      "TrashFile-after-lstat",
-					triggerAt: 4,
+					triggerAt: 3,
 					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
 				},
 				{
 					name:      "TrashFile-before-nsworkspace",
-					triggerAt: 5,
+					triggerAt: 4,
 					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
 				},
 			} {
@@ -1701,6 +1701,9 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 					tc.invoke(a, gc, done)
 					cancel()
 					drainApp(a)
+					if got := gc.checks.Load(); got != tc.triggerAt {
+						t.Errorf("%s (withDone=%v): ctx.Err() checks = %d, want %d", tc.name, withDone, got, tc.triggerAt)
+					}
 					if wsCalled {
 						t.Errorf("%s (withDone=%v): NSWorkspace called despite concurrent Quit before dispatch", tc.name, withDone)
 					}

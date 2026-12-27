@@ -45,7 +45,15 @@ func (h *waylandLifecycleSpyHandler) Pointer(e platform.PointerEvent) {
 	h.pointers = append(h.pointers, e)
 }
 
+func isolateOutboundEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
+	t.Setenv("PATH", dir)
+}
+
 func TestWaylandShutdownCancelsPendingExternalActivationsAndStopsGoroutines(t *testing.T) {
+	isolateOutboundEnv(t)
 	var nextID uintptr = 100
 	var released []uintptr
 	p := &Platform{
@@ -71,7 +79,6 @@ func TestWaylandShutdownCancelsPendingExternalActivationsAndStopsGoroutines(t *t
 		},
 	}
 	p.Services = linuxdesktop.New("wayland", p.Post)
-	p.Services.BindOutboundBarrier(&p.outbound)
 	p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -266,12 +273,12 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			},
 		}
 		p.Services = linuxdesktop.New("wayland", p.Post)
-		p.Services.BindOutboundBarrier(&p.outbound)
 		p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
 		return p
 	}
 
 	t.Run("quit-keeps-async-delivery-and-shutdown-flushes-outbound-barrier", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var urlErr, afterURLErr, afterFileErr, shareErr error
 		var urlCalls, afterURLCalls, afterFileCalls, shareCalls int
@@ -341,6 +348,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("reentrant-finish-inside-onDone-does-not-self-deadlock", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var doneCalls int
 		p.OpenURL(context.Background(), "https://example.com/reentrant", nil, func(err error) {
@@ -377,6 +385,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("shutdown-callback-retry-openurl-never-retracks-or-loops", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		var doneCalls int
 		var retryFn func(error)
@@ -414,9 +423,9 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	}
 
 	t.Run("quit-preserves-successful-trashfile-result", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		tmp := t.TempDir()
 		t.Setenv("XDG_DATA_HOME", tmp)
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 		t.Setenv("GIO_USE_PORTALS", "")
 		target := filepath.Join(tmp, "trash-me.txt")
 		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
@@ -429,7 +438,6 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			p.Post(fn)
 			servicesPosted <- struct{}{}
 		})
-		p.Services.BindOutboundBarrier(&p.outbound)
 		var trashCalls, pendingCalls int
 		trashErr := errors.New("unset")
 		var pendingErr error
@@ -470,13 +478,13 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("handoff-to-services-stays-tracked-and-preserves-real-result", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		p := newTestPlat()
 		servicesPosted := make(chan struct{}, 8)
 		p.Services = linuxdesktop.New("wayland", func(fn func()) {
 			p.Post(fn)
 			servicesPosted <- struct{}{}
 		})
-		p.Services.BindOutboundBarrier(&p.outbound)
 		var revealCalls int
 		var revealErr error
 		p.RevealFile(context.Background(), "", nil, func(err error) {
@@ -512,13 +520,13 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 	})
 
 	t.Run("fire-and-forget-abort-and-closed-callback-barrier", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		tmp := t.TempDir()
 		target := filepath.Join(tmp, "ff.txt")
 		if err := os.WriteFile(target, []byte("ff"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(tmp, "no-bus"))
 
 		// Fire-and-forget TrashFile in Open phase executes side effect.
 		p := newTestPlat()
@@ -621,7 +629,6 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 				doneCh <- struct{}{}
 			}()
 		})
-		p.Services.BindOutboundBarrier(&p.outbound)
 		p.OpenURL(context.Background(), "https://example.com/hang", nil, func(err error) { gotErr = err })
 		select {
 		case <-portal.called:
@@ -650,31 +657,6 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		}
 		if got := runtime.NumGoroutine(); got > baseG+1 {
 			t.Fatalf("goroutine leak after Quit on hung Portal: before=%d after=%d", baseG, got)
-		}
-	})
-
-	t.Run("promoted-OpenExternalURL-shares-host-outbound-barrier", func(t *testing.T) {
-		p := newTestPlat()
-		p.Quit()
-		var gotErr error
-		p.OpenExternalURL(context.Background(), "https://example.com/promoted", "", "", func(err error) { gotErr = err })
-		if p.outbound.PendingCount() != 1 {
-			t.Fatalf("promoted OpenExternalURL did not use host barrier: pending=%d, want 1", p.outbound.PendingCount())
-		}
-		p.drainPostedForTest()
-		if !errors.Is(gotErr, platform.ErrCanceled) {
-			t.Fatalf("promoted OpenExternalURL after Quit = %v, want ErrCanceled", gotErr)
-		}
-
-		pAbort := newTestPlat()
-		var abortRan bool
-		pAbort.OpenExternalURL(context.Background(), "https://example.com/promoted-abort", "", "", func(error) { abortRan = true })
-		pAbort.abortFromFFI()
-		pAbort.minimalTeardownOnFatal()
-		pAbort.drainPostedForTest()
-		if abortRan || pAbort.outbound.PendingCount() != 0 {
-			t.Fatalf("promoted OpenExternalURL leaked across abortFromFFI: ran=%v pending=%d",
-				abortRan, pAbort.outbound.PendingCount())
 		}
 	})
 }

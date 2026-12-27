@@ -28,9 +28,7 @@ func (a *app) OpenURL(ctx context.Context, rawURL string, _ platform.Window, don
 	if !ok {
 		return
 	}
-	opCtx, stop := a.outbound.OperationContext(ctx)
-	defer stop()
-	if err := validateOpenURLInput(opCtx, rawURL); err != nil {
+	if err := validateOpenURLInput(ctx, rawURL); err != nil {
 		h.Settle(err, a.Post)
 		return
 	}
@@ -41,7 +39,7 @@ func (a *app) OpenURL(ctx context.Context, rawURL string, _ platform.Window, don
 			nsurlErr = errors.New("darwin: invalid URL")
 			return
 		}
-		if err := platform.ShellCanceled(opCtx); err != nil {
+		if err := a.outbound.Canceled(ctx); err != nil {
 			nsurlErr = err
 			return
 		}
@@ -59,9 +57,7 @@ func (a *app) OpenFile(ctx context.Context, path string, _ platform.Window, done
 	if !ok {
 		return
 	}
-	opCtx, stop := a.outbound.OperationContext(ctx)
-	defer stop()
-	if err := validateOpenFileInput(opCtx, path); err != nil {
+	if err := validateOpenFileInput(ctx, path); err != nil {
 		h.Settle(err, a.Post)
 		return
 	}
@@ -72,7 +68,7 @@ func (a *app) OpenFile(ctx context.Context, path string, _ platform.Window, done
 			nsurlErr = errors.New("darwin: invalid file path")
 			return
 		}
-		if err := platform.ShellCanceled(opCtx); err != nil {
+		if err := a.outbound.Canceled(ctx); err != nil {
 			nsurlErr = err
 			return
 		}
@@ -362,13 +358,11 @@ func (a *app) RevealFile(ctx context.Context, path string, _ platform.Window, do
 	if !ok {
 		return
 	}
-	opCtx, stop := a.outbound.OperationContext(ctx)
-	defer stop()
-	err := checkShellPath(opCtx, "RevealFile", path)
+	err := a.checkShellPath(ctx, "RevealFile", path)
 	if err == nil {
 		withPool(func() {
 			urls := fileURLArray(path)
-			if cerr := platform.ShellCanceled(opCtx); cerr != nil {
+			if cerr := a.outbound.Canceled(ctx); cerr != nil {
 				err = cerr
 				return
 			}
@@ -390,9 +384,7 @@ func (a *app) TrashFile(ctx context.Context, path string, _ platform.Window, don
 	if !ok {
 		return
 	}
-	opCtx, stop := a.outbound.OperationContext(ctx)
-	defer stop()
-	if err := checkShellPath(opCtx, "TrashFile", path); err != nil {
+	if err := a.checkShellPath(ctx, "TrashFile", path); err != nil {
 		h.Settle(err, a.Post)
 		return
 	}
@@ -400,7 +392,7 @@ func (a *app) TrashFile(ctx context.Context, path string, _ platform.Window, don
 	var cancelErr error
 	withPool(func() {
 		urls := fileURLArray(path)
-		if cerr := platform.ShellCanceled(opCtx); cerr != nil {
+		if cerr := a.outbound.Canceled(ctx); cerr != nil {
 			cancelErr = cerr
 			return
 		}
@@ -419,16 +411,16 @@ func (a *app) TrashFile(ctx context.Context, path string, _ platform.Window, don
 	}
 }
 
-// checkShellPath validates path and checks ctx right before a host call made
-// in the same main-thread turn.
-func checkShellPath(ctx context.Context, op, path string) error {
+// checkShellPath validates path and checks ctx and the outbound barrier right
+// before a host call made in the same main-thread turn.
+func (a *app) checkShellPath(ctx context.Context, op, path string) error {
 	if err := validateOpenFileInput(ctx, path); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(path); err != nil {
 		return fmt.Errorf("darwin: %s %q: %w", op, path, err)
 	}
-	if err := platform.ShellCanceled(ctx); err != nil {
+	if err := a.outbound.Canceled(ctx); err != nil {
 		return err
 	}
 	return nil

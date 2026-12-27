@@ -429,13 +429,10 @@ func TestTrashFilePortal(t *testing.T) {
 	// Canceling before the call keeps the Portal from being asked.
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	posted := make(chan func(), 1)
-	svc := New("x11", func(fn func()) { posted <- fn })
-	var got error
-	svc.TrashExternalFile(canceled, refused, func(err error) { got = err })
-	(<-posted)()
+	var svc Services
+	got := svc.RunTrashExternalFile(canceled, refused)
 	if !errors.Is(got, platform.ErrCanceled) || len(portal.received()) != 2 {
-		t.Fatalf("canceled TrashExternalFile = %v, calls %d", got, len(portal.received()))
+		t.Fatalf("canceled RunTrashExternalFile = %v, calls %d", got, len(portal.received()))
 	}
 }
 

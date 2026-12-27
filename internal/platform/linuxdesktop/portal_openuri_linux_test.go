@@ -110,32 +110,17 @@ func (f *fakeOpenURIPortal) OpenFile(sender dbus.Sender, parentWindow string, fd
 
 func TestOpenURIFallbackAndValidation(t *testing.T) {
 	testexcl.Exclusive(t)
-	posted := make(chan func(), 16)
-	svc := New("x11", func(fn func()) { posted <- fn })
-	drainOne := func() {
-		select {
-		case fn := <-posted:
-			fn()
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for posted callback")
-		}
-	}
+	var svc Services
 
 	// Empty or NUL targets fail before touching Portal or xdg-open.
-	var gotErr error
-	svc.OpenExternalURL(context.Background(), "   ", "", "", func(err error) { gotErr = err })
-	drainOne()
-	if gotErr == nil {
-		t.Fatal("OpenExternalURL accepted empty string")
+	if err := svc.RunExternalURL(context.Background(), "   ", "", ""); err == nil {
+		t.Fatal("RunExternalURL accepted empty string")
 	}
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	gotErr = nil
-	svc.OpenExternalFile(canceled, "/tmp/x", "", "", func(err error) { gotErr = err })
-	drainOne()
-	if !errors.Is(gotErr, platform.ErrCanceled) {
-		t.Fatalf("pre-canceled OpenExternalFile = %v, want ErrCanceled", gotErr)
+	if err := svc.RunExternalFile(canceled, "/tmp/x", "", ""); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("pre-canceled RunExternalFile = %v, want ErrCanceled", err)
 	}
 
 	// Point DBUS_SESSION_BUS_ADDRESS at an unavailable socket to exercise xdg-open fallback.
@@ -152,11 +137,8 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	t.Setenv("PATH", dir)
 
 	// No xdg-open on PATH -> ErrUnsupported.
-	gotErr = errors.New("unset")
-	svc.OpenExternalURL(context.Background(), "https://example.com", "", "", func(err error) { gotErr = err })
-	drainOne()
-	if !errors.Is(gotErr, platform.ErrUnsupported) {
-		t.Fatalf("missing xdg-open = %v, want ErrUnsupported", gotErr)
+	if err := svc.RunExternalURL(context.Background(), "https://example.com", "", ""); !errors.Is(err, platform.ErrUnsupported) {
+		t.Fatalf("missing xdg-open = %v, want ErrUnsupported", err)
 	}
 
 	// Installed fake xdg-open captures target and XDG_ACTIVATION_TOKEN.
@@ -182,13 +164,10 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 		}
 	}
 	_ = os.Remove(logFile)
-	gotErr = errors.New("unset")
-	svc.OpenExternalURL(context.Background(), "https://example.com/a?b=1", "x11:2a", "tok-99", func(err error) { gotErr = err })
-	drainOne()
-	if gotErr != nil {
-		t.Fatalf("xdg-open success err = %v", gotErr)
+	if err := svc.RunExternalURL(context.Background(), "https://example.com/a?b=1", "x11:2a", "tok-99"); err != nil {
+		t.Fatalf("xdg-open success err = %v", err)
 	}
-	if got := waitLog("OpenExternalURL"); got != "https://example.com/a?b=1|tok-99" {
+	if got := waitLog("RunExternalURL"); got != "https://example.com/a?b=1|tok-99" {
 		t.Fatalf("xdg-open log = %q", got)
 	}
 
@@ -196,12 +175,10 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	t.Chdir(dir)
 	writeTestFile(t, "-report.pdf", "report")
 	_ = os.Remove(logFile)
-	svc.OpenExternalFile(context.Background(), "-report.pdf", "", "tok-file", func(err error) { gotErr = err })
-	drainOne()
-	if gotErr != nil {
-		t.Fatal(gotErr)
+	if err := svc.RunExternalFile(context.Background(), "-report.pdf", "", "tok-file"); err != nil {
+		t.Fatal(err)
 	}
-	if got := waitLog("OpenExternalFile"); got != filepath.Join(dir, "-report.pdf")+"|tok-file" {
+	if got := waitLog("RunExternalFile"); got != filepath.Join(dir, "-report.pdf")+"|tok-file" {
 		t.Fatalf("xdg-open file log = %q", got)
 	}
 
@@ -209,10 +186,7 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 3\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	gotErr = nil
-	svc.OpenExternalURL(context.Background(), "https://example.com/fail", "", "", func(err error) { gotErr = err })
-	drainOne()
-	if gotErr == nil {
+	if err := svc.RunExternalURL(context.Background(), "https://example.com/fail", "", ""); err == nil {
 		t.Fatal("xdg-open exit 3 unexpectedly succeeded")
 	}
 
@@ -221,11 +195,8 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	gotErr = errors.New("unset")
-	svc.OpenExternalURL(context.Background(), "https://example.com/stay", "", "", func(err error) { gotErr = err })
-	drainOne()
-	if gotErr != nil || time.Since(start) > 350*time.Millisecond {
-		t.Fatalf("long-lived xdg-open = (%v, elapsed=%v)", gotErr, time.Since(start))
+	if err := svc.RunExternalURL(context.Background(), "https://example.com/stay", "", ""); err != nil || time.Since(start) > 350*time.Millisecond {
+		t.Fatalf("long-lived xdg-open = (%v, elapsed=%v)", err, time.Since(start))
 	}
 }
 
@@ -286,16 +257,7 @@ func TestOpenURIPortalDBus(t *testing.T) {
 
 	// Ensure PATH contains no xdg-open so any unintentional fallback fails immediately.
 	t.Setenv("PATH", t.TempDir())
-	posted := make(chan func(), 16)
-	svc := New("wayland", func(fn func()) { posted <- fn })
-	waitDone := func() {
-		select {
-		case fn := <-posted:
-			fn()
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for portal callback")
-		}
-	}
+	var svc Services
 
 	snapshotPortal := func() (method, parent, uri, fdBytes, token string) {
 		portal.mu.Lock()
@@ -303,9 +265,7 @@ func TestOpenURIPortalDBus(t *testing.T) {
 		return portal.lastMethod, portal.lastParent, portal.lastURI, portal.lastFDBytes, portal.lastToken
 	}
 
-	var gotErr error
-	svc.OpenExternalURL(context.Background(), "https://example.com/docs", "x11:1f", "act-tok-1", func(err error) { gotErr = err })
-	waitDone()
+	gotErr := svc.RunExternalURL(context.Background(), "https://example.com/docs", "x11:1f", "act-tok-1")
 	if method, parent, uri, _, token := snapshotPortal(); gotErr != nil || method != "OpenURI" || uri != "https://example.com/docs" ||
 		parent != "x11:1f" || token != "act-tok-1" {
 		t.Fatalf("OpenURI result=(%v) method=%q parent=%q uri=%q token=%q", gotErr, method, parent, uri, token)
@@ -315,8 +275,7 @@ func TestOpenURIPortalDBus(t *testing.T) {
 	if err := os.WriteFile(sample, []byte("hello portal fd"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	svc.OpenExternalFile(context.Background(), sample, "", "act-tok-2", func(err error) { gotErr = err })
-	waitDone()
+	gotErr = svc.RunExternalFile(context.Background(), sample, "", "act-tok-2")
 	if method, _, _, fdBytes, token := snapshotPortal(); gotErr != nil || method != "OpenFile" || fdBytes != "hello portal fd" || token != "act-tok-2" {
 		t.Fatalf("OpenFile result=(%v) method=%q fdBytes=%q token=%q", gotErr, method, fdBytes, token)
 	}
@@ -325,15 +284,13 @@ func TestOpenURIPortalDBus(t *testing.T) {
 	if err := os.Symlink(sample, link); err != nil {
 		t.Fatal(err)
 	}
-	svc.OpenExternalFile(context.Background(), link, "", "link", func(err error) { gotErr = err })
-	waitDone()
+	gotErr = svc.RunExternalFile(context.Background(), link, "", "link")
 	if _, _, _, data, token := snapshotPortal(); gotErr != nil || data != "hello portal fd" || token != "link" {
 		t.Fatalf("OpenFile symlink: data=%q token=%q err=%v", data, token, gotErr)
 	}
 
 	// Non-existent file must return an open error without falling back.
-	svc.OpenExternalFile(context.Background(), filepath.Join(t.TempDir(), "missing.txt"), "", "", func(err error) { gotErr = err })
-	waitDone()
+	gotErr = svc.RunExternalFile(context.Background(), filepath.Join(t.TempDir(), "missing.txt"), "", "")
 	if !errors.Is(gotErr, unix.ENOENT) {
 		t.Fatalf("missing OpenFile err = %v, want ENOENT", gotErr)
 	}
@@ -342,8 +299,7 @@ func TestOpenURIPortalDBus(t *testing.T) {
 	portal.mu.Lock()
 	portal.responseCode = 1
 	portal.mu.Unlock()
-	svc.OpenExternalURL(context.Background(), "https://example.com/cancel", "", "", func(err error) { gotErr = err })
-	waitDone()
+	gotErr = svc.RunExternalURL(context.Background(), "https://example.com/cancel", "", "")
 	if !errors.Is(gotErr, platform.ErrCanceled) {
 		t.Fatalf("portal response 1 = %v, want ErrCanceled", gotErr)
 	}
@@ -357,10 +313,17 @@ func TestOpenURIPortalDBus(t *testing.T) {
 	portal.mu.Unlock()
 
 	ctx, cancelReq := context.WithCancel(context.Background())
-	svc.OpenExternalURL(ctx, "https://example.com/inflight", "", "", func(err error) { gotErr = err })
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.RunExternalURL(ctx, "https://example.com/inflight", "", "")
+	}()
 	<-portal.called
 	cancelReq()
-	waitDone()
+	select {
+	case gotErr = <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for canceled portal call")
+	}
 	if !errors.Is(gotErr, platform.ErrCanceled) {
 		t.Fatalf("in-flight cancel = %v, want ErrCanceled", gotErr)
 	}
@@ -437,8 +400,10 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 		t.Setenv("PATH", dir)
 		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
 
-		ffSvc := New("x11", func(fn func()) { go fn() })
-		ffSvc.OpenExternalURL(context.Background(), "https://example.com/ff", "", "", nil)
+		var barrier platform.OutboundBarrier
+		barrier.RunOperation(context.Background(), func(fn func()) { go fn() }, nil, func(opCtx context.Context) error {
+			return svc.RunExternalURL(opCtx, "https://example.com/ff", "", "")
+		})
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			raw, err := os.ReadFile(logFile)
@@ -446,7 +411,7 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("fire-and-forget OpenExternalURL did not invoke xdg-open: %q (%v)", string(raw), err)
+				t.Fatalf("fire-and-forget RunExternalURL did not invoke xdg-open: %q (%v)", string(raw), err)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -457,10 +422,10 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 			t.Fatal(err)
 		}
 		launchCtx, cancelLaunch := context.WithCancel(context.Background())
-		posted := make(chan func(), 4)
-		postSvc := New("x11", func(fn func()) { posted <- fn })
-		var launchErr error
-		postSvc.OpenExternalURL(launchCtx, "https://example.com/started", "", "", func(err error) { launchErr = err })
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- svc.RunExternalURL(launchCtx, "https://example.com/started", "", "")
+		}()
 		deadline = time.Now().Add(3 * time.Second)
 		for _, err := os.Stat(started); err != nil; _, err = os.Stat(started) {
 			if time.Now().After(deadline) {
@@ -469,7 +434,12 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 		cancelLaunch()
-		(<-posted)()
+		var launchErr error
+		select {
+		case launchErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RunExternalURL after irreversible start")
+		}
 		if launchErr != nil {
 			t.Fatalf("result overwritten after irreversible point: got %v, want nil", launchErr)
 		}
@@ -592,41 +562,5 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
 		t.Fatalf("canceled portal request fell back to xdg-open: %q", raw)
-	}
-}
-
-func TestServicesBindOutboundBarrier(t *testing.T) {
-	// Nil receiver is a safe no-op.
-	var nilSvc *Services
-	nilSvc.BindOutboundBarrier(nil)
-
-	// Shared barrier: Close() calls BeginShutdown() without draining or marking dead.
-	var shared platform.OutboundBarrier
-	var drained bool
-	shared.Begin(context.Background(), nil, func(error) { drained = true })
-
-	posted := make(chan func(), 4)
-	svc := New("wayland", func(fn func()) { posted <- fn })
-	svc.BindOutboundBarrier(&shared)
-	svc.Close()
-	if !shared.IsShuttingDown() || shared.PendingCount() != 1 || drained {
-		t.Fatalf("shared Close overstepped host authority: shutting=%v pending=%d drained=%v",
-			shared.IsShuttingDown(), shared.PendingCount(), drained)
-	}
-	// Host drains with its own authority afterwards.
-	shared.DrainOnShutdown(nil)
-	if !drained || shared.PendingCount() != 0 {
-		t.Fatalf("host DrainOnShutdown did not drain shared barrier: drained=%v pending=%d",
-			drained, shared.PendingCount())
-	}
-
-	// Standalone Services (unbound): Close() drains and marks its own barrier dead.
-	standalone := New("x11", func(fn func()) { posted <- fn })
-	var standaloneErr error
-	standalone.ownOutbound.Begin(context.Background(), nil, func(err error) { standaloneErr = err })
-	standalone.Close()
-	if !standalone.ownOutbound.IsShuttingDown() || standalone.ownOutbound.PendingCount() != 0 || !errors.Is(standaloneErr, platform.ErrCanceled) {
-		t.Fatalf("standalone Close did not drain own barrier: shutting=%v pending=%d err=%v",
-			standalone.ownOutbound.IsShuttingDown(), standalone.ownOutbound.PendingCount(), standaloneErr)
 	}
 }

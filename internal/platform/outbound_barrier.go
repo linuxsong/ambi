@@ -89,7 +89,12 @@ func (c *barrierContext) Err() error {
 				c.entry.closeWith(err)
 				return c.entry.err
 			}
-			return nil
+			select {
+			case <-c.entry.ch:
+				return c.entry.err
+			default:
+				return nil
+			}
 		}
 	}
 	select {
@@ -235,8 +240,9 @@ func (b *OutboundBarrier) BeginShutdown() {
 // undelivered handles in FIFO sequence order, and invokes callbacks outside
 // the lock. Unlike live ctx cancellation, it does not wait for unanswered
 // remote host calls: settled handles preserve their real error, pending handles
-// settle with ErrCanceled, and late settlements are discarded. Iteration stops
-// before the next callback when Abort/Reset occurs or stop returns true.
+// settle with ErrCanceled, and late settlements are discarded. Stop checks run
+// before each callback; the currently executing callback runs outside mu so
+// concurrent Abort/Reset is never blocked.
 func (b *OutboundBarrier) DrainOnShutdown(stop func() bool) {
 	if b == nil {
 		return
@@ -274,7 +280,7 @@ func (b *OutboundBarrier) DrainOnShutdown(stop func() bool) {
 		return cmp.Compare(a.seq, c.seq)
 	})
 	for _, it := range items {
-		if b.isAbortedOrReset(drainGen) || (stop != nil && stop()) {
+		if (stop != nil && stop()) || b.isAbortedOrReset(drainGen) {
 			break
 		}
 		it.done(it.err)
@@ -408,6 +414,16 @@ func (b *OutboundBarrier) linkParentContext(userCtx context.Context, entry *clos
 	return opCtx, stop
 }
 
+func (b *OutboundBarrier) prepareOpenContextLocked(plainRoot bool, userCtx context.Context, userDone <-chan struct{}) (context.Context, *closeEntry) {
+	if plainRoot {
+		return b.ensureQuitLocked(), nil
+	}
+	if userDone == nil {
+		return &barrierContext{parent: userCtx, done: b.ensureQuitLocked().ch}, nil
+	}
+	return nil, b.registerCloserLocked()
+}
+
 // OperationContext derives a context canceled synchronously by BeginQuit,
 // BeginShutdown, Abort, MarkDead, Reset, or userCtx while preserving userCtx
 // values and deadlines. Call stop when the operation finishes to release the
@@ -437,18 +453,11 @@ func (b *OutboundBarrier) OperationContext(userCtx context.Context) (opCtx conte
 		}
 		return &barrierContext{parent: userCtx, done: closedBarrierCh}, noopStop
 	}
-	if plainRoot {
-		q := b.ensureQuitLocked()
-		b.mu.Unlock()
-		return q, noopStop
-	}
-	if userDone == nil {
-		q := b.ensureQuitLocked()
-		b.mu.Unlock()
-		return &barrierContext{parent: userCtx, done: q.ch}, noopStop
-	}
-	entry := b.registerCloserLocked()
+	opCtx, entry := b.prepareOpenContextLocked(plainRoot, userCtx, userDone)
 	b.mu.Unlock()
+	if entry == nil {
+		return opCtx, noopStop
+	}
 	return b.linkParentContext(userCtx, entry)
 }
 
@@ -488,16 +497,7 @@ func (b *OutboundBarrier) RunOperation(ctx context.Context, post func(func()), d
 		return
 	}
 
-	var opCtx context.Context
-	var entry *closeEntry
-	switch {
-	case plainRoot:
-		opCtx = b.ensureQuitLocked()
-	case userDone == nil:
-		opCtx = &barrierContext{parent: ctx, done: b.ensureQuitLocked().ch}
-	default:
-		entry = b.registerCloserLocked()
-	}
+	opCtx, entry := b.prepareOpenContextLocked(plainRoot, ctx, userDone)
 	var h *OutboundHandle
 	if done != nil {
 		h = b.enqueueLocked(done, handlePending, nil)
@@ -573,6 +573,16 @@ func (b *OutboundBarrier) IsQuitting() bool {
 		return false
 	}
 	return outboundPhase(b.phase.Load()) >= outboundQuitting
+}
+
+// Canceled returns ErrCanceled when ctx has ended or the barrier has entered at
+// least Quitting. ShellCanceled(ctx) is evaluated first so a ctx.Err() call
+// that triggers Quit() synchronously before returning nil is still observed.
+func (b *OutboundBarrier) Canceled(ctx context.Context) error {
+	if ShellCanceled(ctx) != nil || b.IsQuitting() {
+		return ErrCanceled
+	}
+	return nil
 }
 
 // IsShuttingDown reports whether the barrier has reached at least ShuttingDown.

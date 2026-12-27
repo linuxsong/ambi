@@ -32,6 +32,14 @@ func TestOutboundBarrierNilSafety(t *testing.T) {
 		t.Fatalf("nil queries unexpected: pending=%d quitting=%v shutting=%v",
 			b.PendingCount(), b.IsQuitting(), b.IsShuttingDown())
 	}
+	if err := b.Canceled(context.Background()); err != nil {
+		t.Fatalf("nil Canceled(Background) = %v, want nil", err)
+	}
+	canceledCtx, cancelNil := context.WithCancel(context.Background())
+	cancelNil()
+	if err := b.Canceled(canceledCtx); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("nil Canceled(canceled) = %v, want ErrCanceled", err)
+	}
 	opCtx, stop := b.OperationContext(nil) //nolint:staticcheck // verify nil context handling
 	if opCtx == nil || opCtx.Err() != nil {
 		t.Fatalf("nil OperationContext(nil) = %v", opCtx)
@@ -290,46 +298,91 @@ func TestOutboundBarrierOperationContextAllPaths(t *testing.T) {
 		t.Fatal("distinct barrierContext pointers unexpectedly equal")
 	}
 
-	// 11. Leaf-lock proof: custom parent whose Err() re-enters BeginShutdown()
-	// and whose AfterFunc holds an external mutex M while another goroutine holds
-	// M and calls BeginQuit() must never deadlock.
+	// 11a. Re-entrant parent.Err() triggers BeginShutdown and returns nil; the
+	// second select in barrierContext.Err() must still observe cancellation
+	// synchronously without deadlocking.
 	var leaf OutboundBarrier
-	var extMu sync.Mutex
-	enteredAfter := make(chan struct{}, 1)
 	reentParent := &reentrantLockTestCtx{
 		ch: make(chan struct{}),
 		onErr: func() {
 			leaf.BeginShutdown()
 		},
-		extMu:   &extMu,
-		entered: enteredAfter,
 	}
 	opLeaf, stopLeaf := leaf.OperationContext(reentParent)
 	defer stopLeaf()
-	// Trigger re-entrant BeginShutdown inside opLeaf.Err() (outside leaf.mu).
+	reentParent.armed.Store(true)
 	if !errors.Is(opLeaf.Err(), context.Canceled) || !leaf.IsShuttingDown() {
 		t.Fatalf("reentrant Err() failed: err=%v shutting=%v", opLeaf.Err(), leaf.IsShuttingDown())
 	}
 
-	// Re-open test with external mutex inversion check.
+	// 11b. True AB-BA lock inversion check: opInv.Err() enters invParent.Err()
+	// and blocks on extMu (proving leaf.mu is not held across parent.Err()),
+	// while the main goroutine holds extMu and calls BeginQuit(). Once extMu is
+	// released, barrierContext.Err()'s second select returns context.Canceled.
 	var inv OutboundBarrier
-	var invMu sync.Mutex
+	var extMu sync.Mutex
+	inParentErr := make(chan struct{})
+	var invQuittingSeen bool
 	invParent := &reentrantLockTestCtx{
-		ch:      make(chan struct{}),
-		extMu:   &invMu,
-		entered: make(chan struct{}, 1),
+		ch: make(chan struct{}),
+		onErr: func() {
+			close(inParentErr)
+			extMu.Lock()
+			invQuittingSeen = inv.IsQuitting()
+			extMu.Unlock()
+		},
 	}
 	opInv, stopInv := inv.OperationContext(invParent)
 	defer stopInv()
-	invMu.Lock()
+	invParent.armed.Store(true)
+	extMu.Lock()
+	errResult := make(chan error, 1)
+	go func() {
+		errResult <- opInv.Err()
+	}()
+	<-inParentErr
 	inv.BeginQuit()
-	if !inv.IsQuitting() || opInv.Err() == nil {
-		invMu.Unlock()
-		t.Fatalf("BeginQuit while holding extMu did not synchronously cancel opInv: quitting=%v err=%v",
-			inv.IsQuitting(), opInv.Err())
+	if !inv.IsQuitting() {
+		extMu.Unlock()
+		t.Fatal("BeginQuit while holding extMu did not enter Quitting")
 	}
-	close(invParent.ch)
-	invMu.Unlock()
+	extMu.Unlock()
+	if got := <-errResult; !errors.Is(got, context.Canceled) {
+		t.Fatalf("opInv.Err() after concurrent BeginQuit = %v, want context.Canceled", got)
+	}
+	if !invQuittingSeen {
+		t.Fatal("invParent.Err() did not observe Quitting after lock inversion release")
+	}
+
+	// 11c. AfterFunc callback contending on afMu while the main goroutine holds
+	// afMu and invokes BeginQuit() and stop() must never deadlock.
+	var af OutboundBarrier
+	var afMu sync.Mutex
+	enteredAF := make(chan struct{})
+	afDone := make(chan struct{})
+	var mainFinishedStop bool
+	var afSawStop bool
+	afParent, cancelAF := context.WithCancel(context.Background())
+	defer cancelAF()
+	opAF, stopAF := af.OperationContext(afParent)
+	stopUserAF := context.AfterFunc(opAF, func() {
+		close(enteredAF)
+		afMu.Lock()
+		afSawStop = mainFinishedStop
+		afMu.Unlock()
+		close(afDone)
+	})
+	defer stopUserAF()
+	afMu.Lock()
+	af.BeginQuit()
+	<-enteredAF
+	stopAF()
+	mainFinishedStop = true
+	afMu.Unlock()
+	<-afDone
+	if !afSawStop {
+		t.Fatal("AfterFunc bypassed afMu lock exclusion")
+	}
 
 	// 12. linkParentContext short-circuits when entry.ch is already closed and
 	// handles parent canceling before AfterFunc runs.
@@ -374,24 +427,18 @@ type uncomparableTestCtx struct {
 }
 
 type reentrantLockTestCtx struct {
-	ch      chan struct{}
-	extMu   *sync.Mutex
-	onErr   func()
-	entered chan struct{}
-	errVal  atomic.Pointer[error]
+	ch    chan struct{}
+	armed atomic.Bool
+	once  sync.Once
+	onErr func()
 }
 
 func (c *reentrantLockTestCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
 func (c *reentrantLockTestCtx) Done() <-chan struct{}       { return c.ch }
 func (c *reentrantLockTestCtx) Value(any) any               { return nil }
 func (c *reentrantLockTestCtx) Err() error {
-	if c.onErr != nil {
-		c.onErr()
-		e := context.Canceled
-		c.errVal.Store(&e)
-	}
-	if p := c.errVal.Load(); p != nil {
-		return *p
+	if c.armed.Load() && c.onErr != nil {
+		c.once.Do(c.onErr)
 	}
 	select {
 	case <-c.ch:
@@ -473,6 +520,57 @@ func TestOutboundBarrierDrainOrderPreserveRealResultAndStop(t *testing.T) {
 		if !slices.Equal(seen, []string{"first"}) {
 			t.Fatalf("DrainOnShutdown %s inside callback ran = %v, want [first]", name, seen)
 		}
+	}
+
+	// Verify concurrent Abort()/Reset() never blocks on a blocked stop callback
+	// and stops subsequent callbacks even when stop returns false.
+	for name, interrupt := range map[string]func(*OutboundBarrier){
+		"Abort": func(ob *OutboundBarrier) { ob.Abort() },
+		"Reset": func(ob *OutboundBarrier) { ob.Reset() },
+	} {
+		var ob OutboundBarrier
+		var seen []string
+		ob.Begin(context.Background(), nil, func(error) { seen = append(seen, "first") })
+		ob.Begin(context.Background(), nil, func(error) { seen = append(seen, "second") })
+		enteredStop := make(chan struct{})
+		releaseStop := make(chan struct{})
+		interrupted := make(chan struct{})
+		go func() {
+			<-enteredStop
+			interrupt(&ob)
+			close(interrupted)
+			close(releaseStop)
+		}()
+		stopCalls := 0
+		ob.DrainOnShutdown(func() bool {
+			stopCalls++
+			if stopCalls == 2 {
+				close(enteredStop)
+				<-releaseStop
+			}
+			return false
+		})
+		<-interrupted
+		if !slices.Equal(seen, []string{"first"}) {
+			t.Fatalf("DrainOnShutdown %s during blocked stop ran = %v, want [first]", name, seen)
+		}
+	}
+
+	// Verify Abort() triggered directly inside stop() halts even when stop returns false.
+	var b3 OutboundBarrier
+	var seen3 []string
+	b3.Begin(context.Background(), nil, func(error) { seen3 = append(seen3, "first") })
+	b3.Begin(context.Background(), nil, func(error) { seen3 = append(seen3, "second") })
+	stopCalls3 := 0
+	b3.DrainOnShutdown(func() bool {
+		stopCalls3++
+		if stopCalls3 == 2 {
+			b3.Abort()
+		}
+		return false
+	})
+	if !slices.Equal(seen3, []string{"first"}) {
+		t.Fatalf("DrainOnShutdown Abort inside stop ran = %v, want [first]", seen3)
 	}
 }
 

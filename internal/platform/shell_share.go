@@ -36,9 +36,11 @@ const (
 // Implementations follow RunShellOperation's contract: done runs exactly once
 // on the UI thread (never re-entrant), ctx is checked once right before the
 // irreversible host call (ErrCanceled when it has ended), and the real host
-// outcome is reported afterwards. Windows and Linux run their work through
-// RunShellOperation; macOS calls NSWorkspace on the main thread and checks ctx
-// in the same run-loop turn, which gives the same contract. TrashFile never
+// outcome is reported afterwards. Windows runs its work through
+// RunShellOperation, Linux backends run theirs through
+// OutboundBarrier.RunOperation, and macOS calls NSWorkspace on the main thread
+// under OutboundBarrier while checking OutboundBarrier.Canceled(ctx) in the
+// same run-loop turn, which gives the same contract. TrashFile never
 // falls back to permanent deletion and leaves the source intact whenever it
 // fails. During platform shutdown, OutboundBarrier.DrainOnShutdown may settle
 // still-pending operations with ErrCanceled without blocking on unanswered host

@@ -219,11 +219,17 @@ func (f *x11HangingOpenURIPortal) OpenURI(sender dbus.Sender, _ string, _ string
 	return path, nil
 }
 
+func isolateOutboundEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
+	t.Setenv("PATH", dir)
+}
+
 func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 	newPlat := func() *plat {
 		p := &plat{pipeR: -1, pipeW: -1, windows: make(map[uint64]*window)}
 		p.Services = linuxdesktop.New("x11", p.Post)
-		p.Services.BindOutboundBarrier(&p.outbound)
 		return p
 	}
 	drain := func(p *plat) {
@@ -237,6 +243,7 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 	}
 
 	t.Run("nil-services-and-fire-and-forget", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		pNoSvc := &plat{pipeR: -1, pipeW: -1, windows: make(map[uint64]*window)}
 		var errs [4]error
 		pNoSvc.OpenURL(context.Background(), "https://example.com", nil, func(err error) { errs[0] = err })
@@ -256,7 +263,6 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(tmp, "no-bus"))
 		p := newPlat()
 		p.TrashFile(context.Background(), target, nil, nil)
 		deadline := time.Now().Add(3 * time.Second)
@@ -272,13 +278,13 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 	})
 
 	t.Run("preserve-settled-result-abort-and-closed-callback-barrier", func(t *testing.T) {
+		isolateOutboundEnv(t)
 		tmp := t.TempDir()
 		target := filepath.Join(tmp, "keep-result.txt")
 		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(tmp, "no-bus"))
 
 		posted := make(chan struct{}, 8)
 		p := newPlat()
@@ -286,7 +292,6 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 			p.Post(fn)
 			posted <- struct{}{}
 		})
-		p.Services.BindOutboundBarrier(&p.outbound)
 		trashErr := errors.New("unset")
 		var trashCalls, shareCalls int
 		var shareErr error
@@ -351,9 +356,7 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 	})
 
 	t.Run("window-handle-evaluated-on-ui-thread-race-free", func(t *testing.T) {
-		tmp := t.TempDir()
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(tmp, "no-bus"))
-		t.Setenv("PATH", tmp)
+		isolateOutboundEnv(t)
 		p := newPlat()
 		w := &window{p: p, id: 0x1234}
 		var wg sync.WaitGroup
@@ -410,7 +413,6 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 				doneCh <- struct{}{}
 			}()
 		})
-		p.Services.BindOutboundBarrier(&p.outbound)
 		p.OpenURL(context.Background(), "https://example.com/x11-hang", nil, func(err error) { gotErr = err })
 		select {
 		case <-portal.called:
@@ -439,31 +441,6 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 		}
 		if got := runtime.NumGoroutine(); got > baseG+1 {
 			t.Fatalf("goroutine leak after Quit on hung Portal: before=%d after=%d", baseG, got)
-		}
-	})
-
-	t.Run("promoted-OpenExternalURL-shares-host-outbound-barrier", func(t *testing.T) {
-		p := newPlat()
-		p.Quit()
-		var gotErr error
-		p.OpenExternalURL(context.Background(), "https://example.com/promoted", "", "", func(err error) { gotErr = err })
-		if p.outbound.PendingCount() != 1 {
-			t.Fatalf("promoted OpenExternalURL did not use host barrier: pending=%d, want 1", p.outbound.PendingCount())
-		}
-		drain(p)
-		if !errors.Is(gotErr, platform.ErrCanceled) {
-			t.Fatalf("promoted OpenExternalURL after Quit = %v, want ErrCanceled", gotErr)
-		}
-
-		pAbort := newPlat()
-		var abortRan bool
-		pAbort.OpenExternalURL(context.Background(), "https://example.com/promoted-abort", "", "", func(error) { abortRan = true })
-		pAbort.abortFromFFI()
-		pAbort.minimalTeardownOnFatal()
-		drain(pAbort)
-		if abortRan || pAbort.outbound.PendingCount() != 0 {
-			t.Fatalf("promoted OpenExternalURL leaked across abortFromFFI: ran=%v pending=%d",
-				abortRan, pAbort.outbound.PendingCount())
 		}
 	})
 }

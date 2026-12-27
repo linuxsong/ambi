@@ -49,6 +49,8 @@ type surfaceTestObjC struct {
 	selSetGrav          objc.SEL
 	selScale            objc.SEL
 	selSetScale         objc.SEL
+	selColorspace       objc.SEL
+	selSetColorspace    objc.SEL
 	selOpaque           objc.SEL
 	selSetOpaq          objc.SEL
 	selPresTx           objc.SEL
@@ -127,6 +129,8 @@ func initSurfaceTestObjC(t *testing.T, rt *mtlRuntime) {
 		surfObjC.selSetGrav = objc.RegisterName("setContentsGravity:")
 		surfObjC.selScale = objc.RegisterName("contentsScale")
 		surfObjC.selSetScale = objc.RegisterName("setContentsScale:")
+		surfObjC.selColorspace = objc.RegisterName("colorspace")
+		surfObjC.selSetColorspace = objc.RegisterName("setColorspace:")
 		surfObjC.selOpaque = objc.RegisterName("isOpaque")
 		surfObjC.selSetOpaq = objc.RegisterName("setOpaque:")
 		surfObjC.selPresTx = objc.RegisterName("presentsWithTransaction")
@@ -474,6 +478,46 @@ func TestSurfaceConfigurePreservesPlatformProperties(t *testing.T) {
 	surfObjC.msgVoidF64(layer, uintptr(surfObjC.selSetScale), wantScale)
 	rt.msgVoidBool(layer, uintptr(surfObjC.selSetOpaq), false)
 
+	cgLib, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("dlopen CoreGraphics: %v", err)
+	}
+	cfLib, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("dlopen CoreFoundation: %v", err)
+	}
+	sysLib, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("dlopen libSystem: %v", err)
+	}
+	var (
+		cgCreateCS  func(name uintptr) uintptr
+		cgReleaseCS func(cs uintptr)
+		cgCSGetName func(cs uintptr) uintptr
+		cfEqual     func(a, b uintptr) uint8
+		memcpyFn    func(dst unsafe.Pointer, src uintptr, n uintptr) uintptr
+	)
+	purego.RegisterLibFunc(&cgCreateCS, cgLib, "CGColorSpaceCreateWithName")
+	purego.RegisterLibFunc(&cgReleaseCS, cgLib, "CGColorSpaceRelease")
+	purego.RegisterLibFunc(&cgCSGetName, cgLib, "CGColorSpaceGetName")
+	purego.RegisterLibFunc(&cfEqual, cfLib, "CFEqual")
+	purego.RegisterLibFunc(&memcpyFn, sysLib, "memcpy")
+	symSRGB, err := purego.Dlsym(cgLib, "kCGColorSpaceSRGB")
+	if err != nil {
+		t.Fatalf("dlsym kCGColorSpaceSRGB: %v", err)
+	}
+	var srgbName uintptr
+	memcpyFn(unsafe.Pointer(&srgbName), symSRGB, unsafe.Sizeof(srgbName))
+	if srgbName == 0 {
+		t.Fatal("kCGColorSpaceSRGB is nil")
+	}
+	cs := cgCreateCS(srgbName)
+	if cs == 0 {
+		t.Fatal("CGColorSpaceCreateWithName(kCGColorSpaceSRGB) returned nil")
+	}
+	rt.msgVoidPtr(layer, uintptr(surfObjC.selSetColorspace), cs)
+	cgReleaseCS(cs)
+
 	assertPlatformProps := func(label string, wantOpaque bool) {
 		t.Helper()
 		if got := surfObjC.msgCGRect(layer, uintptr(surfObjC.selFrame)); got != wantFrame {
@@ -499,6 +543,15 @@ func TestSurfaceConfigurePreservesPlatformProperties(t *testing.T) {
 		}
 		if got := surfObjC.msgF64(layer, uintptr(surfObjC.selScale)); got != wantScale {
 			t.Fatalf("%s: contentsScale mutated: got %v, want %v", label, got, wantScale)
+		}
+		gotCS := rt.msgID(layer, uintptr(surfObjC.selColorspace))
+		if gotCS == 0 {
+			t.Fatalf("%s: colorspace cleared to nil", label)
+		}
+		// CGColorSpaceGetName follows the Get Rule: do not CFRelease its result.
+		gotName := cgCSGetName(gotCS)
+		if gotName == 0 || cfEqual(gotName, srgbName) == 0 {
+			t.Fatalf("%s: colorspace name mutated: got %#x, want kCGColorSpaceSRGB (%#x)", label, gotName, srgbName)
 		}
 		if got := rt.msgBool(layer, uintptr(surfObjC.selOpaque)); got != wantOpaque {
 			t.Fatalf("%s: opaque = %v, want %v", label, got, wantOpaque)

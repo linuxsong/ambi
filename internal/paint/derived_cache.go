@@ -33,8 +33,9 @@ const (
 )
 
 type derivedPathSlot struct {
-	id   uint64
-	used uint64
+	id        uint64
+	scaleBits uint64
+	used      uint64
 
 	rawLoX float64
 	rawLoY float64
@@ -46,7 +47,6 @@ type derivedPathSlot struct {
 	localRefX int32
 	localRefY int32
 
-	scale     uint8
 	qual      uint8
 	hasBounds bool
 	hasHash   bool
@@ -162,15 +162,16 @@ func (c *PathDerivedCache) Stats() DerivedCacheStats {
 	return st
 }
 
-func derivedSetIndex(id uint64, scaleTag uint8) int {
-	return int((id ^ uint64(scaleTag-1)*32) & (derivedCacheSets - 1))
+func derivedSetIndex(id, scaleBits uint64) int {
+	s := (scaleBits ^ (scaleBits >> 48)) * 0x9e3779b97f4a7c15
+	return int((id ^ (s >> 58)) & (derivedCacheSets - 1))
 }
 
-func (c *PathDerivedCache) lookup(id uint64, scaleTag uint8) (*derivedPathSlot, bool) {
-	set := &c.sets[derivedSetIndex(id, scaleTag)]
+func (c *PathDerivedCache) lookup(id, scaleBits uint64) (*derivedPathSlot, bool) {
+	set := &c.sets[derivedSetIndex(id, scaleBits)]
 	for i := range set {
 		sl := &set[i]
-		if sl.qual != derivedQualEmpty && sl.id == id && sl.scale == scaleTag {
+		if sl.qual != derivedQualEmpty && sl.id == id && sl.scaleBits == scaleBits {
 			c.accessSeq++
 			sl.used = c.accessSeq
 			return sl, true
@@ -179,8 +180,8 @@ func (c *PathDerivedCache) lookup(id uint64, scaleTag uint8) (*derivedPathSlot, 
 	return nil, false
 }
 
-func (c *PathDerivedCache) allocSlot(id uint64, scaleTag uint8) *derivedPathSlot {
-	set := &c.sets[derivedSetIndex(id, scaleTag)]
+func (c *PathDerivedCache) allocSlot(id, scaleBits uint64) *derivedPathSlot {
+	set := &c.sets[derivedSetIndex(id, scaleBits)]
 	emptyIdx := -1
 	victimIdx := 0
 	minUsed := ^uint64(0)
@@ -192,7 +193,7 @@ func (c *PathDerivedCache) allocSlot(id uint64, scaleTag uint8) *derivedPathSlot
 			}
 			continue
 		}
-		if sl.id == id && sl.scale == scaleTag {
+		if sl.id == id && sl.scaleBits == scaleBits {
 			c.accessSeq++
 			sl.used = c.accessSeq
 			return sl
@@ -210,17 +211,17 @@ func (c *PathDerivedCache) allocSlot(id uint64, scaleTag uint8) *derivedPathSlot
 	c.accessSeq++
 	sl := &set[idx]
 	*sl = derivedPathSlot{
-		id:    id,
-		scale: scaleTag,
-		used:  c.accessSeq,
+		id:        id,
+		scaleBits: scaleBits,
+		used:      c.accessSeq,
 	}
 	return sl
 }
 
-func (c *PathDerivedCache) recordBounds(existing *derivedPathSlot, id uint64, scaleTag uint8, qual uint8, rawLo, rawHi Pt) {
+func (c *PathDerivedCache) recordBounds(existing *derivedPathSlot, id, scaleBits uint64, qual uint8, rawLo, rawHi Pt) {
 	sl := existing
 	if sl == nil {
-		sl = c.allocSlot(id, scaleTag)
+		sl = c.allocSlot(id, scaleBits)
 	}
 	if qual == derivedQualDisqualified {
 		if sl.qual != derivedQualDisqualified {
@@ -237,10 +238,10 @@ func (c *PathDerivedCache) recordBounds(existing *derivedPathSlot, id uint64, sc
 	sl.hasBounds = true
 }
 
-func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id uint64, scaleTag uint8, qual uint8, h0, h1 uint64, localRefX, localRefY int32) {
+func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id, scaleBits uint64, qual uint8, h0, h1 uint64, localRefX, localRefY int32) {
 	sl := existing
 	if sl == nil {
-		sl = c.allocSlot(id, scaleTag)
+		sl = c.allocSlot(id, scaleBits)
 	}
 	if qual == derivedQualDisqualified {
 		if sl.qual != derivedQualDisqualified {
@@ -257,6 +258,16 @@ func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id uint64, scal
 	sl.localRefX = localRefX
 	sl.localRefY = localRefY
 	sl.hasHash = true
+}
+
+// isSafeDerivedScale reports whether scale can be keyed in PathDerivedCache
+// with bit-exact equivalence across architectures (including ARM64 FMADDD).
+// Requiring the low 24 fraction bits to be zero limits scale to at most 29
+// significand bits, so multiplying any 24-bit float32 vertex produces an exact
+// float64 product with zero rounding error (and exponent in [-181, 145]).
+func isSafeDerivedScale(scale float64) bool {
+	return finite(scale) && scale > 0 && scale <= derivedCacheMaxCoord &&
+		math.Float64bits(scale)&((1<<24)-1) == 0 && onGrid2Neg32(scale)
 }
 
 func onGrid2Neg32(v float64) bool {

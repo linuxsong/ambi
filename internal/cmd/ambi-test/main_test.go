@@ -5496,17 +5496,20 @@ func TestLockStatusSubcommandAndOwnerExemption(t *testing.T) {
 	// 6. Release during wait: waits on stderr and prints lock: free on stdout with exit 0.
 	exLock.Release()
 	relLockPath := filepath.Join(dir, "release.lock")
-	startLockHelperProcess(t, relLockPath, "bench", 150*time.Millisecond)
+	helper := startControlledLockHelper(t, relLockPath, "exclusive", "bench")
 	stdout.Reset()
-	stderr.Reset()
+	stderrTrigger := newTriggerWriter("lock: waiting for active lock", helper.release)
 	waitEnv := []string{
 		"HOME=" + dir,
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
 		"AMBI_TEST_LOCK_FILE=" + relLockPath,
 		"AMBI_TEST_LOCK_WAIT=15s",
 	}
-	if rc := runCLI([]string{"lock-status", "-wait"}, waitEnv, dir, &stdout, &stderr); rc != 0 || strings.TrimSpace(stdout.String()) != "lock: free" || !strings.Contains(stderr.String(), "lock: waiting for active lock") {
-		t.Fatalf("wait-for-release lock-status = (rc=%d, out=%q, err=%q), want rc=0 with wait log on stderr", rc, stdout.String(), stderr.String())
+	if rc := runCLI([]string{"lock-status", "-wait"}, waitEnv, dir, &stdout, stderrTrigger); rc != 0 || strings.TrimSpace(stdout.String()) != "lock: free" || !stderrTrigger.Triggered() {
+		t.Fatalf("wait-for-release lock-status = (rc=%d, out=%q, err=%q, triggered=%v), want rc=0 with wait log on stderr", rc, stdout.String(), stderrTrigger.String(), stderrTrigger.Triggered())
+	}
+	if err := helper.wait(); err != nil {
+		t.Fatalf("controlled lock helper exited with error: %v", err)
 	}
 }
 

@@ -7,13 +7,14 @@
 // via real browser viewport, DPR, focus, visibility, media preference, and
 // pointer/wheel/keyboard events.
 //
-// Five session modes selected by initial viewport width (ADR-084 stage 2A-2b):
+// Six session modes selected by initial viewport width (ADR-084 stage 4A-1):
 //   - Default (e.g. 640x480): Session A (WebGPU + 1B-1 + stageInput1B2 + idle + Quit).
 //   - Width == 641: Session B (ShowFatalMessage + clean exit).
 //   - Width == 643: Session C (no-WebGPU pure input smoke for Firefox/WebKit).
 //   - Width == 645: Session D (stateless TextBridge IME, FocusArbiter, Secure, and 60 KiB cap).
 //   - Width == 649: Session E (ADR-084 stage 2A-2a prefs, locale, clipboard, and paste).
 //   - Width == 651: Session F (ADR-084 stage 2A-2b streaming files and visibility/unload).
+//   - Width == 657: Session G-1 (ADR-084 stage 4A-1 ARIA projection, sentinel, modal, live region, FocusArbiter).
 package main
 
 import (
@@ -52,6 +53,7 @@ const (
 	stageSessionD
 	stageSessionE
 	stageSessionF
+	stageSessionG1
 	stageDone
 )
 
@@ -116,6 +118,11 @@ type smokeApp struct {
 	fKeptHandle platform.FileHandle
 	fCancel     context.CancelFunc
 	fSaveSeq    int
+
+	gModalOpen bool
+	gPressed   bool
+	gSliderVal string
+	gTextOpen  bool
 }
 
 func (a *smokeApp) fail(msg string) {
@@ -293,6 +300,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			// Non-activation viewport resize trigger exercises genuine navigator.userActivation.isActive === false.
 			a.handleSessionFSave(fmt.Sprintf("inactive-%d.bin", int(width)), 4<<10, []string{".bin"})
 		}
+	case stageSessionG1:
+		if int(width) == 658 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionG1)
+		}
 	default:
 	}
 }
@@ -356,6 +368,121 @@ func (a *smokeApp) finishSessionF() {
 	a.win.Close()
 	fmt.Printf("SMOKE_F_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionG1() {
+	fmt.Printf("SMOKE_G1_BEFORE_EXIT live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.win.Close()
+	fmt.Printf("SMOKE_G1_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) AccessibilityPublicationChanged() {
+	fmt.Printf("SMOKE_G1_PUB_CHANGED active=%t\n", a.win != nil && a.win.PublishesAccessibility())
+	if a.stage == stageSessionG1 && a.win != nil && a.win.PublishesAccessibility() {
+		a.publishSessionG1Tree(0)
+	}
+}
+
+func (a *smokeApp) AXSetValue(id, value string) {
+	if a.stage == stageSessionG1 && id == "g-slider" {
+		a.gSliderVal = value
+		a.publishSessionG1Tree(0)
+	}
+	fmt.Printf("SMOKE_G1_SET_VALUE id=%s value=%q\n", id, value)
+}
+
+func (a *smokeApp) publishSessionG1Tree(scrollY float32) {
+	if a.win == nil || !a.win.PublishesAccessibility() {
+		return
+	}
+	checked := int8(0)
+	if a.gPressed {
+		checked = 1
+	}
+	rowCount := 10
+	rowIdx := 0
+	btn := &platform.AXNode{
+		ID: "g-btn", Role: "button", Label: "Toggle G1", Checked: checked,
+		Focused: !a.gModalOpen && !a.gTextOpen, X: 20, Y: 20, W: 120, H: 36,
+		Actions: []string{"press", "toggle", "focus"},
+	}
+	slider := &platform.AXNode{
+		ID: "g-slider", Role: "slider", Label: "Volume", Value: a.gSliderVal,
+		Min: new(0.0), Max: new(100.0), X: 20, Y: 70, W: 180, H: 24,
+		Actions: []string{"set_value", "focus"},
+	}
+	tf := &platform.AXNode{
+		ID: "g-tf", Role: "textfield", Label: "Editor", Value: "",
+		X: 20, Y: 110, W: 200, H: 32, Actions: []string{"set_value", "focus"},
+	}
+	hRow := &platform.AXNode{
+		ID: "g-hrow", Role: "row", X: 0, Y: 0, W: 300, H: 24,
+		Children: []*platform.AXNode{{ID: "g-h0", Role: "columnheader", Label: "Name", X: 0, Y: 0, W: 150, H: 24}},
+	}
+	dRow := &platform.AXNode{
+		ID: "g-drow", Role: "row", Index: &rowIdx, X: 0, Y: 24, W: 300, H: 24,
+		Children: []*platform.AXNode{{ID: "g-cell0", Role: "cell", Label: "Alpha", X: 0, Y: 0, W: 150, H: 24, Actions: []string{"press"}}},
+	}
+	dList := &platform.AXNode{
+		ID: "g-dlist", Role: "list", Label: "MustStrip", Count: &rowCount,
+		X: 0, Y: scrollY, W: 300, H: 200, Scroller: true,
+		Children: []*platform.AXNode{dRow},
+	}
+	grid := &platform.AXNode{
+		ID: "g-grid", Role: "table", Label: "Data Grid", X: 20, Y: 160, W: 300, H: 240,
+		Children: []*platform.AXNode{hRow, dList, {ID: "g-aux", Role: "group", Label: "Summary", X: 0, Y: 220, W: 120, H: 20}},
+	}
+	kids := []*platform.AXNode{btn, slider, tf, grid}
+	if a.gModalOpen {
+		opt1 := &platform.AXNode{ID: "opt1", Role: "row", Label: "Opt1", X: 0, Y: 0, W: 120, H: 24, Actions: []string{"select"}}
+		opt2 := &platform.AXNode{ID: "opt2", Role: "row", Label: "Opt2", X: 0, Y: 24, W: 120, H: 24, Actions: []string{"select"}}
+		popup := &platform.AXNode{
+			ID: "g-popup", Role: "listbox", Label: "Choices", X: 220, Y: 200, W: 120, H: 60,
+			Children: []*platform.AXNode{opt1, opt2},
+		}
+		cb := &platform.AXNode{
+			ID: "g-cb", Role: "combobox", Label: "Pick", Focused: true, ActiveDescendantID: "opt2",
+			X: 10, Y: 10, W: 140, H: 30, Actions: []string{"focus"},
+		}
+		modal := &platform.AXNode{
+			ID: "g-modal", Role: "dialog", Label: "Confirm", Modal: true,
+			X: 120, Y: 120, W: 260, H: 140, Children: []*platform.AXNode{cb},
+		}
+		kids = append(kids, modal, popup)
+	}
+	a.win.SetAccessibility(&platform.AXNode{ID: "g-root", Role: "window", X: 0, Y: 0, W: 657, H: 480, Children: kids})
+}
+
+func (a *smokeApp) handleSessionG1Key(key string) {
+	switch key {
+	case "f2":
+		a.gModalOpen = true
+		a.gTextOpen = false
+		a.win.SetTextInput(nil)
+		a.publishSessionG1Tree(0)
+		if ann, ok := a.win.(platform.Announcer); ok {
+			res := ann.Announce("Modal Alert", true)
+			fmt.Printf("SMOKE_G1_ANNOUNCE res=%d\n", res)
+		}
+		fmt.Println("SMOKE_G1_MODAL open=true")
+	case "f3":
+		a.gModalOpen = false
+		a.gTextOpen = true
+		a.publishSessionG1Tree(0)
+		a.win.SetTextInput(&platform.TextInput{ID: "g-tf", X: 20, Y: 110, W: 200, H: 32, CaretX: 30, CaretY: 116, CaretH: 18})
+		fmt.Println("SMOKE_G1_TEXT open=true")
+	case "f4":
+		a.gTextOpen = false
+		a.win.SetTextInput(nil)
+		a.publishSessionG1Tree(0)
+		fmt.Println("SMOKE_G1_TEXT open=false")
+	case "f7":
+		for i := range 20 {
+			a.publishSessionG1Tree(float32(-i * 12))
+		}
+		fmt.Println("SMOKE_G1_SCROLL_DONE steps=20")
+	}
 }
 
 func (a *smokeApp) Paste(d platform.PasteData) {
@@ -436,6 +563,9 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	}
 	if ev.Down && a.stage == stageSessionF {
 		a.handleSessionFKey(ev.Key)
+	}
+	if ev.Down && a.stage == stageSessionG1 {
+		a.handleSessionG1Key(ev.Key)
 	}
 	return false
 }
@@ -731,9 +861,15 @@ func (a *smokeApp) CloseRequested() bool {
 	fmt.Printf("SMOKE_CLOSE_REQUESTED count=%d\n", a.closeReqCnt)
 	return true
 }
-func (a *smokeApp) Closed()                 { fmt.Println("SMOKE_WIN_CLOSED") }
-func (a *smokeApp) AXAction(string, string) {}
-func (a *smokeApp) HostEvent(string, any)   {}
+func (a *smokeApp) Closed() { fmt.Println("SMOKE_WIN_CLOSED") }
+func (a *smokeApp) AXAction(id, action string) {
+	if a.stage == stageSessionG1 && id == "g-btn" && (action == "toggle" || action == "press") {
+		a.gPressed = !a.gPressed
+		a.publishSessionG1Tree(0)
+	}
+	fmt.Printf("SMOKE_G1_ACTION id=%s action=%s\n", id, action)
+}
+func (a *smokeApp) HostEvent(string, any) {}
 
 func main() {
 	p := platweb.New()
@@ -821,6 +957,14 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session F 2A-2b")
 			fmt.Printf("SMOKE_SESSION_F_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 657 {
+			app.stage = stageSessionG1
+			app.gSliderVal = "42"
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session G-1 ARIA")
+			fmt.Printf("SMOKE_SESSION_G1_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 

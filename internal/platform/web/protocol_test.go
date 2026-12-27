@@ -703,3 +703,72 @@ func TestSystemPrefsAndLocaleProtocol(t *testing.T) {
 		t.Fatalf("DecodeControlBatch(4097B MsgLocale + MsgKey) = (%v, %v), want (nil, ErrInvalidControlValue)", msgs4097, err)
 	}
 }
+
+func TestAXProtocolGoldenVectors(t *testing.T) {
+	act := EncodeAXActivate(true)
+	if len(act) != AXActivatePayloadSize || act[0] != MsgAXActivate || act[1] != 1 {
+		t.Fatalf("EncodeAXActivate(true) = %v", act)
+	}
+	msgs, err := DecodeControlBatch(act)
+	if err != nil || len(msgs) != 1 || msgs[0].Type != MsgAXActivate || !msgs[0].AXActive {
+		t.Fatalf("decode MsgAXActivate = (%+v, %v)", msgs, err)
+	}
+	if _, err := DecodeControlBatch([]byte{MsgAXActivate, 2}); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("invalid AXActivate bool err = %v", err)
+	}
+	if _, err := DecodeControlBatch([]byte{MsgAXActivate}); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("truncated AXActivate err = %v", err)
+	}
+
+	action := EncodeAXAction(AXActionFocus, 42, 7)
+	if len(action) != AXActionPayloadSize {
+		t.Fatalf("EncodeAXAction len = %d, want %d", len(action), AXActionPayloadSize)
+	}
+	msgs, err = DecodeControlBatch(action)
+	if err != nil || len(msgs) != 1 || msgs[0].Type != MsgAXAction ||
+		msgs[0].AXActionCode != AXActionFocus || msgs[0].AXNodeID != 42 || msgs[0].AXActionEpoch != 7 {
+		t.Fatalf("decode MsgAXAction = (%+v, %v)", msgs, err)
+	}
+	badCases := [][]byte{
+		{MsgAXAction},
+		EncodeAXAction(0, 1, 1),
+		EncodeAXAction(7, 1, 1),
+		EncodeAXAction(AXActionClick, 0, 1),
+		EncodeAXAction(AXActionClick, 1, 0),
+	}
+	badRes := EncodeAXAction(AXActionClick, 1, 1)
+	badRes[2] = 1
+	badRes2 := EncodeAXAction(AXActionClick, 1, 1)
+	badRes2[15] = 1
+	badCases = append(badCases, badRes, badRes2)
+	for i, raw := range badCases {
+		if _, err := DecodeControlBatch(raw); err == nil {
+			t.Fatalf("bad AXAction case %d unexpectedly decoded", i)
+		}
+	}
+
+	sv := EncodeAXSetValue(99, 3, "你好")
+	msgs, err = DecodeControlBatch(sv)
+	if err != nil || len(msgs) != 1 || msgs[0].Type != MsgAXSetValue ||
+		msgs[0].AXNodeID != 99 || msgs[0].AXActionEpoch != 3 || msgs[0].AXValue != "你好" {
+		t.Fatalf("decode MsgAXSetValue = (%+v, %v)", msgs, err)
+	}
+	if got := EncodeAXSetValue(1, 1, strings.Repeat("a", MaxAXValueBytes+1)); got != nil {
+		t.Fatalf("oversized EncodeAXSetValue must return nil")
+	}
+	badSV := EncodeAXSetValue(1, 1, "ok")
+	badSV[1] = 1
+	badSV2 := EncodeAXSetValue(1, 1, "ok")
+	badSV2[AXSetValueHeaderSize] = 0xff
+	badSV3 := EncodeAXSetValue(1, 1, "ok")
+	badSV3 = badSV3[:len(badSV3)-1]
+	badSV4 := EncodeAXSetValue(0, 1, "ok")
+	badSV5 := EncodeAXSetValue(1, 0, "ok")
+	badSV6 := EncodeAXSetValue(1, 1, "ok")
+	badSV6[12] = 1
+	for i, raw := range [][]byte{{MsgAXSetValue}, badSV, badSV2, badSV3, badSV4, badSV5, badSV6} {
+		if _, err := DecodeControlBatch(raw); err == nil {
+			t.Fatalf("bad AXSetValue case %d unexpectedly decoded", i)
+		}
+	}
+}

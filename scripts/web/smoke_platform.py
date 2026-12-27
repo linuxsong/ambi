@@ -125,13 +125,61 @@ WORKER_PROBE_PREAMBLE = """
 
 MAIN_PROBE_INIT = """
 (() => {
+  window.__supportsLongTask = Boolean(
+    typeof PerformanceObserver !== "undefined" &&
+    Array.isArray(PerformanceObserver.supportedEntryTypes) &&
+    PerformanceObserver.supportedEntryTypes.includes("longtask")
+  );
   window.__longTasks = 0;
-  try {
-    const po = new PerformanceObserver((list) => {
-      window.__longTasks += list.getEntries().length;
-    });
-    po.observe({ type: "longtask", buffered: true });
-  } catch {}
+  if (window.__supportsLongTask) {
+    try {
+      const po = new PerformanceObserver((list) => {
+        window.__longTasks += list.getEntries().length;
+      });
+      po.observe({ type: "longtask", buffered: true });
+    } catch {
+      window.__supportsLongTask = false;
+    }
+  }
+  window.__mainStallProbe = (() => {
+    let timer = null;
+    let running = false;
+    let last = 0;
+    let threshold = 70;
+    let stalls = 0;
+    let maxLagMs = 0;
+    function tick() {
+      if (!running) return;
+      const now = performance.now();
+      const lag = now - last - 10;
+      if (lag > maxLagMs) maxLagMs = lag;
+      if (lag >= threshold) stalls += 1;
+      last = now;
+      timer = setTimeout(tick, 10);
+    }
+    return {
+      start(ms = 70) {
+        this.stop();
+        threshold = ms;
+        stalls = 0;
+        maxLagMs = 0;
+        running = true;
+        last = performance.now();
+        timer = setTimeout(tick, 10);
+      },
+      stop() {
+        running = false;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return { stalls, maxLagMs: Math.round(maxLagMs * 100) / 100 };
+      },
+      isRunning() {
+        return running;
+      },
+    };
+  })();
 
   window.__workerStats = null;
   window.__activeWorker = null;
@@ -1624,6 +1672,244 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
     print(f"SESSION_F_2A2B_PASS label={label} mode={mode}", flush=True)
 
 
+def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_cdp: bool = False, hide_edit_context: bool = False) -> None:
+    """Run ADR-084 stage 4A-1 end-to-end ARIA layer, sentinel, modal, live region, and FocusArbiter checks."""
+    logs: list[str] = []
+    errors: list[str] = []
+    context = browser.new_context(viewport={"width": 657, "height": 480})
+    if hide_edit_context:
+        context.add_init_script("""(() => {
+          Object.defineProperty(window, 'EditContext', { value: undefined, configurable: true, writable: true });
+        })();""")
+    context.add_init_script(MAIN_PROBE_INIT)
+    page = context.new_page()
+    page.on("console", lambda msg: logs.append(msg.text))
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="load")
+    wait_for_marker(page, logs, "SMOKE_SESSION_G1_READY")
+
+    # 1. Sentinel is Tab-reachable strictly before <canvas>; focus alone does NOT activate.
+    sentinel_info = page.evaluate("""() => {
+      const s = document.querySelector('button.ambi-ax-sentinel');
+      const c = document.querySelector('canvas');
+      if (!s || !c) return null;
+      const kids = Array.from(c.parentNode.children);
+      return {
+        hidden: s.hidden,
+        tabIndex: s.tabIndex,
+        beforeCanvas: kids.indexOf(s) < kids.indexOf(c),
+        text: s.textContent,
+      };
+    }""")
+    assert sentinel_info and sentinel_info["hidden"] is False and sentinel_info["tabIndex"] == 0 and sentinel_info["beforeCanvas"], sentinel_info
+    # Real Tab enters sentinel from a preceding control, Tab leaves onto <canvas>, Shift+Tab leaves back (no WCAG 2.1.2 trap).
+    page.evaluate("""() => {
+      const s = document.querySelector('button.ambi-ax-sentinel');
+      const pre = document.createElement('button');
+      pre.id = 'pre-sentinel-probe';
+      pre.type = 'button';
+      pre.tabIndex = 0;
+      pre.textContent = 'Pre';
+      s.parentNode.insertBefore(pre, s);
+      pre.focus();
+    }""")
+    page.keyboard.press("Tab")
+    act1 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act1["cls"] == "ambi-ax-sentinel", act1
+    page.wait_for_timeout(60)
+    assert page.evaluate("() => window.__ambiHostController.getState().ariaActive") is False
+    page.keyboard.press("Shift+Tab")
+    act_back = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act_back["id"] == "pre-sentinel-probe", act_back
+    page.keyboard.press("Tab")
+    act_re = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act_re["cls"] == "ambi-ax-sentinel", act_re
+    page.keyboard.press("Tab")
+    act2 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act2["tag"] == "CANVAS", act2
+    page.evaluate("() => { document.getElementById('pre-sentinel-probe')?.focus(); }")
+    page.keyboard.press("Tab")
+    act3 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act3["cls"] == "ambi-ax-sentinel", act3
+    page.evaluate("() => { document.getElementById('pre-sentinel-probe')?.remove(); }")
+
+    # Activate via Enter keydown on sentinel.
+    m_act = len(logs)
+    page.keyboard.press("Enter")
+    wait_for_marker(page, logs, "SMOKE_G1_PUB_CHANGED active=true", since=m_act)
+    page.wait_for_function("() => document.querySelectorAll('.ambi-aria-layer [role=\"button\"]').length === 1", timeout=5000)
+
+    # 2. Representative roles: toggle button aria-pressed, grid + dataList role="none" + aux group kept, slider range input, and real rects.
+    dom_check = page.evaluate("""() => {
+      const layer = document.querySelector('.ambi-aria-layer');
+      const btn = layer.querySelector('[role="button"]');
+      const grid = layer.querySelector('[role="grid"]');
+      const dlist = layer.querySelector('[role="none"]');
+      const aux = layer.querySelector('[role="group"]');
+      const slider = layer.querySelector('input[type="range"]');
+      const livePolite = document.querySelector('[aria-live="polite"]');
+      const liveAssertive = document.querySelector('[aria-live="assertive"]');
+      const lr = layer.getBoundingClientRect();
+      const br = btn?.getBoundingClientRect();
+      return {
+        btnPressed: btn?.getAttribute('aria-pressed'),
+        btnHasChecked: btn?.hasAttribute('aria-checked'),
+        gridRowCount: grid?.getAttribute('aria-rowcount'),
+        hasNone: Boolean(dlist) && !dlist.hasAttribute('tabindex') && !dlist.hasAttribute('aria-label'),
+        auxLabel: aux?.getAttribute('aria-label'),
+        sliderMin: slider?.min,
+        sliderMax: slider?.max,
+        sliderStep: slider?.step,
+        sliderVal: slider?.value,
+        liveExternal: Boolean(livePolite && liveAssertive && !layer.contains(livePolite) && !layer.contains(liveAssertive)),
+        btnRectRel: br ? [Math.round(br.left - lr.left), Math.round(br.top - lr.top), Math.round(br.width), Math.round(br.height)] : null,
+      };
+    }""")
+    assert dom_check["btnPressed"] == "false" and dom_check["btnHasChecked"] is False, dom_check
+    assert dom_check["gridRowCount"] == "11" and dom_check["hasNone"] is True and dom_check["auxLabel"] == "Summary", dom_check
+    assert dom_check["sliderMin"] == "0" and dom_check["sliderMax"] == "100" and dom_check["sliderStep"] == "any" and dom_check["sliderVal"] == "42", dom_check
+    assert dom_check["liveExternal"] is True, dom_check
+    assert dom_check["btnRectRel"] == [20, 20, 120, 36], dom_check
+
+    # 3. Modal + cross-subtree popup listbox (opt2) + assertive Announce not silenced by modal inert.
+    m_mod = len(logs)
+    page.keyboard.press("F2")
+    wait_for_marker(page, logs, "SMOKE_G1_MODAL open=true", since=m_mod)
+    wait_for_marker(page, logs, "SMOKE_G1_ANNOUNCE res=2", since=m_mod)
+    page.wait_for_function("() => document.querySelector('.ambi-aria-layer [role=\"dialog\"]') !== null", timeout=5000)
+    page.wait_for_function("() => document.querySelector('[aria-live=\"assertive\"]')?.textContent === 'Modal Alert'", timeout=5000)
+    mod_check = page.evaluate("""() => {
+      const layer = document.querySelector('.ambi-aria-layer');
+      const btn = layer.querySelector('[role="button"]');
+      const cb = layer.querySelector('[role="combobox"]');
+      const pop = layer.querySelector('[role="listbox"]');
+      const opts = pop ? Array.from(pop.querySelectorAll('[role="option"]')) : [];
+      const opt2 = opts.find((e) => e.getAttribute('aria-label') === 'Opt2');
+      const assertive = document.querySelector('[aria-live="assertive"]');
+      const lr = layer.getBoundingClientRect();
+      const cbr = cb?.getBoundingClientRect();
+      const popr = pop?.getBoundingClientRect();
+      return {
+        btnInert: Boolean(btn?.inert),
+        popInert: Boolean(pop?.inert),
+        cbOwnsPop: Boolean(cb && pop && cb.getAttribute('aria-owns') === pop.id),
+        cbControlsPop: Boolean(cb && pop && cb.getAttribute('aria-controls') === pop.id),
+        opt2Exists: Boolean(opt2),
+        liveText: assertive?.textContent || "",
+        cbRectRel: cbr ? [Math.round(cbr.left - lr.left), Math.round(cbr.top - lr.top)] : null,
+        popRectRel: popr ? [Math.round(popr.left - lr.left), Math.round(popr.top - lr.top)] : null,
+      };
+    }""")
+    assert mod_check["btnInert"] is True and mod_check["popInert"] is False, mod_check
+    assert mod_check["cbOwnsPop"] is True and mod_check["cbControlsPop"] is True, mod_check
+    assert mod_check["opt2Exists"] is True and mod_check["liveText"] == "Modal Alert", mod_check
+    assert mod_check["cbRectRel"] == [10, 10] and mod_check["popRectRel"] == [220, 200], mod_check
+
+    m_opt = len(logs)
+    page.evaluate("""() => {
+      const opts = Array.from(document.querySelectorAll('.ambi-aria-layer [role="option"]'));
+      const opt2 = opts.find((e) => e.getAttribute('aria-label') === 'Opt2');
+      opt2.click();
+    }""")
+    wait_for_marker(page, logs, "SMOKE_G1_ACTION id=opt2 action=select", since=m_opt)
+
+    # 4. TextBridge priority over aria-layer with Chinese IME commit, then focus falls back to Toggle G1 button.
+    m_tf = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_G1_TEXT open=true", since=m_tf)
+    page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === true", timeout=5000)
+    assert page.evaluate("() => window.__ambiHostController.getState().textBridgeBackend") == expect_backend
+    m_ime = len(logs)
+    if use_cdp:
+        cdp = context.new_cdp_session(page)
+        cdp.send("Input.imeSetComposition", {"text": "你好", "selectionStart": 2, "selectionEnd": 2})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="你好"', since=m_ime)
+        cdp.send("Input.insertText", {"text": "你好"})
+        wait_for_marker(page, logs, 'SMOKE_TEXT text="你好"', since=m_ime)
+    else:
+        assert page.evaluate("() => document.activeElement?.tagName === 'TEXTAREA'") is True
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '你好' }));
+          ta.value = '你好';
+          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+        }""")
+        wait_for_marker(page, logs, 'SMOKE_TEXT text="你好"', since=m_ime)
+
+    m_close_tf = len(logs)
+    page.keyboard.press("F4")
+    wait_for_marker(page, logs, "SMOKE_G1_TEXT open=false", since=m_close_tf)
+    page.wait_for_function("() => document.activeElement?.getAttribute('aria-label') === 'Toggle G1'", timeout=5000)
+
+    # 5. Virtual scrolling burst reports 0 stalls using explicit capability branching and positive control (F7 avoids browser reload).
+    supports_longtask = page.evaluate("() => Boolean(window.__supportsLongTask)")
+    if supports_longtask:
+        pc0 = page.evaluate("() => window.__longTasks || 0")
+        page.evaluate("() => { setTimeout(() => { const t = performance.now(); while (performance.now() - t < 85) {} }, 0); }")
+        page.wait_for_timeout(120)
+        pos_delta = page.evaluate("(b) => (window.__longTasks || 0) - b", pc0)
+        assert pos_delta >= 1, f"({label}) longtask positive control failed: delta={pos_delta}"
+        page.wait_for_timeout(80)
+        base_lt = page.evaluate("() => window.__longTasks || 0")
+        m_scr = len(logs)
+        page.keyboard.press("F7")
+        wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
+        page.wait_for_timeout(120)
+        scroll_delta = page.evaluate("(b) => (window.__longTasks || 0) - b", base_lt)
+        assert scroll_delta == 0, f"({label}) long tasks detected during virtual scroll: delta={scroll_delta}"
+        print(f"SMOKE_G1_STALL_CHECK label={label} probe_mode=longtask pos_delta={pos_delta} scroll_delta={scroll_delta}", flush=True)
+    else:
+        page.evaluate("() => window.__mainStallProbe.start(70)")
+        page.wait_for_timeout(25)
+        page.evaluate("() => { const t = performance.now(); while (performance.now() - t < 110) {} }")
+        page.wait_for_timeout(30)
+        pos_res = page.evaluate("() => window.__mainStallProbe.stop()")
+        assert pos_res["stalls"] >= 1 and pos_res["maxLagMs"] >= 70, f"({label}) timer_lag positive control failed: {pos_res}"
+        page.wait_for_timeout(50)
+        page.evaluate("() => window.__mainStallProbe.start(70)")
+        m_scr = len(logs)
+        page.keyboard.press("F7")
+        wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
+        page.wait_for_timeout(120)
+        scr_res = page.evaluate("() => window.__mainStallProbe.stop()")
+        assert scr_res["stalls"] == 0, f"({label}) main-thread stall detected during virtual scroll: {scr_res}"
+        print(
+            f"SMOKE_G1_STALL_CHECK label={label} probe_mode=timer_lag "
+            f"pos_stalls={pos_res['stalls']} pos_max_lag_ms={pos_res['maxLagMs']} scroll_max_lag_ms={scr_res['maxLagMs']}",
+            flush=True,
+        )
+
+    # 6. Exit clean zero check (including ARIA layer and live regions detached from DOM).
+    page.set_viewport_size({"width": 658, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_G1_BEFORE_EXIT live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_G1_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1, term_events
+    assert_host_clean_zero(page, f"{label}:post-exit")
+    st = page.evaluate("() => window.__ambiHostController.getState()")
+    assert st["ariaNodeCount"] == 0 and st["announceTimersCount"] == 0 and st["hasSentinel"] is False, st
+    dom_clean = page.evaluate("""() => ({
+      layer: Boolean(document.querySelector('.ambi-aria-layer')),
+      polite: Boolean(document.querySelector('[aria-live="polite"]')),
+      assertive: Boolean(document.querySelector('[aria-live="assertive"]')),
+      ariaActive: Boolean(window.__ambiHostController.getState().ariaActive),
+      probeRunning: Boolean(window.__mainStallProbe.isRunning()),
+    })""")
+    assert dom_clean == {
+        "layer": False,
+        "polite": False,
+        "assertive": False,
+        "ariaActive": False,
+        "probeRunning": False,
+    }, dom_clean
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session G-1 ({label}) errors: {errors}"
+    context.close()
+    print(f"SESSION_G1_ARIA_PASS label={label} backend={expect_backend}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ADR-084 cross-browser platform smoke test")
     parser.add_argument(
@@ -1669,6 +1955,7 @@ def main() -> int:
                         run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
                         run_session_f_2a2b(chromium, "chromium-fallback", url, mode="chromium-fallback", tmp=tmp)
                         run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=tmp)
+                        run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                     finally:
                         chromium.close()
 
@@ -1680,6 +1967,7 @@ def main() -> int:
                         chromium_ta = p.chromium.launch(**ta_launch_kwargs)
                     try:
                         run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                        run_session_g1_aria(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
                     finally:
                         chromium_ta.close()
 
@@ -1697,6 +1985,7 @@ def main() -> int:
                         run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                         run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=tmp)
+                        run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                     finally:
                         firefox.close()
 
@@ -1707,6 +1996,7 @@ def main() -> int:
                         run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                         run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=tmp)
+                        run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                     finally:
                         webkit.close()
         finally:

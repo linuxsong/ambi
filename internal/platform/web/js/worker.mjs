@@ -55,6 +55,9 @@ const MSG_TEXT_PREEDIT = 9;
 const MSG_TEXT_COMMIT = 10;
 const MSG_SYSTEM_PREFS = 11;
 const MSG_LOCALE = 12;
+const MSG_AX_ACTIVATE = 13;
+const MSG_AX_ACTION = 14;
+const MSG_AX_SET_VALUE = 15;
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_UNLOAD = 3;
 
@@ -63,6 +66,12 @@ const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
 const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
 const LOCALE_HEADER_SIZE = 16;
+const AX_ACTIVATE_PAYLOAD_SIZE = 2;
+const AX_ACTION_PAYLOAD_SIZE = 16;
+const AX_SET_VALUE_HEADER_SIZE = 16;
+const MAX_AX_VALUE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
+const AX_ACTION_CLICK = 1;
+const AX_ACTION_DECREMENT = 6;
 const SYSTEM_PREFS_VALID_MASK = 0x1f;
 
 const PTR_MOVE = 1;
@@ -442,6 +451,47 @@ function isValidLifecyclePacket(u8, pos) {
   return phase >= LIFECYCLE_SUSPEND && phase <= LIFECYCLE_UNLOAD && isValidBoolByte(u8[pos + 2]);
 }
 
+function isValidAXActivatePacket(u8, pos) {
+  if (u8.byteLength - pos < AX_ACTIVATE_PAYLOAD_SIZE) return 0;
+  return isValidBoolByte(u8[pos + 1]) ? AX_ACTIVATE_PAYLOAD_SIZE : 0;
+}
+
+function isValidAXActionPacket(u8, pos) {
+  if (u8.byteLength - pos < AX_ACTION_PAYLOAD_SIZE) return 0;
+  const code = u8[pos + 1];
+  if (code < AX_ACTION_CLICK || code > AX_ACTION_DECREMENT || u8[pos + 2] !== 0 || u8[pos + 3] !== 0) {
+    return 0;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, AX_ACTION_PAYLOAD_SIZE);
+  const nodeID = dv.getUint32(4, true);
+  const epoch = dv.getUint32(8, true);
+  const reserved = dv.getUint32(12, true);
+  if (nodeID < 1 || epoch < 1 || reserved !== 0) return 0;
+  return AX_ACTION_PAYLOAD_SIZE;
+}
+
+function isValidAXSetValuePacket(u8, pos) {
+  const rem = u8.byteLength - pos;
+  if (rem < AX_SET_VALUE_HEADER_SIZE) return 0;
+  if (u8[pos + 1] !== 0) return 0;
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, AX_SET_VALUE_HEADER_SIZE);
+  const valLen = dv.getUint16(2, true);
+  const nodeID = dv.getUint32(4, true);
+  const epoch = dv.getUint32(8, true);
+  const reserved = dv.getUint32(12, true);
+  if (valLen > MAX_AX_VALUE_BYTES || nodeID < 1 || epoch < 1 || reserved !== 0) {
+    return 0;
+  }
+  const total = AX_SET_VALUE_HEADER_SIZE + valLen;
+  if (rem < total) return 0;
+  try {
+    utf8Decoder.decode(u8.subarray(pos + AX_SET_VALUE_HEADER_SIZE, pos + total));
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
 function validateOneMessageSize(u8, pos) {
   const op = u8[pos];
   switch (op) {
@@ -471,6 +521,12 @@ function validateOneMessageSize(u8, pos) {
         : 0;
     case MSG_LOCALE:
       return isValidLocalePacket(u8, pos);
+    case MSG_AX_ACTIVATE:
+      return isValidAXActivatePacket(u8, pos);
+    case MSG_AX_ACTION:
+      return isValidAXActionPacket(u8, pos);
+    case MSG_AX_SET_VALUE:
+      return isValidAXSetValuePacket(u8, pos);
     default:
       return 0;
   }
@@ -1180,6 +1236,27 @@ export function createWorkerRuntime(deps = {}) {
       if (hostDisposed) return;
       if (typeof gen !== "number" || !Number.isSafeInteger(gen) || gen <= 0) return;
       post({ type: "setSyncPolicy", bits: Number(bits) & SYNC_POLICY_VALID_MASK, gen });
+    },
+    axApplyPatch(patch) {
+      if (hostDisposed || !patch || typeof patch !== "object") return;
+      if (!isPositiveSafeInt(patch.patchSeq)) return;
+      post({
+        type: "axApplyPatch",
+        patchSeq: patch.patchSeq,
+        fullReset: Boolean(patch.fullReset),
+        focusNodeID: isNonNegSafeInt(patch.focusNodeID) ? patch.focusNodeID : 0,
+        modalNodeID: isNonNegSafeInt(patch.modalNodeID) ? patch.modalNodeID : 0,
+        upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
+        removes: Array.isArray(patch.removes) ? patch.removes : [],
+      });
+    },
+    axClear(patchSeq) {
+      if (hostDisposed || !isPositiveSafeInt(patchSeq)) return;
+      post({ type: "axClear", patchSeq });
+    },
+    axAnnounce(message, assertive) {
+      if (hostDisposed) return;
+      post({ type: "axAnnounce", message: String(message ?? ""), assertive: Boolean(assertive) });
     },
     setTextInput(snap) {
       if (hostDisposed || !snap || typeof snap !== "object") return;

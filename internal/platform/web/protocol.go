@@ -53,6 +53,14 @@ const (
 	// MinTextScale and MaxTextScale bound MsgSystemPrefs textScale.
 	MinTextScale float32 = 0.5
 	MaxTextScale float32 = 4.0
+	// MaxAXValueBytes bounds UTF-8 payloads for MsgAXSetValue and Announce.
+	MaxAXValueBytes = MaxTextPayloadBytes
+	// MaxAXNodes caps surviving entries in webAXState.
+	MaxAXNodes = 16384
+	// MaxAXDepth caps semantic tree traversal depth.
+	MaxAXDepth = 256
+	// MaxAXPinnedNodes caps root-to-critical-target pinned ancestor chains.
+	MaxAXPinnedNodes = 768
 	// maxSafeJSInt is the largest integer represented exactly by JS Number.
 	maxSafeJSInt uint64 = (1 << 53) - 1
 	// MinPinchMagnify is the exclusive lower bound for pinch magnify steps.
@@ -77,12 +85,16 @@ const (
 	MsgTextCommit    uint8 = 10
 	MsgSystemPrefs   uint8 = 11
 	MsgLocale        uint8 = 12
+	MsgAXActivate    uint8 = 13
+	MsgAXAction      uint8 = 14
+	MsgAXSetValue    uint8 = 15
 )
 
 // Fixed wire sizes (including the leading opcode byte) for each message.
 // MsgKey has a 24-byte header followed by codeLen and keyLen UTF-8 bytes.
 // MsgTextPreedit and MsgTextCommit have 24-byte headers followed by textLen UTF-8 bytes.
 // MsgLocale has a 16-byte header followed by length-prefixed UTF-8 strings.
+// MsgAXSetValue has a 16-byte header followed by valueLen UTF-8 bytes.
 const (
 	ResizePayloadSize      = 21
 	PointerPayloadSize     = 52
@@ -96,6 +108,19 @@ const (
 	TextCommitHeaderSize   = 24
 	SystemPrefsPayloadSize = 6
 	LocaleHeaderSize       = 16
+	AXActivatePayloadSize  = 2
+	AXActionPayloadSize    = 16
+	AXSetValueHeaderSize   = 16
+)
+
+// Accessibility action codes carried by MsgAXAction.
+const (
+	AXActionClick     uint8 = 1
+	AXActionFocus     uint8 = 2
+	AXActionExpand    uint8 = 3
+	AXActionCollapse  uint8 = 4
+	AXActionIncrement uint8 = 5
+	AXActionDecrement uint8 = 6
 )
 
 // Wire flag bits for MsgPointer, MsgScroll, and MsgKey.
@@ -251,6 +276,13 @@ type ControlMessage struct {
 	TextCaretU16   uint32
 	OriginKeySeq   uint16
 	TextData       string
+
+	// Accessibility fields (MsgAXActivate, MsgAXAction, MsgAXSetValue).
+	AXActive      bool
+	AXActionCode  uint8
+	AXNodeID      uint32
+	AXActionEpoch uint32
+	AXValue       string
 }
 
 func validBoolByte(b uint8) (bool, bool) {
@@ -858,6 +890,66 @@ func decodeLifecycle(data []byte) (ControlMessage, error) {
 	return ControlMessage{Type: MsgPageLifecycle, Phase: phase, DocVisible: docVisible}, nil
 }
 
+func decodeAXActivate(data []byte) (ControlMessage, error) {
+	if len(data) < AXActivatePayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	active, ok := validBoolByte(data[1])
+	if !ok {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{Type: MsgAXActivate, AXActive: active}, nil
+}
+
+func decodeAXAction(data []byte) (ControlMessage, error) {
+	if len(data) < AXActionPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	code := data[1]
+	nodeID := binary.LittleEndian.Uint32(data[4:8])
+	epoch := binary.LittleEndian.Uint32(data[8:12])
+	reserved := binary.LittleEndian.Uint32(data[12:16])
+	if code < AXActionClick || code > AXActionDecrement ||
+		data[2] != 0 || data[3] != 0 ||
+		nodeID < 1 || epoch < 1 || reserved != 0 {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:          MsgAXAction,
+		AXActionCode:  code,
+		AXNodeID:      nodeID,
+		AXActionEpoch: epoch,
+	}, nil
+}
+
+func decodeAXSetValue(data []byte) (ControlMessage, int, error) {
+	if len(data) < AXSetValueHeaderSize {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	valLen := int(binary.LittleEndian.Uint16(data[2:4]))
+	nodeID := binary.LittleEndian.Uint32(data[4:8])
+	epoch := binary.LittleEndian.Uint32(data[8:12])
+	reserved := binary.LittleEndian.Uint32(data[12:16])
+	if data[1] != 0 || valLen > MaxAXValueBytes ||
+		nodeID < 1 || epoch < 1 || reserved != 0 {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	total := AXSetValueHeaderSize + valLen
+	if len(data) < total {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	raw := data[AXSetValueHeaderSize:total]
+	if !utf8.Valid(raw) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:          MsgAXSetValue,
+		AXNodeID:      nodeID,
+		AXActionEpoch: epoch,
+		AXValue:       string(raw),
+	}, total, nil
+}
+
 // DecodeControlBatch validates and decodes an entire binary control packet.
 // Empty packets, packets over MaxControlBatchBytes, unknown opcodes,
 // out-of-range field values, and batches mixing MsgPageLifecycle with any other
@@ -924,6 +1016,14 @@ func decodeOneControl(op uint8, rest []byte) (ControlMessage, int, error) {
 		return msg, SystemPrefsPayloadSize, err
 	case MsgLocale:
 		return decodeLocale(rest)
+	case MsgAXActivate:
+		msg, err := decodeAXActivate(rest)
+		return msg, AXActivatePayloadSize, err
+	case MsgAXAction:
+		msg, err := decodeAXAction(rest)
+		return msg, AXActionPayloadSize, err
+	case MsgAXSetValue:
+		return decodeAXSetValue(rest)
 	default:
 		return ControlMessage{}, 0, ErrUnknownControlMsg
 	}
@@ -1176,6 +1276,36 @@ func EncodeLocale(l webLocaleWire) []byte {
 // EncodePageLifecycle encodes a MsgPageLifecycle wire packet.
 func EncodePageLifecycle(phase LifecyclePhase, docVisible bool) []byte {
 	return []byte{MsgPageLifecycle, uint8(phase), boolByte(docVisible)}
+}
+
+// EncodeAXActivate encodes a MsgAXActivate wire packet.
+func EncodeAXActivate(active bool) []byte {
+	return []byte{MsgAXActivate, boolByte(active)}
+}
+
+// EncodeAXAction encodes a MsgAXAction wire packet.
+func EncodeAXAction(actionCode uint8, nodeID, actionEpoch uint32) []byte {
+	buf := make([]byte, AXActionPayloadSize)
+	buf[0] = MsgAXAction
+	buf[1] = actionCode
+	binary.LittleEndian.PutUint32(buf[4:8], nodeID)
+	binary.LittleEndian.PutUint32(buf[8:12], actionEpoch)
+	return buf
+}
+
+// EncodeAXSetValue encodes a MsgAXSetValue wire packet. It returns nil if
+// value exceeds MaxAXValueBytes.
+func EncodeAXSetValue(nodeID, actionEpoch uint32, value string) []byte {
+	if len(value) > MaxAXValueBytes {
+		return nil
+	}
+	buf := make([]byte, AXSetValueHeaderSize+len(value))
+	buf[0] = MsgAXSetValue
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(value)))
+	binary.LittleEndian.PutUint32(buf[4:8], nodeID)
+	binary.LittleEndian.PutUint32(buf[8:12], actionEpoch)
+	copy(buf[AXSetValueHeaderSize:], value)
+	return buf
 }
 
 // CursorCSS maps a platform cursor shape to its standard CSS cursor value.

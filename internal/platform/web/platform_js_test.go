@@ -11,6 +11,7 @@ import (
 	"syscall/js"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -37,6 +38,12 @@ type mockHost struct {
 	fileCancels  [][2]uint64
 	fileReleases []uint64
 	fileAborts   []uint64
+	axPatches    []js.Value
+	axClears     []uint64
+	axAnnounces  []struct {
+		msg       string
+		assertive bool
+	}
 	onFileRead   func(opID, workerFileID, offset, maxBytes uint64)
 	onFileWOpen  func(opID, reqID uint64)
 	onFileWChunk func(opID, reqID uint64, data []byte)
@@ -91,6 +98,21 @@ func newMockHost(initObj map[string]any) *mockHost {
 	})
 	add("setSyncPolicy", func(args []js.Value) any {
 		m.policies = append(m.policies, [2]uint64{uint64(args[0].Float()), uint64(args[1].Float())})
+		return nil
+	})
+	add("axApplyPatch", func(args []js.Value) any {
+		m.axPatches = append(m.axPatches, args[0])
+		return nil
+	})
+	add("axClear", func(args []js.Value) any {
+		m.axClears = append(m.axClears, uint64(args[0].Float()))
+		return nil
+	})
+	add("axAnnounce", func(args []js.Value) any {
+		m.axAnnounces = append(m.axAnnounces, struct {
+			msg       string
+			assertive bool
+		}{msg: args[0].String(), assertive: args[1].Bool()})
 		return nil
 	})
 	add("setTextInput", func(args []js.Value) any {
@@ -1977,5 +1999,192 @@ func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
 	}
 	if !gotRel1 || !gotRel88 {
 		t.Fatalf("partially malformed open list did not release IDs 1 and 88: %v", mh2.fileReleases)
+	}
+}
+
+type axTestHandler struct {
+	recordingHandler
+	pubChanges int
+	actions    []string
+	values     []string
+	allowText  bool
+}
+
+func (h *axTestHandler) AccessibilityPublicationChanged() { h.pubChanges++ }
+func (h *axTestHandler) AXAction(id, action string)       { h.actions = append(h.actions, id+":"+action) }
+func (h *axTestHandler) AXSetValue(id, value string)      { h.values = append(h.values, id+"="+value) }
+func (h *axTestHandler) AXTextTarget(id string) bool      { return h.allowText && id == "tf" }
+
+func TestWindowAXLifecycleAndAnnounce(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+		"focused": true, "docVisible": true,
+	})
+	defer mh.release()
+	p := newWithHost(mh.obj)
+	h := &axTestHandler{allowText: true}
+
+	var w platform.Window
+	var annResBefore, annResEmpty, annResAfter, annResClip platform.AnnounceResult
+	if err := p.Run(func() {
+		var err error
+		w, err = p.NewWindow(platform.WindowOptions{Title: "AX"}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann := w.(platform.Announcer)
+		if w.PublishesAccessibility() {
+			t.Fatal("must be inactive initially")
+		}
+		annResBefore = ann.Announce("hi", false)
+
+		// Activate via wire MsgAXActivate(1).
+		mh.sendBytes(EncodeAXActivate(true))
+		p.Post(func() {
+			if !w.PublishesAccessibility() || h.pubChanges != 1 {
+				t.Fatalf("PublishesAccessibility=%t pubChanges=%d", w.PublishesAccessibility(), h.pubChanges)
+			}
+			// Re-activating must not re-fire AccessibilityPublicationChanged.
+			mh.sendBytes(EncodeAXActivate(true))
+
+			btn := &platform.AXNode{ID: "btn", Role: "button", Label: "Go", Actions: []string{"press"}}
+			sl := &platform.AXNode{ID: "sl", Role: "slider", Value: "5", Min: new(0.0), Max: new(10.0), Actions: []string{"set_value"}}
+			tf := &platform.AXNode{ID: "tf", Role: "textfield", Value: "old", Actions: []string{"set_value"}}
+			root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{btn, sl, tf}}
+			w.SetAccessibility(root)
+
+			annResEmpty = ann.Announce("", false)
+			annResAfter = ann.Announce("Ready", true)
+			annResClip = ann.Announce(strings.Repeat("你", MaxAXValueBytes), false)
+
+			// Exercise inbound MsgAXAction and MsgAXSetValue.
+			ww := w.(*Window)
+			btnE := ww.ax.bySemanticID["btn"]
+			slE := ww.ax.bySemanticID["sl"]
+			tfE := ww.ax.bySemanticID["tf"]
+			mh.sendBytes(EncodeAXAction(AXActionClick, btnE.id, btnE.actionEpoch))
+			mh.sendBytes(EncodeAXSetValue(slE.id, slE.actionEpoch, "8"))
+			mh.sendBytes(EncodeAXSetValue(tfE.id, tfE.actionEpoch, "new"))
+
+			// Hide emits axClear and sets needsFullReset=true.
+			p.Post(func() {
+				w.Hide()
+				// Activate restores fullReset=true patch.
+				w.Activate()
+				// Visibility(true) before LifecycleResume(true) must still force fullReset=true (no short-circuit).
+				mh.sendBytes(EncodeVisibility(true))
+				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+				p.Post(func() {
+					w.Close()
+					p.Quit()
+				})
+			})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if annResBefore != platform.AnnounceNoListener || annResEmpty != platform.AnnounceNoListener ||
+		annResAfter != platform.AnnounceDelivered || annResClip != platform.AnnounceDelivered {
+		t.Fatalf("announce results = %d,%d,%d,%d", annResBefore, annResEmpty, annResAfter, annResClip)
+	}
+	if len(mh.axAnnounces) != 2 || !mh.axAnnounces[0].assertive || len(mh.axAnnounces[1].msg) > MaxAXValueBytes {
+		t.Fatalf("axAnnounces = %+v", mh.axAnnounces)
+	}
+	if len(h.actions) != 1 || h.actions[0] != "btn:press" {
+		t.Fatalf("AXAction = %v, want [btn:press]", h.actions)
+	}
+	if len(h.values) != 2 || h.values[0] != "sl=8" || h.values[1] != "tf=new" {
+		t.Fatalf("AXSetValue = %v, want [sl=8 tf=new]", h.values)
+	}
+	if len(mh.axClears) < 2 {
+		t.Fatalf("expected axClear on Hide and Close, got %v", mh.axClears)
+	}
+	// Last patch after LifecycleResume(true) must carry fullReset=true.
+	if len(mh.axPatches) < 3 || !mh.axPatches[len(mh.axPatches)-1].Get("fullReset").Bool() {
+		t.Fatalf("expected final patch after LifecycleResume(true) to be fullReset=true (patches=%d)", len(mh.axPatches))
+	}
+
+	// Cover hidden SetAccessibility(root/nil), handleAXActivate(false), and Announce 0-alloc when inactive.
+	mh2 := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh2.release()
+	p2 := newWithHost(mh2.obj)
+	h2 := &axTestHandler{allowText: true}
+	var allocs float64
+	if err := p2.Run(func() {
+		w2, err := p2.NewWindow(platform.WindowOptions{Hidden: true}, h2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann2 := w2.(platform.Announcer)
+		allocs = testing.AllocsPerRun(50, func() {
+			if ann2.Announce("msg", false) != platform.AnnounceNoListener {
+				t.Fatal("expected AnnounceNoListener")
+			}
+		})
+		mh2.sendBytes(EncodeAXActivate(true))
+		p2.Post(func() {
+			w2.SetAccessibility(&platform.AXNode{ID: "r2", Role: "window"})
+			w2.SetAccessibility(nil)
+			w2.Activate()
+			mh2.sendBytes(EncodeAXActivate(false))
+			p2.Post(func() {
+				if w2.PublishesAccessibility() {
+					t.Fatal("expected inactive after MsgAXActivate(0)")
+				}
+				p2.Quit()
+			})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if allocs != 0 {
+		t.Fatalf("inactive Announce allocs = %v, want 0", allocs)
+	}
+	if len(mh2.axClears) < 2 {
+		t.Fatalf("expected pendingClear + deactivate axClear, got %v", mh2.axClears)
+	}
+
+	// P1-1: MsgAXActivate(false) -> MsgAXActivate(true) must keep monotonic patchSeq (strictly increasing).
+	mh3 := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh3.release()
+	p3 := newWithHost(mh3.obj)
+	h3 := &axTestHandler{allowText: true}
+	var seqBefore, seqAfter uint64
+	if err := p3.Run(func() {
+		w3, err := p3.NewWindow(platform.WindowOptions{}, h3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mh3.sendBytes(EncodeAXActivate(true))
+		p3.Post(func() {
+			w3.SetAccessibility(&platform.AXNode{ID: "k1", Role: "window"})
+			ann3 := w3.(platform.Announcer)
+			if ann3.Announce(strings.Repeat("😀", MaxAXValueBytes/2), false) != platform.AnnounceDelivered {
+				t.Fatal("expected AnnounceDelivered")
+			}
+			seqBefore = w3.(*Window).ax.patchSeq
+			mh3.sendBytes(EncodeAXActivate(false))
+			mh3.sendBytes(EncodeAXActivate(true))
+			p3.Post(func() {
+				w3.SetAccessibility(&platform.AXNode{ID: "k2", Role: "window"})
+				seqAfter = w3.(*Window).ax.patchSeq
+				p3.Quit()
+			})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seqAfter <= seqBefore {
+		t.Fatalf("patchSeq regressed across deactivate/reactivate: %d -> %d", seqBefore, seqAfter)
+	}
+	if len(mh3.axAnnounces) != 1 || !utf8.ValidString(mh3.axAnnounces[0].msg) || len(mh3.axAnnounces[0].msg) > MaxAXValueBytes {
+		t.Fatalf("announced UTF-8 invalid or oversized: %d bytes", len(mh3.axAnnounces[0].msg))
 	}
 }

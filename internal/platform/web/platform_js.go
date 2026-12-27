@@ -645,6 +645,18 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		}
 	case MsgPageLifecycle:
 		p.applyPageLifecycle(msg)
+	case MsgAXActivate:
+		if w := p.win; w != nil && !w.closed {
+			w.handleAXActivate(msg)
+		}
+	case MsgAXAction:
+		if w := p.win; w != nil && !w.closed {
+			w.handleAXAction(msg)
+		}
+	case MsgAXSetValue:
+		if w := p.win; w != nil && !w.closed {
+			w.handleAXSetValue(msg)
+		}
 	default:
 	}
 }
@@ -674,7 +686,14 @@ func (p *Platform) applyPageLifecycle(msg ControlMessage) {
 	case LifecycleSuspend:
 		p.setDocVisible(false)
 	case LifecycleResume:
+		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
+		if msg.DocVisible && prevVisible {
+			if w := p.win; w != nil && !w.closed && w.ax.active {
+				w.ax.stageReset()
+				w.flushAXResetIfPresentable()
+			}
+		}
 	case LifecycleUnload:
 		p.handleUnload()
 	default:
@@ -716,6 +735,10 @@ func (p *Platform) setDocVisible(visible bool) {
 		if !w.closed && !p.quitRequested.Load() {
 			w.reconcileTextInput(true, false, false, w.text.fieldID)
 		}
+		if !w.closed && w.ax.active {
+			w.ax.stageReset()
+			w.emitAXClear()
+		}
 		return
 	}
 	w.pendingResumeFrame = true
@@ -723,6 +746,7 @@ func (p *Platform) setDocVisible(visible bool) {
 		w.scheduleRAF()
 	}
 	w.reconcileTextInput(false, false, false, w.text.fieldID)
+	w.flushAXResetIfPresentable()
 }
 
 func (p *Platform) handleRAF(ticket uint64, tsMs float64) {

@@ -1254,13 +1254,19 @@ export function createWorkerRuntime(deps = {}) {
         fullReset: Boolean(patch.fullReset),
         focusNodeID: isNonNegSafeInt(patch.focusNodeID) ? patch.focusNodeID : 0,
         modalNodeID: isNonNegSafeInt(patch.modalNodeID) ? patch.modalNodeID : 0,
+        textBridgeNodeID: isNonNegSafeInt(patch.textBridgeNodeID) ? patch.textBridgeNodeID : 0,
+        textBridgeLinkSeq: isNonNegSafeInt(patch.textBridgeLinkSeq) ? patch.textBridgeLinkSeq : 0,
         upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
         removes: Array.isArray(patch.removes) ? patch.removes : [],
       });
     },
-    axClear(patchSeq) {
+    axClear(patchSeq, textBridgeLinkSeq = 0) {
       if (hostDisposed || !isPositiveSafeInt(patchSeq)) return;
-      post({ type: "axClear", patchSeq });
+      post({
+        type: "axClear",
+        patchSeq,
+        textBridgeLinkSeq: isNonNegSafeInt(textBridgeLinkSeq) ? textBridgeLinkSeq : 0,
+      });
     },
     axAnnounce(message, assertive) {
       if (hostDisposed) return;
@@ -1278,6 +1284,8 @@ export function createWorkerRuntime(deps = {}) {
         active: Boolean(snap.active),
         multiline: Boolean(snap.multiline),
         sessionGen,
+        textBridgeNodeID: isNonNegSafeInt(snap.textBridgeNodeID) ? snap.textBridgeNodeID : 0,
+        textBridgeLinkSeq: isNonNegSafeInt(snap.textBridgeLinkSeq) ? snap.textBridgeLinkSeq : 0,
         x: snap.x,
         y: snap.y,
         w: snap.w,

@@ -257,4 +257,34 @@ func TestWebTextStateTransitions(t *testing.T) {
 	if !changed || ov.mode != textModeOff || snap.active || shouldSend {
 		t.Fatalf("maxSafeJSInt overflow did not fail closed: changed=%t mode=%d send=%t snap=%+v", changed, ov.mode, shouldSend, snap)
 	}
+
+	// Pure planning: identical base snapshot suppresses send without calling peekLink;
+	// linkOverflow populates (0, maxSafeJSInt) and returns linkOverflow=true.
+	var lp webTextState
+	lp.setDeclared(&platform.TextInput{ID: "f1", X: 1, Y: 2, W: 30, H: 20})
+	peekCalls := 0
+	_, _, snap, shouldSend, linkOv := lp.applyTransitionWithLink(true, false, func(wantMode webTextMode) (uint32, uint64, bool) {
+		peekCalls++
+		if wantMode != textModeIME {
+			t.Fatalf("want textModeIME, got %d", wantMode)
+		}
+		return 7, 1, false
+	})
+	if !shouldSend || linkOv || peekCalls != 1 || snap.textBridgeNodeID != 7 || snap.textBridgeLinkSeq != 1 {
+		t.Fatalf("initial link peek mismatch: send=%t ov=%t calls=%d snap=%+v", shouldSend, linkOv, peekCalls, snap)
+	}
+	_, _, _, shouldSend, _ = lp.applyTransitionWithLink(true, false, func(webTextMode) (uint32, uint64, bool) {
+		peekCalls++
+		return 9, 2, false
+	})
+	if shouldSend || peekCalls != 1 {
+		t.Fatalf("sameBaseTextWireSnap must short-circuit without peeking link: send=%t calls=%d", shouldSend, peekCalls)
+	}
+	lp.setDeclared(&platform.TextInput{ID: "f1", X: 5, Y: 6, W: 30, H: 20})
+	_, _, snap, shouldSend, linkOv = lp.applyTransitionWithLink(true, false, func(webTextMode) (uint32, uint64, bool) {
+		return 9, maxSafeJSInt, true
+	})
+	if !shouldSend || !linkOv || snap.textBridgeNodeID != 0 || snap.textBridgeLinkSeq != maxSafeJSInt {
+		t.Fatalf("link overflow snap mismatch: send=%t ov=%t snap=%+v", shouldSend, linkOv, snap)
+	}
 }

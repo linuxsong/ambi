@@ -17,13 +17,28 @@ const (
 )
 
 type webTextWireSnap struct {
-	active     bool
-	multiline  bool
-	sessionGen uint64
-	x, y, w, h float32
-	caretX     float32
-	caretY     float32
-	caretH     float32
+	active            bool
+	multiline         bool
+	sessionGen        uint64
+	textBridgeNodeID  uint32
+	textBridgeLinkSeq uint64
+	x, y, w, h        float32
+	caretX            float32
+	caretY            float32
+	caretH            float32
+}
+
+func sameBaseTextWireSnap(a, b webTextWireSnap) bool {
+	return a.active == b.active &&
+		a.multiline == b.multiline &&
+		a.sessionGen == b.sessionGen &&
+		a.x == b.x &&
+		a.y == b.y &&
+		a.w == b.w &&
+		a.h == b.h &&
+		a.caretX == b.caretX &&
+		a.caretY == b.caretY &&
+		a.caretH == b.caretH
 }
 
 // webTextState tracks the single authoritative declared and effective text-input
@@ -170,9 +185,19 @@ func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fi
 
 // applyTransition mutates the effective text-input state and produces the
 // unidirectional wire snapshot if the main-thread bridge must be updated.
-// Callers must deliver any Preedit("", 0) clear only after this returns and
-// only when sessionChanged is true.
+// It remains pure with respect to AX state: callers supply an optional
+// read-only peekLink callback and handle any linkOverflow terminal clear or
+// linkSeq commit after applyTransition returns. Callers must deliver any
+// Preedit("", 0) clear only after this returns and only when sessionChanged is true.
 func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool) {
+	sessionChanged, prevComposing, snap, shouldSend, _ = s.applyTransitionWithLink(active, metaChanged, nil)
+	return sessionChanged, prevComposing, snap, shouldSend
+}
+
+func (s *webTextState) applyTransitionWithLink(
+	active, metaChanged bool,
+	peekLink func(wantMode webTextMode) (nodeID uint32, linkSeq uint64, overflow bool),
+) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool, linkOverflow bool) {
 	prevComposing = s.composing
 	wantMode := s.desiredMode(active)
 	sessionChanged = wantMode != s.mode || (wantMode == textModeIME && metaChanged)
@@ -217,13 +242,24 @@ func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged
 	}
 
 	if wantMode != textModeIME && !s.lastSentSnap.active {
-		return sessionChanged, prevComposing, snap, false
+		return sessionChanged, prevComposing, snap, false, false
 	}
-	if snap == s.lastSentSnap {
-		return sessionChanged, prevComposing, snap, false
+	if sameBaseTextWireSnap(snap, s.lastSentSnap) {
+		return sessionChanged, prevComposing, snap, false, false
+	}
+	if peekLink != nil {
+		nodeID, linkSeq, overflow := peekLink(wantMode)
+		if overflow {
+			snap.textBridgeNodeID = 0
+			snap.textBridgeLinkSeq = maxSafeJSInt
+			linkOverflow = true
+		} else {
+			snap.textBridgeNodeID = nodeID
+			snap.textBridgeLinkSeq = linkSeq
+		}
 	}
 	s.lastSentSnap = snap
-	return sessionChanged, prevComposing, snap, true
+	return sessionChanged, prevComposing, snap, true, linkOverflow
 }
 
 // utf16OffsetToUTF8 maps a UTF-16 code unit offset in a valid UTF-8 string

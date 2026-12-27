@@ -769,8 +769,12 @@ type Scene struct {
 	layerUndo                 []layerUndoEntry
 	copyMaskMap               []copyMaskSlot
 	copyEpoch                 uint32
-	hasRedact                 bool // at least one retained quad is a redaction placeholder
+	hasRedact                 bool // at least one retained quad has Quad.Redact == true
+	hasPrivateCmds            bool // at least one retained command carries cmdPrivateContent or cmdPrivateMask
+	hasHostPrivate            bool // at least one retained CmdImages carries cmdHostPrivate
 	posCount                  uint64
+	privateDepth              int
+	cmdPrivacy                []cmdPrivacy
 	// xf maps primitives, clips and layers as they are added (see
 	// SetTransform); a zero Scale stands for the identity, so that the zero
 	// Scene is untransformed.
@@ -828,6 +832,7 @@ func (s *Scene) Clone() *Scene {
 	c.Layers = slices.Clone(s.Layers)
 	c.LayerTransforms = slices.Clone(s.LayerTransforms)
 	c.Cmds = slices.Clone(s.Cmds)
+	c.cmdPrivacy = slices.Clone(s.cmdPrivacy)
 	c.clipStack = slices.Clone(s.clipStack)
 	c.layerStack = slices.Clone(s.layerStack)
 	c.layerRanges = slices.Clone(s.layerRanges)
@@ -846,7 +851,8 @@ func (s *Scene) Reset(width, height int, clearColor Color) {
 	clear(s.GradMasks)
 	s.borderEdges = s.borderEdges[:0]
 	s.Quads, s.Glyphs, s.Shadows, s.Images, s.Masks, s.GradMasks = s.Quads[:0], s.Glyphs[:0], s.Shadows[:0], s.Images[:0], s.Masks[:0], s.GradMasks[:0]
-	s.Clips, s.ClipMasks, s.Layers, s.Cmds = s.Clips[:0], s.ClipMasks[:0], s.Layers[:0], s.Cmds[:0]
+	s.Clips, s.ClipMasks, s.Layers = s.Clips[:0], s.ClipMasks[:0], s.Layers[:0]
+	s.truncateCmds(0)
 	s.LayerTransforms = s.LayerTransforms[:0]
 	s.layerRanges = s.layerRanges[:0]
 	s.clipStack, s.layerStack, s.clipUndo, s.layerUndo = s.clipStack[:0], s.layerStack[:0], s.clipUndo[:0], s.layerUndo[:0]
@@ -857,6 +863,9 @@ func (s *Scene) Reset(width, height int, clearColor Color) {
 	s.copyMaskMap = s.copyMaskMap[:0]
 	s.copyEpoch = 0
 	s.hasRedact = false
+	s.hasPrivateCmds = false
+	s.hasHostPrivate = false
+	s.privateDepth = 0
 	s.posCount = 0
 	s.xf = Transform{}
 }
@@ -937,7 +946,9 @@ func (s *Scene) clippedOut(r Rect) bool {
 }
 
 // AddQuad appends a quad, skipping quads that are fully clipped out.
-func (s *Scene) AddQuad(q Quad) {
+func (s *Scene) AddQuad(q Quad) { s.addQuadWithPrivacy(q, s.currentContentPrivacy()) }
+
+func (s *Scene) addQuadWithPrivacy(q Quad, priv cmdPrivacy) {
 	// On the identity transform path (s.xf.Scale == 0), Radii pass through as-is;
 	// the renderer's NormalizeRadii is the authoritative sanitization boundary.
 	if t := s.xf; t.Scale != 0 {
@@ -947,15 +958,19 @@ func (s *Scene) AddQuad(q Quad) {
 		return
 	}
 	s.Quads = append(s.Quads, q)
-	// Range copies (including exit ghosts) also append through AddQuad.
+	// Range copies (including exit ghosts) also append through addQuadWithPrivacy.
 	s.hasRedact = s.hasRedact || q.Redact
-	s.extend(CmdQuads, len(s.Quads))
+	s.extendRangeWithPrivacy(CmdQuads, len(s.Quads)-1, len(s.Quads), priv)
 }
 
 // AddBorderQuad appends a quad with distinct inside border widths.
 func (s *Scene) AddBorderQuad(q Quad, widths [4]float32) {
+	s.addBorderQuadWithPrivacy(q, widths, s.currentContentPrivacy())
+}
+
+func (s *Scene) addBorderQuadWithPrivacy(q Quad, widths [4]float32, priv cmdPrivacy) {
 	i := len(s.Quads)
-	s.AddQuad(q)
+	s.addQuadWithPrivacy(q, priv)
 	if i == len(s.Quads) {
 		return
 	}
@@ -979,7 +994,13 @@ func (s *Scene) BorderWidths(i int) ([4]float32, bool) {
 }
 
 // AddGlyph appends a glyph.
-func (s *Scene) AddGlyph(g Glyph) { s.AddGlyphs([]Glyph{g}) }
+func (s *Scene) AddGlyph(g Glyph) { s.addGlyphWithPrivacy(g, s.currentContentPrivacy()) }
+
+func (s *Scene) addGlyphWithPrivacy(g Glyph, priv cmdPrivacy) {
+	var one [1]Glyph
+	one[0] = g
+	s.addGlyphsWithPrivacy(one[:], priv)
+}
 
 // GlyphBuffer returns an empty slice with the spare capacity of Glyphs,
 // growing Glyphs first, as appending a glyph would, when it has none. The
@@ -1008,7 +1029,9 @@ func (s *Scene) GlyphBufferN(n int) []Glyph {
 }
 
 // AddGlyphs appends glyphs.
-func (s *Scene) AddGlyphs(gs []Glyph) {
+func (s *Scene) AddGlyphs(gs []Glyph) { s.addGlyphsWithPrivacy(gs, s.currentContentPrivacy()) }
+
+func (s *Scene) addGlyphsWithPrivacy(gs []Glyph, priv cmdPrivacy) {
 	if len(gs) == 0 {
 		return
 	}
@@ -1025,12 +1048,14 @@ func (s *Scene) AddGlyphs(gs []Glyph) {
 			p.X, p.Y = p.X*t.Scale+t.X, p.Y*t.Scale+t.Y
 		}
 	}
-	s.extendRange(CmdGlyphs, start, len(s.Glyphs))
+	s.extendRangeWithPrivacy(CmdGlyphs, start, len(s.Glyphs), priv)
 }
 
 // AddShadow appends a shadow, skipping shadows whose spread shape is empty or
 // whose blurred extent is fully clipped out.
-func (s *Scene) AddShadow(sh Shadow) {
+func (s *Scene) AddShadow(sh Shadow) { s.addShadowWithPrivacy(sh, s.currentContentPrivacy()) }
+
+func (s *Scene) addShadowWithPrivacy(sh Shadow, priv cmdPrivacy) {
 	// On the identity transform path (s.xf.Scale == 0), Radii pass through as-is;
 	// the renderer's NormalizeRadii is the authoritative sanitization boundary.
 	if t := s.xf; t.Scale != 0 {
@@ -1041,11 +1066,13 @@ func (s *Scene) AddShadow(sh Shadow) {
 		return
 	}
 	s.Shadows = append(s.Shadows, sh)
-	s.extend(CmdShadows, len(s.Shadows))
+	s.extendRangeWithPrivacy(CmdShadows, len(s.Shadows)-1, len(s.Shadows), priv)
 }
 
 // AddImage appends an image, skipping invisible, degenerate, or fully clipped images.
-func (s *Scene) AddImage(img Image) {
+func (s *Scene) AddImage(img Image) { s.addImageWithPrivacy(img, s.currentContentPrivacy()) }
+
+func (s *Scene) addImageWithPrivacy(img Image, priv cmdPrivacy) {
 	// On the identity transform path (s.xf.Scale == 0), Radii pass through as-is;
 	// the renderer's NormalizeRadii is the authoritative sanitization boundary.
 	if t := s.xf; t.Scale != 0 {
@@ -1054,13 +1081,18 @@ func (s *Scene) AddImage(img Image) {
 	if !(img.Opacity > 0) || s.clippedOut(img.Extent()) {
 		return
 	}
+	if img.HostPrivate {
+		priv |= cmdHostPrivate
+	}
 	s.Images = append(s.Images, img)
-	s.extend(CmdImages, len(s.Images))
+	s.extendRangeWithPrivacy(CmdImages, len(s.Images)-1, len(s.Images), priv)
 }
 
 // AddMask appends a mask, skipping invisible, empty or fully clipped masks.
 // The transform moves it without scaling its pixels.
-func (s *Scene) AddMask(m Mask) {
+func (s *Scene) AddMask(m Mask) { s.addMaskWithPrivacy(m, s.currentContentPrivacy()) }
+
+func (s *Scene) addMaskWithPrivacy(m Mask, priv cmdPrivacy) {
 	t := s.Transform()
 	m.X, m.Y = m.X*t.Scale+t.X, m.Y*t.Scale+t.Y
 	if !(m.Color.A > 0) || m.Src == nil {
@@ -1071,13 +1103,15 @@ func (s *Scene) AddMask(m Mask) {
 		return
 	}
 	s.Masks = append(s.Masks, m)
-	s.extend(CmdMasks, len(s.Masks))
+	s.extendRangeWithPrivacy(CmdMasks, len(s.Masks)-1, len(s.Masks), priv)
 }
 
 // AddGradMask appends a linear-gradient mask, skipping invisible, empty,
 // non-finite, or fully clipped masks. The transform moves it without scaling
 // its pixels or altering its tile-local gradient parameters.
-func (s *Scene) AddGradMask(m GradMask) {
+func (s *Scene) AddGradMask(m GradMask) { s.addGradMaskWithPrivacy(m, s.currentContentPrivacy()) }
+
+func (s *Scene) addGradMaskWithPrivacy(m GradMask, priv cmdPrivacy) {
 	t := s.Transform()
 	m.X, m.Y = m.X*t.Scale+t.X, m.Y*t.Scale+t.Y
 	if !(m.Opacity > 0) || m.Src == nil {
@@ -1097,7 +1131,7 @@ func (s *Scene) AddGradMask(m GradMask) {
 		return
 	}
 	s.GradMasks = append(s.GradMasks, m)
-	s.extend(CmdGradMasks, len(s.GradMasks))
+	s.extendRangeWithPrivacy(CmdGradMasks, len(s.GradMasks)-1, len(s.GradMasks), priv)
 }
 
 // PushClip intersects the current clip with r until the matching PopClip.
@@ -1198,7 +1232,7 @@ func (s *Scene) ClipDepth() int { return len(s.clipStack) }
 func (s *Scene) pushSegment(bounds Rect, auto bool) {
 	m := s.position()
 	s.startLayer(Layer{Bounds: bounds, Opacity: 1, Scale: 1, segment: true})
-	s.Cmds = append(s.Cmds, Cmd{Kind: CmdLayer, Start: m.pos.layers, End: m.pos.layers + 1})
+	s.appendCmdWithPrivacy(Cmd{Kind: CmdLayer, Start: m.pos.layers, End: m.pos.layers + 1}, cmdPublic)
 	s.layerStack = append(s.layerStack, openLayer{mark: m, clips: len(s.clipStack), auto: auto})
 }
 
@@ -1213,7 +1247,7 @@ func (s *Scene) pushSegment(bounds Rect, auto bool) {
 // ignored: PushTransformedLayer sets it.
 func (s *Scene) PushLayer(l Layer) {
 	l.TransformPlusOne = 0
-	s.pushLayer(l, nil)
+	s.pushLayerWithPrivacy(l, nil, s.currentContentPrivacy())
 }
 
 // PushTransformedLayer begins a layer like PushLayer that composites by the
@@ -1239,12 +1273,12 @@ func (s *Scene) PushTransformedLayer(l Layer, t LayerTransform) {
 	if l.Bounds.Empty() {
 		l.Bounds = Rect{}
 	}
-	s.pushLayer(l, &t)
+	s.pushLayerWithPrivacy(l, &t, s.currentContentPrivacy())
 }
 
-// pushLayer pushes l, with the general plane transform lt in the scene's
-// coordinates when it is not nil.
-func (s *Scene) pushLayer(l Layer, lt *LayerTransform) {
+// pushLayerWithPrivacy pushes l, with the general plane transform lt in the
+// scene's coordinates when it is not nil and explicit privacy tag priv.
+func (s *Scene) pushLayerWithPrivacy(l Layer, lt *LayerTransform, priv cmdPrivacy) {
 	m, t := s.position(), s.Transform()
 	l.Origin = t.Apply(l.Origin)
 	switch {
@@ -1266,7 +1300,7 @@ func (s *Scene) pushLayer(l Layer, lt *LayerTransform) {
 		l.Bounds = t.Rect(l.Bounds).Intersect(l.visible(nil, s.current().Rect))
 	}
 	s.startLayer(l)
-	s.Cmds = append(s.Cmds, Cmd{Kind: CmdLayer, Start: m.pos.layers, End: m.pos.layers + 1})
+	s.appendCmdWithPrivacy(Cmd{Kind: CmdLayer, Start: m.pos.layers, End: m.pos.layers + 1}, priv)
 	s.layerStack = append(s.layerStack, openLayer{mark: m, clips: len(s.clipStack), posCount: s.posCount})
 	s.push(Clip{Rect: l.Bounds, MaskIndex: -1})
 }
@@ -1301,8 +1335,9 @@ func (s *Scene) popOneLayer(elide bool) {
 	o := s.layerStack[n-1]
 	empty := !s.Drawn(o.mark.pos)
 	if empty && !o.auto {
-		// Like Rewind, this ends the marks taken inside the layer.
-		s.rewind(o.mark)
+		// Like Rewind, this ends the marks taken inside the layer, while
+		// preserving the live privateDepth across empty-layer elision.
+		s.rewindWithPrivacy(o.mark, false)
 		s.mark = o.mark.prev
 		return
 	}
@@ -1327,7 +1362,7 @@ func (s *Scene) popOneLayer(elide bool) {
 		l.Bounds = l.Bounds.Intersect(s.drawnExtent(o.mark.pos.cmds + 1))
 	}
 	s.layerRanges[o.mark.pos.layers].end = len(s.Cmds)
-	s.Cmds = append(s.Cmds, Cmd{Kind: CmdLayerEnd, Start: o.mark.pos.layers, End: o.mark.pos.layers + 1})
+	s.appendCmdWithPrivacy(Cmd{Kind: CmdLayerEnd, Start: o.mark.pos.layers, End: o.mark.pos.layers + 1}, cmdPublic)
 	s.setClip(s.current())
 }
 
@@ -1397,7 +1432,7 @@ func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElid
 		case CmdImages:
 			for ii := c.Start; ii < c.End; ii++ {
 				img := s.Images[ii]
-				if img.HasAffine || !(img.Opacity >= 0 && img.Opacity <= 1) ||
+				if img.HostPrivate || img.HasAffine || !(img.Opacity >= 0 && img.Opacity <= 1) ||
 					!addPrim(elideImage, ii, pixelFootprint(img.Bounds.Intersect(activeClip))) {
 					return 0, false
 				}
@@ -1445,6 +1480,9 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 	}
 	// Guard 3 structural check: require balanced clips, no nested layers, and no inner rounded ClipMasks.
 	cmdAt := o.mark.pos.cmds
+	if s.privateDepth > 0 || s.hasNonPublicCmdFrom(cmdAt) {
+		return false
+	}
 	if len(s.clipStack) != o.clips+1 || len(s.Layers) != o.mark.pos.layers+1 || len(s.ClipMasks) != o.mark.pos.clipMasks || len(s.Clips) <= o.mark.pos.clips || len(s.Cmds) <= cmdAt+1 {
 		return false
 	}
@@ -1490,7 +1528,7 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 	// Strip all trailing drawless CmdClip(s) (e.g. from balanced PopClip calls
 	// or dead slots left behind by released Marks), then compact surviving clip slots.
 	for len(s.Cmds)-1 > cmdAt+1 && s.Cmds[len(s.Cmds)-1].Kind == CmdClip {
-		s.Cmds = s.Cmds[:len(s.Cmds)-1]
+		s.truncateCmds(len(s.Cmds) - 1)
 	}
 	dstClip := o.mark.pos.clips
 	for ci := cmdAt + 1; ci < len(s.Cmds); ci++ {
@@ -1504,16 +1542,14 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 	}
 	s.Clips = s.Clips[:dstClip]
 	if len(s.Clips) == o.mark.pos.clips+1 && s.Clips[o.mark.pos.clips].Rect == outer.Rect {
-		copy(s.Cmds[cmdAt:], s.Cmds[cmdAt+2:])
-		s.Cmds = s.Cmds[:len(s.Cmds)-2]
+		s.spliceCmds(cmdAt, cmdAt+2)
 		s.Clips = s.Clips[:o.mark.pos.clips]
 	} else {
 		// Retain tighter or intermediate layer clips while inheriting outer's rounded clip mask chain.
 		for ci := o.mark.pos.clips; ci < len(s.Clips); ci++ {
 			s.Clips[ci].MaskIndex = outer.MaskIndex
 		}
-		copy(s.Cmds[cmdAt:], s.Cmds[cmdAt+1:])
-		s.Cmds = s.Cmds[:len(s.Cmds)-1]
+		s.spliceCmds(cmdAt, cmdAt+1)
 		if s.Clips[len(s.Clips)-1] != outer {
 			s.setClip(outer)
 		}
@@ -1592,41 +1628,7 @@ func (s *Scene) setClip(c Clip) {
 		return
 	}
 	s.Clips = append(s.Clips, c)
-	s.Cmds = append(s.Cmds, Cmd{Kind: CmdClip, Start: len(s.Clips) - 1, End: len(s.Clips)})
-}
-
-func (s *Scene) extend(kind CmdKind, end int) { s.extendRange(kind, end-1, end) }
-
-// extendRange records that primitives [start, end) of kind were just added.
-func (s *Scene) extendRange(kind CmdKind, start, end int) {
-	if n := len(s.Cmds); n > 0 && s.Cmds[n-1].Kind == kind {
-		s.Cmds[n-1].End = end
-		return
-	}
-	s.Cmds = append(s.Cmds, Cmd{Kind: kind, Start: start, End: end})
-}
-
-// HasRedaction reports whether s retains at least one redaction placeholder quad.
-func (s *Scene) HasRedaction() bool { return s != nil && s.hasRedact }
-
-// Redacted returns a copy of s in which every Redact quad has an opaque
-// Fill, covering what was drawn before it. The copy shares all storage
-// except Quads; s is unchanged. It returns s itself when s has no Redact
-// quads.
-func (s *Scene) Redacted() *Scene {
-	if !s.hasRedact {
-		return s
-	}
-	c := *s
-	c.Quads = slices.Clone(s.Quads)
-	for j := range c.Quads {
-		if q := &c.Quads[j]; q.Redact {
-			q.Fill.A = 1
-		}
-	}
-	c.clipStack, c.layerStack, c.clipUndo, c.layerUndo = nil, nil, nil, nil
-	c.copyMaskMap, c.copyEpoch = nil, 0
-	return &c
+	s.appendCmdWithPrivacy(Cmd{Kind: CmdClip, Start: len(s.Clips) - 1, End: len(s.Clips)}, cmdPublic)
 }
 
 // Pos is a position in the display list: the start or end of a range for
@@ -1647,6 +1649,9 @@ type Mark struct {
 	id, prevID      uint64
 	xf              Transform
 	hasRedact       bool
+	hasPrivateCmds  bool
+	hasHostPrivate  bool
+	privateDepth    int
 	prev            markState // Scene.mark before this one
 }
 
@@ -1817,6 +1822,9 @@ func (s *Scene) position() Mark {
 		prevID:          s.activeMarkID,
 		xf:              s.xf,
 		hasRedact:       s.hasRedact,
+		hasPrivateCmds:  s.hasPrivateCmds,
+		hasHostPrivate:  s.hasHostPrivate,
+		privateDepth:    s.privateDepth,
 		prev:            s.mark,
 	}
 }
@@ -1832,15 +1840,20 @@ func (s *Scene) Drawn(p Pos) bool {
 // by PopLayer) to their state at m. It ends m and the marks taken after it:
 // to return to the same position again, take a new Mark.
 func (s *Scene) Rewind(m Mark) {
-	s.rewind(m)
+	s.rewindWithPrivacy(m, true)
 	s.mark = m.prev
 	s.xf = m.xf
 }
 
-func (s *Scene) rewind(m Mark) {
+func (s *Scene) rewindWithPrivacy(m Mark, restorePrivateDepth bool) {
 	s.posCount = m.posCount
 	s.activeMarkID = m.prevID
 	s.hasRedact = m.hasRedact
+	s.hasPrivateCmds = m.hasPrivateCmds
+	s.hasHostPrivate = m.hasHostPrivate
+	if restorePrivateDepth {
+		s.privateDepth = m.privateDepth
+	}
 	p := m.pos
 	for n := len(s.borderEdges); n > 0 && s.borderEdges[n-1].quad >= p.quads; n-- {
 		s.borderEdges = s.borderEdges[:n-1]
@@ -1875,7 +1888,11 @@ func (s *Scene) rewind(m Mark) {
 		s.clipUndo = s.clipUndo[:m.clipUndo]
 	}
 	s.clipStack = s.clipStack[:min(m.clipDepth, len(s.clipStack))]
-	s.Cmds, s.Clips, s.ClipMasks, s.Layers = s.Cmds[:p.cmds], s.Clips[:p.clips], s.ClipMasks[:p.clipMasks], s.Layers[:p.layers]
+	s.truncateCmds(p.cmds)
+	if !s.hasPrivateCmds && !s.hasHostPrivate {
+		s.cmdPrivacy = s.cmdPrivacy[:0]
+	}
+	s.Clips, s.ClipMasks, s.Layers = s.Clips[:p.clips], s.ClipMasks[:p.clipMasks], s.Layers[:p.layers]
 	s.LayerTransforms = s.LayerTransforms[:m.layerTransforms]
 	s.layerRanges = s.layerRanges[:p.layers]
 	s.Quads, s.Glyphs, s.Shadows = s.Quads[:p.quads], s.Glyphs[:p.glyphs], s.Shadows[:p.shadows]
@@ -2014,7 +2031,7 @@ func (s *Scene) ExtractRange(from, to Pos) *Scene {
 	dst.unbounded = false
 	for n := len(dst.Cmds); n > 0 && dst.Cmds[n-1].Kind == CmdClip; n-- {
 		last := dst.Cmds[n-1]
-		dst.Cmds = dst.Cmds[:n-1]
+		dst.truncateCmds(n - 1)
 		if last.Start == len(dst.Clips)-1 && last.End == len(dst.Clips) {
 			dst.Clips = dst.Clips[:last.Start]
 		}
@@ -2024,6 +2041,7 @@ func (s *Scene) ExtractRange(from, to Pos) *Scene {
 	if !dst.Drawn(Pos{}) {
 		return &Scene{Width: s.Width, Height: s.Height}
 	}
+	dst.recomputePrivacyFlags()
 	hasMask := false
 	for _, cl := range dst.Clips {
 		if cl.MaskIndex >= 0 {
@@ -2079,15 +2097,22 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 	nCmds := last - first
 	var cmdStack [16]Cmd
 	var clipStack [16]Clip
+	var privStack [16]cmdPrivacy
 	var cmds []Cmd
 	var clips []Clip
+	var srcPrivs []cmdPrivacy
 	if nCmds <= len(cmdStack) {
 		cmds = cmdStack[:nCmds]
 		clips = clipStack[:nCmds]
+		srcPrivs = privStack[:nCmds]
 		copy(cmds, src.Cmds[first:last])
 	} else {
 		cmds = append([]Cmd(nil), src.Cmds[first:last]...)
 		clips = make([]Clip, nCmds)
+		srcPrivs = make([]cmdPrivacy, nCmds)
+	}
+	if len(src.cmdPrivacy) == len(src.Cmds) {
+		copy(srcPrivs, src.cmdPrivacy[first:last])
 	}
 	// A clip command a position ends on keeps its entry, the last one at
 	// the position; a clip selected after it is a newer entry (setClip). So
@@ -2212,19 +2237,29 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 	span := func(c Cmd, lo, hi int) (int, int) { return max(c.Start, lo), min(c.End, hi) }
 	for i := 0; i < len(cmds); i++ {
 		c := cmds[i]
+		srcPriv := srcPrivs[i]
 		switch c.Kind {
 		case CmdQuads:
 			a, b := span(c, from.quads, to.quads)
-			if a < b {
-				flushClip()
+			if a >= b {
+				continue
 			}
+			if srcPriv == cmdPrivateMask {
+				if groups > 0 || alpha > 0 {
+					flushClip()
+					s.copyPrivateMasks(src.Quads[a:b], move)
+				}
+				continue
+			}
+			flushClip()
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				q := src.Quads[j]
 				q.Bounds, q.Fill, q.BorderColor = move(q.Bounds), mul(q.Fill), mul(q.BorderColor)
 				if edges, ok := src.BorderWidths(j); ok {
-					s.AddBorderQuad(q, edges)
+					s.addBorderQuadWithPrivacy(q, edges, priv)
 				} else {
-					s.AddQuad(q)
+					s.addQuadWithPrivacy(q, priv)
 				}
 			}
 		case CmdGlyphs:
@@ -2232,56 +2267,61 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 			if a < b {
 				flushClip()
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				g := src.Glyphs[j]
 				g.X, g.Y, g.Color = g.X+dx, g.Y+dy, mul(g.Color)
-				s.AddGlyph(g)
+				s.addGlyphWithPrivacy(g, priv)
 			}
 		case CmdShadows:
 			a, b := span(c, from.shadows, to.shadows)
 			if a < b {
 				flushClip()
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				sh := src.Shadows[j]
 				sh.Bounds, sh.Color = move(sh.Bounds), mul(sh.Color)
-				s.AddShadow(sh)
+				s.addShadowWithPrivacy(sh, priv)
 			}
 		case CmdImages:
 			a, b := span(c, from.images, to.images)
 			if a < b {
 				flushClip()
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				img := src.Images[j]
 				img.Bounds = move(img.Bounds)
 				if groups == 0 {
 					img.Opacity = min(1, img.Opacity*alpha)
 				}
-				s.AddImage(img)
+				s.addImageWithPrivacy(img, priv)
 			}
 		case CmdMasks:
 			a, b := span(c, from.masks, to.masks)
 			if a < b {
 				flushClip()
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				m := src.Masks[j]
 				m.X, m.Y, m.Color = m.X+dx, m.Y+dy, mul(m.Color)
-				s.AddMask(m)
+				s.addMaskWithPrivacy(m, priv)
 			}
 		case CmdGradMasks:
 			a, b := span(c, from.gradMasks, to.gradMasks)
 			if a < b {
 				flushClip()
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			for j := a; j < b; j++ {
 				m := src.GradMasks[j]
 				m.X, m.Y = m.X+dx, m.Y+dy
 				if groups == 0 {
 					m.Opacity = min(1, m.Opacity*alpha)
 				}
-				s.AddGradMask(m)
+				s.addGradMaskWithPrivacy(m, priv)
 			}
 		case CmdClip:
 			if first+i < from.cmds && c.Start < from.clips {
@@ -2325,14 +2365,16 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 			if groups == 0 {
 				l.Opacity = min(1, l.Opacity*alpha)
 			}
+			priv := s.currentContentPrivacy() | (srcPriv & cmdPrivateContent)
 			if l.TransformPlusOne != 0 {
 				// The transform is relative to the origin: moving both
 				// leaves it. Copy it before s's table may grow (src may be
 				// s).
 				lt := src.LayerTransforms[l.TransformPlusOne-1]
-				s.pushLayer(l, &lt)
+				s.pushLayerWithPrivacy(l, &lt, priv)
 			} else {
-				s.PushLayer(l)
+				l.TransformPlusOne = 0
+				s.pushLayerWithPrivacy(l, nil, priv)
 			}
 			groups++
 		case CmdLayerEnd:

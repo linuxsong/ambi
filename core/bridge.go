@@ -273,10 +273,14 @@ func (h *appBridgeHandle) SetOffscreenRasterizerFactory(factory corebridge.Offsc
 		return
 	}
 	h.app.offscreenRasterFactory = factory
+	var closePanic any
 	for _, w := range slices.Clone(h.app.windows) {
 		if w != nil {
-			w.closeScreenshot()
+			closePanic = mergePanic(closePanic, callRecover(w.closeScreenshot))
 		}
+	}
+	if closePanic != nil {
+		panic(closePanic)
 	}
 }
 
@@ -724,7 +728,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 			w.cursor.resetOnClose()
 			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
-			w.closeScreenshot()
+			firstPanic = mergePanic(firstPanic, callRecover(w.closeScreenshot))
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			if w.pipeline != nil && w.pipeline.tree != nil {
@@ -786,7 +790,7 @@ func (a *App) closeApp() {
 			w.cursor.resetOnClose()
 			_, _ = w.clearEnvValuesSilent()
 			w.closeCanvasResources()
-			w.closeScreenshot()
+			firstPanic = mergePanic(firstPanic, callRecover(w.closeScreenshot))
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			dropped := a.closeWindowExternalPosts(w)

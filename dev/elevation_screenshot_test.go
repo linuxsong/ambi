@@ -85,10 +85,10 @@ func elevPixelAt(img *image.RGBA, x, y int) [4]uint8 {
 
 func screenshotWithTheme(t *testing.T, th *core.Theme, root core.Element, w, h float32) *image.RGBA {
 	t.Helper()
-	hd := dev.NewHeadless(root, dev.WithSize(w, h), dev.WithScale(1))
+	app := core.NewApp()
+	app.SetTheme(th)
+	hd := dev.NewHeadlessApp(app, dev.WithRoot(root), dev.WithSize(w, h), dev.WithScale(1))
 	defer hd.Close()
-	hd.App().SetTheme(th)
-	hd.Frame()
 	img, err := hd.Screenshot()
 	if err != nil {
 		t.Fatalf("Headless.Screenshot: %v", err)
@@ -198,6 +198,8 @@ func TestElevationPrivateShadowRedactedPixels(t *testing.T) {
 	t.Parallel()
 
 	buildPrivateElevated := func(label string, fill core.Color) *dev.Headless {
+		app := core.NewApp()
+		app.SetTheme(core.DarkTheme())
 		root := core.Div().Style(core.NewStyle().Width(260).Height(220).Background(core.RGB(0xffffff)).Build()).Child(
 			core.Div().Private().Style(core.NewStyle().
 				Absolute().Left(80).Top(70).Width(80).Height(50).
@@ -207,10 +209,7 @@ func TestElevationPrivateShadowRedactedPixels(t *testing.T) {
 				core.Text(label).Style(core.NewStyle().TextColor(core.RGB(0xff0000)).Build()),
 			),
 		)
-		hd := dev.NewHeadless(root, dev.WithSize(260, 220), dev.WithScale(1))
-		hd.App().SetTheme(core.DarkTheme())
-		hd.Frame()
-		return hd
+		return dev.NewHeadlessApp(app, dev.WithRoot(root), dev.WithSize(260, 220), dev.WithScale(1))
 	}
 
 	h1 := buildPrivateElevated("SECRET-A", core.RGB(0x224466))
@@ -240,5 +239,46 @@ func TestElevationPrivateShadowRedactedPixels(t *testing.T) {
 	// Far background (5,5) lies outside dark Modal 3*sigma=54px shadow extent (left>=26, top>=28) and remains white.
 	if got := elevPixelAt(red1, 5, 5); got != ([4]uint8{255, 255, 255, 255}) {
 		t.Fatalf("far background (5,5) = %v, want white", got)
+	}
+
+	// Background(Transparent).Elevation(Floating) on a Private node also emits inner border + shadow masks.
+	buildPrivateTransElevated := func(label string) *dev.Headless {
+		app := core.NewApp()
+		app.SetTheme(core.DarkTheme())
+		root := core.Div().Style(core.NewStyle().Width(200).Height(180).Background(core.RGB(0xffffff)).Build()).Child(
+			core.Div().Private().Style(core.NewStyle().
+				Absolute().Left(60).Top(50).Width(80).Height(50).
+				Background(core.Transparent).
+				Elevation(core.ElevationFloating).
+				Build()).Child(
+				core.Text(label).Style(core.NewStyle().TextColor(core.RGB(0xff0000)).Build()),
+			),
+		)
+		return dev.NewHeadlessApp(app, dev.WithRoot(root), dev.WithSize(200, 180), dev.WithScale(1))
+	}
+	ht1 := buildPrivateTransElevated("TRANS-SECRET-1")
+	defer ht1.Close()
+	ht2 := buildPrivateTransElevated("TRANS-SECRET-2")
+	defer ht2.Close()
+	rt1, err := ht1.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("ht1.ScreenshotRedacted: %v", err)
+	}
+	rt2, err := ht2.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("ht2.ScreenshotRedacted: %v", err)
+	}
+	if !bytes.Equal(rt1.Pix, rt2.Pix) {
+		t.Fatal("redacted Private Transparent Elevation screenshots differ across distinct secrets")
+	}
+	// Card box (100,75) and Floating shadow below card (100,108) must be opaque black; far corner (5,5) stays white.
+	if got := elevPixelAt(rt1, 100, 75); got != wantBlack {
+		t.Fatalf("redacted Private Transparent Elevation box (100,75) = %v, want black", got)
+	}
+	if got := elevPixelAt(rt1, 100, 108); got != wantBlack {
+		t.Fatalf("redacted Private Transparent Elevation shadow (100,108) = %v, want black", got)
+	}
+	if got := elevPixelAt(rt1, 5, 5); got != ([4]uint8{255, 255, 255, 255}) {
+		t.Fatalf("redacted Private Transparent Elevation far background (5,5) = %v, want white", got)
 	}
 }

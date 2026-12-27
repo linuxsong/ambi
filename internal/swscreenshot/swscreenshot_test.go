@@ -342,14 +342,24 @@ func TestRasterizerRedactedTransformedAndPerspectiveLayers(t *testing.T) {
 	assertPixelRGBA(t, png2D, 10, 10, color.RGBA{255, 255, 255, 255}, 0)
 
 	// 2. 2.5D perspective PushTransformedLayer containing a Private rect.
+	// Construct a real projective matrix: CSS perspective(180px) * rotateY(40deg)
+	// via scene.NewLayerTransform so lt.Perspective is true and swrender executes
+	// finalizeProjectiveLayer rather than linear fallback.
 	var sc3D scene.Scene
 	sc3D.Reset(160, 160, scene.Color{R: 1, G: 1, B: 1, A: 1})
-	lt := scene.LayerTransform{
-		H: [9]float32{
-			0.9, 0.15, 0,
-			0.05, 0.9, 0,
-			0.001, 0, 1,
-		},
+	ang := 40.0 * math.Pi / 180.0
+	sinA, cosA := math.Sincos(ang)
+	const perspD = 180.0
+	// Row-major 4x4 product: perspective(180) * rotateY(40deg).
+	m := [16]float64{
+		cosA, 0, sinA, 0,
+		0, 1, 0, 0,
+		-sinA, 0, cosA, 0,
+		sinA / perspD, 0, -cosA / perspD, 1,
+	}
+	lt := scene.NewLayerTransform(m, false)
+	if !lt.Perspective || lt.Hidden() {
+		t.Fatalf("expected visible projective LayerTransform, got %+v", lt)
 	}
 	sc3D.PushTransformedLayer(scene.Layer{
 		Bounds:  srect(40, 40, 80, 80),
@@ -369,6 +379,12 @@ func TestRasterizerRedactedTransformedAndPerspectiveLayers(t *testing.T) {
 	}
 	png3D := roundTripPNG(t, img3D)
 	assertPixelRGBA(t, png3D, 80, 80, color.RGBA{0, 0, 0, 255}, 0)
+	// Near-camera edge (x < 80) foreshortens larger vertically (top expands above y=50 to ~46.4):
+	// (60, 48) is outside unrotated [50,110]x[50,110] yet inside projected private mask -> opaque black.
+	assertPixelRGBA(t, png3D, 60, 48, color.RGBA{0, 0, 0, 255}, 0)
+	// Far-camera edge (x > 80) shrinks vertically (top shrinks below y=50 to ~52.9):
+	// (98, 51) is inside unrotated [50,110]x[50,110] yet outside projected trapezoid -> pure white.
+	assertPixelRGBA(t, png3D, 98, 51, color.RGBA{255, 255, 255, 255}, 0)
 	assertPixelRGBA(t, png3D, 10, 10, color.RGBA{255, 255, 255, 255}, 0)
 }
 

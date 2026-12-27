@@ -696,3 +696,124 @@ func TestPrivateElevationShadowMaskAndCloseScreenshotPanicMerge(t *testing.T) {
 			hc.closed, hc.win.closed, hc.win.offscreenRaster)
 	}
 }
+
+type closeRecordAgentHook struct {
+	closingCnt int
+}
+
+func (*closeRecordAgentHook) OnWindowAdded(any)    {}
+func (*closeRecordAgentHook) OnWindowRemoved(any)  {}
+func (*closeRecordAgentHook) OnResolveWaiters(any) {}
+func (h *closeRecordAgentHook) OnAppClosing()      { h.closingCnt++ }
+
+func TestBridgeCloseScreenshotPanicMerge(t *testing.T) {
+	// 1. SetOffscreenRasterizerFactory: first window Close() panics -> second window's
+	// old rasterizer is still closed before rethrowing the panic.
+	t.Run("SetOffscreenRasterizerFactory", func(t *testing.T) {
+		app := NewApp()
+		ras1 := &panicOnCloseRasterizer{}
+		ras2 := &captureOffscreenRasterizer{}
+		w1 := &Window{app: app, offscreenRaster: ras1}
+		w2 := &Window{app: app, offscreenRaster: ras2}
+		app.windows = append(app.windows, w1, w2)
+
+		cfg := corebridge.AppBridge(app).(corebridge.OffscreenScreenshotConfig)
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			cfg.SetOffscreenRasterizerFactory(nil)
+		}()
+		if recovered != "close-screenshot-boom" {
+			t.Fatalf("recovered panic = %v, want close-screenshot-boom", recovered)
+		}
+		if ras1.closeCalled != 1 || w1.offscreenRaster != nil {
+			t.Fatalf("w1 rasterizer not closed: closeCalled=%d ras=%v", ras1.closeCalled, w1.offscreenRaster)
+		}
+		if ras2.closeCnt != 1 || w2.offscreenRaster != nil {
+			t.Fatalf("w2 rasterizer leaked after w1 panic: closeCnt=%d ras=%v", ras2.closeCnt, w2.offscreenRaster)
+		}
+	})
+
+	// 2. App.closeApp: w1.closeSelf throws firstPanic + w2(closeSelf==nil) closeScreenshot panics
+	// -> timers close, lifeState reaches appClosed, closedCh closes, OnAppClosing runs, firstPanic preserved.
+	t.Run("CloseApp", func(t *testing.T) {
+		app := NewApp()
+		hook := &closeRecordAgentHook{}
+		if _, err := corebridge.AppBridge(app).AttachAgentHook(hook); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+		ras2 := &panicOnCloseRasterizer{}
+		w1 := &Window{
+			app:       app,
+			closeSelf: func() { panic("w1-first-panic") },
+		}
+		w2 := &Window{
+			app:             app,
+			offscreenRaster: ras2,
+		}
+		app.windows = append(app.windows, w1, w2)
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			app.closeApp()
+		}()
+		if recovered != "w1-first-panic" {
+			t.Fatalf("closeApp recovered = %v, want preserved w1-first-panic", recovered)
+		}
+		if ras2.closeCalled != 1 || w2.offscreenRaster != nil {
+			t.Fatalf("w2 closeScreenshot did not run: closeCalled=%d ras=%v", ras2.closeCalled, w2.offscreenRaster)
+		}
+		if !w2.timers.closed {
+			t.Fatal("w2 timers were not closed after closeScreenshot panic")
+		}
+		if app.lifeState != appClosed {
+			t.Fatalf("app.lifeState = %v, want appClosed", app.lifeState)
+		}
+		select {
+		case <-app.closedCh:
+		default:
+			t.Fatal("app.closedCh was not closed")
+		}
+		if hook.closingCnt != 1 {
+			t.Fatalf("OnAppClosing count = %d, want 1", hook.closingCnt)
+		}
+	})
+
+	// 3. App.finishCloseApp(firstPanic): non-nil firstPanic + w1 closeScreenshot panics
+	// -> w2 rasterizer closed, clipboard closed, OnAppClosing runs, firstPanic preserved.
+	t.Run("FinishCloseApp", func(t *testing.T) {
+		app := NewApp()
+		hook := &closeRecordAgentHook{}
+		if _, err := corebridge.AppBridge(app).AttachAgentHook(hook); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+		app.clipboard.changeSubs = append(app.clipboard.changeSubs, clipChangeSub{id: 1})
+		ras1 := &panicOnCloseRasterizer{}
+		ras2 := &captureOffscreenRasterizer{}
+		w1 := &Window{app: app, offscreenRaster: ras1}
+		w2 := &Window{app: app, offscreenRaster: ras2}
+		app.windows = append(app.windows, w1, w2)
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			app.finishCloseApp("seed-first-panic")
+		}()
+		if recovered != "seed-first-panic" {
+			t.Fatalf("finishCloseApp recovered = %v, want preserved seed-first-panic", recovered)
+		}
+		if ras1.closeCalled != 1 || w1.offscreenRaster != nil {
+			t.Fatalf("w1 closeScreenshot did not run: closeCalled=%d ras=%v", ras1.closeCalled, w1.offscreenRaster)
+		}
+		if ras2.closeCnt != 1 || w2.offscreenRaster != nil {
+			t.Fatalf("w2 closeScreenshot skipped after w1 panic: closeCnt=%d ras=%v", ras2.closeCnt, w2.offscreenRaster)
+		}
+		if len(app.clipboard.changeSubs) != 0 {
+			t.Fatalf("app.clipboard.closeAll did not run: changeSubs=%d", len(app.clipboard.changeSubs))
+		}
+		if hook.closingCnt != 1 {
+			t.Fatalf("OnAppClosing count = %d, want 1", hook.closingCnt)
+		}
+	})
+}

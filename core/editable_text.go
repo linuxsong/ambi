@@ -305,6 +305,29 @@ func (ec *editableCold) clearPreferredX() {
 	ec.preferredX = editablePreferredX{}
 }
 
+func (ec *editableCold) activePreferredX() (float32, bool) {
+	if !ec.preferredX.valid || ec.state == nil {
+		return 0, false
+	}
+	if ec.preferredX.textRev != ec.state.textRev ||
+		ec.preferredX.sel != ec.state.sel ||
+		ec.preferredX.affinity != ec.state.affinity {
+		ec.clearPreferredX()
+		return 0, false
+	}
+	return ec.preferredX.x, true
+}
+
+func (ec *editableCold) setPreferredX(logicalX float32) {
+	ec.preferredX = editablePreferredX{
+		x:        logicalX,
+		valid:    true,
+		textRev:  ec.state.textRev,
+		sel:      ec.state.sel,
+		affinity: ec.state.affinity,
+	}
+}
+
 func (ec *editableCold) clearLayoutCache() {
 	ec.para = nil
 	ec.placeholderPara = nil

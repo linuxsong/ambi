@@ -244,7 +244,7 @@ func (w *Window) dispatchKeyL5Scroll(t *treeStore, focusedID NodeID, ev KeyEvent
 		return false
 	}
 	fn := w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil {
+	if fn == nil || fn.kind == kindEditableText {
 		return false
 	}
 	for cur := fn; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {

@@ -1374,11 +1374,11 @@ func buildQuadTestPipeline(t *testing.T, dev *Device, fmt webgpu.TextureFormat) 
 	return bgl0, pipeH
 }
 
-func makeTestQuadBytes(x, y, w, h, r, g, b, a float32) []byte {
+func makeTestQuad8x8(x, r, g, b float32) []byte {
 	var inst [96]byte
 	vals := [6][4]float32{
-		{x, y, w, h},
-		{r, g, b, a},
+		{x, 0, 8, 8},
+		{r, g, b, 1},
 		{0, 0, 0, 0},
 		{0, 0, 0, 0},
 		{0, -1, 0, 0},
@@ -1423,7 +1423,7 @@ func readTexBytesSync(t *testing.T, dev *Device, tex webgpu.Texture, ox, oy, w, 
 }
 
 func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
-	runRenderWithUniform := func(t *testing.T, dev *Device, uBuf webgpu.Buffer, uSize uint64, offset, bindSize uint64, vpW, vpH float32) [4]byte {
+	runRenderWithUniform := func(t *testing.T, dev *Device, uBuf webgpu.Buffer, uSize uint64, offset, bindSize uint64, vpW, vpH float32) (px22, px66 [4]byte) {
 		t.Helper()
 		bgl0, pipe := buildQuadTestPipeline(t, dev, webgpu.TextureFormatRGBA8Unorm)
 		defer dev.ReleaseBindGroupLayout(bgl0)
@@ -1457,7 +1457,7 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		defer dev.ReleaseBuffer(vb)
 		// Quad occupies [0, 8]x[0, 8]; when vp is (8,8) it fills the entire 8x8 RT,
 		// when vp is (16,16) it fills only the top-left 4x4 quadrant of the 8x8 RT.
-		dev.WriteBuffer(vb, 0, makeTestQuadBytes(0, 0, 8, 8, 1, 0, 0, 1))
+		dev.WriteBuffer(vb, 0, makeTestQuad8x8(0, 1, 0, 0))
 
 		rt := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
@@ -1484,8 +1484,12 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		if dev.Fault() != nil {
 			t.Fatalf("Submit fault: %v", dev.Fault())
 		}
-		px := readTexBytesSync(t, dev, rt, 6, 6, 1, 1, 0)
-		return [4]byte{px[0], px[1], px[2], px[3]}
+		raw := readTexBytesSync(t, dev, rt, 0, 0, 8, 8, 256)
+		at := func(x, y int) [4]byte {
+			off := y*256 + x*4
+			return [4]byte{raw[off], raw[off+1], raw[off+2], raw[off+3]}
+		}
+		return at(2, 2), at(6, 6)
 	}
 
 	// C1/C2: cbOffsetting==true chunked buffer (65556 B -> 2 chunks with 256 B aligned tail chunk).
@@ -1512,8 +1516,8 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 
 		// Offset 256 inside chunk 0 (cbWidth=65536, cbFirst=16, cbNum=16) exercises
 		// flushDrawState -> ctx1VSSetConstantBuffers1 directly in package coverage.
-		if got := runRenderWithUniform(t, dev, uBuf, tailSize, 256, 16, 8, 8); got[0] < 250 {
-			t.Fatalf("chunk 0 offset=256 draw pixel (6,6)=%v, want red", got)
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, tailSize, 256, 16, 8, 8); p22[0] < 250 || p66[0] < 250 {
+			t.Fatalf("chunk 0 offset=256 vp=(8,8) pixels (2,2)=%v (6,6)=%v, want both red", p22, p66)
 		}
 		dev.mu.Lock()
 		if res.cbDirtyMask != 0b10 {
@@ -1524,8 +1528,8 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 
 		// Offset 65536 (chunk 1, cbWidth=256, cbFirst=0, cbNum=16) exercises full-chunk
 		// ctxVSSetConstantBuffers fast path and clears chunk 1 dirty bit.
-		if got := runRenderWithUniform(t, dev, uBuf, tailSize, 65536, 16, 8, 8); got[0] < 250 {
-			t.Fatalf("chunk 1 draw pixel (6,6)=%v, want red", got)
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, tailSize, 65536, 16, 8, 8); p22[0] < 250 || p66[0] < 250 {
+			t.Fatalf("chunk 1 vp=(8,8) pixels (2,2)=%v (6,6)=%v, want both red", p22, p66)
 		}
 		dev.mu.Lock()
 		if res.cbDirtyMask != 0b00 {
@@ -1535,8 +1539,12 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		dev.mu.Unlock()
 
 		// Cross-chunk binding: offset=65280, Size=257 -> alignedBound=512, crosses chunk 0/1 -> fallbackCBs.
-		if got := runRenderWithUniform(t, dev, uBuf, tailSize, 65280, 257, 16, 16); got[0] != 0 {
-			t.Fatalf("cross-chunk vp=(16,16) pixel (6,6)=%v, want empty (0,0,0,0)", got)
+		// Verify full coverage at vp=(8,8) first, then quadrant shrink at vp=(16,16) with positive+negative pixels.
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, tailSize, 65280, 257, 8, 8); p22[0] < 250 || p66[0] < 250 {
+			t.Fatalf("cross-chunk vp=(8,8) pixels (2,2)=%v (6,6)=%v, want both red", p22, p66)
+		}
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, tailSize, 65280, 257, 16, 16); p22[0] < 250 || p66[0] != 0 {
+			t.Fatalf("cross-chunk vp=(16,16) pixels (2,2)=%v (6,6)=%v, want red at (2,2) and empty at (6,6)", p22, p66)
 		}
 		dev.mu.Lock()
 		fbKey := fallbackCBKey{offset: 65280, byteWidth: 512}
@@ -1580,6 +1588,120 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		t.Logf("ctx1VSSetConstantBuffers1 allocs/op=%v (coverMode=%q)", allocs, testing.CoverMode())
 	})
 
+	// P2: Single RenderPass switching between VSSetConstantBuffers1 (chunk 0 offsets) and
+	// VSSetConstantBuffers (full chunk 1) in one pass.
+	t.Run("single_pass_cb_offset_and_full_chunk_switch", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		if !dev.cbOffsetting {
+			t.Skip("host WARP lacks ConstantBufferOffsetting")
+		}
+		bgl0, pipe := buildQuadTestPipeline(t, dev, webgpu.TextureFormatRGBA8Unorm)
+		defer dev.ReleaseBindGroupLayout(bgl0)
+		defer dev.ReleaseRenderPipeline(pipe)
+
+		uBuf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Label: "singlePassSwitch", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: uniformChunkBytes + 256,
+		})
+		defer dev.ReleaseBuffer(uBuf)
+		putVP := func(off uint64, w, h float32) {
+			var vp [16]byte
+			binary.LittleEndian.PutUint32(vp[0:4], math.Float32bits(w))
+			binary.LittleEndian.PutUint32(vp[4:8], math.Float32bits(h))
+			dev.WriteBuffer(uBuf, off, vp[:])
+		}
+		putVP(256, 32, 8)
+		putVP(512, 32, 16)
+		putVP(65536, 32, 16)
+
+		mask := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA32Float,
+		})
+		defer dev.ReleaseTexture(mask)
+		maskView := dev.CreateTextureView(mask)
+		defer dev.ReleaseTextureView(maskView)
+		makeBG := func(off uint64) webgpu.BindGroup {
+			bg := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+				Layout: bgl0, EntryCount: 2,
+				Entries: [4]webgpu.BindGroupEntry{
+					{Binding: 0, Buffer: uBuf, Offset: off, Size: 16},
+					{Binding: 1, TextureView: maskView},
+				},
+			})
+			if bg == 0 {
+				t.Fatalf("CreateBindGroup(off=%d) failed: %v", off, dev.Fault())
+			}
+			return bg
+		}
+		bgC0Off256 := makeBG(256)
+		bgC1Full := makeBG(65536)
+		bgC0Off512 := makeBG(512)
+		defer dev.ReleaseBindGroup(bgC0Off256)
+		defer dev.ReleaseBindGroup(bgC1Full)
+		defer dev.ReleaseBindGroup(bgC0Off512)
+
+		vb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: 4 * 96})
+		defer dev.ReleaseBuffer(vb)
+		var quads []byte
+		quads = append(quads, makeTestQuad8x8(0, 1, 0, 0)...)  // draw 1: red, full height (vp 32x8)
+		quads = append(quads, makeTestQuad8x8(8, 0, 1, 0)...)  // draw 2: green, top half (vp 32x16)
+		quads = append(quads, makeTestQuad8x8(16, 0, 0, 1)...) // draw 3: blue, top half (vp 32x16)
+		quads = append(quads, makeTestQuad8x8(24, 1, 1, 1)...) // draw 4: white, full height (vp 32x8)
+		dev.WriteBuffer(vb, 0, quads)
+
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 32, Height: 8, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(rt)
+		rtView := dev.CreateTextureView(rt)
+		defer dev.ReleaseTextureView(rtView)
+
+		enc := dev.CreateCommandEncoder()
+		pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.SetPipeline(pass, pipe)
+		// CB1(chunk0, off=256) -> CB(chunk1, full) -> CB1(chunk0, off=512) -> CB1(chunk0, off=256).
+		draws := []struct {
+			bg    webgpu.BindGroup
+			vbOff uint64
+		}{
+			{bgC0Off256, 0},
+			{bgC1Full, 96},
+			{bgC0Off512, 192},
+			{bgC0Off256, 288},
+		}
+		for _, dr := range draws {
+			dev.SetBindGroup(pass, 0, dr.bg)
+			dev.SetVertexBuffer(pass, 0, vb, dr.vbOff, 96)
+			dev.Draw(pass, 6, 1, 0, 0)
+		}
+		dev.EndRenderPass(pass)
+		cmd := dev.Finish(enc)
+		if cmd == 0 {
+			t.Fatalf("single pass Finish failed: %v", dev.Fault())
+		}
+		dev.Submit(cmd)
+
+		raw := readTexBytesSync(t, dev, rt, 0, 0, 32, 8, 256)
+		pxAt := func(x, y int) [4]byte {
+			off := y*256 + x*4
+			return [4]byte{raw[off], raw[off+1], raw[off+2], raw[off+3]}
+		}
+		if p := pxAt(4, 6); p[0] < 250 || p[1] != 0 || p[2] != 0 {
+			t.Fatalf("draw 1 (CB1 off=256) pixel (4,6)=%v, want red", p)
+		}
+		if top, bot := pxAt(12, 2), pxAt(12, 6); top[1] < 250 || bot[1] != 0 {
+			t.Fatalf("draw 2 (CB chunk1 full) pixels (12,2)=%v (12,6)=%v, want green top & empty bottom", top, bot)
+		}
+		if top, bot := pxAt(20, 2), pxAt(20, 6); top[2] < 250 || bot[2] != 0 {
+			t.Fatalf("draw 3 (CB1 off=512) pixels (20,2)=%v (20,6)=%v, want blue top & empty bottom", top, bot)
+		}
+		if p := pxAt(28, 6); p[0] < 250 || p[1] < 250 || p[2] < 250 {
+			t.Fatalf("draw 4 (CB1 back to off=256) pixel (28,6)=%v, want white", p)
+		}
+	})
+
 	// C3: cbOffsetting==false fallback CB pool path via checkFeatureSupport hook.
 	t.Run("cb_offsetting_false_fallback_pool", func(t *testing.T) {
 		dev, rep := openTestDevice(t, &testRuntimeHooks{
@@ -1608,12 +1730,12 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		dev.mu.Unlock()
 
 		// Render at offset 196608 (chunk 3 range) via lazy fallbackCB pool.
-		if got := runRenderWithUniform(t, dev, uBuf, maxUniformBufferBytes, 196608, 16, 8, 8); got[0] < 250 {
-			t.Fatalf("fallbackCB offset=196608 pixel (6,6)=%v, want red", got)
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, maxUniformBufferBytes, 196608, 16, 8, 8); p22[0] < 250 || p66[0] < 250 {
+			t.Fatalf("fallbackCB offset=196608 vp=(8,8) pixels (2,2)=%v (6,6)=%v, want both red", p22, p66)
 		}
-		// Update same offset to (16,16) and confirm dirty re-upload updates pixel.
-		if got := runRenderWithUniform(t, dev, uBuf, maxUniformBufferBytes, 196608, 16, 16, 16); got[0] != 0 {
-			t.Fatalf("fallbackCB re-upload pixel (6,6)=%v, want (0,0,0,0)", got)
+		// Update same offset to (16,16) and confirm dirty re-upload updates both positive & negative pixels.
+		if p22, p66 := runRenderWithUniform(t, dev, uBuf, maxUniformBufferBytes, 196608, 16, 16, 16); p22[0] < 250 || p66[0] != 0 {
+			t.Fatalf("fallbackCB re-upload vp=(16,16) pixels (2,2)=%v (6,6)=%v, want red at (2,2) and empty at (6,6)", p22, p66)
 		}
 	})
 
@@ -1862,6 +1984,18 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 		t.Fatalf("expected full-cover replacement to keep 1 new stagingTex, len=%d", len(rbCovRes.readbackOps))
 	}
 	dev.mu.Unlock()
+	dev.MapRead(rbCov, 0, 256+16, func(data []byte, err error) {
+		if err != nil {
+			t.Fatalf("rbCov MapRead failed: %v", err)
+		}
+		if !bytes.Equal(data[0:16], px[0:16]) || !bytes.Equal(data[256:272], px[32:48]) {
+			t.Fatalf("rbCov pixel mismatch: row0=%v row1=%v", data[0:16], data[256:272])
+		}
+		zeros := make([]byte, 240)
+		if !bytes.Equal(data[16:256], zeros) {
+			t.Fatal("rbCov leaked non-zero bytes in row 0 trailing padding")
+		}
+	})
 
 	// 4. Multi-region merge + >=16 completed collapse into cpuBacking.
 	const rbMultiSize = 18 * 256
@@ -1905,6 +2039,163 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 		}
 		if !bytes.Equal(data, wantBuf) {
 			t.Fatalf("multi-region + collapsed cpuBacking mismatch")
+		}
+	})
+
+	// P1-1: Single Submit recording 18 CopyTextureToBuffer ops must defer collapse (allReadbackOpsCompleted==false),
+	// then a second Submit recording the 19th op collapses the 18 completed ops into cpuBacking.
+	t.Run("same_submit_18_copies_defers_collapse_until_next_submit", func(t *testing.T) {
+		var mapReadCalls int
+		sDev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32 {
+				if mapType == d3d11MapRead {
+					mapReadCalls++
+				}
+				return ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+			},
+		})
+		sTex := sDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+			Size:  webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer sDev.ReleaseTexture(sTex)
+		sDev.WriteTexture(webgpu.TextureCopy{Texture: sTex}, px, webgpu.TextureDataLayout{BytesPerRow: 32, RowsPerImage: 4}, webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1})
+		const totalOps = 19
+		sRB := sDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: totalOps * 256})
+		defer sDev.ReleaseBuffer(sRB)
+		want := make([]byte, totalOps*256)
+
+		enc1 := sDev.CreateCommandEncoder()
+		for i := range 18 {
+			sx, sy := uint32(i%8), uint32((i/8)%4)
+			off := uint64(i * 256)
+			sDev.CopyTextureToBuffer(enc1,
+				webgpu.TextureCopy{Texture: sTex, Origin: webgpu.Origin3D{X: sx, Y: sy}},
+				webgpu.BufferCopy{Buffer: sRB, Layout: webgpu.TextureDataLayout{Offset: off, BytesPerRow: 256}},
+				webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+			srcOff := sy*32 + sx*4
+			copy(want[off:off+4], px[srcOff:srcOff+4])
+		}
+		sDev.Submit(sDev.Finish(enc1))
+		if mapReadCalls != 0 {
+			t.Fatalf("single Submit of 18 copies prematurely triggered %d Map(READ) calls", mapReadCalls)
+		}
+		sDev.mu.Lock()
+		sRBRes, _ := sDev.lookupBufferLocked(sRB)
+		if len(sRBRes.cpuBacking) != 0 || len(sRBRes.readbackOps) != 18 {
+			sDev.mu.Unlock()
+			t.Fatalf("after 18-op Submit: backing=%d ops=%d, want 0/18", len(sRBRes.cpuBacking), len(sRBRes.readbackOps))
+		}
+		sDev.mu.Unlock()
+
+		// Second Submit with 19th copy must collapse the 18 completed ops.
+		enc2 := sDev.CreateCommandEncoder()
+		sDev.CopyTextureToBuffer(enc2,
+			webgpu.TextureCopy{Texture: sTex, Origin: webgpu.Origin3D{X: 7, Y: 3}},
+			webgpu.BufferCopy{Buffer: sRB, Layout: webgpu.TextureDataLayout{Offset: 18 * 256, BytesPerRow: 256}},
+			webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+		copy(want[18*256:18*256+4], px[3*32+7*4:3*32+8*4])
+		sDev.Submit(sDev.Finish(enc2))
+		if mapReadCalls != 18 {
+			t.Fatalf("second Submit collapsed %d ops, want 18", mapReadCalls)
+		}
+		sDev.mu.Lock()
+		if len(sRBRes.cpuBacking) != totalOps*256 || len(sRBRes.readbackOps) != 1 {
+			sDev.mu.Unlock()
+			t.Fatalf("after collapse Submit: backing=%d ops=%d, want %d/1", len(sRBRes.cpuBacking), len(sRBRes.readbackOps), totalOps*256)
+		}
+		sDev.mu.Unlock()
+
+		sDev.MapRead(sRB, 0, totalOps*256, func(data []byte, err error) {
+			if err != nil || !bytes.Equal(data, want) {
+				t.Fatalf("19-op deferred-collapse MapRead mismatch: err=%v", err)
+			}
+		})
+	})
+
+	// P2: Multi-op mid-iteration Map failure keeps Map/Unmap balanced and clears scratch/reading state.
+	t.Run("multi_region_map_mid_iteration_balance", func(t *testing.T) {
+		var mapCalls, mapOK, unmapCalls int
+		mDev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32 {
+				if mapType != d3d11MapRead {
+					return ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+				}
+				mapCalls++
+				if mapCalls == 3 {
+					return hrOutOfMemory
+				}
+				hr := ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+				if int32(hr) >= 0 {
+					mapOK++
+				}
+				return hr
+			},
+			unmapResource: func(ctx, res uintptr, subres uint32) {
+				unmapCalls++
+				ctxUnmap(ctx, res, subres)
+			},
+		})
+		mTex := mDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopySource, Size: webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer mDev.ReleaseTexture(mTex)
+		mRB := mDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 4 * 256})
+		defer mDev.ReleaseBuffer(mRB)
+		for i := range 4 {
+			e := mDev.CreateCommandEncoder()
+			mDev.CopyTextureToBuffer(e,
+				webgpu.TextureCopy{Texture: mTex},
+				webgpu.BufferCopy{Buffer: mRB, Layout: webgpu.TextureDataLayout{Offset: uint64(i * 256), BytesPerRow: 256}},
+				webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+			mDev.Submit(mDev.Finish(e))
+		}
+		var readErr error
+		mDev.MapRead(mRB, 0, 4*256, func(_ []byte, err error) { readErr = err })
+		if readErr == nil || mapCalls != 3 || mapOK != 2 || unmapCalls != 2 {
+			t.Fatalf("mid-iteration failure imbalance: err=%v mapCalls=%d mapOK=%d unmapCalls=%d", readErr, mapCalls, mapOK, unmapCalls)
+		}
+		if mDev.readbackScratchInUse || mDev.reading != nil || mDev.DeviceLost() {
+			t.Fatalf("leaked state after mid-iteration failure: scratch=%v reading=%v lost=%v",
+				mDev.readbackScratchInUse, mDev.reading != nil, mDev.DeviceLost())
+		}
+	})
+
+	// P2: RowPitch < minRowBytes must unmap immediately and latch a StageDevice fault.
+	t.Run("map_staging_read_short_rowpitch", func(t *testing.T) {
+		var unmapped bool
+		pDev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32 {
+				hr := ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+				if mapType == d3d11MapRead && int32(hr) >= 0 {
+					mapped.RowPitch = 4 // smaller than 4px * 4B = 16B rowBytes
+				}
+				return hr
+			},
+			unmapResource: func(ctx, res uintptr, subres uint32) {
+				unmapped = true
+				ctxUnmap(ctx, res, subres)
+			},
+		})
+		pTex := pDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopySource, Size: webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer pDev.ReleaseTexture(pTex)
+		pRB := pDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 256})
+		defer pDev.ReleaseBuffer(pRB)
+		e := pDev.CreateCommandEncoder()
+		pDev.CopyTextureToBuffer(e,
+			webgpu.TextureCopy{Texture: pTex},
+			webgpu.BufferCopy{Buffer: pRB, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}},
+			webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+		pDev.Submit(pDev.Finish(e))
+		var mapErr error
+		pDev.MapRead(pRB, 0, 16, func(_ []byte, err error) { mapErr = err })
+		if mapErr == nil || !strings.Contains(mapErr.Error(), "RowPitch") || !unmapped {
+			t.Fatalf("expected short RowPitch error with unmap, err=%v unmapped=%v", mapErr, unmapped)
+		}
+		if st, ok := webgpu.StageOf(mapErr); !ok || st != webgpu.StageDevice {
+			t.Fatalf("expected StageDevice on short RowPitch error, got (%v, %v)", st, ok)
 		}
 	})
 
@@ -2032,6 +2323,28 @@ func TestCopyTextureToTextureValidationAndCopy(t *testing.T) {
 	if sRes.refs != sBefore || dRes.refs != dBefore {
 		dev.mu.Unlock()
 		t.Fatalf("dropped encoder leaked texture refs: src %d->%d dst %d->%d", sBefore, sRes.refs, dBefore, dRes.refs)
+	}
+	dev.mu.Unlock()
+
+	// P2: Dropping an unsubmitted encoder holding a same-texture non-overlapping copy
+	// must increment refs by 2 during recording and restore refs exactly on release.
+	dropSameEnc := dev.CreateCommandEncoder()
+	dev.CopyTextureToTexture(dropSameEnc,
+		webgpu.TextureCopy{Texture: rgbaDst, Origin: webgpu.Origin3D{X: 0, Y: 0}},
+		webgpu.TextureCopy{Texture: rgbaDst, Origin: webgpu.Origin3D{X: 4, Y: 0}},
+		webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1})
+	dev.mu.Lock()
+	midRefs := dRes.refs
+	dev.mu.Unlock()
+	if midRefs != dBefore+2 {
+		dev.ReleaseCommandEncoder(dropSameEnc)
+		t.Fatalf("same-texture CopyTextureToTexture refs=%d, want %d", midRefs, dBefore+2)
+	}
+	dev.ReleaseCommandEncoder(dropSameEnc)
+	dev.mu.Lock()
+	if dRes.refs != dBefore {
+		dev.mu.Unlock()
+		t.Fatalf("dropped same-texture encoder leaked refs: %d->%d", dBefore, dRes.refs)
 	}
 	dev.mu.Unlock()
 

@@ -1161,3 +1161,86 @@ func TestD3D11MultipleOffscreenCommitsAndSceneContentErrorRecovery(t *testing.T)
 		t.Fatalf("recovery pixel = %+v, want ~(255,128,64,255)", got)
 	}
 }
+
+func TestD3D11CreateRenderPipelineWriteMaskAndSampleCompat(t *testing.T) {
+	attrs := []webgpu.VertexAttribute{
+		{Offset: 0, ShaderLocation: 0}, {Offset: 16, ShaderLocation: 1}, {Offset: 32, ShaderLocation: 2},
+	}
+
+	t.Run("reject_invalid_writemask_via_public_api", func(t *testing.T) {
+		rawDev, err := d3d11native.Open()
+		if err != nil {
+			t.Fatalf("d3d11native.Open failed: %v", err)
+		}
+		defer rawDev.Close()
+		var dev webgpu.RenderDevice = rawDev
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "wm", Code: shaderSource})
+		defer dev.ReleaseShaderModule(sm)
+		b0 := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries:    [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform}},
+		})
+		defer dev.ReleaseBindGroupLayout(b0)
+		b1 := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries:    [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat}},
+		})
+		defer dev.ReleaseBindGroupLayout(b1)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{b0, b1},
+		})
+		defer dev.ReleasePipelineLayout(pl)
+
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Label: "bad_wm", Layout: pl, Module: sm, VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
+			ArrayStride: glyphStride, Format: webgpu.TextureFormatR8Unorm,
+			SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll | 0x10,
+			Attributes: attrs,
+		})
+		if pipe != 0 {
+			dev.ReleaseRenderPipeline(pipe)
+			t.Fatal("CreateRenderPipeline accepted WriteMask | 0x10")
+		}
+		ferr := dev.Fault()
+		if ferr == nil {
+			t.Fatal("expected Fault() after invalid WriteMask")
+		}
+		if st, ok := webgpu.StageOf(ferr); !ok || st != webgpu.StageDevice {
+			t.Fatalf("WriteMask fault stage = (%v, %v), want StageDevice (err=%v)", st, ok, ferr)
+		}
+	})
+
+	t.Run("accept_float_texture_for_unfilterable_slot_via_public_api", func(t *testing.T) {
+		var dev webgpu.RenderDevice = openD3D11TestDevice(t)
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "compat", Code: shaderSource})
+		defer dev.ReleaseShaderModule(sm)
+		b0 := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 2,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+				{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat}, // unused by fs_atlas
+			},
+		})
+		defer dev.ReleaseBindGroupLayout(b0)
+		b1 := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries:    [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat}},
+		})
+		defer dev.ReleaseBindGroupLayout(b1)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{b0, b1},
+		})
+		defer dev.ReleasePipelineLayout(pl)
+
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Label: "atlas_float_compat", Layout: pl, Module: sm, VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
+			ArrayStride: glyphStride, Format: webgpu.TextureFormatR8Unorm,
+			SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
+			Attributes: attrs,
+		})
+		if pipe == 0 {
+			t.Fatalf("CreateRenderPipeline rejected TextureSampleFloat for UnfilterableFloat slot: %v", dev.Fault())
+		}
+		defer dev.ReleaseRenderPipeline(pipe)
+	})
+}

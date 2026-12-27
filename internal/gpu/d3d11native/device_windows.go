@@ -1353,7 +1353,7 @@ func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]
 	d.mapReadStagingLocked(buf, offset, size, done, finishNode)
 }
 
-func (d *Device) mapStagingReadLocked(tex uintptr) (d3d11MappedSubresource, bool) {
+func (d *Device) mapStagingReadLocked(tex uintptr, minRowBytes, height uint32) (d3d11MappedSubresource, bool) {
 	var mapped d3d11MappedSubresource
 	var hr uint32
 	if d.hooks != nil && d.hooks.mapResource != nil {
@@ -1370,6 +1370,12 @@ func (d *Device) mapStagingReadLocked(tex uintptr) (d3d11MappedSubresource, bool
 		d.recordFault(errors.New("d3d11native: Map(staging READ) returned NULL pData"))
 		return d3d11MappedSubresource{}, false
 	}
+	if mapped.RowPitch < minRowBytes || (height > 0 && uint64(mapped.RowPitch) > uint64(math.MaxInt)/uint64(height)) {
+		d.unmapStagingLocked(tex)
+		d.recordFault(fmt.Errorf("d3d11native: Map(staging READ) invalid RowPitch %d for rowBytes=%d height=%d",
+			mapped.RowPitch, minRowBytes, height))
+		return d3d11MappedSubresource{}, false
+	}
 	return mapped, true
 }
 
@@ -1379,7 +1385,7 @@ func (d *Device) collapseReadbackOpsLocked(dst *bufferRes) error {
 	}
 	for i := range dst.readbackOps {
 		op := &dst.readbackOps[i]
-		mapped, ok := d.mapStagingReadLocked(op.stagingTex)
+		mapped, ok := d.mapStagingReadLocked(op.stagingTex, op.meta.rowBytes, op.meta.height)
 		if !ok {
 			return d.Fault()
 		}
@@ -1399,8 +1405,9 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 	// DE-1: direct borrow only for a single uncollapsed op with zero unzeroed trailing row padding.
 	if len(buf.cpuBacking) == 0 && len(buf.readbackOps) == 1 {
 		op := &buf.readbackOps[0]
+		stagingTex := op.stagingTex
 		meta := op.meta
-		mapped, ok := d.mapStagingReadLocked(op.stagingTex)
+		mapped, ok := d.mapStagingReadLocked(stagingTex, meta.rowBytes, meta.height)
 		if !ok {
 			err := d.Fault()
 			d.mu.Unlock()
@@ -1408,17 +1415,19 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 			done(nil, err)
 			return
 		}
-		directOK := meta.dstOffset == 0 &&
+		pitch := uint64(mapped.RowPitch)
+		height := uint64(meta.height)
+		rangeOK := offset <= math.MaxUint64-size && offset+size <= pitch*height
+		directOK := rangeOK && meta.dstOffset == 0 &&
 			((meta.height == 1 && offset+size <= uint64(meta.rowBytes)) ||
-				(mapped.RowPitch == meta.dstBytesPerRow && meta.dstBytesPerRow == meta.rowBytes)) &&
-			offset+size <= uint64(mapped.RowPitch)*uint64(meta.height)
+				(mapped.RowPitch == meta.dstBytesPerRow && meta.dstBytesPerRow == meta.rowBytes))
 		if directOK {
 			base := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(offset+size))
 			slice := base[offset : offset+size]
 			d.mu.Unlock()
 			defer func() {
 				d.mu.Lock()
-				d.unmapStagingLocked(op.stagingTex)
+				d.unmapStagingLocked(stagingTex)
 				d.mu.Unlock()
 				finishNode()
 			}()
@@ -1427,9 +1436,9 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		}
 		dst, usingScratch := d.acquireReadbackDstLocked(size)
 		clear(dst)
-		srcBytes := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(meta.height)))
+		srcBytes := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(pitch*height))
 		overlayStagingToBuffer(dst, srcBytes, mapped.RowPitch, meta, offset)
-		d.unmapStagingLocked(op.stagingTex)
+		d.unmapStagingLocked(stagingTex)
 		d.mu.Unlock()
 		defer d.releaseReadbackDstAndFinish(dst, usingScratch, finishNode)
 		done(dst, nil)
@@ -1444,7 +1453,7 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 	}
 	for i := range buf.readbackOps {
 		op := &buf.readbackOps[i]
-		mapped, ok := d.mapStagingReadLocked(op.stagingTex)
+		mapped, ok := d.mapStagingReadLocked(op.stagingTex, op.meta.rowBytes, op.meta.height)
 		if !ok {
 			err := d.Fault()
 			if usingScratch {

@@ -40,7 +40,6 @@ type pipelineExpectation struct {
 	fragmentEntry     string
 	attrCount         int
 	stride            uint64
-	minCBBytes        uint64
 	usesInstanceIndex bool
 	maxVertexEnd      uint32
 	isAtlasCopy       bool
@@ -75,13 +74,13 @@ var (
 	}
 
 	ambiPipelineExpectations = []pipelineExpectation{
-		{vertexEntry: "vs_quad", fragmentEntry: "fs_quad", attrCount: 6, stride: 96, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex}},
-		{vertexEntry: "vs_shadow", fragmentEntry: "fs_shadow", attrCount: 4, stride: 64, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex}},
-		{vertexEntry: "vs_glyph", fragmentEntry: "fs_glyph", attrCount: 3, stride: 48, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectUnfilterableTex}},
-		{vertexEntry: "vs_grad_mask", fragmentEntry: "fs_grad_mask", attrCount: 5, stride: 80, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectUnfilterableTex}},
-		{vertexEntry: "vs_image", fragmentEntry: "fs_image", attrCount: 6, stride: 96, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectSampledTex, expectFilteringSamp}},
-		{vertexEntry: "vs_layer", fragmentEntry: "fs_layer", attrCount: 5, stride: 80, minCBBytes: 16, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectSampledTex, expectFilteringSamp}},
-		{vertexEntry: "vs_glyph", fragmentEntry: "fs_atlas", attrCount: 3, stride: 48, minCBBytes: 16, maxVertexEnd: 6, isAtlasCopy: true, bindings: []bindingExpectation{expectViewport, expectUnfilterableTex}},
+		{vertexEntry: "vs_quad", fragmentEntry: "fs_quad", attrCount: 6, stride: 96, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex}},
+		{vertexEntry: "vs_shadow", fragmentEntry: "fs_shadow", attrCount: 4, stride: 64, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex}},
+		{vertexEntry: "vs_glyph", fragmentEntry: "fs_glyph", attrCount: 3, stride: 48, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectUnfilterableTex}},
+		{vertexEntry: "vs_grad_mask", fragmentEntry: "fs_grad_mask", attrCount: 5, stride: 80, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectUnfilterableTex}},
+		{vertexEntry: "vs_image", fragmentEntry: "fs_image", attrCount: 6, stride: 96, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectSampledTex, expectFilteringSamp}},
+		{vertexEntry: "vs_layer", fragmentEntry: "fs_layer", attrCount: 5, stride: 80, maxVertexEnd: 6, bindings: []bindingExpectation{expectViewport, expectMaskTex, expectSampledTex, expectFilteringSamp}},
+		{vertexEntry: "vs_glyph", fragmentEntry: "fs_atlas", attrCount: 3, stride: 48, maxVertexEnd: 6, isAtlasCopy: true, bindings: []bindingExpectation{expectViewport, expectUnfilterableTex}},
 	}
 )
 

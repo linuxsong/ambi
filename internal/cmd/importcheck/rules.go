@@ -171,6 +171,29 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 	if isManagedLowLevelInternal(ip) {
 		c.forbidImports(p, isAnyPublicOrLegacyUI, "low-level internal packages must not import public packages")
 	}
+	if matchesTree(ip, modPrefix+"/internal/localedata") {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/localedata")
+			},
+			"localedata uses the standard library only",
+		)
+	}
+	if matchesTree(ip, modPrefix+"/internal/cldr") {
+		allowCLDR := func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/localedata")
+		}
+		c.onlyAllowedWithXTest(
+			p,
+			allowCLDR,
+			func(imp string) bool {
+				return allowCLDR(imp) || matchesTree(imp, modPrefix+"/internal/cldr")
+			},
+			"cldr uses the standard library and internal/localedata only",
+		)
+	}
 	if matchesTree(ip, modPrefix+"/internal/swrender") {
 		c.onlyAllowed(p, func(imp string) bool {
 			return isStdlib(imp) || imp == modPrefix+"/internal/scene" || matchesTree(imp, modPrefix+"/internal/swrender")
@@ -826,6 +849,20 @@ func (c *ruleChecker) onlyAllowedAll(p *pkgInfo, allow func(string) bool, rule s
 	}
 	for _, imp := range p.XTestImports {
 		if !allow(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) onlyAllowedWithXTest(p *pkgInfo, allow, allowXTest func(string) bool, rule string) {
+	c.onlyAllowed(p, allow, rule)
+	for _, imp := range p.TestImports {
+		if !allow(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+	for _, imp := range p.XTestImports {
+		if !allowXTest(imp) {
 			c.add(rule, p.ImportPath, imp)
 		}
 	}

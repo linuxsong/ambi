@@ -195,8 +195,29 @@ func TestLoadVulkanErrors(t *testing.T) {
 		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err != nil {
 			t.Fatalf("loadInstanceProcsWith(xlibWSI=false) rejected missing WSI sym: %v", err)
 		}
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{wayland: true}, s); err != nil {
+			t.Fatalf("loadInstanceProcsWith(wayland-only) resolved disabled Xlib sym: %v", err)
+		}
 		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{xlib: true}, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(xlibWSI=true) err = %v, want missing %s", err, missingSym)
+		}
+		for _, wlSym := range []string{
+			"vkDestroySurfaceKHR",
+			"vkCreateWaylandSurfaceKHR",
+			"vkGetPhysicalDeviceWaylandPresentationSupportKHR",
+		} {
+			missingSym = wlSym
+			if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err != nil {
+				t.Fatalf("loadInstanceProcsWith(wsi=none, missing %s) err = %v", wlSym, err)
+			}
+			if wlSym != "vkDestroySurfaceKHR" {
+				if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{xlib: true}, s); err != nil {
+					t.Fatalf("loadInstanceProcsWith(xlib-only, missing %s) resolved disabled Wayland sym: %v", wlSym, err)
+				}
+			}
+			if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{wayland: true}, s); err == nil || !strings.Contains(err.Error(), wlSym) {
+				t.Fatalf("loadInstanceProcsWith(waylandWSI=true, missing %s) err = %v, want missing %s", wlSym, err, wlSym)
+			}
 		}
 		missingSym = "vkCreateDevice"
 		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err == nil || !strings.Contains(err.Error(), missingSym) {

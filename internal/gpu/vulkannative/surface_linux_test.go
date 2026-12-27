@@ -15,6 +15,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/wayland"
 )
 
 func newFakeWSIVulkan() *fakeVulkanState {
@@ -1876,4 +1877,760 @@ func TestSurfaceXlibLavapipeValidationAndPixels(t *testing.T) {
 	})
 	done.Store(true)
 	wg.Wait()
+}
+
+func newFakeWaylandWSIVulkan() *fakeVulkanState {
+	f := newFakeWSIVulkan()
+	f.instanceExts = []string{
+		vkExtDebugUtilsName,
+		vkExtValidationFeaturesName,
+		vkKhrSurfaceName,
+		vkKhrWaylandSurfaceName,
+	}
+	return f
+}
+
+func testWaylandTarget() platform.SurfaceTarget {
+	return platform.SurfaceTarget{Kind: platform.SurfaceWayland, WaylandDisplay: 0x3030, WaylandSurface: 0x4040}
+}
+
+type zeroWaylandSurfaceAPI struct {
+	*fakeVulkanState
+}
+
+func (zeroWaylandSurfaceAPI) createWaylandSurfaceKHR(_, _, outSurfaceAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outSurfaceAddr)) = 0
+	return vkSuccess
+}
+
+func countString(items []string, target string) int {
+	n := 0
+	for _, s := range items {
+		if s == target {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSurfaceWaylandFakePaths(t *testing.T) {
+	t.Run("mesa_driver_and_present_env_matrix", func(t *testing.T) {
+		mesaIDs := []uint32{3, 6, 13, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29}
+		for _, id := range mesaIDs {
+			if !isMesaVKDriver(id) {
+				t.Fatalf("isMesaVKDriver(%d) = false, want true", id)
+			}
+		}
+		for _, id := range []uint32{0, 1, 2, 4, 10} {
+			if isMesaVKDriver(id) {
+				t.Fatalf("isMesaVKDriver(%d) = true, want false", id)
+			}
+		}
+
+		for _, v := range []string{"1", "y", "Y", "yes", "YES", "t", "T", "true", "True"} {
+			if !mesaOptionTrue(v) {
+				t.Fatalf("mesaOptionTrue(%q) = false, want true", v)
+			}
+		}
+		for _, v := range []string{"", "0", "n", "no", "false", " true", "true "} {
+			if mesaOptionTrue(v) {
+				t.Fatalf("mesaOptionTrue(%q) = true, want false", v)
+			}
+		}
+
+		envCases := []struct {
+			name     string
+			driverID uint32
+			modes    []uint32
+			present  string
+			headless string
+			wantRej  bool
+		}{
+			{name: "missing_fifo_non_mesa", driverID: 4, modes: []uint32{vkPresentModeMailboxKHR}, wantRej: true},
+			{name: "missing_fifo_mesa", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeImmediateKHR}, wantRej: true},
+			{name: "non_mesa_ignores_envs", driverID: 4, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeMailboxKHR}, present: "mailbox", headless: "true"},
+			{name: "mesa_headless_true", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR}, headless: "TRUE", wantRej: true},
+			{name: "mesa_mailbox_supported", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeMailboxKHR}, present: "mailbox", wantRej: true},
+			{name: "mesa_mailbox_unsupported", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR}, present: "mailbox"},
+			{name: "mesa_immediate_supported", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeImmediateKHR}, present: "immediate", wantRej: true},
+			{name: "mesa_relaxed_supported", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeFIFORelaxedKHR}, present: "relaxed", wantRej: true},
+			{name: "mesa_fifo_ok", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeMailboxKHR}, present: "fifo"},
+			{name: "mesa_uppercase_ignored", driverID: vkDriverIDMesaLLVMpipe, modes: []uint32{vkPresentModeFIFOKHR, vkPresentModeMailboxKHR}, present: "MAILBOX"},
+		}
+		for _, tc := range envCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := validateWaylandPresentEnv(tc.driverID, tc.modes, tc.present, tc.headless)
+				if (got != "") != tc.wantRej {
+					t.Fatalf("validateWaylandPresentEnv(%d, %v, %q, %q) = %q, wantRej=%v",
+						tc.driverID, tc.modes, tc.present, tc.headless, got, tc.wantRej)
+				}
+			})
+		}
+
+		t.Setenv("MESA_VK_WSI_DEBUG", "nowlts")
+		t.Setenv("MESA_VK_WSI_PRESENT_MODE", "fifo")
+		t.Setenv("MESA_VK_WSI_HEADLESS_SWAPCHAIN", "")
+		if got := validateWaylandPresentEnv(vkDriverIDMesaLLVMpipe, []uint32{vkPresentModeFIFOKHR}, "fifo", ""); got != "" {
+			t.Fatalf("MESA_VK_WSI_DEBUG=nowlts with fifo must pass, got %q", got)
+		}
+	})
+
+	t.Run("create_surface_order_single_wsi_and_errors", func(t *testing.T) {
+		var nilDev *Device
+		if h, err := nilDev.CreateSurface(testWaylandTarget()); h != 0 || err == nil {
+			t.Fatalf("nil device CreateSurface = (%d, %v)", h, err)
+		}
+
+		// Wayland-only instance: VK_KHR_surface enabled exactly once; Xlib rejected.
+		fakeWL := newFakeWaylandWSIVulkan()
+		devWL, repWL, err := openFakeWSIDevice(t, fakeWL, OpenOptions{}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(devWL.renderPasses) != 8 || repWL.XlibWSIEnabled || !repWL.WaylandWSIEnabled || !repWL.SwapchainEnabled {
+			t.Fatalf("wayland-only open mismatch: templates=%d rep=%+v", len(devWL.renderPasses), repWL)
+		}
+		if n := countString(fakeWL.observedInstExts, vkKhrSurfaceName); n != 1 {
+			t.Fatalf("VK_KHR_surface count = %d in %v, want 1", n, fakeWL.observedInstExts)
+		}
+		// Invalid target returns StageSurface BEFORE touching WaylandPresentationSupportKHR.
+		for _, bad := range []platform.SurfaceTarget{
+			{Kind: platform.SurfaceMetalLayer, MetalLayer: 1},
+			{Kind: platform.SurfaceWayland, WaylandDisplay: 0, WaylandSurface: 1},
+			{Kind: platform.SurfaceWayland, WaylandDisplay: 1, WaylandSurface: 0},
+			{Kind: platform.SurfaceXlib, XDisplay: 0, XWindow: 1},
+		} {
+			fakeWL.waylandPresSupportCalls = 0
+			fakeWL.createWaylandSurfCalls = 0
+			if h, err := devWL.CreateSurface(bad); h != 0 || err == nil {
+				t.Fatalf("CreateSurface(%+v) succeeded: (%d, %v)", bad, h, err)
+			} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+				t.Fatalf("CreateSurface(%+v) stage=(%v,%v) err=%v", bad, st, ok, err)
+			}
+			if fakeWL.waylandPresSupportCalls != 0 || fakeWL.createWaylandSurfCalls != 0 {
+				t.Fatalf("bad target %+v invoked WSI procs: pres=%d create=%d", bad, fakeWL.waylandPresSupportCalls, fakeWL.createWaylandSurfCalls)
+			}
+		}
+		// Valid Xlib target rejected when instance only enabled Wayland WSI.
+		if h, err := devWL.CreateSurface(testXlibTarget()); h != 0 || err == nil {
+			t.Fatalf("wayland-only CreateSurface(xlib) = (%d, %v)", h, err)
+		}
+		// Wayland presentation support false skips vkCreateWaylandSurfaceKHR.
+		fakeWL.waylandPresSupportFunc = func(uintptr, uint32, uintptr) uint32 { return 0 }
+		fakeWL.createWaylandSurfCalls = 0
+		if h, err := devWL.CreateSurface(testWaylandTarget()); h != 0 || err == nil || fakeWL.createWaylandSurfCalls != 0 {
+			t.Fatalf("unsupported Wayland queue: h=%d err=%v createCalls=%d", h, err, fakeWL.createWaylandSurfCalls)
+		}
+		fakeWL.waylandPresSupportFunc = nil
+		// vkCreateWaylandSurfaceKHR failure and null handle return StageSurface.
+		fakeWL.failCreateWaylandSurface = vkErrorOutOfHostMemory
+		if h, err := devWL.CreateSurface(testWaylandTarget()); h != 0 || err == nil {
+			t.Fatalf("createWaylandSurfaceKHR error = (%d, %v)", h, err)
+		}
+		fakeWL.failCreateWaylandSurface = vkSuccess
+		sZero, err := newVKABIScratch(256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sZero.free()
+		zeroAPI := zeroWaylandSurfaceAPI{fakeVulkanState: fakeWL}
+		if _, err := createWaylandSurfaceWithScratch(zeroAPI, 0x100, testWaylandTarget(), sZero); err == nil {
+			t.Fatal("expected createWaylandSurfaceWithScratch to reject null surface")
+		}
+		// vkGetPhysicalDeviceSurfaceSupportKHR false and error destroy created vkSurf.
+		fakeWL.surfaceSupportFunc = func(uintptr, uint32, uint64) (uint32, int32) { return 0, vkSuccess }
+		fakeWL.destroySurfaceCalls = 0
+		if h, err := devWL.CreateSurface(testWaylandTarget()); h != 0 || err == nil || fakeWL.destroySurfaceCalls != 1 {
+			t.Fatalf("surfaceSupport=0: h=%d err=%v destroyCalls=%d", h, err, fakeWL.destroySurfaceCalls)
+		}
+		fakeWL.surfaceSupportFunc = func(uintptr, uint32, uint64) (uint32, int32) { return 0, vkErrorSurfaceLostKHR }
+		if h, err := devWL.CreateSurface(testWaylandTarget()); h != 0 || err == nil || fakeWL.destroySurfaceCalls != 2 {
+			t.Fatalf("surfaceSupport err: h=%d err=%v destroyCalls=%d", h, err, fakeWL.destroySurfaceCalls)
+		}
+		fakeWL.surfaceSupportFunc = nil
+		// Direct helper call covers default branch and zero-surface return check.
+		sTmp, err := newVKABIScratch(256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sTmp.free()
+		if _, err := createSurfaceWithScratch(fakeWL, 0x100, platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1}, sTmp); err == nil {
+			t.Fatal("expected createSurfaceWithScratch to reject SurfaceCanvas")
+		}
+		surf, err := devWL.CreateSurface(testWaylandTarget())
+		if err != nil || surf == 0 {
+			t.Fatalf("CreateSurface(wayland) failed: (%d, %v)", surf, err)
+		}
+		devWL.ReleaseSurface(surf)
+		// Closed device returns StageSurface.
+		devWL.Close()
+		if h, err := devWL.CreateSurface(testWaylandTarget()); h != 0 || err == nil {
+			t.Fatalf("closed device CreateSurface = (%d, %v)", h, err)
+		}
+
+		// Xlib-only instance rejects valid Wayland target.
+		fakeXL := newFakeWSIVulkan()
+		devXL, repXL, err := openFakeWSIDevice(t, fakeXL, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repXL.XlibWSIEnabled || repXL.WaylandWSIEnabled {
+			t.Fatalf("xlib-only flags mismatch: %+v", repXL)
+		}
+		if h, err := devXL.CreateSurface(testWaylandTarget()); h != 0 || err == nil {
+			t.Fatalf("xlib-only CreateSurface(wayland) = (%d, %v)", h, err)
+		}
+		devXL.Close()
+
+		// Dual WSI enables VK_KHR_surface exactly once.
+		fakeBoth := newFakeWSIVulkan()
+		fakeBoth.instanceExts = append(fakeBoth.instanceExts, vkKhrWaylandSurfaceName)
+		devBoth, repBoth, err := openFakeWSIDevice(t, fakeBoth, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repBoth.XlibWSIEnabled || !repBoth.WaylandWSIEnabled || !repBoth.SwapchainEnabled {
+			t.Fatalf("dual WSI flags mismatch: %+v", repBoth)
+		}
+		if n := countString(fakeBoth.observedInstExts, vkKhrSurfaceName); n != 1 {
+			t.Fatalf("dual WSI VK_KHR_surface count = %d in %v, want 1", n, fakeBoth.observedInstExts)
+		}
+		devBoth.Close()
+
+		// Wayland-only instance without device VK_KHR_swapchain degrades to 6 templates.
+		fakeNoSC := newFakeWaylandWSIVulkan()
+		fakeNoSC.physDevices[2].extensions = nil
+		devNoSC, repNoSC, err := openFakeWSIDevice(t, fakeNoSC, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(devNoSC.renderPasses) != 6 || !repNoSC.WaylandWSIEnabled || repNoSC.SwapchainEnabled {
+			t.Fatalf("no-swapchain wayland mismatch: templates=%d rep=%+v", len(devNoSC.renderPasses), repNoSC)
+		}
+		if h, err := devNoSC.CreateSurface(testWaylandTarget()); h != 0 || err == nil {
+			t.Fatalf("CreateSurface without swapchain = (%d, %v)", h, err)
+		}
+		devNoSC.Close()
+	})
+
+	t.Run("open_compatible_surface_multi_gpu_env_and_lifo", func(t *testing.T) {
+		wlTarget := testWaylandTarget()
+
+		// Missing VK_KHR_wayland_surface -> StageSurface.
+		fakeMissing := newFakeWSIVulkan()
+		_, _, err := openFakeWSIDevice(t, fakeMissing, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+			t.Fatalf("missing wayland ext stage=(%v,%v) err=%v", st, ok, err)
+		}
+
+		// Probe surface creation error -> StageSurface.
+		fakeFail := newFakeWaylandWSIVulkan()
+		fakeFail.failCreateWaylandSurface = vkErrorOutOfHostMemory
+		_, _, err = openFakeWSIDevice(t, fakeFail, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+			t.Fatalf("probe surface fail stage=(%v,%v) err=%v", st, ok, err)
+		}
+
+		// Early exit destroys probeSurface before destroyInstance (LIFO, VUID-00629).
+		fakeLIFO := newFakeWaylandWSIVulkan()
+		fakeLIFO.failEnumPhys = vkErrorOutOfHostMemory
+		_, _, err = openFakeWSIDevice(t, fakeLIFO, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter {
+			t.Fatalf("early exit stage=(%v,%v) err=%v", st, ok, err)
+		}
+		ds := slices.Index(fakeLIFO.events, "destroySurfaceKHR")
+		di := slices.Index(fakeLIFO.events, "destroyInstance")
+		if ds < 0 || di < 0 || ds > di {
+			t.Fatalf("LIFO destroy order violated: events=%v", fakeLIFO.events)
+		}
+
+		// Multi-GPU: card 0x33 is Mesa (rejected by MESA_VK_WSI_PRESENT_MODE=mailbox),
+		// card 0x44 is non-Mesa (driverID=4) and only gfx family 1 passes both Wayland and surface checks.
+		t.Setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox")
+		t.Setenv("MESA_VK_WSI_HEADLESS_SWAPCHAIN", "")
+		fakeMulti := newFakeWaylandWSIVulkan()
+		fakeMulti.surfacePresentModes = []uint32{vkPresentModeFIFOKHR, vkPresentModeMailboxKHR}
+		fakeMulti.physDevices = append(fakeMulti.physDevices, fakePhysDevice{
+			handle:            0x44,
+			name:              "non-mesa-present-gpu",
+			apiVersion:        vkAPIVersion12,
+			driverID:          4,
+			timelineSemaphore: true,
+			queueFamilyFlags:  []uint32{vkQueueGraphicsBit, vkQueueGraphicsBit},
+			extensions:        []string{vkKhrSwapchainName},
+		})
+		fakeMulti.waylandPresSupportFunc = func(phys uintptr, family uint32, _ uintptr) uint32 {
+			if phys == 0x33 || (phys == 0x44 && family == 1) {
+				return vkTrue
+			}
+			return 0
+		}
+		fakeMulti.surfaceSupportFunc = func(phys uintptr, family uint32, _ uint64) (uint32, int32) {
+			if phys == 0x33 || (phys == 0x44 && family == 1) {
+				return vkTrue, vkSuccess
+			}
+			return 0, vkSuccess
+		}
+		dev, rep, err := openFakeWSIDevice(t, fakeMulti, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if err != nil {
+			t.Fatalf("multi-GPU open failed: %v", err)
+		}
+		if rep.Selected == nil || rep.Selected.Name != "non-mesa-present-gpu" || fakeMulti.observedCreateDevFam != 1 {
+			t.Fatalf("selected=%+v family=%d, want non-mesa-present-gpu family=1", rep.Selected, fakeMulti.observedCreateDevFam)
+		}
+		dev.Close()
+
+		// Present-modes query error in checkWaylandProbeCompatibility -> StageAdapter.
+		fakeModesErr := newFakeWaylandWSIVulkan()
+		fakeModesErr.failSurfaceModes = vkErrorSurfaceLostKHR
+		_, _, err = openFakeWSIDevice(t, fakeModesErr, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter {
+			t.Fatalf("present modes query error stage=(%v,%v) err=%v", st, ok, err)
+		}
+
+		// Queue passes WaylandPresentationSupportKHR but fails SurfaceSupportKHR -> StageAdapter.
+		t.Setenv("MESA_VK_WSI_PRESENT_MODE", "")
+		fakeHalf := newFakeWaylandWSIVulkan()
+		fakeHalf.surfaceSupportFunc = func(uintptr, uint32, uint64) (uint32, int32) { return 0, vkSuccess }
+		_, _, err = openFakeWSIDevice(t, fakeHalf, OpenOptions{CompatibleSurface: &wlTarget}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter || !errors.Is(err, webgpu.ErrNoAdapter) {
+			t.Fatalf("half-support stage=(%v,%v) err=%v", st, ok, err)
+		}
+	})
+
+	t.Run("extent_clamping_path_ab_and_6step_teardown", func(t *testing.T) {
+		fake := newFakeWaylandWSIVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+
+		// currentExtent == 0xFFFFFFFF clamps to [minImageExtent, maxImageExtent].
+		fake.surfaceCaps.currentExtent = vkExtent2D{width: vkExtentSpecialValue, height: vkExtentSpecialValue}
+		fake.surfaceCaps.minImageExtent = vkExtent2D{width: 16, height: 12}
+		fake.surfaceCaps.maxImageExtent = vkExtent2D{width: 128, height: 96}
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 8, Height: 64,
+		})
+		if dev.Fault() != nil || s.state != surfaceReady || s.activeBundle.width != 16 || s.activeBundle.height != 64 {
+			t.Fatalf("clamped min mismatch: fault=%v state=%d bundle=%+v", dev.Fault(), s.state, s.activeBundle)
+		}
+		// Exceeding maxImageExtent clamps below requested -> surfaceNeedRecreate.
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 256, Height: 64,
+		})
+		if dev.Fault() != nil || s.state != surfaceNeedRecreate || s.activeBundle != nil {
+			t.Fatalf("clamped max mismatch: fault=%v state=%d bundle=%v", dev.Fault(), s.state, s.activeBundle)
+		}
+
+		// Restore valid caps and verify Path A & Path B release plus 6-step teardown order.
+		fake.surfaceCaps.maxImageExtent = vkExtent2D{width: 1024, height: 1024}
+		cfg := webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 64, Height: 48,
+		}
+		dev.ConfigureSurface(surf, cfg)
+		texA, stA := dev.CurrentTexture(surf)
+		if texA == 0 || stA != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("Path A CurrentTexture = (%d, %d)", texA, stA)
+		}
+		dev.ReleaseTexture(texA)
+		if s.state != surfaceNeedRecreate || s.acquired != nil {
+			t.Fatalf("Path A release mismatch: state=%d acquired=%v", s.state, s.acquired)
+		}
+
+		dev.ConfigureSurface(surf, cfg)
+		texB, _ := dev.CurrentTexture(surf)
+		cmdB := recordMinimalDrawCmd(t, dev, texB, cfg.Format)
+		dev.Submit(cmdB)
+		dev.ReleaseCommandBuffer(cmdB)
+		dev.ReleaseTexture(texB)
+		if s.state != surfaceNeedRecreate || s.acquired != nil {
+			t.Fatalf("Path B release mismatch: state=%d acquired=%v", s.state, s.acquired)
+		}
+
+		dev.ConfigureSurface(surf, cfg)
+		tLast, _ := dev.CurrentTexture(surf)
+		vLast := dev.CreateTextureView(tLast)
+		enc := dev.CreateCommandEncoder()
+		p := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: vLast}})
+		dev.EndRenderPass(p)
+		cmdLast := dFinishAndRelease(t, dev, enc)
+		dev.Submit(cmdLast)
+		dev.ReleaseCommandBuffer(cmdLast)
+		dev.WaitIdle()
+		fake.events = nil
+		dev.ReleaseSurface(surf)
+		dev.ReleaseTextureView(vLast)
+		dev.ReleaseTexture(tLast)
+		idx := func(ev string) int { return slices.Index(fake.events, ev) }
+		qwi, dfb, div, dsc, dsem, dsur := idx("queueWaitIdle"), idx("destroyFramebuffer"), idx("destroyImageView"), idx("destroySwapchainKHR"), idx("destroySemaphore"), idx("destroySurfaceKHR")
+		if qwi < 0 || dfb < 0 || div < 0 || dsc < 0 || dsem < 0 || dsur < 0 ||
+			!(qwi < dfb && dfb < div && div < dsc && dsc < dsem && dsem < dsur) {
+			t.Fatalf("6-step teardown order violated: events=%v", fake.events)
+		}
+		dev.Close()
+	})
+}
+
+type waylandVKNativeHandler struct {
+	mu      sync.Mutex
+	resized bool
+	bufW    int
+	bufH    int
+	sizer   platform.BufferSizer
+}
+
+func (h *waylandVKNativeHandler) Frame(platform.FrameInfo) {}
+func (h *waylandVKNativeHandler) Resized(_, _, _ float32) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sizer != nil {
+		h.bufW, h.bufH = h.sizer.BufferSize()
+		if h.bufW > 0 && h.bufH > 0 {
+			h.resized = true
+		}
+	}
+}
+func (h *waylandVKNativeHandler) StateChanged()    {}
+func (h *waylandVKNativeHandler) Moved()           {}
+func (h *waylandVKNativeHandler) TitleBarChanged() {}
+func (h *waylandVKNativeHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
+	return platform.WindowRegionClient
+}
+func (h *waylandVKNativeHandler) Pointer(platform.PointerEvent) {}
+func (h *waylandVKNativeHandler) Scroll(platform.ScrollEvent)   {}
+func (h *waylandVKNativeHandler) Key(platform.KeyEvent) bool    { return false }
+func (h *waylandVKNativeHandler) Text(string)                   {}
+func (h *waylandVKNativeHandler) Preedit(string, int)           {}
+func (h *waylandVKNativeHandler) ReplaceText(int, int, string)  {}
+func (h *waylandVKNativeHandler) SelectText(int, int)           {}
+func (h *waylandVKNativeHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{}, false
+}
+func (h *waylandVKNativeHandler) TextRect(int, int) (float32, float32, float32, float32, bool) {
+	return 0, 0, 0, 0, false
+}
+func (h *waylandVKNativeHandler) TextIndexAt(float32, float32) int { return -1 }
+func (h *waylandVKNativeHandler) FocusChanged(bool)                {}
+func (h *waylandVKNativeHandler) VisibilityChanged(bool)           {}
+func (h *waylandVKNativeHandler) CloseRequested() bool             { return true }
+func (h *waylandVKNativeHandler) Closed()                          {}
+func (h *waylandVKNativeHandler) AXAction(string, string)          {}
+func (h *waylandVKNativeHandler) HostEvent(string, any)            {}
+
+func postVKNativeWaylandUI(t *testing.T, p platform.Platform, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	p.Post(func() {
+		defer close(done)
+		fn()
+	})
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Wayland UI thread callback")
+	}
+}
+
+func openTestVKNativeWaylandWindow(t *testing.T, w, h float32) (
+	platform.Platform,
+	platform.Window,
+	platform.BufferSizer,
+	platform.PresentationController,
+	platform.SurfaceTarget,
+	*waylandVKNativeHandler,
+) {
+	t.Helper()
+	if os.Getenv("WAYLAND_DISPLAY") == "" {
+		if os.Getenv("AMBI_REQUIRE_VULKAN") == "1" {
+			t.Fatal("WAYLAND_DISPLAY not set with AMBI_REQUIRE_VULKAN=1")
+		}
+		t.Skip("WAYLAND_DISPLAY not set")
+	}
+	p, err := wayland.New(func(target platform.SurfaceTarget) error {
+		if target.Kind != platform.SurfaceWayland || target.WaylandDisplay == 0 || target.WaylandSurface == 0 {
+			return errors.New("invalid Wayland probe surface target")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("wayland.New failed: %v", err)
+	}
+	handler := &waylandVKNativeHandler{}
+	readyCh := make(chan error, 1)
+	runDone := make(chan error, 1)
+	var (
+		win      platform.Window
+		sizer    platform.BufferSizer
+		presCtrl platform.PresentationController
+		target   platform.SurfaceTarget
+	)
+	go func() {
+		runDone <- p.Run(func() {
+			nw, winErr := p.NewWindow(platform.WindowOptions{
+				Title: "ambi-vk-wayland-3b", Width: w, Height: h, Resizable: true,
+			}, handler)
+			if winErr != nil {
+				readyCh <- winErr
+				p.Quit()
+				return
+			}
+			var _ interface{ Close() } = nw
+			bs, okBS := nw.(platform.BufferSizer)
+			pc, okPC := nw.(platform.PresentationController)
+			if !okBS || !okPC {
+				nw.Close()
+				readyCh <- errors.New("wayland window missing BufferSizer or PresentationController")
+				p.Quit()
+				return
+			}
+			handler.mu.Lock()
+			handler.sizer = bs
+			handler.mu.Unlock()
+			win, sizer, presCtrl = nw, bs, pc
+			target = nw.Target()
+			readyCh <- nil
+		})
+	}()
+	if err := <-readyCh; err != nil {
+		<-runDone
+		t.Fatalf("Wayland window setup failed: %v", err)
+	}
+	t.Cleanup(func() {
+		p.Post(func() {
+			if win != nil {
+				win.Close()
+			}
+			p.Quit()
+		})
+		if runErr := <-runDone; runErr != nil {
+			t.Errorf("wayland Run exited with error: %v", runErr)
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var configured bool
+		var bw, bh int
+		postVKNativeWaylandUI(t, p, func() {
+			bw, bh = sizer.BufferSize()
+			handler.mu.Lock()
+			configured = handler.resized
+			handler.mu.Unlock()
+		})
+		if configured && bw > 0 && bh > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Wayland initial configure (resized=%v buf=%dx%d)", configured, bw, bh)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return p, win, sizer, presCtrl, target, handler
+}
+
+func waitPreparedWaylandFrame(t *testing.T, p platform.Platform, presCtrl platform.PresentationController) platform.PresentationFrame {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var pf platform.PresentationFrame
+		postVKNativeWaylandUI(t, p, func() {
+			pf = presCtrl.PreparePresent()
+		})
+		if pf != nil {
+			return pf
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for non-nil PreparePresent frame")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestSurfaceWaylandLavapipeValidationAndPixels(t *testing.T) {
+	p, win, sizer, presCtrl, target, _ := openTestVKNativeWaylandWindow(t, 64, 48)
+	requireVulkanLoaderForTest(t, os.Getenv(validationEnv) == "1")
+	dev, rep, err := OpenWithOptions(OpenOptions{
+		CompatibleSurface:       &target,
+		SuppressDiagnosticPrint: true,
+		MaxInFlight:             2,
+	})
+	if errors.Is(err, webgpu.ErrNoAdapter) {
+		skipOrFailNoVulkanAdapter(t, err, os.Getenv(validationEnv) == "1")
+	}
+	if err != nil {
+		t.Fatalf("OpenWithOptions(Wayland CompatibleSurface) failed: %v", err)
+	}
+	t.Cleanup(func() { dev.Close() })
+	if !rep.WaylandWSIEnabled || !rep.SwapchainEnabled {
+		t.Fatalf("expected Wayland WSI enabled on Lavapipe Wayland, rep=%+v", rep)
+	}
+	surf, err := dev.CreateSurface(target)
+	if err != nil {
+		t.Fatalf("CreateSurface(Wayland) failed: %v", err)
+	}
+	t.Cleanup(func() { dev.ReleaseSurface(surf) })
+	caps := dev.SurfaceCapabilities(surf)
+	if len(caps.Formats) == 0 || len(caps.AlphaModes) == 0 {
+		t.Fatalf("empty Wayland surface caps: %+v", caps)
+	}
+	fmtChoice := caps.Formats[0]
+
+	var initW, initH int
+	postVKNativeWaylandUI(t, p, func() {
+		initW, initH = sizer.BufferSize()
+	})
+	if initW <= 0 || initH <= 0 {
+		t.Fatalf("invalid initial Wayland BufferSize: %dx%d", initW, initH)
+	}
+
+	presentOne := func(build func(tex webgpu.Texture) webgpu.CommandBuffer) webgpu.SurfaceStatus {
+		pf := waitPreparedWaylandFrame(t, p, presCtrl)
+		presented := false
+		defer func() {
+			postVKNativeWaylandUI(t, p, func() {
+				presCtrl.CompletePresent(pf, presented)
+			})
+		}()
+		tex, st := dev.CurrentTexture(surf)
+		if tex == 0 || (st != webgpu.SurfaceStatusOptimal && st != webgpu.SurfaceStatusSuboptimal) {
+			return st
+		}
+		cmd := build(tex)
+		dev.Submit(cmd)
+		dev.ReleaseCommandBuffer(cmd)
+		pf.BeforePresent()
+		pst := dev.Present(surf)
+		dev.ReleaseTexture(tex)
+		presented = pst == webgpu.SurfaceStatusOptimal || pst == webgpu.SurfaceStatusSuboptimal
+		return pst
+	}
+
+	// 1. Pure RenderAttachment path (200 frames + zero leak check).
+	dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+		Format: fmtChoice, Usage: webgpu.TextureUsageRenderAttachment,
+		Width: uint32(initW), Height: uint32(initH), AlphaMode: caps.AlphaModes[0],
+	})
+	for i := range 200 {
+		pst := presentOne(func(tex webgpu.Texture) webgpu.CommandBuffer {
+			return recordMinimalDrawCmd(t, dev, tex, fmtChoice)
+		})
+		if pst != webgpu.SurfaceStatusOptimal && pst != webgpu.SurfaceStatusSuboptimal {
+			t.Fatalf("frame %d Present = %d", i, pst)
+		}
+	}
+
+	// 2. Extended usage: RenderPass -> CopyTextureToBuffer pixel check (<= 1 LSB).
+	dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+		Format: fmtChoice,
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource | webgpu.TextureUsageTextureBinding,
+		Width:  uint32(initW), Height: uint32(initH), AlphaMode: caps.AlphaModes[0],
+	})
+	readBuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 256})
+	t.Cleanup(func() { dev.ReleaseBuffer(readBuf) })
+	pstExt := presentOne(func(texExt webgpu.Texture) webgpu.CommandBuffer {
+		viewExt := dev.CreateTextureView(texExt)
+		encExt := dev.CreateCommandEncoder()
+		rp := dev.BeginRenderPass(encExt, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{
+				View:           viewExt,
+				LoadOperation:  webgpu.LoadOperationClear,
+				StoreOperation: webgpu.StoreOperationStore,
+				ClearValue:     webgpu.Color{Red: 1.0, Green: 0.0, Blue: 0.0, Alpha: 1.0},
+			},
+		})
+		dev.EndRenderPass(rp)
+		dev.CopyTextureToBuffer(encExt, webgpu.TextureCopy{Texture: texExt}, webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+		cmd := dFinishAndRelease(t, dev, encExt)
+		dev.ReleaseTextureView(viewExt)
+		return cmd
+	})
+	if pstExt != webgpu.SurfaceStatusOptimal && pstExt != webgpu.SurfaceStatusSuboptimal {
+		t.Fatalf("extended Present = %d", pstExt)
+	}
+
+	var gotPixel [4]byte
+	var mapErr error
+	dev.MapRead(readBuf, 0, 4, func(b []byte, err error) {
+		mapErr = err
+		copy(gotPixel[:], b)
+	})
+	if mapErr != nil {
+		t.Fatalf("MapRead failed: %v", mapErr)
+	}
+	wantR, wantB := uint8(255), uint8(0)
+	if fmtChoice == webgpu.TextureFormatBGRA8Unorm {
+		wantR, wantB = 0, 255
+	}
+	absDiff := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	if absDiff(gotPixel[0], wantR) > 1 || absDiff(gotPixel[1], 0) > 1 || absDiff(gotPixel[2], wantB) > 1 || absDiff(gotPixel[3], 255) > 1 {
+		t.Fatalf("extended Wayland readback pixel mismatch for format %d: got=%v want=[%d 0 %d 255]", fmtChoice, gotPixel, wantR, wantB)
+	}
+
+	// 3. Extended usage without prior RenderPass (swapchainNeedsPreInit path).
+	pstPre := presentOne(func(texPre webgpu.Texture) webgpu.CommandBuffer {
+		encPre := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(encPre, webgpu.TextureCopy{Texture: texPre}, webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+		return dFinishAndRelease(t, dev, encPre)
+	})
+	if pstPre != webgpu.SurfaceStatusOptimal && pstPre != webgpu.SurfaceStatusSuboptimal {
+		t.Fatalf("pre-init Present = %d", pstPre)
+	}
+
+	// 4. Resize via SetSize and present again using the updated BufferSize.
+	postVKNativeWaylandUI(t, p, func() {
+		if rs, ok := win.(interface{ SetSize(float32, float32) }); ok {
+			rs.SetSize(96, 72)
+		}
+	})
+	var newW, newH int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		postVKNativeWaylandUI(t, p, func() {
+			newW, newH = sizer.BufferSize()
+		})
+		if (newW != initW || newH != initH) && newW > 0 && newH > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if newW <= 0 || newH <= 0 {
+		t.Fatalf("invalid resized Wayland BufferSize: %dx%d", newW, newH)
+	}
+	dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+		Format: fmtChoice, Usage: webgpu.TextureUsageRenderAttachment,
+		Width: uint32(newW), Height: uint32(newH), AlphaMode: caps.AlphaModes[0],
+	})
+	pstR := presentOne(func(texR webgpu.Texture) webgpu.CommandBuffer {
+		return recordMinimalDrawCmd(t, dev, texR, fmtChoice)
+	})
+	if pstR != webgpu.SurfaceStatusOptimal && pstR != webgpu.SurfaceStatusSuboptimal {
+		t.Fatalf("resized Present = %d", pstR)
+	}
+
+	dev.ReleaseBuffer(readBuf)
+	dev.ReleaseSurface(surf)
+	dev.Close()
+	if dev.Fault() != nil || dev.DeviceLost() || dev.memAlloc.allocCount != 0 {
+		t.Fatalf("post-Close unhealthy: fault=%v lost=%v allocCount=%d", dev.Fault(), dev.DeviceLost(), dev.memAlloc.allocCount)
+	}
+	if os.Getenv(validationEnv) == "1" {
+		enabled, syncVal, errs, warns, detail := dev.ValidationSummary()
+		if !enabled || !syncVal || errs != 0 || warns != 0 {
+			t.Fatalf("validation failed: enabled=%v syncVal=%v errs=%d warns=%d detail=%s", enabled, syncVal, errs, warns, detail)
+		}
+	}
 }

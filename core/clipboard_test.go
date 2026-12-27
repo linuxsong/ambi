@@ -174,6 +174,24 @@ type panicAtImage struct {
 	rect image.Rectangle
 }
 
+type reentrantCloseWatchPlatform struct {
+	stubPlainPlatform
+	app         *App
+	lastWatch   func()
+	detachCount int
+}
+
+func (p *reentrantCloseWatchPlatform) WatchClipboard(onChange func()) {
+	p.lastWatch = onChange
+	if onChange == nil {
+		p.detachCount++
+		return
+	}
+	if p.app != nil {
+		p.app.closeApp()
+	}
+}
+
 func (p panicAtImage) ColorModel() color.Model { return color.RGBAModel }
 func (p panicAtImage) Bounds() image.Rectangle { return p.rect }
 func (p panicAtImage) At(int, int) color.Color { panic("at-pixel-boom") }
@@ -303,8 +321,22 @@ func TestClipboardHeadlessAllFormatsEmptyTextVirtualBudgetAndClear(t *testing.T)
 		r2 = pkg
 	})
 	hc.Settle()
-	if len(r1.Files) != 2 || len(r2.Files) != 2 || !r1.Sensitive || r1.HTML != "<b>hi</b>" || r1.Image != img {
+	if len(r1.Files) != 2 || len(r2.Files) != 2 || !r1.Sensitive || r1.HTML != "<b>hi</b>" || r1.Image == nil || r2.Image == nil {
 		t.Fatalf("all-format read mismatch: r1=%+v r2=%+v", r1, r2)
+	}
+	// Image snapshots are deep-copied on ingest and return (P2-5): mutating the
+	// caller's source image or read #1's returned image must NOT taint read #2.
+	img.SetRGBA(0, 0, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	if r1RGBA, ok := r1.Image.(*image.RGBA); !ok {
+		t.Fatalf("r1.Image = %T, want *image.RGBA", r1.Image)
+	} else {
+		if r1RGBA.RGBAAt(0, 0) != (color.RGBA{R: 255, G: 0, B: 0, A: 255}) {
+			t.Fatalf("source image mutation tainted snapshot: %+v", r1RGBA.RGBAAt(0, 0))
+		}
+		r1RGBA.SetRGBA(0, 0, color.RGBA{R: 9, G: 8, B: 7, A: 255})
+	}
+	if r2RGBA, ok := r2.Image.(*image.RGBA); !ok || r2RGBA.RGBAAt(0, 0) != (color.RGBA{R: 255, G: 0, B: 0, A: 255}) {
+		t.Fatalf("returned image mutation tainted second read: %T %+v", r2.Image, r2.Image)
 	}
 	// Verify virtual handle metadata, read, OpenWrite ErrUnsupported, Close, post-close fs.ErrClosed.
 	vh1 := r1.Files[1]
@@ -787,6 +819,24 @@ func TestClipboardImageActiveSetCleanedAfterSuccessAndDecodeMatrix(t *testing.T)
 	if !errors.Is(ciCancel.encodeErr(), ErrCanceled) || ciCancel.PNG() != nil {
 		t.Fatalf("canceled image err=%v png=%d", ciCancel.encodeErr(), len(ciCancel.PNG()))
 	}
+	// 4b. Direct platform PendingImage.Cancel() while At() stays blocked MUST still
+	// enqueue activeImages removal BEFORE closing ci.Done() (P1-1 single-winner hook).
+	blkDirect := &blockingAtImage{entered: make(chan struct{}), release: make(chan struct{})}
+	ciDirect := encodeClipboardImage(app, blkDirect)
+	<-blkDirect.entered
+	if len(app.clipboard.activeImages) != 1 {
+		t.Fatalf("expected 1 active image before direct Cancel, got %d", len(app.clipboard.activeImages))
+	}
+	ciDirect.Cancel()
+	// Do NOT release blkDirect.release yet: <-ciDirect.Done() + hc.Settle() MUST
+	// already observe len(activeImages) == 0 deterministically!
+	<-ciDirect.Done()
+	hc.Settle()
+	if len(app.clipboard.activeImages) != 0 || !errors.Is(ciDirect.encodeErr(), ErrCanceled) {
+		close(blkDirect.release)
+		t.Fatalf("direct Cancel leaked activeImages=%d err=%v", len(app.clipboard.activeImages), ciDirect.encodeErr())
+	}
+	close(blkDirect.release)
 	// Verify boundedCancelWriter cancel & limit paths directly.
 	var stCanceled atomic.Uint32
 	stCanceled.Store(uint32(clipImageCanceled))
@@ -1187,7 +1237,46 @@ func TestCloseAppWithPendingClipboardImageNoDeadlockAndLifecycleCancel(t *testin
 	closedApp.onPlatformClipboardChanged()
 	closedApp.onAsyncClipboardWriteResult(platform.ClipboardWriteResult{})
 	closedApp.notifyClipboardChange()
-	closedApp.reportBackgroundClipboardError(ErrCanceled)
+	closedApp.reportBackgroundClipboardError(ErrCanceled, false)
+
+	// P1-3: unsubscribe() enforces checkWriteAllowed BEFORE consuming unsubOnce.
+	unsubHC := newAsyncTestHeadless(t, Div(), nil)
+	unsub := unsubHC.app.OnClipboardChange(func(DataFormat) {})
+	unsubHC.app.withPhase(phaseBuild, func() {
+		if pv := callRecover(unsub); pv == nil {
+			t.Fatal("unsubscribe during phaseBuild must panic with lifecyclePhaseError")
+		}
+	})
+	// Because checkWriteAllowed ran before unsubOnce.Do, a subsequent valid call still unsubscribes.
+	unsub()
+	if len(unsubHC.app.clipboard.changeSubs) != 0 {
+		t.Fatalf("valid unsubscribe after rejected call left %d subs", len(unsubHC.app.clipboard.changeSubs))
+	}
+
+	// P2-1: WatchClipboard reentrantly closing App must detach platform watcher callback cleanly.
+	reentApp := NewApp()
+	reentPlat := &reentrantCloseWatchPlatform{app: reentApp}
+	reentApp.attachPlatform(reentPlat)
+	_ = reentApp.OnClipboardChange(func(DataFormat) {})
+	if reentPlat.lastWatch != nil || reentPlat.detachCount == 0 {
+		t.Fatalf("reentrant WatchClipboard close left callback attached: lastWatch=%t detaches=%d", reentPlat.lastWatch != nil, reentPlat.detachCount)
+	}
+
+	// P2-2: finishUI unconditionally overrides a queued platform error with ErrCanceled when ctx is canceled.
+	cancelHC := newAsyncTestHeadless(t, Div(), nil)
+	cancelPlat := &stubRichPlatform{holdRead: true}
+	cancelHC.app.attachPlatform(cancelPlat)
+	rCtx, rCancel := context.WithCancel(context.Background())
+	var cancelOverrideErr error
+	cancelHC.app.ReadClipboard(rCtx, DataFormatText, func(_ DataPackage, err error) {
+		cancelOverrideErr = err
+	})
+	cancelPlat.heldDone(platform.ClipboardData{}, ErrUnavailable)
+	rCancel()
+	cancelHC.Settle()
+	if !errors.Is(cancelOverrideErr, ErrCanceled) {
+		t.Fatalf("canceled ctx after queued platform error = %v, want ErrCanceled", cancelOverrideErr)
+	}
 
 	// Direct readOp race edges: setStopWatch when already settled, decodeImageAndDeliver settled/consumed,
 	// finishUI duplicate settlement, ctx canceled before drain, dead slot / closed app / invalid buildAsyncCallbackCx.
@@ -1315,6 +1404,39 @@ func TestHeadlessCoreBridgeClipboard(t *testing.T) {
 	if got := hc.ClipboardData(); got.HasText || got.Text != "" {
 		t.Fatalf("after ClearClipboardExternal: %+v", got)
 	}
+
+	// P2-3: nil receiver safe no-op and forbidden-phase panics across all 6 bridge clipboard methods.
+	var nilHC *headlessCore
+	if err := nilHC.SetClipboardData(corebridge.ClipboardDataDTO{Text: "x", HasText: true}); !errors.Is(err, errHeadlessClosed) {
+		t.Fatalf("nil SetClipboardData = %v, want errHeadlessClosed", err)
+	}
+	if got := nilHC.ClipboardData(); got.HasText || got.Text != "" {
+		t.Fatalf("nil ClipboardData = %+v", got)
+	}
+	nilHC.ClearClipboardExternal()
+	nilHC.SetClipboardWriteError(ErrUnavailable)
+	nilHC.EnableAsyncClipboardMode(true)
+	if nilHC.SettleAsyncClipboardWrite(nil) {
+		t.Fatal("nil SettleAsyncClipboardWrite must return false")
+	}
+
+	hc.app.withPhase(phaseBuild, func() {
+		for _, tc := range []struct {
+			name string
+			fn   func()
+		}{
+			{"SetClipboardData", func() { _ = hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "x", HasText: true}) }},
+			{"ClipboardData", func() { _ = hc.ClipboardData() }},
+			{"ClearClipboardExternal", func() { hc.ClearClipboardExternal() }},
+			{"SetClipboardWriteError", func() { hc.SetClipboardWriteError(ErrUnavailable) }},
+			{"EnableAsyncClipboardMode", func() { hc.EnableAsyncClipboardMode(true) }},
+			{"SettleAsyncClipboardWrite", func() { _ = hc.SettleAsyncClipboardWrite(nil) }},
+		} {
+			if pv := callRecover(tc.fn); pv == nil {
+				t.Fatalf("bridge %s during phaseBuild must panic", tc.name)
+			}
+		}
+	})
 
 	// Closed headlessCore guards all 6 bridge methods safely.
 	hc.Close()

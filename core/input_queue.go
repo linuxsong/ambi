@@ -265,7 +265,11 @@ func (w *Window) sendText(text string) {
 // desktop edit menu paste), gating at top level via isVisibleActive() with zero
 // enqueue when inactive/hidden/blocked and sharing the EditableText paste kernel.
 func (w *Window) deliverPaste(pd platform.PasteData) {
-	if w == nil || w.closed {
+	if w == nil {
+		return
+	}
+	w.app.checkUIThread("Window.deliverPaste")
+	if w.closed {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.deliverPaste")

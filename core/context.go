@@ -467,6 +467,7 @@ func (a *App) attachPlatform(p platform.Platform) {
 	if a == nil {
 		return
 	}
+	a.checkUIThread("App.attachPlatform")
 	if old := a.plat; old != nil {
 		if w, ok := old.(platform.ClipboardWatcher); ok {
 			w.WatchClipboard(nil)

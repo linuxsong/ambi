@@ -260,15 +260,13 @@ func closeOneFileIsolated(h FileHandle) (panicVal any, panicked bool, err error)
 }
 
 func closeFilesWithPanicIsolation(files []FileHandle) error {
+	unique := dedupFileHandles(files)
 	var (
 		errs       []error
 		firstPanic any
 		hasPanic   bool
 	)
-	for _, h := range files {
-		if isNilFileHandle(h) {
-			continue
-		}
+	for _, h := range unique {
 		pv, panicked, err := closeOneFileIsolated(h)
 		if panicked {
 			if !hasPanic {

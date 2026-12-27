@@ -72,6 +72,7 @@ type activeEditSession struct {
 	state            *TextFieldState
 	onEditEnd        func(cx *Cx, ev EditEndEvent)
 	editedSinceFocus bool
+	readOnly         bool
 	pasteEpoch       uint64
 }
 
@@ -1030,13 +1031,19 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	var newEditNode NodeID
 	var newState *TextFieldState
 	var newOnEditEnd func(cx *Cx, ev EditEndEvent)
+	var newReadOnly bool
 	if n := tree.arena.resolve(curFocus); n != nil && n.flags&flagDead == 0 && n.kind == kindEditableText && n.cold != nil && n.cold.editable != nil && n.cold.editable.state != nil {
 		newEditNode = n.id
 		newState = n.cold.editable.state
 		newOnEditEnd = n.cold.editable.spec.OnEditEnd
+		newReadOnly = n.cold.editable.spec.ReadOnly
 	}
 	if old.nodeID == newEditNode && old.state == newState {
 		f.activeEdit.onEditEnd = newOnEditEnd
+		if newEditNode.Valid() && old.readOnly != newReadOnly {
+			f.activeEdit.readOnly = newReadOnly
+			w.bumpActiveEditPasteEpoch()
+		}
 		return
 	}
 	if old.state != nil {
@@ -1063,6 +1070,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		nodeID:     newEditNode,
 		state:      newState,
 		onEditEnd:  newOnEditEnd,
+		readOnly:   newReadOnly,
 		pasteEpoch: nextEpoch,
 	}
 	if old.onEditEnd == nil || w.pipeline == nil {

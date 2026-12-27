@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -97,6 +98,16 @@ func (s clipboardSnapshot) formats() DataFormat {
 	return f
 }
 
+func cloneClipboardImage(src image.Image) image.Image {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(b)
+	draw.Draw(dst, b, src, b.Min, draw.Src)
+	return dst
+}
+
 func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 	var out DataPackage
 	out.Sensitive = s.sensitive
@@ -108,7 +119,7 @@ func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 		out.HTML = s.html
 	}
 	if want&DataFormatImage != 0 {
-		out.Image = s.image
+		out.Image = cloneClipboardImage(s.image)
 	}
 	if want&DataFormatURLs != 0 && len(s.urls) > 0 {
 		out.URLs = slices.Clone(s.urls)
@@ -139,7 +150,7 @@ func snapshotFromDataPackage(pkg DataPackage, files []clipboardFileEntry) clipbo
 		text:      pkg.Text,
 		hasText:   pkg.hasText || pkg.Text != "",
 		html:      pkg.HTML,
-		image:     pkg.Image,
+		image:     cloneClipboardImage(pkg.Image),
 		urls:      slices.Clone(pkg.URLs),
 		files:     files,
 		custom:    cloneNonEmptyCustomMap(pkg.Custom),
@@ -342,12 +353,13 @@ const (
 // clipboardImage encodes an image to PNG off the UI thread while implementing
 // platform.PendingImage and sharing encodeErr() with M1.6c-2 Window.Share.
 type clipboardImage struct {
-	img      image.Image
-	state    atomic.Uint32
-	doneOnce sync.Once
-	done     chan struct{}
-	png      []byte
-	err      error
+	img        image.Image
+	state      atomic.Uint32
+	doneOnce   sync.Once
+	done       chan struct{}
+	png        []byte
+	err        error
+	onTerminal func(next clipImageState, err error)
 }
 
 var _ platform.PendingImage = (*clipboardImage)(nil)
@@ -374,6 +386,23 @@ func (c *clipboardImage) finishDone() {
 	})
 }
 
+// completeTerminal is the single winner-only terminal state transition for c.
+// Only the CAS winner writes terminal fields, runs onTerminal (enqueueing
+// UI-thread activeImages removal and reporting any non-canceled encode error),
+// and closes done; CAS losers return immediately without touching c.png,
+// c.err, or c.done.
+func (c *clipboardImage) completeTerminal(next clipImageState, pngBytes []byte, err error) {
+	if !c.state.CompareAndSwap(uint32(clipImageEncoding), uint32(next)) {
+		return
+	}
+	c.png = pngBytes
+	c.err = err
+	if c.onTerminal != nil {
+		c.onTerminal(next, err)
+	}
+	c.finishDone()
+}
+
 func (c *clipboardImage) Done() <-chan struct{} { return c.done }
 
 func (c *clipboardImage) PNG() []byte {
@@ -387,10 +416,7 @@ func (c *clipboardImage) PNG() []byte {
 func (c *clipboardImage) Image() image.Image { return c.img }
 
 func (c *clipboardImage) Cancel() {
-	if c.state.CompareAndSwap(uint32(clipImageEncoding), uint32(clipImageCanceled)) {
-		c.err = ErrCanceled
-		c.finishDone()
-	}
+	c.completeTerminal(clipImageCanceled, nil, ErrCanceled)
 }
 
 // encodeErr returns the terminal encoding error after <-c.Done() closes
@@ -401,12 +427,12 @@ func (c *clipboardImage) encodeErr() error {
 	return c.err
 }
 
-func (a *App) reportBackgroundClipboardError(err error) {
+func (a *App) reportBackgroundClipboardError(err error, isHeadless bool) {
 	if err == nil || errors.Is(err, ErrCanceled) {
 		return
 	}
 	writeFallback := func() {
-		if !a.hasHeadlessWindow() {
+		if !isHeadless {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)
 		}
 	}
@@ -419,17 +445,28 @@ func (a *App) reportBackgroundClipboardError(err error) {
 
 // encodeClipboardImage starts off-UI PNG encoding for img, registers ci in
 // a.clipboard.activeImages (when a != nil), and guarantees 1:1 UI-thread
-// removal is enqueued BEFORE ci.done closes.
+// removal is enqueued BEFORE ci.done closes regardless of whether encoding
+// completes or PendingImage.Cancel wins the terminal transition.
 func encodeClipboardImage(a *App, img image.Image) *clipboardImage {
 	ci := &clipboardImage{
 		img:  img,
 		done: make(chan struct{}),
 	}
+	isHeadless := false
 	if a != nil {
+		isHeadless = a.hasHeadlessWindow()
 		if a.clipboard.activeImages == nil {
 			a.clipboard.activeImages = make(map[*clipboardImage]struct{})
 		}
 		a.clipboard.activeImages[ci] = struct{}{}
+		ci.onTerminal = func(next clipImageState, err error) {
+			a.postExternal(func() {
+				delete(a.clipboard.activeImages, ci)
+			})
+			if next == clipImageDone && err != nil {
+				a.reportBackgroundClipboardError(err, isHeadless)
+			}
+		}
 	}
 	go func() {
 		var (
@@ -453,24 +490,7 @@ func encodeClipboardImage(a *App, img image.Image) *clipboardImage {
 			encoded = w.buf.Bytes()
 		}()
 
-		wonDone := false
-		if ci.state.CompareAndSwap(uint32(clipImageEncoding), uint32(clipImageDone)) {
-			ci.png = encoded
-			ci.err = encodeErr
-			wonDone = true
-		}
-		// Enqueue UI-thread removal BEFORE closing ci.done so any caller
-		// synchronizing on <-ci.Done() + Settle/drainExternalPosts observes
-		// len(activeImages) == 0 deterministically.
-		if a != nil {
-			a.postExternal(func() {
-				delete(a.clipboard.activeImages, ci)
-			})
-			if wonDone && encodeErr != nil {
-				a.reportBackgroundClipboardError(encodeErr)
-			}
-		}
-		ci.finishDone()
+		ci.completeTerminal(clipImageDone, encoded, encodeErr)
 	}()
 	return ci
 }
@@ -732,7 +752,7 @@ func (op *clipboardReadOp) finishUI(tok *inboundOwnership[DataPackage], err erro
 		return
 	}
 	op.stopCtxWatch()
-	if err == nil && op.ctx != nil && op.ctx.Err() != nil {
+	if op.ctx != nil && op.ctx.Err() != nil {
 		err = ErrCanceled
 	}
 	if !op.app.canAcceptWindow() || (op.win != nil && op.win.isAsyncUnavailable()) || (op.slot != nil && op.slot.dead.Load()) {
@@ -1200,13 +1220,19 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 	wasEmpty := len(a.clipboard.changeSubs) == 0
 	a.clipboard.changeSubs = append(a.clipboard.changeSubs, clipChangeSub{id: id, fn: fn})
 	if wasEmpty && a.plat != nil && !a.clipboard.watcherAttached {
-		if w, ok := a.plat.(platform.ClipboardWatcher); ok {
-			w.WatchClipboard(a.onPlatformClipboardChanged)
+		plat := a.plat
+		if w, ok := plat.(platform.ClipboardWatcher); ok {
 			a.clipboard.watcherAttached = true
+			w.WatchClipboard(a.onPlatformClipboardChanged)
+			if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 || a.plat != plat {
+				a.clipboard.watcherAttached = false
+				w.WatchClipboard(nil)
+			}
 		}
 	}
 	var unsubOnce sync.Once
 	return func() {
+		checkWriteAllowed(a, "App.OnClipboardChange.unsubscribe")
 		unsubOnce.Do(func() {
 			if !a.canAcceptWindow() {
 				return

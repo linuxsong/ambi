@@ -154,13 +154,13 @@ func fromBridgeClipboardDTO(dto corebridge.ClipboardDataDTO) core.DataPackage {
 
 // SetClipboardText simulates an external application writing plain UTF-8 text
 // (including empty text) to the clipboard, clearing ownership and notifying
-// App.OnClipboardChange subscribers. Nil, zero-value, and closed handles are
-// safe no-ops.
-func (h *Headless) SetClipboardText(text string) {
+// App.OnClipboardChange subscribers. It returns validation errors such as
+// core.ErrDataTooLarge, or an error for nil/zero-value/closed handles.
+func (h *Headless) SetClipboardText(text string) error {
 	if h.isNil() {
-		return
+		return errNilHeadless
 	}
-	_ = h.handle.SetClipboardData(corebridge.ClipboardDataDTO{
+	return h.handle.SetClipboardData(corebridge.ClipboardDataDTO{
 		Text:    text,
 		HasText: true,
 	})

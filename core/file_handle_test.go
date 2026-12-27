@@ -204,12 +204,19 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 	errCh2 := make(chan error, 1)
 	hClose1 := make(chan error, 1)
 	hClose2 := make(chan error, 1)
+	w2CloseEntered := make(chan struct{})
+	hClose2Entered := make(chan struct{})
 
 	go func() { errCh1 <- w2.Close() }()
 	<-renameEntered
-	go func() { errCh2 <- w2.Close() }()
+	go func() {
+		close(w2CloseEntered)
+		errCh2 <- w2.Close()
+	}()
 	go func() { hClose1 <- h2.Close() }()
-	// Wait until h2 enters closing state before launching second concurrent h2.Close().
+	// Wait deterministically for both w2.Close #2 to be launched and h2.Close #1
+	// to enter localFileClosingState before launching concurrent h2.Close #2.
+	<-w2CloseEntered
 	lf2 := h2.(*localFileHandle)
 	for {
 		lf2.mu.Lock()
@@ -220,7 +227,11 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	go func() { hClose2 <- h2.Close() }()
+	go func() {
+		close(hClose2Entered)
+		hClose2 <- h2.Close()
+	}()
+	<-hClose2Entered
 
 	// Neither second w2.Close nor h2.Close may finish before Rename completes!
 	select {
@@ -228,6 +239,8 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 		t.Fatalf("concurrent w2.Close returned before Rename finished: %v", e)
 	case e := <-hClose1:
 		t.Fatalf("h2.Close returned while writer still committing: %v", e)
+	case e := <-hClose2:
+		t.Fatalf("second h2.Close returned while writer still committing: %v", e)
 	default:
 	}
 
@@ -292,6 +305,52 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 	}
 	localFileRemove = origRemove
 
+	// 4b. Linearization barrier (P1-5): while h.Close() is blocked inside
+	// cleanupStagedTemp (localFileRemove), a concurrent w.Close() MUST block on
+	// stagedWriterAborting until cleanup finishes, and once w.Close() returns
+	// fs.ErrClosed the staged temp file MUST already be gone.
+	p4b := filepath.Join(dir, "abort-barrier.txt")
+	h4b := LocalFile(p4b)
+	w4c, err := h4b.OpenWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw4c := w4c.(*localStagedWriter)
+	stagedPath4b := sw4c.tmpPath
+	abortRemoveEntered := make(chan struct{})
+	abortRemoveRelease := make(chan struct{})
+	localFileRemove = func(name string) error {
+		close(abortRemoveEntered)
+		<-abortRemoveRelease
+		return origRemove(name)
+	}
+	h4bCloseDone := make(chan error, 1)
+	w4cCloseDone := make(chan error, 1)
+	go func() { h4bCloseDone <- h4b.Close() }()
+	<-abortRemoveEntered
+	go func() { w4cCloseDone <- w4c.Close() }()
+	// Wait for w4c.Close() to contend on stagedWriterAborting and verify it does
+	// NOT return before cleanup completes.
+	for range 16 {
+		runtime.Gosched()
+	}
+	select {
+	case err := <-w4cCloseDone:
+		t.Fatalf("w4c.Close returned before staged temp cleanup finished: %v", err)
+	default:
+	}
+	close(abortRemoveRelease)
+	if err := <-w4cCloseDone; !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("w4c.Close after abort barrier = %v, want fs.ErrClosed", err)
+	}
+	if _, statErr := os.Stat(stagedPath4b); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("staged temp file %q still exists after w.Close returned fs.ErrClosed: %v", stagedPath4b, statErr)
+	}
+	if err := <-h4bCloseDone; err != nil {
+		t.Fatalf("h4b.Close = %v, want nil", err)
+	}
+	localFileRemove = origRemove
+
 	// 5. OpenWrite racing with h.Close() after CreateTemp cleans up temp and returns fs.ErrClosed.
 	p5 := filepath.Join(dir, "openwrite-race.txt")
 	h5 := LocalFile(p5)
@@ -329,7 +388,7 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 	close(lf6.closeDone)
 	lf6.mu.Unlock()
 
-	// 7. tmp.Close() error path in commitStagedTemp joins closeErr + removeErr cleanly.
+	// 7. tmp.Close() error path in commitStagedTemp joins BOTH closeErr and removeErr via errors.Join.
 	p7 := filepath.Join(dir, "tmp-close-fail.txt")
 	h7 := LocalFile(p7)
 	w7, err := h7.OpenWrite()
@@ -337,9 +396,16 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 		t.Fatal(err)
 	}
 	sw7 := w7.(*localStagedWriter)
-	_ = sw7.tmp.Close() // force second tmp.Close inside commitStagedTemp to fail
-	if err := w7.Close(); err == nil {
-		t.Fatal("w7.Close with pre-closed tmp should fail")
+	_ = sw7.tmp.Close() // force second tmp.Close inside commitStagedTemp to fail with fs.ErrClosed
+	sentinelJoinRemoveErr := errors.New("synthetic join remove failure")
+	localFileRemove = func(name string) error {
+		_ = origRemove(name)
+		return sentinelJoinRemoveErr
+	}
+	w7Err := w7.Close()
+	localFileRemove = origRemove
+	if !errors.Is(w7Err, fs.ErrClosed) || !errors.Is(w7Err, sentinelJoinRemoveErr) {
+		t.Fatalf("w7.Close joined err = %v, want both fs.ErrClosed and %v", w7Err, sentinelJoinRemoveErr)
 	}
 	_ = h7.Close()
 

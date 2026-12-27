@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -92,7 +93,9 @@ func modKeyForCurrentOS() core.Modifiers {
 
 func TestHeadlessClipboardNilAndClosedSafe(t *testing.T) {
 	var nilH *dev.Headless
-	nilH.SetClipboardText("x")
+	if err := nilH.SetClipboardText("x"); err == nil {
+		t.Fatal("nil SetClipboardText must return error")
+	}
 	if err := nilH.SetClipboardData(core.TextPackage("x")); err == nil {
 		t.Fatal("nil SetClipboardData must return error")
 	}
@@ -108,7 +111,9 @@ func TestHeadlessClipboardNilAndClosedSafe(t *testing.T) {
 
 	h := dev.NewHeadless(core.Div())
 	h.Close()
-	h.SetClipboardText("x")
+	if err := h.SetClipboardText("x"); err == nil {
+		t.Fatal("closed SetClipboardText must return error")
+	}
 	if err := h.SetClipboardData(core.TextPackage("x")); err == nil {
 		t.Fatal("closed SetClipboardData must return error")
 	}
@@ -133,8 +138,14 @@ func TestHeadlessClipboardFormatsExternalChangeAndFiles(t *testing.T) {
 	})
 	defer unsub()
 
-	// Empty text via SetClipboardText preserves HasText == true and clears ownership.
-	h.SetClipboardText("")
+	// Empty text via SetClipboardText preserves HasText == true and clears ownership;
+	// oversized text propagates core.ErrDataTooLarge (P2-4).
+	if err := h.SetClipboardText(strings.Repeat("a", (16<<20)+1)); !errors.Is(err, core.ErrDataTooLarge) {
+		t.Fatalf("oversized SetClipboardText = %v, want ErrDataTooLarge", err)
+	}
+	if err := h.SetClipboardText(""); err != nil {
+		t.Fatalf("SetClipboardText(\"\"): %v", err)
+	}
 	if h.App().OwnsClipboard() {
 		t.Fatal("external SetClipboardText must clear OwnsClipboard")
 	}
@@ -160,10 +171,11 @@ func TestHeadlessClipboardFormatsExternalChangeAndFiles(t *testing.T) {
 	}
 	var typedNil *devVirtualFile
 
+	srcImg := makeTestImage().(*image.RGBA)
 	rich := core.DataPackage{
 		Text:  "rich-text",
 		HTML:  "<b>rich</b>",
-		Image: makeTestImage(),
+		Image: srcImg,
 		URLs:  []string{"https://example.com"},
 		Files: []core.FileHandle{nil, typedNil, localH, vf, devValueFileHandle{name: "v"}},
 		Custom: map[string][]byte{
@@ -174,6 +186,8 @@ func TestHeadlessClipboardFormatsExternalChangeAndFiles(t *testing.T) {
 	if err := h.SetClipboardData(rich); err != nil {
 		t.Fatalf("SetClipboardData rich: %v", err)
 	}
+	// Mutating the caller's source image after SetClipboardData must NOT taint internal snapshot (P2-5).
+	srcImg.SetRGBA(0, 0, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	if vf.closed != 0 {
 		t.Fatalf("SetClipboardData must retain caller FileHandle, closed=%d", vf.closed)
 	}
@@ -189,6 +203,17 @@ func TestHeadlessClipboardFormatsExternalChangeAndFiles(t *testing.T) {
 		len(snap.URLs) != 1 || snap.URLs[0] != "https://example.com" ||
 		string(snap.Custom["application/x-ambi-test"]) != "payload" || !snap.Sensitive {
 		t.Fatalf("unexpected rich snapshot: %+v", snap)
+	}
+	// Verify snapshot image retains original red pixel and mutating returned image does NOT taint subsequent reads (P2-5).
+	gotRGBA, ok := snap.Image.(*image.RGBA)
+	if !ok || gotRGBA.RGBAAt(0, 0) != (color.RGBA{R: 255, G: 0, B: 0, A: 255}) {
+		t.Fatalf("snapshot image tainted by source mutation: %T %+v", snap.Image, snap.Image)
+	}
+	gotRGBA.SetRGBA(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	snapAgain := h.ClipboardData()
+	defer func() { _ = snapAgain.Close() }()
+	if againRGBA, ok := snapAgain.Image.(*image.RGBA); !ok || againRGBA.RGBAAt(0, 0) != (color.RGBA{R: 255, G: 0, B: 0, A: 255}) {
+		t.Fatalf("returned image mutation tainted internal snapshot: %T %+v", snapAgain.Image, snapAgain.Image)
 	}
 	if len(snap.Files) != 3 {
 		t.Fatalf("len(snap.Files) = %d, want 3", len(snap.Files))
@@ -348,7 +373,9 @@ func TestHeadlessEditableTextCopyCutPasteEndToEnd(t *testing.T) {
 	}
 
 	// External clipboard update followed by Mod+V pastes asynchronously and settles cleanly.
-	h.SetClipboardText("from-outside")
+	if err := h.SetClipboardText("from-outside"); err != nil {
+		t.Fatalf("SetClipboardText: %v", err)
+	}
 	h.SendKey(core.KeyEvent{Key: "v", Modifiers: mod})
 	h.Settle()
 	if got, _, _, ok := h.FieldText("ed"); !ok || got != "from-outside" {

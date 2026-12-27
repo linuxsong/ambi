@@ -1682,7 +1682,7 @@ func clipboardSnapshotToBridgeDTO(s clipboardSnapshot) corebridge.ClipboardDataD
 		Text:      s.text,
 		HasText:   s.hasText || s.text != "",
 		HTML:      s.html,
-		Image:     s.image,
+		Image:     cloneClipboardImage(s.image),
 		URLs:      slices.Clone(s.urls),
 		Custom:    cloneNonEmptyCustomMap(s.custom),
 		Sensitive: s.sensitive,
@@ -1701,8 +1701,16 @@ func clipboardSnapshotToBridgeDTO(s clipboardSnapshot) corebridge.ClipboardDataD
 	return out
 }
 
+func (hc *headlessCore) checkClipboardWriteAllowed(op string) bool {
+	if hc == nil {
+		return false
+	}
+	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), op)
+	return !hc.isClosed()
+}
+
 func (hc *headlessCore) SetClipboardData(data corebridge.ClipboardDataDTO) error {
-	if hc.isClosed() {
+	if !hc.checkClipboardWriteAllowed("Headless.SetClipboardData") {
 		return errHeadlessClosed
 	}
 	snap, err := clipboardSnapshotFromBridgeDTO(data)
@@ -1715,6 +1723,10 @@ func (hc *headlessCore) SetClipboardData(data corebridge.ClipboardDataDTO) error
 }
 
 func (hc *headlessCore) ClipboardData() corebridge.ClipboardDataDTO {
+	if hc == nil {
+		return corebridge.ClipboardDataDTO{}
+	}
+	checkPeekAllowed(hc.app, "Headless.ClipboardData")
 	if hc.isClosed() || hc.app.clipboard.mem == nil {
 		return corebridge.ClipboardDataDTO{}
 	}
@@ -1722,7 +1734,7 @@ func (hc *headlessCore) ClipboardData() corebridge.ClipboardDataDTO {
 }
 
 func (hc *headlessCore) ClearClipboardExternal() {
-	if hc.isClosed() {
+	if !hc.checkClipboardWriteAllowed("Headless.ClearClipboardExternal") {
 		return
 	}
 	hc.app.clipboard.ensureMem(hc.app).clearExternal()
@@ -1730,21 +1742,21 @@ func (hc *headlessCore) ClearClipboardExternal() {
 }
 
 func (hc *headlessCore) SetClipboardWriteError(err error) {
-	if hc.isClosed() {
+	if !hc.checkClipboardWriteAllowed("Headless.SetClipboardWriteError") {
 		return
 	}
 	hc.app.clipboard.ensureMem(hc.app).writeErr = err
 }
 
 func (hc *headlessCore) EnableAsyncClipboardMode(enabled bool) {
-	if hc.isClosed() {
+	if !hc.checkClipboardWriteAllowed("Headless.EnableAsyncClipboardMode") {
 		return
 	}
 	hc.app.clipboard.ensureMem(hc.app).setAsyncMode(enabled)
 }
 
 func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
-	if hc.isClosed() || hc.app.clipboard.mem == nil {
+	if !hc.checkClipboardWriteAllowed("Headless.SettleAsyncClipboardWrite") || hc.app.clipboard.mem == nil {
 		return false
 	}
 	return hc.app.clipboard.mem.settleAsyncWrite(err)

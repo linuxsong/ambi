@@ -21,6 +21,12 @@ import (
 //
 // Callers own returned handles and must call Close when done. Metadata methods
 // remain readable after Close; OpenRead and OpenWrite return fs.ErrClosed.
+//
+// Custom non-pointer FileHandle value types (struct values rather than pointer
+// receivers) MUST keep Close idempotent and MUST NOT share mutable external
+// destructible state across value copies. If a handle manages shared
+// destructible OS/native state, implement FileHandle with a pointer receiver
+// (or wrap in a reference-counted handle / opt out via WithDispose[T](nil)).
 type FileHandle interface {
 	Name() string
 	MIMEType() string
@@ -58,10 +64,11 @@ type stagedWriterState uint8
 
 const (
 	stagedWriterOpen       stagedWriterState = iota // active, registered in f.active
-	stagedWriterCommitting                          // won f.mu commit slot; holding w.mu across Close + Rename
+	stagedWriterCommitting                          // won f.mu commit slot; running off-lock Close + Rename
+	stagedWriterAborting                            // aborted by f.Close(); running off-lock temp cleanup before done closes
 	stagedWriterCommitted                           // Rename succeeded; closeErr == nil
 	stagedWriterFailed                              // tmp.Close or os.Rename failed; closeErr != nil
-	stagedWriterAborted                             // aborted by f.Close() before commit; closeErr includes fs.ErrClosed
+	stagedWriterAborted                             // cleanup finished after f.Close() abort; closeErr includes fs.ErrClosed
 )
 
 type localFileHandle struct {
@@ -258,19 +265,28 @@ func (f *localFileHandle) Close() error {
 	var errs []error
 	for _, w := range pending {
 		w.mu.Lock()
-		var tmp *os.File
-		var tmpPath string
+		var (
+			tmp       *os.File
+			tmpPath   string
+			abortDone chan struct{}
+		)
 		if w.state == stagedWriterOpen {
 			tmp, tmpPath = w.tmp, w.tmpPath
 			w.tmp, w.tmpPath = nil, ""
-			w.state = stagedWriterAborted
-			w.closeErr = fs.ErrClosed
+			abortDone = make(chan struct{})
+			w.done = abortDone
+			w.state = stagedWriterAborting
 		}
 		w.mu.Unlock()
-		if tmp != nil || tmpPath != "" {
+		if abortDone != nil {
 			if err := cleanupStagedTemp(tmp, tmpPath); err != nil {
 				errs = append(errs, err)
 			}
+			w.mu.Lock()
+			w.state = stagedWriterAborted
+			w.closeErr = fs.ErrClosed
+			close(abortDone)
+			w.mu.Unlock()
 		}
 	}
 
@@ -300,7 +316,7 @@ func (w *localStagedWriter) Close() error {
 	f.mu.Lock()
 	w.mu.Lock()
 	switch w.state {
-	case stagedWriterCommitting:
+	case stagedWriterCommitting, stagedWriterAborting:
 		done := w.done
 		w.mu.Unlock()
 		f.mu.Unlock()

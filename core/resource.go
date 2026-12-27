@@ -202,8 +202,13 @@ type ResourceOption[T any] func(*resourceConfig[T])
 //     omit WithDispose (or pass WithDispose[T](nil) for built-in handle types) or
 //     wrap each transfer in an independent refcounted handle.
 //   - Passing a value pointing to the same live non-zero-sized allocation as the
-//     currently stored Data into Mutate or returning it from fetcher panics
-//     Fail-Fast across all builds WITHOUT closing shared handles.
+//     currently stored Data (or passing a FileHandle container containing
+//     duplicate live non-zero-sized pointer identities) into Mutate or returning
+//     it from fetcher panics Fail-Fast across all builds WITHOUT closing shared
+//     handles. Managed identity checks cover top-level non-zero-sized pointer
+//     identities and comparable value deduplication on close; custom non-pointer
+//     FileHandle value types MUST keep Close idempotent and MUST NOT share
+//     mutable external destructible state across copies (D4469, D4480).
 //   - WithDispose[unsafe.Pointer] is rejected at construction time.
 //
 // Threading and safety contract (Model T1, D4468):
@@ -319,29 +324,53 @@ type livePtrSet struct {
 	overflow map[uintptr]struct{}
 }
 
+func (s *livePtrSet) add(ptr uintptr) (duplicate bool) {
+	if s.overflow != nil {
+		if _, dup := s.overflow[ptr]; dup {
+			return true
+		}
+		s.overflow[ptr] = struct{}{}
+		return false
+	}
+	for i := range s.inlineN {
+		if s.inline[i] == ptr {
+			return true
+		}
+	}
+	if s.inlineN < livePtrInlineCap {
+		s.inline[s.inlineN] = ptr
+		s.inlineN++
+		return false
+	}
+	s.overflow = make(map[uintptr]struct{}, livePtrInlineCap*2)
+	for i := range s.inlineN {
+		s.overflow[s.inline[i]] = struct{}{}
+	}
+	s.overflow[ptr] = struct{}{}
+	return false
+}
+
 func collectLiveFilePtrs(files []FileHandle) livePtrSet {
 	var set livePtrSet
 	for _, h := range files {
-		ptr, ok := liveNonZeroPointer(h)
-		if !ok {
-			continue
+		if ptr, ok := liveNonZeroPointer(h); ok {
+			set.add(ptr)
 		}
-		if set.overflow != nil {
-			set.overflow[ptr] = struct{}{}
-			continue
-		}
-		if set.inlineN < livePtrInlineCap {
-			set.inline[set.inlineN] = ptr
-			set.inlineN++
-			continue
-		}
-		set.overflow = make(map[uintptr]struct{}, len(files))
-		for i := range set.inlineN {
-			set.overflow[set.inline[i]] = struct{}{}
-		}
-		set.overflow[ptr] = struct{}{}
 	}
 	return set
+}
+
+func hasDuplicateLiveFileHandle(files []FileHandle) bool {
+	if len(files) < 2 {
+		return false
+	}
+	var set livePtrSet
+	for _, h := range files {
+		if ptr, ok := liveNonZeroPointer(h); ok && set.add(ptr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *livePtrSet) contains(ptr uintptr) bool {
@@ -909,15 +938,10 @@ func (r *Resource[T]) tracksOwnedIdentity() bool {
 	return r.disposer != nil && (r.trackLivePtr || r.builtinKind >= builtinHandleSlice)
 }
 
-func (r *Resource[T]) sharesLiveOwnedIdentity(cur, incoming T) bool {
-	if r.builtinKind >= builtinHandleSlice {
-		return sharesLiveFileHandle(extractBuiltinFiles(cur), extractBuiltinFiles(incoming))
-	}
-	return sameLiveNonZeroPointer(cur, incoming)
-}
-
-func (r *Resource[T]) hasSameLiveOwnedPtr(incoming T) bool {
-	return r.tracksOwnedIdentity() && r.snap.HasData && r.sharesLiveOwnedIdentity(r.snap.Data, incoming)
+func (r *Resource[T]) hasBuiltinContainerViolation(inFiles []FileHandle) bool {
+	return hasDynamicIncomparableFileHandle(inFiles) ||
+		hasDuplicateLiveFileHandle(inFiles) ||
+		(r.snap.HasData && sharesLiveFileHandle(extractBuiltinFiles(r.snap.Data), inFiles))
 }
 
 func (r *Resource[T]) hasOwnedTransferViolation(incoming T) bool {
@@ -927,10 +951,10 @@ func (r *Resource[T]) hasOwnedTransferViolation(incoming T) bool {
 	if r.trackLivePtr && isUnsafePointerValue(incoming) {
 		return true
 	}
-	if r.builtinKind >= builtinHandleSlice && hasDynamicIncomparableFileHandle(extractBuiltinFiles(incoming)) {
-		return true
+	if r.builtinKind >= builtinHandleSlice {
+		return r.hasBuiltinContainerViolation(extractBuiltinFiles(incoming))
 	}
-	return r.hasSameLiveOwnedPtr(incoming)
+	return r.snap.HasData && sameLiveNonZeroPointer(r.snap.Data, incoming)
 }
 
 func (r *Resource[T]) closeUnsharedFilesOnViolation(incoming []FileHandle) {
@@ -960,8 +984,7 @@ func (r *Resource[T]) checkOwnedTransfer(op string, incoming T) {
 	}
 	if r.builtinKind >= builtinHandleSlice {
 		inFiles := extractBuiltinFiles(incoming)
-		violated := hasDynamicIncomparableFileHandle(inFiles) || (r.snap.HasData && r.sharesLiveOwnedIdentity(r.snap.Data, incoming))
-		if violated {
+		if r.hasBuiltinContainerViolation(inFiles) {
 			closePanic := callRecover(func() {
 				r.closeUnsharedFilesOnViolation(inFiles)
 			})

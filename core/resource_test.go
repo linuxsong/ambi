@@ -2061,35 +2061,68 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 	})
 
 	// 3. sharesLiveFileHandle: partial overlap closes unshared handles only, dynamic incomparable fail-closed,
-	//    zero-sized & comparable value handles 0 false positives, cap=8 inline and cap+1=9 overflow map slow path.
+	//    duplicate incoming container identities fail-fast & close once, zero-sized & comparable value handles
+	//    0 false positives, cap=8 inline and cap+1=9 overflow map migration + cap+2=10 map append slow path.
 	t.Run("TestResourceSharesLiveFileHandleNoFalsePositive", func(t *testing.T) {
-		// Exact inline cap (8) and cap+1 (9) map slow path boundary tests (D3612).
+		// Exact inline cap (8): stays on stack buffer (overflow == nil).
 		inline8 := make([]FileHandle, livePtrInlineCap)
 		for i := range inline8 {
 			inline8[i] = &testFileHandle{name: "in8"}
 		}
+		set8 := collectLiveFilePtrs(inline8)
+		if set8.overflow != nil || set8.inlineN != livePtrInlineCap {
+			t.Fatalf("cap=8 expected stack storage (overflow=%v inlineN=%d)", set8.overflow != nil, set8.inlineN)
+		}
 		if sharesLiveFileHandle(inline8, []FileHandle{&testFileHandle{name: "fresh"}}) {
 			t.Fatal("cap=8 non-overlapping reported shared")
 		}
-		if !sharesLiveFileHandle(inline8, []FileHandle{inline8[livePtrInlineCap-1]}) {
+		if !sharesLiveFileHandle(inline8, []FileHandle{inline8[0]}) || !sharesLiveFileHandle(inline8, []FileHandle{inline8[livePtrInlineCap-1]}) {
 			t.Fatal("cap=8 overlapping missed match")
 		}
 
+		// Exact cap+1 (9): triggers inline-to-map migration and preserves ALL first 8 items + 9th item!
+		overflow9 := make([]FileHandle, livePtrInlineCap+1)
+		for i := range overflow9 {
+			overflow9[i] = &testFileHandle{name: "ov9"}
+		}
+		set9 := collectLiveFilePtrs(overflow9)
+		if set9.overflow == nil || len(set9.overflow) != livePtrInlineCap+1 {
+			t.Fatalf("cap+1=9 expected overflow map len=9, got overflow=%v len=%d", set9.overflow != nil, len(set9.overflow))
+		}
+		for i := range overflow9 {
+			if !sharesLiveFileHandle(overflow9, []FileHandle{overflow9[i]}) {
+				t.Fatalf("cap+1=9 migrated map missed item[%d]", i)
+			}
+		}
+		if sharesLiveFileHandle(overflow9, []FileHandle{&testFileHandle{name: "fresh9"}}) {
+			t.Fatal("cap+1=9 non-overlapping reported shared")
+		}
+
+		// cap+2 (10) exercises steady-state overflow != nil append + duplicate detection on overflow map.
 		overflow10 := make([]FileHandle, livePtrInlineCap+2)
 		for i := range overflow10 {
 			overflow10[i] = &testFileHandle{name: "ov10"}
 		}
-		if sharesLiveFileHandle(overflow10, []FileHandle{&testFileHandle{name: "fresh"}}) {
-			t.Fatal("cap+2=10 non-overlapping reported shared")
+		if hasDuplicateLiveFileHandle(overflow10) {
+			t.Fatal("distinct 10-element slice reported duplicate")
 		}
-		if !sharesLiveFileHandle(overflow10, []FileHandle{overflow10[livePtrInlineCap+1]}) {
-			t.Fatal("cap+2=10 overlapping missed match on overflow map")
+		if !hasDuplicateLiveFileHandle(append(slices.Clone(overflow10), overflow10[0])) {
+			t.Fatal("11-element slice with duplicate in overflow map missed duplicate")
+		}
+		if hasDuplicateLiveFileHandle([]FileHandle{overflow10[0]}) {
+			t.Fatal("1-element slice reported duplicate")
+		}
+		if !hasDuplicateLiveFileHandle([]FileHandle{inline8[0], inline8[0]}) {
+			t.Fatal("2-element inline duplicate missed")
 		}
 		// Empty and zero-sized / value-only containers never trigger false positives.
 		z1, z2 := &zeroSizedFileHandle{}, &zeroSizedFileHandle{}
 		v1 := comparableValueFileHandle{id: 7}
 		if sharesLiveFileHandle(nil, inline8) || sharesLiveFileHandle([]FileHandle{z1, v1}, []FileHandle{z2, v1}) {
 			t.Fatal("zero-sized or comparable value handles produced false positive")
+		}
+		if hasDuplicateLiveFileHandle([]FileHandle{z1, z2, v1, v1}) {
+			t.Fatal("zero-sized or comparable value handles triggered duplicate live pointer false positive")
 		}
 		if unsharedIncomingFiles(nil, nil) != nil {
 			t.Fatal("unsharedIncomingFiles(nil, nil) != nil")
@@ -2194,13 +2227,34 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 			t.Fatalf("after active fetch dyn violation: h1=%d dyn=%d phase=%v", h1.closedCnt.Load(), fetchDynClosed.Load(), res.Peek().Phase)
 		}
 
+		// Incoming container with duplicate live pointer identities fails fast AND closes each unshared handle exactly once (P1-6).
+		hDupIn := &testFileHandle{name: "dup-in"}
+		if pv := callRecover(func() {
+			res.Mutate([]FileHandle{hDupIn, hDupIn})
+		}); !isUncatchablePanic(pv) {
+			t.Fatalf("duplicate incoming Mutate panic = %T (%v), want uncatchable", pv, pv)
+		}
+		if hDupIn.closedCnt.Load() != 1 || h1.closedCnt.Load() != 0 {
+			t.Fatalf("duplicate incoming close counts: hDupIn=%d h1=%d, want 1/0", hDupIn.closedCnt.Load(), h1.closedCnt.Load())
+		}
+		// Overwrite [h1] with fresh [hNext], verify overwrite closes h1 once, then zero-sized/value, then unmount closes once.
+		hNext := &testFileHandle{name: "next"}
+		res.Mutate([]FileHandle{hNext})
+		if h1.closedCnt.Load() != 1 || hNext.closedCnt.Load() != 0 {
+			t.Fatalf("overwrite close counts: h1=%d hNext=%d, want 1/0", h1.closedCnt.Load(), hNext.closedCnt.Load())
+		}
 		// Zero-sized pointer and comparable value handle replacement succeeds with 0 false positives.
 		res.Mutate([]FileHandle{z1, v1})
-		if h1.closedCnt.Load() != 1 {
-			t.Fatalf("previous h1 not disposed on clean Mutate: %d", h1.closedCnt.Load())
+		if hNext.closedCnt.Load() != 1 {
+			t.Fatalf("previous hNext not disposed on clean Mutate: %d", hNext.closedCnt.Load())
 		}
-		res.Mutate([]FileHandle{z2, v1}) // zero-sized + comparable value MUST NOT false-positive!
+		hUnmount := &testFileHandle{name: "unmount"}
+		res.Mutate([]FileHandle{z2, v1, hUnmount}) // zero-sized + comparable value MUST NOT false-positive!
 		hc.Close()
+		if h1.closedCnt.Load() != 1 || hNext.closedCnt.Load() != 1 || hUnmount.closedCnt.Load() != 1 {
+			t.Fatalf("final close counts: h1=%d hNext=%d hUnmount=%d, want 1/1/1",
+				h1.closedCnt.Load(), hNext.closedCnt.Load(), hUnmount.closedCnt.Load())
+		}
 
 		// Direct closeUnsharedFilesOnViolation with r.app == nil (non-mounted edge).
 		hNoApp := &testFileHandle{name: "noapp"}

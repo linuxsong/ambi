@@ -66,11 +66,16 @@ func TestEditableTextAsyncPasteAfterCommittedFrame(t *testing.T) {
 	if st.PeekText() != "" {
 		t.Fatalf("second undo text = %q, want empty", st.PeekText())
 	}
+	hc.Settle()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("incremental verify error: %v", err)
+	}
+	assertNoVerifyErr(t, hc)
 }
 
 func TestEditableTextAsyncPasteBlockedByInactiveOrHidden(t *testing.T) {
 	mod := modKeyForOS(runtime.GOOS)
-	for _, mode := range []string{"inactive", "hidden", "readonly", "focus_change", "onpaste_edit", "onpaste_swap_readonly", "read_error", "read_canceled", "empty_no_hastext", "invalid_utf8", "filter_reject", "filter_err"} {
+	for _, mode := range []string{"inactive", "hidden", "readonly", "readonly_roundtrip", "focus_change", "onpaste_edit", "onpaste_swap_readonly", "read_error", "read_canceled", "empty_no_hastext", "invalid_utf8", "filter_reject", "filter_err"} {
 		t.Run(mode, func(t *testing.T) {
 			st := NewTextFieldState("base")
 			readOnly := NewState(false)
@@ -126,6 +131,14 @@ func TestEditableTextAsyncPasteBlockedByInactiveOrHidden(t *testing.T) {
 				readOnly.Set(true)
 				hc.SettleSync()
 				plat.heldDone(platform.ClipboardData{Text: "X", HasText: true}, nil)
+			case "readonly_roundtrip":
+				// P1-7: ReadOnly false -> true -> false round-trip bumps pasteEpoch
+				// so in-flight async paste from before the toggle is silently discarded.
+				readOnly.Set(true)
+				hc.SettleSync()
+				readOnly.Set(false)
+				hc.SettleSync()
+				plat.heldDone(platform.ClipboardData{Text: "STALE_RO", HasText: true}, nil)
 			case "focus_change":
 				hc.Focus(uint64(otherID))
 				hc.SettleSync()
@@ -177,6 +190,9 @@ func TestEditableTextAsyncPasteBlockedByInactiveOrHidden(t *testing.T) {
 				if st.PeekText() != "base" {
 					t.Fatalf("mode %s text = %q, want base", mode, st.PeekText())
 				}
+			}
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("mode %s incremental verify error: %v", mode, err)
 			}
 		})
 	}
@@ -237,6 +253,10 @@ func TestEditableTextAsyncPasteInvalidatedByArrowKeyAndSelectAll(t *testing.T) {
 			if st.PeekText() != beforeText {
 				t.Fatalf("action %s failed to invalidate in-flight paste: got %q want %q", action, st.PeekText(), beforeText)
 			}
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("action %s incremental verify error: %v", action, err)
+			}
+			assertNoVerifyErr(t, hc)
 		})
 	}
 }
@@ -301,6 +321,10 @@ func TestEditableTextPasteCancelledOnEditorOrComponentUnmount(t *testing.T) {
 			if siblingGot != "sib-alive" || st.PeekText() != "x" || hc.win.async.pending.Load() != 0 {
 				t.Fatalf("%s unmount result: sib=%q text=%q pending=%d", unmountKind, siblingGot, st.PeekText(), hc.win.async.pending.Load())
 			}
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("%s incremental verify error: %v", unmountKind, err)
+			}
+			assertNoVerifyErr(t, hc)
 		})
 	}
 }
@@ -480,6 +504,16 @@ func TestWindowDeliverPasteQueueInactiveOnPasteAndEmptyHasText(t *testing.T) {
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	hc.win.finishPasteInputDispatch(true)  // dispatchDepth == 1 -> early return
 	hc.win.finishPasteInputDispatch(false) // dispatchDepth == 0, !completed -> wakeIfPendingDeferredWork
+	hc.Settle()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("deliverPaste incremental verify error: %v", err)
+	}
+	assertNoVerifyErr(t, hc)
+
+	// Closed window deliverPaste is a safe UI-thread no-op (after checkUIThread).
+	closedHC := newEditableTestHC(Div(), nil, 200, 120, 1, LayoutDirectionLeftToRight, true)
+	closedHC.Close()
+	closedHC.win.deliverPaste(textPasteData("closed"))
 }
 
 func TestEditableTextCopyAndCutTransactions(t *testing.T) {
@@ -561,24 +595,49 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 		t.Fatalf("Undo after async Cut text = %q, want world", st.PeekText())
 	}
 
-	// Verify direct isCutCommitStillValid inside an active input dispatch when
-	// target node is missing or its bound TextFieldState no longer matches.
+	// P1-8: Exercise isCutCommitStillValid and applyEditablePasteInsert inside a
+	// real active input dispatch with concrete zero-side-effect assertions so both
+	// mismatched-state and missing/non-editable target branches are genuinely hit.
+	textBefore := st.PeekText()
+	errsBefore := len(hc.Errors())
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	if hc.win.isCutCommitStillValid(NodeID(999999), st, preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
-		t.Fatal("isCutCommitStillValid must reject non-existent node")
+		t.Fatal("isCutCommitStillValid must reject non-focused/non-existent targetID")
 	}
 	if hc.win.isCutCommitStillValid(edID, NewTextFieldState("other"), preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
 		t.Fatal("isCutCommitStillValid must reject mismatched TextFieldState")
 	}
-	hc.win.finishPasteInputDispatch(true)
-	// Verify applyEditablePasteInsert returns cleanly when node is missing.
+	otherState := NewTextFieldState("mismatch")
+	hc.win.applyEditablePastePayload(hc.win.pipeline.tree, edID, otherState, "x", hc.win.focus.activeEdit.pasteEpoch, otherState.pasteEditRev, hc.win.focus.pendingSeq)
 	hc.win.applyEditablePasteInsert(hc.win.pipeline.tree, NodeID(999999), "x")
+	hc.win.finishPasteInputDispatch(true)
+	if st.PeekText() != textBefore || len(hc.Errors()) != errsBefore {
+		t.Fatalf("missing/mismatched guard checks had side effects: text=%q->%q errs=%d->%d", textBefore, st.PeekText(), errsBefore, len(hc.Errors()))
+	}
+	// Focus a non-editable Div node so w.focus.nodeID == otherID passes the focus
+	// check and resolveLiveEditable(otherID) == nil hits !isWritableEditableForState(nil, st).
+	hc.Focus(uint64(otherID))
+	hc.Settle()
+	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	if hc.win.isCutCommitStillValid(otherID, st, preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
+		t.Fatal("isCutCommitStillValid must reject focused non-editable node")
+	}
+	hc.win.finishPasteInputDispatch(true)
+	if st.PeekText() != textBefore || len(hc.Errors()) != errsBefore {
+		t.Fatalf("non-editable node guard check had side effects: text=%q errs=%d", st.PeekText(), len(hc.Errors()))
+	}
+
 	// Verify dispatchPasteSync returns false when prepareDiscreteInput fails (inactive window).
 	hc.win.setActive(false)
 	if hc.win.dispatchPasteSync(platform.PasteData{}) || hc.win.dispatchAsyncPasteSync(&pendingAsyncPaste{}) {
 		t.Fatal("inactive dispatchPasteSync/dispatchAsyncPasteSync should return false")
 	}
 	hc.win.setActive(true)
+	hc.Settle()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("Copy/Cut incremental verify error: %v", err)
+	}
+	assertNoVerifyErr(t, hc)
 	if errors.Is(ErrCanceled, ErrUnavailable) {
 		t.Fatal("sentinel errors must be distinct")
 	}

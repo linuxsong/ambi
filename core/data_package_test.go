@@ -48,6 +48,22 @@ func (o oversizedImage) ColorModel() color.Model { return color.RGBAModel }
 func (o oversizedImage) Bounds() image.Rectangle { return image.Rect(0, 0, o.w, o.h) }
 func (o oversizedImage) At(int, int) color.Color { return color.RGBA{} }
 
+type countedComparableValueHandle struct {
+	id     int
+	closed *atomic.Int32
+}
+
+func (h countedComparableValueHandle) Name() string                       { return "cmp" }
+func (h countedComparableValueHandle) MIMEType() string                   { return "text/plain" }
+func (h countedComparableValueHandle) Size() int64                        { return 0 }
+func (h countedComparableValueHandle) Path() string                       { return "" }
+func (h countedComparableValueHandle) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
+func (h countedComparableValueHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
+func (h countedComparableValueHandle) Close() error {
+	h.closed.Add(1)
+	return nil
+}
+
 func TestDataPackageConstructorsFormatsAndCloseIsolation(t *testing.T) {
 	// Empty DataPackage and FilesPackage(nil) are empty; TextPackage("") is NOT empty.
 	if !(DataPackage{}).IsEmpty() || (DataPackage{}).Formats() != 0 {
@@ -107,6 +123,17 @@ func TestDataPackageConstructorsFormatsAndCloseIsolation(t *testing.T) {
 	}
 	if hP1.closedCnt.Load() != 1 || hP2.closedCnt.Load() != 1 || hTail.closedCnt.Load() != 1 {
 		t.Fatalf("panic isolation missed handle close: %d %d %d", hP1.closedCnt.Load(), hP2.closedCnt.Load(), hTail.closedCnt.Load())
+	}
+
+	// Duplicate handles (both pointer and comparable value identities) are deduplicated on Close (P1-6).
+	hDup := &testFileHandle{name: "dup"}
+	var cmpClosed atomic.Int32
+	vDup := countedComparableValueHandle{id: 42, closed: &cmpClosed}
+	if err := FilesPackage(hDup, hDup, vDup, vDup).Close(); err != nil {
+		t.Fatalf("duplicate Close err = %v", err)
+	}
+	if hDup.closedCnt.Load() != 1 || cmpClosed.Load() != 1 {
+		t.Fatalf("duplicate Close counts = (ptr=%d, val=%d), want 1/1", hDup.closedCnt.Load(), cmpClosed.Load())
 	}
 }
 

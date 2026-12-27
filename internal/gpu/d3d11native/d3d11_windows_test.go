@@ -1825,25 +1825,28 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 	})
 
 	// 3. Single-op full-cover replacement (same offset/bpr, wider & taller) keeps len(readbackOps)==1.
+	rbCov := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 1024})
+	defer dev.ReleaseBuffer(rbCov)
 	encCov1 := dev.CreateCommandEncoder()
 	dev.CopyTextureToBuffer(encCov1,
 		webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Buffer: rbSingle, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 256}},
+		webgpu.BufferCopy{Buffer: rbCov, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 256}},
 		webgpu.Extent3D{Width: 2, Height: 1, DepthOrArrayLayers: 1})
 	dev.Submit(dev.Finish(encCov1))
 	dev.mu.Lock()
-	prevCov := rbSingleRes.readbackOps[0].stagingTex
+	rbCovRes, _ := dev.lookupBufferLocked(rbCov)
+	prevCov := rbCovRes.readbackOps[0].stagingTex
 	dev.mu.Unlock()
 	encCov2 := dev.CreateCommandEncoder()
 	dev.CopyTextureToBuffer(encCov2,
 		webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Buffer: rbSingle, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 256}},
+		webgpu.BufferCopy{Buffer: rbCov, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 256}},
 		webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
 	dev.Submit(dev.Finish(encCov2))
 	dev.mu.Lock()
-	if len(rbSingleRes.readbackOps) != 1 || rbSingleRes.readbackOps[0].stagingTex == prevCov {
+	if len(rbCovRes.readbackOps) != 1 || rbCovRes.readbackOps[0].stagingTex == prevCov {
 		dev.mu.Unlock()
-		t.Fatalf("expected full-cover replacement to keep 1 new stagingTex, len=%d", len(rbSingleRes.readbackOps))
+		t.Fatalf("expected full-cover replacement to keep 1 new stagingTex, len=%d", len(rbCovRes.readbackOps))
 	}
 	dev.mu.Unlock()
 
@@ -1889,6 +1892,65 @@ func TestCopyTexToBufValidationAndMultiRegionReadback(t *testing.T) {
 		}
 		if !bytes.Equal(data, wantBuf) {
 			t.Fatalf("multi-region + collapsed cpuBacking mismatch")
+		}
+	})
+
+	// Fault paths: multi-region MapRead failure and >=16 collapse failure release locks/handles cleanly.
+	t.Run("multi_region_map_and_collapse_failure", func(t *testing.T) {
+		var failMap bool
+		fDev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32 {
+				if failMap && mapType == d3d11MapRead {
+					return hrOutOfMemory
+				}
+				return ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+			},
+		})
+		fTex := fDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopySource, Size: webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer fDev.ReleaseTexture(fTex)
+		fRB := fDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 16 * 256})
+		defer fDev.ReleaseBuffer(fRB)
+		for i := range 16 {
+			e := fDev.CreateCommandEncoder()
+			fDev.CopyTextureToBuffer(e,
+				webgpu.TextureCopy{Texture: fTex},
+				webgpu.BufferCopy{Buffer: fRB, Layout: webgpu.TextureDataLayout{Offset: uint64(i * 256), BytesPerRow: 256}},
+				webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+			fDev.Submit(fDev.Finish(e))
+		}
+		failMap = true
+		var readErr error
+		fDev.MapRead(fRB, 0, 512, func(_ []byte, err error) { readErr = err })
+		if readErr == nil {
+			t.Fatal("expected multi-region MapRead failure")
+		}
+		// Reset device fault on a fresh device to exercise collapseReadbackOpsLocked failure.
+		cDev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32 {
+				if mapType == d3d11MapRead {
+					return hrOutOfMemory
+				}
+				return ctxMap(ctx, res, subres, mapType, mapFlags, mapped)
+			},
+		})
+		cTex := cDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopySource, Size: webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer cDev.ReleaseTexture(cTex)
+		cRB := cDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 17 * 256})
+		defer cDev.ReleaseBuffer(cRB)
+		for i := range 17 {
+			e := cDev.CreateCommandEncoder()
+			cDev.CopyTextureToBuffer(e,
+				webgpu.TextureCopy{Texture: cTex},
+				webgpu.BufferCopy{Buffer: cRB, Layout: webgpu.TextureDataLayout{Offset: uint64(i * 256), BytesPerRow: 256}},
+				webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+			cDev.Submit(cDev.Finish(e))
+		}
+		if cDev.Fault() == nil {
+			t.Fatal("expected collapseReadbackOpsLocked failure on 17th copy")
 		}
 	})
 }

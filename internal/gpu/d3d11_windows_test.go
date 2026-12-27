@@ -615,37 +615,33 @@ func buildD3D11ComparisonScenes(t *testing.T) []struct {
 			tol:    1,
 			format: webgpu.TextureFormatRGBA8Unorm,
 			build: func(_ *testing.T) *scene.Scene {
-				// 270 distinct transformed/translucent layers force layerViews > 64 KiB (270 * 256 B = 69120 B).
-				const cols, rows = 18, 15
+				// 270 nested layers produce 270 distinct depth pages (270 * 256 B = 69120 B > 64 KiB),
+				// exercising chunk 0 (pages 1..256) and chunk 1 (pages 257..270) through Context.
+				const depth = 270
 				var sc scene.Scene
-				sc.Reset(cols*10, rows*10, scene.Color{R: 0.05, G: 0.07, B: 0.1, A: 1})
-				for r := range rows {
-					for col := range cols {
-						idx := r*cols + col
-						bx, by := float32(col*10+1), float32(r*10+1)
-						sc.PushLayer(scene.Layer{
-							Bounds:  scene.Rect{X: bx, Y: by, W: 8, H: 8},
-							Opacity: 0.5 + 0.4*float32(idx%5)/4.0,
-							Scale:   1,
-						})
-						sc.AddQuad(scene.Quad{
-							Bounds: scene.Rect{X: bx, Y: by, W: 8, H: 8},
-							Fill: scene.Color{
-								R: 0.2 + 0.7*float32(col)/float32(cols-1),
-								G: 0.2 + 0.7*float32(r)/float32(rows-1),
-								B: 0.25 + 0.6*float32(idx%7)/6.0,
-								A: 1,
-							},
-						})
-						sc.PopLayer()
-					}
+				sc.Reset(48, 48, scene.Color{R: 0.05, G: 0.07, B: 0.1, A: 1})
+				for range depth {
+					sc.PushLayer(scene.Layer{
+						Bounds:  scene.Rect{X: 4, Y: 4, W: 40, H: 40},
+						Opacity: 0.999,
+						Scale:   1,
+					})
+				}
+				sc.AddQuad(scene.Quad{
+					Bounds: scene.Rect{X: 10, Y: 10, W: 28, H: 28},
+					Fill:   scene.Color{R: 0.9, G: 0.35, B: 0.2, A: 1},
+					Radii:  scene.UniformRadii(6),
+				})
+				for range depth {
+					sc.PopLayer()
 				}
 				return &sc
 			},
 			check: func(t *testing.T, d3dCtx *Context) {
 				t.Helper()
-				if size := d3dCtx.activeSlot().layerViews.size; size <= 65536 {
-					t.Fatalf("expected layerViews buffer > 65536 B to exercise multi-chunk path, got %d", size)
+				if len(d3dCtx.pages) <= 256 || d3dCtx.activeSlot().layerViews.size <= 65536 {
+					t.Fatalf("expected >256 pages and layerViews > 65536 B, got pages=%d size=%d",
+						len(d3dCtx.pages), d3dCtx.activeSlot().layerViews.size)
 				}
 			},
 		},
@@ -669,6 +665,11 @@ func TestD3D11MatchesWGPUOffscreenPixels(t *testing.T) {
 			}
 			if scSpec.check != nil {
 				scSpec.check(t, d3dCtx)
+			}
+			if scSpec.name == "LayerViewsOver64KiB" {
+				if center := d3dImg.RGBAAt(24, 24); center.R < 150 {
+					t.Fatalf("LayerViewsOver64KiB center pixel (24,24)=%v, want non-background orange/red", center)
+				}
 			}
 			d, at := maxDiff(wgpuImg, d3dImg)
 			t.Logf("%s: max per-channel diff = %d at %v", scSpec.name, d, at)

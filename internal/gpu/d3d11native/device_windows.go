@@ -666,7 +666,7 @@ func (d *Device) recordFault(err error) {
 	d.healthState.CompareAndSwap(uint32(healthHealthy), uint32(healthFaulted))
 	d.faultMu.Lock()
 	if d.fault == nil {
-		d.fault = err
+		d.fault = webgpu.WrapStage(webgpu.StageDevice, err)
 	}
 	d.faultMu.Unlock()
 }

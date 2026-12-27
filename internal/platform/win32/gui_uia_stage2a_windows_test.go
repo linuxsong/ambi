@@ -1153,9 +1153,10 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 		t.Fatalf("stale slot/focus actions dispatched: actions=%v values=%v", asyncOptHandler.actions, asyncOptHandler.values)
 	}
 
-	// 7e. R3 P1-1: Pending unmaterialized tree (rootChanged==true) still coalesces
-	// consecutive Select()+AddToSelection() on the same rootSeq, and a subsequent
-	// SetAccessibility bumps rootSeq to unlock immediately.
+	// 7e. R3/R4 P1-1: Pending unmaterialized tree (rootChanged==true) coalesces
+	// consecutive Select()+AddToSelection() on the same rootSeq, keeps that guard
+	// intact when the same rootSeq is materialized via claimChild, and unlocks on
+	// the next SetAccessibility rootSeq bump.
 	pendingToggleTree := func(label string) *platform.AXNode {
 		return &platform.AXNode{
 			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
@@ -1172,17 +1173,27 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 	asyncOptHandler.actions = nil
 	pOptRec := b.tree.nodes[uiaNodeKey{id: "popt"}]
 	pOptNode := &uiaBridgeNode{bridge: b, rec: pOptRec}
-	// Queue Select()+AddToSelection() against a new unmaterialized rootSeq (rootChanged==true).
+	// Queue Select #1 against a new unmaterialized rootSeq (rootChanged==true),
+	// materialize that exact same v2 tree, then queue AddToSelection #2.
 	w.SetAccessibility(pendingToggleTree("v2"))
 	if hr := pOptNode.selectionItemSelect(); hr != 0 {
 		t.Fatalf("pending Select #1 hr=%#x", hr)
 	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 1 || asyncOptHandler.actions[0] != "popt:toggle" {
+		t.Fatalf("pending Select #1 unexpected dispatch: %v", asyncOptHandler.actions)
+	}
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	if gotRec := b.tree.nodes[uiaNodeKey{id: "popt"}]; gotRec != pOptRec {
+		t.Fatalf("expected claimChild to reuse popt record across v2 materialization")
+	}
 	if hr := pOptNode.selectionItemAddToSelection(); hr != 0 {
-		t.Fatalf("pending AddToSelection #2 hr=%#x", hr)
+		t.Fatalf("materialized AddToSelection #2 hr=%#x", hr)
 	}
 	p.runPosted()
 	if len(asyncOptHandler.actions) != 1 || asyncOptHandler.actions[0] != "popt:toggle" {
-		t.Fatalf("pending tree failed to coalesce double Select/Add: %v", asyncOptHandler.actions)
+		t.Fatalf("same-seq materialization bypassed fallback coalescing: %v", asyncOptHandler.actions)
 	}
 	// Bumping rootSeq via another SetAccessibility immediately unlocks the next Select.
 	w.SetAccessibility(pendingToggleTree("v3"))
@@ -1194,18 +1205,31 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 		t.Fatalf("rootSeq bump did not unlock Select: %v", asyncOptHandler.actions)
 	}
 
-	// 7f. R3 P2-2: Pending focusChanged aligns windowFocused with w.axFocused()
-	// and falls back knownFocusedFieldID to act.key.id when targetIsFocus.
+	// 7f. R4 P1-2 & P2-2: Compose checks use the latest pending tree focus target
+	// (ctx.targetIsFocus) on dequeue and align inbound windowFocused with w.axFocused().
+	pendingFocusTree := func(focusID string) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 480, H: 360, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "btn", Role: "button", Label: "Go", Actions: []string{"press", "focus"}, Focused: focusID == "btn", X: 10, Y: 10, W: 80, H: 28, Checked: -1},
+				{ID: "ed", Role: "textfield", Label: "Name", Value: "init", Actions: []string{"set_value", "focus"}, Focused: focusID == "ed", X: 10, Y: 48, W: 180, H: 28, Checked: -1},
+				{ID: "ed2", Role: "textfield", Label: "Other", Value: "init2", Actions: []string{"set_value", "focus"}, Focused: focusID == "ed2", X: 10, Y: 88, W: 180, H: 28, Checked: -1},
+			},
+		}
+	}
+	prevIMEFocused := w.ime.focused
 	w.h = h
 	w.ime.field, w.ime.id = false, ""
-	h.focused = ""
-	w.SetAccessibility(h.buildTree())
+	// Case 1: materialized focus is named "btn", pending tree switches focus to composing "ed" -> must block.
+	w.SetAccessibility(pendingFocusTree("btn"))
 	p.axFlushPosted = false
 	p.flushAccessibility()
+	if b.tree.focusKey.id != "btn" {
+		t.Fatalf("expected materialized focus btn, got %q", b.tree.focusKey.id)
+	}
 	edRecPending := b.tree.nodes[uiaNodeKey{id: "ed"}]
-	b.postAction(edRecPending, uiaPendingAction{intent: uiaIntentSetValue, value: "blocked-pending-focus"})
-	h.focused = "ed"
-	w.SetAccessibility(h.buildTree())
+	b.postAction(edRecPending, uiaPendingAction{intent: uiaIntentSetValue, value: "blocked-btn-to-ed"})
+	w.SetAccessibility(pendingFocusTree("ed"))
 	h.values = nil
 	h.composing = true
 	b.focused = false
@@ -1213,12 +1237,62 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 	w.ax.focusChanged = true
 	p.runPosted()
 	if len(h.values) != 0 {
-		t.Fatalf("pending focusChanged failed to guard composing SetValue: %v", h.values)
+		t.Fatalf("pending focus switch btn->ed failed to guard composing SetValue: %v", h.values)
+	}
+	// Case 2: materialized focus is "ed" -> inbound valueSetValue honors pending focusChanged;
+	// pending tree switching focus to "ed2" unblocks SetValue on unfocused "ed".
+	w.ax.focusChanged = false
+	h.composing = false
+	w.SetAccessibility(pendingFocusTree("ed"))
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	if b.tree.focusKey.id != "ed" {
+		t.Fatalf("expected materialized focus ed, got %q", b.tree.focusKey.id)
+	}
+	edRecPending = b.tree.nodes[uiaNodeKey{id: "ed"}]
+	h.composing = true
+	b.focused = false
+	w.ime.focused = true
+	w.ax.focusChanged = true
+	if hr := (&uiaBridgeNode{bridge: b, rec: edRecPending}).valueSetValue("blocked-inbound-pending-focus", true); hr != uiaEInvalidOperation {
+		t.Fatalf("inbound valueSetValue under pending focusChanged hr=%#x, want INVALIDOPERATION", hr)
+	}
+	b.postAction(edRecPending, uiaPendingAction{intent: uiaIntentSetValue, value: "allowed-ed-to-ed2"})
+	w.SetAccessibility(pendingFocusTree("ed2"))
+	h.values = nil
+	p.runPosted()
+	if len(h.values) != 1 || h.values[0] != "ed=allowed-ed-to-ed2" {
+		t.Fatalf("pending focus switch ed->ed2 wrongly blocked unfocused ed SetValue: %v", h.values)
 	}
 	h.composing = false
 	w.ax.focusChanged = false
+	w.ime.focused = prevIMEFocused
 	b.focused = true
 	w.h = h
+
+	// 7g. R4 P2-1: Backoff-period A -> B -> A focus flips coalesce to one latest FocusChanged event.
+	w.SetAccessibility(pendingFocusTree("ed"))
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	b.SetFocused(false)
+	b.SetFocused(true)
+	b.Update()
+	b.SetRoot(pendingFocusTree("ed2"))
+	b.Update()
+	b.SetRoot(pendingFocusTree("ed"))
+	b.Update()
+	var queuedFocus []*uiaNodeRecord
+	for _, ev := range b.eventQueue {
+		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+			queuedFocus = append(queuedFocus, ev.sender)
+		}
+	}
+	if wantSender := b.tree.nodes[uiaNodeKey{id: "ed"}]; len(queuedFocus) != 1 || queuedFocus[0] != wantSender {
+		t.Fatalf("A->B->A focus flips queued %d FocusChanged events (senders=%v, want [%v])", len(queuedFocus), queuedFocus, wantSender)
+	}
+	if blocked := w.flushUIAEvents(b); blocked || b.hasEvents() {
+		t.Fatalf("A->B->A FocusChanged drain unexpected: blocked=%v hasEvents=%v", blocked, b.hasEvents())
+	}
 
 	// 8. Reentrant close inside enterUI TextState returns ELEMENTNOTAVAILABLE.
 	w.SetAccessibility(h.buildTree())

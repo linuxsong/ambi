@@ -518,6 +518,7 @@ func (b *uiaBridge) Update() {
 	if b.state == uiaBridgeActive && b.focused {
 		target := b.tree.focusTarget()
 		if target != nil && target.runtimeID != b.lastNotifiedFocusRID {
+			b.dropQueuedFocusEvents()
 			b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
 				kind:            uiaEventAutomation,
 				eventID:         uiaEventIDFocusChanged,
@@ -860,8 +861,10 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 			return
 		}
 		if axplan.IsTextFieldLike(liveSrc) {
-			knownID := b.knownFocusedFieldIDFor(windowFocused)
-			if knownID == "" && windowFocused && ctx.targetIsFocus {
+			knownID := ""
+			if w.ime.field && w.ime.id != "" {
+				knownID = w.ime.id
+			} else if windowFocused && ctx.targetIsFocus {
 				knownID = act.key.id
 			}
 			if w.isIMETargetComposing(act.key.id) || axplan.TargetIsComposing(act.key.id, w.h, knownID) {
@@ -1316,8 +1319,12 @@ func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
 		p := w.p
 		if p != nil && !w.closed && !p.shuttingDown && !p.dead && !p.ffiTripped() &&
 			!w.inFrame && p.uiBusy == 0 && !p.axFlushing && w.h != nil {
+			windowFocused := b.focused
+			if w.ax != nil && w.ax.focusChanged {
+				windowFocused = w.axFocused()
+			}
 			p.enterUI()
-			composing := axplan.TargetIsComposing(rec.key.id, w.h, b.knownFocusedFieldID())
+			composing := axplan.TargetIsComposing(rec.key.id, w.h, b.knownFocusedFieldIDFor(windowFocused))
 			p.leaveUI()
 			if w.closed || b.state != uiaBridgeActive || rec.retired || w.ax == nil || w.ax.adapter != b {
 				return hrUIAElementNotAvailable

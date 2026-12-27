@@ -1053,8 +1053,6 @@ func (s *uiaBuildState) claimChild(key uiaNodeKey, isAnon, anonChanged bool, new
 		old.children = old.children[:0]
 		old.selContainer = nil
 		old.selectedCount = 0
-		old.inflightFallbackIntent = 0
-		old.inflightFallbackGen = 0
 		if prevP := s.prevParents[old]; prevP != nil && prevP != parent {
 			s.movedNodes = append(s.movedNodes, uiaMoveRecord{node: old, oldParent: prevP})
 		}

@@ -1356,15 +1356,21 @@ type TextLine struct {
 	ClusterX, ClusterWidth []float32
 }
 
-// AXTextTargetHandler optionally validates a text write after it has been
-// posted back to the UI thread. The target must still be the focused
-// editable self-drawn field and it must not be composing.
+// AXTextTargetHandler optionally validates a focused offset-based text write
+// (ReplaceText or SelectText) after it has been posted back to the UI thread.
+// The target must still be the focused editable self-drawn field and it must
+// not be composing. Whole-value writes via AXValueHandler do not require focus
+// and are not gated by AXTextTarget.
 type AXTextTargetHandler interface {
 	AXTextTarget(id string) bool
 }
 
-// AXValueHandler optionally sets a semantic node's value. Values include
-// plain text and the decimal representation of numeric controls.
+// AXValueHandler optionally sets a semantic node's whole value. Values include
+// plain text, editable combobox text, date/color values, and the decimal
+// representation of numeric controls. AXSetValue applies to any non-Secure
+// writable node advertising "set_value" without requiring focus; it rejects
+// only Secure fields (defense in depth) and a focused target currently in IME
+// composition (MarkStart >= 0).
 type AXValueHandler interface {
 	AXSetValue(id, value string)
 }

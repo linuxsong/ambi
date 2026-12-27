@@ -49,13 +49,13 @@ func lifecycle(calls []webgputest.Call) []string {
 func TestDeviceSurfaceRecovery(t *testing.T) {
 	success := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
 	for _, tc := range []struct {
-		name          string
-		status        webgpu.SurfaceStatus
-		before, after []string
+		name   string
+		status webgpu.SurfaceStatus
+		before []string
 	}{
-		{"outdated", webgpu.SurfaceStatusOutdated, []string{"CurrentTexture", "ReleaseTexture", "ConfigureSurface"}, nil},
-		{"lost", webgpu.SurfaceStatusLost, []string{"CurrentTexture", "ReleaseTexture", "UnconfigureSurface", "ReleaseSurface", "CreateSurface", "ConfigureSurface"}, nil},
-		{"suboptimal", webgpu.SurfaceStatusSuboptimal, nil, []string{"ConfigureSurface"}},
+		{"outdated", webgpu.SurfaceStatusOutdated, []string{"CurrentTexture", "ReleaseTexture", "ConfigureSurface"}},
+		{"lost", webgpu.SurfaceStatusLost, []string{"CurrentTexture", "ReleaseTexture", "UnconfigureSurface", "ReleaseSurface", "CreateSurface", "ConfigureSurface"}},
+		{"suboptimal", webgpu.SurfaceStatusSuboptimal, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, d := recordingContext(t)
@@ -66,7 +66,7 @@ func TestDeviceSurfaceRecovery(t *testing.T) {
 			if err := s.Render(surfaceFrame(), nil); err != nil {
 				t.Fatal(err)
 			}
-			want := slices.Concat(tc.before, success, tc.after)
+			want := slices.Concat(tc.before, success)
 			if got := lifecycle(d.Calls); !slices.Equal(got, want) {
 				t.Fatalf("surface calls %v, want %v", got, want)
 			}
@@ -74,10 +74,24 @@ func TestDeviceSurfaceRecovery(t *testing.T) {
 				t.Fatalf("surface changed from %d to %d", initial, s.nativeHandle())
 			}
 			if tc.status == webgpu.SurfaceStatusSuboptimal {
+				if !s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+					t.Fatalf("suboptimal recovery state = %+v, want pending=true suboptimalSeen=true", s.recovery)
+				}
+				// Deferred reconfigure runs at the start of the next Render (before prepare/acquire).
+				d.Acquisitions = []webgputest.Acquisition{{Status: tc.status}}
+				d.Calls = nil
+				wantNext := slices.Concat([]string{"ConfigureSurface"}, success)
+				if err := s.Render(surfaceFrame(), nil); err != nil || !slices.Equal(lifecycle(d.Calls), wantNext) {
+					t.Fatalf("second suboptimal: %v, %v (want %v)", err, lifecycle(d.Calls), wantNext)
+				}
+				if s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+					t.Fatalf("after deferred reconfigure state = %+v, want pending=false suboptimalSeen=true", s.recovery)
+				}
+				// Repeated suboptimal within the same episode skips reconfiguration.
 				d.Acquisitions = []webgputest.Acquisition{{Status: tc.status}}
 				d.Calls = nil
 				if err := s.Render(surfaceFrame(), nil); err != nil || !slices.Equal(lifecycle(d.Calls), success) {
-					t.Fatalf("second suboptimal: %v, %v", err, lifecycle(d.Calls))
+					t.Fatalf("third suboptimal: %v, %v", err, lifecycle(d.Calls))
 				}
 			}
 		})
@@ -341,6 +355,7 @@ type hookDevice struct {
 	onConfigure      func(webgpu.Surface, webgpu.SurfaceConfiguration)
 	onRelease        func(webgpu.Surface)
 	onPresent        func(webgpu.Surface)
+	afterPresent     func(webgpu.Surface)
 	lostOnly         bool
 }
 
@@ -385,7 +400,11 @@ func (h *hookDevice) Present(s webgpu.Surface) webgpu.SurfaceStatus {
 	if h.onPresent != nil {
 		h.onPresent(s)
 	}
-	return h.Device.Present(s)
+	st := h.Device.Present(s)
+	if h.afterPresent != nil {
+		h.afterPresent(s)
+	}
+	return st
 }
 
 func TestSurfaceSuboptimalPresentRevokedSkipsReconfigure(t *testing.T) {
@@ -395,8 +414,6 @@ func TestSurfaceSuboptimalPresentRevokedSkipsReconfigure(t *testing.T) {
 	dev := &hookDevice{
 		Device: base,
 		onPresent: func(webgpu.Surface) {
-			// Revoke right as Present finishes so the post-Present Suboptimal
-			// reconfigure check must see the revocation and skip ConfigureSurface.
 			revoked = true
 		},
 	}
@@ -409,20 +426,51 @@ func TestSurfaceSuboptimalPresentRevokedSkipsReconfigure(t *testing.T) {
 	s := recordingSurface(t, c, 32, 32)
 	base.Acquisitions = []webgputest.Acquisition{{Status: webgpu.SurfaceStatusSuboptimal, WithTexture: true}}
 	base.Calls = nil
-	s.SetNextValidator(func() bool {
-		return !revoked
-	})
-
 	if err := s.Render(surfaceFrame(), nil); err != nil {
-		t.Fatalf("Suboptimal Render with post-Present revocation returned %v, want nil", err)
+		t.Fatalf("Suboptimal Render returned %v, want nil", err)
 	}
 	got := lifecycle(base.Calls)
 	want := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
 	if !slices.Equal(got, want) {
-		t.Fatalf("calls after post-Present revocation = %v, want %v (must not call ConfigureSurface)", got, want)
+		t.Fatalf("frame 1 calls = %v, want %v (deferred reconfigure must not run at frame end)", got, want)
 	}
-	if s.recovery.suboptimalSeen {
-		t.Fatal("expected suboptimalSeen reset when reconfigure skipped due to revocation")
+	if !s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+		t.Fatalf("frame 1 state = %+v, want pending=true suboptimalSeen=true", s.recovery)
+	}
+
+	// Next Render sees revocation before deferred reconfigure and preserves reconfigurePending.
+	base.Calls = nil
+	s.SetNextValidator(func() bool { return !revoked })
+	if err := s.Render(surfaceFrame(), nil); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoked deferred reconfigure returned %v, want ErrRevoked", err)
+	}
+	if got := lifecycle(base.Calls); len(got) != 0 {
+		t.Fatalf("unexpected native calls on revoked deferred reconfigure: %v", got)
+	}
+	if !s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+		t.Fatalf("revoked deferred reconfigure lost state: %+v", s.recovery)
+	}
+
+	// Once valid again, the deferred reconfigure runs before CurrentTexture and clears reconfigurePending.
+	// A Suboptimal frame keeps suboptimalSeen true; a subsequent double-Optimal clears it.
+	base.Acquisitions = []webgputest.Acquisition{{Status: webgpu.SurfaceStatusSuboptimal}}
+	base.Calls = nil
+	if err := s.Render(surfaceFrame(), nil); err != nil {
+		t.Fatalf("recovered Render returned %v, want nil", err)
+	}
+	wantRecovered := slices.Concat([]string{"ConfigureSurface"}, want)
+	if got := lifecycle(base.Calls); !slices.Equal(got, wantRecovered) {
+		t.Fatalf("recovered calls = %v, want %v", got, wantRecovered)
+	}
+	if s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+		t.Fatalf("recovered state = %+v, want pending=false suboptimalSeen=true", s.recovery)
+	}
+	base.Calls = nil
+	if err := s.Render(surfaceFrame(), nil); err != nil {
+		t.Fatalf("double-optimal Render returned %v, want nil", err)
+	}
+	if s.recovery.reconfigurePending || s.recovery.suboptimalSeen {
+		t.Fatalf("double-optimal state = %+v, want pending=false suboptimalSeen=false", s.recovery)
 	}
 	if len(base.Violations) != 0 {
 		t.Fatalf("strict violations: %v", base.Violations)
@@ -1102,4 +1150,337 @@ func TestSurfaceRecreateCapabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSurfacePresentNonFatalAndRecoveryLoop(t *testing.T) {
+	t.Run("optimal_acquire_outdated_present_circuit_breaks_across_same_size_configure", func(t *testing.T) {
+		c, d := recordingContext(t)
+		s := recordingSurface(t, c, 32, 32)
+		d.PresentStatus = webgpu.SurfaceStatusOutdated
+
+		for i := range maxSurfaceFailures {
+			d.Calls = nil
+			err := s.Render(surfaceFrame(), nil)
+			if !errors.Is(err, ErrSkipped) || errors.Is(err, ErrOccluded) {
+				t.Fatalf("iter %d: err = %v, want ErrSkipped", i, err)
+			}
+			if s.Abandoned() || !s.recovery.reconfigurePending || s.recovery.failures != i+1 {
+				t.Fatalf("iter %d: abandoned=%v recovery=%+v", i, s.Abandoned(), s.recovery)
+			}
+			want := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+			if i > 0 {
+				want = slices.Concat([]string{"ConfigureSurface"}, want)
+			}
+			if got := lifecycle(d.Calls); !slices.Equal(got, want) {
+				t.Fatalf("iter %d: calls = %v, want %v", i, got, want)
+			}
+			// Same-size Configure must remain a strict no-op without resetting recovery.
+			if err := s.Configure(32, 32); err != nil {
+				t.Fatalf("same-size Configure: %v", err)
+			}
+			if s.recovery.failures != i+1 || !s.recovery.reconfigurePending {
+				t.Fatalf("same-size Configure mutated recovery: %+v", s.recovery)
+			}
+		}
+
+		// Fourth consecutive Outdated present must break the loop with StageSurface error.
+		d.Calls = nil
+		err := s.Render(surfaceFrame(), nil)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+			t.Fatalf("4th Outdated err = %v, want StageSurface", err)
+		}
+		if s.Abandoned() {
+			t.Fatal("non-fatal Outdated circuit breaker must not abandon surface")
+		}
+		if !slices.Contains(lifecycle(d.Calls), "ReleaseTexture") {
+			t.Fatalf("expected ReleaseTexture on Outdated error: %v", lifecycle(d.Calls))
+		}
+		if len(d.Violations) != 0 {
+			t.Fatalf("strict violations: %v", d.Violations)
+		}
+	})
+
+	t.Run("resize_absorbs_pending_and_zero_configure_resets_recovery", func(t *testing.T) {
+		c, d := recordingContext(t)
+		s := recordingSurface(t, c, 32, 32)
+		d.PresentStatus = webgpu.SurfaceStatusOutdated
+		if err := s.Render(surfaceFrame(), nil); !errors.Is(err, ErrSkipped) {
+			t.Fatalf("expected ErrSkipped, got %v", err)
+		}
+		if !s.recovery.reconfigurePending || s.recovery.failures != 1 {
+			t.Fatalf("unexpected recovery state: %+v", s.recovery)
+		}
+
+		// New size absorbs reconfigurePending cleanly without rebuilding at 32x32.
+		d.PresentStatus = webgpu.SurfaceStatusOptimal
+		d.Calls = nil
+		if err := s.Configure(64, 48); err != nil {
+			t.Fatal(err)
+		}
+		if s.recovery != (surfaceRecovery{}) {
+			t.Fatalf("resize did not reset recovery: %+v", s.recovery)
+		}
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatal(err)
+		}
+		wantTrace := []string{"ConfigureSurface", "CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+		if got := lifecycle(d.Calls); !slices.Equal(got, wantTrace) {
+			t.Fatalf("resize+Render trace = %v, want %v", got, wantTrace)
+		}
+		for _, call := range d.Calls {
+			if call.Method == "ConfigureSurface" {
+				cfg := call.Descriptor.(webgpu.SurfaceConfiguration)
+				if cfg.Width != 64 || cfg.Height != 48 {
+					t.Fatalf("ConfigureSurface size = %dx%d, want 64x48", cfg.Width, cfg.Height)
+				}
+			}
+		}
+
+		// Configure(0, 0) revoked leaves recovery intact; allowed clears recovery.
+		s.recovery = surfaceRecovery{failures: 2, suboptimalSeen: true, reconfigurePending: true}
+		s.SetNextValidator(func() bool { return false })
+		if err := s.Configure(0, 0); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("revoked Configure(0,0) = %v, want ErrRevoked", err)
+		}
+		if s.recovery.failures != 2 || !s.recovery.reconfigurePending {
+			t.Fatalf("revoked Configure(0,0) cleared recovery: %+v", s.recovery)
+		}
+		if err := s.Configure(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if s.recovery != (surfaceRecovery{}) {
+			t.Fatalf("Configure(0,0) did not reset recovery: %+v", s.recovery)
+		}
+	})
+
+	t.Run("present_suboptimal_end_to_end", func(t *testing.T) {
+		c, d := recordingContext(t)
+		s := recordingSurface(t, c, 32, 32)
+		d.PresentStatus = webgpu.SurfaceStatusSuboptimal
+		d.Calls = nil
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatalf("Present(Suboptimal) = %v, want nil", err)
+		}
+		if s.Abandoned() || !s.recovery.suboptimalSeen || !s.recovery.reconfigurePending {
+			t.Fatalf("unexpected state after Present(Suboptimal): abandoned=%v recovery=%+v", s.Abandoned(), s.recovery)
+		}
+		want := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+		if got := lifecycle(d.Calls); !slices.Equal(got, want) {
+			t.Fatalf("frame 1 calls = %v, want %v", got, want)
+		}
+
+		// Frame 2 reconfigures once before acquire; repeated Present(Suboptimal) stays quiet.
+		d.Calls = nil
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := lifecycle(d.Calls); !slices.Equal(got, slices.Concat([]string{"ConfigureSurface"}, want)) {
+			t.Fatalf("frame 2 calls = %v", got)
+		}
+		if s.recovery.reconfigurePending || !s.recovery.suboptimalSeen {
+			t.Fatalf("frame 2 recovery = %+v", s.recovery)
+		}
+		d.Calls = nil
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := lifecycle(d.Calls); !slices.Equal(got, want) {
+			t.Fatalf("frame 3 calls = %v, want no reconfigure", got)
+		}
+
+		// Double Optimal clears suboptimalSeen.
+		d.PresentStatus = webgpu.SurfaceStatusOptimal
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if s.recovery.suboptimalSeen || s.recovery.reconfigurePending {
+			t.Fatalf("double Optimal did not reset suboptimalSeen: %+v", s.recovery)
+		}
+	})
+
+	t.Run("present_non_fatal_statuses_healthy_fault_and_device_lost", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			status  webgpu.SurfaceStatus
+			wantErr error
+		}{
+			{"occluded", webgpu.SurfaceStatusOccluded, ErrOccluded},
+			{"timeout", webgpu.SurfaceStatusTimeout, ErrSkipped},
+			{"outdated", webgpu.SurfaceStatusOutdated, ErrSkipped},
+		} {
+			t.Run(tc.name+"_healthy", func(t *testing.T) {
+				c, d := recordingContext(t)
+				s := recordingSurface(t, c, 32, 32)
+				d.PresentStatus = tc.status
+				d.Calls = nil
+				err := s.Render(surfaceFrame(), nil)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if s.Abandoned() {
+					t.Fatal("non-fatal status must not abandon surface")
+				}
+				want := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+				if got := lifecycle(d.Calls); !slices.Equal(got, want) {
+					t.Fatalf("calls = %v, want %v", got, want)
+				}
+				if len(d.Violations) != 0 {
+					t.Fatalf("strict violations: %v", d.Violations)
+				}
+			})
+
+			t.Run(tc.name+"_with_fault", func(t *testing.T) {
+				base := webgputest.New()
+				base.Strict = true
+				dev := &hookDevice{
+					Device: base,
+					afterPresent: func(webgpu.Surface) {
+						base.InjectFault(errors.New("validation fault during present"))
+					},
+				}
+				c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				s := recordingSurface(t, c, 32, 32)
+				base.PresentStatus = tc.status
+				err = s.Render(surfaceFrame(), nil)
+				if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+					t.Fatalf("err = %v, want StageDevice", err)
+				}
+				if errors.Is(err, ErrSkipped) {
+					t.Fatalf("faulted present must not return ErrSkipped: %v", err)
+				}
+			})
+
+			t.Run(tc.name+"_with_device_lost_upgrades_defer", func(t *testing.T) {
+				base := webgputest.New()
+				base.Strict = true
+				dev := &hookDevice{Device: base}
+				dev.afterPresent = func(webgpu.Surface) {
+					// Keep Fault() nil so case Occluded/Timeout/Outdated returns
+					// ErrOccluded/ErrSkipped and hits defer's errors.Is(retErr, ErrSkipped).
+					dev.lostOnly = true
+				}
+				c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					dev.lostOnly = false
+					c.Close()
+				}()
+				s := recordingSurface(t, c, 32, 32)
+				base.PresentStatus = tc.status
+				base.Calls = nil
+				err = s.Render(surfaceFrame(), nil)
+				if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDeviceLost {
+					t.Fatalf("err = %v, want StageDeviceLost", err)
+				}
+				if errors.Is(err, ErrSkipped) || errors.Is(err, ErrOccluded) || errors.Is(err, ErrRevoked) {
+					t.Fatalf("DeviceLost upgrade leaked skipped sentinel: %v", err)
+				}
+				if !s.Abandoned() {
+					t.Fatal("expected surface abandoned when DeviceLost observed with acquired texture")
+				}
+				if got := lifecycle(base.Calls); slices.Contains(got, "ReleaseTexture") || !slices.Contains(got, "ReleaseTextureView") {
+					t.Fatalf("calls = %v, want ReleaseTextureView without ReleaseTexture", got)
+				}
+				if len(base.Violations) != 0 {
+					t.Fatalf("strict violations: %v", base.Violations)
+				}
+			})
+		}
+	})
+
+	t.Run("present_optimal_and_suboptimal_with_fault_preserve_failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status webgpu.SurfaceStatus
+		}{
+			{"optimal", webgpu.SurfaceStatusOptimal},
+			{"suboptimal", webgpu.SurfaceStatusSuboptimal},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := webgputest.New()
+				base.Strict = true
+				dev := &hookDevice{
+					Device: base,
+					afterPresent: func(webgpu.Surface) {
+						base.InjectFault(errors.New("validation fault during presented frame"))
+					},
+				}
+				c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				s := recordingSurface(t, c, 32, 32)
+				s.recovery.failures = 2
+				base.PresentStatus = tc.status
+				err = s.Render(surfaceFrame(), nil)
+				if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+					t.Fatalf("status %d err = %v, want StageDevice", tc.status, err)
+				}
+				if s.recovery.failures != 2 || s.recovery.reconfigurePending {
+					t.Fatalf("status %d faulted present mutated recovery: %+v, want failures=2 pending=false", tc.status, s.recovery)
+				}
+				if len(base.Violations) != 0 {
+					t.Fatalf("strict violations: %v", base.Violations)
+				}
+			})
+		}
+	})
+
+	t.Run("present_lost_and_unknown_abandon_and_skip_release_texture", func(t *testing.T) {
+		for _, status := range []webgpu.SurfaceStatus{webgpu.SurfaceStatusLost, webgpu.SurfaceStatus(99)} {
+			c, d := recordingContext(t)
+			s := recordingSurface(t, c, 32, 32)
+			d.PresentStatus = status
+			d.Calls = nil
+			err := s.Render(surfaceFrame(), nil)
+			if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+				t.Fatalf("status %d err = %v, want StageSurface", status, err)
+			}
+			if !s.Abandoned() {
+				t.Fatalf("status %d did not abandon surface", status)
+			}
+			want := []string{"CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView"}
+			if got := lifecycle(d.Calls); !slices.Equal(got, want) {
+				t.Fatalf("status %d calls = %v, want %v", status, got, want)
+			}
+		}
+	})
+
+	t.Run("recreate_checks_device_lost_before_clearing_handle", func(t *testing.T) {
+		base := webgputest.New()
+		base.Strict = true
+		dev := &hookDevice{Device: base}
+		c, err := NewContextWithQuota(dev, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			dev.lostOnly = false
+			c.Close()
+		}()
+		s := recordingSurface(t, c, 32, 32)
+		origHandle := s.nativeHandle()
+		base.Calls = nil
+		dev.lostOnly = true
+		err = s.recreate(nil)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDeviceLost {
+			t.Fatalf("recreate err = %v, want StageDeviceLost", err)
+		}
+		if s.nativeHandle() != origHandle {
+			t.Fatalf("recreate cleared handle on DeviceLost: got %d, want %d", s.nativeHandle(), origHandle)
+		}
+		if got := lifecycle(base.Calls); len(got) != 0 {
+			t.Fatalf("recreate touched native device while DeviceLost: %v", got)
+		}
+		if len(base.Violations) != 0 {
+			t.Fatalf("strict violations: %v", base.Violations)
+		}
+	})
 }

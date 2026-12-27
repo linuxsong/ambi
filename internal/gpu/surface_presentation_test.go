@@ -32,8 +32,7 @@ func (b *recordingPresentationBinder) CancelAcquire(submitID uint64) {
 
 type presentationOrderDevice struct {
 	*webgputest.Device
-	binder        *recordingPresentationBinder
-	presentStatus webgpu.SurfaceStatus
+	binder *recordingPresentationBinder
 }
 
 func (d *presentationOrderDevice) CurrentTexture(s webgpu.Surface) (webgpu.Texture, webgpu.SurfaceStatus) {
@@ -44,18 +43,25 @@ func (d *presentationOrderDevice) CurrentTexture(s webgpu.Surface) (webgpu.Textu
 
 func (d *presentationOrderDevice) Present(s webgpu.Surface) webgpu.SurfaceStatus {
 	d.binder.events = append(d.binder.events, fmt.Sprintf("present:%d", d.binder.pending))
-	if d.presentStatus != 0 {
-		st := d.presentStatus
-		d.presentStatus = 0
-		return st
-	}
 	return d.Device.Present(s)
+}
+
+func newStrictPresentationDevice(t *testing.T, binder *recordingPresentationBinder) *presentationOrderDevice {
+	t.Helper()
+	base := webgputest.New()
+	base.Strict = true
+	t.Cleanup(func() {
+		if len(base.Violations) != 0 {
+			t.Errorf("strict violations: %v", base.Violations)
+		}
+	})
+	return &presentationOrderDevice{Device: base, binder: binder}
 }
 
 func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 	t.Run("normal frame binds before acquire and clears on exit", func(t *testing.T) {
 		binder := &recordingPresentationBinder{}
-		dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+		dev := newStrictPresentationDevice(t, binder)
 		ctx, err := NewContext(dev)
 		if err != nil {
 			t.Fatal(err)
@@ -94,7 +100,7 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				binder := &recordingPresentationBinder{}
-				dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+				dev := newStrictPresentationDevice(t, binder)
 				dev.Acquisitions = []webgputest.Acquisition{{Status: tc.status}}
 				ctx, err := NewContext(dev)
 				if err != nil {
@@ -132,7 +138,7 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 
 	t.Run("outdated retry rebinds before second acquire", func(t *testing.T) {
 		binder := &recordingPresentationBinder{}
-		dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+		dev := newStrictPresentationDevice(t, binder)
 		dev.Acquisitions = []webgputest.Acquisition{{Status: webgpu.SurfaceStatusOutdated}}
 		ctx, err := NewContext(dev)
 		if err != nil {
@@ -160,7 +166,7 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 
 	t.Run("validator revocation skips prepare and clears safely", func(t *testing.T) {
 		binder := &recordingPresentationBinder{}
-		dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+		dev := newStrictPresentationDevice(t, binder)
 		ctx, err := NewContext(dev)
 		if err != nil {
 			t.Fatal(err)
@@ -183,11 +189,24 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 		if len(binder.events) != 0 {
 			t.Fatalf("events = %v, want empty (must not bind or cancel 99 before revoked check)", binder.events)
 		}
+
+		// Revoking a deferred reconfigure at Render entry also emits zero binder events and keeps reconfigurePending.
+		surf.recovery.reconfigurePending = true
+		dev.Calls = nil
+		surf.SetNextFrame(100)
+		surf.SetNextValidator(func() bool { return false })
+		if err := surf.Render(&scene.Scene{}, nil); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("deferred reconfigure revoked err = %v, want ErrRevoked", err)
+		}
+		if len(binder.events) != 0 || len(lifecycle(dev.Calls)) != 0 || !surf.recovery.reconfigurePending {
+			t.Fatalf("revoked deferred reconfigure = events:%v calls:%v pending:%v, want empty/empty/true",
+				binder.events, lifecycle(dev.Calls), surf.recovery.reconfigurePending)
+		}
 	})
 
 	t.Run("present fault cancels acquired unpresented binding", func(t *testing.T) {
 		binder := &recordingPresentationBinder{}
-		dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+		dev := newStrictPresentationDevice(t, binder)
 		ctx, err := NewContext(dev)
 		if err != nil {
 			t.Fatal(err)
@@ -203,13 +222,99 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 		}
 
 		surf.SetNextFrame(55)
-		dev.presentStatus = webgpu.SurfaceStatusLost
+		dev.PresentStatus = webgpu.SurfaceStatusLost
 		if err := surf.Render(&scene.Scene{}, nil); err == nil {
 			t.Fatal("expected present failure")
 		}
 		want := []string{"prepare:55", "acquire:55", "present:0", "cancel:55"}
 		if !slices.Equal(binder.events, want) {
 			t.Fatalf("events = %v, want %v", binder.events, want)
+		}
+	})
+
+	t.Run("present non-fatal statuses cancel acquired unpresented binding", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status webgpu.SurfaceStatus
+			want   error
+		}{
+			{name: "occluded", status: webgpu.SurfaceStatusOccluded, want: ErrOccluded},
+			{name: "timeout", status: webgpu.SurfaceStatusTimeout, want: ErrSkipped},
+			{name: "outdated", status: webgpu.SurfaceStatusOutdated, want: ErrSkipped},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				binder := &recordingPresentationBinder{}
+				dev := newStrictPresentationDevice(t, binder)
+				dev.PresentStatus = tc.status
+				ctx, err := NewContext(dev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ctx.Close()
+
+				surf, err := ctx.NewSurface(platform.SurfaceTarget{Binder: binder})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := surf.Configure(64, 64); err != nil {
+					t.Fatal(err)
+				}
+
+				surf.SetNextFrame(66)
+				if err := surf.Render(&scene.Scene{}, nil); !errors.Is(err, tc.want) {
+					t.Fatalf("Render err = %v, want %v", err, tc.want)
+				}
+				want := []string{"prepare:66", "acquire:66", "present:0", "cancel:66"}
+				if !slices.Equal(binder.events, want) {
+					t.Fatalf("events = %v, want %v", binder.events, want)
+				}
+				if surf.Abandoned() {
+					t.Fatal("non-fatal Present status must not abandon surface")
+				}
+			})
+		}
+	})
+
+	t.Run("present suboptimal marks presented and defers reconfigure before next prepare", func(t *testing.T) {
+		binder := &recordingPresentationBinder{}
+		dev := newStrictPresentationDevice(t, binder)
+		dev.PresentStatus = webgpu.SurfaceStatusSuboptimal
+		ctx, err := NewContext(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.Close()
+
+		surf, err := ctx.NewSurface(platform.SurfaceTarget{Binder: binder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := surf.Configure(64, 64); err != nil {
+			t.Fatal(err)
+		}
+
+		surf.SetNextFrame(88)
+		if err := surf.Render(&scene.Scene{}, nil); err != nil {
+			t.Fatalf("Render err = %v, want nil", err)
+		}
+		want1 := []string{"prepare:88", "acquire:88", "present:0"}
+		if !slices.Equal(binder.events, want1) {
+			t.Fatalf("frame 1 events = %v, want %v", binder.events, want1)
+		}
+		dev.Calls = nil
+		binder.events = nil
+		dev.PresentStatus = webgpu.SurfaceStatusOptimal
+		surf.SetNextFrame(89)
+		if err := surf.Render(&scene.Scene{}, nil); err != nil {
+			t.Fatalf("frame 2 Render err = %v, want nil", err)
+		}
+		want2 := []string{"prepare:89", "acquire:89", "present:0"}
+		if !slices.Equal(binder.events, want2) {
+			t.Fatalf("frame 2 events = %v, want %v", binder.events, want2)
+		}
+		want2Trace := []string{"ConfigureSurface", "CurrentTexture", "Submit", "ReleaseCommandBuffer", "Present", "ReleaseTextureView", "ReleaseTexture"}
+		if got := lifecycle(dev.Calls); !slices.Equal(got, want2Trace) {
+			t.Fatalf("frame 2 lifecycle = %v, want %v", got, want2Trace)
 		}
 	})
 
@@ -230,6 +335,12 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 
 func TestSurfaceAcquireStallThreshold(t *testing.T) {
 	dev := webgputest.New()
+	dev.Strict = true
+	t.Cleanup(func() {
+		if len(dev.Violations) != 0 {
+			t.Errorf("strict violations: %v", dev.Violations)
+		}
+	})
 	ctx, err := NewContext(dev)
 	if err != nil {
 		t.Fatal(err)

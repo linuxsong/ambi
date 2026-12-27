@@ -95,12 +95,18 @@ func (d *Device) Present(surface webgpu.Surface) webgpu.SurfaceStatus {
 	if tr := d.live[uint64(r.current)]; tr != nil {
 		tr.texRetired = true
 	}
-	if d.PresentStatus != 0 && d.PresentStatus != webgpu.SurfaceStatusOptimal {
+	switch d.PresentStatus {
+	case 0, webgpu.SurfaceStatusOptimal, webgpu.SurfaceStatusSuboptimal,
+		webgpu.SurfaceStatusOccluded, webgpu.SurfaceStatusTimeout, webgpu.SurfaceStatusOutdated:
+		r.current = 0
+		if d.PresentStatus == 0 {
+			return webgpu.SurfaceStatusOptimal
+		}
+		return d.PresentStatus
+	default:
 		d.abandon(surface, r)
 		return d.PresentStatus
 	}
-	r.current = 0
-	return webgpu.SurfaceStatusOptimal
 }
 
 func (d *Device) ReleaseSurface(surface webgpu.Surface) {

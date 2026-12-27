@@ -70,32 +70,36 @@ type mappedReadNode struct {
 // testRuntimeHooks lets in-package fault-injection tests exercise cold error
 // branches (D3612) while keeping the nil-pointer production hot path allocation-free.
 type testRuntimeHooks struct {
-	queryFactory6       func(factory uintptr) (uintptr, uint32)
-	queryDevice5        func(dev uintptr, iid *windows.GUID, out *uintptr) uint32
-	checkFeatureSupport func(dev uintptr, feature uint32, data unsafe.Pointer, size uint32) uint32
-	checkFormatSupport  func(dev uintptr, format uint32, support *uint32) uint32
-	createBlendState    func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
-	createBuffer        func(dev uintptr, desc *d3d11BufferDesc, initData *d3d11SubresourceData, out *uintptr) uint32
-	createTexture2D     func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
-	mapResource         func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
-	unmapResource       func(ctx, res uintptr, subres uint32)
-	fenceSignal         func(ctx4, fence uintptr, val uint64) uint32
-	fenceSetEvent       func(fence uintptr, val uint64, ev uintptr) uint32
-	fenceCompleted      func(fence uintptr) uint64
-	waitForEvent        func(ev uintptr, timeoutMS uint32) (uint32, error)
-	getRemovedReason    func(dev uintptr) uint32
+	queryFactory6         func(factory uintptr) (uintptr, uint32)
+	queryDevice5          func(dev uintptr, iid *windows.GUID, out *uintptr) uint32
+	registerDeviceRemoved func(dev4 uintptr, ev windows.Handle, cookie *uint32) uint32
+	checkFeatureSupport   func(dev uintptr, feature uint32, data unsafe.Pointer, size uint32) uint32
+	checkFormatSupport    func(dev uintptr, format uint32, support *uint32) uint32
+	createBlendState      func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
+	createBuffer          func(dev uintptr, desc *d3d11BufferDesc, initData *d3d11SubresourceData, out *uintptr) uint32
+	createTexture2D       func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
+	mapResource           func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
+	unmapResource         func(ctx, res uintptr, subres uint32)
+	fenceSignal           func(ctx4, fence uintptr, val uint64) uint32
+	fenceSetEvent         func(fence uintptr, val uint64, ev uintptr) uint32
+	fenceCompleted        func(fence uintptr) uint64
+	setEvent              func(ev windows.Handle) error
+	waitForMultiple       func(handles []windows.Handle, timeoutMS uint32) (uint32, error)
+	getRemovedReason      func(dev uintptr) uint32
 }
 
-// Device implements webgpu.RenderDevice synchronously (K=1) over Direct3D 11.
-// Stage 1B deliberately does not implement SurfaceDevice, SubmissionTracker,
-// or DeviceEpochProvider (deferred to Stage 2 / Stage 3A).
+// Device implements webgpu.RenderDevice, webgpu.SubmissionTracker, and
+// webgpu.DeviceEpochProvider over Direct3D 11.4 with a bounded in-flight ring
+// and a single background 4-event fence waiter goroutine.
+// Stage 2 deliberately does not implement SurfaceDevice (deferred to Stage 3A).
 type Device struct {
 	// Immutable device metadata and capability bits.
+	epoch        uint64
 	adapterInfo  webgpu.AdapterInfo
 	report       *OpenReport
 	cbOffsetting bool
 
-	// Lifecycle & health atomics (lock order: mu -> faultMu).
+	// Lifecycle & health atomics (lock order: mu -> waiter.waitMu -> faultMu).
 	closeState    atomic.Uint32
 	healthState   atomic.Uint32
 	removedReason atomic.Uint32
@@ -105,21 +109,23 @@ type Device struct {
 
 	mu sync.Mutex
 
-	// Owned COM handles (released in finishCloseLocked).
+	// Owned COM handles (released in finishCloseLocked after stopping waiter).
 	d3dDev            uintptr
+	d3dDev4           uintptr
 	d3dCtx            uintptr
 	d3dCtx4           uintptr
 	fence             uintptr
-	fenceEvent        windows.Handle
+	removedCookie     uint32
+	removedRegistered bool
 	rasterizerState   uintptr
 	depthStencilState uintptr
 	linearSampler     uintptr
 	nearestSampler    uintptr
 	blendStates       map[blendKey]uintptr
 
-	// K=1 synchronous fence sequence and dirty immediate-write tracking.
-	nextSeq          uint64
-	completedSeq     uint64
+	// Asynchronous fence waiter, multi-slot submission ring, and deferred COM queue.
+	waiter           fenceWaiter
+	inFlight         inFlightRing
 	immediatePending bool
 
 	// Handle table (sole owner of API-level ref counts).
@@ -139,14 +145,12 @@ type Device struct {
 	hooks *testRuntimeHooks
 }
 
-var _ webgpu.RenderDevice = (*Device)(nil)
-
 // Available reports whether d3d11.dll and dxgi.dll can be loaded on this Windows system.
 func Available() bool {
 	return procD3D11CreateDevice.Find() == nil && procCreateDXGIFactory2.Find() == nil
 }
 
-// Open opens a synchronous K=1 Direct3D 11 RenderDevice using default options.
+// Open opens a Direct3D 11 RenderDevice using default options (MaxInFlight=1).
 func Open() (*Device, error) {
 	dev, _, err := OpenWithOptions(OpenOptions{})
 	return dev, err
@@ -154,7 +158,7 @@ func Open() (*Device, error) {
 
 // OpenWithOptions enumerates DXGI adapters, applies filtering and WARP fallback,
 // validates D3D11.4/11.5 (Win10 1703 floor) and required format BLENDABLE support,
-// and initializes a synchronous K=1 RenderDevice.
+// and initializes an asynchronous Direct3D 11 RenderDevice.
 func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	return openWithOptionsHooks(opts, nil)
 }
@@ -210,7 +214,7 @@ func openWithOptionsHooks(opts OpenOptions, hooks *testRuntimeHooks) (*Device, *
 	var lastStage = webgpu.StageDevice
 	var lastErr error
 	for _, idx := range planned {
-		dev, stage, openErr := tryOpenCandidate(&cands[idx], rep, hooks)
+		dev, stage, openErr := tryOpenCandidate(&cands[idx], rep, maxInFlight, hooks)
 		if openErr == nil {
 			diags[idx].Status = "selected"
 			markUntriedCandidates(diags)
@@ -381,14 +385,21 @@ func readDXGIAdapterCandidate(ad uintptr) (d3d11AdapterCandidate, error) {
 	}, nil
 }
 
-func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testRuntimeHooks) (*Device, webgpu.Stage, error) {
+func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight int, hooks *testRuntimeHooks) (*Device, webgpu.Stage, error) {
 	driverType := d3dDriverTypeUnknown
 	if cand.handle == 0 {
 		driverType = cand.driverType
 	}
 	levels := [2]uint32{d3dFeatureLevel111, d3dFeatureLevel110}
-	var d3dDev, d3dCtx uintptr
-	var gotLevel uint32
+	var (
+		d3dDev, d3dCtx                                uintptr
+		dev4, dev5, ctx4, fence                       uintptr
+		rast, dss, linSamp, nearSamp                  uintptr
+		fenceEvent, submitEvent, stopEvent, removedEv windows.Handle
+		removedCookie                                 uint32
+		removedRegistered                             bool
+		gotLevel                                      uint32
+	)
 	r, _, _ := procD3D11CreateDevice.Call(
 		cand.handle,
 		uintptr(driverType),
@@ -407,10 +418,28 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 		return nil, webgpu.StageDevice, hrErr("D3D11CreateDevice", uint32(r))
 	}
 	ok := false
+	// Single reverse-order rollback defer: UnregisterDeviceRemoved -> release all COM -> CloseHandle 4 Events.
 	defer func() {
-		if !ok {
-			comRelease(d3dCtx)
-			comRelease(d3dDev)
+		if ok {
+			return
+		}
+		if removedRegistered {
+			dev4UnregisterDeviceRemoved(dev4, removedCookie)
+		}
+		comRelease(nearSamp)
+		comRelease(linSamp)
+		comRelease(dss)
+		comRelease(rast)
+		comRelease(fence)
+		comRelease(ctx4)
+		comRelease(dev5)
+		comRelease(dev4)
+		comRelease(d3dCtx)
+		comRelease(d3dDev)
+		for _, ev := range [4]windows.Handle{fenceEvent, submitEvent, stopEvent, removedEv} {
+			if ev != 0 {
+				_ = windows.CloseHandle(ev)
+			}
 		}
 	}()
 
@@ -433,12 +462,11 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 		return nil, webgpu.StageDevice, hrErr("CheckFeatureSupport(D3D11_OPTIONS)", hrOpts)
 	}
 
-	// Enforce Win10 1703 floor via QI(ID3D11Device4) + QI(ID3D11Device5); release immediately after CreateFence.
-	var dev4, dev5, ctx4, fence uintptr
+	// Enforce Win10 1703 floor via QI(ID3D11Device4) + QI(ID3D11Device5).
+	// Retain dev4 on Device for UnregisterDeviceRemoved; release temporary dev5 immediately after CreateFence.
 	if hr := comQueryInterface(d3dDev, &iidID3D11Device4, &dev4); int32(hr) < 0 || dev4 == 0 {
 		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device4)", hr)
 	}
-	defer comRelease(dev4)
 	var hr5 uint32
 	if hooks != nil && hooks.queryDevice5 != nil {
 		hr5 = hooks.queryDevice5(d3dDev, &iidID3D11Device5, &dev5)
@@ -448,23 +476,14 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 	if int32(hr5) < 0 || dev5 == 0 {
 		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device5)", hr5)
 	}
-	defer comRelease(dev5)
 	if hr := comQueryInterface(d3dCtx, &iidID3D11DeviceContext4, &ctx4); int32(hr) < 0 || ctx4 == 0 {
 		return nil, webgpu.StageDevice, hrErr("QI(ID3D11DeviceContext4)", hr)
 	}
-	defer func() {
-		if !ok {
-			comRelease(ctx4)
-		}
-	}()
 	if hr := dev5CreateFence(dev5, 0, 0, &iidID3D11Fence, &fence); int32(hr) < 0 || fence == 0 {
 		return nil, webgpu.StageDevice, hrErr("CreateFence", hr)
 	}
-	defer func() {
-		if !ok {
-			comRelease(fence)
-		}
-	}()
+	comRelease(dev5)
+	dev5 = 0
 
 	probes, err := probeRequiredFormats(d3dDev, hooks)
 	rep.FormatProbes = probes
@@ -481,17 +500,36 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 		}
 	}
 
-	fenceEvent, err := windows.CreateEventEx(nil, nil, 0, eventModifyStateAndSync)
+	// Auto-reset events for fenceEvent and submitEvent; manual-reset for stopEvent and removedEvent.
+	fenceEvent, err = windows.CreateEventEx(nil, nil, 0, eventModifyStateAndSync)
 	if err != nil {
 		return nil, webgpu.StageDevice, fmt.Errorf("CreateEventEx(fence): %w", err)
 	}
-	defer func() {
-		if !ok {
-			_ = windows.CloseHandle(fenceEvent)
-		}
-	}()
+	submitEvent, err = windows.CreateEventEx(nil, nil, 0, eventModifyStateAndSync)
+	if err != nil {
+		return nil, webgpu.StageDevice, fmt.Errorf("CreateEventEx(submit): %w", err)
+	}
+	stopEvent, err = windows.CreateEventEx(nil, nil, windows.CREATE_EVENT_MANUAL_RESET, eventModifyStateAndSync)
+	if err != nil {
+		return nil, webgpu.StageDevice, fmt.Errorf("CreateEventEx(stop): %w", err)
+	}
+	removedEv, err = windows.CreateEventEx(nil, nil, windows.CREATE_EVENT_MANUAL_RESET, eventModifyStateAndSync)
+	if err != nil {
+		return nil, webgpu.StageDevice, fmt.Errorf("CreateEventEx(removed): %w", err)
+	}
 
-	rast, dss, linSamp, nearSamp, err := createDefaultRenderStates(d3dDev)
+	var hrReg uint32
+	if hooks != nil && hooks.registerDeviceRemoved != nil {
+		hrReg = hooks.registerDeviceRemoved(dev4, removedEv, &removedCookie)
+	} else {
+		hrReg = dev4RegisterDeviceRemovedEvent(dev4, removedEv, &removedCookie)
+	}
+	if int32(hrReg) < 0 {
+		return nil, webgpu.StageDevice, hrErr("RegisterDeviceRemovedEvent", hrReg)
+	}
+	removedRegistered = true
+
+	rast, dss, linSamp, nearSamp, err = createDefaultRenderStates(d3dDev)
 	if err != nil {
 		return nil, webgpu.StageDevice, err
 	}
@@ -505,22 +543,34 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 	rep.ConstantBufferPartial = optsData.ConstantBufferPartialUpdate != 0
 
 	dev := &Device{
+		epoch:             nextDeviceEpoch.Add(1),
 		adapterInfo:       info,
 		report:            rep,
 		cbOffsetting:      optsData.ConstantBufferOffsetting != 0,
 		d3dDev:            d3dDev,
+		d3dDev4:           dev4,
 		d3dCtx:            d3dCtx,
 		d3dCtx4:           ctx4,
 		fence:             fence,
-		fenceEvent:        fenceEvent,
+		removedCookie:     removedCookie,
+		removedRegistered: removedRegistered,
 		rasterizerState:   rast,
 		depthStencilState: dss,
 		linearSampler:     linSamp,
 		nearestSampler:    nearSamp,
 		blendStates:       make(map[blendKey]uintptr, 4),
+		inFlight:          inFlightRing{cap: maxInFlight},
 		handles:           make(map[uint64]any, 64),
 		hooks:             hooks,
 	}
+	dev.waiter.fenceEvent = fenceEvent
+	dev.waiter.submitEvent = submitEvent
+	dev.waiter.stopEvent = stopEvent
+	dev.waiter.removedEvent = removedEv
+	dev.waiter.wakeupCh = make(chan struct{}, 1)
+	dev.waiter.waitCond = sync.NewCond(&dev.waiter.waitMu)
+	dev.waiter.waiterWG.Add(1)
+	go dev.runFenceWaiter()
 	ok = true
 	return dev, webgpu.StageUnknown, nil
 }
@@ -648,76 +698,12 @@ func isDeviceLostHRESULT(hr uint32) bool {
 
 func (d *Device) AdapterInfo() webgpu.AdapterInfo { return d.adapterInfo }
 
-func (d *Device) Fault() error {
-	d.faultMu.Lock()
-	err := d.fault
-	d.faultMu.Unlock()
-	return err
-}
-
-func (d *Device) DeviceLost() bool {
-	return d.healthState.Load() == uint32(healthLost)
-}
-
-func (d *Device) recordFault(err error) {
-	if err == nil {
-		return
-	}
-	d.healthState.CompareAndSwap(uint32(healthHealthy), uint32(healthFaulted))
-	d.faultMu.Lock()
-	if d.fault == nil {
-		d.fault = webgpu.WrapStage(webgpu.StageDevice, err)
-	}
-	d.faultMu.Unlock()
-}
-
-func (d *Device) recordDeviceLost(err error, reason uint32) {
-	d.removedReason.Store(reason)
-	for {
-		cur := d.healthState.Load()
-		if cur >= uint32(healthLost) {
-			break
-		}
-		if d.healthState.CompareAndSwap(cur, uint32(healthLost)) {
-			break
-		}
-	}
-	d.faultMu.Lock()
-	if d.fault == nil {
-		d.fault = webgpu.ForceStage(webgpu.StageDeviceLost, err)
-	}
-	d.faultMu.Unlock()
-}
-
-func (d *Device) recordHRFault(op string, hr uint32) {
-	if isDeviceLostHRESULT(hr) {
-		reason := d.queryRemovedReason()
-		d.recordDeviceLost(fmt.Errorf("%w (removedReason=%#x)", hrErr(op, hr), reason), reason)
-		return
-	}
-	d.recordFault(hrErr(op, hr))
-}
-
-func (d *Device) queryRemovedReason() uint32 {
-	if d.hooks != nil && d.hooks.getRemovedReason != nil {
-		return d.hooks.getRemovedReason(d.d3dDev)
-	}
-	if d.d3dDev == 0 {
-		return 0
-	}
-	return devGetDeviceRemovedReason(d.d3dDev)
-}
-
-func (d *Device) canOperateLocked(op string) bool {
-	if d.closeState.Load() != uint32(deviceOpen) {
+func (d *Device) canOperateLocked(_ string) bool {
+	if d == nil || d.closeState.Load() != uint32(deviceOpen) {
 		return false
 	}
 	health := deviceHealthState(d.healthState.Load())
-	if health == healthLost {
-		d.recordFault(webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("d3d11native: %s after device lost", op)))
-		return false
-	}
-	return health != healthFaulted
+	return health == healthHealthy && !d.waiter.waiterFaulted.Load()
 }
 
 func (d *Device) insertHandleLocked(obj any) uint64 {
@@ -809,7 +795,7 @@ func (d *Device) releaseRefLocked(obj any) {
 		}
 		r.refs--
 		if r.refs == 0 {
-			r.releaseCOM()
+			d.releaseBufferCOMLocked(r)
 		}
 	case *textureRes:
 		if r == nil || r.refs == 0 {
@@ -817,7 +803,7 @@ func (d *Device) releaseRefLocked(obj any) {
 		}
 		r.refs--
 		if r.refs == 0 {
-			r.releaseCOM()
+			d.releaseTextureCOMLocked(r)
 		}
 	case *textureViewRes:
 		if r == nil || r.refs == 0 {
@@ -825,8 +811,8 @@ func (d *Device) releaseRefLocked(obj any) {
 		}
 		r.refs--
 		if r.refs == 0 {
-			comRelease(r.srv)
-			comRelease(r.rtv)
+			d.deferReleaseCOMLocked(r.srv, r.lastSubmitSeq)
+			d.deferReleaseCOMLocked(r.rtv, r.lastSubmitSeq)
 			r.srv, r.rtv = 0, 0
 			d.releaseRefLocked(r.tex)
 			r.tex = nil
@@ -876,7 +862,7 @@ func (d *Device) releaseRefLocked(obj any) {
 		}
 		r.refs--
 		if r.refs == 0 {
-			r.releaseCOM()
+			d.releasePipelineCOMLocked(r)
 			d.releaseRefLocked(r.layout)
 			r.layout = nil
 		}
@@ -892,6 +878,7 @@ func (d *Device) releaseRefLocked(obj any) {
 		d.passPool = append(d.passPool, r)
 	case *cmdBufRes:
 		d.releaseCmdBufContentsLocked(r)
+		r.submitted = false
 		d.cmdBufPool = append(d.cmdBufPool, r)
 	}
 }
@@ -1050,83 +1037,6 @@ func validateWriteTextureArgs(tex *textureRes, origin webgpu.Origin3D, data []by
 	return nil
 }
 
-func (d *Device) signalAndWaitFenceLocked() error {
-	if d.nextSeq >= math.MaxUint64-1 {
-		err := errors.New("d3d11native: fence sequence exhausted")
-		d.recordDeviceLost(err, d.queryRemovedReason())
-		return err
-	}
-	target := d.nextSeq + 1
-	var sigHR uint32
-	if d.hooks != nil && d.hooks.fenceSignal != nil {
-		sigHR = d.hooks.fenceSignal(d.d3dCtx4, d.fence, target)
-	} else {
-		sigHR = ctx4Signal(d.d3dCtx4, d.fence, target)
-	}
-	if int32(sigHR) < 0 {
-		d.recordHRFault("ID3D11DeviceContext4.Signal", sigHR)
-		return d.Fault()
-	}
-	d.nextSeq = target
-	ctxFlush(d.d3dCtx)
-
-	var evHR uint32
-	if d.hooks != nil && d.hooks.fenceSetEvent != nil {
-		evHR = d.hooks.fenceSetEvent(d.fence, target, uintptr(d.fenceEvent))
-	} else {
-		evHR = fenceSetEventOnCompletion(d.fence, target, uintptr(d.fenceEvent))
-	}
-	if int32(evHR) < 0 {
-		d.recordHRFault("ID3D11Fence.SetEventOnCompletion", evHR)
-		return d.Fault()
-	}
-
-	var waitRes uint32
-	var waitErr error
-	if d.hooks != nil && d.hooks.waitForEvent != nil {
-		waitRes, waitErr = d.hooks.waitForEvent(uintptr(d.fenceEvent), windows.INFINITE)
-	} else {
-		waitRes, waitErr = windows.WaitForSingleObject(d.fenceEvent, windows.INFINITE)
-	}
-	if waitErr != nil || waitRes != waitObject0 {
-		err := fmt.Errorf("d3d11native: WaitForSingleObject(fence) failed (res=%#x err=%w)", waitRes, waitErr)
-		d.recordFault(err)
-		return err
-	}
-
-	var completed uint64
-	if d.hooks != nil && d.hooks.fenceCompleted != nil {
-		completed = d.hooks.fenceCompleted(d.fence)
-	} else {
-		completed = fenceGetCompletedValue(d.fence)
-	}
-	if completed == math.MaxUint64 {
-		reason := d.queryRemovedReason()
-		err := fmt.Errorf("d3d11native: ID3D11Fence.GetCompletedValue returned UINT64_MAX (removedReason=%#x)", reason)
-		d.recordDeviceLost(err, reason)
-		return err
-	}
-	if completed < target {
-		err := fmt.Errorf("d3d11native: fence completed=%d < target=%d", completed, target)
-		d.recordFault(err)
-		return err
-	}
-	d.completedSeq = completed
-	d.immediatePending = false
-	return nil
-}
-
-func (d *Device) WaitIdle() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closeState.Load() != uint32(deviceOpen) || d.DeviceLost() {
-		return
-	}
-	if d.immediatePending || d.nextSeq > d.completedSeq {
-		_ = d.signalAndWaitFenceLocked()
-	}
-}
-
 func markUniformDirtyLocked(buf *bufferRes, offset uint64, data []byte) {
 	copy(buf.shadow[offset:], data)
 	end := offset + uint64(len(data))
@@ -1232,29 +1142,54 @@ func (d *Device) resolveUniformBindingTargetLocked(e *resolvedBindEntry) (cb uin
 }
 
 func (d *Device) Close() {
+	if d == nil {
+		return
+	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closeState.Load() != uint32(deviceOpen) {
+		d.mu.Unlock()
 		return
 	}
 	d.closeState.Store(uint32(deviceClosingDraining))
-	// Stage 1A is synchronous (no background waiter goroutine yet), so drop handle
-	// table refs immediately and either finish closing or wait for active MapRead nodes.
+	d.mu.Unlock()
+
+	// Stop the fence waiter without holding d.mu so no lock-order inversion can occur.
+	d.signalStopOnce()
+	d.broadcastWaiters()
+	d.signalWakeup()
+	d.waiter.waiterWG.Wait()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for h, obj := range d.handles {
 		delete(d.handles, h)
 		d.releaseRefLocked(obj)
 	}
-	if d.reading == nil {
-		d.finishCloseLocked()
+	d.inFlight.clearSlots()
+	if d.reading != nil {
+		d.closeState.Store(uint32(deviceClosingAwaitingReads))
 		return
 	}
-	d.closeState.Store(uint32(deviceClosingAwaitingReads))
+	d.finishCloseLocked()
 }
 
 func (d *Device) finishCloseLocked() {
 	if d.closeState.Load() == uint32(deviceClosed) {
 		return
 	}
+	for h, obj := range d.handles {
+		delete(d.handles, h)
+		d.releaseRefLocked(obj)
+	}
+	d.inFlight.clearSlots()
+	d.drainAllDeferredCOMLocked()
+
+	// Unregister device-removed notification before releasing ID3D11Device4 and closing events.
+	if d.removedRegistered {
+		dev4UnregisterDeviceRemoved(d.d3dDev4, d.removedCookie)
+		d.removedRegistered = false
+	}
+
 	for k, bs := range d.blendStates {
 		comRelease(bs)
 		delete(d.blendStates, k)
@@ -1264,20 +1199,55 @@ func (d *Device) finishCloseLocked() {
 	comRelease(d.depthStencilState)
 	comRelease(d.rasterizerState)
 	d.nearestSampler, d.linearSampler, d.depthStencilState, d.rasterizerState = 0, 0, 0, 0
-	if d.fenceEvent != 0 {
-		_ = windows.CloseHandle(d.fenceEvent)
-		d.fenceEvent = 0
-	}
+
 	comRelease(d.fence)
 	comRelease(d.d3dCtx4)
 	comRelease(d.d3dCtx)
+	comRelease(d.d3dDev4)
 	comRelease(d.d3dDev)
-	d.fence, d.d3dCtx4, d.d3dCtx, d.d3dDev = 0, 0, 0, 0
+	d.fence, d.d3dCtx4, d.d3dCtx, d.d3dDev4, d.d3dDev = 0, 0, 0, 0, 0
+
+	// Close the 4 Win32 events only after every COM interface that could signal them is released.
+	for _, ev := range []*windows.Handle{&d.waiter.fenceEvent, &d.waiter.submitEvent, &d.waiter.stopEvent, &d.waiter.removedEvent} {
+		if *ev != 0 {
+			_ = windows.CloseHandle(*ev)
+			*ev = 0
+		}
+	}
+
 	d.readbackScratch = nil
 	d.encoderPool = nil
 	d.passPool = nil
 	d.cmdBufPool = nil
+	// Intentionally preserve wakeupCh, waitCond, and hooks for race-free concurrent callers.
 	d.closeState.Store(uint32(deviceClosed))
+}
+
+func (d *Device) validateMapReadLocked(handle webgpu.Buffer, offset, size uint64) (*bufferRes, error) {
+	if !d.canOperateLocked("MapRead") {
+		err := d.Fault()
+		if err == nil {
+			err = errors.New("d3d11native: MapRead on closed device")
+		}
+		return nil, err
+	}
+	buf, ok := d.lookupBufferLocked(handle)
+	if !ok || buf.role != roleReadbackTicket {
+		err := fmt.Errorf("d3d11native: MapRead invalid or non-readback buffer %d", handle)
+		d.recordFault(err)
+		return nil, err
+	}
+	if buf.mappedCount > 0 {
+		err := fmt.Errorf("d3d11native: MapRead re-entrant map on buffer %d", handle)
+		d.recordFault(err)
+		return nil, err
+	}
+	if offset > buf.size || size > buf.size-offset {
+		err := fmt.Errorf("d3d11native: MapRead range [%d+%d] exceeds %d", offset, size, buf.size)
+		d.recordFault(err)
+		return nil, err
+	}
+	return buf, nil
 }
 
 func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]byte, error)) {
@@ -1285,39 +1255,20 @@ func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]
 		return
 	}
 	d.mu.Lock()
-	if !d.canOperateLocked("MapRead") {
-		err := d.Fault()
-		if err == nil {
-			err = errors.New("d3d11native: MapRead on closed device")
-		}
+	buf, err := d.validateMapReadLocked(handle, offset, size)
+	if err != nil {
 		d.mu.Unlock()
 		done(nil, err)
 		return
 	}
-	buf, ok := d.lookupBufferLocked(handle)
-	if !ok || buf.role != roleReadbackTicket {
-		err := fmt.Errorf("d3d11native: MapRead invalid or non-readback buffer %d", handle)
-		d.recordFault(err)
+	for buf.lastSubmitSeq > d.CompletedSeq() {
+		target := buf.lastSubmitSeq
 		d.mu.Unlock()
-		done(nil, err)
-		return
-	}
-	if buf.mappedCount > 0 {
-		err := fmt.Errorf("d3d11native: MapRead re-entrant map on buffer %d", handle)
-		d.recordFault(err)
-		d.mu.Unlock()
-		done(nil, err)
-		return
-	}
-	if offset > buf.size || size > buf.size-offset {
-		err := fmt.Errorf("d3d11native: MapRead range [%d+%d] exceeds %d", offset, size, buf.size)
-		d.recordFault(err)
-		d.mu.Unlock()
-		done(nil, err)
-		return
-	}
-	if d.immediatePending || d.nextSeq > d.completedSeq {
-		if err := d.signalAndWaitFenceLocked(); err != nil {
+		d.waitForSeq(target)
+		d.mu.Lock()
+		d.reapCompletedLocked()
+		buf, err = d.validateMapReadLocked(handle, offset, size)
+		if err != nil {
 			d.mu.Unlock()
 			done(nil, err)
 			return
@@ -1394,7 +1345,7 @@ func (d *Device) collapseReadbackOpsLocked(dst *bufferRes) error {
 		d.unmapStagingLocked(op.stagingTex)
 	}
 	for i := range dst.readbackOps {
-		comRelease(dst.readbackOps[i].stagingTex)
+		d.deferReleaseCOMLocked(dst.readbackOps[i].stagingTex, dst.readbackOps[i].submitSeq)
 		dst.readbackOps[i] = readbackOp{}
 	}
 	dst.readbackOps = dst.readbackOps[:0]

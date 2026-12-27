@@ -1341,32 +1341,23 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 }
 
 func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32) {
-	if rs != nil && rs.set[1]&sShadow != 0 {
-		sh := rs.paintRareValues().shadow
-		scCol := sh.Color.Resolve(th)
-		if scCol.A > 0 {
-			sc.AddShadow(scene.Shadow{
-				Bounds: toSceneRect(Rect{
-					X:      n.bounds.X + sh.Offset.X,
-					Y:      n.bounds.Y + sh.Offset.Y,
-					Width:  n.bounds.Width,
-					Height: n.bounds.Height,
-				}),
-				Radii:  radii,
-				Blur:   sh.Blur,
-				Spread: sh.Spread,
-				Color:  toSceneColor(scCol),
-			})
-		}
+	elev := resolveElevation(rs, th)
+	if elev.shadowSet {
+		sh := elev.shadow
+		sc.AddShadow(scene.Shadow{
+			Bounds: toSceneRect(Rect{
+				X:      n.bounds.X + sh.Offset.X,
+				Y:      n.bounds.Y + sh.Offset.Y,
+				Width:  n.bounds.Width,
+				Height: n.bounds.Height,
+			}),
+			Radii:  radii,
+			Blur:   sh.Blur,
+			Spread: sh.Spread,
+			Color:  toSceneColor(elev.shadowColor),
+		})
 	}
-	var bg ResolvedColor
-	if rs != nil && rs.set[0]&(sBg|sDefaultBg) != 0 {
-		if isResolved {
-			bg = rs.bg
-		} else {
-			bg = rs.resolveBg(th)
-		}
-	}
+	bg := elev.bg
 	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
 	var borderC ResolvedColor
 	if rawHasBorder && rs != nil {
@@ -1377,8 +1368,9 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		}
 	}
 	hasBorder := rawHasBorder && borderC.A > 0
+	useInnerBorder := !hasBorder && elev.innerBorderW > 0
 	redacted := n.flags&flagRedacted != 0 && !n.bounds.Empty()
-	if bg.A <= 0 && !hasBorder && !redacted {
+	if bg.A <= 0 && !hasBorder && !useInnerBorder && !redacted {
 		return
 	}
 	q := scene.Quad{
@@ -1388,6 +1380,14 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		Redact: redacted,
 	}
 	if !hasBorder {
+		if useInnerBorder {
+			ib := elev.innerBorder
+			if elev.precompositeHighlight {
+				ib = blendColorOver(ib, bg)
+			}
+			q.BorderColor = toSceneColor(ib)
+			q.BorderWidth = elev.innerBorderW
+		}
 		sc.AddQuad(q)
 		return
 	}

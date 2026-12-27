@@ -1503,7 +1503,7 @@ func (t *treeStore) markStyleDiffDirty(n *RenderNode, oldRS *resolvedStyle, oldH
 	if inh := diffInheritedMask(oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw); inh != 0 {
 		n.addInhDirtyMask(inh)
 	}
-	if paintRemoved || !stylesPaintCompatible(oldRS, newRS, t.app.Theme()) {
+	if paintRemoved || !stylesPaintCompatible(oldRS, newRS, nodeEffectiveTheme(n, t.app.Theme())) {
 		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 		return
 	}

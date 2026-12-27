@@ -400,7 +400,7 @@ func (p *framePipeline) markStaticStyleDirty(
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
-	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
+	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
@@ -725,6 +725,10 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if isPaintOnlyStyleChange(old, next, th) {
+		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
+			p.tree.markDirty(n, dirtyPaint|dirtySummary)
+			return
+		}
 		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
 			p.tree.markDirty(n, dirtyPaint)
 		}
@@ -745,7 +749,7 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 	}
 	if rs.set[1]&sTextRole != 0 && rs.textRole != TextRoleInherit {
 		rfSize, rfLine, rfWeight := ctx.theme.ResolveTextRole(rs.textRole)
-		if rfSize > 0 && rs.set[0]&sFontSize == 0 {
+		if isFinite(rfSize) && rfSize > 0 && rs.set[0]&sFontSize == 0 {
 			ctx.fontSize = rfSize
 			ctx.hasExplicitFontSize = true
 		}
@@ -757,8 +761,13 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 		}
 	}
 	if rs.set[0]&sFontSize != 0 {
-		ctx.fontSize = rs.fontSize
-		ctx.hasExplicitFontSize = true
+		if isFinite(rs.fontSize) && rs.fontSize > 0 {
+			ctx.fontSize = rs.fontSize
+			ctx.hasExplicitFontSize = true
+		} else {
+			ctx.fontSize = resolveThemeFontSize(ctx.theme)
+			ctx.hasExplicitFontSize = false
+		}
 	}
 	if rs.set[0]&sLineHeight != 0 {
 		ctx.lineHeight = rs.lineHeight
@@ -877,6 +886,10 @@ func styleUsesThemeShadow(rs *resolvedStyle) bool {
 	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
 }
 
+func styleUsesThemeElevation(rs *resolvedStyle) bool {
+	return rs != nil && rs.elevationValue() != ElevationNone
+}
+
 func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs == nil {
 		return false
@@ -884,14 +897,11 @@ func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs.colorTokens != 0 {
 		return true
 	}
-	return styleUsesThemeShadow(rs)
+	return styleUsesThemeShadow(rs) || styleUsesThemeElevation(rs)
 }
 
 func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 	if rs == nil || n.flags&flagStyleHidden != 0 || n.opacity < 1 {
-		return false
-	}
-	if rs.set[0]&(sBg|sDefaultBg) == 0 {
 		return false
 	}
 	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
@@ -904,7 +914,8 @@ func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 			return false
 		}
 	}
-	return rs.resolveBg(th).A >= 1
+	elev := resolveElevation(rs, th)
+	return elev.bgSet && elev.bg.A >= 1
 }
 
 func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
@@ -914,9 +925,6 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc := n.cold.text
 	prev := *tc
 	tc.fontSize = ctx.fontSize
-	if tc.fontSize <= 0 {
-		tc.fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	tc.lineHeight = ctx.lineHeight
 	tc.weight = ctx.weight
 	tc.textAlign = ctx.textAlign
@@ -960,9 +968,6 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 	}
 	cc := n.cold.canvas
 	fontSize := ctx.fontSize
-	if !(fontSize > 0) || !isFinite(fontSize) {
-		fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	weight := ctx.weight
 	if weight == 0 {
 		weight = Regular

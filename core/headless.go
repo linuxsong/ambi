@@ -294,12 +294,8 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		EffectiveOpacity: effectiveNodeOpacity(n),
 	}
 	if rs != nil {
-		if rs.set[0]&(sBg|sDefaultBg) != 0 {
-			if isResolved {
-				out.Background = toBridgeColor(rs.bg)
-			} else {
-				out.Background = toBridgeColor(rs.resolveBg(th))
-			}
+		if elev := resolveElevation(rs, th); elev.bgSet {
+			out.Background = toBridgeColor(elev.bg)
 		}
 		if rs.set[0]&sBorderC != 0 {
 			if isResolved {

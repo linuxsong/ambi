@@ -151,15 +151,7 @@ func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		r.leaveInputDispatch()
-		if r.dispatchDepth != 0 {
-			return
-		}
-		if completed {
-			w.flushPostEventsIfSafe()
-			return
-		}
-		w.wakeIfPendingDeferredWork()
+		w.finishInputDispatch(completed)
 	}()
 	w.dispatchKeyEvent(ev)
 	completed = true
@@ -224,6 +216,9 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 	}
 	fn := w.input.resolveLiveKeyTarget(focusedID)
 	if fn == nil || !keyActivatable(t, fn) {
+		return false
+	}
+	if ev.Key == KeySpace && isLinkSemanticNode(fn) {
 		return false
 	}
 	if ev.Repeat {

@@ -11,7 +11,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -25,6 +24,7 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/browser"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/sha256"
 	"github.com/linuxsong/ambi/internal/swrender"
 )
 

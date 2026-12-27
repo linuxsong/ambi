@@ -2,4 +2,6 @@
 # Enforces the dependency direction from docs/ARCHITECTURE.md §2 and ADR-128 §3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec go run ./internal/cmd/importcheck
+# shellcheck source=scripts/lib/cached-go-tool.sh
+source scripts/lib/cached-go-tool.sh
+ambi_run_cached_go_tool ./internal/cmd/importcheck

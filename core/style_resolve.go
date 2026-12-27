@@ -408,6 +408,12 @@ func (p *framePipeline) markStaticStyleDirty(
 	}
 }
 
+// transientPointerStateFlags holds pointer-driven transient state bits stripped
+// when a node is hidden via ctx.hidden or ownHidden. Pre-positioned for M1.6c-2
+// to append flagHasDragOver cleanly. effDisabled strips only
+// flagHasHover | flagHasActive (D4470 #4).
+const transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
+
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
 	dyn := n.ensureDynStyle()
 	var b *PaintBindings
@@ -421,17 +427,19 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
-	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
-	if effDisabled || ctx.hidden {
-		desiredStateFlags &^= flagHasHover | flagHasActive
+	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+	if ctx.hidden {
+		desiredStateFlags &^= transientPointerStateFlags
 	}
 	if effDisabled {
+		desiredStateFlags &^= flagHasHover | flagHasActive
 		desiredStateFlags |= flagDisabled
 	}
 
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
-	if !readOnly && n.kind != kindEditableText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
+	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
 		nextCtx.hidden = n.flags&flagStyleHidden != 0
@@ -459,11 +467,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dst := &dyn.resolved
 	*dst = resolvedStyle{}
 	foldNodeCoreAndStates(n, desiredStateFlags, dst)
-	// Strip hover/active only when the underlying non-hover/active state is itself
-	// ownHidden, preserving styles such as .Hover(Hidden(true)) and ensuring
-	// evalNodePaintBindings runs at most once.
-	if desiredStateFlags&(flagHasHover|flagHasActive) != 0 && dst.set[0]&sDisplay != 0 && dst.hidden {
-		baseFlags := desiredStateFlags &^ (flagHasHover | flagHasActive)
+	// Strip transient pointer states only when the underlying non-transient state
+	// is itself ownHidden, preserving styles such as .Hover(Hidden(true)) or
+	// .Dragging(Hidden(true)) and ensuring evalNodePaintBindings runs at most once.
+	if desiredStateFlags&transientPointerStateFlags != 0 && dst.set[0]&sDisplay != 0 && dst.hidden {
+		baseFlags := desiredStateFlags &^ transientPointerStateFlags
 		var baseStyle resolvedStyle
 		foldNodeCoreAndStates(n, baseFlags, &baseStyle)
 		if baseStyle.set[0]&sDisplay != 0 && baseStyle.hidden {
@@ -627,11 +635,12 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 		return
 	}
 	// Apply interaction states across the chain in canonical specificity order:
-	// Hover < Focus < Active < Disabled.
+	// Hover < Focus < Active < Disabled < Dragging.
 	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
 	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
 	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
 	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
+	applyChainStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, dst)
 }
 
 func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
@@ -646,6 +655,9 @@ func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolved
 	}
 	if activeFlags&flagDisabled != 0 && st.disabled != nil {
 		dst.apply(st.disabled)
+	}
+	if activeFlags&flagHasDragging != 0 && st.dragging != nil {
+		dst.apply(st.dragging)
 	}
 }
 
@@ -707,7 +719,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
-		p.tree.markDirty(n, dirtySemantics)
+		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
@@ -928,6 +940,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	} else {
 		tc.underline = UnderlineNone
 	}
+	richPaintDirty, richSummaryDirty := syncRichVisualsFromStyle(tc, ctx.theme)
 	metricsDirty := tc.metricsChanged(prev) || (effMask&inhTheme != 0 && (tc.fontSize != prev.fontSize || tc.family != prev.family))
 	if metricsDirty {
 		tc.para = nil
@@ -937,8 +950,15 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
-	if tc.color != prev.color || tc.underline != prev.underline {
-		p.tree.markDirty(n, dirtyPaint)
+	var dirty dirtyFlags
+	if tc.color != prev.color || tc.underline != prev.underline || richPaintDirty {
+		dirty |= dirtyPaint
+	}
+	if richSummaryDirty {
+		dirty |= dirtySummary
+	}
+	if dirty != 0 {
+		p.tree.markDirty(n, dirty)
 	}
 }
 

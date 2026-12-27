@@ -244,15 +244,16 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 }
 
 type semNodeRare struct {
-	minVal      float64
-	maxVal      float64
-	level       int
-	index       int
-	count       int
-	rowIndex    int
-	columnIndex int
-	rowCount    int
-	columnCount int
+	minVal          float64
+	maxVal          float64
+	level           int
+	index           int
+	count           int
+	rowIndex        int
+	columnIndex     int
+	rowCount        int
+	columnCount     int
+	inlineSemantics []InlineSemanticSpan
 }
 
 // semNode is the immutable exported semantic tree node (200 B / ptrdata 184 B on 64-bit).
@@ -655,6 +656,36 @@ func (s SemNode) Children() iter.Seq[SemNode] {
 	}
 }
 
+// InlineSemanticCount returns the number of inline semantic spans projected on s.
+func (s SemNode) InlineSemanticCount() int {
+	if s.n == nil || s.n.rare == nil {
+		return 0
+	}
+	return len(s.n.rare.inlineSemantics)
+}
+
+// InlineSemantic returns the i-th inline semantic span on s, or the zero value if out of range.
+func (s SemNode) InlineSemantic(i int) InlineSemanticSpan {
+	if s.n == nil || s.n.rare == nil || i < 0 || i >= len(s.n.rare.inlineSemantics) {
+		return InlineSemanticSpan{}
+	}
+	return s.n.rare.inlineSemantics[i]
+}
+
+// InlineSemantics returns an iterator over the inline semantic spans projected on s.
+func (s SemNode) InlineSemantics() iter.Seq[InlineSemanticSpan] {
+	return func(yield func(InlineSemanticSpan) bool) {
+		if s.n == nil || s.n.rare == nil {
+			return
+		}
+		for _, sp := range s.n.rare.inlineSemantics {
+			if !yield(sp) {
+				return
+			}
+		}
+	}
+}
+
 // Descendants returns a preorder DFS iterator over all strict descendants of s.
 func (s SemNode) Descendants() iter.Seq[SemNode] {
 	return func(yield func(SemNode) bool) {
@@ -817,6 +848,7 @@ func cloneRareForRedaction(r *semNodeRare, present semFieldPresence) *semNodeRar
 	cloned := *r
 	cloned.minVal = 0
 	cloned.maxVal = 0
+	cloned.inlineSemantics = nil
 	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 {
 		return nil
 	}
@@ -1063,7 +1095,7 @@ func semanticLabelBoundary(n *RenderNode) bool {
 }
 
 func nodeShouldSkipCollectText(c, root *RenderNode) bool {
-	if c == nil || c.flags&flagDead != 0 || c.isOverlayHost() {
+	if c == nil || c.flags&flagDead != 0 || c.isOverlayHost() || c.kind == kindTextLink {
 		return true
 	}
 	if c == root {
@@ -1092,6 +1124,9 @@ func textNodeSemanticText(c *RenderNode) (text string, hasExplicit bool, isRedac
 		return c.cold.semantics.spec.label, true, false
 	}
 	if c.cold != nil && c.cold.text != nil {
+		if c.cold.text.rich != nil {
+			return c.cold.text.rich.semLabel, false, false
+		}
 		return c.cold.text.content, false, false
 	}
 	return "", false, false
@@ -1525,7 +1560,7 @@ func (b *semBuilder) buildExportedOut(
 }
 
 func nodeUsesCollectText(n *RenderNode, expRole SemanticRole) bool {
-	if n == nil || n.kind == kindText {
+	if n == nil || n.kind == kindText || n.kind == kindTextLink {
 		return false
 	}
 	if n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.setMask&semSetLabel != 0 {
@@ -1686,6 +1721,16 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		txt, _, isRedacted := textNodeSemanticText(n)
 		if !isRedacted {
 			sn.label = txt
+			if n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil && len(n.cold.text.rich.inlineSemantics) > 0 {
+				sn.ensureRare().inlineSemantics = n.cold.text.rich.inlineSemantics
+			}
+		}
+		return
+	}
+	if n.kind == kindTextLink {
+		if n.cold != nil && n.cold.textLink != nil {
+			sn.label = n.cold.textLink.label
+			sn.value = n.cold.textLink.href
 		}
 		return
 	}
@@ -1740,6 +1785,7 @@ func applySemNodeRedactionAndSecure(sn *semNode, n *RenderNode) {
 		if sn.rare != nil {
 			sn.rare.minVal = 0
 			sn.rare.maxVal = 0
+			sn.rare.inlineSemantics = nil
 			if sn.present&(semRarePresentMask&^semHasRange) == 0 && sn.rare.level == 0 {
 				sn.rare = nil
 			}
@@ -1889,6 +1935,16 @@ func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id str
 
 func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
 	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags&^semFlagScroller, sn.id)
+	var inlineSpans []InlineSemanticSpan
+	if sn.rare != nil {
+		inlineSpans = sn.rare.inlineSemantics
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(inlineSpans)))
+	for _, sp := range inlineSpans {
+		buf = binary.AppendVarint(buf, int64(sp.Start))
+		buf = binary.AppendVarint(buf, int64(sp.End))
+		buf = append(buf, byte(sp.Role))
+	}
 	buf = binary.AppendUvarint(buf, uint64(len(kids)))
 	for _, k := range kids {
 		buf = binary.LittleEndian.AppendUint64(buf, k.semHash)

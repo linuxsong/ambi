@@ -2,6 +2,10 @@ package core
 
 import "github.com/linuxsong/ambi/internal/layout"
 
+func (p *framePipeline) needsLayoutPreFrameSnapshots() bool {
+	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0)
+}
+
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
 	p.runLayoutPhaseTx(root, width, height, scale, forceAll, nil)
 }
@@ -23,7 +27,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 			if compErr != nil {
 				p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
 			}
-			if !p.verifyOnly && p.win != nil && len(p.tree.overflowRowIDs) > 0 {
+			if p.needsLayoutPreFrameSnapshots() {
 				p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 				p.win.ensurePreFrameFocusSnapshot(p.tree)
 			}
@@ -445,6 +449,15 @@ func (p *framePipeline) setSubtreeCollapsed(n *RenderNode, collapsed bool) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	if n.kind == kindTextLink {
+		p.clearTextLinkVisibility(n)
+		if !collapsed {
+			if par := n.parentPtr; par != nil && par.flags&(flagDead|flagStyleHidden) == 0 && !par.bounds.Empty() {
+				p.tree.markDirty(par, dirtyLayout)
+			}
+		}
+		return
+	}
 	p.syncNodeCollapsed(n, collapsed)
 	if n.isOverlayHost() {
 		return
@@ -498,6 +511,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		if n.kind == kindOverflowRow {
 			p.collectOverflowRowFrameCollapsed(n, ancestorCollapsed)
 		}
+		if n.kind == kindText && len(n.children) > 0 {
+			p.placeTextLinks(n, scale, ancestorCollapsed)
+		}
 		return
 	}
 	var l layout.Layout
@@ -533,6 +549,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 	if n.kind == kindText {
 		if n.flags&flagHidden == 0 {
 			p.ensureTextParagraphForBounds(n, scale)
+		}
+		if len(n.children) > 0 {
+			p.placeTextLinks(n, scale, ancestorCollapsed)
 		}
 		return
 	}
@@ -755,6 +774,9 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 }
 
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
+	if n.kind == kindTextLink {
+		return textLinkSummaryBounds(n, nodeTheme, p.focusVisible())
+	}
 	ink = n.bounds
 	hit = n.bounds
 	if rs, _ := n.effectiveResolvedStyle(); rs != nil {
@@ -764,6 +786,9 @@ func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (
 	}
 	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
 		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
+	}
+	if n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil {
+		ink = richTextSelfInkBounds(n, n.cold.text, ink)
 	}
 	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
 		cs := p.tree.layout.Layout(n.layoutID).ContentSize

@@ -72,6 +72,7 @@ const (
 	kindScrollView
 	kindCanvas
 	kindOverflowRow
+	kindTextLink
 )
 
 func kindTagName(k nodeKind) string {
@@ -96,6 +97,8 @@ func kindTagName(k nodeKind) string {
 		return "canvas"
 	case kindOverflowRow:
 		return "overflow-row"
+	case kindTextLink:
+		return "link"
 	default:
 		return "node"
 	}
@@ -123,6 +126,7 @@ const (
 	flagScrollable                            // node is an active scroll container
 	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
 	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
+	flagHasDragging                           // node is the active in-app drag target (D4470 #4)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
@@ -204,6 +208,7 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	rich           *richTextCold
 }
 
 type eachSlotKey struct {
@@ -237,6 +242,7 @@ type nodeCold struct {
 
 	// Text payload.
 	text     *textCold
+	textLink *textLinkCold
 	editable *editableCold
 
 	// Canvas payload (nil for non-canvas nodes).

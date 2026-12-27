@@ -26,7 +26,7 @@ func TestLinuxNotoCJKPartialCollection(t *testing.T) {
 	write(collection, buildTestTTC(t, face("SC"), face("HK"), face("TC")))
 	write(jp, face("JP"))
 	fs := newGoFS(t)
-	fs.discoverWith(linuxFonts, dirFinder([]string{dir}))
+	fs.discoverWith(linuxFonts(), dirFinder([]string{dir}))
 	for _, tc := range []struct {
 		lang, region, file string
 		index              int

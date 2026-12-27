@@ -12,6 +12,7 @@ import (
 )
 
 func TestChangedFilesPreservesGitPaths(t *testing.T) {
+	t.Parallel()
 	repo := initBenchTestGitRepo(t)
 	const tracked = "pkg/并发.go"
 	const untracked = "internal/platform/darwin/窗口 +[1].go"
@@ -57,6 +58,7 @@ func TestChangedFilesPreservesGitPaths(t *testing.T) {
 }
 
 func TestEvalConcurrencyASTAndSamePackageSymbols(t *testing.T) {
+	t.Parallel()
 	writeFile := func(t *testing.T, repo, rel, content string) {
 		t.Helper()
 		full := filepath.Join(repo, filepath.FromSlash(rel))

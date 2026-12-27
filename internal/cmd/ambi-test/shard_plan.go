@@ -73,6 +73,52 @@ type durationHistory struct {
 	// PeakRSS is the largest peak resident memory of one process; the pool
 	// weighs the next run's processes by it.
 	PeakRSS uint64 `json:"peak_rss_bytes,omitempty"`
+	// TestFileCount records the package's _test.go count at sampling time so
+	// auto-sharding re-samples after substantial package growth.
+	TestFileCount int `json:"test_file_count,omitempty"`
+	// PlainDuration records the normalized wall duration of the package from a
+	// passing unsharded run so auto-sharding promotes slow small packages.
+	PlainDuration float64 `json:"plain_duration_seconds,omitempty"`
+	// DemotedPlainDuration records the plain duration that triggered promotion
+	// when a sharded run subsequently measured below autoShardDurationThreshold,
+	// preventing plain<->sharded ping-pong until plain duration grows enough.
+	DemotedPlainDuration float64 `json:"demoted_plain_duration_seconds,omitempty"`
+}
+
+// sanitizeDuration clamps negative, NaN, and infinite durations to 0.
+func sanitizeDuration(v float64) float64 {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+const (
+	autoShardColdFileThreshold = 15
+	autoShardDurationThreshold = 12.0 // seconds
+	autoShardGrowthRatio       = 0.25
+)
+
+// shouldAutoShard decides whether lp should be sharded when no explicit
+// shardPkgs allowlist is configured. Sliced runs never consult local history
+// so every host chooses the exact same partition.
+func shouldAutoShard(lp listedPackage, hist *durationHistory, sliceActive bool) bool {
+	fileCount := len(lp.TestGoFiles) + len(lp.XTestGoFiles)
+	if sliceActive || hist == nil {
+		return fileCount >= autoShardColdFileThreshold
+	}
+	if hist.PlainDuration >= autoShardDurationThreshold {
+		return true
+	}
+	if fileCount >= autoShardColdFileThreshold &&
+		(hist.TestFileCount <= 0 || float64(fileCount) >= (1+autoShardGrowthRatio)*float64(hist.TestFileCount)) {
+		return true
+	}
+	var total float64
+	for _, d := range hist.Tests {
+		total += d
+	}
+	return total >= autoShardDurationThreshold
 }
 
 // historyDriftLimit is the relative change in recorded durations below which
@@ -134,7 +180,10 @@ func loadDurationHistory(path, pkg, variant string) (*durationHistory, error) {
 	if err := json.Unmarshal(data, &h); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if h.Version != shardPlanVersion || h.Package != pkg || h.Variant != variant || len(h.Tests) == 0 {
+	h.PlainDuration = sanitizeDuration(h.PlainDuration)
+	h.DemotedPlainDuration = sanitizeDuration(h.DemotedPlainDuration)
+	if h.Version != shardPlanVersion || h.Package != pkg || h.Variant != variant ||
+		(len(h.Tests) == 0 && h.PlainDuration <= 0 && h.DemotedPlainDuration <= 0) {
 		return nil, nil
 	}
 	return &h, nil
@@ -156,17 +205,35 @@ func writeDurationHistory(path string, h *durationHistory) error {
 // the durations moved by more than historyDriftLimit in total, or the peak
 // memory grew by more than that; otherwise the old one stays, so small noise
 // does not reshuffle the plan.
-func mergeDurationHistory(old *durationHistory, pkg, variant string, measured map[string]float64, parallel []string, peakRSS uint64, now time.Time) (*durationHistory, bool) {
+func mergeDurationHistory(old *durationHistory, pkg, variant string, measured map[string]float64, parallel []string, peakRSS uint64, testFileCount int, now time.Time) (*durationHistory, bool) {
 	fresh := &durationHistory{
-		Version:  shardPlanVersion,
-		Package:  pkg,
-		Variant:  variant,
-		Updated:  now.UTC().Format(time.RFC3339),
-		Tests:    maps.Clone(measured),
-		Parallel: slices.Sorted(slices.Values(parallel)),
-		PeakRSS:  peakRSS,
+		Version:       shardPlanVersion,
+		Package:       pkg,
+		Variant:       variant,
+		Updated:       now.UTC().Format(time.RFC3339),
+		Tests:         maps.Clone(measured),
+		Parallel:      slices.Sorted(slices.Values(parallel)),
+		PeakRSS:       peakRSS,
+		TestFileCount: testFileCount,
+		PlainDuration: 0,
 	}
-	if old == nil || !slices.Equal(slices.Sorted(maps.Keys(old.Tests)), slices.Sorted(maps.Keys(measured))) ||
+	var measuredTotal float64
+	for _, d := range measured {
+		measuredTotal += d
+	}
+	switch {
+	case measuredTotal >= autoShardDurationThreshold:
+		fresh.DemotedPlainDuration = 0
+	case old != nil && old.PlainDuration > 0:
+		fresh.DemotedPlainDuration = old.PlainDuration
+	case old != nil:
+		fresh.DemotedPlainDuration = old.DemotedPlainDuration
+	}
+	fileCountGrew := old != nil && testFileCount > 0 &&
+		(old.TestFileCount <= 0 || float64(testFileCount) >= (1+autoShardGrowthRatio)*float64(old.TestFileCount))
+	if old == nil || fileCountGrew ||
+		old.PlainDuration > 0 || fresh.DemotedPlainDuration != old.DemotedPlainDuration ||
+		!slices.Equal(slices.Sorted(maps.Keys(old.Tests)), slices.Sorted(maps.Keys(measured))) ||
 		!slices.Equal(old.Parallel, fresh.Parallel) || float64(peakRSS) > (1+historyDriftLimit)*float64(old.PeakRSS) {
 		return fresh, true
 	}
@@ -428,7 +495,7 @@ func planShards(pkg, variant string, set shardTestSet, k int, hist *durationHist
 	slices.Sort(serial)
 
 	p := &shardPlan{Version: shardPlanVersion, Package: pkg, Variant: variant, Lane: lane, Exclusive: exclusive, Shards: make([][]string, k)}
-	if hist == nil {
+	if hist == nil || len(hist.Tests) == 0 {
 		p.Method = "hash"
 		for _, n := range serial {
 			h := fnv.New32a()

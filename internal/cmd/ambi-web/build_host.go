@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -18,6 +19,107 @@ import (
 	"syscall"
 	"time"
 )
+
+const externalToolTimeout = 120 * time.Second
+
+// BuildOptions controls js/wasm compilation, optimization, and sidecar generation.
+type BuildOptions struct {
+	Pkg      string
+	Title    string
+	WasmPath string
+	Mode     BundleMode
+	Tags     string
+	Debug    bool
+	WasmOpt  string // "auto", "off", or explicit executable path
+	Compress string // "auto", "gzip", or "off"
+	Brotli   string // "auto", "off", or explicit executable path
+}
+
+type buildFlags struct {
+	mode     *string
+	tags     *string
+	debug    *bool
+	wasmOpt  *string
+	compress *string
+	brotli   *string
+}
+
+func registerBuildFlags(fs *flag.FlagSet) buildFlags {
+	return buildFlags{
+		mode:     fs.String("mode", string(ModeDev), "bundle mode: dev or prod"),
+		tags:     fs.String("tags", "", "optional Go build tags passed to go build"),
+		debug:    fs.Bool("debug", false, "preserve debug symbols and skip wasm-opt by default"),
+		wasmOpt:  fs.String("wasm-opt", "", "wasm-opt policy: auto, off, or executable path (defaults: dev=off, prod=auto)"),
+		compress: fs.String("compress", "", "sidecar compression policy: auto, gzip, or off (defaults: dev=off, prod=auto)"),
+		brotli:   fs.String("brotli", "", "brotli policy when compressing: auto, off, or executable path"),
+	}
+}
+
+func resolveBuildOptions(fs *flag.FlagSet, bf buildFlags, pkg, title, wasmPath string) (BuildOptions, error) {
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	mode, err := parseBundleMode(*bf.mode)
+	if err != nil {
+		return BuildOptions{}, err
+	}
+
+	wasmOpt := *bf.wasmOpt
+	if !visited["wasm-opt"] {
+		if mode == ModeProd && !*bf.debug {
+			wasmOpt = "auto"
+		} else {
+			wasmOpt = "off"
+		}
+	}
+	if wasmOpt == "" {
+		return BuildOptions{}, errors.New("ambi-web: empty -wasm-opt value (expected auto, off, or executable path)")
+	}
+	if *bf.debug && visited["wasm-opt"] && wasmOpt != "off" {
+		return BuildOptions{}, fmt.Errorf("ambi-web: -debug cannot be combined with explicit -wasm-opt=%s", wasmOpt)
+	}
+
+	compress := *bf.compress
+	if !visited["compress"] {
+		if mode == ModeProd {
+			compress = "auto"
+		} else {
+			compress = "off"
+		}
+	}
+	if compress != "auto" && compress != "gzip" && compress != "off" {
+		return BuildOptions{}, fmt.Errorf("ambi-web: invalid -compress %q (expected auto, gzip, or off)", compress)
+	}
+
+	brotli := *bf.brotli
+	if !visited["brotli"] {
+		if compress == "auto" {
+			brotli = "auto"
+		} else {
+			brotli = "off"
+		}
+	}
+	if brotli == "" {
+		return BuildOptions{}, errors.New("ambi-web: empty -brotli value (expected auto, off, or executable path)")
+	}
+	if compress != "auto" && visited["brotli"] && brotli != "off" {
+		return BuildOptions{}, fmt.Errorf("ambi-web: -brotli=%s requires -compress=auto", brotli)
+	}
+
+	return BuildOptions{
+		Pkg:      pkg,
+		Title:    title,
+		WasmPath: wasmPath,
+		Mode:     mode,
+		Tags:     *bf.tags,
+		Debug:    *bf.debug,
+		WasmOpt:  wasmOpt,
+		Compress: compress,
+		Brotli:   brotli,
+	}, nil
+}
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -42,6 +144,7 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 	out := fs.String("out", "./dist-web", "output directory for the static bundle")
 	title := fs.String("title", "ambi", "HTML document title")
 	wasmPath := fs.String("wasm", "", "optional path to a precompiled app.wasm")
+	bf := registerBuildFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -50,7 +153,12 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	files, err := prepareBundle(*pkg, *title, *wasmPath)
+	opts, err := resolveBuildOptions(fs, bf, *pkg, *title, *wasmPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "ambi-web build: %v\n", err)
+		return 2
+	}
+	files, err := prepareBundleWithOptions(opts, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web build: %v\n", err)
 		return 1
@@ -59,17 +167,24 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "ambi-web build: %v\n", err)
 		return 1
 	}
-	_, _ = fmt.Fprintf(stdout, "built web bundle at %s\n", *out)
+	_, _ = fmt.Fprintf(stdout, "built web bundle (%s) at %s\n", opts.Mode, *out)
 	return 0
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServeContext(ctx, args, stdout, stderr)
+}
+
+func runServeContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ambi-web serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:0", "listen address")
 	dir := fs.String("dir", "", "existing bundle directory to serve")
 	pkg := fs.String("pkg", "", "Go package to compile and serve directly")
 	title := fs.String("title", "ambi", "HTML document title when building from -pkg")
+	bf := registerBuildFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -82,21 +197,30 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	mode, err := parseBundleMode(*bf.mode)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
+		return 2
+	}
+
 	var files BundleFiles
-	var err error
 	if *dir != "" {
 		files, err = LoadBundle(*dir)
 	} else {
-		files, err = prepareBundle(*pkg, *title, "")
+		var opts BuildOptions
+		opts, err = resolveBuildOptions(fs, bf, *pkg, *title, "")
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
+			return 2
+		}
+		files, err = prepareBundleWithOptions(opts, stderr)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
 		return 1
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := serveBundle(ctx, *addr, files, stdout); err != nil {
+	if err := serveBundleWithMode(ctx, *addr, files, mode, stdout); err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
 		return 1
 	}
@@ -104,6 +228,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 }
 
 func serveBundle(ctx context.Context, addr string, files BundleFiles, stdout io.Writer) error {
+	return serveBundleWithMode(ctx, addr, files, ModeDev, stdout)
+}
+
+func serveBundleWithMode(ctx context.Context, addr string, files BundleFiles, mode BundleMode, stdout io.Writer) error {
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
@@ -111,7 +239,7 @@ func serveBundle(ctx context.Context, addr string, files BundleFiles, stdout io.
 	defer func() { _ = ln.Close() }()
 
 	srv := &http.Server{
-		Handler:           NewHandler(files),
+		Handler:           NewHandlerWithMode(files, mode),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -140,6 +268,21 @@ func serveBundle(ctx context.Context, addr string, files BundleFiles, stdout io.
 }
 
 func prepareBundle(pkg, title, wasmPath string) (BundleFiles, error) {
+	return prepareBundleWithOptions(BuildOptions{
+		Pkg:      pkg,
+		Title:    title,
+		WasmPath: wasmPath,
+		Mode:     ModeDev,
+		WasmOpt:  "off",
+		Compress: "off",
+		Brotli:   "off",
+	}, io.Discard)
+}
+
+func prepareBundleWithOptions(opts BuildOptions, stderr io.Writer) (BundleFiles, error) {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	goroot, err := resolveGoroot()
 	if err != nil {
 		return BundleFiles{}, err
@@ -154,18 +297,144 @@ func prepareBundle(pkg, title, wasmPath string) (BundleFiles, error) {
 	}
 
 	var appWasm []byte
-	if wasmPath != "" {
-		appWasm, err = os.ReadFile(wasmPath)
+	if opts.WasmPath != "" {
+		appWasm, err = os.ReadFile(opts.WasmPath)
 		if err != nil {
 			return BundleFiles{}, fmt.Errorf("read precompiled wasm: %w", err)
 		}
 	} else {
-		appWasm, err = compileWasm(pkg)
+		appWasm, err = compileWasmWithOptions(opts)
 		if err != nil {
 			return BundleFiles{}, err
 		}
 	}
-	return AssembleBundle(title, wasmExecBytes, appWasm), nil
+
+	appWasm, err = maybeRunWasmOpt(appWasm, opts.WasmOpt, stderr)
+	if err != nil {
+		return BundleFiles{}, err
+	}
+
+	files := AssembleBundleWithMode(opts.Title, opts.Mode, wasmExecBytes, appWasm)
+	if err := compressBundle(&files, opts.Compress, opts.Brotli, stderr); err != nil {
+		return BundleFiles{}, err
+	}
+	if opts.Mode == ModeProd {
+		manifest, err := buildManifest(files, opts.Mode)
+		if err != nil {
+			return BundleFiles{}, err
+		}
+		files.Manifest = manifest
+	}
+	return files, nil
+}
+
+func resolveToolPath(policy, defaultName string, stderr io.Writer) (string, bool, error) {
+	switch policy {
+	case "", "off":
+		return "", false, nil
+	case "auto":
+		if path, err := exec.LookPath(defaultName); err == nil {
+			return path, true, nil
+		}
+		_, _ = fmt.Fprintf(stderr, "ambi-web: warning: %s not found; skipping\n", defaultName)
+		return "", false, nil
+	default:
+		path, err := exec.LookPath(policy)
+		if err != nil {
+			return "", false, fmt.Errorf("%s executable %q not found: %w", defaultName, policy, err)
+		}
+		return path, true, nil
+	}
+}
+
+func maybeRunWasmOpt(wasmBytes []byte, policy string, stderr io.Writer) ([]byte, error) {
+	exe, ok, err := resolveToolPath(policy, "wasm-opt", stderr)
+	if err != nil || !ok {
+		return wasmBytes, err
+	}
+	tmpDir, err := os.MkdirTemp("", "ambi-web-opt-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	inPath := filepath.Join(tmpDir, "in.wasm")
+	outPath := filepath.Join(tmpDir, "out.wasm")
+	if err := os.WriteFile(inPath, wasmBytes, 0o600); err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), externalToolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe,
+		"-Oz",
+		"--enable-bulk-memory",
+		"--enable-mutable-globals",
+		"--enable-nontrapping-float-to-int",
+		"--enable-sign-ext",
+		"-o", outPath,
+		inPath,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("wasm-opt failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	optBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, fmt.Errorf("read wasm-opt output: %w", err)
+	}
+	if len(optBytes) == 0 {
+		return nil, errors.New("wasm-opt produced empty output")
+	}
+	return optBytes, nil
+}
+
+func compressBundle(files *BundleFiles, compressPolicy, brotliPolicy string, stderr io.Writer) error {
+	if compressPolicy == "" || compressPolicy == "off" {
+		return nil
+	}
+	files.Gzip = make(map[string][]byte, len(bundleAssetDefs))
+	for _, def := range bundleAssetDefs {
+		gz, err := gzipBytes(def.get(files))
+		if err != nil {
+			return fmt.Errorf("gzip %s: %w", def.name, err)
+		}
+		files.Gzip[def.name] = gz
+	}
+	if compressPolicy == "gzip" {
+		return nil
+	}
+
+	brotliExe, ok, err := resolveToolPath(brotliPolicy, "brotli", stderr)
+	if err != nil || !ok {
+		return err
+	}
+	files.Brotli = make(map[string][]byte, len(bundleAssetDefs))
+	for _, def := range bundleAssetDefs {
+		br, err := runBrotli(brotliExe, def.get(files))
+		if err != nil {
+			return fmt.Errorf("brotli %s: %w", def.name, err)
+		}
+		files.Brotli[def.name] = br
+	}
+	return nil
+}
+
+func runBrotli(exe string, raw []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), externalToolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-q", "11", "-c")
+	cmd.Stdin = bytes.NewReader(raw)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if stdout.Len() == 0 {
+		return nil, errors.New("brotli produced empty output")
+	}
+	return stdout.Bytes(), nil
 }
 
 func resolveGoroot() (string, error) {
@@ -178,7 +447,18 @@ func resolveGoroot() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func compileWasm(pkg string) ([]byte, error) {
+func wasmBuildArgs(opts BuildOptions, outPath string) []string {
+	args := []string{"build"}
+	if !opts.Debug {
+		args = append(args, "-trimpath", "-ldflags=-s -w")
+	}
+	if opts.Tags != "" {
+		args = append(args, "-tags", opts.Tags)
+	}
+	return append(args, "-o", outPath, opts.Pkg)
+}
+
+func compileWasmWithOptions(opts BuildOptions) ([]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "ambi-web-build-*")
 	if err != nil {
 		return nil, err
@@ -186,13 +466,15 @@ func compileWasm(pkg string) ([]byte, error) {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	outPath := filepath.Join(tmpDir, "app.wasm")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	args := wasmBuildArgs(opts, outPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), externalToolTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", outPath, pkg)
+	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("go build %s (js/wasm): %w: %s", pkg, err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("go build %s (js/wasm): %w: %s", opts.Pkg, err, strings.TrimSpace(string(out)))
 	}
 	return os.ReadFile(outPath)
 }

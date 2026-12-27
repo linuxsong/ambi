@@ -17,10 +17,16 @@ import (
 )
 
 func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "internal", "cmd", "ambi-test", "gotest.go")
 	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	for _, d := range []string{"ui", "internal/gpu", "internal/cmd/profile-summary"} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -46,9 +52,73 @@ func TestMetricsAllKeepsRaceIncrementalPasses(t *testing.T) {
 	if len(calls) != 1 || !slices.Equal(calls[0], want) {
 		t.Fatalf("metrics calls = %q, want one call %q", calls, want)
 	}
+
+	// Without ./ui (origin/next layout), skip ./ui and its race intersection passes.
+	if err := os.RemoveAll(filepath.Join(dir, "ui")); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if rc := r.runMetrics(&stepContext{workDir: dir, raceTriggered: true}, io.Discard); rc != 0 {
+		t.Fatalf("metrics without ui returned %d", rc)
+	}
+	wantNoUI := []string{"scripts/test.sh", "gotest", "-race", "-count=1", "-tags", "ambi_metrics", "./internal/gpu", "./internal/cmd/profile-summary"}
+	if len(calls) != 1 || !slices.Equal(calls[0], wantNoUI) {
+		t.Fatalf("metrics without ui calls = %q, want %q", calls, wantNoUI)
+	}
+}
+
+func TestRunnerSkipsMissingUnmountedPackageDirs(t *testing.T) {
+	t.Parallel()
+	cfg, err := LoadConfig(DefaultManifest(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := t.TempDir()
+	var calls [][]string
+	var out bytes.Buffer
+	r := &Runner{OS: "windows", Config: cfg}
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		calls = append(calls, slices.Clone(argv))
+		return 0
+	}
+	sc := &stepContext{workDir: emptyDir}
+
+	for _, targetOS := range []string{"windows", "linux", "darwin"} {
+		out.Reset()
+		r.OS = targetOS
+		if rc := r.runMetrics(sc, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
+			t.Fatalf("empty metrics (%s): rc=%d calls=%v out=%q", targetOS, rc, calls, out.String())
+		}
+	}
+	r.OS = "windows"
+	out.Reset()
+	if rc := r.runLayoutCheck(sc, true, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "./ui not present") {
+		t.Fatalf("empty layoutcheck: rc=%d calls=%v out=%q", rc, calls, out.String())
+	}
+	out.Reset()
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
+		t.Fatalf("empty fuzz: rc=%d calls=%v out=%q", rc, calls, out.String())
+	}
+
+	// Fuzz falls back to ./core when ./ui is absent, and uses ./ui when present.
+	coreDir := filepath.Join(emptyDir, "core")
+	if err := os.MkdirAll(coreDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 1 || calls[0][2] != "./core" {
+		t.Fatalf("core fuzz fallback: rc=%d calls=%v", rc, calls)
+	}
+	calls = nil
+	if err := os.MkdirAll(filepath.Join(emptyDir, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.runFuzz(sc, "", &out); rc != 0 || len(calls) != 1 || calls[0][2] != "./ui" {
+		t.Fatalf("ui fuzz preference: rc=%d calls=%v", rc, calls)
+	}
 }
 
 func TestLinuxWPEBridgeKeepsNativeGroups(t *testing.T) {
+	t.Parallel()
 	cmd := []string{"scripts/linux/container-test.sh", "all"}
 	for _, tc := range []struct {
 		changed []string
@@ -74,6 +144,7 @@ func TestLinuxWPEBridgeKeepsNativeGroups(t *testing.T) {
 }
 
 func TestBenchStepTimeoutOverridesZeroExit(t *testing.T) {
+	t.Parallel()
 	ctx := &stepContext{tier: TierStage, logDir: t.TempDir()}
 	var out bytes.Buffer
 	r := &Runner{Config: &Config{}, Stdout: &out}
@@ -88,6 +159,7 @@ func TestBenchStepTimeoutOverridesZeroExit(t *testing.T) {
 }
 
 func TestCleanupStackPushScopedConcurrencyAndIdempotency(t *testing.T) {
+	t.Parallel()
 	// 1. Nil stack returns a once-wrapped normal cleanup.
 	var nilStack *cleanupStack
 	nilRuns := 0
@@ -185,6 +257,7 @@ func TestCleanupStackPushScopedConcurrencyAndIdempotency(t *testing.T) {
 }
 
 func TestSignalHandlerClaimAndFinish(t *testing.T) {
+	t.Parallel()
 	// 1. Claimed window ignores first signal for cleanup, exits on second signal.
 	h := &signalHandler{sigCh: make(chan os.Signal, 2), doneCh: make(chan struct{})}
 	var stack cleanupStack
@@ -260,6 +333,7 @@ func TestSignalHandlerClaimAndFinish(t *testing.T) {
 }
 
 func TestHoldExclusiveLockCancelExitsImmediately(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires kernel file locks")
 	}
@@ -296,6 +370,7 @@ func TestHoldExclusiveLockCancelExitsImmediately(t *testing.T) {
 }
 
 func TestDailyFirstRunDoesNotWriteBenchBaseUntilFinish(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	cfg, err := LoadConfig(DefaultManifest(), []string{
 		"HOME=" + stateDir,

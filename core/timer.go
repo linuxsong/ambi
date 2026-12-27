@@ -707,6 +707,7 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 	}
 	w.timers.draining = true
 	w.timers.drainNow = limitNow
+	completed := false
 	defer func() {
 		if hitMask != 0 && !w.closed {
 			w.timers.discardDueByMask(limitNow, hitMask)
@@ -714,6 +715,13 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 		w.timers.draining = false
 		w.timers.drainNow = time.Time{}
 		w.timers.syncWallTimer()
+		if w.app != nil {
+			if completed {
+				w.app.flushDirtyCursors()
+			} else {
+				w.app.wakeWindowsWithPendingSideEffectsSafe()
+			}
+		}
 	}()
 	w.app.withPhase(phaseDraining, func() {
 		for !w.closed && w.app.isAlive() && w.pipeline != nil {
@@ -750,5 +758,6 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 			}
 		}
 	})
+	completed = true
 	return hitMask
 }

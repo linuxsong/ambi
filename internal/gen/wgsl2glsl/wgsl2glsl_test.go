@@ -198,6 +198,15 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 	if len(assets.programs) != 1 || !assets.programs[0].Samplers[0].Unfilterable || assets.programs[0].Samplers[0].TextureUnit != 0 {
 		t.Fatalf("unexpected assembled program: %+v", assets.programs)
 	}
+	goSrc := string(assets.goBytes)
+	for _, forbidden := range []string{`import _ "embed"`, "//go:embed", "var WebGL2ShadersJS"} {
+		if strings.Contains(goSrc, forbidden) {
+			t.Fatalf("generated Go file must not contain %q:\n%s", forbidden, goSrc)
+		}
+	}
+	if !strings.Contains(goSrc, `ExpectedWGSLSHA256 = "abc"`) || !strings.Contains(goSrc, "ExpectedWebGL2ShadersJSSHA256 =") {
+		t.Fatalf("generated Go file missing digest constants:\n%s", goSrc)
+	}
 
 	// Duplicate program key from naga_driver must fail closed.
 	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps, "a:b": ps}, []nagaProgram{validNP, validNP}); err == nil || !strings.Contains(err.Error(), "duplicate pipeline key") {

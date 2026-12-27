@@ -16,7 +16,19 @@ skip=$AMBI_TEST_NOTIFY_SKIP
 work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-notify.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-AMBI_VERIFY_NOTIFY=1 go test -count=1 ./examples/... ./internal/loads/... || exit 1
+pre_pkgs=()
+for d in examples internal/loads; do
+	if [[ -d $d ]]; then
+		pre_pkgs[${#pre_pkgs[@]}]="./$d/..."
+	fi
+done
+if [[ ${#pre_pkgs[@]} -gt 0 ]]; then
+	AMBI_VERIFY_NOTIFY=1 go test -count=1 "${pre_pkgs[@]}" || exit 1
+fi
+if [[ ! -d ui ]]; then
+	echo "verify-notify: ./ui not present, skipped"
+	exit 0
+fi
 
 rc=0
 AMBI_VERIFY_NOTIFY=1 go test -json -count=1 -skip "$skip" ./ui >"$work/ui.json" || rc=$?

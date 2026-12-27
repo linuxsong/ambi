@@ -152,7 +152,7 @@ func TestLinuxDiscovery(t *testing.T) {
 	write("truetype/broken/LiberationSans-Regular.ttf", []byte("garbage"))
 
 	fs := newGoFS(t)
-	fs.discoverWith(linuxFonts, walkFinder([]string{root, filepath.Join(root, "missing")}))
+	fs.discoverWith(linuxFonts(), walkFinder([]string{root, filepath.Join(root, "missing")}))
 	if len(fs.sans) != 2 || fs.sans[0].weight != 400 || fs.sans[1].weight <= 500 || fs.sans[0].path != regular {
 		for _, r := range fs.sans {
 			t.Logf("sans %d %s %q", r.weight, r.path, r.family)
@@ -200,7 +200,7 @@ func TestWindowsDiscovery(t *testing.T) {
 	write(user, "malgun.ttf", goregular.TTF) // installed for the user only
 
 	fs := newGoFS(t)
-	fs.discoverWith(windowsFonts, dirFinder(windowsFontDirs()))
+	fs.discoverWith(windowsFonts(), dirFinder(windowsFontDirs()))
 	if len(fs.sans) != 2 || filepath.Base(fs.sans[0].path) != "segoeui.ttf" || len(fs.mono) != 1 {
 		t.Fatalf("sans %d faces, mono %d", len(fs.sans), len(fs.mono))
 	}
@@ -231,7 +231,7 @@ func TestWindowsDiscovery(t *testing.T) {
 	colr, cpal := testColorTables(0, 10, 20)
 	write(system, "seguiemj.ttf", testColorFont(t, colr, cpal))
 	fs = newGoFS(t)
-	fs.discoverWith(windowsFonts, dirFinder(windowsFontDirs()))
+	fs.discoverWith(windowsFonts(), dirFinder(windowsFontDirs()))
 	fs.cjkI[cjkSC] = fs.obliques(fs.cjk[cjkSC])
 	fs.koreanI = fs.obliques(fs.korean)
 	fs.symbolsI = fs.obliques(fs.symbols)
@@ -315,7 +315,7 @@ func TestFallbackCoverageReadsCmap(t *testing.T) {
 	write("seguisym.ttf", goregular.TTF)
 
 	fs := newGoFS(t)
-	fs.discoverWith(windowsFonts, dirFinder(windowsFontDirs()))
+	fs.discoverWith(windowsFonts(), dirFinder(windowsFontDirs()))
 	if len(fs.scripts) != 3 {
 		t.Fatalf("script families %v", fs.scripts)
 	}

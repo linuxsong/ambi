@@ -96,6 +96,12 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	if n.isTransparentHost() {
 		return nil
 	}
+	if n.kind == kindTextLink {
+		if n.cold != nil && n.cold.textLink != nil && pointInRects(n.cold.textLink.hits, pt) {
+			return n
+		}
+		return nil
+	}
 	// Opacity(0) and flagDisabled nodes remain hit-testable and occlude siblings below.
 	rs, _ := n.effectiveResolvedStyle()
 	radii := resolvedRadii(rs, n.effectiveLayoutDir())

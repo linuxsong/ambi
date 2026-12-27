@@ -2,19 +2,12 @@
 
 package browser
 
-import _ "embed"
-
-// WebGL2ShadersJS holds the generated ES module containing GLSL ES 3.00 shaders,
-// pipeline reflection metadata, and a pure-JS FIPS 180-4 SHA-256 helper.
-//
-//go:embed js/webgl2_shaders_gen.mjs
-var WebGL2ShadersJS string
-
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
-	// shaderSource used to generate WebGL2ShadersJS.
+	// shaderSource used to generate js/webgl2_shaders_gen.mjs.
 	ExpectedWGSLSHA256 = "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea"
 
-	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of WebGL2ShadersJS.
+	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of
+	// js/webgl2_shaders_gen.mjs.
 	ExpectedWebGL2ShadersJSSHA256 = "dba85054d23ad927916c4e9b5a9bd9cfd82641669cff406ea72be3489f73dbec"
 )

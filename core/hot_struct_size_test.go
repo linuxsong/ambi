@@ -95,6 +95,43 @@ func TestSemNodeSizeAndPtrData(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[semNode]()); got != 184 {
 		t.Fatalf("ptrdata(semNode) = %d, want 184", got)
 	}
+	if got := unsafe.Sizeof(SemNode{}); got != 8 {
+		t.Fatalf("sizeof(SemNode) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[SemNode]()); got != 8 {
+		t.Fatalf("ptrdata(SemNode) = %d, want 8", got)
+	}
+}
+
+func TestTextSpanSizeAndPtrData(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(TextSpan{}); got != 56 {
+		t.Fatalf("sizeof(TextSpan) = %d, want 56", got)
+	}
+	if got := typePtrData(reflect.TypeFor[TextSpan]()); got != 24 {
+		t.Fatalf("ptrdata(TextSpan) = %d, want 24", got)
+	}
+	if got := unsafe.Sizeof(TextElement{}); got > 144 {
+		t.Fatalf("sizeof(TextElement) = %d, want <= 144", got)
+	}
+
+	// Plain Text must stay on the zero-overhead path with nil richTextCold and no link children.
+	tree := newTreeStore(NewApp())
+	pipe := newFramePipeline(tree, nil)
+	pipe.runSyncFrame(Text("hi"), 200, 80, 1)
+	root := tree.rootNode()
+	if root == nil || root.cold == nil || root.cold.text == nil {
+		t.Fatalf("expected reconciled text node, got %+v", root)
+	}
+	if root.cold.text.rich != nil {
+		t.Fatal("plain Text must keep textCold.rich == nil")
+	}
+	if len(root.children) != 0 {
+		t.Fatalf("plain Text children len = %d, want 0", len(root.children))
+	}
 }
 
 func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {

@@ -37,8 +37,9 @@ func TestWindowsFontProbe(t *testing.T) {
 		}
 	}
 	find := dirFinder(dirs)
-	for _, group := range [][]candidate{windowsFonts.sans[:2], windowsFonts.mono[:2], windowsFonts.scripts,
-		windowsFonts.emoji, {{file("KhmerUI.ttf"), file("KhmerUIB.ttf"), file("Laoui.ttf"), file("Laouib.ttf")}}} {
+	wf := windowsFonts()
+	for _, group := range [][]candidate{wf.sans[:2], wf.mono[:2], wf.scripts,
+		wf.emoji, {{file("KhmerUI.ttf"), file("KhmerUIB.ttf"), file("Laoui.ttf"), file("Laouib.ttf")}}} {
 		seen := make(map[string]bool)
 		for _, c := range group {
 			for _, ff := range c {
@@ -120,12 +121,13 @@ func TestWindowsFontCosts(t *testing.T) {
 	if _, ok := find("seguiemj.ttf"); !ok {
 		t.Skip("Segoe UI Emoji is not installed")
 	}
-	before := windowsFonts
+	wf := windowsFonts()
+	before := wf
 	before.sans, before.mono = before.sans[1:], before.mono[1:]
 	before.scripts, before.emoji = nil, nil
 	var discovery [2][]time.Duration
 	for range 10 {
-		for i, pf := range []platformFonts{before, windowsFonts} {
+		for i, pf := range []platformFonts{before, wf} {
 			fs := newGoFS(t)
 			start := time.Now()
 			fs.discoverWith(pf, find)

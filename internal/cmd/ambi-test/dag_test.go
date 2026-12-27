@@ -21,6 +21,11 @@ import (
 func newDAGTestRunner(t *testing.T, extraEnv ...string) (*Runner, *bytes.Buffer, string, string) {
 	t.Helper()
 	repo := initTestGitRepo(t)
+	for _, rel := range []string{"ui", "internal/layout"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stateDir := t.TempDir()
 	env := append([]string{
 		"HOME=" + stateDir,
@@ -50,6 +55,7 @@ func newDAGTestRunner(t *testing.T, extraEnv ...string) (*Runner, *bytes.Buffer,
 }
 
 func TestResTrackerSymmetricMatrix(t *testing.T) {
+	t.Parallel()
 	allRes := []struct {
 		name  string
 		mask  ResourceMask
@@ -134,6 +140,7 @@ func TestResTrackerSymmetricMatrix(t *testing.T) {
 }
 
 func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
+	t.Parallel()
 	tr := newResTracker(2, 16<<30)
 	held := tr.tryAcquire(ResLocalLinuxVM, true)
 	if held == nil {
@@ -245,6 +252,7 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 }
 
 func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
+	t.Parallel()
 	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz gui", "AMBI_TEST_MAX_PARALLEL=3")
 	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux && h != HostWindows, "skip vm" }
 
@@ -302,6 +310,7 @@ func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
 }
 
 func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -448,6 +457,7 @@ func execGitCmd(dir string, args ...string) error {
 }
 
 func TestDAGStageTopologyAndPriority(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -456,6 +466,7 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 	// gui:darwin after heavy & windows VM (may overlap gui:linux-remote), maxConcurrent >= 3.
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/layout/tree.go", "package layout\n")
 	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	r, out := env.newRunner(
@@ -572,6 +583,7 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 }
 
 func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
+	t.Parallel()
 	// Under 32 GiB, ResLocalLinuxVM and ResLocalWindowsVM can coexist, so rule 4
 	// alone must serialize gui-if-touched (linux VM) before gui (windows VM).
 	r, out, repo, _ := newDAGTestRunner(
@@ -762,6 +774,7 @@ func updateAtomicMax(dst *atomic.Int32, cur int32) {
 }
 
 func TestDAGCycleDetectionAndCrossPlatformMapping(t *testing.T) {
+	t.Parallel()
 	cyclic := []dagNode{
 		{id: 0, succ: []int{1}, inDeg: 1},
 		{id: 1, succ: []int{0}, inDeg: 1},
@@ -789,6 +802,7 @@ func TestDAGCycleDetectionAndCrossPlatformMapping(t *testing.T) {
 }
 
 func TestDAGEvalGUIErrorInGate(t *testing.T) {
+	t.Parallel()
 	r, out, repo, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_BASE=HEAD", "AMBI_TEST_GUI_PATHS=[invalid")
 	// Trigger a non-empty diff against base so EvalGUI compiles AMBI_TEST_GUI_PATHS.
 	writeFile := func(rel, content string) {
@@ -820,6 +834,7 @@ func TestDAGEvalGUIErrorInGate(t *testing.T) {
 }
 
 func TestDAGPrestartInfraFailWaitsUntilGUIGate(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -877,6 +892,7 @@ func TestDAGPrestartInfraFailWaitsUntilGUIGate(t *testing.T) {
 }
 
 func TestDAGAllProbesFalseWithLockedExReturnsAttention(t *testing.T) {
+	t.Parallel()
 	r, out, _, stateDir := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_GUI_DARWIN=", "AMBI_TEST_MAX_PARALLEL=3")
 	lockPath := filepath.Join(stateDir, "exclusive.lock")
 	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "other"}, 0, io.Discard)
@@ -891,6 +907,7 @@ func TestDAGAllProbesFalseWithLockedExReturnsAttention(t *testing.T) {
 }
 
 func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1024,6 +1041,7 @@ func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
 }
 
 func TestDAGGUITargetFailureKeepGoing0WaitsSiblings(t *testing.T) {
+	t.Parallel()
 	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui notify", "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
 	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
 
@@ -1077,11 +1095,13 @@ func TestDAGGUITargetFailureKeepGoing0WaitsSiblings(t *testing.T) {
 }
 
 func TestDAGPrestartAbortNilSafe(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/layout/tree.go", "package layout\n")
 	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
@@ -1106,6 +1126,7 @@ func TestDAGPrestartAbortNilSafe(t *testing.T) {
 }
 
 func TestDAGGUIStepTimeoutAndJoinOrder(t *testing.T) {
+	t.Parallel()
 	// 1. Step timeout diagnostic written by guiJoin before cancelStep().
 	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui", "AMBI_TEST_STEP_TIMEOUT=80ms", "AMBI_TEST_MAX_PARALLEL=3")
 	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
@@ -1152,6 +1173,7 @@ func TestDAGGUIStepTimeoutAndJoinOrder(t *testing.T) {
 }
 
 func TestDAGBufferedReplayNoInterleaveAndCancel(t *testing.T) {
+	t.Parallel()
 	// 1. >128 KiB concurrent output from layoutcheck and fuzz replays without interleaving.
 	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz", "AMBI_TEST_MAX_PARALLEL=2")
 	const linesPerStep = 2400 // > 128 KiB each
@@ -1228,6 +1250,7 @@ func (w *cancelAfterFirstChunkWriter) Write(p []byte) (int, error) {
 }
 
 func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
+	t.Parallel()
 	// 1. Direct verification of canceledByAbort snapshot: when schedCtx is cancelled
 	// while rootCtx is still live, runStepWithLogMode reports canceledByAbort=true
 	// and suppresses buffered terminal replay.
@@ -1318,8 +1341,9 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 	// under KEEP_GOING=0 is preserved as fuzz-explore=0 while bench is bench=not-run.
 	r, out, repo, stateDir := newDAGTestRunner(t, "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
 	for rel, content := range map[string]string{
-		"ui/m_test.go":           "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
-		"internal/gpu/m_test.go": "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/layout/tree.go": "package layout\n",
+		"ui/m_test.go":            "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/gpu/m_test.go":  "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
 	} {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -1396,6 +1420,7 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 }
 
 func TestDAGRunDoneBlocksWorktreeTeardownOnSignal(t *testing.T) {
+	t.Parallel()
 	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz", "AMBI_TEST_MAX_PARALLEL=2")
 	var cleanups cleanupStack
 	var mu sync.Mutex
@@ -1464,6 +1489,7 @@ func TestDAGRunDoneBlocksWorktreeTeardownOnSignal(t *testing.T) {
 }
 
 func TestConfigMaxParallelAndDailyPlan(t *testing.T) {
+	t.Parallel()
 	if got := autoMaxParallel(4); got != 2 {
 		t.Fatalf("autoMaxParallel(4)=%d, want 2", got)
 	}
@@ -1554,6 +1580,7 @@ func TestConfigMaxParallelAndDailyPlan(t *testing.T) {
 }
 
 func TestConfigGPUTestTimeoutAndRemoteForwarding(t *testing.T) {
+	t.Parallel()
 	if !strings.Contains(DefaultKeepEnv, "AMBI_GPU_TEST_TIMEOUT") {
 		t.Fatalf("DefaultKeepEnv missing AMBI_GPU_TEST_TIMEOUT: %q", DefaultKeepEnv)
 	}
@@ -1633,6 +1660,7 @@ func TestConfigGPUTestTimeoutAndRemoteForwarding(t *testing.T) {
 }
 
 func TestDAGSignalHoldsSharedLockUntilRemoteStops(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh and flock")
 	}
@@ -1766,6 +1794,7 @@ exec %s "$@"
 }
 
 func TestDAGSignalHoldsSharedLockDuringContainerCleanup(t *testing.T) {
+	t.Parallel()
 	lockPath := filepath.Join(t.TempDir(), "ctr.lock")
 	r, _, _, _ := newDAGTestRunner(
 		t,
@@ -1840,6 +1869,7 @@ func TestDAGSignalHoldsSharedLockDuringContainerCleanup(t *testing.T) {
 }
 
 func TestDAGGUIJoinYieldsLockWhenDraining(t *testing.T) {
+	t.Parallel()
 	lockPath := filepath.Join(t.TempDir(), "drain-join.lock")
 	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
 	var cleanups cleanupStack
@@ -1884,6 +1914,7 @@ func TestDAGGUIJoinYieldsLockWhenDraining(t *testing.T) {
 }
 
 func TestSerialRunGUITargetsSignalWaitsForActiveTargets(t *testing.T) {
+	t.Parallel()
 	lockPath := filepath.Join(t.TempDir(), "serial-gui.lock")
 	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
 	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
@@ -1958,6 +1989,7 @@ func TestSerialRunGUITargetsSignalWaitsForActiveTargets(t *testing.T) {
 }
 
 func TestDAGManualOSesSorted(t *testing.T) {
+	t.Parallel()
 	got := sortManualOSes([]string{"windows", "linux-arm64", "custom", "darwin", "linux"})
 	want := []string{"darwin", "linux", "linux-arm64", "windows", "custom"}
 	if !slices.Equal(got, want) {

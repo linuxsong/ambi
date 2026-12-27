@@ -8,6 +8,9 @@ import (
 	"sync"
 )
 
+// ErrUnsupported reports that an operation is not yet supported by the runtime.
+var ErrUnsupported = errors.ErrUnsupported
+
 const (
 	maxErrorLedgerCap      = 256
 	maxOnErrorDrainPerTurn = 256
@@ -224,8 +227,11 @@ func (a *App) flushPendingOnErrors() {
 	a.inOnError = true
 	defer func() {
 		a.inOnError = false
-		if !completed {
+		if completed {
+			a.flushDirtyCursors()
+		} else {
 			a.schedulePostOnUnwind()
+			a.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	drained := 0

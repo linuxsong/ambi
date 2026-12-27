@@ -601,15 +601,7 @@ func shiftRect(r Rect, dx, dy float32) Rect {
 	return Rect{X: r.X + dx, Y: r.Y + dy, Width: r.Width, Height: r.Height}
 }
 
-func nodeWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
-	geom := eventGeometryNode(n)
-	if geom == nil || geom.flags&flagHidden != 0 {
-		return Rect{}, false
-	}
-	if geom.isOverlayHost() {
-		return geom.bounds, true
-	}
-	r := geom.bounds
+func shiftRectToWindowCoords(tree *treeStore, geom *RenderNode, r Rect) Rect {
 	var scale float32 = 1
 	if tree != nil {
 		scale = normalizeScale(tree.presentedScale)
@@ -624,7 +616,25 @@ func nodeWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
 			r.Y -= shift.Y
 		}
 	}
-	return r, true
+	return r
+}
+
+func rectToWindowCoords(tree *treeStore, n *RenderNode, r Rect) Rect {
+	if n == nil || n.flags&flagHidden != 0 || r.Empty() {
+		return Rect{}
+	}
+	return shiftRectToWindowCoords(tree, n, r).Intersect(nodeWindowClipRect(tree, n))
+}
+
+func nodeWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
+	geom := eventGeometryNode(n)
+	if geom == nil || geom.flags&flagHidden != 0 {
+		return Rect{}, false
+	}
+	if geom.isOverlayHost() {
+		return geom.bounds, true
+	}
+	return shiftRectToWindowCoords(tree, geom, geom.bounds), true
 }
 
 // nodePrevWindowBounds projects prevBounds using sc.hasPrevOffset only — never

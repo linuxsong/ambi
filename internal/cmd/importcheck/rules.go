@@ -696,6 +696,9 @@ func (c *ruleChecker) checkChartRules(p *pkgInfo) {
 	if !matchesTree(ip, modPrefix+"/chart") {
 		return
 	}
+	c.forbidImports(p, func(imp string) bool {
+		return imp == "reflect"
+	}, "chart production code must not import reflect")
 	if !isPrivateSubpackage(ip, "chart") {
 		c.onlyAllowed(p, func(imp string) bool {
 			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, modPrefix+"/chart")

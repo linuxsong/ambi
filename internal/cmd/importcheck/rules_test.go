@@ -1383,3 +1383,83 @@ func TestRulesMatrixTable(t *testing.T) {
 		})
 	}
 }
+
+func TestChartRejectsProductionReflect(t *testing.T) {
+	spec := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "chart_root", path: modPrefix + "/chart"},
+		{name: "chart_public_subpkg", path: modPrefix + "/chart/series"},
+		{name: "chart_internal_subpkg", path: modPrefix + "/chart/internal/scale"},
+		{name: "chart_nested_private_subpkg", path: modPrefix + "/chart/series/internal/helper"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{
+				spec: spec,
+				pkgs: []pkgInfo{{
+					ImportPath: tc.path,
+					Imports:    []string{"reflect"},
+				}},
+			})
+			if len(got) == 0 {
+				t.Fatalf("expected reflect violation for %s, got none", tc.path)
+			}
+			found := false
+			for _, v := range got {
+				if strings.Contains(v.rule, "chart production code must not import reflect") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("violations %+v did not contain reflect rule", got)
+			}
+		})
+	}
+}
+
+func TestChartAllowsTestOnlyReflect(t *testing.T) {
+	spec := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+	cases := []struct {
+		name string
+		pkg  pkgInfo
+	}{
+		{
+			name: "chart_root_test_imports",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/chart",
+				Imports:      []string{"fmt", modPrefix + "/core"},
+				TestImports:  []string{"reflect", "testing"},
+				XTestImports: []string{"reflect", "testing", modPrefix + "/chart"},
+			},
+		},
+		{
+			name: "chart_public_subpkg_test_imports",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/chart/series",
+				Imports:      []string{"math", modPrefix + "/core"},
+				TestImports:  []string{"reflect", "testing"},
+				XTestImports: []string{"reflect", "testing", modPrefix + "/chart/series"},
+			},
+		},
+		{
+			name: "chart_internal_subpkg_test_imports",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/chart/internal/scale",
+				Imports:      []string{"math"},
+				TestImports:  []string{"reflect", "testing"},
+				XTestImports: []string{"reflect", "testing", modPrefix + "/chart/internal/scale"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkLoadedSet(loadedSet{spec: spec, pkgs: []pkgInfo{tc.pkg}}); len(got) > 0 {
+				t.Fatalf("expected no violations for test-only reflect in %s, got %+v", tc.pkg.ImportPath, got)
+			}
+		})
+	}
+}

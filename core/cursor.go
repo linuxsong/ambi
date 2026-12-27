@@ -527,11 +527,22 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 		if hasCursor {
 			return c, true
 		}
-		if cur.kind == kindEditableText {
-			return CursorText, true
+		if c, ok := implicitCursorForNode(cur.kind); ok {
+			return c, true
 		}
 	}
 	return CursorDefault, true
+}
+
+func implicitCursorForNode(kind nodeKind) (Cursor, bool) {
+	switch kind {
+	case kindEditableText:
+		return CursorText, true
+	case kindTextLink:
+		return CursorPointer, true
+	default:
+		return CursorDefault, false
+	}
 }
 
 func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {

@@ -2292,60 +2292,250 @@ func TestCursorUnwindSafeDedupeSideEffectsMatrixAndAdvanceSingleWake(t *testing.
 }
 
 func TestCursorTextLinkHoverActiveDirtyAndCursorSync(t *testing.T) {
-	clicked := 0
-	var textRef Ref
-	hc := newPointerTestHeadless(t, Rich(
-		Span("open link").Link(func(*Cx) { clicked++ }),
-	).Ref(&textRef), 200, 80)
-	defer hc.Close()
+	t.Run("end_to_end_hover_press_release_leave", func(t *testing.T) {
+		clicked := 0
+		var textRef Ref
+		hc := newPointerTestHeadless(t, Rich(
+			Span("open link").Link(func(*Cx) { clicked++ }),
+		).Ref(&textRef), 200, 80)
+		defer hc.Close()
 
-	w := hc.win
-	w.plat = newFakeCursorPlat()
-	parentText := w.pipeline.tree.arena.resolve(textRef.NodeID())
-	if parentText == nil || len(parentText.children) != 1 || parentText.children[0].kind != kindTextLink {
-		t.Fatalf("expected single kindTextLink child under Rich text, got %+v", parentText)
-	}
-	linkNode := parentText.children[0]
-	if linkNode.cold == nil || linkNode.cold.textLink == nil || len(linkNode.cold.textLink.hits) == 0 {
-		t.Fatal("expected hit rect on kindTextLink")
-	}
-	hit := linkNode.cold.textLink.hits[0]
-	center := Point{X: hit.X + hit.Width/2, Y: hit.Y + hit.Height/2}
+		w := hc.win
+		w.plat = newFakeCursorPlat()
+		parentText := w.pipeline.tree.arena.resolve(textRef.NodeID())
+		if parentText == nil || len(parentText.children) != 1 || parentText.children[0].kind != kindTextLink {
+			t.Fatalf("expected single kindTextLink child under Rich text, got %+v", parentText)
+		}
+		linkNode := parentText.children[0]
+		if linkNode.cold == nil || linkNode.cold.textLink == nil || len(linkNode.cold.textLink.hits) == 0 {
+			t.Fatal("expected hit rect on kindTextLink")
+		}
+		hit := linkNode.cold.textLink.hits[0]
+		center := Point{X: hit.X + hit.Width/2, Y: hit.Y + hit.Height/2}
 
-	// 1. Hover into kindTextLink: setHoverFlag marks parent kindText dirtyPaint AND resolves CursorPointer.
-	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: center})
-	if linkNode.flags&flagHasHover == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
-		t.Fatalf("link hover: hover=%v dirtyPaint=%v cursor=%v",
-			linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
-	}
-	hc.Frame()
+		// 1. Hover into kindTextLink: setHoverFlag marks parent kindText dirtyPaint AND resolves implicit CursorPointer.
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: center})
+		if linkNode.flags&flagHasHover == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
+			t.Fatalf("link hover: hover=%v dirtyPaint=%v cursor=%v",
+				linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+		}
+		hc.Frame()
 
-	// 2. Press on kindTextLink: syncInteractionFlags marks dirtyPaint AND marks cursor dirty.
-	w.cursor.committed = CursorDefault
-	w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
-	if linkNode.flags&flagHasActive == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
-		t.Fatalf("link active: active=%v dirtyPaint=%v cursor=%v",
-			linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
-	}
-	hc.Frame()
+		// 2. Press on kindTextLink: syncInteractionFlags marks dirtyPaint AND keeps CursorPointer synced.
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
+		if linkNode.flags&flagHasActive == 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorPointer {
+			t.Fatalf("link active: active=%v dirtyPaint=%v cursor=%v",
+				linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+		}
+		hc.Frame()
 
-	// 3. Release on kindTextLink: syncInteractionFlags clears active, marks dirtyPaint, fires click, and marks cursor dirty.
-	w.cursor.committed = CursorDefault
-	w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
-	if linkNode.flags&flagHasActive != 0 || parentText.dirty&dirtyPaint == 0 || clicked != 1 || w.cursor.committed != CursorPointer {
-		t.Fatalf("link release: active=%v dirtyPaint=%v clicked=%d cursor=%v",
-			linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, clicked, w.cursor.committed)
-	}
-	hc.Frame()
+		// 3. Release on kindTextLink: syncInteractionFlags clears active, marks dirtyPaint, fires click, keeps CursorPointer.
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: center})
+		if linkNode.flags&flagHasActive != 0 || parentText.dirty&dirtyPaint == 0 || clicked != 1 || w.cursor.committed != CursorPointer {
+			t.Fatalf("link release: active=%v dirtyPaint=%v clicked=%d cursor=%v",
+				linkNode.flags&flagHasActive != 0, parentText.dirty&dirtyPaint != 0, clicked, w.cursor.committed)
+		}
+		hc.Frame()
 
-	// 4. Move outside link: clearHoverFlag clears hover, marks dirtyPaint, and restores Default cursor.
-	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 190, Y: 70}})
-	if linkNode.flags&flagHasHover != 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorDefault {
-		t.Fatalf("link leave: hover=%v dirtyPaint=%v cursor=%v",
-			linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
-	}
-	hc.Frame()
-	if err := hc.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental after link cursor cycle: %v", err)
-	}
+		// 4. Move outside link: clearHoverFlag clears hover, marks dirtyPaint, and restores Default cursor.
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 190, Y: 70}})
+		if linkNode.flags&flagHasHover != 0 || parentText.dirty&dirtyPaint == 0 || w.cursor.committed != CursorDefault {
+			t.Fatalf("link leave: hover=%v dirtyPaint=%v cursor=%v",
+				linkNode.flags&flagHasHover != 0, parentText.dirty&dirtyPaint != 0, w.cursor.committed)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after link cursor cycle: %v", err)
+		}
+	})
+
+	t.Run("disabled_self_and_ancestor_fallback_and_explicit_override", func(t *testing.T) {
+		ancestorDisabled := NewState(true)
+		var textRef Ref
+		hc := newPointerTestHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Rich(Span("open link").Link(func(*Cx) {})).Ref(&textRef),
+			).Disabled(ancestorDisabled.Get(cx)).
+				Style(NewStyle().Width(200).Height(80).Build())
+		}), 200, 80)
+		defer hc.Close()
+
+		w := hc.win
+		w.plat = newFakeCursorPlat()
+		parentText := w.pipeline.tree.arena.resolve(textRef.NodeID())
+		if parentText == nil || len(parentText.children) != 1 || parentText.children[0].kind != kindTextLink {
+			t.Fatalf("expected single kindTextLink child, got %+v", parentText)
+		}
+		linkNode := parentText.children[0]
+		if linkNode.declaredStyle != (Style{}) {
+			t.Fatalf("kindTextLink must rely on implicitCursorForNode rather than static declaredStyle: got %+v", linkNode.declaredStyle)
+		}
+		hit := linkNode.cold.textLink.hits[0]
+		center := Point{X: hit.X + hit.Width/2, Y: hit.Y + hit.Height/2}
+
+		// 1. Ancestor Disabled(true): hovering kindTextLink falls back to CursorDefault (never CursorPointer).
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: center})
+		if w.cursor.committed != CursorDefault {
+			t.Fatalf("ancestor-disabled link hover cursor = %v, want CursorDefault", w.cursor.committed)
+		}
+
+		// 2. Toggle ancestor enabled while pointer stays stationary over link: cursor updates to CursorPointer.
+		ancestorDisabled.Set(false)
+		hc.Frame()
+		if w.cursor.committed != CursorPointer {
+			t.Fatalf("re-enabled link stationary cursor = %v, want CursorPointer", w.cursor.committed)
+		}
+
+		// 3. Self Disabled(true) on kindTextLink: falls back to CursorDefault, then restores CursorPointer when cleared.
+		linkNode.flags |= flagOwnDisabled
+		w.markCursorDirty()
+		w.app.flushDirtyCursors()
+		if w.cursor.committed != CursorDefault {
+			t.Fatalf("self-disabled link cursor = %v, want CursorDefault", w.cursor.committed)
+		}
+		linkNode.flags &^= flagOwnDisabled
+		w.markCursorDirty()
+		w.app.flushDirtyCursors()
+		if w.cursor.committed != CursorPointer {
+			t.Fatalf("self-enabled link cursor = %v, want CursorPointer", w.cursor.committed)
+		}
+
+		// 4. Explicit style override on kindTextLink takes precedence over implicit CursorPointer (enabled & disabled).
+		linkNode.declaredStyle = NewStyle().Cursor(CursorGrab).Build()
+		w.markCursorDirty()
+		w.app.flushDirtyCursors()
+		if w.cursor.committed != CursorGrab {
+			t.Fatalf("explicit cursor override on enabled link = %v, want CursorGrab", w.cursor.committed)
+		}
+		linkNode.declaredStyle = NewStyle().Disabled(NewStyle().Cursor(CursorResizeNS).Build()).Build()
+		linkNode.flags |= flagOwnDisabled
+		w.markCursorDirty()
+		w.app.flushDirtyCursors()
+		if w.cursor.committed != CursorResizeNS {
+			t.Fatalf("explicit disabled cursor override on link = %v, want CursorResizeNS", w.cursor.committed)
+		}
+
+		// Restore clean state and verify incremental oracle.
+		linkNode.flags &^= flagOwnDisabled
+		linkNode.declaredStyle = Style{}
+		w.markCursorDirty()
+		w.app.flushDirtyCursors()
+		if w.cursor.committed != CursorPointer {
+			t.Fatalf("restored link cursor = %v, want CursorPointer", w.cursor.committed)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after disabled/override checks: %v", err)
+		}
+	})
+
+	t.Run("isolated_router_conflict_sites_mark_cursor_dirty", func(t *testing.T) {
+		var textRef Ref
+		hc := newPointerTestHeadless(t, Rich(
+			Span("open link").Link(func(*Cx) {}),
+		).Ref(&textRef), 200, 80)
+		defer hc.Close()
+
+		w := hc.win
+		w.plat = newFakeCursorPlat()
+		parentText := w.pipeline.tree.arena.resolve(textRef.NodeID())
+		linkNode := parentText.children[0]
+		hit := linkNode.cold.textLink.hits[0]
+		center := Point{X: hit.X + hit.Width/2, Y: hit.Y + hit.Height/2}
+
+		// 1. Isolated setHoverFlag(linkID): directly sets w.cursor.dirty and parent dirtyPaint, then flushes cleanly.
+		parentText.dirty = 0
+		w.cursor.dirty = false
+		w.cursor.committed = CursorDefault
+		w.input.cursorVisual = cursorVisualState{state: cursorPosInside, pos: center}
+		w.input.setHoverFlag(linkNode.id)
+		if !w.cursor.dirty || parentText.dirty&dirtyPaint == 0 || linkNode.flags&flagHasHover == 0 {
+			t.Fatalf("isolated setHoverFlag(link): dirty=%v dirtyPaint=%v hover=%v",
+				w.cursor.dirty, parentText.dirty&dirtyPaint != 0, linkNode.flags&flagHasHover != 0)
+		}
+		w.app.flushDirtyCursors()
+		if w.cursor.dirty || w.cursor.committed != CursorPointer {
+			t.Fatalf("post setHoverFlag flush: dirty=%v committed=%v, want false/CursorPointer", w.cursor.dirty, w.cursor.committed)
+		}
+
+		// 2. Isolated clearHoverFlag(linkID): directly sets w.cursor.dirty and parent dirtyPaint, then flushes cleanly.
+		parentText.dirty = 0
+		w.cursor.dirty = false
+		w.input.cursorVisual = cursorVisualState{state: cursorPosOutside}
+		if !w.input.clearHoverFlag(linkNode.id) {
+			t.Fatal("isolated clearHoverFlag(link) must return true")
+		}
+		if !w.cursor.dirty || parentText.dirty&dirtyPaint == 0 || linkNode.flags&flagHasHover != 0 {
+			t.Fatalf("isolated clearHoverFlag(link): dirty=%v dirtyPaint=%v hover=%v",
+				w.cursor.dirty, parentText.dirty&dirtyPaint != 0, linkNode.flags&flagHasHover != 0)
+		}
+		w.app.flushDirtyCursors()
+		if w.cursor.dirty || w.cursor.committed != CursorDefault {
+			t.Fatalf("post clearHoverFlag flush: dirty=%v committed=%v, want false/CursorDefault", w.cursor.dirty, w.cursor.committed)
+		}
+
+		// 3. Isolated syncInteractionFlags(linkID) — activate then deactivate:
+		//    both transitions independently mark w.cursor.dirty and parent dirtyPaint with zero cursor lag.
+		w.input.pointers = append(w.input.pointers, pointerSession{
+			id:  MousePointerID,
+			typ: PointerMouse,
+			presses: [5]buttonPress{
+				0: {active: true, targetID: linkNode.id},
+			},
+		})
+		s := &w.input.pointers[len(w.input.pointers)-1]
+		parentText.dirty = 0
+		w.cursor.dirty = false
+		w.cursor.committed = CursorDefault
+		w.input.cursorVisual = cursorVisualState{state: cursorPosInside, pos: center}
+		if !w.input.syncInteractionFlags(linkNode.id) {
+			t.Fatal("isolated syncInteractionFlags(link activate) must return true")
+		}
+		if !w.cursor.dirty || parentText.dirty&dirtyPaint == 0 || linkNode.flags&flagHasActive == 0 {
+			t.Fatalf("isolated syncInteractionFlags(link activate): dirty=%v dirtyPaint=%v active=%v",
+				w.cursor.dirty, parentText.dirty&dirtyPaint != 0, linkNode.flags&flagHasActive != 0)
+		}
+		w.app.flushDirtyCursors()
+		if w.cursor.dirty || w.cursor.committed != CursorPointer {
+			t.Fatalf("post syncInteractionFlags(activate) flush: dirty=%v committed=%v", w.cursor.dirty, w.cursor.committed)
+		}
+
+		// Deactivate transition.
+		s.presses[0] = buttonPress{}
+		parentText.dirty = 0
+		w.cursor.dirty = false
+		w.cursor.committed = CursorDefault
+		if !w.input.syncInteractionFlags(linkNode.id) {
+			t.Fatal("isolated syncInteractionFlags(link deactivate) must return true")
+		}
+		if !w.cursor.dirty || parentText.dirty&dirtyPaint == 0 || linkNode.flags&flagHasActive != 0 {
+			t.Fatalf("isolated syncInteractionFlags(link deactivate): dirty=%v dirtyPaint=%v active=%v",
+				w.cursor.dirty, parentText.dirty&dirtyPaint != 0, linkNode.flags&flagHasActive != 0)
+		}
+		w.app.flushDirtyCursors()
+		if w.cursor.dirty || w.cursor.committed != CursorPointer {
+			t.Fatalf("post syncInteractionFlags(deactivate) flush: dirty=%v committed=%v", w.cursor.dirty, w.cursor.committed)
+		}
+
+		// Disabled link activate via syncInteractionFlags: still marks cursor dirty, skips dirtyPaint, returns false.
+		linkNode.flags |= flagOwnDisabled | flagDisabled
+		s.presses[0] = buttonPress{active: true, targetID: linkNode.id}
+		parentText.dirty = 0
+		w.cursor.dirty = false
+		if w.input.syncInteractionFlags(linkNode.id) {
+			t.Fatal("isolated syncInteractionFlags(disabled link activate) must return false")
+		}
+		if !w.cursor.dirty || parentText.dirty&dirtyPaint != 0 {
+			t.Fatalf("isolated syncInteractionFlags(disabled link activate): dirty=%v dirtyPaint=%v",
+				w.cursor.dirty, parentText.dirty&dirtyPaint != 0)
+		}
+		w.app.flushDirtyCursors()
+		if w.cursor.dirty || w.cursor.committed != CursorDefault {
+			t.Fatalf("post disabled syncInteractionFlags flush: dirty=%v committed=%v, want false/CursorDefault",
+				w.cursor.dirty, w.cursor.committed)
+		}
+		s.presses[0] = buttonPress{}
+		linkNode.flags &^= flagOwnDisabled | flagDisabled
+		w.input.syncInteractionFlags(linkNode.id)
+		w.app.flushDirtyCursors()
+	})
 }

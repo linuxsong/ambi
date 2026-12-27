@@ -152,25 +152,48 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
-func (p *framePipeline) flushLiveOverflowStateWakes() {
-	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
-		p.tree.app.flushOverflowStateWakes()
+func (p *framePipeline) liveApp() *App {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return nil
 	}
+	return p.tree.app
+}
+
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if app := p.liveApp(); app != nil {
+		app.flushOverflowStateWakes()
+	}
+}
+
+func (p *framePipeline) liveOpenWindow() *Window {
+	if p == nil || p.verifyOnly || p.win == nil || p.win.closed {
+		return nil
+	}
+	return p.win
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
-		p.flushLiveOverflowStateWakes()
-		if !completed && p != nil && !p.verifyOnly {
-			p.win.wakeIfPendingDeferredWork()
+		if completed {
+			p.flushLiveOverflowStateWakes()
+			return
+		}
+		if p != nil && !p.verifyOnly {
+			wakeOnUnwindSafe(p.win, p.liveApp(), false)
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
-	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInsets()
+	}
 	p.flushLiveOverflowStateWakes()
-	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
-		p.win.drainPendingInputsAtSafeExit()
+	completed = true
+	if w := p.liveOpenWindow(); w != nil {
+		w.drainPendingInputsAtSafeExit()
+	}
+	if app := p.liveApp(); app != nil {
+		app.flushDirtyCursors()
 	}
 }
 
@@ -185,6 +208,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
+	if !p.verifyOnly && p.win != nil {
+		p.win.drainPendingInsets()
+		if p.win.closed {
+			return
+		}
+	}
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
@@ -298,6 +327,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
+		p.win.markCursorDirtyAfterFrameCommit()
 	}
 	scrollChanged := false
 	if !p.verifyOnly {
@@ -1345,35 +1375,26 @@ func emitPrivateShadowMask(sc *scene.Scene, bounds Rect, sh BoxShadow, scale flo
 }
 
 func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32, scale float32, isPrivate bool) {
-	if rs != nil && rs.set[1]&sShadow != 0 {
-		sh := rs.paintRareValues().shadow
-		scCol := sh.Color.Resolve(th)
-		if scCol.A > 0 {
-			sc.AddShadow(scene.Shadow{
-				Bounds: toSceneRect(Rect{
-					X:      n.bounds.X + sh.Offset.X,
-					Y:      n.bounds.Y + sh.Offset.Y,
-					Width:  n.bounds.Width,
-					Height: n.bounds.Height,
-				}),
-				Radii:  radii,
-				Blur:   sh.Blur,
-				Spread: sh.Spread,
-				Color:  toSceneColor(scCol),
-			})
-			if isPrivate {
-				emitPrivateShadowMask(sc, n.bounds, sh, scale)
-			}
+	elev := resolveElevation(rs, th)
+	if elev.shadowSet {
+		sh := elev.shadow
+		sc.AddShadow(scene.Shadow{
+			Bounds: toSceneRect(Rect{
+				X:      n.bounds.X + sh.Offset.X,
+				Y:      n.bounds.Y + sh.Offset.Y,
+				Width:  n.bounds.Width,
+				Height: n.bounds.Height,
+			}),
+			Radii:  radii,
+			Blur:   sh.Blur,
+			Spread: sh.Spread,
+			Color:  toSceneColor(elev.shadowColor),
+		})
+		if isPrivate {
+			emitPrivateShadowMask(sc, n.bounds, sh, scale)
 		}
 	}
-	var bg ResolvedColor
-	if rs != nil && rs.set[0]&(sBg|sDefaultBg) != 0 {
-		if isResolved {
-			bg = rs.bg
-		} else {
-			bg = rs.resolveBg(th)
-		}
-	}
+	bg := elev.bg
 	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
 	var borderC ResolvedColor
 	if rawHasBorder && rs != nil {
@@ -1384,8 +1405,9 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		}
 	}
 	hasBorder := rawHasBorder && borderC.A > 0
+	useInnerBorder := !hasBorder && elev.innerBorderW > 0
 	redacted := n.flags&flagRedacted != 0 && !n.bounds.Empty()
-	if bg.A <= 0 && !hasBorder && !redacted {
+	if bg.A <= 0 && !hasBorder && !useInnerBorder && !redacted {
 		return
 	}
 	q := scene.Quad{
@@ -1395,6 +1417,14 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 		Redact: redacted,
 	}
 	if !hasBorder {
+		if useInnerBorder {
+			ib := elev.innerBorder
+			if elev.precompositeHighlight {
+				ib = blendColorOver(ib, bg)
+			}
+			q.BorderColor = toSceneColor(ib)
+			q.BorderWidth = elev.innerBorderW
+		}
 		sc.AddQuad(q)
 	} else {
 		q.BorderColor = toSceneColor(borderC)

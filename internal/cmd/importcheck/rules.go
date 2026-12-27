@@ -106,6 +106,7 @@ func (c *ruleChecker) checkPackage(p *pkgInfo) {
 	c.checkBrowserRules(p)
 	c.checkMobileAndInputRules(p)
 	c.checkChartRules(p)
+	c.checkSHA256AndWebCryptoRules(p)
 }
 
 func (c *ruleChecker) checkGeneralRules(p *pkgInfo) {
@@ -583,20 +584,22 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	if isSmoke {
 		c.onlyAllowed(p, func(imp string) bool {
 			return (isStdlib(imp) && imp != "syscall/js") ||
+				imp == modPrefix+"/internal/sha256" ||
 				imp == gpuPkg ||
 				imp == gpuPkg+"/webgpu" ||
 				imp == gpuPkg+"/browser" ||
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/scene" ||
 				imp == modPrefix+"/internal/swrender"
-		}, "web-gpu-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform, scene and swrender only")
+		}, "web-gpu-smoke uses stdlib (without syscall/js), internal/sha256, gpu, webgpu, gpu/browser, platform, scene and swrender only")
 	}
 	if inWebPlat {
 		c.onlyAllowedAll(p, func(imp string) bool {
 			return (isStdlib(imp) && (c.spec.target.goos == "js" || imp != "syscall/js")) ||
 				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/platform/axplan" ||
 				matchesTree(imp, modPrefix+"/internal/platform/web")
-		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform and internal/platform/web packages only")
+		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform, internal/platform/axplan and internal/platform/web packages only")
 	}
 	if isAmbiWeb {
 		c.onlyAllowedAll(p, func(imp string) bool {
@@ -695,8 +698,9 @@ func (c *ruleChecker) checkVulkanRules(p *pkgInfo) {
 			}, "native Vulkan backend depends on the device contract, surface target and purego only")
 		} else {
 			c.onlyAllowed(p, func(imp string) bool {
-				return isStdlib(imp) || imp == gpuPkg+"/webgpu"
-			}, "non-linux desktop Vulkan stub depends on webgpu only")
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" ||
+					imp == modPrefix+"/internal/platform"
+			}, "non-linux desktop Vulkan stub depends on webgpu and platform only")
 		}
 		return
 	}
@@ -874,6 +878,57 @@ func (c *ruleChecker) forbidTestDeps(p *pkgInfo, forbid func(string) bool, rule 
 			}
 		}
 	}
+}
+
+func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
+	ip := p.ImportPath
+	sha256Pkg := modPrefix + "/internal/sha256"
+	isTextRoot := ip == modPrefix+"/internal/text"
+	inText := matchesTree(ip, modPrefix+"/internal/text")
+	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+
+	if ip == sha256Pkg {
+		c.onlyAllowed(p, isStdlibNoCrypto, "internal/sha256 uses non-crypto standard library only")
+		c.forbidDeps(p, func(dep string) bool {
+			return !isStdlibNoCrypto(dep)
+		}, "internal/sha256 must depend on non-crypto standard library only")
+	} else if !isTextRoot && !isSmoke {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, sha256Pkg)
+		}, "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, sha256Pkg)
+		}, "only internal/text and internal/cmd/web-gpu-smoke tests may import internal/sha256")
+	}
+
+	if inText {
+		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "internal/text must not depend on crypto/sha256 or crypto/fips140")
+	}
+	if matchesTree(ip, modPrefix+"/core") && c.spec.target.goos == "js" && c.spec.tags != "ambi_dev" {
+		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js core default build must not depend on crypto/sha256 or crypto/fips140")
+	}
+	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
+		matchesTree(ip, modPrefix+"/internal/platform/web")) {
+		c.forbidImports(p, func(imp string) bool {
+			return imp == "embed"
+		}, "js browser and platform/web production code must not import embed")
+	}
+	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
+		matchesTree(ip, modPrefix+"/internal/platform/web") ||
+		isSmoke ||
+		ip == modPrefix+"/internal/cmd/web-platform-smoke") {
+		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js browser/web packages must not depend on crypto/sha256 or crypto/fips140")
+	}
+}
+
+func isStdlibNoCrypto(imp string) bool {
+	return isStdlib(imp) && !matchesTree(imp, "crypto")
+}
+
+func isCryptoSHA256OrFIPS140(dep string) bool {
+	return strings.HasPrefix(dep, "crypto/internal/fips140") ||
+		matchesTree(dep, "crypto/fips140") ||
+		dep == "crypto/sha256"
 }
 
 func isStdlib(imp string) bool {

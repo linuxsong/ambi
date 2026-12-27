@@ -6,10 +6,26 @@ import (
 	"io"
 	"os"
 	"sync"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
-// ErrUnsupported reports that an operation is not yet supported by the runtime.
-var ErrUnsupported = errors.ErrUnsupported
+var (
+	// ErrUnsupported is returned when the platform or handle does not support
+	// the requested operation or format.
+	ErrUnsupported = platform.ErrUnsupported
+	// ErrUnavailable is returned when runtime prerequisites are absent or the
+	// target context, window, or application is no longer accepting operations.
+	ErrUnavailable = platform.ErrUnavailable
+	// ErrCanceled is returned when an asynchronous operation is canceled before
+	// completion.
+	ErrCanceled = platform.ErrCanceled
+	// ErrDataTooLarge is returned when a payload exceeds framework or platform
+	// size limits.
+	ErrDataTooLarge = platform.ErrDataTooLarge
+	// ErrPermissionDenied is returned when the host denies access to a resource.
+	ErrPermissionDenied = errors.New("core: permission denied")
+)
 
 const (
 	maxErrorLedgerCap      = 256
@@ -227,8 +243,11 @@ func (a *App) flushPendingOnErrors() {
 	a.inOnError = true
 	defer func() {
 		a.inOnError = false
-		if !completed {
+		if completed {
+			a.flushDirtyCursors()
+		} else {
 			a.schedulePostOnUnwind()
+			a.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	drained := 0

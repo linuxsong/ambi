@@ -2090,7 +2090,7 @@ func TestSystemDiscoveryColorEmojiAndColorFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsLinuxEm := newGoFS(t)
-	fsLinuxEm.discoverWith(linuxFonts, walkFinder([]string{emDir}))
+	fsLinuxEm.discoverWith(linuxFonts(), walkFinder([]string{emDir}))
 	if len(fsLinuxEm.emoji) != 1 || fsLinuxEm.ColorFormat(fsLinuxEm.emoji[0].id) != ColorBitmap || !fsLinuxEm.IsColorFace(fsLinuxEm.emoji[0].id) {
 		t.Fatalf("Linux CBDT emoji not published to colorTable: %+v", fsLinuxEm.emoji)
 	}

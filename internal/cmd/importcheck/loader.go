@@ -115,6 +115,9 @@ func buildLoadSpecs() []loadSpec {
 		if t.isWindowsDesktop() {
 			tags = append(tags, "ambi_d3d11_native", "ambi_metrics,ambi_d3d11_native")
 		}
+		if t.goos == "js" {
+			tags = append(tags, "ambi_web_no_gofont")
+		}
 		for _, tag := range tags {
 			specs = append(specs, loadSpec{target: t, tags: tag, cgoEnabled: "0"})
 			if t.isDesktop() {

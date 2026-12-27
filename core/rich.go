@@ -138,10 +138,7 @@ type textLinkCold struct {
 	hits      []Rect // Phase 3a visual piece rects in logical coords (content space under Scroller)
 }
 
-var (
-	textLinkDefaultStyle   = NewStyle().Cursor(CursorPointer).Build()
-	errHrefOpenUnsupported = fmt.Errorf("core: open URL: %w", ErrUnsupported)
-)
+var errHrefOpenUnsupported = fmt.Errorf("core: open URL: %w", ErrUnsupported)
 
 func defaultHrefClick(cx *Cx) {
 	if cx == nil {
@@ -796,7 +793,6 @@ func (t *treeStore) applyDerivedLinkCommon(
 ) {
 	st.claimNode(ln)
 	ln.parentPtr = parent
-	ln.declaredStyle = textLinkDefaultStyle
 
 	c := ln.ensureCold()
 	c.slotIndex = int32(linkIndex)

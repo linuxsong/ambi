@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"slices"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const (
@@ -26,15 +28,24 @@ const (
 	inputKindText
 	inputKindSemantic
 	inputKindWheel
+	inputKindPaste
+	inputKindAsyncPaste
 )
 
+type pendingAsyncPaste struct {
+	pasteContext
+	text string
+}
+
 type pendingInput struct {
-	kind     pendingInputKind
-	pointer  PointerEvent
-	key      KeyEvent
-	text     string
-	semantic semanticInput
-	wheel    WheelEvent
+	kind       pendingInputKind
+	pointer    PointerEvent
+	key        KeyEvent
+	text       string
+	semantic   semanticInput
+	wheel      WheelEvent
+	paste      platform.PasteData
+	asyncPaste *pendingAsyncPaste
 }
 
 type discreteFlushState struct {
@@ -71,7 +82,8 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
-		w.pipeline.needsAnimationFrame() {
+		w.pipeline.needsAnimationFrame() ||
+		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -85,7 +97,8 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
-		w.pipeline.needsAnimationFrame() {
+		w.pipeline.needsAnimationFrame() ||
+		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -93,6 +106,9 @@ func (w *Window) wakeIfNeedsNextFrame() {
 func (w *Window) flushPostAndPendingAtSafeExit() {
 	w.flushPostEventsIfSafe()
 	w.drainPendingInputsAtSafeExit()
+	if w != nil && w.app != nil {
+		w.app.flushDirtyCursors()
+	}
 }
 
 func (r *inputRouter) hasPendingInputs() bool {
@@ -246,6 +262,33 @@ func (w *Window) sendText(text string) {
 	w.drainPendingInputsAtSafeExit()
 }
 
+// deliverPaste accepts a native paste payload (e.g. Web DOM paste event or
+// desktop edit menu paste), gating at top level via isVisibleActive() with zero
+// enqueue when inactive/hidden/blocked and sharing the EditableText paste kernel.
+func (w *Window) deliverPaste(pd platform.PasteData) {
+	if w == nil {
+		return
+	}
+	w.app.checkUIThread("Window.deliverPaste")
+	if w.closed {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.deliverPaste")
+	if !w.isVisibleActive() {
+		return
+	}
+	cloned := pd.Clone()
+	r := &w.input
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(pendingInput{kind: inputKindPaste, paste: cloned})
+		return
+	}
+	if deferred := w.dispatchPasteSync(cloned); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
 func (w *Window) sendKey(ev KeyEvent) {
 	if !w.isVisibleActive() {
 		return
@@ -326,10 +369,18 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 	}
 	r := &w.input
 	r.queue.draining = true
+	completed := false
 	defer func() {
 		r.queue.draining = false
 		if w.closed {
 			r.discardPendingInputsOnExit()
+			if w.app != nil {
+				if completed {
+					w.app.flushDirtyCursors()
+				} else {
+					w.app.wakeWindowsWithPendingSideEffectsSafe()
+				}
+			}
 			return
 		}
 		if r.queue.head > 0 {
@@ -338,7 +389,14 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.queue.events = r.queue.events[:rem]
 			r.queue.head = 0
 		}
-		w.wakeIfNeedsNextFrame()
+		if completed {
+			if w.app != nil {
+				w.app.flushDirtyCursors()
+			}
+			w.wakeIfNeedsNextFrame()
+			return
+		}
+		wakeOnUnwindSafe(w, w.app, true)
 	}()
 	for drained := 0; drained < maxPendingInputsPerTurn; {
 		if r.queue.overflow {
@@ -347,6 +405,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.clearPendingInputsSlice()
 			r.retireAll(deliveryNotify)
 			w.flushPostEventsIfSafe()
+			completed = true
 			return
 		}
 		if r.queue.head >= len(r.queue.events) {
@@ -374,6 +433,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			_, deferred = w.dispatchSemanticSync(ev.semantic)
 		case inputKindWheel:
 			deferred = w.dispatchWheelSync(ev.wheel)
+		case inputKindPaste:
+			deferred = w.dispatchPasteSync(ev.paste)
+		case inputKindAsyncPaste:
+			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
 		default:
 			continue
 		}
@@ -385,6 +448,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 	}
+	completed = true
 }
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
@@ -402,12 +466,17 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
-		if w.app != nil {
-			w.app.flushOverflowStateWakes()
+		if completed {
+			if w.app != nil {
+				w.app.flushOverflowStateWakes()
+				w.app.flushDirtyCursors()
+			}
+			if flushed {
+				w.wakeIfNeedsNextFrame()
+			}
+			return
 		}
-		if flushed || !completed {
-			w.wakeIfNeedsNextFrame()
-		}
+		wakeOnUnwindSafe(w, w.app, true)
 	}()
 	drainedPre := w.drainAppWork()
 	if w.app != nil {
@@ -593,6 +662,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.hoverScratch = r.hoverScratch[:0]
 	r.lastClick = clickRecord{}
 	r.escapeConsumedByOverlay = false
+	r.resetCursorVisual()
 
 	kept := 0
 	for i := range r.pointers {
@@ -625,7 +695,7 @@ func (r *inputRouter) retireForFlushAbort() {
 			}
 		}
 		for _, id := range flags {
-			if r.syncActiveFlag(id) {
+			if r.syncInteractionFlags(id) {
 				needWake = true
 			}
 		}

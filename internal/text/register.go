@@ -2,7 +2,6 @@ package text
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
+	"github.com/linuxsong/ambi/internal/sha256"
 )
 
 var (
@@ -51,8 +51,7 @@ func digestReaderAt(ra io.ReaderAt, size int64) *[32]byte {
 	if n, err := io.Copy(h, io.NewSectionReader(ra, 0, size)); err != nil || n != size {
 		return nil
 	}
-	var sum [32]byte
-	h.Sum(sum[:0])
+	sum := h.Sum256()
 	return &sum
 }
 
@@ -476,18 +475,16 @@ func fingerprintFontBytes(data []byte) [32]byte {
 	h := sha256.New()
 	var lenBuf [8]byte
 	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(data)))
-	h.Write(lenBuf[:])
+	h.WriteBytes(lenBuf[:])
 	if len(data) <= fpWindowBytes*3 {
-		h.Write(data)
+		h.WriteBytes(data)
 	} else {
-		h.Write(data[:fpWindowBytes])
+		h.WriteBytes(data[:fpWindowBytes])
 		mid := len(data)/2 - fpWindowBytes/2
-		h.Write(data[mid : mid+fpWindowBytes])
-		h.Write(data[len(data)-fpWindowBytes:])
+		h.WriteBytes(data[mid : mid+fpWindowBytes])
+		h.WriteBytes(data[len(data)-fpWindowBytes:])
 	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
+	return h.Sum256()
 }
 
 func fingerprintReaderAt(ra *io.SectionReader) (fp [32]byte, ok bool) {
@@ -498,7 +495,7 @@ func fingerprintReaderAt(ra *io.SectionReader) (fp [32]byte, ok bool) {
 	h := sha256.New()
 	var lenBuf [8]byte
 	binary.LittleEndian.PutUint64(lenBuf[:], uint64(size))
-	h.Write(lenBuf[:])
+	h.WriteBytes(lenBuf[:])
 
 	var scratch [fpWindowBytes * 3]byte
 	if size <= fpWindowBytes*3 {
@@ -506,7 +503,7 @@ func fingerprintReaderAt(ra *io.SectionReader) (fp [32]byte, ok bool) {
 		if readErr != nil || int64(n) != size {
 			return fp, false
 		}
-		h.Write(scratch[:n])
+		h.WriteBytes(scratch[:n])
 	} else {
 		head := scratch[:fpWindowBytes]
 		midBuf := scratch[fpWindowBytes : fpWindowBytes*2]
@@ -521,12 +518,11 @@ func fingerprintReaderAt(ra *io.SectionReader) (fp [32]byte, ok bool) {
 		if n, err := readFullAt(ra, tail, size-fpWindowBytes); err != nil || n != fpWindowBytes {
 			return fp, false
 		}
-		h.Write(head)
-		h.Write(midBuf)
-		h.Write(tail)
+		h.WriteBytes(head)
+		h.WriteBytes(midBuf)
+		h.WriteBytes(tail)
 	}
-	h.Sum(fp[:0])
-	return fp, true
+	return h.Sum256(), true
 }
 
 func sameFS(a, b iofs.FS) bool {
@@ -634,40 +630,38 @@ func computeLoadersMetaDigest(lds []*ot.Loader) [32]byte {
 	h := sha256.New()
 	var scratch [8]byte
 	binary.LittleEndian.PutUint64(scratch[:], uint64(len(lds)))
-	h.Write(scratch[:])
+	h.WriteBytes(scratch[:])
 
 	metaTags := [5]ot.Tag{tagHead, tagName, tagOS2, tagFvar, tagCmap}
 	var buf []byte
 	for _, ld := range lds {
 		binary.LittleEndian.PutUint32(scratch[:4], uint32(ld.Type))
-		h.Write(scratch[:4])
+		h.WriteBytes(scratch[:4])
 		tablesList := ld.Tables()
 		binary.LittleEndian.PutUint32(scratch[:4], uint32(len(tablesList)))
-		h.Write(scratch[:4])
+		h.WriteBytes(scratch[:4])
 		for _, tg := range tablesList {
 			binary.LittleEndian.PutUint32(scratch[:4], uint32(tg))
-			h.Write(scratch[:4])
+			h.WriteBytes(scratch[:4])
 		}
 		for _, tg := range metaTags {
 			if !ld.HasTable(tg) {
 				scratch[0] = 0
-				h.Write(scratch[:1])
+				h.WriteBytes(scratch[:1])
 				continue
 			}
 			scratch[0] = 1
-			h.Write(scratch[:1])
+			h.WriteBytes(scratch[:1])
 			if raw, err := ld.RawTableTo(tg, buf); err == nil {
 				buf = raw
 				binary.LittleEndian.PutUint64(scratch[:], uint64(len(raw)))
-				h.Write(scratch[:])
-				h.Write(raw)
+				h.WriteBytes(scratch[:])
+				h.WriteBytes(raw)
 			} else {
 				scratch[0] = 0xff
-				h.Write(scratch[:1])
+				h.WriteBytes(scratch[:1])
 			}
 		}
 	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
+	return h.Sum256()
 }

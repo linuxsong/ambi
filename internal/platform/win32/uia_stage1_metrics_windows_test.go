@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"golang.org/x/sys/windows"
@@ -109,6 +110,56 @@ func TestWin32UIANativeStage1Metrics(t *testing.T) {
 	if axCount.Load() <= beforeReject {
 		t.Fatal("STARejected WM_GETOBJECT(-25) did not attribute ExternalEventAccessibility")
 	}
+
+	// Verify Invoke / Value / RangeValue COM inbound calls attribute ExternalEventAccessibility.
+	minV, maxV := 0.0, 100.0
+	b := w.ax.adapter.(*uiaBridge)
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", Label: "Metrics", W: 320, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "btn", Role: "button", Label: "OK", Actions: []string{"press"}, W: 80, H: 28, Checked: -1},
+			{ID: "txt", Role: "textfield", Label: "Name", Value: "hi", Actions: []string{"set_value"}, W: 120, H: 28, Checked: -1},
+			{ID: "rng", Role: "slider", Label: "Vol", Value: "10", Min: &minV, Max: &maxV, Actions: []string{"set_value"}, W: 120, H: 24, Checked: -1},
+		},
+	})
+	p.axFlushPosted = false
+	p.flushAccessibility()
+
+	callAttr := func(name, id string, slot int, fn func(obj comObject) uint32) {
+		t.Helper()
+		rec := b.tree.nodes[uiaNodeKey{id: id}]
+		if rec == nil {
+			t.Fatalf("missing node %q", id)
+		}
+		base, err := b.ensureCOM(rec)
+		if err != nil {
+			t.Fatalf("ensureCOM(%s): %v", id, err)
+		}
+		before := axCount.Load()
+		obj := comObject(base + uintptr(slot)*unsafe.Sizeof(uintptr(0)))
+		if hr := fn(obj); hr != 0 {
+			t.Fatalf("%s hr=%#x, want 0", name, hr)
+		}
+		if axCount.Load() <= before {
+			t.Fatalf("%s did not attribute ExternalEventAccessibility", name)
+		}
+	}
+	callAttr("Invoke", "btn", uiaSlotInvoke, func(obj comObject) uint32 {
+		return obj.call(3)
+	})
+	callAttr("Value.get_Value", "txt", uiaSlotValue, func(obj comObject) uint32 {
+		var bstr uintptr
+		hr := obj.call(4, uintptr(unsafe.Pointer(&bstr)))
+		if bstr != 0 {
+			call(procUiaSysFreeString, bstr)
+		}
+		return hr
+	})
+	callAttr("RangeValue.get_Value", "rng", uiaSlotRangeValue, func(obj comObject) uint32 {
+		var val float64
+		return obj.call(4, uintptr(unsafe.Pointer(&val)))
+	})
+	p.runPosted()
 
 	w.Close()
 	p.flushPendingDestroys()

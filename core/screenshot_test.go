@@ -607,3 +607,92 @@ func TestScenesEqualPrivacyMismatch(t *testing.T) {
 		t.Fatal("expected mismatch for cmdPrivateMask vs cmdPrivateContent with equal HasRedaction")
 	}
 }
+
+type panicOnCloseRasterizer struct {
+	closeCalled int
+}
+
+func (*panicOnCloseRasterizer) RenderImage(any, any) (*image.RGBA, error) {
+	return image.NewRGBA(image.Rect(0, 0, 1, 1)), nil
+}
+
+func (*panicOnCloseRasterizer) ReleaseImages([]uint64) {}
+
+func (p *panicOnCloseRasterizer) Close() {
+	p.closeCalled++
+	panic("close-screenshot-boom")
+}
+
+func TestPrivateElevationShadowMaskAndCloseScreenshotPanicMerge(t *testing.T) {
+	// 1. Elevation-derived shadow on a Private node emits both scene.Shadows and a
+	// private shadow mask covering shadowMaskExtentRect, and Redacted removes the shadow.
+	app := NewApp()
+	dark := DarkTheme()
+	app.SetTheme(dark)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Div().Style(NewStyle().Width(200).Height(160).Build()).Child(
+			Div().Private().ID("priv-elev").Style(NewStyle().
+				Absolute().Left(40).Top(30).Width(80).Height(50).
+				Elevation(ElevationModal).
+				Build()),
+		),
+		Width:                200,
+		Height:               160,
+		Scale:                1,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	sc := hc.win.pipeline.render.presentedScene()
+	if len(sc.Shadows) != 1 {
+		t.Fatalf("Private ElevationModal scene shadows = %d, want 1", len(sc.Shadows))
+	}
+	wantShadowMask, ok := shadowMaskExtentRect(Rect{X: 40, Y: 30, Width: 80, Height: 50}, elevationDarkShadow(ElevationModal), 1)
+	if !ok {
+		t.Fatal("expected valid ElevationModal shadow mask extent")
+	}
+	red := sc.Redacted()
+	if len(red.Shadows) != 0 {
+		t.Fatalf("Redacted Private ElevationModal leaked %d shadows", len(red.Shadows))
+	}
+	sawShadowMask := false
+	for _, q := range red.Quads {
+		if q.Fill == (scene.Color{A: 1}) && q.Bounds.W >= wantShadowMask.Width && q.Bounds.H >= wantShadowMask.Height {
+			sawShadowMask = true
+		}
+	}
+	if !sawShadowMask {
+		t.Fatalf("Redacted Private ElevationModal missing shadow privacy mask covering %+v; quads=%+v", wantShadowMask, red.Quads)
+	}
+
+	// Switching to HighContrast drops Elevation shadow cleanly under VerifyIncremental.
+	hcTheme := LightTheme()
+	hcTheme.HighContrast = true
+	app.SetTheme(hcTheme)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("HighContrast VerifyIncremental failed: %v", err)
+	}
+	if len(hc.win.pipeline.render.presentedScene().Shadows) != 0 {
+		t.Fatal("HighContrast Private ElevationModal must emit 0 shadows")
+	}
+
+	// 2. headlessCore.Close routes win.closeScreenshot() through callRecover+mergePanic.
+	panicRas := &panicOnCloseRasterizer{}
+	hc.win.offscreenRaster = panicRas
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		hc.Close()
+	}()
+	if panicRas.closeCalled != 1 {
+		t.Fatalf("closeScreenshot call count = %d, want 1", panicRas.closeCalled)
+	}
+	if recovered != "close-screenshot-boom" {
+		t.Fatalf("Close recovered panic = %v, want close-screenshot-boom", recovered)
+	}
+	if !hc.closed || !hc.win.closed || hc.win.offscreenRaster != nil {
+		t.Fatalf("window close did not complete after closeScreenshot panic: closed=%v/%v ras=%v",
+			hc.closed, hc.win.closed, hc.win.offscreenRaster)
+	}
+}

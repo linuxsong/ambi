@@ -518,7 +518,13 @@ func TestUIAGridTablePassthroughAndSizeOfSetScoping(t *testing.T) {
 			{
 				ID: "sel-list", Role: "list", W: 200, H: 100, Checked: -1,
 				Children: []*platform.AXNode{
-					{ID: "sr", Role: "row", Selected: true, W: 200, H: 24, Checked: -1},
+					{ID: "sr", Role: "row", Selected: true, Actions: []string{"select"}, W: 200, H: 24, Checked: -1},
+				},
+			},
+			{
+				ID: "dyn-list", Role: "list", W: 200, H: 100, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "dr", Role: "row", Selected: true, W: 200, H: 24, Checked: -1},
 				},
 			},
 			{
@@ -567,6 +573,14 @@ func TestUIAGridTablePassthroughAndSizeOfSetScoping(t *testing.T) {
 	}
 	if byID("sr").props.controlType != uiaControlTypeListItem {
 		t.Fatalf("listbox row should map to ListItem, got %d", byID("sr").props.controlType)
+	}
+	if byID("sr").selContainer != byID("sel-list") {
+		t.Fatalf("sr selContainer = %v, want sel-list", byID("sr").selContainer)
+	}
+	// Dynamic Selected alone must not promote list to listbox (axplan.IsInteractiveList).
+	if byID("dr").selContainer != nil || byID("dyn-list").selectedCount != 0 {
+		t.Fatalf("dynamic-only list promoted unexpectedly: selContainer=%v count=%d",
+			byID("dr").selContainer, byID("dyn-list").selectedCount)
 	}
 	if byID("gr").props.controlType != uiaControlTypeDataItem || byID("gr").props.sizeOfSet != 12 {
 		t.Fatalf("grid row through scrollarea unexpected: %+v", byID("gr").props)
@@ -704,9 +718,14 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 		},
 	}
 	retired, evs = tree.apply(f2, 400, 300, false, false)
-	if len(retired) != 0 || len(evs) != 0 || tree.root.children[3].runtimeID != anon1RID {
-		t.Fatalf("pointer-only change rebuilt anon node: retired=%d evs=%d rid=%d want=%d",
-			len(retired), len(evs), tree.root.children[3].runtimeID, anon1RID)
+	if len(retired) != 0 || tree.root.children[3].runtimeID != anon1RID {
+		t.Fatalf("pointer-only change rebuilt anon node: retired=%d rid=%d want=%d",
+			len(retired), tree.root.children[3].runtimeID, anon1RID)
+	}
+	// Label changed "Anon" -> "Anon updated": zero structural events, one Name PropertyChanged event.
+	if len(evs) != 1 || evs[0].kind != uiaEventProperty || evs[0].propID != uiaPropName ||
+		evs[0].oldVal != uiaBSTRProp("Anon") || evs[0].newVal != uiaBSTRProp("Anon updated") {
+		t.Fatalf("frame 2 events = %+v, want single Name PropertyChanged", evs)
 	}
 
 	// Frame 3: change "box" ControlType (group -> button) while keeping "moved" alive under root,
@@ -734,7 +753,7 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 		t.Fatalf("retired runtimeIDs = %v, want %v", retiredIDs, wantRetired)
 	}
 	// Anon slot shifted from 3 -> 4, so root is invalidated (not duplicate ChildAdded/Reordered).
-	if len(evs) != 1 || evs[0].kind != uiaStructChildrenInvalidated || evs[0].sender != tree.root {
+	if len(evs) != 1 || evs[0].kind != uiaEventStruct || evs[0].structKind != uiaStructChildrenInvalidated || evs[0].sender != tree.root {
 		t.Fatalf("anon slot shift events = %+v, want single ChildrenInvalidated(root)", evs)
 	}
 	if tree.nodes[uiaNodeKey{id: "moved"}].runtimeID != movedRID {
@@ -762,14 +781,16 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 	// Slot 4 anon matches frame 3, so expect ChildRemoved(moved), ChildAdded(new-sub), ChildrenReordered(root).
 	var kinds []int32
 	for _, ev := range evs {
-		kinds = append(kinds, ev.kind)
+		if ev.kind == uiaEventStruct {
+			kinds = append(kinds, ev.structKind)
+		}
 	}
 	if !slices.Contains(kinds, uiaStructChildRemoved) || !slices.Contains(kinds, uiaStructChildAdded) || !slices.Contains(kinds, uiaStructChildrenReordered) {
 		t.Fatalf("frame 4 events = %+v, want removed + added + reordered", evs)
 	}
 	// Verify new-leaf did NOT emit a separate ChildAdded.
 	for _, ev := range evs {
-		if ev.kind == uiaStructChildAdded && ev.sender.props.automationID == "new-leaf" {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildAdded && ev.sender.props.automationID == "new-leaf" {
 			t.Fatalf("nested new child emitted redundant ChildAdded: %+v", ev)
 		}
 	}
@@ -811,14 +832,14 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 		},
 	}
 	_, mevs := tree2.apply(m2, 400, 300, false, false)
-	if len(mevs) != 2 || mevs[0].kind != uiaStructChildRemoved || mevs[0].removedRuntimeID != itemRID ||
-		mevs[1].kind != uiaStructChildAdded || mevs[1].senderRuntimeID != itemRID {
+	if len(mevs) != 2 || mevs[0].kind != uiaEventStruct || mevs[0].structKind != uiaStructChildRemoved || mevs[0].removedRID != itemRID ||
+		mevs[1].kind != uiaEventStruct || mevs[1].structKind != uiaStructChildAdded || mevs[1].senderRuntimeID != itemRID {
 		t.Fatalf("cross-parent move events = %+v, want [Removed(item), Added(item)]", mevs)
 	}
 	_ = bRID
 	_, _ = tree.apply(f5, 400, 300, false, false)
 
-	// IsControlElement flip invalidates parent.
+	// IsControlElement flip invalidates parent; p1 Label "P1"->"" also emits PropertyChanged after structural events.
 	fFlip := &platform.AXNode{
 		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
 		Children: []*platform.AXNode{
@@ -829,16 +850,19 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 		},
 	}
 	_, fevs := tree2.apply(fFlip, 400, 300, false, false)
-	if len(fevs) != 1 || fevs[0].kind != uiaStructChildrenInvalidated || fevs[0].sender != tree2.root {
-		t.Fatalf("IsControl flip events = %+v, want ChildrenInvalidated(root)", fevs)
+	if len(fevs) != 2 ||
+		fevs[0].kind != uiaEventStruct || fevs[0].structKind != uiaStructChildrenInvalidated || fevs[0].sender != tree2.root ||
+		fevs[1].kind != uiaEventProperty || fevs[1].propID != uiaPropName || fevs[1].sender.key.id != "p1" ||
+		fevs[1].oldVal != uiaBSTRProp("P1") || fevs[1].newVal != uiaEmptyProp() {
+		t.Fatalf("IsControl flip events = %+v, want [ChildrenInvalidated(root), PropertyChanged(p1, Name)]", fevs)
 	}
 
-	// SetRoot(nil) on Active tree retires subtree, keeps root shell, and emits ChildrenInvalidated(root).
+	// SetRoot(nil) on Active tree retires subtree, keeps root shell, and emits ChildrenInvalidated(root) without PropertyChanged.
 	retNil, evNil := tree2.apply(nil, 400, 300, false, false)
 	if len(retNil) != 3 || len(tree2.nodes) != 1 || tree2.nodes[uiaRootKey] != tree2.root || tree2.focusKey != uiaRootKey {
 		t.Fatalf("clearSubtree state: retired=%d nodes=%d focus=%+v", len(retNil), len(tree2.nodes), tree2.focusKey)
 	}
-	if len(evNil) != 1 || evNil[0].kind != uiaStructChildrenInvalidated || evNil[0].sender != tree2.root {
+	if len(evNil) != 1 || evNil[0].kind != uiaEventStruct || evNil[0].structKind != uiaStructChildrenInvalidated || evNil[0].sender != tree2.root {
 		t.Fatalf("clearSubtree events = %+v, want ChildrenInvalidated(root)", evNil)
 	}
 	// Repeating SetRoot(nil) emits nothing.
@@ -847,10 +871,10 @@ func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
 		t.Fatalf("repeated clearSubtree = (%d, %d), want (0, 0)", len(retNil2), len(evNil2))
 	}
 
-	// Promote Placeholder->Active with exposedPlaceholder=true emits ChildrenInvalidated(root).
+	// Promote Placeholder->Active with exposedPlaceholder=true emits ChildrenInvalidated(root) and no PropertyChanged.
 	tree3 := newUIATree()
 	_, pevs := tree3.apply(m1, 400, 300, true, false)
-	if len(pevs) != 1 || pevs[0].kind != uiaStructChildrenInvalidated || pevs[0].sender != tree3.root {
+	if len(pevs) != 1 || pevs[0].kind != uiaEventStruct || pevs[0].structKind != uiaStructChildrenInvalidated || pevs[0].sender != tree3.root {
 		t.Fatalf("promote invalidate events = %+v", pevs)
 	}
 }
@@ -949,7 +973,7 @@ func TestUIAR1ClearSubtreeZeroClientClipAndMovedIntoNewParent(t *testing.T) {
 		t.Fatalf("clearSubtree retained stale root: bounds=%+v props=%+v", tree.root.clientBounds, tree.root.props)
 	}
 	// [P2-3] collectRetired / clearSubtree output order: assert clearSubtree returns all descendants.
-	if len(retired) != 2 || len(events) != 1 || events[0].kind != uiaStructChildrenInvalidated {
+	if len(retired) != 2 || len(events) != 1 || events[0].kind != uiaEventStruct || events[0].structKind != uiaStructChildrenInvalidated {
 		t.Fatalf("clearSubtree unexpected: retired=%d events=%+v", len(retired), events)
 	}
 
@@ -1010,7 +1034,7 @@ func TestUIAR1ClearSubtreeZeroClientClipAndMovedIntoNewParent(t *testing.T) {
 			}, 400, 300, false, true)
 			_, evs := tm.apply(tc.next, 400, 300, false, false)
 			for _, ev := range evs {
-				if ev.kind == uiaStructChildAdded && ev.sender.key.id == "keep" {
+				if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildAdded && ev.sender.key.id == "keep" {
 					t.Fatalf("unexpected premature ChildAdded(keep) inside new parent: %+v", evs)
 				}
 			}

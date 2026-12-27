@@ -879,17 +879,19 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
         assert before_hide in ("function", "undefined") and after_hide == "undefined", (before_hide, after_hide)
         print(f"[D-{label}] editContext_before_hide={before_hide} after_hide={after_hide}", flush=True)
     if expect_backend == "editcontext":
-        assert page.evaluate("() => Boolean(document.querySelector('canvas').editContext)") is True
-        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+        assert page.evaluate("() => document.querySelector('canvas').editContext === null") is True
+        assert page.evaluate("() => { const h = document.querySelector('.ambi-edit-host'); return Boolean(h && h.tagName === 'DIV' && h.editContext && !h.hasAttribute('aria-hidden')); }") is True
+        assert page.evaluate("() => document.querySelectorAll('textarea, input').length") == 0
     else:
-        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 1
-        assert page.evaluate("() => document.activeElement?.tagName") == "TEXTAREA"
-        # Clicking canvas must not steal focus from the hidden textarea; wait for
+        assert page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length") == 1
+        assert page.evaluate("() => { const h = document.querySelector('.ambi-edit-host'); return Boolean(h && h.tagName === 'INPUT' && h.type === 'text' && !h.hasAttribute('aria-hidden')); }") is True
+        assert page.evaluate("() => document.activeElement?.className === 'ambi-edit-host' && document.activeElement?.tagName === 'INPUT'") is True
+        # Clicking canvas must not steal focus from the hidden edit host; wait for
         # PointerUp FIFO roundtrip before reading activeElement.
         click_mark = len(logs)
         page.mouse.click(100, 100)
         wait_for_marker(page, logs, "SMOKE_PTR phase=3", since=click_mark)
-        assert page.evaluate("() => document.activeElement?.tagName") == "TEXTAREA", f"({label}) canvas click stole focus"
+        assert page.evaluate("() => document.activeElement?.className === 'ambi-edit-host' && document.activeElement?.tagName === 'INPUT'") is True, f"({label}) canvas click stole focus"
 
     # 1. Chinese composition (including mid-composition caret) -> commit and cancel.
     mark = len(logs)
@@ -909,36 +911,36 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
         # Firefox/WebKit lack CDP Input.imeSetComposition; dispatch standard DOM
         # CompositionEvent + InputEvent(isComposing=true) in browser event order.
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
-          ta.focus();
-          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'ni' }));
-          ta.value = 'nihao';
-          ta.setSelectionRange(2, 2);
-          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true }));
-          ta.value = '你好';
-          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.focus();
+          eh.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          eh.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'ni' }));
+          eh.value = 'nihao';
+          eh.setSelectionRange(2, 2);
+          eh.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true }));
+          eh.value = '你好';
+          eh.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
         }""")
         wait_for_marker(page, logs, 'SMOKE_PREEDIT text="nihao" caret=2', since=mark)
         wait_for_marker(page, logs, 'SMOKE_TEXT text="你好" bytes=6', since=mark)
 
         cancel_mark = len(logs)
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
-          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'zhong' }));
-          ta.value = '';
-          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          eh.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'zhong' }));
+          eh.value = '';
+          eh.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
         }""")
         wait_for_marker(page, logs, 'SMOKE_PREEDIT text="zhong" caret=5', since=cancel_mark)
         wait_for_marker(page, logs, 'SMOKE_PREEDIT text="" caret=0', since=cancel_mark)
 
-    # Composing keydown (keyCode=229) suppresses trailing non-composing keyup on textarea backends.
+    # Composing keydown (keyCode=229) suppresses trailing non-composing keyup on C-2 backends.
     sup_mark = None
     if expect_backend == "textarea":
         sup_mark = len(logs)
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
+          const eh = document.querySelector('.ambi-edit-host');
           const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229, bubbles: true });
           if (kd.keyCode !== 229) {
             Object.defineProperty(kd, 'keyCode', { value: 229 });
@@ -946,8 +948,8 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
           if (kd.keyCode !== 229) {
             throw new Error('failed to construct keyCode=229 KeyboardEvent: ' + kd.keyCode);
           }
-          ta.dispatchEvent(kd);
-          ta.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+          eh.dispatchEvent(kd);
+          eh.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
         }""")
 
     # 2. Plain single key typing produces exactly one SMOKE_TEXT (and drains any prior FIFO events).
@@ -973,7 +975,7 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     # intentionally swallowed in handleKeyDown), verify it is non-empty, then switch via F2.
     if expect_backend == "editcontext":
         pre_ec1 = page.evaluate("""() => {
-          const ec = document.querySelector('canvas').editContext;
+          const ec = document.querySelector('.ambi-edit-host').editContext;
           ec.updateText(0, ec.text.length, 'oldpre');
           ec.updateSelection(3, 6);
           window.__oldEC1 = ec;
@@ -990,7 +992,7 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
         old_ec1 = page.evaluate("() => ({ text: window.__oldEC1.text, start: window.__oldEC1.selectionStart, end: window.__oldEC1.selectionEnd })")
         assert old_ec1 == {"text": "", "start": 0, "end": 0}, f"({label}) old EditContext not cleared on rebuild: {old_ec1}"
     else:
-        assert page.evaluate("() => document.querySelector('textarea').enterKeyHint") == "enter"
+        assert page.evaluate("() => { const h = document.querySelector('.ambi-edit-host'); return h?.tagName === 'TEXTAREA' && h?.enterKeyHint === 'enter'; }") is True
 
     # 4b. Multiline fieldB preserves '\n' from TextBridge commit, while physical Enter
     #     still routes solely through Handler.Key("enter") without emitting Text("\n").
@@ -1000,10 +1002,10 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
         cdp.send("Input.insertText", {"text": "行1\n行2"})
     else:
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
-          ta.focus();
-          ta.value = '行1\\n行2';
-          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.focus();
+          eh.value = '行1\\n行2';
+          eh.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
         }""")
     wait_for_marker(page, logs, 'SMOKE_TEXT text="行1\\n行2" bytes=9', since=ml_mark)
     enter_mark = len(logs)
@@ -1013,7 +1015,7 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     # Switch to Secure (F3): drains Enter FIFO barrier and clears old EditContext plaintext/selection.
     if expect_backend == "editcontext":
         pre_ec2 = page.evaluate("""() => {
-          const ec = document.querySelector('canvas').editContext;
+          const ec = document.querySelector('.ambi-edit-host').editContext;
           ec.updateText(0, ec.text.length, 'secpre');
           ec.updateSelection(2, 4);
           window.__oldEC2 = ec;
@@ -1026,11 +1028,11 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     assert not any('SMOKE_TEXT text="\\n"' in ln for ln in logs[enter_mark:]), f"({label}) physical Enter leaked Text newline: {logs[enter_mark:]}"
     page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
     if expect_backend == "editcontext":
-        assert page.evaluate("() => document.querySelector('canvas').editContext == null") is True
+        assert page.evaluate("() => document.querySelector('canvas').editContext === null && document.querySelectorAll('.ambi-edit-host').length === 0") is True
         old_ec2 = page.evaluate("() => ({ text: window.__oldEC2.text, start: window.__oldEC2.selectionStart, end: window.__oldEC2.selectionEnd })")
         assert old_ec2 == {"text": "", "start": 0, "end": 0}, f"({label}) old EditContext not cleared on Secure: {old_ec2}"
     else:
-        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+        assert page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length") == 0
     page.keyboard.type("p")
     wait_for_marker(page, logs, 'SMOKE_TEXT text="p" bytes=1', since=sec_mark)
 
@@ -1062,10 +1064,10 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
         cdp.send("Input.insertText", {"text": "你" * 21000})
     else:
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
-          ta.focus();
-          ta.value = '你'.repeat(21000);
-          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.focus();
+          eh.value = '你'.repeat(21000);
+          eh.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
         }""")
     big_line = wait_for_marker(page, logs, "SMOKE_TEXT_LONG ", since=big_mark)
     assert "bytes=61440 validUTF8=true" in big_line, f"({label}) unexpected 60 KiB truncation: {big_line}"
@@ -1085,8 +1087,9 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
     term_events, term_calls = wait_for_terminated(page)
     assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
-    assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+    assert page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length") == 0
     assert page.evaluate("() => !document.querySelector('canvas')?.editContext") is True
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"({label}) Blocked aria-hidden warning: {logs}"
     assert not any("SMOKE_FAIL" in ln for ln in logs), logs
     assert not errors, f"Session D ({label}) errors: {errors}"
     context.close()
@@ -1222,7 +1225,7 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
         page.keyboard.press("F1")
         wait_for_marker(page, logs, "SMOKE_E_FIELD id=eField", since=f1_mark)
         page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === true", timeout=5000)
-        active_sel = "textarea" if page.evaluate("() => document.querySelectorAll('textarea').length > 0") else "canvas"
+        active_sel = ".ambi-edit-host" if page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length > 0") else "canvas"
         dispatch_synthetic_paste(page, active_sel, "smoke-ime-paste")
         wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-ime-paste"', since=f1_mark)
 
@@ -1284,7 +1287,7 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
         wait_for_marker(page, logs, "SMOKE_E_FIELD id=eField", since=f1_mark)
         page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === true", timeout=5000)
         pt_mark = len(logs)
-        dispatch_synthetic_paste(page, "textarea", f"syn-{label}-ta")
+        dispatch_synthetic_paste(page, ".ambi-edit-host", f"syn-{label}-ta")
         wait_for_marker(page, logs, f'SMOKE_E_PASTE text="syn-{label}-ta"', since=pt_mark)
         f3_mark = len(logs)
         page.keyboard.press("F3")
@@ -1832,13 +1835,13 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
         cdp.send("Input.insertText", {"text": "你好"})
         wait_for_marker(page, logs, 'SMOKE_TEXT text="你好"', since=m_ime)
     else:
-        assert page.evaluate("() => document.activeElement?.tagName === 'TEXTAREA'") is True
+        assert page.evaluate("() => document.activeElement?.className === 'ambi-edit-host' && document.activeElement?.tagName === 'INPUT'") is True
         page.evaluate("""() => {
-          const ta = document.querySelector('textarea');
-          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '你好' }));
-          ta.value = '你好';
-          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          eh.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '你好' }));
+          eh.value = '你好';
+          eh.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
         }""")
         wait_for_marker(page, logs, 'SMOKE_TEXT text="你好"', since=m_ime)
 
@@ -1909,10 +1912,230 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
         "ariaActive": False,
         "probeRunning": False,
     }, dom_clean
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"({label}) Blocked aria-hidden warning: {logs}"
     assert not any("SMOKE_FAIL" in ln for ln in logs), logs
     assert not errors, f"Session G-1 ({label}) errors: {errors}"
     context.close()
     print(f"SESSION_G1_ARIA_PASS label={label} backend={expect_backend}", flush=True)
+
+
+def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: str, use_cdp: bool = False, hide_edit_context: bool = False) -> None:
+    """Run ADR-084 stage 4A-2 TextBridge x aria-layer physical isolation acceptance (6 scenarios, 0 SKIP)."""
+    logs: list[str] = []
+    errors: list[str] = []
+    context = browser.new_context(viewport={"width": 659, "height": 480})
+    if hide_edit_context:
+        context.add_init_script("""(() => {
+          Object.defineProperty(window, 'EditContext', { value: undefined, configurable: true, writable: true });
+        })();""")
+    context.add_init_script(MAIN_PROBE_INIT)
+    page = context.new_page()
+    cdp = context.new_cdp_session(page) if use_cdp else None
+    page.on("console", lambda msg: logs.append(msg.text))
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="load")
+    wait_for_marker(page, logs, "SMOKE_SESSION_G2_READY")
+
+    # Activate accessibility via sentinel button.
+    m_act = len(logs)
+    page.evaluate("() => document.querySelector('button.ambi-ax-sentinel').click()")
+    wait_for_marker(page, logs, "SMOKE_G1_PUB_CHANGED active=true", since=m_act)
+    page.wait_for_function("() => document.querySelectorAll('.ambi-aria-layer [role=\"button\"]').length === 1", timeout=5000)
+
+    # Scenario 1 & 2: Single-line g2-tf mirrors onto sibling editHost, suppresses placeholder,
+    # state B holds direct text node (ec.text empty), state C-2 uses <input type="text"> with empty slot.
+    m_f1 = len(logs)
+    page.keyboard.press("F1")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=single", since=m_f1)
+    page.wait_for_function(
+        "() => { const h = document.querySelector('.ambi-edit-host'); return Boolean(h && h.getAttribute('aria-label') === 'G2 Field'); }",
+        timeout=5000,
+    )
+    s1 = page.evaluate("""() => {
+      const layer = document.querySelector('.ambi-aria-layer');
+      const host = document.querySelector('.ambi-edit-host');
+      const canvas = document.querySelector('canvas');
+      const ph = layer.querySelector('[aria-label="G2 Field"]');
+      const lr = layer.getBoundingClientRect();
+      const hr = host.getBoundingClientRect();
+      const textNodes = Array.from(host.childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue);
+      return {
+        sameParent: Boolean(layer && host && layer.parentNode === host.parentNode),
+        canvasECNull: canvas.editContext == null,
+        hostTag: host.tagName,
+        hostType: host.type || "",
+        hostRole: host.getAttribute('role'),
+        hostAriaHidden: host.hasAttribute('aria-hidden'),
+        hostValue: host.value ?? "",
+        hostECNull: host.editContext == null,
+        hostECText: host.editContext ? host.editContext.text : "",
+        hostTextNodes: textNodes,
+        hostRectRel: [Math.round(hr.left - lr.left), Math.round(hr.top - lr.top), Math.round(hr.width), Math.round(hr.height)],
+        phHidden: ph ? ph.getAttribute('aria-hidden') : null,
+        phHasTabindex: ph ? ph.hasAttribute('tabindex') : null,
+        activeIsHost: document.activeElement === host,
+      };
+    }""")
+    assert s1["sameParent"] is True and s1["canvasECNull"] is True and s1["hostAriaHidden"] is False and s1["activeIsHost"] is True, s1
+    assert s1["hostRole"] == "textbox" and s1["phHidden"] == "true" and s1["phHasTabindex"] is False, s1
+    if expect_backend == "editcontext":
+        assert s1["hostTag"] == "DIV" and s1["hostECNull"] is False and s1["hostECText"] == "" and s1["hostTextNodes"] == ["hello"], s1
+        assert s1["hostRectRel"] == [20, 70, 200, 32], s1
+    else:
+        assert s1["hostTag"] == "INPUT" and s1["hostType"] == "text" and s1["hostValue"] == "" and s1["hostTextNodes"] == [], s1
+
+    # Scenario 3: State B defers patch text during active composition and flushes immediately on cancel;
+    # State C keeps empty slot invariant throughout composition and cancel.
+    m_def = len(logs)
+    if use_cdp:
+        assert cdp is not None
+        cdp.send("Input.imeSetComposition", {"text": "nihao", "selectionStart": 2, "selectionEnd": 2})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="nihao"', since=m_def)
+        wait_for_marker(page, logs, 'SMOKE_G2_DEFERRED_PATCH value="Updated"', since=m_def)
+        page.wait_for_timeout(80)
+        if expect_backend == "editcontext":
+            during = page.evaluate("() => Array.from(document.querySelector('.ambi-edit-host').childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue)")
+            assert during == ["hello"], f"({label}) state B did not defer patch text during composition: {during}"
+        cdp.send("Input.imeSetComposition", {"text": "", "selectionStart": 0, "selectionEnd": 0})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="" caret=0', since=m_def)
+        if expect_backend == "editcontext":
+            page.wait_for_function(
+                "() => Array.from(document.querySelector('.ambi-edit-host').childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join('') === 'Updated'",
+                timeout=5000,
+            )
+        else:
+            c_after = page.evaluate("() => { const h = document.querySelector('.ambi-edit-host'); return { val: h.value, nodes: h.childNodes.length }; }")
+            assert c_after == {"val": "", "nodes": 0}, c_after
+    else:
+        page.evaluate("""() => {
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.focus();
+          eh.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          eh.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'ni' }));
+          eh.value = 'nihao';
+          eh.setSelectionRange(2, 2);
+          eh.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true }));
+        }""")
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="nihao"', since=m_def)
+        wait_for_marker(page, logs, 'SMOKE_G2_DEFERRED_PATCH value="Updated"', since=m_def)
+        page.wait_for_timeout(80)
+        page.evaluate("""() => {
+          const eh = document.querySelector('.ambi-edit-host');
+          eh.value = '';
+          eh.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+        }""")
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="" caret=0', since=m_def)
+        c_after = page.evaluate("() => { const h = document.querySelector('.ambi-edit-host'); return { val: h.value, nodes: h.childNodes.length }; }")
+        assert c_after == {"val": "", "nodes": 0}, c_after
+
+    # Scenario 4: Multiline g2-ml swaps C-2 host to <textarea> and restores previous g2-tf placeholder losslessly.
+    m_f2 = len(logs)
+    page.keyboard.press("F2")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=multiline", since=m_f2)
+    page.wait_for_function(
+        "() => { const h = document.querySelector('.ambi-edit-host'); return Boolean(h && h.getAttribute('aria-label') === 'G2 Multiline'); }",
+        timeout=5000,
+    )
+    s4 = page.evaluate("""() => {
+      const layer = document.querySelector('.ambi-aria-layer');
+      const host = document.querySelector('.ambi-edit-host');
+      const prev = layer.querySelector('[aria-label="G2 Field"]');
+      return {
+        hostTag: host.tagName,
+        enterKeyHint: host.enterKeyHint || "",
+        prevHidden: prev ? prev.hasAttribute('aria-hidden') : null,
+        prevTabindex: prev ? prev.getAttribute('tabindex') : null,
+      };
+    }""")
+    assert s4["prevHidden"] is False and s4["prevTabindex"] == "-1", s4
+    if expect_backend == "textarea":
+        assert s4["hostTag"] == "TEXTAREA" and s4["enterKeyHint"] == "enter", s4
+
+    # Scenario 5: Editable combobox with child listbox bridges aria-owns/aria-controls without highlight;
+    # multiline combobox on C-2 <textarea> omits role (W3C ARIA in HTML 1.2); Secure (state D) creates 0 editHosts.
+    m_f3 = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=combo", since=m_f3)
+    page.wait_for_function(
+        "() => { const h = document.querySelector('.ambi-edit-host'); return Boolean(h && h.getAttribute('aria-label') === 'G2 Combo'); }",
+        timeout=5000,
+    )
+    s5 = page.evaluate("""() => {
+      const layer = document.querySelector('.ambi-aria-layer');
+      const host = document.querySelector('.ambi-edit-host');
+      const pop = layer.querySelector('[role="listbox"]');
+      const ph = pop ? pop.parentNode : null;
+      return {
+        hostTag: host.tagName,
+        hostRole: host.getAttribute('role'),
+        autocomplete: host.getAttribute('aria-autocomplete'),
+        ownsPop: Boolean(pop && host.getAttribute('aria-owns') === pop.id),
+        controlsPop: Boolean(pop && host.getAttribute('aria-controls') === pop.id),
+        phHidden: ph ? ph.hasAttribute('aria-hidden') : null,
+        phRole: ph ? ph.getAttribute('role') : null,
+      };
+    }""")
+    assert s5["autocomplete"] == "list" and s5["ownsPop"] is True and s5["controlsPop"] is True, s5
+    assert s5["phHidden"] is False and s5["phRole"] is None and s5["hostRole"] == "combobox", s5
+
+    m_f8 = len(logs)
+    page.keyboard.press("F8")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=combo-ml", since=m_f8)
+    if expect_backend == "textarea":
+        page.wait_for_function("() => document.querySelector('.ambi-edit-host')?.tagName === 'TEXTAREA'", timeout=5000)
+        assert page.evaluate("() => document.querySelector('.ambi-edit-host').hasAttribute('role')") is False
+
+    m_f5 = len(logs)
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=secure", since=m_f5)
+    page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+    assert page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length === 0 && document.querySelector('canvas').editContext == null") is True
+    sec_info = page.evaluate("""() => {
+      const sec = document.querySelector('.ambi-aria-layer [aria-label="G2 Secret"]');
+      return sec ? { role: sec.getAttribute('role'), desc: sec.getAttribute('aria-roledescription'), hasRO: sec.hasAttribute('aria-readonly') } : null;
+    }""")
+    assert sec_info == {"role": "textbox", "desc": "password", "hasRO": False}, sec_info
+
+    # Scenario 6: Return to State A restores focus to aria-layer button, slider AXSetValue works via D4640 canSetValue, exit clean zero.
+    m_f4 = len(logs)
+    page.keyboard.press("F4")
+    wait_for_marker(page, logs, "SMOKE_G2_STATE mode=off", since=m_f4)
+    page.wait_for_function("() => document.activeElement?.getAttribute('aria-label') === 'G2 Btn'", timeout=5000)
+
+    m_sv = len(logs)
+    page.evaluate("""() => {
+      const s = document.querySelector('.ambi-aria-layer input[type="range"]');
+      s.value = '75';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    }""")
+    wait_for_marker(page, logs, 'SMOKE_G2_SET_VALUE id=g2-slider value="75"', since=m_sv)
+
+    page.set_viewport_size({"width": 660, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_G2_BEFORE_EXIT live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_G2_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1, term_events
+    assert_host_clean_zero(page, f"{label}:g2-post-exit")
+    dom_clean = page.evaluate("""() => ({
+      layer: Boolean(document.querySelector('.ambi-aria-layer')),
+      editHost: Boolean(document.querySelector('.ambi-edit-host')),
+      polite: Boolean(document.querySelector('[aria-live="polite"]')),
+      assertive: Boolean(document.querySelector('[aria-live="assertive"]')),
+      ariaActive: Boolean(window.__ambiHostController.getState().ariaActive),
+    })""")
+    assert dom_clean == {
+        "layer": False,
+        "editHost": False,
+        "polite": False,
+        "assertive": False,
+        "ariaActive": False,
+    }, dom_clean
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"({label}) Blocked aria-hidden warning: {logs}"
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session G-2 ({label}) errors: {errors}"
+    context.close()
+    print(f"SESSION_G2_PASS label={label} backend={expect_backend} scenarios=6", flush=True)
 
 
 def _default_workers(cap: int) -> int:
@@ -1952,6 +2175,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
                         run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=worker_tmp)
                         run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        run_session_g2_aria_bridge(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                         meta = {
                             "bfcache_verified": bfcache_verified,
                             "unload_verified": unload_verified,
@@ -1969,6 +2193,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                     try:
                         run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
                         run_session_g1_aria(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                        run_session_g2_aria_bridge(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
                     finally:
                         chromium_ta.close()
                 elif name == "firefox":
@@ -1986,6 +2211,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                         run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=worker_tmp)
                         run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_g2_aria_bridge(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                     finally:
                         firefox.close()
                 elif name == "webkit":
@@ -1996,6 +2222,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                         run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=worker_tmp)
                         run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_g2_aria_bridge(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                     finally:
                         webkit.close()
                 else:
@@ -2084,10 +2311,10 @@ def main() -> int:
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
         if selected == valid:
-            print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2b ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+            print("ALL PLAYWRIGHT CROSS-BROWSER 4A-2 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         else:
             subset = ",".join(sorted(selected))
-            print(f"SUBSET PLAYWRIGHT 2A-2b ACCEPTANCE ASSERTIONS PASSED browsers={subset}", flush=True)
+            print(f"SUBSET PLAYWRIGHT 4A-2 ACCEPTANCE ASSERTIONS PASSED browsers={subset}", flush=True)
         return 0
 
 

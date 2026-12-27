@@ -4,8 +4,10 @@ package atspi
 
 import (
 	"image"
+	"math"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
@@ -29,15 +31,16 @@ type WindowAdapter struct {
 	outer     image.Rectangle
 	inner     image.Rectangle
 
-	winEpoch  uint64
-	pubEpoch  uint64
-	policyGen uint64
-	active    bool
-	closed    bool
-	focused   bool
-	root      *platform.AXNode
-	dirty     bool
-	byKey     map[nodeKey]nodeEntry
+	winEpoch       uint64
+	pubEpoch       uint64
+	policyGen      uint64
+	active         bool
+	closed         bool
+	focused        bool
+	root           *platform.AXNode
+	dirty          bool
+	byKey          map[nodeKey]nodeEntry
+	focusedFieldID string
 }
 
 // NewWindowAdapter registers a window with the shared native AT-SPI2 manager.
@@ -81,6 +84,7 @@ func (a *WindowAdapter) syncFromManager() {
 			a.pubEpoch++
 			a.root = nil
 			a.byKey = nil
+			a.focusedFieldID = ""
 			a.dirty = false
 			a.notifyChanged()
 		}
@@ -92,6 +96,7 @@ func (a *WindowAdapter) syncFromManager() {
 		a.policyGen = targetPolicyGen
 		a.pubEpoch++
 		a.byKey = nil
+		a.focusedFieldID = ""
 		a.dirty = a.root != nil
 		a.notifyChanged()
 		return
@@ -100,6 +105,7 @@ func (a *WindowAdapter) syncFromManager() {
 		// Same-state epoch swap: clear previous key mappings and force a full
 		// rebuild on the next RequestFrame() -> Update() pass.
 		a.byKey = nil
+		a.focusedFieldID = ""
 		a.winEpoch = targetEpoch
 		a.policyGen = targetPolicyGen
 		a.pubEpoch++
@@ -170,6 +176,7 @@ func (a *WindowAdapter) Update() {
 	a.dirty = false
 	if a.root == nil {
 		a.byKey = nil
+		a.focusedFieldID = ""
 		a.mgr.clearWindowTree(a.winID, a.policyGen, a.winEpoch)
 		return
 	}
@@ -177,7 +184,7 @@ func (a *WindowAdapter) Update() {
 }
 
 func (a *WindowAdapter) publishCurrentTree() {
-	ws, nextKeys := buildWindowSnapshot(
+	ws, nextKeys, focusedFieldID := buildWindowSnapshot(
 		a.winID,
 		a.winEpoch,
 		a.pubEpoch,
@@ -193,6 +200,7 @@ func (a *WindowAdapter) publishCurrentTree() {
 	)
 	if a.mgr.commitWindowSnapshot(a.winID, a.policyGen, a.winEpoch, ws) {
 		a.byKey = nextKeys
+		a.focusedFieldID = focusedFieldID
 	}
 }
 
@@ -205,8 +213,21 @@ func (a *WindowAdapter) drainWriteQueue(q *epochWriteQueue) {
 		if slot == nil {
 			return
 		}
-		a.executeWriteSlot(q, slot)
+		a.runWriteSlot(q, slot)
 	}
+}
+
+// runWriteSlot guards against panics after the queue drain entrance checks have
+// passed, retiring the queue without swallowing the panic.
+func (a *WindowAdapter) runWriteSlot(q *epochWriteQueue, slot *writeSlot) {
+	completed := false
+	defer func() {
+		if !completed {
+			q.retire()
+		}
+	}()
+	a.executeWriteSlot(q, slot)
+	completed = true
 }
 
 func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
@@ -214,37 +235,129 @@ func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 		q.settle(slot.seq, false)
 		return
 	}
-	if !a.sameActionTarget(slot.req) || a.handler == nil || slot.req.actionNodeID == "" {
+	if a.handler == nil || slot.req.actionNodeID == "" {
 		q.settle(slot.seq, false)
 		return
 	}
-	a.mgr.noteExternal()
-	a.handler.AXAction(slot.req.actionNodeID, "focus")
-	q.settle(slot.seq, true)
+	node := a.liveActionNode(slot.req)
+	if node == nil {
+		q.settle(slot.seq, false)
+		return
+	}
+	switch slot.req.kind {
+	case writeGrabFocus:
+		if !isFocusableNode(node) {
+			q.settle(slot.seq, false)
+			return
+		}
+		a.mgr.noteExternal()
+		a.handler.AXAction(slot.req.actionNodeID, "focus")
+		q.settle(slot.seq, true)
+	case writeDoAction:
+		if !isActionValidNow(node, slot.req.actionName) {
+			q.settle(slot.seq, false)
+			return
+		}
+		a.mgr.noteExternal()
+		a.handler.AXAction(slot.req.actionNodeID, slot.req.actionName)
+		q.settle(slot.seq, true)
+	case writeSetValue:
+		vh, ok := a.handler.(platform.AXValueHandler)
+		if !ok || !axplan.CanAXSetValue(node) || !axplan.IsRangedControl(node) {
+			q.settle(slot.seq, false)
+			return
+		}
+		v := slot.req.valueFloat
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < *node.Min || v > *node.Max {
+			q.settle(slot.seq, false)
+			return
+		}
+		if axplan.TargetIsComposing(slot.req.actionNodeID, a.handler, a.focusedFieldID) {
+			q.settle(slot.seq, false)
+			return
+		}
+		a.mgr.noteExternal()
+		vh.AXSetValue(slot.req.actionNodeID, slot.req.valueStr)
+		q.settle(slot.seq, true)
+	default:
+		q.settle(slot.seq, false)
+	}
 }
 
-func (a *WindowAdapter) sameActionTarget(req writeRequest) bool {
+func (a *WindowAdapter) liveActionNode(req writeRequest) *platform.AXNode {
 	entry, ok := a.byKey[nodeKey{hasRawID: true, rawID: req.actionNodeID}]
 	if !ok || entry.id != req.nodeID || entry.incarnation != req.incarnation {
-		return false
+		return nil
 	}
-	node := findAXNodeByID(a.root, req.actionNodeID)
-	return node != nil && node.Role == req.rawRole && isFocusableNode(node)
+	node := findUniqueAXNodeByID(a.root, req.actionNodeID)
+	if !req.fp.matches(node) {
+		return nil
+	}
+	return node
 }
 
-func findAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
+type uniqueNodeFinder struct {
+	target    string
+	visiting  map[*platform.AXNode]struct{}
+	found     *platform.AXNode
+	ambiguous bool
+}
+
+// findUniqueAXNodeByID traverses the semantic tree identically to scanUniqueIDs
+// and buildNode (skipping nil/webview, cycles, flattened groups, table wrappers,
+// and nodes deeper than maxTreeDepth), returning a node only when its ID is unique.
+func findUniqueAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
 	if root == nil || root.Role == "webview" || id == "" {
 		return nil
 	}
-	if root.ID == id {
-		return root
+	f := uniqueNodeFinder{
+		target:   id,
+		visiting: make(map[*platform.AXNode]struct{}),
 	}
-	for _, child := range root.Children {
-		if found := findAXNodeByID(child, id); found != nil {
-			return found
+	f.walk(root, nil, 0)
+	if f.ambiguous {
+		return nil
+	}
+	return f.found
+}
+
+func (f *uniqueNodeFinder) walk(n *platform.AXNode, tp *axplan.TablePlan, depth int) {
+	if f.ambiguous || n == nil || n.Role == "webview" || depth > maxTreeDepth {
+		return
+	}
+	if _, seen := f.visiting[n]; seen {
+		return
+	}
+	f.visiting[n] = struct{}{}
+	defer delete(f.visiting, n)
+
+	isRoot := depth == 0
+	if !isRoot && isTablePassthrough(tp, n) {
+		for _, child := range n.Children {
+			f.walk(child, tp, depth+1)
 		}
+		return
 	}
-	return nil
+	if shouldFlattenGroup(n, isRoot) {
+		for _, child := range n.Children {
+			f.walk(child, nil, depth+1)
+		}
+		return
+	}
+	if n.ID == f.target {
+		if f.found != nil {
+			f.ambiguous = true
+			return
+		}
+		f.found = n
+	}
+	childTP := planTablePtr(n)
+	if !isRoot && isRetainedTableWrapper(tp, n) {
+		childTP = tp
+	}
+	for _, child := range n.Children {
+		f.walk(child, childTP, depth+1)
+	}
 }
 
 // Close detaches the window from busManager, removes any unsynchronized
@@ -258,5 +371,6 @@ func (a *WindowAdapter) Close() {
 	a.root = nil
 	a.dirty = false
 	a.byKey = nil
+	a.focusedFieldID = ""
 	a.mgr.unregisterWindow(a)
 }

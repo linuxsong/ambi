@@ -223,7 +223,7 @@ func (p *plat) WriteClipboardText(text string) error {
 
 // WriteClipboardData implements platform.Clipboard.
 func (p *plat) WriteClipboardData(d platform.ClipboardData) error {
-	return p.writeClipboard(d, d.Text != "")
+	return p.writeClipboard(d, d.HasText || d.Text != "")
 }
 
 func (p *plat) writeClipboard(d platform.ClipboardData, hasText bool) error {
@@ -783,11 +783,12 @@ func (p *plat) readClipboardData(want platform.ClipboardFormat) (platform.Clipbo
 	fmts := &p.clip.winClipboardFormats
 
 	if want&platform.ClipboardText != 0 {
-		text, _, err := readClipboardTextLimited()
+		text, hasText, err := readClipboardTextLimited()
 		if err != nil {
 			return d, err
 		}
 		d.Text = text
+		d.HasText = hasText
 	}
 	if want&platform.ClipboardHTML != 0 {
 		b, hasData, err := clipboardBytesLimited(fmts.html, platform.MaxDataPackageBytes+maxCFHTMLEnvelope)

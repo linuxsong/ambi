@@ -98,3 +98,31 @@ func TestPaintCompatibleSemanticShadowZeroAllocs(t *testing.T) {
 		t.Fatalf("paintCompatible semantic shadow allocated %v allocs/op, want 0", allocs)
 	}
 }
+
+func TestResolveElevationZeroAllocs(t *testing.T) {
+	light := LightTheme()
+	dark := DarkTheme()
+	hc := LightTheme()
+	hc.HighContrast = true
+
+	plain := NewStyle().Elevation(ElevationModal).Build().spec.core
+	withExplicit := NewStyle().Elevation(ElevationFloating).Background(ColorSurface).Build().spec.core
+	withDefBg := NewStyle().DefaultBackground(ColorSurface).Elevation(ElevationRaised).Build().spec.core
+	withSemShadow := NewStyle().Elevation(ElevationFloating).Shadow(BoxShadow{
+		Offset: Point{Y: 2}, Blur: 6, Color: ColorBorder.ScaleAlpha(0.5),
+	}).Build().spec.core
+	flat := NewStyle().DefaultBackground(ColorSurface).Build().spec.core
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = resolveElevation(&plain, light)
+		_ = resolveElevation(&plain, dark)
+		_ = resolveElevation(&plain, hc)
+		_ = resolveElevation(&withExplicit, dark)
+		_ = resolveElevation(&withDefBg, dark)
+		_ = resolveElevation(&withSemShadow, dark)
+		_ = resolveElevation(&flat, light)
+	})
+	if allocs != 0 {
+		t.Fatalf("resolveElevation allocated %v allocs/op, want 0", allocs)
+	}
+}

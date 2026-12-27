@@ -254,7 +254,7 @@ func CloneCustomMap(src map[string][]byte) map[string][]byte {
 // ClipboardDataFormats returns the ClipboardFormat bitmask populated in d.
 func ClipboardDataFormats(d ClipboardData) ClipboardFormat {
 	var f ClipboardFormat
-	if d.Text != "" {
+	if d.HasText || d.Text != "" {
 		f |= ClipboardText
 	}
 	if d.Image != nil || len(d.ImageBytes) > 0 {
@@ -280,6 +280,7 @@ func FilterClipboardData(d ClipboardData, want ClipboardFormat) ClipboardData {
 	var out ClipboardData
 	if want&ClipboardText != 0 {
 		out.Text = d.Text
+		out.HasText = d.HasText || d.Text != ""
 	}
 	if want&ClipboardHTML != 0 {
 		out.HTML = d.HTML

@@ -1365,8 +1365,23 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.1",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "VERIFIED",
+      "verification_tests": [
+        "core/color_theme_test.go:TestSanitizeAndNormalizeThemeDirtyFieldsAndSemanticCycles",
+        "core/color_theme_test.go:TestResolveTextRoleExtremeFiniteGuard",
+        "core/style_test.go:TestShadowExtentRectExtremeClampAndUnionInvariant",
+        "core/style_test.go:TestStyleBuilderNonNegativeSanitizationAndSignedPreservation",
+        "core/style_test.go:TestDefaultBackgroundMutualExclusionAndPrecedence",
+        "core/style_test.go:TestFontSizeZeroAndNegativeResetAcrossAllFourInheritancePaths",
+        "core/elevation_test.go:TestElevationVisualConstantsAndFormulasGolden",
+        "core/elevation_test.go:TestResolveElevationThreeTierSurfacesAndStaticSemanticShadow",
+        "core/elevation_test.go:TestResolveElevationHighContrastBordersTransparentAndSheetSwrenderPixels",
+        "core/elevation_test.go:TestElevationStaticNodeInsideWithThemeLuminanceCrossAndColdNil",
+        "core/elevation_test.go:TestElevationStaticWithZeroShadowThemeSwitchDirtyPaintOnly",
+        "core/elevation_test.go:TestElevationDynamicAndOverlayThemeSwitchOracle",
+        "dev/elevation_test.go:TestElevationBlackBoxInspectOpaqueAndZeroLayoutJitter",
+        "theme/theme_test.go:TestWithAccentDirtyBaseSparseTransparentNoOpAndNilBase"
+      ]
     },
     {
       "id": "WO13-incremental-verify-slider-and-graph",

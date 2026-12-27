@@ -249,7 +249,8 @@ func (r *inputRouter) abortExistingDrag(sess *pointerSession) {
 	if d.state != dragActive {
 		return
 	}
-	needWake := r.syncActiveFlag(d.targetID)
+	r.win.markCursorDirty()
+	needWake := r.syncInteractionFlags(d.targetID)
 	r.enqueueDragCancelObligation(r.makeDragCancelObligation(sess.id, sess.typ, d, d.lastMods))
 	r.wakeIfNeeded(needWake)
 }
@@ -315,6 +316,7 @@ func (r *inputRouter) startDragAndMove(sessIdx int, ev PointerEvent) {
 	sess.drag.state = dragActive
 	sess.drag.lastPos = startPos
 	sess.drag.lastMods = ev.Modifiers
+	r.win.markCursorDirty()
 
 	// Clear the default primary press slot (preserving downNotified) so dragActive
 	// exclusively owns :active on the default press channel.
@@ -326,9 +328,9 @@ func (r *inputRouter) startDragAndMove(sessIdx int, ev PointerEvent) {
 	press.clicks = 0
 	press.clickEligible = false
 	if oldPressTarget.Valid() {
-		r.syncActiveFlag(oldPressTarget)
+		r.syncInteractionFlags(oldPressTarget)
 	}
-	r.syncActiveFlag(dragTarget)
+	r.syncInteractionFlags(dragTarget)
 
 	r.invokeDrag(t, targetNode, sess.id, sess.typ, ev.Modifiers, DragStart, startPos, startPos, localStart, Point{}, Point{})
 	if r.dispatchRevoked() {
@@ -399,7 +401,8 @@ func (r *inputRouter) takeUpDrag(sess *pointerSession, btn PointerButton) upDrag
 	if d.state != dragActive {
 		return upDragState{}
 	}
-	r.syncActiveFlag(d.targetID)
+	r.win.markCursorDirty()
+	r.syncInteractionFlags(d.targetID)
 	return upDragState{
 		hasActive:  true,
 		pointerID:  sess.id,
@@ -469,6 +472,7 @@ func (r *inputRouter) retireSessionDrag(batch retireBatch, s *pointerSession, t 
 	}
 	d := s.drag
 	s.drag = pointerDrag{}
+	r.win.markCursorDirty()
 	batch.flags = appendUniqueID(batch.flags, d.targetID)
 	snap := r.resolveFrozenForRetire(t, d.targetID, now)
 	if snap.hasDragHandler() {

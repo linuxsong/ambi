@@ -594,6 +594,9 @@ function estimatePasteBytes(msg) {
   if (img && typeof img.byteLength === "number" && img.byteLength > 0) {
     total += img.byteLength;
   }
+  if (total === 0 && msg.hasText === true) {
+    return CLIP_PLACEHOLDER_BYTES;
+  }
   return total;
 }
 
@@ -1023,6 +1026,7 @@ export function createWorkerRuntime(deps = {}) {
         type: "clipboardReadResult",
         reqID: id,
         errCode,
+        hasText: false,
         text: "",
         html: "",
         imageType: "",
@@ -1051,6 +1055,9 @@ export function createWorkerRuntime(deps = {}) {
       ) {
         return;
       }
+      if (data.hasText !== undefined && typeof data.hasText !== "boolean") {
+        return;
+      }
       const bytes = estimatePasteBytes(data);
       if (bytes <= 0 || bytes > PASTE_QUEUE_MAX_BYTES || pasteQueueCount >= PASTE_QUEUE_MAX || pasteQueueBytes + bytes > PASTE_QUEUE_MAX_BYTES) {
         return;
@@ -1076,10 +1083,11 @@ export function createWorkerRuntime(deps = {}) {
       if (!isPositiveSafeInt(data.reqID)) return;
       const estBytes = estimateReadResultBytes(data);
       const validErr = isNonNegSafeInt(data.errCode);
+      const validHasText = data.hasText === undefined || typeof data.hasText === "boolean";
       const imgLen = data.imageBytes && typeof data.imageBytes.byteLength === "number" ? data.imageBytes.byteLength : 0;
-      const valid = validErr && estBytes <= CLIP_RESULT_QUEUE_MAX_BYTES && imgLen <= MAX_CLIP_IMAGE_BYTES;
+      const valid = validErr && validHasText && estBytes <= CLIP_RESULT_QUEUE_MAX_BYTES && imgLen <= MAX_CLIP_IMAGE_BYTES;
       if (!valid || normalClipResultCount >= CLIP_RESULT_QUEUE_MAX || clipResultBytes + estBytes > CLIP_RESULT_QUEUE_MAX_BYTES) {
-        enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
+        enqueueClipResultPlaceholder(true, data.reqID, (validErr && validHasText) ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
       } else {
         pushClipResult(data, estBytes, false);
       }
@@ -1246,13 +1254,19 @@ export function createWorkerRuntime(deps = {}) {
         fullReset: Boolean(patch.fullReset),
         focusNodeID: isNonNegSafeInt(patch.focusNodeID) ? patch.focusNodeID : 0,
         modalNodeID: isNonNegSafeInt(patch.modalNodeID) ? patch.modalNodeID : 0,
+        textBridgeNodeID: isNonNegSafeInt(patch.textBridgeNodeID) ? patch.textBridgeNodeID : 0,
+        textBridgeLinkSeq: isNonNegSafeInt(patch.textBridgeLinkSeq) ? patch.textBridgeLinkSeq : 0,
         upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
         removes: Array.isArray(patch.removes) ? patch.removes : [],
       });
     },
-    axClear(patchSeq) {
+    axClear(patchSeq, textBridgeLinkSeq = 0) {
       if (hostDisposed || !isPositiveSafeInt(patchSeq)) return;
-      post({ type: "axClear", patchSeq });
+      post({
+        type: "axClear",
+        patchSeq,
+        textBridgeLinkSeq: isNonNegSafeInt(textBridgeLinkSeq) ? textBridgeLinkSeq : 0,
+      });
     },
     axAnnounce(message, assertive) {
       if (hostDisposed) return;
@@ -1270,6 +1284,8 @@ export function createWorkerRuntime(deps = {}) {
         active: Boolean(snap.active),
         multiline: Boolean(snap.multiline),
         sessionGen,
+        textBridgeNodeID: isNonNegSafeInt(snap.textBridgeNodeID) ? snap.textBridgeNodeID : 0,
+        textBridgeLinkSeq: isNonNegSafeInt(snap.textBridgeLinkSeq) ? snap.textBridgeLinkSeq : 0,
         x: snap.x,
         y: snap.y,
         w: snap.w,

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const maxEffectFlushDepth = 32
@@ -160,7 +161,7 @@ func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	}
 }
 
-func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
 	checkWindowRunAllowed(app, p, op)
 	if app != nil {
 		if eff := app.effectivePhase(); eff != phaseIdle {
@@ -172,6 +173,13 @@ func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
 		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
+	}
+}
+
+func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+	checkFrameStartAllowedCore(app, p, op)
+	if app != nil && app.frameTurnDepth > 0 {
+		panic(lifecyclePhaseError{op: op, phase: "frameTurn"})
 	}
 }
 
@@ -307,6 +315,8 @@ type App struct {
 	windows                []*Window
 	offscreenRasterFactory corebridge.OffscreenRasterizerFactory
 	windowRunDepth         int
+	inputDispatchDepth     int
+	frameTurnDepth         int
 	closeBarrier           appCloseBarrier
 	pendingImageUpdates    []pendingImageUpdate
 	postMu                 sync.Mutex
@@ -316,7 +326,8 @@ type App struct {
 	drainableWinCount      int
 	extPosts               extPostState
 	agentHooks             []agentHookEntry
-	clipboard              appClipboard
+	plat                   platform.Platform
+	clipboard              appClipboardState
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
 }
@@ -393,12 +404,13 @@ func (a *App) finishPostWork(completed bool) {
 	}
 	if !completed {
 		a.schedulePostOnUnwind()
-		a.flushOverflowStateWakes()
+		wakeOnUnwindSafe(nil, a, false)
 		return
 	}
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
+	a.flushDirtyCursors()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -406,7 +418,12 @@ func (a *App) exitDeferralScope(completed bool) {
 		return
 	}
 	if !a.hasPendingPostWork() {
-		a.flushOverflowStateWakes()
+		if completed {
+			a.flushOverflowStateWakes()
+			a.flushDirtyCursors()
+		} else {
+			wakeOnUnwindSafe(nil, a, false)
+		}
 		return
 	}
 	if completed {
@@ -414,7 +431,7 @@ func (a *App) exitDeferralScope(completed bool) {
 		return
 	}
 	a.schedulePostOnUnwind()
-	a.flushOverflowStateWakes()
+	wakeOnUnwindSafe(nil, a, false)
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -458,6 +475,35 @@ func NewApp() *App {
 	a.theme = LightTheme()
 	a.layoutDir = LayoutDirectionLeftToRight
 	return a
+}
+
+// attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
+// cleanly detaching old AsyncClipboard/ClipboardWatcher callbacks and clearing
+// any synchronous last-write cache before wiring the new backend.
+func (a *App) attachPlatform(p platform.Platform) {
+	if a == nil {
+		return
+	}
+	a.checkUIThread("App.attachPlatform")
+	old := a.plat
+	a.clipboard.clearLast()
+	a.clipboard.watcherAttached = false
+	a.plat = p
+	if old != nil {
+		if w, ok := old.(platform.ClipboardWatcher); ok {
+			w.WatchClipboard(nil)
+		}
+		if ac, ok := old.(platform.AsyncClipboard); ok {
+			ac.SetClipboardWriteHandler(nil)
+		}
+	}
+	if a.plat != p || p == nil {
+		return
+	}
+	if ac, ok := p.(platform.AsyncClipboard); ok {
+		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+	}
+	a.ensureClipboardWatcherAttached()
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.
@@ -818,6 +864,7 @@ func (a *App) invokePostHook() {
 		a.inPostHook = false
 		if !completed {
 			a.postScheduled = false
+			a.wakeWindowsWithPendingSideEffectsSafe()
 		}
 	}()
 	a.postHook()
@@ -854,15 +901,22 @@ func (a *App) schedulePost(unwinding bool) {
 		a.invokePostHook()
 		return
 	}
+	completedLoop := false
 	for range maxEffectFlushDepth {
 		if a.postHook == nil {
 			a.postScheduled = true
-			return
+			completedLoop = true
+			break
 		}
 		a.invokePostHook()
 		if !a.canSchedulePostNow() || !a.hasPendingMicrotasks() {
-			return
+			completedLoop = true
+			break
 		}
+	}
+	if completedLoop {
+		a.flushDirtyCursors()
+		return
 	}
 	// Clear runaway microtask queues after trampoline cap so follow-up work can self-recover.
 	a.clearPendingEffectsAndSelectors()
@@ -873,6 +927,7 @@ func (a *App) schedulePost(unwinding bool) {
 	if !a.hasHeadlessWindow() {
 		_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
 	}
+	a.flushDirtyCursors()
 }
 
 func (a *App) post(fn func()) bool {
@@ -905,7 +960,7 @@ func (a *App) drainPost() {
 			a.draining = false
 			if !completed {
 				a.schedulePostOnUnwind()
-				a.flushOverflowStateWakes()
+				wakeOnUnwindSafe(nil, a, false)
 			}
 		}()
 		a.drainPostQueue()
@@ -1116,6 +1171,30 @@ func (cx *Cx) recordRead(dep depNode) {
 	cx.readTarget.record(dep)
 }
 
+func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
+	if cx == nil {
+		return false
+	}
+	for s := cx.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			return true
+		}
+	}
+	return false
+}
+
+func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
+	if cx == nil || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+		return
+	}
+	dep := cx.defaultEnvDeps[keyID]
+	if dep == nil {
+		dep = &sourceCore{ownerApp: cx.app}
+		cx.defaultEnvDeps[keyID] = dep
+	}
+	cx.recordRead(dep)
+}
+
 func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
 	if cx == nil {
 		return nil, false
@@ -1207,14 +1286,7 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	if val, ok := cx.lookupEnvScope(keyID, "ReadEnvironment"); ok {
 		return val, true
 	}
-	if cx.defaultEnvDeps != nil && cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
-		dep := cx.defaultEnvDeps[keyID]
-		if dep == nil {
-			dep = &sourceCore{ownerApp: cx.app}
-			cx.defaultEnvDeps[keyID] = dep
-		}
-		cx.recordRead(dep)
-	}
+	cx.recordDefaultEnvDep(keyID)
 	return nil, false
 }
 

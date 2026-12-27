@@ -49,24 +49,35 @@ func (b *bufferRes) destroyLocked(d *Device) {
 }
 
 type imageRes struct {
-	vkImg         uint64
-	block         *memBlock
-	width, height uint32
-	format        webgpu.TextureFormat
-	vkFormat      uint32
-	bpp           uint64
-	usage         webgpu.TextureUsage
-	steadyLayout  uint32
-	execLayout    uint32
-	refs          uint32
+	vkImg           uint64
+	block           *memBlock
+	width, height   uint32
+	format          webgpu.TextureFormat
+	vkFormat        uint32
+	bpp             uint64
+	usage           webgpu.TextureUsage
+	steadyLayout    uint32
+	execLayout      uint32
+	isSwapchain     bool
+	detached        bool
+	surface         *surfaceRes
+	swapchainBundle *swapchainBundle
+	refs            uint32
+}
+
+func (img *imageRes) detachSwapchain() {
+	img.detached = true
+	img.vkImg = 0
+	img.surface = nil
+	img.swapchainBundle = nil
 }
 
 func (img *imageRes) refsPtr() *uint32 { return &img.refs }
 func (img *imageRes) destroyLocked(d *Device) {
-	if img.vkImg != 0 && d.devFn != nil && d.device != 0 {
+	if !img.isSwapchain && img.vkImg != 0 && d.devFn != nil && d.device != 0 {
 		d.devFn.destroyImage(d.device, img.vkImg)
-		img.vkImg = 0
 	}
+	img.vkImg = 0
 	if img.block != nil && d.memAlloc != nil {
 		d.memAlloc.free(img.block)
 		img.block = nil
@@ -74,13 +85,18 @@ func (img *imageRes) destroyLocked(d *Device) {
 }
 
 type imageViewRes struct {
-	vkView uint64
-	tex    *imageRes
-	refs   uint32
+	vkView          uint64
+	tex             *imageRes
+	swapchainBundle *swapchainBundle
+	refs            uint32
 }
 
 func (v *imageViewRes) refsPtr() *uint32 { return &v.refs }
 func (v *imageViewRes) destroyLocked(d *Device) {
+	if v.swapchainBundle != nil {
+		delete(v.swapchainBundle.views, v)
+		v.swapchainBundle = nil
+	}
 	if v.vkView != 0 {
 		d.destroyFramebuffersForViewLocked(v.vkView)
 		if d.devFn != nil && d.device != 0 {
@@ -224,11 +240,12 @@ func (p *pipelineRes) destroyLocked(d *Device) {
 }
 
 type cmdBufRes struct {
-	vkCB      uintptr
-	submitted bool
-	refs      []refCountedRes
-	rtTouched []*imageRes
-	refsCount uint32
+	vkCB                  uintptr
+	submitted             bool
+	refs                  []refCountedRes
+	rtTouched             []*imageRes
+	swapchainNeedsPreInit *imageRes
+	refsCount             uint32
 }
 
 func (c *cmdBufRes) refsPtr() *uint32 { return &c.refsCount }
@@ -244,18 +261,20 @@ func (c *cmdBufRes) destroyLocked(d *Device) {
 	c.refs = nil
 	clear(c.rtTouched)
 	c.rtTouched = nil
+	c.swapchainNeedsPreInit = nil
 }
 
 type encoderRes struct {
-	vkCB         uintptr
-	activePass   *renderPassRes
-	activePassID uint64
-	ended        bool
-	failed       bool
-	inlineRefs   [inlineEncRefsCap]refCountedRes
-	refs         []refCountedRes
-	refsSet      map[refCountedRes]struct{}
-	rtTouched    []*imageRes
+	vkCB                  uintptr
+	activePass            *renderPassRes
+	activePassID          uint64
+	ended                 bool
+	failed                bool
+	inlineRefs            [inlineEncRefsCap]refCountedRes
+	refs                  []refCountedRes
+	refsSet               map[refCountedRes]struct{}
+	rtTouched             []*imageRes
+	swapchainNeedsPreInit *imageRes
 }
 
 func (e *encoderRes) addRefLocked(d *Device, r refCountedRes) {
@@ -295,6 +314,7 @@ func (e *encoderRes) releaseAllRefsLocked(d *Device) {
 	e.refsSet = nil
 	clear(e.rtTouched)
 	e.rtTouched = nil
+	e.swapchainNeedsPreInit = nil
 }
 
 func (e *encoderRes) closeActivePassLocked(d *Device, endPass bool) {
@@ -733,6 +753,22 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 	return webgpu.Texture(d.registerLocked(img))
 }
 
+func (d *Device) validateLiveTextureLocked(op string, tex *imageRes) bool {
+	if tex == nil || tex.detached || tex.vkImg == 0 {
+		d.failValidation("%s texture is detached or destroyed", op)
+		return false
+	}
+	return true
+}
+
+func (d *Device) validateLiveTextureViewLocked(op string, tv *imageViewRes) bool {
+	if tv == nil || tv.vkView == 0 || tv.tex == nil || tv.tex.detached || tv.tex.vkImg == 0 {
+		d.failValidation("%s texture view is detached or destroyed", op)
+		return false
+	}
+	return true
+}
+
 // CreateTextureView creates a 2D color image view retaining the parent texture.
 func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
 	d.mu.Lock()
@@ -744,13 +780,28 @@ func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
 	if !ok {
 		return 0
 	}
+	if !d.validateLiveTextureLocked("CreateTextureView", tex) {
+		return 0
+	}
+	var bundle *swapchainBundle
+	if tex.isSwapchain {
+		if tex.swapchainBundle == nil {
+			d.failValidation("CreateTextureView swapchain texture has no active bundle")
+			return 0
+		}
+		bundle = tex.swapchainBundle
+	}
 	view, res, err := d.vkCreateImageViewLocked(tex.vkImg, tex.vkFormat)
 	if err != nil {
 		d.recordVKResult("vkCreateImageView", res)
 		return 0
 	}
 	d.retainRefLocked(tex)
-	return webgpu.TextureView(d.registerLocked(&imageViewRes{vkView: view, tex: tex, refs: 1}))
+	tv := &imageViewRes{vkView: view, tex: tex, swapchainBundle: bundle, refs: 1}
+	if bundle != nil {
+		bundle.views[tv] = struct{}{}
+	}
+	return webgpu.TextureView(d.registerLocked(tv))
 }
 
 // CreateSampler creates a clamp-to-edge nearest-mip Vulkan sampler.
@@ -933,7 +984,10 @@ func (d *Device) resolveBindGroupEntryLocked(le webgpu.BindGroupLayoutEntry, e w
 		if !ok {
 			return boundEntry{}, false
 		}
-		if tv.tex == nil || tv.tex.usage&webgpu.TextureUsageTextureBinding == 0 {
+		if !d.validateLiveTextureViewLocked("CreateBindGroup", tv) {
+			return boundEntry{}, false
+		}
+		if tv.tex.usage&webgpu.TextureUsageTextureBinding == 0 {
 			d.failValidation("CreateBindGroup binding %d texture lacks TextureUsageTextureBinding", e.Binding)
 			return boundEntry{}, false
 		}
@@ -1235,7 +1289,7 @@ func boolInt(b bool) int {
 // methods share this contract: underlying Vulkan resources stay alive until
 // all parent DAG and in-flight references drop.
 func (d *Device) ReleaseBuffer(h webgpu.Buffer)           { releaseTyped[*bufferRes](d, uint64(h)) }
-func (d *Device) ReleaseTexture(h webgpu.Texture)         { releaseTyped[*imageRes](d, uint64(h)) }
+func (d *Device) ReleaseTexture(h webgpu.Texture)         { d.releaseTextureHandle(h) }
 func (d *Device) ReleaseTextureView(h webgpu.TextureView) { releaseTyped[*imageViewRes](d, uint64(h)) }
 func (d *Device) ReleaseSampler(h webgpu.Sampler)         { releaseTyped[*samplerRes](d, uint64(h)) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule) {

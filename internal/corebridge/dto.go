@@ -1,5 +1,7 @@
 package corebridge
 
+import "image"
+
 // Overflow encoding values for InspectStyle.OverflowX and InspectStyle.OverflowY.
 // This 3-value contract intentionally differs from the 4-value
 // internal/layout.Overflow enum (which includes OverflowClip); ambi/core must
@@ -25,6 +27,25 @@ const (
 	LayoutDirectionLeftToRight uint8 = 1
 	LayoutDirectionRightToLeft uint8 = 2
 )
+
+// WindowState encoding values for HeadlessConfig.State and SetWindowState.
+const (
+	WindowStateNormal     uint8 = 0
+	WindowStateMaximized  uint8 = 1
+	WindowStateFullScreen uint8 = 2
+	WindowStateMinimized  uint8 = 3
+)
+
+// EdgeInsets is a pure-value four-edge inset descriptor in logical pixels.
+type EdgeInsets struct {
+	Top, Right, Bottom, Left float32
+}
+
+// WindowInsets is a pure-value pair of display safe area and keyboard insets.
+type WindowInsets struct {
+	SafeArea EdgeInsets
+	Keyboard EdgeInsets
+}
 
 // PointerPhase encoding values for PointerInput.Phase. Value 0 is invalid.
 const (
@@ -282,4 +303,27 @@ type AccessibilityNode struct {
 type Announcement struct {
 	Text       string
 	Politeness uint8
+}
+
+// ClipboardFileDTO is a pure-value stdlib bridge mirror of a clipboard file
+// entry. Local files populate Path; virtual files leave Path empty and carry
+// Name, MIMEType, and Data.
+type ClipboardFileDTO struct {
+	Path     string
+	Name     string
+	MIMEType string
+	Data     []byte
+}
+
+// ClipboardDataDTO is a pure-value stdlib bridge mirror of a multi-format
+// clipboard payload.
+type ClipboardDataDTO struct {
+	Text      string
+	HasText   bool
+	HTML      string
+	Image     image.Image
+	URLs      []string
+	Files     []ClipboardFileDTO
+	Custom    map[string][]byte
+	Sensitive bool
 }

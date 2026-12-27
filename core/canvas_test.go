@@ -1103,3 +1103,86 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 		}
 	})
 }
+
+func TestPainterTextColorLiveInheritedThemeAndInactiveGuard(t *testing.T) {
+	t.Parallel()
+
+	// Zero-value and nil Painter return zero ResolvedColor cleanly.
+	var nilPainter *Painter
+	if got := nilPainter.TextColor(); got != (ResolvedColor{}) {
+		t.Fatalf("nil Painter.TextColor() = %+v, want zero", got)
+	}
+	if got := (&Painter{}).TextColor(); got != (ResolvedColor{}) {
+		t.Fatalf("inactive Painter.TextColor() = %+v, want zero", got)
+	}
+
+	var (
+		gotDefault     ResolvedColor
+		gotOverride    ResolvedColor
+		gotInvalidCTM  ResolvedColor
+		retainedCanvas *Painter
+	)
+	overrideColor := NewState(ColorAccentText)
+	app := NewApp()
+	light := LightTheme()
+	app.SetTheme(light)
+
+	root := Column(
+		Canvas(func(p *Painter) {
+			gotDefault = p.TextColor()
+			retainedCanvas = p
+			p.Save()
+			p.Scale(float32(math.NaN()), 1) // invalidates CTM -> p.ready() == false
+			gotInvalidCTM = p.TextColor()
+			p.Restore()
+		}).Style(NewStyle().Size(40).Build()),
+		Func(func(cx *Cx) Element {
+			c := overrideColor.Get(cx)
+			return Div().Style(NewStyle().TextColor(c).Build()).Child(
+				Canvas(func(p *Painter) {
+					gotOverride = p.TextColor()
+				}).Style(NewStyle().Size(40).Build()),
+			)
+		}),
+	)
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Root:                 root,
+		Width:                160,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	if gotDefault != light.Text.Resolve(light) {
+		t.Fatalf("Light default Painter.TextColor() = %+v, want %+v", gotDefault, light.Text.Resolve(light))
+	}
+	if gotOverride != light.AccentText.Resolve(light) {
+		t.Fatalf("Light overridden Painter.TextColor() = %+v, want %+v", gotOverride, light.AccentText.Resolve(light))
+	}
+	if gotInvalidCTM != (ResolvedColor{}) {
+		t.Fatalf("invalid CTM Painter.TextColor() = %+v, want zero", gotInvalidCTM)
+	}
+	// Stale retained Painter after paint callback exits must return zero.
+	if retainedCanvas == nil || retainedCanvas.TextColor() != (ResolvedColor{}) {
+		t.Fatalf("stale Painter.TextColor() = %+v, want zero", retainedCanvas.TextColor())
+	}
+
+	// Theme switch updates inherited default and semantic override text color.
+	dark := DarkTheme()
+	app.SetTheme(dark)
+	overrideColor.Set(ColorDanger)
+	hc.Frame()
+
+	if gotDefault != dark.Text.Resolve(dark) {
+		t.Fatalf("Dark default Painter.TextColor() = %+v, want %+v", gotDefault, dark.Text.Resolve(dark))
+	}
+	if gotOverride != dark.Danger.Resolve(dark) {
+		t.Fatalf("Dark overridden Painter.TextColor() = %+v, want %+v", gotOverride, dark.Danger.Resolve(dark))
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after Painter.TextColor theme switch: %v", err)
+	}
+}

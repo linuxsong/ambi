@@ -901,9 +901,6 @@ func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx 
 	ec := n.cold.editable
 	prev := *ec
 	ec.fontSize = ctx.fontSize
-	if ec.fontSize <= 0 {
-		ec.fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	ec.lineHeight = ctx.lineHeight
 	ec.weight = ctx.weight
 	ec.textAlign = ctx.textAlign

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
@@ -32,6 +33,7 @@ var (
 type Window struct {
 	id              uint64
 	app             *App
+	plat            platform.Window
 	pipeline        *framePipeline
 	fonts           *text.FontSystem
 	offscreenRaster corebridge.OffscreenRasterizer
@@ -42,6 +44,10 @@ type Window struct {
 	hideGen         uint64
 	onNeedsFrame    atomic.Pointer[func()]
 	input           inputRouter
+	cursor          windowCursorState
+	meta            windowMeta
+	env             *windowEnvValues
+	pendingInsets   *WindowInsets
 	focus           focusState
 	timers          timerQueue
 	async           windowAsyncState
@@ -97,6 +103,7 @@ func (w *Window) hide() {
 	wasVisibleActive := w.active
 	w.hidden = true
 	w.hideGen++
+	w.bumpActiveEditPasteEpoch()
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		if wasVisibleActive {
@@ -137,8 +144,11 @@ func (w *Window) setActive(active bool) {
 	}
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
-	if !active && w.focus.activeEdit.state != nil {
-		w.focus.activeEdit.state.breakUndoCoalescing()
+	if !active {
+		w.bumpActiveEditPasteEpoch()
+		if w.focus.activeEdit.state != nil {
+			w.focus.activeEdit.state.breakUndoCoalescing()
+		}
 	}
 	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
@@ -289,12 +299,8 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		EffectiveOpacity: effectiveNodeOpacity(n),
 	}
 	if rs != nil {
-		if rs.set[0]&(sBg|sDefaultBg) != 0 {
-			if isResolved {
-				out.Background = toBridgeColor(rs.bg)
-			} else {
-				out.Background = toBridgeColor(rs.resolveBg(th))
-			}
+		if elev := resolveElevation(rs, th); elev.bgSet {
+			out.Background = toBridgeColor(elev.bg)
 		}
 		if rs.set[0]&sBorderC != 0 {
 			if isResolved {
@@ -496,10 +502,35 @@ func (hc *headlessCore) pipeline() *framePipeline {
 	return hc.win.pipeline
 }
 
+func toBridgeEdgeInsets(in EdgeInsets) corebridge.EdgeInsets {
+	return corebridge.EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func fromBridgeEdgeInsets(in corebridge.EdgeInsets) EdgeInsets {
+	return EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
+}
+
+func toBridgeWindowInsets(in WindowInsets) corebridge.WindowInsets {
+	return corebridge.WindowInsets{
+		SafeArea: toBridgeEdgeInsets(in.SafeArea),
+		Keyboard: toBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
+func fromBridgeWindowInsets(in corebridge.WindowInsets) WindowInsets {
+	return WindowInsets{
+		SafeArea: fromBridgeEdgeInsets(in.SafeArea),
+		Keyboard: fromBridgeEdgeInsets(in.Keyboard),
+	}
+}
+
 func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
-	w := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
-	h := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
+	rawW := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
+	rawH := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
 	scale := normalizeScale(cfg.Scale)
+	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(cfg.MinWidth, cfg.MinHeight, cfg.MaxWidth, cfg.MaxHeight)
+	initState := normalizeWindowState(cfg.State)
+	w, h := platform.ClampContentSize(rawW, rawH, minW, minH, maxW, maxH)
 
 	var app *App
 	ownsApp := false
@@ -562,6 +593,13 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		fonts:    fonts,
 		active:   true,
 		headless: true,
+		meta: windowMeta{
+			title:         cfg.Title,
+			minSize:       Size{Width: minW, Height: minH},
+			maxSize:       Size{Width: maxW, Height: maxH},
+			headlessState: initState,
+		},
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets)),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -622,18 +660,28 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if app == nil {
 		win.async.closedAtomic.Store(true)
 	}
-	win.closeCanvasResources()
-	win.closeScreenshot()
-	win.timers.closeAll()
-	win.async.cancelAllTasks()
+	win.pendingInsets = nil
+	win.cursor.resetOnClose()
+	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
+	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
+	envKBNotify := envKBChanged || win.envKBHasSubscribers()
+	var closePanic any
+	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
+	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
+	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
+	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
 	}
 	if app != nil {
-		app.removeWindowActions(win)
+		closePanic = mergePanic(closePanic, callRecover(func() {
+			app.removeWindowActions(win)
+		}))
 	}
-	win.input.retireAll(deliverySilent)
+	closePanic = mergePanic(closePanic, callRecover(func() {
+		win.input.retireAll(deliverySilent)
+	}))
 	closeTok := pushActiveUIApp(app)
 	defer popActiveUIApp(closeTok)
 	batchTok := app.beginBatch()
@@ -709,6 +757,17 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
+			if (envSafeNotify || envKBNotify) && !closeOwnedApp && app.canAcceptWindow() {
+				unwinding := outerPanicking || merged != nil
+				merged = mergePanic(merged, callRecover(func() {
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
+				}))
+			}
+			if !outerPanicking && merged == nil && app.canAcceptWindow() {
+				merged = mergePanic(merged, callRecover(app.flushDirtyCursors))
+			} else {
+				app.wakeWindowsWithPendingSideEffectsSafe()
+			}
 		}
 		return merged
 	}
@@ -723,7 +782,6 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			}
 		})
 	}
-	var closePanic any
 	completed := false
 	defer func() {
 		var outerPanic any
@@ -810,7 +868,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		app.withPhase(phaseDraining, func() {
 			discardPanic := runSlotDiscardsCollectPanic(discardSlots)
 			unmountPanic := runComponentUnmountsCollectPanic(app, unmountSlots)
-			closePanic = mergePanic(discardPanic, unmountPanic)
+			closePanic = mergePanic(closePanic, mergePanic(discardPanic, unmountPanic))
 		})
 		if !wasDrainingUnmounts {
 			pipe.lifecycle.drainingUnmounts = false
@@ -872,6 +930,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	}
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
+	hc.win.markCursorDirty()
 	hc.Frame()
 }
 
@@ -1267,28 +1326,7 @@ func (hc *headlessCore) Blur() {
 }
 
 func (hc *headlessCore) isInNonSettleableContext() bool {
-	if hc == nil || hc.app == nil || hc.win == nil || hc.win.pipeline == nil {
-		return false
-	}
-	a := hc.app
-	w := hc.win
-	p := w.pipeline
-	return a.batchDepth > 0 ||
-		a.flushingSelDepth > 0 ||
-		a.draining ||
-		a.isExtDraining() ||
-		a.inOnError ||
-		a.inPostHook ||
-		a.panicUnwindDepth > 0 ||
-		a.hasAnyWindowEngineBusy() ||
-		w.input.dispatchDepth > 0 ||
-		w.input.flush.phase != flushIdle ||
-		w.input.queue.draining ||
-		w.timers.draining ||
-		w.async.runDepth > 0 ||
-		p.producingFrame ||
-		p.lifecycle.drainingPostEvents ||
-		p.lifecycle.drainingUnmounts
+	return hc != nil && hc.win != nil && hc.win.isEngineBusyForSideEffects()
 }
 
 func (hc *headlessCore) hasPendingWorkIgnoringTimers() bool {
@@ -1301,7 +1339,8 @@ func (hc *headlessCore) hasPendingWorkIgnoringTimers() bool {
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
 		(p.manualClock && p.needsAnimationFrame()) ||
-		hc.win.input.canDrainPendingInputs()
+		hc.win.input.canDrainPendingInputs() ||
+		hc.win.hasPendingWindowSideEffects()
 }
 
 func (hc *headlessCore) hasPendingSettleWork() bool {
@@ -1403,7 +1442,7 @@ func (hc *headlessCore) hasPendingAsyncWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.win.async.pending.Load() > 0
+	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {
@@ -1513,6 +1552,26 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		win.reportWindowError(fmt.Errorf("%w: negative Advance duration %v", ErrInvalidInput, d))
 		return
 	}
+	app := win.app
+	if app != nil {
+		app.frameTurnDepth++
+	}
+	completed := false
+	defer func() {
+		if app != nil {
+			app.frameTurnDepth--
+			if completed {
+				app.flushDirtyCursors()
+			} else {
+				app.wakeWindowsWithPendingSideEffectsSafe()
+			}
+		}
+	}()
+	hc.advanceBody(win, pipe, d)
+	completed = true
+}
+
+func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {
 	if !win.drainAppWork() {
 		return
 	}
@@ -1589,7 +1648,8 @@ func (hc *headlessCore) VerifyIncremental() error {
 		hc.isInNonSettleableContext() ||
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
-		hc.win.input.hasPendingWork() {
+		hc.win.input.hasPendingWork() ||
+		hc.win.hasPendingWindowSideEffects() {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)
@@ -1631,6 +1691,207 @@ func (hc *headlessCore) ClearAnnouncements() {
 		return
 	}
 	hc.win.clearAnnouncements()
+}
+
+func (hc *headlessCore) Cursor() uint8 {
+	if hc.isClosed() {
+		return 0
+	}
+	return mapBridgeCursor(hc.win.cursor.committed)
+}
+
+func (hc *headlessCore) Title() string {
+	if hc.isClosed() {
+		return ""
+	}
+	return hc.win.Title()
+}
+
+func (hc *headlessCore) SetTitle(title string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.SetTitle(title)
+}
+
+func (hc *headlessCore) Size() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.Size()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) MinSize() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.MinSize()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) MaxSize() (width, height float32) {
+	if hc.isClosed() {
+		return 0, 0
+	}
+	s := hc.win.MaxSize()
+	return s.Width, s.Height
+}
+
+func (hc *headlessCore) SetSizeLimits(minW, minH, maxW, maxH float32) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.SetSizeLimits(Size{Width: minW, Height: minH}, Size{Width: maxW, Height: maxH})
+}
+
+func (hc *headlessCore) WindowInsets() corebridge.WindowInsets {
+	if hc.isClosed() {
+		return corebridge.WindowInsets{}
+	}
+	return toBridgeWindowInsets(hc.win.Insets())
+}
+
+func (hc *headlessCore) SetWindowInsets(in corebridge.WindowInsets) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.applyWindowInsets(fromBridgeWindowInsets(in))
+}
+
+func (hc *headlessCore) SetWindowState(state uint8) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setHeadlessWindowState(WindowState(state))
+}
+
+func clipboardSnapshotFromBridgeDTO(data corebridge.ClipboardDataDTO) (clipboardSnapshot, error) {
+	var files []FileHandle
+	var entries []clipboardFileEntry
+	virtualTotal := 0
+	for _, f := range data.Files {
+		if f.Path != "" {
+			entries = append(entries, clipboardFileEntry{path: f.Path})
+			files = append(files, LocalFile(f.Path))
+			continue
+		}
+		if len(f.Data) > maxClipboardVirtualFileBytes-virtualTotal {
+			return clipboardSnapshot{}, ErrDataTooLarge
+		}
+		virtualTotal += len(f.Data)
+		cloned := slices.Clone(f.Data)
+		entries = append(entries, clipboardFileEntry{
+			name:     f.Name,
+			mimeType: f.MIMEType,
+			data:     cloned,
+		})
+		files = append(files, &memFileHandle{
+			name:     f.Name,
+			mimeType: f.MIMEType,
+			data:     cloned,
+		})
+	}
+	pkg := DataPackage{
+		Text:      data.Text,
+		hasText:   data.HasText || data.Text != "",
+		HTML:      data.HTML,
+		Image:     data.Image,
+		URLs:      data.URLs,
+		Files:     files,
+		Custom:    data.Custom,
+		Sensitive: data.Sensitive,
+	}
+	prep, err := prepareDataPackage(pkg)
+	if err != nil {
+		return clipboardSnapshot{}, err
+	}
+	return snapshotFromPrepared(prep, entries), nil
+}
+
+func clipboardSnapshotToBridgeDTO(s clipboardSnapshot) corebridge.ClipboardDataDTO {
+	out := corebridge.ClipboardDataDTO{
+		Text:      s.text,
+		HasText:   s.hasText || s.text != "",
+		HTML:      s.html,
+		Image:     cloneClipboardImage(s.image),
+		URLs:      slices.Clone(s.urls),
+		Custom:    cloneNonEmptyCustomMap(s.custom),
+		Sensitive: s.sensitive,
+	}
+	if len(s.files) > 0 {
+		out.Files = make([]corebridge.ClipboardFileDTO, len(s.files))
+		for i, f := range s.files {
+			out.Files[i] = corebridge.ClipboardFileDTO{
+				Path:     f.path,
+				Name:     f.name,
+				MIMEType: f.mimeType,
+				Data:     slices.Clone(f.data),
+			}
+		}
+	}
+	return out
+}
+
+func (hc *headlessCore) checkClipboardWriteAllowed(op string) bool {
+	if hc == nil {
+		return false
+	}
+	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), op)
+	return !hc.isClosed()
+}
+
+func (hc *headlessCore) SetClipboardData(data corebridge.ClipboardDataDTO) error {
+	if !hc.checkClipboardWriteAllowed("Headless.SetClipboardData") {
+		return errHeadlessClosed
+	}
+	snap, err := clipboardSnapshotFromBridgeDTO(data)
+	if err != nil {
+		return err
+	}
+	hc.app.clipboard.ensureMem(hc.app).setExternal(snap)
+	hc.app.notifyClipboardChange()
+	return nil
+}
+
+func (hc *headlessCore) ClipboardData() corebridge.ClipboardDataDTO {
+	if hc == nil {
+		return corebridge.ClipboardDataDTO{}
+	}
+	checkPeekAllowed(hc.app, "Headless.ClipboardData")
+	if hc.isClosed() || hc.app.clipboard.mem == nil {
+		return corebridge.ClipboardDataDTO{}
+	}
+	return clipboardSnapshotToBridgeDTO(hc.app.clipboard.mem.confirmed)
+}
+
+func (hc *headlessCore) ClearClipboardExternal() {
+	if !hc.checkClipboardWriteAllowed("Headless.ClearClipboardExternal") {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).clearExternal()
+	hc.app.notifyClipboardChange()
+}
+
+func (hc *headlessCore) SetClipboardWriteError(err error) {
+	if !hc.checkClipboardWriteAllowed("Headless.SetClipboardWriteError") {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).writeErr = err
+}
+
+func (hc *headlessCore) EnableAsyncClipboardMode(enabled bool) {
+	if !hc.checkClipboardWriteAllowed("Headless.EnableAsyncClipboardMode") {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).setAsyncMode(enabled)
+}
+
+func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
+	if !hc.checkClipboardWriteAllowed("Headless.SettleAsyncClipboardWrite") || hc.app.clipboard.mem == nil {
+		return false
+	}
+	return hc.app.clipboard.mem.settleAsyncWrite(err)
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

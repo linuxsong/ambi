@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 )
 
 func TestParseGoTestArgs(t *testing.T) {
+	t.Parallel()
 	a, err := parseGoTestArgs([]string{"-race", "-timeout", "20m", "-tags=ambi_metrics", "-run=.*", "./ui/...", "./chart/..."})
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +49,7 @@ func TestParseGoTestArgs(t *testing.T) {
 }
 
 func TestResolveShardCount(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		raw    string
@@ -76,6 +79,7 @@ func TestResolveShardCount(t *testing.T) {
 }
 
 func TestPlanShardsLPTBalancesAndSeparatesParallelTests(t *testing.T) {
+	t.Parallel()
 	set := shardTestSet{
 		Tests:    []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestNew", "TestRandom"},
 		Examples: []string{"ExampleX"},
@@ -106,6 +110,7 @@ func TestPlanShardsLPTBalancesAndSeparatesParallelTests(t *testing.T) {
 }
 
 func TestPlanShardsHashCoversEveryNameOnce(t *testing.T) {
+	t.Parallel()
 	var tests []string
 	for i := range 200 {
 		tests = append(tests, "Test"+strings.Repeat("x", i%7)+string(rune('A'+i%26))+strings.Repeat("y", i/26))
@@ -132,6 +137,7 @@ func TestPlanShardsHashCoversEveryNameOnce(t *testing.T) {
 }
 
 func TestMergeDurationHistoryKeepsPlanThroughNoise(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC)
 	old := &durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", Tests: map[string]float64{"TestA": 10, "TestB": 10}, Parallel: []string{"TestP"}, TestFileCount: 16}
 	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 12, "TestB": 12}, []string{"TestP"}, 0, 16, now); changed || got != old {
@@ -180,6 +186,7 @@ func TestMergeDurationHistoryKeepsPlanThroughNoise(t *testing.T) {
 }
 
 func TestReadShardPlanRejectsAPlanForAnotherBuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	set := shardTestSet{Tests: []string{"TestA", "TestB"}, Examples: []string{"ExampleA"}}
 	write := func(p shardPlan) string {
@@ -211,6 +218,7 @@ func TestReadShardPlanRejectsAPlanForAnotherBuild(t *testing.T) {
 }
 
 func TestParseTestListAndScanTestSources(t *testing.T) {
+	t.Parallel()
 	tests, examples := parseTestList("TestB\nBenchmarkX\nExampleY\nTestA\nFuzzZ\ninit: some log line\nok  \tpkg\t0.1s\n\n")
 	if !slices.Equal(tests, []string{"FuzzZ", "TestA", "TestB"}) || !slices.Equal(examples, []string{"ExampleY"}) {
 		t.Errorf("tests %q, examples %q", tests, examples)
@@ -241,6 +249,7 @@ func mapsEqual(a, b map[string]bool) bool {
 }
 
 func TestEvaluateShard(t *testing.T) {
+	t.Parallel()
 	spec := shardSpec{label: "shard 1", names: []string{"TestA", "TestB", "ExampleQuiet"}, expected: []string{"TestA", "TestB"}}
 	newResult := func(exit int, status map[string]string) *shardResult {
 		return &shardResult{spec: spec, exitCode: exit, status: status}
@@ -270,6 +279,7 @@ func TestEvaluateShard(t *testing.T) {
 }
 
 func TestHeavyProcREMatchesShardProcesses(t *testing.T) {
+	t.Parallel()
 	for _, cmd := range []string{
 		"/var/folders/q/T/ambi-shard-123/ui.test -test.v=test2json -test.paniconexit0 -test.timeout=20m0s -test.run=^(TestA|TestB)$",
 		`C:\Temp\ambi-shard-1\ui.test.exe -test.v=test2json -test.run=^(TestA)$`,
@@ -333,6 +343,7 @@ func runFixtureEnv(t *testing.T, env []string, shards int, stateDir, logDir, pla
 }
 
 func TestGoTestShardsFixturePassesAndRecordsDurations(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -373,6 +384,7 @@ func TestGoTestShardsFixturePassesAndRecordsDurations(t *testing.T) {
 }
 
 func TestGoTestShardsFixtureRunsPassesTogether(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -409,6 +421,7 @@ func TestGoTestShardsFixtureRunsPassesTogether(t *testing.T) {
 }
 
 func TestParseGoTestPasses(t *testing.T) {
+	t.Parallel()
 	passes, err := parseGoTestPasses([]string{"-race", "./...", "---", "AMBI_VERIFY_INCREMENTAL=1", "X=1", "-run=.*", "./ui/...", "---", "AMBI_VERIFY_INCREMENTAL=0", "-tags", "t", "./ui"},
 		[]string{"HOME=/h", "AMBI_VERIFY_INCREMENTAL=1"})
 	if err != nil {
@@ -432,6 +445,7 @@ func TestParseGoTestPasses(t *testing.T) {
 }
 
 func TestParseShardSlice(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw       string
 		wantIdx   int
@@ -460,6 +474,7 @@ func TestParseShardSlice(t *testing.T) {
 }
 
 func TestSliceTestSetPartitionCompleteAndDisjoint(t *testing.T) {
+	t.Parallel()
 	tests := make([]string, 37)
 	for i := range tests {
 		tests[i] = fmt.Sprintf("TestCase%02d", i)
@@ -531,6 +546,7 @@ func TestSliceTestSetPartitionCompleteAndDisjoint(t *testing.T) {
 }
 
 func TestGoTestShardSliceEndToEnd(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -611,6 +627,7 @@ func TestGoTestShardSliceEndToEnd(t *testing.T) {
 }
 
 func TestShardPoolRespectsLimitsAndPriority(t *testing.T) {
+	t.Parallel()
 	const gib = 1 << 30
 	// Job i has priority i. Each batch is the set of jobs that start while
 	// the batch before it is released; nothing else may start meanwhile.
@@ -675,6 +692,7 @@ func TestShardPoolRespectsLimitsAndPriority(t *testing.T) {
 }
 
 func TestGoTestShardsFixtureReportsEveryFailure(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -704,6 +722,7 @@ func TestGoTestShardsFixtureReportsEveryFailure(t *testing.T) {
 }
 
 func TestScanTestFilesFindsExclusiveDeclarations(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, src string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
@@ -785,6 +804,7 @@ func TestBoth(t *testing.T) {
 }
 
 func TestSplitRunPattern(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   string
 		want []string
@@ -803,6 +823,7 @@ func TestSplitRunPattern(t *testing.T) {
 }
 
 func TestMoveExclusiveFromAReplayedPlan(t *testing.T) {
+	t.Parallel()
 	set := shardTestSet{Tests: []string{"TestA", "TestB", "TestX"}, Exclusive: map[string]bool{"TestX": true}}
 	path := filepath.Join(t.TempDir(), "plan.json")
 	old := shardPlan{Version: shardPlanVersion, Package: "p", Variant: "v", Shards: [][]string{{"TestA", "TestX"}, {"TestB"}}}
@@ -830,6 +851,7 @@ func TestMoveExclusiveFromAReplayedPlan(t *testing.T) {
 }
 
 func TestFinishShardedChecksDiscoveryAgainstAllResults(t *testing.T) {
+	t.Parallel()
 	result := func(name string, actions ...string) *shardResult {
 		r := &shardResult{
 			spec:   shardSpec{names: []string{name}, expected: []string{name}},
@@ -899,6 +921,7 @@ func fixtureStamps(t *testing.T, dir string) map[string][2]int64 {
 }
 
 func TestGoTestExclusivePhaseRunsAlone(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -944,6 +967,7 @@ func TestGoTestExclusivePhaseRunsAlone(t *testing.T) {
 }
 
 func TestGoTestExclusiveFailuresAndSelfCheck(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -983,6 +1007,7 @@ func TestGoTestExclusiveFailuresAndSelfCheck(t *testing.T) {
 }
 
 func TestRunGoTestCommandWaitsOnExclusiveLockAndHonorsOwnerPID(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" {
 		t.Skip("requires file flock")
 	}
@@ -1021,6 +1046,7 @@ func TestRunGoTestCommandWaitsOnExclusiveLockAndHonorsOwnerPID(t *testing.T) {
 }
 
 func TestGoTestSequentialMultiPackageExclusives(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -1065,6 +1091,7 @@ func TestGoTestSequentialMultiPackageExclusives(t *testing.T) {
 }
 
 func TestGoTestReplayWithSingleShardRoutesPrecisely(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the fixture")
 	}
@@ -1095,6 +1122,7 @@ func TestGoTestReplayWithSingleShardRoutesPrecisely(t *testing.T) {
 }
 
 func TestShouldShardPackage(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	lp := listedPackage{ImportPath: "fixture/big", Dir: filepath.Join(repo, "big")}
 	plan := &shardPlan{Package: "fixture/big", Variant: "big"}
@@ -1145,6 +1173,7 @@ func TestShouldShardPackage(t *testing.T) {
 }
 
 func TestShouldAutoShard(t *testing.T) {
+	t.Parallel()
 	makeFiles := func(n int) []string {
 		out := make([]string, n)
 		for i := range n {
@@ -1199,6 +1228,7 @@ func TestShouldAutoShard(t *testing.T) {
 }
 
 func TestParseTest2JSONPath(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		raw    string
@@ -1222,6 +1252,7 @@ func TestParseTest2JSONPath(t *testing.T) {
 }
 
 func TestConvDrainTimeout(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name   string
@@ -1245,6 +1276,7 @@ func TestConvDrainTimeout(t *testing.T) {
 }
 
 func TestRunShardAllowsSlowConverterDrainOnNormalExit(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds and spawns helper subprocesses")
 	}
@@ -1305,5 +1337,342 @@ func main() {
 	res := runShard(t.Context(), cfg, shardSpec{label: "shard 1", file: "slow-drain", names: []string{"TestSlowConv"}, expected: []string{"TestSlowConv"}})
 	if v := evaluateShard(res); !v.ok() || res.convErr != nil {
 		t.Fatalf("slow converter normal exit failed: convErr=%v verdict=%+v", res.convErr, v)
+	}
+}
+
+func TestSanitizeDurationAndLoadHistory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   float64
+		want float64
+	}{
+		{math.NaN(), 0},
+		{math.Inf(1), 0},
+		{math.Inf(-1), 0},
+		{-0.5, 0},
+		{0, 0},
+		{12.5, 12.5},
+	} {
+		if got := sanitizeDuration(tc.in); got != tc.want {
+			t.Errorf("sanitizeDuration(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		hist    durationHistory
+		wantNil bool
+	}{
+		{
+			name:    "plain_duration_only_valid",
+			hist:    durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", PlainDuration: 15.2},
+			wantNil: false,
+		},
+		{
+			name:    "demoted_plain_duration_only_valid",
+			hist:    durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", DemotedPlainDuration: 14.0},
+			wantNil: false,
+		},
+		{
+			name:    "all_zero_rejected",
+			hist:    durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v"},
+			wantNil: true,
+		},
+		{
+			name:    "negative_plain_sanitized_and_rejected",
+			hist:    durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", PlainDuration: -3, DemotedPlainDuration: -2},
+			wantNil: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(dir, tc.name+".json")
+			if err := writeDurationHistory(path, &tc.hist); err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadDurationHistory(path, "p", "v")
+			if err != nil {
+				t.Fatalf("loadDurationHistory: %v", err)
+			}
+			if (got == nil) != tc.wantNil {
+				t.Fatalf("loadDurationHistory() = %+v, wantNil=%v", got, tc.wantNil)
+			}
+		})
+	}
+}
+
+func TestAutoShardAndPlanShardsPlainHistory(t *testing.T) {
+	t.Parallel()
+	lp := listedPackage{ImportPath: "example.com/small", TestGoFiles: []string{"a_test.go", "b_test.go"}}
+	if !shouldAutoShard(lp, &durationHistory{PlainDuration: autoShardDurationThreshold, TestFileCount: 2}, false) {
+		t.Fatal("PlainDuration >= threshold must trigger auto-sharding")
+	}
+	if shouldAutoShard(lp, &durationHistory{PlainDuration: autoShardDurationThreshold - 0.1, TestFileCount: 2}, false) {
+		t.Fatal("PlainDuration < threshold must not trigger auto-sharding")
+	}
+	if shouldAutoShard(lp, &durationHistory{DemotedPlainDuration: 30, TestFileCount: 2}, false) {
+		t.Fatal("DemotedPlainDuration alone must not trigger auto-sharding")
+	}
+	if shouldAutoShard(lp, &durationHistory{PlainDuration: 60, TestFileCount: 2}, true) {
+		t.Fatal("sliceActive must ignore PlainDuration")
+	}
+
+	set := shardTestSet{Tests: []string{"TestA", "TestB", "TestC"}}
+	plan := planShards("example.com/small", "small", set, 2, &durationHistory{PlainDuration: 20})
+	if plan.Method != "hash" {
+		t.Fatalf("empty Tests history must use hash plan for sampling, got %q", plan.Method)
+	}
+
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	promoted := &durationHistory{
+		Version: shardPlanVersion, Package: "p", Variant: "v",
+		Tests: map[string]float64{"TestA": 1}, TestFileCount: 2, PlainDuration: 15.0,
+	}
+	// Sharded measurement below threshold demotes and captures DemotedPlainDuration while clearing PlainDuration.
+	demoted, changed := mergeDurationHistory(promoted, "p", "v", map[string]float64{"TestA": 5.0}, nil, 0, 2, now)
+	if !changed || demoted.PlainDuration != 0 || demoted.DemotedPlainDuration != 15.0 {
+		t.Fatalf("demote merge = (%+v, changed=%v), want Plain=0 Demoted=15 changed=true", demoted, changed)
+	}
+	// Repeating below threshold with unchanged DemotedPlainDuration stays stable (no rewrite).
+	kept, changed := mergeDurationHistory(demoted, "p", "v", map[string]float64{"TestA": 5.0}, nil, 0, 2, now)
+	if changed || kept != demoted {
+		t.Fatalf("steady demoted merge should not rewrite: (%+v, changed=%v)", kept, changed)
+	}
+	// Rising back >= threshold clears stale DemotedPlainDuration and forces rewrite.
+	repromoted, changed := mergeDurationHistory(demoted, "p", "v", map[string]float64{"TestA": 12.5}, nil, 0, 2, now)
+	if !changed || repromoted.DemotedPlainDuration != 0 || repromoted.PlainDuration != 0 {
+		t.Fatalf("steady sharded merge should clear DemotedPlainDuration: (%+v, changed=%v)", repromoted, changed)
+	}
+	// Direct promotion that measures >= threshold clears PlainDuration immediately.
+	cleared, changed := mergeDurationHistory(promoted, "p", "v", map[string]float64{"TestA": 14.0}, nil, 0, 2, now)
+	if !changed || cleared.PlainDuration != 0 || cleared.DemotedPlainDuration != 0 {
+		t.Fatalf("promoted -> sharded steady merge = (%+v, changed=%v)", cleared, changed)
+	}
+}
+
+func TestParseGoTestPackageDurationAndObserver(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		line     string
+		wantPkg  string
+		wantSecs float64
+		wantOK   bool
+	}{
+		{"seconds", "ok  \texample.com/a\t12.345s\n", "example.com/a", 12.345, true},
+		{"milliseconds", "ok  \texample.com/b\t125ms\r\n", "example.com/b", 0.125, true},
+		{"coverage", "ok  \texample.com/c\t14.5s\tcoverage: 82.1% of statements\n", "example.com/c", 14.5, true},
+		{"coverage_no_tests", "ok  \texample.com/d\t0.2s\tcoverage: [no statements] [no tests to run]", "", 0, false},
+		{"cached", "ok  \texample.com/e\t(cached)\n", "", 0, false},
+		{"no_test_files", "ok  \texample.com/f\t0.1s [no test files]\n", "", 0, false},
+		{"no_fuzz", "ok  \texample.com/g\t0.1s [no fuzz tests to fuzz]\n", "", 0, false},
+		{"fuzz_flag", "ok  \texample.com/h\t15.0s [-fuzz FuzzX]\n", "", 0, false},
+		{"empty_pkg", "ok  \t\t1.0s\n", "", 0, false},
+		{"bad_prefix", "FAIL\texample.com/i\t1.0s\n", "", 0, false},
+		{"missing_tab", "ok  \texample.com/j 1.0s\n", "", 0, false},
+		{"empty_rest", "ok  \texample.com/k\t\n", "", 0, false},
+		{"no_unit", "ok  \texample.com/l\t12.3\n", "", 0, false},
+		{"nan", "ok  \texample.com/m\tNaNs\n", "", 0, false},
+		{"inf", "ok  \texample.com/n\t+Infs\n", "", 0, false},
+		{"zero", "ok  \texample.com/o\t0s\n", "", 0, false},
+		{"negative", "ok  \texample.com/p\t-1.5s\n", "", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkg, secs, ok := parseGoTestPackageDuration(tc.line)
+			if ok != tc.wantOK || pkg != tc.wantPkg || math.Abs(secs-tc.wantSecs) > 1e-9 {
+				t.Fatalf("parseGoTestPackageDuration(%q) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.line, pkg, secs, ok, tc.wantPkg, tc.wantSecs, tc.wantOK)
+			}
+		})
+	}
+
+	var passthrough bytes.Buffer
+	obs := &plainDurationObserver{dst: &passthrough}
+	const exactPrefix, exactSuffix = "ok  \texample.com/", "\t1.25s"
+	pkgExact := "example.com/" + strings.Repeat("a", maxPlainObserverLineBytes-len(exactPrefix)-len(exactSuffix))
+	lineExact := "ok  \t" + pkgExact + "\t1.25s"
+	if len(lineExact) != maxPlainObserverLineBytes {
+		t.Fatalf("lineExact len = %d, want %d", len(lineExact), maxPlainObserverLineBytes)
+	}
+	const overPrefix, overSuffix = "ok  \texample.com/", "\t2.5s"
+	pkgOver := "example.com/" + strings.Repeat("b", maxPlainObserverLineBytes+1-len(overPrefix)-len(overSuffix))
+	lineOver := "ok  \t" + pkgOver + "\t2.5s"
+	if len(lineOver) != maxPlainObserverLineBytes+1 {
+		t.Fatalf("lineOver len = %d, want %d", len(lineOver), maxPlainObserverLineBytes+1)
+	}
+	longPart1 := "ok  \texample.com/long\t" + strings.Repeat("x", maxPlainObserverLineBytes+100)
+	longPart2 := "\t20.0s\n"
+	chunks := []string{
+		"ok  \texample.com/dup\t1.5s\n",
+		lineExact + "\n",
+		lineOver + "\n",
+		longPart1,
+		longPart2,
+		"ok  \t", "example.com/", "split\t", "3.5", "s\n",
+		"ok  \texample.com/dup\t15.25s\r\n",
+		"ok  \texample.com/tail\t250ms",
+	}
+	for _, ch := range chunks {
+		if n, err := obs.Write([]byte(ch)); err != nil || n != len(ch) {
+			t.Fatalf("Write(%q) = (%d, %v)", ch, n, err)
+		}
+	}
+	if passthrough.String() != strings.Join(chunks, "") {
+		t.Fatal("observer altered or buffered passthrough bytes")
+	}
+	obs.flush()
+	if got := obs.durations[pkgExact]; got != 1.25 {
+		t.Fatalf("exact %dB line duration = %v, want 1.25", maxPlainObserverLineBytes, got)
+	}
+	if _, leaked := obs.durations[pkgOver]; leaked {
+		t.Fatalf("line of length %dB should have been dropped", maxPlainObserverLineBytes+1)
+	}
+	if _, leaked := obs.durations["example.com/long"]; leaked {
+		t.Fatal("oversized line should have been dropped until newline")
+	}
+	if got := obs.durations["example.com/split"]; got != 3.5 {
+		t.Fatalf("split-chunk duration = %v, want 3.5", got)
+	}
+	if got := obs.durations["example.com/dup"]; got != 15.25 {
+		t.Fatalf("last duration for dup = %v, want 15.25", got)
+	}
+	if got := obs.durations["example.com/tail"]; got != 0.25 {
+		t.Fatalf("flushed tail duration = %v, want 0.25", got)
+	}
+}
+
+func TestRecordPlainDurationsLifecycle(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	repo := t.TempDir()
+	stateDir := t.TempDir()
+	lp := listedPackage{
+		ImportPath:  "example.com/small",
+		Dir:         filepath.Join(repo, "small"),
+		TestGoFiles: []string{"a_test.go", "b_test.go"},
+	}
+	var out bytes.Buffer
+	g := &goTester{repoDir: repo, stateDir: stateDir, now: func() time.Time { return now }}
+	_, variant := g.packageVariant(&goTestPass{shards: 2}, lp)
+	histPath := durationHistoryPath(stateDir, variant)
+
+	// 1. Corrupt history file is treated as absent and repaired when duration crosses threshold.
+	if err := os.MkdirAll(filepath.Dir(histPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(histPath, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pr1 := &passRun{
+		p:              &goTestPass{shards: 2, out: &out},
+		plainPkgs:      []listedPackage{lp},
+		plainDurations: map[string]float64{lp.ImportPath: 16.0},
+	}
+	g.recordPlainDurations(t.Context(), pr1, 0)
+	h, err := loadDurationHistory(histPath, lp.ImportPath, variant)
+	if err != nil || h == nil || h.PlainDuration != 16.0 {
+		t.Fatalf("round 1 promote history = (%+v, %v)", h, err)
+	}
+	if !strings.Contains(out.String(), "gotest: ignoring ") {
+		t.Fatalf("expected corrupt history warning, got %q", out.String())
+	}
+
+	// 2. Next run shards using hash plan (no per-test history yet), then demotes when measured < threshold.
+	if !shouldAutoShard(lp, h, false) {
+		t.Fatal("promoted package should auto-shard")
+	}
+	if p := planShards(lp.ImportPath, variant, shardTestSet{Tests: []string{"TestA", "TestB"}}, 2, h); p.Method != "hash" {
+		t.Fatalf("promoted package without Tests should use hash plan, got %q", p.Method)
+	}
+	demoted, changed := mergeDurationHistory(h, lp.ImportPath, variant, map[string]float64{"TestA": 4.0, "TestB": 3.0}, []string{"TestA"}, 2<<20, 2, now)
+	if !changed || demoted.PlainDuration != 0 || demoted.DemotedPlainDuration != 16.0 {
+		t.Fatalf("demoted = (%+v, changed=%v)", demoted, changed)
+	}
+	if err := writeDurationHistory(histPath, demoted); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(histPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Steady state below 16.0 * 1.25 = 20.0 must not rewrite history.
+	prSteady := &passRun{
+		p:              &goTestPass{shards: 2, out: &out},
+		plainPkgs:      []listedPackage{lp},
+		plainDurations: map[string]float64{lp.ImportPath: 19.9},
+	}
+	g.recordPlainDurations(t.Context(), prSteady, 0)
+	afterSteady, err := loadDurationHistory(histPath, lp.ImportPath, variant)
+	if err != nil || afterSteady.PlainDuration != 0 || afterSteady.DemotedPlainDuration != 16.0 {
+		t.Fatalf("steady state wrongly rewrote history: (%+v, %v)", afterSteady, err)
+	}
+	if afterInfo, err := os.Stat(histPath); err != nil || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf("steady state touched history mtime: before=%v after=%v err=%v", beforeInfo.ModTime(), afterInfo.ModTime(), err)
+	}
+
+	// 4. Plain duration rising >= 25% re-promotes while preserving Tests/Parallel/PeakRSS.
+	prRepromote := &passRun{
+		p:              &goTestPass{shards: 2, args: goTestArgs{count: "3"}, out: &out},
+		plainPkgs:      []listedPackage{lp},
+		plainDurations: map[string]float64{lp.ImportPath: 60.0}, // 60 / 3 = 20.0 >= 16 * 1.25
+	}
+	g.recordPlainDurations(t.Context(), prRepromote, 0)
+	repromoted, err := loadDurationHistory(histPath, lp.ImportPath, variant)
+	if err != nil || repromoted.PlainDuration != 20.0 || repromoted.DemotedPlainDuration != 16.0 ||
+		repromoted.PeakRSS != 2<<20 || !slices.Equal(repromoted.Parallel, []string{"TestA"}) || repromoted.Tests["TestA"] != 4.0 {
+		t.Fatalf("repromoted history = (%+v, %v)", repromoted, err)
+	}
+
+	// 5. All guard conditions prevent writing history.
+	guardState := t.TempDir()
+	_, guardVariant := (&goTester{repoDir: repo, stateDir: guardState}).packageVariant(&goTestPass{shards: 2}, lp)
+	guardPath := durationHistoryPath(guardState, guardVariant)
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	guards := []struct {
+		name        string
+		ctx         context.Context
+		g           *goTester
+		pr          *passRun
+		plainExclRC int
+	}{
+		{"plain_rc_nonzero", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainRC: 1, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"plain_excl_nonzero", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plain: plainExclusive{re: "^T$"}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 1},
+		{"ctx_canceled", canceledCtx, &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"plain_only", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainOnly: true, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"shards_one", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 1, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"no_plain_pkgs", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"slice_active", t.Context(), &goTester{repoDir: repo, stateDir: guardState, slice: shardSlice{index: 1, total: 2}, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"empty_state_dir", t.Context(), &goTester{repoDir: repo, stateDir: "", now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"explicit_shard_pkgs", t.Context(), &goTester{repoDir: repo, stateDir: guardState, shardPkgs: []string{"example.com/other"}, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"subtest_run", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, args: goTestArgs{run: "TestA/sub"}, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{lp.ImportPath: 20}}, 0},
+		{"missing_pkg_duration", t.Context(), &goTester{repoDir: repo, stateDir: guardState, now: func() time.Time { return now }}, &passRun{p: &goTestPass{shards: 2, out: &out}, plainPkgs: []listedPackage{lp}, plainDurations: map[string]float64{"example.com/other": 20}}, 0},
+	}
+	for _, tc := range guards {
+		tc.g.recordPlainDurations(tc.ctx, tc.pr, tc.plainExclRC)
+		if _, err := os.Stat(guardPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("guard %s wrote %s unexpectedly (err=%v)", tc.name, guardPath, err)
+		}
+	}
+
+	// 6. Write failure logs non-fatally without panicking.
+	blockedState := filepath.Join(t.TempDir(), "state-as-file")
+	if err := os.WriteFile(blockedState, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var errOut bytes.Buffer
+	gBlocked := &goTester{repoDir: repo, stateDir: blockedState, now: func() time.Time { return now }}
+	gBlocked.recordPlainDurations(t.Context(), &passRun{
+		p:              &goTestPass{shards: 2, out: &errOut},
+		plainPkgs:      []listedPackage{lp},
+		plainDurations: map[string]float64{lp.ImportPath: 20},
+	}, 0)
+	if !strings.Contains(errOut.String(), "gotest: write ") {
+		t.Fatalf("expected non-fatal write warning, got %q", errOut.String())
 	}
 }

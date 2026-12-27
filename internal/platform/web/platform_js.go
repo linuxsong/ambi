@@ -109,6 +109,7 @@ var (
 	_ platform.LocaleDatePreferences   = (*Platform)(nil)
 	_ platform.LocaleNumberPreferences = (*Platform)(nil)
 	_ platform.Clipboard               = (*Platform)(nil)
+	_ platform.AsyncClipboard          = (*Platform)(nil)
 	_ platform.StreamFileDialogs       = (*Platform)(nil)
 )
 
@@ -607,7 +608,10 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 	case MsgFocus:
 		p.latestGeom.focused = msg.Focused
 		if !msg.Focused {
-			p.sendReadDispatches(p.clip.onFocusLost())
+			p.handleClipFocusLost()
+			if p.quitRequested.Load() {
+				return
+			}
 		}
 		w := p.win
 		if w == nil || w.closed {
@@ -718,7 +722,10 @@ func (p *Platform) setDocVisible(visible bool) {
 	prev := p.latestGeom.docVisible
 	p.latestGeom.docVisible = visible
 	if !visible {
-		p.sendReadDispatches(p.clip.onFocusLost())
+		p.handleClipFocusLost()
+		if p.quitRequested.Load() {
+			return
+		}
 	}
 	w := p.win
 	if w == nil || w.closed || prev == visible {

@@ -52,15 +52,7 @@ func (w *Window) dispatchWheelSync(ev WheelEvent) (deferred bool) {
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
-		r.leaveInputDispatch()
-		if r.dispatchDepth != 0 {
-			return
-		}
-		if completed {
-			w.flushPostEventsIfSafe()
-			return
-		}
-		w.wakeIfPendingDeferredWork()
+		w.finishInputDispatch(completed)
 	}()
 	w.dispatchWheelEvent(ev)
 	completed = true

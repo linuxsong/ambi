@@ -10,11 +10,15 @@ const (
 	vkAPIVersion12 = (1 << 22) | (2 << 12)
 	vkTrue         = 1
 
-	vkNotReady             int32 = 1
-	vkTimeout              int32 = 2
-	vkErrorFragmentedPool  int32 = -12
-	vkErrorUnknown         int32 = -13
-	vkErrorOutOfPoolMemory int32 = -1000069000
+	vkNotReady                  int32 = 1
+	vkTimeout                   int32 = 2
+	vkSuboptimalKHR             int32 = 1000001003
+	vkErrorFragmentedPool       int32 = -12
+	vkErrorUnknown              int32 = -13
+	vkErrorOutOfPoolMemory      int32 = -1000069000
+	vkErrorSurfaceLostKHR       int32 = -1000000000
+	vkErrorNativeWindowInUseKHR int32 = -1000000001
+	vkErrorOutOfDateKHR         int32 = -1000001004
 
 	vkStructureTypeApplicationInfo                          uint32 = 0
 	vkStructureTypeInstanceCreateInfo                       uint32 = 1
@@ -54,6 +58,9 @@ const (
 	vkStructureTypeImageMemoryBarrier                       uint32 = 45
 	vkStructureTypeMemoryBarrier                            uint32 = 46
 	vkStructureTypePhysicalDeviceVulkan12Features           uint32 = 51
+	vkStructureTypeSwapchainCreateInfoKHR                   uint32 = 1000001000
+	vkStructureTypePresentInfoKHR                           uint32 = 1000001001
+	vkStructureTypeXlibSurfaceCreateInfoKHR                 uint32 = 1000004000
 	vkStructureTypePhysicalDeviceFeatures2                  uint32 = 1000059000
 	vkStructureTypePhysicalDeviceProperties2                uint32 = 1000059001
 	vkStructureTypeFormatProperties2                        uint32 = 1000059002
@@ -92,6 +99,7 @@ const (
 	vkQueueFamilyIgnored uint32 = 0xffffffff
 	vkWholeSize          uint64 = ^uint64(0)
 
+	vkFormatUndefined          uint32 = 0
 	vkFormatR8Unorm            uint32 = 9
 	vkFormatR8G8Unorm          uint32 = 16
 	vkFormatR8G8B8A8Unorm      uint32 = 37
@@ -109,6 +117,7 @@ const (
 	vkImageLayoutShaderReadOnlyOptimal  uint32 = 5
 	vkImageLayoutTransferSrcOptimal     uint32 = 6
 	vkImageLayoutTransferDstOptimal     uint32 = 7
+	vkImageLayoutPresentSrcKHR          uint32 = 1000001002
 	vkImageAspectColorBit               uint32 = 0x00000001
 	vkComponentSwizzleIdentity          uint32 = 0
 	vkSharingModeExclusive              uint32 = 0
@@ -176,6 +185,7 @@ const (
 	vkPipelineStageFragmentShaderBit uint32 = 0x00000080
 	vkPipelineStageColorAttachOut    uint32 = 0x00000400
 	vkPipelineStageTransferBit       uint32 = 0x00001000
+	vkPipelineStageBottomOfPipeBit   uint32 = 0x00002000
 	vkPipelineStageHostBit           uint32 = 0x00004000
 
 	vkAccessVertexAttributeReadBit uint32 = 0x00000004
@@ -194,7 +204,16 @@ const (
 	vkDebugUtilsMessageTypeValidationBitEXT  uint32 = 0x00000002
 	vkDebugUtilsMessageTypePerformanceBitEXT uint32 = 0x00000004
 
+	vkColorSpaceSRGBNonlinearKHR     uint32 = 0
+	vkPresentModeFIFOKHR             uint32 = 2
+	vkSurfaceTransformIdentityBitKHR uint32 = 0x00000001
+	vkCompositeAlphaOpaqueBitKHR     uint32 = 0x00000001
+	vkCompositeAlphaInheritBitKHR    uint32 = 0x00000008
+
 	vkValidationLayerName           = "VK_LAYER_KHRONOS_validation"
+	vkKhrSurfaceName                = "VK_KHR_surface"
+	vkKhrXlibSurfaceName            = "VK_KHR_xlib_surface"
+	vkKhrSwapchainName              = "VK_KHR_swapchain"
 	vkExtDebugUtilsName             = "VK_EXT_debug_utils"
 	vkExtValidationFeaturesName     = "VK_EXT_validation_features"
 	vkExtLayerSettingsName          = "VK_EXT_layer_settings"
@@ -1225,4 +1244,67 @@ type vkViewport struct {
 	height   float32
 	minDepth float32
 	maxDepth float32
+}
+
+type vkXlibSurfaceCreateInfoKHR struct {
+	_      structs.HostLayout
+	sType  uint32
+	pNext  uintptr
+	flags  uint32
+	dpy    uintptr
+	window uint64
+}
+
+type vkSurfaceCapabilitiesKHR struct {
+	_                       structs.HostLayout
+	minImageCount           uint32
+	maxImageCount           uint32
+	currentExtent           vkExtent2D
+	minImageExtent          vkExtent2D
+	maxImageExtent          vkExtent2D
+	maxImageArrayLayers     uint32
+	supportedTransforms     uint32
+	currentTransform        uint32
+	supportedCompositeAlpha uint32
+	supportedUsageFlags     uint32
+}
+
+type vkSurfaceFormatKHR struct {
+	_          structs.HostLayout
+	format     uint32
+	colorSpace uint32
+}
+
+type vkSwapchainCreateInfoKHR struct {
+	_                     structs.HostLayout
+	sType                 uint32
+	pNext                 uintptr
+	flags                 uint32
+	surface               uint64
+	minImageCount         uint32
+	imageFormat           uint32
+	imageColorSpace       uint32
+	imageExtent           vkExtent2D
+	imageArrayLayers      uint32
+	imageUsage            uint32
+	imageSharingMode      uint32
+	queueFamilyIndexCount uint32
+	pQueueFamilyIndices   uintptr
+	preTransform          uint32
+	compositeAlpha        uint32
+	presentMode           uint32
+	clipped               uint32
+	oldSwapchain          uint64
+}
+
+type vkPresentInfoKHR struct {
+	_                  structs.HostLayout
+	sType              uint32
+	pNext              uintptr
+	waitSemaphoreCount uint32
+	pWaitSemaphores    uintptr
+	swapchainCount     uint32
+	pSwapchains        uintptr
+	pImageIndices      uintptr
+	pResults           uintptr
 }

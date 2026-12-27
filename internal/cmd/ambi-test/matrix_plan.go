@@ -285,8 +285,9 @@ func testBinaryBaseName(importPath string) string {
 
 // resolveTargetToolTags queries cmd/go directly for the authoritative ToolTags
 // of (goos, goarch) under rawEnv, avoiding manual reimplementation of buildcfg.
-func resolveTargetToolTags(ctx context.Context, goos, goarch string, rawEnv []string) ([]string, error) {
+func resolveTargetToolTags(ctx context.Context, repoDir, goos, goarch string, rawEnv []string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "list", "-f", `{{join context.ToolTags ","}}`, "errors")
+	cmd.Dir = repoDir
 	cmd.Env = append(stripEnvKeys(rawEnv, "GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOWORK"),
 		"GOOS="+goos,
 		"GOARCH="+goarch,
@@ -618,7 +619,7 @@ func buildMatrixPlan(ctx context.Context, repoDir string, targets []string, host
 	})
 	for _, tp := range unique {
 		wg.Go(func() {
-			tags, err := resolveTargetToolTags(toolCtx, tp.goos, tp.goarch, rawEnv)
+			tags, err := resolveTargetToolTags(toolCtx, repoDir, tp.goos, tp.goarch, rawEnv)
 			if err != nil {
 				recordErr(err)
 				return

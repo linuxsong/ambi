@@ -206,7 +206,7 @@ func (p *Platform) WriteClipboardText(text string) error {
 // missing or already-used serial returns an error and preserves the selection.
 // A nil error means the request was queued. The compositor owns arbitration.
 func (p *Platform) WriteClipboardData(d platform.ClipboardData) error {
-	return p.writeSelection(d, d.Text != "")
+	return p.writeSelection(d, d.HasText || d.Text != "")
 }
 
 func (p *Platform) clipboardWriteSeat() (*inputSeat, error) {
@@ -380,6 +380,7 @@ func (p *Platform) ReadClipboardData(want platform.ClipboardFormat, done func(pl
 		var err error
 		if want&platform.ClipboardText != 0 && src.hasText {
 			d.Text = src.data.Text
+			d.HasText = true
 		}
 		if want&platform.ClipboardHTML != 0 {
 			d.HTML = src.data.HTML
@@ -465,7 +466,8 @@ func (p *Platform) retrievePortalFiles(ctx context.Context, key string) ([]strin
 }
 
 func isWaylandClipboardDataEmpty(d platform.ClipboardData) bool {
-	return d.Text == "" &&
+	return !d.HasText &&
+		d.Text == "" &&
 		d.HTML == "" &&
 		len(d.ImageBytes) == 0 &&
 		len(d.Files) == 0 &&
@@ -662,6 +664,7 @@ func (p *Platform) readOfferAsyncWithOptions(offer *selectionOffer, want platfor
 				recordFormatErr(err)
 			} else {
 				d.Text = text
+				d.HasText = true
 			}
 		}
 		if htmlRead.file != nil {

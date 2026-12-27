@@ -27,7 +27,32 @@ func TestOpenOtherReturnsUnsupported(t *testing.T) {
 	if err == nil || rep == nil {
 		t.Fatalf("OpenWithOptions = (rep=%v, err=%v), want report and error", rep, err)
 	}
-	if rep.Backend != webgpu.BackendD3D11 || rep.AdapterFilter != "software" || rep.MaxInFlight != 1 {
+	if rep.Backend != webgpu.BackendD3D11 || rep.AdapterFilter != "software" || rep.MaxInFlight != 4 {
 		t.Fatalf("unexpected stub OpenReport: %+v", rep)
+	}
+}
+
+func TestNormalizeOpenOptionsMaxInFlight(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-1, 1},
+		{0, 1},
+		{1, 1},
+		{2, 2},
+		{3, 3},
+		{4, 4},
+		{99, 4},
+	}
+	for _, tc := range cases {
+		filter, got := normalizeOpenOptions(OpenOptions{AdapterOverride: "auto", MaxInFlight: tc.in})
+		if filter != "auto" || got != tc.want {
+			t.Fatalf("normalizeOpenOptions(MaxInFlight=%d) = (%q, %d), want (\"auto\", %d)", tc.in, filter, got, tc.want)
+		}
+		_, rep, err := OpenWithOptions(OpenOptions{MaxInFlight: tc.in})
+		if err == nil || rep == nil || rep.MaxInFlight != tc.want {
+			t.Fatalf("OpenWithOptions(MaxInFlight=%d) = (rep=%+v, err=%v), want MaxInFlight=%d", tc.in, rep, err, tc.want)
+		}
 	}
 }

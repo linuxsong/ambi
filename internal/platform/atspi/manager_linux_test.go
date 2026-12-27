@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"image"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,9 @@ func startIsolatedBus(t *testing.T) string {
 	t.Helper()
 	bin, err := exec.LookPath("dbus-daemon")
 	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("dbus-daemon required when AMBI_REQUIRE_ATSPI_CONSTANTS=1: %v", err)
+		}
 		t.Skip("dbus-daemon unavailable")
 	}
 	cmd := exec.Command(bin, "--session", "--nofork", "--address=unix:tmpdir="+t.TempDir(), "--print-address=1")
@@ -398,15 +402,15 @@ func TestWindowAdapterSameStateEpochSwapAndCloseUnsynced(t *testing.T) {
 	if a.dirty || mgr.snapshot.Load() == prevSnap {
 		t.Fatal("Update did not flush dirty bounds snapshot")
 	}
-	// findAXNodeByID must skip nodes inside webview subtrees.
+	// findUniqueAXNodeByID must skip nodes inside webview subtrees.
 	webRoot := &platform.AXNode{
 		ID: "w", Role: "window", Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "wv", Role: "webview", Checked: -1, Children: []*platform.AXNode{{ID: "dup", Role: "button", Checked: -1}}},
 		},
 	}
-	if got := findAXNodeByID(webRoot, "dup"); got != nil {
-		t.Fatalf("findAXNodeByID leaked into webview subtree: %+v", got)
+	if got := findUniqueAXNodeByID(webRoot, "dup"); got != nil {
+		t.Fatalf("findUniqueAXNodeByID leaked into webview subtree: %+v", got)
 	}
 	a.SetRoot(nil)
 	a.Update()

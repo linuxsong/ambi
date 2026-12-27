@@ -12,10 +12,17 @@ import (
 )
 
 var (
+	_ webgpu.Device              = (*Device)(nil)
 	_ webgpu.RenderDevice        = (*Device)(nil)
+	_ webgpu.SurfaceDevice       = (*Device)(nil)
 	_ webgpu.SubmissionTracker   = (*Device)(nil)
 	_ webgpu.DeviceEpochProvider = (*Device)(nil)
 )
+
+type deviceWSICaps struct {
+	hasXlibWSI   bool
+	hasSwapchain bool
+}
 
 var nextDeviceEpoch atomic.Uint64
 
@@ -115,11 +122,12 @@ type deviceLimits struct {
 type Device struct {
 	mu sync.Mutex
 
-	epoch       uint64
-	closeState  atomic.Uint32
-	healthState atomic.Uint32
-	faultMu     sync.Mutex
-	fault       error
+	epoch            uint64
+	closeState       atomic.Uint32
+	healthState      atomic.Uint32
+	nativeDeviceLost atomic.Bool
+	faultMu          sync.Mutex
+	fault            error
 
 	instance       uintptr
 	instFn         vkInstanceAPI
@@ -145,6 +153,7 @@ type Device struct {
 	descQuota        descPoolQuota
 
 	limits      deviceLimits
+	wsiCaps     deviceWSICaps
 	adapterInfo webgpu.AdapterInfo
 	report      *OpenReport
 }
@@ -161,6 +170,7 @@ func newVulkanDevice(
 	devScratch *vkABIScratch,
 	report *OpenReport,
 	maxInFlight int,
+	wsiCaps deviceWSICaps,
 ) (*Device, error) {
 	if maxInFlight <= defaultMaxInFlight {
 		maxInFlight = defaultMaxInFlight
@@ -190,6 +200,10 @@ func newVulkanDevice(
 		nonCoherentAtomSize:                selected.snap.nonCoherentAtomSize,
 		maxMemoryAllocationSize:            selected.snap.maxMemoryAllocationSize,
 	}
+	rpCap := 6
+	if wsiCaps.hasSwapchain {
+		rpCap = 8
+	}
 	d := &Device{
 		epoch:            nextDeviceEpoch.Add(1),
 		instance:         instance,
@@ -203,10 +217,11 @@ func newVulkanDevice(
 		scratch:          devScratch,
 		nextHandle:       1,
 		handles:          make(map[uint64]any, 64),
-		renderPasses:     make(map[renderPassKey]uint64, 6),
+		renderPasses:     make(map[renderPassKey]uint64, rpCap),
 		framebufferCache: make(map[fbKey]uint64, 16),
 		descQuota:        defaultDescPoolQuota,
 		limits:           limits,
+		wsiCaps:          wsiCaps,
 		adapterInfo:      selected.snap.adapterInfo,
 		report:           report,
 	}
@@ -260,6 +275,16 @@ func (d *Device) initDeviceObjectsLocked() error {
 				return rpErr
 			}
 			d.renderPasses[renderPassKey{format: format, finalLayout: finalLayout}] = rp
+		}
+	}
+	if d.wsiCaps.hasSwapchain {
+		presentFormats := [2]uint32{vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
+		for _, format := range presentFormats {
+			rp, rpErr := d.vkCreateRenderPassTemplateLocked(format, vkImageLayoutPresentSrcKHR)
+			if rpErr != nil {
+				return rpErr
+			}
+			d.renderPasses[renderPassKey{format: format, finalLayout: vkImageLayoutPresentSrcKHR}] = rp
 		}
 	}
 	return nil
@@ -381,6 +406,20 @@ func (d *Device) latchDeviceLost(err error) {
 	if d.fault == nil {
 		d.fault = wrapped
 	}
+	d.nativeDeviceLost.Store(true)
+	d.healthState.Store(uint32(deviceLost))
+	d.faultMu.Unlock()
+}
+
+func (d *Device) latchSoftDeviceLost(err error) {
+	if err == nil {
+		err = errors.New("vulkannative: device lost")
+	}
+	wrapped := webgpu.ForceStage(webgpu.StageDeviceLost, err)
+	d.faultMu.Lock()
+	if d.fault == nil {
+		d.fault = wrapped
+	}
 	d.healthState.Store(uint32(deviceLost))
 	d.faultMu.Unlock()
 }
@@ -399,6 +438,29 @@ func (d *Device) recordDeviceLost(err error) {
 	d.signalStopOnce()
 	d.broadcastWaiters()
 	d.signalWakeup()
+}
+
+func (d *Device) recordSoftDeviceLost(err error) {
+	d.latchSoftDeviceLost(err)
+	d.signalStopOnce()
+	d.broadcastWaiters()
+	d.signalWakeup()
+}
+
+// LoseDevice marks d lost for tests without asserting native hardware loss.
+func (d *Device) LoseDevice() {
+	if d == nil {
+		return
+	}
+	d.recordSoftDeviceLost(errors.New("gpu: Vulkan device lost"))
+}
+
+// DestroyForTest marks d lost for integration tests without asserting native hardware loss.
+func (d *Device) DestroyForTest() error {
+	if d != nil {
+		d.recordSoftDeviceLost(errors.New("gpu: Vulkan device destroyed for test"))
+	}
+	return nil
 }
 
 func (d *Device) recordVKResult(op string, res int32) {
@@ -491,26 +553,12 @@ func (d *Device) freeOrQuarantineCBLocked(cb uintptr) {
 }
 
 func (d *Device) waitIdleLocked() {
-	if d.devFn == nil || d.device == 0 {
+	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned || d.devFn == nil || d.device == 0 {
 		return
 	}
 	res := d.devFn.deviceWaitIdle(d.device)
 	if res == vkSuccess {
-		pub := d.timeline.lastSubmitSeq.Load()
-		advanced := d.advanceCompletedSeqIfHealthy(pub)
-		if !d.DeviceLost() {
-			// Clear unresolvedInFlight before reaping so confirmed slots drain
-			// even if completerFaulted was latched earlier.
-			d.submitRing.unresolvedInFlight = false
-			d.reapCompletedLocked()
-			if d.submitRing.inFlight.count == 0 {
-				d.drainQuarantineLocked()
-			}
-		}
-		if advanced {
-			d.broadcastWaiters()
-			d.signalWakeup()
-		}
+		d.completeIdleWaitLocked(d.timeline.lastSubmitSeq.Load())
 		return
 	}
 	d.recordVKResult("vkDeviceWaitIdle", res)
@@ -519,10 +567,7 @@ func (d *Device) waitIdleLocked() {
 	}
 	target := d.timeline.lastSubmitSeq.Load()
 	if d.submitRing.inFlight.count == 0 && d.timeline.completedSeq.Load() >= target {
-		if !d.submitRing.completerOrphaned && !d.DeviceLost() {
-			d.submitRing.unresolvedInFlight = false
-			d.drainQuarantineLocked()
-		}
+		d.clearIdleQuarantineIfSafeLocked()
 		return
 	}
 	val, pollRes := d.pollTimelineUntilDoneLocked(target)
@@ -531,21 +576,10 @@ func (d *Device) waitIdleLocked() {
 		return
 	}
 	if pollRes == vkSuccess && val >= target {
-		advanced := d.advanceCompletedSeqIfHealthy(target)
-		if !d.DeviceLost() {
-			d.submitRing.unresolvedInFlight = false
-			d.reapCompletedLocked()
-			if d.submitRing.inFlight.count == 0 {
-				d.drainQuarantineLocked()
-			}
-		}
-		if advanced {
-			d.broadcastWaiters()
-			d.signalWakeup()
-		}
+		d.completeIdleWaitLocked(target)
 		return
 	}
-	if d.DeviceLost() {
+	if d.nativeDeviceLost.Load() {
 		return
 	}
 	if val > 0 {
@@ -558,20 +592,68 @@ func (d *Device) waitIdleLocked() {
 	d.reapCompletedLocked()
 	// Re-check after reaping in case completer finished concurrently during polling.
 	if d.submitRing.inFlight.count == 0 && d.timeline.completedSeq.Load() >= d.timeline.lastSubmitSeq.Load() {
-		if !d.submitRing.completerOrphaned && !d.DeviceLost() {
-			d.submitRing.unresolvedInFlight = false
-			d.drainQuarantineLocked()
-		}
+		d.clearIdleQuarantineIfSafeLocked()
 		return
 	}
 	d.submitRing.unresolvedInFlight = true
 }
 
+func (d *Device) completeIdleWaitLocked(target uint64) {
+	advanced := d.advanceCompletedSeqIfHealthy(target)
+	if !d.nativeDeviceLost.Load() {
+		if d.DeviceLost() {
+			d.retireIdleOnSoftLossLocked()
+		} else {
+			if !d.submitRing.wsiOrphaned && !d.submitRing.completerOrphaned {
+				d.submitRing.unresolvedInFlight = false
+			}
+			d.reapCompletedLocked()
+			if d.submitRing.inFlight.count == 0 && !d.submitRing.wsiOrphaned && !d.submitRing.completerOrphaned {
+				d.drainQuarantineLocked()
+			}
+		}
+	}
+	if advanced {
+		d.broadcastWaiters()
+		d.signalWakeup()
+	}
+}
+
+func (d *Device) cannotDrainIdleLocked() bool {
+	return d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned || d.nativeDeviceLost.Load()
+}
+
+func (d *Device) clearIdleQuarantineIfSafeLocked() {
+	if d.cannotDrainIdleLocked() {
+		return
+	}
+	d.submitRing.unresolvedInFlight = false
+	d.drainQuarantineLocked()
+}
+
+func (d *Device) retireIdleOnSoftLossLocked() {
+	if d.cannotDrainIdleLocked() {
+		return
+	}
+	var all [maxInFlightLimit]inFlightSlot
+	n := d.submitRing.inFlight.popAll(&all)
+	d.submitRing.unresolvedInFlight = false
+	for i := range n {
+		d.retireSlotLocked(&all[i], false)
+	}
+	if !d.isQuarantinedLocked() && d.submitRing.inFlight.count == 0 {
+		d.drainQuarantineLocked()
+	}
+}
+
 func (d *Device) drainBeforeCloseLocked() {
-	if !d.DeviceLost() {
+	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
+		return
+	}
+	if !d.nativeDeviceLost.Load() {
 		d.waitIdleLocked()
 	}
-	if d.DeviceLost() {
+	if d.nativeDeviceLost.Load() {
 		d.drainAllOnLostLocked()
 	}
 }
@@ -624,7 +706,7 @@ func (d *Device) Close() {
 		d.submitRing.unresolvedInFlight = true
 	}
 	d.reapCompletedLocked()
-	if !d.submitRing.completerOrphaned {
+	if !d.submitRing.completerOrphaned && !d.submitRing.wsiOrphaned {
 		d.drainBeforeCloseLocked()
 	}
 	d.closeState.Store(uint32(deviceClosingAwaitingReads))
@@ -635,20 +717,32 @@ func (d *Device) Close() {
 }
 
 func (d *Device) finishCloseLocked() {
-	if d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.submitRing.inFlight.count > 0 {
-		// Controlled Orphan (#102): work or completer state remains indeterminate,
-		// so skip Vulkan teardown calls and leave reclamation to process exit.
+	if d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.submitRing.wsiOrphaned || d.submitRing.inFlight.count > 0 {
+		// Controlled Orphan (#102): work, WSI wait, or completer state remains
+		// indeterminate, so skip Vulkan teardown calls until process exit.
 		d.orphanOnCloseLocked()
 		return
 	}
 
 	d.discardPendingTransferLocked()
 
-	// First pass closes any active render pass so its handle is removed from
-	// d.handles before the resource release pass runs.
+	// First pass closes active render passes, then retires all surfaces
+	// deterministically before regular resources and framebufferCache.
 	for _, v := range d.handles {
 		if enc, ok := v.(*encoderRes); ok {
 			enc.closeActivePassLocked(d, false)
+		}
+	}
+	for id, v := range d.handles {
+		surf, ok := v.(*surfaceRes)
+		if !ok {
+			continue
+		}
+		delete(d.handles, id)
+		d.destroySurfaceLocked(surf)
+		if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
+			d.orphanOnCloseLocked()
+			return
 		}
 	}
 	for id, v := range d.handles {
@@ -701,6 +795,11 @@ func (d *Device) orphanOnCloseLocked() {
 	// completer goroutine may still be executing against them.
 	if !d.submitRing.completerOrphaned {
 		d.freeCompleterScratchLocked()
+	}
+	for _, v := range d.handles {
+		if surf, ok := v.(*surfaceRes); ok {
+			surf.orphanGoStateLocked()
+		}
 	}
 	clear(d.handles)
 	d.handles = nil
@@ -860,6 +959,8 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 		srcAccessMask: vkAccessColorAttachmentWrite,
 		dstAccessMask: vkAccessShaderReadBit | vkAccessColorAttachmentReadBit | vkAccessColorAttachmentWrite | vkAccessTransferReadBit | vkAccessTransferWriteBit,
 	}
+	// Keep subpass dependencies identical across all templates (including PRESENT_SRC_KHR)
+	// so pipelines created from ShaderReadOnlyOptimal templates stay render-pass compatible (VUID-02684).
 	rpInfo, rpInfoAddr, err := allocStruct[vkRenderPassCreateInfo](d.scratch)
 	if err != nil {
 		return 0, err

@@ -56,7 +56,7 @@ func TestDialManagedUnixAuthFailureDoesNotTerminateSharedRouter(t *testing.T) {
 	q := newEpochWriteQueue(2, 11)
 	btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
-	ws, _ := buildWindowSnapshot(1, 11, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 11, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	ws.queue = q
 	snapPtr.Store(&busSnapshot{connGen: 2, windows: map[uint64]*winSnapshot{11: ws}, rootEpochs: []uint64{11}, sortedEpochs: []uint64{11}})
 	var btnID uint64

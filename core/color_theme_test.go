@@ -401,3 +401,185 @@ func TestThemeSurfacesTextRolesAndNormalize(t *testing.T) {
 		t.Fatalf("translucent over transparent blend = %+v", b)
 	}
 }
+
+func TestSanitizeAndNormalizeThemeDirtyFieldsAndSemanticCycles(t *testing.T) {
+	t.Parallel()
+
+	// Q1=A palette parity with package theme defaults.
+	light := LightTheme()
+	dark := DarkTheme()
+	if light.TextMuted != RGB(0x5d6778) {
+		t.Fatalf("LightTheme().TextMuted = %+v, want #5d6778", light.TextMuted)
+	}
+	if dark.Accent != RGB(0x64a3ff) {
+		t.Fatalf("DarkTheme().Accent = %+v, want #64a3ff", dark.Accent)
+	}
+
+	// nil inputs return fresh independent LightTheme copies.
+	sanNil := SanitizeTheme(nil)
+	normNil := NormalizeTheme(nil)
+	if *sanNil != *light || *normNil != *light {
+		t.Fatal("SanitizeTheme(nil) and NormalizeTheme(nil) must return LightTheme copies")
+	}
+	sanNil.FontSize = 99
+	if LightTheme().FontSize != defaultFontSize {
+		t.Fatal("mutating SanitizeTheme(nil) affected LightTheme")
+	}
+
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	negZero := float32(math.Copysign(0, -1))
+
+	dirty := &Theme{
+		// Semantic mutual and self cycles must be preserved without breaking cycles
+		// during sanitization; Color.Resolve breaks them with bounded bitmask O(1).
+		Background:    ColorSurface,
+		Surface:       ColorBackground,
+		SurfaceHover:  ColorSurfaceHover, // self cycle
+		SurfaceActive: Color{token: colorTokenSurfaceActive, alphaMode: alphaReplace, a: posInf},
+		Border:        Color{r: nan, g: posInf, b: negInf, a: 2},
+		BorderStrong:  Color{token: colorTokenBorderStrong, alphaMode: alphaScale, a: nan},
+		Text:          RGB(0x112233),
+		Accent:        RGB(0x224488),
+		Danger:        RGB(0xaa1111),
+		Success:       RGB(0x118833),
+		Warning:       RGB(0x996600),
+		// Leave all 7 fallback-synthesized slots zero to verify SanitizeTheme vs NormalizeTheme.
+		Surfaces: [4]Color{
+			{r: -1, g: nan, b: posInf, a: 1.5},
+			ColorSurface,
+		},
+		Spacing: Spacing{
+			ExtraSmall: nan,
+			Small:      -4,
+			Medium:     posInf,
+			Large:      negInf,
+			ExtraLarge: negZero,
+		},
+		FontSize:         negInf,
+		RadiusSmall:      nan,
+		Radius:           -1,
+		RadiusLarge:      posInf,
+		RadiusExtraLarge: negZero,
+		ControlHeight:    0,
+		DurationFast:     -5 * time.Millisecond,
+		DurationMedium:   0,
+		DurationSlow:     250 * time.Millisecond,
+	}
+
+	san := SanitizeTheme(dirty)
+	if san == dirty {
+		t.Fatal("SanitizeTheme must return a new copy")
+	}
+	// Semantic cycles are preserved verbatim (sanitized modifiers only).
+	if san.Background != ColorSurface || san.Surface != ColorBackground || san.SurfaceHover != ColorSurfaceHover {
+		t.Fatalf("SanitizeTheme broke semantic cycle references: bg=%+v surf=%+v hover=%+v",
+			san.Background, san.Surface, san.SurfaceHover)
+	}
+	if san.SurfaceActive != ColorSurfaceActive.WithAlpha(1) || san.BorderStrong != ColorBorderStrong.ScaleAlpha(0) {
+		t.Fatalf("semantic alpha modifiers not sanitized: active=%+v borderStrong=%+v",
+			san.SurfaceActive, san.BorderStrong)
+	}
+	if san.Border != (Color{r: 0, g: 1, b: 0, a: 1}) {
+		t.Fatalf("literal Border channels not sanitized: %+v", san.Border)
+	}
+	if san.Surfaces[0] != (Color{r: 0, g: 0, b: 1, a: 1}) || san.Surfaces[1] != ColorSurface {
+		t.Fatalf("Surfaces not sanitized: %+v", san.Surfaces)
+	}
+	// SanitizeTheme must NOT synthesize the 7 unset fallback semantic colors.
+	if san.AccentFill != (Color{}) || san.DangerFill != (Color{}) || san.DangerHover != (Color{}) ||
+		san.DangerActive != (Color{}) || san.DangerText != (Color{}) ||
+		san.SuccessFill != (Color{}) || san.WarningFill != (Color{}) {
+		t.Fatalf("SanitizeTheme unexpectedly synthesized unset fallback colors: %+v", san)
+	}
+	// Metrics and durations are sanitized to finite valid values.
+	if san.FontSize != defaultFontSize || san.ControlHeight != defaultControlHeight ||
+		san.RadiusSmall != defaultRadiusSmall || san.Radius != defaultRadius ||
+		san.RadiusLarge != defaultRadiusLarge || san.RadiusExtraLarge != 0 ||
+		math.Signbit(float64(san.RadiusExtraLarge)) {
+		t.Fatalf("SanitizeTheme metrics mismatch: %+v", san)
+	}
+	if san.Spacing != (Spacing{ExtraSmall: 4, Small: 8, Medium: 12, Large: 16, ExtraLarge: 0}) ||
+		math.Signbit(float64(san.Spacing.ExtraLarge)) {
+		t.Fatalf("SanitizeTheme spacing mismatch: %+v", san.Spacing)
+	}
+	if san.DurationFast != 0 || san.DurationMedium != 0 || san.DurationSlow != 250*time.Millisecond {
+		t.Fatalf("SanitizeTheme durations mismatch: %v %v %v", san.DurationFast, san.DurationMedium, san.DurationSlow)
+	}
+
+	// Resolving cyclic tokens against sanitized theme terminates with finite [0, 1] values.
+	for _, tok := range []Color{ColorBackground, ColorSurface, ColorSurfaceHover} {
+		rc := tok.Resolve(san)
+		if !isFinite(rc.R) || !isFinite(rc.G) || !isFinite(rc.B) || !isFinite(rc.A) ||
+			rc.R < 0 || rc.R > 1 || rc.G < 0 || rc.G > 1 || rc.B < 0 || rc.B > 1 || rc.A < 0 || rc.A > 1 {
+			t.Fatalf("cyclic token resolved non-finite/out-of-range: %+v", rc)
+		}
+	}
+
+	// NormalizeTheme performs SanitizeTheme plus the 7 semantic fallbacks.
+	norm := NormalizeTheme(dirty)
+	if norm.AccentFill != dirty.Accent ||
+		norm.DangerFill != dirty.Danger ||
+		norm.DangerHover != dirty.Danger ||
+		norm.DangerActive != dirty.Danger ||
+		norm.DangerText != White ||
+		norm.SuccessFill != dirty.Success ||
+		norm.WarningFill != dirty.Warning {
+		t.Fatalf("NormalizeTheme fallback synthesis mismatch: %+v", norm)
+	}
+	if norm.Background != ColorSurface || norm.Surface != ColorBackground {
+		t.Fatal("NormalizeTheme must preserve semantic references")
+	}
+}
+
+func TestResolveTextRoleExtremeFiniteGuard(t *testing.T) {
+	t.Parallel()
+
+	extreme := &Theme{FontSize: 3e38}
+	sz, lh, wt := extreme.ResolveTextRole(TextRoleDisplay)
+	if !isFinite(sz) || sz != 3e38 || lh != 1.2 || wt != Bold {
+		t.Fatalf("ResolveTextRole(Display) on 3e38 = (%v, %v, %v), want finite 3e38", sz, lh, wt)
+	}
+	for _, role := range []TextRole{
+		TextRoleDisplay,
+		TextRoleTitleLarge,
+		TextRoleTitle,
+		TextRoleHeadline,
+		TextRoleBodyStrong,
+		TextRoleBody,
+		TextRoleCaption,
+	} {
+		rsz, _, _ := extreme.ResolveTextRole(role)
+		if !isFinite(rsz) || rsz <= 0 {
+			t.Fatalf("ResolveTextRole(%d) on 3e38 returned non-finite/non-positive %v", role, rsz)
+		}
+	}
+
+	// Style inheritance + Canvas Painter.layoutText with extreme Theme.FontSize + TextRoleDisplay
+	// stay safe and finite.
+	app := NewApp()
+	th := LightTheme()
+	th.FontSize = 3e38
+	app.SetTheme(th)
+	tree := newTreeStore(app)
+	pipe := newFramePipeline(tree, nil)
+	var mw, mh float32
+	root := Column(
+		Div().Style(NewStyle().TextRole(TextRoleDisplay).Build()).Child(
+			Text("Display").ID("extreme-role-txt"),
+		),
+		Canvas(func(p *Painter) {
+			mw, mh = p.MeasureText("Hi", TextStyle{Role: TextRoleDisplay})
+			p.DrawText(0, 0, "Hi", TextStyle{Role: TextRoleDisplay})
+		}).Style(NewStyle().Width(200).Height(80).Build()),
+	)
+	pipe.runSyncFrame(root, 200, 120, 1)
+	if !isFinite(mw) || !isFinite(mh) {
+		t.Fatalf("Canvas MeasureText with extreme TextRoleDisplay produced non-finite size: (%v, %v)", mw, mh)
+	}
+	if roleNode := findNodeByID(tree.rootNode(), "extreme-role-txt"); roleNode == nil || roleNode.cold == nil || roleNode.cold.text == nil ||
+		!isFinite(roleNode.cold.text.fontSize) || roleNode.cold.text.fontSize != 3e38 {
+		t.Fatalf("extreme TextRoleDisplay inherited unexpected fontSize: %+v", roleNode)
+	}
+}

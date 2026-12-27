@@ -42,27 +42,38 @@ func fileFamily(name, family string, index int) fontFile {
 	return fontFile{name: name, family: family, index: index}
 }
 
-var darwinDirs = []string{"/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"}
+func darwinDirs() []string {
+	return []string{"/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"}
+}
 
-// darwinSans and darwinMono are the macOS UI and monospace fonts; CoreText
-// chooses the fonts of other scripts and emoji (discoverCoreText).
-var (
-	// SFNS.ttf is the variable system UI font; Helvetica/Arial are static
-	// fallbacks for systems where it is missing or fails to load.
-	darwinSans = []candidate{
+// darwinSans, darwinMono, and darwinSerif are the macOS UI, monospace, and
+// serif fonts; CoreText chooses the fonts of other scripts and emoji
+// (discoverCoreText). Functions keep static font tables out of js/wasm builds.
+// SFNS.ttf is the variable system UI font; Helvetica/Arial are static
+// fallbacks for systems where it is missing or fails to load.
+func darwinSans() []candidate {
+	return []candidate{
 		{file("SFNS.ttf"), file("SFNSItalic.ttf")},
 		{file("Helvetica.ttc")},
 		{file("Arial.ttf"), file("Arial Bold.ttf"), file("Arial Italic.ttf"), file("Arial Bold Italic.ttf")},
 	}
-	darwinMono  = []candidate{{file("SFNSMono.ttf"), file("SFNSMonoItalic.ttf")}, {file("Menlo.ttc")}}
-	darwinSerif = []candidate{
+}
+
+func darwinMono() []candidate {
+	return []candidate{{file("SFNSMono.ttf"), file("SFNSMonoItalic.ttf")}, {file("Menlo.ttc")}}
+}
+
+func darwinSerif() []candidate {
+	return []candidate{
 		{file("Times.ttc")},
 		{file("Times New Roman.ttf"), file("Times New Roman Bold.ttf"), file("Times New Roman Italic.ttf"), file("Times New Roman Bold Italic.ttf")},
 		{file("Georgia.ttf"), file("Georgia Bold.ttf"), file("Georgia Italic.ttf"), file("Georgia Bold Italic.ttf")},
 	}
-)
+}
 
-var linuxDirs = []string{"/usr/share/fonts"}
+func linuxDirs() []string {
+	return []string{"/usr/share/fonts"}
+}
 
 func linuxFallbackDirs() []string {
 	dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
@@ -77,42 +88,44 @@ func linuxFallbackDirs() []string {
 	return dirs
 }
 
-var linuxFonts = platformFonts{
-	sans: []candidate{
-		{file("DejaVuSans.ttf"), file("DejaVuSans-Bold.ttf"), file("DejaVuSans-Oblique.ttf"), file("DejaVuSans-BoldOblique.ttf")},
-		{file("NotoSans-Regular.ttf"), file("NotoSans-Bold.ttf"), file("NotoSans-Italic.ttf"), file("NotoSans-BoldItalic.ttf")},
-		{file("LiberationSans-Regular.ttf"), file("LiberationSans-Bold.ttf"),
-			file("LiberationSans-Italic.ttf"), file("LiberationSans-BoldItalic.ttf")},
-	},
-	serif: []candidate{
-		{file("DejaVuSerif.ttf"), file("DejaVuSerif-Bold.ttf"), file("DejaVuSerif-Italic.ttf"), file("DejaVuSerif-BoldItalic.ttf")},
-		{file("NotoSerif-Regular.ttf"), file("NotoSerif-Bold.ttf"), file("NotoSerif-Italic.ttf"), file("NotoSerif-BoldItalic.ttf")},
-		{file("LiberationSerif-Regular.ttf"), file("LiberationSerif-Bold.ttf"),
-			file("LiberationSerif-Italic.ttf"), file("LiberationSerif-BoldItalic.ttf")},
-	},
-	mono: []candidate{
-		{file("DejaVuSansMono.ttf"), file("DejaVuSansMono-Bold.ttf"),
-			file("DejaVuSansMono-Oblique.ttf"), file("DejaVuSansMono-BoldOblique.ttf")},
-		{file("NotoSansMono-Regular.ttf"), file("NotoSansMono-Bold.ttf")},
-		{file("LiberationMono-Regular.ttf"), file("LiberationMono-Bold.ttf"),
-			file("LiberationMono-Italic.ttf"), file("LiberationMono-BoldItalic.ttf")},
-	},
-	// Subset collections may omit or reorder regions.
-	cjk: [numCJK][]candidate{
-		cjkSC: notoCJK("SC"),
-		cjkTC: notoCJK("TC"),
-		cjkHK: notoCJK("HK"),
-		cjkJP: notoCJK("JP"),
-		cjkKR: notoCJK("KR"),
-	},
-	// The SC face of Noto Sans CJK covers Hangul; these cover systems
-	// that only ship Korean-specific fonts.
-	korean: []candidate{
-		{file("NotoSansKR-Regular.otf"), file("NotoSansKR-Bold.otf")},
-		{file("NanumGothic.ttf"), file("NanumGothicBold.ttf")},
-	},
-	emoji:   []candidate{{file("NotoColorEmoji.ttf")}},
-	symbols: []candidate{{file("DejaVuSans.ttf")}},
+func linuxFonts() platformFonts {
+	return platformFonts{
+		sans: []candidate{
+			{file("DejaVuSans.ttf"), file("DejaVuSans-Bold.ttf"), file("DejaVuSans-Oblique.ttf"), file("DejaVuSans-BoldOblique.ttf")},
+			{file("NotoSans-Regular.ttf"), file("NotoSans-Bold.ttf"), file("NotoSans-Italic.ttf"), file("NotoSans-BoldItalic.ttf")},
+			{file("LiberationSans-Regular.ttf"), file("LiberationSans-Bold.ttf"),
+				file("LiberationSans-Italic.ttf"), file("LiberationSans-BoldItalic.ttf")},
+		},
+		serif: []candidate{
+			{file("DejaVuSerif.ttf"), file("DejaVuSerif-Bold.ttf"), file("DejaVuSerif-Italic.ttf"), file("DejaVuSerif-BoldItalic.ttf")},
+			{file("NotoSerif-Regular.ttf"), file("NotoSerif-Bold.ttf"), file("NotoSerif-Italic.ttf"), file("NotoSerif-BoldItalic.ttf")},
+			{file("LiberationSerif-Regular.ttf"), file("LiberationSerif-Bold.ttf"),
+				file("LiberationSerif-Italic.ttf"), file("LiberationSerif-BoldItalic.ttf")},
+		},
+		mono: []candidate{
+			{file("DejaVuSansMono.ttf"), file("DejaVuSansMono-Bold.ttf"),
+				file("DejaVuSansMono-Oblique.ttf"), file("DejaVuSansMono-BoldOblique.ttf")},
+			{file("NotoSansMono-Regular.ttf"), file("NotoSansMono-Bold.ttf")},
+			{file("LiberationMono-Regular.ttf"), file("LiberationMono-Bold.ttf"),
+				file("LiberationMono-Italic.ttf"), file("LiberationMono-BoldItalic.ttf")},
+		},
+		// Subset collections may omit or reorder regions.
+		cjk: [numCJK][]candidate{
+			cjkSC: notoCJK("SC"),
+			cjkTC: notoCJK("TC"),
+			cjkHK: notoCJK("HK"),
+			cjkJP: notoCJK("JP"),
+			cjkKR: notoCJK("KR"),
+		},
+		// The SC face of Noto Sans CJK covers Hangul; these cover systems
+		// that only ship Korean-specific fonts.
+		korean: []candidate{
+			{file("NotoSansKR-Regular.otf"), file("NotoSansKR-Bold.otf")},
+			{file("NanumGothic.ttf"), file("NanumGothicBold.ttf")},
+		},
+		emoji:   []candidate{{file("NotoColorEmoji.ttf")}},
+		symbols: []candidate{{file("DejaVuSans.ttf")}},
+	}
 }
 
 // notoCJK returns the candidates of a Han convention: the Noto Sans CJK
@@ -149,63 +162,65 @@ func windowsFontDirs() []string {
 // collections hold a document and a UI family; the UI one has the tighter
 // line metrics that Windows uses for controls. Windows has no Hong Kong
 // sans-serif font: HK borrows TC (cjkSubstitutes).
-var windowsFonts = platformFonts{
-	sans: []candidate{
-		// Segoe UI Variable has upright instances. Keep the real Segoe UI italics.
-		{file("SegUIVar.ttf"), file("segoeuii.ttf"), file("segoeuiz.ttf"), file("seguili.ttf"), file("seguisbi.ttf")},
-		{file("segoeui.ttf"), file("segoeuib.ttf"), file("segoeuii.ttf"), file("segoeuiz.ttf"),
-			file("segoeuil.ttf"), file("seguili.ttf"), file("seguisb.ttf"), file("seguisbi.ttf")},
-		{file("tahoma.ttf"), file("tahomabd.ttf")},
-		{file("arial.ttf"), file("arialbd.ttf"), file("ariali.ttf"), file("arialbi.ttf")},
-	},
-	mono: []candidate{
-		{file("CascadiaMono.ttf"), file("CascadiaMono Italic.ttf")},
-		{file("consola.ttf"), file("consolab.ttf"), file("consolai.ttf"), file("consolaz.ttf")},
-		{file("cour.ttf"), file("courbd.ttf"), file("couri.ttf"), file("courbi.ttf")},
-	},
-	serif: []candidate{
-		{file("times.ttf"), file("timesbd.ttf"), file("timesi.ttf"), file("timesbi.ttf")},
-		{file("georgia.ttf"), file("georgiab.ttf"), file("georgiai.ttf"), file("georgiaz.ttf")},
-	},
-	cjk: [numCJK][]candidate{
-		cjkSC: {
-			{fileFamily("msyh.ttc", "Microsoft YaHei UI", 0), fileFamily("msyhbd.ttc", "Microsoft YaHei UI", 0)},
-			{file("Deng.ttf"), file("Dengb.ttf")},
-			{fileFamily("simsun.ttc", "SimSun", 0)},
+func windowsFonts() platformFonts {
+	return platformFonts{
+		sans: []candidate{
+			// Segoe UI Variable has upright instances. Keep the real Segoe UI italics.
+			{file("SegUIVar.ttf"), file("segoeuii.ttf"), file("segoeuiz.ttf"), file("seguili.ttf"), file("seguisbi.ttf")},
+			{file("segoeui.ttf"), file("segoeuib.ttf"), file("segoeuii.ttf"), file("segoeuiz.ttf"),
+				file("segoeuil.ttf"), file("seguili.ttf"), file("seguisb.ttf"), file("seguisbi.ttf")},
+			{file("tahoma.ttf"), file("tahomabd.ttf")},
+			{file("arial.ttf"), file("arialbd.ttf"), file("ariali.ttf"), file("arialbi.ttf")},
 		},
-		cjkTC: {
-			{fileFamily("msjh.ttc", "Microsoft JhengHei UI", 0), fileFamily("msjhbd.ttc", "Microsoft JhengHei UI", 0)},
-			{fileFamily("mingliu.ttc", "PMingLiU", 0)},
+		mono: []candidate{
+			{file("CascadiaMono.ttf"), file("CascadiaMono Italic.ttf")},
+			{file("consola.ttf"), file("consolab.ttf"), file("consolai.ttf"), file("consolaz.ttf")},
+			{file("cour.ttf"), file("courbd.ttf"), file("couri.ttf"), file("courbi.ttf")},
 		},
-		cjkJP: {
-			{fileFamily("YuGothR.ttc", "Yu Gothic UI", 0), fileFamily("YuGothB.ttc", "Yu Gothic UI", 0)},
-			{fileFamily("meiryo.ttc", "Meiryo UI", 0), fileFamily("meiryob.ttc", "Meiryo UI", 0)},
-			{fileFamily("msgothic.ttc", "MS UI Gothic", 0)},
+		serif: []candidate{
+			{file("times.ttf"), file("timesbd.ttf"), file("timesi.ttf"), file("timesbi.ttf")},
+			{file("georgia.ttf"), file("georgiab.ttf"), file("georgiai.ttf"), file("georgiaz.ttf")},
 		},
-		cjkKR: {{file("malgun.ttf"), file("malgunbd.ttf")}},
-	},
-	// Microsoft YaHei and JhengHei have no Hangul.
-	korean: []candidate{{file("malgun.ttf"), file("malgunbd.ttf")}},
-	// Use the inbox faces. Khmer UI and Lao UI are Supplemental Fonts on
-	// Windows 10/11; Leelawadee UI covers Khmer and Lao by default.
-	scripts: []candidate{
-		{fileFamily("Nirmala.ttc", "Nirmala UI", -1), file("Nirmala.ttf"), file("Nirmalab.ttf"), file("Nirmalas.ttf")},
-		{file("Leelawui.ttf"), file("Leelauib.ttf"), file("Leeluisl.ttf")},
-		{file("Ebrima.ttf"), file("Ebrimabd.ttf")},
-		{file("Gadugi.ttf"), file("Gadugib.ttf")},
-		{file("Mmrtext.ttf"), file("Mmrtextb.ttf")},
-		{file("Monbaiti.ttf")},
-		{file("Himalaya.ttf")},
-		{file("Javatext.ttf")},
-		{file("Ntailu.ttf"), file("Ntailub.ttf")},
-		{file("Taile.ttf"), file("TaiLeb.ttf")},
-		{file("Phagspa.ttf")},
-		{file("Msyi.ttf")},
-		{file("Mvboli.ttf")},
-	},
-	emoji:     []candidate{{file("seguiemj.ttf")}},
-	colrEmoji: true,
-	symbols:   []candidate{{file("seguisym.ttf")}},
+		cjk: [numCJK][]candidate{
+			cjkSC: {
+				{fileFamily("msyh.ttc", "Microsoft YaHei UI", 0), fileFamily("msyhbd.ttc", "Microsoft YaHei UI", 0)},
+				{file("Deng.ttf"), file("Dengb.ttf")},
+				{fileFamily("simsun.ttc", "SimSun", 0)},
+			},
+			cjkTC: {
+				{fileFamily("msjh.ttc", "Microsoft JhengHei UI", 0), fileFamily("msjhbd.ttc", "Microsoft JhengHei UI", 0)},
+				{fileFamily("mingliu.ttc", "PMingLiU", 0)},
+			},
+			cjkJP: {
+				{fileFamily("YuGothR.ttc", "Yu Gothic UI", 0), fileFamily("YuGothB.ttc", "Yu Gothic UI", 0)},
+				{fileFamily("meiryo.ttc", "Meiryo UI", 0), fileFamily("meiryob.ttc", "Meiryo UI", 0)},
+				{fileFamily("msgothic.ttc", "MS UI Gothic", 0)},
+			},
+			cjkKR: {{file("malgun.ttf"), file("malgunbd.ttf")}},
+		},
+		// Microsoft YaHei and JhengHei have no Hangul.
+		korean: []candidate{{file("malgun.ttf"), file("malgunbd.ttf")}},
+		// Use the inbox faces. Khmer UI and Lao UI are Supplemental Fonts on
+		// Windows 10/11; Leelawadee UI covers Khmer and Lao by default.
+		scripts: []candidate{
+			{fileFamily("Nirmala.ttc", "Nirmala UI", -1), file("Nirmala.ttf"), file("Nirmalab.ttf"), file("Nirmalas.ttf")},
+			{file("Leelawui.ttf"), file("Leelauib.ttf"), file("Leeluisl.ttf")},
+			{file("Ebrima.ttf"), file("Ebrimabd.ttf")},
+			{file("Gadugi.ttf"), file("Gadugib.ttf")},
+			{file("Mmrtext.ttf"), file("Mmrtextb.ttf")},
+			{file("Monbaiti.ttf")},
+			{file("Himalaya.ttf")},
+			{file("Javatext.ttf")},
+			{file("Ntailu.ttf"), file("Ntailub.ttf")},
+			{file("Taile.ttf"), file("TaiLeb.ttf")},
+			{file("Phagspa.ttf")},
+			{file("Msyi.ttf")},
+			{file("Mvboli.ttf")},
+		},
+		emoji:     []candidate{{file("seguiemj.ttf")}},
+		colrEmoji: true,
+		symbols:   []candidate{{file("seguisym.ttf")}},
+	}
 }
 
 // cjkSubstitutes is the order in which a Han convention without a font of
@@ -228,9 +243,9 @@ func (fs *FontSystem) discoverSystem() {
 			fs.discoverCoreText()
 		}
 	case "linux":
-		fs.discoverWith(linuxFonts, walkFinder(linuxDirs))
+		fs.discoverWith(linuxFonts(), walkFinder(linuxDirs()))
 	case "windows":
-		pf := windowsFonts
+		pf := windowsFonts()
 		pf.serif = nil // resolved lazily on first generic serif request
 		fs.discoverWith(pf, dirFinder(windowsFontDirs()))
 	}
@@ -244,15 +259,15 @@ func (fs *FontSystem) ensureSerif() {
 	switch runtime.GOOS {
 	case "darwin":
 		if fs.coreText {
-			fs.serif, fs.serifI = fs.discoverFamily(darwinSerif, dirFinder(darwinDirs))
+			fs.serif, fs.serifI = fs.discoverFamily(darwinSerif(), dirFinder(darwinDirs()))
 		}
 	case "linux":
 		if len(fs.serif) == 0 {
-			fs.serif, fs.serifI = fs.discoverFamily(linuxFonts.serif, walkFinder(linuxDirs))
+			fs.serif, fs.serifI = fs.discoverFamily(linuxFonts().serif, walkFinder(linuxDirs()))
 		}
 	case "windows":
 		if len(fs.serif) == 0 {
-			fs.serif, fs.serifI = fs.discoverFamily(windowsFonts.serif, dirFinder(windowsFontDirs()))
+			fs.serif, fs.serifI = fs.discoverFamily(windowsFonts().serif, dirFinder(windowsFontDirs()))
 		}
 	}
 	if len(fs.serif) > 0 || len(fs.serifI) > 0 {
@@ -266,9 +281,9 @@ func (fs *FontSystem) ensureSerif() {
 // Other scripts fall back through CoreText as text needs them
 // (fallbackFace). Without CoreText only the Go fonts are used.
 func (fs *FontSystem) discoverCoreText() {
-	find := dirFinder(darwinDirs)
-	fs.sans, fs.sansI = fs.discoverFamily(darwinSans, find)
-	fs.mono, fs.monoI = fs.discoverFamily(darwinMono, find)
+	find := dirFinder(darwinDirs())
+	fs.sans, fs.sansI = fs.discoverFamily(darwinSans(), find)
+	fs.mono, fs.monoI = fs.discoverFamily(darwinMono(), find)
 	if ref, ok := ctEmojiFont(); ok && ref.color {
 		fs.emoji = family{fs.register(&faceRec{family: ref.family, psName: ref.ps, weight: WeightRegular, path: ref.path, index: ref.index, color: ColorBitmap})}
 	}
@@ -583,7 +598,7 @@ const (
 func platformFallbackDirs() []string {
 	switch runtime.GOOS {
 	case "darwin":
-		return darwinDirs
+		return darwinDirs()
 	case "linux":
 		return linuxFallbackDirs()
 	case "windows":

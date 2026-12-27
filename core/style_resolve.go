@@ -400,13 +400,19 @@ func (p *framePipeline) markStaticStyleDirty(
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
-	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
+	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 }
+
+// transientPointerStateFlags holds pointer-driven transient state bits stripped
+// when a node is hidden via ctx.hidden or ownHidden. Pre-positioned for M1.6c-2
+// to append flagHasDragOver cleanly. effDisabled strips only
+// flagHasHover | flagHasActive (D4470 #4).
+const transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
 	dyn := n.ensureDynStyle()
@@ -421,11 +427,12 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
-	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
-	if effDisabled || ctx.hidden {
-		desiredStateFlags &^= flagHasHover | flagHasActive
+	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+	if ctx.hidden {
+		desiredStateFlags &^= transientPointerStateFlags
 	}
 	if effDisabled {
+		desiredStateFlags &^= flagHasHover | flagHasActive
 		desiredStateFlags |= flagDisabled
 	}
 
@@ -460,11 +467,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dst := &dyn.resolved
 	*dst = resolvedStyle{}
 	foldNodeCoreAndStates(n, desiredStateFlags, dst)
-	// Strip hover/active only when the underlying non-hover/active state is itself
-	// ownHidden, preserving styles such as .Hover(Hidden(true)) and ensuring
-	// evalNodePaintBindings runs at most once.
-	if desiredStateFlags&(flagHasHover|flagHasActive) != 0 && dst.set[0]&sDisplay != 0 && dst.hidden {
-		baseFlags := desiredStateFlags &^ (flagHasHover | flagHasActive)
+	// Strip transient pointer states only when the underlying non-transient state
+	// is itself ownHidden, preserving styles such as .Hover(Hidden(true)) or
+	// .Dragging(Hidden(true)) and ensuring evalNodePaintBindings runs at most once.
+	if desiredStateFlags&transientPointerStateFlags != 0 && dst.set[0]&sDisplay != 0 && dst.hidden {
+		baseFlags := desiredStateFlags &^ transientPointerStateFlags
 		var baseStyle resolvedStyle
 		foldNodeCoreAndStates(n, baseFlags, &baseStyle)
 		if baseStyle.set[0]&sDisplay != 0 && baseStyle.hidden {
@@ -628,11 +635,12 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 		return
 	}
 	// Apply interaction states across the chain in canonical specificity order:
-	// Hover < Focus < Active < Disabled.
+	// Hover < Focus < Active < Disabled < Dragging.
 	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
 	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
 	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
 	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
+	applyChainStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, dst)
 }
 
 func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
@@ -647,6 +655,9 @@ func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolved
 	}
 	if activeFlags&flagDisabled != 0 && st.disabled != nil {
 		dst.apply(st.disabled)
+	}
+	if activeFlags&flagHasDragging != 0 && st.dragging != nil {
+		dst.apply(st.dragging)
 	}
 }
 
@@ -714,6 +725,10 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if isPaintOnlyStyleChange(old, next, th) {
+		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
+			p.tree.markDirty(n, dirtyPaint|dirtySummary)
+			return
+		}
 		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
 			p.tree.markDirty(n, dirtyPaint)
 		}
@@ -734,7 +749,7 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 	}
 	if rs.set[1]&sTextRole != 0 && rs.textRole != TextRoleInherit {
 		rfSize, rfLine, rfWeight := ctx.theme.ResolveTextRole(rs.textRole)
-		if rfSize > 0 && rs.set[0]&sFontSize == 0 {
+		if isFinite(rfSize) && rfSize > 0 && rs.set[0]&sFontSize == 0 {
 			ctx.fontSize = rfSize
 			ctx.hasExplicitFontSize = true
 		}
@@ -746,8 +761,13 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 		}
 	}
 	if rs.set[0]&sFontSize != 0 {
-		ctx.fontSize = rs.fontSize
-		ctx.hasExplicitFontSize = true
+		if isFinite(rs.fontSize) && rs.fontSize > 0 {
+			ctx.fontSize = rs.fontSize
+			ctx.hasExplicitFontSize = true
+		} else {
+			ctx.fontSize = resolveThemeFontSize(ctx.theme)
+			ctx.hasExplicitFontSize = false
+		}
 	}
 	if rs.set[0]&sLineHeight != 0 {
 		ctx.lineHeight = rs.lineHeight
@@ -866,6 +886,10 @@ func styleUsesThemeShadow(rs *resolvedStyle) bool {
 	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
 }
 
+func styleUsesThemeElevation(rs *resolvedStyle) bool {
+	return rs != nil && rs.elevationValue() != ElevationNone
+}
+
 func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs == nil {
 		return false
@@ -873,14 +897,11 @@ func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs.colorTokens != 0 {
 		return true
 	}
-	return styleUsesThemeShadow(rs)
+	return styleUsesThemeShadow(rs) || styleUsesThemeElevation(rs)
 }
 
 func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 	if rs == nil || n.flags&flagStyleHidden != 0 || n.opacity < 1 {
-		return false
-	}
-	if rs.set[0]&(sBg|sDefaultBg) == 0 {
 		return false
 	}
 	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
@@ -893,7 +914,8 @@ func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 			return false
 		}
 	}
-	return rs.resolveBg(th).A >= 1
+	elev := resolveElevation(rs, th)
+	return elev.bgSet && elev.bg.A >= 1
 }
 
 func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
@@ -903,9 +925,6 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc := n.cold.text
 	prev := *tc
 	tc.fontSize = ctx.fontSize
-	if tc.fontSize <= 0 {
-		tc.fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	tc.lineHeight = ctx.lineHeight
 	tc.weight = ctx.weight
 	tc.textAlign = ctx.textAlign
@@ -949,9 +968,6 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 	}
 	cc := n.cold.canvas
 	fontSize := ctx.fontSize
-	if !(fontSize > 0) || !isFinite(fontSize) {
-		fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	weight := ctx.weight
 	if weight == 0 {
 		weight = Regular

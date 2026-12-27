@@ -240,7 +240,7 @@ func TestItalicDiscoveryAndOblique(t *testing.T) {
 	write("DejaVuSansMono.ttf", goregular.TTF)
 
 	fs := newGoFS(t)
-	fs.discoverWith(linuxFonts, walkFinder([]string{dir}))
+	fs.discoverWith(linuxFonts(), walkFinder([]string{dir}))
 	fs.sansI = fs.italicOr(fs.sansI, fs.sans)
 	fs.monoI = fs.italicOr(fs.monoI, fs.mono)
 	if len(fs.sans) != 2 || len(fs.sansI) != 1 || !fs.sansI[0].italic || fs.sansI[0].oblique {

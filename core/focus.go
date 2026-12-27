@@ -72,6 +72,8 @@ type activeEditSession struct {
 	state            *TextFieldState
 	onEditEnd        func(cx *Cx, ev EditEndEvent)
 	editedSinceFocus bool
+	readOnly         bool
+	pasteEpoch       uint64
 }
 
 type focusState struct {
@@ -83,6 +85,7 @@ type focusState struct {
 	overlayStack      []overlayFocusEntry
 	snap              preFrameFocusSnapshot
 	activeEdit        activeEditSession
+	nextPasteEpoch    uint64
 }
 
 func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
@@ -1017,19 +1020,40 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	w.migrateActiveEditSession(tree, curFocus)
 }
 
+// bumpActiveEditPasteEpoch advances activeEdit.pasteEpoch while an editable
+// session is active, invalidating any in-flight asynchronous paste reads.
+// Shared across Window.setActive(false), Window.hide(), and modal panel guards.
+func (w *Window) bumpActiveEditPasteEpoch() {
+	if w == nil {
+		return
+	}
+	w.async.abortPasteQueue()
+	if !w.focus.activeEdit.nodeID.Valid() {
+		return
+	}
+	w.focus.nextPasteEpoch++
+	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+}
+
 func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	f := &w.focus
 	old := f.activeEdit
 	var newEditNode NodeID
 	var newState *TextFieldState
 	var newOnEditEnd func(cx *Cx, ev EditEndEvent)
+	var newReadOnly bool
 	if n := tree.arena.resolve(curFocus); n != nil && n.flags&flagDead == 0 && n.kind == kindEditableText && n.cold != nil && n.cold.editable != nil && n.cold.editable.state != nil {
 		newEditNode = n.id
 		newState = n.cold.editable.state
 		newOnEditEnd = n.cold.editable.spec.OnEditEnd
+		newReadOnly = n.cold.editable.spec.ReadOnly
 	}
 	if old.nodeID == newEditNode && old.state == newState {
 		f.activeEdit.onEditEnd = newOnEditEnd
+		if newEditNode.Valid() && old.readOnly != newReadOnly {
+			f.activeEdit.readOnly = newReadOnly
+			w.bumpActiveEditPasteEpoch()
+		}
 		return
 	}
 	if old.state != nil {
@@ -1047,10 +1071,18 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 			tree.markDirty(newN, dirtyStyle|dirtyPaint)
 		}
 	}
+	var nextEpoch uint64
+	if newEditNode.Valid() {
+		f.nextPasteEpoch++
+		nextEpoch = f.nextPasteEpoch
+	}
+	w.async.abortPasteQueue()
 	f.activeEdit = activeEditSession{
-		nodeID:    newEditNode,
-		state:     newState,
-		onEditEnd: newOnEditEnd,
+		nodeID:     newEditNode,
+		state:      newState,
+		onEditEnd:  newOnEditEnd,
+		readOnly:   newReadOnly,
+		pasteEpoch: nextEpoch,
 	}
 	if old.onEditEnd == nil || w.pipeline == nil {
 		return
@@ -1117,6 +1149,13 @@ func expandRadii(radii [4]float32, delta float32) [4]float32 {
 	return radii
 }
 
+func (w *Window) setPendingFocus(intent pendingFocusIntent) {
+	w.focus.pending = intent
+	w.focus.pendingSeq++
+	w.async.abortPasteQueue()
+	w.wakeIfNeedsNextFrame()
+}
+
 func (w *Window) requestFocusNode(id NodeID) {
 	if w == nil || w.closed {
 		return
@@ -1125,9 +1164,7 @@ func (w *Window) requestFocusNode(id NodeID) {
 		w.reportWindowError(fmt.Errorf("%w: zero NodeID", errInvalidFocusTarget))
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentNode, nodeID: id, visible: true}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, nodeID: id, visible: true})
 }
 
 func (w *Window) requestFocusRef(r *Ref) {
@@ -1138,18 +1175,14 @@ func (w *Window) requestFocusRef(r *Ref) {
 		w.reportWindowError(fmt.Errorf("%w: nil Ref", errInvalidFocusTarget))
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentRef, ref: r, visible: true}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentRef, ref: r, visible: true})
 }
 
 func (w *Window) requestBlur() {
 	if w == nil || w.closed {
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentBlur}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentBlur})
 }
 
 func checkFocusQueryAllowed(cx *Cx, op string) bool {

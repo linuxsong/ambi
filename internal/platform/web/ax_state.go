@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 type axCtx uint8
@@ -19,7 +20,16 @@ const (
 	axCtxListbox
 	axCtxTable
 	axCtxTreeGrid
+	axCtxGrid
 )
+
+func isTableCtx(ctx axCtx) bool {
+	return ctx == axCtxTable || ctx == axCtxTreeGrid || ctx == axCtxGrid
+}
+
+func isInteractiveGridCtx(ctx axCtx, tableElevated bool) bool {
+	return ctx == axCtxTreeGrid || ctx == axCtxGrid || (ctx == axCtxTable && tableElevated)
+}
 
 type axKey struct {
 	semanticID string
@@ -28,27 +38,21 @@ type axKey struct {
 }
 
 type axClip struct {
-	x, y, w, h float32
-	active     bool
-}
-
-type axTablePos struct {
-	hasRow, hasCol bool
-	rowIdx, colIdx int
+	rect   axplan.Rect
+	active bool
 }
 
 type axTablePlan struct {
-	dataList    *platform.AXNode
-	wrappers    map[*platform.AXNode]struct{}
-	rowInfo     map[*platform.AXNode]axPlannedRow
-	headerCount int
-	rowCount    int
-	colCount    int
-	elevated    bool
-}
-
-type axPlannedRow struct {
-	pos axTablePos
+	dataList                 *platform.AXNode
+	wrappers                 map[*platform.AXNode]struct{}
+	rowPos                   map[*platform.AXNode]axplan.CellPos
+	rowCount                 int
+	colCount                 int
+	elevated                 bool
+	focusActiveID            string
+	dataListFocused          bool
+	dataListMultiselectable  bool
+	dataListActiveDescendant string
 }
 
 type axActionFP struct {
@@ -61,6 +65,7 @@ type axActionFP struct {
 	secure        bool
 	readOnly      bool
 	disabled      bool
+	busy          bool
 	editable      bool
 	multiline     bool
 	checked       int8
@@ -77,28 +82,26 @@ type axActionFP struct {
 }
 
 type axRenderSpec struct {
-	role              string
-	tag               string // "div" or "input"
-	text              string
-	scroller          bool
-	proxyActiveDescID string
-	focusable         bool
-	useRangeInput     bool
-	rangeMin          float64
-	rangeMax          float64
-	rangeValue        float64
-	attrs             map[string]string
-	winX, winY        float32
-	w, h              float32
-	isModal           bool
-	isFocused         bool
-	disabled          bool
-	readOnly          bool
-	secure            bool
-	isNumeric         bool
-	isTextRole        bool
-	focusProxyID      string
-	actionFP          axActionFP
+	role               string
+	tag                string // "div" or "input"
+	text               string
+	scroller           bool
+	proxyActiveDescID  string
+	focusable          bool
+	useRangeInput      bool
+	rangeMin           float64
+	rangeMax           float64
+	rangeValue         float64
+	attrs              map[string]string
+	winX, winY         float32
+	w, h               float32
+	isModal            bool
+	isFocused          bool
+	disabled           bool
+	canSetValue        bool
+	textBridgeEligible bool
+	focusProxyID       string
+	actionFP           axActionFP
 }
 
 type axEntry struct {
@@ -114,7 +117,7 @@ type axEntry struct {
 	dx, dy               float32
 	clip                 axClip
 	collection           axCtx
-	tablePos             axTablePos
+	tablePos             axplan.CellPos
 	isDataList           bool
 	isWrapper            bool
 	tableElevated        bool
@@ -131,12 +134,9 @@ type axEntry struct {
 	selected             bool
 	expanded             *bool
 	disabled             bool
-	readOnly             bool
-	secure               bool
-	isNumeric            bool
-	isTextRole           bool
+	canSetValue          bool
+	textBridgeEligible   bool
 	isModal              bool
-	isFocused            bool
 	focusable            bool
 	useRangeInput        bool
 	rangeMin             float64
@@ -179,34 +179,38 @@ type axPatchUpsert struct {
 }
 
 type axPatch struct {
-	patchSeq    uint64
-	fullReset   bool
-	focusNodeID uint32
-	modalNodeID uint32
-	upserts     []axPatchUpsert
-	removes     []uint32
+	patchSeq          uint64
+	fullReset         bool
+	focusNodeID       uint32
+	modalNodeID       uint32
+	textBridgeNodeID  uint32
+	textBridgeLinkSeq uint64
+	upserts           []axPatchUpsert
+	removes           []uint32
 }
 
 // webAXState owns the Worker-side incremental semantic mirror for a Web window
-// (ADR-084 stage 4A-1, SSOT rows 1 & 2). It has zero dependency on syscall/js.
+// (ADR-084 stage 4A-1/4A-2, SSOT rows 1 & 2). It has zero dependency on syscall/js.
 type webAXState struct {
 	active         bool
 	activating     bool
 	needsFullReset bool
 	pendingClear   bool
 
-	root             *platform.AXNode
-	byKey            map[axKey]*axEntry
-	byID             map[uint32]*axEntry
-	bySemanticID     map[string]*axEntry
-	activeDescOwners map[uint32]struct{}
-	nextNodeID       uint32
-	patchSeq         uint64
-	curGen           uint64
-	focusNodeID      uint32
-	modalNodeID      uint32
-	lastSentFocusID  uint32
-	lastSentModalID  uint32
+	root                   *platform.AXNode
+	byKey                  map[axKey]*axEntry
+	byID                   map[uint32]*axEntry
+	bySemanticID           map[string]*axEntry
+	activeDescOwners       map[uint32]struct{}
+	nextNodeID             uint32
+	patchSeq               uint64
+	textBridgeLinkSeq      uint64
+	lastSentTextLinkNodeID uint32
+	curGen                 uint64
+	focusNodeID            uint32
+	modalNodeID            uint32
+	lastSentFocusID        uint32
+	lastSentModalID        uint32
 }
 
 func (s *webAXState) ensureMaps() {
@@ -230,7 +234,8 @@ func (s *webAXState) clearTree() {
 }
 
 // deactivate clears the semantic mirror without resetting monotonic watermarks
-// (patchSeq, curGen, nextNodeID) across deactivate/reactivate cycles.
+// (patchSeq, textBridgeLinkSeq, lastSentTextLinkNodeID, curGen, nextNodeID)
+// across deactivate/reactivate cycles.
 func (s *webAXState) deactivate() {
 	s.clearTree()
 	s.root = nil
@@ -241,7 +246,7 @@ func (s *webAXState) deactivate() {
 }
 
 func (s *webAXState) beginActivate() bool {
-	if s.active || s.activating {
+	if s.active || s.activating || s.patchSeq >= maxSafeJSInt || s.textBridgeLinkSeq >= maxSafeJSInt {
 		return false
 	}
 	s.activating = true
@@ -287,11 +292,54 @@ func (s *webAXState) allocNodeID() (uint32, bool) {
 }
 
 func (s *webAXState) nextPatchSeq() (uint64, bool) {
-	if s.patchSeq >= maxSafeJSInt {
+	if s.patchSeq >= maxSafeJSInt-1 {
 		return 0, false
 	}
 	s.patchSeq++
 	return s.patchSeq, true
+}
+
+func (s *webAXState) terminalPatchSeq() (uint64, bool) {
+	if s.patchSeq >= maxSafeJSInt {
+		return 0, false
+	}
+	s.patchSeq = maxSafeJSInt
+	return s.patchSeq, true
+}
+
+func (s *webAXState) peekTextBridgeLink(wantID uint32) (nodeID uint32, linkSeq uint64, overflow bool) {
+	if wantID == s.lastSentTextLinkNodeID {
+		return wantID, s.textBridgeLinkSeq, false
+	}
+	if s.textBridgeLinkSeq >= maxSafeJSInt-1 {
+		return 0, maxSafeJSInt, true
+	}
+	return wantID, s.textBridgeLinkSeq + 1, false
+}
+
+func (s *webAXState) advanceTextBridgeLink(wantID uint32) (uint64, bool) {
+	if wantID == s.lastSentTextLinkNodeID {
+		return s.textBridgeLinkSeq, true
+	}
+	if s.textBridgeLinkSeq >= maxSafeJSInt-1 {
+		return 0, false
+	}
+	s.textBridgeLinkSeq++
+	s.lastSentTextLinkNodeID = wantID
+	return s.textBridgeLinkSeq, true
+}
+
+func (s *webAXState) commitTextBridgeLink(wantID uint32, linkSeq uint64) {
+	if linkSeq > s.textBridgeLinkSeq {
+		s.textBridgeLinkSeq = linkSeq
+	}
+	s.lastSentTextLinkNodeID = wantID
+}
+
+func (s *webAXState) commitTerminalTextBridgeLink() uint64 {
+	s.textBridgeLinkSeq = maxSafeJSInt
+	s.lastSentTextLinkNodeID = 0
+	return maxSafeJSInt
 }
 
 func (s *webAXState) markAncestorsDirty(dirty map[uint32]struct{}, parentID uint32) {
@@ -312,72 +360,16 @@ func isFinite64(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-func sanitizeAXNodeGeom(n *platform.AXNode) (x, y, w, h, sx, sy float32) {
-	return cleanFinite32(n.X),
-		cleanFinite32(n.Y),
-		cleanNonNegFinite32(n.W),
-		cleanNonNegFinite32(n.H),
-		cleanFinite32(n.ShiftX),
-		cleanFinite32(n.ShiftY)
-}
-
-func (c axClip) clipRect(rx, ry, rw, rh float32) (x, y, w, h float32, visible bool) {
-	if !c.active {
-		return rx, ry, rw, rh, rw > 0 && rh > 0
-	}
-	if !isFinite64(float64(rx)) || !isFinite64(float64(ry)) ||
-		!isFinite64(float64(rw)) || !isFinite64(float64(rh)) ||
-		!isFinite64(float64(c.x)) || !isFinite64(float64(c.y)) ||
-		!isFinite64(float64(c.w)) || !isFinite64(float64(c.h)) {
-		return 0, 0, 0, 0, false
-	}
-	if c.w <= 0 || c.h <= 0 || rw <= 0 || rh <= 0 {
-		return 0, 0, 0, 0, false
-	}
-	left := max(rx, c.x)
-	top := max(ry, c.y)
-	right := min(rx+rw, c.x+c.w)
-	bottom := min(ry+rh, c.y+c.h)
-	if right <= left || bottom <= top {
-		return 0, 0, 0, 0, false
-	}
-	return left, top, right - left, bottom - top, true
-}
-
-func (c axClip) childClipFor(n *platform.AXNode) axClip {
-	if !n.Scroller {
-		return c
-	}
-	nx, ny, nw, nh, sx, sy := sanitizeAXNodeGeom(n)
-	x, y, w, h, vis := c.clipRect(nx, ny, nw, nh)
-	if !vis {
-		return axClip{active: true}
-	}
-	return axClip{x: x - sx, y: y - sy, w: w, h: h, active: true}
-}
-
-func hasAXAction(n *platform.AXNode, name string) bool {
-	return n != nil && slices.Contains(n.Actions, name)
-}
-
 func hasAnyAXAction(n *platform.AXNode, names ...string) bool {
 	if n == nil {
 		return false
 	}
 	for _, name := range names {
-		if slices.Contains(n.Actions, name) {
+		if axplan.HasAction(n, name) {
 			return true
 		}
 	}
 	return false
-}
-
-func isTableContainerRole(role string) bool {
-	return role == "table" || role == "treegrid"
-}
-
-func isTextInputRole(role string) bool {
-	return role == "textfield" || role == "searchbox"
 }
 
 func isRangeARIARole(role string, n *platform.AXNode) bool {
@@ -411,58 +403,15 @@ func isFocusableARIARole(role string) bool {
 	}
 }
 
-// isInteractiveList checks the pure static predicate for non-table lists
-// (excluding dynamic Selected state to avoid role churn).
-func isInteractiveList(n *platform.AXNode) bool {
-	if n.Multiselectable {
-		return true
-	}
-	for _, c := range n.Children {
-		if c == nil || c.Role != "row" {
-			continue
-		}
-		if c.HighlightableSuggestion || hasAnyAXAction(c, "select", "deselect", "press") {
-			return true
-		}
-	}
-	return false
-}
-
-func clipNodeBounds(nx, ny, nw, nh, dx, dy float32, clip axClip) (x, y, w, h float32) {
+func clipNodeBounds(n *platform.AXNode, dx, dy float32, clip axClip) (x, y, w, h float32) {
 	if !clip.active {
-		return cleanFinite32(nx + dx), cleanFinite32(ny + dy), nw, nh
+		return cleanFinite32(n.X + dx), cleanFinite32(n.Y + dy), cleanNonNegFinite32(n.W), cleanNonNegFinite32(n.H)
 	}
-	cx, cy, cw, ch, visible := clip.clipRect(nx, ny, nw, nh)
+	vis, visible := axplan.ClipRect(axplan.Rect{X: n.X, Y: n.Y, W: n.W, H: n.H}, clip.rect)
 	if !visible {
 		return 0, 0, 0, 0
 	}
-	return cleanFinite32(cx + dx), cleanFinite32(cy + dy), cw, ch
-}
-
-func hasTableContent(n *platform.AXNode, allowList bool, depth int, visiting map[*platform.AXNode]bool) bool {
-	if depth > MaxAXDepth || visiting[n] {
-		return false
-	}
-	visiting[n] = true
-	defer delete(visiting, n)
-	for _, c := range n.Children {
-		if c == nil {
-			continue
-		}
-		switch c.Role {
-		case "row":
-			return true
-		case "list":
-			if allowList {
-				return true
-			}
-		case "group", "scrollarea":
-			if hasTableContent(c, allowList, depth+1, visiting) {
-				return true
-			}
-		}
-	}
-	return false
+	return cleanFinite32(vis.X + dx), cleanFinite32(vis.Y + dy), vis.W, vis.H
 }
 
 func rowHasInteractiveCells(row *platform.AXNode) bool {
@@ -477,135 +426,33 @@ func rowHasInteractiveCells(row *platform.AXNode) bool {
 	return false
 }
 
-func tableCellCounts(row *platform.AXNode) (headers, cells int) {
-	for _, part := range row.Children {
-		if part == nil {
-			continue
-		}
-		switch part.Role {
-		case "columnheader":
-			headers++
-		case "cell", "gridcell":
-			cells++
-		}
-	}
-	return headers, cells
-}
-
-type axTableBuilder struct {
-	plan          axTablePlan
-	rows          []*platform.AXNode
-	visiting      map[*platform.AXNode]bool
-	headerCols    int
-	realizedCols  int
-	isInteractive bool
-}
-
-func (b *axTableBuilder) scan(nodes []*platform.AXNode, inDataList bool, depth int) {
-	if depth > MaxAXDepth {
-		return
-	}
-	for _, c := range nodes {
-		if c == nil || b.visiting[c] {
-			continue
-		}
-		b.visitChild(c, inDataList, depth)
-	}
-}
-
-func (b *axTableBuilder) visitChild(c *platform.AXNode, inDataList bool, depth int) {
-	b.visiting[c] = true
-	defer delete(b.visiting, c)
-	switch c.Role {
-	case "list":
-		if b.plan.dataList != nil {
-			return
-		}
-		b.plan.dataList = c
-		if c.Multiselectable || hasAXAction(c, "focus") {
-			b.isInteractive = true
-		}
-		b.scan(c.Children, true, depth+1)
-	case "group", "scrollarea":
-		if !hasTableContent(c, b.plan.dataList == nil, depth+1, make(map[*platform.AXNode]bool)) {
-			return
-		}
-		b.plan.wrappers[c] = struct{}{}
-		b.scan(c.Children, inDataList, depth+1)
-	case "row":
-		b.addRow(c)
-	}
-}
-
-func (b *axTableBuilder) addRow(row *platform.AXNode) {
-	headers, cells := tableCellCounts(row)
-	isHeader := b.plan.dataList == nil && headers > 0
-	if rowHasInteractiveCells(row) {
-		b.isInteractive = true
-	}
-	if isHeader {
-		b.plan.rowInfo[row] = axPlannedRow{
-			pos: axTablePos{hasRow: true, rowIdx: b.plan.headerCount},
-		}
-		b.plan.headerCount++
-		b.headerCols = max(b.headerCols, headers)
-		return
-	}
-	b.realizedCols = max(b.realizedCols, cells)
-	b.plan.rowInfo[row] = axPlannedRow{}
-	b.rows = append(b.rows, row)
-}
-
 func buildWebTablePlan(table *platform.AXNode) axTablePlan {
-	b := axTableBuilder{
-		plan: axTablePlan{
-			wrappers: make(map[*platform.AXNode]struct{}),
-			rowInfo:  make(map[*platform.AXNode]axPlannedRow),
-		},
-		visiting: map[*platform.AXNode]bool{table: true},
+	tp := axplan.PlanTable(table)
+	interactive := table.Multiselectable || axplan.HasAction(table, "focus")
+	if tp.DataList != nil && (tp.DataList.Multiselectable || axplan.HasAction(tp.DataList, "focus")) {
+		interactive = true
 	}
-	if table.Multiselectable || hasAXAction(table, "focus") {
-		b.isInteractive = true
-	}
-	b.scan(table.Children, false, 0)
-	dataSeq := 0
-	for _, r := range b.rows {
-		rowIdx := b.plan.headerCount + dataSeq
-		if r.RowIndex != nil && *r.RowIndex >= 0 {
-			rowIdx = *r.RowIndex
-		} else if r.Index != nil && *r.Index >= 0 {
-			rowIdx = b.plan.headerCount + *r.Index
+	if !interactive {
+		for i := range tp.Children {
+			tc := &tp.Children[i]
+			if tc.Node != nil && tc.Node.Role == "row" && rowHasInteractiveCells(tc.Node) {
+				interactive = true
+				break
+			}
 		}
-		b.plan.rowInfo[r] = axPlannedRow{pos: axTablePos{hasRow: true, rowIdx: rowIdx}}
-		dataSeq++
 	}
-	b.plan.colCount = resolveTableColCount(table, b.headerCols, b.realizedCols)
-	b.plan.rowCount = resolveTableRowCount(table, b.plan.dataList, b.plan.headerCount, dataSeq)
-	b.plan.elevated = table.Role == "table" && b.isInteractive
-	return b.plan
-}
-
-func resolveTableColCount(table *platform.AXNode, headerCols, realizedCols int) int {
-	if table.ColumnCount != nil && *table.ColumnCount >= 0 {
-		return *table.ColumnCount
+	return axTablePlan{
+		dataList:                 tp.DataList,
+		wrappers:                 tp.Wrappers,
+		rowPos:                   tp.RowPos,
+		rowCount:                 tp.RowCount,
+		colCount:                 tp.ColumnCount,
+		elevated:                 table.Role == "table" && interactive,
+		focusActiveID:            tp.FocusActiveID,
+		dataListFocused:          tp.DataListFocused,
+		dataListMultiselectable:  tp.DataListMultiselectable,
+		dataListActiveDescendant: tp.DataListActiveDescendant,
 	}
-	if headerCols > 0 {
-		return headerCols
-	}
-	return realizedCols
-}
-
-func resolveTableRowCount(table, dataList *platform.AXNode, headerCount, dataSeq int) int {
-	if table.RowCount != nil && *table.RowCount >= 0 {
-		return *table.RowCount
-	}
-	if table.Count != nil && *table.Count >= 0 {
-		return *table.Count
-	}
-	if dataList != nil && dataList.Count != nil && *dataList.Count >= 0 {
-		return headerCount + *dataList.Count
-	}
-	return headerCount + dataSeq
 }
 
 var webARIARoles = map[string]string{
@@ -688,7 +535,7 @@ func resolveWebARIARole(n *platform.AXNode, ctx axCtx, isDataList, isWrapper boo
 	}
 	switch n.Role {
 	case "list":
-		if isInteractiveList(n) {
+		if axplan.IsInteractiveList(n) {
 			return "listbox", "", true, false
 		}
 		return "list", "", false, false
@@ -702,7 +549,7 @@ func resolveWebARIARole(n *platform.AXNode, ctx axCtx, isDataList, isWrapper boo
 	case "treegrid":
 		return "treegrid", "", false, false
 	case "cell":
-		if ctx == axCtxTreeGrid || tableElevated {
+		if isInteractiveGridCtx(ctx, tableElevated) {
 			return "gridcell", "", false, false
 		}
 		return "cell", "", false, false
@@ -723,7 +570,7 @@ func resolveWebARIARole(n *platform.AXNode, ctx axCtx, isDataList, isWrapper boo
 		return "", "", false, false
 	case "datefield", "timefield", "daterangefield", "colorwell":
 		desc := dateColorRoleDesc(n.Role)
-		if hasAXAction(n, "set_value") || n.Editable {
+		if axplan.HasAction(n, "set_value") || n.Editable {
 			return "textbox", desc, false, false
 		}
 		return "group", desc, false, false
@@ -767,6 +614,7 @@ func setBoolAttr(attrs map[string]string, k string, v bool) {
 }
 
 func resolveCheckedAttr(role string, checked int8) (key, val string) {
+	checked = axplan.NormalizeChecked(role, checked)
 	if checked < 0 || checked > 2 {
 		return "", ""
 	}
@@ -846,19 +694,7 @@ func isSelectedRole(role string, n *platform.AXNode, ctx axCtx, tableElevated bo
 	case "option", "row", "treeitem", "tab":
 		return true
 	case "gridcell":
-		return ctx == axCtxTreeGrid || tableElevated || n.GridView
-	default:
-		return false
-	}
-}
-
-func isDerivedReadOnly(n *platform.AXNode) bool {
-	if n.ReadOnly {
-		return true
-	}
-	switch n.Role {
-	case "textfield", "searchbox", "spinbutton", "datefield", "timefield", "colorwell", "daterangefield":
-		return !hasAXAction(n, "set_value")
+		return isInteractiveGridCtx(ctx, tableElevated) || n.GridView
 	default:
 		return false
 	}
@@ -881,7 +717,7 @@ func resolveRangeSpec(n *platform.AXNode, role string, hasChildren bool, readOnl
 	}
 	hasVal := false
 	if !n.Secure && n.Value != "" {
-		if parsed, err := strconv.ParseFloat(n.Value, 64); err == nil && isFinite64(parsed) {
+		if parsed, ok := axplan.ParseFiniteNumber(n.Value); ok {
 			rVal = parsed
 			hasVal = true
 			attrs["aria-valuenow"] = strconv.FormatFloat(rVal, 'f', -1, 64)
@@ -890,7 +726,8 @@ func resolveRangeSpec(n *platform.AXNode, role string, hasChildren bool, readOnl
 	if !n.Secure && n.ValueText != "" {
 		attrs["aria-valuetext"] = n.ValueText
 	}
-	if role == "slider" && hasAXAction(n, "set_value") && !n.Disabled && !readOnly && hasMin && hasMax && rMin < rMax && !hasChildren {
+	if role == "slider" && axplan.HasAction(n, "set_value") && !n.Disabled && !readOnly && !n.Secure && !n.Busy &&
+		axplan.IsRangedControl(n) && *n.Min < *n.Max && !hasChildren {
 		if !hasVal {
 			rVal = rMin
 		} else {
@@ -906,7 +743,7 @@ type axNodeContext struct {
 	isDataList           bool
 	isWrapper            bool
 	tableElevated        bool
-	tablePos             axTablePos
+	tablePos             axplan.CellPos
 	tableRowCount        int
 	tableColCount        int
 	hasTablePlan         bool
@@ -941,9 +778,10 @@ func makeActionFP(n *platform.AXNode, role string, tableElevated, listElevated, 
 		secure:        n.Secure,
 		readOnly:      readOnly,
 		disabled:      n.Disabled,
+		busy:          n.Busy,
 		editable:      n.Editable,
 		multiline:     n.Multiline,
-		checked:       n.Checked,
+		checked:       axplan.NormalizeChecked(role, n.Checked),
 		selected:      n.Selected,
 		expanded:      exp,
 		highlightable: n.HighlightableSuggestion,
@@ -964,26 +802,24 @@ func makeActionFP(n *platform.AXNode, role string, tableElevated, listElevated, 
 
 func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 	role, roleDesc, listElevated, tableElevated := resolveWebARIARole(n, nc.ctx, nc.isDataList, nc.isWrapper, nc.tableElevated)
-	readOnly := isDerivedReadOnly(n)
+	readOnly := axplan.IsDerivedReadOnly(n)
 	spec := axRenderSpec{
-		role:              role,
-		tag:               "div",
-		scroller:          n.Scroller && role != "none",
-		proxyActiveDescID: nc.proxyActiveDescID,
-		winX:              nc.winX,
-		winY:              nc.winY,
-		w:                 nc.w,
-		h:                 nc.h,
-		isModal:           n.Modal && role != "none",
-		isFocused:         (n.Focused || nc.proxyFocused) && role != "none",
-		disabled:          n.Disabled,
-		readOnly:          readOnly,
-		secure:            n.Secure,
-		focusProxyID:      nc.focusProxyID,
-		attrs:             make(map[string]string),
+		role:               role,
+		tag:                "div",
+		scroller:           n.Scroller && role != "none",
+		proxyActiveDescID:  nc.proxyActiveDescID,
+		winX:               nc.winX,
+		winY:               nc.winY,
+		w:                  nc.w,
+		h:                  nc.h,
+		isModal:            n.Modal && role != "none",
+		isFocused:          (n.Focused || nc.proxyFocused) && role != "none",
+		disabled:           n.Disabled,
+		canSetValue:        role != "none" && axplan.CanAXSetValue(n),
+		textBridgeEligible: role != "none" && axplan.IsTextFieldLike(n) && !n.Secure && !n.Disabled && !readOnly,
+		focusProxyID:       nc.focusProxyID,
+		attrs:              make(map[string]string),
 	}
-	spec.isNumeric = isRangeARIARole(role, n)
-	spec.isTextRole = isTextInputRole(n.Role) || role == "textbox" || role == "searchbox" || role == "combobox"
 	spec.actionFP = makeActionFP(n, role, tableElevated, listElevated, readOnly, nc.focusProxyID, nc.hasChildren)
 
 	// Presentational Roles Conflict Resolution: role="none" strips tabindex and
@@ -993,6 +829,7 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 	}
 
 	applyTextAndLabelAttrs(&spec, n, role, roleDesc, nc.hasChildren)
+	spec.text = truncateUTF8Bytes(spec.text, MaxAXValueBytes)
 	applyStateAttrs(&spec, n, role, nc, readOnly)
 	applyCollectionAttrs(&spec, n, role, nc)
 
@@ -1005,7 +842,7 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 		spec.rangeMax = rMax
 		spec.rangeValue = rVal
 	}
-	if !n.Disabled && (spec.isFocused || hasAXAction(n, "focus") || nc.proxyCanFocus || isFocusableARIARole(role)) {
+	if !n.Disabled && (spec.isFocused || axplan.HasAction(n, "focus") || nc.proxyCanFocus || isFocusableARIARole(role)) {
 		spec.focusable = true
 	}
 	return spec
@@ -1032,6 +869,9 @@ func applyTextAndLabelAttrs(spec *axRenderSpec, n *platform.AXNode, role, roleDe
 	}
 	if role == "combobox" {
 		setAttrIfNonEmpty(spec.attrs, "aria-placeholder", n.Placeholder)
+		if n.Editable {
+			spec.attrs["aria-autocomplete"] = "list"
+		}
 	}
 }
 
@@ -1066,7 +906,11 @@ func applyStateAttrs(spec *axRenderSpec, n *platform.AXNode, role string, nc axN
 	setAttrIfNonEmpty(spec.attrs, "aria-haspopup", n.HasPopup)
 	setAttrIfNonEmpty(spec.attrs, "aria-orientation", n.Orientation)
 	setAttrIfNonEmpty(spec.attrs, "aria-sort", n.SortDirection)
-	setAttrIfNonEmpty(spec.attrs, "aria-live", n.Live)
+	if live := axplan.EffectiveLive(n); live != "" {
+		spec.attrs["aria-live"] = live
+	} else if n.Live == "off" {
+		spec.attrs["aria-live"] = "off"
+	}
 	if n.LiveAtomic {
 		spec.attrs["aria-atomic"] = "true"
 	}
@@ -1088,7 +932,7 @@ func applyCollectionAttrs(spec *axRenderSpec, n *platform.AXNode, role string, n
 	if n.Count != nil && *n.Count >= 0 {
 		spec.attrs["aria-setsize"] = strconv.Itoa(*n.Count)
 	}
-	if isTableContainerRole(role) || role == "grid" {
+	if axplan.IsTableContainerRole(role) {
 		if nc.hasTablePlan {
 			if nc.tableRowCount >= 0 {
 				spec.attrs["aria-rowcount"] = strconv.Itoa(nc.tableRowCount)
@@ -1106,13 +950,13 @@ func applyCollectionAttrs(spec *axRenderSpec, n *platform.AXNode, role string, n
 		}
 		return
 	}
-	if nc.tablePos.hasRow {
-		spec.attrs["aria-rowindex"] = strconv.Itoa(nc.tablePos.rowIdx + 1)
+	if nc.tablePos.HasRow {
+		spec.attrs["aria-rowindex"] = strconv.Itoa(nc.tablePos.Row + 1)
 	} else if n.RowIndex != nil && *n.RowIndex >= 0 {
 		spec.attrs["aria-rowindex"] = strconv.Itoa(*n.RowIndex + 1)
 	}
-	if nc.tablePos.hasCol {
-		spec.attrs["aria-colindex"] = strconv.Itoa(nc.tablePos.colIdx + 1)
+	if nc.tablePos.HasCol {
+		spec.attrs["aria-colindex"] = strconv.Itoa(nc.tablePos.Col + 1)
 	} else if n.ColumnIndex != nil && *n.ColumnIndex >= 0 {
 		spec.attrs["aria-colindex"] = strconv.Itoa(*n.ColumnIndex + 1)
 	}
@@ -1220,7 +1064,7 @@ type axWalkFrame struct {
 	ctx           axCtx
 	tablePlan     *axTablePlan
 	tableElevated bool
-	tablePos      axTablePos
+	tablePos      axplan.CellPos
 	depth         int
 	idx           int
 	isDataList    bool
@@ -1454,22 +1298,34 @@ func (s *webAXState) walkNode(n *platform.AXNode, frame axWalkFrame, ws *axWalkS
 
 	ws.visited[e.id] = struct{}{}
 	ws.visitedPtrs[n] = struct{}{}
-	nx, ny, nw, nh, sx, sy := sanitizeAXNodeGeom(n)
 	childDX, childDY, childClip := frame.dx, frame.dy, frame.clip
 	if n.Scroller {
-		childDX += sx
-		childDY += sy
-		childClip = frame.clip.childClipFor(n)
+		nextClip, childVisible, nextDX, nextDY := axplan.EnterScroller(
+			axplan.Rect{X: n.X, Y: n.Y, W: n.W, H: n.H},
+			n.ShiftX,
+			n.ShiftY,
+			frame.clip.rect,
+			frame.clip.active,
+			frame.dx,
+			frame.dy,
+		)
+		childDX, childDY = nextDX, nextDY
+		if childVisible {
+			childClip = axClip{rect: nextClip, active: true}
+		} else {
+			// Keep active=true with an empty clip so nested scrollers cannot resurrect visibility.
+			childClip = axClip{active: true}
+		}
 	}
 
 	childCtx, nextTablePlan, nextTableElevated := s.resolveChildContext(n, frame)
 	childIDs, childSummary, complete := s.walkChildren(n, e.id, childDX, childDY, childClip, childCtx, nextTablePlan, nextTableElevated, frame, ws)
 
 	selfTableElevated := frame.tableElevated
-	if isTableContainerRole(n.Role) {
+	if axplan.IsTableContainerRole(n.Role) {
 		selfTableElevated = nextTableElevated
 	}
-	nc := s.buildNodeContext(n, frame, nextTablePlan, selfTableElevated, nx, ny, nw, nh, len(childIDs) > 0)
+	nc := s.buildNodeContext(n, frame, nextTablePlan, selfTableElevated, len(childIDs) > 0)
 	spec := buildAXRenderSpec(n, nc)
 	s.applyEntrySpec(e, n, frame, spec, childIDs, childSummary, complete, isNew, ws)
 	return e
@@ -1501,25 +1357,28 @@ func (s *webAXState) markSubtreeVisited(e *axEntry, ws *axWalkState) {
 }
 
 func (s *webAXState) resolveChildContext(n *platform.AXNode, frame axWalkFrame) (axCtx, *axTablePlan, bool) {
-	if isTableContainerRole(n.Role) {
+	if axplan.IsTableContainerRole(n.Role) {
 		plan := buildWebTablePlan(n)
 		ctx := axCtxTable
-		if n.Role == "treegrid" {
+		switch n.Role {
+		case "treegrid":
 			ctx = axCtxTreeGrid
+		case "grid":
+			ctx = axCtxGrid
 		}
 		return ctx, &plan, plan.elevated
 	}
 	if frame.isDataList || frame.isWrapper {
 		return frame.ctx, frame.tablePlan, frame.tableElevated
 	}
-	if n.Role == "row" && (frame.ctx == axCtxTable || frame.ctx == axCtxTreeGrid) {
+	if n.Role == "row" && isTableCtx(frame.ctx) {
 		return frame.ctx, nil, frame.tableElevated
 	}
 	if n.Role == "listbox" {
 		return axCtxListbox, nil, false
 	}
 	if n.Role == "list" {
-		if isInteractiveList(n) {
+		if axplan.IsInteractiveList(n) {
 			return axCtxListbox, nil, false
 		}
 		return axCtxList, nil, false
@@ -1548,7 +1407,7 @@ func (s *webAXState) walkChildren(
 	sum := axSubtreeSummary{count: 1}
 	complete := true
 	colSeq := 0
-	isTableRow := n.Role == "row" && (parentFrame.ctx == axCtxTable || parentFrame.ctx == axCtxTreeGrid)
+	isTableRow := n.Role == "row" && isTableCtx(parentFrame.ctx)
 	for i, c := range n.Children {
 		if c == nil || c.Role == "webview" {
 			continue
@@ -1569,12 +1428,12 @@ func (s *webAXState) walkChildren(
 				cf.isDataList = true
 			} else if _, ok := tablePlan.wrappers[c]; ok {
 				cf.isWrapper = true
-			} else if ri, ok := tablePlan.rowInfo[c]; ok {
-				cf.tablePos = ri.pos
+			} else if pos, ok := tablePlan.rowPos[c]; ok {
+				cf.tablePos = pos
 			}
 		}
-		if isTableRow && isTableCell(c.Role) {
-			cf.tablePos = nextCellTablePos(parentFrame.tablePos, c, &colSeq)
+		if isTableRow && axplan.IsTableCellRole(c.Role) {
+			cf.tablePos = axplan.NextCellPos(parentFrame.tablePos, c, &colSeq, 1, 1, nil)
 		}
 		child := s.walkNode(c, cf, ws)
 		if ws.overflow {
@@ -1600,34 +1459,14 @@ func (s *webAXState) walkChildren(
 	return ids, sum, complete
 }
 
-func isTableCell(role string) bool {
-	return role == "cell" || role == "gridcell" || role == "columnheader"
-}
-
-func nextCellTablePos(rowPos axTablePos, cell *platform.AXNode, colSeq *int) axTablePos {
-	rowIdx := rowPos.rowIdx
-	hasRow := rowPos.hasRow
-	if cell.RowIndex != nil && *cell.RowIndex >= 0 {
-		rowIdx = *cell.RowIndex
-		hasRow = true
-	}
-	colIdx := *colSeq
-	if cell.ColumnIndex != nil && *cell.ColumnIndex >= 0 {
-		colIdx = *cell.ColumnIndex
-	}
-	*colSeq = colIdx + 1
-	return axTablePos{hasRow: hasRow, hasCol: true, rowIdx: rowIdx, colIdx: colIdx}
-}
-
 func (s *webAXState) buildNodeContext(
 	n *platform.AXNode,
 	frame axWalkFrame,
 	tablePlan *axTablePlan,
 	tableElevated bool,
-	nx, ny, nw, nh float32,
 	hasChildren bool,
 ) axNodeContext {
-	wx, wy, cw, ch := clipNodeBounds(nx, ny, nw, nh, frame.dx, frame.dy, frame.clip)
+	wx, wy, cw, ch := clipNodeBounds(n, frame.dx, frame.dy, frame.clip)
 	nc := axNodeContext{
 		ctx:           frame.ctx,
 		isDataList:    frame.isDataList,
@@ -1640,24 +1479,26 @@ func (s *webAXState) buildNodeContext(
 		w:             cw,
 		h:             ch,
 	}
-	if isTableContainerRole(n.Role) && tablePlan != nil {
+	if axplan.IsTableContainerRole(n.Role) && tablePlan != nil {
 		nc.hasTablePlan = true
 		nc.tableRowCount = tablePlan.rowCount
 		nc.tableColCount = tablePlan.colCount
-		if dl := tablePlan.dataList; dl != nil {
-			if !n.Focused && dl.Focused {
-				nc.proxyFocused = true
+		if !n.Focused && tablePlan.dataListFocused {
+			nc.proxyFocused = true
+		}
+		if (tableElevated || n.Role == "treegrid" || n.Role == "grid") && n.ActiveDescendantID == "" {
+			proxyAD := tablePlan.focusActiveID
+			if proxyAD == "" {
+				proxyAD = tablePlan.dataListActiveDescendant
 			}
-			if (tableElevated || n.Role == "treegrid") && n.ActiveDescendantID == "" && dl.ActiveDescendantID != "" {
-				nc.proxyActiveDescID = dl.ActiveDescendantID
-			}
-			if !n.Multiselectable && dl.Multiselectable {
-				nc.proxyMultiselectable = true
-			}
-			if dl.ID != "" && !hasAXAction(n, "focus") && (hasAXAction(dl, "focus") || dl.Focused) {
-				nc.focusProxyID = dl.ID
-				nc.proxyCanFocus = hasAXAction(dl, "focus")
-			}
+			nc.proxyActiveDescID = proxyAD
+		}
+		if !n.Multiselectable && tablePlan.dataListMultiselectable {
+			nc.proxyMultiselectable = true
+		}
+		if dl := tablePlan.dataList; dl != nil && dl.ID != "" && !axplan.HasAction(n, "focus") && (axplan.HasAction(dl, "focus") || dl.Focused) {
+			nc.focusProxyID = dl.ID
+			nc.proxyCanFocus = axplan.HasAction(dl, "focus")
 		}
 	}
 	return nc
@@ -1712,12 +1553,9 @@ func (s *webAXState) applyEntrySpec(
 	e.selected = n.Selected
 	e.expanded = n.Expanded
 	e.disabled = spec.disabled
-	e.readOnly = spec.readOnly
-	e.secure = spec.secure
-	e.isNumeric = spec.isNumeric
-	e.isTextRole = spec.isTextRole
+	e.canSetValue = spec.canSetValue
+	e.textBridgeEligible = spec.textBridgeEligible
 	e.isModal = spec.isModal
-	e.isFocused = spec.isFocused
 	e.focusable = spec.focusable
 	e.useRangeInput = spec.useRangeInput
 	e.rangeMin = spec.rangeMin
@@ -1806,16 +1644,22 @@ func findActiveModalNode(root *platform.AXNode) *platform.AXNode {
 }
 
 func recordProxyActiveDesc(n *platform.AXNode, nowInModal bool, allTargets, highTargets map[string]struct{}, highProxyOwners map[*platform.AXNode]struct{}) {
-	if !isTableContainerRole(n.Role) || n.ActiveDescendantID != "" {
+	if !axplan.IsTableContainerRole(n.Role) || n.ActiveDescendantID != "" {
 		return
 	}
 	plan := buildWebTablePlan(n)
-	if (!plan.elevated && n.Role != "treegrid") || plan.dataList == nil || plan.dataList.ActiveDescendantID == "" {
+	if !plan.elevated && n.Role != "treegrid" && n.Role != "grid" {
 		return
 	}
-	ad := plan.dataList.ActiveDescendantID
+	ad := plan.focusActiveID
+	if ad == "" {
+		ad = plan.dataListActiveDescendant
+	}
+	if ad == "" {
+		return
+	}
 	allTargets[ad] = struct{}{}
-	if n.Focused || plan.dataList.Focused || nowInModal {
+	if n.Focused || plan.dataListFocused || nowInModal {
 		highTargets[ad] = struct{}{}
 		highProxyOwners[n] = struct{}{}
 	}
@@ -2229,28 +2073,52 @@ func resolveWebClickAction(e *axEntry) (string, bool) {
 	}
 }
 
-func (s *webAXState) resolveSetValue(nodeID, epoch uint32, val string, textComposing bool) (semanticID string, isNumeric bool, isText bool, ok bool) {
+func isAXTextComposing(targetID string, handler platform.Handler, knownFocusedFieldID string, workerComposing bool) bool {
+	if targetID == "" {
+		return false
+	}
+	focused := knownFocusedFieldID == targetID
+	if fh, ok := handler.(platform.TextInputFocusHandler); ok {
+		focused = fh.TextInputFocused(targetID)
+	}
+	if !focused {
+		return false
+	}
+	if workerComposing && knownFocusedFieldID == targetID {
+		return true
+	}
+	if handler == nil {
+		return false
+	}
+	st, ok := handler.TextState()
+	return ok && st.MarkStart >= 0
+}
+
+func (s *webAXState) resolveSetValueStatic(nodeID, epoch uint32, val string) (semanticID string, ok bool) {
 	e := s.byID[nodeID]
-	if e == nil || e.actionEpoch != epoch || e.disabled || e.secure || e.readOnly || e.semanticID == "" {
-		return "", false, false, false
+	if e == nil || e.actionEpoch != epoch || !e.canSetValue || e.semanticID == "" {
+		return "", false
 	}
-	if !s.isAllowedByModal(nodeID) || !slices.Contains(e.actions, "set_value") {
-		return "", false, false, false
+	if !s.isAllowedByModal(nodeID) {
+		return "", false
 	}
-	if e.isNumeric {
-		parsed, err := strconv.ParseFloat(val, 64)
-		if err != nil || !isFinite64(parsed) {
-			return "", false, false, false
+	if e.source != nil && isRangeARIARole(e.role, e.source) {
+		if _, valid := axplan.ParseFiniteNumber(val); !valid {
+			return "", false
 		}
-		return e.semanticID, true, false, true
 	}
-	if e.isTextRole {
-		if textComposing {
-			return "", false, false, false
-		}
-		return e.semanticID, false, true, true
+	return e.semanticID, true
+}
+
+func (s *webAXState) resolveSetValue(nodeID, epoch uint32, val string, handler platform.Handler, knownFocusedFieldID string, workerComposing bool) (semanticID string, ok bool) {
+	semanticID, ok = s.resolveSetValueStatic(nodeID, epoch, val)
+	if !ok {
+		return "", false
 	}
-	return e.semanticID, false, false, true
+	if isAXTextComposing(semanticID, handler, knownFocusedFieldID, workerComposing) {
+		return "", false
+	}
+	return semanticID, true
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

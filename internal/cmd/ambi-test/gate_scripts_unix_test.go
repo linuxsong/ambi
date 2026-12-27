@@ -23,6 +23,7 @@ func runGateScript(t *testing.T, dir, script string, want int, env ...string) {
 }
 
 func TestVerifyNotifyScript(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeScript(t, dir, "go", `if [ "$2" = "-json" ]; then
   printf '%s' "$EVENTS"
@@ -120,6 +121,7 @@ fi
 }
 
 func TestX11OnlyWMMode(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	goLog := filepath.Join(dir, "go.log")
 	xorgLog := filepath.Join(dir, "xorg.log")
@@ -202,6 +204,7 @@ exit "${MOCK_WM_RC:-0}"
 }
 
 func TestContainerTestX11WMOnlyWMFlag(t *testing.T) {
+	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +280,7 @@ esac
 }
 
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
+	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -403,6 +407,7 @@ done
 }
 
 func TestMacGUIScript(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bin := writeScript(t, dir, "native", `ak="${AMBI_ACCESSKIT-<unset>}"
 if [ "$1" = "-test.list" ]; then echo TestGUIAccessKitSmoke; fi

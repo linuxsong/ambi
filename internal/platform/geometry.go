@@ -31,6 +31,23 @@ type GeometryWindow interface {
 	Placement() string
 }
 
+// SizeLimitsWindow is optionally implemented by native OS Window backends (M1.7+)
+// that allow updating content min/max size constraints after window creation.
+//
+// Native backend transaction contract (applies ONLY to M1.7+ native OS adapters
+// that own a platform restore transaction; headless windows do NOT implement this
+// interface and core's windowMeta NEVER caches a normal size):
+//  1. Normalize limits via NormalizeSizeLimits.
+//  2. Update OS window size constraints.
+//  3. If State() == WindowStateNormal, clamp the current content size immediately;
+//     otherwise clamp the platform's own saved restore normal size.
+//  4. Emit Handler.Resized only when actual content dimensions changed.
+//
+// Mobile, Web, and Headless backends omit this interface.
+type SizeLimitsWindow interface {
+	SetSizeLimits(minW, minH, maxW, maxH float32)
+}
+
 // FrameInsets describes the native window border and title bar extents around
 // the content area in the same coordinate units as DisplayInfo.WorkArea.
 type FrameInsets struct {

@@ -117,59 +117,62 @@ type bufferRes struct {
 	readbackOps   []readbackOp
 	cpuBacking    []byte
 	mappedCount   uint32
+	lastSubmitSeq uint64
 	refs          uint32
 }
 
 func (r *bufferRes) addRef() { r.refs++ }
-func (r *bufferRes) releaseCOM() {
+func (d *Device) releaseBufferCOMLocked(r *bufferRes) {
 	for i := range r.readbackOps {
-		comRelease(r.readbackOps[i].stagingTex)
+		d.deferReleaseCOMLocked(r.readbackOps[i].stagingTex, r.readbackOps[i].submitSeq)
 		r.readbackOps[i] = readbackOp{}
 	}
 	r.readbackOps = nil
 	r.cpuBacking = nil
 	for k, e := range r.fallbackCBs {
-		comRelease(e.d3dBuf)
+		d.deferReleaseCOMLocked(e.d3dBuf, r.lastSubmitSeq)
 		delete(r.fallbackCBs, k)
 	}
 	r.fallbackCBs = nil
 	for i := range r.cbChunkCount {
-		comRelease(r.cbChunks[i])
+		d.deferReleaseCOMLocked(r.cbChunks[i], r.lastSubmitSeq)
 		r.cbChunks[i] = 0
 		r.cbChunkWidths[i] = 0
 	}
 	r.cbChunkCount = 0
 	r.cbDirtyMask = 0
 	if r.d3dBuf != 0 {
-		comRelease(r.d3dBuf)
+		d.deferReleaseCOMLocked(r.d3dBuf, r.lastSubmitSeq)
 		r.d3dBuf = 0
 	}
 	r.shadow = nil
 }
 
 type textureRes struct {
-	usage      webgpu.TextureUsage
-	format     webgpu.TextureFormat
-	dxgiFormat uint32
-	width      uint32
-	height     uint32
-	d3dTex     uintptr
-	refs       uint32
+	usage         webgpu.TextureUsage
+	format        webgpu.TextureFormat
+	dxgiFormat    uint32
+	width         uint32
+	height        uint32
+	d3dTex        uintptr
+	lastSubmitSeq uint64
+	refs          uint32
 }
 
 func (r *textureRes) addRef() { r.refs++ }
-func (r *textureRes) releaseCOM() {
+func (d *Device) releaseTextureCOMLocked(r *textureRes) {
 	if r.d3dTex != 0 {
-		comRelease(r.d3dTex)
+		d.deferReleaseCOMLocked(r.d3dTex, r.lastSubmitSeq)
 		r.d3dTex = 0
 	}
 }
 
 type textureViewRes struct {
-	tex  *textureRes
-	rtv  uintptr
-	srv  uintptr
-	refs uint32
+	tex           *textureRes
+	rtv           uintptr
+	srv           uintptr
+	lastSubmitSeq uint64
+	refs          uint32
 }
 
 func (r *textureViewRes) addRef() { r.refs++ }
@@ -227,28 +230,29 @@ type blendKey struct {
 }
 
 type renderPipelineRes struct {
-	expect      pipelineExpectation
-	layout      *pipelineLayoutRes
-	format      webgpu.TextureFormat
-	vs          uintptr
-	ps          uintptr
-	inputLayout uintptr
-	blendState  uintptr
-	refs        uint32
+	expect        pipelineExpectation
+	layout        *pipelineLayoutRes
+	format        webgpu.TextureFormat
+	vs            uintptr
+	ps            uintptr
+	inputLayout   uintptr
+	blendState    uintptr
+	lastSubmitSeq uint64
+	refs          uint32
 }
 
 func (r *renderPipelineRes) addRef() { r.refs++ }
-func (r *renderPipelineRes) releaseCOM() {
+func (d *Device) releasePipelineCOMLocked(r *renderPipelineRes) {
 	if r.inputLayout != 0 {
-		comRelease(r.inputLayout)
+		d.deferReleaseCOMLocked(r.inputLayout, r.lastSubmitSeq)
 		r.inputLayout = 0
 	}
 	if r.ps != 0 {
-		comRelease(r.ps)
+		d.deferReleaseCOMLocked(r.ps, r.lastSubmitSeq)
 		r.ps = 0
 	}
 	if r.vs != 0 {
-		comRelease(r.vs)
+		d.deferReleaseCOMLocked(r.vs, r.lastSubmitSeq)
 		r.vs = 0
 	}
 }

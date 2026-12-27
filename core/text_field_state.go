@@ -276,16 +276,17 @@ type TextFieldState struct {
 	selDep     textFieldDepNode
 	historyDep textFieldDepNode
 
-	text      string
-	sel       TextSelection
-	affinity  text.Affinity
-	textRev   uint64
-	diff      [editDiffRingCap]editDiffEntry
-	undo      []undoEntry
-	redo      []undoEntry
-	undoBytes int
-	redoBytes int
-	lastMerge editMergeKind
+	text         string
+	sel          TextSelection
+	affinity     text.Affinity
+	textRev      uint64
+	pasteEditRev uint64
+	diff         [editDiffRingCap]editDiffEntry
+	undo         []undoEntry
+	redo         []undoEntry
+	undoBytes    int
+	redoBytes    int
+	lastMerge    editMergeKind
 
 	lastCanUndo bool
 	lastCanRedo bool
@@ -463,15 +464,38 @@ func (s *TextFieldState) SetSelection(sel TextSelection) {
 		return
 	}
 	nextSel := snapSelectionToGraphemes(s.text, sel)
-	s.breakUndoCoalescing()
-	selChanged := nextSel != s.sel
-	affChanged := s.affinity != text.AffinityStrong
-	if !selChanged && !affChanged {
+	s.setSelectionInternal(nextSel, text.AffinityStrong)
+}
+
+func (s *TextFieldState) bumpPasteEditRev() {
+	s.pasteEditRev++
+	if s.ownerApp == nil {
 		return
 	}
+	for _, w := range s.ownerApp.windows {
+		if w != nil && !w.closed && w.focus.activeEdit.state == s {
+			w.pruneInvalidPasteQueue()
+		}
+	}
+}
+
+// setSelectionInternal is the single internal convergence point for selection
+// updates (shared by SetSelection and Window.applyEditableSelection), ensuring
+// any selection change increments pasteEditRev to invalidate in-flight pastes.
+func (s *TextFieldState) setSelectionInternal(nextSel TextSelection, nextAff text.Affinity) (selChanged bool) {
+	s.breakUndoCoalescing()
+	selChanged = nextSel != s.sel
+	affChanged := nextAff != s.affinity
+	if !selChanged && !affChanged {
+		return false
+	}
 	s.sel = nextSel
-	s.affinity = text.AffinityStrong
+	s.affinity = nextAff
+	if selChanged {
+		s.bumpPasteEditRev()
+	}
 	s.notifyDeps(false, true, false)
+	return selChanged
 }
 
 // Replace replaces the UTF-8 byte range r with replacement and places the caret
@@ -645,11 +669,18 @@ func (s *TextFieldState) applyRestoredState(next string, start, oldEnd, newEnd i
 	if textChanged {
 		s.recordDiff(start, oldEnd, newEnd)
 	}
+	if textChanged || selChanged {
+		s.bumpPasteEditRev()
+	}
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged, histFlipped)
 }
 
 func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, merge editMergeKind) (textChanged, selChanged bool) {
+	return s.commitChangeWithPasteRev(nextText, nextSel, merge, true)
+}
+
+func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextSelection, merge editMergeKind, bumpPasteRev bool) (textChanged, selChanged bool) {
 	textChanged = nextText != s.text
 	selChanged = nextSel != s.sel
 	affChanged := s.affinity != text.AffinityStrong
@@ -669,6 +700,9 @@ func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, me
 		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, text.AffinityStrong, merge)
 	} else {
 		s.lastMerge = editMergeNone
+	}
+	if bumpPasteRev && (textChanged || selChanged) {
+		s.bumpPasteEditRev()
 	}
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged || affChanged, histFlipped)
@@ -836,17 +870,31 @@ func (s *TextFieldState) runInputFilter(filter InputFilter, ch TextEditChange) (
 	return filtered, filteredSel, true, nil
 }
 
-func (s *TextFieldState) commitFilteredCandidate(
+type preparedFilteredEdit struct {
+	oldText         string
+	oldSel          TextSelection
+	oldTextRev      uint64
+	oldPasteEditRev uint64
+	finalText       string
+	finalSel        TextSelection
+	accepted        bool
+	changed         bool
+}
+
+func (s *TextFieldState) prepareFilteredCandidate(
 	oldText string, oldSel TextSelection,
 	editRange TextRange, inserted, rawNew string, rawSel TextSelection,
-	filter InputFilter, multiLine, allowTab bool, merge editMergeKind,
-) (textChanged, selChanged, accepted bool, err error) {
+	filter InputFilter, multiLine, allowTab bool,
+) (preparedFilteredEdit, error) {
+	prep := preparedFilteredEdit{
+		oldText:         oldText,
+		oldSel:          oldSel,
+		oldTextRev:      s.textRev,
+		oldPasteEditRev: s.pasteEditRev,
+	}
 	finalText, finalSel := rawNew, rawSel
 	if filter != nil {
-		var filtered string
-		var filteredSel TextSelection
-		var ok bool
-		filtered, filteredSel, ok, err = s.runInputFilter(filter, TextEditChange{
+		filtered, filteredSel, ok, err := s.runInputFilter(filter, TextEditChange{
 			OldText:      oldText,
 			OldSelection: oldSel,
 			Range:        editRange,
@@ -855,10 +903,10 @@ func (s *TextFieldState) commitFilteredCandidate(
 			NewSelection: rawSel,
 		})
 		if err != nil {
-			return false, false, false, err
+			return prep, err
 		}
 		if !ok {
-			return false, false, false, nil
+			return prep, nil
 		}
 		if filtered != rawNew {
 			finalText, finalSel = sanitizeText(filtered, filteredSel, multiLine, allowTab)
@@ -867,23 +915,46 @@ func (s *TextFieldState) commitFilteredCandidate(
 		}
 	}
 	finalSel = clampAndSnapSelection(finalText, finalSel)
-	if finalText == oldText && finalSel == oldSel {
-		return false, false, true, nil
-	}
-	tChanged, sChanged := s.commitChange(finalText, finalSel, merge)
-	return tChanged, sChanged, true, nil
+	prep.finalText = finalText
+	prep.finalSel = finalSel
+	prep.accepted = true
+	prep.changed = finalText != oldText || finalSel != oldSel
+	return prep, nil
 }
 
-func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+func (s *TextFieldState) prepareFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool) (preparedFilteredEdit, error) {
 	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
 	if !utf8.ValidString(inserted) {
-		return false, false, false, errInvalidUTF8Text
+		return preparedFilteredEdit{}, errInvalidUTF8Text
 	}
 	oldText, oldSel := s.text, s.sel
 	cleanInserted, _ := sanitizeText(inserted, TextSelection{}, multiLine, allowTab)
 	rawNew := oldText[:r.Start] + cleanInserted + oldText[r.End:]
 	rawSel := CollapsedSelection(r.Start + len(cleanInserted))
-	return s.commitFilteredCandidate(oldText, oldSel, r, cleanInserted, rawNew, rawSel, filter, multiLine, allowTab, merge)
+	return s.prepareFilteredCandidate(oldText, oldSel, r, cleanInserted, rawNew, rawSel, filter, multiLine, allowTab)
+}
+
+func (s *TextFieldState) commitPreparedEdit(prep preparedFilteredEdit, merge editMergeKind) (textChanged, selChanged bool) {
+	if !prep.accepted || !prep.changed {
+		return false, false
+	}
+	return s.commitChangeWithPasteRev(prep.finalText, prep.finalSel, merge, true)
+}
+
+func (s *TextFieldState) commitPreparedEditKeepPasteRev(prep preparedFilteredEdit, merge editMergeKind) (textChanged, selChanged bool) {
+	if !prep.accepted || !prep.changed {
+		return false, false
+	}
+	return s.commitChangeWithPasteRev(prep.finalText, prep.finalSel, merge, false)
+}
+
+func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+	prep, err := s.prepareFilteredEdit(r, inserted, filter, multiLine, allowTab)
+	if err != nil || !prep.accepted {
+		return false, false, false, err
+	}
+	tChanged, sChanged := s.commitPreparedEdit(prep, merge)
+	return tChanged, sChanged, true, nil
 }
 
 func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
@@ -893,7 +964,12 @@ func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine 
 	if !changed {
 		return false, false, true, nil
 	}
-	return s.commitFilteredCandidate(oldText, oldSel, editRange, inserted, rawNew, rawSel, filter, multiLine, true, editMergeNone)
+	prep, err := s.prepareFilteredCandidate(oldText, oldSel, editRange, inserted, rawNew, rawSel, filter, multiLine, true)
+	if err != nil || !prep.accepted {
+		return false, false, false, err
+	}
+	tChanged, sChanged := s.commitPreparedEdit(prep, editMergeNone)
+	return tChanged, sChanged, true, nil
 }
 
 func containsLineBreak(s string) bool {
@@ -1191,29 +1267,4 @@ func projToOrigOffset(proj int, breakMap []lineBreakEntry) int {
 		delta += e.origLen - 1
 	}
 	return proj + delta
-}
-
-type appClipboard struct {
-	text string
-}
-
-func (c *appClipboard) read() string {
-	if c == nil {
-		return ""
-	}
-	return c.text
-}
-
-func (c *appClipboard) write(text string) {
-	if c == nil {
-		return
-	}
-	c.text = strings.Clone(text)
-}
-
-func (c *appClipboard) clear() {
-	if c == nil {
-		return
-	}
-	c.text = ""
 }

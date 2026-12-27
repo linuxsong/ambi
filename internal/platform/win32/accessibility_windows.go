@@ -46,6 +46,7 @@ type accessKitWindow struct {
 	adapter      accessKitBridge
 	root         *platform.AXNode
 	rootChanged  bool
+	rootSeq      uint64
 	focusChanged bool
 	inMenuLoop   bool
 	updateNeeded bool
@@ -110,7 +111,11 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 	if w.closed || w.ax == nil {
 		return
 	}
-	w.ax.root, w.ax.rootChanged = root, true
+	nextSeq := w.ax.rootSeq + 1
+	if uia, ok := w.ax.adapter.(*uiaBridge); ok && uia.stagedSeq >= nextSeq {
+		nextSeq = uia.stagedSeq + 1
+	}
+	w.ax.root, w.ax.rootChanged, w.ax.rootSeq = root, true, nextSeq
 	w.scheduleAccessibilityFlush()
 }
 
@@ -188,9 +193,13 @@ func (p *plat) scheduleAccessibilityFlush() {
 	p.axFlushPosted = postMessage(p.helper, wmAmbiAX, 0, 0)
 }
 
+func (w *window) needsAccessibilityFlush() bool {
+	return !w.closed && !w.inFrame && w.ax != nil && (w.ax.updateNeeded || w.ax.adapter.Pending())
+}
+
 func (p *plat) hasPendingWindowFlush() bool {
 	for _, w := range p.order {
-		if !w.closed && !w.inFrame && w.ax != nil && w.ax.updateNeeded {
+		if w.needsAccessibilityFlush() {
 			return true
 		}
 	}
@@ -232,7 +241,7 @@ func (p *plat) flushAccessibility() {
 	var eventsBlocked bool
 	if hasWindowWork {
 		for _, w := range slices.Clone(p.order) {
-			if w.closed || w.inFrame || w.ax == nil || !w.ax.updateNeeded {
+			if !w.needsAccessibilityFlush() {
 				continue
 			}
 			if w.flushAccessibility() {
@@ -253,7 +262,11 @@ func (w *window) syncAccessKitStagedState() {
 		return
 	}
 	if kit.rootChanged {
-		kit.adapter.SetRoot(kit.root)
+		if uia, ok := kit.adapter.(*uiaBridge); ok {
+			uia.setRootWithSeq(kit.root, kit.rootSeq)
+		} else {
+			kit.adapter.SetRoot(kit.root)
+		}
 		kit.root, kit.rootChanged = nil, false
 	}
 	kit.adapter.SetScale(float64(w.scale()))
@@ -282,7 +295,7 @@ func (w *window) flushAccessibility() bool {
 	kit.adapter.Update()
 	var eventsBlocked bool
 	if uia, ok := kit.adapter.(*uiaBridge); ok && !w.closed && w.ax == kit {
-		eventsBlocked = w.flushUIAStructEvents(uia)
+		eventsBlocked = w.flushUIAEvents(uia)
 	}
 	if !w.closed && w.ax == kit && (kit.rootChanged || kit.focusChanged || kit.adapter.Pending()) {
 		kit.updateNeeded = true

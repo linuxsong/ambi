@@ -98,6 +98,7 @@ func (s *webClipSnapshot) toClipboardData(want platform.ClipboardFormat, png []b
 	var out platform.ClipboardData
 	if want&platform.ClipboardText != 0 && s.hasText {
 		out.Text = s.text
+		out.HasText = true
 	}
 	if want&platform.ClipboardHTML != 0 && s.html != "" {
 		out.HTML = s.html
@@ -148,6 +149,7 @@ type webClipResult struct {
 	writtenMask platform.ClipboardFormat
 	reqID       uint64
 	errCode     uint8
+	hasText     bool
 	text        string
 	html        string
 	imageType   string
@@ -161,6 +163,7 @@ type webPasteMsg struct {
 	sessionGen uint64
 	policyGen  uint64
 	async      bool
+	hasText    bool
 	text       string
 	html       string
 	urls       []string
@@ -186,6 +189,7 @@ type clipEncodeSettlement struct {
 	sendWrite        bool
 	writeGen         uint64
 	writeSnap        webClipSnapshot
+	writeErr         error
 	releaseReads     []clipReadDispatch
 	scheduleDelivery bool
 }
@@ -194,6 +198,10 @@ type resolvedClipRead struct {
 	done func(platform.ClipboardData, error)
 	data platform.ClipboardData
 	err  error
+}
+
+type resolvedClipWrite struct {
+	result platform.ClipboardWriteResult
 }
 
 // clipPendingDelivery holds one settled read awaiting lazy UI-thread delivery.
@@ -221,8 +229,9 @@ type webClipboardState struct {
 	nextWriteGen uint64
 	focusEpoch   uint64
 
-	staging *webStagingWrite
-	retired []*webRetiredEncode
+	staging      *webStagingWrite
+	retired      []*webRetiredEncode
+	writeHandler func(platform.ClipboardWriteResult)
 
 	quitCh   chan struct{}
 	quitOnce sync.Once
@@ -382,8 +391,9 @@ func (s *webClipboardState) prepareWrite(d platform.ClipboardData, hasText bool)
 			png = nil
 		}
 		if len(png) == 0 && !snap.hasNonImageContent() {
-			// Pure canceled image: leave active staging and confirmed clipboard untouched.
-			return clipWriteDispatch{}, nil
+			// Pure canceled/empty ready image: fail synchronously so AsyncClipboard
+			// callers never wait for a receipt that will never be dispatched.
+			return clipWriteDispatch{}, platform.ErrUnavailable
 		}
 		oldImg := s.retireOrDropStaging()
 		s.cancelImageIfUnreferenced(oldImg)
@@ -441,18 +451,18 @@ func (s *webClipboardState) prepareClear() (uint64, error) {
 // onFocusLost advances focusEpoch, cancels any active staging write, and
 // releases its deferred reads directly to the main thread without altering
 // confirmed ownership.
-func (s *webClipboardState) onFocusLost() []clipReadDispatch {
+func (s *webClipboardState) onFocusLost() ([]clipReadDispatch, bool) {
 	s.focusEpoch++
 	old := s.staging
 	if old == nil {
-		return nil
+		return nil, false
 	}
 	s.staging = nil
 	old.settled = true
 	deferred := old.deferredReads
 	old.deferredReads = nil
 	s.cancelImageIfUnreferenced(old.img)
-	return s.promoteDeferredReads(deferred)
+	return s.promoteDeferredReads(deferred), true
 }
 
 func (s *webClipboardState) promoteDeferredReads(deferred []clipReadReq) []clipReadDispatch {
@@ -470,7 +480,14 @@ func (s *webClipboardState) promoteDeferredReads(deferred []clipReadReq) []clipR
 	return out
 }
 
-func (s *webClipboardState) settleWriteResult(gen uint64, ok bool, writtenMask platform.ClipboardFormat) {
+func clipErrorOrDefault(code uint8, fallback error) error {
+	if err := clipErrorFromCode(code); err != nil {
+		return err
+	}
+	return fallback
+}
+
+func (s *webClipboardState) settleWriteResult(gen uint64, ok bool, writtenMask platform.ClipboardFormat, errCode uint8) (resolvedClipWrite, bool) {
 	idx := -1
 	for i := range s.inFlight {
 		if s.inFlight[i].gen == gen {
@@ -479,25 +496,40 @@ func (s *webClipboardState) settleWriteResult(gen uint64, ok bool, writtenMask p
 		}
 	}
 	if idx < 0 {
-		return
+		return resolvedClipWrite{}, false
 	}
 	op := s.inFlight[idx]
 	s.inFlight = slices.Delete(s.inFlight, idx, idx+1)
+	kind := platform.ClipboardWriteSet
+	if op.kind == clipOpClear {
+		kind = platform.ClipboardWriteClear
+	}
 	if !ok {
-		return
+		return resolvedClipWrite{
+			result: platform.ClipboardWriteResult{
+				Kind: kind,
+				Err:  clipErrorOrDefault(errCode, platform.ErrUnavailable),
+			},
+		}, true
 	}
 	if op.kind == clipOpClear {
 		s.ownership = clipUnowned
 		s.confirmed = nil
-		return
-	}
-	if op.snap == nil {
-		return
+		return resolvedClipWrite{
+			result: platform.ClipboardWriteResult{
+				Kind: platform.ClipboardWriteClear,
+			},
+		}, true
 	}
 	snap := *op.snap
 	snap.formats &= writtenMask
 	if snap.formats == 0 {
-		return
+		return resolvedClipWrite{
+			result: platform.ClipboardWriteResult{
+				Kind: platform.ClipboardWriteSet,
+				Err:  clipErrorOrDefault(errCode, platform.ErrUnsupported),
+			},
+		}, true
 	}
 	if snap.formats&platform.ClipboardText == 0 {
 		snap.hasText = false
@@ -514,6 +546,12 @@ func (s *webClipboardState) settleWriteResult(gen uint64, ok bool, writtenMask p
 	}
 	s.ownership = clipOwned
 	s.confirmed = &snap
+	return resolvedClipWrite{
+		result: platform.ClipboardWriteResult{
+			Kind:    platform.ClipboardWriteSet,
+			Formats: snap.formats,
+		},
+	}, true
 }
 
 func (s *webClipboardState) settleStagingEncode(gen uint64, png []byte) clipEncodeSettlement {
@@ -554,6 +592,10 @@ func (s *webClipboardState) settleActiveStaging(st *webStagingWrite, png []byte)
 		out.sendWrite = true
 		out.writeGen = st.gen
 		out.writeSnap = copied
+	} else if len(png) > platform.MaxClipboardImageBytes {
+		out.writeErr = platform.ErrDataTooLarge
+	} else {
+		out.writeErr = platform.ErrUnavailable
 	}
 	out.releaseReads = s.promoteDeferredReads(deferred)
 	return out
@@ -684,8 +726,9 @@ func (s *webClipboardState) settleReadResult(res webClipResult) (resolvedClipRea
 		return resolvedClipRead{done: req.done, err: clipErrorFromCode(res.errCode)}, true
 	}
 	var out platform.ClipboardData
-	if req.want&platform.ClipboardText != 0 {
+	if req.want&platform.ClipboardText != 0 && (res.hasText || res.text != "") {
 		out.Text = res.text
+		out.HasText = true
 	}
 	if req.want&platform.ClipboardHTML != 0 {
 		out.HTML = res.html
@@ -706,15 +749,16 @@ func (s *webClipboardState) settleReadResult(res webClipResult) (resolvedClipRea
 	return resolvedClipRead{done: req.done, data: out}, true
 }
 
-func (s *webClipboardState) applyResult(res webClipResult) (resolvedClipRead, bool) {
+func (s *webClipboardState) applyResult(res webClipResult) (resolvedClipRead, bool, resolvedClipWrite, bool) {
 	if res.kind == clipResWrite {
-		s.settleWriteResult(res.writeGen, res.ok, res.writtenMask)
-		return resolvedClipRead{}, false
+		wr, ok := s.settleWriteResult(res.writeGen, res.ok, res.writtenMask, res.errCode)
+		return resolvedClipRead{}, false, wr, ok
 	}
 	if res.kind == clipResRead {
-		return s.settleReadResult(res)
+		rr, ok := s.settleReadResult(res)
+		return rr, ok, resolvedClipWrite{}, false
 	}
-	return resolvedClipRead{}, false
+	return resolvedClipRead{}, false, resolvedClipWrite{}, false
 }
 
 func makePlaceholderClipResult(res webClipResult) webClipResult {
@@ -871,6 +915,7 @@ func (s *webClipboardState) beginTeardown() []func(platform.ClipboardData, error
 	s.inFlight = nil
 	s.confirmed = nil
 	s.ownership = clipUnowned
+	s.writeHandler = nil
 
 	for _, img := range imgsToCancel {
 		img.Cancel()
@@ -881,6 +926,7 @@ func (s *webClipboardState) beginTeardown() []func(platform.ClipboardData, error
 func validatePasteMsg(msg webPasteMsg) (platform.PasteData, bool) {
 	var cd platform.ClipboardData
 	cd.Text = msg.text
+	cd.HasText = msg.hasText || msg.text != ""
 	cd.HTML = msg.html
 	if len(msg.urls) > 0 {
 		cd.URLs = slices.Clone(msg.urls)
@@ -892,7 +938,7 @@ func validatePasteMsg(msg webPasteMsg) (platform.PasteData, bool) {
 		cd.ImageType = msg.imageType
 		cd.ImageBytes = slices.Clone(msg.imageBytes)
 	}
-	if cd.Text == "" && cd.HTML == "" && len(cd.URLs) == 0 && len(cd.ImageBytes) == 0 {
+	if !cd.HasText && cd.HTML == "" && len(cd.URLs) == 0 && len(cd.ImageBytes) == 0 {
 		return platform.PasteData{}, false
 	}
 	if err := platform.ValidateReadableClipboardData(cd); err != nil {

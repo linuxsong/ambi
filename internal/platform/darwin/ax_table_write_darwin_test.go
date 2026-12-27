@@ -425,6 +425,8 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 	}
 
 	closed, open := false, true
+	anonText := &platform.AXNode{ID: "", Role: "textfield", Label: "AnonText", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}}
+	anonColor := &platform.AXNode{ID: "", Role: "colorwell", Label: "AnonColor", Value: "#000000", Checked: -1, Actions: []string{"set_value"}}
 	tree := &platform.AXNode{
 		Role: "window", Checked: -1,
 		Children: []*platform.AXNode{
@@ -437,12 +439,22 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 			{ID: "sel-exp", Role: "option", Label: "GroupOpt", Expanded: &closed, Selected: false, Checked: -1, Actions: []string{"select", "deselect", "expand", "collapse"}},
 			{ID: "disc-only", Role: "treeitem", Label: "BranchOnly", Expanded: &closed, Checked: -1, Actions: []string{"expand", "collapse"}},
 			{ID: "ti", Role: "treeitem", Label: "Branch", Expanded: &closed, Selected: false, Checked: -1, Actions: []string{"select", "deselect", "expand", "collapse"}},
+			{ID: "ti-setval", Role: "treeitem", Label: "BranchSetVal", Expanded: &closed, Checked: -1, Actions: []string{"expand", "collapse", "set_value"}},
 			{ID: "color", Role: "colorwell", Label: "Tint", Value: "#112233", Checked: -1, Actions: []string{"set_value"}},
 			{ID: "combo", Role: "combobox", Label: "City", Value: "A", Expanded: &closed, Checked: -1, Actions: []string{"focus", "expand", "collapse", "set_value"}},
+			{ID: "combo-ro", Role: "combobox", Label: "ReadOnlySelect", Value: "A", Checked: -1},
+			{ID: "combo-sel", Role: "combobox", Label: "Select", Value: "A", Checked: -1, Actions: []string{"set_value"}},
+			{ID: "ed-combo", Role: "combobox", Label: "EditCombo", Editable: true, Value: "A", Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "slider", Role: "slider", Label: "Gain", Value: "2", Min: new(0.0), Max: new(10.0), Checked: -1, Actions: []string{"increment", "decrement"}},
 			{ID: "slider-val", Role: "slider", Label: "Volume", Value: "3", Min: new(0.0), Max: new(10.0), Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
 			{ID: "ro-text", Role: "textfield", Label: "RO", Value: "hi", Checked: -1, Actions: []string{"focus"}},
+			{ID: "ro-flag-text", Role: "textfield", Label: "ROFlag", Value: "hi", ReadOnly: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "sec-text", Role: "textfield", Label: "Secret", Value: "pw", Secure: true, Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "ed-text", Role: "textfield", Label: "ED", Value: "hi", Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "setonly-text", Role: "textfield", Label: "SetOnly", Value: "hi", Checked: -1, Actions: []string{"set_value"}},
+			{ID: "prog-val", Role: "progressbar", Label: "Prog", Value: "50", Min: new(0.0), Max: new(100.0), Checked: -1, Actions: []string{"set_value"}},
+			anonText,
+			anonColor,
 			{ID: "tog", Role: "checkbox", Label: "Check", Checked: 0, Actions: []string{"toggle", "press"}},
 			{ID: "sugg-prio", Role: "option", Label: "Prio", HighlightableSuggestion: true, Checked: -1, Actions: []string{"select", "toggle", "press"}},
 		},
@@ -451,29 +463,46 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 	onMain(t, func() {
 		publishAXNow(w, tree)
 		matrix := []struct {
-			id                             string
+			key                            axKey
+			name                           string
 			wantClass                      objc.Class
 			sel, exp, disc, val, inc, text bool
 		}{
-			{"plain", clsAXBase, false, false, false, false, false, false},
-			{"btn", clsAXElement, false, false, false, false, false, false},
-			{"sugg", clsAXSelectable, true, false, false, false, false, false},
-			{"opt", clsAXSelectable, true, false, false, false, false, false},
-			{"disc", clsAXExpandable, false, true, false, false, false, false},
-			{"sel-exp", clsAXSelectableExpand, true, true, false, false, false, false},
-			{"disc-only", clsAXDisclosable, false, false, true, false, false, false},
-			{"ti", clsAXSelectableDisclose, true, false, true, false, false, false},
-			{"color", clsAXValue, false, false, false, true, false, false},
-			{"combo", clsAXExpandableValue, false, true, false, true, false, false},
-			{"slider", clsAXSlider, false, false, false, false, true, false},
-			{"slider-val", clsAXSliderValue, false, false, false, true, true, false},
-			{"ro-text", clsAXTextField, false, false, false, false, false, false},
-			{"ed-text", clsAXEditableText, false, false, false, true, false, true},
+			{axKey{id: "plain"}, "plain", clsAXBase, false, false, false, false, false, false},
+			{axKey{id: "btn"}, "btn", clsAXElement, false, false, false, false, false, false},
+			{axKey{id: "sugg"}, "sugg", clsAXSelectable, true, false, false, false, false, false},
+			{axKey{id: "opt"}, "opt", clsAXSelectable, true, false, false, false, false, false},
+			{axKey{id: "disc"}, "disc", clsAXExpandable, false, true, false, false, false, false},
+			{axKey{id: "sel-exp"}, "sel-exp", clsAXSelectableExpand, true, true, false, false, false, false},
+			{axKey{id: "disc-only"}, "disc-only", clsAXDisclosable, false, false, true, false, false, false},
+			{axKey{id: "ti"}, "ti", clsAXSelectableDisclose, true, false, true, false, false, false},
+			{axKey{id: "ti-setval"}, "ti-setval", clsAXDisclosable, false, false, true, false, false, false},
+			{axKey{id: "color"}, "color", clsAXValue, false, false, false, true, false, false},
+			{axKey{id: "combo"}, "combo", clsAXExpandableValue, false, true, false, true, false, false},
+			{axKey{id: "combo-ro"}, "combo-ro", clsAXBase, false, false, false, false, false, false},
+			{axKey{id: "combo-sel"}, "combo-sel", clsAXValue, false, false, false, true, false, false},
+			{axKey{id: "ed-combo"}, "ed-combo", clsAXValue, false, false, false, true, false, false},
+			{axKey{id: "slider"}, "slider", clsAXSlider, false, false, false, false, true, false},
+			{axKey{id: "slider-val"}, "slider-val", clsAXSliderValue, false, false, false, true, true, false},
+			{axKey{id: "ro-text"}, "ro-text", clsAXTextField, false, false, false, false, false, false},
+			{axKey{id: "ro-flag-text"}, "ro-flag-text", clsAXTextField, false, false, false, false, false, false},
+			{axKey{id: "sec-text"}, "sec-text", clsAXElement, false, false, false, false, false, false},
+			{axKey{id: "ed-text"}, "ed-text", clsAXEditableText, false, false, false, true, false, true},
+			{axKey{id: "setonly-text"}, "setonly-text", clsAXEditableText, false, false, false, true, false, true},
+			{axKey{id: "prog-val"}, "prog-val", clsAXBase, false, false, false, false, false, false},
+			{nodeKey(anonText, axKey{}, 23), "anon-text", clsAXTextField, false, false, false, false, false, false},
+			{nodeKey(anonColor, axKey{}, 24), "anon-color", clsAXBase, false, false, false, false, false, false},
 		}
 		for _, tc := range matrix {
-			el := w.ax.nodes[axKey{id: tc.id}].el
+			info := w.ax.nodes[tc.key]
+			el := info.el
 			if el.Class() != tc.wantClass {
-				t.Errorf("%s class = %s, want %s", tc.id, goString(send(objc.ID(el.Class()), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+				t.Errorf("%s class = %s, want %s", tc.name, goString(send(objc.ID(el.Class()), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+			}
+			if info.inRegistry {
+				if rec, ok := axLookup(el); !ok || rec.hasSetValue != info.classKind.hasSetValue() {
+					t.Errorf("%s hasSetValue = %v (ok=%v), want %v", tc.name, rec.hasSetValue, ok, info.classKind.hasSetValue())
+				}
 			}
 			for _, chk := range []struct {
 				name string
@@ -487,7 +516,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 				{"setAccessibilitySelectedText:", tc.text},
 			} {
 				if got := hasOwnMethod(el, chk.name); got != chk.want {
-					t.Errorf("%s overrides %s = %v, want %v", tc.id, chk.name, got, chk.want)
+					t.Errorf("%s overrides %s = %v, want %v", tc.name, chk.name, got, chk.want)
 				}
 			}
 		}
@@ -537,9 +566,21 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 
 		colorEl := w.ax.nodes[axKey{id: "color"}].el
 		svEl := w.ax.nodes[axKey{id: "slider-val"}].el
+		edEl := w.ax.nodes[axKey{id: "ed-text"}].el
+		setOnlyEl := w.ax.nodes[axKey{id: "setonly-text"}].el
+		edComboEl := w.ax.nodes[axKey{id: "ed-combo"}].el
+		comboSelEl := w.ax.nodes[axKey{id: "combo-sel"}].el
 		send(colorEl, "setAccessibilityValue:", nsString("#aabbcc"))
 		send(colorEl, "setAccessibilityValue:", send(send(send(class("NSAttributedString"), "alloc"), "initWithString:", nsString("#ddeeff")), "autorelease"))
 		send(svEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", 7.5))
+		send(svEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
+		send(edEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithInteger:", int64(42)))
+		send(edEl, "setAccessibilityValue:", nsString("unfocused-ed"))
+		send(setOnlyEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithInteger:", int64(7)))
+		send(setOnlyEl, "setAccessibilityValue:", nsString("set-only"))
+		send(edComboEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", 3.5))
+		send(edComboEl, "setAccessibilityValue:", nsString("Beijing"))
+		send(comboSelEl, "setAccessibilityValue:", nsString("OptionB"))
 		// Rejected non-finite numbers and non-string/number objects.
 		send(svEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.NaN()))
 		send(svEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Inf(1)))
@@ -563,7 +604,6 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 			t.Errorf("btn AXPress returned false")
 		}
 		// Non-NSArray passed to setAccessibilitySelectedTextRanges: must not crash.
-		edEl := w.ax.nodes[axKey{id: "ed-text"}].el
 		send(edEl, "setAccessibilitySelectedTextRanges:", send(class("NSNumber"), "numberWithInteger:", int64(1)))
 		send(edEl, "setAccessibilitySelectedTextRanges:", nsString("not-an-array"))
 	})
@@ -583,6 +623,11 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 		"color=#aabbcc",
 		"color=#ddeeff",
 		"slider-val=7.5",
+		"slider-val=0",
+		"ed-text=unfocused-ed",
+		"setonly-text=set-only",
+		"ed-combo=Beijing",
+		"combo-sel=OptionB",
 	}
 	if !slices.Equal(actions, wantActions) {
 		t.Errorf("actions = %v, want %v", actions, wantActions)
@@ -1096,5 +1141,752 @@ func TestAXTableWriteWebViewClientProcess(t *testing.T) {
 	_ = setAttr(valEl, nsString("AXValue"), send(class("NSNumber"), "numberWithDouble:", math.Inf(1)))
 	if status := setAttr(valEl, nsString("AXValue"), send(class("NSNumber"), "numberWithDouble:", 7.5)); status != 0 {
 		t.Errorf("AXSetAttributeValue AXValue: %d", status)
+	}
+}
+
+type d4640BaseHandler struct {
+	darwinLifecycleStubHandler
+	doc      *fakeDoc
+	values   []string
+	replaces []string
+}
+
+func (h *d4640BaseHandler) AXSetValue(id, value string) {
+	h.values = append(h.values, id+"="+value)
+}
+
+func (h *d4640BaseHandler) Preedit(text string, caret int) {
+	if h.doc != nil {
+		h.doc.preedit, h.doc.preeditCaret = text, caret
+	}
+}
+
+func (h *d4640BaseHandler) Text(text string) {
+	if h.doc != nil {
+		h.doc.insert(text)
+	}
+}
+
+func (h *d4640BaseHandler) SelectText(start, end int) {
+	if h.doc != nil {
+		h.doc.caret, h.doc.selected = end, end-start
+	}
+}
+
+func (h *d4640BaseHandler) ReplaceText(start, end int, text string) {
+	h.replaces = append(h.replaces, text)
+	if h.doc != nil {
+		h.doc.replace(start, end, text)
+	}
+}
+
+func (h *d4640BaseHandler) TextState() (platform.TextState, bool) {
+	if h.doc == nil {
+		return platform.TextState{}, false
+	}
+	return h.doc.state(), true
+}
+
+func (h *d4640BaseHandler) drain() (values, replaces []string) {
+	values, replaces = slices.Clone(h.values), slices.Clone(h.replaces)
+	h.values, h.replaces = nil, nil
+	return values, replaces
+}
+
+type d4640FocusHandler struct {
+	d4640BaseHandler
+	focusedID string
+	onFocus   func(targetID string)
+	onState   func()
+}
+
+func newD4640FocusHandler(doc *fakeDoc, focusedID string) *d4640FocusHandler {
+	h := &d4640FocusHandler{focusedID: focusedID}
+	h.doc = doc
+	return h
+}
+
+func (h *d4640FocusHandler) TextInputFocused(id string) bool {
+	if h.onFocus != nil {
+		h.onFocus(id)
+	}
+	return h.focusedID == id
+}
+
+func (h *d4640FocusHandler) TextState() (platform.TextState, bool) {
+	if h.onState != nil {
+		h.onState()
+	}
+	return h.d4640BaseHandler.TextState()
+}
+
+type d4640NoAXValueHandler struct {
+	darwinLifecycleStubHandler
+	focusCalls int
+	stateCalls int
+}
+
+func (h *d4640NoAXValueHandler) TextInputFocused(string) bool {
+	h.focusCalls++
+	return true
+}
+
+func (h *d4640NoAXValueHandler) TextState() (platform.TextState, bool) {
+	h.stateCalls++
+	return platform.TextState{Text: "ab", MarkStart: 0, MarkEnd: 2}, true
+}
+
+func newD4640HeadlessWindow(t *testing.T, h platform.Handler) (*app, *window, func()) {
+	t.Helper()
+	var nsApp, nsWin, view objc.ID
+	rect := nsRect{Size: nsSize{W: 320, H: 240}}
+	withPool(func() {
+		nsApp = send(class("NSApplication"), "sharedApplication")
+		nsWin = send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+			rect, uint64(styleTitled), uint64(backingBuffered), false)
+		send(nsWin, "setReleasedWhenClosed:", false)
+		view = send(send(objc.ID(clsView), "alloc"), "initWithFrame:", rect)
+		send(nsWin, "setContentView:", view)
+		send(nsWin, "makeFirstResponder:", view)
+	})
+	a := &app{nsApp: nsApp}
+	w := &window{
+		app:           a,
+		h:             h,
+		nsWindow:      nsWin,
+		view:          view,
+		hidden:        true,
+		ready:         true,
+		scale:         1,
+		focusReported: true,
+	}
+	viewWindows[view] = w
+	cleanup := func() {
+		a.running = false
+		if w.destroyed {
+			return
+		}
+		w.closed = true
+		w.clearAX()
+		delete(viewWindows, view)
+		withPool(func() {
+			send(nsWin, "setContentView:", objc.ID(0))
+			send(view, "release")
+			send(nsWin, "release")
+		})
+		w.view, w.nsWindow = 0, 0
+	}
+	return a, w, cleanup
+}
+
+func drainAppQueue(a *app) {
+	for {
+		a.mu.Lock()
+		if len(a.queue) == 0 {
+			a.mu.Unlock()
+			return
+		}
+		batch := a.queue
+		a.queue = nil
+		a.mu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
+}
+
+func buildDeepAXChain(depth int, leafID string) *platform.AXNode {
+	root := &platform.AXNode{ID: "d1", Role: "group", Checked: -1}
+	cur := root
+	for i := 2; i <= depth; i++ {
+		id := ""
+		if i == depth {
+			id = leafID
+		}
+		next := &platform.AXNode{ID: id, Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}}
+		cur.Children = []*platform.AXNode{next}
+		cur = next
+	}
+	return root
+}
+
+func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	if err := registerClasses(); err != nil {
+		t.Fatalf("registerClasses: %v", err)
+	}
+
+	closed := false
+	// Direct findAXNodeByID edge cases (nil/empty, nil child, depth 512 vs 513).
+	if findAXNodeByID(nil, "x") != nil || findAXNodeByID(&platform.AXNode{ID: "x"}, "") != nil {
+		t.Fatalf("findAXNodeByID accepted nil root or empty id")
+	}
+	withNilChild := &platform.AXNode{ID: "root", Children: []*platform.AXNode{nil, {ID: "ok"}}}
+	if findAXNodeByID(withNilChild, "ok") == nil {
+		t.Fatalf("findAXNodeByID skipped valid sibling after nil child")
+	}
+	if findAXNodeByID(buildDeepAXChain(512, "leaf"), "leaf") == nil {
+		t.Fatalf("findAXNodeByID rejected 512-level tree")
+	}
+	if findAXNodeByID(buildDeepAXChain(513, "leaf"), "leaf") != nil {
+		t.Fatalf("findAXNodeByID accepted 513-level tree")
+	}
+
+	// T1 & T2: unfocused text-like controls accept strings & reject NSNumber; focused non-composing succeeds.
+	t.Run("T1_T2_TextLikeAndFocused", func(t *testing.T) {
+		onAnyMain(t, func() {
+			h := &d4640BaseHandler{doc: &fakeDoc{text: "orig", caret: 4}}
+			a, w, cleanup := newD4640HeadlessWindow(t, h)
+			defer cleanup()
+			tree := &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "ta", Role: "textfield", Multiline: true, Value: "b", Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "sb", Role: "searchbox", Value: "c", Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "so", Role: "textfield", Value: "d", Checked: -1, Actions: []string{"set_value"}},
+					{ID: "ec", Role: "combobox", Editable: true, Value: "e", Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "fc", Role: "textfield", Value: "f", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			}
+			publishAXNow(w, tree)
+			for _, id := range []string{"tf", "ta", "sb", "so", "ec"} {
+				el := w.ax.nodes[axKey{id: id}].el
+				send(el, "setAccessibilityValue:", send(class("NSNumber"), "numberWithInteger:", int64(9)))
+				send(el, "setAccessibilityValue:", nsString("val-"+id))
+			}
+			send(w.ax.nodes[axKey{id: "fc"}].el, "setAccessibilityValue:", nsString("val-fc"))
+			drainAppQueue(a)
+			vals, reps := h.drain()
+			want := []string{"tf=val-tf", "ta=val-ta", "sb=val-sb", "so=val-so", "ec=val-ec", "fc=val-fc"}
+			if !slices.Equal(vals, want) || len(reps) != 0 {
+				t.Errorf("T1/T2 values=%v replaces=%v, want %v / []", vals, reps, want)
+				return
+			}
+		})
+	})
+
+	// T3: same-target native imeSetMarkedText blocks write; unmarkText unlocks write.
+	t.Run("T3_NativeIMEComposition", func(t *testing.T) {
+		onAnyMain(t, func() {
+			h := &d4640BaseHandler{doc: &fakeDoc{text: "ab", caret: 2}}
+			a, w, cleanup := newD4640HeadlessWindow(t, h)
+			defer cleanup()
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "ab", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			})
+			w.ime.drawn, w.ime.id = true, "tf"
+			w.imeSetMarkedText("ni", nsRange{Location: 2}, noRange)
+			if st, ok := h.TextState(); !ok || st.MarkStart < 0 {
+				t.Errorf("expected active composition, got %+v ok=%v", st, ok)
+				return
+			}
+			el := w.ax.nodes[axKey{id: "tf"}].el
+			send(el, "setAccessibilityValue:", nsString("blocked"))
+			drainAppQueue(a)
+			if vals, _ := h.drain(); len(vals) != 0 {
+				t.Errorf("write during native IME composition delivered %v", vals)
+				return
+			}
+			send(w.view, "unmarkText")
+			if st, ok := h.TextState(); !ok || st.MarkStart >= 0 {
+				t.Errorf("expected composition cleared after unmarkText, got %+v", st)
+				return
+			}
+			send(el, "setAccessibilityValue:", nsString("after-unmark"))
+			drainAppQueue(a)
+			if vals, _ := h.drain(); !slices.Equal(vals, []string{"tf=after-unmark"}) {
+				t.Errorf("write after unmarkText delivered %v, want [tf=after-unmark]", vals)
+				return
+			}
+		})
+	})
+
+	// T4: both TextInputFocusHandler (incl. ActiveDescendantID) and !w.ime.drawn && liveNode.Focused guard composition.
+	t.Run("T4_DualPathCompositionGuard", func(t *testing.T) {
+		onAnyMain(t, func() {
+			// Path A: TextInputFocusHandler authoritative (even when !w.ime.drawn and node not directly Focused).
+			fh := newD4640FocusHandler(&fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}, "combo-ad")
+			a, w, cleanup := newD4640HeadlessWindow(t, fh)
+			defer cleanup()
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{{
+					ID: "list", Role: "listbox", Focused: true, ActiveDescendantID: "combo-ad", Checked: -1,
+					Children: []*platform.AXNode{
+						{ID: "combo-ad", Role: "combobox", Editable: true, Value: "x", Checked: -1, Actions: []string{"focus", "set_value"}},
+					},
+				}},
+			})
+			send(w.ax.nodes[axKey{id: "combo-ad"}].el, "setAccessibilityValue:", nsString("blocked-ad"))
+			drainAppQueue(a)
+			if vals, _ := fh.drain(); len(vals) != 0 {
+				t.Errorf("ActiveDescendant composition write delivered %v", vals)
+				return
+			}
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
+			// Path B: !w.ime.drawn && liveNode.Focused fallback without TextInputFocusHandler.
+			bh := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}}
+			a2, w2, cleanup2 := newD4640HeadlessWindow(t, bh)
+			defer cleanup2()
+			publishAXNow(w2, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf-fb", Role: "textfield", Value: "x", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			})
+			send(w2.ax.nodes[axKey{id: "tf-fb"}].el, "setAccessibilityValue:", nsString("blocked-fb"))
+			drainAppQueue(a2)
+			if vals, _ := bh.drain(); len(vals) != 0 {
+				t.Errorf("fallback focused composition write delivered %v", vals)
+				return
+			}
+		})
+	})
+
+	// T5: other-target composition does not block; stale w.ime.id is corrected by TextInputFocusHandler.
+	t.Run("T5_OtherTargetAndStaleIMEID", func(t *testing.T) {
+		onAnyMain(t, func() {
+			bh := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}}
+			a, w, cleanup := newD4640HeadlessWindow(t, bh)
+			defer cleanup()
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "x", Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			})
+			w.ime.drawn, w.ime.id = true, "other"
+			send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("allowed-other"))
+			drainAppQueue(a)
+			if vals, _ := bh.drain(); !slices.Equal(vals, []string{"tf=allowed-other"}) {
+				t.Errorf("other-target composition blocked tf: %v", vals)
+				return
+			}
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
+			fh := newD4640FocusHandler(&fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}, "other")
+			a2, w2, cleanup2 := newD4640HeadlessWindow(t, fh)
+			defer cleanup2()
+			publishAXNow(w2, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "x", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			})
+			w2.ime.drawn, w2.ime.id = true, "tf" // stale cached id
+			send(w2.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("allowed-stale"))
+			drainAppQueue(a2)
+			if vals, _ := fh.drain(); !slices.Equal(vals, []string{"tf=allowed-stale"}) {
+				t.Errorf("stale w.ime.id blocked tf despite TextInputFocusHandler: %v", vals)
+				return
+			}
+		})
+	})
+
+	// T6: anonymous empty ID, Secure, ReadOnly, Disabled, Busy, progressbar, disclosed, combobox, and no AXValueHandler.
+	t.Run("T6_RejectionAndCapabilityMatrix", func(t *testing.T) {
+		onAnyMain(t, func() {
+			h := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1}}
+			a, w, cleanup := newD4640HeadlessWindow(t, h)
+			defer cleanup()
+			anonTF := &platform.AXNode{ID: "", Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}}
+			anonCol := &platform.AXNode{ID: "", Role: "colorwell", Checked: -1, Actions: []string{"set_value"}}
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					anonTF,
+					anonCol,
+					{ID: "sec", Role: "textfield", Secure: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "ro", Role: "textfield", ReadOnly: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "dis", Role: "textfield", Disabled: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "busy", Role: "textfield", Busy: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "prog", Role: "progressbar", Checked: -1, Actions: []string{"set_value"}},
+					{ID: "disc", Role: "treeitem", Expanded: &closed, Checked: -1, Actions: []string{"expand", "collapse", "set_value"}},
+					{ID: "cb-no", Role: "combobox", Checked: -1},
+					{ID: "cb-yes", Role: "combobox", Checked: -1, Actions: []string{"set_value"}},
+				},
+			})
+			if axActionAllowed("set_value", anonTF) || axActionAllowed("set_value", &platform.AXNode{ID: "p", Role: "progressbar", Actions: []string{"set_value"}}) {
+				t.Errorf("axActionAllowed permitted anonymous empty ID or progressbar")
+				return
+			}
+			if axActionAllowed("unknown", anonTF) || axActionAllowed("set_value", nil) {
+				t.Errorf("axActionAllowed permitted unknown action or nil node")
+				return
+			}
+			matrix := []struct {
+				key          axKey
+				name         string
+				wantClass    objc.Class
+				wantSetValue bool
+				wantReg      bool
+			}{
+				{nodeKey(anonTF, axKey{}, 0), "anonTF", clsAXTextField, false, true},
+				{nodeKey(anonCol, axKey{}, 1), "anonCol", clsAXBase, false, false},
+				{axKey{id: "sec"}, "sec", clsAXElement, false, true},
+				{axKey{id: "ro"}, "ro", clsAXTextField, false, true},
+				{axKey{id: "dis"}, "dis", clsAXEditableText, true, true},
+				{axKey{id: "busy"}, "busy", clsAXEditableText, true, true},
+				{axKey{id: "prog"}, "prog", clsAXBase, false, false},
+				{axKey{id: "disc"}, "disc", clsAXDisclosable, false, true},
+				{axKey{id: "cb-no"}, "cb-no", clsAXBase, false, false},
+				{axKey{id: "cb-yes"}, "cb-yes", clsAXValue, true, true},
+			}
+			for _, tc := range matrix {
+				info := w.ax.nodes[tc.key]
+				if info == nil {
+					t.Errorf("%s missing from w.ax.nodes", tc.name)
+					return
+				}
+				if got := info.el.Class(); got != tc.wantClass {
+					t.Errorf("%s class = %s, want %s", tc.name, goString(send(objc.ID(got), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+					return
+				}
+				if got := info.classKind.hasSetValue(); got != tc.wantSetValue {
+					t.Errorf("%s classKind.hasSetValue() = %v, want %v", tc.name, got, tc.wantSetValue)
+					return
+				}
+				if info.inRegistry != tc.wantReg {
+					t.Errorf("%s inRegistry = %v, want %v", tc.name, info.inRegistry, tc.wantReg)
+					return
+				}
+				if info.inRegistry {
+					rec, ok := axLookup(info.el)
+					if !ok || rec.hasSetValue != info.classKind.hasSetValue() {
+						t.Errorf("%s registry hasSetValue = %v (ok=%v), want %v", tc.name, rec.hasSetValue, ok, info.classKind.hasSetValue())
+						return
+					}
+				}
+			}
+			for _, id := range []string{"dis", "busy"} {
+				send(w.ax.nodes[axKey{id: id}].el, "setAccessibilityValue:", nsString("nope"))
+			}
+			// Direct guard check for nil/invalid arg and synthetic empty-ID record.
+			cbYesEl := w.ax.nodes[axKey{id: "cb-yes"}].el
+			send(cbYesEl, "setAccessibilityValue:", objc.ID(0))
+			send(cbYesEl, "setAccessibilityValue:", send(class("NSArray"), "array"))
+			axEnqueueValue(axRecord{}, "no-win")
+			axSetValue(objc.ID(0x5678), 0, nsString("unregistered"))
+			fakeEl := objc.ID(0x1234)
+			axRegistry.Lock()
+			axRegistry.m[fakeEl] = axRecord{win: w, id: "", hasSetValue: true}
+			axRegistry.Unlock()
+			axSetValue(fakeEl, 0, nsString("empty-id"))
+			axRegistry.Lock()
+			delete(axRegistry.m, fakeEl)
+			axRegistry.Unlock()
+
+			// Non-editable combobox with set_value succeeds.
+			send(cbYesEl, "setAccessibilityValue:", nsString("Pick"))
+			drainAppQueue(a)
+			if vals, _ := h.drain(); !slices.Equal(vals, []string{"cb-yes=Pick"}) {
+				t.Errorf("T6 values = %v, want [cb-yes=Pick]", vals)
+				return
+			}
+			// Verify axLiveNode and axActionLive accept valid target and reject zero elemID.
+			info := w.ax.nodes[axKey{id: "cb-yes"}]
+			if rec, ok := axLookup(info.el); !ok || !w.axActionLive(rec.target, "set_value") {
+				t.Errorf("axActionLive rejected valid cb-yes target")
+				return
+			}
+			if _, ok := w.axLiveNode(axActionTarget{key: axKey{id: "cb-yes"}, el: info.el, elemID: 0}, "set_value"); ok {
+				t.Errorf("axLiveNode accepted zero elemID")
+				return
+			}
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
+			// Handler without AXValueHandler must not invoke TargetIsComposing.
+			nh := &d4640NoAXValueHandler{}
+			a2, w2, cleanup2 := newD4640HeadlessWindow(t, nh)
+			defer cleanup2()
+			publishAXNow(w2, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				},
+			})
+			send(w2.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("skip"))
+			drainAppQueue(a2)
+			if nh.focusCalls != 0 || nh.stateCalls != 0 {
+				t.Errorf("no-AXValueHandler called TargetIsComposing: focus=%d state=%d", nh.focusCalls, nh.stateCalls)
+				return
+			}
+		})
+	})
+
+	// T7: slider/spinbutton/ranged finite numbers (-0.0 -> "0") and spinbutton composition guard.
+	t.Run("T7_RangeControlsAndSpinbuttonIME", func(t *testing.T) {
+		onAnyMain(t, func() {
+			h := &d4640BaseHandler{doc: &fakeDoc{text: "3", caret: 1}}
+			a, w, cleanup := newD4640HeadlessWindow(t, h)
+			defer cleanup()
+			minV, maxV := 0.0, 10.0
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "sl", Role: "slider", Value: "1", Min: &minV, Max: &maxV, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
+					{ID: "sp", Role: "spinbutton", Value: "2", Min: &minV, Max: &maxV, Focused: true, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
+					{ID: "rg", Role: "group", Value: "1", Min: &minV, Max: &maxV, Checked: -1, Actions: []string{"set_value"}},
+				},
+			})
+			slEl := w.ax.nodes[axKey{id: "sl"}].el
+			spEl := w.ax.nodes[axKey{id: "sp"}].el
+			rgEl := w.ax.nodes[axKey{id: "rg"}].el
+			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
+			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", 7.5))
+			send(slEl, "setAccessibilityValue:", nsString("3.25"))
+			for _, bad := range []string{"abc", "", "NaN", "Inf", "-Inf"} {
+				send(slEl, "setAccessibilityValue:", nsString(bad))
+			}
+			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.NaN()))
+			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Inf(1)))
+			send(spEl, "setAccessibilityValue:", nsString("4"))
+			send(rgEl, "setAccessibilityValue:", nsString("abc"))
+			send(rgEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
+			send(rgEl, "setAccessibilityValue:", nsString("5"))
+			drainAppQueue(a)
+			want := []string{"sl=0", "sl=7.5", "sl=3.25", "sp=4", "rg=0", "rg=5"}
+			if vals, _ := h.drain(); !slices.Equal(vals, want) {
+				t.Errorf("T7 values = %v, want %v", vals, want)
+				return
+			}
+			// Spinbutton composition guard via !w.ime.drawn && liveNode.Focused.
+			h.doc.preedit, h.doc.preeditCaret = "5", 1
+			send(spEl, "setAccessibilityValue:", nsString("9"))
+			drainAppQueue(a)
+			if vals, _ := h.drain(); len(vals) != 0 {
+				t.Errorf("spinbutton composition write delivered %v", vals)
+				return
+			}
+		})
+	})
+
+	// T8: reentrancy safepoint (a.running=true), staged drift, duplicate ID, repeated ptr, cycle, 513-depth, ABA elemID.
+	t.Run("T8_ReentrancyAndStagedTreeGuards", func(t *testing.T) {
+		runCloseReentry := func(name string, inFocus bool) {
+			t.Helper()
+			onAnyMain(t, func() {
+				var a *app
+				var w *window
+				var depthInside int
+				var destroyedInside, pendingInside bool
+				fh := newD4640FocusHandler(&fakeDoc{text: "a", caret: 1}, "other")
+				trigger := func() {
+					depthInside = a.callbackDepth
+					w.Close()
+					pendingInside = w.destroyPending
+					a.reclaimPendingDestroys()
+					destroyedInside = w.destroyed
+				}
+				if inFocus {
+					fh.onFocus = func(string) { trigger() }
+				} else {
+					fh.focusedID = "tf"
+					fh.onState = trigger
+				}
+				var cleanup func()
+				a, w, cleanup = newD4640HeadlessWindow(t, fh)
+				a.running = true
+				defer func() {
+					a.running = false
+					a.reclaimPendingDestroys()
+					cleanup()
+				}()
+				publishAXNow(w, &platform.AXNode{
+					Role: "window", Checked: -1,
+					Children: []*platform.AXNode{
+						{ID: "tf", Role: "textfield", Value: "a", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+					},
+				})
+				send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("reentry"))
+				drainAppQueue(a)
+				if depthInside <= 0 || !pendingInside || destroyedInside || a.callbackDepth != 0 {
+					t.Errorf("%s safepoint mismatch: depthInside=%d pending=%v destroyed=%v depthAfter=%d",
+						name, depthInside, pendingInside, destroyedInside, a.callbackDepth)
+					return
+				}
+				if vals, _ := fh.drain(); len(vals) != 0 {
+					t.Errorf("%s delivered %v after synchronous Close", name, vals)
+					return
+				}
+			})
+		}
+		runCloseReentry("close_in_TextInputFocused", true)
+		runCloseReentry("close_in_TextState", false)
+
+		// Synchronous SetAccessibility negative trees & ABA rebuild during TargetIsComposing.
+		shared := &platform.AXNode{ID: "tf", Role: "textfield", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}}
+		cycA := &platform.AXNode{ID: "cycA", Role: "group", Checked: -1}
+		cycB := &platform.AXNode{ID: "cycB", Role: "group", Checked: -1, Children: []*platform.AXNode{cycA}}
+		cycA.Children = []*platform.AXNode{cycB, {ID: "tf", Role: "textfield", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}}}
+		cases := []struct {
+			name   string
+			mutate func(*window)
+			want   []string
+		}{
+			{"staged_benign_value_change", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "updated", Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, []string{"tf=drift"}},
+			{"staged_readonly", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", ReadOnly: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, nil},
+			{"staged_busy", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Busy: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, nil},
+			{"staged_modal", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Modal: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, nil},
+			{"staged_removed", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1})
+			}, nil},
+			{"staged_duplicate_id", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}},
+					{ID: "tf", Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, nil},
+			{"staged_repeated_ptr", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{shared, shared}})
+			}, nil},
+			{"staged_cycle", func(w *window) {
+				w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{cycA}})
+			}, nil},
+			{"staged_depth_513", func(w *window) {
+				w.SetAccessibility(buildDeepAXChain(513, "tf"))
+			}, nil},
+			{"aba_recreated_elemID", func(w *window) {
+				publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1})
+				publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tf", Role: "textfield", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}},
+				}})
+			}, nil},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				onAnyMain(t, func() {
+					var w *window
+					fh := newD4640FocusHandler(&fakeDoc{text: "a", caret: 1}, "other")
+					fh.onFocus = func(string) { tc.mutate(w) }
+					var a *app
+					var cleanup func()
+					a, w, cleanup = newD4640HeadlessWindow(t, fh)
+					defer cleanup()
+					publishAXNow(w, &platform.AXNode{
+						Role: "window", Checked: -1,
+						Children: []*platform.AXNode{
+							{ID: "tf", Role: "textfield", Value: "a", Checked: -1, Actions: []string{"focus", "set_value"}},
+						},
+					})
+					send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("drift"))
+					drainAppQueue(a)
+					if vals, _ := fh.drain(); !slices.Equal(vals, tc.want) {
+						t.Errorf("%s delivered %v, want %v", tc.name, vals, tc.want)
+						return
+					}
+				})
+			})
+		}
+	})
+}
+
+func TestGUIAXSetValueD4640NativeIMEAndControls(t *testing.T) {
+	useDefaultAccessibility(t)
+	requireGUI(t)
+	loadTextInputTest()
+	rec := &axValueRecorder{}
+	rec.doc = &fakeDoc{text: "init", caret: 4, x: 20, y: 40}
+	w := openAXValueWindow(t, "ambi ax d4640", 420, 320, rec)
+	closed := false
+	minV, maxV := 0.0, 10.0
+	anonTF := &platform.AXNode{ID: "", Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}}
+	tree := &platform.AXNode{
+		Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tf", Role: "textfield", Label: "TF", Value: "init", Focused: true, X: 10, Y: 10, W: 200, H: 24, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "ta", Role: "textfield", Label: "TA", Multiline: true, Value: "a", X: 10, Y: 40, W: 200, H: 40, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "sb", Role: "searchbox", Label: "SB", Value: "b", X: 10, Y: 90, W: 200, H: 24, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "so", Role: "textfield", Label: "SO", Value: "c", X: 10, Y: 120, W: 200, H: 24, Checked: -1, Actions: []string{"set_value"}},
+			{ID: "ec", Role: "combobox", Label: "EC", Editable: true, Value: "d", X: 10, Y: 150, W: 200, H: 24, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "cb-ro", Role: "combobox", Label: "CBRO", Value: "e", X: 10, Y: 180, W: 120, H: 24, Checked: -1},
+			{ID: "cb-rw", Role: "combobox", Label: "CBRW", Value: "f", X: 140, Y: 180, W: 120, H: 24, Checked: -1, Actions: []string{"set_value"}},
+			{ID: "sl", Role: "slider", Label: "SL", Value: "1", Min: &minV, Max: &maxV, X: 10, Y: 210, W: 160, H: 20, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
+			{ID: "sp", Role: "spinbutton", Label: "SP", Value: "2", Min: &minV, Max: &maxV, X: 180, Y: 210, W: 80, H: 24, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
+			{ID: "sec", Role: "textfield", Secure: true, X: 10, Y: 240, W: 120, H: 24, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "ro", Role: "textfield", ReadOnly: true, X: 140, Y: 240, W: 120, H: 24, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "prog", Role: "progressbar", X: 10, Y: 270, W: 120, H: 16, Checked: -1, Actions: []string{"set_value"}},
+			{ID: "disc", Role: "treeitem", Expanded: &closed, X: 140, Y: 270, W: 120, H: 20, Checked: -1, Actions: []string{"expand", "collapse", "set_value"}},
+			anonTF,
+		},
+	}
+
+	onMain(t, func() {
+		w.SetTextInput(drawnInput("tf"))
+		rec.takeLog()
+		publishAXNow(w, tree)
+
+		for id, want := range map[string]objc.Class{
+			"cb-ro": clsAXBase,
+			"cb-rw": clsAXValue,
+			"sec":   clsAXElement,
+			"ro":    clsAXTextField,
+			"prog":  clsAXBase,
+			"disc":  clsAXDisclosable,
+		} {
+			if got := w.ax.nodes[axKey{id: id}].el.Class(); got != want {
+				t.Errorf("%s class = %s, want %s", id, goString(send(objc.ID(got), "className")), goString(send(objc.ID(want), "className")))
+			}
+		}
+		if got := w.ax.nodes[nodeKey(anonTF, axKey{}, len(tree.Children)-1)].el.Class(); got != clsAXTextField {
+			t.Errorf("anonTF class = %s, want AmbiPlatformAXTextField", goString(send(objc.ID(got), "className")))
+		}
+
+		// Native IME composition on focused tf blocks tf while unfocused controls remain writable.
+		setMarked(w, nsString("ni"), nsRange{Location: 2}, noRange)
+		send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("blocked"))
+		for _, id := range []string{"ta", "sb", "so", "ec", "cb-rw"} {
+			send(w.ax.nodes[axKey{id: id}].el, "setAccessibilityValue:", nsString("ok-"+id))
+		}
+		send(w.ax.nodes[axKey{id: "sl"}].el, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
+		send(w.ax.nodes[axKey{id: "sp"}].el, "setAccessibilityValue:", nsString("bad"))
+		send(w.ax.nodes[axKey{id: "sp"}].el, "setAccessibilityValue:", nsString("6"))
+	})
+	onMain(t, func() {})
+	if _, vals := rec.drainActionsAndValues(); !slices.Equal(vals, []string{
+		"ta=ok-ta", "sb=ok-sb", "so=ok-so", "ec=ok-ec", "cb-rw=ok-cb-rw", "sl=0", "sp=6",
+	}) {
+		t.Fatalf("during native IME composition values = %v", vals)
+	}
+
+	onMain(t, func() {
+		send(w.view, "unmarkText")
+		send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("after-unmark"))
+	})
+	onMain(t, func() {})
+	if _, vals := rec.drainActionsAndValues(); !slices.Equal(vals, []string{"tf=after-unmark"}) {
+		t.Fatalf("after unmarkText values = %v, want [tf=after-unmark]", vals)
 	}
 }

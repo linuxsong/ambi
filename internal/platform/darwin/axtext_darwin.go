@@ -29,9 +29,12 @@ import (
 //
 // An editable field (one with set_value) is an
 // AmbiPlatformAXEditableTextField, whose value, selected text and selection
-// are settable like an editable NSTextView's: setting them only enqueues
-// the change for the focused Drawn field (axTextSet), other fields ignore
-// it. AppKit tells other processes an attribute is settable when the
+// are settable like an editable NSTextView's. Whole-value writes
+// (setAccessibilityValue:) route through axSetValue and
+// platform.AXValueHandler.AXSetValue without requiring focus while guarding
+// against active IME composition on the same target. Selection and selected-
+// text writes still route through axTextSet and edit only the focused Drawn
+// field. AppKit tells other processes an attribute is settable when the
 // element's class implements its setter, whatever
 // isAccessibilitySelectorAllowed: answers, so a read-only field's class
 // has none.
@@ -205,13 +208,7 @@ var axTextMethods = []axMethod{
 // axEditableTextMethods are AmbiPlatformAXEditableTextField's setters, as
 // axTextMethods.
 var axEditableTextMethods = []axMethod{
-	{"setAccessibilityValue:", "v24@0:8@16", func(self objc.ID, _ objc.SEL, v objc.ID) {
-		if s, ok := axStringArg(v); ok {
-			axTextSet(self, func(w *window, st platform.TextState) {
-				w.h.ReplaceText(0, len(st.Text), s)
-			})
-		}
-	}},
+	{"setAccessibilityValue:", "v24@0:8@16", axSetValue},
 	{"setAccessibilitySelectedText:", "v24@0:8@16", func(self objc.ID, _ objc.SEL, v objc.ID) {
 		if s, ok := axStringArg(v); ok {
 			axTextSet(self, func(w *window, st platform.TextState) {

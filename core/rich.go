@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
@@ -1148,4 +1149,444 @@ func markTextLinkVisualDirty(t *treeStore, n *RenderNode, includeSummary bool) {
 
 func isLinkSemanticNode(n *RenderNode) bool {
 	return n != nil && (n.kind == kindTextLink || exportSemanticRole(n) == RoleLink)
+}
+
+func isPrivateRichText(n *RenderNode) bool {
+	return n.kind == kindText &&
+		n.flags&flagPrivate != 0 &&
+		n.flags&flagRedacted == 0 &&
+		n.cold != nil &&
+		n.cold.text != nil &&
+		n.cold.text.rich != nil
+}
+
+func linkNodeForSpan(n *RenderNode, sp TextSpan) *RenderNode {
+	if !sp.isLink() {
+		return nil
+	}
+	ord := sp.extra.link.child
+	if ord < 0 || ord >= len(n.children) {
+		return nil
+	}
+	return n.children[ord]
+}
+
+func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, nodeTheme *Theme) {
+	if !focusRingVisibleFor(n, nodeTheme, p.focusVisible()) || n.cold == nil || n.cold.textLink == nil {
+		return
+	}
+	focusCol := toSceneColor(nodeTheme.Focus.Resolve(nodeTheme))
+	for _, r := range n.cold.textLink.hits {
+		if r.Empty() {
+			continue
+		}
+		sc.AddQuad(scene.Quad{
+			Bounds:      toSceneRect(expandRect(r, focusRingWidth)),
+			BorderColor: focusCol,
+			BorderWidth: focusRingWidth,
+		})
+	}
+}
+
+func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, richPaintExtent Rect) {
+	redactLogical := n.bounds.Union(richPaintExtent)
+	focusVis := p.focusVisible()
+	for _, ch := range n.children {
+		if ch == nil || ch.kind != kindTextLink || ch.flags&(flagDead|flagHidden) != 0 {
+			continue
+		}
+		if !focusRingVisibleFor(ch, nodeTheme, focusVis) || ch.cold == nil || ch.cold.textLink == nil {
+			continue
+		}
+		for _, r := range ch.cold.textLink.hits {
+			if !r.Empty() {
+				redactLogical = redactLogical.Union(expandRect(r, focusRingWidth))
+			}
+		}
+	}
+	emitPrivateRichRedact(sc, redactLogical)
+}
+
+func emitPrivateRichRedact(sc *scene.Scene, redactLogical Rect) {
+	clipped := redactLogical.Intersect(fromSceneRect(sc.CurrentClip()))
+	if clipped.Empty() {
+		return
+	}
+	xf := sc.Transform()
+	defer sc.SetTransform(xf)
+	sc.SetTransform(scene.Identity)
+	sc.AddQuad(scene.Quad{
+		Bounds: xf.Rect(toSceneRect(clipped)).Inset(-1),
+		Fill:   scene.Color{A: 0},
+		Redact: true,
+	})
+}
+
+func (p *framePipeline) paintRichTextNode(
+	sc *scene.Scene,
+	n *RenderNode,
+	tc *textCold,
+	scale float32,
+	contentX, contentY, availW float32,
+) Rect {
+	invScale := 1 / scale
+	visClip := fromSceneRect(sc.CurrentClip())
+	if visClip.Empty() {
+		return Rect{}
+	}
+	// Pass 1: paint inline decoration boxes across all lines before any glyphs.
+	extent := paintRichBoxes(sc, tc, contentX, contentY, availW, invScale, visClip)
+
+	// Pass 2: paint glyphs (with per-size greeking) and decorations line by line.
+	focusVis := p.focusVisible()
+	xfScale := sc.Transform().Scale
+	for li := range tc.para.Lines {
+		line := &tc.para.Lines[li]
+		lineExt := paintRichLine(sc, n, tc, line, contentX, contentY, availW, invScale, xfScale, visClip, focusVis)
+		extent = extent.Union(lineExt)
+	}
+	return extent
+}
+
+func paintRichBoxes(
+	sc *scene.Scene,
+	tc *textCold,
+	contentX, contentY, availW, invScale float32,
+	visClip Rect,
+) Rect {
+	rc := tc.rich
+	if !rc.hasVisibleBox {
+		return Rect{}
+	}
+	spans := rc.spans
+	resolved := rc.resolved
+	padMargin := rc.maxBoxPadY + rc.maxBoxBorderW
+	var segBuf [16]text.RunSegment
+	segs := segBuf[:0]
+	var extent Rect
+	for li := range tc.para.Lines {
+		line := &tc.para.Lines[li]
+		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		if lineTop+lineH+padMargin < visClip.Y || lineTop-padMargin > visClip.Y+visClip.Height {
+			continue
+		}
+		segs = tc.para.AppendRunSegments(segs[:0], li)
+		for _, sg := range segs {
+			extent = extent.Union(paintRichBoxSegment(sc, sg, spans, resolved, originX, lineTop, lineH, invScale))
+		}
+	}
+	return extent
+}
+
+func paintRichBoxSegment(
+	sc *scene.Scene,
+	sg text.RunSegment,
+	spans []TextSpan,
+	resolved []resolvedSpanVisual,
+	originX, lineTop, lineH, invScale float32,
+) Rect {
+	if sg.Run < 0 || sg.Run >= len(spans) || sg.Run >= len(resolved) {
+		return Rect{}
+	}
+	rv := resolved[sg.Run]
+	if !rv.hasBg && !rv.hasBorder {
+		return Rect{}
+	}
+	bx := spans[sg.Run].box()
+	boxRect := Rect{
+		X:      originX + sg.Left*invScale,
+		Y:      lineTop - bx.padY,
+		Width:  (sg.Right - sg.Left) * invScale,
+		Height: lineH + 2*bx.padY,
+	}
+	if boxRect.Empty() {
+		return Rect{}
+	}
+	r := bx.radius
+	radii := [4]float32{r, r, r, r}
+	if sg.OpenLeft {
+		radii[0] = 0
+		radii[3] = 0
+	}
+	if sg.OpenRight {
+		radii[1] = 0
+		radii[2] = 0
+	}
+	q := scene.Quad{
+		Bounds: toSceneRect(boxRect),
+		Radii:  radii,
+	}
+	if rv.hasBg {
+		q.Fill = toSceneColor(rv.bgColor)
+	}
+	if !rv.hasBorder {
+		sc.AddQuad(q)
+		return boxRect
+	}
+	bw := bx.borderWidth
+	q.BorderColor = toSceneColor(rv.borderColor)
+	if sg.OpenLeft || sg.OpenRight {
+		widths := [4]float32{bw, bw, bw, bw}
+		if sg.OpenLeft {
+			widths[3] = 0
+		}
+		if sg.OpenRight {
+			widths[1] = 0
+		}
+		sc.AddBorderQuad(q, widths)
+	} else {
+		q.BorderWidth = bw
+		sc.AddQuad(q)
+	}
+	return expandRect(boxRect, bw)
+}
+
+func glyphLogicalSize(glyphSizePx, invScale, fallback float32) float32 {
+	sz := glyphSizePx * invScale
+	if sz > 0 && isFinite(sz) {
+		return sz
+	}
+	if fallback > 0 && isFinite(fallback) {
+		return fallback
+	}
+	return defaultFontSize
+}
+
+func resolveRichRunPaintStyle(n *RenderNode, tc *textCold, run int, focusVis bool) (col scene.Color, ul UnderlineStyle, strike bool) {
+	rc := tc.rich
+	if run < 0 || run >= len(rc.spans) || run >= len(rc.resolved) {
+		return toSceneColor(tc.color), tc.underline, false
+	}
+	sp := rc.spans[run]
+	rv := rc.resolved[run]
+	linkNode := linkNodeForSpan(n, sp)
+	linkDisabled := linkNode != nil && linkNode.flags&flagDisabled != 0
+	linkHot := linkNode != nil && !linkDisabled &&
+		(linkNode.flags&(flagHasHover|flagHasActive) != 0 || (linkNode.flags&flagHasFocus != 0 && focusVis))
+
+	var resolvedCol ResolvedColor
+	switch {
+	case linkDisabled:
+		resolvedCol = tc.color
+	case rv.hasTextColor:
+		resolvedCol = rv.textColor
+	case linkHot:
+		resolvedCol = rc.linkHoverColor
+	case linkNode != nil:
+		resolvedCol = rc.accentColor
+	default:
+		resolvedCol = tc.color
+	}
+	if linkHot {
+		ul = UnderlineSolid
+	} else {
+		ul = rv.underline
+	}
+	return toSceneColor(resolvedCol), ul, sp.flags&spanFlagStrike != 0
+}
+
+func glyphSliceSpanX(slice []text.Glyph, originX, invScale float32) (minX, maxX float32) {
+	g0 := slice[0]
+	x0 := originX + g0.X*invScale
+	x1 := x0 + g0.Advance*invScale
+	minX, maxX = min(x0, x1), max(x0, x1)
+	for _, g := range slice[1:] {
+		gx0 := originX + g.X*invScale
+		gx1 := gx0 + g.Advance*invScale
+		minX = min(minX, min(gx0, gx1))
+		maxX = max(maxX, max(gx0, gx1))
+	}
+	return minX, maxX
+}
+
+func paintRichGreekSlice(sc *scene.Scene, slice []text.Glyph, originX, baseY, invScale, logicalSize float32, col scene.Color) Rect {
+	minX, maxX := glyphSliceSpanX(slice, originX, invScale)
+	if maxX <= minX {
+		return Rect{}
+	}
+	barCol := col
+	barCol.A *= 0.5
+	bar := Rect{
+		X:      minX,
+		Y:      baseY - 0.5*logicalSize,
+		Width:  maxX - minX,
+		Height: 0.4 * logicalSize,
+	}
+	sc.AddQuad(scene.Quad{Bounds: toSceneRect(bar), Fill: barCol})
+	return bar
+}
+
+func stripEllipsisGlyphs(slice []text.Glyph, lineEnd int) []text.Glyph {
+	for len(slice) > 0 && slice[0].Cluster >= lineEnd {
+		slice = slice[1:]
+	}
+	for len(slice) > 0 && slice[len(slice)-1].Cluster >= lineEnd {
+		slice = slice[:len(slice)-1]
+	}
+	return slice
+}
+
+func paintRichGlyphSlice(
+	sc *scene.Scene,
+	line *text.Line,
+	slice []text.Glyph,
+	originX, lineTop, lineH, baseY, invScale, hostFontSize float32,
+	visClip Rect,
+	col scene.Color,
+	ul UnderlineStyle,
+	strike bool,
+) Rect {
+	logicalSize := glyphLogicalSize(slice[0].Size, invScale, hostFontSize)
+	clipMargin := max(logicalSize, (line.Ascent+line.Descent)*invScale)
+	clipL := visClip.X - clipMargin
+	clipR := visClip.X + visClip.Width + clipMargin
+
+	buf := sc.GlyphBufferN(len(slice))
+	for _, g := range slice {
+		gx := originX + g.X*invScale
+		gxEnd := gx + g.Advance*invScale
+		if max(gx, gxEnd) < clipL || min(gx, gxEnd) > clipR {
+			continue
+		}
+		buf = append(buf, scene.Glyph{
+			Key: scene.GlyphKey{
+				Face:  g.Face,
+				Glyph: g.ID,
+				Size:  g.Size * invScale,
+			},
+			X:     gx,
+			Y:     baseY + g.Y*invScale,
+			Color: col,
+		})
+	}
+	if len(buf) > 0 {
+		sc.AddGlyphs(buf)
+	}
+
+	sliceMinX, sliceMaxX := glyphSliceSpanX(slice, originX, invScale)
+	inkX0 := min(originX+line.InkLeft*invScale, sliceMinX)
+	inkX1 := max(originX+line.InkRight*invScale, sliceMaxX)
+	inkY0 := min(lineTop, baseY-line.Ascent*invScale)
+	inkY1 := max(lineTop+lineH, baseY+line.Descent*invScale)
+	extent := Rect{X: inkX0, Y: inkY0, Width: max(inkX1-inkX0, 0), Height: max(inkY1-inkY0, 0)}
+
+	if ul == UnderlineNone && !strike {
+		return extent
+	}
+	dec := stripEllipsisGlyphs(slice, line.End)
+	if len(dec) == 0 {
+		return extent
+	}
+	decMinX, decMaxX := glyphSliceSpanX(dec, originX, invScale)
+	if decMaxX <= decMinX {
+		return extent
+	}
+	decSize := glyphLogicalSize(dec[0].Size, invScale, hostFontSize)
+	if ul != UnderlineNone {
+		ulRect := paintTextUnderlineClipped(sc, originX, line.GlyphLeft*invScale, decMinX, decMaxX, baseY, decSize, ul, col, visClip)
+		extent = extent.Union(ulRect)
+	}
+	if strike {
+		visStart := max(decMinX, visClip.X)
+		visEnd := min(decMaxX, visClip.X+visClip.Width)
+		if visEnd > visStart {
+			thickness := max(1, decSize/14)
+			sr := Rect{X: visStart, Y: baseY - 0.3*decSize, Width: visEnd - visStart, Height: thickness}
+			sc.AddQuad(scene.Quad{Bounds: toSceneRect(sr), Fill: col})
+			extent = extent.Union(sr)
+		}
+	}
+	return extent
+}
+
+func paintTextUnderlineClipped(
+	sc *scene.Scene,
+	originX, glyphLeftLogical, minX, maxX, baseY, logicalSize float32,
+	style UnderlineStyle,
+	col scene.Color,
+	visClip Rect,
+) Rect {
+	thickness := max(1, logicalSize/14)
+	y := baseY + max(1.5, logicalSize*0.12)
+	visStart := max(minX, visClip.X)
+	visEnd := min(maxX, visClip.X+visClip.Width)
+	if visEnd <= visStart {
+		return Rect{}
+	}
+	if style == UnderlineSolid {
+		r := Rect{X: visStart, Y: y, Width: visEnd - visStart, Height: thickness}
+		sc.AddQuad(scene.Quad{Bounds: toSceneRect(r), Fill: col})
+		return r
+	}
+	var dash, step float32
+	switch style {
+	case UnderlineDotted:
+		dash, step = thickness, thickness*2.5
+	case UnderlineDashed:
+		dash, step = thickness*4, thickness*6
+	default:
+		return Rect{}
+	}
+	phaseOrigin := originX + glyphLeftLogical
+	kStart := int64(math.Floor(float64(visStart-phaseOrigin) / float64(step)))
+	kEnd := int64(math.Ceil(float64(visEnd-phaseOrigin) / float64(step)))
+	for k := kStart; k <= kEnd; k++ {
+		segL := float32(float64(phaseOrigin) + float64(k)*float64(step))
+		cl := max(segL, visStart)
+		cr := min(segL+dash, visEnd)
+		if cr > cl {
+			sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: cl, Y: y, W: cr - cl, H: thickness}, Fill: col})
+		}
+	}
+	return Rect{X: visStart, Y: y, Width: visEnd - visStart, Height: thickness}
+}
+
+func paintRichLine(
+	sc *scene.Scene,
+	n *RenderNode,
+	tc *textCold,
+	line *text.Line,
+	contentX, contentY, availW, invScale, xfScale float32,
+	visClip Rect,
+	focusVis bool,
+) Rect {
+	if len(line.Glyphs) == 0 {
+		return Rect{}
+	}
+	originX, lineTop, lineH, baseY := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	margin := 2 * max(tc.fontSize, (line.Ascent+line.Descent)*invScale)
+	if lineTop+lineH+margin < visClip.Y || lineTop-margin > visClip.Y+visClip.Height {
+		return Rect{}
+	}
+
+	var extent Rect
+	glyphs := line.Glyphs
+	for i := 0; i < len(glyphs); {
+		g0 := glyphs[i]
+		sz0 := glyphLogicalSize(g0.Size, invScale, tc.fontSize)
+		greek0 := sz0*xfScale < 2
+		run0 := g0.Run
+		j := i + 1
+		for j < len(glyphs) && glyphs[j].Run == run0 {
+			szJ := glyphLogicalSize(glyphs[j].Size, invScale, tc.fontSize)
+			greekJ := szJ*xfScale < 2
+			if greekJ != greek0 || (greek0 && szJ != sz0) {
+				break
+			}
+			j++
+		}
+		slice := glyphs[i:j]
+		i = j
+
+		col, ul, strike := resolveRichRunPaintStyle(n, tc, run0, focusVis)
+		if col.A <= 0 {
+			continue
+		}
+		if greek0 {
+			extent = extent.Union(paintRichGreekSlice(sc, slice, originX, baseY, invScale, sz0, col))
+		} else {
+			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, tc.fontSize, visClip, col, ul, strike))
+		}
+	}
+	return extent
 }

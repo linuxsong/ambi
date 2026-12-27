@@ -472,6 +472,8 @@ type fakeVulkanState struct {
 	failLoadDevice           error
 	failCreatePool           int32
 	failAllocCB              int32
+	failAllocCBN             int
+	allocCBCalls             int
 	failBeginCB              int32
 	failEndCB                int32
 	failWaitIdle             int32
@@ -1063,7 +1065,8 @@ func (f *fakeVulkanState) destroyCommandPool(_ uintptr, _ uint64) {
 }
 
 func (f *fakeVulkanState) allocateCommandBuffers(_, _, outCBAddr uintptr) int32 {
-	if f.failAllocCB != 0 {
+	f.allocCBCalls++
+	if f.failAllocCB != 0 && (f.failAllocCBN == 0 || f.allocCBCalls == f.failAllocCBN) {
 		return f.failAllocCB
 	}
 	*(*uintptr)(addrToUnsafePtr(outCBAddr)) = uintptr(f.nextObjHandle())

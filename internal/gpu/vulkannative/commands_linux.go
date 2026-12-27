@@ -1356,10 +1356,8 @@ func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cm
 	if wsiTarget != nil {
 		acqSlot := &wsiTarget.bundle.acquireSlots[wsiTarget.slotIndex]
 		acqSlot.waitSeq = nextSeq
-		wsiTarget.bundle.lastDrawSeq = nextSeq
 		if af := wsiTarget.surface.acquired; af != nil && af.tex == wsiTarget.tex {
 			af.disposition = acquireSubmitted
-			af.submitSeq = nextSeq
 		}
 	}
 

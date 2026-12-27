@@ -298,6 +298,31 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 		if !slices.Equal(caps.AlphaModes, []webgpu.AlphaMode{webgpu.AlphaModeAuto, webgpu.AlphaModeOpaque}) {
 			t.Fatalf("opaque-only alphaModes=%v", caps.AlphaModes)
 		}
+		// Inherit only (no OPAQUE/PRE_MULTIPLIED/POST_MULTIPLIED): Auto maps to INHERIT, Opaque rejected.
+		fake.surfaceCaps.supportedCompositeAlpha = vkCompositeAlphaInheritBitKHR
+		caps = dev.SurfaceCapabilities(surf)
+		if !slices.Equal(caps.AlphaModes, []webgpu.AlphaMode{webgpu.AlphaModeAuto}) {
+			t.Fatalf("inherit-only alphaModes=%v, want [Auto]", caps.AlphaModes)
+		}
+		fake.surfaceFormats = []vkSurfaceFormatKHR{
+			{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+		}
+		fake.surfaceCaps.currentExtent = vkExtent2D{width: 32, height: 32}
+		fake.observedSwapchainInfos = nil
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 32, Height: 32, AlphaMode: webgpu.AlphaModeAuto,
+		})
+		if dev.Fault() != nil || len(fake.observedSwapchainInfos) != 1 || fake.observedSwapchainInfos[0].compositeAlpha != vkCompositeAlphaInheritBitKHR {
+			t.Fatalf("inherit-only ConfigureSurface(Auto) failed: fault=%v infos=%+v", dev.Fault(), fake.observedSwapchainInfos)
+		}
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 32, Height: 32, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		if dev.Fault() == nil {
+			t.Fatal("expected failValidation for AlphaModeOpaque on inherit-only surface")
+		}
+		resetDeviceHealthyForTest(dev)
+		dev.UnconfigureSurface(surf)
 		// Neither opaque nor inherit -> zero caps.
 		fake.surfaceCaps.supportedCompositeAlpha = 0
 		if got := dev.SurfaceCapabilities(surf); got.Formats != nil {
@@ -514,6 +539,68 @@ func TestCurrentTextureRecoveryAcquireSlotsAndDetachedGuards(t *testing.T) {
 		}
 		if tex, st := dev.CurrentTexture(surf); tex != 0 || st != webgpu.SurfaceStatusLost || dev.Fault() != nil {
 			t.Fatalf("lost CurrentTexture = (%d, %d, fault=%v)", tex, st, dev.Fault())
+		}
+	})
+
+	t.Run("recovery_caps_mismatch_returns_lost_without_faulting_device", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(f *fakeVulkanState)
+		}{
+			{
+				name:   "missing_fifo",
+				mutate: func(f *fakeVulkanState) { f.surfacePresentModes = []uint32{0} },
+			},
+			{
+				name: "missing_format",
+				mutate: func(f *fakeVulkanState) {
+					f.surfaceFormats = []vkSurfaceFormatKHR{{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR}}
+				},
+			},
+			{
+				name:   "missing_usage",
+				mutate: func(f *fakeVulkanState) { f.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit },
+			},
+			{
+				name:   "missing_alpha",
+				mutate: func(f *fakeVulkanState) { f.surfaceCaps.supportedCompositeAlpha = vkCompositeAlphaInheritBitKHR },
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWSIVulkan(2)
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testXlibTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				fake.surfaceCaps.currentExtent = vkExtent2D{width: 64, height: 64}
+				dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+					Format:    webgpu.TextureFormatBGRA8Unorm,
+					Usage:     webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+					Width:     64,
+					Height:    64,
+					AlphaMode: webgpu.AlphaModeOpaque,
+				})
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+				if s.state != surfaceReady || s.activeBundle == nil {
+					t.Fatalf("expected ready before recovery mismatch test, state=%d", s.state)
+				}
+				s.state = surfaceNeedRecreate
+				tc.mutate(fake)
+				tex, st := dev.CurrentTexture(surf)
+				if tex != 0 || st != webgpu.SurfaceStatusLost || s.state != surfaceLost || s.activeBundle != nil {
+					t.Fatalf("%s: got (tex=%d st=%d state=%d bundle=%v), want Lost without bundle", tc.name, tex, st, s.state, s.activeBundle)
+				}
+				if dev.Fault() != nil || dev.DeviceLost() {
+					t.Fatalf("%s poisoned device: fault=%v lost=%v", tc.name, dev.Fault(), dev.DeviceLost())
+				}
+			})
 		}
 	})
 
@@ -952,7 +1039,7 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 		dev.ReleaseTexture(tex3)
 		dev.ReleaseBuffer(dstBuf)
 
-		// 4. presentCB recording failure (alloc/begin/end) releases sealed transfer / CB and sets NeedRecreate.
+		// 4. presentCB alloc failure AFTER sealPendingTransferLocked succeeds must release sealed transfer CB.
 		sTmp := dev.handles[uint64(surf1)].(*surfaceRes)
 		sTmp.state = surfaceUnconfigured
 		dev.ConfigureSurface(surf1, webgpu.SurfaceConfiguration{
@@ -966,9 +1053,16 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 		dev.CopyTextureToBuffer(enc4, webgpu.TextureCopy{Texture: tex4}, webgpu.BufferCopy{Buffer: dst4, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
 		cmd4 := dFinishAndRelease(t, dev, enc4)
 		dev.submitRing.freeCBs = nil
+		freeBefore := fake.freeCBCalls
+		fake.allocCBCalls = 0
+		fake.failAllocCBN = 2 // #1 transferCB succeeds, #2 presentCB fails
 		fake.failAllocCB = vkErrorOutOfHostMemory
 		dev.Submit(cmd4)
+		fake.failAllocCBN = 0
 		fake.failAllocCB = vkSuccess
+		if fake.allocCBCalls != 2 || fake.freeCBCalls != freeBefore+1 {
+			t.Fatalf("presentCB alloc fail must seal then free transferCB: allocs=%d frees=%d/%d", fake.allocCBCalls, fake.freeCBCalls, freeBefore+1)
+		}
 		if dev.Fault() == nil || sTmp.state != surfaceNeedRecreate || dev.hasPendingTransferLocked() {
 			t.Fatalf("presentCB alloc fail mismatch: fault=%v state=%d pending=%v", dev.Fault(), sTmp.state, dev.hasPendingTransferLocked())
 		}
@@ -1132,6 +1226,50 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 			t.Fatalf("6-step teardown order violated: events=%v", fake.events)
 		}
 		dev.Close()
+	})
+
+	t.Run("retire_active_bundle_converges_completion_and_signals_wakeup", func(t *testing.T) {
+		fake := newFakeWSIVulkan(2)
+		fake.semManual = true
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testXlibTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 16, Height: 16,
+		})
+		tex, st := dev.CurrentTexture(surf)
+		if tex == 0 || st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("CurrentTexture = (%d, %d)", tex, st)
+		}
+		cmd := recordMinimalDrawCmd(t, dev, tex, webgpu.TextureFormatBGRA8Unorm)
+		dev.Submit(cmd)
+		dev.ReleaseCommandBuffer(cmd)
+		dev.ReleaseTexture(tex)
+		// Drain any prior wakeup signal while submission is still pending under semManual.
+		select {
+		case <-dev.Wakeup():
+		default:
+		}
+		if dev.CompletedSeq() != 0 || dev.submitRing.inFlight.count != 1 {
+			t.Fatalf("expected pending submission before retire: completed=%d inFlight=%d", dev.CompletedSeq(), dev.submitRing.inFlight.count)
+		}
+		dev.UnconfigureSurface(surf)
+		if dev.CompletedSeq() != dev.LastSubmittedSeq() || dev.submitRing.inFlight.count != 0 {
+			t.Fatalf("retire did not converge idle state: completed=%d/%d inFlight=%d",
+				dev.CompletedSeq(), dev.LastSubmittedSeq(), dev.submitRing.inFlight.count)
+		}
+		select {
+		case <-dev.Wakeup():
+		default:
+			t.Fatal("retireActiveBundleLocked did not signal Wakeup() after advancing completedSeq")
+		}
 	})
 }
 

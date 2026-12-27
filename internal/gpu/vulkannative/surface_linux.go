@@ -34,11 +34,8 @@ const (
 type acquireDisposition uint8
 
 const (
-	acquireNone acquireDisposition = iota
-	acquireLive
+	acquireLive acquireDisposition = iota + 1
 	acquireSubmitted
-	acquirePresented
-	acquireRevoked
 )
 
 type acquireSlot struct {
@@ -54,22 +51,18 @@ type swapchainBundle struct {
 	format         webgpu.TextureFormat
 	vkFormat       uint32
 	usage          webgpu.TextureUsage
-	compositeAlpha uint32
 	vkImages       []uint64
 	views          map[*imageViewRes]struct{}
 	renderFinished []uint64
 	acquireSlots   []acquireSlot
-	lastDrawSeq    uint64
 }
 
 type acquiredFrame struct {
 	tex         *imageRes
-	texID       uint64
 	bundle      *swapchainBundle
 	imageIndex  uint32
 	slotIndex   int
 	disposition acquireDisposition
-	submitSeq   uint64
 }
 
 type surfaceRes struct {
@@ -421,6 +414,29 @@ func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (u
 	return vkFmt, true
 }
 
+func validateSurfaceCapsCompatibility(
+	q surfaceCapsQuery,
+	format webgpu.TextureFormat,
+	usage webgpu.TextureUsage,
+	alpha webgpu.AlphaMode,
+) (compAlpha uint32, reason string, ok bool) {
+	if !slices.Contains(q.presentModes, vkPresentModeFIFOKHR) {
+		return 0, "surface lacks VK_PRESENT_MODE_FIFO_KHR", false
+	}
+	if !slices.Contains(filterSurfaceFormats(q.formats), format) {
+		return 0, fmt.Sprintf("format %d unsupported by surface", format), false
+	}
+	vkUsage := toVKImageUsage(usage)
+	if (vkUsage & q.caps.supportedUsageFlags) != vkUsage {
+		return 0, fmt.Sprintf("usage %#x exceeds supportedUsageFlags %#x", vkUsage, q.caps.supportedUsageFlags), false
+	}
+	compAlpha, alphaOK := selectCompositeAlpha(alpha, q.caps.supportedCompositeAlpha)
+	if !alphaOK {
+		return 0, fmt.Sprintf("alpha mode %d unsupported (mask %#x)", alpha, q.caps.supportedCompositeAlpha), false
+	}
+	return compAlpha, "", true
+}
+
 // ConfigureSurface validates cfg and rebuilds the swapchain by retiring any
 // existing bundle before creating a fresh swapchain with oldSwapchain = 0.
 func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
@@ -445,22 +461,9 @@ func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConf
 		d.handleSurfaceQueryResultLocked(s, "ConfigureSurface(caps)", res)
 		return
 	}
-	if !slices.Contains(q.presentModes, vkPresentModeFIFOKHR) {
-		d.failValidation("ConfigureSurface surface lacks VK_PRESENT_MODE_FIFO_KHR")
-		return
-	}
-	if !slices.Contains(filterSurfaceFormats(q.formats), cfg.Format) {
-		d.failValidation("ConfigureSurface format %d unsupported by surface", cfg.Format)
-		return
-	}
-	vkUsage := toVKImageUsage(cfg.Usage)
-	if (vkUsage & q.caps.supportedUsageFlags) != vkUsage {
-		d.failValidation("ConfigureSurface usage %#x exceeds supportedUsageFlags %#x", vkUsage, q.caps.supportedUsageFlags)
-		return
-	}
-	compAlpha, alphaOK := selectCompositeAlpha(cfg.AlphaMode, q.caps.supportedCompositeAlpha)
-	if !alphaOK {
-		d.failValidation("ConfigureSurface alpha mode %d unsupported (mask %#x)", cfg.AlphaMode, q.caps.supportedCompositeAlpha)
+	compAlpha, reason, compatOK := validateSurfaceCapsCompatibility(q, cfg.Format, cfg.Usage, cfg.AlphaMode)
+	if !compatOK {
+		d.failValidation("ConfigureSurface %s", reason)
 		return
 	}
 
@@ -550,7 +553,6 @@ func (d *Device) createSwapchainBundleLocked(
 		format:         webFmt,
 		vkFormat:       vkFmt,
 		usage:          usage,
-		compositeAlpha: compAlpha,
 		vkImages:       vkImages,
 		views:          make(map[*imageViewRes]struct{}, len(vkImages)),
 		renderFinished: make([]uint64, len(vkImages)),
@@ -636,14 +638,9 @@ func (d *Device) retireActiveBundleLocked(s *surfaceRes) {
 		}
 	}
 
-	// Step 2: Reap completed timeline slots (or drain idle slots on soft loss).
+	// Step 2: Converge timeline completion, slot retirement, and Wakeup() via the shared idle path.
 	if !d.nativeDeviceLost.Load() {
-		if d.DeviceLost() {
-			d.retireIdleOnSoftLossLocked()
-		} else {
-			d.advanceCompletedSeqIfHealthy(d.timeline.lastSubmitSeq.Load())
-			d.reapCompletedLocked()
-		}
+		d.completeIdleWaitLocked(d.timeline.lastSubmitSeq.Load())
 	}
 
 	// Step 3: Wait bounded time on every armed acquire fence before destroying sync objects.
@@ -775,7 +772,6 @@ func (d *Device) releaseTextureHandle(h webgpu.Texture) {
 	// Capture Path A/B abandonment before releasing the one-shot texture handle.
 	if tex.isSwapchain && !tex.detached {
 		if s := tex.surface; s != nil && s.acquired != nil && s.acquired.tex == tex {
-			s.acquired.disposition = acquireRevoked
 			s.acquired = nil
 			if s.state == surfaceReady {
 				s.state = surfaceNeedRecreate
@@ -810,13 +806,16 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 	}
 	vkFmt, _, ok := toVKTextureFormat(s.cfgFormat)
 	if !ok {
-		d.failValidation("CurrentTexture invalid configured format %d", s.cfgFormat)
-		return webgpu.SurfaceStatusError, false
+		d.retireActiveBundleLocked(s)
+		s.state = surfaceLost
+		return webgpu.SurfaceStatusLost, false
 	}
-	compAlpha, ok := selectCompositeAlpha(s.cfgAlpha, q.caps.supportedCompositeAlpha)
-	if !ok {
-		d.failValidation("CurrentTexture configured alpha mode %d unsupported", s.cfgAlpha)
-		return webgpu.SurfaceStatusError, false
+	compAlpha, _, compatOK := validateSurfaceCapsCompatibility(q, s.cfgFormat, s.cfgUsage, s.cfgAlpha)
+	if !compatOK {
+		// Recovery capability loss marks only this surface lost without faulting the device.
+		d.retireActiveBundleLocked(s)
+		s.state = surfaceLost
+		return webgpu.SurfaceStatusLost, false
 	}
 	d.retireActiveBundleLocked(s)
 	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
@@ -962,7 +961,6 @@ func (d *Device) createAcquiredTextureLocked(s *surfaceRes, bundle *swapchainBun
 	texID := d.registerLocked(tex)
 	s.acquired = &acquiredFrame{
 		tex:         tex,
-		texID:       texID,
 		bundle:      bundle,
 		imageIndex:  imgIdx,
 		slotIndex:   slotIdx,
@@ -1041,7 +1039,6 @@ func (d *Device) Present(surface webgpu.Surface) webgpu.SurfaceStatus {
 	if af.tex != nil {
 		af.tex.detachSwapchain()
 	}
-	af.disposition = acquirePresented
 	s.acquired = nil
 
 	switch res {

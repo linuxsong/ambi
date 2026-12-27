@@ -175,6 +175,22 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 			return isStdlib(imp) || imp == modPrefix+"/internal/scene" || matchesTree(imp, modPrefix+"/internal/swrender")
 		}, "swrender uses stdlib and internal/scene only")
 	}
+	if matchesTree(ip, modPrefix+"/internal/swscreenshot") {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				imp == modPrefix+"/internal/scene" ||
+				imp == modPrefix+"/internal/swrender" ||
+				matchesTree(imp, modPrefix+"/internal/swscreenshot")
+		}, "swscreenshot uses stdlib, internal/scene and internal/swrender only")
+	}
+	if ip != modPrefix+"/dev" && !matchesTree(ip, modPrefix+"/internal/swscreenshot") {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/swscreenshot")
+		}, "only dev may import internal/swscreenshot")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/swscreenshot")
+		}, "only dev tests may import internal/swscreenshot")
+	}
 	if matchesAnyTree(ip,
 		modPrefix+"/internal/layout",
 		modPrefix+"/internal/text",
@@ -334,6 +350,13 @@ func (c *ruleChecker) checkCoreRules(p *pkgInfo) {
 	c.forbidTestDeps(p, func(dep string) bool {
 		return matchesTree(dep, "net/http") || matchesTree(dep, "crypto/tls")
 	}, "core tests must not depend on net/http or crypto/tls (ADR-123 §5)")
+	isSwrenderOrSwscreenshot := func(path string) bool {
+		return matchesAnyTree(path, modPrefix+"/internal/swrender", modPrefix+"/internal/swscreenshot")
+	}
+	c.forbidDeps(p, isSwrenderOrSwscreenshot,
+		"core must not directly or transitively depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)")
+	c.forbidTestDeps(p, isSwrenderOrSwscreenshot,
+		"core tests must not depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)")
 
 	// On darwin, github.com/ebitengine/purego/objc transitively pulls in regexp,
 	// so core enforces transitive zero regexp only off darwin.
@@ -459,7 +482,7 @@ func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
 	case "calendar":
 		rule = "calendar may only import internal/cldr among ambi internals"
 	case "dev":
-		rule = "dev may only import internal/corebridge and internal/agentserver among ambi internals"
+		rule = "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals"
 	case "desktop":
 		rule = "desktop may only import internal/corebridge among ambi internals"
 	}
@@ -941,7 +964,7 @@ func upperInternalAllowlist(top string) []string {
 	case "calendar":
 		return []string{modPrefix + "/internal/cldr"}
 	case "dev":
-		return []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver"}
+		return []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver", modPrefix + "/internal/swscreenshot"}
 	case "desktop":
 		return []string{modPrefix + "/internal/corebridge"}
 	default:

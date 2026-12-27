@@ -34,6 +34,9 @@ func findRegistrydBinary(t *testing.T) string {
 	if p, err := exec.LookPath("at-spi2-registryd"); err == nil {
 		return p
 	}
+	if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+		t.Fatal("at-spi2-registryd required when AMBI_REQUIRE_ATSPI_CONSTANTS=1")
+	}
 	t.Skip("at-spi2-registryd unavailable")
 	return ""
 }
@@ -92,6 +95,9 @@ func TestRealRegistrydAndLibatspiE2E(t *testing.T) {
 	regOwner := startRealRegistryd(t, addr)
 	py, err := exec.LookPath("python3")
 	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("python3 required when AMBI_REQUIRE_ATSPI_CONSTANTS=1: %v", err)
+		}
 		t.Skip("python3 unavailable")
 	}
 
@@ -317,6 +323,176 @@ finished:
 	}
 	w2.Close()
 	w3.Close()
+	waitUntil(t, "manager idle", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.state == mgrIdle
+	})
+}
+
+func TestRegistryE2EValueReadOnlyNoSIGABRT(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regOwner := startRealRegistryd(t, addr)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("python3 required when AMBI_REQUIRE_ATSPI_CONSTANTS=1: %v", err)
+		}
+		t.Skip("python3 unavailable")
+	}
+
+	var busNamePtr atomic.Pointer[string]
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+		dialFn: func(ctx context.Context, rawAddr string, opts DialOptions) (*ManagedConn, error) {
+			mc, err := DialManagedUnix(ctx, rawAddr, opts)
+			if err == nil {
+				if names := mc.Conn().Names(); len(names) > 0 {
+					n := names[0]
+					busNamePtr.Store(&n)
+				}
+			}
+			return mc, err
+		},
+	})
+	posted := make(chan func(), 64)
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	post := func(fn func()) { posted <- fn }
+	rec := &focusRecorder{}
+
+	minV, maxV := 0.0, 100.0
+	w := newWindowAdapter(mgr, rec, 1, post, func() {})
+	w.SetRoot(&platform.AXNode{
+		ID: "winVal", Role: "window", Label: "ValueWin", W: 240, H: 160, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "prog", Role: "progressbar", Label: "Progress", Value: "35", Min: &minV, Max: &maxV, X: 10, Y: 10, W: 120, H: 20, Checked: -1},
+			{ID: "roSlider", Role: "slider", Label: "ROSlider", Value: "20", Min: &minV, Max: &maxV, ReadOnly: true, X: 10, Y: 40, W: 120, H: 20, Checked: -1, Actions: []string{"set_value"}},
+			{ID: "rwBtn", Role: "button", Label: "ActionBtn", X: 10, Y: 70, W: 80, H: 24, Checked: -1, Actions: []string{"press"}},
+		},
+	})
+
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1,
+	})
+	waitUntil(t, "value e2e active", func() bool {
+		drainPosted()
+		active, _, _ := mgr.windowTarget(w.winID)
+		return active && busNamePtr.Load() != nil
+	})
+	w.Update()
+
+	btnPath := formatNodePath(w.winEpoch, findPubByID(mgr.snapshot.Load().windows[w.winEpoch], "rwBtn").id)
+	probe := dialPrivateBus(t, addr)
+	var wireRoleName string
+	if err := probe.Object(*busNamePtr.Load(), btnPath).Call(accessibleIface+".GetRoleName", 0).Store(&wireRoleName); err != nil || wireRoleName != "push button" {
+		t.Fatalf("wire Accessible.GetRoleName = (%q, %v), want push button", wireRoleName, err)
+	}
+
+	pyScript := `
+import json, os, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+os.environ["AT_SPI_BUS_ADDRESS"] = sys.argv[1]
+Atspi.init()
+desk = Atspi.get_desktop(0)
+app = None
+for i in range(desk.get_child_count()):
+    c = desk.get_child_at_index(i)
+    if c is not None and c.get_application() is not None and c.get_toolkit_name() == "ambi":
+        app = c
+        break
+assert app is not None, "ambi app missing"
+win = app.get_child_at_index(0)
+prog = win.get_child_at_index(0)
+ro_slider = win.get_child_at_index(1)
+btn = win.get_child_at_index(2)
+
+# Verify wire role maps cleanly on both 2.52 (PUSH_BUTTON -> "push button") and 2.62+ (BUTTON -> "button").
+has_button = hasattr(Atspi.Role, "BUTTON")
+assert btn.get_role() == (Atspi.Role.BUTTON if has_button else Atspi.Role.PUSH_BUTTON)
+btn_role_name = btn.get_role_name()
+expected_client_name = "button" if has_button else "push button"
+assert btn_role_name == expected_client_name, (btn_role_name, expected_client_name)
+
+# Calling set_current_value on read-only Value nodes must never abort (D3614-1B-1 / D4603).
+prog_val = prog.get_value_iface()
+assert prog_val is not None
+assert prog_val.get_current_value() == 35.0
+prog_val.set_current_value(80.0)
+assert prog_val.get_current_value() == 35.0
+
+ro_val = ro_slider.get_value_iface()
+assert ro_val is not None
+assert ro_val.get_current_value() == 20.0
+ro_val.set_current_value(77.0)
+assert ro_val.get_current_value() == 20.0
+
+# Verify Action interface works end-to-end on the same live registryd connection.
+act = btn.get_action_iface()
+assert act is not None and act.get_n_actions() == 1
+assert act.get_action_name(0) == "click"
+assert act.do_action(0) is True
+print(json.dumps({"role_name": btn_role_name, "prog": prog_val.get_current_value(), "ro": ro_val.get_current_value()}))
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-c", pyScript, addr)
+	cmd.Env = []string{
+		"AT_SPI_BUS_ADDRESS=" + addr,
+		"DBUS_SESSION_BUS_ADDRESS=" + addr,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+	}
+	done := make(chan struct{})
+	var out []byte
+	var stderr bytes.Buffer
+	var runErr error
+	cmd.Stderr = &stderr
+	go func() {
+		defer close(done)
+		out, runErr = cmd.Output()
+	}()
+	for {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-done:
+			goto doneE2E
+		}
+	}
+doneE2E:
+	if runErr != nil {
+		t.Fatalf("python value E2E failed (possible SIGABRT?): %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+	}
+	var res struct {
+		RoleName string  `json:"role_name"`
+		Prog     float64 `json:"prog"`
+		RO       float64 `json:"ro"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &res); err != nil {
+		t.Fatalf("invalid json %q: %v", string(out), err)
+	}
+	if (res.RoleName != "push button" && res.RoleName != "button") || res.Prog != 35 || res.RO != 20 {
+		t.Fatalf("unexpected value E2E result: %+v", res)
+	}
+	if got := rec.snapshot(); len(got) != 1 || got[0] != "rwBtn:press" {
+		t.Fatalf("button actions = %v, want [rwBtn:press]", got)
+	}
+	w.Close()
 	waitUntil(t, "manager idle", func() bool {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()

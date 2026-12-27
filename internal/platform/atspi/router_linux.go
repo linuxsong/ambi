@@ -4,6 +4,8 @@ package atspi
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +77,28 @@ const (
     <method name="SetExtents"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="b"/></method>
     <method name="SetPosition"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="b"/></method>
     <method name="SetSize"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+  </interface>`
+
+	xmlActionInterface = `
+  <interface name="org.a11y.atspi.Action">
+    <property name="version" type="u" access="read"/>
+    <property name="NActions" type="i" access="read"/>
+    <method name="GetDescription"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetName"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetLocalizedName"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetKeyBinding"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetActions"><arg direction="out" type="a(sss)"/></method>
+    <method name="DoAction"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+  </interface>`
+
+	xmlValueInterface = `
+  <interface name="org.a11y.atspi.Value">
+    <property name="version" type="u" access="read"/>
+    <property name="MinimumValue" type="d" access="read"/>
+    <property name="MaximumValue" type="d" access="read"/>
+    <property name="MinimumIncrement" type="d" access="read"/>
+    <property name="CurrentValue" type="d" access="readwrite"/>
+    <property name="Text" type="s" access="read"/>
   </interface>`
 
 	xmlStandardInterfaces = `
@@ -182,10 +206,7 @@ func (r *connRouter) IncomingInterceptor(msg *dbus.Message) {
 	if msg == nil || msg.Type != dbus.TypeMethodCall || r.terminated.Load() {
 		return
 	}
-	path, _ := msg.Headers[dbus.FieldPath].Value().(dbus.ObjectPath)
-	iface, _ := msg.Headers[dbus.FieldInterface].Value().(string)
-	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
-	parsed, ok := isQueuedWriteCall(path, iface, member)
+	parsed, ok := isQueuedWriteCall(msg)
 	if !ok {
 		return
 	}
@@ -217,15 +238,53 @@ func (r *connRouter) IncomingInterceptor(msg *dbus.Message) {
 	r.pendingMu.Unlock()
 }
 
-func isQueuedWriteCall(path dbus.ObjectPath, iface, member string) (parsedPath, bool) {
-	if member != "GrabFocus" || (iface != componentIface && iface != "") {
-		return parsedPath{}, false
-	}
+func isQueuedWriteCall(msg *dbus.Message) (parsedPath, bool) {
+	path, _ := msg.Headers[dbus.FieldPath].Value().(dbus.ObjectPath)
 	parsed := parseObjectPath(path)
 	if parsed.kind != pathWindowNode {
 		return parsedPath{}, false
 	}
-	return parsed, true
+	iface, _ := msg.Headers[dbus.FieldInterface].Value().(string)
+	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
+	switch member {
+	case "GrabFocus":
+		if iface == componentIface || iface == "" {
+			return parsed, true
+		}
+	case "DoAction":
+		if iface == actionIface || iface == "" {
+			return parsed, true
+		}
+	case "Set":
+		if (iface == propsIface || iface == "") &&
+			len(msg.Body) >= 2 && msg.Body[0] == valueIface && msg.Body[1] == "CurrentValue" {
+			return parsed, true
+		}
+	}
+	return parsedPath{}, false
+}
+
+func isExitedValueSetCall(err *dbus.Error, msg *dbus.Message) bool {
+	if err == nil || err.Name != errUnknownObject || msg == nil || len(msg.Body) != 3 {
+		return false
+	}
+	path, _ := msg.Headers[dbus.FieldPath].Value().(dbus.ObjectPath)
+	if parseObjectPath(path).kind != pathWindowNode {
+		return false
+	}
+	iface, _ := msg.Headers[dbus.FieldInterface].Value().(string)
+	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
+	if member != "Set" || (iface != propsIface && iface != "") {
+		return false
+	}
+	targetIface, ok1 := msg.Body[0].(string)
+	prop, ok2 := msg.Body[1].(string)
+	val, ok3 := msg.Body[2].(dbus.Variant)
+	if !ok1 || !ok2 || !ok3 || targetIface != valueIface || prop != "CurrentValue" {
+		return false
+	}
+	_, isF64 := val.Value().(float64)
+	return isF64
 }
 
 func (r *connRouter) takePending(msg *dbus.Message) (pendingWrite, bool) {
@@ -309,6 +368,7 @@ func (r *connRouter) LookupObject(path dbus.ObjectPath) (dbus.ServerObject, bool
 			kind:     pathWindowNode,
 			winEpoch: parsed.winEpoch,
 			nodeID:   parsed.nodeID,
+			ifaces:   win.nodes[parsed.nodeID].ifaces,
 		}, true
 	default:
 		return r.missingObject(path), true
@@ -332,6 +392,7 @@ type routedObject struct {
 	kind     parsedPathKind
 	winEpoch uint64
 	nodeID   uint64
+	ifaces   ifaceMask
 }
 
 func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
@@ -358,6 +419,14 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 		if o.kind == pathWindowNode {
 			return routedInterface{obj: o, iface: name}, true
 		}
+	case actionIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceAction) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case valueIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceValue) {
+			return routedInterface{obj: o, iface: name}, true
+		}
 	}
 	return errInterface{
 		router: o.router,
@@ -380,7 +449,7 @@ func (i routedInterface) LookupMethod(name string) (dbus.Method, bool) {
 			err:    makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(i.obj.path))),
 		}, true
 	}
-	resolved, ok := resolveMethod(i.obj.kind, i.iface, name)
+	resolved, ok := resolveMethod(i.obj.kind, i.obj.ifaces, i.iface, name)
 	if !ok {
 		return errMethod{
 			router: i.obj.router,
@@ -390,26 +459,32 @@ func (i routedInterface) LookupMethod(name string) (dbus.Method, bool) {
 	return routedMethod{obj: i.obj, iface: resolved, method: name}, true
 }
 
-func resolveMethod(kind parsedPathKind, iface, member string) (string, bool) {
+func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) (string, bool) {
 	if iface != "" {
-		if hasMethod(kind, iface, member) {
+		if hasMethod(kind, ifaces, iface, member) {
 			return iface, true
 		}
 		return "", false
 	}
-	candidates := [4]string{accessibleIface, applicationIface, propsIface, introspectIface}
 	if kind == pathWindowNode {
-		candidates[1] = componentIface
+		candidates := [5]string{accessibleIface, componentIface, actionIface, propsIface, introspectIface}
+		for _, cand := range candidates {
+			if hasMethod(kind, ifaces, cand, member) {
+				return cand, true
+			}
+		}
+		return "", false
 	}
+	candidates := [4]string{accessibleIface, applicationIface, propsIface, introspectIface}
 	for _, cand := range candidates {
-		if hasMethod(kind, cand, member) {
+		if hasMethod(kind, ifaces, cand, member) {
 			return cand, true
 		}
 	}
 	return "", false
 }
 
-func hasMethod(kind parsedPathKind, iface, member string) bool {
+func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool {
 	switch iface {
 	case accessibleIface:
 		switch member {
@@ -434,6 +509,14 @@ func hasMethod(kind parsedPathKind, iface, member string) bool {
 		case "Contains", "GetAccessibleAtPoint", "GetExtents", "GetPosition", "GetSize",
 			"GetLayer", "GetMDIZOrder", "GrabFocus", "GetAlpha", "ScrollTo", "ScrollToPoint",
 			"SetExtents", "SetPosition", "SetSize":
+			return true
+		}
+	case actionIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceAction) {
+			return false
+		}
+		switch member {
+		case "GetDescription", "GetName", "GetLocalizedName", "GetKeyBinding", "GetActions", "DoAction":
 			return true
 		}
 	case propsIface:
@@ -472,6 +555,9 @@ type errMethod struct {
 func (m errMethod) DecodeArguments(_ *dbus.Conn, _ string, msg *dbus.Message, _ []any) ([]any, error) {
 	m.router.onExternal()
 	m.router.cancelPending(msg)
+	if isExitedValueSetCall(m.err, msg) {
+		return nil, nil
+	}
 	return nil, m.err
 }
 
@@ -507,6 +593,12 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 	if m.iface == componentIface && m.method == "GrabFocus" {
 		return r.handleGrabFocus(m.obj, env)
 	}
+	if m.iface == actionIface && m.method == "DoAction" {
+		return r.handleDoAction(m.obj, env)
+	}
+	if m.iface == propsIface && m.method == "Set" {
+		return r.handlePropertiesSet(m.obj, env)
+	}
 	r.cancelPending(env.msg)
 	switch m.iface {
 	case introspectIface:
@@ -519,6 +611,8 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleApplication(m.method, env.body)
 	case componentIface:
 		return r.handleComponent(m.obj, m.method, env.body)
+	case actionIface:
+		return r.handleAction(m.obj, m.method, env.body)
 	default:
 		return nil, makeDBusError(errUnknownInterface, m.iface)
 	}
@@ -575,11 +669,18 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 		b.WriteString(xmlApplicationInterface)
 		b.WriteString(xmlStandardInterfaces)
 	case pathWindowNode:
-		if _, _, _, err := r.resolveNode(obj); err != nil {
+		_, _, node, err := r.resolveNode(obj)
+		if err != nil {
 			return nil, err
 		}
 		b.WriteString(xmlAccessibleInterface)
 		b.WriteString(xmlComponentInterface)
+		if node.ifaces.has(ifaceAction) {
+			b.WriteString(xmlActionInterface)
+		}
+		if node.ifaces.has(ifaceValue) {
+			b.WriteString(xmlValueInterface)
+		}
 		b.WriteString(xmlStandardInterfaces)
 	default:
 		return nil, makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(obj.path)))
@@ -618,13 +719,13 @@ func (r *connRouter) handleProperties(obj routedObject, sender, method string, b
 		}
 		return []any{props}, nil
 	case "Set":
-		return nil, r.setProperty(obj, sender, body)
+		return r.handlePropertiesSet(obj, callEnvelope{sender: sender, body: body})
 	default:
 		return nil, makeDBusError(errUnknownMethod, method)
 	}
 }
 
-func implementsInterface(kind parsedPathKind, iface string) bool {
+func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bool {
 	switch iface {
 	case accessibleIface:
 		return kind == pathAppRoot || kind == pathWindowNode
@@ -632,34 +733,83 @@ func implementsInterface(kind parsedPathKind, iface string) bool {
 		return kind == pathAppRoot
 	case componentIface:
 		return kind == pathWindowNode
+	case actionIface:
+		return kind == pathWindowNode && ifaces.has(ifaceAction)
+	case valueIface:
+		return kind == pathWindowNode && ifaces.has(ifaceValue)
 	default:
 		return false
 	}
 }
 
+func (r *connRouter) resolvePropertyNode(obj routedObject, iface string) (*busSnapshot, *winSnapshot, *pubNode, error) {
+	if obj.kind != pathWindowNode {
+		if !implementsInterface(obj.kind, 0, iface) {
+			return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
+		}
+		return r.resolveNode(obj)
+	}
+	snap, win, node, err := r.resolveNode(obj)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !implementsInterface(obj.kind, node.ifaces, iface) {
+		return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
+	}
+	return snap, win, node, nil
+}
+
 func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Variant, error) {
-	if !implementsInterface(obj.kind, iface) {
-		return dbus.Variant{}, makeDBusError(errUnknownInterface, iface)
+	snap, win, node, err := r.resolvePropertyNode(obj, iface)
+	if err != nil {
+		return dbus.Variant{}, err
 	}
 	switch iface {
 	case applicationIface:
 		return r.getApplicationProperty(prop)
 	case componentIface:
-		if _, _, _, err := r.resolveNode(obj); err != nil {
-			return dbus.Variant{}, err
-		}
 		if prop == "version" {
 			return dbus.MakeVariant(componentIfaceVersion), nil
 		}
 		return dbus.Variant{}, makeDBusError(errUnknownProperty, prop)
+	case actionIface:
+		return getActionProperty(node, prop)
+	case valueIface:
+		return getValueProperty(node, prop)
 	case accessibleIface:
-		snap, win, node, err := r.resolveNode(obj)
-		if err != nil {
-			return dbus.Variant{}, err
-		}
 		return r.getAccessibleProperty(snap, win, node, prop)
 	default:
 		return dbus.Variant{}, makeDBusError(errUnknownInterface, iface)
+	}
+}
+
+func getActionProperty(node *pubNode, prop string) (dbus.Variant, error) {
+	switch prop {
+	case "version":
+		return dbus.MakeVariant(actionIfaceVersion), nil
+	case "NActions":
+		return dbus.MakeVariant(int32(len(node.actions))), nil
+	default:
+		return dbus.Variant{}, makeDBusError(errUnknownProperty, prop)
+	}
+}
+
+func getValueProperty(node *pubNode, prop string) (dbus.Variant, error) {
+	switch prop {
+	case "version":
+		return dbus.MakeVariant(valueIfaceVersion), nil
+	case "MinimumValue":
+		return dbus.MakeVariant(node.value.min), nil
+	case "MaximumValue":
+		return dbus.MakeVariant(node.value.max), nil
+	case "MinimumIncrement":
+		return dbus.MakeVariant(float64(0)), nil
+	case "CurrentValue":
+		return dbus.MakeVariant(node.value.current), nil
+	case "Text":
+		return dbus.MakeVariant(node.value.text), nil
+	default:
+		return dbus.Variant{}, makeDBusError(errUnknownProperty, prop)
 	}
 }
 
@@ -721,8 +871,9 @@ func (r *connRouter) getAccessibleProperty(snap *busSnapshot, win *winSnapshot, 
 }
 
 func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[string]dbus.Variant, error) {
-	if !implementsInterface(obj.kind, iface) {
-		return nil, makeDBusError(errUnknownInterface, iface)
+	snap, win, node, err := r.resolvePropertyNode(obj, iface)
+	if err != nil {
+		return nil, err
 	}
 	switch iface {
 	case applicationIface:
@@ -735,17 +886,24 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 			"Id":               dbus.MakeVariant(r.appID.Load()),
 		}, nil
 	case componentIface:
-		if _, _, _, err := r.resolveNode(obj); err != nil {
-			return nil, err
-		}
 		return map[string]dbus.Variant{
 			"version": dbus.MakeVariant(componentIfaceVersion),
 		}, nil
+	case actionIface:
+		return map[string]dbus.Variant{
+			"version":  dbus.MakeVariant(actionIfaceVersion),
+			"NActions": dbus.MakeVariant(int32(len(node.actions))),
+		}, nil
+	case valueIface:
+		return map[string]dbus.Variant{
+			"version":          dbus.MakeVariant(valueIfaceVersion),
+			"MinimumValue":     dbus.MakeVariant(node.value.min),
+			"MaximumValue":     dbus.MakeVariant(node.value.max),
+			"MinimumIncrement": dbus.MakeVariant(float64(0)),
+			"CurrentValue":     dbus.MakeVariant(node.value.current),
+			"Text":             dbus.MakeVariant(node.value.text),
+		}, nil
 	case accessibleIface:
-		snap, win, node, err := r.resolveNode(obj)
-		if err != nil {
-			return nil, err
-		}
 		return r.allAccessibleProperties(snap, win, node), nil
 	default:
 		return nil, makeDBusError(errUnknownInterface, iface)
@@ -796,25 +954,111 @@ func hasProperty(iface, prop string) bool {
 		}
 	case componentIface:
 		return prop == "version"
+	case actionIface:
+		return prop == "version" || prop == "NActions"
+	case valueIface:
+		switch prop {
+		case "version", "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text":
+			return true
+		}
 	}
 	return false
 }
 
-// setProperty enforces the fixed error order:
-// InvalidArgs (ssv) -> UnknownInterface -> UnknownProperty -> PropertyReadOnly
-// -> InvalidArgs (value type) -> AccessDenied (non-registry sender).
-func (r *connRouter) setProperty(obj routedObject, sender string, body []any) error {
-	if len(body) != 3 {
-		return makeDBusError(errInvalidArgs, "Properties.Set expects (ssv)")
+func (r *connRouter) handlePropertiesSet(obj routedObject, env callEnvelope) ([]any, error) {
+	pw, hasPending := r.takePending(env.msg)
+	submitted := false
+	defer func() {
+		if hasPending && !submitted {
+			r.cancelSlot(pw.queue, pw.seq)
+		}
+	}()
+	if len(env.body) != 3 {
+		return nil, makeDBusError(errInvalidArgs, "Properties.Set expects (ssv)")
 	}
-	iface, ok1 := body[0].(string)
-	prop, ok2 := body[1].(string)
-	val, ok3 := body[2].(dbus.Variant)
+	iface, ok1 := env.body[0].(string)
+	prop, ok2 := env.body[1].(string)
+	val, ok3 := env.body[2].(dbus.Variant)
 	if !ok1 || !ok2 || !ok3 {
-		return makeDBusError(errInvalidArgs, "Properties.Set expects (ssv)")
+		return nil, makeDBusError(errInvalidArgs, "Properties.Set expects (ssv)")
 	}
-	if !implementsInterface(obj.kind, iface) {
-		return makeDBusError(errUnknownInterface, iface)
+	if obj.kind == pathWindowNode && iface == valueIface && prop == "CurrentValue" {
+		return r.handleValueCurrentSet(obj, pw, hasPending, val, &submitted)
+	}
+	if err := r.setProperty(obj, env.sender, iface, prop, val); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// handleValueCurrentSet implements D3614-1B-1 to prevent at-spi2-core 2.62
+// SIGABRT on failed Value.set_current_value: valid float64 payloads always
+// return an empty method_return (nil, nil) on exit, read-only, range, or race.
+func (r *connRouter) handleValueCurrentSet(
+	obj routedObject,
+	pw pendingWrite,
+	hasPending bool,
+	val dbus.Variant,
+	submitted *bool,
+) ([]any, error) {
+	v, isF64 := val.Value().(float64)
+	_, win, node, err := r.resolveNode(obj)
+	if err != nil {
+		if isF64 {
+			return nil, nil
+		}
+		return nil, makeDBusError(errInvalidArgs, "Value.CurrentValue expects float64")
+	}
+	if !node.ifaces.has(ifaceValue) {
+		return nil, makeDBusError(errUnknownInterface, valueIface)
+	}
+	if !isF64 {
+		return nil, makeDBusError(errInvalidArgs, "Value.CurrentValue expects float64")
+	}
+	if !canSubmitValueWrite(r, pw, hasPending, win, node, v) {
+		return nil, nil
+	}
+	if v == 0 {
+		v = 0
+	}
+	req := writeRequest{
+		kind:         writeSetValue,
+		pubEpoch:     win.pubEpoch,
+		winEpoch:     win.winEpoch,
+		nodeID:       node.id,
+		incarnation:  node.incarnation,
+		actionNodeID: node.actionNodeID,
+		fp:           node.fp,
+		valueStr:     strconv.FormatFloat(v, 'g', -1, 64),
+		valueFloat:   v,
+	}
+	if !pw.queue.submit(pw.seq, req) {
+		return nil, nil
+	}
+	*submitted = true
+	if r.terminated.Load() {
+		return r.finishValueCanceledOrClaimed(pw)
+	}
+	r.postDrain(win.winEpoch, pw.queue)
+	return r.waitValueWriteResult(pw)
+}
+
+func canSubmitValueWrite(r *connRouter, pw pendingWrite, hasPending bool, win *winSnapshot, node *pubNode, v float64) bool {
+	if !hasPending || r.terminated.Load() || !node.value.writable || node.actionNodeID == "" {
+		return false
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < node.value.min || v > node.value.max {
+		return false
+	}
+	return win.queue == pw.queue && r.postDrain != nil
+}
+
+// setProperty enforces the fixed error order:
+// UnknownObject/UnknownInterface -> UnknownProperty -> PropertyReadOnly
+// -> InvalidArgs (value type) -> AccessDenied.
+func (r *connRouter) setProperty(obj routedObject, sender, iface, prop string, val dbus.Variant) error {
+	if _, _, _, err := r.resolvePropertyNode(obj, iface); err != nil {
+		return err
 	}
 	if !hasProperty(iface, prop) {
 		return makeDBusError(errUnknownProperty, prop)
@@ -919,7 +1163,10 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetAttributes takes no arguments")
 		}
-		return []any{map[string]string{}}, nil
+		if node == nil {
+			return []any{map[string]string{}}, nil
+		}
+		return []any{attrsMap(node.attrs)}, nil
 	case "GetApplication":
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetApplication takes no arguments")
@@ -932,7 +1179,7 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 		if node == nil {
 			return []any{[]string{accessibleIface, applicationIface}}, nil
 		}
-		return []any{[]string{accessibleIface, componentIface}}, nil
+		return []any{node.ifaces.names()}, nil
 	default:
 		return nil, makeDBusError(errUnknownMethod, method)
 	}
@@ -1163,58 +1410,179 @@ func handleSetSize(body []any) ([]any, error) {
 	return []any{false}, nil
 }
 
-func (r *connRouter) handleGrabFocus(obj routedObject, env callEnvelope) ([]any, error) {
+func (r *connRouter) handleAction(obj routedObject, method string, body []any) ([]any, error) {
+	_, _, node, err := r.resolveNode(obj)
+	if err != nil {
+		return nil, err
+	}
+	if !node.ifaces.has(ifaceAction) {
+		return nil, makeDBusError(errUnknownInterface, actionIface)
+	}
+	switch method {
+	case "GetActions":
+		if len(body) != 0 {
+			return nil, makeDBusError(errInvalidArgs, "GetActions takes no arguments")
+		}
+		out := make([]actionInfo, len(node.actions))
+		for i, entry := range node.actions {
+			out[i] = actionInfo{LocalizedName: entry.name}
+		}
+		return []any{out}, nil
+	case "GetName", "GetLocalizedName":
+		entry, ok, err := actionEntryAt(node, body, method)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return []any{""}, nil
+		}
+		return []any{entry.name}, nil
+	case "GetDescription", "GetKeyBinding":
+		if _, _, err := actionEntryAt(node, body, method); err != nil {
+			return nil, err
+		}
+		return []any{""}, nil
+	default:
+		return nil, makeDBusError(errUnknownMethod, method)
+	}
+}
+
+func actionEntryAt(node *pubNode, body []any, method string) (actionEntry, bool, error) {
+	if len(body) != 1 {
+		return actionEntry{}, false, makeDBusError(errInvalidArgs, method+" expects (i)")
+	}
+	idx, ok := body[0].(int32)
+	if !ok {
+		return actionEntry{}, false, makeDBusError(errInvalidArgs, method+" expects (i)")
+	}
+	if idx < 0 || int(idx) >= len(node.actions) {
+		return actionEntry{}, false, nil
+	}
+	return node.actions[idx], true, nil
+}
+
+func (r *connRouter) handleDoAction(obj routedObject, env callEnvelope) ([]any, error) {
 	pw, hasPending := r.takePending(env.msg)
-	if len(env.body) != 0 {
-		if hasPending {
+	submitted := false
+	defer func() {
+		if hasPending && !submitted {
 			r.cancelSlot(pw.queue, pw.seq)
 		}
-		return nil, makeDBusError(errInvalidArgs, "GrabFocus takes no arguments")
+	}()
+	if len(env.body) != 1 {
+		return nil, makeDBusError(errInvalidArgs, "DoAction expects (i)")
 	}
-	if !hasPending {
-		return []any{false}, nil
+	idx, ok := env.body[0].(int32)
+	if !ok {
+		return nil, makeDBusError(errInvalidArgs, "DoAction expects (i)")
 	}
-	if r.terminated.Load() {
-		r.cancelSlot(pw.queue, pw.seq)
+	if !hasPending || r.terminated.Load() {
 		return []any{false}, nil
 	}
 	_, win, node, err := r.resolveNode(obj)
 	if err != nil {
-		r.cancelSlot(pw.queue, pw.seq)
 		return nil, err
 	}
-	if win.queue != pw.queue || !node.focusable || r.postDrain == nil {
-		r.cancelSlot(pw.queue, pw.seq)
+	if !node.ifaces.has(ifaceAction) {
+		return nil, makeDBusError(errUnknownInterface, actionIface)
+	}
+	if idx < 0 || int(idx) >= len(node.actions) {
+		return []any{false}, nil
+	}
+	if node.actionNodeID == "" || win.queue != pw.queue || r.postDrain == nil {
 		return []any{false}, nil
 	}
 	req := writeRequest{
+		kind:         writeDoAction,
 		pubEpoch:     win.pubEpoch,
 		winEpoch:     win.winEpoch,
 		nodeID:       node.id,
 		incarnation:  node.incarnation,
 		actionNodeID: node.actionNodeID,
-		rawRole:      node.rawRole,
+		fp:           node.fp,
+		actionName:   node.actions[idx].actionName,
 	}
 	if !pw.queue.submit(pw.seq, req) {
 		return []any{false}, nil
 	}
+	submitted = true
+	if r.terminated.Load() {
+		return r.finishCanceledOrClaimed(pw, "DoAction interrupted after UI claimed the request")
+	}
+	r.postDrain(win.winEpoch, pw.queue)
+	return r.waitBoolWriteResult(pw, "DoAction")
+}
+
+func (r *connRouter) handleGrabFocus(obj routedObject, env callEnvelope) ([]any, error) {
+	pw, hasPending := r.takePending(env.msg)
+	submitted := false
+	defer func() {
+		if hasPending && !submitted {
+			r.cancelSlot(pw.queue, pw.seq)
+		}
+	}()
+	if len(env.body) != 0 {
+		return nil, makeDBusError(errInvalidArgs, "GrabFocus takes no arguments")
+	}
+	if !hasPending || r.terminated.Load() {
+		return []any{false}, nil
+	}
+	_, win, node, err := r.resolveNode(obj)
+	if err != nil {
+		return nil, err
+	}
+	if win.queue != pw.queue || !node.focusable || node.actionNodeID == "" || r.postDrain == nil {
+		return []any{false}, nil
+	}
+	req := writeRequest{
+		kind:         writeGrabFocus,
+		pubEpoch:     win.pubEpoch,
+		winEpoch:     win.winEpoch,
+		nodeID:       node.id,
+		incarnation:  node.incarnation,
+		actionNodeID: node.actionNodeID,
+		fp:           node.fp,
+	}
+	if !pw.queue.submit(pw.seq, req) {
+		return []any{false}, nil
+	}
+	submitted = true
 	// Once submitted, a concurrent Terminate may race with UI claiming the slot.
 	if r.terminated.Load() {
 		return r.finishCanceledOrClaimed(pw, "GrabFocus interrupted after UI claimed the request")
 	}
 	r.postDrain(win.winEpoch, pw.queue)
-	return r.waitGrabFocusResult(pw)
+	return r.waitBoolWriteResult(pw, "GrabFocus")
 }
 
-func (r *connRouter) waitGrabFocusResult(pw pendingWrite) ([]any, error) {
+func (r *connRouter) waitBoolWriteResult(pw pendingWrite, label string) ([]any, error) {
 	timer := time.NewTimer(r.callTimeout)
 	defer timer.Stop()
 	select {
 	case outcome := <-pw.slot.resultCh:
 		return []any{outcome == outcomeTrue}, nil
 	case <-timer.C:
-		return r.finishCanceledOrClaimed(pw, "GrabFocus timed out after UI claimed the request")
+		return r.finishCanceledOrClaimed(pw, label+" timed out after UI claimed the request")
 	case <-r.done:
-		return r.finishCanceledOrClaimed(pw, "GrabFocus interrupted after UI claimed the request")
+		return r.finishCanceledOrClaimed(pw, label+" interrupted after UI claimed the request")
+	}
+}
+
+func (r *connRouter) finishValueCanceledOrClaimed(pw pendingWrite) ([]any, error) {
+	_, _, _, headReady := pw.queue.tryCancelOrInspect(pw.slot)
+	r.maybePostDrain(pw.queue, headReady)
+	return nil, nil
+}
+
+func (r *connRouter) waitValueWriteResult(pw pendingWrite) ([]any, error) {
+	timer := time.NewTimer(r.callTimeout)
+	defer timer.Stop()
+	select {
+	case <-pw.slot.resultCh:
+		return nil, nil
+	case <-timer.C:
+		return r.finishValueCanceledOrClaimed(pw)
+	case <-r.done:
+		return r.finishValueCanceledOrClaimed(pw)
 	}
 }

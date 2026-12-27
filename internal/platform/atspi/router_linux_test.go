@@ -79,7 +79,7 @@ func TestCoordinatesRoundingClipAndWayland(t *testing.T) {
 	winRoot := &platform.AXNode{ID: "win", Role: "window", Label: "Main", X: 0, Y: 0, W: 100, H: 80, Checked: -1, Children: []*platform.AXNode{scroller}}
 
 	// X11 with scale=2 and inner screen origin (100, 200).
-	wsX11, _ := buildWindowSnapshot(1, 1, 1, 1, winRoot, true, 2, true, image.Rect(100, 200, 300, 360), nil, &nextID, &nextInc)
+	wsX11, _, _ := buildWindowSnapshot(1, 1, 1, 1, winRoot, true, 2, true, image.Rect(100, 200, 300, 360), nil, &nextID, &nextInc)
 	if len(wsX11.nodes) != 4 {
 		t.Fatalf("X11 node count = %d, want 4 (webview and nil skipped)", len(wsX11.nodes))
 	}
@@ -114,7 +114,7 @@ func TestCoordinatesRoundingClipAndWayland(t *testing.T) {
 	}
 
 	// Wayland: CoordScreen == CoordWindow, logical scale=1.
-	wsWL, _ := buildWindowSnapshot(1, 2, 1, 1, winRoot, false, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	wsWL, _, _ := buildWindowSnapshot(1, 2, 1, 1, winRoot, false, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	cWL := byID(wsWL, "c")
 	if cWL.screenRect != cWL.windowRect {
 		t.Fatalf("Wayland CoordScreen %+v != CoordWindow %+v", cWL.screenRect, cWL.windowRect)
@@ -139,7 +139,7 @@ func TestRouterWireSignaturesErrorsAndGrabFocus(t *testing.T) {
 	q := newEpochWriteQueue(1, 10)
 	btn := &platform.AXNode{ID: "btn", Role: "button", Label: "OK", Description: "Confirm", X: 10, Y: 20, W: 80, H: 30, Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{ID: "win", Role: "window", Label: "Demo", X: 0, Y: 0, W: 200, H: 100, Checked: -1, Children: []*platform.AXNode{btn}}
-	ws, _ := buildWindowSnapshot(1, 10, 1, 1, win, true, 1, true, image.Rect(50, 60, 250, 160), nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 10, 1, 1, win, true, 1, true, image.Rect(50, 60, 250, 160), nil, &nextID, &nextInc)
 	ws.queue = q
 	snapPtr.Store(&busSnapshot{
 		connGen:      1,
@@ -433,7 +433,7 @@ func TestRouterTerminateRacesAndPendingCancel(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
-	ws, _ := buildWindowSnapshot(1, 5, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 5, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	ws.queue = q
 	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{5: ws}, rootEpochs: []uint64{5}, sortedEpochs: []uint64{5}})
 
@@ -491,7 +491,7 @@ func TestRouterTerminateRacesAndPendingCancel(t *testing.T) {
 		t.Fatal("reserve/submit failed")
 	}
 	r2 := newConnRouter(2, &snapPtr, nil, 15*time.Millisecond, func() {})
-	out, err := r2.waitGrabFocusResult(pendingWrite{queue: q2, seq: seq, slot: slot})
+	out, err := r2.waitBoolWriteResult(pendingWrite{queue: q2, seq: seq, slot: slot}, "GrabFocus")
 	if err != nil || !reflect.DeepEqual(out, []any{false}) {
 		t.Fatalf("unclaimed timeout = (%v, %v), want ([false], nil)", out, err)
 	}
@@ -507,7 +507,7 @@ func TestRouterConcurrentTerminateAndInterceptor(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
-	ws, _ := buildWindowSnapshot(1, 1, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 1, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	ws.queue = q
 	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{1: ws}, rootEpochs: []uint64{1}, sortedEpochs: []uint64{1}})
 	var btnID uint64
@@ -587,7 +587,7 @@ func TestGetLayerAndAccessibleAtPointSemantics(t *testing.T) {
 		ID: "win", Role: "window", Label: "W", X: 0, Y: 0, W: 300, H: 200, Checked: -1,
 		Children: []*platform.AXNode{panel, scroller},
 	}
-	ws, _ := buildWindowSnapshot(1, 3, 1, 1, win, true, 1, true, image.Rect(100, 200, 400, 400), nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 3, 1, 1, win, true, 1, true, image.Rect(100, 200, 400, 400), nil, &nextID, &nextInc)
 	find := func(raw string) *pubNode {
 		for _, n := range ws.nodes {
 			if n.accessibleID == raw {
@@ -655,7 +655,7 @@ func TestGetLayerAndAccessibleAtPointSemantics(t *testing.T) {
 			{ID: "outer", Role: "group", Label: "O", X: 40, Y: 20, W: 200, H: 200, Checked: -1, Children: []*platform.AXNode{subPanel}},
 		},
 	}
-	wsOff, _ := buildWindowSnapshot(1, 4, 1, 1, offsetWin, true, 1, true, image.Rect(10, 10, 310, 310), nil, &nextID, &nextInc)
+	wsOff, _, _ := buildWindowSnapshot(1, 4, 1, 1, offsetWin, true, 1, true, image.Rect(10, 10, 310, 310), nil, &nextID, &nextInc)
 	var subPanelN, subBtnN *pubNode
 	for _, n := range wsOff.nodes {
 		switch n.accessibleID {
@@ -679,7 +679,7 @@ func TestGetLayerAndAccessibleAtPointSemantics(t *testing.T) {
 	fracMid := &platform.AXNode{ID: "fm", Role: "group", Label: "FM", X: 2.3, Y: 4.3, W: 40, H: 30, Checked: -1, Children: []*platform.AXNode{fracLeaf}}
 	fracOuter := &platform.AXNode{ID: "fo", Role: "group", Label: "FO", X: 1.3, Y: 2.3, W: 80, H: 80, Checked: -1, Children: []*platform.AXNode{fracMid}}
 	fracWin := &platform.AXNode{ID: "fw", Role: "window", Label: "FW", X: 0, Y: 0, W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{fracOuter}}
-	wsFrac, _ := buildWindowSnapshot(1, 5, 1, 1, fracWin, true, 1.25, true, image.Rect(0, 0, 125, 125), nil, &nextID, &nextInc)
+	wsFrac, _, _ := buildWindowSnapshot(1, 5, 1, 1, fracWin, true, 1.25, true, image.Rect(0, 0, 125, 125), nil, &nextID, &nextInc)
 	var foN, fmN, flN *pubNode
 	for _, n := range wsFrac.nodes {
 		switch n.accessibleID {
@@ -774,7 +774,7 @@ func TestQueueSettleRaceCancelWakeAndLazyPrune(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
-	ws, _ := buildWindowSnapshot(1, 7, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws, _, _ := buildWindowSnapshot(1, 7, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	q3 := newEpochWriteQueue(1, 7)
 	ws.queue = q3
 	var btnID uint64
@@ -809,7 +809,7 @@ func TestQueueSettleRaceCancelWakeAndLazyPrune(t *testing.T) {
 	}
 	// Unclaimed submitted slot under Terminate resolves to false.
 	q4 := newEpochWriteQueue(1, 8)
-	ws4, _ := buildWindowSnapshot(1, 8, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws4, _, _ := buildWindowSnapshot(1, 8, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	ws4.queue = q4
 	var btnID4 uint64
 	for _, n := range ws4.nodes {
@@ -839,7 +839,7 @@ func TestQueueSettleRaceCancelWakeAndLazyPrune(t *testing.T) {
 
 	// P1-1: lazy pruning of retired queues on r.queues when new windows open.
 	q5 := newEpochWriteQueue(1, 9)
-	ws5, _ := buildWindowSnapshot(1, 9, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws5, _, _ := buildWindowSnapshot(1, 9, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	ws5.queue = q5
 	var btnID5 uint64
 	for _, n := range ws5.nodes {

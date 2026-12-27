@@ -21,13 +21,25 @@ const (
 	outcomeSkipped
 )
 
+type writeKind uint8
+
+const (
+	writeGrabFocus writeKind = iota
+	writeDoAction
+	writeSetValue
+)
+
 type writeRequest struct {
+	kind         writeKind
 	pubEpoch     uint64
 	winEpoch     uint64
 	nodeID       uint64
 	incarnation  uint64
 	actionNodeID string
-	rawRole      string
+	fp           actionFingerprint
+	actionName   string
+	valueStr     string
+	valueFloat   float64
 }
 
 type writeSlot struct {
@@ -39,7 +51,7 @@ type writeSlot struct {
 }
 
 // epochWriteQueue enforces per-(connGen, winEpoch) wire-order execution of
-// mutating AT-SPI calls (GrabFocus in stage 1A-2). Lock order: pendingMu -> mu.
+// mutating AT-SPI calls (GrabFocus, DoAction, Value.CurrentValue). Lock order: pendingMu -> mu.
 type epochWriteQueue struct {
 	connGen        uint64
 	winEpoch       uint64

@@ -20,6 +20,8 @@ const (
 	accessibleIface  = "org.a11y.atspi.Accessible"
 	applicationIface = "org.a11y.atspi.Application"
 	componentIface   = "org.a11y.atspi.Component"
+	actionIface      = "org.a11y.atspi.Action"
+	valueIface       = "org.a11y.atspi.Value"
 	propsIface       = "org.freedesktop.DBus.Properties"
 	introspectIface  = "org.freedesktop.DBus.Introspectable"
 
@@ -34,6 +36,8 @@ const (
 
 	accessibleIfaceVersion      uint32 = 1
 	componentIfaceVersion       uint32 = 1
+	actionIfaceVersion          uint32 = 1
+	valueIfaceVersion           uint32 = 1
 	applicationInterfaceVersion uint32 = 1
 	atspiSpecVersion                   = "2.1"
 	toolkitName                        = "ambi"

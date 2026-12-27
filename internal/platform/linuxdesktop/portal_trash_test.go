@@ -648,3 +648,76 @@ func TestRevealFileFallbacks(t *testing.T) {
 		t.Fatal("canceled OpenDirectory did not return")
 	}
 }
+
+func TestRunTrashAndRevealValidationAndCancelNoFallback(t *testing.T) {
+	dir := t.TempDir()
+	dataHome := filepath.Join(dir, "data")
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
+
+	gioLog := filepath.Join(dir, "gio.log")
+	gio := filepath.Join(dir, "gio")
+	if err := os.WriteFile(gio, []byte("#!/bin/sh\necho \"$*\" >> "+gioLog+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xdgLog := filepath.Join(dir, "xdg.log")
+	xdgOpen := filepath.Join(dir, "xdg-open")
+	if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\necho \"$*\" >> "+xdgLog+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	var svc Services
+	// Empty and NUL paths are rejected without touching os.Getwd().
+	for _, bad := range []string{"", "bad\x00path"} {
+		if err := svc.RunTrashExternalFile(context.Background(), bad); err == nil {
+			t.Fatalf("RunTrashExternalFile(%q) unexpectedly succeeded", bad)
+		}
+		if err := svc.RunRevealExternalFile(context.Background(), bad, "", ""); err == nil {
+			t.Fatalf("RunRevealExternalFile(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Trailing-space filenames remain valid (must NOT TrimSpace).
+	spaced := filepath.Join(dir, "keep trailing ")
+	writeTestFile(t, spaced, "ok")
+	if err := svc.RunRevealExternalFile(context.Background(), spaced, "", ""); err != nil {
+		t.Fatalf("RunRevealExternalFile(trailing space) err = %v", err)
+	}
+	if err := svc.RunTrashExternalFile(context.Background(), spaced); err != nil {
+		t.Fatalf("RunTrashExternalFile(trailing space) err = %v", err)
+	}
+
+	// Canceled ctx after portal failure skips gio and never creates $XDG_DATA_HOME/Trash.
+	cleanData := filepath.Join(dir, "clean-data")
+	t.Setenv("XDG_DATA_HOME", cleanData)
+	target := filepath.Join(dir, "stay.txt")
+	writeTestFile(t, target, "stay")
+	_ = os.Remove(gioLog)
+	_ = os.Remove(xdgLog)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := trashFile(canceled, target, trashEnv{
+		lookPath: func(string) (string, error) { return gio, nil },
+		getenv:   func(k string) string { return map[string]string{"XDG_DATA_HOME": cleanData}[k] },
+	}); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("canceled trashFile = %v, want ErrCanceled", err)
+	}
+	if err := xdgTrash(canceled, target, noGio(cleanData)); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("canceled xdgTrash = %v, want ErrCanceled", err)
+	}
+	if _, err := os.Stat(filepath.Join(cleanData, "Trash")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled trash created Trash directory: %v", err)
+	}
+	if log, _ := os.ReadFile(gioLog); len(log) != 0 {
+		t.Fatalf("canceled trash invoked gio: %q", log)
+	}
+
+	if err := revealFile(canceled, target, "", "", func(string) (string, error) { return xdgOpen, nil }); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("canceled revealFile = %v, want ErrCanceled", err)
+	}
+	if log, _ := os.ReadFile(xdgLog); len(log) != 0 {
+		t.Fatalf("canceled revealFile invoked xdg-open: %q", log)
+	}
+}

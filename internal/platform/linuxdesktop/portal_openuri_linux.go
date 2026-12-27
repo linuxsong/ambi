@@ -9,8 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -56,11 +54,17 @@ func portalOpenURL(ctx context.Context, rawURL, parentWindow, activationToken st
 	}
 	conn, err := openPortalSession(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return true, platform.ErrCanceled
+		}
 		return false, nil
 	}
 	defer conn.Close()
 
 	if _, ok := portalInterfaceVersion(ctx, conn, openURIInterface); !ok {
+		if ctx.Err() != nil {
+			return true, platform.ErrCanceled
+		}
 		return false, nil
 	}
 
@@ -100,11 +104,17 @@ func portalOpenFile(ctx context.Context, path, parentWindow, activationToken str
 	}
 	conn, err := openPortalSession(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return true, platform.ErrCanceled
+		}
 		return false, nil
 	}
 	defer conn.Close()
 
 	if _, ok := portalInterfaceVersion(ctx, conn, openURIInterface); !ok {
+		if ctx.Err() != nil {
+			return true, platform.ErrCanceled
+		}
 		return false, nil
 	}
 
@@ -194,6 +204,8 @@ func revealFile(ctx context.Context, path, parentWindow, activationToken string,
 		if !isPortalUnavailable(err) {
 			return fmt.Errorf("linuxdesktop: FileManager1.ShowItems: %w", err)
 		}
+	} else if err := platform.ShellCanceled(ctx); err != nil {
+		return err
 	}
 	return launchXDGOpen(ctx, filepath.Dir(absPath), activationToken, lookPath)
 }
@@ -238,58 +250,4 @@ func launchXDGOpen(ctx context.Context, target, activationToken string, lookPath
 	case <-timer.C:
 		return nil
 	}
-}
-
-func (p *Services) openOutboundTarget(ctx context.Context, target, parentWindow, activationToken string, isFile bool, done func(error)) {
-	if done == nil {
-		return
-	}
-	if ctx != nil && ctx.Err() != nil {
-		p.post(func() { done(platform.ErrCanceled) })
-		return
-	}
-	if strings.TrimSpace(target) == "" || strings.ContainsRune(target, '\x00') {
-		p.post(func() { done(errors.New("linuxdesktop: empty or invalid target")) })
-		return
-	}
-	usePortal := portalOpenURL
-	if isFile {
-		// Bind the path before dispatch so both backends see the same file
-		// and xdg-open cannot interpret a leading dash as an option.
-		path, err := filepath.Abs(target)
-		if err != nil {
-			p.post(func() { done(fmt.Errorf("linuxdesktop: open %q: %w", target, err)) })
-			return
-		}
-		target, usePortal = path, portalOpenFile
-	}
-
-	var once sync.Once
-	finished := make(chan struct{})
-	report := func(err error) {
-		once.Do(func() {
-			close(finished)
-			if ctx != nil && ctx.Err() != nil && err == nil {
-				err = platform.ErrCanceled
-			}
-			p.post(func() { done(err) })
-		})
-	}
-	if ctx != nil && ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				report(platform.ErrCanceled)
-			case <-finished:
-			}
-		}()
-	}
-
-	go func() {
-		if handled, err := usePortal(ctx, target, parentWindow, activationToken); handled {
-			report(err)
-			return
-		}
-		report(launchXDGOpen(ctx, target, activationToken, exec.LookPath))
-	}()
 }

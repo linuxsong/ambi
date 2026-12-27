@@ -13,28 +13,72 @@ import (
 
 const xdndConvertWait = time.Second
 
+func (p *plat) outboundPost() func(func()) {
+	if p.Services != nil {
+		if post := p.Services.PostFunc(); post != nil {
+			return post
+		}
+	}
+	return p.Post
+}
+
 // OpenURL implements platform.Launcher by forwarding to Linux desktop services
 // with the caller window formatted as an XDG portal "x11:<hex>" handle.
 func (p *plat) OpenURL(ctx context.Context, rawURL string, from platform.Window, done func(error)) {
-	p.Services.OpenExternalURL(ctx, rawURL, x11WindowHandle(from), "", done)
+	post := p.outboundPost()
+	svc := p.Services
+	if svc == nil {
+		p.outbound.SettleImmediate(ctx, post, done, platform.ErrUnavailable)
+		return
+	}
+	parent := x11WindowHandle(from)
+	p.outbound.RunOperation(ctx, post, done, func(opCtx context.Context) error {
+		return svc.RunExternalURL(opCtx, rawURL, parent, "")
+	})
 }
 
 // OpenFile implements platform.Launcher by forwarding to Linux desktop services
 // with the caller window formatted as an XDG portal "x11:<hex>" handle.
 func (p *plat) OpenFile(ctx context.Context, path string, from platform.Window, done func(error)) {
-	p.Services.OpenExternalFile(ctx, path, x11WindowHandle(from), "", done)
+	post := p.outboundPost()
+	svc := p.Services
+	if svc == nil {
+		p.outbound.SettleImmediate(ctx, post, done, platform.ErrUnavailable)
+		return
+	}
+	parent := x11WindowHandle(from)
+	p.outbound.RunOperation(ctx, post, done, func(opCtx context.Context) error {
+		return svc.RunExternalFile(opCtx, path, parent, "")
+	})
 }
 
 // RevealFile implements platform.ShellFiles by forwarding to Linux desktop
 // services with the caller window formatted as an XDG portal "x11:<hex>" handle.
 func (p *plat) RevealFile(ctx context.Context, path string, from platform.Window, done func(error)) {
-	p.Services.RevealExternalFile(ctx, path, x11WindowHandle(from), "", done)
+	post := p.outboundPost()
+	svc := p.Services
+	if svc == nil {
+		p.outbound.SettleImmediate(ctx, post, done, platform.ErrUnavailable)
+		return
+	}
+	parent := x11WindowHandle(from)
+	p.outbound.RunOperation(ctx, post, done, func(opCtx context.Context) error {
+		return svc.RunRevealExternalFile(opCtx, path, parent, "")
+	})
 }
 
 // TrashFile implements platform.ShellFiles by forwarding to Linux desktop
 // services (Portal Trash / gio trash / FreeDesktop Trash).
 func (p *plat) TrashFile(ctx context.Context, path string, _ platform.Window, done func(error)) {
-	p.Services.TrashExternalFile(ctx, path, done)
+	post := p.outboundPost()
+	svc := p.Services
+	if svc == nil {
+		p.outbound.SettleImmediate(ctx, post, done, platform.ErrUnavailable)
+		return
+	}
+	p.outbound.RunOperation(ctx, post, done, func(opCtx context.Context) error {
+		return svc.RunTrashExternalFile(opCtx, path)
+	})
 }
 
 // ShareSupport implements platform.ShareTarget; X11 desktop has no system share sheet.
@@ -44,14 +88,7 @@ func (p *plat) ShareSupport(_ platform.Window) platform.CapabilitySupport {
 
 // Share implements platform.ShareTarget and asynchronously reports platform.ErrUnsupported.
 func (p *plat) Share(ctx context.Context, _ platform.Window, _ platform.ShareData, _ platform.Rect, done func(error)) {
-	if done == nil {
-		return
-	}
-	err := platform.ErrUnsupported
-	if ctx != nil && ctx.Err() != nil {
-		err = platform.ErrCanceled
-	}
-	p.Post(func() { done(err) })
+	p.outbound.SettleImmediate(ctx, p.outboundPost(), done, platform.ErrUnsupported)
 }
 
 func x11WindowHandle(from platform.Window) string {

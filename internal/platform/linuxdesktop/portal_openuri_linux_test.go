@@ -383,3 +383,168 @@ func TestOpenURIPortalDBus(t *testing.T) {
 		t.Fatal("in-flight cancel did not invoke portal Request.Close")
 	}
 }
+
+type flipCancelCtx struct {
+	context.Context
+	checks atomic.Int32
+	flipAt int32
+	cancel context.CancelFunc
+}
+
+func (c *flipCancelCtx) Err() error {
+	if c.checks.Add(1) >= c.flipAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
+	testexcl.Exclusive(t)
+
+	// PostFunc nil-receiver safety.
+	var nilSvc *Services
+	if nilSvc.PostFunc() != nil {
+		t.Fatal("nil Services.PostFunc() != nil")
+	}
+
+	// Empty and NUL targets rejected by RunExternalURL / RunExternalFile.
+	var svc Services
+	for _, bad := range []string{"", "   ", "https://example.com/\x00bad"} {
+		if err := svc.RunExternalURL(context.Background(), bad, "", ""); err == nil {
+			t.Fatalf("RunExternalURL(%q) unexpectedly succeeded", bad)
+		}
+		if err := svc.RunExternalFile(context.Background(), bad, "", ""); err == nil {
+			t.Fatalf("RunExternalFile(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Fire-and-forget and irreversible-point checks run with a fake xdg-open on PATH.
+	t.Run("fire-and-forget-and-no-overwrite-after-start", func(t *testing.T) {
+		touchBin, err := exec.LookPath("touch")
+		if err != nil {
+			t.Fatalf("locate touch: %v", err)
+		}
+		sleepBin, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Fatalf("locate sleep: %v", err)
+		}
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "ff.log")
+		xdgOpen := filepath.Join(dir, "xdg-open")
+		if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\nprintf '%s\\n' \"$1\" > "+logFile+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-bus"))
+
+		ffSvc := New("x11", func(fn func()) { go fn() })
+		ffSvc.OpenExternalURL(context.Background(), "https://example.com/ff", "", "", nil)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			raw, err := os.ReadFile(logFile)
+			if err == nil && strings.TrimSpace(string(raw)) == "https://example.com/ff" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("fire-and-forget OpenExternalURL did not invoke xdg-open: %q (%v)", string(raw), err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Once xdg-open has started (irreversible point), later ctx cancellation must NOT overwrite nil result.
+		started := filepath.Join(dir, "started")
+		if err := os.WriteFile(xdgOpen, []byte(fmt.Sprintf("#!/bin/sh\n%q %q\nexec %q 0.3\n", touchBin, started, sleepBin)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		launchCtx, cancelLaunch := context.WithCancel(context.Background())
+		posted := make(chan func(), 4)
+		postSvc := New("x11", func(fn func()) { posted <- fn })
+		var launchErr error
+		postSvc.OpenExternalURL(launchCtx, "https://example.com/started", "", "", func(err error) { launchErr = err })
+		deadline = time.Now().Add(3 * time.Second)
+		for _, err := os.Stat(started); err != nil; _, err = os.Stat(started) {
+			if time.Now().After(deadline) {
+				t.Fatalf("xdg-open did not start: %v", err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		cancelLaunch()
+		(<-posted)()
+		if launchErr != nil {
+			t.Fatalf("result overwritten after irreversible point: got %v, want nil", launchErr)
+		}
+
+		// Portal session failure with ctx canceled returns (true, ErrCanceled) instead of falling back to xdg-open.
+		_ = os.Remove(logFile)
+		if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\necho \"$1\" >> "+logFile+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			fn   func(context.Context) (bool, error)
+		}{
+			{"OpenURL session cancel", func(ctx context.Context) (bool, error) { return portalOpenURL(ctx, "https://example.com/s", "", "") }},
+			{"OpenFile session cancel", func(ctx context.Context) (bool, error) { return portalOpenFile(ctx, "/tmp/x", "", "") }},
+		} {
+			base, cancel := context.WithCancel(context.Background())
+			fc := &flipCancelCtx{Context: base, flipAt: 2, cancel: cancel}
+			if handled, err := tc.fn(fc); !handled || !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("%s = (%v, %v), want (true, ErrCanceled)", tc.name, handled, err)
+			}
+			cancel()
+		}
+		if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
+			t.Fatalf("canceled portal request fell back to xdg-open: %q", raw)
+		}
+	})
+
+	// Real session bus without portal owner: flipping cancel during portalInterfaceVersion
+	// and callPortalRequest.AddMatchSignalContext must map to ErrCanceled without fallback.
+	startTestSessionBus(t)
+	logFile := filepath.Join(t.TempDir(), "fallback.log")
+	dir := t.TempDir()
+	xdgOpen := filepath.Join(dir, "xdg-open")
+	if err := os.WriteFile(xdgOpen, []byte("#!/bin/sh\necho \"$1\" >> "+logFile+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	for _, tc := range []struct {
+		name string
+		fn   func(context.Context) (bool, error)
+	}{
+		{"OpenURL version cancel", func(ctx context.Context) (bool, error) { return portalOpenURL(ctx, "https://example.com/v", "", "") }},
+		{"OpenFile version cancel", func(ctx context.Context) (bool, error) { return portalOpenFile(ctx, "/tmp/x", "", "") }},
+	} {
+		// Start at flipAt=3 (after openPortalSession's initial Err check) and run
+		// across the portalInterfaceVersion window without stopping at session cancel.
+		hit := false
+		for flipAt := int32(3); flipAt <= 12; flipAt++ {
+			base, cancel := context.WithCancel(context.Background())
+			fc := &flipCancelCtx{Context: base, flipAt: flipAt, cancel: cancel}
+			handled, err := tc.fn(fc)
+			cancel()
+			if handled && errors.Is(err, platform.ErrCanceled) {
+				hit = true
+			}
+		}
+		if !hit {
+			t.Fatalf("%s never mapped cancellation to (true, ErrCanceled)", tc.name)
+		}
+	}
+
+	// portal_linux.go AddMatchSignalContext failure with ctx canceled returns ErrCanceled.
+	conn := testBusConn(t)
+	_ = conn.Close()
+	base, cancel := context.WithCancel(context.Background())
+	fc := &flipCancelCtx{Context: base, flipAt: 2, cancel: cancel}
+	_, _, err := callPortalRequest(fc, conn, openURIInterface+".OpenURI", nil, func(string, map[string]dbus.Variant) []any {
+		return nil
+	})
+	cancel()
+	if !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("callPortalRequest AddMatch cancel = %v, want ErrCanceled", err)
+	}
+	if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
+		t.Fatalf("canceled portal request fell back to xdg-open: %q", raw)
+	}
+}

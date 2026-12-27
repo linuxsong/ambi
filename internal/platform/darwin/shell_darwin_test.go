@@ -1430,3 +1430,173 @@ func TestDarwinShareEdgeContracts(t *testing.T) {
 		}
 	})
 }
+
+func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	drainApp := func(a *app) {
+		a.drainPostedBatch(func() {})
+	}
+
+	t.Run("pre-Run-preserved-and-validation-settles-once", func(t *testing.T) {
+		onAnyMain(t, func() {
+			a := &app{}
+			var preErr, badURLErr, badFileErr, badRevealErr, badTrashErr error
+			var preCalls, badURLCalls, badFileCalls, badRevealCalls, badTrashCalls int
+			a.openWorkspace = func(_ objc.ID, report func(error)) {
+				report(nil)
+				// Duplicate completion from NSWorkspace must not deliver twice.
+				report(errors.New("duplicate"))
+			}
+			a.OpenURL(context.Background(), "https://example.com/pre", nil, func(err error) {
+				preCalls++
+				preErr = err
+			})
+			a.OpenURL(context.Background(), "   ", nil, func(err error) {
+				badURLCalls++
+				badURLErr = err
+			})
+			a.OpenFile(context.Background(), "", nil, func(err error) {
+				badFileCalls++
+				badFileErr = err
+			})
+			a.RevealFile(context.Background(), "", nil, func(err error) {
+				badRevealCalls++
+				badRevealErr = err
+			})
+			a.TrashFile(context.Background(), "", nil, func(err error) {
+				badTrashCalls++
+				badTrashErr = err
+			})
+			// First Run sees dead == false and must NOT reset pending pre-Run work.
+			a.prepareOutboundForRun()
+			if a.outbound.PendingCount() != 5 {
+				t.Errorf("first prepareOutboundForRun dropped pre-Run pending: got %d, want 5", a.outbound.PendingCount())
+			}
+			drainApp(a)
+			if preCalls != 1 || preErr != nil {
+				t.Errorf("pre-Run OpenURL = (calls=%d err=%v), want (1, nil)", preCalls, preErr)
+			}
+			for name, got := range map[string]struct {
+				calls int
+				err   error
+			}{
+				"badURL":    {badURLCalls, badURLErr},
+				"badFile":   {badFileCalls, badFileErr},
+				"badReveal": {badRevealCalls, badRevealErr},
+				"badTrash":  {badTrashCalls, badTrashErr},
+			} {
+				if got.calls != 1 || got.err == nil {
+					t.Errorf("%s = (calls=%d err=%v), want (1, non-nil)", name, got.calls, got.err)
+				}
+			}
+
+			// Pre-Run Quit must also survive the first prepareOutboundForRun.
+			aPreQuit := &app{}
+			var openCalled bool
+			aPreQuit.openWorkspace = func(objc.ID, func(error)) { openCalled = true }
+			aPreQuit.Quit()
+			aPreQuit.prepareOutboundForRun()
+			if !aPreQuit.outbound.IsQuitting() {
+				t.Error("first prepareOutboundForRun cleared pre-Run Quit state")
+			}
+			var canceledErr error
+			aPreQuit.OpenURL(context.Background(), "https://example.com/after-pre-quit", nil, func(err error) {
+				canceledErr = err
+			})
+			// Fire-and-forget while Quitting performs zero side effects.
+			aPreQuit.OpenURL(context.Background(), "https://example.com/ff-quit", nil, nil)
+			drainApp(aPreQuit)
+			if openCalled || !errors.Is(canceledErr, platform.ErrCanceled) {
+				t.Errorf("pre-Run Quit failed: openCalled=%v err=%v", openCalled, canceledErr)
+			}
+		})
+	})
+
+	t.Run("shutdown-drain-ffi-abort-and-second-run-reset", func(t *testing.T) {
+		onAnyMain(t, func() {
+			a := &app{}
+			var reports []func(error)
+			a.openWorkspace = func(_ objc.ID, report func(error)) { reports = append(reports, report) }
+			var got1, got2 error
+			var calls1, calls2 int
+			a.OpenURL(context.Background(), "https://example.com/1", nil, func(err error) {
+				calls1++
+				got1 = err
+			})
+			a.OpenURL(context.Background(), "https://example.com/2", nil, func(err error) {
+				calls2++
+				got2 = err
+			})
+			// Settle #1 before shutdown; leave #2 pending until DrainOnShutdown.
+			reports[0](nil)
+			a.shutdown()
+			if calls1 != 1 || got1 != nil || calls2 != 1 || !errors.Is(got2, platform.ErrCanceled) {
+				t.Errorf("shutdown drain = (1:%d/%v, 2:%d/%v)", calls1, got1, calls2, got2)
+			}
+			if !a.dead.Load() || !a.outbound.IsShuttingDown() || a.outbound.PendingCount() != 0 {
+				t.Errorf("post-shutdown state unexpected: dead=%v shutting=%v pending=%d",
+					a.dead.Load(), a.outbound.IsShuttingDown(), a.outbound.PendingCount())
+			}
+
+			// Second Run sees wasDead == true and resets outbound to Open.
+			a.shuttingDown = false
+			a.prepareOutboundForRun()
+			if a.outbound.IsQuitting() || a.outbound.IsShuttingDown() {
+				t.Error("second prepareOutboundForRun did not reset outbound barrier")
+			}
+			var run2Err error
+			var run2Calls int
+			a.OpenURL(context.Background(), "https://example.com/r2", nil, func(err error) {
+				run2Calls++
+				run2Err = err
+			})
+			// Fire-and-forget in Open executes side effect.
+			var ffRan bool
+			a.openWorkspace = func(_ objc.ID, report func(error)) {
+				ffRan = true
+				report(nil)
+			}
+			a.OpenURL(context.Background(), "https://example.com/r2-ff", nil, nil)
+			if !ffRan {
+				t.Error("fire-and-forget OpenURL did not execute in Open phase")
+			}
+			a.shutdown()
+			if run2Calls != 1 || !errors.Is(run2Err, platform.ErrCanceled) {
+				t.Errorf("run2 shutdown = (calls=%d err=%v), want (1, ErrCanceled)", run2Calls, run2Err)
+			}
+
+			// drainOutboundOnShutdown stops before invoking subsequent callbacks when ffiTripped() turns true.
+			aFFI := &app{}
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			aFFI.ffi = g
+			var ffiOrder []int
+			aFFI.openWorkspace = func(objc.ID, func(error)) {}
+			aFFI.OpenURL(context.Background(), "https://example.com/f1", nil, func(error) {
+				ffiOrder = append(ffiOrder, 1)
+				g.Catch("darwin-drain-boom")
+			})
+			aFFI.OpenURL(context.Background(), "https://example.com/f2", nil, func(error) {
+				ffiOrder = append(ffiOrder, 2)
+			})
+			aFFI.drainOutboundOnShutdown()
+			if !slices.Equal(ffiOrder, []int{1}) {
+				t.Errorf("drainOutboundOnShutdown ignored ffiTripped: order=%v", ffiOrder)
+			}
+
+			// abortFromFFI and minimalTeardownOnFatal discard pending handles with zero callbacks.
+			aAbort := &app{}
+			var abortRan bool
+			aAbort.openWorkspace = func(objc.ID, func(error)) {}
+			aAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
+			aAbort.abortFromFFI()
+			aAbort.minimalTeardownOnFatal()
+			if abortRan || aAbort.outbound.PendingCount() != 0 || !aAbort.outbound.IsShuttingDown() {
+				t.Errorf("abortFromFFI/minimalTeardownOnFatal leaked callback or pending: ran=%v pending=%d",
+					abortRan, aAbort.outbound.PendingCount())
+			}
+		})
+	})
+}

@@ -91,6 +91,7 @@ type app struct {
 	trashWorkspace  func(urls objc.ID, done func(error))
 	showSharePicker func(picker objc.ID, rect nsRect)
 	share           shareState
+	outbound        platform.OutboundBarrier
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
@@ -224,9 +225,7 @@ func (a *app) Run(ready func()) error {
 	a.shuttingDown = false
 	a.invalidateDisplayCache()
 	a.abortModalWakes.Store(0)
-	a.mu.Lock()
-	a.dead.Store(false)
-	a.mu.Unlock()
+	a.prepareOutboundForRun()
 	a.running = true
 	g := platform.NewFFIGuard(a.abortFromFFI)
 	a.ffi = g
@@ -454,12 +453,28 @@ func (a *app) FlushPendingDestroys() {
 	a.reclaimPendingDestroys()
 }
 
+func (a *app) prepareOutboundForRun() {
+	a.mu.Lock()
+	wasDead := a.dead.Swap(false)
+	a.mu.Unlock()
+	if wasDead {
+		a.outbound.Reset()
+	}
+}
+
+func (a *app) drainOutboundOnShutdown() {
+	a.enterCallback()
+	defer a.leaveCallback()
+	a.outbound.DrainOnShutdown(a.ffiTripped)
+}
+
 func (a *app) shutdown() {
 	if a.ffiTripped() {
 		a.minimalTeardownOnFatal()
 		return
 	}
 	a.shuttingDown = true
+	a.outbound.BeginShutdown()
 	a.cancelAllFilePanels()
 	if a.ffiTripped() {
 		a.minimalTeardownOnFatal()
@@ -516,12 +531,18 @@ func (a *app) shutdown() {
 		a.minimalTeardownOnFatal()
 		return
 	}
+	a.drainOutboundOnShutdown()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	a.mu.Lock()
 	a.dead.Store(true)
 	q := a.queue
 	a.queue = nil
 	a.mu.Unlock()
 	clear(q)
+	a.outbound.MarkDead()
 	a.share.completionsPosted = false
 	a.drainShareCompletions()
 	if len(a.pendingReleases) > 0 {
@@ -562,6 +583,7 @@ func (a *app) cancelPointerStreams() {
 
 // Quit stops the event loop; Run returns afterwards. Safe from any goroutine.
 func (a *app) Quit() {
+	a.outbound.BeginQuit()
 	a.Post(func() {
 		send(a.nsApp, "stop:", objc.ID(0))
 		// -stop: is only noticed after the next event is dispatched.
@@ -644,6 +666,7 @@ func (a *app) abortFromFFI() {
 	if a == nil {
 		return
 	}
+	a.outbound.Abort()
 	if !isMainThread() || a.nsApp == 0 {
 		a.wake()
 		return
@@ -676,6 +699,7 @@ func (a *app) unwindOnMainForFatal() {
 }
 
 func (a *app) minimalTeardownOnFatal() {
+	a.outbound.Abort()
 	a.running = false
 	a.dead.Store(true)
 	a.invalidateDisplayCache()

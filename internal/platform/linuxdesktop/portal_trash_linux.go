@@ -97,6 +97,9 @@ func trashFile(ctx context.Context, path string, env trashEnv) error {
 			}
 		}
 	}
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
 	if gio, err := env.lookPath("gio"); err == nil {
 		if isLink && env.getenv("GIO_USE_PORTALS") == "1" {
 			return fmt.Errorf("linuxdesktop: trash %q: gio uses the Trash portal (GIO_USE_PORTALS=1), which cannot move a symbolic link: %w", absPath, platform.ErrUnsupported)
@@ -160,6 +163,9 @@ func gioTrash(ctx context.Context, gio, absPath string, timeout time.Duration) e
 // with O_EXCL, the file is renamed without replacing anything, and files on
 // another filesystem are refused rather than copied and deleted.
 func xdgTrash(ctx context.Context, absPath string, env trashEnv) error {
+	if err := platform.ShellCanceled(ctx); err != nil {
+		return err
+	}
 	dataHome := env.getenv("XDG_DATA_HOME")
 	if dataHome == "" {
 		home := env.getenv("HOME")

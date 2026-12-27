@@ -52,6 +52,7 @@ type activationState struct {
 
 type externalActivationRequest struct {
 	p       *Platform
+	ctx     context.Context
 	req     uintptr
 	timer   *time.Timer
 	stopCh  chan struct{}
@@ -63,7 +64,7 @@ func (r *externalActivationRequest) finish(token string, canceled bool) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return
 	}
-	if r.p != nil && r.p.isQuitting() {
+	if (r.p != nil && r.p.isQuitting()) || (r.ctx != nil && r.ctx.Err() != nil) {
 		token = ""
 		canceled = true
 	}
@@ -199,6 +200,7 @@ func (p *Platform) requestExternalActivationToken(ctx context.Context, from plat
 	}
 	entry := &externalActivationRequest{
 		p:      p,
+		ctx:    ctx,
 		req:    req,
 		stopCh: make(chan struct{}),
 		onDone: done,

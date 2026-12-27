@@ -2559,6 +2559,7 @@ func TestSemanticsRelationsCachePropagation(t *testing.T) {
 	adLabel := NewState("Opt1")
 	unrelated := NewState(0)
 
+	adOptPresent := NewState(true)
 	root := Func(func(cx *Cx) Element {
 		// Unsemantic nested Div/Row wrappers force propagation through buildSplicedOut (Codex P1-1).
 		wrappedRelHost := Div(Row(
@@ -2577,9 +2578,13 @@ func TestSemanticsRelationsCachePropagation(t *testing.T) {
 		if extLabel.Get(cx) != "" {
 			lblEl = Text(extLabel.Get(cx)).Ref(extLblRef)
 		}
+		var adOptEl Element
+		if adOptPresent.Get(cx) {
+			adOptEl = WithSemantics(NewSemantics().Role(RoleOption).Label(adLabel.Get(cx)).Build(), Div().ID("ad-opt").Ref(adOptRef))
+		}
 		return Column(
 			lblEl,
-			WithSemantics(NewSemantics().Role(RoleOption).Label(adLabel.Get(cx)).Build(), Div().ID("ad-opt").Ref(adOptRef)),
+			adOptEl,
 			wrappedRelHost,
 			wrappedADHost,
 			Text("U "+string(rune('0'+unrelated.Get(cx)))).ID("u"),
@@ -2629,13 +2634,26 @@ func TestSemanticsRelationsCachePropagation(t *testing.T) {
 		t.Fatalf("after restore wrapped-rel-host = (%q, %d), want Restored/1", rh3.Label(), rh3.LabelledByIDCount())
 	}
 
-	// ActiveDescendant-only subtree retains hasActiveDesc propagation independently.
+	// ActiveDescendant-only subtree retains hasActiveDesc propagation independently:
+	// remove target -> clears ActiveDescendantID, restore target -> rebinds.
 	adLabel.Set("Opt2")
 	unrelated.Set(1)
 	hc.Frame()
 	adh1, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-ad-host")
 	if adh1.ActiveDescendantID() != "ad-opt" {
 		t.Fatalf("after opt update wrapped-ad-host ad = %q, want ad-opt", adh1.ActiveDescendantID())
+	}
+	adOptPresent.Set(false)
+	hc.Frame()
+	adh2, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-ad-host")
+	if adh2.ActiveDescendantID() != "" {
+		t.Fatalf("after ad-opt removal wrapped-ad-host ad = %q, want empty", adh2.ActiveDescendantID())
+	}
+	adOptPresent.Set(true)
+	hc.Frame()
+	adh3, _ := hc.win.pipeline.tree.sem.tree.Find("wrapped-ad-host")
+	if adh3.ActiveDescendantID() != "ad-opt" {
+		t.Fatalf("after ad-opt restore wrapped-ad-host ad = %q, want ad-opt", adh3.ActiveDescendantID())
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
@@ -2774,5 +2792,112 @@ func TestSemanticsRelationsExtraGuardsAndExports(t *testing.T) {
 	badAXSt := &SemanticTree{root: &semNode{role: RoleWindow}}
 	if verifyRelationAndAnonInvariants(tree, badAXSt, &platform.AXNode{ID: "wrong-root"}, true) == nil {
 		t.Fatal("expected verifyAXIDUniquenessAndAnonTargets mismatch")
+	}
+}
+
+func TestSemanticsTextLinkValuePresenceThreeFrames(t *testing.T) {
+	// 1. Keyed element toggled unset -> Value("") -> unset through real Frame() + VerifyIncremental().
+	mode := NewState(0)
+	keyedRoot := Func(func(cx *Cx) Element {
+		sb := NewSemantics().Role(RoleLink).Label("Docs")
+		if mode.Get(cx) == 1 {
+			sb.Value("")
+		}
+		return Column(WithSemantics(sb.Build(), Div().Key("k-link").ID("k-link")))
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                300,
+		Height:               120,
+		Root:                 keyedRoot,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	for _, next := range []int{1, 2} {
+		mode.Set(next)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("mode %d VerifyIncremental failed: %v", next, err)
+		}
+	}
+
+	// 2. Real keyed kindTextLink toggling unset Value -> explicit Value("") -> unset Value
+	// must flip dirtySemantics and refresh both SemNode.Value and AXNode.Value (href -> "" -> href).
+	const href = "https://docs.example/guide"
+	richRoot := Column(Rich(Span("Docs").Href(href)).ID("rich-link"))
+	hcLink := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:  300,
+		Height: 120,
+		Root:   richRoot,
+	})
+	defer hcLink.Close()
+
+	tree := hcLink.win.pipeline.tree
+	parent := tree.arena.resolve(tree.ids.semNodeByID["rich-link"])
+	if parent == nil || len(parent.children) != 1 || parent.children[0].kind != kindTextLink {
+		t.Fatalf("expected single kindTextLink child under rich-link, got %+v", parent)
+	}
+	linkNode := parent.children[0]
+	linkCold := linkNode.ensureCold()
+	exportAndFind := func() (SemNode, *platform.AXNode) {
+		t.Helper()
+		hcLink.win.pipeline.runSemanticsExportPhase(tree.rootNode(), 300, 120, true)
+		var foundSem SemNode
+		for d := range tree.sem.tree.Root().Descendants() {
+			if d.NodeID() == linkNode.id {
+				foundSem = d
+				break
+			}
+		}
+		if !foundSem.Valid() {
+			t.Fatal("missing exported kindTextLink SemNode")
+		}
+		var walkAX func(*platform.AXNode) *platform.AXNode
+		walkAX = func(n *platform.AXNode) *platform.AXNode {
+			if n == nil {
+				return nil
+			}
+			if n.ID == foundSem.ID() && n.Role == "link" {
+				return n
+			}
+			for _, ch := range n.Children {
+				if hit := walkAX(ch); hit != nil {
+					return hit
+				}
+			}
+			return nil
+		}
+		ax := walkAX(tree.sem.axRoot)
+		if ax == nil {
+			t.Fatal("missing exported kindTextLink AXNode")
+		}
+		return foundSem, ax
+	}
+
+	// Frame 1: unset Value -> falls back to href.
+	syncNodeSemantics(tree, linkNode, linkCold, NewSemantics().Role(RoleLink).Build().spec)
+	s0, ax0 := exportAndFind()
+	if s0.Value() != href || ax0.Value != href {
+		t.Fatalf("frame 1 (unset Value) got sem=%q ax=%q, want %q", s0.Value(), ax0.Value, href)
+	}
+
+	// Frame 2: explicit Value("") -> must mark dirtySemantics and emit empty Value.
+	syncNodeSemantics(tree, linkNode, linkCold, NewSemantics().Role(RoleLink).Value("").Build().spec)
+	if linkNode.dirty&dirtySemantics == 0 {
+		t.Fatal(`frame 2 (unset -> Value("")) did not mark dirtySemantics`)
+	}
+	s1, ax1 := exportAndFind()
+	if s1.Value() != "" || ax1.Value != "" {
+		t.Fatalf(`frame 2 (explicit Value("")) got sem=%q ax=%q, want empty`, s1.Value(), ax1.Value)
+	}
+
+	// Frame 3: unset Value again -> must mark dirtySemantics and restore href.
+	syncNodeSemantics(tree, linkNode, linkCold, NewSemantics().Role(RoleLink).Build().spec)
+	if linkNode.dirty&dirtySemantics == 0 {
+		t.Fatal(`frame 3 (Value("") -> unset) did not mark dirtySemantics`)
+	}
+	s2, ax2 := exportAndFind()
+	if s2.Value() != href || ax2.Value != href {
+		t.Fatalf("frame 3 (restored unset Value) got sem=%q ax=%q, want %q", s2.Value(), ax2.Value, href)
 	}
 }

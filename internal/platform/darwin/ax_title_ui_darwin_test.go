@@ -144,5 +144,39 @@ func TestGUIAXTitleUIElement(t *testing.T) {
 		if _, exists := w.ax.titleUIHosts[axKey{id: "ghost-retired"}]; exists {
 			t.Fatal("ghost key was not evicted from titleUIHosts")
 		}
+
+		// 9. Existing button migrating from explicit AXTitle (no relation) into relation clears AXTitle
+		//    and binds accessibilityTitleUIElement; retiring only the target unbinds and restores AXTitle.
+		btnExplicit := &platform.AXNode{ID: "mig-btn", Role: "button", Label: "Explicit", W: 100, H: 24, Checked: -1}
+		btnRel := &platform.AXNode{
+			ID: "mig-btn", Role: "button", Label: "Name",
+			LabelledByIDs: []string{"lbl"}, LabelFromRelation: true, W: 100, H: 24, Checked: -1,
+		}
+		publishAXNow(w, mkTree(lblNode("Name", ""), btnExplicit))
+		bEl1 := w.ax.nodes[axKey{id: "mig-btn"}].el
+		if got := goString(send(bEl1, "accessibilityTitle")); got != "Explicit" {
+			t.Fatalf("pre-migration button title = %q, want Explicit", got)
+		}
+		publishAXNow(w, mkTree(lblNode("Name", ""), btnRel))
+		bEl2 := w.ax.nodes[axKey{id: "mig-btn"}].el
+		lMig := w.ax.nodes[axKey{id: "lbl"}].el
+		if bEl2 != bEl1 {
+			t.Fatalf("expected button element reuse across relation migration: %#x != %#x", bEl2, bEl1)
+		}
+		if got := send(bEl2, "accessibilityTitleUIElement"); got != lMig {
+			t.Fatalf("migrated button accessibilityTitleUIElement = %#x, want %#x", got, lMig)
+		}
+		if got := goString(send(bEl2, "accessibilityTitle")); got != "" {
+			t.Fatalf("migrated button retained physical AXTitle: %q", got)
+		}
+		// Target retires alone while host keeps declaration.
+		publishAXNow(w, mkTree(btnRel))
+		bEl3 := w.ax.nodes[axKey{id: "mig-btn"}].el
+		if got := send(bEl3, "accessibilityTitleUIElement"); got != 0 {
+			t.Fatalf("target-retired button kept titleUIElement %#x", got)
+		}
+		if got := goString(send(bEl3, "accessibilityTitle")); got != "Name" {
+			t.Fatalf("target-retired button title = %q, want Name", got)
+		}
 	})
 }

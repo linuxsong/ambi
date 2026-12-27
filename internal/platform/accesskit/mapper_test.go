@@ -1961,6 +1961,60 @@ func TestMapperLabelledByDescribedByAndTargetRename(t *testing.T) {
 		}
 	})
 
+	// 3b. Partial target text loss falls back to scalar instead of suppressing label (R0 P1-2).
+	t.Run("partial_target_text_loss_falls_back_to_scalar", func(t *testing.T) {
+		// 1) updateWindows: RoleParagraph container target contributes no direct name; Work survives alone -> must fall back.
+		var winM mapper
+		para := &platform.AXNode{
+			ID: "para", Role: "paragraph", Checked: -1,
+			Children: []*platform.AXNode{{ID: "p-txt", Role: "statictext", Label: "Email", Checked: -1}},
+		}
+		work := &platform.AXNode{ID: "work", Role: "statictext", Label: "Work", Checked: -1}
+		hWin := &platform.AXNode{
+			ID: "h-win", Role: "textfield", Label: "Email Work",
+			LabelledByIDs: []string{"para", "work"}, LabelFromRelation: true, Checked: -1,
+		}
+		wu := winM.updateWindows(windowTree(para, work, hWin), nil)
+		gotWin := nodeWithID(t, wu, winM.id("h-win"))
+		if gotWin.labelledBy != nil || gotWin.label != "Email Work" {
+			t.Fatalf("updateWindows partial loss suppressed label: %+v", gotWin)
+		}
+
+		// 2) update (labelAsValue=false): roleLabel target is skipped; Button survives alone -> must fall back.
+		var macM mapper
+		emailLbl := &platform.AXNode{ID: "email", Role: "statictext", Label: "Email", Checked: -1}
+		helpBtn := &platform.AXNode{ID: "help", Role: "button", Label: "Help", Checked: -1}
+		hMac := &platform.AXNode{
+			ID: "h-mac", Role: "textfield", Label: "Email Help",
+			LabelledByIDs: []string{"email", "help"}, LabelFromRelation: true, Checked: -1,
+		}
+		mu := macM.update(windowTree(emailLbl, helpBtn, hMac), nil)
+		gotMac := nodeWithID(t, mu, macM.id("h-mac"))
+		if gotMac.labelledBy != nil || gotMac.label != "Email Help" {
+			t.Fatalf("update(labelAsValue=false) partial loss suppressed label: %+v", gotMac)
+		}
+
+		// 3) Multiple surviving non-empty targets: exact joined match binds, mismatch falls back (covers len>1 true/false).
+		var mMulti mapper
+		b1 := &platform.AXNode{ID: "b1", Role: "button", Label: "First", Checked: -1}
+		b2 := &platform.AXNode{ID: "b2", Role: "button", Label: "Second", Checked: -1}
+		hEq := &platform.AXNode{
+			ID: "h-eq", Role: "textfield", Label: "First Second",
+			LabelledByIDs: []string{"b1", "b2"}, LabelFromRelation: true, Checked: -1,
+		}
+		hNe := &platform.AXNode{
+			ID: "h-ne", Role: "textfield", Label: "First Middle Second",
+			LabelledByIDs: []string{"b1", "b2"}, LabelFromRelation: true, Checked: -1,
+		}
+		mm := mMulti.update(windowTree(b1, b2, hEq, hNe), nil)
+		if g := nodeWithID(t, mm, mMulti.id("h-eq")); !slices.Equal(g.labelledBy, []uint64{mMulti.id("b1"), mMulti.id("b2")}) || g.label != "" {
+			t.Fatalf("multi-target exact match failed: %+v", g)
+		}
+		if g := nodeWithID(t, mm, mMulti.id("h-ne")); g.labelledBy != nil || g.label != "First Middle Second" {
+			t.Fatalf("multi-target mismatch suppressed label: %+v", g)
+		}
+	})
+
 	// 4. Same-frame explicit ID reparent + focused host combining ActiveDescendantID and LabelledBy in single output node.
 	t.Run("reparent_and_focus_active_descendant_merge", func(t *testing.T) {
 		var m mapper

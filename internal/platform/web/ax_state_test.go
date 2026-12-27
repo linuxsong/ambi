@@ -1172,10 +1172,12 @@ func TestAXRelationsProjectionAndFallbacks(t *testing.T) {
 		hostTooltip := &platform.AXNode{ID: "h-tip", Role: "tooltip", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
 		hostAnonGrp := &platform.AXNode{ID: "h-grp", Role: "group", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
 		hostStatic := &platform.AXNode{ID: "h-txt", Role: "statictext", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostManual := &platform.AXNode{ID: "h-manual", Role: "textfield", Label: "Manual", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: false}
+		hostExplicitEmpty := &platform.AXNode{ID: "h-empty", Role: "textfield", Label: "", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: false}
 
 		root := &platform.AXNode{
 			ID: "r", Role: "window",
-			Children: []*platform.AXNode{paraTarget, codeTarget, bqTarget, liTarget, grpTarget, txtTarget, btnTarget, host, hostMulti, hostPara, hostCode, hostBQ, hostTooltip, hostAnonGrp, hostStatic},
+			Children: []*platform.AXNode{paraTarget, codeTarget, bqTarget, liTarget, grpTarget, txtTarget, btnTarget, host, hostMulti, hostPara, hostCode, hostBQ, hostTooltip, hostAnonGrp, hostStatic, hostManual, hostExplicitEmpty},
 		}
 		patch, ok, ov := st.sync(root)
 		if !ok || ov {
@@ -1189,11 +1191,17 @@ func TestAXRelationsProjectionAndFallbacks(t *testing.T) {
 		if !ok || len(hm.labelledByIDs) != 2 || len(hm.describedByIDs) != 3 {
 			t.Fatalf("host-multi projection wrong: %+v", hm)
 		}
-		for _, id := range []string{"h-para", "h-code", "h-bq", "h-tip", "h-txt"} {
+		for _, id := range []string{"h-para", "h-code", "h-bq", "h-tip", "h-txt", "h-manual", "h-empty"} {
 			u, found := upsertBySemID(st, patch, id)
 			if !found || len(u.labelledByIDs) != 0 {
-				t.Fatalf("naming-prohibited host %s emitted aria-labelledby: %+v", id, u)
+				t.Fatalf("host %s unexpectedly emitted aria-labelledby: %+v", id, u)
 			}
+		}
+		if uMan, _ := upsertBySemID(st, patch, "h-manual"); uMan.attrs["aria-label"] != "Manual" {
+			t.Fatalf("h-manual lost scalar aria-label: %+v", uMan)
+		}
+		if uEmp, _ := upsertBySemID(st, patch, "h-empty"); uEmp.attrs["aria-label"] != "" {
+			t.Fatalf("h-empty unexpectedly gained aria-label: %+v", uEmp)
 		}
 		// Rename target and ensure relDirty breaks skip cleanly.
 		txtTarget2 := &platform.AXNode{ID: "lbl-t", Role: "statictext", Label: "Renamed"}

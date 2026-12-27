@@ -1166,6 +1166,7 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		(a.setMask&semSetDescription != 0) == (b.setMask&semSetDescription != 0) &&
 		a.description == b.description &&
 		a.placeholder == b.placeholder &&
+		(a.setMask&semSetValue != 0) == (b.setMask&semSetValue != 0) &&
 		a.value == b.value &&
 		a.valueText == b.valueText &&
 		a.hasRange == b.hasRange &&
@@ -1305,8 +1306,6 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 	visChanged := oldSpec.hidden != norm.hidden || oldSpec.excludeDescendants != norm.excludeDescendants
 	changed := !semanticsSpecEquivalent(&oldSpec, &norm, oldTarget, nextTarget) ||
 		oldSpec.activeDescendant != norm.activeDescendant ||
-		!semRefListsTargetEqual(t, t, &oldSpec.labelledBy, &norm.labelledBy, nil) ||
-		!semRefListsTargetEqual(t, t, &oldSpec.describedBy, &norm.describedBy, nil) ||
 		!oldSpec.labelledBy.equalRefs(norm.labelledBy) ||
 		!oldSpec.describedBy.equalRefs(norm.describedBy)
 	// Always store the latest spec so closure pointers and relation refs stay fresh.

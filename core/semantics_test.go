@@ -535,11 +535,7 @@ func TestSemanticsBuilderRelationsAndSlowPaths(t *testing.T) {
 	}
 
 	// Fast path cap=1: inline zero heap allocation, more == nil.
-	var single Semantics
-	allocs := testing.AllocsPerRun(50, func() {
-		single = NewSemantics().LabelledBy(r1).DescribedBy(r2).Build()
-	})
-	_ = allocs
+	single := NewSemantics().LabelledBy(r1).DescribedBy(r2).Build()
 	if single.spec.labelledBy.one != r1 || single.spec.labelledBy.more != nil || single.spec.labelledBy.len() != 1 {
 		t.Fatalf("cap=1 labelledBy violated inline layout: %+v", single.spec.labelledBy)
 	}
@@ -583,6 +579,13 @@ func TestSemanticsBuilderRelationsAndSlowPaths(t *testing.T) {
 	emptyDesc := NewSemantics().Role(RoleTextField).Description("").Build()
 	if semanticsScalarsEqual(unsetDesc.spec, emptyDesc.spec) {
 		t.Fatal(`Description("") must differ from unset Description`)
+	}
+	emptyVal := NewSemantics().Role(RoleTextField).Value("").Build()
+	if semanticsScalarsEqual(unsetDesc.spec, emptyVal.spec) {
+		t.Fatal(`Value("") must differ from unset Value`)
+	}
+	if !semanticsScalarsEqual(emptyVal.spec, NewSemantics().Role(RoleTextField).Value("").Build().spec) {
+		t.Fatal(`identical Value("") specs must compare equal`)
 	}
 
 	// Orthogonal specHasExternalRelationRefs and specHasRelationRefs.

@@ -263,9 +263,18 @@ func TestScrollEdgeVisitSkipsSettledRows(t *testing.T) {
 		extB2 := *extB
 		extB2.Label = "Label B2"
 		trRen := mk(extA, &extB2)
-		m2.updateWindows(trRen, nil)
+		u2Ren := m2.updateWindows(trRen, nil)
 		if visited(&m2) != 4 || m2.rel.lastResolved != 1 {
 			t.Fatalf("2-A rename visited=%d lastResolved=%d, want 4/1", visited(&m2), m2.rel.lastResolved)
+		}
+		row500Hits := 0
+		for _, n := range u2Ren.nodes {
+			if n.id == m2.id("list/row500") {
+				row500Hits++
+			}
+		}
+		if row500Hits != 1 {
+			t.Fatalf("2-A rename: row500 appeared %d times in update.nodes, want 1", row500Hits)
 		}
 		requireFullVisitResultWith(t, &m2, trRen, true, "2-A rename")
 		trRm := mk(extA)
@@ -322,9 +331,21 @@ func TestScrollEdgeVisitSkipsSettledRows(t *testing.T) {
 		shared2 := *shared
 		shared2.Label = "Shared2"
 		trRen := mk(&shared2)
-		m3.updateWindows(trRen, nil)
+		u3Ren := m3.updateWindows(trRen, nil)
 		if visited(&m3) != 3 || m3.rel.lastResolved != 1000 {
 			t.Fatalf("case3 rename visited=%d lastResolved=%d, want 3/1000", visited(&m3), m3.rel.lastResolved)
+		}
+		for i := range sizes {
+			hostID := m3.id(fmt.Sprintf("list/row%d", i))
+			hits := 0
+			for _, n := range u3Ren.nodes {
+				if n.id == hostID {
+					hits++
+				}
+			}
+			if hits != 1 {
+				t.Fatalf("case3 rename: row%d appeared %d times in update.nodes, want 1", i, hits)
+			}
 		}
 		requireFullVisitResultWith(t, &m3, trRen, true, "case3 rename")
 		trRm := mk()

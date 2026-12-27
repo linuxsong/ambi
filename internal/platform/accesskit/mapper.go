@@ -1024,7 +1024,7 @@ func (m *mapper) resolveRelations(rf *relFrameState, result *treeUpdate) {
 		var wantLabelNames []string
 		wantLabel := e.source.Label
 		if wantsNativeLabelledBy(e.source, e.node.role) {
-			if ids, names, ok := m.resolveAccessKitRelationList(e, e.source.LabelledByIDs); ok {
+			if ids, names, ok := m.resolveAccessKitRelationList(e, e.source.LabelledByIDs); ok && joinedNamesEqual(names, e.source.Label) {
 				wantLabelledBy = ids
 				wantLabelNames = names
 				wantLabel = ""
@@ -1049,4 +1049,11 @@ func (m *mapper) resolveRelations(rf *relFrameState, result *treeUpdate) {
 		}
 	}
 	m.rel.lastResolved = resolved
+}
+
+func joinedNamesEqual(names []string, want string) bool {
+	if len(names) == 1 {
+		return names[0] == want
+	}
+	return strings.Join(names, " ") == want
 }

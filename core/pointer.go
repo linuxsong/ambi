@@ -240,6 +240,7 @@ type divInteract struct {
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
 	scroll         *divScrollConfig
+	observer       *divObserverConfig
 }
 
 func (di *divInteract) hasInteractCallbacks() bool {
@@ -259,8 +260,12 @@ func (di *divInteract) hasScrollConfig() bool {
 	return di != nil && !di.scroll.isEmpty()
 }
 
+func (di *divInteract) hasObserverConfig() bool {
+	return di != nil && !di.observer.isEmpty()
+}
+
 func (di *divInteract) isEmpty() bool {
-	return !di.hasInteractCallbacks() && !di.hasScrollConfig()
+	return !di.hasInteractCallbacks() && !di.hasScrollConfig() && !di.hasObserverConfig()
 }
 
 // interactCold holds reconciled node interaction callbacks and enclosing

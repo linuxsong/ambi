@@ -223,18 +223,20 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
 	presentSt := presentRestartState{
-		vpChanged: vpChanged,
-		width:     width,
-		height:    height,
-		scale:     scale,
-		baseTheme: th,
-		baseDir:   dir,
+		vpChanged:     vpChanged,
+		vpChangedEver: vpChanged,
+		width:         width,
+		height:        height,
+		scale:         scale,
+		baseTheme:     th,
+		baseDir:       dir,
 	}
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
 			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
+			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
@@ -268,6 +270,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.counters.Renders++
 		presentSt.phase1Ran = true
+		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
@@ -296,7 +299,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.win.syncMountedActions(root)
 	}
+	scrollChanged := false
 	if !p.verifyOnly {
+		scrollChanged = len(p.dirtyScrollPrev) > 0
 		p.commitDirtyScrollPrev()
 		if p.win != nil {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
@@ -309,6 +314,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
+		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
@@ -1151,6 +1157,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
+		p.tree.pruneOrphanObservers()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}

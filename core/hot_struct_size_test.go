@@ -229,6 +229,30 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[WheelEvent]()); got != 0 {
 		t.Fatalf("ptrdata(WheelEvent) = %d, want 0", got)
 	}
+	if got := unsafe.Sizeof(EdgeMargins{}); got != 16 {
+		t.Fatalf("sizeof(EdgeMargins) = %d, want 16", got)
+	}
+	if got := typePtrData(reflect.TypeFor[EdgeMargins]()); got != 0 {
+		t.Fatalf("ptrdata(EdgeMargins) = %d, want 0", got)
+	}
+	assertComparable[EdgeMargins]()
+	if got := unsafe.Sizeof(VisibilityOptions{}); got != 20 {
+		t.Fatalf("sizeof(VisibilityOptions) = %d, want 20", got)
+	}
+	if got := typePtrData(reflect.TypeFor[VisibilityOptions]()); got != 0 {
+		t.Fatalf("ptrdata(VisibilityOptions) = %d, want 0", got)
+	}
+	assertComparable[VisibilityOptions]()
+	if got := unsafe.Sizeof(VisibilityInfo{}); got != 8 {
+		t.Fatalf("sizeof(VisibilityInfo) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[VisibilityInfo]()); got != 0 {
+		t.Fatalf("ptrdata(VisibilityInfo) = %d, want 0", got)
+	}
+	assertComparable[VisibilityInfo]()
+	if d := Div().OnSizeChange(nil).OnVisibilityChange(VisibilityOptions{Threshold: -1}, nil); d.interact != nil {
+		t.Fatalf("nil observer registrations must keep DivElement.interact == nil")
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}

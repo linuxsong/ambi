@@ -25,6 +25,7 @@ type lifecycleHub struct {
 	pendingMount        []NodeID
 	pendingScrollEvents []pendingScrollEvent
 	scrollHead          int
+	observerEvents      observerEventQueue
 	postEvents          []func()
 	postHead            int
 	drainingPostEvents  bool
@@ -33,7 +34,9 @@ type lifecycleHub struct {
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
-	return l != nil && (l.scrollHead < len(l.pendingScrollEvents) || l.postHead < len(l.postEvents))
+	return l != nil && (l.scrollHead < len(l.pendingScrollEvents) ||
+		l.observerEvents.hasPending() ||
+		l.postHead < len(l.postEvents))
 }
 
 func (p *framePipeline) enqueueBoundaryError(fn func(error), err error) {
@@ -415,6 +418,7 @@ func (p *framePipeline) hasFrameWork() bool {
 		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
+		len(p.tree.observers.pendingVisRemoved) > 0 ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
 		p.hasOverlaySubPaintDirty() ||
@@ -437,6 +441,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
+		len(p.tree.observers.pendingVisRemoved) > 0 ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
 		p.hasOverlaySubPaintDirty() ||
@@ -463,7 +468,13 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 		app.endBatch(completed, tok)
 	}()
 	if !needFrame {
-		app.withPhase(phaseDraining, p.drainPostEvents)
+		phaseTok := app.enterPhase(phaseDraining)
+		drainDone := false
+		defer func() {
+			phaseTok.leave(drainDone)
+		}()
+		p.drainPostEvents()
+		drainDone = true
 		completed = true
 		return
 	}
@@ -589,19 +600,21 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 
 	normalReturn := false
 	presentSt := presentRestartState{
-		vpChanged: vpChanged,
-		skipPaint: skipPaint,
-		width:     p.viewWidth,
-		height:    p.viewHeight,
-		scale:     scale,
-		baseTheme: th,
-		baseDir:   dir,
+		vpChanged:     vpChanged,
+		vpChangedEver: vpChanged,
+		skipPaint:     skipPaint,
+		width:         p.viewWidth,
+		height:        p.viewHeight,
+		scale:         scale,
+		baseTheme:     th,
+		baseDir:       dir,
 	}
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
 			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
+			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
@@ -626,6 +639,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
+		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
@@ -656,7 +670,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		}
 		p.win.syncMountedActions(root)
 	}
+	scrollChanged := false
 	if !p.verifyOnly {
+		scrollChanged = len(p.dirtyScrollPrev) > 0
 		p.commitDirtyScrollPrev()
 		if p.win != nil {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
@@ -666,6 +682,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
+		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
@@ -711,46 +728,70 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 	}
-	p.tree.app.withPhase(phaseDraining, func() {
-		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
-		var unmountPanic any
-		var finalizerPanic any
-		func() {
-			p.lifecycle.drainingUnmounts = true
-			defer func() {
-				p.lifecycle.drainingUnmounts = false
-				outerPanicking := discardPanic != nil || unmountPanic != nil
-				finalizerPanic = drainUnmountFinalizers(&p.lifecycle, outerPanicking)
-			}()
-			unmountPanic = runComponentUnmountsCollectPanic(p.tree.app, unmountSlots)
+	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
+}
+
+func (p *framePipeline) drainCommitLifecycle(
+	unmountSlots []*componentSlot,
+	discardSlots []*componentSlot,
+	mount []NodeID,
+	onErrors []pendingBoundaryError,
+	baseCx *Cx,
+	canDrainPost bool,
+) {
+	app := p.tree.app
+	phaseTok := app.enterPhase(phaseDraining)
+	completed := false
+	defer func() {
+		phaseTok.leave(completed)
+	}()
+	if len(discardSlots) > 0 || len(unmountSlots) > 0 {
+		p.drainDiscardAndUnmountSlots(discardSlots, unmountSlots)
+	}
+	for _, id := range mount {
+		if p.win != nil && p.win.closed {
+			completed = true
+			return
+		}
+		n := p.tree.arena.resolve(id)
+		if n == nil || n.cold == nil || n.cold.comp == nil {
+			continue
+		}
+		nodeCx := p.tree.buildNodeCx(n, baseCx)
+		n.flags |= flagMounted
+		n.cold.comp.commitMount(nodeCx)
+	}
+	for _, cb := range onErrors {
+		if p.win != nil && p.win.closed {
+			completed = true
+			return
+		}
+		if cb.fn != nil {
+			cb.fn(cb.err)
+		}
+	}
+	if canDrainPost {
+		p.drainPostEvents()
+	}
+	completed = true
+}
+
+func (p *framePipeline) drainDiscardAndUnmountSlots(discardSlots, unmountSlots []*componentSlot) {
+	discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+	var unmountPanic any
+	var finalizerPanic any
+	func() {
+		p.lifecycle.drainingUnmounts = true
+		defer func() {
+			p.lifecycle.drainingUnmounts = false
+			outerPanicking := discardPanic != nil || unmountPanic != nil
+			finalizerPanic = drainUnmountFinalizers(&p.lifecycle, outerPanicking)
 		}()
-		if merged := mergePanic(mergePanic(discardPanic, unmountPanic), finalizerPanic); merged != nil {
-			panic(merged)
-		}
-		for _, id := range mount {
-			if p.win != nil && p.win.closed {
-				return
-			}
-			n := p.tree.arena.resolve(id)
-			if n == nil || n.cold == nil || n.cold.comp == nil {
-				continue
-			}
-			nodeCx := p.tree.buildNodeCx(n, baseCx)
-			n.flags |= flagMounted
-			n.cold.comp.commitMount(nodeCx)
-		}
-		for _, cb := range onErrors {
-			if p.win != nil && p.win.closed {
-				return
-			}
-			if cb.fn != nil {
-				cb.fn(cb.err)
-			}
-		}
-		if canDrainPost {
-			p.drainPostEvents()
-		}
-	})
+		unmountPanic = runComponentUnmountsCollectPanic(p.tree.app, unmountSlots)
+	}()
+	if merged := mergePanic(mergePanic(discardPanic, unmountPanic), finalizerPanic); merged != nil {
+		panic(merged)
+	}
 }
 
 func (p *framePipeline) drainPostEvents() {
@@ -764,6 +805,7 @@ func (p *framePipeline) drainPostEvents() {
 		if p.win != nil && p.win.closed {
 			l.pendingScrollEvents = nil
 			l.scrollHead = 0
+			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
 			return
@@ -774,6 +816,7 @@ func (p *framePipeline) drainPostEvents() {
 			l.pendingScrollEvents = l.pendingScrollEvents[:rem]
 			l.scrollHead = 0
 		}
+		l.observerEvents.compact()
 		if l.postHead > 0 {
 			rem := copy(l.postEvents, l.postEvents[l.postHead:])
 			clear(l.postEvents[rem:])
@@ -784,6 +827,7 @@ func (p *framePipeline) drainPostEvents() {
 	}()
 	drained := 0
 	p.drainPendingScrollEvents(&drained)
+	p.drainObserverEvents(&drained)
 	for ; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
 		if p.win != nil && p.win.closed {
 			return

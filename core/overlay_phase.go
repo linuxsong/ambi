@@ -210,8 +210,12 @@ type presentRestartState struct {
 	forceSummary             bool
 	forceOverlays            bool
 	phase1Ran                bool
+	hadPhase1                bool
 	mainRecovered            bool
+	hadOverlayReconcile      bool
 	vpChanged                bool
+	vpChangedEver            bool
+	overlayOrderPublished    bool
 	skipPaint                bool
 	width                    float32
 	height                   float32
@@ -1196,6 +1200,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		if !builtOK {
 			s.ovProcessed[ovNode.id] = struct{}{}
 			return ovStepRejectedOrInactive
+		}
+		if tx != nil {
+			tx.hadOverlayReconcile = true
 		}
 		if len(overlayContentChildren(ovNode)) == 0 && !ov.faultBoundaryID.Valid() {
 			p.deactivateOverlay(ovNode, overlayInactive, s, tx)
@@ -2428,6 +2435,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		if len(p.tree.overlays) > 0 {
 			p.tree.sem.dirty = true
 			p.tree.ids.dirty = true
+			if tx != nil {
+				tx.overlayOrderPublished = true
+			}
 		}
 		p.tree.overlays = nil
 		p.tree.activeModalID = 0
@@ -2465,6 +2475,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 	if orderChanged {
 		p.tree.overlays = append(p.tree.overlays[:0], nextOrder[:count]...)
 		p.render.visualStale = true
+		if tx != nil {
+			tx.overlayOrderPublished = true
+		}
 	}
 	if orderChanged || p.tree.activeModalID != prevActiveModal {
 		p.tree.sem.dirty = true

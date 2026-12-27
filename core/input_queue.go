@@ -65,6 +65,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		return
 	}
 	if w.pipeline.lifecycle.hasPostEvents() ||
+		(w.pipeline.tree != nil && len(w.pipeline.tree.observers.pendingVisRemoved) > 0) ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||

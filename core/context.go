@@ -534,21 +534,34 @@ func (a *App) verifyCtxForReadOnly() *verifyReadContext {
 	return &verifyReadContext{app: a}
 }
 
-// withPhase enters p for the duration of fn. Entering phaseVerifyReadOnly inside an
-// active writable Computed callback is forbidden to prevent mid-evaluation read-only inversion.
-func (a *App) withPhase(p framePhase, fn func()) {
+type phaseToken struct {
+	app           *App
+	activeTok     activeUIAppToken
+	entered       framePhase
+	prevPhase     framePhase
+	prevVRC       *verifyReadContext
+	prevExclusive uint32
+}
+
+func (a *App) enterPhase(p framePhase) phaseToken {
+	return a.enterPhaseOp(p, "App.enterPhase")
+}
+
+func (a *App) enterPhaseOp(p framePhase, op string) phaseToken {
 	if a == nil {
-		fn()
-		return
+		return phaseToken{}
 	}
 	if p == phaseVerifyReadOnly && a.effectivePhase() == phaseComputed && !a.isVerifyReadOnly() {
-		panic(lifecyclePhaseError{op: "App.withPhase", phase: phaseVerifyReadOnly.String()})
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
-	tok := pushActiveUIApp(a)
-	defer popActiveUIApp(tok)
-	prevPhase := a.phase
-	prevVRC := a.verifyCtx
-	prevExclusive := a.exclusivePhase.Load()
+	tok := phaseToken{
+		app:           a,
+		activeTok:     pushActiveUIApp(a),
+		entered:       p,
+		prevPhase:     a.phase,
+		prevVRC:       a.verifyCtx,
+		prevExclusive: a.exclusivePhase.Load(),
+	}
 	a.phase = p
 	if isExclusivePhase(p) {
 		a.exclusivePhase.Store(uint32(p))
@@ -558,15 +571,35 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	if p == phaseVerifyReadOnly && a.verifyCtx == nil {
 		a.verifyCtx = &verifyReadContext{app: a}
 	}
+	return tok
+}
+
+func (tok phaseToken) leave(completed bool) {
+	app := tok.app
+	if app == nil {
+		return
+	}
+	defer popActiveUIApp(tok.activeTok)
+	app.phase = tok.prevPhase
+	app.verifyCtx = tok.prevVRC
+	app.exclusivePhase.Store(tok.prevExclusive)
+	if !isExclusivePhase(tok.entered) {
+		app.flushPendingImageUpdatesIfWritable()
+		app.exitDeferralScope(completed)
+	}
+}
+
+// withPhase enters p for the duration of fn. Entering phaseVerifyReadOnly inside an
+// active writable Computed callback is forbidden to prevent mid-evaluation read-only inversion.
+func (a *App) withPhase(p framePhase, fn func()) {
+	if a == nil {
+		fn()
+		return
+	}
+	tok := a.enterPhaseOp(p, "App.withPhase")
 	completed := false
 	defer func() {
-		a.phase = prevPhase
-		a.verifyCtx = prevVRC
-		a.exclusivePhase.Store(prevExclusive)
-		if !isExclusivePhase(p) {
-			a.flushPendingImageUpdatesIfWritable()
-			a.exitDeferralScope(completed)
-		}
+		tok.leave(completed)
 	}()
 	fn()
 	completed = true

@@ -276,6 +276,9 @@ type nodeCold struct {
 
 	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
 	overflow *overflowCold
+
+	// Geometry and viewport visibility observer declarations and delivery state (nil when unobserved).
+	observer *observerCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {

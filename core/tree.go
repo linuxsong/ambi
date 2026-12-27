@@ -645,6 +645,7 @@ type treeStore struct {
 	verifyFocusVisible   bool
 	ids                  idIndex
 	sem                  semExportState
+	observers            observerTreeState
 	themeDep             *sourceCore
 	layoutDirDep         *sourceCore
 	defaultEnvDeps       map[uint32]*sourceCore
@@ -1051,6 +1052,9 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 		return
 	}
 	t.fullDirtySeq++
+	if t.canDeliverObservers() && len(t.observers.active) > 0 {
+		t.observers.dirty = true
+	}
 	n.dirty |= dirtySummary | dirtyPaint
 	bubble := subDirtySummary | subDirtyPaint
 	crossedOverlay := n.isOverlayHost()
@@ -1613,6 +1617,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
 		c.overflow = nil
+		if c.observer != nil {
+			retireNodeObserver(t, n)
+		}
 	}
 	delete(t.sem.cache, n.id)
 	n.children = nil

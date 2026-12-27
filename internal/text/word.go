@@ -143,20 +143,37 @@ func wordWindowStartMeasured(s string, target, minPos int) (int, wordParserState
 	return minPos, wordParserState{}, scanned
 }
 
-// Safe word cuts already exclude RI, ZWJ and combining marks on the
-// left. Check the adjacent pair for any remaining grapheme joins.
+// Safe word cuts already exclude RI, ZWJ and combining marks on the left.
+// Reject stateful left properties defensively, then check the adjacent pair
+// for any remaining grapheme joins such as GB9a SpacingMark.
+func isStatefulGraphemeLeft(p graphemeProp) bool {
+	switch p {
+	case gpExtend, gpExtendNoICB, gpExtendLinker, gpOtherLinker, gpZWJ, gpPrepend, gpRI:
+		return true
+	default:
+		return false
+	}
+}
+
 func wordWindowGraphemeCut(s string, pos, size int) bool {
 	if simpleWordCut(s, pos) {
 		return true
 	}
-	_, n := utf8.DecodeRuneInString(s[pos:])
-	return len(GraphemeBoundaries(s[pos-size:pos+n])) == 3
+	rLeft, _ := utf8.DecodeRuneInString(s[pos-size : pos])
+	leftProp := lookupGraphemeProp(rLeft)
+	if isStatefulGraphemeLeft(leftProp) {
+		return false
+	}
+	rRight, _ := utf8.DecodeRuneInString(s[pos:])
+	var st graphemeState
+	st.step(leftProp)
+	return st.step(lookupGraphemeProp(rRight))
 }
 
-// WB3 already rules out CR/LF. Avoid segmentation for common ASCII
-// and Han pairs where a word break is always a grapheme break.
+// Avoid segmentation for common ASCII (excluding CRLF) and Han pairs where a
+// word break is always a grapheme break and leaves no persistent parser state.
 func simpleWordCut(s string, pos int) bool {
-	if s[pos-1] < utf8.RuneSelf && s[pos] < utf8.RuneSelf {
+	if s[pos-1] < utf8.RuneSelf && s[pos] < utf8.RuneSelf && !(s[pos-1] == '\r' && s[pos] == '\n') {
 		return true
 	}
 	left, _ := utf8.DecodeLastRuneInString(s[:pos])
@@ -402,28 +419,31 @@ func scanSegmentsForward(s string, start int, st wordParserState, stopAfter func
 }
 
 // scanWordUnits joins adjacent word-break segments inside a grapheme,
-// including Indic conjuncts. Segment only the current window, starting
-// at a confirmed boundary. Grow geometrically for very long clusters.
+// including Indic conjuncts, without heap allocations. The grapheme state
+// advances monotonically from start and resets only as a pair (gPos, gState)
+// across simpleWordCut boundaries; normal emitted boundaries preserve gState
+// so cross-boundary GB9c/GB11/RI state survives.
 func scanWordUnits(s string, start int, st wordParserState, stopAfter func(int, int, bool) bool) {
-	var bounds []int
-	var base, limit int
+	gPos := start
+	var gState graphemeState
 	word := false
 	scanSegmentsForward(s, start, st, func(_, end int, core bool) bool {
 		word = word || core
-		if end < len(s) && !simpleWordCut(s, end) {
-			if end >= limit {
-				base = start
-				limit = end + min(len(s)-end, max(wordWindowBytes, end-start))
-				for limit < len(s) && !utf8.RuneStart(s[limit]) {
-					limit++
+		if end < len(s) {
+			if simpleWordCut(s, end) {
+				gPos = end
+				gState = graphemeState{}
+			} else {
+				for gPos < end {
+					r, sz := decodeRuneFast(s, gPos, end)
+					gState.step(lookupGraphemeProp(r))
+					gPos += sz
 				}
-				bounds = GraphemeBoundaries(s[base:limit])
-			}
-			for bounds[0] < end-base {
-				bounds = bounds[1:]
-			}
-			if bounds[0] != end-base {
-				return false
+				probe := gState
+				rNext, _ := decodeRuneFast(s, end, len(s))
+				if !probe.step(lookupGraphemeProp(rNext)) {
+					return false
+				}
 			}
 		}
 		stop := stopAfter(start, end, word)

@@ -389,7 +389,16 @@ type Node struct {
 	// carrying inline semantic roles (for example "code" or "mark"), when
 	// Label was not explicitly overridden.
 	InlineSemantics []InlineSemanticSpan `json:"inline_semantics,omitempty"`
-	Children        []*Node              `json:"children,omitempty"`
+	// LabelledBy lists public agent.Node.ID targets from the window's full
+	// semantic tree that label this node. Anonymous targets are omitted here,
+	// though their one-hop derived text still contributes to Label. Targets may
+	// lie outside a subtree pruned by ObserveParams.Root or MaxDepth.
+	LabelledBy []string `json:"labelled_by,omitempty"`
+	// DescribedBy lists public agent.Node.ID targets from the window's full
+	// semantic tree that describe this node. Anonymous targets are omitted here,
+	// though their one-hop derived text still contributes to Description.
+	DescribedBy []string `json:"described_by,omitempty"`
+	Children    []*Node  `json:"children,omitempty"`
 }
 
 // Find returns the node with the given ID in the subtree, or nil.

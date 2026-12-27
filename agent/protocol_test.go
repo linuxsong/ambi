@@ -237,3 +237,48 @@ func TestInlineSemanticsJSON(t *testing.T) {
 		t.Fatalf("round trip of %s: %+v, err=%v", data, got, err)
 	}
 }
+
+func TestNodeRelationsJSON(t *testing.T) {
+	emptyData, err := json.Marshal(agent.Node{Role: "textfield", Label: "Email"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emptyMembers map[string]json.RawMessage
+	if err := json.Unmarshal(emptyData, &emptyMembers); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"labelled_by", "described_by", "labelledBy", "describedBy"} {
+		if _, ok := emptyMembers[key]; ok {
+			t.Fatalf("unexpected %s in %s", key, emptyData)
+		}
+	}
+
+	want := agent.Node{
+		ID:          "email",
+		Role:        "textfield",
+		LabelledBy:  []string{"email-label", "__ambi_rel:explicit"},
+		DescribedBy: []string{"email-help"},
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"labelled_by", "described_by"} {
+		if _, ok := members[key]; !ok {
+			t.Fatalf("missing %s in %s", key, data)
+		}
+	}
+	for _, bad := range []string{"labelledBy", "describedBy", "label_derived_private", "description_derived_private"} {
+		if _, ok := members[bad]; ok {
+			t.Fatalf("unexpected %s in %s", bad, data)
+		}
+	}
+	var got agent.Node
+	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip of %s: %+v, err=%v", data, got, err)
+	}
+}

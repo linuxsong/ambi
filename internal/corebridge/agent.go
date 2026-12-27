@@ -79,50 +79,78 @@ type AgentInlineSemanticSpan struct {
 	Role  string
 }
 
-// AgentNodeSnapshot mirrors all 40 pure-value fields of agent.Node without
-// importing encoding/json or ambi/agent. Options preserves nil vs non-nil empty
-// slice semantics.
+// AgentNodeSnapshot mirrors all 42 pure-value fields of agent.Node in exact
+// name and order, followed by 2 internal privacy provenance booleans that are
+// never serialized in agent.Node wire JSON, without importing encoding/json or
+// ambi/agent. Options preserves nil vs non-nil empty slice semantics.
 type AgentNodeSnapshot struct {
-	ID              string
-	Role            string
-	Label           string
-	Value           string
-	ValueText       string
-	Description     string
-	Placeholder     string
-	Min             *float64
-	Max             *float64
-	Bounds          [4]float32
-	Checked         *bool
-	Mixed           bool
-	Expanded        *bool
-	HasPopup        string
-	Multiselectable bool
-	Count           *int
-	RowCount        *int
-	ColumnCount     *int
-	RowIndex        *int
-	ColumnIndex     *int
-	Index           *int
-	Level           int
-	Disabled        bool
-	ReadOnly        bool
-	Required        bool
-	Invalid         bool
-	Orientation     string
-	SortDirection   string
-	Live            string
-	LiveAtomic      bool
-	Focused         bool
-	Selected        bool
-	Secure          bool
-	Modal           bool
-	Busy            bool
-	Private         bool
-	Actions         []string
-	Options         []string
-	InlineSemantics []AgentInlineSemanticSpan
-	Children        []*AgentNodeSnapshot
+	ID                        string
+	Role                      string
+	Label                     string
+	Value                     string
+	ValueText                 string
+	Description               string
+	Placeholder               string
+	Min                       *float64
+	Max                       *float64
+	Bounds                    [4]float32
+	Checked                   *bool
+	Mixed                     bool
+	Expanded                  *bool
+	HasPopup                  string
+	Multiselectable           bool
+	Count                     *int
+	RowCount                  *int
+	ColumnCount               *int
+	RowIndex                  *int
+	ColumnIndex               *int
+	Index                     *int
+	Level                     int
+	Disabled                  bool
+	ReadOnly                  bool
+	Required                  bool
+	Invalid                   bool
+	Orientation               string
+	SortDirection             string
+	Live                      string
+	LiveAtomic                bool
+	Focused                   bool
+	Selected                  bool
+	Secure                    bool
+	Modal                     bool
+	Busy                      bool
+	Private                   bool
+	Actions                   []string
+	Options                   []string
+	InlineSemantics           []AgentInlineSemanticSpan
+	LabelledBy                []string
+	DescribedBy               []string
+	Children                  []*AgentNodeSnapshot
+	LabelDerivedPrivate       bool
+	DescriptionDerivedPrivate bool
+}
+
+// FilterPublicRelationIDs filters relation IDs strictly against isPublic
+// (backed by the semantic tree public ID index), never by anonymous alias
+// prefix (D4478 A'-1).
+func FilterPublicRelationIDs(ids []string, isPublic func(string) bool) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	if isPublic == nil {
+		return nil
+	}
+	var out []string
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if !isPublic(id) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 // AgentObserveSnapshot captures a presented semantic tree and metadata for an

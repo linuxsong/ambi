@@ -80,7 +80,9 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 				if [[ -n ${AMBI_CHECK_LINT_ALL:-} ]]; then
 					"$lint_bin" run --new-from-rev="$lint_base" ./...
 					"$lint_bin" run --build-tags=ambi_metrics --new-from-rev="$lint_base" ./...
-					go run ./internal/cmd/structcheck --base-rev "$lint_base"
+					# shellcheck source=scripts/lib/cached-go-tool.sh
+					source scripts/lib/cached-go-tool.sh
+					ambi_run_cached_go_tool ./internal/cmd/structcheck --base-rev "$lint_base"
 				else
 					scripts/lint-diff.sh --new-from-rev "$lint_base"
 				fi
@@ -96,7 +98,9 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 			return 1
 		fi
 		echo "check.sh: skipping golangci-lint ($tool_msg); running structcheck only (set AMBI_CHECK_REQUIRE_LINT=1 to require)" >&2
-		go run ./internal/cmd/structcheck --base-rev "$lint_base"
+		# shellcheck source=scripts/lib/cached-go-tool.sh
+		source scripts/lib/cached-go-tool.sh
+		ambi_run_cached_go_tool ./internal/cmd/structcheck --base-rev "$lint_base"
 	}
 	run_incremental_lint
 	run_gotest() {

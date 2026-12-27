@@ -3,6 +3,8 @@
 # packages touched since a git base ref/commit (never full-repo ./... by default).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/cached-go-tool.sh
+source scripts/lib/cached-go-tool.sh
 
 usage() {
 	cat <<'EOF'
@@ -145,6 +147,22 @@ list_host_buildable_dirs() {
 			printf './%s\n' "${imp#"$mod_path"/}"
 		fi
 	done <<<"$pkg_list"
+}
+
+dir_has_metrics_constraint() {
+	local dir=$1
+	local f
+	for f in "$dir"/*.go; do
+		[[ -f $f ]] || continue
+		if awk '
+			/^[[:space:]]*package[[:space:]]/ { exit 1 }
+			/^[[:space:]]*\/\/(go:build|[[:space:]]*\+build)[[:space:]].*ambi_metrics([^A-Za-z0-9_]|$)/ { found = 1; exit 0 }
+			END { exit(found ? 0 : 1) }
+		' "$f"; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 match_changed_dirs() {
@@ -348,21 +366,49 @@ if [[ $explicit_targets -eq 0 ]]; then
 		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
 	done <<<"$matched_default"
 
-	host_metrics_dirs=$(list_host_buildable_dirs "ambi_metrics")
-	matched_metrics=$(match_changed_dirs "$raw_sorted" "$host_metrics_dirs")
+	metrics_candidates=()
 	while IFS= read -r dir; do
-		[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
-	done <<<"$matched_metrics"
+		[[ -n $dir ]] || continue
+		if dir_has_metrics_constraint "$dir"; then
+			metrics_candidates[${#metrics_candidates[@]}]=$dir
+		fi
+	done <<<"$raw_sorted"
+	if [[ ${#metrics_candidates[@]} -gt 0 ]]; then
+		metrics_sorted=$(printf '%s\n' "${metrics_candidates[@]}" | LC_ALL=C sort -u)
+		host_metrics_dirs=$(list_host_buildable_dirs "ambi_metrics")
+		matched_metrics=$(match_changed_dirs "$metrics_sorted" "$host_metrics_dirs")
+		while IFS= read -r dir; do
+			[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
+		done <<<"$matched_metrics"
+	fi
 else
 	matched_default=$(filter_explicit_targets "" "${pkgs[@]}")
 	while IFS= read -r dir; do
 		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
 	done <<<"$matched_default"
 
-	matched_metrics=$(filter_explicit_targets "ambi_metrics" "${pkgs[@]}")
-	while IFS= read -r dir; do
-		[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
-	done <<<"$matched_metrics"
+	metrics_targets=()
+	has_wildcard=0
+	for p in "${pkgs[@]}"; do
+		if [[ $p == *"..."* ]]; then
+			has_wildcard=1
+			break
+		fi
+		if [[ -d $p ]] && dir_has_metrics_constraint "$p"; then
+			metrics_targets[${#metrics_targets[@]}]=$p
+		fi
+	done
+	if [[ $has_wildcard -eq 1 ]]; then
+		matched_metrics=$(filter_explicit_targets "ambi_metrics" "${pkgs[@]}")
+		while IFS= read -r dir; do
+			[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
+		done <<<"$matched_metrics"
+	elif [[ ${#metrics_targets[@]} -gt 0 ]]; then
+		matched_metrics=$(filter_explicit_targets "ambi_metrics" "${metrics_targets[@]}")
+		while IFS= read -r dir; do
+			[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
+		done <<<"$matched_metrics"
+	fi
 fi
 
 if ! golangci_bin=$(find_golangci_lint); then
@@ -386,7 +432,7 @@ fi
 
 echo "lint-diff: running structcheck (${struct_args[*]})"
 if [[ $explicit_targets -eq 1 ]]; then
-	go run ./internal/cmd/structcheck "${struct_args[@]}" -- "${pkgs[@]}"
+	ambi_run_cached_go_tool ./internal/cmd/structcheck "${struct_args[@]}" -- "${pkgs[@]}"
 else
-	go run ./internal/cmd/structcheck "${struct_args[@]}"
+	ambi_run_cached_go_tool ./internal/cmd/structcheck "${struct_args[@]}"
 fi

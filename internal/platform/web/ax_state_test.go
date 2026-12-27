@@ -460,11 +460,180 @@ func TestAXTruncatedPinnedCriticalPathAndOverflow(t *testing.T) {
 		t.Fatalf("surviving nodes = %d exceeds MaxAXNodes=%d", len(s.byID), MaxAXNodes)
 	}
 
-	// patchSeq overflow fails closed.
-	s.patchSeq = maxSafeJSInt
+	// patchSeq overflow fails closed at maxSafeJSInt-1 (reserving maxSafeJSInt for terminal clear).
+	s.patchSeq = maxSafeJSInt - 1
 	_, send, ov := s.sync(&platform.AXNode{ID: "root2", Role: "window"})
 	if send || !ov {
 		t.Fatalf("patchSeq overflow expected (send=false, overflow=true), got (%t, %t)", send, ov)
+	}
+}
+
+type fakeAXTextFocusHandler struct {
+	platform.Handler
+	focusedID string
+	markStart int
+}
+
+func (h *fakeAXTextFocusHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{MarkStart: h.markStart}, true
+}
+func (h *fakeAXTextFocusHandler) TextInputFocused(id string) bool { return id == h.focusedID }
+
+func TestAXStage4A2GridEnterScrollerLiveRangeAndSaturation(t *testing.T) {
+	// 1. Native grid vs static table vs elevated table + FocusActiveID / DataListActiveDescendant dual fallback.
+	gridCell := &platform.AXNode{ID: "g-cell", Role: "cell", Label: "GC", Selected: true}
+	gridRow := &platform.AXNode{ID: "g-row", Role: "row", Actions: []string{"select"}, Children: []*platform.AXNode{gridCell}}
+	gridDL := &platform.AXNode{ID: "g-dl", Role: "list", Focused: true, Children: []*platform.AXNode{gridRow}}
+	gridRow.Selected = true
+	grid := &platform.AXNode{ID: "g1", Role: "grid", Children: []*platform.AXNode{gridDL}}
+
+	gridADRow := &platform.AXNode{ID: "ga-row", Role: "row", Children: []*platform.AXNode{{ID: "ga-cell", Role: "cell"}}}
+	gridADDL := &platform.AXNode{Role: "list", ActiveDescendantID: "ga-row", Children: []*platform.AXNode{gridADRow}}
+	gridAD := &platform.AXNode{ID: "g2", Role: "grid", Focused: true, Children: []*platform.AXNode{gridADDL}}
+
+	staticCell := &platform.AXNode{ID: "st-cell", Role: "cell", Label: "SC"}
+	staticTbl := &platform.AXNode{ID: "st-t", Role: "table", Children: []*platform.AXNode{{ID: "st-r", Role: "row", Children: []*platform.AXNode{staticCell}}}}
+
+	s := newActiveAXState()
+	p, ok, _ := s.sync(&platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{grid, gridAD, staticTbl}})
+	if !ok {
+		t.Fatal("grid sync failed")
+	}
+	if p.textBridgeNodeID != 0 || p.textBridgeLinkSeq != 0 {
+		t.Fatalf("pure sync must leave textBridge link fields zeroed: %d/%d", p.textBridgeNodeID, p.textBridgeLinkSeq)
+	}
+	if u, _ := upsertBySemID(s, p, "g-cell"); u.role != "gridcell" || u.attrs["aria-selected"] != "true" {
+		t.Fatalf("native grid cell = %+v, want gridcell with aria-selected=true", u)
+	}
+	if u, _ := upsertBySemID(s, p, "g1"); u.activeDescID != s.bySemanticID["g-row"].id {
+		t.Fatalf("grid FocusActiveID proxy failed: got %d want %d", u.activeDescID, s.bySemanticID["g-row"].id)
+	}
+	if u, _ := upsertBySemID(s, p, "g2"); u.activeDescID != s.bySemanticID["ga-row"].id {
+		t.Fatalf("grid DataListActiveDescendant fallback failed: got %d want %d", u.activeDescID, s.bySemanticID["ga-row"].id)
+	}
+	if u, _ := upsertBySemID(s, p, "st-cell"); u.role != "cell" {
+		t.Fatalf("static table cell promoted to %q", u.role)
+	}
+
+	// Native grid proxy ActiveDescendant enters T3 critical path under MaxAXNodes pressure.
+	filler := make([]*platform.AXNode, 0, MaxAXNodes+5)
+	for i := range MaxAXNodes {
+		filler = append(filler, &platform.AXNode{ID: fmt.Sprintf("gf%d", i), Role: "statictext", Label: "x"})
+	}
+	critRow := &platform.AXNode{ID: "crit-gr", Role: "row", Selected: true, Children: []*platform.AXNode{{ID: "crit-gc", Role: "cell"}}}
+	critDL := &platform.AXNode{Role: "list", ActiveDescendantID: "crit-gr", Children: []*platform.AXNode{critRow}}
+	critGrid := &platform.AXNode{ID: "crit-g", Role: "grid", Focused: true, Children: []*platform.AXNode{critDL}}
+	filler = append(filler, critGrid)
+	sGridCrit := newActiveAXState()
+	pgc, ok, ov := sGridCrit.sync(&platform.AXNode{ID: "r-gc", Role: "window", Children: filler})
+	if !ok || ov || sGridCrit.bySemanticID["crit-gr"] == nil {
+		t.Fatalf("native grid proxy target evicted: ok=%t ov=%t", ok, ov)
+	}
+	if gu, _ := upsertBySemID(sGridCrit, pgc, "crit-g"); gu.activeDescID != sGridCrit.bySemanticID["crit-gr"].id {
+		t.Fatalf("native grid crit activeDescID = %d, want %d", gu.activeDescID, sGridCrit.bySemanticID["crit-gr"].id)
+	}
+
+	// 2. axplan.EnterScroller: invisible parent scroller keeps active=true empty clip so nested scroller cannot resurrect child.
+	nestedBtn := &platform.AXNode{ID: "nested-btn", Role: "button", X: 10, Y: 10, W: 50, H: 50}
+	innerSc := &platform.AXNode{ID: "inner-sc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 100, H: 100, Children: []*platform.AXNode{nestedBtn}}
+	outerSc := &platform.AXNode{ID: "outer-sc", Role: "scrollarea", Scroller: true, X: 500, Y: 500, W: 100, H: 100, Children: []*platform.AXNode{innerSc}}
+	rootSc := &platform.AXNode{ID: "root-sc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 100, H: 100, Children: []*platform.AXNode{outerSc}}
+	nanSc := &platform.AXNode{ID: "nan-sc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 100, H: 100, ShiftX: float32(math.NaN()), Children: []*platform.AXNode{{ID: "nan-btn", Role: "button", X: 10, Y: 10, W: 20, H: 20}}}
+	ssc := newActiveAXState()
+	psc, _, _ := ssc.sync(&platform.AXNode{ID: "sr", Role: "window", Children: []*platform.AXNode{rootSc, nanSc}})
+	if u, _ := upsertBySemID(ssc, psc, "nested-btn"); u.w != 0 || u.h != 0 {
+		t.Fatalf("nested scroller resurrected clipped child: %+v", u)
+	}
+	if u, _ := upsertBySemID(ssc, psc, "nan-btn"); u.w != 0 || u.h != 0 {
+		t.Fatalf("non-finite ShiftX scroller failed open: %+v", u)
+	}
+
+	// 3. Busy fingerprint bump, editable combobox aria-autocomplete, Live=="off"/defaults, text truncation, range edges.
+	cb := &platform.AXNode{ID: "cb-ed", Role: "combobox", Editable: true, Value: "a", Actions: []string{"set_value"}}
+	stOff := &platform.AXNode{ID: "st-off", Role: "status", Live: "off"}
+	alOff := &platform.AXNode{ID: "al-off", Role: "alert", Live: "off"}
+	stDef := &platform.AXNode{ID: "st-def", Role: "status"}
+	alDef := &platform.AXNode{ID: "al-def", Role: "alert"}
+	bigText := &platform.AXNode{ID: "big-t", Role: "statictext", Value: strings.Repeat("你", MaxAXValueBytes)}
+	minOnly := &platform.AXNode{ID: "sl-min", Role: "slider", Min: new(1.0), Value: "2", Actions: []string{"set_value"}}
+	equalRange := &platform.AXNode{ID: "sl-eq", Role: "slider", Min: new(5.0), Max: new(5.0), Value: "5", Actions: []string{"set_value"}}
+	busyRange := &platform.AXNode{ID: "sl-busy", Role: "slider", Min: new(0.0), Max: new(10.0), Value: "5", Busy: true, Actions: []string{"set_value"}}
+	secRange := &platform.AXNode{ID: "sl-sec", Role: "slider", Min: new(0.0), Max: new(10.0), Secure: true, Actions: []string{"set_value"}}
+	sb := newActiveAXState()
+	pb, _, _ := sb.sync(&platform.AXNode{ID: "br", Role: "window", Children: []*platform.AXNode{cb, stOff, alOff, stDef, alDef, bigText, minOnly, equalRange, busyRange, secRange}})
+	if u, _ := upsertBySemID(sb, pb, "cb-ed"); u.attrs["aria-autocomplete"] != "list" {
+		t.Fatalf("editable combobox missing aria-autocomplete=list: %v", u.attrs)
+	}
+	if u, _ := upsertBySemID(sb, pb, "st-off"); u.attrs["aria-live"] != "off" {
+		t.Fatalf("status Live=off got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "al-off"); u.attrs["aria-live"] != "off" {
+		t.Fatalf("alert Live=off got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "st-def"); u.attrs["aria-live"] != "polite" {
+		t.Fatalf("status default live got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "al-def"); u.attrs["aria-live"] != "assertive" {
+		t.Fatalf("alert default live got %q", u.attrs["aria-live"])
+	}
+	if u, _ := upsertBySemID(sb, pb, "big-t"); len(u.text) > MaxAXValueBytes || !utf8.ValidString(u.text) {
+		t.Fatalf("statictext not truncated cleanly: len=%d", len(u.text))
+	}
+	if u, _ := upsertBySemID(sb, pb, "sl-min"); u.useRangeInput || u.attrs["aria-valuemin"] != "1" {
+		t.Fatalf("single-bound slider wrong: %+v", u)
+	}
+	for _, id := range []string{"sl-eq", "sl-busy", "sl-sec"} {
+		if u, _ := upsertBySemID(sb, pb, id); u.useRangeInput {
+			t.Fatalf("%s must not render <input type=range>", id)
+		}
+	}
+	if sb.bySemanticID["sl-busy"].canSetValue {
+		t.Fatal("busy slider must have canSetValue=false")
+	}
+	epBefore := sb.bySemanticID["sl-busy"].actionEpoch
+	unbusy := *busyRange
+	unbusy.Busy = false
+	_, _, _ = sb.sync(&platform.AXNode{ID: "br", Role: "window", Children: []*platform.AXNode{cb, stOff, alOff, stDef, alDef, bigText, minOnly, equalRange, &unbusy, secRange}})
+	if sb.bySemanticID["sl-busy"].actionEpoch <= epBefore {
+		t.Fatal("busy toggle must bump actionEpoch")
+	}
+
+	// 4. textBridgeLinkSeq monotonic watermarks and terminal saturation disallow reactivation.
+	var sat webAXState
+	if id, seq, ov := sat.peekTextBridgeLink(2); ov || id != 2 || seq != 1 {
+		t.Fatalf("normal peek unexpected: (%d,%d,%t)", id, seq, ov)
+	}
+	sat.commitTextBridgeLink(2, 1)
+	if sat.textBridgeLinkSeq != 1 || sat.lastSentTextLinkNodeID != 2 {
+		t.Fatalf("commitTextBridgeLink did not advance: seq=%d id=%d", sat.textBridgeLinkSeq, sat.lastSentTextLinkNodeID)
+	}
+	sat.textBridgeLinkSeq = maxSafeJSInt - 1
+	sat.lastSentTextLinkNodeID = 3
+	if id, seq, ov := sat.peekTextBridgeLink(3); ov || id != 3 || seq != maxSafeJSInt-1 {
+		t.Fatalf("same nodeID peek unexpected: (%d,%d,%t)", id, seq, ov)
+	}
+	if _, seq, ov := sat.peekTextBridgeLink(4); !ov || seq != maxSafeJSInt {
+		t.Fatalf("overflow peek unexpected: (%d,%t)", seq, ov)
+	}
+	if _, ok := sat.advanceTextBridgeLink(4); ok {
+		t.Fatal("advanceTextBridgeLink must fail at maxSafeJSInt-1")
+	}
+	sat.clearTree()
+	if sat.lastSentTextLinkNodeID != 3 || sat.textBridgeLinkSeq != maxSafeJSInt-1 {
+		t.Fatal("clearTree must not reset textBridgeLinkSeq or lastSentTextLinkNodeID")
+	}
+	if seq, ok := sat.terminalPatchSeq(); !ok || seq != maxSafeJSInt {
+		t.Fatalf("terminalPatchSeq = (%d,%t)", seq, ok)
+	}
+	if _, ok := sat.terminalPatchSeq(); ok {
+		t.Fatal("second terminalPatchSeq must be idempotent skip")
+	}
+	if sat.commitTerminalTextBridgeLink() != maxSafeJSInt || sat.lastSentTextLinkNodeID != 0 {
+		t.Fatal("commitTerminalTextBridgeLink did not saturate cleanly")
+	}
+	sat.deactivate()
+	if sat.beginActivate() {
+		t.Fatal("beginActivate must fail when saturated at maxSafeJSInt")
 	}
 }
 
@@ -512,19 +681,23 @@ func TestAXActionEpochActionsAndSetValue(t *testing.T) {
 		t.Fatalf("selected item click got (%q, %t), want deselect", act, ok)
 	}
 
-	// SetValue guards: numeric NaN/Inf rejected, text blocked while composing.
+	// SetValue guards: numeric NaN/Inf rejected, text blocked while composing on focused target only.
 	slE := s.bySemanticID["sl"]
-	if id, isNum, _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "7.5", false); !ok || !isNum || id != "sl" {
+	if id, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "7.5", nil, "", false); !ok || id != "sl" {
 		t.Fatalf("valid numeric set_value rejected")
 	}
-	if _, _, _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "NaN", false); ok {
+	if _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "NaN", nil, "", false); ok {
 		t.Fatal("NaN numeric set_value must be rejected")
 	}
 	tfE := s.bySemanticID["tf"]
-	if _, _, _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", true); ok {
-		t.Fatal("text set_value must be blocked while composing")
+	fh := &fakeAXTextFocusHandler{focusedID: "tf", markStart: -1}
+	if _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fh, "other", true); ok {
+		t.Fatal("authoritative TextInputFocused must block worker-composing target even if knownFocusedFieldID differs")
 	}
-	if id, _, isText, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", false); !ok || !isText || id != "tf" {
+	if id, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", nil, "other", true); !ok || id != "tf" {
+		t.Fatal("unfocused text set_value must remain allowed while another field composes")
+	}
+	if id, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", fh, "tf", false); !ok || id != "tf" {
 		t.Fatalf("valid text set_value rejected")
 	}
 

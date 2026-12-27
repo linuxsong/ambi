@@ -572,8 +572,9 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 		c.onlyAllowedAll(p, func(imp string) bool {
 			return (isStdlib(imp) && (c.spec.target.goos == "js" || imp != "syscall/js")) ||
 				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/platform/axplan" ||
 				matchesTree(imp, modPrefix+"/internal/platform/web")
-		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform and internal/platform/web packages only")
+		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform, internal/platform/axplan and internal/platform/web packages only")
 	}
 	if isAmbiWeb {
 		c.onlyAllowedAll(p, func(imp string) bool {

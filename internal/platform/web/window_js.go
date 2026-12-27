@@ -170,17 +170,36 @@ func deliverPreedit(h platform.Handler, text string, caret int, at time.Time) {
 
 func (s webTextWireSnap) toJSMap() map[string]any {
 	return map[string]any{
-		"active":     s.active,
-		"multiline":  s.multiline,
-		"sessionGen": float64(s.sessionGen),
-		"x":          float64(s.x),
-		"y":          float64(s.y),
-		"w":          float64(s.w),
-		"h":          float64(s.h),
-		"caretX":     float64(s.caretX),
-		"caretY":     float64(s.caretY),
-		"caretH":     float64(s.caretH),
+		"active":            s.active,
+		"multiline":         s.multiline,
+		"sessionGen":        float64(s.sessionGen),
+		"textBridgeNodeID":  float64(s.textBridgeNodeID),
+		"textBridgeLinkSeq": float64(s.textBridgeLinkSeq),
+		"x":                 float64(s.x),
+		"y":                 float64(s.y),
+		"w":                 float64(s.w),
+		"h":                 float64(s.h),
+		"caretX":            float64(s.caretX),
+		"caretY":            float64(s.caretY),
+		"caretH":            float64(s.caretH),
 	}
+}
+
+func (w *Window) resolveTextBridgeNodeID(wantMode webTextMode) uint32 {
+	if !w.ax.active || w.ax.needsFullReset || w.ax.pendingClear {
+		return 0
+	}
+	if wantMode != textModeIME || w.text.fieldID == "" {
+		return 0
+	}
+	e := w.ax.bySemanticID[w.text.fieldID]
+	if e == nil || e.gen != w.ax.curGen || !e.textBridgeEligible {
+		return 0
+	}
+	if !w.ax.isAllowedByModal(e.id) {
+		return 0
+	}
+	return e.id
 }
 
 func (w *Window) textActive() bool {
@@ -209,14 +228,28 @@ func (w *Window) checkTextTarget(sessionGen uint64, fieldID string, cancelGen ui
 }
 
 // reconcileTextInput updates the effective text-input state, bumps sessionGen
-// when required, sends the unidirectional snapshot to the main thread, and only
-// then emits a single idempotent Preedit("", 0) clear if a session change ended
-// an active composition.
+// when required, resolves any read-only AX link peek, handles link overflow
+// terminal clear before emitting setTextInput, and only then emits a single
+// idempotent Preedit("", 0) clear if a session change ended an active composition.
 func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged bool, prevFieldID string) {
 	cancelGen := w.input.cancelGen
-	sessionChanged, prevComposing, snap, shouldSend := w.text.applyTransition(w.textActive(), metaChanged)
+	sessionChanged, prevComposing, snap, shouldSend, linkOverflow := w.text.applyTransitionWithLink(
+		w.textActive(),
+		metaChanged,
+		func(wantMode webTextMode) (uint32, uint64, bool) {
+			return w.ax.peekTextBridgeLink(w.resolveTextBridgeNodeID(wantMode))
+		},
+	)
 	nextGen, nextMode, nextFieldID := w.text.sessionGen, w.text.mode, w.text.fieldID
+	if linkOverflow {
+		w.ax.clearTree()
+		w.ax.active = false
+		w.emitAXClearTerminal()
+	}
 	if shouldSend {
+		if !linkOverflow {
+			w.ax.commitTextBridgeLink(snap.textBridgeNodeID, snap.textBridgeLinkSeq)
+		}
 		w.plat.callHostSafe("setTextInput", snap.toJSMap())
 	}
 	if !sessionChanged || !emitPreeditClear || !prevComposing {
@@ -535,12 +568,14 @@ func (p *axPatch) toJSMap() map[string]any {
 		}
 	}
 	return map[string]any{
-		"patchSeq":    float64(p.patchSeq),
-		"fullReset":   p.fullReset,
-		"focusNodeID": float64(p.focusNodeID),
-		"modalNodeID": float64(p.modalNodeID),
-		"upserts":     upserts,
-		"removes":     uint32SliceToAny(p.removes),
+		"patchSeq":          float64(p.patchSeq),
+		"fullReset":         p.fullReset,
+		"focusNodeID":       float64(p.focusNodeID),
+		"modalNodeID":       float64(p.modalNodeID),
+		"textBridgeNodeID":  float64(p.textBridgeNodeID),
+		"textBridgeLinkSeq": float64(p.textBridgeLinkSeq),
+		"upserts":           upserts,
+		"removes":           uint32SliceToAny(p.removes),
 	}
 }
 
@@ -582,12 +617,34 @@ func (w *Window) Announce(message string, assertive bool) platform.AnnounceResul
 }
 
 func (w *Window) emitAXClear() {
-	seq, ok := w.ax.nextPatchSeq()
-	w.ax.needsFullReset = true
-	if !ok {
+	w.emitAXClearMode(false)
+}
+
+func (w *Window) emitAXClearTerminal() {
+	w.emitAXClearMode(true)
+}
+
+func (w *Window) emitAXClearMode(terminal bool) {
+	if terminal {
+		seq, ok := w.ax.terminalPatchSeq()
+		w.ax.needsFullReset = true
+		if !ok {
+			return
+		}
+		linkSeq := w.ax.commitTerminalTextBridgeLink()
+		w.plat.callHostSafe("axClear", float64(seq), float64(linkSeq))
 		return
 	}
-	w.plat.callHostSafe("axClear", float64(seq))
+	seq, okSeq := w.ax.nextPatchSeq()
+	linkSeq, okLink := w.ax.advanceTextBridgeLink(0)
+	if !okSeq || !okLink {
+		w.ax.clearTree()
+		w.ax.active = false
+		w.emitAXClearTerminal()
+		return
+	}
+	w.ax.needsFullReset = true
+	w.plat.callHostSafe("axClear", float64(seq), float64(linkSeq))
 }
 
 func (w *Window) flushAX(forceFull bool) {
@@ -598,12 +655,42 @@ func (w *Window) flushAX(forceFull bool) {
 	if overflow {
 		w.ax.clearTree()
 		w.ax.active = false
-		w.emitAXClear()
+		w.emitAXClearTerminal()
 		return
 	}
+	wantID := w.resolveTextBridgeNodeID(w.text.mode)
 	if !send {
+		if wantID == w.ax.lastSentTextLinkNodeID {
+			return
+		}
+		seq, okSeq := w.ax.nextPatchSeq()
+		linkSeq, okLink := w.ax.advanceTextBridgeLink(wantID)
+		if !okSeq || !okLink {
+			w.ax.clearTree()
+			w.ax.active = false
+			w.emitAXClearTerminal()
+			return
+		}
+		patch = axPatch{
+			patchSeq:          seq,
+			fullReset:         false,
+			focusNodeID:       w.ax.focusNodeID,
+			modalNodeID:       w.ax.modalNodeID,
+			textBridgeNodeID:  wantID,
+			textBridgeLinkSeq: linkSeq,
+		}
+		w.plat.callHostSafe("axApplyPatch", patch.toJSMap())
 		return
 	}
+	linkSeq, okLink := w.ax.advanceTextBridgeLink(wantID)
+	if !okLink {
+		w.ax.clearTree()
+		w.ax.active = false
+		w.emitAXClearTerminal()
+		return
+	}
+	patch.textBridgeNodeID = wantID
+	patch.textBridgeLinkSeq = linkSeq
 	w.plat.callHostSafe("axApplyPatch", patch.toJSMap())
 }
 
@@ -668,23 +755,15 @@ func (w *Window) handleAXSetValue(msg ControlMessage) {
 	if !w.acceptsAXInput() {
 		return
 	}
-	semanticID, isNumeric, isText, ok := w.ax.resolveSetValue(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue, w.text.composing)
+	knownFocusedFieldID := ""
+	workerComposing := false
+	if w.text.mode == textModeIME {
+		knownFocusedFieldID = w.text.fieldID
+		workerComposing = w.text.composing
+	}
+	semanticID, ok := w.ax.resolveSetValue(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue, w.handler, knownFocusedFieldID, workerComposing)
 	if !ok {
 		return
-	}
-	if isNumeric {
-		vh, hasVH := w.handler.(platform.AXValueHandler)
-		if !hasVH {
-			return
-		}
-		vh.AXSetValue(semanticID, msg.AXValue)
-		return
-	}
-	if isText {
-		th, hasTH := w.handler.(platform.AXTextTargetHandler)
-		if !hasTH || !th.AXTextTarget(semanticID) {
-			return
-		}
 	}
 	if vh, hasVH := w.handler.(platform.AXValueHandler); hasVH {
 		vh.AXSetValue(semanticID, msg.AXValue)
@@ -795,7 +874,7 @@ func (w *Window) Close() {
 	w.plat.callHostSafe("cancelRAF")
 	w.plat.callHostSafe("setVisible", false)
 	if w.ax.active {
-		w.emitAXClear()
+		w.emitAXClearTerminal()
 		w.ax = webAXState{}
 	}
 	if w.plat.win == w {

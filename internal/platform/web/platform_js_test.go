@@ -40,6 +40,7 @@ type mockHost struct {
 	fileAborts   []uint64
 	axPatches    []js.Value
 	axClears     []uint64
+	axClearLinks []uint64
 	axAnnounces  []struct {
 		msg       string
 		assertive bool
@@ -106,6 +107,11 @@ func newMockHost(initObj map[string]any) *mockHost {
 	})
 	add("axClear", func(args []js.Value) any {
 		m.axClears = append(m.axClears, uint64(args[0].Float()))
+		var link uint64
+		if len(args) > 1 {
+			link = uint64(args[1].Float())
+		}
+		m.axClearLinks = append(m.axClearLinks, link)
 		return nil
 	})
 	add("axAnnounce", func(args []js.Value) any {
@@ -118,16 +124,18 @@ func newMockHost(initObj map[string]any) *mockHost {
 	add("setTextInput", func(args []js.Value) any {
 		v := args[0]
 		m.textInputs = append(m.textInputs, map[string]any{
-			"active":     v.Get("active").Bool(),
-			"multiline":  v.Get("multiline").Bool(),
-			"sessionGen": uint64(v.Get("sessionGen").Float()),
-			"x":          float32(v.Get("x").Float()),
-			"y":          float32(v.Get("y").Float()),
-			"w":          float32(v.Get("w").Float()),
-			"h":          float32(v.Get("h").Float()),
-			"caretX":     float32(v.Get("caretX").Float()),
-			"caretY":     float32(v.Get("caretY").Float()),
-			"caretH":     float32(v.Get("caretH").Float()),
+			"active":            v.Get("active").Bool(),
+			"multiline":         v.Get("multiline").Bool(),
+			"sessionGen":        uint64(v.Get("sessionGen").Float()),
+			"textBridgeNodeID":  uint32(v.Get("textBridgeNodeID").Float()),
+			"textBridgeLinkSeq": uint64(v.Get("textBridgeLinkSeq").Float()),
+			"x":                 float32(v.Get("x").Float()),
+			"y":                 float32(v.Get("y").Float()),
+			"w":                 float32(v.Get("w").Float()),
+			"h":                 float32(v.Get("h").Float()),
+			"caretX":            float32(v.Get("caretX").Float()),
+			"caretY":            float32(v.Get("caretY").Float()),
+			"caretH":            float32(v.Get("caretH").Float()),
 		})
 		return nil
 	})
@@ -2186,5 +2194,217 @@ func TestWindowAXLifecycleAndAnnounce(t *testing.T) {
 	}
 	if len(mh3.axAnnounces) != 1 || !utf8.ValidString(mh3.axAnnounces[0].msg) || len(mh3.axAnnounces[0].msg) > MaxAXValueBytes {
 		t.Fatalf("announced UTF-8 invalid or oversized: %d bytes", len(mh3.axAnnounces[0].msg))
+	}
+}
+
+type axD4640Handler struct {
+	recordingHandler
+	focusedField string
+	markStart    int
+	values       []string
+}
+
+func (h *axD4640Handler) TextInputFocused(id string) bool { return id == h.focusedField }
+func (h *axD4640Handler) TextState() (platform.TextState, bool) {
+	return platform.TextState{MarkStart: h.markStart}, true
+}
+func (h *axD4640Handler) AXSetValue(id, value string) { h.values = append(h.values, id+"="+value) }
+
+func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+		"focused": true, "docVisible": true,
+	})
+	defer mh.release()
+	p := newWithHost(mh.obj)
+	h := &axD4640Handler{focusedField: "tf1", markStart: -1}
+
+	var idBefore, idAfter uint32
+	var lightPatch js.Value
+	if err := p.Run(func() {
+		w, err := p.NewWindow(platform.WindowOptions{Title: "Link"}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ww := w.(*Window)
+		mh.sendBytes(EncodeAXActivate(true))
+		p.Post(func() {
+			tf1 := &platform.AXNode{ID: "tf1", Role: "textfield", Value: "v1", Focused: true, Actions: []string{"set_value"}}
+			tf2 := &platform.AXNode{ID: "tf2", Role: "textfield", Value: "v2", Actions: []string{"set_value"}}
+			ro := &platform.AXNode{ID: "ro", Role: "textfield", ReadOnly: true, Value: "ro"}
+			dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true, Children: []*platform.AXNode{tf2}}
+			root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{tf1, ro, dlg}}
+			w.SetAccessibility(root)
+
+			// 7-gate resolveTextBridgeNodeID checks.
+			ww.text.setDeclared(&platform.TextInput{ID: "tf1", X: 1, Y: 2, W: 80, H: 24})
+			ww.text.mode = textModeIME
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
+				t.Fatalf("modal-blocked tf1 should resolve to 0, got %d", got)
+			}
+			ww.text.fieldID = "ro"
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
+				t.Fatalf("readOnly field should resolve to 0, got %d", got)
+			}
+			ww.text.fieldID = "missing"
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
+				t.Fatalf("missing field should resolve to 0, got %d", got)
+			}
+			ww.text.fieldID = "tf2"
+			if got := ww.resolveTextBridgeNodeID(textModeSecure); got != 0 {
+				t.Fatalf("secure mode should resolve to 0, got %d", got)
+			}
+			if idBefore = ww.resolveTextBridgeNodeID(textModeIME); idBefore == 0 {
+				t.Fatal("modal-allowed tf2 should resolve to nonzero nodeID")
+			}
+			ww.ax.bySemanticID["tf2"].gen--
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
+				t.Fatalf("stale gen entry should resolve to 0, got %d", got)
+			}
+			ww.ax.bySemanticID["tf2"].gen++
+			ww.ax.needsFullReset = true
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
+				t.Fatalf("needsFullReset should resolve to 0, got %d", got)
+			}
+			ww.ax.needsFullReset = false
+
+			// Lightweight patch when sync emits send=false but wantID changed: preserves focusNodeID and modalNodeID.
+			ww.flushAX(false)
+			idAfter = idBefore
+			lightPatch = mh.axPatches[len(mh.axPatches)-1]
+
+			// D4640: no AXTextTargetHandler needed; unfocused tf2 allowed while tf1 is composing in app TextState.
+			h.markStart = 0
+			tf2E := ww.ax.bySemanticID["tf2"]
+			mh.sendBytes(EncodeAXSetValue(tf2E.id, tf2E.actionEpoch, "updated"))
+
+			p.Post(func() {
+				// Set focusedField to tf2 while composing -> rejected by target-scoped guard.
+				h.focusedField = "tf2"
+				mh.sendBytes(EncodeAXSetValue(tf2E.id, tf2E.actionEpoch, "blocked"))
+
+				p.Post(func() {
+					// Emit non-terminal clear near exhaustion upgrades to terminal and clears tree.
+					ww.ax.patchSeq = maxSafeJSInt - 1
+					ww.emitAXClear()
+					if ww.ax.active || len(ww.ax.byID) != 0 {
+						t.Fatal("exhausted emitAXClear must clearTree and deactivate before terminal emit")
+					}
+					// Duplicate terminal emit is idempotent skip.
+					clearsBefore := len(mh.axClears)
+					ww.emitAXClearTerminal()
+					if len(mh.axClears) != clearsBefore {
+						t.Fatal("duplicate emitAXClearTerminal must be skipped")
+					}
+					w.Close()
+					p.Quit()
+				})
+			})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if lightPatch.Get("textBridgeNodeID").Int() != int(idAfter) ||
+		lightPatch.Get("focusNodeID").Int() == 0 ||
+		lightPatch.Get("modalNodeID").Int() == 0 ||
+		len(mh.axPatches) < 2 {
+		t.Fatalf("lightweight patch lost focus/modal/link: nodeID=%d focus=%d modal=%d",
+			lightPatch.Get("textBridgeNodeID").Int(), lightPatch.Get("focusNodeID").Int(), lightPatch.Get("modalNodeID").Int())
+	}
+	if len(h.values) != 1 || h.values[0] != "tf2=updated" {
+		t.Fatalf("D4640 AXSetValue = %v, want [tf2=updated]", h.values)
+	}
+	if len(mh.axClears) == 0 || mh.axClears[len(mh.axClears)-1] != maxSafeJSInt || mh.axClearLinks[len(mh.axClearLinks)-1] != maxSafeJSInt {
+		t.Fatalf("terminal axClear missing maxSafeJSInt pair: clears=%v links=%v", mh.axClears, mh.axClearLinks)
+	}
+
+	// reconcileTextInput linkOverflow path: clears AX terminally before sending setTextInput(0, maxSafeJSInt).
+	mh2 := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh2.release()
+	p2 := newWithHost(mh2.obj)
+	if err := p2.Run(func() {
+		w2, err := p2.NewWindow(platform.WindowOptions{Title: "LinkOv"}, &axD4640Handler{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ww2 := w2.(*Window)
+		mh2.sendBytes(EncodeAXActivate(true))
+		p2.Post(func() {
+			w2.SetAccessibility(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{{ID: "tf", Role: "textfield", Actions: []string{"set_value"}}}})
+			ww2.ax.textBridgeLinkSeq = maxSafeJSInt - 1
+			ww2.ax.lastSentTextLinkNodeID = 999
+			w2.SetTextInput(&platform.TextInput{ID: "tf", X: 1, Y: 1, W: 50, H: 20})
+			if ww2.ax.active {
+				t.Fatal("linkOverflow must deactivate AX")
+			}
+			w2.Close()
+			p2.Quit()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mh2.axClears) == 0 || mh2.axClears[0] != maxSafeJSInt || mh2.axClearLinks[0] != maxSafeJSInt {
+		t.Fatalf("linkOverflow did not emit terminal axClear: %v / %v", mh2.axClears, mh2.axClearLinks)
+	}
+	lastTI := mh2.textInputs[len(mh2.textInputs)-1]
+	if lastTI["textBridgeNodeID"].(uint32) != 0 || lastTI["textBridgeLinkSeq"].(uint64) != maxSafeJSInt {
+		t.Fatalf("linkOverflow setTextInput mismatch: %+v", lastTI)
+	}
+
+	// Cover all three flushAX terminal overflow upgrades + handleAXSetValue in active IME mode.
+	for _, scenario := range []string{"sync_overflow", "light_overflow", "normal_link_overflow"} {
+		mh3 := newMockHost(map[string]any{
+			"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+			"focused": true, "docVisible": true,
+		})
+		p3 := newWithHost(mh3.obj)
+		h3 := &axD4640Handler{focusedField: "tf", markStart: -1}
+		if err := p3.Run(func() {
+			w3, err := p3.NewWindow(platform.WindowOptions{Title: scenario}, h3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ww3 := w3.(*Window)
+			mh3.sendBytes(EncodeAXActivate(true))
+			p3.Post(func() {
+				root := &platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{{ID: "tf", Role: "textfield", Actions: []string{"set_value"}}}}
+				w3.SetAccessibility(root)
+				ww3.text.setDeclared(&platform.TextInput{ID: "tf", X: 1, Y: 1, W: 50, H: 20})
+				ww3.text.mode = textModeIME
+				ww3.text.composing = true
+				tfE := ww3.ax.bySemanticID["tf"]
+				mh3.sendBytes(EncodeAXSetValue(tfE.id, tfE.actionEpoch, "blocked-ime"))
+				switch scenario {
+				case "sync_overflow":
+					ww3.ax.patchSeq = maxSafeJSInt - 1
+					ww3.flushAX(true)
+				case "light_overflow":
+					ww3.ax.lastSentTextLinkNodeID = 999
+					ww3.ax.patchSeq = maxSafeJSInt - 1
+					ww3.flushAX(false)
+				case "normal_link_overflow":
+					ww3.ax.lastSentTextLinkNodeID = 999
+					ww3.ax.textBridgeLinkSeq = maxSafeJSInt - 1
+					ww3.flushAX(true)
+				}
+				if ww3.ax.active {
+					t.Fatalf("%s did not deactivate AX", scenario)
+				}
+				w3.Close()
+				p3.Quit()
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(mh3.axClears) == 0 || mh3.axClears[0] != maxSafeJSInt || mh3.axClearLinks[0] != maxSafeJSInt {
+			t.Fatalf("%s missing terminal clear: %v / %v", scenario, mh3.axClears, mh3.axClearLinks)
+		}
+		if len(h3.values) != 0 {
+			t.Fatalf("%s allowed composing AXSetValue: %v", scenario, h3.values)
+		}
+		mh3.release()
 	}
 }

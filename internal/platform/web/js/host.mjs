@@ -1190,6 +1190,52 @@ function isRangeStepPrevented(ev, isMac) {
   return !isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, true);
 }
 
+function resolveSharedParentContainer(getCanvas, getContainer, doc) {
+  const c = getCanvas();
+  return (c && c.parentNode) || getContainer() || (doc ? doc.body : null);
+}
+
+function setHostAriaHidden(host, hidden, doc) {
+  if (!host) return;
+  if (hidden) {
+    if (doc && doc.activeElement === host) return;
+    host.setAttribute("aria-hidden", "true");
+    return;
+  }
+  removeAttrCompat(host, "aria-hidden");
+}
+
+function syncDirectTextNode(el, wantText, doc) {
+  if (!el) return;
+  const hasChildNodes = el.childNodes != null && typeof el.childNodes.length === "number";
+  if (hasChildNodes && typeof doc?.createTextNode === "function") {
+    const textNodes = [];
+    for (let i = 0; i < el.childNodes.length; i += 1) {
+      const cn = el.childNodes[i];
+      if (cn && cn.nodeType === 3) textNodes.push(cn);
+    }
+    if (wantText === "") {
+      for (let i = 0; i < textNodes.length; i += 1) {
+        removeChildNodeSafe(el, textNodes[i]);
+      }
+      return;
+    }
+    if (textNodes.length > 0) {
+      if (textNodes[0].nodeValue !== wantText) textNodes[0].nodeValue = wantText;
+      for (let i = 1; i < textNodes.length; i += 1) {
+        removeChildNodeSafe(el, textNodes[i]);
+      }
+      return;
+    }
+    insertBeforeCompat(el, doc.createTextNode(wantText), el.firstChild ?? null);
+    return;
+  }
+  // Minimal fake-DOM fallback: only write textContent when no element children remain.
+  if (!el.children || el.children.length === 0) {
+    el.textContent = wantText;
+  }
+}
+
 function createFocusArbiter(deps) {
   const {
     doc,
@@ -1239,13 +1285,20 @@ function createFocusArbiter(deps) {
     return c;
   }
 
+  function focusTarget(target) {
+    if (!target || typeof target.focus !== "function") return false;
+    removeAttrCompat(target, "aria-hidden");
+    withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+    return true;
+  }
+
   function reconcileFocus(trustDetachedOwned = false) {
     if (!canArbitrateFocus()) return;
     if (!trustDetachedOwned && doc && !isAppOwned(doc.activeElement)) return;
     const target = preferredFocusNode();
     if (!target || typeof target.focus !== "function") return;
     if (doc && doc.activeElement === target) return;
-    withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+    focusTarget(target);
     syncFocusState(target);
   }
 
@@ -1266,6 +1319,7 @@ function createFocusArbiter(deps) {
     isInteractiveNode,
     isAppOwned,
     preferredFocusNode,
+    focusTarget,
     reconcileFocus,
     isKeyboardTarget,
     isPasteTarget,
@@ -1278,6 +1332,7 @@ function createAriaBridge(deps) {
     doc,
     getCanvas,
     getContainer,
+    getTextBridge,
     readCanvasRect,
     getLastGeom,
     sendControl,
@@ -1304,6 +1359,11 @@ function createAriaBridge(deps) {
   let appliedModalNodeID = 0;
   let appliedModalInertBypass = new Set();
   let appliedModalInteractive = new Set();
+  let linkedAXNodeID = 0;
+  let appliedTextLinkSeq = 0;
+  let mirroredNodeID = 0;
+  let suppressedPlaceholderID = 0;
+  const mirroredAttrKeys = new Set();
   const ariaNodes = new Map();
   const elToNodeID = new WeakMap();
   const inertElements = new Set();
@@ -1326,8 +1386,7 @@ function createAriaBridge(deps) {
   }
 
   function resolveParentContainer() {
-    const c = getCanvas();
-    return (c && c.parentNode) || getContainer() || (doc ? doc.body : null);
+    return resolveSharedParentContainer(getCanvas, getContainer, doc);
   }
 
   function applyFixedHiddenStyle(el) {
@@ -1367,6 +1426,7 @@ function createAriaBridge(deps) {
     if (ariaLayer) {
       clearElementChildren(ariaLayer);
     }
+    suppressedPlaceholderID = 0;
     appliedFocusNodeID = 0;
     appliedModalNodeID = 0;
     appliedModalInertBypass = new Set();
@@ -1528,9 +1588,7 @@ function createAriaBridge(deps) {
     // removing a focused sentinel never fires a spurious focusout onto doc.body.
     withInternalFocusTransfer(() => {
       const preferred = focusArbiter.preferredFocusNode();
-      if (preferred && typeof preferred.focus === "function") {
-        preferred.focus({ preventScroll: true });
-      }
+      focusArbiter.focusTarget(preferred);
       removeSentinel();
       syncFocusState(preferred);
     });
@@ -1581,36 +1639,6 @@ function createAriaBridge(deps) {
     removeElementSafe(oldEl);
   }
 
-  function syncDirectTextNode(el, wantText) {
-    const hasChildNodes = el.childNodes != null && typeof el.childNodes.length === "number";
-    if (hasChildNodes && typeof doc?.createTextNode === "function") {
-      const textNodes = [];
-      for (let i = 0; i < el.childNodes.length; i += 1) {
-        const cn = el.childNodes[i];
-        if (cn && cn.nodeType === 3) textNodes.push(cn);
-      }
-      if (wantText === "") {
-        for (let i = 0; i < textNodes.length; i += 1) {
-          removeChildNodeSafe(el, textNodes[i]);
-        }
-        return;
-      }
-      if (textNodes.length > 0) {
-        if (textNodes[0].nodeValue !== wantText) textNodes[0].nodeValue = wantText;
-        for (let i = 1; i < textNodes.length; i += 1) {
-          removeChildNodeSafe(el, textNodes[i]);
-        }
-        return;
-      }
-      insertBeforeCompat(el, doc.createTextNode(wantText), el.firstChild ?? null);
-      return;
-    }
-    // Minimal fake-DOM fallback: only write textContent when no element children remain.
-    if (!el.children || el.children.length === 0) {
-      el.textContent = wantText;
-    }
-  }
-
   function syncElementAttrs(el, u, prevAttrs) {
     el.id = domID(u.id);
     el.style.overflow = u.scroller ? "hidden" : "";
@@ -1623,7 +1651,7 @@ function createAriaBridge(deps) {
       for (let i = 0; i < GLOBAL_ARIA_ATTRS.length; i += 1) {
         removeAttrCompat(el, GLOBAL_ARIA_ATTRS[i]);
       }
-      syncDirectTextNode(el, "");
+      syncDirectTextNode(el, "", doc);
       return {};
     }
     if (u.role) {
@@ -1653,7 +1681,7 @@ function createAriaBridge(deps) {
       el.value = String(u.rangeValue);
     } else {
       const hasKids = Array.isArray(u.childIDs) && u.childIDs.length > 0;
-      syncDirectTextNode(el, hasKids ? "" : (typeof u.text === "string" ? u.text : ""));
+      syncDirectTextNode(el, hasKids ? "" : (typeof u.text === "string" ? u.text : ""), doc);
     }
     return { ...nextAttrs };
   }
@@ -1776,12 +1804,216 @@ function createAriaBridge(deps) {
     }
   }
 
+  function applyTextLink(nodeID, linkSeq) {
+    if (!isPositiveSafeInt(linkSeq)) return false;
+    if (linkSeq < appliedTextLinkSeq) return false;
+    appliedTextLinkSeq = linkSeq;
+    linkedAXNodeID = isNonNegSafeInt(nodeID) ? nodeID : 0;
+    return true;
+  }
+
+  function resolveHostTag(host) {
+    const tbTag = getTextBridge?.()?.getEditHostTag();
+    if (tbTag) return tbTag;
+    if (host && typeof host.tagName === "string") return host.tagName.toLowerCase();
+    return "";
+  }
+
+  function clearHostMirror(host, hostTag) {
+    if (host) {
+      removeAttrCompat(host, "role");
+      for (const k of mirroredAttrKeys) {
+        removeAttrCompat(host, k);
+      }
+      removeAttrCompat(host, "aria-owns");
+      removeAttrCompat(host, "aria-controls");
+      removeAttrCompat(host, "aria-activedescendant");
+      if (hostTag === "div") {
+        syncDirectTextNode(host, "", doc);
+      }
+    }
+    mirroredAttrKeys.clear();
+    mirroredNodeID = 0;
+  }
+
+  function clearActiveHostMirror() {
+    const host = getTextBridge?.()?.getEditHost() || null;
+    if (host) {
+      clearHostMirror(host, resolveHostTag(host));
+      return;
+    }
+    mirroredAttrKeys.clear();
+    mirroredNodeID = 0;
+  }
+
+  function restorePlaceholder(id) {
+    if (id <= 0) return;
+    const rec = ariaNodes.get(id);
+    if (suppressedPlaceholderID === id) {
+      suppressedPlaceholderID = 0;
+    }
+    if (!rec || !rec.el) return;
+    if (!inertElements.has(rec.el)) {
+      removeAttrCompat(rec.el, "aria-hidden");
+    }
+    if (rec.role === "none") {
+      rec.el.setAttribute("role", "none");
+      removeAttrCompat(rec.el, "tabindex");
+      return;
+    }
+    if (rec.role) {
+      rec.el.setAttribute("role", rec.role);
+    } else {
+      removeAttrCompat(rec.el, "role");
+    }
+    for (const [k, v] of Object.entries(rec.attrs)) {
+      if (v !== "") rec.el.setAttribute(k, String(v));
+      else removeAttrCompat(rec.el, k);
+    }
+    if (rec.focusable) {
+      rec.el.tabIndex = -1;
+      rec.el.setAttribute("tabindex", "-1");
+    } else {
+      removeAttrCompat(rec.el, "tabindex");
+    }
+    syncRelationAttrs(rec);
+  }
+
+  function suppressPlaceholder(rec) {
+    if (!rec || !rec.el) return;
+    const el = rec.el;
+    removeAttrCompat(el, "tabindex");
+    removeAttrCompat(el, "aria-owns");
+    removeAttrCompat(el, "aria-controls");
+    removeAttrCompat(el, "aria-activedescendant");
+    const hasKids = Array.isArray(rec.childIDs) && rec.childIDs.length > 0;
+    if (!hasKids) {
+      el.setAttribute("aria-hidden", "true");
+    } else {
+      // Clear stale aria-hidden when a leaf placeholder becomes a container.
+      if (!inertElements.has(el)) {
+        removeAttrCompat(el, "aria-hidden");
+      }
+      removeAttrCompat(el, "role");
+      for (const k of Object.keys(rec.attrs)) {
+        removeAttrCompat(el, k);
+      }
+    }
+    suppressedPlaceholderID = rec.id;
+  }
+
+  function applyMirroredRelation(host, attr, ids, nextKeys) {
+    if (ids.length > 0) {
+      host.setAttribute(attr, ids.map(domID).join(" "));
+      nextKeys.add(attr);
+    } else {
+      removeAttrCompat(host, attr);
+    }
+  }
+
+  function mirrorNodeToHost(host, hostTag, rec) {
+    const nextKeys = new Set();
+    // W3C ARIA in HTML 1.2: <textarea> only accepts role="textbox".
+    if (hostTag === "textarea" && rec.role !== "textbox") {
+      removeAttrCompat(host, "role");
+    } else if (rec.role) {
+      host.setAttribute("role", rec.role);
+    } else {
+      removeAttrCompat(host, "role");
+    }
+    for (const [k, v] of Object.entries(rec.attrs)) {
+      if (v !== "") {
+        host.setAttribute(k, String(v));
+        nextKeys.add(k);
+      } else {
+        removeAttrCompat(host, k);
+      }
+    }
+    let owns = rec.ownsIDs;
+    let controls = rec.controlsIDs;
+    const hasKids = Array.isArray(rec.childIDs) && rec.childIDs.length > 0;
+    if ((rec.activeDescID > 0 || rec.role === "combobox") && owns.length === 0 && hasKids) {
+      owns = rec.childIDs;
+      if (rec.role === "combobox" && controls.length === 0) {
+        controls = rec.childIDs;
+      }
+    }
+    applyMirroredRelation(host, "aria-owns", owns, nextKeys);
+    applyMirroredRelation(host, "aria-controls", controls, nextKeys);
+    if (rec.activeDescID > 0) {
+      host.setAttribute("aria-activedescendant", domID(rec.activeDescID));
+      nextKeys.add("aria-activedescendant");
+    } else {
+      removeAttrCompat(host, "aria-activedescendant");
+    }
+    for (const oldKey of mirroredAttrKeys) {
+      if (!nextKeys.has(oldKey)) {
+        removeAttrCompat(host, oldKey);
+      }
+    }
+    mirroredAttrKeys.clear();
+    for (const k of nextKeys) {
+      mirroredAttrKeys.add(k);
+    }
+    // Never write direct text nodes to <input>/<textarea> (state C empty-slot invariant).
+    if (hostTag === "div") {
+      if (rec.role === "combobox") {
+        syncDirectTextNode(host, "", doc);
+      } else if (!getTextBridge?.()?.isComposing()) {
+        syncDirectTextNode(host, rec.text, doc);
+      }
+    }
+    mirroredNodeID = rec.id;
+  }
+
+  function reconcileEditHostMirror(overrideHost = undefined) {
+    const tb = getTextBridge?.();
+    const host = overrideHost !== undefined ? overrideHost : (tb?.getEditHost() || null);
+    const hostTag = host ? resolveHostTag(host) : "";
+    const rec = (ariaActive && host && linkedAXNodeID > 0 && isAllowedByModal(linkedAXNodeID))
+      ? ariaNodes.get(linkedAXNodeID)
+      : null;
+    if (!rec || rec.role === "none") {
+      if (suppressedPlaceholderID > 0) {
+        restorePlaceholder(suppressedPlaceholderID);
+      }
+      if (host) {
+        clearHostMirror(host, hostTag);
+      } else {
+        mirroredAttrKeys.clear();
+        mirroredNodeID = 0;
+      }
+      return;
+    }
+    if (suppressedPlaceholderID > 0 && suppressedPlaceholderID !== rec.id) {
+      restorePlaceholder(suppressedPlaceholderID);
+    }
+    mirrorNodeToHost(host, hostTag, rec);
+    suppressPlaceholder(rec);
+  }
+
+  function onEditHostDeactivating(oldHost, oldHostTag = "") {
+    if (suppressedPlaceholderID > 0) {
+      restorePlaceholder(suppressedPlaceholderID);
+    }
+    if (oldHost) {
+      const oldTag = oldHostTag || (typeof oldHost.tagName === "string" ? oldHost.tagName.toLowerCase() : "");
+      clearHostMirror(oldHost, oldTag);
+      return;
+    }
+    mirroredAttrKeys.clear();
+    mirroredNodeID = 0;
+  }
+
   function applyPatch(msg) {
     if (!ariaActive || !ariaLayer || !focusArbiter.canApplyAXPresentation()) return;
     if (!isPositiveSafeInt(msg?.patchSeq) || msg.patchSeq <= appliedPatchSeq) return;
     if (awaitingAXReset && !msg.fullReset) return;
     appliedPatchSeq = msg.patchSeq;
     if (msg.fullReset) awaitingAXReset = false;
+    if (isPositiveSafeInt(msg.textBridgeLinkSeq)) {
+      applyTextLink(msg.textBridgeNodeID, msg.textBridgeLinkSeq);
+    }
 
     const upserts = Array.isArray(msg.upserts) ? msg.upserts : [];
     const removes = Array.isArray(msg.removes) ? msg.removes : [];
@@ -1822,6 +2054,7 @@ function createAriaBridge(deps) {
           parentID: isNonNegSafeInt(u.parentID) ? u.parentID : 0,
           tag: wantTag,
           role: typeof u.role === "string" ? u.role : "",
+          text: typeof u.text === "string" ? u.text : "",
           el,
           winX: Number.isFinite(u.winX) ? u.winX : 0,
           winY: Number.isFinite(u.winY) ? u.winY : 0,
@@ -1879,6 +2112,9 @@ function createAriaBridge(deps) {
       appliedModalInertBypass = inertBypass;
       appliedModalInteractive = interactive;
 
+      // Sync EditHost mirror and placeholder suppression before Step 2 moves focus.
+      reconcileEditHostMirror();
+
       // Step 2: move focus using the precomputed interactive modal set before inert locks anything.
       if (focusArbiter.canArbitrateFocus()) {
         focusArbiter.reconcileFocus(hadOwnedFocusBeforePatch && doc?.activeElement === oldFocusedEl);
@@ -1888,29 +2124,39 @@ function createAriaBridge(deps) {
       if (appliedModalNodeID > 0) {
         applyModalInert(ariaLayer, appliedModalInertBypass);
       }
+      let removedLinked = false;
       for (let i = 0; i < removes.length; i += 1) {
         const rid = removes[i];
+        if (rid === mirroredNodeID || rid === suppressedPlaceholderID || rid === linkedAXNodeID) {
+          removedLinked = true;
+        }
         const rec = ariaNodes.get(rid);
         if (!rec) continue;
         ariaNodes.delete(rid);
         inertElements.delete(rec.el);
         removeElementSafe(rec.el);
       }
+      if (removedLinked) {
+        reconcileEditHostMirror();
+      }
     });
   }
 
-  function clear(patchSeq) {
+  function clear(patchSeq, textBridgeLinkSeq = 0) {
     if (isStopped() || isPageUnloading()) return;
     if (!isPositiveSafeInt(patchSeq) || patchSeq <= appliedPatchSeq) return;
     appliedPatchSeq = patchSeq;
     awaitingAXReset = true;
+    applyTextLink(0, textBridgeLinkSeq);
     clearAnnounceTimers();
     clearLayerContent();
+    clearActiveHostMirror();
   }
 
   function suspendClear() {
     clearAnnounceTimers();
     clearLayerContent();
+    clearActiveHostMirror();
     if (ariaActive) awaitingAXReset = true;
   }
 
@@ -1940,6 +2186,7 @@ function createAriaBridge(deps) {
     removeSentinel();
     clearAnnounceTimers();
     clearLayerContent();
+    clearActiveHostMirror();
     if (layerAbortCtrl) {
       layerAbortCtrl.abort();
       layerAbortCtrl = null;
@@ -1954,6 +2201,8 @@ function createAriaBridge(deps) {
       ariaActive = false;
       appliedPatchSeq = 0;
       awaitingAXReset = false;
+      linkedAXNodeID = 0;
+      appliedTextLinkSeq = 0;
     }
   }
 
@@ -1986,6 +2235,9 @@ function createAriaBridge(deps) {
     activate,
     applyVisible,
     applyPatch,
+    applyTextLink,
+    reconcileEditHostMirror,
+    onEditHostDeactivating,
     clear,
     suspendClear,
     announce,
@@ -1999,6 +2251,10 @@ function createAriaBridge(deps) {
     getNodeCount: () => ariaNodes.size,
     hasSentinel: () => sentinelEl !== null,
     getAnnounceTimersCount: () => announceTimers.size,
+    getLinkedAXNodeID: () => linkedAXNodeID,
+    getAppliedTextLinkSeq: () => appliedTextLinkSeq,
+    getMirroredNodeID: () => mirroredNodeID,
+    getSuppressedPlaceholderID: () => suppressedPlaceholderID,
   };
 }
 
@@ -2021,8 +2277,9 @@ function makeDOMRect(win, x, y, w, h) {
   return { x, y, width: w, height: h };
 }
 
-function applyTextareaStyles(el) {
-  el.setAttribute("aria-hidden", "true");
+function applyEditHostStyles(el) {
+  el.className = "ambi-edit-host";
+  el.tabIndex = -1;
   el.setAttribute("tabindex", "-1");
   el.setAttribute("autocapitalize", "off");
   el.setAttribute("autocomplete", "off");
@@ -2056,9 +2313,14 @@ function createTextBridge(deps) {
     clearPendingKey,
     consumePendingKey,
     withInternalFocusTransfer,
+    focusTarget,
+    syncFocusState,
     shouldAutoFocus,
     canRestoreCanvasFocus,
     getRestoreFocusTarget,
+    onBeforeFocusEditHost,
+    onBeforeDeactivateEditHost,
+    onCompositionEnd,
     onSessionChange,
     onPasteInvalidate,
   } = deps;
@@ -2075,7 +2337,8 @@ function createTextBridge(deps) {
   let lastSnap = null;
   const suppressedComposingCodes = new Set();
   let editContext = null;
-  let textarea = null;
+  let activeHost = null;
+  let editHostTag = "";
   let bridgeAbortCtrl = null;
 
   function abortSession() {
@@ -2085,6 +2348,15 @@ function createTextBridge(deps) {
     }
     composing = false;
     suppressedComposingCodes.clear();
+  }
+
+  function isHostFocused(host) {
+    return Boolean(
+      host &&
+      doc &&
+      doc.activeElement === host &&
+      (typeof doc.hasFocus !== "function" || doc.hasFocus())
+    );
   }
 
   function clearEditContextValue(ec) {
@@ -2097,41 +2369,78 @@ function createTextBridge(deps) {
     }
   }
 
-  function destroyEditContext() {
-    if (!editContext) return;
-    const old = editContext;
-    editContext = null;
-    const c = getCanvas();
-    try {
-      clearEditContextValue(old);
-    } catch {
-      // Ignore value-clear errors on detached EditContext instances.
-    }
-    if (c && c.editContext === old) {
+  function clearFocusedInputViolation(host, ec, activeGen, ev) {
+    if (ec) {
       try {
-        c.editContext = null;
+        clearEditContextValue(ec);
       } catch {
-        // Ignore teardown errors on detached canvases.
+        // Ignore value-clear errors on detached EditContext instances.
       }
+    } else if (host) {
+      host.value = "";
     }
+    clearPendingKey();
+    composing = false;
+    onPasteInvalidate?.();
+    onCompositionEnd?.();
+    sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
   }
 
-  function destroyTextarea(restoreCanvasFocus) {
-    if (!textarea) return;
-    const old = textarea;
-    textarea = null;
-    const c = getCanvas();
-    const hadFocus = Boolean(doc && doc.activeElement === old);
+  function teardownDetachedHost(host, hostTag, ec) {
+    if (ec) {
+      try {
+        clearEditContextValue(ec);
+      } catch {
+        // Ignore value-clear errors on detached EditContext instances.
+      }
+      if (host && host.editContext === ec) {
+        try {
+          host.editContext = null;
+        } catch {
+          // Ignore teardown errors on detached EditContext hosts.
+        }
+      }
+      const c = getCanvas();
+      if (c && c.editContext === ec) {
+        try {
+          c.editContext = null;
+        } catch {
+          // Ignore teardown errors on detached canvases.
+        }
+      }
+    }
+    if (!host) return;
+    const tag = hostTag || (typeof host.tagName === "string" ? host.tagName.toLowerCase() : "");
+    if (tag === "div") {
+      syncDirectTextNode(host, "", doc);
+    } else {
+      host.value = "";
+      host.disabled = true;
+    }
+    removeElementSafe(host);
+  }
+
+  function destroyEditHost(restoreFocus) {
+    if (!activeHost && !editContext) return;
+    const old = activeHost;
+    const oldTag = editHostTag;
+    const oldEC = editContext;
+    const hadFocus = Boolean(old && doc && doc.activeElement === old);
+    state = BRIDGE_OFF;
+    activeHost = null;
+    editHostTag = "";
+    editContext = null;
+    if (old) {
+      onBeforeDeactivateEditHost?.(old, oldTag);
+    }
     withInternalFocusTransfer(() => {
+      const c = getCanvas();
       const restoreTarget = typeof getRestoreFocusTarget === "function" ? (getRestoreFocusTarget() || c) : c;
-      if (restoreCanvasFocus && hadFocus && canRestoreCanvasFocus() && restoreTarget && typeof restoreTarget.focus === "function") {
-        restoreTarget.focus({ preventScroll: true });
+      if (restoreFocus && hadFocus && canRestoreCanvasFocus() && restoreTarget) {
+        focusTarget(restoreTarget);
+        syncFocusState(restoreTarget);
       }
-      old.value = "";
-      old.disabled = true;
-      if (typeof old.remove === "function") {
-        old.remove();
-      }
+      teardownDetachedHost(old, oldTag, oldEC);
     });
   }
 
@@ -2148,7 +2457,7 @@ function createTextBridge(deps) {
     };
   }
 
-  function positionTextarea(el, snap) {
+  function positionEditHost(el, snap) {
     const { caret } = resolveBounds(snap);
     const vw = Number.isFinite(win?.innerWidth) && win.innerWidth > 0 ? win.innerWidth : Math.max(1, caret.x + caret.w);
     const vh = Number.isFinite(win?.innerHeight) && win.innerHeight > 0 ? win.innerHeight : Math.max(1, caret.y + caret.h);
@@ -2172,11 +2481,14 @@ function createTextBridge(deps) {
       if (typeof editContext.updateSelectionBounds === "function") {
         editContext.updateSelectionBounds(makeDOMRect(win, caret.x, caret.y, caret.w, caret.h));
       }
+      if (activeHost) {
+        positionEditHost(activeHost, snap);
+      }
       return;
     }
-    if (backend === "textarea" && textarea) {
-      textarea.enterKeyHint = snap.multiline ? "enter" : "done";
-      positionTextarea(textarea, snap);
+    if (backend === "textarea" && activeHost) {
+      activeHost.enterKeyHint = snap.multiline ? "enter" : "done";
+      positionEditHost(activeHost, snap);
     }
   }
 
@@ -2185,24 +2497,57 @@ function createTextBridge(deps) {
     clearPendingKey();
     state = BRIDGE_OFF;
     lastSnap = null;
-    if (backend === "editcontext") {
-      destroyEditContext();
-      return;
+    destroyEditHost(restoreCanvasFocus);
+  }
+
+  function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {
+    const oldHost = activeHost;
+    const oldTag = editHostTag;
+    const oldEC = editContext;
+    const shouldFocus = shouldAutoFocus();
+    const parent = resolveSharedParentContainer(getCanvas, getContainer, doc);
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(nextHost);
     }
-    destroyTextarea(restoreCanvasFocus);
+    setHostAriaHidden(nextHost, false, doc);
+    bridgeAbortCtrl = ctrl;
+    activeHost = nextHost;
+    editHostTag = tag;
+    editContext = ec;
+    sessionGen = snap.sessionGen;
+    state = BRIDGE_ACTIVE;
+    lastSnap = { ...snap };
+    if (ec) {
+      nextHost.editContext = ec;
+      updateBounds(snap);
+    }
+    // Synchronously mirror ARIA and suppress placeholder before moving focus.
+    onBeforeFocusEditHost?.(nextHost);
+    withInternalFocusTransfer(() => {
+      if (shouldFocus) {
+        focusTarget(nextHost);
+        syncFocusState(nextHost);
+      }
+      if (oldHost || oldEC) {
+        teardownDetachedHost(oldHost, oldTag, oldEC);
+      }
+    });
   }
 
   function activateEditContext(snap) {
     abortSession();
     clearPendingKey();
-    destroyEditContext();
 
-    const c = getCanvas();
-    if (!c) {
+    if (!doc || typeof doc.createElement !== "function") {
+      destroyEditHost(false);
       state = BRIDGE_OFF;
       lastSnap = null;
       return;
     }
+    const nextHost = doc.createElement("div");
+    applyEditHostStyles(nextHost);
+    positionEditHost(nextHost, snap);
+
     const ec = new win.EditContext({ text: "", selectionStart: 0, selectionEnd: 0 });
     const ctrl = new AbortController();
     const { signal } = ctrl;
@@ -2223,6 +2568,10 @@ function createTextBridge(deps) {
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
       }
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, ec, activeGen, ev);
+        return;
+      }
       if (raw.length === 0) return;
       const origin = consumePendingKey();
       clearEditContextValue(ec);
@@ -2232,8 +2581,13 @@ function createTextBridge(deps) {
 
     ec.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, ec, activeGen, ev);
+        return;
+      }
       composing = false;
       onPasteInvalidate?.();
+      onCompositionEnd?.();
       const finalText = String(ec.text ?? "");
       clearEditContextValue(ec);
       if (finalText.length > 0) {
@@ -2244,20 +2598,7 @@ function createTextBridge(deps) {
       sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
     }, { signal });
 
-    // Sample focus ownership before replacing EditContext so transitions stay
-    // aligned with the active app-owned node.
-    const shouldFocus = shouldAutoFocus();
-    bridgeAbortCtrl = ctrl;
-    editContext = ec;
-    sessionGen = activeGen;
-    state = BRIDGE_ACTIVE;
-    lastSnap = { ...snap };
-    c.editContext = ec;
-    updateBounds(snap);
-
-    if (shouldFocus && doc?.activeElement !== c && typeof c.focus === "function") {
-      withInternalFocusTransfer(() => c.focus({ preventScroll: true }));
-    }
+    mountAndSwapEditHost(nextHost, "div", snap, ec, ctrl);
   }
 
   function activateTextarea(snap) {
@@ -2265,27 +2606,26 @@ function createTextBridge(deps) {
     clearPendingKey();
 
     if (!doc || typeof doc.createElement !== "function") {
-      destroyTextarea(false);
+      destroyEditHost(false);
       state = BRIDGE_OFF;
       lastSnap = null;
       return;
     }
-    const oldTa = textarea;
-    const nextTa = doc.createElement("textarea");
-    applyTextareaStyles(nextTa);
-    // Soft-keyboard hint only; physical Enter always routes through Handler.Key.
-    nextTa.enterKeyHint = snap.multiline ? "enter" : "done";
-    positionTextarea(nextTa, snap);
-    const parent = getContainer() || doc.body;
-    if (parent && typeof parent.appendChild === "function") {
-      parent.appendChild(nextTa);
+    const tag = snap.multiline ? "textarea" : "input";
+    const nextHost = doc.createElement(tag);
+    if (tag === "input") {
+      nextHost.type = "text";
     }
+    applyEditHostStyles(nextHost);
+    // Soft-keyboard hint only; physical Enter always routes through Handler.Key.
+    nextHost.enterKeyHint = snap.multiline ? "enter" : "done";
+    positionEditHost(nextHost, snap);
 
     const ctrl = new AbortController();
     const { signal } = ctrl;
     const activeGen = snap.sessionGen;
 
-    nextTa.addEventListener("beforeinput", (ev) => {
+    nextHost.addEventListener("beforeinput", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const inputType = typeof ev?.inputType === "string" ? ev.inputType : "";
       if (!composing && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
@@ -2293,25 +2633,30 @@ function createTextBridge(deps) {
       }
     }, { signal });
 
-    nextTa.addEventListener("compositionstart", () => {
+    nextHost.addEventListener("compositionstart", () => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = true;
       clearPendingKey();
       onPasteInvalidate?.();
     }, { signal });
 
-    nextTa.addEventListener("compositionupdate", (ev) => {
+    nextHost.addEventListener("compositionupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
-      const raw = typeof ev?.data === "string" ? ev.data : String(nextTa.value ?? "");
+      const raw = typeof ev?.data === "string" ? ev.data : String(nextHost.value ?? "");
       sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));
     }, { signal });
 
-    nextTa.addEventListener("compositionend", (ev) => {
+    nextHost.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, null, activeGen, ev);
+        return;
+      }
       composing = false;
       onPasteInvalidate?.();
-      const committed = String(nextTa.value ?? "");
-      nextTa.value = "";
+      onCompositionEnd?.();
+      const committed = String(nextHost.value ?? "");
+      nextHost.value = "";
       if (committed.length > 0) {
         const buf = encodeTextCommit(activeGen, 0, committed, eventTimestampMs(ev));
         if (buf) sendControl(buf);
@@ -2320,44 +2665,26 @@ function createTextBridge(deps) {
       sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
     }, { signal });
 
-    nextTa.addEventListener("input", (ev) => {
+    nextHost.addEventListener("input", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
-      const raw = String(nextTa.value ?? "");
+      const raw = String(nextHost.value ?? "");
       if (composing || ev?.isComposing) {
-        const selEnd = typeof nextTa.selectionEnd === "number" ? nextTa.selectionEnd : null;
+        const selEnd = typeof nextHost.selectionEnd === "number" ? nextHost.selectionEnd : null;
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
+        return;
+      }
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, null, activeGen, ev);
         return;
       }
       if (raw.length === 0) return;
       const origin = consumePendingKey();
-      nextTa.value = "";
+      nextHost.value = "";
       const buf = encodeTextCommit(activeGen, origin, raw, eventTimestampMs(ev));
       if (buf) sendControl(buf);
     }, { signal });
 
-    // Sample focus ownership while textarea still points to oldTa so switching
-    // sessionGen preserves focus instead of mistaking oldTa for an external node.
-    const shouldFocus = shouldAutoFocus();
-    bridgeAbortCtrl = ctrl;
-    textarea = nextTa;
-    sessionGen = activeGen;
-    state = BRIDGE_ACTIVE;
-    lastSnap = { ...snap };
-
-    // Focus the new slot before disabling/removing the old slot to avoid a
-    // transient focusout bounce onto document.body.
-    withInternalFocusTransfer(() => {
-      if (shouldFocus && typeof nextTa.focus === "function") {
-        nextTa.focus({ preventScroll: true });
-      }
-      if (oldTa) {
-        oldTa.value = "";
-        oldTa.disabled = true;
-        if (typeof oldTa.remove === "function") {
-          oldTa.remove();
-        }
-      }
-    });
+    mountAndSwapEditHost(nextHost, tag, snap, null, ctrl);
   }
 
   function applySnapshot(snap) {
@@ -2408,9 +2735,11 @@ function createTextBridge(deps) {
     isActive: () => state === BRIDGE_ACTIVE,
     isComposing: () => composing,
     getSessionGen: () => sessionGen,
-    hasTextarea: () => textarea !== null,
-    isOwnNode: (el) => textarea !== null && el === textarea,
-    preferredFocusNode: (fallbackCanvas) => (state === BRIDGE_ACTIVE && backend === "textarea" && textarea ? textarea : fallbackCanvas),
+    hasEditHost: () => activeHost !== null,
+    getEditHost: () => activeHost,
+    getEditHostTag: () => editHostTag,
+    isOwnNode: (el) => activeHost !== null && el === activeHost,
+    preferredFocusNode: (fallbackCanvas) => (state === BRIDGE_ACTIVE && activeHost ? activeHost : fallbackCanvas),
     recordSuppressedCode(code) {
       if (typeof code === "string" && code !== "") {
         suppressedComposingCodes.add(code);
@@ -3678,7 +4007,11 @@ export function createHostController(env = {}) {
     clearPendingKey();
     const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
     if (doc && doc.activeElement !== target && target && typeof target.focus === "function") {
-      withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+      if (focusArbiter) {
+        focusArbiter.focusTarget(target);
+      } else {
+        withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+      }
       if (typeof doc.hasFocus === "function") {
         osWindowFocused = doc.hasFocus();
       }
@@ -4634,8 +4967,7 @@ export function createHostController(env = {}) {
           if (typeof doc.hasFocus === "function") osWindowFocused = doc.hasFocus();
           if (focusArbiter?.canArbitrateFocus() && ev?.target === canvas) {
             const preferred = focusArbiter.preferredFocusNode();
-            if (preferred && preferred !== canvas && typeof preferred.focus === "function") {
-              withInternalFocusTransfer(() => preferred.focus({ preventScroll: true }));
+            if (preferred && preferred !== canvas && focusArbiter.focusTarget(preferred)) {
               syncFocusState(preferred);
               return;
             }
@@ -4738,8 +5070,8 @@ export function createHostController(env = {}) {
         }
         if (focusArbiter && !focusArbiter.canArbitrateFocus()) break;
         const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
-        if (target && typeof target.focus === "function") {
-          withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+        const focused = focusArbiter ? focusArbiter.focusTarget(target) : (target && typeof target.focus === "function" ? (withInternalFocusTransfer(() => target.focus({ preventScroll: true })), true) : false);
+        if (focused) {
           if (doc && typeof doc.hasFocus === "function") {
             osWindowFocused = doc.hasFocus();
           }
@@ -4751,13 +5083,17 @@ export function createHostController(env = {}) {
         if (!fatalShown) applySyncPolicy(msg.bits, msg.gen);
         break;
       case "setTextInput":
-        if (!fatalShown && !(pageSuspended && msg.active)) textBridge?.applySnapshot(msg);
+        if (!fatalShown && !(pageSuspended && msg.active)) {
+          ariaBridge?.applyTextLink(msg.textBridgeNodeID, msg.textBridgeLinkSeq);
+          textBridge?.applySnapshot(msg);
+          ariaBridge?.reconcileEditHostMirror();
+        }
         break;
       case "axApplyPatch":
         ariaBridge?.applyPatch(msg);
         break;
       case "axClear":
-        ariaBridge?.clear(msg.patchSeq);
+        ariaBridge?.clear(msg.patchSeq, msg.textBridgeLinkSeq);
         break;
       case "axAnnounce":
         ariaBridge?.announce(msg.message, Boolean(msg.assertive));
@@ -4883,9 +5219,14 @@ export function createHostController(env = {}) {
       clearPendingKey,
       consumePendingKey,
       withInternalFocusTransfer,
+      focusTarget: (target) => focusArbiter.focusTarget(target),
+      syncFocusState,
       shouldAutoFocus: () => focusArbiter.canArbitrateFocus() && focusArbiter.isAppOwned(doc ? doc.activeElement : null),
       canRestoreCanvasFocus: () => focusArbiter.canArbitrateFocus(),
       getRestoreFocusTarget: () => focusArbiter.preferredFocusNode(),
+      onBeforeFocusEditHost: (nextHost) => ariaBridge?.reconcileEditHostMirror(nextHost),
+      onBeforeDeactivateEditHost: (oldHost, oldTag) => ariaBridge?.onEditHostDeactivating(oldHost, oldTag),
+      onCompositionEnd: () => ariaBridge?.reconcileEditHostMirror(),
       onSessionChange: () => {
         lastStrictPasteTarget = isStrictAppPasteTarget(doc ? doc.activeElement : null) ? doc.activeElement : null;
         bumpPasteTargetEpoch();
@@ -4898,6 +5239,7 @@ export function createHostController(env = {}) {
       doc,
       getCanvas: () => canvas,
       getContainer: () => container,
+      getTextBridge: () => textBridge,
       readCanvasRect,
       getLastGeom: () => lastGeom,
       sendControl,
@@ -4971,7 +5313,8 @@ export function createHostController(env = {}) {
         textBridgeActive: Boolean(textBridge?.isActive()),
         textBridgeSessionGen: textBridge ? textBridge.getSessionGen() : 0,
         textBridgeComposing: Boolean(textBridge?.isComposing()),
-        hasTextarea: Boolean(textBridge?.hasTextarea()),
+        hasEditHost: Boolean(textBridge?.hasEditHost()),
+        editHostTag: textBridge ? textBridge.getEditHostTag() : "",
         pendingKeySeq,
         suppressedPasteCodesSize: suppressedPasteCodes.size,
         pasteTargetEpoch,

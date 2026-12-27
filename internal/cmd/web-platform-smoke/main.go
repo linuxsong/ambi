@@ -54,6 +54,7 @@ const (
 	stageSessionE
 	stageSessionF
 	stageSessionG1
+	stageSessionG2
 	stageDone
 )
 
@@ -123,6 +124,11 @@ type smokeApp struct {
 	gPressed   bool
 	gSliderVal string
 	gTextOpen  bool
+
+	g2Mode      string
+	g2FieldVal  string
+	g2SliderVal string
+	g2DeferBump bool
 }
 
 func (a *smokeApp) fail(msg string) {
@@ -305,6 +311,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionG1)
 		}
+	case stageSessionG2:
+		if int(width) == 660 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionG2)
+		}
 	default:
 	}
 }
@@ -377,10 +388,20 @@ func (a *smokeApp) finishSessionG1() {
 	a.plat.Quit()
 }
 
+func (a *smokeApp) finishSessionG2() {
+	fmt.Printf("SMOKE_G2_BEFORE_EXIT live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.win.Close()
+	fmt.Printf("SMOKE_G2_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
 func (a *smokeApp) AccessibilityPublicationChanged() {
 	fmt.Printf("SMOKE_G1_PUB_CHANGED active=%t\n", a.win != nil && a.win.PublishesAccessibility())
 	if a.stage == stageSessionG1 && a.win != nil && a.win.PublishesAccessibility() {
 		a.publishSessionG1Tree(0)
+	}
+	if a.stage == stageSessionG2 && a.win != nil && a.win.PublishesAccessibility() {
+		a.publishSessionG2Tree()
 	}
 }
 
@@ -389,7 +410,98 @@ func (a *smokeApp) AXSetValue(id, value string) {
 		a.gSliderVal = value
 		a.publishSessionG1Tree(0)
 	}
+	if a.stage == stageSessionG2 && id == "g2-slider" {
+		a.g2SliderVal = value
+		a.publishSessionG2Tree()
+		fmt.Printf("SMOKE_G2_SET_VALUE id=%s value=%q\n", id, value)
+		return
+	}
 	fmt.Printf("SMOKE_G1_SET_VALUE id=%s value=%q\n", id, value)
+}
+
+func (a *smokeApp) publishSessionG2Tree() {
+	if a.win == nil || !a.win.PublishesAccessibility() {
+		return
+	}
+	btn := &platform.AXNode{
+		ID: "g2-btn", Role: "button", Label: "G2 Btn",
+		Focused: a.g2Mode == "" || a.g2Mode == "off" || a.g2Mode == "secure",
+		X:       20, Y: 20, W: 120, H: 36, Actions: []string{"press", "focus"},
+	}
+	tf := &platform.AXNode{
+		ID: "g2-tf", Role: "textfield", Label: "G2 Field", Value: a.g2FieldVal,
+		Focused: a.g2Mode == "single",
+		X:       20, Y: 70, W: 200, H: 32, Actions: []string{"set_value", "focus"},
+	}
+	ml := &platform.AXNode{
+		ID: "g2-ml", Role: "textfield", Label: "G2 Multiline", Value: "line1\nline2",
+		Multiline: true, Focused: a.g2Mode == "multiline",
+		X: 20, Y: 112, W: 200, H: 60, Actions: []string{"set_value", "focus"},
+	}
+	cbKids := []*platform.AXNode{
+		{
+			ID: "g2-pop", Role: "listbox", Label: "G2 List",
+			X: 0, Y: 36, W: 180, H: 48,
+			Children: []*platform.AXNode{
+				{ID: "g2-opt1", Role: "row", Label: "Choice 1", X: 0, Y: 0, W: 180, H: 24, Actions: []string{"select"}},
+			},
+		},
+	}
+	cb := &platform.AXNode{
+		ID: "g2-cb", Role: "combobox", Label: "G2 Combo", Editable: true,
+		Focused: a.g2Mode == "combo" || a.g2Mode == "combo-ml",
+		X:       20, Y: 186, W: 180, H: 32, Actions: []string{"set_value", "focus"},
+		Children: cbKids,
+	}
+	other := &platform.AXNode{
+		ID: "g2-other", Role: "textfield", Label: "G2 Other", Value: "other",
+		X: 20, Y: 290, W: 180, H: 32, Actions: []string{"set_value", "focus"},
+	}
+	slider := &platform.AXNode{
+		ID: "g2-slider", Role: "slider", Label: "G2 Slider", Value: a.g2SliderVal,
+		Min: new(0.0), Max: new(100.0), X: 20, Y: 334, W: 180, H: 24,
+		Actions: []string{"set_value", "focus"},
+	}
+	a.win.SetAccessibility(&platform.AXNode{
+		ID: "g2-root", Role: "window", X: 0, Y: 0, W: 659, H: 480,
+		Children: []*platform.AXNode{btn, tf, ml, cb, other, slider},
+	})
+}
+
+func (a *smokeApp) handleSessionG2Key(key string) {
+	switch key {
+	case "f1":
+		a.g2Mode = "single"
+		a.g2DeferBump = false
+		a.publishSessionG2Tree()
+		a.win.SetTextInput(&platform.TextInput{ID: "g2-tf", X: 20, Y: 70, W: 200, H: 32, CaretX: 30, CaretY: 76, CaretH: 18})
+		fmt.Println("SMOKE_G2_STATE mode=single")
+	case "f2":
+		a.g2Mode = "multiline"
+		a.publishSessionG2Tree()
+		a.win.SetTextInput(&platform.TextInput{ID: "g2-ml", Multiline: true, X: 20, Y: 112, W: 200, H: 60, CaretX: 30, CaretY: 120, CaretH: 18})
+		fmt.Println("SMOKE_G2_STATE mode=multiline")
+	case "f3":
+		a.g2Mode = "combo"
+		a.publishSessionG2Tree()
+		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		fmt.Println("SMOKE_G2_STATE mode=combo")
+	case "f4":
+		a.g2Mode = "off"
+		a.win.SetTextInput(nil)
+		a.publishSessionG2Tree()
+		fmt.Println("SMOKE_G2_STATE mode=off")
+	case "f5":
+		a.g2Mode = "secure"
+		a.win.SetTextInput(&platform.TextInput{ID: "g2-sec", Secure: true, X: 20, Y: 240, W: 180, H: 32, CaretX: 30, CaretY: 246, CaretH: 18})
+		a.publishSessionG2Tree()
+		fmt.Println("SMOKE_G2_STATE mode=secure")
+	case "f8":
+		a.g2Mode = "combo-ml"
+		a.publishSessionG2Tree()
+		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		fmt.Println("SMOKE_G2_STATE mode=combo-ml")
+	}
 }
 
 func (a *smokeApp) publishSessionG1Tree(scrollY float32) {
@@ -566,6 +678,9 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	}
 	if ev.Down && a.stage == stageSessionG1 {
 		a.handleSessionG1Key(ev.Key)
+	}
+	if ev.Down && a.stage == stageSessionG2 {
+		a.handleSessionG2Key(ev.Key)
 	}
 	return false
 }
@@ -835,6 +950,12 @@ func (a *smokeApp) Text(s string) {
 
 func (a *smokeApp) Preedit(s string, caret int) {
 	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", s, caret)
+	if a.stage == stageSessionG2 && a.g2Mode == "single" && s == "nihao" && !a.g2DeferBump {
+		a.g2DeferBump = true
+		a.g2FieldVal = "Updated"
+		a.publishSessionG2Tree()
+		fmt.Println("SMOKE_G2_DEFERRED_PATCH value=\"Updated\"")
+	}
 }
 func (a *smokeApp) ReplaceText(int, int, string) {}
 func (a *smokeApp) SelectText(int, int)          {}
@@ -965,6 +1086,15 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session G-1 ARIA")
 			fmt.Printf("SMOKE_SESSION_G1_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 659 {
+			app.stage = stageSessionG2
+			app.g2FieldVal = "hello"
+			app.g2SliderVal = "25"
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session G-2 Bridge")
+			fmt.Printf("SMOKE_SESSION_G2_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 

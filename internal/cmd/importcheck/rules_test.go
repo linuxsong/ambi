@@ -1379,7 +1379,7 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec: loadSpec{target: js, cgoEnabled: "0"},
 			pkg: pkgInfo{
 				ImportPath:   modPrefix + "/internal/platform/web",
-				Imports:      []string{"encoding/binary", "syscall/js", modPrefix + "/internal/platform", modPrefix + "/internal/platform/web/sub"},
+				Imports:      []string{"encoding/binary", "syscall/js", modPrefix + "/internal/platform", modPrefix + "/internal/platform/axplan", modPrefix + "/internal/platform/web/sub"},
 				TestImports:  []string{"syscall/js", "testing"},
 				XTestImports: []string{"testing", modPrefix + "/internal/platform/web"},
 			},
@@ -1389,7 +1389,7 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec: loadSpec{target: darwin, cgoEnabled: "0"},
 			pkg: pkgInfo{
 				ImportPath:  modPrefix + "/internal/platform/web",
-				Imports:     []string{"embed", "encoding/binary", modPrefix + "/internal/platform"},
+				Imports:     []string{"embed", "encoding/binary", modPrefix + "/internal/platform", modPrefix + "/internal/platform/axplan"},
 				TestImports: []string{"testing", modPrefix + "/internal/platform/web/sub"},
 			},
 		},

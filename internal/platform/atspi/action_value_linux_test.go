@@ -73,17 +73,17 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	q := newEpochWriteQueue(1, 20)
 	slider := &platform.AXNode{
-		ID: "sld", Role: "slider", Label: "Vol", Value: "50", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1,
+		ID: "sld", Role: "slider", Label: "Vol", Value: "50", Min: new(0.0), Max: new(100.0), Checked: -1,
 		Actions: []string{"focus", "set_value"},
 	}
 	roProg := &platform.AXNode{
-		ID: "prg", Role: "progressbar", Label: "Prog", Value: "25", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1,
+		ID: "prg", Role: "progressbar", Label: "Prog", Value: "25", Min: new(0.0), Max: new(100.0), Checked: -1,
 	}
 	dupSlider1 := &platform.AXNode{
-		ID: "dupS", Role: "slider", Value: "10", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1, Actions: []string{"set_value"},
+		ID: "dupS", Role: "slider", Value: "10", Min: new(0.0), Max: new(100.0), Checked: -1, Actions: []string{"set_value"},
 	}
 	dupSlider2 := &platform.AXNode{
-		ID: "dupS", Role: "slider", Value: "20", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1, Actions: []string{"set_value"},
+		ID: "dupS", Role: "slider", Value: "20", Min: new(0.0), Max: new(100.0), Checked: -1, Actions: []string{"set_value"},
 	}
 	plainBtn := &platform.AXNode{ID: "btn", Role: "button", Label: "Go", Checked: -1, Actions: []string{"focus"}}
 	win := &platform.AXNode{
@@ -119,9 +119,10 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 					<-uiRelease
 				}
 				writeMu.Lock()
-				if slot.req.kind == writeSetValue {
+				switch slot.req.kind {
+				case writeSetValue:
 					gotWrites = append(gotWrites, "val:"+slot.req.valueStr)
-				} else if slot.req.kind == writeGrabFocus {
+				case writeGrabFocus:
 					gotWrites = append(gotWrites, "focus:"+slot.req.actionNodeID)
 				}
 				writeMu.Unlock()
@@ -271,7 +272,7 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 	// Same unique ID morphing from slider to button (losing ifaceValue): valid
 	// float64 Properties.Set(Value, CurrentValue) must still return (nil, nil).
 	morphedSlider := &platform.AXNode{
-		ID: "morphID", Role: "slider", Value: "10", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1, Actions: []string{"set_value"},
+		ID: "morphID", Role: "slider", Value: "10", Min: new(0.0), Max: new(100.0), Checked: -1, Actions: []string{"set_value"},
 	}
 	morphWin1 := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{morphedSlider}}
 	wsM1, morphKeys, _ := buildWindowSnapshot(1, 22, 1, 1, morphWin1, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
@@ -480,7 +481,7 @@ func TestActionInterfaceAndDoActionQueue(t *testing.T) {
 	sugg := &platform.AXNode{ID: "sugg", Role: "option", HighlightableSuggestion: true, Checked: -1, Actions: []string{"press", "select", "deselect", "toggle"}}
 	deselOnly := &platform.AXNode{ID: "desel", Role: "option", Selected: true, Checked: -1, Actions: []string{"deselect"}}
 	selOnly := &platform.AXNode{ID: "sel", Role: "option", Selected: false, Checked: -1, Actions: []string{"select"}}
-	treeItem := &platform.AXNode{ID: "ti", Role: "treeitem", Expanded: boolPtr(false), Checked: -1, Actions: []string{"expand"}}
+	treeItem := &platform.AXNode{ID: "ti", Role: "treeitem", Expanded: new(false), Checked: -1, Actions: []string{"expand"}}
 	focusOnly := &platform.AXNode{ID: "fo", Role: "button", Checked: -1, Actions: []string{"focus", "set_value"}}
 	disabledBtn := &platform.AXNode{ID: "dis", Role: "button", Disabled: true, Checked: -1, Actions: []string{"press"}}
 	spin := &platform.AXNode{ID: "sp", Role: "spinbutton", Checked: -1, Actions: []string{"increment", "decrement"}}
@@ -659,7 +660,7 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 		{"spinbutton", &platform.AXNode{Role: "spinbutton"}, true},
 		{"progressbar", &platform.AXNode{Role: "progressbar"}, true},
 		{"separator_static", &platform.AXNode{Role: "separator"}, false},
-		{"separator_ranged", &platform.AXNode{Role: "separator", Min: f64Ptr(0), Max: f64Ptr(10)}, true},
+		{"separator_ranged", &platform.AXNode{Role: "separator", Min: new(0.0), Max: new(10.0)}, true},
 		{"datefield", &platform.AXNode{Role: "datefield"}, false},
 		{"timefield", &platform.AXNode{Role: "timefield"}, false},
 		{"daterangefield", &platform.AXNode{Role: "daterangefield"}, false},
@@ -669,11 +670,11 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 			t.Errorf("%s buildValue present = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	secVal, ok := buildValue(&platform.AXNode{Role: "slider", Secure: true, Value: "42", ValueText: "secret", Min: f64Ptr(0), Max: f64Ptr(100), Actions: []string{"set_value"}}, "id")
+	secVal, ok := buildValue(&platform.AXNode{Role: "slider", Secure: true, Value: "42", ValueText: "secret", Min: new(0.0), Max: new(100.0), Actions: []string{"set_value"}}, "id")
 	if !ok || secVal.current != 0 || secVal.text != "" || secVal.writable {
 		t.Fatalf("secure slider Value = %+v, want zeroed non-writable", secVal)
 	}
-	badVal, _ := buildValue(&platform.AXNode{Role: "slider", Value: "NaN", Min: f64Ptr(math.Inf(-1)), Max: f64Ptr(10), ValueText: "a\x00b"}, "id")
+	badVal, _ := buildValue(&platform.AXNode{Role: "slider", Value: "NaN", Min: new(math.Inf(-1)), Max: new(10.0), ValueText: "a\x00b"}, "id")
 	if badVal.current != 0 || badVal.min != 0 || badVal.text != "ab" {
 		t.Fatalf("sanitized badVal = %+v", badVal)
 	}
@@ -681,7 +682,7 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 	// Build adapter & verify TOCTOU across all 9 SameActionTarget fields + Disabled, plus D4640.
 	baseSlider := func() *platform.AXNode {
 		return &platform.AXNode{
-			ID: "s1", Role: "slider", Value: "5", Min: f64Ptr(0), Max: f64Ptr(10), Checked: -1, Actions: []string{"set_value"},
+			ID: "s1", Role: "slider", Value: "5", Min: new(0.0), Max: new(10.0), Checked: -1, Actions: []string{"set_value"},
 		}
 	}
 	newAdapterWithHandler := func(h platform.Handler, root *platform.AXNode) (*WindowAdapter, *epochWriteQueue, nodeEntry) {
@@ -746,11 +747,11 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 	s := baseSlider()
 	fp := captureFingerprint(s)
 	a, q, entry := newAdapterWithHandler(rec, &platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{s}})
-	s.Max = f64Ptr(4)
+	s.Max = new(4.0)
 	if out := runSet(a, q, entry, fp, 5); out != outcomeFalse || len(rec.values) != 0 {
 		t.Fatalf("tightened range accepted: out=%v values=%v", out, rec.values)
 	}
-	s.Max = f64Ptr(10)
+	s.Max = new(10.0)
 	// Valid write succeeds.
 	if out := runSet(a, q, entry, fp, 5); out != outcomeTrue || !reflect.DeepEqual(rec.values, []string{"s1=5"}) {
 		t.Fatalf("valid write failed: out=%v values=%v", out, rec.values)
@@ -800,7 +801,7 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 }
 
 func isGoroutineParkedInSubmit(stacks []byte) bool {
-	for _, block := range bytes.Split(stacks, []byte("\n\n")) {
+	for block := range bytes.SplitSeq(stacks, []byte("\n\n")) {
 		if bytes.Contains(block, []byte("(*epochWriteQueue).submit(")) &&
 			bytes.Contains(block, []byte("(*connRouter).handleValueCurrentSet(")) {
 			return true

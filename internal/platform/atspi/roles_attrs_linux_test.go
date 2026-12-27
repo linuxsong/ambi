@@ -14,10 +14,6 @@ import (
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
-func intPtr(v int) *int         { return &v }
-func boolPtr(v bool) *bool      { return &v }
-func f64Ptr(v float64) *float64 { return &v }
-
 func hasStateBit(mask [2]uint32, s State) bool {
 	if s == 0 || s >= 64 {
 		return false
@@ -303,7 +299,7 @@ func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
 		grp  *platform.AXNode
 	}{
 		{"label", &platform.AXNode{Role: "group", Label: "Named", Checked: -1}},
-		{"count", &platform.AXNode{Role: "group", Count: intPtr(2), Checked: -1}},
+		{"count", &platform.AXNode{Role: "group", Count: new(2), Checked: -1}},
 		{"guard1_focused", &platform.AXNode{Role: "group", Focused: true, Checked: -1}},
 		{"guard1_active_desc", &platform.AXNode{Role: "group", ActiveDescendantID: "x", Checked: -1}},
 		{"guard2_live", &platform.AXNode{Role: "group", Live: "polite", Checked: -1}},
@@ -328,16 +324,16 @@ func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
 func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	rowIn := &platform.AXNode{
-		ID: "r0", Role: "row", Index: intPtr(0), Selected: true, X: 10, Y: 25, W: 100, H: 20, Checked: -1,
+		ID: "r0", Role: "row", Index: new(0), Selected: true, X: 10, Y: 25, W: 100, H: 20, Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "c0", Role: "cell", X: 10, Y: 25, W: 50, H: 20, Checked: -1, Children: []*platform.AXNode{
 				{ID: "rowBtn", Role: "button", Label: "Edit", X: 12, Y: 27, W: 20, H: 16, Checked: -1},
 			}},
 		},
 	}
-	rowOut := &platform.AXNode{ID: "r1", Role: "row", Index: intPtr(1), X: 10, Y: 300, W: 100, H: 20, Checked: -1}
+	rowOut := &platform.AXNode{ID: "r1", Role: "row", Index: new(1), X: 10, Y: 300, W: 100, H: 20, Checked: -1}
 	dataList := &platform.AXNode{
-		ID: "dl", Role: "list", Focused: true, Count: intPtr(50), X: 10, Y: 20, W: 100, H: 200, Checked: -1,
+		ID: "dl", Role: "list", Focused: true, Count: new(50), X: 10, Y: 20, W: 100, H: 200, Checked: -1,
 		Children: []*platform.AXNode{rowIn, rowOut},
 	}
 	scroller := &platform.AXNode{
@@ -345,7 +341,7 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 		Children: []*platform.AXNode{dataList},
 	}
 	tbl := &platform.AXNode{
-		ID: "tbl", Role: "table", Count: intPtr(10), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		ID: "tbl", Role: "table", Count: new(10), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "wrap", Role: "group", X: 10, Y: 20, W: 100, H: 60, Checked: -1, Children: []*platform.AXNode{scroller}},
 		},
@@ -400,7 +396,7 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 		Children: []*platform.AXNode{invisibleOuter},
 	}
 	tblFallback := &platform.AXNode{
-		ID: "tblF", Role: "table", Count: intPtr(12), Checked: -1,
+		ID: "tblF", Role: "table", Count: new(12), Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "dlF", Role: "list", Multiselectable: true, Checked: -1, Children: []*platform.AXNode{
 				{ID: "rf", Role: "row", Checked: -1},
@@ -411,13 +407,13 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 	// anonymous group still flattens, while a semantic group (Label != "") is
 	// retained as RolePanel and keeps forwarding table context (row role,
 	// StateSelectable, setsize) to descendants.
-	semRow := &platform.AXNode{ID: "semR", Role: "row", Index: intPtr(0), X: 10, Y: 25, W: 100, H: 20, Checked: -1}
+	semRow := &platform.AXNode{ID: "semR", Role: "row", Index: new(0), X: 10, Y: 25, W: 100, H: 20, Checked: -1}
 	semWrap := &platform.AXNode{
-		ID: "semWrap", Role: "group", Label: "GroupA", Count: intPtr(99), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		ID: "semWrap", Role: "group", Label: "GroupA", Count: new(99), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
 		Children: []*platform.AXNode{semRow},
 	}
 	tblSem := &platform.AXNode{
-		ID: "tblSem", Role: "table", Count: intPtr(15), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		ID: "tblSem", Role: "table", Count: new(15), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
 		Children: []*platform.AXNode{semWrap},
 	}
 	// Table DataList focus precedence: stale table.ActiveDescendantID must not
@@ -513,14 +509,14 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 			{ID: "radMix", Role: "radio", Label: "Rad", Checked: 2},
 			{ID: "chkMix", Role: "checkbox", Label: "Chk", Checked: 2},
 			{ID: "chkOn", Role: "checkbox", Label: "On", Checked: 1},
-			{ID: "mrad", Role: "menuitemradio", Label: "MR", Checked: 1, Index: intPtr(1), Count: intPtr(3)},
+			{ID: "mrad", Role: "menuitemradio", Label: "MR", Checked: 1, Index: new(1), Count: new(3)},
 			{ID: "roTF", Role: "textfield", Label: "RO", ReadOnly: true, Required: true, Invalid: true, Busy: true, Multiline: true, Placeholder: "a\x00b", ValueText: "v\xff", HasPopup: "listbox", Checked: -1},
 			{ID: "secRW", Role: "textfield", Label: "PW", Secure: true, ValueText: "secret", Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "secRO", Role: "textfield", Label: "PWRO", Secure: true, ReadOnly: true, ValueText: "secret", Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "secDerivedRO", Role: "textfield", Label: "PWDER", Secure: true, Checked: -1, Actions: []string{"focus"}},
 			{ID: "dlg", Role: "dialog", Modal: true, Checked: -1},
 			{ID: "tree", Role: "tree", Focused: true, Orientation: "vertical", Checked: -1, Children: []*platform.AXNode{
-				{ID: "ti", Role: "treeitem", Label: "Node", Selected: true, Expanded: boolPtr(true), Level: 2, Checked: -1},
+				{ID: "ti", Role: "treeitem", Label: "Node", Selected: true, Expanded: new(true), Level: 2, Checked: -1},
 			}},
 			{ID: "selfAD", Role: "combobox", Editable: true, Focused: true, ActiveDescendantID: "selfAD", Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "dupAD", Role: "combobox", Editable: true, Focused: true, ActiveDescendantID: "dupOpt", Checked: -1, Actions: []string{"focus", "set_value"}},
@@ -528,7 +524,7 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 			{ID: "dupOpt", Role: "option", Checked: -1},
 			{ID: "search", Role: "searchbox", Focused: true, ActiveDescendantID: "opt1", Checked: -1, Actions: []string{"focus", "set_value"}},
 			{ID: "opt1", Role: "option", Label: "Opt1", Checked: -1},
-			{ID: "staticList", Role: "list", Count: intPtr(4), Checked: -1, Children: []*platform.AXNode{
+			{ID: "staticList", Role: "list", Count: new(4), Checked: -1, Children: []*platform.AXNode{
 				{ID: "li", Role: "listitem", Label: "Item", Checked: -1},
 				{ID: "srow", Role: "row", Label: "SRow", Checked: -1},
 				{ID: "nestedNonColl", Role: "group", Label: "Sub", Checked: -1, Children: []*platform.AXNode{
@@ -564,9 +560,9 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 				{ID: "soloAtomicKid", Role: "statictext", Label: "SoloKid", Checked: -1},
 			}},
 			{ID: "hdr", Role: "columnheader", SortDirection: "ascending", Checked: -1},
-			{ID: "nonMemIdx", Role: "statictext", Index: intPtr(2), Count: intPtr(5), Checked: -1},
-			{ID: "negIdxNonMem", Role: "statictext", Index: intPtr(-1), Count: intPtr(5), Checked: -1},
-			{ID: "negIdxRow", Role: "row", Index: intPtr(-2), Count: intPtr(5), Checked: -1},
+			{ID: "nonMemIdx", Role: "statictext", Index: new(2), Count: new(5), Checked: -1},
+			{ID: "negIdxNonMem", Role: "statictext", Index: new(-1), Count: new(5), Checked: -1},
+			{ID: "negIdxRow", Role: "row", Index: new(-2), Count: new(5), Checked: -1},
 		},
 	}
 	ws, _, focusedFieldID := buildWindowSnapshot(1, 1, 1, 1, root, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)

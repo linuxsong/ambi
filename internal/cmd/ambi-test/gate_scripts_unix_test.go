@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -117,6 +118,188 @@ fi
 			t.Fatalf("missing ui verify-notify: err=%v out=%s", err, out)
 		}
 	})
+}
+
+func TestX11OnlyWMMode(t *testing.T) {
+	dir := t.TempDir()
+	goLog := filepath.Join(dir, "go.log")
+	xorgLog := filepath.Join(dir, "xorg.log")
+	writeScript(t, dir, "Xorg", `echo started >>"`+xorgLog+`"; sleep 10`)
+	writeScript(t, dir, "xauth", `exit 0`)
+	writeScript(t, dir, "xdpyinfo", `exit 0`)
+	writeScript(t, dir, "openbox", `if [ "${1:-}" = "--version" ]; then echo "Openbox mock"; exit 0; fi; sleep 10`)
+	writeScript(t, dir, "xprop", `echo "_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x1234"`)
+	writeScript(t, dir, "go", `printf '%s\n' "$*" >>"`+goLog+`"
+printf '%s' "$MOCK_WM_OUT"
+exit "${MOCK_WM_RC:-0}"
+`)
+	runX11 := func(extraEnv ...string) (int, string) {
+		_ = os.Remove(goLog)
+		_ = os.Remove(xorgLog)
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join("..", "..", "..", "scripts", "linux", "x11-test.sh"))
+		cmd.Env = append([]string{"PATH=" + dir + ":" + os.Getenv("PATH"), "TMPDIR=" + dir}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			if cmd.ProcessState == nil {
+				t.Fatalf("x11-test.sh failed to start: %v", err)
+			}
+			return cmd.ProcessState.ExitCode(), string(out)
+		}
+		return 0, string(out)
+	}
+
+	// 1. Conflict with AMBI_X11_OPENBOX=0 exits 2 before starting Xorg.
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "AMBI_X11_OPENBOX=0"); rc != 2 || !strings.Contains(out, "conflicts with AMBI_X11_OPENBOX=0") {
+		t.Fatalf("ONLY_WM+OPENBOX=0 rc=%d want 2:\n%s", rc, out)
+	}
+	if _, err := os.Stat(xorgLog); err == nil {
+		t.Fatal("Xorg should not start when ONLY_WM conflicts with OPENBOX=0")
+	}
+
+	// 2. Conflict with AMBI_X11_PKGS exits 1 before starting Xorg.
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "AMBI_X11_PKGS=./e2e"); rc != 1 || !strings.Contains(out, "conflicts with AMBI_X11_PKGS") {
+		t.Fatalf("ONLY_WM+PKGS rc=%d want 1:\n%s", rc, out)
+	}
+	if _, err := os.Stat(xorgLog); err == nil {
+		t.Fatal("Xorg should not start when ONLY_WM conflicts with AMBI_X11_PKGS")
+	}
+
+	// 3. Normal ONLY_WM skips pass 1 and passes with both WM PASS lines and zero SKIPs.
+	const bothPass = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n--- PASS: TestX11GeometryWithWM (0.01s)\nPASS\n"
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+bothPass); rc != 0 {
+		t.Fatalf("ONLY_WM pass rc=%d want 0:\n%s", rc, out)
+	}
+	calls, err := os.ReadFile(goLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "^TestX11(TitleBar|Geometry)WithWM$") {
+		t.Fatalf("expected exactly 1 WM go test call, got: %q", lines)
+	}
+
+	// 4. Missing one WM PASS or containing SKIP fails closed.
+	const oneSkip = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n--- SKIP: TestX11GeometryWithWM (0.00s)\nPASS\n"
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+oneSkip); rc != 1 || !strings.Contains(out, "WM test skipped") {
+		t.Fatalf("ONLY_WM skip rc=%d want 1:\n%s", rc, out)
+	}
+	const onlyOnePass = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\nPASS\n"
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+onlyOnePass); rc != 1 || !strings.Contains(out, "did not report PASS") {
+		t.Fatalf("ONLY_WM missing second pass rc=%d want 1:\n%s", rc, out)
+	}
+}
+
+func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash script test runs on unix hosts")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initTestGitRepo(t)
+	writeFile := func(rel, content string, mode os.FileMode) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"scripts/windows/vm-test.sh", "scripts/windows/vm-foreground.ps1", "scripts/lib/native-deps.sh", "scripts/check-no-gpu-skip.sh"} {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(rel, string(data), 0o755)
+	}
+	writeFile("go.mod", "module example.com/vmbatch\n\ngo 1.27\n", 0o644)
+	writeFile("a/util/util_test.go", "package util\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n", 0o644)
+	writeFile("b/util/util_test.go", "package util\nimport \"testing\"\nfunc TestB(t *testing.T) {}\n", 0o644)
+	writeFile("c/other/other_test.go", "package other\nimport \"testing\"\nfunc TestC(t *testing.T) {}\n", 0o644)
+	if err := os.WriteFile(filepath.Join(repo, "data.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(repo, "data.txt"), filepath.Join(repo, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-q", "-m", "fixture"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	mockBin := t.TempDir()
+	fwDir := filepath.Join(mockBin, "share", "qemu")
+	if err := os.MkdirAll(fwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"edk2-aarch64-code.fd", "edk2-arm-vars.fd"} {
+		if err := os.WriteFile(filepath.Join(fwDir, f), []byte("fw"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeScript(t, filepath.Join(mockBin, "bin"), "qemu-system-aarch64", "printf 'VM status: paused (shutdown)\\n'\nwhile IFS= read -r cmd; do [[ $cmd == quit ]] && break; done\n")
+	writeScript(t, filepath.Join(mockBin, "bin"), "mformat", "exit 0\n")
+	writeScript(t, filepath.Join(mockBin, "bin"), "qemu-img", "for a in \"$@\"; do last=$a; done; touch \"$last\"\n")
+	jobOut := filepath.Join(t.TempDir(), "job")
+	writeScript(t, filepath.Join(mockBin, "bin"), "mcopy", `for a in "$@"; do last=$a; done
+for a in "$@"; do
+  if [[ -d $a && -f $a/run.cmd ]]; then
+    rm -rf "$MOCK_JOB_OUT"
+    cp -R "$a" "$MOCK_JOB_OUT"
+  fi
+  if [[ $a == ::/ambi-job/result.log ]]; then
+    printf '### pkg\nPASS\n' >"$last"
+  fi
+done
+`)
+	writeScript(t, filepath.Join(mockBin, "bin"), "mtype", "echo 0\n")
+	vmDir := t.TempDir()
+	for _, f := range []string{"windows.qcow2", "windows-vars.fd"} {
+		if err := os.WriteFile(filepath.Join(vmDir, f), []byte("img"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repo, "scripts", "windows", "vm-test.sh"))
+	cmd.Env = append(os.Environ(),
+		"PATH="+filepath.Join(mockBin, "bin")+":"+os.Getenv("PATH"),
+		"AMBI_VM_ACCEL=hvf",
+		"AMBI_VM_ARCH=arm64",
+		"AMBI_VM_DIR="+vmDir,
+		"AMBI_TEST_UNATTENDED=1",
+		"MOCK_JOB_OUT="+jobOut,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("vm-test multi-batch failed: %v\n%s", err, out)
+	}
+	// Both duplicate-basename util packages and other must land as distinct renamed binaries in order.
+	for _, bin := range []string{"a_util.test.exe", "b_util.test.exe", "c_other.test.exe"} {
+		if _, err := os.Stat(filepath.Join(jobOut, "bin", bin)); err != nil {
+			t.Fatalf("missing renamed binary %s: %v", bin, err)
+		}
+	}
+	// Symlink target must be dereferenced into a regular file by tar -h.
+	linkInfo, err := os.Lstat(filepath.Join(jobOut, "src", "link.txt"))
+	if err != nil || !linkInfo.Mode().IsRegular() {
+		t.Fatalf("link.txt should be dereferenced regular file, info=%v err=%v", linkInfo, err)
+	}
+	runCmd, err := os.ReadFile(filepath.Join(jobOut, "run.cmd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(runCmd)
+	ia := strings.Index(text, "### example.com/vmbatch/a/util")
+	ib := strings.Index(text, "### example.com/vmbatch/b/util")
+	ic := strings.Index(text, "### example.com/vmbatch/c/other")
+	if ia < 0 || ib <= ia || ic <= ib {
+		t.Fatalf("run.cmd ordering mismatch:\n%s", text)
+	}
 }
 
 func TestMacGUIScript(t *testing.T) {

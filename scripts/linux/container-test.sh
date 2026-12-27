@@ -610,7 +610,7 @@ run_group() {
               go test -p 1 -count=1 -v -timeout 1400s -run "$AMBI_LOAD_RUN" ./e2e/
             ;;
           x11-wm)
-            dbus-run-session -- env AMBI_X11_OPENBOX=1 AMBI_X11_STRICT=1 scripts/linux/x11-test.sh -v -timeout 900s
+            dbus-run-session -- env AMBI_X11_OPENBOX=1 AMBI_X11_ONLY_WM=1 AMBI_X11_STRICT=1 scripts/linux/x11-test.sh -v -timeout 900s
             ;;
           wayland)
             scripts/linux/wayland-atspi-test.sh

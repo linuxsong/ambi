@@ -11,9 +11,20 @@
 #   scripts/linux/container-test.sh x11
 # Set AMBI_X11_GPU=1 to also run the wgpu/lavapipe surface smoke test
 # (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
+# Set AMBI_X11_ONLY_WM=1 to skip pass 1 and run only the Openbox WM tests.
 set -euo pipefail
 export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
 cd "$(dirname "$0")/../.."
+if [[ ${AMBI_X11_ONLY_WM:-0} == 1 ]]; then
+  if [[ ${AMBI_X11_OPENBOX:-1} == 0 ]]; then
+    echo "x11-test: AMBI_X11_ONLY_WM=1 conflicts with AMBI_X11_OPENBOX=0" >&2
+    exit 2
+  fi
+  if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+    echo "x11-test: AMBI_X11_ONLY_WM=1 conflicts with AMBI_X11_PKGS=$AMBI_X11_PKGS" >&2
+    exit 1
+  fi
+fi
 for tool in Xorg xauth xdpyinfo; do
   command -v "$tool" >/dev/null || { echo "x11-test: $tool not installed" >&2; exit 2; }
 done
@@ -95,44 +106,46 @@ if [[ ${AMBI_X11_GPU:-} == 1 ]]; then
   export AMBI_WGPU_LIB=${AMBI_WGPU_LIB:-${WGPU_NATIVE_LIB:-}}
 fi
 [[ $# -gt 0 ]] || set -- -v
-# AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
-pass1_log="$work/x11-pass1.log"
-# shellcheck disable=SC2086
-if ! go test -p 1 -count=1 "${tags[@]}" "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
-  exit 1
-fi
-if [[ -n ${AMBI_X11_PKGS:-} ]]; then
-  if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
-    echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
+if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
+  # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
+  pass1_log="$work/x11-pass1.log"
+  # shellcheck disable=SC2086
+  if ! go test -p 1 -count=1 "${tags[@]}" "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
     exit 1
   fi
-  exit 0
-fi
-if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
-  onf_log="$work/x11-on-next-frame.log"
-  if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 "${tags[@]}" -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
-    exit 1
-  fi
-  if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
-    ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
-    echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
-    exit 1
-  fi
-fi
-if grep -qE 'warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
-  echo "x11-test: no tests matched in ./internal/platform/x11/" >&2
-  exit 1
-fi
-if [[ ${AMBI_X11_STRICT:-0} == 1 ]]; then
-  if [[ ${AMBI_X11_GPU:-0} == 1 ]]; then
-    if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
-      echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+  if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+    if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
+      echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
       exit 1
     fi
-  else
-    if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestX11.*GPU|TestX11WGPU) \('; then
-      echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+    exit 0
+  fi
+  if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
+    onf_log="$work/x11-on-next-frame.log"
+    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 "${tags[@]}" -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
       exit 1
+    fi
+    if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
+      ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
+      echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
+      exit 1
+    fi
+  fi
+  if grep -qE 'warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
+    echo "x11-test: no tests matched in ./internal/platform/x11/" >&2
+    exit 1
+  fi
+  if [[ ${AMBI_X11_STRICT:-0} == 1 ]]; then
+    if [[ ${AMBI_X11_GPU:-0} == 1 ]]; then
+      if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
+        echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+        exit 1
+      fi
+    else
+      if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestX11.*GPU|TestX11WGPU) \('; then
+        echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+        exit 1
+      fi
     fi
   fi
 fi

@@ -1511,13 +1511,52 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 				cleanup()
 				t.Fatalf("axActionAllowed permitted unknown action or nil node")
 			}
-			for _, id := range []string{"dis", "busy"} {
-				el := w.ax.nodes[axKey{id: id}].el
-				if el.Class() != clsAXEditableText {
+			matrix := []struct {
+				key          axKey
+				name         string
+				wantClass    objc.Class
+				wantSetValue bool
+				wantReg      bool
+			}{
+				{nodeKey(anonTF, axKey{}, 0), "anonTF", clsAXTextField, false, true},
+				{nodeKey(anonCol, axKey{}, 1), "anonCol", clsAXBase, false, false},
+				{axKey{id: "sec"}, "sec", clsAXElement, false, true},
+				{axKey{id: "ro"}, "ro", clsAXTextField, false, true},
+				{axKey{id: "dis"}, "dis", clsAXEditableText, true, true},
+				{axKey{id: "busy"}, "busy", clsAXEditableText, true, true},
+				{axKey{id: "prog"}, "prog", clsAXBase, false, false},
+				{axKey{id: "disc"}, "disc", clsAXDisclosable, false, true},
+				{axKey{id: "cb-no"}, "cb-no", clsAXBase, false, false},
+				{axKey{id: "cb-yes"}, "cb-yes", clsAXValue, true, true},
+			}
+			for _, tc := range matrix {
+				info := w.ax.nodes[tc.key]
+				if info == nil {
 					cleanup()
-					t.Fatalf("%s class changed under transient Disabled/Busy", id)
+					t.Fatalf("%s missing from w.ax.nodes", tc.name)
 				}
-				send(el, "setAccessibilityValue:", nsString("nope"))
+				if got := info.el.Class(); got != tc.wantClass {
+					cleanup()
+					t.Fatalf("%s class = %s, want %s", tc.name, goString(send(objc.ID(got), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+				}
+				if got := info.classKind.hasSetValue(); got != tc.wantSetValue {
+					cleanup()
+					t.Fatalf("%s classKind.hasSetValue() = %v, want %v", tc.name, got, tc.wantSetValue)
+				}
+				if info.inRegistry != tc.wantReg {
+					cleanup()
+					t.Fatalf("%s inRegistry = %v, want %v", tc.name, info.inRegistry, tc.wantReg)
+				}
+				if info.inRegistry {
+					rec, ok := axLookup(info.el)
+					if !ok || rec.hasSetValue != info.classKind.hasSetValue() {
+						cleanup()
+						t.Fatalf("%s registry hasSetValue = %v (ok=%v), want %v", tc.name, rec.hasSetValue, ok, info.classKind.hasSetValue())
+					}
+				}
+			}
+			for _, id := range []string{"dis", "busy"} {
+				send(w.ax.nodes[axKey{id: id}].el, "setAccessibilityValue:", nsString("nope"))
 			}
 			// Direct guard check for nil/invalid arg and synthetic empty-ID record.
 			cbYesEl := w.ax.nodes[axKey{id: "cb-yes"}].el
@@ -1583,10 +1622,12 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 				Children: []*platform.AXNode{
 					{ID: "sl", Role: "slider", Value: "1", Min: &minV, Max: &maxV, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
 					{ID: "sp", Role: "spinbutton", Value: "2", Min: &minV, Max: &maxV, Focused: true, Checked: -1, Actions: []string{"increment", "decrement", "set_value"}},
+					{ID: "rg", Role: "group", Value: "1", Min: &minV, Max: &maxV, Checked: -1, Actions: []string{"set_value"}},
 				},
 			})
 			slEl := w.ax.nodes[axKey{id: "sl"}].el
 			spEl := w.ax.nodes[axKey{id: "sp"}].el
+			rgEl := w.ax.nodes[axKey{id: "rg"}].el
 			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
 			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", 7.5))
 			send(slEl, "setAccessibilityValue:", nsString("3.25"))
@@ -1596,8 +1637,11 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.NaN()))
 			send(slEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Inf(1)))
 			send(spEl, "setAccessibilityValue:", nsString("4"))
+			send(rgEl, "setAccessibilityValue:", nsString("abc"))
+			send(rgEl, "setAccessibilityValue:", send(class("NSNumber"), "numberWithDouble:", math.Copysign(0, -1)))
+			send(rgEl, "setAccessibilityValue:", nsString("5"))
 			drainAppQueue(a)
-			want := []string{"sl=0", "sl=7.5", "sl=3.25", "sp=4"}
+			want := []string{"sl=0", "sl=7.5", "sl=3.25", "sp=4", "rg=0", "rg=5"}
 			if vals, _ := h.drain(); !slices.Equal(vals, want) {
 				t.Fatalf("T7 values = %v, want %v", vals, want)
 			}

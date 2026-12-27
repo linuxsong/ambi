@@ -1143,6 +1143,13 @@ func expandRadii(radii [4]float32, delta float32) [4]float32 {
 	return radii
 }
 
+func (w *Window) setPendingFocus(intent pendingFocusIntent) {
+	w.focus.pending = intent
+	w.focus.pendingSeq++
+	w.async.abortPasteQueue()
+	w.wakeIfNeedsNextFrame()
+}
+
 func (w *Window) requestFocusNode(id NodeID) {
 	if w == nil || w.closed {
 		return
@@ -1151,9 +1158,7 @@ func (w *Window) requestFocusNode(id NodeID) {
 		w.reportWindowError(fmt.Errorf("%w: zero NodeID", errInvalidFocusTarget))
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentNode, nodeID: id, visible: true}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, nodeID: id, visible: true})
 }
 
 func (w *Window) requestFocusRef(r *Ref) {
@@ -1164,18 +1169,14 @@ func (w *Window) requestFocusRef(r *Ref) {
 		w.reportWindowError(fmt.Errorf("%w: nil Ref", errInvalidFocusTarget))
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentRef, ref: r, visible: true}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentRef, ref: r, visible: true})
 }
 
 func (w *Window) requestBlur() {
 	if w == nil || w.closed {
 		return
 	}
-	w.focus.pending = pendingFocusIntent{kind: focusIntentBlur}
-	w.focus.pendingSeq++
-	w.wakeIfNeedsNextFrame()
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentBlur})
 }
 
 func checkFocusQueryAllowed(cx *Cx, op string) bool {

@@ -1759,3 +1759,163 @@ func TestClipboardR3TOCTOUBoundsImageAllEntries(t *testing.T) {
 		t.Fatalf("native TOCTOU shrink write = %v, want ErrDataTooLarge", err)
 	}
 }
+
+type mutatingAtImage struct {
+	rect   image.Rectangle
+	fired  bool
+	onAt   func()
+	pixelC color.RGBA
+}
+
+func (m *mutatingAtImage) ColorModel() color.Model { return color.RGBAModel }
+func (m *mutatingAtImage) Bounds() image.Rectangle { return m.rect }
+func (m *mutatingAtImage) At(int, int) color.Color {
+	if !m.fired {
+		m.fired = true
+		if m.onAt != nil {
+			m.onAt()
+		}
+	}
+	return m.pixelC
+}
+
+type alternatingPathFileHandle struct {
+	firstPath string
+	laterPath string
+	pathCalls atomic.Int32
+	openCalls atomic.Int32
+}
+
+func (f *alternatingPathFileHandle) Name() string     { return "alt.txt" }
+func (f *alternatingPathFileHandle) MIMEType() string { return "text/plain" }
+func (f *alternatingPathFileHandle) Size() int64      { return 0 }
+func (f *alternatingPathFileHandle) Path() string {
+	if f.pathCalls.Add(1) == 1 {
+		return f.firstPath
+	}
+	return f.laterPath
+}
+func (f *alternatingPathFileHandle) OpenRead() (io.ReadCloser, error) {
+	f.openCalls.Add(1)
+	return nil, ErrUnsupported
+}
+func (f *alternatingPathFileHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
+func (f *alternatingPathFileHandle) Close() error                       { return nil }
+
+func TestClipboardR4PrepareDataPackageSingleFreeze(t *testing.T) {
+	// 1. Custom image.Image.At() mutating pkg.Custom to exceed MaxDataPackageBytes
+	//    must be caught by prepareDataPackage and reject with ErrDataTooLarge across
+	//    headless WriteClipboard, bridge SetClipboardData, and native rich WriteClipboard.
+	oversize := make([]byte, platform.MaxDataPackageBytes+1)
+	hc := newAsyncTestHeadless(t, Div(), nil)
+	if err := hc.app.WriteClipboard(TextPackage("keep-r4")); err != nil {
+		t.Fatal(err)
+	}
+
+	customHeadless := map[string][]byte{"application/x-seed": {1}}
+	imgHeadless := &mutatingAtImage{
+		rect:   image.Rect(0, 0, 2, 2),
+		pixelC: color.RGBA{R: 10, G: 20, B: 30, A: 255},
+		onAt: func() {
+			customHeadless["application/x-oversize"] = oversize
+		},
+	}
+	if err := hc.app.WriteClipboard(DataPackage{Image: imgHeadless, Custom: customHeadless}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("headless mutating At() WriteClipboard = %v, want ErrDataTooLarge", err)
+	}
+	if got := hc.ClipboardData().Text; got != "keep-r4" {
+		t.Fatalf("headless clipboard corrupted after mutating At(): %q", got)
+	}
+
+	customBridge := map[string][]byte{"application/x-seed": {1}}
+	imgBridge := &mutatingAtImage{
+		rect:   image.Rect(0, 0, 2, 2),
+		pixelC: color.RGBA{R: 10, G: 20, B: 30, A: 255},
+		onAt: func() {
+			customBridge["application/x-oversize"] = oversize
+		},
+	}
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Image: imgBridge, Custom: customBridge}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("bridge mutating At() SetClipboardData = %v, want ErrDataTooLarge", err)
+	}
+	if got := hc.ClipboardData().Text; got != "keep-r4" {
+		t.Fatalf("headless clipboard corrupted after bridge mutating At(): %q", got)
+	}
+
+	// Valid At() mutation into pkg.Custom is captured consistently in the frozen snapshot.
+	customSmall := map[string][]byte{}
+	imgSmall := &mutatingAtImage{
+		rect:   image.Rect(0, 0, 2, 2),
+		pixelC: color.RGBA{R: 1, G: 2, B: 3, A: 255},
+		onAt: func() {
+			customSmall["application/x-from-at"] = []byte{9, 8, 7}
+		},
+	}
+	if err := hc.app.WriteClipboard(DataPackage{Image: imgSmall, Custom: customSmall}); err != nil {
+		t.Fatalf("headless valid At() mutation WriteClipboard = %v", err)
+	}
+	if got := hc.ClipboardData().Custom["application/x-from-at"]; !bytes.Equal(got, []byte{9, 8, 7}) {
+		t.Fatalf("frozen snapshot missed valid At() custom mutation: %v", got)
+	}
+
+	// 2. Alternating FileHandle.Path() (short on 1st call, >16 MiB on 2nd call):
+	//    Path() must be queried strictly once so validated value == written value.
+	hugePath := strings.Repeat("p", platform.MaxDataPackageBytes+1)
+	hHeadless := &alternatingPathFileHandle{firstPath: "/tmp/ok-r4.txt", laterPath: hugePath}
+	if err := hc.app.WriteClipboard(FilesPackage(hHeadless)); err != nil {
+		t.Fatalf("headless alternating Path() write = %v", err)
+	}
+	if hHeadless.pathCalls.Load() != 1 {
+		t.Fatalf("headless alternating Path() called %d times, want 1", hHeadless.pathCalls.Load())
+	}
+	if files := hc.ClipboardData().Files; len(files) != 1 || files[0].Path != "/tmp/ok-r4.txt" {
+		t.Fatalf("headless stored file path mismatch: %+v", files)
+	}
+
+	// First call oversized -> rejected immediately with 1 Path() call and 0 OpenRead() calls.
+	hOver := &alternatingPathFileHandle{firstPath: hugePath, laterPath: "/tmp/short.txt"}
+	if err := hc.app.WriteClipboard(FilesPackage(hOver)); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("oversized first Path() write = %v, want ErrDataTooLarge", err)
+	}
+	if hOver.pathCalls.Load() != 1 || hOver.openCalls.Load() != 0 {
+		t.Fatalf("oversized first Path() calls = (path=%d, open=%d), want (1, 0)", hOver.pathCalls.Load(), hOver.openCalls.Load())
+	}
+
+	// 3. Native rich backend: mutating At() rejects with 0 OS writes; alternating Path() calls Path() once;
+	//    virtual empty-Path handle fails ErrUnsupported with 1 Path() call and 0 OpenRead() calls.
+	rich := &stubRichPlatform{}
+	hc.app.attachPlatform(rich)
+	customNative := map[string][]byte{"application/x-seed": {1}}
+	imgNative := &mutatingAtImage{
+		rect:   image.Rect(0, 0, 2, 2),
+		pixelC: color.RGBA{R: 10, G: 20, B: 30, A: 255},
+		onAt: func() {
+			customNative["application/x-oversize"] = oversize
+		},
+	}
+	if err := hc.app.WriteClipboard(DataPackage{Image: imgNative, Custom: customNative}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("native mutating At() WriteClipboard = %v, want ErrDataTooLarge", err)
+	}
+	if rich.writeDataCall != 0 || len(hc.app.clipboard.activeImages) != 0 {
+		t.Fatalf("native mutating At() leaked write=%d active=%d", rich.writeDataCall, len(hc.app.clipboard.activeImages))
+	}
+
+	hNative := &alternatingPathFileHandle{firstPath: "/tmp/native-r4.txt", laterPath: hugePath}
+	if err := hc.app.WriteClipboard(FilesPackage(hNative)); err != nil {
+		t.Fatalf("native alternating Path() write = %v", err)
+	}
+	if hNative.pathCalls.Load() != 1 {
+		t.Fatalf("native alternating Path() called %d times, want 1", hNative.pathCalls.Load())
+	}
+	if len(rich.lastWriteData.Files) != 1 || rich.lastWriteData.Files[0] != "/tmp/native-r4.txt" {
+		t.Fatalf("native written file paths mismatch: %+v", rich.lastWriteData.Files)
+	}
+
+	hVirtual := &alternatingPathFileHandle{firstPath: "", laterPath: "/tmp/late.txt"}
+	if err := hc.app.WriteClipboard(FilesPackage(hVirtual)); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("native virtual empty-Path write = %v, want ErrUnsupported", err)
+	}
+	if hVirtual.pathCalls.Load() != 1 || hVirtual.openCalls.Load() != 0 {
+		t.Fatalf("native virtual Path() calls = (path=%d, open=%d), want (1, 0)", hVirtual.pathCalls.Load(), hVirtual.openCalls.Load())
+	}
+}

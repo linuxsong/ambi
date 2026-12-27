@@ -467,6 +467,18 @@ func (s *TextFieldState) SetSelection(sel TextSelection) {
 	s.setSelectionInternal(nextSel, text.AffinityStrong)
 }
 
+func (s *TextFieldState) bumpPasteEditRev() {
+	s.pasteEditRev++
+	if s.ownerApp == nil {
+		return
+	}
+	for _, w := range s.ownerApp.windows {
+		if w != nil && !w.closed && w.focus.activeEdit.state == s {
+			w.pruneInvalidPasteQueue()
+		}
+	}
+}
+
 // setSelectionInternal is the single internal convergence point for selection
 // updates (shared by SetSelection and Window.applyEditableSelection), ensuring
 // any selection change increments pasteEditRev to invalidate in-flight pastes.
@@ -480,7 +492,7 @@ func (s *TextFieldState) setSelectionInternal(nextSel TextSelection, nextAff tex
 	s.sel = nextSel
 	s.affinity = nextAff
 	if selChanged {
-		s.pasteEditRev++
+		s.bumpPasteEditRev()
 	}
 	s.notifyDeps(false, true, false)
 	return selChanged
@@ -658,7 +670,7 @@ func (s *TextFieldState) applyRestoredState(next string, start, oldEnd, newEnd i
 		s.recordDiff(start, oldEnd, newEnd)
 	}
 	if textChanged || selChanged {
-		s.pasteEditRev++
+		s.bumpPasteEditRev()
 	}
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged, histFlipped)
@@ -690,7 +702,7 @@ func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextS
 		s.lastMerge = editMergeNone
 	}
 	if bumpPasteRev && (textChanged || selChanged) {
-		s.pasteEditRev++
+		s.bumpPasteEditRev()
 	}
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged || affChanged, histFlipped)

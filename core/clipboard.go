@@ -145,34 +145,31 @@ func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 	return out
 }
 
-func snapshotFromDataPackageWithClonedImage(pkg DataPackage, files []clipboardFileEntry, clonedImg image.Image) clipboardSnapshot {
+func snapshotFromPrepared(prep preparedDataPackage, files []clipboardFileEntry) clipboardSnapshot {
 	return clipboardSnapshot{
-		text:      pkg.Text,
-		hasText:   pkg.hasText || pkg.Text != "",
-		html:      pkg.HTML,
-		image:     clonedImg,
-		urls:      slices.Clone(pkg.URLs),
+		text:      prep.text,
+		hasText:   prep.hasText,
+		html:      prep.html,
+		image:     prep.image,
+		urls:      prep.urls,
 		files:     files,
-		custom:    cloneNonEmptyCustomMap(pkg.Custom),
-		sensitive: pkg.Sensitive,
+		custom:    prep.custom,
+		sensitive: prep.sensitive,
 	}
 }
 
-func extractMemFileEntries(files []FileHandle) ([]clipboardFileEntry, error) {
-	if len(files) == 0 {
+func extractMemFileEntries(specs []preparedFileSpec) ([]clipboardFileEntry, error) {
+	if len(specs) == 0 {
 		return nil, nil
 	}
-	var out []clipboardFileEntry
+	out := make([]clipboardFileEntry, 0, len(specs))
 	virtualTotal := 0
-	for _, h := range files {
-		if isNilFileHandle(h) {
+	for _, spec := range specs {
+		if spec.path != "" {
+			out = append(out, clipboardFileEntry{path: spec.path})
 			continue
 		}
-		if p := h.Path(); p != "" {
-			out = append(out, clipboardFileEntry{path: p})
-			continue
-		}
-		rc, err := h.OpenRead()
+		rc, err := spec.handle.OpenRead()
 		if err != nil {
 			return nil, err
 		}
@@ -187,30 +184,26 @@ func extractMemFileEntries(files []FileHandle) ([]clipboardFileEntry, error) {
 		}
 		virtualTotal += len(b)
 		out = append(out, clipboardFileEntry{
-			name:     h.Name(),
-			mimeType: h.MIMEType(),
+			name:     spec.handle.Name(),
+			mimeType: spec.handle.MIMEType(),
 			data:     b,
 		})
 	}
 	return out, nil
 }
 
-func extractPlatformFilePaths(files []FileHandle) ([]string, []clipboardFileEntry, error) {
-	if len(files) == 0 {
+func extractPlatformFilePaths(specs []preparedFileSpec) ([]string, []clipboardFileEntry, error) {
+	if len(specs) == 0 {
 		return nil, nil, nil
 	}
-	var paths []string
-	var entries []clipboardFileEntry
-	for _, h := range files {
-		if isNilFileHandle(h) {
-			continue
-		}
-		p := h.Path()
-		if p == "" {
+	paths := make([]string, 0, len(specs))
+	entries := make([]clipboardFileEntry, 0, len(specs))
+	for _, spec := range specs {
+		if spec.path == "" {
 			return nil, nil, fmt.Errorf("%w: native clipboard requires file handles with local paths", ErrUnsupported)
 		}
-		paths = append(paths, p)
-		entries = append(entries, clipboardFileEntry{path: p})
+		paths = append(paths, spec.path)
+		entries = append(entries, clipboardFileEntry{path: spec.path})
 	}
 	return paths, entries, nil
 }
@@ -947,17 +940,17 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if !a.canAcceptWindow() {
 		return ErrUnavailable
 	}
-	clonedImg, err := validateAndCloneDataPackage(pkg)
+	prep, err := prepareDataPackage(pkg)
 	if err != nil {
 		return err
 	}
 	// 1. Headless mode: sole authority is memClipboard (0 writes to last).
 	if a.plat == nil {
-		fileEntries, err := extractMemFileEntries(pkg.Files)
+		fileEntries, err := extractMemFileEntries(prep.files)
 		if err != nil {
 			return err
 		}
-		snap := snapshotFromDataPackageWithClonedImage(pkg, fileEntries, clonedImg)
+		snap := snapshotFromPrepared(prep, fileEntries)
 		settledSync, err := a.clipboard.ensureMem(a).write(snap)
 		if err != nil {
 			return err
@@ -969,55 +962,55 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	}
 	// 2. Native rich clipboard backend.
 	if cb, ok := a.plat.(platform.Clipboard); ok {
-		return a.writeNativeRichClipboard(cb, pkg, clonedImg)
+		return a.writeNativeRichClipboard(cb, prep)
 	}
 	// 3. Plain-text fallback platform: reject non-text formats, never write last.
-	if pkg.Formats() != DataFormatText {
+	if prep.formats != DataFormatText {
 		return ErrUnsupported
 	}
-	a.plat.WriteClipboard(pkg.Text)
+	a.plat.WriteClipboard(prep.text)
 	a.notifyClipboardChange()
 	return nil
 }
 
-func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage, clonedImg image.Image) error {
+func (a *App) writeNativeRichClipboard(cb platform.Clipboard, prep preparedDataPackage) error {
 	// Plain-text fast path is strictly forbidden when Sensitive == true.
-	if pkg.Formats() == DataFormatText && !pkg.Sensitive {
-		if err := cb.WriteClipboardText(pkg.Text); err != nil {
+	if prep.formats == DataFormatText && !prep.sensitive {
+		if err := cb.WriteClipboardText(prep.text); err != nil {
 			return err
 		}
 		if !a.isAsyncClipboardBackend() {
-			a.clipboard.last = clipboardSnapshot{text: pkg.Text, hasText: true}
+			a.clipboard.last = clipboardSnapshot{text: prep.text, hasText: true}
 			a.clipboard.hasLast = true
 			a.clipboard.lastPendingImg = nil
 			a.notifyClipboardChange()
 		}
 		return nil
 	}
-	paths, fileEntries, err := extractPlatformFilePaths(pkg.Files)
+	paths, fileEntries, err := extractPlatformFilePaths(prep.files)
 	if err != nil {
 		return err
 	}
 	var ci *clipboardImage
-	if clonedImg != nil {
-		ci = encodeClipboardImage(a, clonedImg)
+	if prep.image != nil {
+		ci = encodeClipboardImage(a, prep.image)
 	}
 	cd := platform.ClipboardData{
-		Text:      pkg.Text,
-		HasText:   pkg.hasText || pkg.Text != "",
-		HTML:      pkg.HTML,
+		Text:      prep.text,
+		HasText:   prep.hasText,
+		HTML:      prep.html,
 		Image:     ci,
-		URLs:      slices.Clone(pkg.URLs),
+		URLs:      prep.urls,
 		Files:     paths,
-		Custom:    cloneNonEmptyCustomMap(pkg.Custom),
-		Sensitive: pkg.Sensitive,
+		Custom:    prep.custom,
+		Sensitive: prep.sensitive,
 	}
 	if err := cb.WriteClipboardData(cd); err != nil {
 		a.cancelClipboardImageOnUI(ci)
 		return err
 	}
 	if !a.isAsyncClipboardBackend() {
-		a.clipboard.last = snapshotFromDataPackageWithClonedImage(pkg, fileEntries, clonedImg)
+		a.clipboard.last = snapshotFromPrepared(prep, fileEntries)
 		a.clipboard.hasLast = true
 		a.clipboard.lastPendingImg = ci
 		a.notifyClipboardChange()

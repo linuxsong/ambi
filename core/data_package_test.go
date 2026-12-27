@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,46 +154,105 @@ func (i *toctouBoundsImage) Bounds() image.Rectangle {
 }
 func (i *toctouBoundsImage) At(int, int) color.Color { return i.pixelC }
 
+type fixedRectImage struct {
+	rect   image.Rectangle
+	pixelC color.RGBA
+}
+
+func (i fixedRectImage) ColorModel() color.Model { return color.RGBAModel }
+func (i fixedRectImage) Bounds() image.Rectangle { return i.rect }
+func (i fixedRectImage) At(int, int) color.Color { return i.pixelC }
+
 func TestDataPackageValidationBoundaries(t *testing.T) {
 	// Empty package fails with ErrInvalidInput.
-	if _, err := validateAndCloneDataPackage(DataPackage{}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("empty validateAndCloneDataPackage = %v, want ErrInvalidInput", err)
+	if _, err := prepareDataPackage(DataPackage{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty prepareDataPackage = %v, want ErrInvalidInput", err)
 	}
 
-	// Nil and typed-nil image, empty bounds, panicking Bounds(), oversized dims/pixels.
+	// Nil and typed-nil image, empty bounds, non-canonical 64-bit Dx() wraparound,
+	// panicking Bounds(), oversized dims/pixels.
 	if _, err := validateAndClonePackageImage(nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("nil image = %v, want ErrInvalidInput", err)
 	}
 	var typedNilImg *image.RGBA
-	if _, err := validateAndCloneDataPackage(ImagePackage(typedNilImg)); !errors.Is(err, ErrInvalidInput) {
+	if _, err := prepareDataPackage(ImagePackage(typedNilImg)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("typed-nil image = %v, want ErrInvalidInput", err)
 	}
-	if _, err := validateAndCloneDataPackage(ImagePackage(image.NewRGBA(image.Rect(0, 0, 0, 10)))); !errors.Is(err, ErrInvalidInput) {
+	if _, err := prepareDataPackage(ImagePackage(image.NewRGBA(image.Rect(0, 0, 0, 10)))); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("empty-bounds image = %v, want ErrInvalidInput", err)
 	}
-	if _, err := validateAndCloneDataPackage(ImagePackage(panicBoundsImage{})); !errors.Is(err, ErrInvalidInput) {
+	// R4 P2-1: Non-canonical rectangle whose signed Dx() wraps positive on 64-bit platforms
+	// must still be rejected via b.Empty().
+	wrapEmpty := image.Rectangle{
+		Min: image.Point{X: math.MaxInt, Y: 0},
+		Max: image.Point{X: math.MinInt + 5, Y: 2},
+	}
+	if !wrapEmpty.Empty() || wrapEmpty.Dx() <= 0 {
+		t.Fatalf("precondition failed for non-canonical wrap rect: empty=%t dx=%d", wrapEmpty.Empty(), wrapEmpty.Dx())
+	}
+	if _, err := validateAndClonePackageImage(fixedRectImage{rect: wrapEmpty}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("non-canonical wrap rect image = %v, want ErrInvalidInput", err)
+	}
+	wrapHuge := image.Rectangle{
+		Min: image.Point{X: math.MinInt, Y: 0},
+		Max: image.Point{X: math.MaxInt, Y: 2},
+	}
+	if _, err := validateAndClonePackageImage(fixedRectImage{rect: wrapHuge}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("negative-dx wrap rect image = %v, want ErrInvalidInput", err)
+	}
+	if _, err := prepareDataPackage(ImagePackage(panicBoundsImage{})); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("panic Bounds image = %v, want ErrInvalidInput", err)
 	}
-	if _, err := validateAndCloneDataPackage(ImagePackage(oversizedImage{w: maxPackageImageDim + 1, h: 1})); !errors.Is(err, ErrDataTooLarge) {
+	if _, err := prepareDataPackage(ImagePackage(oversizedImage{w: maxPackageImageDim + 1, h: 1})); !errors.Is(err, ErrDataTooLarge) {
 		t.Fatalf("oversized dim image = %v, want ErrDataTooLarge", err)
 	}
-	if _, err := validateAndCloneDataPackage(ImagePackage(oversizedImage{w: 8000, h: 4001})); !errors.Is(err, ErrDataTooLarge) {
+	if _, err := prepareDataPackage(ImagePackage(oversizedImage{w: 8000, h: 4001})); !errors.Is(err, ErrDataTooLarge) {
 		t.Fatalf("oversized pixels image = %v, want ErrDataTooLarge", err)
 	}
-	if cloned, err := validateAndCloneDataPackage(ImagePackage(oversizedImage{w: 4, h: 4})); err != nil || cloned == nil || cloned.Bounds() != image.Rect(0, 0, 4, 4) {
-		t.Fatalf("valid small image = (%v, %v)", cloned, err)
+	if prep, err := prepareDataPackage(ImagePackage(oversizedImage{w: 4, h: 4})); err != nil || prep.image == nil || prep.image.Bounds() != image.Rect(0, 0, 4, 4) || prep.formats != DataFormatImage {
+		t.Fatalf("valid small image = (%+v, %v)", prep, err)
+	}
+	// Fast paths for *image.RGBA and *image.NRGBA preserve exact pixel values.
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	nrgba.SetNRGBA(0, 0, color.NRGBA{R: 200, G: 100, B: 50, A: 255})
+	clonedNRGBA, err := validateAndClonePackageImage(nrgba)
+	if err != nil {
+		t.Fatalf("valid NRGBA image = %v", err)
+	}
+	if r, g, b, a := clonedNRGBA.At(0, 0).RGBA(); r>>8 != 200 || g>>8 != 100 || b>>8 != 50 || a>>8 != 255 {
+		t.Fatalf("cloned NRGBA pixel = (%d,%d,%d,%d)", r>>8, g>>8, b>>8, a>>8)
 	}
 
-	// R3 TOCTOU Bounds() defense: 1st call returns 2x2, subsequent calls return 20000x20000 ->
-	// allocation is locked to 2x2 with zero OOM; 1st call returning 9000x1 is deterministically rejected.
-	toctouGrow := &toctouBoundsImage{
-		first:  image.Rect(0, 0, 2, 2),
-		later:  image.Rect(0, 0, 20000, 20000),
-		pixelC: color.RGBA{R: 12, G: 34, B: 56, A: 255},
-	}
-	clonedGrow, err := validateAndClonePackageImage(toctouGrow)
-	if err != nil || clonedGrow == nil || clonedGrow.Bounds() != image.Rect(0, 0, 2, 2) {
-		t.Fatalf("TOCTOU grow image = (%v, %v), want 2x2", clonedGrow, err)
+	// R3/R4 P2-2 TOCTOU Bounds() defense: fixedBoundsImage locks draw.Draw to the single
+	// Bounds() call so subsequent Bounds() shrinking to empty or shifting origin never
+	// corrupts cloned pixels, and calls.Load() stays strictly 1.
+	red := color.RGBA{R: 255, G: 0, B: 0, A: 255}
+	for _, tc := range []struct {
+		name  string
+		later image.Rectangle
+	}{
+		{name: "grow", later: image.Rect(0, 0, 20000, 20000)},
+		{name: "empty_second", later: image.Rectangle{}},
+		{name: "shifted_second", later: image.Rect(100, 100, 102, 102)},
+	} {
+		t.Run("toctou_bounds_"+tc.name, func(t *testing.T) {
+			img := &toctouBoundsImage{
+				first:  image.Rect(0, 0, 2, 2),
+				later:  tc.later,
+				pixelC: red,
+			}
+			cloned, cloneErr := validateAndClonePackageImage(img)
+			if cloneErr != nil || cloned == nil || cloned.Bounds() != image.Rect(0, 0, 2, 2) {
+				t.Fatalf("TOCTOU %s image = (%v, %v), want 2x2", tc.name, cloned, cloneErr)
+			}
+			if img.calls.Load() != 1 {
+				t.Fatalf("TOCTOU %s Bounds() called %d times, want 1", tc.name, img.calls.Load())
+			}
+			r, g, b, a := cloned.At(0, 0).RGBA()
+			if r>>8 != 255 || g>>8 != 0 || b>>8 != 0 || a>>8 != 255 {
+				t.Fatalf("TOCTOU %s pixel(0,0) = (%d,%d,%d,%d), want solid red", tc.name, r>>8, g>>8, b>>8, a>>8)
+			}
+		})
 	}
 	toctouShrink := &toctouBoundsImage{
 		first: image.Rect(0, 0, 9000, 1),
@@ -209,18 +269,29 @@ func TestDataPackageValidationBoundaries(t *testing.T) {
 		&testFileHandle{path: half},
 		&testFileHandle{path: half},
 	)
-	if _, err := validateAndCloneDataPackage(overFiles); !errors.Is(err, ErrDataTooLarge) {
+	if _, err := prepareDataPackage(overFiles); !errors.Is(err, ErrDataTooLarge) {
 		t.Fatalf("over-limit file paths = %v, want ErrDataTooLarge", err)
 	}
-	if _, err := validateAndCloneDataPackage(FilesPackage(&testFileHandle{path: "/tmp/ok.txt"})); err != nil {
-		t.Fatalf("valid file path = %v", err)
+	if prep, err := prepareDataPackage(FilesPackage(&testFileHandle{path: "/tmp/ok.txt"})); err != nil || prep.formats != DataFormatFiles || len(prep.files) != 1 {
+		t.Fatalf("valid file path = (%+v, %v)", prep, err)
+	}
+
+	// Multi-format prepareDataPackage computes exact formats bitmask.
+	multiPrep, err := prepareDataPackage(DataPackage{
+		Text:   "hi",
+		HTML:   "<b>hi</b>",
+		URLs:   []string{"https://example.com"},
+		Custom: map[string][]byte{"application/x-ok": {1}},
+	})
+	if err != nil || multiPrep.formats != (DataFormatText|DataFormatHTML|DataFormatURLs|DataFormatCustom) {
+		t.Fatalf("multi prepareDataPackage = (%+v, %v)", multiPrep, err)
 	}
 
 	// Custom validation: empty value -> ErrInvalidInput; >16 MiB -> ErrDataTooLarge.
-	if _, err := validateAndCloneDataPackage(DataPackage{Custom: map[string][]byte{"application/x-empty": {}}}); !errors.Is(err, ErrInvalidInput) {
+	if _, err := prepareDataPackage(DataPackage{Custom: map[string][]byte{"application/x-empty": {}}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("empty custom = %v, want ErrInvalidInput", err)
 	}
-	if _, err := validateAndCloneDataPackage(DataPackage{Text: strings.Repeat("x", platform.MaxDataPackageBytes+1)}); !errors.Is(err, ErrDataTooLarge) {
+	if _, err := prepareDataPackage(DataPackage{Text: strings.Repeat("x", platform.MaxDataPackageBytes+1)}); !errors.Is(err, ErrDataTooLarge) {
 		t.Fatalf("oversized text = %v, want ErrDataTooLarge", err)
 	}
 

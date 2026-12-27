@@ -957,10 +957,19 @@ func TestEditableTextPasteQueueTriggersAndReentrancyR3(t *testing.T) {
 					hc.Focus(uint64(edID))
 					hc.SettleSync()
 				}
-				// Mod+V #2 prunes and aborts #1 immediately before starting #2!
+				// R4 P1-1: Stale #1 is aborted immediately at the invalidation source
+				// BEFORE Mod+V #2 and WITHOUT waiting for any platform callback, so
+				// Settle() completes immediately with 0 pending reads.
+				if len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+					t.Fatalf("invalidation source did not abort stale #1 immediately: q=%d pending=%d",
+						len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+				}
+				hc.Settle()
+
+				// Mod+V #2 starts cleanly with 1 live entry.
 				hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
 				if len(hc.win.async.pasteQueue) != 1 || hc.win.async.pending.Load() != 1 {
-					t.Fatalf("pruneInvalidPasteQueue did not abort stale #1: q=%d pending=%d",
+					t.Fatalf("Mod+V #2 queue state mismatch: q=%d pending=%d",
 						len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
 				}
 				// #2 completes -> commits immediately and pending drops to 0.
@@ -1061,4 +1070,194 @@ func TestEditableTextPasteQueueTriggersAndReentrancyR3(t *testing.T) {
 		}
 		assertNoVerifyErr(t, hc)
 	})
+}
+
+func TestEditableTextPasteQueueSourceInvalidationAndFlushDrainR4(t *testing.T) {
+	mod := modKeyForOS(runtime.GOOS)
+
+	// 1. P1-1: Every focus-intent source (requestFocusNode, requestFocusRef, requestBlur,
+	//    applyDefaultPointerFocus target/blur) and every pasteEditRev mutation source
+	//    (SetSelection, Undo, Replace/SendText) aborts/prunes pending pastes immediately
+	//    without waiting for a platform callback or a second Mod+V.
+	t.Run("all_focus_and_edit_sources_abort_immediately", func(t *testing.T) {
+		// Unbound TextFieldState exercises bumpPasteEditRev() with ownerApp == nil.
+		unbound := NewTextFieldState("solo")
+		unbound.SetSelection(CollapsedSelection(0))
+		unbound.Replace(TextRange{Start: 0, End: 0}, "a")
+		if !unbound.Undo() {
+			t.Fatal("unbound Undo expected true")
+		}
+
+		st := NewTextFieldState("hello")
+		st.SetSelection(CollapsedSelection(5))
+		otherRef := NewRef()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return Div().Style(NewStyle().Width(400).Height(300).Column().Build()).Children(
+				EditableText(EditableTextSpec{State: st}).ID("ed").Style(NewStyle().Width(200).Height(32).Build()),
+				Div().ID("other").Ref(otherRef).Focusable(true).Style(NewStyle().Width(200).Height(32).Build()),
+				Div().ID("blank").Style(NewStyle().Width(200).Height(100).Build()),
+			)
+		}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		plat := &stubRichPlatform{holdRead: true}
+		hc.app.attachPlatform(plat)
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		startPendingPaste := func(label string) {
+			t.Helper()
+			hc.Focus(uint64(edID))
+			hc.Settle()
+			hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+			if len(hc.win.async.pasteQueue) != 1 || hc.win.async.pending.Load() != 1 {
+				t.Fatalf("%s: expected 1 pending paste, got q=%d pending=%d",
+					label, len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+			}
+		}
+		assertClearedImmediately := func(label string) {
+			t.Helper()
+			if len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+				t.Fatalf("%s: stale paste leaked: q=%d pending=%d",
+					label, len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+			}
+			hc.Settle() // Must return immediately with 0 blocked async reads.
+		}
+
+		// (a) requestFocusRef
+		startPendingPaste("requestFocusRef")
+		hc.win.requestFocusRef(otherRef)
+		assertClearedImmediately("requestFocusRef")
+
+		// (b) requestBlur
+		startPendingPaste("requestBlur")
+		hc.win.requestBlur()
+		assertClearedImmediately("requestBlur")
+
+		// (c) applyDefaultPointerFocus -> focusable target ("other" at y=40)
+		startPendingPaste("pointer_focus_target")
+		hc.win.sendPointer(PointerEvent{
+			Phase:    PointerDown,
+			Type:     PointerMouse,
+			Button:   PointerButtonPrimary,
+			Buttons:  PointerButtonsPrimary,
+			Position: Point{X: 20, Y: 45},
+		})
+		assertClearedImmediately("pointer_focus_target")
+		hc.win.sendPointer(PointerEvent{
+			Phase:    PointerUp,
+			Type:     PointerMouse,
+			Button:   PointerButtonPrimary,
+			Position: Point{X: 20, Y: 45},
+		})
+		hc.Settle()
+
+		// (d) applyDefaultPointerFocus -> blank blur ("blank" at y=100)
+		startPendingPaste("pointer_focus_blur")
+		hc.win.sendPointer(PointerEvent{
+			Phase:    PointerDown,
+			Type:     PointerMouse,
+			Button:   PointerButtonPrimary,
+			Buttons:  PointerButtonsPrimary,
+			Position: Point{X: 20, Y: 100},
+		})
+		assertClearedImmediately("pointer_focus_blur")
+		hc.win.sendPointer(PointerEvent{
+			Phase:    PointerUp,
+			Type:     PointerMouse,
+			Button:   PointerButtonPrimary,
+			Position: Point{X: 20, Y: 100},
+		})
+		hc.Settle()
+
+		// (e) TextFieldState.SetSelection (setSelectionInternal -> bumpPasteEditRev)
+		startPendingPaste("SetSelection")
+		st.SetSelection(CollapsedSelection(2))
+		assertClearedImmediately("SetSelection")
+
+		// (f) TextFieldState.Replace + TextFieldState.Undo (applyRestoredState -> bumpPasteEditRev)
+		st.Replace(TextRange{Start: 2, End: 2}, "!")
+		hc.Settle()
+		startPendingPaste("Undo")
+		if !st.Undo() {
+			t.Fatal("expected Undo to succeed")
+		}
+		assertClearedImmediately("Undo")
+
+		assertNoVerifyErr(t, hc)
+	})
+
+	// 2. P2-3: Removing sticky deferred in flushAsyncPasteQueue ensures that when
+	//    [e1(ready), e2(ready)] drains and e1's OnPaste enqueues synchronous input
+	//    into w.input.queue (causing e2 to defer into w.input.queue), a single
+	//    drainExternalPosts() drains w.input.queue immediately without waiting for
+	//    an extra frame.
+	for _, tc := range []struct {
+		name     string
+		enqueue  func(w *Window)
+		wantText string
+	}{
+		{
+			name:     "sendText_in_e1_onPaste",
+			enqueue:  func(w *Window) { w.sendText("M") },
+			wantText: "XAM", // e1 inserts "A" -> queued "M" bumps pasteEditRev -> queued e2("B") safely skipped
+		},
+		{
+			name:     "non_editing_key_in_e1_onPaste",
+			enqueue:  func(w *Window) { w.sendKey(KeyEvent{Key: "F1"}) },
+			wantText: "XAB", // e1 inserts "A" -> queued F1 -> queued e2("B") commits immediately in same drain
+		},
+	} {
+		t.Run("p2_3_flush_drains_immediately_"+tc.name, func(t *testing.T) {
+			st := NewTextFieldState("X")
+			st.SetSelection(CollapsedSelection(1))
+			var win *Window
+			fired := false
+			hc := newEditableTestHC(Func(func(*Cx) Element {
+				return EditableText(EditableTextSpec{
+					State: st,
+					OnPaste: func(*Cx, PasteEvent) bool {
+						if !fired {
+							fired = true
+							tc.enqueue(win)
+						}
+						return false
+					},
+				}).ID("ed").Style(NewStyle().Width(200).Height(32).Build())
+			}), nil, 400, 300, 1, LayoutDirectionLeftToRight, true)
+			defer hc.Close()
+			win = hc.win
+
+			plat := &stubRichPlatform{holdRead: true}
+			hc.app.attachPlatform(plat)
+			edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+			hc.Focus(uint64(edID))
+			hc.Settle()
+
+			// Enqueue 2 pending pastes: resolve #2 first so both are ready when #1 arrives.
+			hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+			hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+			plat.heldDones[1](platform.ClipboardData{Text: "B", HasText: true}, nil)
+			hc.app.drainExternalPosts()
+			if len(hc.win.async.pasteQueue) != 2 || !hc.win.async.pasteQueue[1].ready {
+				t.Fatalf("expected [pending, ready], got q=%d", len(hc.win.async.pasteQueue))
+			}
+
+			// Resolve #1 and run a SINGLE drainExternalPosts() without extra frames!
+			plat.heldDones[0](platform.ClipboardData{Text: "A", HasText: true}, nil)
+			hc.app.drainExternalPosts()
+
+			if hc.win.input.hasPendingInputs() {
+				t.Fatalf("w.input.queue left undrained after single drainExternalPosts (sticky deferred regression): len=%d head=%d",
+					len(hc.win.input.queue.events), hc.win.input.queue.head)
+			}
+			if len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+				t.Fatalf("pasteQueue not empty after drain: q=%d pending=%d",
+					len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+			}
+			if st.PeekText() != tc.wantText {
+				t.Fatalf("text after single drainExternalPosts = %q, want %q", st.PeekText(), tc.wantText)
+			}
+			hc.Settle()
+			assertNoVerifyErr(t, hc)
+		})
+	}
 }

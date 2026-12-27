@@ -570,7 +570,6 @@ func (w *Window) flushAsyncPasteQueue() {
 	}
 	w.async.pasteQueueFlushing = true
 	drained := false
-	deferred := false
 	func() {
 		defer func() {
 			w.async.pasteQueueFlushing = false
@@ -586,32 +585,30 @@ func (w *Window) flushAsyncPasteQueue() {
 			}
 			w.popPasteQueueHead()
 			drained = true
-			if w.processAsyncPasteResult(head) {
-				deferred = true
-			}
+			w.processAsyncPasteResult(head)
 		}
 	}()
-	if drained && !deferred {
+	if drained {
 		w.drainPendingInputsAtSafeExit()
 	}
 }
 
-func (w *Window) processAsyncPasteResult(entry *asyncPasteEntry) (deferred bool) {
+func (w *Window) processAsyncPasteResult(entry *asyncPasteEntry) {
 	if !w.isPasteContextValid(entry.ctx) {
-		return false
+		return
 	}
 	if entry.err != nil {
 		if !errors.Is(entry.err, ErrCanceled) {
 			w.reportWindowError(entry.err)
 		}
-		return false
+		return
 	}
 	if !(entry.pkg.hasText || entry.pkg.Text != "") {
-		return false
+		return
 	}
 	if !utf8.ValidString(entry.pkg.Text) {
 		w.reportWindowError(errInvalidUTF8Text)
-		return false
+		return
 	}
 	ap := &pendingAsyncPaste{
 		pasteContext: entry.ctx,
@@ -620,9 +617,9 @@ func (w *Window) processAsyncPasteResult(entry *asyncPasteEntry) (deferred bool)
 	r := &w.input
 	if !r.canAcceptSyncInput() {
 		r.enqueuePendingInput(pendingInput{kind: inputKindAsyncPaste, asyncPaste: ap})
-		return true
+		return
 	}
-	return w.dispatchAsyncPasteSync(ap)
+	_ = w.dispatchAsyncPasteSync(ap)
 }
 
 func (w *Window) applyEditablePastePayload(t *treeStore, pc pasteContext, clipText string) {

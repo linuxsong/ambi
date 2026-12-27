@@ -143,6 +143,30 @@ func isTypedNilImage(img image.Image) bool {
 	}
 }
 
+type fixedBoundsImage struct {
+	image.Image
+	b image.Rectangle
+}
+
+func (f fixedBoundsImage) Bounds() image.Rectangle { return f.b }
+
+type preparedFileSpec struct {
+	handle FileHandle
+	path   string
+}
+
+type preparedDataPackage struct {
+	text      string
+	hasText   bool
+	html      string
+	image     image.Image
+	urls      []string
+	files     []preparedFileSpec
+	custom    map[string][]byte
+	sensitive bool
+	formats   DataFormat
+}
+
 func validateAndClonePackageImage(img image.Image) (dst image.Image, err error) {
 	if isTypedNilImage(img) {
 		return nil, fmt.Errorf("%w: nil image", ErrInvalidInput)
@@ -155,50 +179,103 @@ func validateAndClonePackageImage(img image.Image) (dst image.Image, err error) 
 	}()
 	b := img.Bounds()
 	dx, dy := b.Dx(), b.Dy()
-	if dx <= 0 || dy <= 0 {
+	if b.Empty() || dx <= 0 || dy <= 0 {
 		return nil, fmt.Errorf("%w: empty image dimensions %dx%d", ErrInvalidInput, dx, dy)
 	}
 	if dx > maxPackageImageDim || dy > maxPackageImageDim || dx > maxPackageImagePixels/dy {
 		return nil, fmt.Errorf("%w: image dimensions %dx%d exceed limit", ErrDataTooLarge, dx, dy)
 	}
+	src := img
+	switch img.(type) {
+	case *image.RGBA, *image.NRGBA:
+	default:
+		src = fixedBoundsImage{Image: img, b: b}
+	}
 	rgba := image.NewRGBA(b)
-	draw.Draw(rgba, b, img, b.Min, draw.Src)
+	draw.Draw(rgba, b, src, b.Min, draw.Src)
 	return rgba, nil
 }
 
-func validateAndCloneDataPackage(pkg DataPackage) (image.Image, error) {
-	if pkg.IsEmpty() {
-		return nil, fmt.Errorf("%w: empty DataPackage", ErrInvalidInput)
+// prepareDataPackage performs a single pure in-memory freeze and validation of
+// pkg at clipboard ingress without opening virtual FileHandles. Image cloning
+// runs first so custom image.Image.At side effects mutating sibling fields are
+// captured and validated in the frozen snapshot.
+func prepareDataPackage(pkg DataPackage) (preparedDataPackage, error) {
+	var clonedImg image.Image
+	if pkg.Image != nil {
+		var err error
+		clonedImg, err = validateAndClonePackageImage(pkg.Image)
+		if err != nil {
+			return preparedDataPackage{}, err
+		}
 	}
+
+	urls := slices.Clone(pkg.URLs)
+	rawCustom := platform.CloneCustomMap(pkg.Custom)
+
+	var files []preparedFileSpec
 	totalPathBytes := 0
 	for _, h := range pkg.Files {
 		if isNilFileHandle(h) {
 			continue
 		}
-		n := len(h.Path())
-		if n > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-n {
-			return nil, fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
+		p := h.Path()
+		if len(p) > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-len(p) {
+			return preparedDataPackage{}, fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
 		}
-		totalPathBytes += n
+		totalPathBytes += len(p)
+		files = append(files, preparedFileSpec{handle: h, path: p})
 	}
+
+	hasText := pkg.hasText || pkg.Text != ""
+	var formats DataFormat
+	if hasText {
+		formats |= DataFormatText
+	}
+	if clonedImg != nil {
+		formats |= DataFormatImage
+	}
+	if pkg.HTML != "" {
+		formats |= DataFormatHTML
+	}
+	if len(urls) > 0 {
+		formats |= DataFormatURLs
+	}
+	if len(files) > 0 {
+		formats |= DataFormatFiles
+	}
+	if len(rawCustom) > 0 {
+		formats |= DataFormatCustom
+	}
+	if formats == 0 {
+		return preparedDataPackage{}, fmt.Errorf("%w: empty DataPackage", ErrInvalidInput)
+	}
+
 	cd := platform.ClipboardData{
 		Text:      pkg.Text,
-		HasText:   pkg.hasText,
+		HasText:   hasText,
 		HTML:      pkg.HTML,
-		URLs:      pkg.URLs,
-		Custom:    pkg.Custom,
+		URLs:      urls,
+		Custom:    rawCustom,
 		Sensitive: pkg.Sensitive,
 	}
 	if err := platform.ValidateClipboardData(cd); err != nil {
 		if errors.Is(err, ErrDataTooLarge) {
-			return nil, err
+			return preparedDataPackage{}, err
 		}
-		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		return preparedDataPackage{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
-	if pkg.Image == nil {
-		return nil, nil
-	}
-	return validateAndClonePackageImage(pkg.Image)
+	return preparedDataPackage{
+		text:      pkg.Text,
+		hasText:   hasText,
+		html:      pkg.HTML,
+		image:     clonedImg,
+		urls:      urls,
+		files:     files,
+		custom:    rawCustom,
+		sensitive: pkg.Sensitive,
+		formats:   formats,
+	}, nil
 }
 
 func validateReadableDataPackage(d platform.ClipboardData) error {

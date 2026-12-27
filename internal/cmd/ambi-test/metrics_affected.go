@@ -44,7 +44,7 @@ func computeMetricsAffectedDirs(ctx context.Context, repoDir, goos, goarch strin
 		toolTags = build.Default.ToolTags
 	} else {
 		var err error
-		toolTags, err = resolveTargetToolTags(ctx, goos, goarch, rawEnv)
+		toolTags, err = resolveTargetToolTags(ctx, repoDir, goos, goarch, rawEnv)
 		if err != nil {
 			return nil, err
 		}

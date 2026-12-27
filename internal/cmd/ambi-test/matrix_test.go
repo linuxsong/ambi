@@ -83,6 +83,7 @@ func runGoListOracle(t *testing.T, repoDir, goos, goarch, rawTags string) map[st
 // TestMatrixPlanMatchesRealGoListOracle verifies every target and every tag
 // in the current repository against real `go list` package by package, file by file.
 func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs real go list oracle across 7 targets")
 	}
@@ -113,7 +114,7 @@ func TestMatrixPlanMatchesRealGoListOracle(t *testing.T) {
 			t.Fatalf("go list ToolTags (%s): %v", target, err)
 		}
 		wantTT := splitBuildTags(strings.TrimSpace(string(ttOut)))
-		gotTT, err := resolveTargetToolTags(t.Context(), goos, goarch, os.Environ())
+		gotTT, err := resolveTargetToolTags(t.Context(), repoRoot, goos, goarch, os.Environ())
 		if err != nil {
 			t.Fatalf("resolveTargetToolTags(%s): %v", target, err)
 		}
@@ -191,6 +192,7 @@ func writeTestFile(t *testing.T, root, rel, content string) {
 }
 
 func TestMatrixPlanSyntheticFixtures(t *testing.T) {
+	t.Parallel()
 	// 1. Covers import "C" exclusion, .s files, implicit unix tag, //go:build vs // +build
 	// precedence, nested go.mod skipping, reverse-dep prod diff, independent main package,
 	// and equivalent composite tag skipping.
@@ -293,7 +295,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	darwinTT, err := resolveTargetToolTags(t.Context(), "darwin", "arm64", os.Environ())
+	darwinTT, err := resolveTargetToolTags(t.Context(), repo, "darwin", "arm64", os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +312,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 	if slices.Contains(darwinBase["example.com/mat/base"].goFiles, "prec_on.go") {
 		t.Fatalf("//go:build ambi_metrics must override // +build !ambi_metrics")
 	}
-	winTT, err := resolveTargetToolTags(t.Context(), "windows", "amd64", os.Environ())
+	winTT, err := resolveTargetToolTags(t.Context(), repo, "windows", "amd64", os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +346,7 @@ func TestMatrixPlanSyntheticFixtures(t *testing.T) {
 }
 
 func TestMatrixTargetsAndJobsValidation(t *testing.T) {
+	t.Parallel()
 	got, err := parseMatrixTargets("", false)
 	if err != nil || !slices.Equal(got, defaultMatrixTargets) {
 		t.Fatalf("default targets = %v, %v", got, err)
@@ -382,6 +385,7 @@ func TestMatrixTargetsAndJobsValidation(t *testing.T) {
 }
 
 func TestMatrixCorePoolTailExpansionAndWarmOrdering(t *testing.T) {
+	t.Parallel()
 	plan := &matrixPlan{
 		repoDir: t.TempDir(),
 		targets: []targetPlan{
@@ -548,6 +552,7 @@ func TestMatrixCorePoolTailExpansionAndWarmOrdering(t *testing.T) {
 }
 
 func TestCheckMatrixSubcommandDryrunAndIndependentMain(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeTestFile(t, repo, "go.mod", "module example.com/dry\n\ngo 1.27\n")
 	writeTestFile(t, repo, "pkg/p.go", "package pkg\n")
@@ -600,6 +605,7 @@ func TestCheckMatrixSubcommandDryrunAndIndependentMain(t *testing.T) {
 }
 
 func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeTestFile(t, repo, "go.mod", "module example.com/ma\n\ngo 1.27\n")
 	writeTestFile(t, repo, "plain/p.go", "package plain\nfunc P() {}\n")
@@ -741,6 +747,8 @@ func TestMetricsAffectedDirsAndEdgeCases(t *testing.T) {
 }
 
 func TestResolveTargetToolTagsOverrides(t *testing.T) {
+	t.Parallel()
+	repoDir := t.TempDir()
 	baseEnv := stripEnvKeys(os.Environ(), "GOAMD64", "GOARM64", "GOEXPERIMENT", "GOFLAGS")
 	cases := []struct {
 		name      string
@@ -829,7 +837,7 @@ func TestResolveTargetToolTagsOverrides(t *testing.T) {
 			if tc.goexp != "" {
 				env = append(env, "GOEXPERIMENT="+tc.goexp)
 			}
-			got, err := resolveTargetToolTags(t.Context(), tc.goos, tc.goarch, env)
+			got, err := resolveTargetToolTags(t.Context(), repoDir, tc.goos, tc.goarch, env)
 			if err != nil {
 				t.Fatalf("resolveTargetToolTags(%s/%s): %v", tc.goos, tc.goarch, err)
 			}
@@ -856,4 +864,62 @@ func TestResolveTargetToolTagsOverrides(t *testing.T) {
 			t.Errorf("isMajorVersionSegment(%q) = true, want false", bad)
 		}
 	}
+}
+
+func TestResolveTargetToolTagsErrorsAndCancellation(t *testing.T) {
+	t.Parallel()
+	baseEnv := stripEnvKeys(os.Environ(), "GOEXPERIMENT", "GOFLAGS")
+
+	t.Run("missing_repo_dir_non_exit_error", func(t *testing.T) {
+		t.Parallel()
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		_, err := resolveTargetToolTags(t.Context(), missingDir, "linux", "amd64", baseEnv)
+		if err == nil {
+			t.Fatal("expected error for nonexistent repoDir")
+		}
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			t.Fatalf("expected non-ExitError for missing cmd.Dir, got ExitError: %v", err)
+		}
+		if !strings.Contains(err.Error(), "resolve ToolTags for linux/amd64") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("invalid_goexperiment_propagates_stderr_and_cancels", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		writeTestFile(t, repo, "go.mod", "module example.com/badexp\n\ngo 1.27\n")
+		writeTestFile(t, repo, "p/p.go", "package p\n")
+		// Do not prefix with "no": Go 1.27 strips a leading "no" when parsing GOEXPERIMENT.
+		badEnv := append(slices.Clone(baseEnv), "GOEXPERIMENT=ambi_invalid_exp")
+
+		_, err := resolveTargetToolTags(t.Context(), repo, "linux", "amd64", badEnv)
+		if err == nil || !strings.Contains(err.Error(), "ambi_invalid_exp") {
+			t.Fatalf("expected ExitError stderr mentioning ambi_invalid_exp, got: %v", err)
+		}
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatalf("expected *exec.ExitError wrapped in error, got: %v", err)
+		}
+
+		if _, err := buildMatrixPlan(t.Context(), repo, []string{"linux/amd64", "windows/amd64"}, "darwin/arm64/0", badEnv); err == nil || !strings.Contains(err.Error(), "ambi_invalid_exp") {
+			t.Fatalf("buildMatrixPlan err = %v, want ambi_invalid_exp failure", err)
+		}
+
+		crossOS, crossArch := "linux", "amd64"
+		if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+			crossOS, crossArch = "darwin", "arm64"
+		}
+		if _, err := computeMetricsAffectedDirs(t.Context(), repo, crossOS, crossArch, false, badEnv, []string{"./p"}); err == nil || !strings.Contains(err.Error(), "ambi_invalid_exp") {
+			t.Fatalf("computeMetricsAffectedDirs cross-target err = %v, want ambi_invalid_exp failure", err)
+		}
+	})
+
+	t.Run("missing_gomod_cancels_tool_ctx", func(t *testing.T) {
+		t.Parallel()
+		emptyRepo := t.TempDir()
+		_, err := buildMatrixPlan(t.Context(), emptyRepo, []string{"linux/amd64", "windows/amd64"}, "darwin/arm64/0", baseEnv)
+		if err == nil || !strings.Contains(err.Error(), "go.mod") {
+			t.Fatalf("expected missing go.mod error, got: %v", err)
+		}
+	})
 }

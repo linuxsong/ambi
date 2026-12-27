@@ -24,6 +24,7 @@ import (
 )
 
 func TestRemoteLinuxConfigValidationAndListJSON(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// 1. Default values appear in list -json and env.
@@ -152,6 +153,7 @@ func TestRemoteLinuxConfigValidationAndListJSON(t *testing.T) {
 }
 
 func TestRemoteLinuxNativeLayerAndGUIOverride(t *testing.T) {
+	t.Parallel()
 	nativeCases := []struct {
 		file string
 		want bool
@@ -229,6 +231,7 @@ func TestRemoteLinuxNativeLayerAndGUIOverride(t *testing.T) {
 }
 
 func TestRemoteLinuxGitSnapshotIncludesUntrackedAndCleanIndex(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix git shell helpers")
 	}
@@ -903,10 +906,9 @@ func (e *fakeRemoteEnv) commitFile(rel, body string) {
 
 func (e *fakeRemoteEnv) newRunner(extraEnv ...string) (*Runner, *bytes.Buffer) {
 	e.t.Helper()
-	e.t.Setenv("PATH", e.mockBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	env := append([]string{
 		"HOME=" + e.stateDir,
-		"PATH=" + os.Getenv("PATH"),
+		"PATH=" + e.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(e.stateDir, "none"),
 		"AMBI_TEST_STATE_DIR=" + e.stateDir,
 		"AMBI_TEST_BASE=base",
@@ -929,7 +931,7 @@ func (e *fakeRemoteEnv) newRunner(extraEnv ...string) (*Runner, *bytes.Buffer) {
 	}
 	r.OS = "darwin"
 	r.remoteHooks = &remoteLinuxHooks{
-		sshBin:              "ssh",
+		sshBin:              filepath.Join(e.mockBin, "ssh"),
 		pollInterval:        10 * time.Millisecond,
 		reconnectMaxBackoff: 30 * time.Millisecond,
 		reconnectGrace:      5 * time.Second,
@@ -962,6 +964,7 @@ func latestLogDir(t *testing.T, stateDir string) string {
 }
 
 func TestRemoteLinuxFullPassPreSweepLeftoversAndLogFetch(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1047,6 +1050,7 @@ echo "[2026-12-11T00:00:00Z] sweep: summary stale_units=1 orphan_containers=1 ex
 }
 
 func TestRemoteLinuxDisconnectReconnectAndGraceExpiry(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1119,6 +1123,7 @@ func TestRemoteLinuxDisconnectReconnectAndGraceExpiry(t *testing.T) {
 }
 
 func TestRemoteLinuxConnectFailureFallbackLocalAndFail(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1194,6 +1199,7 @@ func TestRemoteLinuxConnectFailureFallbackLocalAndFail(t *testing.T) {
 }
 
 func TestRemoteLinuxTestFailureTimeoutOOMNoFallback(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1248,6 +1254,7 @@ func TestRemoteLinuxTestFailureTimeoutOOMNoFallback(t *testing.T) {
 }
 
 func TestRemoteLinuxMissingImageTriggersPrepareNoFallback(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1313,6 +1320,7 @@ func TestRemoteLinuxMissingImageTriggersPrepareNoFallback(t *testing.T) {
 }
 
 func TestRemoteLinuxPrestartConcurrencyAndEarlyAbortCleanup(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1431,6 +1439,7 @@ func TestRemoteLinuxPrestartConcurrencyAndEarlyAbortCleanup(t *testing.T) {
 }
 
 func TestRemoteLinuxNativeLayerDualArchAndFallbackDedup(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1489,6 +1498,7 @@ func TestRemoteLinuxNativeLayerDualArchAndFallbackDedup(t *testing.T) {
 }
 
 func TestRemoteLinuxProbeFailuresCollectRecoveryAndUnchangedSkip(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -1657,6 +1667,7 @@ func TestRemoteLinuxProbeFailuresCollectRecoveryAndUnchangedSkip(t *testing.T) {
 }
 
 func TestRemoteR1ValidationSanitizationAndControlPath(t *testing.T) {
+	t.Parallel()
 	// 1. Alias validation must reject user@host, ports, IPv4, IPv6 without echoing input.
 	for _, badAlias := range []string{
 		"ci@ambi-vps",
@@ -1751,6 +1762,7 @@ exit 0
 }
 
 func TestRemoteR1PlanExactPathLegacySnapshotAndWPE(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix fake remote shell environment")
 	}
@@ -1856,6 +1868,7 @@ exit 0
 }
 
 func TestRemoteR1ConcurrentSnapshotsLockCheckoutAndRefs(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix fake remote shell environment")
 	}
@@ -1941,6 +1954,7 @@ exec %q "$@" <<<"$stdin"
 }
 
 func TestRemoteR1TimeoutClassificationLockVsExecutionAndMissingRC(t *testing.T) {
+	t.Parallel()
 	// 1. Unit classification matrix for P1-3, P1-4, and OOM priority.
 	for _, tc := range []struct {
 		name      string
@@ -2036,6 +2050,7 @@ func TestRemoteR1TimeoutClassificationLockVsExecutionAndMissingRC(t *testing.T) 
 }
 
 func TestRemoteR1AmbiguousStartRecoveryAndPollErrorNotSwallowed(t *testing.T) {
+	t.Parallel()
 	// 1. parsePollOutput must reject systemctl non-zero exit codes.
 	badPoll := "__AMBI_STATE_BEGIN__\n__AMBI_SCTL_RC__=1\nLoadState=loaded\nActiveState=inactive\n__AMBI_POLL_END__\n"
 	if _, ok := parsePollOutput(badPoll, 0); ok {
@@ -2109,6 +2124,7 @@ exec %q "$@" <<<"$stdin"
 }
 
 func TestRemoteR1StepDeadlineLogFetchPreservesOutcomeAndPrestartAbort(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix fake remote shell environment")
 	}
@@ -2227,6 +2243,7 @@ func TestRemoteR1StepDeadlineLogFetchPreservesOutcomeAndPrestartAbort(t *testing
 }
 
 func TestRemoteR1NativeDepsCacheFastPathChunkUploadAndPrepareOffline(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix fake remote shell environment")
 	}
@@ -2355,6 +2372,7 @@ func TestRemoteR1NativeDepsCacheFastPathChunkUploadAndPrepareOffline(t *testing.
 }
 
 func TestRemoteR1ContainerOOMMarkerFallbackUnavailableAndLogCollision(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix fake remote shell environment")
 	}
@@ -2434,6 +2452,7 @@ exit 1
 }
 
 func TestRemoteR2PlanFlagsAliasAndSanitization(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeContainerScript := func(body string) {
 		p := filepath.Join(dir, "scripts", "linux", "container-test.sh")
@@ -2486,6 +2505,7 @@ func TestRemoteR2PlanFlagsAliasAndSanitization(t *testing.T) {
 }
 
 func TestRemoteR2SingleUnitPrepareRaceAndLogMissing(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -2549,6 +2569,7 @@ func TestRemoteR2SingleUnitPrepareRaceAndLogMissing(t *testing.T) {
 }
 
 func TestRemoteR2AmbiguousStartAndCancelPreservesTerminalOutcome(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -2693,6 +2714,7 @@ exec %q "$@" < "$stdin_tmp"
 }
 
 func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -2845,6 +2867,7 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 }
 
 func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -3095,6 +3118,7 @@ func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
 }
 
 func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -3356,6 +3380,7 @@ func waitForStartedUnit(t *testing.T, startedLog string, timeout time.Duration) 
 }
 
 func TestRemotePrestartAfterIndex(t *testing.T) {
+	t.Parallel()
 	m := DefaultManifest()
 	cases := []struct {
 		name  string
@@ -3378,6 +3403,7 @@ func TestRemotePrestartAfterIndex(t *testing.T) {
 }
 
 func TestRemotePrestartDelayedAfterLocalExclusiveSteps(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
@@ -3505,6 +3531,7 @@ func TestRemotePrestartDelayedAfterLocalExclusiveSteps(t *testing.T) {
 }
 
 func TestClassifyRemoteUnitResultExit75AfterLockAcquired(t *testing.T) {
+	t.Parallel()
 	acquired := classifyRemoteUnitResult(remotePollResult{
 		lockAcquired: true,
 		hasRC:        true,
@@ -3524,6 +3551,7 @@ func TestClassifyRemoteUnitResultExit75AfterLockAcquired(t *testing.T) {
 }
 
 func TestRemoteTaskWaitContextTimeoutUnregistersCleanup(t *testing.T) {
+	t.Parallel()
 	var cleanups cleanupStack
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -3554,6 +3582,7 @@ func TestRemoteTaskWaitContextTimeoutUnregistersCleanup(t *testing.T) {
 }
 
 func TestRemotePrestartPrepLockBusyAndRetry(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh and flock")
 	}

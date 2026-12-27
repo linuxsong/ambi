@@ -94,6 +94,7 @@ geomean,2145.181430092492,,2145.181430092492,,+0.00%,
 // disabled (NoisePct: 0), JudgeBenchCSV produces the exact four original
 // verdicts of scripts/bench-ab.sh: FAIL, NOTE, SHORT, and ALLOC1.
 func TestJudgeBenchCSVEquivalenceWithLegacy(t *testing.T) {
+	t.Parallel()
 	synthetic := `goos: darwin
 goarch: arm64
 ,base,,cand,,,
@@ -185,6 +186,7 @@ LessBytes-2,1024,0%,960,0%,-6.25%,p=0.001 n=10
 }
 
 func TestBenchBuildArgsEnableViewBuildsOnlyForHover(t *testing.T) {
+	t.Parallel()
 	for _, dir := range []string{"internal/loads/hover", "./internal/loads/hover/", "internal/loads/scroll", "ui"} {
 		want := []string{"test", "-c", "-trimpath", "-o", "bench.test"}
 		if strings.Contains(dir, "loads/hover") {
@@ -198,6 +200,7 @@ func TestBenchBuildArgsEnableViewBuildsOnlyForHover(t *testing.T) {
 }
 
 func TestNoiseGateOnSavedHighLoadAA(t *testing.T) {
+	t.Parallel()
 	frameRows, err := ParseBenchCSV(strings.NewReader(savedFrameAALoadCSV))
 	if err != nil {
 		t.Fatal(err)
@@ -297,6 +300,7 @@ func TestNoiseGateOnSavedHighLoadAA(t *testing.T) {
 }
 
 func TestNoiseGateEdgeCasesAndNeverMasksRegression(t *testing.T) {
+	t.Parallel()
 	csvData := `goos: darwin
 ,base,,cand,,,
 ,sec/op,CI,sec/op,CI,vs base,P
@@ -335,6 +339,7 @@ RealRegressionNoisy-2,0.0010,12%,0.00120,12%,+20.00%,p=0.001 n=10
 }
 
 func TestAllocationGrowthUsesCentersAfterBenchstatSignificance(t *testing.T) {
+	t.Parallel()
 	const data = `,allocs/op,CI,allocs/op,CI,vs base,P
 FromZero,0,0%,2,0%,?,p=0.000 n=10
 OneFromZero,0,0%,1,0%,?,p=0.000 n=10
@@ -361,6 +366,7 @@ NoiseBytes,1e6,0%,1000001,0%,~,p=0.500 n=10
 }
 
 func TestBenchCSVRejectsMissingSideAlongsideGoodRows(t *testing.T) {
+	t.Parallel()
 	const paired = `,sec/op,CI,sec/op,CI,vs base,P
 RenderBatchedGridWebGPUTest/batched_flat-2,1,0%,1,0%,~,p=1.000 n=10
 `
@@ -376,6 +382,7 @@ RenderBatchedGridWebGPUTest/batched_flat-2,1,0%,1,0%,~,p=1.000 n=10
 }
 
 func TestNoiseGateBeforeTimingNote(t *testing.T) {
+	t.Parallel()
 	opts := JudgeOptions{JudgeTiming: true, FailPct: 10, NotePct: 5, NoisePct: 8}
 	for _, tc := range []struct {
 		delta, baseCI, candCI string
@@ -395,6 +402,7 @@ func TestNoiseGateBeforeTimingNote(t *testing.T) {
 }
 
 func TestRenderCoverageRequiresSelectedNativeBenchmarks(t *testing.T) {
+	t.Parallel()
 	rows := []BenchRow{{Name: "RenderBatchedGridWebGPUTest/batched_flat-2", Unit: "sec/op"}}
 	if err := checkRenderCoverage(rows, "^Benchmark"); err == nil {
 		t.Fatal("simulated backend alone passed render")
@@ -415,6 +423,7 @@ func TestRenderCoverageRequiresSelectedNativeBenchmarks(t *testing.T) {
 	}
 }
 func TestSplitJudgmentSkipsTimingJudgesAllocations(t *testing.T) {
+	t.Parallel()
 	csvData := `goos: darwin
 ,base,,cand,,,
 ,sec/op,CI,sec/op,CI,vs base,P
@@ -454,6 +463,7 @@ ByteBump-2,1024,0%,2048,0%,+100.00%,p=0.001 n=10
 }
 
 func TestEvaluateTimingPreconditions(t *testing.T) {
+	t.Parallel()
 	baseNow := time.Unix(1_700_000_000, 0)
 
 	t.Run("on_battery_skips_wait", func(t *testing.T) {
@@ -621,6 +631,7 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 }
 
 func TestBenchSingleRegex(t *testing.T) {
+	t.Parallel()
 	got := benchSingleRegex("LargeTreeValueOwner/Plain/3000-2", 2)
 	want := `^BenchmarkLargeTreeValueOwner$/^Plain$/^3000$`
 	if got != want {
@@ -634,6 +645,7 @@ func TestBenchSingleRegex(t *testing.T) {
 }
 
 func TestRunBenchEndToEndBatteryAndNoiseGate(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -792,6 +804,7 @@ Demo-2,1,0%,1,0%,~,p=1.000 n=10
 }
 
 func TestSummarizeBenchTiming(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		timingFails   int
@@ -939,6 +952,7 @@ func BenchmarkDemo(b *testing.B) {
 }
 
 func TestTieredRerunCounts(t *testing.T) {
+	t.Parallel()
 	opts := JudgeOptions{
 		ShortNS:     50000,
 		CurCount:    30,
@@ -975,6 +989,7 @@ func TestTieredRerunCounts(t *testing.T) {
 }
 
 func TestHeavyProcREMatchesGoCommands(t *testing.T) {
+	t.Parallel()
 	shouldMatch := []string{
 		"/usr/local/go/bin/go test ./...",
 		"go vet ./...",
@@ -1001,6 +1016,7 @@ func TestHeavyProcREMatchesGoCommands(t *testing.T) {
 }
 
 func TestParseCompetingProcessesSkipsOwnTree(t *testing.T) {
+	t.Parallel()
 	// 100 is the agent shell wrapping bench-ab and a later go test -bench in
 	// one command line; 200 is this run; 300/301 are its own go test and test
 	// binary; 400/401 are an unrelated go test; 500 is another ambi-test run.
@@ -1028,6 +1044,7 @@ func TestParseCompetingProcessesSkipsOwnTree(t *testing.T) {
 }
 
 func TestTimingWaiterSharedBudgetAcrossStages(t *testing.T) {
+	t.Parallel()
 	cur := time.Unix(1_700_000_000, 0)
 	loads := []float64{5.0, 1.5, 4.5, 4.2, 4.1}
 	idx := 0
@@ -1070,6 +1087,7 @@ func TestTimingWaiterSharedBudgetAcrossStages(t *testing.T) {
 }
 
 func TestRunBenchDateAbsoluteWithoutBaseline(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -1154,6 +1172,7 @@ echo "single-side args: $*"
 }
 
 func TestRoundSideOrderAlternatesPairParity(t *testing.T) {
+	t.Parallel()
 	both := []string{"base", "cand"}
 	r1 := roundSideOrder(both, 1)
 	r2 := roundSideOrder(both, 2)
@@ -1174,6 +1193,7 @@ func TestRoundSideOrderAlternatesPairParity(t *testing.T) {
 }
 
 func TestParseTopCPUProcesses(t *testing.T) {
+	t.Parallel()
 	sample := strings.Join([]string{
 		"  425     1  49.7 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer",
 		"98680     1  43.9 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper",
@@ -1202,6 +1222,7 @@ func TestParseTopCPUProcesses(t *testing.T) {
 }
 
 func TestResolveBenchstatCmdCaching(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell test assumes unix executables")
 	}
@@ -1272,6 +1293,7 @@ func TestResolveBenchstatCmdCaching(t *testing.T) {
 }
 
 func TestRunBenchNoiseRoundsExtension(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("mock benchstat uses /bin/sh")
 	}
@@ -1383,6 +1405,7 @@ fi
 }
 
 func TestEffectiveAllocRounds(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		rounds, allocRounds, want int
 	}{
@@ -1401,6 +1424,7 @@ func TestEffectiveAllocRounds(t *testing.T) {
 }
 
 func TestRunBenchNonJudgingHostAndAllocOnlyFastPath(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -1710,6 +1734,7 @@ Demo-2,1,0%,2,0%,+100.00%,p=0.008 n=5
 }
 
 func TestRunBenchExclusiveLockBlockingAndWait(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -1984,6 +2009,7 @@ echo "mock benchstat"
 }
 
 func TestRunBenchExclusiveLockReleaseLine(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -2084,6 +2110,7 @@ Demo-2,1,0%,1,0%,~,p=1.000 n=10
 }
 
 func TestTimingWaiterCancelStopsWithoutAdvancingWaited(t *testing.T) {
+	t.Parallel()
 	// 1. Entry cancel.
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	cancel1()
@@ -2128,6 +2155,7 @@ func TestTimingWaiterCancelStopsWithoutAdvancingWaited(t *testing.T) {
 }
 
 func TestRunBenchWaitQuietCancelSkipsDowngrade(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("shell mock benchstat requires unix")
 	}
@@ -2189,6 +2217,7 @@ func TestRunBenchWaitQuietCancelSkipsDowngrade(t *testing.T) {
 }
 
 func TestHeavyProcREMatchesDepsAndPackObjects(t *testing.T) {
+	t.Parallel()
 	for _, cmd := range []string{
 		"/usr/local/bin/ambi-dependencies verify -components wgpu",
 		"git pack-objects --revs --thin --stdout",

@@ -915,12 +915,16 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 			sc.Rewind(m)
 		}
 	}()
-	p.paintNodeTx(sc, closeBtn, escTheme, 1, viewport, scale, tx)
+	p.paintNodeWithPrivacyTx(sc, closeBtn, escTheme, 1, viewport, scale, tx, true)
 	sc.ReleaseMark(m)
 	done = true
 }
 
 func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState) {
+	p.paintNodeWithPrivacyTx(sc, n, th, parentOpacity, viewport, scale, tx, false)
+}
+
+func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
 	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 || n.isOverlayHost() {
 		return
 	}
@@ -931,12 +935,12 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		nodeTheme = ov
 	}
 	if n.kind == kindErrorBoundary {
-		p.paintErrorBoundaryTx(sc, n, nodeTheme, parentOpacity, viewport, scale, tx)
+		p.paintErrorBoundaryTx(sc, n, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		return
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx)
+			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		}
 		return
 	}
@@ -950,6 +954,11 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	if n.kind == kindTextLink {
 		p.paintTextLinkFocusRings(sc, n, nodeTheme)
 		return
+	}
+	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
+	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
+	if enteredPrivate {
+		sc.BeginPrivate()
 	}
 	pushedLayer := false
 	if n.opacity < 1 {
@@ -966,10 +975,13 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	radii := resolvedRadii(rs, dir)
 	borderW := resolvedBorderWidths(rs, dir)
 	if rs != nil || (n.flags&flagRedacted != 0 && !n.bounds.Empty()) {
-		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii)
+		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii, scale, isPrivate)
 	}
 	if n.kind == kindCanvas {
 		p.paintCanvasNode(sc, n, nodeTheme, viewport, scale)
+		if isPrivate && canvasWouldPaint(n) {
+			sc.AddPrivateMask(toSceneRect(n.bounds))
+		}
 	}
 	pushedClip := false
 	childViewport := viewport
@@ -994,12 +1006,7 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			childViewport = visInner
 		}
 	}
-	privateRich := isPrivateRichText(n)
-	pushedRedactLayer := false
-	if privateRich && sc.ActiveMaskDepth() > 0 {
-		sc.PushLayer(scene.Layer{Opacity: 1, Scale: 1})
-		pushedRedactLayer = true
-	}
+	privateRich := isPrivate && isPrivateRichText(n)
 	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
@@ -1009,41 +1016,43 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	default:
 	}
 	if !skipChildren && len(n.children) > 0 {
-		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
+		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 	}
 	if privateRich {
 		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
-	}
-	if pushedRedactLayer {
-		sc.PopLayer()
 	}
 	if pushedClip {
 		sc.PopClip()
 	}
 	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+		ringBounds := toSceneRect(expandRect(n.bounds, focusRingWidth))
+		ringRadii := expandRadii(radii, focusRingWidth)
 		sc.AddQuad(scene.Quad{
-			Bounds:      toSceneRect(expandRect(n.bounds, focusRingWidth)),
+			Bounds:      ringBounds,
 			BorderColor: toSceneColor(nodeTheme.Focus.Resolve(nodeTheme)),
 			BorderWidth: focusRingWidth,
-			Radii:       expandRadii(radii, focusRingWidth),
+			Radii:       ringRadii,
 		})
+		if isPrivate {
+			sc.AddPrivateRoundedMask(ringBounds, ringRadii)
+		}
 	}
 	if pushedLayer {
 		sc.PopLayer()
 	}
+	if enteredPrivate {
+		sc.EndPrivate()
+	}
 }
 
-func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState) {
-	if n.flags&flagScrollable == 0 {
-		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
-		}
-		return
+func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
+	var scCold *scrollCold
+	if n.flags&flagScrollable != 0 {
+		scCold = n.scrollCold()
 	}
-	scCold := n.scrollCold()
 	if scCold == nil {
 		for _, ch := range n.children {
-			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 		}
 		return
 	}
@@ -1064,7 +1073,7 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		}
 	}
 	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 	}
 }
 
@@ -1076,12 +1085,13 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) {
 	origBounds := n.bounds
 	origClip := n.clipRect
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
-	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx)
+	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	if panicVal == nil {
 		sc.ReleaseMark(m)
 		return
@@ -1112,9 +1122,10 @@ func (p *framePipeline) paintBoundaryChildrenTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) {
 	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, th, parentOpacity, viewport, scale, tx)
+		p.paintNodeWithPrivacyTx(sc, ch, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	}
 }
 
@@ -1126,13 +1137,14 @@ func (p *framePipeline) paintBoundaryChildrenSafeTx(
 	viewport Rect,
 	scale float32,
 	tx *presentRestartState,
+	exemptPrivacy bool,
 ) (panicVal any) {
 	defer func() {
 		if r := recover(); r != nil {
 			panicVal = r
 		}
 	}()
-	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, viewport, scale, tx)
+	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	return nil
 }
 
@@ -1166,7 +1178,7 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	if pushClip {
 		sc.PushClip(toSceneRect(clipRect))
 	}
-	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx)
+	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx, false)
 	if pushClip {
 		sc.PopClip()
 	}
@@ -1340,7 +1352,29 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 	}
 }
 
-func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32) {
+func shadowMaskExtentRect(bounds Rect, sh BoxShadow, scale float32) (Rect, bool) {
+	shifted := Rect{
+		X:      bounds.X + sh.Offset.X,
+		Y:      bounds.Y + sh.Offset.Y,
+		Width:  bounds.Width,
+		Height: bounds.Height,
+	}
+	if toSceneRect(shifted).Inset(-sh.Spread).Empty() {
+		return Rect{}, false
+	}
+	const minShadowSigma = 0.2
+	sigma := max(sh.Blur*0.5, minShadowSigma/normalizeScale(scale))
+	expand := sh.Spread + 3*sigma
+	return expandRect(shifted, expand), true
+}
+
+func emitPrivateShadowMask(sc *scene.Scene, bounds Rect, sh BoxShadow, scale float32) {
+	if shRect, ok := shadowMaskExtentRect(bounds, sh, scale); ok {
+		sc.AddPrivateMask(toSceneRect(shRect))
+	}
+}
+
+func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32, scale float32, isPrivate bool) {
 	elev := resolveElevation(rs, th)
 	if elev.shadowSet {
 		sh := elev.shadow
@@ -1356,6 +1390,9 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 			Spread: sh.Spread,
 			Color:  toSceneColor(elev.shadowColor),
 		})
+		if isPrivate {
+			emitPrivateShadowMask(sc, n.bounds, sh, scale)
+		}
 	}
 	bg := elev.bg
 	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
@@ -1389,15 +1426,71 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 			q.BorderWidth = elev.innerBorderW
 		}
 		sc.AddQuad(q)
-		return
+	} else {
+		q.BorderColor = toSceneColor(borderC)
+		if allEqual4(borderW) {
+			q.BorderWidth = borderW[0]
+			sc.AddQuad(q)
+		} else {
+			sc.AddBorderQuad(q, borderW)
+		}
 	}
-	q.BorderColor = toSceneColor(borderC)
-	if allEqual4(borderW) {
-		q.BorderWidth = borderW[0]
-		sc.AddQuad(q)
-		return
+	if isPrivate {
+		sc.AddPrivateRoundedMask(toSceneRect(n.bounds), radii)
 	}
-	sc.AddBorderQuad(q, borderW)
+}
+
+func unionGlyphInkBounds(fonts *text.FontSystem, glyphs []text.Glyph, originX, baseY, invScale float32, ink Rect) (Rect, bool) {
+	if fonts == nil {
+		return ink, false
+	}
+	hit := false
+	for _, g := range glyphs {
+		x0, y0, x1, y1, ok := fonts.GlyphInkBounds(scene.GlyphKey{
+			Face:  g.Face,
+			Glyph: g.ID,
+			Size:  g.Size,
+		})
+		if !ok {
+			continue
+		}
+		gr := Rect{
+			X:      originX + (g.X+float32(x0))*invScale,
+			Y:      baseY + (g.Y+float32(y0))*invScale,
+			Width:  float32(x1-x0) * invScale,
+			Height: float32(y1-y0) * invScale,
+		}
+		ink = ink.Union(gr)
+		hit = true
+	}
+	return ink, hit
+}
+
+func accumulatePrivateLineInk(
+	fonts *text.FontSystem,
+	line *text.Line,
+	originX, contentY, baseY, lineW, invScale, fontSize float32,
+	underline UnderlineStyle,
+	ink Rect,
+) Rect {
+	if len(line.Glyphs) > 0 {
+		var hitGlyphBounds bool
+		ink, hitGlyphBounds = unionGlyphInkBounds(fonts, line.Glyphs, originX, baseY, invScale, ink)
+		topY := contentY + (line.Baseline-line.Ascent)*invScale
+		botY := contentY + (line.Baseline+line.Descent)*invScale
+		minX := originX + min(line.InkLeft, line.GlyphLeft)*invScale
+		maxX := originX + max(line.InkRight, line.GlyphRight, line.Width)*invScale
+		if !hitGlyphBounds {
+			minX = min(minX, originX)
+			maxX = max(maxX, originX+max(lineW, 0))
+		}
+		ink = ink.Union(Rect{X: minX, Y: topY, Width: max(maxX-minX, 0), Height: max(botY-topY, 0)})
+	}
+	if underline != UnderlineNone && lineW > 0 {
+		uy, uthick := textUnderlineSpan(baseY, fontSize)
+		ink = ink.Union(Rect{X: originX, Y: uy, Width: lineW, Height: uthick})
+	}
+	return ink
 }
 
 func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) Rect {
@@ -1424,6 +1517,8 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 		return Rect{}
 	}
 	invScale := 1 / scale
+	isPrivate := n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0
+	var textInk Rect
 	for i := range tc.para.Lines {
 		line := &tc.para.Lines[i]
 		lineW := line.Width * invScale
@@ -1448,6 +1543,12 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 		if tc.underline != UnderlineNone && lineW > 0 {
 			paintTextUnderline(sc, originX, baseY, lineW, tc.fontSize, tc.underline, col)
 		}
+		if isPrivate {
+			textInk = accumulatePrivateLineInk(p.fonts, line, originX, contentY, baseY, lineW, invScale, tc.fontSize, tc.underline, textInk)
+		}
+	}
+	if isPrivate && !textInk.Empty() {
+		sc.AddPrivateMask(toSceneRect(n.bounds.Union(textInk)))
 	}
 	return Rect{}
 }
@@ -1470,12 +1571,17 @@ func alignedLineOffsetX(availW, lineW float32, align Align, rtl bool) float32 {
 	}
 }
 
-func paintTextUnderline(sc *scene.Scene, x, baseY, width, fontSize float32, style UnderlineStyle, col scene.Color) {
+func textUnderlineSpan(baseY, fontSize float32) (y, thickness float32) {
 	if fontSize <= 0 || !isFinite(fontSize) {
 		fontSize = defaultFontSize
 	}
-	thickness := max(1, fontSize/14)
-	y := baseY + max(1.5, fontSize*0.12)
+	thickness = max(1, fontSize/14)
+	y = baseY + max(1.5, fontSize*0.12)
+	return y, thickness
+}
+
+func paintTextUnderline(sc *scene.Scene, x, baseY, width, fontSize float32, style UnderlineStyle, col scene.Color) {
+	y, thickness := textUnderlineSpan(baseY, fontSize)
 	switch style {
 	case UnderlineSolid:
 		sc.AddQuad(scene.Quad{

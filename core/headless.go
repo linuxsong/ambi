@@ -31,30 +31,31 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id             uint64
-	app            *App
-	plat           platform.Window
-	pipeline       *framePipeline
-	fonts          *text.FontSystem
-	active         bool
-	hidden         bool
-	closed         bool
-	headless       bool
-	hideGen        uint64
-	onNeedsFrame   atomic.Pointer[func()]
-	input          inputRouter
-	cursor         windowCursorState
-	meta           windowMeta
-	env            *windowEnvValues
-	pendingInsets  *WindowInsets
-	focus          focusState
-	timers         timerQueue
-	async          windowAsyncState
-	closeSelf      func()
-	errLedger      errorLedger
-	mountedActions map[string]windowAction
-	announcements  []Announcement
-	scroll         scrollWindowState
+	id              uint64
+	app             *App
+	plat            platform.Window
+	pipeline        *framePipeline
+	fonts           *text.FontSystem
+	offscreenRaster corebridge.OffscreenRasterizer
+	active          bool
+	hidden          bool
+	closed          bool
+	headless        bool
+	hideGen         uint64
+	onNeedsFrame    atomic.Pointer[func()]
+	input           inputRouter
+	cursor          windowCursorState
+	meta            windowMeta
+	env             *windowEnvValues
+	pendingInsets   *WindowInsets
+	focus           focusState
+	timers          timerQueue
+	async           windowAsyncState
+	closeSelf       func()
+	errLedger       errorLedger
+	mountedActions  map[string]windowAction
+	announcements   []Announcement
+	scroll          scrollWindowState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -666,6 +667,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
+	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}

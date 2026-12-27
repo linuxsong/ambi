@@ -1,13 +1,10 @@
 package core
 
 import (
-	"image"
-	"math"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/scene"
-	"github.com/linuxsong/ambi/internal/swrender"
 )
 
 func TestElevationVisualConstantsAndFormulasGolden(t *testing.T) {
@@ -193,49 +190,14 @@ func TestResolveElevationThreeTierSurfacesAndStaticSemanticShadow(t *testing.T) 
 	}
 }
 
-func renderTreePixels(t *testing.T, app *App, root Element, w, h float32) (*image.RGBA, *scene.Scene, *treeStore) {
-	t.Helper()
+func renderElevationScene(app *App, root Element, w, h float32) (*scene.Scene, *treeStore) {
 	tree := newTreeStore(app)
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(root, w, h, 1)
-	sc := pipe.render.presentedScene()
-	img, err := swrender.New().RenderImage(sc, nil)
-	if err != nil {
-		t.Fatalf("swrender.RenderImage: %v", err)
-	}
-	return img, sc, tree
+	return pipe.render.presentedScene(), tree
 }
 
-func rgbaDiffMax(a, b [4]uint8) int {
-	m := 0
-	for i := range 4 {
-		d := int(a[i]) - int(b[i])
-		if d < 0 {
-			d = -d
-		}
-		if d > m {
-			m = d
-		}
-	}
-	return m
-}
-
-func resolvedToPremulRGBA(c ResolvedColor) [4]uint8 {
-	a := clamp01Finite(c.A)
-	return [4]uint8{
-		uint8(math.Round(float64(clamp01Finite(c.R)*a) * 255)),
-		uint8(math.Round(float64(clamp01Finite(c.G)*a) * 255)),
-		uint8(math.Round(float64(clamp01Finite(c.B)*a) * 255)),
-		uint8(math.Round(float64(a) * 255)),
-	}
-}
-
-func pixelAt(img *image.RGBA, x, y int) [4]uint8 {
-	off := img.PixOffset(x, y)
-	return [4]uint8{img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3]}
-}
-
-func TestResolveElevationHighContrastBordersTransparentAndSheetSwrenderPixels(t *testing.T) {
+func TestResolveElevationHighContrastPathsAndSceneShadows(t *testing.T) {
 	t.Parallel()
 
 	// 1. All 5 paths of firstOpaqueResolved under HighContrast.
@@ -280,7 +242,10 @@ func TestResolveElevationHighContrastBordersTransparentAndSheetSwrenderPixels(t 
 		t.Fatalf("HC both transparent mismatch: %+v", e)
 	}
 
-	// 2. swrender pixel verification: dark tonalLift + precomposited highlight + shadow + 0 px layout delta across themes.
+	// 2. Scene shadow counts and 0 px layout delta across Dark, Light, and HighContrast themes.
+	// Black-box raster pixel assertions for Elevation (tonalLift, precomposited highlight,
+	// shadow pixels, transparent background + HC, and Sheet border suppression) live in
+	// dev/elevation_screenshot_test.go per ADR-128 Q3 (core tests must not import swrender).
 	cardStyle := NewStyle().Absolute().Left(40).Top(30).Width(80).Height(50).Elevation(ElevationModal).Build()
 	buildCard := func() Element {
 		return Div().Style(NewStyle().Width(200).Height(140).Build()).Child(
@@ -289,34 +254,16 @@ func TestResolveElevationHighContrastBordersTransparentAndSheetSwrenderPixels(t 
 	}
 
 	appDark := NewApp()
-	dark := DarkTheme()
-	appDark.SetTheme(dark)
-	imgDark, scDark, treeDark := renderTreePixels(t, appDark, buildCard(), 200, 140)
+	appDark.SetTheme(DarkTheme())
+	scDark, treeDark := renderElevationScene(appDark, buildCard(), 200, 140)
 	darkBounds := findNodeByID(treeDark.rootNode(), "card").bounds
-
-	wantSurf := tonalLift(dark.Surface.Resolve(dark), 0.06)
-	wantEdge := blendColorOver(ResolvedColor{R: 1, G: 1, B: 1, A: 0.12}, wantSurf)
-	centerPx := pixelAt(imgDark, 80, 55)
-	edgePx := pixelAt(imgDark, 40, 55)
-	shadowPx := pixelAt(imgDark, 80, 92) // below bottom edge (y=80), inside dark Modal shadow
-	darkBgPx := resolvedToPremulRGBA(dark.Background.Resolve(dark))
 	if len(scDark.Shadows) != 1 {
 		t.Fatalf("dark Modal scene shadows = %d, want 1", len(scDark.Shadows))
 	}
-	if d := rgbaDiffMax(centerPx, resolvedToPremulRGBA(wantSurf)); d > 2 {
-		t.Fatalf("dark Modal center pixel = %v, want ~%v", centerPx, resolvedToPremulRGBA(wantSurf))
-	}
-	if d := rgbaDiffMax(edgePx, resolvedToPremulRGBA(wantEdge)); d > 2 {
-		t.Fatalf("dark Modal 1px highlight edge pixel = %v, want ~%v", edgePx, resolvedToPremulRGBA(wantEdge))
-	}
-	if shadowPx[0] >= darkBgPx[0] || shadowPx[1] >= darkBgPx[1] || shadowPx[2] >= darkBgPx[2] {
-		t.Fatalf("expected darkened shadow pixel below dark Modal card: got %v vs bg %v", shadowPx, darkBgPx)
-	}
 
-	// Switch to Light and HighContrast: 0 px layout delta; HC has 0 shadows, pure bg outside, and opaque BorderStrong edge.
 	appLight := NewApp()
 	appLight.SetTheme(LightTheme())
-	_, scLight, treeLight := renderTreePixels(t, appLight, buildCard(), 200, 140)
+	scLight, treeLight := renderElevationScene(appLight, buildCard(), 200, 140)
 	if got := findNodeByID(treeLight.rootNode(), "card").bounds; got != darkBounds {
 		t.Fatalf("light vs dark card layout jitter: light=%+v dark=%+v", got, darkBounds)
 	}
@@ -329,68 +276,12 @@ func TestResolveElevationHighContrastBordersTransparentAndSheetSwrenderPixels(t 
 	hc.HighContrast = true
 	hc.BorderStrong = RGB(0xff0000)
 	appHC.SetTheme(hc)
-	imgHC, scHC, treeHC := renderTreePixels(t, appHC, buildCard(), 200, 140)
+	scHC, treeHC := renderElevationScene(appHC, buildCard(), 200, 140)
 	if got := findNodeByID(treeHC.rootNode(), "card").bounds; got != darkBounds {
 		t.Fatalf("HC vs dark card layout jitter: hc=%+v dark=%+v", got, darkBounds)
 	}
 	if len(scHC.Shadows) != 0 {
 		t.Fatalf("HC must emit 0 shadows, got %d", len(scHC.Shadows))
-	}
-	if d := rgbaDiffMax(pixelAt(imgHC, 40, 55), resolvedToPremulRGBA(RGB(0xff0000).Resolve(nil))); d > 2 {
-		t.Fatalf("HC edge pixel = %v, want opaque red BorderStrong", pixelAt(imgHC, 40, 55))
-	}
-	hcBgPx := resolvedToPremulRGBA(hc.Background.Resolve(hc))
-	if d := rgbaDiffMax(pixelAt(imgHC, 80, 92), hcBgPx); d > 1 {
-		t.Fatalf("HC outside pixel = %v, want pure background %v (zero shadow)", pixelAt(imgHC, 80, 92), hcBgPx)
-	}
-
-	// HighContrast translucent fallback border precomposites over surface.
-	appHCSemi := NewApp()
-	appHCSemi.SetTheme(hcBothSemi)
-	imgHCSemi, _, _ := renderTreePixels(t, appHCSemi, buildCard(), 200, 140)
-	wantSemiEdge := blendColorOver(hcBothSemi.BorderStrong.Resolve(hcBothSemi), hcBothSemi.Surface.Resolve(hcBothSemi))
-	if d := rgbaDiffMax(pixelAt(imgHCSemi, 40, 55), resolvedToPremulRGBA(wantSemiEdge)); d > 2 {
-		t.Fatalf("HC translucent edge pixel = %v, want precomposited ~%v", pixelAt(imgHCSemi, 40, 55), resolvedToPremulRGBA(wantSemiEdge))
-	}
-
-	// 3. Background(Transparent).Elevation(Floating) must not early-return; emits 1px inner border.
-	transCard := Div().Style(NewStyle().Width(120).Height(120).Build()).Child(
-		Div().Style(NewStyle().Absolute().Left(20).Top(20).Width(60).Height(40).
-			Background(Transparent).Elevation(ElevationFloating).Build()),
-	)
-	imgTransHC, _, _ := renderTreePixels(t, appHC, transCard, 120, 120)
-	if d := rgbaDiffMax(pixelAt(imgTransHC, 20, 40), resolvedToPremulRGBA(RGB(0xff0000).Resolve(nil))); d > 2 {
-		t.Fatalf("transparent background + HC elevation edge was dropped (early-return bug): got %v want red", pixelAt(imgTransHC, 20, 40))
-	}
-	if d := rgbaDiffMax(pixelAt(imgTransHC, 50, 40), hcBgPx); d > 1 {
-		t.Fatalf("transparent background interior should expose window bg %v, got %v", hcBgPx, pixelAt(imgTransHC, 50, 40))
-	}
-
-	// 4. Single-edge Sheet border suppresses derived inner border; BorderWidth(0) & transparent border do NOT.
-	sheetRoot := Div().Style(NewStyle().Width(160).Height(120).Build()).Child(
-		Div().Style(NewStyle().Absolute().Left(20).Top(20).Width(80).Height(50).
-			BorderLeftWidth(1).BorderColor(RGB(0x00ff00)).Elevation(ElevationModal).Build()),
-	)
-	imgSheet, _, _ := renderTreePixels(t, appDark, sheetRoot, 160, 120)
-	if d := rgbaDiffMax(pixelAt(imgSheet, 20, 45), resolvedToPremulRGBA(RGB(0x00ff00).Resolve(nil))); d > 2 {
-		t.Fatalf("Sheet left edge pixel = %v, want green", pixelAt(imgSheet, 20, 45))
-	}
-	if d := rgbaDiffMax(pixelAt(imgSheet, 99, 45), resolvedToPremulRGBA(wantSurf)); d > 2 {
-		t.Fatalf("Sheet right edge must suppress inner border and match surface %v, got %v",
-			resolvedToPremulRGBA(wantSurf), pixelAt(imgSheet, 99, 45))
-	}
-
-	for _, tc := range []struct {
-		name  string
-		style Style
-	}{
-		{"BorderWidthZero", NewStyle().Absolute().Left(20).Top(20).Width(60).Height(40).BorderWidth(0).BorderColor(RGB(0x00ff00)).Elevation(ElevationModal).Build()},
-		{"TransparentBorder", NewStyle().Absolute().Left(20).Top(20).Width(60).Height(40).Border(1, Transparent).Elevation(ElevationModal).Build()},
-	} {
-		img, _, _ := renderTreePixels(t, appDark, Div().Style(NewStyle().Width(120).Height(100).Build()).Child(Div().Style(tc.style)), 120, 100)
-		if d := rgbaDiffMax(pixelAt(img, 20, 40), resolvedToPremulRGBA(wantEdge)); d > 2 {
-			t.Fatalf("%s must NOT suppress derived inner border: got %v want ~%v", tc.name, pixelAt(img, 20, 40), resolvedToPremulRGBA(wantEdge))
-		}
 	}
 }
 

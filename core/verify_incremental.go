@@ -3092,19 +3092,23 @@ func scenesEqual(a, b *scene.Scene) error {
 		}
 		return nil
 	}
-	if a.ClipDepth() != 0 || a.LayerDepth() != 0 || b.ClipDepth() != 0 || b.LayerDepth() != 0 {
-		return mismatchf("scene stack depth non-zero: main=(%d,%d) ref=(%d,%d)", a.ClipDepth(), a.LayerDepth(), b.ClipDepth(), b.LayerDepth())
+	if a.ClipDepth() != 0 || a.LayerDepth() != 0 || a.PrivateDepth() != 0 ||
+		b.ClipDepth() != 0 || b.LayerDepth() != 0 || b.PrivateDepth() != 0 {
+		return mismatchf("scene stack depth non-zero: main=(%d,%d,%d) ref=(%d,%d,%d)",
+			a.ClipDepth(), a.LayerDepth(), a.PrivateDepth(),
+			b.ClipDepth(), b.LayerDepth(), b.PrivateDepth())
 	}
 	if a.Width != b.Width || a.Height != b.Height ||
 		!sceneColorEqual(a.Clear, b.Clear) ||
 		!sceneTransformEqual(a.Transform(), b.Transform()) ||
-		a.HasRedaction() != b.HasRedaction() {
-		return mismatchf("scene header mismatch: main=(%dx%d %+v %+v redact=%v) ref=(%dx%d %+v %+v redact=%v)",
-			a.Width, a.Height, a.Clear, a.Transform(), a.HasRedaction(),
-			b.Width, b.Height, b.Clear, b.Transform(), b.HasRedaction())
+		a.HasRedaction() != b.HasRedaction() ||
+		a.HasHostPrivate() != b.HasHostPrivate() {
+		return mismatchf("scene header mismatch: main=(%dx%d %+v %+v redact=%v hostPriv=%v) ref=(%dx%d %+v %+v redact=%v hostPriv=%v)",
+			a.Width, a.Height, a.Clear, a.Transform(), a.HasRedaction(), a.HasHostPrivate(),
+			b.Width, b.Height, b.Clear, b.Transform(), b.HasRedaction(), b.HasHostPrivate())
 	}
-	if !slices.Equal(a.Cmds, b.Cmds) {
-		return mismatchf("scene Cmds mismatch: main=%d ref=%d", len(a.Cmds), len(b.Cmds))
+	if !slices.Equal(a.Cmds, b.Cmds) || !a.CmdPrivacyEqual(b) {
+		return mismatchf("scene Cmds/privacy mismatch: main=%d ref=%d", len(a.Cmds), len(b.Cmds))
 	}
 	if err := compareSceneQuads(a, b); err != nil {
 		return err

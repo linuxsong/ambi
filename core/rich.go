@@ -1203,14 +1203,7 @@ func emitPrivateRichRedact(sc *scene.Scene, redactLogical Rect) {
 	if clipped.Empty() {
 		return
 	}
-	xf := sc.Transform()
-	defer sc.SetTransform(xf)
-	sc.SetTransform(scene.Identity)
-	sc.AddQuad(scene.Quad{
-		Bounds: xf.Rect(toSceneRect(clipped)).Inset(-1),
-		Fill:   scene.Color{A: 0},
-		Redact: true,
-	})
+	sc.AddPrivateMask(toSceneRect(clipped))
 }
 
 func (p *framePipeline) paintRichTextNode(
@@ -1231,9 +1224,13 @@ func (p *framePipeline) paintRichTextNode(
 	// Pass 2: paint glyphs (with per-size greeking) and decorations line by line.
 	focusVis := p.focusVisible()
 	xfScale := sc.Transform().Scale
+	var privateFonts *text.FontSystem
+	if sc.PrivateDepth() > 0 {
+		privateFonts = p.fonts
+	}
 	for li := range tc.para.Lines {
 		line := &tc.para.Lines[li]
-		lineExt := paintRichLine(sc, n, tc, line, contentX, contentY, availW, invScale, xfScale, visClip, focusVis)
+		lineExt := paintRichLine(sc, n, tc, line, contentX, contentY, availW, invScale, xfScale, visClip, focusVis, privateFonts)
 		extent = extent.Union(lineExt)
 	}
 	return extent
@@ -1426,6 +1423,7 @@ func paintRichGlyphSlice(
 	col scene.Color,
 	ul UnderlineStyle,
 	strike bool,
+	privateFonts *text.FontSystem,
 ) Rect {
 	logicalSize := glyphLogicalSize(slice[0].Size, invScale, hostFontSize)
 	clipMargin := max(logicalSize, (line.Ascent+line.Descent)*invScale)
@@ -1460,6 +1458,9 @@ func paintRichGlyphSlice(
 	inkY0 := min(lineTop, baseY-line.Ascent*invScale)
 	inkY1 := max(lineTop+lineH, baseY+line.Descent*invScale)
 	extent := Rect{X: inkX0, Y: inkY0, Width: max(inkX1-inkX0, 0), Height: max(inkY1-inkY0, 0)}
+	if privateFonts != nil {
+		extent, _ = unionGlyphInkBounds(privateFonts, slice, originX, baseY, invScale, extent)
+	}
 
 	if ul == UnderlineNone && !strike {
 		return extent
@@ -1549,6 +1550,7 @@ func paintRichLine(
 	contentX, contentY, availW, invScale, xfScale float32,
 	visClip Rect,
 	focusVis bool,
+	privateFonts *text.FontSystem,
 ) Rect {
 	if len(line.Glyphs) == 0 {
 		return Rect{}
@@ -1580,7 +1582,7 @@ func paintRichLine(
 		if greek0 {
 			extent = extent.Union(paintRichGreekSlice(sc, slice, originX, baseY, invScale, sz0, col))
 		} else {
-			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, tc.fontSize, visClip, col, ul, strike))
+			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, tc.fontSize, visClip, col, ul, strike, privateFonts))
 		}
 	}
 	return extent

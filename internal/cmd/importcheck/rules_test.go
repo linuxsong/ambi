@@ -1668,6 +1668,159 @@ func TestChartAllowsTestOnlyReflect(t *testing.T) {
 	}
 }
 
+func TestSwscreenshotQ3RulesMatrix(t *testing.T) {
+	linux := target{goos: "linux", goarch: "amd64"}
+	defSpec := loadSpec{target: linux, cgoEnabled: "0"}
+	devSpec := loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "dev_allows_swscreenshot",
+			spec: defSpec,
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/dev",
+				Imports:      []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver", modPrefix + "/internal/swscreenshot"},
+				XTestImports: []string{modPrefix + "/internal/swscreenshot", modPrefix + "/internal/testexcl"},
+			},
+		},
+		{
+			name: "swscreenshot_allows_stdlib_scene_swrender_and_self",
+			spec: defSpec,
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/swscreenshot",
+				Imports:      []string{"errors", "image", "reflect", modPrefix + "/internal/scene", modPrefix + "/internal/swrender"},
+				TestImports:  []string{"testing", modPrefix + "/internal/scene"},
+				XTestImports: []string{"testing", modPrefix + "/internal/swscreenshot"},
+			},
+		},
+		{
+			name:     "swscreenshot_rejects_corebridge",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swscreenshot", Imports: []string{modPrefix + "/internal/corebridge"}},
+			wantFail: true,
+			wantSub:  "swscreenshot uses stdlib, internal/scene and internal/swrender only",
+		},
+		{
+			name:     "swscreenshot_test_rejects_core",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swscreenshot", TestImports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "swscreenshot uses stdlib, internal/scene and internal/swrender only",
+		},
+		{
+			name:     "swscreenshot_rejects_dev",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swscreenshot", Imports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "swscreenshot uses stdlib, internal/scene and internal/swrender only",
+		},
+		{
+			name:     "core_default_rejects_direct_swrender",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/swrender"}},
+			wantFail: true,
+			wantSub:  "core must not directly or transitively depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)",
+		},
+		{
+			name:     "core_default_rejects_transitive_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "core must not directly or transitively depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)",
+		},
+		{
+			name:     "core_dev_tag_rejects_transitive_swrender",
+			spec:     devSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{modPrefix + "/internal/swrender"}},
+			wantFail: true,
+			wantSub:  "core must not directly or transitively depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)",
+		},
+		{
+			name:     "core_test_direct_rejects_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestImports: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)",
+		},
+		{
+			name:     "core_test_transitive_rejects_swrender",
+			spec:     devSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestDeps: []string{modPrefix + "/internal/swrender"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on internal/swrender or internal/swscreenshot (ADR-128 Q3)",
+		},
+		{
+			name:     "widgets_rejects_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "only dev may import internal/swscreenshot",
+		},
+		{
+			name:     "desktop_test_rejects_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/desktop", XTestImports: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "only dev tests may import internal/swscreenshot",
+		},
+		{
+			name:     "agentserver_rejects_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/agentserver", Imports: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "only dev may import internal/swscreenshot",
+		},
+		{
+			name:     "corebridge_rejects_swscreenshot",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/corebridge", Imports: []string{modPrefix + "/internal/swscreenshot"}},
+			wantFail: true,
+			wantSub:  "only dev may import internal/swscreenshot",
+		},
+		{
+			name:     "dev_rejects_unlisted_internal_with_updated_msg",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", Imports: []string{modPrefix + "/internal/swrender"}},
+			wantFail: true,
+			wantSub:  "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals",
+		},
+		{
+			name:     "core_adr123_rule_text_preserved",
+			spec:     defSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestDeps: []string{"net/http"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on net/http or crypto/tls (ADR-123 §5)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if !tc.wantFail {
+				if len(got) > 0 {
+					t.Fatalf("expected no violations, got %+v", got)
+				}
+				return
+			}
+			if len(got) == 0 {
+				t.Fatalf("expected violation containing %q, got none", tc.wantSub)
+			}
+			for _, v := range got {
+				if strings.Contains(v.rule, tc.wantSub) {
+					return
+				}
+			}
+			t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+		})
+	}
+}
+
 func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 	shaPkg := modPrefix + "/internal/sha256"
 	darwin := target{goos: "darwin", goarch: "arm64"}

@@ -2054,6 +2054,8 @@ function assertHit(scriptCov, fileSource, label, snippet, scopeAnchor, innerTarg
   return minCount;
 }
 
+const useExternalV8Cov = Boolean(process.env.NODE_V8_COVERAGE);
+
 async function testAssertHitRejectsDeadInnerBranch() {
   const src = `function synthetic(flag) { if (flag) { return 1; } return null; }`;
   const fakeCov = {
@@ -2069,6 +2071,7 @@ async function testAssertHitRejectsDeadInnerBranch() {
     /D3612 coverage miss/,
   );
 
+  if (useExternalV8Cov) return;
   const deadSrc = `export function liveDead(flag) { if (flag) { return 1; } return null; }\n`;
   const deadURL = "data:text/javascript;base64," + Buffer.from(deadSrc).toString("base64");
   const session = new inspector.Session();
@@ -3187,136 +3190,6 @@ async function testAriaLayerAndFocusArbiter4A1(hostMod, workerMod) {
   const { createHostController } = hostMod;
   const { createWorkerRuntime } = workerMod;
 
-  // Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
-  function makeRichEl(tag, ownerDoc) {
-    const attrs = new Map();
-    const children = [];
-    const childNodes = [];
-    const target = makeFakeTarget();
-    const setOrderLog = [];
-    let minV = "";
-    let maxV = "";
-    let stepV = "";
-    let valV = "";
-    const el = {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      nodeName: tag.toUpperCase(),
-      type: "",
-      id: "",
-      className: "",
-      hidden: false,
-      inert: false,
-      tabIndex: 0,
-      textContent: "",
-      style: {},
-      parentNode: null,
-      children,
-      childNodes,
-      removed: false,
-      focused: false,
-      isConnected: true,
-      _setOrder: setOrderLog,
-      get firstChild() { return childNodes[0] ?? null; },
-      get nextSibling() {
-        if (!el.parentNode) return null;
-        const idx = el.parentNode.childNodes.indexOf(el);
-        return idx >= 0 ? (el.parentNode.childNodes[idx + 1] ?? null) : null;
-      },
-      get min() { return minV; },
-      set min(v) { minV = String(v); setOrderLog.push("min"); },
-      get max() { return maxV; },
-      set max(v) { maxV = String(v); setOrderLog.push("max"); },
-      get step() { return stepV; },
-      set step(v) { stepV = String(v); setOrderLog.push("step:" + v); },
-      get value() { return valV; },
-      set value(v) { valV = String(v); setOrderLog.push("value"); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.get(k); },
-      removeAttribute(k) { attrs.delete(k); },
-      hasAttribute(k) { return attrs.has(k); },
-      appendChild(child) {
-        if (child.parentNode && child.parentNode !== el) {
-          child.parentNode.removeChild(child);
-        }
-        const nIdx = childNodes.indexOf(child);
-        if (nIdx >= 0) childNodes.splice(nIdx, 1);
-        childNodes.push(child);
-        if (child.nodeType === 1) {
-          const idx = children.indexOf(child);
-          if (idx >= 0) children.splice(idx, 1);
-          children.push(child);
-        }
-        child.parentNode = el;
-        child.isConnected = el.isConnected;
-        return child;
-      },
-      insertBefore(child, ref) {
-        if (child.parentNode) {
-          child.parentNode.removeChild(child);
-        }
-        const nRefIdx = ref ? childNodes.indexOf(ref) : -1;
-        if (nRefIdx >= 0) childNodes.splice(nRefIdx, 0, child);
-        else childNodes.push(child);
-        if (child.nodeType === 1) {
-          const refElIdx = ref && ref.nodeType === 1 ? children.indexOf(ref) : -1;
-          if (refElIdx >= 0) children.splice(refElIdx, 0, child);
-          else children.push(child);
-        }
-        child.parentNode = el;
-        child.isConnected = el.isConnected;
-        return child;
-      },
-      removeChild(child) {
-        const nIdx = childNodes.indexOf(child);
-        if (nIdx >= 0) childNodes.splice(nIdx, 1);
-        if (child.nodeType === 1) {
-          const idx = children.indexOf(child);
-          if (idx >= 0) children.splice(idx, 1);
-        }
-        if (child.parentNode === el) child.parentNode = null;
-        child.isConnected = false;
-        return child;
-      },
-      replaceWith(next) {
-        if (el.parentNode) {
-          el.parentNode.insertBefore(next, el);
-          el.parentNode.removeChild(el);
-        }
-        el.removed = true;
-      },
-      remove() {
-        if (el.parentNode) el.parentNode.removeChild(el);
-        el.removed = true;
-        el.isConnected = false;
-      },
-      focus() {
-        el.focused = true;
-        if (ownerDoc) ownerDoc.activeElement = el;
-      },
-      getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
-      transferControlToOffscreen() { return { __offscreen: true }; },
-      addEventListener: target.addEventListener.bind(target),
-      emit: target.emit.bind(target),
-      listenerCount: target.listenerCount.bind(target),
-    };
-    return el;
-  }
-
-  function makeTextNode(text) {
-    const tn = {
-      nodeType: 3,
-      nodeValue: String(text),
-      parentNode: null,
-      isConnected: true,
-      remove() {
-        if (tn.parentNode) tn.parentNode.removeChild(tn);
-        tn.isConnected = false;
-      },
-    };
-    return tn;
-  }
-
   let docFocused = true;
   const winTarget = makeFakeTarget();
   const docTarget = makeFakeTarget();
@@ -4312,6 +4185,275 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   cCtrl.finalize(0, "");
 }
 
+// Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
+function makeRichEl(tag, ownerDoc) {
+  const attrs = new Map();
+  const children = [];
+  const childNodes = [];
+  const target = makeFakeTarget();
+  const setOrderLog = [];
+  let minV = "";
+  let maxV = "";
+  let stepV = "";
+  let valV = "";
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    nodeName: tag.toUpperCase(),
+    type: "",
+    id: "",
+    className: "",
+    hidden: false,
+    inert: false,
+    tabIndex: 0,
+    textContent: "",
+    style: {},
+    parentNode: null,
+    children,
+    childNodes,
+    removed: false,
+    focused: false,
+    isConnected: true,
+    _setOrder: setOrderLog,
+    get firstChild() { return childNodes[0] ?? null; },
+    get nextSibling() {
+      if (!el.parentNode) return null;
+      const idx = el.parentNode.childNodes.indexOf(el);
+      return idx >= 0 ? (el.parentNode.childNodes[idx + 1] ?? null) : null;
+    },
+    get min() { return minV; },
+    set min(v) { minV = String(v); setOrderLog.push("min"); },
+    get max() { return maxV; },
+    set max(v) { maxV = String(v); setOrderLog.push("max"); },
+    get step() { return stepV; },
+    set step(v) { stepV = String(v); setOrderLog.push("step:" + v); },
+    get value() { return valV; },
+    set value(v) { valV = String(v); setOrderLog.push("value"); },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode !== el) {
+        child.parentNode.removeChild(child);
+      }
+      const nIdx = childNodes.indexOf(child);
+      if (nIdx >= 0) childNodes.splice(nIdx, 1);
+      childNodes.push(child);
+      if (child.nodeType === 1) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        children.push(child);
+      }
+      child.parentNode = el;
+      child.isConnected = el.isConnected;
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) {
+        child.parentNode.removeChild(child);
+      }
+      const nRefIdx = ref ? childNodes.indexOf(ref) : -1;
+      if (nRefIdx >= 0) childNodes.splice(nRefIdx, 0, child);
+      else childNodes.push(child);
+      if (child.nodeType === 1) {
+        const refElIdx = ref && ref.nodeType === 1 ? children.indexOf(ref) : -1;
+        if (refElIdx >= 0) children.splice(refElIdx, 0, child);
+        else children.push(child);
+      }
+      child.parentNode = el;
+      child.isConnected = el.isConnected;
+      return child;
+    },
+    removeChild(child) {
+      const nIdx = childNodes.indexOf(child);
+      if (nIdx >= 0) childNodes.splice(nIdx, 1);
+      if (child.nodeType === 1) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+      }
+      if (child.parentNode === el) child.parentNode = null;
+      child.isConnected = false;
+      return child;
+    },
+    replaceWith(next) {
+      if (el.parentNode) {
+        el.parentNode.insertBefore(next, el);
+        el.parentNode.removeChild(el);
+      }
+      el.removed = true;
+    },
+    remove() {
+      if (el.parentNode) el.parentNode.removeChild(el);
+      el.removed = true;
+      el.isConnected = false;
+    },
+    focus() {
+      el.focused = true;
+      if (ownerDoc) ownerDoc.activeElement = el;
+    },
+    getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
+    transferControlToOffscreen() { return { __offscreen: true }; },
+    addEventListener: target.addEventListener.bind(target),
+    emit: target.emit.bind(target),
+    listenerCount: target.listenerCount.bind(target),
+  };
+  return el;
+}
+
+function makeTextNode(text) {
+  const tn = {
+    nodeType: 3,
+    nodeValue: String(text),
+    parentNode: null,
+    isConnected: true,
+    remove() {
+      if (tn.parentNode) tn.parentNode.removeChild(tn);
+      tn.isConnected = false;
+    },
+  };
+  return tn;
+}
+
+async function testHostRelationProjection(mod) {
+  const { createHostController } = mod;
+  const winT = makeFakeTarget();
+  const docT = makeFakeTarget();
+  const body = makeRichEl("body");
+  const canvas = makeRichEl("canvas");
+  body.appendChild(canvas);
+  let workerRef = null;
+  const doc = {
+    body,
+    activeElement: canvas,
+    visibilityState: "visible",
+    hasFocus: () => true,
+    addEventListener: docT.addEventListener.bind(docT),
+    createTextNode: makeTextNode,
+    createElement(tag) {
+      const el = makeRichEl(tag);
+      el.focus = () => { el.focused = true; doc.activeElement = el; };
+      return el;
+    },
+  };
+  canvas.focus = () => { canvas.focused = true; doc.activeElement = canvas; };
+  const ctrl = createHostController({
+    win: { innerWidth: 640, innerHeight: 480, devicePixelRatio: 1, matchMedia: () => null, addEventListener: winT.addEventListener.bind(winT) },
+    doc, canvas, container: body, isMac: false, forceTextarea: true, createResizeObserver: null,
+    createWorker: () => {
+      workerRef = { onmessage: null, onerror: null, postMessage() {}, terminate() {} };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  body.children.find((e) => e.className === "ambi-ax-sentinel").emit("click", {});
+  const ariaLayer = body.children.find((e) => e.className === "ambi-aria-layer");
+  assert.ok(ariaLayer, "missing ariaLayer for relation projection test");
+
+  // Step 1: non-array omitted fields + array relation IDs write aria-labelledby/aria-describedby.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 1, fullReset: true, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 0,
+      upserts: [
+        { id: 2, parentID: 0, tag: "div", role: "", text: "Username", winX: 0, winY: 0, w: 40, h: 16, actionEpoch: 0, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 3, parentID: 0, tag: "div", role: "", text: "Required", winX: 0, winY: 20, w: 40, h: 16, actionEpoch: 0, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  const el2 = ariaLayer.children[0];
+  const el3 = ariaLayer.children[1];
+  const el10 = ariaLayer.children[2];
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(el10.getAttribute("aria-describedby"), el3.id);
+
+  // Step 2: editHost mirrors relation attrs & suppressPlaceholder clears placeholder attrs.
+  workerRef.onmessage({
+    data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, textBridgeNodeID: 10, textBridgeLinkSeq: 1, x: 0, y: 40, w: 120, h: 24, caretX: 0, caretY: 40, caretH: 18 },
+  });
+  const editHost = body.children.find((e) => e.tagName === "TEXTAREA" || e.tagName === "INPUT");
+  assert.ok(editHost, "missing editHost in relation projection test");
+  assert.equal(editHost.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(editHost.getAttribute("aria-describedby"), el3.id);
+  assert.equal(el10.hasAttribute("aria-labelledby"), false);
+  assert.equal(el10.hasAttribute("aria-describedby"), false);
+
+  // Dynamic clear on linked editHost removes mirrored relation attrs.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 2, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 10, textBridgeLinkSeq: 1,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(editHost.hasAttribute("aria-labelledby"), false);
+  assert.equal(editHost.hasAttribute("aria-describedby"), false);
+
+  // Re-bind then deactivate editHost -> clearHostMirror clears host, restorePlaceholder restores el10.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 3, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 10, textBridgeLinkSeq: 1,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(editHost.getAttribute("aria-labelledby"), el2.id);
+  workerRef.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 2, textBridgeNodeID: 0, textBridgeLinkSeq: 2, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(editHost.hasAttribute("aria-labelledby"), false);
+  assert.equal(editHost.hasAttribute("aria-describedby"), false);
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(el10.getAttribute("aria-describedby"), el3.id);
+
+  // Step 3: empty arrays clear attrs; role="none" strips all 5 relation attrs via clearRelationAttrs.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 4, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(el10.hasAttribute("aria-labelledby"), false);
+  assert.equal(el10.hasAttribute("aria-describedby"), false);
+
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 5, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [2], ownsIDs: [2], controlsIDs: [2], activeDescID: 2, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 6, fullReset: false, focusNodeID: 0, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "none", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  for (const attr of ["aria-owns", "aria-controls", "aria-activedescendant", "aria-labelledby", "aria-describedby"]) {
+    assert.equal(el10.hasAttribute(attr), false, `role=none kept ${attr}`);
+  }
+  ctrl.finalize(0, "");
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -4319,14 +4461,17 @@ async function main() {
   await testDataURLImport();
   await testAssertHitRejectsDeadInnerBranch();
 
-  const session = new inspector.Session();
-  session.connect();
-  const postIns = (method, params) => new Promise((resolve, reject) => {
-    session.post(method, params, (err, res) => (err ? reject(err) : resolve(res)));
-  });
-
-  await postIns("Profiler.enable");
-  await postIns("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+  let session = null;
+  let postIns = null;
+  if (!useExternalV8Cov) {
+    session = new inspector.Session();
+    session.connect();
+    postIns = (method, params) => new Promise((resolve, reject) => {
+      session.post(method, params, (err, res) => (err ? reject(err) : resolve(res)));
+    });
+    await postIns("Profiler.enable");
+    await postIns("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+  }
 
   const hostMod = await import(hostURL);
   const workerMod = await import(workerURL);
@@ -4338,6 +4483,13 @@ async function main() {
   await testFilesAndVisibility2A2b(hostMod, workerMod);
   await testAriaLayerAndFocusArbiter4A1(hostMod, workerMod);
   await testTextBridgeAriaIsolation4A2(hostMod);
+  await testHostRelationProjection(hostMod);
+
+  if (useExternalV8Cov) {
+    testRealTimerSubprocess();
+    console.log("ALL JS RUNTIME ASSERTIONS PASSED (EXTERNAL V8 COVERAGE MODE)");
+    return;
+  }
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -4573,6 +4725,14 @@ async function main() {
     ["host:4a2_ax_clear_teardown_mirror", hostCov, hostSource, "clearActiveHostMirror();", "function clear(patchSeq, textBridgeLinkSeq = 0) {"],
     ["host:4a2_textarea_omit_non_textbox_role", hostCov, hostSource, 'if (hostTag === "textarea" && rec.role !== "textbox") {\n      removeAttrCompat(host, "role");', "function mirrorNodeToHost(host, hostTag, rec) {"],
     ["host:4a2_ec_compend_flush_deferred", hostCov, hostSource, "onCompositionEnd?.();", "function activateEditContext(snap, allowAutoFocus = true) {"],
+    // 38b relation projection checks.
+    ["host:38b_norm_rel_non_array", hostCov, hostSource, "return [];", "function normalizeRelationIDs(raw) {"],
+    ["host:38b_norm_rel_array", hostCov, hostSource, "return raw;", "function normalizeRelationIDs(raw) {"],
+    ["host:38b_clear_rel_attrs", hostCov, hostSource, 'removeAttrCompat(el, "aria-describedby");', "function clearRelationAttrs(el) {"],
+    ["host:38b_sync_lbl_set", hostCov, hostSource, 'el.setAttribute("aria-labelledby", labelledByIDs.map(domIDFn).join(" "));', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_lbl_rm", hostCov, hostSource, 'removeAttrCompat(el, "aria-labelledby");', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_desc_set", hostCov, hostSource, 'el.setAttribute("aria-describedby", describedByIDs.map(domIDFn).join(" "));', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_desc_rm", hostCov, hostSource, 'removeAttrCompat(el, "aria-describedby");', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

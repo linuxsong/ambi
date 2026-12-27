@@ -1697,11 +1697,37 @@ function createAriaBridge(deps) {
     return { ...nextAttrs };
   }
 
+  function normalizeRelationIDs(raw) {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw;
+  }
+
+  function clearRelationAttrs(el) {
+    removeAttrCompat(el, "aria-owns");
+    removeAttrCompat(el, "aria-controls");
+    removeAttrCompat(el, "aria-activedescendant");
+    removeAttrCompat(el, "aria-labelledby");
+    removeAttrCompat(el, "aria-describedby");
+  }
+
+  function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {
+    if (labelledByIDs.length > 0) {
+      el.setAttribute("aria-labelledby", labelledByIDs.map(domIDFn).join(" "));
+    } else {
+      removeAttrCompat(el, "aria-labelledby");
+    }
+    if (describedByIDs.length > 0) {
+      el.setAttribute("aria-describedby", describedByIDs.map(domIDFn).join(" "));
+    } else {
+      removeAttrCompat(el, "aria-describedby");
+    }
+  }
+
   function syncRelationAttrs(rec) {
     if (rec.role === "none") {
-      removeAttrCompat(rec.el, "aria-owns");
-      removeAttrCompat(rec.el, "aria-controls");
-      removeAttrCompat(rec.el, "aria-activedescendant");
+      clearRelationAttrs(rec.el);
       return;
     }
     if (rec.ownsIDs.length > 0) {
@@ -1719,6 +1745,7 @@ function createAriaBridge(deps) {
     } else {
       removeAttrCompat(rec.el, "aria-activedescendant");
     }
+    syncLabelDescAttrs(rec.el, rec.labelledByIDs, rec.describedByIDs, domID);
   }
 
   function reorderChildren(parentEl, childIDs) {
@@ -1836,9 +1863,7 @@ function createAriaBridge(deps) {
       for (const k of mirroredAttrKeys) {
         removeAttrCompat(host, k);
       }
-      removeAttrCompat(host, "aria-owns");
-      removeAttrCompat(host, "aria-controls");
-      removeAttrCompat(host, "aria-activedescendant");
+      clearRelationAttrs(host);
       if (hostTag === "div") {
         syncDirectTextNode(host, "", doc);
       }
@@ -1894,9 +1919,7 @@ function createAriaBridge(deps) {
     if (!rec || !rec.el) return;
     const el = rec.el;
     removeAttrCompat(el, "tabindex");
-    removeAttrCompat(el, "aria-owns");
-    removeAttrCompat(el, "aria-controls");
-    removeAttrCompat(el, "aria-activedescendant");
+    clearRelationAttrs(el);
     const hasKids = Array.isArray(rec.childIDs) && rec.childIDs.length > 0;
     if (!hasKids) {
       // Never write aria-hidden="true" while activeElement is still inside the placeholder.
@@ -1957,6 +1980,8 @@ function createAriaBridge(deps) {
     }
     applyMirroredRelation(host, "aria-owns", owns, nextKeys);
     applyMirroredRelation(host, "aria-controls", controls, nextKeys);
+    applyMirroredRelation(host, "aria-labelledby", rec.labelledByIDs, nextKeys);
+    applyMirroredRelation(host, "aria-describedby", rec.describedByIDs, nextKeys);
     if (rec.activeDescID > 0) {
       host.setAttribute("aria-activedescendant", domID(rec.activeDescID));
       nextKeys.add("aria-activedescendant");
@@ -2104,6 +2129,8 @@ function createAriaBridge(deps) {
           ownsIDs: Array.isArray(u.ownsIDs) ? u.ownsIDs : [],
           controlsIDs: Array.isArray(u.controlsIDs) ? u.controlsIDs : [],
           activeDescID: isNonNegSafeInt(u.activeDescID) ? u.activeDescID : 0,
+          labelledByIDs: normalizeRelationIDs(u.labelledByIDs),
+          describedByIDs: normalizeRelationIDs(u.describedByIDs),
         };
         ariaNodes.set(rec.id, rec);
         elToNodeID.set(el, rec.id);

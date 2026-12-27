@@ -1134,3 +1134,280 @@ func TestAXR2SelfCycleTableSkipDupPromoteProxyAndWebviewRoot(t *testing.T) {
 		t.Fatalf("valid->webview transition = (send=%t ov=%t reset=%t removes=%v)", send, ov, pw.fullReset, pw.removes)
 	}
 }
+
+func TestAXRelationsProjectionAndFallbacks(t *testing.T) {
+	// 1. First-frame relation binding with nil relDirty allocation, naming-prohibited hosts (Codex P2-1),
+	//    content-bearing targets (paragraph/code/blockquote/listitem/group) + transparent wrapper (group/scrollarea).
+	t.Run("binding_naming_prohibited_and_content_wrappers", func(t *testing.T) {
+		st := newActiveAXState()
+		paraTarget := &platform.AXNode{
+			ID: "para-t", Role: "paragraph",
+			Children: []*platform.AXNode{
+				{ID: "p-wrap-g", Role: "group", Children: []*platform.AXNode{{ID: "p-txt1", Role: "statictext", Label: "Alpha"}}},
+				{ID: "p-wrap-s", Role: "scrollarea", Children: []*platform.AXNode{{ID: "p-txt2", Role: "statictext", Label: "Beta"}}},
+				{ID: "p-empty", Role: "statictext", Label: ""},
+			},
+		}
+		codeTarget := &platform.AXNode{ID: "code-t", Role: "code", Children: []*platform.AXNode{{ID: "c-t", Role: "statictext", Label: "fn()"}}}
+		bqTarget := &platform.AXNode{ID: "bq-t", Role: "blockquote", Children: []*platform.AXNode{{ID: "b-t", Role: "statictext", Label: "Quote"}}}
+		liTarget := &platform.AXNode{ID: "li-t", Role: "listitem", Children: []*platform.AXNode{{ID: "l-t", Role: "statictext", Label: "Item"}}}
+		grpTarget := &platform.AXNode{ID: "grp-t", Role: "group", Children: []*platform.AXNode{{ID: "g-t", Role: "statictext", Label: "GroupTxt"}}}
+		txtTarget := &platform.AXNode{ID: "lbl-t", Role: "statictext", Label: "Name"}
+		btnTarget := &platform.AXNode{ID: "btn-t", Role: "button", Label: "Go"}
+
+		host := &platform.AXNode{
+			ID: "host", Role: "textfield", Label: "Alpha Beta", Description: "fn()",
+			LabelledByIDs: []string{"para-t"}, LabelFromRelation: true,
+			DescribedByIDs: []string{"code-t"}, DescFromRelation: true,
+		}
+		hostMulti := &platform.AXNode{
+			ID: "host-multi", Role: "textfield", Label: "Name Go", Description: "Quote Item GroupTxt",
+			LabelledByIDs: []string{"lbl-t", "btn-t"}, LabelFromRelation: true,
+			DescribedByIDs: []string{"bq-t", "li-t", "grp-t"}, DescFromRelation: true,
+		}
+		// Naming-prohibited hosts must NOT emit aria-labelledby and must preserve scalar attrs.
+		hostPara := &platform.AXNode{ID: "h-para", Role: "paragraph", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostCode := &platform.AXNode{ID: "h-code", Role: "code", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostBQ := &platform.AXNode{ID: "h-bq", Role: "blockquote", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostTooltip := &platform.AXNode{ID: "h-tip", Role: "tooltip", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostAnonGrp := &platform.AXNode{ID: "h-grp", Role: "group", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+		hostStatic := &platform.AXNode{ID: "h-txt", Role: "statictext", Label: "Name", LabelledByIDs: []string{"lbl-t"}, LabelFromRelation: true}
+
+		root := &platform.AXNode{
+			ID: "r", Role: "window",
+			Children: []*platform.AXNode{paraTarget, codeTarget, bqTarget, liTarget, grpTarget, txtTarget, btnTarget, host, hostMulti, hostPara, hostCode, hostBQ, hostTooltip, hostAnonGrp, hostStatic},
+		}
+		patch, ok, ov := st.sync(root)
+		if !ok || ov {
+			t.Fatalf("initial sync failed: ok=%v ov=%v", ok, ov)
+		}
+		hu, ok := upsertBySemID(st, patch, "host")
+		if !ok || len(hu.labelledByIDs) != 1 || len(hu.describedByIDs) != 1 || hu.attrs["aria-label"] != "" || hu.attrs["aria-description"] != "" {
+			t.Fatalf("host projection wrong: %+v", hu)
+		}
+		hm, ok := upsertBySemID(st, patch, "host-multi")
+		if !ok || len(hm.labelledByIDs) != 2 || len(hm.describedByIDs) != 3 {
+			t.Fatalf("host-multi projection wrong: %+v", hm)
+		}
+		for _, id := range []string{"h-para", "h-code", "h-bq", "h-tip", "h-txt"} {
+			u, found := upsertBySemID(st, patch, id)
+			if !found || len(u.labelledByIDs) != 0 {
+				t.Fatalf("naming-prohibited host %s emitted aria-labelledby: %+v", id, u)
+			}
+		}
+		// Rename target and ensure relDirty breaks skip cleanly.
+		txtTarget2 := &platform.AXNode{ID: "lbl-t", Role: "statictext", Label: "Renamed"}
+		hostMulti2 := &platform.AXNode{
+			ID: "host-multi", Role: "textfield", Label: "Renamed Go", Description: "Quote Item GroupTxt",
+			LabelledByIDs: []string{"lbl-t", "btn-t"}, LabelFromRelation: true,
+			DescribedByIDs: []string{"bq-t", "li-t", "grp-t"}, DescFromRelation: true,
+		}
+		// Remove host's DescribedBy to test exiting owner cleanup.
+		host2 := &platform.AXNode{ID: "host", Role: "textfield", Label: "Alpha Beta", Description: "StaticDesc"}
+		root2 := &platform.AXNode{
+			ID: "r", Role: "window",
+			Children: []*platform.AXNode{paraTarget, codeTarget, bqTarget, liTarget, grpTarget, txtTarget2, btnTarget, host2, hostMulti2, hostPara, hostCode, hostBQ, hostTooltip, hostAnonGrp, hostStatic},
+		}
+		patch2, ok2, _ := st.sync(root2)
+		if !ok2 {
+			t.Fatal("expected patch after target rename & host exit")
+		}
+		hu2, _ := upsertBySemID(st, patch2, "host")
+		if len(hu2.labelledByIDs) != 0 || len(hu2.describedByIDs) != 0 || hu2.attrs["aria-description"] != "StaticDesc" {
+			t.Fatalf("exiting host not cleared: %+v", hu2)
+		}
+	})
+
+	// 2. Fallback guards: whitespace boundary (Codex P2-2), ownsIDs (Neon P2-2), tooltip/live wrapper (Codex P2-3),
+	//    chained relation, range input, listbox/separator, mismatched aria-label, truncated text, incomplete subtree, duplicates, self-ref.
+	t.Run("fallbacks_and_guards", func(t *testing.T) {
+		st := newActiveAXState()
+		// Direct helper assertions for whitespace, role guards, and nil-attr cleanup.
+		for _, ws := range []string{"", "a  b", " a ", "   ", "a\nb"} {
+			if isAccNameWhitespaceNormalized(ws) {
+				t.Fatalf("whitespace %q must be rejected", ws)
+			}
+		}
+		if !isAccNameWhitespaceNormalized("Alpha Beta") {
+			t.Fatal("normalized text rejected")
+		}
+		if isWebNamingProhibitedRole("button") || !isWebNamingProhibitedRole("blockquote") || !isWebNamingProhibitedRole("") {
+			t.Fatal("isWebNamingProhibitedRole mismatch")
+		}
+		if wantsWebNativeDescribedBy(&platform.AXNode{DescFromRelation: true, DescribedByIDs: []string{"x"}}, "none") {
+			t.Fatal("role=none must reject DescribedBy")
+		}
+		if wantsWebNativeDescribedBy(&platform.AXNode{DescFromRelation: false, DescribedByIDs: []string{"x"}}, "button") {
+			t.Fatal("DescFromRelation=false must reject DescribedBy")
+		}
+		tmpEntry := &axEntry{attrs: map[string]string{"aria-label": "old"}}
+		setEntryAttrIfNonEmpty(tmpEntry, "aria-label", "")
+		if _, ok := tmpEntry.attrs["aria-label"]; ok {
+			t.Fatal("setEntryAttrIfNonEmpty empty did not delete key")
+		}
+		nilEntry := &axEntry{}
+		setEntryAttrIfNonEmpty(nilEntry, "aria-label", "new")
+		if nilEntry.attrs["aria-label"] != "new" {
+			t.Fatal("setEntryAttrIfNonEmpty nil map failed")
+		}
+		if isWebContentRelationTarget(&axEntry{role: "button"}) {
+			t.Fatal("button must not be content target")
+		}
+		if isWebContentRelationTarget(&axEntry{role: "", origRole: "tooltip"}) {
+			t.Fatal("tooltip must not be content target")
+		}
+		if !isWebContentRelationTarget(&axEntry{role: "", origRole: "group"}) {
+			t.Fatal("unnamed group must be content target")
+		}
+		if isWebContentWrapperDescendant(&axEntry{role: "button", origRole: "button"}) {
+			t.Fatal("button must not be wrapper")
+		}
+		if isWebContentWrapperDescendant(&axEntry{role: "", origRole: "tooltip"}) {
+			t.Fatal(`tooltip (role="") must not be transparent wrapper (Codex P2-3)`)
+		}
+		if !isWebContentWrapperDescendant(&axEntry{role: "", origRole: "scrollarea"}) {
+			t.Fatal("scrollarea must be transparent wrapper")
+		}
+
+		// Subtree fallback scenarios.
+		longText := strings.Repeat("a", MaxAXValueBytes+10)
+		tDouble := &platform.AXNode{ID: "t-dbl", Role: "statictext", Label: "a  b"}
+		tChain := &platform.AXNode{ID: "t-chain", Role: "button", Label: "Chain", LabelFromRelation: true}
+		tTrunc := &platform.AXNode{ID: "t-trunc", Role: "statictext", Label: longText}
+		tTxtKids := &platform.AXNode{ID: "t-txtk", Role: "statictext", Label: "HasKid", Children: []*platform.AXNode{{ID: "tk", Role: "statictext", Label: "k"}}}
+		tRange := &platform.AXNode{ID: "t-rng", Role: "slider", Label: "Vol", Min: new(0.0), Max: new(100.0), Value: "50"}
+		tListbox := &platform.AXNode{ID: "t-lb", Role: "listbox", Label: "Pick"}
+		tParaTip := &platform.AXNode{ID: "t-ptip", Role: "paragraph", Children: []*platform.AXNode{{ID: "tip-in", Role: "tooltip", Children: []*platform.AXNode{{ID: "tt", Role: "statictext", Label: "Tip"}}}}}
+		tParaLive := &platform.AXNode{ID: "t-plive", Role: "paragraph", Children: []*platform.AXNode{{ID: "lv-in", Role: "group", Live: "polite", Children: []*platform.AXNode{{ID: "lt", Role: "statictext", Label: "Live"}}}}}
+		tParaLbl := &platform.AXNode{ID: "t-plbl", Role: "paragraph", Children: []*platform.AXNode{{ID: "lg-in", Role: "group", Label: "InnerLabel", Children: []*platform.AXNode{{ID: "lgt", Role: "statictext", Label: "X"}}}}}
+		tParaEmpty := &platform.AXNode{ID: "t-pempty", Role: "paragraph"}
+		tParaDbl := &platform.AXNode{ID: "t-pdbl", Role: "paragraph", Children: []*platform.AXNode{{ID: "pd", Role: "statictext", Label: "a  b"}}}
+		tGood := &platform.AXNode{ID: "t-good", Role: "statictext", Label: "Good"}
+		tOwns := &platform.AXNode{ID: "t-owns", Role: "paragraph", Children: []*platform.AXNode{{ID: "ot", Role: "statictext", Label: "Owns"}}}
+		tChildOwns := &platform.AXNode{ID: "t-cowns", Role: "paragraph", Children: []*platform.AXNode{{ID: "cg", Role: "group", Children: []*platform.AXNode{{ID: "cot", Role: "statictext", Label: "COwns"}}}}}
+
+		// Hosts targeting each negative case must fall back to scalar aria-label/aria-description.
+		mkHost := func(id, want string, targets ...string) *platform.AXNode {
+			return &platform.AXNode{ID: id, Role: "textfield", Label: want, Description: want, LabelledByIDs: targets, LabelFromRelation: true, DescribedByIDs: targets, DescFromRelation: true}
+		}
+		hosts := []*platform.AXNode{
+			mkHost("h-dbl", "a  b", "t-dbl"),
+			mkHost("h-chain", "Chain", "t-chain"),
+			mkHost("h-trunc", longText, "t-trunc"),
+			mkHost("h-txtk", "HasKid", "t-txtk"),
+			mkHost("h-rng", "Vol", "t-rng"),
+			mkHost("h-lb", "Pick", "t-lb"),
+			mkHost("h-ptip", "Tip", "t-ptip"),
+			mkHost("h-plive", "Live", "t-plive"),
+			mkHost("h-plbl", "X", "t-plbl"),
+			mkHost("h-pempty", "", "t-pempty"),
+			mkHost("h-pdbl", "a  b", "t-pdbl"),
+			mkHost("h-mismatch", "Wrong", "t-good"),
+			mkHost("h-dup", "Good Good", "t-good", "t-good"),
+			mkHost("h-self", "Self", "h-self"),
+			mkHost("h-missing", "Miss", "nope"),
+			mkHost("h-emptysid", "Empty", ""),
+			mkHost("h-owns", "Owns", "t-owns"),
+			mkHost("h-cowns", "COwns", "t-cowns"),
+		}
+		children := []*platform.AXNode{tDouble, tChain, tTrunc, tTxtKids, tRange, tListbox, tParaTip, tParaLive, tParaLbl, tParaEmpty, tParaDbl, tGood, tOwns, tChildOwns}
+		children = append(children, hosts...)
+		root := &platform.AXNode{ID: "rf", Role: "window", Children: children}
+		_, _, _ = st.sync(root)
+		// Directly test ownsIDs guard (Neon P2-2) and incomplete subtree guard on resolved entries.
+		ownsE := st.bySemanticID["t-owns"]
+		ownsE.ownsIDs = []uint32{999}
+		if _, ok := st.collectWebTargetSubtreeText(ownsE, st.curGen); ok {
+			t.Fatal("target with ownsIDs must be rejected (Neon P2-2)")
+		}
+		cownsE := st.bySemanticID["t-cowns"]
+		cgE := st.bySemanticID["cg"]
+		cgE.ownsIDs = []uint32{998}
+		if _, ok := st.collectWebTargetSubtreeText(cownsE, st.curGen); ok {
+			t.Fatal("wrapper child with ownsIDs must be rejected (Neon P2-2)")
+		}
+		ownsE.subtreeComplete = false
+		if _, ok := st.collectWebTargetSubtreeText(ownsE, st.curGen); ok {
+			t.Fatal("incomplete target subtree must be rejected")
+		}
+		// Ensure all negative hosts stayed on scalar fallback (0 labelledByIDs / describedByIDs).
+		for _, h := range hosts {
+			if h.ID == "h-owns" || h.ID == "h-cowns" {
+				continue // ownsIDs mutated directly above after initial sync
+			}
+			e := st.bySemanticID[h.ID]
+			if len(e.rel.labelledByIDs) != 0 || len(e.rel.describedByIDs) != 0 {
+				t.Fatalf("negative host %s unexpectedly bound native relation: lbl=%v desc=%v", h.ID, e.rel.labelledByIDs, e.rel.describedByIDs)
+			}
+		}
+		// Also test T3 pin for Focused/Modal host relation targets under MaxAXNodes budget.
+		filler := make([]*platform.AXNode, 0, MaxAXNodes+8)
+		filler = append(filler,
+			&platform.AXNode{ID: "rel-pin-l", Role: "statictext", Label: "PL"},
+			&platform.AXNode{ID: "rel-pin-d", Role: "statictext", Label: "PD"},
+		)
+		for i := range MaxAXNodes {
+			filler = append(filler, &platform.AXNode{ID: fmt.Sprintf("rp-%d", i), Role: "statictext", Label: "p"})
+		}
+		filler = append(filler, &platform.AXNode{
+			ID: "pin-host", Role: "textfield", Focused: true, Label: "PL", Description: "PD",
+			LabelledByIDs: []string{"", "rel-pin-l"}, LabelFromRelation: true,
+			DescribedByIDs: []string{"", "rel-pin-d"}, DescFromRelation: true,
+		})
+		sPin := newActiveAXState()
+		_, ok, ov := sPin.sync(&platform.AXNode{ID: "rp-root", Role: "window", Children: filler})
+		if !ok || ov || sPin.bySemanticID["rel-pin-l"] == nil || sPin.bySemanticID["rel-pin-d"] == nil {
+			t.Fatalf("T3 pin dropped relation target: ok=%v ov=%v", ok, ov)
+		}
+		// Test stale owner cleanup when relationOwners holds a retired entry.
+		st.relationOwners[999999] = struct{}{}
+		st.resolveLabelDescRelations(st.curGen, nil)
+		if _, exists := st.relationOwners[999999]; exists {
+			t.Fatal("stale relation owner was not evicted")
+		}
+	})
+}
+
+func TestAXRelationsDirectGuardBranches(t *testing.T) {
+	if wantsWebNativeLabelledBy(&platform.AXNode{Role: "statictext", LabelFromRelation: true, LabelledByIDs: []string{"x"}}, "button") {
+		t.Fatal("statictext origRole must be rejected")
+	}
+	var st webAXState
+	var parts []string
+	if st.walkWebContentChild(nil, 1, &parts) {
+		t.Fatal("nil child must return false")
+	}
+	if _, handled, ok := st.collectWebSubtreeLeafText(&axEntry{origRole: "statictext", text: "a", rel: axRelState{rawLabel: "b"}}); !handled || ok {
+		t.Fatalf("mismatched leaf text = (handled=%v ok=%v), want (true, false)", handled, ok)
+	}
+	// Paragraph with only empty statictext hits len(parts) == 0.
+	emptyTxt := &axEntry{id: 2, gen: 1, origRole: "statictext", subtreeComplete: true}
+	emptyPara := &axEntry{id: 1, gen: 1, role: "paragraph", subtreeComplete: true, childIDs: []uint32{2}}
+	st.byID = map[uint32]*axEntry{1: emptyPara, 2: emptyTxt}
+	if _, ok := st.collectWebTargetSubtreeText(emptyPara, 1); ok {
+		t.Fatal("paragraph with only empty text must return false")
+	}
+	// webTargetDirectText direct guard branches.
+	for _, tc := range []struct {
+		name string
+		e    *axEntry
+	}{
+		{"role_none", &axEntry{role: "none"}},
+		{"static_empty", &axEntry{origRole: "statictext", text: ""}},
+		{"static_mismatch", &axEntry{origRole: "statictext", text: "a", rel: axRelState{rawLabel: "b"}}},
+		{"range_input", &axEntry{role: "slider", useRangeInput: true}},
+		{"range_aria", &axEntry{role: "slider", source: &platform.AXNode{Role: "slider", Min: new(0.0), Max: new(100.0)}, rel: axRelState{rawLabel: "Vol"}}},
+		{"bad_ws", &axEntry{role: "button", rel: axRelState{rawLabel: "a  b"}, attrs: map[string]string{"aria-label": "a  b"}}},
+		{"aria_mismatch", &axEntry{role: "button", rel: axRelState{rawLabel: "Go"}, attrs: map[string]string{"aria-label": "Other"}}},
+		{"non_content_empty_label", &axEntry{role: "button", rel: axRelState{rawLabel: ""}}},
+		{"naming_prohibited", &axEntry{role: "paragraph", rel: axRelState{rawLabel: "P"}, attrs: map[string]string{"aria-label": "P"}}},
+	} {
+		if _, ok := st.webTargetDirectText(tc.e, 1); ok {
+			t.Fatalf("%s unexpectedly accepted", tc.name)
+		}
+	}
+	// resolveWebRelationList with empty semanticIDs hits len(domIDs) == 0.
+	if _, ok := st.resolveWebRelationList(&axEntry{id: 1}, nil, "", 1); ok {
+		t.Fatal("empty semanticIDs must return false")
+	}
+}

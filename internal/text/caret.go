@@ -4,8 +4,26 @@ import (
 	"cmp"
 	"iter"
 	"slices"
-	"sort"
 )
+
+const caretInlineCap = 128
+
+func compareClusterByte(a, b cluster) int {
+	return cmp.Compare(a.byte, b.byte)
+}
+
+func compareExtentLeft(a, b Extent) int {
+	return cmp.Compare(a.Left, b.Left)
+}
+
+type visualSlot struct {
+	seg grapheme
+	idx int
+}
+
+func compareVisualSlot(a, b visualSlot) int {
+	return compareVisual(a.seg, b.seg)
+}
 
 // cluster is the pen extent of a source cluster of a line.
 type cluster struct {
@@ -50,9 +68,10 @@ func (l *Line) glyphExtent(i int, pen *float32) (left, right, rawLeft, rawRight 
 	return left, *pen, left, *pen
 }
 
-// clusters lists the source clusters of the line in reading order (the
-// ellipsis excluded) and the pen extent they span together.
-func (l *Line) clusters() (cs []cluster, left, right float32) {
+// appendClusters appends the source clusters of the line in reading order
+// (the ellipsis excluded) to dst and returns the pen extent they span together.
+func (l *Line) appendClusters(dst []cluster) (cs []cluster, left, right float32) {
+	cs = dst
 	pen := l.startPen
 	left, right = pen, pen
 	sorted := true
@@ -86,7 +105,7 @@ func (l *Line) clusters() (cs []cluster, left, right float32) {
 		left, right = pen, pen // after an ellipsis, which ends the paragraph on the left
 	}
 	if !sorted {
-		slices.SortFunc(cs, func(a, b cluster) int { return a.byte - b.byte })
+		slices.SortFunc(cs, compareClusterByte)
 	}
 	return cs, left, right
 }
@@ -99,13 +118,223 @@ func (l *Line) clusterEnd(cs []cluster, j int) int {
 	return l.End
 }
 
-// stops returns the grapheme boundaries of the line as byte offsets.
-func (l *Line) stops() []int {
-	b := GraphemeBoundaries(l.src[l.Start:l.End])
-	for i := range b {
-		b[i] += l.Start
+// monotonicLTRBounds reports whether l is strictly monotonic, contiguous, and
+// LTR with no negative advances, inverted padding, NaN extents, out-of-range
+// clusters, or gaps from non-zero-width interior ellipses. When ok is true,
+// content clusters sit in logical order with prevRight == nextLeft.
+func (l *Line) monotonicLTRBounds() (left, right float32, ok bool) {
+	if l.RightToLeft {
+		return 0, 0, false
 	}
-	return b
+	pen := l.startPen
+	left, right = pen, pen
+	hasContent := false
+	prevCluster := l.Start
+	prevRight := pen
+	for i, g := range l.Glyphs {
+		gLeft, gRight, gRawLeft, gRawRight := l.glyphExtent(i, &pen)
+		if g.Cluster >= l.End { // ellipsis
+			continue
+		}
+		if g.rtl || g.Cluster < prevCluster {
+			return 0, 0, false
+		}
+		if !(gLeft <= gRawLeft && gRawLeft <= gRawRight && gRawRight <= gRight) {
+			return 0, 0, false
+		}
+		if hasContent && gLeft != prevRight {
+			return 0, 0, false
+		}
+		if !hasContent {
+			left = gLeft
+			hasContent = true
+		}
+		right = gRight
+		prevCluster = g.Cluster
+		prevRight = gRight
+	}
+	return left, right, true
+}
+
+type clusterIter struct {
+	l      *Line
+	glyphI int
+	pen    float32
+	hasCur bool
+	cur    cluster
+}
+
+func (it *clusterIter) readOne() (cluster, bool) {
+	var c cluster
+	found := false
+	for it.glyphI < len(it.l.Glyphs) {
+		g := it.l.Glyphs[it.glyphI]
+		penBefore := it.pen
+		gLeft, gRight, gRawLeft, gRawRight := it.l.glyphExtent(it.glyphI, &it.pen)
+		if g.Cluster >= it.l.End {
+			it.glyphI++
+			continue
+		}
+		if !found {
+			c = cluster{
+				byte:     g.Cluster,
+				left:     gLeft,
+				right:    gRight,
+				rawLeft:  gRawLeft,
+				rawRight: gRawRight,
+				rtl:      g.rtl,
+			}
+			found = true
+			it.glyphI++
+			continue
+		}
+		if g.Cluster != c.byte {
+			it.pen = penBefore
+			return c, true
+		}
+		c.right = gRight
+		c.rawRight = gRawRight
+		it.glyphI++
+	}
+	return c, found
+}
+
+func (it *clusterIter) next() (c cluster, end int, ok bool) {
+	if !it.hasCur {
+		var found bool
+		it.cur, found = it.readOne()
+		if !found {
+			return cluster{}, 0, false
+		}
+		it.hasCur = true
+	}
+	c = it.cur
+	nextC, hasNext := it.readOne()
+	if hasNext {
+		it.cur = nextC
+		return c, nextC.byte, true
+	}
+	it.hasCur = false
+	return c, it.l.End, true
+}
+
+// ltrGraphemeIter streams grapheme extents on a monotonic LTR line in O(1)
+// stack space. All byte offsets live in absolute l.src coordinates [l.Start, l.End).
+type ltrGraphemeIter struct {
+	cIter    clusterIter
+	gIter    graphemeIter
+	lineLeft float32
+
+	// Pending fallback grapheme whose end lies past the current cluster's end.
+	hasCur bool
+	cur    grapheme
+
+	pendingCluster bool
+	inCluster      bool
+	clustersDone   bool
+	curC           cluster
+	curCEnd        int
+	subIdx         int
+	subCount       int
+	curX           float32
+}
+
+func newLTRGraphemeIter(l *Line, lineLeft float32) ltrGraphemeIter {
+	return ltrGraphemeIter{
+		cIter:    clusterIter{l: l, pen: l.startPen},
+		gIter:    graphemeIter{s: l.src, pos: l.Start, end: l.End},
+		lineLeft: lineLeft,
+	}
+}
+
+func (it *ltrGraphemeIter) beginCluster() {
+	m := 0
+	if it.hasCur {
+		m = 1
+	}
+	probe := it.gIter
+	for {
+		a, _, ok := probe.next()
+		if !ok || a >= it.curCEnd {
+			break
+		}
+		m++
+	}
+	it.pendingCluster = false
+	it.inCluster = true
+	it.subIdx = 0
+	it.subCount = m
+	it.curX = it.curC.left
+}
+
+func (it *ltrGraphemeIter) stepCluster() (g grapheme, finalized bool) {
+	nextX := it.curC.right
+	if it.subIdx+1 < it.subCount {
+		nextX = it.curC.rawAt(float32(it.subIdx+1) / float32(it.subCount))
+	}
+	if it.subIdx == 0 && it.hasCur {
+		// Fallback mark extends the pending grapheme across cluster boundaries.
+		it.hasCur = false
+		g = grapheme{
+			start: it.cur.start,
+			end:   it.cur.end,
+			left:  min(it.cur.left, it.curX),
+			right: max(it.cur.right, nextX),
+		}
+	} else {
+		a, b, _ := it.gIter.next()
+		g = grapheme{start: a, end: b, left: it.curX, right: nextX}
+	}
+	it.curX = nextX
+	it.subIdx++
+	if it.subIdx == it.subCount {
+		it.inCluster = false
+	}
+	if it.curCEnd < g.end {
+		it.cur = g
+		it.hasCur = true
+		return grapheme{}, false
+	}
+	return g, true
+}
+
+func (it *ltrGraphemeIter) next() (grapheme, bool) {
+	for {
+		if it.inCluster {
+			if g, ok := it.stepCluster(); ok {
+				return g, true
+			}
+			continue
+		}
+		if it.pendingCluster {
+			probe := it.gIter
+			if _, b, ok := probe.next(); ok && b <= it.curC.byte {
+				a, b, _ := it.gIter.next()
+				return grapheme{start: a, end: b, left: it.lineLeft, right: it.lineLeft}, true
+			}
+			it.beginCluster()
+			continue
+		}
+		if it.clustersDone {
+			a, b, ok := it.gIter.next()
+			if !ok {
+				return grapheme{}, false
+			}
+			return grapheme{start: a, end: b, left: it.lineLeft, right: it.lineLeft}, true
+		}
+		c, cEnd, ok := it.cIter.next()
+		if !ok {
+			it.clustersDone = true
+			continue
+		}
+		it.curC = c
+		it.curCEnd = cEnd
+		if it.hasCur {
+			it.beginCluster()
+		} else {
+			it.pendingCluster = true
+		}
+	}
 }
 
 // Affinity picks one of the two places a caret can be drawn at a boundary
@@ -166,20 +395,29 @@ type caretLine struct {
 // gets an even share of the cluster's advance; one shaped as several
 // clusters (a mark from a fallback font) covers all of them.
 func (l *Line) caretLine() caretLine {
-	cs, left, right := l.clusters()
-	st := l.stops()
-	segs := make([]grapheme, len(st)-1)
-	for k := range segs {
-		segs[k] = grapheme{start: st[k], end: st[k+1], left: left, right: left}
+	return l.buildCaretLine(nil)
+}
+
+func (l *Line) buildCaretLine(segBuf []grapheme) caretLine {
+	var clusterBuf [caretInlineCap]cluster
+	cs, left, right := l.appendClusters(clusterBuf[:0])
+	segs := segBuf[:0]
+	it := graphemeIter{s: l.src, pos: l.Start, end: l.End}
+	for {
+		a, b, ok := it.next()
+		if !ok {
+			break
+		}
+		segs = append(segs, grapheme{start: a, end: b, left: left, right: left})
 	}
 	first := 0
 	for j, c := range cs {
 		ce := l.clusterEnd(cs, j)
-		for first < len(segs) && st[first+1] <= c.byte {
+		for first < len(segs) && segs[first].end <= c.byte {
 			first++
 		}
 		last := first
-		for last < len(segs) && st[last] < ce {
+		for last < len(segs) && segs[last].start < ce {
 			last++
 		}
 		x, end := c.left, c.right
@@ -219,7 +457,16 @@ func (c *caretLine) edges() (start, end float32) {
 // of the line).
 func (c *caretLine) boundary(byteIndex int) int {
 	i := min(max(byteIndex, c.l.Start), c.l.End)
-	return sort.Search(len(c.segs), func(k int) bool { return c.segs[k].end > i })
+	lo, hi := 0, len(c.segs)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if c.segs[m].end > i {
+			hi = m
+		} else {
+			lo = m + 1
+		}
+	}
+	return lo
 }
 
 // index returns the byte offset of boundary k.
@@ -297,10 +544,18 @@ func (c *caretLine) visual() (order, rank []int) {
 	return order, rank
 }
 
-// slot returns the visual position of a caret at boundary k with affinity
-// a: 0 on the left of the leftmost grapheme, len(segs) on the right of the
-// rightmost.
-func (c *caretLine) slot(rank []int, k int, a Affinity) int {
+func visualRankOf(slots []visualSlot, idx int) int {
+	for v := range slots {
+		if slots[v].idx == idx {
+			return v
+		}
+	}
+	return 0
+}
+
+// visualCaretSlot returns the visual position of a caret at boundary k with
+// affinity a directly from the sorted slots without allocating an inverse rank slice.
+func (c *caretLine) visualCaretSlot(slots []visualSlot, k int, a Affinity) int {
 	n := len(c.segs)
 	if c.resolve(k, a) == AffinityBefore {
 		switch {
@@ -308,20 +563,24 @@ func (c *caretLine) slot(rank []int, k int, a Affinity) int {
 			return n
 		case k == 0:
 			return 0
-		case c.segs[k-1].rtl:
-			return rank[k-1] // its trailing edge is its left one
 		}
-		return rank[k-1] + 1
+		r := visualRankOf(slots, k-1)
+		if c.segs[k-1].rtl {
+			return r // its trailing edge is its left one
+		}
+		return r + 1
 	}
 	switch {
 	case k == n && c.l.RightToLeft:
 		return 0
 	case k == n:
 		return n
-	case c.segs[k].rtl:
-		return rank[k] + 1 // its leading edge is its right one
 	}
-	return rank[k]
+	r := visualRankOf(slots, k)
+	if c.segs[k].rtl {
+		return r + 1 // its leading edge is its right one
+	}
+	return r
 }
 
 // CaretX returns the x of the strong caret before byteIndex:
@@ -335,7 +594,27 @@ func (l *Line) CaretX(byteIndex int) float32 {
 // grapheme boundary. In bidirectional text a boundary between runs of
 // different directions has two candidate positions; a picks one.
 func (l *Line) CaretXAffinity(byteIndex int, a Affinity) float32 {
-	c := l.caretLine()
+	if lineLeft, lineRight, ok := l.monotonicLTRBounds(); ok {
+		i := min(max(byteIndex, l.Start), l.End)
+		if i == l.Start {
+			return lineLeft
+		}
+		if i == l.End {
+			return lineRight
+		}
+		it := newLTRGraphemeIter(l, lineLeft)
+		for {
+			g, ok := it.next()
+			if !ok {
+				return lineRight
+			}
+			if g.end > i {
+				return g.left
+			}
+		}
+	}
+	var segBuf [caretInlineCap]grapheme
+	c := l.buildCaretLine(segBuf[:0])
 	return c.x(c.boundary(byteIndex), a)
 }
 
@@ -345,7 +624,33 @@ func (l *Line) CaretXAffinity(byteIndex int, a Affinity) float32 {
 // paragraph's direction or to an edge of the line, so that text typed in
 // the paragraph's direction appears where the caret was placed.
 func (l *Line) IndexAtX(x float32) (int, Affinity) {
-	c := l.caretLine()
+	if lineLeft, _, ok := l.monotonicLTRBounds(); ok {
+		bestIdx := l.Start
+		bestD := lineLeft - x
+		if bestD < 0 {
+			bestD = -bestD
+		}
+		it := newLTRGraphemeIter(l, lineLeft)
+		for {
+			g, ok := it.next()
+			if !ok {
+				break
+			}
+			d := g.right - x
+			if d < 0 {
+				d = -d
+			}
+			if d < bestD {
+				bestIdx, bestD = g.end, d
+			}
+			if g.right >= x {
+				return bestIdx, AffinityStrong
+			}
+		}
+		return bestIdx, AffinityStrong
+	}
+	var segBuf [caretInlineCap]grapheme
+	c := l.buildCaretLine(segBuf[:0])
 	bestK, bestA, bestD, bestRank := 0, AffinityStrong, float32(-1), 0
 	for k := 0; k <= len(c.segs); k++ {
 		strong := c.x(k, AffinityStrong)
@@ -384,14 +689,50 @@ func (l *Line) IndexAtX(x float32) (int, Affinity) {
 // directions. ok is false when the caret is already at that edge of the
 // line.
 func (l *Line) MoveVisual(byteIndex int, a Affinity, right bool) (index int, affinity Affinity, ok bool) {
-	c := l.caretLine()
-	order, rank := c.visual()
-	v := c.slot(rank, c.boundary(byteIndex), a)
+	if lineLeft, _, ok := l.monotonicLTRBounds(); ok {
+		i := min(max(byteIndex, l.Start), l.End)
+		it := newLTRGraphemeIter(l, lineLeft)
+		hasPrev := false
+		prevStart := 0
+		for {
+			g, ok := it.next()
+			if !ok {
+				break
+			}
+			if g.end > i {
+				if right {
+					return g.end, AffinityBefore, true
+				}
+				if hasPrev {
+					return prevStart, AffinityAfter, true
+				}
+				return byteIndex, a, false
+			}
+			prevStart = g.start
+			hasPrev = true
+		}
+		if !right && hasPrev {
+			return prevStart, AffinityAfter, true
+		}
+		return byteIndex, a, false
+	}
+	var segBuf [caretInlineCap]grapheme
+	c := l.buildCaretLine(segBuf[:0])
+	var slotBuf [caretInlineCap]visualSlot
+	slots := slotBuf[:0]
+	if len(c.segs) > cap(slots) {
+		slots = make([]visualSlot, 0, len(c.segs))
+	}
+	for i, s := range c.segs {
+		slots = append(slots, visualSlot{seg: s, idx: i})
+	}
+	slices.SortFunc(slots, compareVisualSlot)
+	v := c.visualCaretSlot(slots, c.boundary(byteIndex), a)
 	if right {
-		if v >= len(order) {
+		if v >= len(slots) {
 			return byteIndex, a, false
 		}
-		s := c.segs[order[v]]
+		s := slots[v].seg
 		if s.rtl {
 			return s.start, AffinityAfter, true
 		}
@@ -400,7 +741,7 @@ func (l *Line) MoveVisual(byteIndex int, a Affinity, right bool) (index int, aff
 	if v <= 0 {
 		return byteIndex, a, false
 	}
-	s := c.segs[order[v-1]]
+	s := slots[v-1].seg
 	if s.rtl {
 		return s.end, AffinityBefore, true
 	}
@@ -410,40 +751,93 @@ func (l *Line) MoveVisual(byteIndex int, a Affinity, right bool) (index int, aff
 // Extent is a horizontal interval of a line, Left <= Right.
 type Extent struct{ Left, Right float32 }
 
+// AppendRangeExtents appends the visual horizontal intervals covered by source
+// bytes [start, end) of l to dst, left to right, merging adjacent or overlapping
+// intervals within the appended suffix only. Existing elements in dst[:len(dst)]
+// are never modified or merged across. Both ends are clamped to [l.Start, l.End]
+// and aligned back to grapheme boundaries. When the aligned range satisfies
+// s0 >= s1 (including start >= end, reversed ranges, and ranges inside the
+// same multi-byte grapheme), dst is returned unchanged.
+//
+// Allocation contract: on monotonic LTR lines at most one Extent is appended
+// (0 allocs when cap(dst)-len(dst) >= 1); on BiDi or non-monotonic lines with
+// <= 128 graphemes and <= 128 clusters, sorting and merging run in stack scratch
+// buffers (0 allocs when dst has capacity for the merged suffix).
+func (l *Line) AppendRangeExtents(dst []Extent, start, end int) []Extent {
+	s := min(max(start, l.Start), l.End)
+	e := min(max(end, l.Start), l.End)
+	if s >= e {
+		return dst
+	}
+	if lineLeft, lineRight, ok := l.monotonicLTRBounds(); ok {
+		it := newLTRGraphemeIter(l, lineLeft)
+		has0 := false
+		s0, s1 := 0, l.End
+		leftX, rightX := lineLeft, lineRight
+		for {
+			g, ok := it.next()
+			if !ok {
+				break
+			}
+			if !has0 && g.end > s {
+				s0, leftX, has0 = g.start, g.left, true
+			}
+			if g.end > e {
+				s1, rightX = g.start, g.left
+				break
+			}
+		}
+		if !has0 || s0 >= s1 {
+			return dst
+		}
+		return append(dst, Extent{leftX, rightX})
+	}
+	var segBuf [caretInlineCap]grapheme
+	c := l.buildCaretLine(segBuf[:0])
+	k0, k1 := c.boundary(start), c.boundary(end)
+	if k0 >= k1 {
+		return dst
+	}
+	var extBuf [caretInlineCap]Extent
+	exts := extBuf[:0]
+	if n := k1 - k0; n > cap(exts) {
+		exts = make([]Extent, 0, n)
+	}
+	for _, seg := range c.segs[k0:k1] {
+		exts = append(exts, Extent{seg.left, seg.right})
+	}
+	slices.SortFunc(exts, compareExtentLeft)
+	merged := exts[:0]
+	for _, ex := range exts {
+		if k := len(merged) - 1; k >= 0 && ex.Left <= merged[k].Right {
+			merged[k].Right = max(merged[k].Right, ex.Right)
+			continue
+		}
+		merged = append(merged, ex)
+	}
+	return append(dst, merged...)
+}
+
 // RangeExtents returns the visual intervals covered by the source bytes
 // [start, end) of the line, left to right; both ends are clamped to the
 // line and moved back to grapheme boundaries. Left-to-right text gives at
 // most one interval, from CaretX(start) to CaretX(end); a range across
 // runs of different directions can give several.
 func (l *Line) RangeExtents(start, end int) []Extent {
-	c := l.caretLine()
-	k0, k1 := c.boundary(start), c.boundary(end)
-	if k0 >= k1 {
-		return nil
-	}
-	out := make([]Extent, 0, k1-k0)
-	for _, s := range c.segs[k0:k1] {
-		out = append(out, Extent{s.left, s.right})
-	}
-	slices.SortFunc(out, func(a, b Extent) int { return cmp.Compare(a.Left, b.Left) })
-	merged := out[:0]
-	for _, e := range out {
-		if k := len(merged) - 1; k >= 0 && e.Left <= merged[k].Right {
-			merged[k].Right = max(merged[k].Right, e.Right)
-			continue
-		}
-		merged = append(merged, e)
-	}
-	return merged
+	return l.AppendRangeExtents(nil, start, end)
 }
 
 // RangeBoxes yields the horizontal bounding box of each successive range
 // from offsets in text order. Empty ranges and ranges outside the line
 // yield a zero-width box at the corresponding caret. The same caret
 // geometry serves all ranges in the query.
+//
+// Zero-allocation usage requires an inlined `for box := range l.RangeBoxes(offsets)`
+// loop so the iterator closure and its stack scratch buffer do not escape.
 func (l *Line) RangeBoxes(offsets []int) iter.Seq[Extent] {
 	return func(yield func(Extent) bool) {
-		c := l.caretLine()
+		var segBuf [caretInlineCap]grapheme
+		c := l.buildCaretLine(segBuf[:0])
 		for i := 1; i < len(offsets); i++ {
 			start, end := c.boundary(offsets[i-1]), c.boundary(offsets[i])
 			x := c.x(start, AffinityBefore)

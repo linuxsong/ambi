@@ -173,9 +173,9 @@ func goldenDefaultOptions() core.ComponentStylesOptions {
 				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceActive) }).
 				FocusFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorFocus) }).
 				DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.45) }).Build(),
-			Checked: core.NewStyle().Background(core.ColorSurface).BorderColor(core.ColorAccentFill).TextColor(core.ColorAccentFill).
-				HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentHover) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentActive) }).Build(),
+			Checked: core.NewStyle().Background(core.ColorAccentFill).BorderColor(core.ColorAccentFill).TextColor(core.ColorAccentText).
+				HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorAccentHover) }).
+				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorAccentActive) }).Build(),
 		},
 	}
 }
@@ -286,9 +286,9 @@ func goldenCompactOptions() core.ComponentStylesOptions {
 				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceActive) }).
 				FocusFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorFocus) }).
 				DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.45) }).Build(),
-			Checked: core.NewStyle().Background(core.ColorSurface).BorderColor(core.ColorAccentFill).TextColor(core.ColorAccentFill).
-				HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentHover) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentActive) }).Build(),
+			Checked: core.NewStyle().Background(core.ColorAccentFill).BorderColor(core.ColorAccentFill).TextColor(core.ColorAccentText).
+				HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorAccentHover) }).
+				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorAccentActive) }).Build(),
 		},
 	}
 }
@@ -415,9 +415,9 @@ func goldenHighContrastOptions() core.ComponentStylesOptions {
 				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceActive).BorderColor(core.ColorAccent) }).
 				FocusFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorFocus) }).
 				DisabledFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorder) }).Build(),
-			Checked: core.NewStyle().Background(core.ColorSurface).BorderColor(core.ColorAccentFill).TextColor(core.ColorAccentFill).
-				HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorderStrong) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorderStrong) }).Build(),
+			Checked: core.NewStyle().Background(core.ColorAccentFill).BorderColor(core.ColorBorderStrong).TextColor(core.ColorAccentText).
+				HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorBorderStrong) }).
+				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorBorderStrong) }).Build(),
 		},
 	}
 }
@@ -828,9 +828,23 @@ func TestComponentStylesPresetsDoNotShareBuildHelpers(t *testing.T) {
 					// Traverse only X; Sel is a field/method/qualified name, not a package ident.
 					scan(x.X)
 					return
-				case *ast.KeyValueExpr:
-					// Skip struct field key identifiers; traverse only Value.
-					scan(x.Value)
+				case *ast.CompositeLit:
+					// Only skip KeyValueExpr.Key for explicit non-Map/non-Array struct literals;
+					// map/array composite literals can reference package symbols in their keys.
+					scan(x.Type)
+					_, isMap := x.Type.(*ast.MapType)
+					_, isArray := x.Type.(*ast.ArrayType)
+					skipStructFieldKey := x.Type != nil && !isMap && !isArray
+					for _, elt := range x.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok {
+							if !skipStructFieldKey {
+								scan(kv.Key)
+							}
+							scan(kv.Value)
+							continue
+						}
+						scan(elt)
+					}
 					return
 				case *ast.Ident:
 					if _, isFunc := funcDecls[x.Name]; isFunc && !visited[x.Name] {
@@ -846,7 +860,7 @@ func TestComponentStylesPresetsDoNotShareBuildHelpers(t *testing.T) {
 						return true
 					}
 					switch child.(type) {
-					case *ast.SelectorExpr, *ast.KeyValueExpr, *ast.Ident:
+					case *ast.SelectorExpr, *ast.CompositeLit, *ast.Ident:
 						scan(child)
 						return false
 					}
@@ -893,6 +907,133 @@ func TestComponentStylesPresetsDoNotShareBuildHelpers(t *testing.T) {
 			if entry.syms[bad] {
 				t.Errorf("%s ComponentStyles closure unexpectedly references %s", entry.name, bad)
 			}
+		}
+	}
+}
+
+func TestRadioCircleCheckedSchemeAParityContrastAndNoActiveLeak(t *testing.T) {
+	t.Parallel()
+
+	// 1. RadioCircle.Checked must be structurally identical to CheckboxBox.Checked across all 3 presets.
+	presets := []struct {
+		name         string
+		cs           *core.ComponentStyles
+		highContrast bool
+	}{
+		{"Default", theme.DefaultComponentStyles(), false},
+		{"Compact", theme.CompactComponentStyles(), false},
+		{"HighContrast", theme.HighContrastComponentStyles(), true},
+	}
+	for _, pr := range presets {
+		o := pr.cs.Options()
+		radioWrap := core.NewComponentStyles(core.ComponentStylesOptions{Tooltip: o.RadioCircle.Checked})
+		checkWrap := core.NewComponentStyles(core.ComponentStylesOptions{Tooltip: o.CheckboxBox.Checked})
+		if !componentStylesStructurallyEqual(radioWrap, checkWrap) {
+			t.Fatalf("%s: RadioCircle.Checked must match CheckboxBox.Checked field-for-field", pr.name)
+		}
+	}
+
+	// 2. Across all 6 official themes and all 3 presets, verify live Canvas Painter.TextColor()
+	// reads AccentText, Background tracks AccentFill -> AccentHover -> AccentActive with zero
+	// Base.Active SurfaceActive leak, HighContrast keeps 2 px BorderStrong, and WCAG contrast holds.
+	for _, thCase := range allPresets() {
+		for _, pr := range presets {
+			t.Run(thCase.name+"/"+pr.name, func(t *testing.T) {
+				t.Parallel()
+				th := thCase.build()
+				st := core.PreparePartStyle(pr.cs.Options().RadioCircle, core.PartStyle{}, core.PartChecked)
+
+				var dotColor core.ResolvedColor
+				app := core.NewApp()
+				app.SetTheme(th)
+				root := core.Div().ID("radio-checked").Style(
+					core.NewStyle().Apply(st).Size(20).Build(),
+				).Child(
+					core.Canvas(func(p *core.Painter) {
+						dotColor = p.TextColor()
+					}).Style(core.NewStyle().SizeFull().Build()),
+				)
+				h := dev.NewHeadlessApp(app, dev.WithRoot(root), dev.WithSize(100, 100), dev.WithVerifyIncremental(true))
+				defer h.Close()
+
+				wantDot := th.AccentText.Resolve(th)
+				if dotColor != wantDot {
+					t.Fatalf("checked radio Painter.TextColor() = %+v, want AccentText %+v", dotColor, wantDot)
+				}
+
+				info, err := dev.Inspect(h, "radio-checked")
+				if err != nil {
+					t.Fatalf("Inspect(radio-checked): %v", err)
+				}
+				if info.Style.Background != th.AccentFill.Resolve(th) {
+					t.Fatalf("rest bg = %+v, want AccentFill %+v", info.Style.Background, th.AccentFill.Resolve(th))
+				}
+				wantBorderWidth := [4]float32{1, 1, 1, 1}
+				wantRestBorder := th.AccentFill.Resolve(th)
+				wantHoverBorder := th.AccentHover.Resolve(th)
+				wantActiveBorder := th.AccentActive.Resolve(th)
+				if pr.highContrast {
+					wantBorderWidth = [4]float32{2, 2, 2, 2}
+					wantRestBorder = th.BorderStrong.Resolve(th)
+					wantHoverBorder = th.BorderStrong.Resolve(th)
+					wantActiveBorder = th.BorderStrong.Resolve(th)
+				}
+				if info.Style.BorderWidths != wantBorderWidth || info.Style.BorderColor != wantRestBorder {
+					t.Fatalf("rest border = (%+v, %+v), want (%+v, %+v)",
+						info.Style.BorderWidths, info.Style.BorderColor, wantBorderWidth, wantRestBorder)
+				}
+
+				// Hover state: AccentHover fill, no SurfaceHover leak.
+				center := info.Bounds.Center()
+				h.SendPointer(core.PointerEvent{
+					Phase:     core.PointerMove,
+					Type:      core.PointerMouse,
+					PointerID: core.MousePointerID,
+					Position:  center,
+				})
+				h.Frame()
+				hoverInfo, _ := dev.Inspect(h, "radio-checked")
+				if hoverInfo.Style.Background != th.AccentHover.Resolve(th) || hoverInfo.Style.BorderColor != wantHoverBorder {
+					t.Fatalf("hover state = (bg=%+v border=%+v), want (bg=%+v border=%+v)",
+						hoverInfo.Style.Background, hoverInfo.Style.BorderColor,
+						th.AccentHover.Resolve(th), wantHoverBorder)
+				}
+
+				// Active (pressed) state: AccentActive fill, strictly zero Base.Active SurfaceActive leak.
+				h.SendPointer(core.PointerEvent{
+					Phase:     core.PointerDown,
+					Type:      core.PointerMouse,
+					PointerID: core.MousePointerID,
+					Button:    core.PointerButtonPrimary,
+					Buttons:   core.PointerButtonsPrimary,
+					Position:  center,
+				})
+				h.Frame()
+				activeInfo, _ := dev.Inspect(h, "radio-checked")
+				if activeInfo.Style.Background != th.AccentActive.Resolve(th) || activeInfo.Style.BorderColor != wantActiveBorder {
+					t.Fatalf("active state = (bg=%+v border=%+v), want (bg=%+v border=%+v) (no SurfaceActive leak)",
+						activeInfo.Style.Background, activeInfo.Style.BorderColor,
+						th.AccentActive.Resolve(th), wantActiveBorder)
+				}
+
+				// Contrast verification for dotColor against Fill/Hover/Active backgrounds.
+				minRatio := 4.5
+				if thCase.highContrast {
+					minRatio = 7.0
+				}
+				for _, bg := range []struct {
+					name string
+					col  core.ResolvedColor
+				}{
+					{"AccentFill", info.Style.Background},
+					{"AccentHover", hoverInfo.Style.Background},
+					{"AccentActive", activeInfo.Style.Background},
+				} {
+					if r := contrastRatio(dotColor.Color(), bg.col.Color(), th); r < minRatio {
+						t.Errorf("dot vs %s contrast = %.3f < %.1f", bg.name, r, minRatio)
+					}
+				}
+			})
 		}
 	}
 }

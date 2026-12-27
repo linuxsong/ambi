@@ -564,10 +564,14 @@ func TestElevationDynamicAndOverlayThemeSwitchOracle(t *testing.T) {
 			t.Fatalf("%s: VerifyIncremental failed: %v", name, err)
 		}
 		dynNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "dyn-elev")
+		dynZeroNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "dyn-elev-zero-shadow")
 		ovStatic := findNodeByID(hc.win.pipeline.tree.rootNode(), "ov-static-elev")
 		ovDyn := findNodeByID(hc.win.pipeline.tree.rootNode(), "ov-dyn-elev")
-		if dynNode == nil || ovStatic == nil || ovDyn == nil {
+		if dynNode == nil || dynZeroNode == nil || ovStatic == nil || ovDyn == nil {
 			t.Fatalf("%s: missing expected elevation nodes", name)
+		}
+		if dynZeroNode.inkBounds != dynZeroNode.bounds {
+			t.Fatalf("%s: dyn-elev-zero-shadow inkBounds = %+v, want bounds %+v", name, dynZeroNode.inkBounds, dynZeroNode.bounds)
 		}
 		var wantFloat, wantModal BoxShadow
 		if !th.HighContrast {

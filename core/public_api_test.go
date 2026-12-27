@@ -298,11 +298,12 @@ func TestPublicAPIContracts(t *testing.T) {
 		}
 	}
 
-	// Lock M3a exported signatures: SanitizeTheme, NormalizeTheme, StyleBuilder.DefaultBackground.
+	// Lock M3a exported signatures: SanitizeTheme, NormalizeTheme, StyleBuilder.DefaultBackground, Painter.TextColor.
 	checkM3a := func(
 		sanitize func(*core.Theme) *core.Theme,
 		normalize func(*core.Theme) *core.Theme,
 		defaultBg func(*core.StyleBuilder, core.Color) *core.StyleBuilder,
+		painterTextColor func(*core.Painter) core.ResolvedColor,
 	) {
 		if sanitize(nil) == nil || normalize(nil) == nil {
 			t.Fatal("SanitizeTheme/NormalizeTheme(nil) must return non-nil LightTheme copy")
@@ -310,10 +311,14 @@ func TestPublicAPIContracts(t *testing.T) {
 		if defaultBg(core.NewStyle(), core.ColorSurface).Build().IsZero() {
 			t.Fatal("StyleBuilder.DefaultBackground must produce a non-zero Style")
 		}
+		if painterTextColor(nil) != (core.ResolvedColor{}) {
+			t.Fatal("(*Painter)(nil).TextColor() must return zero ResolvedColor")
+		}
 	}
 	checkM3a(
 		core.SanitizeTheme,
 		core.NormalizeTheme,
 		(*core.StyleBuilder).DefaultBackground,
+		(*core.Painter).TextColor,
 	)
 }

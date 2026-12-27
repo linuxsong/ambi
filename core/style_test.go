@@ -867,45 +867,120 @@ func TestStyleBuilderNonNegativeSanitizationAndSignedPreservation(t *testing.T) 
 	negInf := float32(math.Inf(-1))
 	negZero := float32(math.Copysign(0, -1))
 
-	// All 27 non-negative setters clamp negatives, -0, NaN, and ±Inf to +0 while keeping declaration bits.
+	assertPlusZero := func(label string, v float32) {
+		t.Helper()
+		if v != 0 || math.Signbit(float64(v)) {
+			t.Fatalf("%s = %v, want +0", label, v)
+		}
+	}
+
+	// All 27 non-negative setters tested in non-overlapping independent groups so
+	// no setter silently overwrites another before assertion (D3612 anti-false-green).
 	for _, bad := range []float32{-12, negZero, nan, posInf, negInf} {
-		st := NewStyle().
-			Gap(bad).GapX(bad).GapY(bad).
-			Padding(bad).PaddingX(bad).PaddingY(bad).
+		// Group 1: Gap(bad).
+		gAll := &NewStyle().Gap(bad).Build().spec.core
+		assertPlusZero("Gap.gapX", gAll.gapX)
+		assertPlusZero("Gap.gapY", gAll.gapY)
+		if gAll.set[0]&(sGapX|sGapY) != (sGapX | sGapY) {
+			t.Fatalf("bad=%v Gap dropped bits: %x", bad, gAll.set[0])
+		}
+
+		// Group 2: GapX(bad) and GapY(bad).
+		gXY := &NewStyle().GapX(bad).GapY(bad).Build().spec.core
+		assertPlusZero("GapX", gXY.gapX)
+		assertPlusZero("GapY", gXY.gapY)
+		if gXY.set[0]&(sGapX|sGapY) != (sGapX | sGapY) {
+			t.Fatalf("bad=%v GapX/GapY dropped bits: %x", bad, gXY.set[0])
+		}
+
+		// Group 3: Padding(bad).
+		pAll := &NewStyle().Padding(bad).Build().spec.core
+		for i, p := range pAll.padding {
+			assertPlusZero(fmt.Sprintf("Padding[%d]", i), p)
+		}
+		if pAll.set[0]&sPadding != sPadding {
+			t.Fatalf("bad=%v Padding dropped bits: %x", bad, pAll.set[0])
+		}
+
+		// Group 4: PaddingX(bad) and PaddingY(bad).
+		pXY := &NewStyle().PaddingX(bad).PaddingY(bad).Build().spec.core
+		for i, p := range pXY.padding {
+			assertPlusZero(fmt.Sprintf("PaddingXY[%d]", i), p)
+		}
+		if pXY.set[0]&sPadding != sPadding {
+			t.Fatalf("bad=%v PaddingX/PaddingY dropped bits: %x", bad, pXY.set[0])
+		}
+
+		// Group 5: PaddingTop/Right/Bottom/Left/Start/End(bad).
+		pSides := &NewStyle().
 			PaddingTop(bad).PaddingRight(bad).PaddingBottom(bad).PaddingLeft(bad).
 			PaddingStart(bad).PaddingEnd(bad).
-			Width(bad).Height(bad).Size(bad).
-			WidthPercent(bad).HeightPercent(bad).
+			Build().spec.core
+		for i, p := range pSides.padding {
+			assertPlusZero(fmt.Sprintf("PaddingSide[%d]", i), p)
+		}
+		pLR := pSides.layoutRareValues()
+		assertPlusZero("PaddingStart", pLR.paddingLogical[0])
+		assertPlusZero("PaddingEnd", pLR.paddingLogical[1])
+		if pSides.set[0]&sPadding != sPadding || pSides.set[1]&(sPadStart|sPadEnd) != (sPadStart|sPadEnd) {
+			t.Fatalf("bad=%v Padding sides dropped bits: %x %x", bad, pSides.set[0], pSides.set[1])
+		}
+
+		// Group 6: Width(bad) and Height(bad).
+		wh := &NewStyle().Width(bad).Height(bad).Build().spec.core
+		if wh.width.kind != lenPx || wh.height.kind != lenPx {
+			t.Fatalf("bad=%v Width/Height kind mismatch: %+v %+v", bad, wh.width, wh.height)
+		}
+		assertPlusZero("Width", wh.width.v)
+		assertPlusZero("Height", wh.height.v)
+		if wh.set[0]&(sWidth|sHeight) != (sWidth | sHeight) {
+			t.Fatalf("bad=%v Width/Height dropped bits: %x", bad, wh.set[0])
+		}
+
+		// Group 7: Size(bad).
+		sz := &NewStyle().Size(bad).Build().spec.core
+		if sz.width.kind != lenPx || sz.height.kind != lenPx {
+			t.Fatalf("bad=%v Size kind mismatch: %+v %+v", bad, sz.width, sz.height)
+		}
+		assertPlusZero("Size.width", sz.width.v)
+		assertPlusZero("Size.height", sz.height.v)
+		if sz.set[0]&(sWidth|sHeight) != (sWidth | sHeight) {
+			t.Fatalf("bad=%v Size dropped bits: %x", bad, sz.set[0])
+		}
+
+		// Group 8: WidthPercent(bad) and HeightPercent(bad).
+		whPct := &NewStyle().WidthPercent(bad).HeightPercent(bad).Build().spec.core
+		if whPct.width.kind != lenPercent || whPct.height.kind != lenPercent {
+			t.Fatalf("bad=%v WidthPercent/HeightPercent kind mismatch: %+v %+v", bad, whPct.width, whPct.height)
+		}
+		assertPlusZero("WidthPercent", whPct.width.v)
+		assertPlusZero("HeightPercent", whPct.height.v)
+		if whPct.set[0]&(sWidth|sHeight) != (sWidth | sHeight) {
+			t.Fatalf("bad=%v WidthPercent/HeightPercent dropped bits: %x", bad, whPct.set[0])
+		}
+
+		// Group 9: Orthogonal remaining non-negative setters.
+		orth := &NewStyle().
 			MinWidth(bad).MinHeight(bad).MaxWidth(bad).MaxHeight(bad).
 			Grow(bad).Shrink(bad).Basis(bad).
 			FontSize(bad).LineHeight(bad).MaxLines(-3).
-			Build()
-		c := &st.spec.core
-		lr := c.layoutRareValues()
-		if c.gapX != 0 || math.Signbit(float64(c.gapX)) || c.gapY != 0 || math.Signbit(float64(c.gapY)) {
-			t.Fatalf("bad=%v gap not +0: %v %v", bad, c.gapX, c.gapY)
-		}
-		for i, p := range c.padding {
-			if p != 0 || math.Signbit(float64(p)) {
-				t.Fatalf("bad=%v padding[%d] = %v, want +0", bad, i, p)
+			Build().spec.core
+		for _, lv := range []length{orth.minW, orth.minH, orth.maxW, orth.maxH, orth.basis} {
+			if lv.kind != lenPx {
+				t.Fatalf("bad=%v min/max/basis kind mismatch: %+v", bad, lv)
 			}
+			assertPlusZero("min/max/basis", lv.v)
 		}
-		if lr.paddingLogical[0] != 0 || lr.paddingLogical[1] != 0 {
-			t.Fatalf("bad=%v logical padding = %+v, want +0", bad, lr.paddingLogical)
+		assertPlusZero("Grow", orth.grow)
+		assertPlusZero("Shrink", orth.shrink)
+		assertPlusZero("FontSize", orth.fontSize)
+		assertPlusZero("LineHeight", orth.lineHeight)
+		if orth.maxLines != 0 {
+			t.Fatalf("bad=%v MaxLines(-3) = %d, want 0", bad, orth.maxLines)
 		}
-		for _, lv := range []length{c.width, c.height, c.minW, c.minH, c.maxW, c.maxH, c.basis} {
-			if lv.v != 0 || math.Signbit(float64(lv.v)) {
-				t.Fatalf("bad=%v length %+v not +0", bad, lv)
-			}
-		}
-		if c.grow != 0 || c.shrink != 0 || c.fontSize != 0 || c.lineHeight != 0 || c.maxLines != 0 {
-			t.Fatalf("bad=%v flex/text non-neg mismatch: grow=%v shrink=%v fs=%v lh=%v ml=%d",
-				bad, c.grow, c.shrink, c.fontSize, c.lineHeight, c.maxLines)
-		}
-		wantSet0 := sGapX | sGapY | sPadding | sWidth | sHeight | sMinW | sMinH | sMaxW | sMaxH |
-			sGrow | sShrink | sBasis | sFontSize | sLineHeight | sMaxLines
-		if c.set[0]&wantSet0 != wantSet0 || c.set[1]&(sPadStart|sPadEnd) != (sPadStart|sPadEnd) {
-			t.Fatalf("bad=%v dropped declaration bits: set0=%x set1=%x", bad, c.set[0], c.set[1])
+		wantOrth := sMinW | sMinH | sMaxW | sMaxH | sGrow | sShrink | sBasis | sFontSize | sLineHeight | sMaxLines
+		if orth.set[0]&wantOrth != wantOrth {
+			t.Fatalf("bad=%v orthogonal non-neg setters dropped bits: %x", bad, orth.set[0])
 		}
 	}
 
@@ -916,35 +991,50 @@ func TestStyleBuilderNonNegativeSanitizationAndSignedPreservation(t *testing.T) 
 		t.Fatalf("zero sentinels dropped declaration bits: %x", zc.set[0])
 	}
 
-	// Signed properties and pill Radius(+Inf) are preserved.
-	signed := NewStyle().
-		Margin(-4).MarginX(-6).MarginY(-8).
+	// Signed properties tested in non-overlapping independent groups + pill Radius(+Inf).
+	mAll := &NewStyle().Margin(-4).Build().spec.core
+	if mAll.margin != [4]float32{-4, -4, -4, -4} {
+		t.Fatalf("Margin(-4) altered: %+v", mAll.margin)
+	}
+	mXY := &NewStyle().MarginX(-6).MarginY(-8).Build().spec.core
+	if mXY.margin != [4]float32{-8, -6, -8, -6} {
+		t.Fatalf("MarginX/MarginY altered: %+v", mXY.margin)
+	}
+	mSides := &NewStyle().
 		MarginTop(-1).MarginRight(-2).MarginBottom(-3).MarginLeft(-4).
 		MarginStart(-5).MarginEnd(-7).
-		Inset(-10).Top(-11).Right(-12).Bottom(-13).Left(-14).
-		InsetStart(-15).InsetEnd(-16).
-		RotationEffect(-0.75).
-		Radius(posInf).
-		Build()
-	sc := &signed.spec.core
-	slr := sc.layoutRareValues()
-	if sc.margin != [4]float32{-1, -2, -3, -4} || slr.marginLogical != [2]float32{-5, -7} {
-		t.Fatalf("signed margins altered: %+v %+v", sc.margin, slr.marginLogical)
-	}
-	if sc.inset[0].v != -11 || sc.inset[1].v != -12 || sc.inset[2].v != -13 || sc.inset[3].v != -14 ||
-		slr.insetLogical[0].v != -15 || slr.insetLogical[1].v != -16 {
-		t.Fatalf("signed insets altered: %+v %+v", sc.inset, slr.insetLogical)
-	}
-	if sc.effects().rotation != -0.75 || !math.IsInf(float64(sc.radii[0]), 1) {
-		t.Fatalf("signed rotation or +Inf pill radius altered: rot=%v r=%v", sc.effects().rotation, sc.radii[0])
+		Build().spec.core
+	if mSides.margin != [4]float32{-1, -2, -3, -4} || mSides.layoutRareValues().marginLogical != [2]float32{-5, -7} {
+		t.Fatalf("signed margin sides altered: %+v %+v", mSides.margin, mSides.layoutRareValues().marginLogical)
 	}
 
-	// Signed percent insets also preserve negatives.
-	signedPct := NewStyle().TopPercent(-10).RightPercent(-20).BottomPercent(-30).LeftPercent(-40).
-		InsetStartPercent(-50).InsetEndPercent(-60).Build()
-	spc := &signedPct.spec.core
-	if spc.inset[0].v != -0.1 || spc.inset[3].v != -0.4 || spc.layoutRareValues().insetLogical[0].v != -0.5 {
-		t.Fatalf("signed percent insets altered: %+v %+v", spc.inset, spc.layoutRareValues().insetLogical)
+	inAll := &NewStyle().Inset(-10).Build().spec.core
+	for i, lv := range inAll.inset {
+		if lv.kind != lenPx || lv.v != -10 {
+			t.Fatalf("Inset(-10)[%d] = %+v", i, lv)
+		}
+	}
+	inSides := &NewStyle().
+		Top(-11).Right(-12).Bottom(-13).Left(-14).
+		InsetStart(-15).InsetEnd(-16).
+		Build().spec.core
+	ilr := inSides.layoutRareValues()
+	if inSides.inset[0].v != -11 || inSides.inset[1].v != -12 || inSides.inset[2].v != -13 || inSides.inset[3].v != -14 ||
+		ilr.insetLogical[0].v != -15 || ilr.insetLogical[1].v != -16 {
+		t.Fatalf("signed inset sides altered: %+v %+v", inSides.inset, ilr.insetLogical)
+	}
+
+	signedPct := &NewStyle().TopPercent(-10).RightPercent(-20).BottomPercent(-30).LeftPercent(-40).
+		InsetStartPercent(-50).InsetEndPercent(-60).Build().spec.core
+	plr := signedPct.layoutRareValues()
+	if signedPct.inset[0].v != -0.1 || signedPct.inset[1].v != -0.2 || signedPct.inset[2].v != -0.3 || signedPct.inset[3].v != -0.4 ||
+		plr.insetLogical[0].v != -0.5 || plr.insetLogical[1].v != -0.6 {
+		t.Fatalf("signed percent insets altered: %+v %+v", signedPct.inset, plr.insetLogical)
+	}
+
+	rotPill := &NewStyle().RotationEffect(-0.75).Radius(posInf).Build().spec.core
+	if rotPill.effects().rotation != -0.75 || !math.IsInf(float64(rotPill.radii[0]), 1) {
+		t.Fatalf("signed rotation or +Inf pill radius altered: rot=%v r=%v", rotPill.effects().rotation, rotPill.radii[0])
 	}
 }
 
@@ -1096,20 +1186,43 @@ func TestFontSizeZeroAndNegativeResetAcrossAllFourInheritancePaths(t *testing.T)
 
 		checkSizes("initial")
 
-		// Trigger inheritFromCleanNode: dirty only the inner Func child while clean-reset remains clean.
+		// Stage 2 (inheritFromCleanNode): keep clean-reset clean (subDirtyStyle only, no dirtyStyle),
+		// poison target descendant fontSize to 999, mark them dirtyStyle, and run Phase 2 directly
+		// so recomputation must flow through inheritFromCleanNode and restore 14/20.
 		sig.Set(sig.Peek() + 1)
 		tree.runRoot(root, false)
-		pipe.runSyncFrame(root, 400, 300, 1)
+		cleanAncestor := findNodeByID(tree.rootNode(), "clean-reset")
+		cleanBaseTxt := findNodeByID(tree.rootNode(), "txt-clean-base")
+		cleanNestedTxt := findNodeByID(tree.rootNode(), "txt-clean-nested")
+		cleanBaseTxt.cold.text.fontSize = 999
+		cleanNestedTxt.cold.text.fontSize = 999
+		tree.markDirty(cleanBaseTxt, dirtyStyle)
+		tree.markDirty(cleanNestedTxt, dirtyStyle)
+		if cleanAncestor.dirty&dirtyStyle != 0 || cleanAncestor.dirty&subDirtyStyle == 0 {
+			t.Fatalf("%s/stage2: clean-reset must have subDirtyStyle only, got dirty=%v", tc.name, cleanAncestor.dirty)
+		}
+		pipe.runStylePhase(tree.rootNode(), app.Theme(), LayoutDirectionLeftToRight, false)
 		checkSizes("after-clean-ancestor")
 
-		// Trigger dynamic paintSub check-only short-circuit path (mark dirtyStyle without changing bgSig).
+		// Stage 3 (resolveDynamicNodeStyle paintSub check-only short-circuit): poison descendant
+		// fontSize to 999, mark dynNode + target descendants dirtyStyle with paintSub in computedCheck,
+		// and verify short-circuit returns reset inherited ctx that restores descendants to 14/20.
 		dynNode := findNodeByID(tree.rootNode(), "dyn-reset")
 		if dynNode == nil || dynNode.cold == nil || dynNode.cold.dynStyle == nil || dynNode.cold.dynStyle.paintSub == nil {
 			t.Fatalf("%s: expected dynamic node with paintSub", tc.name)
 		}
+		dynBaseTxt := findNodeByID(tree.rootNode(), "txt-dyn-base")
+		dynNestedTxt := findNodeByID(tree.rootNode(), "txt-dyn-nested")
+		dynBaseTxt.cold.text.fontSize = 999
+		dynNestedTxt.cold.text.fontSize = 999
 		dynNode.cold.dynStyle.paintSub.state = computedCheck
 		tree.markDirty(dynNode, dirtyStyle)
-		pipe.runSyncFrame(root, 400, 300, 1)
+		tree.markDirty(dynBaseTxt, dirtyStyle)
+		tree.markDirty(dynNestedTxt, dirtyStyle)
+		pipe.runStylePhase(tree.rootNode(), app.Theme(), LayoutDirectionLeftToRight, false)
+		if dynNode.cold.dynStyle.paintSub.state != computedClean {
+			t.Fatalf("%s/stage3: paintSub did not settle via check-only short-circuit (state=%v)", tc.name, dynNode.cold.dynStyle.paintSub.state)
+		}
 		checkSizes("after-paintsub-shortcircuit")
 	}
 }

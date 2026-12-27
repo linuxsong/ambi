@@ -263,11 +263,11 @@ func buildCompactComponentStyles() *core.ComponentStyles {
 				DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.45) }).
 				Build(),
 			Checked: core.NewStyle().
-				Background(core.ColorSurface).
+				Background(core.ColorAccentFill).
 				BorderColor(core.ColorAccentFill).
-				TextColor(core.ColorAccentFill).
-				HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentHover) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccentActive) }).
+				TextColor(core.ColorAccentText).
+				HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorAccentHover) }).
+				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorAccentActive) }).
 				Build(),
 		},
 	})

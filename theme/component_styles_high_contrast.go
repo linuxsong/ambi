@@ -298,11 +298,11 @@ func buildHighContrastComponentStyles() *core.ComponentStyles {
 				DisabledFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorder) }).
 				Build(),
 			Checked: core.NewStyle().
-				Background(core.ColorSurface).
-				BorderColor(core.ColorAccentFill).
-				TextColor(core.ColorAccentFill).
-				HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorderStrong) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorBorderStrong) }).
+				Background(core.ColorAccentFill).
+				BorderColor(core.ColorBorderStrong).
+				TextColor(core.ColorAccentText).
+				HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorBorderStrong) }).
+				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorBorderStrong) }).
 				Build(),
 		},
 	})

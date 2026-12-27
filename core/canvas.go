@@ -648,6 +648,15 @@ func (p *Painter) Bounds() Rect {
 	return Rect{Width: p.node.bounds.Width, Height: p.node.bounds.Height}
 }
 
+// TextColor returns the canvas element's resolved inherited text color,
+// or the zero ResolvedColor when p is not live or its current transform is invalid.
+func (p *Painter) TextColor() ResolvedColor {
+	if !p.ready() {
+		return ResolvedColor{}
+	}
+	return p.canvasInheritedTextStyle().color
+}
+
 // PixelScale returns the rotation-invariant physical pixel scale factors along
 // the current transform's local X and Y axes, or (0, 0) when not live, invalid,
 // or non-positive/non-finite.

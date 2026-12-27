@@ -453,6 +453,10 @@ func (a *smokeApp) publishSessionG2Tree() {
 		X:       20, Y: 186, W: 180, H: 32, Actions: []string{"set_value", "focus"},
 		Children: cbKids,
 	}
+	sec := &platform.AXNode{
+		ID: "g2-sec", Role: "textfield", Label: "G2 Secret", Secure: true, Value: "",
+		X: 20, Y: 240, W: 180, H: 32, Actions: []string{"set_value", "focus"},
+	}
 	other := &platform.AXNode{
 		ID: "g2-other", Role: "textfield", Label: "G2 Other", Value: "other",
 		X: 20, Y: 290, W: 180, H: 32, Actions: []string{"set_value", "focus"},
@@ -464,7 +468,7 @@ func (a *smokeApp) publishSessionG2Tree() {
 	}
 	a.win.SetAccessibility(&platform.AXNode{
 		ID: "g2-root", Role: "window", X: 0, Y: 0, W: 659, H: 480,
-		Children: []*platform.AXNode{btn, tf, ml, cb, other, slider},
+		Children: []*platform.AXNode{btn, tf, ml, cb, sec, other, slider},
 	})
 }
 

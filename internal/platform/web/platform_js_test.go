@@ -2202,9 +2202,17 @@ type axD4640Handler struct {
 	focusedField string
 	markStart    int
 	values       []string
+	focusCalls   int
+	onFocusCheck func(id string)
 }
 
-func (h *axD4640Handler) TextInputFocused(id string) bool { return id == h.focusedField }
+func (h *axD4640Handler) TextInputFocused(id string) bool {
+	h.focusCalls++
+	if h.onFocusCheck != nil {
+		h.onFocusCheck(id)
+	}
+	return id == h.focusedField
+}
 func (h *axD4640Handler) TextState() (platform.TextState, bool) {
 	return platform.TextState{MarkStart: h.markStart}, true
 }
@@ -2406,5 +2414,62 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			t.Fatalf("%s allowed composing AXSetValue: %v", scenario, h3.values)
 		}
 		mh3.release()
+	}
+
+	// R1 P1-3 & P1-4: spinbutton composing guard + single TextInputFocused call + reentrant Hide/Secure-or-Modal TOCTOU.
+	for _, scenario := range []string{"spin_composing", "reentrant_hide", "reentrant_secure", "reentrant_modal"} {
+		mh4 := newMockHost(map[string]any{
+			"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+			"focused": true, "docVisible": true,
+		})
+		p4 := newWithHost(mh4.obj)
+		h4 := &axD4640Handler{focusedField: "none", markStart: -1}
+		if err := p4.Run(func() {
+			w4, err := p4.NewWindow(platform.WindowOptions{Title: scenario}, h4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ww4 := w4.(*Window)
+			mh4.sendBytes(EncodeAXActivate(true))
+			p4.Post(func() {
+				sp := &platform.AXNode{ID: "sp", Role: "spinbutton", Value: "1", Min: new(0.0), Max: new(10.0), Actions: []string{"set_value"}}
+				tf := &platform.AXNode{ID: "tf", Role: "textfield", Value: "a", Actions: []string{"set_value"}}
+				w4.SetAccessibility(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{tf, sp}})
+				targetID := "tf"
+				switch scenario {
+				case "spin_composing":
+					targetID = "sp"
+					h4.focusedField = "sp"
+					h4.markStart = 0
+				case "reentrant_hide":
+					h4.onFocusCheck = func(string) { w4.Hide() }
+				case "reentrant_secure":
+					h4.onFocusCheck = func(string) {
+						sec := &platform.AXNode{ID: "tf", Role: "textfield", Secure: true, Actions: []string{"set_value"}}
+						w4.SetAccessibility(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{sec, sp}})
+					}
+				case "reentrant_modal":
+					h4.onFocusCheck = func(string) {
+						dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true}
+						w4.SetAccessibility(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{tf, sp, dlg}})
+					}
+				}
+				te := ww4.ax.bySemanticID[targetID]
+				mh4.sendBytes(EncodeAXSetValue(te.id, te.actionEpoch, "5"))
+				p4.Post(func() {
+					w4.Close()
+					p4.Quit()
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if h4.focusCalls != 1 {
+			t.Fatalf("%s TextInputFocused calls = %d, want 1", scenario, h4.focusCalls)
+		}
+		if len(h4.values) != 0 {
+			t.Fatalf("%s allowed AXSetValue after guard/reentry: %v", scenario, h4.values)
+		}
+		mh4.release()
 	}
 }

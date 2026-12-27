@@ -46,7 +46,6 @@ type axTablePlan struct {
 	dataList                 *platform.AXNode
 	wrappers                 map[*platform.AXNode]struct{}
 	rowPos                   map[*platform.AXNode]axplan.CellPos
-	headerCount              int
 	rowCount                 int
 	colCount                 int
 	elevated                 bool
@@ -446,7 +445,6 @@ func buildWebTablePlan(table *platform.AXNode) axTablePlan {
 		dataList:                 tp.DataList,
 		wrappers:                 tp.Wrappers,
 		rowPos:                   tp.RowPos,
-		headerCount:              tp.HeaderCount,
 		rowCount:                 tp.RowCount,
 		colCount:                 tp.ColumnCount,
 		elevated:                 table.Role == "table" && interactive,
@@ -2076,19 +2074,27 @@ func resolveWebClickAction(e *axEntry) (string, bool) {
 }
 
 func isAXTextComposing(targetID string, handler platform.Handler, knownFocusedFieldID string, workerComposing bool) bool {
-	if workerComposing && targetID != "" {
-		focused := knownFocusedFieldID == targetID
-		if fh, ok := handler.(platform.TextInputFocusHandler); ok {
-			focused = fh.TextInputFocused(targetID)
-		}
-		if focused {
-			return true
-		}
+	if targetID == "" {
+		return false
 	}
-	return axplan.TargetIsComposing(targetID, handler, knownFocusedFieldID)
+	focused := knownFocusedFieldID == targetID
+	if fh, ok := handler.(platform.TextInputFocusHandler); ok {
+		focused = fh.TextInputFocused(targetID)
+	}
+	if !focused {
+		return false
+	}
+	if workerComposing {
+		return true
+	}
+	if handler == nil {
+		return false
+	}
+	st, ok := handler.TextState()
+	return ok && st.MarkStart >= 0
 }
 
-func (s *webAXState) resolveSetValue(nodeID, epoch uint32, val string, handler platform.Handler, knownFocusedFieldID string, workerComposing bool) (semanticID string, ok bool) {
+func (s *webAXState) resolveSetValueStatic(nodeID, epoch uint32, val string) (semanticID string, ok bool) {
 	e := s.byID[nodeID]
 	if e == nil || e.actionEpoch != epoch || !e.canSetValue || e.semanticID == "" {
 		return "", false
@@ -2100,12 +2106,19 @@ func (s *webAXState) resolveSetValue(nodeID, epoch uint32, val string, handler p
 		if _, valid := axplan.ParseFiniteNumber(val); !valid {
 			return "", false
 		}
-		return e.semanticID, true
-	}
-	if isAXTextComposing(e.semanticID, handler, knownFocusedFieldID, workerComposing) {
-		return "", false
 	}
 	return e.semanticID, true
+}
+
+func (s *webAXState) resolveSetValue(nodeID, epoch uint32, val string, handler platform.Handler, knownFocusedFieldID string, workerComposing bool) (semanticID string, ok bool) {
+	semanticID, ok = s.resolveSetValueStatic(nodeID, epoch, val)
+	if !ok {
+		return "", false
+	}
+	if isAXTextComposing(semanticID, handler, knownFocusedFieldID, workerComposing) {
+		return "", false
+	}
+	return semanticID, true
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

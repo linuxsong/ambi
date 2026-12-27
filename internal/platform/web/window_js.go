@@ -242,9 +242,7 @@ func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged
 	)
 	nextGen, nextMode, nextFieldID := w.text.sessionGen, w.text.mode, w.text.fieldID
 	if linkOverflow {
-		w.ax.clearTree()
-		w.ax.active = false
-		w.emitAXClearTerminal()
+		w.deactivateAXTerminal()
 	}
 	if shouldSend {
 		if !linkOverflow {
@@ -624,6 +622,12 @@ func (w *Window) emitAXClearTerminal() {
 	w.emitAXClearMode(true)
 }
 
+func (w *Window) deactivateAXTerminal() {
+	w.ax.clearTree()
+	w.ax.active = false
+	w.emitAXClearTerminal()
+}
+
 func (w *Window) emitAXClearMode(terminal bool) {
 	if terminal {
 		seq, ok := w.ax.terminalPatchSeq()
@@ -638,9 +642,7 @@ func (w *Window) emitAXClearMode(terminal bool) {
 	seq, okSeq := w.ax.nextPatchSeq()
 	linkSeq, okLink := w.ax.advanceTextBridgeLink(0)
 	if !okSeq || !okLink {
-		w.ax.clearTree()
-		w.ax.active = false
-		w.emitAXClearTerminal()
+		w.deactivateAXTerminal()
 		return
 	}
 	w.ax.needsFullReset = true
@@ -653,9 +655,7 @@ func (w *Window) flushAX(forceFull bool) {
 	}
 	patch, send, overflow := w.ax.sync(w.ax.root)
 	if overflow {
-		w.ax.clearTree()
-		w.ax.active = false
-		w.emitAXClearTerminal()
+		w.deactivateAXTerminal()
 		return
 	}
 	wantID := w.resolveTextBridgeNodeID(w.text.mode)
@@ -666,9 +666,7 @@ func (w *Window) flushAX(forceFull bool) {
 		seq, okSeq := w.ax.nextPatchSeq()
 		linkSeq, okLink := w.ax.advanceTextBridgeLink(wantID)
 		if !okSeq || !okLink {
-			w.ax.clearTree()
-			w.ax.active = false
-			w.emitAXClearTerminal()
+			w.deactivateAXTerminal()
 			return
 		}
 		patch = axPatch{
@@ -684,9 +682,7 @@ func (w *Window) flushAX(forceFull bool) {
 	}
 	linkSeq, okLink := w.ax.advanceTextBridgeLink(wantID)
 	if !okLink {
-		w.ax.clearTree()
-		w.ax.active = false
-		w.emitAXClearTerminal()
+		w.deactivateAXTerminal()
 		return
 	}
 	patch.textBridgeNodeID = wantID
@@ -755,14 +751,25 @@ func (w *Window) handleAXSetValue(msg ControlMessage) {
 	if !w.acceptsAXInput() {
 		return
 	}
+	semanticID, ok := w.ax.resolveSetValueStatic(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue)
+	if !ok {
+		return
+	}
 	knownFocusedFieldID := ""
 	workerComposing := false
 	if w.text.mode == textModeIME {
 		knownFocusedFieldID = w.text.fieldID
 		workerComposing = w.text.composing
 	}
-	semanticID, ok := w.ax.resolveSetValue(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue, w.handler, knownFocusedFieldID, workerComposing)
-	if !ok {
+	if isAXTextComposing(semanticID, w.handler, knownFocusedFieldID, workerComposing) {
+		return
+	}
+	// Re-validate window, node, epoch, and modal scope after potentially reentrant handler callbacks.
+	if !w.acceptsAXInput() {
+		return
+	}
+	recheckedID, ok := w.ax.resolveSetValueStatic(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue)
+	if !ok || recheckedID != semanticID {
 		return
 	}
 	if vh, hasVH := w.handler.(platform.AXValueHandler); hasVH {

@@ -1956,6 +1956,8 @@ def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: st
       const host = document.querySelector('.ambi-edit-host');
       const canvas = document.querySelector('canvas');
       const ph = layer.querySelector('[aria-label="G2 Field"]');
+      const lr = layer.getBoundingClientRect();
+      const hr = host.getBoundingClientRect();
       const textNodes = Array.from(host.childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue);
       return {
         sameParent: Boolean(layer && host && layer.parentNode === host.parentNode),
@@ -1968,6 +1970,7 @@ def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: st
         hostECNull: host.editContext == null,
         hostECText: host.editContext ? host.editContext.text : "",
         hostTextNodes: textNodes,
+        hostRectRel: [Math.round(hr.left - lr.left), Math.round(hr.top - lr.top), Math.round(hr.width), Math.round(hr.height)],
         phHidden: ph ? ph.getAttribute('aria-hidden') : null,
         phHasTabindex: ph ? ph.hasAttribute('tabindex') : null,
         activeIsHost: document.activeElement === host,
@@ -1977,6 +1980,7 @@ def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: st
     assert s1["hostRole"] == "textbox" and s1["phHidden"] == "true" and s1["phHasTabindex"] is False, s1
     if expect_backend == "editcontext":
         assert s1["hostTag"] == "DIV" and s1["hostECNull"] is False and s1["hostECText"] == "" and s1["hostTextNodes"] == ["hello"], s1
+        assert s1["hostRectRel"] == [20, 70, 200, 32], s1
     else:
         assert s1["hostTag"] == "INPUT" and s1["hostType"] == "text" and s1["hostValue"] == "" and s1["hostTextNodes"] == [], s1
 
@@ -2086,6 +2090,11 @@ def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: st
     wait_for_marker(page, logs, "SMOKE_G2_STATE mode=secure", since=m_f5)
     page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
     assert page.evaluate("() => document.querySelectorAll('.ambi-edit-host').length === 0 && document.querySelector('canvas').editContext == null") is True
+    sec_info = page.evaluate("""() => {
+      const sec = document.querySelector('.ambi-aria-layer [aria-label="G2 Secret"]');
+      return sec ? { role: sec.getAttribute('role'), desc: sec.getAttribute('aria-roledescription'), hasRO: sec.hasAttribute('aria-readonly') } : null;
+    }""")
+    assert sec_info == {"role": "textbox", "desc": "password", "hasRO": False}, sec_info
 
     # Scenario 6: Return to State A restores focus to aria-layer button, slider AXSetValue works via D4640 canSetValue, exit clean zero.
     m_f4 = len(logs)

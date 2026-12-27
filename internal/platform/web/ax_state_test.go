@@ -681,13 +681,23 @@ func TestAXActionEpochActionsAndSetValue(t *testing.T) {
 		t.Fatalf("selected item click got (%q, %t), want deselect", act, ok)
 	}
 
-	// SetValue guards: numeric NaN/Inf rejected, text blocked while composing on focused target only.
+	// SetValue guards: numeric NaN/Inf rejected, text and spinbutton blocked while composing on focused target only.
 	slE := s.bySemanticID["sl"]
 	if id, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "7.5", nil, "", false); !ok || id != "sl" {
 		t.Fatalf("valid numeric set_value rejected")
 	}
 	if _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "NaN", nil, "", false); ok {
 		t.Fatal("NaN numeric set_value must be rejected")
+	}
+	// R1 P1-3: focused composing spinbutton must be blocked by D4640 composition guard; unfocused remains allowed.
+	spNode := &platform.AXNode{ID: "sp", Role: "spinbutton", Value: "3", Min: new(0.0), Max: new(10.0), Actions: []string{"set_value"}}
+	_, _, _ = s.sync(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{item, slider, tf, spNode}})
+	spE := s.bySemanticID["sp"]
+	if _, ok := s.resolveSetValue(spE.id, spE.actionEpoch, "4", nil, "sp", true); ok {
+		t.Fatal("focused composing spinbutton set_value must be rejected")
+	}
+	if id, ok := s.resolveSetValue(spE.id, spE.actionEpoch, "4", nil, "other", true); !ok || id != "sp" {
+		t.Fatalf("unfocused spinbutton set_value must be allowed while another field composes, got (%q,%t)", id, ok)
 	}
 	tfE := s.bySemanticID["tf"]
 	fh := &fakeAXTextFocusHandler{focusedID: "tf", markStart: -1}

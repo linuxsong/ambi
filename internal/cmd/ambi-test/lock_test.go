@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,9 +35,10 @@ func TestHelperExclusiveLockProcess(t *testing.T) {
 	exclusive := mode != "shared"
 
 	lockPath := os.Getenv("AMBI_TEST_LOCK_HELPER_PATH")
+	holdRaw := os.Getenv("AMBI_TEST_LOCK_HELPER_HOLD")
 	holdDur := 30 * time.Second
-	if raw := os.Getenv("AMBI_TEST_LOCK_HELPER_HOLD"); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil {
+	if holdRaw != "" && holdRaw != "stdin" {
+		if d, err := time.ParseDuration(holdRaw); err == nil {
 			holdDur = d
 		}
 	}
@@ -54,9 +58,152 @@ func TestHelperExclusiveLockProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	fmt.Println("LOCKED")
-	time.Sleep(holdDur)
+	if holdRaw == "stdin" {
+		eof := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			close(eof)
+		}()
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case <-eof:
+			timer.Stop()
+		case <-timer.C:
+		}
+	} else {
+		time.Sleep(holdDur)
+	}
 	lock.Release()
 	os.Exit(0)
+}
+
+// triggerWriter records all written bytes under a mutex and invokes onMatch
+// once after releasing the mutex when needle first appears in the buffer.
+type triggerWriter struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	needle    []byte
+	triggered bool
+	onMatch   func()
+}
+
+func newTriggerWriter(needle string, onMatch func()) *triggerWriter {
+	return &triggerWriter{
+		needle:  []byte(needle),
+		onMatch: onMatch,
+	}
+}
+
+func (w *triggerWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	fire := false
+	if !w.triggered && len(w.needle) > 0 && bytes.Contains(w.buf.Bytes(), w.needle) {
+		w.triggered = true
+		fire = true
+	}
+	onMatch := w.onMatch
+	w.mu.Unlock()
+	if fire && onMatch != nil {
+		onMatch()
+	}
+	return n, err
+}
+
+func (w *triggerWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *triggerWriter) Triggered() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.triggered
+}
+
+// controlledLockHelper owns a lock-holder subprocess released deterministically
+// by closing its stdin pipe so it calls lock.Release() cleanly.
+type controlledLockHelper struct {
+	cmd         *exec.Cmd
+	stdin       *os.File
+	waitDone    chan struct{}
+	waitErr     error
+	releaseOnce sync.Once
+}
+
+func startControlledLockHelper(t *testing.T, lockPath, mode, step string) *controlledLockHelper {
+	t.Helper()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperExclusiveLockProcess$")
+	cmd.Env = append(os.Environ(),
+		lockHelperEnv+"=1",
+		"AMBI_TEST_LOCK_HELPER_MODE="+mode,
+		"AMBI_TEST_LOCK_HELPER_PATH="+lockPath,
+		"AMBI_TEST_LOCK_HELPER_STEP="+step,
+		"AMBI_TEST_LOCK_HELPER_HOLD=stdin",
+	)
+	cmd.Stdin = pr
+
+	readyCh := make(chan struct{})
+	readyOut := newTriggerWriter("LOCKED\n", func() { close(readyCh) })
+	var stderr syncBuffer
+	cmd.Stdout = readyOut
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		t.Fatal(err)
+	}
+	_ = pr.Close()
+
+	h := &controlledLockHelper{
+		cmd:      cmd,
+		stdin:    pw,
+		waitDone: make(chan struct{}),
+	}
+	go func() {
+		h.waitErr = cmd.Wait()
+		close(h.waitDone)
+	}()
+	t.Cleanup(func() {
+		h.release()
+		select {
+		case <-h.waitDone:
+		case <-time.After(2 * time.Second):
+			if h.cmd.Process != nil {
+				_ = h.cmd.Process.Kill()
+			}
+			<-h.waitDone
+		}
+	})
+
+	select {
+	case <-readyCh:
+	case <-h.waitDone:
+		t.Fatalf("controlled lock helper exited before LOCKED: err=%v stdout=%q stderr=%q", h.waitErr, readyOut.String(), stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for controlled lock helper (stdout=%q stderr=%q)", readyOut.String(), stderr.String())
+	}
+	return h
+}
+
+func (h *controlledLockHelper) release() {
+	h.releaseOnce.Do(func() {
+		if h.stdin != nil {
+			_ = h.stdin.Close()
+		}
+	})
+}
+
+func (h *controlledLockHelper) wait() error {
+	h.release()
+	<-h.waitDone
+	return h.waitErr
 }
 
 func startLockHelperProcessWithMode(t *testing.T, lockPath, mode, step string, hold time.Duration, wantLine string) (*exec.Cmd, int) {
@@ -419,6 +566,106 @@ func TestSharedLocksConcurrentAndMutuallyExclusiveWithEx(t *testing.T) {
 	exLock.Release()
 }
 
+func TestTriggerWriterSplitChunkAndIdempotency(t *testing.T) {
+	t.Parallel()
+
+	var emptyCalls atomic.Int32
+	empty := newTriggerWriter("", func() { emptyCalls.Add(1) })
+	if _, err := io.WriteString(empty, "anything\n"); err != nil {
+		t.Fatal(err)
+	}
+	if empty.Triggered() || emptyCalls.Load() != 0 {
+		t.Fatalf("empty needle must never trigger: triggered=%v calls=%d", empty.Triggered(), emptyCalls.Load())
+	}
+
+	var calls atomic.Int32
+	var seenInCallback bool
+	var tw *triggerWriter
+	tw = newTriggerWriter("lock: waiting for", func() {
+		calls.Add(1)
+		// Reading Triggered/String inside onMatch must not deadlock.
+		seenInCallback = tw.Triggered() && strings.Contains(tw.String(), "lock: waiting for")
+	})
+	for _, chunk := range []string{"lock: ", "wait", "ing ", "for"} {
+		if _, err := io.WriteString(tw, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !tw.Triggered() || calls.Load() != 1 || !seenInCallback {
+		t.Fatalf("split chunk match failed: triggered=%v calls=%d seenInCallback=%v buf=%q",
+			tw.Triggered(), calls.Load(), seenInCallback, tw.String())
+	}
+	if _, err := io.WriteString(tw, " lock: waiting for again\n"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("trigger fired %d times, want 1", calls.Load())
+	}
+
+	var raceCalls atomic.Int32
+	rtw := newTriggerWriter("READY", func() { raceCalls.Add(1) })
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				_, _ = io.WriteString(rtw, "READY ")
+				_ = rtw.Triggered()
+				_ = rtw.String()
+			}
+		})
+	}
+	wg.Wait()
+	if !rtw.Triggered() || raceCalls.Load() != 1 {
+		t.Fatalf("concurrent trigger = (triggered=%v, calls=%d), want (true, 1)", rtw.Triggered(), raceCalls.Load())
+	}
+}
+
+func TestControlledLockHelperCleanupOnEarlyRelease(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires process spawning")
+	}
+	lockPath := filepath.Join(t.TempDir(), "early-release.lock")
+	metaPath := lockMetaPath(lockPath)
+
+	t.Run("holder", func(t *testing.T) {
+		startControlledLockHelper(t, lockPath, "exclusive", "bench")
+		held, _, err := ProbeExclusiveLock(lockPath)
+		if err != nil {
+			t.Fatalf("ProbeExclusiveLock while held: %v", err)
+		}
+		if !held {
+			t.Fatal("expected lock to be held before cleanup")
+		}
+		if _, err := os.Stat(metaPath); err != nil {
+			t.Fatalf("expected metadata %s to exist while held: %v", metaPath, err)
+		}
+	})
+
+	held, _, err := ProbeExclusiveLock(lockPath)
+	if err != nil {
+		t.Fatalf("ProbeExclusiveLock after cleanup: %v", err)
+	}
+	if held {
+		t.Fatal("expected lock to be released after subtest cleanup")
+	}
+	if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected metadata %s to be removed by clean lock.Release(), stat err=%v", metaPath, err)
+	}
+
+	sharedPath := filepath.Join(t.TempDir(), "early-release-shared.lock")
+	t.Run("shared", func(t *testing.T) {
+		startControlledLockHelper(t, sharedPath, "shared", "gui")
+		if _, err := AcquireLock(sharedPath, true, LockMeta{Step: "bench"}, 0, nil); !errors.Is(err, ErrLockBusy) {
+			t.Fatalf("expected LOCK_EX to conflict with shared helper, got err=%v", err)
+		}
+	})
+	exLock, err := AcquireLock(sharedPath, true, LockMeta{Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatalf("expected LOCK_EX to succeed after shared helper cleanup: %v", err)
+	}
+	exLock.Release()
+}
+
 func TestExclusiveLockBoundedWaitSucceedsOnRelease(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "js" {
@@ -427,16 +674,19 @@ func TestExclusiveLockBoundedWaitSucceedsOnRelease(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, "wait-success.lock")
 
-	startLockHelperProcess(t, lockPath, "bench", 180*time.Millisecond)
+	helper := startControlledLockHelper(t, lockPath, "exclusive", "bench")
 
-	var buf syncBuffer
-	lock, err := acquireLockWith(lockPath, true, LockMeta{Step: "profile-overhead"}, 5*time.Second, 20*time.Millisecond, &buf, time.Now, time.Sleep)
+	waitOut := newTriggerWriter("lock: waiting for", helper.release)
+	lock, err := acquireLockWith(lockPath, true, LockMeta{Step: "profile-overhead"}, 5*time.Second, 20*time.Millisecond, waitOut, time.Now, time.Sleep)
 	if err != nil {
-		t.Fatalf("bounded wait should succeed after child releases: %v\n%s", err, buf.String())
+		t.Fatalf("bounded wait should succeed after child releases: %v\n%s", err, waitOut.String())
 	}
 	defer lock.Release()
-	if !strings.Contains(buf.String(), "lock: waiting for") {
-		t.Fatalf("expected at least one waiting log line, got %q", buf.String())
+	if !waitOut.Triggered() {
+		t.Fatalf("expected at least one waiting log line, got %q", waitOut.String())
+	}
+	if err := helper.wait(); err != nil {
+		t.Fatalf("controlled lock helper exited with error: %v", err)
 	}
 }
 
@@ -680,13 +930,16 @@ func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
 
 	// 7. Release during wait unblocks and emits waiting progress.
 	relPath := filepath.Join(dir, "release.lock")
-	startLockHelperProcess(t, relPath, "bench", 150*time.Millisecond)
-	var waitBuf syncBuffer
-	if err := waitUntilExclusiveLockFreeWith(context.Background(), relPath, 0, 5*time.Second, 20*time.Millisecond, &waitBuf, time.Now, nil); err != nil {
-		t.Fatalf("wait for release failed: %v\n%s", err, waitBuf.String())
+	helper := startControlledLockHelper(t, relPath, "exclusive", "bench")
+	waitOut := newTriggerWriter("lock: waiting for active lock", helper.release)
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), relPath, 0, 5*time.Second, 20*time.Millisecond, waitOut, time.Now, nil); err != nil {
+		t.Fatalf("wait for release failed: %v\n%s", err, waitOut.String())
 	}
-	if !strings.Contains(waitBuf.String(), "lock: waiting for active lock") {
-		t.Fatalf("expected waiting progress log, got %q", waitBuf.String())
+	if !waitOut.Triggered() {
+		t.Fatalf("expected waiting progress log, got %q", waitOut.String())
+	}
+	if err := helper.wait(); err != nil {
+		t.Fatalf("controlled lock helper exited with error: %v", err)
 	}
 }
 

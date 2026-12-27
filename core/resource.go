@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,7 +142,44 @@ func (r ResourceContext) ReportProgress(progress float32, message string) {
 }
 
 type resourceConfig[T any] struct {
-	disposer func(T)
+	disposer    func(T)
+	disposerSet bool
+}
+
+type builtinHandleKind uint8
+
+const (
+	builtinHandleNone builtinHandleKind = iota
+	builtinHandleSingle
+	builtinHandleSlice
+	builtinHandlePackage
+)
+
+const livePtrInlineCap = 8
+
+func classifyBuiltinHandle[T any]() (builtinHandleKind, func(T)) {
+	switch reflect.TypeFor[T]() {
+	case reflect.TypeFor[FileHandle]():
+		return builtinHandleSingle, func(v T) {
+			if h, ok := any(v).(FileHandle); ok && !isNilFileHandle(h) {
+				_ = h.Close()
+			}
+		}
+	case reflect.TypeFor[[]FileHandle]():
+		return builtinHandleSlice, func(v T) {
+			if files, ok := any(v).([]FileHandle); ok {
+				closeFilesIgnoredErr(files)
+			}
+		}
+	case reflect.TypeFor[DataPackage]():
+		return builtinHandlePackage, func(v T) {
+			if pkg, ok := any(v).(DataPackage); ok {
+				closeDataPackageIgnoredErr(pkg)
+			}
+		}
+	default:
+		return builtinHandleNone, nil
+	}
 }
 
 // ResourceOption configures a Resource[T] constructed by NewResource.
@@ -149,19 +187,23 @@ type ResourceOption[T any] func(*resourceConfig[T])
 
 // WithDispose registers a thread-agnostic value destructor for values owned by
 // a Resource[T] (such as OS file handles, slices of handles, or compound structs).
+// Passing WithDispose[T](nil) explicitly opts out of automatic disposal even for
+// built-in handle types (FileHandle, []FileHandle, DataPackage; D4471 DE-3).
 //
 // Unique ownership transfer contract (D4469):
-//   - Applies ONLY when WithDispose is registered (resources without WithDispose
+//   - Applies ONLY when WithDispose is active (either explicitly registered or
+//     auto-installed for built-in handle types; resources without a disposer
 //     have zero restrictions on shared or cached objects).
 //   - Every successful fetcher return (val, nil) and every Mutate(val) call MUST
 //     transfer an independent ownership unit. Replaced, stale, dropped, cleared,
 //     or unmounted values are unconditionally passed to fn.
 //   - To edit the currently stored value in place without transferring ownership,
 //     use MutateInPlace(func(*T)). For shared/cached underlying objects, either
-//     omit WithDispose or wrap each transfer in an independent refcounted handle.
+//     omit WithDispose (or pass WithDispose[T](nil) for built-in handle types) or
+//     wrap each transfer in an independent refcounted handle.
 //   - Passing a value pointing to the same live non-zero-sized allocation as the
 //     currently stored Data into Mutate or returning it from fetcher panics
-//     Fail-Fast across all builds WITHOUT invoking fn.
+//     Fail-Fast across all builds WITHOUT closing shared handles.
 //   - WithDispose[unsafe.Pointer] is rejected at construction time.
 //
 // Threading and safety contract (Model T1, D4468):
@@ -178,6 +220,7 @@ func WithDispose[T any](fn func(T)) ResourceOption[T] {
 	}
 	return func(cfg *resourceConfig[T]) {
 		cfg.disposer = fn
+		cfg.disposerSet = true
 	}
 }
 
@@ -242,6 +285,159 @@ func topLevelOwnedIdentityChanged[T any](before, after T) (isUnsafe, changed boo
 		return false, true
 	}
 	return false, false
+}
+
+func extractBuiltinFiles[T any](v T) []FileHandle {
+	switch x := any(v).(type) {
+	case []FileHandle:
+		return x
+	case DataPackage:
+		return x.Files
+	default:
+		return nil
+	}
+}
+
+func restoreBuiltinFiles[T any](orig T, origFiles []FileHandle) T {
+	switch x := any(orig).(type) {
+	case []FileHandle:
+		if out, ok := any(origFiles).(T); ok {
+			return out
+		}
+	case DataPackage:
+		x.Files = origFiles
+		if out, ok := any(x).(T); ok {
+			return out
+		}
+	}
+	return orig
+}
+
+type livePtrSet struct {
+	inline   [livePtrInlineCap]uintptr
+	inlineN  int
+	overflow map[uintptr]struct{}
+}
+
+func collectLiveFilePtrs(files []FileHandle) livePtrSet {
+	var set livePtrSet
+	for _, h := range files {
+		ptr, ok := liveNonZeroPointer(h)
+		if !ok {
+			continue
+		}
+		if set.overflow != nil {
+			set.overflow[ptr] = struct{}{}
+			continue
+		}
+		if set.inlineN < livePtrInlineCap {
+			set.inline[set.inlineN] = ptr
+			set.inlineN++
+			continue
+		}
+		set.overflow = make(map[uintptr]struct{}, len(files))
+		for i := range set.inlineN {
+			set.overflow[set.inline[i]] = struct{}{}
+		}
+		set.overflow[ptr] = struct{}{}
+	}
+	return set
+}
+
+func (s *livePtrSet) contains(ptr uintptr) bool {
+	if s.overflow != nil {
+		_, ok := s.overflow[ptr]
+		return ok
+	}
+	for i := range s.inlineN {
+		if s.inline[i] == ptr {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *livePtrSet) empty() bool {
+	return s.inlineN == 0 && len(s.overflow) == 0
+}
+
+func sharesLiveFileHandle(cur, incoming []FileHandle) bool {
+	if len(cur) == 0 || len(incoming) == 0 {
+		return false
+	}
+	set := collectLiveFilePtrs(cur)
+	if set.empty() {
+		return false
+	}
+	for _, h := range incoming {
+		if ptr, ok := liveNonZeroPointer(h); ok && set.contains(ptr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDynamicIncomparableNonPointerFileHandle(h FileHandle) bool {
+	if isNilFileHandle(h) {
+		return false
+	}
+	rv := reflect.ValueOf(h)
+	return rv.Kind() != reflect.Pointer && !rv.Comparable()
+}
+
+func hasDynamicIncomparableFileHandle(files []FileHandle) bool {
+	return slices.ContainsFunc(files, isDynamicIncomparableNonPointerFileHandle)
+}
+
+func unsharedIncomingFiles(cur, incoming []FileHandle) []FileHandle {
+	unique := dedupFileHandles(incoming)
+	if len(unique) == 0 {
+		return nil
+	}
+	set := collectLiveFilePtrs(cur)
+	var unshared []FileHandle
+	for _, h := range unique {
+		if ptr, ok := liveNonZeroPointer(h); ok && set.contains(ptr) {
+			continue
+		}
+		unshared = append(unshared, h)
+	}
+	return unshared
+}
+
+func sameFileHandleSlot(before, after FileHandle) bool {
+	bNil, aNil := isNilFileHandle(before), isNilFileHandle(after)
+	if bNil != aNil {
+		return false
+	}
+	if bNil {
+		return true
+	}
+	bKey, bOK := fileHandleIdentityKey(before)
+	aKey, aOK := fileHandleIdentityKey(after)
+	if bOK && aOK {
+		return bKey == aKey
+	}
+	// Zero-sized pointers share runtime.zerobase (fileHandleIdentityKey returns false);
+	// compare their concrete type and pointer directly, while failing closed on
+	// dynamically incomparable non-pointer values.
+	rb, ra := reflect.ValueOf(before), reflect.ValueOf(after)
+	if rb.Kind() == reflect.Pointer && ra.Kind() == reflect.Pointer {
+		return rb.Type() == ra.Type() && rb.Pointer() == ra.Pointer()
+	}
+	return false
+}
+
+func builtinFilesIdentityChanged(origFiles, curFiles []FileHandle) bool {
+	if len(origFiles) != len(curFiles) {
+		return true
+	}
+	for i := range origFiles {
+		if !sameFileHandleSlot(origFiles[i], curFiles[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 type resourceRunBase struct {
@@ -587,6 +783,7 @@ type Resource[T any] struct {
 	activeRun            *resourceRunBase
 	disposer             func(T)
 	trackLivePtr         bool
+	builtinKind          builtinHandleKind
 	activated            bool
 	presetBeforeActivate bool
 	mutatingInPlace      bool
@@ -624,11 +821,18 @@ func NewResource[K comparable, T any](
 		}
 	}
 
+	builtinKind, defaultDisposer := classifyBuiltinHandle[T]()
+	disposer := cfg.disposer
+	if !cfg.disposerSet {
+		disposer = defaultDisposer
+	}
+
 	r := &Resource[T]{
 		app:          ownerApp,
 		src:          sourceCore{ownerApp: ownerApp},
-		disposer:     cfg.disposer,
+		disposer:     disposer,
 		trackLivePtr: typeMayBePointerOrInterface[T](),
+		builtinKind:  builtinKind,
 	}
 	r.driver = &resourceKeyDriver[K, T]{
 		res:     r,
@@ -701,15 +905,70 @@ func (r *Resource[T]) isRunStale(run *resourceRunBase) bool {
 	return r.disposed || r.discarded || run == nil || r.activeRun != run
 }
 
+func (r *Resource[T]) tracksOwnedIdentity() bool {
+	return r.disposer != nil && (r.trackLivePtr || r.builtinKind >= builtinHandleSlice)
+}
+
+func (r *Resource[T]) sharesLiveOwnedIdentity(cur, incoming T) bool {
+	if r.builtinKind >= builtinHandleSlice {
+		return sharesLiveFileHandle(extractBuiltinFiles(cur), extractBuiltinFiles(incoming))
+	}
+	return sameLiveNonZeroPointer(cur, incoming)
+}
+
 func (r *Resource[T]) hasSameLiveOwnedPtr(incoming T) bool {
-	return r.disposer != nil && r.snap.HasData && r.trackLivePtr && sameLiveNonZeroPointer(r.snap.Data, incoming)
+	return r.tracksOwnedIdentity() && r.snap.HasData && r.sharesLiveOwnedIdentity(r.snap.Data, incoming)
+}
+
+func (r *Resource[T]) hasOwnedTransferViolation(incoming T) bool {
+	if !r.tracksOwnedIdentity() {
+		return false
+	}
+	if r.trackLivePtr && isUnsafePointerValue(incoming) {
+		return true
+	}
+	if r.builtinKind >= builtinHandleSlice && hasDynamicIncomparableFileHandle(extractBuiltinFiles(incoming)) {
+		return true
+	}
+	return r.hasSameLiveOwnedPtr(incoming)
+}
+
+func (r *Resource[T]) closeUnsharedFilesOnViolation(incoming []FileHandle) {
+	var cur []FileHandle
+	if r.snap.HasData {
+		cur = extractBuiltinFiles(r.snap.Data)
+	}
+	unshared := unsharedIncomingFiles(cur, incoming)
+	if len(unshared) == 0 {
+		return
+	}
+	if r.app != nil {
+		r.app.withPhase(phaseDisposing, func() {
+			closeFilesIgnoredErr(unshared)
+		})
+		return
+	}
+	closeFilesIgnoredErr(unshared)
 }
 
 func (r *Resource[T]) checkOwnedTransfer(op string, incoming T) {
-	if r.disposer == nil || !r.trackLivePtr {
+	if !r.tracksOwnedIdentity() {
 		return
 	}
-	rejectUnsafePointer(incoming)
+	if r.trackLivePtr {
+		rejectUnsafePointer(incoming)
+	}
+	if r.builtinKind >= builtinHandleSlice {
+		inFiles := extractBuiltinFiles(incoming)
+		violated := hasDynamicIncomparableFileHandle(inFiles) || (r.snap.HasData && r.sharesLiveOwnedIdentity(r.snap.Data, incoming))
+		if violated {
+			closePanic := callRecover(func() {
+				r.closeUnsharedFilesOnViolation(inFiles)
+			})
+			panic(mergePanic(closePanic, resourceOwnershipError{op: op}))
+		}
+		return
+	}
 	if r.snap.HasData && sameLiveNonZeroPointer(r.snap.Data, incoming) {
 		panic(resourceOwnershipError{op: op})
 	}
@@ -948,7 +1207,7 @@ func (r *Resource[T]) applyFetchSuccess(run *resourceRunBase, val T) {
 	defer func() {
 		r.app.endBatch(completed, tok)
 	}()
-	if r.disposer != nil && r.trackLivePtr && (isUnsafePointerValue(val) || r.hasSameLiveOwnedPtr(val)) {
+	if r.hasOwnedTransferViolation(val) {
 		r.settlePhaseOnOwnedTransferViolation()
 		r.checkOwnedTransfer("Resource.fetch", val)
 	}
@@ -1122,17 +1381,26 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if !r.activated {
 		r.presetBeforeActivate = true
 	}
-	trackOwned := r.disposer != nil && r.trackLivePtr
+	trackOwned := r.tracksOwnedIdentity()
 	var origData T
+	var origFiles []FileHandle
 	if trackOwned {
 		origData = r.snap.Data
+		if r.builtinKind >= builtinHandleSlice {
+			origFiles = slices.Clone(extractBuiltinFiles(r.snap.Data))
+		}
 	}
 	var ownershipViolation any
 	r.mutatingInPlace = true
 	fnPanic := callRecover(func() {
 		defer func() {
 			if trackOwned {
-				if isUnsafe, changed := topLevelOwnedIdentityChanged(origData, r.snap.Data); changed {
+				if r.builtinKind >= builtinHandleSlice {
+					if builtinFilesIdentityChanged(origFiles, extractBuiltinFiles(r.snap.Data)) {
+						r.snap.Data = restoreBuiltinFiles(origData, origFiles)
+						ownershipViolation = resourceOwnershipError{op: "Resource.MutateInPlace"}
+					}
+				} else if isUnsafe, changed := topLevelOwnedIdentityChanged(origData, r.snap.Data); changed {
 					r.snap.Data = origData
 					ownershipViolation = resourceOwnershipError{
 						op:            "Resource.MutateInPlace",

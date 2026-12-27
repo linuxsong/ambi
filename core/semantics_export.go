@@ -1221,8 +1221,7 @@ func canExportSemNode(t *treeStore, n *RenderNode) bool {
 		}
 		anc = semAncCtx{blockedByOverlay: activeModalNode(t) != nil}
 	}
-	for i := len(chain) - 1; i >= 0; i-- {
-		node := chain[i]
+	for i, node := range slices.Backward(chain) {
 		if node.flags&(flagDead|flagHidden) != 0 {
 			return false
 		}

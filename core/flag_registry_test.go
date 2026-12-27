@@ -1,0 +1,169 @@
+package core
+
+import (
+	"testing"
+	"unsafe"
+)
+
+func TestFlagAndEnumRegistries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("inheritedDirtyMask preserves bit 6 tombstone and stable high bits", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			bit  inheritedDirtyMask
+			want inheritedDirtyMask
+		}{
+			{"inhTheme", inhTheme, 1 << 0},
+			{"inhTextStyle", inhTextStyle, 1 << 1},
+			{"inhTextColor", inhTextColor, 1 << 2},
+			{"inhDisabled", inhDisabled, 1 << 3},
+			{"inhHidden", inhHidden, 1 << 4},
+			{"inhPrivate", inhPrivate, 1 << 5},
+			// bit 6 (1 << 6) is permanently reserved as a tombstone for retired inhControlSize.
+			{"inhLayoutDir", inhLayoutDir, 1 << 7},
+			{"inhFallback", inhFallback, 1 << 8},
+		}
+		var union inheritedDirtyMask
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit in %#x", e.name, union)
+			}
+			union |= e.bit
+		}
+		const tombstone inheritedDirtyMask = 1 << 6
+		if inhAll&tombstone != 0 {
+			t.Fatalf("inhAll (%#x) must not contain retired bit 6 tombstone", inhAll)
+		}
+		if inhAll != union {
+			t.Fatalf("inhAll = %#x, want %#x", inhAll, union)
+		}
+		if uint16(inhAll) > arenaFlagInhMask {
+			t.Fatalf("inhAll (%#x) exceeds arenaFlagInhMask (%#x)", inhAll, arenaFlagInhMask)
+		}
+	})
+
+	t.Run("PartStyleFlags bit positions", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			bit  PartStyleFlags
+			want PartStyleFlags
+		}{
+			{"PartChecked", PartChecked, 1 << 0},
+			{"PartSelected", PartSelected, 1 << 1},
+			{"PartHighlighted", PartHighlighted, 1 << 2},
+			{"PartNoSelectedBaseHover", PartNoSelectedBaseHover, 1 << 3},
+			{"PartSkipDisabled", PartSkipDisabled, 1 << 4},
+			{"PartSkipHoverActive", PartSkipHoverActive, 1 << 5},
+		}
+		var union PartStyleFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit", e.name)
+			}
+			union |= e.bit
+		}
+	})
+
+	t.Run("semNodeFlags uint32 bit ownership 0..17", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(semNodeFlags(0)); got != 4 {
+			t.Fatalf("sizeof(semNodeFlags) = %d, want 4 (uint32)", got)
+		}
+		entries := []struct {
+			name string
+			bit  semNodeFlags
+			want semNodeFlags
+		}{
+			{"semFlagDisabled", semFlagDisabled, 1 << 0},
+			{"semFlagReadOnly", semFlagReadOnly, 1 << 1},
+			{"semFlagRequired", semFlagRequired, 1 << 2},
+			{"semFlagInvalid", semFlagInvalid, 1 << 3},
+			{"semFlagFocused", semFlagFocused, 1 << 4},
+			{"semFlagSelected", semFlagSelected, 1 << 5},
+			{"semFlagSecure", semFlagSecure, 1 << 6},
+			{"semFlagModal", semFlagModal, 1 << 7},
+			{"semFlagBusy", semFlagBusy, 1 << 8},
+			{"semFlagPrivate", semFlagPrivate, 1 << 9},
+			{"semFlagMultiselectable", semFlagMultiselectable, 1 << 10},
+			{"semFlagLiveAtomic", semFlagLiveAtomic, 1 << 11},
+			{"semFlagExpandedVal", semFlagExpandedVal, 1 << 12},
+			{"semFlagEditable", semFlagEditable, 1 << 13},
+			{"semFlagMultiline", semFlagMultiline, 1 << 14},
+			{"semFlagScroller", semFlagScroller, 1 << 15},
+			{"semFlagHighlightableSuggestion", semFlagHighlightableSuggestion, 1 << 16},
+			{"semFlagGridView", semFlagGridView, 1 << 17},
+		}
+		var union semNodeFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit", e.name)
+			}
+			union |= e.bit
+		}
+	})
+
+	t.Run("semFieldPresence and semRarePresentMask", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			bit  semFieldPresence
+			want semFieldPresence
+		}{
+			{"semHasRange", semHasRange, 1 << 0},
+			{"semHasExpanded", semHasExpanded, 1 << 1},
+			{"semHasIndex", semHasIndex, 1 << 2},
+			{"semHasCount", semHasCount, 1 << 3},
+			{"semHasRowIndex", semHasRowIndex, 1 << 4},
+			{"semHasColumnIndex", semHasColumnIndex, 1 << 5},
+			{"semHasRowCount", semHasRowCount, 1 << 6},
+			{"semHasColumnCount", semHasColumnCount, 1 << 7},
+		}
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+		}
+		wantRare := semHasRange | semHasIndex | semHasCount |
+			semHasRowIndex | semHasColumnIndex | semHasRowCount | semHasColumnCount
+		if semRarePresentMask != wantRare {
+			t.Fatalf("semRarePresentMask = %#x, want %#x", semRarePresentMask, wantRare)
+		}
+		if semRarePresentMask&semHasExpanded != 0 {
+			t.Fatal("semRarePresentMask must not include semHasExpanded")
+		}
+	})
+
+	t.Run("ControlSize, internalTimerKind, timerLimitMask, and timer budgets", func(t *testing.T) {
+		t.Parallel()
+		if ControlSizeInherit != 0 || ControlSizeCompact != 1 || ControlSizeRegular != 2 || ControlSizeLarge != 3 {
+			t.Fatalf("ControlSize enum drift: %d %d %d %d",
+				ControlSizeInherit, ControlSizeCompact, ControlSizeRegular, ControlSizeLarge)
+		}
+		if internalTimerScrollbar != 0 || internalTimerMotion != 1 || internalTimerEdgeScroll != 2 ||
+			internalTimerCaretBlink != 3 || internalTimerTextSelect != 4 {
+			t.Fatalf("internalTimerKind enum drift: %d %d %d %d %d",
+				internalTimerScrollbar, internalTimerMotion, internalTimerEdgeScroll,
+				internalTimerCaretBlink, internalTimerTextSelect)
+		}
+		if timerLimitUser != 1<<0 || timerLimitInternal != 1<<1 || timerLimitUser&timerLimitInternal != 0 {
+			t.Fatalf("timerLimitMask drift: user=%#x internal=%#x", timerLimitUser, timerLimitInternal)
+		}
+		if maxTimersPerTurn != 256 || maxTimersPerAdvance != 1024 ||
+			maxInternalTimersPerTurn != 512 || maxInternalTimersPerAdvance != 2048 {
+			t.Fatalf("timer budget constant drift: user=(%d,%d) internal=(%d,%d)",
+				maxTimersPerTurn, maxTimersPerAdvance, maxInternalTimersPerTurn, maxInternalTimersPerAdvance)
+		}
+	})
+}

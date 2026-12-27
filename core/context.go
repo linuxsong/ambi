@@ -1157,8 +1157,8 @@ func (cx *Cx) ComponentStyles() *ComponentStyles {
 		return layers[0]
 	default:
 		var merged ComponentStylesOptions
-		for i := len(layers) - 1; i >= 0; i-- {
-			mergeComponentStylesOptions(&merged, &layers[i].opts)
+		for _, cs := range slices.Backward(layers) {
+			mergeComponentStylesOptions(&merged, &cs.opts)
 		}
 		return NewComponentStyles(merged)
 	}

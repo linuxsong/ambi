@@ -319,7 +319,7 @@ func TestComponentStylesReplaceToggleInlineOracleAndStackSlowPath(t *testing.T) 
 			}
 
 			var observed *ComponentStyles
-			var el Element = Func(func(cx *Cx) Element {
+			el := Func(func(cx *Cx) Element {
 				observed = cx.ComponentStyles()
 				return Div()
 			})
@@ -358,7 +358,7 @@ func TestComponentStylesReplaceToggleInlineOracleAndStackSlowPath(t *testing.T) 
 		// Also verify overlapping slot precedence across 9 layers (innermost wins over outermost + App).
 		app := NewApp()
 		app.SetComponentStyles(NewComponentStyles(ComponentStylesOptions{Tooltip: NewStyle().Padding(1).Build()}))
-		var el Element = Func(func(cx *Cx) Element {
+		el := Func(func(cx *Cx) Element {
 			got := cx.ComponentStyles()
 			if got == nil || got.Options().Tooltip.spec.core.padding[0] != 9 {
 				t.Fatalf("expected innermost layer 9 to win, got %+v", got)

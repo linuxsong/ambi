@@ -62,18 +62,24 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 				wantSub: "XDomain does not apply to XCategories",
 			},
 			{
-				name:    "xtimeformat_needs_xtime",
-				build:   func() *chart.XYChart { return chart.Line(s1).XTimeFormat(func(t time.Time) string { return t.String() }) },
+				name: "xtimeformat_needs_xtime",
+				build: func() *chart.XYChart {
+					return chart.Line(s1).XTimeFormat(func(t time.Time) string { return t.String() })
+				},
 				wantSub: "XTimeFormat needs XTime",
 			},
 			{
-				name:    "xformat_disallowed_on_xtime",
-				build:   func() *chart.XYChart { return chart.Line(s1).XTime([]time.Time{t0, t1}).XFormat(func(v float64) string { return fmt.Sprint(v) }) },
+				name: "xformat_disallowed_on_xtime",
+				build: func() *chart.XYChart {
+					return chart.Line(s1).XTime([]time.Time{t0, t1}).XFormat(func(v float64) string { return fmt.Sprint(v) })
+				},
 				wantSub: "XFormat does not apply to XTime",
 			},
 			{
-				name:    "xformat_disallowed_on_xcategories",
-				build:   func() *chart.XYChart { return chart.Line(s1).XCategories([]string{"x", "y"}).XFormat(func(v float64) string { return fmt.Sprint(v) }) },
+				name: "xformat_disallowed_on_xcategories",
+				build: func() *chart.XYChart {
+					return chart.Line(s1).XCategories([]string{"x", "y"}).XFormat(func(v float64) string { return fmt.Sprint(v) })
+				},
 				wantSub: "XFormat does not apply to XCategories",
 			},
 			// Axis validation (4 rules across AxisLeft and AxisBottom).
@@ -93,18 +99,24 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 				wantSub: "AxisLeft: TickTimes and TimeFormat need a time axis",
 			},
 			{
-				name:    "axis_bottom_timeformat_needs_time",
-				build:   func() *chart.XYChart { return chart.XY().Layers(chart.AxisBottom().TimeFormat(func(time.Time) string { return "" }), chart.Lines(s1)) },
+				name: "axis_bottom_timeformat_needs_time",
+				build: func() *chart.XYChart {
+					return chart.XY().Layers(chart.AxisBottom().TimeFormat(func(time.Time) string { return "" }), chart.Lines(s1))
+				},
 				wantSub: "AxisBottom: TickTimes and TimeFormat need a time axis",
 			},
 			{
-				name:    "axis_bottom_tickvalues_disallowed_on_time",
-				build:   func() *chart.XYChart { return chart.XY().XTime([]time.Time{t0, t1}).Layers(chart.AxisBottom().TickValues(1, 2), chart.Lines(s1)) },
+				name: "axis_bottom_tickvalues_disallowed_on_time",
+				build: func() *chart.XYChart {
+					return chart.XY().XTime([]time.Time{t0, t1}).Layers(chart.AxisBottom().TickValues(1, 2), chart.Lines(s1))
+				},
 				wantSub: "AxisBottom: TickValues and Format do not apply to a time axis",
 			},
 			{
-				name:    "axis_bottom_format_disallowed_on_category",
-				build:   func() *chart.XYChart { return chart.XY().XCategories([]string{"a", "b"}).Layers(chart.AxisBottom().Ticks(2), chart.Lines(s1)) },
+				name: "axis_bottom_format_disallowed_on_category",
+				build: func() *chart.XYChart {
+					return chart.XY().XCategories([]string{"a", "b"}).Layers(chart.AxisBottom().Ticks(2), chart.Lines(s1))
+				},
 				wantSub: "AxisBottom: a category axis has one tick per category",
 			},
 			// Bars validation (4 rules).
@@ -191,6 +203,31 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 				wantSub: "Height must be finite and positive",
 			},
 			{
+				name:    "height_zero_then_fillheight",
+				build:   func() *chart.XYChart { return chart.Line(s1).Height(0).FillHeight() },
+				wantSub: "Height must be finite and positive",
+			},
+			{
+				name:    "height_negative_then_fillheight",
+				build:   func() *chart.XYChart { return chart.Line(s1).Height(-1).FillHeight() },
+				wantSub: "Height must be finite and positive",
+			},
+			{
+				name:    "height_nan_then_fillheight",
+				build:   func() *chart.XYChart { return chart.Line(s1).Height(float32(math.NaN())).FillHeight() },
+				wantSub: "Height must be finite and positive",
+			},
+			{
+				name:    "height_pos_inf_then_fillheight",
+				build:   func() *chart.XYChart { return chart.Line(s1).Height(float32(math.Inf(1))).FillHeight() },
+				wantSub: "Height must be finite and positive",
+			},
+			{
+				name:    "height_neg_inf_then_fillheight",
+				build:   func() *chart.XYChart { return chart.Line(s1).Height(float32(math.Inf(-1))).FillHeight() },
+				wantSub: "Height must be finite and positive",
+			},
+			{
 				name:    "padding_negative",
 				build:   func() *chart.XYChart { return chart.Line(s1).Padding(4, 4, -1, 4) },
 				wantSub: "Padding must be finite and non-negative",
@@ -241,8 +278,10 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 				wantSub: "Areas: FillOpacity must be finite and between 0 and 1",
 			},
 			{
-				name:    "layer_bars_radius_negative",
-				build:   func() *chart.XYChart { return chart.XY().XCategories([]string{"a", "b"}).Layers(chart.Bars(s1).Radius(-3)) },
+				name: "layer_bars_radius_negative",
+				build: func() *chart.XYChart {
+					return chart.XY().XCategories([]string{"a", "b"}).Layers(chart.Bars(s1).Radius(-3))
+				},
 				wantSub: "Bars: Radius must be finite and non-negative",
 			},
 			{
@@ -488,6 +527,36 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 		if !strings.Contains(timeNode.Value(), "–") {
 			t.Fatalf("expected time bucket range separator in summary, got %q", timeNode.Value())
 		}
-		mustVerifyIncremental(t, hRich)
+		// Reversed XTimeDomain time-bucket bars + valid FillHeight regressions.
+		revT0 := time.Date(2026, 7, 11, 10, 0, 0, 0, time.UTC)
+		revT1 := revT0.Add(30 * time.Minute)
+		revT2 := revT1.Add(30 * time.Minute)
+		var revAxisChecked bool
+		revRoot := core.Column(
+			chart.Bar(chart.S("rev-buckets", []float64{12, 34})).
+				ID("rev-time-bars").
+				XTime([]time.Time{revT0, revT1}).
+				Until([]time.Time{revT1, revT2}).
+				XTimeDomain(revT2, revT0).
+				Height(100).
+				Add(chart.Draw(func(_ *core.Painter, sc chart.Scales) {
+					revAxisChecked = sc.XTime(revT0) > sc.XTime(revT2) &&
+						math.Abs(float64(sc.XTime(revT2)-sc.Left())) <= 1 &&
+						math.Abs(float64(sc.XTime(revT0)-sc.Right())) <= 1
+				})).Element(),
+			chart.Sparkline([]float64{2, 5, 3}).ID("spark-fill").FillHeight().Element(),
+		).Style(core.NewStyle().WidthFull().Height(180).Build())
+		hRev := newHeadlessVerify(t, revRoot, dev.WithSize(320, 180))
+		if errs := hRev.Errors(); len(errs) != 0 {
+			t.Fatalf("reversed time bars errors: %v", errs)
+		}
+		if !revAxisChecked {
+			t.Fatal("reversed XTimeDomain axis orientation check failed")
+		}
+		revNode, ok := hRev.Find("rev-time-bars")
+		if !ok || !strings.Contains(revNode.Value(), "2 points") {
+			t.Fatalf("reversed time bars summary = ok:%v val:%q", ok, revNode.Value())
+		}
+		mustVerifyIncremental(t, hRev)
 	})
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/linuxsong/ambi/chart"
 	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
 )
 
 var (
@@ -143,6 +144,55 @@ func TestChartStringsImmutableHandleIsolationAndOracle(t *testing.T) {
 		scoped, ok = h.Find("scoped-chart")
 		if !ok || scoped.Value() != "LOC_B:1:cpu:MISSING_B" {
 			t.Fatalf("switched scoped value = %q, want LOC_B:1:cpu:MISSING_B", scoped.Value())
+		}
+		mustVerifyIncremental(t, h)
+	})
+
+	t.Run("nested_with_strings_overrides_and_restores_outer", func(t *testing.T) {
+		root := chart.WithStrings(customStringsA,
+			core.Column(
+				chart.Line(chart.S("before", []float64{math.NaN()})).ID("outer-before").Height(70).Element(),
+				chart.WithStrings(customStringsB,
+					chart.Line(chart.S("inner", []float64{math.NaN()})).ID("inner-override").Height(70).Element(),
+				),
+				chart.Line(chart.S("after", []float64{math.NaN()})).ID("outer-after").Height(70).Element(),
+			).Style(core.NewStyle().WidthFull().Build()),
+		)
+		h := newHeadlessVerify(t, root, dev.WithSize(400, 260))
+
+		before, ok := h.Find("outer-before")
+		if !ok || before.Value() != "LOC_A:1/1:before:MISSING_A" {
+			t.Fatalf("outer-before = ok:%v val:%q", ok, before.Value())
+		}
+		inner, ok := h.Find("inner-override")
+		if !ok || inner.Value() != "LOC_B:1:inner:MISSING_B" {
+			t.Fatalf("inner-override = ok:%v val:%q", ok, inner.Value())
+		}
+		after, ok := h.Find("outer-after")
+		if !ok || after.Value() != "LOC_A:1/1:after:MISSING_A" {
+			t.Fatalf("outer-after = ok:%v val:%q", ok, after.Value())
+		}
+		mustVerifyIncremental(t, h)
+	})
+
+	t.Run("new_strings_isolates_post_call_input_mutation", func(t *testing.T) {
+		cfg := chart.Strings{
+			XYSummary: func(s chart.XYSummary) string {
+				return "FROZEN:" + s.Series[0].Latest
+			},
+			Missing: "M_FROZEN",
+		}
+		set := chart.NewStrings(cfg)
+		// Mutate the caller's Strings struct after NewStrings returns.
+		cfg.Missing = "M_MUTATED"
+		cfg.XYSummary = func(chart.XYSummary) string { return "MUTATED" }
+
+		h := newHeadlessVerify(t, chart.WithStrings(set,
+			chart.Line(chart.S("x", []float64{math.NaN()})).ID("frozen-str").Element(),
+		))
+		node, ok := h.Find("frozen-str")
+		if !ok || node.Value() != "FROZEN:M_FROZEN" {
+			t.Fatalf("NewStrings affected by post-call struct mutation: ok=%v val=%q", ok, node.Value())
 		}
 		mustVerifyIncremental(t, h)
 	})

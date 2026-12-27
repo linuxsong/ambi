@@ -672,7 +672,7 @@ type model struct {
 }
 
 type themeColors struct {
-	text, muted, border, accent, surface, bg core.Color
+	muted, border, bg core.Color
 }
 
 func themeOf(th *core.Theme) themeColors {
@@ -680,12 +680,9 @@ func themeOf(th *core.Theme) themeColors {
 		th = core.LightTheme()
 	}
 	return themeColors{
-		text:    th.Text,
-		muted:   th.TextMuted,
-		border:  th.Border,
-		accent:  th.Accent,
-		surface: th.Surface,
-		bg:      th.Background,
+		muted:  th.TextMuted,
+		border: th.Border,
+		bg:     th.Background,
 	}
 }
 
@@ -836,7 +833,7 @@ func (snap *xyPropsSnapshot) validateOptions() error {
 	if err := snap.checkX(); err != nil {
 		return err
 	}
-	if !snap.fill && (!finite32(snap.height) || snap.height <= 0) {
+	if !finite32(snap.height) || snap.height <= 0 {
 		return snap.errorf("Height must be finite and positive, got %v", snap.height)
 	}
 	if snap.padding != nil {

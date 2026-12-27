@@ -17,19 +17,19 @@ func TestXYPaintRecomputesOnUnrelatedDirtyFrame(t *testing.T) {
 	var lastLeft, lastRight float32
 
 	vals := []float64{10, 40, 25, 60}
-	root := core.Func(func(cx *core.Cx) core.Element {
-		v := tick.Get(cx)
-		return core.Column(
-			core.Text(fmt.Sprintf("sibling=%d", v)).ID("sibling"),
-			chart.Line(chart.S("s", vals)).
-				ID("chart").
-				Height(140).
-				Add(chart.Draw(func(_ *core.Painter, sc chart.Scales) {
-					paintCalls++
-					lastLeft, lastRight = sc.Left(), sc.Right()
-				})).Element(),
-		).Style(core.NewStyle().WidthFull().HeightFull().Build())
+	chartEl := chart.Line(chart.S("s", vals)).
+		ID("chart").
+		Height(140).
+		Add(chart.Draw(func(_ *core.Painter, sc chart.Scales) {
+			paintCalls++
+			lastLeft, lastRight = sc.Left(), sc.Right()
+		})).Element()
+
+	sibling := core.Func(func(cx *core.Cx) core.Element {
+		return core.Text(fmt.Sprintf("sibling=%d", tick.Get(cx))).ID("sibling")
 	})
+
+	root := core.Column(sibling, chartEl).Style(core.NewStyle().WidthFull().HeightFull().Build())
 
 	h := newHeadlessVerify(t, root, dev.WithSize(400, 220))
 	if paintCalls == 0 {
@@ -86,6 +86,18 @@ func TestXYPlotInvalidatesOnPixelScaleAndTextContext(t *testing.T) {
 		var measuredLeft float32
 		var paintCount int
 
+		// Static reused chart element outside core.Func so theme and inherited
+		// text-context invalidations are exercised without parent-rebuilt props.
+		chartEl := chart.Line(chart.S("metric", []float64{0, 111111})).
+			ScopeID("ctx").
+			ID("ctx-chart").
+			Legend(chart.Bottom).
+			Height(140).
+			Add(chart.Draw(func(_ *core.Painter, sc chart.Scales) {
+				paintCount++
+				measuredLeft = sc.Left()
+			})).Element()
+
 		root := core.Func(func(cx *core.Cx) core.Element {
 			th := core.LightTheme()
 			if dark.Get(cx) {
@@ -98,21 +110,21 @@ func TestXYPlotInvalidatesOnPixelScaleAndTextContext(t *testing.T) {
 				wrapStyle.FontFamily(core.FontFamilies(core.FontSansSerif)).FontSize(12)
 			}
 			return core.WithTheme(th,
-				core.Column(
-					chart.Line(chart.S("metric", []float64{0, 123456})).
-						ID("ctx-chart").
-						Height(140).
-						Add(chart.Draw(func(_ *core.Painter, sc chart.Scales) {
-							paintCount++
-							measuredLeft = sc.Left()
-						})).Element(),
-				).Style(wrapStyle.Build()),
+				core.Column(chartEl).Style(wrapStyle.Build()),
 			)
 		})
 
 		h := newHeadlessVerify(t, root, dev.WithSize(420, 200))
 		if paintCount == 0 || measuredLeft <= 0 {
 			t.Fatalf("expected valid initial paint and left margin, count=%d left=%v", paintCount, measuredLeft)
+		}
+		lightSwatch, err := dev.InspectPath(h, "ctx/~div[3]")
+		if err != nil {
+			t.Fatalf("InspectPath light swatch failed: %v", err)
+		}
+		wantLight := chart.Palette(core.LightTheme())[0].Resolve(core.LightTheme())
+		if lightSwatch.Style.Background != wantLight {
+			t.Fatalf("initial palette swatch = %+v, want light %+v", lightSwatch.Style.Background, wantLight)
 		}
 		mustVerifyIncremental(t, h)
 
@@ -121,12 +133,24 @@ func TestXYPlotInvalidatesOnPixelScaleAndTextContext(t *testing.T) {
 		if paintCount <= beforeTheme {
 			t.Fatalf("expected repaint on theme change: before=%d after=%d", beforeTheme, paintCount)
 		}
+		darkSwatch, err := dev.InspectPath(h, "ctx/~div[3]")
+		if err != nil {
+			t.Fatalf("InspectPath dark swatch failed: %v", err)
+		}
+		wantDark := chart.Palette(core.DarkTheme())[0].Resolve(core.DarkTheme())
+		if darkSwatch.Style.Background != wantDark || darkSwatch.Style.Background == lightSwatch.Style.Background {
+			t.Fatalf("dark theme did not update chart palette swatch: got=%+v want=%+v", darkSwatch.Style.Background, wantDark)
+		}
 		mustVerifyIncremental(t, h)
 
 		beforeFont := paintCount
+		leftBeforeFont := measuredLeft
 		h.Run(func(_ *core.App) { useMono.Set(true) })
 		if paintCount <= beforeFont {
 			t.Fatalf("expected repaint on text context change: before=%d after=%d", beforeFont, paintCount)
+		}
+		if measuredLeft == leftBeforeFont {
+			t.Fatalf("expected Y-axis label margin to change on font family switch: stayed %v", measuredLeft)
 		}
 		mustVerifyIncremental(t, h)
 	})

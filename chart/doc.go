@@ -11,9 +11,9 @@
 //     configured with static preset layers.
 //
 //     chart.Line(chart.S("p50", p50), chart.S("p99", p99)).
-//         ID("latency").
-//         XTime(ts).Curve(chart.Monotone).Legend(chart.Bottom).
-//         Element()
+//     ID("latency").
+//     XTime(ts).Curve(chart.Monotone).Legend(chart.Bottom).
+//     Element()
 //
 //   - The XY container with composable layers drawn in declaration order:
 //     Grid, AxisLeft, AxisBottom, Lines, Areas, Bars, Points, and Draw.

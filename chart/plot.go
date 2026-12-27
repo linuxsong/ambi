@@ -120,7 +120,6 @@ type plot struct {
 	xLabels                  []string  // "" for a tick without label
 	labelH                   float32
 	px                       []float32 // x coordinate of every point
-	paths                    map[int][]*vpath
 }
 
 const (
@@ -282,7 +281,6 @@ func (m *model) layout(s surface, w, h float32) *plot {
 		h:          h,
 		kind:       m.kind,
 		strictAscX: isStrictlyAscendingFinite(m.xs),
-		paths:      map[int][]*vpath{},
 	}
 	left, bottom := m.axes()
 	edge := m.edge()

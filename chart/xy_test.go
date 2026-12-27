@@ -267,6 +267,13 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 		t1 := t0.Add(time.Hour)
 		t2 := t1.Add(time.Hour)
+		fmtHHMM := func(tm time.Time) string { return tm.UTC().Format("15:04") }
+
+		type scalesSnap struct {
+			painted                  bool
+			left, right, top, bottom float32
+			y50, xT0, xT2            float32
+		}
 
 		vals := []float64{10, 20}
 		times := []time.Time{t0, t1}
@@ -278,23 +285,64 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 
 		s := chart.S("reqs", vals)
 		bars := chart.Bars(s).Until(ends)
-		leftAxis := chart.AxisLeft().TickValues(tickVals...)
+		leftAxis := chart.AxisLeft().Ticks(5).TickValues(tickVals...)
 		bottomAxis := chart.AxisBottom().TickTimes(tickTimes...)
 
-		var capturedY50 float32
-		var frozenPainted bool
+		var frozenSc scalesSnap
 		builder := chart.XY().
+			ScopeID("frozen").
 			ID("frozen-chart").
 			Title("Frozen Title").
+			Height(200).
+			Legend(chart.Bottom).
 			XTime(times).
+			XTimeFormat(fmtHHMM).
 			YInclude(yInc...).
 			Colors(cols...).
 			Layers(leftAxis, bottomAxis, bars, chart.Draw(func(_ *core.Painter, sc chart.Scales) {
-				frozenPainted = true
-				capturedY50 = sc.Y(50)
+				frozenSc = scalesSnap{
+					painted: true,
+					left:    sc.Left(),
+					right:   sc.Right(),
+					top:     sc.Top(),
+					bottom:  sc.Bottom(),
+					y50:     sc.Y(50),
+					xT0:     sc.XTime(t0),
+					xT2:     sc.XTime(t2),
+				}
 			}))
 
 		frozenElem := builder.Element()
+
+		// Construct an identical unmutated baseline chart for direct comparison.
+		var baseSc scalesSnap
+		baseElem := chart.XY().
+			ScopeID("base").
+			ID("base-chart").
+			Title("Frozen Title").
+			Height(200).
+			Legend(chart.Bottom).
+			XTime([]time.Time{t0, t1}).
+			XTimeFormat(fmtHHMM).
+			YInclude(50).
+			Colors(core.RGB(0x224466)).
+			Layers(
+				chart.AxisLeft().Ticks(5).TickValues(0, 25, 50),
+				chart.AxisBottom().TickTimes(t0, t1),
+				chart.Bars(chart.S("reqs", []float64{10, 20})).Until([]time.Time{t1, t2}),
+				chart.Draw(func(_ *core.Painter, sc chart.Scales) {
+					baseSc = scalesSnap{
+						painted: true,
+						left:    sc.Left(),
+						right:   sc.Right(),
+						top:     sc.Top(),
+						bottom:  sc.Bottom(),
+						y50:     sc.Y(50),
+						xT0:     sc.XTime(t0),
+						xT2:     sc.XTime(t2),
+					}
+				}),
+			).Element()
 
 		// Mutate every caller-owned slice, layer, series, and builder field after Element().
 		vals[0] = 9999
@@ -304,42 +352,74 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		yInc[0] = 5000
 		cols[0] = core.RGB(0xff0000)
 		tickTimes[0] = t0.Add(72 * time.Hour)
-		tickVals[2] = 9000
+		tickVals[2] = 999999
 		s.Color(core.RGB(0x00ff00))
 		bars.Until([]time.Time{t0.Add(96 * time.Hour)})
-		leftAxis.TickValues(1, 2, 3)
+		leftAxis.TickValues(100000, 200000, 300000)
 		bottomAxis.TickTimes(t0.Add(96 * time.Hour))
 		builder.Title("Mutated Title").Height(600).XCategories([]string{"mutated"})
 
 		tick := core.NewState(0)
-		root := core.Func(func(cx *core.Cx) core.Element {
-			return core.Column(
-				core.Text(fmt.Sprintf("tick=%d", tick.Get(cx))),
-				frozenElem,
-			).Style(core.NewStyle().WidthFull().Build())
+		sibling := core.Func(func(cx *core.Cx) core.Element {
+			return core.Text(fmt.Sprintf("tick=%d", tick.Get(cx)))
 		})
-		h := newHeadlessVerify(t, root)
-		if !frozenPainted {
-			t.Fatal("frozen-chart Canvas did not paint")
+		root := core.Column(sibling, frozenElem, baseElem).Style(core.NewStyle().WidthFull().Build())
+		h := newHeadlessVerify(t, root, dev.WithSize(480, 480))
+		if !frozenSc.painted || !baseSc.painted {
+			t.Fatalf("expected both charts to paint: frozen=%v base=%v", frozenSc.painted, baseSc.painted)
 		}
-		node, ok := h.Find("frozen-chart")
+
+		node, ok := h.Find("frozen/frozen-chart")
 		if !ok {
-			t.Fatal("frozen-chart not found")
+			t.Fatal("frozen/frozen-chart not found")
+		}
+		baseNode, ok := h.Find("base/base-chart")
+		if !ok {
+			t.Fatal("base/base-chart not found")
 		}
 		if node.Label() != "Frozen Title" {
 			t.Fatalf("title mutated after Element(): got %q", node.Label())
 		}
+		if node.Value() != baseNode.Value() {
+			t.Fatalf("frozen summary diverged from unmutated baseline:\n got  %q\n want %q", node.Value(), baseNode.Value())
+		}
 		if !strings.Contains(node.Value(), "min 10, max 20, latest 20") {
 			t.Fatalf("series values mutated after Element(): got %q", node.Value())
 		}
-		if math.IsNaN(float64(capturedY50)) {
-			t.Fatal("expected finite Y(50) coordinate")
+		if !strings.Contains(node.Value(), "10:00") || !strings.Contains(node.Value(), "12:00") {
+			t.Fatalf("frozen time range mutated after Element(): got %q", node.Value())
 		}
-		firstY50 := capturedY50
+
+		// yInclude=[50] must keep Y(50) at the top of the plot area, not scaled to 5000.
+		if math.Abs(float64(frozenSc.y50-frozenSc.top)) > 1 {
+			t.Fatalf("yInclude mutated: y50=%v top=%v bottom=%v", frozenSc.y50, frozenSc.top, frozenSc.bottom)
+		}
+		// times/ends/bars.Until must keep XTime(t0) at left and XTime(t2) at right.
+		if math.Abs(float64(frozenSc.xT0-frozenSc.left)) > 1 || math.Abs(float64(frozenSc.xT2-frozenSc.right)) > 1 {
+			t.Fatalf("time domain mutated: xT0=%v (left=%v), xT2=%v (right=%v)", frozenSc.xT0, frozenSc.left, frozenSc.xT2, frozenSc.right)
+		}
+		// Axis TickValues / TickTimes must match unmutated baseline plot box exactly.
+		if frozenSc != baseSc {
+			t.Fatalf("frozen plot scales diverged from unmutated baseline:\n got  %+v\n want %+v", frozenSc, baseSc)
+		}
+
+		// Colors and Series.Color mutations must not affect frozen legend swatch color (0x224466).
+		frozenSwatch, err := dev.InspectPath(h, "frozen/~div[3]")
+		if err != nil {
+			t.Fatalf("InspectPath frozen swatch failed: %v", err)
+		}
+		baseSwatch, err := dev.InspectPath(h, "base/~div[3]")
+		if err != nil {
+			t.Fatalf("InspectPath base swatch failed: %v", err)
+		}
+		wantColor := core.RGB(0x224466).Resolve(core.LightTheme())
+		if frozenSwatch.Style.Background != wantColor || frozenSwatch.Style.Background != baseSwatch.Style.Background {
+			t.Fatalf("frozen swatch color mutated: got=%+v base=%+v want=%+v", frozenSwatch.Style.Background, baseSwatch.Style.Background, wantColor)
+		}
 
 		h.Run(func(_ *core.App) { tick.Set(1) })
-		if capturedY50 != firstY50 {
-			t.Fatalf("frozen chart scale drifted across frames: %v -> %v", firstY50, capturedY50)
+		if frozenSc != baseSc {
+			t.Fatalf("frozen chart scale drifted across frames: got=%+v want=%+v", frozenSc, baseSc)
 		}
 		mustVerifyIncremental(t, h)
 	})

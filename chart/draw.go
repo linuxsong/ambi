@@ -108,21 +108,17 @@ func (m *model) draw(s surface, p *plot) {
 		s.ClipRect(p.left-ex, p.top-e, p.right-p.left+2*ex, bottom-p.top+e, draw)
 	}
 	var shared *seriesPathBuilder
-	for li, l := range m.layers {
+	for _, l := range m.layers {
 		switch l.kind {
 		case kGrid:
 			m.drawGrid(s, p, l.grid)
 		case kAxis:
 			m.drawAxis(s, p, l.axis)
 		case kLines, kAreas:
-			paths := p.paths[li]
-			if paths == nil {
-				if shared == nil {
-					shared = m.newSeriesPathBuilder()
-				}
-				paths = m.buildLayerPaths(p, l, shared)
-				p.paths[li] = paths
+			if shared == nil {
+				shared = m.newSeriesPathBuilder()
 			}
+			paths := m.buildLayerPaths(p, l, shared)
 			clip(func() { m.drawSeries(s, p, l, paths) })
 		case kPoints:
 			clip(func() {
@@ -301,8 +297,9 @@ func (p *plot) bandX(i int, ends []time.Time) (x0, x1 float32, ok bool) {
 	if math.IsNaN(startPx) || math.IsNaN(endPx) {
 		return 0, 0, false
 	}
-	x0 = float32(max(float64(p.left), startPx))
-	x1 = float32(min(float64(p.right), endPx))
+	lo, hi := min(startPx, endPx), max(startPx, endPx)
+	x0 = float32(max(float64(p.left), lo))
+	x1 = float32(min(float64(p.right), hi))
 	return x0, x1, finite64(float64(x0)) && finite64(float64(x1)) && x1 > x0
 }
 

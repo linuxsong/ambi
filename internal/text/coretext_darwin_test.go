@@ -938,7 +938,10 @@ func TestCoreTextFallbackBySize(t *testing.T) {
 		}
 		ui := ctFontCreateUIFontForLanguage(typ, size, 0)
 		defer cfRelease(ui)
-		ref, ok := ctFallback(ui, []rune("中"), "")
+		fs.mu.Lock()
+		wantLang := fs.fallbackLocaleCT(fs.chainFor(WeightRegular, FontSansSerif, false, ""), []rune("中"))
+		fs.mu.Unlock()
+		ref, ok := ctFallback(ui, []rune("中"), wantLang)
 		if !ok {
 			t.Fatalf("no CoreText fallback for 中 at %v pt", size)
 		}
@@ -1004,6 +1007,64 @@ func TestCTLangFallback(t *testing.T) {
 		seen[f] = c.tag
 	}
 	t.Logf("ko: %s, no language: %s", hanFamily(fs, "ko", "-"), hanFamily(fs, "", "-"))
+}
+
+// TestCoreTextSetLanguagesFallback verifies that macOS CoreText fallback
+// dynamically follows FontSystem.SetLanguages when Style.Lang is empty (D4476).
+func TestCoreTextSetLanguagesFallback(t *testing.T) {
+	if !coreTextAvailable() {
+		t.Skip("CoreText is not available")
+	}
+	if ctFontCreateForStringWithLanguage == nil {
+		t.Skip("CTFontCreateForStringWithLanguage is not available")
+	}
+	fs, err := NewFontSystem(Options{System: true, Languages: []string{"zh-Hans"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+
+	faceFamily := func() string {
+		t.Helper()
+		p := fs.Layout("直", Style{Size: 14}, LayoutOptions{})
+		if len(p.Lines) == 0 || len(p.Lines[0].Glyphs) == 0 {
+			t.Fatal("missing glyph for 直")
+		}
+		g := p.Lines[0].Glyphs[0]
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		return fs.faces[g.Face-1].family
+	}
+
+	got := faceFamily()
+	if !strings.Contains(got, "PingFang") || !strings.HasSuffix(got, " SC") {
+		t.Fatalf("initial zh-Hans family = %q, want PingFang… SC", got)
+	}
+
+	gen0 := fs.Generation()
+	if !fs.SetLanguages([]string{"ja"}) {
+		t.Fatal("SetLanguages([ja]) = false, want true")
+	}
+	if gotGen := fs.Generation(); gotGen != gen0+1 {
+		t.Fatalf("Generation() = %d, want %d", gotGen, gen0+1)
+	}
+	if got = faceFamily(); !strings.Contains(got, "Hiragino") {
+		t.Fatalf("after SetLanguages([ja]) family = %q, want Hiragino", got)
+	}
+
+	if !fs.SetLanguages([]string{"zh-Hant"}) {
+		t.Fatal("SetLanguages([zh-Hant]) = false, want true")
+	}
+	if got = faceFamily(); !strings.Contains(got, "PingFang") || !strings.HasSuffix(got, " TC") {
+		t.Fatalf("after SetLanguages([zh-Hant]) family = %q, want PingFang… TC", got)
+	}
+
+	if !fs.SetLanguages(nil) {
+		t.Fatal("SetLanguages(nil) = false, want true")
+	}
+	if got = faceFamily(); !strings.Contains(got, "PingFang") || !strings.HasSuffix(got, " SC") {
+		t.Fatalf("after SetLanguages(nil) family = %q, want PingFang… SC", got)
+	}
 }
 
 // The regional format is the user's AppleLocale preference, independent of

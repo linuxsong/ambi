@@ -64,6 +64,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindEditableText {
 		st.tree.editableNodeCount++
 	}
+	if kind == kindTextLink {
+		st.tree.textLinkCount++
+	}
 	if kind == kindOverflowRow {
 		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
 	}
@@ -1735,7 +1738,7 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	if len(elem.spans) == 0 {
 		t.reconcilePlainTextCold(st, node, c, elem.content)
 	} else {
-		t.reconcileRichTextCold(node, c, elem.content, elem.spans)
+		t.reconcileRichTextCold(st, node, c, elem.content, elem.spans)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile

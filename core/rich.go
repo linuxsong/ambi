@@ -1,7 +1,9 @@
 package core
 
 import (
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -125,6 +127,32 @@ type resolvedSpanVisual struct {
 	hasTextColor bool
 	hasBg        bool
 	hasBorder    bool
+}
+
+type textLinkCold struct {
+	spanIndex int    // index into parent textCold.rich.spans
+	linkIndex int    // 0-based link ordinal within parent Rich (drives syntheticSeg "link<N>")
+	label     string // projected semantic text of this link span (respecting AlternativeText)
+	href      string // optional URL metadata (exported as SemNode.Value)
+	hits      []Rect // Phase 3a visual piece rects in logical coords (content space under Scroller)
+}
+
+var (
+	textLinkDefaultStyle   = NewStyle().Cursor(CursorPointer).Build()
+	errHrefOpenUnsupported = fmt.Errorf("core: open URL: %w", ErrUnsupported)
+)
+
+func defaultHrefClick(cx *Cx) {
+	if cx == nil {
+		return
+	}
+	if cx.win != nil {
+		cx.win.reportWindowError(errHrefOpenUnsupported)
+		return
+	}
+	if cx.app != nil {
+		cx.app.recordAppError(errHrefOpenUnsupported)
+	}
 }
 
 // Span constructs an inline TextSpan with the given display text.
@@ -691,7 +719,7 @@ func (t *treeStore) reconcilePlainTextCold(st *phase1State, node *RenderNode, c 
 	}
 }
 
-func (t *treeStore) reconcileRichTextCold(node *RenderNode, c *nodeCold, content string, spans []TextSpan) {
+func (t *treeStore) reconcileRichTextCold(st *phase1State, node *RenderNode, c *nodeCold, content string, spans []TextSpan) {
 	if c.text == nil {
 		c.text = &textCold{content: content}
 	}
@@ -741,4 +769,383 @@ func (t *treeStore) reconcileRichTextCold(node *RenderNode, c *nodeCold, content
 	if dirty != 0 {
 		t.markDirty(node, dirty)
 	}
+	if hasAnyLink(spans) || len(node.children) > 0 {
+		t.reconcileTextLinks(st, node, spans)
+	}
+}
+
+func linkSpanIndex(n *RenderNode) int {
+	if n == nil || n.cold == nil || n.cold.textLink == nil {
+		return -1
+	}
+	return n.cold.textLink.spanIndex
+}
+
+func (t *treeStore) applyDerivedLinkCommon(
+	st *phase1State,
+	ln *RenderNode,
+	parent *RenderNode,
+	linkIndex int,
+	spanIndex int,
+	sp TextSpan,
+	created bool,
+) {
+	st.claimNode(ln)
+	ln.parentPtr = parent
+	ln.declaredStyle = textLinkDefaultStyle
+
+	c := ln.ensureCold()
+	c.slotIndex = int32(linkIndex)
+	c.hasSlotIndex = true
+	if c.explicitID != "" || len(c.scopeIDs) > 0 {
+		c.explicitID = ""
+		c.scopeIDs = nil
+		t.ids.dirty = true
+	}
+
+	tl := c.textLink
+	if tl == nil {
+		tl = &textLinkCold{}
+		c.textLink = tl
+	}
+	nextLabel := sp.semanticText()
+	nextHref := sp.linkHref()
+	if created || tl.linkIndex != linkIndex {
+		t.ids.dirty = true
+	}
+	if created || tl.label != nextLabel || tl.href != nextHref {
+		t.markDirty(ln, dirtySemantics)
+	}
+	tl.spanIndex = spanIndex
+	tl.linkIndex = linkIndex
+	tl.label = nextLabel
+	tl.href = nextHref
+
+	var elemInteract divInteract
+	if sp.extra != nil && sp.extra.link != nil {
+		lk := sp.extra.link
+		elemInteract.onClick = lk.onClick
+		elemInteract.actionCall = lk.actionCall
+		if elemInteract.onClick == nil && isEmptyActionCall(elemInteract.actionCall) && lk.href != "" {
+			elemInteract.onClick = defaultHrefClick
+		}
+	}
+	actionsChanged, semChanged := syncNodeInteract(c, &elemInteract, nil, nil, nil, nil, nil)
+	if actionsChanged {
+		t.actionsDirty = true
+	}
+	if semChanged {
+		t.markDirty(ln, dirtySemantics)
+	}
+	if created {
+		ln.addInhDirtyMask(inhAll)
+		t.markDirty(ln, dirtyStyle|dirtyPaint|dirtySemantics|dirtySummary)
+	}
+}
+
+func (t *treeStore) reconcileTextLinks(st *phase1State, parent *RenderNode, spans []TextSpan) {
+	oldChildren := parent.children
+	var nextBuf [16]*RenderNode
+	nextChildren := nextBuf[:0]
+
+	oi := 0
+	linkOrd := 0
+	topoChanged := false
+	for si := range spans {
+		sp := spans[si]
+		if !sp.isLink() {
+			continue
+		}
+		for oi < len(oldChildren) && linkSpanIndex(oldChildren[oi]) < si {
+			st.queueSubtreeDetach(oldChildren[oi])
+			topoChanged = true
+			oi++
+		}
+		var ln *RenderNode
+		created := false
+		if oi < len(oldChildren) && linkSpanIndex(oldChildren[oi]) == si {
+			ln = oldChildren[oi]
+			oi++
+		} else {
+			ln = st.allocNode(kindTextLink)
+			created = true
+			topoChanged = true
+		}
+		t.applyDerivedLinkCommon(st, ln, parent, linkOrd, si, sp, created)
+		nextChildren = append(nextChildren, ln)
+		linkOrd++
+	}
+	for ; oi < len(oldChildren); oi++ {
+		st.queueSubtreeDetach(oldChildren[oi])
+		topoChanged = true
+	}
+	if len(nextChildren) == 0 {
+		if len(oldChildren) > 0 {
+			clear(oldChildren)
+			parent.children = nil
+			t.ids.dirty = true
+		}
+		return
+	}
+	if topoChanged {
+		clear(oldChildren)
+		parent.children = slices.Clone(nextChildren)
+		t.ids.dirty = true
+	}
+}
+
+func textContentBox(n *RenderNode) (contentX, contentY, availW float32) {
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	pad := resolvedPadding(rs, dir)
+	border := resolvedBorderWidths(rs, dir)
+	contentX = n.bounds.X + pad[3] + border[3]
+	contentY = n.bounds.Y + pad[0] + border[0]
+	availW = max(n.bounds.Width-pad[3]-pad[1]-border[3]-border[1], 0)
+	return contentX, contentY, availW
+}
+
+func richLineMetrics(tc *textCold, line *text.Line, contentX, contentY, availW, invScale float32) (originX, lineTop, lineH, baseY float32) {
+	lineW := line.Width * invScale
+	originX = contentX + alignedLineOffsetX(availW, lineW, tc.textAlign, line.RightToLeft)
+	lineTop = contentY + line.Top()*invScale
+	lineH = line.Height * invScale
+	baseY = contentY + line.Baseline*invScale
+	return originX, lineTop, lineH, baseY
+}
+
+func (p *framePipeline) clearTextLinkVisibility(ln *RenderNode) {
+	if ln == nil || ln.flags&flagDead != 0 {
+		return
+	}
+	changed := false
+	if ln.cold != nil && ln.cold.textLink != nil && len(ln.cold.textLink.hits) > 0 {
+		ln.cold.textLink.hits = ln.cold.textLink.hits[:0]
+		changed = true
+	}
+	if ln.bounds != (Rect{}) {
+		ln.bounds = Rect{}
+		changed = true
+	}
+	if ln.flags&flagFocusable != 0 {
+		ln.flags &^= flagFocusable
+		changed = true
+	}
+	p.syncNodeCollapsed(ln, true)
+	if changed {
+		dirty := dirtySummary | dirtySemantics
+		if ln.flags&flagHasFocus != 0 {
+			dirty |= dirtyPaint
+			markTextLinkVisualDirty(p.tree, ln, true)
+		}
+		p.tree.markDirty(ln, dirty)
+	}
+}
+
+type linkPlaceState struct {
+	firstRect   Rect
+	minCluster  int
+	count       int
+	hasFirst    bool
+	hitsChanged bool
+}
+
+func canPlaceRichTextLinks(n *RenderNode, tc *textCold, ancestorCollapsed bool) bool {
+	return n.layoutID != invalidLayoutID &&
+		!n.bounds.Empty() &&
+		tc != nil &&
+		tc.rich != nil &&
+		!ancestorCollapsed &&
+		n.flags&flagHidden == 0 &&
+		!tc.redacted &&
+		tc.para != nil
+}
+
+func recordLinkSegmentHit(tl *textLinkCold, st *linkPlaceState, r Rect, minCluster int) {
+	if st.count < len(tl.hits) {
+		if tl.hits[st.count] != r {
+			tl.hits[st.count] = r
+			st.hitsChanged = true
+		}
+	} else {
+		tl.hits = append(tl.hits, r)
+		st.hitsChanged = true
+	}
+	st.count++
+	if !st.hasFirst || minCluster < st.minCluster {
+		st.hasFirst = true
+		st.minCluster = minCluster
+		st.firstRect = r
+	}
+}
+
+func (p *framePipeline) placeTextLinks(n *RenderNode, scale float32, ancestorCollapsed bool) {
+	if n == nil || len(n.children) == 0 {
+		return
+	}
+	var tc *textCold
+	if n.cold != nil {
+		tc = n.cold.text
+	}
+	if !canPlaceRichTextLinks(n, tc, ancestorCollapsed) {
+		for _, ln := range n.children {
+			p.clearTextLinkVisibility(ln)
+		}
+		return
+	}
+
+	invScale := 1 / normalizeScale(scale)
+	contentX, contentY, availW := textContentBox(n)
+	spans := tc.rich.spans
+
+	var stateBuf [16]linkPlaceState
+	var states []linkPlaceState
+	if len(n.children) <= len(stateBuf) {
+		states = stateBuf[:len(n.children)]
+	} else {
+		states = make([]linkPlaceState, len(n.children))
+	}
+
+	var segBuf [16]text.RunSegment
+	segs := segBuf[:0]
+	for li := range tc.para.Lines {
+		line := &tc.para.Lines[li]
+		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		segs = tc.para.AppendLineRunSegments(segs[:0], li, true)
+		for _, sg := range segs {
+			if sg.Run < 0 || sg.Run >= len(spans) {
+				continue
+			}
+			sp := spans[sg.Run]
+			if !sp.isLink() {
+				continue
+			}
+			ord := sp.extra.link.child
+			if ord < 0 || ord >= len(n.children) {
+				continue
+			}
+			r := Rect{
+				X:      originX + sg.Left*invScale,
+				Y:      lineTop,
+				Width:  (sg.Right - sg.Left) * invScale,
+				Height: lineH,
+			}
+			if r.Empty() {
+				continue
+			}
+			ln := n.children[ord]
+			if ln == nil || ln.cold == nil || ln.cold.textLink == nil {
+				continue
+			}
+			recordLinkSegmentHit(ln.cold.textLink, &states[ord], r, sg.MinCluster)
+		}
+	}
+
+	for ord, ln := range n.children {
+		if ln == nil || ln.flags&flagDead != 0 || ln.cold == nil || ln.cold.textLink == nil {
+			continue
+		}
+		st := &states[ord]
+		tl := ln.cold.textLink
+		if st.count != len(tl.hits) {
+			tl.hits = tl.hits[:st.count]
+			st.hitsChanged = true
+		}
+		if st.count == 0 {
+			p.clearTextLinkVisibility(ln)
+			continue
+		}
+		p.syncNodeCollapsed(ln, false)
+		prevFocusable := ln.flags&flagFocusable != 0
+		updateFlag(&ln.flags, flagFocusable, true)
+		prevBounds := ln.bounds
+		ln.bounds = st.firstRect
+		if st.hitsChanged || ln.bounds != prevBounds || !prevFocusable {
+			dirty := dirtySummary | dirtySemantics
+			if ln.flags&flagHasFocus != 0 {
+				dirty |= dirtyPaint
+				markTextLinkVisualDirty(p.tree, ln, true)
+			}
+			p.tree.markDirty(ln, dirty)
+		}
+	}
+}
+
+func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
+	if tc == nil || tc.rich == nil || tc.redacted || tc.para == nil {
+		return baseInk
+	}
+	invScale := 1 / normalizeScale(tc.lastScale)
+	contentX, contentY, availW := textContentBox(n)
+	fontSize := tc.fontSize
+	if !(fontSize > 0) || !isFinite(fontSize) {
+		fontSize = defaultFontSize
+	}
+	underlineBottomOffset := max(1.5, fontSize*0.12) + max(1, fontSize/14)
+	boxExpand := float32(0)
+	if tc.rich.hasVisibleBox {
+		boxExpand = tc.rich.maxBoxPadY + tc.rich.maxBoxBorderW + 1
+	}
+	ink := baseInk
+	for li := range tc.para.Lines {
+		line := &tc.para.Lines[li]
+		originX, lineTop, lineH, baseY := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		x0 := originX + min(0, line.InkLeft)*invScale
+		x1 := originX + max(line.Width, line.InkRight)*invScale
+		y0 := min(lineTop, baseY-line.Ascent*invScale)
+		y1 := max(lineTop+lineH, baseY+line.Descent*invScale, baseY+underlineBottomOffset)
+		if boxExpand > 0 {
+			x0 -= boxExpand
+			x1 += boxExpand
+			y0 = min(y0, lineTop-boxExpand)
+			y1 = max(y1, lineTop+lineH+boxExpand)
+		}
+		if x1 > x0 && y1 > y0 {
+			ink = ink.Union(Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0})
+		}
+	}
+	return ink
+}
+
+func textLinkSummaryBounds(n *RenderNode, nodeTheme *Theme, focusVisible bool) (ink, hit Rect) {
+	if n.cold == nil || n.cold.textLink == nil {
+		return Rect{}, Rect{}
+	}
+	showFocus := focusRingVisibleFor(n, nodeTheme, focusVisible)
+	for _, r := range n.cold.textLink.hits {
+		if r.Empty() {
+			continue
+		}
+		hit = hit.Union(r)
+		if showFocus {
+			ink = ink.Union(expandRect(r, focusRingWidth))
+		}
+	}
+	return ink, hit
+}
+
+func pointInRects(rects []Rect, pt Point) bool {
+	for _, r := range rects {
+		if r.Contains(pt) {
+			return true
+		}
+	}
+	return false
+}
+
+func markTextLinkVisualDirty(t *treeStore, n *RenderNode, includeSummary bool) {
+	if t == nil || n == nil || n.kind != kindTextLink || n.flags&flagDead != 0 {
+		return
+	}
+	flags := dirtyPaint
+	if includeSummary {
+		flags |= dirtySummary
+	}
+	if par := n.parentPtr; par != nil && par.flags&flagDead == 0 {
+		t.markDirty(par, flags)
+	}
+}
+
+func isLinkSemanticNode(n *RenderNode) bool {
+	return n != nil && (n.kind == kindTextLink || exportSemanticRole(n) == RoleLink)
 }

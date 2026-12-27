@@ -203,4 +203,34 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 				SpanRoleMark, SpanRoleInsertion, SpanRoleDeletion)
 		}
 	})
+
+	t.Run("nodeKind iota order", func(t *testing.T) {
+		t.Parallel()
+		kinds := []struct {
+			name string
+			got  nodeKind
+			want nodeKind
+			tag  string
+		}{
+			{"kindDiv", kindDiv, 0, "div"},
+			{"kindText", kindText, 1, "text"},
+			{"kindComponent", kindComponent, 2, "component"},
+			{"kindFunc", kindFunc, 3, "func"},
+			{"kindErrorBoundary", kindErrorBoundary, 4, "error-boundary"},
+			{"kindOverlay", kindOverlay, 5, "overlay"},
+			{"kindEditableText", kindEditableText, 6, "editable-text"},
+			{"kindScrollView", kindScrollView, 7, "scroll-view"},
+			{"kindCanvas", kindCanvas, 8, "canvas"},
+			{"kindOverflowRow", kindOverflowRow, 9, "overflow-row"},
+			{"kindTextLink", kindTextLink, 10, "link"},
+		}
+		for _, k := range kinds {
+			if k.got != k.want {
+				t.Fatalf("%s = %d, want %d", k.name, k.got, k.want)
+			}
+			if gotTag := kindTagName(k.got); gotTag != k.tag {
+				t.Fatalf("kindTagName(%s) = %q, want %q", k.name, gotTag, k.tag)
+			}
+		}
+	})
 }

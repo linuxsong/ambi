@@ -311,6 +311,8 @@ func defaultSemanticRole(kind nodeKind) SemanticRole {
 	switch kind {
 	case kindText:
 		return RoleText
+	case kindTextLink:
+		return RoleLink
 	case kindEditableText:
 		return RoleTextField
 	case kindDiv, kindOverflowRow, kindComponent, kindFunc, kindScrollView, kindCanvas:
@@ -349,6 +351,8 @@ func exportSemanticRole(n *RenderNode) SemanticRole {
 	switch n.kind {
 	case kindText:
 		return RoleText
+	case kindTextLink:
+		return RoleLink
 	case kindEditableText:
 		return RoleTextField
 	default:

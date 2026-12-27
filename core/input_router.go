@@ -353,12 +353,22 @@ func (r *inputRouter) syncActiveFlag(id NodeID) bool {
 	}
 	if want {
 		n.flags |= flagHasActive
-		if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
-			t.markDirty(n, dirtyStyle)
+		if nodeEligibleForPointer(t, n) {
+			if n.kind == kindTextLink {
+				markTextLinkVisualDirty(t, n, false)
+				return true
+			}
+			if !n.hasStaticStyleOnly() {
+				t.markDirty(n, dirtyStyle)
+			}
 		}
 		return false
 	}
 	n.flags &^= flagHasActive
+	if n.kind == kindTextLink {
+		markTextLinkVisualDirty(t, n, false)
+		return true
+	}
 	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasActive != 0 {
 		t.markDirty(n, dirtyStyle)
 		return true
@@ -376,6 +386,10 @@ func (r *inputRouter) clearHoverFlag(id NodeID) bool {
 		return false
 	}
 	n.flags &^= flagHasHover
+	if n.kind == kindTextLink {
+		markTextLinkVisualDirty(t, n, false)
+		return true
+	}
 	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasHover != 0 {
 		t.markDirty(n, dirtyStyle)
 		return true
@@ -393,8 +407,14 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 		return
 	}
 	n.flags |= flagHasHover
-	if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
-		t.markDirty(n, dirtyStyle)
+	if nodeEligibleForPointer(t, n) {
+		if n.kind == kindTextLink {
+			markTextLinkVisualDirty(t, n, false)
+			return
+		}
+		if !n.hasStaticStyleOnly() {
+			t.markDirty(n, dirtyStyle)
+		}
 	}
 }
 
@@ -672,6 +692,9 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 
 func nodeEligibleForPointer(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
+		return false
+	}
+	if n.kind == kindTextLink && (n.cold == nil || n.cold.textLink == nil || len(n.cold.textLink.hits) == 0) {
 		return false
 	}
 	geom := eventGeometryNode(n)

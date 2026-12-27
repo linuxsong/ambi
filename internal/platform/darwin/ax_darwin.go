@@ -36,8 +36,9 @@ type axState struct {
 	updateNeeded bool
 	posted       bool
 
-	installed bool
-	nodes     map[axKey]*axInfo // key -> published element
+	installed    bool
+	nodes        map[axKey]*axInfo // key -> published element
+	titleUIHosts map[axKey]struct{}
 	// top and topNodes are the content view's children: the nodes and
 	// what they were published as.
 	top         []axKid
@@ -95,6 +96,7 @@ type axInfo struct {
 	table            *axTableState
 	tablePos         axTablePos
 	ext              axExtAttrs
+	titleUI          axTitleUIState
 
 	// dx, dy offset the node's space and kdx, kdy its children's into
 	// window coordinates, which x and y are in: the sums of the ancestors'
@@ -504,6 +506,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	for _, r := range pub.removed {
 		w.retireAXTree(r.key, r.parentKey, pub)
 	}
+	w.resolveAXTitleUIElements(pub)
 	effectiveEl := w.resolveAXFocus(pub, prevFocusKey, prevFocusEl)
 	w.syncAXAppFocus(effectiveEl)
 	if effectiveEl != 0 && effectiveEl != prevFocusEl {
@@ -776,6 +779,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		focused, focusActiveID = tablePlan.focused, tablePlan.focusActiveID
 	}
 	inRegistry := syncAXRegistry(w, key, el, elemID, n, spec, existed, prev.inRegistry)
+	var titleUI axTitleUIState
+	if existed && prev.el == el {
+		titleUI.el = prev.titleUI.el
+		titleUI.appliedTitle = prev.titleUI.appliedTitle
+		titleUI.appliedDesc = prev.titleUI.appliedDesc
+	}
+	titleUI.targetID = singleTitleUITargetID(n)
+	titleUI.labelFromRelation = n.LabelFromRelation
 	*info = axInfo{
 		el: el, elemID: elemID, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
 		role: spec.role, subrole: spec.subrole, secure: n.Secure,
@@ -790,8 +801,16 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		dx: dx, dy: dy, kdx: kdx, kdy: kdy,
 		clip: clip, kclip: kclip, ctx: ctx, kctx: kctx,
 		collection: spec.collection, tablePos: tablePos, ext: spec.ext,
+		titleUI: titleUI,
 	}
-	syncAXElementAttrs(w, el, n, spec, ctx, prev, existed, info, pub.contentH)
+	manageTitleUI := info.titleUI.targetID != "" || info.titleUI.el != 0
+	if manageTitleUI {
+		if ax.titleUIHosts == nil {
+			ax.titleUIHosts = make(map[axKey]struct{})
+		}
+		ax.titleUIHosts[key] = struct{}{}
+	}
+	syncAXElementAttrs(w, el, n, spec, ctx, prev, existed, info, pub.contentH, manageTitleUI)
 	syncAXTablePosAttrs(el, n, ctx, tablePos, prev.tablePos, existed)
 	valueChanged := existed && axSemanticValueChanged(prev, n, spec)
 	if !existed || valueChanged {
@@ -870,7 +889,13 @@ func (w *window) retireAXTree(key, parentKey axKey, pub *axPublish) {
 }
 
 func (w *window) retireAX(key axKey, pub *axPublish) {
-	el := w.ax.nodes[key].el
+	info := w.ax.nodes[key]
+	el := info.el
+	if info.titleUI.el != 0 {
+		send(el, "setAccessibilityTitleUIElement:", objc.ID(0))
+		info.titleUI.el = 0
+	}
+	delete(w.ax.titleUIHosts, key)
 	axRegistry.Lock()
 	delete(axRegistry.m, el)
 	axRegistry.Unlock()
@@ -922,6 +947,15 @@ func (w *window) clearAX() {
 		return
 	}
 	withPool(func() {
+		// Phase 1: detach all titleUIElement bindings before retiring any element (Neon P2-1).
+		for key := range ax.titleUIHosts {
+			if info := ax.nodes[key]; info != nil && info.titleUI.el != 0 {
+				send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+				info.titleUI.el = 0
+			}
+		}
+		ax.titleUIHosts = nil
+		// Phase 2: retire and release all elements.
 		for key := range ax.nodes {
 			w.retireAX(key, nil)
 		}
@@ -1191,4 +1225,134 @@ func axSetFocused(self objc.ID, _ objc.SEL, focused bool) {
 func axIsFocused(self objc.ID, _ objc.SEL) bool {
 	r, _ := axLookup(self)
 	return r.focused
+}
+
+type axTitleUIState struct {
+	targetID          string
+	el                objc.ID
+	appliedTitle      string
+	appliedDesc       string
+	labelFromRelation bool
+}
+
+func singleTitleUITargetID(n *platform.AXNode) string {
+	if n == nil {
+		return ""
+	}
+	if !n.LabelFromRelation {
+		return ""
+	}
+	if len(n.LabelledByIDs) != 1 {
+		return ""
+	}
+	if n.Role == "statictext" {
+		return ""
+	}
+	if n.Role == "text" {
+		return ""
+	}
+	return n.LabelledByIDs[0]
+}
+
+func expectedTitleUILabel(info *axInfo) string {
+	if info == nil {
+		return ""
+	}
+	if info.title != "" {
+		return info.title
+	}
+	return info.desc
+}
+
+// axInfoCanServeTitleUI enforces AppKit's accessibilityTitleUIElement contract
+// via a strict positive allowlist: ONLY an AXStaticText element whose native
+// AXValue matches expectedLabel (with no conflicting AXTitle/AXDescription and
+// no chained relation) may serve as AXTitleUIElement.
+func axInfoCanServeTitleUI(target *axInfo, expectedLabel string) bool {
+	if expectedLabel == "" {
+		return false
+	}
+	if target == nil {
+		return false
+	}
+	if target.el == 0 {
+		return false
+	}
+	if target.titleUI.labelFromRelation {
+		return false
+	}
+	if target.titleUI.targetID != "" {
+		return false
+	}
+	if target.role != "AXStaticText" {
+		return false
+	}
+	if target.titleUI.appliedTitle != "" {
+		return false
+	}
+	if target.titleUI.appliedDesc != "" {
+		return false
+	}
+	if target.value == "" {
+		return false
+	}
+	return target.value == expectedLabel
+}
+
+func resolveAXTitleUIDecision(info, target *axInfo) (objc.ID, bool) {
+	if info == nil {
+		return 0, false
+	}
+	if info.el == 0 {
+		return 0, false
+	}
+	if info.titleUI.targetID == "" {
+		return 0, false
+	}
+	if !axInfoCanServeTitleUI(target, expectedTitleUILabel(info)) {
+		return 0, false
+	}
+	if target.el == info.el {
+		return 0, false
+	}
+	return target.el, true
+}
+
+func (w *window) resolveAXTitleUIElements(_ *axPublish) {
+	ax := &w.ax
+	// Pass 1: clean up retired nodes and hosts whose declaration became empty.
+	for key := range ax.titleUIHosts {
+		info := ax.nodes[key]
+		if info == nil {
+			delete(ax.titleUIHosts, key)
+			continue
+		}
+		if info.titleUI.targetID == "" {
+			if info.titleUI.el != 0 {
+				send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+				info.titleUI.el = 0
+			}
+			syncAXElementName(info, info.title, info.desc)
+			delete(ax.titleUIHosts, key)
+		}
+	}
+	// Pass 2: re-evaluate every retained host so targets that recover rebind
+	// automatically even when the host took the unchanged fast path.
+	for key := range ax.titleUIHosts {
+		info := ax.nodes[key]
+		target := ax.nodes[axKey{id: info.titleUI.targetID}]
+		if wantEl, ok := resolveAXTitleUIDecision(info, target); ok {
+			if info.titleUI.el != wantEl {
+				send(info.el, "setAccessibilityTitleUIElement:", wantEl)
+				info.titleUI.el = wantEl
+			}
+			syncAXElementName(info, "", "")
+			continue
+		}
+		if info.titleUI.el != 0 {
+			send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+			info.titleUI.el = 0
+		}
+		syncAXElementName(info, info.title, info.desc)
+	}
 }

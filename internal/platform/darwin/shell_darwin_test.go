@@ -1609,6 +1609,121 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 				t.Errorf("abortFromFFI/minimalTeardownOnFatal leaked callback or pending: ran=%v pending=%d",
 					abortRan, aAbort.outbound.PendingCount())
 			}
+
+			// Quit() after BeginShutdown() (including inside drainOutboundOnShutdown) or abortFromFFI() never enqueues.
+			aPostShutdown := &app{}
+			aPostShutdown.openWorkspace = func(objc.ID, func(error)) {}
+			aPostShutdown.OpenURL(context.Background(), "https://example.com/ps", nil, func(error) {
+				aPostShutdown.Quit()
+			})
+			aPostShutdown.outbound.BeginShutdown()
+			aPostShutdown.Quit()
+			if len(aPostShutdown.queue) != 0 {
+				t.Errorf("Quit after BeginShutdown enqueued %d callback(s)", len(aPostShutdown.queue))
+			}
+			aPostShutdown.drainOutboundOnShutdown()
+			if len(aPostShutdown.queue) != 0 {
+				t.Errorf("Quit inside drainOutboundOnShutdown enqueued %d callback(s)", len(aPostShutdown.queue))
+			}
+			aAbort.Quit()
+			if len(aAbort.queue) != 0 {
+				t.Errorf("Quit after abortFromFFI enqueued %d callback(s)", len(aAbort.queue))
+			}
 		})
 	})
+
+	t.Run("concurrent-quit-between-begin-and-nsworkspace", func(t *testing.T) {
+		tmpFile := filepath.Join(t.TempDir(), "shell-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		onAnyMain(t, func() {
+			for _, tc := range []struct {
+				name      string
+				triggerAt int32
+				invoke    func(a *app, ctx context.Context, done func(error))
+			}{
+				{
+					name:      "OpenURL",
+					triggerAt: 4,
+					invoke: func(a *app, ctx context.Context, done func(error)) {
+						a.OpenURL(ctx, "https://example.com/q", nil, done)
+					},
+				},
+				{
+					name:      "OpenFile",
+					triggerAt: 4,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.OpenFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "RevealFile-after-lstat",
+					triggerAt: 4,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "RevealFile-before-nsworkspace",
+					triggerAt: 5,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.RevealFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "TrashFile-after-lstat",
+					triggerAt: 4,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
+				},
+				{
+					name:      "TrashFile-before-nsworkspace",
+					triggerAt: 5,
+					invoke:    func(a *app, ctx context.Context, done func(error)) { a.TrashFile(ctx, tmpFile, nil, done) },
+				},
+			} {
+				for _, withDone := range []bool{true, false} {
+					a := &app{}
+					var wsCalled bool
+					a.openWorkspace = func(objc.ID, func(error)) { wsCalled = true }
+					a.revealWorkspace = func(objc.ID) { wsCalled = true }
+					a.trashWorkspace = func(objc.ID, func(error)) { wsCalled = true }
+
+					baseCtx, cancel := context.WithCancel(context.Background())
+					gc := &darwinQuitGateCtx{
+						Context:   baseCtx,
+						triggerAt: tc.triggerAt,
+						onTrigger: a.Quit,
+					}
+					var gotErr error
+					var calls int
+					var done func(error)
+					if withDone {
+						done = func(err error) {
+							calls++
+							gotErr = err
+						}
+					}
+					tc.invoke(a, gc, done)
+					cancel()
+					drainApp(a)
+					if wsCalled {
+						t.Errorf("%s (withDone=%v): NSWorkspace called despite concurrent Quit before dispatch", tc.name, withDone)
+					}
+					if withDone && (calls != 1 || !errors.Is(gotErr, platform.ErrCanceled)) {
+						t.Errorf("%s: done = (calls=%d err=%v), want (1, ErrCanceled)", tc.name, calls, gotErr)
+					}
+				}
+			}
+		})
+	})
+}
+
+type darwinQuitGateCtx struct {
+	context.Context
+	checks    atomic.Int32
+	triggerAt int32
+	once      sync.Once
+	onTrigger func()
+}
+
+func (c *darwinQuitGateCtx) Err() error {
+	if c.checks.Add(1) == c.triggerAt {
+		c.once.Do(c.onTrigger)
+	}
+	return c.Context.Err()
 }

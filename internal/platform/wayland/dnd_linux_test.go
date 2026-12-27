@@ -564,6 +564,7 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 		},
 	}
 	p.Services = linuxdesktop.New("wayland", p.Post)
+	p.Services.BindOutboundBarrier(&p.outbound)
 	p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
 	w := &window{p: p, surface: 11}
 	p.windows = map[uintptr]*window{11: w}

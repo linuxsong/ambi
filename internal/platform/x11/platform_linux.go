@@ -246,6 +246,7 @@ func newPlatform(loadXI func() *xiAPI) (platform.Platform, error) {
 		held:    make(map[uint32]string),
 	}
 	p.Services = linuxdesktop.New("x11", p.Post)
+	p.Services.BindOutboundBarrier(&p.outbound)
 	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	p.fd = int(x.connectionNumber(dpy))
 	screen := x.defaultScreen(dpy)

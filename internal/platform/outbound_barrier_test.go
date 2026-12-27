@@ -251,12 +251,153 @@ func TestOutboundBarrierOperationContextAllPaths(t *testing.T) {
 	}
 	stopLate()
 
-	// 8. Normal stop path before BeginQuit removes the entry and leaves quitCtx unaffected.
+	// 8. Normal stop path on a cancelable userCtx cancels only that derived
+	// context synchronously and leaves quitCtx unaffected.
 	var live OutboundBarrier
-	opLive, stopLive := live.OperationContext(context.WithValue(context.Background(), key{}, "clean"))
+	cancelParent, cancelLiveParent := context.WithCancel(context.WithValue(context.Background(), key{}, "clean"))
+	defer cancelLiveParent()
+	opLive, stopLive := live.OperationContext(cancelParent)
 	stopLive()
 	if opLive.Err() == nil || live.IsQuitting() {
 		t.Fatalf("stopLive state unexpected: opErr=%v quitting=%v", opLive.Err(), live.IsQuitting())
+	}
+
+	// 9. stop() on a nil-Done context (WithValue(Background)) is a no-op so
+	// sibling callers sharing the epoch quit channel remain live.
+	opValA, stopValA := live.OperationContext(context.WithValue(context.Background(), key{}, "a"))
+	opValB, stopValB := live.OperationContext(context.WithValue(context.Background(), key{}, "b"))
+	stopValA()
+	if opValA.Err() != nil || opValB.Err() != nil || live.IsQuitting() {
+		t.Fatalf("stop on nil-Done ctx affected siblings: a=%v b=%v quitting=%v",
+			opValA.Err(), opValB.Err(), live.IsQuitting())
+	}
+	stopValB()
+
+	// 10. Calling parent Err() directly cancels barrierContext without waiting
+	// for AfterFunc, and preserves custom error values (including uncomparable structs).
+	uncompParent := uncomparableTestCtx{
+		Context: cancelParent,
+		tags:    []string{"uncomparable"},
+	}
+	opUncomp, stopUncomp := live.OperationContext(uncompParent)
+	defer stopUncomp()
+	cancelLiveParent()
+	if !errors.Is(opUncomp.Err(), context.Canceled) {
+		t.Fatalf("uncomparable parent ctx did not propagate cancel: %v", opUncomp.Err())
+	}
+	// Equality comparison on pointer barrierContext must never panic.
+	if opUncomp == opValA {
+		t.Fatal("distinct barrierContext pointers unexpectedly equal")
+	}
+
+	// 11. Leaf-lock proof: custom parent whose Err() re-enters BeginShutdown()
+	// and whose AfterFunc holds an external mutex M while another goroutine holds
+	// M and calls BeginQuit() must never deadlock.
+	var leaf OutboundBarrier
+	var extMu sync.Mutex
+	enteredAfter := make(chan struct{}, 1)
+	reentParent := &reentrantLockTestCtx{
+		ch: make(chan struct{}),
+		onErr: func() {
+			leaf.BeginShutdown()
+		},
+		extMu:   &extMu,
+		entered: enteredAfter,
+	}
+	opLeaf, stopLeaf := leaf.OperationContext(reentParent)
+	defer stopLeaf()
+	// Trigger re-entrant BeginShutdown inside opLeaf.Err() (outside leaf.mu).
+	if !errors.Is(opLeaf.Err(), context.Canceled) || !leaf.IsShuttingDown() {
+		t.Fatalf("reentrant Err() failed: err=%v shutting=%v", opLeaf.Err(), leaf.IsShuttingDown())
+	}
+
+	// Re-open test with external mutex inversion check.
+	var inv OutboundBarrier
+	var invMu sync.Mutex
+	invParent := &reentrantLockTestCtx{
+		ch:      make(chan struct{}),
+		extMu:   &invMu,
+		entered: make(chan struct{}, 1),
+	}
+	opInv, stopInv := inv.OperationContext(invParent)
+	defer stopInv()
+	invMu.Lock()
+	inv.BeginQuit()
+	if !inv.IsQuitting() || opInv.Err() == nil {
+		invMu.Unlock()
+		t.Fatalf("BeginQuit while holding extMu did not synchronously cancel opInv: quitting=%v err=%v",
+			inv.IsQuitting(), opInv.Err())
+	}
+	close(invParent.ch)
+	invMu.Unlock()
+
+	// 12. linkParentContext short-circuits when entry.ch is already closed and
+	// handles parent canceling before AfterFunc runs.
+	var short OutboundBarrier
+	preClosed := short.registerCloserLocked()
+	preClosed.closeWith(nil)
+	shortCtx, shortStop := short.linkParentContext(context.Background(), preClosed)
+	if !errors.Is(shortCtx.Err(), context.Canceled) {
+		t.Fatalf("pre-closed linkParentContext err = %v, want context.Canceled", shortCtx.Err())
+	}
+	shortStop()
+
+	preDoneCtx, cancelPreDone := context.WithCancel(context.Background())
+	cancelPreDone()
+	liveEntry := short.registerCloserLocked()
+	doneCtx, doneStop := short.linkParentContext(preDoneCtx, liveEntry)
+	if !errors.Is(doneCtx.Err(), context.Canceled) {
+		t.Fatalf("pre-canceled parent linkParentContext err = %v, want context.Canceled", doneCtx.Err())
+	}
+	doneStop()
+
+	// 13. Non-root nil-Done parent in Quitting preserves values and is already closed.
+	var qNilDone OutboundBarrier
+	qNilDone.BeginQuit()
+	qVal, qStop := qNilDone.OperationContext(context.WithValue(context.Background(), key{}, "qval"))
+	if qVal.Value(key{}) != "qval" || !errors.Is(qVal.Err(), context.Canceled) {
+		t.Fatalf("quitting nil-Done ctx = (val=%v err=%v)", qVal.Value(key{}), qVal.Err())
+	}
+	qStop()
+
+	// 14. Plain root in Quitting returns closedQuitCtx directly.
+	qRoot, qRootStop := qNilDone.OperationContext(context.Background())
+	if qRoot != closedQuitCtx || !errors.Is(qRoot.Err(), context.Canceled) {
+		t.Fatalf("quitting plain root ctx = (%v, %v)", qRoot, qRoot.Err())
+	}
+	qRootStop()
+}
+
+type uncomparableTestCtx struct {
+	context.Context
+	tags []string
+}
+
+type reentrantLockTestCtx struct {
+	ch      chan struct{}
+	extMu   *sync.Mutex
+	onErr   func()
+	entered chan struct{}
+	errVal  atomic.Pointer[error]
+}
+
+func (c *reentrantLockTestCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *reentrantLockTestCtx) Done() <-chan struct{}       { return c.ch }
+func (c *reentrantLockTestCtx) Value(any) any               { return nil }
+func (c *reentrantLockTestCtx) Err() error {
+	if c.onErr != nil {
+		c.onErr()
+		e := context.Canceled
+		c.errVal.Store(&e)
+	}
+	if p := c.errVal.Load(); p != nil {
+		return *p
+	}
+	select {
+	case <-c.ch:
+		return context.Canceled
+	default:
+		return nil
 	}
 }
 
@@ -312,6 +453,26 @@ func TestOutboundBarrierDrainOrderPreserveRealResultAndStop(t *testing.T) {
 	})
 	if !slices.Equal(called, []string{"a"}) {
 		t.Fatalf("DrainOnShutdown stop() called = %v, want [a]", called)
+	}
+
+	// Verify Abort() and Reset() invoked inside a DrainOnShutdown callback halt remaining items.
+	for name, interrupt := range map[string]func(*OutboundBarrier){
+		"Abort": func(ob *OutboundBarrier) { ob.Abort() },
+		"Reset": func(ob *OutboundBarrier) { ob.Reset() },
+	} {
+		var ob OutboundBarrier
+		var seen []string
+		ob.Begin(context.Background(), nil, func(error) {
+			seen = append(seen, "first")
+			interrupt(&ob)
+		})
+		ob.Begin(context.Background(), nil, func(error) {
+			seen = append(seen, "second")
+		})
+		ob.DrainOnShutdown(nil)
+		if !slices.Equal(seen, []string{"first"}) {
+			t.Fatalf("DrainOnShutdown %s inside callback ran = %v, want [first]", name, seen)
+		}
 	}
 }
 
@@ -409,6 +570,7 @@ func TestOutboundBarrierRunOperationAndConcurrentRace(t *testing.T) {
 	}
 
 	// Fire-and-forget RunOperation runs op in Open phase.
+	type rKey struct{}
 	var fired atomic.Int32
 	ffDone := make(chan struct{})
 	b.RunOperation(context.Background(), post, nil, func(opCtx context.Context) error {
@@ -422,6 +584,47 @@ func TestOutboundBarrierRunOperationAndConcurrentRace(t *testing.T) {
 	<-ffDone
 	if fired.Load() != 1 || b.PendingCount() != 0 {
 		t.Fatalf("fire-and-forget fired=%d pending=%d", fired.Load(), b.PendingCount())
+	}
+
+	// Non-root nil-Done context preserves values and executes in Open phase;
+	// non-root cancelable context links through linkParentContext; already-canceled
+	// non-root context settles ErrCanceled without running op.
+	valDone := make(chan struct{})
+	b.RunOperation(context.WithValue(context.Background(), rKey{}, "rv"), post, nil, func(opCtx context.Context) error {
+		if opCtx.Value(rKey{}) != "rv" || opCtx.Err() != nil {
+			t.Errorf("RunOperation WithValue ctx = (val=%v err=%v)", opCtx.Value(rKey{}), opCtx.Err())
+		}
+		close(valDone)
+		return nil
+	})
+	<-valDone
+
+	parentRun, cancelParentRun := context.WithCancel(context.WithValue(context.Background(), rKey{}, "rc"))
+	linkDone := make(chan struct{})
+	b.RunOperation(parentRun, post, nil, func(opCtx context.Context) error {
+		if opCtx.Value(rKey{}) != "rc" || opCtx.Err() != nil {
+			t.Errorf("RunOperation cancelable ctx = (val=%v err=%v)", opCtx.Value(rKey{}), opCtx.Err())
+		}
+		close(linkDone)
+		return nil
+	})
+	<-linkDone
+	cancelParentRun()
+
+	var preRunErr error
+	b.RunOperation(parentRun, post, func(err error) { preRunErr = err }, func(context.Context) error {
+		t.Fatal("op ran with canceled non-root ctx")
+		return nil
+	})
+	postMu.Lock()
+	pq := posted
+	posted = nil
+	postMu.Unlock()
+	for _, fn := range pq {
+		fn()
+	}
+	if !errors.Is(preRunErr, ErrCanceled) {
+		t.Fatalf("RunOperation pre-canceled non-root err = %v, want ErrCanceled", preRunErr)
 	}
 
 	// Group A: started in Open phase so op is guaranteed to enter before BeginQuit.

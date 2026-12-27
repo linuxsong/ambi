@@ -71,6 +71,7 @@ func TestWaylandShutdownCancelsPendingExternalActivationsAndStopsGoroutines(t *t
 		},
 	}
 	p.Services = linuxdesktop.New("wayland", p.Post)
+	p.Services.BindOutboundBarrier(&p.outbound)
 	p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -265,6 +266,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			},
 		}
 		p.Services = linuxdesktop.New("wayland", p.Post)
+		p.Services.BindOutboundBarrier(&p.outbound)
 		p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
 		return p
 	}
@@ -427,6 +429,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			p.Post(fn)
 			servicesPosted <- struct{}{}
 		})
+		p.Services.BindOutboundBarrier(&p.outbound)
 		var trashCalls, pendingCalls int
 		trashErr := errors.New("unset")
 		var pendingErr error
@@ -473,6 +476,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			p.Post(fn)
 			servicesPosted <- struct{}{}
 		})
+		p.Services.BindOutboundBarrier(&p.outbound)
 		var revealCalls int
 		var revealErr error
 		p.RevealFile(context.Background(), "", nil, func(err error) {
@@ -617,6 +621,7 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 				doneCh <- struct{}{}
 			}()
 		})
+		p.Services.BindOutboundBarrier(&p.outbound)
 		p.OpenURL(context.Background(), "https://example.com/hang", nil, func(err error) { gotErr = err })
 		select {
 		case <-portal.called:
@@ -645,6 +650,31 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		}
 		if got := runtime.NumGoroutine(); got > baseG+1 {
 			t.Fatalf("goroutine leak after Quit on hung Portal: before=%d after=%d", baseG, got)
+		}
+	})
+
+	t.Run("promoted-OpenExternalURL-shares-host-outbound-barrier", func(t *testing.T) {
+		p := newTestPlat()
+		p.Quit()
+		var gotErr error
+		p.OpenExternalURL(context.Background(), "https://example.com/promoted", "", "", func(err error) { gotErr = err })
+		if p.outbound.PendingCount() != 1 {
+			t.Fatalf("promoted OpenExternalURL did not use host barrier: pending=%d, want 1", p.outbound.PendingCount())
+		}
+		p.drainPostedForTest()
+		if !errors.Is(gotErr, platform.ErrCanceled) {
+			t.Fatalf("promoted OpenExternalURL after Quit = %v, want ErrCanceled", gotErr)
+		}
+
+		pAbort := newTestPlat()
+		var abortRan bool
+		pAbort.OpenExternalURL(context.Background(), "https://example.com/promoted-abort", "", "", func(error) { abortRan = true })
+		pAbort.abortFromFFI()
+		pAbort.minimalTeardownOnFatal()
+		pAbort.drainPostedForTest()
+		if abortRan || pAbort.outbound.PendingCount() != 0 {
+			t.Fatalf("promoted OpenExternalURL leaked across abortFromFFI: ran=%v pending=%d",
+				abortRan, pAbort.outbound.PendingCount())
 		}
 	})
 }

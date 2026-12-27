@@ -493,13 +493,22 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 		} {
 			hit := false
 			for flipAt := int32(3); flipAt <= 6; flipAt++ {
+				_ = os.Remove(logFile)
 				base, cancel := context.WithCancel(context.Background())
 				fc := &flipCancelCtx{Context: base, flipAt: flipAt, cancel: cancel}
 				err := tc.fn(fc)
+				canceled := base.Err() != nil
 				cancel()
-				if errors.Is(err, platform.ErrCanceled) {
-					hit = true
+				if !canceled {
+					break
 				}
+				if !errors.Is(err, platform.ErrCanceled) {
+					t.Fatalf("%s flipAt=%d canceled but returned %v, want ErrCanceled", tc.name, flipAt, err)
+				}
+				if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
+					t.Fatalf("%s flipAt=%d fell back to xdg-open after cancel: %q", tc.name, flipAt, raw)
+				}
+				hit = true
 			}
 			if !hit {
 				t.Fatalf("%s never mapped cancellation to ErrCanceled", tc.name)
@@ -583,5 +592,41 @@ func TestOpenURICancelMappingsNoFallbackAndFireAndForget(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(logFile); len(raw) != 0 {
 		t.Fatalf("canceled portal request fell back to xdg-open: %q", raw)
+	}
+}
+
+func TestServicesBindOutboundBarrier(t *testing.T) {
+	// Nil receiver is a safe no-op.
+	var nilSvc *Services
+	nilSvc.BindOutboundBarrier(nil)
+
+	// Shared barrier: Close() calls BeginShutdown() without draining or marking dead.
+	var shared platform.OutboundBarrier
+	var drained bool
+	shared.Begin(context.Background(), nil, func(error) { drained = true })
+
+	posted := make(chan func(), 4)
+	svc := New("wayland", func(fn func()) { posted <- fn })
+	svc.BindOutboundBarrier(&shared)
+	svc.Close()
+	if !shared.IsShuttingDown() || shared.PendingCount() != 1 || drained {
+		t.Fatalf("shared Close overstepped host authority: shutting=%v pending=%d drained=%v",
+			shared.IsShuttingDown(), shared.PendingCount(), drained)
+	}
+	// Host drains with its own authority afterwards.
+	shared.DrainOnShutdown(nil)
+	if !drained || shared.PendingCount() != 0 {
+		t.Fatalf("host DrainOnShutdown did not drain shared barrier: drained=%v pending=%d",
+			drained, shared.PendingCount())
+	}
+
+	// Standalone Services (unbound): Close() drains and marks its own barrier dead.
+	standalone := New("x11", func(fn func()) { posted <- fn })
+	var standaloneErr error
+	standalone.ownOutbound.Begin(context.Background(), nil, func(err error) { standaloneErr = err })
+	standalone.Close()
+	if !standalone.ownOutbound.IsShuttingDown() || standalone.ownOutbound.PendingCount() != 0 || !errors.Is(standaloneErr, platform.ErrCanceled) {
+		t.Fatalf("standalone Close did not drain own barrier: shutting=%v pending=%d err=%v",
+			standalone.ownOutbound.IsShuttingDown(), standalone.ownOutbound.PendingCount(), standaloneErr)
 	}
 }

@@ -453,7 +453,7 @@ func (a *app) FlushPendingDestroys() {
 	a.reclaimPendingDestroys()
 }
 
-// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
+// Lock order: a.mu -> a.outbound.mu (leaf lock).
 func (a *app) prepareOutboundForRun() {
 	a.mu.Lock()
 	if a.dead.Swap(false) {
@@ -474,7 +474,10 @@ func (a *app) shutdown() {
 		return
 	}
 	a.shuttingDown = true
+	// Lock order: a.mu -> a.outbound.mu (leaf lock).
+	a.mu.Lock()
 	a.outbound.BeginShutdown()
+	a.mu.Unlock()
 	a.cancelAllFilePanels()
 	if a.ffiTripped() {
 		a.minimalTeardownOnFatal()
@@ -536,7 +539,7 @@ func (a *app) shutdown() {
 		a.minimalTeardownOnFatal()
 		return
 	}
-	// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
+	// Lock order: a.mu -> a.outbound.mu (leaf lock).
 	a.mu.Lock()
 	a.dead.Store(true)
 	q := a.queue
@@ -583,10 +586,10 @@ func (a *app) cancelPointerStreams() {
 }
 
 // Quit stops the event loop; Run returns afterwards. Safe from any goroutine.
-// Lock order: a.mu -> a.outbound.mu -> stdlib cancelCtx.mu.
+// Lock order: a.mu -> a.outbound.mu (leaf lock).
 func (a *app) Quit() {
 	a.mu.Lock()
-	if a.dead.Load() {
+	if a.dead.Load() || a.outbound.IsShuttingDown() {
 		a.mu.Unlock()
 		return
 	}

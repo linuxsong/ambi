@@ -14,6 +14,7 @@ var _ platform.SystemPreferencesSource = (*Platform)(nil)
 
 func (p *Platform) startDesktopServices() {
 	p.Services = linuxdesktop.New("wayland", p.Post)
+	p.Services.BindOutboundBarrier(&p.outbound)
 	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	p.Services.WatchATSPI(func(bool) { p.notifyPrefsChanged() })
 	p.Services.StartPortal(func(value linuxdesktop.PortalSettings) {

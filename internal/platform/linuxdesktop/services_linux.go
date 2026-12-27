@@ -42,13 +42,14 @@ type Services struct {
 	trayErr             error
 	trays               []*tray
 
-	cancelPortal  context.CancelFunc
-	dates         portalDatePreferences
-	localeChanged func()
-	atspiActive   bool
-	atspiChanged  func(bool)
-	notify        notificationServicesState
-	outbound      platform.OutboundBarrier
+	cancelPortal   context.CancelFunc
+	dates          portalDatePreferences
+	localeChanged  func()
+	atspiActive    bool
+	atspiChanged   func(bool)
+	notify         notificationServicesState
+	ownOutbound    platform.OutboundBarrier
+	sharedOutbound *platform.OutboundBarrier
 }
 
 // ATSPIActive reports whether any live AT-SPI listener is currently attached.
@@ -80,6 +81,21 @@ func (s *Services) PostFunc() func(func()) {
 	return s.post
 }
 
+// BindOutboundBarrier binds s to the host platform's single OutboundBarrier so
+// promoted Services methods share quit/shutdown/abort state without splitting.
+func (s *Services) BindOutboundBarrier(b *platform.OutboundBarrier) {
+	if s != nil {
+		s.sharedOutbound = b
+	}
+}
+
+func (s *Services) outboundBarrier() *platform.OutboundBarrier {
+	if s.sharedOutbound != nil {
+		return s.sharedOutbound
+	}
+	return &s.ownOutbound
+}
+
 func (p *Services) postUI(fn func()) {
 	if fn == nil || p.post == nil {
 		return
@@ -98,7 +114,7 @@ func (p *Services) resolveParent(ctx context.Context, parent platform.Window, do
 // Close stops the settings watcher, notification bus connection, outstanding
 // dialogs and status items. It runs on the UI thread.
 func (p *Services) Close() {
-	p.outbound.BeginShutdown()
+	p.outboundBarrier().BeginShutdown()
 	p.closed = true
 	if p.cancelPortal != nil {
 		p.cancelPortal()
@@ -109,8 +125,10 @@ func (p *Services) Close() {
 	}
 	p.dialogs = nil
 	p.closeTrays()
-	p.outbound.DrainOnShutdown(nil)
-	p.outbound.MarkDead()
+	if p.sharedOutbound == nil {
+		p.ownOutbound.DrainOnShutdown(nil)
+		p.ownOutbound.MarkDead()
+	}
 }
 
 // SetAppHandler installs the application's desktop event receiver.
@@ -182,7 +200,7 @@ func (p *Services) RunTrashExternalFile(ctx context.Context, path string) error 
 // OpenExternalURL opens rawURL via org.freedesktop.portal.OpenURI when available,
 // falling back to xdg-open. done is posted to the UI thread.
 func (p *Services) OpenExternalURL(ctx context.Context, rawURL, parentWindow, activationToken string, done func(error)) {
-	p.outbound.RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
+	p.outboundBarrier().RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
 		return p.RunExternalURL(opCtx, rawURL, parentWindow, activationToken)
 	})
 }
@@ -190,7 +208,7 @@ func (p *Services) OpenExternalURL(ctx context.Context, rawURL, parentWindow, ac
 // OpenExternalFile opens path via org.freedesktop.portal.OpenURI.OpenFile when
 // available, falling back to xdg-open. done is posted to the UI thread.
 func (p *Services) OpenExternalFile(ctx context.Context, path, parentWindow, activationToken string, done func(error)) {
-	p.outbound.RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
+	p.outboundBarrier().RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
 		return p.RunExternalFile(opCtx, path, parentWindow, activationToken)
 	})
 }
@@ -199,7 +217,7 @@ func (p *Services) OpenExternalFile(ctx context.Context, path, parentWindow, act
 // then FileManager1.ShowItems, then xdg-open on the parent directory). done is
 // posted to the UI thread exactly once.
 func (p *Services) RevealExternalFile(ctx context.Context, path, parentWindow, activationToken string, done func(error)) {
-	p.outbound.RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
+	p.outboundBarrier().RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
 		return p.RunRevealExternalFile(opCtx, path, parentWindow, activationToken)
 	})
 }
@@ -208,7 +226,7 @@ func (p *Services) RevealExternalFile(ctx context.Context, path, parentWindow, a
 // trash, then a FreeDesktop Trash 1.0 same-filesystem rename) and never deletes
 // it permanently. done is posted to the UI thread exactly once.
 func (p *Services) TrashExternalFile(ctx context.Context, path string, done func(error)) {
-	p.outbound.RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
+	p.outboundBarrier().RunOperation(ctx, p.post, done, func(opCtx context.Context) error {
 		return p.RunTrashExternalFile(opCtx, path)
 	})
 }

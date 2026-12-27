@@ -52,8 +52,12 @@ const (
 	dxgiFormatR8Unorm           uint32 = 61
 	dxgiFormatB8G8R8A8Unorm     uint32 = 87
 
-	maxConstantBufferBytes uint64 = 65536
-	readbackRowAlign       uint32 = 256
+	uniformChunkBytes     uint64 = 65536
+	uniformOffsetAlign    uint64 = 256
+	maxUniformBufferBytes uint64 = 256 * 1024 // 1024 layer pages * 256 B (4 chunks max)
+	maxUniformChunks             = int(maxUniformBufferBytes / uniformChunkBytes)
+	maxPendingReadbackOps        = 16
+	readbackRowAlign      uint32 = 256
 )
 
 var (
@@ -82,25 +86,60 @@ type stagingMeta struct {
 	totalBytes     uint64
 }
 
+type fallbackCBKey struct {
+	offset    uint32
+	byteWidth uint32
+}
+
+type fallbackCBEntry struct {
+	d3dBuf uintptr
+	dirty  bool
+}
+
+type readbackOp struct {
+	stagingTex uintptr
+	meta       stagingMeta
+	submitSeq  uint64
+}
+
 type bufferRes struct {
-	role        bufferRole
-	usage       webgpu.BufferUsage
-	size        uint64
-	byteWidth   uint32
-	d3dBuf      uintptr
-	shadow      []byte
-	stagingTex  uintptr
-	stagingMeta stagingMeta
-	mappedCount uint32
-	refs        uint32
+	role          bufferRole
+	usage         webgpu.BufferUsage
+	size          uint64
+	byteWidth     uint32
+	d3dBuf        uintptr // roleDefault only
+	shadow        []byte  // roleUniformDynamic logical source of truth
+	cbChunks      [maxUniformChunks]uintptr
+	cbChunkWidths [maxUniformChunks]uint32
+	cbChunkCount  uint8
+	cbDirtyMask   uint8
+	fallbackCBs   map[fallbackCBKey]*fallbackCBEntry
+	readbackOps   []readbackOp
+	cpuBacking    []byte
+	mappedCount   uint32
+	refs          uint32
 }
 
 func (r *bufferRes) addRef() { r.refs++ }
 func (r *bufferRes) releaseCOM() {
-	if r.stagingTex != 0 {
-		comRelease(r.stagingTex)
-		r.stagingTex = 0
+	for i := range r.readbackOps {
+		comRelease(r.readbackOps[i].stagingTex)
+		r.readbackOps[i] = readbackOp{}
 	}
+	r.readbackOps = nil
+	r.cpuBacking = nil
+	for k, e := range r.fallbackCBs {
+		comRelease(e.d3dBuf)
+		delete(r.fallbackCBs, k)
+	}
+	r.fallbackCBs = nil
+	for i := range r.cbChunkCount {
+		comRelease(r.cbChunks[i])
+		r.cbChunks[i] = 0
+		r.cbChunkWidths[i] = 0
+	}
+	r.cbChunkCount = 0
+	r.cbDirtyMask = 0
 	if r.d3dBuf != 0 {
 		comRelease(r.d3dBuf)
 		r.d3dBuf = 0
@@ -167,6 +206,8 @@ type resolvedBindEntry struct {
 	buf          *bufferRes
 	offset       uint64
 	resolvedSize uint64
+	alignedBound uint64
+	crossesChunk bool
 	view         *textureViewRes
 	sampler      *samplerRes
 }
@@ -293,26 +334,15 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 }
 
 func (d *Device) createHardwareBufferLocked(desc webgpu.BufferDescriptor, role bufferRole, bindFlags, miscFlags uint32) webgpu.Buffer {
-	var byteWidth64 uint64
-	var ok bool
+	if role == roleUniformDynamic {
+		return d.createUniformBufferLocked(desc)
+	}
 	d3dDesc := d3d11BufferDesc{
+		ByteWidth: uint32(desc.Size),
 		Usage:     d3d11UsageDefault,
 		BindFlags: bindFlags,
 		MiscFlags: miscFlags,
 	}
-	if role == roleUniformDynamic {
-		byteWidth64, ok = alignUp64(desc.Size, 16)
-		if !ok || byteWidth64 > maxConstantBufferBytes {
-			d.recordFault(fmt.Errorf("d3d11native: uniform buffer size %d out of [1..%d]", desc.Size, maxConstantBufferBytes))
-			return 0
-		}
-		d3dDesc.Usage = d3d11UsageDynamic
-		d3dDesc.CPUAccessFlags = d3d11CPUAccessWrite
-	} else {
-		byteWidth64 = desc.Size
-	}
-	d3dDesc.ByteWidth = uint32(byteWidth64)
-
 	var buf uintptr
 	if hr := devCreateBuffer(d.d3dDev, &d3dDesc, nil, &buf); int32(hr) < 0 || buf == 0 {
 		d.recordHRFault("CreateBuffer", hr)
@@ -322,12 +352,59 @@ func (d *Device) createHardwareBufferLocked(desc webgpu.BufferDescriptor, role b
 		role:      role,
 		usage:     desc.Usage,
 		size:      desc.Size,
-		byteWidth: uint32(byteWidth64),
+		byteWidth: uint32(desc.Size),
 		d3dBuf:    buf,
 		refs:      1,
 	}
-	if role == roleUniformDynamic {
-		res.shadow = make([]byte, byteWidth64)
+	return webgpu.Buffer(d.insertHandleLocked(res))
+}
+
+func (d *Device) createUniformBufferLocked(desc webgpu.BufferDescriptor) webgpu.Buffer {
+	totalAligned, ok := alignUp64(desc.Size, uniformOffsetAlign)
+	if !ok || totalAligned > maxUniformBufferBytes {
+		d.recordFault(fmt.Errorf("d3d11native: uniform buffer size %d out of [1..%d]", desc.Size, maxUniformBufferBytes))
+		return 0
+	}
+	res := &bufferRes{
+		role:      roleUniformDynamic,
+		usage:     desc.Usage,
+		size:      desc.Size,
+		byteWidth: uint32(totalAligned),
+		shadow:    make([]byte, totalAligned),
+		refs:      1,
+	}
+	if d.cbOffsetting {
+		numChunks := int((totalAligned + uniformChunkBytes - 1) / uniformChunkBytes)
+		for i := range numChunks {
+			start := uint64(i) * uniformChunkBytes
+			chunkW := uint32(min(uniformChunkBytes, totalAligned-start))
+			cd := d3d11BufferDesc{
+				ByteWidth:      chunkW,
+				Usage:          d3d11UsageDynamic,
+				BindFlags:      d3d11BindConstantBuf,
+				CPUAccessFlags: d3d11CPUAccessWrite,
+			}
+			var cb uintptr
+			var hr uint32
+			if d.hooks != nil && d.hooks.createBuffer != nil {
+				hr = d.hooks.createBuffer(d.d3dDev, &cd, nil, &cb)
+			} else {
+				hr = devCreateBuffer(d.d3dDev, &cd, nil, &cb)
+			}
+			if int32(hr) < 0 || cb == 0 {
+				for j := range i {
+					comRelease(res.cbChunks[j])
+					res.cbChunks[j] = 0
+				}
+				d.recordHRFault("CreateBuffer(uniform chunk)", hr)
+				return 0
+			}
+			res.cbChunks[i] = cb
+			res.cbChunkWidths[i] = chunkW
+		}
+		res.cbChunkCount = uint8(numChunks)
+		// Mark every chunk dirty so the zeroed shadow is uploaded before first draw.
+		res.cbDirtyMask = uint8((1 << numChunks) - 1)
 	}
 	return webgpu.Buffer(d.insertHandleLocked(res))
 }
@@ -590,14 +667,35 @@ func (d *Device) resolveBindGroupEntryLocked(layout webgpu.BindGroupLayoutDescri
 		if resolved == 0 {
 			return resolvedBindEntry{}, fmt.Errorf("d3d11native: binding %d resolved buffer size is 0", entry.Binding)
 		}
+		var alignedBound uint64
+		var crossesChunk bool
 		if spec.Buffer == webgpu.BufferBindingUniform {
-			if buf.role != roleUniformDynamic || entry.Offset != 0 || resolved > maxConstantBufferBytes {
-				return resolvedBindEntry{}, fmt.Errorf("d3d11native: invalid uniform buffer binding %d (role=%d off=%d size=%d)",
-					entry.Binding, buf.role, entry.Offset, resolved)
+			if buf.role != roleUniformDynamic {
+				return resolvedBindEntry{}, fmt.Errorf("d3d11native: binding %d requires uniform buffer (role=%d)", entry.Binding, buf.role)
 			}
+			if entry.Offset%uniformOffsetAlign != 0 {
+				return resolvedBindEntry{}, fmt.Errorf("d3d11native: uniform binding %d offset %d must be multiple of %d",
+					entry.Binding, entry.Offset, uniformOffsetAlign)
+			}
+			var alignOK bool
+			alignedBound, alignOK = alignUp64(resolved, uniformOffsetAlign)
+			if !alignOK || alignedBound > uniformChunkBytes {
+				return resolvedBindEntry{}, fmt.Errorf("d3d11native: uniform binding %d aligned size %d exceeds %d",
+					entry.Binding, alignedBound, uniformChunkBytes)
+			}
+			startChunk := entry.Offset / uniformChunkBytes
+			endChunk := (entry.Offset + alignedBound - 1) / uniformChunkBytes
+			crossesChunk = startChunk != endChunk
 		}
 		buf.addRef()
-		return resolvedBindEntry{binding: entry.Binding, buf: buf, offset: entry.Offset, resolvedSize: resolved}, nil
+		return resolvedBindEntry{
+			binding:      entry.Binding,
+			buf:          buf,
+			offset:       entry.Offset,
+			resolvedSize: resolved,
+			alignedBound: alignedBound,
+			crossesChunk: crossesChunk,
+		}, nil
 	case bindingTexture:
 		view, ok := d.lookupTextureViewLocked(entry.TextureView)
 		if !ok || view.srv == 0 {
@@ -678,17 +776,20 @@ func validatePipelineDesc(desc webgpu.RenderPipelineDescriptor, expect pipelineE
 	if desc.SourceFactor != webgpu.BlendFactorOne && desc.SourceFactor != webgpu.BlendFactorSourceAlpha {
 		return fmt.Errorf("d3d11native: unsupported SourceFactor %d", desc.SourceFactor)
 	}
+	if desc.WriteMask&^webgpu.ColorWriteAll != 0 {
+		return fmt.Errorf("d3d11native: invalid WriteMask %#x", desc.WriteMask)
+	}
 	return validatePipelineLayoutMatches(pl, expect.bindings)
 }
 
+func textureSampleCompatible(got, want webgpu.TextureSampleType) bool {
+	if got == want {
+		return true
+	}
+	return want == webgpu.TextureSampleUnfilterableFloat && got == webgpu.TextureSampleFloat
+}
+
 func validatePipelineLayoutMatches(pl *pipelineLayoutRes, expect []bindingExpectation) error {
-	total := 0
-	for g := range pl.count {
-		total += int(pl.groups[g].desc.EntryCount)
-	}
-	if total != len(expect) {
-		return fmt.Errorf("d3d11native: pipeline layout binding count %d != expected %d", total, len(expect))
-	}
 	for _, exp := range expect {
 		if exp.group >= pl.count {
 			return fmt.Errorf("d3d11native: pipeline layout missing group %d", exp.group)
@@ -698,7 +799,7 @@ func validatePipelineLayoutMatches(pl *pipelineLayoutRes, expect []bindingExpect
 			return fmt.Errorf("d3d11native: pipeline layout missing group %d binding %d", exp.group, exp.binding)
 		}
 		if layoutEntryKind(entry) != exp.kind || entry.Buffer != exp.bufferType ||
-			entry.TextureSample != exp.textureSample || entry.Sampler != exp.samplerType {
+			!textureSampleCompatible(entry.TextureSample, exp.textureSample) || entry.Sampler != exp.samplerType {
 			return fmt.Errorf("d3d11native: pipeline layout group %d binding %d mismatch", exp.group, exp.binding)
 		}
 		if entry.Visibility&exp.stages != exp.stages {

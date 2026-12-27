@@ -48,6 +48,7 @@
     "ID3D11DeviceContext.UpdateSubresource": 48,
     "ID3D11DeviceContext.VSSetConstantBuffers": 7,
     "ID3D11DeviceContext.VSSetShader": 11,
+    "ID3D11DeviceContext1.VSSetConstantBuffers1": 119,
     "ID3D11DeviceContext4.Signal": 147,
     "ID3D11DeviceContext4.Wait": 148,
     "ID3D11Fence.GetCompletedValue": 8,

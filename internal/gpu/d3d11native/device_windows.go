@@ -70,27 +70,30 @@ type mappedReadNode struct {
 // testRuntimeHooks lets in-package fault-injection tests exercise cold error
 // branches (D3612) while keeping the nil-pointer production hot path allocation-free.
 type testRuntimeHooks struct {
-	queryFactory6      func(factory uintptr) (uintptr, uint32)
-	queryDevice5       func(dev uintptr, iid *windows.GUID, out *uintptr) uint32
-	checkFormatSupport func(dev uintptr, format uint32, support *uint32) uint32
-	createBlendState   func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
-	createTexture2D    func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
-	mapResource        func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
-	unmapResource      func(ctx, res uintptr, subres uint32)
-	fenceSignal        func(ctx4, fence uintptr, val uint64) uint32
-	fenceSetEvent      func(fence uintptr, val uint64, ev uintptr) uint32
-	fenceCompleted     func(fence uintptr) uint64
-	waitForEvent       func(ev uintptr, timeoutMS uint32) (uint32, error)
-	getRemovedReason   func(dev uintptr) uint32
+	queryFactory6       func(factory uintptr) (uintptr, uint32)
+	queryDevice5        func(dev uintptr, iid *windows.GUID, out *uintptr) uint32
+	checkFeatureSupport func(dev uintptr, feature uint32, data unsafe.Pointer, size uint32) uint32
+	checkFormatSupport  func(dev uintptr, format uint32, support *uint32) uint32
+	createBlendState    func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
+	createBuffer        func(dev uintptr, desc *d3d11BufferDesc, initData *d3d11SubresourceData, out *uintptr) uint32
+	createTexture2D     func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
+	mapResource         func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
+	unmapResource       func(ctx, res uintptr, subres uint32)
+	fenceSignal         func(ctx4, fence uintptr, val uint64) uint32
+	fenceSetEvent       func(fence uintptr, val uint64, ev uintptr) uint32
+	fenceCompleted      func(fence uintptr) uint64
+	waitForEvent        func(ev uintptr, timeoutMS uint32) (uint32, error)
+	getRemovedReason    func(dev uintptr) uint32
 }
 
 // Device implements webgpu.RenderDevice synchronously (K=1) over Direct3D 11.
-// Stage 1A deliberately does not implement SurfaceDevice, SubmissionTracker,
+// Stage 1B deliberately does not implement SurfaceDevice, SubmissionTracker,
 // or DeviceEpochProvider (deferred to Stage 2 / Stage 3A).
 type Device struct {
-	// Immutable device metadata.
-	adapterInfo webgpu.AdapterInfo
-	report      *OpenReport
+	// Immutable device metadata and capability bits.
+	adapterInfo  webgpu.AdapterInfo
+	report       *OpenReport
+	cbOffsetting bool
 
 	// Lifecycle & health atomics (lock order: mu -> faultMu).
 	closeState    atomic.Uint32
@@ -420,8 +423,14 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 	}
 
 	var optsData d3d11FeatureDataOptions
-	if hr := devCheckFeatureSupport(d3dDev, d3d11FeatureOptions, unsafe.Pointer(&optsData), uint32(unsafe.Sizeof(optsData))); int32(hr) < 0 {
-		return nil, webgpu.StageDevice, hrErr("CheckFeatureSupport(D3D11_OPTIONS)", hr)
+	var hrOpts uint32
+	if hooks != nil && hooks.checkFeatureSupport != nil {
+		hrOpts = hooks.checkFeatureSupport(d3dDev, d3d11FeatureOptions, unsafe.Pointer(&optsData), uint32(unsafe.Sizeof(optsData)))
+	} else {
+		hrOpts = devCheckFeatureSupport(d3dDev, d3d11FeatureOptions, unsafe.Pointer(&optsData), uint32(unsafe.Sizeof(optsData)))
+	}
+	if int32(hrOpts) < 0 {
+		return nil, webgpu.StageDevice, hrErr("CheckFeatureSupport(D3D11_OPTIONS)", hrOpts)
 	}
 
 	// Enforce Win10 1703 floor via QI(ID3D11Device4) + QI(ID3D11Device5); release immediately after CreateFence.
@@ -498,6 +507,7 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testR
 	dev := &Device{
 		adapterInfo:       info,
 		report:            rep,
+		cbOffsetting:      optsData.ConstantBufferOffsetting != 0,
 		d3dDev:            d3dDev,
 		d3dCtx:            d3dCtx,
 		d3dCtx4:           ctx4,
@@ -656,7 +666,7 @@ func (d *Device) recordFault(err error) {
 	d.healthState.CompareAndSwap(uint32(healthHealthy), uint32(healthFaulted))
 	d.faultMu.Lock()
 	if d.fault == nil {
-		d.fault = err
+		d.fault = webgpu.WrapStage(webgpu.StageDevice, err)
 	}
 	d.faultMu.Unlock()
 }
@@ -921,19 +931,7 @@ func (d *Device) WriteBuffer(handle webgpu.Buffer, offset uint64, data []byte) {
 		return
 	}
 	if buf.role == roleUniformDynamic {
-		copy(buf.shadow[offset:], data)
-		var mapped d3d11MappedSubresource
-		if hr := ctxMap(d.d3dCtx, buf.d3dBuf, 0, d3d11MapWriteDiscard, 0, &mapped); int32(hr) < 0 {
-			d.recordHRFault("Map(WRITE_DISCARD)", hr)
-			return
-		}
-		if mapped.PData == 0 {
-			ctxUnmap(d.d3dCtx, buf.d3dBuf, 0)
-			d.recordFault(errors.New("d3d11native: Map(WRITE_DISCARD) returned NULL pData"))
-			return
-		}
-		copy(unsafe.Slice((*byte)(foreignPtr(mapped.PData)), len(buf.shadow)), buf.shadow)
-		ctxUnmap(d.d3dCtx, buf.d3dBuf, 0)
+		markUniformDirtyLocked(buf, offset, data)
 		d.immediatePending = true
 		return
 	}
@@ -1129,6 +1127,110 @@ func (d *Device) WaitIdle() {
 	}
 }
 
+func markUniformDirtyLocked(buf *bufferRes, offset uint64, data []byte) {
+	copy(buf.shadow[offset:], data)
+	end := offset + uint64(len(data))
+	for i := range buf.cbChunkCount {
+		chunkStart := uint64(i) * uniformChunkBytes
+		chunkEnd := chunkStart + uint64(buf.cbChunkWidths[i])
+		if offset < chunkEnd && end > chunkStart {
+			buf.cbDirtyMask |= uint8(1) << i
+		}
+	}
+	for k, e := range buf.fallbackCBs {
+		fbStart := uint64(k.offset)
+		fbEnd := fbStart + uint64(k.byteWidth)
+		if offset < fbEnd && end > fbStart {
+			e.dirty = true
+		}
+	}
+}
+
+func (d *Device) uploadDynamicCBLocked(cb uintptr, src []byte) bool {
+	var mapped d3d11MappedSubresource
+	var hr uint32
+	if d.hooks != nil && d.hooks.mapResource != nil {
+		hr = d.hooks.mapResource(d.d3dCtx, cb, 0, d3d11MapWriteDiscard, 0, &mapped)
+	} else {
+		hr = ctxMap(d.d3dCtx, cb, 0, d3d11MapWriteDiscard, 0, &mapped)
+	}
+	if int32(hr) < 0 {
+		d.recordHRFault("Map(WRITE_DISCARD)", hr)
+		return false
+	}
+	if mapped.PData == 0 {
+		d.unmapStagingLocked(cb)
+		d.recordFault(errors.New("d3d11native: Map(WRITE_DISCARD) returned NULL pData"))
+		return false
+	}
+	copy(unsafe.Slice((*byte)(foreignPtr(mapped.PData)), len(src)), src)
+	d.unmapStagingLocked(cb)
+	d.immediatePending = true
+	return true
+}
+
+func (d *Device) flushUniformChunkLocked(buf *bufferRes, chunkIdx int) (uintptr, uint32, bool) {
+	cb := buf.cbChunks[chunkIdx]
+	chunkW := buf.cbChunkWidths[chunkIdx]
+	bit := uint8(1) << chunkIdx
+	if buf.cbDirtyMask&bit != 0 {
+		start := uint64(chunkIdx) * uniformChunkBytes
+		if !d.uploadDynamicCBLocked(cb, buf.shadow[start:start+uint64(chunkW)]) {
+			return 0, 0, false
+		}
+		buf.cbDirtyMask &^= bit
+	}
+	return cb, chunkW, true
+}
+
+func (d *Device) resolveUniformBindingTargetLocked(e *resolvedBindEntry) (cb uintptr, firstConst, numConst, cbWidth uint32, ok bool) {
+	buf := e.buf
+	if !d.cbOffsetting || e.crossesChunk {
+		key := fallbackCBKey{offset: uint32(e.offset), byteWidth: uint32(e.alignedBound)}
+		if buf.fallbackCBs == nil {
+			buf.fallbackCBs = make(map[fallbackCBKey]*fallbackCBEntry, 4)
+		}
+		entry, exists := buf.fallbackCBs[key]
+		if !exists {
+			cd := d3d11BufferDesc{
+				ByteWidth:      key.byteWidth,
+				Usage:          d3d11UsageDynamic,
+				BindFlags:      d3d11BindConstantBuf,
+				CPUAccessFlags: d3d11CPUAccessWrite,
+			}
+			var h uintptr
+			var hr uint32
+			if d.hooks != nil && d.hooks.createBuffer != nil {
+				hr = d.hooks.createBuffer(d.d3dDev, &cd, nil, &h)
+			} else {
+				hr = devCreateBuffer(d.d3dDev, &cd, nil, &h)
+			}
+			if int32(hr) < 0 || h == 0 {
+				d.recordHRFault("CreateBuffer(uniform fallback)", hr)
+				return 0, 0, 0, 0, false
+			}
+			entry = &fallbackCBEntry{d3dBuf: h, dirty: true}
+			buf.fallbackCBs[key] = entry
+		}
+		if entry.dirty {
+			start := uint64(key.offset)
+			if !d.uploadDynamicCBLocked(entry.d3dBuf, buf.shadow[start:start+uint64(key.byteWidth)]) {
+				return 0, 0, 0, 0, false
+			}
+			entry.dirty = false
+		}
+		return entry.d3dBuf, 0, key.byteWidth / 16, key.byteWidth, true
+	}
+
+	chunkIdx := int(e.offset / uniformChunkBytes)
+	localOff := e.offset % uniformChunkBytes
+	cb, cbWidth, ok = d.flushUniformChunkLocked(buf, chunkIdx)
+	if !ok {
+		return 0, 0, 0, 0, false
+	}
+	return cb, uint32(localOff / 16), uint32(e.alignedBound / 16), cbWidth, true
+}
+
 func (d *Device) Close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1238,7 +1340,7 @@ func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]
 		d.mu.Unlock()
 	}
 
-	if size == 0 || buf.stagingTex == 0 {
+	if size == 0 || (len(buf.readbackOps) == 0 && len(buf.cpuBacking) == 0) {
 		d.mu.Unlock()
 		defer finishNode()
 		var out []byte
@@ -1251,86 +1353,146 @@ func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]
 	d.mapReadStagingLocked(buf, offset, size, done, finishNode)
 }
 
-func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done func([]byte, error), finishNode func()) {
-	meta := buf.stagingMeta
-	if offset+size > meta.totalBytes {
-		err := fmt.Errorf("d3d11native: MapRead range [%d+%d] exceeds staging bytes %d", offset, size, meta.totalBytes)
-		d.recordFault(err)
-		d.mu.Unlock()
-		finishNode()
-		done(nil, err)
-		return
-	}
+func (d *Device) mapStagingReadLocked(tex uintptr, minRowBytes, height uint32) (d3d11MappedSubresource, bool) {
 	var mapped d3d11MappedSubresource
 	var hr uint32
 	if d.hooks != nil && d.hooks.mapResource != nil {
-		hr = d.hooks.mapResource(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped)
+		hr = d.hooks.mapResource(d.d3dCtx, tex, 0, d3d11MapRead, 0, &mapped)
 	} else {
-		hr = ctxMap(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped)
+		hr = ctxMap(d.d3dCtx, tex, 0, d3d11MapRead, 0, &mapped)
 	}
 	if int32(hr) < 0 {
 		d.recordHRFault("Map(staging READ)", hr)
-		err := d.Fault()
-		d.mu.Unlock()
-		finishNode()
-		done(nil, err)
-		return
+		return d3d11MappedSubresource{}, false
 	}
 	if mapped.PData == 0 {
-		d.unmapStagingLocked(buf.stagingTex)
+		d.unmapStagingLocked(tex)
 		d.recordFault(errors.New("d3d11native: Map(staging READ) returned NULL pData"))
-		err := d.Fault()
-		d.mu.Unlock()
-		finishNode()
-		done(nil, err)
-		return
+		return d3d11MappedSubresource{}, false
 	}
-	// DE-1: direct borrow only when trailing row padding cannot leak unzeroed bytes.
-	directOK := meta.dstOffset == 0 &&
-		((meta.height == 1 && offset+size <= uint64(meta.rowBytes)) ||
-			(mapped.RowPitch == meta.dstBytesPerRow && meta.dstBytesPerRow == meta.rowBytes)) &&
-		offset+size <= uint64(mapped.RowPitch)*uint64(meta.height)
-	if directOK {
-		base := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(offset+size))
-		slice := base[offset : offset+size]
-		d.mu.Unlock()
-		defer func() {
-			d.mu.Lock()
-			d.unmapStagingLocked(buf.stagingTex)
+	if mapped.RowPitch < minRowBytes || (height > 0 && uint64(mapped.RowPitch) > uint64(math.MaxInt)/uint64(height)) {
+		d.unmapStagingLocked(tex)
+		d.recordFault(fmt.Errorf("d3d11native: Map(staging READ) invalid RowPitch %d for rowBytes=%d height=%d",
+			mapped.RowPitch, minRowBytes, height))
+		return d3d11MappedSubresource{}, false
+	}
+	return mapped, true
+}
+
+func (d *Device) collapseReadbackOpsLocked(dst *bufferRes) error {
+	if dst.cpuBacking == nil {
+		dst.cpuBacking = make([]byte, dst.size)
+	}
+	for i := range dst.readbackOps {
+		op := &dst.readbackOps[i]
+		mapped, ok := d.mapStagingReadLocked(op.stagingTex, op.meta.rowBytes, op.meta.height)
+		if !ok {
+			return d.Fault()
+		}
+		srcBytes := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(op.meta.height)))
+		overlayStagingToBuffer(dst.cpuBacking, srcBytes, mapped.RowPitch, op.meta, 0)
+		d.unmapStagingLocked(op.stagingTex)
+	}
+	for i := range dst.readbackOps {
+		comRelease(dst.readbackOps[i].stagingTex)
+		dst.readbackOps[i] = readbackOp{}
+	}
+	dst.readbackOps = dst.readbackOps[:0]
+	return nil
+}
+
+func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done func([]byte, error), finishNode func()) {
+	// DE-1: direct borrow only for a single uncollapsed op with zero unzeroed trailing row padding.
+	if len(buf.cpuBacking) == 0 && len(buf.readbackOps) == 1 {
+		op := &buf.readbackOps[0]
+		stagingTex := op.stagingTex
+		meta := op.meta
+		mapped, ok := d.mapStagingReadLocked(stagingTex, meta.rowBytes, meta.height)
+		if !ok {
+			err := d.Fault()
 			d.mu.Unlock()
 			finishNode()
-		}()
-		done(slice, nil)
+			done(nil, err)
+			return
+		}
+		pitch := uint64(mapped.RowPitch)
+		height := uint64(meta.height)
+		rangeOK := offset <= math.MaxUint64-size && offset+size <= pitch*height
+		directOK := rangeOK && meta.dstOffset == 0 &&
+			((meta.height == 1 && offset+size <= uint64(meta.rowBytes)) ||
+				(mapped.RowPitch == meta.dstBytesPerRow && meta.dstBytesPerRow == meta.rowBytes))
+		if directOK {
+			base := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(offset+size))
+			slice := base[offset : offset+size]
+			d.mu.Unlock()
+			defer func() {
+				d.mu.Lock()
+				d.unmapStagingLocked(stagingTex)
+				d.mu.Unlock()
+				finishNode()
+			}()
+			done(slice, nil)
+			return
+		}
+		dst, usingScratch := d.acquireReadbackDstLocked(size)
+		clear(dst)
+		srcBytes := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(pitch*height))
+		overlayStagingToBuffer(dst, srcBytes, mapped.RowPitch, meta, offset)
+		d.unmapStagingLocked(stagingTex)
+		d.mu.Unlock()
+		defer d.releaseReadbackDstAndFinish(dst, usingScratch, finishNode)
+		done(dst, nil)
 		return
 	}
 
-	// Unpack into scratch (or local slice if scratch is already borrowed by a nested MapRead).
-	usingScratch := !d.readbackScratchInUse
-	var dst []byte
-	if usingScratch {
+	dst, usingScratch := d.acquireReadbackDstLocked(size)
+	if len(buf.cpuBacking) > 0 {
+		copy(dst, buf.cpuBacking[offset:offset+size])
+	} else {
+		clear(dst)
+	}
+	for i := range buf.readbackOps {
+		op := &buf.readbackOps[i]
+		mapped, ok := d.mapStagingReadLocked(op.stagingTex, op.meta.rowBytes, op.meta.height)
+		if !ok {
+			err := d.Fault()
+			if usingScratch {
+				d.readbackScratchInUse = false
+			}
+			d.mu.Unlock()
+			finishNode()
+			done(nil, err)
+			return
+		}
+		srcBytes := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(op.meta.height)))
+		overlayStagingToBuffer(dst, srcBytes, mapped.RowPitch, op.meta, offset)
+		d.unmapStagingLocked(op.stagingTex)
+	}
+	d.mu.Unlock()
+	defer d.releaseReadbackDstAndFinish(dst, usingScratch, finishNode)
+	done(dst, nil)
+}
+
+func (d *Device) acquireReadbackDstLocked(size uint64) (dst []byte, usingScratch bool) {
+	if !d.readbackScratchInUse {
 		d.readbackScratchInUse = true
 		if uint64(cap(d.readbackScratch)) < size {
 			d.readbackScratch = make([]byte, size)
 		} else {
 			d.readbackScratch = d.readbackScratch[:size]
 		}
-		dst = d.readbackScratch
-	} else {
-		dst = make([]byte, size)
+		return d.readbackScratch, true
 	}
-	unpackStagingToBuffer(dst, unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(meta.height))), mapped.RowPitch, meta, offset)
-	// Unmap immediately before invoking the re-entrant callback.
-	d.unmapStagingLocked(buf.stagingTex)
-	d.mu.Unlock()
-	defer func() {
-		if usingScratch {
-			d.mu.Lock()
-			d.readbackScratchInUse = false
-			d.mu.Unlock()
-		}
-		finishNode()
-	}()
-	done(dst, nil)
+	return make([]byte, size), false
+}
+
+func (d *Device) releaseReadbackDstAndFinish(_ []byte, usingScratch bool, finishNode func()) {
+	if usingScratch {
+		d.mu.Lock()
+		d.readbackScratchInUse = false
+		d.mu.Unlock()
+	}
+	finishNode()
 }
 
 func (d *Device) unmapStagingLocked(tex uintptr) {
@@ -1341,8 +1503,7 @@ func (d *Device) unmapStagingLocked(tex uintptr) {
 	ctxUnmap(d.d3dCtx, tex, 0)
 }
 
-func unpackStagingToBuffer(dst, src []byte, stagingRowPitch uint32, meta stagingMeta, offset uint64) {
-	clear(dst)
+func overlayStagingToBuffer(dst, src []byte, stagingRowPitch uint32, meta stagingMeta, offset uint64) {
 	dstBPR := uint64(meta.dstBytesPerRow)
 	rowLen := uint64(meta.rowBytes)
 	end := offset + uint64(len(dst))

@@ -31,8 +31,8 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 	if snap.OracleStatus != "msvc_verified" {
 		t.Fatalf("oracle_status = %q, want msvc_verified", snap.OracleStatus)
 	}
-	if got := len(activeCOMSlotTable); got < 47 || got > 49 {
-		t.Fatalf("activeCOMSlotTable has %d slots, Stage 1A whitelist requires 47..49", got)
+	if got := len(activeCOMSlotTable); got != 48 {
+		t.Fatalf("activeCOMSlotTable has %d slots, Stage 1B whitelist requires exact 48", got)
 	}
 	for name, slot := range activeCOMSlotTable {
 		want, ok := snap.Slots[name]

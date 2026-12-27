@@ -79,6 +79,7 @@ _Static_assert(SLOT(ID3D11DeviceContext, CopyResource) == 47, "ID3D11DeviceConte
 _Static_assert(SLOT(ID3D11DeviceContext, UpdateSubresource) == 48, "ID3D11DeviceContext.UpdateSubresource");
 _Static_assert(SLOT(ID3D11DeviceContext, ClearRenderTargetView) == 50, "ID3D11DeviceContext.ClearRenderTargetView");
 _Static_assert(SLOT(ID3D11DeviceContext, Flush) == 111, "ID3D11DeviceContext.Flush");
+_Static_assert(SLOT(ID3D11DeviceContext1, VSSetConstantBuffers1) == 119, "ID3D11DeviceContext1.VSSetConstantBuffers1");
 _Static_assert(SLOT(ID3D11DeviceContext4, Signal) == 147, "ID3D11DeviceContext4.Signal");
 _Static_assert(SLOT(ID3D11DeviceContext4, Wait) == 148, "ID3D11DeviceContext4.Wait");
 
@@ -331,6 +332,7 @@ CHECK_VTBL_SIG(ID3D11DeviceContext, CopyResource, void (STDMETHODCALLTYPE *)(ID3
 CHECK_VTBL_SIG(ID3D11DeviceContext, UpdateSubresource, void (STDMETHODCALLTYPE *)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT));
 CHECK_VTBL_SIG(ID3D11DeviceContext, ClearRenderTargetView, void (STDMETHODCALLTYPE *)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*));
 CHECK_VTBL_SIG(ID3D11DeviceContext, Flush, void (STDMETHODCALLTYPE *)(ID3D11DeviceContext*));
+CHECK_VTBL_SIG(ID3D11DeviceContext1, VSSetConstantBuffers1, void (STDMETHODCALLTYPE *)(ID3D11DeviceContext1*, UINT, UINT, ID3D11Buffer *const *, const UINT*, const UINT*));
 CHECK_VTBL_SIG(ID3D11DeviceContext4, Signal, HRESULT (STDMETHODCALLTYPE *)(ID3D11DeviceContext4*, ID3D11Fence*, UINT64));
 CHECK_VTBL_SIG(ID3D11DeviceContext4, Wait, HRESULT (STDMETHODCALLTYPE *)(ID3D11DeviceContext4*, ID3D11Fence*, UINT64));
 
@@ -409,6 +411,7 @@ int main(void) {
 	printf("    \"ID3D11DeviceContext.UpdateSubresource\": %zu,\n", SLOT(ID3D11DeviceContext, UpdateSubresource));
 	printf("    \"ID3D11DeviceContext.ClearRenderTargetView\": %zu,\n", SLOT(ID3D11DeviceContext, ClearRenderTargetView));
 	printf("    \"ID3D11DeviceContext.Flush\": %zu,\n", SLOT(ID3D11DeviceContext, Flush));
+	printf("    \"ID3D11DeviceContext1.VSSetConstantBuffers1\": %zu,\n", SLOT(ID3D11DeviceContext1, VSSetConstantBuffers1));
 	printf("    \"ID3D11DeviceContext4.Signal\": %zu,\n", SLOT(ID3D11DeviceContext4, Signal));
 	printf("    \"ID3D11DeviceContext4.Wait\": %zu,\n", SLOT(ID3D11DeviceContext4, Wait));
 	printf("    \"ID3D11Fence.GetCompletedValue\": %zu,\n", SLOT(ID3D11Fence, GetCompletedValue));

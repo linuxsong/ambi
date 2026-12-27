@@ -1362,7 +1362,8 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			vals, reps := h.drain()
 			want := []string{"tf=val-tf", "ta=val-ta", "sb=val-sb", "so=val-so", "ec=val-ec", "fc=val-fc"}
 			if !slices.Equal(vals, want) || len(reps) != 0 {
-				t.Fatalf("T1/T2 values=%v replaces=%v, want %v / []", vals, reps, want)
+				t.Errorf("T1/T2 values=%v replaces=%v, want %v / []", vals, reps, want)
+				return
 			}
 		})
 	})
@@ -1382,22 +1383,26 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			w.ime.drawn, w.ime.id = true, "tf"
 			w.imeSetMarkedText("ni", nsRange{Location: 2}, noRange)
 			if st, ok := h.TextState(); !ok || st.MarkStart < 0 {
-				t.Fatalf("expected active composition, got %+v ok=%v", st, ok)
+				t.Errorf("expected active composition, got %+v ok=%v", st, ok)
+				return
 			}
 			el := w.ax.nodes[axKey{id: "tf"}].el
 			send(el, "setAccessibilityValue:", nsString("blocked"))
 			drainAppQueue(a)
 			if vals, _ := h.drain(); len(vals) != 0 {
-				t.Fatalf("write during native IME composition delivered %v", vals)
+				t.Errorf("write during native IME composition delivered %v", vals)
+				return
 			}
 			send(w.view, "unmarkText")
 			if st, ok := h.TextState(); !ok || st.MarkStart >= 0 {
-				t.Fatalf("expected composition cleared after unmarkText, got %+v", st)
+				t.Errorf("expected composition cleared after unmarkText, got %+v", st)
+				return
 			}
 			send(el, "setAccessibilityValue:", nsString("after-unmark"))
 			drainAppQueue(a)
 			if vals, _ := h.drain(); !slices.Equal(vals, []string{"tf=after-unmark"}) {
-				t.Fatalf("write after unmarkText delivered %v, want [tf=after-unmark]", vals)
+				t.Errorf("write after unmarkText delivered %v, want [tf=after-unmark]", vals)
+				return
 			}
 		})
 	})
@@ -1408,6 +1413,7 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			// Path A: TextInputFocusHandler authoritative (even when !w.ime.drawn and node not directly Focused).
 			fh := newD4640FocusHandler(&fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}, "combo-ad")
 			a, w, cleanup := newD4640HeadlessWindow(t, fh)
+			defer cleanup()
 			publishAXNow(w, &platform.AXNode{
 				Role: "window", Checked: -1,
 				Children: []*platform.AXNode{{
@@ -1420,11 +1426,14 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(w.ax.nodes[axKey{id: "combo-ad"}].el, "setAccessibilityValue:", nsString("blocked-ad"))
 			drainAppQueue(a)
 			if vals, _ := fh.drain(); len(vals) != 0 {
-				cleanup()
-				t.Fatalf("ActiveDescendant composition write delivered %v", vals)
+				t.Errorf("ActiveDescendant composition write delivered %v", vals)
+				return
 			}
-			cleanup()
-
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
 			// Path B: !w.ime.drawn && liveNode.Focused fallback without TextInputFocusHandler.
 			bh := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}}
 			a2, w2, cleanup2 := newD4640HeadlessWindow(t, bh)
@@ -1438,7 +1447,8 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(w2.ax.nodes[axKey{id: "tf-fb"}].el, "setAccessibilityValue:", nsString("blocked-fb"))
 			drainAppQueue(a2)
 			if vals, _ := bh.drain(); len(vals) != 0 {
-				t.Fatalf("fallback focused composition write delivered %v", vals)
+				t.Errorf("fallback focused composition write delivered %v", vals)
+				return
 			}
 		})
 	})
@@ -1448,6 +1458,7 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 		onAnyMain(t, func() {
 			bh := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}}
 			a, w, cleanup := newD4640HeadlessWindow(t, bh)
+			defer cleanup()
 			publishAXNow(w, &platform.AXNode{
 				Role: "window", Checked: -1,
 				Children: []*platform.AXNode{
@@ -1458,11 +1469,14 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("allowed-other"))
 			drainAppQueue(a)
 			if vals, _ := bh.drain(); !slices.Equal(vals, []string{"tf=allowed-other"}) {
-				cleanup()
-				t.Fatalf("other-target composition blocked tf: %v", vals)
+				t.Errorf("other-target composition blocked tf: %v", vals)
+				return
 			}
-			cleanup()
-
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
 			fh := newD4640FocusHandler(&fakeDoc{text: "x", caret: 1, preedit: "ka", preeditCaret: 2}, "other")
 			a2, w2, cleanup2 := newD4640HeadlessWindow(t, fh)
 			defer cleanup2()
@@ -1476,7 +1490,8 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(w2.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("allowed-stale"))
 			drainAppQueue(a2)
 			if vals, _ := fh.drain(); !slices.Equal(vals, []string{"tf=allowed-stale"}) {
-				t.Fatalf("stale w.ime.id blocked tf despite TextInputFocusHandler: %v", vals)
+				t.Errorf("stale w.ime.id blocked tf despite TextInputFocusHandler: %v", vals)
+				return
 			}
 		})
 	})
@@ -1486,6 +1501,7 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 		onAnyMain(t, func() {
 			h := &d4640BaseHandler{doc: &fakeDoc{text: "x", caret: 1}}
 			a, w, cleanup := newD4640HeadlessWindow(t, h)
+			defer cleanup()
 			anonTF := &platform.AXNode{ID: "", Role: "textfield", Checked: -1, Actions: []string{"focus", "set_value"}}
 			anonCol := &platform.AXNode{ID: "", Role: "colorwell", Checked: -1, Actions: []string{"set_value"}}
 			publishAXNow(w, &platform.AXNode{
@@ -1504,12 +1520,12 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 				},
 			})
 			if axActionAllowed("set_value", anonTF) || axActionAllowed("set_value", &platform.AXNode{ID: "p", Role: "progressbar", Actions: []string{"set_value"}}) {
-				cleanup()
-				t.Fatalf("axActionAllowed permitted anonymous empty ID or progressbar")
+				t.Errorf("axActionAllowed permitted anonymous empty ID or progressbar")
+				return
 			}
 			if axActionAllowed("unknown", anonTF) || axActionAllowed("set_value", nil) {
-				cleanup()
-				t.Fatalf("axActionAllowed permitted unknown action or nil node")
+				t.Errorf("axActionAllowed permitted unknown action or nil node")
+				return
 			}
 			matrix := []struct {
 				key          axKey
@@ -1532,26 +1548,26 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			for _, tc := range matrix {
 				info := w.ax.nodes[tc.key]
 				if info == nil {
-					cleanup()
-					t.Fatalf("%s missing from w.ax.nodes", tc.name)
+					t.Errorf("%s missing from w.ax.nodes", tc.name)
+					return
 				}
 				if got := info.el.Class(); got != tc.wantClass {
-					cleanup()
-					t.Fatalf("%s class = %s, want %s", tc.name, goString(send(objc.ID(got), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+					t.Errorf("%s class = %s, want %s", tc.name, goString(send(objc.ID(got), "className")), goString(send(objc.ID(tc.wantClass), "className")))
+					return
 				}
 				if got := info.classKind.hasSetValue(); got != tc.wantSetValue {
-					cleanup()
-					t.Fatalf("%s classKind.hasSetValue() = %v, want %v", tc.name, got, tc.wantSetValue)
+					t.Errorf("%s classKind.hasSetValue() = %v, want %v", tc.name, got, tc.wantSetValue)
+					return
 				}
 				if info.inRegistry != tc.wantReg {
-					cleanup()
-					t.Fatalf("%s inRegistry = %v, want %v", tc.name, info.inRegistry, tc.wantReg)
+					t.Errorf("%s inRegistry = %v, want %v", tc.name, info.inRegistry, tc.wantReg)
+					return
 				}
 				if info.inRegistry {
 					rec, ok := axLookup(info.el)
 					if !ok || rec.hasSetValue != info.classKind.hasSetValue() {
-						cleanup()
-						t.Fatalf("%s registry hasSetValue = %v (ok=%v), want %v", tc.name, rec.hasSetValue, ok, info.classKind.hasSetValue())
+						t.Errorf("%s registry hasSetValue = %v (ok=%v), want %v", tc.name, rec.hasSetValue, ok, info.classKind.hasSetValue())
+						return
 					}
 				}
 			}
@@ -1577,21 +1593,24 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(cbYesEl, "setAccessibilityValue:", nsString("Pick"))
 			drainAppQueue(a)
 			if vals, _ := h.drain(); !slices.Equal(vals, []string{"cb-yes=Pick"}) {
-				cleanup()
-				t.Fatalf("T6 values = %v, want [cb-yes=Pick]", vals)
+				t.Errorf("T6 values = %v, want [cb-yes=Pick]", vals)
+				return
 			}
 			// Verify axLiveNode and axActionLive accept valid target and reject zero elemID.
 			info := w.ax.nodes[axKey{id: "cb-yes"}]
 			if rec, ok := axLookup(info.el); !ok || !w.axActionLive(rec.target, "set_value") {
-				cleanup()
-				t.Fatalf("axActionLive rejected valid cb-yes target")
+				t.Errorf("axActionLive rejected valid cb-yes target")
+				return
 			}
 			if _, ok := w.axLiveNode(axActionTarget{key: axKey{id: "cb-yes"}, el: info.el, elemID: 0}, "set_value"); ok {
-				cleanup()
-				t.Fatalf("axLiveNode accepted zero elemID")
+				t.Errorf("axLiveNode accepted zero elemID")
+				return
 			}
-			cleanup()
-
+		})
+		if t.Failed() {
+			return
+		}
+		onAnyMain(t, func() {
 			// Handler without AXValueHandler must not invoke TargetIsComposing.
 			nh := &d4640NoAXValueHandler{}
 			a2, w2, cleanup2 := newD4640HeadlessWindow(t, nh)
@@ -1605,7 +1624,8 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			send(w2.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("skip"))
 			drainAppQueue(a2)
 			if nh.focusCalls != 0 || nh.stateCalls != 0 {
-				t.Fatalf("no-AXValueHandler called TargetIsComposing: focus=%d state=%d", nh.focusCalls, nh.stateCalls)
+				t.Errorf("no-AXValueHandler called TargetIsComposing: focus=%d state=%d", nh.focusCalls, nh.stateCalls)
+				return
 			}
 		})
 	})
@@ -1643,14 +1663,16 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 			drainAppQueue(a)
 			want := []string{"sl=0", "sl=7.5", "sl=3.25", "sp=4", "rg=0", "rg=5"}
 			if vals, _ := h.drain(); !slices.Equal(vals, want) {
-				t.Fatalf("T7 values = %v, want %v", vals, want)
+				t.Errorf("T7 values = %v, want %v", vals, want)
+				return
 			}
 			// Spinbutton composition guard via !w.ime.drawn && liveNode.Focused.
 			h.doc.preedit, h.doc.preeditCaret = "5", 1
 			send(spEl, "setAccessibilityValue:", nsString("9"))
 			drainAppQueue(a)
 			if vals, _ := h.drain(); len(vals) != 0 {
-				t.Fatalf("spinbutton composition write delivered %v", vals)
+				t.Errorf("spinbutton composition write delivered %v", vals)
+				return
 			}
 		})
 	})
@@ -1695,11 +1717,13 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 				send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("reentry"))
 				drainAppQueue(a)
 				if depthInside <= 0 || !pendingInside || destroyedInside || a.callbackDepth != 0 {
-					t.Fatalf("%s safepoint mismatch: depthInside=%d pending=%v destroyed=%v depthAfter=%d",
+					t.Errorf("%s safepoint mismatch: depthInside=%d pending=%v destroyed=%v depthAfter=%d",
 						name, depthInside, pendingInside, destroyedInside, a.callbackDepth)
+					return
 				}
 				if vals, _ := fh.drain(); len(vals) != 0 {
-					t.Fatalf("%s delivered %v after synchronous Close", name, vals)
+					t.Errorf("%s delivered %v after synchronous Close", name, vals)
+					return
 				}
 			})
 		}
@@ -1780,7 +1804,8 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 					send(w.ax.nodes[axKey{id: "tf"}].el, "setAccessibilityValue:", nsString("drift"))
 					drainAppQueue(a)
 					if vals, _ := fh.drain(); !slices.Equal(vals, tc.want) {
-						t.Fatalf("%s delivered %v, want %v", tc.name, vals, tc.want)
+						t.Errorf("%s delivered %v, want %v", tc.name, vals, tc.want)
+						return
 					}
 				})
 			})

@@ -136,13 +136,13 @@ func (t *Theme) ResolveTextRole(role TextRole) (fontSize, lineHeight float32, we
 	base := resolveThemeFontSize(t)
 	switch role {
 	case TextRoleDisplay:
-		return base * 2, 1.2, Bold
+		return sanitizePositiveMetric(base*2, base), 1.2, Bold
 	case TextRoleTitleLarge:
-		return base + 8, 1.25, Bold
+		return sanitizePositiveMetric(base+8, base), 1.25, Bold
 	case TextRoleTitle:
-		return base + 4, 1.3, Bold
+		return sanitizePositiveMetric(base+4, base), 1.3, Bold
 	case TextRoleHeadline:
-		return base + 2, 1.35, Semibold
+		return sanitizePositiveMetric(base+2, base), 1.35, Semibold
 	case TextRoleBodyStrong:
 		return base, 0, Semibold
 	case TextRoleBody:
@@ -155,7 +155,7 @@ func (t *Theme) ResolveTextRole(role TextRole) (fontSize, lineHeight float32, we
 		if sz > base {
 			sz = base
 		}
-		return sz, 1.3, Regular
+		return sanitizePositiveMetric(sz, base), 1.3, Regular
 	default:
 		return 0, 0, 0
 	}
@@ -177,7 +177,7 @@ func makeLightTheme() Theme {
 		Border:            RGB(0xd5dbe3),
 		BorderStrong:      RGB(0xaab4c2),
 		Text:              RGB(0x1d2330),
-		TextMuted:         RGB(0x646e7e),
+		TextMuted:         RGB(0x5d6778),
 		Accent:            RGB(0x2864cc),
 		AccentFill:        RGB(0x2f6fde),
 		AccentHover:       RGB(0x285fc0),
@@ -223,7 +223,7 @@ func makeDarkTheme() Theme {
 		BorderStrong:      RGB(0x4d5462),
 		Text:              RGB(0xe6e8ec),
 		TextMuted:         RGB(0x9aa3b2),
-		Accent:            RGB(0x5397ff),
+		Accent:            RGB(0x64a3ff),
 		AccentFill:        RGB(0x255ec4),
 		AccentHover:       RGB(0x2f6fde),
 		AccentActive:      RGB(0x1d4ea6),
@@ -291,7 +291,7 @@ func sanitizeNonNegativeMetric(v, fallback float32) float32 {
 	return v
 }
 
-func normalizeThemeValue(t Theme) Theme {
+func sanitizeThemeValue(t Theme) Theme {
 	t.Background = sanitizeColor(t.Background)
 	t.Surface = sanitizeColor(t.Surface)
 	t.SurfaceHover = sanitizeColor(t.SurfaceHover)
@@ -323,14 +323,6 @@ func normalizeThemeValue(t Theme) Theme {
 		t.Surfaces[i] = sanitizeColor(t.Surfaces[i])
 	}
 
-	t.AccentFill = firstNonTransparent(t.AccentFill, t.Accent)
-	t.DangerFill = firstNonTransparent(t.DangerFill, t.Danger)
-	t.DangerHover = firstNonTransparent(t.DangerHover, t.DangerFill)
-	t.DangerActive = firstNonTransparent(t.DangerActive, t.DangerFill)
-	t.DangerText = firstNonTransparent(t.DangerText, t.AccentText, White)
-	t.SuccessFill = firstNonTransparent(t.SuccessFill, t.Success)
-	t.WarningFill = firstNonTransparent(t.WarningFill, t.Warning)
-
 	t.Spacing = Spacing{
 		ExtraSmall: sanitizeNonNegativeMetric(t.Spacing.ExtraSmall, defaultSpacingExtraSmall),
 		Small:      sanitizeNonNegativeMetric(t.Spacing.Small, defaultSpacingSmall),
@@ -352,11 +344,45 @@ func normalizeThemeValue(t Theme) Theme {
 	return t
 }
 
-// normalizeTheme returns a sanitized copy of th, falling back to LightTheme when th is nil.
-func normalizeTheme(th *Theme) *Theme {
+func normalizeThemeValue(t Theme) Theme {
+	t = sanitizeThemeValue(t)
+
+	t.AccentFill = firstNonTransparent(t.AccentFill, t.Accent)
+	t.DangerFill = firstNonTransparent(t.DangerFill, t.Danger)
+	t.DangerHover = firstNonTransparent(t.DangerHover, t.DangerFill)
+	t.DangerActive = firstNonTransparent(t.DangerActive, t.DangerFill)
+	t.DangerText = firstNonTransparent(t.DangerText, t.AccentText, White)
+	t.SuccessFill = firstNonTransparent(t.SuccessFill, t.Success)
+	t.WarningFill = firstNonTransparent(t.WarningFill, t.Warning)
+	return t
+}
+
+// SanitizeTheme returns a copy of th with all color channels, spacing, radii,
+// typography, control metrics, and animation durations sanitized to finite valid
+// values without synthesizing unset fallback semantic colors. Semantic color
+// references are preserved and resolve safely with bounded cycle breaking via
+// Color.Resolve. When th is nil, a fresh LightTheme copy is returned.
+func SanitizeTheme(th *Theme) *Theme {
+	if th == nil {
+		return LightTheme()
+	}
+	out := sanitizeThemeValue(*th)
+	return &out
+}
+
+// NormalizeTheme returns a fully normalized copy of th (SanitizeTheme plus
+// fallback synthesis for unset AccentFill, DangerFill, DangerHover, DangerActive,
+// DangerText, SuccessFill, and WarningFill tokens, matching App.SetTheme).
+// When th is nil, a fresh LightTheme copy is returned.
+func NormalizeTheme(th *Theme) *Theme {
 	if th == nil {
 		return LightTheme()
 	}
 	out := normalizeThemeValue(*th)
 	return &out
+}
+
+// normalizeTheme returns a sanitized copy of th, falling back to LightTheme when th is nil.
+func normalizeTheme(th *Theme) *Theme {
+	return NormalizeTheme(th)
 }

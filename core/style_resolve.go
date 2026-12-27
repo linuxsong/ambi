@@ -733,7 +733,7 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 	}
 	if rs.set[1]&sTextRole != 0 && rs.textRole != TextRoleInherit {
 		rfSize, rfLine, rfWeight := ctx.theme.ResolveTextRole(rs.textRole)
-		if rfSize > 0 && rs.set[0]&sFontSize == 0 {
+		if isFinite(rfSize) && rfSize > 0 && rs.set[0]&sFontSize == 0 {
 			ctx.fontSize = rfSize
 			ctx.hasExplicitFontSize = true
 		}
@@ -745,8 +745,13 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 		}
 	}
 	if rs.set[0]&sFontSize != 0 {
-		ctx.fontSize = rs.fontSize
-		ctx.hasExplicitFontSize = true
+		if isFinite(rs.fontSize) && rs.fontSize > 0 {
+			ctx.fontSize = rs.fontSize
+			ctx.hasExplicitFontSize = true
+		} else {
+			ctx.fontSize = resolveThemeFontSize(ctx.theme)
+			ctx.hasExplicitFontSize = false
+		}
 	}
 	if rs.set[0]&sLineHeight != 0 {
 		ctx.lineHeight = rs.lineHeight
@@ -902,9 +907,6 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc := n.cold.text
 	prev := *tc
 	tc.fontSize = ctx.fontSize
-	if tc.fontSize <= 0 {
-		tc.fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	tc.lineHeight = ctx.lineHeight
 	tc.weight = ctx.weight
 	tc.textAlign = ctx.textAlign
@@ -940,9 +942,6 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 	}
 	cc := n.cold.canvas
 	fontSize := ctx.fontSize
-	if !(fontSize > 0) || !isFinite(fontSize) {
-		fontSize = resolveThemeFontSize(ctx.theme)
-	}
 	weight := ctx.weight
 	if weight == 0 {
 		weight = Regular

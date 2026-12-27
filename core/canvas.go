@@ -2030,7 +2030,7 @@ func (p *Painter) layoutText(s string, st TextStyle) (*text.Paragraph, float32) 
 	var lh float32
 	if st.Role != TextRoleInherit {
 		roleSize, roleLH, roleWeight := p.theme.ResolveTextRole(st.Role)
-		if roleSize > 0 {
+		if isFinite(roleSize) && roleSize > 0 {
 			size = roleSize
 			wt = roleWeight
 			lh = roleLH

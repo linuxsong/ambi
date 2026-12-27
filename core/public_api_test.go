@@ -297,4 +297,23 @@ func TestPublicAPIContracts(t *testing.T) {
 			t.Fatalf("empty ResourcePhase.String() for %d", p)
 		}
 	}
+
+	// Lock M3a exported signatures: SanitizeTheme, NormalizeTheme, StyleBuilder.DefaultBackground.
+	checkM3a := func(
+		sanitize func(*core.Theme) *core.Theme,
+		normalize func(*core.Theme) *core.Theme,
+		defaultBg func(*core.StyleBuilder, core.Color) *core.StyleBuilder,
+	) {
+		if sanitize(nil) == nil || normalize(nil) == nil {
+			t.Fatal("SanitizeTheme/NormalizeTheme(nil) must return non-nil LightTheme copy")
+		}
+		if defaultBg(core.NewStyle(), core.ColorSurface).Build().IsZero() {
+			t.Fatal("StyleBuilder.DefaultBackground must produce a non-zero Style")
+		}
+	}
+	checkM3a(
+		core.SanitizeTheme,
+		core.NormalizeTheme,
+		(*core.StyleBuilder).DefaultBackground,
+	)
 }

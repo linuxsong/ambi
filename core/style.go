@@ -19,8 +19,9 @@ type length struct {
 	v    float32
 }
 
-func px(v float32) length      { return length{kind: lenPx, v: normFiniteZero(v)} }
-func percent(v float32) length { return length{kind: lenPercent, v: normFiniteZero(v)} }
+func px(v float32) length       { return length{kind: lenPx, v: normFiniteZero(v)} }
+func nonNegPx(v float32) length { return length{kind: lenPx, v: sanitizeNonNegative(v)} }
+func percent(v float32) length  { return length{kind: lenPercent, v: normFiniteZero(v)} }
 
 type flexDirection uint8
 
@@ -370,7 +371,17 @@ func (s *resolvedStyle) setBg(c Color) {
 	rc, tok := encodeColorSlot(c)
 	s.bg = rc
 	s.colorTokens = s.colorTokens.with(colorTokenSlotBg, tok)
-	s.set[0] |= sBg
+	s.set[0] = (s.set[0] &^ sDefaultBg) | sBg
+}
+
+func (s *resolvedStyle) setDefaultBg(c Color) {
+	if s.set[0]&sBg != 0 {
+		return
+	}
+	rc, tok := encodeColorSlot(c)
+	s.bg = rc
+	s.colorTokens = s.colorTokens.with(colorTokenSlotBg, tok)
+	s.set[0] |= sDefaultBg
 }
 
 func (s *resolvedStyle) setBorderColor(c Color) {
@@ -675,6 +686,9 @@ func (s *resolvedStyle) applySet0(r *resolvedStyle) {
 		s.applyMotion(r, m)
 	}
 	s.set[0] |= m
+	if s.set[0]&sBg != 0 {
+		s.set[0] &^= sDefaultBg
+	}
 }
 
 func (s *resolvedStyle) applyLayoutHot(r *resolvedStyle, m uint64) {
@@ -957,4 +971,8 @@ func finiteOr(v, fallback float32) float32 {
 
 func sanitizePercent(p float32) length {
 	return percent(normFiniteZero(p) / 100)
+}
+
+func sanitizeNonNegPercent(p float32) length {
+	return percent(sanitizeNonNegative(p) / 100)
 }

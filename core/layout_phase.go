@@ -825,19 +825,45 @@ func commitPrevBounds(n *RenderNode) {
 	}
 }
 
+const maxShadowExtentCoord float64 = 1e18
+
+func clampShadowExtentCoord(v float64) float64 {
+	if v > maxShadowExtentCoord {
+		return maxShadowExtentCoord
+	}
+	if v < -maxShadowExtentCoord {
+		return -maxShadowExtentCoord
+	}
+	return v
+}
+
 func shadowExtentRect(bounds Rect, sh BoxShadow) Rect {
-	const minShadowSigma = 0.2
-	expand := sh.Spread + 3*max(sh.Blur*0.5, minShadowSigma)
-	w := bounds.Width + 2*expand
-	h := bounds.Height + 2*expand
-	if !isFinite(w) || !isFinite(h) || w <= 0 || h <= 0 {
+	if !isFinite(bounds.X) || !isFinite(bounds.Y) || !isFinite(bounds.Width) || !isFinite(bounds.Height) {
 		return Rect{}
 	}
+	const minShadowSigma = 0.2
+	expand := float64(sh.Spread) + 3*max(float64(sh.Blur)*0.5, minShadowSigma)
+	x0 := float64(bounds.X) + float64(sh.Offset.X) - expand
+	y0 := float64(bounds.Y) + float64(sh.Offset.Y) - expand
+	x1 := float64(bounds.X) + float64(sh.Offset.X) + float64(bounds.Width) + expand
+	y1 := float64(bounds.Y) + float64(sh.Offset.Y) + float64(bounds.Height) + expand
+	if !isFinite64(x0) || !isFinite64(y0) || !isFinite64(x1) || !isFinite64(y1) || !(x1 > x0 && y1 > y0) {
+		return Rect{}
+	}
+	x0 = clampShadowExtentCoord(x0)
+	y0 = clampShadowExtentCoord(y0)
+	x1 = clampShadowExtentCoord(x1)
+	y1 = clampShadowExtentCoord(y1)
+	if !(x1 > x0 && y1 > y0) {
+		return Rect{}
+	}
+	// Note: nodeSelfSummaryBounds unions this rect with n.bounds so degenerate
+	// shadow extents never shrink inkBounds below n.bounds.
 	return Rect{
-		X:      bounds.X + sh.Offset.X - expand,
-		Y:      bounds.Y + sh.Offset.Y - expand,
-		Width:  w,
-		Height: h,
+		X:      float32(x0),
+		Y:      float32(y0),
+		Width:  float32(x1 - x0),
+		Height: float32(y1 - y0),
 	}
 }
 

@@ -158,13 +158,28 @@ type BoxShadow struct {
 	Color        Color
 }
 
+const maxShadowMetric float32 = 1e6
+
+func clampShadowSigned(v float32) float32 {
+	v = normFiniteZero(v)
+	if v > maxShadowMetric {
+		return maxShadowMetric
+	}
+	if v < -maxShadowMetric {
+		return -maxShadowMetric
+	}
+	return v
+}
+
 func sanitizeBoxShadow(sh BoxShadow) BoxShadow {
-	sh.Offset.X = normFiniteZero(sh.Offset.X)
-	sh.Offset.Y = normFiniteZero(sh.Offset.Y)
+	sh.Offset.X = clampShadowSigned(sh.Offset.X)
+	sh.Offset.Y = clampShadowSigned(sh.Offset.Y)
 	if !isFinite(sh.Blur) || sh.Blur <= 0 {
 		sh.Blur = 0
+	} else if sh.Blur > maxShadowMetric {
+		sh.Blur = maxShadowMetric
 	}
-	sh.Spread = normFiniteZero(sh.Spread)
+	sh.Spread = clampShadowSigned(sh.Spread)
 	sh.Color = sanitizeColor(sh.Color)
 	return sh
 }

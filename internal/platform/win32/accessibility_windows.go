@@ -188,9 +188,13 @@ func (p *plat) scheduleAccessibilityFlush() {
 	p.axFlushPosted = postMessage(p.helper, wmAmbiAX, 0, 0)
 }
 
+func (w *window) needsAccessibilityFlush() bool {
+	return !w.closed && !w.inFrame && w.ax != nil && (w.ax.updateNeeded || w.ax.adapter.Pending())
+}
+
 func (p *plat) hasPendingWindowFlush() bool {
 	for _, w := range p.order {
-		if !w.closed && !w.inFrame && w.ax != nil && w.ax.updateNeeded {
+		if w.needsAccessibilityFlush() {
 			return true
 		}
 	}
@@ -232,7 +236,7 @@ func (p *plat) flushAccessibility() {
 	var eventsBlocked bool
 	if hasWindowWork {
 		for _, w := range slices.Clone(p.order) {
-			if w.closed || w.inFrame || w.ax == nil || !w.ax.updateNeeded {
+			if !w.needsAccessibilityFlush() {
 				continue
 			}
 			if w.flushAccessibility() {
@@ -282,7 +286,7 @@ func (w *window) flushAccessibility() bool {
 	kit.adapter.Update()
 	var eventsBlocked bool
 	if uia, ok := kit.adapter.(*uiaBridge); ok && !w.closed && w.ax == kit {
-		eventsBlocked = w.flushUIAStructEvents(uia)
+		eventsBlocked = w.flushUIAEvents(uia)
 	}
 	if !w.closed && w.ax == kit && (kit.rootChanged || kit.focusChanged || kit.adapter.Pending()) {
 		kit.updateNeeded = true

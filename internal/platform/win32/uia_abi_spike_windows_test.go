@@ -142,6 +142,8 @@ func (n *uiaSpikeNode) fragmentRoot(base uintptr, out *uintptr) uint32 {
 	return 0
 }
 
+func (n *uiaSpikeNode) fragmentSetFocus() uint32 { return 0 }
+
 func (n *uiaSpikeNode) elementProviderFromPoint(base uintptr, x, y float64, out *uintptr) uint32 {
 	n.mu.Lock()
 	n.lastElemPtX = x
@@ -154,6 +156,17 @@ func (n *uiaSpikeNode) elementProviderFromPoint(base uintptr, x, y float64, out 
 	return 0
 }
 
+func (n *uiaSpikeNode) invoke() uint32                            { return 0 }
+func (n *uiaSpikeNode) toggle() uint32                            { return 0 }
+func (n *uiaSpikeNode) toggleGetState(*int32) uint32              { return 0 }
+func (n *uiaSpikeNode) selectionItemSelect() uint32               { return 0 }
+func (n *uiaSpikeNode) selectionItemAddToSelection() uint32       { return 0 }
+func (n *uiaSpikeNode) selectionItemRemoveFromSelection() uint32  { return 0 }
+func (n *uiaSpikeNode) selectionItemGetIsSelected(*int32) uint32  { return 0 }
+func (n *uiaSpikeNode) selectionItemGetContainer(*uintptr) uint32 { return 0 }
+func (n *uiaSpikeNode) expandCollapseExpand() uint32              { return 0 }
+func (n *uiaSpikeNode) expandCollapseCollapse() uint32            { return 0 }
+func (n *uiaSpikeNode) expandCollapseGetState(*int32) uint32      { return 0 }
 func (n *uiaSpikeNode) rangeValueSetValue(val float64) uint32 {
 	n.mu.Lock()
 	n.lastRangeVal = val
@@ -169,6 +182,12 @@ func (n *uiaSpikeNode) rangeValueGetValue(out *float64) uint32 {
 	n.mu.Unlock()
 	return 0
 }
+
+func (n *uiaSpikeNode) rangeValueIsReadOnly(*int32) uint32       { return 0 }
+func (n *uiaSpikeNode) rangeValueGetMaximum(*float64) uint32     { return 0 }
+func (n *uiaSpikeNode) rangeValueGetMinimum(*float64) uint32     { return 0 }
+func (n *uiaSpikeNode) rangeValueGetLargeChange(*float64) uint32 { return 0 }
+func (n *uiaSpikeNode) rangeValueGetSmallChange(*float64) uint32 { return 0 }
 
 func (n *uiaSpikeNode) valueSetValue(val string, valid bool) uint32 {
 	n.mu.Lock()
@@ -188,6 +207,8 @@ func (n *uiaSpikeNode) valueGetValue(out *uintptr) uint32 {
 	*out = uiaAllocBSTR(s)
 	return 0
 }
+
+func (n *uiaSpikeNode) valueIsReadOnly(*int32) uint32 { return 0 }
 
 func (n *uiaSpikeNode) newRange() (uintptr, uint32) {
 	n.mu.Lock()

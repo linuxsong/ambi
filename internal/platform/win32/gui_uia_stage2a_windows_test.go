@@ -864,16 +864,36 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 	if !b.Pending() || !w.needsAccessibilityFlush() {
 		t.Fatal("refocus did not trigger needsAccessibilityFlush")
 	}
-	// Suppress stale FocusChanged if blurred during backoff before flushUIAEvents runs.
+	// Blur drops stale queued FocusChanged (preserving other events) so
+	// blur -> refocus -> Update emits exactly one FocusChanged, never duplicates.
 	b.Update()
 	if !b.hasEvents() {
 		t.Fatal("expected queued FocusChanged after refocus Update")
 	}
+	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
+		kind:            uiaEventAutomation,
+		eventID:         uiaEventIDInvokeInvoked,
+		sender:          b.tree.root,
+		senderRuntimeID: b.tree.root.runtimeID,
+	})
 	b.SetFocused(false)
-	if blocked := w.flushUIAEvents(b); blocked || b.hasEvents() {
-		t.Fatalf("stale FocusChanged drain unexpected: blocked=%v hasEvents=%v", blocked, b.hasEvents())
+	if len(b.eventQueue) != 1 || b.eventQueue[0].eventID != uiaEventIDInvokeInvoked {
+		t.Fatalf("blur did not strip queued FocusChanged cleanly: %+v", b.eventQueue)
 	}
 	b.SetFocused(true)
+	b.Update()
+	var focusCount int
+	for _, ev := range b.eventQueue {
+		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+			focusCount++
+		}
+	}
+	if focusCount != 1 {
+		t.Fatalf("blur->refocus->Update queued %d FocusChanged events, want 1: %+v", focusCount, b.eventQueue)
+	}
+	if blocked := w.flushUIAEvents(b); blocked || b.hasEvents() {
+		t.Fatalf("FocusChanged drain unexpected: blocked=%v hasEvents=%v", blocked, b.hasEvents())
+	}
 
 	// 3. L0 out==0 -> E_POINTER across new pattern getters, and retired node -> ELEMENTNOTAVAILABLE.
 	edRec := b.tree.nodes[uiaNodeKey{id: "ed"}]
@@ -1132,6 +1152,72 @@ func TestWin32UIANativeStage2AEdgeGuardsAndTOCTOU(t *testing.T) {
 	if len(asyncOptHandler.actions) != 0 || len(asyncOptHandler.values) != 0 {
 		t.Fatalf("stale slot/focus actions dispatched: actions=%v values=%v", asyncOptHandler.actions, asyncOptHandler.values)
 	}
+
+	// 7e. R3 P1-1: Pending unmaterialized tree (rootChanged==true) still coalesces
+	// consecutive Select()+AddToSelection() on the same rootSeq, and a subsequent
+	// SetAccessibility bumps rootSeq to unlock immediately.
+	pendingToggleTree := func(label string) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "lb", Role: "listbox", W: 200, H: 60, Checked: -1, Children: []*platform.AXNode{
+					{ID: "popt", Role: "option", Label: label, Selected: false, Actions: []string{"toggle"}, Checked: -1},
+				}},
+			},
+		}
+	}
+	w.SetAccessibility(pendingToggleTree("v1"))
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	asyncOptHandler.actions = nil
+	pOptRec := b.tree.nodes[uiaNodeKey{id: "popt"}]
+	pOptNode := &uiaBridgeNode{bridge: b, rec: pOptRec}
+	// Queue Select()+AddToSelection() against a new unmaterialized rootSeq (rootChanged==true).
+	w.SetAccessibility(pendingToggleTree("v2"))
+	if hr := pOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("pending Select #1 hr=%#x", hr)
+	}
+	if hr := pOptNode.selectionItemAddToSelection(); hr != 0 {
+		t.Fatalf("pending AddToSelection #2 hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 1 || asyncOptHandler.actions[0] != "popt:toggle" {
+		t.Fatalf("pending tree failed to coalesce double Select/Add: %v", asyncOptHandler.actions)
+	}
+	// Bumping rootSeq via another SetAccessibility immediately unlocks the next Select.
+	w.SetAccessibility(pendingToggleTree("v3"))
+	if hr := pOptNode.selectionItemSelect(); hr != 0 {
+		t.Fatalf("pending Select after rootSeq bump hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(asyncOptHandler.actions) != 2 {
+		t.Fatalf("rootSeq bump did not unlock Select: %v", asyncOptHandler.actions)
+	}
+
+	// 7f. R3 P2-2: Pending focusChanged aligns windowFocused with w.axFocused()
+	// and falls back knownFocusedFieldID to act.key.id when targetIsFocus.
+	w.h = h
+	w.ime.field, w.ime.id = false, ""
+	h.focused = ""
+	w.SetAccessibility(h.buildTree())
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	edRecPending := b.tree.nodes[uiaNodeKey{id: "ed"}]
+	b.postAction(edRecPending, uiaPendingAction{intent: uiaIntentSetValue, value: "blocked-pending-focus"})
+	h.focused = "ed"
+	w.SetAccessibility(h.buildTree())
+	h.values = nil
+	h.composing = true
+	b.focused = false
+	w.ime.focused = true
+	w.ax.focusChanged = true
+	p.runPosted()
+	if len(h.values) != 0 {
+		t.Fatalf("pending focusChanged failed to guard composing SetValue: %v", h.values)
+	}
+	h.composing = false
+	w.ax.focusChanged = false
+	b.focused = true
 	w.h = h
 
 	// 8. Reentrant close inside enterUI TextState returns ELEMENTNOTAVAILABLE.

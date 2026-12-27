@@ -703,7 +703,7 @@ func uiaIsInflightFallback(intent uiaPendingIntent, action string) bool {
 		return false
 	}
 	switch intent {
-	case uiaIntentSelect, uiaIntentAddSelection, uiaIntentRemoveSelection, uiaIntentExpand, uiaIntentCollapse:
+	case uiaIntentSelect, uiaIntentAddSelection:
 		return true
 	default:
 		return false

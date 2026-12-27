@@ -1305,13 +1305,13 @@ func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) [
 	})
 	for _, rec := range ordered {
 		if s.newNodeSet[rec] {
-			events = appendSelectionAutomationEvent(events, rec, false, rec.pat.isSelected(), rec.pat.inMultiselectable, changedContainers[rec.selContainer])
+			events = appendSelectionAutomationEvent(events, rec, false, rec.pat.isSelected(), changedContainers[rec.selContainer])
 			continue
 		}
 		prevPat := s.prevPat[rec]
 		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat)
 		if rec.patternMask&(1<<uiaSlotSelectionItem) != 0 {
-			events = appendSelectionAutomationEvent(events, rec, prevPat.isSelected(), rec.pat.isSelected(), rec.pat.inMultiselectable, changedContainers[rec.selContainer])
+			events = appendSelectionAutomationEvent(events, rec, prevPat.isSelected(), rec.pat.isSelected(), changedContainers[rec.selContainer])
 		}
 	}
 	return events
@@ -1394,20 +1394,11 @@ func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps
 // the container's final selected set: when selectedCount == 1, only the sole
 // final selected item emits ElementSelected and same-frame Added/Removed events
 // are suppressed regardless of Multiselectable.
-func appendSelectionAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, prevSel, newSel, inMulti, containerChanged bool) []uiaQueuedEvent {
+func appendSelectionAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, prevSel, newSel, containerChanged bool) []uiaQueuedEvent {
 	c := rec.selContainer
 	if c == nil {
-		if prevSel == newSel {
-			return events
-		}
-		if newSel {
-			if inMulti {
-				return appendAutomationEvent(events, rec, uiaEventIDElementAddedToSelection)
-			}
+		if !prevSel && newSel {
 			return appendAutomationEvent(events, rec, uiaEventIDElementSelected)
-		}
-		if inMulti {
-			return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
 		}
 		return events
 	}

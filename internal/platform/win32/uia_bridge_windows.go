@@ -300,6 +300,8 @@ type uiaBridge struct {
 
 	tree       uiaTree
 	stagedRoot *platform.AXNode
+	stagedSeq  uint64
+	appliedSeq uint64
 	rootDirty  bool
 	eventQueue []uiaQueuedEvent
 }
@@ -347,10 +349,15 @@ func (b *uiaBridge) Pending() bool {
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
+	b.setRootWithSeq(root, b.stagedSeq+1)
+}
+
+func (b *uiaBridge) setRootWithSeq(root *platform.AXNode, seq uint64) {
 	if b.state == uiaBridgeClosed {
 		return
 	}
 	b.stagedRoot = root
+	b.stagedSeq = max(seq, b.stagedSeq+1)
 	b.rootDirty = true
 }
 
@@ -373,9 +380,25 @@ func (b *uiaBridge) SetFocused(focused bool) {
 	if !focused {
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
+		b.dropQueuedFocusEvents()
 		return
 	}
 	b.focusDirty = true
+}
+
+func (b *uiaBridge) dropQueuedFocusEvents() {
+	if len(b.eventQueue) == 0 {
+		return
+	}
+	dst := b.eventQueue[:0]
+	for _, ev := range b.eventQueue {
+		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+			continue
+		}
+		dst = append(dst, ev)
+	}
+	clear(b.eventQueue[len(dst):])
+	b.eventQueue = dst
 }
 
 func (b *uiaBridge) Announce(string, bool) {}
@@ -457,6 +480,7 @@ func (b *uiaBridge) applyStagedRoot(promoteInvalidate, suppressEvents bool) {
 	root := b.stagedRoot
 	b.stagedRoot = nil
 	b.rootDirty = false
+	b.appliedSeq = b.stagedSeq
 	cw, ch := b.logicalClientSize()
 	retired, events := b.tree.apply(root, cw, ch, promoteInvalidate, suppressEvents)
 	for _, rec := range retired {
@@ -749,10 +773,14 @@ func (w *window) isIMETargetComposing(targetID string) bool {
 }
 
 func (b *uiaBridge) knownFocusedFieldID() string {
+	return b.knownFocusedFieldIDFor(b.focused)
+}
+
+func (b *uiaBridge) knownFocusedFieldIDFor(windowFocused bool) string {
 	if b.w != nil && b.w.ime.field && b.w.ime.id != "" {
 		return b.w.ime.id
 	}
-	if b.focused {
+	if windowFocused {
 		if ft := b.tree.focusTarget(); ft != nil {
 			return ft.key.id
 		}
@@ -791,7 +819,7 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	if !ok {
 		return
 	}
-	hasPendingTree := w.ax.rootChanged || b.rootDirty
+	liveTreeSeq := b.appliedSeq
 	liveMask := rec.patternMask
 	ctx := uiaPendingContext{
 		found:         true,
@@ -804,17 +832,23 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 		ctx.selectedCount = rec.selContainer.selectedCount
 	}
 	if w.ax.rootChanged {
+		liveTreeSeq = w.ax.rootSeq
 		ctx = uiaPendingTargetContext(w.ax.root, liveSrc)
 		if !ctx.found {
 			return
 		}
 		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
 	} else if b.rootDirty {
+		liveTreeSeq = b.stagedSeq
 		ctx = uiaPendingTargetContext(b.stagedRoot, liveSrc)
 		if !ctx.found {
 			return
 		}
 		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
+	}
+	windowFocused := b.focused
+	if w.ax.focusChanged {
+		windowFocused = w.axFocused()
 	}
 	wantSlot, slotOK := uiaSlotForIntent(act.intent, act.fromRange)
 	if !slotOK || liveMask&(1<<wantSlot) == 0 {
@@ -826,7 +860,11 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 			return
 		}
 		if axplan.IsTextFieldLike(liveSrc) {
-			if w.isIMETargetComposing(act.key.id) || axplan.TargetIsComposing(act.key.id, w.h, b.knownFocusedFieldID()) {
+			knownID := b.knownFocusedFieldIDFor(windowFocused)
+			if knownID == "" && windowFocused && ctx.targetIsFocus {
+				knownID = act.key.id
+			}
+			if w.isIMETargetComposing(act.key.id) || axplan.TargetIsComposing(act.key.id, w.h, knownID) {
 				return
 			}
 		}
@@ -838,12 +876,12 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 		vh.AXSetValue(act.key.id, act.value)
 		return
 	}
-	b.executePostedIntent(act, rec, liveSrc, ctx, hasPendingTree)
+	b.executePostedIntent(act, rec, liveSrc, ctx, liveTreeSeq, windowFocused)
 }
 
-func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode, ctx uiaPendingContext, hasPendingTree bool) {
+func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord, liveSrc *platform.AXNode, ctx uiaPendingContext, liveTreeSeq uint64, windowFocused bool) {
 	w := b.w
-	if !hasPendingTree && rec.inflightFallbackGen == rec.treeGen && uiaSameDirectedIntent(rec.inflightFallbackIntent, act.intent) {
+	if rec.inflightFallbackGen == liveTreeSeq && uiaSameDirectedIntent(rec.inflightFallbackIntent, act.intent) {
 		return
 	}
 	actionName, dispatch := uiaReplanIntentAction(
@@ -853,15 +891,15 @@ func (b *uiaBridge) executePostedIntent(act uiaPendingAction, rec *uiaNodeRecord
 		ctx.parentCtx.multiselectable,
 		ctx.hasContainer,
 		ctx.selectedCount,
-		b.focused,
+		windowFocused,
 		ctx.targetIsFocus,
 	)
 	if !dispatch {
 		return
 	}
-	if !hasPendingTree && uiaIsInflightFallback(act.intent, actionName) {
+	if uiaIsInflightFallback(act.intent, actionName) {
 		rec.inflightFallbackIntent = act.intent
-		rec.inflightFallbackGen = rec.treeGen
+		rec.inflightFallbackGen = liveTreeSeq
 	}
 	w.h.AXAction(act.key.id, actionName)
 	if act.intent != uiaIntentInvoke {

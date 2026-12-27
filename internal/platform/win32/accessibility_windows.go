@@ -46,6 +46,7 @@ type accessKitWindow struct {
 	adapter      accessKitBridge
 	root         *platform.AXNode
 	rootChanged  bool
+	rootSeq      uint64
 	focusChanged bool
 	inMenuLoop   bool
 	updateNeeded bool
@@ -110,7 +111,11 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 	if w.closed || w.ax == nil {
 		return
 	}
-	w.ax.root, w.ax.rootChanged = root, true
+	nextSeq := w.ax.rootSeq + 1
+	if uia, ok := w.ax.adapter.(*uiaBridge); ok && uia.stagedSeq >= nextSeq {
+		nextSeq = uia.stagedSeq + 1
+	}
+	w.ax.root, w.ax.rootChanged, w.ax.rootSeq = root, true, nextSeq
 	w.scheduleAccessibilityFlush()
 }
 
@@ -257,7 +262,11 @@ func (w *window) syncAccessKitStagedState() {
 		return
 	}
 	if kit.rootChanged {
-		kit.adapter.SetRoot(kit.root)
+		if uia, ok := kit.adapter.(*uiaBridge); ok {
+			uia.setRootWithSeq(kit.root, kit.rootSeq)
+		} else {
+			kit.adapter.SetRoot(kit.root)
+		}
 		kit.root, kit.rootChanged = nil, false
 	}
 	kit.adapter.SetScale(float64(w.scale()))

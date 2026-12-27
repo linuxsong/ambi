@@ -64,6 +64,8 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 		at(20),  // 2: fully inside domain [20, 40]
 		at(90),  // 3: straddles t100 (start inside, end outside)
 		at(110), // 4: fully after domain
+		at(50),  // 5: inverted bucket (end < start) inside domain
+		at(60),  // 6: zero-width bucket (end == start) inside domain
 	}
 	ends := []time.Time{
 		at(-10),
@@ -71,6 +73,8 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 		at(40),
 		at(120),
 		at(130),
+		at(30),
+		at(60),
 	}
 
 	cases := []struct {
@@ -86,12 +90,16 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 		{name: "forward_inside", reversed: false, idx: 2, wantX0: 80, wantX1: 120, wantOK: true},
 		{name: "forward_partial_right", reversed: false, idx: 3, wantX0: 220, wantX1: 240, wantOK: true},
 		{name: "forward_after_out", reversed: false, idx: 4, wantOK: false},
+		{name: "forward_inverted_bucket", reversed: false, idx: 5, wantOK: false},
+		{name: "forward_zero_width_bucket", reversed: false, idx: 6, wantOK: false},
 		// Reversed domain [100, 0] -> [40, 240]
 		{name: "reversed_before_out", reversed: true, idx: 0, wantOK: false},
 		{name: "reversed_partial_right_edge", reversed: true, idx: 1, wantX0: 220, wantX1: 240, wantOK: true},
 		{name: "reversed_inside", reversed: true, idx: 2, wantX0: 160, wantX1: 200, wantOK: true},
 		{name: "reversed_partial_left_edge", reversed: true, idx: 3, wantX0: 40, wantX1: 60, wantOK: true},
 		{name: "reversed_after_out", reversed: true, idx: 4, wantOK: false},
+		{name: "reversed_inverted_bucket", reversed: true, idx: 5, wantOK: false},
+		{name: "reversed_zero_width_bucket", reversed: true, idx: 6, wantOK: false},
 	}
 
 	pFwd := makePlot(at(0), at(100), starts)
@@ -116,12 +124,13 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 		})
 	}
 
-	// Verify full resolve -> layout -> draw pipeline actually paints time-bucket
-	// bars under a reversed XTimeDomain while preserving the reversed X axis.
+	// Verify full resolve -> layout -> draw pipeline paints valid time-bucket
+	// bars under a reversed XTimeDomain while skipping inverted (end < start)
+	// and zero-width (end == start) buckets, preserving the reversed X axis.
 	t1, t2 := at(30), at(60)
-	c := Bar(S("buckets", []float64{10, 25})).
-		XTime([]time.Time{t0, t1}).
-		Until([]time.Time{t1, t2}).
+	c := Bar(S("buckets", []float64{10, 25, 15, 20})).
+		XTime([]time.Time{t0, t1, t2, t1}).
+		Until([]time.Time{t1, t2, t1, t1}).
 		XTimeDomain(t2, t0).
 		Padding(10, 10, 20, 40)
 
@@ -136,7 +145,7 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 	}
 	m.draw(&rec, p)
 	if len(rec.rects) != 2 {
-		t.Fatalf("expected 2 rendered time-bucket bars under reversed XTimeDomain, got %d (%+v)", len(rec.rects), rec.rects)
+		t.Fatalf("expected 2 valid rendered time-bucket bars under reversed XTimeDomain, got %d (%+v)", len(rec.rects), rec.rects)
 	}
 	// Earlier bucket [t0, t1] sits to the right of later bucket [t1, t2] on a reversed axis.
 	if !(rec.rects[0].x > rec.rects[1].x) || !(rec.rects[0].w > 0 && rec.rects[1].w > 0) {

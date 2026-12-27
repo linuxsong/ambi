@@ -527,6 +527,8 @@ func TestXYOptionsErrorBoundaryAndEdgeNumbers(t *testing.T) {
 		if !strings.Contains(timeNode.Value(), "–") {
 			t.Fatalf("expected time bucket range separator in summary, got %q", timeNode.Value())
 		}
+		mustVerifyIncremental(t, hRich)
+
 		// Reversed XTimeDomain time-bucket bars + valid FillHeight regressions.
 		revT0 := time.Date(2026, 7, 11, 10, 0, 0, 0, time.UTC)
 		revT1 := revT0.Add(30 * time.Minute)

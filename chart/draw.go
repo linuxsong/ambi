@@ -297,7 +297,10 @@ func (p *plot) bandX(i int, ends []time.Time) (x0, x1 float32, ok bool) {
 	if math.IsNaN(startPx) || math.IsNaN(endPx) {
 		return 0, 0, false
 	}
-	lo, hi := min(startPx, endPx), max(startPx, endPx)
+	lo, hi := startPx, endPx
+	if p.xl.Domain[1] < p.xl.Domain[0] {
+		lo, hi = endPx, startPx
+	}
 	x0 = float32(max(float64(p.left), lo))
 	x1 = float32(min(float64(p.right), hi))
 	return x0, x1, finite64(float64(x0)) && finite64(float64(x1)) && x1 > x0

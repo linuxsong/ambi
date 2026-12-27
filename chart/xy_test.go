@@ -268,6 +268,19 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		t1 := t0.Add(time.Hour)
 		t2 := t1.Add(time.Hour)
 		fmtHHMM := func(tm time.Time) string { return tm.UTC().Format("15:04") }
+		wantTicks := []time.Time{t0, t1}
+
+		assertTimesEqual := func(label string, got, want []time.Time) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s: tick count = %d (%v), want %d (%v)", label, len(got), got, len(want), want)
+			}
+			for i := range want {
+				if !got[i].Equal(want[i]) {
+					t.Fatalf("%s: tick[%d] = %v, want %v (all=%v)", label, i, got[i], want[i], got)
+				}
+			}
+		}
 
 		type scalesSnap struct {
 			painted                  bool
@@ -283,10 +296,16 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		tickTimes := []time.Time{t0, t1}
 		tickVals := []float64{0, 25, 50}
 
+		var frozenTickTimes []time.Time
+		var baseTickTimes []time.Time
+
 		s := chart.S("reqs", vals)
 		bars := chart.Bars(s).Until(ends)
 		leftAxis := chart.AxisLeft().Ticks(5).TickValues(tickVals...)
-		bottomAxis := chart.AxisBottom().TickTimes(tickTimes...)
+		bottomAxis := chart.AxisBottom().TickTimes(tickTimes...).TimeFormat(func(tm time.Time) string {
+			frozenTickTimes = append(frozenTickTimes, tm)
+			return fmtHHMM(tm)
+		})
 
 		var frozenSc scalesSnap
 		builder := chart.XY().
@@ -297,6 +316,7 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 			Legend(chart.Bottom).
 			XTime(times).
 			XTimeFormat(fmtHHMM).
+			YInclude(10, 25).
 			YInclude(yInc...).
 			Colors(cols...).
 			Layers(leftAxis, bottomAxis, bars, chart.Draw(func(_ *core.Painter, sc chart.Scales) {
@@ -324,11 +344,15 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 			Legend(chart.Bottom).
 			XTime([]time.Time{t0, t1}).
 			XTimeFormat(fmtHHMM).
+			YInclude(10, 25).
 			YInclude(50).
 			Colors(core.RGB(0x224466)).
 			Layers(
 				chart.AxisLeft().Ticks(5).TickValues(0, 25, 50),
-				chart.AxisBottom().TickTimes(t0, t1),
+				chart.AxisBottom().TickTimes(t0, t1).TimeFormat(func(tm time.Time) string {
+					baseTickTimes = append(baseTickTimes, tm)
+					return fmtHHMM(tm)
+				}),
 				chart.Bars(chart.S("reqs", []float64{10, 20})).Until([]time.Time{t1, t2}),
 				chart.Draw(func(_ *core.Painter, sc chart.Scales) {
 					baseSc = scalesSnap{
@@ -344,12 +368,19 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 				}),
 			).Element()
 
+		// Render once before caller mutations and verify consumed bottom-axis TickTimes.
+		hBefore := newHeadlessVerify(t, core.Column(frozenElem, baseElem).Style(core.NewStyle().WidthFull().Build()), dev.WithSize(480, 480))
+		assertTimesEqual("pre-mutation frozen TickTimes", frozenTickTimes, wantTicks)
+		assertTimesEqual("pre-mutation baseline TickTimes", baseTickTimes, wantTicks)
+		mustVerifyIncremental(t, hBefore)
+
 		// Mutate every caller-owned slice, layer, series, and builder field after Element().
 		vals[0] = 9999
 		vals[1] = 8888
 		times[0] = t0.Add(24 * time.Hour)
 		ends[0] = t0.Add(48 * time.Hour)
 		yInc[0] = 5000
+		builder.YInclude(5000)
 		cols[0] = core.RGB(0xff0000)
 		tickTimes[0] = t0.Add(72 * time.Hour)
 		tickVals[2] = 999999
@@ -358,6 +389,13 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		leftAxis.TickValues(100000, 200000, 300000)
 		bottomAxis.TickTimes(t0.Add(96 * time.Hour))
 		builder.Title("Mutated Title").Height(600).XCategories([]string{"mutated"})
+
+		// Mount the same frozenElem in a fresh Headless after all mutations so
+		// resolve -> layout -> draw runs from scratch against the frozen snapshot.
+		frozenTickTimes = nil
+		baseTickTimes = nil
+		frozenSc = scalesSnap{}
+		baseSc = scalesSnap{}
 
 		tick := core.NewState(0)
 		sibling := core.Func(func(cx *core.Cx) core.Element {
@@ -368,6 +406,8 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		if !frozenSc.painted || !baseSc.painted {
 			t.Fatalf("expected both charts to paint: frozen=%v base=%v", frozenSc.painted, baseSc.painted)
 		}
+		assertTimesEqual("post-mutation frozen TickTimes", frozenTickTimes, wantTicks)
+		assertTimesEqual("post-mutation baseline TickTimes", baseTickTimes, wantTicks)
 
 		node, ok := h.Find("frozen/frozen-chart")
 		if !ok {
@@ -390,7 +430,7 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 			t.Fatalf("frozen time range mutated after Element(): got %q", node.Value())
 		}
 
-		// yInclude=[50] must keep Y(50) at the top of the plot area, not scaled to 5000.
+		// yInclude=[10,25,50] must keep Y(50) at the top of the plot area, not scaled to 5000.
 		if math.Abs(float64(frozenSc.y50-frozenSc.top)) > 1 {
 			t.Fatalf("yInclude mutated: y50=%v top=%v bottom=%v", frozenSc.y50, frozenSc.top, frozenSc.bottom)
 		}
@@ -417,12 +457,69 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 			t.Fatalf("frozen swatch color mutated: got=%+v base=%+v want=%+v", frozenSwatch.Style.Background, baseSwatch.Style.Background, wantColor)
 		}
 
+		frozenTickTimes = nil
+		baseTickTimes = nil
 		h.Run(func(_ *core.App) { tick.Set(1) })
+		assertTimesEqual("frame2 frozen TickTimes", frozenTickTimes, wantTicks)
+		assertTimesEqual("frame2 baseline TickTimes", baseTickTimes, wantTicks)
 		if frozenSc != baseSc {
 			t.Fatalf("frozen chart scale drifted across frames: got=%+v want=%+v", frozenSc, baseSc)
 		}
 		mustVerifyIncremental(t, h)
 	})
+}
+
+func TestXYTickTimesImmutable(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	t2 := t1.Add(time.Hour)
+	want := []time.Time{t0, t1}
+
+	ticks := []time.Time{t0, t1}
+	var gotFrozen, gotBase []time.Time
+	axis := chart.AxisBottom().TickTimes(ticks...).TimeFormat(func(tm time.Time) string {
+		gotFrozen = append(gotFrozen, tm)
+		return tm.UTC().Format("15:04")
+	})
+	baseAxis := chart.AxisBottom().TickTimes(t0, t1).TimeFormat(func(tm time.Time) string {
+		gotBase = append(gotBase, tm)
+		return tm.UTC().Format("15:04")
+	})
+
+	frozenEl := chart.XY().
+		XTime([]time.Time{t0, t2}).
+		Height(120).
+		Layers(axis, chart.Lines(chart.S("s", []float64{1, 2}))).
+		Element()
+	baseEl := chart.XY().
+		XTime([]time.Time{t0, t2}).
+		Height(120).
+		Layers(baseAxis, chart.Lines(chart.S("s", []float64{1, 2}))).
+		Element()
+
+	assertTicks := func(phase string) {
+		t.Helper()
+		if len(gotFrozen) != len(want) || len(gotBase) != len(want) {
+			t.Fatalf("%s: tick len frozen=%d (%v) base=%d (%v) want=%d", phase, len(gotFrozen), gotFrozen, len(gotBase), gotBase, len(want))
+		}
+		for i := range want {
+			if !gotFrozen[i].Equal(want[i]) || !gotFrozen[i].Equal(gotBase[i]) {
+				t.Fatalf("%s: tick[%d] frozen=%v base=%v want=%v", phase, i, gotFrozen[i], gotBase[i], want[i])
+			}
+		}
+	}
+
+	hBefore := newHeadlessVerify(t, core.Column(frozenEl, baseEl).Style(core.NewStyle().WidthFull().Build()), dev.WithSize(400, 260))
+	assertTicks("before mutation")
+	mustVerifyIncremental(t, hBefore)
+
+	ticks[0] = t0.Add(72 * time.Hour)
+	axis.TickTimes(t0.Add(96 * time.Hour))
+
+	gotFrozen, gotBase = nil, nil
+	hAfter := newHeadlessVerify(t, core.Column(frozenEl, baseEl).Style(core.NewStyle().WidthFull().Build()), dev.WithSize(400, 260))
+	assertTicks("after mutation")
+	mustVerifyIncremental(t, hAfter)
 }
 
 func TestXYIdentityKeyAndGlobalKeyOwnedByComponentShell(t *testing.T) {

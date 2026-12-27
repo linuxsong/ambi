@@ -299,6 +299,7 @@ type uiaBridge struct {
 	scale                float64
 
 	tree       uiaTree
+	winState   uiaWindowSyncState
 	stagedRoot *platform.AXNode
 	stagedSeq  uint64
 	appliedSeq uint64
@@ -309,6 +310,11 @@ type uiaBridge struct {
 var _ accessKitBridge = (*uiaBridge)(nil)
 
 func newUIABridge(w *window) *uiaBridge {
+	tree := newUIATree()
+	if w != nil && w.panel == nil {
+		tree.rootPatternMask = uiaNodeRootMask | (1 << uiaSlotWindow)
+		tree.root.patternMask = tree.rootPatternMask
+	}
 	return &uiaBridge{
 		w:                    w,
 		state:                uiaBridgeInactive,
@@ -316,15 +322,36 @@ func newUIABridge(w *window) *uiaBridge {
 		focused:              w.axFocused(),
 		lastNotifiedFocusRID: -1,
 		scale:                normalizeUIAScale(float64(w.scale())),
-		tree:                 newUIATree(),
+		tree:                 tree,
 	}
 }
 
-func normalizeUIAScale(s float64) float64 {
-	if s > 0 && s == s {
-		return s
+func (b *uiaBridge) lockWindowStateBaseline() {
+	if b.w == nil || b.w.panel != nil {
+		return
 	}
-	return 1
+	vis, inter := b.w.currentWindowUIAStates()
+	b.winState.lockBaseline(vis, inter)
+}
+
+func (b *uiaBridge) flushWindowStateEvents() {
+	if b.state != uiaBridgeActive || !b.winState.dirty {
+		return
+	}
+	if b.w == nil || b.w.panel != nil || b.tree.root == nil || b.tree.root.retired {
+		b.winState.dirty = false
+		return
+	}
+	vis, inter := b.w.currentWindowUIAStates()
+	if b.winState.synced {
+		if b.winState.visual != vis {
+			b.eventQueue = appendPropChangedEvent(b.eventQueue, b.tree.root, uiaPropWindowVisualState, uiaI4Prop(b.winState.visual), uiaI4Prop(vis))
+		}
+		if b.winState.interaction != inter {
+			b.eventQueue = appendPropChangedEvent(b.eventQueue, b.tree.root, uiaPropWindowInteractionState, uiaI4Prop(b.winState.interaction), uiaI4Prop(inter))
+		}
+	}
+	b.winState.lockBaseline(vis, inter)
 }
 
 func (b *uiaBridge) Publishes() bool {
@@ -345,7 +372,7 @@ func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgePlaceholder {
 		return b.rootDirty && b.stagedRoot != nil
 	}
-	return b.rootDirty || b.focusDirty
+	return b.rootDirty || b.focusDirty || b.winState.dirty
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
@@ -421,7 +448,7 @@ func (b *uiaBridge) ensureCOM(rec *uiaNodeRecord) (uintptr, error) {
 	}
 	mask := rec.patternMask
 	if rec == b.tree.root {
-		mask = uiaNodeRootMask
+		mask = b.tree.rootPatternMask
 	} else {
 		mask |= uiaNodeChildMask
 	}
@@ -497,9 +524,10 @@ func (b *uiaBridge) Update() {
 	if b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive {
 		return
 	}
-	if !b.rootDirty && !b.focusDirty {
+	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && b.winState.dirty) {
 		return
 	}
+	promoted := false
 	if b.rootDirty {
 		if b.state == uiaBridgePlaceholder {
 			if b.stagedRoot == nil {
@@ -510,10 +538,15 @@ func (b *uiaBridge) Update() {
 			promoteInvalidate := b.exposedPlaceholder
 			b.exposedPlaceholder = false
 			b.state = uiaBridgeActive
+			b.lockWindowStateBaseline()
+			promoted = true
 			b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
 		} else {
 			b.applyStagedRoot(false, false)
 		}
+	}
+	if b.state == uiaBridgeActive && !promoted && b.winState.dirty {
+		b.flushWindowStateEvents()
 	}
 	if b.state == uiaBridgeActive && b.focused {
 		target := b.tree.focusTarget()
@@ -700,6 +733,7 @@ func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool
 		promoteInvalidate := b.exposedPlaceholder
 		b.exposedPlaceholder = false
 		b.state = uiaBridgeActive
+		b.lockWindowStateBaseline()
 		b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
 		if b.focused {
 			b.lastNotifiedFocusRID = b.tree.focusTarget().runtimeID
@@ -738,6 +772,7 @@ func (b *uiaBridge) Close() {
 	b.state = uiaBridgeClosed
 	b.exposedPlaceholder = false
 	b.focusDirty = false
+	b.winState = uiaWindowSyncState{}
 	b.lastNotifiedFocusRID = -1
 	b.stagedRoot = nil
 	b.rootDirty = false
@@ -830,7 +865,10 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	}
 	ctx.parentCtx.multiselectable = rec.pat.inMultiselectable
 	if ctx.hasContainer {
-		ctx.selectedCount = rec.selContainer.selectedCount
+		if rec.selContainer.canSelectMultiple {
+			ctx.parentCtx.multiselectable = true
+		}
+		ctx.selectedCount = len(rec.selContainer.selectedItems)
 	}
 	if w.ax.rootChanged {
 		liveTreeSeq = w.ax.rootSeq
@@ -984,18 +1022,45 @@ func (n *uiaBridgeNode) getRuntimeID(out *uintptr) uint32 {
 	return 0
 }
 
+func (b *uiaBridge) allocNodeListSafeArray(items []*uiaNodeRecord, out *uintptr) uint32 {
+	var bases []uintptr
+	for _, rec := range items {
+		if rec == nil || rec.retired {
+			continue
+		}
+		base, err := b.ensureCOM(rec)
+		if err != nil {
+			return uiaEOutOfMemory
+		}
+		bases = append(bases, base)
+	}
+	sa, hr := uiaAllocNodeSimpleSafeArray(bases, uiaNodeAddRefBase)
+	if failed(hr) {
+		return hr
+	}
+	*out = sa
+	return 0
+}
+
+func (b *uiaBridge) geometryVisible() bool {
+	return b.w != nil && b.w.hwnd != 0 && !b.w.hidden && !b.w.minimized
+}
+
 func (n *uiaBridgeNode) boundingRect(out *uiaRect) uint32 {
 	b := n.bridge
-	if b.w == nil || b.w.hidden || b.w.minimized {
+	if !b.geometryVisible() {
 		*out = uiaRect{}
 		return 0
 	}
 	cb := n.rec.clientBounds
-	if cb.empty() && n.rec == b.tree.root && b.w.hwnd != 0 {
+	if cb.empty() && n.rec == b.tree.root {
 		var rc rect
 		if call(procGetClientRect, b.w.hwnd, uintptr(unsafe.Pointer(&rc))) != 0 && rc.right > rc.left && rc.bottom > rc.top {
 			var origin point
-			call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin)))
+			if call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin))) == 0 {
+				*out = uiaRect{}
+				return 0
+			}
 			*out = uiaRect{
 				left:   float64(origin.x + rc.left),
 				top:    float64(origin.y + rc.top),
@@ -1010,16 +1075,16 @@ func (n *uiaBridgeNode) boundingRect(out *uiaRect) uint32 {
 		return 0
 	}
 	var origin point
-	if b.w.hwnd != 0 {
-		call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin)))
+	if call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin))) == 0 {
+		*out = uiaRect{}
+		return 0
 	}
-	scale := normalizeUIAScale(b.scale)
-	*out = uiaRect{
-		left:   float64(origin.x) + cb.x*scale,
-		top:    float64(origin.y) + cb.y*scale,
-		width:  cb.w * scale,
-		height: cb.h * scale,
+	left, top, width, height, ok := uiaClientToScreenRect(cb, origin.x, origin.y, b.scale)
+	if !ok {
+		*out = uiaRect{}
+		return 0
 	}
+	*out = uiaRect{left: left, top: top, width: width, height: height}
 	return 0
 }
 
@@ -1027,9 +1092,36 @@ func (n *uiaBridgeNode) fragmentRoot(_ uintptr, out *uintptr) uint32 {
 	return n.returnFragment(n.bridge.tree.root, uiaSlotFragmentRoot, out)
 }
 
-func (n *uiaBridgeNode) elementProviderFromPoint(_ uintptr, _, _ float64, out *uintptr) uint32 {
-	*out = 0
-	return 0
+func (n *uiaBridgeNode) elementProviderFromPoint(_ uintptr, x, y float64, out *uintptr) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if !b.geometryVisible() {
+		*out = 0
+		return 0
+	}
+	var origin point
+	if call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin))) == 0 {
+		*out = 0
+		return 0
+	}
+	cx, cy, ok := uiaScreenToClientPoint(x, y, origin.x, origin.y, b.scale)
+	if !ok {
+		*out = 0
+		return 0
+	}
+	cw, ch := b.logicalClientSize()
+	if cw <= 0 || ch <= 0 || !(uiaRectF{w: cw, h: ch}).contains(cx, cy) {
+		*out = 0
+		return 0
+	}
+	hit := b.tree.hitTest(cx, cy)
+	if hit == nil {
+		*out = 0
+		return 0
+	}
+	return n.returnFragment(hit, uiaSlotFragment, out)
 }
 
 func (n *uiaBridgeNode) getFocus(out *uintptr) uint32 {
@@ -1115,6 +1207,32 @@ func (n *uiaBridgeNode) toggleGetState(out *int32) uint32 {
 	return 0
 }
 
+func (n *uiaBridgeNode) selectionGetSelection(out *uintptr) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	return b.allocNodeListSafeArray(rec.selectedItems, out)
+}
+
+func (n *uiaBridgeNode) selectionCanSelectMultiple(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(rec.canSelectMultiple)
+	return 0
+}
+
+func (n *uiaBridgeNode) selectionIsSelectionRequired(out *int32) uint32 {
+	_, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = 0
+	return 0
+}
+
 func (n *uiaBridgeNode) selectionItemSelect() uint32 {
 	b, rec, ok := n.liveReady()
 	if !ok {
@@ -1138,11 +1256,15 @@ func (n *uiaBridgeNode) selectionItemAddToSelection() uint32 {
 	}
 	var hasContainer bool
 	var selCount int
+	pat := rec.pat
 	if rec.selContainer != nil {
 		hasContainer = true
-		selCount = rec.selContainer.selectedCount
+		selCount = len(rec.selContainer.selectedItems)
+		if rec.selContainer.canSelectMultiple {
+			pat.inMultiselectable = true
+		}
 	}
-	_, noop, hr := uiaPlanAddToSelection(&rec.pat, rec.key.id, hasContainer, selCount)
+	_, noop, hr := uiaPlanAddToSelection(&pat, rec.key.id, hasContainer, selCount)
 	if hr != 0 || noop {
 		return hr
 	}
@@ -1357,6 +1479,330 @@ func (n *uiaBridgeNode) valueIsReadOnly(out *int32) uint32 {
 		return hrUIAElementNotAvailable
 	}
 	*out = boolToCOM(rec.pat.valueIsReadOnly())
+	return 0
+}
+
+func (n *uiaBridgeNode) gridGetItem(row, col int32, out *uintptr) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	item, hr := uiaPlanGridGetItem(rec.table, row, col)
+	if failed(hr) {
+		return hr
+	}
+	return n.returnFragment(item, uiaSlotSimple, out)
+}
+
+func (n *uiaBridgeNode) gridGetRowCount(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.table != nil {
+		*out = rec.table.rowCount
+	} else {
+		*out = 0
+	}
+	return 0
+}
+
+func (n *uiaBridgeNode) gridGetColumnCount(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.table != nil {
+		*out = rec.table.colCount
+	} else {
+		*out = 0
+	}
+	return 0
+}
+
+func (n *uiaBridgeNode) gridItemGetRow(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.gridItem.row
+	return 0
+}
+
+func (n *uiaBridgeNode) gridItemGetColumn(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil {
+		return hrUIAElementNotAvailable
+	}
+	*out = rec.gridItem.col
+	return 0
+}
+
+func (n *uiaBridgeNode) gridItemGetRowSpan(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil {
+		return hrUIAElementNotAvailable
+	}
+	*out = 1
+	return 0
+}
+
+func (n *uiaBridgeNode) gridItemGetColumnSpan(out *int32) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil {
+		return hrUIAElementNotAvailable
+	}
+	*out = 1
+	return 0
+}
+
+func (n *uiaBridgeNode) gridItemGetContainingGrid(out *uintptr) uint32 {
+	_, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil || rec.gridItem.table == nil || rec.gridItem.table.retired || rec.gridItem.table.patternMask&(1<<uiaSlotGrid) == 0 {
+		return hrUIAElementNotAvailable
+	}
+	return n.returnFragment(rec.gridItem.table, uiaSlotSimple, out)
+}
+
+func (n *uiaBridgeNode) tableGetRowHeaders(out *uintptr) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	return b.allocNodeListSafeArray(nil, out)
+}
+
+func (n *uiaBridgeNode) tableGetColumnHeaders(out *uintptr) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	var headers []*uiaNodeRecord
+	if rec.table != nil {
+		headers = rec.table.colHeaders
+	}
+	return b.allocNodeListSafeArray(headers, out)
+}
+
+func (n *uiaBridgeNode) tableGetRowOrColumnMajor(out *int32) uint32 {
+	_, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = 0 // RowOrColumnMajor_RowMajor
+	return 0
+}
+
+func (n *uiaBridgeNode) tableItemGetRowHeaderItems(out *uintptr) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	return b.allocNodeListSafeArray(nil, out)
+}
+
+func (n *uiaBridgeNode) tableItemGetColumnHeaderItems(out *uintptr) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec.gridItem == nil || rec.gridItem.isHeader || rec.gridItem.table == nil || rec.gridItem.table.table == nil {
+		return b.allocNodeListSafeArray(nil, out)
+	}
+	return b.allocNodeListSafeArray(rec.gridItem.table.table.colHeadersByCol[rec.gridItem.col], out)
+}
+
+func (w *window) currentWindowUIAStates() (visual, interaction int32) {
+	st := w.currentState()
+	visual = uiaWindowVisualState(
+		st == platform.WindowStateMinimized,
+		st == platform.WindowStateMaximized,
+		st == platform.WindowStateFullScreen,
+	)
+	interaction = uiaWindowInteractionState(w.effectiveModalBlocked())
+	return visual, interaction
+}
+
+func (b *uiaBridge) drainPendingWindowVisualState() {
+	target, ok := b.winState.takePendingVisual()
+	if !ok {
+		return
+	}
+	b.applyWindowVisualState(target)
+}
+
+func (b *uiaBridge) applyWindowVisualState(target int32) {
+	canRun := func() bool {
+		return b.w != nil && !b.w.closed && !b.w.hidden && !b.w.effectiveModalBlocked() &&
+			b.w.panel == nil && b.w.hwnd != 0 && b.Publishes() &&
+			b.w.ax != nil && b.w.ax.adapter == b
+	}
+	if !canRun() {
+		return
+	}
+	w := b.w
+	if curVis, _ := w.currentWindowUIAStates(); curVis == target {
+		return
+	}
+	switch target {
+	case uiaWindowVisualMinimized:
+		w.Minimize()
+	case uiaWindowVisualMaximized:
+		if call(procIsIconic, w.hwnd) != 0 {
+			call(procShowWindow, w.hwnd, swRestore)
+			if !canRun() {
+				return
+			}
+		}
+		if call(procIsZoomed, w.hwnd) == 0 {
+			w.SetMaximized(true)
+		}
+	case uiaWindowVisualNormal:
+		if call(procIsIconic, w.hwnd) != 0 {
+			call(procShowWindow, w.hwnd, swRestore)
+			if !canRun() {
+				return
+			}
+		}
+		if w.geomPhase.isFullScreen() {
+			w.SetFullScreen(false)
+			if !canRun() {
+				return
+			}
+		}
+		if call(procIsZoomed, w.hwnd) != 0 {
+			w.SetMaximized(false)
+		}
+	}
+}
+
+func (n *uiaBridgeNode) windowSetVisualState(state int32) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec != b.tree.root || b.w.panel != nil {
+		return uiaEInvalidOperation
+	}
+	curVis, _ := b.w.currentWindowUIAStates()
+	effectiveCur := b.winState.effectiveVisual(curVis)
+	noop, hr := uiaPlanWindowSetVisualState(
+		state,
+		b.w.panel != nil,
+		b.w.hidden,
+		b.w.effectiveModalBlocked(),
+		effectiveCur,
+		b.w.canMaximize(),
+		b.w.style&wsMinimizeBox != 0,
+	)
+	if hr != 0 || noop {
+		return hr
+	}
+	if b.winState.queueVisual(state) {
+		b.w.p.Post(b.drainPendingWindowVisualState)
+	}
+	return 0
+}
+
+func (n *uiaBridgeNode) windowClose() uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec != b.tree.root || b.w.panel != nil || b.w.hwnd == 0 {
+		return uiaEInvalidOperation
+	}
+	if hr := uiaPlanWindowClose(b.w.effectiveModalBlocked()); hr != 0 {
+		return hr
+	}
+	postMessage(b.w.hwnd, wmClose, 0, 0)
+	return 0
+}
+
+func (n *uiaBridgeNode) windowWaitForInputIdle(milliseconds int32, out *int32) uint32 {
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if rec != b.tree.root || b.w.panel != nil {
+		return uiaEInvalidOperation
+	}
+	idle, hr := uiaPlanWindowWaitForInputIdle(milliseconds, b.w.inFrame)
+	if hr != 0 {
+		return hr
+	}
+	*out = boolToCOM(idle)
+	return 0
+}
+
+func (n *uiaBridgeNode) windowCanMaximize(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(b.w.canMaximize())
+	return 0
+}
+
+func (n *uiaBridgeNode) windowCanMinimize(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(b.w.style&wsMinimizeBox != 0)
+	return 0
+}
+
+func (n *uiaBridgeNode) windowIsModal(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(b.w.modality != platform.WindowModalityNone)
+	return 0
+}
+
+func (n *uiaBridgeNode) windowGetVisualState(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	vis, _ := b.w.currentWindowUIAStates()
+	*out = vis
+	return 0
+}
+
+func (n *uiaBridgeNode) windowGetInteractionState(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	_, inter := b.w.currentWindowUIAStates()
+	*out = inter
+	return 0
+}
+
+func (n *uiaBridgeNode) windowIsTopmost(out *int32) uint32 {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	*out = boolToCOM(b.w.hwnd != 0 && call(procGetWindowLongPtrW, b.w.hwnd, gwlExStyle)&wsExTopmost != 0)
 	return 0
 }
 func (*uiaBridgeNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {

@@ -263,6 +263,9 @@ type uiaNodeHandler interface {
 	invoke() uint32
 	toggle() uint32
 	toggleGetState(out *int32) uint32
+	selectionGetSelection(out *uintptr) uint32
+	selectionCanSelectMultiple(out *int32) uint32
+	selectionIsSelectionRequired(out *int32) uint32
 	selectionItemSelect() uint32
 	selectionItemAddToSelection() uint32
 	selectionItemRemoveFromSelection() uint32
@@ -281,6 +284,28 @@ type uiaNodeHandler interface {
 	valueSetValue(val string, valid bool) uint32
 	valueGetValue(out *uintptr) uint32
 	valueIsReadOnly(out *int32) uint32
+	gridGetItem(row, col int32, out *uintptr) uint32
+	gridGetRowCount(out *int32) uint32
+	gridGetColumnCount(out *int32) uint32
+	gridItemGetRow(out *int32) uint32
+	gridItemGetColumn(out *int32) uint32
+	gridItemGetRowSpan(out *int32) uint32
+	gridItemGetColumnSpan(out *int32) uint32
+	gridItemGetContainingGrid(out *uintptr) uint32
+	tableGetRowHeaders(out *uintptr) uint32
+	tableGetColumnHeaders(out *uintptr) uint32
+	tableGetRowOrColumnMajor(out *int32) uint32
+	tableItemGetRowHeaderItems(out *uintptr) uint32
+	tableItemGetColumnHeaderItems(out *uintptr) uint32
+	windowSetVisualState(state int32) uint32
+	windowClose() uint32
+	windowWaitForInputIdle(milliseconds int32, out *int32) uint32
+	windowCanMaximize(out *int32) uint32
+	windowCanMinimize(out *int32) uint32
+	windowIsModal(out *int32) uint32
+	windowGetVisualState(out *int32) uint32
+	windowGetInteractionState(out *int32) uint32
+	windowIsTopmost(out *int32) uint32
 	textRangeFromPoint(x, y float64, out *uintptr) uint32
 	textGetDocumentRange(out *uintptr) uint32
 	textGetCaretRange(isActive *int32, out *uintptr) uint32
@@ -627,34 +652,55 @@ func (*uiaRetiredNode) fragmentSetFocus() uint32     { return hrUIAElementNotAva
 func (*uiaRetiredNode) elementProviderFromPoint(uintptr, float64, float64, *uintptr) uint32 {
 	return hrUIAElementNotAvailable
 }
-func (*uiaRetiredNode) getFocus(*uintptr) uint32                 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) invoke() uint32                           { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) toggle() uint32                           { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) toggleGetState(*int32) uint32             { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) selectionItemSelect() uint32              { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) selectionItemAddToSelection() uint32      { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) selectionItemRemoveFromSelection() uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) selectionItemGetIsSelected(*int32) uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) selectionItemGetContainer(*uintptr) uint32 {
+func (*uiaRetiredNode) getFocus(*uintptr) uint32                   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) invoke() uint32                             { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) toggle() uint32                             { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) toggleGetState(*int32) uint32               { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionGetSelection(*uintptr) uint32      { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionCanSelectMultiple(*int32) uint32   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionIsSelectionRequired(*int32) uint32 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionItemSelect() uint32                { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionItemAddToSelection() uint32        { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionItemRemoveFromSelection() uint32   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionItemGetIsSelected(*int32) uint32   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) selectionItemGetContainer(*uintptr) uint32  { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) expandCollapseExpand() uint32               { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) expandCollapseCollapse() uint32             { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) expandCollapseGetState(*int32) uint32       { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueSetValue(float64) uint32          { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetValue(*float64) uint32         { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueIsReadOnly(*int32) uint32         { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetMaximum(*float64) uint32       { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetMinimum(*float64) uint32       { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetLargeChange(*float64) uint32   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetSmallChange(*float64) uint32   { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) valueSetValue(string, bool) uint32          { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) valueGetValue(*uintptr) uint32              { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) valueIsReadOnly(*int32) uint32              { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridGetItem(int32, int32, *uintptr) uint32  { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridGetRowCount(*int32) uint32              { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridGetColumnCount(*int32) uint32           { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridItemGetRow(*int32) uint32               { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridItemGetColumn(*int32) uint32            { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridItemGetRowSpan(*int32) uint32           { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridItemGetColumnSpan(*int32) uint32        { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) gridItemGetContainingGrid(*uintptr) uint32  { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) tableGetRowHeaders(*uintptr) uint32         { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) tableGetColumnHeaders(*uintptr) uint32      { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) tableGetRowOrColumnMajor(*int32) uint32     { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) tableItemGetRowHeaderItems(*uintptr) uint32 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) tableItemGetColumnHeaderItems(*uintptr) uint32 {
 	return hrUIAElementNotAvailable
 }
-func (*uiaRetiredNode) expandCollapseExpand() uint32         { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) expandCollapseCollapse() uint32       { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) expandCollapseGetState(*int32) uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueSetValue(float64) uint32    { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueGetValue(*float64) uint32   { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueIsReadOnly(*int32) uint32   { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueGetMaximum(*float64) uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueGetMinimum(*float64) uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) rangeValueGetLargeChange(*float64) uint32 {
-	return hrUIAElementNotAvailable
-}
-func (*uiaRetiredNode) rangeValueGetSmallChange(*float64) uint32 {
-	return hrUIAElementNotAvailable
-}
-func (*uiaRetiredNode) valueSetValue(string, bool) uint32 { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) valueGetValue(*uintptr) uint32     { return hrUIAElementNotAvailable }
-func (*uiaRetiredNode) valueIsReadOnly(*int32) uint32     { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowSetVisualState(int32) uint32           { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowClose() uint32                         { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowWaitForInputIdle(int32, *int32) uint32 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowCanMaximize(*int32) uint32             { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowCanMinimize(*int32) uint32             { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowIsModal(*int32) uint32                 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowGetVisualState(*int32) uint32          { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowGetInteractionState(*int32) uint32     { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) windowIsTopmost(*int32) uint32               { return hrUIAElementNotAvailable }
 func (*uiaRetiredNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {
 	return hrUIAElementNotAvailable
 }
@@ -1255,44 +1301,330 @@ func uiaHandleTextEmptySafeArray(this, out uintptr) uintptr {
 	})
 }
 
+func uiaHandleSelectionGetSelection(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotSelection))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.selectionGetSelection((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleSelectionCanSelectMultiple(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotSelection))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.selectionCanSelectMultiple((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleSelectionIsSelectionRequired(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotSelection))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.selectionIsSelectionRequired((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridGetItem(this, rowRaw, colRaw, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGrid))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridGetItem(int32(uint32(rowRaw)), int32(uint32(colRaw)), (*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridGetRowCount(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGrid))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridGetRowCount((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridGetColumnCount(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGrid))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridGetColumnCount((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridItemGetRow(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGridItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridItemGetRow((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridItemGetColumn(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGridItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridItemGetColumn((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridItemGetRowSpan(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGridItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridItemGetRowSpan((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridItemGetColumnSpan(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGridItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridItemGetColumnSpan((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGridItemGetContainingGrid(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotGridItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.gridItemGetContainingGrid((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleTableGetRowHeaders(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTable))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.tableGetRowHeaders((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleTableGetColumnHeaders(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTable))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.tableGetColumnHeaders((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleTableGetRowOrColumnMajor(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTable))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.tableGetRowOrColumnMajor((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleTableItemGetRowHeaderItems(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTableItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.tableItemGetRowHeaderItems((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleTableItemGetColumnHeaderItems(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTableItem))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.tableItemGetColumnHeaderItems((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowSetVisualState(this, stateRaw uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowSetVisualState(int32(uint32(stateRaw))))
+	})
+}
+
+func uiaHandleWindowClose(this uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowClose())
+	})
+}
+
+func uiaHandleWindowWaitForInputIdle(this, msRaw, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowWaitForInputIdle(int32(uint32(msRaw)), (*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowCanMaximize(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowCanMaximize((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowCanMinimize(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowCanMinimize((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowIsModal(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowIsModal((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowGetVisualState(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowGetVisualState((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowGetInteractionState(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowGetInteractionState((*int32)(addrPointer(out))))
+	})
+}
+
+func uiaHandleWindowIsTopmost(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotWindow))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.windowIsTopmost((*int32)(addrPointer(out))))
+	})
+}
+
 func uiaHandleNodeStubOutPtr(this uintptr, slot int, out uintptr) uintptr {
 	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleNodeStubOutI32(this uintptr, slot int, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeValueStubOutF64(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearF64(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotRangeValue)); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleNodeStubNoOut(this uintptr, slot int) uintptr {
-	return uiaGuardedHRESULT(nil, func() uintptr {
 		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -1583,16 +1915,71 @@ func uiaAllocI4PairSafeArray(a, b int32) (uintptr, uint32) {
 			call(procUiaSafeArrayDestroy, sa)
 		}
 	}()
-	if hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr)))); failed(hr) || dataPtr == 0 {
-		if failed(hr) {
-			return 0, hr
-		}
-		return 0, uiaEFail
+	hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr))))
+	if failed(hr) {
+		return 0, hr
 	}
 	accessed = true
+	if dataPtr == 0 {
+		return 0, uiaEFail
+	}
 	dst := unsafe.Slice((*int32)(addrPointer(dataPtr)), 2)
 	dst[0] = a
 	dst[1] = b
+	call(procUiaSafeArrayUnaccessData, sa)
+	accessed = false
+	published = true
+	return sa, 0
+}
+
+// uiaAllocNodeSimpleSafeArray builds a SAFEARRAY(VT_UNKNOWN) containing
+// IRawElementProviderSimple pointers (canonical node bases, slot 0).
+// Empty input short-circuits to uiaAllocEmptySafeArray because Windows
+// SafeArrayCreateVector(VT_UNKNOWN, 0, 0) may return pvData == NULL.
+// On any error or panic before publication, SafeArrayDestroy releases every
+// already-stored interface pointer automatically.
+func uiaAllocNodeSimpleSafeArray(bases []uintptr, addRef func(uintptr) uint32) (uintptr, uint32) {
+	if len(bases) == 0 {
+		return uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
+	}
+	if err := findProcs([]*windows.LazyProc{
+		procUiaSafeArrayCreateVector,
+		procUiaSafeArrayAccessData,
+		procUiaSafeArrayUnaccessData,
+		procUiaSafeArrayDestroy,
+	}); err != nil {
+		return 0, uiaEFail
+	}
+	sa := call(procUiaSafeArrayCreateVector, uintptr(uiaVariantTypeUnknown), 0, uintptr(len(bases)))
+	if sa == 0 {
+		return 0, uiaEOutOfMemory
+	}
+	var dataPtr uintptr
+	accessed := false
+	published := false
+	defer func() {
+		if accessed {
+			call(procUiaSafeArrayUnaccessData, sa)
+		}
+		if !published {
+			call(procUiaSafeArrayDestroy, sa)
+		}
+	}()
+	hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr))))
+	if failed(hr) {
+		return 0, hr
+	}
+	accessed = true
+	if dataPtr == 0 {
+		return 0, uiaEFail
+	}
+	dst := unsafe.Slice((*uintptr)(addrPointer(dataPtr)), len(bases))
+	for i, base := range bases {
+		if base == 0 || addRef(base) == 0 {
+			return 0, hrUIAElementNotAvailable
+		}
+		dst[i] = base
+	}
 	call(procUiaSafeArrayUnaccessData, sa)
 	accessed = false
 	published = true

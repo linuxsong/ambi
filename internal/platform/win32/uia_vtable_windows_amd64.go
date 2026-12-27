@@ -90,12 +90,18 @@ func uiaS04Toggle(this uintptr) uintptr           { return uiaHandleToggle(this)
 func uiaS04ToggleState(this, out uintptr) uintptr { return uiaHandleGetToggleState(this, out) }
 
 // Slot 5: ISelectionProvider (6)
-func uiaS05QI(this, riid, out uintptr) uintptr       { return uiaNodeQI(this, 5, riid, out) }
-func uiaS05AddRef(this uintptr) uintptr              { return uiaNodeAddRef(this, 5) }
-func uiaS05Release(this uintptr) uintptr             { return uiaNodeRelease(this, 5) }
-func uiaS05GetSelection(this, out uintptr) uintptr   { return uiaHandleNodeStubOutPtr(this, 5, out) }
-func uiaS05CanSelectMulti(this, out uintptr) uintptr { return uiaHandleNodeStubOutI32(this, 5, out) }
-func uiaS05IsSelRequired(this, out uintptr) uintptr  { return uiaHandleNodeStubOutI32(this, 5, out) }
+func uiaS05QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 5, riid, out) }
+func uiaS05AddRef(this uintptr) uintptr        { return uiaNodeAddRef(this, 5) }
+func uiaS05Release(this uintptr) uintptr       { return uiaNodeRelease(this, 5) }
+func uiaS05GetSelection(this, out uintptr) uintptr {
+	return uiaHandleSelectionGetSelection(this, out)
+}
+func uiaS05CanSelectMulti(this, out uintptr) uintptr {
+	return uiaHandleSelectionCanSelectMultiple(this, out)
+}
+func uiaS05IsSelRequired(this, out uintptr) uintptr {
+	return uiaHandleSelectionIsSelectionRequired(this, out)
+}
 
 // Slot 6: ISelectionItemProvider (8)
 func uiaS06QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 6, riid, out) }
@@ -142,51 +148,67 @@ func uiaS09LargeChange(this, out uintptr) uintptr  { return uiaHandleRangeGetLar
 func uiaS09SmallChange(this, out uintptr) uintptr  { return uiaHandleRangeGetSmallChange(this, out) }
 
 // Slot 12: IGridProvider (6)
-func uiaS12QI(this, riid, out uintptr) uintptr      { return uiaNodeQI(this, 12, riid, out) }
-func uiaS12AddRef(this uintptr) uintptr             { return uiaNodeAddRef(this, 12) }
-func uiaS12Release(this uintptr) uintptr            { return uiaNodeRelease(this, 12) }
-func uiaS12GetItem(this, _, _, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 12, out) }
-func uiaS12RowCount(this, out uintptr) uintptr      { return uiaHandleNodeStubOutI32(this, 12, out) }
-func uiaS12ColCount(this, out uintptr) uintptr      { return uiaHandleNodeStubOutI32(this, 12, out) }
+func uiaS12QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 12, riid, out) }
+func uiaS12AddRef(this uintptr) uintptr        { return uiaNodeAddRef(this, 12) }
+func uiaS12Release(this uintptr) uintptr       { return uiaNodeRelease(this, 12) }
+func uiaS12GetItem(this, row, col, out uintptr) uintptr {
+	return uiaHandleGridGetItem(this, row, col, out)
+}
+func uiaS12RowCount(this, out uintptr) uintptr { return uiaHandleGridGetRowCount(this, out) }
+func uiaS12ColCount(this, out uintptr) uintptr { return uiaHandleGridGetColumnCount(this, out) }
 
 // Slot 13: IGridItemProvider (8)
-func uiaS13QI(this, riid, out uintptr) uintptr       { return uiaNodeQI(this, 13, riid, out) }
-func uiaS13AddRef(this uintptr) uintptr              { return uiaNodeAddRef(this, 13) }
-func uiaS13Release(this uintptr) uintptr             { return uiaNodeRelease(this, 13) }
-func uiaS13Row(this, out uintptr) uintptr            { return uiaHandleNodeStubOutI32(this, 13, out) }
-func uiaS13Col(this, out uintptr) uintptr            { return uiaHandleNodeStubOutI32(this, 13, out) }
-func uiaS13RowSpan(this, out uintptr) uintptr        { return uiaHandleNodeStubOutI32(this, 13, out) }
-func uiaS13ColSpan(this, out uintptr) uintptr        { return uiaHandleNodeStubOutI32(this, 13, out) }
-func uiaS13ContainingGrid(this, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 13, out) }
+func uiaS13QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 13, riid, out) }
+func uiaS13AddRef(this uintptr) uintptr        { return uiaNodeAddRef(this, 13) }
+func uiaS13Release(this uintptr) uintptr       { return uiaNodeRelease(this, 13) }
+func uiaS13Row(this, out uintptr) uintptr      { return uiaHandleGridItemGetRow(this, out) }
+func uiaS13Col(this, out uintptr) uintptr      { return uiaHandleGridItemGetColumn(this, out) }
+func uiaS13RowSpan(this, out uintptr) uintptr  { return uiaHandleGridItemGetRowSpan(this, out) }
+func uiaS13ColSpan(this, out uintptr) uintptr  { return uiaHandleGridItemGetColumnSpan(this, out) }
+func uiaS13ContainingGrid(this, out uintptr) uintptr {
+	return uiaHandleGridItemGetContainingGrid(this, out)
+}
 
 // Slot 14: ITableProvider (6)
-func uiaS14QI(this, riid, out uintptr) uintptr      { return uiaNodeQI(this, 14, riid, out) }
-func uiaS14AddRef(this uintptr) uintptr             { return uiaNodeAddRef(this, 14) }
-func uiaS14Release(this uintptr) uintptr            { return uiaNodeRelease(this, 14) }
-func uiaS14RowHeaders(this, out uintptr) uintptr    { return uiaHandleNodeStubOutPtr(this, 14, out) }
-func uiaS14ColHeaders(this, out uintptr) uintptr    { return uiaHandleNodeStubOutPtr(this, 14, out) }
-func uiaS14RowOrColMajor(this, out uintptr) uintptr { return uiaHandleNodeStubOutI32(this, 14, out) }
+func uiaS14QI(this, riid, out uintptr) uintptr   { return uiaNodeQI(this, 14, riid, out) }
+func uiaS14AddRef(this uintptr) uintptr          { return uiaNodeAddRef(this, 14) }
+func uiaS14Release(this uintptr) uintptr         { return uiaNodeRelease(this, 14) }
+func uiaS14RowHeaders(this, out uintptr) uintptr { return uiaHandleTableGetRowHeaders(this, out) }
+func uiaS14ColHeaders(this, out uintptr) uintptr { return uiaHandleTableGetColumnHeaders(this, out) }
+func uiaS14RowOrColMajor(this, out uintptr) uintptr {
+	return uiaHandleTableGetRowOrColumnMajor(this, out)
+}
 
 // Slot 15: ITableItemProvider (5)
-func uiaS15QI(this, riid, out uintptr) uintptr       { return uiaNodeQI(this, 15, riid, out) }
-func uiaS15AddRef(this uintptr) uintptr              { return uiaNodeAddRef(this, 15) }
-func uiaS15Release(this uintptr) uintptr             { return uiaNodeRelease(this, 15) }
-func uiaS15RowHeaderItems(this, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 15, out) }
-func uiaS15ColHeaderItems(this, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 15, out) }
+func uiaS15QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 15, riid, out) }
+func uiaS15AddRef(this uintptr) uintptr        { return uiaNodeAddRef(this, 15) }
+func uiaS15Release(this uintptr) uintptr       { return uiaNodeRelease(this, 15) }
+func uiaS15RowHeaderItems(this, out uintptr) uintptr {
+	return uiaHandleTableItemGetRowHeaderItems(this, out)
+}
+func uiaS15ColHeaderItems(this, out uintptr) uintptr {
+	return uiaHandleTableItemGetColumnHeaderItems(this, out)
+}
 
 // Slot 16: IWindowProvider (12)
-func uiaS16QI(this, riid, out uintptr) uintptr         { return uiaNodeQI(this, 16, riid, out) }
-func uiaS16AddRef(this uintptr) uintptr                { return uiaNodeAddRef(this, 16) }
-func uiaS16Release(this uintptr) uintptr               { return uiaNodeRelease(this, 16) }
-func uiaS16SetVisualState(this, _ uintptr) uintptr     { return uiaHandleNodeStubNoOut(this, 16) }
-func uiaS16Close(this uintptr) uintptr                 { return uiaHandleNodeStubNoOut(this, 16) }
-func uiaS16WaitInputIdle(this, _, out uintptr) uintptr { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16CanMax(this, out uintptr) uintptr           { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16CanMin(this, out uintptr) uintptr           { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16IsModal(this, out uintptr) uintptr          { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16VisualState(this, out uintptr) uintptr      { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16InteractState(this, out uintptr) uintptr    { return uiaHandleNodeStubOutI32(this, 16, out) }
-func uiaS16IsTopmost(this, out uintptr) uintptr        { return uiaHandleNodeStubOutI32(this, 16, out) }
+func uiaS16QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 16, riid, out) }
+func uiaS16AddRef(this uintptr) uintptr        { return uiaNodeAddRef(this, 16) }
+func uiaS16Release(this uintptr) uintptr       { return uiaNodeRelease(this, 16) }
+func uiaS16SetVisualState(this, state uintptr) uintptr {
+	return uiaHandleWindowSetVisualState(this, state)
+}
+func uiaS16Close(this uintptr) uintptr { return uiaHandleWindowClose(this) }
+func uiaS16WaitInputIdle(this, ms, out uintptr) uintptr {
+	return uiaHandleWindowWaitForInputIdle(this, ms, out)
+}
+func uiaS16CanMax(this, out uintptr) uintptr      { return uiaHandleWindowCanMaximize(this, out) }
+func uiaS16CanMin(this, out uintptr) uintptr      { return uiaHandleWindowCanMinimize(this, out) }
+func uiaS16IsModal(this, out uintptr) uintptr     { return uiaHandleWindowIsModal(this, out) }
+func uiaS16VisualState(this, out uintptr) uintptr { return uiaHandleWindowGetVisualState(this, out) }
+func uiaS16InteractState(this, out uintptr) uintptr {
+	return uiaHandleWindowGetInteractionState(this, out)
+}
+func uiaS16IsTopmost(this, out uintptr) uintptr { return uiaHandleWindowIsTopmost(this, out) }
 
 // Slot 17: ITextProvider2 (11)
 func uiaS17QI(this, riid, out uintptr) uintptr         { return uiaNodeQI(this, 17, riid, out) }

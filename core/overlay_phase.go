@@ -210,8 +210,12 @@ type presentRestartState struct {
 	forceSummary             bool
 	forceOverlays            bool
 	phase1Ran                bool
+	hadPhase1                bool
 	mainRecovered            bool
+	hadRecovery              bool
 	vpChanged                bool
+	vpChangedEver            bool
+	overlayOrderPublished    bool
 	skipPaint                bool
 	width                    float32
 	height                   float32
@@ -513,6 +517,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		p.runStylePhaseTx(root, st.baseTheme, st.baseDir, forceStyle, st)
 		if p.frameRecoveryRounds != prevRounds {
 			st.mainRecovered = true
+			st.hadRecovery = true
 		}
 		if st.trackOracle {
 			st.oracleStyleDone = true
@@ -527,6 +532,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		p.runLayoutPhaseTx(root, st.width, st.height, st.scale, forceLayout, st)
 		if p.frameRecoveryRounds != prevRounds {
 			st.mainRecovered = true
+			st.hadRecovery = true
 		}
 		if st.trackOracle {
 			st.oracleLayoutDone = true
@@ -562,6 +568,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				}
 				if res.mainRecovered {
 					st.mainRecovered = true
+					st.hadRecovery = true
 				}
 				if len(res.deactivated) > 0 {
 					st.deactivatedOverlays = append(st.deactivatedOverlays, res.deactivated...)
@@ -569,6 +576,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				if res.needMainRestart {
 					st.phase1Ran = false
 					st.mainRecovered = true
+					st.hadRecovery = true
 					continue
 				}
 				st.phase1Ran = false
@@ -596,6 +604,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			return finalRoot
 		}
 		st.mainRecovered = true
+		st.hadRecovery = true
 	}
 }
 
@@ -2428,6 +2437,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		if len(p.tree.overlays) > 0 {
 			p.tree.sem.dirty = true
 			p.tree.ids.dirty = true
+			if tx != nil {
+				tx.overlayOrderPublished = true
+			}
 		}
 		p.tree.overlays = nil
 		p.tree.activeModalID = 0
@@ -2465,6 +2477,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 	if orderChanged {
 		p.tree.overlays = append(p.tree.overlays[:0], nextOrder[:count]...)
 		p.render.visualStale = true
+		if tx != nil {
+			tx.overlayOrderPublished = true
+		}
 	}
 	if orderChanged || p.tree.activeModalID != prevActiveModal {
 		p.tree.sem.dirty = true

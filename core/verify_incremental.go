@@ -1038,6 +1038,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 			forceSummary:            true,
 			forceOverlays:           true,
 			phase1Ran:               true,
+			hadPhase1:               true,
 			phase1Refs:              st.seenRefs,
 			phase1RefsPending:       true,
 			phase1TextStates:        st.seenTextStates,

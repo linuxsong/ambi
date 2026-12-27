@@ -1,6 +1,12 @@
 package core
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+	"time"
+)
 
 // EdgeMargins specifies per-side viewport expansion (positive) or contraction
 // (negative) margins in logical pixels.
@@ -80,6 +86,13 @@ type observerCold struct {
 
 func (oc *observerCold) isVisActive() bool {
 	return oc != nil && oc.hasVis && oc.visValid
+}
+
+func (n *RenderNode) observerCold() *observerCold {
+	if n == nil || n.cold == nil {
+		return nil
+	}
+	return n.cold.observer
 }
 
 type visRemovalRecord struct {
@@ -403,5 +416,827 @@ func (t *treeStore) pruneOrphanObservers() {
 			continue
 		}
 		t.retireUnreachableObserverID(id)
+	}
+}
+
+type observerEventKind uint8
+
+const (
+	obsEventSize observerEventKind = iota + 1
+	obsEventVisibility
+	obsEventVisRemoval
+)
+
+type observerEvent struct {
+	kind      observerEventKind
+	nodeID    NodeID
+	regGen    uint64
+	size      Size
+	vis       VisibilityInfo
+	removalFn func(cx *Cx, info VisibilityInfo)
+	cx        *Cx
+	ownerComp *componentSlot
+	now       time.Time
+}
+
+type observerEventQueue struct {
+	events    []observerEvent
+	head      int
+	scratchCx Cx
+}
+
+func (q *observerEventQueue) hasPending() bool {
+	return q != nil && q.head < len(q.events)
+}
+
+func (q *observerEventQueue) enqueue(ev observerEvent) {
+	q.events = append(q.events, ev)
+}
+
+func (q *observerEventQueue) clearScratchCx() {
+	q.scratchCx = Cx{}
+}
+
+func (q *observerEventQueue) compact() {
+	if q == nil || q.head == 0 {
+		return
+	}
+	rem := copy(q.events, q.events[q.head:])
+	clear(q.events[rem:])
+	q.events = q.events[:rem]
+	q.head = 0
+}
+
+func (q *observerEventQueue) clearAll() {
+	if q == nil {
+		return
+	}
+	clear(q.events)
+	q.events = nil
+	q.head = 0
+	q.scratchCx = Cx{}
+}
+
+func (t *treeStore) ensureObserverOrder(root *RenderNode) {
+	ordered := t.observers.ordered[:0]
+	var seq uint32
+	var walkLayer func(n *RenderNode)
+	walkLayer = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+			return
+		}
+		if _, ok := t.observers.active[n.id]; ok {
+			if n.cold != nil && n.cold.observer != nil {
+				seq++
+				n.cold.observer.docOrder = seq
+				ordered = append(ordered, n.id)
+			}
+		}
+		for _, ch := range n.children {
+			walkLayer(ch)
+		}
+	}
+	if root != nil && !root.isOverlayHost() {
+		walkLayer(root)
+	}
+	for _, ovID := range t.overlays {
+		ovNode := t.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			if ch != nil && !ch.isOverlayHost() {
+				walkLayer(ch)
+			}
+		}
+	}
+	t.observers.ordered = ordered
+	t.observers.orderDirty = false
+}
+
+func themesEqual(a, b *Theme) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func envScopeMatchesEntry(curEnv *envScope, es nodeEnvScope) bool {
+	if curEnv == nil || curEnv.keyID != es.scope.keyID {
+		return false
+	}
+	if es.equal != nil {
+		return es.equal(curEnv.val, es.scope.val)
+	}
+	return valuesEqual(curEnv.val, es.scope.val)
+}
+
+func observerCxMatchesLive(
+	t *treeStore,
+	oc *observerCold,
+	anc []*RenderNode,
+	wantTheme *Theme,
+	wantDir LayoutDirection,
+	wantComp *componentSlot,
+) bool {
+	cx := oc.lastCommittedCx
+	if cx == nil {
+		return false
+	}
+	if cx.app != treeApp(t) || cx.win != treeWin(t) || cx.tree != t || cx.layoutDir != wantDir {
+		return false
+	}
+	if oc.lastCommittedComp != wantComp || !themesEqual(cx.theme, wantTheme) {
+		return false
+	}
+	curEnv := cx.env
+	for _, cur := range anc {
+		if cur.cold == nil || len(cur.cold.envScopes) == 0 {
+			continue
+		}
+		for _, es := range slices.Backward(cur.cold.envScopes) {
+			if es.scope == nil {
+				continue
+			}
+			if !envScopeMatchesEntry(curEnv, es) {
+				return false
+			}
+			curEnv = curEnv.parent
+		}
+	}
+	return curEnv == nil
+}
+
+func buildObserverEnvChain(anc []*RenderNode) *envScope {
+	var envHead *envScope
+	for _, cur := range slices.Backward(anc) {
+		if cur.cold == nil {
+			continue
+		}
+		for _, es := range cur.cold.envScopes {
+			if es.scope == nil {
+				continue
+			}
+			envHead = &envScope{
+				parent: envHead,
+				keyID:  es.scope.keyID,
+				val:    es.scope.val,
+			}
+		}
+	}
+	return envHead
+}
+
+func resolveObserverTargetContext(t *treeStore, n *RenderNode, anc []*RenderNode) (th *Theme, dir LayoutDirection, comp *componentSlot) {
+	for _, cur := range anc {
+		if th == nil {
+			if ov := cur.themeOverride(); ov != nil {
+				th = ov
+			}
+		}
+		if comp == nil && cur.kind == kindComponent && cur.flags&flagDead == 0 && cur.cold != nil && cur.cold.comp != nil {
+			comp = cur.cold.comp
+		}
+	}
+	if th == nil {
+		if app := treeApp(t); app != nil {
+			th = app.Theme()
+		} else {
+			th = LightTheme()
+		}
+	}
+	dir = n.effectiveLayoutDir()
+	if dir == LayoutDirectionAutomatic {
+		dir = t.effectiveLayoutDir()
+	}
+	return th, dir, comp
+}
+
+// syncObserverCommittedCx verifies oc.lastCommittedCx against the live ancestor
+// chain using t.observers.ancScratch (0 allocations at any nesting depth when unchanged)
+// and rebuilds the snapshot only when context actually changed.
+func syncObserverCommittedCx(t *treeStore, n *RenderNode, oc *observerCold) {
+	if t == nil || n == nil || oc == nil {
+		return
+	}
+	anc := t.observers.ancScratch[:0]
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		anc = append(anc, cur)
+	}
+	wantTheme, wantDir, wantComp := resolveObserverTargetContext(t, n, anc)
+	if !observerCxMatchesLive(t, oc, anc, wantTheme, wantDir, wantComp) {
+		oc.lastCommittedCx = &Cx{
+			app:       treeApp(t),
+			win:       treeWin(t),
+			tree:      t,
+			env:       buildObserverEnvChain(anc),
+			theme:     wantTheme,
+			layoutDir: wantDir,
+		}
+		oc.lastCommittedComp = wantComp
+	}
+	clear(anc)
+	t.observers.ancScratch = anc[:0]
+}
+
+func syncObserverBounds(t *treeStore, n *RenderNode, oc *observerCold) {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || nodeInInactiveOverlay(n) {
+		oc.lastBounds = Rect{}
+		oc.lastBoundsValid = false
+		return
+	}
+	b, ok := nodeWindowBounds(t, n)
+	oc.lastBounds = b
+	oc.lastBoundsValid = ok
+}
+
+func evalNodeSizeObserver(n *RenderNode) (size Size, shouldEval bool) {
+	if n == nil {
+		return Size{}, false
+	}
+	if n.flags&(flagDead|flagStyleHidden) != 0 || nodeInInactiveOverlay(n) {
+		return Size{}, true
+	}
+	if n.flags&flagCollapsed != 0 {
+		// Pure overflow collapse pauses OnSizeChange without emitting {0, 0}.
+		return Size{}, false
+	}
+	w := normalizeZeroFloat32(n.bounds.Width)
+	h := normalizeZeroFloat32(n.bounds.Height)
+	if !isFinite(w) || w < 0 {
+		w = 0
+	}
+	if !isFinite(h) || h < 0 {
+		h = 0
+	}
+	return Size{Width: w, Height: h}, true
+}
+
+const (
+	obsAncStackCap        = 16
+	obsVpStackCap         = 8
+	fullThresholdTolerance = 1e-6
+)
+
+type rect64 struct {
+	x0, y0, x1, y1 float64
+}
+
+func isFinite64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func toRect64(r Rect) (rect64, bool) {
+	x0 := float64(r.X)
+	y0 := float64(r.Y)
+	w := float64(r.Width)
+	h := float64(r.Height)
+	if !isFinite64(x0) || !isFinite64(y0) || !isFinite64(w) || !isFinite64(h) || w < 0 || h < 0 {
+		return rect64{}, false
+	}
+	x1 := x0 + w
+	y1 := y0 + h
+	if !isFinite64(x1) || !isFinite64(y1) {
+		return rect64{}, false
+	}
+	return rect64{x0: x0, y0: y0, x1: x1, y1: y1}, true
+}
+
+func intersectRect64(a, b rect64, closed bool) (rect64, bool) {
+	x0 := max(a.x0, b.x0)
+	y0 := max(a.y0, b.y0)
+	x1 := min(a.x1, b.x1)
+	y1 := min(a.y1, b.y1)
+	if closed {
+		if x1 < x0 || y1 < y0 {
+			return rect64{}, false
+		}
+		return rect64{x0: x0, y0: y0, x1: x1, y1: y1}, true
+	}
+	if !(x1 > x0 && y1 > y0) {
+		return rect64{}, false
+	}
+	return rect64{x0: x0, y0: y0, x1: x1, y1: y1}, true
+}
+
+func expandRect64(r rect64, m EdgeMargins, closed bool) (rect64, bool) {
+	out := rect64{
+		x0: r.x0 - float64(m.Left),
+		y0: r.y0 - float64(m.Top),
+		x1: r.x1 + float64(m.Right),
+		y1: r.y1 + float64(m.Bottom),
+	}
+	if !isFinite64(out.x0) || !isFinite64(out.y0) || !isFinite64(out.x1) || !isFinite64(out.y1) {
+		return rect64{}, false
+	}
+	if closed {
+		if out.x1 < out.x0 || out.y1 < out.y0 {
+			return rect64{}, false
+		}
+		return out, true
+	}
+	if !(out.x1 > out.x0 && out.y1 > out.y0) {
+		return rect64{}, false
+	}
+	return out, true
+}
+
+func computeVisibilityRect(
+	elem Rect,
+	hasStaticClip bool,
+	staticClip Rect,
+	layerRootClip Rect,
+	scrollVps []Rect,
+	opts VisibilityOptions,
+) VisibilityInfo {
+	if layerRootClip.Empty() {
+		return VisibilityInfo{}
+	}
+	elem64, ok := toRect64(elem)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	root64, ok := toRect64(layerRootClip)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	elemArea := (elem64.x1 - elem64.x0) * (elem64.y1 - elem64.y0)
+	if !isFinite64(elemArea) {
+		return VisibilityInfo{}
+	}
+	isSentinel := elemArea == 0
+	if isSentinel && opts.Threshold != 0 {
+		return VisibilityInfo{}
+	}
+
+	cur := elem64
+	if hasStaticClip {
+		sc64, scOK := toRect64(staticClip)
+		if !scOK {
+			return VisibilityInfo{}
+		}
+		cur, ok = intersectRect64(cur, sc64, isSentinel)
+		if !ok {
+			return VisibilityInfo{}
+		}
+	}
+
+	eff, ok := computeEffectiveViewport64(root64, scrollVps, opts.Margin, isSentinel)
+	if !ok {
+		return VisibilityInfo{}
+	}
+
+	inter, ok := intersectRect64(cur, eff, isSentinel)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	if isSentinel {
+		return VisibilityInfo{Visible: true, Ratio: 1}
+	}
+	return finalizePositiveAreaVisibility(inter, elemArea, opts.Threshold)
+}
+
+func computeEffectiveViewport64(root64 rect64, scrollVps []Rect, margin EdgeMargins, isSentinel bool) (rect64, bool) {
+	rawVp := root64
+	eff, ok := expandRect64(root64, margin, isSentinel)
+	if !ok {
+		return rect64{}, false
+	}
+	for _, vp := range scrollVps {
+		vp64, vpOK := toRect64(vp)
+		if !vpOK {
+			return rect64{}, false
+		}
+		// Intersect unexpanded scroll viewports first so outer Margin never
+		// resurrects an inner scroll container already clipped out by an outer one.
+		rawVp, ok = intersectRect64(rawVp, vp64, isSentinel)
+		if !ok {
+			return rect64{}, false
+		}
+		expVp, expOK := expandRect64(vp64, margin, isSentinel)
+		if !expOK {
+			return rect64{}, false
+		}
+		eff, ok = intersectRect64(eff, expVp, isSentinel)
+		if !ok {
+			return rect64{}, false
+		}
+	}
+	return eff, true
+}
+
+func finalizePositiveAreaVisibility(inter rect64, elemArea float64, threshold float32) VisibilityInfo {
+	interArea := (inter.x1 - inter.x0) * (inter.y1 - inter.y0)
+	if !(interArea > 0) || !isFinite64(interArea) {
+		return VisibilityInfo{}
+	}
+	rawRatio := min(max(interArea/elemArea, 0), 1)
+	ratio := float32(rawRatio)
+	if threshold == 0 {
+		return VisibilityInfo{Visible: true, Ratio: ratio}
+	}
+	if threshold >= 1 {
+		return VisibilityInfo{Visible: rawRatio+fullThresholdTolerance >= 1, Ratio: ratio}
+	}
+	return VisibilityInfo{Visible: ratio >= threshold, Ratio: ratio}
+}
+
+func computeNodeVisibility(t *treeStore, n *RenderNode, viewport Rect, opts VisibilityOptions) VisibilityInfo {
+	// Step 1: dead or hidden target is immediately invisible.
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return VisibilityInfo{}
+	}
+
+	// Step 2: walk same-layer ancestors up to nil or an overlay host.
+	var ancBuf [obsAncStackCap]*RenderNode
+	ancLen := 0
+	var ancOverflow []*RenderNode
+	layerRootClip := viewport
+	hiddenOverlay := false
+
+	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			if cur.flags&(flagDead|flagHidden) != 0 || nodeInInactiveOverlay(cur) {
+				hiddenOverlay = true
+			}
+			layerRootClip = viewport
+			break
+		}
+		if ancLen < len(ancBuf) {
+			ancBuf[ancLen] = cur
+			ancLen++
+			continue
+		}
+		if ancOverflow == nil {
+			ancOverflow = t.observers.visAncScratch[:0]
+			ancOverflow = append(ancOverflow, ancBuf[:]...)
+		}
+		ancOverflow = append(ancOverflow, cur)
+	}
+
+	var anc []*RenderNode
+	if ancOverflow != nil {
+		anc = ancOverflow
+	} else {
+		anc = ancBuf[:ancLen]
+	}
+
+	var result VisibilityInfo
+	if !hiddenOverlay {
+		result = computeNodeVisibilityFromAncestors(t, n, anc, layerRootClip, opts)
+	}
+	if ancOverflow != nil {
+		clear(ancOverflow)
+		t.observers.visAncScratch = ancOverflow[:0]
+	}
+	return result
+}
+
+func nodePaddingBoxInWindow(a *RenderNode, shift Point) Rect {
+	rs, _ := a.effectiveResolvedStyle()
+	borderW := resolvedBorderWidths(rs, a.effectiveLayoutDir())
+	return shiftRect(paddingBoxRect(a.bounds, borderW), -shift.X, -shift.Y)
+}
+
+type visViewportBuf struct {
+	inline   [obsVpStackCap]Rect
+	n        int
+	overflow []Rect
+}
+
+func (b *visViewportBuf) push(vp Rect, scratch *[]Rect) {
+	if b.overflow != nil {
+		b.overflow = append(b.overflow, vp)
+		return
+	}
+	if b.n < len(b.inline) {
+		b.inline[b.n] = vp
+		b.n++
+		return
+	}
+	buf := (*scratch)[:0]
+	buf = append(buf, b.inline[:]...)
+	buf = append(buf, vp)
+	b.overflow = buf
+}
+
+func (b *visViewportBuf) slice() []Rect {
+	if b.overflow != nil {
+		return b.overflow
+	}
+	return b.inline[:b.n]
+}
+
+func (b *visViewportBuf) release(scratch *[]Rect) {
+	if b.overflow != nil {
+		*scratch = b.overflow[:0]
+		b.overflow = nil
+	}
+}
+
+func accumulateStaticClip(staticClip *Rect, hasStaticClip *bool, scRect Rect) bool {
+	if scRect.Empty() {
+		return false
+	}
+	if !*hasStaticClip {
+		*staticClip = scRect
+		*hasStaticClip = true
+		return true
+	}
+	*staticClip = staticClip.Intersect(scRect)
+	return !staticClip.Empty()
+}
+
+func computeNodeVisibilityFromAncestors(
+	t *treeStore,
+	n *RenderNode,
+	anc []*RenderNode,
+	layerRootClip Rect,
+	opts VisibilityOptions,
+) VisibilityInfo {
+	// Step 3: walk outer-to-inner separating scroll viewports from static clips.
+	var shift Point
+	hasStaticClip := false
+	var staticClip Rect
+	var vps visViewportBuf
+	scale := normalizeScale(t.presentedScale)
+
+	for _, a := range slices.Backward(anc) {
+		if a.flags&(flagDead|flagHidden) != 0 {
+			vps.release(&t.observers.visVpScratch)
+			return VisibilityInfo{}
+		}
+		if a.flags&flagScrollable != 0 {
+			vp := nodePaddingBoxInWindow(a, shift)
+			if vp.Empty() {
+				vps.release(&t.observers.visVpScratch)
+				return VisibilityInfo{}
+			}
+			vps.push(vp, &t.observers.visVpScratch)
+			if sc := a.scrollCold(); sc != nil {
+				d := sc.presentedScrollShift(scale)
+				shift.X += d.X
+				shift.Y += d.Y
+			}
+			continue
+		}
+		if a.flags&flagClips != 0 {
+			scRect := nodePaddingBoxInWindow(a, shift)
+			if !accumulateStaticClip(&staticClip, &hasStaticClip, scRect) {
+				vps.release(&t.observers.visVpScratch)
+				return VisibilityInfo{}
+			}
+		}
+	}
+
+	// Step 4: project target rect preserving zero-area sentinel coordinates.
+	elem := Rect{
+		X:      n.bounds.X - shift.X,
+		Y:      n.bounds.Y - shift.Y,
+		Width:  n.bounds.Width,
+		Height: n.bounds.Height,
+	}
+
+	// Step 5: compute float64 intersection against staticClip, rawVp, and expanded viewports.
+	res := computeVisibilityRect(elem, hasStaticClip, staticClip, layerRootClip, vps.slice(), opts)
+	vps.release(&t.observers.visVpScratch)
+	return res
+}
+
+func (p *framePipeline) promotePendingVisRemovals() bool {
+	obs := &p.tree.observers
+	if len(obs.pendingVisRemoved) == 0 {
+		return false
+	}
+	if len(obs.pendingVisRemoved) > 1 {
+		slices.SortFunc(obs.pendingVisRemoved, func(a, b visRemovalRecord) int {
+			if c := cmp.Compare(a.docOrder, b.docOrder); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.nodeID, b.nodeID)
+		})
+	}
+	for i := range obs.pendingVisRemoved {
+		rec := obs.pendingVisRemoved[i]
+		p.lifecycle.observerEvents.enqueue(observerEvent{
+			kind:      obsEventVisRemoval,
+			nodeID:    rec.nodeID,
+			removalFn: rec.fn,
+			cx:        rec.cx,
+			now:       p.now,
+		})
+	}
+	clear(obs.pendingVisRemoved)
+	obs.pendingVisRemoved = obs.pendingVisRemoved[:0]
+	return true
+}
+
+func (p *framePipeline) commitGeometryObservers(root *RenderNode, st *presentRestartState, scrollChanged bool) {
+	if p == nil || p.verifyOnly || p.tree == nil || !p.tree.canDeliverObservers() {
+		return
+	}
+	t := p.tree
+	obs := &t.observers
+
+	// Promote persisted removals strictly BEFORE live events of this frame.
+	hadRemoved := p.promotePendingVisRemovals()
+
+	var themeVer uint64
+	if t.themeDep != nil {
+		themeVer = t.themeDep.depVersion()
+	}
+	dir := t.effectiveLayoutDir()
+	themeVerChanged := themeVer != obs.lastCommittedThemeVer
+	dirChanged := dir != obs.lastCommittedDir
+
+	if st != nil && (st.hadPhase1 || st.hadRecovery || st.overlayOrderPublished || len(st.deactivatedOverlays) > 0) {
+		obs.orderDirty = true
+	}
+
+	if len(obs.active) == 0 {
+		obs.ordered = obs.ordered[:0]
+		obs.orderDirty = false
+		obs.dirty = false
+		obs.lastCommittedThemeVer = themeVer
+		obs.lastCommittedDir = dir
+		return
+	}
+
+	needEval := obs.dirty ||
+		obs.orderDirty ||
+		hadRemoved ||
+		scrollChanged ||
+		(st != nil && (st.hadPhase1 ||
+			st.hadRecovery ||
+			st.overlayOrderPublished ||
+			st.mainLayoutsChanged ||
+			st.overlayLayoutsChanged ||
+			st.relocatedLen > 0 ||
+			len(st.deactivatedOverlays) > 0 ||
+			st.vpChangedEver))
+
+	if needEval {
+		if obs.orderDirty {
+			t.ensureObserverOrder(root)
+		}
+		obs.dirty = false
+		var viewport Rect
+		if st != nil {
+			viewport = Rect{Width: st.width, Height: st.height}
+		} else {
+			viewport = Rect{Width: p.viewWidth, Height: p.viewHeight}
+		}
+		p.evalOrderedObservers(viewport)
+	} else if themeVerChanged || dirChanged {
+		p.refreshObserverCommittedCxOnly()
+	}
+
+	obs.lastCommittedThemeVer = themeVer
+	obs.lastCommittedDir = dir
+}
+
+func (p *framePipeline) evalOrderedObservers(viewport Rect) {
+	t := p.tree
+	for _, id := range t.observers.ordered {
+		n := t.arena.resolve(id)
+		oc := n.observerCold()
+		if oc == nil {
+			continue
+		}
+		syncObserverCommittedCx(t, n, oc)
+		syncObserverBounds(t, n, oc)
+		if oc.onSizeChange != nil {
+			if sz, ok := evalNodeSizeObserver(n); ok && (!oc.hasCommittedSize || oc.lastCommittedSize != sz) {
+				oc.hasCommittedSize = true
+				oc.lastCommittedSize = sz
+				p.lifecycle.observerEvents.enqueue(observerEvent{
+					kind:      obsEventSize,
+					nodeID:    n.id,
+					regGen:    oc.sizeRegGen,
+					size:      sz,
+					cx:        oc.lastCommittedCx,
+					ownerComp: oc.lastCommittedComp,
+					now:       p.now,
+				})
+			}
+		}
+		if oc.isVisActive() && oc.onVisibility != nil {
+			oc.lastVisReport = oc.onVisibility
+			info := computeNodeVisibility(t, n, viewport, oc.visOpts)
+			nextState := visStateFalse
+			if info.Visible {
+				nextState = visStateTrue
+			}
+			if oc.committedVis != nextState {
+				oc.committedVis = nextState
+				p.lifecycle.observerEvents.enqueue(observerEvent{
+					kind:      obsEventVisibility,
+					nodeID:    n.id,
+					regGen:    oc.visRegGen,
+					vis:       info,
+					cx:        oc.lastCommittedCx,
+					ownerComp: oc.lastCommittedComp,
+					now:       p.now,
+				})
+			}
+		}
+	}
+}
+
+func (p *framePipeline) refreshObserverCommittedCxOnly() {
+	t := p.tree
+	for _, id := range t.observers.ordered {
+		n := t.arena.resolve(id)
+		oc := n.observerCold()
+		if oc == nil {
+			continue
+		}
+		if oc.isVisActive() {
+			syncObserverCommittedCx(t, n, oc)
+		}
+	}
+}
+
+func (p *framePipeline) drainObserverEvents(drained *int) {
+	q := &p.lifecycle.observerEvents
+	if !q.hasPending() {
+		return
+	}
+	defer q.clearScratchCx()
+	for *drained < maxPostCommitEventsPerBatch && q.head < len(q.events) {
+		if p.win != nil && p.win.closed {
+			return
+		}
+		ev := q.events[q.head]
+		q.events[q.head] = observerEvent{}
+		q.head++
+		if p.dispatchSingleObserverEvent(q, ev) {
+			*drained++
+		}
+	}
+}
+
+func (p *framePipeline) dispatchSingleObserverEvent(q *observerEventQueue, ev observerEvent) bool {
+	if ev.cx == nil {
+		return false
+	}
+	switch ev.kind {
+	case obsEventVisRemoval:
+		if ev.removalFn == nil {
+			return false
+		}
+		q.scratchCx = *ev.cx
+		q.scratchCx.scope = nil
+		q.scratchCx.now = ev.now
+		ev.removalFn(&q.scratchCx, VisibilityInfo{})
+		q.scratchCx = Cx{}
+		return true
+	case obsEventSize:
+		n := p.tree.arena.resolve(ev.nodeID)
+		oc := n.observerCold()
+		if oc == nil || oc.sizeRegGen != ev.regGen || oc.onSizeChange == nil {
+			return false
+		}
+		var scope Scope
+		if ev.ownerComp.isAliveForTree(p.tree) {
+			scope = ev.ownerComp
+		}
+		q.scratchCx = *ev.cx
+		q.scratchCx.scope = scope
+		q.scratchCx.now = ev.now
+		oc.onSizeChange(&q.scratchCx, ev.size)
+		q.scratchCx = Cx{}
+		return true
+	case obsEventVisibility:
+		n := p.tree.arena.resolve(ev.nodeID)
+		oc := n.observerCold()
+		if oc == nil || oc.visRegGen != ev.regGen || !oc.isVisActive() || oc.onVisibility == nil {
+			return false
+		}
+		// Consume-Before-Notify: update notifiedVis before invoking user callback.
+		if ev.vis.Visible {
+			oc.notifiedVis = visStateTrue
+		} else {
+			oc.notifiedVis = visStateFalse
+		}
+		var scope Scope
+		if ev.ownerComp.isAliveForTree(p.tree) {
+			scope = ev.ownerComp
+		}
+		q.scratchCx = *ev.cx
+		q.scratchCx.scope = scope
+		q.scratchCx.now = ev.now
+		oc.onVisibility(&q.scratchCx, ev.vis)
+		q.scratchCx = Cx{}
+		return true
+	default:
+		return false
 	}
 }

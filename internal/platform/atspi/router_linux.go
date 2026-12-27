@@ -1010,6 +1010,9 @@ func (r *connRouter) handleValueCurrentSet(
 		return nil, makeDBusError(errInvalidArgs, "Value.CurrentValue expects float64")
 	}
 	if !node.ifaces.has(ifaceValue) {
+		if isF64 {
+			return nil, nil
+		}
 		return nil, makeDBusError(errUnknownInterface, valueIface)
 	}
 	if !isF64 {

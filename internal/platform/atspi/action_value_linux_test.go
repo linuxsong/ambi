@@ -3,9 +3,11 @@
 package atspi
 
 import (
+	"bytes"
 	"image"
 	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,9 +177,15 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 	if err := clientConn.Object(busName, sldPath).Call(propsIface+".Set", 0, valueIface, "CurrentValue", dbus.MakeVariant(math.Copysign(0, -1))).Err; err != nil {
 		t.Fatalf("Set(-0.0) err = %v", err)
 	}
-	// Non-value interface returns UnknownInterface; non-float64 returns InvalidArgs.
-	if err := dbusErrName(clientConn.Object(busName, btnPath).Call(propsIface+".Set", 0, valueIface, "CurrentValue", dbus.MakeVariant(1.0)).Err); err != errUnknownInterface {
-		t.Fatalf("Set(Value) on button err = %s, want UnknownInterface", err)
+	// D4603: valid float64 Properties.Set(Value, CurrentValue) on a node without
+	// ifaceValue returns empty method_return (nil error) with zero side effects;
+	// non-float64 payloads still return UnknownInterface (no ifaceValue) or
+	// InvalidArgs (has ifaceValue).
+	if err := clientConn.Object(busName, btnPath).Call(propsIface+".Set", 0, valueIface, "CurrentValue", dbus.MakeVariant(1.0)).Err; err != nil {
+		t.Fatalf("Set(Value, float64) on button err = %v, want nil", err)
+	}
+	if err := dbusErrName(clientConn.Object(busName, btnPath).Call(propsIface+".Set", 0, valueIface, "CurrentValue", dbus.MakeVariant("bad")).Err); err != errUnknownInterface {
+		t.Fatalf("Set(Value, string) on button err = %s, want UnknownInterface", err)
 	}
 	if err := dbusErrName(clientConn.Object(busName, sldPath).Call(propsIface+".Set", 0, valueIface, "CurrentValue", dbus.MakeVariant("bad")).Err); err != errInvalidArgs {
 		t.Fatalf("Set(string) err = %s, want InvalidArgs", err)
@@ -260,6 +268,44 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 		t.Fatalf("stale getAllProperties err = %s, want UnknownInterface", err)
 	}
 
+	// Same unique ID morphing from slider to button (losing ifaceValue): valid
+	// float64 Properties.Set(Value, CurrentValue) must still return (nil, nil).
+	morphedSlider := &platform.AXNode{
+		ID: "morphID", Role: "slider", Value: "10", Min: f64Ptr(0), Max: f64Ptr(100), Checked: -1, Actions: []string{"set_value"},
+	}
+	morphWin1 := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{morphedSlider}}
+	wsM1, morphKeys, _ := buildWindowSnapshot(1, 22, 1, 1, morphWin1, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	morphID1 := findPubByID(wsM1, "morphID").id
+	morphBtn := &platform.AXNode{ID: "morphID", Role: "button", Label: "NowButton", Checked: -1, Actions: []string{"press"}}
+	morphWin2 := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{morphBtn}}
+	wsM2, _, _ := buildWindowSnapshot(1, 22, 2, 1, morphWin2, true, 1, false, image.Rectangle{}, morphKeys, &nextID, &nextInc)
+	morphID2 := findPubByID(wsM2, "morphID").id
+	if morphID1 != morphID2 {
+		t.Fatalf("same unique ID changed nodeID on role morph: %d -> %d", morphID1, morphID2)
+	}
+	qMorph := newEpochWriteQueue(1, 22)
+	wsM2.queue = qMorph
+	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{22: wsM2}, rootEpochs: []uint64{22}, sortedEpochs: []uint64{22}})
+	morphObj := routedObject{router: router, path: formatNodePath(22, morphID2), kind: pathWindowNode, winEpoch: 22, nodeID: morphID2, ifaces: ifaceAccessible | ifaceComponent | ifaceValue}
+	morphMsg := &dbus.Message{
+		Type: dbus.TypeMethodCall,
+		Headers: map[dbus.HeaderField]dbus.Variant{
+			dbus.FieldPath:      dbus.MakeVariant(morphObj.path),
+			dbus.FieldInterface: dbus.MakeVariant(propsIface),
+			dbus.FieldMember:    dbus.MakeVariant("Set"),
+		},
+		Body: []any{valueIface, "CurrentValue", dbus.MakeVariant(42.0)},
+	}
+	router.IncomingInterceptor(morphMsg)
+	if _, err := router.handlePropertiesSet(morphObj, callEnvelope{msg: morphMsg, body: morphMsg.Body}); err != nil {
+		t.Fatalf("morphed node Value.Set(float64) err = %v, want nil", err)
+	}
+	qMorph.mu.Lock()
+	morphSlots := len(qMorph.slots)
+	qMorph.mu.Unlock()
+	if morphSlots != 0 {
+		t.Fatalf("morphed node Value.Set leaked slot: %d", morphSlots)
+	}
 	// Missing pending / nil postDrain / submit-then-terminated.
 	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{20: ws}, rootEpochs: []uint64{20}, sortedEpochs: []uint64{20}})
 	sldObj := routedObject{router: router, path: sldPath, kind: pathWindowNode, winEpoch: 20, nodeID: sldN.id, ifaces: sldN.ifaces}
@@ -386,8 +432,25 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 		_, err := rRace2.handleValueCurrentSet(sldObj, pwRace2, true, dbus.MakeVariant(33.0), new(bool))
 		doneRace2 <- err
 	}()
-	// Wait until handleValueCurrentSet reaches submit and parks on qRace2.mu.
-	time.Sleep(10 * time.Millisecond)
+	// Wait deterministically via goroutine stacks until handleValueCurrentSet
+	// passes canSubmitValueWrite and parks on qRace2.mu inside submit.
+	deadline := time.Now().Add(3 * time.Second)
+	stackBuf := make([]byte, 1<<20)
+	parked := false
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(stackBuf, true)
+		if isGoroutineParkedInSubmit(stackBuf[:n]) {
+			parked = true
+			break
+		}
+		runtime.Gosched()
+	}
+	if !parked {
+		rRace2.terminated.Store(true)
+		qRace2.mu.Unlock()
+		<-doneRace2
+		t.Fatal("handleValueCurrentSet did not park inside epochWriteQueue.submit before deadline")
+	}
 	rRace2.terminated.Store(true)
 	qRace2.mu.Unlock()
 	if err := <-doneRace2; err != nil {
@@ -734,4 +797,14 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 	if !qPanic.isRetired() || slot1.state != slotClaimed || slot2.outcome != outcomeSkipped {
 		t.Fatalf("panic guard state wrong: retired=%v s1=%v s2=%v", qPanic.isRetired(), slot1.state, slot2.outcome)
 	}
+}
+
+func isGoroutineParkedInSubmit(stacks []byte) bool {
+	for _, block := range bytes.Split(stacks, []byte("\n\n")) {
+		if bytes.Contains(block, []byte("(*epochWriteQueue).submit(")) &&
+			bytes.Contains(block, []byte("(*connRouter).handleValueCurrentSet(")) {
+			return true
+		}
+	}
+	return false
 }

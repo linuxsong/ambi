@@ -407,7 +407,51 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 			}},
 		},
 	}
-	root2 := &platform.AXNode{ID: "w2", Role: "window", W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{clipRoot, tblFallback}}
+	// Table wrapper retention (Chromium IsNeutralWithinTable + kIncludeObject):
+	// anonymous group still flattens, while a semantic group (Label != "") is
+	// retained as RolePanel and keeps forwarding table context (row role,
+	// StateSelectable, setsize) to descendants.
+	semRow := &platform.AXNode{ID: "semR", Role: "row", Index: intPtr(0), X: 10, Y: 25, W: 100, H: 20, Checked: -1}
+	semWrap := &platform.AXNode{
+		ID: "semWrap", Role: "group", Label: "GroupA", Count: intPtr(99), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		Children: []*platform.AXNode{semRow},
+	}
+	tblSem := &platform.AXNode{
+		ID: "tblSem", Role: "table", Count: intPtr(15), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		Children: []*platform.AXNode{semWrap},
+	}
+	// Table DataList focus precedence: stale table.ActiveDescendantID must not
+	// mask DataList's focused active row; empty table FocusActiveID falls back
+	// to DataListActiveDescendant; invalid FocusActiveID keeps focus on table.
+	tblStaleMask := &platform.AXNode{
+		ID: "tblMask", Role: "table", ActiveDescendantID: "staleRow", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dlMask", Role: "list", Focused: true, ActiveDescendantID: "liveRow", Checked: -1, Children: []*platform.AXNode{
+				{ID: "staleRow", Role: "row", Checked: -1},
+				{ID: "liveRow", Role: "row", Checked: -1},
+			}},
+		},
+	}
+	tblFallbackDL := &platform.AXNode{
+		ID: "tblDL", Role: "table", Focused: true, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dlFB", Role: "list", ActiveDescendantID: "fbRow", Checked: -1, Children: []*platform.AXNode{
+				{ID: "fbRow", Role: "row", Checked: -1},
+			}},
+		},
+	}
+	tblInvalidFocus := &platform.AXNode{
+		ID: "tblInv", Role: "table", Focused: true, ActiveDescendantID: "missingRow", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dlInv", Role: "list", ActiveDescendantID: "otherRow", Checked: -1, Children: []*platform.AXNode{
+				{ID: "otherRow", Role: "row", Checked: -1},
+			}},
+		},
+	}
+	root2 := &platform.AXNode{
+		ID: "w2", Role: "window", W: 100, H: 100, Checked: -1,
+		Children: []*platform.AXNode{clipRoot, tblFallback, tblSem, tblStaleMask, tblFallbackDL, tblInvalidFocus},
+	}
 	ws2, _, _ := buildWindowSnapshot(1, 2, 1, 1, root2, false, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	if hasStateBit(findPubByID(ws2, "offNested").states, StateShowing) {
 		t.Fatal("nested scroller inside invisible outer scroller resurrected StateShowing")
@@ -417,6 +461,33 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 	}
 	if sz, ok := attrValue(findPubByID(ws2, "rf"), "setsize"); !ok || sz != "12" {
 		t.Fatalf("fallback table.Count setsize = (%q, %v), want 12", sz, ok)
+	}
+	semWrapN := findPubByID(ws2, "semWrap")
+	semRN := findPubByID(ws2, "semR")
+	if semWrapN == nil || semWrapN.role != RolePanel || semWrapN.name != "GroupA" {
+		t.Fatalf("semantic table wrapper was not retained as RolePanel: %+v", semWrapN)
+	}
+	if got := scanUniqueIDs(root2); got["semWrap"] != 1 {
+		t.Fatalf("scanUniqueIDs semWrap count = %d, want 1", got["semWrap"])
+	}
+	if findUniqueAXNodeByID(root2, "semWrap") != semWrap {
+		t.Fatal("findUniqueAXNodeByID did not retain semantic table wrapper")
+	}
+	if semRN == nil || semRN.parentID != semWrapN.id || semRN.role != RoleTableRow || !hasStateBit(semRN.states, StateSelectable) {
+		t.Fatalf("row under retained table wrapper lost table semantics: %+v", semRN)
+	}
+	if sz, ok := attrValue(semRN, "setsize"); !ok || sz != "15" {
+		t.Fatalf("row under retained wrapper setsize = (%q, %v), want table.Count 15 (not wrapper Count 99)", sz, ok)
+	}
+	// Verify DataList focus precedence and invalid FocusActiveID preservation.
+	if hasStateBit(findPubByID(ws2, "staleRow").states, StateFocused) || !hasStateBit(findPubByID(ws2, "liveRow").states, StateFocused) || !hasStateBit(findPubByID(ws2, "tblMask").states, StateManagesDescendants) {
+		t.Fatal("stale table.ActiveDescendantID masked DataList focused row")
+	}
+	if !hasStateBit(findPubByID(ws2, "fbRow").states, StateFocused) || !hasStateBit(findPubByID(ws2, "tblDL").states, StateManagesDescendants) {
+		t.Fatal("table FocusActiveID empty fallback to DataListActiveDescendant failed")
+	}
+	if !hasStateBit(findPubByID(ws2, "tblInv").states, StateFocused) || hasStateBit(findPubByID(ws2, "otherRow").states, StateFocused) {
+		t.Fatal("invalid table FocusActiveID did not keep focus on table container")
 	}
 	// Overflow shift triggers EnterScroller fail-closed path.
 	overflowSc := &platform.AXNode{
@@ -434,7 +505,9 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	root := &platform.AXNode{
 		ID: "win", Role: "window", Checked: -1,
 		Children: []*platform.AXNode{
+			{ID: "btnOff", Role: "button", Label: "Off", Checked: 0},
 			{ID: "btnT", Role: "button", Label: "Toggle", Checked: 1},
+			{ID: "btnMix", Role: "button", Label: "Mixed", Checked: 2},
 			{ID: "sw", Role: "switch", Label: "Dark", Checked: 1},
 			{ID: "swMix", Role: "switch", Label: "Mix", Checked: 2},
 			{ID: "radMix", Role: "radio", Label: "Rad", Checked: 2},
@@ -442,7 +515,9 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 			{ID: "chkOn", Role: "checkbox", Label: "On", Checked: 1},
 			{ID: "mrad", Role: "menuitemradio", Label: "MR", Checked: 1, Index: intPtr(1), Count: intPtr(3)},
 			{ID: "roTF", Role: "textfield", Label: "RO", ReadOnly: true, Required: true, Invalid: true, Busy: true, Multiline: true, Placeholder: "a\x00b", ValueText: "v\xff", HasPopup: "listbox", Checked: -1},
-			{ID: "secTF", Role: "textfield", Label: "PW", Secure: true, ValueText: "secret", Checked: -1, Actions: []string{"focus"}},
+			{ID: "secRW", Role: "textfield", Label: "PW", Secure: true, ValueText: "secret", Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "secRO", Role: "textfield", Label: "PWRO", Secure: true, ReadOnly: true, ValueText: "secret", Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "secDerivedRO", Role: "textfield", Label: "PWDER", Secure: true, Checked: -1, Actions: []string{"focus"}},
 			{ID: "dlg", Role: "dialog", Modal: true, Checked: -1},
 			{ID: "tree", Role: "tree", Focused: true, Orientation: "vertical", Checked: -1, Children: []*platform.AXNode{
 				{ID: "ti", Role: "treeitem", Label: "Node", Selected: true, Expanded: boolPtr(true), Level: 2, Checked: -1},
@@ -456,6 +531,12 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 			{ID: "staticList", Role: "list", Count: intPtr(4), Checked: -1, Children: []*platform.AXNode{
 				{ID: "li", Role: "listitem", Label: "Item", Checked: -1},
 				{ID: "srow", Role: "row", Label: "SRow", Checked: -1},
+				{ID: "nestedNonColl", Role: "group", Label: "Sub", Checked: -1, Children: []*platform.AXNode{
+					{ID: "nestedOpt", Role: "option", Checked: -1},
+				}},
+				{ID: "nestedList", Role: "list", Checked: -1, Children: []*platform.AXNode{
+					{ID: "nestedRow", Role: "row", Checked: -1},
+				}},
 			}},
 			{ID: "grid", Role: "grid", Orientation: "horizontal", Checked: -1, Children: []*platform.AXNode{
 				{ID: "gr", Role: "row", Checked: -1, Children: []*platform.AXNode{
@@ -468,8 +549,21 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 					{ID: "inOff", Role: "statictext", Label: "Quiet", Checked: -1},
 				}},
 			}},
+			{ID: "politeRoot", Role: "group", Live: "polite", Checked: -1, Children: []*platform.AXNode{
+				{ID: "politeAtomic", Role: "group", LiveAtomic: true, Checked: -1, Children: []*platform.AXNode{
+					{ID: "politeAtomicKid", Role: "statictext", Label: "Child", Checked: -1},
+				}},
+				{ID: "politeOff", Role: "group", Live: "off", Checked: -1, Children: []*platform.AXNode{
+					{ID: "politeOffKid", Role: "statictext", Label: "Muted", Checked: -1},
+				}},
+			}},
+			{ID: "soloAtomic", Role: "group", LiveAtomic: true, Checked: -1, Children: []*platform.AXNode{
+				{ID: "soloAtomicKid", Role: "statictext", Label: "SoloKid", Checked: -1},
+			}},
 			{ID: "hdr", Role: "columnheader", SortDirection: "ascending", Checked: -1},
 			{ID: "nonMemIdx", Role: "statictext", Index: intPtr(2), Count: intPtr(5), Checked: -1},
+			{ID: "negIdxNonMem", Role: "statictext", Index: intPtr(-1), Count: intPtr(5), Checked: -1},
+			{ID: "negIdxRow", Role: "row", Index: intPtr(-2), Count: intPtr(5), Checked: -1},
 		},
 	}
 	ws, _, focusedFieldID := buildWindowSnapshot(1, 1, 1, 1, root, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
@@ -482,8 +576,15 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	if !hasStateBit(findPubByID(ws, "win").states, StateActive) {
 		t.Fatal("window missing StateActive")
 	}
+	if hasStateBit(findPubByID(ws, "btnOff").states, StatePressed) || hasStateBit(findPubByID(ws, "btnOff").states, StateIndeterminate) || hasStateBit(findPubByID(ws, "btnOff").states, StateCheckable) {
+		t.Fatal("unchecked toggle button must clear Pressed/Indeterminate/Checkable")
+	}
 	if !hasStateBit(findPubByID(ws, "btnT").states, StatePressed) || hasStateBit(findPubByID(ws, "btnT").states, StateCheckable) {
 		t.Fatal("toggle button must expose StatePressed without StateCheckable")
+	}
+	btnMix := findPubByID(ws, "btnMix")
+	if !hasStateBit(btnMix.states, StateIndeterminate) || hasStateBit(btnMix.states, StatePressed) || hasStateBit(btnMix.states, StateCheckable) {
+		t.Fatalf("tri-state toggle button (Checked=2) must expose StateIndeterminate without Pressed/Checkable: %#v", btnMix.states)
 	}
 	sw := findPubByID(ws, "sw")
 	if !hasStateBit(sw.states, StateCheckable) || !hasStateBit(sw.states, StateChecked) || hasStateBit(sw.states, StatePressed) {
@@ -511,12 +612,21 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	if vt, _ := attrValue(roTF, "valuetext"); vt != "v\uFFFD" {
 		t.Fatalf("valuetext = %q, want sanitized v\\uFFFD", vt)
 	}
-	secTF := findPubByID(ws, "secTF")
-	if hasStateBit(secTF.states, StateReadOnly) || !hasStateBit(secTF.states, StateSingleLine) {
-		t.Fatalf("secure textfield must never set StateReadOnly: %#v", secTF.states)
+	secRW := findPubByID(ws, "secRW")
+	if secRW.role != RolePasswordText || hasStateBit(secRW.states, StateReadOnly) || !hasStateBit(secRW.states, StateEditable) || !hasStateBit(secRW.states, StateSingleLine) {
+		t.Fatalf("writable secure textfield states wrong: role=%d states=%#v", secRW.role, secRW.states)
 	}
-	if _, hasVT := attrValue(secTF, "valuetext"); hasVT {
+	if _, hasVT := attrValue(secRW, "valuetext"); hasVT {
 		t.Fatal("secure textfield must not emit valuetext")
+	}
+	for _, id := range []string{"secRO", "secDerivedRO"} {
+		n := findPubByID(ws, id)
+		if n.role != RolePasswordText || !hasStateBit(n.states, StateReadOnly) || hasStateBit(n.states, StateEditable) {
+			t.Fatalf("read-only secure textfield %s must keep RolePasswordText and StateReadOnly without StateEditable: role=%d states=%#v", id, n.role, n.states)
+		}
+		if _, hasVT := attrValue(n, "valuetext"); hasVT {
+			t.Fatalf("secure textfield %s must not emit valuetext", id)
+		}
 	}
 	if !hasStateBit(findPubByID(ws, "dlg").states, StateModal) {
 		t.Fatal("dialog missing StateModal")
@@ -570,11 +680,67 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	if _, hasLive := attrValue(inAlert, "live"); hasLive {
 		t.Fatal("non-live descendant should only expose container-live")
 	}
-	for _, n := range []*pubNode{offZone, inOff} {
-		for _, k := range []string{"live", "atomic", "container-live", "container-atomic"} {
+	// Explicit live=off emits live:off & container-live:off and truncates descendants.
+	for _, n := range []*pubNode{offZone, findPubByID(ws, "politeOff")} {
+		if v, ok := attrValue(n, "live"); !ok || v != "off" {
+			t.Fatalf("explicit live=off node %s live = (%q, %v), want off", n.accessibleID, v, ok)
+		}
+		if v, ok := attrValue(n, "container-live"); !ok || v != "off" {
+			t.Fatalf("explicit live=off node %s container-live = (%q, %v), want off", n.accessibleID, v, ok)
+		}
+		for _, k := range []string{"atomic", "container-atomic"} {
 			if _, ok := attrValue(n, k); ok {
 				t.Fatalf("explicit live=off node %s leaked %s", n.accessibleID, k)
 			}
+		}
+	}
+	for _, n := range []*pubNode{inOff, findPubByID(ws, "politeOffKid")} {
+		for _, k := range []string{"live", "atomic", "container-live", "container-atomic"} {
+			if _, ok := attrValue(n, k); ok {
+				t.Fatalf("descendant %s under live=off leaked %s", n.accessibleID, k)
+			}
+		}
+	}
+	// Decoupled LiveAtomic: true works with Live=="" standalone and under polite ancestor.
+	politeAtomic := findPubByID(ws, "politeAtomic")
+	politeAtomicKid := findPubByID(ws, "politeAtomicKid")
+	if v, _ := attrValue(politeAtomic, "container-live"); v != "polite" {
+		t.Fatalf("politeAtomic container-live = %q, want polite", v)
+	}
+	if _, hasLive := attrValue(politeAtomic, "live"); hasLive {
+		t.Fatal("Live==\"\" && LiveAtomic==true must not synthesize live attribute")
+	}
+	if v, _ := attrValue(politeAtomic, "atomic"); v != "true" {
+		t.Fatalf("politeAtomic atomic = %q, want true", v)
+	}
+	if v, _ := attrValue(politeAtomic, "container-atomic"); v != "true" {
+		t.Fatalf("politeAtomic container-atomic = %q, want true", v)
+	}
+	if v, _ := attrValue(politeAtomicKid, "container-live"); v != "polite" {
+		t.Fatalf("politeAtomicKid container-live = %q, want polite", v)
+	}
+	if v, _ := attrValue(politeAtomicKid, "container-atomic"); v != "true" {
+		t.Fatalf("politeAtomicKid container-atomic = %q, want true", v)
+	}
+	soloAtomic := findPubByID(ws, "soloAtomic")
+	soloAtomicKid := findPubByID(ws, "soloAtomicKid")
+	if v, _ := attrValue(soloAtomic, "atomic"); v != "true" {
+		t.Fatalf("soloAtomic atomic = %q, want true", v)
+	}
+	if v, _ := attrValue(soloAtomic, "container-atomic"); v != "true" {
+		t.Fatalf("soloAtomic container-atomic = %q, want true", v)
+	}
+	if _, hasCL := attrValue(soloAtomic, "container-live"); hasCL {
+		t.Fatal("standalone LiveAtomic must not emit container-live")
+	}
+	if v, _ := attrValue(soloAtomicKid, "container-atomic"); v != "true" {
+		t.Fatalf("soloAtomicKid container-atomic = %q, want true", v)
+	}
+	// setSize must not leak across nested non-collection or inner-collection containers;
+	// negative Index values must not emit posinset or trigger setsize.
+	for _, id := range []string{"nestedOpt", "nestedRow"} {
+		if _, leaked := attrValue(findPubByID(ws, id), "setsize"); leaked {
+			t.Fatalf("outer list setsize leaked into %s", id)
 		}
 	}
 	if v, _ := attrValue(findPubByID(ws, "hdr"), "sort"); v != "ascending" {
@@ -582,6 +748,16 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	}
 	if sz, _ := attrValue(findPubByID(ws, "nonMemIdx"), "setsize"); sz != "5" {
 		t.Fatalf("explicit Index node setsize = %q, want 5", sz)
+	}
+	negNonMem := findPubByID(ws, "negIdxNonMem")
+	if _, ok := attrValue(negNonMem, "posinset"); ok {
+		t.Fatal("negative Index emitted posinset on non-member")
+	}
+	if _, ok := attrValue(negNonMem, "setsize"); ok {
+		t.Fatal("negative Index triggered setsize on non-member")
+	}
+	if _, ok := attrValue(findPubByID(ws, "negIdxRow"), "posinset"); ok {
+		t.Fatal("negative Index emitted posinset on row")
 	}
 	if m := attrsMap(nil); !reflect.DeepEqual(m, map[string]string{}) {
 		t.Fatalf("attrsMap(nil) = %#v", m)

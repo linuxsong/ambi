@@ -57,28 +57,29 @@ func isSelectableMember(n *platform.AXNode, pctx treeParentCtx) bool {
 
 func resolveNodeLive(n *platform.AXNode, parent liveContext) liveContext {
 	if n.Live == "off" {
-		return liveContext{}
+		return liveContext{atomic: n.LiveAtomic}
 	}
 	if eff := axplan.EffectiveLive(n); eff != "" {
-		return liveContext{active: true, mode: eff, atomic: n.LiveAtomic}
+		return liveContext{hasLive: true, mode: eff, atomic: n.LiveAtomic}
 	}
-	return parent
+	return liveContext{
+		hasLive: parent.hasLive,
+		mode:    parent.mode,
+		atomic:  parent.atomic || n.LiveAtomic,
+	}
 }
 
-func childSetSize(n *platform.AXNode, parentSize *int) *int {
-	if isTableCellOrMember(n.Role) {
+func ownSetSize(n *platform.AXNode) *int {
+	if isTableCellOrMember(n.Role) || n.Count == nil || *n.Count < 0 {
 		return nil
 	}
-	if n.Count != nil && *n.Count >= 0 {
-		return n.Count
-	}
-	return parentSize
+	return n.Count
 }
 
 func nextParentCtx(n *platform.AXNode, mappedRole Role, tp *axplan.TablePlan, pctx treeParentCtx, nodeLive liveContext) treeParentCtx {
 	child := treeParentCtx{
 		live:    nodeLive,
-		setSize: childSetSize(n, pctx.setSize),
+		setSize: ownSetSize(n),
 	}
 	if axplan.IsTableContainerRole(n.Role) {
 		child.collectionRole = mappedRole
@@ -86,10 +87,6 @@ func nextParentCtx(n *platform.AXNode, mappedRole Role, tp *axplan.TablePlan, pc
 		child.inGrid = n.Role == "grid"
 		if tp != nil && tp.DataList != nil && tp.DataList.Count != nil && *tp.DataList.Count >= 0 {
 			child.setSize = tp.DataList.Count
-		} else if n.Count != nil && *n.Count >= 0 {
-			child.setSize = n.Count
-		} else {
-			child.setSize = nil
 		}
 		return child
 	}
@@ -132,7 +129,7 @@ func buildStates(in nodeStateInput) [2]uint32 {
 		add(StateSensitive)
 	}
 	readOnly := axplan.IsDerivedReadOnly(n)
-	if readOnly && !n.Secure {
+	if readOnly {
 		add(StateReadOnly)
 	}
 	if axplan.IsTextFieldLike(n) && !n.Disabled && !readOnly {
@@ -201,8 +198,11 @@ func appendCheckedStates(states []State, n *platform.AXNode) []State {
 		return states
 	}
 	if n.Role == "button" {
-		if checked == 1 {
+		switch checked {
+		case 1:
 			return append(states, StatePressed)
+		case 2:
+			return append(states, StateIndeterminate)
 		}
 		return states
 	}
@@ -228,10 +228,11 @@ func buildAttrs(n *platform.AXNode, xmlRole string, pctx treeParentCtx, nodeLive
 	if n.Level > 0 {
 		attrs = append(attrs, attrKV{key: "level", value: strconv.Itoa(n.Level)})
 	}
-	if n.Index != nil && *n.Index >= 0 && *n.Index < math.MaxInt {
+	hasValidIndex := n.Index != nil && *n.Index >= 0
+	if hasValidIndex && *n.Index < math.MaxInt {
 		attrs = append(attrs, attrKV{key: "posinset", value: strconv.Itoa(*n.Index + 1)})
 	}
-	if isSetMemberRole(n.Role) || n.Index != nil {
+	if isSetMemberRole(n.Role) || hasValidIndex {
 		if sz := resolveSetSize(n, pctx.setSize); sz != nil {
 			attrs = append(attrs, attrKV{key: "setsize", value: strconv.Itoa(*sz)})
 		}
@@ -242,19 +243,28 @@ func buildAttrs(n *platform.AXNode, xmlRole string, pctx treeParentCtx, nodeLive
 	if !n.Secure {
 		appendKV("valuetext", n.ValueText)
 	}
-	if n.Live != "off" {
+	return appendLiveAttrs(attrs, n, nodeLive)
+}
+
+func appendLiveAttrs(attrs []attrKV, n *platform.AXNode, nodeLive liveContext) []attrKV {
+	if n.Live == "off" {
+		attrs = append(attrs,
+			attrKV{key: "live", value: "off"},
+			attrKV{key: "container-live", value: "off"},
+		)
+	} else {
 		if eff := axplan.EffectiveLive(n); eff != "" {
 			attrs = append(attrs, attrKV{key: "live", value: eff})
-			if n.LiveAtomic {
-				attrs = append(attrs, attrKV{key: "atomic", value: "true"})
-			}
+		}
+		if nodeLive.hasLive {
+			attrs = append(attrs, attrKV{key: "container-live", value: nodeLive.mode})
 		}
 	}
-	if nodeLive.active {
-		attrs = append(attrs, attrKV{key: "container-live", value: nodeLive.mode})
-		if nodeLive.atomic {
-			attrs = append(attrs, attrKV{key: "container-atomic", value: "true"})
-		}
+	if n.LiveAtomic {
+		attrs = append(attrs, attrKV{key: "atomic", value: "true"})
+	}
+	if nodeLive.atomic {
+		attrs = append(attrs, attrKV{key: "container-atomic", value: "true"})
 	}
 	return attrs
 }

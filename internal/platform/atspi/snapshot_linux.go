@@ -255,6 +255,9 @@ func walkUniqueIDs(
 		counts[n.ID]++
 	}
 	childTP := planTablePtr(n)
+	if !isRoot && isRetainedTableWrapper(tp, n) {
+		childTP = tp
+	}
 	for _, child := range n.Children {
 		walkUniqueIDs(child, childTP, depth+1, visiting, counts)
 	}
@@ -294,7 +297,7 @@ func buildWindowSnapshot(
 		nextID:           nextID,
 		nextIncarnate:    nextIncarnate,
 	}
-	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, 0)
+	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, nil, 0)
 	bc.projectActiveDescendants()
 	sortedIDs := make([]uint64, 0, len(bc.nodes))
 	for id := range bc.nodes {
@@ -431,6 +434,7 @@ func (bc *buildContext) buildNode(
 	indexInParent int32,
 	gf geoFrame,
 	pctx treeParentCtx,
+	parentTP *axplan.TablePlan,
 	depth int,
 ) *pubNode {
 	bc.visiting[n] = struct{}{}
@@ -520,8 +524,14 @@ func (bc *buildContext) buildNode(
 		focusable:     focusable,
 	}
 	bc.nodes[entry.id] = pn
+	childTP := tp
 	childCtx := nextParentCtx(n, role, tp, pctx, nodeLive)
-	bc.appendChildren(pn, n.Children, childGeo, childCtx, tp, depth+1)
+	if !isRoot && isRetainedTableWrapper(parentTP, n) {
+		childTP = parentTP
+		childCtx = pctx
+		childCtx.live = nodeLive
+	}
+	bc.appendChildren(pn, n.Children, childGeo, childCtx, childTP, depth+1)
 	return pn
 }
 
@@ -558,7 +568,7 @@ func (bc *buildContext) appendChildren(
 			delete(bc.visiting, child)
 			continue
 		}
-		cn := bc.buildNode(child, parent.id, int32(len(parent.children)), gf, pctx, depth)
+		cn := bc.buildNode(child, parent.id, int32(len(parent.children)), gf, pctx, tp, depth)
 		parent.children = append(parent.children, cn.id)
 	}
 }
@@ -573,15 +583,12 @@ func resolveFocusAndMulti(
 	activeID = n.ActiveDescendantID
 	multi = n.Multiselectable
 	if tp != nil {
-		if tp.Focused {
-			focused = true
-		}
+		focused = tp.Focused
+		activeID = tp.FocusActiveID
 		if activeID == "" {
-			activeID = tp.FocusActiveID
+			activeID = tp.DataListActiveDescendant
 		}
-		if tp.DataListMultiselectable {
-			multi = true
-		}
+		multi = n.Multiselectable || tp.DataListMultiselectable
 		return focused, activeID, multi
 	}
 	if focused && activeID == "" && !multi && (n.Role == "list" || n.Role == "tree") {

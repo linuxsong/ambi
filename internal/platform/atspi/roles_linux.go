@@ -18,9 +18,9 @@ type treeParentCtx struct {
 }
 
 type liveContext struct {
-	active bool
-	mode   string // "polite" or "assertive"
-	atomic bool
+	hasLive bool
+	mode    string // "polite" or "assertive"
+	atomic  bool
 }
 
 // shouldFlattenGroup reports whether a non-root anonymous group may be elided
@@ -54,8 +54,20 @@ func isTablePassthrough(tp *axplan.TablePlan, n *platform.AXNode) bool {
 	if n == tp.DataList {
 		return true
 	}
-	_, ok := tp.Wrappers[n]
-	return ok
+	if _, ok := tp.Wrappers[n]; !ok {
+		return false
+	}
+	return n.Role != "group" || shouldFlattenGroup(n, false)
+}
+
+func isRetainedTableWrapper(tp *axplan.TablePlan, n *platform.AXNode) bool {
+	if tp == nil || n == nil || n.Role != "group" {
+		return false
+	}
+	if _, ok := tp.Wrappers[n]; !ok {
+		return false
+	}
+	return !shouldFlattenGroup(n, false)
 }
 
 func planTablePtr(n *platform.AXNode) *axplan.TablePlan {

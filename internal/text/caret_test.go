@@ -351,6 +351,8 @@ func TestCaretMonotonicLTRRejections(t *testing.T) {
 		{"negative_advance", Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: -6}, {Cluster: 1, Advance: -2}}}},
 		{"inverted_padding", Line{src: "a", End: 1, Glyphs: []Glyph{{Cluster: 0, Advance: 10}}, extra: &lineExtra{glyphAdv: []lineGlyphAdv{{left: 0, right: 10, rawLeft: 8, rawRight: 2}}}}},
 		{"nan_extent", Line{src: "a", End: 1, Glyphs: []Glyph{{Cluster: 0, Advance: nan}}}},
+		{"infinite_sum_overflow", Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: 3e38}, {Cluster: 1, Advance: 3e38}}}},
+		{"cluster_width_overflow", Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: 3e38}, {Cluster: 0, Advance: 3e38}}, extra: &lineExtra{glyphAdv: []lineGlyphAdv{{left: -3e38, right: 0, rawLeft: -3e38, rawRight: 0}, {left: 0, right: 3e38, rawLeft: 0, rawRight: 3e38}}}}},
 		{"interior_ellipsis_gap", Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: 10}, {Cluster: 2, Advance: 5}, {Cluster: 1, Advance: 10}}}},
 	}
 	for _, tc := range cases {

@@ -3,6 +3,7 @@ package text
 import (
 	"cmp"
 	"iter"
+	"math"
 	"slices"
 )
 
@@ -118,12 +119,16 @@ func (l *Line) clusterEnd(cs []cluster, j int) int {
 	return l.End
 }
 
+func isFinite32(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
+
 // monotonicLTRBounds reports whether l is strictly monotonic, contiguous, and
-// LTR with no negative advances, inverted padding, NaN extents, out-of-range
-// clusters, or gaps from non-zero-width interior ellipses. When ok is true,
-// content clusters sit in logical order with prevRight == nextLeft.
+// LTR with finite extents, no negative advances, inverted padding, NaN extents,
+// out-of-range clusters, or gaps from non-zero-width interior ellipses. When ok
+// is true, content clusters sit in logical order with prevRight == nextLeft.
 func (l *Line) monotonicLTRBounds() (left, right float32, ok bool) {
-	if l.RightToLeft {
+	if l.RightToLeft || !isFinite32(l.startPen) {
 		return 0, 0, false
 	}
 	pen := l.startPen
@@ -131,6 +136,7 @@ func (l *Line) monotonicLTRBounds() (left, right float32, ok bool) {
 	hasContent := false
 	prevCluster := l.Start
 	prevRight := pen
+	clusterRawLeft := pen
 	for i, g := range l.Glyphs {
 		gLeft, gRight, gRawLeft, gRawRight := l.glyphExtent(i, &pen)
 		if g.Cluster >= l.End { // ellipsis
@@ -140,6 +146,12 @@ func (l *Line) monotonicLTRBounds() (left, right float32, ok bool) {
 			return 0, 0, false
 		}
 		if !(gLeft <= gRawLeft && gRawLeft <= gRawRight && gRawRight <= gRight) {
+			return 0, 0, false
+		}
+		if !hasContent || g.Cluster != prevCluster {
+			clusterRawLeft = gRawLeft
+		}
+		if !isFinite32(gLeft) || !isFinite32(gRight) || !isFinite32(gRawRight-clusterRawLeft) {
 			return 0, 0, false
 		}
 		if hasContent && gLeft != prevRight {

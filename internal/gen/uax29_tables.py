@@ -16,7 +16,6 @@ import argparse
 import hashlib
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 UNICODE_VERSION = "18.0.0"
@@ -393,7 +392,7 @@ def load_typesetting_props(mod_dir: Path) -> tuple[list[int], list[int]]:
 
     # Exact verified transcriptions of all five typesetting lookups.
     for u in range(gb_limit):
-        # (((u>>2)>>2)>>2)>>3)>>4 == u>>11 ... wait: leaf is 2 bits (u&3)!
+        # Shifts match gbLookup's 4/3/2/2/2-bit trie levels (leaf index uses u&3).
         s0 = bits4(gb_arr, u >> 13)
         s1 = gb_arr[57 + (s0 << 4) + ((u >> 9) & 15)]
         s2 = gb_arr[265 + (s1 << 3) + ((u >> 6) & 7)]
@@ -430,6 +429,15 @@ def load_typesetting_props(mod_dir: Path) -> tuple[list[int], list[int]]:
     return combine_props(gb_raw, ext_pic, icb_raw, wb_raw, gc_raw)
 
 
+UCD_VERSION_RE = re.compile(rf"(?i)\bversion\s+{re.escape(UNICODE_VERSION)}\b")
+
+
+def verify_ucd_readme(readme: Path) -> None:
+    readme_text = readme.read_text(encoding="utf-8")
+    if not UCD_VERSION_RE.search(readme_text):
+        raise SystemExit(f"error: {readme} does not declare version {UNICODE_VERSION}")
+
+
 def verify_ucd_header(path: Path, stem: str) -> None:
     if not path.is_file():
         raise SystemExit(f"error: missing UCD file: {path}")
@@ -440,6 +448,15 @@ def verify_ucd_header(path: Path, stem: str) -> None:
         raise SystemExit(
             f"error: UCD file {path} header does not declare Unicode {UNICODE_VERSION}"
         )
+
+
+def verify_ucd_dir(ucd_dir: Path) -> None:
+    readme = ucd_dir / "ReadMe.txt"
+    if readme.is_file():
+        verify_ucd_readme(readme)
+
+    for rel, stem in UCD_FILES:
+        verify_ucd_header(ucd_dir / rel, stem)
 
 
 def parse_ucd_ranges(path: Path, wanted_prop: str | None = None) -> list[tuple[int, int, str]]:
@@ -464,14 +481,7 @@ def parse_ucd_ranges(path: Path, wanted_prop: str | None = None) -> list[tuple[i
 
 
 def load_ucd_props(ucd_dir: Path) -> tuple[list[int], list[int]]:
-    readme = ucd_dir / "ReadMe.txt"
-    if readme.is_file():
-        readme_text = readme.read_text(encoding="utf-8")
-        if f"Version {UNICODE_VERSION}" not in readme_text:
-            raise SystemExit(f"error: {readme} does not declare Version {UNICODE_VERSION}")
-
-    for rel, stem in UCD_FILES:
-        verify_ucd_header(ucd_dir / rel, stem)
+    verify_ucd_dir(ucd_dir)
 
     gb_raw = ["Other"] * TOTAL_CODEPOINTS
     for lo, hi, val in parse_ucd_ranges(ucd_dir / "auxiliary/GraphemeBreakProperty.txt"):

@@ -1378,7 +1378,7 @@ func TestGraphemeWindowBoundaryAndFallback(t *testing.T) {
 		}
 	}
 
-	// 1. Inline stack capacity threshold: cap (128 runes) vs cap+1 (129 runes).
+	// 1. 128-rune vs 129-rune combining mark sequences (NextGrapheme/PrevGrapheme regression).
 	atCap := "a" + strings.Repeat("\u0301", 128-2) + "b"
 	overCap := "a" + strings.Repeat("\u0301", 128-1) + "b"
 	if utf8.RuneCountInString(atCap) != 128 || utf8.RuneCountInString(overCap) != 129 {

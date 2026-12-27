@@ -15,6 +15,13 @@ func TestNoGoFontsEmptyTextSafe(t *testing.T) {
 	}
 
 	st := Style{Size: 14}
+	// Layout/LayoutRuns go through shapeRunsCached and must return early without incrementing ShapeCalls.
+	if p := fs.Layout("hello", st, LayoutOptions{}); p == nil || len(p.Lines) != 0 {
+		t.Fatalf("Layout without fonts = %+v, want empty Paragraph", p)
+	}
+	if calls := fs.ShapeCalls(); calls != 0 {
+		t.Fatalf("Layout without fonts incremented ShapeCalls() to %d, want 0", calls)
+	}
 	for _, s := range []string{"", "\n", "a\nb"} {
 		b := fs.NewBlocks(s, nil, st, LayoutOptions{})
 		if b.Paragraphs() < 1 || len(b.paras[0].p.Lines) < 1 {
@@ -34,9 +41,13 @@ func TestNoGoFontsEmptyTextSafe(t *testing.T) {
 		}
 	}
 
-	// White-box check hitting breakLocked's empty-Lines guard directly.
+	// White-box check hitting shape's primary==nil guard and breakLocked's empty-Lines guard directly.
 	b := fs.NewBlocks("", nil, st, LayoutOptions{})
 	fs.mu.Lock()
+	if sh := fs.shape("", nil, st); sh != nil {
+		fs.mu.Unlock()
+		t.Fatalf("shape without primary face returned %+v, want nil", sh)
+	}
 	blk := block{sh: &shaped{}}
 	ok := b.breakLocked(&blk)
 	fs.mu.Unlock()

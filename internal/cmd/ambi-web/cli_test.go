@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +105,11 @@ func TestCLIBuildAndServeEndToEnd(t *testing.T) {
 		t.Fatalf("serveBundle returned error: %v", err)
 	}
 
+	// Verify prepareBundle thin wrapper works for dev defaults.
+	if wrapped, err := prepareBundle("", "Wrap", fakeWasm); err != nil || len(wrapped.AppWasm) != 8 {
+		t.Fatalf("prepareBundle failed: err=%v len=%d", err, len(wrapped.AppWasm))
+	}
+
 	// Unexpected positional arguments must fail with exit code 2.
 	for _, tc := range []struct {
 		name string
@@ -168,7 +175,7 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 		t.Fatal("expected explicit missing brotli to fail")
 	}
 
-	// 4. Mock wasm-opt success + failure + mock brotli success.
+	// 4. Mock wasm-opt success + failure + empty output + mock brotli success/failure/empty.
 	binDir := filepath.Join(tmp, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -176,7 +183,10 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 	optMarker := []byte{0x00, 0x61, 0x73, 0x6d, 0x99}
 	optScript := writeMockTool(t, binDir, "wasm-opt", `out=""; prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done; printf '\x00asm\x99' > "$out"`)
 	badOptScript := writeMockTool(t, binDir, "wasm-opt-fail", `echo boom >&2; exit 3`)
+	emptyOptScript := writeMockTool(t, binDir, "wasm-opt-empty", `out=""; prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done; : > "$out"`)
 	brScript := writeMockTool(t, binDir, "brotli", `printf 'BR:'; cat`)
+	badBrScript := writeMockTool(t, binDir, "brotli-fail", `echo br-boom >&2; exit 4`)
+	emptyBrScript := writeMockTool(t, binDir, "brotli-empty", `cat >/dev/null`)
 
 	t.Setenv("PATH", binDir+":"+origPath)
 	gotOpt, err := maybeRunWasmOpt(origBytes, "auto", &warn)
@@ -185,6 +195,24 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 	}
 	if _, err := maybeRunWasmOpt(origBytes, badOptScript, &warn); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("expected failing mock wasm-opt error, got %v", err)
+	}
+	if _, err := maybeRunWasmOpt(origBytes, emptyOptScript, &warn); err == nil || !strings.Contains(err.Error(), "empty output") {
+		t.Fatalf("expected empty mock wasm-opt error, got %v", err)
+	}
+	if _, err := runBrotli(badBrScript, origBytes); err == nil || !strings.Contains(err.Error(), "br-boom") {
+		t.Fatalf("expected failing mock brotli error, got %v", err)
+	}
+	if _, err := runBrotli(emptyBrScript, origBytes); err == nil || !strings.Contains(err.Error(), "empty output") {
+		t.Fatalf("expected empty mock brotli error, got %v", err)
+	}
+
+	// -compress=gzip generates .gz only and must never probe or invoke brotli.
+	gzOnly := AssembleBundleWithMode("GzOnly", ModeProd, []byte("// exec"), origBytes)
+	if err := compressBundle(&gzOnly, "gzip", badBrScript, &warn); err != nil {
+		t.Fatalf("compressBundle(gzip) must not invoke brotli: %v", err)
+	}
+	if len(gzOnly.Gzip["app.wasm"]) == 0 || len(gzOnly.Brotli) != 0 {
+		t.Fatalf("compressBundle(gzip) expected gzip-only sidecars, gz=%d br=%d", len(gzOnly.Gzip["app.wasm"]), len(gzOnly.Brotli))
 	}
 
 	// 5. Full CLI lifecycle: prod(mock wasm-opt + mock brotli) -> prod(-brotli=off) -> dev.
@@ -245,6 +273,64 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 	}
 }
 
+func TestResolveBuildOptionsAndWasmBuildArgs(t *testing.T) {
+	cases := []struct {
+		name         string
+		args         []string
+		wantErr      string
+		wantMode     BundleMode
+		wantOpt      string
+		wantCompress string
+		wantBrotli   string
+	}{
+		{name: "dev_defaults", wantMode: ModeDev, wantOpt: "off", wantCompress: "off", wantBrotli: "off"},
+		{name: "prod_defaults", args: []string{"-mode=prod"}, wantMode: ModeProd, wantOpt: "auto", wantCompress: "auto", wantBrotli: "auto"},
+		{name: "prod_compress_gzip", args: []string{"-mode=prod", "-compress=gzip"}, wantMode: ModeProd, wantOpt: "auto", wantCompress: "gzip", wantBrotli: "off"},
+		{name: "invalid_mode", args: []string{"-mode=staging"}, wantErr: "invalid mode"},
+		{name: "empty_wasm_opt", args: []string{"-wasm-opt="}, wantErr: "empty -wasm-opt"},
+		{name: "debug_conflicts_wasm_opt", args: []string{"-debug", "-wasm-opt=auto"}, wantErr: "-debug cannot be combined"},
+		{name: "invalid_compress", args: []string{"-compress=lz4"}, wantErr: "invalid -compress"},
+		{name: "empty_brotli", args: []string{"-compress=auto", "-brotli="}, wantErr: "empty -brotli"},
+		{name: "brotli_with_compress_off", args: []string{"-compress=off", "-brotli=auto"}, wantErr: "requires -compress=auto"},
+		{name: "brotli_with_compress_gzip", args: []string{"-compress=gzip", "-brotli=auto"}, wantErr: "requires -compress=auto"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet(tc.name, flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			bf := registerBuildFlags(fs)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			opts, err := resolveBuildOptions(fs, bf, "pkg", "title", "")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if opts.Mode != tc.wantMode || opts.WasmOpt != tc.wantOpt || opts.Compress != tc.wantCompress || opts.Brotli != tc.wantBrotli {
+				t.Fatalf("got opts=%+v, want mode=%s opt=%s compress=%s brotli=%s",
+					opts, tc.wantMode, tc.wantOpt, tc.wantCompress, tc.wantBrotli)
+			}
+		})
+	}
+
+	gotRelease := wasmBuildArgs(BuildOptions{Pkg: "./app", Tags: "ambi_web_no_gofont"}, "/tmp/out.wasm")
+	wantRelease := []string{"build", "-trimpath", "-ldflags=-s -w", "-tags", "ambi_web_no_gofont", "-o", "/tmp/out.wasm", "./app"}
+	if !slices.Equal(gotRelease, wantRelease) {
+		t.Fatalf("wasmBuildArgs(release) = %v, want %v", gotRelease, wantRelease)
+	}
+	gotDebug := wasmBuildArgs(BuildOptions{Pkg: "./app", Debug: true}, "/tmp/out.wasm")
+	wantDebug := []string{"build", "-o", "/tmp/out.wasm", "./app"}
+	if !slices.Equal(gotDebug, wantDebug) {
+		t.Fatalf("wasmBuildArgs(debug) = %v, want %v", gotDebug, wantDebug)
+	}
+}
+
 func TestCLIServePkgProdMode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real js/wasm compile in short mode")
@@ -255,30 +341,23 @@ func TestCLIServePkgProdMode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Build a minimal command bundle directly via prepareBundleWithOptions to verify
-	// all serve -pkg flags (mode, tags, debug, wasm-opt, compress, brotli) propagate.
-	opts := BuildOptions{
-		Pkg:      "github.com/linuxsong/ambi/internal/cmd/web-platform-smoke",
-		Title:    "ServePkgProd",
-		Mode:     ModeProd,
-		WasmOpt:  "off",
-		Compress: "auto",
-		Brotli:   brScript,
-	}
+	// Flow directly through runServeContext so serve -pkg flag wiring and prod HTTP semantics are exercised end to end.
 	var stderr bytes.Buffer
-	files, err := prepareBundleWithOptions(opts, &stderr)
-	if err != nil {
-		t.Fatalf("prepareBundleWithOptions failed: %v", err)
-	}
 	pr, pw := io.Pipe()
-	errCh := make(chan error, 1)
+	exitCh := make(chan int, 1)
 	go func() {
-		errCh <- serveBundleWithMode(ctx, "127.0.0.1:0", files, opts.Mode, pw)
+		exitCh <- runServeContext(ctx, []string{
+			"-pkg", "github.com/linuxsong/ambi/internal/cmd/web-platform-smoke",
+			"-mode=prod",
+			"-wasm-opt=off",
+			"-brotli=" + brScript,
+			"-title", "ServePkgProd",
+		}, pw, &stderr)
 		_ = pw.Close()
 	}()
 	line, err := bufio.NewReader(pr).ReadString('\n')
 	if err != nil {
-		t.Fatalf("read AMBI_WEB_URL failed: %v", err)
+		t.Fatalf("read AMBI_WEB_URL failed: %v (stderr=%s)", err, stderr.String())
 	}
 	urlStr := strings.TrimPrefix(strings.TrimSpace(line), "AMBI_WEB_URL=")
 	req, err := http.NewRequest(http.MethodGet, urlStr+"app.wasm", nil)
@@ -292,18 +371,58 @@ func TestCLIServePkgProdMode(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "br" || !bytes.HasPrefix(body, []byte("BR:")) {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "br" || resp.Header.Get("Cache-Control") != "public, no-cache" || !bytes.HasPrefix(body, []byte("BR:")) {
 		t.Fatalf("serve -pkg prod mismatch: code=%d hdr=%v bodyPrefix=%q", resp.StatusCode, resp.Header, body[:min(8, len(body))])
 	}
 	cancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("serveBundleWithMode returned error: %v", err)
+	if code := <-exitCh; code != 0 {
+		t.Fatalf("runServeContext exited with %d: %s", code, stderr.String())
 	}
 
-	// Verify runServe rejects conflicting -debug + explicit -wasm-opt when -pkg is passed.
+	// Verify runServeContext rejects conflicting -debug + explicit -wasm-opt when -pkg is passed.
 	var stdout bytes.Buffer
 	stderr.Reset()
-	if code := runCLI([]string{"serve", "-pkg", "github.com/linuxsong/ambi/internal/cmd/web-platform-smoke", "-mode=prod", "-debug", "-wasm-opt=auto"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "-debug cannot be combined") {
+	if code := runServeContext(context.Background(), []string{"-pkg", "github.com/linuxsong/ambi/internal/cmd/web-platform-smoke", "-mode=prod", "-debug", "-wasm-opt=auto"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "-debug cannot be combined") {
 		t.Fatalf("serve -pkg flag propagation failed: code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Verify serve -dir defaults to dev mode and never auto-upgrades even when sidecars exist.
+	dir := t.TempDir()
+	prodFiles := AssembleBundleWithMode("DevDir", ModeProd, []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
+	prodFiles.Gzip = map[string][]byte{"app.wasm": []byte("gz")}
+	prodFiles.Brotli = map[string][]byte{"app.wasm": []byte("br")}
+	if err := WriteBundle(dir, prodFiles); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	pr2, pw2 := io.Pipe()
+	exitCh2 := make(chan int, 1)
+	stderr.Reset()
+	go func() {
+		exitCh2 <- runServeContext(ctx2, []string{"-dir", dir}, pw2, &stderr)
+		_ = pw2.Close()
+	}()
+	line2, err := bufio.NewReader(pr2).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read dev AMBI_WEB_URL failed: %v (stderr=%s)", err, stderr.String())
+	}
+	url2 := strings.TrimPrefix(strings.TrimSpace(line2), "AMBI_WEB_URL=")
+	req2, err := http.NewRequest(http.MethodGet, url2+"app.wasm", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Accept-Encoding", "br, gzip")
+	resp2, err := (&http.Client{Timeout: 5 * time.Second}).Do(req2)
+	if err != nil {
+		t.Fatalf("GET dev app.wasm failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.Header.Get("Content-Encoding") != "" || resp2.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("serve -dir default must stay dev: hdr=%v", resp2.Header)
+	}
+	cancel2()
+	if code := <-exitCh2; code != 0 {
+		t.Fatalf("runServeContext(-dir) exited with %d: %s", code, stderr.String())
 	}
 }

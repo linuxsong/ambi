@@ -31,7 +31,7 @@ type BuildOptions struct {
 	Tags     string
 	Debug    bool
 	WasmOpt  string // "auto", "off", or explicit executable path
-	Compress string // "auto" or "off"
+	Compress string // "auto", "gzip", or "off"
 	Brotli   string // "auto", "off", or explicit executable path
 }
 
@@ -50,7 +50,7 @@ func registerBuildFlags(fs *flag.FlagSet) buildFlags {
 		tags:     fs.String("tags", "", "optional Go build tags passed to go build"),
 		debug:    fs.Bool("debug", false, "preserve debug symbols and skip wasm-opt by default"),
 		wasmOpt:  fs.String("wasm-opt", "", "wasm-opt policy: auto, off, or executable path (defaults: dev=off, prod=auto)"),
-		compress: fs.String("compress", "", "sidecar compression policy: auto or off (defaults: dev=off, prod=auto)"),
+		compress: fs.String("compress", "", "sidecar compression policy: auto, gzip, or off (defaults: dev=off, prod=auto)"),
 		brotli:   fs.String("brotli", "", "brotli policy when compressing: auto, off, or executable path"),
 	}
 }
@@ -89,8 +89,8 @@ func resolveBuildOptions(fs *flag.FlagSet, bf buildFlags, pkg, title, wasmPath s
 			compress = "off"
 		}
 	}
-	if compress != "auto" && compress != "off" {
-		return BuildOptions{}, fmt.Errorf("ambi-web: invalid -compress %q (expected auto or off)", compress)
+	if compress != "auto" && compress != "gzip" && compress != "off" {
+		return BuildOptions{}, fmt.Errorf("ambi-web: invalid -compress %q (expected auto, gzip, or off)", compress)
 	}
 
 	brotli := *bf.brotli
@@ -104,7 +104,7 @@ func resolveBuildOptions(fs *flag.FlagSet, bf buildFlags, pkg, title, wasmPath s
 	if brotli == "" {
 		return BuildOptions{}, errors.New("ambi-web: empty -brotli value (expected auto, off, or executable path)")
 	}
-	if compress == "off" && visited["brotli"] && brotli != "off" {
+	if compress != "auto" && visited["brotli"] && brotli != "off" {
 		return BuildOptions{}, fmt.Errorf("ambi-web: -brotli=%s requires -compress=auto", brotli)
 	}
 
@@ -172,6 +172,12 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServeContext(ctx, args, stdout, stderr)
+}
+
+func runServeContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ambi-web serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:0", "listen address")
@@ -214,8 +220,6 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if err := serveBundleWithMode(ctx, *addr, files, mode, stdout); err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
 		return 1
@@ -386,7 +390,7 @@ func maybeRunWasmOpt(wasmBytes []byte, policy string, stderr io.Writer) ([]byte,
 }
 
 func compressBundle(files *BundleFiles, compressPolicy, brotliPolicy string, stderr io.Writer) error {
-	if compressPolicy != "auto" {
+	if compressPolicy == "" || compressPolicy == "off" {
 		return nil
 	}
 	files.Gzip = make(map[string][]byte, len(bundleAssetDefs))
@@ -396,6 +400,9 @@ func compressBundle(files *BundleFiles, compressPolicy, brotliPolicy string, std
 			return fmt.Errorf("gzip %s: %w", def.name, err)
 		}
 		files.Gzip[def.name] = gz
+	}
+	if compressPolicy == "gzip" {
+		return nil
 	}
 
 	brotliExe, ok, err := resolveToolPath(brotliPolicy, "brotli", stderr)
@@ -440,6 +447,17 @@ func resolveGoroot() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func wasmBuildArgs(opts BuildOptions, outPath string) []string {
+	args := []string{"build"}
+	if !opts.Debug {
+		args = append(args, "-trimpath", "-ldflags=-s -w")
+	}
+	if opts.Tags != "" {
+		args = append(args, "-tags", opts.Tags)
+	}
+	return append(args, "-o", outPath, opts.Pkg)
+}
+
 func compileWasmWithOptions(opts BuildOptions) ([]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "ambi-web-build-*")
 	if err != nil {
@@ -448,14 +466,7 @@ func compileWasmWithOptions(opts BuildOptions) ([]byte, error) {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	outPath := filepath.Join(tmpDir, "app.wasm")
-	args := []string{"build"}
-	if !opts.Debug {
-		args = append(args, "-trimpath", "-ldflags=-s -w")
-	}
-	if opts.Tags != "" {
-		args = append(args, "-tags", opts.Tags)
-	}
-	args = append(args, "-o", outPath, opts.Pkg)
+	args := wasmBuildArgs(opts, outPath)
 
 	ctx, cancel := context.WithTimeout(context.Background(), externalToolTimeout)
 	defer cancel()

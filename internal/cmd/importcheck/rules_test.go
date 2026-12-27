@@ -1565,6 +1565,7 @@ func TestBuildLoadSpecsIncludesWindowsArm64AndD3D11Tags(t *testing.T) {
 		"windows/arm64|":                               false,
 		"windows/arm64|ambi_d3d11_native":              false,
 		"windows/arm64|ambi_metrics,ambi_d3d11_native": false,
+		"js/wasm|ambi_web_no_gofont":                   false,
 	}
 	for _, s := range specs {
 		if s.cgoEnabled != "0" {
@@ -1697,6 +1698,53 @@ func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 			pkg:      pkgInfo{ImportPath: shaPkg, Imports: []string{"golang.org/x/sys/unix"}},
 			wantFail: true,
 			wantSub:  "internal/sha256 uses non-crypto standard library only",
+		},
+		{
+			name:     "sha256_rejects_transitive_crypto_dep",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Deps: []string{"crypto/internal/fips140"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 must depend on non-crypto standard library only",
+		},
+		{
+			name:     "sha256_rejects_transitive_third_party_dep",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: shaPkg, Deps: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "internal/sha256 must depend on non-crypto standard library only",
+		},
+		{
+			name:     "text_subpkg_rejects_sha256_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text/sub", Imports: []string{shaPkg}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256",
+		},
+		{
+			name:     "js_browser_rejects_embed_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{"embed"}},
+			wantFail: true,
+			wantSub:  "js browser and platform/web production code must not import embed",
+		},
+		{
+			name:     "js_platform_web_rejects_embed_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{"embed"}},
+			wantFail: true,
+			wantSub:  "js browser and platform/web production code must not import embed",
+		},
+		{
+			name: "js_browser_allows_embed_test_import",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/browser", TestImports: []string{"embed", "testing"}},
+		},
+		{
+			name:     "js_core_no_gofont_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, tags: "ambi_web_no_gofont", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js core default build must not depend on crypto/sha256 or crypto/fips140",
 		},
 		{
 			name: "text_allows_internal_sha256_and_test_crypto_sha256",

@@ -4,8 +4,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -52,6 +50,9 @@ func TestLocateWasmExec(t *testing.T) {
 }
 
 func TestRenderIndexHTMLEscapesTitleAndPreloadsHostOnly(t *testing.T) {
+	if got := string(RenderIndexHTML("Default")); !strings.Contains(got, `<link rel="modulepreload" href="./host.mjs">`) {
+		t.Fatalf("RenderIndexHTML missing host.mjs modulepreload: %s", got)
+	}
 	for _, mode := range []BundleMode{ModeDev, ModeProd} {
 		htmlBytes := RenderIndexHTMLWithMode(`<script>alert("x")</script>`, mode)
 		htmlStr := string(htmlBytes)
@@ -206,12 +207,18 @@ func TestLoadBundleRejectsEmptySidecars(t *testing.T) {
 func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	rawWasm := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
 	gzWasm := []byte("fake-gzip-bytes")
+	gzWasmAlt := []byte("fake-gzip-bytes-level-9")
 	brWasm := []byte("fake-brotli")
-	sum := sha256.Sum256(rawWasm)
-	sha16 := hex.EncodeToString(sum[:8])
-	etagID := `"` + sha16 + `"`
-	etagGZ := `"` + sha16 + `-gzip"`
-	etagBR := `"` + sha16 + `-br"`
+	etagID := strongETag(rawWasm)
+	etagGZ := strongETag(gzWasm)
+	etagGZAlt := strongETag(gzWasmAlt)
+	etagBR := strongETag(brWasm)
+	if etagID == etagGZ || etagID == etagBR || etagGZ == etagBR || etagGZ == etagGZAlt {
+		t.Fatalf("representation strong ETags must be distinct full SHA-256 digests: id=%s gz=%s gzAlt=%s br=%s", etagID, etagGZ, etagGZAlt, etagBR)
+	}
+	if len(etagID) != 66 || !strings.HasPrefix(etagID, `"`) || !strings.HasSuffix(etagID, `"`) {
+		t.Fatalf("expected quoted 64-hex SHA-256 ETag, got %q", etagID)
+	}
 
 	files := AssembleBundleWithMode("RFC", ModeProd, []byte("// wasm_exec"), rawWasm)
 	files.Gzip = map[string][]byte{"app.wasm": gzWasm}
@@ -256,9 +263,10 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 		wantCC string
 		status int
 	}{
-		{"/", "no-cache", http.StatusOK},
-		{"/index.html", "no-cache", http.StatusOK},
-		{"/app.wasm", "public, max-age=31536000, immutable", http.StatusOK},
+		{"/", "public, no-cache", http.StatusOK},
+		{"/index.html", "public, no-cache", http.StatusOK},
+		{"/host.mjs", "public, no-cache", http.StatusOK},
+		{"/app.wasm", "public, no-cache", http.StatusOK},
 		{"/bundle-manifest.json", "", http.StatusNotFound},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -357,5 +365,80 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	NewHandlerWithMode(gzOnly, ModeProd).ServeHTTP(gzRec, gzReq)
 	if gzRec.Header().Get("Content-Encoding") != "gzip" || gzRec.Header().Get("ETag") != etagGZ {
 		t.Fatalf("expected gzip fallback when .br missing, hdr=%v", gzRec.Header())
+	}
+
+	// Same raw bytes compressed differently must produce a distinct strong ETag.
+	gzAlt := files
+	gzAlt.Brotli = nil
+	gzAlt.Gzip = map[string][]byte{"app.wasm": gzWasmAlt}
+	gzAltReq := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+	gzAltReq.Header.Set("Accept-Encoding", "gzip")
+	gzAltReq.Header.Set("If-None-Match", etagGZ)
+	gzAltRec := httptest.NewRecorder()
+	NewHandlerWithMode(gzAlt, ModeProd).ServeHTTP(gzAltRec, gzAltReq)
+	if gzAltRec.Code != http.StatusOK || gzAltRec.Header().Get("ETag") != etagGZAlt {
+		t.Fatalf("distinct gzip representation must not match stale ETag: code=%d hdr=%v", gzAltRec.Code, gzAltRec.Header())
+	}
+}
+
+func TestParseAcceptEncodingAndQValueRFC9110(t *testing.T) {
+	qCases := []struct {
+		raw   string
+		want  float64
+		valid bool
+	}{
+		{"0", 0, true},
+		{"1", 1, true},
+		{"0.", 0, true},
+		{"1.", 1, true},
+		{"0.5", 0.5, true},
+		{"0.123", 0.123, true},
+		{"1.0", 1, true},
+		{"1.000", 1, true},
+		{"", 0, false},
+		{"01", 0, false},
+		{"00.9", 0, false},
+		{"0.1234", 0, false},
+		{"1.001", 0, false},
+		{"1.0000", 0, false},
+		{"-0.5", 0, false},
+		{"+0.5", 0, false},
+		{"2", 0, false},
+		{"abc", 0, false},
+	}
+	for _, tc := range qCases {
+		got, ok := parseQValue(tc.raw)
+		if ok != tc.valid || (ok && got != tc.want) {
+			t.Fatalf("parseQValue(%q) = (%v, %v), want (%v, %v)", tc.raw, got, ok, tc.want, tc.valid)
+		}
+	}
+
+	// Duplicate q= parameters on a single coding item must be rejected.
+	if _, _, ok := parseEncodingItem("br;q=0.5;q=0.9"); ok {
+		t.Fatal("expected duplicate q= parameters to be rejected")
+	}
+	if _, _, ok := parseEncodingItem("gzip;q=0.8;Q=0.2"); ok {
+		t.Fatal("expected case-insensitive duplicate Q= parameters to be rejected")
+	}
+	explicit, _, _ := parseAcceptEncoding([]string{"br;q=0.5;q=0.9, gzip;q=0.7"})
+	if _, hasBR := explicit["br"]; hasBR || explicit["gzip"] != 0.7 {
+		t.Fatalf("unexpected parsed map with duplicate q=: %v", explicit)
+	}
+}
+
+func TestSplitETagListNoBackslashEscape(t *testing.T) {
+	// Per RFC 9110, '\' inside quoted-string etagc is literal, not an escape.
+	got := splitETagList(`"abc\", "def", W/"ghi"`)
+	want := []string{`"abc\"`, ` "def"`, ` W/"ghi"`}
+	if len(got) != len(want) {
+		t.Fatalf("splitETagList len=%d (%q), want %d (%q)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("splitETagList[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if !matchIfNoneMatch([]string{`"abc\", "target-etag"`}, `"target-etag"`) {
+		t.Fatal("expected backslash before closing quote not to swallow following ETag")
 	}
 }

@@ -858,12 +858,16 @@ func (c *ruleChecker) forbidTestDeps(p *pkgInfo, forbid func(string) bool, rule 
 func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	ip := p.ImportPath
 	sha256Pkg := modPrefix + "/internal/sha256"
+	isTextRoot := ip == modPrefix+"/internal/text"
 	inText := matchesTree(ip, modPrefix+"/internal/text")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
 
 	if ip == sha256Pkg {
 		c.onlyAllowed(p, isStdlibNoCrypto, "internal/sha256 uses non-crypto standard library only")
-	} else if !inText && !isSmoke {
+		c.forbidDeps(p, func(dep string) bool {
+			return !isStdlibNoCrypto(dep)
+		}, "internal/sha256 must depend on non-crypto standard library only")
+	} else if !isTextRoot && !isSmoke {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, sha256Pkg)
 		}, "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256")
@@ -877,6 +881,12 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	}
 	if matchesTree(ip, modPrefix+"/core") && c.spec.target.goos == "js" && c.spec.tags != "ambi_dev" {
 		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js core default build must not depend on crypto/sha256 or crypto/fips140")
+	}
+	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
+		matchesTree(ip, modPrefix+"/internal/platform/web")) {
+		c.forbidImports(p, func(imp string) bool {
+			return imp == "embed"
+		}, "js browser and platform/web production code must not import embed")
 	}
 	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
 		matchesTree(ip, modPrefix+"/internal/platform/web") ||

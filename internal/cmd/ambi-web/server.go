@@ -64,7 +64,6 @@ type BundleFiles struct {
 type bundleAssetDef struct {
 	name        string
 	contentType string
-	immutable   bool
 	get         func(b *BundleFiles) []byte
 	set         func(b *BundleFiles, data []byte)
 }
@@ -73,56 +72,48 @@ var bundleAssetDefs = []bundleAssetDef{
 	{
 		name:        "index.html",
 		contentType: "text/html; charset=utf-8",
-		immutable:   false,
 		get:         func(b *BundleFiles) []byte { return b.IndexHTML },
 		set:         func(b *BundleFiles, d []byte) { b.IndexHTML = d },
 	},
 	{
 		name:        "host.mjs",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.HostJS },
 		set:         func(b *BundleFiles, d []byte) { b.HostJS = d },
 	},
 	{
 		name:        "worker.mjs",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.WorkerJS },
 		set:         func(b *BundleFiles, d []byte) { b.WorkerJS = d },
 	},
 	{
 		name:        "gpu_executor.mjs",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.GPUExecutorJS },
 		set:         func(b *BundleFiles, d []byte) { b.GPUExecutorJS = d },
 	},
 	{
 		name:        "webgl2_executor.mjs",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.WebGL2ExecutorJS },
 		set:         func(b *BundleFiles, d []byte) { b.WebGL2ExecutorJS = d },
 	},
 	{
 		name:        "webgl2_shaders_gen.mjs",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.WebGL2ShadersJS },
 		set:         func(b *BundleFiles, d []byte) { b.WebGL2ShadersJS = d },
 	},
 	{
 		name:        "wasm_exec.js",
 		contentType: "text/javascript; charset=utf-8",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.WasmExecJS },
 		set:         func(b *BundleFiles, d []byte) { b.WasmExecJS = d },
 	},
 	{
 		name:        "app.wasm",
 		contentType: "application/wasm",
-		immutable:   true,
 		get:         func(b *BundleFiles) []byte { return b.AppWasm },
 		set:         func(b *BundleFiles, d []byte) { b.AppWasm = d },
 	},
@@ -360,25 +351,25 @@ type assetRoute struct {
 	br           encodedRep
 }
 
+func strongETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
 func buildAssetRoute(def bundleAssetDef, files BundleFiles, mode BundleMode) assetRoute {
 	raw := def.get(&files)
-	sum := sha256.Sum256(raw)
-	sha16 := hex.EncodeToString(sum[:8])
-
 	cc := "no-store"
 	if mode == ModeProd {
-		if def.immutable {
-			cc = "public, max-age=31536000, immutable"
-		} else {
-			cc = "no-cache"
-		}
+		// Stage 5B-1 serves unhashed fixed URLs; revalidate via strong representation ETag
+		// until stage 5B-2 introduces content-hashed filenames for immutable caching (D2932).
+		cc = "public, no-cache"
 	}
 
 	route := assetRoute{
 		contentType:  def.contentType,
 		cacheControl: cc,
 		identity: encodedRep{
-			etag: `"` + sha16 + `"`,
+			etag: strongETag(raw),
 			data: raw,
 		},
 	}
@@ -386,14 +377,14 @@ func buildAssetRoute(def bundleAssetDef, files BundleFiles, mode BundleMode) ass
 		if gz := files.Gzip[def.name]; len(gz) > 0 {
 			route.gzip = encodedRep{
 				encoding: "gzip",
-				etag:     `"` + sha16 + `-gzip"`,
+				etag:     strongETag(gz),
 				data:     gz,
 			}
 		}
 		if br := files.Brotli[def.name]; len(br) > 0 {
 			route.br = encodedRep{
 				encoding: "br",
-				etag:     `"` + sha16 + `-br"`,
+				etag:     strongETag(br),
 				data:     br,
 			}
 		}
@@ -475,11 +466,16 @@ func parseEncodingItem(raw string) (name string, q float64, ok bool) {
 		return "", 0, false
 	}
 	q = 1.0
+	qSeen := false
 	for _, param := range parts[1:] {
 		k, v, hasEq := strings.Cut(param, "=")
 		if !hasEq || strings.ToLower(strings.TrimSpace(k)) != "q" {
 			continue
 		}
+		if qSeen {
+			return "", 0, false
+		}
+		qSeen = true
 		parsed, valid := parseQValue(strings.TrimSpace(v))
 		if !valid {
 			return "", 0, false
@@ -489,26 +485,40 @@ func parseEncodingItem(raw string) (name string, q float64, ok bool) {
 	return name, q, true
 }
 
+// parseQValue strictly enforces RFC 9110 Section 12.4.2:
+// qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ).
 func parseQValue(s string) (float64, bool) {
-	if s == "" || (s[0] != '0' && s[0] != '1') {
+	switch s {
+	case "0":
+		return 0, true
+	case "1":
+		return 1, true
+	}
+	if len(s) < 2 || len(s) > 5 || s[1] != '.' {
 		return 0, false
 	}
-	dotSeen := false
-	for i := 1; i < len(s); i++ {
-		c := s[i]
-		if c == '.' && !dotSeen {
-			dotSeen = true
-			continue
+	switch s[0] {
+	case '0':
+		for i := 2; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
 		}
-		if c < '0' || c > '9' {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
 			return 0, false
 		}
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < 0 || v > 1 {
+		return v, true
+	case '1':
+		for i := 2; i < len(s); i++ {
+			if s[i] != '0' {
+				return 0, false
+			}
+		}
+		return 1, true
+	default:
 		return 0, false
 	}
-	return v, true
 }
 
 func matchIfNoneMatch(headers []string, etag string) bool {
@@ -529,28 +539,21 @@ func matchIfNoneMatch(headers []string, etag string) bool {
 	return false
 }
 
+// splitETagList splits comma-separated entity-tags per RFC 9110 Section 8.8.3,
+// where quoted etagc characters have no backslash escape semantics.
 func splitETagList(hdr string) []string {
 	var out []string
 	start := 0
 	inQuote := false
-	escaped := false
 	for i := range len(hdr) {
-		c := hdr[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' && inQuote {
-			escaped = true
-			continue
-		}
-		if c == '"' {
+		switch hdr[i] {
+		case '"':
 			inQuote = !inQuote
-			continue
-		}
-		if c == ',' && !inQuote {
-			out = append(out, hdr[start:i])
-			start = i + 1
+		case ',':
+			if !inQuote {
+				out = append(out, hdr[start:i])
+				start = i + 1
+			}
 		}
 	}
 	out = append(out, hdr[start:])

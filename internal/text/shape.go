@@ -106,7 +106,7 @@ func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
 }
 
 func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style) *shaped {
-	if fs.closed {
+	if fs.closed || (len(fs.faces) == 0 && !fs.system) {
 		return nil
 	}
 	k := shapeKey{s, st.Size, st.Scale, st.Weight, st.Mono, st.Italic, st.BoldText, st.FallbackRightToLeft, st.Lang, st.Family, enc}

@@ -383,17 +383,11 @@ const (
 	// Hard limits of the caches when they grow to hold the text of recent
 	// frames (see lru), and how many frames count as recent. Several
 	// windows each advance the frame, so keep spans a few of them.
-	layoutCacheHard      = 1 << 16
-	shapeCacheHard       = 1 << 15
-	layoutCacheBytes     = 32 << 20 // 32 MiB resident budget for layouts
-	layoutCacheBytesHard = 64 << 20 // 64 MiB frame hard ceiling
-	layoutCacheMaxEntry  = 32 << 20 // skip global cache for giant paragraphs
-	shapeCacheBytes      = 32 << 20 // 32 MiB resident budget for shapes
-	shapeCacheBytesHard  = 64 << 20 // 64 MiB frame hard ceiling
-	shapeCacheMaxEntry   = 32 << 20 // skip global cache for giant inputs
-	cacheKeepFrames      = 4
-	maxFontSize          = 4096 // px; larger sizes are clamped
-	textEngineEnv        = "AMBI_TEXT_ENGINE"
+	layoutCacheHard = 1 << 16
+	shapeCacheHard  = 1 << 15
+	cacheKeepFrames = 4
+	maxFontSize     = 4096 // px; larger sizes are clamped
+	textEngineEnv   = "AMBI_TEXT_ENGINE"
 )
 
 // textEngineDisabledByEnv reports whether AMBI_TEXT_ENGINE forces the pure-Go

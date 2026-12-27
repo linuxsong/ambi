@@ -161,7 +161,7 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 		return nil
 	}
 	primary := fs.instance(ch.primary, baseLogical)
-	if fs.closed {
+	if fs.closed || primary == nil {
 		return nil
 	}
 	sh := &shaped{src: s, primary: primary, size: float64(normSize(st.Size)), base: uint32(len(styles))}

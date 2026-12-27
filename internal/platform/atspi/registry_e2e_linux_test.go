@@ -1,0 +1,325 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package atspi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+func findRegistrydBinary(t *testing.T) string {
+	t.Helper()
+	candidates := []string{
+		"/usr/libexec/at-spi2-registryd",
+		"/usr/lib/at-spi2-core/at-spi2-registryd",
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("at-spi2-registryd"); err == nil {
+		return p
+	}
+	t.Skip("at-spi2-registryd unavailable")
+	return ""
+}
+
+func startRealRegistryd(t *testing.T, addr string) string {
+	t.Helper()
+	bin := findRegistrydBinary(t)
+	var regLog strings.Builder
+	cmd := exec.Command(bin)
+	cmd.Stderr = &regLog
+	cmd.Env = []string{
+		"AT_SPI_BUS_ADDRESS=" + addr,
+		"DBUS_SESSION_BUS_ADDRESS=" + addr,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() && regLog.Len() > 0 {
+			t.Logf("at-spi2-registryd stderr:\n%s", regLog.String())
+		}
+	})
+	probe := dialPrivateBus(t, addr)
+	var owner string
+	waitUntil(t, "real at-spi2-registryd acquires bus name", func() bool {
+		err := probe.BusObject().Call("org.freedesktop.DBus.GetNameOwner", dbus.FlagNoAutoStart, "org.a11y.atspi.Registry").Store(&owner)
+		return err == nil && owner != ""
+	})
+	return owner
+}
+
+type focusRecorder struct {
+	platform.Handler
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *focusRecorder) AXAction(id, action string) {
+	f.mu.Lock()
+	f.calls = append(f.calls, id+":"+action)
+	f.mu.Unlock()
+}
+
+func (f *focusRecorder) snapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func TestRealRegistrydAndLibatspiE2E(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regOwner := startRealRegistryd(t, addr)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+
+	var busNamePtr atomic.Pointer[string]
+	var regSetIDObserved atomic.Bool
+	statusBus := &fakeStatusBus{}
+	var extEvents atomic.Int64
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() { extEvents.Add(1) },
+		dialFn: func(ctx context.Context, rawAddr string, opts DialOptions) (*ManagedConn, error) {
+			orig := opts.IncomingInterceptor
+			opts.IncomingInterceptor = func(msg *dbus.Message) {
+				if msg != nil && msg.Type == dbus.TypeMethodCall &&
+					msg.Headers[dbus.FieldSender].Value() == regOwner &&
+					msg.Headers[dbus.FieldInterface].Value() == propsIface &&
+					msg.Headers[dbus.FieldMember].Value() == "Set" &&
+					len(msg.Body) == 3 &&
+					msg.Body[0] == applicationIface &&
+					msg.Body[1] == "Id" {
+					regSetIDObserved.Store(true)
+				}
+				if orig != nil {
+					orig(msg)
+				}
+			}
+			mc, err := DialManagedUnix(ctx, rawAddr, opts)
+			if err == nil {
+				if names := mc.Conn().Names(); len(names) > 0 {
+					n := names[0]
+					busNamePtr.Store(&n)
+				}
+			}
+			return mc, err
+		},
+	})
+	posted := make(chan func(), 64)
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	post := func(fn func()) { posted <- fn }
+	rec := &focusRecorder{}
+
+	w1 := newWindowAdapter(mgr, rec, 2, post, func() {})
+	w1.SetWindowBounds(image.Rect(100, 200, 500, 400), image.Rect(100, 200, 500, 400))
+	w1.SetRoot(&platform.AXNode{
+		ID: "winA", Role: "window", Label: "WinA", W: 200, H: 100, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "btnA", Role: "button", Label: "OK", X: 10, Y: 20, W: 50, H: 25, Checked: -1, Actions: []string{"focus"}},
+		},
+	})
+
+	// Pending state: registryd accepts Embed and sets Application.Id; GetChildren is empty.
+	probe := dialPrivateBus(t, addr)
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 0,
+	})
+	var appBusName string
+	waitUntil(t, "app bus name assigned", func() bool {
+		drainPosted()
+		p := busNamePtr.Load()
+		if p == nil || *p == "" {
+			return false
+		}
+		appBusName = *p
+		return true
+	})
+	// Verify real registryd invokes Properties.Set(Application.Id) (first app id is 0)
+	// while Pending, and GetChildren() stays empty in Pending.
+	waitUntil(t, "registryd sets Application.Id", regSetIDObserved.Load)
+	var idVar dbus.Variant
+	if err := probe.Object(appBusName, appRootPath).Call(propsIface+".Get", 0, applicationIface, "Id").Store(&idVar); err != nil {
+		t.Fatalf("Get Application.Id err = %v", err)
+	}
+	if id, ok := idVar.Value().(int32); !ok || id < 0 {
+		t.Fatalf("Application.Id = %#v (%T), want non-negative int32", idVar.Value(), idVar.Value())
+	}
+	var pendingKids []objectRef
+	if err := probe.Object(appBusName, appRootPath).Call(accessibleIface+".GetChildren", 0).Store(&pendingKids); err != nil || len(pendingKids) != 0 {
+		t.Fatalf("Pending GetChildren = (%v, %v), want empty", pendingKids, err)
+	}
+
+	// Transition to Active and publish two windows.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1,
+	})
+	waitUntil(t, "w1 active on real registry", func() bool {
+		active, _, _ := mgr.windowTarget(w1.winID)
+		return active
+	})
+	drainPosted()
+	w1.Update()
+
+	w2 := newWindowAdapter(mgr, rec, 1, post, func() {})
+	w2.SetRoot(&platform.AXNode{
+		ID: "winB", Role: "window", Label: "WinB", W: 150, H: 120, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lblB", Role: "statictext", Label: "Hello", X: 5, Y: 5, W: 60, H: 20, Checked: -1},
+		},
+	})
+	waitUntil(t, "w2 active on real registry", func() bool {
+		active, _, _ := mgr.windowTarget(w2.winID)
+		return active
+	})
+	drainPosted()
+	w2.Update()
+
+	// Run libatspi checks via python3 gi.repository.Atspi while pumping posted UI callbacks.
+	pyScript := `
+import json, os, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+addr, app_bus = sys.argv[1], sys.argv[2]
+os.environ["AT_SPI_BUS_ADDRESS"] = addr
+Atspi.init()
+desk = Atspi.get_desktop(0)
+app = None
+for i in range(desk.get_child_count()):
+    c = desk.get_child_at_index(i)
+    if c is not None and c.get_application() is not None and c.get_toolkit_name() == "ambi":
+        app = c
+        break
+assert app is not None, f"ambi app not found on desktop (children={desk.get_child_count()})"
+assert app.get_child_count() == 2, f"child_count={app.get_child_count()}"
+w1 = app.get_child_at_index(0)
+assert w1.get_name() == "WinA", w1.get_name()
+w1_comp = w1.get_component_iface()
+assert w1_comp.get_layer() == Atspi.ComponentLayer.WINDOW, w1_comp.get_layer()
+btn = w1.get_child_at_index(0)
+comp = btn.get_component_iface()
+assert comp.get_layer() == Atspi.ComponentLayer.WIDGET, comp.get_layer()
+assert comp.get_accessible_at_point(25, 45, Atspi.CoordType.WINDOW) is None
+hit = w1_comp.get_accessible_at_point(25, 45, Atspi.CoordType.WINDOW)
+assert hit is not None and hit.get_name() == "OK", hit
+pos = comp.get_position(Atspi.CoordType.SCREEN)
+sz = comp.get_size()
+ext = comp.get_extents(Atspi.CoordType.WINDOW)
+assert (pos.x, pos.y) == (120, 240), (pos.x, pos.y)
+assert (sz.x, sz.y) == (100, 50), (sz.x, sz.y)
+assert (ext.x, ext.y, ext.width, ext.height) == (20, 40, 100, 50), ext
+assert comp.set_extents(1, 2, 3, 4, Atspi.CoordType.WINDOW) is False
+assert comp.set_size(10, 20) is False
+grabbed = comp.grab_focus()
+assert grabbed is True, grabbed
+print(json.dumps({"app_id": app.get_id(), "toolkit": app.get_toolkit_name(), "grabbed": grabbed}))
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-c", pyScript, addr, appBusName)
+	cmd.Env = []string{
+		"AT_SPI_BUS_ADDRESS=" + addr,
+		"DBUS_SESSION_BUS_ADDRESS=" + addr,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+	}
+	done := make(chan struct{})
+	var out []byte
+	var stderr bytes.Buffer
+	var runErr error
+	cmd.Stderr = &stderr
+	go func() {
+		defer close(done)
+		out, runErr = cmd.Output()
+	}()
+	for {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-done:
+			goto finished
+		}
+	}
+finished:
+	if runErr != nil {
+		t.Fatalf("python libatspi script failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+	}
+	var res struct {
+		AppID   int32  `json:"app_id"`
+		Toolkit string `json:"toolkit"`
+		Grabbed bool   `json:"grabbed"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &res); err != nil {
+		t.Fatalf("invalid json %q: %v", string(out), err)
+	}
+	if res.AppID < 0 || res.Toolkit != "ambi" || !res.Grabbed {
+		t.Fatalf("unexpected libatspi result: %+v", res)
+	}
+	if got := rec.snapshot(); len(got) != 1 || got[0] != "btnA:focus" {
+		t.Fatalf("focus actions = %v, want [btnA:focus]", got)
+	}
+	if extEvents.Load() == 0 {
+		t.Fatal("ExternalEventAccessibility not observed during libatspi run")
+	}
+
+	// Close w1, open w3: confirm zero ID collision and old w1 path returns UnknownObject.
+	oldW1Path := formatNodePath(w1.winEpoch, mgr.snapshot.Load().windows[w1.winEpoch].rootID)
+	w1.Close()
+	c := dialPrivateBus(t, addr)
+	if err := dbusErrName(c.Object(appBusName, oldW1Path).Call(accessibleIface+".GetRole", 0).Err); err != errUnknownObject {
+		t.Fatalf("closed w1 path err = %s, want UnknownObject", err)
+	}
+	w3 := newWindowAdapter(mgr, rec, 1, post, func() {})
+	w3.SetRoot(&platform.AXNode{ID: "winC", Role: "window", Label: "WinC", W: 80, H: 60, Checked: -1})
+	waitUntil(t, "w3 active", func() bool {
+		active, _, _ := mgr.windowTarget(w3.winID)
+		return active
+	})
+	drainPosted()
+	w3.Update()
+	snap := mgr.snapshot.Load()
+	if len(snap.rootEpochs) != 2 {
+		t.Fatalf("rootEpochs len = %d, want 2 (WinB, WinC)", len(snap.rootEpochs))
+	}
+	w2.Close()
+	w3.Close()
+	waitUntil(t, "manager idle", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.state == mgrIdle
+	})
+}

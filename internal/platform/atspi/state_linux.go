@@ -16,7 +16,7 @@ const (
 // TargetPubState derives the target publication state from window presence and
 // the shared linuxdesktop AT-SPI status snapshot.
 func TargetPubState(hasWindows bool, status linuxdesktop.ATSPIStatus) PubState {
-	if !hasWindows || !status.IsEnabled || !status.RegistryReady || status.BusAddress == "" {
+	if !hasWindows || !status.IsEnabled || !status.RegistryReady || status.RegistryOwner == "" || status.BusAddress == "" {
 		return PubDisconnected
 	}
 	if status.ListenerCount > 0 {

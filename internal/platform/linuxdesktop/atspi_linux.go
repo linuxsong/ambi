@@ -30,13 +30,28 @@ type registryListener struct{ Sender, Event string }
 
 // ATSPIStatus is the atomic snapshot published by the shared AT-SPI monitor.
 // SessionReady == false always implies IsEnabled == false.
+// RegistryReady == true always implies RegistryOwner != "".
 type ATSPIStatus struct {
 	SessionReady        bool
 	IsEnabled           bool
 	BusAddress          string
 	RegistryReady       bool
+	RegistryOwner       string
 	ListenerCount       int
 	HasAnnounceListener bool
+}
+
+func normalizeATSPIStatus(snap ATSPIStatus) ATSPIStatus {
+	if !snap.SessionReady {
+		snap.IsEnabled = false
+	}
+	if !snap.RegistryReady || snap.RegistryOwner == "" {
+		snap.RegistryReady = false
+		snap.RegistryOwner = ""
+		snap.ListenerCount = 0
+		snap.HasAnnounceListener = false
+	}
+	return snap
 }
 
 // SubscribeATSPIStatus blocks until ctx is cancelled, invoking onChange on the
@@ -100,24 +115,9 @@ func hasAnnouncementListener(events []registryListener) bool {
 	return false
 }
 
-func handleATSPISignal(signal *dbus.Signal, afterSeq dbus.Sequence, report func(int)) (requery bool) {
-	if signal == nil || signal.Sequence <= afterSeq {
-		return false
-	}
-	if signal.Name == dbusOwnerSignal && len(signal.Body) >= 3 {
-		name, ok1 := signal.Body[0].(string)
-		newOwner, ok2 := signal.Body[2].(string)
-		if ok1 && ok2 && name == registryName {
-			if newOwner == "" {
-				report(0)
-				return false
-			}
-			return true
-		}
-		return false
-	}
-	return signal.Name == registryName+".EventListenerRegistered" ||
-		signal.Name == registryName+".EventListenerDeregistered"
+func isRegistryListenerSignal(name string) bool {
+	return name == registryName+".EventListenerRegistered" ||
+		name == registryName+".EventListenerDeregistered"
 }
 
 type watcherState uint8
@@ -377,9 +377,7 @@ func (w *atspiWatcher) sweepAndModesLocked() (hasFull, hasCompat bool) {
 }
 
 func (w *atspiWatcher) publish(myGen uint64, snap ATSPIStatus, fullProbed, compatProbed bool) {
-	if !snap.SessionReady {
-		snap.IsEnabled = false
-	}
+	snap = normalizeATSPIStatus(snap)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.runGen != myGen || w.state != watcherRunning {
@@ -632,7 +630,9 @@ type registryWatcher struct {
 	conn         *dbus.Conn
 	queue        *portalSignals
 	addr         string
-	afterSeq     dbus.Sequence
+	owner        string
+	ownerSeq     dbus.Sequence
+	eventsSeq    dbus.Sequence
 	readCall     *dbus.Call
 	cancelRead   context.CancelFunc
 	ready        bool
@@ -655,20 +655,26 @@ func (r *registryWatcher) stopRead() {
 	r.retryTimer.stop()
 }
 
-func (r *registryWatcher) clearConn() {
+func (r *registryWatcher) clearOwnerState() {
 	r.stopRead()
+	r.owner = ""
+	r.eventsSeq = 0
+	r.ready = false
+	r.count = 0
+	r.hasAnnounce = false
+	r.retries = 0
+	r.dirty = false
+}
+
+func (r *registryWatcher) clearConn() {
+	r.clearOwnerState()
+	r.ownerSeq = 0
 	if r.conn != nil {
 		_ = r.conn.Close()
 		r.conn = nil
 	}
 	r.queue = nil
 	r.addr = ""
-	r.afterSeq = 0
-	r.ready = false
-	r.count = 0
-	r.hasAnnounce = false
-	r.retries = 0
-	r.dirty = false
 }
 
 func (r *registryWatcher) clearBackoff() {
@@ -873,7 +879,7 @@ func (l *watcherLoop) reconcileRegistry() {
 	if l.reg.conn == nil && !l.reg.backoffTimer.active() {
 		l.connectRegistry(addr)
 	}
-	if l.reg.conn != nil && l.reg.dirty && l.reg.readCall == nil && !l.reg.retryTimer.active() {
+	if l.reg.conn != nil && l.reg.owner != "" && l.reg.dirty && l.reg.readCall == nil && !l.reg.retryTimer.active() {
 		l.startRegQuery()
 	}
 }
@@ -1180,7 +1186,8 @@ func (l *watcherLoop) connectRegistry(addr string) {
 		l.onRegConnectFailure(addr)
 		return
 	}
-	if err := setupRegistryMatches(l.genCtx, conn); err != nil {
+	owner, ownerSeq, err := setupRegistryMatchesAndOwner(l.genCtx, conn)
+	if err != nil && !ownerMissing(err) {
 		_ = conn.Close()
 		l.onRegConnectFailure(addr)
 		return
@@ -1188,26 +1195,42 @@ func (l *watcherLoop) connectRegistry(addr string) {
 	l.reg.conn = conn
 	l.reg.queue = queue
 	l.reg.addr = addr
-	l.reg.afterSeq = 0
+	l.reg.ownerSeq = ownerSeq
+	l.reg.eventsSeq = 0
 	l.reg.retries = 0
-	l.reg.dirty = true
+	if err != nil || owner == "" {
+		l.reg.owner = ""
+		l.reg.dirty = false
+	} else {
+		l.reg.owner = owner
+		l.reg.dirty = true
+	}
+	// Always drain queued signals (including on ownerMissing) to capture
+	// ownership changes delivered between AddMatchSignal and GetNameOwner.
+	l.drainRegSignals()
 }
 
-func setupRegistryMatches(parent context.Context, conn *dbus.Conn) error {
+func setupRegistryMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
 	setup, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(registryName),
 		dbus.WithMatchObjectPath(registryPath),
 		dbus.WithMatchInterface(registryName)); err != nil {
-		return err
+		return "", 0, err
 	}
-	return conn.AddMatchSignalContext(setup,
+	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(dbusName),
 		dbus.WithMatchObjectPath(dbusPath),
 		dbus.WithMatchInterface(dbusName),
 		dbus.WithMatchMember("NameOwnerChanged"),
-		dbus.WithMatchArg(0, registryName))
+		dbus.WithMatchArg(0, registryName)); err != nil {
+		return "", 0, err
+	}
+	initial := conn.BusObject().CallWithContext(setup, dbusName+".GetNameOwner", dbus.FlagNoAutoStart, registryName)
+	var owner string
+	err := initial.Store(&owner)
+	return owner, initial.ResponseSequence, err
 }
 
 func (l *watcherLoop) onRegConnectFailure(addr string) {
@@ -1234,13 +1257,13 @@ func (l *watcherLoop) onRegDisconnect() {
 }
 
 func (l *watcherLoop) startRegQuery() {
-	if l.reg.conn == nil {
+	if l.reg.conn == nil || l.reg.owner == "" {
 		return
 	}
 	l.reg.stopRead()
 	reqCtx, cancel := context.WithTimeout(l.genCtx, 5*time.Second)
 	l.reg.cancelRead = cancel
-	l.reg.readCall = l.reg.conn.Object(registryName, registryPath).GoWithContext(
+	l.reg.readCall = l.reg.conn.Object(l.reg.owner, registryPath).GoWithContext(
 		reqCtx, registryName+".GetRegisteredEvents", dbus.FlagNoAutoStart, nil)
 }
 
@@ -1258,33 +1281,47 @@ func (l *watcherLoop) drainRegSignals() {
 	if l.reg.queue == nil {
 		return
 	}
-	for _, sig := range l.reg.queue.drain() {
-		prevAfter := l.reg.afterSeq
-		if isRegistryOwnerChanged(sig, prevAfter) {
-			l.reg.afterSeq = sig.Sequence
+	signals := l.reg.queue.drain()
+	// Consume ownership transitions before listener updates from the same batch.
+	for _, sig := range signals {
+		if sig != nil && sig.Name == dbusOwnerSignal {
+			l.handleRegOwnerChanged(sig)
 		}
-		if handleATSPISignal(sig, prevAfter, func(int) {
-			l.reg.stopRead()
-			l.reg.retries = 0
-			l.reg.ready = false
-			l.reg.count = 0
-			l.reg.hasAnnounce = false
-			l.reg.dirty = false
-		}) {
-			l.reg.stopRead()
-			l.reg.retries = 0
-			l.reg.dirty = true
+	}
+	for _, sig := range signals {
+		if sig != nil && isRegistryListenerSignal(sig.Name) {
+			l.handleRegListenerChanged(sig)
 		}
 	}
 }
 
-func isRegistryOwnerChanged(sig *dbus.Signal, afterSeq dbus.Sequence) bool {
-	if sig == nil || sig.Sequence <= afterSeq || sig.Name != dbusOwnerSignal || len(sig.Body) < 3 {
-		return false
+func (l *watcherLoop) handleRegOwnerChanged(sig *dbus.Signal) {
+	if sig.Sender != dbusName || sig.Sequence <= l.reg.ownerSeq || len(sig.Body) < 3 {
+		return
 	}
-	name, ok1 := sig.Body[0].(string)
-	_, ok2 := sig.Body[2].(string)
-	return ok1 && ok2 && name == registryName
+	name, okName := sig.Body[0].(string)
+	newOwner, okOwner := sig.Body[2].(string)
+	if !okName || !okOwner || name != registryName {
+		return
+	}
+	l.reg.ownerSeq = sig.Sequence
+	l.reg.clearOwnerState()
+	l.reg.owner = newOwner
+	if newOwner != "" {
+		l.reg.dirty = true
+	}
+}
+
+func (l *watcherLoop) handleRegListenerChanged(sig *dbus.Signal) {
+	if l.reg.owner == "" || sig.Sender != l.reg.owner || sig.Path != registryPath {
+		return
+	}
+	if sig.Sequence <= l.reg.ownerSeq || sig.Sequence <= l.reg.eventsSeq {
+		return
+	}
+	l.reg.stopRead()
+	l.reg.retries = 0
+	l.reg.dirty = true
 }
 
 func (l *watcherLoop) onRegReply(completed *dbus.Call) {
@@ -1300,22 +1337,22 @@ func (l *watcherLoop) onRegReply(completed *dbus.Call) {
 	var events []registryListener
 	err := completed.Store(&events)
 	if err == nil {
-		l.reg.afterSeq = completed.ResponseSequence
-		l.reg.retries = 0
-		l.reg.backoffStep = 0
-		l.reg.ready = true
-		l.reg.count = len(events)
-		l.reg.hasAnnounce = hasAnnouncementListener(events)
-		l.reg.dirty = false
+		if l.reg.owner != "" && completed.ResponseSequence > l.reg.eventsSeq {
+			l.reg.eventsSeq = completed.ResponseSequence
+			l.reg.retries = 0
+			l.reg.backoffStep = 0
+			l.reg.ready = true
+			l.reg.count = len(events)
+			l.reg.hasAnnounce = hasAnnouncementListener(events)
+			l.reg.dirty = false
+		} else {
+			l.reg.dirty = false
+		}
 		return
 	}
 	if ownerMissing(err) {
-		l.reg.retries = 0
 		l.reg.backoffStep = 0
-		l.reg.ready = false
-		l.reg.count = 0
-		l.reg.hasAnnounce = false
-		l.reg.dirty = false
+		l.reg.clearOwnerState()
 		return
 	}
 	if delay := nextRegistryRetryDelay(&l.reg.retries); delay > 0 {
@@ -1335,9 +1372,13 @@ func (l *watcherLoop) publishSnapshot(fullProbed, compatProbed bool) {
 	}
 	if l.needReg() {
 		snap.BusAddress = l.resolvedAddr()
-		snap.RegistryReady = l.reg.ready
-		snap.ListenerCount = l.reg.count
-		snap.HasAnnounceListener = l.reg.hasAnnounce
+		if l.reg.ready && l.reg.owner != "" {
+			snap.RegistryReady = true
+			snap.RegistryOwner = l.reg.owner
+			snap.ListenerCount = l.reg.count
+			snap.HasAnnounceListener = l.reg.hasAnnounce
+		}
 	}
+	snap = normalizeATSPIStatus(snap)
 	l.w.publish(l.myGen, snap, fullProbed, compatProbed)
 }

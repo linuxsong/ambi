@@ -176,6 +176,21 @@ const (
 	TextGranularityParagraph TextGranularity = 4
 )
 
+// ComponentLayer is an AT-SPI2 AtspiComponentLayer wire value (0..8).
+type ComponentLayer uint32
+
+const (
+	LayerInvalid     ComponentLayer = 0
+	LayerBackground  ComponentLayer = 1
+	LayerCanvas      ComponentLayer = 2
+	LayerWidget      ComponentLayer = 3
+	LayerMDI         ComponentLayer = 4
+	LayerPopup       ComponentLayer = 5
+	LayerOverlay     ComponentLayer = 6
+	LayerWindow      ComponentLayer = 7
+	LayerLastDefined ComponentLayer = 8
+)
+
 // CoordType is an AT-SPI2 AtspiCoordType value (0..2).
 type CoordType uint32
 

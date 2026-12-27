@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/atspi"
 )
 
 type stubAnnouncement struct {
@@ -102,6 +103,29 @@ func TestWaylandAccessibilityOptOutAndMissingLibrary(t *testing.T) {
 	if w2.accessibility != nil || w2.PublishesAccessibility() {
 		t.Fatal("missing library initialized accessibility")
 	}
+
+	// AMBI_ACCESSKIT=0 overrides AMBI_ATSPI_NATIVE=1.
+	t.Setenv("AMBI_ACCESSKIT", "0")
+	t.Setenv("AMBI_ATSPI_NATIVE", "1")
+	w3 := &window{p: testWaylandPlatform(), handler: &accessibilityHandler{}}
+	w3.initAccessibility()
+	if w3.accessibility != nil || w3.PublishesAccessibility() {
+		t.Fatal("AMBI_ACCESSKIT=0 did not override AMBI_ATSPI_NATIVE=1")
+	}
+
+	// AMBI_ATSPI_NATIVE=1 initializes *atspi.WindowAdapter without libaccesskit.so.
+	t.Setenv("AMBI_ACCESSKIT", "")
+	t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing.so"))
+	t.Setenv("AMBI_ATSPI_NATIVE", "1")
+	w4 := &window{p: testWaylandPlatform(), handler: &accessibilityHandler{}}
+	w4.initAccessibility()
+	if w4.accessibility == nil || w4.accessibility.adapter == nil {
+		t.Fatal("AMBI_ATSPI_NATIVE=1 failed to initialize native adapter")
+	}
+	if _, ok := w4.accessibility.adapter.(*atspi.WindowAdapter); !ok {
+		t.Fatalf("AMBI_ATSPI_NATIVE=1 adapter type = %T, want *atspi.WindowAdapter", w4.accessibility.adapter)
+	}
+	w4.closeAccessibility()
 }
 
 func TestWaylandAccessibilityPublicationTitleAndLifecycle(t *testing.T) {

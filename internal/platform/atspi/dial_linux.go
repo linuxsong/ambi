@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -26,6 +29,156 @@ type DialOptions struct {
 	Handler             dbus.Handler
 	SignalHandler       dbus.SignalHandler
 	IncomingInterceptor func(*dbus.Message)
+	WriteTimeout        time.Duration
+	OnWriteFail         func()
+}
+
+// guardedUnixRWC wraps a *net.UnixConn with bounded write deadlines, Unix
+// credential passing on the leading NUL byte, and fail-fast socket teardown.
+// Errors and short writes only close the underlying socket and notify
+// OnWriteFail asynchronously; dbus.Conn.Close must never be called inside Write
+// because godbus holds outputHandler.closed.lck RLock during SendMessage.
+type guardedUnixRWC struct {
+	uconn        *net.UnixConn
+	deadlineMu   sync.Mutex
+	closed       bool
+	failed       bool
+	committed    bool
+	terminated   bool
+	writeTimeout time.Duration
+	credSent     bool
+	onWriteFail  func()
+	failOnce     sync.Once
+}
+
+func newGuardedUnixRWC(uconn *net.UnixConn, writeTimeout time.Duration, onWriteFail func()) *guardedUnixRWC {
+	return &guardedUnixRWC{
+		uconn:        uconn,
+		writeTimeout: writeTimeout,
+		onWriteFail:  onWriteFail,
+	}
+}
+
+func (r *guardedUnixRWC) Read(p []byte) (int, error) {
+	return r.uconn.Read(p)
+}
+
+func (r *guardedUnixRWC) closeSocketLocked() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	_ = r.uconn.SetDeadline(time.Now())
+	err := r.uconn.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (r *guardedUnixRWC) closeSocket() error {
+	r.deadlineMu.Lock()
+	defer r.deadlineMu.Unlock()
+	return r.closeSocketLocked()
+}
+
+// Close is idempotent and returns nil after an earlier closeSocket call so
+// godbus Conn.Close's second transport.Close remains harmless.
+func (r *guardedUnixRWC) Close() error {
+	return r.closeSocket()
+}
+
+func (r *guardedUnixRWC) commitCandidate(onWriteFail func()) bool {
+	r.deadlineMu.Lock()
+	if r.failed || r.closed || r.terminated {
+		_ = r.closeSocketLocked()
+		r.deadlineMu.Unlock()
+		return false
+	}
+	r.onWriteFail = onWriteFail
+	r.committed = true
+	r.deadlineMu.Unlock()
+	return true
+}
+
+func (r *guardedUnixRWC) recordTerminate() bool {
+	r.deadlineMu.Lock()
+	r.terminated = true
+	forward := r.committed
+	r.deadlineMu.Unlock()
+	return forward
+}
+
+func (r *guardedUnixRWC) notifyWriteFail(fn func()) {
+	if fn != nil {
+		r.failOnce.Do(func() { go fn() })
+	}
+}
+
+func (r *guardedUnixRWC) Write(p []byte) (int, error) {
+	r.deadlineMu.Lock()
+	if r.closed {
+		r.deadlineMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	sendCred := !r.credSent && len(p) > 0 && p[0] == 0
+	if r.writeTimeout > 0 {
+		if err := r.uconn.SetWriteDeadline(time.Now().Add(r.writeTimeout)); err != nil {
+			r.failed = true
+			fn := r.onWriteFail
+			_ = r.closeSocketLocked()
+			r.deadlineMu.Unlock()
+			r.notifyWriteFail(fn)
+			return 0, err
+		}
+	}
+	r.deadlineMu.Unlock()
+
+	n, err := r.writeRaw(p, sendCred)
+
+	r.deadlineMu.Lock()
+	if err != nil || n != len(p) {
+		r.failed = true
+		fn := r.onWriteFail
+		_ = r.closeSocketLocked()
+		r.deadlineMu.Unlock()
+		r.notifyWriteFail(fn)
+		if err == nil {
+			return n, io.ErrShortWrite
+		}
+		return n, err
+	}
+	if sendCred {
+		r.credSent = true
+	}
+	if !r.closed && r.writeTimeout > 0 {
+		_ = r.uconn.SetWriteDeadline(time.Time{})
+	}
+	r.deadlineMu.Unlock()
+	return n, nil
+}
+
+func (r *guardedUnixRWC) writeRaw(p []byte, sendCred bool) (int, error) {
+	if !sendCred {
+		return r.uconn.Write(p)
+	}
+	oob := syscall.UnixCredentials(&syscall.Ucred{
+		Pid: int32(os.Getpid()),
+		Uid: uint32(os.Getuid()),
+		Gid: uint32(os.Getgid()),
+	})
+	n1, oobn, err := r.uconn.WriteMsgUnix(p[:1], oob, nil)
+	if err != nil {
+		return n1, err
+	}
+	if n1 != 1 || oobn != len(oob) {
+		return n1, io.ErrShortWrite
+	}
+	if len(p) == 1 {
+		return 1, nil
+	}
+	n2, err2 := r.uconn.Write(p[1:])
+	return 1 + n2, err2
 }
 
 // ManagedConn owns both the godbus connection and the underlying Unix socket so
@@ -33,6 +186,7 @@ type DialOptions struct {
 type ManagedConn struct {
 	conn      *dbus.Conn
 	uconn     *net.UnixConn
+	rwc       *guardedUnixRWC
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -53,7 +207,9 @@ func (m *ManagedConn) Close() error {
 	}
 	m.closeOnce.Do(func() {
 		var uerr, cerr error
-		if m.uconn != nil {
+		if m.rwc != nil {
+			uerr = m.rwc.closeSocket()
+		} else if m.uconn != nil {
 			_ = m.uconn.SetDeadline(time.Now())
 			uerr = m.uconn.Close()
 		}
@@ -153,8 +309,24 @@ var (
 	dialUnixHook = func(ctx context.Context, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", addr)
 	}
-	connectUnixHook = dbus.ConnectUnix
+	connectUnixHook = defaultConnectUnix
 )
+
+func defaultConnectUnix(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+	conn, err := dbus.NewConn(rwc, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
 
 // DialManagedUnix connects to the first reachable unix: endpoint in rawAddr
 // and completes the D-Bus Auth/Hello handshake under handshakeCtx without
@@ -167,13 +339,12 @@ func DialManagedUnix(handshakeCtx context.Context, rawAddr string, opts DialOpti
 	if err != nil {
 		return nil, err
 	}
-	connOpts := buildConnOptions(opts)
 	var lastErr error
 	for _, ep := range endpoints {
 		if err := handshakeCtx.Err(); err != nil {
 			return nil, err
 		}
-		mc, err := dialManagedEndpoint(handshakeCtx, ep, connOpts)
+		mc, err := dialManagedEndpoint(handshakeCtx, ep, opts)
 		if err == nil {
 			return mc, nil
 		}
@@ -185,13 +356,45 @@ func DialManagedUnix(handshakeCtx context.Context, rawAddr string, opts DialOpti
 	return nil, lastErr
 }
 
-func buildConnOptions(opts DialOptions) []dbus.ConnOption {
+type gatedHandler struct {
+	dbus.Handler
+	rwc  *guardedUnixRWC
+	term dbus.Terminator
+}
+
+func (h gatedHandler) Terminate() {
+	if h.rwc.recordTerminate() && h.term != nil {
+		h.term.Terminate()
+	}
+}
+
+type gatedSignalHandler struct {
+	dbus.SignalHandler
+	rwc  *guardedUnixRWC
+	term dbus.Terminator
+}
+
+func (h gatedSignalHandler) Terminate() {
+	if h.rwc.recordTerminate() && h.term != nil {
+		h.term.Terminate()
+	}
+}
+
+func buildCandidateConnOptions(opts DialOptions, rwc *guardedUnixRWC) []dbus.ConnOption {
 	var connOpts []dbus.ConnOption
 	if opts.Handler != nil {
-		connOpts = append(connOpts, dbus.WithHandler(opts.Handler))
+		h := opts.Handler
+		if term, ok := h.(dbus.Terminator); ok {
+			h = gatedHandler{Handler: h, rwc: rwc, term: term}
+		}
+		connOpts = append(connOpts, dbus.WithHandler(h))
 	}
 	if opts.SignalHandler != nil {
-		connOpts = append(connOpts, dbus.WithSignalHandler(opts.SignalHandler))
+		sh := opts.SignalHandler
+		if term, ok := sh.(dbus.Terminator); ok {
+			sh = gatedSignalHandler{SignalHandler: sh, rwc: rwc, term: term}
+		}
+		connOpts = append(connOpts, dbus.WithSignalHandler(sh))
 	}
 	if opts.IncomingInterceptor != nil {
 		connOpts = append(connOpts, dbus.WithIncomingInterceptor(opts.IncomingInterceptor))
@@ -199,7 +402,7 @@ func buildConnOptions(opts DialOptions) []dbus.ConnOption {
 	return connOpts
 }
 
-func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, connOpts []dbus.ConnOption) (*ManagedConn, error) {
+func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, opts DialOptions) (*ManagedConn, error) {
 	rawConn, err := dialUnixHook(handshakeCtx, ep.DialAddr)
 	if err != nil {
 		return nil, err
@@ -209,21 +412,27 @@ func dialManagedEndpoint(handshakeCtx context.Context, ep UnixEndpoint, connOpts
 		_ = rawConn.Close()
 		return nil, errors.New("atspi: dialed connection is not *net.UnixConn")
 	}
+	// Gate both OnWriteFail and Terminator forwarding on commitCandidate so a
+	// failing candidate never poisons shared handlers or later endpoints.
+	rwc := newGuardedUnixRWC(uconn, opts.WriteTimeout, nil)
+	connOpts := buildCandidateConnOptions(opts, rwc)
 	stop := context.AfterFunc(handshakeCtx, func() {
-		_ = uconn.SetDeadline(time.Now())
-		_ = uconn.Close()
+		_ = rwc.closeSocket()
 	})
-	conn, err := connectUnixHook(uconn, connOpts...)
+	conn, err := connectUnixHook(rwc, connOpts...)
 	if err != nil {
 		stop()
-		_ = uconn.SetDeadline(time.Now())
-		_ = uconn.Close()
+		_ = rwc.closeSocket()
 		return nil, err
 	}
-	mc := &ManagedConn{conn: conn, uconn: uconn}
+	mc := &ManagedConn{conn: conn, uconn: uconn, rwc: rwc}
 	if !stop() {
 		_ = mc.Close()
 		return nil, handshakeCtx.Err()
+	}
+	if !rwc.commitCandidate(opts.OnWriteFail) {
+		_ = mc.Close()
+		return nil, errors.New("atspi: connection failed during handshake")
 	}
 	return mc, nil
 }

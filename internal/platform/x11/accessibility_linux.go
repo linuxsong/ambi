@@ -10,6 +10,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/accesskit"
+	"github.com/linuxsong/ambi/internal/platform/atspi"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
@@ -24,11 +25,24 @@ var (
 	_                    platform.Announcer                = (*window)(nil)
 	_                    linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
 	_                    linuxdesktop.BoundsAdapter        = (*accesskit.UnixAdapter)(nil)
+	_                    linuxdesktop.AccessibilityAdapter = (*atspi.WindowAdapter)(nil)
+	_                    linuxdesktop.BoundsAdapter        = (*atspi.WindowAdapter)(nil)
 	accessKitUnavailable sync.Once
 )
 
 func (w *window) initAccessibility() {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+		return
+	}
+	if os.Getenv("AMBI_ATSPI_NATIVE") == "1" {
+		adapter := atspi.NewWindowAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged)
+		if adapter == nil {
+			return
+		}
+		w.accessibility = &windowAccessibility{adapter: adapter}
+		return
+	}
+	if accesskit.DisabledByBundle() {
 		return
 	}
 	library, err := accesskit.Load()
@@ -88,6 +102,9 @@ func (w *window) clearAccessibilityAnnouncements() {
 }
 
 func (w *window) accessibilityPublicationChanged() {
+	if w.accessibility == nil || w.closed {
+		return
+	}
 	w.publishAccessibility = w.accessibility.adapter.Publishes()
 	if w.publishAccessibility {
 		w.accessibility.boundsDirty = true
@@ -128,7 +145,7 @@ func (w *window) accessibilityGeometryChanged() {
 
 func (w *window) syncAccessibilityBounds() {
 	state := w.accessibility
-	if !w.publishAccessibility || !state.boundsDirty {
+	if state == nil || w.closed || !w.publishAccessibility || !state.boundsDirty {
 		return
 	}
 	b, ok := state.adapter.(linuxdesktop.BoundsAdapter)

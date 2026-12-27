@@ -2,6 +2,7 @@ package core
 
 import (
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -377,4 +378,125 @@ func TestPartitionNilKeepAndPredicatePanicSafety(t *testing.T) {
 	if len(gotWithFiles.Files) != 1 || gotWithFiles.Files[0] != pf1 {
 		t.Fatalf("partitionDataPackage(with files) delivered=%+v", gotWithFiles.Files)
 	}
+}
+
+type nanComparableFileHandle struct {
+	_      float64
+	tag    string
+	id     int
+	f32    float32
+	f64    float64
+	c64    complex64
+	c128   complex128
+	arr    [2]float32
+	opt    any
+	nilOpt any
+	closed *atomic.Int32
+}
+
+func (h nanComparableFileHandle) Name() string                       { return h.tag }
+func (h nanComparableFileHandle) MIMEType() string                   { return "text/plain" }
+func (h nanComparableFileHandle) Size() int64                        { return 0 }
+func (h nanComparableFileHandle) Path() string                       { return "" }
+func (h nanComparableFileHandle) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
+func (h nanComparableFileHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
+func (h nanComparableFileHandle) Close() error {
+	if h.closed != nil {
+		h.closed.Add(1)
+	}
+	return nil
+}
+
+func TestOwnershipNaNReflexiveIdentityAndResourceMutateInPlace(t *testing.T) {
+	var closedA, closedB atomic.Int32
+	negZero32 := float32(math.Copysign(0, -1))
+	negZero64 := math.Copysign(0, -1)
+
+	hA1 := nanComparableFileHandle{
+		tag:    "alpha",
+		id:     1,
+		f32:    float32(math.NaN()),
+		f64:    math.NaN(),
+		c64:    complex(float32(math.NaN()), negZero32),
+		c128:   complex(math.NaN(), negZero64),
+		arr:    [2]float32{float32(math.NaN()), 1.5},
+		opt:    math.NaN(),
+		nilOpt: nil,
+		closed: &closedA,
+	}
+	// Identical semantic handle with +0.0 instead of -0.0 and distinct NaN bit payload.
+	hA2 := hA1
+	hA2.c64 = complex(float32(math.NaN()), 0)
+	hA2.c128 = complex(math.NaN(), 0)
+	hA2.f64 = math.Float64frombits(0x7ff8000000000042)
+
+	hB := hA1
+	hB.tag = "beta"
+	hB.f64 = 3.25
+	hB.closed = &closedB
+
+	// Reflexive key & deduplication on dedupFileHandles and DataPackage.Close.
+	k1, ok1 := fileHandleIdentityKey(hA1)
+	k2, ok2 := fileHandleIdentityKey(hA2)
+	k3, ok3 := fileHandleIdentityKey(hB)
+	if !ok1 || !ok2 || !ok3 || k1 != k2 || k1 == k3 {
+		t.Fatalf("NaN reflexive keys failed: ok=(%t,%t,%t) eq12=%t eq13=%t", ok1, ok2, ok3, k1 == k2, k1 == k3)
+	}
+	deduped := dedupFileHandles([]FileHandle{hA1, hA2, hB})
+	if len(deduped) != 2 {
+		t.Fatalf("dedupFileHandles NaN len = %d, want 2", len(deduped))
+	}
+	if err := FilesPackage(hA1, hA2, hB).Close(); err != nil {
+		t.Fatalf("Close NaN package err = %v", err)
+	}
+	if closedA.Load() != 1 || closedB.Load() != 1 {
+		t.Fatalf("NaN duplicate Close counts = (%d,%d), want 1/1", closedA.Load(), closedB.Load())
+	}
+
+	// Cover valueContainsNaN branches for array-only NaN, interface-only NaN, and complex-only NaN.
+	type arrOnlyHandle struct {
+		nanComparableFileHandle
+	}
+	hArrOnly := arrOnlyHandle{nanComparableFileHandle{arr: [2]float32{0, float32(math.NaN())}}}
+	if _, ok := fileHandleIdentityKey(hArrOnly); !ok {
+		t.Fatal("arrOnlyHandle identity key failed")
+	}
+	hCplxOnly := nanComparableFileHandle{c128: complex(1, math.NaN())}
+	if _, ok := fileHandleIdentityKey(hCplxOnly); !ok {
+		t.Fatal("complex-only NaN identity key failed")
+	}
+	hIfaceOnly := nanComparableFileHandle{opt: math.NaN()}
+	if _, ok := fileHandleIdentityKey(hIfaceOnly); !ok {
+		t.Fatal("interface-only NaN identity key failed")
+	}
+
+	// Resource[DataPackage].MutateInPlace preserves unchanged NaN handle without false positive
+	// and still intercepts replacing it with a distinct NaN handle!
+	el, resPtr := mountResHost[int, DataPackage](
+		func(ic *InitContext) *Resource[DataPackage] {
+			return NewResource(
+				ic,
+				func(ReadContext) (int, bool) { return 0, false },
+				func(ResourceContext, int) (DataPackage, error) { return DataPackage{}, nil },
+			)
+		},
+		nil, nil, nil, false,
+	)
+	hc := newAsyncTestHeadless(t, el, nil)
+	res := *resPtr
+	res.Mutate(DataPackage{Text: "orig", Files: []FileHandle{hA1}})
+	res.MutateInPlace(func(p *DataPackage) {
+		p.Text = "edited"
+	})
+	if res.Peek().Data.Text != "edited" {
+		t.Fatalf("MutateInPlace with unchanged NaN handle failed: %q", res.Peek().Data.Text)
+	}
+	if pv := callRecover(func() {
+		res.MutateInPlace(func(p *DataPackage) {
+			p.Files[0] = hB
+		})
+	}); !isUncatchablePanic(pv) {
+		t.Fatalf("MutateInPlace replacing NaN handle must panic uncatchable, got %T (%v)", pv, pv)
+	}
+	hc.Close()
 }

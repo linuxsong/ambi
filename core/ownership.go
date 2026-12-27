@@ -1,7 +1,11 @@
 package core
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -204,6 +208,84 @@ func isNilFileHandle(h FileHandle) bool {
 	}
 }
 
+const (
+	canonicalNaN32Bits uint32 = 0x7fc00001
+	canonicalNaN64Bits uint64 = 0x7ff8000000000001
+)
+
+func writeCanonicalFloat32(buf *bytes.Buffer, f float32) {
+	var bits uint32
+	switch {
+	case math.IsNaN(float64(f)):
+		bits = canonicalNaN32Bits
+	case f == 0:
+		bits = 0
+	default:
+		bits = math.Float32bits(f)
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], bits)
+	buf.Write(b[:])
+}
+
+func writeCanonicalFloat64(buf *bytes.Buffer, f float64) {
+	var bits uint64
+	switch {
+	case math.IsNaN(f):
+		bits = canonicalNaN64Bits
+	case f == 0:
+		bits = 0
+	default:
+		bits = math.Float64bits(f)
+	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], bits)
+	buf.Write(b[:])
+}
+
+func writeCanonicalComparable(buf *bytes.Buffer, rv reflect.Value) {
+	switch rv.Kind() {
+	case reflect.Float32:
+		writeCanonicalFloat32(buf, float32(rv.Float()))
+	case reflect.Float64:
+		writeCanonicalFloat64(buf, rv.Float())
+	case reflect.Complex64:
+		c := rv.Complex()
+		writeCanonicalFloat32(buf, float32(real(c)))
+		writeCanonicalFloat32(buf, float32(imag(c)))
+	case reflect.Complex128:
+		c := rv.Complex()
+		writeCanonicalFloat64(buf, real(c))
+		writeCanonicalFloat64(buf, imag(c))
+	case reflect.String:
+		s := rv.String()
+		_, _ = fmt.Fprintf(buf, "%d:%s;", len(s), s)
+	case reflect.Array:
+		for i := range rv.Len() {
+			writeCanonicalComparable(buf, rv.Index(i))
+		}
+	case reflect.Struct:
+		for sf, fv := range rv.Fields() {
+			if sf.Name == "_" {
+				continue
+			}
+			writeCanonicalComparable(buf, fv)
+		}
+	case reflect.Interface:
+		if rv.IsNil() {
+			buf.WriteByte(0)
+			return
+		}
+		elem := rv.Elem()
+		buf.WriteByte(1)
+		elemTyp := elem.Type().String()
+		_, _ = fmt.Fprintf(buf, "%d:%s;", len(elemTyp), elemTyp)
+		writeCanonicalComparable(buf, elem)
+	default:
+		_, _ = fmt.Fprintf(buf, "%v;", rv)
+	}
+}
+
 func fileHandleIdentityKey(h FileHandle) (fileHandleIdentity, bool) {
 	if isNilFileHandle(h) {
 		return fileHandleIdentity{}, false
@@ -217,6 +299,11 @@ func fileHandleIdentityKey(h FileHandle) (fileHandleIdentity, bool) {
 		return fileHandleIdentity{typ: rv.Type(), ptr: rv.Pointer()}, true
 	}
 	if rv.Comparable() {
+		if valueContainsNaN(rv) {
+			var buf bytes.Buffer
+			writeCanonicalComparable(&buf, rv)
+			return fileHandleIdentity{typ: rv.Type(), val: buf.String()}, true
+		}
 		return fileHandleIdentity{typ: rv.Type(), val: h}, true
 	}
 	return fileHandleIdentity{}, false

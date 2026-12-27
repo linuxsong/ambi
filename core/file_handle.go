@@ -46,10 +46,11 @@ var errInvalidFileHandlePath = fmt.Errorf("%w: invalid file path", ErrInvalidInp
 
 // Seam hooks for deterministic fault/concurrency testing; zero struct overhead.
 var (
-	localFileOpen       = os.Open
-	localFileCreateTemp = os.CreateTemp
-	localFileRename     = os.Rename
-	localFileRemove     = os.Remove
+	localFileOpen        = os.Open
+	localFileCreateTemp  = os.CreateTemp
+	localFileRename      = os.Rename
+	localFileRemove      = os.Remove
+	localFileOnAbortWait func()
 )
 
 type localFileState uint8
@@ -318,8 +319,12 @@ func (w *localStagedWriter) Close() error {
 	switch w.state {
 	case stagedWriterCommitting, stagedWriterAborting:
 		done := w.done
+		st := w.state
 		w.mu.Unlock()
 		f.mu.Unlock()
+		if st == stagedWriterAborting && localFileOnAbortWait != nil {
+			localFileOnAbortWait()
+		}
 		<-done
 		w.mu.Lock()
 		err := w.closeErr

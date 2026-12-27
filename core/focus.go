@@ -1018,7 +1018,11 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 // session is active, invalidating any in-flight asynchronous paste reads.
 // Shared across Window.setActive(false), Window.hide(), and modal panel guards.
 func (w *Window) bumpActiveEditPasteEpoch() {
-	if w == nil || !w.focus.activeEdit.nodeID.Valid() {
+	if w == nil {
+		return
+	}
+	w.async.pasteFIFO.reset()
+	if !w.focus.activeEdit.nodeID.Valid() {
 		return
 	}
 	w.focus.nextPasteEpoch++
@@ -1066,6 +1070,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		f.nextPasteEpoch++
 		nextEpoch = f.nextPasteEpoch
 	}
+	w.async.pasteFIFO.reset()
 	f.activeEdit = activeEditSession{
 		nodeID:     newEditNode,
 		state:      newState,

@@ -468,7 +468,11 @@ func (a *App) attachPlatform(p platform.Platform) {
 		return
 	}
 	a.checkUIThread("App.attachPlatform")
-	if old := a.plat; old != nil {
+	old := a.plat
+	a.clipboard.clearLast()
+	a.clipboard.watcherAttached = false
+	a.plat = p
+	if old != nil {
 		if w, ok := old.(platform.ClipboardWatcher); ok {
 			w.WatchClipboard(nil)
 		}
@@ -476,22 +480,13 @@ func (a *App) attachPlatform(p platform.Platform) {
 			ac.SetClipboardWriteHandler(nil)
 		}
 	}
-	a.clipboard.last = clipboardSnapshot{}
-	a.clipboard.hasLast = false
-	a.clipboard.watcherAttached = false
-	a.plat = p
-	if p == nil {
+	if a.plat != p || p == nil {
 		return
 	}
 	if ac, ok := p.(platform.AsyncClipboard); ok {
 		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
 	}
-	if len(a.clipboard.changeSubs) > 0 {
-		if w, ok := p.(platform.ClipboardWatcher); ok {
-			w.WatchClipboard(a.onPlatformClipboardChanged)
-			a.clipboard.watcherAttached = true
-		}
-	}
+	a.ensureClipboardWatcherAttached()
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.

@@ -319,6 +319,12 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 	stagedPath4b := sw4c.tmpPath
 	abortRemoveEntered := make(chan struct{})
 	abortRemoveRelease := make(chan struct{})
+	abortWaitEntered := make(chan struct{})
+	origAbortWait := localFileOnAbortWait
+	defer func() { localFileOnAbortWait = origAbortWait }()
+	localFileOnAbortWait = func() {
+		close(abortWaitEntered)
+	}
 	localFileRemove = func(name string) error {
 		close(abortRemoveEntered)
 		<-abortRemoveRelease
@@ -329,17 +335,16 @@ func TestLocalFileConcurrentWriterCloseRenameFailAndHandleAbort(t *testing.T) {
 	go func() { h4bCloseDone <- h4b.Close() }()
 	<-abortRemoveEntered
 	go func() { w4cCloseDone <- w4c.Close() }()
-	// Wait for w4c.Close() to contend on stagedWriterAborting and verify it does
-	// NOT return before cleanup completes.
-	for range 16 {
-		runtime.Gosched()
-	}
+	// Deterministic barrier (P2-3): wait until w4c.Close() has entered the
+	// stagedWriterAborting <-done wait rather than relying on scheduling guesses.
+	<-abortWaitEntered
 	select {
 	case err := <-w4cCloseDone:
 		t.Fatalf("w4c.Close returned before staged temp cleanup finished: %v", err)
 	default:
 	}
 	close(abortRemoveRelease)
+	localFileOnAbortWait = origAbortWait
 	if err := <-w4cCloseDone; !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("w4c.Close after abort barrier = %v, want fs.ErrClosed", err)
 	}

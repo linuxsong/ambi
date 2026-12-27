@@ -123,11 +123,39 @@ func (e *taskEntry) releasePending() {
 	}
 }
 
+type asyncPasteResult struct {
+	targetID         NodeID
+	origState        *TextFieldState
+	capturedEpoch    uint64
+	capturedEditRev  uint64
+	capturedFocusSeq uint64
+	pkg              DataPackage
+	err              error
+}
+
+type asyncPasteFIFO struct {
+	nextReqSeq    uint64
+	nextCommitSeq uint64
+	ready         map[uint64]asyncPasteResult
+}
+
+func (f *asyncPasteFIFO) allocSeq() uint64 {
+	f.nextReqSeq++
+	return f.nextReqSeq
+}
+
+func (f *asyncPasteFIFO) reset() {
+	clear(f.ready)
+	f.ready = nil
+	f.nextCommitSeq = f.nextReqSeq + 1
+}
+
 type windowAsyncState struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	tasks            map[taskKey]*taskEntry
 	clipReads        map[uint64]*clipboardReadOp
+	pasteFIFO        asyncPasteFIFO
 	runDepth         int
 	closedAtomic     atomic.Bool
 	countedDrainable bool // guarded by App.postMu
@@ -137,6 +165,9 @@ type windowAsyncState struct {
 func (s *windowAsyncState) init() {
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	if s.pasteFIFO.nextCommitSeq == 0 {
+		s.pasteFIFO.nextCommitSeq = 1
 	}
 }
 
@@ -165,6 +196,7 @@ func (s *windowAsyncState) cancelAllTasks() {
 	}
 	clear(s.clipReads)
 	s.clipReads = nil
+	s.pasteFIFO.reset()
 }
 
 func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {

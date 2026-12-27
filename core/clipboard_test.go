@@ -74,6 +74,7 @@ type stubRichPlatform struct {
 	readCallsRich int
 	holdRead      bool
 	heldDone      func(platform.ClipboardData, error)
+	heldDones     []func(platform.ClipboardData, error)
 	dupReadCb     bool
 	watcher       func()
 	watchSets     int
@@ -107,6 +108,7 @@ func (p *stubRichPlatform) ReadClipboardData(_ platform.ClipboardFormat, done fu
 	p.readCallsRich++
 	if p.holdRead {
 		p.heldDone = done
+		p.heldDones = append(p.heldDones, done)
 		return
 	}
 	done(p.readData, p.readErr)
@@ -828,10 +830,18 @@ func TestClipboardImageActiveSetCleanedAfterSuccessAndDecodeMatrix(t *testing.T)
 		t.Fatalf("expected 1 active image before direct Cancel, got %d", len(app.clipboard.activeImages))
 	}
 	ciDirect.Cancel()
-	// Do NOT release blkDirect.release yet: <-ciDirect.Done() + hc.Settle() MUST
-	// already observe len(activeImages) == 0 deterministically!
+	// Do NOT release blkDirect.release yet: prove deterministically (P2-3) that
+	// activeImages deletion was ALREADY enqueued onto extPosts BEFORE close(ci.done)
+	// by inspecting extPosts.queue and running one synchronous drainExternalPosts().
 	<-ciDirect.Done()
-	hc.Settle()
+	app.postMu.Lock()
+	queuedPosts := len(app.extPosts.queue)
+	app.postMu.Unlock()
+	if queuedPosts == 0 || len(app.clipboard.activeImages) != 1 {
+		close(blkDirect.release)
+		t.Fatalf("expected queued delete before drain: queued=%d active=%d", queuedPosts, len(app.clipboard.activeImages))
+	}
+	app.drainExternalPosts()
 	if len(app.clipboard.activeImages) != 0 || !errors.Is(ciDirect.encodeErr(), ErrCanceled) {
 		close(blkDirect.release)
 		t.Fatalf("direct Cancel leaked activeImages=%d err=%v", len(app.clipboard.activeImages), ciDirect.encodeErr())
@@ -1452,4 +1462,246 @@ func TestHeadlessCoreBridgeClipboard(t *testing.T) {
 	if hc.SettleAsyncClipboardWrite(nil) {
 		t.Fatal("closed SettleAsyncClipboardWrite must return false")
 	}
+}
+
+type reentrantRebindWatchPlatform struct {
+	stubPlainPlatform
+	app         *App
+	nextPlat    platform.Platform
+	onDetach    func()
+	lastWatch   func()
+	detachCount int
+}
+
+func (p *reentrantRebindWatchPlatform) WatchClipboard(onChange func()) {
+	p.lastWatch = onChange
+	if onChange == nil {
+		p.detachCount++
+		if p.onDetach != nil {
+			fn := p.onDetach
+			p.onDetach = nil
+			fn()
+		}
+		return
+	}
+	if p.nextPlat != nil {
+		next := p.nextPlat
+		p.nextPlat = nil
+		p.app.attachPlatform(next)
+	}
+}
+
+func TestClipboardR2ImageCloneRacePanicAndSplitBrainPrevention(t *testing.T) {
+	// 1. P1-1 (-race): Mutating caller RGBA pixels immediately after WriteClipboard
+	//    on BOTH sync and async native mocks has 0 data race and preserves original
+	//    pixels in encoded PNG and read-back snapshots.
+	for _, asyncBackend := range []bool{false, true} {
+		name := "sync"
+		if asyncBackend {
+			name = "async"
+		}
+		t.Run(name+"_image_mutation_race_free", func(t *testing.T) {
+			hc := newAsyncTestHeadless(t, Div(), nil)
+			app := hc.app
+			var rich *stubRichPlatform
+			if asyncBackend {
+				ap := &stubAsyncRichPlatform{}
+				rich = &ap.stubRichPlatform
+				app.attachPlatform(ap)
+			} else {
+				rich = &stubRichPlatform{}
+				app.attachPlatform(rich)
+			}
+
+			src := makeSmallRGBA() // (0,0) = red (255,0,0,255)
+			if err := app.WriteClipboard(ImagePackage(src)); err != nil {
+				t.Fatalf("WriteClipboard image: %v", err)
+			}
+			// Mutate source pixels immediately while background PNG encoding is running!
+			for i := range src.Pix {
+				src.Pix[i] = 0x11
+			}
+			ci, ok := rich.lastWriteData.Image.(*clipboardImage)
+			if !ok || ci == nil {
+				t.Fatalf("expected *clipboardImage pending handle, got %T", rich.lastWriteData.Image)
+			}
+			pngBytes := ci.PNG()
+			if len(pngBytes) == 0 {
+				t.Fatal("expected non-empty PNG bytes")
+			}
+			decImg, err := decodeClipboardImage(pngBytes, "image/png")
+			if err != nil {
+				t.Fatalf("decode PNG: %v", err)
+			}
+			r, g, b, a := decImg.At(0, 0).RGBA()
+			if r>>8 != 255 || g>>8 != 0 || b>>8 != 0 || a>>8 != 255 {
+				t.Fatalf("encoded PNG tainted by caller mutation: rgba=(%d,%d,%d,%d)", r>>8, g>>8, b>>8, a>>8)
+			}
+			if !asyncBackend {
+				var readBack DataPackage
+				app.ReadClipboard(context.Background(), DataFormatImage, func(pkg DataPackage, readErr error) {
+					if readErr != nil {
+						t.Errorf("ReadClipboard err: %v", readErr)
+					}
+					readBack = pkg
+				})
+				hc.Settle()
+				rr, gg, bb, aa := readBack.Image.At(0, 0).RGBA()
+				if rr>>8 != 255 || gg>>8 != 0 || bb>>8 != 0 || aa>>8 != 255 {
+					t.Fatalf("sync read-back tainted by caller mutation: rgba=(%d,%d,%d,%d)", rr>>8, gg>>8, bb>>8, aa>>8)
+				}
+			}
+		})
+	}
+
+	// 2. P1-1: panicAtImage fails cleanly with ErrInvalidInput at ingress across
+	//    headless WriteClipboard, bridge SetClipboardData, and native rich WriteClipboard,
+	//    leaving prior clipboard intact, 0 activeImages, and 0 OS writes.
+	hcPanic := newAsyncTestHeadless(t, Div(), nil)
+	if err := hcPanic.app.WriteClipboard(TextPackage("keep-headless")); err != nil {
+		t.Fatal(err)
+	}
+	if err := hcPanic.app.WriteClipboard(ImagePackage(panicAtImage{rect: image.Rect(0, 0, 2, 2)})); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("headless panicAtImage WriteClipboard = %v, want ErrInvalidInput", err)
+	}
+	if err := hcPanic.SetClipboardData(corebridge.ClipboardDataDTO{Image: panicAtImage{rect: image.Rect(0, 0, 2, 2)}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("bridge panicAtImage SetClipboardData = %v, want ErrInvalidInput", err)
+	}
+	if got := hcPanic.ClipboardData().Text; got != "keep-headless" {
+		t.Fatalf("headless clipboard corrupted after panicAtImage: %q", got)
+	}
+
+	nativePlat := &stubRichPlatform{}
+	hcPanic.app.attachPlatform(nativePlat)
+	if err := hcPanic.app.WriteClipboard(TextPackage("keep-native")); err != nil {
+		t.Fatal(err)
+	}
+	if err := hcPanic.app.WriteClipboard(ImagePackage(panicAtImage{rect: image.Rect(0, 0, 2, 2)})); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("native panicAtImage WriteClipboard = %v, want ErrInvalidInput", err)
+	}
+	if nativePlat.writeDataCall != 0 || len(hcPanic.app.clipboard.activeImages) != 0 || hcPanic.app.clipboard.last.text != "keep-native" {
+		t.Fatalf("native panicAtImage left dirty state: writes=%d active=%d last=%q",
+			nativePlat.writeDataCall, len(hcPanic.app.clipboard.activeImages), hcPanic.app.clipboard.last.text)
+	}
+
+	// 3. P1-2: Pending/failed image encoding never serves stale last.image or split-brain.
+	hcSB := newAsyncTestHeadless(t, Div(), nil)
+	sbPlat := &stubRichPlatform{}
+	hcSB.app.attachPlatform(sbPlat)
+	// First write an image on sync backend.
+	if err := hcSB.app.WriteClipboard(DataPackage{Text: "cap", hasText: true, Image: makeSmallRGBA()}); err != nil {
+		t.Fatal(err)
+	}
+	// Replace lastPendingImg with a controlled in-flight image to test:
+	// (a) encoding still pending -> ReadClipboard(Image) falls back to platform ReadClipboardData.
+	inFlight := &clipboardImage{done: make(chan struct{})}
+	hcSB.app.clipboard.lastPendingImg = inFlight
+	sbPlat.readData = platform.ClipboardData{Text: "cap", HasText: true} // platform reports no image
+	readsBefore := sbPlat.readCallsRich
+	var pendingReadPkg DataPackage
+	hcSB.app.ReadClipboard(context.Background(), DataFormatImage, func(pkg DataPackage, err error) {
+		if err != nil {
+			t.Errorf("pending image fallback read err: %v", err)
+		}
+		pendingReadPkg = pkg
+	})
+	hcSB.Settle()
+	if sbPlat.readCallsRich != readsBefore+1 || pendingReadPkg.Image != nil {
+		t.Fatalf("pending image read did not fall back to platform: reads=%d->%d img=%v", readsBefore, sbPlat.readCallsRich, pendingReadPkg.Image)
+	}
+
+	// (b) Completed-and-successful pending image still allows fast path before UI cleanup drains.
+	doneOK := &clipboardImage{done: make(chan struct{})}
+	doneOK.state.Store(uint32(clipImageDone))
+	close(doneOK.done)
+	hcSB.app.clipboard.lastPendingImg = doneOK
+	readsBefore = sbPlat.readCallsRich
+	var okFastPkg DataPackage
+	hcSB.app.ReadClipboard(context.Background(), DataFormatImage, func(pkg DataPackage, err error) {
+		if err != nil {
+			t.Errorf("completed fast-path read err: %v", err)
+		}
+		okFastPkg = pkg
+	})
+	hcSB.Settle()
+	if sbPlat.readCallsRich != readsBefore || okFastPkg.Image == nil {
+		t.Fatalf("completed image read missed fast path: reads=%d->%d img=%v", readsBefore, sbPlat.readCallsRich, okFastPkg.Image)
+	}
+
+	// (c) Failed/canceled encoding clears last.image and lastPendingImg via onTerminal UI cleanup
+	//     so subsequent ReadClipboard(DataFormatImage) never returns stale image (no split-brain).
+	blkFail := &blockingAtImage{entered: make(chan struct{}), release: make(chan struct{})}
+	ciFail := encodeClipboardImage(hcSB.app, blkFail)
+	<-blkFail.entered
+	hcSB.app.clipboard.last.image = makeSmallRGBA()
+	hcSB.app.clipboard.lastPendingImg = ciFail
+	sbPlat.formats = platform.ClipboardText // platform reports no image
+	ciFail.Cancel()
+	<-ciFail.Done()
+	close(blkFail.release)
+	hcSB.Settle()
+	if hcSB.app.clipboard.last.image != nil || hcSB.app.clipboard.lastPendingImg != nil {
+		t.Fatalf("failed/canceled image did not clear last.image/lastPendingImg: img=%v pending=%v",
+			hcSB.app.clipboard.last.image, hcSB.app.clipboard.lastPendingImg)
+	}
+	var afterFailPkg DataPackage
+	hcSB.app.ReadClipboard(context.Background(), DataFormatImage, func(pkg DataPackage, err error) {
+		if err != nil {
+			t.Errorf("post-fail read err: %v", err)
+		}
+		afterFailPkg = pkg
+	})
+	hcSB.Settle()
+	if afterFailPkg.Image != nil {
+		t.Fatal("ReadClipboard(DataFormatImage) returned stale image after encode failure/cancel")
+	}
+
+	// 4. P2-1: ensureClipboardWatcherAttached handles reentrant rebind and reentrant close cleanly
+	//    without overwriting the new platform's watcherAttached flag.
+	rebindApp := NewApp()
+	defer rebindApp.closeApp()
+	p2 := &stubRichPlatform{}
+	p1 := &reentrantRebindWatchPlatform{app: rebindApp, nextPlat: p2}
+	rebindApp.attachPlatform(p1)
+	unsubRebind := rebindApp.OnClipboardChange(func(DataFormat) {})
+	if p1.lastWatch != nil || p1.detachCount == 0 {
+		t.Fatalf("old platform p1 leaked watcher after reentrant rebind: lastWatch=%t detaches=%d", p1.lastWatch != nil, p1.detachCount)
+	}
+	if p2.watcher == nil || !rebindApp.clipboard.watcherAttached {
+		t.Fatalf("new platform p2 lost watcher after reentrant rebind: watcher=%t attached=%t", p2.watcher != nil, rebindApp.clipboard.watcherAttached)
+	}
+	// Also test attachPlatform reentrant close from WatchClipboard when changeSubs already populated.
+	closeOnAttachApp := NewApp()
+	_ = closeOnAttachApp.OnClipboardChange(func(DataFormat) {})
+	closePlat := &reentrantCloseWatchPlatform{app: closeOnAttachApp}
+	closeOnAttachApp.attachPlatform(closePlat)
+	if closePlat.lastWatch != nil || closePlat.detachCount == 0 {
+		t.Fatalf("attachPlatform reentrant close leaked watcher: lastWatch=%t detaches=%d", closePlat.lastWatch != nil, closePlat.detachCount)
+	}
+	// Also test attachPlatform old.WatchClipboard(nil) reentrantly rebinding to p3 -> a.plat != p early return.
+	p3 := &stubRichPlatform{}
+	pOld := &reentrantRebindWatchPlatform{
+		app: rebindApp,
+		onDetach: func() {
+			rebindApp.attachPlatform(p3)
+		},
+	}
+	rebindApp.attachPlatform(pOld)
+	pSkipped := &stubRichPlatform{}
+	rebindApp.attachPlatform(pSkipped) // pOld.WatchClipboard(nil) rebinds to p3, so pSkipped must not overwrite p3!
+	if rebindApp.plat != p3 || p3.watcher == nil || pSkipped.watcher != nil {
+		t.Fatalf("reentrant detach rebind mismatch: platIsP3=%t p3Watch=%t skippedWatch=%t",
+			rebindApp.plat == p3, p3.watcher != nil, pSkipped.watcher != nil)
+	}
+	unsubRebind()
+
+	// Platform without ClipboardWatcher leaves watcherAttached false cleanly.
+	plainWatchApp := NewApp()
+	defer plainWatchApp.closeApp()
+	plainWatchApp.attachPlatform(&stubPlainPlatform{})
+	unsubPlain := plainWatchApp.OnClipboardChange(func(DataFormat) {})
+	if plainWatchApp.clipboard.watcherAttached {
+		t.Fatal("non-watcher platform must leave watcherAttached=false")
+	}
+	unsubPlain()
 }

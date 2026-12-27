@@ -108,6 +108,19 @@ func cloneClipboardImage(src image.Image) image.Image {
 	return dst
 }
 
+func cloneClipboardImageSafe(src image.Image) (dst image.Image, err error) {
+	if src == nil {
+		return nil, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			dst = nil
+			err = fmt.Errorf("%w: clipboard image read panicked: %v", ErrInvalidInput, r)
+		}
+	}()
+	return cloneClipboardImage(src), nil
+}
+
 func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 	var out DataPackage
 	out.Sensitive = s.sensitive
@@ -145,12 +158,12 @@ func (s clipboardSnapshot) toDataPackage(want DataFormat) DataPackage {
 	return out
 }
 
-func snapshotFromDataPackage(pkg DataPackage, files []clipboardFileEntry) clipboardSnapshot {
+func snapshotFromDataPackageWithClonedImage(pkg DataPackage, files []clipboardFileEntry, clonedImg image.Image) clipboardSnapshot {
 	return clipboardSnapshot{
 		text:      pkg.Text,
 		hasText:   pkg.hasText || pkg.Text != "",
 		html:      pkg.HTML,
-		image:     cloneClipboardImage(pkg.Image),
+		image:     clonedImg,
 		urls:      slices.Clone(pkg.URLs),
 		files:     files,
 		custom:    cloneNonEmptyCustomMap(pkg.Custom),
@@ -462,6 +475,12 @@ func encodeClipboardImage(a *App, img image.Image) *clipboardImage {
 		ci.onTerminal = func(next clipImageState, err error) {
 			a.postExternal(func() {
 				delete(a.clipboard.activeImages, ci)
+				if a.clipboard.lastPendingImg == ci {
+					a.clipboard.lastPendingImg = nil
+					if next != clipImageDone || err != nil {
+						a.clipboard.last.image = nil
+					}
+				}
 			})
 			if next == clipImageDone && err != nil {
 				a.reportBackgroundClipboardError(err, isHeadless)
@@ -793,6 +812,7 @@ type appClipboardState struct {
 	mem             *memClipboard
 	last            clipboardSnapshot
 	hasLast         bool
+	lastPendingImg  *clipboardImage
 	activeImages    map[*clipboardImage]struct{}
 	appReads        map[uint64]*clipboardReadOp
 	nextReadID      uint64
@@ -800,6 +820,28 @@ type appClipboardState struct {
 	changeSubs      []clipChangeSub
 	nextChangeSubID uint64
 	watcherAttached bool
+}
+
+func (c *appClipboardState) clearLast() {
+	c.last = clipboardSnapshot{}
+	c.hasLast = false
+	c.lastPendingImg = nil
+}
+
+func (c *appClipboardState) canServeLastFastPath(want DataFormat) bool {
+	if !c.hasLast {
+		return false
+	}
+	if want&DataFormatImage != 0 && c.lastPendingImg != nil {
+		ci := c.lastPendingImg
+		select {
+		case <-ci.done:
+			return ci.state.Load() == uint32(clipImageDone) && ci.err == nil
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c *appClipboardState) ensureMem(a *App) *memClipboard {
@@ -836,8 +878,7 @@ func (c *appClipboardState) closeAll(a *App) {
 	clear(c.appReads)
 	c.appReads = nil
 	c.changeSubs = nil
-	c.last = clipboardSnapshot{}
-	c.hasLast = false
+	c.clearLast()
 	if c.mem != nil {
 		c.mem.reset()
 	}
@@ -859,8 +900,7 @@ func (a *App) onPlatformClipboardChanged() {
 		return
 	}
 	if cb, ok := a.plat.(platform.Clipboard); ok && !cb.OwnsClipboard() {
-		a.clipboard.last = clipboardSnapshot{}
-		a.clipboard.hasLast = false
+		a.clipboard.clearLast()
 	}
 	a.notifyClipboardChange()
 }
@@ -929,7 +969,11 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 		if err != nil {
 			return err
 		}
-		snap := snapshotFromDataPackage(pkg, fileEntries)
+		clonedImg, err := cloneClipboardImageSafe(pkg.Image)
+		if err != nil {
+			return err
+		}
+		snap := snapshotFromDataPackageWithClonedImage(pkg, fileEntries, clonedImg)
 		settledSync, err := a.clipboard.ensureMem(a).write(snap)
 		if err != nil {
 			return err
@@ -961,6 +1005,7 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) e
 		if !a.isAsyncClipboardBackend() {
 			a.clipboard.last = clipboardSnapshot{text: pkg.Text, hasText: true}
 			a.clipboard.hasLast = true
+			a.clipboard.lastPendingImg = nil
 			a.notifyClipboardChange()
 		}
 		return nil
@@ -969,9 +1014,13 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) e
 	if err != nil {
 		return err
 	}
+	clonedImg, err := cloneClipboardImageSafe(pkg.Image)
+	if err != nil {
+		return err
+	}
 	var ci *clipboardImage
-	if pkg.Image != nil {
-		ci = encodeClipboardImage(a, pkg.Image)
+	if clonedImg != nil {
+		ci = encodeClipboardImage(a, clonedImg)
 	}
 	cd := platform.ClipboardData{
 		Text:      pkg.Text,
@@ -988,8 +1037,9 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, pkg DataPackage) e
 		return err
 	}
 	if !a.isAsyncClipboardBackend() {
-		a.clipboard.last = snapshotFromDataPackage(pkg, fileEntries)
+		a.clipboard.last = snapshotFromDataPackageWithClonedImage(pkg, fileEntries, clonedImg)
 		a.clipboard.hasLast = true
+		a.clipboard.lastPendingImg = ci
 		a.notifyClipboardChange()
 	}
 	return nil
@@ -1018,8 +1068,7 @@ func (a *App) clearClipboardInternal() error {
 			return err
 		}
 		if !a.isAsyncClipboardBackend() {
-			a.clipboard.last = clipboardSnapshot{}
-			a.clipboard.hasLast = false
+			a.clipboard.clearLast()
 			a.notifyClipboardChange()
 		}
 		return nil
@@ -1075,7 +1124,7 @@ func (a *App) startClipboardRead(op *clipboardReadOp) {
 
 	// 2. Native rich clipboard backend.
 	if cb, ok := a.plat.(platform.Clipboard); ok {
-		if !a.isAsyncClipboardBackend() && cb.OwnsClipboard() && a.clipboard.hasLast {
+		if !a.isAsyncClipboardBackend() && cb.OwnsClipboard() && a.clipboard.canServeLastFastPath(op.want) {
 			pkg := a.clipboard.last.toDataPackage(op.want)
 			tok := newInboundOwnership(pkg)
 			defer tok.releaseWith(closeDataPackageIgnoredErr)
@@ -1205,6 +1254,27 @@ func (a *App) ReadClipboard(ctx context.Context, want DataFormat, done func(Data
 	a.startClipboardRead(op)
 }
 
+func (a *App) ensureClipboardWatcherAttached() {
+	if a.plat == nil || a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
+		return
+	}
+	plat := a.plat
+	w, ok := plat.(platform.ClipboardWatcher)
+	if !ok {
+		return
+	}
+	a.clipboard.watcherAttached = true
+	w.WatchClipboard(a.onPlatformClipboardChanged)
+	if a.plat != plat {
+		w.WatchClipboard(nil)
+		return
+	}
+	if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
+		a.clipboard.watcherAttached = false
+		w.WatchClipboard(nil)
+	}
+}
+
 // OnClipboardChange subscribes to clipboard format-change notifications on the
 // UI thread. It inspects formats without reading clipboard content.
 func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
@@ -1217,19 +1287,8 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 	}
 	a.clipboard.nextChangeSubID++
 	id := a.clipboard.nextChangeSubID
-	wasEmpty := len(a.clipboard.changeSubs) == 0
 	a.clipboard.changeSubs = append(a.clipboard.changeSubs, clipChangeSub{id: id, fn: fn})
-	if wasEmpty && a.plat != nil && !a.clipboard.watcherAttached {
-		plat := a.plat
-		if w, ok := plat.(platform.ClipboardWatcher); ok {
-			a.clipboard.watcherAttached = true
-			w.WatchClipboard(a.onPlatformClipboardChanged)
-			if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 || a.plat != plat {
-				a.clipboard.watcherAttached = false
-				w.WatchClipboard(nil)
-			}
-		}
-	}
+	a.ensureClipboardWatcherAttached()
 	var unsubOnce sync.Once
 	return func() {
 		checkWriteAllowed(a, "App.OnClipboardChange.unsubscribe")
@@ -1244,10 +1303,10 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 				}
 			}
 			if len(a.clipboard.changeSubs) == 0 && a.clipboard.watcherAttached {
+				a.clipboard.watcherAttached = false
 				if w, ok := a.plat.(platform.ClipboardWatcher); ok {
 					w.WatchClipboard(nil)
 				}
-				a.clipboard.watcherAttached = false
 			}
 		})
 	}

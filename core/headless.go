@@ -1674,7 +1674,11 @@ func clipboardSnapshotFromBridgeDTO(data corebridge.ClipboardDataDTO) (clipboard
 	if err := validateDataPackage(pkg); err != nil {
 		return clipboardSnapshot{}, err
 	}
-	return snapshotFromDataPackage(pkg, entries), nil
+	clonedImg, err := cloneClipboardImageSafe(pkg.Image)
+	if err != nil {
+		return clipboardSnapshot{}, err
+	}
+	return snapshotFromDataPackageWithClonedImage(pkg, entries, clonedImg), nil
 }
 
 func clipboardSnapshotToBridgeDTO(s clipboardSnapshot) corebridge.ClipboardDataDTO {

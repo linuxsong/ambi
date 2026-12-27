@@ -1510,14 +1510,27 @@ func TestUniformChunkingFallbackAndCrossChunkBindings(t *testing.T) {
 		}
 		dev.mu.Unlock()
 
-		// Offset 65536 (chunk 1) with Size=16 -> alignedBound=256 (16 constants), vp=(8,8) fills (6,6).
+		// Offset 256 inside chunk 0 (cbWidth=65536, cbFirst=16, cbNum=16) exercises
+		// flushDrawState -> ctx1VSSetConstantBuffers1 directly in package coverage.
+		if got := runRenderWithUniform(t, dev, uBuf, tailSize, 256, 16, 8, 8); got[0] < 250 {
+			t.Fatalf("chunk 0 offset=256 draw pixel (6,6)=%v, want red", got)
+		}
+		dev.mu.Lock()
+		if res.cbDirtyMask != 0b10 {
+			dev.mu.Unlock()
+			t.Fatalf("expected only chunk 1 still dirty (0b10), got %b", res.cbDirtyMask)
+		}
+		dev.mu.Unlock()
+
+		// Offset 65536 (chunk 1, cbWidth=256, cbFirst=0, cbNum=16) exercises full-chunk
+		// ctxVSSetConstantBuffers fast path and clears chunk 1 dirty bit.
 		if got := runRenderWithUniform(t, dev, uBuf, tailSize, 65536, 16, 8, 8); got[0] < 250 {
 			t.Fatalf("chunk 1 draw pixel (6,6)=%v, want red", got)
 		}
 		dev.mu.Lock()
-		if res.cbDirtyMask != 0b01 {
+		if res.cbDirtyMask != 0b00 {
 			dev.mu.Unlock()
-			t.Fatalf("expected only chunk 0 still dirty (0b01), got %b", res.cbDirtyMask)
+			t.Fatalf("expected both chunks clean (0b00), got %b", res.cbDirtyMask)
 		}
 		dev.mu.Unlock()
 
@@ -2113,6 +2126,12 @@ func TestPipelineValidationFixesAndUnusedSlot(t *testing.T) {
 		Format: webgpu.TextureFormatR8Unorm, SourceFactor: webgpu.BlendFactorSourceAlpha,
 		WriteMask: webgpu.ColorWriteAll | 0x10,
 	}, expectAtlas, pl)
+	okDescErr := validatePipelineDesc(webgpu.RenderPipelineDescriptor{
+		VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
+		ArrayStride: expectAtlas.stride, Attributes: attrs,
+		Format: webgpu.TextureFormatR8Unorm, SourceFactor: webgpu.BlendFactorSourceAlpha,
+		WriteMask: webgpu.ColorWriteAll,
+	}, expectAtlas, pl)
 	pipe := dev.buildPipelineLocked(webgpu.RenderPipelineDescriptor{
 		Label: "atlas_unused_rtv", Layout: plH, VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
 		ArrayStride: expectAtlas.stride, Attributes: attrs,
@@ -2122,6 +2141,9 @@ func TestPipelineValidationFixesAndUnusedSlot(t *testing.T) {
 	dev.mu.Unlock()
 	if badMaskErr == nil || !strings.Contains(badMaskErr.Error(), "WriteMask") {
 		t.Fatalf("expected WriteMask high-bit error, got %v", badMaskErr)
+	}
+	if okDescErr != nil {
+		t.Fatalf("expected valid WriteMask validatePipelineDesc ok, got %v", okDescErr)
 	}
 	if pipe == 0 {
 		t.Fatalf("buildPipelineLocked(fs_atlas with extra unused (0,1) + Float tex) failed: %v", dev.Fault())

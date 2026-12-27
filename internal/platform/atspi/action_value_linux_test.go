@@ -247,13 +247,13 @@ func TestPropertiesSetValueNoSIGABRTAndQueueProgress(t *testing.T) {
 	if _, err := em.DecodeArguments(nil, "", &exitedBad, exitedBad.Body); dbusErrName(err) != errUnknownObject {
 		t.Fatalf("errMethod exited non-float64 err = %s, want UnknownObject", err)
 	}
-	// handleValueCurrentSet when resolveNode fails: float64 -> nil, non-float64 -> InvalidArgs.
+	// handleValueCurrentSet when resolveNode fails: float64 -> nil (D4603), non-float64 -> UnknownObject.
 	goneObj := routedObject{router: router, path: "/org/a11y/atspi/accessible/e99/999", kind: pathWindowNode, winEpoch: 99, nodeID: 999}
 	if _, err := router.handlePropertiesSet(goneObj, callEnvelope{body: []any{valueIface, "CurrentValue", dbus.MakeVariant(1.0)}}); err != nil {
 		t.Fatalf("exited handleValueCurrentSet(f64) err = %v, want nil", err)
 	}
-	if _, err := router.handlePropertiesSet(goneObj, callEnvelope{body: []any{valueIface, "CurrentValue", dbus.MakeVariant("bad")}}); dbusErrName(err) != errInvalidArgs {
-		t.Fatalf("exited handleValueCurrentSet(non-f64) err = %s, want InvalidArgs", err)
+	if _, err := router.handlePropertiesSet(goneObj, callEnvelope{body: []any{valueIface, "CurrentValue", dbus.MakeVariant("bad")}}); dbusErrName(err) != errUnknownObject {
+		t.Fatalf("exited handleValueCurrentSet(non-f64) err = %s, want UnknownObject", err)
 	}
 	// Stale routedObject.ifaces after snapshot drops Value interface returns UnknownInterface.
 	noValWin := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{plainBtn}}

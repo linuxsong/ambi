@@ -56,16 +56,17 @@ func isSelectableMember(n *platform.AXNode, pctx treeParentCtx) bool {
 }
 
 func resolveNodeLive(n *platform.AXNode, parent liveContext) liveContext {
+	atomic := parent.atomic || n.LiveAtomic
 	if n.Live == "off" {
-		return liveContext{atomic: n.LiveAtomic}
+		return liveContext{hasLive: true, mode: "off", atomic: atomic}
 	}
 	if eff := axplan.EffectiveLive(n); eff != "" {
-		return liveContext{hasLive: true, mode: eff, atomic: n.LiveAtomic}
+		return liveContext{hasLive: true, mode: eff, atomic: atomic}
 	}
 	return liveContext{
 		hasLive: parent.hasLive,
 		mode:    parent.mode,
-		atomic:  parent.atomic || n.LiveAtomic,
+		atomic:  atomic,
 	}
 }
 
@@ -248,17 +249,12 @@ func buildAttrs(n *platform.AXNode, xmlRole string, pctx treeParentCtx, nodeLive
 
 func appendLiveAttrs(attrs []attrKV, n *platform.AXNode, nodeLive liveContext) []attrKV {
 	if n.Live == "off" {
-		attrs = append(attrs,
-			attrKV{key: "live", value: "off"},
-			attrKV{key: "container-live", value: "off"},
-		)
-	} else {
-		if eff := axplan.EffectiveLive(n); eff != "" {
-			attrs = append(attrs, attrKV{key: "live", value: eff})
-		}
-		if nodeLive.hasLive {
-			attrs = append(attrs, attrKV{key: "container-live", value: nodeLive.mode})
-		}
+		attrs = append(attrs, attrKV{key: "live", value: "off"})
+	} else if eff := axplan.EffectiveLive(n); eff != "" {
+		attrs = append(attrs, attrKV{key: "live", value: eff})
+	}
+	if nodeLive.hasLive {
+		attrs = append(attrs, attrKV{key: "container-live", value: nodeLive.mode})
 	}
 	if n.LiveAtomic {
 		attrs = append(attrs, attrKV{key: "atomic", value: "true"})

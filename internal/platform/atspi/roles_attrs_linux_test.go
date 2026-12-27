@@ -548,6 +548,9 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 				{ID: "offZone", Role: "status", Live: "off", Checked: -1, Children: []*platform.AXNode{
 					{ID: "inOff", Role: "statictext", Label: "Quiet", Checked: -1},
 				}},
+				{ID: "alertPolite", Role: "group", Live: "polite", Checked: -1, Children: []*platform.AXNode{
+					{ID: "alertPoliteKid", Role: "statictext", Label: "Nested", Checked: -1},
+				}},
 			}},
 			{ID: "politeRoot", Role: "group", Live: "polite", Checked: -1, Children: []*platform.AXNode{
 				{ID: "politeAtomic", Role: "group", LiveAtomic: true, Checked: -1, Children: []*platform.AXNode{
@@ -680,25 +683,45 @@ func TestActiveDescendantLiveOffAndSwitchStates(t *testing.T) {
 	if _, hasLive := attrValue(inAlert, "live"); hasLive {
 		t.Fatal("non-live descendant should only expose container-live")
 	}
-	// Explicit live=off emits live:off & container-live:off and truncates descendants.
-	for _, n := range []*pubNode{offZone, findPubByID(ws, "politeOff")} {
+	// Explicit live=off emits live:off and propagates container-live:off to descendants (Core-AAM 1.2).
+	// container-atomic inherits orthogonally across nested live boundaries (alertBox -> offZone / alertPolite -> kids).
+	politeOff := findPubByID(ws, "politeOff")
+	politeOffKid := findPubByID(ws, "politeOffKid")
+	for _, n := range []*pubNode{offZone, politeOff} {
 		if v, ok := attrValue(n, "live"); !ok || v != "off" {
 			t.Fatalf("explicit live=off node %s live = (%q, %v), want off", n.accessibleID, v, ok)
 		}
 		if v, ok := attrValue(n, "container-live"); !ok || v != "off" {
 			t.Fatalf("explicit live=off node %s container-live = (%q, %v), want off", n.accessibleID, v, ok)
 		}
-		for _, k := range []string{"atomic", "container-atomic"} {
-			if _, ok := attrValue(n, k); ok {
-				t.Fatalf("explicit live=off node %s leaked %s", n.accessibleID, k)
-			}
+		if _, ok := attrValue(n, "atomic"); ok {
+			t.Fatalf("explicit live=off node %s unexpectedly emitted atomic", n.accessibleID)
 		}
 	}
-	for _, n := range []*pubNode{inOff, findPubByID(ws, "politeOffKid")} {
-		for _, k := range []string{"live", "atomic", "container-live", "container-atomic"} {
-			if _, ok := attrValue(n, k); ok {
-				t.Fatalf("descendant %s under live=off leaked %s", n.accessibleID, k)
-			}
+	for _, n := range []*pubNode{inOff, politeOffKid} {
+		if _, ok := attrValue(n, "live"); ok {
+			t.Fatalf("descendant %s under live=off unexpectedly emitted live", n.accessibleID)
+		}
+		if v, ok := attrValue(n, "container-live"); !ok || v != "off" {
+			t.Fatalf("descendant %s under live=off container-live = (%q, %v), want off", n.accessibleID, v, ok)
+		}
+		if _, ok := attrValue(n, "atomic"); ok {
+			t.Fatalf("descendant %s under live=off unexpectedly emitted atomic", n.accessibleID)
+		}
+	}
+	for _, n := range []*pubNode{offZone, inOff, findPubByID(ws, "alertPolite"), findPubByID(ws, "alertPoliteKid")} {
+		if v, ok := attrValue(n, "container-atomic"); !ok || v != "true" {
+			t.Fatalf("node %s under atomic alertBox container-atomic = (%q, %v), want true", n.accessibleID, v, ok)
+		}
+	}
+	for _, id := range []string{"alertPolite", "alertPoliteKid"} {
+		if v, ok := attrValue(findPubByID(ws, id), "container-live"); !ok || v != "polite" {
+			t.Fatalf("%s container-live = (%q, %v), want polite", id, v, ok)
+		}
+	}
+	for _, n := range []*pubNode{politeOff, politeOffKid} {
+		if _, ok := attrValue(n, "container-atomic"); ok {
+			t.Fatalf("node %s without atomic ancestor leaked container-atomic", n.accessibleID)
 		}
 	}
 	// Decoupled LiveAtomic: true works with Live=="" standalone and under polite ancestor.

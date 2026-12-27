@@ -3,7 +3,6 @@ package text
 import (
 	"iter"
 	"math/bits"
-	"sort"
 	"unicode/utf8"
 )
 
@@ -396,11 +395,29 @@ func (b *Blocks) Paragraph(k int) (p *Paragraph, start int, top float32) {
 	return blk.p, blk.start, float32(blk.top)
 }
 
+// emptyVirtualLine holds sentinel lines for Blocks.Caret on the virtual empty
+// line after a trailing line break (0: LTR, 1: RTL). Callers' shift callbacks
+// must treat the *Line argument as read-only (matching Blocks' line ownership
+// contract) and must not rely on pointer identity across calls.
+var emptyVirtualLine = [2]Line{
+	{RightToLeft: false},
+	{RightToLeft: true},
+}
+
 // ParagraphAt returns the paragraph holding byte offset i: the one whose
 // bytes (separator included) contain i, the last one for the end of the
 // text.
 func (b *Blocks) ParagraphAt(i int) int {
-	return max(0, sort.Search(len(b.paras), func(k int) bool { return b.paras[k].start > i })-1)
+	lo, hi := 0, len(b.paras)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if b.paras[m].start > i {
+			hi = m
+		} else {
+			lo = m + 1
+		}
+	}
+	return max(0, lo-1)
 }
 
 // ParagraphAtY returns the paragraph whose box contains y (from the top of
@@ -412,7 +429,16 @@ func (b *Blocks) ParagraphAtY(y float32) int {
 	if y >= b.Height() {
 		return len(b.paras)
 	}
-	return max(0, sort.Search(len(b.paras), func(k int) bool { return float32(b.paras[k].top) > y })-1)
+	lo, hi := 0, len(b.paras)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if float32(b.paras[m].top) > y {
+			hi = m
+		} else {
+			lo = m + 1
+		}
+	}
+	return max(0, lo-1)
 }
 
 // LineAtY returns the line whose box contains y (from the top of the
@@ -495,12 +521,17 @@ func (b *Blocks) LineOf(i int, a Affinity) (k, line int, virtual bool) {
 
 // Caret returns the position of the caret at byte offset i with affinity
 // a, from the text origin: shift (nil: none) places each line, as for
-// alignment; it gets the virtual empty line as a Line with only
-// RightToLeft set.
+// alignment; it gets the virtual empty line as a read-only sentinel Line with
+// only RightToLeft set. Callers must not modify the *Line argument or rely on
+// its pointer identity across calls.
 func (b *Blocks) Caret(i int, a Affinity, shift func(*Line) float32) (x, y float32) {
 	k, li, virtual := b.LineOf(i, a)
 	if virtual {
-		return shiftOf(shift, &Line{RightToLeft: b.EmptyRightToLeft()}), b.Height()
+		vl := &emptyVirtualLine[0]
+		if b.EmptyRightToLeft() {
+			vl = &emptyVirtualLine[1]
+		}
+		return shiftOf(shift, vl), b.Height()
 	}
 	blk := &b.paras[k]
 	l := &blk.p.Lines[li]

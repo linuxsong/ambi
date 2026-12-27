@@ -1,6 +1,8 @@
 package text
 
 import (
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -855,5 +857,121 @@ func TestWordCursorLargeStrideLinearComplexityAndEquivalence(t *testing.T) {
 	withCut := strings.Repeat("a", 2000) + " " + strings.Repeat("b", 2000)
 	if pos, _, scanned := wordWindowStartMeasured(withCut, 3500, 1025); pos != 2001 || scanned > 600 {
 		t.Fatalf("large jump with safe cut > minPos: pos=%d scanned=%d, want pos=2001 scanned<=600", pos, scanned)
+	}
+}
+
+func TestWordOfficial18CorpusAndNewCodepoints(t *testing.T) {
+	// Unicode 18.0.0 Arabic ALetter pair (U+10ED9 U+10EDA) stays one word [0, 8).
+	const u18Pair = "\U00010ED9\U00010EDA"
+	if a, b, w := WordAt(u18Pair, 0); !w || a != 0 || b != len(u18Pair) {
+		t.Fatalf("WordAt(U+10ED9 U+10EDA) = (%d, %d, %v), want (0, 8, true)", a, b, w)
+	}
+
+	modDir := typesettingModuleDir(t)
+	cases := parseUnicodeBreakCorpus(t, filepath.Join(modDir, "segmenter", "test", "WordBreakTest.txt"))
+	if len(cases) != 1944 {
+		t.Fatalf("WordBreakTest count = %d, want 1944", len(cases))
+	}
+	for i, tc := range cases {
+		var got []int
+		var st wordParserState
+		scanSegmentsForward(tc.str, 0, st, func(a, _ int, _ bool) bool {
+			got = append(got, a)
+			return false
+		})
+		got = append(got, len(tc.str))
+		if !slices.Equal(got, tc.bounds) {
+			t.Fatalf("case %d (%q): word segments = %v, want %v", i, tc.str, got, tc.bounds)
+		}
+	}
+}
+
+func TestWordWindowGraphemeCutAndScanChains(t *testing.T) {
+	if simpleWordCut("\r\n", 1) {
+		t.Fatal("simpleWordCut accepted CRLF boundary")
+	}
+
+	// End-to-end window scans with Thai/Lao Sara Am (WB=Other/wbCJKWord, GB=SpacingMark)
+	// legitimately penetrate isWordWindowSafeCut and trigger wordWindowGraphemeCut's
+	// 2-rune rejection path under unified Unicode 18.0.0 tables.
+	for _, s := range []string{
+		"ก" + strings.Repeat("ำ", wordWindowBytes) + "文",
+		"あ" + strings.Repeat("ำ", wordWindowBytes+1) + "文",
+		"ก" + strings.Repeat("\u0EB3", wordWindowBytes) + "文",
+	} {
+		target := len(s) - len("文")
+		ws, _ := wordWindowStart(s, target, 0)
+		if ws != 0 {
+			t.Fatalf("wordWindowStart(%q..., %d) = %d, want 0 (must not split GB9a chain)", s[:12], target, ws)
+		}
+		if a, b, w := WordAt(s, 0); !w || a != 0 || b != target {
+			t.Fatalf("WordAt chain = (%d, %d, %v), want (0, %d, true)", a, b, w, target)
+		}
+	}
+
+	// Direct white-box checks covering all 7 stateful grapheme left classes plus
+	// GB9a rejection and clean Thai-consonant separation.
+	statefulLeft := []rune{0x0301, 0x200C, 0x094D, 0x1CF5, 0x200D, 0x0600, 0x1F1FA}
+	for _, r := range statefulLeft {
+		s := string(r) + "x"
+		if wordWindowGraphemeCut(s, utf8.RuneLen(r), utf8.RuneLen(r)) {
+			t.Errorf("wordWindowGraphemeCut allowed stateful left %U", r)
+		}
+	}
+	if wordWindowGraphemeCut("ก\u0E33", len("ก"), len("ก")) {
+		t.Error("wordWindowGraphemeCut allowed splitting GB9a Sara Am")
+	}
+	if !wordWindowGraphemeCut("กข", len("ก"), len("ก")) {
+		t.Error("wordWindowGraphemeCut rejected clean non-stateful boundary")
+	}
+
+	// Stateful chains crossing word-break boundaries inside scanWordUnits must
+	// never split a grapheme cluster because gState is preserved across breaks.
+	chains := []string{
+		"\x00\u094D\u0915",
+		"\U0001F600\U0001F600\u0308\u200D\U0001F600",
+		"\U0001F1FA\U0001F1F8\U0001F1EC\U0001F1E7",
+		"\U0001F1FA\u0308\U0001F1F8\U0001F1EC",
+		"a\u0301\x00\u094D\u0915b",
+	}
+	for _, s := range chains {
+		bounds := GraphemeBoundaries(s)
+		for i := 0; i < len(s); {
+			a, b, _ := WordAt(s, i)
+			if a != i || b <= i || !slices.Contains(bounds, b) {
+				t.Fatalf("chain %q: WordAt(%d) = [%d, %d) splits grapheme bounds %v", s, i, a, b, bounds)
+			}
+			i = b
+		}
+	}
+}
+
+func TestWordZeroAllocs(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("testing.AllocsPerRun not representative under js/wasm")
+	}
+	samples := []string{
+		"don't 3.14 foo_bar हिन्दी 你好 👩‍💻 🇯🇵🇨🇳 שלום",
+		strings.Repeat("alpha ", 220) + "👩‍💻 " + strings.Repeat("beta ", 220),
+		"ก" + strings.Repeat("ำ", wordWindowBytes+10) + "文",
+		strings.Repeat("က္", wordWindowBytes+10) + "က文",
+	}
+	for i, s := range samples {
+		mid := len(s) / 2
+		for mid > 0 && !utf8.RuneStart(s[mid]) {
+			mid--
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _, _ = WordAt(s, mid) }); a != 0 {
+			t.Errorf("sample %d: WordAt allocs = %v, want 0", i, a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _, _ = WordAround(s, mid) }); a != 0 {
+			t.Errorf("sample %d: WordAround allocs = %v, want 0", i, a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _ = NextWordEnd(s, mid) }); a != 0 {
+			t.Errorf("sample %d: NextWordEnd allocs = %v, want 0", i, a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _ = PrevWordStart(s, mid) }); a != 0 {
+			t.Errorf("sample %d: PrevWordStart allocs = %v, want 0", i, a)
+		}
 	}
 }

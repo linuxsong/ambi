@@ -204,6 +204,7 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	rich           *richTextCold
 }
 
 type eachSlotKey struct {

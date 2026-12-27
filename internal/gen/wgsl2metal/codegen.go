@@ -66,13 +66,13 @@ type parsedMSLEntry struct {
 }
 
 var (
-	mslEntryHeaderRE = regexp.MustCompile(`(?m)^(vertex|fragment)\s+[A-Za-z0-9_:]+\s+([A-Za-z0-9_]+)\s*\(([^;{}]*)\)\s*\{`)
+	mslEntryHeaderRE = regexp.MustCompile(`(?m)^[ \t]*(vertex|fragment)\s+[A-Za-z0-9_:]+\s+([A-Za-z0-9_]+)\s*\(([^;{}]*)\)\s*\{`)
 	mslSlotAttrRE    = regexp.MustCompile(`\[\[\s*(buffer|texture|sampler)\s*\(\s*(\d+)\s*\)\s*\]\]`)
 	mslStageInRE     = regexp.MustCompile(`\[\[\s*stage_in\s*\]\]`)
-	mslCornerFuncRE  = regexp.MustCompile(`(?ms)^metal::float2\s+corner\s*\(([^;{}]*)\)\s*\{(.*?)\n\}`)
+	mslCornerFuncRE  = regexp.MustCompile(`(?ms)^[ \t]*metal::float2\s+corner\s*\(([^;{}]*)\)\s*\{(.*?)\n[ \t]*\}`)
 	mslCornerRefRE   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{\{`)
-	mslStructDeclRE  = regexp.MustCompile(`(?m)^struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
-	mslFloat2ArrRE   = regexp.MustCompile(`(?m)^struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\s*metal::float2\s+inner\[(\d+)\]\s*;\s*\}`)
+	mslStructDeclRE  = regexp.MustCompile(`(?m)^[ \t]*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
+	mslFloat2ArrRE   = regexp.MustCompile(`(?m)^[ \t]*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\s*metal::float2\s+inner\[(\d+)\]\s*;\s*\}`)
 )
 
 type generatedAssets struct {
@@ -338,11 +338,16 @@ func validateMSLStructure(repo *extractedRepo, msl []byte, table map[bindingPair
 }
 
 // stripMSLComments removes // line comments and /* ... */ block comments while
-// preserving newline boundaries so line-anchored declarations remain accurate.
+// preserving string/char literals, newline boundaries, and token-separating
+// whitespace for single-line block comments.
 func stripMSLComments(src string) (string, error) {
 	var b strings.Builder
 	b.Grow(len(src))
 	for i := 0; i < len(src); {
+		if src[i] == '"' || src[i] == '\'' {
+			i = copyMSLLiteral(&b, src, i)
+			continue
+		}
 		if src[i] == '/' && i+1 < len(src) {
 			next, err := skipMSLComment(&b, src, i)
 			if err != nil {
@@ -357,6 +362,24 @@ func stripMSLComments(src string) (string, error) {
 		i++
 	}
 	return b.String(), nil
+}
+
+func copyMSLLiteral(b *strings.Builder, src string, start int) int {
+	quote := src[start]
+	b.WriteByte(quote)
+	for i := start + 1; i < len(src); i++ {
+		ch := src[i]
+		b.WriteByte(ch)
+		if ch == '\\' && i+1 < len(src) {
+			i++
+			b.WriteByte(src[i])
+			continue
+		}
+		if ch == quote {
+			return i + 1
+		}
+	}
+	return len(src)
 }
 
 func skipMSLComment(b *strings.Builder, src string, start int) (int, error) {
@@ -374,10 +397,15 @@ func skipMSLComment(b *strings.Builder, src string, start int) (int, error) {
 			return 0, errors.New("unterminated block comment in MSL")
 		}
 		commentBody := src[start+2 : start+2+end]
+		hasNewline := false
 		for j := 0; j < len(commentBody); j++ {
 			if commentBody[j] == '\n' {
 				b.WriteByte('\n')
+				hasNewline = true
 			}
+		}
+		if !hasNewline {
+			b.WriteByte(' ')
 		}
 		return start + 2 + end + 2, nil
 	default:

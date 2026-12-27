@@ -25,6 +25,9 @@ const (
 
 func main() {
 	if err := runCLI(os.Args[1:], defaultToolRunner()); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "wgsl2metal: %v\n", err)
 		os.Exit(1)
 	}

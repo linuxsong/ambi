@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -504,8 +505,14 @@ func TestValidateMSLStructureErrors(t *testing.T) {
 	}
 
 	t.Run("comment_decoys_and_whitespace_variants_pass", func(t *testing.T) {
-		decoy := src + `
-// vertex void vs_fake(constant Viewport& v [[buffer(1)]]) {
+		// Append // [[buffer(1)]] to a real entry parameter line so validation
+		// must fail if line comments are not stripped.
+		decoy := strings.Replace(src,
+			", constant Viewport& viewport [[buffer(0)]]",
+			", constant Viewport& viewport [[buffer(0)]] // [[buffer(1)]]", 1)
+		// Single-line block comment between tokens must collapse to a space.
+		decoy = strings.Replace(decoy, "vertex vs_quadOutput vs_quad(", "vertex/*c*/vs_quadOutput vs_quad(", 1)
+		decoy += `
 /*
 fragment void fs_fake() {}
 metal::float2 corner(uint i) {
@@ -513,14 +520,27 @@ metal::float2 corner(uint i) {
 }
 struct type_6 { metal::float2 inner[9]; };
 */
+constant char decoy_quote[] = "a /* b \" // c \\";
+constant char decoy_char = '\'';
 vertex void vs_forward_decl(uint i); // forward decl with semicolon must not swallow next declaration
-`
+// trailing comment without newline`
 		withSpaces := strings.ReplaceAll(decoy, "[[buffer(0)]]", "[[ buffer ( 0 ) ]]")
 		withSpaces = strings.ReplaceAll(withSpaces, "[[texture(0)]]", "[[ texture ( 0 ) ]]")
 		withSpaces = strings.ReplaceAll(withSpaces, "[[sampler(0)]]", "[[ sampler ( 0 ) ]]")
 		withSpaces = strings.ReplaceAll(withSpaces, "[[stage_in]]", "[[ stage_in ]]")
 		if err := validateMSLStructure(repo, []byte(withSpaces), metalBindingTable); err != nil {
 			t.Fatalf("comment decoys / whitespace variants unexpectedly rejected: %v", err)
+		}
+	})
+
+	t.Run("strip_msl_comments_lexical_edges", func(t *testing.T) {
+		got, err := stripMSLComments("vertex/*c*/Ret\nconst char* s = \"a /* b \\\" // c \\\\\"; // drop\nconst char q = '\\'';\n// eof")
+		if err != nil {
+			t.Fatalf("stripMSLComments failed: %v", err)
+		}
+		want := "vertex Ret\nconst char* s = \"a /* b \\\" // c \\\\\"; \nconst char q = '\\'';\n"
+		if got != want {
+			t.Fatalf("stripMSLComments:\n got: %q\nwant: %q", got, want)
 		}
 	})
 
@@ -533,10 +553,10 @@ vertex void vs_forward_decl(uint i); // forward decl with semicolon must not swa
 		}
 	})
 
-	t.Run("non_line_start_decl_ignored", func(t *testing.T) {
-		mut := src + "\nstatic int dummy = 0; fragment void fs_inline() {}\n"
-		if err := validateMSLStructure(repo, []byte(mut), metalBindingTable); err != nil {
-			t.Fatalf("non-line-start token unexpectedly parsed as entry point: %v", err)
+	t.Run("block_comment_before_extra_entry_rejected", func(t *testing.T) {
+		mut := src + "\n/* doc */ fragment void fs_extra() {}\n"
+		if err := validateMSLStructure(repo, []byte(mut), metalBindingTable); err == nil || !strings.Contains(err.Error(), "MSL entry point count = 14, want 13") {
+			t.Fatalf("expected leading block-commented extra entry rejection, got %v", err)
 		}
 	})
 
@@ -549,12 +569,48 @@ vertex void vs_forward_decl(uint i); // forward decl with semicolon must not swa
 }
 
 func TestRunWithOptionsAndDriftErrors(t *testing.T) {
-	t.Run("cli_unexpected_positional_args", func(t *testing.T) {
+	t.Run("cli_flags_and_positional_args", func(t *testing.T) {
+		if err := runCLI([]string{"-h"}, defaultToolRunner()); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("expected flag.ErrHelp for -h, got %v", err)
+		}
+		if err := runCLI([]string{"-unknown-flag"}, defaultToolRunner()); err == nil {
+			t.Fatal("expected parse error for unknown flag")
+		}
 		if err := runCLI([]string{"-check", "extra-arg"}, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "unexpected positional argument") {
 			t.Fatalf("expected unexpected positional argument error, got %v", err)
 		}
 		if err := runCLI([]string{"-root", "../../..", "-check"}, defaultToolRunner()); err != nil {
 			t.Fatalf("runCLI -check failed: %v", err)
+		}
+	})
+
+	t.Run("write_root_file_errors_and_cleanup", func(t *testing.T) {
+		tmp := t.TempDir()
+		root, err := os.OpenRoot(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+
+		if err := writeRootFile(root, "missing-dir/target.metal", []byte("x")); err == nil || !strings.Contains(err.Error(), "create temp") {
+			t.Fatalf("expected create temp error for missing parent dir, got %v", err)
+		}
+
+		dirTarget := filepath.Join(tmp, "existing-dir")
+		if err := os.Mkdir(dirTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRootFile(root, "existing-dir", []byte("x")); err == nil || !strings.Contains(err.Error(), "rename") {
+			t.Fatalf("expected rename error when target is a directory, got %v", err)
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Fatalf("leftover temp file after failed rename: %s", e.Name())
+			}
 		}
 	})
 

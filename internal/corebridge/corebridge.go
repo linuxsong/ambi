@@ -72,3 +72,13 @@ func isNilInstance(v any) bool {
 		return false
 	}
 }
+
+// DeliverSecondInstance forwards a secondary-instance payload to app if its
+// AppHandle implements ActivationBridge. Nil and typed-nil values return false.
+func DeliverSecondInstance(app any, payload SecondInstancePayload) bool {
+	ab, ok := AppBridge(app).(ActivationBridge)
+	if !ok || isNilInstance(ab) {
+		return false
+	}
+	return ab.DeliverSecondInstance(payload)
+}

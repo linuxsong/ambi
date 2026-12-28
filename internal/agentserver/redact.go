@@ -41,7 +41,8 @@ func cloneInlineSemantics(spans []corebridge.AgentInlineSemanticSpan) []agent.In
 }
 
 // toAgentNode converts a corebridge.AgentNodeSnapshot into an agent.Node,
-// copying all 40 fields while strictly enforcing secret and privacy redaction.
+// copying all 42 wire fields and consuming the 2 internal privacy provenance
+// flags while strictly enforcing secret and privacy redaction.
 func toAgentNode(src *corebridge.AgentNodeSnapshot, redactPrivate bool) *agent.Node {
 	return convertAgentNode(src, redactPrivate, false)
 }
@@ -90,6 +91,8 @@ func convertAgentNode(src *corebridge.AgentNodeSnapshot, redactPrivate, parentPr
 		Actions:         slices.Clone(src.Actions),
 		Options:         cloneOptions(src.Options),
 		InlineSemantics: cloneInlineSemantics(src.InlineSemantics),
+		LabelledBy:      slices.Clone(src.LabelledBy),
+		DescribedBy:     slices.Clone(src.DescribedBy),
 	}
 
 	// Secure password fields never report plaintext value to any session (D2-Q2).
@@ -111,7 +114,16 @@ func convertAgentNode(src *corebridge.AgentNodeSnapshot, redactPrivate, parentPr
 			dst.Max = nil
 			dst.Options = nil
 			dst.InlineSemantics = nil
-		} else if dst.Role == "webview" {
+		} else {
+			if src.LabelDerivedPrivate {
+				dst.Label = ""
+				dst.InlineSemantics = nil
+			}
+			if src.DescriptionDerivedPrivate {
+				dst.Description = ""
+			}
+		}
+		if dst.Role == "webview" {
 			dst.Value = ""
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -51,6 +52,7 @@ type Window struct {
 	focus           focusState
 	timers          timerQueue
 	async           windowAsyncState
+	share           *windowShareState
 	closeSelf       func()
 	errLedger       errorLedger
 	mountedActions  map[string]windowAction
@@ -585,6 +587,13 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	if cfg.App == nil {
 		app = NewApp()
 		ownsApp = true
+		if cfg.Identity != (corebridge.AppIdentityDTO{}) {
+			app.ensureSysOps().identity = AppIdentity{
+				ID:      cfg.Identity.ID,
+				Name:    cfg.Identity.Name,
+				Version: cfg.Identity.Version,
+			}
+		}
 	} else {
 		typed, ok := cfg.App.(*App)
 		if !ok || typed == nil {
@@ -717,6 +726,11 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
+	if app != nil {
+		closePanic = mergePanic(closePanic, callRecover(func() {
+			app.cancelSystemOpsByWindow(win, closeOwnedApp || !app.canAcceptWindow())
+		}))
+	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
@@ -1490,7 +1504,8 @@ func (hc *headlessCore) hasPendingAsyncWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0
+	s := hc.app.sysOps.Load()
+	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0 || (s != nil && s.pendingOps.Load() > 0)
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {
@@ -1945,6 +1960,340 @@ func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
 		return false
 	}
 	return hc.app.clipboard.mem.settleAsyncWrite(err)
+}
+
+func fromBridgeCapabilitySupport(v uint8) CapabilitySupport {
+	switch v {
+	case uint8(CapabilitySupported):
+		return CapabilitySupported
+	case uint8(CapabilityRequiresPackage):
+		return CapabilityRequiresPackage
+	default:
+		return CapabilityUnsupported
+	}
+}
+
+func fromBridgeActivationKind(v uint8) (ActivationKind, bool) {
+	if v > uint8(ActivationSecondInstance) {
+		return ActivationLaunch, false
+	}
+	switch v {
+	case uint8(ActivationReopen):
+		return ActivationReopen, true
+	case uint8(ActivationFiles):
+		return ActivationFiles, true
+	case uint8(ActivationURL):
+		return ActivationURL, true
+	case uint8(ActivationNotification):
+		return ActivationNotification, true
+	case uint8(ActivationShortcut):
+		return ActivationShortcut, true
+	case uint8(ActivationSecondInstance):
+		return ActivationSecondInstance, true
+	default:
+		return ActivationLaunch, true
+	}
+}
+
+func toBridgeNotificationUrgency(u NotificationUrgency) uint8 {
+	switch u {
+	case NotificationUrgencyNormal:
+		return uint8(NotificationUrgencyNormal)
+	case NotificationUrgencyCritical:
+		return uint8(NotificationUrgencyCritical)
+	default:
+		return uint8(NotificationUrgencyLow)
+	}
+}
+
+func toBridgeNotificationPresentation(p NotificationPresentation) uint8 {
+	switch p {
+	case NotificationPresentationBanner:
+		return uint8(NotificationPresentationBanner)
+	case NotificationPresentationSilent:
+		return uint8(NotificationPresentationSilent)
+	default:
+		return uint8(NotificationPresentationDefault)
+	}
+}
+
+func fromBridgePermissionKind(v uint8) PermissionKind {
+	switch v {
+	case uint8(PermissionNotifications):
+		return PermissionNotifications
+	default:
+		return PermissionKind(v)
+	}
+}
+
+func fromBridgePermissionStatus(v uint8) PermissionStatus {
+	switch v {
+	case uint8(PermissionNotDetermined):
+		return PermissionNotDetermined
+	case uint8(PermissionGranted):
+		return PermissionGranted
+	case uint8(PermissionDenied):
+		return PermissionDenied
+	case uint8(PermissionUnsupported):
+		return PermissionUnsupported
+	default:
+		return PermissionUnknown
+	}
+}
+
+func (hc *headlessCore) checkHeadlessAsyncWriteAllowed(op string) bool {
+	if hc == nil {
+		return false
+	}
+	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), op)
+	return !hc.isClosed() && hc.app != nil && hc.app.canAcceptWindow()
+}
+
+func (hc *headlessCore) checkHeadlessAsyncReadAllowed(op string) bool {
+	if hc == nil {
+		return false
+	}
+	checkPeekAllowed(hc.app, op)
+	return !hc.isClosed() && hc.app != nil
+}
+
+func (hc *headlessCore) SetShareSupport(support uint8) {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.SetShareSupport") {
+		return
+	}
+	hc.app.ensureSysOps().ensureHeadlessAsync().shareSupport = fromBridgeCapabilitySupport(support)
+}
+
+func (hc *headlessCore) OpenedTargets() []corebridge.OpenedTargetDTO {
+	if !hc.checkHeadlessAsyncReadAllowed("Headless.OpenedTargets") {
+		return nil
+	}
+	s := hc.app.sysOps.Load()
+	if s == nil || s.headlessAsync == nil || len(s.headlessAsync.openedTargets) == 0 {
+		return nil
+	}
+	src := s.headlessAsync.openedTargets
+	out := make([]corebridge.OpenedTargetDTO, len(src))
+	for i := range src {
+		rec := &src[i]
+		dto := corebridge.OpenedTargetDTO{
+			Kind: rec.kind,
+			URL:  rec.url,
+			Path: rec.path,
+		}
+		if rec.kind == "share" {
+			data := corebridge.ClipboardDataDTO{
+				Text:    rec.text,
+				HasText: rec.hasText,
+				HTML:    rec.html,
+				Image:   cloneClipboardImage(rec.image),
+				URLs:    slices.Clone(rec.urls),
+			}
+			if len(rec.files) > 0 {
+				data.Files = make([]corebridge.ClipboardFileDTO, len(rec.files))
+				for j, f := range rec.files {
+					data.Files[j] = corebridge.ClipboardFileDTO{
+						Path:     f.path,
+						Name:     f.name,
+						MIMEType: f.mimeType,
+						Data:     slices.Clone(f.data),
+					}
+				}
+			}
+			dto.Data = data
+		}
+		out[i] = dto
+	}
+	return out
+}
+
+func (hc *headlessCore) ClearOpenedTargets() {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.ClearOpenedTargets") {
+		return
+	}
+	if s := hc.app.sysOps.Load(); s != nil && s.headlessAsync != nil {
+		s.headlessAsync.clearOpenedTargets()
+	}
+}
+
+func (hc *headlessCore) Activate(dto corebridge.ActivationEventDTO) bool {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.Activate") {
+		return false
+	}
+	kind, ok := fromBridgeActivationKind(dto.Kind)
+	if !ok {
+		return false
+	}
+	var files []FileHandle
+	if len(dto.Files) > 0 {
+		files = make([]FileHandle, 0, len(dto.Files))
+		for _, raw := range dto.Files {
+			fh, ok := raw.(FileHandle)
+			if !ok || isNilFileHandle(fh) {
+				return false
+			}
+			files = append(files, fh)
+		}
+	}
+	ev := ActivationEvent{
+		Kind:              kind,
+		HasVisibleWindows: dto.HasVisibleWindows,
+		URL:               dto.URL,
+		ShortcutID:        dto.ShortcutID,
+		Arguments:         slices.Clone(dto.Arguments),
+		WorkingDirectory:  dto.WorkingDirectory,
+		ActivationToken:   dto.ActivationToken,
+	}
+	if dto.Notification != nil {
+		ev.Notification = &NotificationResponse{
+			ID:        dto.Notification.ID,
+			ActionID:  dto.Notification.ActionID,
+			InputText: dto.Notification.InputText,
+			Dismissed: dto.Notification.Dismissed,
+		}
+	}
+	return hc.app.enqueueActivation(ev, files, nil)
+}
+
+func (hc *headlessCore) Notifications() []corebridge.NotificationDTO {
+	if !hc.checkHeadlessAsyncReadAllowed("Headless.Notifications") {
+		return nil
+	}
+	s := hc.app.sysOps.Load()
+	if s == nil || s.headlessAsync == nil || len(s.headlessAsync.activeNotifs) == 0 {
+		return nil
+	}
+	src := s.headlessAsync.activeNotifs
+	out := make([]corebridge.NotificationDTO, len(src))
+	for i := range src {
+		rec := &src[i]
+		var acts []corebridge.NotificationActionDTO
+		if len(rec.actions) > 0 {
+			acts = make([]corebridge.NotificationActionDTO, len(rec.actions))
+			for j, a := range rec.actions {
+				acts[j] = corebridge.NotificationActionDTO{
+					ID:                   a.ID,
+					Label:                a.Label,
+					TextInputPlaceholder: a.TextInputPlaceholder,
+					Destructive:          a.Destructive,
+				}
+			}
+		}
+		out[i] = corebridge.NotificationDTO{
+			ID:           rec.id,
+			Title:        rec.title,
+			Body:         rec.body,
+			Subtitle:     rec.subtitle,
+			Group:        rec.group,
+			Urgency:      toBridgeNotificationUrgency(rec.urgency),
+			Presentation: toBridgeNotificationPresentation(rec.presentation),
+			Silent:       rec.silent,
+			Sound:        rec.sound,
+			Icon:         cloneClipboardImage(rec.icon),
+			Actions:      acts,
+		}
+	}
+	return out
+}
+
+func (hc *headlessCore) ClearNotifications() {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.ClearNotifications") {
+		return
+	}
+	if s := hc.app.sysOps.Load(); s != nil && s.headlessAsync != nil {
+		s.headlessAsync.clearNotifications()
+	}
+}
+
+func (hc *headlessCore) triggerNotificationAction(op, id, actionID, inputText string) {
+	if !hc.checkHeadlessAsyncWriteAllowed(op) {
+		return
+	}
+	if strings.TrimSpace(id) == "" || containsNUL(id, actionID, inputText) {
+		return
+	}
+	if s := hc.app.sysOps.Load(); s != nil {
+		hc.app.cancelPendingNotification(s, id)
+		if s.headlessAsync != nil {
+			s.headlessAsync.removeNotification(id)
+		}
+	}
+	hc.app.enqueueActivation(ActivationEvent{
+		Kind: ActivationNotification,
+		Notification: &NotificationResponse{
+			ID:        id,
+			ActionID:  actionID,
+			InputText: inputText,
+		},
+	}, nil, nil)
+}
+
+func (hc *headlessCore) ClickNotification(id string) {
+	hc.triggerNotificationAction("Headless.ClickNotification", id, "", "")
+}
+
+func (hc *headlessCore) TriggerNotificationAction(id, actionID, inputText string) {
+	hc.triggerNotificationAction("Headless.TriggerNotificationAction", id, actionID, inputText)
+}
+
+func (hc *headlessCore) DismissNotificationEvent(id string) {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.DismissNotificationEvent") {
+		return
+	}
+	if strings.TrimSpace(id) == "" || containsNUL(id) {
+		return
+	}
+	if s := hc.app.sysOps.Load(); s != nil {
+		hc.app.cancelPendingNotification(s, id)
+		if s.headlessAsync != nil {
+			s.headlessAsync.removeNotification(id)
+		}
+	}
+	hc.app.enqueueActivation(ActivationEvent{
+		Kind: ActivationNotification,
+		Notification: &NotificationResponse{
+			ID:        id,
+			Dismissed: true,
+		},
+	}, nil, nil)
+}
+
+func (hc *headlessCore) SetPermissionStatus(kind, status uint8) {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.SetPermissionStatus") {
+		return
+	}
+	hc.app.ensureSysOps().ensureHeadlessAsync().setPermissionStatus(
+		fromBridgePermissionKind(kind),
+		fromBridgePermissionStatus(status),
+	)
+}
+
+func (hc *headlessCore) SetPermissionRequestResult(kind, status uint8) {
+	if !hc.checkHeadlessAsyncWriteAllowed("Headless.SetPermissionRequestResult") {
+		return
+	}
+	hc.app.ensureSysOps().ensureHeadlessAsync().setPermissionRequestResult(
+		fromBridgePermissionKind(kind),
+		fromBridgePermissionStatus(status),
+	)
+}
+
+func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
+	if !hc.checkHeadlessAsyncReadAllowed("Headless.PermissionSettingsOpened") {
+		return nil
+	}
+	s := hc.app.sysOps.Load()
+	if s == nil || s.headlessAsync == nil || len(s.headlessAsync.settingsOpened) == 0 {
+		return nil
+	}
+	src := s.headlessAsync.settingsOpened
+	out := make([]uint8, len(src))
+	// OpenPermissionSettings only records valid PermissionKind values
+	// (currently PermissionNotifications == 0); emit the explicit wire code.
+	for i := range src {
+		out[i] = uint8(PermissionNotifications)
+	}
+	return out
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

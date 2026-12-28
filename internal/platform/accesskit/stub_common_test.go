@@ -8,6 +8,8 @@ func stubCommonProcedures(p *procedures) {
 	p.nodeNew = func(role) uintptr { return 0x7003 }
 	p.addAction = func(uintptr, action) {}
 	p.setActiveDescendant = func(uintptr, uint64) {}
+	p.setLabelledBy = func(uintptr, uintptr, *uint64) {}
+	p.setDescribedBy = func(uintptr, uintptr, *uint64) {}
 	p.setRowCount = func(uintptr, uintptr) {}
 	p.setRowIndex = func(uintptr, uintptr) {}
 	p.setColumnIndex = func(uintptr, uintptr) {}

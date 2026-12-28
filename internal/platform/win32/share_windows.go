@@ -148,11 +148,16 @@ func errCodeFromError(err error) uintptr {
 type winSharePrepared struct {
 	title        string
 	text         string
+	hasText      bool
 	htmlFormat   string
 	webURI       uintptr // agile Windows.Foundation.Uri
 	storageItems []uintptr
 	bitmapRef    uintptr // agile RandomAccessStreamReference
 	onRelease    func()  // test hook invoked after releasing COM references
+}
+
+func (p *winSharePrepared) hasShareText() bool {
+	return p.hasText || p.text != ""
 }
 
 func (p *winSharePrepared) release() {
@@ -238,6 +243,11 @@ func shareLinkAndText(text string, urls []string) (string, string) {
 	return link, body.String()
 }
 
+func buildWinShareText(text string, hasText bool, urls []string) (link, body string, outHasText bool) {
+	link, body = shareLinkAndText(text, urls)
+	return link, body, hasText || body != ""
+}
+
 // prepareWinRTSharePayload creates the agile WinRT objects of the share
 // payload on a worker thread and attaches them to s before leaving the WinRT
 // MTA apartment so late releases on canceled sessions still run under COM.
@@ -251,7 +261,7 @@ func prepareWinRTSharePayload(d platform.ClipboardData, s *winShareSession) (boo
 		case <-ctx.Done():
 			return false, platform.ErrCanceled
 		}
-		if len(pngBytes) == 0 && d.Text == "" && d.HTML == "" && len(d.URLs) == 0 && len(d.Files) == 0 {
+		if len(pngBytes) == 0 && !d.HasText && d.Text == "" && d.HTML == "" && len(d.URLs) == 0 && len(d.Files) == 0 {
 			return false, errors.New("win32: Share image could not be encoded")
 		}
 	}
@@ -265,10 +275,11 @@ func prepareWinRTSharePayload(d platform.ClipboardData, s *winShareSession) (boo
 	}
 	defer releaseWinRT()
 
-	link, text := shareLinkAndText(d.Text, d.URLs)
+	link, text, hasText := buildWinShareText(d.Text, d.HasText, d.URLs)
 	prep := &winSharePrepared{
-		title: deriveShareTitle(d),
-		text:  text,
+		title:   deriveShareTitle(d),
+		text:    text,
+		hasText: hasText,
 	}
 	ok := false
 	defer func() {
@@ -580,7 +591,7 @@ func populateDataPackage(pkg uintptr, prep *winSharePrepared) error {
 		return hresultError("IDataPackagePropertySet.put_Title", hr)
 	}
 
-	if prep.text != "" {
+	if prep.hasShareText() {
 		hsText, err := newHString(prep.text)
 		if err != nil {
 			return err

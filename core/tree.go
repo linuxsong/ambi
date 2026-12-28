@@ -1621,6 +1621,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			t.win.timers.cancelByOwner(n.id)
 			t.win.timers.cancelInternalByOwner(n.id)
 			t.win.async.cancelByOwner(n.id)
+			t.win.app.cancelSystemOpsByOwner(t.win, n.id)
 		}
 	}
 	delete(t.sem.relationHosts, n.id)

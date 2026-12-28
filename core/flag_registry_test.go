@@ -204,6 +204,20 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		}
 	})
 
+	t.Run("style set[1] paintRare bits including sFocusRing", func(t *testing.T) {
+		t.Parallel()
+		if sFocusRing != 1<<41 {
+			t.Fatalf("sFocusRing = %#x, want %#x", sFocusRing, uint64(1<<41))
+		}
+		if sElevation != 1<<47 {
+			t.Fatalf("sElevation = %#x, want %#x", sElevation, uint64(1<<47))
+		}
+		wantPaintRare := sShadow | sRadiusLogical | sFocusRing | sElevation
+		if paintRareBits != wantPaintRare {
+			t.Fatalf("paintRareBits = %#x, want %#x", paintRareBits, wantPaintRare)
+		}
+	})
+
 	t.Run("nodeKind iota order", func(t *testing.T) {
 		t.Parallel()
 		kinds := []struct {

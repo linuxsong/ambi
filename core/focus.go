@@ -1110,12 +1110,16 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 }
 
 func focusRingVisibleFor(n *RenderNode, th *Theme, focusVisible bool) bool {
-	return n != nil &&
-		n.flags&flagHasFocus != 0 &&
-		focusVisible &&
-		!n.bounds.Empty() &&
-		th != nil &&
-		th.Focus.Resolve(th).A > 0
+	if n == nil ||
+		n.flags&flagHasFocus == 0 ||
+		!focusVisible ||
+		n.bounds.Empty() ||
+		th == nil ||
+		th.Focus.Resolve(th).A <= 0 {
+		return false
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	return !rs.focusRingHidden()
 }
 
 func (p *framePipeline) focusVisible() bool {

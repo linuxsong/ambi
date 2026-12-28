@@ -53,3 +53,30 @@ func TestControlFlowEmptyPathsZeroAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleSlotZeroAllocs(t *testing.T) {
+	leaf := &stubElem{tag: "leaf"}
+	var typedNil *stubNilElem
+	wrappedEmpty := WithID("e", emptySlotSingleton)
+	wrappedLeaf := WithID("k", leaf)
+
+	cases := []struct {
+		name string
+		el   Element
+	}{
+		{"nil", nil},
+		{"typed-nil", typedNil},
+		{"emptySlotSingleton", emptySlotSingleton},
+		{"wrapped empty", wrappedEmpty},
+		{"valid leaf", leaf},
+		{"wrapped leaf", wrappedLeaf},
+	}
+	for _, tc := range cases {
+		allocs := testing.AllocsPerRun(100, func() {
+			_, _ = SingleSlot(tc.el)
+		})
+		if allocs != 0 {
+			t.Fatalf("SingleSlot(%s) allocated %v allocs/op, want 0", tc.name, allocs)
+		}
+	}
+}

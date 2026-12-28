@@ -195,8 +195,8 @@ func TestStyleHotStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(resolvedStyle{}); got != 312 {
 		t.Fatalf("sizeof(resolvedStyle) = %d, want 312", got)
 	}
-	if got := unsafe.Sizeof(paintRareStyle{}); got > 64 {
-		t.Fatalf("sizeof(paintRareStyle) = %d, want <= 64", got)
+	if got := unsafe.Sizeof(paintRareStyle{}); got != 56 {
+		t.Fatalf("sizeof(paintRareStyle) = %d, want 56", got)
 	}
 	if got := unsafe.Sizeof(Easing{}); got != 8 {
 		t.Fatalf("sizeof(Easing) = %d, want 8", got)

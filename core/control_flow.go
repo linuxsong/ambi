@@ -302,30 +302,51 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 	}
 }
 
-// unwrapSingleSlot validates a single-element slot by stepping through branchSlot,
-// singleSlotGuard, and transparentWrapper layers without stripping the outer shell.
-// Multi-element control flow returns errMultiElementInSingleSlot, and nesting past
-// maxFlowDepth returns errMaxFlowDepthExceeded.
-func unwrapSingleSlot(el Element) (resolved Element, hasContent bool, err error) {
+type singleSlotInfo struct {
+	hasContent bool
+	seenGuard  bool
+	err        error
+}
+
+func inspectSingleSlot(el Element) singleSlotInfo {
 	cur := el
+	seenGuard := false
 	for depth := 0; ; depth++ {
 		if isEmptyElement(cur) {
-			return nil, false, nil
+			return singleSlotInfo{seenGuard: seenGuard}
+		}
+		if _, isGuard := cur.(*singleSlotGuard); isGuard {
+			seenGuard = true
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {
-				return nil, false, errMaxFlowDepthExceeded
+				return singleSlotInfo{seenGuard: seenGuard, err: errMaxFlowDepthExceeded}
 			}
 			cur = next
 			continue
 		}
 		switch cur.(type) {
 		case *fragmentElement, eachReconcileTarget:
-			return nil, false, errMultiElementInSingleSlot
+			return singleSlotInfo{seenGuard: seenGuard, err: errMultiElementInSingleSlot}
 		default:
-			return el, true, nil
+			return singleSlotInfo{hasContent: true, seenGuard: seenGuard}
 		}
 	}
+}
+
+// unwrapSingleSlot validates a single-element slot by stepping through branchSlot,
+// singleSlotGuard, and transparentWrapper layers without stripping the outer shell.
+// Multi-element control flow returns errMultiElementInSingleSlot, and nesting past
+// maxFlowDepth returns errMaxFlowDepthExceeded.
+func unwrapSingleSlot(el Element) (resolved Element, hasContent bool, err error) {
+	info := inspectSingleSlot(el)
+	if info.err != nil {
+		return nil, false, info.err
+	}
+	if !info.hasContent {
+		return nil, false, nil
+	}
+	return el, true, nil
 }
 
 // hasNonEmptyChild reports whether children contains any effective non-empty element,

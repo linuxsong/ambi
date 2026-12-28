@@ -892,3 +892,101 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 		t.Fatalf("expected only child quad when Theme.Focus alpha=0, got %d", len(sc2.Quads))
 	}
 }
+
+func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
+	t.Parallel()
+
+	hideRing := NewState(true)
+	overrideShow := NewState(false)
+	boxRef := NewRef()
+	edState := NewTextFieldState("secret")
+	edHide := NewState(false)
+	edRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                240,
+		Height:               160,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			styles := []Style{NewStyle().Width(100).Height(30).Background(ColorSurface).Build()}
+			if hideRing.Get(cx) {
+				styles = append(styles, NewStyle().FocusRing(false).Build())
+			}
+			if overrideShow.Get(cx) {
+				styles = append(styles, NewStyle().FocusRing(true).Build())
+			}
+			edStyle := NewStyle().Width(100).Height(30).Build()
+			if edHide.Get(cx) {
+				edStyle = NewStyle().Width(100).Height(30).FocusRing(false).Build()
+			}
+			return Column(
+				Div().ID("box").Ref(boxRef).Focusable(true).Private().Style(styles...),
+				EditableText(EditableTextSpec{State: edState}).ID("ed").Ref(edRef).Style(edStyle),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	// Keyboard Tab focuses "box" and turns focusVisible=true.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
+	hc.Frame()
+	tree := hc.win.pipeline.tree
+	boxNode := tree.arena.resolve(boxRef.NodeID())
+	if boxNode == nil || boxNode.flags&flagHasFocus == 0 || !hc.win.focus.focusVisible {
+		t.Fatalf("box must stay focusable with FocusRing(false): node=%v focusVisible=%v", boxNode, hc.win.focus.focusVisible)
+	}
+	if boxNode.inkBounds != boxNode.bounds {
+		t.Fatalf("FocusRing(false) expanded inkBounds: ink=%+v bounds=%+v", boxNode.inkBounds, boxNode.bounds)
+	}
+	scHidden := hc.win.pipeline.render.presentedScene()
+	wantExpanded := toSceneRect(expandRect(boxNode.bounds, focusRingWidth))
+	for _, q := range scHidden.Quads {
+		if q.Bounds == wantExpanded {
+			t.Fatalf("FocusRing(false) emitted expanded focus-ring or private mask quad: %+v", q)
+		}
+	}
+
+	// Override with FocusRing(true): restores ring quad, expanded inkBounds, and private rounded mask quad.
+	overrideShow.Set(true)
+	hc.Frame()
+	if boxNode.inkBounds == boxNode.bounds {
+		t.Fatalf("FocusRing(true) override did not expand inkBounds: %+v", boxNode.inkBounds)
+	}
+	scShown := hc.win.pipeline.render.presentedScene()
+	foundRingQuad := false
+	foundPrivateMaskQuad := false
+	for _, q := range scShown.Quads {
+		if q.Bounds == wantExpanded && q.BorderWidth == focusRingWidth {
+			foundRingQuad = true
+		}
+		if q.Bounds == wantExpanded && q.BorderWidth == 0 && q.Fill == (scene.Color{}) {
+			foundPrivateMaskQuad = true
+		}
+	}
+	if !foundRingQuad || !foundPrivateMaskQuad {
+		t.Fatalf("FocusRing(true) override missing ring/private mask quads: ring=%v mask=%v", foundRingQuad, foundPrivateMaskQuad)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after FocusRing toggle failed: %v", err)
+	}
+
+	// Tab moves to EditableText: default has focus ring, explicit FocusRing(false) suppresses it.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
+	hc.Frame()
+	edNode := tree.arena.resolve(edRef.NodeID())
+	if edNode == nil || edNode.flags&flagHasFocus == 0 {
+		t.Fatal("Tab did not advance focus from FocusRing(false) node to EditableText")
+	}
+	if !focusRingVisibleFor(edNode, hc.app.Theme(), hc.win.focus.focusVisible) {
+		t.Fatal("EditableText must show focus ring by default")
+	}
+	edHide.Set(true)
+	hc.Frame()
+	if focusRingVisibleFor(edNode, hc.app.Theme(), hc.win.focus.focusVisible) {
+		t.Fatal("EditableText with FocusRing(false) must hide focus ring")
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after EditableText FocusRing(false) failed: %v", err)
+	}
+}

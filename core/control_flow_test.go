@@ -738,3 +738,107 @@ func TestMixFlowBranchFragmentAndKey(t *testing.T) {
 		t.Fatalf("mixFlowKey collided on same-prefix unequal-length keys")
 	}
 }
+
+func TestSingleSlotNormalizationAndGuard(t *testing.T) {
+	t.Parallel()
+	leaf := &stubElem{tag: "leaf"}
+	var typedNil *stubNilElem
+
+	// 1. Empty slots normalize to (emptySlotSingleton, false).
+	for _, em := range []Element{
+		nil,
+		typedNil,
+		emptySlotSingleton,
+		When(false, leaf),
+		IfElse(true, nil, leaf),
+		WithID("e", emptySlotSingleton),
+		&singleSlotGuard{child: nil},
+	} {
+		got, ok := SingleSlot(em)
+		if ok || got != emptySlotSingleton {
+			t.Fatalf("SingleSlot(%#v) = (%#v, %v), want (emptySlotSingleton, false)", em, got, ok)
+		}
+	}
+
+	// 2. Valid single elements are returned unchanged with ok=true.
+	for _, valid := range []Element{
+		leaf,
+		WithID("k", leaf),
+		IfElse(true, leaf, nil),
+		wrapMixedDepth(leaf, maxFlowDepth-1),
+		wrapMixedDepth(leaf, maxFlowDepth),
+	} {
+		got, ok := SingleSlot(valid)
+		if !ok || got != valid {
+			t.Fatalf("SingleSlot(valid %T) = (%#v, %v), want original element", valid, got, ok)
+		}
+	}
+
+	// 3. Multi-element control flow returns guarded element and never stacks redundant guards across WithID.
+	frag := Fragment(leaf)
+	g1, ok := SingleSlot(frag)
+	if !ok {
+		t.Fatal("SingleSlot(Fragment) must return ok=true with guard")
+	}
+	if _, isGuard := g1.(*singleSlotGuard); !isGuard {
+		t.Fatalf("SingleSlot(Fragment) returned %T, want *singleSlotGuard", g1)
+	}
+	cur := WithID("x", g1)
+	for range 10 {
+		next, ok := SingleSlot(cur)
+		if !ok || next != cur {
+			t.Fatalf("SingleSlot stacked redundant guard over WithID(singleSlotGuard): got %T", next)
+		}
+		cur = next
+	}
+
+	// 4. Depth boundaries: maxFlowDepth+1 returns guarded element that reports errMaxFlowDepthExceeded.
+	tooDeep := wrapMixedDepth(leaf, maxFlowDepth+1)
+	gDeep, ok := SingleSlot(tooDeep)
+	if !ok {
+		t.Fatal("SingleSlot(maxFlowDepth+1) must return guarded element with ok=true")
+	}
+	if _, isGuard := gDeep.(*singleSlotGuard); !isGuard {
+		t.Fatalf("SingleSlot(maxFlowDepth+1) returned %T, want *singleSlotGuard", gDeep)
+	}
+
+	// 5. Reconciling guarded multi-element and depth-overflow slots deterministically panics with sentinel errors.
+	pipe1 := newFramePipeline(newTreeStore(NewApp()), nil)
+	if pv := callRecover(func() { pipe1.runSyncFrame(Div(g1), 100, 100, 1) }); pv == nil {
+		t.Fatal("reconciling SingleSlot(Fragment) did not report errMultiElementInSingleSlot")
+	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMultiElementInSingleSlot) {
+		t.Fatalf("reconciling SingleSlot(Fragment) panic = %#v, want errMultiElementInSingleSlot", pv)
+	}
+	pipe2 := newFramePipeline(newTreeStore(NewApp()), nil)
+	if pv := callRecover(func() { pipe2.runSyncFrame(Div(gDeep), 100, 100, 1) }); pv == nil {
+		t.Fatal("reconciling SingleSlot(maxFlowDepth+1) did not report errMaxFlowDepthExceeded")
+	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMaxFlowDepthExceeded) {
+		t.Fatalf("reconciling SingleSlot(maxFlowDepth+1) panic = %#v, want errMaxFlowDepthExceeded", pv)
+	}
+
+	// 6. Exercise unwrapNoopSingleSlot via WithControlSize(ControlSizeInherit, ...) across empty/single/multi
+	// and unwrapSingleSlot across all 4 outcomes (empty, single, Fragment, maxFlowDepth+1).
+	if got := WithControlSize(ControlSizeInherit, nil); got != emptySlotSingleton {
+		t.Fatalf("WithControlSize(Inherit, nil) = %#v, want emptySlotSingleton", got)
+	}
+	if got := WithControlSize(ControlSizeInherit, leaf); got != leaf {
+		t.Fatalf("WithControlSize(Inherit, leaf) = %#v, want leaf", got)
+	}
+	if got := WithControlSize(ControlSizeInherit, Fragment(leaf)); got == nil {
+		t.Fatal("WithControlSize(Inherit, Fragment) returned nil")
+	} else if _, ok := got.(*singleSlotGuard); !ok {
+		t.Fatalf("WithControlSize(Inherit, Fragment) = %T, want *singleSlotGuard", got)
+	}
+	if r, has, err := unwrapSingleSlot(nil); err != nil || has || r != nil {
+		t.Fatalf("unwrapSingleSlot(nil) = (%v,%v,%v)", r, has, err)
+	}
+	if r, has, err := unwrapSingleSlot(leaf); err != nil || !has || r != leaf {
+		t.Fatalf("unwrapSingleSlot(leaf) = (%v,%v,%v)", r, has, err)
+	}
+	if _, _, err := unwrapSingleSlot(Fragment(leaf)); !errors.Is(err, errMultiElementInSingleSlot) {
+		t.Fatalf("unwrapSingleSlot(Fragment) err = %v", err)
+	}
+	if _, _, err := unwrapSingleSlot(tooDeep); !errors.Is(err, errMaxFlowDepthExceeded) {
+		t.Fatalf("unwrapSingleSlot(maxFlowDepth+1) err = %v", err)
+	}
+}

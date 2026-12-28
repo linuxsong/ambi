@@ -166,7 +166,7 @@ func TestPreferencesNormalizeThemeForPrefsColdSetThemeAndScaleRange(t *testing.T
 		}
 		dark := defaultSystemPreferences()
 		dark.Appearance = AppearanceDark
-		app.applySystemPreferences(dark, platform.MotionFull, true)
+		app.applySystemPreferences(dark, true)
 		if *app.Theme() != *LightTheme() {
 			t.Fatal("OS dark preference overwrote locked customTheme")
 		}
@@ -200,7 +200,7 @@ func TestPreferencesNormalizeThemeForPrefsColdSetThemeAndScaleRange(t *testing.T
 
 		prefs := defaultSystemPreferences()
 		prefs.TextScale = 2.0
-		app.applySystemPreferences(prefs, platform.MotionFull, false)
+		app.applySystemPreferences(prefs, false)
 
 		checkRange := func(minIn, maxIn, wantLo, wantHi, wantEff float32) {
 			t.Helper()
@@ -268,7 +268,7 @@ func TestPreferencesNormalizeThemeForPrefsColdSetThemeAndScaleRange(t *testing.T
 			FullKeyboardAccess:  false,
 			ScreenReaderActive:  true,
 		}
-		app.applySystemPreferences(prefs, platform.MotionWithoutMovement, false)
+		app.applySystemPreferences(prefs, false)
 		app.SetTextScaleRange(0.5, 1.5)
 
 		offCx := &Cx{app: app, offline: &offlineNodeCtx{targetID: 1}}
@@ -357,7 +357,7 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		prefs := defaultSystemPreferences()
 		prefs.DragThreshold = 20
 		prefs.DoubleClickInterval = 150 * time.Millisecond
-		app.applySystemPreferences(prefs, platform.MotionFull, false)
+		app.applySystemPreferences(prefs, false)
 
 		// Site 1: OnDrag ignores 10px move, starts on 21px move.
 		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
@@ -417,7 +417,7 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 			t.Fatalf("200ms gap fired double-click under 150ms interval: %d", dblClicks)
 		}
 		prefs.DoubleClickInterval = 800 * time.Millisecond
-		app.applySystemPreferences(prefs, platform.MotionFull, false)
+		app.applySystemPreferences(prefs, false)
 		hc.Advance(time.Second)
 		clickAt()
 		hc.Advance(600 * time.Millisecond)
@@ -818,12 +818,13 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		appTB := NewApp()
 		defer appTB.closeApp()
 		appTB.SetFullKeyboardAccessOverride(false)
+		tbGroupRef := NewRef()
 		hcTB := newHeadlessCore(corebridge.HeadlessConfig{
 			App:    appTB,
 			Width:  200,
 			Height: 60,
 			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
-				withRole(RoleToolbar, Div().Style(NewStyle().Row().Width(200).Height(40).Build()).Children(
+				withRole(RoleToolbar, Div().Ref(tbGroupRef).Focusable(true).Style(NewStyle().Row().Width(200).Height(40).Build()).Children(
 					withRole(RoleButton, Div().Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
 					withRole(RoleButton, Div().Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
 				)),
@@ -831,10 +832,392 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		})
 		defer hcTB.Close()
 		hcTB.Frame()
+		// Focusable RoleToolbar itself makes stop == g inside rovingStopForFKA (exemptRovingAncestor node == g arm).
+		tbGroupNode := hcTB.win.pipeline.tree.arena.resolve(tbGroupRef.NodeID())
+		if got := rovingStopForFKA(hcTB.win.pipeline.tree, tbGroupNode); got != nil {
+			t.Fatalf("rovingStopForFKA(focusable toolbar stop==g) = %v, want nil", got)
+		}
 		hcTB.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
 		hcTB.Settle()
 		if hcTB.FocusedNode() != 0 {
 			t.Fatalf("KeyTab on pure RoleToolbar under FKA=false focused %d, want 0", hcTB.FocusedNode())
+		}
+
+		// Empty Tab traversal (0 focusable nodes) hits len(stops) == 0 early return cleanly.
+		appEmpty := NewApp()
+		defer appEmpty.closeApp()
+		appEmpty.SetFullKeyboardAccessOverride(false)
+		hcEmpty := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appEmpty,
+			Width:  120,
+			Height: 60,
+			Root:   Div().Style(NewStyle().Width(120).Height(60).Build()),
+		})
+		defer hcEmpty.Close()
+		hcEmpty.Frame()
+		hcEmpty.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcEmpty.Settle()
+		if hcEmpty.FocusedNode() != 0 || len(hcEmpty.FocusOrder()) != 0 {
+			t.Fatalf("empty Tab traversal focused=%d order=%v, want 0/[]", hcEmpty.FocusedNode(), hcEmpty.FocusOrder())
+		}
+
+		// Unresolved roving ownership in findFocusedTabStopIndex returns -1 when stops exclude the focused node's group.
+		if idx := findFocusedTabStopIndex(tree, []NodeID{afterRef.NodeID()}, row1Ref.NodeID()); idx != -1 {
+			t.Fatalf("findFocusedTabStopIndex unresolved roving ownership = %d, want -1", idx)
+		}
+		if idx := findFocusedTabStopIndex(tree, []NodeID{afterRef.NodeID()}, beforeRef.NodeID()); idx != -1 {
+			t.Fatalf("findFocusedTabStopIndex non-roving miss = %d, want -1", idx)
+		}
+	})
+
+	t.Run("FKA_lost_focus_and_roving_recovery", func(t *testing.T) {
+		// 1. Removing focused A in [A(text), B(button), C(text)] under FKA=false restores C (never B).
+		app := NewApp()
+		defer app.closeApp()
+		app.SetFullKeyboardAccessOverride(false)
+		showA := NewState(true)
+		refA, refB, refC := NewRef(), NewRef(), NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  300,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				var kids []Element
+				if showA.Get(cx) {
+					kids = append(kids, withRole(RoleTextField, Div().Key("a").Ref(refA).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())))
+				}
+				kids = append(kids,
+					withRole(RoleButton, Div().Key("b").Ref(refB).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())),
+					withRole(RoleTextField, Div().Key("c").Ref(refC).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())),
+				)
+				return Row(kids...).Style(NewStyle().Width(300).Height(80).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.Frame()
+		// Shift+Tab from unfocused window under FKA=false enters last eligible stop C (hits anchorIdx<0 reverse arm).
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab), Modifiers: uint8(ModifierShift)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(refC.NodeID()) {
+			t.Fatalf("initial Shift+Tab from unfocused focused %d, want C %d", hc.FocusedNode(), refC.NodeID())
+		}
+		// Tab wraps from C to A.
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(refA.NodeID()) {
+			t.Fatalf("Tab wrap focused %d, want A %d", hc.FocusedNode(), refA.NodeID())
+		}
+		showA.Set(false)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("FKA=false lost-focus recovery VerifyIncremental: %v", err)
+		}
+		if hc.FocusedNode() != uint64(refC.NodeID()) {
+			t.Fatalf("removing focused A under FKA=false restored %d (B=%d), want C %d",
+				hc.FocusedNode(), refB.NodeID(), refC.NodeID())
+		}
+
+		// 2. Same recovery inside an Overlay under FKA=false restores C (never B).
+		appOv := NewApp()
+		defer appOv.closeApp()
+		appOv.SetFullKeyboardAccessOverride(false)
+		showOvA := NewState(true)
+		ovRefA, ovRefB, ovRefC := NewRef(), NewRef(), NewRef()
+		hcOv := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appOv,
+			Width:  300,
+			Height: 160,
+			Root: Div().Style(NewStyle().Width(300).Height(160).Build()).Children(
+				Overlay(OverlaySpec{
+					AnchorRect: &Rect{X: 10, Y: 10, Width: 40, Height: 20},
+					Placement:  OverlayBelow,
+					Content: func(cx *Cx) Element {
+						var kids []Element
+						if showOvA.Get(cx) {
+							kids = append(kids, withRole(RoleTextField, Div().Key("ova").Ref(ovRefA).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())))
+						}
+						kids = append(kids,
+							withRole(RoleButton, Div().Key("ovb").Ref(ovRefB).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+							withRole(RoleTextField, Div().Key("ovc").Ref(ovRefC).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+						)
+						return Row(kids...).Style(NewStyle().Width(220).Height(40).Build())
+					},
+				}),
+			),
+		})
+		defer hcOv.Close()
+		hcOv.Frame()
+		hcOv.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcOv.Settle()
+		if hcOv.FocusedNode() != uint64(ovRefA.NodeID()) {
+			t.Fatalf("overlay Tab focused %d, want ovA %d", hcOv.FocusedNode(), ovRefA.NodeID())
+		}
+		showOvA.Set(false)
+		hcOv.Settle()
+		if err := hcOv.VerifyIncremental(); err != nil {
+			t.Fatalf("overlay FKA=false recovery VerifyIncremental: %v", err)
+		}
+		if hcOv.FocusedNode() != uint64(ovRefC.NodeID()) {
+			t.Fatalf("overlay removing focused ovA under FKA=false restored %d (ovB=%d), want ovC %d",
+				hcOv.FocusedNode(), ovRefB.NodeID(), ovRefC.NodeID())
+		}
+
+		// 3. Roving arrow keys under FKA=false + deleting focused roving slots restores exempt ancestor or next eligible slot.
+		appRov := NewApp()
+		defer appRov.closeApp()
+		appRov.SetFullKeyboardAccessOverride(false)
+		showInlineBtn := NewState(true)
+		showRow1 := NewState(true)
+		showNested := NewState(true)
+		row1Ref := NewRef()
+		inlineBtnRef := NewRef()
+		midBtnRef := NewRef()
+		row2Ref := NewRef()
+		nestedCellRef := NewRef()
+		hcRov := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appRov,
+			Width:  300,
+			Height: 240,
+			Root: Func(func(cx *Cx) Element {
+				var items []Element
+				if showRow1.Get(cx) {
+					var row1Kids []Element
+					if showInlineBtn.Get(cx) {
+						row1Kids = append(row1Kids, withRole(RoleButton, Div().Key("inline-btn").Ref(inlineBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())))
+					}
+					items = append(items, withRole(RoleListItem, Div().Key("row1").Ref(row1Ref).Focusable(true).Style(NewStyle().Row().Width(200).Height(28).Build()).Children(row1Kids...)))
+				}
+				items = append(items,
+					withRole(RoleButton, Div().Key("mid-btn").Ref(midBtnRef).Focusable(true).Style(NewStyle().Width(80).Height(24).Build())),
+					withRole(RoleListItem, Div().Key("row2").Ref(row2Ref).Focusable(true).Style(NewStyle().Width(200).Height(28).Build())),
+				)
+				if showNested.Get(cx) {
+					items = append(items, RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						withRole(RoleRow, Div().Key("nested-row").Style(NewStyle().Row().Width(200).Height(28).Build()).Children(
+							withRole(RoleCell, Div().Key("nested-cell").Ref(nestedCellRef).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+						)),
+					))
+				}
+				return RovingGroup(RovingOptions{Orientation: RovingVertical},
+					withRole(RoleList, Div().Style(NewStyle().Column().Width(220).Height(200).Build()).Children(items...)),
+				)
+			}),
+		})
+		defer hcRov.Close()
+		hcRov.Frame()
+		// Tab enters row1; Down arrow moves to non-exempt child inlineBtn.
+		hcRov.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcRov.Settle()
+		if hcRov.FocusedNode() != uint64(row1Ref.NodeID()) {
+			t.Fatalf("roving Tab focused %d, want row1 %d", hcRov.FocusedNode(), row1Ref.NodeID())
+		}
+		hcRov.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		hcRov.Settle()
+		if hcRov.FocusedNode() != uint64(inlineBtnRef.NodeID()) {
+			t.Fatalf("roving KeyDown under FKA=false focused %d, want inlineBtn %d", hcRov.FocusedNode(), inlineBtnRef.NodeID())
+		}
+		// Deleting focused inlineBtn restores exempt ancestor row1 (never midBtn).
+		showInlineBtn.Set(false)
+		hcRov.Settle()
+		if err := hcRov.VerifyIncremental(); err != nil {
+			t.Fatalf("roving inlineBtn delete VerifyIncremental: %v", err)
+		}
+		if hcRov.FocusedNode() != uint64(row1Ref.NodeID()) {
+			t.Fatalf("deleting inlineBtn restored %d, want exempt ancestor row1 %d", hcRov.FocusedNode(), row1Ref.NodeID())
+		}
+		// Deleting focused row1 skips non-exempt midBtn and restores eligible row2.
+		showRow1.Set(false)
+		hcRov.Settle()
+		if err := hcRov.VerifyIncremental(); err != nil {
+			t.Fatalf("roving row1 delete VerifyIncremental: %v", err)
+		}
+		if hcRov.FocusedNode() != uint64(row2Ref.NodeID()) {
+			t.Fatalf("deleting row1 restored %d (midBtn=%d), want row2 %d",
+				hcRov.FocusedNode(), midBtnRef.NodeID(), row2Ref.NodeID())
+		}
+		// Arrow down to nested roving cell, then delete nested roving group -> restores row2 (never midBtn).
+		hcRov.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		hcRov.Settle()
+		if hcRov.FocusedNode() != uint64(nestedCellRef.NodeID()) {
+			t.Fatalf("roving KeyDown to nested cell focused %d, want %d", hcRov.FocusedNode(), nestedCellRef.NodeID())
+		}
+		showNested.Set(false)
+		hcRov.Settle()
+		if err := hcRov.VerifyIncremental(); err != nil {
+			t.Fatalf("roving nested delete VerifyIncremental: %v", err)
+		}
+		if hcRov.FocusedNode() != uint64(row2Ref.NodeID()) {
+			t.Fatalf("deleting nested roving group restored %d (midBtn=%d), want row2 %d",
+				hcRov.FocusedNode(), midBtnRef.NodeID(), row2Ref.NodeID())
+		}
+	})
+
+	t.Run("live_override_matrix_ReducedMotion_and_FullKeyboardAccess", func(t *testing.T) {
+		// Nil receiver guards.
+		var nilApp *App
+		if got := readPlatformPreferences(nil); got != defaultSystemPreferences() {
+			t.Fatalf("readPlatformPreferences(nil) = %+v, want default", got)
+		}
+		if !nilApp.effectiveFullKeyboardAccess() {
+			t.Fatal("nil App effectiveFullKeyboardAccess = false, want true")
+		}
+		coldCheck := NewApp()
+		if !coldCheck.effectiveFullKeyboardAccess() {
+			t.Fatal("cold App effectiveFullKeyboardAccess = false, want true")
+		}
+		coldCheck.closeApp()
+		nilApp.SetReducedMotionOverride(true)
+		nilApp.ClearReducedMotionOverride()
+		nilApp.SetFullKeyboardAccessOverride(true)
+		nilApp.ClearFullKeyboardAccessOverride()
+
+		app := NewApp()
+		defer app.closeApp()
+		cbCalls := 0
+		app.OnSystemPreferencesChange(func(SystemPreferences) { cbCalls++ })
+		plat := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{
+				MotionMode:         platform.MotionFull,
+				FullKeyboardAccess: false,
+				HasFullKeyboard:    true,
+			},
+		}
+		app.attachPlatform(plat)
+
+		refText1, refBtn, refText2 := NewRef(), NewRef(), NewRef()
+		var seenMotion []bool
+		var seenFKA []bool
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  300,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				rm := cx.ReducedMotion()
+				fka := cx.FullKeyboardAccess()
+				if !cx.app.isVerifyReadOnly() {
+					seenMotion = append(seenMotion, rm)
+					seenFKA = append(seenFKA, fka)
+				}
+				return Row(
+					withRole(RoleTextField, Div().Ref(refText1).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())),
+					withRole(RoleButton, Div().Ref(refBtn).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())),
+					withRole(RoleTextField, Div().Ref(refText2).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())),
+				).Style(NewStyle().Width(300).Height(80).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.Frame()
+		wakes := 0
+		hc.win.setOnNeedsFrame(func() { wakes++ })
+
+		// --- ReducedMotion matrix ---
+		// OS MotionFull -> SetReducedMotionOverride(false) keeps effective false (no wake, 0 callbacks).
+		cbCalls, wakes = 0, 0
+		app.SetReducedMotionOverride(false)
+		app.SetReducedMotionOverride(false) // repeat same mode no-op
+		if app.ReducedMotion() || app.PreferenceSources().ReducedMotion.Peek() || wakes != 0 || cbCalls != 0 {
+			t.Fatalf("SetReducedMotionOverride(false) on MotionFull: rm=%v wakes=%d cb=%d", app.ReducedMotion(), wakes, cbCalls)
+		}
+		// OS switches to MotionWithoutMovement -> effective stays false, raw SystemPreferences().ReducedMotion == true.
+		plat.mu.Lock()
+		plat.snap.MotionMode = platform.MotionWithoutMovement
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		app.drainPost()
+		if app.ReducedMotion() || !app.SystemPreferences().ReducedMotion || app.PreferenceSources().ReducedMotion.Peek() {
+			t.Fatalf("OS MotionWithoutMovement under force-false override: eff=%v raw=%v src=%v",
+				app.ReducedMotion(), app.SystemPreferences().ReducedMotion, app.PreferenceSources().ReducedMotion.Peek())
+		}
+		// ClearReducedMotionOverride() flips effective to true, notifies reactive source, wakes live window, 0 OnSystemPreferencesChange.
+		cbCalls, wakes = 0, 0
+		app.ClearReducedMotionOverride()
+		hc.Frame()
+		if !app.ReducedMotion() || !app.PreferenceSources().ReducedMotion.Peek() || wakes == 0 || cbCalls != 0 || !seenMotion[len(seenMotion)-1] {
+			t.Fatalf("ClearReducedMotionOverride flip failed: eff=%v src=%v wakes=%d cb=%d seen=%v",
+				app.ReducedMotion(), app.PreferenceSources().ReducedMotion.Peek(), wakes, cbCalls, seenMotion)
+		}
+		// Repeat ClearReducedMotionOverride() -> idempotent no-op.
+		wakes = 0
+		app.ClearReducedMotionOverride()
+		if wakes != 0 {
+			t.Fatalf("repeat ClearReducedMotionOverride woke window %d times", wakes)
+		}
+		// OS back to MotionFull -> SetReducedMotionOverride(true) flips to true + repeat no-op + ClearReducedMotionOverride() back to false.
+		plat.mu.Lock()
+		plat.snap.MotionMode = platform.MotionFull
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		app.drainPost()
+		cbCalls, wakes = 0, 0
+		app.SetReducedMotionOverride(true)
+		hc.Frame()
+		if !app.ReducedMotion() || !app.PreferenceSources().ReducedMotion.Peek() || wakes == 0 || cbCalls != 0 {
+			t.Fatalf("SetReducedMotionOverride(true) failed: eff=%v wakes=%d cb=%d", app.ReducedMotion(), wakes, cbCalls)
+		}
+		wakes = 0
+		app.SetReducedMotionOverride(true) // idempotent no-op
+		if wakes != 0 {
+			t.Fatalf("repeat SetReducedMotionOverride(true) woke window %d times", wakes)
+		}
+		// OS switches to MotionWithoutMovement while overrideForceTrue -> ClearReducedMotionOverride() effective stays true (early return).
+		plat.mu.Lock()
+		plat.snap.MotionMode = platform.MotionWithoutMovement
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		app.drainPost()
+		cbCalls, wakes = 0, 0
+		app.ClearReducedMotionOverride()
+		if !app.ReducedMotion() || wakes != 0 || cbCalls != 0 {
+			t.Fatalf("ClearReducedMotionOverride matching OS true: eff=%v wakes=%d cb=%d", app.ReducedMotion(), wakes, cbCalls)
+		}
+
+		// --- FullKeyboardAccess matrix ---
+		wantNoBtn := []uint64{uint64(refText1.NodeID()), uint64(refText2.NodeID())}
+		wantWithBtn := []uint64{uint64(refText1.NodeID()), uint64(refBtn.NodeID()), uint64(refText2.NodeID())}
+		if got := hc.FocusOrder(); !slices.Equal(got, wantNoBtn) {
+			t.Fatalf("OS FKA=false FocusOrder = %v, want %v", got, wantNoBtn)
+		}
+		// SetFullKeyboardAccessOverride(false) while OS FKA=false -> effective unchanged early return; Clear also unchanged early return.
+		cbCalls, wakes = 0, 0
+		app.SetFullKeyboardAccessOverride(false)
+		app.ClearFullKeyboardAccessOverride()
+		app.ClearFullKeyboardAccessOverride() // followSystem no-op
+		if wakes != 0 || cbCalls != 0 {
+			t.Fatalf("idempotent FKA override/clear woke window: wakes=%d cb=%d", wakes, cbCalls)
+		}
+		// SetFullKeyboardAccessOverride(true) flips effective to true, wakes window, 0 callbacks, FocusOrder & Tab include RoleButton.
+		cbCalls, wakes = 0, 0
+		app.SetFullKeyboardAccessOverride(true)
+		hc.Frame()
+		if !app.effectiveFullKeyboardAccess() || !app.PreferenceSources().FullKeyboardAccess.Peek() || wakes == 0 || cbCalls != 0 || !seenFKA[len(seenFKA)-1] {
+			t.Fatalf("SetFullKeyboardAccessOverride(true) failed: eff=%v wakes=%d cb=%d seen=%v",
+				app.effectiveFullKeyboardAccess(), wakes, cbCalls, seenFKA)
+		}
+		if got := hc.FocusOrder(); !slices.Equal(got, wantWithBtn) {
+			t.Fatalf("FKA override=true FocusOrder = %v, want %v", got, wantWithBtn)
+		}
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(refBtn.NodeID()) {
+			t.Fatalf("Tab under FKA override=true focused %d, want RoleButton %d", hc.FocusedNode(), refBtn.NodeID())
+		}
+		wakes = 0
+		app.SetFullKeyboardAccessOverride(true) // repeat no-op
+		if wakes != 0 {
+			t.Fatalf("repeat SetFullKeyboardAccessOverride(true) woke window %d times", wakes)
+		}
+		// ClearFullKeyboardAccessOverride() restores false, wakes window, 0 callbacks, FocusOrder excludes RoleButton.
+		cbCalls, wakes = 0, 0
+		app.ClearFullKeyboardAccessOverride()
+		hc.Frame()
+		if app.effectiveFullKeyboardAccess() || app.PreferenceSources().FullKeyboardAccess.Peek() || wakes == 0 || cbCalls != 0 || seenFKA[len(seenFKA)-1] {
+			t.Fatalf("ClearFullKeyboardAccessOverride failed: eff=%v wakes=%d cb=%d seen=%v",
+				app.effectiveFullKeyboardAccess(), wakes, cbCalls, seenFKA)
+		}
+		if got := hc.FocusOrder(); !slices.Equal(got, wantNoBtn) {
+			t.Fatalf("after ClearFullKeyboardAccessOverride FocusOrder = %v, want %v", got, wantNoBtn)
 		}
 	})
 

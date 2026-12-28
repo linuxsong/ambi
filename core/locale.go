@@ -341,7 +341,7 @@ func readPlatformLocale(plat platform.Platform) Locale {
 		l = readSystemLocale()
 	}
 	l = applyDatePreferences(plat, l)
-	return applyNumberPreferences(plat, l)
+	return normalizeLocale(applyNumberPreferences(plat, l))
 }
 
 func directionForLanguages(languages []string) LayoutDirection {
@@ -457,7 +457,7 @@ func (a *App) readPlatformLocaleChangeForOS(p platform.Platform, goos string) Lo
 	if _, hasSource := p.(platform.LocaleSource); hasSource || goos != "linux" {
 		return readPlatformLocale(p)
 	}
-	return applyDatePreferences(p, a.storedSystemLocale().clone())
+	return normalizeLocale(applyNumberPreferences(p, applyDatePreferences(p, a.storedSystemLocale().clone())))
 }
 
 func (a *App) onPlatformLocaleChanged(p platform.Platform, epoch uint64) {
@@ -480,7 +480,7 @@ func (a *App) applySystemLocale(next Locale) {
 	if env == nil {
 		return
 	}
-	next = next.clone()
+	next = normalizeLocale(next)
 	prevSys := env.sysLocale
 	prevEff := a.effectiveLocale()
 	env.sysLocale = next
@@ -609,7 +609,7 @@ func (a *App) SetLocale(locale Locale) {
 	if env == nil {
 		return
 	}
-	next := locale.clone()
+	next := normalizeLocale(locale)
 	if env.localeOverride != nil && localeEqual(*env.localeOverride, next) {
 		return
 	}
@@ -783,4 +783,8 @@ func pairManualLocaleSeparators(loc Locale) Locale {
 		loc.hasNumberSource = true
 	}
 	return loc
+}
+
+func normalizeLocale(loc Locale) Locale {
+	return pairManualLocaleSeparators(loc.clone())
 }

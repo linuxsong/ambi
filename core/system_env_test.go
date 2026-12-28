@@ -29,14 +29,20 @@ type sysEnvRichPlatform struct {
 	detachApp       int
 	detachLoc       int
 
-	onWatchPrefs func(fn func())
-	onProbePrefs func()
-	onProbeLoc   func()
-	panicOnClose [3]any
+	probeStartupCalls int
+	probePrefsCalls   int
+	probeLocCalls     int
+
+	onWatchPrefs   func(fn func())
+	onProbeStartup func()
+	onProbePrefs   func()
+	onProbeLoc     func()
+	panicOnClose   [3]any
 }
 
 func (p *sysEnvRichPlatform) SystemPreferences() platform.SystemPreferencesSnapshot {
 	p.mu.Lock()
+	p.probePrefsCalls++
 	hook := p.onProbePrefs
 	snap := p.snap
 	p.mu.Unlock()
@@ -100,6 +106,7 @@ func (p *sysEnvRichPlatform) WatchLocale(fn func()) {
 
 func (p *sysEnvRichPlatform) SystemLocale() platform.LocaleSnapshot {
 	p.mu.Lock()
+	p.probeLocCalls++
 	hook := p.onProbeLoc
 	snap := platform.LocaleSnapshot{
 		Languages:      slices.Clone(p.locSnap.Languages),
@@ -123,12 +130,21 @@ func (p *sysEnvRichPlatform) fireLocaleWatcher() {
 
 type sysEnvFullDetachPlatform struct {
 	sysEnvRichPlatform
-	detachClip   int
-	detachAsync  int
-	detachAct    int
-	panicOnClip  any
-	panicOnAsync any
-	panicOnAct   any
+	detachClip      int
+	detachAsync     int
+	detachAct       int
+	asyncCalls      int
+	identityCalls   int
+	actCalls        int
+	lastAsyncNonNil bool
+	lastActNonNil   bool
+	onSetAsync      func(fn func(platform.ClipboardWriteResult))
+	onWatchClip     func(fn func())
+	onSetIdentity   func(id platform.AppIdentity)
+	onSetAct        func(fn func(platform.ActivationPayload))
+	panicOnClip     any
+	panicOnAsync    any
+	panicOnAct      any
 }
 
 func (p *sysEnvFullDetachPlatform) WatchClipboard(fn func()) {
@@ -137,31 +153,62 @@ func (p *sysEnvFullDetachPlatform) WatchClipboard(fn func()) {
 		if p.panicOnClip != nil {
 			panic(p.panicOnClip)
 		}
+		return
+	}
+	if p.onWatchClip != nil {
+		p.onWatchClip(fn)
 	}
 }
 
 func (p *sysEnvFullDetachPlatform) SetClipboardWriteHandler(fn func(platform.ClipboardWriteResult)) {
 	if fn == nil {
+		p.lastAsyncNonNil = false
 		p.detachAsync++
 		if p.panicOnAsync != nil {
 			panic(p.panicOnAsync)
 		}
+		return
+	}
+	p.asyncCalls++
+	p.lastAsyncNonNil = true
+	if p.onSetAsync != nil {
+		p.onSetAsync(fn)
+	}
+}
+
+func (p *sysEnvFullDetachPlatform) SetIdentity(id platform.AppIdentity) {
+	p.identityCalls++
+	if p.onSetIdentity != nil {
+		p.onSetIdentity(id)
 	}
 }
 
 func (p *sysEnvFullDetachPlatform) SetActivationHandler(fn func(platform.ActivationPayload)) {
 	if fn == nil {
+		p.lastActNonNil = false
 		p.detachAct++
 		if p.panicOnAct != nil {
 			panic(p.panicOnAct)
 		}
+		return
+	}
+	p.actCalls++
+	p.lastActNonNil = true
+	if p.onSetAct != nil {
+		p.onSetAct(fn)
 	}
 }
 
 func (p *sysEnvRichPlatform) StartupTextScaleFactor() float32 {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.startupScale
+	p.probeStartupCalls++
+	hook := p.onProbeStartup
+	scale := p.startupScale
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return scale
 }
 
 func (p *sysEnvRichPlatform) firePrefsWatcher() {
@@ -399,6 +446,16 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		if !slices.Equal(notified, []Appearance{AppearanceLight}) {
 			t.Fatalf("rebind to basic platform notifications = %v, want [Light]", notified)
 		}
+		// Legacy basic platform fallback with DarkAppearance() == true.
+		basicDark := &sysEnvBasicPlatform{
+			dark:        true,
+			motion:      platform.MotionFull,
+			doubleClick: 500 * time.Millisecond,
+		}
+		app.attachPlatform(basicDark)
+		if gotDark := app.SystemPreferences(); gotDark.Appearance != AppearanceDark || gotDark.ReducedMotion {
+			t.Fatalf("basic dark fallback mismatch: %+v", gotDark)
+		}
 
 		// Rebind cap 16 breaker.
 		loopPlat := &sysEnvRichPlatform{snap: platform.SystemPreferencesSnapshot{Dark: true}}
@@ -451,11 +508,15 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 			t.Fatalf("probe panic = %v, want probe-boom", rec)
 		}
 		env := app.sysEnv.Load()
-		if env.attachingDepth != 0 || env.watchersInstalled || bad.detachPrefs == 0 {
-			t.Fatalf("rollback failed: depth=%d installed=%v detachPrefs=%d", env.attachingDepth, env.watchersInstalled, bad.detachPrefs)
+		if env.attachingDepth != 0 || !env.watchersInstalled || app.plat != good || bad.detachPrefs == 0 || good.watchPrefsCalls != 2 {
+			t.Fatalf("atomic rollback failed: depth=%d installed=%v platMatch=%v badDetach=%d goodWatchCalls=%d",
+				env.attachingDepth, env.watchersInstalled, app.plat == good, bad.detachPrefs, good.watchPrefsCalls)
 		}
-		// Deferred callback from bad (stale epoch) and staleGoodCb (stale platform) must be ignored.
+		// Deferred callback from bad (stale platform/epoch) and staleGoodCb (pre-rollback epoch) must be ignored.
 		bad.onProbePrefs = nil
+		good.mu.Lock()
+		good.snap.Dark = true
+		good.mu.Unlock()
 		app.drainExternalPosts()
 		staleGoodCb()
 		if badDeferredCb != nil {
@@ -464,6 +525,12 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		app.drainExternalPosts()
 		if app.SystemPreferences().Appearance != AppearanceLight {
 			t.Fatalf("stale callback mutated preferences: %+v", app.SystemPreferences())
+		}
+		// Freshly reinstalled good watcher must still update preferences.
+		good.firePrefsWatcher()
+		app.drainExternalPosts()
+		if app.SystemPreferences().Appearance != AppearanceDark {
+			t.Fatalf("restored good watcher did not update preferences: %+v", app.SystemPreferences())
 		}
 
 		// Reattach active platform and fire callback from a worker goroutine under -race.
@@ -588,7 +655,7 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		hotApp.SetTextScaleRange(0.5, 4.0)
 		hotApp.SetTheme(LightTheme())
 		hotApp.OnSystemPreferencesChange(func(SystemPreferences) { cbCalls++ })
-		hotApp.applySystemPreferences(defaultSystemPreferences(), platform.MotionFull, true)
+		hotApp.applySystemPreferences(defaultSystemPreferences(), true)
 
 		if cbCalls != 0 {
 			t.Fatalf("post-close callback fired %d times", cbCalls)
@@ -723,7 +790,7 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		pDark.Appearance = AppearanceDark
 		pDark.TextScale = 1.5
 		pv := expectPanic(t, "applySystemPreferences batch-exit effect panic", func() {
-			app1.applySystemPreferences(pDark, platform.MotionFull, true)
+			app1.applySystemPreferences(pDark, true)
 		})
 		if pv != "prefs-batch-effect-boom" {
 			t.Fatalf("panic = %v, want prefs-batch-effect-boom", pv)
@@ -877,7 +944,8 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			t.Fatalf("cap-16 abort did not invalidate startupTextScale layout: before=%v after=%v", hBefore, hAfter)
 		}
 
-		// 2. Probe-panic recovery with TextScale=2, StartupTextScaleFactor=2 invalidates text layout and passes Oracle.
+		// 2. Probe-panic atomic rollback with TextScale=2, StartupTextScaleFactor=2 preserves P1 ownership,
+		// startup baseline, layoutTextScale, geometry, and P1 watcher callbacks.
 		appProbe := NewApp()
 		defer appProbe.closeApp()
 		hcProbe := newTestHeadless(t, corebridge.HeadlessConfig{
@@ -887,11 +955,12 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			Root:   Text("Startup panic text").ID("probe-txt").Style(NewStyle().FontSize(16).Build()),
 		})
 		defer hcProbe.Close()
-		appProbe.attachPlatform(&sysEnvRichPlatform{
+		p1 := &sysEnvRichPlatform{
 			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
 			startupScale: 2.0,
 			locSnap:      platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
-		})
+		}
+		appProbe.attachPlatform(p1)
 		hcProbe.Frame()
 		hProbeBefore := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
 		badProbe := &sysEnvRichPlatform{
@@ -906,13 +975,70 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if pv != "startup-probe-boom" {
 			t.Fatalf("panic = %v, want startup-probe-boom", pv)
 		}
+		if appProbe.plat != p1 {
+			t.Fatalf("probe panic did not restore old platform P1: got %p, want %p", appProbe.plat, p1)
+		}
+		if got := appProbe.startupTextScaleFactor(); got != 2.0 {
+			t.Fatalf("probe panic corrupted startupTextScaleFactor = %v, want 2.0", got)
+		}
+		if got := appProbe.layoutTextScale(); got != 1.0 {
+			t.Fatalf("probe panic corrupted layoutTextScale = %v, want 1.0", got)
+		}
+		if badProbe.detachPrefs != 1 || badProbe.detachApp != 1 || badProbe.detachLoc != 1 {
+			t.Fatalf("badProbe watchers not detached on rollback: %d/%d/%d", badProbe.detachPrefs, badProbe.detachApp, badProbe.detachLoc)
+		}
 		hcProbe.Frame()
 		if err := hcProbe.VerifyIncremental(); err != nil {
 			t.Fatalf("probe-panic recovery VerifyIncremental: %v", err)
 		}
 		hProbeAfter := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
-		if !(hProbeAfter > hProbeBefore*1.5) {
-			t.Fatalf("probe-panic recovery did not invalidate startupTextScale layout: before=%v after=%v", hProbeBefore, hProbeAfter)
+		if hProbeAfter != hProbeBefore {
+			t.Fatalf("probe-panic rollback changed text geometry: before=%v after=%v", hProbeBefore, hProbeAfter)
+		}
+		p1.mu.Lock()
+		p1.snap.Dark = true
+		p1.mu.Unlock()
+		p1.firePrefsWatcher()
+		appProbe.drainPost()
+		if appProbe.SystemPreferences().Appearance != AppearanceDark {
+			t.Fatalf("restored P1 prefs watcher did not update preferences: %+v", appProbe.SystemPreferences())
+		}
+
+		// 2b. Service-panic rollback + restore-side failure branches preserve original panic and clean watchers.
+		appRestore := NewApp()
+		defer appRestore.closeApp()
+		appRestore.ensureSysOps().identity = AppIdentity{ID: "com.ambi.rb", Name: "RB", Version: "1.0"}
+		oldWatchFail := &sysEnvFullDetachPlatform{}
+		oldWatchFail.snap = platform.SystemPreferencesSnapshot{Dark: true}
+		appRestore.attachPlatform(oldWatchFail)
+		oldWatchFail.onWatchPrefs = func(func()) {
+			panic("restore-watch-boom")
+		}
+		svcFail := &sysEnvFullDetachPlatform{
+			onSetIdentity: func(platform.AppIdentity) {
+				panic("svc-identity-boom")
+			},
+		}
+		pv = expectPanic(t, "service panic with restore watcher panic preserves orig", func() {
+			appRestore.attachPlatform(svcFail)
+		})
+		if pv != "svc-identity-boom" {
+			t.Fatalf("panic = %v, want svc-identity-boom", pv)
+		}
+		if appRestore.plat != oldWatchFail || appRestore.sysEnv.Load().watchersInstalled {
+			t.Fatalf("restore watcher failure did not detach old watchers: plat=%p installed=%v",
+				appRestore.plat, appRestore.sysEnv.Load().watchersInstalled)
+		}
+		// Now oldWatchFail has watchersInstalled=false (oldHadSysWatcher=false) -> hits !snap.oldHadSysWatcher branch.
+		oldWatchFail.onWatchPrefs = nil
+		pv = expectPanic(t, "probe panic restoring old plat without prior watchers", func() {
+			appRestore.attachPlatform(badProbe)
+		})
+		if pv != "startup-probe-boom" {
+			t.Fatalf("panic = %v, want startup-probe-boom", pv)
+		}
+		if appRestore.plat != oldWatchFail {
+			t.Fatalf("expected oldWatchFail restored, got %p", appRestore.plat)
 		}
 
 		// 3. detachOldPlatform runs all 6 services unconditionally even when WatchSystemPreferences(nil) and Clipboard panic.
@@ -977,6 +1103,121 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			t.Fatalf("subsequent attachPlatform after rollback panic failed: %+v", appRb.SystemPreferences())
 		}
 	})
+
+	t.Run("U_P1_1_outbound_isAttachAborted_guards_and_post_close_detach", func(t *testing.T) {
+		// (a1) Reentrant closeApp inside SetClipboardWriteHandler detaches nil and skips remaining services/watchers.
+		appCloseClip := NewApp()
+		appCloseClip.ensureSysOps().identity = AppIdentity{ID: "com.ambi.clip", Name: "Clip", Version: "1.0"}
+		pCloseClip := &sysEnvFullDetachPlatform{
+			onSetAsync: func(func(platform.ClipboardWriteResult)) {
+				appCloseClip.closeApp()
+			},
+		}
+		appCloseClip.attachPlatform(pCloseClip)
+		if pCloseClip.lastAsyncNonNil || pCloseClip.detachAsync < 1 || pCloseClip.identityCalls != 0 || pCloseClip.actCalls != 0 || pCloseClip.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetClipboardWriteHandler leaked/continued: lastNonNil=%v detach=%d id=%d act=%d prefs=%d",
+				pCloseClip.lastAsyncNonNil, pCloseClip.detachAsync, pCloseClip.identityCalls, pCloseClip.actCalls, pCloseClip.watchPrefsCalls)
+		}
+
+		// (a2) Reentrant attachPlatform(p2) inside SetClipboardWriteHandler aborts before clipboard watcher/identity/activation.
+		appRebindClip := NewApp()
+		defer appRebindClip.closeApp()
+		appRebindClip.ensureSysOps().identity = AppIdentity{ID: "com.ambi.clip2", Name: "Clip2", Version: "1.0"}
+		pClipTarget := &sysEnvRichPlatform{snap: platform.SystemPreferencesSnapshot{Dark: true}}
+		pRebindClip := &sysEnvFullDetachPlatform{
+			onSetAsync: func(func(platform.ClipboardWriteResult)) {
+				appRebindClip.attachPlatform(pClipTarget)
+			},
+		}
+		appRebindClip.attachPlatform(pRebindClip)
+		if appRebindClip.plat != pClipTarget || pRebindClip.identityCalls != 0 || pRebindClip.actCalls != 0 || pRebindClip.watchPrefsCalls != 0 {
+			t.Fatalf("rebind inside SetClipboardWriteHandler continued on stale plat: plat=%p id=%d act=%d prefs=%d",
+				appRebindClip.plat, pRebindClip.identityCalls, pRebindClip.actCalls, pRebindClip.watchPrefsCalls)
+		}
+
+		// (a3) Reentrant closeApp inside SetIdentity skips SetActivationHandler and WatchSystemPreferences.
+		appCloseID := NewApp()
+		appCloseID.ensureSysOps().identity = AppIdentity{ID: "com.ambi.id", Name: "ID", Version: "1.0"}
+		pCloseID := &sysEnvFullDetachPlatform{
+			onSetIdentity: func(platform.AppIdentity) {
+				appCloseID.closeApp()
+			},
+		}
+		appCloseID.attachPlatform(pCloseID)
+		if pCloseID.identityCalls != 1 || pCloseID.actCalls != 0 || pCloseID.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetIdentity did not skip SetActivationHandler: id=%d act=%d prefs=%d",
+				pCloseID.identityCalls, pCloseID.actCalls, pCloseID.watchPrefsCalls)
+		}
+
+		// (b) Reentrant closeApp inside SetActivationHandler immediately detaches nil and skips system watchers.
+		appCloseAct := NewApp()
+		appCloseAct.ensureSysOps().identity = AppIdentity{ID: "com.ambi.act", Name: "Act", Version: "1.0"}
+		pCloseAct := &sysEnvFullDetachPlatform{
+			onSetAct: func(func(platform.ActivationPayload)) {
+				appCloseAct.closeApp()
+			},
+		}
+		appCloseAct.attachPlatform(pCloseAct)
+		if pCloseAct.lastActNonNil || pCloseAct.detachAct < 1 || pCloseAct.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetActivationHandler leaked handler or continued: lastNonNil=%v detach=%d prefs=%d",
+				pCloseAct.lastActNonNil, pCloseAct.detachAct, pCloseAct.watchPrefsCalls)
+		}
+
+		// (c) Reentrant attachPlatform(p2) and closeApp() inside StartupTextScaleFactor / SystemPreferences / SystemLocale.
+		for _, mode := range []string{"rebind", "close"} {
+			for _, stage := range []string{"startup", "prefs", "locale"} {
+				app := NewApp()
+				p2 := &sysEnvRichPlatform{
+					snap:    platform.SystemPreferencesSnapshot{Dark: true, TextScale: 1.5},
+					locSnap: platform.LocaleSnapshot{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"},
+				}
+				p1 := &sysEnvRichPlatform{
+					startupScale: 2.0,
+					snap:         platform.SystemPreferencesSnapshot{Dark: false, TextScale: 2.0},
+					locSnap:      platform.LocaleSnapshot{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"},
+				}
+				trigger := func() {
+					if mode == "rebind" {
+						app.attachPlatform(p2)
+					} else {
+						app.closeApp()
+					}
+				}
+				switch stage {
+				case "startup":
+					p1.onProbeStartup = trigger
+				case "prefs":
+					p1.onProbePrefs = trigger
+				case "locale":
+					p1.onProbeLoc = trigger
+				}
+				app.attachPlatform(p1)
+				if p1.detachPrefs != 1 || p1.detachApp != 1 || p1.detachLoc != 1 {
+					t.Fatalf("%s/%s: uncommitted p1 watchers not detached cleanly: %d/%d/%d",
+						mode, stage, p1.detachPrefs, p1.detachApp, p1.detachLoc)
+				}
+				switch stage {
+				case "startup":
+					if p1.probePrefsCalls != 0 || p1.probeLocCalls != 0 {
+						t.Fatalf("%s/startup probed stale platform further: prefs=%d loc=%d", mode, p1.probePrefsCalls, p1.probeLocCalls)
+					}
+				case "prefs":
+					if p1.probeLocCalls != 0 {
+						t.Fatalf("%s/prefs probed stale locale: loc=%d", mode, p1.probeLocCalls)
+					}
+				}
+				if mode == "rebind" {
+					if app.plat != p2 || app.SystemPreferences().Appearance != AppearanceDark || app.SystemLocale().RegionalFormat != "ja-JP" {
+						t.Fatalf("rebind/%s did not commit p2 cleanly: plat=%p prefs=%+v loc=%+v",
+							stage, app.plat, app.SystemPreferences(), app.SystemLocale())
+					}
+					app.closeApp()
+				} else if app.canAcceptWindow() {
+					t.Fatalf("close/%s app remained open", stage)
+				}
+			}
+		}
+	})
 }
 
 func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
@@ -997,8 +1238,8 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		light.BoldText = true
 
 		app.Batch(func() {
-			app.applySystemPreferences(dark, platform.MotionFull, true)
-			app.applySystemPreferences(light, platform.MotionFull, true)
+			app.applySystemPreferences(dark, true)
+			app.applySystemPreferences(light, true)
 			if len(deliveries) != 0 {
 				t.Fatalf("callback fired inside Batch: %+v", deliveries)
 			}
@@ -1023,12 +1264,12 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 					} else {
 						next.Appearance = AppearanceLight
 					}
-					app.applySystemPreferences(next, platform.MotionFull, true)
+					app.applySystemPreferences(next, true)
 				}
 			})
 			start := defaultSystemPreferences()
 			start.Appearance = AppearanceDark
-			app.applySystemPreferences(start, platform.MotionFull, true)
+			app.applySystemPreferences(start, true)
 			app.drainPost()
 			return calls, errs
 		}
@@ -1042,6 +1283,67 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		calls, errs := runSteps(33)
 		if calls != 32 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "exceeded 32 steps") {
 			t.Fatalf("33 steps: calls=%d errs=%v, want 32 calls + 1 breaker error", calls, errs)
+		}
+
+		// P1-4: Independent per-stream breakers in the same Batch.
+		// Case A: runaway preference callback hits pref breaker while locale callback still delivers exactly once.
+		appPrefRunaway := NewApp()
+		defer appPrefRunaway.closeApp()
+		var prefRunawayErrs []error
+		appPrefRunaway.OnError(func(err error) { prefRunawayErrs = append(prefRunawayErrs, err) })
+		prefCallsA := 0
+		locCallsA := 0
+		appPrefRunaway.OnSystemPreferencesChange(func(p SystemPreferences) {
+			prefCallsA++
+			if prefCallsA < 33 {
+				next := p
+				if next.Appearance == AppearanceLight {
+					next.Appearance = AppearanceDark
+				} else {
+					next.Appearance = AppearanceLight
+				}
+				appPrefRunaway.applySystemPreferences(next, true)
+			}
+		})
+		appPrefRunaway.OnSystemLocaleChange(func(Locale) { locCallsA++ })
+		appPrefRunaway.Batch(func() {
+			dark := defaultSystemPreferences()
+			dark.Appearance = AppearanceDark
+			appPrefRunaway.applySystemPreferences(dark, true)
+			appPrefRunaway.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+		})
+		appPrefRunaway.drainPost()
+		if prefCallsA != 32 || locCallsA != 1 || len(prefRunawayErrs) != 1 || !strings.Contains(prefRunawayErrs[0].Error(), "system preferences notification loop exceeded 32 steps") {
+			t.Fatalf("runaway prefs isolated locale failed: pref=%d loc=%d errs=%v", prefCallsA, locCallsA, prefRunawayErrs)
+		}
+
+		// Case B: symmetric runaway locale callback hits locale breaker while preference callback still delivers exactly once.
+		appLocRunaway := NewApp()
+		defer appLocRunaway.closeApp()
+		var locRunawayErrs []error
+		appLocRunaway.OnError(func(err error) { locRunawayErrs = append(locRunawayErrs, err) })
+		prefCallsB := 0
+		locCallsB := 0
+		appLocRunaway.OnSystemPreferencesChange(func(SystemPreferences) { prefCallsB++ })
+		appLocRunaway.OnSystemLocaleChange(func(l Locale) {
+			locCallsB++
+			if locCallsB < 33 {
+				if l.RegionalFormat == "fr-FR" {
+					appLocRunaway.applySystemLocale(Locale{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"})
+				} else {
+					appLocRunaway.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+				}
+			}
+		})
+		appLocRunaway.Batch(func() {
+			dark := defaultSystemPreferences()
+			dark.Appearance = AppearanceDark
+			appLocRunaway.applySystemPreferences(dark, true)
+			appLocRunaway.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+		})
+		appLocRunaway.drainPost()
+		if locCallsB != 32 || prefCallsB != 1 || len(locRunawayErrs) != 1 || !strings.Contains(locRunawayErrs[0].Error(), "system locale notification loop exceeded 32 steps") {
+			t.Fatalf("runaway locale isolated prefs failed: loc=%d pref=%d errs=%v", locCallsB, prefCallsB, locRunawayErrs)
 		}
 	})
 
@@ -1068,7 +1370,7 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		next := defaultSystemPreferences()
 		next.BoldText = true
 		app.Batch(func() {
-			app.applySystemPreferences(next, platform.MotionFull, true)
+			app.applySystemPreferences(next, true)
 		})
 		app.drainPost()
 		if delivered != 1 {
@@ -1090,14 +1392,14 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 				tail := p
 				tail.BoldText = false
 				tail.HighContrast = true
-				app.applySystemPreferences(tail, platform.MotionFull, true)
+				app.applySystemPreferences(tail, true)
 				panic("cb-unwind-boom")
 			}
 		})
 		first := defaultSystemPreferences()
 		first.BoldText = true
 		rec := expectPanic(t, "callback unwind panic", func() {
-			app.applySystemPreferences(first, platform.MotionFull, true)
+			app.applySystemPreferences(first, true)
 		})
 		if rec != "cb-unwind-boom" {
 			t.Fatalf("panic = %v, want cb-unwind-boom", rec)
@@ -1122,12 +1424,12 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 				armed = false
 				tail := p
 				tail.BoldText = false
-				app2.applySystemPreferences(tail, platform.MotionFull, true)
+				app2.applySystemPreferences(tail, true)
 				panic("orig-cb-boom")
 			}
 		})
 		rec2 := expectPanic(t, "postHook panic on unwind", func() {
-			app2.applySystemPreferences(first, platform.MotionFull, true)
+			app2.applySystemPreferences(first, true)
 		})
 		if rec2 != "orig-cb-boom" {
 			t.Fatalf("original panic swallowed: got %v, want orig-cb-boom", rec2)
@@ -1186,6 +1488,15 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 			t.Fatal("sameOracleSource on readOnlyLocaleSource returned false")
 		}
 		var observed []Appearance
+		var paintLoc Locale
+		var paintConstColor Color
+		var paintConstLoc Locale
+		derivedColor := NewComputed(func(rc ReadContext) Color {
+			if locSrc.Get(rc).RegionalFormat == "fr-FR" {
+				return RGB(0x224466)
+			}
+			return RGB(0x112233)
+		})
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			App:    coldApp,
 			Width:  80,
@@ -1195,17 +1506,33 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 				if !cx.app.isVerifyReadOnly() {
 					observed = append(observed, got)
 				}
-				return Div().Style(NewStyle().Width(80).Height(40).Build())
+				return Div().Style(NewStyle().Width(80).Height(40).Build()).Paint(PaintBindings{
+					Background:  sources.AccentColor,
+					TextColor:   derivedColor,
+					ScaleEffect: cx.win.ScaleSource(),
+					Style: func(at FrameClock, pb *PaintStyleBuilder) {
+						paintLoc = locSrc.readSource(at)
+						paintConstColor = cs1.AccentColor.readSource(at)
+						paintConstLoc = cl1.readSource(at)
+					},
+				})
 			}),
 		})
 		defer hc.Close()
 		hc.Frame()
 		dark := defaultSystemPreferences()
 		dark.Appearance = AppearanceDark
-		coldApp.applySystemPreferences(dark, platform.MotionFull, true)
+		dark.HasAccentColor = true
+		dark.AccentColor = RGB(0x335577)
+		coldApp.applySystemPreferences(dark, true)
+		coldApp.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
 		hc.Frame()
 		if !slices.Equal(observed, []Appearance{AppearanceLight, AppearanceDark}) {
 			t.Fatalf("cold PreferenceSources reactive deliveries = %v, want [Light Dark]", observed)
+		}
+		if paintLoc.RegionalFormat != "fr-FR" || paintConstColor != (Color{}) || !localeEqual(paintConstLoc, Locale{}) {
+			t.Fatalf("FrameClock readSource bindings mismatch: loc=%+v constColor=%+v constLoc=%+v",
+				paintLoc, paintConstColor, paintConstLoc)
 		}
 
 		// 3. Cross-goroutine checkUIThread panics on App env readers (active under race / ambi_dev).

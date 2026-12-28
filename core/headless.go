@@ -2319,7 +2319,7 @@ func decodeAppearanceFromBridge(v uint8) Appearance {
 	}
 }
 
-func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) (SystemPreferences, platform.MotionMode) {
+func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) SystemPreferences {
 	var accent Color
 	if dto.HasAccentColor {
 		accent = ResolvedColor{
@@ -2329,11 +2329,7 @@ func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) (
 			A: dto.AccentRGBA[3],
 		}.Color()
 	}
-	motion := platform.MotionFull
-	if dto.ReducedMotion {
-		motion = platform.MotionWithoutMovement
-	}
-	prefs := normalizeSystemPreferences(SystemPreferences{
+	return normalizeSystemPreferences(SystemPreferences{
 		Appearance:          decodeAppearanceFromBridge(dto.Appearance),
 		AccentColor:         accent,
 		HasAccentColor:      dto.HasAccentColor,
@@ -2349,7 +2345,6 @@ func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) (
 		FullKeyboardAccess:  dto.FullKeyboardAccess,
 		ScreenReaderActive:  dto.ScreenReaderActive,
 	})
-	return prefs, motion
 }
 
 func (hc *headlessCore) SetSystemPreferences(dto corebridge.SystemPreferencesDTO) {
@@ -2360,8 +2355,7 @@ func (hc *headlessCore) SetSystemPreferences(dto corebridge.SystemPreferencesDTO
 	if hc.isClosed() {
 		return
 	}
-	prefs, motion := decodeSystemPreferencesFromBridgeDTO(dto)
-	hc.app.applySystemPreferences(prefs, motion, true)
+	hc.app.applySystemPreferences(decodeSystemPreferencesFromBridgeDTO(dto), true)
 }
 
 func (hc *headlessCore) SetSystemLocale(dto corebridge.LocaleDTO) {
@@ -2372,7 +2366,7 @@ func (hc *headlessCore) SetSystemLocale(dto corebridge.LocaleDTO) {
 	if hc.isClosed() {
 		return
 	}
-	loc := pairManualLocaleSeparators(decodeLocaleFromBridgeDTO(dto))
+	loc := normalizeLocale(decodeLocaleFromBridgeDTO(dto))
 	hc.app.applySystemLocale(loc)
 }
 

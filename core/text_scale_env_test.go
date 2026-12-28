@@ -193,7 +193,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		// Raise TextScale to 2.0 without any component reading Cx.TextScale().
 		p2 := defaultSystemPreferences()
 		p2.TextScale = 2.0
-		app.applySystemPreferences(p2, platform.MotionFull, true)
+		app.applySystemPreferences(p2, true)
 
 		// R-P2-3: pre-Frame Inspect must report FontSize from cached layout env, not live env.
 		prePlainInspect, err := hc.Inspect("plain-txt")
@@ -338,7 +338,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		regPlainAlpha := rasterGlyphAlphaSum(hc.win.fonts, regPlainGlyph)
 		pBold := p2
 		pBold.BoldText = true
-		app.applySystemPreferences(pBold, platform.MotionFull, true)
+		app.applySystemPreferences(pBold, true)
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("boldText=true VerifyIncremental: %v", err)
@@ -422,7 +422,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		app.SetTheme(LightTheme())
 		p2 := defaultSystemPreferences()
 		p2.TextScale = 2.0
-		app.applySystemPreferences(p2, platform.MotionFull, false)
+		app.applySystemPreferences(p2, false)
 
 		fixed := NewState(true)
 		editSt := NewTextFieldState("Fixed edit")
@@ -678,7 +678,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 
 		pScale := defaultSystemPreferences()
 		pScale.TextScale = 1.75
-		app.applySystemPreferences(pScale, platform.MotionFull, true)
+		app.applySystemPreferences(pScale, true)
 
 		hiddenTxt := findNodeByID(hiddenHost, "hidden-ov-txt")
 		if hiddenTxt == nil || hiddenTxt.dirty&dirtySemantics != 0 {
@@ -862,7 +862,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		// 1. DoubleClickInterval=800ms editable double-click (700ms double / 900ms single).
 		prefs := defaultSystemPreferences()
 		prefs.DoubleClickInterval = 800 * time.Millisecond
-		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		app.applySystemPreferences(prefs, true)
 		hc.Frame()
 
 		clickPoint := func(node *RenderNode, dx, dy float32) Point {
@@ -915,7 +915,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		sendClick(wordPos)
 
 		prefs.TextScale = 2.0
-		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		app.applySystemPreferences(prefs, true)
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("TextScaleFixed + preferredX TextScale=2.0 VerifyIncremental: %v", err)
@@ -985,7 +985,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		sendClick(clickPoint(clickNode, 18, 12))
 
 		prefs.BoldText = true
-		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		app.applySystemPreferences(prefs, true)
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("BoldText=true VerifyIncremental: %v", err)

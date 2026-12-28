@@ -457,6 +457,51 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 			t.Fatalf("ClearLocaleOverride did not restore ar-EG auto RTL: got %v", sharedApp.LayoutDirection())
 		}
 
+		// Pre-seeded SetLocale override before newHeadlessCore preserves override while seeding en-US SystemLocale,
+		// and exercises idempotent SetLocale/ClearLocaleOverride early-return guards.
+		preOverrideApp := NewApp()
+		defer preOverrideApp.closeApp()
+		frLoc := Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"}
+		preOverrideApp.SetLocale(frLoc)
+		var preObs Locale
+		hcPreOverride := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    preOverrideApp,
+			Width:  80,
+			Height: 40,
+			Root: Func(func(cx *Cx) Element {
+				preObs = cx.Locale()
+				return Div().Style(NewStyle().Width(80).Height(40).Build())
+			}),
+		})
+		defer hcPreOverride.Close()
+		if !slices.Equal(preOverrideApp.SystemLocale().Languages, []string{"en-US"}) || preOverrideApp.SystemLocale().RegionalFormat != "en-US" {
+			t.Fatalf("pre-override headless seed SystemLocale = %+v, want en-US", preOverrideApp.SystemLocale())
+		}
+		if preObs.RegionalFormat != "fr-FR" || preOverrideApp.LocaleSource().Peek().RegionalFormat != "fr-FR" {
+			t.Fatalf("pre-override effective locale drifted: cx=%+v peek=%+v", preObs, preOverrideApp.LocaleSource().Peek())
+		}
+		wakes := 0
+		hcPreOverride.win.setOnNeedsFrame(func() { wakes++ })
+		// Repeat identical override -> early return (no wake).
+		preOverrideApp.SetLocale(frLoc)
+		if wakes != 0 {
+			t.Fatalf("identical SetLocale woke window %d times", wakes)
+		}
+		preOverrideApp.ClearLocaleOverride()
+		if preOverrideApp.LocaleSource().Peek().RegionalFormat != "en-US" {
+			t.Fatalf("ClearLocaleOverride failed to restore en-US: %+v", preOverrideApp.LocaleSource().Peek())
+		}
+		wakes = 0
+		// Clear when no override is set -> early return (no wake).
+		preOverrideApp.ClearLocaleOverride()
+		// SetLocale equal to current SystemLocale -> effective unchanged early return (no wake).
+		preOverrideApp.SetLocale(defaultHeadlessLocale())
+		// ClearLocaleOverride equal to current SystemLocale -> effective unchanged early return (no wake).
+		preOverrideApp.ClearLocaleOverride()
+		if wakes != 0 {
+			t.Fatalf("idempotent SetLocale/ClearLocaleOverride woke window %d times", wakes)
+		}
+
 		// Reentrant close during ensureHeadlessSystemLocaleSeeded panics errAppClosed with 0 leaked windows.
 		reentrantApp := NewApp()
 		reentrantApp.postHook = reentrantApp.drainPost
@@ -691,9 +736,9 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			}
 		}
 		// Appearance=99 falls back to AppearanceLight.
-		prefs, motion := decodeSystemPreferencesFromBridgeDTO(corebridge.SystemPreferencesDTO{Appearance: 99})
-		if prefs.Appearance != AppearanceLight || motion != platform.MotionFull {
-			t.Fatalf("Appearance=99 decode = (%v, %v), want (Light, MotionFull)", prefs.Appearance, motion)
+		prefs := decodeSystemPreferencesFromBridgeDTO(corebridge.SystemPreferencesDTO{Appearance: 99})
+		if prefs.Appearance != AppearanceLight || prefs.ReducedMotion {
+			t.Fatalf("Appearance=99 decode = (%v, reducedMotion=%v), want (Light, false)", prefs.Appearance, prefs.ReducedMotion)
 		}
 		// Nil and closed headlessCore guards.
 		var nilHC *headlessCore
@@ -739,6 +784,13 @@ type linuxDateOnlyPlatform struct {
 }
 
 func (p *linuxDateOnlyPlatform) DatePreferences() platform.DatePreferences { return p.dp }
+
+type linuxDateAndNumberPlatform struct {
+	linuxDateOnlyPlatform
+	np platform.NumberPreferences
+}
+
+func (p *linuxDateAndNumberPlatform) NumberPreferences() platform.NumberPreferences { return p.np }
 
 func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 	t.Run("U_P1_1_applySystemLocale_and_SetLocale_batch_exit_panic_syncs_fonts_and_delivers_outbox", func(t *testing.T) {
@@ -935,6 +987,76 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		gotLinux := app.readPlatformLocaleChangeForOS(datePlat, "linux")
 		if gotLinux.RegionalFormat != "fr-FR" || gotLinux.FirstWeekday == nil || *gotLinux.FirstWeekday != time.Sunday || gotLinux.HourCycle != HourCycle24 {
 			t.Fatalf("linux date-only fallback mismatch: %+v", gotLinux)
+		}
+		dateNumPlat := &linuxDateAndNumberPlatform{
+			np: platform.NumberPreferences{
+				DecimalSeparator:  ",",
+				GroupingSeparator: "'",
+			},
+		}
+		dateNumPlat.dp = platform.DatePreferences{FirstWeekday: &sunPtr, HourCycle: 24}
+		gotLinuxNum := app.readPlatformLocaleChangeForOS(dateNumPlat, "linux")
+		if gotLinuxNum.RegionalFormat != "fr-FR" || gotLinuxNum.ResolvedDecimalSeparator() != "," || gotLinuxNum.ResolvedGroupingSeparator() != "'" {
+			t.Fatalf("linux date+number fallback mismatch: %+v", gotLinuxNum)
+		}
+		mutLinux := gotLinuxNum
+		mutLinux.RegionalFormat = "en-US"
+		if mutLinux.ResolvedDecimalSeparator() != "." || mutLinux.ResolvedGroupingSeparator() != "," {
+			t.Fatalf("linux fallback separators were not paired to fr-FR: dec=%q grp=%q", mutLinux.ResolvedDecimalSeparator(), mutLinux.ResolvedGroupingSeparator())
+		}
+	})
+
+	t.Run("P1_5_SetLocale_and_headless_SetSystemLocale_separator_pairing_parity", func(t *testing.T) {
+		manual := Locale{
+			Languages:         []string{"de-DE"},
+			RegionalFormat:    "de-DE",
+			DecimalSeparator:  ",",
+			GroupingSeparator: ".",
+		}
+		appSet := NewApp()
+		defer appSet.closeApp()
+		appSet.SetLocale(manual)
+		fromSet := appSet.LocaleSource().Peek()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  80,
+			Height: 40,
+			Root:   Div().Style(NewStyle().Width(80).Height(40).Build()),
+		})
+		defer hc.Close()
+		hc.SetSystemLocale(corebridge.LocaleDTO{
+			Languages:         []string{"de-DE"},
+			RegionalFormat:    "de-DE",
+			DecimalSeparator:  ",",
+			GroupingSeparator: ".",
+		})
+		fromHeadless := hc.app.LocaleSource().Peek()
+
+		if fromSet.ResolvedDecimalSeparator() != "," || fromSet.ResolvedGroupingSeparator() != "." ||
+			fromHeadless.ResolvedDecimalSeparator() != "," || fromHeadless.ResolvedGroupingSeparator() != "." {
+			t.Fatalf("paired de-DE separators mismatch: set=(%q,%q) headless=(%q,%q)",
+				fromSet.ResolvedDecimalSeparator(), fromSet.ResolvedGroupingSeparator(),
+				fromHeadless.ResolvedDecimalSeparator(), fromHeadless.ResolvedGroupingSeparator())
+		}
+
+		mutSet := fromSet
+		mutSet.RegionalFormat = "en-US"
+		mutHeadless := fromHeadless
+		mutHeadless.RegionalFormat = "en-US"
+		viaHelper := fromSet.WithRegionalFormat("en-US")
+
+		wantDec := viaHelper.ResolvedDecimalSeparator()
+		wantGrp := viaHelper.ResolvedGroupingSeparator()
+		wantNF := viaHelper.resolveNumberFormat()
+		if mutSet.ResolvedDecimalSeparator() != wantDec || mutSet.ResolvedGroupingSeparator() != wantGrp ||
+			mutSet.resolveNumberFormat() != wantNF {
+			t.Fatalf("App.SetLocale mutated RegionalFormat diverged from WithRegionalFormat: got=%+v want=%+v",
+				mutSet.resolveNumberFormat(), wantNF)
+		}
+		if mutHeadless.ResolvedDecimalSeparator() != wantDec || mutHeadless.ResolvedGroupingSeparator() != wantGrp ||
+			mutHeadless.resolveNumberFormat() != wantNF {
+			t.Fatalf("headless SetSystemLocale mutated RegionalFormat diverged from WithRegionalFormat: got=%+v want=%+v",
+				mutHeadless.resolveNumberFormat(), wantNF)
 		}
 	})
 }

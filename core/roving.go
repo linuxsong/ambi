@@ -188,43 +188,62 @@ func rovingStop(t *treeStore, g *RenderNode) *RenderNode {
 	return rovingStopWithLookup(t, g, nil)
 }
 
-func firstRovingSlotForFKA(t *treeStore, g, cur *RenderNode) *RenderNode {
+func firstRovingSlotForFKAWithLookup(t *treeStore, g, cur *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	if rovingScanSkip(cur) {
 		return nil
 	}
 	if cur != g && isActiveRovingGroup(cur) {
-		return rovingStopForFKA(t, cur)
+		return rovingStopForFKAWithLookup(t, cur, resolveRef)
 	}
 	if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
 		return cur
 	}
 	for _, ch := range cur.children {
-		if slot := firstRovingSlotForFKA(t, g, ch); slot != nil {
+		if slot := firstRovingSlotForFKAWithLookup(t, g, ch, resolveRef); slot != nil {
 			return slot
 		}
 	}
 	return nil
 }
 
-func rovingStopForFKA(t *treeStore, g *RenderNode) *RenderNode {
-	stop := rovingStop(t, g)
+func exemptRovingAncestor(t *treeStore, g, node *RenderNode) *RenderNode {
+	if node == g {
+		return nil
+	}
+	for cur := node.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
+			return cur
+		}
+		if cur == g {
+			break
+		}
+	}
+	return nil
+}
+
+func rovingStopForFKAWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	stop := rovingStopWithLookup(t, g, resolveRef)
 	if stop == nil {
 		return nil
 	}
 	if isNodeFKAExempt(stop) {
 		return stop
 	}
-	if stop != g {
-		for cur := stop.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-			if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
-				return cur
-			}
-			if cur == g {
-				break
-			}
-		}
+	if anc := exemptRovingAncestor(t, g, stop); anc != nil {
+		return anc
 	}
-	return firstRovingSlotForFKA(t, g, g)
+	return firstRovingSlotForFKAWithLookup(t, g, g, resolveRef)
+}
+
+func rovingStopForFKA(t *treeStore, g *RenderNode) *RenderNode {
+	return rovingStopForFKAWithLookup(t, g, nil)
+}
+
+func effectiveRovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	if isFullKeyboardAccessEnabled(t) {
+		return rovingStopWithLookup(t, g, resolveRef)
+	}
+	return rovingStopForFKAWithLookup(t, g, resolveRef)
 }
 
 func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
@@ -405,6 +424,7 @@ type rovingSlotCollector struct {
 	focused  *RenderNode
 	items    []NodeID
 	lostSlot NodeID
+	fka      bool
 }
 
 func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, resolveRef func(*Ref) NodeID) {
@@ -412,7 +432,7 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 		return
 	}
 	if cur != g && isActiveRovingGroup(cur) {
-		if stop := rovingStopWithLookup(t, cur, resolveRef); stop != nil {
+		if stop := effectiveRovingStopWithLookup(t, cur, resolveRef); stop != nil {
 			sc.items = append(sc.items, stop.id)
 			if stop == sc.focused || (sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur)) {
 				sc.lostSlot = stop.id
@@ -421,9 +441,15 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 		return
 	}
 	if canReceiveFocus(t, cur) {
-		sc.items = append(sc.items, cur.id)
-		if cur == sc.focused {
-			sc.lostSlot = cur.id
+		if sc.fka || isNodeFKAExempt(cur) {
+			sc.items = append(sc.items, cur.id)
+			if cur == sc.focused {
+				sc.lostSlot = cur.id
+			}
+		} else if cur == sc.focused {
+			if anc := exemptRovingAncestor(t, g, cur); anc != nil {
+				sc.lostSlot = anc.id
+			}
 		}
 	}
 	for _, ch := range cur.children {
@@ -432,7 +458,7 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 }
 
 func collectRovingSlotIDs(t *treeStore, g, cur *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
-	sc := rovingSlotCollector{items: dst}
+	sc := rovingSlotCollector{items: dst, fka: isFullKeyboardAccessEnabled(t)}
 	scanRovingSlots(t, g, cur, &sc, resolveRef)
 	return sc.items
 }
@@ -442,7 +468,7 @@ func capturePreFrameRovingScopes(t *treeStore, focused *RenderNode, dst []prevRo
 		if !isActiveRovingGroup(cur) {
 			continue
 		}
-		sc := rovingSlotCollector{focused: focused}
+		sc := rovingSlotCollector{focused: focused, fka: isFullKeyboardAccessEnabled(t)}
 		scanRovingSlots(t, cur, cur, &sc, nil)
 		dst = append(dst, prevRovingScope{
 			groupID:  cur.id,

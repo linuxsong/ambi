@@ -178,22 +178,20 @@ func readStartupTextScaleFactor(plat platform.Platform) float32 {
 	return defaultTextScale
 }
 
-func readPlatformPreferences(plat platform.Platform) (SystemPreferences, platform.MotionMode) {
+func readPlatformPreferences(plat platform.Platform) SystemPreferences {
 	if plat == nil {
-		return defaultSystemPreferences(), platform.MotionFull
+		return defaultSystemPreferences()
 	}
 	if src, ok := plat.(platform.SystemPreferencesSource); ok {
-		snap := src.SystemPreferences()
-		return snapshotToPreferences(snap), snap.MotionMode
+		return snapshotToPreferences(src.SystemPreferences())
 	}
 	prefs := defaultSystemPreferences()
 	if plat.DarkAppearance() {
 		prefs.Appearance = AppearanceDark
 	}
-	motion := plat.MotionMode(false)
-	prefs.ReducedMotion = motion != platform.MotionFull
+	prefs.ReducedMotion = plat.MotionMode(false) != platform.MotionFull
 	prefs.DoubleClickInterval = plat.DoubleClickInterval()
-	return normalizeSystemPreferences(prefs), motion
+	return normalizeSystemPreferences(prefs)
 }
 
 func effectiveAccentColor(prefs SystemPreferences) Color {
@@ -356,14 +354,14 @@ func (a *App) syncDefaultThemeInBatch(prefs SystemPreferences) {
 }
 
 func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
-	nextPrefs, nextMotion := readPlatformPreferences(p)
+	nextPrefs := readPlatformPreferences(p)
 	if !a.isCurrentPlatformToken(p, epoch) {
 		return
 	}
-	a.applySystemPreferences(nextPrefs, nextMotion, true)
+	a.applySystemPreferences(nextPrefs, true)
 }
 
-func (a *App) applySystemPreferences(next SystemPreferences, nextMotion platform.MotionMode, notify bool) {
+func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
 	if a == nil {
 		return
 	}
@@ -376,13 +374,11 @@ func (a *App) applySystemPreferences(next SystemPreferences, nextMotion platform
 		return
 	}
 	next = normalizeSystemPreferences(next)
-	next.ReducedMotion = nextMotion != platform.MotionFull
 	prevPrefs := env.sysPrefs
 	prevLayoutScale := a.layoutTextScale()
 	prevBold := env.sysPrefs.BoldText
 
 	env.sysPrefs = next
-	env.systemMotion = nextMotion
 	env.prefsSeeded = true
 
 	normalReturn := false

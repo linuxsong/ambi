@@ -361,16 +361,11 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
-	if len(stops) == 0 {
+	eff := collectEffectiveTabStopsForAnchor(t, t.rootNode(), focusedID, buf[:0], nil)
+	if len(eff.stops) == 0 {
 		return
 	}
-	idx := findFocusedTabStopIndex(t, stops, focusedID)
-	nextID := pickNextTabStop(t, stops, idx, reverse)
-	if !nextID.Valid() {
-		return
-	}
-	w.requestFocusNode(nextID)
+	w.requestFocusNode(pickNextTabStop(eff, reverse))
 }
 
 func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {
@@ -390,25 +385,22 @@ func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int
 	return -1
 }
 
-func pickNextTabStop(t *treeStore, stops []NodeID, idx int, reverse bool) NodeID {
-	count := len(stops)
-	delta := 1
-	start := 0
-	if reverse {
-		delta = -1
-		start = count - 1
-	}
-	if idx >= 0 {
-		start = (idx + delta + count) % count
-	}
-	cand := start
-	for range count {
-		if resolved := resolveTabStopForFKA(t, stops[cand]); resolved.Valid() {
-			return resolved
+func pickNextTabStop(eff effectiveTabStops, reverse bool) NodeID {
+	count := len(eff.stops)
+	if eff.anchorIdx < 0 {
+		if reverse {
+			return eff.stops[count-1]
 		}
-		cand = (cand + delta + count) % count
+		return eff.stops[0]
 	}
-	return 0
+	if reverse {
+		return eff.stops[(eff.anchorIdx-1+count)%count]
+	}
+	next := eff.anchorIdx
+	if eff.anchorExact {
+		next++
+	}
+	return eff.stops[next%count]
 }
 
 func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev KeyEvent) bool {

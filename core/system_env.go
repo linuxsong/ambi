@@ -113,7 +113,6 @@ func constSystemPreferenceSources(app *App) SystemPreferenceSources {
 
 type appSystemEnv struct {
 	sysPrefs         SystemPreferences
-	systemMotion     platform.MotionMode
 	startupTextScale float32
 	motionPref       overrideMode
 	fkaPref          overrideMode
@@ -148,7 +147,6 @@ func newAppSystemEnv(app *App) *appSystemEnv {
 	prefs := defaultSystemPreferences()
 	env := &appSystemEnv{
 		sysPrefs:         prefs,
-		systemMotion:     platform.MotionFull,
 		startupTextScale: defaultTextScale,
 		textScaleMin:     minAllowedTextScale,
 		textScaleMax:     maxAllowedTextScale,
@@ -171,9 +169,6 @@ func (s *appSystemEnv) readyToDrainOutbox() bool {
 }
 
 func (s *appSystemEnv) clearDirtyOutboxes() {
-	if s == nil {
-		return
-	}
 	s.prefNotifyDirty = false
 	s.localeNotifyDirty = false
 }
@@ -273,37 +268,54 @@ func detachSystemWatchersCollectPanic(p platform.Platform) any {
 	return merged
 }
 
-func (a *App) detachOldPlatform(old platform.Platform, detachSysWatchers bool) {
-	if old == nil {
-		return
+func detachPlatformCollectPanic(p platform.Platform, detachSysWatchers bool) any {
+	if p == nil {
+		return nil
 	}
 	var merged any
 	if detachSysWatchers {
-		merged = mergePanic(merged, detachSystemWatchersCollectPanic(old))
+		merged = mergePanic(merged, detachSystemWatchersCollectPanic(p))
 	}
-	if cw, ok := old.(platform.ClipboardWatcher); ok {
+	if cw, ok := p.(platform.ClipboardWatcher); ok {
 		merged = mergePanic(merged, callRecover(func() {
 			cw.WatchClipboard(nil)
 		}))
 	}
-	if ac, ok := old.(platform.AsyncClipboard); ok {
+	if ac, ok := p.(platform.AsyncClipboard); ok {
 		merged = mergePanic(merged, callRecover(func() {
 			ac.SetClipboardWriteHandler(nil)
 		}))
 	}
-	if ap, ok := old.(platform.ActivationPlatform); ok {
+	if ap, ok := p.(platform.ActivationPlatform); ok {
 		merged = mergePanic(merged, callRecover(func() {
 			ap.SetActivationHandler(nil)
 		}))
 	}
-	if merged != nil {
+	return merged
+}
+
+func (a *App) detachOldPlatform(old platform.Platform, detachSysWatchers bool) {
+	if merged := detachPlatformCollectPanic(old, detachSysWatchers); merged != nil {
 		panic(merged)
 	}
+}
+
+type attachPlatformSnapshot struct {
+	oldPlat          platform.Platform
+	oldHadSysWatcher bool
+	oldStartupScale  float32
 }
 
 func (a *App) attachPlatformServices(s *appSystemEnv, p platform.Platform) bool {
 	if ac, ok := p.(platform.AsyncClipboard); ok {
 		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+		if !a.canAcceptWindow() {
+			ac.SetClipboardWriteHandler(nil)
+			return false
+		}
+		if a.isAttachAborted(s, p) {
+			return false
+		}
 	}
 	a.ensureClipboardWatcherAttached()
 	if a.isAttachAborted(s, p) {
@@ -316,6 +328,9 @@ func (a *App) attachPlatformServices(s *appSystemEnv, p platform.Platform) bool 
 				Name:    id.Name,
 				Version: id.Version,
 			})
+			if a.isAttachAborted(s, p) {
+				return false
+			}
 		}
 	}
 	if ap, ok := p.(platform.ActivationPlatform); ok {
@@ -323,18 +338,69 @@ func (a *App) attachPlatformServices(s *appSystemEnv, p platform.Platform) bool 
 		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
 			a.enqueuePlatformActivation(gen, payload)
 		})
+		if !a.canAcceptWindow() {
+			ap.SetActivationHandler(nil)
+			return false
+		}
 	}
 	return !a.isAttachAborted(s, p)
 }
 
-func (a *App) rollbackSystemWatchersIfUncommitted(s *appSystemEnv, p platform.Platform, normalExit *bool, orig any) {
-	var detachPanic any
-	if a.plat == p && s.watchersInstalled {
+func (a *App) restoreOldPlatformCollectPanic(s *appSystemEnv, snap attachPlatformSnapshot) any {
+	a.plat = snap.oldPlat
+	s.startupTextScale = snap.oldStartupScale
+	if snap.oldPlat == nil {
+		return nil
+	}
+	var merged any
+	servicesOK := false
+	merged = mergePanic(merged, callRecover(func() {
+		servicesOK = a.attachPlatformServices(s, snap.oldPlat)
+	}))
+	if !servicesOK || !snap.oldHadSysWatcher {
+		return merged
+	}
+	s.attachEpoch++
+	epoch := s.attachEpoch
+	s.watchersInstalled = true
+	merged = mergePanic(merged, callRecover(func() {
+		a.installSystemWatchers(s, snap.oldPlat, epoch)
+	}))
+	if a.plat == snap.oldPlat && s.watchersInstalled && (merged != nil || a.isAttachAborted(s, snap.oldPlat)) {
 		s.watchersInstalled = false
 		s.attachEpoch++
-		detachPanic = detachSystemWatchersCollectPanic(p)
+		merged = mergePanic(merged, detachSystemWatchersCollectPanic(snap.oldPlat))
 	}
-	if merged := mergePanic(orig, detachPanic); merged != nil {
+	return merged
+}
+
+func (a *App) rollbackUncommittedAttach(
+	s *appSystemEnv,
+	p platform.Platform,
+	snap attachPlatformSnapshot,
+	normalExit *bool,
+	orig any,
+) {
+	var rbPanic any
+	if orig != nil {
+		if a.canAcceptWindow() && a.plat == p {
+			hadWatchers := s.watchersInstalled
+			s.watchersInstalled = false
+			s.attachEpoch++
+			a.actBindGen.Add(1)
+			a.clipboard.clearLast()
+			a.clipboard.watcherAttached = false
+			rbPanic = detachPlatformCollectPanic(p, hadWatchers)
+			if !s.pendingRebind && a.canAcceptWindow() && a.plat == p {
+				rbPanic = mergePanic(rbPanic, a.restoreOldPlatformCollectPanic(s, snap))
+			}
+		}
+	} else if a.plat == p && s.watchersInstalled {
+		s.watchersInstalled = false
+		s.attachEpoch++
+		rbPanic = detachSystemWatchersCollectPanic(p)
+	}
+	if merged := mergePanic(orig, rbPanic); merged != nil {
 		*normalExit = false
 		panic(merged)
 	}
@@ -436,8 +502,11 @@ func (a *App) attachPlatformOnce(
 		}
 	}()
 
-	old := a.plat
-	oldHadSysWatchers := s.watchersInstalled
+	snap := attachPlatformSnapshot{
+		oldPlat:          a.plat,
+		oldHadSysWatcher: s.watchersInstalled,
+		oldStartupScale:  s.startupTextScale,
+	}
 	s.attachEpoch++
 	s.watchersInstalled = false
 	s.startupTextScale = defaultTextScale
@@ -445,7 +514,7 @@ func (a *App) attachPlatformOnce(
 	a.clipboard.clearLast()
 	a.clipboard.watcherAttached = false
 	a.plat = p
-	a.detachOldPlatform(old, oldHadSysWatchers)
+	a.detachOldPlatform(snap.oldPlat, snap.oldHadSysWatcher)
 	if a.isAttachAborted(s, p) {
 		normalExit = true
 		return
@@ -454,6 +523,15 @@ func (a *App) attachPlatformOnce(
 		normalExit = true
 		return
 	}
+
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		a.rollbackUncommittedAttach(s, p, snap, &normalExit, recover())
+	}()
+
 	if !a.attachPlatformServices(s, p) {
 		normalExit = true
 		return
@@ -461,14 +539,6 @@ func (a *App) attachPlatformOnce(
 
 	epoch := s.attachEpoch
 	s.watchersInstalled = true
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		a.rollbackSystemWatchersIfUncommitted(s, p, &normalExit, recover())
-	}()
-
 	a.installSystemWatchers(s, p, epoch)
 	if a.isAttachAborted(s, p) {
 		normalExit = true
@@ -476,7 +546,15 @@ func (a *App) attachPlatformOnce(
 	}
 
 	nextBaseline := readStartupTextScaleFactor(p)
-	nextPrefs, nextMotion := readPlatformPreferences(p)
+	if a.isAttachAborted(s, p) {
+		normalExit = true
+		return
+	}
+	nextPrefs := readPlatformPreferences(p)
+	if a.isAttachAborted(s, p) {
+		normalExit = true
+		return
+	}
 	nextLocale := readPlatformLocale(p)
 	if a.isAttachAborted(s, p) {
 		normalExit = true
@@ -491,9 +569,8 @@ func (a *App) attachPlatformOnce(
 	prevEffLangs := a.effectiveLocale().Languages
 	s.startupTextScale = nextBaseline
 	s.sysPrefs = nextPrefs
-	s.systemMotion = nextMotion
 	s.prefsSeeded = true
-	s.sysLocale = nextLocale.clone()
+	s.sysLocale = normalizeLocale(nextLocale)
 	s.localeSeeded = true
 
 	a.Batch(func() {
@@ -525,8 +602,7 @@ func (a *App) closeSystemEnvOnClose() {
 		env.pendingRebindPlat = nil
 		env.onSysPrefs = nil
 		env.onLocale = nil
-		env.prefNotifyDirty = false
-		env.localeNotifyDirty = false
+		env.clearDirtyOutboxes()
 		env.outboxPostScheduled = false
 		if hadWatchers && plat != nil {
 			merged = detachSystemWatchersCollectPanic(plat)
@@ -580,6 +656,38 @@ func (a *App) flushOrScheduleSystemOutboxes() {
 	a.drainSystemOutboxes()
 }
 
+func (a *App) drainPrefOutbox(env *appSystemEnv, steps *int) {
+	for a.canAcceptWindow() && env.prefNotifyDirty {
+		if *steps >= maxSystemOutboxDrainSteps {
+			env.prefNotifyDirty = false
+			a.recordAppError(fmt.Errorf("core: system preferences notification loop exceeded %d steps", maxSystemOutboxDrainSteps))
+			return
+		}
+		env.prefNotifyDirty = false
+		if cb := env.onSysPrefs; cb != nil {
+			*steps++
+			snap := env.sysPrefs
+			cb(snap)
+		}
+	}
+}
+
+func (a *App) drainLocaleOutbox(env *appSystemEnv, steps *int) {
+	for a.canAcceptWindow() && env.localeNotifyDirty {
+		if *steps >= maxSystemOutboxDrainSteps {
+			env.localeNotifyDirty = false
+			a.recordAppError(fmt.Errorf("core: system locale notification loop exceeded %d steps", maxSystemOutboxDrainSteps))
+			return
+		}
+		env.localeNotifyDirty = false
+		if cb := env.onLocale; cb != nil {
+			*steps++
+			snap := env.sysLocale.clone()
+			cb(snap)
+		}
+	}
+}
+
 func (a *App) drainSystemOutboxes() {
 	if a == nil {
 		return
@@ -596,31 +704,11 @@ func (a *App) drainSystemOutboxes() {
 			a.enqueueSystemOutboxPost(env, !normalReturn)
 		}
 	}()
-	steps := 0
+	prefSteps := 0
+	localeSteps := 0
 	for a.canAcceptWindow() && env.hasDirtyOutbox() {
-		if steps >= maxSystemOutboxDrainSteps {
-			env.clearDirtyOutboxes()
-			a.recordAppError(fmt.Errorf("core: system environment notification loop exceeded %d steps", maxSystemOutboxDrainSteps))
-			break
-		}
-		if env.prefNotifyDirty {
-			env.prefNotifyDirty = false
-			if cb := env.onSysPrefs; cb != nil {
-				steps++
-				snap := env.sysPrefs
-				cb(snap)
-			}
-			continue
-		}
-		if env.localeNotifyDirty {
-			env.localeNotifyDirty = false
-			if cb := env.onLocale; cb != nil {
-				steps++
-				snap := env.sysLocale.clone()
-				cb(snap)
-			}
-			continue
-		}
+		a.drainPrefOutbox(env, &prefSteps)
+		a.drainLocaleOutbox(env, &localeSteps)
 	}
 	normalReturn = true
 }

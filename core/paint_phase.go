@@ -54,12 +54,14 @@ type framePipeline struct {
 	pendingCheckPanic       *pendingCheckPanic
 	pendingCanvasSubLog     []*nodeSubscriber
 	pendingCanvasAnimLog    []NodeID
+	pendingCanvasDelayLog   []canvasDelayEntry
 	pendingDrawnCanvasLog   []NodeID
 	drawnCanvasIDs          map[NodeID]struct{}
 	nextDrawnCanvasIDs      map[NodeID]struct{}
 	pendingCanvasRecordings []pendingCanvasRec
 	committedCanvasTape     map[string]*canvasSceneRecording
 	verifyCanvasAnimIDs     map[NodeID]struct{}
+	verifyCanvasDelayWakes  map[NodeID]time.Time
 	canvasPaintTxActive     bool
 	counters                corebridge.FrameCounters
 	paintRC                 paintReadCtx
@@ -150,7 +152,7 @@ func (p *framePipeline) needsAnimationFrame() bool {
 }
 
 func (p *framePipeline) prepareAnimationConsumersForFrame() {
-	if p.verifyOnly || !p.tree.canTrackAnim() || !p.tree.anim.hasAnyConsumers() {
+	if p.verifyOnly || !p.tree.isLiveAnimTree() || !p.tree.anim.hasAnyConsumers() {
 		return
 	}
 	if !p.hasCommittedFrame || !p.now.Equal(p.lastFrameNow) {
@@ -435,6 +437,7 @@ type paintCanvasTxMark struct {
 	subLogLen   int
 	imageLogLen int
 	animLogLen  int
+	delayLogLen int
 	drawnLogLen int
 	recLogLen   int
 }
@@ -443,6 +446,7 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	clear(p.pendingCanvasSubLog)
 	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
 	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 	p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:0]
 	clear(p.pendingCanvasRecordings)
 	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
@@ -460,6 +464,7 @@ func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
 		subLogLen:   len(p.pendingCanvasSubLog),
 		imageLogLen: p.canvasImages.mark(),
 		animLogLen:  len(p.pendingCanvasAnimLog),
+		delayLogLen: len(p.pendingCanvasDelayLog),
 		drawnLogLen: len(p.pendingDrawnCanvasLog),
 		recLogLen:   len(p.pendingCanvasRecordings),
 	}
@@ -481,6 +486,9 @@ func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
 	if m.animLogLen < len(p.pendingCanvasAnimLog) {
 		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:m.animLogLen]
 	}
+	if m.delayLogLen < len(p.pendingCanvasDelayLog) {
+		p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:m.delayLogLen]
+	}
 	if m.drawnLogLen < len(p.pendingDrawnCanvasLog) {
 		p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:m.drawnLogLen]
 	}
@@ -501,14 +509,10 @@ func (p *framePipeline) rollbackCanvasPaintTx() {
 	}
 }
 
-func (p *framePipeline) commitCanvasPaintTx() {
-	if p.verifyOnly {
-		if len(p.pendingCanvasAnimLog) == 0 {
-			if len(p.verifyCanvasAnimIDs) > 0 {
-				clear(p.verifyCanvasAnimIDs)
-			}
-			return
-		}
+func (p *framePipeline) commitVerifyCanvasPaintTx() {
+	if len(p.pendingCanvasAnimLog) == 0 {
+		clear(p.verifyCanvasAnimIDs)
+	} else {
 		if p.verifyCanvasAnimIDs == nil {
 			p.verifyCanvasAnimIDs = make(map[NodeID]struct{}, len(p.pendingCanvasAnimLog))
 		} else {
@@ -517,7 +521,29 @@ func (p *framePipeline) commitCanvasPaintTx() {
 		for _, id := range p.pendingCanvasAnimLog {
 			p.verifyCanvasAnimIDs[id] = struct{}{}
 		}
-		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	}
+	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+
+	if len(p.pendingCanvasDelayLog) == 0 {
+		clear(p.verifyCanvasDelayWakes)
+	} else {
+		if p.verifyCanvasDelayWakes == nil {
+			p.verifyCanvasDelayWakes = make(map[NodeID]time.Time, len(p.pendingCanvasDelayLog))
+		} else {
+			clear(p.verifyCanvasDelayWakes)
+		}
+		for _, e := range p.pendingCanvasDelayLog {
+			if e.id != 0 && !e.at.IsZero() {
+				p.verifyCanvasDelayWakes[e.id] = minNonZeroTime(p.verifyCanvasDelayWakes[e.id], e.at)
+			}
+		}
+	}
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
+}
+
+func (p *framePipeline) commitCanvasPaintTx() {
+	if p.verifyOnly {
+		p.commitVerifyCanvasPaintTx()
 		return
 	}
 	for _, sub := range p.pendingCanvasSubLog {
@@ -529,10 +555,12 @@ func (p *framePipeline) commitCanvasPaintTx() {
 	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
 
 	p.canvasImages.commit(p.win)
-	if p.tree != nil && p.tree.canTrackAnim() {
+	if p.tree != nil && p.tree.isLiveAnimTree() {
 		p.tree.anim.replaceCanvasMoving(p.pendingCanvasAnimLog)
+		p.tree.anim.replaceCanvasDelayWakes(p.pendingCanvasDelayLog)
 	}
 	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 	p.commitDrawnCanvasSubs()
 
 	if p.verifyIncremental {
@@ -595,7 +623,9 @@ func (p *framePipeline) clearEmptyCanvasState() {
 	p.pendingCheckPanic = nil
 	if p.verifyOnly {
 		clear(p.verifyCanvasAnimIDs)
+		clear(p.verifyCanvasDelayWakes)
 		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+		p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 		return
 	}
 	p.rollbackCanvasPaintTx()
@@ -605,8 +635,9 @@ func (p *framePipeline) clearEmptyCanvasState() {
 				n.cold.canvas.sub.clearDeps()
 			}
 		}
-		if p.tree.canTrackAnim() {
+		if p.tree.isLiveAnimTree() {
 			p.tree.anim.replaceCanvasMoving(nil)
+			p.tree.anim.replaceCanvasDelayWakes(nil)
 		}
 	}
 	clear(p.drawnCanvasIDs)

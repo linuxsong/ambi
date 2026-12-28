@@ -1,7 +1,5 @@
 package core
 
-import "time"
-
 type inheritedStyleCtx struct {
 	theme               *Theme
 	layoutDir           LayoutDirection
@@ -601,8 +599,14 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	if readOnly {
 		// Under phaseVerifyReadOnly, evaluate strictly read-only without
 		// mutating App.phase or registering paintSub dependencies.
+		var verifyRec readRecorder
+		var recPtr *readRecorder
+		if p.verifyOnly {
+			recPtr = &verifyRec
+		}
 		p.paintRC = paintReadCtx{
 			app:            app,
+			readTarget:     recPtr,
 			now:            p.now,
 			motionModeVal:  p.effectiveMotionMode(),
 			motionEpochVal: p.effectiveMotionEpoch(),
@@ -618,6 +622,12 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			}
 		}()
 		evalPaintBindings(&p.paintRC, th, *b, dst)
+		if p.verifyOnly {
+			if !p.styleTx.recordPaintAnim(n.id, verifyRec.stillMoving, verifyRec.delayWakeAt) && p.tree.canRecordAnimState() {
+				p.tree.anim.setPaintMoving(n.id, verifyRec.stillMoving)
+				p.tree.anim.setDelayWake(n.id, delaySlotPaint, verifyRec.delayWakeAt)
+			}
+		}
 		return
 	}
 	if dyn.paintSub == nil {
@@ -664,8 +674,9 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()
-	if !p.styleTx.recordPaintAnim(n.id, rec.stillMoving, time.Time{}) && p.tree.canRecordAnimState() {
+	if !p.styleTx.recordPaintAnim(n.id, rec.stillMoving, rec.delayWakeAt) && p.tree.canRecordAnimState() {
 		p.tree.anim.setPaintMoving(n.id, rec.stillMoving)
+		p.tree.anim.setDelayWake(n.id, delaySlotPaint, rec.delayWakeAt)
 	}
 	committed = true
 }

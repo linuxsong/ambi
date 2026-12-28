@@ -70,8 +70,17 @@ func (a *animClockState) reset() {
 	a.active = false
 }
 
+type canvasDelayEntry struct {
+	id NodeID
+	at time.Time
+}
+
 func (a *animClockState) setRootMoving(moving bool) {
 	a.rootReconcile = moving
+}
+
+func (a *animClockState) setRootDelayWake(at time.Time) {
+	a.rootDelayWake = at
 }
 
 func (a *animClockState) setReconcileMoving(id NodeID, moving bool) {
@@ -110,11 +119,35 @@ func (a *animClockState) clearPaintNode(id NodeID) {
 	if len(a.paintIDs) > 0 {
 		delete(a.paintIDs, id)
 	}
+	a.setDelayWake(id, delaySlotPaint, time.Time{})
 }
 
 func (a *animClockState) clearCanvasNode(id NodeID) {
 	if len(a.canvasIDs) > 0 {
 		delete(a.canvasIDs, id)
+	}
+	a.setDelayWake(id, delaySlotCanvas, time.Time{})
+}
+
+func (a *animClockState) replaceCanvasDelayWakes(entries []canvasDelayEntry) {
+	for id := range a.delayWakes {
+		rec := a.delayWakes[id]
+		if rec.canvasAt.IsZero() {
+			continue
+		}
+		rec.canvasAt = time.Time{}
+		if rec.earliest().IsZero() {
+			delete(a.delayWakes, id)
+		} else {
+			a.delayWakes[id] = rec
+		}
+	}
+	for _, e := range entries {
+		if e.id == 0 || e.at.IsZero() {
+			continue
+		}
+		cur := a.delayWakes[e.id]
+		a.setDelayWake(e.id, delaySlotCanvas, minNonZeroTime(cur.canvasAt, e.at))
 	}
 }
 
@@ -211,10 +244,6 @@ func (t *treeStore) isLiveAnimTree() bool {
 
 func (t *treeStore) canRecordAnimState() bool {
 	return t != nil && (t.arena.isVerifyArena || !t.app.isVerifyReadOnly())
-}
-
-func (t *treeStore) canTrackAnim() bool {
-	return t.isLiveAnimTree()
 }
 
 // markAnimationConsumersDirty invalidates every live FrameClock consumer recorded

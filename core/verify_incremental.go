@@ -617,6 +617,7 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.comp != nil ||
 		src.kind == kindFunc ||
 		c.canvas != nil ||
+		c.paintBindings != nil ||
 		src.kind == kindCanvas ||
 		c.boundary != nil ||
 		c.overlay != nil ||
@@ -821,6 +822,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
+	clonePreFrameAnimState(&mainTree.anim, &refTree.anim, idMap)
 	return refTree
 }
 
@@ -839,6 +841,10 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.eachRowScopePos = sc.eachRowScopePos
 		dc.ref = sc.ref
 		dc.styleChain = sc.styleChain
+		if sc.paintBindings != nil {
+			cp := *sc.paintBindings
+			dc.paintBindings = &cp
+		}
 		if sc.theme != nil {
 			dc.theme = &themeScopeCold{
 				override:          sc.theme.override,
@@ -1268,6 +1274,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := comparePresentedStyleState(&mainTree.presented, &refTree.presented, mainToRef); err != nil {
 		return err
 	}
+	if err := compareAnimClockState(&mainTree.anim, &refTree.anim, mainToRef); err != nil {
+		return err
+	}
 	if err := compareTreeRefs(mainTree, refTree, mainToRef); err != nil {
 		return err
 	}
@@ -1301,6 +1310,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareCanvasAnimIDs(mainTree.anim.canvasIDs, refPipe.verifyCanvasAnimIDs, mainToRef); err != nil {
 		return err
 	}
+	if err := compareCanvasDelayWakes(mainTree.anim.delayWakes, refPipe.verifyCanvasDelayWakes, mainToRef); err != nil {
+		return err
+	}
 	if refPipe.oracle != nil && refPipe.oracle.canvasRecordingEnabled && (refPipe.oracle.tape == nil || !refPipe.oracle.tape.canvasDidPaint) {
 		for path := range refPipe.oracle.committedCanvas {
 			if _, used := refPipe.oracle.committedUsed[path]; !used {
@@ -1312,6 +1324,138 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		return err
 	}
 	return compareRenderBridges(&mainPipe.render, &refPipe.render)
+}
+
+func nonCanvasDelayRec(r delayWakeRec) delayWakeRec {
+	r.canvasAt = time.Time{}
+	return r
+}
+
+func delayWakeRecEqual(a, b delayWakeRec) bool {
+	return a.reconcileAt.Equal(b.reconcileAt) &&
+		a.paintAt.Equal(b.paintAt) &&
+		a.canvasAt.Equal(b.canvasAt) &&
+		a.transitionAt.Equal(b.transitionAt) &&
+		a.scaleCooldownAt.Equal(b.scaleCooldownAt)
+}
+
+func cloneNodeIDSet(src map[NodeID]struct{}, idMap map[NodeID]NodeID) map[NodeID]struct{} {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[NodeID]struct{}, len(src))
+	for mid := range src {
+		if rid, ok := idMap[mid]; ok {
+			dst[rid] = struct{}{}
+		}
+	}
+	return dst
+}
+
+func clonePreFrameAnimState(src, dst *animClockState, idMap map[NodeID]NodeID) {
+	dst.rootReconcile = src.rootReconcile
+	dst.rootDelayWake = src.rootDelayWake
+	dst.reconcileIDs = cloneNodeIDSet(src.reconcileIDs, idMap)
+	dst.paintIDs = cloneNodeIDSet(src.paintIDs, idMap)
+	dst.transitionIDs = cloneNodeIDSet(src.transitionIDs, idMap)
+	if len(src.delayWakes) == 0 {
+		return
+	}
+	for mid := range src.delayWakes {
+		rec := nonCanvasDelayRec(src.delayWakes[mid])
+		if rec.earliest().IsZero() {
+			continue
+		}
+		if rid, ok := idMap[mid]; ok {
+			if dst.delayWakes == nil {
+				dst.delayWakes = make(map[NodeID]delayWakeRec, len(src.delayWakes))
+			}
+			dst.delayWakes[rid] = rec
+		}
+	}
+}
+
+func compareNodeIDSet(label string, mainSet, refSet map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
+	if len(mainSet) != len(refSet) {
+		return mismatchf("%s len mismatch: main=%d ref=%d", label, len(mainSet), len(refSet))
+	}
+	for mid := range mainSet {
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("%s ID %d missing in mainToRef", label, mid)
+		}
+		if _, found := refSet[rid]; !found {
+			return mismatchf("%s ID main=%d mapped=%d missing in ref", label, mid, rid)
+		}
+	}
+	return nil
+}
+
+func compareAnimClockState(mainAnim, refAnim *animClockState, mainToRef map[NodeID]NodeID) error {
+	if mainAnim.rootReconcile != refAnim.rootReconcile {
+		return mismatchf("anim.rootReconcile mismatch: main=%v ref=%v", mainAnim.rootReconcile, refAnim.rootReconcile)
+	}
+	if !mainAnim.rootDelayWake.Equal(refAnim.rootDelayWake) {
+		return mismatchf("anim.rootDelayWake mismatch: main=%v ref=%v", mainAnim.rootDelayWake, refAnim.rootDelayWake)
+	}
+	if err := compareNodeIDSet("anim.reconcileIDs", mainAnim.reconcileIDs, refAnim.reconcileIDs, mainToRef); err != nil {
+		return err
+	}
+	if err := compareNodeIDSet("anim.paintIDs", mainAnim.paintIDs, refAnim.paintIDs, mainToRef); err != nil {
+		return err
+	}
+	if err := compareNodeIDSet("anim.transitionIDs", mainAnim.transitionIDs, refAnim.transitionIDs, mainToRef); err != nil {
+		return err
+	}
+	mainNonCanvas := 0
+	for mid := range mainAnim.delayWakes {
+		mr := nonCanvasDelayRec(mainAnim.delayWakes[mid])
+		if mr.earliest().IsZero() {
+			continue
+		}
+		mainNonCanvas++
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("anim.delayWakes ID %d missing in mainToRef", mid)
+		}
+		rr := nonCanvasDelayRec(refAnim.delayWakes[rid])
+		if !delayWakeRecEqual(mr, rr) {
+			return mismatchf("anim.delayWakes[%d] mismatch: main=%+v ref=%+v", mid, mr, rr)
+		}
+	}
+	refNonCanvas := 0
+	for rid := range refAnim.delayWakes {
+		if !nonCanvasDelayRec(refAnim.delayWakes[rid]).earliest().IsZero() {
+			refNonCanvas++
+		}
+	}
+	if mainNonCanvas != refNonCanvas {
+		return mismatchf("anim.delayWakes non-canvas count mismatch: main=%d ref=%d", mainNonCanvas, refNonCanvas)
+	}
+	return nil
+}
+
+func compareCanvasDelayWakes(mainDelays map[NodeID]delayWakeRec, refDelays map[NodeID]time.Time, mainToRef map[NodeID]NodeID) error {
+	mainCount := 0
+	for mid := range mainDelays {
+		at := mainDelays[mid].canvasAt
+		if at.IsZero() {
+			continue
+		}
+		mainCount++
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("canvas delay wake ID %d missing in mainToRef", mid)
+		}
+		refAt, found := refDelays[rid]
+		if !found || !at.Equal(refAt) {
+			return mismatchf("canvas delay wake main=%d mapped=%d mismatch: main=%v ref=%v (found=%v)", mid, rid, at, refAt, found)
+		}
+	}
+	if mainCount != len(refDelays) {
+		return mismatchf("canvas delay wakes len mismatch: main=%d ref=%d", mainCount, len(refDelays))
+	}
+	return nil
 }
 
 func compareCanvasAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {

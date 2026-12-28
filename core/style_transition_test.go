@@ -568,6 +568,7 @@ func TestStyleTxRawPanicPublishLayerRollbackAndAtomicity(t *testing.T) {
 				tfState := NewTextFieldState("hello")
 				var zeroTF TextFieldState
 				scrollCtrl := NewScrollController()
+				var ovAnim Animated[float32]
 
 				hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
 					v := ver.Get(cx)
@@ -580,7 +581,6 @@ func TestStyleTxRawPanicPublishLayerRollbackAndAtomicity(t *testing.T) {
 					var ovContent func(*Cx) Element
 					if ovOpen.Get(cx) {
 						ovContent = func(ocx *Cx) Element {
-							var ovAnim Animated[float32]
 							ovAnim.AnimateTo(ocx, 1, Timing{}.Duration(200*time.Millisecond))
 							_ = ovAnim.Value(ocx)
 							return Div().ID("ov-content").Style(NewStyle().Width(50).Height(30).Build())

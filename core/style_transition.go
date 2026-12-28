@@ -194,6 +194,16 @@ func (p *framePipeline) rollbackOverlayPublishTx() {
 			sub.clearDeps()
 		}
 	}
+	if p.tree != nil {
+		for _, op := range ov.deferredAnimOps {
+			if ovNode := p.tree.arena.resolve(op.id); ovNode != nil && ovNode.flags&flagDead == 0 {
+				if oc := ovNode.overlayCold(); oc != nil {
+					oc.ovDirty |= ovDirtyContent
+				}
+				p.tree.markOverlaySubDirty(ovNode)
+			}
+		}
+	}
 	if len(ov.deferredUnmountRoots) > 0 {
 		p.stageSubtreeUnmount(ov.deferredUnmountRoots)
 	}

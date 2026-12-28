@@ -1326,6 +1326,9 @@ func (cx *Cx) canRecordAnimClock() bool {
 	if cx == nil || cx.readTarget == nil {
 		return false
 	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return true
+	}
 	if cx.app != nil {
 		return !cx.app.isVerifyReadOnly()
 	}
@@ -1492,6 +1495,9 @@ func (c *paintReadCtx) canRecordAnimClock() bool {
 	if c == nil || c.readTarget == nil {
 		return false
 	}
+	if c.verifyArena {
+		return true
+	}
 	if c.app != nil {
 		return !c.app.isVerifyReadOnly()
 	}
@@ -1499,7 +1505,13 @@ func (c *paintReadCtx) canRecordAnimClock() bool {
 }
 
 func (c *paintReadCtx) recordRead(dep depNode) {
-	if !c.canRecordAnimClock() {
+	if c == nil || c.readTarget == nil || c.verifyArena {
+		return
+	}
+	if c.app != nil && c.app.isVerifyReadOnly() {
+		return
+	}
+	if c.app == nil && isActiveUIAppVerifyReadOnly() {
 		return
 	}
 	c.readTarget.record(dep)

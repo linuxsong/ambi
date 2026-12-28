@@ -2906,11 +2906,15 @@ func (p *framePipeline) executeCanvasPaint(
 	if rec.stillMoving {
 		p.pendingCanvasAnimLog = append(p.pendingCanvasAnimLog, n.id)
 	}
+	if !rec.delayWakeAt.IsZero() {
+		p.pendingCanvasDelayLog = append(p.pendingCanvasDelayLog, canvasDelayEntry{id: n.id, at: rec.delayWakeAt})
+	}
 	if sceneRec != nil {
 		if len(rec.reads) > 0 {
 			sceneRec.deps = slices.Clone(rec.reads)
 		}
 		sceneRec.stillMoving = rec.stillMoving
+		sceneRec.delayWakeAt = rec.delayWakeAt
 		p.oracle.tape.recordCanvas(nodePath, sceneRec)
 		p.pendingCanvasRecordings = append(p.pendingCanvasRecordings, pendingCanvasRec{
 			path: nodePath,
@@ -2979,6 +2983,9 @@ func (p *framePipeline) replayCanvasRecording(sc *scene.Scene, n *RenderNode, pa
 	replayCanvasOps(sc, rec)
 	if rec.stillMoving {
 		p.pendingCanvasAnimLog = append(p.pendingCanvasAnimLog, n.id)
+	}
+	if !rec.delayWakeAt.IsZero() {
+		p.pendingCanvasDelayLog = append(p.pendingCanvasDelayLog, canvasDelayEntry{id: n.id, at: rec.delayWakeAt})
 	}
 }
 

@@ -3,7 +3,6 @@ package core
 import (
 	"maps"
 	"slices"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -1430,8 +1429,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		ovPrevTheme := nodePresentedTheme(t, ovNode)
 		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath, ovPrevText, ovPrevTheme)
 		sub.commitRecord()
-		if !p.overlayTx.deferOverlayAnimReconcile(ovNode.id, rec.stillMoving, time.Time{}) && t.canRecordAnimState() {
+		if !p.overlayTx.deferOverlayAnimReconcile(ovNode.id, rec.stillMoving, rec.delayWakeAt) && t.canRecordAnimState() {
 			t.anim.setReconcileMoving(ovNode.id, rec.stillMoving)
+			t.anim.setDelayWake(ovNode.id, delaySlotReconcile, rec.delayWakeAt)
 		}
 		committed = true
 	}()

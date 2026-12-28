@@ -1021,6 +1021,7 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 	if sess.drag.state == dragPending {
 		sess.drag = pointerDrag{}
 	}
+	r.clearExternalDragOutPendingForButton(sess.id, sess.typ, PointerButtonNone)
 	r.resetEditableInteraction()
 	sess.secondary.clearAllPending()
 	r.nextCaptureGen++
@@ -1455,6 +1456,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 		if r.isEditableDragPointer(ev.PointerID, ev.Type) {
 			r.stopEditableDrag()
 		}
+		r.clearExternalDragOutPendingForButton(ev.PointerID, ev.Type, ev.Button)
 	}
 	ev.Clicks = r.resolveDownClicks(ev, 0)
 	ev.Buttons = visibleButtons(sess)

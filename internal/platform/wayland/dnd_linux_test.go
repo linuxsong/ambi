@@ -116,23 +116,50 @@ func TestWaylandV3MissingSourceActionsDefaultsToDragCopy(t *testing.T) {
 }
 
 func TestWaylandV3ExplicitZeroSourceActionsEmitsAllowedSetTrueAllowedNone(t *testing.T) {
-	p := &Platform{client: &client{
-		version: func(uintptr) uint32 { return 3 },
-		marshal: func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { return 0 },
-		flush:   func(uintptr) int32 { return 0 },
-	}}
+	var pin runtime.Pinner
+	t.Cleanup(pin.Unpin)
+	emitCString := func(s string) uintptr {
+		b := append([]byte(s), 0)
+		pin.Pin(&b[0])
+		return uintptr(unsafe.Pointer(&b[0]))
+	}
+	p := &Platform{
+		proxies: make(map[uintptr]struct{}),
+		tokens:  make(map[uintptr]uintptr),
+		client: &client{
+			version:       func(uintptr) uint32 { return 3 },
+			addDispatcher: func(uintptr, uintptr, uintptr, uintptr) int32 { return 0 },
+			marshal:       func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { return 0 },
+			flush:         func(uintptr) int32 { return 0 },
+		},
+	}
 	rec := &waylandDragRecorder{reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
 		if ev.Kind == platform.ExternalDragLeave {
 			return platform.DragNone
 		}
 		return platform.DragCopy | platform.DragMove
 	}}
-	seat := inputSeat{input: &input{p: p}}
-	seat.drag = seatDragState{
-		window: &window{p: p, handler: rec},
-		offer:  &selectionOffer{proxy: 2, hasSourceActions: true, sourceActions: 0, types: map[string]string{clipboardTextPlain: clipboardTextPlain}},
+	w := &window{p: p, handler: rec, surface: 5, width: 200, height: 120}
+	p.windows = map[uintptr]*window{5: w}
+	p.input = &input{p: p, seats: map[uint32]*inputSeat{}}
+	seat := &inputSeat{input: p.input, seatClipboard: seatClipboard{offers: make(map[uintptr]*selectionOffer)}}
+	const offerProxy uintptr = 202
+	seat.dataDeviceEvent(0, []uintptr{offerProxy})
+	offerToken := p.tokens[offerProxy]
+	t.Cleanup(func() { deleteListener(offerToken) })
+	offerListenerVal, ok := listeners.Load(offerToken)
+	if !ok {
+		t.Fatalf("missing offer listener for proxy %d", offerProxy)
 	}
-	seat.evaluateDragMove()
+	offerListener := offerListenerVal.(listener)
+	offerListener(0, []uintptr{emitCString(clipboardTextPlain)})
+	seat.dataDeviceEvent(1, []uintptr{1, 5, 10 * 256, 20 * 256, offerProxy})
+	if len(rec.events) != 1 || !rec.events[0].AllowedSet || rec.events[0].Allowed != platform.DragCopy {
+		t.Fatalf("pre-source_actions enter events=%+v, want AllowedSet=true Allowed=DragCopy", rec.events)
+	}
+	rec.events = nil
+	// Real wl_data_offer.source_actions (op=1, arg=0) event path (clipboard_linux.go:118).
+	offerListener(1, []uintptr{0})
 	if len(rec.events) != 1 || !rec.events[0].AllowedSet || rec.events[0].Allowed != platform.DragNone || seat.drag.op != platform.DragNone || seat.drag.accepted {
 		t.Fatalf("explicit zero source_actions v3 events=%+v drag=%+v, want AllowedSet=true Allowed=DragNone rejected", rec.events, seat.drag)
 	}

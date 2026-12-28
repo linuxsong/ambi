@@ -680,7 +680,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.flush.aborted = true
 	r.discardPendingInputsOnExit()
 	r.extOutPending = externalDragOutPending{}
-	extNeedWake := r.retireExternalDragNoWake(deliveryNotify)
+	extNeedWake := r.retireExternalDragNoWake(deliveryNotify, true)
 	r.clearPreFrameSnapshots()
 
 	var hBuf [nodeChainStackCap]NodeID

@@ -954,7 +954,12 @@ func (a *app) cancelAllFilePanels() {
 	if a == nil || len(a.filePanels) == 0 {
 		return
 	}
+	a.enterCallback()
+	defer a.leaveCallback()
 	for _, slot := range maps.Clone(a.filePanels) {
+		if a.ffiTripped() {
+			return
+		}
 		if slot != nil && slot.cancel != nil {
 			slot.cancel(false)
 		}
@@ -1021,19 +1026,25 @@ func (a *app) beginNativeFilePanel(
 
 		var stopAfter func() bool
 		cancelNow := func(deferCallback bool) {
+			if deferCallback {
+				slot.deferCancel.Store(true)
+			}
 			if slot.state.CompareAndSwap(panelStateOpen, panelStateCanceling) {
-				if deferCallback {
-					slot.deferCancel.Store(true)
-				}
 				if stopAfter != nil {
 					stopAfter()
 				}
 				withPool(func() {
 					send(panel, "cancel:", objc.ID(0))
+					if a.ffiTripped() {
+						return
+					}
 					if sheetParentID != 0 && slot.state.Load() == panelStateCanceling && send(panel, "sheetParent") == sheetParentID {
 						send(sheetParentID, "endSheet:", panel)
 					}
 				})
+			}
+			if a.ffiTripped() {
+				return
 			}
 			if (!a.running || a.shuttingDown) && slot.state.CompareAndSwap(panelStateCanceling, panelStateDone) {
 				if a.filePanels != nil && a.filePanels[ownerID] == slot {

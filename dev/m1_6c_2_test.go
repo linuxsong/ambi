@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sync/atomic"
 	"testing"
 
@@ -35,6 +36,42 @@ func (f *devSpyFile) OpenRead() (io.ReadCloser, error) {
 func (f *devSpyFile) OpenWrite() (io.WriteCloser, error) { return nil, core.ErrUnsupported }
 func (f *devSpyFile) Close() error {
 	f.closeCalls.Add(1)
+	return nil
+}
+
+type devValFile struct {
+	id         int
+	closeCalls *atomic.Int32
+}
+
+func (f devValFile) Name() string                       { return "val.txt" }
+func (f devValFile) MIMEType() string                   { return "" }
+func (f devValFile) Size() int64                        { return 0 }
+func (f devValFile) Path() string                       { return "" }
+func (f devValFile) OpenRead() (io.ReadCloser, error)   { return nil, core.ErrUnsupported }
+func (f devValFile) OpenWrite() (io.WriteCloser, error) { return nil, core.ErrUnsupported }
+func (f devValFile) Close() error {
+	if f.closeCalls != nil {
+		f.closeCalls.Add(1)
+	}
+	return nil
+}
+
+type devNaNValFile struct {
+	tag        float64
+	closeCalls *atomic.Int32
+}
+
+func (f devNaNValFile) Name() string                       { return "nan.txt" }
+func (f devNaNValFile) MIMEType() string                   { return "" }
+func (f devNaNValFile) Size() int64                        { return 0 }
+func (f devNaNValFile) Path() string                       { return "" }
+func (f devNaNValFile) OpenRead() (io.ReadCloser, error)   { return nil, core.ErrUnsupported }
+func (f devNaNValFile) OpenWrite() (io.WriteCloser, error) { return nil, core.ErrUnsupported }
+func (f devNaNValFile) Close() error {
+	if f.closeCalls != nil {
+		f.closeCalls.Add(1)
+	}
 	return nil
 }
 
@@ -132,6 +169,9 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	if heldSaveErr != nil || heldSpy.closeCalls.Load() != 1 {
 		t.Fatalf("held save err=%v closed=%d, want nil, 1", heldSaveErr, heldSpy.closeCalls.Load())
 	}
+	if pending[0].Canceled() {
+		t.Fatal("normally settled save PendingFileDialog reported Canceled() == true")
+	}
 
 	// Held OpenFiles via ResolveOpen + CompleteNativeClose on canceled dialog.
 	h2 := dev.NewHeadless(
@@ -162,6 +202,9 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	if heldOpenCount != 1 || openHeldSpy.closeCalls.Load() != 1 {
 		t.Fatalf("heldOpenCount=%d closed=%d, want 1, 1", heldOpenCount, openHeldSpy.closeCalls.Load())
 	}
+	if openPending[0].Canceled() {
+		t.Fatal("normally settled open PendingFileDialog reported Canceled() == true")
+	}
 	ctxCancel, cancel := context.WithCancel(context.Background())
 	var cancelErr error
 	h2.App().OpenFiles(ctxCancel, core.OpenFileOptions{Title: "CancelMe", Parent: h2.Window()}, func(_ []core.FileHandle, err error) {
@@ -178,6 +221,9 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	if !errors.Is(cancelErr, core.ErrCanceled) {
 		t.Fatalf("cancelErr = %v, want ErrCanceled", cancelErr)
 	}
+	if !cancelPending[0].Canceled() {
+		t.Fatal("canceled PendingFileDialog reported Canceled() == false after CompleteNativeClose")
+	}
 
 	// Now modal panel is dismissed -> RequestClose closes the window and ownsApp cleans up unconsumedSpy!
 	h.RequestClose()
@@ -193,6 +239,13 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	nilH.StubSaveFile(nilSave, nil)
 	if nilOpen.closeCalls.Load() != 1 || nilSave.closeCalls.Load() != 1 {
 		t.Fatalf("nil Headless stub close counts: open=%d save=%d, want 1, 1", nilOpen.closeCalls.Load(), nilSave.closeCalls.Load())
+	}
+	var valCloseCalls, nanCloseCalls atomic.Int32
+	dupVal := devValFile{id: 42, closeCalls: &valCloseCalls}
+	nanVal := devNaNValFile{tag: math.NaN(), closeCalls: &nanCloseCalls}
+	nilH.StubOpenFiles([]core.FileHandle{dupVal, dupVal, nanVal}, nil)
+	if valCloseCalls.Load() != 1 || nanCloseCalls.Load() != 1 {
+		t.Fatalf("value FileHandle dedup close counts: val=%d nan=%d, want 1, 1", valCloseCalls.Load(), nanCloseCalls.Load())
 	}
 	var nilPending *dev.PendingFileDialog
 	if nilPending.Canceled() || nilPending.ResolveOpen(nil, nil) || nilPending.ResolveSave(nil, nil) {
@@ -274,6 +327,9 @@ func TestDevDropExternalAtAndDropFilesOwnership(t *testing.T) {
 		core.Column(
 			core.Div().ID("zone").
 				Style(core.NewStyle().Width(120).Height(60).Build()).
+				OnExternalDragOver(func(_ *core.Cx, ev core.ExternalDropEvent) core.DropOperation {
+					return ev.Allowed
+				}).
 				OnExternalDrop(core.DataFormatFiles|core.DataFormatText, func(_ *core.Cx, ev core.ExternalDropEvent) bool {
 					for _, fh := range ev.Data.Files {
 						dropped = append(dropped, fh.Name())

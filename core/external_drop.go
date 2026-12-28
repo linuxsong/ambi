@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image/png"
 	"path/filepath"
@@ -122,6 +123,10 @@ func constrainAllowedForFiles(allowed DropOperation, hasFiles bool) DropOperatio
 	return allowed
 }
 
+func defaultExternalDropOp(effAllowed DropOperation) DropOperation {
+	return effAllowed & DropCopy
+}
+
 func constrainExternalDropOp(op, effAllowed DropOperation) DropOperation {
 	if effAllowed == DropNone {
 		return DropNone
@@ -208,7 +213,6 @@ func (r *inputRouter) externalDragDispatchAborted() bool {
 		r.win.closed ||
 		r.win.hidden ||
 		r.win.hideGen != r.activeStartHideGen ||
-		r.activeAborted ||
 		r.commitGen != r.activeStartCommitGen ||
 		r.win.isBlockedByModalFilePanel()
 }
@@ -241,8 +245,8 @@ func (r *inputRouter) buildExternalDropEventForNode(
 func (r *inputRouter) buildFrozenExternalLeaveEvent(snap frozenInteractNode, old externalDragState) ExternalDropEvent {
 	ev := ExternalDropEvent{
 		Target:   old.targetID,
-		Formats:  old.matchedFormats,
-		Allowed:  constrainAllowedForFiles(old.allowed, old.matchedFormats&DataFormatFiles != 0),
+		Formats:  old.formats,
+		Allowed:  old.allowed,
 		Position: old.lastPos,
 		Leave:    true,
 	}
@@ -288,8 +292,7 @@ func (r *inputRouter) invokeExternalDragLeaveSync(old externalDragState) {
 	if n == nil || n.flags&flagDead != 0 || spec == nil || spec.onDragOver == nil {
 		return
 	}
-	effAllowed := constrainAllowedForFiles(old.allowed, old.matchedFormats&DataFormatFiles != 0)
-	leaveEv := r.buildExternalDropEventForNode(t, n, old.targetID, old.matchedFormats, effAllowed, DropNone, old.lastPos, true)
+	leaveEv := r.buildExternalDropEventForNode(t, n, old.targetID, old.formats, old.allowed, DropNone, old.lastPos, true)
 	_ = r.invokeExternalDragOverGuarded(n, spec.onDragOver, leaveEv)
 }
 
@@ -303,7 +306,7 @@ func (r *inputRouter) leaveCurrentExternalDragTargetSync() {
 	r.invokeExternalDragLeaveSync(old)
 }
 
-func (r *inputRouter) enqueueExternalDragLeave(old externalDragState) bool {
+func (r *inputRouter) enqueueExternalDragLeave(old externalDragState, livePref bool) bool {
 	if r == nil || r.win == nil || r.win.pipeline == nil || !old.targetID.Valid() {
 		return false
 	}
@@ -316,23 +319,24 @@ func (r *inputRouter) enqueueExternalDragLeave(old externalDragState) bool {
 		if w.closed {
 			return
 		}
-		w.input.deliverDeferredExternalLeave(snap, old)
+		w.input.deliverDeferredExternalLeave(snap, old, livePref)
 	})
 	return true
 }
 
-func (r *inputRouter) deliverDeferredExternalLeave(snap frozenInteractNode, old externalDragState) {
+func (r *inputRouter) deliverDeferredExternalLeave(snap frozenInteractNode, old externalDragState, livePref bool) {
 	if r == nil || r.win == nil || r.win.closed {
 		return
 	}
-	t := r.tree()
-	if t != nil {
-		if n := t.arena.resolve(old.targetID); n != nil && n.flags&flagDead == 0 {
-			if spec := nodeExternalDnDSpec(n); spec != nil && spec.onDragOver != nil {
-				effAllowed := constrainAllowedForFiles(old.allowed, old.matchedFormats&DataFormatFiles != 0)
-				ev := r.buildExternalDropEventForNode(t, n, old.targetID, old.matchedFormats, effAllowed, DropNone, old.lastPos, true)
-				_ = r.invokeExternalDragOverGuarded(n, spec.onDragOver, ev)
-				return
+	if livePref {
+		t := r.tree()
+		if t != nil {
+			if n := t.arena.resolve(old.targetID); nodeEligibleForExternalDrop(t, n) {
+				if spec := nodeExternalDnDSpec(n); spec != nil && spec.onDragOver != nil {
+					ev := r.buildExternalDropEventForNode(t, n, old.targetID, old.formats, old.allowed, DropNone, old.lastPos, true)
+					_ = r.invokeExternalDragOverGuarded(n, spec.onDragOver, ev)
+					return
+				}
 			}
 		}
 	}
@@ -351,7 +355,7 @@ func (r *inputRouter) deliverDeferredExternalLeave(snap frozenInteractNode, old 
 // drag without synchronously invoking user callbacks. When deliveryNotify is
 // requested, any final Leave: true callback is enqueued to postEvents via
 // frozen pre-frame snapshots. dropSeq monotonically advances and never resets to 0.
-func (r *inputRouter) retireExternalDragNoWake(delivery retirementDelivery) bool {
+func (r *inputRouter) retireExternalDragNoWake(delivery retirementDelivery, livePref bool) bool {
 	if r == nil || !r.extDrag.active {
 		return false
 	}
@@ -359,7 +363,7 @@ func (r *inputRouter) retireExternalDragNoWake(delivery retirementDelivery) bool
 	r.extDrag = externalDragState{dropSeq: nextExternalDropSeq(old.dropSeq)}
 	needWake := r.syncDragOverFlag(old.targetID)
 	if delivery == deliveryNotify && old.targetID.Valid() {
-		if r.enqueueExternalDragLeave(old) {
+		if r.enqueueExternalDragLeave(old, livePref) {
 			needWake = true
 		}
 	}
@@ -367,7 +371,7 @@ func (r *inputRouter) retireExternalDragNoWake(delivery retirementDelivery) bool
 }
 
 func (r *inputRouter) retireExternalDrag(delivery retirementDelivery) {
-	needWake := r.retireExternalDragNoWake(delivery)
+	needWake := r.retireExternalDragNoWake(delivery, true)
 	r.wakeIfNeeded(needWake)
 }
 
@@ -381,21 +385,21 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 	}
 	n := t.arena.resolve(r.extDrag.targetID)
 	if !nodeEligibleForExternalDrop(t, n) || !nodeHasExternalDrop(n) {
-		return r.retireExternalDragNoWake(deliveryNotify)
+		return r.retireExternalDragNoWake(deliveryNotify, false)
 	}
 	spec := n.cold.interact.extDnd
 	newMatched := r.extDrag.formats & spec.accept
 	if newMatched == 0 {
-		return r.retireExternalDragNoWake(deliveryNotify)
+		return r.retireExternalDragNoWake(deliveryNotify, false)
 	}
 	newEffAllowed := constrainAllowedForFiles(r.extDrag.allowed, newMatched&DataFormatFiles != 0)
 	if newEffAllowed == DropNone {
-		return r.retireExternalDragNoWake(deliveryNotify)
+		return r.retireExternalDragNoWake(deliveryNotify, false)
 	}
 	if newMatched != r.extDrag.matchedFormats {
 		r.extDrag.matchedFormats = newMatched
 		if spec.onDragOver == nil {
-			r.extDrag.negotiatedOp = constrainExternalDropOp(newEffAllowed, newEffAllowed)
+			r.extDrag.negotiatedOp = defaultExternalDropOp(newEffAllowed)
 		} else {
 			r.extDrag.negotiatedOp = constrainExternalDropOp(r.extDrag.negotiatedOp, newEffAllowed)
 		}
@@ -403,7 +407,7 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 	}
 	preSnap, hadSnap := r.lookupPreFrameSnapshot(r.extDrag.targetID)
 	if spec.onDragOver == nil && hadSnap && preSnap.onExtDragOver != nil {
-		r.extDrag.negotiatedOp = constrainExternalDropOp(newEffAllowed, newEffAllowed)
+		r.extDrag.negotiatedOp = defaultExternalDropOp(newEffAllowed)
 	}
 	return r.syncDragOverFlag(r.extDrag.targetID)
 }
@@ -735,18 +739,22 @@ func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.Dra
 
 	var proposedOp DropOperation
 	if onDragOver := target.cold.interact.extDnd.onDragOver; onDragOver != nil {
-		overEv := r.buildExternalDropEventForNode(r.tree(), target, targetID, matched, effAllowed, DropNone, pos, false)
+		overEv := r.buildExternalDropEventForNode(r.tree(), target, targetID, formats, allowed, DropNone, pos, false)
 		rawOp := r.invokeExternalDragOverGuarded(target, onDragOver, overEv)
 		if !r.isExternalDragHoverStillLive(seq, targetID, formats) {
 			if r.extDrag.active && r.extDrag.dropSeq == seq {
-				r.retireExternalDragNoWake(deliverySilent)
+				del := deliveryNotify
+				if w.closed || w.app == nil || !w.app.canAcceptWindow() {
+					del = deliverySilent
+				}
+				r.retireExternalDrag(del)
 			}
 			completed = true
 			return platform.DragNone
 		}
 		proposedOp = constrainExternalDropOp(rawOp, effAllowed)
 	} else {
-		proposedOp = constrainExternalDropOp(effAllowed, effAllowed)
+		proposedOp = defaultExternalDropOp(effAllowed)
 	}
 
 	r.extDrag.negotiatedOp = proposedOp
@@ -760,17 +768,22 @@ func (w *Window) deliverExternalDrop(
 	streamTr *inboundOwnership[[]FileHandle],
 ) platform.DragOperation {
 	r := &w.input
+	if !w.beginExternalDragDispatch() {
+		r.retireExternalDrag(deliveryNotify)
+		if !w.isEngineBusyForSideEffects() && w.app.effectivePhase() == phaseIdle {
+			w.flushPostEventsIfSafe()
+			w.app.flushDirtyCursors()
+		}
+		return platform.DragNone
+	}
+	completed := false
+	defer func() { w.finishInputDispatch(completed) }()
 	dropRetired := false
 	defer func() {
 		if !dropRetired {
 			r.retireExternalDrag(deliveryNotify)
 		}
 	}()
-	if !w.beginExternalDragDispatch() {
-		return platform.DragNone
-	}
-	completed := false
-	defer func() { w.finishInputDispatch(completed) }()
 
 	pos := Point{X: ev.X, Y: ev.Y}
 	actualFormats := DataFormat(platform.ClipboardDataFormats(ev.Data))
@@ -837,7 +850,7 @@ func (w *Window) deliverExternalDrop(
 	if r.extDrag.active && r.extDrag.targetID == targetID {
 		finalOp = constrainExternalDropOp(r.extDrag.negotiatedOp, effAllowed)
 	} else {
-		finalOp = constrainExternalDropOp(effAllowed, effAllowed)
+		finalOp = defaultExternalDropOp(effAllowed)
 	}
 	if finalOp == DropNone {
 		completed = true
@@ -857,7 +870,7 @@ func (w *Window) deliverExternalDrop(
 		return platform.DragNone
 	}
 
-	dropEv := r.buildExternalDropEventForNode(r.tree(), liveTarget, targetID, pkg.Formats(), effAllowed, finalOp, pos, false)
+	dropEv := r.buildExternalDropEventForNode(r.tree(), liveTarget, targetID, pkg.Formats(), allowed, finalOp, pos, false)
 	dropEv.Data = pkg
 	chosen := r.invokeExternalDropGuarded(liveTarget, liveTarget.cold.interact.extDnd.onDrop, pkgTr, finalOp, dropEv)
 	completed = true
@@ -894,22 +907,20 @@ func (hc *headlessCore) LeaveExternalDrag() {
 	hc.win.deliverExternalDrag(platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
 }
 
-func encodeHeadlessDropPNG(img DataPackage) ([]byte, string, error) {
+func encodeHeadlessDropPNG(img DataPackage) ([]byte, string) {
 	if img.Image == nil {
-		return nil, "", nil
+		return nil, ""
 	}
 	cloned, err := validateAndClonePackageImage(img.Image)
 	if err != nil {
-		return nil, "", err
+		if errors.Is(err, ErrDataTooLarge) {
+			return make([]byte, platform.MaxClipboardImageBytes+1), "image/png"
+		}
+		return []byte("invalid-png"), "image/png"
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, cloned); err != nil {
-		return nil, "", err
-	}
-	if buf.Len() > platform.MaxClipboardImageBytes {
-		return nil, "", ErrDataTooLarge
-	}
-	return buf.Bytes(), "image/png", nil
+	_ = png.Encode(&buf, cloned)
+	return buf.Bytes(), "image/png"
 }
 
 func (hc *headlessCore) DropExternalAt(x, y float32, pkg any, allowed uint8, hasAllowed bool) uint8 {
@@ -924,10 +935,7 @@ func (hc *headlessCore) DropExternalAt(x, y float32, pkg any, allowed uint8, has
 		return uint8(DropNone)
 	}
 	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), "Headless.DropExternalAt")
-	imgBytes, imgType, imgErr := encodeHeadlessDropPNG(dp)
-	if imgErr != nil {
-		return uint8(DropNone)
-	}
+	imgBytes, imgType := encodeHeadlessDropPNG(dp)
 	cd := platform.ClipboardData{
 		Text:       dp.Text,
 		HasText:    dp.hasText || dp.Text != "",

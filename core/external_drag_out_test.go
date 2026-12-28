@@ -909,3 +909,84 @@ func TestExternalDraggableUnmountKeepsFilesUntilOSDone(t *testing.T) {
 			fileA.closeCalls.Load(), endCalls, hc.app.hasActiveExternalDragOut())
 	}
 }
+
+func TestExternalDraggableCapturePointerClearsPending(t *testing.T) {
+	t.Parallel()
+	plat := &extDragMockPlatform{}
+	var capHandle CaptureHandle
+	captureOnMove := true
+	root := Column(
+		Div().ID("src").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			OnPointer(func(cx *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerMove && captureOnMove && !capHandle.Valid() {
+					capHandle = cx.CapturePointer(ev.Target, ev.PointerID, nil)
+				}
+				return false
+			}).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return TextPackage("captured"), DropCopy
+			}, nil),
+	).Style(NewStyle().Width(100).Height(100).Build())
+	hc, _, _ := newExtDragOutTestHC(t, plat, root)
+
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+	})
+	if !hc.win.input.extOutPending.active {
+		t.Fatal("expected extOutPending armed on primary PointerDown")
+	}
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 21, Y: 20},
+	})
+	if !capHandle.Valid() || hc.win.input.extOutPending.active {
+		t.Fatalf("capturePointer did not clear extOutPending: capValid=%v pending=%v",
+			capHandle.Valid(), hc.win.input.extOutPending.active)
+	}
+	captureOnMove = false
+	hc.win.releasePointer(capHandle)
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 60, Y: 60},
+	})
+	if plat.calls != 0 {
+		t.Fatalf("expected no ExternalDraggable start after capture cleared pending, got %d", plat.calls)
+	}
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 60, Y: 60},
+	})
+
+	var cap2 CaptureHandle
+	root2 := Div().ID("capTarget").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnPointer(func(cx *Cx, ev PointerEvent) bool {
+			if ev.Phase == PointerDown && ev.Button == PointerButtonSecondary {
+				cap2 = cx.CapturePointer(ev.Target, ev.PointerID, nil)
+			}
+			return false
+		})
+	hc2, _, _ := newExtDragOutTestHC(t, plat, root2)
+	hc2.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20},
+	})
+	if !cap2.Valid() {
+		t.Fatal("expected secondary button to capture pointer")
+	}
+	hc2.win.input.extOutPending = externalDragOutPending{
+		active:    true,
+		pointerID: MousePointerID,
+		typ:       PointerMouse,
+		button:    PointerButtonPrimary,
+	}
+	hc2.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+	})
+	if hc2.win.input.extOutPending.active {
+		t.Fatal("handleCapturedDown primary button did not clear extOutPending")
+	}
+}

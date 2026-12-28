@@ -65,24 +65,26 @@ const (
 )
 
 type activeFilePanel struct {
-	kind        fileDialogKind
-	state       filePanelState
+	app         *App
 	parentWin   *Window
 	ownerWin    *Window
 	ownerSlot   *componentSlot
 	ownerNodeID NodeID
-	isCx        bool
 	callerCtx   context.Context
 	panelCtx    context.Context
 	cancelPanel context.CancelFunc
 	stopWatch   func() bool
-	cancelCause atomic.Int32
-	cbDone      atomic.Bool
 
 	appOpenDone func([]FileHandle, error)
 	appSaveDone func(FileHandle, error)
 	cxOpenDone  func(*Cx, []FileHandle, error)
 	cxSaveDone  func(*Cx, FileHandle, error)
+
+	cancelCause atomic.Int32
+	kind        fileDialogKind
+	state       filePanelState
+	isCx        bool
+	cbDone      atomic.Bool
 }
 
 func (e *activeFilePanel) effectiveCancelCause() filePanelCancelCause {
@@ -105,10 +107,10 @@ func (e *activeFilePanel) wakeWindows() {
 	if e == nil {
 		return
 	}
-	if e.parentWin != nil {
+	if e.parentWin != nil && e.parentWin.app == e.app {
 		e.parentWin.wakeOnNeedsFrame()
 	}
-	if e.ownerWin != nil && e.ownerWin != e.parentWin {
+	if e.ownerWin != nil && e.ownerWin != e.parentWin && e.ownerWin.app == e.app {
 		e.ownerWin.wakeOnNeedsFrame()
 	}
 }
@@ -149,6 +151,9 @@ func (p *pendingHeadlessFileDialog) Request() corebridge.FileDialogRequestDTO {
 func (p *pendingHeadlessFileDialog) Canceled() bool {
 	if p == nil || p.entry == nil {
 		return false
+	}
+	if p.entry.state == filePanelClosed {
+		return p.entry.cancelCause.Load() != int32(cancelNone)
 	}
 	return p.entry.effectiveCancelCause() != cancelNone
 }
@@ -541,10 +546,15 @@ func (s fileDialogStartSpec) validateOptions() (corebridge.FileDialogRequestDTO,
 
 func (a *App) startFileDialog(spec fileDialogStartSpec) {
 	parentWin := spec.parentWin()
+	validParent := parentWin
+	if validParent != nil && (validParent.app != a || validParent.closed) {
+		validParent = nil
+	}
 	entry := &activeFilePanel{
+		app:         a,
 		kind:        spec.kind,
 		state:       filePanelOpen,
-		parentWin:   parentWin,
+		parentWin:   validParent,
 		ownerWin:    spec.ownerWin,
 		ownerSlot:   spec.ownerSlot,
 		ownerNodeID: spec.ownerNodeID,
@@ -606,6 +616,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 	a.interruptWindowsForModalFilePanel(parentWin)
 
 	if cause := a.recheckFilePanelBeforeLaunch(entry); cause != cancelNone {
+		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cause))
 		entry.state = filePanelClosed
 		if entry.stopWatch != nil {
 			entry.stopWatch()
@@ -663,14 +674,17 @@ func (w *Window) interruptForModalFilePanel() {
 	}
 	w.bumpActiveEditPasteEpoch()
 	w.input.extOutPending = externalDragOutPending{}
-	w.input.retireExternalDragNoWake(deliveryNotify)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		w.wakeIfPendingDeferredWork()
 		return
 	}
+	extNeedWake := w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.input.retireAll(deliveryNotify)
 	w.flushPostAndPendingAtSafeExit()
+	if extNeedWake && !w.hidden && !w.closed {
+		w.input.wakeIfNeeded(true)
+	}
 }
 
 func (a *App) launchFileDialogBackend(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) {
@@ -887,6 +901,9 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	if cause == cancelNone && entry.isCx && !a.isFileDialogOwnerLive(entry) {
 		cause = cancelByOwnerDead
 	}
+	if cause != cancelNone {
+		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cause))
+	}
 
 	// 2. Unconditionally settle Closed, stop watcher, cancel panelCtx, and release modality lock.
 	entry.state = filePanelClosed
@@ -905,6 +922,12 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		closePanic := callRecover(func() {
 			tr.releaseQueuedWith(closeFilesIgnoredErr)
 		})
+		if !a.canAcceptWindow() {
+			if closePanic != nil {
+				panic(closePanic)
+			}
+			return
+		}
 		deliverPanic := callRecover(func() {
 			a.deliverFileDialogResult(entry, nil, err)
 		})
@@ -923,6 +946,9 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	raw, _ := tr.peekCopy(cloneFileSliceShallow)
 	if _, err := validateInboundStreamHandles(raw); err != nil {
 		releaseAndDeliverErr(err)
+		return
+	}
+	if !a.canAcceptWindow() {
 		return
 	}
 	out, _ := tr.handOff(dedupFileHandles)
@@ -1051,7 +1077,7 @@ func (w *Window) onCloseSystemIntegration() {
 	}
 	w.cancelFilePanelsOnWindowClose()
 	w.input.extOutPending = externalDragOutPending{}
-	w.input.retireExternalDragNoWake(deliverySilent)
+	w.input.retireExternalDragNoWake(deliverySilent, false)
 	w.cancelExternalDragOutsOnWindowClose()
 }
 

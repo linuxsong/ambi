@@ -1565,3 +1565,125 @@ func TestDarwinShutdownFFITripSkipsPendingReleasesAndClearsPanels(t *testing.T) 
 		}
 	})
 }
+
+func TestDarwinShutdownCancelAllFilePanelsFFITripStopsRemainingSlots(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	hostCls := registerTestSheetHostSpy()
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		testEndSheetCalls = nil
+		var objs []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			testEndSheetCalls = nil
+			for _, o := range objs {
+				send(o, "release")
+			}
+		})
+		makeObj := func(cls objc.Class) objc.ID {
+			o := send(send(objc.ID(cls), "alloc"), "init")
+			objs = append(objs, o)
+			return o
+		}
+		makePanel := func() objc.ID { return makeObj(panelCls) }
+
+		guard := platform.NewFFIGuard(func() {})
+		defer guard.DisarmWatchdog()
+		a := &app{
+			running: true,
+			ffi:     guard,
+			// Non-zero bogus pointer would crash if send(id, "release") were reached.
+			pendingReleases: []objc.ID{objc.ID(0xdeadbeef)},
+		}
+		w1 := &window{app: a, nsWindow: makeObj(hostCls)}
+		w2 := &window{app: a, nsWindow: makeObj(hostCls)}
+		var cancelDelivered int
+		a.beginNativeFilePanel(context.Background(), w1, 0, makePanel, nil, nil, func() {
+			cancelDelivered++
+		}, nil)
+		a.beginNativeFilePanel(context.Background(), w2, 0, makePanel, nil, nil, func() {
+			cancelDelivered++
+		}, nil)
+		testPanelOnCancel = func(objc.ID) {
+			guard.Catch("cancel-ffi-boom")
+		}
+
+		a.shutdown()
+		testPanelOnCancel = nil
+
+		if testPanelCancelCalls != 1 {
+			t.Errorf("cancel: calls = %d, want 1 (remaining slot must be skipped after FFI trip)", testPanelCancelCalls)
+		}
+		if len(testEndSheetCalls) != 0 {
+			t.Errorf("endSheet: called after FFI trip: %v", testEndSheetCalls)
+		}
+		if cancelDelivered != 0 {
+			t.Errorf("deliverCancel ran %d times after FFI trip, want 0", cancelDelivered)
+		}
+		if len(a.filePanels) != 0 {
+			t.Errorf("minimalTeardownOnFatal did not clear filePanels: len=%d", len(a.filePanels))
+		}
+		if len(a.pendingReleases) != 1 {
+			t.Errorf("expected pendingReleases skipped on FFI trip, got len=%d", len(a.pendingReleases))
+		}
+	})
+}
+
+func TestDarwinWindowCloseWhileCancelingDefersCallback(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		var panels []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return p
+		}
+
+		a := &app{running: true}
+		w := &window{app: a, nsWindow: 23, hidden: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		var cancelCount int
+		a.beginNativeFilePanel(ctx, w, 0, makePanel, nil, nil, func() {
+			cancelCount++
+		}, nil)
+		panel := a.activeFilePanel(w.nsWindow)
+		// 1. Context cancel moves slot from Open -> Canceling with deferCancel == false.
+		cancel()
+		deadline := time.Now().Add(2 * time.Second)
+		for testPanelCancelCalls == 0 && time.Now().Before(deadline) {
+			a.drainPostedBatch(func() {})
+			time.Sleep(time.Millisecond)
+		}
+		if testPanelCancelCalls != 1 || cancelCount != 0 {
+			t.Errorf("after ctx cancel: cancelCalls=%d cancelCount=%d, want 1, 0", testPanelCancelCalls, cancelCount)
+			return
+		}
+		// 2. Window close while already Canceling must still mark deferCancel = true.
+		a.cancelFilePanelForWindow(w)
+		if !invokeTestFilePanelCompletion(panel, 0, true) {
+			t.Error("completion invocation failed")
+			return
+		}
+		if cancelCount != 0 || len(a.pendingFilePanelCancels) != 1 {
+			t.Errorf("window close during Canceling did not defer callback: cancelCount=%d pending=%d", cancelCount, len(a.pendingFilePanelCancels))
+			return
+		}
+		a.drainPostedBatch(func() {})
+		if cancelCount != 1 || len(a.pendingFilePanelCancels) != 0 {
+			t.Errorf("after drain: cancelCount=%d pending=%d, want 1, 0", cancelCount, len(a.pendingFilePanelCancels))
+		}
+	})
+}

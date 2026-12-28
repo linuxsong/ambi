@@ -804,3 +804,106 @@ func TestFileStreamCloseAndCancelActiveDialog(t *testing.T) {
 }
 
 type stubSmokeWin struct{ platform.Window }
+
+func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
+	state := newWebFileState()
+	var sent []string
+	state.sendHost = func(method string, _ ...any) bool {
+		sent = append(sent, method)
+		return true
+	}
+
+	savePlan := state.prepareSaveDialog(false, platform.SaveOptions{Name: "dup.txt"}, nil, func(platform.FileHandle, error) {})
+	saveRes := webFileDialogResult{
+		reqID:         savePlan.reqID,
+		kind:          fileDialogSave,
+		errCode:       FileErrNone,
+		hasRemoteSave: true,
+		saveName:      "dup.txt",
+		saveMIME:      "text/plain",
+	}
+	state.pushDialogResult(saveRes)
+	state.pushDialogResult(saveRes)
+	first, ok := state.popDialogResult()
+	if !ok || first.reqID != savePlan.reqID {
+		t.Fatalf("popDialogResult #1 = (%+v, %t), want reqID %d", first, ok, savePlan.reqID)
+	}
+	if second, ok := state.popDialogResult(); ok {
+		t.Fatalf("duplicate save result unexpectedly queued: %+v", second)
+	}
+	del, matched := state.settleDialogResult(first)
+	if !matched || del.err != nil || del.handle == nil {
+		t.Fatalf("settleDialogResult = (%+v, %t), want live save handle", del, matched)
+	}
+	state.pushDialogResult(saveRes)
+	if _, ok := state.popDialogResult(); ok {
+		t.Fatal("post-settlement duplicate save result unexpectedly queued")
+	}
+	if _, matched := state.settleDialogResult(saveRes); matched {
+		t.Fatal("duplicate save settleDialogResult unexpectedly matched")
+	}
+	state.releaseRemoteDialogFiles(saveRes)
+	if len(sent) != 0 {
+		t.Fatalf("duplicate save result emitted host calls while live: %v", sent)
+	}
+	if err := del.handle.Close(); err != nil {
+		t.Fatalf("save handle Close: %v", err)
+	}
+	if len(sent) != 1 || sent[0] != "fileWriteAbort" {
+		t.Fatalf("unused handle Close sent = %v, want [fileWriteAbort]", sent)
+	}
+	sent = nil
+	state.releaseRemoteDialogFiles(saveRes)
+	if len(sent) != 0 {
+		t.Fatalf("post-close duplicate save result re-emitted host calls: %v", sent)
+	}
+
+	openPlan := state.prepareOpenDialog(false, platform.OpenOptions{}, nil, func([]platform.FileHandle, error) {})
+	openRes := webFileDialogResult{
+		reqID:   openPlan.reqID,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 501, name: "a.txt", size: 3}},
+	}
+	openDel, matched := state.settleDialogResult(openRes)
+	if !matched || len(openDel.handles) != 1 {
+		t.Fatalf("open settleDialogResult = (%+v, %t), want 1 handle", openDel, matched)
+	}
+	sent = nil
+	state.releaseRemoteDialogFiles(openRes)
+	state.releaseRemoteDialogFiles(webFileDialogResult{
+		reqID:   999,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 501}, {workerFileID: 502}},
+	})
+	if len(sent) != 1 || sent[0] != "fileRelease" {
+		t.Fatalf("open live-handle protection sent = %v, want single [fileRelease] for non-live 502", sent)
+	}
+	_ = openDel.handles[0].Close()
+
+	errPlan := state.prepareSaveDialog(false, platform.SaveOptions{Name: "err.txt"}, nil, func(platform.FileHandle, error) {})
+	errRes := webFileDialogResult{
+		reqID:         errPlan.reqID,
+		kind:          fileDialogSave,
+		errCode:       FileErrIO,
+		hasRemoteSave: true,
+		saveName:      "err.txt",
+	}
+	sent = nil
+	errDel, matched := state.settleDialogResult(errRes)
+	if !matched || !errors.Is(errDel.err, errFileIO) {
+		t.Fatalf("error save settleDialogResult = (%+v, %t), want errFileIO", errDel, matched)
+	}
+	if len(sent) != 1 || sent[0] != "fileWriteAbort" {
+		t.Fatalf("error save settleDialogResult sent = %v, want [fileWriteAbort]", sent)
+	}
+	sent = nil
+	if _, matched := state.settleDialogResult(errRes); matched {
+		t.Fatal("duplicate error save settleDialogResult unexpectedly matched")
+	}
+	state.releaseRemoteDialogFiles(errRes)
+	if len(sent) != 0 {
+		t.Fatalf("duplicate error save result re-emitted host calls: %v", sent)
+	}
+}

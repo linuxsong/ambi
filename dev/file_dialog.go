@@ -63,15 +63,21 @@ func closeOneDevFile(h core.FileHandle) (panicVal any, panicked bool) {
 	return nil, false
 }
 
+func isComparableWithoutNaN(val any) bool {
+	other := val
+	return val == other
+}
+
 func closeDevFilesIsolated(files []core.FileHandle, rethrowPanic bool) {
 	if len(files) == 0 {
 		return
 	}
-	type ptrKey struct {
+	type fileKey struct {
 		typ reflect.Type
+		val any
 		ptr uintptr
 	}
-	var seen map[ptrKey]struct{}
+	var seen map[fileKey]struct{}
 	var firstPanic any
 	hasPanic := false
 	for _, fh := range files {
@@ -79,11 +85,23 @@ func closeDevFilesIsolated(files []core.FileHandle, rethrowPanic bool) {
 			continue
 		}
 		rv := reflect.ValueOf(fh)
-		if rv.Kind() == reflect.Pointer && rv.Elem().Type().Size() > 0 {
-			if seen == nil {
-				seen = make(map[ptrKey]struct{}, len(files))
+		var (
+			key    fileKey
+			hasKey bool
+		)
+		if rv.Kind() == reflect.Pointer {
+			if rv.Elem().Type().Size() > 0 {
+				key = fileKey{typ: rv.Type(), ptr: rv.Pointer()}
+				hasKey = true
 			}
-			key := ptrKey{typ: rv.Type(), ptr: rv.Pointer()}
+		} else if rv.Comparable() && isComparableWithoutNaN(fh) {
+			key = fileKey{typ: rv.Type(), val: fh}
+			hasKey = true
+		}
+		if hasKey {
+			if seen == nil {
+				seen = make(map[fileKey]struct{}, len(files))
+			}
 			if _, dup := seen[key]; dup {
 				continue
 			}

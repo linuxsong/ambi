@@ -106,7 +106,7 @@ func (w *Window) hide() {
 	w.hidden = true
 	w.hideGen++
 	w.bumpActiveEditPasteEpoch()
-	w.input.retireExternalDragNoWake(deliveryNotify)
+	w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()

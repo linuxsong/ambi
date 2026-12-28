@@ -49,3 +49,37 @@ func platformFileDragOperationToWinEffect(op, allowed platform.DragOperation) ui
 	}
 	return dropEffectNone
 }
+
+func winDropHasNonFile(data platform.ClipboardData) bool {
+	return data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
+}
+
+func winDropEffectForData(op, allowed platform.DragOperation, data platform.ClipboardData) uint32 {
+	if !winDropHasNonFile(data) && len(data.Files) > 0 {
+		return platformFileDragOperationToWinEffect(op, allowed)
+	}
+	return platformDragOperationToWinEffect(op, allowed)
+}
+
+func newWinDropMoveEvent(x, y float32, formats platform.ClipboardFormat, allowed platform.DragOperation) platform.ExternalDragEvent {
+	return platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragMove,
+		X:          x,
+		Y:          y,
+		Formats:    formats,
+		Allowed:    allowed,
+		AllowedSet: true,
+	}
+}
+
+func newWinDropEvent(x, y float32, formats platform.ClipboardFormat, allowed platform.DragOperation, data platform.ClipboardData) platform.ExternalDragEvent {
+	return platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          x,
+		Y:          y,
+		Formats:    formats,
+		Allowed:    allowed,
+		AllowedSet: true,
+		Data:       data,
+	}
+}

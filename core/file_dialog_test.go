@@ -23,16 +23,26 @@ type fdSpyFile struct {
 	closeCalls atomic.Int32
 	closeErr   error
 	panicMsg   string
+	onClose    func()
+	onPath     func()
 }
 
-func (f *fdSpyFile) Name() string                       { return f.name }
-func (f *fdSpyFile) MIMEType() string                   { return f.mime }
-func (f *fdSpyFile) Size() int64                        { return f.size }
-func (f *fdSpyFile) Path() string                       { return f.path }
+func (f *fdSpyFile) Name() string     { return f.name }
+func (f *fdSpyFile) MIMEType() string { return f.mime }
+func (f *fdSpyFile) Size() int64      { return f.size }
+func (f *fdSpyFile) Path() string {
+	if f.onPath != nil {
+		f.onPath()
+	}
+	return f.path
+}
 func (f *fdSpyFile) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
 func (f *fdSpyFile) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
 func (f *fdSpyFile) Close() error {
 	f.closeCalls.Add(1)
+	if f.onClose != nil {
+		f.onClose()
+	}
 	if f.panicMsg != "" {
 		panic(f.panicMsg)
 	}
@@ -1074,6 +1084,9 @@ func TestFileDialogTokenHandoffShallowCopyAndPanicIsolation(t *testing.T) {
 	if len(delivered) != 2 || delivered[0] != f1 || delivered[1] != f2 {
 		t.Fatalf("shallow copy isolation failed: %v", delivered)
 	}
+	if p1.Canceled() {
+		t.Fatal("normally settled PendingFileDialog must report Canceled() == false")
+	}
 
 	// 2. Panic isolation when closing rejected handles: second handle still closes, done still gets ErrCanceled, first panic re-thrown.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1095,6 +1108,116 @@ func TestFileDialogTokenHandoffShallowCopyAndPanicIsolation(t *testing.T) {
 	}
 	if !errors.Is(gotErr, ErrCanceled) {
 		t.Fatalf("done err = %v, want ErrCanceled", gotErr)
+	}
+	if !p2.Canceled() {
+		t.Fatal("canceled PendingFileDialog must report Canceled() == true after settlement")
+	}
+}
+
+func TestFileDialogCloseReentrantAppShutdownSilencesDone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		panicMsg string
+	}{
+		{name: "no_panic"},
+		{name: "with_panic", panicMsg: "reentrant-close-boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hc := newFDTestHC(t, nil, nil)
+			hc.HoldFileDialogs(true)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			doneCalls := 0
+			hc.app.OpenFiles(ctx, OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {
+				doneCalls++
+			})
+			pend := hc.PendingFileDialogs()[0]
+			reentrantFile := &fdSpyFile{
+				name:     "close-app.txt",
+				panicMsg: tc.panicMsg,
+				onClose: func() {
+					hc.app.closeApp()
+				},
+			}
+			cancel()
+			pend.ResolveOpen([]any{reentrantFile}, nil)
+			pv := callRecover(hc.Settle)
+			if tc.panicMsg == "" {
+				if pv != nil {
+					t.Fatalf("unexpected panic: %v", pv)
+				}
+			} else if pv != tc.panicMsg {
+				t.Fatalf("panic = %v, want %q", pv, tc.panicMsg)
+			}
+			if doneCalls != 0 {
+				t.Fatalf("doneCalls = %d after reentrant App.Close in Close(), want 0", doneCalls)
+			}
+			if got := reentrantFile.closeCalls.Load(); got != 1 {
+				t.Fatalf("reentrantFile closeCalls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestFileDialogPathReentrantAppShutdownSilencesDoneAndReleasesHandles(t *testing.T) {
+	t.Parallel()
+	hc := newFDTestHC(t, nil, nil)
+	hc.HoldFileDialogs(true)
+
+	doneCalls := 0
+	hc.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {
+		doneCalls++
+	})
+	pend := hc.PendingFileDialogs()[0]
+	reentrantFile := &fdSpyFile{
+		name: "path-close-app.txt",
+		path: "/tmp/path-close-app.txt",
+		onPath: func() {
+			hc.app.closeApp()
+		},
+	}
+	pend.ResolveOpen([]any{reentrantFile}, nil)
+	hc.Settle()
+	if doneCalls != 0 {
+		t.Fatalf("doneCalls = %d after reentrant App.Close in Path(), want 0", doneCalls)
+	}
+	if got := reentrantFile.closeCalls.Load(); got != 1 {
+		t.Fatalf("framework must close unreleased handle once on Path() App.Close, got %d", got)
+	}
+}
+
+func TestFileDialogCrossAppParentDoesNotWakeForeignWindow(t *testing.T) {
+	t.Parallel()
+	hcA := newFDTestHC(t, nil, nil)
+	hcB := newFDTestHC(t, nil, nil)
+	var foreignWakes atomic.Int32
+	hcB.win.setOnNeedsFrame(func() {
+		foreignWakes.Add(1)
+	})
+
+	var invalidParentErr error
+	hcA.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hcB.win}, func(_ []FileHandle, err error) {
+		invalidParentErr = err
+	})
+	hcA.Settle()
+	if !errors.Is(invalidParentErr, ErrInvalidInput) {
+		t.Fatalf("cross-app parent err = %v, want ErrInvalidInput", invalidParentErr)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var preCanceledErr error
+	hcA.app.OpenFiles(canceledCtx, OpenFileOptions{Parent: hcB.win}, func(_ []FileHandle, err error) {
+		preCanceledErr = err
+	})
+	hcA.Settle()
+	if !errors.Is(preCanceledErr, ErrCanceled) {
+		t.Fatalf("pre-canceled cross-app parent err = %v, want ErrCanceled", preCanceledErr)
+	}
+	if got := foreignWakes.Load(); got != 0 {
+		t.Fatalf("foreign app window was woken %d times, want 0", got)
 	}
 }
 
@@ -1160,7 +1283,6 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 		Div().ID("btn").Focusable(true).
 			Style(NewStyle().Width(100).Height(24).Build()).
 			OnPointer(func(*Cx, PointerEvent) bool { ptrCount++; return true }).
-			OnKeyDown(func(*Cx, KeyEvent) bool { keyCount++; return true }).
 			OnClick(func(*Cx) { clickCount++ }),
 		Div().ID("scroll").
 			Style(NewStyle().Width(100).Height(24).OverflowYScroll().Build()).
@@ -1174,7 +1296,7 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 				_ = closeFilesWithPanicIsolation(ev.Data.Files)
 				return true
 			}),
-	)
+	).OnKeyDown(func(*Cx, KeyEvent) bool { keyCount++; return true })
 	hc := newFDTestHC(t, nil, root)
 	edID, _ := hc.win.pipeline.tree.lookupByID("ed")
 	hc.Focus(uint64(edID))
@@ -1186,13 +1308,13 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 	// 1. Pointer
 	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 	// 2. Key
-	hc.win.sendKey(KeyEvent{Key: "a", Text: "a"})
+	hc.win.sendKey(KeyEvent{Key: KeyF2})
 	// 3. Text
 	hc.win.sendText("xyz")
 	// 4. Wheel
 	hc.win.sendWheel(WheelEvent{Position: Point{X: 10, Y: 36}, Delta: Point{Y: 20}})
 	// 5. Semantic action
-	if hc.win.performSemanticAction("btn", "click", "") {
+	if hc.win.performSemanticAction("btn", "press", "") {
 		t.Fatal("semantic action succeeded during modal file panel")
 	}
 	// 6. Native paste
@@ -1231,11 +1353,29 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 	// Dismiss dialog -> channels unblock cleanly.
 	hc.PendingFileDialogs()[0].CompleteNativeClose()
 	hc.Settle()
-	hc.win.deliverPaste(platform.PasteData{Text: "!", HasText: true})
-	hc.Settle()
-	if st.PeekText() != "init!" {
-		t.Fatalf("paste after modal dismiss = %q, want init!", st.PeekText())
+	// 2. Key (while "ed" is focused, bubbles to Column)
+	hc.win.sendKey(KeyEvent{Key: KeyF2})
+	// 3. Text
+	hc.win.sendText("xyz")
+	// 4. Wheel
+	hc.win.sendWheel(WheelEvent{Position: Point{X: 10, Y: 36}, Delta: Point{Y: 20}})
+	// 5. Semantic action ("press" -> OnClick)
+	if !hc.win.performSemanticAction("btn", "press", "") {
+		t.Fatal("semantic action press failed after modal dismiss")
 	}
+	// 6. Native paste
+	hc.win.deliverPaste(platform.PasteData{Text: "!", HasText: true})
+	// 1. Pointer (after text/paste so focus shift does not affect "ed")
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+	hc.Settle()
+	if st.PeekText() != "initxyz!" {
+		t.Fatalf("text+paste after modal dismiss = %q, want initxyz!", st.PeekText())
+	}
+	if ptrCount == 0 || keyCount != 1 || wheelCount != 1 || clickCount != 1 {
+		t.Fatalf("post-dismiss positive channels failed: ptr=%d key=%d wheel=%d click=%d", ptrCount, keyCount, wheelCount, clickCount)
+	}
+	// 7. Inbound external drag & drop
 	unblockedFile := &fdSpyFile{path: "/tmp/unblocked.txt"}
 	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
@@ -1251,6 +1391,126 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 	if dropCount != 1 || unblockedFile.closeCalls.Load() != 1 {
 		t.Fatalf("post-dismiss drop count=%d closed=%d, want 1, 1", dropCount, unblockedFile.closeCalls.Load())
 	}
+}
+
+func TestModalFileDialogRetiresActiveScrollbarDrag(t *testing.T) {
+	t.Parallel()
+	ctrl := NewScrollController()
+	hc := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		Controller: ctrl,
+		Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+	}).Style(NewStyle().Width(100).Height(100).Build()), 150, 150, 1, nil)
+	hc.HoldFileDialogs(true)
+
+	if len(hc.win.pipeline.render.presentedScrollbars().axes) != 1 {
+		t.Fatalf("presented scrollbar axes = %d, want 1", len(hc.win.pipeline.render.presentedScrollbars().axes))
+	}
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerDown,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Button:    PointerButtonPrimary,
+		Position:  Point{X: 91, Y: 10},
+	})
+	if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragThumb {
+		t.Fatalf("expected active scrollbar thumb drag before modal open, got %+v", hc.win.scroll.drag)
+	}
+
+	hc.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {})
+	if hc.win.scroll.drag.active() {
+		t.Fatalf("modal file dialog failed to retire active scrollbar drag: %+v", hc.win.scroll.drag)
+	}
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerMove,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Position:  Point{X: 91, Y: 48},
+	})
+	if ctrl.Offset().Y != 0 {
+		t.Fatalf("scroll offset moved during modal panel: %v, want 0", ctrl.Offset().Y)
+	}
+	hc.PendingFileDialogs()[0].CompleteNativeClose()
+	hc.Settle()
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerMove,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Position:  Point{X: 91, Y: 60},
+	})
+	if hc.win.scroll.drag.active() || ctrl.Offset().Y != 0 {
+		t.Fatalf("retired scrollbar drag resumed after modal dismiss: active=%v offset=%v", hc.win.scroll.drag.active(), ctrl.Offset().Y)
+	}
+}
+
+func TestModalFileDialogInterruptWakesHostForDragOverOnlyStyleClear(t *testing.T) {
+	t.Parallel()
+	hc := newFDTestHC(t, nil,
+		Div().ID("zone").
+			Style(NewStyle().Width(120).Height(60).
+				DragOver(NewStyle().Background(ColorAccent).Build()).Build()).
+			OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+	)
+	hc.HoldFileDialogs(true)
+	zoneID, err := hc.win.pipeline.tree.lookupByID("zone")
+	if err != nil {
+		t.Fatalf("lookup zone: %v", err)
+	}
+	var wakes atomic.Int32
+	hc.win.setOnNeedsFrame(func() { wakes.Add(1) })
+
+	hoverZone := func() {
+		if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:       platform.ExternalDragMove,
+			X:          20,
+			Y:          20,
+			Formats:    platform.ClipboardText,
+			Allowed:    platform.DragCopy,
+			AllowedSet: true,
+		}); op != platform.DragCopy {
+			t.Fatalf("hover op = %v, want DragCopy", op)
+		}
+		node := hc.win.pipeline.tree.arena.resolve(zoneID)
+		if node == nil || node.flags&flagHasDragOver == 0 {
+			t.Fatal("expected flagHasDragOver set before modal interrupt")
+		}
+		hc.Frame()
+	}
+
+	// 1. Normal (non-flushRunning) branch.
+	hoverZone()
+	wakes.Store(0)
+	hc.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {})
+	if wakes.Load() == 0 {
+		t.Fatal("normal modal interrupt did not wake host after clearing .DragOver style")
+	}
+	if node := hc.win.pipeline.tree.arena.resolve(zoneID); node == nil || node.flags&flagHasDragOver != 0 {
+		t.Fatal("flagHasDragOver not cleared on normal modal interrupt")
+	}
+	hc.PendingFileDialogs()[0].CompleteNativeClose()
+	hc.Settle()
+
+	// 2. flushRunning branch delegates to retireForFlushAbort() and preserves extNeedWake.
+	hoverZone()
+	wakes.Store(0)
+	hc.win.input.flush.phase = flushRunning
+	hc.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {})
+	aborted := hc.win.input.flush.aborted
+	hc.win.input.flush = discreteFlushState{}
+	if !aborted {
+		t.Fatal("flushRunning modal interrupt did not set flush.aborted")
+	}
+	if wakes.Load() == 0 {
+		t.Fatal("flushRunning modal interrupt did not wake host after clearing .DragOver style")
+	}
+	if node := hc.win.pipeline.tree.arena.resolve(zoneID); node == nil || node.flags&flagHasDragOver != 0 {
+		t.Fatal("flagHasDragOver not cleared on flushRunning modal interrupt")
+	}
+	hc.PendingFileDialogs()[0].CompleteNativeClose()
+	hc.Settle()
 }
 
 func TestAsyncPasteDoesNotCommitAfterModalPanelOpens(t *testing.T) {

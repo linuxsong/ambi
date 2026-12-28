@@ -921,8 +921,17 @@
       "target_package": "ambi/core",
       "target_stage": "M1.4",
       "verification_requirements": "D4260 P0-B/C2 physical-pixel integer scroll alignment, childrenGeomEpoch, maxPostLayoutRounds=2 strict error in Headless, ManualClock animation/ghost tests, BenchmarkListScroll and MotionFrame200",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "PARTIAL",
+      "verification_tests": [
+        "core/easing_test.go:TestEasingEvalContractMatrix",
+        "core/scrollbar_test.go:TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty",
+        "core/scrollbar_test.go:TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot",
+        "core/scrollbar_test.go:TestScrollbarAutoHideHoldReleaseAndMultiContainerDeadlines",
+        "core/scrollbar_test.go:TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor",
+        "core/scrollbar_test.go:TestScrollbarAutoHideWallClock",
+        "core/scrollbar_test.go:TestScrollbarLayeredIncrementalOracleAndNonPaintNow",
+        "core/scrollbar_alloc_test.go:TestScrollbarDragHoverAndFadeZeroAllocs"
+      ]
     },
     {
       "id": 6,
@@ -1008,8 +1017,12 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.4",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "PARTIAL",
+      "verification_tests": [
+        "core/scrollbar_test.go:TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty",
+        "core/scrollbar_test.go:TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor",
+        "core/scrollbar_test.go:TestScrollbarLayeredIncrementalOracleAndNonPaintNow"
+      ]
     },
     {
       "id": "clipboard-owned-files-fd-leak",
@@ -1094,8 +1107,12 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "PARTIAL",
+      "verification_tests": [
+        "core/scrollbar_test.go:TestScrollbarAutoHideHoldReleaseAndMultiContainerDeadlines",
+        "core/scrollbar_test.go:TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor",
+        "core/input_queue_flush_test.go:TestPendingInputQueuePointerMoveCoalescingAndTurnaround"
+      ]
     },
     {
       "id": "WO3-R8-P0-02-overflowPendingInputs-cancelPointerButton",

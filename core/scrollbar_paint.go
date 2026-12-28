@@ -212,6 +212,18 @@ func paintDefaultScrollbarThumb(sc *scene.Scene, geom scrollbarAxisGeom, col Res
 	sc.SetTransform(prevXF)
 }
 
+func (p *framePipeline) scrollbarNodePaintContext() (autoHide bool, hover scrollbarHoverState, drag scrollbarDragState) {
+	if p.verifyOnly {
+		return p.tree.verifyScrollbarAutoHide, p.tree.verifyScrollbarHover, p.tree.verifyScrollbarDrag
+	}
+	autoHide = treeScrollbarAutoHide(p.tree)
+	if p.win != nil {
+		hover = p.win.scroll.hover
+		drag = p.win.scroll.drag
+	}
+	return autoHide, hover, drag
+}
+
 func (p *framePipeline) paintNodeScrollbars(
 	sc *scene.Scene,
 	n *RenderNode,
@@ -228,13 +240,7 @@ func (p *framePipeline) paintNodeScrollbars(
 		nodeTheme = normalizeTheme(nil)
 	}
 	s := normalizeScale(scale)
-	autoHide := treeScrollbarAutoHide(p.tree)
-	var hover scrollbarHoverState
-	var drag scrollbarDragState
-	if !p.verifyOnly && p.win != nil {
-		hover = p.win.scroll.hover
-		drag = p.win.scroll.drag
-	}
+	autoHide, hover, drag := p.scrollbarNodePaintContext()
 	eligible := nodeEligibleForPointer(p.tree, n)
 	var active [2]bool
 	if eligible {
@@ -245,7 +251,7 @@ func (p *framePipeline) paintNodeScrollbars(
 		}
 	}
 	geoms := computeScrollbarGeometry(n, rs, s, active)
-	now := p.now
+	now := p.scrollbarSampleNow()
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))
 	movedY := scCold.hasLastPaintedOffset &&
@@ -421,7 +427,14 @@ func (p *framePipeline) consumePendingScrollbarFlashesAndReleases() {
 		}
 	}
 	sb.pendingFlashScrollIDs = sb.pendingFlashScrollIDs[:0]
-	if !p.verifyOnly && p.win != nil && len(p.win.scroll.pendingReleaseNodes) > 0 {
+	if p.verifyOnly {
+		if len(sb.verifyPendingReleaseIDs) > 0 {
+			p.clearPendingReleaseIDs(sb.verifyPendingReleaseIDs)
+			sb.verifyPendingReleaseIDs = sb.verifyPendingReleaseIDs[:0]
+		}
+		return
+	}
+	if p.win != nil && len(p.win.scroll.pendingReleaseNodes) > 0 {
 		p.clearPendingReleaseIDs(p.win.scroll.pendingReleaseNodes)
 		p.win.scroll.pendingReleaseNodes = p.win.scroll.pendingReleaseNodes[:0]
 	}
@@ -452,11 +465,42 @@ func (p *framePipeline) earliestTrackedScrollbarDeadline(ids []NodeID) (time.Tim
 	return earliest, hasEarliest
 }
 
+func (p *framePipeline) syncVerifyScrollbarPostCommitState() {
+	sb := &p.scrollbar
+	if sb.verifyAnimIDs == nil {
+		sb.verifyAnimIDs = make(map[NodeID]struct{}, len(sb.animLog))
+	} else {
+		clear(sb.verifyAnimIDs)
+	}
+	for _, id := range sb.animLog {
+		if id != 0 {
+			sb.verifyAnimIDs[id] = struct{}{}
+		}
+	}
+	if sb.verifyAutoHideTracked == nil {
+		sb.verifyAutoHideTracked = make(map[NodeID]struct{}, len(sb.trackedLog))
+	} else {
+		clear(sb.verifyAutoHideTracked)
+	}
+	for _, id := range sb.trackedLog {
+		if id != 0 {
+			sb.verifyAutoHideTracked[id] = struct{}{}
+		}
+	}
+	if p.tree != nil && p.tree.verifyScrollbarAutoHide {
+		sb.verifyEarliestDL, sb.verifyHasEarliestDL = p.earliestTrackedScrollbarDeadline(sb.trackedLog)
+	} else {
+		sb.verifyEarliestDL = time.Time{}
+		sb.verifyHasEarliestDL = false
+	}
+	sb.animLog = sb.animLog[:0]
+	sb.trackedLog = sb.trackedLog[:0]
+}
+
 func (p *framePipeline) syncScrollbarPostCommitState() {
 	sb := &p.scrollbar
 	if p.verifyOnly {
-		sb.animLog = sb.animLog[:0]
-		sb.trackedLog = sb.trackedLog[:0]
+		p.syncVerifyScrollbarPostCommitState()
 		return
 	}
 	if p.tree != nil && p.tree.canTrackAnim() {
@@ -502,6 +546,10 @@ func (p *framePipeline) clearEmptyScrollbarState() {
 	sb.recordSnap = false
 	p.consumePendingScrollbarFlashesAndReleases()
 	if p.verifyOnly {
+		clear(sb.verifyAnimIDs)
+		clear(sb.verifyAutoHideTracked)
+		sb.verifyEarliestDL = time.Time{}
+		sb.verifyHasEarliestDL = false
 		return
 	}
 	if p.tree != nil && p.tree.canTrackAnim() {

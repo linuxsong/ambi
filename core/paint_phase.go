@@ -127,6 +127,8 @@ func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipel
 	}
 	p := newFramePipeline(tree, fonts)
 	p.verifyOnly = true
+	p.scrollbar.verifyAnimIDs = make(map[NodeID]struct{})
+	p.scrollbar.verifyAutoHideTracked = make(map[NodeID]struct{})
 	return p
 }
 
@@ -322,7 +324,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, preTree, oracle.tape, false, &presentSt.scrollBatch)
+		scrollbarNow := p.now
+		if p.scrollbar.hasLastPaintNow {
+			scrollbarNow = p.scrollbar.lastPaintNow
+		}
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -402,8 +408,12 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	p.render.workScrollbarSnap().reset()
 	sc.SetTransform(scene.Transform{Scale: scale})
 	p.render.swap()
-	if !p.verifyOnly && p.paths != nil {
-		p.paths.endFrame()
+	if !p.verifyOnly {
+		p.scrollbar.lastPaintNow = p.now
+		p.scrollbar.hasLastPaintNow = true
+		if p.paths != nil {
+			p.paths.endFrame()
+		}
 	}
 	p.render.hasPresented = false
 	p.counters.Paints++
@@ -926,6 +936,10 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
 	}
 	p.render.swap()
+	if !p.verifyOnly {
+		p.scrollbar.lastPaintNow = p.now
+		p.scrollbar.hasLastPaintNow = true
+	}
 	p.commitCanvasPaintTx()
 	p.render.hasPresented = true
 	p.counters.Paints++

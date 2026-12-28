@@ -1292,3 +1292,238 @@ func TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor(t *testing.
 		}
 	})
 }
+
+func TestScrollbarAutoHideWallClock(t *testing.T) {
+	t.Parallel()
+	ctrl := NewScrollController()
+	wakeCh := make(chan struct{}, 64)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			Child:      Div().Style(NewStyle().Width(100).Height(400).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()),
+		Width:       150,
+		Height:      150,
+		Scale:       1,
+		ManualClock: false,
+	})
+	t.Cleanup(hc.Close)
+	hc.win.setOnNeedsFrame(func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	})
+	fastFade := LightTheme()
+	fastFade.DurationSlow = 40 * time.Millisecond
+	hc.win.app.SetTheme(fastFade)
+	hc.win.app.setScrollbarAutoHide(true)
+	hc.Frame()
+
+	// Wait on real wall clock for 800ms idle timer + 40ms fade-out to converge to Hidden.
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		n := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
+		if n != nil && n.scrollCold().scrollbar[scrollbarVertical].phase == scrollbarPhaseHidden && !hc.Animating() {
+			break
+		}
+		select {
+		case <-wakeCh:
+			hc.Frame()
+		case <-ticker.C:
+			hc.Frame()
+		case <-deadline.C:
+			n := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
+			t.Fatalf("wall-clock auto-hide did not converge within 3s: st=%+v anim=%v", n.scrollCold().scrollbar[scrollbarVertical], hc.Animating())
+		}
+	}
+}
+
+func TestScrollbarLayeredIncrementalOracleAndNonPaintNow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dual_axis_fade_overlay_skipPaint_empty_root_and_non_paint_lastPaintNow", func(t *testing.T) {
+		t.Parallel()
+		showRoot := NewState(true)
+		axisState := NewState(ScrollAxisBoth)
+		showOv := NewState(true)
+		noopCount := NewState(0)
+		mainCtrl := NewScrollController()
+		ovCtrl := NewScrollController()
+		root := Func(func(cx *Cx) Element {
+			_ = noopCount.Get(cx)
+			if !showRoot.Get(cx) {
+				return nil
+			}
+			var ov Element
+			if showOv.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					Position: &Point{X: 110, Y: 10},
+					Content: func(*Cx) Element {
+						return ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: ovCtrl,
+							Child:      Div().Style(NewStyle().Width(60).Height(250).Build()),
+						}).Style(NewStyle().Width(60).Height(60).Build())
+					},
+				})
+			}
+			return Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       axisState.Get(cx),
+					Controller: mainCtrl,
+					Child:      Div().Style(NewStyle().Width(400).Height(400).Build()),
+				}).Style(NewStyle().Width(100).Height(100).Build()),
+				ov,
+			)
+		})
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 root,
+			Width:                200,
+			Height:               200,
+			Scale:                1.5,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		t.Cleanup(hc.Close)
+		hc.win.app.setScrollbarAutoHide(true)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+
+		// Advance into active FadeOut on dual-axis main + overlay ScrollViews so animIDs & presentedScrollbars are non-empty.
+		hc.Advance(scrollbarIdleDelay)
+		hc.win.pipeline.now = hc.win.pipeline.now.Add(80 * time.Millisecond)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+
+		// Non-Paint frame (time advances +50ms while state change triggers Reconcile only without dirtyPaint):
+		// runIdleOracleCheck & VerifyIncremental use lastPaintNow so Oracle stays 100% consistent!
+		hc.win.pipeline.now = hc.win.pipeline.now.Add(50 * time.Millisecond)
+		hc.win.pipeline.runIdleOracleCheck()
+		if hc.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("runIdleOracleCheck failed with advanced clock & lastPaintNow: %v", hc.win.pipeline.lastVerifyErr)
+		}
+		assertNoVerifyErr(t, hc)
+
+		// skipPaint discrete flush + releasedAt hover transition + 0b11 -> 0b10 transition.
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 20))
+		hc.Frame()
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 5, 5))
+		// Unpainted pendingReleaseNodes survives skipPaint flush cleanly.
+		noopCount.Set(1)
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 5, 5))
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 5, 5))
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+
+		axisState.Set(ScrollAxisVertical)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+
+		// 2 painted frames (front: 0->1->0) followed by root==nil (front->1): presentedScrollbars must be empty & Oracle clean (Neon P1-2 = Codex P1-2).
+		hc.win.pipeline.render.visualStale = true
+		hc.Frame()
+		hc.win.pipeline.render.visualStale = true
+		hc.Frame()
+		showRoot.Set(false)
+		hc.Frame()
+		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 0 {
+			t.Fatalf("root==nil retained stale presentedScrollbars axes: %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("zero_time_oracle_4_sites_unbound_preInterruptTarget_activeDrag_monotonic_equal_and_negative_oracle", func(t *testing.T) {
+		t.Parallel()
+		showRef := NewState(false)
+		ctrl := NewScrollController()
+		ref := NewRef()
+		root := Func(func(cx *Cx) Element {
+			var target Element
+			if showRef.Get(cx) {
+				target = Div().Ref(ref).Style(NewStyle().Width(50).Height(20).MarginTop(300).Build())
+			}
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child:      Column(Div().Style(NewStyle().Width(100).Height(500).Build()), target),
+			}).Style(NewStyle().Width(100).Height(100).Build())
+		})
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 root,
+			Width:                150,
+			Height:               150,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		t.Cleanup(hc.Close)
+		// Zero time.Time{} across all Oracle entry points (runSyncFrameBody, executeFramePipeline, runIdleOracleCheck, VerifyIncremental).
+		hc.win.pipeline.now = time.Time{}
+		hc.win.app.setScrollbarAutoHide(true)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+
+		// Same-frame unbound Ref.ScrollIntoView + PointerDown -> verifyPreInterruptTarget Oracle parity (Codex P0-2).
+		showRef.Set(true)
+		ref.ScrollIntoView(hc.win.pipeline.tree.baseCx(), ScrollOptions{})
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
+		// Active drag + queued ScrollTo -> verifyScrollbarDrag Oracle parity!
+		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 200, ScrollOptions{})
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 10))
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+
+		// Monotonic-clock-stripped equivalent time.Time must compare equal with zero false mismatch (Neon P2-2).
+		tMono := time.Now()
+		tWall := tMono.Round(0)
+		a := scrollbarAxisState{phase: scrollbarPhaseVisible, fadeStart: tMono, fadeEnd: tMono, deadline: tMono, hasDeadline: true, lastOpacity: 1, wasDrawable: true}
+		b := scrollbarAxisState{phase: scrollbarPhaseVisible, fadeStart: tWall, fadeEnd: tWall, deadline: tWall, hasDeadline: true, lastOpacity: 1, wasDrawable: true}
+		if !scrollbarAxisStateEqual(a, b) {
+			t.Fatal("scrollbarAxisStateEqual failed monotonic-vs-wall time.Equal check")
+		}
+		if !scrollbarReleaseEqual(scrollbarReleasePending{at: tMono, hasReleasedAt: true}, scrollbarReleasePending{at: tWall, hasReleasedAt: true}) {
+			t.Fatal("scrollbarReleaseEqual failed monotonic-vs-wall time.Equal check")
+		}
+
+		// Bare &framePipeline{verifyOnly: true} nil-map lazy fallback coverage for verifyAnimIDs/verifyAutoHideTracked/drawableAxes.
+		bareVerify := &framePipeline{verifyOnly: true, tree: hc.win.pipeline.tree}
+		seedVerifyScrollbarState(bareVerify, time.Time{})
+		bareVerify.scrollbar.animLog = []NodeID{ctrl.NodeID()}
+		bareVerify.scrollbar.trackedLog = []NodeID{ctrl.NodeID()}
+		bareVerify.syncScrollbarPostCommitState()
+		if len(bareVerify.scrollbar.verifyAnimIDs) != 1 || len(bareVerify.scrollbar.verifyAutoHideTracked) != 1 {
+			t.Fatalf("bare verifyOnly nil-map fallback failed: anim=%v tracked=%v", bareVerify.scrollbar.verifyAnimIDs, bareVerify.scrollbar.verifyAutoHideTracked)
+		}
+
+		// Negative Oracle checks: tampering with axes[0].nodeID, anim.scrollbarIDs, autoHideTracked, or timer deadline MUST fail.
+		nID := ctrl.NodeID()
+		mainToRef := map[NodeID]NodeID{nID: nID + 100}
+		if err := compareScrollbarAnimIDs(map[NodeID]struct{}{nID: {}}, map[NodeID]struct{}{nID + 999: {}}, mainToRef); err == nil {
+			t.Fatal("tampered scrollbar anim IDs must fail Oracle")
+		}
+		if err := compareScrollbarAnimIDs(map[NodeID]struct{}{nID: {}}, map[NodeID]struct{}{}, mainToRef); err == nil {
+			t.Fatal("mismatched scrollbar anim IDs len must fail Oracle")
+		}
+		var rb1, rb2 renderBridge
+		rb1.presentedScrollbars().axes = []presentedScrollbarAxis{{nodeID: nID, axis: scrollbarVertical, paintOrder: 1}}
+		rb2.presentedScrollbars().axes = []presentedScrollbarAxis{{nodeID: nID + 999, axis: scrollbarVertical, paintOrder: 1}}
+		if err := comparePresentedScrollbars(&rb1, &rb2, mainToRef); err == nil {
+			t.Fatal("tampered presentedScrollbarAxis.nodeID must fail Oracle")
+		}
+		refPipe := newVerifyFramePipeline(clonePreFrameTree(hc.win.pipeline.tree), hc.win.pipeline.fonts)
+		refPipe.scrollbar.verifyAutoHideTracked[nID+999] = struct{}{}
+		hc.win.scroll.autoHideTracked = []NodeID{nID}
+		if err := compareScrollbarAutoHideTimer(hc.win.pipeline, refPipe, mainToRef); err == nil {
+			t.Fatal("tampered autoHideTracked must fail Oracle")
+		}
+	})
+}

@@ -1699,7 +1699,12 @@ func (hc *headlessCore) VerifyIncremental() error {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
+	now := p.oracleNow()
+	scrollbarNow := now
+	if p.scrollbar.hasLastPaintNow {
+		scrollbarNow = p.scrollbar.lastPaintNow
+	}
+	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
 }
 
 func (hc *headlessCore) SemanticTree() any {

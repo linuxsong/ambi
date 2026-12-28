@@ -150,6 +150,16 @@ type scrollbarPaintState struct {
 	recordSnap       bool
 	scrollShiftStack []Point
 	clipStack        []presentedScrollbarClip
+
+	lastPaintNow            time.Time
+	hasLastPaintNow         bool
+	verifyScrollbarNow      time.Time
+	hasVerifyScrollbarNow   bool
+	verifyAnimIDs           map[NodeID]struct{}
+	verifyAutoHideTracked   map[NodeID]struct{}
+	verifyEarliestDL        time.Time
+	verifyHasEarliestDL     bool
+	verifyPendingReleaseIDs []NodeID
 }
 
 type scrollbarSampleInput struct {
@@ -893,15 +903,28 @@ func (w *Window) reconcileDueScrollbarTimers(now time.Time) {
 	}
 }
 
+func (p *framePipeline) scrollbarSampleNow() time.Time {
+	if p.verifyOnly && p.scrollbar.hasVerifyScrollbarNow {
+		return p.scrollbar.verifyScrollbarNow
+	}
+	return p.now
+}
+
 func (p *framePipeline) activeScrollbarDrag() scrollbarDragState {
-	if p.verifyOnly || p.win == nil {
+	if p.verifyOnly {
+		return p.tree.verifyScrollbarDrag
+	}
+	if p.win == nil {
 		return scrollbarDragState{}
 	}
 	return p.win.scroll.drag
 }
 
 func (p *framePipeline) activePreInterruptTarget() NodeID {
-	if p.verifyOnly || p.win == nil {
+	if p.verifyOnly {
+		return p.tree.verifyPreInterruptTarget
+	}
+	if p.win == nil {
 		return 0
 	}
 	return p.win.scroll.preInterruptTarget

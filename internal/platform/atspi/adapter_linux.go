@@ -606,9 +606,12 @@ func (f *uniqueNodeFinder) walk(n *platform.AXNode, tp *axplan.TablePlan, depth 
 		}
 		f.found = n
 	}
-	childTP := planTablePtr(n)
-	if !isRoot && isRetainedTableWrapper(tp, n) {
-		childTP = tp
+	var childTP *axplan.TablePlan
+	if !isRoot {
+		childTP = planTablePtr(n)
+		if isRetainedTableWrapper(tp, n) {
+			childTP = tp
+		}
 	}
 	for _, child := range n.Children {
 		f.walk(child, childTP, depth+1)

@@ -162,6 +162,13 @@ func (f *tableSelFixture) callObj(rawID string) dbus.BusObject {
 	return f.client.Object(f.busName, f.nodePath(rawID))
 }
 
+func mustStore(t *testing.T, call *dbus.Call, dest ...any) {
+	t.Helper()
+	if err := call.Store(dest...); err != nil {
+		t.Fatalf("dbus call %s failed: %v", call.Method, err)
+	}
+}
+
 func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 	dupRow0 := 2
 	dupRow1 := 2
@@ -321,13 +328,26 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 		t.Fatalf("GetSelectedColumns = (%v, %v)", selCols, err)
 	}
 	var isHdrSel, isRow1Sel, isColSel, isCell10Sel, isCell00Sel bool
-	_ = tblObj.Call(tableIface+".IsRowSelected", 0, int32(0)).Store(&isHdrSel)
-	_ = tblObj.Call(tableIface+".IsRowSelected", 0, int32(1)).Store(&isRow1Sel)
-	_ = tblObj.Call(tableIface+".IsColumnSelected", 0, int32(0)).Store(&isColSel)
-	_ = tblObj.Call(tableIface+".IsSelected", 0, int32(1), int32(0)).Store(&isCell10Sel)
-	_ = tblObj.Call(tableIface+".IsSelected", 0, int32(0), int32(0)).Store(&isCell00Sel)
+	mustStore(t, tblObj.Call(tableIface+".IsRowSelected", 0, int32(0)), &isHdrSel)
+	mustStore(t, tblObj.Call(tableIface+".IsRowSelected", 0, int32(1)), &isRow1Sel)
+	mustStore(t, tblObj.Call(tableIface+".IsColumnSelected", 0, int32(0)), &isColSel)
+	mustStore(t, tblObj.Call(tableIface+".IsSelected", 0, int32(1), int32(0)), &isCell10Sel)
+	mustStore(t, tblObj.Call(tableIface+".IsSelected", 0, int32(0), int32(0)), &isCell00Sel)
 	if isHdrSel || !isRow1Sel || isColSel || !isCell10Sel || isCell00Sel {
 		t.Fatalf("flags hdr=%v r1=%v col=%v c10=%v c00=%v", isHdrSel, isRow1Sel, isColSel, isCell10Sel, isCell00Sel)
+	}
+	// Header row (even with malformed Selected:true) must never expose SELECTABLE or SELECTED.
+	var hdrStates []uint32
+	mustStore(t, f.callObj("hdrRow").Call(accessibleIface+".GetState", 0), &hdrStates)
+	hdrMask := [2]uint32{hdrStates[0], hdrStates[1]}
+	if hasStateBit(hdrMask, StateSelectable) || hasStateBit(hdrMask, StateSelected) {
+		t.Fatalf("header row states leaked SELECTABLE/SELECTED: %#v", hdrMask)
+	}
+	var dataRowStates []uint32
+	mustStore(t, f.callObj("r1").Call(accessibleIface+".GetState", 0), &dataRowStates)
+	dataMask := [2]uint32{dataRowStates[0], dataRowStates[1]}
+	if !hasStateBit(dataMask, StateSelectable) || !hasStateBit(dataMask, StateSelected) {
+		t.Fatalf("selected data row missing SELECTABLE/SELECTED: %#v", dataMask)
 	}
 
 	// Column headers (first-wins "Age" at col 1; col 99 empty).
@@ -342,9 +362,9 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 		t.Fatalf("GetRowHeader(1) = (%+v, %v), want nullRef", rowHdrRef, err)
 	}
 	var colDesc, missColDesc, rowDesc string
-	_ = tblObj.Call(tableIface+".GetColumnDescription", 0, int32(1)).Store(&colDesc)
-	_ = tblObj.Call(tableIface+".GetColumnDescription", 0, int32(99)).Store(&missColDesc)
-	_ = tblObj.Call(tableIface+".GetRowDescription", 0, int32(1)).Store(&rowDesc)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnDescription", 0, int32(1)), &colDesc)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnDescription", 0, int32(99)), &missColDesc)
+	mustStore(t, tblObj.Call(tableIface+".GetRowDescription", 0, int32(1)), &rowDesc)
 	if colDesc != "Age" || missColDesc != "" || rowDesc != "" {
 		t.Fatalf("descriptions col=%q miss=%q row=%q", colDesc, missColDesc, rowDesc)
 	}
@@ -358,17 +378,17 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 		t.Fatalf("GetAccessibleAt(9,9) = (%+v, %v)", missAccRef, err)
 	}
 	var idx10, idxMiss, idxHuge, rAt, cAt, rMiss, cMiss, rExt, cExt, rExtMiss, cExtMiss int32
-	_ = tblObj.Call(tableIface+".GetIndexAt", 0, int32(1), int32(0)).Store(&idx10)
-	_ = tblObj.Call(tableIface+".GetIndexAt", 0, int32(3), int32(1)).Store(&idxMiss)
-	_ = tblObj.Call(tableIface+".GetIndexAt", 0, int32(1), int32(math.MaxInt32)).Store(&idxHuge)
-	_ = tblObj.Call(tableIface+".GetRowAtIndex", 0, idx10).Store(&rAt)
-	_ = tblObj.Call(tableIface+".GetColumnAtIndex", 0, idx10).Store(&cAt)
-	_ = tblObj.Call(tableIface+".GetRowAtIndex", 0, int32(999)).Store(&rMiss)
-	_ = tblObj.Call(tableIface+".GetColumnAtIndex", 0, int32(999)).Store(&cMiss)
-	_ = tblObj.Call(tableIface+".GetRowExtentAt", 0, int32(1), int32(0)).Store(&rExt)
-	_ = tblObj.Call(tableIface+".GetColumnExtentAt", 0, int32(1), int32(0)).Store(&cExt)
-	_ = tblObj.Call(tableIface+".GetRowExtentAt", 0, int32(9), int32(9)).Store(&rExtMiss)
-	_ = tblObj.Call(tableIface+".GetColumnExtentAt", 0, int32(9), int32(9)).Store(&cExtMiss)
+	mustStore(t, tblObj.Call(tableIface+".GetIndexAt", 0, int32(1), int32(0)), &idx10)
+	mustStore(t, tblObj.Call(tableIface+".GetIndexAt", 0, int32(3), int32(1)), &idxMiss)
+	mustStore(t, tblObj.Call(tableIface+".GetIndexAt", 0, int32(1), int32(math.MaxInt32)), &idxHuge)
+	mustStore(t, tblObj.Call(tableIface+".GetRowAtIndex", 0, idx10), &rAt)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnAtIndex", 0, idx10), &cAt)
+	mustStore(t, tblObj.Call(tableIface+".GetRowAtIndex", 0, int32(999)), &rMiss)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnAtIndex", 0, int32(999)), &cMiss)
+	mustStore(t, tblObj.Call(tableIface+".GetRowExtentAt", 0, int32(1), int32(0)), &rExt)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnExtentAt", 0, int32(1), int32(0)), &cExt)
+	mustStore(t, tblObj.Call(tableIface+".GetRowExtentAt", 0, int32(9), int32(9)), &rExtMiss)
+	mustStore(t, tblObj.Call(tableIface+".GetColumnExtentAt", 0, int32(9), int32(9)), &cExtMiss)
 	// Row 0 (hdrRow) and row 1 (r1) each have 4 cells, so PlanTable reports NColumns=4
 	// and flat index for (1,0) is 1*4+0 = 4.
 	if idx10 != 4 || idxMiss != -1 || idxHuge != -1 || rAt != 1 || cAt != 0 || rMiss != -1 || cMiss != -1 || rExt != 1 || cExt != 1 || rExtMiss != 0 || cExtMiss != 0 {
@@ -386,8 +406,8 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 
 	// AddColumnSelection / RemoveColumnSelection always validate (i) and return false.
 	var addCol, remCol bool
-	_ = tblObj.Call(tableIface+".AddColumnSelection", 0, int32(0)).Store(&addCol)
-	_ = tblObj.Call(tableIface+".RemoveColumnSelection", 0, int32(0)).Store(&remCol)
+	mustStore(t, tblObj.Call(tableIface+".AddColumnSelection", 0, int32(0)), &addCol)
+	mustStore(t, tblObj.Call(tableIface+".RemoveColumnSelection", 0, int32(0)), &remCol)
 	if addCol || remCol {
 		t.Fatalf("column selection unexpectedly succeeded: add=%v rem=%v", addCol, remCol)
 	}
@@ -419,11 +439,11 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 	// Selection read methods exclude header row and retained wrapper.
 	var selChild0, selChildOOB objectRef
 	var isChild0Sel, isChild1Sel, isChildOOB bool
-	_ = tblObj.Call(selectionIface+".GetSelectedChild", 0, int32(0)).Store(&selChild0)
-	_ = tblObj.Call(selectionIface+".GetSelectedChild", 0, int32(9)).Store(&selChildOOB)
-	_ = tblObj.Call(selectionIface+".IsChildSelected", 0, int32(0)).Store(&isChild0Sel)
-	_ = tblObj.Call(selectionIface+".IsChildSelected", 0, int32(1)).Store(&isChild1Sel)
-	_ = tblObj.Call(selectionIface+".IsChildSelected", 0, int32(99)).Store(&isChildOOB)
+	mustStore(t, tblObj.Call(selectionIface+".GetSelectedChild", 0, int32(0)), &selChild0)
+	mustStore(t, tblObj.Call(selectionIface+".GetSelectedChild", 0, int32(9)), &selChildOOB)
+	mustStore(t, tblObj.Call(selectionIface+".IsChildSelected", 0, int32(0)), &isChild0Sel)
+	mustStore(t, tblObj.Call(selectionIface+".IsChildSelected", 0, int32(1)), &isChild1Sel)
+	mustStore(t, tblObj.Call(selectionIface+".IsChildSelected", 0, int32(99)), &isChildOOB)
 	if selChild0.Path != f.nodePath("r1") || selChildOOB != nullRef || isChild0Sel || !isChild1Sel || isChildOOB {
 		t.Fatalf("selection read mismatch c0=%+v oob=%+v flags=(%v,%v,%v)", selChild0, selChildOOB, isChild0Sel, isChild1Sel, isChildOOB)
 	}
@@ -454,13 +474,35 @@ func TestTableTableCellAndSelectionWireContracts(t *testing.T) {
 }
 
 func TestRootTableZeroContextLeakage(t *testing.T) {
+	// Root table must never compute PlanTable, passthrough DataList/scrollarea,
+	// leak DataList focus/multiselectable onto RoleFrame, or break duplicate-ID checks.
 	root := &platform.AXNode{
 		ID: "rootTbl", Role: "table", Label: "RootTable", Checked: -1,
 		Children: []*platform.AXNode{
 			{
-				ID: "row0", Role: "row", Selected: true, Checked: -1, Actions: []string{"select"},
+				ID: "saWrap", Role: "scrollarea", Scroller: true, Checked: -1,
 				Children: []*platform.AXNode{
-					{ID: "cell0", Role: "cell", Label: "C0", Checked: -1},
+					{
+						ID: "dataList", Role: "list", Multiselectable: true, Focused: true,
+						ActiveDescendantID: "row0", Checked: -1,
+						Children: []*platform.AXNode{
+							{
+								ID: "row0", Role: "row", Selected: true, Checked: -1, Actions: []string{"select"},
+								Children: []*platform.AXNode{
+									{ID: "cell0", Role: "cell", Label: "C0", Checked: -1},
+								},
+							},
+						},
+					},
+				},
+			},
+			// Duplicate ID matching dataList verifies walkUniqueIDs did not elide dataList.
+			{ID: "dataList", Role: "button", Label: "DupSibling", Checked: -1},
+			// Unique ID list under root table verifies live Selection write succeeds.
+			{
+				ID: "liveList", Role: "list", Multiselectable: true, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "lrow0", Role: "row", Checked: -1, Actions: []string{"select"}},
 				},
 			},
 		},
@@ -468,13 +510,216 @@ func TestRootTableZeroContextLeakage(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	ws, _, _ := buildWindowSnapshot(1, 1, 1, 1, root, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
 	rootN := findPubByID(ws, "rootTbl")
-	rowN := findPubByID(ws, "row0")
-	cellN := findPubByID(ws, "cell0")
 	if rootN.ifaces.has(ifaceTable) || rootN.ifaces.has(ifaceSelection) || rootN.table != nil {
 		t.Fatalf("root table unexpectedly exposed table/selection: ifaces=%b table=%v", rootN.ifaces, rootN.table)
 	}
-	if rowN.role != RoleListItem || cellN.ifaces.has(ifaceTableCell) || cellN.tableCell != nil {
-		t.Fatalf("root table leaked table context: row.role=%d cell.ifaces=%b cell=%v", rowN.role, cellN.ifaces, cellN.tableCell)
+	if hasStateBit(rootN.states, StateMultiselectable) || hasStateBit(rootN.states, StateFocused) || hasStateBit(rootN.states, StateManagesDescendants) {
+		t.Fatalf("root table leaked DataList focus/multiselectable: %#v", rootN.states)
+	}
+	if findPubByID(ws, "saWrap") == nil {
+		t.Fatal("scrollarea under root table was unexpectedly elided")
+	}
+	dupCount := 0
+	for _, pn := range ws.nodes {
+		if pn.accessibleID == "dataList" {
+			dupCount++
+			if pn.actionNodeID != "" {
+				t.Fatalf("duplicate dataList node kept unique actionNodeID %q", pn.actionNodeID)
+			}
+		}
+	}
+	if dupCount != 2 {
+		t.Fatalf("expected 2 materialized nodes with accessibleID=dataList, got %d", dupCount)
+	}
+	rowN := findPubByID(ws, "row0")
+	cellN := findPubByID(ws, "cell0")
+	if rowN == nil || rowN.role != RoleListItem || cellN == nil || cellN.ifaces.has(ifaceTableCell) || cellN.tableCell != nil {
+		t.Fatalf("root table leaked table context: row=%v cell=%v", rowN, cellN)
+	}
+	// UI-thread findUniqueAXNodeByID must also find unique nodes under a root table.
+	if found := findUniqueAXNodeByID(root, "liveList"); found == nil || found.ID != "liveList" {
+		t.Fatalf("findUniqueAXNodeByID(liveList) = %v, want liveList", found)
+	}
+	if dup := findUniqueAXNodeByID(root, "dataList"); dup != nil {
+		t.Fatalf("findUniqueAXNodeByID(dataList) = %v, want nil (duplicate)", dup)
+	}
+	// Selection write on child list under root table works end-to-end.
+	f := newTableSelFixture(t, root, nil)
+	var selected bool
+	mustStore(t, f.callObj("liveList").Call(selectionIface+".SelectChild", 0, int32(0)), &selected)
+	if !selected {
+		t.Fatal("expected SelectChild on liveList under root table to return true")
+	}
+	if got := f.recordedActions(); !reflect.DeepEqual(got, []string{"lrow0:select"}) {
+		t.Fatalf("liveList actions = %v, want [lrow0:select]", got)
+	}
+}
+
+func TestSparseRowIndexNestedTableMalformedRowAndDataListMulti(t *testing.T) {
+	sparseIdx := 10
+	maxIdx := math.MaxInt32
+	root := &platform.AXNode{
+		ID: "win", Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				// Sparse RowIndex=10 with no explicit RowCount must expand NRows to 11
+				// and keep GetSelectedRows, GetAccessibleAt, GetIndexAt, extents, and AddRowSelection coherent.
+				ID: "sparseTbl", Role: "table", Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "sr10", Role: "row", RowIndex: &sparseIdx, Selected: true, Checked: -1, Actions: []string{"select", "deselect"},
+						Children: []*platform.AXNode{
+							{ID: "sc10", Role: "cell", Label: "Row10", Checked: -1},
+						},
+					},
+					{
+						ID: "srMax", Role: "row", RowIndex: &maxIdx, Selected: true, Checked: -1, Actions: []string{"select"},
+						Children: []*platform.AXNode{
+							{ID: "scMax", Role: "cell", Label: "RowMax", Checked: -1},
+						},
+					},
+				},
+			},
+			{
+				// Huge sparse coordinates (50000, 0) and (0, 50000) force flat index overflow skip in finalizeTable.
+				ID: "ovTbl", Role: "table", Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "or0", Role: "row", RowIndex: new(0), Checked: -1,
+						Children: []*platform.AXNode{
+							{ID: "ocFar", Role: "cell", Label: "FarCol", ColumnIndex: new(50000), Checked: -1},
+						},
+					},
+					{
+						ID: "orFar", Role: "row", RowIndex: new(50000), Checked: -1,
+						Children: []*platform.AXNode{
+							{ID: "ocRowFar", Role: "cell", Label: "FarRow", ColumnIndex: new(0), Checked: -1},
+						},
+					},
+				},
+			},
+			{
+				// Outer table with nested table inside a cell and malformed row -> row -> cell.
+				ID: "outerTbl", Role: "table", Multiselectable: false, Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						// Table itself is not multiselectable, but DataList is -> SelectAll must succeed.
+						ID: "outerDL", Role: "list", Multiselectable: true, Checked: -1,
+						Children: []*platform.AXNode{
+							{
+								ID: "orow0", Role: "row", Checked: -1, Actions: []string{"select"},
+								Children: []*platform.AXNode{
+									{
+										ID: "ocell0", Role: "cell", Label: "Outer0", Checked: -1,
+										Children: []*platform.AXNode{
+											{
+												ID: "innerTbl", Role: "table", Checked: -1,
+												Children: []*platform.AXNode{
+													{
+														ID: "irow0", Role: "row", Checked: -1,
+														Children: []*platform.AXNode{
+															{ID: "icell0", Role: "cell", Label: "Inner0", Checked: -1},
+														},
+													},
+												},
+											},
+										},
+									},
+									{
+										// Malformed row -> row -> cell must be isolated from outerTbl before mapRole/states/fp.
+										ID: "badRow", Role: "row", Checked: -1,
+										Children: []*platform.AXNode{
+											{ID: "badCell", Role: "cell", Label: "Isolated", Checked: -1},
+										},
+									},
+								},
+							},
+							{
+								ID: "orow1", Role: "row", Checked: -1, Actions: []string{"select"},
+								Children: []*platform.AXNode{
+									{ID: "ocell1", Role: "cell", Label: "Outer1", Checked: -1},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	f := newTableSelFixture(t, root, nil)
+	sparseObj := f.callObj("sparseTbl")
+
+	var nRowsV dbus.Variant
+	mustStore(t, sparseObj.Call(propsIface+".Get", 0, tableIface, "NRows"), &nRowsV)
+	if nRowsV.Value() != int32(11) {
+		t.Fatalf("sparseTbl.NRows = %#v, want int32(11)", nRowsV.Value())
+	}
+	var selRows []int32
+	mustStore(t, sparseObj.Call(tableIface+".GetSelectedRows", 0), &selRows)
+	if !reflect.DeepEqual(selRows, []int32{10}) {
+		t.Fatalf("sparseTbl.GetSelectedRows = %v, want [10] (MaxInt32 row excluded)", selRows)
+	}
+	var accRef objectRef
+	mustStore(t, sparseObj.Call(tableIface+".GetAccessibleAt", 0, int32(10), int32(0)), &accRef)
+	if accRef.Path != f.nodePath("sc10") {
+		t.Fatalf("sparseTbl.GetAccessibleAt(10,0) = %+v, want sc10", accRef)
+	}
+	var flatIdx int32
+	mustStore(t, sparseObj.Call(tableIface+".GetIndexAt", 0, int32(10), int32(0)), &flatIdx)
+	if flatIdx != 10 {
+		t.Fatalf("sparseTbl.GetIndexAt(10,0) = %d, want 10", flatIdx)
+	}
+	var okExt, selExt bool
+	var er, ec, ers, ecs int32
+	mustStore(t, sparseObj.Call(tableIface+".GetRowColumnExtentsAtIndex", 0, flatIdx), &okExt, &er, &ec, &ers, &ecs, &selExt)
+	if !okExt || er != 10 || ec != 0 || ers != 1 || ecs != 1 || !selExt {
+		t.Fatalf("sparseTbl extents = (%v,%d,%d,%d,%d,%v)", okExt, er, ec, ers, ecs, selExt)
+	}
+	var added bool
+	mustStore(t, sparseObj.Call(tableIface+".AddRowSelection", 0, int32(10)), &added)
+	if !added {
+		t.Fatal("sparseTbl.AddRowSelection(10) returned false")
+	}
+	mustStore(t, sparseObj.Call(tableIface+".AddRowSelection", 0, int32(math.MaxInt32)), &added)
+	if added {
+		t.Fatal("sparseTbl.AddRowSelection(MaxInt32) unexpectedly returned true")
+	}
+
+	// Overflowing sparse table keeps GetAccessibleAt working while skipping indexToCell.
+	ovObj := f.callObj("ovTbl")
+	var farRef objectRef
+	var farIdx int32
+	mustStore(t, ovObj.Call(tableIface+".GetAccessibleAt", 0, int32(50000), int32(0)), &farRef)
+	mustStore(t, ovObj.Call(tableIface+".GetIndexAt", 0, int32(50000), int32(0)), &farIdx)
+	if farRef.Path != f.nodePath("ocRowFar") || farIdx != -1 {
+		t.Fatalf("ovTbl(50000,0) = (%+v, %d), want (ocRowFar, -1)", farRef, farIdx)
+	}
+
+	// Nested table isolation and malformed row -> row -> cell isolation.
+	ws := f.mgr.snapshot.Load().windows[f.winEpoch]
+	outerCell := findPubByID(ws, "ocell0")
+	innerCell := findPubByID(ws, "icell0")
+	outerTbl := findPubByID(ws, "outerTbl")
+	innerTbl := findPubByID(ws, "innerTbl")
+	if outerCell.tableCell == nil || outerCell.tableCell.tableNodeID != outerTbl.id ||
+		innerCell.tableCell == nil || innerCell.tableCell.tableNodeID != innerTbl.id {
+		t.Fatalf("nested table ownership broken: outer=%+v inner=%+v", outerCell.tableCell, innerCell.tableCell)
+	}
+	badRow := findPubByID(ws, "badRow")
+	badCell := findPubByID(ws, "badCell")
+	if badRow.role != RoleListItem || hasStateBit(badRow.states, StateSelectable) || badCell.ifaces.has(ifaceTableCell) || badCell.tableCell != nil {
+		t.Fatalf("malformed row->row->cell not isolated: badRow.role=%d badRow.states=%#v badCell.ifaces=%b",
+			badRow.role, badRow.states, badCell.ifaces)
+	}
+	// outerTbl inherits multiselectable from outerDL so SelectAll selects both rows.
+	var selAll bool
+	mustStore(t, f.callObj("outerTbl").Call(selectionIface+".SelectAll", 0), &selAll)
+	if !selAll {
+		t.Fatal("outerTbl.SelectAll via DataList multiselectable returned false")
+	}
+	if got := f.recordedActions(); !reflect.DeepEqual(got, []string{"orow0:select", "orow1:select"}) {
+		t.Fatalf("outerTbl.SelectAll actions = %v, want [orow0:select orow1:select]", got)
 	}
 }
 
@@ -856,9 +1101,15 @@ func TestTableSelectionEdgeAndErrorPaths(t *testing.T) {
 	if out, err := r.handleTableCell(cellObj, "GetColumnHeaderCells", nil); err != nil || len(out[0].([]objectRef)) != 0 {
 		t.Fatalf("dangling table cell header = (%v, %v)", out, err)
 	}
-	if out, err := r.handleSelection(tblObj, "GetSelectedChild", []any{int32(0)}); err != nil || out[0] == nullRef {
-		t.Fatalf("GetSelectedChild = (%v, %v)", out, err)
+	if out, err := r.handleSelection(tblObj, "GetSelectedChild", []any{int32(0)}); err != nil || out[0] != nullRef {
+		t.Fatalf("dangling child GetSelectedChild = (%v, %v), want nullRef", out, err)
 	}
+	// Live child node returns valid objectRef.
+	tblPub.children = []uint64{3}
+	if out, err := r.handleSelection(tblObj, "GetSelectedChild", []any{int32(0)}); err != nil || out[0] == nullRef {
+		t.Fatalf("live child GetSelectedChild = (%v, %v), want objectRef", out, err)
+	}
+	tblPub.children = []uint64{999}
 	// Out-of-bounds childIdx stored inside selectedChildIndices returns nullRef.
 	tblPub.selection.selectedChildIndices = []int32{5}
 	if out, err := r.handleSelection(tblObj, "GetSelectedChild", []any{int32(0)}); err != nil || out[0] != nullRef {

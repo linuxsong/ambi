@@ -144,6 +144,7 @@ type nodeStateInput struct {
 	focused         bool
 	multiselectable bool
 	parentCtx       treeParentCtx
+	isHeaderRow     bool
 }
 
 func buildStates(in nodeStateInput) [2]uint32 {
@@ -215,10 +216,10 @@ func buildStates(in nodeStateInput) [2]uint32 {
 	case "vertical":
 		add(StateVertical)
 	}
-	if isSelectableMember(n, in.parentCtx) {
+	if !in.isHeaderRow && isSelectableMember(n, in.parentCtx) {
 		add(StateSelectable)
 	}
-	if n.Selected {
+	if !in.isHeaderRow && n.Selected {
 		add(StateSelected)
 	}
 	buf := states[:count]

@@ -3,6 +3,7 @@
 package atspi
 
 import (
+	"cmp"
 	"math"
 	"slices"
 
@@ -239,7 +240,8 @@ func registerTableRow(pctx treeParentCtx, n *platform.AXNode, entryID uint64) bo
 	}
 	isHeader := pctx.headerRows[n]
 	pos, ok := pctx.tablePlan.RowPos[n]
-	if !ok || !pos.HasRow || pos.Row < 0 || pos.Row > math.MaxInt32 {
+	// Require rowIdx < math.MaxInt32 so rowIdx+1 stays representable in int32.
+	if !ok || !pos.HasRow || pos.Row < 0 || pos.Row >= math.MaxInt32 {
 		return isHeader
 	}
 	rowIdx := int32(pos.Row)
@@ -250,6 +252,7 @@ func registerTableRow(pctx treeParentCtx, n *platform.AXNode, entryID uint64) bo
 			isHeader: isHeader,
 			selected: n.Selected,
 		}
+		pctx.tableBuilder.nRows = max(pctx.tableBuilder.nRows, rowIdx+1)
 	}
 	return isHeader
 }
@@ -268,16 +271,13 @@ func buildTableCell(pctx treeParentCtx, n *platform.AXNode, entryID uint64) *pub
 	}
 	isColHeader := n.Role == "columnheader"
 	tbl := pctx.tableBuilder
-	if pos.HasRow && pos.HasCol && pos.Row >= 0 && pos.Row <= math.MaxInt32 && pos.Col >= 0 && pos.Col <= math.MaxInt32 {
+	if pos.HasRow && pos.HasCol && pos.Row >= 0 && pos.Row < math.MaxInt32 && pos.Col >= 0 && pos.Col < math.MaxInt32 {
 		r32, c32 := int32(pos.Row), int32(pos.Col)
-		if flatIdx, ok := tableFlatIndex(r32, c32, tbl.nRows, tbl.nCols); ok {
-			coord := cellCoord{row: r32, col: c32}
-			_, hasCoord := tbl.cellsByPos[coord]
-			_, hasIdx := tbl.indexToCell[flatIdx]
-			if !hasCoord && !hasIdx {
-				tbl.cellsByPos[coord] = entryID
-				tbl.indexToCell[flatIdx] = coord
-			}
+		coord := cellCoord{row: r32, col: c32}
+		if _, hasCoord := tbl.cellsByPos[coord]; !hasCoord {
+			tbl.cellsByPos[coord] = entryID
+			tbl.nRows = max(tbl.nRows, r32+1)
+			tbl.nCols = max(tbl.nCols, c32+1)
 		}
 	}
 	if isColHeader && pctx.tablePlan != nil {
@@ -285,6 +285,7 @@ func buildTableCell(pctx treeParentCtx, n *platform.AXNode, entryID uint64) *pub
 			c32 := int32(colIdx)
 			if _, exists := tbl.colHeaders[c32]; !exists {
 				tbl.colHeaders[c32] = entryID
+				tbl.nCols = max(tbl.nCols, c32+1)
 			}
 		}
 	}
@@ -299,6 +300,23 @@ func buildTableCell(pctx treeParentCtx, n *platform.AXNode, entryID uint64) *pub
 }
 
 func finalizeTable(tbl *pubTable) {
+	if len(tbl.cellsByPos) > 0 {
+		coords := make([]cellCoord, 0, len(tbl.cellsByPos))
+		for coord := range tbl.cellsByPos {
+			coords = append(coords, coord)
+		}
+		slices.SortFunc(coords, func(a, b cellCoord) int {
+			if a.row != b.row {
+				return cmp.Compare(a.row, b.row)
+			}
+			return cmp.Compare(a.col, b.col)
+		})
+		for _, coord := range coords {
+			if flatIdx, ok := tableFlatIndex(coord.row, coord.col, tbl.nRows, tbl.nCols); ok {
+				tbl.indexToCell[flatIdx] = coord
+			}
+		}
+	}
 	for idx, r := range tbl.rowsByIdx {
 		if !r.isHeader && r.selected {
 			tbl.selectedRows = append(tbl.selectedRows, idx)
@@ -722,7 +740,11 @@ func (r *connRouter) handleSelection(obj routedObject, method string, body []any
 		if childIdx < 0 || int(childIdx) >= len(node.children) {
 			return []any{nullRef}, nil
 		}
-		return []any{objectRef{Name: r.busNameString(), Path: formatNodePath(win.winEpoch, node.children[childIdx])}}, nil
+		childID := node.children[childIdx]
+		if win.nodes[childID] == nil {
+			return []any{nullRef}, nil
+		}
+		return []any{objectRef{Name: r.busNameString(), Path: formatNodePath(win.winEpoch, childID)}}, nil
 	case "IsChildSelected":
 		childIdx, err := parseInt32Arg(body, method)
 		if err != nil {

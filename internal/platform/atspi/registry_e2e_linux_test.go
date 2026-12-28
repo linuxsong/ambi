@@ -672,6 +672,10 @@ assert tbl.get_column_description(1) == "Role"
 assert tbl.get_column_header(1).get_name() == "Role"
 assert tbl.get_index_at(1, 0) == 2
 assert tbl.get_row_at_index(2) == 1 and tbl.get_column_at_index(2) == 0
+ext_ok, ext_r, ext_c, ext_rs, ext_cs, ext_sel = tbl.get_row_column_extents_at_index(2)
+assert (ext_ok, ext_r, ext_c, ext_rs, ext_cs, ext_sel) == (True, 1, 0, 1, 1, True), (ext_ok, ext_r, ext_c, ext_rs, ext_cs, ext_sel)
+oob_ok, _, _, _, _, _ = tbl.get_row_column_extents_at_index(999)
+assert oob_ok is False, oob_ok
 assert tbl.is_row_selected(1) is True and tbl.is_row_selected(0) is False
 assert tbl.is_selected(1, 0) is True and tbl.is_selected(2, 0) is False
 assert tbl.add_row_selection(2) is True

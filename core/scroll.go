@@ -323,7 +323,8 @@ func (c *ScrollController) ScrollToNode(cx *Cx, target NodeID, opts ScrollOption
 	c.enqueueCmd(cx, scrollCommand{kind: scrollCmdToNode, targetNodeID: target}, opts, "ScrollController.ScrollToNode")
 }
 
-// ScrollToIndex reports a diagnostic error for non-virtual containers and settles false asynchronously.
+// ScrollToIndex minimally reveals the row at index in a bound VirtualScroll container.
+// For non-virtual containers, it reports errScrollToIndexUnsupported and settles false asynchronously.
 func (c *ScrollController) ScrollToIndex(cx *Cx, index int, opts ScrollOptions) {
 	c.enqueueCmd(cx, scrollCommand{kind: scrollCmdToIndex, index: index}, opts, "ScrollController.ScrollToIndex")
 }
@@ -795,16 +796,18 @@ const (
 )
 
 type pendingSettlement struct {
-	seq          uint64
-	isIntoView   bool
-	ctrl         *ScrollController
-	containerID  NodeID
-	targetNodeID NodeID
-	targetRef    *Ref
-	membersBuf   [4]NodeID
-	membersExtra []NodeID
-	outcome      settlementOutcome
-	onSettled    func(cx *Cx, completed bool)
+	seq            uint64
+	isIntoView     bool
+	hasTargetIndex bool
+	targetIndex    int
+	ctrl           *ScrollController
+	containerID    NodeID
+	targetNodeID   NodeID
+	targetRef      *Ref
+	membersBuf     [4]NodeID
+	membersExtra   []NodeID
+	outcome        settlementOutcome
+	onSettled      func(cx *Cx, completed bool)
 }
 
 func addScrollMember(buf *[4]NodeID, extra *[]NodeID, id NodeID) {
@@ -865,12 +868,14 @@ type scrollOffsetUndo struct {
 }
 
 type scrollSettlementUndo struct {
-	slotIdx      int
-	containerID  NodeID
-	targetNodeID NodeID
-	outcome      settlementOutcome
-	membersBuf   [4]NodeID
-	membersExtra []NodeID
+	slotIdx        int
+	hasTargetIndex bool
+	targetIndex    int
+	containerID    NodeID
+	targetNodeID   NodeID
+	outcome        settlementOutcome
+	membersBuf     [4]NodeID
+	membersExtra   []NodeID
 }
 
 type scrollFlashUndo struct {
@@ -927,6 +932,8 @@ func (st *presentRestartState) recordScrollFlashUndo(p *framePipeline, n *Render
 
 type executedExplicitScroll struct {
 	isIntoView       bool
+	hasTargetIndex   bool
+	targetIndex      int
 	ctrl             *ScrollController
 	containerID      NodeID
 	targetRef        *Ref
@@ -981,11 +988,13 @@ func (st *presentRestartState) recordScrollSettlementUndo(win *Window, slotIdx i
 	}
 	s := &win.scroll.pendingSettlements[slotIdx]
 	entry := scrollSettlementUndo{
-		slotIdx:      slotIdx,
-		containerID:  s.containerID,
-		targetNodeID: s.targetNodeID,
-		outcome:      s.outcome,
-		membersBuf:   s.membersBuf,
+		slotIdx:        slotIdx,
+		hasTargetIndex: s.hasTargetIndex,
+		targetIndex:    s.targetIndex,
+		containerID:    s.containerID,
+		targetNodeID:   s.targetNodeID,
+		outcome:        s.outcome,
+		membersBuf:     s.membersBuf,
 	}
 	if len(s.membersExtra) > 0 {
 		entry.membersExtra = slices.Clone(s.membersExtra)
@@ -1028,6 +1037,8 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 			return
 		}
 		dst := &p.win.scroll.pendingSettlements[s.slotIdx]
+		dst.hasTargetIndex = s.hasTargetIndex
+		dst.targetIndex = s.targetIndex
 		dst.containerID = s.containerID
 		dst.targetNodeID = s.targetNodeID
 		dst.outcome = s.outcome
@@ -1270,11 +1281,6 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 	if w == nil {
 		return
 	}
-	if cmd.kind == scrollCmdToIndex {
-		w.reportWindowError(errScrollToIndexUnsupported)
-		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
-		return
-	}
 	// Allow unbound controllers (ownerTree == nil) to resolve in the upcoming frame
 	// so same-frame mount + Scroll* matches Ref.Focus (D054). Tree validation,
 	// supersession, and focus suppression all happen once against the live frame tree.
@@ -1513,10 +1519,12 @@ func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *pre
 }
 
 type resolvedScrollCmd struct {
-	cmd     scrollCommand
-	slotIdx int
-	node    *RenderNode
-	target  *RenderNode
+	cmd         scrollCommand
+	slotIdx     int
+	node        *RenderNode
+	target      *RenderNode
+	toIndexPos  Point
+	toIndexZero bool
 }
 
 func isIntoViewCmdKind(k scrollCommandKind) bool {
@@ -1536,26 +1544,80 @@ func (p *framePipeline) resolveScrollCmdDomainNode(st *presentRestartState, s *o
 	return n, enclosingOverlayID(n), true
 }
 
-func (p *framePipeline) validateScrollCmd(cmd scrollCommand, domNode *RenderNode) (node *RenderNode, target *RenderNode, ok bool) {
+func (p *framePipeline) validateScrollToIndexCmd(
+	cmd scrollCommand,
+	domNode *RenderNode,
+	projMap map[NodeID]*virtualProjectedMetrics,
+) (Point, bool, bool) {
+	if domNode.kind != kindVirtualScroll {
+		p.reportOverlayError(errScrollToIndexUnsupported)
+		return Point{}, false, false
+	}
+	if domNode.flags&(flagDead|flagHidden) != 0 || domNode.flags&flagScrollable == 0 {
+		return Point{}, false, false
+	}
+	sc := domNode.scrollCold()
+	vc := domNode.virtualCold()
+	if sc == nil || vc == nil || projMap == nil {
+		return Point{}, false, false
+	}
+	proj := projMap[domNode.id]
+	if proj == nil || proj.val.blockingErr != nil || proj.placed.hostHidden {
+		return Point{}, false, false
+	}
+	logicalOff := logicalScrollOffset(proj.projOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	targetLogical, isZeroExtent, ok := computeVirtualScrollToIndexOffset64(
+		vc,
+		proj.extentsPtr,
+		logicalOff,
+		proj.maxLogical,
+		proj.vpMain,
+		proj.placed.padMainStart,
+		proj.originMain,
+		proj.rtlHoriz,
+		cmd.index,
+	)
+	if !ok {
+		return Point{}, false, false
+	}
+	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	if !ok {
+		return Point{}, false, false
+	}
+	return clampScrollPoint(phys, proj.min, proj.max), isZeroExtent, true
+}
+
+func (p *framePipeline) validateScrollCmd(
+	cmd scrollCommand,
+	domNode *RenderNode,
+	projMap map[NodeID]*virtualProjectedMetrics,
+) (entry resolvedScrollCmd, ok bool) {
 	if isIntoViewCmdKind(cmd.kind) {
 		geom := eventGeometryNode(domNode)
 		if geom == nil || geom.isOverlayHost() || geom.flags&(flagDead|flagHidden) != 0 {
-			return nil, nil, false
+			return resolvedScrollCmd{}, false
 		}
-		return geom, nil, true
+		return resolvedScrollCmd{cmd: cmd, node: geom}, true
 	}
 	if domNode == nil || domNode.flags&flagDead != 0 {
-		return nil, nil, false
+		return resolvedScrollCmd{}, false
 	}
 	if cmd.kind == scrollCmdToNode {
 		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
 		targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget)
 		if !same {
-			return nil, nil, false
+			return resolvedScrollCmd{}, false
 		}
-		return domNode, targetGeom, true
+		return resolvedScrollCmd{cmd: cmd, node: domNode, target: targetGeom}, true
 	}
-	return domNode, nil, true
+	if cmd.kind == scrollCmdToIndex {
+		phys, isZero, valid := p.validateScrollToIndexCmd(cmd, domNode, projMap)
+		if !valid {
+			return resolvedScrollCmd{}, false
+		}
+		return resolvedScrollCmd{cmd: cmd, node: domNode, toIndexPos: phys, toIndexZero: isZero}, true
+	}
+	return resolvedScrollCmd{cmd: cmd, node: domNode}, true
 }
 
 func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivors []resolvedScrollCmd, next resolvedScrollCmd) {
@@ -1632,16 +1694,16 @@ func (p *framePipeline) processScrollCommandsForDomain(
 		}
 		st.scrollBatch.consumed[i] = true
 		slotIdx := p.scrollSettlementSlot(cmd)
-		node, target, ok := p.validateScrollCmd(cmd, domNode)
+		entry, ok := p.validateScrollCmd(cmd, domNode, projMap)
 		if !ok {
 			p.setSettlementOutcome(st, slotIdx, settlementFalse)
 			continue
 		}
-		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, node) {
+		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, entry.node) {
 			p.setSettlementOutcome(st, slotIdx, settlementFalse)
 			continue
 		}
-		entry := resolvedScrollCmd{cmd: cmd, slotIdx: slotIdx, node: node, target: target}
+		entry.slotIdx = slotIdx
 		p.supersedeScrollSurvivor(st, survivors, entry)
 		survivors = append(survivors, entry)
 	}
@@ -1666,7 +1728,7 @@ func (p *framePipeline) processScrollCommandsForDomain(
 				cmdProgressed = true
 			}
 		} else {
-			if p.executeControllerCommand(st, rec, entry.cmd, entry.node, entry.target, entry.slotIdx, projMap, applied) {
+			if p.executeControllerCommand(st, rec, entry, projMap, applied) {
 				cmdProgressed = true
 			}
 		}
@@ -1755,10 +1817,10 @@ func (p *framePipeline) commitScrollCommandMutation(
 	sc *scrollCold,
 	prevLive Point,
 	next Point,
-	clearPin bool,
+	nextPin int,
 ) bool {
 	vc := n.virtualCold()
-	pinChanged := clearPin && vc != nil && vc.pinnedTargetIdx != -1
+	pinChanged := vc != nil && vc.pinnedTargetIdx != nextPin
 	if next == prevLive && !pinChanged {
 		return false
 	}
@@ -1766,7 +1828,7 @@ func (p *framePipeline) commitScrollCommandMutation(
 		st.recordScrollOffsetAndPinUndo(n, prevLive)
 	}
 	if pinChanged {
-		vc.pinnedTargetIdx = -1
+		vc.pinnedTargetIdx = nextPin
 	}
 	if next != prevLive {
 		sc.offset = next
@@ -1781,19 +1843,29 @@ func (p *framePipeline) commitScrollCommandMutation(
 func (p *framePipeline) executeControllerCommand(
 	st *presentRestartState,
 	rec *executedExplicitScroll,
-	cmd scrollCommand,
-	n *RenderNode,
-	targetGeom *RenderNode,
-	slotIdx int,
+	entry resolvedScrollCmd,
 	projMap map[NodeID]*virtualProjectedMetrics,
 	applied map[NodeID]struct{},
 ) bool {
+	cmd := entry.cmd
+	n := entry.node
+	targetGeom := entry.target
+	slotIdx := entry.slotIdx
+	isToIndex := cmd.kind == scrollCmdToIndex
 	if rec != nil {
 		rec.containerID = n.id
+		if isToIndex {
+			rec.hasTargetIndex = true
+			rec.targetIndex = cmd.index
+		}
 	}
 	if p.hasLiveSettlementSlot(slotIdx) {
 		st.recordScrollSettlementUndo(p.win, slotIdx)
 		p.win.scroll.pendingSettlements[slotIdx].containerID = n.id
+		if isToIndex {
+			p.win.scroll.pendingSettlements[slotIdx].hasTargetIndex = true
+			p.win.scroll.pendingSettlements[slotIdx].targetIndex = cmd.index
+		}
 	}
 	st.recordConsumedScrollOwner(n.id, slotIdx, p.winIfLive())
 	p.setSettlementOutcome(st, slotIdx, settlementTrue)
@@ -1808,6 +1880,7 @@ func (p *framePipeline) executeControllerCommand(
 		applied[n.id] = struct{}{}
 	}
 	var next Point
+	nextPin := -1
 	switch cmd.kind {
 	case scrollCmdTo:
 		next = cmd.offset
@@ -1823,6 +1896,11 @@ func (p *framePipeline) executeControllerCommand(
 		next = Point{X: baseOffset.X, Y: maxOff.Y}
 	case scrollCmdToNode:
 		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom, baseOffset, minOff, maxOff, projMap)
+	case scrollCmdToIndex:
+		next = entry.toIndexPos
+		if entry.toIndexZero {
+			nextPin = cmd.index
+		}
 	default:
 		return false
 	}
@@ -1833,7 +1911,7 @@ func (p *framePipeline) executeControllerCommand(
 	if !sc.canScrollY {
 		next.Y = 0
 	}
-	return p.commitScrollCommandMutation(st, n, sc, prevLive, next, true)
+	return p.commitScrollCommandMutation(st, n, sc, prevLive, next, nextPin)
 }
 
 func (p *framePipeline) executeIntoViewCommand(
@@ -1886,7 +1964,7 @@ func (p *framePipeline) executeIntoViewCommand(
 			Height: padBox.Height,
 		}
 		next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
-		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, true) {
+		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, -1) {
 			progressed = true
 		}
 		nextShift := snappedScrollShift(next, scale)
@@ -2112,6 +2190,8 @@ func (p *framePipeline) flushReadyScrollSettlements(cutoff uint64) {
 
 func (p *framePipeline) isScrollRecordLive(
 	isIntoView bool,
+	hasTargetIndex bool,
+	targetIndex int,
 	ctrl *ScrollController,
 	containerID NodeID,
 	targetRef *Ref,
@@ -2154,18 +2234,27 @@ func (p *framePipeline) isScrollRecordLive(
 			return false
 		}
 	}
+	if hasTargetIndex {
+		if container.kind != kindVirtualScroll || container.flags&(flagDead|flagHidden) != 0 {
+			return false
+		}
+		vc := container.virtualCold()
+		if vc == nil || !vc.hasMountedRow(targetIndex) {
+			return false
+		}
+	}
 	return true
 }
 
 func (p *framePipeline) verifySettlementLiveness(s *pendingSettlement) bool {
-	return p.isScrollRecordLive(s.isIntoView, s.ctrl, s.containerID, s.targetRef, s.targetNodeID, s.membersBuf, s.membersExtra)
+	return p.isScrollRecordLive(s.isIntoView, s.hasTargetIndex, s.targetIndex, s.ctrl, s.containerID, s.targetRef, s.targetNodeID, s.membersBuf, s.membersExtra)
 }
 
 func (p *framePipeline) resolveFinalScrollFocusSuppression(st *presentRestartState) {
 	st.hadExplicitScroll = false
 	st.suppressedFocusSeq = 0
 	apply := func(rec *executedExplicitScroll) {
-		if !p.isScrollRecordLive(rec.isIntoView, rec.ctrl, rec.containerID, rec.targetRef, rec.targetNodeID, rec.membersBuf, rec.membersExtra) {
+		if !p.isScrollRecordLive(rec.isIntoView, rec.hasTargetIndex, rec.targetIndex, rec.ctrl, rec.containerID, rec.targetRef, rec.targetNodeID, rec.membersBuf, rec.membersExtra) {
 			return
 		}
 		st.hadExplicitScroll = true

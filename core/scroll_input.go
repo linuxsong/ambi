@@ -155,6 +155,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 		}
 		if next != prev {
 			sc.offset = next
+			clearVirtualScrollPinnedTarget(n)
 			t.markScrollOffsetDirty(n)
 			w.pipeline.markScrollPrevDirty(n)
 			w.scroll.offsetsDirty = true
@@ -255,6 +256,7 @@ func (w *Window) dispatchKeyL5Scroll(t *treeStore, focusedID NodeID, ev KeyEvent
 		next, ok := keyScrollTargetOffset(ev.Key, sc)
 		if ok && next != sc.offset {
 			sc.offset = next
+			clearVirtualScrollPinnedTarget(cur)
 			t.markScrollOffsetDirty(cur)
 			w.pipeline.markScrollPrevDirty(cur)
 			w.scroll.offsetsDirty = true

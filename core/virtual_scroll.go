@@ -532,6 +532,19 @@ func (vc *virtualScrollCold) findMountedRowByIndex(index int) int {
 	return -1
 }
 
+func (vc *virtualScrollCold) hasMountedRow(index int) bool {
+	return vc.findMountedRowByIndex(index) >= 0
+}
+
+func clearVirtualScrollPinnedTarget(n *RenderNode) {
+	if n == nil {
+		return
+	}
+	if vc := n.virtualCold(); vc != nil {
+		vc.pinnedTargetIdx = -1
+	}
+}
+
 func virtualRowFlowPath(kind uint8, idx int, key string) uint64 {
 	switch kind {
 	case vRowKey:
@@ -1002,4 +1015,101 @@ func computeVirtualWindow(
 	}
 	evaluatePinnedTarget(&res, vc, idx, viewStart, vpMain, originMain, rtlHoriz, pinnedTargetIdx)
 	return res
+}
+
+// computeVirtualScrollToIndexOffset64 computes the minimal logical scroll offset
+// that reveals index in [0, vc.itemCount), enforcing float32 placement finiteness
+// and oversized-item idempotence when the item already covers the viewport.
+func computeVirtualScrollToIndexOffset64(
+	vc *virtualScrollCold,
+	idx *blockedExtentIndex,
+	logicalOffset float64,
+	maxLogical float64,
+	vpMain float32,
+	padMainStart float32,
+	originMain float32,
+	rtlHoriz bool,
+	index int,
+) (targetLogical float64, isZeroExtent bool, ok bool) {
+	if vc == nil || index < 0 || index >= vc.itemCount {
+		return 0, false, false
+	}
+	if !(vpMain > 0) || math.IsInf(float64(vpMain), 0) {
+		return 0, false, false
+	}
+	pos := itemOffset64(vc, idx, index)
+	ext := canonicalExtent(vc, idx, index)
+	if !isFiniteRowPlacement(originMain, pos, ext, rtlHoriz) {
+		return 0, false, false
+	}
+	viewStart := logicalOffset - float64(padMainStart)
+	viewEnd := viewStart + float64(vpMain)
+	target := logicalOffset
+	if ext == 0 {
+		isZeroExtent = true
+		if pos < viewStart {
+			target = pos + float64(padMainStart)
+		} else if pos > viewEnd {
+			target = pos + float64(padMainStart) - float64(vpMain)
+		}
+	} else {
+		target = computePositiveExtentRevealLogical(pos, float64(ext), viewStart, viewEnd, float64(vpMain), float64(padMainStart), logicalOffset)
+	}
+	target = clampLogicalOffset64(target, maxLogical)
+	if math.IsNaN(target) || math.IsInf(target, 0) || target > math.MaxFloat32 {
+		return 0, false, false
+	}
+	return target, isZeroExtent, true
+}
+
+func computePositiveExtentRevealLogical(pos, ext, viewStart, viewEnd, vpMain, padMainStart, logicalOffset float64) float64 {
+	itemEnd := pos + ext
+	if pos <= viewStart && itemEnd >= viewEnd {
+		return logicalOffset
+	}
+	if pos < viewStart {
+		return pos + padMainStart
+	}
+	if itemEnd > viewEnd {
+		if ext >= vpMain {
+			return pos + padMainStart
+		}
+		return itemEnd + padMainStart - vpMain
+	}
+	return logicalOffset
+}
+
+func clampLogicalOffset64(v, maxLogical float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxLogical {
+		return maxLogical
+	}
+	return v
+}
+
+// physicalScrollOffset maps a non-negative logical scroll offset back into the
+// container's physical Point offset, normalizing RTL horizontal zero to +0.
+func physicalScrollOffset(targetLogical float64, canScrollX, canScrollY, rtlHoriz bool) (Point, bool) {
+	if math.IsNaN(targetLogical) || math.IsInf(targetLogical, 0) || targetLogical < 0 || targetLogical > math.MaxFloat32 {
+		return Point{}, false
+	}
+	val := float32(targetLogical)
+	if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+		return Point{}, false
+	}
+	if canScrollX && !canScrollY {
+		if rtlHoriz {
+			if val == 0 {
+				return Point{}, true
+			}
+			return Point{X: -val}, true
+		}
+		return Point{X: val}, true
+	}
+	if canScrollY && !canScrollX {
+		return Point{Y: val}, true
+	}
+	return Point{}, false
 }

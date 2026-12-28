@@ -2975,6 +2975,7 @@ func (r *inputRouter) commitDirectScrollOffset(t *treeStore, n *RenderNode, sc *
 		return
 	}
 	sc.offset = next
+	clearVirtualScrollPinnedTarget(n)
 	t.markScrollOffsetDirty(n)
 	r.win.pipeline.markScrollPrevDirty(n)
 	r.win.scroll.offsetsDirty = true

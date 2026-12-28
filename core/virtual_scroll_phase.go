@@ -634,6 +634,7 @@ func (p *framePipeline) runPostLayoutStepACommands(
 	scale float32,
 ) bool {
 	p.postLayoutScratch.clearCmdProjExtents()
+	p.postLayoutScratch.cmdAppliedNodes = shrinkOrClearMap(p.postLayoutScratch.cmdAppliedNodes)
 	if st == nil || !st.scrollBatch.hasUnconsumed() {
 		return false
 	}

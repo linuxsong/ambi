@@ -226,6 +226,50 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		}
 	})
 
+	t.Run("nodeFlags uint32 bit ownership 0..20", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
+			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
+		}
+		entries := []struct {
+			name string
+			bit  nodeFlags
+			want nodeFlags
+		}{
+			{"flagMounted", flagMounted, 1 << 0},
+			{"flagOwnPrivate", flagOwnPrivate, 1 << 1},
+			{"flagDead", flagDead, 1 << 2},
+			{"flagPrivate", flagPrivate, 1 << 3},
+			{"flagHidden", flagHidden, 1 << 4},
+			{"flagOwnHidden", flagOwnHidden, 1 << 5},
+			{"flagDisabled", flagDisabled, 1 << 6},
+			{"flagOwnDisabled", flagOwnDisabled, 1 << 7},
+			{"flagOpaque", flagOpaque, 1 << 8},
+			{"flagClips", flagClips, 1 << 9},
+			{"flagHasHover", flagHasHover, 1 << 10},
+			{"flagHasFocus", flagHasFocus, 1 << 11},
+			{"flagHasActive", flagHasActive, 1 << 12},
+			{"flagRedacted", flagRedacted, 1 << 13},
+			{"flagInErrorFallback", flagInErrorFallback, 1 << 14},
+			{"flagFocusable", flagFocusable, 1 << 15},
+			{"flagScrollable", flagScrollable, 1 << 16},
+			{"flagStyleHidden", flagStyleHidden, 1 << 17},
+			{"flagCollapsed", flagCollapsed, 1 << 18},
+			{"flagHasDragging", flagHasDragging, 1 << 19},
+			{"flagStylePresented", flagStylePresented, 1 << 20},
+		}
+		var union nodeFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit in %#x", e.name, union)
+			}
+			union |= e.bit
+		}
+	})
+
 	t.Run("nodeKind iota order", func(t *testing.T) {
 		t.Parallel()
 		kinds := []struct {

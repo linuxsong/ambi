@@ -211,7 +211,9 @@ func (p *framePipeline) removeOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 	if closeBtn == nil {
 		return
 	}
-	p.stageSubtreeUnmount([]*RenderNode{closeBtn})
+	if !p.overlayTx.deferOverlayUnmount([]*RenderNode{closeBtn}) {
+		p.stageSubtreeUnmount([]*RenderNode{closeBtn})
+	}
 	if visRoot := firstVisibleOverlayContentNode(ovNode); visRoot != nil && visRoot.layoutID != invalidLayoutID {
 		ovNode.bounds = ov.placed.PanelRect
 	} else {

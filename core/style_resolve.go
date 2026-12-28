@@ -1,5 +1,7 @@
 package core
 
+import "time"
+
 type inheritedStyleCtx struct {
 	theme               *Theme
 	layoutDir           LayoutDirection
@@ -251,6 +253,7 @@ func (p *framePipeline) resolveSingleNodeStyle(n *RenderNode, ctx inheritedStyle
 }
 
 func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	p.styleTx.recordPresentedCandidate(n)
 	prevFlags := n.flags
 	prevDir := n.effectiveLayoutDir()
 	var childInh inheritedDirtyMask
@@ -299,10 +302,22 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 }
 
 func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
-	if n.cold != nil && n.cold.dynStyle != nil {
-		n.cold.dynStyle.hasResolved = false
-		n.cold.dynStyle.hasRawTextColor = false
-		n.cold.dynStyle.lastRawTextColor = Color{}
+	p.styleTx.recordPresentedCandidate(n)
+	if n.cold != nil && (n.cold.dynStyle != nil || n.cold.anim != nil) {
+		if entry := p.styleTx.ensureDynEntry(n); entry != nil {
+			entry.retiredToStatic = true
+		}
+		if n.cold.dynStyle != nil {
+			n.cold.dynStyle.hasResolved = false
+			n.cold.dynStyle.hasRawTextColor = false
+			n.cold.dynStyle.lastRawTextColor = Color{}
+			n.cold.dynStyle.hasEffOverride = false
+			n.cold.dynStyle.effScale = 0
+			n.cold.dynStyle.effRotation = 0
+		}
+		if n.cold.anim != nil {
+			p.stageAnimClear(n)
+		}
 	}
 	var rs *resolvedStyle
 	if n.declaredStyle.spec != nil {
@@ -427,20 +442,27 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
-	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
-	if ctx.hidden {
-		desiredStateFlags &^= transientPointerStateFlags
-	}
-	if effDisabled {
-		desiredStateFlags &^= flagHasHover | flagHasActive
-		desiredStateFlags |= flagDisabled
+	var desiredStateFlags nodeFlags
+	if n.hasInteractiveStates() {
+		desiredStateFlags = n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+		if ctx.hidden {
+			desiredStateFlags &^= transientPointerStateFlags
+		}
+		if effDisabled {
+			desiredStateFlags &^= flagHasHover | flagHasActive
+			desiredStateFlags |= flagDisabled
+		}
 	}
 
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
 	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
 	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
-		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
+		desiredStateFlags == dyn.lastStateFlags &&
+		!p.hasStagedOrLiveAnim(n) &&
+		n.flags&flagStylePresented != 0 &&
+		!p.tree.hasPresentedPrev(n.id) &&
+		!paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
 		nextCtx.hidden = n.flags&flagStyleHidden != 0
 		nextCtx.disabled = effDisabled
@@ -448,6 +470,9 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		nextCtx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 		return nextCtx, 0
 	}
+
+	p.styleTx.recordPresentedCandidate(n)
+	p.styleTx.ensureDynEntry(n)
 
 	hadResolved := dyn.hasResolved
 	var oldHasRaw bool
@@ -459,6 +484,9 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	} else {
 		p.styleScratch = resolvedStyle{}
 	}
+	prevEffScale, prevEffRot, prevEffActive := nodeVisualEffect(n)
+	prevHadScaleLayer := p.paintScaleCooldownEnd(n).After(p.now)
+	prevHadTextAnim := n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].active
 	prevFlags := n.flags
 	prevOpacity := n.opacity
 	prevDir := n.effectiveLayoutDir()
@@ -521,14 +549,22 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
 	updateFlag(&n.flags, flagClips, clips)
 	p.syncNodeScrollableStyle(n, dst)
-	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
 
 	dyn.hasResolved = true
 	dyn.hasRawTextColor = hasRawText
 	dyn.lastRawTextColor = rawText
 	dyn.lastStateFlags = desiredStateFlags
 
+	_, textTransColor, hasTextTrans := p.applyStyleTransitions(n, dyn, &p.styleScratch, hadResolved, &nextCtx, hasRawText, rawText)
+	if hasTextTrans {
+		nextCtx.textColor = textTransColor
+	}
+	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
+
 	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
+	if hasTextTrans || prevHadTextAnim {
+		childInh |= inhTextColor
+	}
 	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
@@ -544,7 +580,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		childInh |= inhLayoutDir
 	}
 
-	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
+	nextEffScale, nextEffRot, nextEffActive := nodeVisualEffect(n)
+	effChanged := prevEffActive != nextEffActive || (nextEffActive && (prevEffScale != nextEffScale || prevEffRot != nextEffRot))
+	nextHasScaleLayer := p.paintScaleCooldownEnd(n).After(p.now)
+	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevHadScaleLayer != nextHasScaleLayer)
 	switch n.kind {
 	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
@@ -562,7 +601,13 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	if readOnly {
 		// Under phaseVerifyReadOnly, evaluate strictly read-only without
 		// mutating App.phase or registering paintSub dependencies.
-		p.paintRC = paintReadCtx{app: app, now: p.now}
+		p.paintRC = paintReadCtx{
+			app:            app,
+			now:            p.now,
+			motionModeVal:  p.effectiveMotionMode(),
+			motionEpochVal: p.effectiveMotionEpoch(),
+			verifyArena:    p.verifyOnly,
+		}
 		defer func() {
 			p.paintRC.readTarget = nil
 			if r := recover(); r != nil {
@@ -609,10 +654,17 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			panic(phaseErrorPanic{nodeID: n.id, err: recoveredToError(r)})
 		}
 	}()
-	p.paintRC = paintReadCtx{app: app, readTarget: rec, now: p.now}
+	p.paintRC = paintReadCtx{
+		app:            app,
+		readTarget:     rec,
+		now:            p.now,
+		motionModeVal:  p.effectiveMotionMode(),
+		motionEpochVal: p.effectiveMotionEpoch(),
+		verifyArena:    p.verifyOnly,
+	}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()
-	if p.tree.canTrackAnim() {
+	if !p.styleTx.recordPaintAnim(n.id, rec.stillMoving, time.Time{}) && p.tree.canRecordAnimState() {
 		p.tree.anim.setPaintMoving(n.id, rec.stillMoving)
 	}
 	committed = true
@@ -698,8 +750,23 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	th *Theme,
 	nextDir LayoutDirection,
 	effMask inheritedDirtyMask,
+	effChanged bool,
+	scaleLayerChanged bool,
 ) {
-	if !hadResolved {
+	var prevRS *resolvedStyle
+	if hadResolved {
+		prevRS = old
+	} else if n.flags&flagStylePresented != 0 {
+		if prev, ok := p.tree.presented.prevMap[n.id]; ok {
+			var zero resolvedStyle
+			if prev.hasStyle {
+				prevRS = &prev.rs
+			} else {
+				prevRS = &zero
+			}
+		}
+	}
+	if prevRS == nil {
 		if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
@@ -724,17 +791,30 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
-	if isPaintOnlyStyleChange(old, next, th) {
+	if effChanged {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	} else if scaleLayerChanged {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+	switch classifyStyleDiff(prevRS, next, th) {
+	case styleDiffNone:
+		if effMask&inhTheme != 0 || prevOpacity != n.opacity {
+			p.tree.markDirty(n, dirtyPaint)
+		}
+		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
+			p.tree.markDirty(n, dirtySummary)
+		}
+	case styleDiffPaintOnly:
 		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
 			p.tree.markDirty(n, dirtyPaint|dirtySummary)
 			return
 		}
-		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
-			p.tree.markDirty(n, dirtyPaint)
-		}
-		return
+		p.tree.markDirty(n, dirtyPaint)
+	case styleDiffSummary:
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	default:
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
-	p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 }
 
 func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Color, hasRawText bool) inheritedStyleCtx {
@@ -907,12 +987,8 @@ func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
 		return false
 	}
-	if rs.set[0]&(sScaleEffect|sRotationEffect) != 0 {
-		eff := rs.effects()
-		if (rs.set[0]&sScaleEffect != 0 && eff.scale != 1) ||
-			(rs.set[0]&sRotationEffect != 0 && eff.rotation != 0) {
-			return false
-		}
+	if _, _, effActive := nodeVisualEffect(n); effActive {
+		return false
 	}
 	elev := resolveElevation(rs, th)
 	return elev.bgSet && elev.bg.A >= 1

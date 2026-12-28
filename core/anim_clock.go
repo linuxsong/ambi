@@ -2,6 +2,16 @@ package core
 
 import "time"
 
+type delayWakeSlot uint8
+
+const (
+	delaySlotReconcile delayWakeSlot = iota
+	delaySlotPaint
+	delaySlotCanvas
+	delaySlotTransition
+	delaySlotScaleCooldown
+)
+
 type delayWakeRec struct {
 	reconcileAt     time.Time
 	paintAt         time.Time
@@ -145,8 +155,62 @@ func (a *animClockState) clearNode(id NodeID) {
 	}
 }
 
+func (a *animClockState) setTransitionMoving(id NodeID, moving bool) {
+	if id == 0 {
+		return
+	}
+	if !moving {
+		if len(a.transitionIDs) > 0 {
+			delete(a.transitionIDs, id)
+		}
+		return
+	}
+	if a.transitionIDs == nil {
+		a.transitionIDs = make(map[NodeID]struct{}, 4)
+	}
+	a.transitionIDs[id] = struct{}{}
+}
+
+func (a *animClockState) setDelayWake(id NodeID, slot delayWakeSlot, at time.Time) {
+	if id == 0 {
+		return
+	}
+	rec, exists := a.delayWakes[id]
+	if !exists && at.IsZero() {
+		return
+	}
+	switch slot {
+	case delaySlotReconcile:
+		rec.reconcileAt = at
+	case delaySlotPaint:
+		rec.paintAt = at
+	case delaySlotCanvas:
+		rec.canvasAt = at
+	case delaySlotTransition:
+		rec.transitionAt = at
+	case delaySlotScaleCooldown:
+		rec.scaleCooldownAt = at
+	default:
+		return
+	}
+	if rec.earliest().IsZero() {
+		if exists {
+			delete(a.delayWakes, id)
+		}
+		return
+	}
+	if a.delayWakes == nil {
+		a.delayWakes = make(map[NodeID]delayWakeRec, 4)
+	}
+	a.delayWakes[id] = rec
+}
+
 func (t *treeStore) isLiveAnimTree() bool {
 	return t != nil && !t.arena.isVerifyArena && !t.app.isVerifyReadOnly()
+}
+
+func (t *treeStore) canRecordAnimState() bool {
+	return t != nil && (t.arena.isVerifyArena || !t.app.isVerifyReadOnly())
 }
 
 func (t *treeStore) canTrackAnim() bool {

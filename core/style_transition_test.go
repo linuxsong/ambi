@@ -1,0 +1,1621 @@
+package core
+
+import (
+	"errors"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func testRGB(r, g, b float32) Color {
+	return Color{r: r, g: g, b: b, a: 1}
+}
+
+func testRGBA(r, g, b, a float32) Color {
+	return Color{r: r, g: g, b: b, a: a}
+}
+
+func approxFloat32(a, b, eps float32) bool {
+	return float32(math.Abs(float64(a-b))) <= eps
+}
+
+func approxColor(a, b ResolvedColor) bool {
+	const eps = 1e-4
+	return approxFloat32(a.R, b.R, eps) &&
+		approxFloat32(a.G, b.G, eps) &&
+		approxFloat32(a.B, b.B, eps) &&
+		approxFloat32(a.A, b.A, eps)
+}
+
+func resolveNodeByRef(hc *headlessCore, ref *Ref) *RenderNode {
+	if hc == nil || ref == nil {
+		return nil
+	}
+	t := hc.liveTree()
+	if t == nil {
+		return nil
+	}
+	return t.arena.resolve(t.refs[ref])
+}
+
+func assertVerifyClean(t *testing.T, hc *headlessCore) {
+	t.Helper()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+// #1: TestStyleTxZeroDeltaCommit covers publishScratch.reset, PONR commitFramePublish,
+// commitSemanticsExport 3-arm write set, finalizePresentedStyleTx, stageEmptyFrameClear/
+// publishEmptyFrameClear (incl. p.paths != nil), and direct white-box clearEmptyFrame.
+func TestStyleTxZeroDeltaCommit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non_nil_skipPaint_semStageNone_skipRevOnly_full_and_hover_delay_paintBindings", func(t *testing.T) {
+		t.Parallel()
+		tick := NewState(0)
+		useDelay := NewState(false)
+		staticColor := NewState(testRGB(0.2, 0.3, 0.4))
+		boxRef := NewRef()
+		pbRef := NewRef()
+		delayRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			_ = tick.Get(cx)
+			col := staticColor.Get(cx)
+			delayBg := testRGB(0.1, 0.2, 0.3)
+			if useDelay.Get(cx) {
+				delayBg = testRGB(0.9, 0.1, 0.1)
+			}
+			return Column(
+				// Hover same color + transition => zero-delta commit on hover.
+				Div().Ref(boxRef).ID("hover-box").Style(
+					NewStyle().Width(60).Height(30).
+						Background(testRGB(0.2, 0.5, 0.8)).
+						Transition(200*time.Millisecond).
+						Hover(NewStyle().Background(testRGB(0.2, 0.5, 0.8)).Build()).
+						Build(),
+				),
+				// Pure Delay transition.
+				Div().Ref(delayRef).ID("delay-box").Style(
+					NewStyle().Width(40).Height(20).
+						Background(delayBg).
+						Transition(100*time.Millisecond).
+						Delay(80*time.Millisecond).
+						Build(),
+				),
+				// Static PaintBindings (zero delta).
+				Div().Ref(pbRef).ID("pb-box").Style(
+					NewStyle().Width(40).Height(20).Build(),
+				).Paint(PaintBindings{
+					Background: staticColor,
+				}),
+				Text("label").Style(NewStyle().TextColor(col).Build()),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		tree := pipe.tree
+
+		// Verify steady-state semStageSkipRevOnly path: trigger an ID-rev bump without sem dirty.
+		paintsBefore := hc.Counters().Paints
+		tree.ids.dirty = true
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if tree.sem.lastIDRev != tree.ids.rev {
+			t.Fatalf("sem.lastIDRev = %d, want %d after semStageSkipRevOnly", tree.sem.lastIDRev, tree.ids.rev)
+		}
+		if hc.Counters().Paints != paintsBefore {
+			t.Fatalf("ID-only steady frame should not repaint: %d -> %d", paintsBefore, hc.Counters().Paints)
+		}
+
+		// Dirty under skipPaint: semStageNone must NOT clear t.sem.dirty.
+		tick.Set(1)
+		tree.sem.dirty = true
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		if !tree.sem.dirty {
+			t.Fatal("dirty under skipPaint must leave t.sem.dirty=true (semStageNone)")
+		}
+		if !tree.presented.pendingSync {
+			t.Fatal("skipPaint must arm durable pendingSync")
+		}
+		// Next visible frame flushes Full export and resets scratch cleanly.
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if tree.sem.dirty {
+			t.Fatal("visible frame after skipPaint must clear t.sem.dirty")
+		}
+		if tree.presented.pendingSync {
+			t.Fatal("visible frame must clear pendingSync")
+		}
+
+		// Hover same color commits cleanly with no active anim channels.
+		box := resolveNodeByRef(hc, boxRef)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseMove,
+			Type:      corebridge.PointerTypeMouse,
+			PositionX: box.bounds.X + 10,
+			PositionY: box.bounds.Y + 10,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.cold != nil && box.cold.anim != nil {
+			t.Fatalf("hover same color should not start transition anim: %+v", box.cold.anim)
+		}
+
+		// Trigger pure Delay transition: during delay window color remains old value and commits cleanly.
+		useDelay.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		dNode := resolveNodeByRef(hc, delayRef)
+		if dNode.cold == nil || dNode.cold.dynStyle == nil {
+			t.Fatal("delay node missing dynStyle")
+		}
+		if !approxColor(dNode.cold.dynStyle.resolved.bg, testRGB(0.1, 0.2, 0.3).Resolve(LightTheme())) {
+			t.Fatalf("during delay, bg = %+v, want initial color", dNode.cold.dynStyle.resolved.bg)
+		}
+		hc.Advance(130 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		midBg := dNode.cold.dynStyle.resolved.bg
+		if midBg.R <= 0.15 || midBg.R >= 0.85 {
+			t.Fatalf("expected mid-transition R in (0.15, 0.85), got %v", midBg.R)
+		}
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if !approxColor(dNode.cold.dynStyle.resolved.bg, testRGB(0.9, 0.1, 0.1).Resolve(LightTheme())) {
+			t.Fatalf("after transition settle, bg = %+v, want target", dNode.cold.dynStyle.resolved.bg)
+		}
+	})
+
+	t.Run("nil_root_paths_endFrame_theme_sync_and_direct_clearEmptyFrame", func(t *testing.T) {
+		t.Parallel()
+		showRoot := NewState(true)
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if !showRoot.Get(cx) {
+				return nil
+			}
+			return Canvas(func(p *Painter) {
+				pb := NewPath()
+				pb.MoveTo(0, 0)
+				pb.LineTo(20, 0)
+				pb.LineTo(20, 20)
+				pb.Close()
+				p.FillPath(pb, testRGB(0.3, 0.5, 0.7))
+			}).Style(NewStyle().Width(40).Height(40).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		if pipe.paths == nil {
+			t.Fatal("expected Canvas path draw to initialize pipe.paths")
+		}
+		pathsFrameBefore := pipe.paths.frame
+
+		// Switch theme to Dark and switch root -> true nil root in the same turn.
+		_ = showRoot
+		app := hc.App().(*App)
+		app.SetTheme(DarkTheme())
+		pipe.rootEl = nil
+		pipe.tree.rootSub.state = computedDirty
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		if pipe.paths.frame != pathsFrameBefore+1 {
+			t.Fatalf("publishEmptyFrameClear must advance pipe.paths.frame: %d -> %d", pathsFrameBefore, pipe.paths.frame)
+		}
+		if pipe.tree.presented.appTheme != app.Theme() || *pipe.tree.presented.appTheme != *DarkTheme() {
+			t.Fatalf("empty root must sync presented.appTheme to DarkTheme")
+		}
+		if pipe.render.hasPresented {
+			t.Fatal("empty root must set hasPresented=false")
+		}
+
+		// Direct white-box call to clearEmptyFrame (second empty clear with changed theme).
+		paintsBefore := pipe.counters.Paints
+		pipe.clearEmptyFrame(LightTheme(), 320, 200, 1)
+		if pipe.counters.Paints != paintsBefore+1 {
+			t.Fatalf("direct clearEmptyFrame with changed clear color must increment Paints: %d -> %d", paintsBefore, pipe.counters.Paints)
+		}
+	})
+}
+
+// #2: TestStylePresentedOpacityAndScaleZeroFadeIn verifies flagStylePresented gating:
+// Opacity(0)->1 fade-in, ScaleEffect(0)->1 pop-in, offscreen non-hidden transition,
+// and Hidden(true)->false first-frame snap.
+func TestStylePresentedOpacityAndScaleZeroFadeIn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("opacity_zero_and_scale_zero_are_presented_and_transition", func(t *testing.T) {
+		t.Parallel()
+		revealed := NewState(false)
+		opRef := NewRef()
+		scRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			op := float32(0)
+			sc := float32(0)
+			if revealed.Get(cx) {
+				op = 1
+				sc = 1
+			}
+			return Column(
+				Div().Ref(opRef).Style(
+					NewStyle().Width(40).Height(40).
+						Opacity(op).
+						Transition(200*time.Millisecond).Ease(Linear).
+						Build(),
+				),
+				Div().Ref(scRef).Style(
+					NewStyle().Width(40).Height(40).
+						ScaleEffect(sc).
+						Transition(200*time.Millisecond).Ease(Linear).
+						Build(),
+				),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		opNode := resolveNodeByRef(hc, opRef)
+		scNode := resolveNodeByRef(hc, scRef)
+		if opNode.flags&flagStylePresented == 0 || scNode.flags&flagStylePresented == 0 {
+			t.Fatalf("Opacity(0)/ScaleEffect(0) non-hidden nodes must have flagStylePresented set: op=%v sc=%v",
+				opNode.flags&flagStylePresented != 0, scNode.flags&flagStylePresented != 0)
+		}
+
+		revealed.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		if !approxFloat32(opNode.opacity, 0.5, 0.05) {
+			t.Fatalf("Opacity(0)->1 halfway opacity = %v, want ~0.5", opNode.opacity)
+		}
+		gotScale, _, _ := nodeVisualEffect(scNode)
+		if !approxFloat32(gotScale, 0.5, 0.05) {
+			t.Fatalf("ScaleEffect(0)->1 halfway scale = %v, want ~0.5", gotScale)
+		}
+
+		hc.Advance(120 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if !approxFloat32(opNode.opacity, 1, 1e-4) {
+			t.Fatalf("settled opacity = %v, want 1", opNode.opacity)
+		}
+		gotScale, _, _ = nodeVisualEffect(scNode)
+		if !approxFloat32(gotScale, 1, 1e-4) {
+			t.Fatalf("settled scale = %v, want 1", gotScale)
+		}
+	})
+
+	t.Run("offscreen_non_hidden_scroll_in_transitions_and_hidden_to_visible_snaps", func(t *testing.T) {
+		t.Parallel()
+		hidden := NewState(true)
+		bgToggle := NewState(false)
+		hidRef := NewRef()
+		offRef := NewRef()
+		ctrl := NewScrollController()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			c := testRGB(0.1, 0.1, 0.9)
+			if bgToggle.Get(cx) {
+				c = testRGB(0.9, 0.1, 0.1)
+			}
+			return Column(
+				Div().Ref(hidRef).Style(
+					NewStyle().Width(40).Height(40).
+						Hidden(hidden.Get(cx)).
+						Background(c).
+						Transition(200*time.Millisecond).Ease(Linear).
+						Build(),
+				),
+				ScrollView(ScrollViewSpec{
+					Controller: ctrl,
+					Child: Column(
+						Div().Style(NewStyle().Width(100).Height(400).Build()),
+						Div().Ref(offRef).Style(
+							NewStyle().Width(40).Height(40).
+								Background(c).
+								Transition(200*time.Millisecond).Ease(Linear).
+								Build(),
+						),
+					),
+				}).Style(NewStyle().Width(120).Height(80).Build()),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hidNode := resolveNodeByRef(hc, hidRef)
+		offNode := resolveNodeByRef(hc, offRef)
+		if hidNode.flags&flagStylePresented != 0 {
+			t.Fatal("Hidden(true) node must NOT have flagStylePresented")
+		}
+		if offNode.flags&flagStylePresented == 0 {
+			t.Fatal("offscreen non-hidden node must have flagStylePresented")
+		}
+
+		// Unhide + change bg on the same frame: hidden node snaps, offscreen non-hidden node transitions.
+		hidden.Set(false)
+		bgToggle.Set(true)
+		ctrl.ScrollTo(hc.liveTree().baseCx(), Point{X: 0, Y: 380}, ScrollOptions{})
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		if !approxColor(hidNode.cold.dynStyle.resolved.bg, testRGB(0.9, 0.1, 0.1).Resolve(LightTheme())) {
+			t.Fatalf("Hidden(true)->false must snap immediately to target color, got %+v", hidNode.cold.dynStyle.resolved.bg)
+		}
+		if !approxFloat32(offNode.cold.dynStyle.resolved.bg.R, 0.5, 0.05) {
+			t.Fatalf("offscreen non-hidden node should transition smoothly, R=%v want ~0.5", offNode.cold.dynStyle.resolved.bg.R)
+		}
+	})
+}
+
+// #3: TestStyleTxSkipPaintOracleCleanAndCrossThemeShell verifies durable pendingSync,
+// clean-sibling zero-write to prevMap under skipPaint, B.4 running before B.5 unmount,
+// theme shell cleanup/re-mount dep rebuild, and panic rollback keeping pendingSync=true.
+func TestStyleTxSkipPaintOracleCleanAndCrossThemeShell(t *testing.T) {
+	t.Parallel()
+
+	t.Run("skipPaint_clean_sibling_zero_prevMap_durable_pendingSync_and_B4_before_B5", func(t *testing.T) {
+		t.Parallel()
+		sibBColor := NewState(testRGB(0.2, 0.2, 0.8))
+		useThemeShell := NewState(true)
+		addChild := NewState(false)
+		ovAOpen := NewState(true)
+		ovBOpen := NewState(true)
+		ovHostColor := NewState(testRGB(0.9, 0.1, 0.1))
+
+		sibARef := NewRef()
+		sibBRef := NewRef()
+		ovAContentRef := NewRef()
+		ovBContentRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			var themeWrapped Element = Div().Ref(sibARef).Style(
+				NewStyle().Width(40).Height(20).Background(ColorAccent).Build(),
+			)
+			if useThemeShell.Get(cx) {
+				themeWrapped = WithTheme(DarkTheme(), themeWrapped)
+			}
+			var extra Element
+			if addChild.Get(cx) {
+				extra = Div().Style(NewStyle().Width(20).Height(20).Background(testRGB(0.1, 0.8, 0.2)).Build())
+			}
+			var ovA, ovB Element
+			if ovAOpen.Get(cx) {
+				ovA = Overlay(OverlaySpec{
+					Content: func(*Cx) Element {
+						return Div().Ref(ovAContentRef).Style(NewStyle().Width(30).Height(20).Build())
+					},
+				})
+			}
+			if ovBOpen.Get(cx) {
+				ovB = Overlay(OverlaySpec{
+					Content: func(*Cx) Element {
+						return Div().Ref(ovBContentRef).Style(NewStyle().Width(30).Height(20).Build())
+					},
+				})
+			}
+			return Column(
+				themeWrapped,
+				Div().Ref(sibBRef).Style(NewStyle().Width(40).Height(20).Background(sibBColor.Get(cx)).Build()),
+				extra,
+				Div(ovA).Style(NewStyle().TextColor(ovHostColor.Get(cx)).Build()),
+				ovB,
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		tree := pipe.tree
+		sibA := resolveNodeByRef(hc, sibARef)
+		ovBContent := resolveNodeByRef(hc, ovBContentRef)
+		if ovBContent == nil || ovBContent.flags&flagStylePresented == 0 {
+			t.Fatal("active overlay B content must have flagStylePresented=1 before hide")
+		}
+
+		// Execute skipPaint=true frame mutating sibling B only first: clean sibling A must NOT be written into prevMap.
+		sibBColor.Set(testRGB(0.8, 0.2, 0.2))
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		if _, dirtyA := tree.presented.prevMap[sibA.id]; dirtyA {
+			t.Fatal("clean sibling A must not be recorded in prevMap when only sibling B changed under skipPaint")
+		}
+		if _, dirtyB := tree.presented.prevMap[resolveNodeByRef(hc, sibBRef).id]; !dirtyB {
+			t.Fatal("mutated sibling B must be recorded in prevMap under skipPaint")
+		}
+		if !tree.presented.pendingSync {
+			t.Fatal("skipPaint frame must set pendingSync=true")
+		}
+
+		// Continue mutating under skipPaint: add node, change app theme, remove WithTheme(Dark) leaving shell,
+		// change active overlay A host text color, and deactivate overlay B.
+		app := hc.App().(*App)
+		app.SetTheme(DarkTheme())
+		useThemeShell.Set(false)
+		addChild.Set(true)
+		ovHostColor.Set(testRGB(0.1, 0.9, 0.1))
+		ovBOpen.Set(false)
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		if !tree.presented.pendingSync {
+			t.Fatal("pendingSync must remain true under skipPaint")
+		}
+
+		// Now run visible frame, but inject raw panic at beforePublishStep(3) to prove durable pendingSync
+		// survives rollback and prevMap/theme shells are restored cleanly.
+		prevMapLenBeforePanic := len(tree.presented.prevMap)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("injected pre-PONR panic at step 3")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected injected panic at step 3")
+		}
+		if !tree.presented.pendingSync {
+			t.Fatal("durable pendingSync MUST remain true after pre-PONR rollback")
+		}
+		if len(tree.presented.prevMap) != prevMapLenBeforePanic {
+			t.Fatalf("prevMap len after rollback = %d, want %d", len(tree.presented.prevMap), prevMapLenBeforePanic)
+		}
+
+		// Next visible frame succeeds cleanly: B.4 syncs tree before B.5 unmounts.
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if tree.presented.pendingSync {
+			t.Fatal("visible frame must clear pendingSync")
+		}
+		if len(tree.presented.prevMap) != 0 {
+			t.Fatalf("visible frame must clear prevMap, got len=%d", len(tree.presented.prevMap))
+		}
+		if tree.presented.appTheme != app.Theme() || *tree.presented.appTheme != *DarkTheme() {
+			t.Fatal("presented.appTheme must sync to DarkTheme")
+		}
+		var checkNoNilOverrideShell func(n *RenderNode)
+		checkNoNilOverrideShell = func(n *RenderNode) {
+			if n == nil {
+				return
+			}
+			if n.cold != nil && n.cold.theme != nil && n.cold.theme.override == nil {
+				t.Fatalf("stale theme shell with override==nil remained on node %d", n.id)
+			}
+			for _, ch := range n.children {
+				checkNoNilOverrideShell(ch)
+			}
+		}
+		checkNoNilOverrideShell(tree.rootNode())
+
+		// Re-attaching WithTheme(DarkTheme()) after shell release rebuilds theme dep cleanly.
+		useThemeShell.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+	})
+
+	t.Run("parent_static_text_color_override_blocks_grandparent_penetration", func(t *testing.T) {
+		t.Parallel()
+		grandColor := NewState(testRGB(0.9, 0.1, 0.1))
+		midColor := NewState(testRGB(0.1, 0.1, 0.9))
+		addTrans := NewState(false)
+		leafRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sb := NewStyle().Width(40).Height(20)
+			if addTrans.Get(cx) {
+				sb.TextColor(testRGB(0.1, 0.9, 0.1)).Transition(200 * time.Millisecond).Ease(Linear)
+			}
+			return Div(
+				Div(
+					Div(Text("leaf")).Ref(leafRef).Style(sb.Build()),
+				).Style(NewStyle().TextColor(midColor.Get(cx)).Build()),
+			).Style(NewStyle().TextColor(grandColor.Get(cx)).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Change grandparent color AND mid color, and add transition on leaf:
+		// leaf's old inherited color MUST be mid's old color (Blue), NOT grandparent's (Red).
+		grandColor.Set(testRGB(0.5, 0.5, 0.5))
+		midColor.Set(testRGB(0.8, 0.8, 0.1))
+		addTrans.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		leaf := resolveNodeByRef(hc, leafRef)
+		// Halfway from Blue (0.1, 0.1, 0.9) to Green (0.1, 0.9, 0.1) => (0.1, 0.5, 0.5).
+		got := leaf.cold.dynStyle.resolved.textColor
+		if !approxFloat32(got.R, 0.1, 0.05) || !approxFloat32(got.G, 0.5, 0.05) || !approxFloat32(got.B, 0.5, 0.05) {
+			t.Fatalf("leaf text transition = %+v, want halfway from Blue to Green (0.1, 0.5, 0.5)", got)
+		}
+	})
+}
+
+// #4: TestStyleTxRawPanicPublishLayerRollbackAndAtomicity verifies Plan-A ADR-127:20
+// Layer-2 PONR 2PC atomicity: front Scene/Paints/hasPresented/Canvas/ids/sem/bindings/
+// zero-value TextFieldState/cross-App validation/styleTx/presented/overlayPublishTx/t.anim
+// stay uncorrupted on pre-PONR raw panics, !s.staged guard preserves all 7 idIndex maps,
+// direct staging functions perform zero live mutations, and helper wrappers work cleanly.
+func TestStyleTxRawPanicPublishLayerRollbackAndAtomicity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre_PONR_panics_at_steps_1_to_4_preserve_layer2_published_surface_and_converge", func(t *testing.T) {
+		t.Parallel()
+		for _, failStep := range []int{1, 2, 3, 4} {
+			step := failStep
+			t.Run("step_"+string(rune('0'+step)), func(t *testing.T) {
+				t.Parallel()
+				ver := NewState(0)
+				ovOpen := NewState(true)
+				targetRef := NewRef()
+				hostRef := NewRef()
+				tfState := NewTextFieldState("hello")
+				var zeroTF TextFieldState
+				scrollCtrl := NewScrollController()
+
+				hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+					v := ver.Get(cx)
+					bg := testRGB(0.2, 0.3, 0.4)
+					explicitID := "node-v0"
+					if v > 0 {
+						bg = testRGB(0.8, 0.1, 0.2)
+						explicitID = "node-v1"
+					}
+					var ovContent func(*Cx) Element
+					if ovOpen.Get(cx) {
+						ovContent = func(ocx *Cx) Element {
+							var ovAnim Animated[float32]
+							ovAnim.AnimateTo(ocx, 1, Timing{}.Duration(200*time.Millisecond))
+							_ = ovAnim.Value(ocx)
+							return Div().ID("ov-content").Style(NewStyle().Width(50).Height(30).Build())
+						}
+					}
+					ov := Overlay(OverlaySpec{Content: ovContent})
+					var extraTF Element
+					if v > 0 {
+						extraTF = EditableText(EditableTextSpec{State: &zeroTF}).Style(NewStyle().Width(60).Height(20).Build())
+					}
+					return Column(
+						WithSemantics(
+							NewSemantics().Role(RoleListBox).ActiveDescendant(targetRef).Build(),
+							Div().Ref(hostRef).ID(explicitID).Style(
+								NewStyle().Width(80).Height(30).Background(bg).Transition(200*time.Millisecond).Build(),
+							),
+						),
+						Div(Text("item")).Ref(targetRef).Style(NewStyle().Width(40).Height(20).Build()),
+						EditableText(EditableTextSpec{State: tfState}).Style(NewStyle().Width(60).Height(20).Build()),
+						extraTF,
+						ScrollView(ScrollViewSpec{
+							Controller: scrollCtrl,
+							Child:      Div().Style(NewStyle().Width(100).Height(200).Build()),
+						}).Style(NewStyle().Width(100).Height(60).Build()),
+						ov,
+					)
+				}), true)
+				hc.Settle()
+				assertVerifyClean(t, hc)
+
+				pipe := hc.pipeline()
+				tree := pipe.tree
+				paintsBefore := pipe.counters.Paints
+				hasPresentedBefore := pipe.render.hasPresented
+				frontSceneBefore := pipe.render.presentedScene()
+				idRevBefore := tree.ids.rev
+				semTreeBefore := tree.sem.tree
+				animReconcileBefore := len(tree.anim.reconcileIDs)
+				animTransitionBefore := len(tree.anim.transitionIDs)
+				presentedThemeBefore := tree.presented.appTheme
+				zeroTFBefore := zeroTF
+
+				ver.Set(1)
+				ovOpen.Set(false)
+				pipe.beforePublishStepHook = func(s int) {
+					if s == step {
+						panic("pre-PONR raw panic")
+					}
+				}
+				didPanic := false
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							didPanic = true
+						}
+					}()
+					hc.Frame()
+				}()
+				pipe.beforePublishStepHook = nil
+				if !didPanic {
+					t.Fatalf("step %d: expected pre-PONR panic", step)
+				}
+
+				// Assert Layer-2 published surface is completely untouched.
+				if pipe.counters.Paints != paintsBefore {
+					t.Fatalf("step %d: Paints mutated %d -> %d", step, paintsBefore, pipe.counters.Paints)
+				}
+				if pipe.render.hasPresented != hasPresentedBefore {
+					t.Fatalf("step %d: hasPresented mutated", step)
+				}
+				if pipe.render.presentedScene() != frontSceneBefore {
+					t.Fatalf("step %d: front Scene swapped before PONR", step)
+				}
+				if !pipe.render.visualStale {
+					t.Fatalf("step %d: expected visualStale=true after unwind", step)
+				}
+				if tree.ids.rev != idRevBefore {
+					t.Fatalf("step %d: ids.rev mutated %d -> %d", step, idRevBefore, tree.ids.rev)
+				}
+				if _, exists := tree.ids.semNodeByID["node-v1"]; exists {
+					t.Fatalf("step %d: staged explicit ID node-v1 leaked into live t.ids", step)
+				}
+				if tree.sem.tree != semTreeBefore {
+					t.Fatalf("step %d: live SemanticTree mutated before PONR", step)
+				}
+				if len(tree.anim.reconcileIDs) != animReconcileBefore || len(tree.anim.transitionIDs) != animTransitionBefore {
+					t.Fatalf("step %d: live t.anim mutated before PONR: rec=%d->%d trans=%d->%d",
+						step, animReconcileBefore, len(tree.anim.reconcileIDs),
+						animTransitionBefore, len(tree.anim.transitionIDs))
+				}
+				if tree.presented.appTheme != presentedThemeBefore {
+					t.Fatalf("step %d: presented.appTheme mutated before PONR", step)
+				}
+				if zeroTF.ownerApp != zeroTFBefore.ownerApp || zeroTF.textDep.host != nil || zeroTF.selDep.host != nil || zeroTF.historyDep.host != nil {
+					t.Fatalf("step %d: zero-value TextFieldState was mutated before PONR: %+v", step, zeroTF)
+				}
+
+				// Subsequent clean frame converges with 0 Oracle drift.
+				hc.Frame()
+				assertVerifyClean(t, hc)
+				if _, exists := tree.ids.semNodeByID["node-v1"]; !exists {
+					t.Fatalf("step %d: node-v1 missing after clean recovery frame", step)
+				}
+			})
+		}
+	})
+
+	t.Run("cross_app_TextFieldState_conflict_and_nil_root_rollback", func(t *testing.T) {
+		t.Parallel()
+		otherApp := NewApp()
+		foreignTF := NewTextFieldState("foreign")
+		foreignTF.ownerApp = otherApp
+
+		useForeign := NewState(false)
+		showRoot := NewState(true)
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if !showRoot.Get(cx) {
+				return nil
+			}
+			var field Element
+			if useForeign.Get(cx) {
+				field = EditableText(EditableTextSpec{State: foreignTF}).Style(NewStyle().Width(60).Height(20).Build())
+			}
+			return Column(
+				Div().ID("ok-root").Style(NewStyle().Width(40).Height(20).Build()),
+				field,
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		paintsBefore := pipe.counters.Paints
+		useForeign.Set(true)
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			hc.Frame()
+		}()
+		if !panicked {
+			t.Fatal("expected cross-App TextFieldState ownership panic before PONR")
+		}
+		if pipe.counters.Paints != paintsBefore {
+			t.Fatalf("cross-App panic must not swap Paints: %d -> %d", paintsBefore, pipe.counters.Paints)
+		}
+		useForeign.Set(false)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// Empty root pre-PONR panic preserves live presented state.
+		showRoot.Set(false)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 1 {
+				panic("empty root pre-PONR panic")
+			}
+		}
+		panicked = false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected empty root pre-PONR panic")
+		}
+		if !pipe.render.hasPresented {
+			t.Fatal("empty root pre-PONR panic must not clear hasPresented")
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+	})
+
+	t.Run("idIndexScratch_not_staged_guard_zero_live_writes_and_thin_wrappers", func(t *testing.T) {
+		t.Parallel()
+		refA := NewRef()
+		refB := NewRef()
+		hc := newAnimManualHeadless(t, Column(
+			WithSemantics(
+				NewSemantics().Role(RoleListBox).ActiveDescendant(refB).Build(),
+				Div().ID("explicit-a").Ref(refA).Style(NewStyle().Width(60).Height(30).Build()),
+			),
+			WithSemantics(
+				NewSemantics().Role(RoleOption).Label("option-b").Build(),
+				Div(Text("option-b")).Ref(refB).Style(NewStyle().Width(40).Height(20).Build()),
+			),
+			ScrollView(ScrollViewSpec{
+				Controller: NewScrollController(),
+				Child:      Div().Style(NewStyle().Width(80).Height(120).Build()),
+			}).Style(NewStyle().Width(80).Height(40).Build()),
+			Overlay(OverlaySpec{
+				Content: func(*Cx) Element {
+					return Div().ID("ov-id").Style(NewStyle().Width(40).Height(20).Build())
+				},
+			}),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		tree := pipe.tree
+
+		// Clean frame: stageIDIndexRebuild -> !s.staged, commitIDIndexRebuild preserves all 7 maps + rev + dirty.
+		tree.ids.dirty = false
+		revBefore := tree.ids.rev
+		lenPath := len(tree.ids.pathByID)
+		lenIDByPath := len(tree.ids.idByPath)
+		lenExplicit := len(tree.ids.explicitByBareID)
+		lenDisambig := len(tree.ids.disambigByID)
+		lenByDisambig := len(tree.ids.byDisambigID)
+		lenSemID := len(tree.ids.semIDByNode)
+		lenSemNode := len(tree.ids.semNodeByID)
+		dupBefore := len(tree.ids.duplicateErrors)
+
+		var sc idIndexScratch
+		activeIDs := tree.stageIDIndexRebuild(&sc)
+		if sc.staged || activeIDs != &tree.ids {
+			t.Fatalf("clean idIndex must not stage: staged=%v activeIDs==live:%v", sc.staged, activeIDs == &tree.ids)
+		}
+		tree.commitIDIndexRebuild(&sc)
+		sc.reset()
+		if tree.ids.rev != revBefore || tree.ids.dirty ||
+			len(tree.ids.pathByID) != lenPath ||
+			len(tree.ids.idByPath) != lenIDByPath ||
+			len(tree.ids.explicitByBareID) != lenExplicit ||
+			len(tree.ids.disambigByID) != lenDisambig ||
+			len(tree.ids.byDisambigID) != lenByDisambig ||
+			len(tree.ids.semIDByNode) != lenSemID ||
+			len(tree.ids.semNodeByID) != lenSemNode ||
+			len(tree.ids.duplicateErrors) != dupBefore {
+			t.Fatal("commitIDIndexRebuild with !s.staged mutated live idIndex")
+		}
+
+		// Direct stageIDIndexRebuild + stageSemanticsExportPhase without commit must perform ZERO live mutations.
+		tree.ids.dirty = true
+		tree.sem.dirty = true
+		semCacheLenBefore := len(tree.sem.cache)
+		liveSemTreeBefore := tree.sem.tree
+		stagedIDs := tree.stageIDIndexRebuild(&sc)
+		if !sc.staged || stagedIDs == &tree.ids {
+			t.Fatal("dirty idIndex must stage into scratch")
+		}
+		var semSc semExportScratch
+		pipe.stageSemanticsExportPhase(tree.rootNode(), 320, 200, true, tree.refs, stagedIDs, &sc, &semSc)
+		if pipe.publishScratch.stagedSem.stage != semStageFull {
+			t.Fatalf("expected semStageFull, got %v", pipe.publishScratch.stagedSem.stage)
+		}
+		pipe.publishScratch.stagedSem = stagedSemExport{}
+		if tree.ids.rev != revBefore || !tree.ids.dirty {
+			t.Fatal("staging ID index mutated live t.ids")
+		}
+		if tree.sem.tree != liveSemTreeBefore || !tree.sem.dirty || len(tree.sem.cache) != semCacheLenBefore {
+			t.Fatal("staging semantics export mutated live t.sem")
+		}
+		sc.reset()
+		semSc.reset()
+
+		// Exercise thin wrappers: rebuildIDIndex, runSemanticsExportPhase, collectLiveScrollControllers,
+		// commitLiveScrollControllers, and runPresentStagesWithRestart.
+		tree.rebuildIDIndex()
+		if tree.ids.rev != revBefore+1 || tree.ids.dirty {
+			t.Fatalf("rebuildIDIndex failed: rev=%d dirty=%v", tree.ids.rev, tree.ids.dirty)
+		}
+		pipe.runSemanticsExportPhase(tree.rootNode(), 320, 200, true)
+		if tree.sem.tree == nil {
+			t.Fatal("runSemanticsExportPhase produced nil tree")
+		}
+		nodeA := tree.sem.tree.byID["explicit-a"]
+		if nodeA == nil || nodeA.activeDescendantID == "" {
+			t.Fatalf("ActiveDescendant lost on direct runSemanticsExportPhase: %+v", nodeA)
+		}
+
+		liveScrolls := tree.collectLiveScrollControllers(tree.rootNode())
+		if len(liveScrolls) != 1 {
+			t.Fatalf("collectLiveScrollControllers len = %d, want 1", len(liveScrolls))
+		}
+		tree.commitLiveScrollControllers(tree.rootNode())
+		st := presentRestartState{
+			width:     320,
+			height:    200,
+			scale:     1,
+			baseTheme: LightTheme(),
+			baseDir:   LayoutDirectionLeftToRight,
+		}
+		pipe.runPresentStagesWithRestart(&st)
+	})
+}
+
+// #5: TestStyleOverflowRowCollapsedTransitionTargetRestore verifies two-pass collapsed target
+// restore for single/nested OverflowRow, removing sTextColor to inherit, nested WithTheme,
+// Text/EditableText/Canvas/Overlay children, and clearing Canvas anim when paintFn is removed.
+func TestStyleOverflowRowCollapsedTransitionTargetRestore(t *testing.T) {
+	t.Parallel()
+
+	rowWidth := NewState[float32](300)
+	targetRed := NewState(false)
+	clearOwnTextColor := NewState(false)
+	enableCanvasPaint := NewState(true)
+	itemRef := NewRef()
+	txtRef := NewRef()
+	cvsRef := NewRef()
+	ovTextRef := NewRef()
+	tfState := NewTextFieldState("abc")
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		bg := testRGB(0.1, 0.2, 0.9)
+		if targetRed.Get(cx) {
+			bg = testRGB(0.9, 0.1, 0.1)
+		}
+		sb := NewStyle().Width(100).Height(30).
+			Background(bg).
+			Transition(200 * time.Millisecond).Ease(Linear)
+		if !clearOwnTextColor.Get(cx) {
+			sb.TextColor(testRGB(0.2, 0.2, 0.8))
+		}
+		var paintFn func(*Painter)
+		if enableCanvasPaint.Get(cx) {
+			paintFn = func(p *Painter) {
+				p.FillRect(0, 0, 10, 10, testRGB(0.4, 0.4, 0.4))
+			}
+		}
+		return Div(
+			OverflowRow(OverflowRowSpec{
+				Items: []OverflowItemSpec{
+					{
+						Priority: 10,
+						Child:    Div().Style(NewStyle().Width(120).Height(30).Build()),
+					},
+					{
+						Priority: 1,
+						Child: Div(
+							WithTheme(DarkTheme(), Column(
+								Text("hello").Ref(txtRef),
+								EditableText(EditableTextSpec{State: tfState}).Style(NewStyle().Width(40).Height(16).Build()),
+								Canvas(paintFn).Ref(cvsRef).Style(NewStyle().Width(12).Height(12).Build()),
+								Overlay(OverlaySpec{
+									Content: func(*Cx) Element {
+										return Text("ov").Ref(ovTextRef)
+									},
+								}),
+							)),
+						).Ref(itemRef).Style(sb.Build()),
+					},
+				},
+			}).Style(NewStyle().Width(rowWidth.Get(cx)).Height(40).Build()),
+		).Style(NewStyle().TextColor(testRGB(0.1, 0.8, 0.2)).Build())
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	// Start transition and advance halfway (100ms of 200ms).
+	targetRed.Set(true)
+	clearOwnTextColor.Set(true)
+	hc.Frame()
+	hc.Advance(100 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	item := resolveNodeByRef(hc, itemRef)
+	if !approxFloat32(item.cold.dynStyle.resolved.bg.R, 0.5, 0.06) {
+		t.Fatalf("mid-transition item bg.R = %v, want ~0.5", item.cold.dynStyle.resolved.bg.R)
+	}
+
+	// Collapse item mid-transition by shrinking OverflowRow width + remove Canvas paintFn.
+	rowWidth.Set(140)
+	enableCanvasPaint.Set(false)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+
+	if item.flags&flagCollapsed == 0 {
+		t.Fatal("expected item to be collapsed after shrinking OverflowRow")
+	}
+	if !approxColor(item.cold.dynStyle.resolved.bg, testRGB(0.9, 0.1, 0.1).Resolve(LightTheme())) {
+		t.Fatalf("collapsed item bg = %+v, want restored target Red", item.cold.dynStyle.resolved.bg)
+	}
+	if item.cold.anim != nil {
+		t.Fatal("collapsed item must have cold.anim cleared")
+	}
+	txt := resolveNodeByRef(hc, txtRef)
+	if !approxColor(txt.cold.text.color, testRGB(0.1, 0.8, 0.2).Resolve(DarkTheme())) {
+		t.Fatalf("collapsed descendant text color = %+v, want inherited Green", txt.cold.text.color)
+	}
+
+	// Expand again on a later frame: must show clean logical target (Red), never solidified mid-flight color.
+	rowWidth.Set(300)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if item.flags&flagCollapsed != 0 {
+		t.Fatal("item should be unfolded after expanding OverflowRow")
+	}
+	if !approxColor(item.cold.dynStyle.resolved.bg, testRGB(0.9, 0.1, 0.1).Resolve(LightTheme())) {
+		t.Fatalf("re-expanded item bg = %+v, want logical target Red", item.cold.dynStyle.resolved.bg)
+	}
+}
+
+// #6: TestStyleSingleSegmentTransitionZeroLayoutAndPrevTextSSOT verifies single-segment target change
+// triggers 0 Layouts, static->dynamic first transition starts from presented value, nested component/
+// ErrorBoundary fallback inherit old color, and Elevation/DefaultBackground clear colorTokens.
+func TestStyleSingleSegmentTransitionZeroLayoutAndPrevTextSSOT(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_segment_target_change_zero_layouts_and_static_to_dynamic_entry", func(t *testing.T) {
+		t.Parallel()
+		step := NewState(0)
+		boxRef := NewRef()
+		elevRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			st := step.Get(cx)
+			var boxStyle Style
+			switch st {
+			case 0:
+				boxStyle = NewStyle().Width(60).Height(30).Background(testRGB(0.1, 0.1, 0.9)).Build()
+			case 1:
+				boxStyle = NewStyle().Width(60).Height(30).Background(testRGB(0.9, 0.1, 0.1)).
+					Transition(200 * time.Millisecond).Ease(Linear).Build()
+			default:
+				boxStyle = NewStyle().Width(60).Height(30).Background(testRGB(0.1, 0.9, 0.1)).
+					Transition(200 * time.Millisecond).Ease(Linear).Build()
+			}
+			elevStyle := NewStyle().Width(40).Height(20).Elevation(ElevationRaised).
+				Transition(200 * time.Millisecond).Ease(Linear).Build()
+			if st >= 1 {
+				elevStyle = NewStyle().Width(40).Height(20).DefaultBackground(testRGB(0.8, 0.4, 0.1)).
+					Transition(200 * time.Millisecond).Ease(Linear).Build()
+			}
+			return Column(
+				Div().Ref(boxRef).Style(boxStyle),
+				Div().Ref(elevRef).Style(elevStyle),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		if box.cold != nil && box.cold.dynStyle != nil {
+			t.Fatal("pure static node must not allocate dynStyle before transition")
+		}
+
+		// Transition 0 -> 1: static -> dynamic starts from Blue (0.1, 0.1, 0.9).
+		step.Set(1)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.5, 0.06) || !approxFloat32(box.cold.dynStyle.resolved.bg.B, 0.5, 0.06) {
+			t.Fatalf("static->dynamic halfway bg = %+v, want ~(0.5, 0.1, 0.5)", box.cold.dynStyle.resolved.bg)
+		}
+		elev := resolveNodeByRef(hc, elevRef)
+		if elev.cold.dynStyle.resolved.colorTokens.get(colorTokenSlotBg) != colorTokenLiteral {
+			t.Fatalf("active bg transition over Elevation/DefaultBackground must clear bg colorToken to literal")
+		}
+
+		hc.Advance(120 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		// Transition 1 -> 2: single-segment target change must incur 0 Layouts.
+		layoutsBefore := hc.Counters().Layouts
+		step.Set(2)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if hc.Counters().Layouts != layoutsBefore {
+			t.Fatalf("single-segment color transition must incur 0 Layouts: %d -> %d", layoutsBefore, hc.Counters().Layouts)
+		}
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.G, 0.5, 0.06) {
+			t.Fatalf("step 1->2 halfway bg.G = %v, want ~0.5", box.cold.dynStyle.resolved.bg.G)
+		}
+	})
+
+	t.Run("nested_component_and_error_boundary_fallback_inherit_old_text_color", func(t *testing.T) {
+		t.Parallel()
+		parentCol := NewState(testRGB(0.1, 0.1, 0.9))
+		failChild := NewState(false)
+		addTrans := NewState(false)
+		fbRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Func(func(cx2 *Cx) Element {
+					return ErrorBoundary(
+						func(cx3 *Cx) Element {
+							if failChild.Get(cx3) {
+								panic(errors.New("boom"))
+							}
+							return Div().Style(NewStyle().Width(40).Height(20).Build())
+						},
+						func(_ error, _ func()) Element {
+							sb := NewStyle().Width(40).Height(20)
+							if addTrans.Get(cx2) {
+								sb.TextColor(testRGB(0.9, 0.1, 0.1)).Transition(200 * time.Millisecond).Ease(Linear)
+							}
+							return Div(Text("fb")).Ref(fbRef).Style(sb.Build())
+						},
+					)
+				}),
+			).Style(NewStyle().TextColor(parentCol.Get(cx)).Build())
+		}), true)
+		hc.Settle()
+		failChild.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		parentCol.Set(testRGB(0.1, 0.9, 0.1))
+		addTrans.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		fb := resolveNodeByRef(hc, fbRef)
+		if !approxFloat32(fb.cold.dynStyle.resolved.textColor.R, 0.5, 0.06) ||
+			!approxFloat32(fb.cold.dynStyle.resolved.textColor.B, 0.5, 0.06) {
+			t.Fatalf("fallback child text transition = %+v, want ~(0.5, 0.1, 0.5)", fb.cold.dynStyle.resolved.textColor)
+		}
+	})
+}
+
+// #7: TestOverlayFirstTextTransitionStartsFromPresentedHostColor verifies
+// overlayCold.{hasPresentedInheritedTextColor, presentedInheritedTextColor},
+// literal transparent-black Color{} not falling back to ColorText, and panic retry.
+func TestOverlayFirstTextTransitionStartsFromPresentedHostColor(t *testing.T) {
+	t.Parallel()
+
+	t.Run("overlay_inherits_presented_host_red_and_survives_pre_PONR_panic_retry", func(t *testing.T) {
+		t.Parallel()
+		hostColor := NewState(testRGB(0.9, 0.1, 0.1))
+		addChildTrans := NewState(false)
+		childRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Overlay(OverlaySpec{
+					Content: func(ocx *Cx) Element {
+						sb := NewStyle().Width(60).Height(30)
+						if addChildTrans.Get(ocx) {
+							sb.Transition(200 * time.Millisecond).Ease(Linear)
+						}
+						return Div(Text("ov")).Ref(childRef).Style(sb.Build())
+					},
+				}),
+			).Style(NewStyle().TextColor(hostColor.Get(cx)).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		hostColor.Set(testRGB(0.1, 0.9, 0.1))
+		addChildTrans.Set(true)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("overlay text retry panic")
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		child := resolveNodeByRef(hc, childRef)
+		got := child.cold.dynStyle.resolved.textColor
+		if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.G, 0.5, 0.06) {
+			t.Fatalf("overlay child halfway text color = %+v, want ~(0.5, 0.5, 0.1)", got)
+		}
+	})
+
+	t.Run("literal_transparent_black_does_not_fallback_to_ColorText", func(t *testing.T) {
+		t.Parallel()
+		hostColor := NewState(Color{}) // literal RGBA(0,0,0,0)
+		addChildTrans := NewState(false)
+		childRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Overlay(OverlaySpec{
+					Content: func(ocx *Cx) Element {
+						sb := NewStyle().Width(60).Height(30)
+						if addChildTrans.Get(ocx) {
+							sb.Transition(200 * time.Millisecond).Ease(Linear)
+						}
+						return Div(Text("ov")).Ref(childRef).Style(sb.Build())
+					},
+				}),
+			).Style(NewStyle().TextColor(hostColor.Get(cx)).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hostColor.Set(testRGBA(1, 1, 1, 1))
+		addChildTrans.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		child := resolveNodeByRef(hc, childRef)
+		got := child.cold.dynStyle.resolved.textColor
+		if !approxFloat32(got.A, 0.5, 0.06) || !approxFloat32(got.R, 0.5, 0.06) {
+			t.Fatalf("transparent black host text color fell back: got %+v, want A~0.5 R~0.5", got)
+		}
+	})
+}
+
+// #8: TestStyleTransitionGlobalKeyMigrationUsesOldInheritedText verifies GlobalKey migration
+// captures old ancestor inherited text/theme before re-parenting, including old parent changing
+// color then unmounting, cross-WithTheme, and migration under skipPaint.
+func TestStyleTransitionGlobalKeyMigrationUsesOldInheritedText(t *testing.T) {
+	t.Parallel()
+
+	t.Run("globalKey_migration_across_parents_and_themes", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		migrated := NewState(false)
+		oldParentColor := NewState(testRGB(0.9, 0.1, 0.1))
+		targetRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			movingChild := Div(Text("moved")).GlobalKey(gk).Ref(targetRef).Style(
+				NewStyle().Width(50).Height(20).Transition(200 * time.Millisecond).Ease(Linear).Build(),
+			)
+			if !migrated.Get(cx) {
+				return Column(
+					Div(movingChild).Style(NewStyle().TextColor(oldParentColor.Get(cx)).Build()),
+					WithTheme(DarkTheme(), Div().Style(NewStyle().TextColor(testRGB(0.1, 0.1, 0.9)).Build())),
+				)
+			}
+			return Column(
+				WithTheme(DarkTheme(), Div(movingChild).Style(NewStyle().TextColor(testRGB(0.1, 0.1, 0.9)).Build())),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		oldParentColor.Set(testRGB(0.1, 0.9, 0.1))
+		migrated.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		node := resolveNodeByRef(hc, targetRef)
+		got := node.cold.dynStyle.resolved.textColor
+		if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.B, 0.5, 0.06) {
+			t.Fatalf("migrated GlobalKey halfway text color = %+v, want ~(0.5, 0.1, 0.5) from old Red", got)
+		}
+	})
+
+	t.Run("globalKey_migration_under_skipPaint_preserves_old_inherited_color", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		migrated := NewState(false)
+		targetRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			moving := Div(Text("m")).GlobalKey(gk).Ref(targetRef).Style(
+				NewStyle().Width(40).Height(20).Transition(200 * time.Millisecond).Ease(Linear).Build(),
+			)
+			if !migrated.Get(cx) {
+				return Div(moving).Style(NewStyle().TextColor(testRGB(0.9, 0.1, 0.1)).Build())
+			}
+			return Div(moving).Style(NewStyle().TextColor(testRGB(0.1, 0.9, 0.1)).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		migrated.Set(true)
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		node := resolveNodeByRef(hc, targetRef)
+		got := node.cold.dynStyle.resolved.textColor
+		if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.G, 0.5, 0.06) {
+			t.Fatalf("skipPaint migrated GlobalKey halfway color = %+v, want ~(0.5, 0.5, 0.1)", got)
+		}
+	})
+}
+
+// #9: TestStyle25DTransitionDirtyAndDynamicScaleCooldown verifies staggered ScaleEffect/RotationEffect,
+// 6-channel x 3-mode ADR-033 matrix, 160ms scale cooldown expiration bypassing paintSub short-circuit,
+// and retirement to static style clearing cold.anim via styleTx.
+func TestStyle25DTransitionDirtyAndDynamicScaleCooldown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("staggered_scale_rotation_cooldown_short_circuit_and_retire_to_static", func(t *testing.T) {
+		t.Parallel()
+		scaleVal := NewState[float32](1)
+		rotVal := NewState[float32](0)
+		isStatic := NewState(false)
+		pbDummy := NewState(testRGB(0.3, 0.3, 0.3))
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if isStatic.Get(cx) {
+				return Div().Ref(boxRef).Style(
+					NewStyle().Width(50).Height(50).ScaleEffect(scaleVal.Get(cx)).RotationEffect(rotVal.Get(cx)).Build(),
+				)
+			}
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(50).Height(50).
+					ScaleEffect(scaleVal.Get(cx)).
+					RotationEffect(rotVal.Get(cx)).
+					Transition(200 * time.Millisecond).Ease(Linear).
+					Build(),
+			).Paint(PaintBindings{
+				Background: pbDummy,
+			})
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		pipe := hc.pipeline()
+
+		scaleVal.Set(2)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		// At t=100ms, start rotation transition; scale must finish at t=200ms.
+		rotVal.Set(1.0)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		gotS, gotR, _ := nodeVisualEffect(box)
+		if !approxFloat32(gotS, 2.0, 0.05) || !approxFloat32(gotR, 0.5, 0.06) {
+			t.Fatalf("at t=200ms: scale=%v rot=%v, want ~2.0 and ~0.5", gotS, gotR)
+		}
+		if !pipe.paintScaleCooldownEnd(box).After(pipe.now) {
+			t.Fatal("expected scale cooldown to remain active immediately after scale settles")
+		}
+
+		// Advance past rotation + 160ms cooldown: paintSub short-circuit must not mask cooldown expiry.
+		hc.Advance(200 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if pipe.paintScaleCooldownEnd(box).After(pipe.now) {
+			t.Fatal("expected scale cooldown to expire after 160ms")
+		}
+		if box.cold.anim != nil {
+			t.Fatal("expected cold.anim to be cleared once all channels and cooldown expire")
+		}
+
+		// Retire to pure static mid-transition: styleTx must clear cold.anim.
+		scaleVal.Set(1.5)
+		hc.Frame()
+		hc.Advance(50 * time.Millisecond)
+		if box.cold.anim == nil {
+			t.Fatal("expected active anim mid-transition before retiring to static")
+		}
+		isStatic.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.cold != nil && box.cold.anim != nil {
+			t.Fatal("retiring to static style must clear cold.anim via styleTx")
+		}
+	})
+
+	t.Run("six_channels_x_3_motion_modes_and_animated_color_settle", func(t *testing.T) {
+		t.Parallel()
+		toggled := NewState(false)
+		boxRef := NewRef()
+		var colorAnim Animated[Color]
+		colorAnim.Set(testRGB(0.1, 0.2, 0.9))
+		settledCount := 0
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			bg := testRGB(0.1, 0.1, 0.9)
+			border := testRGB(0.1, 0.9, 0.1)
+			txt := testRGB(0.9, 0.9, 0.1)
+			op := float32(1)
+			sc := float32(1)
+			rot := float32(0)
+			if toggled.Get(cx) {
+				bg = testRGB(0.9, 0.1, 0.1)
+				border = testRGB(0.9, 0.1, 0.9)
+				txt = testRGB(0.1, 0.9, 0.9)
+				op = 0.2
+				sc = 2
+				rot = 1
+				colorAnim.AnimateTo(cx, testRGB(0.9, 0.2, 0.2), Timing{}.Duration(200*time.Millisecond)).OnSettled(func(*Cx) {
+					settledCount++
+				})
+			}
+			_ = colorAnim.Value(cx)
+			return Div(Text("6ch")).Ref(boxRef).Style(
+				NewStyle().Width(60).Height(30).
+					Background(bg).
+					BorderWidth(1).BorderColor(border).
+					TextColor(txt).
+					Opacity(op).
+					ScaleEffect(sc).
+					RotationEffect(rot).
+					Transition(200 * time.Millisecond).Ease(Linear).
+					Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		app := hc.App().(*App)
+		box := resolveNodeByRef(hc, boxRef)
+
+		toggled.Set(true)
+		hc.Frame()
+		hc.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		// Full -> MotionWithoutMovement: movement snaps, colors/opacity & Animated[Color] keep interpolating.
+		app.setMotionMode(platform.MotionWithoutMovement)
+		hc.Frame()
+		hc.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		gotS, gotR, _ := nodeVisualEffect(box)
+		if !approxFloat32(gotS, 2, 1e-4) || !approxFloat32(gotR, 1, 1e-4) {
+			t.Fatalf("WithoutMovement must snap movement channels: scale=%v rot=%v", gotS, gotR)
+		}
+		if !approxFloat32(box.opacity, 0.6, 0.06) {
+			t.Fatalf("WithoutMovement must keep opacity interpolating: got %v want ~0.6", box.opacity)
+		}
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.5, 0.06) {
+			t.Fatalf("WithoutMovement must keep bg interpolating: got %v want ~0.5", box.cold.dynStyle.resolved.bg.R)
+		}
+		if settledCount != 0 {
+			t.Fatalf("WithoutMovement must not advance Animated[Color] settle: count=%d", settledCount)
+		}
+
+		// WithoutMovement -> MotionInstant: all channels snap, Animated[Color] settles asynchronously once.
+		app.setMotionMode(platform.MotionInstant)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		if !approxFloat32(box.opacity, 0.2, 1e-4) ||
+			!approxColor(box.cold.dynStyle.resolved.bg, testRGB(0.9, 0.1, 0.1).Resolve(LightTheme())) {
+			t.Fatalf("MotionInstant must snap opacity and bg immediately")
+		}
+		if settledCount != 1 {
+			t.Fatalf("MotionInstant must fire Animated[Color] OnSettled exactly once, got %d", settledCount)
+		}
+	})
+}
+
+// #10: TestStyleHoverNoStatesCursorAndClassifyStyleDiff verifies styleSpecIsStaticOnly,
+// hover without state table (0 state flags, 0 cursor misdetection), PointerDown/PointerUp
+// syncInteractionFlags, isNodeOpaque reacting to dyn.hasEffOverride, and 4-level classifyStyleDiff.
+func TestStyleHoverNoStatesCursorAndClassifyStyleDiff(t *testing.T) {
+	t.Parallel()
+
+	t.Run("styleSpecIsStaticOnly_matrix_and_zero_dynStyle_alloc", func(t *testing.T) {
+		t.Parallel()
+		sStatic25D := NewStyle().Width(40).Height(20).ScaleEffect(1.5).RotationEffect(0.2).Build()
+		sEnterExit := NewStyle().Width(40).Height(20).EnterTiming(Timing{}.Duration(100 * time.Millisecond)).Build()
+		sZeroTrans := NewStyle().Width(40).Height(20).Transition(0).Build()
+		sPosTrans := NewStyle().Width(40).Height(20).Transition(100 * time.Millisecond).Build()
+		sHover := NewStyle().Width(40).Height(20).Hover(NewStyle().Opacity(0.5).Build()).Build()
+
+		if !styleSpecIsStaticOnly(sStatic25D.spec) {
+			t.Fatal("static 2.5D style must be static-only")
+		}
+		if !styleSpecIsStaticOnly(sEnterExit.spec) {
+			t.Fatal("Enter/Exit-only style must be static-only")
+		}
+		if !styleSpecIsStaticOnly(sZeroTrans.spec) {
+			t.Fatal("Transition(0) style must be static-only")
+		}
+		if styleSpecIsStaticOnly(sPosTrans.spec) {
+			t.Fatal("positive Transition style must NOT be static-only")
+		}
+		if styleSpecIsStaticOnly(sHover.spec) {
+			t.Fatal("style with states must NOT be static-only")
+		}
+
+		staticRef := NewRef()
+		hc := newAnimManualHeadless(t, Div().Ref(staticRef).Style(sStatic25D), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		n := resolveNodeByRef(hc, staticRef)
+		if n.cold != nil && n.cold.dynStyle != nil {
+			t.Fatal("static 2.5D node must not allocate dynStyle")
+		}
+	})
+
+	t.Run("hover_without_states_cursor_pointer_active_and_isNodeOpaque_effOverride", func(t *testing.T) {
+		t.Parallel()
+		noStatesRef := NewRef()
+		withActiveRef := NewRef()
+		transRef := NewRef()
+		scaleToggle := NewState(false)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sc := float32(1)
+			if scaleToggle.Get(cx) {
+				sc = 1.5
+			}
+			return Column(
+				Div().Ref(noStatesRef).Style(
+					NewStyle().Width(80).Height(30).Cursor(CursorPointer).Build(),
+				),
+				Div().Ref(withActiveRef).Style(
+					NewStyle().Width(80).Height(30).
+						Background(testRGB(0.2, 0.2, 0.8)).
+						Active(NewStyle().Background(testRGB(0.8, 0.2, 0.2)).Build()).
+						Build(),
+				),
+				Div().Ref(transRef).Style(
+					NewStyle().Width(80).Height(30).
+						Background(testRGB(0.2, 0.6, 0.2)).
+						ScaleEffect(sc).
+						Transition(200*time.Millisecond).Ease(Linear).
+						Build(),
+				),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		noStates := resolveNodeByRef(hc, noStatesRef)
+		withActive := resolveNodeByRef(hc, withActiveRef)
+		transNode := resolveNodeByRef(hc, transRef)
+
+		hc.SetWindowActive(true)
+		// Hover over no-states node: cursor resolves to CursorPointer, 0 extra Paints.
+		paintsBefore := hc.Counters().Paints
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseMove,
+			Type:      corebridge.PointerTypeMouse,
+			PositionX: noStates.bounds.X + 10,
+			PositionY: noStates.bounds.Y + 10,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore {
+			t.Fatalf("hovering node with no state table must not repaint: %d -> %d", paintsBefore, hc.Counters().Paints)
+		}
+		if noStates.dirty&dirtyStyle != 0 {
+			t.Fatal("hovering node with no state table must not mark dirtyStyle")
+		}
+		if noStates.cold != nil && noStates.cold.dynStyle != nil {
+			t.Fatal("hovering static node with no state table must not allocate dynStyle")
+		}
+		if got, ok := resolveWindowCursor(hc.win); !ok || got != CursorPointer {
+			t.Fatalf("cursor over no-states node = (%v, %v), want (CursorPointer, true)", got, ok)
+		}
+		// Hover dynamic node with Transition but no state table: lastStateFlags stays 0 and 0 repaints.
+		paintsBeforeTransHover := hc.Counters().Paints
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseMove,
+			Type:      corebridge.PointerTypeMouse,
+			PositionX: transNode.bounds.X + 10,
+			PositionY: transNode.bounds.Y + 10,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBeforeTransHover {
+			t.Fatalf("hovering transition-only node with no state table must not repaint")
+		}
+		if transNode.cold.dynStyle.lastStateFlags != 0 {
+			t.Fatalf("transition-only node lastStateFlags = %#x, want 0", transNode.cold.dynStyle.lastStateFlags)
+		}
+
+		// PointerDown / PointerUp on node with Active state exercises syncInteractionFlags.
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Button:    corebridge.PointerButtonPrimary,
+			PositionX: withActive.bounds.X + 10,
+			PositionY: withActive.bounds.Y + 10,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if withActive.flags&flagHasActive == 0 {
+			t.Fatal("expected flagHasActive set on PointerDown")
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseUp,
+			Type:      corebridge.PointerTypeMouse,
+			Button:    corebridge.PointerButtonPrimary,
+			PositionX: withActive.bounds.X + 10,
+			PositionY: withActive.bounds.Y + 10,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if withActive.flags&flagHasActive != 0 {
+			t.Fatal("expected flagHasActive cleared on PointerUp")
+		}
+
+		// isNodeOpaque reacts to dyn.hasEffOverride: opaque at scale=1, non-opaque during scale transition.
+		if transNode.flags&flagOpaque == 0 {
+			t.Fatal("expected opaque node at scale=1")
+		}
+		layoutsBefore := hc.Counters().Layouts
+		scaleToggle.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if hc.Counters().Layouts != layoutsBefore {
+			t.Fatalf("2.5D scale transition must incur 0 Layouts: %d -> %d", layoutsBefore, hc.Counters().Layouts)
+		}
+		if transNode.flags&flagOpaque != 0 {
+			t.Fatal("node with active effScale != 1 must have flagOpaque == 0")
+		}
+	})
+
+	t.Run("classifyStyleDiff_four_levels", func(t *testing.T) {
+		t.Parallel()
+		th := LightTheme()
+		base := NewStyle().Width(40).Height(20).Background(testRGB(0.2, 0.2, 0.8)).Build().spec.core
+		same := base
+		paintOnly := NewStyle().Width(40).Height(20).Background(testRGB(0.8, 0.2, 0.2)).Build().spec.core
+		timingOnly := NewStyle().Width(40).Height(20).Background(testRGB(0.2, 0.2, 0.8)).Transition(100 * time.Millisecond).Build().spec.core
+		summaryOnly := NewStyle().Width(40).Height(20).Background(testRGB(0.2, 0.2, 0.8)).ScaleEffect(1.2).Build().spec.core
+		layoutDiff := NewStyle().Width(80).Height(20).Background(testRGB(0.2, 0.2, 0.8)).Build().spec.core
+
+		if got := classifyStyleDiff(&base, &same, th); got != styleDiffNone {
+			t.Fatalf("same style diff = %v, want styleDiffNone", got)
+		}
+		if got := classifyStyleDiff(&base, &paintOnly, th); got != styleDiffPaintOnly {
+			t.Fatalf("bg diff = %v, want styleDiffPaintOnly", got)
+		}
+		if got := classifyStyleDiff(&base, &timingOnly, th); got != styleDiffPaintOnly {
+			t.Fatalf("timing diff = %v, want styleDiffPaintOnly", got)
+		}
+		if got := classifyStyleDiff(&base, &summaryOnly, th); got != styleDiffSummary {
+			t.Fatalf("2.5D diff = %v, want styleDiffSummary", got)
+		}
+		if got := classifyStyleDiff(&base, &layoutDiff, th); got != styleDiffLayout {
+			t.Fatalf("width diff = %v, want styleDiffLayout", got)
+		}
+	})
+}

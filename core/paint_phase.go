@@ -81,7 +81,12 @@ type framePipeline struct {
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
+	pendingBindingsSync     bool
 	frameRecoveryRounds     uint8
+	publishScratch          framePublishScratch
+	styleTx                 styleFrameTx
+	overlayTx               overlayPublishTx
+	beforePublishStepHook   func(int)
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -262,15 +267,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	defer func() {
 		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
-			p.flushPostFrameReconcileDirty()
+			p.unwindPresentFailure(&presentSt)
 		}
 	}()
+	p.beginStyleAnimTx()
+	p.beginOverlayPublishTx()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -302,12 +303,21 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.phase1Ran = true
 		presentSt.hadPhase1 = true
 	}
-	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
-	if p.tree.ids.dirty {
-		p.tree.rebuildIDIndex()
+	root = p.runPresentStagesStaged(&presentSt)
+	p.beforePublishStep(1)
+	p.stageFinalFrameBindings(root, &presentSt)
+	activeIDs := p.tree.stageIDIndexRebuild(&p.publishScratch.idScratch)
+	p.beforePublishStep(2)
+	activeRefs := p.tree.refs
+	if p.publishScratch.refsReady {
+		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.runSemanticsExportPhase(root, width, height, false)
+	p.stageSemanticsExportPhase(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
+	p.beforePublishStep(3)
+	p.beforePublishStep(4)
+	// --- PONR ---
+	p.commitFramePublish(root, &presentSt, true)
+	normalReturn = true
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, preTree, oracle.tape, false, &presentSt.scrollBatch)
 	}
@@ -369,13 +379,26 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	completed = true
 }
 
-func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
-	p.clearEmptyCanvasState()
-	if p.tree.canTrackAnim() {
-		p.tree.anim.reset()
+func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
+	clearColor := toSceneColor(th.Background.Resolve(th))
+	needClear := p.render.hasPresented ||
+		p.render.visualStale ||
+		width != p.lastWidth ||
+		height != p.lastHeight ||
+		scale != p.lastScale ||
+		p.render.presentedScene().Clear != clearColor
+	if !needClear {
+		return false
 	}
-	p.tree.nodeErrors = p.tree.nodeErrors[:0]
-	p.tree.clearOverlays()
+	physW := int(math.Round(float64(width) * float64(scale)))
+	physH := int(math.Round(float64(height) * float64(scale)))
+	sc := p.render.workBuffer()
+	sc.Reset(physW, physH, clearColor)
+	sc.SetTransform(scene.Transform{Scale: scale})
+	return true
+}
+
+func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale float32) {
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||
@@ -386,11 +409,6 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	if !needClear {
 		return
 	}
-	physW := int(math.Round(float64(width) * float64(scale)))
-	physH := int(math.Round(float64(height) * float64(scale)))
-	sc := p.render.workBuffer()
-	sc.Reset(physW, physH, clearColor)
-	sc.SetTransform(scene.Transform{Scale: scale})
 	p.render.swap()
 	if !p.verifyOnly && p.paths != nil {
 		p.paths.endFrame()
@@ -398,6 +416,18 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	p.render.hasPresented = false
 	p.counters.Paints++
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+}
+
+func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	p.clearEmptyCanvasState()
+	if p.tree.canRecordAnimState() {
+		p.tree.anim.reset()
+	}
+	p.tree.nodeErrors = p.tree.nodeErrors[:0]
+	p.tree.clearOverlays()
+	if p.stageEmptyFrameClear(th, width, height, scale) {
+		p.publishEmptyFrameClear(th, width, height, scale)
+	}
 }
 
 type paintCanvasTxMark struct {
@@ -867,6 +897,11 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	if escapeCloseBtn != nil {
 		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
+	}
+	if tx != nil {
+		tx.publishStage = publishStagePaintStaged
+		swapped = true
+		return false
 	}
 	p.render.swap()
 	p.commitCanvasPaintTx()

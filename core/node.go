@@ -2,6 +2,7 @@ package core
 
 import (
 	"reflect"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/text"
@@ -127,6 +128,7 @@ const (
 	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
 	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
 	flagHasDragging                           // node is the active in-app drag target (D4470 #4)
+	flagStylePresented                        // node has been visually presented at least once (bit 20)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
@@ -163,14 +165,37 @@ type nodeEnvScope struct {
 	equal func(a, b any) bool
 }
 
+type animChannelKind uint8
+
+const (
+	animChBg animChannelKind = iota
+	animChBorder
+	animChText
+	animChOpacity
+	animChScale
+	animChRotation
+	animChannelCount
+)
+
+type nodeAnimCold struct {
+	channels          [animChannelCount]animChannel
+	styleAllMotionVer uint64
+	styleMovementVer  uint64
+	scaleCooldownEnd  time.Time
+}
+
 type themeScopeCold struct {
-	override *Theme
-	dep      *sourceCore
+	override          *Theme
+	presentedOverride *Theme
+	dep               *sourceCore
 }
 
 type dynamicStyleCold struct {
 	resolved         resolvedStyle
 	hasResolved      bool
+	hasEffOverride   bool
+	effScale         float32
+	effRotation      float32
 	lastRawTextColor Color
 	hasRawTextColor  bool
 	lastStateFlags   nodeFlags
@@ -239,6 +264,7 @@ type nodeCold struct {
 	styleChain    styleChain
 	paintBindings *PaintBindings
 	dynStyle      *dynamicStyleCold
+	anim          *nodeAnimCold
 
 	// Text payload.
 	text     *textCold
@@ -418,17 +444,58 @@ func (n *RenderNode) boundaryCold() *errorBoundaryCold {
 	return n.cold.boundary
 }
 
+func styleSpecIsStaticOnly(spec *styleSpec) bool {
+	if spec == nil {
+		return true
+	}
+	if spec.states != nil {
+		return false
+	}
+	return spec.core.set[0]&sTransition == 0 || spec.core.transition <= 0
+}
+
+func chainIsStaticOnly(chain styleChain, paint *PaintBindings) bool {
+	if paint != nil || chain.s1 != nil || chain.more != nil {
+		return false
+	}
+	return styleSpecIsStaticOnly(chain.s0)
+}
+
 func (n *RenderNode) hasStaticStyleOnly() bool {
-	if n.declaredStyle.spec != nil && n.declaredStyle.spec.states != nil {
+	if n.declaredStyle.spec != nil && !styleSpecIsStaticOnly(n.declaredStyle.spec) {
 		return false
 	}
 	if n.cold == nil {
 		return true
 	}
-	if n.cold.paintBindings != nil || n.cold.styleChain.s1 != nil || n.cold.styleChain.more != nil {
+	return chainIsStaticOnly(n.cold.styleChain, n.cold.paintBindings)
+}
+
+func (n *RenderNode) hasInteractiveStates() bool {
+	if n == nil {
 		return false
 	}
-	return n.cold.styleChain.s0 == nil || n.cold.styleChain.s0.states == nil
+	if n.declaredStyle.spec != nil && n.declaredStyle.spec.states != nil {
+		return true
+	}
+	if n.cold == nil {
+		return false
+	}
+	c := &n.cold.styleChain
+	if c.s0 != nil && c.s0.states != nil {
+		return true
+	}
+	if c.s1 != nil && c.s1.states != nil {
+		return true
+	}
+	if c.more != nil {
+		for _, sp := range *c.more {
+			if sp != nil && sp.states != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (n *RenderNode) ensureDynStyle() *dynamicStyleCold {

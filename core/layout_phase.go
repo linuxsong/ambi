@@ -426,6 +426,7 @@ func (p *framePipeline) ensureTextLeaf(n *RenderNode) layout.SizingLeaf {
 }
 
 func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
+	p.styleTx.recordPresentedCandidate(n)
 	prevFlags := n.flags
 	updateFlag(&n.flags, flagCollapsed, nextCollapsed)
 	updateFlag(&n.flags, flagHidden, n.flags&flagStyleHidden != 0 || nextCollapsed)

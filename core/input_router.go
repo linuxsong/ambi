@@ -393,7 +393,7 @@ func (r *inputRouter) syncInteractionFlags(id NodeID) bool {
 		clearedMask |= flagHasDragging
 	}
 	added := (wantActive && !hadActive) || (wantDrag && !hadDrag)
-	if added && nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
+	if added && nodeEligibleForPointer(t, n) && n.hasInteractiveStates() {
 		t.markDirty(n, dirtyStyle)
 	}
 	if clearedMask != 0 && n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&clearedMask != 0 {
@@ -441,7 +441,7 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 			markTextLinkVisualDirty(t, n, false)
 			return
 		}
-		if !n.hasStaticStyleOnly() {
+		if n.hasInteractiveStates() {
 			t.markDirty(n, dirtyStyle)
 		}
 	}

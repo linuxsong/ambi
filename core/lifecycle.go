@@ -352,8 +352,10 @@ func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, er
 		}
 	}()
 	fbCx := p.tree.buildNodeCx(bn, baseCx)
+	fbPrevText := prevNodeEffectiveRawTextColor(p.tree, bn, nodePresentedInheritedRawTextColor(p.tree, bn))
+	fbPrevTheme := nodePresentedTheme(p.tree, bn)
 	runBody := func() {
-		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false, nodePath)
+		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false, nodePath, fbPrevText, fbPrevTheme)
 	}
 	if p.shouldTrackPhase() {
 		p.tree.app.withPhase(phaseBuild, runBody)
@@ -645,15 +647,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	defer func() {
 		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
-			p.flushPostFrameReconcileDirty()
+			p.unwindPresentFailure(&presentSt)
 		}
 	}()
+	p.beginStyleAnimTx()
+	p.beginOverlayPublishTx()
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {
@@ -676,14 +674,23 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.phase1Ran = true
 		presentSt.hadPhase1 = true
 	}
-	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
-	if p.tree.ids.dirty {
-		p.tree.rebuildIDIndex()
+	root = p.runPresentStagesStaged(&presentSt)
+	p.beforePublishStep(1)
+	p.stageFinalFrameBindings(root, &presentSt)
+	activeIDs := p.tree.stageIDIndexRebuild(&p.publishScratch.idScratch)
+	p.beforePublishStep(2)
+	activeRefs := p.tree.refs
+	if p.publishScratch.refsReady {
+		activeRefs = p.publishScratch.stagedRefs
 	}
 	if !skipPaint {
-		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
+		p.stageSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
 	}
+	p.beforePublishStep(3)
+	p.beforePublishStep(4)
+	// --- PONR ---
+	p.commitFramePublish(root, &presentSt, true)
+	normalReturn = true
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
 	}

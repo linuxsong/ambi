@@ -289,6 +289,9 @@ func canReuseDynCursorStyle(n *RenderNode, desired nodeFlags) bool {
 }
 
 func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden, assumeHover bool) nodeFlags {
+	if !n.hasInteractiveStates() {
+		return 0
+	}
 	desired := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
 	if assumeHover {
 		desired |= flagHasHover

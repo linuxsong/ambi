@@ -446,7 +446,7 @@ func TestErrorBoundaryComputedCheckOnlyPanics(t *testing.T) {
 	ebB3.dirty &^= dirtyReconcile
 	stB3 := newPhase1State(treeB3)
 	_ = expectErrorBoundaryPanic(t, func() {
-		treeB3.reconcileExistingBoundary(stB3, ebB3, ebB3.boundaryCold(), treeB3.baseCx(), "")
+		treeB3.reconcileExistingBoundary(stB3, ebB3, ebB3.boundaryCold(), treeB3.baseCx(), "", ColorText, nil)
 	})
 	treeB3.finalizeDetached(stB3)
 	commitReconcileLifecycle(treeB3, stB3, treeB3.baseCx())

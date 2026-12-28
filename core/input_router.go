@@ -2002,9 +2002,7 @@ func isPenSessionIdle(s *pointerSession) bool {
 func (r *inputRouter) handleLeave(ev PointerEvent) {
 	r.updateCursorVisualLeave(ev)
 	r.lastClick = clickRecord{}
-	if ev.Type != PointerTouch {
-		r.clearEditableClickRecord()
-	}
+	r.clearEditableClickRecord()
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
 	if sessIdx >= 0 {
@@ -2893,6 +2891,12 @@ func (r *inputRouter) clearScrollbarHover(t *treeStore, wake bool) bool {
 	return true
 }
 
+func (r *inputRouter) resyncEditableEdgeScrollAfterScrollbarDragEnd(nodeID NodeID) {
+	if r.win != nil && r.win.isVisibleActive() && r.editable.drag.active && r.editable.drag.targetID == nodeID {
+		r.rearmEditableEdgeScrollAfterDiscard(r.eventNow())
+	}
+}
+
 func (r *inputRouter) cancelActiveScrollbarDrag(t *treeStore) {
 	if !r.win.scroll.drag.active() {
 		return
@@ -2900,6 +2904,7 @@ func (r *inputRouter) cancelActiveScrollbarDrag(t *treeStore) {
 	oldDrag := r.win.scroll.drag.target
 	r.win.scroll.drag = scrollbarDragState{}
 	r.recordScrollbarHoldRelease(t, oldDrag)
+	r.resyncEditableEdgeScrollAfterScrollbarDragEnd(oldDrag.nodeID)
 	if t != nil {
 		if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
 			t.markDirty(n, dirtyPaint)
@@ -2916,6 +2921,7 @@ func (r *inputRouter) finishEndedScrollbarDrag(t *treeStore, oldDrag scrollbarTa
 		return
 	}
 	r.recordScrollbarHoldRelease(t, oldDrag)
+	r.resyncEditableEdgeScrollAfterScrollbarDragEnd(oldDrag.nodeID)
 	r.win.markCursorDirty()
 	if r.win.scroll.hover.target == oldDrag {
 		return
@@ -2963,6 +2969,7 @@ func (r *inputRouter) retireScrollbarTargets(t *treeStore) {
 		if !scrollbarAxisLiveForInteraction(t, oldDrag.nodeID, oldDrag.axis) {
 			r.win.scroll.drag = scrollbarDragState{}
 			r.recordScrollbarHoldRelease(t, oldDrag)
+			r.resyncEditableEdgeScrollAfterScrollbarDragEnd(oldDrag.nodeID)
 			if t != nil {
 				if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
 					t.markDirty(n, dirtyPaint)

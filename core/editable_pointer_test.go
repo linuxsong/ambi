@@ -543,13 +543,25 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 				Clicks:    clicks,
 				Position:  pt,
 			})
-			hc.win.sendPointer(PointerEvent{
+			if idx := hc.win.input.findSessionIdx(id, PointerTouch); idx >= 0 {
+				t.Fatalf("touch session %d must be removed after PointerUp", id)
+			}
+			leaveEv := PointerEvent{
 				Phase:     PointerLeave,
 				Type:      PointerTouch,
 				PointerID: id,
 				Primary:   true,
 				Position:  pt,
-			})
+			}
+			if _, ok := hc.win.input.normalizeCanonicalPointerInput(leaveEv); ok {
+				t.Fatalf("canonical touch PointerLeave after PointerUp (id=%d) must be dropped at normalizeCanonicalPointerInput", id)
+			}
+			prevLastClick := hc.win.input.editable.lastClick
+			hc.win.sendPointer(leaveEv)
+			if hc.win.input.editable.lastClick != prevLastClick {
+				t.Fatalf("dropped touch PointerLeave must not clear editable.lastClick: got %+v want %+v",
+					hc.win.input.editable.lastClick, prevLastClick)
+			}
 		}
 
 		// 1. Platform rawClicks=1->2->3 with fresh incrementing touch PointerIDs (7->8->9) and PointerLeave on lift.
@@ -971,6 +983,34 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		}
 		sendEditMouseUp(hc, ptBelowBottom)
 
+		// Half-open visBottom edge scroll: Y == visBottom yields dir=1, dist=0, base velocity 120 px/s,
+		// and advances scroll offset while pointer stays stationary before max.Y.
+		if dir, dist := editableEdgeScrollDirection(visPadBox, visBottom-1); dir != 0 || dist != 0 {
+			t.Fatalf("editableEdgeScrollDirection(visBottom-1) = (%d, %v), want (0, 0)", dir, dist)
+		}
+		if dir, dist := editableEdgeScrollDirection(visPadBox, visBottom); dir != 1 || dist != 0 {
+			t.Fatalf("editableEdgeScrollDirection(visBottom) = (%d, %v), want (1, 0)", dir, dist)
+		}
+		if v0 := editableEdgeScrollVelocity(0); v0 != 120 {
+			t.Fatalf("editableEdgeScrollVelocity(0) = %v, want 120", v0)
+		}
+		hc.Advance(600 * time.Millisecond)
+		scrollCtrlTo(hc, ctrl, Point{})
+		sendEditMouseDown(hc, Point{X: visPadBox.X + 40, Y: visPadBox.Y + 10}, ModifierNone, 1)
+		sendEditMouseMove(hc, ptAtBottom)
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer armed at Y == visBottom")
+		}
+		selBeforeEdge := st.PeekSelection()
+		hc.Advance(160 * time.Millisecond)
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("stationary drag at Y == visBottom (dist == 0) did not advance scroll offset: %v", ctrl.Offset().Y)
+		}
+		if st.PeekSelection().Focus <= selBeforeEdge.Focus {
+			t.Fatalf("stationary drag at Y == visBottom did not extend selection: before=%+v after=%+v", selBeforeEdge, st.PeekSelection())
+		}
+		sendEditMouseUp(hc, ptAtBottom)
+
 		// 2. Outer ScrollView bottom-clipped multi-line: Y == visBottom and Y == visBottom + 1
 		// stay clamped inside the clipped visible band even when inner scroll is already at bottom.
 		stClip := NewTextFieldState(makeNumberedLines(12))
@@ -1304,8 +1344,14 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		abovePt := Point{X: eb.X + 20, Y: eb.Y - 60}
 
 		// Unit check velocity & canScrollFurther boundaries.
-		if editableEdgeScrollVelocity(0) != 0 || editableEdgeScrollVelocity(float32(math.NaN())) != 0 {
-			t.Fatal("velocity non-positive/NaN must return 0")
+		if editableEdgeScrollVelocity(-1) != 0 ||
+			editableEdgeScrollVelocity(float32(math.NaN())) != 0 ||
+			editableEdgeScrollVelocity(float32(math.Inf(1))) != 0 ||
+			editableEdgeScrollVelocity(float32(math.Inf(-1))) != 0 {
+			t.Fatal("velocity negative/NaN/Inf must return 0")
+		}
+		if v0 := editableEdgeScrollVelocity(0); v0 != 120 {
+			t.Fatalf("zero-distance velocity = %v, want 120", v0)
 		}
 		if v60 := editableEdgeScrollVelocity(60); v60 <= 120 || v60 >= 900 {
 			t.Fatalf("mid velocity = %v, want in (120, 900)", v60)

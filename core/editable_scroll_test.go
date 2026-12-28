@@ -2177,12 +2177,13 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 	t.Run("scrollbar_thumb_drag_vs_multi_pointer_edge_scroll", func(t *testing.T) {
 		st := NewTextFieldState(makeNumberedLines(80))
 		ctrl := NewScrollController()
-		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+		sbVis := NewState(ScrollbarVisibilityVisible)
+		hc := newManualClockEditableHC(Func(func(cx *Cx) Element {
 			return EditableText(EditableTextSpec{
 				State:            st,
 				LineLimits:       MultiLine(4, 4),
 				ScrollController: ctrl,
-			}).ID("sb_mp_ed").Style(NewStyle().Width(220).Height(120).ScrollbarVisibility(ScrollbarVisibilityVisible).Build())
+			}).ID("sb_mp_ed").Style(NewStyle().Width(220).Height(120).ScrollbarVisibility(sbVis.Get(cx)).Build())
 		}), 280, 180, 1)
 		defer hc.Close()
 
@@ -2249,12 +2250,29 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 			t.Fatalf("Touch 1 move during thumb drag re-armed or drifted: armed=%v off=%v want=%v",
 				hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey), ctrl.Offset().Y, heldY)
 		}
+		// Release only Mouse while keeping Touch 101 held stationary outside bottom edge;
+		// Mouse remains hovered over the same scrollbar, and edge auto-scroll must rearm and resume.
+		selBeforeUp := st.PeekSelection()
+		sendEditMouseUp(hc, thumbPt)
+		if hc.win.scroll.hover.target != (scrollbarTarget{nodeID: edID, axis: scrollbarVertical}) {
+			t.Fatalf("expected Mouse hover retained on vertical scrollbar after release, got %+v", hc.win.scroll.hover.target)
+		}
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer rearmed after Mouse PointerUp on scrollbar")
+		}
+		hc.Advance(32 * time.Millisecond)
+		if ctrl.Offset().Y <= heldY {
+			t.Fatalf("edge auto-scroll did not resume after Mouse PointerUp: off=%v want > %v", ctrl.Offset().Y, heldY)
+		}
+		if st.PeekSelection().Focus <= selBeforeUp.Focus {
+			t.Fatalf("selection endpoint did not grow after Mouse PointerUp rearm: before=%+v after=%+v", selBeforeUp, st.PeekSelection())
+		}
 		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 101, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
 		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 101, Primary: true, Position: belowPt})
-		sendEditMouseUp(hc, thumbPt)
 		hc.Settle()
 
 		// 2. Commit-time yield: Touch 1 arms timer, Mouse grabs thumb, Frame() disarms via retireEditableOnCommit.
+		// Canceling Mouse scrollbar drag while Touch stays held outside bottom edge must rearm and resume.
 		scrollCtrlTo(hc, ctrl, Point{})
 		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 102, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: insidePt})
 		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 102, Primary: true, Buttons: PointerButtonsPrimary, Position: belowPt})
@@ -2267,12 +2285,28 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
 			t.Fatal("retireEditableOnCommit must disarm edge auto-scroll timer when scrollbar drag owns node")
 		}
+		offBeforeCancel := ctrl.Offset().Y
+		selBeforeCancel := st.PeekSelection()
+		hc.win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: thumbPt})
+		if hc.win.scroll.drag.active() {
+			t.Fatal("expected Mouse PointerCancel to cancel scrollbar drag")
+		}
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer rearmed after Mouse PointerCancel on scrollbar")
+		}
+		hc.Advance(32 * time.Millisecond)
+		if ctrl.Offset().Y <= offBeforeCancel {
+			t.Fatalf("edge auto-scroll did not resume after Mouse PointerCancel: off=%v want > %v", ctrl.Offset().Y, offBeforeCancel)
+		}
+		if st.PeekSelection().Focus <= selBeforeCancel.Focus {
+			t.Fatalf("selection endpoint did not grow after Mouse PointerCancel rearm: before=%+v after=%+v", selBeforeCancel, st.PeekSelection())
+		}
 		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 102, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
 		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 102, Primary: true, Position: belowPt})
-		sendEditMouseUp(hc, thumbPt)
 		hc.Settle()
 
 		// 3. Reverse ordering: Mouse grabs and drags thumb first, then Touch 1 drags past bottom -> no drift.
+		// Retiring the scrollbar axis on commit while Touch stays held outside bottom edge must rearm and resume.
 		scrollCtrlTo(hc, ctrl, Point{})
 		thumbPt, geom := thumbCenter()
 		dragTarget := Point{X: thumbPt.X, Y: thumbPt.Y + float32(60)*geom.trackSpan/(sc.max.Y-sc.min.Y)}
@@ -2294,9 +2328,26 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		if ctrl.Offset().Y != heldY2 {
 			t.Fatalf("reverse-ordering edge auto-scroll drifted during thumb drag: got %v want %v", ctrl.Offset().Y, heldY2)
 		}
+		selBeforeRetire := st.PeekSelection()
+		sbVis.Set(ScrollbarVisibilityHidden)
+		hc.Frame()
+		if hc.win.scroll.drag.active() {
+			t.Fatal("expected retireScrollbarTargets to retire scrollbar drag when visibility becomes Hidden")
+		}
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer rearmed after commit-time retireScrollbarTargets")
+		}
+		hc.Advance(64 * time.Millisecond)
+		if ctrl.Offset().Y <= heldY2 {
+			t.Fatalf("edge auto-scroll did not resume after commit retireScrollbarTargets: off=%v want > %v", ctrl.Offset().Y, heldY2)
+		}
+		if st.PeekSelection().Focus <= selBeforeRetire.Focus {
+			t.Fatalf("selection endpoint did not grow after commit retireScrollbarTargets rearm: before=%+v after=%+v", selBeforeRetire, st.PeekSelection())
+		}
 		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 103, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
 		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 103, Primary: true, Position: belowPt})
 		sendEditMouseUp(hc, dragTarget)
+		sbVis.Set(ScrollbarVisibilityVisible)
 		hc.Settle()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)

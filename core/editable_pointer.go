@@ -476,7 +476,7 @@ func editableEdgeScrollDirection(padBox Rect, pointerY float32) (dir int, dist f
 		return -1, padBox.Y - pointerY
 	}
 	bottom := padBox.Y + padBox.Height
-	if pointerY > bottom {
+	if pointerY >= bottom {
 		return 1, pointerY - bottom
 	}
 	return 0, 0
@@ -498,7 +498,7 @@ func editableEdgeCanScrollFurther(sc *scrollCold, dir int) bool {
 // editableEdgeScrollVelocity maps distance outside the vertical viewport edge
 // to a linear ramp in [120, 900] logical px/s over 120 px.
 func editableEdgeScrollVelocity(dist float32) float32 {
-	if !(dist > 0) || !isFinite(dist) {
+	if dist < 0 || !isFinite(dist) {
 		return 0
 	}
 	t := min(dist/120, 1)

@@ -246,7 +246,7 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 			Canvas(func(p *Painter) {
 				p.FillRect(0, 0, 10, 10, testRGB(1, 0, 0))
 			}).Style(NewStyle().Width(40).Height(20).Build()),
-			320, 200, 1, pipe.now, preTree, badTape, false, nil,
+			320, 200, 1, pipe.now, pipe.now, preTree, badTape, false, nil,
 		)
 		if err == nil {
 			t.Fatal("expected Oracle mismatch error on missing canvas tape replay")

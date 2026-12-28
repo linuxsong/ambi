@@ -108,7 +108,7 @@ func solveBezierU(x1, x2, x float64) float64 {
 	return 0.5 * (lo + hi)
 }
 
-func (e Easing) eval(t float64) float64 {
+func (e Easing) eval64(t float64) float64 {
 	if math.IsNaN(t) || t <= 0 {
 		return 0
 	}
@@ -272,7 +272,7 @@ func (ch *animChannel) sample(now time.Time) (val, vel vec4, phase animPhase) {
 		return ch.sampleSpring(dt, durSec, dims)
 	}
 	u := clamp01Float64(dt / durSec)
-	k := ch.ease.eval(u)
+	k := ch.ease.eval64(u)
 	dk := ch.ease.evalDeriv(u)
 	for d := range dims {
 		f0 := float64(ch.from[d])

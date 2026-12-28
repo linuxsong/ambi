@@ -173,7 +173,7 @@ func (a *Animated[T]) evalKeyframesAt(now time.Time, th *Theme) (val T, vel vec4
 		seg = 0
 	}
 	u := clamp01Float64(pos - float64(seg))
-	k := a.ch.ease.eval(u)
+	k := a.ch.ease.eval64(u)
 	dk := a.ch.ease.evalDeriv(u)
 	vA, dims := animatedToVec4(a.keysRaw[seg], th)
 	vB, _ := animatedToVec4(a.keysRaw[seg+1], th)

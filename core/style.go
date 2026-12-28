@@ -53,6 +53,27 @@ const (
 	scrollbarVisibilityYMask = 3 << (2 * scrollbarVertical)
 )
 
+func normalizeScrollbarVisibility(v ScrollbarVisibility) ScrollbarVisibility {
+	switch v {
+	case ScrollbarVisibilityAutomatic, ScrollbarVisibilityHidden, ScrollbarVisibilityVisible:
+		return v
+	default:
+		return ScrollbarVisibilityAutomatic
+	}
+}
+
+func (rs *resolvedStyle) scrollbarVisibilityAt(axis scrollbarAxis) (ScrollbarVisibility, bool) {
+	if rs == nil || rs.set[0]&sScrollbarVisibility == 0 {
+		return ScrollbarVisibilityAutomatic, false
+	}
+	shift := 2 * uint8(axis)
+	raw := (rs.scrollbarVisibility >> shift) & 3
+	if raw == 0 {
+		return ScrollbarVisibilityAutomatic, false
+	}
+	return ScrollbarVisibility(raw - 1), true
+}
+
 // colorTokens packs 3 x 5-bit internal semantic token IDs (0..27) into the
 // 2-byte alignment gap at @286..287 inside resolvedStyle:
 //
@@ -976,7 +997,7 @@ func classifyStyleDiff(a, b *resolvedStyle, th *Theme) styleDiffLevel {
 	if (styleEffectiveOpacity(a) <= 0) != (styleEffectiveOpacity(b) <= 0) {
 		return styleDiffLayout
 	}
-	const paintAndTimingBits = sBg | sDefaultBg | sBorderC | sCursor | sTextColor | sUnderline | sOpacity | sTransition | sDelay | sEase
+	const paintAndTimingBits = sBg | sDefaultBg | sBorderC | sCursor | sTextColor | sUnderline | sOpacity | sTransition | sDelay | sEase | sScrollbarVisibility
 	ca, cb := *a, *b
 	ca.set[0] &^= paintAndTimingBits
 	cb.set[0] &^= paintAndTimingBits
@@ -990,6 +1011,7 @@ func classifyStyleDiff(a, b *resolvedStyle, th *Theme) styleDiffLevel {
 	ca.transition, cb.transition = 0, 0
 	ca.delay, cb.delay = 0, 0
 	ca.ease, cb.ease = 0, 0
+	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
 	if ca.motion != cb.motion && ca.effects() == cb.effects() {
 		ma, mb := ca.motionValues(), cb.motionValues()
 		ma.ease, mb.ease = Easing{}, Easing{}

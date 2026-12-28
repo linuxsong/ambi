@@ -45,6 +45,7 @@ type animClockState struct {
 	paintIDs      map[NodeID]struct{}
 	canvasIDs     map[NodeID]struct{}
 	transitionIDs map[NodeID]struct{}
+	scrollbarIDs  map[NodeID]struct{}
 	delayWakes    map[NodeID]delayWakeRec
 	rootReconcile bool
 	rootDelayWake time.Time
@@ -56,7 +57,8 @@ func (a *animClockState) hasAnyConsumers() bool {
 		len(a.reconcileIDs) > 0 ||
 		len(a.paintIDs) > 0 ||
 		len(a.canvasIDs) > 0 ||
-		len(a.transitionIDs) > 0
+		len(a.transitionIDs) > 0 ||
+		len(a.scrollbarIDs) > 0
 }
 
 func (a *animClockState) reset() {
@@ -64,6 +66,7 @@ func (a *animClockState) reset() {
 	clear(a.paintIDs)
 	clear(a.canvasIDs)
 	clear(a.transitionIDs)
+	clear(a.scrollbarIDs)
 	clear(a.delayWakes)
 	a.rootReconcile = false
 	a.rootDelayWake = time.Time{}
@@ -170,6 +173,25 @@ func (a *animClockState) replaceCanvasMoving(ids []NodeID) {
 	}
 }
 
+func (a *animClockState) replaceScrollbarMoving(ids []NodeID) {
+	if len(ids) == 0 {
+		if len(a.scrollbarIDs) > 0 {
+			clear(a.scrollbarIDs)
+		}
+		return
+	}
+	if a.scrollbarIDs == nil {
+		a.scrollbarIDs = make(map[NodeID]struct{}, len(ids))
+	} else {
+		clear(a.scrollbarIDs)
+	}
+	for _, id := range ids {
+		if id != 0 {
+			a.scrollbarIDs[id] = struct{}{}
+		}
+	}
+}
+
 func (a *animClockState) clearNode(id NodeID) {
 	if len(a.reconcileIDs) > 0 {
 		delete(a.reconcileIDs, id)
@@ -182,6 +204,9 @@ func (a *animClockState) clearNode(id NodeID) {
 	}
 	if len(a.transitionIDs) > 0 {
 		delete(a.transitionIDs, id)
+	}
+	if len(a.scrollbarIDs) > 0 {
+		delete(a.scrollbarIDs, id)
 	}
 	if len(a.delayWakes) > 0 {
 		delete(a.delayWakes, id)
@@ -295,6 +320,14 @@ func (t *treeStore) markAnimationConsumersDirty() {
 			continue
 		}
 		t.markDirty(n, dirtyStyle)
+	}
+	for id := range a.scrollbarIDs {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
+			delete(a.scrollbarIDs, id)
+			continue
+		}
+		t.markDirty(n, dirtyPaint)
 	}
 }
 
@@ -483,6 +516,12 @@ func (t *treeStore) reconcileAnimatingState(root *RenderNode) {
 		}
 	}
 	for id := range a.transitionIDs {
+		if isNodeAnimVisible(t.arena.resolve(id)) {
+			a.active = true
+			return
+		}
+	}
+	for id := range a.scrollbarIDs {
 		if isNodeAnimVisible(t.arena.resolve(id)) {
 			a.active = true
 			return

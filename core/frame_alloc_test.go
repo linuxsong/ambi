@@ -881,8 +881,8 @@ func TestM14fSteadyZeroAllocsAndStructLocks(t *testing.T) {
 	sB := NewStyle().Width(40).Height(20).Background(RGB(0x445566)).ScaleEffect(1.5).Build().spec.core
 	bezier := CubicBezier(0.25, 0.1, 0.25, 1.0)
 	if allocs := testing.AllocsPerRun(100, func() {
-		_ = bezier.eval(0.42)
-		_ = EaseInOut.eval(0.37)
+		_ = bezier.eval64(0.42)
+		_ = EaseInOut.eval64(0.37)
 		_ = classifyStyleDiff(&sA, &sB, th)
 	}); allocs != 0 {
 		t.Fatalf("Easing.eval + classifyStyleDiff allocs = %v, want 0", allocs)

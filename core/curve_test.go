@@ -113,7 +113,7 @@ func TestCurveMathAndSpringBoundaries(t *testing.T) {
 		// CSS ease = cubic-bezier(0.25, 0.1, 0.25, 1.0)
 		cssEase := CubicBezier(0.25, 0.1, 0.25, 1.0)
 		// Known reference at x=0.5: u≈0.63175..., y≈0.802403...
-		if got := cssEase.eval(0.5); math.Abs(got-0.802403) > 1e-5 {
+		if got := cssEase.eval64(0.5); math.Abs(got-0.802403) > 1e-5 {
 			t.Fatalf("CSS ease(0.5) = %.8f, want ~0.802403", got)
 		}
 		// Flat / zero-slope-at-origin curve cubic-bezier(0, 1, 0, 1) at x = 1e-6:
@@ -121,21 +121,21 @@ func TestCurveMathAndSpringBoundaries(t *testing.T) {
 		flat := CubicBezier(0, 1, 0, 1)
 		uFlat := 1.0 - 0.01
 		wantFlat := 1 - uFlat*uFlat*uFlat
-		if got := flat.eval(1e-6); math.Abs(got-wantFlat) > 1e-5 {
-			t.Fatalf("flat CubicBezier(0,1,0,1).eval(1e-6) = %.8f, want %.8f (err=%.2e)", got, wantFlat, math.Abs(got-wantFlat))
+		if got := flat.eval64(1e-6); math.Abs(got-wantFlat) > 1e-5 {
+			t.Fatalf("flat CubicBezier(0,1,0,1).eval64(1e-6) = %.8f, want %.8f (err=%.2e)", got, wantFlat, math.Abs(got-wantFlat))
 		}
 		// Zero-slope-at-both-ends curve cubic-bezier(0, 0, 1, 1) is linear; cubic-bezier(1, 0, 0, 1) has zero slope at x=0 and x=1.
 		zeroEnds := CubicBezier(1, 0, 0, 1)
-		if got := zeroEnds.eval(0.5); math.Abs(got-0.5) > 1e-5 {
+		if got := zeroEnds.eval64(0.5); math.Abs(got-0.5) > 1e-5 {
 			t.Fatalf("zeroEnds(0.5) = %.8f, want 0.5", got)
 		}
 		// Exercise eval/evalDeriv on presets.
 		for _, e := range []Easing{EaseOut, EaseIn, EaseInOut, Linear, Spring, SpringBounce(0), cssEase} {
-			if e.eval(0) != 0 || e.eval(1) != 1 {
-				t.Fatalf("ease %v endpoints invalid: (0)=%v (1)=%v", e, e.eval(0), e.eval(1))
+			if e.eval64(0) != 0 || e.eval64(1) != 1 {
+				t.Fatalf("ease %v endpoints invalid: (0)=%v (1)=%v", e, e.eval64(0), e.eval64(1))
 			}
-			_ = e.eval(0.25)
-			_ = e.eval(0.75)
+			_ = e.eval64(0.25)
+			_ = e.eval64(0.75)
 			_ = e.evalDeriv(0.25)
 			_ = e.evalDeriv(0.75)
 		}

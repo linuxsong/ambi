@@ -11,8 +11,16 @@ const maxTreeDepth = 256
 
 type treeParentCtx struct {
 	collectionRole Role
+	rawRole        string
 	inTable        bool
 	inGrid         bool
+	tableNodeID    uint64
+	tablePlan      *axplan.TablePlan
+	headerRows     map[*platform.AXNode]bool
+	inTableRow     bool
+	rowPos         axplan.CellPos
+	tableBuilder   *pubTable
+	colSeq         *int
 	setSize        *int
 	live           liveContext
 }

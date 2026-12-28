@@ -181,27 +181,23 @@ func insideCornerEllipse(towardX, towardY, rx, ry float64) bool {
 // (aligned with internal/gpu/pipeline.go:126-194): inner border ellipses keep
 // outer corner centers fixed on n.bounds and shrink each semi-axis by the
 // adjacent border width, evaluating all four corner boxes independently in float64.
-func hitInnerClip(n *RenderNode, pt Point) bool {
-	rs, _ := n.effectiveResolvedStyle()
-	dir := n.effectiveLayoutDir()
-	borderW := resolvedBorderWidths(rs, dir)
-	inner := paddingBoxRect(n.bounds, borderW)
+func pointInInsetRoundedClip(outerBounds Rect, borderW, radii [4]float32, pt Point) bool {
+	inner := paddingBoxRect(outerBounds, borderW)
 	if !inner.Contains(pt) {
 		return false
 	}
-	radii := resolvedRadii(rs, dir)
 	if !hasPositiveRadius(radii) {
 		return true
 	}
 	if borderW == ([4]float32{}) {
 		return pointInRoundedRect(inner, radii, pt)
 	}
-	outerRadii := scene.NormalizeRadii(toSceneRect(n.bounds), radii)
+	outerRadii := scene.NormalizeRadii(toSceneRect(outerBounds), radii)
 	top, right, bottom, left := float64(borderW[0]), float64(borderW[1]), float64(borderW[2]), float64(borderW[3])
-	sx := float64(n.bounds.X) + left
-	sy := float64(n.bounds.Y) + top
-	ex := float64(n.bounds.X) + float64(n.bounds.Width) - right
-	ey := float64(n.bounds.Y) + float64(n.bounds.Height) - bottom
+	sx := float64(outerBounds.X) + left
+	sy := float64(outerBounds.Y) + top
+	ex := float64(outerBounds.X) + float64(outerBounds.Width) - right
+	ey := float64(outerBounds.Y) + float64(outerBounds.Height) - bottom
 	px, py := float64(pt.X), float64(pt.Y)
 	r0, r1, r2, r3 := float64(outerRadii[0]), float64(outerRadii[1]), float64(outerRadii[2]), float64(outerRadii[3])
 
@@ -219,4 +215,10 @@ func hitInnerClip(n *RenderNode, pt Point) bool {
 	}
 	rxBL, ryBL := r3-left, r3-bottom
 	return insideCornerEllipse(sx-px+rxBL, py-ey+ryBL, rxBL, ryBL)
+}
+
+func hitInnerClip(n *RenderNode, pt Point) bool {
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	return pointInInsetRoundedClip(n.bounds, resolvedBorderWidths(rs, dir), resolvedRadii(rs, dir), pt)
 }

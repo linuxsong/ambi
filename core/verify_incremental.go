@@ -657,6 +657,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.presentedScale = mainTree.presentedScale
 	refTree.presented.appTheme = mainTree.presented.appTheme
 	refTree.presented.pendingSync = mainTree.presented.pendingSync
+	refTree.verifyScrollbarAutoHide = treeScrollbarAutoHide(mainTree)
 	mainRoot := mainTree.rootNode()
 	if mainRoot == nil {
 		return refTree
@@ -748,6 +749,23 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	}
 	refTree.root = refRoot.id
 	refTree.verifyMainToRef = idMap
+	if mainTree.win != nil {
+		if h := mainTree.win.scroll.hover; h.target.nodeID.Valid() {
+			if rid, ok := idMap[h.target.nodeID]; ok {
+				h.target.nodeID = rid
+				refTree.verifyScrollbarHover = h
+			}
+		}
+		if d := mainTree.win.scroll.drag; d.active() {
+			if rid, ok := idMap[d.target.nodeID]; ok {
+				d.target.nodeID = rid
+				refTree.verifyScrollbarDrag = d
+			}
+		}
+		if preID := mainTree.win.scroll.preInterruptTarget; preID.Valid() {
+			refTree.verifyPreInterruptTarget = idMap[preID]
+		}
+	}
 	for _, gp := range gkPairs {
 		var dstOvID NodeID
 		if gp.overlayID != 0 {
@@ -956,26 +974,32 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		if sc.scroll != nil {
 			src := sc.scroll
 			dc.scroll = &scrollCold{
-				controller:      src.controller,
-				onScroll:        src.onScroll,
-				axis:            src.axis,
-				chain:           src.chain,
-				scrollbarX:      src.scrollbarX,
-				scrollbarY:      src.scrollbarY,
-				stickToBottom:   src.stickToBottom,
-				contentLayoutID: invalidLayoutID,
-				offset:          src.offset,
-				min:             src.min,
-				max:             src.max,
-				viewport:        src.viewport,
-				contentSize:     src.contentSize,
-				canScrollX:      src.canScrollX,
-				canScrollY:      src.canScrollY,
-				hasPrevMax:      src.hasPrevMax,
-				prevMaxY:        src.prevMaxY,
-				prevOffset:      src.prevOffset,
-				prevScale:       src.prevScale,
-				hasPrevOffset:   src.hasPrevOffset,
+				controller:           src.controller,
+				onScroll:             src.onScroll,
+				axis:                 src.axis,
+				chain:                src.chain,
+				scrollbarX:           src.scrollbarX,
+				scrollbarY:           src.scrollbarY,
+				stickToBottom:        src.stickToBottom,
+				contentLayoutID:      invalidLayoutID,
+				offset:               src.offset,
+				min:                  src.min,
+				max:                  src.max,
+				viewport:             src.viewport,
+				contentSize:          src.contentSize,
+				canScrollX:           src.canScrollX,
+				canScrollY:           src.canScrollY,
+				hasPrevMax:           src.hasPrevMax,
+				prevMaxY:             src.prevMaxY,
+				prevOffset:           src.prevOffset,
+				prevScale:            src.prevScale,
+				hasPrevOffset:        src.hasPrevOffset,
+				scrollbar:            src.scrollbar,
+				scrollbarRelease:     src.scrollbarRelease,
+				flashPending:         src.flashPending,
+				flashAcceptedAt:      src.flashAcceptedAt,
+				lastPaintedOffset:    src.lastPaintedOffset,
+				hasLastPaintedOffset: src.hasLastPaintedOffset,
 			}
 		}
 	}
@@ -1008,21 +1032,65 @@ func cloneEachMap(src map[eachSlotKey]*eachState, dstCold *nodeCold, idMap map[N
 	dstCold.eachMap = dstMap
 }
 
+func seedVerifyScrollbarState(refPipe *framePipeline, scrollbarNow time.Time) {
+	sb := &refPipe.scrollbar
+	sb.verifyScrollbarNow = scrollbarNow
+	sb.hasVerifyScrollbarNow = true
+	if sb.drawableAxes == nil {
+		sb.drawableAxes = make(map[NodeID]uint8)
+	} else {
+		clear(sb.drawableAxes)
+	}
+	sb.pendingFlashScrollIDs = sb.pendingFlashScrollIDs[:0]
+	sb.verifyPendingReleaseIDs = sb.verifyPendingReleaseIDs[:0]
+	if refPipe.tree == nil {
+		return
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if sc := n.scrollCold(); sc != nil {
+			var mask uint8
+			if sc.scrollbar[scrollbarHorizontal].wasDrawable {
+				mask |= 1 << uint8(scrollbarHorizontal)
+			}
+			if sc.scrollbar[scrollbarVertical].wasDrawable {
+				mask |= 1 << uint8(scrollbarVertical)
+			}
+			if mask != 0 {
+				sb.drawableAxes[n.id] = mask
+			}
+			if sc.flashPending {
+				sb.pendingFlashScrollIDs = append(sb.pendingFlashScrollIDs, n.id)
+			}
+			if sc.scrollbarRelease[scrollbarHorizontal].hasReleasedAt || sc.scrollbarRelease[scrollbarVertical].hasReleasedAt {
+				sb.verifyPendingReleaseIDs = append(sb.verifyPendingReleaseIDs, n.id)
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(refPipe.tree.rootNode())
+}
+
 func (p *framePipeline) verifyFrameAgainstOracle(
 	rootEl Element,
 	width, height, scale float32,
-	now time.Time,
+	now, scrollbarNow time.Time,
 	refTree *treeStore,
 	tape *verifyBuildTape,
 	skipPaint bool,
 ) (err error) {
-	return p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, now, refTree, tape, skipPaint, nil)
+	return p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, now, scrollbarNow, refTree, tape, skipPaint, nil)
 }
 
 func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	rootEl Element,
 	width, height, scale float32,
-	now time.Time,
+	now, scrollbarNow time.Time,
 	refTree *treeStore,
 	tape *verifyBuildTape,
 	skipPaint bool,
@@ -1034,6 +1102,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	app := p.tree.app
 	scale = normalizeScale(scale)
 	refPipe := newVerifyFramePipeline(refTree, p.fonts)
+	seedVerifyScrollbarState(refPipe, scrollbarNow)
 	refPipe.now = now
 	refPipe.viewWidth = width
 	refPipe.viewHeight = height
@@ -1311,6 +1380,15 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		return err
 	}
 	if err := compareCanvasDelayWakes(mainTree.anim.delayWakes, refPipe.verifyCanvasDelayWakes, mainToRef); err != nil {
+		return err
+	}
+	if err := compareScrollbarAnimIDs(mainTree.anim.scrollbarIDs, refPipe.scrollbar.verifyAnimIDs, mainToRef); err != nil {
+		return err
+	}
+	if err := compareScrollbarAutoHideTimer(mainPipe, refPipe, mainToRef); err != nil {
+		return err
+	}
+	if err := comparePresentedScrollbars(&mainPipe.render, &refPipe.render, mainToRef); err != nil {
 		return err
 	}
 	if refPipe.oracle != nil && refPipe.oracle.canvasRecordingEnabled && (refPipe.oracle.tape == nil || !refPipe.oracle.tape.canvasDidPaint) {
@@ -2006,6 +2084,131 @@ func compareNodeScroll(path string, mn, rn *RenderNode) error {
 		return mismatchf("%s scrollCold runtime mismatch: main=(off=%+v min=%+v max=%+v vp=%+v cs=%+v prev=%+v/%v/%v) ref=(off=%+v min=%+v max=%+v vp=%+v cs=%+v prev=%+v/%v/%v)",
 			path, ms.offset, ms.min, ms.max, ms.viewport, ms.contentSize, ms.prevOffset, ms.prevScale, ms.hasPrevOffset,
 			rs.offset, rs.min, rs.max, rs.viewport, rs.contentSize, rs.prevOffset, rs.prevScale, rs.hasPrevOffset)
+	}
+	if ms.flashPending != rs.flashPending ||
+		!ms.flashAcceptedAt.Equal(rs.flashAcceptedAt) ||
+		ms.lastPaintedOffset != rs.lastPaintedOffset ||
+		ms.hasLastPaintedOffset != rs.hasLastPaintedOffset {
+		return mismatchf("%s scrollCold scrollbar flash/offset mismatch: main=(flash=%v/%v lastOff=%+v/%v) ref=(flash=%v/%v lastOff=%+v/%v)",
+			path, ms.flashPending, ms.flashAcceptedAt, ms.lastPaintedOffset, ms.hasLastPaintedOffset,
+			rs.flashPending, rs.flashAcceptedAt, rs.lastPaintedOffset, rs.hasLastPaintedOffset)
+	}
+	for ax := range scrollbarAxis(2) {
+		if !scrollbarAxisStateEqual(ms.scrollbar[ax], rs.scrollbar[ax]) {
+			return mismatchf("%s scrollbar[%d] state mismatch: main=%+v ref=%+v", path, ax, ms.scrollbar[ax], rs.scrollbar[ax])
+		}
+		if !scrollbarReleaseEqual(ms.scrollbarRelease[ax], rs.scrollbarRelease[ax]) {
+			return mismatchf("%s scrollbarRelease[%d] mismatch: main=%+v ref=%+v", path, ax, ms.scrollbarRelease[ax], rs.scrollbarRelease[ax])
+		}
+	}
+	return nil
+}
+
+func oracleRectEqual(a, b Rect) bool {
+	return float32Equal(a.X, b.X) && float32Equal(a.Y, b.Y) &&
+		float32Equal(a.Width, b.Width) && float32Equal(a.Height, b.Height)
+}
+
+func scrollbarAxisStateEqual(a, b scrollbarAxisState) bool {
+	return a.phase == b.phase &&
+		a.fadeStart.Equal(b.fadeStart) &&
+		a.fadeEnd.Equal(b.fadeEnd) &&
+		float32Equal(a.fadeFrom, b.fadeFrom) &&
+		a.deadline.Equal(b.deadline) &&
+		a.hasDeadline == b.hasDeadline &&
+		float32Equal(a.lastOpacity, b.lastOpacity) &&
+		a.wasDrawable == b.wasDrawable &&
+		a.wasHeld == b.wasHeld
+}
+
+func scrollbarReleaseEqual(a, b scrollbarReleasePending) bool {
+	return a.hasReleasedAt == b.hasReleasedAt && a.at.Equal(b.at)
+}
+
+func compareScrollbarAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
+	if len(mainIDs) != len(refIDs) {
+		return mismatchf("scrollbar anim IDs len mismatch: main=%d ref=%d", len(mainIDs), len(refIDs))
+	}
+	for mid := range mainIDs {
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("scrollbar anim ID %d missing in mainToRef", mid)
+		}
+		if _, found := refIDs[rid]; !found {
+			return mismatchf("scrollbar anim ID main=%d mapped=%d missing in ref", mid, rid)
+		}
+	}
+	return nil
+}
+
+func compareScrollbarAutoHideTimer(mainPipe, refPipe *framePipeline, mainToRef map[NodeID]NodeID) error {
+	if mainPipe.win == nil {
+		return nil
+	}
+	mainTracked := mainPipe.win.scroll.autoHideTracked
+	refTracked := refPipe.scrollbar.verifyAutoHideTracked
+	if len(mainTracked) != len(refTracked) {
+		return mismatchf("scrollbar autoHideTracked len mismatch: main=%d ref=%d", len(mainTracked), len(refTracked))
+	}
+	for _, mid := range mainTracked {
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("scrollbar autoHideTracked ID %d missing in mainToRef", mid)
+		}
+		if _, found := refTracked[rid]; !found {
+			return mismatchf("scrollbar autoHideTracked ID main=%d mapped=%d missing in ref", mid, rid)
+		}
+	}
+	mainDL, mainHas := mainPipe.win.timers.hasScrollbarIdleTimerAt()
+	if !windowScrollbarAutoHideActive(mainPipe.win) {
+		if mainHas {
+			return mismatchf("inactive/non-autoHide window retained scrollbar timer at %v", mainDL)
+		}
+		return nil
+	}
+	refDL, refHas := refPipe.scrollbar.verifyEarliestDL, refPipe.scrollbar.verifyHasEarliestDL
+	if mainHas != refHas {
+		return mismatchf("scrollbar idle timer presence mismatch: main=%v(%v) ref=%v(%v)", mainHas, mainDL, refHas, refDL)
+	}
+	if mainHas && !mainDL.Equal(refDL) {
+		return mismatchf("scrollbar idle timer deadline mismatch: main=%v ref=%v", mainDL, refDL)
+	}
+	return nil
+}
+
+func comparePresentedScrollbars(mainRB, refRB *renderBridge, mainToRef map[NodeID]NodeID) error {
+	ms := mainRB.presentedScrollbars()
+	rs := refRB.presentedScrollbars()
+	if ms.paintSeq != rs.paintSeq || !oracleRectEqual(ms.unionHit, rs.unionHit) {
+		return mismatchf("presentedScrollbarSnapshot header mismatch: main=(seq=%d union=%+v) ref=(seq=%d union=%+v)",
+			ms.paintSeq, ms.unionHit, rs.paintSeq, rs.unionHit)
+	}
+	if len(ms.axes) != len(rs.axes) || len(ms.occluders) != len(rs.occluders) || len(ms.clips) != len(rs.clips) {
+		return mismatchf("presentedScrollbarSnapshot lens mismatch: main=(%d,%d,%d) ref=(%d,%d,%d)",
+			len(ms.axes), len(ms.occluders), len(ms.clips), len(rs.axes), len(rs.occluders), len(rs.clips))
+	}
+	for i := range ms.axes {
+		ma, ra := ms.axes[i], rs.axes[i]
+		rid, ok := mainToRef[ma.nodeID]
+		if !ok || rid != ra.nodeID || ma.axis != ra.axis || ma.paintOrder != ra.paintOrder ||
+			!oracleRectEqual(ma.winHitRect, ra.winHitRect) || !oracleRectEqual(ma.winThumbRect, ra.winThumbRect) ||
+			ma.clipStart != ra.clipStart || ma.clipCount != ra.clipCount {
+			return mismatchf("presentedScrollbarAxis[%d] mismatch: main=%+v (mapped=%d) ref=%+v", i, ma, rid, ra)
+		}
+	}
+	for i := range ms.occluders {
+		mo, ro := ms.occluders[i], rs.occluders[i]
+		if mo.paintOrder != ro.paintOrder || !oracleRectEqual(mo.winBounds, ro.winBounds) ||
+			!float32Array4Equal(mo.radii, ro.radii) || mo.clipStart != ro.clipStart || mo.clipCount != ro.clipCount {
+			return mismatchf("presentedScrollbarOccluder[%d] mismatch: main=%+v ref=%+v", i, mo, ro)
+		}
+	}
+	for i := range ms.clips {
+		mc, rc := ms.clips[i], rs.clips[i]
+		if !oracleRectEqual(mc.winBounds, rc.winBounds) ||
+			!float32Array4Equal(mc.borderW, rc.borderW) || !float32Array4Equal(mc.radii, rc.radii) {
+			return mismatchf("presentedScrollbarClip[%d] mismatch: main=%+v ref=%+v", i, mc, rc)
+		}
 	}
 	return nil
 }

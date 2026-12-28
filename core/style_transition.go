@@ -1155,6 +1155,10 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 	switch st.publishStage {
 	case publishStagePaintStaged:
 		p.render.swap()
+		if !p.verifyOnly {
+			p.scrollbar.lastPaintNow = p.now
+			p.scrollbar.hasLastPaintNow = true
+		}
 		p.render.hasPresented = true
 		p.counters.Paints++
 		p.commitCanvasPaintTx()

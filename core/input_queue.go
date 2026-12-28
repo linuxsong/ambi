@@ -325,8 +325,30 @@ func (r *inputRouter) triggerPendingOverflow() {
 	r.wakeIfNeeded(true)
 }
 
+// tryCoalesceTrailingPointerMove performs O(1) tail coalescing for consecutive
+// PointerMove events that share the same discrete stream key (PointerID, Type,
+// Modifiers, Eraser) without crossing any discrete or non-pointer input boundary.
+func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
+	if ev.kind != inputKindPointer || ev.pointer.Phase != PointerMove || !r.hasPendingInputs() {
+		return false
+	}
+	tail := &r.queue.events[len(r.queue.events)-1]
+	if tail.kind != inputKindPointer || tail.pointer.Phase != PointerMove {
+		return false
+	}
+	a, b := tail.pointer, ev.pointer
+	if a.PointerID != b.PointerID || a.Type != b.Type || a.Modifiers != b.Modifiers || a.Eraser != b.Eraser {
+		return false
+	}
+	*tail = ev
+	return true
+}
+
 func (r *inputRouter) enqueuePendingInput(ev pendingInput) {
 	if r.queue.overflow {
+		return
+	}
+	if r.tryCoalesceTrailingPointerMove(ev) {
 		return
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
@@ -466,6 +488,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
+		w.scroll.preInterruptTarget = 0
 		if completed {
 			if w.app != nil {
 				w.app.flushOverflowStateWakes()
@@ -486,6 +509,9 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		completed = true
 		return false
 	}
+	if in.kind == inputKindPointer && in.pointer.Phase == PointerDown {
+		r.preInterruptPresentedScrollbarScroll(in.pointer)
+	}
 	if !w.hasLogicalWorkForDiscreteFlush() {
 		completed = true
 		return true
@@ -495,6 +521,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		r.flush.phase = flushRunning
 		defer func() {
 			r.flush.phase = flushDraining
+			w.scroll.preInterruptTarget = 0
 		}()
 		w.pipeline.executeFramePipeline(w.app, true)
 	})
@@ -518,7 +545,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 		t.editableNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
-		w.hasPendingScrollWork() ||
+		w.hasPendingLogicalScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true
@@ -688,7 +715,11 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.recomputePrimaryTouchActive()
 
 	needWake := false
-	if r.tree() != nil {
+	t := r.tree()
+	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
+		needWake = true
+	}
+	if t != nil {
 		for _, id := range oldHover {
 			if r.clearHoverFlag(id) {
 				needWake = true

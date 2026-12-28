@@ -937,52 +937,56 @@ type textFieldHostEntry struct {
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app                     *App
-	win                     *Window
-	arena                   nodeArena
-	layout                  *layout.Tree
-	root                    NodeID
-	rootSub                 *nodeSubscriber
-	globalKeys              map[scopedGlobalKey]NodeID
-	overlays                []NodeID
-	overlayHostCount        int
-	nextOverlayOpenSeq      uint64
-	activeModalID           NodeID
-	refs                    map[*Ref]NodeID
-	scrollControllers       map[*ScrollController]NodeID
-	textFieldHosts          map[*TextFieldState]textFieldHostEntry
-	overflowRowIDs          []NodeID
-	overflowStates          map[*OverflowState]NodeID
-	overflowSlotScratch     []overflowSlotMeta
-	editableNodeCount       int
-	textLinkCount           int
-	editableNeedsResolve    bool
-	presentedScale          float32
-	verifyWindowActive      bool
-	verifySourceTree        *treeStore
-	verifyMainToRef         map[NodeID]NodeID
-	verifyFocusVisible      bool
-	verifyInsets            WindowInsets
-	verifyMotionMode        platform.MotionMode
-	verifyMotionEpoch       motionEpochState
-	postFrameReconcileDirty []postFrameReconcileEntry
-	postFrameRootDirty      bool
-	ids                     idIndex
-	sem                     semExportState
-	observers               observerTreeState
-	themeDep                *sourceCore
-	layoutDirDep            *sourceCore
-	defaultEnvDeps          map[uint32]*sourceCore
-	nodeErrors              []error
-	fullDirtySeq            uint64
-	windowDir               LayoutDirection
-	allowDuplicateIDs       bool
-	actionsDirty            bool
-	anim                    animClockState
-	presented               presentedStyleState
-	styleTx                 *styleFrameTx
-	leafMeasureHook         func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode         func(*scene.Scene, *RenderNode)
+	app                      *App
+	win                      *Window
+	arena                    nodeArena
+	layout                   *layout.Tree
+	root                     NodeID
+	rootSub                  *nodeSubscriber
+	globalKeys               map[scopedGlobalKey]NodeID
+	overlays                 []NodeID
+	overlayHostCount         int
+	nextOverlayOpenSeq       uint64
+	activeModalID            NodeID
+	refs                     map[*Ref]NodeID
+	scrollControllers        map[*ScrollController]NodeID
+	textFieldHosts           map[*TextFieldState]textFieldHostEntry
+	overflowRowIDs           []NodeID
+	overflowStates           map[*OverflowState]NodeID
+	overflowSlotScratch      []overflowSlotMeta
+	editableNodeCount        int
+	textLinkCount            int
+	editableNeedsResolve     bool
+	presentedScale           float32
+	verifyWindowActive       bool
+	verifySourceTree         *treeStore
+	verifyMainToRef          map[NodeID]NodeID
+	verifyFocusVisible       bool
+	verifyInsets             WindowInsets
+	verifyMotionMode         platform.MotionMode
+	verifyMotionEpoch        motionEpochState
+	verifyScrollbarAutoHide  bool
+	verifyScrollbarHover     scrollbarHoverState
+	verifyScrollbarDrag      scrollbarDragState
+	verifyPreInterruptTarget NodeID
+	postFrameReconcileDirty  []postFrameReconcileEntry
+	postFrameRootDirty       bool
+	ids                      idIndex
+	sem                      semExportState
+	observers                observerTreeState
+	themeDep                 *sourceCore
+	layoutDirDep             *sourceCore
+	defaultEnvDeps           map[uint32]*sourceCore
+	nodeErrors               []error
+	fullDirtySeq             uint64
+	windowDir                LayoutDirection
+	allowDuplicateIDs        bool
+	actionsDirty             bool
+	anim                     animClockState
+	presented                presentedStyleState
+	styleTx                  *styleFrameTx
+	leafMeasureHook          func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode          func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {

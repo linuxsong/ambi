@@ -1786,11 +1786,15 @@ func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement
 	childPrevTheme := prevNodePresentedTheme(t, node, nodePrevTheme)
 	sc := node.ensureScrollCold()
 	axisChanged := sc.axis != elem.spec.Axis
+	normNewX := normalizeScrollbarVisibility(elem.spec.ScrollbarX)
+	normNewY := normalizeScrollbarVisibility(elem.spec.ScrollbarY)
+	visChanged := normalizeScrollbarVisibility(sc.scrollbarX) != normNewX ||
+		normalizeScrollbarVisibility(sc.scrollbarY) != normNewY
 	sc.axis = elem.spec.Axis
 	sc.controller = elem.spec.Controller
 	sc.chain = elem.spec.Chain
-	sc.scrollbarX = elem.spec.ScrollbarX
-	sc.scrollbarY = elem.spec.ScrollbarY
+	sc.scrollbarX = normNewX
+	sc.scrollbarY = normNewY
 	sc.stickToBottom = elem.spec.StickToBottom
 	sc.onScroll = elem.spec.OnScroll
 	st.recordSeenScrollController(elem.spec.Controller, node.id)
@@ -1798,6 +1802,8 @@ func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if axisChanged {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	} else if visChanged {
+		t.markDirty(node, dirtyPaint)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	childCx := childCxForNode(rc.cx, node)

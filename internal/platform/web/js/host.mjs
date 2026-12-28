@@ -471,6 +471,13 @@ function isEscapeKey(ev) {
   return ev?.key === "Escape" || ev?.key === "Esc" || ev?.code === "Escape";
 }
 
+function relayEscapeKey(ev) {
+  if (typeof ev?.code === "string" && ev.code !== "") {
+    return ev.code;
+  }
+  return isEscapeKey(ev) ? "Escape" : "";
+}
+
 function isClipboardShortcut(ev, letter) {
   return ((letter === "c" || letter === "v" || letter === "x") && !ev.shiftKey) ||
     (letter === "v" && Boolean(ev.shiftKey));
@@ -3272,7 +3279,17 @@ export function createHostController(env = {}) {
   }
 
   function mountRelayBar(rec, labelText, retryThunk) {
-    if (isFileHostStopped() || !doc || typeof doc.createElement !== "function") {
+    if (isFileHostStopped() || pageSuspended || rec.cancelMode !== "none") {
+      pendingDialogs.delete(rec.reqID);
+      if (!isFileHostStopped()) {
+        replyFileDialog(rec.reqID, rec.kind, FILE_ERR_ABORTED);
+        if (!pageSuspended && rec.cancelMode === "all") {
+          restoreFocusIfOnBody();
+        }
+      }
+      return;
+    }
+    if (!doc || typeof doc.createElement !== "function") {
       pendingDialogs.delete(rec.reqID);
       replyFileDialog(rec.reqID, rec.kind, FILE_ERR_UNAVAILABLE);
       return;
@@ -3350,8 +3367,9 @@ export function createHostController(env = {}) {
     pendingDialogs.delete(rec.reqID);
     physicalChooserOpen = false;
     if (!isFileHostStopped()) {
-      const payload = rec.canceled ? {} : extra;
-      replyFileDialog(rec.reqID, rec.kind, rec.canceled ? FILE_ERR_ABORTED : errCode, payload);
+      const canceled = rec.cancelMode === "all";
+      const payload = canceled ? {} : extra;
+      replyFileDialog(rec.reqID, rec.kind, canceled ? FILE_ERR_ABORTED : errCode, payload);
       restoreFocusIfOnBody();
     }
   }
@@ -3434,6 +3452,7 @@ export function createHostController(env = {}) {
       }
       pendingDialogs.delete(rec.reqID);
       replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+      restoreFocusIfOnBody();
     }
   }
 
@@ -3445,12 +3464,12 @@ export function createHostController(env = {}) {
       const types = buildFSATypes(rec.opts.fsaSuffixes);
       if (types) pickerOpts.types = types;
       const handles = await win.showOpenFilePicker(pickerOpts);
-      if (rec.canceled || isFileHostStopped()) {
+      if (rec.cancelMode === "all" || isFileHostStopped()) {
         finishNativeDialog(rec, FILE_ERR_ABORTED);
         return;
       }
       const files = await Promise.all(handles.map((h) => h.getFile()));
-      if (rec.canceled || isFileHostStopped()) {
+      if (rec.cancelMode === "all" || isFileHostStopped()) {
         finishNativeDialog(rec, FILE_ERR_ABORTED);
         return;
       }
@@ -3458,7 +3477,7 @@ export function createHostController(env = {}) {
     } catch (err) {
       cleanupInputChooser(rec);
       physicalChooserOpen = false;
-      if (rec.canceled || isFileHostStopped()) {
+      if (rec.cancelMode === "all" || isFileHostStopped()) {
         pendingDialogs.delete(rec.reqID);
         if (!isFileHostStopped()) replyFileDialog(rec.reqID, "open", FILE_ERR_ABORTED);
         restoreFocusIfOnBody();
@@ -3494,7 +3513,7 @@ export function createHostController(env = {}) {
       reqID: msg.reqID,
       kind: "open",
       opts: msg,
-      canceled: false,
+      cancelMode: "none",
       retried: false,
       phase: "init",
       activeInput: null,
@@ -3511,7 +3530,7 @@ export function createHostController(env = {}) {
   function registerFallbackWriter(rec, suggestedName) {
     if (hostWriters.size >= MAX_FILE_HANDLES) {
       pendingDialogs.delete(rec.reqID);
-      replyFileDialog(rec.reqID, "save", FILE_ERR_UNAVAILABLE);
+      replyFileDialog(rec.reqID, "save", FILE_ERR_DATA_TOO_LARGE);
       return;
     }
     hostWriters.set(rec.reqID, {
@@ -3540,12 +3559,12 @@ export function createHostController(env = {}) {
         if (types) pickerOpts.types = types;
       }
       const handle = await win.showSaveFilePicker(pickerOpts);
-      if (rec.canceled || isFileHostStopped()) {
+      if (rec.cancelMode === "all" || isFileHostStopped()) {
         finishNativeDialog(rec, FILE_ERR_ABORTED);
         return;
       }
       if (hostWriters.size >= MAX_FILE_HANDLES) {
-        finishNativeDialog(rec, FILE_ERR_UNAVAILABLE);
+        finishNativeDialog(rec, FILE_ERR_DATA_TOO_LARGE);
         return;
       }
       const saveName = typeof handle?.name === "string" && handle.name ? handle.name : suggestedName;
@@ -3564,7 +3583,7 @@ export function createHostController(env = {}) {
       finishNativeDialog(rec, FILE_ERR_NONE, { saveName, saveMIME: "" });
     } catch (err) {
       physicalChooserOpen = false;
-      if (rec.canceled || isFileHostStopped()) {
+      if (rec.cancelMode === "all" || isFileHostStopped()) {
         pendingDialogs.delete(rec.reqID);
         if (!isFileHostStopped()) replyFileDialog(rec.reqID, "save", FILE_ERR_ABORTED);
         restoreFocusIfOnBody();
@@ -3601,7 +3620,7 @@ export function createHostController(env = {}) {
       reqID: msg.reqID,
       kind: "save",
       opts: msg,
-      canceled: false,
+      cancelMode: "none",
       retried: false,
       phase: "init",
       activeInput: null,
@@ -3622,8 +3641,11 @@ export function createHostController(env = {}) {
       dismissRelayBar(FILE_ERR_ABORTED, !relayOnly);
       return;
     }
-    if (relayOnly) return;
-    rec.canceled = true;
+    if (relayOnly) {
+      if (rec.cancelMode === "none") rec.cancelMode = "relay";
+      return;
+    }
+    rec.cancelMode = "all";
   }
 
   function releaseFallbackBytes(n) {
@@ -3959,7 +3981,7 @@ export function createHostController(env = {}) {
   function releaseAllFileResourcesSync() {
     unmountRelayBar(false);
     for (const rec of Array.from(pendingDialogs.values())) {
-      rec.canceled = true;
+      rec.cancelMode = "all";
       cleanupInputChooser(rec);
       pendingDialogs.delete(rec.reqID);
     }
@@ -4480,18 +4502,18 @@ export function createHostController(env = {}) {
     }
     const composingEscape = isComposingKey(ev) || Boolean(textBridge?.isComposing());
     if (!isFileHostStopped() && !pageSuspended && !composingEscape) {
-      if (kdCode !== "" && suppressedRelayEscapeCodes.has(kdCode)) {
+      const escKey = relayEscapeKey(ev);
+      if (escKey !== "" && suppressedRelayEscapeCodes.has(escKey)) {
         if (ev?.repeat) {
           if (typeof ev.preventDefault === "function") ev.preventDefault();
           return;
         }
         // Prior keyup was lost; allow this fresh non-repeat press through.
-        suppressedRelayEscapeCodes.delete(kdCode);
+        suppressedRelayEscapeCodes.delete(escKey);
       }
       if (relayBar !== null && isEscapeKey(ev)) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
-        const escCode = kdCode !== "" ? kdCode : "Escape";
-        suppressedRelayEscapeCodes.add(escCode);
+        suppressedRelayEscapeCodes.add(escKey);
         dismissRelayBar(FILE_ERR_USER_CANCEL);
         return;
       }
@@ -4551,7 +4573,8 @@ export function createHostController(env = {}) {
     if (upCode !== "" && suppressedSentinelCodes.delete(upCode)) {
       return;
     }
-    if (upCode !== "" && suppressedRelayEscapeCodes.delete(upCode)) {
+    const escKey = relayEscapeKey(ev);
+    if (escKey !== "" && suppressedRelayEscapeCodes.delete(escKey)) {
       return;
     }
     if (!canHandleKeyboard(ev)) return;

@@ -287,6 +287,8 @@ type AccessibilityNode struct {
 	Live                    uint8
 	LiveAtomic              bool
 	ActiveDescendantID      string
+	LabelledBy              []string
+	DescribedBy             []string
 	Expanded                *bool
 	HasPopup                uint8
 	Level                   int
@@ -326,4 +328,74 @@ type ClipboardDataDTO struct {
 	Files     []ClipboardFileDTO
 	Custom    map[string][]byte
 	Sensitive bool
+}
+
+// AppIdentityDTO carries an immutable application identity across the internal
+// headless bridge seam.
+type AppIdentityDTO struct {
+	ID      string
+	Name    string
+	Version string
+}
+
+// SecondInstancePayload carries forwarded arguments and activation metadata
+// from a secondary application instance (1:1 mirror of singleinstance.ForwardPayload).
+type SecondInstancePayload struct {
+	Arguments        []string
+	WorkingDirectory string
+	URL              string
+	ActivationToken  string
+}
+
+// NotificationActionDTO is a pure-value bridge mirror of a notification action.
+type NotificationActionDTO struct {
+	ID                   string
+	Label                string
+	TextInputPlaceholder string
+	Destructive          bool
+}
+
+// NotificationDTO is a pure-value bridge mirror of an active headless notification.
+type NotificationDTO struct {
+	ID           string
+	Title        string
+	Body         string
+	Subtitle     string
+	Group        string
+	Urgency      uint8
+	Presentation uint8
+	Silent       bool
+	Sound        string
+	Icon         image.Image
+	Actions      []NotificationActionDTO
+}
+
+// NotificationResponseDTO is a pure-value bridge mirror of a notification interaction.
+type NotificationResponseDTO struct {
+	ID        string
+	ActionID  string
+	InputText string
+	Dismissed bool
+}
+
+// OpenedTargetDTO is a pure-value bridge mirror of an outbound shell or share
+// request recorded in headless mode (strictly 4 fields, no Anchor).
+type OpenedTargetDTO struct {
+	Kind string
+	URL  string
+	Path string
+	Data ClipboardDataDTO
+}
+
+// ActivationEventDTO is a pure-value bridge mirror of an inbound activation event.
+type ActivationEventDTO struct {
+	Kind              uint8
+	HasVisibleWindows bool
+	Files             []any
+	URL               string
+	Notification      *NotificationResponseDTO
+	ShortcutID        string
+	Arguments         []string
+	WorkingDirectory  string
+	ActivationToken   string
 }

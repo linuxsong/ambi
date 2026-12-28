@@ -137,6 +137,18 @@ func (h *dummyHeadless) PerformAction(string, string, string) bool {
 	h.performCalls++
 	return h.performOK
 }
+func (h *dummyHeadless) SetShareSupport(uint8)                            {}
+func (h *dummyHeadless) OpenedTargets() []OpenedTargetDTO                 { return nil }
+func (h *dummyHeadless) ClearOpenedTargets()                              {}
+func (h *dummyHeadless) Activate(ActivationEventDTO) bool                 { return false }
+func (h *dummyHeadless) Notifications() []NotificationDTO                 { return nil }
+func (h *dummyHeadless) ClearNotifications()                              {}
+func (h *dummyHeadless) ClickNotification(string)                         {}
+func (h *dummyHeadless) TriggerNotificationAction(string, string, string) {}
+func (h *dummyHeadless) DismissNotificationEvent(string)                  {}
+func (h *dummyHeadless) SetPermissionStatus(uint8, uint8)                 {}
+func (h *dummyHeadless) SetPermissionRequestResult(uint8, uint8)          {}
+func (h *dummyHeadless) PermissionSettingsOpened() []uint8                { return nil }
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -642,5 +654,86 @@ func TestStdlibOnlyImports(t *testing.T) {
 	}
 	if parsed == 0 {
 		t.Fatal("expected at least one Go file")
+	}
+}
+
+type dummyActivationApp struct {
+	result bool
+	got    SecondInstancePayload
+}
+
+type dummyActivationHandle struct {
+	dummyAppHandle
+	owner *dummyActivationApp
+}
+
+func (h *dummyActivationHandle) DeliverSecondInstance(payload SecondInstancePayload) bool {
+	h.owner.got = payload
+	return h.owner.result
+}
+
+func TestDeliverSecondInstance(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	type typedNilApp struct{}
+	var nilTypedHandle *dummyActivationHandle
+
+	Register(Extractor{
+		AppBridge: func(app any) AppHandle {
+			switch v := app.(type) {
+			case *dummyApp:
+				return &dummyAppHandle{app: v}
+			case *dummyActivationApp:
+				return &dummyActivationHandle{owner: v}
+			case *typedNilApp:
+				return nilTypedHandle
+			default:
+				return nil
+			}
+		},
+		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+			return &dummyHeadless{cfg: cfg}
+		},
+	})
+
+	payload := SecondInstancePayload{
+		Arguments:        []string{"--open", "doc.md"},
+		WorkingDirectory: "/work/dir",
+		URL:              "myapp://open?a=1 b\x00c",
+		ActivationToken:  "tok-123",
+	}
+
+	// 1. untyped nil returns false.
+	if DeliverSecondInstance(nil, payload) {
+		t.Fatal("DeliverSecondInstance(nil) = true, want false")
+	}
+
+	// 2. typed-nil ActivationBridge returned by AppBridge returns false without panic.
+	if DeliverSecondInstance(&typedNilApp{}, payload) {
+		t.Fatal("DeliverSecondInstance(typed-nil ActivationBridge) = true, want false")
+	}
+
+	// 3. AppHandle not implementing ActivationBridge returns false.
+	if DeliverSecondInstance(&dummyApp{name: "plain"}, payload) {
+		t.Fatal("DeliverSecondInstance(plain AppHandle) = true, want false")
+	}
+
+	// 4. Implementing ActivationBridge returning true receives exact 4 fields verbatim.
+	actOK := &dummyActivationApp{result: true}
+	if !DeliverSecondInstance(actOK, payload) {
+		t.Fatal("DeliverSecondInstance(actOK) = false, want true")
+	}
+	if len(actOK.got.Arguments) != 2 || actOK.got.Arguments[0] != "--open" || actOK.got.Arguments[1] != "doc.md" ||
+		actOK.got.WorkingDirectory != payload.WorkingDirectory ||
+		actOK.got.URL != payload.URL ||
+		actOK.got.ActivationToken != payload.ActivationToken {
+		t.Fatalf("DeliverSecondInstance payload mismatch: got %+v, want %+v", actOK.got, payload)
+	}
+
+	// 5. Implementing ActivationBridge returning false propagates false.
+	actReject := &dummyActivationApp{result: false}
+	if DeliverSecondInstance(actReject, payload) {
+		t.Fatal("DeliverSecondInstance(actReject) = true, want false")
 	}
 }

@@ -1473,6 +1473,15 @@ type AXNode struct {
 	// collection (List, Tree, or Table rows). The target can live in an
 	// anchored layer or among the collection's realized children.
 	ActiveDescendantID string
+	// LabelledByIDs and DescribedByIDs carry exported semantic IDs (explicit or
+	// process-local anonymous AX aliases) naming or describing this node.
+	LabelledByIDs  []string
+	DescribedByIDs []string
+	// LabelFromRelation and DescFromRelation report whether Label or Description
+	// was derived one-hop from LabelledByIDs or DescribedByIDs rather than an
+	// explicit scalar or intrinsic text fallback.
+	LabelFromRelation bool
+	DescFromRelation  bool
 	// Expanded is a tree item's or disclosure's state (nil: neither);
 	// Level a tree item's depth from 1 (0: none); Index a row's position
 	// from 0 or a menu radio item's position in its group, and Count a

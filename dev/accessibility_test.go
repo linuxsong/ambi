@@ -364,3 +364,57 @@ func TestHeadlessAccessibilityAllEnumMappings(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadlessAccessibilityRelationsProjection(t *testing.T) {
+	t.Parallel()
+
+	// Compile-time sentinel locking public dev.AccessibilityNode fields (D4475 #1 / D4478).
+	var check dev.AccessibilityNode
+	lockFields := func(_, _ *[]string) {}
+	lockFields(&check.LabelledBy, &check.DescribedBy)
+
+	explicitLbl, anonLbl, descRef := core.NewRef(), core.NewRef(), core.NewRef()
+	root := core.Column(
+		core.Text("Email").ID("email-lbl").Ref(explicitLbl),
+		core.Text("Work").Ref(anonLbl),
+		core.Text("Required field").Ref(descRef),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleTextField).LabelledBy(explicitLbl, anonLbl).DescribedBy(descRef).Build(),
+			core.Div().ID("email-input"),
+		),
+	)
+	h := dev.NewHeadless(root, dev.WithSize(400, 300), dev.WithVerifyIncremental(true))
+	defer h.Close()
+
+	ax := h.AccessibilityTree()
+	if ax == nil {
+		t.Fatal("expected non-nil AccessibilityTree")
+	}
+	field := ax.Find("email-input")
+	if field == nil {
+		t.Fatal("missing email-input")
+	}
+	if len(field.LabelledBy) != 2 || field.LabelledBy[0] != "email-lbl" || len(field.DescribedBy) != 1 {
+		t.Fatalf("unexpected relation slices: labelledBy=%v describedBy=%v", field.LabelledBy, field.DescribedBy)
+	}
+	// Every exported ID (explicit and opaque AX alias) resolves via AccessibilityNode.Find.
+	for _, id := range field.LabelledBy {
+		if ax.Find(id) == nil {
+			t.Fatalf("AccessibilityTree.Find(%q) returned nil for LabelledBy target", id)
+		}
+	}
+	for _, id := range field.DescribedBy {
+		if ax.Find(id) == nil {
+			t.Fatalf("AccessibilityTree.Find(%q) returned nil for DescribedBy target", id)
+		}
+	}
+	if field.Label != "Email Work" || field.Description != "Required field" {
+		t.Fatalf("unexpected derived text: label=%q desc=%q", field.Label, field.Description)
+	}
+	// Mutating returned slice must not pollute internal snapshot.
+	orig := field.LabelledBy[0]
+	field.LabelledBy[0] = "MUTATED"
+	if got := h.AccessibilityTree().Find("email-input").LabelledBy[0]; got != orig {
+		t.Fatalf("AccessibilityTree.LabelledBy mutation leaked: got %q, want %q", got, orig)
+	}
+}

@@ -114,6 +114,29 @@ func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 	return true
 }
 
+// postExternalIfAliveAndCondWithDrop atomically checks app liveness, optional
+// window liveness, and an optional lock-free allow predicate under a.postMu
+// before enqueuing. allow MUST NOT acquire any lock or invoke user code.
+func (a *App) postExternalIfAliveAndCondWithDrop(win *Window, allow func() bool, fn func(), onDrop func()) bool {
+	a.postMu.Lock()
+	if a.lifeState != appAlive || (win != nil && win.async.closedAtomic.Load()) || (allow != nil && !allow()) {
+		a.postMu.Unlock()
+		return false
+	}
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+		win:    win,
+		fn:     fn,
+		onDrop: onDrop,
+	})
+	a.postMu.Unlock()
+	a.signalExtWake()
+	return true
+}
+
+func (a *App) postExternalIfAliveWithDrop(fn func(), onDrop func()) bool {
+	return a.postExternalIfAliveAndCondWithDrop(nil, nil, fn, onDrop)
+}
+
 func (a *App) postExternal(fn func()) bool {
 	return a.postExternalWithDrop(fn, nil)
 }
@@ -250,7 +273,15 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 	return nil
 }
 
-var _ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
+var (
+	_ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
+	_ corebridge.ActivationBridge          = (*appBridgeHandle)(nil)
+)
+
+// Caller corebridge.DeliverSecondInstance guarantees h != nil && h.app != nil.
+func (h *appBridgeHandle) DeliverSecondInstance(payload corebridge.SecondInstancePayload) bool {
+	return h.app.deliverSecondInstance(payload)
+}
 
 func (h *appBridgeHandle) HasOffscreenRasterizerFactory() bool {
 	if h == nil || h.app == nil {
@@ -516,14 +547,38 @@ func (a *App) runExternalPostItem(item extPostItem) {
 	item.win.runScopedCallback(item.slot, item.ownerNodeID, item.cxFn)
 }
 
+const maxPostCloseExternalDrainRounds = 64
+
+func (a *App) hasDrainableAppExternalPosts() bool {
+	if !a.canAcceptWindow() || len(a.windows) > 0 || a.isVerifyReadOnly() {
+		return false
+	}
+	a.postMu.Lock()
+	hasMore := !a.extPosts.draining && len(a.extPosts.queue) > 0
+	a.postMu.Unlock()
+	return hasMore
+}
+
 func (a *App) drainExternalPosts() {
 	if a == nil {
 		return
 	}
+	hadWindows := len(a.windows) > 0
+	if !a.drainExternalPostsOnce() || !hadWindows {
+		return
+	}
+	for range maxPostCloseExternalDrainRounds {
+		if !a.hasDrainableAppExternalPosts() || !a.drainExternalPostsOnce() {
+			return
+		}
+	}
+}
+
+func (a *App) drainExternalPostsOnce() (completed bool) {
 	a.postMu.Lock()
 	if a.lifeState == appClosed || a.extPosts.draining || len(a.extPosts.queue) == 0 {
 		a.postMu.Unlock()
-		return
+		return false
 	}
 	a.extPosts.drainBatch = a.extPosts.queue
 	a.extPosts.queue = nil
@@ -534,7 +589,6 @@ func (a *App) drainExternalPosts() {
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
 
-	completed := false
 	abortedByClose := false
 	defer func() {
 		panicking := !completed && !abortedByClose
@@ -557,13 +611,13 @@ func (a *App) drainExternalPosts() {
 		select {
 		case <-a.closedCh:
 			abortedByClose = true
-			return
+			return false
 		default:
 		}
 		item, ok := a.popNextDrainExternalItem()
 		if !ok {
 			completed = true
-			return
+			return true
 		}
 		if item.win != nil && (item.win.closed || item.win.async.closedAtomic.Load()) {
 			if pv := a.runSingleDropCallback(item); pv != nil {
@@ -726,21 +780,15 @@ func (a *App) finishCloseApp(firstPanic any) {
 	defer popActiveUIApp(tok)
 
 	a.offscreenRasterFactory = nil
+	firstPanic = mergePanic(firstPanic, a.abortSystemServicesOnClose())
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
-			w.pendingInsets = nil
-			w.cursor.resetOnClose()
-			_, _ = w.clearEnvValuesSilent()
-			w.closeCanvasResources()
-			firstPanic = mergePanic(firstPanic, callRecover(w.closeScreenshot))
-			w.timers.closeAll()
-			w.async.cancelAllTasks()
-			if w.pipeline != nil && w.pipeline.tree != nil {
-				_ = w.pipeline.tree.unbindOverflowStatesForClose()
-			}
+			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))
 		}
 	}
-	a.clipboard.closeAll(a)
+	firstPanic = mergePanic(firstPanic, callRecover(func() {
+		a.clipboard.closeAll(a)
+	}))
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any
@@ -750,6 +798,37 @@ func (a *App) finishCloseApp(firstPanic any) {
 	if finalPanic := mergePanic(mergePanic(firstPanic, dropPanic), hookPanic); finalPanic != nil {
 		panic(finalPanic)
 	}
+}
+
+func closeWindowResourcesCollectPanic(w *Window) any {
+	w.pendingInsets = nil
+	w.cursor.resetOnClose()
+	var merged any
+	merged = mergePanic(merged, callRecover(func() { _, _ = w.clearEnvValuesSilent() }))
+	merged = mergePanic(merged, callRecover(w.closeCanvasResources))
+	merged = mergePanic(merged, callRecover(w.closeScreenshot))
+	merged = mergePanic(merged, callRecover(w.timers.closeAll))
+	merged = mergePanic(merged, callRecover(w.async.cancelAllTasks))
+	if w.pipeline != nil && w.pipeline.tree != nil {
+		merged = mergePanic(merged, callRecover(func() {
+			_ = w.pipeline.tree.unbindOverflowStatesForClose()
+		}))
+	}
+	return merged
+}
+
+func (a *App) closeBareWindowCollectPanic(w *Window) any {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	var merged any
+	merged = mergePanic(merged, callRecover(func() { a.cancelSystemOpsByWindow(w, true) }))
+	merged = mergePanic(merged, closeWindowResourcesCollectPanic(w))
+	var dropped []extPostItem
+	merged = mergePanic(merged, callRecover(func() { dropped = a.closeWindowExternalPosts(w) }))
+	merged = mergePanic(merged, a.runDropCallbacksCollectPanic(dropped))
+	return merged
 }
 
 func (a *App) closeApp() {
@@ -780,6 +859,10 @@ func (a *App) closeApp() {
 	defer popActiveUIApp(tok)
 
 	var firstPanic any
+	defer func() {
+		firstPanic = mergePanic(firstPanic, recover())
+		a.deferOrFinishCloseApp(firstPanic)
+	}()
 	for _, w := range slices.Clone(a.windows) {
 		if w == nil {
 			continue
@@ -788,20 +871,8 @@ func (a *App) closeApp() {
 			firstPanic = mergePanic(firstPanic, callRecover(w.closeSelf))
 			continue
 		}
-		if !w.closed {
-			w.closed = true
-			w.pendingInsets = nil
-			w.cursor.resetOnClose()
-			_, _ = w.clearEnvValuesSilent()
-			w.closeCanvasResources()
-			firstPanic = mergePanic(firstPanic, callRecover(w.closeScreenshot))
-			w.timers.closeAll()
-			w.async.cancelAllTasks()
-			dropped := a.closeWindowExternalPosts(w)
-			firstPanic = mergePanic(firstPanic, a.runDropCallbacksCollectPanic(dropped))
-		}
+		firstPanic = mergePanic(firstPanic, a.closeBareWindowCollectPanic(w))
 	}
-	a.deferOrFinishCloseApp(firstPanic)
 }
 
 func (a *App) isSameGoroutineAsCreator() bool {

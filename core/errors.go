@@ -196,6 +196,17 @@ func (a *App) recordAppError(err error) {
 	a.dispatchError(err)
 }
 
+// recordAsyncServiceError records and dispatches a non-nil async service error
+// on the UI thread while the App is live and not in VerifyReadOnly mode.
+// Callers guarantee a != nil && err != nil.
+func (a *App) recordAsyncServiceError(err error) {
+	if !a.canAcceptWindow() || a.isVerifyReadOnly() {
+		return
+	}
+	a.errLedger.record(err)
+	a.dispatchError(err)
+}
+
 func (w *Window) reportWindowError(err error) {
 	if w == nil || err == nil || w.closed {
 		return

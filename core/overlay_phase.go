@@ -3206,6 +3206,8 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 		children = overlayContentChildren(ovNode)
 	}
 	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, ovNode)
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	m := sc.Mark()

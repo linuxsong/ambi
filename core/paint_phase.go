@@ -475,6 +475,8 @@ type paintCanvasTxMark struct {
 	sbPaintSeq            uint32
 	sbUnionHit            Rect
 	sbScrollShiftStackLen int
+	sbCurXF               scrollbarAffine2D
+	sbEffectDepth         int
 	sbRecordSnap          bool
 }
 
@@ -490,6 +492,8 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	p.scrollbar.commitLog = p.scrollbar.commitLog[:0]
 	p.scrollbar.animLog = p.scrollbar.animLog[:0]
 	p.scrollbar.trackedLog = p.scrollbar.trackedLog[:0]
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	p.scrollbar.recordSnap = false
@@ -521,6 +525,8 @@ func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
 		sbPaintSeq:            snap.paintSeq,
 		sbUnionHit:            snap.unionHit,
 		sbScrollShiftStackLen: len(p.scrollbar.scrollShiftStack),
+		sbCurXF:               p.scrollbar.curXF,
+		sbEffectDepth:         p.scrollbar.effectDepth,
 		sbRecordSnap:          p.scrollbar.recordSnap,
 	}
 }
@@ -991,6 +997,8 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
 	}
 	p.scrollbar.recordSnap = activeModalNode(p.tree) == nil
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
@@ -1067,6 +1075,8 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 		escTheme = baseTheme
 	}
 	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, escapeModal)
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	m := sc.Mark()
@@ -1143,6 +1153,12 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		if !validSceneTransform(staticXF) {
 			return
 		}
+	}
+	prevCurXF := p.scrollbar.curXF
+	prevEffectDepth := p.scrollbar.effectDepth
+	if effActive {
+		p.scrollbar.curXF = prevCurXF.concatEffect(effectOriginPoint(n), es, er)
+		p.scrollbar.effectDepth = prevEffectDepth + 1
 	}
 	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
 	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
@@ -1256,6 +1272,10 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	if enteredPrivate {
 		sc.EndPrivate()
 	}
+	if effActive {
+		p.scrollbar.curXF = prevCurXF
+		p.scrollbar.effectDepth = prevEffectDepth
+	}
 }
 
 func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
@@ -1270,8 +1290,11 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		return
 	}
 	prevShiftLen := len(p.scrollbar.scrollShiftStack)
-	p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
-	defer p.restoreScrollShiftLen(prevShiftLen)
+	prevCurXF := p.scrollbar.curXF
+	sh := scCold.presentedScrollShift(scale)
+	p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, sh)
+	p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
+	defer p.restoreScrollbarScrollState(prevShiftLen, prevCurXF)
 	snapX, snapY := scCold.snappedPhysicalShift(scale)
 	prevXF := sc.Transform()
 	if snapX != 0 || snapY != 0 {
@@ -1402,7 +1425,7 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	}()
 	if pushClip {
 		sc.PushClip(toSceneRect(clipRect))
-		p.pushPresentedRectClip(shiftLocalRectByAncestors(clipRect, p.scrollbar.scrollShiftStack))
+		p.pushPresentedRectClip(clipRect)
 	}
 	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx, false)
 	if pushClip {

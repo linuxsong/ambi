@@ -2176,6 +2176,15 @@ func compareScrollbarAutoHideTimer(mainPipe, refPipe *framePipeline, mainToRef m
 	return nil
 }
 
+func scrollbarAffine2DEqual(a, b scrollbarAffine2D) bool {
+	return float32Equal(a.a, b.a) &&
+		float32Equal(a.b, b.b) &&
+		float32Equal(a.c, b.c) &&
+		float32Equal(a.d, b.d) &&
+		float32Equal(a.tx, b.tx) &&
+		float32Equal(a.ty, b.ty)
+}
+
 func comparePresentedScrollbars(mainRB, refRB *renderBridge, mainToRef map[NodeID]NodeID) error {
 	ms := mainRB.presentedScrollbars()
 	rs := refRB.presentedScrollbars()
@@ -2192,21 +2201,24 @@ func comparePresentedScrollbars(mainRB, refRB *renderBridge, mainToRef map[NodeI
 		rid, ok := mainToRef[ma.nodeID]
 		if !ok || rid != ra.nodeID || ma.axis != ra.axis || ma.paintOrder != ra.paintOrder ||
 			!oracleRectEqual(ma.winHitRect, ra.winHitRect) || !oracleRectEqual(ma.winThumbRect, ra.winThumbRect) ||
-			ma.clipStart != ra.clipStart || ma.clipCount != ra.clipCount {
+			ma.clipStart != ra.clipStart || ma.clipCount != ra.clipCount ||
+			ma.hasXF != ra.hasXF || (ma.hasXF && !scrollbarAffine2DEqual(ma.invXF, ra.invXF)) {
 			return mismatchf("presentedScrollbarAxis[%d] mismatch: main=%+v (mapped=%d) ref=%+v", i, ma, rid, ra)
 		}
 	}
 	for i := range ms.occluders {
 		mo, ro := ms.occluders[i], rs.occluders[i]
 		if mo.paintOrder != ro.paintOrder || !oracleRectEqual(mo.winBounds, ro.winBounds) ||
-			!float32Array4Equal(mo.radii, ro.radii) || mo.clipStart != ro.clipStart || mo.clipCount != ro.clipCount {
+			!float32Array4Equal(mo.radii, ro.radii) || mo.clipStart != ro.clipStart || mo.clipCount != ro.clipCount ||
+			mo.hasXF != ro.hasXF || (mo.hasXF && !scrollbarAffine2DEqual(mo.invXF, ro.invXF)) {
 			return mismatchf("presentedScrollbarOccluder[%d] mismatch: main=%+v ref=%+v", i, mo, ro)
 		}
 	}
 	for i := range ms.clips {
 		mc, rc := ms.clips[i], rs.clips[i]
 		if !oracleRectEqual(mc.winBounds, rc.winBounds) ||
-			!float32Array4Equal(mc.borderW, rc.borderW) || !float32Array4Equal(mc.radii, rc.radii) {
+			!float32Array4Equal(mc.borderW, rc.borderW) || !float32Array4Equal(mc.radii, rc.radii) ||
+			mc.hasXF != rc.hasXF || (mc.hasXF && !scrollbarAffine2DEqual(mc.invXF, rc.invXF)) {
 			return mismatchf("presentedScrollbarClip[%d] mismatch: main=%+v ref=%+v", i, mc, rc)
 		}
 	}

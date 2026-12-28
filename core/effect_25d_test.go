@@ -697,3 +697,545 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 		}
 	})
 }
+
+func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("static_scale_and_cooldown_layer_paint_hit_hover_page_drag_and_private", func(t *testing.T) {
+		t.Parallel()
+		scaleState := NewState(float32(1.5))
+		boxRef := NewRef()
+		ctrl := NewScrollController()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					Div().Style(NewStyle().Width(100).Height(400).Build()),
+				).Ref(boxRef).ScrollController(ctrl).Private().Style(
+					NewStyle().MarginLeft(80).MarginTop(40).Width(100).Height(100).
+						Border(4, testRGB(0.2, 0.2, 0.2)).Radius(8).
+						OverflowYScroll().ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+						ScaleEffect(scaleState.Get(cx)).
+						Transition(100 * time.Millisecond).Ease(Linear).Build(),
+				),
+			).Style(NewStyle().Width(320).Height(200).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		verifyScaleInteraction := func(tag string, expectedScale float32) {
+			t.Helper()
+			box := resolveNodeByRef(hc, boxRef)
+			snap := hc.pipeline().render.presentedScrollbars()
+			if len(snap.axes) != 1 || !snap.axes[0].hasXF {
+				t.Fatalf("%s: expected 1 transformed scrollbar axis, got %+v", tag, snap.axes)
+			}
+			ax := snap.axes[0]
+			if _, ok := ax.invXF.apply(Point{X: 100, Y: 100}); !ok {
+				t.Fatalf("%s: invXF failed to apply", tag)
+			}
+			// Compute transformed window coordinates of thumb center and below-thumb track point.
+			localThumbCenter := Point{
+				X: ax.winThumbRect.X + ax.winThumbRect.Width*0.5,
+				Y: ax.winThumbRect.Y + ax.winThumbRect.Height*0.5,
+			}
+			winThumbCenter, ok := mapPointByEffect(box, expectedScale, 0, localThumbCenter)
+			if !ok {
+				t.Fatalf("%s: mapPointByEffect failed", tag)
+			}
+			if hit, hitOK := hitTestPresentedScrollbar(snap, winThumbCenter); !hitOK || hit.nodeID != box.id {
+				t.Fatalf("%s: hitTestPresentedScrollbar(%+v) = (%+v, %v), want node %d", tag, winThumbCenter, hit, hitOK, box.id)
+			}
+			// Hover on transformed thumb must resolve scrollbar hover target; untransformed far point must miss.
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseMove, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID),
+				PositionX: winThumbCenter.X, PositionY: winThumbCenter.Y,
+			})
+			if hc.win.scroll.hover.target.nodeID != box.id || hc.win.scroll.hover.target.axis != scrollbarVertical {
+				t.Fatalf("%s: hover target = %+v, want (%d, vertical)", tag, hc.win.scroll.hover.target, box.id)
+			}
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			// Click track below thumb to page down.
+			localTrackBelow := Point{
+				X: ax.winHitRect.X + ax.winHitRect.Width*0.5,
+				Y: ax.winHitRect.Y + ax.winHitRect.Height - 4,
+			}
+			winTrackBelow, _ := mapPointByEffect(box, expectedScale, 0, localTrackBelow)
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+				PositionX: winTrackBelow.X, PositionY: winTrackBelow.Y,
+			})
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+				PositionX: winTrackBelow.X, PositionY: winTrackBelow.Y,
+			})
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			if ctrl.Offset().Y <= 0 {
+				t.Fatalf("%s: expected track page click to scroll down, offset=%+v", tag, ctrl.Offset())
+			}
+
+			// Reset scroll to 0, then drag thumb by 30 screen px => 30/expectedScale local px.
+			hc.Run(func(any) { ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 0, ScrollOptions{}) })
+			hc.Settle()
+			assertVerifyClean(t, hc)
+			snap = hc.pipeline().render.presentedScrollbars()
+			ax = snap.axes[0]
+			localThumbCenter = Point{
+				X: ax.winThumbRect.X + ax.winThumbRect.Width*0.5,
+				Y: ax.winThumbRect.Y + ax.winThumbRect.Height*0.5,
+			}
+			winThumbCenter, _ = mapPointByEffect(box, expectedScale, 0, localThumbCenter)
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+				PositionX: winThumbCenter.X, PositionY: winThumbCenter.Y,
+			})
+			if hc.win.scroll.drag.mode != scrollbarDragThumb {
+				t.Fatalf("%s: expected scrollbarDragThumb on scaled thumb down, got mode=%v", tag, hc.win.scroll.drag.mode)
+			}
+			screenDeltaY := float32(30)
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseMove, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID),
+				PositionX: winThumbCenter.X, PositionY: winThumbCenter.Y + screenDeltaY,
+			})
+			hc.SendPointer(corebridge.PointerInput{
+				Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+				Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+				PositionX: winThumbCenter.X, PositionY: winThumbCenter.Y + screenDeltaY,
+			})
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			_, liveGeom, okLive := liveScrollbarAxisGeom(hc.liveTree(), box.id, scrollbarVertical, true)
+			if !okLive {
+				t.Fatalf("%s: liveScrollbarAxisGeom failed", tag)
+			}
+			sc := box.scrollCold()
+			wantOff := clampScrollAxis((screenDeltaY/expectedScale)*(sc.max.Y-sc.min.Y)/liveGeom.trackSpan, sc.min.Y, sc.max.Y)
+			if !approxFloat32(ctrl.Offset().Y, wantOff, 1.0) {
+				t.Fatalf("%s: scaled drag offset.Y = %v, want ~%v", tag, ctrl.Offset().Y, wantOff)
+			}
+		}
+
+		verifyScaleInteraction("static_scale_1.5", 1.5)
+
+		// Transition scale 1.5 -> 1.6 and stop inside 160ms PushLayer cooldown window.
+		scaleState.Set(1.6)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond) // transition settles; scaleCooldownEnd = now+160ms
+		hc.Advance(50 * time.Millisecond)  // inside cooldown -> PushLayer(Scale: 1.6)
+		assertVerifyClean(t, hc)
+		box := resolveNodeByRef(hc, boxRef)
+		if !hc.pipeline().paintScaleCooldownEnd(box).After(hc.pipeline().now) {
+			t.Fatal("expected box to be inside 160ms scale layer cooldown window")
+		}
+		verifyScaleInteraction("cooldown_layer_1.6", 1.6)
+	})
+
+	t.Run("rotation_90deg_vertical_and_horizontal_drag_maps_orthogonal_screen_motion", func(t *testing.T) {
+		t.Parallel()
+		boxRef := NewRef()
+		ctrl := NewScrollController()
+		rot90 := float32(math.Pi / 2)
+
+		hc := newAnimManualHeadless(t, Div(
+			Div(
+				Div().Style(NewStyle().Width(300).Height(300).MinWidth(300).MinHeight(300).Build()),
+			).Ref(boxRef).ScrollController(ctrl).Style(
+				NewStyle().MarginLeft(110).MarginTop(60).Width(100).Height(80).
+					OverflowScroll().
+					ScrollbarVisibilityX(ScrollbarVisibilityVisible).
+					ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+					RotationEffect(rot90).Build(),
+			),
+		).Style(NewStyle().Width(320).Height(200).Build()), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		snap := hc.pipeline().render.presentedScrollbars()
+		if len(snap.axes) != 2 {
+			t.Fatalf("expected 2 axes (vertical + horizontal), got %d", len(snap.axes))
+		}
+		var vAx, hAx presentedScrollbarAxis
+		for _, ax := range snap.axes {
+			if ax.axis == scrollbarVertical {
+				vAx = ax
+			} else {
+				hAx = ax
+			}
+		}
+
+		// Vertical thumb: under +90deg CW rotation, local +Y maps to screen -X.
+		vLocalCenter := Point{X: vAx.winThumbRect.X + vAx.winThumbRect.Width*0.5, Y: vAx.winThumbRect.Y + vAx.winThumbRect.Height*0.5}
+		vWinCenter, _ := mapPointByEffect(box, 1, rot90, vLocalCenter)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: vWinCenter.X, PositionY: vWinCenter.Y,
+		})
+		if hc.win.scroll.drag.mode != scrollbarDragThumb || hc.win.scroll.drag.target.axis != scrollbarVertical {
+			t.Fatalf("expected vertical thumb drag under 90deg rotation, got %+v", hc.win.scroll.drag)
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseMove, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID),
+			PositionX: vWinCenter.X - 25, PositionY: vWinCenter.Y,
+		})
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: vWinCenter.X - 25, PositionY: vWinCenter.Y,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if ctrl.Offset().Y <= 20 {
+			t.Fatalf("90deg rotated vertical drag along screen -X failed: offset.Y=%v", ctrl.Offset().Y)
+		}
+
+		// Horizontal track page + thumb drag: under +90deg CW rotation, local +X maps to screen +Y.
+		hLocalTrackRight := Point{X: hAx.winHitRect.X + hAx.winHitRect.Width - 4, Y: hAx.winHitRect.Y + hAx.winHitRect.Height*0.5}
+		hWinTrackRight, _ := mapPointByEffect(box, 1, rot90, hLocalTrackRight)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: hWinTrackRight.X, PositionY: hWinTrackRight.Y,
+		})
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: hWinTrackRight.X, PositionY: hWinTrackRight.Y,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if ctrl.Offset().X <= 0 {
+			t.Fatalf("90deg rotated horizontal track page failed: offset.X=%v", ctrl.Offset().X)
+		}
+
+		// Reset X to 0 and drag horizontal thumb along screen +Y.
+		hc.Run(func(any) { ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 0, ScrollOptions{}) })
+		hc.Settle()
+		snap = hc.pipeline().render.presentedScrollbars()
+		for _, ax := range snap.axes {
+			if ax.axis == scrollbarHorizontal {
+				hAx = ax
+			}
+		}
+		hLocalCenter := Point{X: hAx.winThumbRect.X + hAx.winThumbRect.Width*0.5, Y: hAx.winThumbRect.Y + hAx.winThumbRect.Height*0.5}
+		hWinCenter, _ := mapPointByEffect(box, 1, rot90, hLocalCenter)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: hWinCenter.X, PositionY: hWinCenter.Y,
+		})
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseMove, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID),
+			PositionX: hWinCenter.X, PositionY: hWinCenter.Y + 20,
+		})
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: hWinCenter.X, PositionY: hWinCenter.Y + 20,
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if ctrl.Offset().X <= 20 {
+			t.Fatalf("90deg rotated horizontal thumb drag along screen +Y failed: offset.X=%v", ctrl.Offset().X)
+		}
+	})
+
+	t.Run("transformed_occluder_zero_opacity_25d_and_degenerate_scale0", func(t *testing.T) {
+		t.Parallel()
+		boxRef := NewRef()
+		mode := NewState(0) // 0: opaque 2.5D occluder, 1: opacity-0 2.5D occluder w/ clipped scrollable child, 2: opacity-0 ScaleEffect(0)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			var overlayBox Element
+			switch mode.Get(cx) {
+			case 0:
+				overlayBox = Div().Style(
+					NewStyle().Absolute().Left(85).Top(10).Width(30).Height(30).
+						Background(testRGB(0.8, 0.2, 0.2)).
+						ScaleEffect(1.5).RotationEffect(0.25).Build(),
+				)
+			case 1:
+				overlayBox = Div(
+					Div(
+						Div().Style(NewStyle().Width(40).Height(80).Build()),
+					).Style(NewStyle().Width(30).Height(30).OverflowYScroll().Radius(4).Build()),
+				).Style(
+					NewStyle().Absolute().Left(85).Top(10).Width(30).Height(30).
+						Opacity(0).ScaleEffect(1.5).Build(),
+				)
+			default:
+				overlayBox = Div().Style(
+					NewStyle().Absolute().Left(85).Top(10).Width(30).Height(30).
+						Opacity(0).ScaleEffect(0).Build(),
+				)
+			}
+			return Div(
+				Div(
+					Div().Style(NewStyle().Width(100).Height(400).Build()),
+				).Ref(boxRef).Style(
+					NewStyle().Width(100).Height(100).OverflowYScroll().ScrollbarVisibilityY(ScrollbarVisibilityVisible).Build(),
+				),
+				overlayBox,
+			).Style(NewStyle().Width(200).Height(150).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Scrollbar vertical track is at x=[90,100], y=[0,100].
+		coveredPt := Point{X: 95, Y: 25}
+		uncoveredPt := Point{X: 95, Y: 85}
+
+		// Mode 0: opaque transformed occluder covers (95,25) but leaves (95,85) open.
+		snap := hc.pipeline().render.presentedScrollbars()
+		if _, ok := hitTestPresentedScrollbar(snap, coveredPt); ok {
+			t.Fatal("opaque 2.5D occluder must block scrollbar hit at covered point")
+		}
+		if _, ok := hitTestPresentedScrollbar(snap, uncoveredPt); !ok {
+			t.Fatal("scrollbar must remain hittable outside 2.5D occluder")
+		}
+
+		// Mode 1: opacity-0 2.5D occluder still blocks (95,25) via recordZeroOpacityOccluders.
+		mode.Set(1)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		snap = hc.pipeline().render.presentedScrollbars()
+		if _, ok := hitTestPresentedScrollbar(snap, coveredPt); ok {
+			t.Fatal("opacity-0 2.5D occluder must block scrollbar hit at covered point")
+		}
+		if _, ok := hitTestPresentedScrollbar(snap, uncoveredPt); !ok {
+			t.Fatal("scrollbar must remain hittable outside opacity-0 2.5D occluder")
+		}
+
+		// Mode 2: opacity-0 ScaleEffect(0) degenerate node must NOT occlude scrollbar.
+		mode.Set(2)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		snap = hc.pipeline().render.presentedScrollbars()
+		if _, ok := hitTestPresentedScrollbar(snap, coveredPt); !ok {
+			t.Fatal("degenerate opacity-0 ScaleEffect(0) node must NOT block scrollbar hit")
+		}
+	})
+
+	t.Run("nested_scroll_cancelled_scale_overlay_fallback_and_midflight_scale0_cancel", func(t *testing.T) {
+		t.Parallel()
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		ovCtrl := NewScrollController()
+		innerRef := NewRef()
+		ovBoxRef := NewRef()
+		innerScale := NewState(float32(0.5)) // 2.0 * 0.5 == 1.0 linear product with non-zero origin offset
+		failFallback := NewState(false)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					Div().Style(NewStyle().Width(100).Height(30).Build()),
+					Div(
+						Div().Style(NewStyle().Width(80).Height(260).Build()),
+					).Ref(innerRef).ScrollController(innerCtrl).Style(
+						NewStyle().Width(80).Height(70).OverflowYScroll().
+							ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+							ScaleEffect(innerScale.Get(cx)).Build(),
+					),
+					Div().Style(NewStyle().Width(100).Height(120).Build()),
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Canvas(func(p *Painter) {
+								if failFallback.Get(p) {
+									panic(errors.New("scaled fallback paint panic"))
+								}
+								p.FillRect(0, 0, 10, 10, testRGB(0.2, 0.6, 0.2))
+							}).Style(NewStyle().Width(20).Height(20).Build())
+						},
+						func(_ error, _ func()) Element {
+							return Div(Text("fb")).Style(NewStyle().Width(20).Height(20).Build())
+						},
+					),
+				).ScrollController(outerCtrl).Style(
+					NewStyle().MarginLeft(40).MarginTop(20).Width(110).Height(90).
+						OverflowYScroll().ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+						ScaleEffect(2.0).Build(),
+				),
+				Overlay(OverlaySpec{
+					Content: func(*Cx) Element {
+						return Div(
+							Div().Style(NewStyle().Width(70).Height(240).Build()),
+						).Ref(ovBoxRef).ScrollController(ovCtrl).Style(
+							NewStyle().MarginLeft(200).MarginTop(30).Width(70).Height(70).
+								OverflowYScroll().ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+								ScaleEffect(1.3).Build(),
+						)
+					},
+				}),
+			).Style(NewStyle().Width(320).Height(200).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Scroll outer container so ancestor scroll shift + clip interact with inner 2.5D scrollbar.
+		hc.Run(func(any) {
+			outerCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 20, ScrollOptions{})
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Trigger ErrorBoundary fallback inside scaled ancestor to exercise pushPresentedRectClip under effectDepth > 0.
+		failFallback.Set(true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Verify overlay 2.5D scrollbar is recorded with hasXF and draggable.
+		ovBox := resolveNodeByRef(hc, ovBoxRef)
+		snap := hc.pipeline().render.presentedScrollbars()
+		var ovAx presentedScrollbarAxis
+		foundOv := false
+		for _, ax := range snap.axes {
+			if ax.nodeID == ovBox.id && ax.axis == scrollbarVertical {
+				ovAx = ax
+				foundOv = true
+				break
+			}
+		}
+		if !foundOv || !ovAx.hasXF {
+			t.Fatalf("expected transformed overlay scrollbar axis, got found=%v ax=%+v", foundOv, ovAx)
+		}
+
+		// Start dragging inner 2.5D scrollbar thumb, then degrade inner scale to 0 mid-flight -> PointerMove cancels drag.
+		inner := resolveNodeByRef(hc, innerRef)
+		var innerAx presentedScrollbarAxis
+		foundInner := false
+		for _, ax := range snap.axes {
+			if ax.nodeID == inner.id && ax.axis == scrollbarVertical {
+				innerAx = ax
+				foundInner = true
+				break
+			}
+		}
+		if !foundInner || !innerAx.hasXF {
+			t.Fatalf("expected inner 2.0*0.5 scrollbar axis with hasXF=true, got found=%v ax=%+v", foundInner, innerAx)
+		}
+		invOfInv, okInv := innerAx.invXF.invert()
+		if !okInv {
+			t.Fatal("innerAx.invXF must be invertible")
+		}
+		winPt, okPt := invOfInv.apply(Point{
+			X: innerAx.winThumbRect.X + innerAx.winThumbRect.Width*0.5,
+			Y: innerAx.winThumbRect.Y + innerAx.winThumbRect.Height*0.5,
+		})
+		if !okPt {
+			t.Fatal("failed to map inner thumb center to window coordinates")
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: winPt.X, PositionY: winPt.Y,
+		})
+		if hc.win.scroll.drag.mode != scrollbarDragThumb || hc.win.scroll.drag.target.nodeID != inner.id {
+			t.Fatalf("expected inner thumb drag active, got %+v", hc.win.scroll.drag)
+		}
+		// Degrade inner scale to 0 while dragging, commit frame (frame oracle clean),
+		// then move pointer so handleScrollbarDragMove cancels the drag cleanly.
+		innerScale.Set(0)
+		hc.Frame()
+		if err := hc.pipeline().lastVerifyErr; err != nil {
+			t.Fatalf("mid-flight scale=0 frame oracle failed: %v", err)
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseMove, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID),
+			PositionX: winPt.X, PositionY: winPt.Y + 15,
+		})
+		if hc.win.scroll.drag.active() {
+			t.Fatalf("expected mid-flight ScaleEffect(0) to cancel active scrollbar drag, still %+v", hc.win.scroll.drag)
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse,
+			Primary: true, PointerID: int(MousePointerID), Button: corebridge.PointerButtonPrimary,
+			PositionX: winPt.X, PositionY: winPt.Y + 15,
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+	})
+
+	t.Run("affine2d_singular_guards_and_oracle_xf_mismatch", func(t *testing.T) {
+		t.Parallel()
+		// Singular / NaN / Inf guards on scrollbarAffine2D.
+		if _, ok := (scrollbarAffine2D{}).invert(); ok {
+			t.Fatal("zero affine must fail invert")
+		}
+		if _, ok := (scrollbarAffine2D{a: float32(math.NaN()), d: 1}).invert(); ok {
+			t.Fatal("NaN affine must fail invert")
+		}
+		if _, ok := identityScrollbarAffine2D().apply(Point{X: float32(math.Inf(1)), Y: 0}); ok {
+			t.Fatal("Inf point must fail apply")
+		}
+		if _, ok := identityScrollbarAffine2D().mapRectAABB(Rect{}); ok {
+			t.Fatal("empty rect must fail mapRectAABB")
+		}
+		if pointInPresentedClip(presentedScrollbarClip{winBounds: Rect{Width: 10, Height: 10}, hasXF: true, invXF: scrollbarAffine2D{a: float32(math.Inf(1)), d: 1}}, Point{X: 1, Y: 1}) {
+			t.Fatal("non-finite invXF clip must fail closed")
+		}
+
+		// pushPresentedClipForNode / pushPresentedRectClip under effectDepth > 0:
+		// valid 2.5D records hasXF=true; singular curXF still pushes empty clip to preserve push/pop pairing.
+		_, _, pipe := newTestPipeline()
+		pipe.scrollbar.recordSnap = true
+		pipe.scrollbar.effectDepth = 1
+		pipe.scrollbar.curXF = identityScrollbarAffine2D().concatEffect(Point{X: 10, Y: 10}, 2, 0)
+		pipe.pushPresentedRectClip(Rect{X: 0, Y: 0, Width: 20, Height: 20})
+		if len(pipe.scrollbar.clipStack) != 1 || !pipe.scrollbar.clipStack[0].hasXF {
+			t.Fatalf("valid 2.5D pushPresentedRectClip = %+v, want 1 hasXF clip", pipe.scrollbar.clipStack)
+		}
+		pipe.popPresentedClip()
+		pipe.scrollbar.curXF = scrollbarAffine2D{} // singular
+		pipe.pushPresentedRectClip(Rect{X: 0, Y: 0, Width: 20, Height: 20})
+		pipe.pushPresentedClipForNode(&RenderNode{bounds: Rect{Width: 20, Height: 20}}, [4]float32{}, [4]float32{})
+		if len(pipe.scrollbar.clipStack) != 2 || pipe.scrollbar.clipStack[0].hasXF || pipe.scrollbar.clipStack[1].hasXF {
+			t.Fatalf("singular 2.5D clips must preserve push/pop pairing with empty fail-closed entries, got %+v", pipe.scrollbar.clipStack)
+		}
+		if pointInPresentedClip(pipe.scrollbar.clipStack[0], Point{X: 5, Y: 5}) {
+			t.Fatal("empty singular clip entry must fail closed")
+		}
+		pipe.popPresentedClip()
+		pipe.popPresentedClip()
+
+		// Verify comparePresentedScrollbars detects hasXF / invXF mismatches across axes, occluders, and clips.
+		rbA := newRenderBridge()
+		rbB := newRenderBridge()
+		idMap := map[NodeID]NodeID{1: 1}
+		aSnap := rbA.presentedScrollbars()
+		bSnap := rbB.presentedScrollbars()
+		aSnap.axes = []presentedScrollbarAxis{{nodeID: 1, hasXF: true, invXF: identityScrollbarAffine2D()}}
+		bSnap.axes = []presentedScrollbarAxis{{nodeID: 1, hasXF: false}}
+		if err := comparePresentedScrollbars(&rbA, &rbB, idMap); err == nil {
+			t.Fatal("expected axis hasXF mismatch")
+		}
+		bSnap.axes[0] = presentedScrollbarAxis{nodeID: 1, hasXF: true, invXF: scrollbarAffine2D{a: 2, d: 2}}
+		if err := comparePresentedScrollbars(&rbA, &rbB, idMap); err == nil {
+			t.Fatal("expected axis invXF mismatch")
+		}
+		bSnap.axes[0] = aSnap.axes[0]
+		aSnap.occluders = []presentedScrollbarOccluder{{hasXF: true, invXF: identityScrollbarAffine2D()}}
+		bSnap.occluders = []presentedScrollbarOccluder{{hasXF: true, invXF: scrollbarAffine2D{a: 2, d: 2}}}
+		if err := comparePresentedScrollbars(&rbA, &rbB, idMap); err == nil {
+			t.Fatal("expected occluder invXF mismatch")
+		}
+		bSnap.occluders[0] = aSnap.occluders[0]
+		aSnap.clips = []presentedScrollbarClip{{hasXF: true, invXF: identityScrollbarAffine2D()}}
+		bSnap.clips = []presentedScrollbarClip{{hasXF: true, invXF: scrollbarAffine2D{a: 2, d: 2}}}
+		if err := comparePresentedScrollbars(&rbA, &rbB, idMap); err == nil {
+			t.Fatal("expected clip invXF mismatch")
+		}
+	})
+}

@@ -133,18 +133,6 @@ func (d *Device) releaseBundlePayload(p bundleReleasePayload) {
 	d.releaseCOMObj(p.swapChain1)
 }
 
-func (d *Device) takeCompletedSwapchainCOMsIfOpenLocked(owner *swapchainBundle) (coms []uintptr, addedWG bool) {
-	if d.closeState.Load() != uint32(deviceOpen) {
-		return nil, false
-	}
-	d.extractCompletedSwapchainCOMsLocked(owner, &coms)
-	if len(coms) == 0 {
-		return nil, false
-	}
-	d.surfaceOpsWG.Add(1)
-	return coms, true
-}
-
 func (d *Device) releaseBackbufsFlushAndBundlesLocked(backbufCOMs []uintptr, bundles []bundleReleasePayload) {
 	if len(backbufCOMs) == 0 && len(bundles) == 0 {
 		return
@@ -734,12 +722,7 @@ func (d *Device) teardownSurface(h webgpu.Surface, release bool) {
 	s.configured = false
 	s.configGen++
 	d.detachCurrentTexLocked(s)
-	var coms []uintptr
-	if d.closeState.Load() == uint32(deviceOpen) {
-		d.extractCompletedSwapchainCOMsLocked(nil, &coms)
-	}
 	d.mu.Unlock()
-	d.releaseCOMSlice(coms)
 }
 
 func (d *Device) statusWhenInoperableLocked() webgpu.SurfaceStatus {
@@ -798,6 +781,19 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 	myGen := s.configGen
 	s.dxgiInFlight = true
 	b.refs++
+
+	var completedCOMs []uintptr
+	d.extractCompletedSwapchainCOMsLocked(b, &completedCOMs)
+	if len(completedCOMs) > 0 {
+		d.mu.Unlock()
+		d.releaseCOMSlice(completedCOMs)
+		d.mu.Lock()
+		if st, ok := d.checkPostWaitSurfaceStateLocked(s, b, myGen); !ok {
+			tex, ret := d.finishCurrentTextureLocked(s, b, 0, st)
+			d.mu.Unlock()
+			return tex, ret
+		}
+	}
 
 	if !b.waitableTokenHeld {
 		if st := d.waitForSurfaceTokenLocked(s, b, myGen); st != webgpu.SurfaceStatusOptimal {

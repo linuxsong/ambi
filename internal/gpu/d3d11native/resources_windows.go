@@ -508,7 +508,9 @@ func (d *Device) CreateTextureView(handle webgpu.Texture) webgpu.TextureView {
 	if tex.usage&webgpu.TextureUsageTextureBinding != 0 {
 		sd := d3d11ShaderResourceViewDesc{Format: tex.dxgiFormat, ViewDimension: d3d11SRVDimTexture2D, MipLevels: 1}
 		if hr := devCreateSRV(d.d3dDev, tex.d3dTex, &sd, &srv); int32(hr) < 0 || srv == 0 {
-			comRelease(rtv)
+			if rtv != 0 {
+				d.deferReleaseBundleCOMLocked(rtv, 0, tex.swapchain)
+			}
 			d.recordHRFault("CreateShaderResourceView", hr)
 			return 0
 		}
@@ -935,14 +937,8 @@ func (d *Device) ReleaseTexture(h webgpu.Texture) {
 		return
 	}
 	if tex, ok := obj.(*textureRes); ok && tex.ownerSurface != nil && !tex.detached {
-		owner := tex.swapchain
 		d.detachCurrentTexLocked(tex.ownerSurface)
-		coms, addedWG := d.takeCompletedSwapchainCOMsIfOpenLocked(owner)
 		d.mu.Unlock()
-		d.releaseCOMSlice(coms)
-		if addedWG {
-			d.surfaceOpsWG.Done()
-		}
 		return
 	}
 	delete(d.handles, uint64(h))
@@ -950,34 +946,7 @@ func (d *Device) ReleaseTexture(h webgpu.Texture) {
 	d.mu.Unlock()
 }
 
-func (d *Device) ReleaseTextureView(h webgpu.TextureView) {
-	if h == 0 {
-		return
-	}
-	d.mu.Lock()
-	d.reapCompletedLocked()
-	obj, ok := d.handles[uint64(h)]
-	if !ok {
-		d.mu.Unlock()
-		return
-	}
-	var owner *swapchainBundle
-	if v, ok := obj.(*textureViewRes); ok {
-		owner = v.swapchain
-	}
-	delete(d.handles, uint64(h))
-	d.releaseRefLocked(obj)
-	var coms []uintptr
-	var addedWG bool
-	if owner != nil {
-		coms, addedWG = d.takeCompletedSwapchainCOMsIfOpenLocked(owner)
-	}
-	d.mu.Unlock()
-	d.releaseCOMSlice(coms)
-	if addedWG {
-		d.surfaceOpsWG.Done()
-	}
-}
+func (d *Device) ReleaseTextureView(h webgpu.TextureView)         { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseSampler(h webgpu.Sampler)                 { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule)       { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseRenderPipeline(h webgpu.RenderPipeline)   { d.releaseHandle(uint64(h)) }

@@ -33,10 +33,12 @@ var (
 	procGetClientRect    = user32TestDLL.NewProc("GetClientRect")
 	procSendMessageW     = user32TestDLL.NewProc("SendMessageW")
 	procGetModuleHandleW = kernel32TestDLL.NewProc("GetModuleHandleW")
+	procRtlMoveMemory    = kernel32TestDLL.NewProc("RtlMoveMemory")
 
 	realWinClassOnce     sync.Once
 	realWinClassName     = windows.StringToUTF16Ptr("AmbiD3D11Stage3ATest")
 	realWinClassErr      error
+	realWinWndProc       uintptr
 	swapchainEverCreated atomic.Bool
 )
 
@@ -89,12 +91,29 @@ type testRealWindow struct {
 	menu uintptr
 }
 
+func testRealWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	if uint32(msg) == testWMDpiChanged && lParam != 0 {
+		var rc testWinRect
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&rc)), lParam, unsafe.Sizeof(rc))
+		_, _, _ = procSetWindowPos.Call(
+			hwnd, 0,
+			uintptr(rc.left), uintptr(rc.top),
+			uintptr(rc.right-rc.left), uintptr(rc.bottom-rc.top),
+			testSWPNoZOrder|testSWPNoActivate,
+		)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+	return ret
+}
+
 func ensureRealWindowClass(t *testing.T) uintptr {
 	t.Helper()
 	inst, _, _ := procGetModuleHandleW.Call(0)
 	realWinClassOnce.Do(func() {
+		realWinWndProc = windows.NewCallback(testRealWindowProc)
 		wc := testWndClassExW{
-			wndProc:   procDefWindowProcW.Addr(),
+			wndProc:   realWinWndProc,
 			instance:  inst,
 			className: realWinClassName,
 		}
@@ -551,11 +570,23 @@ func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {
 		if st := clearAndPresentFrame(t, dev, surf, 0.2, 0.3, 0.4); st != webgpu.SurfaceStatusOptimal {
 			t.Fatalf("initial Present = %v", st)
 		}
-		suggested := testWinRect{left: 0, top: 0, right: 192, bottom: 144}
+		oldW, oldH := win.clientSize()
+		if oldW != 128 || oldH != 96 {
+			t.Fatalf("initial clientSize = %dx%d, want 128x96", oldW, oldH)
+		}
+		suggested := &testWinRect{left: 0, top: 0, right: 192, bottom: 144}
 		wParam := uintptr((144 << 16) | 144)
-		_, _, _ = procSendMessageW.Call(win.hwnd, uintptr(testWMDpiChanged), wParam, uintptr(unsafe.Pointer(&suggested)))
+		_, _, _ = procSendMessageW.Call(win.hwnd, uintptr(testWMDpiChanged), wParam, uintptr(unsafe.Pointer(suggested)))
+		runtime.KeepAlive(suggested)
 		win.pump()
-		dev.ConfigureSurface(surf, defaultSurfaceCfg(uint32(suggested.right-suggested.left), uint32(suggested.bottom-suggested.top)))
+		newW, newH := win.clientSize()
+		if newW == oldW && newH == oldH {
+			t.Fatalf("WM_DPICHANGED did not resize client area: remained %dx%d", newW, newH)
+		}
+		if newW != 192 || newH != 144 {
+			t.Fatalf("post-WM_DPICHANGED clientSize = %dx%d, want 192x144", newW, newH)
+		}
+		dev.ConfigureSurface(surf, defaultSurfaceCfg(newW, newH))
 		if st := clearAndPresentFrame(t, dev, surf, 0.4, 0.7, 0.2); st != webgpu.SurfaceStatusOptimal {
 			t.Fatalf("post-WM_DPICHANGED Present = %v, want Optimal", st)
 		}

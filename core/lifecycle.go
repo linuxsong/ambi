@@ -458,7 +458,12 @@ func (p *framePipeline) shouldVerifyIncremental() bool {
 
 func (p *framePipeline) runIdleOracleCheck() {
 	preTree := clonePreFrameTree(p.tree)
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
+	now := p.oracleNow()
+	scrollbarNow := now
+	if p.scrollbar.hasLastPaintNow {
+		scrollbarNow = p.scrollbar.lastPaintNow
+	}
+	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -681,7 +686,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
 	}
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
+		scrollbarNow := p.now
+		if p.scrollbar.hasLastPaintNow {
+			scrollbarNow = p.scrollbar.lastPaintNow
+		}
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

@@ -604,7 +604,7 @@ func newVerifyTreeStore(app *App) *treeStore {
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
-		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindCanvas
+		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindCanvas || src.kind == kindPinnedRow
 	}
 	return c.hasSlotIndex ||
 		c.flowPath != 0 ||
@@ -629,7 +629,9 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.textLink != nil ||
 		src.kind == kindTextLink ||
 		c.scroll != nil ||
-		src.kind == kindScrollView
+		src.kind == kindScrollView ||
+		c.pinnedRow != nil ||
+		src.kind == kindPinnedRow
 }
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
@@ -672,6 +674,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		src *RenderNode
 		dst *RenderNode
 	}
+	var pinnedPairs []struct {
+		src *RenderNode
+		dst *RenderNode
+	}
 	var cloneNode func(src, parent *RenderNode) *RenderNode
 	cloneNode = func(src, parent *RenderNode) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
@@ -691,6 +697,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		if src.kind == kindOverflowRow {
 			refTree.overflowRowIDs = append(refTree.overflowRowIDs, dst.id)
+		}
+		if src.kind == kindPinnedRow {
+			refTree.pinnedRowIDs = append(refTree.pinnedRowIDs, dst.id)
 		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
@@ -719,6 +728,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 			if src.cold != nil && src.cold.overlay != nil {
 				overlayPairs = append(overlayPairs, struct {
+					src *RenderNode
+					dst *RenderNode
+				}{src: src, dst: dst})
+			}
+			if src.cold != nil && src.cold.pinnedRow != nil {
+				pinnedPairs = append(pinnedPairs, struct {
 					src *RenderNode
 					dst *RenderNode
 				}{src: src, dst: dst})
@@ -822,6 +837,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if srcOv.faultCloseID != 0 {
 			dstOv.faultCloseID = idMap[srcOv.faultCloseID]
 		}
+	}
+	for _, pair := range pinnedPairs {
+		remapClonedPinnedRow(pair.src.cold.pinnedRow, pair.dst.cold.pinnedRow, idMap)
+	}
+	if len(mainTree.migratedPrevOps) > 0 {
+		refTree.migratedPrevOps = cloneMigratedPrevOps(mainTree.migratedPrevOps, idMap)
 	}
 	return refTree
 }
@@ -964,9 +985,18 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				hasLastPaintedOffset: src.hasLastPaintedOffset,
 			}
 		}
+		if sc.pinnedRow != nil {
+			cp := *sc.pinnedRow
+			cp.prevProjection.ancExtra = nil
+			cp.inDirtyPrev = false
+			dc.pinnedRow = &cp
+		}
 	}
 	if src.kind == kindScrollView && dc.scroll == nil {
 		dc.scroll = newScrollCold()
+	}
+	if src.kind == kindPinnedRow && dc.pinnedRow == nil {
+		dc.pinnedRow = &pinnedRowCold{}
 	}
 	if (src.kind == kindFunc || src.kind == kindOverlay) && dc.buildSub == nil {
 		dc.buildSub = &nodeSubscriber{
@@ -975,6 +1005,45 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			state:  computedDirty,
 		}
 	}
+}
+
+func remapClonedPinnedRow(src, dst *pinnedRowCold, idMap map[NodeID]NodeID) {
+	if src == nil || dst == nil {
+		return
+	}
+	if src.sourceID != 0 {
+		dst.sourceID = idMap[src.sourceID]
+	}
+	if src.prevProjection.sourceID != 0 {
+		dst.prevProjection.sourceID = idMap[src.prevProjection.sourceID]
+	}
+	for idx := range int(src.prevProjection.ancCount) {
+		if oldID := src.prevProjection.ancInline[idx]; oldID != 0 {
+			dst.prevProjection.ancInline[idx] = idMap[oldID]
+		}
+	}
+	if len(src.prevProjection.ancExtra) > 0 {
+		dst.prevProjection.ancExtra = make([]NodeID, len(src.prevProjection.ancExtra))
+		for idx, oldID := range src.prevProjection.ancExtra {
+			if oldID != 0 {
+				dst.prevProjection.ancExtra[idx] = idMap[oldID]
+			}
+		}
+	}
+}
+
+func cloneMigratedPrevOps(src map[NodeID][]Point, idMap map[NodeID]NodeID) map[NodeID][]Point {
+	dst := make(map[NodeID][]Point, len(src))
+	for oldID, ops := range src {
+		newID, ok := idMap[oldID]
+		if !ok {
+			continue
+		}
+		cp := make([]Point, len(ops))
+		copy(cp, ops)
+		dst[newID] = cp
+	}
+	return dst
 }
 
 func cloneEachMap(src map[eachSlotKey]*eachState, dstCold *nodeCold, idMap map[NodeID]NodeID) {
@@ -1281,6 +1350,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareOverflowRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
 		return err
 	}
+	if err := comparePinnedRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
+		return err
+	}
 	if err := compareTextLinkCount(mainTree, refTree, mv); err != nil {
 		return err
 	}
@@ -1419,6 +1491,9 @@ func compareNodePairWithMode(
 	if err := compareNodeOverflow(path, mn, rn); err != nil {
 		return err
 	}
+	if err := compareNodePinnedRow(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
+		return err
+	}
 	if err := compareNodeSemantics(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
 		return err
 	}
@@ -1489,6 +1564,142 @@ func compareNodeOverflow(path string, mn, rn *RenderNode) error {
 	}
 	if !slices.Equal(mo.frameCollapsed, ro.frameCollapsed) {
 		return mismatchf("%s overflowCold frameCollapsed mismatch: main=%v ref=%v", path, mo.frameCollapsed, ro.frameCollapsed)
+	}
+	return nil
+}
+
+func comparePinnedRowIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	if len(mainTree.pinnedRowIDs) != len(refTree.pinnedRowIDs) {
+		return mismatchf("pinnedRowIDs len main=%d ref=%d", len(mainTree.pinnedRowIDs), len(refTree.pinnedRowIDs))
+	}
+	mainMapped := make(map[NodeID]struct{}, len(mainTree.pinnedRowIDs))
+	for i, mid := range mainTree.pinnedRowIDs {
+		mn := mainTree.arena.resolve(mid)
+		if mn == nil || mn.flags&flagDead != 0 || mn.kind != kindPinnedRow {
+			return mismatchf("pinnedRowIDs[%d] main=%d invalid live PinnedRow", i, mid)
+		}
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("pinnedRowIDs[%d] main=%d not present in live tree", i, mid)
+		}
+		if _, dup := mainMapped[rid]; dup {
+			return mismatchf("pinnedRowIDs[%d] duplicate main=%d mapped=%d", i, mid, rid)
+		}
+		mainMapped[rid] = struct{}{}
+	}
+	refSeen := make(map[NodeID]struct{}, len(refTree.pinnedRowIDs))
+	for i, rid := range refTree.pinnedRowIDs {
+		rn := refTree.arena.resolve(rid)
+		if rn == nil || rn.flags&flagDead != 0 || rn.kind != kindPinnedRow {
+			return mismatchf("pinnedRowIDs[%d] ref=%d invalid live PinnedRow", i, rid)
+		}
+		if _, dup := refSeen[rid]; dup {
+			return mismatchf("pinnedRowIDs[%d] duplicate ref=%d", i, rid)
+		}
+		refSeen[rid] = struct{}{}
+		if _, ok := mainMapped[rid]; !ok {
+			return mismatchf("pinnedRowIDs[%d] ref=%d missing from main mapping", i, rid)
+		}
+	}
+	liveCount := 0
+	for _, path := range mv.order {
+		if mv.entries[path].node.kind == kindPinnedRow {
+			liveCount++
+		}
+	}
+	if len(mainMapped) != liveCount {
+		return mismatchf("pinnedRowIDs live completeness mismatch: tracked=%d liveTree=%d", len(mainMapped), liveCount)
+	}
+	return nil
+}
+
+func pinnedGeomEqual(a, b pinnedRowGeom) bool {
+	return a.startEndIdx == b.startEndIdx &&
+		a.endStartIdx == b.endStartIdx &&
+		a.overflowedCounts == b.overflowedCounts &&
+		a.hasStart == b.hasStart &&
+		a.hasEnd == b.hasEnd &&
+		a.startIsRight == b.startIsRight &&
+		float32Equal(a.startMinX, b.startMinX) &&
+		float32Equal(a.startMaxX, b.startMaxX) &&
+		float32Equal(a.endMinX, b.endMinX) &&
+		float32Equal(a.endMaxX, b.endMaxX) &&
+		float32Equal(a.startW, b.startW) &&
+		float32Equal(a.endW, b.endW)
+}
+
+func comparePinnedPrevProjection(
+	path string,
+	mainTree, refTree *treeStore,
+	mp, rp *pinnedPrevProjection,
+	mainToRef map[NodeID]NodeID,
+) error {
+	if mp.valid != rp.valid || mp.hasFrozenDx != rp.hasFrozenDx {
+		return mismatchf("%s pinnedRow prevProjection flags main=(valid=%v frozen=%v) ref=(valid=%v frozen=%v)",
+			path, mp.valid, mp.hasFrozenDx, rp.valid, rp.hasFrozenDx)
+	}
+	if !mp.valid {
+		return nil
+	}
+	if mp.hasFrozenDx {
+		if !float32Equal(mp.frozenDxStart, rp.frozenDxStart) || !float32Equal(mp.frozenDxEnd, rp.frozenDxEnd) || !pinnedGeomEqual(mp.geom, rp.geom) {
+			return mismatchf("%s pinnedRow prevProjection frozen mismatch: main=(dx=%v/%v geom=%+v) ref=(dx=%v/%v geom=%+v)",
+				path, mp.frozenDxStart, mp.frozenDxEnd, mp.geom, rp.frozenDxStart, rp.frozenDxEnd, rp.geom)
+		}
+		return nil
+	}
+	if err := compareMappedNodeID(path+" pinnedRow.prevProjection.sourceID", mainTree, refTree, mp.sourceID, rp.sourceID, mainToRef); err != nil {
+		return err
+	}
+	if mp.sourceID == 0 {
+		return nil
+	}
+	if !pinnedGeomEqual(mp.geom, rp.geom) ||
+		!rectBitsEqual(mp.rowCB, rp.rowCB) ||
+		!rectBitsEqual(mp.srcPadBox, rp.srcPadBox) ||
+		!float32Equal(mp.srcMinX, rp.srcMinX) ||
+		!float32Equal(mp.srcMaxX, rp.srcMaxX) ||
+		!float32Equal(mp.scale, rp.scale) {
+		return mismatchf("%s pinnedRow prevProjection state mismatch: main=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v) ref=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v)",
+			path, mp.geom, mp.rowCB, mp.srcPadBox, mp.srcMinX, mp.srcMaxX, mp.scale,
+			rp.geom, rp.rowCB, rp.srcPadBox, rp.srcMinX, rp.srcMaxX, rp.scale)
+	}
+	if mp.ancestorLen() != rp.ancestorLen() {
+		return mismatchf("%s pinnedRow prevProjection ancestorLen main=%d ref=%d", path, mp.ancestorLen(), rp.ancestorLen())
+	}
+	for idx := range mp.ancestorLen() {
+		if err := compareMappedNodeID(path+" pinnedRow.prevProjection.anc", mainTree, refTree, mp.ancestorAt(idx), rp.ancestorAt(idx), mainToRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareNodePinnedRow(path string, mainTree, refTree *treeStore, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	mp, rp := mn.pinnedRowCold(), rn.pinnedRowCold()
+	if (mp == nil) != (rp == nil) {
+		return mismatchf("%s pinnedRowCold presence main=%v ref=%v", path, mp != nil, rp != nil)
+	}
+	if mp == nil {
+		return nil
+	}
+	if mp.scrollSource != rp.scrollSource ||
+		mp.startCount != rp.startCount ||
+		mp.endCount != rp.endCount ||
+		mp.pinSurface != rp.pinSurface ||
+		mp.pinShadow != rp.pinShadow {
+		return mismatchf("%s pinnedRowCold spec mismatch: main=(src=%p start=%d end=%d surf=%+v shadow=%v) ref=(src=%p start=%d end=%d surf=%+v shadow=%v)",
+			path, mp.scrollSource, mp.startCount, mp.endCount, mp.pinSurface, mp.pinShadow,
+			rp.scrollSource, rp.startCount, rp.endCount, rp.pinSurface, rp.pinShadow)
+	}
+	if err := compareMappedNodeID(path+" pinnedRow.sourceID", mainTree, refTree, mp.sourceID, rp.sourceID, mainToRef); err != nil {
+		return err
+	}
+	if !pinnedGeomEqual(mp.geom, rp.geom) {
+		return mismatchf("%s pinnedRowCold geom mismatch: main=%+v ref=%+v", path, mp.geom, rp.geom)
+	}
+	if err := comparePinnedPrevProjection(path, mainTree, refTree, &mp.prevProjection, &rp.prevProjection, mainToRef); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1717,6 +1928,9 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 	if err := compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef); err != nil {
 		return err
 	}
+	if err := comparePinnedRowHitProjections(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	return compareTextLinkHitProjections(mainTree, refTree, mainToRef)
 }
 
@@ -1843,6 +2057,106 @@ func compareScrollChildrenHitPoints(mainTree, refTree *treeStore, parent *Render
 			if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "scroll child"); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func compareNodeWindowProjections(label string, mainTree, refTree *treeStore, mn, rn *RenderNode) error {
+	mb, mok := nodeWindowBounds(mainTree, mn)
+	rb, rok := nodeWindowBounds(refTree, rn)
+	if mok != rok || !rectBitsEqual(mb, rb) {
+		return mismatchf("%s nodeWindowBounds mismatch: main=(%+v,%v) ref=(%+v,%v)", label, mb, mok, rb, rok)
+	}
+	mc := nodeWindowClipRect(mainTree, mn)
+	rc := nodeWindowClipRect(refTree, rn)
+	if !rectBitsEqual(mc, rc) {
+		return mismatchf("%s nodeWindowClipRect mismatch: main=%+v ref=%+v", label, mc, rc)
+	}
+	mpb, mpok := nodePrevWindowBounds(mainTree, mn)
+	rpb, rpok := nodePrevWindowBounds(refTree, rn)
+	if mpok != rpok || !rectBitsEqual(mpb, rpb) {
+		return mismatchf("%s nodePrevWindowBounds mismatch: main=(%+v,%v) ref=(%+v,%v)", label, mpb, mpok, rpb, rpok)
+	}
+	return nil
+}
+
+func comparePinnedRowChannelProbes(mainTree, refTree *treeStore, row *RenderNode, mainToRef map[NodeID]NodeID) error {
+	if !isPinnedRowActive(row) {
+		return nil
+	}
+	m := computePinnedRowMetrics(mainTree, row, normalizeScale(mainTree.presentedScale))
+	if m.centerClipRight <= m.centerClipLeft {
+		return nil
+	}
+	chanLocal := Rect{
+		X:      m.centerClipLeft,
+		Y:      row.bounds.Y,
+		Width:  m.centerClipRight - m.centerClipLeft,
+		Height: row.bounds.Height,
+	}
+	vis := rectToWindowCoords(mainTree, row, chanLocal)
+	if vis.Empty() {
+		return nil
+	}
+	eps := min(float32(0.5), vis.Width/4)
+	midY := vis.Y + vis.Height/2
+	pts := [5]Point{
+		vis.Center(),
+		{X: vis.X + eps, Y: midY},
+		{X: vis.X + vis.Width - eps, Y: midY},
+		{X: vis.X - 0.5, Y: midY},
+		{X: vis.X + vis.Width + 0.5, Y: midY},
+	}
+	for _, pt := range pts {
+		if err := compareHitPoint(mainTree, refTree, pt, mainToRef, "pinnedRow channel"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func comparePinnedRowHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	for _, mid := range mainTree.pinnedRowIDs {
+		row := mainTree.arena.resolve(mid)
+		if isPinnedWalkSkipped(row) {
+			continue
+		}
+		refRow := refTree.arena.resolve(mainToRef[mid])
+		if refRow == nil {
+			return mismatchf("pinnedRow main=%d missing in refTree", mid)
+		}
+		if err := compareNodeWindowProjections("pinnedRow", mainTree, refTree, row, refRow); err != nil {
+			return err
+		}
+		if err := comparePinnedRowChildrenProjections(mainTree, refTree, row, mainToRef); err != nil {
+			return err
+		}
+		if err := comparePinnedRowChannelProbes(mainTree, refTree, row, mainToRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func comparePinnedRowChildrenProjections(mainTree, refTree *treeStore, row *RenderNode, mainToRef map[NodeID]NodeID) error {
+	for _, ch := range row.children {
+		if isPinnedWalkSkipped(ch) {
+			continue
+		}
+		refCh := refTree.arena.resolve(mainToRef[ch.id])
+		if refCh == nil {
+			return mismatchf("pinnedRow child main=%d missing in refTree", ch.id)
+		}
+		if err := compareNodeWindowProjections("pinnedRow child", mainTree, refTree, ch, refCh); err != nil {
+			return err
+		}
+		vis := nodeWindowVisibleRect(mainTree, ch)
+		if vis.Empty() {
+			continue
+		}
+		if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "pinnedRow child"); err != nil {
+			return err
 		}
 	}
 	return nil

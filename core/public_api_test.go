@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"reflect"
 	"testing"
 	"time"
 
@@ -415,4 +416,92 @@ func TestPublicAPIContracts(t *testing.T) {
 	_ = m16c1b.disposeFile(nil)
 	_ = m16c1b.disposeFiles(nil)
 	_ = m16c1b.disposePkg(nil)
+
+	// Lock M1.6b-2 PinnedRow, PinnedRowSpec, and all 23 *PinnedRowElement methods bidirectionally.
+	var specRef core.Ref
+	specVal := core.PinnedRowSpec{
+		ScrollSource: &specRef,
+		StartCount:   1,
+		EndCount:     1,
+		PinSurface:   core.ColorSurface,
+		PinShadow:    true,
+	}
+	if reflect.TypeFor[core.PinnedRowSpec]().NumField() != 5 {
+		t.Fatalf("PinnedRowSpec field count = %d, want 5", reflect.TypeFor[core.PinnedRowSpec]().NumField())
+	}
+	m16b2 := struct {
+		ctor          func(core.PinnedRowSpec, ...core.Element) *core.PinnedRowElement
+		style         func(*core.PinnedRowElement, ...core.Style) *core.PinnedRowElement
+		paint         func(*core.PinnedRowElement, core.PaintBindings) *core.PinnedRowElement
+		ref           func(*core.PinnedRowElement, *core.Ref) *core.PinnedRowElement
+		id            func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		scopeID       func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		key           func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		globalKey     func(*core.PinnedRowElement, core.GlobalKey) *core.PinnedRowElement
+		private       func(*core.PinnedRowElement) *core.PinnedRowElement
+		disabled      func(*core.PinnedRowElement, bool) *core.PinnedRowElement
+		child         func(*core.PinnedRowElement, core.Element) *core.PinnedRowElement
+		children      func(*core.PinnedRowElement, ...core.Element) *core.PinnedRowElement
+		focusable     func(*core.PinnedRowElement, bool) *core.PinnedRowElement
+		onClick       func(*core.PinnedRowElement, func(*core.Cx)) *core.PinnedRowElement
+		onDoubleClick func(*core.PinnedRowElement, func(*core.Cx)) *core.PinnedRowElement
+		onPointer     func(*core.PinnedRowElement, core.PointerHandler) *core.PinnedRowElement
+		onDrag        func(*core.PinnedRowElement, core.DragHandler) *core.PinnedRowElement
+		onContextMenu func(*core.PinnedRowElement, core.ContextMenuHandler) *core.PinnedRowElement
+		onKeyDown     func(*core.PinnedRowElement, core.KeyHandler) *core.PinnedRowElement
+		onWheel       func(*core.PinnedRowElement, core.WheelHandler) *core.PinnedRowElement
+		on            func(*core.PinnedRowElement, core.ActionHandler) *core.PinnedRowElement
+		action        func(*core.PinnedRowElement, core.ActionCall) *core.PinnedRowElement
+		onSizeChange  func(*core.PinnedRowElement, func(*core.Cx, core.Size)) *core.PinnedRowElement
+		onVisChange   func(*core.PinnedRowElement, core.VisibilityOptions, func(*core.Cx, core.VisibilityInfo)) *core.PinnedRowElement
+	}{
+		ctor:          core.PinnedRow,
+		style:         (*core.PinnedRowElement).Style,
+		paint:         (*core.PinnedRowElement).Paint,
+		ref:           (*core.PinnedRowElement).Ref,
+		id:            (*core.PinnedRowElement).ID,
+		scopeID:       (*core.PinnedRowElement).ScopeID,
+		key:           (*core.PinnedRowElement).Key,
+		globalKey:     (*core.PinnedRowElement).GlobalKey,
+		private:       (*core.PinnedRowElement).Private,
+		disabled:      (*core.PinnedRowElement).Disabled,
+		child:         (*core.PinnedRowElement).Child,
+		children:      (*core.PinnedRowElement).Children,
+		focusable:     (*core.PinnedRowElement).Focusable,
+		onClick:       (*core.PinnedRowElement).OnClick,
+		onDoubleClick: (*core.PinnedRowElement).OnDoubleClick,
+		onPointer:     (*core.PinnedRowElement).OnPointer,
+		onDrag:        (*core.PinnedRowElement).OnDrag,
+		onContextMenu: (*core.PinnedRowElement).OnContextMenu,
+		onKeyDown:     (*core.PinnedRowElement).OnKeyDown,
+		onWheel:       (*core.PinnedRowElement).OnWheel,
+		on:            (*core.PinnedRowElement).On,
+		action:        (*core.PinnedRowElement).Action,
+		onSizeChange:  (*core.PinnedRowElement).OnSizeChange,
+		onVisChange:   (*core.PinnedRowElement).OnVisibilityChange,
+	}
+	if m16b2.ctor(specVal) == nil {
+		t.Fatal("core.PinnedRow must return non-nil *PinnedRowElement")
+	}
+	wantPinnedMethods := map[string]struct{}{
+		"Style": {}, "Paint": {}, "Ref": {}, "ID": {}, "ScopeID": {},
+		"Key": {}, "GlobalKey": {}, "Private": {}, "Disabled": {}, "Child": {}, "Children": {},
+		"Focusable": {}, "OnClick": {}, "OnDoubleClick": {}, "OnPointer": {}, "OnDrag": {},
+		"OnContextMenu": {}, "OnKeyDown": {}, "OnWheel": {}, "On": {}, "Action": {},
+		"OnSizeChange": {}, "OnVisibilityChange": {},
+	}
+	rt := reflect.TypeFor[*core.PinnedRowElement]()
+	if rt.NumMethod() != len(wantPinnedMethods) {
+		t.Fatalf("*PinnedRowElement method count = %d, want %d", rt.NumMethod(), len(wantPinnedMethods))
+	}
+	for m := range rt.Methods() {
+		if _, ok := wantPinnedMethods[m.Name]; !ok {
+			t.Fatalf("unexpected exported method on *PinnedRowElement: %q", m.Name)
+		}
+	}
+	var _ core.Element = m16b2.ctor(specVal)
+	_ = m16b2.style
+	_ = m16b2.paint
+	_ = m16b2.ref
+	_ = m16b2.onVisChange
 }

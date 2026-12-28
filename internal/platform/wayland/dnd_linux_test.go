@@ -236,7 +236,7 @@ func TestWaylandDropHonorsConfirmedAction(t *testing.T) {
 				t.Fatalf("events=%v destroyed=%t finish=%t", h.events, d.offer.destroyed, finished)
 			}
 			e := h.events[0]
-			if tc.drop && (e.Kind != platform.ExternalDragDrop || e.Allowed != tc.hover) ||
+			if tc.drop && (e.Kind != platform.ExternalDragDrop || e.Allowed != d.allowed || e.ConfirmedOp != tc.hover) ||
 				!tc.drop && e.Kind != platform.ExternalDragLeave {
 				t.Fatalf("unexpected drop negotiation: %+v", e)
 			}

@@ -783,6 +783,9 @@ func TestFileStreamCloseAndCancelActiveDialog(t *testing.T) {
 	if len(dels) != 2 || len(remotes) != 1 || len(handles) != 1 {
 		t.Fatalf("drainForTeardown = (dels=%d remotes=%d handles=%d)", len(dels), len(remotes), len(handles))
 	}
+	if s.settledDialogs != nil {
+		t.Fatalf("drainForTeardown left settledDialogs populated: %v", s.settledDialogs)
+	}
 	for _, hh := range handles {
 		_ = hh.Close()
 	}
@@ -805,11 +808,16 @@ func TestFileStreamCloseAndCancelActiveDialog(t *testing.T) {
 
 type stubSmokeWin struct{ platform.Window }
 
+type recordedHostCall struct {
+	method string
+	args   []any
+}
+
 func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
 	state := newWebFileState()
-	var sent []string
-	state.sendHost = func(method string, _ ...any) bool {
-		sent = append(sent, method)
+	var sent []recordedHostCall
+	state.sendHost = func(method string, args ...any) bool {
+		sent = append(sent, recordedHostCall{method: method, args: append([]any(nil), args...)})
 		return true
 	}
 
@@ -849,8 +857,8 @@ func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
 	if err := del.handle.Close(); err != nil {
 		t.Fatalf("save handle Close: %v", err)
 	}
-	if len(sent) != 1 || sent[0] != "fileWriteAbort" {
-		t.Fatalf("unused handle Close sent = %v, want [fileWriteAbort]", sent)
+	if len(sent) != 1 || sent[0].method != "fileWriteAbort" || len(sent[0].args) != 1 || sent[0].args[0] != float64(savePlan.reqID) {
+		t.Fatalf("unused handle Close sent = %v, want [fileWriteAbort(%d)]", sent, savePlan.reqID)
 	}
 	sent = nil
 	state.releaseRemoteDialogFiles(saveRes)
@@ -877,8 +885,8 @@ func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
 		errCode: FileErrNone,
 		files:   []webFileHandleMeta{{workerFileID: 501}, {workerFileID: 502}},
 	})
-	if len(sent) != 1 || sent[0] != "fileRelease" {
-		t.Fatalf("open live-handle protection sent = %v, want single [fileRelease] for non-live 502", sent)
+	if len(sent) != 1 || sent[0].method != "fileRelease" || len(sent[0].args) != 1 || sent[0].args[0] != float64(502) {
+		t.Fatalf("open live-handle protection sent = %v, want single [fileRelease(502)] without 501", sent)
 	}
 	_ = openDel.handles[0].Close()
 
@@ -895,8 +903,8 @@ func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
 	if !matched || !errors.Is(errDel.err, errFileIO) {
 		t.Fatalf("error save settleDialogResult = (%+v, %t), want errFileIO", errDel, matched)
 	}
-	if len(sent) != 1 || sent[0] != "fileWriteAbort" {
-		t.Fatalf("error save settleDialogResult sent = %v, want [fileWriteAbort]", sent)
+	if len(sent) != 1 || sent[0].method != "fileWriteAbort" || len(sent[0].args) != 1 || sent[0].args[0] != float64(errPlan.reqID) {
+		t.Fatalf("error save settleDialogResult sent = %v, want [fileWriteAbort(%d)]", sent, errPlan.reqID)
 	}
 	sent = nil
 	if _, matched := state.settleDialogResult(errRes); matched {
@@ -905,5 +913,136 @@ func TestWebFileStateDuplicateSaveResultPreservesLiveWriter(t *testing.T) {
 	state.releaseRemoteDialogFiles(errRes)
 	if len(sent) != 0 {
 		t.Fatalf("duplicate error save result re-emitted host calls: %v", sent)
+	}
+}
+
+func TestWebFileStateLateCleanupSettledIdempotencyAndTeardown(t *testing.T) {
+	state := newWebFileState()
+	var sent []recordedHostCall
+	state.sendHost = func(method string, args ...any) bool {
+		sent = append(sent, recordedHostCall{method: method, args: append([]any(nil), args...)})
+		return true
+	}
+
+	// 1. After cancelActiveDialogByID: first late Open/Save releases remote files once; duplicate is ignored.
+	openCancel := state.prepareOpenDialog(false, platform.OpenOptions{}, nil, func([]platform.FileHandle, error) {})
+	if _, ok := state.cancelActiveDialogByID(openCancel.reqID); !ok {
+		t.Fatal("cancelActiveDialogByID(open) returned false")
+	}
+	sent = nil
+	lateOpen := webFileDialogResult{
+		reqID:   openCancel.reqID,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 601}, {workerFileID: 602}},
+	}
+	if _, matched := state.settleDialogResult(lateOpen); matched {
+		t.Fatal("late canceled open unexpectedly matched")
+	}
+	if len(sent) != 2 || sent[0].method != "fileRelease" || sent[0].args[0] != float64(601) ||
+		sent[1].method != "fileRelease" || sent[1].args[0] != float64(602) {
+		t.Fatalf("first late canceled open sent = %v, want fileRelease 601,602", sent)
+	}
+	sent = nil
+	state.pushDialogResult(lateOpen)
+	if _, ok := state.popDialogResult(); ok {
+		t.Fatal("duplicate late canceled open unexpectedly queued")
+	}
+	if _, matched := state.settleDialogResult(lateOpen); matched {
+		t.Fatal("duplicate late canceled open unexpectedly matched")
+	}
+	state.releaseRemoteDialogFiles(lateOpen)
+	if len(sent) != 0 {
+		t.Fatalf("duplicate late canceled open re-emitted host calls: %v", sent)
+	}
+
+	saveCancel := state.prepareSaveDialog(false, platform.SaveOptions{Name: "c.txt"}, nil, func(platform.FileHandle, error) {})
+	if _, ok := state.cancelActiveDialogByID(saveCancel.reqID); !ok {
+		t.Fatal("cancelActiveDialogByID(save) returned false")
+	}
+	sent = nil
+	lateSave := webFileDialogResult{
+		reqID:         saveCancel.reqID,
+		kind:          fileDialogSave,
+		errCode:       FileErrNone,
+		hasRemoteSave: true,
+	}
+	if _, matched := state.settleDialogResult(lateSave); matched {
+		t.Fatal("late canceled save unexpectedly matched")
+	}
+	if len(sent) != 1 || sent[0].method != "fileWriteAbort" || sent[0].args[0] != float64(saveCancel.reqID) {
+		t.Fatalf("first late canceled save sent = %v, want fileWriteAbort(%d)", sent, saveCancel.reqID)
+	}
+	sent = nil
+	state.pushDialogResult(lateSave)
+	state.releaseRemoteDialogFiles(lateSave)
+	if len(sent) != 0 {
+		t.Fatalf("duplicate late canceled save re-emitted host calls: %v", sent)
+	}
+
+	// 2. After unstarted dialog failure (activeDialog cleared without marking settled):
+	//    first late Open/Save result cleans up once; duplicate is ignored.
+	unstartedOpen := state.prepareOpenDialog(false, platform.OpenOptions{}, nil, func([]platform.FileHandle, error) {})
+	state.activeDialog = nil
+	sent = nil
+	lateUnstartedOpen := webFileDialogResult{
+		reqID:   unstartedOpen.reqID,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 701}},
+	}
+	_, _ = state.settleDialogResult(lateUnstartedOpen)
+	_, _ = state.settleDialogResult(lateUnstartedOpen)
+	if len(sent) != 1 || sent[0].method != "fileRelease" || sent[0].args[0] != float64(701) {
+		t.Fatalf("unstarted open late cleanup sent = %v, want single fileRelease(701)", sent)
+	}
+
+	unstartedSave := state.prepareSaveDialog(false, platform.SaveOptions{}, nil, func(platform.FileHandle, error) {})
+	state.activeDialog = nil
+	sent = nil
+	lateUnstartedSave := webFileDialogResult{
+		reqID:         unstartedSave.reqID,
+		kind:          fileDialogSave,
+		errCode:       FileErrNone,
+		hasRemoteSave: true,
+	}
+	_, _ = state.settleDialogResult(lateUnstartedSave)
+	_, _ = state.settleDialogResult(lateUnstartedSave)
+	if len(sent) != 1 || sent[0].method != "fileWriteAbort" || sent[0].args[0] != float64(unstartedSave.reqID) {
+		t.Fatalf("unstarted save late cleanup sent = %v, want single fileWriteAbort(%d)", sent, unstartedSave.reqID)
+	}
+
+	// 3. After abortAllIO: pushDialogResult releases first late Open/Save once; duplicates ignored.
+	state.abortAllIO(platform.ErrCanceled)
+	sent = nil
+	abortedOpen := webFileDialogResult{
+		reqID:   801,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 8010}},
+	}
+	state.pushDialogResult(abortedOpen)
+	state.pushDialogResult(abortedOpen)
+	abortedSave := webFileDialogResult{
+		reqID:         802,
+		kind:          fileDialogSave,
+		errCode:       FileErrNone,
+		hasRemoteSave: true,
+	}
+	state.pushDialogResult(abortedSave)
+	state.pushDialogResult(abortedSave)
+	if len(sent) != 2 ||
+		sent[0].method != "fileRelease" || sent[0].args[0] != float64(8010) ||
+		sent[1].method != "fileWriteAbort" || sent[1].args[0] != float64(802) {
+		t.Fatalf("aborted pushDialogResult cleanup sent = %v, want [fileRelease(8010) fileWriteAbort(802)]", sent)
+	}
+
+	// 4. drainForTeardown clears settledDialogs.
+	if len(state.settledDialogs) == 0 {
+		t.Fatal("expected settledDialogs non-empty before drainForTeardown")
+	}
+	_, _, _ = state.drainForTeardown()
+	if state.settledDialogs != nil {
+		t.Fatalf("settledDialogs not cleared by drainForTeardown: %v", state.settledDialogs)
 	}
 }

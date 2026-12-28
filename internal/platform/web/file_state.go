@@ -530,18 +530,22 @@ func (s *webFileState) sendHostFire(method string, args ...any) {
 func (s *webFileState) releaseRemoteDialogFiles(res webFileDialogResult) {
 	if res.kind == fileDialogOpen {
 		s.mu.Lock()
-		dup := s.isDialogDuplicateLocked(res.reqID, res.kind)
+		if s.isDialogDuplicateLocked(res.reqID, res.kind) {
+			s.mu.Unlock()
+			return
+		}
 		var toRelease []uint64
-		if !dup {
-			for _, meta := range res.files {
-				if meta.workerFileID > 0 && !s.hasLiveReadHandleLocked(meta.workerFileID) {
-					toRelease = append(toRelease, meta.workerFileID)
-				}
+		for _, meta := range res.files {
+			if meta.workerFileID > 0 && !s.hasLiveReadHandleLocked(meta.workerFileID) {
+				toRelease = append(toRelease, meta.workerFileID)
 			}
 		}
 		s.mu.Unlock()
 		for _, fid := range toRelease {
 			s.sendHostFire("fileRelease", float64(fid))
+		}
+		if len(toRelease) > 0 && res.reqID > 0 {
+			s.markDialogSettled(res.reqID, res.kind)
 		}
 		return
 	}
@@ -553,6 +557,7 @@ func (s *webFileState) releaseRemoteDialogFiles(res webFileDialogResult) {
 			return
 		}
 		s.sendHostFire("fileWriteAbort", float64(res.reqID))
+		s.markDialogSettled(res.reqID, res.kind)
 	}
 }
 
@@ -820,6 +825,7 @@ func (s *webFileState) drainForTeardown() (deliveries []filePendingDelivery, rem
 	s.mu.Lock()
 	remoteResults = s.dialogResults
 	s.dialogResults = nil
+	s.settledDialogs = nil
 	for _, h := range s.handles {
 		openHandles = append(openHandles, h)
 	}

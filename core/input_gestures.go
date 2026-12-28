@@ -244,6 +244,7 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if r.win == nil || r.win.closed {
 		return
 	}
+	r.clearExternalDragOutPendingForButton(id, typ, PointerButtonNone)
 	if r.isEditableDragPointer(id, typ) {
 		r.resetEditableInteraction()
 	}

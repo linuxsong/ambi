@@ -1939,6 +1939,7 @@ type ExternalDragEvent struct {
 	Formats     ClipboardFormat
 	Allowed     DragOperation
 	AllowedSet  bool          // true when platform explicitly supplied Allowed (e.g. Wayland v3 source_actions(0) => DragNone; D4661)
+	ConfirmedOp DragOperation // optional single action confirmed by the OS protocol on Drop (e.g. Wayland wl_data_offer.action); narrows core finalOp without polluting Allowed
 	Data        ClipboardData // populated on ExternalDragDrop only
 	FileHandles []FileHandle  // streaming handles on ExternalDragDrop when available (D4470)
 }

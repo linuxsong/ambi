@@ -990,3 +990,193 @@ func TestExternalDraggableCapturePointerClearsPending(t *testing.T) {
 		t.Fatal("handleCapturedDown primary button did not clear extOutPending")
 	}
 }
+
+func TestExternalDraggableStartClearsPrimaryPressActiveFlagAndSuppressesClick(t *testing.T) {
+	t.Parallel()
+	activeStyle := NewStyle().Width(100).Height(100).
+		Background(ColorSurface).
+		Active(NewStyle().Background(ColorAccent).Build()).Build()
+
+	t.Run("same_node", func(t *testing.T) {
+		t.Parallel()
+		plat := &extDragMockPlatform{}
+		var clicks, dblClicks int
+		root := Div().ID("src").
+			Style(activeStyle).
+			OnClick(func(*Cx) { clicks++ }).
+			OnDoubleClick(func(*Cx) { dblClicks++ }).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return TextPackage("drag-same"), DropCopy
+			}, nil)
+		hc, _, _ := newExtDragOutTestHC(t, plat, root)
+		id, _ := hc.win.pipeline.tree.lookupByID("src")
+
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+		})
+		if hc.win.pipeline.tree.arena.resolve(id).flags&flagHasActive == 0 {
+			t.Fatal("expected flagHasActive set on PointerDown")
+		}
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 40, Y: 40},
+		})
+		if plat.calls != 1 {
+			t.Fatalf("StartExternalDrag calls = %d, want 1", plat.calls)
+		}
+		flags := hc.win.pipeline.tree.arena.resolve(id).flags
+		if flags&flagHasActive != 0 || flags&flagHasDragging == 0 {
+			t.Fatalf("after drag start: hasActive=%v hasDragging=%v, want false, true",
+				flags&flagHasActive != 0, flags&flagHasDragging != 0)
+		}
+		plat.lastDone(platform.DragCopy)
+		hc.Settle()
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+		})
+		if clicks != 0 || dblClicks != 0 || hc.win.pipeline.tree.arena.resolve(id).flags&flagHasActive != 0 {
+			t.Fatalf("same_node post-drag Up: clicks=%d dblClicks=%d active=%v",
+				clicks, dblClicks, hc.win.pipeline.tree.arena.resolve(id).flags&flagHasActive != 0)
+		}
+	})
+
+	t.Run("ancestor_click_active", func(t *testing.T) {
+		t.Parallel()
+		plat := &extDragMockPlatform{}
+		var clicks, dblClicks int
+		root := Div().ID("parent").
+			Style(activeStyle).
+			OnClick(func(*Cx) { clicks++ }).
+			OnDoubleClick(func(*Cx) { dblClicks++ }).
+			Children(
+				Div().ID("child").
+					Style(NewStyle().Width(80).Height(80).Build()).
+					ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+						return TextPackage("drag-child"), DropCopy
+					}, nil),
+			)
+		hc, _, _ := newExtDragOutTestHC(t, plat, root)
+		parentID, _ := hc.win.pipeline.tree.lookupByID("parent")
+		childID, _ := hc.win.pipeline.tree.lookupByID("child")
+
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+		})
+		if hc.win.pipeline.tree.arena.resolve(parentID).flags&flagHasActive == 0 {
+			t.Fatal("expected parent flagHasActive set on PointerDown")
+		}
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 40, Y: 40},
+		})
+		if plat.calls != 1 {
+			t.Fatalf("StartExternalDrag calls = %d, want 1", plat.calls)
+		}
+		if hc.win.pipeline.tree.arena.resolve(parentID).flags&flagHasActive != 0 {
+			t.Fatal("expected parent flagHasActive cleared when child external drag started")
+		}
+		if hc.win.pipeline.tree.arena.resolve(childID).flags&flagHasDragging == 0 {
+			t.Fatal("expected child flagHasDragging set")
+		}
+		plat.lastDone(platform.DragCopy)
+		hc.Settle()
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+		})
+		if clicks != 0 || dblClicks != 0 {
+			t.Fatalf("ancestor post-drag Up fired clicks=%d dblClicks=%d, want 0, 0", clicks, dblClicks)
+		}
+	})
+}
+
+func TestExternalDraggableMovePanicClearsExtOutPending(t *testing.T) {
+	t.Parallel()
+	plat := &extDragMockPlatform{}
+	panicMove := true
+	root := Div().ID("src").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnPointer(func(_ *Cx, ev PointerEvent) bool {
+			if ev.Phase == PointerMove && panicMove {
+				panic("ext-out-move-boom")
+			}
+			return false
+		}).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+			return TextPackage("should-not-start"), DropCopy
+		}, nil)
+	hc, _, _ := newExtDragOutTestHC(t, plat, root)
+
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20},
+	})
+	if !hc.win.input.extOutPending.active {
+		t.Fatal("expected extOutPending armed on primary down")
+	}
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		hc.win.sendPointer(PointerEvent{
+			Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+			Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 22, Y: 20},
+		})
+	}()
+	panicMove = false
+	if gotPanic != "ext-out-move-boom" {
+		t.Fatalf("move panic = %v, want ext-out-move-boom", gotPanic)
+	}
+	if hc.win.input.extOutPending.active {
+		t.Fatal("abortDragOnMovePanic did not clear extOutPending")
+	}
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: 60, Y: 60},
+	})
+	if plat.calls != 0 {
+		t.Fatalf("StartExternalDrag calls after move panic = %d, want 0", plat.calls)
+	}
+}
+
+func TestExternalDraggableLateDoneAfterWindowCloseDoesNotWakeClosedWindow(t *testing.T) {
+	t.Parallel()
+	plat := &extDragMockPlatform{}
+	app := NewApp()
+	app.plat = plat
+	defer app.closeApp()
+
+	root := Div().ID("src").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+			return TextPackage("late-done"), DropCopy
+		}, nil)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Root:   root,
+		Width:  200,
+		Height: 200,
+	})
+	hc.Frame()
+	startPrimaryMouseDrag(hc.win, Point{X: 20, Y: 20}, Point{X: 40, Y: 40})
+	if plat.calls != 1 {
+		t.Fatalf("StartExternalDrag calls = %d, want 1", plat.calls)
+	}
+	var wakes atomic.Int32
+	hc.win.setOnNeedsFrame(func() { wakes.Add(1) })
+	hc.Close()
+	wakes.Store(0)
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		plat.lastDone(platform.DragCopy)
+		plat.lastDone(platform.DragCopy)
+	}()
+	<-doneCh
+	if wakes.Load() != 0 {
+		t.Fatalf("late external drag done woke closed window %d times, want 0", wakes.Load())
+	}
+}

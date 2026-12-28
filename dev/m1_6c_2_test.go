@@ -75,10 +75,25 @@ func (f devNaNValFile) Close() error {
 	return nil
 }
 
+type devCloseCountComp struct {
+	unmounts *atomic.Int32
+}
+
+func (c *devCloseCountComp) Build(*core.Cx) core.Element {
+	return core.Div().ID("root").Style(core.NewStyle().Width(200).Height(120).Build())
+}
+
+func (c *devCloseCountComp) OnUnmount() {
+	c.unmounts.Add(1)
+}
+
 func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	t.Parallel()
+	var rootUnmounts atomic.Int32
 	h := dev.NewHeadless(
-		core.Div().ID("root").Style(core.NewStyle().Width(200).Height(120).Build()),
+		core.Mount(func(*core.InitContext) *devCloseCountComp {
+			return &devCloseCountComp{unmounts: &rootUnmounts}
+		}),
 		dev.WithSize(200, 120),
 	)
 	defer h.Close()
@@ -150,8 +165,9 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	}
 	// RequestClose must be blocked while modal file panel is active.
 	h.RequestClose()
-	if h.Window() == nil {
-		t.Fatal("RequestClose closed window while modal file panel was active")
+	if rootUnmounts.Load() != 0 || h.Window().Context().Err() != nil || unconsumedSpy.closeCalls.Load() != 0 {
+		t.Fatalf("RequestClose closed window while modal file panel was active: unmounts=%d ctxErr=%v unconsumedClosed=%d",
+			rootUnmounts.Load(), h.Window().Context().Err(), unconsumedSpy.closeCalls.Load())
 	}
 	heldSpy := &devSpyFile{name: "held.txt", path: "/tmp/held.txt"}
 	if !pending[0].ResolveSave(heldSpy, nil) {
@@ -227,8 +243,9 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 
 	// Now modal panel is dismissed -> RequestClose closes the window and ownsApp cleans up unconsumedSpy!
 	h.RequestClose()
-	if unconsumedSpy.closeCalls.Load() != 1 {
-		t.Fatalf("unconsumed stub file close count after RequestClose/ownsApp = %d, want 1", unconsumedSpy.closeCalls.Load())
+	if rootUnmounts.Load() != 1 || !errors.Is(h.Window().Context().Err(), context.Canceled) || unconsumedSpy.closeCalls.Load() != 1 {
+		t.Fatalf("RequestClose after modal dismiss: unmounts=%d ctxErr=%v unconsumedClosed=%d, want 1, Canceled, 1",
+			rootUnmounts.Load(), h.Window().Context().Err(), unconsumedSpy.closeCalls.Load())
 	}
 
 	// 3. Nil Headless stubs close passed handles safely.
@@ -243,7 +260,7 @@ func TestDevFileDialogStubsHoldResolveOwnershipAndRequestClose(t *testing.T) {
 	var valCloseCalls, nanCloseCalls atomic.Int32
 	dupVal := devValFile{id: 42, closeCalls: &valCloseCalls}
 	nanVal := devNaNValFile{tag: math.NaN(), closeCalls: &nanCloseCalls}
-	nilH.StubOpenFiles([]core.FileHandle{dupVal, dupVal, nanVal}, nil)
+	nilH.StubOpenFiles([]core.FileHandle{dupVal, dupVal, nanVal, nanVal}, nil)
 	if valCloseCalls.Load() != 1 || nanCloseCalls.Load() != 1 {
 		t.Fatalf("value FileHandle dedup close counts: val=%d nan=%d, want 1, 1", valCloseCalls.Load(), nanCloseCalls.Load())
 	}

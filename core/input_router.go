@@ -1248,8 +1248,6 @@ func (r *inputRouter) recordConsumedOutsideDown(sess *pointerSession, btnIdx int
 		if r.isEditableDragPointer(ev.PointerID, ev.Type) {
 			r.stopEditableDrag()
 		}
-	}
-	if abortDrag && ev.Button == PointerButtonPrimary {
 		r.clearExternalDragOutPendingForButton(ev.PointerID, ev.Type, ev.Button)
 	}
 }

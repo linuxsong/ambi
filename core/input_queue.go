@@ -435,6 +435,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)
 			r.clearPendingInputsSlice()
 			r.retireAll(deliveryNotify)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 			w.flushPostEventsIfSafe()
 			completed = true
 			return

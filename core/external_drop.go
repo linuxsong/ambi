@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"image/png"
 	"path/filepath"
@@ -76,6 +75,13 @@ func (w *Window) isLiveVisibleForExternalDrag() bool {
 		w.pipeline != nil &&
 		!w.app.isVerifyReadOnly() &&
 		!w.isBlockedByModalFilePanel()
+}
+
+func (w *Window) externalDragRetireDelivery() retirementDelivery {
+	if w == nil || w.closed || w.app == nil || !w.app.canAcceptWindow() {
+		return deliverySilent
+	}
+	return deliveryNotify
 }
 
 func nodeEligibleForExternalDrop(t *treeStore, n *RenderNode) bool {
@@ -310,6 +316,9 @@ func (r *inputRouter) enqueueExternalDragLeave(old externalDragState, livePref b
 	if r == nil || r.win == nil || r.win.pipeline == nil || !old.targetID.Valid() {
 		return false
 	}
+	if _, hasPre := r.lookupPreFrameSnapshot(old.targetID); hasPre || r.win.pipeline.producingFrame {
+		livePref = false
+	}
 	snap := r.resolveFrozenForRetire(r.tree(), old.targetID, r.eventNow())
 	if snap.onExtDragOver == nil {
 		return false
@@ -396,6 +405,9 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 	if newEffAllowed == DropNone {
 		return r.retireExternalDragNoWake(deliveryNotify, false)
 	}
+	old := r.extDrag
+	preSnap, hadSnap := r.lookupPreFrameSnapshot(old.targetID)
+	removedDragOver := spec.onDragOver == nil && hadSnap && preSnap.onExtDragOver != nil
 	if newMatched != r.extDrag.matchedFormats {
 		r.extDrag.matchedFormats = newMatched
 		if spec.onDragOver == nil {
@@ -403,17 +415,20 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 		} else {
 			r.extDrag.negotiatedOp = constrainExternalDropOp(r.extDrag.negotiatedOp, newEffAllowed)
 		}
-		return r.syncDragOverFlag(r.extDrag.targetID)
-	}
-	preSnap, hadSnap := r.lookupPreFrameSnapshot(r.extDrag.targetID)
-	if spec.onDragOver == nil && hadSnap && preSnap.onExtDragOver != nil {
+	} else if removedDragOver {
 		r.extDrag.negotiatedOp = defaultExternalDropOp(newEffAllowed)
 	}
-	return r.syncDragOverFlag(r.extDrag.targetID)
+	needWake := r.syncDragOverFlag(r.extDrag.targetID)
+	if removedDragOver && r.enqueueExternalDragLeave(old, false) {
+		needWake = true
+	}
+	return needWake
 }
 
 func (r *inputRouter) abortAllInAppDrags() {
 	r.resetEditableInteraction()
+	r.cancelActiveScrollbarDrag(r.tree())
+	r.extOutPending = externalDragOutPending{}
 	for i := range r.pointers {
 		if r.pointers[i].drag.state != dragIdle {
 			r.abortExistingDrag(&r.pointers[i])
@@ -463,36 +478,53 @@ func streamTokenHasNonNilFiles(tok *inboundOwnership[[]FileHandle]) bool {
 	return ok && len(raw) > 0
 }
 
-func validateStreamTokenPaths(tok *inboundOwnership[[]FileHandle]) bool {
+func validateStreamTokenPaths(a *App, tok *inboundOwnership[[]FileHandle]) ([]string, bool) {
 	if tok == nil {
-		return true
-	}
-	raw, ok := tok.peekCopy(cloneFileSliceShallow)
-	if !ok {
-		return true
-	}
-	for _, h := range raw {
-		if p := h.Path(); p != "" && strings.IndexByte(p, 0) >= 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func buildDropPathHandles(paths []string) ([]FileHandle, bool) {
-	if len(paths) == 0 {
 		return nil, true
 	}
+	raw, _ := tok.peekCopy(cloneFileSliceShallow)
+	out := make([]string, len(raw))
+	valid := true
+	if rec := callRecover(func() {
+		for i, h := range raw {
+			p := h.Path()
+			if p == "" {
+				continue
+			}
+			if strings.IndexByte(p, 0) >= 0 {
+				valid = false
+				return
+			}
+			out[i] = filepath.Clean(p)
+		}
+	}); rec != nil {
+		if a != nil {
+			a.recordAppError(fmt.Errorf("core: external drop file Path panicked: %v", rec))
+		}
+		return nil, false
+	}
+	if !valid {
+		return nil, false
+	}
+	return out, true
+}
+
+func buildDropPathHandles(paths []string) ([]FileHandle, []string, bool) {
+	if len(paths) == 0 {
+		return nil, nil, true
+	}
 	out := make([]FileHandle, 0, len(paths))
+	cleaned := make([]string, 0, len(paths))
 	for _, raw := range paths {
 		clean, ok := validateInboundFilePath(raw, false)
 		if !ok {
 			closeFilesIgnoredErr(out)
-			return nil, false
+			return nil, nil, false
 		}
 		out = append(out, LocalFile(clean))
+		cleaned = append(cleaned, clean)
 	}
-	return out, true
+	return out, cleaned, true
 }
 
 func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) (DataPackage, bool) {
@@ -536,28 +568,37 @@ func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) (D
 func consumeAndPartitionDropFiles(
 	a *App,
 	streamTr *inboundOwnership[[]FileHandle],
+	streamClean []string,
 	basePkg DataPackage,
 	pathHandles []FileHandle,
+	pathClean []string,
 	accept DataFormat,
 ) *inboundOwnership[DataPackage] {
 	var streamHandles []FileHandle
 	if streamTr != nil {
 		streamHandles, _ = streamTr.consumeActive()
 	}
+	var cachedClean []string
 	if len(streamHandles) > 0 || len(pathHandles) > 0 {
 		merged := make([]FileHandle, 0, len(streamHandles)+len(pathHandles))
 		merged = append(merged, streamHandles...)
 		merged = append(merged, pathHandles...)
 		basePkg.Files = merged
+		if accept&DataFormatFiles != 0 {
+			cachedClean = make([]string, 0, len(merged))
+			cachedClean = append(cachedClean, streamClean...)
+			cachedClean = append(cachedClean, pathClean...)
+		}
 	}
 	rawTok := newInboundOwnership(basePkg)
 	var seenPaths map[string]struct{}
-	keepFile := func(h FileHandle) bool {
-		p := h.Path()
-		if p == "" {
+	idx := 0
+	keepFile := func(_ FileHandle) bool {
+		clean := cachedClean[idx]
+		idx++
+		if clean == "" {
 			return true
 		}
-		clean := filepath.Clean(p)
 		if seenPaths == nil {
 			seenPaths = make(map[string]struct{}, len(basePkg.Files))
 		}
@@ -632,7 +673,7 @@ func (w *Window) deliverExternalDrag(ev platform.ExternalDragEvent) platform.Dra
 	r := &w.input
 
 	if ev.Kind == platform.ExternalDragLeave {
-		r.retireExternalDrag(deliveryNotify)
+		r.retireExternalDrag(w.externalDragRetireDelivery())
 		if !w.isEngineBusyForSideEffects() && w.app.effectivePhase() == phaseIdle {
 			w.flushPostEventsIfSafe()
 			w.app.flushDirtyCursors()
@@ -644,13 +685,9 @@ func (w *Window) deliverExternalDrag(ev platform.ExternalDragEvent) platform.Dra
 
 	if w.isEngineBusyForSideEffects() || !w.isLiveVisibleForExternalDrag() {
 		if ev.Kind == platform.ExternalDragDrop {
-			r.retireExternalDrag(deliveryNotify)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 		} else if !w.isLiveVisibleForExternalDrag() {
-			del := deliveryNotify
-			if w.closed {
-				del = deliverySilent
-			}
-			r.retireExternalDrag(del)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 		}
 		return platform.DragNone
 	}
@@ -675,8 +712,18 @@ func (w *Window) beginExternalDragDispatch() bool {
 	return true
 }
 
+func (w *Window) abortExternalDragDispatch() {
+	r := &w.input
+	r.retireExternalDrag(w.externalDragRetireDelivery())
+	if !w.isEngineBusyForSideEffects() && w.app.effectivePhase() == phaseIdle {
+		w.flushPostEventsIfSafe()
+		w.app.flushDirtyCursors()
+	}
+}
+
 func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.DragOperation {
 	if !w.beginExternalDragDispatch() {
+		w.abortExternalDragDispatch()
 		return platform.DragNone
 	}
 	completed := false
@@ -743,11 +790,7 @@ func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.Dra
 		rawOp := r.invokeExternalDragOverGuarded(target, onDragOver, overEv)
 		if !r.isExternalDragHoverStillLive(seq, targetID, formats) {
 			if r.extDrag.active && r.extDrag.dropSeq == seq {
-				del := deliveryNotify
-				if w.closed || w.app == nil || !w.app.canAcceptWindow() {
-					del = deliverySilent
-				}
-				r.retireExternalDrag(del)
+				r.retireExternalDrag(w.externalDragRetireDelivery())
 			}
 			completed = true
 			return platform.DragNone
@@ -769,11 +812,7 @@ func (w *Window) deliverExternalDrop(
 ) platform.DragOperation {
 	r := &w.input
 	if !w.beginExternalDragDispatch() {
-		r.retireExternalDrag(deliveryNotify)
-		if !w.isEngineBusyForSideEffects() && w.app.effectivePhase() == phaseIdle {
-			w.flushPostEventsIfSafe()
-			w.app.flushDirtyCursors()
-		}
+		w.abortExternalDragDispatch()
 		return platform.DragNone
 	}
 	completed := false
@@ -781,7 +820,7 @@ func (w *Window) deliverExternalDrop(
 	dropRetired := false
 	defer func() {
 		if !dropRetired {
-			r.retireExternalDrag(deliveryNotify)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 		}
 	}()
 
@@ -823,17 +862,31 @@ func (w *Window) deliverExternalDrop(
 	}
 
 	var pathHandles []FileHandle
+	var pathClean []string
+	var streamClean []string
+	pathHandlesHandedOff := false
+	defer func() {
+		if !pathHandlesHandedOff && len(pathHandles) > 0 {
+			_ = callRecover(func() { closeFilesIgnoredErr(pathHandles) })
+		}
+	}()
 	if accept&DataFormatFiles != 0 {
 		var pathOK bool
-		pathHandles, pathOK = buildDropPathHandles(filtered.Files)
-		if !pathOK || !validateStreamTokenPaths(streamTr) {
-			closeFilesIgnoredErr(pathHandles)
+		pathHandles, pathClean, pathOK = buildDropPathHandles(filtered.Files)
+		if !pathOK {
+			completed = true
+			return platform.DragNone
+		}
+		var streamOK bool
+		streamClean, streamOK = validateStreamTokenPaths(w.app, streamTr)
+		if !streamOK {
 			completed = true
 			return platform.DragNone
 		}
 	}
 
-	pkgTr := consumeAndPartitionDropFiles(w.app, streamTr, basePkg, pathHandles, accept)
+	pathHandlesHandedOff = true
+	pkgTr := consumeAndPartitionDropFiles(w.app, streamTr, streamClean, basePkg, pathHandles, pathClean, accept)
 	defer callRecoverCloseDataPackageToken(w.app, pkgTr)
 
 	pkg, pkgOK := pkgTr.peekCopy(cloneDataPackageShell)
@@ -842,6 +895,9 @@ func (w *Window) deliverExternalDrop(
 		return platform.DragNone
 	}
 	effAllowed := constrainAllowedForFiles(allowed, len(pkg.Files) > 0)
+	if ev.ConfirmedOp != platform.DragNone {
+		effAllowed &= DropOperation(ev.ConfirmedOp)
+	}
 	if effAllowed == DropNone {
 		completed = true
 		return platform.DragNone
@@ -913,9 +969,6 @@ func encodeHeadlessDropPNG(img DataPackage) ([]byte, string) {
 	}
 	cloned, err := validateAndClonePackageImage(img.Image)
 	if err != nil {
-		if errors.Is(err, ErrDataTooLarge) {
-			return make([]byte, platform.MaxClipboardImageBytes+1), "image/png"
-		}
 		return []byte("invalid-png"), "image/png"
 	}
 	var buf bytes.Buffer

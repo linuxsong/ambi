@@ -302,8 +302,11 @@ func ClipboardDataFormats(d ClipboardData) ClipboardFormat {
 	if len(d.Files) > 0 {
 		f |= ClipboardFiles
 	}
-	if len(d.Custom) > 0 {
-		f |= ClipboardCustom
+	for _, val := range d.Custom {
+		if len(val) > 0 {
+			f |= ClipboardCustom
+			break
+		}
 	}
 	return f
 }

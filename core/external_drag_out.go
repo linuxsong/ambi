@@ -122,7 +122,7 @@ func (r *inputRouter) isExternalDragOutFlagTarget(id NodeID) bool {
 		return false
 	}
 	n := t.arena.resolve(id)
-	if !nodeEligibleForPointer(t, n) || !nodeHasExternalDragProvider(n) {
+	if !isEligibleExternalDragSource(t, n) {
 		return false
 	}
 	for _, s := range a.extDragOuts {
@@ -202,9 +202,27 @@ func (r *inputRouter) advanceExternalDragOutOnMove(ev PointerEvent, pointerHandl
 	if distSq(r.extOutPending.startPos, ev.Position) < defaultDragThresholdSq {
 		return
 	}
-	targetID := r.extOutPending.targetID
+	pending := r.extOutPending
 	r.extOutPending = externalDragOutPending{}
-	r.startExternalDragOutFromNode(targetID)
+	r.startExternalDragOutFromNode(pending.targetID, pending.pointerID, pending.typ, pending.sessionGen, pending.button)
+}
+
+func (r *inputRouter) clearExternalDragOutPressSlot(pointerID PointerID, typ PointerType, sessionGen uint64, button PointerButton) {
+	if sessIdx := r.findSessionIdx(pointerID, typ); sessIdx >= 0 {
+		ps := &r.pointers[sessIdx]
+		if btnIdx, valid := buttonIndex(button); valid && ps.gen == sessionGen {
+			press := &ps.presses[btnIdx]
+			oldPressTarget := press.targetID
+			press.active = false
+			press.targetID = 0
+			press.startPos = Point{}
+			press.clicks = 0
+			press.clickEligible = false
+			if oldPressTarget.Valid() {
+				r.syncInteractionFlags(oldPressTarget)
+			}
+		}
+	}
 }
 
 func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (platform.ClipboardData, *clipboardImage, error) {
@@ -229,7 +247,7 @@ func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (p
 	return cd, pendingImg, nil
 }
 
-func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID) {
+func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID PointerID, typ PointerType, sessionGen uint64, button PointerButton) {
 	w := r.win
 	a := w.app
 	t := r.tree()
@@ -296,6 +314,7 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID) {
 		onEnd:        onEnd,
 		state:        extOutRunning,
 	}
+	r.clearExternalDragOutPressSlot(pointerID, typ, sessionGen, button)
 	a.extDragOuts = append(a.extDragOuts, sess)
 	filesHandedOff = true
 	r.syncInteractionFlags(srcID)
@@ -344,7 +363,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 		a.postExternal(func() {
 			a.recordAppError(errDuplicateExternalDragDone)
 		})
-		if sess.sourceWin != nil {
+		if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
 			sess.sourceWin.wakeOnNeedsFrame()
 		}
 		return
@@ -352,7 +371,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 	a.postExternal(func() {
 		a.onExternalDragOutDoneOnUI(sess, chosen)
 	})
-	if sess.sourceWin != nil {
+	if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
 		sess.sourceWin.wakeOnNeedsFrame()
 	}
 }

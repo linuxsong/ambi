@@ -107,10 +107,10 @@ func (e *activeFilePanel) wakeWindows() {
 	if e == nil {
 		return
 	}
-	if e.parentWin != nil && e.parentWin.app == e.app {
+	if e.parentWin != nil && e.parentWin.app == e.app && !e.parentWin.async.closedAtomic.Load() {
 		e.parentWin.wakeOnNeedsFrame()
 	}
-	if e.ownerWin != nil && e.ownerWin != e.parentWin && e.ownerWin.app == e.app {
+	if e.ownerWin != nil && e.ownerWin != e.parentWin && e.ownerWin.app == e.app && !e.ownerWin.async.closedAtomic.Load() {
 		e.ownerWin.wakeOnNeedsFrame()
 	}
 }

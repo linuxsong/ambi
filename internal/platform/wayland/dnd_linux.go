@@ -398,13 +398,14 @@ func (s *inputSeat) completeDragDrop(d seatDragState, data platform.ClipboardDat
 				// Drop can re-hit-test and negotiate again. Only the confirmed
 				// operation is legal, even if the source originally offered both.
 				op := eh.ExternalDrag(d.window, platform.ExternalDragEvent{
-					Kind:       platform.ExternalDragDrop,
-					X:          d.x,
-					Y:          d.y,
-					Formats:    dropFormats,
-					Allowed:    d.op,
-					AllowedSet: true,
-					Data:       data,
+					Kind:        platform.ExternalDragDrop,
+					X:           d.x,
+					Y:           d.y,
+					Formats:     dropFormats,
+					Allowed:     d.allowed,
+					AllowedSet:  true,
+					ConfirmedOp: d.op,
+					Data:        data,
 				})
 				accepted = op&d.op != 0
 			}

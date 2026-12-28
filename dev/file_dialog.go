@@ -1,7 +1,6 @@
 package dev
 
 import (
-	"reflect"
 	"slices"
 
 	"github.com/linuxsong/ambi/core"
@@ -52,70 +51,14 @@ func toAnyFileHandles(files []core.FileHandle) []any {
 	return out
 }
 
-func closeOneDevFile(h core.FileHandle) (panicVal any, panicked bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			panicVal = r
-			panicked = true
-		}
-	}()
-	_ = h.Close()
-	return nil, false
-}
-
-func isComparableWithoutNaN(val any) bool {
-	other := val
-	return val == other
-}
-
 func closeDevFilesIsolated(files []core.FileHandle, rethrowPanic bool) {
 	if len(files) == 0 {
 		return
 	}
-	type fileKey struct {
-		typ reflect.Type
-		val any
-		ptr uintptr
+	if !rethrowPanic {
+		defer func() { _ = recover() }()
 	}
-	var seen map[fileKey]struct{}
-	var firstPanic any
-	hasPanic := false
-	for _, fh := range files {
-		if isNilFileHandle(fh) {
-			continue
-		}
-		rv := reflect.ValueOf(fh)
-		var (
-			key    fileKey
-			hasKey bool
-		)
-		if rv.Kind() == reflect.Pointer {
-			if rv.Elem().Type().Size() > 0 {
-				key = fileKey{typ: rv.Type(), ptr: rv.Pointer()}
-				hasKey = true
-			}
-		} else if rv.Comparable() && isComparableWithoutNaN(fh) {
-			key = fileKey{typ: rv.Type(), val: fh}
-			hasKey = true
-		}
-		if hasKey {
-			if seen == nil {
-				seen = make(map[fileKey]struct{}, len(files))
-			}
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-		}
-		pv, panicked := closeOneDevFile(fh)
-		if panicked && !hasPanic {
-			firstPanic = pv
-			hasPanic = true
-		}
-	}
-	if rethrowPanic && hasPanic {
-		panic(firstPanic)
-	}
+	_ = (core.DataPackage{Files: files}).Close()
 }
 
 // Request returns a deep-copied snapshot of the held file dialog request.

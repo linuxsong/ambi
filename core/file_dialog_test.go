@@ -1601,3 +1601,51 @@ func TestRequestCloseModalBlockAndOwnsAppCleanShutdown(t *testing.T) {
 		t.Fatalf("shared RequestClose: closed=%v appAlive=%v, want true/true", hcShared.isClosed(), sharedApp.canAcceptWindow())
 	}
 }
+
+func TestFileDialogLateCallbackAfterWindowCloseDoesNotWakeClosedWindows(t *testing.T) {
+	t.Parallel()
+	var capturedDone func([]platform.FileHandle, error)
+	plat := &fdStreamMockPlatform{
+		onStreamOpen: func(_ context.Context, _ platform.OpenOptions, done func([]platform.FileHandle, error)) {
+			capturedDone = done
+		},
+	}
+	app := NewApp()
+	app.plat = plat
+	defer app.closeApp()
+
+	hcParent := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Style(NewStyle().Width(80).Height(80).Build())})
+	var opened bool
+	hcOwner := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Div().ID("btn").Style(NewStyle().Width(80).Height(80).Build()).OnClick(func(cx *Cx) {
+			opened = true
+			cx.OpenFiles(context.Background(), OpenFileOptions{Parent: hcParent.win}, func(*Cx, []FileHandle, error) {})
+		}),
+	})
+	hcParent.Frame()
+	hcOwner.Frame()
+	hcOwner.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+	hcOwner.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+	if !opened || capturedDone == nil {
+		t.Fatalf("expected OpenFileHandles started: opened=%v done=%v", opened, capturedDone != nil)
+	}
+	var parentWakes, ownerWakes atomic.Int32
+	hcParent.win.setOnNeedsFrame(func() { parentWakes.Add(1) })
+	hcOwner.win.setOnNeedsFrame(func() { ownerWakes.Add(1) })
+	hcParent.Close()
+	hcOwner.Close()
+	parentWakes.Store(0)
+	ownerWakes.Store(0)
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		capturedDone(nil, nil)
+	}()
+	<-doneCh
+	if parentWakes.Load() != 0 || ownerWakes.Load() != 0 {
+		t.Fatalf("late file dialog callback woke closed windows: parent=%d owner=%d, want 0, 0",
+			parentWakes.Load(), ownerWakes.Load())
+	}
+}

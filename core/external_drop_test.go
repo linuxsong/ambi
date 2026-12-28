@@ -23,6 +23,8 @@ type extSpyFile struct {
 	path       string
 	closeCalls atomic.Int32
 	openCalls  atomic.Int32
+	pathCalls  atomic.Int32
+	onPath     func(call int32) string
 	closeErr   error
 	panicMsg   string
 	blockRead  chan struct{}
@@ -31,7 +33,13 @@ type extSpyFile struct {
 func (f *extSpyFile) Name() string     { return f.name }
 func (f *extSpyFile) MIMEType() string { return f.mime }
 func (f *extSpyFile) Size() int64      { return f.size }
-func (f *extSpyFile) Path() string     { return f.path }
+func (f *extSpyFile) Path() string {
+	n := f.pathCalls.Add(1)
+	if f.onPath != nil {
+		return f.onPath(n)
+	}
+	return f.path
+}
 func (f *extSpyFile) OpenRead() (io.ReadCloser, error) {
 	f.openCalls.Add(1)
 	if f.blockRead != nil {
@@ -955,11 +963,30 @@ func TestExternalDragRetireOnCommitAcceptShrinkAndExpansion(t *testing.T) {
 	}
 
 	// Removing onDragOver while active recomputes default negotiatedOp=DropCopy -> flagHasDragOver restores!
+	// P1-4: removing OnExternalDragOver also enqueues an offline Leave: true to the old handler.
 	withOver.Set(false)
-	hc.Frame()
+	hc.Settle()
 	if hc.win.input.extDrag.negotiatedOp != DropCopy || hc.win.pipeline.tree.arena.resolve(id).flags&flagHasDragOver == 0 {
 		t.Fatalf("after removing onDragOver: op=%v flag=%v, want DropCopy, true",
 			hc.win.input.extDrag.negotiatedOp, hc.win.pipeline.tree.arena.resolve(id).flags&flagHasDragOver != 0)
+	}
+	if leaveCalls != 1 {
+		t.Fatalf("removing onDragOver leaveCalls = %d, want 1", leaveCalls)
+	}
+
+	// Re-arm withOver and simultaneously change accept (newMatched changes) + remove onDragOver.
+	withOver.Set(true)
+	acceptState.Set(DataFormatText)
+	hc.Settle()
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText|DataFormatHTML), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("re-hover op = %v, want DropMove", DropOperation(op))
+	}
+	acceptState.Set(DataFormatText | DataFormatHTML)
+	withOver.Set(false)
+	hc.Settle()
+	if !hc.win.input.extDrag.active || hc.win.input.extDrag.negotiatedOp != DropCopy || leaveCalls != 2 {
+		t.Fatalf("simultaneous accept change + remove onDragOver: active=%v op=%v leaveCalls=%d, want true, DropCopy, 2",
+			hc.win.input.extDrag.active, hc.win.input.extDrag.negotiatedOp, leaveCalls)
 	}
 
 	// Shrink to disjoint format (Image) -> retires hover on commit.
@@ -978,8 +1005,8 @@ func TestExternalDragRetireOnCommitAcceptShrinkAndExpansion(t *testing.T) {
 	}
 	acceptState.Set(DataFormatText | DataFormatFiles)
 	hc.Settle()
-	if hc.win.input.extDrag.active || leaveCalls != 1 {
-		t.Fatalf("expansion to Copy-only on Move-only source: active=%v leaveCalls=%d, want false, 1", hc.win.input.extDrag.active, leaveCalls)
+	if hc.win.input.extDrag.active || leaveCalls != 3 {
+		t.Fatalf("expansion to Copy-only on Move-only source: active=%v leaveCalls=%d, want false, 3", hc.win.input.extDrag.active, leaveCalls)
 	}
 }
 
@@ -1559,5 +1586,490 @@ func TestExternalDragAbortsActiveEditableSelectionDrag(t *testing.T) {
 	if hc.win.cursor.dirty || hc.win.cursor.committed != CursorDefault {
 		t.Fatalf("expected CursorDefault committed after external drag aborted editable drag: dirty=%v committed=%v",
 			hc.win.cursor.dirty, hc.win.cursor.committed)
+	}
+}
+
+func TestExternalDropConfirmedOpPreservesSourceAllowedAndConstrainsFinalOp(t *testing.T) {
+	t.Parallel()
+	var gotA, gotB ExternalDropEvent
+	var dropA, dropB int
+	root := Column(
+		Div().ID("zoneA").
+			Style(NewStyle().Width(100).Height(50).Build()).
+			OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+				return DropMove
+			}).
+			OnExternalDrop(DataFormatText|DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+				dropA++
+				gotA = ev
+				_ = ev.Data.Close()
+				return true
+			}),
+		Div().ID("zoneB").
+			Style(NewStyle().Width(100).Height(50).Build()).
+			OnExternalDrop(DataFormatText|DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+				dropB++
+				gotB = ev
+				_ = ev.Data.Close()
+				return true
+			}),
+	)
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Same target: full source Allowed preserved, Operation narrowed by ConfirmedOp=DragMove.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("hover zoneA op = %v, want DropMove", DropOperation(op))
+	}
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           20,
+		Formats:     platform.ClipboardText,
+		Allowed:     platform.DragCopy | platform.DragMove,
+		AllowedSet:  true,
+		ConfirmedOp: platform.DragMove,
+		Data:        platform.ClipboardData{Text: "move-me", HasText: true},
+	})
+	if op != platform.DragMove || dropA != 1 || gotA.Allowed != (DropCopy|DropMove) || gotA.Operation != DropMove {
+		t.Fatalf("same-target Move drop: op=%v dropA=%d allowed=%v evOp=%v", op, dropA, gotA.Allowed, gotA.Operation)
+	}
+
+	// 2. Same target with Files + ConfirmedOp=DragMove: Copy-only & Move => DropNone, file closed without calling onDrop.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("hover zoneA #2 op = %v, want DropMove", DropOperation(op))
+	}
+	rejFile := &extSpyFile{name: "rej.txt"}
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           20,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy | platform.DragMove,
+		AllowedSet:  true,
+		ConfirmedOp: platform.DragMove,
+		FileHandles: []platform.FileHandle{rejFile},
+	})
+	if op != platform.DragNone || dropA != 1 || rejFile.closeCalls.Load() != 1 {
+		t.Fatalf("file drop with ConfirmedOp=Move: op=%v dropA=%d closed=%d", op, dropA, rejFile.closeCalls.Load())
+	}
+
+	// 3. Re-hit-test to unhovered zoneB with ConfirmedOp=DragMove: rejected (default Copy & Move == None), handle closed.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("hover zoneA #3 op = %v, want DropMove", DropOperation(op))
+	}
+	rehitFile := &extSpyFile{name: "rehit.txt"}
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           70,
+		Formats:     platform.ClipboardText | platform.ClipboardFiles,
+		Allowed:     platform.DragCopy | platform.DragMove,
+		AllowedSet:  true,
+		ConfirmedOp: platform.DragMove,
+		Data:        platform.ClipboardData{Text: "nope", HasText: true},
+		FileHandles: []platform.FileHandle{rehitFile},
+	})
+	if op != platform.DragNone || dropB != 0 || rehitFile.closeCalls.Load() != 1 {
+		t.Fatalf("re-hit zoneB ConfirmedOp=Move: op=%v dropB=%d closed=%d", op, dropB, rehitFile.closeCalls.Load())
+	}
+
+	// 4. Re-hit-test to unhovered zoneB with ConfirmedOp=DragCopy: accepted with full source Allowed and Operation=DropCopy.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("hover zoneA #4 op = %v, want DropMove", DropOperation(op))
+	}
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           70,
+		Formats:     platform.ClipboardText,
+		Allowed:     platform.DragCopy | platform.DragMove,
+		AllowedSet:  true,
+		ConfirmedOp: platform.DragCopy,
+		Data:        platform.ClipboardData{Text: "copy-to-b", HasText: true},
+	})
+	if op != platform.DragCopy || dropB != 1 || gotB.Allowed != (DropCopy|DropMove) || gotB.Operation != DropCopy {
+		t.Fatalf("re-hit zoneB ConfirmedOp=Copy: op=%v dropB=%d allowed=%v evOp=%v", op, dropB, gotB.Allowed, gotB.Operation)
+	}
+}
+
+func TestExternalDragAbortsActiveScrollbarDragAndExtOutPending(t *testing.T) {
+	t.Parallel()
+	root := Column(
+		ScrollView(ScrollViewSpec{
+			Axis:  ScrollAxisVertical,
+			Child: Div().Style(NewStyle().Width(100).Height(500).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()),
+		Div().ID("extSrc").
+			Style(NewStyle().Width(100).Height(40).Build()).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return TextPackage("out"), DropCopy
+			}, nil),
+		Div().ID("dropZone").
+			Style(NewStyle().Width(100).Height(40).Build()).
+			OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true }),
+	)
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Start scrollbar thumb drag (thumb sits along right edge X=[90..100], Y=[0..24]).
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 95, Y: 10},
+	})
+	if !hc.win.scroll.drag.active() {
+		t.Fatal("expected active scrollbar thumb drag before external drag entry")
+	}
+	if op := hc.DragExternalAt(20, 155, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("external drag hover op = %v, want DropCopy", DropOperation(op))
+	}
+	if hc.win.scroll.drag.active() {
+		t.Fatal("expected external drag entry to cancel active scrollbar drag")
+	}
+	hc.LeaveExternalDrag()
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 95, Y: 10},
+	})
+
+	// 2. Arm ExternalDraggable pending state, then enter external drag -> clears extOutPending.
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 115},
+	})
+	if !hc.win.input.extOutPending.active {
+		t.Fatal("expected extOutPending armed on primary down")
+	}
+	if op := hc.DragExternalAt(20, 155, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("external drag hover #2 op = %v, want DropCopy", DropOperation(op))
+	}
+	if hc.win.input.extOutPending.active {
+		t.Fatal("expected external drag entry to clear extOutPending")
+	}
+}
+
+func TestExternalDragMoveEarlyExitFlushesDeferredLeaveAndOverflowRetiresHover(t *testing.T) {
+	t.Parallel()
+	var leaveCalls int
+	flushMode := NewState(0) // 1 = retireForFlushAbort, 2 = hide
+	var hc *headlessCore
+	dragOverStyle := NewStyle().Width(100).Height(100).
+		DragOver(NewStyle().Cursor(CursorGrab).Build()).Build()
+
+	root := Func(func(cx *Cx) Element {
+		mode := flushMode.Get(cx)
+		if hc != nil && hc.win.input.flush.phase == flushRunning && mode == 1 {
+			hc.win.input.retireForFlushAbort()
+		}
+		return Div().ID("zone").
+			Style(dragOverStyle).
+			OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+				if ev.Leave {
+					leaveCalls++
+					return DropNone
+				}
+				return DropCopy
+			}).
+			OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true })
+	})
+	hc, _, _ = newExtTestHeadless(t, root)
+
+	// 1. deliverExternalMove early exit on queue.overflow flushes Leave and cursor immediately.
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Position: Point{X: 20, Y: 20},
+	})
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #1 op = %v, want DropCopy", DropOperation(op))
+	}
+	if hc.win.cursor.committed != CursorGrab {
+		t.Fatalf("cursor = %v, want CursorGrab", hc.win.cursor.committed)
+	}
+	hc.win.input.queue.overflow = true
+	if op := hc.DragExternalAt(25, 25, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropNone {
+		t.Fatalf("overflow move op = %v, want DropNone", DropOperation(op))
+	}
+	if hc.win.input.extDrag.active || leaveCalls != 1 || hc.win.pipeline.lifecycle.hasPostEvents() || hc.win.cursor.dirty || hc.win.cursor.committed != CursorDefault {
+		t.Fatalf("move overflow early exit: active=%v leaves=%d hasPost=%v dirty=%v cursor=%v",
+			hc.win.input.extDrag.active, leaveCalls, hc.win.pipeline.lifecycle.hasPostEvents(), hc.win.cursor.dirty, hc.win.cursor.committed)
+	}
+	hc.win.input.queue.overflow = false
+
+	// 2. deliverExternalMove early exit when prepareLogicalFlush invokes retireForFlushAbort.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #2 op = %v, want DropCopy", DropOperation(op))
+	}
+	flushMode.Set(1)
+	if op := hc.DragExternalAt(25, 25, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropNone {
+		t.Fatalf("flush-abort move op = %v, want DropNone", DropOperation(op))
+	}
+	if hc.win.input.extDrag.active || leaveCalls != 2 || hc.win.pipeline.lifecycle.hasPostEvents() || hc.win.cursor.dirty || hc.win.cursor.committed != CursorDefault {
+		t.Fatalf("move flushAbort early exit: active=%v leaves=%d hasPost=%v dirty=%v cursor=%v",
+			hc.win.input.extDrag.active, leaveCalls, hc.win.pipeline.lifecycle.hasPostEvents(), hc.win.cursor.dirty, hc.win.cursor.committed)
+	}
+
+	// 3. deliverExternalMove early exit when prepareLogicalFlush calls w.hide().
+	flushMode.Set(0)
+	hc.Settle()
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #3 op = %v, want DropCopy", DropOperation(op))
+	}
+	hc.app.postExternal(func() {
+		hc.win.hide()
+	})
+	if op := hc.DragExternalAt(25, 25, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropNone {
+		t.Fatalf("hide-in-flush move op = %v, want DropNone", DropOperation(op))
+	}
+	if hc.win.input.extDrag.active || leaveCalls != 3 || hc.win.pipeline.lifecycle.hasPostEvents() {
+		t.Fatalf("move hide early exit: active=%v leaves=%d hasPost=%v, want false, 3, false",
+			hc.win.input.extDrag.active, leaveCalls, hc.win.pipeline.lifecycle.hasPostEvents())
+	}
+
+	// 4. drainPendingInputs overflow recovery retires active extDrag and flushes Leave.
+	hc.win.show()
+	flushMode.Set(0)
+	hc.Settle()
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #4 op = %v, want DropCopy", DropOperation(op))
+	}
+	hc.win.input.queue.overflow = true
+	hc.win.drainPendingInputsAtSafeExit()
+	if hc.win.input.extDrag.active || leaveCalls != 4 || hc.win.pipeline.lifecycle.hasPostEvents() {
+		t.Fatalf("drainPendingInputs overflow: active=%v leaves=%d hasPost=%v, want false, 4, false",
+			hc.win.input.extDrag.active, leaveCalls, hc.win.pipeline.lifecycle.hasPostEvents())
+	}
+}
+
+func TestExternalDropStreamPathPanicReturnsDropNoneAndClosesPathHandles(t *testing.T) {
+	t.Parallel()
+	var dropCalls int
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatFiles, func(_ *Cx, _ ExternalDropEvent) bool {
+			dropCalls++
+			return true
+		})
+	hc, errs, mu := newExtTestHeadless(t, root)
+
+	panicSpy := &extSpyFile{
+		name: "boom.txt",
+		onPath: func(int32) string {
+			panic("stream-path-boom")
+		},
+	}
+	otherSpy := &extSpyFile{name: "ok.txt"}
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           20,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy,
+		AllowedSet:  true,
+		Data:        platform.ClipboardData{Files: []string{"/tmp/path-handle.txt"}},
+		FileHandles: []platform.FileHandle{panicSpy, otherSpy},
+	})
+	if op != platform.DragNone || dropCalls != 0 {
+		t.Fatalf("stream Path() panic drop: op=%v dropCalls=%d, want DragNone, 0", op, dropCalls)
+	}
+	if panicSpy.closeCalls.Load() != 1 || otherSpy.closeCalls.Load() != 1 {
+		t.Fatalf("stream handles not closed on Path() panic: panicSpy=%d otherSpy=%d",
+			panicSpy.closeCalls.Load(), otherSpy.closeCalls.Load())
+	}
+	mu.Lock()
+	gotErrs := append([]error(nil), (*errs)...)
+	mu.Unlock()
+	if len(gotErrs) == 0 || !strings.Contains(gotErrs[0].Error(), "stream-path-boom") {
+		t.Fatalf("expected recorded Path() panic error, got %v", gotErrs)
+	}
+}
+
+func TestExternalDropStreamPathQueriedOnceNoTOCTOU(t *testing.T) {
+	t.Parallel()
+	var gotFiles []FileHandle
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+			gotFiles = ev.Data.Files
+			return true
+		})
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	toctouSpy := &extSpyFile{
+		name: "same.txt",
+		onPath: func(call int32) string {
+			if call > 1 {
+				panic("TOCTOU: Path() called more than once")
+			}
+			return "/tmp/dir/../same.txt"
+		},
+	}
+	otherSpy := &extSpyFile{name: "other.txt", path: "/tmp/other.txt"}
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           20,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy,
+		AllowedSet:  true,
+		Data:        platform.ClipboardData{Files: []string{"/tmp/./same.txt"}},
+		FileHandles: []platform.FileHandle{toctouSpy, otherSpy},
+	})
+	if op != platform.DragCopy {
+		t.Fatalf("op = %v, want DragCopy", op)
+	}
+	if toctouSpy.pathCalls.Load() != 1 || otherSpy.pathCalls.Load() != 1 {
+		t.Fatalf("stream Path() call counts = (%d, %d), want (1, 1)",
+			toctouSpy.pathCalls.Load(), otherSpy.pathCalls.Load())
+	}
+	if len(gotFiles) != 2 || gotFiles[0] != toctouSpy || gotFiles[1] != otherSpy {
+		t.Fatalf("unexpected deduped drop files: %+v", gotFiles)
+	}
+	_ = DataPackage{Files: gotFiles}.Close()
+}
+
+func TestExternalDropZeroByteCustomBubblesToAncestorTextTarget(t *testing.T) {
+	t.Parallel()
+	var outerText string
+	var innerCalls int
+	root := Div().ID("outer").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+			outerText = ev.Data.Text
+			return true
+		}).
+		Children(
+			Div().ID("inner").
+				Style(NewStyle().Width(60).Height(60).Build()).
+				OnExternalDrop(DataFormatCustom, func(_ *Cx, _ ExternalDropEvent) bool {
+					innerCalls++
+					return true
+				}),
+		)
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardCustom,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "bubbled-text",
+			HasText: true,
+			Custom:  map[string][]byte{"application/x-empty": {}},
+		},
+	})
+	if op != platform.DragCopy || innerCalls != 0 || outerText != "bubbled-text" {
+		t.Fatalf("0-byte custom bubbling: op=%v innerCalls=%d outerText=%q", op, innerCalls, outerText)
+	}
+}
+
+func TestExternalDragAppClosingRetiresSilently(t *testing.T) {
+	t.Parallel()
+	var leaveCalls int
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+			if ev.Leave {
+				leaveCalls++
+			}
+			return DropCopy
+		}).
+		OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true })
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// Inbound Leave during appClosing retires silently without firing callback.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #1 op = %v, want DropCopy", DropOperation(op))
+	}
+	hc.app.lifeState = appClosing
+	hc.win.deliverExternalDrag(platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+	if hc.win.input.extDrag.active || leaveCalls != 0 {
+		t.Fatalf("Leave during appClosing: active=%v leaveCalls=%d, want false, 0", hc.win.input.extDrag.active, leaveCalls)
+	}
+
+	// Inbound Drop during appClosing also retires silently without firing callback.
+	hc.app.lifeState = appAlive
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover #2 op = %v, want DropCopy", DropOperation(op))
+	}
+	hc.app.lifeState = appClosing
+	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data:       platform.ClipboardData{Text: "closing", HasText: true},
+	}); op != platform.DragNone {
+		t.Fatalf("Drop during appClosing op = %v, want DragNone", op)
+	}
+	hc.app.lifeState = appAlive
+	hc.Settle()
+	if hc.win.input.extDrag.active || leaveCalls != 0 {
+		t.Fatalf("Drop during appClosing: active=%v leaveCalls=%d, want false, 0", hc.win.input.extDrag.active, leaveCalls)
+	}
+}
+
+func TestExternalDragMidFrameHandlerSwapBusyLeaveAndFlushAbortCallOldHandler(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		flushAbort bool
+	}{
+		{name: "busy_leave", flushAbort: false},
+		{name: "flush_abort", flushAbort: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			swapped := NewState(false)
+			var oldLeaves, newCalls int
+			var oldOffline bool
+			var hc *headlessCore
+			root := Func(func(cx *Cx) Element {
+				isSwapped := swapped.Get(cx)
+				d := Div().ID("zone").Key("zone").
+					Style(NewStyle().Width(100).Height(100).Build()).
+					OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true })
+				if !isSwapped {
+					d.OnExternalDragOver(func(cx *Cx, ev ExternalDropEvent) DropOperation {
+						if ev.Leave {
+							oldLeaves++
+							oldOffline = cx.offline != nil
+							return DropNone
+						}
+						return DropCopy
+					})
+				} else {
+					if hc != nil && hc.win.input.extDrag.active {
+						if tc.flushAbort && hc.win.input.flush.phase == flushRunning {
+							hc.win.input.retireForFlushAbort()
+						} else if !tc.flushAbort {
+							hc.win.deliverExternalDrag(platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+						}
+					}
+					d.OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+						newCalls++
+						return DropCopy
+					})
+				}
+				return d
+			})
+			hc, _, _ = newExtTestHeadless(t, root)
+			if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+				t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
+			}
+			swapped.Set(true)
+			if tc.flushAbort {
+				_ = hc.DragExternalAt(25, 25, uint16(DataFormatText), uint8(DropCopy), true)
+				hc.Settle()
+			} else {
+				hc.Frame()
+			}
+			if oldLeaves != 1 || !oldOffline || newCalls != 0 {
+				t.Fatalf("%s: oldLeaves=%d oldOffline=%v newCalls=%d, want 1, true, 0",
+					tc.name, oldLeaves, oldOffline, newCalls)
+			}
+		})
 	}
 }

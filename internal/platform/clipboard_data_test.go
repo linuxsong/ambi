@@ -483,4 +483,15 @@ func TestFilterClipboardDataDropsEmptyCustomAndPreservesHasText(t *testing.T) {
 	if onlyEmpty.Custom != nil {
 		t.Fatalf("FilterClipboardData(only empty custom) = %v, want nil", onlyEmpty.Custom)
 	}
+	if got := ClipboardDataFormats(ClipboardData{
+		Text:   "hello",
+		Custom: map[string][]byte{"application/x-empty": {}, "application/x-nil": nil},
+	}); got != ClipboardText {
+		t.Fatalf("ClipboardDataFormats(0-byte custom + text) = %v, want ClipboardText", got)
+	}
+	if got := ClipboardDataFormats(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}, "application/x-keep": {1}},
+	}); got != ClipboardCustom {
+		t.Fatalf("ClipboardDataFormats(mixed custom) = %v, want ClipboardCustom", got)
+	}
 }

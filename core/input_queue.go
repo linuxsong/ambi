@@ -330,8 +330,16 @@ var contextMenuSlotButtons = [2]PointerButtons{
 	1: PointerButtonsSecondary,
 }
 
+func crossesOutToIn(anchorPos, tailPos, nextPos Point) bool {
+	return distSq(anchorPos, tailPos) >= defaultDragThresholdSq &&
+		distSq(anchorPos, nextPos) < defaultDragThresholdSq
+}
+
+// anchorNeedsWitness applies to unconditional position-cancel anchors (such as
+// secondary-press / context-menu pending state or non-primary buttons), where any
+// prior out-of-threshold PointerMove in the queue already guarantees cancellation.
 func (r *inputRouter) anchorNeedsWitness(anchorPos Point, fromIdx, tailIdx int, id PointerID, typ PointerType, tailPos, nextPos Point) bool {
-	if distSq(anchorPos, tailPos) < defaultDragThresholdSq || distSq(anchorPos, nextPos) >= defaultDragThresholdSq {
+	if !crossesOutToIn(anchorPos, tailPos, nextPos) {
 		return false
 	}
 	for i := tailIdx - 1; i >= fromIdx; i-- {
@@ -343,6 +351,16 @@ func (r *inputRouter) anchorNeedsWitness(anchorPos Point, fromIdx, tailIdx int, 
 		}
 	}
 	return true
+}
+
+// buttonAnchorNeedsWitness distinguishes primary-button anchors (which can initiate
+// conditional dragPending where an earlier out-of-threshold move might be consumed
+// by a child without starting a drag) from non-primary unconditional cancel anchors.
+func (r *inputRouter) buttonAnchorNeedsWitness(btn PointerButton, anchorPos Point, fromIdx, tailIdx int, id PointerID, typ PointerType, tailPos, nextPos Point) bool {
+	if btn == PointerButtonPrimary {
+		return crossesOutToIn(anchorPos, tailPos, nextPos)
+	}
+	return r.anchorNeedsWitness(anchorPos, fromIdx, tailIdx, id, typ, tailPos, nextPos)
 }
 
 func (r *inputRouter) secondaryPendingNeedsWitness(sess *pointerSession, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
@@ -361,7 +379,7 @@ func (r *inputRouter) secondaryPendingNeedsWitness(sess *pointerSession, closedB
 func (r *inputRouter) preQueueAnchorsNeedWitness(id PointerID, typ PointerType, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
 	if r.activeDownAnchor.valid && r.activeDownAnchor.pointerID == id && r.activeDownAnchor.typ == typ {
 		if mask, ok := r.activeDownAnchor.button.Mask(); ok && closedButtons&mask == 0 &&
-			r.anchorNeedsWitness(r.activeDownAnchor.pos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
+			r.buttonAnchorNeedsWitness(r.activeDownAnchor.button, r.activeDownAnchor.pos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
 			return true
 		}
 	}
@@ -371,7 +389,7 @@ func (r *inputRouter) preQueueAnchorsNeedWitness(id PointerID, typ PointerType, 
 	}
 	sess := &r.pointers[sessIdx]
 	if sess.drag.state == dragPending && closedButtons&PointerButtonsPrimary == 0 &&
-		r.anchorNeedsWitness(sess.drag.startPos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
+		crossesOutToIn(sess.drag.startPos, tailPos, nextPos) {
 		return true
 	}
 	return r.secondaryPendingNeedsWitness(sess, closedButtons, tailIdx, tailPos, nextPos)
@@ -414,7 +432,7 @@ func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
 			}
 		case PointerDown:
 			if mask, ok := pe.Button.Mask(); ok && closedButtons&mask == 0 &&
-				r.anchorNeedsWitness(pe.Position, i+1, tailIdx, id, typ, tailPos, nextPos) {
+				r.buttonAnchorNeedsWitness(pe.Button, pe.Position, i+1, tailIdx, id, typ, tailPos, nextPos) {
 				return false
 			}
 		default: // PointerMove, PointerEnter, PointerLeave never close threshold anchors.

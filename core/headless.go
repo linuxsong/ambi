@@ -155,12 +155,14 @@ func (w *Window) resumeScrollbars() { //nolint:unused // invoked by Window.show/
 			needWake = true
 		}
 	}
-	// Stage 2: autoHide-gated deadline reconciliation and rebuild recovery.
+	// Stage 2: rebuild recovery applies to both autoHide transitions (false->true and true->false)
+	// that occurred while hidden so the window repaints with the updated policy upon show().
+	if w.scroll.needAutoHideRebuild {
+		w.pipeline.render.visualStale = true
+		needWake = true
+	}
+	// Stage 3: autoHide-gated deadline reconciliation.
 	if windowScrollbarAutoHideActive(w) {
-		if w.scroll.needAutoHideRebuild {
-			w.pipeline.render.visualStale = true
-			needWake = true
-		}
 		earliest, hasEarliest, anyDue := w.scanScrollbarAutoHideDeadlines(w.currentNow())
 		if anyDue {
 			needWake = true

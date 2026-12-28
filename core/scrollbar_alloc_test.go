@@ -104,4 +104,45 @@ func TestScrollbarDragHoverAndFadeZeroAllocs(t *testing.T) {
 	if fadeAllocs != 0 {
 		t.Fatalf("scrollbar FadeOut steady frame allocated %v allocs/op, want 0", fadeAllocs)
 	}
+
+	// 4. Steady-state auto-hide continuous scroll re-arming internalTimerScrollbar = 0 allocs/op.
+	hcRearm := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ScrollView(ScrollViewSpec{
+			Axis:  ScrollAxisVertical,
+			Child: Div().Style(NewStyle().Width(100).Height(500).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()),
+		Width:                150,
+		Height:               150,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hcRearm.Close)
+	hcRearm.win.app.setScrollbarAutoHide(true)
+	hcRearm.Frame()
+	var wheelStep float32 = 20
+	for range 4 {
+		hcRearm.win.pipeline.now = hcRearm.win.pipeline.now.Add(16 * time.Millisecond)
+		hcRearm.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: wheelStep})
+		hcRearm.Frame()
+		wheelStep = -wheelStep
+	}
+	beforeDL, hasBefore := hcRearm.win.timers.hasScrollbarIdleTimerAt()
+	if !hasBefore {
+		t.Fatal("expected armed internalTimerScrollbar before steady scroll re-arm bench")
+	}
+	rearmAllocs := testing.AllocsPerRun(100, func() {
+		hcRearm.win.pipeline.now = hcRearm.win.pipeline.now.Add(16 * time.Millisecond)
+		hcRearm.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: wheelStep})
+		hcRearm.Frame()
+		wheelStep = -wheelStep
+	})
+	afterDL, hasAfter := hcRearm.win.timers.hasScrollbarIdleTimerAt()
+	if !hasAfter || !afterDL.After(beforeDL) {
+		t.Fatalf("expected internalTimerScrollbar deadline to advance on continuous scroll: before=%v after=%v has=%v", beforeDL, afterDL, hasAfter)
+	}
+	if rearmAllocs != 0 {
+		t.Fatalf("scrollbar auto-hide scroll timer re-arm allocated %v allocs/op, want 0", rearmAllocs)
+	}
 }

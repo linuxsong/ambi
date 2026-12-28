@@ -2815,8 +2815,12 @@ func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
 	r.win.scroll.preInterruptTarget = hit.nodeID
 }
 
+func (r *inputRouter) canWakeForScrollbar() bool {
+	return r != nil && r.win != nil && !r.win.hidden && !r.win.closed
+}
+
 func (r *inputRouter) recordScrollbarHoldRelease(t *treeStore, target scrollbarTarget) {
-	if r == nil || r.win == nil || t == nil || !target.nodeID.Valid() {
+	if r == nil || r.win == nil || r.win.closed || t == nil || !target.nodeID.Valid() {
 		return
 	}
 	if r.win.scroll.hover.target == target {
@@ -2855,7 +2859,7 @@ func (r *inputRouter) clearScrollbarHover(t *treeStore, wake bool) bool {
 		}
 	}
 	r.win.markCursorDirty()
-	if wake && !r.win.hidden {
+	if wake && r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 	return true
@@ -2874,13 +2878,13 @@ func (r *inputRouter) cancelActiveScrollbarDrag(t *treeStore) {
 		}
 	}
 	r.win.markCursorDirty()
-	if !r.win.hidden {
+	if r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 }
 
 func (r *inputRouter) finishEndedScrollbarDrag(t *treeStore, oldDrag scrollbarTarget) {
-	if !oldDrag.nodeID.Valid() {
+	if r == nil || r.win == nil || r.win.closed || !oldDrag.nodeID.Valid() {
 		return
 	}
 	r.recordScrollbarHoldRelease(t, oldDrag)
@@ -2893,7 +2897,7 @@ func (r *inputRouter) finishEndedScrollbarDrag(t *treeStore, oldDrag scrollbarTa
 			t.markDirty(n, dirtyPaint)
 		}
 	}
-	if !r.win.hidden {
+	if r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 }
@@ -2922,7 +2926,7 @@ func (r *inputRouter) retireScrollbarStateSilently(t *treeStore) bool {
 }
 
 func (r *inputRouter) retireScrollbarTargets(t *treeStore) {
-	if r == nil || r.win == nil {
+	if r == nil || r.win == nil || r.win.closed {
 		return
 	}
 	needWake := false
@@ -2937,7 +2941,7 @@ func (r *inputRouter) retireScrollbarTargets(t *treeStore) {
 				}
 			}
 			r.win.markCursorDirty()
-			if !r.win.hidden {
+			if r.canWakeForScrollbar() {
 				needWake = true
 			}
 		}
@@ -2945,18 +2949,18 @@ func (r *inputRouter) retireScrollbarTargets(t *treeStore) {
 	if r.win.scroll.hover.target.nodeID.Valid() {
 		oldHover := r.win.scroll.hover.target
 		if !scrollbarAxisLiveForInteraction(t, oldHover.nodeID, oldHover.axis) {
-			if r.clearScrollbarHover(t, false) && !r.win.hidden {
+			if r.clearScrollbarHover(t, false) && r.canWakeForScrollbar() {
 				needWake = true
 			}
 		}
 	}
-	if needWake {
+	if needWake && r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 }
 
 func (r *inputRouter) syncScrollbarHoverFromRawHit(id PointerID, typ PointerType, pos Point, rawHit *RenderNode) {
-	if r == nil || r.win == nil || r.win.scroll.drag.active() {
+	if r == nil || r.win == nil || r.win.closed || r.win.scroll.drag.active() {
 		return
 	}
 	t := r.tree()
@@ -2982,7 +2986,7 @@ func (r *inputRouter) syncScrollbarHoverFromRawHit(id PointerID, typ PointerType
 		t.markDirty(n, dirtyPaint)
 	}
 	r.win.markCursorDirty()
-	if !r.win.hidden {
+	if r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 }
@@ -3024,21 +3028,30 @@ func (r *inputRouter) reevaluateScrollbarHoverAfterSuppressionExit(id PointerID,
 	r.syncScrollbarHoverFromRawHit(id, typ, sess.lastPos, rawHit)
 }
 
-func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis) bool {
+func liveScrollbarAxisGeom(t *treeStore, id NodeID, axis scrollbarAxis, active bool) (*RenderNode, scrollbarAxisGeom, bool) {
 	if t == nil || !id.Valid() {
-		return false
+		return nil, scrollbarAxisGeom{}, false
 	}
 	n := t.arena.resolve(id)
 	if n == nil || !nodeEligibleForPointer(t, n) || effectiveNodeOpacity(n) <= 0 {
-		return false
+		return nil, scrollbarAxisGeom{}, false
 	}
 	if n.flags&flagScrollable == 0 || n.scrollCold() == nil {
-		return false
+		return nil, scrollbarAxisGeom{}, false
 	}
 	rs, _ := n.effectiveResolvedStyle()
-	geoms := computeScrollbarGeometry(n, rs, normalizeScale(t.presentedScale), [2]bool{})
-	geom := geoms[axis]
-	return geom.ok && geom.trackSpan > 0
+	var activeAxes [2]bool
+	activeAxes[axis] = active
+	geom := computeScrollbarGeometry(n, rs, normalizeScale(t.presentedScale), activeAxes)[axis]
+	if !geom.ok || geom.trackSpan <= 0 {
+		return nil, scrollbarAxisGeom{}, false
+	}
+	return n, geom, true
+}
+
+func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis) bool {
+	_, _, ok := liveScrollbarAxisGeom(t, id, axis, false)
+	return ok
 }
 
 func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnIdx int, mask PointerButtons, ev PointerEvent) bool {
@@ -3102,7 +3115,7 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 	r.clearScrollbarHover(t, false)
 	t.markDirty(n, dirtyPaint)
 	r.win.markCursorDirty()
-	if !r.win.hidden {
+	if r.canWakeForScrollbar() {
 		r.wakeIfNeeded(true)
 	}
 	return true
@@ -3114,20 +3127,12 @@ func (r *inputRouter) handleScrollbarDragMove(ev PointerEvent) {
 		return
 	}
 	t := r.tree()
-	if !scrollbarAxisLiveForInteraction(t, drag.target.nodeID, drag.target.axis) {
+	n, geom, ok := liveScrollbarAxisGeom(t, drag.target.nodeID, drag.target.axis, true)
+	if !ok {
 		r.cancelActiveScrollbarDrag(t)
 		return
 	}
-	n := t.arena.resolve(drag.target.nodeID)
 	sc := n.scrollCold()
-	rs, _ := n.effectiveResolvedStyle()
-	var active [2]bool
-	active[drag.target.axis] = true
-	geom := computeScrollbarGeometry(n, rs, normalizeScale(t.presentedScale), active)[drag.target.axis]
-	if !geom.ok || geom.trackSpan <= 0 {
-		r.cancelActiveScrollbarDrag(t)
-		return
-	}
 	next := sc.offset
 	if drag.target.axis == scrollbarHorizontal {
 		deltaPx := ev.Position.X - drag.startPointerAxis

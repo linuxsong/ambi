@@ -104,7 +104,7 @@ type presentedScrollbarAxis struct {
 	paintOrder   uint32
 	winHitRect   Rect
 	winThumbRect Rect
-	clipStart    uint16
+	clipStart    uint32
 	clipCount    uint16
 }
 
@@ -112,7 +112,7 @@ type presentedScrollbarOccluder struct {
 	paintOrder uint32
 	winBounds  Rect
 	radii      [4]float32
-	clipStart  uint16
+	clipStart  uint32
 	clipCount  uint16
 }
 
@@ -277,7 +277,7 @@ func pointInPresentedClip(c presentedScrollbarClip, pt Point) bool {
 	return pointInRoundedRect(c.winBounds, c.radii, pt)
 }
 
-func pointMatchesPresentedClips(clips []presentedScrollbarClip, start, count uint16, pt Point) bool {
+func pointMatchesPresentedClips(clips []presentedScrollbarClip, start uint32, count uint16, pt Point) bool {
 	s := int(start)
 	e := s + int(count)
 	if e > len(clips) {
@@ -436,16 +436,12 @@ func horizontalScrollbarTrack(winVisPB Rect, dir LayoutDirection, hasVertical bo
 	if hvis.Width < scrollbarTrackWidth || hvis.Height < scrollbarTrackWidth {
 		return Rect{}, false
 	}
-	hTrack := Rect{
+	return Rect{
 		X:      hvis.X,
 		Y:      hvis.Y + hvis.Height - scrollbarTrackWidth,
 		Width:  hvis.Width,
 		Height: scrollbarTrackWidth,
-	}
-	if !scrollbarTrackVisible(hTrack, hvis) {
-		return Rect{}, false
-	}
-	return hTrack, true
+	}, true
 }
 
 func buildScrollbarAxisGeom(

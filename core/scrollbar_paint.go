@@ -72,14 +72,14 @@ func (p *framePipeline) popPresentedClip() {
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:len(p.scrollbar.clipStack)-1]
 }
 
-func (p *framePipeline) appendCurrentClipsToSnap(snap *presentedScrollbarSnapshot) (uint16, uint16) {
+func (p *framePipeline) appendCurrentClipsToSnap(snap *presentedScrollbarSnapshot) (uint32, uint16) {
 	n := len(p.scrollbar.clipStack)
 	if n == 0 {
 		return 0, 0
 	}
 	start := len(snap.clips)
 	snap.clips = append(snap.clips, p.scrollbar.clipStack...)
-	return uint16(start), uint16(n)
+	return uint32(start), uint16(n)
 }
 
 func (p *framePipeline) recordPresentedOccluder(winBounds Rect, radii [4]float32) {

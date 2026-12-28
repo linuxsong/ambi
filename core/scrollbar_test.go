@@ -501,6 +501,186 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		}
 	})
 
+	t.Run("hide_autohide_true_to_false_show_wakes_and_repaints", func(t *testing.T) {
+		t.Parallel()
+		ctrl := NewScrollController()
+		wakes := 0
+		hc := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			Child:      Div().Style(NewStyle().Width(100).Height(300).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 200, 200, 1, &wakes)
+		hc.win.app.setScrollbarAutoHide(true)
+		hc.Frame()
+		// Fade fully to Hidden so turning autoHide off while hidden requires an actual repaint to show scrollbars.
+		hc.Advance(scrollbarIdleDelay + LightTheme().DurationSlow + 50*time.Millisecond)
+		sc := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID()).scrollCold()
+		if sc.scrollbar[scrollbarVertical].phase != scrollbarPhaseHidden {
+			t.Fatalf("expected Hidden before hide(), got %v", sc.scrollbar[scrollbarVertical].phase)
+		}
+		// Plain hide->show without policy change must NOT spuriously wake.
+		hc.win.hide()
+		wakes = 0
+		hc.win.show()
+		if wakes != 0 {
+			t.Fatalf("plain hide->show without autoHide change should wake 0 times, got %d", wakes)
+		}
+		// Hide -> toggle autoHide true -> false while hidden.
+		hc.win.hide()
+		hc.win.app.setScrollbarAutoHide(false)
+		if !hc.win.scroll.needAutoHideRebuild {
+			t.Fatal("expected needAutoHideRebuild=true on hidden true->false transition")
+		}
+		// First show() without repaint must wake and retain needAutoHideRebuild across another hide->show.
+		wakes = 0
+		hc.win.show()
+		if wakes == 0 || !hc.win.scroll.needAutoHideRebuild {
+			t.Fatalf("first show() after hidden true->false must wake & retain rebuild flag: wakes=%d flag=%v", wakes, hc.win.scroll.needAutoHideRebuild)
+		}
+		hc.win.hide()
+		wakes = 0
+		hc.win.show()
+		if wakes == 0 {
+			t.Fatal("second show() must still wake until repaint consumes needAutoHideRebuild")
+		}
+		hc.Frame()
+		if hc.win.scroll.needAutoHideRebuild {
+			t.Fatal("expected needAutoHideRebuild=false after repaint")
+		}
+		if sc.scrollbar[scrollbarVertical].phase != scrollbarPhaseVisible || sc.scrollbar[scrollbarVertical].lastOpacity != 1 {
+			t.Fatalf("expected always-visible scrollbar after repaint, got phase=%v opacity=%v", sc.scrollbar[scrollbarVertical].phase, sc.scrollbar[scrollbarVertical].lastOpacity)
+		}
+		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 1 {
+			t.Fatalf("expected visible scrollbar axis in presented snapshot, got %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+		// Subsequent plain hide->show with no policy change still wakes 0 times.
+		hc.win.hide()
+		wakes = 0
+		hc.win.show()
+		if wakes != 0 {
+			t.Fatalf("post-repaint plain hide->show should wake 0 times, got %d", wakes)
+		}
+	})
+
+	t.Run("setScrollbarAutoHide_callback_closes_first_window_still_wakes_second", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		makeWin := func() *headlessCore {
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				App:                  app,
+				Root:                 ScrollView(ScrollViewSpec{Axis: ScrollAxisVertical, Child: Div().Style(NewStyle().Width(100).Height(300).Build())}).Style(NewStyle().Width(100).Height(100).Build()),
+				Width:                120,
+				Height:               120,
+				Scale:                1,
+				ManualClock:          true,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			t.Cleanup(hc.Close)
+			hc.Frame()
+			return hc
+		}
+		hc1 := makeWin()
+		hc2 := makeWin()
+
+		w2Wakes := 0
+		closedFirst := false
+		hc1.win.setOnNeedsFrame(func() {
+			if !closedFirst {
+				closedFirst = true
+				hc1.Close()
+			}
+		})
+		hc2.win.setOnNeedsFrame(func() { w2Wakes++ })
+
+		app.setScrollbarAutoHide(true)
+		if !closedFirst || !hc1.win.closed {
+			t.Fatal("expected first window to close inside setScrollbarAutoHide wake callback")
+		}
+		if w2Wakes == 0 {
+			t.Fatal("closing first window inside setScrollbarAutoHide callback skipped waking second window")
+		}
+		hc2.Frame()
+	})
+
+	t.Run("fadein_deadline_before_fadeend_and_late_flash_does_not_shorten_fadeout", func(t *testing.T) {
+		t.Parallel()
+		// 1. FadeIn with DurationFast (1200ms) > scrollbarIdleDelay (800ms):
+		// hitting deadline < fadeEnd must transition smoothly to FadeOut from alphaAtDL (< 1).
+		ctrl1 := NewScrollController()
+		hc1 := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl1,
+			Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 120, 120, 1, nil)
+		th1 := LightTheme()
+		th1.DurationFast = 1200 * time.Millisecond
+		th1.DurationSlow = 400 * time.Millisecond
+		hc1.win.app.SetTheme(th1)
+		hc1.win.app.setScrollbarAutoHide(true)
+		hc1.Frame()
+		// Let initial Visible fade completely to Hidden.
+		hc1.Advance(scrollbarIdleDelay + th1.DurationSlow + 50*time.Millisecond)
+		sc1 := hc1.win.pipeline.tree.arena.resolve(ctrl1.NodeID()).scrollCold()
+		if sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseHidden {
+			t.Fatalf("expected Hidden before slow FadeIn trigger, got %v", sc1.scrollbar[scrollbarVertical].phase)
+		}
+		// Trigger FadeIn via scroll displacement (fadeEnd = t0 + 1200ms, deadline = t0 + 800ms).
+		hc1.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: 40})
+		hc1.Frame()
+		if sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeIn {
+			t.Fatalf("expected FadeIn after scroll from Hidden, got %v", sc1.scrollbar[scrollbarVertical].phase)
+		}
+		// Mid-FadeIn at +400ms.
+		hc1.win.pipeline.now = hc1.win.pipeline.now.Add(400 * time.Millisecond)
+		hc1.Frame()
+		if sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeIn {
+			t.Fatalf("expected still FadeIn at +400ms, got %v", sc1.scrollbar[scrollbarVertical].phase)
+		}
+		// Jump to +900ms (past deadline=800ms, before fadeEnd=1200ms): must hit FadeIn->FadeOut branch smoothly!
+		hc1.win.pipeline.now = hc1.win.pipeline.now.Add(500 * time.Millisecond)
+		hc1.Frame()
+		st1 := sc1.scrollbar[scrollbarVertical]
+		if st1.phase != scrollbarPhaseFadeOut || st1.fadeFrom <= 0 || st1.fadeFrom >= 1 || st1.lastOpacity >= st1.fadeFrom {
+			t.Fatalf("expected smooth FadeIn->FadeOut transition from alphaAtDL<1, got %+v", st1)
+		}
+
+		// 2. Late FlashScrollbars during FadeOut with flashDL+durSlow <= st.fadeEnd must NOT shorten FadeOut.
+		ctrl2 := NewScrollController()
+		hc2 := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl2,
+			Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 120, 120, 1, nil)
+		thLong := LightTheme()
+		thLong.DurationSlow = 1000 * time.Millisecond
+		hc2.win.app.SetTheme(thLong)
+		hc2.win.app.setScrollbarAutoHide(true)
+		hc2.Frame()
+		t0 := hc2.win.pipeline.now
+		// Enter FadeOut at t0+850ms -> fadeStart = t0+800ms, fadeEnd = t0+1800ms.
+		hc2.win.pipeline.now = t0.Add(850 * time.Millisecond)
+		hc2.Frame()
+		sc2 := hc2.win.pipeline.tree.arena.resolve(ctrl2.NodeID()).scrollCold()
+		origFadeEnd := sc2.scrollbar[scrollbarVertical].fadeEnd
+		if sc2.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeOut || !origFadeEnd.Equal(t0.Add(1800*time.Millisecond)) {
+			t.Fatalf("expected FadeOut ending at t0+1800ms, got phase=%v fadeEnd=%v (t0=%v)", sc2.scrollbar[scrollbarVertical].phase, origFadeEnd, t0)
+		}
+		// Enqueue FlashScrollbars at t0+850ms (flashDL = t0+1650ms) without painting yet, then shorten DurationSlow to 100ms
+		// (flashDL + durSlow = t0+1750ms <= origFadeEnd = t0+1800ms) and paint at t0+1700ms (late flash!).
+		ctrl2.FlashScrollbars(hc2.win.pipeline.tree.baseCx())
+		thShort := LightTheme()
+		thShort.DurationSlow = 100 * time.Millisecond
+		hc2.win.app.SetTheme(thShort)
+		hc2.win.pipeline.now = t0.Add(1700 * time.Millisecond)
+		hc2.Frame()
+		st2 := sc2.scrollbar[scrollbarVertical]
+		if st2.phase != scrollbarPhaseFadeOut || !st2.fadeEnd.Equal(origFadeEnd) {
+			t.Fatalf("late flash with flashDL+durSlow<=fadeEnd shortened FadeOut: got phase=%v fadeEnd=%v want %v", st2.phase, st2.fadeEnd, origFadeEnd)
+		}
+	})
+
 	t.Run("internal_timer_512_budget_recovery_preserves_future_deadline", func(t *testing.T) {
 		t.Parallel()
 		ctrl1 := NewScrollController()
@@ -1006,16 +1186,23 @@ func TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor(t *testing.
 			Axis:       ScrollAxisVertical,
 			Controller: outerCtrl,
 			Child: Column(
+				Div().Style(NewStyle().Width(200).Height(180).Build()),
 				ScrollView(ScrollViewSpec{
 					Axis:  ScrollAxisVertical,
 					Child: Div().Style(NewStyle().Width(200).Height(100).Cursor(CursorPointer).Build()),
 				}).Style(NewStyle().Width(200).Height(20).Build()),
-				Div().Style(NewStyle().Width(200).Height(600).Build()),
+				Div().Style(NewStyle().Width(200).Height(420).Build()),
 			),
 		}).Style(NewStyle().Width(200).Height(200).Build()), 250, 250, 1, nil)
 		snap := hcTiny.win.pipeline.render.presentedScrollbars()
 		if len(snap.axes) != 1 || snap.axes[0].nodeID != outerCtrl.NodeID() {
 			t.Fatalf("trackSpan==0 inner scrollbar leaked into presented axes: %+v", snap.axes)
+		}
+		// Click overlapping area (195,190): inner trackSpan==0 scrollbar must not swallow outer downward track paging.
+		hcTiny.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 195, 190))
+		hcTiny.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 195, 190))
+		if math.Abs(float64(outerCtrl.Offset().Y-175)) > 0.5 {
+			t.Fatalf("trackSpan==0 inner scrollbar swallowed outer track paging: outer off=%v, want 175", outerCtrl.Offset().Y)
 		}
 		// Also test standalone 20px tiny scrollbar does not steal CursorPointer.
 		hcTinyOnly := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
@@ -1197,6 +1384,50 @@ func TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor(t *testing.
 			t.Fatalf("releasePointer failed to re-evaluate scrollbar hover: %+v", hc.win.scroll.hover)
 		}
 		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, ax2.winHitRect.X+5, ax2.winHitRect.Y+5))
+
+		// LTR horizontal thumb drag + positive right track paging + vertical positive downward track paging.
+		hCtrl := NewScrollController()
+		hcH := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: hCtrl,
+			Child:      Div().Style(NewStyle().Width(500).Height(100).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 120, 120, 1, nil)
+		// Positive right track paging (thumb is at X=0..24, click X=80, Y=95): offset.X -> 87.5.
+		hcH.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 80, 95))
+		hcH.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 80, 95))
+		if math.Abs(float64(hCtrl.Offset().X-87.5)) > 0.5 {
+			t.Fatalf("LTR horizontal page-right offset = %v, want 87.5", hCtrl.Offset().X)
+		}
+		hcH.Frame()
+		// Horizontal thumb drag: thumb starts near X=16.6..40.6, drag by +38px (half of trackSpan=76 -> +200).
+		hAx := hcH.win.pipeline.render.presentedScrollbars().axes[0]
+		startX := hAx.winThumbRect.X + hAx.winThumbRect.Width/2
+		startY := hAx.winHitRect.Y + hAx.winHitRect.Height/2
+		beforeX := hCtrl.Offset().X
+		hcH.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, startX, startY))
+		if hcH.win.scroll.drag.mode != scrollbarDragThumb || hcH.win.scroll.drag.target.axis != scrollbarHorizontal {
+			t.Fatalf("expected horizontal thumb drag, got %+v", hcH.win.scroll.drag)
+		}
+		hcH.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, startX+38, startY))
+		if math.Abs(float64(hCtrl.Offset().X-(beforeX+200))) > 1.0 {
+			t.Fatalf("horizontal thumb drag offset = %v, want ~%v", hCtrl.Offset().X, beforeX+200)
+		}
+		hcH.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, startX+38, startY))
+		hcH.Frame()
+
+		// Vertical positive downward track paging (thumb at Y=0..24, click X=95, Y=80): offset.Y -> 87.5.
+		vCtrl := NewScrollController()
+		hcV := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: vCtrl,
+			Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 120, 120, 1, nil)
+		hcV.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 80))
+		hcV.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 80))
+		if math.Abs(float64(vCtrl.Offset().Y-87.5)) > 0.5 {
+			t.Fatalf("vertical page-down offset = %v, want 87.5", vCtrl.Offset().Y)
+		}
+		hcV.Frame()
 	})
 	t.Run("nested_ordering_candidate_better_inset_clip_textlink_opacity0_and_fallback", func(t *testing.T) {
 		t.Parallel()
@@ -1270,6 +1501,9 @@ func TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor(t *testing.
 		if _, hit := hitTestPresentedScrollbar(hcOcc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 20}); hit {
 			t.Fatal("Opacity(0) clipped scrollable occluder failed to occlude scrollbar")
 		}
+		if _, hit := hitTestPresentedScrollbar(hcOcc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 55}); hit {
+			t.Fatal("visible TextLink occluder failed to occlude scrollbar at (95,55)")
+		}
 
 		// 4. Paint-phase ErrorBoundary fallback subtree triggers paintFallbackSubtreeTx + pushPresentedRectClip cleanly.
 		fbCtrl := NewScrollController()
@@ -1290,6 +1524,90 @@ func TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor(t *testing.
 		if len(hcFB.win.pipeline.render.presentedScrollbars().axes) != 1 {
 			t.Fatalf("ErrorBoundary fallback scrollbar axes = %d, want 1", len(hcFB.win.pipeline.render.presentedScrollbars().axes))
 		}
+	})
+
+	t.Run("drag_release_enter_closes_window_no_wake_degraded_move_cancel_and_chord_absorb", func(t *testing.T) {
+		t.Parallel()
+		// 1. Neon P1-3 counterexample: releasing a scrollbar drag over a sibling Div whose PointerEnter
+		// synchronously calls hc.Close() must NOT wake the closed window or record hold release.
+		var hcClose *headlessCore
+		closeWakes := 0
+		enterFired := false
+		closeCtrl := NewScrollController()
+		hcClose = newScrollbarTestHeadless(t, Div().Style(NewStyle().Width(200).Height(120).Build()).Children(
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: closeCtrl,
+				Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+			}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+			Div().Style(NewStyle().Absolute().Left(100).Top(0).Width(100).Height(100).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerEnter {
+						enterFired = true
+						hcClose.Close()
+					}
+					return false
+				}),
+		), 220, 140, 1, &closeWakes)
+		hcClose.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
+		hcClose.Frame()
+		hcClose.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 150, 30))
+		hcClose.Frame()
+		closeWakes = 0
+		hcClose.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 150, 30))
+		if !enterFired || !hcClose.win.closed {
+			t.Fatalf("expected sibling PointerEnter to close window: enterFired=%v closed=%v", enterFired, hcClose.win.closed)
+		}
+		if closeWakes != 0 {
+			t.Fatalf("closed window received %d wake(s) during deferred finishEndedScrollbarDrag, want 0", closeWakes)
+		}
+		// Direct guard verification: recordScrollbarHoldRelease on closed window is a no-op.
+		beforePending := len(hcClose.win.scroll.pendingReleaseNodes)
+		hcClose.win.input.recordScrollbarHoldRelease(hcClose.win.pipeline.tree, scrollbarTarget{nodeID: closeCtrl.NodeID(), axis: scrollbarVertical})
+		if len(hcClose.win.scroll.pendingReleaseNodes) != beforePending {
+			t.Fatal("recordScrollbarHoldRelease mutated pendingReleaseNodes on closed window")
+		}
+
+		// 2. Active thumb drag degraded mid-gesture (before Frame runs retireScrollbarTargets) cancels on PointerMove,
+		// AND chord button presses on the drag-owning pointer are absorbed without leaking to children.
+		ctrl := NewScrollController()
+		childDowns := 0
+		childCtxMenus := 0
+		wakes := 0
+		hc := newScrollbarTestHeadless(t, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			Child: Div().Style(NewStyle().Width(100).Height(500).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						childDowns++
+					}
+					return false
+				}).
+				OnContextMenu(func(_ *Cx, _ ContextMenuEvent) bool {
+					childCtxMenus++
+					return true
+				}),
+		}).Style(NewStyle().Width(100).Height(100).Build()), 120, 120, 1, &wakes)
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
+		if hc.win.scroll.drag.mode != scrollbarDragThumb {
+			t.Fatalf("expected active thumb drag, got %+v", hc.win.scroll.drag)
+		}
+		// Chord Secondary Down on the same pointer must be absorbed by handleDown while scrollbar drag is active.
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonSecondary, 95, 10))
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonSecondary, 95, 10))
+		if childDowns != 0 || childCtxMenus != 0 || !hc.win.scroll.drag.active() {
+			t.Fatalf("chord press during scrollbar drag leaked or broke drag: downs=%d ctx=%d active=%v", childDowns, childCtxMenus, hc.win.scroll.drag.active())
+		}
+		// Degrade container scroll range directly before Frame so PointerMove hits handleScrollbarDragMove -> cancelActiveScrollbarDrag.
+		n := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
+		n.scrollCold().max = n.scrollCold().min
+		wakes = 0
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 50))
+		if hc.win.scroll.drag.active() || wakes == 0 {
+			t.Fatalf("expected PointerMove on degraded axis to cancelActiveScrollbarDrag and wake: active=%v wakes=%d", hc.win.scroll.drag.active(), wakes)
+		}
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 50))
 	})
 }
 

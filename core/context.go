@@ -551,7 +551,7 @@ func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platfo
 		return
 	}
 	a.scrollbarAutoHide = on
-	for _, w := range a.windows {
+	for _, w := range slices.Clone(a.windows) {
 		if w == nil || w.closed || w.pipeline == nil {
 			continue
 		}
@@ -559,12 +559,8 @@ func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platfo
 		if !on {
 			w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 			w.scroll.autoHideTracked = w.scroll.autoHideTracked[:0]
-			w.scroll.needAutoHideRebuild = false
-		} else if w.hidden {
-			w.scroll.needAutoHideRebuild = true
-		} else {
-			w.scroll.needAutoHideRebuild = false
 		}
+		w.scroll.needAutoHideRebuild = w.hidden
 		if !w.hidden {
 			w.wakeIfNeedsNextFrame()
 		}

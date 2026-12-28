@@ -55,18 +55,21 @@ func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err err
 }
 
 type dummyHeadless struct {
-	cfg        HeadlessConfig
-	closed     bool
-	pointers   []PointerInput
-	keys       []KeyInput
-	active     []bool
-	order      []uint64
-	advanced   []time.Duration
-	animating  bool
-	clip       ClipboardDataDTO
-	clipErr    error
-	asyncClip  bool
-	settleNext bool
+	cfg          HeadlessConfig
+	closed       bool
+	pointers     []PointerInput
+	keys         []KeyInput
+	active       []bool
+	order        []uint64
+	advanced     []time.Duration
+	animating    bool
+	clip         ClipboardDataDTO
+	clipErr      error
+	asyncClip    bool
+	settleNext   bool
+	actions      []AgentActionInfo
+	performCalls int
+	performOK    bool
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -129,6 +132,11 @@ func (h *dummyHeadless) ClearClipboardExternal()              { h.clip = Clipboa
 func (h *dummyHeadless) SetClipboardWriteError(err error)     { h.clipErr = err }
 func (h *dummyHeadless) EnableAsyncClipboardMode(on bool)     { h.asyncClip = on }
 func (h *dummyHeadless) SettleAsyncClipboardWrite(error) bool { return h.settleNext }
+func (h *dummyHeadless) Actions() []AgentActionInfo           { return h.actions }
+func (h *dummyHeadless) PerformAction(string, string, string) bool {
+	h.performCalls++
+	return h.performOK
+}
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -583,6 +591,14 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	dh.settleNext = true
 	if !dh.asyncClip || !dh.SettleAsyncClipboardWrite(nil) {
 		t.Fatal("unexpected dummyHeadless async clipboard state")
+	}
+	dh.actions = []AgentActionInfo{{Name: "save", Capability: AgentCapMutate, HasArg: true}}
+	dh.performOK = true
+	if got := dh.Actions(); len(got) != 1 || got[0].Name != "save" || got[0].Capability != AgentCapMutate || !got[0].HasArg {
+		t.Fatalf("unexpected dummyHeadless.Actions(): %+v", got)
+	}
+	if !dh.PerformAction("btn", "activate", "") || dh.performCalls != 1 {
+		t.Fatalf("unexpected dummyHeadless.PerformAction state: calls=%d", dh.performCalls)
 	}
 	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
 		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())

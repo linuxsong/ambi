@@ -115,6 +115,20 @@ func TestCorebridgeRegistrationAndHandleGuards(t *testing.T) {
 	if _, err := nilHandle.AttachAgentHook(&testAgentHook{}); !errors.Is(err, errAppClosed) {
 		t.Fatalf("nil handle AttachAgentHook err = %v, want errAppClosed", err)
 	}
+	if nilHandle.AgentActionsUpTo(corebridge.AgentCapSensitive) != nil {
+		t.Fatal("nil handle AgentActionsUpTo must return nil")
+	}
+	if (&appBridgeHandle{}).AgentActionsUpTo(corebridge.AgentCapSensitive) != nil {
+		t.Fatal("zero appBridgeHandle AgentActionsUpTo must return nil")
+	}
+	var nilHC *headlessCore
+	if nilHC.Actions() != nil || nilHC.PerformAction("a", "activate", "") {
+		t.Fatal("nil headlessCore Actions/PerformAction must return nil/false")
+	}
+	zeroHC := &headlessCore{}
+	if zeroHC.Actions() != nil || zeroHC.PerformAction("a", "activate", "") {
+		t.Fatal("zero headlessCore Actions/PerformAction must return nil/false")
+	}
 
 	var nilHook *testAgentHook
 	if _, err := h.AttachAgentHook(nil); !errors.Is(err, errNilHook) {

@@ -857,23 +857,20 @@ func mapCoreCapabilityToBridge(c Capability) uint8 {
 	}
 }
 
-func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActionInfo {
-	if h == nil || h.app == nil {
+func collectActiveBridgeActions(a *App, op string, maxCap uint8) []corebridge.AgentActionInfo {
+	if a == nil {
 		return nil
 	}
-	h.app.checkUIThread("AgentActionCatalog.AgentActionsUpTo")
-	if !h.app.isAlive() {
+	a.checkUIThread(op)
+	if !a.isAlive() {
 		return nil
 	}
-	r := h.app.actions
+	r := a.actions
 	if r == nil || len(r.active) == 0 {
 		return nil
 	}
 	var out []corebridge.AgentActionInfo
 	for _, m := range r.active {
-		if m == nil {
-			continue
-		}
 		mappedCap := mapCoreCapabilityToBridge(m.cap)
 		if mappedCap <= maxCap {
 			out = append(out, corebridge.AgentActionInfo{
@@ -887,6 +884,13 @@ func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActio
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out
+}
+
+func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActionInfo {
+	if h == nil {
+		return nil
+	}
+	return collectActiveBridgeActions(h.app, "AgentActionCatalog.AgentActionsUpTo", maxCap)
 }
 
 func (h *appBridgeHandle) AgentLookupAction(name string) (corebridge.AgentActionInfo, bool) {

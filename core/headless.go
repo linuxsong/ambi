@@ -1896,4 +1896,30 @@ func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
 	return hc.app.clipboard.mem.settleAsyncWrite(err)
 }
 
+func (hc *headlessCore) Actions() []corebridge.AgentActionInfo {
+	if hc == nil {
+		return nil
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.Actions")
+	}
+	if hc.isClosed() {
+		return nil
+	}
+	return collectActiveBridgeActions(hc.app, "Headless.Actions", corebridge.AgentCapSensitive)
+}
+
+func (hc *headlessCore) PerformAction(id, action, value string) bool {
+	if hc == nil {
+		return false
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.PerformAction")
+	}
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.performSemanticAction(id, action, value)
+}
+
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

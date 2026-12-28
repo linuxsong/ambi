@@ -87,6 +87,8 @@ type HeadlessHandle interface {
 	SetClipboardWriteError(err error)
 	EnableAsyncClipboardMode(enabled bool)
 	SettleAsyncClipboardWrite(err error) bool
+	Actions() []AgentActionInfo
+	PerformAction(id, action, value string) bool
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

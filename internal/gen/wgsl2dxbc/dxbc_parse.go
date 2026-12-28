@@ -228,9 +228,9 @@ func validateVertexISGN(key string, isgn []sigElement, attrCount int) error {
 			return fmt.Errorf("%s: disallowed SV_InstanceID input in ISGN", key)
 		}
 		if el.SystemValueType == d3dNameVertexID && upper == "SV_VERTEXID" {
-			if el.ComponentType != d3dComponentUint32 || el.Mask != 0x1 {
-				return fmt.Errorf("%s: SV_VertexID = (comp=%d mask=%#x), want (uint32(%d) mask=0x1)",
-					key, el.ComponentType, el.Mask, d3dComponentUint32)
+			if el.SemanticIndex != 0 || el.ComponentType != d3dComponentUint32 || el.Mask != 0x1 {
+				return fmt.Errorf("%s: SV_VertexID = (idx=%d comp=%d mask=%#x), want (idx=0 uint32(%d) mask=0x1)",
+					key, el.SemanticIndex, el.ComponentType, el.Mask, d3dComponentUint32)
 			}
 			vertexIDCount++
 			continue

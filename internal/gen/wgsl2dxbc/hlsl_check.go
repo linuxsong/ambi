@@ -9,49 +9,35 @@ import (
 )
 
 var (
-	reRegisterSpace = regexp.MustCompile(`(?i)\bregister\s*\([^)]*\bspace\s*[0-9]+`)
-	reSamplerArray  = regexp.MustCompile(`(?i)\bSampler(?:Comparison)?State\s+\w+\s*\[`)
-	reSamplerDecl   = regexp.MustCompile(`(?i)\bSampler(?:Comparison)?State\s+([A-Za-z_][A-Za-z0-9_]*)`)
-	reRegisterBind  = regexp.MustCompile(`(?i)\bregister\s*\(\s*([btus][0-9]+)\s*\)`)
-	reMainEntry     = regexp.MustCompile(`\bmain\s*\(`)
-	reCrossInput    = regexp.MustCompile(`(?s)struct\s+SPIRV_Cross_Input\s*\{([^}]*)\}`)
-	reTexCoordSem   = regexp.MustCompile(`\bTEXCOORD([0-9]+)\b`)
-	reLeadingIdent  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
+	reRegisterSpace     = regexp.MustCompile(`(?i)\bregister\s*\([^)]*\bspace\s*[0-9]+`)
+	reAnyRegister       = regexp.MustCompile(`(?i)\bregister\s*\(`)
+	reSamplerComparison = regexp.MustCompile(`(?i)\bSamplerComparisonState\b`)
+	reSharedQualifier   = regexp.MustCompile(`(?i)\bshared\b`)
+	reRasterizerOrdered = regexp.MustCompile(`(?i)\brasterizerordered\w*`)
+	reSamplerArray      = regexp.MustCompile(`(?i)\bSamplerState\s+\w+\s*\[`)
+	reSamplerDecl       = regexp.MustCompile(`(?i)\bSamplerState\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	reRegisterBind      = regexp.MustCompile(`(?i)\bregister\s*\(\s*([btus][0-9]+)\s*\)`)
+	reMainEntry         = regexp.MustCompile(`\bmain\s*\(`)
+	reCrossInput        = regexp.MustCompile(`(?s)struct\s+SPIRV_Cross_Input\s*\{([^}]*)\}`)
+	reTexCoordSem       = regexp.MustCompile(`\bTEXCOORD([0-9]+)\b`)
+	reLeadingIdent      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 )
 
-// validateHLSLSM50 enforces the SM 5.0 syntax, resource binding, register-set,
-// and vertex-input contracts on transpiled HLSL before emission and during -check.
+// validateHLSLSM50 enforces canonical ASCII HLSL without preprocessing, SM 5.0
+// syntax, resource binding, register-set, and vertex-input contracts.
 func validateHLSLSM50(contract moduleContract, hlslRaw []byte) error {
 	key := contract.canonicalKey()
-	spliced := spliceHLSLLineContinuations(string(hlslRaw))
-	noComments := stripHLSLComments(spliced)
-	stripped, err := stripHLSLPreprocessorLines(key, noComments)
-	if err != nil {
+	hlsl := string(hlslRaw)
+	if err := validateCanonicalHLSL(hlsl); err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	if err := validateDisallowedHLSLConstructs(key, hlsl); err != nil {
 		return err
 	}
-	lower := strings.ToLower(stripped)
-	if reRegisterSpace.MatchString(stripped) {
-		return fmt.Errorf("%s: disallowed register space qualifier in HLSL SM 5.0", key)
-	}
-	if strings.Contains(lower, "nagasamplerheap") {
-		return fmt.Errorf("%s: disallowed nagaSamplerHeap in HLSL SM 5.0", key)
-	}
-	if reSamplerArray.MatchString(stripped) {
-		return fmt.Errorf("%s: disallowed SamplerState array in HLSL SM 5.0", key)
-	}
-	if err := checkSamplerIndexing(key, stripped); err != nil {
+	if err := validateTopLevelHLSLResources(key, hlsl); err != nil {
 		return err
 	}
-	if strings.Contains(lower, "sv_instanceid") {
-		return fmt.Errorf("%s: disallowed SV_InstanceID semantic", key)
-	}
-	if !reMainEntry.MatchString(stripped) {
-		return fmt.Errorf("%s: missing entry point main(", key)
-	}
-	if err := validateTopLevelHLSLResources(key, stripped); err != nil {
-		return err
-	}
-	gotRegs, err := extractHLSLRegisters(key, stripped)
+	gotRegs, err := extractHLSLRegisters(key, hlsl)
 	if err != nil {
 		return err
 	}
@@ -59,129 +45,89 @@ func validateHLSLSM50(contract moduleContract, hlslRaw []byte) error {
 	if !slices.Equal(gotRegs, wantRegs) {
 		return fmt.Errorf("%s: HLSL register set mismatch: got %v, want %v", key, gotRegs, wantRegs)
 	}
+	allInputs := reCrossInput.FindAllStringSubmatch(hlsl, -1)
+	if len(allInputs) > 1 {
+		return fmt.Errorf("%s: expected at most 1 SPIRV_Cross_Input struct, got %d", key, len(allInputs))
+	}
 	if contract.Stage == stageVertex {
-		return validateVertexInputSemantics(key, stripped, contract.AttrCount)
+		return validateVertexInputSemantics(key, allInputs, contract.AttrCount)
 	}
 	return nil
 }
 
-func checkSamplerIndexing(key, stripped string) error {
-	for _, m := range reSamplerDecl.FindAllStringSubmatch(stripped, -1) {
+// validateCanonicalHLSL restricts HLSL input to plain printable ASCII (plus LF/TAB)
+// without preprocessor directives, comments, strings, digraphs, or trigraphs,
+// so d3dcompiler_47.dll translation phases 1-4 act as the identity mapping.
+func validateCanonicalHLSL(hlsl string) error {
+	for i := range len(hlsl) {
+		b := hlsl[i]
+		if !isAllowedCanonicalByte(b) {
+			return fmt.Errorf("disallowed byte %#02x at offset %d", b, i)
+		}
+		if b == '#' || b == '\\' || b == '"' || b == '\'' {
+			return fmt.Errorf("disallowed token character %q at offset %d", b, i)
+		}
+		if i+1 < len(hlsl) && isDisallowedTwoByteSeq(b, hlsl[i+1]) {
+			return fmt.Errorf("disallowed sequence %q at offset %d", hlsl[i:i+2], i)
+		}
+	}
+	return nil
+}
+
+func isAllowedCanonicalByte(b byte) bool {
+	return (b >= 0x20 && b <= 0x7E) || b == '\n' || b == '\t'
+}
+
+func isDisallowedTwoByteSeq(a, b byte) bool {
+	switch a {
+	case '/':
+		return b == '/' || b == '*'
+	case '*':
+		return b == '/'
+	case '?':
+		return b == '?'
+	case '%':
+		return b == ':'
+	default:
+		return false
+	}
+}
+
+func validateDisallowedHLSLConstructs(key, hlsl string) error {
+	lower := strings.ToLower(hlsl)
+	switch {
+	case reRegisterSpace.MatchString(hlsl):
+		return fmt.Errorf("%s: disallowed register space qualifier in HLSL SM 5.0", key)
+	case strings.Contains(lower, "nagasamplerheap"):
+		return fmt.Errorf("%s: disallowed nagaSamplerHeap in HLSL SM 5.0", key)
+	case reSamplerComparison.MatchString(hlsl):
+		return fmt.Errorf("%s: disallowed SamplerComparisonState in HLSL SM 5.0", key)
+	case reSharedQualifier.MatchString(hlsl):
+		return fmt.Errorf("%s: disallowed shared qualifier in HLSL SM 5.0", key)
+	case reRasterizerOrdered.MatchString(hlsl):
+		return fmt.Errorf("%s: disallowed RasterizerOrdered resource in HLSL SM 5.0", key)
+	case reSamplerArray.MatchString(hlsl):
+		return fmt.Errorf("%s: disallowed SamplerState array in HLSL SM 5.0", key)
+	case strings.Contains(lower, "sv_instanceid"):
+		return fmt.Errorf("%s: disallowed SV_InstanceID semantic", key)
+	case !reMainEntry.MatchString(hlsl):
+		return fmt.Errorf("%s: missing entry point main(", key)
+	}
+	return checkSamplerIndexing(key, hlsl)
+}
+
+func checkSamplerIndexing(key, hlsl string) error {
+	for _, m := range reSamplerDecl.FindAllStringSubmatch(hlsl, -1) {
 		name := m[1]
 		idxRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\[`)
-		if idxRe.MatchString(stripped) {
+		if idxRe.MatchString(hlsl) {
 			return fmt.Errorf("%s: disallowed sampler indexing on %q in HLSL SM 5.0", key, name)
 		}
 	}
 	return nil
 }
 
-// spliceHLSLLineContinuations implements HLSL translation Phase 2: remove
-// backslashes immediately followed by LF or CRLF without trimming trailing spaces.
-func spliceHLSLLineContinuations(src string) string {
-	var b strings.Builder
-	b.Grow(len(src))
-	for i := 0; i < len(src); {
-		if src[i] == '\\' && i+1 < len(src) && src[i+1] == '\n' {
-			i += 2
-			continue
-		}
-		if src[i] == '\\' && i+2 < len(src) && src[i+1] == '\r' && src[i+2] == '\n' {
-			i += 3
-			continue
-		}
-		b.WriteByte(src[i])
-		i++
-	}
-	return b.String()
-}
-
-func stripHLSLComments(src string) string {
-	var b strings.Builder
-	b.Grow(len(src))
-	atLineStart := true
-	inDirective := false
-	for i := 0; i < len(src); {
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
-			i = skipLineComment(src, i+2)
-			continue
-		}
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
-			var sawNewline bool
-			i, sawNewline = skipBlockComment(src, i+2, &b, !inDirective)
-			if sawNewline {
-				atLineStart = true
-			}
-			continue
-		}
-		ch := src[i]
-		b.WriteByte(ch)
-		i++
-		atLineStart, inDirective = advanceCommentLineState(ch, atLineStart, inDirective)
-	}
-	return b.String()
-}
-
-func skipLineComment(src string, i int) int {
-	for i < len(src) && src[i] != '\n' {
-		i++
-	}
-	return i
-}
-
-func advanceCommentLineState(ch byte, atLineStart, inDirective bool) (bool, bool) {
-	switch ch {
-	case '\n':
-		return true, false
-	case ' ', '\t', '\r':
-		return atLineStart, inDirective
-	case '#':
-		return false, inDirective || atLineStart
-	default:
-		return false, inDirective
-	}
-}
-
-func skipBlockComment(src string, i int, b *strings.Builder, preserveNewlines bool) (int, bool) {
-	sawNewline := false
-	for i < len(src) {
-		if i+1 < len(src) && src[i] == '*' && src[i+1] == '/' {
-			if !sawNewline {
-				b.WriteByte(' ')
-			}
-			return i + 2, sawNewline
-		}
-		if preserveNewlines && src[i] == '\n' {
-			sawNewline = true
-			b.WriteByte('\n')
-		}
-		i++
-	}
-	if !sawNewline {
-		b.WriteByte(' ')
-	}
-	return len(src), sawNewline
-}
-
-// stripHLSLPreprocessorLines implements Phase 4 after physical line splicing and
-// comment removal: only single-line #pragma and #line directives are allowed.
-func stripHLSLPreprocessorLines(key, src string) (string, error) {
-	lines := strings.Split(src, "\n")
-	for i, line := range lines {
-		trimmedLeft := strings.TrimLeft(line, " \t\r")
-		if !strings.HasPrefix(trimmedLeft, "#") {
-			continue
-		}
-		dir := reLeadingIdent.FindString(strings.TrimLeft(trimmedLeft[1:], " \t"))
-		if dir != "pragma" && dir != "line" {
-			return "", fmt.Errorf("%s: disallowed HLSL preprocessor directive #%s", key, dir)
-		}
-		lines[i] = ""
-	}
-	return strings.Join(lines, "\n"), nil
-}
-
-func topLevelHLSLStatements(src string) []string {
+func topLevelHLSLStatements(src string) ([]string, error) {
 	var stmts []string
 	var cur strings.Builder
 	braceDepth := 0
@@ -201,21 +147,23 @@ func topLevelHLSLStatements(src string) []string {
 				cur.WriteByte(ch)
 			}
 		case ')':
+			if parenDepth == 0 {
+				return nil, fmt.Errorf("unbalanced ')' at offset %d", i)
+			}
 			if braceDepth == 0 {
 				cur.WriteByte(ch)
 			}
-			if parenDepth > 0 {
-				parenDepth--
-			}
+			parenDepth--
 		case '{':
 			if braceDepth == 0 && parenDepth == 0 {
 				flush()
 			}
 			braceDepth++
 		case '}':
-			if braceDepth > 0 {
-				braceDepth--
+			if braceDepth == 0 {
+				return nil, fmt.Errorf("unbalanced '}' at offset %d", i)
 			}
+			braceDepth--
 		case ';':
 			if braceDepth == 0 && parenDepth == 0 {
 				flush()
@@ -226,8 +174,11 @@ func topLevelHLSLStatements(src string) []string {
 			}
 		}
 	}
+	if parenDepth != 0 || braceDepth != 0 {
+		return nil, fmt.Errorf("unclosed delimiter (parenDepth=%d braceDepth=%d)", parenDepth, braceDepth)
+	}
 	flush()
-	return stmts
+	return stmts, nil
 }
 
 func stripLeadingHLSLQualifiers(stmt string) string {
@@ -260,12 +211,19 @@ func isHLSLResourceDecl(stmt string) bool {
 		strings.HasPrefix(lower, "rw")
 }
 
-func validateTopLevelHLSLResources(key, stripped string) error {
-	for _, stmt := range topLevelHLSLStatements(stripped) {
+func validateTopLevelHLSLResources(key, src string) error {
+	stmts, err := topLevelHLSLStatements(src)
+	if err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	for _, stmt := range stmts {
 		if !isHLSLResourceDecl(stmt) {
 			continue
 		}
-		if !reRegisterBind.MatchString(stmt) {
+		if strings.Contains(stmt, ",") {
+			return fmt.Errorf("%s: disallowed comma in top-level resource declaration: %q", key, stmt)
+		}
+		if len(reRegisterBind.FindAllString(stmt, -1)) != 1 {
 			return fmt.Errorf("%s: top-level resource declaration missing register binding: %q", key, stmt)
 		}
 	}
@@ -274,6 +232,9 @@ func validateTopLevelHLSLResources(key, stripped string) error {
 
 func extractHLSLRegisters(key, hlsl string) ([]string, error) {
 	matches := reRegisterBind.FindAllStringSubmatch(hlsl, -1)
+	if len(reAnyRegister.FindAllStringIndex(hlsl, -1)) != len(matches) {
+		return nil, fmt.Errorf("%s: disallowed or malformed register(...) qualifier", key)
+	}
 	seen := make(map[string]bool, len(matches))
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -288,12 +249,11 @@ func extractHLSLRegisters(key, hlsl string) ([]string, error) {
 	return out, nil
 }
 
-func validateVertexInputSemantics(key, hlsl string, attrCount int) error {
-	m := reCrossInput.FindStringSubmatch(hlsl)
-	if m == nil {
-		return fmt.Errorf("%s: missing SPIRV_Cross_Input struct", key)
+func validateVertexInputSemantics(key string, allInputs [][]string, attrCount int) error {
+	if len(allInputs) != 1 {
+		return fmt.Errorf("%s: expected exactly 1 SPIRV_Cross_Input struct, got %d", key, len(allInputs))
 	}
-	sems := reTexCoordSem.FindAllStringSubmatch(m[1], -1)
+	sems := reTexCoordSem.FindAllStringSubmatch(allInputs[0][1], -1)
 	if len(sems) != attrCount {
 		return fmt.Errorf("%s: got %d TEXCOORD inputs, want %d", key, len(sems), attrCount)
 	}

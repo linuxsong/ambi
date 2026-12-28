@@ -273,6 +273,10 @@ func TestLayer1ReflectionValidationAndNegatives(t *testing.T) {
 		{"ps_two_outputs", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0},{"type":"vec4","location":1}]}`, "reflect outputs="},
 		{"ps_wrong_output_location", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":1}]}`, "reflect outputs="},
 		{"ps_wrong_output_type", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec3","location":0}]}`, "reflect outputs="},
+		{"vs_input_missing_location", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4"},{"type":"vec4","location":1},{"type":"vec4","location":2}]}`, "missing location"},
+		{"ps_output_missing_location", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4"}]}`, "reflect outputs="},
+		{"ubo_missing_set_binding", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":16}]}`, "missing set/binding"},
+		{"ubo_missing_block_size", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","set":0,"binding":0}]}`, "missing block_size"},
 		{"ps_wrong_sampler_type", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0}],"separate_images":[{"type":"texture2D","name":"_14","set":0,"binding":1},{"type":"texture2D","name":"_16","set":1,"binding":0}],"separate_samplers":[{"type":"sampler_comparison","name":"_17","set":1,"binding":1}]}`, "want sampler"},
 	}
 	for _, tc := range negatives {
@@ -469,10 +473,14 @@ func TestDXBCContainerAllowlistRDEFAndSignatureLink(t *testing.T) {
 		t.Fatalf("expected reflectName mismatch rejection, got %v", err)
 	}
 
-	// SV_InstanceID, widened SV_VertexID mask, and narrowed TEXCOORD mask must be rejected in VS ISGN.
+	// SV_InstanceID, nonzero SV_VertexID index, widened SV_VertexID mask, and narrowed TEXCOORD mask must be rejected in VS ISGN.
 	instISGN := []sigElement{{SemanticName: "SV_InstanceID", SystemValueType: d3dNameInstanceID, ComponentType: d3dComponentUint32, Mask: 0x1}}
 	if err := validateVertexISGN("vertex:vs_glyph", instISGN, 0); err == nil || !strings.Contains(err.Error(), "SV_InstanceID") {
 		t.Fatalf("expected SV_InstanceID rejection, got %v", err)
+	}
+	badVidIdx := []sigElement{{SemanticName: "SV_VertexID", SemanticIndex: 1, SystemValueType: d3dNameVertexID, ComponentType: d3dComponentUint32, Mask: 0x1}}
+	if err := validateVertexISGN("vertex:vs_glyph", badVidIdx, 0); err == nil || !strings.Contains(err.Error(), "idx=1") {
+		t.Fatalf("expected nonzero SV_VertexID SemanticIndex rejection, got %v", err)
 	}
 	badVidMask := []sigElement{{SemanticName: "SV_VertexID", SystemValueType: d3dNameVertexID, ComponentType: d3dComponentUint32, Mask: 0x3}}
 	if err := validateVertexISGN("vertex:vs_glyph", badVidMask, 0); err == nil || !strings.Contains(err.Error(), "mask=0x3") {
@@ -1003,77 +1011,88 @@ float4 main() : SV_Target0 { return _16.SampleLevel(_17, float2(0, 0), 0); }
 	if err := validateHLSLSM50(psContract, []byte(validPS)); err != nil {
 		t.Fatalf("valid PS rejected: %v", err)
 	}
-	// Only physical backslash+LF/CRLF continuations are spliced (Phase 2),
-	// multiline block comments inside #pragma/#line directives stay on the
-	// directive line (Phase 3), and static helper declarations are ignored.
-	withDirectivesAndStatic := "  \t#pragma warning(disable: 1234) \\\n  SV_InstanceID register(s9)\n" +
-		"# pragma warning(disable: 5678) \\\r\n  register(s8)\r\n" +
-		"#line 42 \"virtual.hlsl\"\n" +
-		"#pragma warning(disable: /*\n*/ 1234) SV_InstanceID\n" +
-		"static Texture2D<float4> _local;\n" + validPS
-	if err := validateHLSLSM50(psContract, []byte(withDirectivesAndStatic)); err != nil {
-		t.Fatalf("valid PS with #pragma/#line continuations and static resource rejected: %v", err)
+	// Static helper declarations remain ignored, and all 13 checked-in HLSL assets
+	// must satisfy the strict canonical ASCII contract without preprocessing.
+	if err := validateHLSLSM50(psContract, []byte("static Texture2D<float4> _local;\n"+validPS)); err != nil {
+		t.Fatalf("valid PS with static resource rejected: %v", err)
 	}
-	// Block comment handling preserves newlines outside directives and collapses
-	// multiline comments inside directives to a single space.
-	if got := stripHLSLComments("a/*line1\nline2*/b"); got != "a\nb" {
-		t.Fatalf("multiline block comment got %q, want %q", got, "a\nb")
-	}
-	if got := stripHLSLComments("a/*unterminated"); got != "a " {
-		t.Fatalf("unterminated block comment got %q, want %q", got, "a ")
-	}
-	if got := stripHLSLComments("a/*unterminated\n"); got != "a\n" {
-		t.Fatalf("unterminated newline block comment got %q, want %q", got, "a\n")
-	}
-	if got := stripHLSLComments("a /*\n*/ #pragma warning(disable: /*\n*/ 1234) #x\nb"); got != "a \n #pragma warning(disable:   1234) #x\nb" {
-		t.Fatalf("directive block comment handling got %q", got)
-	}
-	if got := stripHLSLComments("#pragma foo // line comment\nkeep"); got != "#pragma foo \nkeep" {
-		t.Fatalf("line comment after directive got %q", got)
-	}
-	// A space/comment between '\' and newline is NOT a physical line continuation,
-	// so the following line must never be swallowed.
-	gotAfterNonCont, err := stripHLSLPreprocessorLines(psContract.canonicalKey(), stripHLSLComments(spliceHLSLLineContinuations("#pragma a \\ /*note*/\ncontinued\nkeep\n")))
+	root, err := findRepoRoot()
 	if err != nil {
-		t.Fatalf("unexpected preprocessor error: %v", err)
+		t.Fatal(err)
 	}
-	if gotAfterNonCont != "\ncontinued\nkeep\n" {
-		t.Fatalf("non-continuation line was swallowed: got %q, want %q", gotAfterNonCont, "\ncontinued\nkeep\n")
+	for _, contract := range sortedModuleContracts() {
+		p := filepath.Join(root, filepath.FromSlash(hlslOutDirRel+"/"+contract.hlslFileName()))
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		if err := validateHLSLSM50(contract, raw); err != nil {
+			t.Fatalf("real asset %s rejected: %v", contract.canonicalKey(), err)
+		}
+	}
+	validVS := `
+cbuffer _15_14 : register(b0) { float4 v; };
+struct SPIRV_Cross_Input { float4 a : TEXCOORD0; float4 b : TEXCOORD1; float4 c : TEXCOORD2; uint id : SV_VertexID; };
+float4 main(SPIRV_Cross_Input i) : SV_Position { return i.a; }
+`
+	vsContract := expectedModuleContracts["vertex:vs_glyph"]
+	if err := validateHLSLSM50(vsContract, []byte(validVS)); err != nil {
+		t.Fatalf("valid VS rejected: %v", err)
 	}
 	cases := []struct {
-		name string
-		src  string
-		want string
+		name     string
+		contract moduleContract
+		src      string
+		want     string
 	}{
-		{"register_space", strings.Replace(validPS, "register(s1)", "register(s1, space1)", 1), "register space"},
-		{"naga_sampler_heap_mixed_case", validPS + "\nSamplerState NagaSamplerHeap : register(s2);\n", "nagaSamplerHeap"},
-		{"sampler_array", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState _17[2] : register(s1);", 1), "SamplerState array"},
-		{"sampler_comparison_array", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerComparisonState _17[2] : register(s1);", 1), "SamplerState array"},
-		{"sampler_dynamic_index", strings.Replace(validPS, "_16.SampleLevel(_17,", "_16.SampleLevel(_17[0],", 1), "sampler indexing"},
-		{"sampler_comparison_index", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerComparisonState _17 : register(s1);", 1) + "\nvoid f(){ _17[0]; }\n", "sampler indexing"},
-		{"block_comment_token_glue_sampler", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState/*gap*/_17[2] : register(s1);", 1), "SamplerState array"},
-		{"block_comment_token_glue_uniform", validPS + "\nuniform/*gap*/Texture2D<float4> _u;\n", "missing register binding"},
-		{"pragma_space_line_comment_followed_by_unbound", "#pragma a \\ // note\nTexture2D<float4> _evil;\n" + validPS, "missing register binding"},
-		{"pragma_space_block_comment_followed_by_unbound", "#pragma a \\ /*note*/\nTexture2D<float4> _evil;\n" + validPS, "missing register binding"},
-		{"spliced_uniform_unbound", validPS + "\nuniform \\\nTexture2D<float4> _evil;\n", "missing register binding"},
-		{"spliced_sampler_array", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState _17\\\n[2] : register(s1);", 1), "SamplerState array"},
-		{"disallowed_define", "#define FOO 1\n" + validPS, "disallowed HLSL preprocessor directive #define"},
-		{"disallowed_include", "#include \"evil.hlsl\"\n" + validPS, "disallowed HLSL preprocessor directive #include"},
-		{"disallowed_if", "#if 1\n#endif\n" + validPS, "disallowed HLSL preprocessor directive #if"},
-		{"uniform_unbound", validPS + "\nuniform Texture2D<float4> _u;\n", "missing register binding"},
-		{"globallycoherent_unbound", validPS + "\ngloballycoherent RWTexture2D<float4> _u;\n", "missing register binding"},
-		{"extern_row_major_unbound", validPS + "\nextern row_major cbuffer _u { float4 x; };\n", "missing register binding"},
-		{"column_major_precise_groupshared_unbound", validPS + "\ncolumn_major precise groupshared Buffer<float4> _u;\n", "missing register binding"},
-		{"duplicate_register", validPS + "\nSamplerState _dup : register(s1);\n", "duplicate HLSL register"},
-		{"extra_register", validPS + "\nSamplerState _extra : register(s2);\n", "register set mismatch"},
-		{"missing_register", strings.Replace(validPS, "SamplerState _17 : register(s1);", "", 1), "register set mismatch"},
-		{"unbound_resource", validPS + "\nTexture2D<float4> unbound;\n", "missing register binding"},
-		{"missing_main", strings.Replace(validPS, "main()", "not_main()", 1), "missing entry point"},
-		{"sv_instanceid", validPS + "\nuint id : SV_InstanceID;\n", "SV_InstanceID"},
+		{"hash_directive", psContract, "#pragma warning(disable: 1234)\n" + validPS, "disallowed token character '#'"},
+		{"define_directive", psContract, "#define FOO 1\n" + validPS, "disallowed token character '#'"},
+		{"backslash", psContract, validPS + "\nuniform \\\nTexture2D<float4> _evil;\n", "disallowed token character '\\\\'"},
+		{"double_quote", psContract, validPS + "\n#include \"evil.hlsl\"\n", "disallowed token character '#'"},
+		{"double_quote_only", psContract, validPS + "\n\"x\"\n", "disallowed token character '\"'"},
+		{"single_quote", psContract, validPS + "\n'x'\n", "disallowed token character '\\''"},
+		{"line_comment", psContract, "// comment\n" + validPS, "disallowed sequence \"//\""},
+		{"block_comment_open", psContract, "/* comment */" + validPS, "disallowed sequence \"/*\""},
+		{"block_comment_close", psContract, "*/" + validPS, "disallowed sequence \"*/\""},
+		{"trigraph_prefix", psContract, validPS + "\nint a = 1 ?? 2;\n", "disallowed sequence \"??\""},
+		{"digraph_hash", psContract, validPS + "\n%:pragma\n", "disallowed sequence \"%:\""},
+		{"crlf_byte", psContract, strings.Replace(validPS, "\n", "\r\n", 1), "disallowed byte 0x0d"},
+		{"utf8_bom", psContract, "\xef\xbb\xbf" + validPS, "disallowed byte 0xef"},
+		{"vtab_byte", psContract, "\v" + validPS, "disallowed byte 0x0b"},
+		{"ff_byte", psContract, "\f" + validPS, "disallowed byte 0x0c"},
+		{"nul_byte", psContract, "\x00" + validPS, "disallowed byte 0x00"},
+		{"non_ascii_byte", psContract, validPS + "\x80", "disallowed byte 0x80"},
+		{"unbalanced_rparen", psContract, validPS + "\nvoid f(){ ) }\n", "unbalanced ')'"},
+		{"unbalanced_rbrace", psContract, validPS + "\n}\n", "unbalanced '}'"},
+		{"unclosed_paren", psContract, validPS + "\nvoid f( {\n", "unclosed delimiter"},
+		{"unclosed_brace", psContract, validPS + "\nvoid f() {\n", "unclosed delimiter"},
+		{"comma_multi_resource", psContract, validPS + "\nTexture2D<float4> _a, _b : register(t2);\n", "disallowed comma"},
+		{"malformed_register", psContract, validPS + "\nSamplerState _bad : register(c0);\n", "missing register binding"},
+		{"malformed_register_non_resource", psContract, validPS + "\nint x : register(c0);\n", "malformed register"},
+		{"register_space", psContract, strings.Replace(validPS, "register(s1)", "register(s1, space1)", 1), "register space"},
+		{"naga_sampler_heap_mixed_case", psContract, validPS + "\nSamplerState NagaSamplerHeap : register(s2);\n", "nagaSamplerHeap"},
+		{"sampler_comparison_scalar", psContract, strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerComparisonState _17 : register(s1);", 1), "SamplerComparisonState"},
+		{"sampler_comparison_array", psContract, strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerComparisonState _17[2] : register(s1);", 1), "SamplerComparisonState"},
+		{"shared_qualifier", psContract, validPS + "\nshared float4 _s;\n", "shared qualifier"},
+		{"rasterizer_ordered", psContract, validPS + "\nRasterizerOrderedTexture2D<float4> _r : register(u0);\n", "RasterizerOrdered"},
+		{"sampler_array", psContract, strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState _17[2] : register(s1);", 1), "SamplerState array"},
+		{"sampler_dynamic_index", psContract, strings.Replace(validPS, "_16.SampleLevel(_17,", "_16.SampleLevel(_17[0],", 1), "sampler indexing"},
+		{"uniform_unbound", psContract, validPS + "\nuniform Texture2D<float4> _u;\n", "missing register binding"},
+		{"globallycoherent_unbound", psContract, validPS + "\ngloballycoherent RWTexture2D<float4> _u;\n", "missing register binding"},
+		{"extern_row_major_unbound", psContract, validPS + "\nextern row_major cbuffer _u { float4 x; };\n", "missing register binding"},
+		{"column_major_precise_groupshared_unbound", psContract, validPS + "\ncolumn_major precise groupshared Buffer<float4> _u;\n", "missing register binding"},
+		{"duplicate_register", psContract, validPS + "\nSamplerState _dup : register(s1);\n", "duplicate HLSL register"},
+		{"extra_register", psContract, validPS + "\nSamplerState _extra : register(s2);\n", "register set mismatch"},
+		{"missing_register", psContract, strings.Replace(validPS, "SamplerState _17 : register(s1);", "", 1), "register set mismatch"},
+		{"unbound_resource", psContract, validPS + "\nTexture2D<float4> unbound;\n", "missing register binding"},
+		{"missing_main", psContract, strings.Replace(validPS, "main()", "not_main()", 1), "missing entry point"},
+		{"sv_instanceid", psContract, validPS + "\nuint id : SV_InstanceID;\n", "SV_InstanceID"},
+		{"duplicate_cross_input_ps", psContract, validPS + "\nstruct SPIRV_Cross_Input { float4 a : SV_Position; };\nstruct SPIRV_Cross_Input { float4 b : SV_Position; };\n", "at most 1 SPIRV_Cross_Input"},
+		{"missing_cross_input_vs", vsContract, strings.Replace(validVS, "SPIRV_Cross_Input", "OtherInput", 1), "expected exactly 1 SPIRV_Cross_Input"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateHLSLSM50(psContract, []byte(tc.src))
+			err := validateHLSLSM50(tc.contract, []byte(tc.src))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got err=%v, want substring %q", err, tc.want)
 			}

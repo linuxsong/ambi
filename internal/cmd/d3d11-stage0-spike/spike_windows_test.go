@@ -482,6 +482,31 @@ func winImplStructTable() map[string]structSnapshot {
 				"Texture2D.MipSlice": int(unsafe.Offsetof(d3d11RenderTargetViewDesc{}.MipSlice)),
 			},
 		},
+		"DXGI_SWAP_CHAIN_DESC1": {
+			Size: int(unsafe.Sizeof(dxgiSwapChainDesc1{})),
+			Offsets: map[string]int{
+				"Width":       int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Width)),
+				"Height":      int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Height)),
+				"Format":      int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Format)),
+				"Stereo":      int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Stereo)),
+				"SampleDesc":  int(unsafe.Offsetof(dxgiSwapChainDesc1{}.SampleDesc)),
+				"BufferUsage": int(unsafe.Offsetof(dxgiSwapChainDesc1{}.BufferUsage)),
+				"BufferCount": int(unsafe.Offsetof(dxgiSwapChainDesc1{}.BufferCount)),
+				"Scaling":     int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Scaling)),
+				"SwapEffect":  int(unsafe.Offsetof(dxgiSwapChainDesc1{}.SwapEffect)),
+				"AlphaMode":   int(unsafe.Offsetof(dxgiSwapChainDesc1{}.AlphaMode)),
+				"Flags":       int(unsafe.Offsetof(dxgiSwapChainDesc1{}.Flags)),
+			},
+		},
+		"DXGI_PRESENT_PARAMETERS": {
+			Size: int(unsafe.Sizeof(dxgiPresentParameters{})),
+			Offsets: map[string]int{
+				"DirtyRectsCount": int(unsafe.Offsetof(dxgiPresentParameters{}.DirtyRectsCount)),
+				"pDirtyRects":     int(unsafe.Offsetof(dxgiPresentParameters{}.PDirtyRects)),
+				"pScrollRect":     int(unsafe.Offsetof(dxgiPresentParameters{}.PScrollRect)),
+				"pScrollOffset":   int(unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset)),
+			},
+		},
 	}
 }
 

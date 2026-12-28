@@ -409,6 +409,7 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 }
 
 func (r *inputRouter) abortAllInAppDrags() {
+	r.resetEditableInteraction()
 	for i := range r.pointers {
 		if r.pointers[i].drag.state != dragIdle {
 			r.abortExistingDrag(&r.pointers[i])

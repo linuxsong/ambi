@@ -265,7 +265,8 @@ func (w *Window) applyEditableSelectionMode(
 func isEditableNonTextKey(k KeyName) bool {
 	switch k {
 	case KeyLeft, KeyRight, KeyUp, KeyDown, KeyHome, KeyEnd, KeyPageUp, KeyPageDown,
-		KeyBackspace, KeyDelete, KeyEnter, KeyTab, KeyEscape:
+		KeyBackspace, KeyDelete, KeyInsert, KeyEnter, KeyTab, KeyEscape, KeyMenu,
+		KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyF11, KeyF12:
 		return true
 	default:
 		return false
@@ -922,8 +923,12 @@ func editableVerticalStepCrossesBoundary(b *text.Blocks, i int, a text.Affinity,
 	} else {
 		globalLine += li
 	}
+	totalLines := b.LineCount()
+	if _, _, hasVirtual := b.LineOf(len(b.Text()), text.AffinityStrong); hasVirtual {
+		totalLines++
+	}
 	target := globalLine + dir
-	return target < 0 || target >= b.LineCount()
+	return target < 0 || target >= totalLines
 }
 
 func (w *Window) moveEditableCaretByLines(t *treeStore, targetID NodeID, ec *editableCold, dir int, shift bool) {

@@ -26,8 +26,8 @@ type editableClickRecord struct {
 	targetID     NodeID
 	state        *TextFieldState
 	textRev      uint64 // invalidates multi-click across programmatic SetText/Replace
-	targetOrigin Point  // nodeWindowBounds origin; invalidates across ancestor scroll/relayout
-	targetScroll Point  // own scrollCold.offset; invalidates across own scroll
+	targetBounds Rect   // content rect in window coords; invalidates across ancestor scroll/relayout/resize
+	targetScroll Point  // own vertical scroll offset (multi-line) or single-line visual X offset
 	pos          Point
 	at           time.Time
 	count        int
@@ -75,30 +75,45 @@ func (r *inputRouter) findEditablePointerTarget(chain []NodeID) *RenderNode {
 	return nil
 }
 
-func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
-	var origin Point
-	if wb, ok := nodeWindowBounds(t, target); ok {
-		origin = Point{X: wb.X, Y: wb.Y}
+func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState) (bounds Rect, scrollOff Point) {
+	_, localContentRect, _ := editablePaddingAndContentRect(target)
+	bounds = shiftRectToWindowCoords(t, target, localContentRect)
+	ec := target.editableCold()
+	if ec.effectiveMultiLine() {
+		if sc := target.scrollCold(); sc != nil {
+			scrollOff = sc.offset
+		}
+		return bounds, scrollOff
 	}
-	var scrollOff Point
-	if sc := target.scrollCold(); sc != nil {
-		scrollOff = sc.offset
-	}
-	now := r.eventNow()
-	clicks := 1
-	if rawClicks >= 1 {
-		clicks = rawClicks
+	if ec.para != nil && len(ec.para.Lines) > 0 && ec.layoutTextRev == state.textRev {
+		focused := target.flags&flagHasFocus != 0 && r.win.active
+		scale := normalizeScale(t.presentedScale)
+		scrollOff.X = singleLineOriginX(&ec.para.Lines[0], bounds, scale, ec.textAlign, focused, ec.committedScrollX) - bounds.X
 	} else {
-		prev := r.editable.lastClick
+		scrollOff.X = -ec.committedScrollX
+	}
+	return bounds, scrollOff
+}
+
+func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
+	bounds, scrollOff := r.editableClickGeom(t, target, state)
+	now := r.eventNow()
+	prev := r.editable.lastClick
+	sameTarget := prev.count > 0 &&
+		prev.pointerID == ev.PointerID &&
+		prev.pointerType == ev.Type &&
+		prev.targetID == target.id &&
+		prev.state == state &&
+		prev.textRev == state.textRev &&
+		prev.targetBounds == bounds &&
+		prev.targetScroll == scrollOff
+	clicks := 1
+	if rawClicks > 1 {
+		if sameTarget {
+			clicks = prev.count + 1
+		}
+	} else if rawClicks <= 0 {
 		dt := now.Sub(prev.at)
-		sameTarget := prev.count > 0 &&
-			prev.pointerID == ev.PointerID &&
-			prev.pointerType == ev.Type &&
-			prev.targetID == target.id &&
-			prev.state == state &&
-			prev.textRev == state.textRev &&
-			prev.targetOrigin == origin &&
-			prev.targetScroll == scrollOff
 		if sameTarget && dt >= 0 && dt <= doubleClickMaxInterval && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
 			clicks = prev.count + 1
 		}
@@ -109,7 +124,7 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 		targetID:     target.id,
 		state:        state,
 		textRev:      state.textRev,
-		targetOrigin: origin,
+		targetBounds: bounds,
 		targetScroll: scrollOff,
 		pos:          ev.Position,
 		at:           now,
@@ -125,7 +140,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	// Clear regular Div lastClick so alternating card <-> editable clicks never trigger outer OnDoubleClick.
 	r.lastClick = clickRecord{}
 
-	idx, aff, ok := r.editableHitOffset(t, target, ev.Position)
+	idx, aff, ok := r.editableDragHitOffset(t, target, ev.Position)
 	if !ok {
 		return
 	}
@@ -328,7 +343,7 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 	sc := n.scrollCold()
 	if hitPos.Y < visPadBox.Y && (editableEdgeCanScrollFurther(sc, -1) || topClipped) {
 		hitPos.Y = visPadBox.Y
-	} else if visBottom := visPadBox.Y + visPadBox.Height; hitPos.Y > visBottom && (editableEdgeCanScrollFurther(sc, 1) || bottomClipped) {
+	} else if visBottom := visPadBox.Y + visPadBox.Height; hitPos.Y >= visBottom && (editableEdgeCanScrollFurther(sc, 1) || bottomClipped) {
 		scale := normalizeScale(t.presentedScale)
 		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
 	}

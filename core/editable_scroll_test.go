@@ -904,12 +904,20 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 			t.Fatalf("affinity-only selection change did not reveal caret: offset=%v", ctrl.Offset().Y)
 		}
 
-		// Defensive guard coverage for invalid/closed reveal enqueue & cancel.
+		// Defensive guard coverage for invalid/closed reveal enqueue & cancel, and nil fonts in executeEditableCaretReveal.
 		var nilWin *Window
 		nilWin.enqueueRevealEditableCaret(edID)
 		nilWin.cancelPendingEditableReveal(edID)
 		hc.win.enqueueRevealEditableCaret(0)
 		hc.win.cancelPendingEditableReveal(0)
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		savedFonts := hc.win.pipeline.fonts
+		hc.win.pipeline.fonts = nil
+		if changed := hc.win.pipeline.executeEditableCaretReveal(&presentRestartState{}, edNode); changed {
+			hc.win.pipeline.fonts = savedFonts
+			t.Fatal("executeEditableCaretReveal with nil fonts must return false")
+		}
+		hc.win.pipeline.fonts = savedFonts
 
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)
@@ -2099,7 +2107,7 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 				t.Fatalf("%s Ctrl+Shift+Home sel=%+v want {25 0}", goos, stML.PeekSelection())
 			}
 
-			// Out-of-table modifiers with non-empty Text:"x" must return false and insert nothing.
+			// Out-of-table modifiers and non-text function/system keys with non-empty Text:"x" must return false and insert nothing.
 			for _, bad := range []KeyEvent{
 				{Key: KeyHome, Modifiers: ModifierCommand, Text: "x"},
 				{Key: KeyEnd, Modifiers: ModifierAlt, Text: "x"},
@@ -2107,6 +2115,10 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 				{Key: KeyDown, Modifiers: ModifierControl, Text: "x"},
 				{Key: KeyPageUp, Modifiers: ModifierCommand, Text: "x"},
 				{Key: KeyPageDown, Modifiers: ModifierControl, Text: "x"},
+				{Key: KeyF1, Text: "x"},
+				{Key: KeyF12, Text: "x"},
+				{Key: KeyInsert, Text: "x"},
+				{Key: KeyMenu, Text: "x"},
 			} {
 				if dispatchEditableKeyOS(hcML, mlID, bad, goos) || stML.PeekText() != txtBefore {
 					t.Fatalf("%s out-of-table %+v leaked or inserted text", goos, bad)
@@ -2317,6 +2329,64 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 		}
 		if editableVerticalStepCrossesBoundary(ec.blocks, len(st.PeekText()), text.AffinityStrong, -1) {
 			t.Fatal("stepping up from trailing virtual line must not cross boundary")
+		}
+
+		// Trailing '\n' virtual empty line preserves preferredX on Down/PageDown into virtual line,
+		// returns to exact column on Up, and only clears preferredX when stepping past the virtual line.
+		stTrail := NewTextFieldState("0123456789\n")
+		hcTrail := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stTrail,
+				LineLimits: MultiLine(2, 4),
+			}).ID("trail_ed").Style(NewStyle().Width(220).Height(70).Build())
+		}), nil, 280, 120, 1, LayoutDirectionLeftToRight, true)
+		defer hcTrail.Close()
+		trailID, _ := hcTrail.win.pipeline.tree.lookupByID("trail_ed")
+		trailEC := hcTrail.win.pipeline.tree.arena.resolve(trailID).editableCold()
+		hcTrail.Focus(uint64(trailID))
+		stTrail.SetSelection(CollapsedSelection(8))
+		hcTrail.Settle()
+
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyDown}, "linux")
+		if stTrail.PeekSelection().Focus != len(stTrail.PeekText()) || !trailEC.preferredX.valid {
+			t.Fatalf("Down into trailing virtual line must land at end and preserve preferredX: sel=%+v valid=%v",
+				stTrail.PeekSelection(), trailEC.preferredX.valid)
+		}
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyUp}, "linux")
+		if stTrail.PeekSelection().Focus != 8 || !trailEC.preferredX.valid {
+			t.Fatalf("Up from trailing virtual line must return to col 8: sel=%+v valid=%v",
+				stTrail.PeekSelection(), trailEC.preferredX.valid)
+		}
+		// Stepping Down again when already on the trailing virtual line crosses the true bottom boundary and clears preferredX.
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyDown}, "linux")
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyDown}, "linux")
+		if stTrail.PeekSelection().Focus != len(stTrail.PeekText()) || trailEC.preferredX.valid {
+			t.Fatalf("Down past trailing virtual line must clear preferredX: sel=%+v valid=%v",
+				stTrail.PeekSelection(), trailEC.preferredX.valid)
+		}
+
+		// PageDown landing on the trailing virtual line also preserves preferredX; Up returns to col 8.
+		stTrail.SetText("0123456789\n0123456789\n")
+		stTrail.SetSelection(CollapsedSelection(8))
+		hcTrail.Settle()
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyPageDown}, "linux")
+		if stTrail.PeekSelection().Focus != len(stTrail.PeekText()) || !trailEC.preferredX.valid {
+			t.Fatalf("PageDown onto trailing virtual line must preserve preferredX: sel=%+v valid=%v",
+				stTrail.PeekSelection(), trailEC.preferredX.valid)
+		}
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyUp}, "linux")
+		line1Col8 := len("0123456789\n") + 8
+		if stTrail.PeekSelection().Focus != line1Col8 {
+			t.Fatalf("Up after PageDown onto trailing virtual line landed at %d, want %d", stTrail.PeekSelection().Focus, line1Col8)
+		}
+		// Without a trailing newline, Down from the last real line hits boundary and clears preferredX.
+		stTrail.SetText("0123456789\n0123456789")
+		stTrail.SetSelection(CollapsedSelection(line1Col8))
+		hcTrail.Settle()
+		dispatchEditableKeyOS(hcTrail, trailID, KeyEvent{Key: KeyDown}, "linux")
+		if trailEC.preferredX.valid || stTrail.PeekSelection().Focus != len(stTrail.PeekText()) {
+			t.Fatalf("Down past non-trailing last line must clear preferredX: sel=%+v valid=%v",
+				stTrail.PeekSelection(), trailEC.preferredX.valid)
 		}
 
 		// Exact pageLines calculation check for Linux bare/Shift PageDown and macOS Opt+(Shift+)PageDown,

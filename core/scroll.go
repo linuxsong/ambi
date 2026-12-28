@@ -1816,6 +1816,9 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 		placedPx := editableWrapWidthPx(contentRect.Width, scale)
 		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+		if blocks == nil {
+			return false
+		}
 		topPx, hPx := blocks.CaretLine(ec.state.sel.Focus, ec.state.affinity)
 		caretTop = topPx / scale
 		caretBottom = (topPx + hPx) / scale

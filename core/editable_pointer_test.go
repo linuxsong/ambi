@@ -171,14 +171,17 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 			t.Fatalf("click within 500ms after drag must stay collapsed, got %+v", st.PeekSelection())
 		}
 
-		// 5. Explicit rawClicks=2 word drag forward, backward, and back inside initial anchor unit.
+		// 5. Platform multi-click (rawClicks=1 -> 2) word drag forward, backward, and back inside initial anchor unit.
 		hc.SendWheel(corebridge.WheelInput{PositionX: ptWord.X, PositionY: ptWord.Y, DeltaY: -5000})
 		hc.Settle()
 		ptMid := Point{X: b.X + 55, Y: b.Y + 12} // inside "beta"
+		sendEditMouseDown(hc, ptMid, ModifierNone, 1)
+		sendEditMouseUp(hc, ptMid)
+		hc.Advance(100 * time.Millisecond)
 		sendEditMouseDown(hc, ptMid, ModifierNone, 2)
 		initSel := st.PeekSelection()
 		if initSel.Collapsed() {
-			t.Fatal("rawClicks=2 must select word")
+			t.Fatal("consecutive rawClicks=1->2 must select word")
 		}
 		// Forward extend right.
 		sendEditMouseMove(hc, Point{X: b.X + 120, Y: b.Y + 12})
@@ -197,7 +200,14 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		}
 		sendEditMouseUp(hc, ptMid)
 
-		// 6. Paragraph drag & char drag + Leave/Key/Text clearing lastClick.
+		// 6. Paragraph drag (rawClicks=1 -> 2 -> 3) & char drag + Leave/Key/Text clearing lastClick.
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptMid, ModifierNone, 1)
+		sendEditMouseUp(hc, ptMid)
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptMid, ModifierNone, 2)
+		sendEditMouseUp(hc, ptMid)
+		hc.Advance(100 * time.Millisecond)
 		sendEditMouseDown(hc, ptMid, ModifierNone, 3)
 		sendEditMouseMove(hc, Point{X: b.X + 40, Y: b.Y + 34})
 		if st.PeekSelection().Range().End <= len("alpha beta gamma\n") {
@@ -393,6 +403,314 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		stSL.SetSelection(CollapsedSelection(2))
 		if idx, _, ok := hcSL.win.input.editableHitOffset(hcSL.win.pipeline.tree, slNode, Point{X: sb.X + 10, Y: sb.Y + 10}); !ok || idx != 2 {
 			t.Fatalf("stale single-line editableHitOffset = (%d, %v), want (2, true)", idx, ok)
+		}
+	})
+
+	t.Run("platform_rawClicks_content_bound_multiclick", func(t *testing.T) {
+		stA := NewTextFieldState("hello world\nsecond line\n")
+		stB := NewTextFieldState("other field\nsecond line\n")
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:      stA,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed_a").Style(NewStyle().Width(240).Height(64).Padding(4).Build()),
+				EditableText(EditableTextSpec{
+					State:      stB,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed_b").Style(NewStyle().Width(240).Height(64).Padding(4).Build()),
+			)
+		}), 300, 180, 1)
+		defer hc.Close()
+
+		idA, _ := hc.win.pipeline.tree.lookupByID("ed_a")
+		idB, _ := hc.win.pipeline.tree.lookupByID("ed_b")
+		wbA, _ := nodeWindowBounds(hc.win.pipeline.tree, hc.win.pipeline.tree.arena.resolve(idA))
+		wbB, _ := nodeWindowBounds(hc.win.pipeline.tree, hc.win.pipeline.tree.arena.resolve(idB))
+		ptA := Point{X: wbA.X + 16, Y: wbA.Y + 12}
+		ptB := Point{X: wbB.X + 16, Y: wbB.Y + 12}
+
+		// 1. Normal unchanged platform sequence Clicks:1 -> 2 -> 3 -> 4 -> 1.
+		sendEditMouseDown(hc, ptA, ModifierNone, 1)
+		sendEditMouseUp(hc, ptA)
+		hc.Settle()
+		if !stA.PeekSelection().Collapsed() {
+			t.Fatalf("Clicks:1 must collapse caret, got %+v", stA.PeekSelection())
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 2)
+		sendEditMouseUp(hc, ptA)
+		if rng := stA.PeekSelection().Range(); stA.PeekText()[rng.Start:rng.End] != "hello" {
+			t.Fatalf("Clicks:2 selected %q, want \"hello\"", stA.PeekText()[rng.Start:rng.End])
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 3)
+		sendEditMouseUp(hc, ptA)
+		if rng := stA.PeekSelection().Range(); stA.PeekText()[rng.Start:rng.End] != "hello world\n" {
+			t.Fatalf("Clicks:3 selected %q, want first paragraph", stA.PeekText()[rng.Start:rng.End])
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 4)
+		sendEditMouseUp(hc, ptA)
+		if !stA.PeekSelection().Collapsed() {
+			t.Fatalf("Clicks:4 (mod 3) must collapse caret, got %+v", stA.PeekSelection())
+		}
+		// Explicit Clicks:1 resets count to 1 even immediately after a valid click.
+		hc.Advance(50 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 1)
+		sendEditMouseUp(hc, ptA)
+		if !stA.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("explicit Clicks:1 must reset to single click: sel=%+v count=%d",
+				stA.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+
+		// 2. Clicks:1 -> SetText + Settle -> Clicks:2 within 500ms stays collapsed; next Clicks:3 escalates to word (count=2), not paragraph.
+		stA.SetText("alpha beta\nsecond line\n")
+		hc.Settle()
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 2)
+		sendEditMouseUp(hc, ptA)
+		if !stA.PeekSelection().Collapsed() {
+			t.Fatalf("SetText+Settle must block platform Clicks:2 escalation, got %+v", stA.PeekSelection())
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 3)
+		sendEditMouseUp(hc, ptA)
+		if rng := stA.PeekSelection().Range(); stA.PeekText()[rng.Start:rng.End] != "alpha" {
+			t.Fatalf("follow-up Clicks:3 after invalidated Clicks:2 must step to word \"alpha\", got %q", stA.PeekText()[rng.Start:rng.End])
+		}
+
+		// 3. Clicks:1 -> Replace + Settle -> Clicks:2 within 500ms stays collapsed.
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 1)
+		sendEditMouseUp(hc, ptA)
+		stA.Replace(TextRange{Start: 0, End: 5}, "gamma")
+		hc.Settle()
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 2)
+		sendEditMouseUp(hc, ptA)
+		if !stA.PeekSelection().Collapsed() {
+			t.Fatalf("Replace+Settle must block platform Clicks:2 escalation, got %+v", stA.PeekSelection())
+		}
+
+		// 4. Clicks:1 on target A -> Clicks:2 on target B within 500ms stays collapsed.
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 1)
+		sendEditMouseUp(hc, ptA)
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, ptB, ModifierNone, 2)
+		sendEditMouseUp(hc, ptB)
+		if !stB.PeekSelection().Collapsed() {
+			t.Fatalf("cross-target Clicks:1(A)->Clicks:2(B) must keep B collapsed, got %+v", stB.PeekSelection())
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("singleline_horizontal_reveal_and_width_relayout_invalidate_multiclick", func(t *testing.T) {
+		// 1. Overflowing RTL SingleLine: unfocused 1st click focuses & triggers horizontal reveal
+		// (committedScrollX > 0), so a 2nd click at the same coordinate within 500ms must stay collapsed.
+		stRTL := NewTextFieldState("שלום עולם בדיקה שלום עולם בדיקה שלום עולם בדיקה")
+		hcRTL := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stRTL,
+				LineLimits: SingleLine(),
+			}).ID("rtl_sl").Style(NewStyle().Width(80).Height(28).Padding(2).LayoutDirection(LayoutDirectionRightToLeft).Build())
+		}), 200, 80, 1)
+		defer hcRTL.Close()
+
+		rtlID, _ := hcRTL.win.pipeline.tree.lookupByID("rtl_sl")
+		rtlNode := hcRTL.win.pipeline.tree.arena.resolve(rtlID)
+		rtlEC := rtlNode.editableCold()
+		if rtlEC.committedScrollX != 0 {
+			t.Fatalf("expected unfocused RTL committedScrollX==0, got %v", rtlEC.committedScrollX)
+		}
+		wbRTL, _ := nodeWindowBounds(hcRTL.win.pipeline.tree, rtlNode)
+		ptRTL := Point{X: wbRTL.X + 60, Y: wbRTL.Y + 14}
+		sendEditMouseDown(hcRTL, ptRTL, ModifierNone, 1)
+		sendEditMouseUp(hcRTL, ptRTL)
+		hcRTL.Settle()
+		if hcRTL.FocusedNode() != uint64(rtlID) || rtlEC.committedScrollX <= 0 {
+			t.Fatalf("expected RTL focus + horizontal reveal committedScrollX>0, got focus=%d scrollX=%v",
+				hcRTL.FocusedNode(), rtlEC.committedScrollX)
+		}
+		hcRTL.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hcRTL, ptRTL, ModifierNone, 2)
+		sendEditMouseUp(hcRTL, ptRTL)
+		if !stRTL.PeekSelection().Collapsed() {
+			t.Fatalf("2nd click after single-line horizontal reveal must stay collapsed, got %+v", stRTL.PeekSelection())
+		}
+		// With no further horizontal shift, next click at same point escalates to word selection.
+		hcRTL.Settle()
+		hcRTL.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hcRTL, ptRTL, ModifierNone, 2)
+		sendEditMouseUp(hcRTL, ptRTL)
+		if stRTL.PeekSelection().Collapsed() {
+			t.Fatalf("unchanged single-line follow-up Clicks:2 should select word, got %+v", stRTL.PeekSelection())
+		}
+
+		// 2. Centered short SingleLine relayout width 200 -> 300 (same origin/text/scroll):
+		// 2nd click at old coordinate within 500ms must stay collapsed.
+		stCenter := NewTextFieldState("hello world")
+		widthSt := NewState[float32](200)
+		hcCenter := newManualClockEditableHC(Func(func(cx *Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stCenter,
+				LineLimits: SingleLine(),
+			}).ID("center_sl").Style(NewStyle().Width(widthSt.Get(cx)).Height(28).Padding(2).TextAlign(Center).Build())
+		}), 360, 80, 1)
+		defer hcCenter.Close()
+
+		cID, _ := hcCenter.win.pipeline.tree.lookupByID("center_sl")
+		cNode := hcCenter.win.pipeline.tree.arena.resolve(cID)
+		hcCenter.Focus(uint64(cID))
+		hcCenter.Settle()
+		wbBefore, _ := nodeWindowBounds(hcCenter.win.pipeline.tree, cNode)
+		ptCenter := Point{X: wbBefore.X + 100, Y: wbBefore.Y + 14}
+		sendEditMouseDown(hcCenter, ptCenter, ModifierNone, 1)
+		sendEditMouseUp(hcCenter, ptCenter)
+		widthSt.Set(300)
+		hcCenter.Settle()
+		wbAfter, _ := nodeWindowBounds(hcCenter.win.pipeline.tree, cNode)
+		if wbAfter.X != wbBefore.X || wbAfter.Y != wbBefore.Y || wbAfter.Width <= wbBefore.Width {
+			t.Fatalf("expected same origin and wider width: before=%+v after=%+v", wbBefore, wbAfter)
+		}
+		hcCenter.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hcCenter, ptCenter, ModifierNone, 2)
+		sendEditMouseUp(hcCenter, ptCenter)
+		if !stCenter.PeekSelection().Collapsed() {
+			t.Fatalf("width relayout 200->300 must block multi-click at stale coordinate, got %+v", stCenter.PeekSelection())
+		}
+
+		// 3. Stale single-line layout covers editableClickGeom fallback (-committedScrollX) branch.
+		stEmpty := NewTextFieldState("init")
+		hcEmpty := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stEmpty,
+				LineLimits: SingleLine(),
+			}).ID("empty_sl").Style(NewStyle().Width(120).Height(28).Build())
+		}), 180, 60, 1)
+		defer hcEmpty.Close()
+		eID, _ := hcEmpty.win.pipeline.tree.lookupByID("empty_sl")
+		eNode := hcEmpty.win.pipeline.tree.arena.resolve(eID)
+		stEmpty.SetText("stale-unsettled")
+		if _, off := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty); off.X != -eNode.editableCold().committedScrollX {
+			t.Fatalf("stale single-line editableClickGeom scrollX=%v, want %v", off.X, -eNode.editableCold().committedScrollX)
+		}
+		hcRTL.Settle()
+		if err := hcRTL.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+		hcCenter.Settle()
+		if err := hcCenter.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+		hcEmpty.Settle()
+		if err := hcEmpty.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("multiline_visBottom_half_open_and_border_down_move_parity", func(t *testing.T) {
+		// 1. Bordered scrollable multi-line: clicking Y == visBottom (half-open lower edge)
+		// must clamp monotonically identically to Y == visBottom + 1, and Down + Move at
+		// Y == visBottom must produce zero selection drift.
+		st := NewTextFieldState(makeNumberedLines(30))
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(3, 3),
+				ScrollController: ctrl,
+			}).ID("bordered_ed").Style(NewStyle().Width(200).Height(68).Border(6, RGB(0x000000)).Build())
+		}), 260, 140, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("bordered_ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		visPadBox, _, _, ok := editableVisiblePadBox(hc.win.pipeline.tree, edNode)
+		if !ok {
+			t.Fatal("expected visible padBox")
+		}
+		visBottom := visPadBox.Y + visPadBox.Height
+		ptAtBottom := Point{X: visPadBox.X + 40, Y: visBottom}
+		ptBelowBottom := Point{X: visPadBox.X + 40, Y: visBottom + 1}
+
+		idxClamped, _, okC := hc.win.input.editableHitOffset(hc.win.pipeline.tree, edNode, Point{X: ptAtBottom.X, Y: visBottom - 1})
+		idxAtBottom, _, okA := hc.win.input.editableDragHitOffset(hc.win.pipeline.tree, edNode, ptAtBottom)
+		idxBelow, _, okB := hc.win.input.editableDragHitOffset(hc.win.pipeline.tree, edNode, ptBelowBottom)
+		if !okC || !okA || !okB || idxAtBottom != idxClamped || idxBelow != idxClamped {
+			t.Fatalf("visBottom half-open clamp mismatch: clamped=%d atBottom=%d below=%d", idxClamped, idxAtBottom, idxBelow)
+		}
+
+		// Down on lower border at Y == visBottom, then Move at same point -> exact parity, collapsed caret.
+		sendEditMouseDown(hc, ptAtBottom, ModifierNone, 1)
+		selDown := st.PeekSelection()
+		if !selDown.Collapsed() || selDown.Focus != idxClamped {
+			t.Fatalf("Down at Y==visBottom got %+v, want collapsed %d", selDown, idxClamped)
+		}
+		sendEditMouseMove(hc, ptAtBottom)
+		if st.PeekSelection() != selDown {
+			t.Fatalf("Move at Y==visBottom drifted from Down: down=%+v move=%+v", selDown, st.PeekSelection())
+		}
+		sendEditMouseMove(hc, ptBelowBottom)
+		if st.PeekSelection() != selDown {
+			t.Fatalf("Move to Y==visBottom+1 jumped non-monotonically: atBottom=%+v below=%+v", selDown, st.PeekSelection())
+		}
+		sendEditMouseUp(hc, ptBelowBottom)
+
+		// 2. Outer ScrollView bottom-clipped multi-line: Y == visBottom and Y == visBottom + 1
+		// stay clamped inside the clipped visible band even when inner scroll is already at bottom.
+		stClip := NewTextFieldState(makeNumberedLines(12))
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		hcClip := newManualClockEditableHC(Func(func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: Column(
+					Div().Style(NewStyle().Width(200).Height(50).Build()),
+					EditableText(EditableTextSpec{
+						State:            stClip,
+						LineLimits:       MultiLine(6, 6),
+						ScrollController: innerCtrl,
+					}).ID("clipped_ed").Style(NewStyle().Width(200).Height(130).Build()),
+					Div().Style(NewStyle().Width(200).Height(100).Build()),
+				),
+			}).Style(NewStyle().Width(220).Height(110).Build())
+		}), 260, 160, 1)
+		defer hcClip.Close()
+
+		cID, _ := hcClip.win.pipeline.tree.lookupByID("clipped_ed")
+		cNode := hcClip.win.pipeline.tree.arena.resolve(cID)
+		hcClip.Focus(uint64(cID))
+		hcClip.Settle()
+		scrollCtrlTo(hcClip, outerCtrl, Point{Y: 0})
+		scrollCtrlTo(hcClip, innerCtrl, Point{Y: 9999})
+		visC, _, botClipped, okVis := editableVisiblePadBox(hcClip.win.pipeline.tree, cNode)
+		if !okVis || !botClipped {
+			t.Fatalf("expected bottom-clipped editable, got ok=%v botClipped=%v vis=%+v", okVis, botClipped, visC)
+		}
+		cBottom := visC.Y + visC.Height
+		cClamped, _, _ := hcClip.win.input.editableHitOffset(hcClip.win.pipeline.tree, cNode, Point{X: visC.X + 20, Y: cBottom - 1})
+		cAtBottom, _, _ := hcClip.win.input.editableDragHitOffset(hcClip.win.pipeline.tree, cNode, Point{X: visC.X + 20, Y: cBottom})
+		cBelow, _, _ := hcClip.win.input.editableDragHitOffset(hcClip.win.pipeline.tree, cNode, Point{X: visC.X + 20, Y: cBottom + 1})
+		if cAtBottom != cClamped || cBelow != cClamped || cAtBottom >= len(stClip.PeekText()) {
+			t.Fatalf("bottom-clipped visBottom mismatch: clamped=%d atBottom=%d below=%d len=%d",
+				cClamped, cAtBottom, cBelow, len(stClip.PeekText()))
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+		hcClip.Settle()
+		if err := hcClip.VerifyIncremental(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -769,9 +1087,17 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 				selAfterDiscard, st.PeekSelection())
 		}
 
-		// Release cleanly, then also test word-mode drag (rawClicks=2) with edge auto-scroll tick!
+		// Release cleanly, then also test word-mode drag (rawClicks=1 -> 2) with edge auto-scroll tick!
 		sendEditMouseUp(hc, abovePt)
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, insidePt, ModifierNone, 1)
+		sendEditMouseUp(hc, insidePt)
+		hc.Advance(100 * time.Millisecond)
 		sendEditMouseDown(hc, insidePt, ModifierNone, 2)
+		if hc.win.input.editable.drag.mode != editableSelectWord || st.PeekSelection().Collapsed() {
+			t.Fatalf("expected word-mode drag after Clicks:1->2, got mode=%d sel=%+v",
+				hc.win.input.editable.drag.mode, st.PeekSelection())
+		}
 		sendEditMouseMove(hc, belowPt)
 		hc.Advance(40 * time.Millisecond)
 		sendEditMouseUp(hc, belowPt)

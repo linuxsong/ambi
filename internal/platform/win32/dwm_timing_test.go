@@ -291,3 +291,194 @@ func TestMonitorRefreshCacheQueriesOncePerMonitorUntilInvalidated(t *testing.T) 
 		t.Fatalf("query after invalidate = %d, want 2", queries[1])
 	}
 }
+
+func TestParseDWMTimingSnapshotQPCVBlank(t *testing.T) {
+	var buf [dwmTimingInfoSize]byte
+	if snap, ok := parseDWMTimingSnapshot(&buf, 10_000_000); ok || snap.QPCVBlank != 0 {
+		t.Fatalf("invalid cbSize parsed as (%+v, %v)", snap, ok)
+	}
+	if snap, ok := parseDWMTimingSnapshot(nil, 10_000_000); ok || snap.QPCVBlank != 0 {
+		t.Fatalf("nil buffer parsed as (%+v, %v)", snap, ok)
+	}
+
+	// Valid refresh and qpcVBlank.
+	initDWMTimingBuffer(&buf)
+	binary.LittleEndian.PutUint64(buf[dwmTimingQPCRefreshOff:dwmTimingQPCRefreshOff+8], 166667)
+	binary.LittleEndian.PutUint64(buf[dwmTimingQPCVBlankOff:dwmTimingQPCVBlankOff+8], 987654321)
+	snap, ok := parseDWMTimingSnapshot(&buf, 10_000_000)
+	if !ok || snap.QPCVBlank != 987654321 || snap.RefreshInterval != 16666700*time.Nanosecond || snap.QPCFreq != 10_000_000 {
+		t.Fatalf("valid snapshot = (%+v, %v)", snap, ok)
+	}
+
+	// qpcVBlank == 0 and > math.MaxInt64 map to 0 while preserving refresh interval.
+	for _, rawVB := range []uint64{0, math.MaxInt64 + 1} {
+		initDWMTimingBuffer(&buf)
+		binary.LittleEndian.PutUint64(buf[dwmTimingQPCRefreshOff:dwmTimingQPCRefreshOff+8], 83333)
+		binary.LittleEndian.PutUint64(buf[dwmTimingQPCVBlankOff:dwmTimingQPCVBlankOff+8], rawVB)
+		snap, ok = parseDWMTimingSnapshot(&buf, 10_000_000)
+		if !ok || snap.QPCVBlank != 0 || snap.RefreshInterval != 8333300*time.Nanosecond {
+			t.Fatalf("rawVB=%#x snapshot = (%+v, %v)", rawVB, snap, ok)
+		}
+	}
+
+	// Valid qpcVBlank with unusable refresh rate still succeeds for snapshot callers,
+	// while parseDWMTimingBuffer continues returning false.
+	initDWMTimingBuffer(&buf)
+	binary.LittleEndian.PutUint64(buf[dwmTimingQPCVBlankOff:dwmTimingQPCVBlankOff+8], 424242)
+	snap, ok = parseDWMTimingSnapshot(&buf, 10_000_000)
+	if !ok || snap.QPCVBlank != 424242 || snap.RefreshInterval != 0 {
+		t.Fatalf("vblank-only snapshot = (%+v, %v)", snap, ok)
+	}
+	if d, ok := parseDWMTimingBuffer(&buf, 10_000_000); ok || d != 0 {
+		t.Fatalf("parseDWMTimingBuffer accepted vblank-only buffer: (%v, %v)", d, ok)
+	}
+}
+
+func TestQPCTicksToDurationBoundaries(t *testing.T) {
+	if d, ok := qpcTicksToDuration(10, 0); ok || d != 0 {
+		t.Fatalf("zero freq = (%v, %v), want (0, false)", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(0, 10_000_000); !ok || d != 0 {
+		t.Fatalf("zero delta = (%v, %v), want (0, true)", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(10_000_000, 10_000_000); !ok || d != time.Second {
+		t.Fatalf("+1s = (%v, %v)", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(-10_000_000, 10_000_000); !ok || d != -time.Second {
+		t.Fatalf("-1s = (%v, %v)", d, ok)
+	}
+	// Exact math.MinInt64 at 1 GHz maps cleanly to time.Duration(math.MinInt64).
+	if d, ok := qpcTicksToDuration(math.MinInt64, uint64(time.Second)); !ok || d != time.Duration(math.MinInt64) {
+		t.Fatalf("MinInt64 at 1GHz = (%v, %v)", d, ok)
+	}
+	// Overflow cases fail closed (both mulDiv overflow and Duration range overflow).
+	if d, ok := qpcTicksToDuration(math.MaxInt64, 1); ok || d != 0 {
+		t.Fatalf("positive mulDiv overflow = (%v, %v), want false", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(math.MinInt64, 1); ok || d != 0 {
+		t.Fatalf("negative mulDiv overflow = (%v, %v), want false", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(math.MaxInt64, 500_000_000); ok || d != 0 {
+		t.Fatalf("positive duration overflow = (%v, %v), want false", d, ok)
+	}
+	if d, ok := qpcTicksToDuration(math.MinInt64, 500_000_000); ok || d != 0 {
+		t.Fatalf("negative duration overflow = (%v, %v), want false", d, ok)
+	}
+}
+
+func TestQPCClockAnchorRecalibrationAndFeedback(t *testing.T) {
+	const freq uint64 = 10_000_000
+	base := time.Unix(1000, 0)
+	now := base
+	qpc := int64(5_000_000_000)
+
+	// Verify ConvertQPCDelta single-shot validation.
+	if _, ok := ConvertQPCDelta(now, 0, qpc, freq); ok {
+		t.Fatal("ConvertQPCDelta accepted qpcNow=0")
+	}
+	if _, ok := ConvertQPCDelta(now, qpc, qpc-11*int64(freq), freq); ok {
+		t.Fatal("ConvertQPCDelta accepted delta < -10s")
+	}
+	if _, ok := ConvertQPCDelta(now, qpc, qpc+2*int64(freq), freq); ok {
+		t.Fatal("ConvertQPCDelta accepted delta > +1s")
+	}
+	if got, ok := ConvertQPCDelta(now, qpc, qpc-int64(freq/100), freq); !ok || got.Sub(now) != -10*time.Millisecond {
+		t.Fatalf("ConvertQPCDelta -10ms = (%v, %v)", got.Sub(now), ok)
+	}
+
+	// Build a clock whose 16 calibration calls pick the tightest RTT bracket (sample #7).
+	step := 0
+	sampleQPC := qpc
+	sampleTime := base
+	sampleOK := true
+	var callNum int
+	clk := NewQPCClock(
+		func() time.Time {
+			t := sampleTime
+			// Even calls are t1, odd calls are t2.
+			if callNum%2 == 1 {
+				if step == 7 {
+					t = sampleTime.Add(10 * time.Microsecond)
+				} else {
+					t = sampleTime.Add(5 * time.Millisecond)
+				}
+				step++
+			}
+			callNum++
+			return t
+		},
+		func() (int64, bool) {
+			return sampleQPC, sampleOK
+		},
+		func() (uint64, bool) {
+			return freq, true
+		},
+	)
+
+	syncQPC := qpc - 8*int64(freq/1000) // -8 ms
+	got, ok := clk.Convert(base, syncQPC, qpc)
+	if !ok {
+		t.Fatal("initial QPCClock.Convert failed")
+	}
+	if diff := got.Sub(base.Add(-8 * time.Millisecond)); diff < -time.Millisecond || diff > time.Millisecond {
+		t.Fatalf("initial Convert diff = %v, want near 0", diff)
+	}
+
+	// Out-of-range raw delta (syncQPC vs qpcNow) rejected cleanly.
+	if _, ok := clk.Convert(base, qpc-12*int64(freq), qpc); ok {
+		t.Fatal("expected rejection for rawDelta < -10s")
+	}
+
+	// Skew > 500 ms triggers automatic recalibration and succeeds.
+	sampleTime = base.Add(2 * time.Second)
+	sampleQPC = qpc + 2*int64(freq) + 750*int64(freq/1000)
+	step = 0
+	callNum = 0
+	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.IsZero() {
+		t.Fatalf("recalibration after >500ms skew failed: (%v, %v)", got, ok)
+	}
+
+	// Anchor older than 1 hour refreshes automatically.
+	sampleTime = base.Add(2 * time.Hour)
+	sampleQPC = qpc + int64(2*time.Hour/time.Second)*int64(freq)
+	step = 0
+	callNum = 0
+	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.IsZero() {
+		t.Fatalf("recalibration after >1h age failed: (%v, %v)", got, ok)
+	}
+
+	// Sample staying >10s skewed even after recalibration is honestly rejected.
+	if _, ok := clk.Convert(sampleTime, sampleQPC-15*int64(freq), sampleQPC-15*int64(freq)); ok {
+		t.Fatal("expected rejection when |skew| > 10s persists after recalibration")
+	}
+
+	// ConvertPresentFeedback honestly leaves PresentedAt zero on Disjoint/zero timestamps.
+	timing := DWMTiming{RefreshInterval: 16666667 * time.Nanosecond, QPCVBlank: sampleQPC - 4*int64(freq/1000), QPCFreq: freq}
+	fbDisjoint := clk.ConvertPresentFeedback(sampleTime, 42, sampleQPC, sampleQPC, true, timing)
+	if fbDisjoint.FrameID != 42 || !fbDisjoint.PresentedAt.IsZero() || fbDisjoint.RefreshInterval != timing.RefreshInterval {
+		t.Fatalf("disjoint feedback = %+v", fbDisjoint)
+	}
+	fbZero := clk.ConvertPresentFeedback(sampleTime, 43, 0, sampleQPC, false, timing)
+	if !fbZero.PresentedAt.IsZero() {
+		t.Fatalf("zero SyncQPC feedback fabricated timestamp: %+v", fbZero)
+	}
+	fbOK := clk.ConvertPresentFeedback(sampleTime, 44, sampleQPC-2*int64(freq/1000), sampleQPC, false, timing)
+	if fbOK.PresentedAt.IsZero() || fbOK.FrameID != 44 {
+		t.Fatalf("valid feedback failed: %+v", fbOK)
+	}
+	if vb, ok := clk.ConvertVBlank(sampleTime, timing); !ok || vb.IsZero() {
+		t.Fatalf("ConvertVBlank failed: (%v, %v)", vb, ok)
+	}
+	if _, ok := clk.ConvertVBlank(sampleTime, DWMTiming{}); ok {
+		t.Fatal("ConvertVBlank accepted zero QPCVBlank")
+	}
+
+	// Zero allocation on steady-state Convert / ConvertPresentFeedback.
+	if testing.CoverMode() == "" {
+		if allocs := testing.AllocsPerRun(100, func() {
+			_ = clk.ConvertPresentFeedback(sampleTime, 45, sampleQPC-2*int64(freq/1000), sampleQPC, false, timing)
+		}); allocs != 0 {
+			t.Fatalf("ConvertPresentFeedback allocs/run = %v, want 0", allocs)
+		}
+	}
+}

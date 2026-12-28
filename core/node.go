@@ -26,6 +26,8 @@ const (
 	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
 	subDirtySemantics                          // Phase 4b: descendant needs semantics export
 	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
+	dirtyPostLayout                            // Phase 3b: post-layout deferred reconcile (VirtualScroll)
+	subDirtyPostLayout                         // Phase 3b: descendant needs post-layout deferred reconcile
 )
 
 type inheritedDirtyMask uint16
@@ -73,6 +75,7 @@ const (
 	kindCanvas
 	kindOverflowRow
 	kindTextLink
+	kindVirtualScroll
 )
 
 func kindTagName(k nodeKind) string {
@@ -99,6 +102,8 @@ func kindTagName(k nodeKind) string {
 		return "overflow-row"
 	case kindTextLink:
 		return "link"
+	case kindVirtualScroll:
+		return "virtual-scroll"
 	default:
 		return "node"
 	}

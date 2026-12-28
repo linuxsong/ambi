@@ -415,4 +415,60 @@ func TestPublicAPIContracts(t *testing.T) {
 	_ = m16c1b.disposeFile(nil)
 	_ = m16c1b.disposeFiles(nil)
 	_ = m16c1b.disposePkg(nil)
+
+	// Lock D4661 #4 VirtualScroll exported signatures.
+	var _ core.Element = (*core.VirtualScrollElement)(nil)
+	var _ core.ReadContext = (*core.VirtualScrollContext)(nil)
+	var _ core.EnvironmentContext = (*core.VirtualScrollContext)(nil)
+	vsAPI := struct {
+		ctor          func(core.VirtualScrollSpec) *core.VirtualScrollElement
+		style         func(*core.VirtualScrollElement, ...core.Style) *core.VirtualScrollElement
+		paint         func(*core.VirtualScrollElement, core.PaintBindings) *core.VirtualScrollElement
+		ref           func(*core.VirtualScrollElement, *core.Ref) *core.VirtualScrollElement
+		id            func(*core.VirtualScrollElement, string) *core.VirtualScrollElement
+		scopeID       func(*core.VirtualScrollElement, string) *core.VirtualScrollElement
+		key           func(*core.VirtualScrollElement, string) *core.VirtualScrollElement
+		globalKey     func(*core.VirtualScrollElement, core.GlobalKey) *core.VirtualScrollElement
+		private       func(*core.VirtualScrollElement) *core.VirtualScrollElement
+		disabled      func(*core.VirtualScrollElement, bool) *core.VirtualScrollElement
+		focusable     func(*core.VirtualScrollElement, bool) *core.VirtualScrollElement
+		onWheel       func(*core.VirtualScrollElement, core.WheelHandler) *core.VirtualScrollElement
+		vcCx          func(*core.VirtualScrollContext) *core.Cx
+		vcViewport    func(*core.VirtualScrollContext) core.Size
+		vcScale       func(*core.VirtualScrollContext) float32
+		vcScrollOff   func(*core.VirtualScrollContext) core.Point
+		vcItemExtent  func(*core.VirtualScrollContext, int) (float32, bool)
+		scrollToIndex func(*core.ScrollController, *core.Cx, int, core.ScrollOptions)
+	}{
+		ctor:          core.VirtualScroll,
+		style:         (*core.VirtualScrollElement).Style,
+		paint:         (*core.VirtualScrollElement).Paint,
+		ref:           (*core.VirtualScrollElement).Ref,
+		id:            (*core.VirtualScrollElement).ID,
+		scopeID:       (*core.VirtualScrollElement).ScopeID,
+		key:           (*core.VirtualScrollElement).Key,
+		globalKey:     (*core.VirtualScrollElement).GlobalKey,
+		private:       (*core.VirtualScrollElement).Private,
+		disabled:      (*core.VirtualScrollElement).Disabled,
+		focusable:     (*core.VirtualScrollElement).Focusable,
+		onWheel:       (*core.VirtualScrollElement).OnWheel,
+		vcCx:          (*core.VirtualScrollContext).Cx,
+		vcViewport:    (*core.VirtualScrollContext).Viewport,
+		vcScale:       (*core.VirtualScrollContext).Scale,
+		vcScrollOff:   (*core.VirtualScrollContext).ScrollOffset,
+		vcItemExtent:  (*core.VirtualScrollContext).ItemExtent,
+		scrollToIndex: (*core.ScrollController).ScrollToIndex,
+	}
+	if vsAPI.ctor == nil || vsAPI.style == nil || vsAPI.paint == nil || vsAPI.ref == nil ||
+		vsAPI.id == nil || vsAPI.scopeID == nil || vsAPI.key == nil || vsAPI.globalKey == nil ||
+		vsAPI.private == nil || vsAPI.disabled == nil || vsAPI.focusable == nil || vsAPI.onWheel == nil ||
+		vsAPI.vcCx == nil || vsAPI.vcViewport == nil || vsAPI.vcScale == nil || vsAPI.vcScrollOff == nil ||
+		vsAPI.vcItemExtent == nil || vsAPI.scrollToIndex == nil {
+		t.Fatal("D4661 #4 VirtualScroll exported signatures must be non-nil")
+	}
+	if (*core.VirtualScrollElement)(nil).Style(core.NewStyle().Build()).Paint(core.PaintBindings{}).
+		Ref(nil).ID("x").ScopeID("s").Key("k").GlobalKey(core.NewGlobalKey()).Private().
+		Disabled(true).Focusable(true).OnWheel(nil) != nil {
+		t.Fatal("nil *VirtualScrollElement fluent modifiers must stay nil")
+	}
 }

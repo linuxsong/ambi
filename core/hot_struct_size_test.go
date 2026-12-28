@@ -339,3 +339,23 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 		t.Fatalf("static Div().Disabled(true) must keep cold == nil, got %+v", root)
 	}
 }
+
+func TestVirtualScrollStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(dirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(dirtyFlags) = %d, want 2", got)
+	}
+	if got := unsafe.Sizeof(overlayDirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(overlayDirtyFlags) = %d, want 2", got)
+	}
+	// Lock scrollCold size at exact ec6e4b1c M1.4c baseline (+0 B invariant).
+	if got := unsafe.Sizeof(scrollCold{}); got != 512 {
+		t.Fatalf("sizeof(scrollCold) = %d, want 512 (+0 B)", got)
+	}
+	if got := unsafe.Sizeof(VirtualScrollElement{}); got > 240 {
+		t.Fatalf("sizeof(VirtualScrollElement) = %d, want <= 240", got)
+	}
+}

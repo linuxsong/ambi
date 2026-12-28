@@ -1,0 +1,762 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync/atomic"
+)
+
+var (
+	errVirtualScrollInvalidItemCount          = errors.New("core: VirtualScroll ItemCount must be >= 0")
+	errVirtualScrollVariableItemCountExceeded = fmt.Errorf("core: VirtualScroll variable-extent ItemCount exceeds %d: %w", maxVariableExtentItems, ErrInvalidInput)
+	errVirtualScrollInvalidExtentMode         = errors.New("core: VirtualScroll requires exactly one of positive finite ItemExtent or ItemExtentAt")
+	errVirtualScrollNilBuildItem              = errors.New("core: VirtualScroll requires a non-nil BuildItem callback")
+	errVirtualScrollInvalidAxis               = errors.New("core: VirtualScroll Axis must be ScrollAxisVertical or ScrollAxisHorizontal")
+)
+
+// VirtualScrollSpec configures a single-axis tight-box virtual scroll container.
+//
+// Fixed-extent mode (positive finite ItemExtent and ItemExtentAt == nil) scales
+// in O(1) up to math.MaxInt items within float32 coordinate precision bounds
+// (2^24 px mantissa precision). Variable-extent mode (ItemExtent == 0 and
+// ItemExtentAt != nil) enforces a hard cap of 1,000,000 items (3.94 MiB single
+// index, <= 7.87 MiB single-container double-buffered rebuild peak).
+//
+// Overscan is clamped to [0, 64]. Invalid Axis values emit a deduplicated
+// diagnostic and normalize to ScrollAxisVertical. Horizontal RTL containers
+// follow CSSOM View negative scrollLeft semantics (Min.X <= Offset.X <= 0,
+// Max.X == 0).
+//
+// When DataVersion == 0, variable extents are re-scanned only when parent
+// reconciliation commits a new spec (steady scrolling and row-local reactive
+// updates do not re-scan). When DataVersion != 0, variable extents re-scan only
+// when DataVersion, ItemCount, or extent mode changes.
+//
+// When ItemKey == nil, row identities lazily use index keys; when ItemKey != nil,
+// it is evaluated only for entering rows and duplicates fall back to temporary
+// index identities with a deduplicated diagnostic. BuildItem must return at most
+// one root element (multi-root returns fail with errMultiElementInSingleSlot;
+// empty/nil normalizes to an empty Div).
+type VirtualScrollSpec struct {
+	Axis          ScrollAxis
+	Controller    *ScrollController
+	Chain         ScrollChainBehavior
+	ScrollbarX    ScrollbarVisibility
+	ScrollbarY    ScrollbarVisibility
+	StickToBottom bool
+	PinFocused    bool
+	ItemCount     int
+	ItemExtent    float32
+	ItemExtentAt  func(index int) float32
+	DataVersion   uint64
+	Overscan      int
+	ItemKey       func(index int) string
+	BuildItem     func(vc *VirtualScrollContext, index int) Element
+	OnScroll      func(cx *Cx, info ScrollInfo)
+}
+
+// VirtualScrollElement describes a single-axis virtual scroll container whose
+// visible rows are reconciled after outer-box layout in Phase 3b.
+type VirtualScrollElement struct {
+	spec      VirtualScrollSpec
+	style     styleChain
+	paint     *PaintBindings
+	ref       *Ref
+	id        string
+	scopeID   string
+	key       string
+	hasKey    bool
+	globalKey GlobalKey
+	private   bool
+	disabled  bool
+	focusable bool
+	onWheel   WheelHandler
+}
+
+func (*VirtualScrollElement) isElement() {}
+
+func (v *VirtualScrollElement) isNilElem() bool { return v == nil }
+
+// VirtualScroll constructs a single-axis tight-box virtual scroll container.
+func VirtualScroll(spec VirtualScrollSpec) *VirtualScrollElement {
+	return &VirtualScrollElement{spec: spec}
+}
+
+// Style appends immutable styles left-to-right onto v, skipping zero styles.
+func (v *VirtualScrollElement) Style(styles ...Style) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	for _, st := range styles {
+		v.style.appendStyle(st)
+	}
+	return v
+}
+
+// Paint attaches dynamic paint-only bindings; an empty PaintBindings clears them.
+func (v *VirtualScrollElement) Paint(b PaintBindings) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	if b.isEmpty() {
+		v.paint = nil
+		return v
+	}
+	cp := b
+	v.paint = &cp
+	return v
+}
+
+// Ref binds r to the reconciled NodeID of this virtual scroll container.
+func (v *VirtualScrollElement) Ref(r *Ref) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.ref = r
+	return v
+}
+
+// ID sets the explicit external node ID of this virtual scroll container.
+func (v *VirtualScrollElement) ID(id string) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.id = id
+	return v
+}
+
+// ScopeID establishes a descendant semantic path namespace on this virtual scroll container.
+func (v *VirtualScrollElement) ScopeID(scope string) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.scopeID = scope
+	return v
+}
+
+// Key sets the explicit reconciliation key of this virtual scroll container.
+func (v *VirtualScrollElement) Key(key string) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.key = key
+	v.hasKey = true
+	return v
+}
+
+// GlobalKey sets the cross-parent migration key of this virtual scroll container.
+func (v *VirtualScrollElement) GlobalKey(key GlobalKey) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.globalKey = key
+	return v
+}
+
+// Private marks this virtual scroll container and its descendants as privacy-sensitive.
+func (v *VirtualScrollElement) Private() *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.private = true
+	return v
+}
+
+// Disabled sets whether this virtual scroll container and its descendants are explicitly disabled.
+func (v *VirtualScrollElement) Disabled(disabled bool) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.disabled = disabled
+	return v
+}
+
+// Focusable sets whether this virtual scroll container opts into keyboard focus.
+func (v *VirtualScrollElement) Focusable(focusable bool) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.focusable = focusable
+	return v
+}
+
+// OnWheel sets the wheel event handler for this virtual scroll container; passing nil clears it.
+func (v *VirtualScrollElement) OnWheel(fn WheelHandler) *VirtualScrollElement {
+	if v == nil {
+		return nil
+	}
+	v.onWheel = fn
+	return v
+}
+
+type ctxLiveness struct {
+	live atomic.Bool
+}
+
+func checkTransientCtxAppSafe(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	if gid := currentGoroutineID(); gid != 0 {
+		if activeApp, ok := currentActiveUIApp(gid); ok && activeApp != app {
+			panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+		}
+	}
+	checkNotDisposing(app, op)
+}
+
+// VirtualScrollContext is an immutable, single-invocation context passed to
+// VirtualScrollSpec.BuildItem. It implements ReadContext and EnvironmentContext.
+//
+// Calls on either a live or expired context validate UI thread, cross-App
+// isolation, and App disposal state first. On the owning App's UI thread after
+// BuildItem returns, all methods become zero-value no-ops without panicking.
+type VirtualScrollContext struct {
+	app          *App
+	cx           *Cx
+	vc           *virtualScrollCold
+	extents      *blockedExtentIndex
+	viewport     Size
+	scale        float32
+	scrollOffset Point
+	liveness     *ctxLiveness
+}
+
+func (vc *VirtualScrollContext) live() bool {
+	return vc != nil && vc.liveness != nil && vc.liveness.live.Load()
+}
+
+func (vc *VirtualScrollContext) guardLive(op string) bool {
+	if vc == nil {
+		return false
+	}
+	checkTransientCtxAppSafe(vc.app, op)
+	return vc.live()
+}
+
+// Cx returns the transient row build context, or nil if vc is nil or expired.
+func (vc *VirtualScrollContext) Cx() *Cx {
+	if !vc.guardLive("VirtualScrollContext.Cx") {
+		return nil
+	}
+	return vc.cx
+}
+
+// Viewport returns the container's inner padding-box viewport size in logical pixels.
+func (vc *VirtualScrollContext) Viewport() Size {
+	if !vc.guardLive("VirtualScrollContext.Viewport") {
+		return Size{}
+	}
+	return vc.viewport
+}
+
+// Scale returns the active device pixel ratio for the container.
+func (vc *VirtualScrollContext) Scale() float32 {
+	if !vc.guardLive("VirtualScrollContext.Scale") {
+		return 0
+	}
+	return vc.scale
+}
+
+// ScrollOffset returns the container's projected frame scroll offset in logical pixels.
+func (vc *VirtualScrollContext) ScrollOffset() Point {
+	if !vc.guardLive("VirtualScrollContext.ScrollOffset") {
+		return Point{}
+	}
+	return vc.scrollOffset
+}
+
+// ItemExtent returns the sanitized extent for item index and whether index is in range.
+func (vc *VirtualScrollContext) ItemExtent(index int) (float32, bool) {
+	if !vc.guardLive("VirtualScrollContext.ItemExtent") {
+		return 0, false
+	}
+	if vc.extents != nil {
+		if index < 0 || index >= vc.extents.len() {
+			return 0, false
+		}
+		return vc.extents.itemExtent(index), true
+	}
+	if vc.vc != nil {
+		if index < 0 || index >= vc.vc.itemCount {
+			return 0, false
+		}
+		return sanitizeExtent(vc.vc.itemExtent), true
+	}
+	return 0, false
+}
+
+func (vc *VirtualScrollContext) recordRead(dep depNode) {
+	if vc == nil || !vc.live() || vc.cx == nil {
+		return
+	}
+	vc.cx.recordRead(dep)
+}
+
+func (vc *VirtualScrollContext) readEnvironment(keyID uint32) (any, bool) {
+	if !vc.guardLive("VirtualScrollContext.readEnvironment") {
+		return nil, false
+	}
+	if vc.cx == nil {
+		return nil, false
+	}
+	return vc.cx.readEnvironment(keyID)
+}
+
+var (
+	_ Element            = (*VirtualScrollElement)(nil)
+	_ nilCheckable       = (*VirtualScrollElement)(nil)
+	_ ReadContext        = (*VirtualScrollContext)(nil)
+	_ EnvironmentContext = (*VirtualScrollContext)(nil)
+)
+
+type virtualExtentMode uint8
+
+const (
+	virtualExtentInvalid virtualExtentMode = iota
+	virtualExtentFixed
+	virtualExtentVariable
+)
+
+type virtualConfigValidation struct {
+	mode        virtualExtentMode
+	blockingErr error
+	axisErr     error
+}
+
+type virtualWindowResult struct {
+	hasWindow        bool
+	sparse           bool
+	winStart         int
+	winEnd           int
+	rawStart         int
+	rawEnd           int
+	indices          []int
+	hasPinnedTarget  bool
+	pinnedTargetIdx  int
+	nextPinnedTarget int
+	truncated        bool
+}
+
+type virtualScrollCold struct {
+	itemCount       int
+	itemExtent      float32
+	itemExtentAt    func(int) float32
+	overscan        int
+	buildItem       func(*VirtualScrollContext, int) Element
+	rawAxisInvalid  bool
+	extents         blockedExtentIndex
+	extentsValid    bool
+	pinnedTargetIdx int
+}
+
+func newVirtualScrollCold() *virtualScrollCold {
+	return &virtualScrollCold{pinnedTargetIdx: -1}
+}
+
+func isFiniteFloat32(v float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func validateVirtualScrollConfig(vc *virtualScrollCold) virtualConfigValidation {
+	if vc == nil {
+		return virtualConfigValidation{blockingErr: errVirtualScrollNilBuildItem}
+	}
+	var res virtualConfigValidation
+	if vc.rawAxisInvalid {
+		res.axisErr = errVirtualScrollInvalidAxis
+	}
+	if vc.itemCount < 0 {
+		res.blockingErr = errVirtualScrollInvalidItemCount
+		return res
+	}
+	hasFixed := vc.itemExtent > 0 && isFiniteFloat32(vc.itemExtent)
+	hasBadFixed := vc.itemExtent < 0 || !isFiniteFloat32(vc.itemExtent)
+	hasVar := vc.itemExtentAt != nil
+
+	var mode virtualExtentMode
+	switch {
+	case hasFixed && !hasVar:
+		mode = virtualExtentFixed
+	case !hasFixed && !hasBadFixed && hasVar:
+		mode = virtualExtentVariable
+	default:
+		res.blockingErr = errVirtualScrollInvalidExtentMode
+		return res
+	}
+	if mode == virtualExtentVariable && vc.itemCount > maxVariableExtentItems {
+		res.blockingErr = errVirtualScrollVariableItemCountExceeded
+		return res
+	}
+	if vc.buildItem == nil {
+		res.blockingErr = errVirtualScrollNilBuildItem
+		return res
+	}
+	res.mode = mode
+	return res
+}
+
+func canonicalExtent(vc *virtualScrollCold, idx *blockedExtentIndex, index int) float32 {
+	if vc == nil || index < 0 || index >= vc.itemCount {
+		return 0
+	}
+	if idx != nil {
+		return idx.itemExtent(index)
+	}
+	return sanitizeExtent(vc.itemExtent)
+}
+
+func itemOffset64(vc *virtualScrollCold, idx *blockedExtentIndex, index int) float64 {
+	if vc == nil || index <= 0 {
+		return 0
+	}
+	if idx != nil {
+		return idx.itemOffset(index)
+	}
+	if index > vc.itemCount {
+		index = vc.itemCount
+	}
+	return float64(index) * float64(sanitizeExtent(vc.itemExtent))
+}
+
+func totalExtent64(vc *virtualScrollCold, idx *blockedExtentIndex) float64 {
+	if vc == nil || vc.itemCount <= 0 {
+		return 0
+	}
+	if idx != nil {
+		return idx.totalExtent()
+	}
+	return float64(vc.itemCount) * float64(sanitizeExtent(vc.itemExtent))
+}
+
+func isFiniteRowPlacement(originMain float32, pos float64, ext float32, rtlHoriz bool) bool {
+	if math.IsNaN(pos) || math.IsInf(pos, 0) || !isFiniteFloat32(originMain) || !isFiniteFloat32(ext) {
+		return false
+	}
+	p32 := float32(pos)
+	if !isFiniteFloat32(p32) {
+		return false
+	}
+	if rtlHoriz {
+		end := originMain - p32
+		start := end - ext
+		return isFiniteFloat32(start) && isFiniteFloat32(end)
+	}
+	start := originMain + p32
+	end := start + ext
+	return isFiniteFloat32(start) && isFiniteFloat32(end)
+}
+
+func clampFloatFloorToIndex(val float64, count int) int {
+	if count <= 0 || math.IsNaN(val) || val <= 0 {
+		return 0
+	}
+	fl := math.Floor(val)
+	if fl >= float64(count) {
+		return count
+	}
+	return int(fl)
+}
+
+func clampFloatCeilMinusOneToIndex(val float64, count int) int {
+	if count <= 0 || math.IsNaN(val) || val <= 0 {
+		return 0
+	}
+	ceilMinusOne := math.Ceil(val) - 1
+	if ceilMinusOne <= 0 {
+		return 0
+	}
+	if ceilMinusOne >= float64(count-1) {
+		return count - 1
+	}
+	return int(ceilMinusOne)
+}
+
+func logicalScrollOffset(offset Point, canScrollX, canScrollY, rtlHoriz bool) float64 {
+	var val float64
+	if canScrollX && !canScrollY {
+		if rtlHoriz {
+			val = -float64(offset.X)
+		} else {
+			val = float64(offset.X)
+		}
+	} else {
+		val = float64(offset.Y)
+	}
+	if val == 0 {
+		return 0
+	}
+	return val
+}
+
+func splitOverscanBudget(wantBefore, wantAfter, budget int) (int, int) {
+	if budget <= 0 {
+		return 0, 0
+	}
+	if wantBefore+wantAfter <= budget {
+		return wantBefore, wantAfter
+	}
+	before := min(wantBefore, budget/2)
+	after := min(wantAfter, budget-before)
+	if rem := budget - before - after; rem > 0 {
+		before = min(wantBefore, before+rem)
+	}
+	return before, after
+}
+
+func computeFixedVirtualWindow(
+	res *virtualWindowResult,
+	count int,
+	extent64 float64,
+	viewStart float64,
+	total float64,
+	vpMain float32,
+	bottomRowBudget float64,
+	atBottom bool,
+	overscan int,
+) {
+	if extent64 <= 0 || (atBottom && bottomRowBudget <= 0) {
+		return
+	}
+	var rawStart, rawCount int
+	if atBottom {
+		reqF := math.Ceil(bottomRowBudget / extent64)
+		if reqF > float64(maxVirtualWindowRows) {
+			if count > maxVirtualWindowRows {
+				rawCount = maxVirtualWindowRows
+				res.truncated = true
+			} else {
+				rawCount = count
+			}
+		} else {
+			rawCount = min(count, max(1, int(reqF)))
+		}
+		rawStart = count - rawCount
+	} else {
+		if viewStart >= total || viewStart+float64(vpMain) <= 0 {
+			return
+		}
+		remBudget := float64(vpMain) - max(0.0, -viewStart)
+		var inRowOffset float64
+		if viewStart >= 0 {
+			rawStart = clampFloatFloorToIndex(viewStart/extent64, count)
+			if rawStart >= count {
+				rawStart = count - 1
+			}
+			inRowOffset = max(0.0, viewStart-float64(rawStart)*extent64)
+		}
+		maxAvail := count - rawStart
+		reqF := math.Ceil((inRowOffset + remBudget) / extent64)
+		if reqF > float64(maxVirtualWindowRows) {
+			if maxAvail > maxVirtualWindowRows {
+				rawCount = maxVirtualWindowRows
+				res.truncated = true
+			} else {
+				rawCount = maxAvail
+			}
+		} else {
+			rawCount = min(maxAvail, max(1, int(reqF)))
+		}
+	}
+	res.hasWindow = true
+	res.rawStart = rawStart
+	res.rawEnd = rawStart + rawCount - 1
+	res.winStart = res.rawStart
+	res.winEnd = res.rawEnd
+	if !res.truncated && overscan > 0 {
+		before, after := splitOverscanBudget(min(overscan, res.rawStart), min(overscan, (count-1)-res.rawEnd), maxVirtualWindowRows-rawCount)
+		res.winStart = res.rawStart - before
+		res.winEnd = res.rawEnd + after
+	}
+}
+
+func assembleVariableOverscan(
+	idx *blockedExtentIndex,
+	vis []int,
+	overscan int,
+) []int {
+	var beforeBuf [maxVirtualOverscan]int
+	bLen := 0
+	for cur := idx.prevPositiveFrom(vis[0] - 1); cur >= 0 && bLen < overscan; cur = idx.prevPositiveFrom(cur - 1) {
+		beforeBuf[bLen] = cur
+		bLen++
+	}
+	var afterBuf [maxVirtualOverscan]int
+	aLen := 0
+	for cur := idx.nextPositiveFrom(vis[len(vis)-1] + 1); cur < idx.len() && aLen < overscan; cur = idx.nextPositiveFrom(cur + 1) {
+		afterBuf[aLen] = cur
+		aLen++
+	}
+	useB, useA := splitOverscanBudget(bLen, aLen, maxVirtualWindowRows-len(vis))
+	if useB == 0 && useA == 0 {
+		return vis
+	}
+	visLen := len(vis)
+	totalLen := useB + visLen + useA
+	var out []int
+	if cap(vis) >= totalLen {
+		out = vis[:totalLen]
+	} else {
+		out = make([]int, totalLen)
+	}
+	copy(out[useB:useB+visLen], vis[:visLen])
+	for i := range useB {
+		out[i] = beforeBuf[useB-1-i]
+	}
+	copy(out[useB+visLen:], afterBuf[:useA])
+	return out
+}
+
+func computeVariableVirtualWindow(
+	res *virtualWindowResult,
+	idx *blockedExtentIndex,
+	viewStart float64,
+	total float64,
+	vpMain float32,
+	bottomRowBudget float64,
+	atBottom bool,
+	overscan int,
+	dstIndices []int,
+) {
+	if atBottom && bottomRowBudget <= 0 {
+		return
+	}
+	var vis []int
+	if atBottom {
+		vis, res.truncated = idx.tailWindowFromEnd(bottomRowBudget, maxVirtualWindowRows, dstIndices[:0])
+	} else {
+		if viewStart > total || viewStart+float64(vpMain) <= 0 {
+			return
+		}
+		first, firstRem := idx.firstPositiveAtWithRemain(viewStart)
+		if first >= idx.len() {
+			return
+		}
+		remBudget := float64(vpMain) - max(0.0, -viewStart)
+		vis = dstIndices[:0]
+		vis = append(vis, first)
+		acc := firstRem
+		cur := first
+		for acc < remBudget {
+			next := idx.nextPositiveFrom(cur + 1)
+			if next >= idx.len() {
+				break
+			}
+			if len(vis) >= maxVirtualWindowRows {
+				res.truncated = true
+				break
+			}
+			vis = append(vis, next)
+			acc += float64(idx.itemExtent(next))
+			cur = next
+		}
+	}
+	if len(vis) == 0 {
+		return
+	}
+	res.hasWindow = true
+	res.rawStart = vis[0]
+	res.rawEnd = vis[len(vis)-1]
+	if !res.truncated && overscan > 0 {
+		vis = assembleVariableOverscan(idx, vis, overscan)
+	}
+	res.indices = vis
+	res.winStart = vis[0]
+	res.winEnd = vis[len(vis)-1]
+	res.sparse = (res.winEnd - res.winStart + 1) != len(vis)
+}
+
+func evaluatePinnedTarget(
+	res *virtualWindowResult,
+	vc *virtualScrollCold,
+	idx *blockedExtentIndex,
+	viewStart float64,
+	vpMain float32,
+	originMain float32,
+	rtlHoriz bool,
+	pinnedTargetIdx int,
+) {
+	if pinnedTargetIdx < 0 || pinnedTargetIdx >= vc.itemCount {
+		return
+	}
+	if canonicalExtent(vc, idx, pinnedTargetIdx) != 0 {
+		return
+	}
+	pos := itemOffset64(vc, idx, pinnedTargetIdx)
+	if !isFiniteRowPlacement(originMain, pos, 0, rtlHoriz) {
+		return
+	}
+	rel := pos - viewStart
+	if rel < 0 || rel > float64(vpMain) {
+		return
+	}
+	res.hasPinnedTarget = true
+	res.pinnedTargetIdx = pinnedTargetIdx
+	res.nextPinnedTarget = pinnedTargetIdx
+	if !res.hasWindow || len(res.indices) < maxVirtualWindowRows {
+		return
+	}
+	// Yield one overscan slot (or one edge raw slot if no overscan exists) so
+	// mounted positive rows + discrete pinned target stays <= maxVirtualWindowRows
+	// without expanding [winStart, winEnd].
+	if res.winEnd > res.rawEnd {
+		res.indices = res.indices[:len(res.indices)-1]
+		res.winEnd = res.indices[len(res.indices)-1]
+	} else if res.winStart < res.rawStart {
+		copy(res.indices, res.indices[1:])
+		res.indices = res.indices[:len(res.indices)-1]
+		res.winStart = res.indices[0]
+	} else {
+		res.indices = res.indices[:len(res.indices)-1]
+		res.rawEnd = res.indices[len(res.indices)-1]
+		res.winEnd = res.rawEnd
+		res.truncated = true
+	}
+	res.sparse = (res.winEnd - res.winStart + 1) != len(res.indices)
+}
+
+// computeVirtualWindow computes the pure Scheme-I visible window and optional
+// discrete zero-extent pinned target without mutating container state.
+func computeVirtualWindow(
+	vc *virtualScrollCold,
+	idx *blockedExtentIndex,
+	logicalOffset float64,
+	maxLogical float64,
+	vpMain float32,
+	padMainStart float32,
+	padMainEnd float32,
+	originMain float32,
+	rtlHoriz bool,
+	overscan int,
+	pinnedTargetIdx int,
+	dstIndices []int,
+) virtualWindowResult {
+	res := virtualWindowResult{nextPinnedTarget: -1}
+	if vc == nil {
+		return res
+	}
+	count := vc.itemCount
+	if count <= 0 || !(vpMain > 0) || math.IsInf(float64(vpMain), 0) {
+		return res
+	}
+	if overscan < 0 {
+		overscan = 0
+	} else if overscan > maxVirtualOverscan {
+		overscan = maxVirtualOverscan
+	}
+	total := totalExtent64(vc, idx)
+	viewStart := logicalOffset - float64(padMainStart)
+	bottomRowBudget := float64(vpMain) - float64(padMainEnd)
+	atBottom := logicalOffset >= maxLogical && maxLogical > 0
+
+	if idx != nil {
+		computeVariableVirtualWindow(&res, idx, viewStart, total, vpMain, bottomRowBudget, atBottom, overscan, dstIndices)
+	} else {
+		computeFixedVirtualWindow(&res, count, float64(sanitizeExtent(vc.itemExtent)), viewStart, total, vpMain, bottomRowBudget, atBottom, overscan)
+	}
+	evaluatePinnedTarget(&res, vc, idx, viewStart, vpMain, originMain, rtlHoriz, pinnedTargetIdx)
+	return res
+}

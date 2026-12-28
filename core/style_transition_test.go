@@ -388,7 +388,7 @@ func TestStyleTxSkipPaintOracleCleanAndCrossThemeShell(t *testing.T) {
 			if addChild.Get(cx) {
 				extra = Div().Style(NewStyle().Width(20).Height(20).Background(testRGB(0.1, 0.8, 0.2)).Build())
 			}
-			var ovA, ovB Element
+			var ovA Element
 			if ovAOpen.Get(cx) {
 				ovA = Overlay(OverlaySpec{
 					Content: func(*Cx) Element {
@@ -396,13 +396,13 @@ func TestStyleTxSkipPaintOracleCleanAndCrossThemeShell(t *testing.T) {
 					},
 				})
 			}
+			var ovBContent func(*Cx) Element
 			if ovBOpen.Get(cx) {
-				ovB = Overlay(OverlaySpec{
-					Content: func(*Cx) Element {
-						return Div().Ref(ovBContentRef).Style(NewStyle().Width(30).Height(20).Build())
-					},
-				})
+				ovBContent = func(*Cx) Element {
+					return Div().Ref(ovBContentRef).Style(NewStyle().Width(30).Height(20).Build())
+				}
 			}
+			ovB := Overlay(OverlaySpec{Content: ovBContent})
 			return Column(
 				themeWrapped,
 				Div().Ref(sibBRef).Style(NewStyle().Width(40).Height(20).Background(sibBColor.Get(cx)).Build()),
@@ -442,11 +442,12 @@ func TestStyleTxSkipPaintOracleCleanAndCrossThemeShell(t *testing.T) {
 		useThemeShell.Set(false)
 		addChild.Set(true)
 		ovHostColor.Set(testRGB(0.1, 0.9, 0.1))
-		ovBOpen.Set(false)
 		hc.win.pipeline.executeFramePipeline(hc.app, true)
 		if !tree.presented.pendingSync {
 			t.Fatal("pendingSync must remain true under skipPaint")
 		}
+		// Deactivate ovB on the visible recovery frame while durable pendingSync==true so
+		// B.4 clearSubtreePresented clears flagStylePresented strictly before B.5 unmount.
 
 		// Now run visible frame, but inject raw panic at beforePublishStep(3) to prove durable pendingSync
 		// survives rollback and prevMap/theme shells are restored cleanly.
@@ -476,9 +477,14 @@ func TestStyleTxSkipPaintOracleCleanAndCrossThemeShell(t *testing.T) {
 			t.Fatalf("prevMap len after rollback = %d, want %d", len(tree.presented.prevMap), prevMapLenBeforePanic)
 		}
 
-		// Next visible frame succeeds cleanly: B.4 syncs tree before B.5 unmounts.
+		// Next visible frame succeeds cleanly: deactivate ovB while pendingSync==true so
+		// B.4 syncs tree (clearSubtreePresented) strictly before B.5 unmounts deferredUnmountRoots.
+		ovBOpen.Set(false)
 		hc.Frame()
 		assertVerifyClean(t, hc)
+		if ovBContent.flags&flagStylePresented != 0 {
+			t.Fatal("B.4 clearSubtreePresented must clear flagStylePresented on deactivated overlay children before B.5 unmount")
+		}
 		if tree.presented.pendingSync {
 			t.Fatal("visible frame must clear pendingSync")
 		}

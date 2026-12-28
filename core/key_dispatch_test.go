@@ -1560,6 +1560,32 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		}
 		hcLiveB.Close()
 		liveB.closeApp()
+
+		// 23. Outer top-level Cx.Dispatch (prevToken == 0) must unwrap matching suppressedActionErr
+		// so callers never observe the unexported internal wrapper type.
+		resetObs()
+		gotNestedFail := cx.Dispatch(actOuter.With(func(c *Cx) error { return c.Dispatch(actInnerFail) }))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) {
+			t.Fatalf("case 23a nested fail OnError = %v, want [innerFailErr]", onErrs)
+		}
+		if _, leaked := any(gotNestedFail).(suppressedActionErr); leaked || any(gotNestedFail) != any(innerFailErr) {
+			t.Fatalf("case 23a leaked suppressedActionErr or altered error: got %#v, want %#v", gotNestedFail, innerFailErr)
+		}
+		resetObs()
+		gotDeepFail := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return c.Dispatch(actOuter.With(func(c2 *Cx) error { return c2.Dispatch(actInnerFail) }))
+		}))
+		if _, leaked := any(gotDeepFail).(suppressedActionErr); len(onErrs) != 1 || leaked || any(gotDeepFail) != any(innerFailErr) {
+			t.Fatalf("case 23b 3-level nested fail: onErrs=%v got=%#v", onErrs, gotDeepFail)
+		}
+		resetObs()
+		gotNestedInv := cx.Dispatch(actOuter.With(func(c *Cx) error { return c.Dispatch(actInnerInvalid) }))
+		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
+			t.Fatalf("case 23c nested invalid: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
+		}
+		if _, leaked := any(gotNestedInv).(suppressedActionErr); leaked || !errors.Is(gotNestedInv, ErrInvalidInput) {
+			t.Fatalf("case 23c leaked suppressedActionErr on invalid pass-through: got %#v", gotNestedInv)
+		}
 	})
 
 	t.Run("Ref_Activate_full_matrix", func(t *testing.T) {
@@ -1576,8 +1602,11 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		okRef := NewRef()
 		blkRef := NewRef()
 		exRef := NewRef()
+		dynRef := NewRef()
 		unboundRef := NewRef()
 		otherWinRef := NewRef()
+		excludeDyn := NewState(false)
+		var dynOnClickHook func(*Cx)
 
 		hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    app,
@@ -1598,8 +1627,15 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 						OnClick(func(*Cx) { clickHits++ }),
 					Div().Ref(blkRef).Focusable(true).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build()).
 						OnClick(func(*Cx) { clickHits++ }),
-					Div().Ref(exRef).Focusable(true).ExcludeFocus(true).Style(NewStyle().Width(60).Height(30).Build()).
+					Div().Ref(exRef).Focusable(true).ExcludeFocus(true).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
 						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(dynRef).Focusable(true).ExcludeFocus(excludeDyn.Get(cx)).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(c *Cx) {
+							clickHits++
+							if dynOnClickHook != nil {
+								dynOnClickHook(c)
+							}
+						}),
 				)
 			}),
 		})
@@ -1660,11 +1696,80 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 			t.Fatalf("revoked-dispatch Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
 		}
 
+		// Post-onClick re-validation in dispatchDepth == 0 (Ref.Activate):
+		// 1) Window deactivation inside onClick must suppress trailing actionCall.
+		beforeClick, beforeAct := clickHits, actionHits
+		dynOnClickHook = func(*Cx) { hc1.win.setActive(false) }
+		dynRef.Activate(cx1)
+		hc1.win.setActive(true)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick deactivate leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 2) Hide->show cycle inside onClick bumps hideGen while staying visible+active: must suppress trailing actionCall.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			hc1.win.hide()
+			hc1.win.show()
+		}
+		dynRef.Activate(cx1)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick hideGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 3) Synchronous frame commit inside onClick bumps commitGen and excludes focus: must suppress trailing actionCall.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			excludeDyn.Set(true)
+			hc1.Frame()
+		}
+		dynRef.Activate(cx1)
+		excludeDyn.Set(false)
+		hc1.Frame()
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick commitGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 4) Direct in-place flagFocusExcluded / flagBlockActivation mutation without frame commit
+		// exercises the post-onClick live node re-check branch directly.
+		for _, flag := range []nodeFlags{flagFocusExcluded, flagBlockActivation} {
+			beforeClick, beforeAct = clickHits, actionHits
+			f := flag
+			dynOnClickHook = func(*Cx) {
+				if n := hc1.win.pipeline.tree.arena.resolve(dynRef.NodeID()); n != nil {
+					n.flags |= f
+				}
+			}
+			dynRef.Activate(cx1)
+			if n := hc1.win.pipeline.tree.arena.resolve(dynRef.NodeID()); n != nil {
+				n.flags &^= f
+			}
+			if clickHits != beforeClick+1 || actionHits != beforeAct {
+				t.Fatalf("post-onClick node flag %#x leaked action: click=%d action=%d", f, clickHits-beforeClick, actionHits-beforeAct)
+			}
+		}
+		dynOnClickHook = nil
+
+		// Pointer click on ExcludeFocus(true) node must still dispatch both onClick and actionCall
+		// (requireFocusEligible=false for pointer/semantic activation).
+		beforeClick, beforeAct = clickHits, actionHits
+		exNode := hc1.win.pipeline.tree.arena.resolve(exRef.NodeID())
+		if exNode == nil {
+			t.Fatal("expected live exRef node")
+		}
+		pt := Point{X: exNode.bounds.X + exNode.bounds.Width/2, Y: exNode.bounds.Y + exNode.bounds.Height/2}
+		hc1.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt})
+		hc1.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		if clickHits != beforeClick+1 || actionHits != beforeAct+1 {
+			t.Fatalf("pointer click on ExcludeFocus node mismatch: click=%d action=%d, want 1/1", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
 		// Closed window no-op.
+		beforeClick = clickHits
 		hc2.Close()
 		otherWinRef.Activate(&Cx{app: app, win: hc2.win})
-		if clickHits != 1 {
-			t.Fatalf("closed window Ref.Activate fired click: %d", clickHits)
+		if clickHits != beforeClick {
+			t.Fatalf("closed window Ref.Activate fired click: delta=%d", clickHits-beforeClick)
 		}
 
 		// P2-6: Live window (!w.closed, visible & active) bound to a closed App (!app.isAlive()):

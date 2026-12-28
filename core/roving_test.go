@@ -1852,4 +1852,149 @@ func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
 			t.Fatalf("VerifyIncremental after ActivateOnMove tests failed: %v", err)
 		}
 	})
+
+	t.Run("RovingActive_scoping_flattening_and_encapsulation", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Outer RovingActive(Inner) must NOT prevent same-axis flattening of Inner.
+		btn0, btn1, btn2, btn3 := NewRef(), NewRef(), NewRef(), NewRef()
+		hcOuterWrap := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 80,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				Row(
+					rovingBtn(btn0, "b0"),
+					RovingActive(RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Row(rovingBtn(btn1, "b1"), rovingBtn(btn2, "b2")),
+					)),
+					rovingBtn(btn3, "b3"),
+				),
+			),
+		})
+		defer hcOuterWrap.Close()
+		stopsOuterWrap := collectAllTabStops(hcOuterWrap.win.pipeline.tree, hcOuterWrap.win.pipeline.tree.rootNode(), nil)
+		if len(stopsOuterWrap) != 1 || stopsOuterWrap[0] != btn1.NodeID() {
+			t.Fatalf("outer RovingActive(Inner) initial stop = %v, want [b1=%d]", stopsOuterWrap, btn1.NodeID())
+		}
+		hcOuterWrap.win.requestFocusRef(btn1)
+		hcOuterWrap.Frame()
+		sendKeyAndSettle(hcOuterWrap, KeyEvent{Key: KeyRight})
+		if got := hcOuterWrap.win.focus.nodeID; got != btn2.NodeID() {
+			t.Fatalf("RovingActive(Inner) Right from b1 = %d, want b2=%d", got, btn2.NodeID())
+		}
+		sendKeyAndSettle(hcOuterWrap, KeyEvent{Key: KeyRight})
+		if got := hcOuterWrap.win.focus.nodeID; got != btn3.NodeID() {
+			t.Fatalf("RovingActive(Inner) Right from b2 failed to traverse out of flattened Inner: got %d, want b3=%d", got, btn3.NodeID())
+		}
+		sendKeyAndSettle(hcOuterWrap, KeyEvent{Key: KeyLeft})
+		sendKeyAndSettle(hcOuterWrap, KeyEvent{Key: KeyLeft})
+		sendKeyAndSettle(hcOuterWrap, KeyEvent{Key: KeyLeft})
+		if got := hcOuterWrap.win.focus.nodeID; got != btn0.NodeID() {
+			t.Fatalf("RovingActive(Inner) Left back to b0 = %d, want b0=%d", got, btn0.NodeID())
+		}
+
+		// 2. Deep orthogonal subgroup's internal RovingActive(btn4) must NOT bubble up to activate outer same-axis Inner.
+		dBtn0, dBtn1, dBtn4a, dBtn4b, dBtn3 := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hcDeep := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 100,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				Row(
+					rovingBtn(dBtn0, "db0"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Row(
+							rovingBtn(dBtn1, "db1"),
+							RovingGroup(RovingOptions{Orientation: RovingVertical},
+								Column(rovingBtn(dBtn4a, "db4a"), RovingActive(rovingBtn(dBtn4b, "db4b"))),
+							),
+						),
+					),
+					rovingBtn(dBtn3, "db3"),
+				),
+			),
+		})
+		defer hcDeep.Close()
+		hcDeep.win.requestFocusRef(dBtn1)
+		hcDeep.Frame()
+		sendKeyAndSettle(hcDeep, KeyEvent{Key: KeyRight})
+		if got := hcDeep.win.focus.nodeID; got != dBtn4b.NodeID() {
+			t.Fatalf("deep orthogonal subgroup entry = %d, want db4b=%d", got, dBtn4b.NodeID())
+		}
+		sendKeyAndSettle(hcDeep, KeyEvent{Key: KeyRight})
+		if got := hcDeep.win.focus.nodeID; got != dBtn3.NodeID() {
+			t.Fatalf("deep orthogonal RovingActive leaked and trapped same-axis Inner: got %d, want db3=%d", got, dBtn3.NodeID())
+		}
+
+		// 3. Disabled / focus-excluded descendants (direct or wrapper-nested) under RovingActive must NOT activate same-axis Inner.
+		iBtn0, iBtn1, iBtn2 := NewRef(), NewRef(), NewRef()
+		hcInert := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 80,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				Row(
+					rovingBtn(iBtn0, "ib0"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Row(
+							RovingActive(Div().ID("dis").Focusable(true).Disabled(true).Style(NewStyle().Width(20).Height(20).Build())),
+							RovingActive(Div().ID("exc").Focusable(true).ExcludeFocus(true).Style(NewStyle().Width(20).Height(20).Build())),
+							RovingActive(Row(Div().ID("dis2").Focusable(true).Disabled(true).Style(NewStyle().Width(20).Height(20).Build()))),
+							rovingBtn(iBtn1, "ib1"),
+						),
+					),
+					rovingBtn(iBtn2, "ib2"),
+				),
+			),
+		})
+		defer hcInert.Close()
+		stopsInert := collectAllTabStops(hcInert.win.pipeline.tree, hcInert.win.pipeline.tree.rootNode(), nil)
+		if len(stopsInert) != 1 || stopsInert[0] != iBtn0.NodeID() {
+			t.Fatalf("inert RovingActive initial stop = %v, want [ib0=%d]", stopsInert, iBtn0.NodeID())
+		}
+		hcInert.win.requestFocusRef(iBtn1)
+		hcInert.Frame()
+		sendKeyAndSettle(hcInert, KeyEvent{Key: KeyRight})
+		if got := hcInert.win.focus.nodeID; got != iBtn2.NodeID() {
+			t.Fatalf("inert RovingActive activated same-axis Inner and blocked Right to ib2: got %d, want ib2=%d", got, iBtn2.NodeID())
+		}
+		sendKeyAndSettle(hcInert, KeyEvent{Key: KeyLeft})
+		sendKeyAndSettle(hcInert, KeyEvent{Key: KeyLeft})
+		if got := hcInert.win.focus.nodeID; got != iBtn0.NodeID() {
+			t.Fatalf("inert RovingActive Left to ib0 = %d, want ib0=%d", got, iBtn0.NodeID())
+		}
+
+		// 4. Same-axis Inner with a live descendant inside RovingActive(Row(liveBtn)) stays an independent active subgroup.
+		oBtn0, oBtn1, oLive, oOuterA := NewRef(), NewRef(), NewRef(), NewRef()
+		hcOwn := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 80,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				Row(
+					rovingBtn(oBtn0, "ob0"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Row(
+							rovingBtn(oBtn1, "ob1"),
+							RovingActive(Row(rovingBtn(oLive, "olive"))),
+						),
+					),
+					RovingActive(rovingBtn(oOuterA, "oa")),
+				),
+			),
+		})
+		defer hcOwn.Close()
+		stopsOwn := collectAllTabStops(hcOwn.win.pipeline.tree, hcOwn.win.pipeline.tree.rootNode(), nil)
+		if len(stopsOwn) != 1 || stopsOwn[0] != oOuterA.NodeID() {
+			t.Fatalf("own live RovingActive subgroup leaked outer stop = %v, want [oa=%d]", stopsOwn, oOuterA.NodeID())
+		}
+		hcOwn.win.requestFocusRef(oLive)
+		hcOwn.Frame()
+		sendKeyAndSettle(hcOwn, KeyEvent{Key: KeyLeft})
+		if got := hcOwn.win.focus.nodeID; got != oBtn1.NodeID() {
+			t.Fatalf("independent subgroup Left from olive = %d, want ob1=%d", got, oBtn1.NodeID())
+		}
+		// Default RovingWrap wraps inside the independent subgroup back to olive instead of escaping to ob0.
+		sendKeyAndSettle(hcOwn, KeyEvent{Key: KeyLeft})
+		if got := hcOwn.win.focus.nodeID; got != oLive.NodeID() {
+			t.Fatalf("independent subgroup escaped into outer group instead of wrapping internally: got %d, want olive=%d", got, oLive.NodeID())
+		}
+	})
 }

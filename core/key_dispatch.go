@@ -117,20 +117,41 @@ func keyActivatable(t *treeStore, n *RenderNode) bool {
 	return ic.onClick != nil || !isEmptyActionCall(ic.actionCall)
 }
 
+func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible bool) bool {
+	if !nodeEligibleForKeyInput(t, n) || nodeActivationBlocked(n) {
+		return false
+	}
+	return !requireFocusEligible || n.flags&flagFocusExcluded == 0
+}
+
+func (r *inputRouter) activationStillValid(startHideGen, startCommitGen uint64) bool {
+	return !r.inActiveDispatchRevoked() &&
+		r.win.isVisibleActive() &&
+		r.win.actionDispatchReady() &&
+		r.win.hideGen == startHideGen &&
+		r.commitGen == startCommitGen
+}
+
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
-	if t == nil || !nodeEligibleForKeyInput(t, target) || nodeActivationBlocked(target) || target.cold == nil || target.cold.interact == nil {
+	r.activateNodeCore(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, requireFocusEligible bool) {
+	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
 		return
 	}
 	targetID := target.id
 	onClick := target.cold.interact.onClick
 	call := target.cold.interact.actionCall
+	startHideGen := r.win.hideGen
+	startCommitGen := r.commitGen
 	if onClick != nil {
 		r.withNodeEventCx(t, target, onClick)
 	}
-	if isEmptyActionCall(call) || r.inActiveDispatchRevoked() || !r.win.actionDispatchReady() {
+	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startCommitGen) {
 		return
 	}
-	if !nodeEligibleForKeyInput(t, t.arena.resolve(targetID)) {
+	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
 		return
 	}
 	_ = r.win.dispatchActionWithSingleReport(func() error {
@@ -247,7 +268,7 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 	if fn == nil || !keyActivatable(t, fn) || nodeActivationBlocked(fn) {
 		return true
 	}
-	w.input.activateNode(t, fn)
+	w.input.activateNodeCore(t, fn, true)
 	return true
 }
 
@@ -962,6 +983,11 @@ func (w *Window) dispatchActionWithSingleReport(run func() error) error {
 		if hasInvalid && reportDispatchClassifiedError(w, app, ErrInvalidInput) && prevToken != 0 {
 			return suppressedActionErr{err: err, token: tok}
 		}
+		if prevToken == 0 {
+			if e, ok := any(err).(suppressedActionErr); ok && e.token == tok {
+				return e.err
+			}
+		}
 		return err
 	}
 	if hasInvalid {
@@ -1047,9 +1073,5 @@ func (r *Ref) Activate(cx *Cx) {
 	if !targetID.Valid() {
 		return
 	}
-	target := t.arena.resolve(targetID)
-	if target == nil || target.flags&flagFocusExcluded != 0 || nodeActivationBlocked(target) {
-		return
-	}
-	w.input.activateNode(t, target)
+	w.input.activateNodeCore(t, t.arena.resolve(targetID), true)
 }

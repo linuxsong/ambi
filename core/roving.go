@@ -144,12 +144,41 @@ func nodeHasLiveRoving(n *RenderNode) bool {
 		n.cold.roving != nil
 }
 
+func nodeHasOwnRovingActive(n *RenderNode) bool {
+	if n.below&subRovingActive == 0 {
+		return false
+	}
+	return subtreeHasOwnRovingActive(n.children, false)
+}
+
+func subtreeHasOwnRovingActive(children []*RenderNode, inheritedActive bool) bool {
+	for _, ch := range children {
+		if rovingScanSkip(ch) {
+			continue
+		}
+		activeHere := inheritedActive || ch.flags&flagRovingActive != 0
+		if !activeHere && nodeHasLiveRoving(ch) {
+			continue
+		}
+		if activeHere && canReceiveFocusUnblockedByModal(ch) {
+			return true
+		}
+		if !activeHere && ch.below&subRovingActive == 0 {
+			continue
+		}
+		if subtreeHasOwnRovingActive(ch.children, activeHere) {
+			return true
+		}
+	}
+	return false
+}
+
 func isActiveRovingGroup(n *RenderNode) bool {
 	if !nodeHasLiveRoving(n) {
 		return false
 	}
 	opts := n.cold.roving.opts
-	if opts.ActiveRef != nil || opts.Orientation == RovingBoth || n.sub&subRovingActive != 0 {
+	if opts.ActiveRef != nil || opts.Orientation == RovingBoth || nodeHasOwnRovingActive(n) {
 		return true
 	}
 	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
@@ -459,7 +488,7 @@ func (w *Window) runPendingRovingActivate(groupID, targetID NodeID, expectedSeq,
 		completed = true
 		return
 	}
-	r.activateNode(t, target)
+	r.activateNodeCore(t, target, true)
 	completed = true
 }
 

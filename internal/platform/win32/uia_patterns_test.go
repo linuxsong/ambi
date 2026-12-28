@@ -16,10 +16,13 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 	const (
 		mInvoke = 1 << uiaSlotInvoke
 		mToggle = 1 << uiaSlotToggle
+		mSel    = 1 << uiaSlotSelection
 		mSelItm = 1 << uiaSlotSelectionItem
 		mExpCol = 1 << uiaSlotExpandCollapse
 		mValue  = 1 << uiaSlotValue
 		mRange  = 1 << uiaSlotRangeValue
+		mGrid   = 1 << uiaSlotGrid
+		mTable  = 1 << uiaSlotTable
 	)
 
 	// Verify every role in uiaRoleTable (all 64) produces exact expected base mask without panic.
@@ -33,9 +36,15 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		"checkbox":         mToggle,
 		"switch":           mToggle,
 		"radio":            mSelItm,
+		"listbox":          mSel,
 		"option":           mSelItm,
+		"tree":             mSel,
+		"tablist":          mSel,
 		"tab":              mSelItm,
 		"treeitem":         mSelItm,
+		"table":            mSel | mGrid | mTable,
+		"treegrid":         mSel | mGrid | mTable,
+		"grid":             mSel | mGrid | mTable,
 		"textfield":        mValue,
 		"searchbox":        mValue,
 		"combobox":         mValue,
@@ -54,8 +63,8 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		if got != want {
 			t.Errorf("role %q bare mask = %#x, want %#x", role, got, want)
 		}
-		if got&((1<<uiaSlotScrollPlaceholder)|(1<<uiaSlotScrollItemPlaceholder)|(1<<uiaSlotSelection)|(1<<uiaSlotWindow)) != 0 {
-			t.Errorf("role %q lit forbidden 2A slot: %#x", role, got)
+		if got&((1<<uiaSlotScrollPlaceholder)|(1<<uiaSlotScrollItemPlaceholder)|(1<<uiaSlotWindow)) != 0 {
+			t.Errorf("role %q lit forbidden non-root slot: %#x", role, got)
 		}
 	}
 
@@ -243,36 +252,36 @@ func TestUIACollectionPropagationResetAndPatternMaskReplace(t *testing.T) {
 	if byID("tbl-gc").selContainer != byID("tbl") || !byID("tbl-gc").pat.inMultiselectable {
 		t.Fatalf("tbl-gc unexpected: container=%v multi=%v", byID("tbl-gc").selContainer, byID("tbl-gc").pat.inMultiselectable)
 	}
-	if byID("tbl").selectedCount != 2 {
-		t.Fatalf("tbl.selectedCount = %d, want 2", byID("tbl").selectedCount)
+	if len(byID("tbl").selectedItems) != 2 {
+		t.Fatalf("len(tbl.selectedItems) = %d, want 2", len(byID("tbl").selectedItems))
 	}
 	// row->cell->list must NOT be mistaken for a table passthrough list.
 	if !byID("cell-list").props.isControl {
 		t.Fatal("cell-list was incorrectly treated as table passthrough list")
 	}
 	// listbox->scrollarea->row attaches to lb; mismatched radio inside listbox is ignored.
-	if byID("lb-row").selContainer != byID("lb") || byID("lb-wrong").selContainer != nil || byID("lb").selectedCount != 1 {
+	if byID("lb-row").selContainer != byID("lb") || byID("lb-wrong").selContainer != nil || len(byID("lb").selectedItems) != 1 {
 		t.Fatalf("listbox propagation unexpected: row=%v wrong=%v count=%d",
-			byID("lb-row").selContainer, byID("lb-wrong").selContainer, byID("lb").selectedCount)
+			byID("lb-row").selContainer, byID("lb-wrong").selContainer, len(byID("lb").selectedItems))
 	}
 	// tree->treeitem->treeitem keeps container without leaking SizeOfSet.
-	if byID("ti2").selContainer != byID("tr") || byID("ti2").props.hasSizeOfSet || byID("tr").selectedCount != 2 {
+	if byID("ti2").selContainer != byID("tr") || byID("ti2").props.hasSizeOfSet || len(byID("tr").selectedItems) != 2 {
 		t.Fatalf("tree propagation unexpected: container=%v hasSize=%v count=%d",
-			byID("ti2").selContainer, byID("ti2").props.hasSizeOfSet, byID("tr").selectedCount)
+			byID("ti2").selContainer, byID("ti2").props.hasSizeOfSet, len(byID("tr").selectedItems))
 	}
 	// menu->group->menuitemradio attaches to mn; tablist/radiogroup/treegrid match roles.
-	if byID("mr1").selContainer != byID("mn") || byID("mn").selectedCount != 1 {
-		t.Fatalf("menu propagation unexpected: container=%v count=%d", byID("mr1").selContainer, byID("mn").selectedCount)
+	if byID("mr1").selContainer != byID("mn") || len(byID("mn").selectedItems) != 1 {
+		t.Fatalf("menu propagation unexpected: container=%v count=%d", byID("mr1").selContainer, len(byID("mn").selectedItems))
 	}
 	if byID("tab1").selContainer != byID("tl") || byID("rad1").selContainer != byID("rg") || byID("tgr").selContainer != byID("tg") {
 		t.Fatal("tablist/radiogroup/treegrid container attachment mismatch")
 	}
 
-	// Re-applying identical tree MUST reset selectedCount before counting (never double!).
+	// Re-applying identical tree MUST reset selectedItems before collecting (never double!).
 	tree.apply(build(), 800, 600, false, false)
-	if byID("lb").selectedCount != 1 || byID("tr").selectedCount != 2 || byID("mn").selectedCount != 1 || byID("tbl").selectedCount != 2 {
-		t.Fatalf("selectedCount accumulated across frames: lb=%d tr=%d mn=%d tbl=%d",
-			byID("lb").selectedCount, byID("tr").selectedCount, byID("mn").selectedCount, byID("tbl").selectedCount)
+	if len(byID("lb").selectedItems) != 1 || len(byID("tr").selectedItems) != 2 || len(byID("mn").selectedItems) != 1 || len(byID("tbl").selectedItems) != 2 {
+		t.Fatalf("selectedItems accumulated across frames: lb=%d tr=%d mn=%d tbl=%d",
+			len(byID("lb").selectedItems), len(byID("tr").selectedItems), len(byID("mn").selectedItems), len(byID("tbl").selectedItems))
 	}
 
 	// PatternMask change (button gaining Checked=0 -> Toggle slot) MUST markReplaced with new runtimeID.

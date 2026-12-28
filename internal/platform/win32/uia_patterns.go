@@ -45,15 +45,22 @@ const (
 	uiaEventIDElementRemovedFromSelected int32 = 20011
 	uiaEventIDElementSelected            int32 = 20012
 
-	uiaPropValueValue            int32 = 30045
-	uiaPropValueIsReadOnly       int32 = 30046
-	uiaPropRangeValueValue       int32 = 30047
-	uiaPropRangeValueIsReadOnly  int32 = 30048
-	uiaPropRangeValueMinimum     int32 = 30049
-	uiaPropRangeValueMaximum     int32 = 30050
-	uiaPropExpandCollapseState   int32 = 30070
-	uiaPropSelectionItemIsSelect int32 = 30079
-	uiaPropToggleState           int32 = 30086
+	uiaPropValueValue                 int32 = 30045
+	uiaPropValueIsReadOnly            int32 = 30046
+	uiaPropRangeValueValue            int32 = 30047
+	uiaPropRangeValueIsReadOnly       int32 = 30048
+	uiaPropRangeValueMinimum          int32 = 30049
+	uiaPropRangeValueMaximum          int32 = 30050
+	uiaPropSelectionCanSelectMultiple int32 = 30060
+	uiaPropGridRowCount               int32 = 30062
+	uiaPropGridColumnCount            int32 = 30063
+	uiaPropGridItemRow                int32 = 30064
+	uiaPropGridItemColumn             int32 = 30065
+	uiaPropExpandCollapseState        int32 = 30070
+	uiaPropWindowVisualState          int32 = 30075
+	uiaPropWindowInteractionState     int32 = 30076
+	uiaPropSelectionItemIsSelect      int32 = 30079
+	uiaPropToggleState                int32 = 30086
 
 	uiaExpandStateCollapsed int32 = 0
 	uiaExpandStateExpanded  int32 = 1
@@ -272,6 +279,9 @@ func uiaComputePatternMask(src *platform.AXNode, isRoot bool, parentCtx uiaColle
 	if uiaRoleHasToggle(src) {
 		mask |= 1 << uiaSlotToggle
 	}
+	if uiaRoleHasSelection(src, parentCtx) {
+		mask |= 1 << uiaSlotSelection
+	}
 	if uiaRoleHasSelectionItem(src, parentCtx) {
 		mask |= 1 << uiaSlotSelectionItem
 	}
@@ -284,7 +294,21 @@ func uiaComputePatternMask(src *platform.AXNode, isRoot bool, parentCtx uiaColle
 	if uiaRoleHasRangeValue(src) {
 		mask |= 1 << uiaSlotRangeValue
 	}
+	if axplan.IsTableContainerRole(src.Role) {
+		mask |= (1 << uiaSlotGrid) | (1 << uiaSlotTable)
+	}
 	return mask
+}
+
+func uiaRoleHasSelection(src *platform.AXNode, parentCtx uiaCollectionContext) bool {
+	switch src.Role {
+	case "listbox", "tree", "tablist", "table", "treegrid", "grid":
+		return true
+	case "list":
+		return !uiaIsPassthroughList(src, parentCtx) && axplan.IsInteractiveList(src)
+	default:
+		return false
+	}
 }
 
 func uiaRoleHasInvoke(src *platform.AXNode) bool {

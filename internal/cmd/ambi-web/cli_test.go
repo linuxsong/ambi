@@ -232,11 +232,20 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 	if manifest.Mode != ModeProd || len(manifest.Assets) != 8 {
 		t.Fatalf("unexpected manifest: %+v", manifest)
 	}
-	if got, _ := os.ReadFile(filepath.Join(outDir, "app.wasm")); !bytes.Equal(got, optMarker) {
-		t.Fatalf("app.wasm = %x, want mock opt output %x", got, optMarker)
+	var appEntry manifestAsset
+	for _, entry := range manifest.Assets {
+		if entry.Name == "app.wasm" {
+			appEntry = entry
+		}
 	}
-	if got, _ := os.ReadFile(filepath.Join(outDir, "app.wasm.br")); !bytes.HasPrefix(got, []byte("BR:")) {
-		t.Fatalf("app.wasm.br = %q, want BR: prefix", got)
+	if !appEntry.Hashed || !isHashedAssetFilename("app.wasm", appEntry.File) {
+		t.Fatalf("expected hashed app.wasm entry in manifest, got %+v", appEntry)
+	}
+	if got, _ := os.ReadFile(filepath.Join(outDir, appEntry.File)); !bytes.Equal(got, optMarker) {
+		t.Fatalf("%s = %x, want mock opt output %x", appEntry.File, got, optMarker)
+	}
+	if got, _ := os.ReadFile(filepath.Join(outDir, appEntry.File+".br")); !bytes.HasPrefix(got, []byte("BR:")) {
+		t.Fatalf("%s.br = %q, want BR: prefix", appEntry.File, got)
 	}
 
 	// prod(-debug) skips wasm-opt implicitly and keeps original bytes.
@@ -246,30 +255,40 @@ func TestWasmOptBrotliPoliciesAndDebugFlags(t *testing.T) {
 	if code := runCLI([]string{"build", "-mode=prod", "-debug", "-brotli=" + brScript, "-wasm", fakeWasm, "-out", dbgDir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("prod -debug build failed (code=%d): %s", code, stderr.String())
 	}
-	if got, _ := os.ReadFile(filepath.Join(dbgDir, "app.wasm")); !bytes.Equal(got, origBytes) {
-		t.Fatalf("prod -debug should skip wasm-opt, got %x want %x", got, origBytes)
+	dbgLoaded, err := LoadBundle(dbgDir)
+	if err != nil {
+		t.Fatalf("LoadBundle(dbgDir) failed: %v", err)
+	}
+	if !bytes.Equal(dbgLoaded.AppWasm, origBytes) {
+		t.Fatalf("prod -debug should skip wasm-opt, got %x want %x", dbgLoaded.AppWasm, origBytes)
 	}
 
-	// Rebuild prod with -brotli=off -> stale .br removed.
+	// Rebuild prod with -brotli=off -> stale hashed .br removed.
 	stdout.Reset()
 	stderr.Reset()
 	if code := runCLI([]string{"build", "-mode=prod", "-wasm-opt=off", "-brotli=off", "-wasm", fakeWasm, "-out", outDir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("prod(-brotli=off) build failed (code=%d): %s", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "app.wasm.br")); !os.IsNotExist(err) {
-		t.Fatalf("expected stale app.wasm.br removed, err=%v", err)
+	if _, err := os.Stat(filepath.Join(outDir, appEntry.File+".br")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s.br removed, err=%v", appEntry.File, err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, appEntry.File)); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s removed after wasm-opt=off rebuild, err=%v", appEntry.File, err)
 	}
 
-	// Rebuild dev -> all .gz/.br/manifest removed.
+	// Rebuild dev -> all hashed files, .gz/.br, and manifest removed.
 	stdout.Reset()
 	stderr.Reset()
 	if code := runCLI([]string{"build", "-mode=dev", "-wasm", fakeWasm, "-out", outDir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("dev rebuild failed (code=%d): %s", code, stderr.String())
 	}
-	for _, absent := range []string{"app.wasm.gz", "app.wasm.br", manifestFilename} {
+	for _, absent := range []string{appEntry.File, appEntry.File + ".gz", appEntry.File + ".br", "app.wasm.gz", "app.wasm.br", manifestFilename} {
 		if _, err := os.Stat(filepath.Join(outDir, absent)); !os.IsNotExist(err) {
 			t.Fatalf("expected stale %s removed after dev rebuild, err=%v", absent, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "app.wasm")); err != nil {
+		t.Fatalf("expected unhashed app.wasm after dev rebuild: %v", err)
 	}
 }
 
@@ -360,19 +379,58 @@ func TestCLIServePkgProdMode(t *testing.T) {
 		t.Fatalf("read AMBI_WEB_URL failed: %v (stderr=%s)", err, stderr.String())
 	}
 	urlStr := strings.TrimPrefix(strings.TrimSpace(line), "AMBI_WEB_URL=")
-	req, err := http.NewRequest(http.MethodGet, urlStr+"app.wasm", nil)
+	client := &http.Client{Timeout: 5 * time.Second}
+	indexResp, err := client.Get(urlStr)
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	indexBody, _ := io.ReadAll(indexResp.Body)
+	_ = indexResp.Body.Close()
+	if indexResp.StatusCode != http.StatusOK || indexResp.Header.Get("Cache-Control") != "public, no-cache" {
+		t.Fatalf("serve -pkg prod index mismatch: code=%d hdr=%v", indexResp.StatusCode, indexResp.Header)
+	}
+	indexStr := string(indexBody)
+	_, rest, ok := strings.Cut(indexStr, `<script type="application/json" id="ambi-bundle-assets">`)
+	if !ok {
+		t.Fatalf("prod index missing #ambi-bundle-assets: %s", indexStr)
+	}
+	rawJSON, _, ok := strings.Cut(rest, `</script>`)
+	if !ok {
+		t.Fatalf("prod index malformed #ambi-bundle-assets: %s", indexStr)
+	}
+	var payload bundleAssetsPayload
+	if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
+		t.Fatalf("invalid #ambi-bundle-assets JSON: %v", err)
+	}
+	appRel := strings.TrimPrefix(payload.AppWasm, "./")
+	if !isHashedAssetFilename("app.wasm", appRel) {
+		t.Fatalf("expected hashed appWasm in index JSON, got %q", payload.AppWasm)
+	}
+	if !strings.Contains(indexStr, `<link rel="preload" href="./`+appRel+`" as="fetch">`) {
+		t.Fatalf("prod index missing app.wasm fetch preload: %s", indexStr)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, urlStr+appRel, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Accept-Encoding", "br")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("GET app.wasm failed: %v", err)
+		t.Fatalf("GET %s failed: %v", appRel, err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "br" || resp.Header.Get("Cache-Control") != "public, no-cache" || !bytes.HasPrefix(body, []byte("BR:")) {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "br" || resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" || !bytes.HasPrefix(body, []byte("BR:")) {
 		t.Fatalf("serve -pkg prod mismatch: code=%d hdr=%v bodyPrefix=%q", resp.StatusCode, resp.Header, body[:min(8, len(body))])
+	}
+	oldResp, err := client.Get(urlStr + "app.wasm")
+	if err != nil {
+		t.Fatalf("GET unhashed app.wasm failed: %v", err)
+	}
+	_ = oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("serve -pkg prod unhashed /app.wasm = %d, want 404", oldResp.StatusCode)
 	}
 	cancel()
 	if code := <-exitCh; code != 0 {
@@ -391,6 +449,11 @@ func TestCLIServePkgProdMode(t *testing.T) {
 	prodFiles := AssembleBundleWithMode("DevDir", ModeProd, []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
 	prodFiles.Gzip = map[string][]byte{"app.wasm": []byte("gz")}
 	prodFiles.Brotli = map[string][]byte{"app.wasm": []byte("br")}
+	prodManifest, err := buildManifest(prodFiles, ModeProd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prodFiles.Manifest = prodManifest
 	if err := WriteBundle(dir, prodFiles); err != nil {
 		t.Fatal(err)
 	}
@@ -408,18 +471,18 @@ func TestCLIServePkgProdMode(t *testing.T) {
 		t.Fatalf("read dev AMBI_WEB_URL failed: %v (stderr=%s)", err, stderr.String())
 	}
 	url2 := strings.TrimPrefix(strings.TrimSpace(line2), "AMBI_WEB_URL=")
-	req2, err := http.NewRequest(http.MethodGet, url2+"app.wasm", nil)
+	req2, err := http.NewRequest(http.MethodGet, url2+prodFiles.AssetNames["app.wasm"], nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req2.Header.Set("Accept-Encoding", "br, gzip")
-	resp2, err := (&http.Client{Timeout: 5 * time.Second}).Do(req2)
+	resp2, err := client.Do(req2)
 	if err != nil {
 		t.Fatalf("GET dev app.wasm failed: %v", err)
 	}
 	_ = resp2.Body.Close()
-	if resp2.Header.Get("Content-Encoding") != "" || resp2.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("serve -dir default must stay dev: hdr=%v", resp2.Header)
+	if resp2.StatusCode != http.StatusOK || resp2.Header.Get("Content-Encoding") != "" || resp2.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("serve -dir default must stay dev: code=%d hdr=%v", resp2.StatusCode, resp2.Header)
 	}
 	cancel2()
 	if code := <-exitCh2; code != 0 {

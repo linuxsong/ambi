@@ -243,11 +243,25 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 // selection moves, once the pointer lets go of a selection it is making,
 // and answers the selection it last posted until then. Like an editable
 // NSTextView's, an editable field's value, selected text and selection are
-// settable; setting them edits the focused Drawn field only. A read-only
-// field's class has no setters; password fields stay plain secure elements.
+// settable: whole-value writes (setAccessibilityValue:) route through
+// AXValueHandler.AXSetValue without requiring focus (while guarding active
+// IME composition on the same target), whereas selection and selected-text
+// writes edit the focused Drawn field only. A read-only field's class has
+// no setters; password fields stay plain secure elements.
+func openDrawnWithAXValue(t *testing.T, title, text string) (*window, *axValueRecorder) {
+	t.Helper()
+	loadTextInputTest()
+	rec := &axValueRecorder{}
+	rec.doc = &fakeDoc{text: text, caret: len(text), x: 20, y: 40}
+	w := openAXValueWindow(t, title, 360, 200, rec)
+	onMain(t, func() { w.SetTextInput(drawnInput("query")) })
+	rec.takeLog()
+	return w, rec
+}
+
 func TestGUITextFieldAXText(t *testing.T) {
 	requireGUI(t)
-	w, rec := openDrawn(t, "ambi text field AX", "ab\ncd")
+	w, rec := openDrawnWithAXValue(t, "ambi text field AX", "ab\ncd")
 	rec.get(func() { rec.doc.caret = 1 })
 	field := func(id, value string, y float32, focused, secure bool) *platform.AXNode {
 		return &platform.AXNode{ID: id, Role: "textfield", Label: id, Value: value, X: 20, Y: y, W: 300, H: 20,
@@ -397,7 +411,7 @@ func TestGUITextFieldAXText(t *testing.T) {
 		qEl, focusedEl = kids[0], send(w.view, "accessibilityFocusedUIElement")
 		appFocusedEl = send(w.app.nsApp, "accessibilityFocusedUIElement")
 
-		// Ignored: an unfocused field, a value that is no string.
+		// Ignored: an unfocused selection edit and a non-string value.
 		// Publishing stored the values without setting them either.
 		send(kids[1], "setAccessibilitySelectedTextRange:", nsRange{Location: 1})
 		send(kids[0], "setAccessibilityValue:", send(class("NSNumber"), "numberWithInteger:", int64(5)))
@@ -406,6 +420,8 @@ func TestGUITextFieldAXText(t *testing.T) {
 		send(kids[0], "setAccessibilitySelectedTextRanges:", send(class("NSArray"), "arrayWithObject:", span(0, 2)))
 		send(kids[0], "setAccessibilitySelectedText:", nsString("Z"))
 		send(kids[0], "setAccessibilityValue:", nsString("new"))
+		// Whole-value writes no longer require focus (D4640).
+		send(kids[1], "setAccessibilityValue:", nsString("unfocused-new"))
 	})
 	edits := func() (out []string) {
 		rec.get(func() {
@@ -417,10 +433,18 @@ func TestGUITextFieldAXText(t *testing.T) {
 		})
 		return out
 	}
-	waitFor(t, "the text field element's edits", 5*time.Second, func() bool { return len(edits()) >= 4 })
+	values := func() (out []string) {
+		rec.get(func() { out = slices.Clone(rec.values) })
+		return out
+	}
+	waitFor(t, "the text field element's edits", 5*time.Second, func() bool { return len(edits()) >= 3 })
+	waitFor(t, "the text field element's AXSetValue calls", 5*time.Second, func() bool { return len(values()) >= 2 })
 	onMain(t, func() {}) // after any other posted edit
-	if got, want := edits(), []string{"select:1-4", "select:0-2", "replace:0-2:Z", "replace:0-4:new"}; !slices.Equal(got, want) {
+	if got, want := edits(), []string{"select:1-4", "select:0-2", "replace:0-2:Z"}; !slices.Equal(got, want) {
 		t.Errorf("setting the text attributes edited %q, want %q", got, want)
+	}
+	if got, want := values(), []string{"query=new", "other=unfocused-new"}; !slices.Equal(got, want) {
+		t.Errorf("setting AXValue delivered %q, want %q", got, want)
 	}
 	if want := []nsRange{{Location: 4}}; !slices.Equal(qRanges, want) {
 		t.Errorf("AXSelectedTextRanges %v, want %v", qRanges, want)
@@ -475,7 +499,7 @@ func TestGUITextFieldAXText(t *testing.T) {
 
 func TestGUISearchBoxAX(t *testing.T) {
 	requireGUI(t)
-	w, rec := openDrawn(t, "ambi search field AX", "query")
+	w, rec := openDrawnWithAXValue(t, "ambi search field AX", "query")
 	search := &platform.AXNode{ID: "query", Role: "searchbox", Label: "Find", Placeholder: "Search records", Value: "query",
 		X: 20, Y: 40, W: 300, H: 30, Checked: -1, Focused: true, Actions: []string{"focus", "set_value"},
 		Children: []*platform.AXNode{{ID: "query/clear", Role: "button", Label: "Clear search", X: 290, Y: 40, W: 30, H: 30,
@@ -500,9 +524,16 @@ func TestGUISearchBoxAX(t *testing.T) {
 	})
 	onMain(t, func() {}) // drain the posted AX actions
 	rec.get(func() {
-		if !slices.Contains(rec.log, "select:1-3") || !slices.Contains(rec.log, "replace:0-5:next") ||
+		hasReplace := false
+		for _, l := range rec.log {
+			if strings.HasPrefix(l, "replace:") {
+				hasReplace = true
+			}
+		}
+		if !slices.Contains(rec.log, "select:1-3") || hasReplace ||
+			!slices.Equal(rec.values, []string{"query=next"}) ||
 			!slices.Contains(rec.axActions, "query/clear:press") {
-			t.Errorf("search AX edits %q, actions %q", rec.log, rec.axActions)
+			t.Errorf("search AX edits %q, values %q, actions %q", rec.log, rec.values, rec.axActions)
 		}
 	})
 }

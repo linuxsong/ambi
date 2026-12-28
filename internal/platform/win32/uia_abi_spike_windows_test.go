@@ -156,17 +156,42 @@ func (n *uiaSpikeNode) elementProviderFromPoint(base uintptr, x, y float64, out 
 	return 0
 }
 
-func (n *uiaSpikeNode) invoke() uint32                            { return 0 }
-func (n *uiaSpikeNode) toggle() uint32                            { return 0 }
-func (n *uiaSpikeNode) toggleGetState(*int32) uint32              { return 0 }
-func (n *uiaSpikeNode) selectionItemSelect() uint32               { return 0 }
-func (n *uiaSpikeNode) selectionItemAddToSelection() uint32       { return 0 }
-func (n *uiaSpikeNode) selectionItemRemoveFromSelection() uint32  { return 0 }
-func (n *uiaSpikeNode) selectionItemGetIsSelected(*int32) uint32  { return 0 }
-func (n *uiaSpikeNode) selectionItemGetContainer(*uintptr) uint32 { return 0 }
-func (n *uiaSpikeNode) expandCollapseExpand() uint32              { return 0 }
-func (n *uiaSpikeNode) expandCollapseCollapse() uint32            { return 0 }
-func (n *uiaSpikeNode) expandCollapseGetState(*int32) uint32      { return 0 }
+func (n *uiaSpikeNode) invoke() uint32                                { return 0 }
+func (n *uiaSpikeNode) toggle() uint32                                { return 0 }
+func (n *uiaSpikeNode) toggleGetState(*int32) uint32                  { return 0 }
+func (n *uiaSpikeNode) selectionGetSelection(*uintptr) uint32         { return 0 }
+func (n *uiaSpikeNode) selectionCanSelectMultiple(*int32) uint32      { return 0 }
+func (n *uiaSpikeNode) selectionIsSelectionRequired(*int32) uint32    { return 0 }
+func (n *uiaSpikeNode) selectionItemSelect() uint32                   { return 0 }
+func (n *uiaSpikeNode) selectionItemAddToSelection() uint32           { return 0 }
+func (n *uiaSpikeNode) selectionItemRemoveFromSelection() uint32      { return 0 }
+func (n *uiaSpikeNode) selectionItemGetIsSelected(*int32) uint32      { return 0 }
+func (n *uiaSpikeNode) selectionItemGetContainer(*uintptr) uint32     { return 0 }
+func (n *uiaSpikeNode) expandCollapseExpand() uint32                  { return 0 }
+func (n *uiaSpikeNode) expandCollapseCollapse() uint32                { return 0 }
+func (n *uiaSpikeNode) expandCollapseGetState(*int32) uint32          { return 0 }
+func (n *uiaSpikeNode) gridGetItem(int32, int32, *uintptr) uint32     { return 0 }
+func (n *uiaSpikeNode) gridGetRowCount(*int32) uint32                 { return 0 }
+func (n *uiaSpikeNode) gridGetColumnCount(*int32) uint32              { return 0 }
+func (n *uiaSpikeNode) gridItemGetRow(*int32) uint32                  { return 0 }
+func (n *uiaSpikeNode) gridItemGetColumn(*int32) uint32               { return 0 }
+func (n *uiaSpikeNode) gridItemGetRowSpan(*int32) uint32              { return 0 }
+func (n *uiaSpikeNode) gridItemGetColumnSpan(*int32) uint32           { return 0 }
+func (n *uiaSpikeNode) gridItemGetContainingGrid(*uintptr) uint32     { return 0 }
+func (n *uiaSpikeNode) tableGetRowHeaders(*uintptr) uint32            { return 0 }
+func (n *uiaSpikeNode) tableGetColumnHeaders(*uintptr) uint32         { return 0 }
+func (n *uiaSpikeNode) tableGetRowOrColumnMajor(*int32) uint32        { return 0 }
+func (n *uiaSpikeNode) tableItemGetRowHeaderItems(*uintptr) uint32    { return 0 }
+func (n *uiaSpikeNode) tableItemGetColumnHeaderItems(*uintptr) uint32 { return 0 }
+func (n *uiaSpikeNode) windowSetVisualState(int32) uint32             { return 0 }
+func (n *uiaSpikeNode) windowClose() uint32                           { return 0 }
+func (n *uiaSpikeNode) windowWaitForInputIdle(int32, *int32) uint32   { return 0 }
+func (n *uiaSpikeNode) windowCanMaximize(*int32) uint32               { return 0 }
+func (n *uiaSpikeNode) windowCanMinimize(*int32) uint32               { return 0 }
+func (n *uiaSpikeNode) windowIsModal(*int32) uint32                   { return 0 }
+func (n *uiaSpikeNode) windowGetVisualState(*int32) uint32            { return 0 }
+func (n *uiaSpikeNode) windowGetInteractionState(*int32) uint32       { return 0 }
+func (n *uiaSpikeNode) windowIsTopmost(*int32) uint32                 { return 0 }
 func (n *uiaSpikeNode) rangeValueSetValue(val float64) uint32 {
 	n.mu.Lock()
 	n.lastRangeVal = val

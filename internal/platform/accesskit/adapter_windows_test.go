@@ -74,6 +74,8 @@ func newStubWindowsLibrary(
 	lib.common.nodeNew = func(role) uintptr { return 0x7003 }
 	lib.common.addAction = func(uintptr, action) {}
 	lib.common.setActiveDescendant = func(uintptr, uint64) {}
+	lib.common.setLabelledBy = func(uintptr, uintptr, *uint64) {}
+	lib.common.setDescribedBy = func(uintptr, uintptr, *uint64) {}
 	lib.common.setRowCount = func(uintptr, uintptr) {}
 	lib.common.setRowIndex = func(uintptr, uintptr) {}
 	lib.common.setColumnIndex = func(uintptr, uintptr) {}

@@ -140,3 +140,19 @@ type ShareTarget interface {
 	// coordinates, top-left origin).
 	Share(ctx context.Context, w Window, data ShareData, anchor Rect, done func(error))
 }
+
+// StreamShareTarget is optionally implemented by ShareTarget platforms that
+// natively support sharing non-local FileHandle streams (ShareData.StreamFiles).
+// Platforms that do not implement StreamShareTarget (current desktop backends)
+// are treated as unsupported for stream files without reading caller streams.
+type StreamShareTarget interface {
+	SupportsShareStreams() bool
+}
+
+// ShareStreamRetainer is optionally implemented by platform-backed FileHandles
+// (such as Web File blobs or mobile content URIs) that can produce an
+// independent retained ShareStreamFile synchronously on the UI thread without
+// blocking on JS, IPC, or disk I/O.
+type ShareStreamRetainer interface {
+	RetainShareStream() (ShareStreamFile, error)
+}

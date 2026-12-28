@@ -328,6 +328,8 @@ type App struct {
 	agentHooks             []agentHookEntry
 	plat                   platform.Platform
 	clipboard              appClipboardState
+	sysOps                 atomic.Pointer[appSystemOps]
+	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
 }
@@ -485,6 +487,7 @@ func (a *App) attachPlatform(p platform.Platform) {
 		return
 	}
 	a.checkUIThread("App.attachPlatform")
+	a.actBindGen.Add(1)
 	old := a.plat
 	a.clipboard.clearLast()
 	a.clipboard.watcherAttached = false
@@ -496,6 +499,9 @@ func (a *App) attachPlatform(p platform.Platform) {
 		if ac, ok := old.(platform.AsyncClipboard); ok {
 			ac.SetClipboardWriteHandler(nil)
 		}
+		if ap, ok := old.(platform.ActivationPlatform); ok {
+			ap.SetActivationHandler(nil)
+		}
 	}
 	if a.plat != p || p == nil {
 		return
@@ -504,6 +510,21 @@ func (a *App) attachPlatform(p platform.Platform) {
 		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
 	}
 	a.ensureClipboardWatcherAttached()
+	if ip, ok := p.(platform.IdentityPlatform); ok {
+		if id := a.Identity(); id != (AppIdentity{}) {
+			ip.SetIdentity(platform.AppIdentity{
+				ID:      id.ID,
+				Name:    id.Name,
+				Version: id.Version,
+			})
+		}
+	}
+	if ap, ok := p.(platform.ActivationPlatform); ok {
+		gen := a.actBindGen.Add(1)
+		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
+			a.enqueuePlatformActivation(gen, payload)
+		})
+	}
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.

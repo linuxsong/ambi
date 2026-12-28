@@ -280,8 +280,8 @@ func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (u
 // applyLayerConfig updates only the seven swapchain-owned CAMetalLayer
 // properties inside a CATransaction with implicit actions disabled.
 // Platform-owned properties (zPosition, cornerRadius, masksToBounds, frame,
-// contentsGravity, presentsWithTransaction, delegate, contentsScale) are never
-// written, and AlphaModeAuto leaves opaque untouched.
+// contentsGravity, presentsWithTransaction, delegate, contentsScale, colorspace)
+// are never written, and AlphaModeAuto leaves opaque untouched.
 func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, cfg webgpu.SurfaceConfiguration) {
 	rt := d.rt
 	framebufferOnly := (cfg.Usage & ^webgpu.TextureUsageRenderAttachment) == 0

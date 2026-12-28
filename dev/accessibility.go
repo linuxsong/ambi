@@ -38,6 +38,8 @@ type AccessibilityNode struct {
 	Live                    core.LivePoliteness
 	LiveAtomic              bool
 	ActiveDescendantID      string
+	LabelledBy              []string // explicit IDs and opaque AX aliases matching AccessibilityNode.ID
+	DescribedBy             []string // explicit IDs and opaque AX aliases matching AccessibilityNode.ID
 	Expanded                *bool
 	HasPopup                core.PopupKind
 	Level                   int
@@ -229,6 +231,8 @@ func mapBridgeAccessibilityNode(src *corebridge.AccessibilityNode) *Accessibilit
 		Live:                    mapBridgeLivePoliteness(src.Live),
 		LiveAtomic:              src.LiveAtomic,
 		ActiveDescendantID:      src.ActiveDescendantID,
+		LabelledBy:              src.LabelledBy,
+		DescribedBy:             src.DescribedBy,
 		Expanded:                src.Expanded,
 		HasPopup:                mapBridgePopupKind(src.HasPopup),
 		Level:                   src.Level,

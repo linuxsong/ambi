@@ -175,6 +175,11 @@ func (w *window) SetModalBlocked(blocked bool) {
 		}
 	}
 	w.syncModalEnabled()
+	w.syncAccessibilityWindowState()
+}
+
+func (w *window) effectiveModalBlocked() bool {
+	return w.modalBlocked || w.ownsDialogOwner()
 }
 
 func (w *window) syncModalEnabled() {

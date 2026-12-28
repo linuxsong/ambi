@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const maxIncompleteRetries = 8
@@ -160,7 +163,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 		}()
 	}
 
-	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-probe", enableValidation, false, collectorToken)
+	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-probe", enableValidation, wsiInstanceExts{}, collectorToken)
 	if instAPI != nil && instance != 0 {
 		defer instAPI.destroyInstance(instance)
 	}
@@ -266,10 +269,11 @@ func queryValidationInstanceExtensions(api vkProbeAPI, s *vkABIScratch) (hasDebu
 }
 
 type instanceExtSupport struct {
-	hasDebugUtils     bool
-	hasValFeatures    bool
-	hasKHRSurface     bool
-	hasKHRXlibSurface bool
+	hasDebugUtils        bool
+	hasValFeatures       bool
+	hasKHRSurface        bool
+	hasKHRXlibSurface    bool
+	hasKHRWaylandSurface bool
 }
 
 func queryInstanceExtensions(api vkProbeAPI, s *vkABIScratch, scanValidationLayer bool) (instanceExtSupport, error) {
@@ -294,6 +298,10 @@ func queryInstanceExtensions(api vkProbeAPI, s *vkABIScratch, scanValidationLaye
 			case vkKhrXlibSurfaceName:
 				if includeWSI {
 					out.hasKHRXlibSurface = true
+				}
+			case vkKhrWaylandSurfaceName:
+				if includeWSI {
+					out.hasKHRWaylandSurface = true
 				}
 			}
 		}
@@ -327,7 +335,7 @@ func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
 	return errValidationLayerUnavailable
 }
 
-func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation, enableXlibWSI bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
+func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation bool, wsi wsiInstanceExts, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
 	appNameAddr, err := s.writeCString(appName)
 	if err != nil {
 		return 0, nil, 0, err
@@ -352,12 +360,18 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 		pApplicationInfo: appAddr,
 	}
 
-	extNames := make([]string, 0, 4)
+	extNames := make([]string, 0, 5)
 	if enableValidation {
 		extNames = append(extNames, vkExtDebugUtilsName, vkExtValidationFeaturesName)
 	}
-	if enableXlibWSI {
-		extNames = append(extNames, vkKhrSurfaceName, vkKhrXlibSurfaceName)
+	if wsi.any() {
+		extNames = append(extNames, vkKhrSurfaceName)
+	}
+	if wsi.xlib {
+		extNames = append(extNames, vkKhrXlibSurfaceName)
+	}
+	if wsi.wayland {
+		extNames = append(extNames, vkKhrWaylandSurfaceName)
 	}
 	if len(extNames) > 0 {
 		extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, len(extNames))
@@ -394,7 +408,7 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 		return 0, nil, 0, fmt.Errorf("vulkannative: vkCreateInstance: VkResult %d", res)
 	}
 	instance := *instPtr
-	instAPI, err := api.loadInstance(instance, enableValidation, enableXlibWSI, s)
+	instAPI, err := api.loadInstance(instance, enableValidation, wsi, s)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -466,7 +480,7 @@ type selectedDevice struct {
 	snap probeSnapshot
 }
 
-func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, probeSurface uint64, s *vkABIScratch) ([]selectedDevice, []vulkanAdapterCandidate, error) {
+func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, probeSurface uint64, probeTarget *platform.SurfaceTarget, s *vkABIScratch) ([]selectedDevice, []vulkanAdapterCandidate, error) {
 	handles, err := enumerateWithRetry[uintptr](s, "vkEnumeratePhysicalDevices", func(countAddr, itemsAddr uintptr) int32 {
 		return instAPI.enumeratePhysicalDevices(instance, countAddr, itemsAddr)
 	})
@@ -479,7 +493,7 @@ func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, probeSur
 	devices := make([]selectedDevice, len(handles))
 	candidates := make([]vulkanAdapterCandidate, len(handles))
 	for i, phys := range handles {
-		dev, cand, err := inspectPhysicalDevice(instAPI, phys, probeSurface, s)
+		dev, cand, err := inspectPhysicalDevice(instAPI, phys, probeSurface, probeTarget, s)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -490,7 +504,7 @@ func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, probeSur
 }
 
 func selectCompatibleDevice(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) (selectedDevice, error) {
-	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, 0, s)
+	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, 0, nil, s)
 	if err != nil {
 		return selectedDevice{}, err
 	}
@@ -570,7 +584,7 @@ func copyMemProps(src *vkPhysicalDeviceMemoryProperties) memProperties {
 	return dst
 }
 
-func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, probeSurface uint64, s *vkABIScratch) (selectedDevice, vulkanAdapterCandidate, error) {
+func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, probeSurface uint64, probeTarget *platform.SurfaceTarget, s *vkABIScratch) (selectedDevice, vulkanAdapterCandidate, error) {
 	// Check apiVersion using plain Vulkan 1.0 Properties first so older 1.1
 	// devices are recorded as rejected before chaining Vulkan 1.2 structs.
 	props1, props1Addr, err := allocStruct[vkPhysicalDeviceProperties](s)
@@ -669,7 +683,7 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, probeSurface uin
 				rejectStage: webgpu.StageAdapter,
 			}, nil
 		}
-		matchedFamily, ok, suppErr := findSurfaceGraphicsQueueFamily(instAPI, phys, gfxFamilies, probeSurface, s)
+		matchedFamily, ok, suppErr := findSurfaceGraphicsQueueFamily(instAPI, phys, gfxFamilies, probeSurface, probeTarget, s)
 		if suppErr != nil {
 			return selectedDevice{}, vulkanAdapterCandidate{}, suppErr
 		}
@@ -680,6 +694,20 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, probeSurface uin
 				rejectCause: "no graphics queue family supports surface",
 				rejectStage: webgpu.StageAdapter,
 			}, nil
+		}
+		if probeTarget != nil && probeTarget.Kind == platform.SurfaceWayland {
+			reason, compatErr := checkWaylandProbeCompatibility(instAPI, phys, drvProps.driverID, probeSurface, s)
+			if compatErr != nil {
+				return selectedDevice{}, vulkanAdapterCandidate{}, compatErr
+			}
+			if reason != "" {
+				return selectedDevice{}, vulkanAdapterCandidate{
+					info:        info,
+					compatible:  false,
+					rejectCause: reason,
+					rejectStage: webgpu.StageAdapter,
+				}, nil
+			}
 		}
 		gfxFamily = matchedFamily
 	}
@@ -756,12 +784,81 @@ func findGraphicsQueueFamilies(instAPI vkInstanceAPI, phys uintptr, s *vkABIScra
 	return out, nil
 }
 
-func findSurfaceGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, gfxFamilies []uint32, surface uint64, s *vkABIScratch) (uint32, bool, error) {
+func isMesaVKDriver(driverID uint32) bool {
+	switch driverID {
+	case 3, 6, 13, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29: // Mesa VkDriverId values in Vulkan-Headers 1.4.357
+		return true
+	default:
+		return false
+	}
+}
+
+func mesaOptionTrue(value string) bool {
+	switch strings.ToLower(value) {
+	case "1", "y", "yes", "t", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateWaylandPresentEnv(driverID uint32, modes []uint32, presentOverride, headlessOpt string) string {
+	if !slices.Contains(modes, vkPresentModeFIFOKHR) {
+		return "surface does not advertise VK_PRESENT_MODE_FIFO_KHR"
+	}
+	if !isMesaVKDriver(driverID) {
+		return ""
+	}
+	if mesaOptionTrue(headlessOpt) {
+		return fmt.Sprintf("MESA_VK_WSI_HEADLESS_SWAPCHAIN=%q replaces Wayland presentation with a headless swapchain", headlessOpt)
+	}
+	var overrideMode uint32
+	var overrideLabel string
+	switch presentOverride {
+	case "mailbox":
+		overrideMode = vkPresentModeMailboxKHR
+		overrideLabel = "MAILBOX"
+	case "immediate":
+		overrideMode = vkPresentModeImmediateKHR
+		overrideLabel = "IMMEDIATE"
+	case "relaxed":
+		overrideMode = vkPresentModeFIFORelaxedKHR
+		overrideLabel = "FIFO_RELAXED"
+	default:
+		return ""
+	}
+	if slices.Contains(modes, overrideMode) {
+		return fmt.Sprintf("MESA_VK_WSI_PRESENT_MODE=%q selects %s; Wayland requires FIFO", presentOverride, overrideLabel)
+	}
+	return ""
+}
+
+func checkWaylandProbeCompatibility(instAPI vkInstanceAPI, phys uintptr, driverID uint32, probeSurface uint64, s *vkABIScratch) (string, error) {
+	// Never call s.reset() here: enumerateDeviceCandidates holds handles allocated in s.
+	modes, err := enumerateWithRetry[uint32](s, "vkGetPhysicalDeviceSurfacePresentModesKHR", func(countAddr, itemsAddr uintptr) int32 {
+		return instAPI.getPhysicalDeviceSurfacePresentModesKHR(phys, probeSurface, countAddr, itemsAddr)
+	})
+	if err != nil {
+		return "", err
+	}
+	return validateWaylandPresentEnv(
+		driverID,
+		modes,
+		os.Getenv("MESA_VK_WSI_PRESENT_MODE"),
+		os.Getenv("MESA_VK_WSI_HEADLESS_SWAPCHAIN"),
+	), nil
+}
+
+func findSurfaceGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, gfxFamilies []uint32, surface uint64, probeTarget *platform.SurfaceTarget, s *vkABIScratch) (uint32, bool, error) {
 	supportedPtr, supportedAddr, err := allocStruct[uint32](s)
 	if err != nil {
 		return 0, false, err
 	}
 	for _, fam := range gfxFamilies {
+		if probeTarget != nil && probeTarget.Kind == platform.SurfaceWayland &&
+			instAPI.getPhysicalDeviceWaylandPresentationSupportKHR(phys, fam, probeTarget.WaylandDisplay) != vkTrue {
+			continue
+		}
 		*supportedPtr = 0
 		res := instAPI.getPhysicalDeviceSurfaceSupportKHR(phys, fam, surface, supportedAddr)
 		if res != vkSuccess {

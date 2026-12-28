@@ -202,6 +202,10 @@ type uiaCollectionContext struct {
 	container       *uiaNodeRecord
 	setSize         int
 	multiselectable bool
+	tablePlan       *axplan.TablePlan
+	inRow           bool
+	rowPos          axplan.CellPos
+	rowColSeq       *int
 }
 
 type uiaAnonEntry struct {
@@ -264,7 +268,11 @@ type uiaNodeRecord struct {
 	pat                    uiaPatternState
 	source                 *platform.AXNode
 	selContainer           *uiaNodeRecord
-	selectedCount          int
+	selectedItems          []*uiaNodeRecord
+	canSelectMultiple      bool
+	isScroller             bool
+	table                  *uiaTableState
+	gridItem               *uiaGridItemState
 	inflightFallbackIntent uiaPendingIntent
 	inflightFallbackGen    uint64
 
@@ -415,8 +423,37 @@ func uiaIsSelectableAriaRole(role string) bool {
 	}
 }
 
-func uiaIsPassthroughList(role string, parentCtx uiaCollectionContext) bool {
-	return parentCtx.kind.isTableLike() && role == "list"
+func uiaIsPassthroughList(src *platform.AXNode, parentCtx uiaCollectionContext) bool {
+	if !parentCtx.kind.isTableLike() || parentCtx.inRow || src.Role != "list" {
+		return false
+	}
+	if parentCtx.tablePlan != nil {
+		return src == parentCtx.tablePlan.DataList
+	}
+	return true
+}
+
+func uiaIsTablePassthroughWrapper(src *platform.AXNode, parentCtx uiaCollectionContext) bool {
+	if !parentCtx.kind.isTableLike() || parentCtx.inRow {
+		return false
+	}
+	if parentCtx.tablePlan != nil {
+		if src == parentCtx.tablePlan.DataList {
+			return true
+		}
+		_, ok := parentCtx.tablePlan.Wrappers[src]
+		return ok
+	}
+	switch src.Role {
+	case "list", "group", "scrollarea", "rowgroup":
+		return true
+	default:
+		return false
+	}
+}
+
+func uiaIsNonTablePassthroughWrapper(src *platform.AXNode, parentCtx uiaCollectionContext) bool {
+	return parentCtx.kind.isNonTableSelectContainer() && (src.Role == "group" || src.Role == "scrollarea")
 }
 
 func uiaIsDialogRole(role string) bool {
@@ -431,24 +468,31 @@ func uiaPositiveInt(p *int) int {
 }
 
 func uiaAdvanceCollection(src *platform.AXNode, parentCtx uiaCollectionContext) (next uiaCollectionContext, isNewContainer bool) {
-	if parentCtx.kind.isTableLike() {
-		switch src.Role {
-		case "list", "group", "scrollarea":
+	if parentCtx.kind.isTableLike() && !parentCtx.inRow {
+		if uiaIsTablePassthroughWrapper(src, parentCtx) {
 			next = parentCtx
 			next.multiselectable = next.multiselectable || src.Multiselectable
 			if n := uiaPositiveInt(src.Count); n > 0 {
 				next.setSize = n
 			}
 			return next, false
-		case "row":
+		}
+		if src.Role == "row" {
+			var rowPos axplan.CellPos
+			if parentCtx.tablePlan != nil {
+				rowPos = parentCtx.tablePlan.RowPos[src]
+			}
 			return uiaCollectionContext{
 				kind:            uiaCollTableRow,
 				container:       parentCtx.container,
 				multiselectable: parentCtx.multiselectable,
+				tablePlan:       parentCtx.tablePlan,
+				inRow:           true,
+				rowPos:          rowPos,
 			}, false
 		}
 	}
-	if parentCtx.kind.isNonTableSelectContainer() && (src.Role == "group" || src.Role == "scrollarea") {
+	if uiaIsNonTablePassthroughWrapper(src, parentCtx) {
 		next = parentCtx
 		next.multiselectable = next.multiselectable || src.Multiselectable
 		if n := uiaPositiveInt(src.Count); n > 0 {
@@ -463,10 +507,12 @@ func uiaAdvanceCollection(src *platform.AXNode, parentCtx uiaCollectionContext) 
 			multiselectable: parentCtx.multiselectable,
 		}, false
 	}
-	if uiaIsCollectionMemberRole(src.Role) || src.Role == "cell" || src.Role == "gridcell" || src.Role == "columnheader" {
+	if uiaIsCollectionMemberRole(src.Role) || axplan.IsTableCellRole(src.Role) {
 		return uiaCollectionContext{}, false
 	}
 	var kind uiaCollectionKind
+	var tablePlan *axplan.TablePlan
+	multi := src.Multiselectable
 	switch src.Role {
 	case "table":
 		kind = uiaCollTable
@@ -492,13 +538,27 @@ func uiaAdvanceCollection(src *platform.AXNode, parentCtx uiaCollectionContext) 
 	default:
 		return uiaCollectionContext{}, false
 	}
-	return uiaCollectionContext{kind: kind, setSize: uiaPositiveInt(src.Count), multiselectable: src.Multiselectable}, true
+	if kind.isTableLike() {
+		plan := axplan.PlanTable(src)
+		tablePlan = &plan
+		multi = multi || plan.DataListMultiselectable
+	}
+	return uiaCollectionContext{
+		kind:            kind,
+		setSize:         uiaPositiveInt(src.Count),
+		multiselectable: multi,
+		tablePlan:       tablePlan,
+	}, true
 }
 
 func uiaNextCollectionContext(src *platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext) uiaCollectionContext {
 	next, isNew := uiaAdvanceCollection(src, parentCtx)
 	if isNew {
 		next.container = parent
+	}
+	if next.inRow {
+		colSeq := 0
+		next.rowColSeq = &colSeq
 	}
 	return next
 }
@@ -638,7 +698,7 @@ func uiaResolveName(n *platform.AXNode) string {
 
 func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectionContext, offscreen bool) uiaNodeProps {
 	ct, known := uiaResolveControlType(src, isRoot, parentCtx)
-	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, uiaIsPassthroughList(src.Role, parentCtx))
+	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, uiaIsPassthroughList(src, parentCtx))
 
 	props := uiaNodeProps{
 		role:            src.Role,
@@ -802,13 +862,15 @@ func (p *uiaNodeProps) lookup(propID int32, pid int32, windowFocused, isFocusTar
 
 // uiaTree holds a window's semantic node index and plans StructureChanged events.
 type uiaTree struct {
-	nodes         map[uiaNodeKey]*uiaNodeRecord
-	root          *uiaNodeRecord
-	rootSourceID  string
-	focusKey      uiaNodeKey
-	nextRuntimeID int32
-	treeGen       uint64
-	hasContent    bool
+	nodes           map[uiaNodeKey]*uiaNodeRecord
+	root            *uiaNodeRecord
+	rootPatternMask uint32
+	rootSourceID    string
+	clientRect      uiaRectF
+	focusKey        uiaNodeKey
+	nextRuntimeID   int32
+	treeGen         uint64
+	hasContent      bool
 }
 
 func defaultUIARootProps() uiaNodeProps {
@@ -830,11 +892,40 @@ func newUIATree() uiaTree {
 		patternMask: uiaNodeRootMask,
 	}
 	return uiaTree{
-		nodes:         map[uiaNodeKey]*uiaNodeRecord{uiaRootKey: root},
-		root:          root,
-		focusKey:      uiaRootKey,
-		nextRuntimeID: 1,
+		nodes:           map[uiaNodeKey]*uiaNodeRecord{uiaRootKey: root},
+		root:            root,
+		rootPatternMask: uiaNodeRootMask,
+		focusKey:        uiaRootKey,
+		nextRuntimeID:   1,
 	}
+}
+
+func (t *uiaTree) hitTest(cx, cy float64) *uiaNodeRecord {
+	if t.root == nil || t.root.retired || !uiaFiniteFloat64(cx) || !uiaFiniteFloat64(cy) {
+		return nil
+	}
+	if !t.clientRect.empty() && !t.clientRect.contains(cx, cy) {
+		return nil
+	}
+	return uiaHitTestNode(t.root, cx, cy)
+}
+
+func uiaHitTestNode(rec *uiaNodeRecord, cx, cy float64) *uiaNodeRecord {
+	if rec == nil || rec.retired {
+		return nil
+	}
+	if rec.isScroller && !rec.clientBounds.contains(cx, cy) {
+		return nil
+	}
+	for _, child := range slices.Backward(rec.children) {
+		if hit := uiaHitTestNode(child, cx, cy); hit != nil {
+			return hit
+		}
+	}
+	if !rec.props.offscreen && rec.clientBounds.contains(cx, cy) {
+		return rec
+	}
+	return nil
 }
 
 func (t *uiaTree) allocNode(key uiaNodeKey) *uiaNodeRecord {
@@ -904,19 +995,31 @@ func uiaFindSibling(rec *uiaNodeRecord, delta int) *uiaNodeRecord {
 	return p.children[target]
 }
 
+type uiaGridMeta struct {
+	hasTable          bool
+	rowCount          int32
+	colCount          int32
+	hasGridItem       bool
+	row               int32
+	col               int32
+	hasSel            bool
+	canSelectMultiple bool
+	selectedCount     int
+}
+
 type uiaBuildState struct {
 	tree       *uiaTree
 	idCounts   map[string]int
 	seenBuild  map[*platform.AXNode]bool
 	clientRect uiaRectF
 
-	prevChildren      map[*uiaNodeRecord][]*uiaNodeRecord
-	prevParents       map[*uiaNodeRecord]*uiaNodeRecord
-	prevIsControl     map[*uiaNodeRecord]bool
-	prevProps         map[*uiaNodeRecord]uiaNodeProps
-	prevPat           map[*uiaNodeRecord]uiaPatternState
-	prevSelectedCount map[*uiaNodeRecord]int
-	prevAnon          map[*uiaNodeRecord][]uiaAnonEntry
+	prevChildren  map[*uiaNodeRecord][]*uiaNodeRecord
+	prevParents   map[*uiaNodeRecord]*uiaNodeRecord
+	prevIsControl map[*uiaNodeRecord]bool
+	prevProps     map[*uiaNodeRecord]uiaNodeProps
+	prevPat       map[*uiaNodeRecord]uiaPatternState
+	prevGridMeta  map[*uiaNodeRecord]uiaGridMeta
+	prevAnon      map[*uiaNodeRecord][]uiaAnonEntry
 
 	replaced      []*uiaNodeRecord
 	replacedSet   map[*uiaNodeRecord]bool
@@ -985,43 +1088,30 @@ func (s *uiaBuildState) capturePrevious() {
 		s.prevIsControl[rec] = rec.props.isControl
 		s.prevProps[rec] = rec.props
 		s.prevPat[rec] = rec.pat
-		s.prevSelectedCount[rec] = rec.selectedCount
+		meta := uiaGridMeta{
+			hasSel:            rec.patternMask&(1<<uiaSlotSelection) != 0,
+			canSelectMultiple: rec.canSelectMultiple,
+			selectedCount:     len(rec.selectedItems),
+		}
+		if rec.table != nil {
+			meta.hasTable = true
+			meta.rowCount = rec.table.rowCount
+			meta.colCount = rec.table.colCount
+		}
+		if rec.gridItem != nil {
+			meta.hasGridItem = true
+			meta.row = rec.gridItem.row
+			meta.col = rec.gridItem.col
+		}
+		s.prevGridMeta[rec] = meta
 		if len(rec.anonSig) > 0 {
 			s.prevAnon[rec] = slices.Clone(rec.anonSig)
 		}
 	}
 }
 
-type uiaClip struct {
-	rect   uiaRectF
-	active bool
-}
-
-func (s *uiaBuildState) computeGeom(src *platform.AXNode, isRoot bool, clip uiaClip, dx, dy float64) (clientBounds uiaRectF, offscreen bool, childClip uiaClip, childDX, childDY float64) {
-	raw := uiaRectF{x: float64(src.X), y: float64(src.Y), w: float64(src.W), h: float64(src.H)}
-	if isRoot && raw.empty() {
-		raw = s.clientRect
-	}
-	clipped := raw
-	if clip.active {
-		clipped = raw.intersect(clip.rect)
-	}
-	if clipped.empty() {
-		offscreen = true
-	} else {
-		clientBounds = uiaRectF{x: clipped.x + dx, y: clipped.y + dy, w: clipped.w, h: clipped.h}
-		if !s.clientRect.empty() && clientBounds.intersect(s.clientRect).empty() {
-			offscreen = true
-		}
-	}
-	if !src.Scroller {
-		return clientBounds, offscreen, clip, dx, dy
-	}
-	sx, sy := float64(src.ShiftX), float64(src.ShiftY)
-	if math.IsNaN(sx) || math.IsNaN(sy) || math.IsInf(sx, 0) || math.IsInf(sy, 0) || clipped.empty() {
-		return clientBounds, offscreen, uiaClip{active: true}, dx, dy
-	}
-	return clientBounds, offscreen, uiaClip{rect: uiaRectF{x: clipped.x - sx, y: clipped.y - sy, w: clipped.w, h: clipped.h}, active: true}, dx + sx, dy + sy
+func (s *uiaBuildState) computeGeom(src *platform.AXNode, isRoot bool, clip uiaClip, dx, dy float32) (clientBounds uiaRectF, offscreen bool, childClip uiaClip, childDX, childDY float32) {
+	return uiaComputeNodeGeom(src, isRoot, s.clientRect, clip, dx, dy)
 }
 
 func (s *uiaBuildState) markReplaced(old *uiaNodeRecord) {
@@ -1051,8 +1141,7 @@ func (s *uiaBuildState) claimChild(key uiaNodeKey, isAnon, anonChanged bool, new
 		old.treeGen = s.tree.treeGen
 		old.parent = parent
 		old.children = old.children[:0]
-		old.selContainer = nil
-		old.selectedCount = 0
+		uiaResetNodeSemanticLinks(old)
 		if prevP := s.prevParents[old]; prevP != nil && prevP != parent {
 			s.movedNodes = append(s.movedNodes, uiaMoveRecord{node: old, oldParent: prevP})
 		}
@@ -1065,7 +1154,53 @@ func (s *uiaBuildState) claimChild(key uiaNodeKey, isAnon, anonChanged bool, new
 	return rec
 }
 
-func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext, clip uiaClip, dx, dy float64, depth int) {
+func (s *uiaBuildState) recordTableCell(rec *uiaNodeRecord, childSrc *platform.AXNode, parentCtx uiaCollectionContext, cellPos axplan.CellPos) {
+	r32, c32 := int32(cellPos.Row), int32(cellPos.Col)
+	tbl := parentCtx.container.table
+	tbl.rowCount = max(tbl.rowCount, r32+1)
+	tbl.colCount = max(tbl.colCount, c32+1)
+	if tbl.cells == nil {
+		tbl.cells = make(map[uiaGridCoord]*uiaNodeRecord)
+	}
+	tbl.cells[uiaGridCoord{row: r32, col: c32}] = rec
+	isHeader := childSrc.Role == "columnheader"
+	rec.gridItem = &uiaGridItemState{table: parentCtx.container, row: r32, col: c32, isHeader: isHeader}
+	if !isHeader {
+		return
+	}
+	if parentCtx.tablePlan != nil {
+		if _, ok := parentCtx.tablePlan.ColumnHeaderIndices[childSrc]; !ok {
+			return
+		}
+	}
+	tbl.colHeaders = append(tbl.colHeaders, rec)
+	if tbl.colHeadersByCol == nil {
+		tbl.colHeadersByCol = make(map[int32][]*uiaNodeRecord)
+	}
+	tbl.colHeadersByCol[c32] = append(tbl.colHeadersByCol[c32], rec)
+}
+
+func (s *uiaBuildState) attachSelectionAndTable(rec *uiaNodeRecord, childSrc *platform.AXNode, parentCtx uiaCollectionContext, newMask uint32, cellPos axplan.CellPos, validCell bool) {
+	if parentCtx.container != nil && childSrc.Multiselectable &&
+		(uiaIsTablePassthroughWrapper(childSrc, parentCtx) || uiaIsNonTablePassthroughWrapper(childSrc, parentCtx)) {
+		parentCtx.container.canSelectMultiple = true
+	}
+	if newMask&(1<<uiaSlotSelection) != 0 {
+		rec.canSelectMultiple = rec.canSelectMultiple || childSrc.Multiselectable
+	}
+	if newMask&(1<<uiaSlotSelectionItem) != 0 && parentCtx.container != nil && uiaRoleMatchesCollectionContainer(childSrc.Role, parentCtx.kind) {
+		rec.selContainer = parentCtx.container
+		rec.pat.inMultiselectable = parentCtx.multiselectable
+		if rec.pat.isSelected() {
+			parentCtx.container.selectedItems = append(parentCtx.container.selectedItems, rec)
+		}
+	}
+	if validCell {
+		s.recordTableCell(rec, childSrc, parentCtx, cellPos)
+	}
+}
+
+func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext, clip uiaClip, dx, dy float32, depth int) {
 	if depth >= uiaMaxTreeDepth {
 		parent.anonSig = nil
 		return
@@ -1085,20 +1220,26 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 		key, isAnon := s.childKey(childSrc, parent, slot)
 		newCT, _ := uiaResolveControlType(childSrc, false, parentCtx)
 		newMask := uiaComputePatternMask(childSrc, false, parentCtx)
+		var cellPos axplan.CellPos
+		validCell := false
+		if parentCtx.inRow && parentCtx.container != nil && parentCtx.container.table != nil && axplan.IsTableCellRole(childSrc.Role) {
+			cellPos = axplan.NextCellPos(parentCtx.rowPos, childSrc, parentCtx.rowColSeq, 1, 1, nil)
+			validCell = cellPos.HasRow && cellPos.HasCol &&
+				cellPos.Row >= 0 && cellPos.Row < math.MaxInt32 &&
+				cellPos.Col >= 0 && cellPos.Col < math.MaxInt32
+			if validCell {
+				newMask |= (1 << uiaSlotGridItem) | (1 << uiaSlotTableItem)
+			}
+		}
 		rec := s.claimChild(key, isAnon, anonChanged, newCT, newMask, parent)
 		clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(childSrc, false, clip, dx, dy)
 		rec.clientBounds = clientBounds
+		rec.isScroller = childSrc.Scroller
 		rec.props = uiaBuildNodeProps(childSrc, false, parentCtx, offscreen)
 		rec.patternMask = newMask
 		rec.pat = uiaBuildPatternState(childSrc)
 		rec.source = childSrc
-		if newMask&(1<<uiaSlotSelectionItem) != 0 && parentCtx.container != nil && uiaRoleMatchesCollectionContainer(childSrc.Role, parentCtx.kind) {
-			rec.selContainer = parentCtx.container
-			rec.pat.inMultiselectable = parentCtx.multiselectable
-			if rec.pat.isSelected() {
-				parentCtx.container.selectedCount++
-			}
-		}
+		s.attachSelectionAndTable(rec, childSrc, parentCtx, newMask, cellPos, validCell)
 		if !s.newNodeSet[rec] && !s.invalidated[parent] && s.prevIsControl[rec] != rec.props.isControl {
 			s.invalidated[parent] = true
 		}
@@ -1108,14 +1249,34 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 		}
 		parent.children = append(parent.children, rec)
 		nextCtx := uiaNextCollectionContext(childSrc, rec, parentCtx)
+		if nextCtx.tablePlan != nil && nextCtx.container == rec {
+			rec.table = &uiaTableState{
+				rowCount: clampUIACount(nextCtx.tablePlan.RowCount),
+				colCount: clampUIACount(nextCtx.tablePlan.ColumnCount),
+			}
+			rec.canSelectMultiple = rec.canSelectMultiple || nextCtx.tablePlan.DataListMultiselectable
+		}
+		if nextCtx.inRow && nextCtx.container != nil && nextCtx.container.table != nil &&
+			nextCtx.rowPos.HasRow && nextCtx.rowPos.Row >= 0 && nextCtx.rowPos.Row < math.MaxInt32 {
+			nextCtx.container.table.rowCount = max(nextCtx.container.table.rowCount, int32(nextCtx.rowPos.Row)+1)
+		}
 		s.visitChildren(childSrc.Children, rec, nextCtx, nextClip, nextDX, nextDY, depth+1)
 	}
 }
 
-func uiaResetNodeLinks(rec *uiaNodeRecord) {
-	rec.source = nil
+func uiaResetNodeSemanticLinks(rec *uiaNodeRecord) {
 	rec.selContainer = nil
-	rec.selectedCount = 0
+	clear(rec.selectedItems)
+	rec.selectedItems = rec.selectedItems[:0]
+	rec.canSelectMultiple = false
+	rec.isScroller = false
+	rec.table = nil
+	rec.gridItem = nil
+}
+
+func uiaResetNodeLinks(rec *uiaNodeRecord) {
+	uiaResetNodeSemanticLinks(rec)
+	rec.source = nil
 	rec.inflightFallbackIntent = 0
 	rec.inflightFallbackGen = 0
 }
@@ -1260,7 +1421,7 @@ func (s *uiaBuildState) planEvents(retired []*uiaNodeRecord, promoteInvalidate, 
 		})
 	}
 	// 5. Post-DFS PropertyChanged and SelectionItem automation events after all
-	// selectedCount aggregates are final and structural events are queued.
+	// selectedItems and table aggregates are final and structural events are queued.
 	if hadContent {
 		events = s.appendValueAndSelectionEvents(events)
 	}
@@ -1293,7 +1454,7 @@ func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) [
 				prevPat := s.prevPat[rec]
 				prevSel = prevPat.isSelected()
 			}
-			if prevSel != rec.pat.isSelected() || s.prevSelectedCount[c] != c.selectedCount {
+			if prevSel != rec.pat.isSelected() || s.prevGridMeta[c].selectedCount != len(c.selectedItems) {
 				changedContainers[c] = true
 			}
 		}
@@ -1307,7 +1468,7 @@ func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) [
 			continue
 		}
 		prevPat := s.prevPat[rec]
-		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat)
+		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat, s.prevGridMeta[rec])
 		if rec.patternMask&(1<<uiaSlotSelectionItem) != 0 {
 			events = appendSelectionAutomationEvent(events, rec, prevPat.isSelected(), rec.pat.isSelected(), changedContainers[rec.selContainer])
 		}
@@ -1335,7 +1496,7 @@ func appendAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, eventID 
 	})
 }
 
-func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState) []uiaQueuedEvent {
+func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState, prevMeta uiaGridMeta) []uiaQueuedEvent {
 	newProps := rec.props
 	newPat := rec.pat
 	mask := rec.patternMask
@@ -1385,11 +1546,30 @@ func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps
 			events = appendPropChangedEvent(events, rec, uiaPropSelectionItemIsSelect, uiaBoolProp(prevSel), uiaBoolProp(newSel))
 		}
 	}
+	if mask&(1<<uiaSlotSelection) != 0 && prevMeta.hasSel && prevMeta.canSelectMultiple != rec.canSelectMultiple {
+		events = appendPropChangedEvent(events, rec, uiaPropSelectionCanSelectMultiple, uiaBoolProp(prevMeta.canSelectMultiple), uiaBoolProp(rec.canSelectMultiple))
+	}
+	if mask&(1<<uiaSlotGrid) != 0 && prevMeta.hasTable && rec.table != nil {
+		if prevMeta.rowCount != rec.table.rowCount {
+			events = appendPropChangedEvent(events, rec, uiaPropGridRowCount, uiaI4Prop(prevMeta.rowCount), uiaI4Prop(rec.table.rowCount))
+		}
+		if prevMeta.colCount != rec.table.colCount {
+			events = appendPropChangedEvent(events, rec, uiaPropGridColumnCount, uiaI4Prop(prevMeta.colCount), uiaI4Prop(rec.table.colCount))
+		}
+	}
+	if mask&(1<<uiaSlotGridItem) != 0 && prevMeta.hasGridItem && rec.gridItem != nil {
+		if prevMeta.row != rec.gridItem.row {
+			events = appendPropChangedEvent(events, rec, uiaPropGridItemRow, uiaI4Prop(prevMeta.row), uiaI4Prop(rec.gridItem.row))
+		}
+		if prevMeta.col != rec.gridItem.col {
+			events = appendPropChangedEvent(events, rec, uiaPropGridItemColumn, uiaI4Prop(prevMeta.col), uiaI4Prop(rec.gridItem.col))
+		}
+	}
 	return events
 }
 
 // appendSelectionAutomationEvent classifies SelectionItem automation events by
-// the container's final selected set: when selectedCount == 1, only the sole
+// the container's final selected set: when len(selectedItems) == 1, only the sole
 // final selected item emits ElementSelected and same-frame Added/Removed events
 // are suppressed regardless of Multiselectable.
 func appendSelectionAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, prevSel, newSel, containerChanged bool) []uiaQueuedEvent {
@@ -1400,7 +1580,7 @@ func appendSelectionAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord,
 		}
 		return events
 	}
-	switch c.selectedCount {
+	switch len(c.selectedItems) {
 	case 0:
 		if prevSel && !newSel {
 			return appendAutomationEvent(events, rec, uiaEventIDElementRemovedFromSelected)
@@ -1465,10 +1645,11 @@ func (t *uiaTree) clearSubtree() (retired []*uiaNodeRecord, events []uiaQueuedEv
 	t.root.anonSig = nil
 	t.root.clientBounds = uiaRectF{}
 	t.root.props = defaultUIARootProps()
-	t.root.patternMask = uiaNodeRootMask
+	t.root.patternMask = t.rootPatternMask
 	t.root.pat = uiaPatternState{}
 	uiaResetNodeLinks(t.root)
 	t.rootSourceID = ""
+	t.clientRect = uiaRectF{}
 	t.focusKey = uiaRootKey
 	t.hasContent = false
 	if hadContent {
@@ -1494,31 +1675,33 @@ func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promote
 	hadContent := t.hasContent
 	t.treeGen++
 	s := uiaBuildState{
-		tree:              t,
-		idCounts:          uiaScanUniqueIDs(root),
-		seenBuild:         map[*platform.AXNode]bool{root: true},
-		clientRect:        uiaRectF{w: max(0, clientW), h: max(0, clientH)},
-		prevChildren:      make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
-		prevParents:       make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
-		prevIsControl:     make(map[*uiaNodeRecord]bool, len(t.nodes)),
-		prevProps:         make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
-		prevPat:           make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
-		prevSelectedCount: make(map[*uiaNodeRecord]int, len(t.nodes)),
-		prevAnon:          make(map[*uiaNodeRecord][]uiaAnonEntry),
-		replacedSet:       make(map[*uiaNodeRecord]bool),
-		newNodeSet:        make(map[*uiaNodeRecord]bool),
-		invalidated:       make(map[*uiaNodeRecord]bool),
+		tree:          t,
+		idCounts:      uiaScanUniqueIDs(root),
+		seenBuild:     map[*platform.AXNode]bool{root: true},
+		clientRect:    uiaRectF{w: max(0, clientW), h: max(0, clientH)},
+		prevChildren:  make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
+		prevParents:   make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
+		prevIsControl: make(map[*uiaNodeRecord]bool, len(t.nodes)),
+		prevProps:     make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
+		prevPat:       make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
+		prevGridMeta:  make(map[*uiaNodeRecord]uiaGridMeta, len(t.nodes)),
+		prevAnon:      make(map[*uiaNodeRecord][]uiaAnonEntry),
+		replacedSet:   make(map[*uiaNodeRecord]bool),
+		newNodeSet:    make(map[*uiaNodeRecord]bool),
+		invalidated:   make(map[*uiaNodeRecord]bool),
 	}
 	s.capturePrevious()
 
 	t.rootSourceID = root.ID
+	t.clientRect = s.clientRect
 	t.root.treeGen = t.treeGen
 	t.root.children = t.root.children[:0]
 	uiaResetNodeLinks(t.root)
 	clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(root, true, uiaClip{}, 0, 0)
 	t.root.clientBounds = clientBounds
+	t.root.isScroller = root.Scroller
 	t.root.props = uiaBuildNodeProps(root, true, uiaCollectionContext{}, offscreen)
-	t.root.patternMask = uiaNodeRootMask
+	t.root.patternMask = t.rootPatternMask
 	t.root.pat = uiaBuildPatternState(root)
 	t.root.source = root
 	if root.Focused {

@@ -11,6 +11,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 // axState projects the semantic tree onto NSAccessibilityElement objects
@@ -36,8 +37,9 @@ type axState struct {
 	updateNeeded bool
 	posted       bool
 
-	installed bool
-	nodes     map[axKey]*axInfo // key -> published element
+	installed    bool
+	nodes        map[axKey]*axInfo // key -> published element
+	titleUIHosts map[axKey]struct{}
 	// top and topNodes are the content view's children: the nodes and
 	// what they were published as.
 	top         []axKid
@@ -95,6 +97,7 @@ type axInfo struct {
 	table            *axTableState
 	tablePos         axTablePos
 	ext              axExtAttrs
+	titleUI          axTitleUIState
 
 	// dx, dy offset the node's space and kdx, kdy its children's into
 	// window coordinates, which x and y are in: the sums of the ancestors'
@@ -151,8 +154,12 @@ type axActionTarget struct {
 	elemID        uint64
 	id            string
 	role          string
+	disabled      bool
+	readOnly      bool
+	busy          bool
 	editable      bool
 	secure        bool
+	modal         bool
 	multiline     bool
 	highlightable bool
 	actions       []string
@@ -504,6 +511,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	for _, r := range pub.removed {
 		w.retireAXTree(r.key, r.parentKey, pub)
 	}
+	w.resolveAXTitleUIElements(pub)
 	effectiveEl := w.resolveAXFocus(pub, prevFocusKey, prevFocusEl)
 	w.syncAXAppFocus(effectiveEl)
 	if effectiveEl != 0 && effectiveEl != prevFocusEl {
@@ -776,6 +784,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		focused, focusActiveID = tablePlan.focused, tablePlan.focusActiveID
 	}
 	inRegistry := syncAXRegistry(w, key, el, elemID, n, spec, existed, prev.inRegistry)
+	var titleUI axTitleUIState
+	if existed && prev.el == el {
+		titleUI.el = prev.titleUI.el
+		titleUI.appliedTitle = prev.titleUI.appliedTitle
+		titleUI.appliedDesc = prev.titleUI.appliedDesc
+	}
+	titleUI.targetID = singleTitleUITargetID(n)
+	titleUI.labelFromRelation = n.LabelFromRelation
 	*info = axInfo{
 		el: el, elemID: elemID, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
 		role: spec.role, subrole: spec.subrole, secure: n.Secure,
@@ -790,8 +806,16 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		dx: dx, dy: dy, kdx: kdx, kdy: kdy,
 		clip: clip, kclip: kclip, ctx: ctx, kctx: kctx,
 		collection: spec.collection, tablePos: tablePos, ext: spec.ext,
+		titleUI: titleUI,
 	}
-	syncAXElementAttrs(w, el, n, spec, ctx, prev, existed, info, pub.contentH)
+	manageTitleUI := info.titleUI.targetID != "" || info.titleUI.el != 0
+	if manageTitleUI {
+		if ax.titleUIHosts == nil {
+			ax.titleUIHosts = make(map[axKey]struct{})
+		}
+		ax.titleUIHosts[key] = struct{}{}
+	}
+	syncAXElementAttrs(w, el, n, spec, ctx, prev, existed, info, pub.contentH, manageTitleUI)
 	syncAXTablePosAttrs(el, n, ctx, tablePos, prev.tablePos, existed)
 	valueChanged := existed && axSemanticValueChanged(prev, n, spec)
 	if !existed || valueChanged {
@@ -870,7 +894,13 @@ func (w *window) retireAXTree(key, parentKey axKey, pub *axPublish) {
 }
 
 func (w *window) retireAX(key axKey, pub *axPublish) {
-	el := w.ax.nodes[key].el
+	info := w.ax.nodes[key]
+	el := info.el
+	if info.titleUI.el != 0 {
+		send(el, "setAccessibilityTitleUIElement:", objc.ID(0))
+		info.titleUI.el = 0
+	}
+	delete(w.ax.titleUIHosts, key)
 	axRegistry.Lock()
 	delete(axRegistry.m, el)
 	axRegistry.Unlock()
@@ -922,6 +952,15 @@ func (w *window) clearAX() {
 		return
 	}
 	withPool(func() {
+		// Phase 1: detach all titleUIElement bindings before retiring any element (Neon P2-1).
+		for key := range ax.titleUIHosts {
+			if info := ax.nodes[key]; info != nil && info.titleUI.el != 0 {
+				send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+				info.titleUI.el = 0
+			}
+		}
+		ax.titleUIHosts = nil
+		// Phase 2: retire and release all elements.
 		for key := range ax.nodes {
 			w.retireAX(key, nil)
 		}
@@ -953,11 +992,20 @@ func axRecordLive(r axRecord) bool {
 }
 
 func sameAXActionTarget(fp axActionTarget, n *platform.AXNode) bool {
-	return n != nil && !n.Disabled && n.ID == fp.id &&
-		n.Role == fp.role && n.Editable == fp.editable &&
-		n.Secure == fp.secure && n.Multiline == fp.multiline &&
-		n.HighlightableSuggestion == fp.highlightable &&
-		slices.Equal(n.Actions, fp.actions)
+	snap := platform.AXNode{
+		ID:                      fp.id,
+		Role:                    fp.role,
+		Disabled:                fp.disabled,
+		ReadOnly:                fp.readOnly,
+		Busy:                    fp.busy,
+		Secure:                  fp.secure,
+		Editable:                fp.editable,
+		Modal:                   fp.modal,
+		Multiline:               fp.multiline,
+		HighlightableSuggestion: fp.highlightable,
+		Actions:                 fp.actions,
+	}
+	return axplan.SameActionTarget(&snap, n)
 }
 
 func axActionAllowed(action string, n *platform.AXNode) bool {
@@ -974,42 +1022,102 @@ func axActionAllowed(action string, n *platform.AXNode) bool {
 	case "collapse":
 		return n.Expanded != nil && *n.Expanded && (hasAction(n, "expand") || hasAction(n, "collapse"))
 	case "set_value":
-		return hasAction(n, "set_value") && !n.Secure && !isTextInputRole(n.Role)
+		return n.ID != "" && n.Role != "progressbar" && axplan.CanAXSetValue(n)
 	default:
 		return false
 	}
 }
 
+const maxAXLookupDepth = 512
+
+// findAXNodeByID scans the entire tree iteratively and fails closed (returning
+// nil) if the tree exceeds maxAXLookupDepth, contains a cycle or duplicated
+// *platform.AXNode pointer, or contains more than one node matching id.
 func findAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
 	if root == nil || id == "" {
 		return nil
 	}
-	if root.ID == id {
-		return root
+	type frame struct {
+		node  *platform.AXNode
+		depth int
 	}
-	for _, child := range root.Children {
-		if found := findAXNodeByID(child, id); found != nil {
-			return found
+	stack := []frame{{node: root, depth: 1}}
+	seen := make(map[*platform.AXNode]struct{}, 16)
+	var found *platform.AXNode
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.depth > maxAXLookupDepth {
+			return nil
+		}
+		if _, dup := seen[cur.node]; dup {
+			return nil
+		}
+		seen[cur.node] = struct{}{}
+		if cur.node.ID == id {
+			if found != nil {
+				return nil
+			}
+			found = cur.node
+		}
+		nextDepth := cur.depth + 1
+		for _, child := range slices.Backward(cur.node.Children) {
+			if child != nil {
+				stack = append(stack, frame{node: child, depth: nextDepth})
+			}
 		}
 	}
-	return nil
+	return found
 }
 
-func (w *window) axActionLive(fp axActionTarget, action string) bool {
+func isAXRangeValueNode(n *platform.AXNode) bool {
+	return n != nil && (n.Role == "slider" || n.Role == "spinbutton" || axplan.IsRangedControl(n))
+}
+
+func (w *window) axLiveNode(fp axActionTarget, action string) (*platform.AXNode, bool) {
 	if !w.live() || !w.ax.active {
-		return false
+		return nil, false
 	}
 	info := w.ax.nodes[fp.key]
 	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
-		return false
+		return nil, false
 	}
-	if w.ax.updateNeeded {
-		staged := findAXNodeByID(w.ax.root, fp.id)
-		if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
-			return false
+	if !w.ax.updateNeeded {
+		return info.node, true
+	}
+	staged := findAXNodeByID(w.ax.root, fp.id)
+	if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
+		return nil, false
+	}
+	return staged, true
+}
+
+func (w *window) axActionLive(fp axActionTarget, action string) bool {
+	_, ok := w.axLiveNode(fp, action)
+	return ok
+}
+
+func (w *window) axSetValueTarget(fp axActionTarget, value string) (*platform.AXNode, bool) {
+	node, ok := w.axLiveNode(fp, "set_value")
+	if !ok {
+		return nil, false
+	}
+	if isAXRangeValueNode(node) {
+		if _, ok := axplan.ParseFiniteNumber(value); !ok {
+			return nil, false
 		}
 	}
-	return true
+	return node, true
+}
+
+func (w *window) axKnownFocusedFieldID(fp axActionTarget, liveNode *platform.AXNode) string {
+	if w.ime.drawn && w.ime.id != "" {
+		return w.ime.id
+	}
+	if liveNode != nil && liveNode.Focused && (axplan.IsTextFieldLike(liveNode) || liveNode.Role == "spinbutton") {
+		return fp.id
+	}
+	return ""
 }
 
 // axEnqueue never touches UI state; the action runs later on the UI thread
@@ -1032,14 +1140,26 @@ func axEnqueueValue(r axRecord, value string) {
 	if w == nil || w.app == nil {
 		return
 	}
+	a := w.app
 	fp := r.target
-	w.app.Post(func() {
-		if !w.axActionLive(fp, "set_value") {
+	a.Post(func() {
+		a.enterCallback()
+		defer a.leaveCallback()
+		vh, ok := w.h.(platform.AXValueHandler)
+		if !ok {
 			return
 		}
-		if vh, ok := w.h.(platform.AXValueHandler); ok {
-			vh.AXSetValue(fp.id, value)
+		liveNode, ok := w.axSetValueTarget(fp, value)
+		if !ok {
+			return
 		}
+		if axplan.TargetIsComposing(fp.id, w.h, w.axKnownFocusedFieldID(fp, liveNode)) {
+			return
+		}
+		if _, ok := w.axSetValueTarget(fp, value); !ok {
+			return
+		}
+		vh.AXSetValue(fp.id, value)
 	})
 }
 
@@ -1138,6 +1258,9 @@ func axValueArg(v objc.ID) (string, bool) {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return "", false
 		}
+		if f == 0 {
+			f = 0 // normalize -0.0 to "0"
+		}
 		return strconv.FormatFloat(f, 'g', -1, 64), true
 	}
 	return axStringArg(v)
@@ -1149,10 +1272,15 @@ func axSetValue(self objc.ID, _ objc.SEL, v objc.ID) {
 		return
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
-	if r.disabled || !r.hasSetValue {
+	if r.id == "" || r.disabled || r.ext.busy || !r.hasSetValue {
 		return
 	}
-	val, ok := axValueArg(v)
+	var val string
+	if axplan.IsTextFieldLike(&platform.AXNode{Role: r.target.role, Editable: r.target.editable}) {
+		val, ok = axStringArg(v)
+	} else {
+		val, ok = axValueArg(v)
+	}
 	if !ok {
 		return
 	}
@@ -1191,4 +1319,134 @@ func axSetFocused(self objc.ID, _ objc.SEL, focused bool) {
 func axIsFocused(self objc.ID, _ objc.SEL) bool {
 	r, _ := axLookup(self)
 	return r.focused
+}
+
+type axTitleUIState struct {
+	targetID          string
+	el                objc.ID
+	appliedTitle      string
+	appliedDesc       string
+	labelFromRelation bool
+}
+
+func singleTitleUITargetID(n *platform.AXNode) string {
+	if n == nil {
+		return ""
+	}
+	if !n.LabelFromRelation {
+		return ""
+	}
+	if len(n.LabelledByIDs) != 1 {
+		return ""
+	}
+	if n.Role == "statictext" {
+		return ""
+	}
+	if n.Role == "text" {
+		return ""
+	}
+	return n.LabelledByIDs[0]
+}
+
+func expectedTitleUILabel(info *axInfo) string {
+	if info == nil {
+		return ""
+	}
+	if info.title != "" {
+		return info.title
+	}
+	return info.desc
+}
+
+// axInfoCanServeTitleUI enforces AppKit's accessibilityTitleUIElement contract
+// via a strict positive allowlist: ONLY an AXStaticText element whose native
+// AXValue matches expectedLabel (with no conflicting AXTitle/AXDescription and
+// no chained relation) may serve as AXTitleUIElement.
+func axInfoCanServeTitleUI(target *axInfo, expectedLabel string) bool {
+	if expectedLabel == "" {
+		return false
+	}
+	if target == nil {
+		return false
+	}
+	if target.el == 0 {
+		return false
+	}
+	if target.titleUI.labelFromRelation {
+		return false
+	}
+	if target.titleUI.targetID != "" {
+		return false
+	}
+	if target.role != "AXStaticText" {
+		return false
+	}
+	if target.titleUI.appliedTitle != "" {
+		return false
+	}
+	if target.titleUI.appliedDesc != "" {
+		return false
+	}
+	if target.value == "" {
+		return false
+	}
+	return target.value == expectedLabel
+}
+
+func resolveAXTitleUIDecision(info, target *axInfo) (objc.ID, bool) {
+	if info == nil {
+		return 0, false
+	}
+	if info.el == 0 {
+		return 0, false
+	}
+	if info.titleUI.targetID == "" {
+		return 0, false
+	}
+	if !axInfoCanServeTitleUI(target, expectedTitleUILabel(info)) {
+		return 0, false
+	}
+	if target.el == info.el {
+		return 0, false
+	}
+	return target.el, true
+}
+
+func (w *window) resolveAXTitleUIElements(_ *axPublish) {
+	ax := &w.ax
+	// Pass 1: clean up retired nodes and hosts whose declaration became empty.
+	for key := range ax.titleUIHosts {
+		info := ax.nodes[key]
+		if info == nil {
+			delete(ax.titleUIHosts, key)
+			continue
+		}
+		if info.titleUI.targetID == "" {
+			if info.titleUI.el != 0 {
+				send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+				info.titleUI.el = 0
+			}
+			syncAXElementName(info, info.title, info.desc)
+			delete(ax.titleUIHosts, key)
+		}
+	}
+	// Pass 2: re-evaluate every retained host so targets that recover rebind
+	// automatically even when the host took the unchanged fast path.
+	for key := range ax.titleUIHosts {
+		info := ax.nodes[key]
+		target := ax.nodes[axKey{id: info.titleUI.targetID}]
+		if wantEl, ok := resolveAXTitleUIDecision(info, target); ok {
+			if info.titleUI.el != wantEl {
+				send(info.el, "setAccessibilityTitleUIElement:", wantEl)
+				info.titleUI.el = wantEl
+			}
+			syncAXElementName(info, "", "")
+			continue
+		}
+		if info.titleUI.el != 0 {
+			send(info.el, "setAccessibilityTitleUIElement:", objc.ID(0))
+			info.titleUI.el = 0
+		}
+		syncAXElementName(info, info.title, info.desc)
+	}
 }

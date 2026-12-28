@@ -1259,8 +1259,15 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.6",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "PARTIAL",
+      "verification_tests": [
+        "core.TestAsyncSilentCloseAbortWindowContextAtomicAndCancelByOwner",
+        "core.TestOutboundOpenURLOffUIShellFileAndF03CancelRecheck",
+        "core.TestNotificationTwoPhaseF03IconRecheckAsyncDismissAndIdentity",
+        "core.TestPermissionMatrixSyncSettingsAndCxSyncForwarding",
+        "core.TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles"
+      ],
+      "notes": "M1.6c-3b routes all outbound shell, Window.Share, notification, permission, and activation async platform callbacks through the unified App external-post UI pipeline (wrapPlatformDone/wrapPlatformPermDone/enqueuePlatformActivation); webview screenshot and real-window platform_handler callbacks remain for M1.7/M2."
     },
     {
       "id": "WO10-P1-overlay-modal-focus-and-blocked",

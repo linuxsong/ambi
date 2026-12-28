@@ -20,7 +20,7 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 		return
 	}
 	old := b.s
-	if b.gen != b.fs.gen || start < 0 || start > oldEnd || oldEnd > len(old) || start > newEnd || newEnd > len(s) ||
+	if b.gen != b.fs.gen.Load() || start < 0 || start > oldEnd || oldEnd > len(old) || start > newEnd || newEnd > len(s) ||
 		len(old)-oldEnd != len(s)-newEnd || old == "" || s == "" {
 		b.rebuildLocked(s, runs)
 		return
@@ -167,7 +167,7 @@ func (b *Blocks) SetOptions(opt LayoutOptions) {
 	if b.fs.closed {
 		return
 	}
-	if b.gen != b.fs.gen {
+	if b.gen != b.fs.gen.Load() {
 		b.opt = opt
 		b.rebuildLocked(b.s, b.runs)
 		return
@@ -194,7 +194,7 @@ func (b *Blocks) SetStyle(st Style) {
 	if b.fs.closed {
 		return
 	}
-	if st == b.st && b.gen == b.fs.gen {
+	if st == b.st && b.gen == b.fs.gen.Load() {
 		return
 	}
 	b.st = st
@@ -252,7 +252,7 @@ func (b *Blocks) editParagraphRange(start, oldEnd int, joinPrevCR bool) (i0, i1,
 func (b *Blocks) ExtractEditSpan(start, oldEnd int) (span *Blocks, headParas, tailParas int, ok bool) {
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
-	if b.fs.closed || b.gen != b.fs.gen || start < 0 || start > oldEnd || oldEnd > len(b.s) {
+	if b.fs.closed || b.gen != b.fs.gen.Load() || start < 0 || start > oldEnd || oldEnd > len(b.s) {
 		return nil, 0, 0, false
 	}
 	if b.s == "" {

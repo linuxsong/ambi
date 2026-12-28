@@ -193,6 +193,30 @@ int32_t abi_test_queue_present_khr(
     return -1000001004; // VK_ERROR_OUT_OF_DATE_KHR sentinel
 }
 
+int32_t abi_test_create_wayland_surface_khr(
+    void *inst,
+    const void *create_info,
+    const void *alloc,
+    uint64_t *out_surface) {
+    if (inst != abi_marker_dev || create_info != abi_marker_mem || alloc != NULL || out_surface == NULL) {
+        return -1;
+    }
+    *out_surface = UINT64_C(0x33445566778899aa);
+    last_wsi_probe_mask |= (1u << 3);
+    return 0;
+}
+
+uint32_t abi_test_get_physical_device_wayland_pres_support_khr(
+    void *phys,
+    uint32_t queue_family,
+    void *display) {
+    if (phys != abi_marker_dev || queue_family != UINT32_C(0x05060708) || display != abi_marker_img) {
+        return 0;
+    }
+    last_wsi_probe_mask |= (1u << 4);
+    return 1;
+}
+
 uint32_t abi_test_wsi_probe_mask(void) {
     return last_wsi_probe_mask;
 }

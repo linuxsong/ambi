@@ -1965,7 +1965,10 @@ function testRealTimerSubprocess() {
 }
 
 function findBalancedBlock(src, anchorIdx, anchorLen) {
-  const openIdx = src.indexOf("{", anchorIdx);
+  const openIdx =
+    anchorLen > 0 && src[anchorIdx + anchorLen - 1] === "{"
+      ? anchorIdx + anchorLen - 1
+      : src.indexOf("{", anchorIdx);
   assert.ok(openIdx >= 0 && openIdx <= anchorIdx + anchorLen + 4, `no opening brace for scope at ${anchorIdx}`);
   let depth = 0;
   for (let i = openIdx; i < src.length; i += 1) {
@@ -2054,6 +2057,8 @@ function assertHit(scriptCov, fileSource, label, snippet, scopeAnchor, innerTarg
   return minCount;
 }
 
+const useExternalV8Cov = Boolean(process.env.NODE_V8_COVERAGE);
+
 async function testAssertHitRejectsDeadInnerBranch() {
   const src = `function synthetic(flag) { if (flag) { return 1; } return null; }`;
   const fakeCov = {
@@ -2069,6 +2074,7 @@ async function testAssertHitRejectsDeadInnerBranch() {
     /D3612 coverage miss/,
   );
 
+  if (useExternalV8Cov) return;
   const deadSrc = `export function liveDead(flag) { if (flag) { return 1; } return null; }\n`;
   const deadURL = "data:text/javascript;base64," + Buffer.from(deadSrc).toString("base64");
   const session = new inspector.Session();
@@ -3187,136 +3193,6 @@ async function testAriaLayerAndFocusArbiter4A1(hostMod, workerMod) {
   const { createHostController } = hostMod;
   const { createWorkerRuntime } = workerMod;
 
-  // Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
-  function makeRichEl(tag, ownerDoc) {
-    const attrs = new Map();
-    const children = [];
-    const childNodes = [];
-    const target = makeFakeTarget();
-    const setOrderLog = [];
-    let minV = "";
-    let maxV = "";
-    let stepV = "";
-    let valV = "";
-    const el = {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      nodeName: tag.toUpperCase(),
-      type: "",
-      id: "",
-      className: "",
-      hidden: false,
-      inert: false,
-      tabIndex: 0,
-      textContent: "",
-      style: {},
-      parentNode: null,
-      children,
-      childNodes,
-      removed: false,
-      focused: false,
-      isConnected: true,
-      _setOrder: setOrderLog,
-      get firstChild() { return childNodes[0] ?? null; },
-      get nextSibling() {
-        if (!el.parentNode) return null;
-        const idx = el.parentNode.childNodes.indexOf(el);
-        return idx >= 0 ? (el.parentNode.childNodes[idx + 1] ?? null) : null;
-      },
-      get min() { return minV; },
-      set min(v) { minV = String(v); setOrderLog.push("min"); },
-      get max() { return maxV; },
-      set max(v) { maxV = String(v); setOrderLog.push("max"); },
-      get step() { return stepV; },
-      set step(v) { stepV = String(v); setOrderLog.push("step:" + v); },
-      get value() { return valV; },
-      set value(v) { valV = String(v); setOrderLog.push("value"); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.get(k); },
-      removeAttribute(k) { attrs.delete(k); },
-      hasAttribute(k) { return attrs.has(k); },
-      appendChild(child) {
-        if (child.parentNode && child.parentNode !== el) {
-          child.parentNode.removeChild(child);
-        }
-        const nIdx = childNodes.indexOf(child);
-        if (nIdx >= 0) childNodes.splice(nIdx, 1);
-        childNodes.push(child);
-        if (child.nodeType === 1) {
-          const idx = children.indexOf(child);
-          if (idx >= 0) children.splice(idx, 1);
-          children.push(child);
-        }
-        child.parentNode = el;
-        child.isConnected = el.isConnected;
-        return child;
-      },
-      insertBefore(child, ref) {
-        if (child.parentNode) {
-          child.parentNode.removeChild(child);
-        }
-        const nRefIdx = ref ? childNodes.indexOf(ref) : -1;
-        if (nRefIdx >= 0) childNodes.splice(nRefIdx, 0, child);
-        else childNodes.push(child);
-        if (child.nodeType === 1) {
-          const refElIdx = ref && ref.nodeType === 1 ? children.indexOf(ref) : -1;
-          if (refElIdx >= 0) children.splice(refElIdx, 0, child);
-          else children.push(child);
-        }
-        child.parentNode = el;
-        child.isConnected = el.isConnected;
-        return child;
-      },
-      removeChild(child) {
-        const nIdx = childNodes.indexOf(child);
-        if (nIdx >= 0) childNodes.splice(nIdx, 1);
-        if (child.nodeType === 1) {
-          const idx = children.indexOf(child);
-          if (idx >= 0) children.splice(idx, 1);
-        }
-        if (child.parentNode === el) child.parentNode = null;
-        child.isConnected = false;
-        return child;
-      },
-      replaceWith(next) {
-        if (el.parentNode) {
-          el.parentNode.insertBefore(next, el);
-          el.parentNode.removeChild(el);
-        }
-        el.removed = true;
-      },
-      remove() {
-        if (el.parentNode) el.parentNode.removeChild(el);
-        el.removed = true;
-        el.isConnected = false;
-      },
-      focus() {
-        el.focused = true;
-        if (ownerDoc) ownerDoc.activeElement = el;
-      },
-      getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
-      transferControlToOffscreen() { return { __offscreen: true }; },
-      addEventListener: target.addEventListener.bind(target),
-      emit: target.emit.bind(target),
-      listenerCount: target.listenerCount.bind(target),
-    };
-    return el;
-  }
-
-  function makeTextNode(text) {
-    const tn = {
-      nodeType: 3,
-      nodeValue: String(text),
-      parentNode: null,
-      isConnected: true,
-      remove() {
-        if (tn.parentNode) tn.parentNode.removeChild(tn);
-        tn.isConnected = false;
-      },
-    };
-    return tn;
-  }
-
   let docFocused = true;
   const winTarget = makeFakeTarget();
   const docTarget = makeFakeTarget();
@@ -4312,6 +4188,780 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   cCtrl.finalize(0, "");
 }
 
+// Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
+function makeRichEl(tag, ownerDoc) {
+  const attrs = new Map();
+  const children = [];
+  const childNodes = [];
+  const target = makeFakeTarget();
+  const setOrderLog = [];
+  let minV = "";
+  let maxV = "";
+  let stepV = "";
+  let valV = "";
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    nodeName: tag.toUpperCase(),
+    type: "",
+    id: "",
+    className: "",
+    hidden: false,
+    inert: false,
+    tabIndex: 0,
+    textContent: "",
+    style: {},
+    parentNode: null,
+    children,
+    childNodes,
+    removed: false,
+    focused: false,
+    isConnected: true,
+    _setOrder: setOrderLog,
+    get firstChild() { return childNodes[0] ?? null; },
+    get nextSibling() {
+      if (!el.parentNode) return null;
+      const idx = el.parentNode.childNodes.indexOf(el);
+      return idx >= 0 ? (el.parentNode.childNodes[idx + 1] ?? null) : null;
+    },
+    get min() { return minV; },
+    set min(v) { minV = String(v); setOrderLog.push("min"); },
+    get max() { return maxV; },
+    set max(v) { maxV = String(v); setOrderLog.push("max"); },
+    get step() { return stepV; },
+    set step(v) { stepV = String(v); setOrderLog.push("step:" + v); },
+    get value() { return valV; },
+    set value(v) { valV = String(v); setOrderLog.push("value"); },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode !== el) {
+        child.parentNode.removeChild(child);
+      }
+      const nIdx = childNodes.indexOf(child);
+      if (nIdx >= 0) childNodes.splice(nIdx, 1);
+      childNodes.push(child);
+      if (child.nodeType === 1) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        children.push(child);
+      }
+      child.parentNode = el;
+      child.isConnected = el.isConnected;
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) {
+        child.parentNode.removeChild(child);
+      }
+      const nRefIdx = ref ? childNodes.indexOf(ref) : -1;
+      if (nRefIdx >= 0) childNodes.splice(nRefIdx, 0, child);
+      else childNodes.push(child);
+      if (child.nodeType === 1) {
+        const refElIdx = ref && ref.nodeType === 1 ? children.indexOf(ref) : -1;
+        if (refElIdx >= 0) children.splice(refElIdx, 0, child);
+        else children.push(child);
+      }
+      child.parentNode = el;
+      child.isConnected = el.isConnected;
+      return child;
+    },
+    removeChild(child) {
+      const nIdx = childNodes.indexOf(child);
+      if (nIdx >= 0) childNodes.splice(nIdx, 1);
+      if (child.nodeType === 1) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+      }
+      if (child.parentNode === el) child.parentNode = null;
+      child.isConnected = false;
+      return child;
+    },
+    replaceWith(next) {
+      if (el.parentNode) {
+        el.parentNode.insertBefore(next, el);
+        el.parentNode.removeChild(el);
+      }
+      el.removed = true;
+    },
+    remove() {
+      if (el.parentNode) el.parentNode.removeChild(el);
+      el.removed = true;
+      el.isConnected = false;
+    },
+    focus() {
+      el.focused = true;
+      if (ownerDoc) ownerDoc.activeElement = el;
+    },
+    getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
+    transferControlToOffscreen() { return { __offscreen: true }; },
+    addEventListener: target.addEventListener.bind(target),
+    emit: target.emit.bind(target),
+    listenerCount: target.listenerCount.bind(target),
+  };
+  return el;
+}
+
+function makeTextNode(text) {
+  const tn = {
+    nodeType: 3,
+    nodeValue: String(text),
+    parentNode: null,
+    isConnected: true,
+    remove() {
+      if (tn.parentNode) tn.parentNode.removeChild(tn);
+      tn.isConnected = false;
+    },
+  };
+  return tn;
+}
+
+async function testHostRelationProjection(mod) {
+  const { createHostController } = mod;
+  const winT = makeFakeTarget();
+  const docT = makeFakeTarget();
+  const body = makeRichEl("body");
+  const canvas = makeRichEl("canvas");
+  body.appendChild(canvas);
+  let workerRef = null;
+  const doc = {
+    body,
+    activeElement: canvas,
+    visibilityState: "visible",
+    hasFocus: () => true,
+    addEventListener: docT.addEventListener.bind(docT),
+    createTextNode: makeTextNode,
+    createElement(tag) {
+      const el = makeRichEl(tag);
+      el.focus = () => { el.focused = true; doc.activeElement = el; };
+      return el;
+    },
+  };
+  canvas.focus = () => { canvas.focused = true; doc.activeElement = canvas; };
+  const ctrl = createHostController({
+    win: { innerWidth: 640, innerHeight: 480, devicePixelRatio: 1, matchMedia: () => null, addEventListener: winT.addEventListener.bind(winT) },
+    doc, canvas, container: body, isMac: false, forceTextarea: true, createResizeObserver: null,
+    createWorker: () => {
+      workerRef = { onmessage: null, onerror: null, postMessage() {}, terminate() {} };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  body.children.find((e) => e.className === "ambi-ax-sentinel").emit("click", {});
+  const ariaLayer = body.children.find((e) => e.className === "ambi-aria-layer");
+  assert.ok(ariaLayer, "missing ariaLayer for relation projection test");
+
+  // Step 1: non-array omitted fields + array relation IDs write aria-labelledby/aria-describedby.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 1, fullReset: true, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 0,
+      upserts: [
+        { id: 2, parentID: 0, tag: "div", role: "", text: "Username", winX: 0, winY: 0, w: 40, h: 16, actionEpoch: 0, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 3, parentID: 0, tag: "div", role: "", text: "Required", winX: 0, winY: 20, w: 40, h: 16, actionEpoch: 0, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  const el2 = ariaLayer.children[0];
+  const el3 = ariaLayer.children[1];
+  const el10 = ariaLayer.children[2];
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(el10.getAttribute("aria-describedby"), el3.id);
+
+  // Step 2: editHost mirrors relation attrs & suppressPlaceholder clears placeholder attrs.
+  workerRef.onmessage({
+    data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, textBridgeNodeID: 10, textBridgeLinkSeq: 1, x: 0, y: 40, w: 120, h: 24, caretX: 0, caretY: 40, caretH: 18 },
+  });
+  const editHost = body.children.find((e) => e.tagName === "TEXTAREA" || e.tagName === "INPUT");
+  assert.ok(editHost, "missing editHost in relation projection test");
+  assert.equal(editHost.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(editHost.getAttribute("aria-describedby"), el3.id);
+  assert.equal(el10.hasAttribute("aria-labelledby"), false);
+  assert.equal(el10.hasAttribute("aria-describedby"), false);
+
+  // Dynamic clear on linked editHost removes mirrored relation attrs.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 2, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 10, textBridgeLinkSeq: 1,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(editHost.hasAttribute("aria-labelledby"), false);
+  assert.equal(editHost.hasAttribute("aria-describedby"), false);
+
+  // Re-bind then deactivate editHost -> clearHostMirror clears host, restorePlaceholder restores el10.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 3, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 10, textBridgeLinkSeq: 1,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(editHost.getAttribute("aria-labelledby"), el2.id);
+  workerRef.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 2, textBridgeNodeID: 0, textBridgeLinkSeq: 2, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(editHost.hasAttribute("aria-labelledby"), false);
+  assert.equal(editHost.hasAttribute("aria-describedby"), false);
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  assert.equal(el10.getAttribute("aria-describedby"), el3.id);
+
+  // Step 3: empty arrays clear attrs; role="none" strips all 5 relation attrs via clearRelationAttrs.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 4, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(el10.hasAttribute("aria-labelledby"), false);
+  assert.equal(el10.hasAttribute("aria-describedby"), false);
+
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 5, fullReset: false, focusNodeID: 10, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "textbox", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: true, attrs: {}, childIDs: [2], ownsIDs: [2], controlsIDs: [2], activeDescID: 2, labelledByIDs: [2], describedByIDs: [3] },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(el10.getAttribute("aria-labelledby"), el2.id);
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 6, fullReset: false, focusNodeID: 0, modalNodeID: 0,
+      textBridgeNodeID: 0, textBridgeLinkSeq: 2,
+      upserts: [
+        { id: 10, parentID: 0, tag: "div", role: "none", text: "", winX: 0, winY: 40, w: 120, h: 24, actionEpoch: 1, focusable: false, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0, labelledByIDs: [], describedByIDs: [] },
+      ],
+      removes: [],
+    },
+  });
+  for (const attr of ["aria-owns", "aria-controls", "aria-activedescendant", "aria-labelledby", "aria-describedby"]) {
+    assert.equal(el10.hasAttribute(attr), false, `role=none kept ${attr}`);
+  }
+  ctrl.finalize(0, "");
+}
+
+async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
+  const { resolveBundleAssets, DEFAULT_BUNDLE_ASSETS, createHostController } = hostMod;
+  const {
+    normalizeWorkerAssets,
+    createWasmBootstrapGate,
+    compileWasmInWorker,
+    bootWorkerRuntime,
+    createWorkerRuntime,
+  } = workerMod;
+
+  // Minimal valid WebAssembly module (magic + version 1).
+  const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const realModule = await WebAssembly.compile(minimalWasm);
+
+  // 1. resolveBundleAssets: valid, partial fallback, malformed JSON, traversal/absolute URLs, frozen.
+  assert.deepEqual(resolveBundleAssets(null), DEFAULT_BUNDLE_ASSETS);
+  assert.deepEqual(resolveBundleAssets({}), DEFAULT_BUNDLE_ASSETS);
+  assert.equal(Object.isFrozen(resolveBundleAssets(null)), true);
+  const makeAssetDoc = (text) => ({ getElementById: (id) => (id === "ambi-bundle-assets" ? { textContent: text } : null) });
+  assert.deepEqual(resolveBundleAssets(makeAssetDoc("{bad")), DEFAULT_BUNDLE_ASSETS);
+  assert.deepEqual(resolveBundleAssets(makeAssetDoc("[]")), DEFAULT_BUNDLE_ASSETS);
+  assert.deepEqual(
+    resolveBundleAssets(makeAssetDoc(JSON.stringify({
+      worker: "./worker.0123456789abcdef.mjs",
+      gpuExecutor: "./../evil.mjs",
+      webgl2Executor: "https://evil.example/gl2.mjs",
+      webgl2Shaders: "./sub/shaders.mjs",
+      wasmExec: "./foo..bar.js",
+      appWasm: "./app.fedcba9876543210.wasm",
+    }))),
+    {
+      worker: "./worker.0123456789abcdef.mjs",
+      gpuExecutor: "./gpu_executor.mjs",
+      webgl2Executor: "./webgl2_executor.mjs",
+      webgl2Shaders: "./webgl2_shaders_gen.mjs",
+      wasmExec: "./wasm_exec.js",
+      appWasm: "./app.fedcba9876543210.wasm",
+    },
+  );
+
+  // 2. Host with win present and NO win.fetch must NOT fall back to globalThis.fetch.
+  const origGlobalFetch = globalThis.fetch;
+  globalThis.fetch = () => {
+    throw new Error("globalThis.fetch must not be called when env.win lacks win.fetch");
+  };
+  try {
+    const postedNoFetch = [];
+    const seenWorkerURLs = [];
+    const ctrlNoFetch = createHostController({
+      win: { innerWidth: 640, innerHeight: 480, devicePixelRatio: 1, matchMedia: () => null, addEventListener() {} },
+      doc: {
+        body: makeFakeElement("body"),
+        visibilityState: "visible",
+        hasFocus: () => true,
+        createElement: makeFakeElement,
+        getElementById: (id) => (id === "ambi-bundle-assets" ? { textContent: JSON.stringify({ worker: "./worker.aaaaaaaaaaaaaaaa.mjs", appWasm: "./app.bbbbbbbbbbbbbbbb.wasm" }) } : null),
+      },
+      baseURL: "http://127.0.0.1:9999/",
+      createResizeObserver: null,
+      createWorker: (url) => {
+        seenWorkerURLs.push(url);
+        return { onmessage: null, onerror: null, postMessage: (m) => postedNoFetch.push(m), terminate() {} };
+      },
+    });
+    ctrlNoFetch.start();
+    assert.deepEqual(seenWorkerURLs, ["http://127.0.0.1:9999/worker.aaaaaaaaaaaaaaaa.mjs"]);
+    assert.equal(postedNoFetch.length, 1);
+    assert.equal(postedNoFetch[0].wasmPrecompile, false);
+    assert.equal(ctrlNoFetch.getState().wasmBootPhase, "fallback-worker");
+    ctrlNoFetch.finalize(0, "");
+    assert.equal(ctrlNoFetch.getState().wasmBootPhase, "fallback-worker");
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+  }
+
+  // 3. Helper to build minimal host harness with win.fetch and controllable WebAssembly.compileStreaming.
+  function makeHostHarness({ search = "", fetchFn, compileStreamingFn, postHook, terminateFn }) {
+    const posted = [];
+    const workerURLs = [];
+    const terminated = [];
+    const workerObj = {
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) {
+        if (postHook) postHook(msg, workerObj);
+        posted.push(msg);
+      },
+      terminate() {
+        if (terminateFn) terminateFn();
+      },
+    };
+    const win = {
+      innerWidth: 661,
+      innerHeight: 480,
+      devicePixelRatio: 1,
+      location: { href: "http://127.0.0.1:8080/" + search, search },
+      matchMedia: () => null,
+      addEventListener() {},
+      fetch: fetchFn,
+    };
+    const doc = {
+      body: makeFakeElement("body"),
+      baseURI: "http://127.0.0.1:8080/",
+      visibilityState: "visible",
+      hasFocus: () => true,
+      createElement: makeFakeElement,
+      getElementById: (id) => (id === "ambi-bundle-assets" ? {
+        textContent: JSON.stringify({
+          worker: "./worker.1111111111111111.mjs",
+          gpuExecutor: "./gpu_executor.2222222222222222.mjs",
+          webgl2Executor: "./webgl2_executor.3333333333333333.mjs",
+          webgl2Shaders: "./webgl2_shaders_gen.4444444444444444.mjs",
+          wasmExec: "./wasm_exec.5555555555555555.js",
+          appWasm: "./app.6666666666666666.wasm",
+        }),
+      } : null),
+    };
+    const ctrl = createHostController({
+      win,
+      doc,
+      createResizeObserver: null,
+      WebAssembly: { compileStreaming: compileStreamingFn },
+      onTerminated: (ev) => terminated.push(ev),
+      createWorker: (url) => {
+        workerURLs.push(url);
+        return workerObj;
+      },
+    });
+    return { ctrl, posted, workerURLs, terminated, win, workerObj };
+  }
+
+  // 3a. Happy path: same-tick fetch bound to win, forceWebGL2 parsed from search, wasmReady sent.
+  let boundThisOK = false;
+  let capturedFetchArgs = null;
+  const hOK = makeHostHarness({
+    search: "?backend=webgl2",
+    fetchFn(url, opts) {
+      boundThisOK = this === hOK.win;
+      capturedFetchArgs = { url, opts };
+      return Promise.resolve({ ok: true, status: 200 });
+    },
+    compileStreamingFn: async (respPromise) => {
+      await respPromise;
+      return realModule;
+    },
+  });
+  hOK.ctrl.start();
+  assert.equal(boundThisOK, true);
+  assert.deepEqual(hOK.workerURLs, ["http://127.0.0.1:8080/worker.1111111111111111.mjs"]);
+  assert.equal(capturedFetchArgs.url, "http://127.0.0.1:8080/app.6666666666666666.wasm");
+  assert.equal(capturedFetchArgs.opts.mode, "no-cors");
+  assert.equal(capturedFetchArgs.opts.credentials, "include");
+  assert.equal(hOK.posted[0].forceWebGL2, true);
+  assert.equal(hOK.posted[0].wasmPrecompile, true);
+  assert.equal(hOK.ctrl.getState().wasmBootPhase, "loading");
+  await flushMicrotasks(8);
+  assert.equal(hOK.ctrl.getState().wasmBootPhase, "ready");
+  assert.equal(hOK.posted[1].type, "wasmReady");
+  assert.equal(hOK.posted[1].module, realModule);
+  hOK.ctrl.finalize(0, "");
+  assert.equal(hOK.ctrl.getState().wasmBootPhase, "ready");
+
+  // 3b. postMessage(wasmReady) throws DataCloneError -> fallback-worker + wasmFallback.
+  const hClone = makeHostHarness({
+    fetchFn: () => Promise.resolve({ ok: true, status: 200 }),
+    compileStreamingFn: async (p) => { await p; return realModule; },
+    postHook(msg) {
+      if (msg.type === "wasmReady") {
+        throw Object.assign(new Error("cannot clone module"), { name: "DataCloneError" });
+      }
+    },
+  });
+  hClone.ctrl.start();
+  await flushMicrotasks(8);
+  assert.equal(hClone.ctrl.getState().wasmBootPhase, "fallback-worker");
+  assert.equal(hClone.posted[1].type, "wasmFallback");
+  hClone.ctrl.finalize(0, "");
+
+  // 3c. postMessage(wasmReady) and postMessage(wasmFallback) both throw -> failed + finalize(1).
+  const hCloneFail = makeHostHarness({
+    fetchFn: () => Promise.resolve({ ok: true, status: 200 }),
+    compileStreamingFn: async (p) => { await p; return realModule; },
+    postHook(msg) {
+      if (msg.type === "wasmReady") throw new Error("clone fail");
+      if (msg.type === "wasmFallback") throw new Error("fallback post fail");
+    },
+  });
+  hCloneFail.ctrl.start();
+  await flushMicrotasks(8);
+  assert.equal(hCloneFail.ctrl.getState().wasmBootPhase, "failed");
+  assert.equal(hCloneFail.terminated.length, 1);
+  assert.equal(hCloneFail.terminated[0].code, 1);
+  assert.match(hCloneFail.terminated[0].error, /fallback post fail/);
+
+  // 3d. compileStreaming rejects (including HTTP 404) -> failed + wasmError; respPromise rejection swallowed.
+  const h404 = makeHostHarness({
+    fetchFn: () => Promise.resolve({ ok: false, status: 404 }),
+    compileStreamingFn: async (p) => { await p; return realModule; },
+  });
+  h404.ctrl.start();
+  await flushMicrotasks(8);
+  assert.equal(h404.ctrl.getState().wasmBootPhase, "failed");
+  assert.equal(h404.posted[1].type, "wasmError");
+  assert.match(h404.posted[1].error, /HTTP 404/);
+  h404.ctrl.finalize(1, "done");
+
+  // 3e. Synchronous fetch throw + throwing wasmError postMessage -> finalize(1, errText).
+  const hSyncFetchErr = makeHostHarness({
+    fetchFn: () => { throw new Error("sync fetch boom"); },
+    compileStreamingFn: async () => realModule,
+    postHook(msg) {
+      if (msg.type === "wasmError") throw new Error("worker dead");
+    },
+  });
+  hSyncFetchErr.ctrl.start();
+  assert.equal(hSyncFetchErr.ctrl.getState().wasmBootPhase, "failed");
+  assert.equal(hSyncFetchErr.terminated.length, 1);
+  assert.match(hSyncFetchErr.terminated[0].error, /sync fetch boom/);
+
+  // 3f. Synchronous compileStreaming throw -> failed + wasmError.
+  const hSyncCompileErr = makeHostHarness({
+    fetchFn: () => Promise.reject(new Error("network fail")),
+    compileStreamingFn: () => { throw new Error("sync compile boom"); },
+  });
+  hSyncCompileErr.ctrl.start();
+  await flushMicrotasks(4);
+  assert.equal(hSyncCompileErr.ctrl.getState().wasmBootPhase, "failed");
+  assert.equal(hSyncCompileErr.posted[1].type, "wasmError");
+  assert.match(hSyncCompileErr.posted[1].error, /sync compile boom/);
+  hSyncCompileErr.ctrl.finalize(1, "done");
+
+  // 3g. finalize() while loading transitions to aborted and fires AbortSignal.
+  let abortSignal = null;
+  let rejectPendingFetch = null;
+  const hAbort = makeHostHarness({
+    fetchFn: (_url, opts) => new Promise((_resolve, reject) => {
+      abortSignal = opts.signal;
+      rejectPendingFetch = reject;
+    }),
+    compileStreamingFn: async (p) => { await p; return realModule; },
+  });
+  hAbort.ctrl.start();
+  assert.equal(hAbort.ctrl.getState().wasmBootPhase, "loading");
+  hAbort.ctrl.finalize(0, "cancel");
+  assert.equal(hAbort.ctrl.getState().wasmBootPhase, "aborted");
+  assert.equal(abortSignal.aborted, true);
+  rejectPendingFetch(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  await flushMicrotasks(6);
+  assert.equal(hAbort.posted.length, 1);
+
+  // 4. normalizeWorkerAssets validates relative safe paths and resolves against baseURL.
+  assert.deepEqual(
+    normalizeWorkerAssets(
+      { gpuExecutor: "./gpu_executor.aaaaaaaaaaaaaaaa.mjs", appWasm: "../bad.wasm" },
+      "http://127.0.0.1:8080/worker.mjs",
+    ),
+    {
+      gpuExecutor: "http://127.0.0.1:8080/gpu_executor.aaaaaaaaaaaaaaaa.mjs",
+      webgl2Executor: "http://127.0.0.1:8080/webgl2_executor.mjs",
+      webgl2Shaders: "http://127.0.0.1:8080/webgl2_shaders_gen.mjs",
+      wasmExec: "http://127.0.0.1:8080/wasm_exec.js",
+      appWasm: "http://127.0.0.1:8080/app.wasm",
+    },
+  );
+
+  // 5. createWasmBootstrapGate: valid module, invalid module, fallback, fail, abort, idempotence.
+  const gMod = createWasmBootstrapGate();
+  assert.equal(gMod.resolveModule(realModule), true);
+  assert.equal(gMod.fallback(), false);
+  assert.deepEqual(await gMod.promise, { kind: "module", module: realModule });
+
+  const gBad = createWasmBootstrapGate();
+  assert.equal(gBad.resolveModule({ not: "a module" }), true);
+  assert.deepEqual(await gBad.promise, { kind: "error", error: "invalid WebAssembly.Module" });
+
+  const gFb = createWasmBootstrapGate();
+  gFb.fallback();
+  assert.deepEqual(await gFb.promise, { kind: "fallback" });
+
+  const gErr = createWasmBootstrapGate();
+  gErr.fail(new Error("boom"));
+  assert.deepEqual(await gErr.promise, { kind: "error", error: "boom" });
+
+  const gAbort = createWasmBootstrapGate();
+  gAbort.abort();
+  assert.deepEqual(await gAbort.promise, { kind: "aborted" });
+
+  // 6. compileWasmInWorker: streaming ok, streaming failure never refetches, absent compileStreaming uses arrayBuffer.
+  let fCount = 0;
+  let seenWorkerFetchOpts = null;
+  const fakeSig = new AbortController().signal;
+  const mStream = await compileWasmInWorker("http://127.0.0.1:8080/app.wasm", fakeSig, {
+    fetch: (url, opts) => {
+      fCount += 1;
+      seenWorkerFetchOpts = opts;
+      return Promise.resolve({ ok: true, status: 200 });
+    },
+    WebAssembly: {
+      compileStreaming: async (p) => { await p; return realModule; },
+      compile: () => { throw new Error("compile must not be called when compileStreaming exists"); },
+    },
+  });
+  assert.equal(mStream, realModule);
+  assert.equal(fCount, 1);
+  assert.equal(seenWorkerFetchOpts.mode, "no-cors");
+  assert.equal(seenWorkerFetchOpts.credentials, "include");
+  assert.equal(seenWorkerFetchOpts.signal, fakeSig);
+
+  fCount = 0;
+  await assert.rejects(
+    () => compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+      fetch: () => { fCount += 1; return Promise.resolve({ ok: true, status: 200 }); },
+      WebAssembly: {
+        compileStreaming: async (p) => { await p; throw new Error("bad mime"); },
+        compile: () => { throw new Error("must not fallback after compileStreaming failure"); },
+      },
+    }),
+    /bad mime/,
+  );
+  assert.equal(fCount, 1);
+
+  fCount = 0;
+  await assert.rejects(
+    () => compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+      fetch: () => { fCount += 1; return Promise.resolve({ ok: false, status: 500 }); },
+      WebAssembly: { compileStreaming: async (p) => { await p; return realModule; } },
+    }),
+    /HTTP 500/,
+  );
+  assert.equal(fCount, 1);
+
+  fCount = 0;
+  const mBuf = await compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+    fetch: () => {
+      fCount += 1;
+      return Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => minimalWasm.buffer });
+    },
+    WebAssembly: { compile: (bytes) => WebAssembly.compile(bytes) },
+  });
+  assert.ok(mBuf instanceof WebAssembly.Module);
+  assert.equal(fCount, 1);
+
+  fCount = 0;
+  await assert.rejects(
+    () => compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+      fetch: () => { fCount += 1; return Promise.resolve({ ok: false, status: 403 }); },
+      WebAssembly: { compile: (bytes) => WebAssembly.compile(bytes) },
+    }),
+    /HTTP 403/,
+  );
+  assert.equal(fCount, 1);
+
+  // 6b. Default globalThis.fetch must stay bound to globalThis; explicit deps.fetch: null fails closed.
+  const origWorkerGlobalFetch = globalThis.fetch;
+  let workerBoundThisOK = false;
+  globalThis.fetch = function workerFetchProbe() {
+    workerBoundThisOK = this === globalThis;
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+  try {
+    const mDefault = await compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+      WebAssembly: { compileStreaming: async (p) => { await p; return realModule; } },
+    });
+    assert.equal(mDefault, realModule);
+    assert.equal(workerBoundThisOK, true);
+  } finally {
+    globalThis.fetch = origWorkerGlobalFetch;
+  }
+  await assert.rejects(
+    () => compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, { fetch: null }),
+    /fetch unavailable in worker/,
+  );
+
+  // 7. bootWorkerRuntime: parallel imports + gate module/fallback/aborted/error + WebAssembly.instantiate direct instance.
+  const startedURLs = [];
+  const deferredImports = new Map();
+  const workerAssets = normalizeWorkerAssets(
+    {
+      gpuExecutor: "./gpu_executor.1111111111111111.mjs",
+      webgl2Executor: "./webgl2_executor.2222222222222222.mjs",
+      webgl2Shaders: "./webgl2_shaders_gen.3333333333333333.mjs",
+      wasmExec: "./wasm_exec.4444444444444444.js",
+      appWasm: "./app.5555555555555555.wasm",
+    },
+    "http://127.0.0.1:8080/worker.mjs",
+  );
+  let capturedGPUOpts = null;
+  let runReceivedInst = null;
+  const expectedInstance = await WebAssembly.instantiate(realModule, {});
+  const targetGlobal = {};
+  const rtBoot = createWorkerRuntime({ post: () => {}, globalObj: targetGlobal });
+  const gateMod = createWasmBootstrapGate();
+  const bootP = bootWorkerRuntime({
+    canvas: {},
+    state: {},
+    assets: workerAssets,
+    forceWebGL2: true,
+    wasmGate: gateMod,
+    deps: {
+      runtime: rtBoot,
+      importModule: (u) => {
+        startedURLs.push(u);
+        return new Promise((resolve) => {
+          deferredImports.set(u, resolve);
+        });
+      },
+      createGo: () => ({
+        importObject: {},
+        _resume() {},
+        run: async (inst) => {
+          runReceivedInst = inst;
+          targetGlobal.__ambiCreateGPUExecutor();
+        },
+      }),
+      instantiate: async (mod) => {
+        assert.equal(mod, realModule);
+        return expectedInstance;
+      },
+    },
+  });
+  await flushMicrotasks(2);
+  assert.deepEqual(startedURLs, [workerAssets.gpuExecutor, workerAssets.wasmExec]);
+  deferredImports.get(workerAssets.gpuExecutor)({
+    createGPUExecutor: (opts) => {
+      capturedGPUOpts = opts;
+      return { dispose() {} };
+    },
+  });
+  deferredImports.get(workerAssets.wasmExec)({});
+  gateMod.resolveModule(realModule);
+  await bootP;
+  assert.equal(runReceivedInst, expectedInstance);
+  assert.equal(capturedGPUOpts.forceWebGL2, true);
+  assert.equal(typeof capturedGPUOpts.loadWebGL2Executor, "function");
+  assert.equal(typeof capturedGPUOpts.loadWebGL2Shaders, "function");
+
+  const gateFb = createWasmBootstrapGate();
+  let compiledURL = "";
+  gateFb.fallback();
+  await bootWorkerRuntime({
+    canvas: {},
+    state: {},
+    assets: workerAssets,
+    wasmGate: gateFb,
+    deps: {
+      runtime: createWorkerRuntime({ post: () => {}, globalObj: {} }),
+      importModule: async () => ({ createGPUExecutor: () => ({ dispose() {} }) }),
+      compileWasm: async (url) => { compiledURL = url; return realModule; },
+      createGo: () => ({ importObject: {}, _resume() {}, run: async () => {} }),
+      instantiate: async (mod, imp) => await WebAssembly.instantiate(mod, imp),
+    },
+  });
+  assert.equal(compiledURL, workerAssets.appWasm);
+
+  const gateAb = createWasmBootstrapGate();
+  gateAb.abort();
+  await assert.rejects(
+    () => bootWorkerRuntime({
+      canvas: {},
+      state: {},
+      assets: workerAssets,
+      wasmGate: gateAb,
+      deps: {
+        runtime: createWorkerRuntime({ post: () => {}, globalObj: {} }),
+        importModule: async () => ({}),
+      },
+    }),
+    /wasm bootstrap aborted/,
+  );
+
+  const gateEr = createWasmBootstrapGate();
+  gateEr.fail("gate boom");
+  await assert.rejects(
+    () => bootWorkerRuntime({
+      canvas: {},
+      state: {},
+      assets: workerAssets,
+      wasmGate: gateEr,
+      deps: {
+        runtime: createWorkerRuntime({ post: () => {}, globalObj: {} }),
+        importModule: async () => ({}),
+      },
+    }),
+    /gate boom/,
+  );
+
+  const acPost = new AbortController();
+  const gateSig = createWasmBootstrapGate();
+  gateSig.resolveModule(realModule);
+  await assert.rejects(
+    () => bootWorkerRuntime({
+      canvas: {},
+      state: {},
+      assets: workerAssets,
+      wasmGate: gateSig,
+      signal: acPost.signal,
+      deps: {
+        runtime: createWorkerRuntime({ post: () => {}, globalObj: {} }),
+        importModule: async () => { acPost.abort(); return {}; },
+      },
+    }),
+    /wasm bootstrap aborted/,
+  );
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -4319,14 +4969,17 @@ async function main() {
   await testDataURLImport();
   await testAssertHitRejectsDeadInnerBranch();
 
-  const session = new inspector.Session();
-  session.connect();
-  const postIns = (method, params) => new Promise((resolve, reject) => {
-    session.post(method, params, (err, res) => (err ? reject(err) : resolve(res)));
-  });
-
-  await postIns("Profiler.enable");
-  await postIns("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+  let session = null;
+  let postIns = null;
+  if (!useExternalV8Cov) {
+    session = new inspector.Session();
+    session.connect();
+    postIns = (method, params) => new Promise((resolve, reject) => {
+      session.post(method, params, (err, res) => (err ? reject(err) : resolve(res)));
+    });
+    await postIns("Profiler.enable");
+    await postIns("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+  }
 
   const hostMod = await import(hostURL);
   const workerMod = await import(workerURL);
@@ -4338,6 +4991,14 @@ async function main() {
   await testFilesAndVisibility2A2b(hostMod, workerMod);
   await testAriaLayerAndFocusArbiter4A1(hostMod, workerMod);
   await testTextBridgeAriaIsolation4A2(hostMod);
+  await testHostRelationProjection(hostMod);
+  await testWebCacheAndParallelBoot5B2(hostMod, workerMod);
+
+  if (useExternalV8Cov) {
+    testRealTimerSubprocess();
+    console.log("ALL JS RUNTIME ASSERTIONS PASSED (EXTERNAL V8 COVERAGE MODE)");
+    return;
+  }
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -4573,6 +5234,33 @@ async function main() {
     ["host:4a2_ax_clear_teardown_mirror", hostCov, hostSource, "clearActiveHostMirror();", "function clear(patchSeq, textBridgeLinkSeq = 0) {"],
     ["host:4a2_textarea_omit_non_textbox_role", hostCov, hostSource, 'if (hostTag === "textarea" && rec.role !== "textbox") {\n      removeAttrCompat(host, "role");', "function mirrorNodeToHost(host, hostTag, rec) {"],
     ["host:4a2_ec_compend_flush_deferred", hostCov, hostSource, "onCompositionEnd?.();", "function activateEditContext(snap, allowAutoFocus = true) {"],
+    // 38b relation projection checks.
+    ["host:38b_norm_rel_non_array", hostCov, hostSource, "return [];", "function normalizeRelationIDs(raw) {"],
+    ["host:38b_norm_rel_array", hostCov, hostSource, "return raw;", "function normalizeRelationIDs(raw) {"],
+    ["host:38b_clear_rel_attrs", hostCov, hostSource, 'removeAttrCompat(el, "aria-describedby");', "function clearRelationAttrs(el) {"],
+    ["host:38b_sync_lbl_set", hostCov, hostSource, 'el.setAttribute("aria-labelledby", labelledByIDs.map(domIDFn).join(" "));', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_lbl_rm", hostCov, hostSource, 'removeAttrCompat(el, "aria-labelledby");', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_desc_set", hostCov, hostSource, 'el.setAttribute("aria-describedby", describedByIDs.map(domIDFn).join(" "));', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+    ["host:38b_sync_desc_rm", hostCov, hostSource, 'removeAttrCompat(el, "aria-describedby");', "function syncLabelDescAttrs(el, labelledByIDs, describedByIDs, domIDFn) {"],
+
+    // New 5B-2 checks (D3612 precise coverage).
+    ["host:5b2_resolve_bundle_assets_valid", hostCov, hostSource, "out[key] = parsed[key];", "export function resolveBundleAssets(doc) {"],
+    ["host:5b2_resolve_bundle_assets_catch", hostCov, hostSource, "// Fall back to default logical filenames on malformed JSON.", "export function resolveBundleAssets(doc) {"],
+    ["host:5b2_no_precompile_fallback", hostCov, hostSource, 'wasmBootPhase = "fallback-worker";\n      return;', "function startWasmBootstrap(targetWorker, appWasmURL, canPrecompile) {"],
+    ["host:5b2_wasm_ready_post", hostCov, hostSource, 'targetWorker.postMessage({ type: "wasmReady", module });', "function startWasmBootstrap(targetWorker, appWasmURL, canPrecompile) {"],
+    ["host:5b2_wasm_ready_dataclone_fallback", hostCov, hostSource, 'targetWorker.postMessage({ type: "wasmFallback" });', "function startWasmBootstrap(targetWorker, appWasmURL, canPrecompile) {"],
+    ["host:5b2_wasm_fallback_post_fail", hostCov, hostSource, "finalize(1, bootErrMessage(fallbackErr));", "function startWasmBootstrap(targetWorker, appWasmURL, canPrecompile) {"],
+    ["host:5b2_wasm_error_finalize_fallback", hostCov, hostSource, "finalize(1, errText);", "function handleWasmBootError(targetWorker, err) {"],
+    ["host:5b2_finalize_abort_loading", hostCov, hostSource, 'wasmBootPhase = "aborted";', "function finalize(code, errorMsg) {"],
+    ["worker:5b2_normalize_assets", workerCov, workerSource, "resolved[key] = new URL(rel, baseURL).href;", "export function normalizeWorkerAssets(rawAssets, baseURL = import.meta.url) {"],
+    ["worker:5b2_gate_invalid_module", workerCov, workerSource, 'return settle({ kind: "error", error: "invalid WebAssembly.Module" });', "export function createWasmBootstrapGate() {"],
+    ["worker:5b2_gate_module", workerCov, workerSource, 'return settle({ kind: "module", module });', "export function createWasmBootstrapGate() {"],
+    ["worker:5b2_compile_streaming", workerCov, workerSource, "return wasmObj.compileStreaming(checkedResp);", "export async function compileWasmInWorker(url, signal, deps = {}) {"],
+    ["worker:5b2_compile_arraybuffer_fallback", workerCov, workerSource, "return wasmObj.compile(bytes);", "export async function compileWasmInWorker(url, signal, deps = {}) {"],
+    ["worker:5b2_boot_fallback_branch", workerCov, workerSource, 'if (gateResult.kind === "fallback") return compileWasm(assets.appWasm, signal);', "  deps = {},\n}) {"],
+    ["worker:5b2_boot_abort_branch", workerCov, workerSource, 'if (gateResult.kind === "aborted") {', "  deps = {},\n}) {"],
+    ["worker:5b2_boot_post_import_abort", workerCov, workerSource, "if (signal?.aborted) {", "  deps = {},\n}) {"],
+    ["worker:5b2_install_gpu_force_webgl2", workerCov, workerSource, "opts.forceWebGL2 = forceWebGL2;", "function installGPUFactory(createGPUExecutor, assets, forceWebGL2) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

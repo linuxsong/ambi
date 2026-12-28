@@ -2014,3 +2014,286 @@ func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 		})
 	}
 }
+
+func TestLocaledataAndCLDRImportRules(t *testing.T) {
+	linux := target{goos: "linux", goarch: "amd64"}
+	js := target{goos: "js", goarch: "wasm"}
+	android := target{goos: "android", goarch: "arm64"}
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		// localedata positive cases.
+		{
+			name: "localedata_allows_stdlib_and_self_xtest_linux",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/localedata",
+				Imports:      []string{"slices", "strings", "time"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/localedata"},
+			},
+		},
+		{
+			name: "localedata_allows_stdlib_and_self_xtest_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/localedata",
+				Imports:      []string{"slices", "strings", "time"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/localedata"},
+			},
+		},
+		{
+			name: "localedata_subpkg_allows_stdlib_and_self_tree_xtest",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/localedata/sub",
+				Imports:      []string{"strings"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/localedata", modPrefix + "/internal/localedata/sub"},
+			},
+		},
+		// localedata negative cases.
+		{
+			name:     "localedata_rejects_cldr_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata", Imports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_rejects_core_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_rejects_third_party_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_test_rejects_cldr",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata", TestImports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_xtest_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata", XTestImports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_subpkg_rejects_parent_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata/sub", Imports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_subpkg_test_rejects_parent_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata/sub", TestImports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_subpkg_rejects_cldr",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata/sub", Imports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		{
+			name:     "localedata_subpkg_rejects_third_party",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/localedata/sub", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "localedata uses the standard library only",
+		},
+		// cldr positive cases.
+		{
+			name: "cldr_allows_stdlib_localedata_and_self_xtest",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/cldr",
+				Imports:      []string{"slices", "strings", "time", modPrefix + "/internal/localedata"},
+				TestImports:  []string{"testing", modPrefix + "/internal/localedata"},
+				XTestImports: []string{"testing", modPrefix + "/internal/cldr"},
+			},
+		},
+		{
+			name: "cldr_subpkg_allows_stdlib_localedata_and_self_xtest",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/cldr/sub",
+				Imports:      []string{"time", modPrefix + "/internal/localedata"},
+				TestImports:  []string{"testing", modPrefix + "/internal/localedata"},
+				XTestImports: []string{"testing", modPrefix + "/internal/cldr"},
+			},
+		},
+		// cldr negative cases.
+		{
+			name:     "cldr_rejects_text_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr", Imports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_rejects_core_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_rejects_third_party_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_test_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr", TestImports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_xtest_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr", XTestImports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_subpkg_rejects_parent_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr/sub", Imports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_subpkg_test_rejects_parent_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr/sub", TestImports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		{
+			name:     "cldr_subpkg_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cldr/sub", Imports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "cldr uses the standard library and internal/localedata only",
+		},
+		// core allows localedata across targets/tags and keeps forbidding cldr.
+		{
+			name: "core_allows_localedata_default",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/localedata"}, Deps: []string{modPrefix + "/internal/localedata"}},
+		},
+		{
+			name: "core_allows_localedata_ambi_dev",
+			spec: loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/localedata"}, Deps: []string{modPrefix + "/internal/localedata"}},
+		},
+		{
+			name: "core_allows_localedata_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/localedata"}, Deps: []string{modPrefix + "/internal/localedata"}},
+		},
+		{
+			name: "core_allows_localedata_android",
+			spec: loadSpec{target: android, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/localedata"}, Deps: []string{modPrefix + "/internal/localedata"}},
+		},
+		{
+			name:     "core_rejects_direct_cldr",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "cldr",
+		},
+		{
+			name:     "core_rejects_transitive_cldr",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{modPrefix + "/internal/cldr"}},
+			wantFail: true,
+			wantSub:  "cldr",
+		},
+		// Upper public packages reject direct and test imports of localedata.
+		{
+			name:     "widgets_rejects_localedata_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "cross-platform upper public packages must not import ambi internals",
+		},
+		{
+			name:     "widgets_rejects_localedata_test_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", TestImports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "cross-platform upper public packages must not import ambi internals from tests",
+		},
+		{
+			name:     "calendar_rejects_localedata_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/calendar", Imports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "calendar may only import internal/cldr among ambi internals",
+		},
+		{
+			name:     "calendar_rejects_localedata_xtest_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/calendar", XTestImports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "calendar may only import internal/cldr among ambi internals from tests",
+		},
+		{
+			name:     "dev_rejects_localedata_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", Imports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals",
+		},
+		{
+			name:     "dev_rejects_localedata_test_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", TestImports: []string{modPrefix + "/internal/localedata"}},
+			wantFail: true,
+			wantSub:  "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals from tests",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}

@@ -113,6 +113,15 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	style := &t.nodes[node].style
 	c := computeGridContainerConstants(style, inputs)
 
+	var gridFF gridFeedForwardCtx
+	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && t.curFeedForward.valid {
+		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward)
+		gridFF.innerFF = toInnerFeedForward(style, inputs, selfFF)
+		gridFF.justifyContent = c.justifyContent
+		gridFF.alignContent = c.alignContent
+		gridFF.valid = gridFF.innerFF.valid
+	}
+
 	if inputs.runMode == runModeComputeSize {
 		if c.outerNodeSize.Width.isSome() && c.outerNodeSize.Height.isSome() {
 			return outputFromOuterSize(Size[float32]{
@@ -215,6 +224,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			return tr.maxTrackSizingFunction.definiteValue(parentSize)
 		},
 		false,
+		gridFF.valid && gridFF.innerFF.x.tight,
 	)
 
 	var initialColumnSum float32
@@ -251,6 +261,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		items,
 		func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
 		needsBaselineContributions,
+		gridFF.valid && gridFF.innerFF.y.tight,
 	)
 
 	var initialRowSum float32
@@ -323,6 +334,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			items,
 			func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
 			false,
+			gridFF.valid && gridFF.innerFF.x.tight,
 		)
 		// Account for the new distributed gutter as well as the column
 		// widths before asking for intrinsic baseline contributions again.
@@ -374,6 +386,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			items,
 			func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
 			needsBaselineContributions,
+			gridFF.valid && gridFF.innerFF.y.tight,
 		)
 	}
 
@@ -422,6 +435,12 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	// 9. Size, Align, and Position Grid Items.
 	// Only the first row's baseline group can affect a summary. Use the
 	// actual areas for those queries as well as for final child layouts.
+	var gridFFPtr *gridFeedForwardCtx
+	if gridFF.valid && inputs.runMode == runModePerformLayout {
+		gridFF.columns = columns
+		gridFF.rows = rows
+		gridFFPtr = &gridFF
+	}
 	baselineItem := gridBaselineItem(items)
 	var baselineY, baseline float32
 	var itemOverflowRect Rect[float32]
@@ -445,7 +464,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			Left:   left,
 			Right:  right,
 		}
-		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, c.direction)
+		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, c.direction, gridFFPtr)
 		if it == baselineItem {
 			baselineY, baseline = box.location.Y, base
 		}

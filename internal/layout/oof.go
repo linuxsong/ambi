@@ -517,6 +517,8 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio), minSize, maxSize)
 	}
 
+	oofCtx := buildOOFFeedForward(knownDimensions, minSize, maxSize, availableSpace)
+
 	var finalSize Size[float32]
 	if knownDimensions.Width.isSome() && knownDimensions.Height.isSome() {
 		finalSize = Size[float32]{Width: float32(knownDimensions.Width), Height: float32(knownDimensions.Height)}
@@ -526,6 +528,8 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	}
 	finalSize = sizeMaybeClampF(finalSize, minSize, maxSize)
 
+	prevFF := t.curFeedForward
+	t.curFeedForward = oofCtx
 	layoutOutput := t.computeChildLayout(candidate.node, layoutInput{
 		knownDimensions:            optSize(finalSize),
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -535,6 +539,7 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		axis:                       requestedAxisBoth,
 		runMode:                    runModePerformLayout,
 	})
+	t.curFeedForward = prevFF
 
 	// Resolve auto margins.
 	horizontalMargin := horizontal.resolveMargins(finalSize.Width)
@@ -572,4 +577,30 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	}
 	t.setUnroundedLayout(candidate.node, l)
 	return l
+}
+
+func buildOOFFeedForwardAxis(known, minSz, maxSz optF32, avail AvailableSpace) feedForwardAxis {
+	lo := sanitizeFFNonNeg(minSz.unwrapOr(0))
+	if known.isSome() {
+		v := f32Max(maybeClampF(float32(known), minSz, maxSz), lo)
+		return tightFFAxis(v, true)
+	}
+	if maxSz.isSome() && float32(maxSz) <= lo {
+		return tightFFAxis(lo, true)
+	}
+	hi := posInf32
+	if avail.IsDefinite() {
+		hi = sanitizeFFNonNeg(avail.Value)
+	}
+	if maxSz.isSome() {
+		hi = f32Min(hi, sanitizeFFNonNeg(float32(maxSz)))
+	}
+	return looseFFAxis(lo, hi, true, false)
+}
+
+func buildOOFFeedForward(known, minSize, maxSize Size[optF32], available Size[AvailableSpace]) feedForwardCtx {
+	return newFeedForwardCtx(
+		buildOOFFeedForwardAxis(known.Width, minSize.Width, maxSize.Width, available.Width),
+		buildOOFFeedForwardAxis(known.Height, minSize.Height, maxSize.Height, available.Height),
+	)
 }

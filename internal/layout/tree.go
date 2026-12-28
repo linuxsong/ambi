@@ -141,6 +141,18 @@ func (l Layout) ScrollWidth() float32 {
 	return f32Max(0, l.ContentSize.Width+f32Min(l.Scrollbar.Width, l.Size.Width)-l.Size.Width+l.Border.Left+l.Border.Right)
 }
 
+// ObservedConstraints holds the feed-forward constraints available to an
+// observed node's content box from the most recent PerformLayout pass.
+// Active is false when the node has not been laid out, is hidden/collapsed, or
+// had its subtree cache cleared.
+type ObservedConstraints struct {
+	MinWidth  float32
+	MaxWidth  float32
+	MinHeight float32
+	MaxHeight float32
+	Active    bool
+}
+
 // ScrollHeight returns the maximum vertical scroll offset of the node.
 func (l Layout) ScrollHeight() float32 {
 	return f32Max(0, l.ContentSize.Height+f32Min(l.Scrollbar.Height, l.Size.Height)-l.Size.Height+l.Border.Top+l.Border.Bottom)
@@ -394,6 +406,12 @@ type Tree struct {
 	gridOccupancyPool []*cellOccupancyMatrix
 	gridItemIdxPool   [][]int
 	gridOOFInfoPool   []*gridOOFInfo
+
+	// Lazy feed-forward constraint observation ledgers (zero cost when empty).
+	observedConstraints map[NodeID]ObservedConstraints
+	observedSubtree     map[NodeID]int
+	observedFeedForward map[NodeID]feedForwardCtx
+	curFeedForward      feedForwardCtx
 }
 
 // NewTree returns an empty tree.
@@ -422,6 +440,16 @@ func (t *Tree) Reset() {
 	if len(t.nodeErrs) > 0 {
 		clear(t.nodeErrs)
 	}
+	if len(t.observedConstraints) > 0 {
+		clear(t.observedConstraints)
+	}
+	if len(t.observedSubtree) > 0 {
+		clear(t.observedSubtree)
+	}
+	if len(t.observedFeedForward) > 0 {
+		clear(t.observedFeedForward)
+	}
+	t.curFeedForward = feedForwardCtx{}
 	t.roots = t.roots[:0]
 	t.roundAll = false
 }
@@ -587,6 +615,11 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 		t.dropRootState(c)
 		t.nodes[c].parent, t.nodes[c].hasParent = id, true
 		t.markLayoutChanged(c)
+		if len(t.observedConstraints) > 0 {
+			if cnt := t.observedSubtree[c]; cnt > 0 {
+				t.adjustObservedAncestors(id, cnt)
+			}
+		}
 	}
 	n.children = append(n.children[:0], children...)
 }
@@ -662,6 +695,15 @@ func (t *Tree) InvalidateAll() {
 		t.clearCache(NodeID(i))
 		t.nodes[i].pending = false
 	}
+	if len(t.observedFeedForward) > 0 {
+		clear(t.observedFeedForward)
+	}
+	if len(t.observedConstraints) > 0 {
+		for id, obs := range t.observedConstraints {
+			obs.Active = false
+			t.observedConstraints[id] = obs
+		}
+	}
 	t.pending = t.pending[:0]
 	t.roots = t.roots[:0]
 }
@@ -681,6 +723,11 @@ func (t *Tree) Remove(id NodeID) {
 	delete(t.nodeErrs, id)
 	if t.baselines != nil {
 		t.baselines.memo.release(t.baselines.memo.take(id))
+	}
+	if len(t.observedConstraints) > 0 {
+		delete(t.observedConstraints, id)
+		delete(t.observedSubtree, id)
+		delete(t.observedFeedForward, id)
 	}
 	for _, c := range n.children {
 		t.clearParent(c)
@@ -706,13 +753,83 @@ func (t *Tree) detach(id NodeID) {
 }
 
 func (t *Tree) clearParent(id NodeID) {
+	if len(t.observedConstraints) > 0 && t.nodes[id].hasParent {
+		if cnt := t.observedSubtree[id]; cnt > 0 {
+			t.adjustObservedAncestors(t.nodes[id].parent, -cnt)
+		}
+	}
 	t.nodes[id].hasParent = false
 	if t.baselines != nil {
 		t.dropBaselineEdge(id, false)
 	}
 }
 
-func (t *Tree) valid(id NodeID) bool { return int(id) < len(t.nodes) && t.nodes[id].alive }
+func (t *Tree) valid(id NodeID) bool { return uint64(id) < uint64(len(t.nodes)) && t.nodes[id].alive }
+
+// ObserveConstraints enables or disables feed-forward constraint observation
+// for id. It is idempotent and ignores invalid node handles.
+func (t *Tree) ObserveConstraints(id NodeID, enable bool) {
+	if !t.valid(id) {
+		return
+	}
+	if enable {
+		if _, ok := t.observedConstraints[id]; ok {
+			return
+		}
+		if t.observedConstraints == nil {
+			t.observedConstraints = make(map[NodeID]ObservedConstraints)
+		}
+		t.observedConstraints[id] = ObservedConstraints{}
+		t.adjustObservedAncestors(id, 1)
+		for cur := id; ; cur = t.nodes[cur].parent {
+			delete(t.observedFeedForward, cur)
+			if !t.nodes[cur].hasParent {
+				break
+			}
+		}
+		return
+	}
+	if _, ok := t.observedConstraints[id]; !ok {
+		return
+	}
+	delete(t.observedConstraints, id)
+	delete(t.observedFeedForward, id)
+	t.adjustObservedAncestors(id, -1)
+}
+
+// ObservedConstraints returns the latest observed constraints for id, or an
+// inactive zero value if id is invalid or not observed.
+func (t *Tree) ObservedConstraints(id NodeID) ObservedConstraints {
+	if !t.valid(id) || len(t.observedConstraints) == 0 {
+		return ObservedConstraints{}
+	}
+	return t.observedConstraints[id]
+}
+
+func (t *Tree) hasObservedInSubtree(id NodeID) bool {
+	return len(t.observedConstraints) > 0 && t.observedSubtree[id] > 0
+}
+
+func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
+	if delta == 0 {
+		return
+	}
+	if delta > 0 && t.observedSubtree == nil {
+		t.observedSubtree = make(map[NodeID]int)
+	}
+	for cur := id; ; cur = t.nodes[cur].parent {
+		next := t.observedSubtree[cur] + delta
+		if next <= 0 {
+			delete(t.observedSubtree, cur)
+			delete(t.observedFeedForward, cur)
+		} else {
+			t.observedSubtree[cur] = next
+		}
+		if !t.nodes[cur].hasParent {
+			break
+		}
+	}
+}
 
 func (t *Tree) mutableNode(id NodeID) *node {
 	if !t.valid(id) {
@@ -933,6 +1050,13 @@ func (t *Tree) invalidateSubtree(root NodeID) {
 func (t *Tree) clearSubtreeCaches(id NodeID) {
 	t.clearCache(id)
 	t.nodes[id].pending = false
+	if len(t.observedConstraints) > 0 {
+		delete(t.observedFeedForward, id)
+		if obs, ok := t.observedConstraints[id]; ok {
+			obs.Active = false
+			t.observedConstraints[id] = obs
+		}
+	}
 	for _, c := range t.nodes[id].children {
 		t.clearSubtreeCaches(c)
 	}
@@ -1058,6 +1182,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	defer func() {
 		wasRoundAll := t.roundAll
 		t.roundAll = false
+		t.curFeedForward = feedForwardCtx{}
 		if completed {
 			return
 		}
@@ -1331,6 +1456,18 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
+	ffChanged := false
+	if inputs.runMode == runModePerformLayout && t.hasObservedInSubtree(id) && !t.checkActive() {
+		prev, hasPrev := t.observedFeedForward[id]
+		if !hasPrev || prev != t.curFeedForward {
+			ffChanged = true
+			if t.observedFeedForward == nil {
+				t.observedFeedForward = make(map[NodeID]feedForwardCtx)
+			}
+			t.observedFeedForward[id] = t.curFeedForward
+		}
+	}
+
 	var cached layoutOutput
 	var hit bool
 	if inputs.runMode == runModeBaseline {
@@ -1341,7 +1478,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 			t.recordBaselineDependency(id, &inputs, e)
 			cached, hit = outputFromSizes(e.size, Rect[float32]{}, e.first), true
 		}
-	} else {
+	} else if !ffChanged {
 		cached, hit = n.cache.get(&inputs)
 		if hit {
 			t.verifyCacheHit(id, &inputs, cached)
@@ -1394,6 +1531,11 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 	t.verifyParentSizeNorm(id, &inputs, rawParentSize, out)
+	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && !t.checkActive() {
+		if _, ok := t.observedConstraints[id]; ok {
+			t.recordObservedConstraints(id, n, inputs)
+		}
+	}
 	return out
 }
 

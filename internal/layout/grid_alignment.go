@@ -140,13 +140,22 @@ func (it *gridItem) gridConstraints(area Size[optF32], details *gridItemLayout) 
 	return
 }
 
-func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF32], result *gridItemLayout) {
+func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF32], result *gridItemLayout, gridFF *gridFeedForwardCtx) {
 	clamped, minSize, maxSize, available := it.gridConstraints(area, result)
 	avail := Size[AvailableSpace]{
 		Width:  optIntoAvailableMinContent(available.Width),
 		Height: optIntoAvailableMinContent(available.Height),
 	}
+	var prevFF feedForwardCtx
+	hasFF := mode == runModePerformLayout && gridFF != nil && gridFF.valid && len(t.observedConstraints) > 0
+	if hasFF {
+		prevFF = t.curFeedForward
+		t.curFeedForward = t.buildGridItemFeedForward(it, area, result, clamped, minSize, maxSize, gridFF)
+	}
 	layoutOutput := t.layoutChild(mode, it.node, clamped, area, avail, sizingModeInherentSize)
+	if hasFF {
+		t.curFeedForward = prevFF
+	}
 
 	finalSize := sizeMaybeClampF(sizeUnwrapOr(clamped, layoutOutput.size), minSize, maxSize)
 
@@ -160,6 +169,7 @@ func (t *Tree) alignAndPositionItem(
 	order uint32,
 	gridArea Rect[float32],
 	direction Direction,
+	gridFF *gridFeedForwardCtx,
 ) (nodeLayout, float32) {
 	containingBlockSize := Size[float32]{
 		Width:  gridArea.Right - gridArea.Left,
@@ -176,7 +186,7 @@ func (t *Tree) alignAndPositionItem(
 		end:   style.Inset.Right.resolveToOption(containingBlockSize.Width),
 	}
 	var result gridItemLayout
-	t.layoutGridItem(mode, it, optSize(containingBlockSize), &result)
+	t.layoutGridItem(mode, it, optSize(containingBlockSize), &result, gridFF)
 	box, margin := result.box, result.margin
 	horizAlign := result.horizontal.resolveSelfRelative(itemDirection, direction, true)
 	vertAlign := result.vertical.resolveSelfRelative(itemDirection, direction, false)
@@ -303,4 +313,227 @@ func relativeOffset(position Position, inset line[optF32], direction Direction) 
 		return (-inset.end).or(inset.start).unwrapOr(0)
 	}
 	return inset.start.or(-inset.end).unwrapOr(0)
+}
+
+type gridFeedForwardCtx struct {
+	innerFF        feedForwardCtx
+	columns        []gridTrack
+	rows           []gridTrack
+	justifyContent AlignContent
+	alignContent   AlignContent
+	valid          bool
+}
+
+func isDistributedTrackAlignment(a AlignContent) bool {
+	switch a.keyword() {
+	case AlignContentSpaceBetween, AlignContentSpaceAround, AlignContentSpaceEvenly:
+		return true
+	default:
+		return false
+	}
+}
+
+func gridTrackIsFixed(tr *gridTrack, axisDefinite bool) bool {
+	return gridTrackIsPureFixed(tr, axisDefinite) || tr.expandedFrFixed || tr.stretchedSingleAuto
+}
+
+func resolveGridItemAreaAxisFF(tracks []gridTrack, span line[uint16], areaSize optF32, align AlignContent, containerAxisFF feedForwardAxis) (fixed bool, areaMax float32) {
+	axisDefinite := containerAxisFF.tight
+	lo := int(span.start) + 1
+	hi := int(span.end)
+	if hi <= lo {
+		return true, 0
+	}
+	allSpanFixed := true
+	for k := lo; k < hi; k++ {
+		if !gridTrackIsFixed(&tracks[k], axisDefinite) {
+			allSpanFixed = false
+			break
+		}
+	}
+	if allSpanFixed && hi-lo > 1 && isDistributedTrackAlignment(align) {
+		if !axisDefinite {
+			allSpanFixed = false
+		} else {
+			for k := range tracks {
+				if !gridTrackIsFixed(&tracks[k], axisDefinite) {
+					allSpanFixed = false
+					break
+				}
+			}
+		}
+	}
+	if allSpanFixed {
+		return true, areaSize.unwrapOr(0)
+	}
+	if hi-lo > 1 && isDistributedTrackAlignment(align) {
+		return false, posInf32
+	}
+	basis := none
+	if containerAxisFF.tight {
+		basis = some(containerAxisFF.min)
+	}
+	var maxSum float32
+	for k := lo; k < hi; k++ {
+		tr := &tracks[k]
+		if tr.isCollapsed {
+			continue
+		}
+		if tr.usesPercentage() && !containerAxisFF.basisKnown {
+			return false, posInf32
+		}
+		if tr.kind == gridTrackKindGutter {
+			maxSum += tr.baseSize
+			continue
+		}
+		lim := tr.maxTrackSizingFunction.definiteLimit(basis)
+		if lim.isNone() {
+			return false, posInf32
+		}
+		maxSum += float32(lim)
+	}
+	return false, maxSum
+}
+
+type gridItemAxisFFInput struct {
+	areaFixed       bool
+	areaMax         float32
+	unboundedScroll bool
+	clamped         optF32
+	minVal          optF32
+	maxVal          optF32
+	pb              float32
+	marginSum       float32
+	hasDefiniteMarg bool
+	knownFromSelf   bool
+	knownFromStr    bool
+	knownFromAR     bool
+	unkPB           bool
+	unkMargin       bool
+	unkMin          bool
+	unkMax          bool
+	polluted        bool
+}
+
+func resolveGridItemSingleAxisFF(in gridItemAxisFFInput) feedForwardAxis {
+	clean := !in.unkPB && !in.unkMin && !in.unkMax && !in.polluted
+	if clean && in.maxVal.isSome() && in.minVal.isSome() && float32(in.maxVal) <= float32(in.minVal) {
+		return tightFFAxis(float32(in.minVal), in.areaFixed)
+	}
+	if clean && in.clamped.isSome() && (in.knownFromSelf || in.knownFromStr || in.knownFromAR) {
+		return tightFFAxis(float32(in.clamped), in.areaFixed)
+	}
+
+	var lo float32
+	if !in.unkPB {
+		lo = f32Max(lo, in.pb)
+		if !in.unkMin && in.minVal.isSome() {
+			lo = f32Max(lo, float32(in.minVal))
+		}
+	}
+	hi := posInf32
+	if clean && in.maxVal.isSome() {
+		hi = f32Min(hi, float32(in.maxVal))
+	}
+	if clean && !in.unkMargin && in.hasDefiniteMarg && isFinite(in.areaMax) {
+		hi = f32Min(hi, f32Max(in.areaMax-in.marginSum, 0))
+	}
+	return looseFFAxis(lo, hi, in.areaFixed, in.unboundedScroll)
+}
+
+func (t *Tree) buildGridItemFeedForward(
+	it *gridItem,
+	area Size[optF32],
+	result *gridItemLayout,
+	clamped, minSize, maxSize Size[optF32],
+	gridFF *gridFeedForwardCtx,
+) feedForwardCtx {
+	style := &t.nodes[it.node].style
+	areaFixedX, areaMaxX := resolveGridItemAreaAxisFF(gridFF.columns, it.columnIndexes, area.Width, gridFF.justifyContent, gridFF.innerFF.x)
+	areaFixedY, areaMaxY := resolveGridItemAreaAxisFF(gridFF.rows, it.rowIndexes, area.Height, gridFF.alignContent, gridFF.innerFF.y)
+
+	unkPBX := hasPercentEdgesX(style) && !areaFixedX
+	unkPBY := hasPercentEdgesY(style) && !areaFixedX
+	unkMarginX := hasPercentMarginAxis(style, absoluteAxisHorizontal) && !areaFixedX
+	unkMarginY := hasPercentMarginAxis(style, absoluteAxisVertical) && !areaFixedX
+	unkPrefX := axisDimUnknown(style.Size.Width, areaFixedX, unkPBX, style.BoxSizing)
+	unkPrefY := axisDimUnknown(style.Size.Height, areaFixedY, unkPBY, style.BoxSizing)
+	unkMinX := axisDimUnknown(style.MinSize.Width, areaFixedX, unkPBX, style.BoxSizing)
+	unkMinY := axisDimUnknown(style.MinSize.Height, areaFixedY, unkPBY, style.BoxSizing)
+	unkMaxX := axisDimUnknown(style.MaxSize.Width, areaFixedX, unkPBX, style.BoxSizing)
+	unkMaxY := axisDimUnknown(style.MaxSize.Height, areaFixedY, unkPBY, style.BoxSizing)
+
+	hasDefMargX := result.margin.Left.isSome() && result.margin.Right.isSome()
+	hasDefMargY := result.margin.Top.isSome() && result.margin.Bottom.isSome()
+	stretchedX := hasDefMargX && result.horizontal.keyword() == AlignItemsStretch && style.Size.Width.IsAuto()
+	stretchedY := hasDefMargY && result.vertical.keyword() == AlignItemsStretch && style.Size.Height.IsAuto()
+
+	knownXFromSelf := !style.Size.Width.IsAuto() && !unkPrefX
+	knownYFromSelf := !style.Size.Height.IsAuto() && !unkPrefY
+	knownXFromStr := stretchedX && areaFixedX && !unkMarginX
+	knownYFromStr := stretchedY && areaFixedY && !unkMarginY
+
+	pollutedX, pollutedY := false, false
+	if it.aspectRatio.isSome() {
+		if style.Size.Width.IsAuto() && !stretchedX {
+			if (!style.Size.Height.IsAuto() && unkPrefY) || (style.Size.Height.IsAuto() && stretchedY && (!areaFixedY || unkMarginY)) {
+				pollutedX = true
+			}
+		}
+		if style.Size.Height.IsAuto() && !stretchedY {
+			if (!style.Size.Width.IsAuto() && unkPrefX) || (style.Size.Width.IsAuto() && stretchedX && (!areaFixedX || unkMarginX)) {
+				pollutedY = true
+			}
+		}
+		if style.MaxSize.Width.IsAuto() && !style.MaxSize.Height.IsAuto() && unkMaxY {
+			pollutedX = true
+		}
+		if style.MaxSize.Height.IsAuto() && !style.MaxSize.Width.IsAuto() && unkMaxX {
+			pollutedY = true
+		}
+	}
+
+	knownXFromAR := it.aspectRatio.isSome() && style.Size.Width.IsAuto() && !stretchedX && (knownYFromSelf || knownYFromStr)
+	knownYFromAR := it.aspectRatio.isSome() && style.Size.Height.IsAuto() && !stretchedY && (knownXFromSelf || knownXFromStr)
+	pb := sumAxes(rectAdd(result.box.padding, result.box.border))
+
+	outX := resolveGridItemSingleAxisFF(gridItemAxisFFInput{
+		areaFixed:       areaFixedX,
+		areaMax:         areaMaxX,
+		unboundedScroll: gridFF.innerFF.x.unboundedScroll,
+		clamped:         clamped.Width,
+		minVal:          minSize.Width,
+		maxVal:          maxSize.Width,
+		pb:              pb.Width,
+		marginSum:       result.margin.Left.unwrapOr(0) + result.margin.Right.unwrapOr(0),
+		hasDefiniteMarg: hasDefMargX,
+		knownFromSelf:   knownXFromSelf,
+		knownFromStr:    knownXFromStr,
+		knownFromAR:     knownXFromAR,
+		unkPB:           unkPBX,
+		unkMargin:       unkMarginX,
+		unkMin:          unkMinX,
+		unkMax:          unkMaxX,
+		polluted:        pollutedX,
+	})
+	outY := resolveGridItemSingleAxisFF(gridItemAxisFFInput{
+		areaFixed:       areaFixedY,
+		areaMax:         areaMaxY,
+		unboundedScroll: gridFF.innerFF.y.unboundedScroll,
+		clamped:         clamped.Height,
+		minVal:          minSize.Height,
+		maxVal:          maxSize.Height,
+		pb:              pb.Height,
+		marginSum:       result.margin.Top.unwrapOr(0) + result.margin.Bottom.unwrapOr(0),
+		hasDefiniteMarg: hasDefMargY,
+		knownFromSelf:   knownYFromSelf,
+		knownFromStr:    knownYFromStr,
+		knownFromAR:     knownYFromAR,
+		unkPB:           unkPBY,
+		unkMargin:       unkMarginY,
+		unkMin:          unkMinY,
+		unkMax:          unkMaxY,
+		polluted:        pollutedY,
+	})
+	return newFeedForwardCtx(outX, outY)
 }

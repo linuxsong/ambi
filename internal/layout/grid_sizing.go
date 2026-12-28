@@ -187,7 +187,13 @@ func (t *Tree) trackSizingAlgorithm(
 	items []gridItem,
 	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
 	hasBaselineAlignedItem bool,
+	axisDefinite bool,
 ) {
+	for i := range axisTracks {
+		axisTracks[i].expandedFrFixed = false
+		axisTracks[i].stretchedSingleAuto = false
+	}
+
 	percentageBasis := innerNodeSize.getAbstract(axis).or(axisMinSize)
 	initializeTrackSizes(axisTracks, percentageBasis)
 
@@ -267,10 +273,12 @@ func (t *Tree) trackSizingAlgorithm(
 		availForExpansion,
 		innerNodeSize,
 		getTrackSizeEstimate,
+		percentageBasis,
+		axisDefinite,
 	)
 
 	if axisAlignment == AlignContentStretch {
-		stretchAutoTracks(axisTracks, axisMinSize, availForExpansion)
+		stretchAutoTracks(axisTracks, axisMinSize, availForExpansion, axisDefinite)
 	}
 }
 
@@ -326,7 +334,7 @@ func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack,
 		}
 		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimate)
 		var result gridItemLayout
-		t.layoutGridItem(runModeBaseline, it, area, &result)
+		t.layoutGridItem(runModeBaseline, it, area, &result, nil)
 		it.marginBoxBaseline = result.baseline + result.margin.Top.unwrapOr(0)
 	}
 	resolveGridShims(items, counts)
@@ -861,6 +869,8 @@ func (t *Tree) expandFlexibleTracks(
 	availForExpansion AvailableSpace,
 	innerNodeSize Size[optF32],
 	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
+	percentageBasis optF32,
+	axisDefinite bool,
 ) {
 	sizer := intrinsicSizeMeasurer{
 		tree:                 t,
@@ -938,10 +948,30 @@ func (t *Tree) expandFlexibleTracks(
 		}
 	}
 
+	allFrClean := axisDefinite && availForExpansion.IsDefinite()
+	if allFrClean {
+		for i := range axisTracks {
+			tr := &axisTracks[i]
+			if tr.maxTrackSizingFunction.isFr() {
+				defMin := tr.minTrackSizingFunction.definiteValue(percentageBasis).unwrapOr(0)
+				if tr.minTrackSizingFunction.isMaxContent() || (tr.baseSize > tr.maxTrackSizingFunction.Value*flexFraction && tr.baseSize > defMin) {
+					allFrClean = false
+					break
+				}
+			} else if !gridTrackIsPureFixed(tr, axisDefinite) {
+				allFrClean = false
+				break
+			}
+		}
+	}
+
 	for i := range axisTracks {
 		tr := &axisTracks[i]
 		if tr.maxTrackSizingFunction.isFr() {
 			tr.baseSize = f32Max(tr.baseSize, tr.maxTrackSizingFunction.Value*flexFraction)
+			if allFrClean {
+				tr.expandedFrFixed = true
+			}
 		}
 	}
 }
@@ -985,12 +1015,14 @@ func findSizeOfFr(tracks []gridTrack, spaceToFill float32) float32 {
 	return hypotheticalFrSize
 }
 
-func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF32, availForExpansion AvailableSpace) {
+func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF32, availForExpansion AvailableSpace, axisDefinite bool) {
 	numAuto := 0
+	autoIdx := -1
 	var usedSpace float32
 	for i := range axisTracks {
 		if axisTracks[i].maxTrackSizingFunction.isAuto() {
 			numAuto++
+			autoIdx = i
 		}
 		usedSpace += axisTracks[i].baseSize
 	}
@@ -1011,6 +1043,37 @@ func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF32, availForExpan
 			}
 		}
 	}
+	if axisDefinite && availForExpansion.IsDefinite() && numAuto == 1 && freeSpace >= 0 && !axisTracks[autoIdx].minTrackSizingFunction.isMaxContent() {
+		allOtherTracksPureFixed := true
+		for i := range axisTracks {
+			if i == autoIdx {
+				continue
+			}
+			if !gridTrackIsPureFixed(&axisTracks[i], axisDefinite) {
+				allOtherTracksPureFixed = false
+				break
+			}
+		}
+		if allOtherTracksPureFixed {
+			axisTracks[autoIdx].stretchedSingleAuto = true
+		}
+	}
+}
+
+func gridTrackIsPureFixed(tr *gridTrack, axisDefinite bool) bool {
+	if tr.isCollapsed {
+		return true
+	}
+	if tr.kind == gridTrackKindGutter {
+		return !tr.usesPercentage() || axisDefinite
+	}
+	if tr.usesPercentage() && !axisDefinite {
+		return false
+	}
+	if !tr.minTrackSizingFunction.isLengthOrPercent() || !tr.maxTrackSizingFunction.isLengthOrPercent() {
+		return false
+	}
+	return tr.baseSize == tr.growthLimit
 }
 
 func distributeSpaceUpToLimits(

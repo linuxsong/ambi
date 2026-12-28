@@ -3,6 +3,8 @@
 
 package layout
 
+import "math"
+
 // computeRootLayout lays out the root node of a layout run.
 //
 // The root's containing block is the initial containing block (ICB), which
@@ -68,7 +70,13 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 		axis:                       requestedAxisBoth,
 		runMode:                    runModePerformLayout,
 	}
+	prevFF := t.curFeedForward
+	t.curFeedForward = newFeedForwardCtx(
+		rootAxisFeedForward(rootAvailable.Width),
+		rootAxisFeedForward(rootAvailable.Height),
+	)
 	output := t.computeChildLayout(root, inputs)
+	t.curFeedForward = prevFF
 
 	style = &t.nodes[root].style
 	padding := resolveRectOrZero(style.Padding, availableWidth)
@@ -123,6 +131,13 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 	if n := &t.nodes[id]; n.cache.dropFinalLayout() && n.hasParent {
 		n.evictedGen = t.nodes[n.parent].cacheGen
+	}
+	if len(t.observedConstraints) > 0 {
+		delete(t.observedFeedForward, id)
+		if obs, ok := t.observedConstraints[id]; ok {
+			obs.Active = false
+			t.observedConstraints[id] = obs
+		}
 	}
 	t.setUnroundedLayout(id, layoutWithOrder(0))
 	for _, child := range t.childIDs(id) {
@@ -272,4 +287,392 @@ func computeScrollableOverflowContribution(location Point[float32], size Size[fl
 		}
 	}
 	return contribution
+}
+
+// feedForwardAxis describes the feed-forward constraint on one axis of a node's
+// outer border box (or inner content box after toInnerFeedForward).
+type feedForwardAxis struct {
+	min             float32
+	max             float32
+	tight           bool
+	basisKnown      bool
+	unboundedScroll bool
+}
+
+// feedForwardCtx carries the two-axis feed-forward provenance for the node
+// currently being laid out. valid is always true when constructed by
+// newFeedForwardCtx.
+type feedForwardCtx struct {
+	x, y  feedForwardAxis
+	valid bool
+}
+
+func newFeedForwardCtx(x, y feedForwardAxis) feedForwardCtx {
+	return feedForwardCtx{x: x, y: y, valid: true}
+}
+
+func (c feedForwardCtx) getAbs(axis absoluteAxis) feedForwardAxis {
+	if axis == absoluteAxisHorizontal {
+		return c.x
+	}
+	return c.y
+}
+
+func (c feedForwardCtx) main(dir FlexDirection) feedForwardAxis {
+	if dir.isRow() {
+		return c.x
+	}
+	return c.y
+}
+
+func (c feedForwardCtx) cross(dir FlexDirection) feedForwardAxis {
+	if dir.isRow() {
+		return c.y
+	}
+	return c.x
+}
+
+func sanitizeFFNonNeg(v float32) float32 {
+	if v != v || v <= 0 || math.IsInf(float64(v), 1) {
+		return 0
+	}
+	return v
+}
+
+func tightFFAxis(v float32, basisKnown bool) feedForwardAxis {
+	v = sanitizeFFNonNeg(v)
+	return feedForwardAxis{min: v, max: v, tight: true, basisKnown: basisKnown}
+}
+
+func looseFFAxis(lo, hi float32, basisKnown, unboundedScroll bool) feedForwardAxis {
+	lo = sanitizeFFNonNeg(lo)
+	if hi != hi || hi <= 0 {
+		hi = 0
+	}
+	if hi <= lo {
+		hi = posInf32
+	}
+	return feedForwardAxis{
+		min:             lo,
+		max:             hi,
+		tight:           false,
+		basisKnown:      basisKnown,
+		unboundedScroll: unboundedScroll,
+	}
+}
+
+func rootAxisFeedForward(av AvailableSpace) feedForwardAxis {
+	if av.IsDefinite() {
+		hi := sanitizeFFNonNeg(av.Value)
+		if hi <= 0 {
+			return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: true}
+		}
+		return feedForwardAxis{min: 0, max: hi, tight: false, basisKnown: true}
+	}
+	return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: true}
+}
+
+func hasPercentEdgesX(style *Style) bool {
+	return style.Padding.Left.Kind == DimPercent || style.Padding.Right.Kind == DimPercent ||
+		style.Border.Left.Kind == DimPercent || style.Border.Right.Kind == DimPercent
+}
+
+func hasPercentEdgesY(style *Style) bool {
+	return style.Padding.Top.Kind == DimPercent || style.Padding.Bottom.Kind == DimPercent ||
+		style.Border.Top.Kind == DimPercent || style.Border.Bottom.Kind == DimPercent
+}
+
+func axisDimUnknown(d Dimension, axisBasisKnown, unknownPB bool, boxSizing BoxSizing) bool {
+	if d.Kind == DimPercent && !axisBasisKnown {
+		return true
+	}
+	return d.Kind != DimAuto && boxSizing == ContentBox && unknownPB
+}
+
+func resolveKnownSizePair(s Size[Dimension], parentSize Size[optF32], unknownX, unknownY bool, aspectRatio optF32, boxSizing BoxSizing, pb Size[float32], unknownPBX, unknownPBY bool) Size[optF32] {
+	var raw Size[optF32]
+	if !unknownX {
+		raw.Width = s.Width.maybeResolve(parentSize.Width)
+	}
+	if !unknownY {
+		raw.Height = s.Height.maybeResolve(parentSize.Height)
+	}
+	if aspectRatio.isSome() {
+		// Only transfer across axes when the source axis is known (not an unknown percentage).
+		if raw.Width.isSome() && s.Height.IsAuto() && !unknownX {
+			raw = maybeApplyAspectRatio(raw, aspectRatio)
+		} else if raw.Height.isSome() && s.Width.IsAuto() && !unknownY {
+			raw = maybeApplyAspectRatio(raw, aspectRatio)
+		}
+	}
+	if boxSizing == ContentBox {
+		if !unknownPBX {
+			raw.Width = raw.Width.maybeAdd(some(pb.Width))
+		} else {
+			raw.Width = none
+		}
+		if !unknownPBY {
+			raw.Height = raw.Height.maybeAdd(some(pb.Height))
+		} else {
+			raw.Height = none
+		}
+	}
+	return raw
+}
+
+type selfAxisFFInput struct {
+	parent         feedForwardAxis
+	definitePB     float32
+	safePreferred  optF32
+	safeMin        optF32
+	safeMax        optF32
+	unknownPB      bool
+	unknownPref    bool
+	unknownMin     bool
+	unknownMax     bool
+	aspectPolluted bool
+	inherentMode   bool
+	ratioHeightCap optF32
+}
+
+func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
+	polluted := func(cand float32) bool {
+		if in.aspectPolluted {
+			return true
+		}
+		return in.ratioHeightCap.isSome() && float32(in.ratioHeightCap) > cand
+	}
+
+	// minMaxLocked: max <= max(safeMin, definitePB) forces Tight even when preferred is unknown.
+	if !in.unknownPB && !in.unknownMin && !in.unknownMax && in.safeMax.isSome() {
+		locked := f32Max(in.safeMin.unwrapOr(0), in.definitePB)
+		if float32(in.safeMax) <= locked && !polluted(locked) {
+			return tightFFAxis(locked, in.parent.basisKnown)
+		}
+	}
+
+	// Branch 1: inherit parent Tight.
+	if in.parent.tight && !in.unknownPB && !in.unknownMin && !in.unknownMax {
+		v := f32Max(maybeClampF(in.parent.min, in.safeMin, in.safeMax), in.definitePB)
+		if !polluted(v) {
+			return tightFFAxis(v, in.parent.basisKnown)
+		}
+	}
+
+	// Branch 2: self Tight from own definite preferred size.
+	if in.inherentMode && !in.unknownPB && !in.unknownPref && !in.unknownMin && !in.unknownMax && in.safePreferred.isSome() {
+		v := f32Max(maybeClampF(float32(in.safePreferred), in.safeMin, in.safeMax), in.definitePB)
+		if !polluted(v) {
+			return tightFFAxis(v, in.parent.basisKnown)
+		}
+	}
+
+	// Branch 3: Loose / Unbounded preserving independent resolvable absolute Min / Max.
+	var lo float32
+	if !in.unknownPB {
+		lo = f32Max(lo, in.definitePB)
+	}
+	if !in.unknownMin && in.safeMin.isSome() {
+		lo = f32Max(lo, float32(in.safeMin))
+	}
+	hi := in.parent.max
+	if in.parent.tight || in.unknownPB || in.unknownMin || in.aspectPolluted {
+		hi = posInf32
+	}
+	if !in.unknownMax && in.safeMax.isSome() && !in.unknownMin && !in.unknownPB && !in.aspectPolluted {
+		hi = f32Min(hi, float32(in.safeMax))
+	}
+	return looseFFAxis(lo, hi, in.parent.basisKnown, in.parent.unboundedScroll)
+}
+
+func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwardCtx) feedForwardCtx {
+	if !incoming.valid {
+		return feedForwardCtx{}
+	}
+	inherent := inputs.sizingMode == sizingModeInherentSize
+	aspectRatio := style.aspectRatioOpt()
+
+	unknownPBX := hasPercentEdgesX(style) && !incoming.x.basisKnown
+	unknownPBY := hasPercentEdgesY(style) && !incoming.x.basisKnown
+
+	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width)
+	border := resolveRectOrZero(style.Border, inputs.parentSize.Width)
+	pbSum := sumAxes(rectAdd(padding, border))
+
+	rawUnkPrefX := inherent && axisDimUnknown(style.Size.Width, incoming.x.basisKnown, unknownPBX, style.BoxSizing)
+	rawUnkPrefY := inherent && axisDimUnknown(style.Size.Height, incoming.y.basisKnown, unknownPBY, style.BoxSizing)
+	rawUnkMinX := axisDimUnknown(style.MinSize.Width, incoming.x.basisKnown, unknownPBX, style.BoxSizing)
+	rawUnkMinY := axisDimUnknown(style.MinSize.Height, incoming.y.basisKnown, unknownPBY, style.BoxSizing)
+	rawUnkMaxX := axisDimUnknown(style.MaxSize.Width, incoming.x.basisKnown, unknownPBX, style.BoxSizing)
+	rawUnkMaxY := axisDimUnknown(style.MaxSize.Height, incoming.y.basisKnown, unknownPBY, style.BoxSizing)
+
+	unkPrefX, unkPrefY := rawUnkPrefX, rawUnkPrefY
+	unkMinX, unkMinY := rawUnkMinX, rawUnkMinY
+	unkMaxX, unkMaxY := rawUnkMaxX, rawUnkMaxY
+	var aspectPollutedX, aspectPollutedY bool
+	if aspectRatio.isSome() {
+		if inherent && style.Size.Width.IsAuto() && style.Size.Height.Kind != DimAuto && (rawUnkPrefY || (style.BoxSizing == ContentBox && unknownPBX)) {
+			unkPrefX = true
+			aspectPollutedX = true
+		}
+		if inherent && style.Size.Height.IsAuto() && style.Size.Width.Kind != DimAuto && (rawUnkPrefX || (style.BoxSizing == ContentBox && unknownPBY)) {
+			unkPrefY = true
+			aspectPollutedY = true
+		}
+		if style.MinSize.Width.IsAuto() && style.MinSize.Height.Kind != DimAuto && (rawUnkMinY || (style.BoxSizing == ContentBox && unknownPBX)) {
+			unkMinX = true
+			aspectPollutedX = true
+		}
+		if style.MinSize.Height.IsAuto() && style.MinSize.Width.Kind != DimAuto && (rawUnkMinX || (style.BoxSizing == ContentBox && unknownPBY)) {
+			unkMinY = true
+			aspectPollutedY = true
+		}
+		if style.MaxSize.Width.IsAuto() && style.MaxSize.Height.Kind != DimAuto && (rawUnkMaxY || (style.BoxSizing == ContentBox && unknownPBX)) {
+			unkMaxX = true
+			aspectPollutedX = true
+		}
+		if style.MaxSize.Height.IsAuto() && style.MaxSize.Width.Kind != DimAuto && (rawUnkMaxX || (style.BoxSizing == ContentBox && unknownPBY)) {
+			unkMaxY = true
+			aspectPollutedY = true
+		}
+	}
+
+	safeMin := resolveKnownSizePair(style.MinSize, inputs.parentSize, rawUnkMinX, rawUnkMinY, aspectRatio, style.BoxSizing, pbSum, unknownPBX, unknownPBY)
+	safeMax := resolveKnownSizePair(style.MaxSize, inputs.parentSize, rawUnkMaxX, rawUnkMaxY, aspectRatio, style.BoxSizing, pbSum, unknownPBX, unknownPBY)
+	safePref := sizeNone
+	if inherent {
+		safePref = resolveKnownSizePair(style.Size, inputs.parentSize, rawUnkPrefX, rawUnkPrefY, aspectRatio, style.BoxSizing, pbSum, unknownPBX, unknownPBY)
+	}
+	if unkMinX {
+		safeMin.Width = none
+	}
+	if unkMinY {
+		safeMin.Height = none
+	}
+	if unkMaxX {
+		safeMax.Width = none
+	}
+	if unkMaxY {
+		safeMax.Height = none
+	}
+	if unkPrefX {
+		safePref.Width = none
+	}
+	if unkPrefY {
+		safePref.Height = none
+	}
+
+	outX := refineSingleSelfAxis(selfAxisFFInput{
+		parent:         incoming.x,
+		definitePB:     pbSum.Width,
+		safePreferred:  safePref.Width,
+		safeMin:        safeMin.Width,
+		safeMax:        safeMax.Width,
+		unknownPB:      unknownPBX,
+		unknownPref:    unkPrefX,
+		unknownMin:     unkMinX,
+		unknownMax:     unkMaxX,
+		aspectPolluted: aspectPollutedX,
+		inherentMode:   inherent,
+		ratioHeightCap: none,
+	})
+
+	ratioHeightCap := none
+	if inherent && aspectRatio.isSome() {
+		if !outX.tight {
+			aspectPollutedY = true
+		} else {
+			ratioHeightCap = some(sanitizeNonNegFinite(outX.min / float32(aspectRatio)))
+		}
+	}
+
+	outY := refineSingleSelfAxis(selfAxisFFInput{
+		parent:         incoming.y,
+		definitePB:     pbSum.Height,
+		safePreferred:  safePref.Height,
+		safeMin:        safeMin.Height,
+		safeMax:        safeMax.Height,
+		unknownPB:      unknownPBY,
+		unknownPref:    unkPrefY,
+		unknownMin:     unkMinY,
+		unknownMax:     unkMaxY,
+		aspectPolluted: aspectPollutedY,
+		inherentMode:   inherent,
+		ratioHeightCap: ratioHeightCap,
+	})
+
+	return newFeedForwardCtx(outX, outY)
+}
+
+func toInnerSingleAxis(self feedForwardAxis, overflow Overflow, inset float32, unknownPB bool) feedForwardAxis {
+	if overflow == OverflowScroll {
+		return feedForwardAxis{
+			min:             0,
+			max:             posInf32,
+			tight:           false,
+			basisKnown:      self.tight && !unknownPB,
+			unboundedScroll: true,
+		}
+	}
+	if unknownPB {
+		return looseFFAxis(0, self.max, false, self.unboundedScroll)
+	}
+	if self.tight {
+		return tightFFAxis(f32Max(self.min-inset, 0), true)
+	}
+	lo := f32Max(self.min-inset, 0)
+	hi := posInf32
+	if !math.IsInf(float64(self.max), 1) {
+		hi = f32Max(self.max-inset, 0)
+	}
+	return looseFFAxis(lo, hi, false, self.unboundedScroll)
+}
+
+func toInnerFeedForward(style *Style, inputs layoutInput, selfFF feedForwardCtx) feedForwardCtx {
+	if !selfFF.valid {
+		return feedForwardCtx{}
+	}
+	unknownPBX := hasPercentEdgesX(style) && !selfFF.x.basisKnown
+	unknownPBY := hasPercentEdgesY(style) && !selfFF.x.basisKnown
+
+	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width)
+	border := resolveRectOrZero(style.Border, inputs.parentSize.Width)
+	inset := sumAxes(rectAdd(padding, border))
+	if style.Overflow.Y == OverflowScroll {
+		inset.Width += style.ScrollbarWidth
+	}
+	if style.Overflow.X == OverflowScroll {
+		inset.Height += style.ScrollbarWidth
+	}
+	return newFeedForwardCtx(
+		toInnerSingleAxis(selfFF.x, style.Overflow.X, inset.Width, unknownPBX),
+		toInnerSingleAxis(selfFF.y, style.Overflow.Y, inset.Height, unknownPBY),
+	)
+}
+
+func axisToObservedBounds(a feedForwardAxis) (minV, maxV float32) {
+	if a.tight {
+		v := sanitizeFFNonNeg(a.min)
+		return v, v
+	}
+	lo := sanitizeFFNonNeg(a.min)
+	hi := a.max
+	if hi != hi || hi <= lo {
+		hi = posInf32
+	}
+	return lo, hi
+}
+
+func (t *Tree) recordObservedConstraints(id NodeID, n *node, inputs layoutInput) {
+	selfFF := refineSelfFeedForward(&n.style, inputs, t.curFeedForward)
+	innerFF := toInnerFeedForward(&n.style, inputs, selfFF)
+	minW, maxW := axisToObservedBounds(innerFF.x)
+	minH, maxH := axisToObservedBounds(innerFF.y)
+	t.observedConstraints[id] = ObservedConstraints{
+		MinWidth:  minW,
+		MaxWidth:  maxW,
+		MinHeight: minH,
+		MaxHeight: maxH,
+		Active:    true,
+	}
 }

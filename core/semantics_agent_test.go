@@ -48,6 +48,7 @@ func TestEditableTextSemanticsExportDirtyAndOpSetValue(t *testing.T) {
 	explicitPH := NewState(false)
 	secureFlag := NewState(false)
 	useCustomSet := NewState(false)
+	withOpts := NewState(false)
 	var filterMode string
 	var customSetVal string
 
@@ -71,6 +72,9 @@ func TestEditableTextSemanticsExportDirtyAndOpSetValue(t *testing.T) {
 			builder.OnSetValue(func(_ *Cx, val string) {
 				customSetVal = val
 			})
+		}
+		if withOpts.Get(cx) {
+			builder.Options([]string{"opt-a", "opt-b"})
 		}
 		return WithSemantics(builder.Build(),
 			EditableText(EditableTextSpec{
@@ -259,7 +263,12 @@ func TestEditableTextSemanticsExportDirtyAndOpSetValue(t *testing.T) {
 		t.Fatalf("Secure(true) should strip value: val=%q secure=%v", edNode.Value(), edNode.Secure())
 	}
 	secureFlag.Set(false)
+	withOpts.Set(true)
 	hc.Settle()
+	edNode, _ = semTreeOf(hc).Find("ed")
+	if opts, ok := edNode.Options(); !ok || !slices.Equal(opts, []string{"opt-a", "opt-b"}) {
+		t.Fatalf("pre-redacted editable Options() = (%v, %v), want ([opt-a opt-b], true)", opts, ok)
+	}
 	rawNode := hc.win.pipeline.tree.arena.resolve(edID)
 	rawNode.cold.editable.redacted = true
 	if !nodeIsSemRedacted(rawNode) {
@@ -271,7 +280,11 @@ func TestEditableTextSemanticsExportDirtyAndOpSetValue(t *testing.T) {
 	if edNode.Value() != "" || edNode.Placeholder() != "" {
 		t.Fatalf("editable.redacted should strip value and placeholder: val=%q ph=%q", edNode.Value(), edNode.Placeholder())
 	}
+	if opts, ok := edNode.Options(); ok || opts != nil {
+		t.Fatalf("editable.redacted should strip options: opts=%v ok=%v", opts, ok)
+	}
 	rawNode.cold.editable.redacted = false
+	withOpts.Set(false)
 	hc.win.pipeline.tree.markDirty(rawNode, dirtySemantics)
 	hc.Settle()
 	if err := hc.win.pipeline.lastVerifyErr; err != nil {
@@ -324,7 +337,7 @@ func TestSemanticsOptionsRareAndOnSelectMultiselect(t *testing.T) {
 		}
 
 		privCombo := WithSemantics(
-			NewSemantics().Role(RoleComboBox).Label("Secret").HeadingLevel(0).Level(2).Options([]string{"p1", "p2"}).Build(),
+			NewSemantics().Role(RoleComboBox).Label("Secret").Level(2).Options([]string{"p1", "p2"}).Build(),
 			Div().ID("priv_combo").Private().Style(NewStyle().Width(80).Height(24).Build()),
 		)
 		privOnlyOpts := WithSemantics(
@@ -532,6 +545,10 @@ func TestSemanticsOptionsRareAndOnSelectMultiselect(t *testing.T) {
 	}
 	midOverrideFalse.Set(false)
 	hc.Settle()
+	itemNode, _ = semTreeOf(hc).Find("item")
+	if acts := semActionsSlice(itemNode); !slices.Equal(acts, []string{"select", "deselect"}) {
+		t.Fatalf("restored Multiselectable(true) failed: acts=%v", acts)
+	}
 
 	// Busy blocks select and deselect.
 	itemBusy.Set(true)
@@ -698,12 +715,9 @@ func TestShadowAppAndSyncFrameGenCoverage(t *testing.T) {
 
 	// 4. Per-hook attachedCommitSeq isolation (3 scenarios) & AttachAgentHook rejection on closing/closed App.
 	appIso := NewApp()
-	counter := NewState(0)
 	hcIso := newHeadlessCore(corebridge.HeadlessConfig{
-		App: appIso,
-		Root: Func(func(cx *Cx) Element {
-			return Div().ID("box").Style(NewStyle().Width(float32(50 + counter.Get(cx))).Height(20).Build())
-		}),
+		App:    appIso,
+		Root:   Div().ID("box").Style(NewStyle().Width(50).Height(20).Build()),
 		Width:  200,
 		Height: 100,
 	})
@@ -772,7 +786,6 @@ func TestShadowAppAndSyncFrameGenCoverage(t *testing.T) {
 	isoWin.pendingInsets = nil
 	detachB()
 	detachC()
-	_ = counter
 
 	// AttachAgentHook rejects appClosing and appClosed; finishCloseApp zeroes agentHookCount.
 	hookKeep := &testAgentHook{}

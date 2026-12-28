@@ -99,6 +99,10 @@ const (
 	semActDeselect
 )
 
+const semBusyBlockedActions = semActActivate | semActToggle | semActSetValue |
+	semActIncrement | semActDecrement | semActExpand | semActCollapse |
+	semActSelect | semActDeselect
+
 var semActionNames = [...]string{
 	"activate",
 	"toggle",
@@ -264,7 +268,7 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 	if readOnly && op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 {
 		return false
 	}
-	if busy && op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse|semActSelect|semActDeselect) != 0 {
+	if busy && op&semBusyBlockedActions != 0 {
 		return false
 	}
 	return true
@@ -2371,7 +2375,10 @@ func semNodeMatchesFullRedaction(sn *semNode) bool {
 	if len(sn.rare.describedByIDs) != 0 {
 		return false
 	}
-	if sn.rare.hasOptions || len(sn.rare.options) != 0 {
+	if sn.rare.hasOptions {
+		return false
+	}
+	if len(sn.rare.options) != 0 {
 		return false
 	}
 	return true

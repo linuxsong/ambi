@@ -561,7 +561,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
+	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
+	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
+		didWork = true
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()

@@ -935,3 +935,111 @@ func TestDevAgentRedactedScreenshotReuse(t *testing.T) {
 		t.Fatalf("unredacted private pixel = (%x,%x,%x,%x), want red", rPriv2, gPriv2, bPriv2, aPriv2)
 	}
 }
+
+func TestDevAttachAgentRootComputedCheckCleanResolvesAct(t *testing.T) {
+	raw := core.NewState(0)
+	parity := core.NewComputed(func(rc core.ReadContext) int {
+		return raw.Get(rc) % 2
+	})
+	activatedCh := make(chan struct{})
+
+	h := dev.NewHeadless(core.Column(
+		core.Each([]int{0}, func(int) string { return "k" }, func(cx *core.Cx, _, _ int) core.Element {
+			_ = parity.Get(cx)
+			return core.Div()
+		}),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleButton).OnActivate(func(*core.Cx) {
+				raw.Set(2)
+				close(activatedCh)
+			}).Build(),
+			core.Div().ID("parity-btn"),
+		),
+	))
+	defer h.Close()
+	h.App().SetAgentCapability(core.Mutate)
+
+	srv, err := dev.AttachAgent(h.App())
+	if err != nil {
+		t.Fatalf("AttachAgent failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	pipeServer, pipeClient := net.Pipe()
+	srv.ServeConn(pipeServer)
+	client := agent.NewClient(pipeClient, pipeClient)
+	defer func() { _ = client.Close() }()
+
+	type obsOutcome struct {
+		res agent.ObserveResult
+		err error
+	}
+	obsCh := make(chan obsOutcome, 1)
+	go func() {
+		if _, herr := client.Hello(agent.HelloParams{
+			Client:       "parity-e2e",
+			Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate},
+		}); herr != nil {
+			obsCh <- obsOutcome{err: herr}
+			return
+		}
+		res, oerr := client.Observe(agent.ObserveParams{})
+		obsCh <- obsOutcome{res: res, err: oerr}
+	}()
+
+	var obs agent.ObserveResult
+	obsDone := false
+	for obsDeadline := time.Now().Add(2 * time.Second); !obsDone && time.Now().Before(obsDeadline); {
+		h.Run(nil)
+		select {
+		case out := <-obsCh:
+			if out.err != nil {
+				t.Fatalf("Hello/Observe failed: %v", out.err)
+			}
+			obs = out.res
+			obsDone = true
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	if !obsDone {
+		t.Fatal("timed out waiting for Hello/Observe")
+	}
+
+	type actOutcome struct {
+		res agent.ActResult
+		err error
+	}
+	actCh := make(chan actOutcome, 1)
+	go func() {
+		res, aerr := client.Act(agent.ActParams{
+			Rev:    obs.Rev,
+			Target: "parity-btn",
+			Op:     agent.OpActivate,
+		})
+		actCh <- actOutcome{res: res, err: aerr}
+	}()
+
+	actDispatched := false
+	for actDeadline := time.Now().Add(2 * time.Second); !actDispatched && time.Now().Before(actDeadline); {
+		h.Run(nil)
+		select {
+		case <-activatedCh:
+			actDispatched = true
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	if !actDispatched {
+		t.Fatal("timed out waiting for Act handler execution")
+	}
+
+	// Single Frame() converges rootSub computedCheck -> computedClean and must resolve Act immediately.
+	h.Frame()
+	select {
+	case out := <-actCh:
+		if out.err != nil || !out.res.OK {
+			t.Fatalf("Act after rootSub Check->Clean Frame() = (%+v, %v), want OK", out.res, out.err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Act timed out after single Frame() converging rootSub computedCheck -> computedClean")
+	}
+}

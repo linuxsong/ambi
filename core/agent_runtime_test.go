@@ -346,7 +346,7 @@ func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
 				WithSemantics(NewSemantics().Role(RoleButton).Busy(true).OnActivate(func(*Cx) {}).Build(),
 					Div().ID("busy-btn"),
 				),
-				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(),
+				WithSemantics(NewSemantics().Role(RoleButton).Secure(true).OnActivate(func(*Cx) {}).Build(),
 					Div().ID("dis-btn").Disabled(true),
 				),
 				WithSemantics(NewSemantics().
@@ -402,6 +402,9 @@ func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
 	if res := aw.Act(corebridge.AgentActRequest{Rev: 0, Target: "btn", Op: "press", GrantedCap: corebridge.AgentCapRead}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
 		t.Fatalf("low base cap = %+v, want denied", res)
 	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev() + 99, Target: "dis-btn", Op: "set_value", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("set_value without Mutate cap = %+v, want denied", res)
+	}
 	// 2) Stale rev before NotFound.
 	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev() + 99, Target: "missing", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrStale {
 		t.Fatalf("stale rev = %+v, want stale", res)
@@ -410,8 +413,8 @@ func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
 	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "missing", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
 		t.Fatalf("missing target = %+v, want not_found", res)
 	}
-	// 4) Disabled before node cap/bad_request.
-	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "dis-btn", Op: "set_value", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+	// 4) Disabled before node cap (Sensitive on Secure dis-btn) / bad_request.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "dis-btn", Op: "set_value", GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
 		t.Fatalf("disabled node = %+v, want disabled", res)
 	}
 	// 5) Node cap Denied before Busy/BadRequest (sec-ro is Secure + ReadOnly; sec-busy is Secure + Busy).
@@ -750,6 +753,31 @@ func TestAgentHiddenAndInactiveWindowDispatchAndFlush(t *testing.T) {
 	if aerr != nil || findAgentSnap(snap.Tree, "hidden-btn").Label != "1" {
 		t.Fatalf("post-flush hidden+inactive observe = %+v err=%v", snap, aerr)
 	}
+
+	// P2-1: inner retireAll must mark outer frames on dispatchFrameStack aborted.
+	router := &win.input
+	router.enterAgentDispatch()
+	if router.dismissDispatchAborted() {
+		t.Fatal("outer agent dispatch frame must not start aborted")
+	}
+	router.enterInputDispatch(99, PointerMouse, PointerDown, PointerButtonPrimary)
+	router.retireAll(deliverySilent)
+	router.leaveInputDispatch()
+	if !router.dismissDispatchAborted() {
+		t.Fatal("outer frame dismissDispatchAborted() = false after inner retireAll, want true")
+	}
+	router.leaveInputDispatch()
+
+	// P2-2: Observe rejects appClosing with AgentErrNotFound.
+	app.postMu.Lock()
+	app.lifeState = appClosing
+	app.postMu.Unlock()
+	if _, cerr := aw.Observe(true, corebridge.AgentCapRead); cerr == nil || cerr.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("appClosing Observe err = %+v, want not_found", cerr)
+	}
+	app.postMu.Lock()
+	app.lifeState = appAlive
+	app.postMu.Unlock()
 }
 
 func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
@@ -759,9 +787,14 @@ func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
 
 	labelState := NewState("v1")
 	mountDyn := NewState(false)
+	mountChain := NewState(false)
+	mountDyn2 := NewState(false)
 	downgradeOnMount := NewState(false)
 	dynAct := NewAction("dyn.run", Interact)
+	dyn2Act := NewAction("dyn2.run", Interact)
 	dynRuns := 0
+	dyn2Runs := 0
+	pointerMutates := false
 
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
 		App: app,
@@ -771,12 +804,29 @@ func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
 					Role(RoleButton).
 					Label(labelState.Get(cx)).
 					OnActivate(func(*Cx) {}).Build(),
-					Div().ID("base-btn"),
+					Div().ID("base-btn").Style(NewStyle().Width(80).Height(32).Build()).OnPointer(func(*Cx, PointerEvent) bool {
+						if pointerMutates {
+							pointerMutates = false
+							mountChain.Set(true)
+						}
+						return false
+					}),
 				),
 			}
 			if mountDyn.Get(cx) {
 				children = append(children, Div().ID("dyn-node").
 					On(dynAct.Handle(func(*Cx) error { dynRuns++; return nil })))
+			}
+			if mountChain.Get(cx) {
+				children = append(children, Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onMount: func(*Cx) {
+						mountDyn2.Set(true)
+					}}
+				}))
+			}
+			if mountDyn2.Get(cx) {
+				children = append(children, Div().ID("dyn2-node").
+					On(dyn2Act.Handle(func(*Cx) error { dyn2Runs++; return nil })))
 			}
 			if downgradeOnMount.Get(cx) {
 				children = append(children, Mount(func(*InitContext) *mountHookComp {
@@ -814,6 +864,34 @@ func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
 		t.Fatalf("dynamic mount Invoke = %+v dynRuns=%d", resDyn, dynRuns)
 	}
 
+	// 2b. P1-2 fixed-point convergence: queued postEvent + discrete input updates label
+	//     and chains OnMount -> state mutation -> dynamic mount in one flush.
+	oldRev := aw.WaitState().SemRev
+	hc.win.pipeline.enqueuePostEvent(func() {
+		labelState.Set("v3-post")
+	})
+	pointerMutates = true
+	hc.win.input.enqueuePendingInput(pendingInput{
+		kind:    inputKindPointer,
+		pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 10, Y: 10}},
+	})
+	resPostStale := aw.Act(corebridge.AgentActRequest{
+		Rev: oldRev, Target: "base-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resPostStale.Err == nil || resPostStale.Err.Code != corebridge.AgentErrStale {
+		t.Fatalf("postEvent+input fixed-point Act(oldRev) = %+v, want stale", resPostStale)
+	}
+	snapPost, obsErr := aw.Observe(true, corebridge.AgentCapMutate)
+	if obsErr != nil || findAgentSnap(snapPost.Tree, "base-btn").Label != "v3-post" {
+		t.Fatalf("postEvent fixed-point Observe = %+v err=%v, want label v3-post", snapPost, obsErr)
+	}
+	resDyn2 := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "dyn2.run", Target: "dyn2-node", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if resDyn2.Err != nil || dyn2Runs != 1 {
+		t.Fatalf("chained OnMount Invoke = %+v dyn2Runs=%d, want ok/1", resDyn2, dyn2Runs)
+	}
+
 	// 3. Flush midway capability downgrade via OnMount -> post-flush recheck returns AgentErrDenied.
 	revBefore := aw.WaitState().SemRev
 	downgradeOnMount.Set(true)
@@ -823,6 +901,90 @@ func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
 	if resDown.Err == nil || resDown.Err.Code != corebridge.AgentErrDenied {
 		t.Fatalf("mid-flush downgrade = %+v, want denied", resDown)
 	}
+
+	// 4. Exercise all 4 early-break guards in flushDiscreteInputForAgent (D3612).
+	// (a) drainPendingInsets marks appClosing synchronously via SafeAreaInsets Selector.
+	insetApp := newInitializedApp()
+	insetSub := NewState(false)
+	var insetHC *headlessCore
+	insetSel := NewSelector(func(rc ReadContext) float32 {
+		top := insetHC.win.SafeAreaInsetsSource().Get(rc).Top
+		if top > 0 {
+			insetApp.postMu.Lock()
+			insetApp.lifeState = appClosing
+			insetApp.postMu.Unlock()
+		}
+		return top
+	})
+	insetHC = newHeadlessCore(corebridge.HeadlessConfig{
+		App: insetApp,
+		Root: Func(func(cx *Cx) Element {
+			if insetSub.Get(cx) {
+				_ = insetSel.Is(cx, 9)
+			}
+			return Div()
+		}),
+	})
+	insetSub.Set(true)
+	insetHC.Frame()
+	insetHC.win.pendingInsets = &WindowInsets{SafeArea: EdgeInsets{Top: 9}}
+	insetHC.win.agentWindow().FlushDiscreteInput()
+	if insetApp.canAcceptWindow() {
+		t.Fatal("expected drainPendingInsets effect to mark insetApp closing")
+	}
+	insetApp.postMu.Lock()
+	insetApp.lifeState = appAlive
+	insetApp.postMu.Unlock()
+	insetHC.Close()
+	insetApp.closeApp()
+
+	// (b) drainAppWork closes window.
+	workApp := newInitializedApp()
+	workHC := newHeadlessCore(corebridge.HeadlessConfig{App: workApp, Root: Div()})
+	workApp.postExternal(func() { workHC.Close() })
+	workHC.win.agentWindow().FlushDiscreteInput()
+	if !workHC.win.closed {
+		t.Fatal("expected drainAppWork to close workHC")
+	}
+	workApp.closeApp()
+
+	// (c) drainAgentInputsAndWork closes window.
+	inpApp := newInitializedApp()
+	var inpHC *headlessCore
+	inpHC = newHeadlessCore(corebridge.HeadlessConfig{
+		App: inpApp,
+		Root: Div().Style(NewStyle().Width(80).Height(40).Build()).OnPointer(func(*Cx, PointerEvent) bool {
+			inpHC.Close()
+			return true
+		}),
+	})
+	inpHC.win.input.enqueuePendingInput(pendingInput{
+		kind:    inputKindPointer,
+		pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 10, Y: 10}},
+	})
+	inpHC.win.agentWindow().FlushDiscreteInput()
+	if !inpHC.win.closed {
+		t.Fatal("expected drainAgentInputsAndWork to close inpHC")
+	}
+	inpApp.closeApp()
+
+	// (d) runBatchedFrameWork postEvent marks appClosing.
+	frameApp := newInitializedApp()
+	frameHC := newHeadlessCore(corebridge.HeadlessConfig{App: frameApp, Root: Div()})
+	frameHC.win.pipeline.enqueuePostEvent(func() {
+		frameApp.postMu.Lock()
+		frameApp.lifeState = appClosing
+		frameApp.postMu.Unlock()
+	})
+	frameHC.win.agentWindow().FlushDiscreteInput()
+	if frameApp.canAcceptWindow() {
+		t.Fatal("expected runBatchedFrameWork postEvent to mark frameApp closing")
+	}
+	frameApp.postMu.Lock()
+	frameApp.lifeState = appAlive
+	frameApp.postMu.Unlock()
+	frameHC.Close()
+	frameApp.closeApp()
 }
 
 func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
@@ -834,12 +996,17 @@ func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
 	badInputAct := NewAction("app.badinput", Interact)
 	failAct := NewAction("app.fail", Interact)
 	missingHandlerAct := NewAction("app.nohandler", Interact)
+	reenterAct := NewAction("app.reenter", Interact)
+	panicBatchAct := NewAction("app.panic_batch", Interact)
 
 	// 1. Windowless AgentInvokeApp (no open window).
 	app := newInitializedApp()
 	app.SetAgentCapability(Mutate)
 	gotCount := 0
 	plainRuns := 0
+	reenterChecked := false
+	var openedHC *headlessCore
+	var rt corebridge.AgentRuntime
 	app.On(typedAct.Handle(func(_ *Cx, p payload) error {
 		gotCount = p.Count
 		return nil
@@ -854,9 +1021,27 @@ func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
 	app.On(failAct.Handle(func(*Cx) error {
 		return errors.New("boom")
 	}))
+	app.On(reenterAct.Handle(func(*Cx) error {
+		if res := rt.AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+			t.Errorf("reentrant AgentInvokeApp = %+v, want failed", res)
+		}
+		openedHC = newHeadlessCore(corebridge.HeadlessConfig{
+			App:  app,
+			Root: Div().ID("opened-in-invoke"),
+		})
+		if !openedHC.win.agentWindow().WaitState().BusyForAgent {
+			t.Error("window opened inside AgentInvokeApp must report BusyForAgent=true")
+		}
+		reenterChecked = true
+		return nil
+	}))
+	app.On(panicBatchAct.Handle(func(*Cx) error {
+		app.Batch(func() {})
+		panic("app invoke batch panic")
+	}))
 	app.RegisterActions(missingHandlerAct)
 
-	rt := app.newBridgeHandle().(corebridge.AgentRuntime)
+	rt = app.newBridgeHandle().(corebridge.AgentRuntime)
 	if res := (*appBridgeHandle)(nil).AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
 		t.Fatalf("nil AgentInvokeApp = %+v", res)
 	}
@@ -884,6 +1069,43 @@ func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
 	if res := rt.AgentInvokeApp("app.fail", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || !res.Executed {
 		t.Fatalf("generic error handler = %+v", res)
 	}
+
+	// P1-3: capability defense-in-depth, dispatch depth reentrancy, new-window BusyForAgent, and panic-after-Batch unwind.
+	app.SetAgentCapability(Read)
+	if res := rt.AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("AgentInvokeApp under Read cap = %+v, want denied", res)
+	}
+	app.SetAgentCapability(Mutate)
+
+	if res := rt.AgentInvokeApp("app.reenter", nil, json.Unmarshal); res.Err != nil || !reenterChecked || openedHC == nil {
+		t.Fatalf("reenter AgentInvokeApp = %+v checked=%v", res, reenterChecked)
+	}
+	if openedHC.win.agentWindow().WaitState().BusyForAgent {
+		t.Fatal("window opened inside AgentInvokeApp must clear BusyForAgent after return")
+	}
+	hook := &probeAgentHook{}
+	detachHook, err := app.newBridgeHandle().AttachAgentHook(hook)
+	if err != nil {
+		t.Fatalf("AttachAgentHook failed: %v", err)
+	}
+	hook.resolved = 0
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		rt.AgentInvokeApp("app.panic_batch", nil, json.Unmarshal)
+	}()
+	if !panicked || app.inputDispatchDepth != 0 {
+		t.Fatalf("AgentInvokeApp panic state: panicked=%v inputDispatchDepth=%d", panicked, app.inputDispatchDepth)
+	}
+	if hook.resolved != 0 {
+		t.Fatalf("AgentInvokeApp app.Batch + panic must not resolve waiters: hook.resolved=%d", hook.resolved)
+	}
+	detachHook()
+	openedHC.Close()
 
 	// 2. Window-scoped Invoke: typed arg, unfocused bubble to app handler, missing target, handler errors.
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -959,7 +1181,6 @@ func TestAgentNoOpActAndInvokeReturnZeroNextGen(t *testing.T) {
 
 	noopAct := NewAction("noop.act", Interact)
 	postAct := NewAction("post.act", Interact)
-	panicAct := NewAction("panic.act", Interact)
 	counter := NewState(0)
 	postRuns := 0
 
@@ -994,9 +1215,6 @@ func TestAgentNoOpActAndInvokeReturnZeroNextGen(t *testing.T) {
 					On(postAct.Handle(func(*Cx) error {
 						app.postExternal(func() { postRuns++ })
 						return nil
-					})).
-					On(panicAct.Handle(func(*Cx) error {
-						panic("agent invoke panic")
 					})),
 				ScrollView(ScrollViewSpec{
 					Child: Column(
@@ -1229,37 +1447,72 @@ func TestAgentSharedAppCrossWindowBusyForAgent(t *testing.T) {
 	app.On(pingAct.Handle(func(*Cx) error { return nil }))
 
 	var hc2 *headlessCore
+	var hc1 *headlessCore
 	var checkedBusy bool
+	var phase1Checked bool
 	var unmountOrder []string
+	phase1Probe := NewState(0)
 
-	hc1 := newHeadlessCore(corebridge.HeadlessConfig{
+	hc1 = newHeadlessCore(corebridge.HeadlessConfig{
 		App: app,
-		Root: Column(
-			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
-				aw2 := hc2.win.agentWindow()
-				if !aw2.WaitState().BusyForAgent {
-					t.Error("w2 must report BusyForAgent=true while w1 is in dispatch")
+		Root: Func(func(cx *Cx) Element {
+			stage := phase1Probe.Get(cx)
+			if stage == 1 && !IsVerifyReadOnly(cx) && hc1 != nil {
+				aw := hc1.win.agentWindow()
+				curRev := aw.WaitState().SemRev
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: curRev, Target: "missing-target", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("Phase 1 missing target Act = %+v, want failed(window is busy)", res)
 				}
-				if res := aw2.Act(corebridge.AgentActRequest{
-					Rev: aw2.WaitState().SemRev, Target: "w2-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
-				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
-					t.Errorf("w2 Act while w1 busy = %+v, want failed", res)
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: curRev, Target: "ephemeral-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("Phase 1 unmounted target Act = %+v, want failed(window is busy)", res)
 				}
-				if res := aw2.Invoke(corebridge.AgentInvokeRequest{
-					Action: "shared.ping", GrantedCap: corebridge.AgentCapInteract,
-				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
-					t.Errorf("w2 Invoke while w1 busy = %+v, want failed", res)
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: curRev + 99, Target: "w1-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("Phase 1 stale rev Act = %+v, want failed(window is busy)", res)
 				}
-				rt := app.newBridgeHandle().(corebridge.AgentRuntime)
-				if res := rt.AgentInvokeApp("shared.ping", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
-					t.Errorf("AgentInvokeApp while w1 busy = %+v, want failed", res)
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: curRev + 99, Target: "missing-target", Op: "set_value", GrantedCap: corebridge.AgentCapInteract,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+					t.Errorf("Phase 1 set_value lacking Mutate = %+v, want denied", res)
 				}
-				if hc2.CanPumpInline() || hc2.PumpAppOnce() {
-					t.Error("CanPumpInline/PumpAppOnce must be false while w1 is busy")
-				}
-				checkedBusy = true
-			}).Build(), Div().ID("w1-btn")),
-		),
+				phase1Checked = true
+			}
+			items := []Element{
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					aw2 := hc2.win.agentWindow()
+					if !aw2.WaitState().BusyForAgent {
+						t.Error("w2 must report BusyForAgent=true while w1 is in dispatch")
+					}
+					if res := aw2.Act(corebridge.AgentActRequest{
+						Rev: aw2.WaitState().SemRev, Target: "w2-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+					}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+						t.Errorf("w2 Act while w1 busy = %+v, want failed", res)
+					}
+					if res := aw2.Invoke(corebridge.AgentInvokeRequest{
+						Action: "shared.ping", GrantedCap: corebridge.AgentCapInteract,
+					}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+						t.Errorf("w2 Invoke while w1 busy = %+v, want failed", res)
+					}
+					rt := app.newBridgeHandle().(corebridge.AgentRuntime)
+					if res := rt.AgentInvokeApp("shared.ping", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+						t.Errorf("AgentInvokeApp while w1 busy = %+v, want failed", res)
+					}
+					if hc2.CanPumpInline() || hc2.PumpAppOnce() {
+						t.Error("CanPumpInline/PumpAppOnce must be false while w1 is busy")
+					}
+					checkedBusy = true
+				}).Build(), Div().ID("w1-btn")),
+			}
+			if stage == 0 {
+				items = append(items, WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(), Div().ID("ephemeral-btn")))
+			}
+			return Column(items...)
+		}),
 	})
 
 	hc2 = newHeadlessCore(corebridge.HeadlessConfig{
@@ -1286,6 +1539,14 @@ func TestAgentSharedAppCrossWindowBusyForAgent(t *testing.T) {
 		Rev: aw1.WaitState().SemRev, Target: "w1-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
 	}); res.Err != nil || !checkedBusy {
 		t.Fatalf("w1 Act = %+v checkedBusy=%v", res, checkedBusy)
+	}
+
+	// P1-4: Phase 1 Func build must reject missing/unmounted targets and stale rev with "window is busy",
+	// while static set_value capability denial still takes precedence.
+	phase1Probe.Set(1)
+	hc1.Frame()
+	if !phase1Checked {
+		t.Fatal("Phase 1 Func build busy check did not run")
 	}
 
 	// HeadlessAgentExt UI vs background goroutine checks.
@@ -1418,13 +1679,20 @@ func TestAgentWaitIdleAsyncNoDirtyFrameWake(t *testing.T) {
 	}
 	// Another commit while H1 is alive, then attach H2b and detach H1 BEFORE flush: H2b must not receive H1's old commit.
 	hc.win.pipeline.commitPresentedGen(hc.win.pipeline.frameGen)
+	hook2b := &probeAgentHook{}
+	detach2b, err := bridge.AttachAgentHook(hook2b)
+	if err != nil {
+		t.Fatalf("AttachAgentHook(hook2b) failed: %v", err)
+	}
 	detach1()
 	app.flushDirtyCursors()
-	if hook2.resolved == 0 {
-		t.Fatal("Scenario C: H2 must receive commit created after H2 attached")
+	if hook2.resolved == 0 || hook2b.resolved != 0 {
+		t.Fatalf("Scenario C: hook2.resolved=%d hook2b.resolved=%d, want >0 and 0", hook2.resolved, hook2b.resolved)
 	}
+	detach2b()
 
-	// Scenario B: detach H2 -> attach H3 after commit -> non-quiescent flush must NOT notify H3.
+	// Scenario B: commit while H2 is alive -> detach H2 -> attach H3 after commit -> non-quiescent flush must NOT notify H3.
+	hc.win.pipeline.commitPresentedGen(hc.win.pipeline.frameGen)
 	detach2()
 	hook3 := &probeAgentHook{}
 	detach3, err := bridge.AttachAgentHook(hook3)
@@ -1602,5 +1870,65 @@ func TestAgentWaitIdleAsyncCallbackPanicNoPrematureResolve(t *testing.T) {
 	}
 	if hook.resolved != 0 {
 		t.Fatalf("panicking async callback prematurely fired OnResolveWaiters: %d", hook.resolved)
+	}
+}
+
+func TestAgentRootComputedCheckCleanWakesWaiters(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+	bridge := app.newBridgeHandle()
+
+	raw := NewState(0)
+	parity := NewComputed(func(rc ReadContext) int {
+		return raw.Get(rc) % 2
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Column(
+			Each([]int{0}, func(int) string { return "k" }, func(cx *Cx, _, _ int) Element {
+				_ = parity.Get(cx)
+				return Div()
+			}),
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+				raw.Set(2)
+			}).Build(), Div().ID("parity-btn")),
+		),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	hook := &probeAgentHook{}
+	detach, err := bridge.AttachAgentHook(hook)
+	if err != nil {
+		t.Fatalf("AttachAgentHook failed: %v", err)
+	}
+	defer detach()
+	hook.resolved = 0
+
+	res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "parity-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if res.Err != nil || res.NextGen == 0 {
+		t.Fatalf("Act mutating raw 0->2 = %+v err=%+v, want NextGen>0", res, res.Err)
+	}
+	if aw.WaitState().Stable {
+		t.Fatal("WaitState.Stable must be false while rootSub is computedCheck")
+	}
+	if hc.win.pipeline.tree.rootSub.state != computedCheck {
+		t.Fatalf("rootSub.state = %v, want computedCheck", hc.win.pipeline.tree.rootSub.state)
+	}
+
+	// Single Frame() converges rootSub computedCheck -> computedClean with !needFrame and wakes waiters.
+	hc.Frame()
+	if !aw.WaitState().Stable || hook.resolved == 0 {
+		t.Fatalf("after rootSub Check->Clean Frame(): Stable=%v hook.resolved=%d, want true/>0", aw.WaitState().Stable, hook.resolved)
+	}
+
+	// Speculative clean empty frame must still take flushDirtyCursorsOnly (no extra OnResolveWaiters).
+	hook.resolved = 0
+	hc.Frame()
+	if hook.resolved != 0 {
+		t.Fatalf("speculative clean empty Frame() fired OnResolveWaiters: %d", hook.resolved)
 	}
 }

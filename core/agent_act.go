@@ -179,7 +179,6 @@ func (w *Window) resolveAgentTarget(tree *treeStore, targetID string) (*RenderNo
 
 func nodeDisabledOrBlockedForAgent(tree *treeStore, target *RenderNode) bool {
 	return target.flags&(flagHidden|flagDisabled) != 0 ||
-		semanticNodeBlockedByModal(tree, target) ||
 		nodeBlockedByOverlay(tree, target)
 }
 
@@ -344,7 +343,8 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 	if _, aerr := w.windowAgentPresentedTree(); aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}
-	if w.effectiveAgentCap(req.GrantedCap, req.HiddenMaxCap) < corebridge.AgentCapInteract {
+	effCap := w.effectiveAgentCap(req.GrantedCap, req.HiddenMaxCap)
+	if effCap < corebridge.AgentCapInteract {
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrDenied,
 			Message: "requires capability interact",
@@ -360,14 +360,20 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 			Message: "unknown op " + req.Op,
 		}}
 	}
-	if _, aerr := w.preflightAgentAct(req, op); aerr != nil {
-		return corebridge.AgentExecResult{Err: aerr}
+	if op == agentOpSetValue && effCap < corebridge.AgentCapMutate {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability mutate",
+		}}
 	}
 	if w.isBusyForAgent() {
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrFailed,
 			Message: "window is busy",
 		}}
+	}
+	if _, aerr := w.preflightAgentAct(req, op); aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
 	}
 
 	w.flushDiscreteInputForAgent()

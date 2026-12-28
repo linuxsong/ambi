@@ -222,6 +222,12 @@ func (h *appBridgeHandle) AgentInvokeApp(
 			Message: "no action " + action,
 		}}
 	}
+	if meta.cap > app.agentCfg.maxCap {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability " + agentCapName(mapCoreCapabilityToBridge(meta.cap)),
+		}}
+	}
 	handler, ok := app.actionHandlers[meta.name]
 	if !ok || !handler.valid() || handler.meta != meta {
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
@@ -236,13 +242,16 @@ func (h *appBridgeHandle) AgentInvokeApp(
 
 	tok := pushActiveUIApp(app)
 	defer popActiveUIApp(tok)
+	app.inputDispatchDepth++
 	completed := false
 	defer func() {
+		app.inputDispatchDepth--
 		if completed {
+			app.flushOverflowStateWakes()
 			app.flushDirtyCursors()
 			return
 		}
-		app.wakeWindowsWithPendingSideEffectsSafe()
+		wakeOnUnwindSafe(nil, app, false)
 	}()
 
 	cx := &Cx{
@@ -347,48 +356,34 @@ func (w *Window) flushDiscreteInputForAgent() {
 		wakeOnUnwindSafe(w, app, true)
 	}()
 
-	w.drainPendingInsets()
-	if !w.agentFlushContinue() {
-		completed = true
-		return
-	}
-	drained := w.drainAppWork()
-	app.flushOverflowStateWakes()
-	if !drained || !w.agentFlushContinue() {
-		completed = true
-		return
-	}
-	if !w.drainAgentInputsAndWork(app) {
-		completed = true
-		return
-	}
-
-	needFrame := pipe.hasFrameWork()
-	hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
-	if needFrame || hasPost {
-		pipe.runBatchedFrameWork(app, needFrame)
-		if !w.agentFlushContinue() {
-			completed = true
-			return
-		}
+	for range maxHeadlessSettleFrames {
 		w.drainPendingInsets()
 		if !w.agentFlushContinue() {
-			completed = true
-			return
+			break
 		}
-		drained = w.drainAppWork()
+		drained := w.drainAppWork()
 		app.flushOverflowStateWakes()
 		if !drained || !w.agentFlushContinue() {
-			completed = true
-			return
+			break
 		}
-	}
-	if !w.drainAgentInputsAndWork(app) {
-		completed = true
-		return
-	}
-	if w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents() {
-		w.flushPostEventsIfSafe()
+		if !w.drainAgentInputsAndWork(app) {
+			break
+		}
+		needFrame := pipe.hasFrameWork()
+		hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
+		if needFrame || hasPost {
+			pipe.runBatchedFrameWork(app, needFrame)
+			if !w.agentFlushContinue() {
+				break
+			}
+		}
+		if w.pendingInsets == nil &&
+			!app.hasPendingPostWork() &&
+			!w.input.canDrainPendingInputs() &&
+			!pipe.hasFrameWork() &&
+			!(w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()) {
+			break
+		}
 	}
 	completed = true
 }
@@ -401,13 +396,10 @@ func (w *Window) noElementMessage(id string) string {
 }
 
 func (w *Window) observeForAgent(redactPrivate bool, maxActionCap uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || !w.hasPresentedFrame() {
-		return corebridge.AgentObserveSnapshot{}, &corebridge.AgentError{
-			Code:    corebridge.AgentErrNotFound,
-			Message: "no presented window",
-		}
+	tree, aerr := w.windowAgentPresentedTree()
+	if aerr != nil {
+		return corebridge.AgentObserveSnapshot{}, aerr
 	}
-	tree := w.pipeline.tree
 	rawTree := tree.sem.tree
 	if rawTree == nil || rawTree.root == nil {
 		return corebridge.AgentObserveSnapshot{}, &corebridge.AgentError{
@@ -791,10 +783,7 @@ func (w *Window) pumpWindowOnceForAgent(app *App) (progressed bool) {
 	if !w.timers.draining && w.hasDueTimersNow() {
 		budgets := defaultTurnTimerBudgets()
 		now := w.currentNow()
-		hitMask := w.drainDueTimers(now, &budgets)
-		if hitMask != 0 && !w.closed {
-			w.timers.discardDueByMask(now, hitMask)
-		}
+		_ = w.drainDueTimers(now, &budgets)
 		_ = w.drainAppWork()
 		app.flushOverflowStateWakes()
 		progressed = true

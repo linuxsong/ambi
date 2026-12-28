@@ -127,12 +127,6 @@ const (
 	semActionNotConsumed
 )
 
-// semanticNodeBlockedByModal checks whether target is blocked by the active
-// topmost modal overlay without mutating state or dismissing any overlay.
-func semanticNodeBlockedByModal(t *treeStore, target *RenderNode) bool {
-	return nodeBlockedByModalOverlay(t, target)
-}
-
 func isSemanticExpandIdempotent(n *RenderNode, op semActionMask) bool {
 	if (op != semActExpand && op != semActCollapse) || n == nil || n.cold == nil || n.cold.semantics == nil {
 		return false
@@ -231,7 +225,7 @@ func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActi
 	if target == nil || target.flags&flagDead != 0 {
 		return semActionNotFound
 	}
-	if semanticNodeBlockedByModal(t, target) || nodeBlockedByOverlay(t, target) {
+	if nodeBlockedByOverlay(t, target) {
 		return semActionBlockedByOverlay
 	}
 	if target.flags&(flagHidden|flagDisabled) != 0 {
@@ -239,7 +233,7 @@ func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActi
 	}
 	if !semanticActionAllowed(t, target, op) {
 		if target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.busy {
-			if op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse|semActSelect|semActDeselect) != 0 {
+			if op&semBusyBlockedActions != 0 {
 				return semActionDisabled
 			}
 		}

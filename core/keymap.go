@@ -225,16 +225,18 @@ func builtinKeysForOS(goos string, macText bool) (early, late, system []KeyUse) 
 		appendBuiltinKeys(&early, edit, m, moves...)
 		appendBuiltinKeys(&early, edit, m, KeyBackspace, KeyDelete)
 		appendBuiltinKeys(&early, edit, word|m, KeyLeft, KeyRight)
-		appendBuiltinKeys(&early, edit, ModifierCommand|m, KeyLeft, KeyRight, KeyUp, KeyDown)
 		appendBuiltinKeys(&early, edit, m, KeyPageUp, KeyPageDown)
 		if macText {
+			appendBuiltinKeys(&early, edit, ModifierCommand|m, KeyLeft, KeyRight, KeyUp, KeyDown)
 			appendBuiltinKeys(&early, edit, ModifierAlt|m, KeyPageUp, KeyPageDown)
 		} else {
 			appendBuiltinKeys(&early, edit, ModifierControl|m, KeyHome, KeyEnd)
 		}
 	}
 	appendBuiltinKeys(&early, edit, word, KeyBackspace, KeyDelete)
-	appendBuiltinKeys(&early, edit, ModifierCommand, KeyBackspace, KeyDelete)
+	if macText {
+		appendBuiltinKeys(&early, edit, ModifierCommand, KeyBackspace, KeyDelete)
+	}
 	appendBuiltinKeys(&early, edit, ModifierNone, KeyEnter)
 	appendBuiltinKeys(&early, edit, mod, KeyEnter, "a", "c", "x", "v", "z")
 	appendBuiltinKeys(&early, edit, mod|ModifierShift, "z")

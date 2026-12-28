@@ -1804,6 +1804,22 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	return node
 }
 
+func (t *treeStore) syncEditableScrollConfig(st *phase1State, node *RenderNode, spec EditableTextSpec) {
+	if spec.ScrollController == nil && spec.OnScroll == nil && spec.ScrollChain == ScrollChainPropagate {
+		if sc := node.scrollCold(); sc != nil {
+			sc.controller = nil
+			sc.onScroll = nil
+			sc.chain = ScrollChainPropagate
+		}
+		return
+	}
+	sc := node.ensureScrollCold()
+	sc.controller = spec.ScrollController
+	sc.onScroll = spec.OnScroll
+	sc.chain = spec.ScrollChain
+	st.recordSeenScrollController(spec.ScrollController, node.id)
+}
+
 func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextElement, rc reconcileContext) *RenderNode {
 	if elem.spec.State == nil {
 		panic(errNilTextFieldState)
@@ -1820,8 +1836,10 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		node = st.allocNode(kindEditableText)
 	}
 	st.checkTextStateAvailable(elem.spec.State, node.id)
+	st.checkScrollControllerAvailable(elem.spec.ScrollController, node.id)
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, true, elem.interact, migrated)
 	st.recordSeenTextState(elem.spec.State, node.id)
+	t.syncEditableScrollConfig(st, node, elem.spec)
 	c := node.ensureCold()
 	if c.editable == nil {
 		c.editable = &editableCold{state: elem.spec.State, spec: elem.spec}
@@ -1835,9 +1853,14 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		ec.spec = elem.spec
 		if stateSwapped {
 			ec.state = elem.spec.State
-			// Symmetrically reset committedScrollX on both main and Oracle trees.
+			// Symmetrically reset committedScrollX, preferredX, and vertical scroll offset on both main and Oracle trees.
 			ec.committedScrollX = 0
 			ec.frameScrollX = 0
+			ec.clearPreferredX()
+			if sc := node.scrollCold(); sc != nil && sc.offset != (Point{}) {
+				sc.offset = Point{}
+				t.markScrollOffsetDirty(node)
+			}
 			ec.clearLayoutCache()
 			ec.resolved = false
 			ec.resolvedSig = editableResolvedSig{}
@@ -1846,7 +1869,20 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-		} else if limitsChanged || placeholderChanged {
+		} else if limitsChanged {
+			ec.clearPreferredX()
+			if elem.spec.LineLimits.isMulti() {
+				ec.committedScrollX = 0
+				ec.frameScrollX = 0
+			}
+			ec.clearLayoutCache()
+			ec.resolved = false
+			if t.layout != nil && node.layoutID != invalidLayoutID {
+				t.layout.MarkDirty(node.layoutID)
+			}
+			t.editableNeedsResolve = true
+			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if placeholderChanged {
 			ec.clearLayoutCache()
 			ec.resolved = false
 			if t.layout != nil && node.layoutID != invalidLayoutID {

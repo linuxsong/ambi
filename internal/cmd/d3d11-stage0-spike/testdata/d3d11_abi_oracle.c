@@ -23,6 +23,7 @@ _Static_assert(sizeof(void*) == 8, "64-bit target required");
 _Static_assert(SLOT(IUnknown, QueryInterface) == 0, "IUnknown.QueryInterface");
 _Static_assert(SLOT(IUnknown, Release) == 2, "IUnknown.Release");
 
+_Static_assert(SLOT(IDXGIObject, GetParent) == 6, "IDXGIObject.GetParent");
 _Static_assert(SLOT(IDXGIFactory, MakeWindowAssociation) == 8, "IDXGIFactory.MakeWindowAssociation");
 _Static_assert(SLOT(IDXGIFactory1, EnumAdapters1) == 12, "IDXGIFactory1.EnumAdapters1");
 _Static_assert(SLOT(IDXGIFactory2, CreateSwapChainForHwnd) == 15, "IDXGIFactory2.CreateSwapChainForHwnd");
@@ -31,8 +32,11 @@ _Static_assert(SLOT(IDXGIFactory4, EnumWarpAdapter) == 27, "IDXGIFactory4.EnumWa
 _Static_assert(SLOT(IDXGIFactory6, EnumAdapterByGpuPreference) == 29, "IDXGIFactory6.EnumAdapterByGpuPreference");
 _Static_assert(SLOT(IDXGIAdapter1, GetDesc1) == 10, "IDXGIAdapter1.GetDesc1");
 _Static_assert(SLOT(IDXGIDevice, GetAdapter) == 7, "IDXGIDevice.GetAdapter");
+_Static_assert(SLOT(IDXGISwapChain, GetBuffer) == 9, "IDXGISwapChain.GetBuffer");
 _Static_assert(SLOT(IDXGISwapChain, ResizeBuffers) == 13, "IDXGISwapChain.ResizeBuffers");
 _Static_assert(SLOT(IDXGISwapChain1, Present1) == 22, "IDXGISwapChain1.Present1");
+_Static_assert(SLOT(IDXGISwapChain2, SetMaximumFrameLatency) == 31, "IDXGISwapChain2.SetMaximumFrameLatency");
+_Static_assert(SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject) == 33, "IDXGISwapChain2.GetFrameLatencyWaitableObject");
 
 _Static_assert(SLOT(ID3D10Blob, GetBufferPointer) == 3, "ID3D10Blob.GetBufferPointer");
 _Static_assert(SLOT(ID3D10Blob, GetBufferSize) == 4, "ID3D10Blob.GetBufferSize");
@@ -86,7 +90,7 @@ _Static_assert(SLOT(ID3D11DeviceContext4, Wait) == 148, "ID3D11DeviceContext4.Wa
 _Static_assert(SLOT(ID3D11Fence, GetCompletedValue) == 8, "ID3D11Fence.GetCompletedValue");
 _Static_assert(SLOT(ID3D11Fence, SetEventOnCompletion) == 9, "ID3D11Fence.SetEventOnCompletion");
 
-/* Compile-time struct layout assertions for all non-padding fields (20 structs). */
+/* Compile-time struct layout assertions for all non-padding fields (22 structs). */
 #define CHECK_FIELD(S, F, Off) _Static_assert(offsetof(S, F) == (Off), #S "." #F)
 
 _Static_assert(sizeof(LUID) == 8, "LUID size");
@@ -254,12 +258,35 @@ CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, ViewDimension, 4);
 CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D, 8);
 CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D.MipSlice, 8);
 
+_Static_assert(sizeof(DXGI_SWAP_CHAIN_DESC1) == 48, "DXGI_SWAP_CHAIN_DESC1 size");
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Width, 0);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Height, 4);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Format, 8);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Stereo, 12);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, SampleDesc, 16);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, BufferUsage, 24);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, BufferCount, 28);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Scaling, 32);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, SwapEffect, 36);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, AlphaMode, 40);
+CHECK_FIELD(DXGI_SWAP_CHAIN_DESC1, Flags, 44);
+
+_Static_assert(sizeof(DXGI_PRESENT_PARAMETERS) == 32, "DXGI_PRESENT_PARAMETERS size");
+CHECK_FIELD(DXGI_PRESENT_PARAMETERS, DirtyRectsCount, 0);
+CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pDirtyRects, 8);
+CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pScrollRect, 16);
+CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pScrollOffset, 24);
+
 /* Critical SDK constants. */
 _Static_assert(D3D11_CREATE_DEVICE_BGRA_SUPPORT == 0x20, "D3D11_CREATE_DEVICE_BGRA_SUPPORT");
 _Static_assert(D3D11_FEATURE_D3D11_OPTIONS == 5, "D3D11_FEATURE_D3D11_OPTIONS");
 _Static_assert(D3D11_SDK_VERSION == 7, "D3D11_SDK_VERSION");
 _Static_assert(D3DCOMPILE_OPTIMIZATION_LEVEL3 == 0x8000, "D3DCOMPILE_OPTIMIZATION_LEVEL3");
 _Static_assert((D3DCOMPILER_STRIP_DEBUG_INFO | D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_PRIVATE_DATA) == 0xB, "D3DCOMPILER_STRIP_FLAGS_MASK");
+_Static_assert(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0x40, "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT");
+_Static_assert(DXGI_MWA_NO_ALT_ENTER == 0x2, "DXGI_MWA_NO_ALT_ENTER");
+_Static_assert(DXGI_PRESENT_TEST == 0x1, "DXGI_PRESENT_TEST");
+_Static_assert(DXGI_STATUS_OCCLUDED == 0x087A0001, "DXGI_STATUS_OCCLUDED");
 
 /* Compile-time function pointer signature checks for whitelisted COM methods and DLL exports. */
 #define CHECK_VTBL_SIG(Iface, Method, ExpectedFnType) \
@@ -276,6 +303,7 @@ CHECK_EXPORT_SIG(D3DStripShader, HRESULT (WINAPI *)(LPCVOID, SIZE_T, UINT, ID3DB
 CHECK_VTBL_SIG(IUnknown, QueryInterface, HRESULT (STDMETHODCALLTYPE *)(IUnknown*, REFIID, void**));
 CHECK_VTBL_SIG(IUnknown, Release, ULONG (STDMETHODCALLTYPE *)(IUnknown*));
 
+CHECK_VTBL_SIG(IDXGIObject, GetParent, HRESULT (STDMETHODCALLTYPE *)(IDXGIObject*, REFIID, void**));
 CHECK_VTBL_SIG(IDXGIFactory, MakeWindowAssociation, HRESULT (STDMETHODCALLTYPE *)(IDXGIFactory*, HWND, UINT));
 CHECK_VTBL_SIG(IDXGIFactory1, EnumAdapters1, HRESULT (STDMETHODCALLTYPE *)(IDXGIFactory1*, UINT, IDXGIAdapter1**));
 CHECK_VTBL_SIG(IDXGIFactory2, CreateSwapChainForHwnd, HRESULT (STDMETHODCALLTYPE *)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**));
@@ -284,8 +312,11 @@ CHECK_VTBL_SIG(IDXGIFactory4, EnumWarpAdapter, HRESULT (STDMETHODCALLTYPE *)(IDX
 CHECK_VTBL_SIG(IDXGIFactory6, EnumAdapterByGpuPreference, HRESULT (STDMETHODCALLTYPE *)(IDXGIFactory6*, UINT, DXGI_GPU_PREFERENCE, REFIID, void**));
 CHECK_VTBL_SIG(IDXGIAdapter1, GetDesc1, HRESULT (STDMETHODCALLTYPE *)(IDXGIAdapter1*, DXGI_ADAPTER_DESC1*));
 CHECK_VTBL_SIG(IDXGIDevice, GetAdapter, HRESULT (STDMETHODCALLTYPE *)(IDXGIDevice*, IDXGIAdapter**));
+CHECK_VTBL_SIG(IDXGISwapChain, GetBuffer, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, UINT, REFIID, void**));
 CHECK_VTBL_SIG(IDXGISwapChain, ResizeBuffers, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT));
 CHECK_VTBL_SIG(IDXGISwapChain1, Present1, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*));
+CHECK_VTBL_SIG(IDXGISwapChain2, SetMaximumFrameLatency, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain2*, UINT));
+CHECK_VTBL_SIG(IDXGISwapChain2, GetFrameLatencyWaitableObject, HANDLE (STDMETHODCALLTYPE *)(IDXGISwapChain2*));
 
 CHECK_VTBL_SIG(ID3D10Blob, GetBufferPointer, LPVOID (STDMETHODCALLTYPE *)(ID3D10Blob*));
 CHECK_VTBL_SIG(ID3D10Blob, GetBufferSize, SIZE_T (STDMETHODCALLTYPE *)(ID3D10Blob*));
@@ -358,6 +389,7 @@ int main(void) {
 	printf("  \"slots\": {\n");
 	printf("    \"IUnknown.QueryInterface\": %zu,\n", SLOT(IUnknown, QueryInterface));
 	printf("    \"IUnknown.Release\": %zu,\n", SLOT(IUnknown, Release));
+	printf("    \"IDXGIObject.GetParent\": %zu,\n", SLOT(IDXGIObject, GetParent));
 	printf("    \"IDXGIFactory.MakeWindowAssociation\": %zu,\n", SLOT(IDXGIFactory, MakeWindowAssociation));
 	printf("    \"IDXGIFactory1.EnumAdapters1\": %zu,\n", SLOT(IDXGIFactory1, EnumAdapters1));
 	printf("    \"IDXGIFactory2.CreateSwapChainForHwnd\": %zu,\n", SLOT(IDXGIFactory2, CreateSwapChainForHwnd));
@@ -366,8 +398,11 @@ int main(void) {
 	printf("    \"IDXGIFactory6.EnumAdapterByGpuPreference\": %zu,\n", SLOT(IDXGIFactory6, EnumAdapterByGpuPreference));
 	printf("    \"IDXGIAdapter1.GetDesc1\": %zu,\n", SLOT(IDXGIAdapter1, GetDesc1));
 	printf("    \"IDXGIDevice.GetAdapter\": %zu,\n", SLOT(IDXGIDevice, GetAdapter));
+	printf("    \"IDXGISwapChain.GetBuffer\": %zu,\n", SLOT(IDXGISwapChain, GetBuffer));
 	printf("    \"IDXGISwapChain.ResizeBuffers\": %zu,\n", SLOT(IDXGISwapChain, ResizeBuffers));
 	printf("    \"IDXGISwapChain1.Present1\": %zu,\n", SLOT(IDXGISwapChain1, Present1));
+	printf("    \"IDXGISwapChain2.SetMaximumFrameLatency\": %zu,\n", SLOT(IDXGISwapChain2, SetMaximumFrameLatency));
+	printf("    \"IDXGISwapChain2.GetFrameLatencyWaitableObject\": %zu,\n", SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject));
 	printf("    \"ID3D10Blob.GetBufferPointer\": %zu,\n", SLOT(ID3D10Blob, GetBufferPointer));
 	printf("    \"ID3D10Blob.GetBufferSize\": %zu,\n", SLOT(ID3D10Blob, GetBufferSize));
 	printf("    \"ID3D11Device.CreateBuffer\": %zu,\n", SLOT(ID3D11Device, CreateBuffer));
@@ -514,10 +549,24 @@ int main(void) {
 		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, ViewDimension), offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D),
 		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MostDetailedMip),
 		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MipLevels));
-	printf("    \"D3D11_RENDER_TARGET_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu, \"Texture2D.MipSlice\": %zu}}\n",
+	printf("    \"D3D11_RENDER_TARGET_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu, \"Texture2D.MipSlice\": %zu}},\n",
 		sizeof(D3D11_RENDER_TARGET_VIEW_DESC), offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Format),
 		offsetof(D3D11_RENDER_TARGET_VIEW_DESC, ViewDimension), offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D),
 		offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D.MipSlice));
+	printf("    \"DXGI_SWAP_CHAIN_DESC1\": {\"size\": %zu, \"offsets\": {\"Width\": %zu, \"Height\": %zu, \"Format\": %zu, \"Stereo\": %zu, \"SampleDesc\": %zu, \"BufferUsage\": %zu, \"BufferCount\": %zu, \"Scaling\": %zu, \"SwapEffect\": %zu, \"AlphaMode\": %zu, \"Flags\": %zu}},\n",
+		sizeof(DXGI_SWAP_CHAIN_DESC1),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, Width), offsetof(DXGI_SWAP_CHAIN_DESC1, Height),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, Format), offsetof(DXGI_SWAP_CHAIN_DESC1, Stereo),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, SampleDesc), offsetof(DXGI_SWAP_CHAIN_DESC1, BufferUsage),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, BufferCount), offsetof(DXGI_SWAP_CHAIN_DESC1, Scaling),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, SwapEffect), offsetof(DXGI_SWAP_CHAIN_DESC1, AlphaMode),
+		offsetof(DXGI_SWAP_CHAIN_DESC1, Flags));
+	printf("    \"DXGI_PRESENT_PARAMETERS\": {\"size\": %zu, \"offsets\": {\"DirtyRectsCount\": %zu, \"pDirtyRects\": %zu, \"pScrollRect\": %zu, \"pScrollOffset\": %zu}}\n",
+		sizeof(DXGI_PRESENT_PARAMETERS),
+		offsetof(DXGI_PRESENT_PARAMETERS, DirtyRectsCount),
+		offsetof(DXGI_PRESENT_PARAMETERS, pDirtyRects),
+		offsetof(DXGI_PRESENT_PARAMETERS, pScrollRect),
+		offsetof(DXGI_PRESENT_PARAMETERS, pScrollOffset));
 	printf("  },\n");
 
 	printf("  \"iids\": {\n");
@@ -528,9 +577,11 @@ int main(void) {
 	print_guid("IDXGIAdapter1", &IID_IDXGIAdapter1, 1);
 	print_guid("IDXGIDevice", &IID_IDXGIDevice, 1);
 	print_guid("IDXGISwapChain1", &IID_IDXGISwapChain1, 1);
+	print_guid("IDXGISwapChain2", &IID_IDXGISwapChain2, 1);
 	print_guid("ID3D11Device4", &IID_ID3D11Device4, 1);
 	print_guid("ID3D11Device5", &IID_ID3D11Device5, 1);
 	print_guid("ID3D11DeviceContext4", &IID_ID3D11DeviceContext4, 1);
+	print_guid("ID3D11Texture2D", &IID_ID3D11Texture2D, 1);
 	print_guid("ID3D11Fence", &IID_ID3D11Fence, 0);
 	printf("  },\n");
 
@@ -539,7 +590,11 @@ int main(void) {
 	printf("    \"D3D11_FEATURE_D3D11_OPTIONS\": %u,\n", (unsigned)D3D11_FEATURE_D3D11_OPTIONS);
 	printf("    \"D3D11_SDK_VERSION\": %u,\n", (unsigned)D3D11_SDK_VERSION);
 	printf("    \"D3DCOMPILE_OPTIMIZATION_LEVEL3\": %u,\n", (unsigned)D3DCOMPILE_OPTIMIZATION_LEVEL3);
-	printf("    \"D3DCOMPILER_STRIP_FLAGS_MASK\": %u\n", (unsigned)(D3DCOMPILER_STRIP_DEBUG_INFO | D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_PRIVATE_DATA));
+	printf("    \"D3DCOMPILER_STRIP_FLAGS_MASK\": %u,\n", (unsigned)(D3DCOMPILER_STRIP_DEBUG_INFO | D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_PRIVATE_DATA));
+	printf("    \"DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT\": %u,\n", (unsigned)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+	printf("    \"DXGI_MWA_NO_ALT_ENTER\": %u,\n", (unsigned)DXGI_MWA_NO_ALT_ENTER);
+	printf("    \"DXGI_PRESENT_TEST\": %u,\n", (unsigned)DXGI_PRESENT_TEST);
+	printf("    \"DXGI_STATUS_OCCLUDED\": %u\n", (unsigned)DXGI_STATUS_OCCLUDED);
 	printf("  }\n");
 	printf("}\n");
 	return 0;

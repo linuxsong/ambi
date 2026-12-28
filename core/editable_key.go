@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"unicode"
 	"unicode/utf8"
@@ -9,6 +10,8 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
 )
+
+const editablePageScrollRatio float32 = 0.9
 
 func (r *inputRouter) resolveLiveEditable(id NodeID) *RenderNode {
 	n := r.resolveLiveKeyTarget(id)
@@ -46,6 +49,7 @@ func (w *Window) dispatchPasteEvent(pd platform.PasteData) {
 	if t == nil || r.dispatchRevoked() || !(pd.HasText || pd.Text != "") {
 		return
 	}
+	r.clearEditableClickRecord()
 	if !utf8.ValidString(pd.Text) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
@@ -122,6 +126,7 @@ func (w *Window) dispatchTextEvent(s string) {
 	if t == nil || r.dispatchRevoked() || s == "" {
 		return
 	}
+	r.clearEditableClickRecord()
 	if !utf8.ValidString(s) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
@@ -145,9 +150,18 @@ func insertMergeKind(s string) editMergeKind {
 }
 
 func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *TextFieldState, oldSel TextSelection, textChanged, selChanged bool) {
+	w.fireEditableCallbacksWithReveal(t, targetID, state, oldSel, textChanged, selChanged, true)
+}
+
+func (w *Window) fireEditableCallbacksWithReveal(t *treeStore, targetID NodeID, state *TextFieldState, oldSel TextSelection, textChanged, selChanged, revealCaret bool) {
 	r := &w.input
 	if !textChanged && !selChanged {
 		return
+	}
+	if revealCaret {
+		if fn := r.resolveLiveEditable(targetID); fn != nil && fn.cold.editable.state == state && fn.cold.editable.effectiveMultiLine() {
+			w.enqueueRevealEditableCaret(targetID)
+		}
 	}
 	if textChanged && w.focus.activeEdit.nodeID == targetID && w.focus.activeEdit.state == state {
 		w.focus.activeEdit.editedSinceFocus = true
@@ -212,16 +226,50 @@ func (w *Window) applyEditableInsert(t *treeStore, targetID NodeID, inserted str
 }
 
 func (w *Window) applyEditableSelection(t *treeStore, targetID NodeID, nextSel TextSelection, nextAff text.Affinity) {
+	w.applyEditableSelectionMode(t, targetID, nextSel, nextAff, false, 0, true)
+}
+
+func (w *Window) applyEditableSelectionMode(
+	t *treeStore,
+	targetID NodeID,
+	nextSel TextSelection,
+	nextAff text.Affinity,
+	keepPreferredX bool,
+	preferredX float32,
+	revealCaret bool,
+) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
 		return
 	}
-	state := fn.cold.editable.state
+	ec := fn.cold.editable
+	state := ec.state
 	state.checkMutationAllowed("TextFieldState.applyEditableSelection")
 	oldSel := state.sel
 	nextSel = clampAndSnapSelection(state.text, nextSel)
-	if state.setSelectionInternal(nextSel, nextAff) {
-		w.fireEditableCallbacks(t, targetID, state, oldSel, false, true)
+	changed := state.setSelectionInternal(nextSel, nextAff)
+	if keepPreferredX {
+		ec.setPreferredX(preferredX)
+	} else {
+		ec.clearPreferredX()
+	}
+	if changed {
+		w.fireEditableCallbacksWithReveal(t, targetID, state, oldSel, false, true, revealCaret)
+		return
+	}
+	if revealCaret && ec.effectiveMultiLine() {
+		w.enqueueRevealEditableCaret(targetID)
+	}
+}
+
+func isEditableNonTextKey(k KeyName) bool {
+	switch k {
+	case KeyLeft, KeyRight, KeyUp, KeyDown, KeyHome, KeyEnd, KeyPageUp, KeyPageDown,
+		KeyBackspace, KeyDelete, KeyInsert, KeyEnter, KeyTab, KeyEscape, KeyMenu,
+		KeyF1, KeyF2, KeyF3, KeyF4, KeyF5, KeyF6, KeyF7, KeyF8, KeyF9, KeyF10, KeyF11, KeyF12:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -305,6 +353,10 @@ func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCo
 }
 
 func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
+	return w.dispatchKeyL15EditableForOS(t, focusedID, focusSeqBefore, ev, runtime.GOOS)
+}
+
+func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, goos string) bool {
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
 		return false
 	}
@@ -324,10 +376,10 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		}
 		return w.handleEditableTab(t, fn.id, ec, ev.Modifiers == ModifierShift)
 	}
-	mod := modKeyForOS(runtime.GOOS)
-	word := wordModForOS(runtime.GOOS)
+	mod := modKeyForOS(goos)
+	word := wordModForOS(goos)
 	if ev.Modifiers == mod {
-		if consumed := w.handleEditableModKey(t, fn, ec, ev.Key); consumed {
+		if consumed := w.handleEditableModKeyForOS(t, fn, ec, ev.Key, goos); consumed {
 			return true
 		}
 	}
@@ -337,14 +389,17 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		}
 		return true
 	}
-	if handled := w.handleEditableNavOrEditKey(t, fn, ec, ev, mod, word); handled {
+	if handled := w.handleEditableNavOrEditKeyForOS(t, fn, ec, ev, mod, word, goos); handled {
 		return true
+	}
+	if isEditableNonTextKey(ev.Key) {
+		return false
 	}
 	textIn := ev.Text
 	if ev.Key == KeySpace && textIn == "" && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
 		textIn = " "
 	}
-	if textIn == "" || !textInputModifiersAllowed(ev.Modifiers, runtime.GOOS) {
+	if textIn == "" || !textInputModifiersAllowed(ev.Modifiers, goos) {
 		return false
 	}
 	if !utf8.ValidString(textIn) {
@@ -665,17 +720,17 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	w.fireEditableCallbacks(t, targetID, state, oldSel, state.text != oldText, state.sel != oldSel)
 }
 
-func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers) bool {
+func (w *Window) handleEditableNavOrEditKeyForOS(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers, goos string) bool {
 	switch ev.Key {
 	case KeyBackspace:
-		return w.handleEditableDelete(t, fn.id, ec, false, ev.Modifiers, word)
+		return w.handleEditableDeleteForOS(t, fn.id, ec, false, ev.Modifiers, word, goos)
 	case KeyDelete:
-		return w.handleEditableDelete(t, fn.id, ec, true, ev.Modifiers, word)
+		return w.handleEditableDeleteForOS(t, fn.id, ec, true, ev.Modifiers, word, goos)
 	case KeyEnter:
 		if ev.Modifiers != ModifierNone {
 			return false
 		}
-		if ec.spec.LineLimits.isMulti() {
+		if ec.effectiveMultiLine() {
 			if !ec.spec.ReadOnly {
 				w.applyEditableInsert(t, fn.id, "\n", editMergeNone)
 			}
@@ -687,11 +742,13 @@ func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *ed
 		}
 		return true
 	case KeyLeft, KeyRight:
-		return w.handleEditableHorizMove(t, fn.id, ec, ev.Key == KeyRight, ev.Modifiers, word)
+		return w.handleEditableHorizMoveForOS(t, fn.id, ec, ev.Key == KeyRight, ev.Modifiers, word, goos)
 	case KeyHome, KeyEnd:
-		return w.handleEditableHomeEnd(t, fn.id, ec, ev.Key == KeyEnd, ev.Modifiers, mod)
+		return w.handleEditableHomeEndForOS(t, fn, ec, ev.Key == KeyEnd, ev.Modifiers, mod, goos)
 	case KeyUp, KeyDown:
-		return w.handleEditableVertMove(t, fn.id, ec, ev.Key == KeyDown, ev.Modifiers)
+		return w.handleEditableVertMoveForOS(t, fn, ec, ev.Key == KeyDown, ev.Modifiers, goos)
+	case KeyPageUp, KeyPageDown:
+		return w.handleEditablePageMoveForOS(t, fn, ec, ev.Key == KeyPageDown, ev.Modifiers, goos)
 	default:
 		return false
 	}
@@ -746,10 +803,10 @@ func (w *Window) handleEditableDeleteForOS(t *treeStore, targetID NodeID, ec *ed
 	return w.applyEditableEdit(t, targetID, rng, "", merge)
 }
 
-func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *editableCold, right bool, mods, word Modifiers) bool {
+func (w *Window) handleEditableHorizMoveForOS(t *treeStore, targetID NodeID, ec *editableCold, right bool, mods, word Modifiers, goos string) bool {
 	shift := mods&ModifierShift != 0
 	base := mods &^ ModifierShift
-	if base != ModifierNone && base != word && !(base == ModifierCommand && runtime.GOOS == "darwin") {
+	if base != ModifierNone && base != word && !(base == ModifierCommand && goos == "darwin") {
 		return false
 	}
 	state := ec.state
@@ -759,14 +816,14 @@ func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *edit
 		if right {
 			target = rng.End
 		}
-		w.applyEditableSelection(t, targetID, CollapsedSelection(target), text.AffinityStrong)
+		w.applyEditableSelectionMode(t, targetID, CollapsedSelection(target), text.AffinityStrong, false, 0, true)
 		return true
 	}
 	pos := state.sel.Focus
 	var next int
 	nextAff := text.AffinityStrong
 	switch {
-	case base == ModifierCommand && runtime.GOOS == "darwin":
+	case base == ModifierCommand && goos == "darwin":
 		next, nextAff = editableLineEdge(ec, pos, state.affinity, right)
 	case base == word:
 		if right {
@@ -783,20 +840,58 @@ func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *edit
 	if shift {
 		anchor = state.sel.Anchor
 	}
-	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, nextAff)
+	w.applyEditableSelectionMode(t, targetID, TextSelection{Anchor: anchor, Focus: next}, nextAff, false, 0, true)
 	return true
 }
 
-func (w *Window) handleEditableHomeEnd(t *treeStore, targetID NodeID, ec *editableCold, toEnd bool, mods, mod Modifiers) bool {
+func (w *Window) scrollEditableViewportBy(t *treeStore, n *RenderNode, targetY float32) {
+	w.cancelPendingEditableReveal(n.id)
+	sc := n.scrollCold()
+	if sc == nil || n.flags&flagScrollable == 0 || !sc.canScrollY {
+		return
+	}
+	nextY := clampScrollAxis(targetY, sc.min.Y, sc.max.Y)
+	if nextY == sc.offset.Y {
+		return
+	}
+	sc.offset.Y = nextY
+	t.markScrollOffsetDirty(n)
+	w.pipeline.markScrollPrevDirty(n)
+	w.scroll.offsetsDirty = true
+	w.wakeIfNeedsNextFrame()
+}
+
+func (w *Window) handleEditableHomeEndForOS(t *treeStore, fn *RenderNode, ec *editableCold, toEnd bool, mods, mod Modifiers, goos string) bool {
 	shift := mods&ModifierShift != 0
 	base := mods &^ ModifierShift
+	state := ec.state
+	if goos == "darwin" {
+		if base != ModifierNone {
+			return false
+		}
+		if !shift {
+			if ec.effectiveMultiLine() {
+				targetY := -float32(math.MaxFloat32)
+				if toEnd {
+					targetY = math.MaxFloat32
+				}
+				w.scrollEditableViewportBy(t, fn, targetY)
+			}
+			return true
+		}
+		next := 0
+		if toEnd {
+			next = len(state.text)
+		}
+		w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: state.sel.Anchor, Focus: next}, text.AffinityStrong, false, 0, true)
+		return true
+	}
 	if base != ModifierNone && base != mod {
 		return false
 	}
-	state := ec.state
 	var next int
 	nextAff := text.AffinityStrong
-	if base == mod || !ec.spec.LineLimits.isMulti() {
+	if base == mod || !ec.effectiveMultiLine() {
 		if toEnd {
 			next = len(state.text)
 		}
@@ -807,30 +902,82 @@ func (w *Window) handleEditableHomeEnd(t *treeStore, targetID NodeID, ec *editab
 	if shift {
 		anchor = state.sel.Anchor
 	}
-	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, nextAff)
+	w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: anchor, Focus: next}, nextAff, false, 0, true)
 	return true
 }
 
 func (ec *editableCold) hasFreshBlocks() bool {
-	return ec.spec.LineLimits.isMulti() && ec.blocks != nil && ec.state != nil && ec.layoutTextRev == ec.state.textRev
+	return ec.effectiveMultiLine() && ec.blocks != nil && ec.state != nil && ec.layoutTextRev == ec.state.textRev
 }
 
-func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *editableCold, down bool, mods Modifiers) bool {
-	if mods != ModifierNone && mods != ModifierShift {
+func editableVerticalStepCrossesBoundary(b *text.Blocks, i int, a text.Affinity, dir int) bool {
+	k, li, virtual := b.LineOf(i, a)
+	globalLine := 0
+	for p := range k {
+		para, _, _ := b.Paragraph(p)
+		globalLine += len(para.Lines)
+	}
+	if virtual {
+		para, _, _ := b.Paragraph(k)
+		globalLine += len(para.Lines)
+	} else {
+		globalLine += li
+	}
+	totalLines := b.LineCount()
+	if _, _, hasVirtual := b.LineOf(len(b.Text()), text.AffinityStrong); hasVirtual {
+		totalLines++
+	}
+	target := globalLine + dir
+	return target < 0 || target >= totalLines
+}
+
+func (w *Window) moveEditableCaretByLines(t *treeStore, targetID NodeID, ec *editableCold, dir int, shift bool) {
+	state := ec.state
+	scale := normalizeScale(ec.resolvedSig.scale)
+	shiftFn := ec.lineShiftFunc(max(ec.resolvedSig.contentW, 0), scale)
+	logicalX, ok := ec.activePreferredX()
+	if !ok {
+		cxPx, _ := ec.blocks.Caret(state.sel.Focus, state.affinity, shiftFn)
+		logicalX = cxPx / scale
+	}
+	hitBoundary := editableVerticalStepCrossesBoundary(ec.blocks, state.sel.Focus, state.affinity, dir)
+	next, aff := ec.blocks.VerticalAt(state.sel.Focus, state.affinity, dir, logicalX*scale, shiftFn)
+	anchor := next
+	if shift {
+		anchor = state.sel.Anchor
+	}
+	w.applyEditableSelectionMode(t, targetID, TextSelection{Anchor: anchor, Focus: next}, aff, !hitBoundary, logicalX, true)
+}
+
+func (w *Window) handleEditableVertMoveForOS(t *treeStore, fn *RenderNode, ec *editableCold, down bool, mods Modifiers, goos string) bool {
+	shift := mods&ModifierShift != 0
+	base := mods &^ ModifierShift
+	state := ec.state
+	if base == ModifierCommand && goos == "darwin" {
+		next := 0
+		if down {
+			next = len(state.text)
+		}
+		anchor := next
+		if shift {
+			anchor = state.sel.Anchor
+		}
+		w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong, false, 0, true)
+		return true
+	}
+	if base != ModifierNone {
 		return false
 	}
-	shift := mods&ModifierShift != 0
-	state := ec.state
-	next := 0
-	aff := text.AffinityStrong
 	if ec.hasFreshBlocks() {
 		dir := -1
 		if down {
 			dir = 1
 		}
-		shiftFn := ec.lineShiftFunc(max(ec.resolvedSig.contentW, 0), ec.resolvedSig.scale)
-		next, aff = ec.blocks.Vertical(state.sel.Focus, state.affinity, dir, shiftFn)
-	} else if ec.spec.LineLimits.isMulti() {
+		w.moveEditableCaretByLines(t, fn.id, ec, dir, shift)
+		return true
+	}
+	next := 0
+	if ec.effectiveMultiLine() {
 		start, end := currentHardLineBounds(state.text, state.sel.Focus)
 		if down {
 			next = end
@@ -844,7 +991,83 @@ func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *edita
 	if shift {
 		anchor = state.sel.Anchor
 	}
-	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, aff)
+	w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong, false, 0, true)
+	return true
+}
+
+func editablePageHeight(fn *RenderNode) float32 {
+	var viewportH float32
+	if sc := fn.scrollCold(); sc != nil && sc.viewport.Height > 0 {
+		viewportH = sc.viewport.Height
+	} else {
+		viewportH = editableContentRect(fn).Height
+	}
+	return max(float32(1), viewportH*editablePageScrollRatio)
+}
+
+func (w *Window) handleEditablePageMoveForOS(t *treeStore, fn *RenderNode, ec *editableCold, down bool, mods Modifiers, goos string) bool {
+	shift := mods&ModifierShift != 0
+	base := mods &^ ModifierShift
+	if goos == "darwin" {
+		if base != ModifierNone && base != ModifierAlt {
+			return false
+		}
+	} else if base != ModifierNone {
+		return false
+	}
+	viewportOnly := goos == "darwin" && base == ModifierNone && !shift
+	state := ec.state
+	if !ec.effectiveMultiLine() {
+		if viewportOnly {
+			return true
+		}
+		next := 0
+		if down {
+			next = len(state.text)
+		}
+		anchor := next
+		if shift {
+			anchor = state.sel.Anchor
+		}
+		w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong, false, 0, true)
+		return true
+	}
+	pageH := editablePageHeight(fn)
+	deltaY := -pageH
+	if down {
+		deltaY = pageH
+	}
+	var curY float32
+	if sc := fn.scrollCold(); sc != nil {
+		curY = sc.offset.Y
+	}
+	w.scrollEditableViewportBy(t, fn, curY+deltaY)
+	if viewportOnly {
+		return true
+	}
+	if ec.hasFreshBlocks() {
+		scale := normalizeScale(ec.resolvedSig.scale)
+		lineH := ec.blocks.LineHeight() / scale
+		pageLines := 1
+		if lineH > 0 && isFinite(lineH) {
+			pageLines = min(max(1, int(math.Floor(float64(pageH)/float64(lineH)))), max(1, ec.blocks.LineCount()))
+		}
+		dir := -pageLines
+		if down {
+			dir = pageLines
+		}
+		w.moveEditableCaretByLines(t, fn.id, ec, dir, shift)
+		return true
+	}
+	next := 0
+	if down {
+		next = len(state.text)
+	}
+	anchor := next
+	if shift {
+		anchor = state.sel.Anchor
+	}
+	w.applyEditableSelectionMode(t, fn.id, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong, false, 0, true)
 	return true
 }
 
@@ -917,53 +1140,10 @@ func currentHardLineBounds(s string, pos int) (start, end int) {
 	return start, end
 }
 
-func isWordRune(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-}
-
-func isWordGrapheme(g string) bool {
-	for _, r := range g {
-		if isWordRune(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func prevWordBoundary(s string, pos int) int {
-	pos = snapToGraphemeBoundary(s, pos)
-	for pos > 0 {
-		prev := text.PrevGrapheme(s, pos)
-		if isWordGrapheme(s[prev:pos]) {
-			break
-		}
-		pos = prev
-	}
-	for pos > 0 {
-		prev := text.PrevGrapheme(s, pos)
-		if !isWordGrapheme(s[prev:pos]) {
-			break
-		}
-		pos = prev
-	}
-	return pos
+	return text.PrevWordStart(s, snapToGraphemeBoundary(s, pos))
 }
 
 func nextWordBoundary(s string, pos int) int {
-	pos = snapToGraphemeBoundary(s, pos)
-	for pos < len(s) {
-		next := text.NextGrapheme(s, pos)
-		if isWordGrapheme(s[pos:next]) {
-			break
-		}
-		pos = next
-	}
-	for pos < len(s) {
-		next := text.NextGrapheme(s, pos)
-		if !isWordGrapheme(s[pos:next]) {
-			break
-		}
-		pos = next
-	}
-	return pos
+	return text.NextWordEnd(s, snapToGraphemeBoundary(s, pos))
 }

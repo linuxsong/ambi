@@ -340,9 +340,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := n.kind == kindScrollView || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
-		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible)))
-	updateFlag(&n.flags, flagClips, clips)
+	updateFlag(&n.flags, flagClips, nodeClipsContent(n, rs))
 	p.syncNodeScrollableStyle(n, rs)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
@@ -367,7 +365,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	case kindText:
 		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
 	case kindEditableText:
-		p.syncEditableStyle(n, rs, nextCtx, effMask)
+		p.syncEditableStyle(n, rs, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:
@@ -516,10 +514,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := n.kind == kindScrollView ||
-		(dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
-		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
-	updateFlag(&n.flags, flagClips, clips)
+	updateFlag(&n.flags, flagClips, nodeClipsContent(n, dst))
 	p.syncNodeScrollableStyle(n, dst)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
 
@@ -549,7 +544,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
 	case kindEditableText:
-		p.syncEditableStyle(n, dst, nextCtx, effMask)
+		p.syncEditableStyle(n, dst, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:
@@ -988,6 +983,14 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 	}
 }
 
+func nodeClipsContent(n *RenderNode, rs *resolvedStyle) bool {
+	if n.kind == kindScrollView || editableMultiLineScrollEligible(n) {
+		return true
+	}
+	return rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
+		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible))
+}
+
 func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
 	var canX, canY bool
 	switch {
@@ -995,6 +998,8 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 		sc := n.ensureScrollCold()
 		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
 		canY = sc.axis != ScrollAxisHorizontal
+	case n.kind == kindEditableText:
+		canY = editableMultiLineScrollEligible(n)
 	case rs != nil:
 		canX = rs.set[0]&sOverflowX != 0 && rs.overflowX == overflowScroll
 		canY = rs.set[0]&sOverflowY != 0 && rs.overflowY == overflowScroll
@@ -1006,6 +1011,9 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 		sc := n.ensureScrollCold()
 		sc.canScrollX = canX
 		sc.canScrollY = canY
+		if sc.hasPrevOffset && sc.prevOffset != sc.offset {
+			p.markScrollPrevDirty(n)
+		}
 		return
 	}
 	sc := n.scrollCold()

@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -157,6 +158,16 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 	if !hasBuiltinKey(macEarly, "text editing", ModifierAlt, KeyPageUp) {
 		t.Fatal("darwin macText=true missing Alt+PageUp text editing")
 	}
+	for _, k := range []KeyName{KeyLeft, KeyRight, KeyUp, KeyDown} {
+		if !hasBuiltinKey(macEarly, "text editing", ModifierCommand, k) ||
+			!hasBuiltinKey(macEarly, "text editing", ModifierCommand|ModifierShift, k) {
+			t.Fatalf("darwin macText=true missing Command+(Shift+)%s text editing", k)
+		}
+	}
+	if !hasBuiltinKey(macEarly, "text editing", ModifierCommand, KeyBackspace) ||
+		!hasBuiltinKey(macEarly, "text editing", ModifierCommand, KeyDelete) {
+		t.Fatal("darwin macText=true missing Command+Backspace/Delete text editing")
+	}
 	if hasBuiltinKey(macEarly, "grid navigation and cell interaction", ModifierControl, KeyLeft) {
 		t.Fatal("darwin must not include Control+Left grid key")
 	}
@@ -170,13 +181,24 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 		!hasBuiltinKey(linuxEarly, "grid navigation and cell interaction", ModifierControl, KeyLeft) {
 		t.Fatal("linux macText=false missing expected Control text/grid keys")
 	}
+	for _, k := range []KeyName{KeyLeft, KeyRight, KeyUp, KeyDown, KeyBackspace, KeyDelete} {
+		if hasBuiltinKey(linuxEarly, "text editing", ModifierCommand, k) {
+			t.Fatalf("linux macText=false must not include Command+%s text editing", k)
+		}
+	}
+	for _, k := range []KeyName{KeyLeft, KeyRight, KeyUp, KeyDown} {
+		if hasBuiltinKey(linuxEarly, "text editing", ModifierCommand|ModifierShift, k) {
+			t.Fatalf("linux macText=false must not include Command+Shift+%s text editing", k)
+		}
+	}
 
 	_, _, winSys := builtinKeysForOS("windows", false)
 	if len(winSys) != 2 {
 		t.Fatalf("windows system keys len = %d, want 2", len(winSys))
 	}
 
-	// Cover App.KeyUses and App.KeyConflicts wrappers directly.
+	// Cover App.KeyUses, PreviewKeyBindings.KeyUses, and App.KeyConflicts wrappers directly,
+	// including darwin-only Command+Arrow / Command+Backspace / Command+Delete text editing parity.
 	app := NewApp()
 	if err := app.BindKeys(tabCtrl.Bind(a1), (Keystroke{Key: KeyEscape}).Bind(a2)); err != nil {
 		t.Fatalf("BindKeys err = %v", err)
@@ -186,6 +208,31 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 	}
 	if !slices.Equal(app.KeyConflicts(), []Keystroke{tabCtrl}) {
 		t.Fatalf("App.KeyConflicts mismatch: %+v", app.KeyConflicts())
+	}
+	preview := app.PreviewKeyBindings(tabCtrl.Bind(a1))
+	wantMacCmd := runtime.GOOS == "darwin"
+	for _, ks := range []Keystroke{
+		{Modifiers: ModifierCommand, Key: KeyLeft},
+		{Modifiers: ModifierCommand, Key: KeyRight},
+		{Modifiers: ModifierCommand, Key: KeyUp},
+		{Modifiers: ModifierCommand, Key: KeyDown},
+		{Modifiers: ModifierCommand | ModifierShift, Key: KeyUp},
+		{Modifiers: ModifierCommand | ModifierShift, Key: KeyDown},
+		{Modifiers: ModifierCommand, Key: KeyBackspace},
+		{Modifiers: ModifierCommand, Key: KeyDelete},
+	} {
+		if got := hasBuiltinKey(app.KeyUses(ks), "text editing", ks.Modifiers, ks.Key); got != wantMacCmd {
+			t.Fatalf("App.KeyUses(%+v) text editing = %v, want %v (GOOS=%s)", ks, got, wantMacCmd, runtime.GOOS)
+		}
+		if got := hasBuiltinKey(preview.KeyUses(ks), "text editing", ks.Modifiers, ks.Key); got != wantMacCmd {
+			t.Fatalf("PreviewKeyBindings.KeyUses(%+v) text editing = %v, want %v (GOOS=%s)", ks, got, wantMacCmd, runtime.GOOS)
+		}
+		if !hasBuiltinKey(keyUsesForBindings(nil, ks, "darwin", true), "text editing", ks.Modifiers, ks.Key) {
+			t.Fatalf("keyUsesForBindings(darwin, %+v) missing text editing", ks)
+		}
+		if hasBuiltinKey(keyUsesForBindings(nil, ks, "linux", false), "text editing", ks.Modifiers, ks.Key) {
+			t.Fatalf("keyUsesForBindings(linux, %+v) unexpectedly has text editing", ks)
+		}
 	}
 }
 

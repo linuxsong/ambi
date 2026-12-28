@@ -554,6 +554,9 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 		return CursorDefault, true
 	}
 	ownerID, hasOwner := w.input.activeCursorOwner()
+	if !hasOwner && w.input.editable.drag.active && w.input.editable.drag.pointerType != PointerTouch {
+		return CursorText, true
+	}
 	if !hasOwner && w.input.cursorVisual.state != cursorPosInside {
 		return CursorDefault, true
 	}

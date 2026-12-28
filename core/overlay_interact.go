@@ -174,7 +174,7 @@ func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []N
 	return dst[:n]
 }
 
-func resolveTriggerTargetNodeWithRefs(
+func resolveTriggerTargetNodeImpl(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
@@ -182,13 +182,16 @@ func resolveTriggerTargetNodeWithRefs(
 	useFrameRefs bool,
 	frameRefs map[*Ref]NodeID,
 	ovPendingRefs map[*Ref]NodeID,
+	resolveRef func(*Ref) NodeID,
 ) *RenderNode {
 	if t == nil {
 		return nil
 	}
 	var targetID NodeID
 	if triggerRef != nil {
-		if useFrameRefs {
+		if resolveRef != nil {
+			targetID = resolveRef(triggerRef)
+		} else if useFrameRefs {
 			if id, ok := ovPendingRefs[triggerRef]; ok {
 				targetID = id
 			} else {
@@ -220,8 +223,41 @@ func resolveTriggerTargetNodeWithRefs(
 	return trig
 }
 
-func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID, excludeOverlay *RenderNode) *RenderNode {
-	return resolveTriggerTargetNodeWithRefs(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil)
+func resolveTriggerTargetNodeWithRefs(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	useFrameRefs bool,
+	frameRefs map[*Ref]NodeID,
+	ovPendingRefs map[*Ref]NodeID,
+) *RenderNode {
+	return resolveTriggerTargetNodeImpl(t, triggerRef, triggerNode, excludeOverlay, useFrameRefs, frameRefs, ovPendingRefs, nil)
+}
+
+func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID, excludeOverlay *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	if resolveRef == nil {
+		return resolveTriggerTargetNodeWithRefs(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil)
+	}
+	return resolveTriggerTargetNodeImpl(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil, resolveRef)
+}
+
+func resolveOverlayTriggerNodeImpl(
+	t *treeStore,
+	ovNode *RenderNode,
+	useFrameRefs bool,
+	frameRefs map[*Ref]NodeID,
+	ovPendingRefs map[*Ref]NodeID,
+	resolveRef func(*Ref) NodeID,
+) *RenderNode {
+	if t == nil || ovNode == nil {
+		return nil
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil {
+		return nil
+	}
+	return resolveTriggerTargetNodeImpl(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, useFrameRefs, frameRefs, ovPendingRefs, resolveRef)
 }
 
 func resolveOverlayTriggerNodeWithRefs(
@@ -231,18 +267,18 @@ func resolveOverlayTriggerNodeWithRefs(
 	frameRefs map[*Ref]NodeID,
 	ovPendingRefs map[*Ref]NodeID,
 ) *RenderNode {
-	if t == nil || ovNode == nil {
-		return nil
-	}
-	ov := ovNode.overlayCold()
-	if ov == nil {
-		return nil
-	}
-	return resolveTriggerTargetNodeWithRefs(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, useFrameRefs, frameRefs, ovPendingRefs)
+	return resolveOverlayTriggerNodeImpl(t, ovNode, useFrameRefs, frameRefs, ovPendingRefs, nil)
 }
 
 func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
 	return resolveOverlayTriggerNodeWithRefs(t, ovNode, false, nil, nil)
+}
+
+func resolveOverlayTriggerNodeWithLookup(t *treeStore, ovNode *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	if resolveRef == nil {
+		return resolveOverlayTriggerNode(t, ovNode)
+	}
+	return resolveOverlayTriggerNodeImpl(t, ovNode, false, nil, nil, resolveRef)
 }
 
 func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int, id NodeID) int {
@@ -261,6 +297,10 @@ func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int
 // direct enclosing overlay outward across three ownership edges: logical parent
 // overlay, anchorHostOverlay (and attached modal owner), and Trigger's enclosing overlay.
 func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID) []NodeID {
+	return walkOverlayAncestorsWithLookup(t, start, dst, nil)
+}
+
+func walkOverlayAncestorsWithLookup(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID, resolveRef func(*Ref) NodeID) []NodeID {
 	if t == nil || start == nil {
 		return dst[:0]
 	}
@@ -285,7 +325,7 @@ func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverla
 				n = appendUniqueLiveOverlay(t, dst, n, ov.ownerModalID)
 			}
 		}
-		if trig := resolveOverlayTriggerNodeWithRefs(t, curOv, false, nil, nil); trig != nil {
+		if trig := resolveOverlayTriggerNodeWithLookup(t, curOv, resolveRef); trig != nil {
 			if tOv := enclosingOverlay(trig); tOv != nil {
 				n = appendUniqueLiveOverlay(t, dst, n, tOv.id)
 			}

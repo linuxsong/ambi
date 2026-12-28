@@ -1032,14 +1032,14 @@ func remapClonedPinnedRow(src, dst *pinnedRowCold, idMap map[NodeID]NodeID) {
 	}
 }
 
-func cloneMigratedPrevOps(src map[NodeID][]Point, idMap map[NodeID]NodeID) map[NodeID][]Point {
-	dst := make(map[NodeID][]Point, len(src))
+func cloneMigratedPrevOps(src map[NodeID][]migratedPrevOp, idMap map[NodeID]NodeID) map[NodeID][]migratedPrevOp {
+	dst := make(map[NodeID][]migratedPrevOp, len(src))
 	for oldID, ops := range src {
 		newID, ok := idMap[oldID]
 		if !ok {
 			continue
 		}
-		cp := make([]Point, len(ops))
+		cp := make([]migratedPrevOp, len(ops))
 		copy(cp, ops)
 		dst[newID] = cp
 	}
@@ -1642,9 +1642,14 @@ func comparePinnedPrevProjection(
 		return nil
 	}
 	if mp.hasFrozenDx {
-		if !float32Equal(mp.frozenDxStart, rp.frozenDxStart) || !float32Equal(mp.frozenDxEnd, rp.frozenDxEnd) || !pinnedGeomEqual(mp.geom, rp.geom) {
-			return mismatchf("%s pinnedRow prevProjection frozen mismatch: main=(dx=%v/%v geom=%+v) ref=(dx=%v/%v geom=%+v)",
-				path, mp.frozenDxStart, mp.frozenDxEnd, mp.geom, rp.frozenDxStart, rp.frozenDxEnd, rp.geom)
+		if !float32Equal(mp.frozenDxStart, rp.frozenDxStart) ||
+			!float32Equal(mp.frozenDxEnd, rp.frozenDxEnd) ||
+			!float32Equal(mp.frozenNextXFStart, rp.frozenNextXFStart) ||
+			!float32Equal(mp.frozenNextXFEnd, rp.frozenNextXFEnd) ||
+			!float32Equal(mp.scale, rp.scale) ||
+			!pinnedGeomEqual(mp.geom, rp.geom) {
+			return mismatchf("%s pinnedRow prevProjection frozen mismatch: main=(dx=%v/%v xf=%v/%v scale=%v geom=%+v) ref=(dx=%v/%v xf=%v/%v scale=%v geom=%+v)",
+				path, mp.frozenDxStart, mp.frozenDxEnd, mp.frozenNextXFStart, mp.frozenNextXFEnd, mp.scale, mp.geom, rp.frozenDxStart, rp.frozenDxEnd, rp.frozenNextXFStart, rp.frozenNextXFEnd, rp.scale, rp.geom)
 		}
 		return nil
 	}

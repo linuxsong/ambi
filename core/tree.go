@@ -711,7 +711,7 @@ type treeStore struct {
 	overflowStates           map[*OverflowState]NodeID
 	overflowSlotScratch      []overflowSlotMeta
 	pinnedRowIDs             []NodeID
-	migratedPrevOps          map[NodeID][]Point
+	migratedPrevOps          map[NodeID][]migratedPrevOp
 	editableNodeCount        int
 	textLinkCount            int
 	editableNeedsResolve     bool

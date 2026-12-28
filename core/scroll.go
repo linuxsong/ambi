@@ -680,21 +680,24 @@ func nodePrevWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
 	r := geom.prevBounds
 	if tree != nil && len(tree.migratedPrevOps) > 0 {
 		if ops, ok := tree.migratedPrevOps[geom.id]; ok {
-			return applyMigratedPrevOps(r, ops), true
+			return applyMigratedPrevOps(r, ops, false), true
 		}
 	}
+	pinnedXDone := false
 	for child, cur := geom, geom.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
-		if cur.kind == kindPinnedRow {
-			r.X += prevPinnedDx(tree, cur, child)
+		if !pinnedXDone && tree != nil && cur.kind == kindPinnedRow {
+			r, pinnedXDone = applyPrevPinnedWindowShiftX(tree, cur, child, r)
 		}
 		if sc := cur.scrollCold(); sc != nil && sc.hasPrevOffset {
 			shift := sc.presentedPrevScrollShift()
-			r.X -= shift.X
+			if !pinnedXDone {
+				r.X -= shift.X
+			}
 			r.Y -= shift.Y
 		}
 		if tree != nil && len(tree.migratedPrevOps) > 0 {
 			if ops, ok := tree.migratedPrevOps[cur.id]; ok {
-				r = applyMigratedPrevOps(r, ops)
+				r = applyMigratedPrevOps(r, ops, pinnedXDone)
 				break
 			}
 		}

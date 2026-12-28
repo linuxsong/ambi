@@ -434,20 +434,29 @@ func (g pinnedRowGeom) physicalRight() (ok bool, minX, maxX, width float32) {
 // pinnedPrevProjection snapshots the committed previous-frame binding and
 // same-layer scroll/pinned ancestor chain for pre-frame coordinate queries.
 type pinnedPrevProjection struct {
-	valid         bool
-	hasFrozenDx   bool
-	frozenDxStart float32
-	frozenDxEnd   float32
-	sourceID      NodeID
-	geom          pinnedRowGeom
-	rowCB         Rect
-	srcPadBox     Rect
-	srcMinX       float32
-	srcMaxX       float32
-	scale         float32
-	ancCount      uint8
-	ancInline     [4]NodeID
-	ancExtra      []NodeID
+	valid             bool
+	hasFrozenDx       bool
+	frozenDxStart     float32
+	frozenDxEnd       float32
+	frozenNextXFStart float32
+	frozenNextXFEnd   float32
+	sourceID          NodeID
+	geom              pinnedRowGeom
+	rowCB             Rect
+	srcPadBox         Rect
+	srcMinX           float32
+	srcMaxX           float32
+	scale             float32
+	ancCount          uint8
+	ancInline         [4]NodeID
+	ancExtra          []NodeID
+}
+
+func (pp *pinnedPrevProjection) frozenZone(zone pinnedRowZone) (dx, nextXF float32) {
+	if zone == pinnedZoneStart {
+		return pp.frozenDxStart, pp.frozenNextXFStart
+	}
+	return pp.frozenDxEnd, pp.frozenNextXFEnd
 }
 
 func (pp *pinnedPrevProjection) ancestorLen() int {
@@ -798,7 +807,7 @@ func computePinnedRowGeom(row *RenderNode, startCount, endCount int, rowDir flex
 	if startCount == 0 && endCount == 0 {
 		return pinnedRowGeom{}
 	}
-	if startCount > childCount || endCount > childCount-startCount {
+	if startCount >= childCount || endCount >= childCount-startCount {
 		return pinnedRowGeom{overflowedCounts: true}
 	}
 	startEndIdx := startCount
@@ -853,22 +862,25 @@ func accumulatePinnedZoneSpan(n *RenderNode, has *bool, minX, maxX *float32) {
 func pinnedGeomFitsStrictBounds(geom pinnedRowGeom, rowCB, srcPadBox Rect) bool {
 	rowMinX := rowCB.X
 	rowMaxX := rowCB.X + rowCB.Width
+	if !isFinite(rowMinX) || !isFinite(rowMaxX) || !isFinite(srcPadBox.Width) {
+		return false
+	}
 	hasLeft, lMin, lMax, leftW := geom.physicalLeft()
 	hasRight, rMin, rMax, rightW := geom.physicalRight()
 	if !hasLeft && !hasRight {
 		return false
 	}
-	if hasLeft && (lMin < rowMinX || lMax > rowMaxX) {
+	if hasLeft && (!isFinite(lMin) || !isFinite(lMax) || !isFinite(leftW) || !(lMin >= rowMinX && lMax <= rowMaxX)) {
 		return false
 	}
-	if hasRight && (rMin < rowMinX || rMax > rowMaxX) {
+	if hasRight && (!isFinite(rMin) || !isFinite(rMax) || !isFinite(rightW) || !(rMin >= rowMinX && rMax <= rowMaxX)) {
 		return false
 	}
 	if hasLeft && hasRight {
-		if lMax > rMin {
+		if !(lMax <= rMin) {
 			return false
 		}
-		if float64(leftW)+float64(rightW)+pinnedTwoSidedMinCenterGap > float64(srcPadBox.Width) {
+		if !(float64(leftW)+float64(rightW)+pinnedTwoSidedMinCenterGap <= float64(srcPadBox.Width)) {
 			return false
 		}
 	}
@@ -1653,6 +1665,14 @@ func computePinnedRowMetrics(tree *treeStore, row *RenderNode, scale float32) pi
 
 // --- Previous-frame projection, migration ops, and dead-source freeze ---
 
+type migratedPrevOp struct {
+	shiftX   float32
+	shiftY   float32
+	nextXF   float32
+	scale    float32
+	isPinned bool
+}
+
 func (t *treeStore) clearMigratedPrevOps() {
 	if t == nil || len(t.migratedPrevOps) == 0 {
 		return
@@ -1694,11 +1714,7 @@ func prevPinnedBaseTransformX(tree *treeStore, row *RenderNode, pp *pinnedPrevPr
 				continue
 			}
 			if ancPR.prevProjection.hasFrozenDx {
-				dx := ancPR.prevProjection.frozenDxEnd
-				if zone == pinnedZoneStart {
-					dx = ancPR.prevProjection.frozenDxStart
-				}
-				xfX += dx * normalizeScale(ancPR.prevProjection.scale)
+				_, xfX = ancPR.prevProjection.frozenZone(zone)
 				continue
 			}
 			outerM := computePrevPinnedMetricsWithBaseX(tree, &ancPR.prevProjection, xfX)
@@ -1731,29 +1747,6 @@ func computePrevPinnedMetricsWithBaseX(tree *treeStore, pp *pinnedPrevProjection
 	return computePinnedRowMetricsFromState(pp.geom, pp.rowCB, pp.rowCB, pp.srcPadBox, prevShiftX, pp.scale, baseXFX)
 }
 
-func computePrevPinnedDxPair(tree *treeStore, row *RenderNode) (dxStart, dxEnd float32) {
-	if tree == nil || row == nil {
-		return 0, 0
-	}
-	pr := row.pinnedRowCold()
-	if pr == nil || !pr.prevProjection.valid {
-		return 0, 0
-	}
-	pp := &pr.prevProjection
-	if pp.hasFrozenDx {
-		return pp.frozenDxStart, pp.frozenDxEnd
-	}
-	if pp.sourceID == 0 {
-		return 0, 0
-	}
-	baseXFX := prevPinnedBaseTransformX(tree, row, pp)
-	prevM := computePrevPinnedMetricsWithBaseX(tree, pp, baseXFX)
-	if !prevM.active {
-		return 0, 0
-	}
-	return prevM.zoneLogicalDx(pinnedZoneStart), prevM.zoneLogicalDx(pinnedZoneEnd)
-}
-
 func pinnedChildZoneForPrev(row *RenderNode, geom pinnedRowGeom, child *RenderNode) pinnedRowZone {
 	if row == nil || child == nil {
 		return pinnedZoneCenter
@@ -1765,44 +1758,87 @@ func pinnedChildZoneForPrev(row *RenderNode, geom pinnedRowGeom, child *RenderNo
 	return pinnedChildZoneAt(geom, idx)
 }
 
-func prevPinnedDx(tree *treeStore, row, child *RenderNode) float32 {
-	if tree == nil || row == nil || child == nil {
-		return 0
-	}
+func prevPinnedWindowProj(tree *treeStore, row, child *RenderNode) (nextXF, scale float32, ok bool) {
 	pr := row.pinnedRowCold()
 	if pr == nil || !pr.prevProjection.valid {
-		return 0
+		return 0, 0, false
 	}
-	zone := pinnedChildZoneForPrev(row, pr.prevProjection.geom, child)
+	pp := &pr.prevProjection
+	zone := pinnedChildZoneForPrev(row, pp.geom, child)
 	if zone == pinnedZoneCenter {
-		return 0
+		return 0, 0, false
 	}
-	dxStart, dxEnd := computePrevPinnedDxPair(tree, row)
-	if zone == pinnedZoneStart {
-		return dxStart
+	if pp.hasFrozenDx {
+		dx, frozenXF := pp.frozenZone(zone)
+		if dx == 0 {
+			return 0, 0, false
+		}
+		return frozenXF, normalizeScale(pp.scale), true
 	}
-	return dxEnd
+	if pp.sourceID == 0 {
+		return 0, 0, false
+	}
+	baseXFX := prevPinnedBaseTransformX(tree, row, pp)
+	prevM := computePrevPinnedMetricsWithBaseX(tree, pp, baseXFX)
+	zoneXF := prevM.zoneNextXF(zone)
+	if !prevM.active || zoneXF == prevM.baseXFX {
+		return 0, 0, false
+	}
+	return zoneXF, prevM.scale, true
 }
 
-func freezePinnedRowPrevProjection(tree *treeStore, row *RenderNode) {
-	if tree == nil || row == nil {
-		return
+func applyPrevPinnedWindowShiftX(tree *treeStore, row, child *RenderNode, r Rect) (Rect, bool) {
+	nextXF, scale, ok := prevPinnedWindowProj(tree, row, child)
+	if !ok {
+		return r, false
 	}
-	pr := row.pinnedRowCold()
-	if !canFreezePinnedPrev(pr) {
-		return
+	return projectWindowRectX(r, nextXF, scale), true
+}
+
+type pinnedFreezePending struct {
+	pr          *pinnedRowCold
+	dxStart     float32
+	dxEnd       float32
+	nextXFStart float32
+	nextXFEnd   float32
+}
+
+func evalPrevPinnedFreeze(tree *treeStore, row *RenderNode, pr *pinnedRowCold) pinnedFreezePending {
+	pp := &pr.prevProjection
+	baseXFX := prevPinnedBaseTransformX(tree, row, pp)
+	prevM := computePrevPinnedMetricsWithBaseX(tree, pp, baseXFX)
+	entry := pinnedFreezePending{
+		pr:          pr,
+		nextXFStart: baseXFX,
+		nextXFEnd:   baseXFX,
 	}
-	dxStart, dxEnd := computePrevPinnedDxPair(tree, row)
-	pr.prevProjection.frozenDxStart = dxStart
-	pr.prevProjection.frozenDxEnd = dxEnd
-	pr.prevProjection.hasFrozenDx = true
-	pr.prevProjection.sourceID = 0
+	if prevM.active {
+		entry.dxStart = prevM.zoneLogicalDx(pinnedZoneStart)
+		entry.dxEnd = prevM.zoneLogicalDx(pinnedZoneEnd)
+		entry.nextXFStart = prevM.zoneNextXF(pinnedZoneStart)
+		entry.nextXFEnd = prevM.zoneNextXF(pinnedZoneEnd)
+	}
+	return entry
+}
+
+func commitPinnedPrevFreezes(pending []pinnedFreezePending) {
+	for _, entry := range pending {
+		pp := &entry.pr.prevProjection
+		pp.frozenDxStart = entry.dxStart
+		pp.frozenDxEnd = entry.dxEnd
+		pp.frozenNextXFStart = entry.nextXFStart
+		pp.frozenNextXFEnd = entry.nextXFEnd
+		pp.hasFrozenDx = true
+		pp.sourceID = 0
+	}
 }
 
 func freezePrevProjectionForDeadSource(tree *treeStore, deadNode *RenderNode) {
 	if tree == nil || deadNode == nil || len(tree.pinnedRowIDs) == 0 {
 		return
 	}
+	var inline [8]pinnedFreezePending
+	pending := inline[:0]
 	for _, id := range tree.pinnedRowIDs {
 		row := tree.arena.resolve(id)
 		if row == nil || row == deadNode || row.flags&flagDead != 0 {
@@ -1814,9 +1850,10 @@ func freezePrevProjectionForDeadSource(tree *treeStore, deadNode *RenderNode) {
 		}
 		pp := &pr.prevProjection
 		if pp.sourceID == deadNode.id || pp.hasAncestor(deadNode.id) || isStrictAncestorOf(deadNode, row) {
-			freezePinnedRowPrevProjection(tree, row)
+			pending = append(pending, evalPrevPinnedFreeze(tree, row, pr))
 		}
 	}
+	commitPinnedPrevFreezes(pending)
 }
 
 func (t *treeStore) freezePrevProjectionsForMigration(migratedNode *RenderNode) {
@@ -1824,6 +1861,8 @@ func (t *treeStore) freezePrevProjectionsForMigration(migratedNode *RenderNode) 
 		return
 	}
 	domID := nodeDomainOverlayID(migratedNode)
+	var inline [8]pinnedFreezePending
+	pending := inline[:0]
 	for _, id := range t.pinnedRowIDs {
 		row := t.arena.resolve(id)
 		if row == nil || row.flags&flagDead != 0 || nodeDomainOverlayID(row) != domID {
@@ -1835,9 +1874,10 @@ func (t *treeStore) freezePrevProjectionsForMigration(migratedNode *RenderNode) 
 		}
 		pp := &pr.prevProjection
 		if row == migratedNode || pp.sourceID == migratedNode.id || pp.hasAncestor(migratedNode.id) || isStrictAncestorOf(migratedNode, row) {
-			freezePinnedRowPrevProjection(t, row)
+			pending = append(pending, evalPrevPinnedFreeze(t, row, pr))
 		}
 	}
+	commitPinnedPrevFreezes(pending)
 }
 
 // captureMigratedPrevOps snapshots n's pre-migration previous-frame transform
@@ -1851,17 +1891,17 @@ func (t *treeStore) captureMigratedPrevOps(n *RenderNode) {
 	if _, exists := t.migratedPrevOps[n.id]; exists {
 		return
 	}
-	var ops []Point
+	var ops []migratedPrevOp
 	for child, cur := n, n.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
 		if cur.kind == kindPinnedRow {
-			if dx := prevPinnedDx(t, cur, child); dx != 0 {
-				ops = append(ops, Point{X: dx, Y: 0})
+			if nextXF, scale, ok := prevPinnedWindowProj(t, cur, child); ok {
+				ops = append(ops, migratedPrevOp{nextXF: nextXF, scale: scale, isPinned: true})
 			}
 		}
 		if sc := cur.scrollCold(); sc != nil && sc.hasPrevOffset {
 			shift := sc.presentedPrevScrollShift()
 			if shift.X != 0 || shift.Y != 0 {
-				ops = append(ops, Point{X: -shift.X, Y: -shift.Y})
+				ops = append(ops, migratedPrevOp{shiftX: -shift.X, shiftY: -shift.Y})
 			}
 		}
 		if parentOps, ok := t.migratedPrevOps[cur.id]; ok {
@@ -1870,10 +1910,10 @@ func (t *treeStore) captureMigratedPrevOps(n *RenderNode) {
 		}
 	}
 	if ops == nil {
-		ops = []Point{}
+		ops = []migratedPrevOp{}
 	}
 	if t.migratedPrevOps == nil {
-		t.migratedPrevOps = make(map[NodeID][]Point)
+		t.migratedPrevOps = make(map[NodeID][]migratedPrevOp)
 	}
 	t.migratedPrevOps[n.id] = ops
 }
@@ -1897,10 +1937,19 @@ func (t *treeStore) capturePinnedRowReorderedPrevOps(row *RenderNode, oldChildre
 	}
 }
 
-func applyMigratedPrevOps(r Rect, ops []Point) Rect {
+func applyMigratedPrevOps(r Rect, ops []migratedPrevOp, pinnedXDone bool) Rect {
 	for _, op := range ops {
-		r.X += op.X
-		r.Y += op.Y
+		if op.isPinned {
+			if !pinnedXDone {
+				r = projectWindowRectX(r, op.nextXF, op.scale)
+				pinnedXDone = true
+			}
+			continue
+		}
+		if !pinnedXDone {
+			r.X += op.shiftX
+		}
+		r.Y += op.shiftY
 	}
 	return r
 }
@@ -2007,18 +2056,39 @@ func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport R
 	}
 }
 
+func resolvePinnedLayerTheme(tree *treeStore, row *RenderNode, fallback *Theme) *Theme {
+	layerTheme := fallback
+	if tree != nil && tree.app != nil {
+		if appTheme := tree.app.Theme(); appTheme != nil {
+			layerTheme = appTheme
+		}
+	}
+	for cur := row; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			if ovTheme := overlayInheritedCtx(cur.overlayCold(), tree).theme; ovTheme != nil {
+				layerTheme = ovTheme
+			}
+			break
+		}
+	}
+	return layerTheme
+}
+
 // resolvePinnedBackdropColor resolves the guaranteed-opaque (A == 1) backdrop
 // color for a PinnedRow zone without double-attenuating ancestor opacity.
-func resolvePinnedBackdropColor(row *RenderNode, rowTheme *Theme) ResolvedColor {
+func resolvePinnedBackdropColor(row *RenderNode, rowTheme, layerTheme *Theme) ResolvedColor {
 	if rowTheme == nil {
 		rowTheme = normalizeTheme(nil)
+	}
+	if layerTheme == nil {
+		layerTheme = rowTheme
 	}
 	pr := row.pinnedRowCold()
 	resolved := pr.pinSurface.Resolve(rowTheme)
 	if resolved.A >= 1 {
 		return ResolvedColor{R: clamp01Finite(resolved.R), G: clamp01Finite(resolved.G), B: clamp01Finite(resolved.B), A: 1}
 	}
-	base := resolvePinnedInheritedSurface(row, rowTheme)
+	base := resolvePinnedInheritedSurface(row, layerTheme)
 	if resolved.A <= 0 {
 		return base
 	}
@@ -2027,7 +2097,7 @@ func resolvePinnedBackdropColor(row *RenderNode, rowTheme *Theme) ResolvedColor 
 	return out
 }
 
-func resolvePinnedInheritedSurface(row *RenderNode, rowTheme *Theme) ResolvedColor {
+func resolvePinnedInheritedSurface(row *RenderNode, layerTheme *Theme) ResolvedColor {
 	var ancBuf [16]*RenderNode
 	ancs := ancBuf[:0]
 	for cur := row; cur != nil; cur = cur.parentPtr {
@@ -2035,13 +2105,6 @@ func resolvePinnedInheritedSurface(row *RenderNode, rowTheme *Theme) ResolvedCol
 			break
 		}
 		ancs = append(ancs, cur)
-	}
-	layerTheme := rowTheme
-	for _, a := range slices.Backward(ancs) {
-		if ov := a.themeOverride(); ov != nil {
-			layerTheme = ov
-			break
-		}
 	}
 	acc := layerTheme.Background.Resolve(layerTheme)
 	curTheme := layerTheme
@@ -2064,7 +2127,7 @@ func resolvePinnedInheritedSurface(row *RenderNode, rowTheme *Theme) ResolvedCol
 		}
 	}
 	if acc.A < 1 {
-		acc = blendColorOver(acc, elevationBaseSurface(rowTheme))
+		acc = blendColorOver(acc, elevationBaseSurface(layerTheme))
 	}
 	if acc.A < 1 {
 		acc = blendColorOver(acc, ResolvedColor{R: 1, G: 1, B: 1, A: 1})
@@ -2219,7 +2282,7 @@ func (p *framePipeline) paintPinnedTrackPassTx(
 		Height: m.rowPadBox.Height,
 	}
 	if !backdropRect.Empty() && !pinnedZoneHasSingleOpaqueCover(n, startIdx, endIdx, zoneMinX, zoneMaxX, m.rowPadBox, nodeTheme) {
-		bg := resolvePinnedBackdropColor(n, nodeTheme)
+		bg := resolvePinnedBackdropColor(n, nodeTheme, resolvePinnedLayerTheme(p.tree, n, nodeTheme))
 		sc.AddQuad(scene.Quad{
 			Bounds: toSceneRect(backdropRect),
 			Fill:   toSceneColor(bg),
@@ -2961,7 +3024,7 @@ func (p *framePipeline) markPinnedSemanticsDirtyForScroll() {
 			if row == nil || row.flags&(flagDead|flagHidden) != 0 || row.kind != kindPinnedRow {
 				continue
 			}
-			if isStrictAncestorOf(scrollNode, row) {
+			if scrollNode == row || isStrictAncestorOf(scrollNode, row) {
 				p.tree.markDirty(row, dirtySemantics)
 			} else if isStrictAncestorOf(row, scrollNode) {
 				p.tree.markDirty(scrollNode, dirtySemantics)

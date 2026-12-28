@@ -1883,14 +1883,20 @@ func (b *semBuilder) exportPinnedRowChildren(
 	rowShiftX, rowShiftY := pinnedRowWindowShift(b.tree, n, anc)
 	scale := normalizeScale(b.tree.presentedScale)
 	m := computePinnedRowMetrics(b.tree, n, scale)
+	var selfShift Point
+	if !anc.hasPinnedProj && n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			selfShift = sc.presentedScrollShift(scale)
+		}
+	}
 	for idx, ch := range n.children {
 		itemAnc := childAnc
 		if !anc.hasPinnedProj {
 			itemAnc.hasPinnedProj = true
 			itemAnc.pinnedDisplaced = false
 			itemAnc.pinnedShiftX = rowShiftX
-			itemAnc.pinnedShiftY = rowShiftY
-			itemAnc.pinnedInnerX = 0
+			itemAnc.pinnedShiftY = normFiniteZero(rowShiftY - selfShift.Y)
+			itemAnc.pinnedInnerX = normFiniteZero(-selfShift.X)
 		}
 		if m.active {
 			if zone := pinnedChildZoneAt(m.geom, idx); zone != pinnedZoneCenter && m.zoneNextXF(zone) != m.baseXFX {

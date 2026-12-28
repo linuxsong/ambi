@@ -711,7 +711,7 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 			fp: fp, valueFloat: val, valueStr: "5",
 		})
 		a.drainWriteQueue(q)
-		return slot.outcome
+		return slot.result.status
 	}
 
 	// All 9 SameActionTarget fields + Disabled drift must reject.
@@ -795,8 +795,8 @@ func TestValueWriteTOCTOUAndD4640(t *testing.T) {
 		}()
 		aPanic.drainWriteQueue(qPanic)
 	}()
-	if !qPanic.isRetired() || slot1.state != slotClaimed || slot2.outcome != outcomeSkipped {
-		t.Fatalf("panic guard state wrong: retired=%v s1=%v s2=%v", qPanic.isRetired(), slot1.state, slot2.outcome)
+	if !qPanic.isRetired() || slot1.state != slotClaimed || slot2.result.status != outcomeSkipped {
+		t.Fatalf("panic guard state wrong: retired=%v s1=%v s2=%v", qPanic.isRetired(), slot1.state, slot2.result.status)
 	}
 }
 

@@ -10,13 +10,16 @@ import (
 	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
-type ifaceMask uint8
+type ifaceMask uint16
 
 const (
 	ifaceAccessible ifaceMask = 1 << iota
 	ifaceComponent
 	ifaceAction
 	ifaceValue
+	ifaceSelection
+	ifaceTable
+	ifaceTableCell
 )
 
 func (m ifaceMask) has(bit ifaceMask) bool {
@@ -24,13 +27,22 @@ func (m ifaceMask) has(bit ifaceMask) bool {
 }
 
 func (m ifaceMask) names() []string {
-	out := make([]string, 0, 4)
+	out := make([]string, 0, 7)
 	out = append(out, accessibleIface, componentIface)
 	if m.has(ifaceAction) {
 		out = append(out, actionIface)
 	}
 	if m.has(ifaceValue) {
 		out = append(out, valueIface)
+	}
+	if m.has(ifaceSelection) {
+		out = append(out, selectionIface)
+	}
+	if m.has(ifaceTable) {
+		out = append(out, tableIface)
+	}
+	if m.has(ifaceTableCell) {
+		out = append(out, tableCellIface)
 	}
 	return out
 }
@@ -88,24 +100,23 @@ func captureFingerprint(n *platform.AXNode) actionFingerprint {
 	}
 }
 
-func (fp actionFingerprint) matches(n *platform.AXNode) bool {
-	if n == nil || fp.disabled {
+func (fp actionFingerprint) matchesIdentity(n *platform.AXNode) bool {
+	if n == nil || fp.disabled || n.Disabled {
 		return false
 	}
-	snap := &platform.AXNode{
-		ID:                      fp.id,
-		Role:                    fp.role,
-		Disabled:                fp.disabled,
-		ReadOnly:                fp.readOnly,
-		Busy:                    fp.busy,
-		Secure:                  fp.secure,
-		Editable:                fp.editable,
-		Modal:                   fp.modal,
-		Multiline:               fp.multiline,
-		HighlightableSuggestion: fp.highlightableSuggestion,
-		Actions:                 fp.actions,
-	}
-	return axplan.SameActionTarget(snap, n)
+	return fp.id == n.ID &&
+		fp.role == n.Role &&
+		fp.readOnly == n.ReadOnly &&
+		fp.busy == n.Busy &&
+		fp.secure == n.Secure &&
+		fp.editable == n.Editable &&
+		fp.modal == n.Modal &&
+		fp.multiline == n.Multiline &&
+		fp.highlightableSuggestion == n.HighlightableSuggestion
+}
+
+func (fp actionFingerprint) matches(n *platform.AXNode) bool {
+	return fp.matchesIdentity(n) && slices.Equal(fp.actions, n.Actions)
 }
 
 func buildActions(n *platform.AXNode) []actionEntry {

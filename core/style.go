@@ -53,6 +53,27 @@ const (
 	scrollbarVisibilityYMask = 3 << (2 * scrollbarVertical)
 )
 
+func normalizeScrollbarVisibility(v ScrollbarVisibility) ScrollbarVisibility {
+	switch v {
+	case ScrollbarVisibilityAutomatic, ScrollbarVisibilityHidden, ScrollbarVisibilityVisible:
+		return v
+	default:
+		return ScrollbarVisibilityAutomatic
+	}
+}
+
+func (rs *resolvedStyle) scrollbarVisibilityAt(axis scrollbarAxis) (ScrollbarVisibility, bool) {
+	if rs == nil || rs.set[0]&sScrollbarVisibility == 0 {
+		return ScrollbarVisibilityAutomatic, false
+	}
+	shift := 2 * uint8(axis)
+	raw := (rs.scrollbarVisibility >> shift) & 3
+	if raw == 0 {
+		return ScrollbarVisibilityAutomatic, false
+	}
+	return ScrollbarVisibility(raw - 1), true
+}
+
 // colorTokens packs 3 x 5-bit internal semantic token IDs (0..27) into the
 // 2-byte alignment gap at @286..287 inside resolvedStyle:
 //

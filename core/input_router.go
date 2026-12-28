@@ -1034,6 +1034,9 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		r.syncInteractionFlags(oldTarget)
 	}
 	r.syncInteractionFlags(target)
+	if r.win.scroll.hover.matchesPointer(sess.id, sess.typ) {
+		r.clearScrollbarHover(t, true)
+	}
 	return CaptureHandle{winID: w.id, pointerID: sess.id, target: target, gen: gen}
 }
 
@@ -1056,9 +1059,11 @@ func (w *Window) releasePointer(h CaptureHandle) {
 			continue
 		}
 		capInfo := s.capture
+		capID, capTyp := s.id, s.typ
 		s.capture = pointerCapture{}
 		w.markCursorDirty()
 		r.syncInteractionFlags(capInfo.targetID)
+		r.reevaluateScrollbarHoverAfterSuppressionExit(capID, capTyp)
 		if capInfo.onLost != nil {
 			r.enqueueLostObligation(lostObligation{
 				targetID: capInfo.targetID,
@@ -1072,16 +1077,19 @@ func (w *Window) releasePointer(h CaptureHandle) {
 	}
 }
 
+func enabledHitOrNil(rawHit *RenderNode) *RenderNode {
+	if rawHit == nil || rawHit.flags&flagDisabled != 0 {
+		return nil
+	}
+	return rawHit
+}
+
 func (r *inputRouter) hitTestEnabled(pt Point) *RenderNode {
 	t := r.tree()
 	if t == nil {
 		return nil
 	}
-	hit := hitTestTree(t, pt)
-	if hit == nil || hit.flags&flagDisabled != 0 {
-		return nil
-	}
-	return hit
+	return enabledHitOrNil(hitTestTree(t, pt))
 }
 
 func (r *inputRouter) fillNodeChain(dst []NodeID, leaf *RenderNode) []NodeID {
@@ -1165,6 +1173,10 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 	ev.Primary = sess.primary
 	outButtons := visibleButtons(sess)
 	ev.Buttons = outButtons
+	if r.win.scroll.drag.matchesPointer(ev.PointerID, ev.Type) {
+		r.handleScrollbarDragMove(ev)
+		return
+	}
 	if isFullyConsumedOutside(sess) {
 		return
 	}
@@ -1181,7 +1193,9 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
 	if ev.Type == PointerMouse || (ev.Type == PointerPen && len(sess.implicitChain) == 0) {
-		hit := r.hitTestEnabled(ev.Position)
+		rawHit := hitTestTree(r.tree(), ev.Position)
+		r.syncScrollbarHoverFromRawHit(ev.PointerID, ev.Type, ev.Position, rawHit)
+		hit := enabledHitOrNil(rawHit)
 		if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, ev.Buttons, ev, hit) {
 			return
 		}
@@ -1239,6 +1253,12 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 		prevVisibleButtons = visibleButtons(s)
 	}
 
+	// Absorb chord presses on the pointer currently owning a scrollbar drag/page gesture.
+	if capIdx >= 0 && r.win.scroll.drag.matchesPointer(ev.PointerID, ev.Type) {
+		r.recordConsumedOutsideDown(&r.pointers[capIdx], btnIdx, mask, ev, false)
+		return
+	}
+
 	// Step 2: chord presses added while an uncaptured outside click is fully
 	// consumed are absorbed into the same consumed gesture (except context menu).
 	if !capTargetID.Valid() && prevDownButtons != 0 && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) {
@@ -1275,6 +1295,11 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	if sess.capture.targetID.Valid() {
 		sess.secondary.consumedOutsideButtons &^= mask
 		r.handleCapturedDown(sessIdx, btnIdx, mask, ev)
+		return
+	}
+
+	if ev.Button == PointerButtonPrimary && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) &&
+		r.tryHandlePresentedScrollbarDown(sess, btnIdx, mask, ev) {
 		return
 	}
 
@@ -1453,7 +1478,9 @@ func (r *inputRouter) prepareUnCapturedDownChain(ev PointerEvent, prevButtons Po
 	if ev.Type == PointerPen && len(r.pointers[sessIdx].implicitChain) > 0 {
 		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
 	}
-	hit := r.hitTestEnabled(ev.Position)
+	rawHit := hitTestTree(r.tree(), ev.Position)
+	r.syncScrollbarHoverFromRawHit(ev.PointerID, ev.Type, ev.Position, rawHit)
+	hit := enabledHitOrNil(rawHit)
 	if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, prevButtons, hoverEv, hit) {
 		return nil, false
 	}
@@ -1580,6 +1607,12 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 	sess.hasLastPos = true
 	ev.Primary = sess.primary
 	btnIdx, _ := buttonIndex(ev.Button)
+	var endedDragTarget scrollbarTarget
+	if r.win.scroll.drag.matchesPointer(ev.PointerID, ev.Type) && ev.Button == r.win.scroll.drag.owningButton {
+		endedDragTarget = r.win.scroll.drag.target
+		r.win.scroll.drag = scrollbarDragState{}
+	}
+	defer r.finishEndedScrollbarDrag(r.tree(), endedDragTarget)
 	if sess.secondary.consumedOutsideButtons.Has(ev.Button) {
 		r.handleConsumedOutsideUp(sessIdx, btnIdx, mask, ev)
 		return
@@ -1728,7 +1761,9 @@ func (r *inputRouter) afterNonTouchUp(ev PointerEvent) {
 		if sessIdx >= 0 {
 			buttons = visibleButtons(&r.pointers[sessIdx])
 		}
-		hit := r.hitTestEnabled(ev.Position)
+		rawHit := hitTestTree(r.tree(), ev.Position)
+		r.syncScrollbarHoverFromRawHit(ev.PointerID, ev.Type, ev.Position, rawHit)
+		hit := enabledHitOrNil(rawHit)
 		r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, buttons, ev, hit)
 	}
 }
@@ -1843,6 +1878,12 @@ func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
 		}
 		leaves, _ = r.collectLeaves(leaves, seenLeave, ev.PointerID, ev.Type, ev.Primary, 0, ev.Position, oldHover)
 	}
+	if r.win.scroll.drag.matchesPointer(ev.PointerID, ev.Type) {
+		r.cancelActiveScrollbarDrag(r.tree())
+	}
+	if r.win.scroll.hover.matchesPointer(ev.PointerID, ev.Type) {
+		r.clearScrollbarHover(r.tree(), true)
+	}
 	for _, id := range flags {
 		r.syncInteractionFlags(id)
 	}
@@ -1864,8 +1905,9 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	hasCap := sess.capture.targetID.Valid() && sess.capture.owningBtn == ev.Button
 	hasDrag := ev.Button == PointerButtonPrimary && sess.drag.state != dragIdle
 	hasEditableDrag := ev.Button == PointerButtonPrimary && r.isEditableDragPointer(ev.PointerID, ev.Type)
+	hasScrollbarDrag := r.win.scroll.drag.matchesPointer(ev.PointerID, ev.Type) && ev.Button == r.win.scroll.drag.owningButton
 	hasSecondary := sess.secondary.hasForButton(ev.Button)
-	if !hasBtnDown && !hasPress && !hasCap && !hasDrag && !hasEditableDrag && !hasSecondary {
+	if !hasBtnDown && !hasPress && !hasCap && !hasDrag && !hasEditableDrag && !hasScrollbarDrag && !hasSecondary {
 		return
 	}
 	r.lastClick = clickRecord{}
@@ -1877,6 +1919,11 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	sess.secondary.suppressedUpButtons &^= mask
 	sess.secondary.consumedOutsideButtons &^= mask
 	sess.secondary.clearPending(ev.Button)
+	var endedDragTarget scrollbarTarget
+	if hasScrollbarDrag {
+		endedDragTarget = r.win.scroll.drag.target
+		r.win.scroll.drag = scrollbarDragState{}
+	}
 	remainingButtons := visibleButtons(sess)
 	var cancels []cancelObligation
 	var dragCancels []dragCancelObligation
@@ -1932,6 +1979,8 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 		r.syncInteractionFlags(id)
 	}
 	r.enqueueRetireObligations(cancels, dragCancels, losts, leaves)
+	r.reevaluateScrollbarHoverAfterSuppressionExit(ev.PointerID, ev.Type)
+	r.finishEndedScrollbarDrag(r.tree(), endedDragTarget)
 }
 
 func isPenSessionIdle(s *pointerSession) bool {
@@ -1962,6 +2011,9 @@ func (r *inputRouter) handleLeave(ev PointerEvent) {
 	hoverable := ev.Type == PointerMouse || (ev.Type == PointerPen && (sess == nil || (sess.downButtons == 0 && len(sess.implicitChain) == 0)))
 	if !hoverable || (sess != nil && sess.capture.targetID.Valid()) {
 		return
+	}
+	if r.win.scroll.hover.matchesPointer(ev.PointerID, ev.Type) {
+		r.clearScrollbarHover(r.tree(), true)
 	}
 	if r.isHoverOwner(ev.PointerID, ev.Type) {
 		var buttons PointerButtons
@@ -2273,6 +2325,9 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	}
 
 	needWake := false
+	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
+		needWake = true
+	}
 	if t != nil {
 		for _, id := range oldHover {
 			if r.clearHoverFlag(id) {
@@ -2306,6 +2361,7 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 			}
 		}
 	}
+	r.retireScrollbarTargets(t)
 	if !r.hasAnyActiveTarget() {
 		return
 	}
@@ -2752,4 +2808,364 @@ func (r *inputRouter) deliverDeferredPointer(frozen frozenInteractNode, ev Point
 		ev.LocalPosition = Point{}
 	}
 	invokePointerHandlers(frozen.offlineCx, ev, frozen.onPointer, frozen.wrapPointers)
+}
+
+func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
+	if r == nil || r.win == nil || r.win.closed || !r.win.isVisibleActive() {
+		return
+	}
+	if len(r.win.scroll.commands) == 0 || r.win.scroll.drag.active() {
+		return
+	}
+	if ev.Button != PointerButtonPrimary || r.isContextMenuTrigger(ev) {
+		return
+	}
+	if capIdx := r.findSessionIdx(ev.PointerID, ev.Type); capIdx >= 0 {
+		s := &r.pointers[capIdx]
+		if s.capture.targetID.Valid() || s.downButtons != 0 || visibleButtons(s) != 0 {
+			return
+		}
+	}
+	t := r.tree()
+	if t == nil || t.rootNode() == nil {
+		return
+	}
+	if plan := r.planOutsideClickDismiss(t, ev, 0, 0); plan.consumedOutside {
+		return
+	}
+	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
+	if !ok || !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
+		return
+	}
+	r.win.interruptScrollForNode(t, hit.nodeID)
+	r.win.scroll.preInterruptTarget = hit.nodeID
+}
+
+func (r *inputRouter) canWakeForScrollbar() bool {
+	return r != nil && r.win != nil && !r.win.hidden && !r.win.closed
+}
+
+func (r *inputRouter) recordScrollbarHoldRelease(t *treeStore, target scrollbarTarget) {
+	if r == nil || r.win == nil || r.win.closed || t == nil || !target.nodeID.Valid() {
+		return
+	}
+	if r.win.scroll.hover.target == target {
+		return
+	}
+	if r.win.scroll.drag.active() && r.win.scroll.drag.target == target {
+		return
+	}
+	n := t.arena.resolve(target.nodeID)
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil || !sc.scrollbar[target.axis].wasHeld {
+		return
+	}
+	sc.scrollbarRelease[target.axis] = scrollbarReleasePending{
+		at:            r.win.currentNow(),
+		hasReleasedAt: true,
+	}
+	if !slices.Contains(r.win.scroll.pendingReleaseNodes, target.nodeID) {
+		r.win.scroll.pendingReleaseNodes = append(r.win.scroll.pendingReleaseNodes, target.nodeID)
+	}
+}
+
+func (r *inputRouter) clearScrollbarHover(t *treeStore, wake bool) bool {
+	oldTarget := r.win.scroll.hover.target
+	if !oldTarget.nodeID.Valid() {
+		return false
+	}
+	r.win.scroll.hover = scrollbarHoverState{}
+	r.recordScrollbarHoldRelease(t, oldTarget)
+	if t != nil {
+		if n := t.arena.resolve(oldTarget.nodeID); n != nil && n.flags&flagDead == 0 {
+			t.markDirty(n, dirtyPaint)
+		}
+	}
+	r.win.markCursorDirty()
+	if wake && r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+	return true
+}
+
+func (r *inputRouter) cancelActiveScrollbarDrag(t *treeStore) {
+	if !r.win.scroll.drag.active() {
+		return
+	}
+	oldDrag := r.win.scroll.drag.target
+	r.win.scroll.drag = scrollbarDragState{}
+	r.recordScrollbarHoldRelease(t, oldDrag)
+	if t != nil {
+		if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
+			t.markDirty(n, dirtyPaint)
+		}
+	}
+	r.win.markCursorDirty()
+	if r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+}
+
+func (r *inputRouter) finishEndedScrollbarDrag(t *treeStore, oldDrag scrollbarTarget) {
+	if r == nil || r.win == nil || r.win.closed || !oldDrag.nodeID.Valid() {
+		return
+	}
+	r.recordScrollbarHoldRelease(t, oldDrag)
+	r.win.markCursorDirty()
+	if r.win.scroll.hover.target == oldDrag {
+		return
+	}
+	if t != nil {
+		if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
+			t.markDirty(n, dirtyPaint)
+		}
+	}
+	if r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+}
+
+func (r *inputRouter) retireScrollbarStateSilently(t *treeStore) bool {
+	if r == nil || r.win == nil {
+		return false
+	}
+	changed := false
+	if r.win.scroll.drag.active() {
+		oldDrag := r.win.scroll.drag.target
+		r.win.scroll.drag = scrollbarDragState{}
+		r.recordScrollbarHoldRelease(t, oldDrag)
+		if t != nil {
+			if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
+				t.markDirty(n, dirtyPaint)
+			}
+		}
+		r.win.markCursorDirty()
+		changed = true
+	}
+	if r.clearScrollbarHover(t, false) {
+		changed = true
+	}
+	return changed
+}
+
+func (r *inputRouter) retireScrollbarTargets(t *treeStore) {
+	if r == nil || r.win == nil || r.win.closed {
+		return
+	}
+	needWake := false
+	if r.win.scroll.drag.active() {
+		oldDrag := r.win.scroll.drag.target
+		if !scrollbarAxisLiveForInteraction(t, oldDrag.nodeID, oldDrag.axis) {
+			r.win.scroll.drag = scrollbarDragState{}
+			r.recordScrollbarHoldRelease(t, oldDrag)
+			if t != nil {
+				if n := t.arena.resolve(oldDrag.nodeID); n != nil && n.flags&flagDead == 0 {
+					t.markDirty(n, dirtyPaint)
+				}
+			}
+			r.win.markCursorDirty()
+			if r.canWakeForScrollbar() {
+				needWake = true
+			}
+		}
+	}
+	if r.win.scroll.hover.target.nodeID.Valid() {
+		oldHover := r.win.scroll.hover.target
+		if !scrollbarAxisLiveForInteraction(t, oldHover.nodeID, oldHover.axis) {
+			if r.clearScrollbarHover(t, false) && r.canWakeForScrollbar() {
+				needWake = true
+			}
+		}
+	}
+	if needWake && r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+}
+
+func (r *inputRouter) syncScrollbarHoverFromRawHit(id PointerID, typ PointerType, pos Point, rawHit *RenderNode) {
+	if r == nil || r.win == nil || r.win.closed || r.win.scroll.drag.active() {
+		return
+	}
+	t := r.tree()
+	newTarget, ok := resolveScrollbarHoverTarget(t, rawHit, pos)
+	if !ok {
+		if r.win.scroll.hover.matchesPointer(id, typ) {
+			r.clearScrollbarHover(t, true)
+		}
+		return
+	}
+	oldTarget := r.win.scroll.hover.target
+	if oldTarget == newTarget && r.win.scroll.hover.matchesPointer(id, typ) {
+		return
+	}
+	r.win.scroll.hover = scrollbarHoverState{target: newTarget, pointerID: id, pointerType: typ}
+	if oldTarget.nodeID.Valid() && oldTarget != newTarget {
+		r.recordScrollbarHoldRelease(t, oldTarget)
+		if n := t.arena.resolve(oldTarget.nodeID); n != nil && n.flags&flagDead == 0 {
+			t.markDirty(n, dirtyPaint)
+		}
+	}
+	if n := t.arena.resolve(newTarget.nodeID); n != nil && n.flags&flagDead == 0 {
+		t.markDirty(n, dirtyPaint)
+	}
+	r.win.markCursorDirty()
+	if r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+}
+
+func (r *inputRouter) commitDirectScrollOffset(t *treeStore, n *RenderNode, sc *scrollCold, next Point) {
+	if next == sc.offset {
+		return
+	}
+	sc.offset = next
+	t.markScrollOffsetDirty(n)
+	r.win.pipeline.markScrollPrevDirty(n)
+	r.win.scroll.offsetsDirty = true
+	r.win.wakeIfNeedsNextFrame()
+}
+
+func (r *inputRouter) reevaluateScrollbarHoverAfterSuppressionExit(id PointerID, typ PointerType) {
+	if typ == PointerTouch || r == nil || r.win == nil || r.win.closed || r.win.hidden || !r.win.active {
+		return
+	}
+	if r.win.scroll.drag.active() {
+		return
+	}
+	sessIdx := r.findSessionIdx(id, typ)
+	if sessIdx < 0 {
+		return
+	}
+	sess := &r.pointers[sessIdx]
+	if !sess.hasLastPos || sess.capture.targetID.Valid() || isFullyConsumedOutside(sess) {
+		return
+	}
+	if typ == PointerPen && len(sess.implicitChain) > 0 {
+		return
+	}
+	t := r.tree()
+	if t == nil {
+		return
+	}
+	rawHit := hitTestTree(t, sess.lastPos)
+	r.syncScrollbarHoverFromRawHit(id, typ, sess.lastPos, rawHit)
+}
+
+func liveScrollbarAxisGeom(t *treeStore, id NodeID, axis scrollbarAxis, active bool) (*RenderNode, scrollbarAxisGeom, bool) {
+	if t == nil || !id.Valid() {
+		return nil, scrollbarAxisGeom{}, false
+	}
+	n := t.arena.resolve(id)
+	if n == nil || !nodeEligibleForPointer(t, n) || effectiveNodeOpacity(n) <= 0 {
+		return nil, scrollbarAxisGeom{}, false
+	}
+	if n.flags&flagScrollable == 0 || n.scrollCold() == nil {
+		return nil, scrollbarAxisGeom{}, false
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	var activeAxes [2]bool
+	activeAxes[axis] = active
+	geom := computeScrollbarGeometry(n, rs, normalizeScale(t.presentedScale), activeAxes)[axis]
+	if !geom.ok || geom.trackSpan <= 0 {
+		return nil, scrollbarAxisGeom{}, false
+	}
+	return n, geom, true
+}
+
+func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis) bool {
+	_, _, ok := liveScrollbarAxisGeom(t, id, axis, false)
+	return ok
+}
+
+func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnIdx int, mask PointerButtons, ev PointerEvent) bool {
+	if r.win.scroll.drag.active() {
+		return false
+	}
+	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
+	if !ok {
+		return false
+	}
+	t := r.tree()
+	if !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
+		return false
+	}
+	n := t.arena.resolve(hit.nodeID)
+	sc := n.scrollCold()
+	target := scrollbarTarget{nodeID: hit.nodeID, axis: hit.axis}
+	inThumb := pointInScrollbarThumbBand(hit.axis, hit.winHitRect, hit.winThumbRect, ev.Position)
+	if inThumb {
+		ptrAxis, startOff := ev.Position.Y, sc.offset.Y
+		if hit.axis == scrollbarHorizontal {
+			ptrAxis, startOff = ev.Position.X, sc.offset.X
+		}
+		r.win.scroll.drag = scrollbarDragState{
+			mode:             scrollbarDragThumb,
+			target:           target,
+			pointerID:        ev.PointerID,
+			pointerType:      ev.Type,
+			owningButton:     ev.Button,
+			startPointerAxis: ptrAxis,
+			startOffset:      startOff,
+		}
+	} else {
+		r.win.scroll.drag = scrollbarDragState{
+			mode:         scrollbarDragTrackPage,
+			target:       target,
+			pointerID:    ev.PointerID,
+			pointerType:  ev.Type,
+			owningButton: ev.Button,
+		}
+		next := sc.offset
+		if hit.axis == scrollbarHorizontal {
+			pageStep := max(float32(1), sc.viewport.Width*keyScrollPageRatio)
+			if ev.Position.X < hit.winThumbRect.X {
+				next.X = clampScrollAxis(sc.offset.X-pageStep, sc.min.X, sc.max.X)
+			} else {
+				next.X = clampScrollAxis(sc.offset.X+pageStep, sc.min.X, sc.max.X)
+			}
+		} else {
+			pageStep := max(float32(1), sc.viewport.Height*keyScrollPageRatio)
+			if ev.Position.Y < hit.winThumbRect.Y {
+				next.Y = clampScrollAxis(sc.offset.Y-pageStep, sc.min.Y, sc.max.Y)
+			} else {
+				next.Y = clampScrollAxis(sc.offset.Y+pageStep, sc.min.Y, sc.max.Y)
+			}
+		}
+		r.commitDirectScrollOffset(t, n, sc, next)
+	}
+	r.recordConsumedOutsideDown(sess, btnIdx, mask, ev, true)
+	r.win.interruptScrollForNode(t, hit.nodeID)
+	r.clearScrollbarHover(t, false)
+	t.markDirty(n, dirtyPaint)
+	r.win.markCursorDirty()
+	if r.canWakeForScrollbar() {
+		r.wakeIfNeeded(true)
+	}
+	return true
+}
+
+func (r *inputRouter) handleScrollbarDragMove(ev PointerEvent) {
+	drag := r.win.scroll.drag
+	if drag.mode == scrollbarDragTrackPage {
+		return
+	}
+	t := r.tree()
+	n, geom, ok := liveScrollbarAxisGeom(t, drag.target.nodeID, drag.target.axis, true)
+	if !ok {
+		r.cancelActiveScrollbarDrag(t)
+		return
+	}
+	sc := n.scrollCold()
+	next := sc.offset
+	if drag.target.axis == scrollbarHorizontal {
+		deltaPx := ev.Position.X - drag.startPointerAxis
+		next.X = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.X-sc.min.X)/geom.trackSpan, sc.min.X, sc.max.X)
+	} else {
+		deltaPx := ev.Position.Y - drag.startPointerAxis
+		next.Y = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.Y-sc.min.Y)/geom.trackSpan, sc.min.Y, sc.max.Y)
+	}
+	r.commitDirectScrollOffset(t, n, sc, next)
 }

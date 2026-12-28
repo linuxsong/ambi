@@ -425,6 +425,16 @@ func (q *timerQueue) hasInternalTimer(kind internalTimerKind, key uint64) bool {
 	return false
 }
 
+func (q *timerQueue) hasScrollbarIdleTimerAt() (time.Time, bool) {
+	for i := range q.internalEntries {
+		e := q.internalEntries[i]
+		if e.kind == internalTimerScrollbar && e.key == scrollbarIdleTimerKey {
+			return e.at, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func (q *timerQueue) cancelByOwner(owner NodeID) {
 	if owner == 0 || len(q.entries) == 0 {
 		return
@@ -754,6 +764,7 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 			case dueTimerInternal:
 				if budgets.internal <= 0 {
 					hitMask |= timerLimitInternal
+					w.recoverScrollbarIdleTimer(limitNow)
 					w.timers.discardInternalDue(limitNow)
 					if w.input.editable.drag.active {
 						w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)

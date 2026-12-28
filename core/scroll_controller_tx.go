@@ -26,6 +26,10 @@ func (st *phase1State) recordSeenScrollController(c *ScrollController, id NodeID
 	if st.seenScrollControllers == nil {
 		st.seenScrollControllers = make(map[*ScrollController]NodeID)
 	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordScrollCtrlBeforeWrite(st.seenScrollControllers, c)
+		st.gkUndo.undoSetOvPendingScrollCtrl(c, id)
+	}
 	st.seenScrollControllers[c] = id
 }
 

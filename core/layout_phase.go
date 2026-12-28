@@ -263,12 +263,28 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	tbKind layout.ToolbarItemKind,
 	tbPrio int32,
 ) layout.NodeID {
+	return p.syncLayoutTreeInternal(n, matchMinWidth, tbKind, tbPrio, false, 0, 0)
+}
+
+func (p *framePipeline) syncLayoutTreeWithTightBox(n *RenderNode, width, height float32) layout.NodeID {
+	return p.syncLayoutTreeInternal(n, -1, layout.ToolbarItemFixed, 0, true, width, height)
+}
+
+func (p *framePipeline) syncLayoutTreeInternal(
+	n *RenderNode,
+	matchMinWidth float32,
+	tbKind layout.ToolbarItemKind,
+	tbPrio int32,
+	tight bool,
+	tightW float32,
+	tightH float32,
+) layout.NodeID {
 	if n.skipMainLayer() {
 		return invalidLayoutID
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if lid := p.syncLayoutTreeWithToolbar(ch, matchMinWidth, tbKind, tbPrio); lid != invalidLayoutID {
+			if lid := p.syncLayoutTreeInternal(ch, matchMinWidth, tbKind, tbPrio, tight, tightW, tightH); lid != invalidLayoutID {
 				return lid
 			}
 		}
@@ -280,6 +296,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	if !styleHidden {
 		ls.ToolbarItemKind = tbKind
 		ls.ToolbarPriority = tbPrio
+		if tight {
+			applyTightBoxLayoutStyle(&ls, tightW, tightH)
+		}
 	}
 	if n.kind == kindScrollView {
 		return p.syncScrollViewLayoutTree(n, rs, ls, matchMinWidth)
@@ -335,6 +354,21 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	}
 	p.tree.layout.SetChildren(n.layoutID, p.layoutScratch[base:]...)
 	return n.layoutID
+}
+
+func applyTightBoxLayoutStyle(ls *layout.Style, width, height float32) {
+	zero := layout.Length(0)
+	tightSize := layout.Size[layout.Dimension]{
+		Width:  layout.Length(width),
+		Height: layout.Length(height),
+	}
+	ls.Position = layout.PositionRelative
+	ls.Inset = layout.Rect[layout.Dimension]{}
+	ls.Margin = layout.Rect[layout.Dimension]{Left: zero, Right: zero, Top: zero, Bottom: zero}
+	ls.AspectRatio = 0
+	ls.Size = tightSize
+	ls.MinSize = tightSize
+	ls.MaxSize = tightSize
 }
 
 func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, rs *resolvedStyle, ls layout.Style, matchMinWidth float32) layout.NodeID {
@@ -707,7 +741,7 @@ func (p *framePipeline) markVirtualScrollPlaceDirty(n *RenderNode, scale float32
 		return
 	}
 	cur := computeVirtualScrollPlacedSnapshot(n, n.scrollCold(), scale)
-	if !vc.hasPlacedWindow || vc.placed != cur || (cur.hostHidden && len(n.children) > 0) {
+	if !vc.hasPlacedWindow || vc.placed != cur || (cur.hostHidden && (len(vc.mountedRows) > 0 || len(n.children) > 0)) {
 		p.tree.markDirty(n, dirtyPostLayout)
 	}
 }

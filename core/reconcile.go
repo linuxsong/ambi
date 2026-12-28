@@ -27,6 +27,9 @@ type phase1State struct {
 	seenOverflowStates       map[*OverflowState]NodeID
 	seenTextStates           map[*TextFieldState]NodeID
 	seenScrollControllers    map[*ScrollController]NodeID
+	gkUndo                   *domainHandleUndoLog
+	gkExcludeIDs             map[NodeID]struct{}
+	emittedGlobalKeys        map[GlobalKey]struct{}
 	purgedRefHosts           map[*Ref]purgedRefHost
 	purgedNodeHosts          map[NodeID]purgedRefHost
 	recoveredFaultBoundaries []NodeID
@@ -97,6 +100,9 @@ func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
 	if st.seenOverflowStates == nil {
 		st.seenOverflowStates = make(map[*OverflowState]NodeID)
 	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, s)
+	}
 	st.seenOverflowStates[s] = id
 }
 
@@ -118,6 +124,10 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 	}
 	if st.seenRefs == nil {
 		st.seenRefs = make(map[*Ref]NodeID)
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordRefBeforeWrite(st.seenRefs, r)
+		st.gkUndo.undoSetOvPendingRef(r, id)
 	}
 	st.seenRefs[r] = id
 }
@@ -141,6 +151,9 @@ func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
 	if st.seenTextStates == nil {
 		st.seenTextStates = make(map[*TextFieldState]NodeID)
 	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
+	}
 	st.seenTextStates[s] = id
 }
 
@@ -161,6 +174,9 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	st.checkScrollControllerAvailable(ctrl, n.id)
 	if gk.Valid() {
 		st.seenGlobalKeys[gk] = n.id
+		if st.emittedGlobalKeys != nil {
+			st.emittedGlobalKeys[gk] = struct{}{}
+		}
 	}
 	st.recordSeenRef(ref, n.id)
 	st.recordSeenOverflowState(os, n.id)
@@ -1045,6 +1061,11 @@ func (t *treeStore) matchCandidate(
 		}
 		sgk := scopedGlobalKey{hostID: enclosingDeferredReconcileHostID(rc.parent), key: rc.meta.globalKey}
 		if id, ok := t.globalKeys[sgk]; ok {
+			if st.gkExcludeIDs != nil {
+				if _, excluded := st.gkExcludeIDs[id]; !excluded {
+					panic(errDuplicateGlobalKey)
+				}
+			}
 			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
@@ -1257,12 +1278,22 @@ func (t *treeStore) applyNodeCommon(
 	if oldGK.Valid() && oldGK != rc.meta.globalKey {
 		oldSGK := scopedGlobalKey{hostID: hostID, key: oldGK}
 		if t.globalKeys[oldSGK] == n.id {
+			if st.gkUndo != nil {
+				st.gkUndo.recordGlobalKeyBeforeWrite(t, oldSGK)
+			}
 			delete(t.globalKeys, oldSGK)
 		}
 	}
 	if rc.meta.globalKey.Valid() {
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		t.globalKeys[scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}] = n.id
+		if st.emittedGlobalKeys != nil {
+			st.emittedGlobalKeys[rc.meta.globalKey] = struct{}{}
+		}
+		newSGK := scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}
+		if st.gkUndo != nil {
+			st.gkUndo.recordGlobalKeyBeforeWrite(t, newSGK)
+		}
+		t.globalKeys[newSGK] = n.id
 	}
 	st.claimNode(n)
 	n.parentPtr = rc.parent
@@ -1272,6 +1303,9 @@ func (t *treeStore) applyNodeCommon(
 		flags := dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
 		if n.dirty&subDirtyOverlay != 0 {
 			flags |= subDirtyOverlay
+		}
+		if n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+			flags |= subDirtyPostLayout
 		}
 		t.markDirty(n, flags)
 		t.ids.dirty = true
@@ -1790,6 +1824,7 @@ func (t *treeStore) reconcileVirtualScroll(st *phase1State, elem *VirtualScrollE
 	vc.buildItem = elem.spec.BuildItem
 	vc.pinFocused = elem.spec.PinFocused
 	vc.rawAxisInvalid = rawAxisInvalid
+	vc.specDirty = true
 
 	dirty := dirtyPostLayout
 	if created {
@@ -2420,23 +2455,7 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			if u == nil || u == bn {
 				continue
 			}
-			delete(st.activeNodes, u.id)
-			if gk := u.globalKey(); gk.Valid() {
-				st.seenGlobalKeys[gk] = NodeID(0)
-			}
-			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
-				delete(st.seenRefs, u.cold.ref)
-			}
-			if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
-				delete(st.seenOverflowStates, os)
-			}
-			if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
-				delete(st.seenTextStates, s)
-			}
-			if ctrl := nodeScrollController(u); ctrl != nil && st.seenScrollControllers[ctrl] == u.id {
-				delete(st.seenScrollControllers, ctrl)
-			}
-			st.queueSubtreeDetach(u)
+			rollbackBoundaryClaimedNode(st, u)
 		}
 		clear(st.claimedOrder[claimMark:])
 		st.claimedOrder = st.claimedOrder[:claimMark]
@@ -2445,6 +2464,40 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 		t.releaseFailedSubtree(st, old, bn)
 	}
 	bn.children = nil
+}
+
+func rollbackBoundaryClaimedNode(st *phase1State, u *RenderNode) {
+	delete(st.activeNodes, u.id)
+	if gk := u.globalKey(); gk.Valid() {
+		st.seenGlobalKeys[gk] = NodeID(0)
+	}
+	if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
+		if st.gkUndo != nil {
+			st.gkUndo.recordRefBeforeWrite(st.seenRefs, u.cold.ref)
+			st.gkUndo.undoDeleteOvPendingRefIfMatch(u.cold.ref, u.id)
+		}
+		delete(st.seenRefs, u.cold.ref)
+	}
+	if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
+		if st.gkUndo != nil {
+			st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, os)
+		}
+		delete(st.seenOverflowStates, os)
+	}
+	if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
+		if st.gkUndo != nil {
+			st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
+		}
+		delete(st.seenTextStates, s)
+	}
+	if ctrl := nodeScrollController(u); ctrl != nil && st.seenScrollControllers[ctrl] == u.id {
+		if st.gkUndo != nil {
+			st.gkUndo.recordScrollCtrlBeforeWrite(st.seenScrollControllers, ctrl)
+			st.gkUndo.undoDeleteOvPendingScrollCtrlIfMatch(ctrl, u.id)
+		}
+		delete(st.seenScrollControllers, ctrl)
+	}
+	st.queueSubtreeDetach(u)
 }
 
 func (t *treeStore) releaseFailedSubtree(st *phase1State, u, expectedParent *RenderNode) {

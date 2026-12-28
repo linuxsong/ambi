@@ -3,16 +3,22 @@ package core
 // animClockState tracks active FrameClock consumers (via stillMoving) for one treeStore.
 // All fields are UI-thread exclusive and never mutated under VerifyReadOnly or verify arenas.
 type animClockState struct {
-	reconcileIDs  map[NodeID]struct{}
-	paintIDs      map[NodeID]struct{}
-	canvasIDs     map[NodeID]struct{}
-	scrollbarIDs  map[NodeID]struct{}
-	rootReconcile bool
-	active        bool
+	reconcileIDs   map[NodeID]struct{}
+	paintIDs       map[NodeID]struct{}
+	canvasIDs      map[NodeID]struct{}
+	scrollbarIDs   map[NodeID]struct{}
+	virtualRowSubs map[*nodeSubscriber]struct{}
+	rootReconcile  bool
+	active         bool
 }
 
 func (a *animClockState) hasAnyConsumers() bool {
-	return a.rootReconcile || len(a.reconcileIDs) > 0 || len(a.paintIDs) > 0 || len(a.canvasIDs) > 0 || len(a.scrollbarIDs) > 0
+	return a.rootReconcile ||
+		len(a.reconcileIDs) > 0 ||
+		len(a.paintIDs) > 0 ||
+		len(a.canvasIDs) > 0 ||
+		len(a.scrollbarIDs) > 0 ||
+		len(a.virtualRowSubs) > 0
 }
 
 func (a *animClockState) reset() {
@@ -20,6 +26,7 @@ func (a *animClockState) reset() {
 	clear(a.paintIDs)
 	clear(a.canvasIDs)
 	clear(a.scrollbarIDs)
+	clear(a.virtualRowSubs)
 	a.rootReconcile = false
 	a.active = false
 }
@@ -69,6 +76,28 @@ func (a *animClockState) clearPaintNode(id NodeID) {
 func (a *animClockState) clearCanvasNode(id NodeID) {
 	if len(a.canvasIDs) > 0 {
 		delete(a.canvasIDs, id)
+	}
+}
+
+func (a *animClockState) setVirtualRowMoving(sub *nodeSubscriber, moving bool) {
+	if sub == nil {
+		return
+	}
+	if !moving {
+		if len(a.virtualRowSubs) > 0 {
+			delete(a.virtualRowSubs, sub)
+		}
+		return
+	}
+	if a.virtualRowSubs == nil {
+		a.virtualRowSubs = make(map[*nodeSubscriber]struct{}, 4)
+	}
+	a.virtualRowSubs[sub] = struct{}{}
+}
+
+func (a *animClockState) clearVirtualRowSub(sub *nodeSubscriber) {
+	if sub != nil && len(a.virtualRowSubs) > 0 {
+		delete(a.virtualRowSubs, sub)
 	}
 }
 
@@ -179,6 +208,19 @@ func (t *treeStore) markAnimationConsumersDirty() {
 		}
 		t.markDirty(n, dirtyPaint)
 	}
+	for sub := range a.virtualRowSubs {
+		if sub == nil {
+			delete(a.virtualRowSubs, sub)
+			continue
+		}
+		n := t.arena.resolve(sub.nodeID)
+		if n == nil || n.flags&flagDead != 0 || n.kind != kindVirtualScroll {
+			delete(a.virtualRowSubs, sub)
+			continue
+		}
+		sub.state = computedDirty
+		t.markDirty(n, dirtyPostLayout)
+	}
 }
 
 func isNodeAnimVisible(n *RenderNode) bool {
@@ -216,6 +258,12 @@ func (t *treeStore) reconcileAnimatingState(root *RenderNode) {
 	}
 	for id := range a.scrollbarIDs {
 		if isNodeAnimVisible(t.arena.resolve(id)) {
+			a.active = true
+			return
+		}
+	}
+	for sub := range a.virtualRowSubs {
+		if sub != nil && isNodeAnimVisible(t.arena.resolve(sub.nodeID)) {
 			a.active = true
 			return
 		}

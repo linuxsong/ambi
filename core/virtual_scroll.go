@@ -4,7 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync/atomic"
+)
+
+const (
+	maxVirtualRowSubPool                       = 512
+	maxTightBoxRoundsPerFrame                  = 4
+	maxVirtualScrollNestDepth                  = 16
+	maxVirtualScrollContainersPerPass          = 256
+	maxVirtualScrollTotalStage2PerFrame        = 512
+	postLayoutPlacedInlineCap                  = 8
+	postLayoutScratchRetainCap                 = 64
+	flowTagVirtualInt                   uint64 = 0x9b05688c2b3e6c1f
+	flowTagVirtualKey                   uint64 = 0x1f83d9abfb41bd6b
+	flowTagVirtualTemp                  uint64 = 0x5be0cd19137e2179
 )
 
 var (
@@ -13,6 +27,10 @@ var (
 	errVirtualScrollInvalidExtentMode         = errors.New("core: VirtualScroll requires exactly one of positive finite ItemExtent or ItemExtentAt")
 	errVirtualScrollNilBuildItem              = errors.New("core: VirtualScroll requires a non-nil BuildItem callback")
 	errVirtualScrollInvalidAxis               = errors.New("core: VirtualScroll Axis must be ScrollAxisVertical or ScrollAxisHorizontal")
+	errVirtualScrollRowBudgetExceeded         = errors.New("core: VirtualScroll visible row count exceeds maximum window budget")
+	errVirtualScrollDuplicateItemKey          = errors.New("core: VirtualScroll ItemKey returned duplicate key within mounted window")
+	errVirtualScrollNestBudgetExceeded        = errors.New("core: VirtualScroll nested or per-frame container budget exceeded")
+	errPostLayoutRoundsExceeded               = errors.New("core: VirtualScroll post-layout fixed-point rounds exceeded")
 )
 
 // VirtualScrollSpec configures a single-axis tight-box virtual scroll container.
@@ -327,6 +345,38 @@ const (
 	vRowTempIdx
 )
 
+type virtualRowBuildAction uint8
+
+const (
+	vBuildReuse virtualRowBuildAction = iota
+	vBuildReconcileExisting
+	vBuildRebuild
+	vBuildNew
+)
+
+type virtualDiagSig struct {
+	invalidCount              bool
+	variableItemCountExceeded bool
+	invalidExtent             bool
+	nilBuildItem              bool
+	invalidAxis               bool
+	rowBudgetExceeded         bool
+	duplicateItemKey          bool
+	nestBudgetExceeded        bool
+}
+
+type virtualRowEntry struct {
+	index   int
+	rowKind uint8
+	rowKey  string
+	nodeID  NodeID
+	rowSub  *nodeSubscriber
+}
+
+type pendingPostLayoutDiag struct {
+	err error
+}
+
 type virtualScrollPlacedSnapshot struct {
 	hostBounds   Rect
 	hostHidden   bool
@@ -360,27 +410,40 @@ type virtualWindowResult struct {
 }
 
 type virtualScrollCold struct {
-	itemCount       int
-	itemExtent      float32
-	itemExtentAt    func(int) float32
-	dataVersion     uint64
-	overscan        int
-	itemKey         func(int) string
-	buildItem       func(*VirtualScrollContext, int) Element
-	pinFocused      bool
-	rawAxisInvalid  bool
-	extents         blockedExtentIndex
-	extentsValid    bool
-	pinnedTargetIdx int
-	inheritedCtx    inheritedStyleCtx
-	hasInheritedCtx bool
-	pendingInhMask  inheritedDirtyMask
-	placed          virtualScrollPlacedSnapshot
-	hasPlacedWindow bool
+	itemCount         int
+	itemExtent        float32
+	itemExtentAt      func(int) float32
+	dataVersion       uint64
+	overscan          int
+	itemKey           func(int) string
+	buildItem         func(*VirtualScrollContext, int) Element
+	pinFocused        bool
+	rawAxisInvalid    bool
+	extents           blockedExtentIndex
+	extentsValid      bool
+	syncedMode        virtualExtentMode
+	syncedItemCount   int
+	syncedDataVersion uint64
+	mountedRows       []virtualRowEntry
+	windowStart       int
+	windowEnd         int
+	pinnedTargetIdx   int
+	pinnedFocusIdx    int
+	specDirty         bool
+	diagSig           virtualDiagSig
+	freeRowSubs       []*nodeSubscriber
+	inheritedCtx      inheritedStyleCtx
+	hasInheritedCtx   bool
+	pendingInhMask    inheritedDirtyMask
+	placed            virtualScrollPlacedSnapshot
+	hasPlacedWindow   bool
 }
 
 func newVirtualScrollCold() *virtualScrollCold {
-	return &virtualScrollCold{pinnedTargetIdx: -1}
+	return &virtualScrollCold{
+		pinnedTargetIdx: -1,
+		pinnedFocusIdx:  -1,
+	}
 }
 
 func normalizeVirtualScrollAxis(axis ScrollAxis) (ScrollAxis, bool) {
@@ -410,12 +473,38 @@ func (vc *virtualScrollCold) invalidatePlacedSnapshot() {
 	}
 }
 
-func (vc *virtualScrollCold) teardownOnDead() {
+func (vc *virtualScrollCold) teardownOnDead(t *treeStore) {
 	if vc == nil {
 		return
 	}
+	trackAnim := t != nil && t.canTrackAnim()
+	for i := range vc.mountedRows {
+		if sub := vc.mountedRows[i].rowSub; sub != nil {
+			sub.clearDeps()
+			if trackAnim {
+				t.anim.clearVirtualRowSub(sub)
+			}
+		}
+	}
+	clear(vc.mountedRows)
+	vc.mountedRows = nil
+	for i := range vc.freeRowSubs {
+		if sub := vc.freeRowSubs[i]; sub != nil {
+			sub.clearDeps()
+			if trackAnim {
+				t.anim.clearVirtualRowSub(sub)
+			}
+		}
+	}
+	clear(vc.freeRowSubs)
+	vc.freeRowSubs = nil
 	vc.extents.reset()
 	vc.extentsValid = false
+	vc.syncedMode = virtualExtentInvalid
+	vc.syncedItemCount = 0
+	vc.syncedDataVersion = 0
+	vc.windowStart = 0
+	vc.windowEnd = 0
 	vc.itemExtentAt = nil
 	vc.itemKey = nil
 	vc.buildItem = nil
@@ -425,6 +514,44 @@ func (vc *virtualScrollCold) teardownOnDead() {
 	vc.placed = virtualScrollPlacedSnapshot{}
 	vc.hasPlacedWindow = false
 	vc.pinnedTargetIdx = -1
+	vc.pinnedFocusIdx = -1
+	vc.specDirty = false
+	vc.diagSig = virtualDiagSig{}
+}
+
+func (vc *virtualScrollCold) findMountedRowByIndex(index int) int {
+	if vc == nil || len(vc.mountedRows) == 0 {
+		return -1
+	}
+	pos := sort.Search(len(vc.mountedRows), func(i int) bool {
+		return vc.mountedRows[i].index >= index
+	})
+	if pos < len(vc.mountedRows) && vc.mountedRows[pos].index == index {
+		return pos
+	}
+	return -1
+}
+
+func virtualRowFlowPath(kind uint8, idx int, key string) uint64 {
+	switch kind {
+	case vRowKey:
+		// Hash key only so keyed rows keep localCandidateMatches identity across index shifts.
+		return mixFlowKey(mixFlowTagged(0, flowTagVirtualKey, 1), key)
+	case vRowTempIdx:
+		return mixFlowTagged(0, flowTagVirtualTemp, uint64(idx))
+	default:
+		return mixFlowTagged(0, flowTagVirtualInt, uint64(idx))
+	}
+}
+
+func clampFiniteFloat32(v float64) float32 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= math.MaxFloat32 {
+		return math.MaxFloat32
+	}
+	return float32(v)
 }
 
 func computeVirtualScrollPlacedSnapshot(n *RenderNode, sc *scrollCold, scale float32) virtualScrollPlacedSnapshot {

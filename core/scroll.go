@@ -534,9 +534,13 @@ func (sc *scrollCold) presentedScrollShift(scale float32) Point {
 	if sc == nil {
 		return Point{}
 	}
+	return snappedScrollShift(sc.offset, scale)
+}
+
+func snappedScrollShift(offset Point, scale float32) Point {
 	s := normalizeScale(scale)
-	sx := float32(math.Round(float64(sc.offset.X) * float64(s)))
-	sy := float32(math.Round(float64(sc.offset.Y) * float64(s)))
+	sx := float32(math.Round(float64(offset.X) * float64(s)))
+	sy := float32(math.Round(float64(offset.Y) * float64(s)))
 	return Point{X: sx / s, Y: sy / s}
 }
 
@@ -854,8 +858,10 @@ func (s *pendingSettlement) clearMembers() {
 }
 
 type scrollOffsetUndo struct {
-	nodeID NodeID
-	offset Point
+	nodeID              NodeID
+	offset              Point
+	hasPrevPinnedTarget bool
+	prevPinnedTargetIdx int
 }
 
 type scrollSettlementUndo struct {
@@ -930,22 +936,26 @@ type executedExplicitScroll struct {
 	membersExtra     []NodeID
 }
 
-func (st *presentRestartState) recordScrollOffsetUndo(nodeID NodeID, prev Point) {
-	if st == nil || !nodeID.Valid() {
+func (st *presentRestartState) recordScrollOffsetAndPinUndo(n *RenderNode, prev Point) {
+	if st == nil || n == nil || !n.id.Valid() {
 		return
 	}
 	u := &st.scrollUndo
 	for i := range u.offsetsLen {
-		if u.offsetsBuf[i].nodeID == nodeID {
+		if u.offsetsBuf[i].nodeID == n.id {
 			return
 		}
 	}
 	for i := range u.offsetsExt {
-		if u.offsetsExt[i].nodeID == nodeID {
+		if u.offsetsExt[i].nodeID == n.id {
 			return
 		}
 	}
-	entry := scrollOffsetUndo{nodeID: nodeID, offset: prev}
+	entry := scrollOffsetUndo{nodeID: n.id, offset: prev}
+	if vc := n.virtualCold(); vc != nil {
+		entry.hasPrevPinnedTarget = true
+		entry.prevPinnedTargetIdx = vc.pinnedTargetIdx
+	}
 	if u.offsetsLen < len(u.offsetsBuf) {
 		u.offsetsBuf[u.offsetsLen] = entry
 		u.offsetsLen++
@@ -1052,34 +1062,45 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 	for i := range u.flashExt {
 		restoreFlash(u.flashExt[i])
 	}
-	restoreOffset := func(o scrollOffsetUndo) {
-		n := p.tree.arena.resolve(o.nodeID)
-		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
-			return
-		}
-		sc := n.scrollCold()
-		if sc == nil {
-			return
-		}
-		restored := clampScrollPoint(o.offset, sc.min, sc.max)
-		if !sc.canScrollX {
-			restored.X = 0
-		}
-		if !sc.canScrollY {
-			restored.Y = 0
-		}
-		if sc.offset == restored {
-			return
-		}
-		sc.offset = restored
-		p.tree.markScrollOffsetDirty(n)
-	}
 	for i := range u.offsetsLen {
-		restoreOffset(u.offsetsBuf[i])
+		p.restoreScrollOffsetUndo(u.offsetsBuf[i])
 	}
 	for i := range u.offsetsExt {
-		restoreOffset(u.offsetsExt[i])
+		p.restoreScrollOffsetUndo(u.offsetsExt[i])
 	}
+}
+
+func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo) {
+	n := p.tree.arena.resolve(o.nodeID)
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		return
+	}
+	pinRestored := false
+	if o.hasPrevPinnedTarget {
+		if vc := n.virtualCold(); vc != nil && vc.pinnedTargetIdx != o.prevPinnedTargetIdx {
+			vc.pinnedTargetIdx = o.prevPinnedTargetIdx
+			pinRestored = true
+		}
+	}
+	restored := clampScrollPoint(o.offset, sc.min, sc.max)
+	if !sc.canScrollX {
+		restored.X = 0
+	}
+	if !sc.canScrollY {
+		restored.Y = 0
+	}
+	if sc.offset == restored {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
+	}
+	sc.offset = restored
+	p.tree.markScrollOffsetDirty(n)
 }
 
 type scrollWindowState struct {
@@ -1365,6 +1386,18 @@ func (b *scrollCmdBatch) empty() bool {
 	return b == nil || len(b.cmds) == 0
 }
 
+func (b *scrollCmdBatch) hasUnconsumed() bool {
+	if b == nil || len(b.cmds) == 0 {
+		return false
+	}
+	for i := range b.cmds {
+		if !b.consumed[i] {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *scrollCmdBatch) cloneForOracle() scrollCmdBatch {
 	if len(b.cmds) == 0 {
 		return scrollCmdBatch{}
@@ -1552,9 +1585,34 @@ func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivo
 	}
 }
 
-func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) {
+func isScrollCmdSkipped(cmd scrollCommand, domNode *RenderNode, skipped map[NodeID]struct{}) bool {
+	if len(skipped) == 0 || domNode == nil {
+		return false
+	}
+	if !isIntoViewCmdKind(cmd.kind) {
+		_, ok := skipped[domNode.id]
+		return ok
+	}
+	for cur := domNode.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.kind == kindVirtualScroll {
+			if _, ok := skipped[cur.id]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) processScrollCommandsForDomain(
+	st *presentRestartState,
+	s *overlayScratch,
+	domainOverlayID NodeID,
+	projMap map[NodeID]*virtualProjectedMetrics,
+	skipped map[NodeID]struct{},
+	applied map[NodeID]struct{},
+) (cmdProgressed bool) {
 	if st == nil || st.scrollBatch.empty() {
-		return
+		return false
 	}
 	// Step 1: validate every command in this domain against the live frame tree and
 	// apply same-source supersession only among valid survivors.
@@ -1567,6 +1625,9 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 		cmd := st.scrollBatch.cmds[i]
 		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
 		if !found || domID != domainOverlayID {
+			continue
+		}
+		if isScrollCmdSkipped(cmd, domNode, skipped) {
 			continue
 		}
 		st.scrollBatch.consumed[i] = true
@@ -1601,11 +1662,16 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 			rec = st.allocExecutedExplicitScroll(entry.cmd)
 		}
 		if isIntoViewCmdKind(entry.cmd.kind) {
-			p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx)
+			if p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx, projMap, applied) {
+				cmdProgressed = true
+			}
 		} else {
-			p.executeControllerCommand(st, rec, entry.cmd, entry.node, entry.target, entry.slotIdx)
+			if p.executeControllerCommand(st, rec, entry.cmd, entry.node, entry.target, entry.slotIdx, projMap, applied) {
+				cmdProgressed = true
+			}
 		}
 	}
+	return cmdProgressed
 }
 
 func nodeLiveScrollable(n *RenderNode) bool {
@@ -1674,7 +1740,54 @@ func (p *framePipeline) hasLiveSettlementSlot(slotIdx int) bool {
 	return !p.verifyOnly && p.win != nil && slotIdx >= 0
 }
 
-func (p *framePipeline) executeControllerCommand(st *presentRestartState, rec *executedExplicitScroll, cmd scrollCommand, n, targetGeom *RenderNode, slotIdx int) {
+func scrollEffectiveMetrics(n *RenderNode, sc *scrollCold, projMap map[NodeID]*virtualProjectedMetrics) (baseOffset, minOff, maxOff Point, hasProj bool) {
+	if projMap != nil && n != nil {
+		if proj := projMap[n.id]; proj != nil {
+			return proj.projOffset, proj.min, proj.max, true
+		}
+	}
+	return sc.offset, sc.min, sc.max, false
+}
+
+func (p *framePipeline) commitScrollCommandMutation(
+	st *presentRestartState,
+	n *RenderNode,
+	sc *scrollCold,
+	prevLive Point,
+	next Point,
+	clearPin bool,
+) bool {
+	vc := n.virtualCold()
+	pinChanged := clearPin && vc != nil && vc.pinnedTargetIdx != -1
+	if next == prevLive && !pinChanged {
+		return false
+	}
+	if !p.verifyOnly && p.win != nil {
+		st.recordScrollOffsetAndPinUndo(n, prevLive)
+	}
+	if pinChanged {
+		vc.pinnedTargetIdx = -1
+	}
+	if next != prevLive {
+		sc.offset = next
+		p.tree.markScrollOffsetDirty(n)
+		p.markScrollPrevDirty(n)
+		return true
+	}
+	p.tree.markDirty(n, dirtyPostLayout)
+	return true
+}
+
+func (p *framePipeline) executeControllerCommand(
+	st *presentRestartState,
+	rec *executedExplicitScroll,
+	cmd scrollCommand,
+	n *RenderNode,
+	targetGeom *RenderNode,
+	slotIdx int,
+	projMap map[NodeID]*virtualProjectedMetrics,
+	applied map[NodeID]struct{},
+) bool {
 	if rec != nil {
 		rec.containerID = n.id
 	}
@@ -1687,46 +1800,51 @@ func (p *framePipeline) executeControllerCommand(st *presentRestartState, rec *e
 
 	sc := n.scrollCold()
 	if sc == nil || n.flags&flagScrollable == 0 {
-		return
+		return false
 	}
-	prev := sc.offset
+	prevLive := sc.offset
+	baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(n, sc, projMap)
+	if hasProj && applied != nil {
+		applied[n.id] = struct{}{}
+	}
 	var next Point
 	switch cmd.kind {
 	case scrollCmdTo:
 		next = cmd.offset
 	case scrollCmdToX:
-		next = Point{X: cmd.offset.X, Y: prev.Y}
+		next = Point{X: cmd.offset.X, Y: baseOffset.Y}
 	case scrollCmdToY:
-		next = Point{X: prev.X, Y: cmd.offset.Y}
+		next = Point{X: baseOffset.X, Y: cmd.offset.Y}
 	case scrollCmdBy:
-		next = prev.Add(cmd.offset)
+		next = baseOffset.Add(cmd.offset)
 	case scrollCmdToTop:
-		next = Point{X: prev.X, Y: sc.min.Y}
+		next = Point{X: baseOffset.X, Y: minOff.Y}
 	case scrollCmdToBottom:
-		next = Point{X: prev.X, Y: sc.max.Y}
+		next = Point{X: baseOffset.X, Y: maxOff.Y}
 	case scrollCmdToNode:
-		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom)
+		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom, baseOffset, minOff, maxOff, projMap)
 	default:
-		return
+		return false
 	}
-	next = clampScrollPoint(next, sc.min, sc.max)
+	next = clampScrollPoint(next, minOff, maxOff)
 	if !sc.canScrollX {
 		next.X = 0
 	}
 	if !sc.canScrollY {
 		next.Y = 0
 	}
-	if next != prev {
-		if !p.verifyOnly && p.win != nil {
-			st.recordScrollOffsetUndo(n.id, prev)
-		}
-		sc.offset = next
-		p.tree.markScrollOffsetDirty(n)
-		p.markScrollPrevDirty(n)
-	}
+	return p.commitScrollCommandMutation(st, n, sc, prevLive, next, true)
 }
 
-func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *executedExplicitScroll, cmd scrollCommand, target *RenderNode, slotIdx int) {
+func (p *framePipeline) executeIntoViewCommand(
+	st *presentRestartState,
+	rec *executedExplicitScroll,
+	cmd scrollCommand,
+	target *RenderNode,
+	slotIdx int,
+	projMap map[NodeID]*virtualProjectedMetrics,
+	applied map[NodeID]struct{},
+) bool {
 	if rec != nil {
 		rec.targetNodeID = target.id
 	}
@@ -1737,6 +1855,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 	scale := normalizeScale(p.tree.presentedScale)
 	targetRect := target.bounds
 	anyMember := false
+	progressed := false
 	for cur := target.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
 		sc := cur.scrollCold()
 		if cur.flags&flagScrollable == 0 || sc == nil {
@@ -1754,33 +1873,33 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		rs, _ := cur.effectiveResolvedStyle()
 		borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
 		padBox := paddingBoxRect(cur.bounds, borderW)
-		prev := sc.offset
-		prevShift := sc.presentedScrollShift(scale)
+		prevLive := sc.offset
+		baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(cur, sc, projMap)
+		if hasProj && applied != nil {
+			applied[cur.id] = struct{}{}
+		}
+		prevShift := snappedScrollShift(baseOffset, scale)
 		viewRect := Rect{
 			X:      padBox.X + prevShift.X,
 			Y:      padBox.Y + prevShift.Y,
 			Width:  padBox.Width,
 			Height: padBox.Height,
 		}
-		next := computeMinimalRevealOffset(sc, targetRect, viewRect)
-		if next != prev {
-			if !p.verifyOnly && p.win != nil {
-				st.recordScrollOffsetUndo(cur.id, prev)
-			}
-			sc.offset = next
-			p.tree.markScrollOffsetDirty(cur)
-			p.markScrollPrevDirty(cur)
+		next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
+		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, true) {
+			progressed = true
 		}
-		nextShift := sc.presentedScrollShift(scale)
+		nextShift := snappedScrollShift(next, scale)
 		targetRect.X -= nextShift.X
 		targetRect.Y -= nextShift.Y
 	}
 	if !anyMember && cmd.kind == scrollCmdIntoView {
 		// Target is live inside a non-scrollable chain: nothing to scroll, still completes cleanly.
 		p.setSettlementOutcome(st, slotIdx, settlementTrue)
-		return
+		return false
 	}
 	p.setSettlementOutcome(st, slotIdx, settlementTrue)
+	return progressed
 }
 
 func (p *framePipeline) winIfLive() *Window {
@@ -1798,18 +1917,28 @@ func (p *framePipeline) setSettlementOutcome(st *presentRestartState, slotIdx in
 	p.win.scroll.pendingSettlements[slotIdx].outcome = out
 }
 
-func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scrollCold, target *RenderNode) Point {
+func computeScrollIntoNodeOffset(
+	tree *treeStore,
+	container *RenderNode,
+	sc *scrollCold,
+	target *RenderNode,
+	baseOffset Point,
+	minOff Point,
+	maxOff Point,
+	projMap map[NodeID]*virtualProjectedMetrics,
+) Point {
 	scale := normalizeScale(tree.presentedScale)
 	rs, _ := container.effectiveResolvedStyle()
 	borderW := resolvedBorderWidths(rs, container.effectiveLayoutDir())
 	padBox := paddingBoxRect(container.bounds, borderW)
-	curShift := sc.presentedScrollShift(scale)
+	curShift := snappedScrollShift(baseOffset, scale)
 	// Compute target rect in container's unscrolled content space.
 	targetRect := target.bounds
 	for cur := target.parentPtr; cur != nil && cur != container && !cur.isOverlayHost(); cur = cur.parentPtr {
 		if cur.flags&flagScrollable != 0 {
 			if csc := cur.scrollCold(); csc != nil {
-				sh := csc.presentedScrollShift(scale)
+				curBase, _, _, _ := scrollEffectiveMetrics(cur, csc, projMap)
+				sh := snappedScrollShift(curBase, scale)
 				targetRect.X -= sh.X
 				targetRect.Y -= sh.Y
 			}
@@ -1821,18 +1950,18 @@ func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scr
 		Width:  padBox.Width,
 		Height: padBox.Height,
 	}
-	return computeMinimalRevealOffset(sc, targetRect, viewRect)
+	return computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
 }
 
-func computeMinimalRevealOffset(sc *scrollCold, target, view Rect) Point {
-	next := sc.offset
-	if sc.canScrollX && sc.max.X > sc.min.X {
+func computeMinimalRevealOffset(sc *scrollCold, baseOffset, minOff, maxOff Point, target, view Rect) Point {
+	next := baseOffset
+	if sc.canScrollX && maxOff.X > minOff.X {
 		next.X += axisRevealDelta(target.X, target.X+target.Width, view.X, view.X+view.Width)
-		next.X = clampScrollAxis(next.X, sc.min.X, sc.max.X)
+		next.X = clampScrollAxis(next.X, minOff.X, maxOff.X)
 	}
-	if sc.canScrollY && sc.max.Y > sc.min.Y {
+	if sc.canScrollY && maxOff.Y > minOff.Y {
 		next.Y += axisRevealDelta(target.Y, target.Y+target.Height, view.Y, view.Y+view.Height)
-		next.Y = clampScrollAxis(next.Y, sc.min.Y, sc.max.Y)
+		next.Y = clampScrollAxis(next.Y, minOff.Y, maxOff.Y)
 	}
 	return next
 }

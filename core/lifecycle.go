@@ -16,6 +16,7 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyPaint | subDirtyPaint |
 	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
+	dirtyPostLayout | subDirtyPostLayout |
 	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
@@ -322,12 +323,14 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		if c := nodeScrollController(n); c != nil {
 			st.recordSeenScrollController(c, n.id)
 		}
-		if n.isOverlayHost() {
+		if n.isDeferredReconcileHost() {
 			if !includeActiveOverlays {
 				return
 			}
-			if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
-				return
+			if n.isOverlayHost() {
+				if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
+					return
+				}
 			}
 		}
 		for _, ch := range n.children {
@@ -653,6 +656,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			p.unwindVirtualScrollDirty()
 		}
 	}()
 	root := p.tree.rootNode()
@@ -664,14 +668,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
+		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.importPhase1FaultTracking(st)
-		presentSt.phase1Refs = st.seenRefs
-		presentSt.phase1RefsPending = true
-		presentSt.phase1TextStates = st.seenTextStates
-		presentSt.phase1TextPending = true
-		presentSt.phase1ScrollControllers = st.seenScrollControllers
-		presentSt.phase1ScrollPending = true
+		presentSt.recordPhase1Handles(st, hadDeferred)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
@@ -721,6 +721,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.enqueueOverlayPlacedEvents()
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	p.commitPostLayoutPrevBoundsAfterOracle(&presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)

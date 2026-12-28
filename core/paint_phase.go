@@ -55,6 +55,7 @@ type framePipeline struct {
 	dirtyScrollPrev         []NodeID
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
+	postLayoutScratch       postLayoutScratch
 	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
 	render                  renderBridge
@@ -284,6 +285,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			p.unwindVirtualScrollDirty()
 		}
 	}()
 	root := p.tree.rootNode()
@@ -299,14 +301,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			onErr = p.enqueueBoundaryError
 		}
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
+		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.importPhase1FaultTracking(st)
-		presentSt.phase1Refs = st.seenRefs
-		presentSt.phase1RefsPending = true
-		presentSt.phase1TextStates = st.seenTextStates
-		presentSt.phase1TextPending = true
-		presentSt.phase1ScrollControllers = st.seenScrollControllers
-		presentSt.phase1ScrollPending = true
+		presentSt.recordPhase1Handles(st, hadDeferred)
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -362,6 +360,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		commitPrevBounds(root)
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	p.commitPostLayoutPrevBoundsAfterOracle(&presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
@@ -1317,20 +1316,23 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}()
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
-	hadOverlay := subtreeContainsOverlay(n)
+	hadDeferredHost := subtreeContainsDeferredReconcileHost(n)
+	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
-	if ov != nil {
-		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+	if !inVirtualRow {
+		if styleErr := p.runFallbackStyleScoped(ov, n, appTheme, dir, seedMode, tx); styleErr != nil {
 			return styleErr
 		}
-	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx); styleErr != nil {
-		return styleErr
 	}
-	if hadOverlay || subtreeContainsOverlay(n) {
-		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+	if hadDeferredHost || subtreeContainsDeferredReconcileHost(n) || inVirtualRow {
+		flags := dirtyLayout | dirtyPaint | dirtySummary
+		if inVirtualRow {
+			flags |= dirtyStyle
+		}
+		p.tree.markDirty(n, flags)
 		p.render.visualStale = true
 		committed = true
 		return errOverlayTopologyRestart
@@ -1444,6 +1446,20 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 		cur.dirty &^= mask
 	}
+}
+
+func (p *framePipeline) runFallbackStyleScoped(
+	ov *RenderNode,
+	n *RenderNode,
+	appTheme *Theme,
+	dir LayoutDirection,
+	seedMode boundarySeedMode,
+	tx *presentRestartState,
+) error {
+	if ov != nil {
+		return p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false)
+	}
+	return p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx)
 }
 
 func shadowMaskExtentRect(bounds Rect, sh BoxShadow, scale float32) (Rect, bool) {

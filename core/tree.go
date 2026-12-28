@@ -1826,7 +1826,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			c.scroll = nil
 		}
 		if c.virtual != nil {
-			c.virtual.teardownOnDead()
+			c.virtual.teardownOnDead(t)
 			c.virtual = nil
 		}
 		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
@@ -1848,6 +1848,18 @@ func markSubtreeDead(t *treeStore, n *RenderNode) {
 		markSubtreeDead(t, ch)
 	}
 	markNodeDead(t, n)
+}
+
+func enclosingVirtualScrollInDomain(n *RenderNode) *RenderNode {
+	if n == nil {
+		return nil
+	}
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.kind == kindVirtualScroll {
+			return cur
+		}
+	}
+	return nil
 }
 
 func (t *treeStore) buildNodeCx(n *RenderNode, baseCx *Cx) *Cx {

@@ -539,7 +539,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	t := p.tree
 	r := &w.input
 	root := t.rootNode()
-	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary | dirtyPostLayout
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		t.editableNeedsResolve ||
@@ -555,6 +555,11 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	}
 	if root != nil && root.dirty&subDirtyReconcile != 0 {
 		if resolveCheckOnlyDirtySubtree(t, root) {
+			return true
+		}
+	}
+	if root != nil && root.dirty&subDirtyPostLayout != 0 {
+		if resolvePostLayoutLogicalWork(t, root) {
 			return true
 		}
 	}
@@ -604,7 +609,7 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
 				return true
 			}
-		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile|ovDirtyPostLayout) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
 			return true
 		}
 		ov.ovDirty = 0
@@ -626,6 +631,9 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, ch) {
 			return true
 		}
+		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWork(t, ch) {
+			return true
+		}
 		if ch.dirty&subDirtyOverlay != 0 {
 			if resolveOverlayLogicalWork(t, ch) {
 				return true
@@ -633,18 +641,71 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 			childHasOverlayDirty = childHasOverlayDirty || ch.dirty&subDirtyOverlay != 0
 		}
 	}
-	ov.ovDirty &^= ovDirtySubReconcile
+	ov.ovDirty &^= ovDirtySubReconcile | ovDirtyPostLayout
 	if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 		n.dirty &^= subDirtyOverlay
 	}
 	return false
 }
 
-func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
-	if n == nil || n.isOverlayHost() {
+func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
 	}
-	if n.kind == kindErrorBoundary {
+	if n.kind == kindErrorBoundary || n.dirty&dirtyPostLayout != 0 {
+		return true
+	}
+	if n.kind == kindVirtualScroll && resolveVirtualScrollRowsLogicalWork(t, n) {
+		return true
+	}
+	anyChildStillDirty := false
+	for _, ch := range n.children {
+		if ch == nil || ch.flags&flagDead != 0 || ch.isOverlayHost() {
+			continue
+		}
+		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) == 0 {
+			continue
+		}
+		if resolvePostLayoutLogicalWork(t, ch) {
+			return true
+		}
+		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+			anyChildStillDirty = true
+		}
+	}
+	if !anyChildStillDirty {
+		n.dirty &^= subDirtyPostLayout
+	}
+	return false
+}
+
+func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool {
+	vc := vsNode.virtualCold()
+	if vc == nil {
+		return false
+	}
+	for i := range vc.mountedRows {
+		entry := vc.mountedRows[i]
+		if entry.rowSub != nil && entry.rowSub.needsRun(t.app) {
+			t.markDirty(vsNode, dirtyPostLayout)
+			return true
+		}
+		rowNode := t.arena.resolve(entry.nodeID)
+		if rowNode != nil && rowNode.flags&flagDead == 0 && rowNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+			if resolveCheckOnlyDirtySubtree(t, rowNode) {
+				t.markDirty(vsNode, dirtyPostLayout)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
+	if n == nil || n.isDeferredReconcileHost() {
+		return false
+	}
+	if n.kind == kindErrorBoundary || n.dirty&dirtyReconcile != 0 {
 		return true
 	}
 	if nodeBuildSubNeedsRun(n, t.app) {
@@ -652,7 +713,7 @@ func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
 		return true
 	}
 	for _, ch := range n.children {
-		if ch == nil || ch.isOverlayHost() || ch.dirty&subDirtyReconcile == 0 {
+		if ch == nil || ch.isDeferredReconcileHost() || ch.dirty&(dirtyReconcile|subDirtyReconcile) == 0 {
 			continue
 		}
 		if resolveCheckOnlyDirtySubtree(t, ch) {

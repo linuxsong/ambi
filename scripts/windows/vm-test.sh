@@ -810,7 +810,12 @@ run_job() {
 		fi
 		die "the VM did not finish the run"
 	fi
-	[[ $code ]] || die "the agent recorded no result; the guest screen is in $dir/screen.png"
+	if [[ -z $code ]]; then
+		if [[ -n $run_log ]]; then
+			die "the agent recorded no result (log: $run_log); the guest screen is in $dir/screen.png"
+		fi
+		die "the agent recorded no result; the guest screen is in $dir/screen.png"
+	fi
 	[[ -n $run_log && -f $result ]] || die "the agent recorded no result.log; the guest screen is in $dir/screen.png"
 
 	echo

@@ -750,9 +750,11 @@ func TestBash32SyntaxCheck(t *testing.T) {
 	if _, err := os.Stat("/bin/bash"); err != nil {
 		t.Skip("/bin/bash unavailable")
 	}
-	cmd := exec.Command("/bin/bash", "-n", "test.sh", "lib/native-deps.sh", "windows/vm-test.sh")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("/bin/bash -n failed: %v\n%s", err, out)
+	for _, script := range []string{"test.sh", "lib/native-deps.sh", "windows/vm-test.sh"} {
+		cmd := exec.Command("/bin/bash", "-n", script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("/bin/bash -n %s failed: %v\n%s", script, err, out)
+		}
 	}
 }
 
@@ -840,9 +842,28 @@ if ! grep -q "ignoring " "$WT/empty.err"; then
   echo "VERIFY_EMPTY_MISSING_IGNORING" >&2; exit 1
 fi
 `
-	cmd := exec.Command("bash", "-c", script)
-	cmd.Env = append(os.Environ(), "WT="+wt, "CDPATH_TRAP="+cdpathTrap)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("native-deps failure tests failed: %v\n%s", err, out)
+	var shells []string
+	var sysInfo os.FileInfo
+	if info, err := os.Stat("/bin/bash"); err == nil {
+		shells = append(shells, "/bin/bash")
+		sysInfo = info
+	}
+	if pathBash, err := exec.LookPath("bash"); err == nil {
+		pathInfo, statErr := os.Stat(pathBash)
+		if sysInfo == nil || statErr != nil || !os.SameFile(sysInfo, pathInfo) {
+			shells = append(shells, pathBash)
+		}
+	}
+	if len(shells) == 0 {
+		t.Skip("bash unavailable")
+	}
+	for _, shell := range shells {
+		t.Run(shell, func(t *testing.T) {
+			cmd := exec.Command(shell, "-c", script)
+			cmd.Env = append(os.Environ(), "WT="+wt, "CDPATH_TRAP="+cdpathTrap)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("native-deps failure tests failed under %s: %v\n%s", shell, err, out)
+			}
+		})
 	}
 }

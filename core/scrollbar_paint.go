@@ -507,7 +507,6 @@ func (p *framePipeline) syncScrollbarPostCommitState() {
 		p.tree.anim.replaceScrollbarMoving(sb.animLog)
 	}
 	if p.win != nil {
-		p.win.scroll.needAutoHideRebuild = false
 		p.win.scroll.autoHideTracked = append(p.win.scroll.autoHideTracked[:0], sb.trackedLog...)
 		if windowScrollbarAutoHideActive(p.win) {
 			earliest, hasEarliest := p.earliestTrackedScrollbarDeadline(sb.trackedLog)
@@ -556,7 +555,6 @@ func (p *framePipeline) clearEmptyScrollbarState() {
 		p.tree.anim.replaceScrollbarMoving(nil)
 	}
 	if p.win != nil {
-		p.win.scroll.needAutoHideRebuild = false
 		p.win.scroll.autoHideTracked = p.win.scroll.autoHideTracked[:0]
 		p.win.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	}

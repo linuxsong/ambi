@@ -459,7 +459,7 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		}
 	})
 
-	t.Run("hide_autohide_false_then_true_show_rebuilds_via_needAutoHideRebuild", func(t *testing.T) {
+	t.Run("hide_autohide_false_then_true_show_rebuilds_via_visualStale", func(t *testing.T) {
 		t.Parallel()
 		ctrl := NewScrollController()
 		wakes := 0
@@ -477,31 +477,31 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		}
 		hc.win.app.setScrollbarAutoHide(false)
 		hc.win.app.setScrollbarAutoHide(true)
-		if !hc.win.scroll.needAutoHideRebuild {
-			t.Fatal("expected needAutoHideRebuild=true while hidden")
+		if !hc.win.pipeline.render.visualStale {
+			t.Fatal("expected render.visualStale=true while hidden")
 		}
 		// show() without painting, hide() again, then show() again -> must STILL wake and rebuild!
 		wakes = 0
 		hc.win.show()
-		if wakes == 0 || !hc.win.scroll.needAutoHideRebuild {
-			t.Fatalf("first show() without frame must wake and retain needAutoHideRebuild: wakes=%d flag=%v", wakes, hc.win.scroll.needAutoHideRebuild)
+		if wakes == 0 || !hc.win.pipeline.render.visualStale {
+			t.Fatalf("first show() without frame must wake and retain visualStale: wakes=%d visualStale=%v", wakes, hc.win.pipeline.render.visualStale)
 		}
 		hc.win.hide()
 		wakes = 0
 		hc.win.show()
 		if wakes == 0 {
-			t.Fatal("second show() must still wake until repaint consumes needAutoHideRebuild")
+			t.Fatal("second show() must still wake until render.swap() clears visualStale")
 		}
 		hc.Frame()
-		if hc.win.scroll.needAutoHideRebuild || len(hc.win.scroll.autoHideTracked) != 1 {
-			t.Fatalf("after repaint: needAutoHideRebuild=%v tracked=%v", hc.win.scroll.needAutoHideRebuild, hc.win.scroll.autoHideTracked)
+		if hc.win.pipeline.render.visualStale || len(hc.win.scroll.autoHideTracked) != 1 {
+			t.Fatalf("after repaint: visualStale=%v tracked=%v", hc.win.pipeline.render.visualStale, hc.win.scroll.autoHideTracked)
 		}
 		if _, ok := hc.win.timers.hasScrollbarIdleTimerAt(); !ok {
 			t.Fatal("expected idle timer re-armed after rebuild repaint")
 		}
 	})
 
-	t.Run("hide_autohide_true_to_false_show_wakes_and_repaints", func(t *testing.T) {
+	t.Run("hide_autohide_true_to_false_show_and_setActive_wake_and_repaint", func(t *testing.T) {
 		t.Parallel()
 		ctrl := NewScrollController()
 		wakes := 0
@@ -528,24 +528,24 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		// Hide -> toggle autoHide true -> false while hidden.
 		hc.win.hide()
 		hc.win.app.setScrollbarAutoHide(false)
-		if !hc.win.scroll.needAutoHideRebuild {
-			t.Fatal("expected needAutoHideRebuild=true on hidden true->false transition")
+		if !hc.win.pipeline.render.visualStale {
+			t.Fatal("expected render.visualStale=true on hidden true->false transition")
 		}
-		// First show() without repaint must wake and retain needAutoHideRebuild across another hide->show.
+		// First show() without repaint must wake and retain visualStale across another hide->show.
 		wakes = 0
 		hc.win.show()
-		if wakes == 0 || !hc.win.scroll.needAutoHideRebuild {
-			t.Fatalf("first show() after hidden true->false must wake & retain rebuild flag: wakes=%d flag=%v", wakes, hc.win.scroll.needAutoHideRebuild)
+		if wakes == 0 || !hc.win.pipeline.render.visualStale {
+			t.Fatalf("first show() after hidden true->false must wake & retain visualStale: wakes=%d visualStale=%v", wakes, hc.win.pipeline.render.visualStale)
 		}
 		hc.win.hide()
 		wakes = 0
 		hc.win.show()
 		if wakes == 0 {
-			t.Fatal("second show() must still wake until repaint consumes needAutoHideRebuild")
+			t.Fatal("second show() must still wake until render.swap() clears visualStale")
 		}
 		hc.Frame()
-		if hc.win.scroll.needAutoHideRebuild {
-			t.Fatal("expected needAutoHideRebuild=false after repaint")
+		if hc.win.pipeline.render.visualStale {
+			t.Fatal("expected render.visualStale=false after repaint")
 		}
 		if sc.scrollbar[scrollbarVertical].phase != scrollbarPhaseVisible || sc.scrollbar[scrollbarVertical].lastOpacity != 1 {
 			t.Fatalf("expected always-visible scrollbar after repaint, got phase=%v opacity=%v", sc.scrollbar[scrollbarVertical].phase, sc.scrollbar[scrollbarVertical].lastOpacity)
@@ -560,9 +560,18 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		if wakes != 0 {
 			t.Fatalf("post-repaint plain hide->show should wake 0 times, got %d", wakes)
 		}
+		// setActive(false) -> toggle autoHide while inactive without repainting -> setActive(true) wakes once.
+		hc.win.setActive(false)
+		hc.win.app.setScrollbarAutoHide(true)
+		wakes = 0
+		hc.win.setActive(true)
+		if wakes != 1 {
+			t.Fatalf("setActive(true) with stale visual state must wake once, got %d", wakes)
+		}
+		hc.Frame()
 	})
 
-	t.Run("setScrollbarAutoHide_callback_closes_first_window_still_wakes_second", func(t *testing.T) {
+	t.Run("setScrollbarAutoHide_two_pass_snapshot_close_sibling_safe", func(t *testing.T) {
 		t.Parallel()
 		app := NewApp()
 		t.Cleanup(app.closeApp)
@@ -583,23 +592,35 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		}
 		hc1 := makeWin()
 		hc2 := makeWin()
+		hc3 := makeWin()
 
-		w2Wakes := 0
+		w2Wakes, w3Wakes := 0, 0
+		w2StaleBeforeWake := false
 		closedFirst := false
 		hc1.win.setOnNeedsFrame(func() {
 			if !closedFirst {
 				closedFirst = true
+				// Pass 1 must have completed pure visualStale updates across all siblings before Pass 2 wakes.
+				w2StaleBeforeWake = hc2.win.pipeline.render.visualStale
 				hc1.Close()
+				hc3.Close()
 			}
 		})
 		hc2.win.setOnNeedsFrame(func() { w2Wakes++ })
+		hc3.win.setOnNeedsFrame(func() { w3Wakes++ })
 
 		app.setScrollbarAutoHide(true)
-		if !closedFirst || !hc1.win.closed {
-			t.Fatal("expected first window to close inside setScrollbarAutoHide wake callback")
+		if !closedFirst || !hc1.win.closed || !hc3.win.closed {
+			t.Fatal("expected hc1 and hc3 to close inside setScrollbarAutoHide Pass 2 callback")
+		}
+		if !w2StaleBeforeWake {
+			t.Fatal("Pass 1 must mark all windows visualStale before any Pass 2 onNeedsFrame callback runs")
 		}
 		if w2Wakes == 0 {
-			t.Fatal("closing first window inside setScrollbarAutoHide callback skipped waking second window")
+			t.Fatal("closing first window inside setScrollbarAutoHide callback skipped waking live second window")
+		}
+		if w3Wakes != 0 {
+			t.Fatalf("Pass 2 must re-check liveness and skip closed hc3: w3Wakes=%d", w3Wakes)
 		}
 		hc2.Frame()
 	})
@@ -1719,8 +1740,8 @@ func TestScrollbarLayeredIncrementalOracleAndNonPaintNow(t *testing.T) {
 		hc.Frame()
 		assertNoVerifyErr(t, hc)
 
-		// Non-Paint frame (time advances +50ms while state change triggers Reconcile only without dirtyPaint):
-		// runIdleOracleCheck & VerifyIncremental use lastPaintNow so Oracle stays 100% consistent!
+		// Idle Oracle check after clock advances +50ms without a new Paint pass:
+		// runIdleOracleCheck & VerifyIncremental sample against lastPaintNow so Oracle stays consistent.
 		hc.win.pipeline.now = hc.win.pipeline.now.Add(50 * time.Millisecond)
 		hc.win.pipeline.runIdleOracleCheck()
 		if hc.win.pipeline.lastVerifyErr != nil {
@@ -1782,10 +1803,11 @@ func TestScrollbarLayeredIncrementalOracleAndNonPaintNow(t *testing.T) {
 			VerifyIncrementalSet: true,
 		})
 		t.Cleanup(hc.Close)
-		// Zero time.Time{} across all Oracle entry points (runSyncFrameBody, executeFramePipeline, runIdleOracleCheck, VerifyIncremental).
+		// Zero time.Time{} across all four Oracle entry points (executeFramePipeline, runIdleOracleCheck, VerifyIncremental, and runSyncFrameBody below).
 		hc.win.pipeline.now = time.Time{}
 		hc.win.app.setScrollbarAutoHide(true)
 		hc.Frame()
+		hc.win.pipeline.runIdleOracleCheck()
 		assertNoVerifyErr(t, hc)
 
 		// Same-frame unbound Ref.ScrollIntoView + PointerDown -> verifyPreInterruptTarget Oracle parity (Codex P0-2).
@@ -1842,6 +1864,12 @@ func TestScrollbarLayeredIncrementalOracleAndNonPaintNow(t *testing.T) {
 		hc.win.scroll.autoHideTracked = []NodeID{nID}
 		if err := compareScrollbarAutoHideTimer(hc.win.pipeline, refPipe, mainToRef); err == nil {
 			t.Fatal("tampered autoHideTracked must fail Oracle")
+		}
+		refPipe.scrollbar.verifyAutoHideTracked = map[NodeID]struct{}{nID + 100: {}}
+		refPipe.scrollbar.verifyHasEarliestDL = true
+		refPipe.scrollbar.verifyEarliestDL = time.Now().Add(time.Hour)
+		if err := compareScrollbarAutoHideTimer(hc.win.pipeline, refPipe, mainToRef); err == nil {
+			t.Fatal("tampered scrollbar timer deadline must fail Oracle")
 		}
 	})
 }

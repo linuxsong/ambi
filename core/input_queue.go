@@ -325,121 +325,19 @@ func (r *inputRouter) triggerPendingOverflow() {
 	r.wakeIfNeeded(true)
 }
 
-var contextMenuSlotButtons = [2]PointerButtons{
-	0: PointerButtonsPrimary,
-	1: PointerButtonsSecondary,
-}
-
-func crossesOutToIn(anchorPos, tailPos, nextPos Point) bool {
-	return distSq(anchorPos, tailPos) >= defaultDragThresholdSq &&
-		distSq(anchorPos, nextPos) < defaultDragThresholdSq
-}
-
-// anchorNeedsWitness applies to unconditional position-cancel anchors (such as
-// secondary-press / context-menu pending state or non-primary buttons), where any
-// prior out-of-threshold PointerMove in the queue already guarantees cancellation.
-func (r *inputRouter) anchorNeedsWitness(anchorPos Point, fromIdx, tailIdx int, id PointerID, typ PointerType, tailPos, nextPos Point) bool {
-	if !crossesOutToIn(anchorPos, tailPos, nextPos) {
-		return false
-	}
-	for i := tailIdx - 1; i >= fromIdx; i-- {
-		q := r.queue.events[i]
-		if q.kind == inputKindPointer && q.pointer.Phase == PointerMove &&
-			q.pointer.PointerID == id && q.pointer.Type == typ &&
-			distSq(anchorPos, q.pointer.Position) >= defaultDragThresholdSq {
-			return false
-		}
-	}
-	return true
-}
-
-// buttonAnchorNeedsWitness distinguishes primary-button anchors (which can initiate
-// conditional dragPending where an earlier out-of-threshold move might be consumed
-// by a child without starting a drag) from non-primary unconditional cancel anchors.
-func (r *inputRouter) buttonAnchorNeedsWitness(btn PointerButton, anchorPos Point, fromIdx, tailIdx int, id PointerID, typ PointerType, tailPos, nextPos Point) bool {
-	if btn == PointerButtonPrimary {
-		return crossesOutToIn(anchorPos, tailPos, nextPos)
-	}
-	return r.anchorNeedsWitness(anchorPos, fromIdx, tailIdx, id, typ, tailPos, nextPos)
-}
-
-func (r *inputRouter) secondaryPendingNeedsWitness(sess *pointerSession, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
-	for slot := range sess.secondary.pending {
-		p := sess.secondary.pending[slot]
-		if !p.active || closedButtons&contextMenuSlotButtons[slot] != 0 {
-			continue
-		}
-		if r.anchorNeedsWitness(p.startPos, r.queue.head, tailIdx, sess.id, sess.typ, tailPos, nextPos) {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *inputRouter) preQueueAnchorsNeedWitness(id PointerID, typ PointerType, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
-	if r.activeDownAnchor.valid && r.activeDownAnchor.pointerID == id && r.activeDownAnchor.typ == typ {
-		if mask, ok := r.activeDownAnchor.button.Mask(); ok && closedButtons&mask == 0 &&
-			r.buttonAnchorNeedsWitness(r.activeDownAnchor.button, r.activeDownAnchor.pos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
-			return true
-		}
-	}
-	sessIdx := r.findSessionIdx(id, typ)
-	if sessIdx < 0 {
-		return false
-	}
-	sess := &r.pointers[sessIdx]
-	if sess.drag.state == dragPending && closedButtons&PointerButtonsPrimary == 0 &&
-		crossesOutToIn(sess.drag.startPos, tailPos, nextPos) {
-		return true
-	}
-	return r.secondaryPendingNeedsWitness(sess, closedButtons, tailIdx, tailPos, nextPos)
-}
-
+// tryCoalesceTrailingPointerMove performs O(1) tail coalescing for consecutive
+// PointerMove events that share the same discrete stream key (PointerID, Type,
+// Modifiers, Eraser) without crossing any discrete or non-pointer input boundary.
 func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
 	if ev.kind != inputKindPointer || ev.pointer.Phase != PointerMove || !r.hasPendingInputs() {
 		return false
 	}
-	tailIdx := len(r.queue.events) - 1
-	tail := &r.queue.events[tailIdx]
+	tail := &r.queue.events[len(r.queue.events)-1]
 	if tail.kind != inputKindPointer || tail.pointer.Phase != PointerMove {
 		return false
 	}
 	a, b := tail.pointer, ev.pointer
 	if a.PointerID != b.PointerID || a.Type != b.Type || a.Modifiers != b.Modifiers || a.Eraser != b.Eraser {
-		return false
-	}
-	id, typ := b.PointerID, b.Type
-	tailPos, nextPos := a.Position, b.Position
-
-	var closedButtons PointerButtons
-	fullCanceled := false
-	for i := tailIdx - 1; i >= r.queue.head && !fullCanceled; i-- {
-		q := r.queue.events[i]
-		if q.kind != inputKindPointer || q.pointer.PointerID != id || q.pointer.Type != typ {
-			continue
-		}
-		pe := q.pointer
-		switch pe.Phase {
-		case PointerUp:
-			if mask, ok := pe.Button.Mask(); ok {
-				closedButtons |= mask
-			}
-		case PointerCancel:
-			if pe.Button == PointerButtonNone {
-				fullCanceled = true
-			} else if mask, ok := pe.Button.Mask(); ok {
-				closedButtons |= mask
-			}
-		case PointerDown:
-			if mask, ok := pe.Button.Mask(); ok && closedButtons&mask == 0 &&
-				r.buttonAnchorNeedsWitness(pe.Button, pe.Position, i+1, tailIdx, id, typ, tailPos, nextPos) {
-				return false
-			}
-		default: // PointerMove, PointerEnter, PointerLeave never close threshold anchors.
-		}
-	}
-
-	if !fullCanceled && r.preQueueAnchorsNeedWitness(id, typ, closedButtons, tailIdx, tailPos, nextPos) {
 		return false
 	}
 	*tail = ev

@@ -1625,7 +1625,7 @@ func TestFlushAbortRetainedButtonsAndOrphanUp(t *testing.T) {
 	})
 }
 
-func TestPendingInputQueuePointerMoveCoalescingAndTurnaround(t *testing.T) {
+func TestPendingInputQueuePointerMoveCoalescing(t *testing.T) {
 	t.Run("2000_same_stream_moves_single_slot_and_full_1024_coalesces_before_overflow", func(t *testing.T) {
 		var hc *headlessCore
 		trigger := NewState(false)
@@ -1676,7 +1676,7 @@ func TestPendingInputQueuePointerMoveCoalescingAndTurnaround(t *testing.T) {
 		if got := r.queue.events[len(r.queue.events)-1].pointer.Position; got != (Point{X: 77, Y: 12}) {
 			t.Fatalf("coalesced tail pos = %+v, want {77 12}", got)
 		}
-		// Non-coalesceable Move at full 1024 overflows.
+		// Non-coalesceable Move at full 1024 overflows cleanly via explicit stream cancel.
 		otherMod := ModifierControl
 		r.enqueuePendingInput(pendingInput{
 			kind:    inputKindPointer,
@@ -1687,219 +1687,6 @@ func TestPendingInputQueuePointerMoveCoalescingAndTurnaround(t *testing.T) {
 		}
 		hc.win.drainPendingInputsAtSafeExit()
 		assertPendingOverflowSingle(t, hc.Errors())
-	})
-
-	t.Run("active_down_anchor_and_nested_restore_down_anchor", func(t *testing.T) {
-		var hc *headlessCore
-		var dragPhases []DragPhase
-		var seenMoves []Point
-		root := Div().Style(NewStyle().Width(120).Height(80).Build()).
-			OnPointer(func(_ *Cx, ev PointerEvent) bool {
-				if ev.Phase == PointerDown {
-					// Reentrant Out -> In turnaround while activeDownAnchor is set must NOT coalesce.
-					hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 30, 10))
-					hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 11, 10))
-				}
-				if ev.Phase == PointerMove {
-					seenMoves = append(seenMoves, ev.Position)
-				}
-				return false
-			}).
-			OnDrag(func(_ *Cx, ev DragEvent) {
-				dragPhases = append(dragPhases, ev.Phase)
-			})
-		hc = newQueueFlushTestHeadless(t, root, 200, 120, nil)
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
-		wantMoves := []Point{{X: 30, Y: 10}, {X: 11, Y: 10}}
-		if !slices.Equal(seenMoves, wantMoves) {
-			t.Fatalf("activeDownAnchor turnaround moves = %v, want %v", seenMoves, wantMoves)
-		}
-		if len(dragPhases) == 0 || dragPhases[0] != DragStart {
-			t.Fatalf("expected DragStart preserved across Out->In turnaround, got %v", dragPhases)
-		}
-		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 11, 10))
-
-		// Verify nested Down restores outer activeDownAnchor cleanly.
-		r := &hc.win.input
-		outer := downAnchor{valid: true, pointerID: MousePointerID, typ: PointerMouse, button: PointerButtonPrimary, pos: Point{X: 5, Y: 5}}
-		r.activeDownAnchor = outer
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 40, 40))
-		if r.activeDownAnchor != outer {
-			t.Fatalf("nested dispatchPointerSync failed to restore outer downAnchor: got %+v, want %+v", r.activeDownAnchor, outer)
-		}
-		r.restoreDownAnchor(downAnchor{})
-		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 40, 40))
-		hc.Frame()
-		assertOracleClean(t, hc)
-	})
-
-	t.Run("drag_pending_child_consumed_turnaround_preserves_second_out", func(t *testing.T) {
-		var dragPhases []DragPhase
-		root := Div().Style(NewStyle().Width(120).Height(80).Build()).
-			OnDrag(func(_ *Cx, ev DragEvent) {
-				dragPhases = append(dragPhases, ev.Phase)
-			}).
-			Children(
-				// Child 40x40 consumes PointerMove (preventing dragStart while inside child)
-				// without consuming PointerDown (so parent establishes dragPending).
-				Div().Style(NewStyle().Width(40).Height(40).Build()).
-					OnPointer(func(_ *Cx, ev PointerEvent) bool {
-						return ev.Phase == PointerMove
-					}),
-			)
-		hc := newQueueFlushTestHeadless(t, root, 200, 120, nil)
-		// Establish dragPending via idle primary Down at (10,10) inside child.
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
-		r := &hc.win.input
-		// Enqueue busy burst: (30,10) [Out, inside child] -> (11,10) [In] -> (50,10) [Out, outside child] -> (11,10) [In].
-		// Because dragPending is a conditional drag-start anchor, the earlier (30,10) must NOT allow
-		// coalescing away (50,10) when (11,10) follows.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 50, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 3 || r.queue.events[1].pointer.Position != (Point{X: 50, Y: 10}) {
-			t.Fatalf("second Out (50,10) must not be coalesced under dragPending: len=%d events=%+v", len(r.queue.events), r.queue.events)
-		}
-		hc.win.drainPendingInputsAtSafeExit()
-		if len(dragPhases) == 0 || dragPhases[0] != DragStart {
-			t.Fatalf("expected DragStart from preserved (50,10) after child consumed (30,10), got %v", dragPhases)
-		}
-		// Once dragActive, subsequent Out->In turnarounds coalesce freely.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 60, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 1 {
-			t.Fatalf("dragActive should allow Out->In coalescing: len=%d, want 1", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 11, 10))
-
-		// Queued unpaired Primary Down and activeDownAnchor(Primary) also refuse second Out->In coalescing.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonPrimary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 50, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 4 || r.queue.events[2].pointer.Position != (Point{X: 50, Y: 10}) {
-			t.Fatalf("queued primary PointerDown must preserve second Out (50,10): len=%d", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		r.activeDownAnchor = downAnchor{valid: true, pointerID: MousePointerID, typ: PointerMouse, button: PointerButtonPrimary, pos: Point{X: 10, Y: 10}}
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 50, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 3 || r.queue.events[1].pointer.Position != (Point{X: 50, Y: 10}) {
-			t.Fatalf("activeDownAnchor(Primary) must preserve second Out (50,10): len=%d", len(r.queue.events))
-		}
-		r.activeDownAnchor = downAnchor{}
-		r.clearPendingInputsSlice()
-		hc.Frame()
-		assertOracleClean(t, hc)
-	})
-
-	t.Run("secondary_press_dual_slots_independent_and_closed_slot", func(t *testing.T) {
-		hc := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(120).Height(80).Build()), 200, 120, nil)
-		r := &hc.win.input
-		sessIdx := r.ensureSessionIdx(MousePointerID, PointerMouse)
-		sess := &r.pointers[sessIdx]
-		// Slot 0 (Primary) anchor at (10,10), Slot 1 (Secondary) anchor at (60,60).
-		sess.secondary.setPending(PointerButtonPrimary, 1, Point{X: 10, Y: 10})
-		sess.secondary.setPending(PointerButtonSecondary, 1, Point{X: 60, Y: 60})
-
-		// Out->In for Slot 0 only (55,60 is within threshold of (60,60)? distSq=25>=16, wait use (61,60) for in-slot-1):
-		// Move1=(30,10) is Out for Slot0(10,10) & Out for Slot1(60,60).
-		// Move2=(11,10) is In for Slot0(10,10) -> must NOT coalesce because Slot 0 is open.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 2 {
-			t.Fatalf("slot 0 pending Out->In must not coalesce: len=%d", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		// Close Slot 0 via queued Primary Up; Slot 0 Out->In now coalesces, while Slot 1 Out->In still protected.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerUp, PointerButtonPrimary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 2 {
-			t.Fatalf("closed slot 0 should allow coalesce: len=%d, want 2", len(r.queue.events))
-		}
-		// Now Out->In for open Slot 1 (anchor (60,60)): tail (11,10) is Out for Slot1, next (61,60) is In for Slot1 -> refused!
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 61, 60)})
-		if len(r.queue.events) != 3 {
-			t.Fatalf("open slot 1 Out->In must not coalesce: len=%d, want 3", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		// Unconditional cancel anchors (secondary.pending, queued non-primary Down, and non-primary activeDownAnchor)
-		// still allow subsequent Out->In coalescing when an earlier out-of-threshold move witness is queued.
-		sess.secondary.clearAllPending()
-		sess.secondary.setPending(PointerButtonSecondary, 1, Point{X: 10, Y: 10})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 35, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 12, 10)})
-		if len(r.queue.events) != 2 {
-			t.Fatalf("secondary.pending prior witness should allow second Out->In coalesce: len=%d, want 2", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-		sess.secondary.clearAllPending()
-
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonSecondary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 35, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 12, 10)})
-		if len(r.queue.events) != 3 {
-			t.Fatalf("queued non-primary Down prior witness should allow second Out->In coalesce: len=%d, want 3", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		r.activeDownAnchor = downAnchor{valid: true, pointerID: MousePointerID, typ: PointerMouse, button: PointerButtonSecondary, pos: Point{X: 10, Y: 10}}
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 35, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 12, 10)})
-		if len(r.queue.events) != 2 {
-			t.Fatalf("non-primary activeDownAnchor prior witness should allow second Out->In coalesce: len=%d, want 2", len(r.queue.events))
-		}
-		r.activeDownAnchor = downAnchor{}
-		r.clearPendingInputsSlice()
-	})
-
-	t.Run("pointer_leave_never_closes_anchor_and_cancel_semantics", func(t *testing.T) {
-		hc := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(120).Height(80).Build()), 200, 120, nil)
-		r := &hc.win.input
-
-		// Queued Down + PointerLeave + Move(Out) + Move(In): Leave goes to default and must NOT close Down.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonPrimary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerLeave, PointerButtonNone, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 4 {
-			t.Fatalf("PointerLeave must not close Down anchor: len=%d, want 4", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		// Single-button Cancel closes only that button; full Cancel (ButtonNone) closes all prior anchors.
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonPrimary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerCancel, PointerButtonPrimary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 3 {
-			t.Fatalf("single-button Cancel should close matching Down anchor: len=%d, want 3", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
-
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonSecondary, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerCancel, PointerButtonNone, 10, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 3 {
-			t.Fatalf("full Cancel should close all prior anchors: len=%d, want 3", len(r.queue.events))
-		}
-		r.clearPendingInputsSlice()
 	})
 
 	t.Run("discrete_key_mismatch_refuses_and_analog_overwrites_latest", func(t *testing.T) {
@@ -1941,24 +1728,28 @@ func TestPendingInputQueuePointerMoveCoalescingAndTurnaround(t *testing.T) {
 		r.clearPendingInputsSlice()
 	})
 
-	t.Run("over_16_unpaired_downs_no_truncation_and_interleaved_key_order", func(t *testing.T) {
+	t.Run("discrete_boundaries_and_non_pointer_block_coalescing_strict_fifo", func(t *testing.T) {
 		hc := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(120).Height(80).Build()), 200, 120, nil)
 		r := &hc.win.input
 
-		// Queue 24 unpaired Downs (>16) where earliest Down at (10,10) is the only anchor seeing Out->In.
+		// Discrete pointer edges (Down/Up/Cancel/Leave) and non-pointer inputs (Key/Wheel) never coalesce
+		// and block coalescing across them, while consecutive same-key PointerMoves coalesce O(1) to the latest.
 		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonPrimary, 10, 10)})
-		for i := range 23 {
-			r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonSecondary, 100+float32(i), 100)})
-		}
-		// Interleave a non-pointer Key and a different pointer stream before the trailing Moves;
-		// reverse scan must skip unrelated entries and still protect the earliest mouse Down.
-		r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: KeyEvent{Key: KeyEnter}})
-		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 9, Button: PointerButtonPrimary, Position: Point{X: 50, Y: 50}}})
-		// Move(30,10) is Out for earliest (10,10); Move(11,10) is In for earliest (10,10) and Out for all Secondary Downs.
 		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
 		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 10)})
-		if len(r.queue.events) != 28 {
-			t.Fatalf("earliest of 24 unpaired Downs must still protect Out->In: len=%d, want 28", len(r.queue.events))
+		if len(r.queue.events) != 2 || r.queue.events[1].pointer.Position != (Point{X: 11, Y: 10}) {
+			t.Fatalf("consecutive same-key Moves after Down must O(1) tail-coalesce: len=%d events=%+v", len(r.queue.events), r.queue.events)
+		}
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerUp, PointerButtonPrimary, 11, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 20, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerLeave, PointerButtonNone, 20, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 25, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerCancel, PointerButtonNone, 25, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 10)})
+		r.enqueuePendingInput(pendingInput{kind: inputKindWheel, wheel: WheelEvent{Position: Point{X: 30, Y: 10}, Delta: Point{Y: 12}}})
+		r.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 35, 10)})
+		if len(r.queue.events) != 10 {
+			t.Fatalf("discrete edges and Wheel must never coalesce across boundaries: len=%d, want 10", len(r.queue.events))
 		}
 		r.clearPendingInputsSlice()
 
@@ -1995,5 +1786,42 @@ func TestPendingInputQueuePointerMoveCoalescingAndTurnaround(t *testing.T) {
 		if !slices.Equal(seq, wantSeq) {
 			t.Fatalf("interleaved sequence = %v, want %v", seq, wantSeq)
 		}
+	})
+
+	t.Run("real_drag_reentrant_burst_coalesces_to_latest_and_starts_drag", func(t *testing.T) {
+		var hc *headlessCore
+		var dragPhases []DragPhase
+		var seenMoves []Point
+		root := Div().Style(NewStyle().Width(120).Height(80).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerDown {
+					// High-frequency reentrant move burst during Down coalesces O(1) to the latest point without overflow.
+					for i := range 2000 {
+						hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(15+i%50), 10))
+					}
+					hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 60, 10))
+				}
+				if ev.Phase == PointerMove {
+					seenMoves = append(seenMoves, ev.Position)
+				}
+				return false
+			}).
+			OnDrag(func(_ *Cx, ev DragEvent) {
+				dragPhases = append(dragPhases, ev.Phase)
+			})
+		hc = newQueueFlushTestHeadless(t, root, 200, 120, nil)
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		if len(hc.Errors()) != 0 {
+			t.Fatalf("reentrant drag burst errored: %v", hc.Errors())
+		}
+		if !slices.Equal(seenMoves, []Point{{X: 60, Y: 10}}) {
+			t.Fatalf("seenMoves = %v, want [{60 10}]", seenMoves)
+		}
+		if len(dragPhases) == 0 || dragPhases[0] != DragStart {
+			t.Fatalf("expected DragStart from coalesced latest move, got %v", dragPhases)
+		}
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 60, 10))
+		hc.Frame()
+		assertOracleClean(t, hc)
 	})
 }

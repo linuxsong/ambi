@@ -1111,7 +1111,7 @@
       "verification_tests": [
         "core/scrollbar_test.go:TestScrollbarAutoHideHoldReleaseAndMultiContainerDeadlines",
         "core/scrollbar_test.go:TestScrollbarPresentedSnapshotIsomorphismOrderingD4260AndCursor",
-        "core/input_queue_flush_test.go:TestPendingInputQueuePointerMoveCoalescingAndTurnaround"
+        "core/input_queue_flush_test.go:TestPendingInputQueuePointerMoveCoalescing"
       ]
     },
     {

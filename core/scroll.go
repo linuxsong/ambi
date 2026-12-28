@@ -1088,7 +1088,6 @@ type scrollWindowState struct {
 	nextSettlementSeq   uint64
 	offsetsDirty        bool
 	autoHideTracked     []NodeID
-	needAutoHideRebuild bool
 	hover               scrollbarHoverState
 	drag                scrollbarDragState
 	preInterruptTarget  NodeID

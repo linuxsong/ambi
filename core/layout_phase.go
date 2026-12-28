@@ -1,6 +1,11 @@
 package core
 
-import "github.com/linuxsong/ambi/internal/layout"
+import (
+	"math"
+
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/text"
+)
 
 func (p *framePipeline) needsLayoutPreFrameSnapshots() bool {
 	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0)
@@ -270,6 +275,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	if !styleHidden {
 		if matchMinWidth >= 0 {
 			ls.MinSize.Width = layout.Length(matchMinWidth)
+		}
+		if editableMultiLineScrollEligible(n) {
+			ls.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowHidden, Y: layout.OverflowHidden}
 		}
 		if n.kind == kindOverflowRow {
 			if oc := n.overflowCold(); oc != nil {
@@ -545,7 +553,11 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		}
 	}
 	if n.flags&flagScrollable != 0 && n.flags&flagHidden == 0 {
-		p.syncPlacedScrollMetrics(n, l, scale)
+		if n.kind == kindEditableText {
+			p.syncPlacedEditableScrollMetrics(n, scale)
+		} else {
+			p.syncPlacedScrollMetrics(n, l, scale)
+		}
 	}
 	if n.kind == kindText {
 		if n.flags&flagHidden == 0 {
@@ -620,6 +632,47 @@ func (p *framePipeline) syncPlacedScrollMetrics(n *RenderNode, l layout.Layout, 
 	if !sc.canScrollY {
 		sc.offset.Y = 0
 	}
+	if sc.offset != prevOffset {
+		p.tree.markScrollOffsetDirty(n)
+	}
+	nextInfo := nodeScrollInfo(n)
+	if !sc.hasPrevOffset || sc.prevOffset != sc.offset || sc.prevScale != scale || prevInfo != nextInfo {
+		p.markScrollPrevDirty(n)
+	}
+}
+
+func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale float32) {
+	ec := n.editableCold()
+	scale = normalizeScale(scale)
+	sc := n.ensureScrollCold()
+	prevInfo := nodeScrollInfo(n)
+	prevOffset := sc.offset
+	padBox, contentRect, pad := editablePaddingAndContentRect(n)
+	placedPx := editableWrapWidthPx(contentRect.Width, scale)
+	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+
+	var textHeightPx float32
+	if blocks != nil {
+		textHeightPx = blocks.Height()
+		if _, _, virtual := blocks.LineOf(len(ec.state.text), text.AffinityStrong); virtual {
+			textHeightPx += blocks.LineHeight()
+		}
+	}
+	contentH := float32(math.Round(float64(pad[0]+pad[2])*float64(scale)+float64(textHeightPx))) / scale
+	rawMaxY := contentH - padBox.Height
+	var maxY float32
+	if rawMaxY > 0.5/scale {
+		maxY = rawMaxY
+	}
+	sc.viewport = Size{Width: padBox.Width, Height: padBox.Height}
+	sc.contentSize = Size{Width: padBox.Width, Height: contentH}
+	sc.min = Point{}
+	sc.max = Point{X: 0, Y: maxY}
+	sc.prevMaxY = maxY
+	sc.hasPrevMax = true
+
+	sc.offset = clampScrollPoint(Point{X: 0, Y: sc.offset.Y}, sc.min, sc.max)
 	if sc.offset != prevOffset {
 		p.tree.markScrollOffsetDirty(n)
 	}

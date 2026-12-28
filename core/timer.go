@@ -459,6 +459,15 @@ func (q *timerQueue) cancelInternalTimer(kind internalTimerKind, key uint64) boo
 	return false
 }
 
+func (q *timerQueue) hasInternalTimer(kind internalTimerKind, key uint64) bool {
+	for i := range q.internalEntries {
+		if q.internalEntries[i].kind == kind && q.internalEntries[i].key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *timerQueue) hasScrollbarIdleTimerAt() (time.Time, bool) {
 	for i := range q.internalEntries {
 		e := q.internalEntries[i]
@@ -1015,6 +1024,9 @@ func (w *Window) drainOneInternalTimer(limitNow time.Time, budgets *timerBudgets
 		*hitMask |= timerLimitInternal
 		w.recoverScrollbarIdleTimer(limitNow)
 		w.timers.discardInternalDue(limitNow)
+		if w.input.editable.drag.active {
+			w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
+		}
 		w.reportWindowError(errTimerLimitExceeded)
 		return
 	}

@@ -653,7 +653,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			return
 		}
+		p.tree.clearMigratedPrevOps()
 	}()
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
@@ -682,6 +684,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
+	p.markPinnedSemanticsDirtyForScroll()
 	if !skipPaint {
 		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
 	}
@@ -726,6 +729,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
+	p.tree.clearMigratedPrevOps()
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
 

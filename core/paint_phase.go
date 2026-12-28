@@ -55,6 +55,7 @@ type framePipeline struct {
 	dirtyScrollPrev         []NodeID
 	dirtyPinnedPrev         []NodeID
 	pinnedRowSyncCalls      uint64
+	lastPinnedSemScale      float32
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
 	overflowCommit          overflowCommitScratch
@@ -287,7 +288,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			return
 		}
+		p.tree.clearMigratedPrevOps()
 	}()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
@@ -325,6 +328,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
+	p.markPinnedSemanticsDirtyForScroll()
 	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
 		scrollbarNow := p.now
@@ -370,6 +374,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
+	p.tree.clearMigratedPrevOps()
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -784,6 +789,9 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if skipChildren {
 		return false
 	}
+	if isPinnedRowActive(n) {
+		return p.walkPinnedRowCanvasCheck(n, effOpacity, childViewport, scale)
+	}
 	for _, ch := range n.children {
 		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
 			return true
@@ -1139,6 +1147,10 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 }
 
 func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
+	if isPinnedRowActive(n) {
+		p.paintPinnedRowTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
+		return
+	}
 	var scCold *scrollCold
 	if n.flags&flagScrollable != 0 {
 		scCold = n.scrollCold()

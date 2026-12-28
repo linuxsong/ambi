@@ -161,19 +161,23 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 	if pushedClip {
 		p.pushPresentedClipForNode(n, borderW, radii)
 	}
-	prevShiftLen := len(p.scrollbar.scrollShiftStack)
-	pushedShift := false
-	if n.flags&flagScrollable != 0 {
-		if scCold := n.scrollCold(); scCold != nil {
-			p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
-			pushedShift = true
+	if isPinnedRowActive(n) {
+		p.recordZeroOpacityPinnedRowOccluders(n, scale)
+	} else {
+		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		pushedShift := false
+		if n.flags&flagScrollable != 0 {
+			if scCold := n.scrollCold(); scCold != nil {
+				p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
+				pushedShift = true
+			}
 		}
-	}
-	for _, ch := range n.children {
-		p.recordZeroOpacityOccluders(ch, scale)
-	}
-	if pushedShift {
-		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+		for _, ch := range n.children {
+			p.recordZeroOpacityOccluders(ch, scale)
+		}
+		if pushedShift {
+			p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+		}
 	}
 	if pushedClip {
 		p.popPresentedClip()
@@ -250,7 +254,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			active[axis] = hoverMatches || dragMatches
 		}
 	}
-	geoms := computeScrollbarGeometry(n, rs, s, active)
+	geoms := computeScrollbarGeometry(p.tree, n, rs, s, active)
 	now := p.scrollbarSampleNow()
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))

@@ -574,7 +574,7 @@ func nodeSnapshotBounds(tree *treeStore, n *RenderNode, usePrevBounds bool) (Rec
 		return Rect{}, false
 	}
 	if usePrevBounds {
-		return nodePrevWindowBounds(geom)
+		return nodePrevWindowBounds(tree, geom)
 	}
 	if geom.flags&flagHidden != 0 {
 		return Rect{}, false
@@ -3077,7 +3077,7 @@ func liveScrollbarAxisGeom(t *treeStore, id NodeID, axis scrollbarAxis, active b
 	rs, _ := n.effectiveResolvedStyle()
 	var activeAxes [2]bool
 	activeAxes[axis] = active
-	geom := computeScrollbarGeometry(n, rs, normalizeScale(t.presentedScale), activeAxes)[axis]
+	geom := computeScrollbarGeometry(t, n, rs, normalizeScale(t.presentedScale), activeAxes)[axis]
 	if !geom.ok || geom.trackSpan <= 0 {
 		return nil, scrollbarAxisGeom{}, false
 	}

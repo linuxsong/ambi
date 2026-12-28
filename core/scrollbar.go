@@ -373,7 +373,7 @@ func resolveScrollbarHoverTarget(t *treeStore, rawHit *RenderNode, pt Point) (sc
 			continue
 		}
 		rs, _ := cur.effectiveResolvedStyle()
-		geoms := computeScrollbarGeometry(cur, rs, scale, [2]bool{})
+		geoms := computeScrollbarGeometry(t, cur, rs, scale, [2]bool{})
 		sc := cur.scrollCold()
 		for ax := range scrollbarAxis(2) {
 			geom := geoms[ax]
@@ -518,7 +518,7 @@ func buildScrollbarAxisGeom(
 	}
 }
 
-func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
+func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
 	if n == nil || n.flags&(flagDead|flagHidden|flagCollapsed) != 0 || n.flags&flagScrollable == 0 {
 		return [2]scrollbarAxisGeom{}
 	}
@@ -535,19 +535,26 @@ func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, a
 	}
 	winPB := pb
 	var ancPhysShiftX, ancPhysShiftY float32
-	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+	pinnedXDone := false
+	for child, cur := n, n.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if isPinnedRowActive(cur) {
+			applyScrollbarAncestorPinnedShift(t, cur, child, s, &winPB, &ancPhysShiftX, &pinnedXDone)
+			continue
+		}
 		if cur.flags&flagScrollable == 0 {
 			continue
 		}
 		if ancSc := cur.scrollCold(); ancSc != nil {
 			sx, sy := ancSc.snappedPhysicalShift(s)
-			ancPhysShiftX += sx
+			if !pinnedXDone {
+				ancPhysShiftX += sx
+				winPB.X -= sx / s
+			}
 			ancPhysShiftY += sy
-			winPB.X -= sx / s
 			winPB.Y -= sy / s
 		}
 	}
-	winVisPB := winPB.Intersect(nodeWindowClipRectAtScale(n, s))
+	winVisPB := winPB.Intersect(nodeWindowClipRectAtScale(t, n, s))
 	if winVisPB.Empty() {
 		return [2]scrollbarAxisGeom{}
 	}

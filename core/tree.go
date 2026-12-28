@@ -711,6 +711,7 @@ type treeStore struct {
 	overflowStates           map[*OverflowState]NodeID
 	overflowSlotScratch      []overflowSlotMeta
 	pinnedRowIDs             []NodeID
+	migratedPrevOps          map[NodeID][]Point
 	editableNodeCount        int
 	textLinkCount            int
 	editableNeedsResolve     bool
@@ -1722,6 +1723,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		c.interact = nil
 		c.roving = nil
 		c.semantics = nil
+		if c.scroll != nil || c.pinnedRow != nil {
+			freezePrevProjectionForDeadSource(t, n)
+		}
 		if c.scroll != nil {
 			if c.scroll.contentLayoutID != invalidLayoutID && t.layout != nil {
 				t.layout.Remove(c.scroll.contentLayoutID)

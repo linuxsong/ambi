@@ -1025,6 +1025,11 @@ type semAncCtx struct {
 	excludeDesc      bool
 	inLabelScope     bool
 	blockedByOverlay bool
+	hasPinnedProj    bool
+	pinnedDisplaced  bool
+	pinnedShiftX     float32
+	pinnedShiftY     float32
+	pinnedInnerX     float32
 }
 
 type semEntry struct {
@@ -1316,13 +1321,29 @@ func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc s
 		nodeHasContextMenuHandler(n)
 }
 
-func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
+func advanceSemAncCtx(tree *treeStore, n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
 	childAnc := semAncCtx{
 		opacityZero:      advanceOpacityZero(n, anc.opacityZero),
 		semHidden:        anc.semHidden || nodeSemHidden(n),
 		excludeDesc:      false,
 		inLabelScope:     anc.inLabelScope,
 		blockedByOverlay: anc.blockedByOverlay,
+		hasPinnedProj:    anc.hasPinnedProj,
+		pinnedDisplaced:  anc.pinnedDisplaced,
+		pinnedShiftX:     anc.pinnedShiftX,
+		pinnedShiftY:     anc.pinnedShiftY,
+		pinnedInnerX:     anc.pinnedInnerX,
+	}
+	if anc.hasPinnedProj && n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			var scale float32 = 1
+			if tree != nil {
+				scale = normalizeScale(tree.presentedScale)
+			}
+			sh := sc.presentedScrollShift(scale)
+			childAnc.pinnedInnerX = normFiniteZero(childAnc.pinnedInnerX - sh.X)
+			childAnc.pinnedShiftY = normFiniteZero(childAnc.pinnedShiftY - sh.Y)
+		}
 	}
 	if exportSelf {
 		effRole := expRole
@@ -1388,7 +1409,7 @@ func canExportSemNode(t *treeStore, n *RenderNode) bool {
 		if nodeSemExcludeDescendants(node) {
 			return false
 		}
-		anc = advanceSemAncCtx(node, anc, exportSelf, expRole)
+		anc = advanceSemAncCtx(t, node, anc, exportSelf, expRole)
 	}
 	return false
 }
@@ -1790,7 +1811,7 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
 	excludeDesc := nodeSemExcludeDescendants(n)
 
-	childAnc := advanceSemAncCtx(n, anc, exportSelf, expRole)
+	childAnc := advanceSemAncCtx(b.tree, n, anc, exportSelf, expRole)
 
 	var childEntries []semEntry
 	anyChildActiveDesc := false
@@ -1799,6 +1820,8 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 		for _, ch := range n.children {
 			clearPrunedSemanticsDirty(b.tree, ch, semPruneLocal)
 		}
+	} else if n.kind == kindPinnedRow {
+		b.exportPinnedRowChildren(n, anc, childAnc, &childEntries, &anyChildActiveDesc, &anyChildExternalRef)
 	} else {
 		for _, ch := range n.children {
 			co := b.exportNode(ch, childAnc)
@@ -1851,6 +1874,49 @@ func (b *semBuilder) buildSplicedOut(anc semAncCtx, childEntries []semEntry, has
 	return out
 }
 
+func (b *semBuilder) exportPinnedRowChildren(
+	n *RenderNode,
+	anc, childAnc semAncCtx,
+	childEntries *[]semEntry,
+	anyChildActiveDesc, anyChildExternalRef *bool,
+) {
+	rowShiftX, rowShiftY := pinnedRowWindowShift(b.tree, n, anc)
+	scale := normalizeScale(b.tree.presentedScale)
+	m := computePinnedRowMetrics(b.tree, n, scale)
+	for idx, ch := range n.children {
+		itemAnc := childAnc
+		if !anc.hasPinnedProj {
+			itemAnc.hasPinnedProj = true
+			itemAnc.pinnedDisplaced = false
+			itemAnc.pinnedShiftX = rowShiftX
+			itemAnc.pinnedShiftY = rowShiftY
+			itemAnc.pinnedInnerX = 0
+		}
+		if m.active {
+			if zone := pinnedChildZoneAt(m.geom, idx); zone != pinnedZoneCenter && m.zoneNextXF(zone) != m.baseXFX {
+				itemAnc.hasPinnedProj = true
+				itemAnc.pinnedDisplaced = true
+				itemAnc.pinnedShiftX = normFiniteZero(m.zoneNextXF(zone))
+				itemAnc.pinnedShiftY = rowShiftY
+				itemAnc.pinnedInnerX = 0
+			}
+		}
+		co := b.exportNode(ch, itemAnc)
+		if co == nil {
+			continue
+		}
+		if co.hasActiveDesc {
+			*anyChildActiveDesc = true
+		}
+		if co.hasExternalRef {
+			*anyChildExternalRef = true
+		}
+		if len(co.items) > 0 {
+			*childEntries = append(*childEntries, co.items...)
+		}
+	}
+}
+
 func (b *semBuilder) buildExportedOut(
 	n *RenderNode,
 	semID string,
@@ -1880,6 +1946,7 @@ func (b *semBuilder) buildExportedOut(
 	hasExplicitDesc := spec != nil && spec.setMask&semSetDescription != 0
 	var rel resolvedHostRel
 	evalHostRelations(b.tree, n, spec, b.relTargets, &rel)
+	projBounds := semNodeProjectedBounds(b.tree, n, anc)
 
 	canReuseCached := !b.force &&
 		n.dirty&dirtySemantics == 0 &&
@@ -1888,6 +1955,7 @@ func (b *semBuilder) buildExportedOut(
 		!cached.spliced &&
 		cached.anc == anc &&
 		len(cached.items) == 1 &&
+		rectBitsEqual(cached.items[0].sem.bounds, projBounds) &&
 		(!b.wantAX || (cached.hasAX && cached.items[0].ax != nil && cached.items[0].ax.ID == effectiveAXID(cached.items[0].sem, b.anonAXIDByNode))) &&
 		cached.items[0].sem.activeDescendantID == activeDescID &&
 		semNodeRelationsMatch(cached.items[0].sem, hostRedacted, hasExplicitLabel, hasExplicitDesc, &rel) &&
@@ -1904,7 +1972,7 @@ func (b *semBuilder) buildExportedOut(
 		return out
 	}
 
-	sn := buildSemNode(b.tree, n, semID, expRole, activeDescID, &rel, childEntries)
+	sn := buildSemNode(b.tree, n, semID, expRole, projBounds, activeDescID, &rel, childEntries)
 	semH := b.computeSemHash(sn, childEntries)
 	axH := b.computeAXHash(sn, childEntries)
 	var ax *platform.AXNode
@@ -1961,7 +2029,7 @@ func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry
 	return true
 }
 
-func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
+func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, projBounds Rect, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
 	role := expRole
 	if role == RoleNone {
 		role = RoleGroup
@@ -1975,7 +2043,7 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 		nodeID:             n.id,
 		id:                 semID,
 		role:               role,
-		bounds:             n.bounds,
+		bounds:             projBounds,
 		activeDescendantID: activeDescID,
 		actionMask:         computeNodeSemanticActions(t, n, role),
 	}

@@ -77,20 +77,8 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 		return nil
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
-		childPt := pt
-		if n.flags&flagScrollable != 0 {
-			if sc := n.scrollCold(); sc != nil {
-				var scale float32 = 1
-				if t != nil {
-					scale = normalizeScale(t.presentedScale)
-				}
-				childPt = childPt.Add(sc.presentedScrollShift(scale))
-			}
-		}
-		for _, ch := range slices.Backward(n.children) {
-			if hit := hitTestNode(t, ch, childPt); hit != nil {
-				return hit
-			}
+		if hit := hitTestNodeChildren(t, n, pt); hit != nil {
+			return hit
 		}
 	}
 	if n.isTransparentHost() {
@@ -107,6 +95,28 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	radii := resolvedRadii(rs, n.effectiveLayoutDir())
 	if pointInRoundedRect(n.bounds, radii, pt) {
 		return n
+	}
+	return nil
+}
+
+func hitTestNodeChildren(t *treeStore, n *RenderNode, pt Point) *RenderNode {
+	if isPinnedRowActive(n) {
+		return hitTestPinnedRow(t, n, pt)
+	}
+	childPt := pt
+	if n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			var scale float32 = 1
+			if t != nil {
+				scale = normalizeScale(t.presentedScale)
+			}
+			childPt = childPt.Add(sc.presentedScrollShift(scale))
+		}
+	}
+	for _, ch := range slices.Backward(n.children) {
+		if hit := hitTestNode(t, ch, childPt); hit != nil {
+			return hit
+		}
 	}
 	return nil
 }

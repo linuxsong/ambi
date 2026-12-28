@@ -1265,6 +1265,9 @@ func (t *treeStore) applyNodeCommon(
 		t.globalKeys[scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}] = n.id
 	}
 	st.claimNode(n)
+	if migrated {
+		t.captureMigratedPrevOps(n)
+	}
 	n.parentPtr = rc.parent
 
 	if migrated {

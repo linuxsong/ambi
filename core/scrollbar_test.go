@@ -50,7 +50,7 @@ func TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty(t *testing.T) {
 		hc := newScrollbarTestHeadless(t, root, 300, 300, 1, nil)
 		n := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
 		rs, _ := n.effectiveResolvedStyle()
-		geoms := computeScrollbarGeometry(n, rs, 1, [2]bool{})
+		geoms := computeScrollbarGeometry(hc.win.pipeline.tree, n, rs, 1, [2]bool{})
 		v := geoms[scrollbarVertical]
 		if !v.ok {
 			t.Fatal("expected valid vertical scrollbar geometry")
@@ -80,7 +80,7 @@ func TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty(t *testing.T) {
 			hc := newScrollbarTestHeadless(t, root, 300, 300, 1, nil)
 			n := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
 			rs, _ := n.effectiveResolvedStyle()
-			geoms := computeScrollbarGeometry(n, rs, 1, [2]bool{})
+			geoms := computeScrollbarGeometry(hc.win.pipeline.tree, n, rs, 1, [2]bool{})
 			v, h := geoms[scrollbarVertical], geoms[scrollbarHorizontal]
 			if !v.ok || !h.ok {
 				t.Fatalf("dir=%v expected both axes ok: v=%v h=%v", dir, v.ok, h.ok)
@@ -149,7 +149,7 @@ func TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty(t *testing.T) {
 			t.Fatal("15x100 RTL dual-axis horizontal must be rejected")
 		}
 		// Null / dead / empty / non-scrollable guards.
-		if g := computeScrollbarGeometry(nil, nil, 1, [2]bool{}); g[0].ok || g[1].ok {
+		if g := computeScrollbarGeometry(nil, nil, nil, 1, [2]bool{}); g[0].ok || g[1].ok {
 			t.Fatal("nil node must yield empty geoms")
 		}
 	})
@@ -178,7 +178,7 @@ func TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty(t *testing.T) {
 			innerNode := hc.win.pipeline.tree.arena.resolve(innerCtrl.NodeID())
 			outerNode := hc.win.pipeline.tree.arena.resolve(outerCtrl.NodeID())
 			rs, _ := innerNode.effectiveResolvedStyle()
-			geoms := computeScrollbarGeometry(innerNode, rs, scale, [2]bool{})
+			geoms := computeScrollbarGeometry(hc.win.pipeline.tree, innerNode, rs, scale, [2]bool{})
 			v := geoms[scrollbarVertical]
 			if !v.ok {
 				t.Fatalf("scale=%v expected inner vertical geom ok", scale)
@@ -202,7 +202,7 @@ func TestScrollbarGeometryClippedEdgeDPINestedRTLAndThemeDirty(t *testing.T) {
 		}).Style(NewStyle().Width(80).Height(20).Build()), 120, 120, 1, nil)
 		tn := hcTiny.win.pipeline.tree.arena.resolve(tinyCtrl.NodeID())
 		trs, _ := tn.effectiveResolvedStyle()
-		tg := computeScrollbarGeometry(tn, trs, 1, [2]bool{})
+		tg := computeScrollbarGeometry(hcTiny.win.pipeline.tree, tn, trs, 1, [2]bool{})
 		if !tg[scrollbarVertical].ok || tg[scrollbarVertical].localPhysRect.Height != 20 {
 			t.Fatalf("trackSpan==0 tiny scrollbar geom = %+v, want height 20", tg[scrollbarVertical])
 		}

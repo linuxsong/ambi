@@ -1,8 +1,11 @@
 package core
 
 import (
+	"cmp"
 	"math"
 	"slices"
+
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 const (
@@ -431,17 +434,20 @@ func (g pinnedRowGeom) physicalRight() (ok bool, minX, maxX, width float32) {
 // pinnedPrevProjection snapshots the committed previous-frame binding and
 // same-layer scroll/pinned ancestor chain for pre-frame coordinate queries.
 type pinnedPrevProjection struct {
-	valid     bool
-	sourceID  NodeID
-	geom      pinnedRowGeom
-	rowCB     Rect
-	srcPadBox Rect
-	srcMinX   float32
-	srcMaxX   float32
-	scale     float32
-	ancCount  uint8
-	ancInline [4]NodeID
-	ancExtra  []NodeID
+	valid         bool
+	hasFrozenDx   bool
+	frozenDxStart float32
+	frozenDxEnd   float32
+	sourceID      NodeID
+	geom          pinnedRowGeom
+	rowCB         Rect
+	srcPadBox     Rect
+	srcMinX       float32
+	srcMaxX       float32
+	scale         float32
+	ancCount      uint8
+	ancInline     [4]NodeID
+	ancExtra      []NodeID
 }
 
 func (pp *pinnedPrevProjection) ancestorLen() int {
@@ -464,8 +470,17 @@ func (pp *pinnedPrevProjection) appendAncestor(id NodeID) {
 	pp.ancExtra = append(pp.ancExtra, id)
 }
 
+func (pp *pinnedPrevProjection) hasAncestor(id NodeID) bool {
+	for idx := range int(pp.ancCount) {
+		if pp.ancInline[idx] == id {
+			return true
+		}
+	}
+	return slices.Contains(pp.ancExtra, id)
+}
+
 func (pp *pinnedPrevProjection) matchesCurrent(tree *treeStore, row *RenderNode, sourceID NodeID, geom pinnedRowGeom, scale float32) bool {
-	if !pp.valid {
+	if !pp.valid || pp.hasFrozenDx {
 		return false
 	}
 	if sourceID == 0 || row.flags&flagHidden != 0 {
@@ -535,6 +550,14 @@ func isPinnedRowActive(n *RenderNode) bool {
 	return pr != nil && pr.sourceID != 0
 }
 
+func isPinnedWalkSkipped(n *RenderNode) bool {
+	return n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost()
+}
+
+func canFreezePinnedPrev(pr *pinnedRowCold) bool {
+	return pr != nil && pr.prevProjection.valid && !pr.prevProjection.hasFrozenDx && pr.prevProjection.sourceID != 0
+}
+
 func pinnedChildZoneAt(g pinnedRowGeom, idx int) pinnedRowZone {
 	if idx < g.startEndIdx {
 		return pinnedZoneStart
@@ -580,6 +603,9 @@ func (t *treeStore) reconcilePinnedRow(st *phase1State, elem *PinnedRowElement, 
 		childCx := childCxForNode(rc.cx, node)
 		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated, rc.nodePath)
 		if !slices.Equal(oldChildren, newChildren) {
+			if pr.prevProjection.valid && (pr.prevProjection.sourceID != 0 || pr.prevProjection.hasFrozenDx) {
+				t.capturePinnedRowReorderedPrevOps(node, oldChildren, newChildren)
+			}
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		}
 		node.children = newChildren
@@ -799,7 +825,7 @@ func computePinnedRowGeom(row *RenderNode, startCount, endCount int, rowDir flex
 }
 
 func accumulatePinnedZoneSpan(n *RenderNode, has *bool, minX, maxX *float32) {
-	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+	if isPinnedWalkSkipped(n) {
 		return
 	}
 	if n.isTransparentHost() {
@@ -959,6 +985,7 @@ func (p *framePipeline) clearPinnedFrameStateOnClose() {
 				pr.inDirtyPrev = false
 			}
 		}
+		p.tree.clearMigratedPrevOps()
 	}
 	p.dirtyPinnedPrev = nil
 }
@@ -1173,4 +1200,1782 @@ func unionPinnedDecorSummary(
 		}
 	}
 	return ink
+}
+
+// pinnedChildZone finds child's partition zone via pointer lookup for cold
+// paths without a loop index. Indexed traversals must call pinnedChildZoneAt.
+func pinnedChildZone(row, child *RenderNode) pinnedRowZone {
+	if row == nil || child == nil {
+		return pinnedZoneCenter
+	}
+	pr := row.pinnedRowCold()
+	if pr == nil {
+		return pinnedZoneCenter
+	}
+	idx := slices.Index(row.children, child)
+	if idx < 0 {
+		return pinnedZoneCenter
+	}
+	return pinnedChildZoneAt(pr.geom, idx)
+}
+
+func isStrictAncestorOf(anc, desc *RenderNode) bool {
+	if anc == nil || desc == nil {
+		return false
+	}
+	for cur := desc.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur == anc {
+			return true
+		}
+		if cur.isOverlayHost() {
+			return false
+		}
+	}
+	return false
+}
+
+// pinnedPhysEdgePair returns both unfused fl(fl(x*s)+tx) and fused FMA(x,s,tx).
+func pinnedPhysEdgePair(x, s, tx float32) (unfused, fused float32) {
+	return float32(x*s) + tx, float32(math.FMA(float64(x), float64(s), float64(tx)))
+}
+
+// pinnedZonesPhysOverlap reports overlap under EITHER unfused fl(fl(x*s)+tx)
+// OR fused FMA(x,s,tx).
+func pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR float32) bool {
+	lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
+	rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
+	return lUnf > rUnf || lFma > rFma
+}
+
+func pinnedLeftExceedsPhysBound(lMax, leftUpper, s, prevXFX, nextXFL float32) bool {
+	lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
+	bUnf, bFma := pinnedPhysEdgePair(leftUpper, s, prevXFX)
+	return lUnf > bUnf || lFma > bFma
+}
+
+func pinnedRightBelowPhysBound(rMin, rightLower, s, prevXFX, nextXFR float32) bool {
+	rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
+	bUnf, bFma := pinnedPhysEdgePair(rightLower, s, prevXFX)
+	return rUnf < bUnf || rFma < bFma
+}
+
+func quantizePinnedLeft(prevXFX float32, rawPhys float64) float32 {
+	if rawPhys <= 0 {
+		return prevXFX
+	}
+	cand := float32(float64(prevXFX) + rawPhys)
+	if math.IsInf(float64(cand), 0) {
+		cand = math.MaxFloat32
+	}
+	for cand > prevXFX && float64(cand)-float64(prevXFX) > rawPhys {
+		cand = math.Nextafter32(cand, prevXFX)
+	}
+	if cand < prevXFX {
+		return prevXFX
+	}
+	return cand
+}
+
+func quantizePinnedRight(prevXFX float32, rawPhys float64) float32 {
+	if rawPhys >= 0 {
+		return prevXFX
+	}
+	cand := float32(float64(prevXFX) + rawPhys)
+	if math.IsInf(float64(cand), 0) {
+		cand = -math.MaxFloat32
+	}
+	for cand < prevXFX && float64(cand)-float64(prevXFX) < rawPhys {
+		cand = math.Nextafter32(cand, prevXFX)
+	}
+	if cand > prevXFX {
+		return prevXFX
+	}
+	return cand
+}
+
+// backoffPinnedLeft strictly reduces max(unfused, FMA) of the left zone's right
+// edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
+func backoffPinnedLeft(x, s, prevXFX, nextXFL float32) float32 {
+	if nextXFL <= prevXFX {
+		return prevXFX
+	}
+	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFL)
+	curEdge := max(curUnf, curFma)
+	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(-1)))
+	delta := max(float64(curEdge)-float64(targetEdge), float64(ulp32(nextXFL)))
+	step1 := math.Nextafter32(nextXFL, prevXFX)
+	step2 := float32(float64(nextXFL) - delta)
+	cand := max(min(step1, step2), prevXFX)
+	for cand > prevXFX {
+		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
+		if max(nUnf, nFma) < curEdge {
+			return cand
+		}
+		delta = max(delta*2, float64(ulp32(cand)))
+		nextCand := float32(float64(nextXFL) - delta)
+		if nextCand >= cand {
+			nextCand = math.Nextafter32(cand, prevXFX)
+		}
+		cand = max(nextCand, prevXFX)
+	}
+	return prevXFX
+}
+
+// backoffPinnedRight strictly increases min(unfused, FMA) of the right zone's
+// left edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
+func backoffPinnedRight(x, s, prevXFX, nextXFR float32) float32 {
+	if nextXFR >= prevXFX {
+		return prevXFX
+	}
+	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFR)
+	curEdge := min(curUnf, curFma)
+	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(1)))
+	delta := max(float64(targetEdge)-float64(curEdge), float64(ulp32(nextXFR)))
+	step1 := math.Nextafter32(nextXFR, prevXFX)
+	step2 := float32(float64(nextXFR) + delta)
+	cand := min(max(step1, step2), prevXFX)
+	for cand < prevXFX {
+		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
+		if min(nUnf, nFma) > curEdge {
+			return cand
+		}
+		delta = max(delta*2, float64(ulp32(cand)))
+		nextCand := float32(float64(nextXFR) + delta)
+		if nextCand <= cand {
+			nextCand = math.Nextafter32(cand, prevXFX)
+		}
+		cand = min(nextCand, prevXFX)
+	}
+	return prevXFX
+}
+
+func solveTwoSidedPinnedOffsets(lMax, rMin, s, prevXFX, nextXFL, nextXFR float32) (float32, float32) {
+	for {
+		dxL := (nextXFL - prevXFX) / s
+		dxR := (nextXFR - prevXFX) / s
+		if !pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR) && lMax+dxL <= rMin+dxR {
+			return nextXFL, nextXFR
+		}
+		leftSpan := float64(nextXFL) - float64(prevXFX)
+		rightSpan := float64(prevXFX) - float64(nextXFR)
+		if leftSpan <= 0 && rightSpan <= 0 {
+			return prevXFX, prevXFX
+		}
+		if leftSpan >= rightSpan && nextXFL > prevXFX {
+			nextXFL = backoffPinnedLeft(lMax, s, prevXFX, nextXFL)
+		} else if nextXFR < prevXFX {
+			nextXFR = backoffPinnedRight(rMin, s, prevXFX, nextXFR)
+		} else {
+			nextXFL = backoffPinnedLeft(lMax, s, prevXFX, nextXFL)
+		}
+	}
+}
+
+// pinnedRowMetrics is the single stack-allocated coordinate authority shared by
+// Paint, Canvas pre-scan, Scrollbar, HitTest, WindowBounds, WindowClip, Reveal,
+// Observer, and Semantics/AX.
+type pinnedRowMetrics struct {
+	active          bool
+	geom            pinnedRowGeom
+	rowCB           Rect
+	rowPadBox       Rect
+	srcPadBox       Rect
+	scale           float32
+	baseXFX         float32
+	nextXFL         float32
+	nextXFR         float32
+	visLeft         float32
+	visRight        float32
+	centerClipLeft  float32
+	centerClipRight float32
+	leftInner       float32
+	rightInner      float32
+	showLeftEdge    bool
+	showRightEdge   bool
+}
+
+func (m pinnedRowMetrics) zoneIsPhysicalLeft(zone pinnedRowZone) bool {
+	return (zone == pinnedZoneStart) != m.geom.startIsRight
+}
+
+func (m pinnedRowMetrics) zoneNextXF(zone pinnedRowZone) float32 {
+	if zone == pinnedZoneCenter {
+		return m.baseXFX
+	}
+	if m.zoneIsPhysicalLeft(zone) {
+		return m.nextXFL
+	}
+	return m.nextXFR
+}
+
+func (m pinnedRowMetrics) zoneLogicalDx(zone pinnedRowZone) float32 {
+	if zone == pinnedZoneCenter {
+		return 0
+	}
+	return (m.zoneNextXF(zone) - m.baseXFX) / m.scale
+}
+
+func (m pinnedRowMetrics) projectZoneX(zone pinnedRowZone, x float32) float32 {
+	if zone == pinnedZoneCenter {
+		return x
+	}
+	nextXF := m.zoneNextXF(zone)
+	if nextXF == m.baseXFX {
+		return x
+	}
+	return ((float32(x*m.scale) + nextXF) - m.baseXFX) / m.scale
+}
+
+func (m pinnedRowMetrics) unprojectZonePtX(zone pinnedRowZone, ptX float32) float32 {
+	if zone == pinnedZoneCenter {
+		return ptX
+	}
+	nextXF := m.zoneNextXF(zone)
+	if nextXF == m.baseXFX {
+		return ptX
+	}
+	return ((float32(ptX*m.scale) + m.baseXFX) - nextXF) / m.scale
+}
+
+func (m pinnedRowMetrics) projectZoneRect(zone pinnedRowZone, r Rect) Rect {
+	if zone == pinnedZoneCenter || m.zoneNextXF(zone) == m.baseXFX {
+		return r
+	}
+	x0 := m.projectZoneX(zone, r.X)
+	x1 := m.projectZoneX(zone, r.X+r.Width)
+	return Rect{
+		X:      x0,
+		Y:      r.Y,
+		Width:  max(0, x1-x0),
+		Height: r.Height,
+	}
+}
+
+func projectWindowRectX(r Rect, nextXF, scale float32) Rect {
+	if nextXF == 0 {
+		return r
+	}
+	x0 := (float32(r.X*scale) + nextXF) / scale
+	x1 := (float32((r.X+r.Width)*scale) + nextXF) / scale
+	return Rect{
+		X:      x0,
+		Y:      r.Y,
+		Width:  max(0, x1-x0),
+		Height: r.Height,
+	}
+}
+
+func projectRectToScrollLocalX(r Rect, nextXF, outerBaseXFX, scale float32) Rect {
+	if nextXF == 0 && outerBaseXFX == 0 {
+		return r
+	}
+	x0 := ((float32(r.X*scale) + nextXF) - outerBaseXFX) / scale
+	x1 := ((float32((r.X+r.Width)*scale) + nextXF) - outerBaseXFX) / scale
+	return Rect{
+		X:      x0,
+		Y:      r.Y,
+		Width:  max(0, x1-x0),
+		Height: r.Height,
+	}
+}
+
+func computePinnedRowMetricsFromState(
+	geom pinnedRowGeom,
+	rowCB, rowPadBox, srcPadBox Rect,
+	shiftX, scale, baseXFX float32,
+) pinnedRowMetrics {
+	s := normalizeScale(scale)
+	hasLeft, lMin, lMax, _ := geom.physicalLeft()
+	hasRight, rMin, rMax, _ := geom.physicalRight()
+	if !hasLeft && !hasRight {
+		return pinnedRowMetrics{}
+	}
+	physHiLeft, physLoRight := pinnedZonePhysicalBounds(geom, rowCB, s)
+	rowMinX := rowCB.X
+	rowMaxX := rowCB.X + rowCB.Width
+	leftUpper := rowMaxX
+	rightLower := rowMinX
+	if hasLeft && hasRight {
+		leftUpper = min(rowMaxX, rMin)
+		rightLower = max(rowMinX, lMax)
+	}
+	visLeft64 := float64(srcPadBox.X) + float64(shiftX)
+	visRight64 := visLeft64 + float64(srcPadBox.Width)
+	visLeft := float32(visLeft64)
+	visRight := float32(visRight64)
+
+	nextXFL := baseXFX
+	if hasLeft {
+		rawPhys := min(max((visLeft64-float64(lMin))*float64(s), 0), float64(physHiLeft))
+		nextXFL = quantizePinnedLeft(baseXFX, rawPhys)
+		for nextXFL > baseXFX && (pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, nextXFL) || lMax+(nextXFL-baseXFX)/s > leftUpper) {
+			nextXFL = backoffPinnedLeft(lMax, s, baseXFX, nextXFL)
+		}
+	}
+	nextXFR := baseXFX
+	if hasRight {
+		rawPhys := max(min((visRight64-float64(rMax))*float64(s), 0), float64(physLoRight))
+		nextXFR = quantizePinnedRight(baseXFX, rawPhys)
+		for nextXFR < baseXFX && (pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, nextXFR) || rMin+(nextXFR-baseXFX)/s < rightLower) {
+			nextXFR = backoffPinnedRight(rMin, s, baseXFX, nextXFR)
+		}
+	}
+	if hasLeft && hasRight {
+		nextXFL, nextXFR = solveTwoSidedPinnedOffsets(lMax, rMin, s, baseXFX, nextXFL, nextXFR)
+	}
+
+	centerClipLeft := visLeft
+	centerClipRight := visRight
+	var leftInner, rightInner float32
+	if hasLeft {
+		lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
+		leftInner = (max(lUnf, lFma) - baseXFX) / s
+		centerClipLeft = max(centerClipLeft, leftInner)
+	}
+	if hasRight {
+		rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
+		rightInner = (min(rUnf, rFma) - baseXFX) / s
+		centerClipRight = min(centerClipRight, rightInner)
+	}
+	showLeftEdge := hasLeft && nextXFL > baseXFX && centerClipRight > centerClipLeft && leftInner >= visLeft && leftInner <= visRight
+	showRightEdge := hasRight && nextXFR < baseXFX && centerClipRight > centerClipLeft && rightInner >= visLeft && rightInner <= visRight
+
+	return pinnedRowMetrics{
+		active:          true,
+		geom:            geom,
+		rowCB:           rowCB,
+		rowPadBox:       rowPadBox,
+		srcPadBox:       srcPadBox,
+		scale:           s,
+		baseXFX:         baseXFX,
+		nextXFL:         nextXFL,
+		nextXFR:         nextXFR,
+		visLeft:         visLeft,
+		visRight:        visRight,
+		centerClipLeft:  centerClipLeft,
+		centerClipRight: centerClipRight,
+		leftInner:       leftInner,
+		rightInner:      rightInner,
+		showLeftEdge:    showLeftEdge,
+		showRightEdge:   showRightEdge,
+	}
+}
+
+type pinnedBaseAncEntry struct {
+	node  *RenderNode
+	child *RenderNode
+}
+
+// pinnedRowBaseTransformX replays same-layer ancestor scroll and outer
+// PinnedRow scene transforms top-down, matching Paint's sc.Transform().X bit-for-bit.
+func pinnedRowBaseTransformX(tree *treeStore, row *RenderNode, scale float32) float32 {
+	return pinnedRowBaseTransformXWithOverride(tree, row, scale, 0, 0)
+}
+
+func pinnedRowBaseTransformXWithOverride(tree *treeStore, row *RenderNode, scale float32, overrideSrcID NodeID, overrideOffsetX float32) float32 {
+	if tree == nil || row == nil {
+		return 0
+	}
+	s := normalizeScale(scale)
+	var inline [4]pinnedBaseAncEntry
+	ancs := inline[:0]
+	for child, anc := row, row.parentPtr; anc != nil; child, anc = anc, anc.parentPtr {
+		if anc.isOverlayHost() {
+			break
+		}
+		if anc.flags&flagScrollable != 0 {
+			if sc := anc.scrollCold(); sc != nil {
+				snapX := pinnedScrollSnapX(anc, sc, s, overrideSrcID, overrideOffsetX)
+				if snapX != 0 {
+					ancs = append(ancs, pinnedBaseAncEntry{node: anc, child: child})
+				}
+			}
+			continue
+		}
+		if isPinnedRowActive(anc) {
+			ancs = append(ancs, pinnedBaseAncEntry{node: anc, child: child})
+		}
+	}
+	var xfX float32
+	for _, entry := range slices.Backward(ancs) {
+		if entry.node.flags&flagScrollable != 0 {
+			xfX -= pinnedScrollSnapX(entry.node, entry.node.scrollCold(), s, overrideSrcID, overrideOffsetX)
+			continue
+		}
+		zone := pinnedChildZone(entry.node, entry.child)
+		if zone == pinnedZoneCenter {
+			continue
+		}
+		outerM := computePinnedRowMetricsWithBaseX(tree, entry.node, s, xfX)
+		if outerM.active {
+			xfX = outerM.zoneNextXF(zone)
+		}
+	}
+	return xfX
+}
+
+func pinnedScrollSnapX(n *RenderNode, sc *scrollCold, scale float32, overrideSrcID NodeID, overrideOffsetX float32) float32 {
+	if sc == nil {
+		return 0
+	}
+	offX := sc.offset.X
+	if overrideSrcID != 0 && n.id == overrideSrcID {
+		offX = overrideOffsetX
+	}
+	return float32(math.Round(float64(offX) * float64(scale)))
+}
+
+func computePinnedRowMetricsWithBaseX(tree *treeStore, row *RenderNode, scale, baseXFX float32) pinnedRowMetrics {
+	if tree == nil || !isPinnedRowActive(row) {
+		return pinnedRowMetrics{}
+	}
+	pr := row.pinnedRowCold()
+	src := tree.arena.resolve(pr.sourceID)
+	if src == nil || src.flags&(flagDead|flagHidden) != 0 || src.flags&flagScrollable == 0 {
+		return pinnedRowMetrics{}
+	}
+	sc := src.scrollCold()
+	if sc == nil {
+		return pinnedRowMetrics{}
+	}
+	s := normalizeScale(scale)
+	shiftX := sc.presentedScrollShift(s).X
+	return computePinnedRowMetricsFromState(pr.geom, rowContentBox(row), nodePaddingBox(row), nodePaddingBox(src), shiftX, s, baseXFX)
+}
+
+func computePinnedRowMetrics(tree *treeStore, row *RenderNode, scale float32) pinnedRowMetrics {
+	if tree == nil || !isPinnedRowActive(row) {
+		return pinnedRowMetrics{}
+	}
+	s := normalizeScale(scale)
+	return computePinnedRowMetricsWithBaseX(tree, row, s, pinnedRowBaseTransformX(tree, row, s))
+}
+
+// --- Previous-frame projection, migration ops, and dead-source freeze ---
+
+func (t *treeStore) clearMigratedPrevOps() {
+	if t == nil || len(t.migratedPrevOps) == 0 {
+		return
+	}
+	clear(t.migratedPrevOps)
+	t.migratedPrevOps = nil
+}
+
+func findDirectChildToward(anc, desc *RenderNode) *RenderNode {
+	for child, cur := desc, desc.parentPtr; cur != nil; child, cur = cur, cur.parentPtr {
+		if cur == anc {
+			return child
+		}
+		if cur.isOverlayHost() {
+			return nil
+		}
+	}
+	return nil
+}
+
+func prevPinnedBaseTransformX(tree *treeStore, row *RenderNode, pp *pinnedPrevProjection) float32 {
+	var xfX float32
+	for idx := pp.ancestorLen() - 1; idx >= 0; idx-- {
+		anc := tree.arena.resolve(pp.ancestorAt(idx))
+		if anc == nil {
+			continue
+		}
+		if anc.kind == kindPinnedRow {
+			directChild := findDirectChildToward(anc, row)
+			if directChild == nil {
+				continue
+			}
+			ancPR := anc.pinnedRowCold()
+			if ancPR == nil || !ancPR.prevProjection.valid {
+				continue
+			}
+			zone := pinnedChildZoneForPrev(anc, ancPR.prevProjection.geom, directChild)
+			if zone == pinnedZoneCenter {
+				continue
+			}
+			if ancPR.prevProjection.hasFrozenDx {
+				dx := ancPR.prevProjection.frozenDxEnd
+				if zone == pinnedZoneStart {
+					dx = ancPR.prevProjection.frozenDxStart
+				}
+				xfX += dx * normalizeScale(ancPR.prevProjection.scale)
+				continue
+			}
+			outerM := computePrevPinnedMetricsWithBaseX(tree, &ancPR.prevProjection, xfX)
+			if outerM.active {
+				xfX = outerM.zoneNextXF(zone)
+			}
+			continue
+		}
+		if sc := anc.scrollCold(); sc != nil && sc.hasPrevOffset {
+			ancScale := normalizeScale(sc.prevScale)
+			xfX -= float32(math.Round(float64(sc.prevOffset.X) * float64(ancScale)))
+		}
+	}
+	return xfX
+}
+
+func computePrevPinnedMetricsWithBaseX(tree *treeStore, pp *pinnedPrevProjection, baseXFX float32) pinnedRowMetrics {
+	if tree == nil || pp == nil || !pp.valid || pp.sourceID == 0 {
+		return pinnedRowMetrics{}
+	}
+	src := tree.arena.resolve(pp.sourceID)
+	if src == nil {
+		return pinnedRowMetrics{}
+	}
+	sc := src.scrollCold()
+	if sc == nil || !sc.hasPrevOffset {
+		return pinnedRowMetrics{}
+	}
+	prevShiftX := sc.presentedPrevScrollShift().X
+	return computePinnedRowMetricsFromState(pp.geom, pp.rowCB, pp.rowCB, pp.srcPadBox, prevShiftX, pp.scale, baseXFX)
+}
+
+func computePrevPinnedDxPair(tree *treeStore, row *RenderNode) (dxStart, dxEnd float32) {
+	if tree == nil || row == nil {
+		return 0, 0
+	}
+	pr := row.pinnedRowCold()
+	if pr == nil || !pr.prevProjection.valid {
+		return 0, 0
+	}
+	pp := &pr.prevProjection
+	if pp.hasFrozenDx {
+		return pp.frozenDxStart, pp.frozenDxEnd
+	}
+	if pp.sourceID == 0 {
+		return 0, 0
+	}
+	baseXFX := prevPinnedBaseTransformX(tree, row, pp)
+	prevM := computePrevPinnedMetricsWithBaseX(tree, pp, baseXFX)
+	if !prevM.active {
+		return 0, 0
+	}
+	return prevM.zoneLogicalDx(pinnedZoneStart), prevM.zoneLogicalDx(pinnedZoneEnd)
+}
+
+func pinnedChildZoneForPrev(row *RenderNode, geom pinnedRowGeom, child *RenderNode) pinnedRowZone {
+	if row == nil || child == nil {
+		return pinnedZoneCenter
+	}
+	idx := slices.Index(row.children, child)
+	if idx < 0 {
+		return pinnedZoneCenter
+	}
+	return pinnedChildZoneAt(geom, idx)
+}
+
+func prevPinnedDx(tree *treeStore, row, child *RenderNode) float32 {
+	if tree == nil || row == nil || child == nil {
+		return 0
+	}
+	pr := row.pinnedRowCold()
+	if pr == nil || !pr.prevProjection.valid {
+		return 0
+	}
+	zone := pinnedChildZoneForPrev(row, pr.prevProjection.geom, child)
+	if zone == pinnedZoneCenter {
+		return 0
+	}
+	dxStart, dxEnd := computePrevPinnedDxPair(tree, row)
+	if zone == pinnedZoneStart {
+		return dxStart
+	}
+	return dxEnd
+}
+
+func freezePinnedRowPrevProjection(tree *treeStore, row *RenderNode) {
+	if tree == nil || row == nil {
+		return
+	}
+	pr := row.pinnedRowCold()
+	if !canFreezePinnedPrev(pr) {
+		return
+	}
+	dxStart, dxEnd := computePrevPinnedDxPair(tree, row)
+	pr.prevProjection.frozenDxStart = dxStart
+	pr.prevProjection.frozenDxEnd = dxEnd
+	pr.prevProjection.hasFrozenDx = true
+	pr.prevProjection.sourceID = 0
+}
+
+func freezePrevProjectionForDeadSource(tree *treeStore, deadNode *RenderNode) {
+	if tree == nil || deadNode == nil || len(tree.pinnedRowIDs) == 0 {
+		return
+	}
+	for _, id := range tree.pinnedRowIDs {
+		row := tree.arena.resolve(id)
+		if row == nil || row == deadNode || row.flags&flagDead != 0 {
+			continue
+		}
+		pr := row.pinnedRowCold()
+		if !canFreezePinnedPrev(pr) {
+			continue
+		}
+		pp := &pr.prevProjection
+		if pp.sourceID == deadNode.id || pp.hasAncestor(deadNode.id) || isStrictAncestorOf(deadNode, row) {
+			freezePinnedRowPrevProjection(tree, row)
+		}
+	}
+}
+
+func (t *treeStore) freezePrevProjectionsForMigration(migratedNode *RenderNode) {
+	if t == nil || migratedNode == nil || len(t.pinnedRowIDs) == 0 {
+		return
+	}
+	domID := nodeDomainOverlayID(migratedNode)
+	for _, id := range t.pinnedRowIDs {
+		row := t.arena.resolve(id)
+		if row == nil || row.flags&flagDead != 0 || nodeDomainOverlayID(row) != domID {
+			continue
+		}
+		pr := row.pinnedRowCold()
+		if !canFreezePinnedPrev(pr) {
+			continue
+		}
+		pp := &pr.prevProjection
+		if row == migratedNode || pp.sourceID == migratedNode.id || pp.hasAncestor(migratedNode.id) || isStrictAncestorOf(migratedNode, row) {
+			freezePinnedRowPrevProjection(t, row)
+		}
+	}
+}
+
+// captureMigratedPrevOps snapshots n's pre-migration previous-frame transform
+// chain before n.parentPtr is overwritten, preserving an empty slice sentinel
+// to block the new parent chain.
+func (t *treeStore) captureMigratedPrevOps(n *RenderNode) {
+	if t == nil || n == nil {
+		return
+	}
+	t.freezePrevProjectionsForMigration(n)
+	if _, exists := t.migratedPrevOps[n.id]; exists {
+		return
+	}
+	var ops []Point
+	for child, cur := n, n.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if cur.kind == kindPinnedRow {
+			if dx := prevPinnedDx(t, cur, child); dx != 0 {
+				ops = append(ops, Point{X: dx, Y: 0})
+			}
+		}
+		if sc := cur.scrollCold(); sc != nil && sc.hasPrevOffset {
+			shift := sc.presentedPrevScrollShift()
+			if shift.X != 0 || shift.Y != 0 {
+				ops = append(ops, Point{X: -shift.X, Y: -shift.Y})
+			}
+		}
+		if parentOps, ok := t.migratedPrevOps[cur.id]; ok {
+			ops = append(ops, parentOps...)
+			break
+		}
+	}
+	if ops == nil {
+		ops = []Point{}
+	}
+	if t.migratedPrevOps == nil {
+		t.migratedPrevOps = make(map[NodeID][]Point)
+	}
+	t.migratedPrevOps[n.id] = ops
+}
+
+func (t *treeStore) capturePinnedRowReorderedPrevOps(row *RenderNode, oldChildren, newChildren []*RenderNode) {
+	pr := row.pinnedRowCold()
+	if pr == nil || !pr.prevProjection.valid {
+		return
+	}
+	geom := pr.prevProjection.geom
+	for oldIdx, oldCh := range oldChildren {
+		if oldCh == nil || oldCh.flags&flagDead != 0 {
+			continue
+		}
+		oldZone := pinnedChildZoneAt(geom, oldIdx)
+		newIdx := slices.Index(newChildren, oldCh)
+		if newIdx >= 0 && pinnedChildZoneAt(geom, newIdx) == oldZone {
+			continue
+		}
+		t.captureMigratedPrevOps(oldCh)
+	}
+}
+
+func applyMigratedPrevOps(r Rect, ops []Point) Rect {
+	for _, op := range ops {
+		r.X += op.X
+		r.Y += op.Y
+	}
+	return r
+}
+
+func applyPinnedWindowShiftX(tree *treeStore, row, child *RenderNode, scale float32, r Rect) (Rect, bool) {
+	zone := pinnedChildZone(row, child)
+	if zone == pinnedZoneCenter {
+		return r, false
+	}
+	m := computePinnedRowMetrics(tree, row, scale)
+	if !m.active {
+		return r, false
+	}
+	nextXF := m.zoneNextXF(zone)
+	if nextXF == m.baseXFX {
+		return r, false
+	}
+	return projectWindowRectX(r, nextXF, scale), true
+}
+
+func applyPinnedAncestorClip(tree *treeStore, row, child *RenderNode, scale float32, clip Rect, hasClip bool) (Rect, bool, bool) {
+	m := computePinnedRowMetrics(tree, row, scale)
+	if !m.active {
+		return clip, hasClip, true
+	}
+	zone := pinnedChildZone(row, child)
+	if zone != pinnedZoneCenter {
+		if hasClip {
+			clip = m.projectZoneRect(zone, clip)
+		}
+		return clip, hasClip, true
+	}
+	if m.centerClipRight <= m.centerClipLeft {
+		return Rect{}, true, false
+	}
+	centerBand := Rect{
+		X:      m.centerClipLeft,
+		Y:      -unboundedClipCoord,
+		Width:  m.centerClipRight - m.centerClipLeft,
+		Height: 2 * unboundedClipCoord,
+	}
+	if hasClip {
+		clip = clip.Intersect(centerBand)
+		return clip, true, !clip.Empty()
+	}
+	return centerBand, true, true
+}
+
+func applyScrollbarAncestorPinnedShift(tree *treeStore, row, child *RenderNode, scale float32, winPB *Rect, ancPhysShiftX *float32, pinnedXDone *bool) {
+	if *pinnedXDone {
+		return
+	}
+	zone := pinnedChildZone(row, child)
+	if zone == pinnedZoneCenter {
+		return
+	}
+	m := computePinnedRowMetrics(tree, row, scale)
+	if !m.active {
+		return
+	}
+	nextXF := m.zoneNextXF(zone)
+	if nextXF == m.baseXFX {
+		return
+	}
+	*winPB = projectWindowRectX(*winPB, nextXF, scale)
+	*ancPhysShiftX -= nextXF
+	*pinnedXDone = true
+}
+
+// --- Paint, Backdrop, Privacy Mask, Canvas Pre-Scan & Scrollbar Seam ---
+
+func pinnedCenterViewport(m pinnedRowMetrics, childViewport Rect) (Rect, bool) {
+	if m.centerClipRight <= m.centerClipLeft {
+		return Rect{}, false
+	}
+	centerClip := Rect{
+		X:      m.centerClipLeft,
+		Y:      -unboundedClipCoord,
+		Width:  m.centerClipRight - m.centerClipLeft,
+		Height: 2 * unboundedClipCoord,
+	}
+	if childViewport.Empty() {
+		return centerClip, true
+	}
+	inter := childViewport.Intersect(centerClip)
+	if inter.Empty() {
+		return Rect{}, false
+	}
+	return inter, true
+}
+
+func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport Rect) Rect {
+	if childViewport.Empty() || m.zoneNextXF(zone) == m.baseXFX {
+		return childViewport
+	}
+	inv := 1 / m.scale
+	x0 := m.unprojectZonePtX(zone, childViewport.X) - inv
+	x1 := m.unprojectZonePtX(zone, childViewport.X+childViewport.Width) + inv
+	return Rect{
+		X:      x0,
+		Y:      childViewport.Y,
+		Width:  max(0, x1-x0),
+		Height: childViewport.Height,
+	}
+}
+
+// resolvePinnedBackdropColor resolves the guaranteed-opaque (A == 1) backdrop
+// color for a PinnedRow zone without double-attenuating ancestor opacity.
+func resolvePinnedBackdropColor(row *RenderNode, rowTheme *Theme) ResolvedColor {
+	if rowTheme == nil {
+		rowTheme = normalizeTheme(nil)
+	}
+	pr := row.pinnedRowCold()
+	resolved := pr.pinSurface.Resolve(rowTheme)
+	if resolved.A >= 1 {
+		return ResolvedColor{R: clamp01Finite(resolved.R), G: clamp01Finite(resolved.G), B: clamp01Finite(resolved.B), A: 1}
+	}
+	base := resolvePinnedInheritedSurface(row, rowTheme)
+	if resolved.A <= 0 {
+		return base
+	}
+	out := blendColorOver(resolved, base)
+	out.A = 1
+	return out
+}
+
+func resolvePinnedInheritedSurface(row *RenderNode, rowTheme *Theme) ResolvedColor {
+	var ancBuf [16]*RenderNode
+	ancs := ancBuf[:0]
+	for cur := row; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			break
+		}
+		ancs = append(ancs, cur)
+	}
+	layerTheme := rowTheme
+	for _, a := range slices.Backward(ancs) {
+		if ov := a.themeOverride(); ov != nil {
+			layerTheme = ov
+			break
+		}
+	}
+	acc := layerTheme.Background.Resolve(layerTheme)
+	curTheme := layerTheme
+	for _, a := range slices.Backward(ancs) {
+		if ov := a.themeOverride(); ov != nil {
+			curTheme = ov
+		}
+		rs, _ := a.effectiveResolvedStyle()
+		if rs == nil {
+			continue
+		}
+		elev := resolveElevation(rs, curTheme)
+		if elev.bg.A <= 0 {
+			continue
+		}
+		if elev.bg.A >= 1 || acc.A <= 0 {
+			acc = elev.bg
+		} else {
+			acc = blendColorOver(elev.bg, acc)
+		}
+	}
+	if acc.A < 1 {
+		acc = blendColorOver(acc, elevationBaseSurface(rowTheme))
+	}
+	if acc.A < 1 {
+		acc = blendColorOver(acc, ResolvedColor{R: 1, G: 1, B: 1, A: 1})
+	}
+	acc.A = 1
+	return acc
+}
+
+func findSingleVisibleConcreteBox(n *RenderNode, th *Theme, count *int, found **RenderNode, foundTheme **Theme) {
+	if isPinnedWalkSkipped(n) {
+		return
+	}
+	nodeTheme := th
+	if ov := n.themeOverride(); ov != nil {
+		nodeTheme = ov
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			findSingleVisibleConcreteBox(ch, nodeTheme, count, found, foundTheme)
+			if *count > 1 {
+				return
+			}
+		}
+		return
+	}
+	*count++
+	*found = n
+	*foundTheme = nodeTheme
+}
+
+func pinnedZoneHasSingleOpaqueCover(row *RenderNode, startIdx, endIdx int, zoneMinX, zoneMaxX float32, rowPadBox Rect, rowTheme *Theme) bool {
+	count := 0
+	var only *RenderNode
+	var onlyTheme *Theme
+	for idx := startIdx; idx < endIdx; idx++ {
+		findSingleVisibleConcreteBox(row.children[idx], rowTheme, &count, &only, &onlyTheme)
+		if count > 1 {
+			return false
+		}
+	}
+	if count != 1 || only == nil {
+		return false
+	}
+	const coverTol float32 = 0.01
+	if only.bounds.X > zoneMinX+coverTol ||
+		only.bounds.X+only.bounds.Width < zoneMaxX-coverTol ||
+		only.bounds.Y > rowPadBox.Y+coverTol ||
+		only.bounds.Y+only.bounds.Height < rowPadBox.Y+rowPadBox.Height-coverTol {
+		return false
+	}
+	rs, _ := only.effectiveResolvedStyle()
+	return isNodeOpaque(only, rs, onlyTheme)
+}
+
+func pinnedZoneSpan(geom pinnedRowGeom, childCount int, zone pinnedRowZone) (has bool, startIdx, endIdx int, minX, maxX float32) {
+	if zone == pinnedZoneStart {
+		return geom.hasStart, 0, geom.startEndIdx, geom.startMinX, geom.startMaxX
+	}
+	return geom.hasEnd, geom.endStartIdx, childCount, geom.endMinX, geom.endMaxX
+}
+
+func (p *framePipeline) paintPinnedRowTx(
+	sc *scene.Scene,
+	n *RenderNode,
+	nodeTheme *Theme,
+	effOpacity float32,
+	childViewport Rect,
+	scale float32,
+	tx *presentRestartState,
+	exemptPrivacy bool,
+) {
+	prevXF := sc.Transform()
+	m := computePinnedRowMetricsWithBaseX(p.tree, n, scale, prevXF.X)
+	if !m.active {
+		for _, ch := range n.children {
+			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
+		}
+		return
+	}
+	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
+	p.paintPinnedCenterPassTx(sc, n, m, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
+	p.paintPinnedTrackPassTx(sc, n, m, prevXF, pinnedZoneStart, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy, isPrivate)
+	p.paintPinnedTrackPassTx(sc, n, m, prevXF, pinnedZoneEnd, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy, isPrivate)
+	if n.pinnedRowCold().pinShadow {
+		p.paintPinnedShadowsTx(sc, m, nodeTheme, isPrivate)
+	}
+}
+
+func (p *framePipeline) paintPinnedCenterPassTx(
+	sc *scene.Scene,
+	n *RenderNode,
+	m pinnedRowMetrics,
+	nodeTheme *Theme,
+	effOpacity float32,
+	childViewport Rect,
+	scale float32,
+	tx *presentRestartState,
+	exemptPrivacy bool,
+) {
+	centerVP, ok := pinnedCenterViewport(m, childViewport)
+	if !ok {
+		return
+	}
+	centerClip := Rect{
+		X:      m.centerClipLeft,
+		Y:      -unboundedClipCoord,
+		Width:  m.centerClipRight - m.centerClipLeft,
+		Height: 2 * unboundedClipCoord,
+	}
+	sc.PushClip(toSceneRect(centerClip))
+	defer sc.PopClip()
+	p.pushPresentedRectClip(shiftLocalRectByAncestors(centerClip, p.scrollbar.scrollShiftStack))
+	defer p.popPresentedClip()
+	for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
+		p.paintNodeWithPrivacyTx(sc, n.children[idx], nodeTheme, effOpacity, centerVP, scale, tx, exemptPrivacy)
+	}
+}
+
+func (p *framePipeline) paintPinnedTrackPassTx(
+	sc *scene.Scene,
+	n *RenderNode,
+	m pinnedRowMetrics,
+	prevXF scene.Transform,
+	zone pinnedRowZone,
+	nodeTheme *Theme,
+	effOpacity float32,
+	childViewport Rect,
+	scale float32,
+	tx *presentRestartState,
+	exemptPrivacy bool,
+	isPrivate bool,
+) {
+	hasZone, startIdx, endIdx, zoneMinX, zoneMaxX := pinnedZoneSpan(m.geom, len(n.children), zone)
+	if !hasZone {
+		return
+	}
+	nextXF := prevXF
+	nextXF.X = m.zoneNextXF(zone)
+	if nextXF != prevXF {
+		sc.SetTransform(nextXF)
+		defer sc.SetTransform(prevXF)
+	}
+	if dx := m.zoneLogicalDx(zone); dx != 0 {
+		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, Point{X: -dx, Y: 0})
+		defer p.restoreScrollShiftLen(prevShiftLen)
+	}
+	backdropRect := Rect{
+		X:      zoneMinX,
+		Y:      m.rowPadBox.Y,
+		Width:  max(0, zoneMaxX-zoneMinX),
+		Height: m.rowPadBox.Height,
+	}
+	if !backdropRect.Empty() && !pinnedZoneHasSingleOpaqueCover(n, startIdx, endIdx, zoneMinX, zoneMaxX, m.rowPadBox, nodeTheme) {
+		bg := resolvePinnedBackdropColor(n, nodeTheme)
+		sc.AddQuad(scene.Quad{
+			Bounds: toSceneRect(backdropRect),
+			Fill:   toSceneColor(bg),
+		})
+		p.recordPresentedOccluder(shiftLocalRectByAncestors(backdropRect, p.scrollbar.scrollShiftStack), [4]float32{})
+		if isPrivate {
+			sc.AddPrivateMask(toSceneRect(backdropRect))
+		}
+	}
+	trackVP := pinnedTrackViewport(m, zone, childViewport)
+	for idx := startIdx; idx < endIdx; idx++ {
+		p.paintNodeWithPrivacyTx(sc, n.children[idx], nodeTheme, effOpacity, trackVP, scale, tx, exemptPrivacy)
+	}
+}
+
+func (p *framePipeline) paintPinnedShadowsTx(sc *scene.Scene, m pinnedRowMetrics, nodeTheme *Theme, isPrivate bool) {
+	if m.rowPadBox.Height <= 0 || (!m.showLeftEdge && !m.showRightEdge) {
+		return
+	}
+	shadowW := min(pinnedShadowMaxWidth, m.centerClipRight-m.centerClipLeft)
+	if shadowW <= 0 {
+		return
+	}
+	sepCol := nodeTheme.Border.Resolve(nodeTheme)
+	if sepCol.A <= 0 {
+		sepCol = ResolvedColor{R: 0, G: 0, B: 0, A: 0.16}
+	}
+	sepW := min(pinnedEdgeSeparatorWidth, shadowW)
+	if m.showLeftEdge {
+		paintPinnedEdgeShadow(sc, m.leftInner, m.rowPadBox.Y, shadowW, m.rowPadBox.Height, sepW, sepCol, true, isPrivate)
+	}
+	if m.showRightEdge {
+		paintPinnedEdgeShadow(sc, m.rightInner-shadowW, m.rowPadBox.Y, shadowW, m.rowPadBox.Height, sepW, sepCol, false, isPrivate)
+	}
+}
+
+func paintPinnedEdgeShadow(sc *scene.Scene, x0, y0, shadowW, height, sepW float32, sepCol ResolvedColor, fadeRight, isPrivate bool) {
+	const steps = 4
+	stepW := shadowW / float32(steps)
+	for step := range steps {
+		alpha := float32(0.14) * float32(steps-step) / float32(steps)
+		sx := x0 + float32(step)*stepW
+		if !fadeRight {
+			sx = x0 + shadowW - float32(step+1)*stepW
+		}
+		sc.AddQuad(scene.Quad{
+			Bounds: scene.Rect{X: sx, Y: y0, W: stepW, H: height},
+			Fill:   toSceneColor(ResolvedColor{R: 0, G: 0, B: 0, A: alpha}),
+		})
+	}
+	sepX := x0
+	if !fadeRight {
+		sepX = x0 + shadowW - sepW
+	}
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: sepX, Y: y0, W: sepW, H: height},
+		Fill:   toSceneColor(sepCol),
+	})
+	if isPrivate {
+		sc.AddPrivateMask(scene.Rect{X: x0, Y: y0, W: shadowW, H: height})
+	}
+}
+
+func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float32, childViewport Rect, scale float32) bool {
+	m := computePinnedRowMetrics(p.tree, n, scale)
+	if !m.active {
+		for _, ch := range n.children {
+			if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
+				return true
+			}
+		}
+		return false
+	}
+	if centerVP, ok := pinnedCenterViewport(m, childViewport); ok {
+		for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
+			if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, centerVP, scale) {
+				return true
+			}
+		}
+	}
+	startVP := pinnedTrackViewport(m, pinnedZoneStart, childViewport)
+	for idx := range m.geom.startEndIdx {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, startVP, scale) {
+			return true
+		}
+	}
+	endVP := pinnedTrackViewport(m, pinnedZoneEnd, childViewport)
+	for idx := m.geom.endStartIdx; idx < len(n.children); idx++ {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, endVP, scale) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) recordZeroOpacityPinnedRowOccluders(n *RenderNode, scale float32) {
+	m := computePinnedRowMetrics(p.tree, n, scale)
+	if !m.active {
+		for _, ch := range n.children {
+			p.recordZeroOpacityOccluders(ch, scale)
+		}
+		return
+	}
+	if m.centerClipRight > m.centerClipLeft {
+		centerClip := Rect{
+			X:      m.centerClipLeft,
+			Y:      -unboundedClipCoord,
+			Width:  m.centerClipRight - m.centerClipLeft,
+			Height: 2 * unboundedClipCoord,
+		}
+		p.pushPresentedRectClip(shiftLocalRectByAncestors(centerClip, p.scrollbar.scrollShiftStack))
+		for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
+			p.recordZeroOpacityOccluders(n.children[idx], scale)
+		}
+		p.popPresentedClip()
+	}
+	p.recordZeroOpacityPinnedTrackOccluders(n, m, pinnedZoneStart, scale)
+	p.recordZeroOpacityPinnedTrackOccluders(n, m, pinnedZoneEnd, scale)
+}
+
+func (p *framePipeline) recordZeroOpacityPinnedTrackOccluders(n *RenderNode, m pinnedRowMetrics, zone pinnedRowZone, scale float32) {
+	hasZone, startIdx, endIdx, _, _ := pinnedZoneSpan(m.geom, len(n.children), zone)
+	if !hasZone {
+		return
+	}
+	prevShiftLen := len(p.scrollbar.scrollShiftStack)
+	if dx := m.zoneLogicalDx(zone); dx != 0 {
+		p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, Point{X: -dx, Y: 0})
+		defer p.restoreScrollShiftLen(prevShiftLen)
+	}
+	for idx := startIdx; idx < endIdx; idx++ {
+		p.recordZeroOpacityOccluders(n.children[idx], scale)
+	}
+}
+
+// --- HitTest ---
+
+func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point) *RenderNode {
+	var scale float32 = 1
+	if t != nil {
+		scale = normalizeScale(t.presentedScale)
+	}
+	m := computePinnedRowMetrics(t, row, scale)
+	if !m.active {
+		for _, ch := range slices.Backward(row.children) {
+			if hit := hitTestNode(t, ch, pt); hit != nil {
+				return hit
+			}
+		}
+		return nil
+	}
+	endPt := Point{X: m.unprojectZonePtX(pinnedZoneEnd, pt.X), Y: pt.Y}
+	for idx := len(row.children) - 1; idx >= m.geom.endStartIdx; idx-- {
+		if hit := hitTestNode(t, row.children[idx], endPt); hit != nil {
+			return hit
+		}
+	}
+	startPt := Point{X: m.unprojectZonePtX(pinnedZoneStart, pt.X), Y: pt.Y}
+	for idx := m.geom.startEndIdx - 1; idx >= 0; idx-- {
+		if hit := hitTestNode(t, row.children[idx], startPt); hit != nil {
+			return hit
+		}
+	}
+	if pt.X >= m.centerClipLeft && pt.X < m.centerClipRight {
+		for idx := m.geom.endStartIdx - 1; idx >= m.geom.startEndIdx; idx-- {
+			if hit := hitTestNode(t, row.children[idx], pt); hit != nil {
+				return hit
+			}
+		}
+	}
+	return nil
+}
+
+// --- Fixed-Point ScrollIntoView Reveal ---
+
+type pinnedRevealRule struct {
+	sourceID NodeID
+	row      *RenderNode
+	zone     pinnedRowZone
+}
+
+type pinnedRevealRuleSet struct {
+	inline [4]pinnedRevealRule
+	count  int
+	extra  []pinnedRevealRule
+}
+
+func (rs *pinnedRevealRuleSet) add(rule pinnedRevealRule) {
+	if rs.count < len(rs.inline) {
+		rs.inline[rs.count] = rule
+		rs.count++
+		return
+	}
+	rs.extra = append(rs.extra, rule)
+}
+
+func (rs *pinnedRevealRuleSet) findBySource(sourceID NodeID) (pinnedRevealRule, bool) {
+	for idx := range rs.count {
+		if rs.inline[idx].sourceID == sourceID {
+			return rs.inline[idx], true
+		}
+	}
+	for _, rule := range rs.extra {
+		if rule.sourceID == sourceID {
+			return rule, true
+		}
+	}
+	return pinnedRevealRule{}, false
+}
+
+func collectPinnedRevealRules(target, stopAt *RenderNode) pinnedRevealRuleSet {
+	var rules pinnedRevealRuleSet
+	for child, cur := target, target.parentPtr; cur != nil && cur != stopAt && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if !isPinnedRowActive(cur) {
+			continue
+		}
+		pr := cur.pinnedRowCold()
+		rules.add(pinnedRevealRule{
+			sourceID: pr.sourceID,
+			row:      cur,
+			zone:     pinnedChildZone(cur, child),
+		})
+	}
+	return rules
+}
+
+func pinnedRevealSafeBounds(geom pinnedRowGeom, srcPadBox Rect, zone pinnedRowZone) (safeLeft, safeRight float32) {
+	safeLeft = srcPadBox.X
+	safeRight = srcPadBox.X + srcPadBox.Width
+	if zone != pinnedZoneCenter {
+		return safeLeft, safeRight
+	}
+	if hasLeft, _, _, leftW := geom.physicalLeft(); hasLeft {
+		safeLeft += leftW
+	}
+	if hasRight, _, _, rightW := geom.physicalRight(); hasRight {
+		safeRight -= rightW
+	}
+	if safeRight < safeLeft {
+		return srcPadBox.X, srcPadBox.X + srcPadBox.Width
+	}
+	return safeLeft, safeRight
+}
+
+func evalPinnedRevealSpan(
+	tree *treeStore,
+	src *RenderNode,
+	rule pinnedRevealRule,
+	rowCB, rowPadBox, srcPadBox, targetRect Rect,
+	scale, offsetX float32,
+) (screenStart, screenEnd float32) {
+	s := normalizeScale(scale)
+	snapX := float32(math.Round(float64(offsetX) * float64(s)))
+	shiftX := snapX / s
+	if rule.zone == pinnedZoneCenter {
+		s0 := targetRect.X - shiftX
+		return s0, s0 + targetRect.Width
+	}
+	baseXFX := pinnedRowBaseTransformXWithOverride(tree, rule.row, s, src.id, offsetX)
+	m := computePinnedRowMetricsFromState(rule.row.pinnedRowCold().geom, rowCB, rowPadBox, srcPadBox, shiftX, s, baseXFX)
+	if !m.active || m.zoneNextXF(rule.zone) == m.baseXFX {
+		s0 := targetRect.X - shiftX
+		return s0, s0 + targetRect.Width
+	}
+	outerBaseXFX := pinnedRowBaseTransformX(tree, src, s)
+	proj := projectRectToScrollLocalX(targetRect, m.zoneNextXF(rule.zone), outerBaseXFX, s)
+	return proj.X, proj.X + proj.Width
+}
+
+func projectRevealTargetAcrossScroll(tree *treeStore, scrollNode *RenderNode, rules *pinnedRevealRuleSet, targetRect Rect, scale float32) Rect {
+	if rule, ok := rules.findBySource(scrollNode.id); ok && rule.zone != pinnedZoneCenter {
+		mNext := computePinnedRowMetrics(tree, rule.row, scale)
+		if mNext.active && mNext.zoneNextXF(rule.zone) != mNext.baseXFX {
+			outerBaseXFX := pinnedRowBaseTransformX(tree, scrollNode, scale)
+			return projectRectToScrollLocalX(targetRect, mNext.zoneNextXF(rule.zone), outerBaseXFX, scale)
+		}
+	}
+	nextShift := scrollNode.scrollCold().presentedScrollShift(scale)
+	targetRect.X -= nextShift.X
+	return targetRect
+}
+
+func continuousStickyRevealX(
+	geom pinnedRowGeom,
+	rowCB, srcPadBox Rect,
+	zone pinnedRowZone,
+	scale float32,
+	targetEdge, safeEdge, curX, minX, maxX float32,
+	preferRightmost bool,
+) float32 {
+	if zone == pinnedZoneCenter {
+		return clampScrollAxis(targetEdge-safeEdge, minX, maxX)
+	}
+	maxLeftDx, maxRightDx := pinnedMaxTravel(geom, rowCB, scale)
+	isLeft := (zone == pinnedZoneStart) != geom.startIsRight
+	var dMin, dMax, gPlat, xLo, xHi float64
+	if isLeft {
+		_, lMin, _, _ := geom.physicalLeft()
+		dMin = 0
+		dMax = float64(maxLeftDx)
+		gPlat = float64(srcPadBox.X) - float64(lMin)
+		xLo = float64(lMin) - float64(srcPadBox.X)
+		xHi = xLo + dMax
+	} else {
+		_, _, rMax, _ := geom.physicalRight()
+		dMin = float64(maxRightDx)
+		dMax = 0
+		gPlat = float64(srcPadBox.X) + float64(srcPadBox.Width) - float64(rMax)
+		xHi = float64(rMax) - float64(srcPadBox.X) - float64(srcPadBox.Width)
+		xLo = xHi + dMin
+	}
+	wantG := float64(safeEdge) - float64(targetEdge)
+	var rawX float64
+	switch {
+	case wantG < gPlat:
+		rawX = float64(targetEdge) + dMax - float64(safeEdge)
+	case wantG > gPlat:
+		rawX = float64(targetEdge) + dMin - float64(safeEdge)
+	case preferRightmost:
+		rawX = min(xHi, float64(curX))
+	default:
+		rawX = max(xLo, float64(curX))
+	}
+	return clampScrollAxis(float32(rawX), minX, maxX)
+}
+
+// solveStickyAxisReveal computes the minimal horizontal scroll offset revealing
+// targetRect within src's safe viewport under rule, using closed-form continuous
+// initialization followed by discrete Paint-identical verification and bounded
+// monotonic bisection (<= 32 steps) for exact fixed-point convergence.
+func solveStickyAxisReveal(
+	tree *treeStore,
+	src *RenderNode,
+	sc *scrollCold,
+	rule pinnedRevealRule,
+	targetRect, srcPadBox Rect,
+	scale float32,
+) float32 {
+	curX := sc.offset.X
+	if !sc.canScrollX || sc.max.X <= sc.min.X {
+		return curX
+	}
+	geom := rule.row.pinnedRowCold().geom
+	rowCB := rowContentBox(rule.row)
+	rowPadBox := nodePaddingBox(rule.row)
+	safeLeft, safeRight := pinnedRevealSafeBounds(geom, srcPadBox, rule.zone)
+
+	curStart, curEnd := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, curX)
+	if curStart < safeLeft {
+		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X, safeLeft, curX, sc.min.X, curX, true)
+		s0, e0 := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, candX)
+		if s0 >= safeLeft {
+			if targetRect.Width <= safeRight-safeLeft && e0 > safeRight {
+				return bisectStickyRevealLeft(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeLeft, candX, curX)
+			}
+			return candX
+		}
+		minS0, _ := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, sc.min.X)
+		if minS0 < safeLeft {
+			return sc.min.X
+		}
+		return bisectStickyRevealLeft(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeLeft, sc.min.X, candX)
+	}
+	if curEnd > safeRight {
+		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X+targetRect.Width, safeRight, curX, curX, sc.max.X, false)
+		s0, e0 := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, candX)
+		if e0 <= safeRight {
+			if targetRect.Width <= safeRight-safeLeft && s0 < safeLeft {
+				return bisectStickyRevealRight(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeRight, curX, candX)
+			}
+			return candX
+		}
+		_, maxE := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, sc.max.X)
+		if maxE > safeRight {
+			return sc.max.X
+		}
+		return bisectStickyRevealRight(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeRight, candX, sc.max.X)
+	}
+	return curX
+}
+
+func bisectStickyRevealLeft(
+	tree *treeStore,
+	src *RenderNode,
+	rule pinnedRevealRule,
+	rowCB, rowPadBox, srcPadBox, targetRect Rect,
+	scale, safeLeft, lo, hi float32,
+) float32 {
+	for range 32 {
+		mid := float32((float64(lo) + float64(hi)) * 0.5)
+		if mid == lo || mid == hi {
+			break
+		}
+		ms0, _ := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, mid)
+		if ms0 >= safeLeft {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func bisectStickyRevealRight(
+	tree *treeStore,
+	src *RenderNode,
+	rule pinnedRevealRule,
+	rowCB, rowPadBox, srcPadBox, targetRect Rect,
+	scale, safeRight, lo, hi float32,
+) float32 {
+	for range 32 {
+		mid := float32((float64(lo) + float64(hi)) * 0.5)
+		if mid == lo || mid == hi {
+			break
+		}
+		_, me := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, mid)
+		if me <= safeRight {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return hi
+}
+
+// --- Visibility Observer Occluder Set & 2D Scanline Union ---
+
+type pinnedOccluderSet struct {
+	inline [4]rect64
+	count  int
+	extra  []rect64
+}
+
+func (s *pinnedOccluderSet) len() int {
+	return s.count + len(s.extra)
+}
+
+func (s *pinnedOccluderSet) at(idx int) rect64 {
+	if idx < s.count {
+		return s.inline[idx]
+	}
+	return s.extra[idx-s.count]
+}
+
+func (s *pinnedOccluderSet) add(r rect64) {
+	if !(r.x1 > r.x0 && r.y1 > r.y0) {
+		return
+	}
+	if s.count < len(s.inline) {
+		s.inline[s.count] = r
+		s.count++
+		return
+	}
+	s.extra = append(s.extra, r)
+}
+
+func addPinnedCenterOccluders(occs *pinnedOccluderSet, m pinnedRowMetrics) {
+	s := m.scale
+	if hasLeft, lMin, lMax, _ := m.geom.physicalLeft(); hasLeft {
+		x0 := float64(lMin)
+		if m.nextXFL != 0 {
+			x0 = float64(float32(lMin*s)+m.nextXFL) / float64(s)
+		}
+		lUnf, lFma := pinnedPhysEdgePair(lMax, s, m.nextXFL)
+		x1 := float64(max(lUnf, lFma)) / float64(s)
+		occs.add(rect64{
+			x0: x0,
+			y0: -float64(unboundedClipCoord),
+			x1: x1,
+			y1: float64(unboundedClipCoord),
+		})
+	}
+	if hasRight, rMin, rMax, _ := m.geom.physicalRight(); hasRight {
+		rUnf, rFma := pinnedPhysEdgePair(rMin, s, m.nextXFR)
+		x0 := float64(min(rUnf, rFma)) / float64(s)
+		x1 := float64(rMax)
+		if m.nextXFR != 0 {
+			x1 = float64(float32(rMax*s)+m.nextXFR) / float64(s)
+		}
+		occs.add(rect64{
+			x0: x0,
+			y0: -float64(unboundedClipCoord),
+			x1: x1,
+			y1: float64(unboundedClipCoord),
+		})
+	}
+}
+
+func applyObserverPinnedAncestor(
+	t *treeStore,
+	row, directChild *RenderNode,
+	scale float32,
+	occs *pinnedOccluderSet,
+	hasPinnedX *bool,
+	pinnedXF, innerShiftX *float32,
+) {
+	m := computePinnedRowMetrics(t, row, scale)
+	if !m.active {
+		return
+	}
+	zone := pinnedChildZone(row, directChild)
+	if zone == pinnedZoneCenter {
+		addPinnedCenterOccluders(occs, m)
+		return
+	}
+	nextXF := m.zoneNextXF(zone)
+	if nextXF != m.baseXFX {
+		*hasPinnedX = true
+		*pinnedXF = nextXF
+		*innerShiftX = 0
+	}
+}
+
+func observerRectInWindow(r Rect, shift Point, hasPinnedX bool, pinnedXF, innerShiftX, scale float32) Rect {
+	if !hasPinnedX {
+		return Rect{X: r.X - shift.X, Y: r.Y - shift.Y, Width: r.Width, Height: r.Height}
+	}
+	return projectWindowRectX(Rect{X: r.X - innerShiftX, Y: r.Y - shift.Y, Width: r.Width, Height: r.Height}, pinnedXF, scale)
+}
+
+type interval64 struct {
+	lo, hi float64
+}
+
+func intervalCovered(lo, hi float64, segs []interval64) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	slices.SortFunc(segs, func(a, b interval64) int {
+		return cmp.Compare(a.lo, b.lo)
+	})
+	cur := lo
+	for _, seg := range segs {
+		if seg.hi <= cur {
+			continue
+		}
+		if seg.lo > cur {
+			return false
+		}
+		cur = max(cur, seg.hi)
+		if cur >= hi {
+			return true
+		}
+	}
+	return cur >= hi
+}
+
+func sentinelSurvivesOccluders(inter rect64, occs *pinnedOccluderSet) bool {
+	wZero := inter.x1 == inter.x0
+	hZero := inter.y1 == inter.y0
+	if wZero && hZero {
+		for idx := range occs.len() {
+			o := occs.at(idx)
+			if inter.x0 >= o.x0 && inter.x0 < o.x1 && inter.y0 >= o.y0 && inter.y0 < o.y1 {
+				return false
+			}
+		}
+		return true
+	}
+	var segsBuf [8]interval64
+	segs := segsBuf[:0]
+	if wZero {
+		for idx := range occs.len() {
+			o := occs.at(idx)
+			if inter.x0 >= o.x0 && inter.x0 < o.x1 && o.y1 > inter.y0 && o.y0 < inter.y1 {
+				segs = append(segs, interval64{lo: max(o.y0, inter.y0), hi: min(o.y1, inter.y1)})
+			}
+		}
+		return !intervalCovered(inter.y0, inter.y1, segs)
+	}
+	for idx := range occs.len() {
+		o := occs.at(idx)
+		if inter.y0 >= o.y0 && inter.y0 < o.y1 && o.x1 > inter.x0 && o.x0 < inter.x1 {
+			segs = append(segs, interval64{lo: max(o.x0, inter.x0), hi: min(o.x1, inter.x1)})
+		}
+	}
+	return !intervalCovered(inter.x0, inter.x1, segs)
+}
+
+func occludedUnionArea(inter rect64, occs *pinnedOccluderSet) float64 {
+	var clippedBuf [8]rect64
+	clipped := clippedBuf[:0]
+	var xsBuf [16]float64
+	xs := xsBuf[:0]
+	for idx := range occs.len() {
+		o := occs.at(idx)
+		c, ok := intersectRect64(inter, o, false)
+		if !ok {
+			continue
+		}
+		clipped = append(clipped, c)
+		xs = append(xs, c.x0, c.x1)
+	}
+	if len(clipped) == 0 {
+		return 0
+	}
+	slices.Sort(xs)
+	var ysBuf [8]interval64
+	var total float64
+	for i := 0; i+1 < len(xs); i++ {
+		x0, x1 := xs[i], xs[i+1]
+		if !(x1 > x0) {
+			continue
+		}
+		ys := ysBuf[:0]
+		for _, c := range clipped {
+			if c.x0 <= x0 && c.x1 >= x1 {
+				ys = append(ys, interval64{lo: c.y0, hi: c.y1})
+			}
+		}
+		if len(ys) == 0 {
+			continue
+		}
+		total += (x1 - x0) * mergedIntervalLength(ys)
+	}
+	return total
+}
+
+func mergedIntervalLength(segs []interval64) float64 {
+	slices.SortFunc(segs, func(a, b interval64) int {
+		return cmp.Compare(a.lo, b.lo)
+	})
+	curLo, curHi := segs[0].lo, segs[0].hi
+	var sum float64
+	for _, seg := range segs[1:] {
+		if seg.lo > curHi {
+			sum += curHi - curLo
+			curLo, curHi = seg.lo, seg.hi
+		} else if seg.hi > curHi {
+			curHi = seg.hi
+		}
+	}
+	return sum + (curHi - curLo)
+}
+
+func finalizeVisibilityWithOccluders(
+	elem64 rect64,
+	elemArea float64,
+	isSentinel bool,
+	hasStaticClip bool,
+	staticClip rect64,
+	eff rect64,
+	threshold float32,
+	occs *pinnedOccluderSet,
+) VisibilityInfo {
+	if occs.len() == 0 {
+		return finalizeVisibilityIntersection(elem64, elemArea, isSentinel, hasStaticClip, staticClip, eff, threshold)
+	}
+	cur := elem64
+	if hasStaticClip {
+		var ok bool
+		cur, ok = intersectRect64(cur, staticClip, isSentinel)
+		if !ok {
+			return VisibilityInfo{}
+		}
+	}
+	inter, ok := intersectRect64(cur, eff, isSentinel)
+	if !ok {
+		return VisibilityInfo{}
+	}
+	if isSentinel {
+		if !sentinelSurvivesOccluders(inter, occs) {
+			return VisibilityInfo{}
+		}
+		return VisibilityInfo{Visible: true, Ratio: 1}
+	}
+	interArea := (inter.x1 - inter.x0) * (inter.y1 - inter.y0)
+	visArea := interArea - occludedUnionArea(inter, occs)
+	if !(visArea > 0) || !isFinite64(visArea) {
+		return VisibilityInfo{}
+	}
+	rawRatio := min(max(visArea/elemArea, 0), 1)
+	ratio := float32(rawRatio)
+	if threshold == 0 {
+		return VisibilityInfo{Visible: true, Ratio: ratio}
+	}
+	if threshold >= 1 {
+		return VisibilityInfo{Visible: rawRatio+fullThresholdTolerance >= 1, Ratio: ratio}
+	}
+	return VisibilityInfo{Visible: ratio >= threshold, Ratio: ratio}
+}
+
+// --- A11y / Semantics Sticky Coordinate Projection (D4663 #S11) ---
+
+func pinnedRowWindowShift(tree *treeStore, row *RenderNode, anc semAncCtx) (shiftX, shiftY float32) {
+	if anc.hasPinnedProj {
+		return anc.pinnedShiftX, anc.pinnedShiftY
+	}
+	var scale float32 = 1
+	if tree != nil {
+		scale = normalizeScale(tree.presentedScale)
+	}
+	for cur := row.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagScrollable == 0 {
+			continue
+		}
+		if sc := cur.scrollCold(); sc != nil {
+			sh := sc.presentedScrollShift(scale)
+			shiftX -= sh.X
+			shiftY -= sh.Y
+		}
+	}
+	return normFiniteZero(shiftX), normFiniteZero(shiftY)
+}
+
+func semNodeProjectedBounds(tree *treeStore, n *RenderNode, anc semAncCtx) Rect {
+	if !anc.hasPinnedProj && n.kind != kindPinnedRow {
+		return n.bounds
+	}
+	return shiftRectToWindowCoords(tree, n, n.bounds)
+}
+
+func (p *framePipeline) markPinnedSemanticsDirtyForScroll() {
+	if p == nil || p.verifyOnly || p.tree == nil || len(p.tree.pinnedRowIDs) == 0 {
+		return
+	}
+	scale := normalizeScale(p.tree.presentedScale)
+	scaleChanged := p.lastPinnedSemScale != 0 && p.lastPinnedSemScale != scale
+	p.lastPinnedSemScale = scale
+	if !scaleChanged && len(p.dirtyScrollPrev) == 0 {
+		return
+	}
+	if scaleChanged {
+		for _, id := range p.tree.pinnedRowIDs {
+			row := p.tree.arena.resolve(id)
+			if row != nil && row.flags&(flagDead|flagHidden) == 0 && row.kind == kindPinnedRow {
+				markPinnedSubtreeSemanticsDirty(p.tree, row)
+			}
+		}
+		return
+	}
+	for _, scrollID := range p.dirtyScrollPrev {
+		scrollNode := p.tree.arena.resolve(scrollID)
+		if scrollNode == nil || scrollNode.flags&flagDead != 0 {
+			continue
+		}
+		for _, rowID := range p.tree.pinnedRowIDs {
+			row := p.tree.arena.resolve(rowID)
+			if row == nil || row.flags&(flagDead|flagHidden) != 0 || row.kind != kindPinnedRow {
+				continue
+			}
+			if isStrictAncestorOf(scrollNode, row) {
+				p.tree.markDirty(row, dirtySemantics)
+			} else if isStrictAncestorOf(row, scrollNode) {
+				p.tree.markDirty(scrollNode, dirtySemantics)
+			}
+		}
+	}
+}
+
+func markPinnedSubtreeSemanticsDirty(t *treeStore, n *RenderNode) {
+	if isPinnedWalkSkipped(n) {
+		return
+	}
+	t.markDirty(n, dirtySemantics)
+	for _, ch := range n.children {
+		markPinnedSubtreeSemanticsDirty(t, ch)
+	}
 }

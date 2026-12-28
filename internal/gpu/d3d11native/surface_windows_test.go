@@ -46,18 +46,20 @@ type fakeSurfaceRig struct {
 	fakeTexs  map[uintptr]int
 	realTexs  map[uintptr]bool
 
-	releaseOrder  []fakeReleaseEvent
-	createCalls   int
-	mwaCalls      int
-	resizeCalls   int
-	presentCalls  int
-	testCalls     int
-	getBufCalls   int
-	waitCalls     int
-	lastUsage     uint32
-	lastResizeW   uint32
-	lastResizeH   uint32
-	lastResizeFmt uint32
+	releaseOrder       []fakeReleaseEvent
+	createCalls        int
+	mwaCalls           int
+	resizeCalls        int
+	presentCalls       int
+	testCalls          int
+	getBufCalls        int
+	waitCalls          int
+	lastUsage          uint32
+	lastCreateBufCount uint32
+	lastResizeBufCount uint32
+	lastResizeW        uint32
+	lastResizeH        uint32
+	lastResizeFmt      uint32
 
 	useRealBackbuf   bool
 	d3dDev           uintptr
@@ -169,6 +171,10 @@ func (r *fakeSurfaceRig) hooks(extra *testRuntimeHooks) *testRuntimeHooks {
 		r.mu.Lock()
 		r.createCalls++
 		r.lastUsage = desc.BufferUsage
+		r.lastCreateBufCount = desc.BufferCount
+		if desc.BufferCount != 3 {
+			r.onWaitErr.Store("CreateSwapChainForHwnd BufferCount must be 3")
+		}
 		cb := r.onCreate
 		r.mu.Unlock()
 		if cb != nil {
@@ -218,7 +224,11 @@ func (r *fakeSurfaceRig) hooks(extra *testRuntimeHooks) *testRuntimeHooks {
 	h.resizeBuffers = func(sc uintptr, count, w, ht, fmt, flags uint32) uint32 {
 		r.mu.Lock()
 		r.resizeCalls++
+		r.lastResizeBufCount = count
 		r.lastResizeW, r.lastResizeH, r.lastResizeFmt = w, ht, fmt
+		if count != 3 {
+			r.onWaitErr.Store("ResizeBuffers bufferCount must be 3")
+		}
 		cb := r.onResize
 		r.mu.Unlock()
 		if cb != nil {
@@ -901,6 +911,14 @@ func TestD3D11SurfaceUnitUsageRebuildResizeDrainFaultedAndIsolation(t *testing.T
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
 		var gate atomic.Bool
+		var relOnce sync.Once
+		openGate := func() {
+			relOnce.Do(func() {
+				gate.Store(false)
+				close(release)
+			})
+		}
+		defer openGate()
 		var fenceEv atomic.Uintptr
 		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(&testRuntimeHooks{
 			fenceSetEvent: func(fence uintptr, val uint64, ev uintptr) uint32 {
@@ -959,8 +977,7 @@ func TestD3D11SurfaceUnitUsageRebuildResizeDrainFaultedAndIsolation(t *testing.T
 		if dev.Fault() == nil {
 			t.Fatal("expected WriteTexture rejection while bundle is retiring for resize")
 		}
-		gate.Store(false)
-		close(release)
+		openGate()
 		<-resizeDone
 		dev.ReleaseTextureView(vw)
 		dev.ReleaseCommandBuffer(cmd)
@@ -1277,6 +1294,14 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
 		var gate atomic.Bool
+		var relOnce sync.Once
+		openGate := func() {
+			relOnce.Do(func() {
+				gate.Store(false)
+				close(release)
+			})
+		}
+		defer openGate()
 		var fenceEv atomic.Uintptr
 		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(&testRuntimeHooks{
 			fenceSetEvent: func(fence uintptr, val uint64, ev uintptr) uint32 {
@@ -1336,18 +1361,18 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 		}()
 		// Neither ReleaseSurface nor Close may release in-flight backbuffers/swapchain
 		// before the GPU fence advances (P0-3).
+		waitForCloseDraining(t, dev)
 		select {
 		case <-relDone:
 			t.Fatal("ReleaseSurface returned before in-flight GPU work drained")
 		case <-closeDone:
 			t.Fatal("Close returned before in-flight GPU work drained")
-		case <-time.After(30 * time.Millisecond):
+		default:
 		}
 		if rig.hasAnyRelease() {
 			t.Fatalf("premature swapchain/backbuffer release while GPU work in flight: %v", rig.releaseOrder)
 		}
-		gate.Store(false)
-		close(release)
+		openGate()
 		select {
 		case <-relDone:
 		case <-time.After(2 * time.Second):
@@ -1437,6 +1462,14 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 			t.Run(mode, func(t *testing.T) {
 				rig := newFakeSurfaceRig()
 				entered, release, gate, gateHooks := makeInFlightFenceGate(nil)
+				var relOnce sync.Once
+				openGate := func() {
+					relOnce.Do(func() {
+						gate.Store(false)
+						close(release)
+					})
+				}
+				defer openGate()
 				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(gateHooks))
 				rig.attachDevice(dev)
 				rig.useRealBackbuf = true
@@ -1483,13 +1516,12 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 				}
 				if mode == "double_unconfigure_plus_close" {
 					go func() { dev.Close(); close(doneClose) }()
-					waitForCloseState(t, dev, deviceClosingDraining)
+					waitForCloseDraining(t, dev)
 					if rig.hasAnyRelease() {
 						t.Fatalf("premature release before fence completed: %v", rig.releaseOrder)
 					}
 				}
-				gate.Store(false)
-				close(release)
+				openGate()
 				<-done1
 				<-done2
 				if mode == "double_unconfigure_plus_close" {
@@ -1524,6 +1556,14 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				rig := newFakeSurfaceRig()
 				entered, release, gate, gateHooks := makeInFlightFenceGate(nil)
+				var relOnce sync.Once
+				openGate := func() {
+					relOnce.Do(func() {
+						gate.Store(false)
+						close(release)
+					})
+				}
+				defer openGate()
 				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(gateHooks))
 				rig.attachDevice(dev)
 				rig.useRealBackbuf = true
@@ -1559,7 +1599,7 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 				closeDone := make(chan struct{})
 				if closeFirst {
 					go func() { dev.Close(); close(closeDone) }()
-					waitForCloseState(t, dev, deviceClosingDraining)
+					waitForCloseDraining(t, dev)
 					close(unblockPresent)
 				} else {
 					close(unblockPresent)
@@ -1578,13 +1618,12 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 						time.Sleep(time.Millisecond)
 					}
 					go func() { dev.Close(); close(closeDone) }()
-					waitForCloseState(t, dev, deviceClosingDraining)
+					waitForCloseDraining(t, dev)
 				}
 				if rig.hasAnyRelease() {
 					t.Fatalf("premature release while GPU fence still blocked: %v", rig.releaseOrder)
 				}
-				gate.Store(false)
-				close(release)
+				openGate()
 				<-presDone
 				<-closeDone
 				dev.ReleaseTextureView(vw)
@@ -1966,13 +2005,140 @@ func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
 	})
 }
 
-func waitForCloseState(t *testing.T, dev *Device, want deviceCloseState) {
+func waitForCloseDraining(t *testing.T, dev *Device) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for dev.closeState.Load() != uint32(want) {
+	for dev.closeState.Load() != uint32(deviceClosingDraining) {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for closeState=%d (got %d)", want, dev.closeState.Load())
+			t.Fatalf("timed out waiting for closeState=deviceClosingDraining (got %d)", dev.closeState.Load())
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitForCompletedSeq(t *testing.T, dev *Device, want uint64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for dev.CompletedSeq() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for CompletedSeq >= %d (got %d)", want, dev.CompletedSeq())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestD3D11SurfaceR3WriteTextureFenceAndBufferCount(t *testing.T) {
+	for _, skipPresent := range []bool{false, true} {
+		name := "present_loop"
+		if skipPresent {
+			name = "skip_present_loop"
+		}
+		t.Run(name, func(t *testing.T) {
+			rig := newFakeSurfaceRig()
+			rig.strictUnlocked = true
+			rig.useRealBackbuf = true
+			dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
+			rig.attachDevice(dev)
+			s, err := dev.CreateSurface(platformTarget(fakeHWND1))
+			if err != nil {
+				t.Fatalf("CreateSurface: %v", err)
+			}
+			dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+			dev.ConfigureSurface(s, defaultSurfaceCfg(96, 64))
+			rig.mu.Lock()
+			createBC, resizeBC := rig.lastCreateBufCount, rig.lastResizeBufCount
+			rig.mu.Unlock()
+			if createBC != 3 || resizeBC != 3 {
+				t.Fatalf("expected BufferCount=3 for create and resize, got create=%d resize=%d", createBC, resizeBC)
+			}
+
+			pixel := []byte{0x11, 0x22, 0x33, 0xFF}
+			const frames = 12
+			startSeq := dev.waiter.lastSubmittedSeq.Load()
+			for i := range frames {
+				tx, st := dev.CurrentTexture(s)
+				if st != webgpu.SurfaceStatusOptimal || tx == 0 {
+					t.Fatalf("frame %d CurrentTexture = (%d, %v), want Optimal", i, tx, st)
+				}
+				vw := dev.CreateTextureView(tx)
+				if vw == 0 || dev.Fault() != nil {
+					t.Fatalf("frame %d CreateTextureView failed: vw=%d fault=%v", i, vw, dev.Fault())
+				}
+				prevSeq := dev.waiter.lastSubmittedSeq.Load()
+				dev.WriteTexture(
+					webgpu.TextureCopy{Texture: tx},
+					pixel,
+					webgpu.TextureDataLayout{BytesPerRow: 4},
+					webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+				)
+				if skipPresent {
+					dev.ReleaseTexture(tx)
+					dev.ReleaseTextureView(vw)
+				} else {
+					if pst := dev.Present(s); pst != webgpu.SurfaceStatusOptimal {
+						t.Fatalf("frame %d Present = %v, want Optimal", i, pst)
+					}
+					dev.ReleaseTextureView(vw)
+				}
+				dev.mu.Lock()
+				pubSeq := dev.waiter.lastSubmittedSeq.Load()
+				imm := dev.immediatePending
+				dev.mu.Unlock()
+				if pubSeq != prevSeq+1 || imm {
+					t.Fatalf("frame %d expected immediate fence publish seq=%d immediatePending=false, got seq=%d imm=%v", i, prevSeq+1, pubSeq, imm)
+				}
+				waitForCompletedSeq(t, dev, pubSeq)
+				dev.mu.Lock()
+				deferred := len(dev.inFlight.deferred)
+				dev.mu.Unlock()
+				if deferred > 3 {
+					t.Fatalf("frame %d deferred swapchain COMs grew to %d, want <= 3", i, deferred)
+				}
+			}
+			// Burst loop without intermediate waits: verify sequences still advance via waiter.
+			burstStart := dev.waiter.lastSubmittedSeq.Load()
+			for i := range frames {
+				tx, st := dev.CurrentTexture(s)
+				if st != webgpu.SurfaceStatusOptimal || tx == 0 {
+					t.Fatalf("burst %d CurrentTexture = (%d, %v), want Optimal", i, tx, st)
+				}
+				dev.WriteTexture(
+					webgpu.TextureCopy{Texture: tx},
+					pixel,
+					webgpu.TextureDataLayout{BytesPerRow: 4},
+					webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+				)
+				if skipPresent {
+					dev.ReleaseTexture(tx)
+				} else if pst := dev.Present(s); pst != webgpu.SurfaceStatusOptimal {
+					t.Fatalf("burst %d Present = %v, want Optimal", i, pst)
+				}
+			}
+			waitForCompletedSeq(t, dev, burstStart+frames)
+			if dev.CompletedSeq() < startSeq+2*frames {
+				t.Fatalf("CompletedSeq = %d, want >= %d", dev.CompletedSeq(), startSeq+2*frames)
+			}
+			// Acquiring one more frame reaps all prior completed deferred backbuffers.
+			tx, st := dev.CurrentTexture(s)
+			if st != webgpu.SurfaceStatusOptimal || tx == 0 {
+				t.Fatalf("drain CurrentTexture = (%d, %v), want Optimal", tx, st)
+			}
+			dev.mu.Lock()
+			afterReap := len(dev.inFlight.deferred)
+			dev.mu.Unlock()
+			if afterReap != 0 {
+				t.Fatalf("expected all completed deferred COMs reaped, got %d", afterReap)
+			}
+			dev.ReleaseTexture(tx)
+			dev.ReleaseSurface(s)
+			dev.mu.Lock()
+			afterRelease := len(dev.inFlight.deferred)
+			dev.mu.Unlock()
+			if afterRelease != 0 {
+				t.Fatalf("deferred after ReleaseSurface = %d, want 0", afterRelease)
+			}
+			dev.Close()
+			rig.assertZeroLeaks(t)
+		})
 	}
 }

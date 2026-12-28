@@ -21,7 +21,7 @@ const (
 	dxgiSwapChainFlagWaitableObject uint32 = 0x40
 	dxgiMWANoAltEnter               uint32 = 0x2
 	dxgiPresentTest                 uint32 = 0x1
-	dxgiSwapChainBufferCount        uint32 = 2
+	dxgiSwapChainBufferCount        uint32 = 3
 	dxgiMaxFrameLatency             uint32 = 1
 
 	allowedSurfaceUsage = webgpu.TextureUsageCopySource |
@@ -252,6 +252,12 @@ func (d *Device) detachCurrentTexLocked(s *surfaceRes) {
 			v.swapchain = nil
 		}
 		clear(b.views)
+	}
+	// Publish a fence for standalone WriteTexture uploads targeting this backbuffer
+	// so deferred COM cleanup advances without requiring a subsequent Submit.
+	if b != nil && d.immediatePending && tex.lastSubmitSeq > d.waiter.lastSubmittedSeq.Load() &&
+		d.closeState.Load() == uint32(deviceOpen) && !d.DeviceLost() && !d.waiter.waiterFaulted.Load() {
+		_, _, _ = d.signalFenceAsyncLocked()
 	}
 }
 

@@ -648,6 +648,8 @@ func (d *Device) reapCompletedLocked() {
 	}
 }
 
+// Close extracts and releases all owner != nil swapchain entries outside d.mu
+// before finishCloseLocked calls drainAllDeferredCOMLocked.
 func (d *Device) drainAllDeferredCOMLocked() {
 	list := d.inFlight.deferred
 	d.inFlight.deferred = nil

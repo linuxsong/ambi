@@ -946,6 +946,9 @@ func (d *Device) ReleaseTexture(h webgpu.Texture) {
 	d.mu.Unlock()
 }
 
+// ReleaseTextureView delegates to releaseHandle; swapchain-owned view COM
+// pointers are reaped outside d.mu at frame/surface boundaries (Present,
+// next CurrentTexture, surface reconfiguration/teardown, or Close).
 func (d *Device) ReleaseTextureView(h webgpu.TextureView)         { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseSampler(h webgpu.Sampler)                 { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule)       { d.releaseHandle(uint64(h)) }

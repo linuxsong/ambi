@@ -1,0 +1,1606 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"image"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+type mockProcessNamePlatform struct {
+	platform.Platform
+	name string
+}
+
+func (p *mockProcessNamePlatform) ProcessName() string { return p.name }
+
+type mockAgentOffscreenRasterizer struct {
+	img         *image.RGBA
+	err         error
+	calls       int
+	lastScene   any
+	closedCount int
+}
+
+func (m *mockAgentOffscreenRasterizer) RenderImage(sc any, _ any) (*image.RGBA, error) {
+	m.calls++
+	m.lastScene = sc
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.img != nil {
+		return m.img, nil
+	}
+	return image.NewRGBA(image.Rect(0, 0, 8, 8)), nil
+}
+
+func (m *mockAgentOffscreenRasterizer) ReleaseImages([]uint64) {}
+
+func (m *mockAgentOffscreenRasterizer) Close() {
+	m.closedCount++
+}
+
+func findAgentSnap(root *corebridge.AgentNodeSnapshot, id string) *corebridge.AgentNodeSnapshot {
+	if root == nil {
+		return nil
+	}
+	if root.ID == id {
+		return root
+	}
+	for _, child := range root.Children {
+		if found := findAgentSnap(child, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestObserveNodeActionsQ9ResolveActionAuthority(t *testing.T) {
+	// 1. AppName() reads Identity().Name, falls back to platform.ProcessName(app.plat), and handles nil.
+	if got := (*appBridgeHandle)(nil).AppName(); got == "" {
+		t.Fatal("nil bridge AppName() must fall back to non-empty process name")
+	}
+	platApp := newInitializedApp()
+	defer platApp.closeApp()
+	platApp.plat = &mockProcessNamePlatform{name: "PlatformProcName"}
+	platRT := platApp.newBridgeHandle().(corebridge.AgentRuntime)
+	if got := platRT.AppName(); got != "PlatformProcName" {
+		t.Fatalf("AppName fallback = %q, want PlatformProcName", got)
+	}
+	if maxCap, hiddenCap := (*appBridgeHandle)(nil).AgentCapabilities(); maxCap != corebridge.AgentCapRead || hiddenCap != corebridge.AgentCapRead {
+		t.Fatalf("nil AgentCapabilities = (%d, %d), want (Read, Read)", maxCap, hiddenCap)
+	}
+	if (*appBridgeHandle)(nil).AgentWindows() != nil || (*appBridgeHandle)(nil).AgentWindow("") != nil {
+		t.Fatal("nil bridge windows must be nil")
+	}
+
+	hcID := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:     Div(),
+		Identity: corebridge.AppIdentityDTO{ID: "com.ambi.agent", Name: "IdentityAppName", Version: "1.0"},
+	})
+	defer hcID.Close()
+	idRT := hcID.app.newBridgeHandle().(corebridge.AgentRuntime)
+	if got := idRT.AppName(); got != "IdentityAppName" {
+		t.Fatalf("AppName from Identity = %q, want IdentityAppName", got)
+	}
+
+	// 2. Full Observe projection (42 wire fields + 2 provenance flags + #38b relation filtering + Q9 actions).
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+
+	readAct := NewAction("doc.read", Read)
+	interactAct := NewAction("doc.edit", Interact)
+	mutateAct := NewAction("doc.save", Mutate)
+	sensitiveAct := NewAction("doc.secret", Sensitive)
+	conflictWinAct := NewAction("doc.conflict", Read)
+	conflictRegAct := NewAction("doc.conflict", Read)
+	app.RegisterActions(conflictRegAct)
+
+	pubLabelRef := NewRef()
+	anonLabelRef := NewRef()
+	privLabelRef := NewRef()
+	privDescRef := NewRef()
+	focusRef := NewRef()
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:   app,
+		Title: "Observe Win",
+		Root: Column(
+			Text("Public Label").ID("pub-lbl").Ref(pubLabelRef),
+			Text("Anon Label").Ref(anonLabelRef),
+			Text("Secret Label").ID("priv-lbl").Private().Ref(privLabelRef),
+			Text("Secret Desc").Private().Ref(privDescRef),
+			WithSemantics(NewSemantics().
+				Role(RoleSlider).
+				Value("42").
+				ValueText("forty two").
+				Placeholder("hint").
+				Range(0, 100).
+				Checked(TriStateMixed).
+				Expanded(true).
+				HasPopup(PopupListbox).
+				Multiselectable(true).
+				Count(10).
+				RowCount(5).
+				ColumnCount(2).
+				RowIndex(1).
+				ColumnIndex(0).
+				Index(3).
+				Level(2).
+				Required(true).
+				Invalid(true).
+				Orientation(OrientationHorizontal).
+				SortDirection(SortAscending).
+				Live(LivePolite).
+				LiveAtomic(true).
+				Selected(true).
+				Modal(true).
+				Options([]string{"optA", "optB"}).
+				LabelledBy(pubLabelRef, anonLabelRef).
+				DescribedBy(privDescRef).
+				OnActivate(func(*Cx) {}).
+				OnSetValue(func(*Cx, string) {}).
+				OnIncrement(func(*Cx) {}).
+				OnDecrement(func(*Cx) {}).
+				OnExpand(func(*Cx, bool) {}).
+				OnSelect(func(*Cx, bool) {}).
+				Build(),
+				Div().ID("full-node").Ref(focusRef).Focusable(true).
+					On(readAct.Handle(func(*Cx) error { return nil })).
+					On(interactAct.Handle(func(*Cx) error { return nil })).
+					On(mutateAct.Handle(func(*Cx) error { return nil })).
+					On(sensitiveAct.Handle(func(*Cx) error { return nil })).
+					On(conflictWinAct.Handle(func(*Cx) error { return nil })).
+					OnContextMenu(func(*Cx, ContextMenuEvent) bool { return true }),
+			),
+			WithSemantics(NewSemantics().
+				Role(RoleGroup).
+				LabelledBy(privLabelRef).
+				DescribedBy(privDescRef).
+				Options([]string{}).
+				Build(),
+				Div().ID("derived-priv"),
+			),
+			WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateTrue).Build(), Div().ID("checked-true")),
+			WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateFalse).Build(), Div().ID("checked-false")),
+			Rich(Span("hello "), Span("code").SemanticRole(SpanRoleCode)).ID("rich-node"),
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(),
+				Div().ID("disabled-node").Disabled(true).
+					On(readAct.Handle(func(*Cx) error { return nil })),
+			),
+		),
+	})
+	defer hc.Close()
+
+	hc.Focus(uint64(focusRef.NodeID()))
+	hc.Settle()
+
+	rt := app.newBridgeHandle().(corebridge.AgentRuntime)
+	if maxCap, hiddenCap := rt.AgentCapabilities(); maxCap != corebridge.AgentCapSensitive || hiddenCap != corebridge.AgentCapRead {
+		t.Fatalf("live AgentCapabilities = (%d, %d), want (Sensitive, Read)", maxCap, hiddenCap)
+	}
+	wins := rt.AgentWindows()
+	if len(wins) != 1 || wins[0].Title != "Observe Win" || !wins[0].HasPresented {
+		t.Fatalf("AgentWindows = %+v", wins)
+	}
+	if blocker, blocked := rt.AgentAppModalBlocker(); blocked || blocker != "" {
+		t.Fatalf("AgentAppModalBlocker = (%q, %v), want empty/false", blocker, blocked)
+	}
+	aw := rt.AgentWindow("")
+	if aw == nil || aw.Info().ID != wins[0].ID {
+		t.Fatalf("AgentWindow(\"\") = %v, want %s", aw, wins[0].ID)
+	}
+	if rt.AgentWindow(wins[0].ID) == nil || rt.AgentWindow("w999999") != nil {
+		t.Fatal("AgentWindow by ID lookup mismatch")
+	}
+	if msg := aw.NoElementMessage(""); msg == "" {
+		t.Fatal("NoElementMessage empty id must be non-empty")
+	}
+	if msg := aw.NoElementMessage("missing-x"); !strings.Contains(msg, "missing-x") {
+		t.Fatalf("NoElementMessage = %q", msg)
+	}
+
+	snapMutate, aerr := aw.Observe(true, corebridge.AgentCapMutate)
+	if aerr != nil || snapMutate.Tree == nil {
+		t.Fatalf("Observe(redact=true, Mutate) err=%v snap=%+v", aerr, snapMutate)
+	}
+	if snapMutate.Focus != "full-node" || snapMutate.Window != wins[0].ID || snapMutate.Rev == 0 || snapMutate.Frame == 0 {
+		t.Fatalf("Observe meta = %+v", snapMutate)
+	}
+
+	full := findAgentSnap(snapMutate.Tree, "full-node")
+	if full == nil {
+		t.Fatal("missing full-node in snapshot")
+	}
+	if full.Role != "slider" || full.Value != "42" || full.ValueText != "forty two" || full.Placeholder != "hint" {
+		t.Fatalf("basic fields mismatch: %+v", full)
+	}
+	if full.Min == nil || *full.Min != 0 || full.Max == nil || *full.Max != 100 {
+		t.Fatalf("range mismatch: min=%v max=%v", full.Min, full.Max)
+	}
+	if full.Checked == nil || *full.Checked || !full.Mixed {
+		t.Fatalf("TriStateMixed projection mismatch: checked=%v mixed=%v", full.Checked, full.Mixed)
+	}
+	if full.Expanded == nil || !*full.Expanded || full.HasPopup != "listbox" || !full.Multiselectable {
+		t.Fatalf("expanded/popup/multi mismatch: %+v", full)
+	}
+	if full.Count == nil || *full.Count != 10 || full.RowCount == nil || *full.RowCount != 5 ||
+		full.ColumnCount == nil || *full.ColumnCount != 2 || full.RowIndex == nil || *full.RowIndex != 1 ||
+		full.ColumnIndex == nil || *full.ColumnIndex != 0 || full.Index == nil || *full.Index != 3 || full.Level != 2 {
+		t.Fatalf("coords/level mismatch: %+v", full)
+	}
+	if !full.Required || !full.Invalid || full.Orientation != "horizontal" || full.SortDirection != "ascending" ||
+		full.Live != "polite" || !full.LiveAtomic || !full.Focused || !full.Selected || !full.Modal {
+		t.Fatalf("flags/enums mismatch: %+v", full)
+	}
+	if !slices.Equal(full.Options, []string{"optA", "optB"}) {
+		t.Fatalf("Options = %v, want [optA optB]", full.Options)
+	}
+	// #38b D4478: LabelledBy filters out anonLabelRef, keeping only pub-lbl; DescribedBy filters out anonymous privDescRef.
+	if !slices.Equal(full.LabelledBy, []string{"pub-lbl"}) {
+		t.Fatalf("LabelledBy = %v, want [pub-lbl]", full.LabelledBy)
+	}
+	if len(full.DescribedBy) != 0 {
+		t.Fatalf("DescribedBy = %v, want empty (anonymous target filtered)", full.DescribedBy)
+	}
+	// D4663 #G3 + Q9: increment/decrement/scroll_to excluded; doc.conflict excluded (wrong meta); doc.secret excluded (> Mutate).
+	for _, forbidden := range []string{"increment", "decrement", "scroll_to", "doc.conflict", "doc.secret"} {
+		if slices.Contains(full.Actions, forbidden) {
+			t.Fatalf("Node.Actions must not contain %q, got %v", forbidden, full.Actions)
+		}
+	}
+	for _, wantAct := range []string{"activate", "focus", "set_value", "expand", "collapse", "context_menu", "select", "doc.edit", "doc.read", "doc.save"} {
+		if !slices.Contains(full.Actions, wantAct) {
+			t.Fatalf("Node.Actions missing %q, got %v", wantAct, full.Actions)
+		}
+	}
+	// Disabled node exposes no live named actions.
+	if dis := findAgentSnap(snapMutate.Tree, "disabled-node"); dis == nil || len(dis.Actions) != 0 {
+		t.Fatalf("disabled node actions = %v, want empty", dis)
+	}
+	// Checked true/false projections.
+	if ct := findAgentSnap(snapMutate.Tree, "checked-true"); ct == nil || ct.Checked == nil || !*ct.Checked || ct.Mixed {
+		t.Fatalf("checked-true = %+v", ct)
+	}
+	if cf := findAgentSnap(snapMutate.Tree, "checked-false"); cf == nil || cf.Checked == nil || *cf.Checked || cf.Mixed {
+		t.Fatalf("checked-false = %+v", cf)
+	}
+	// InlineSemantics projection.
+	if rich := findAgentSnap(snapMutate.Tree, "rich-node"); rich == nil || len(rich.InlineSemantics) != 1 || rich.InlineSemantics[0].Role != "code" {
+		t.Fatalf("rich-node InlineSemantics = %+v", rich)
+	}
+	// Derived private provenance flags & redaction + non-nil empty Options preserved on non-private node.
+	dpRedacted := findAgentSnap(snapMutate.Tree, "derived-priv")
+	if dpRedacted == nil || !dpRedacted.LabelDerivedPrivate || !dpRedacted.DescriptionDerivedPrivate ||
+		dpRedacted.Label != "" || dpRedacted.Description != "" || dpRedacted.Options == nil || len(dpRedacted.Options) != 0 {
+		t.Fatalf("derived-priv redacted = %+v", dpRedacted)
+	}
+	// Unredacted Sensitive observe includes doc.secret and unredacted derived private text.
+	snapSens, aerr := aw.Observe(false, corebridge.AgentCapSensitive)
+	if aerr != nil {
+		t.Fatalf("Observe(Sensitive) err=%v", aerr)
+	}
+	if fullSens := findAgentSnap(snapSens.Tree, "full-node"); fullSens == nil || !slices.Contains(fullSens.Actions, "doc.secret") {
+		t.Fatalf("Sensitive Observe missing doc.secret: %+v", fullSens)
+	}
+	if dpSens := findAgentSnap(snapSens.Tree, "derived-priv"); dpSens == nil || dpSens.Label != "Secret Label" || dpSens.Description != "Secret Desc" {
+		t.Fatalf("Sensitive Observe derived-priv = %+v", dpSens)
+	}
+
+	// 3. AgentWindow("") falls back to unpresented live window when no presented window exists.
+	unpresApp := newInitializedApp()
+	defer unpresApp.closeApp()
+	unpresWin := &Window{id: nextWindowID.Add(1), app: unpresApp, pipeline: newFramePipeline(newTreeStore(unpresApp), nil)}
+	unpresApp.windows = append(unpresApp.windows, unpresWin)
+	unpresRT := unpresApp.newBridgeHandle().(corebridge.AgentRuntime)
+	gotUnpres := unpresRT.AgentWindow("")
+	if gotUnpres == nil || gotUnpres.Info().HasPresented {
+		t.Fatalf("unpresented fallback = %+v", gotUnpres)
+	}
+	if _, obsErr := gotUnpres.Observe(true, corebridge.AgentCapRead); obsErr == nil || obsErr.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("Observe on unpresented window = %+v, want not_found", obsErr)
+	}
+}
+
+func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+
+	activated := 0
+	toggled := 0
+	expandedLog := []bool{}
+	selectedLog := []bool{}
+	ctxMenuCount := 0
+	expandedState := NewState(false)
+	selectedState := NewState(false)
+	fieldState := NewTextFieldState("hello")
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  200,
+		Height: 120,
+		Root: Func(func(cx *Cx) Element {
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					activated++
+				}).Build(), Div().ID("btn").Focusable(true)),
+				WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateFalse).OnActivate(func(*Cx) {
+					toggled++
+				}).Build(), Div().ID("chk").Focusable(true)),
+				EditableText(EditableTextSpec{State: fieldState}).ID("edit"),
+				WithSemantics(NewSemantics().Secure(true).ReadOnly(true).Build(),
+					EditableText(EditableTextSpec{State: NewTextFieldState("secret")}).ID("sec-ro"),
+				),
+				WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).Busy(true).OnSetValue(func(*Cx, string) {}).Build(),
+					Div().ID("sec-busy"),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Busy(true).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("busy-btn"),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("dis-btn").Disabled(true),
+				),
+				WithSemantics(NewSemantics().
+					Role(RoleButton).
+					Expanded(expandedState.Get(cx)).
+					OnExpand(func(_ *Cx, want bool) {
+						expandedLog = append(expandedLog, want)
+						expandedState.Set(want)
+					}).Build(),
+					Div().ID("disc"),
+				),
+				WithSemantics(NewSemantics().Role(RoleListBox).Multiselectable(true).Build(),
+					Div().ID("multi-list").Child(
+						WithSemantics(NewSemantics().
+							Role(RoleOption).
+							Selected(selectedState.Get(cx)).
+							OnSelect(func(_ *Cx, want bool) {
+								selectedLog = append(selectedLog, want)
+								selectedState.Set(want)
+							}).Build(),
+							Div().ID("item"),
+						),
+					),
+				),
+				Div().ID("ctx-node").OnContextMenu(func(*Cx, ContextMenuEvent) bool {
+					ctxMenuCount++
+					return true
+				}),
+				ScrollView(ScrollViewSpec{Child: Column(
+					Div().Style(NewStyle().Width(100).Height(300).Build()),
+					Div().ID("scroll-target").Style(NewStyle().Width(100).Height(20).Build()),
+				)}).Style(NewStyle().Width(100).Height(40).Build()),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	aw := hc.win.agentWindow()
+	curRev := func() uint64 { return aw.WaitState().SemRev }
+
+	// Reject non-agent ops ("press", "increment", "decrement", "bogus").
+	for _, badOp := range []string{"press", "increment", "decrement", "bogus"} {
+		res := aw.Act(corebridge.AgentActRequest{
+			Rev: curRev(), Target: "btn", Op: badOp, GrantedCap: corebridge.AgentCapSensitive,
+		})
+		if res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+			t.Fatalf("Act(%q) = %+v, want bad_request", badOp, res)
+		}
+	}
+
+	// Error priority checks:
+	// 1) Base cap Denied before BadRequest/Stale.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: 0, Target: "btn", Op: "press", GrantedCap: corebridge.AgentCapRead}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("low base cap = %+v, want denied", res)
+	}
+	// 2) Stale rev before NotFound.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev() + 99, Target: "missing", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrStale {
+		t.Fatalf("stale rev = %+v, want stale", res)
+	}
+	// 3) NotFound for missing target.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "missing", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("missing target = %+v, want not_found", res)
+	}
+	// 4) Disabled before node cap/bad_request.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "dis-btn", Op: "set_value", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("disabled node = %+v, want disabled", res)
+	}
+	// 5) Node cap Denied before Busy/BadRequest (sec-ro is Secure + ReadOnly; sec-busy is Secure + Busy).
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "sec-ro", Op: "set_value", ValueString: "x", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("sec-ro under Mutate = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "sec-busy", Op: "set_value", ValueString: "x", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("sec-busy under Mutate = %+v, want denied", res)
+	}
+	// 6) Busy -> Disabled when capability is satisfied.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "busy-btn", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("busy-btn = %+v, want disabled", res)
+	}
+	// 7) Static validity: set_value requires ValueIsString, unsupported op -> BadRequest.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "edit", Op: "set_value", ValueIsString: false, GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("non-string set_value = %+v, want bad_request", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: curRev(), Target: "btn", Op: "expand", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("unsupported expand on btn = %+v, want bad_request", res)
+	}
+
+	// Execute all 10 supported ops!
+	runOK := func(req corebridge.AgentActRequest) corebridge.AgentExecResult {
+		t.Helper()
+		req.Rev = curRev()
+		req.GrantedCap = corebridge.AgentCapSensitive
+		res := aw.Act(req)
+		if res.Err != nil {
+			t.Fatalf("Act(%s on %s) failed: %+v", req.Op, req.Target, res.Err)
+		}
+		hc.Settle()
+		return res
+	}
+	runOK(corebridge.AgentActRequest{Target: "btn", Op: "activate"})
+	runOK(corebridge.AgentActRequest{Target: "btn", Op: "focus"})
+	runOK(corebridge.AgentActRequest{Target: "chk", Op: "toggle"})
+	runOK(corebridge.AgentActRequest{Target: "edit", Op: "set_value", ValueString: "world", ValueIsString: true})
+	runOK(corebridge.AgentActRequest{Target: "disc", Op: "expand"})
+	runOK(corebridge.AgentActRequest{Target: "disc", Op: "collapse"})
+	runOK(corebridge.AgentActRequest{Target: "item", Op: "select"})
+	runOK(corebridge.AgentActRequest{Target: "item", Op: "deselect"})
+	runOK(corebridge.AgentActRequest{Target: "ctx-node", Op: "context_menu"})
+	scrollRes := runOK(corebridge.AgentActRequest{Target: "scroll-target", Op: "scroll_to"})
+	if scrollRes.NextGen == 0 || !scrollRes.Executed {
+		t.Fatalf("scroll_to inside ScrollView = %+v, want NextGen>0 Executed=true", scrollRes)
+	}
+	if activated != 1 || toggled != 1 || fieldState.PeekText() != "world" ||
+		!slices.Equal(expandedLog, []bool{true, false}) ||
+		!slices.Equal(selectedLog, []bool{true, false}) ||
+		ctxMenuCount != 1 {
+		t.Fatalf("10-op side effects mismatch: act=%d tog=%d text=%q exp=%v sel=%v ctx=%d",
+			activated, toggled, fieldState.PeekText(), expandedLog, selectedLog, ctxMenuCount)
+	}
+
+	// Closed window returns NotFound.
+	hc.Close()
+	if res := aw.Act(corebridge.AgentActRequest{Rev: 1, Target: "btn", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("closed window Act = %+v, want not_found", res)
+	}
+}
+
+func TestAgentActCapCombinationsAndInvokeModalScope(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+
+	mutateAct := NewAction("cap.mutate", Mutate)
+	typedSensAct := NewActionOf[int]("cap.typed_sens", Sensitive)
+	modalAct := NewAction("modal.inside", Interact)
+	outerAct := NewAction("modal.outside", Interact)
+	noHandlerAct := NewAction("modal.unhandled", Interact)
+	showModal := NewState(false)
+	runs := []string{}
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			children := []Element{
+				Div().ID("act-btn").Action(mutateAct).
+					On(mutateAct.Handle(func(*Cx) error { runs = append(runs, "mutate"); return nil })),
+				Div().ID("argcall-btn").Action(typedSensAct.With(7)).
+					On(typedSensAct.Handle(func(_ *Cx, val int) error {
+						if val == 7 {
+							runs = append(runs, "typed7")
+						}
+						return nil
+					})),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).Build(),
+					Div().ID("exp-fallback").Action(mutateAct).
+						On(mutateAct.Handle(func(*Cx) error { runs = append(runs, "exp-fallback"); return nil })),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).OnExpand(func(*Cx, bool) {
+					runs = append(runs, "exp-explicit")
+				}).Build(),
+					Div().ID("exp-explicit").Action(mutateAct),
+				),
+				Div().ID("outer-node").
+					On(outerAct.Handle(func(*Cx) error { runs = append(runs, "outer"); return nil })),
+			}
+			if showModal.Get(cx) {
+				children = append(children, Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(*Cx) Element {
+						return Div().ID("modal-body").
+							On(modalAct.Handle(func(*Cx) error { runs = append(runs, "modal"); return nil })).
+							Child(
+								Div().ID("modal-trigger").Action(noHandlerAct),
+							)
+					},
+				}))
+			}
+			return Column(children...)
+		}),
+	})
+	defer hc.Close()
+
+	aw := hc.win.agentWindow()
+	rev := aw.WaitState().SemRev
+
+	// *Action callCap = Mutate: denied under Interact, allowed under Mutate.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "act-btn", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("act-btn under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "act-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("act-btn under Mutate failed: %+v", res)
+	}
+
+	// ActionOf[T].With(v) (argCall) callCap = Sensitive: denied under Mutate, allowed under Sensitive.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "argcall-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("argcall-btn under Mutate = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "argcall-btn", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err != nil {
+		t.Fatalf("argcall-btn under Sensitive failed: %+v", res)
+	}
+
+	// OpExpand without OnExpand inherits nodeActivateCap (Mutate); with OnExpand requires only Interact.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "exp-fallback", Op: "expand", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("exp-fallback under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "exp-fallback", Op: "expand", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("exp-fallback under Mutate failed: %+v", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "exp-explicit", Op: "expand", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil {
+		t.Fatalf("exp-explicit under Interact failed: %+v", res)
+	}
+
+	// Modal overlay scope checks for Invoke.
+	showModal.Set(true)
+	hc.Frame()
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "modal.outside", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("outer action during modal = %+v, want disabled", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "modal.outside", Target: "outer-node", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("explicit outer target during modal = %+v, want disabled", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "modal.unhandled", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("modal-bound unhandled action = %+v, want not_found", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "modal.inside", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil {
+		t.Fatalf("modal.inside invoke failed: %+v", res)
+	}
+	if !slices.Equal(runs, []string{"mutate", "typed7", "exp-fallback", "exp-explicit", "modal"}) {
+		t.Fatalf("runs = %v", runs)
+	}
+}
+
+func TestAgentActUnifiedSemanticGateAndContextMenu(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	showConsumeOv := NewState(true)
+	btnClicks := 0
+	dismissCount := 0
+	fieldState := NewTextFieldState("abc")
+	var winRef *Window
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			items := []Element{
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					btnClicks++
+				}).Build(), Div().ID("under-btn")),
+				EditableText(EditableTextSpec{
+					State: fieldState,
+					InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
+						if ch.NewText == "bad" {
+							return "", TextSelection{}, false
+						}
+						return ch.NewText, ch.NewSelection, true
+					},
+				}).ID("filtered-edit"),
+				Div().ID("ctx-unconsumed").OnContextMenu(func(*Cx, ContextMenuEvent) bool {
+					return false
+				}),
+				Div().ID("ctx-revoked").OnContextMenu(func(*Cx, ContextMenuEvent) bool {
+					if winRef != nil {
+						winRef.hide()
+					}
+					return false
+				}),
+			}
+			if showConsumeOv.Get(cx) {
+				items = append(items, Overlay(OverlaySpec{
+					Content:               func(*Cx) Element { return Div().ID("ov-content") },
+					DismissOnOutsideClick: true,
+					ConsumeOutsideClick:   true,
+					OnDismiss: func(*Cx) {
+						dismissCount++
+						showConsumeOv.Set(false)
+					},
+				}))
+			}
+			return Column(items...)
+		}),
+	})
+	defer hc.Close()
+	winRef = hc.win
+	aw := hc.win.agentWindow()
+
+	// 1. ConsumeOutsideClick overlay dismisses overlay and returns AgentErrDisabled (semActionBlockedByOverlay).
+	resOv := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "under-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resOv.Err == nil || resOv.Err.Code != corebridge.AgentErrDisabled || dismissCount != 1 || btnClicks != 0 {
+		t.Fatalf("consumeOutsideClick gate = %+v dismiss=%d clicks=%d", resOv, dismissCount, btnClicks)
+	}
+	hc.Frame()
+
+	// 2. InputFilter reject -> AgentErrFailed with Executed=true; invalid UTF-8 -> AgentErrBadRequest.
+	resFilter := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "filtered-edit", Op: "set_value",
+		ValueString: "bad", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resFilter.Err == nil || resFilter.Err.Code != corebridge.AgentErrFailed || !resFilter.Executed {
+		t.Fatalf("filter reject = %+v, want failed+Executed", resFilter)
+	}
+	resInvalidUTF8 := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "filtered-edit", Op: "set_value",
+		ValueString: string([]byte{0xff, 0xfe}), ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resInvalidUTF8.Err == nil || resInvalidUTF8.Err.Code != corebridge.AgentErrBadRequest || resInvalidUTF8.Executed {
+		t.Fatalf("invalid utf8 set_value = %+v, want bad_request+!Executed", resInvalidUTF8)
+	}
+
+	// 3. ContextMenu unconsumed -> semActionNotConsumed -> AgentErrFailed (Executed=true).
+	resUnconsumed := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "ctx-unconsumed", Op: "context_menu", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if resUnconsumed.Err == nil || resUnconsumed.Err.Code != corebridge.AgentErrFailed || !resUnconsumed.Executed {
+		t.Fatalf("unconsumed context_menu = %+v, want failed+Executed", resUnconsumed)
+	}
+
+	// 4. ContextMenu revoked (hides window mid-dispatch) -> semActionRevoked -> AgentErrFailed (Executed=true).
+	resRevoked := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "ctx-revoked", Op: "context_menu", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if resRevoked.Err == nil || resRevoked.Err.Code != corebridge.AgentErrFailed || !resRevoked.Executed {
+		t.Fatalf("revoked context_menu = %+v, want failed+Executed", resRevoked)
+	}
+}
+
+func TestAgentHiddenAndInactiveWindowDispatchAndFlush(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	counter := NewState(0)
+	nestedChecked := false
+	var win *Window
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			val := counter.Get(cx)
+			return WithSemantics(NewSemantics().
+				Role(RoleButton).
+				Label(string(rune('0'+val))).
+				OnActivate(func(*Cx) {
+					// Nested 8-field inputDispatchFrame stack regression:
+					// overwrite all 8 active fields in an inner enterInputDispatch, then pop and verify restoration.
+					router := &win.input
+					outerHideGen := router.activeStartHideGen
+					outerCommitGen := router.activeStartCommitGen
+					router.enterInputDispatch(42, PointerTouch, PointerDown, PointerButtonSecondary)
+					router.activeAborted = true
+					router.activeStartCommitGen = outerCommitGen + 7
+					router.activeStartHideGen = outerHideGen + 3
+					if router.activeAllowHiddenInactive {
+						t.Error("inner enterInputDispatch must set activeAllowHiddenInactive=false")
+					}
+					router.leaveInputDispatch()
+					if !router.activeAllowHiddenInactive || router.activeAborted ||
+						router.activeStartHideGen != outerHideGen || router.activeStartCommitGen != outerCommitGen ||
+						router.activePointerID != 0 || router.activePointerType != PointerMouse ||
+						router.activePhase != 0 || router.activeButton != PointerButtonNone {
+						t.Errorf("outer 8-field dispatch frame corrupted after nested pop: %+v", router)
+					}
+					if router.dismissDispatchAborted() {
+						t.Error("outer agent dispatch on hidden/inactive window must not be aborted after inner pop")
+					}
+					nestedChecked = true
+					counter.Set(val + 1)
+				}).Build(),
+				Div().ID("hidden-btn"),
+			)
+		}),
+	})
+	defer hc.Close()
+	win = hc.win
+	aw := win.agentWindow()
+
+	// Hide window: default hiddenMaxCap == Read rejects Interact Act.
+	win.hide()
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "hidden-btn", Op: "activate",
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapMutate,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("hidden window default cap = %+v, want denied", res)
+	}
+
+	// Raise hidden cap to Mutate and also deactivate window: Act and FlushDiscreteInput both succeed.
+	app.SetAgentHiddenWindowCapability(Mutate)
+	win.setActive(false)
+	res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "hidden-btn", Op: "activate",
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapMutate,
+	})
+	if res.Err != nil || !nestedChecked || res.NextGen == 0 {
+		t.Fatalf("hidden+inactive Act = %+v nestedChecked=%v", res, nestedChecked)
+	}
+	// FlushDiscreteInput commits the dirty frame on hidden+inactive window.
+	aw.FlushDiscreteInput()
+	snap, aerr := aw.Observe(true, corebridge.AgentCapMutate)
+	if aerr != nil || findAgentSnap(snap.Tree, "hidden-btn").Label != "1" {
+		t.Fatalf("post-flush hidden+inactive observe = %+v err=%v", snap, aerr)
+	}
+}
+
+func TestAgentDiscreteFlushStaleAndDynamicMount(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	labelState := NewState("v1")
+	mountDyn := NewState(false)
+	downgradeOnMount := NewState(false)
+	dynAct := NewAction("dyn.run", Interact)
+	dynRuns := 0
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			children := []Element{
+				WithSemantics(NewSemantics().
+					Role(RoleButton).
+					Label(labelState.Get(cx)).
+					OnActivate(func(*Cx) {}).Build(),
+					Div().ID("base-btn"),
+				),
+			}
+			if mountDyn.Get(cx) {
+				children = append(children, Div().ID("dyn-node").
+					On(dynAct.Handle(func(*Cx) error { dynRuns++; return nil })))
+			}
+			if downgradeOnMount.Get(cx) {
+				children = append(children, Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onMount: func(*Cx) {
+						app.SetAgentCapability(Read)
+					}}
+				}))
+			}
+			return Column(children...)
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	// 1. Dirty state advances sem.rev during FlushDiscreteInput -> post-flush recheck returns AgentErrStale.
+	rev1 := aw.WaitState().SemRev
+	labelState.Set("v2")
+	hc.win.input.enqueuePendingInput(pendingInput{
+		kind:    inputKindPointer,
+		pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true},
+	})
+	resStale := aw.Act(corebridge.AgentActRequest{
+		Rev: rev1, Target: "base-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resStale.Err == nil || resStale.Err.Code != corebridge.AgentErrStale {
+		t.Fatalf("flush-advanced rev = %+v, want stale", resStale)
+	}
+
+	// 2. Pending state dynamically mounts dyn-node and dyn.run during Invoke's FlushDiscreteInput.
+	mountDyn.Set(true)
+	resDyn := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "dyn.run", Target: "dyn-node", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if resDyn.Err != nil || dynRuns != 1 {
+		t.Fatalf("dynamic mount Invoke = %+v dynRuns=%d", resDyn, dynRuns)
+	}
+
+	// 3. Flush midway capability downgrade via OnMount -> post-flush recheck returns AgentErrDenied.
+	revBefore := aw.WaitState().SemRev
+	downgradeOnMount.Set(true)
+	resDown := aw.Act(corebridge.AgentActRequest{
+		Rev: revBefore, Target: "base-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if resDown.Err == nil || resDown.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("mid-flush downgrade = %+v, want denied", resDown)
+	}
+}
+
+func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
+	type payload struct {
+		Count int `json:"count"`
+	}
+	typedAct := NewActionOf[payload]("app.typed", Interact)
+	plainAct := NewAction("app.plain", Interact)
+	badInputAct := NewAction("app.badinput", Interact)
+	failAct := NewAction("app.fail", Interact)
+	missingHandlerAct := NewAction("app.nohandler", Interact)
+
+	// 1. Windowless AgentInvokeApp (no open window).
+	app := newInitializedApp()
+	app.SetAgentCapability(Mutate)
+	gotCount := 0
+	plainRuns := 0
+	app.On(typedAct.Handle(func(_ *Cx, p payload) error {
+		gotCount = p.Count
+		return nil
+	}))
+	app.On(plainAct.Handle(func(*Cx) error {
+		plainRuns++
+		return nil
+	}))
+	app.On(badInputAct.Handle(func(*Cx) error {
+		return ErrInvalidInput
+	}))
+	app.On(failAct.Handle(func(*Cx) error {
+		return errors.New("boom")
+	}))
+	app.RegisterActions(missingHandlerAct)
+
+	rt := app.newBridgeHandle().(corebridge.AgentRuntime)
+	if res := (*appBridgeHandle)(nil).AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+		t.Fatalf("nil AgentInvokeApp = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("unknown.act", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("unknown AgentInvokeApp = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("app.nohandler", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("nohandler AgentInvokeApp = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("app.typed", []byte(`{"count":"nope"}`), json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || res.Executed {
+		t.Fatalf("bad typed arg = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("app.plain", []byte(`{"unexpected":1}`), json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || res.Executed {
+		t.Fatalf("unexpected arg on plain action = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("app.typed", []byte(`{"count":42}`), json.Unmarshal); res.Err != nil || !res.Executed || gotCount != 42 {
+		t.Fatalf("typed AgentInvokeApp = %+v count=%d", res, gotCount)
+	}
+	if res := rt.AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err != nil || plainRuns != 1 {
+		t.Fatalf("plain AgentInvokeApp = %+v runs=%d", res, plainRuns)
+	}
+	if res := rt.AgentInvokeApp("app.badinput", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || !res.Executed {
+		t.Fatalf("ErrInvalidInput handler = %+v", res)
+	}
+	if res := rt.AgentInvokeApp("app.fail", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || !res.Executed {
+		t.Fatalf("generic error handler = %+v", res)
+	}
+
+	// 2. Window-scoped Invoke: typed arg, unfocused bubble to app handler, missing target, handler errors.
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:  app,
+		Root: Div().ID("root-box"),
+	})
+	aw := hc.win.agentWindow()
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.typed", Arg: []byte(`{"count":99}`), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err != nil || gotCount != 99 {
+		t.Fatalf("window Invoke typed = %+v count=%d", res, gotCount)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.plain", Target: "missing-el", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("missing target Invoke = %+v", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.badinput", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || !res.Executed {
+		t.Fatalf("window Invoke ErrInvalidInput = %+v", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.fail", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || !res.Executed {
+		t.Fatalf("window Invoke generic err = %+v", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.typed", Arg: []byte(`{}`), DecodeArg: nil, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("window Invoke nil DecodeArg = %+v", res)
+	}
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "app.typed", Arg: []byte(`{"count":1}`), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapRead,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("window Invoke denied = %+v", res)
+	}
+	hc.Close()
+	app.closeApp()
+	if res := rt.AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+		t.Fatalf("closed app AgentInvokeApp = %+v", res)
+	}
+}
+
+type probeAgentHook struct {
+	added    int
+	removed  int
+	resolved int
+	lastWin  any
+}
+
+func (h *probeAgentHook) OnWindowAdded(w any) {
+	h.added++
+	h.lastWin = w
+}
+
+func (h *probeAgentHook) OnWindowRemoved(w any) {
+	h.removed++
+	h.lastWin = w
+}
+
+func (h *probeAgentHook) OnResolveWaiters(w any) {
+	h.resolved++
+	h.lastWin = w
+}
+
+func (h *probeAgentHook) OnAppClosing() {}
+
+func TestAgentNoOpActAndInvokeReturnZeroNextGen(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	noopAct := NewAction("noop.act", Interact)
+	postAct := NewAction("post.act", Interact)
+	panicAct := NewAction("panic.act", Interact)
+	counter := NewState(0)
+	postRuns := 0
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:         app,
+		ManualClock: true,
+		Width:       200,
+		Height:      120,
+		Root: Func(func(cx *Cx) Element {
+			// Continuous animation on manual clock must NOT cause no-op Act/Invoke to report NextGen > 0.
+			cx.stillMoving()
+			_ = counter.Get(cx)
+			return Column(
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(), Div().ID("noop-btn")),
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					counter.Set(counter.Peek() + 1)
+				}).Build(), Div().ID("mutate-btn")),
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					panic("agent act panic unwind")
+				}).Build(), Div().ID("panic-btn")),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(true).OnExpand(func(*Cx, bool) {}).Build(), Div().ID("exp-true")),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).OnExpand(func(*Cx, bool) {}).Build(), Div().ID("exp-false")),
+				WithSemantics(NewSemantics().Role(RoleListBox).Multiselectable(true).Build(),
+					Div().ID("ms-list").Children(
+						WithSemantics(NewSemantics().Role(RoleOption).Selected(true).OnSelect(func(*Cx, bool) {}).Build(), Div().ID("sel-true")),
+						WithSemantics(NewSemantics().Role(RoleOption).Selected(false).OnSelect(func(*Cx, bool) {}).Build(), Div().ID("sel-false")),
+					),
+				),
+				Div().ID("unscrolled-target"),
+				Div().ID("invoke-host").
+					On(noopAct.Handle(func(*Cx) error { return nil })).
+					On(postAct.Handle(func(*Cx) error {
+						app.postExternal(func() { postRuns++ })
+						return nil
+					})).
+					On(panicAct.Handle(func(*Cx) error {
+						panic("agent invoke panic")
+					})),
+				ScrollView(ScrollViewSpec{
+					Child: Column(
+						Div().Style(NewStyle().Width(100).Height(300).Build()),
+						Overlay(OverlaySpec{
+							Content: func(*Cx) Element {
+								return Div().ID("overlay-inside-scroll").Style(NewStyle().Width(50).Height(20).Build())
+							},
+						}),
+					),
+				}).Style(NewStyle().Width(100).Height(40).Build()),
+			)
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+	rev := aw.WaitState().SemRev
+
+	for _, tc := range []struct {
+		target string
+		op     string
+	}{
+		{"noop-btn", "activate"},
+		{"exp-true", "expand"},
+		{"exp-false", "collapse"},
+		{"sel-true", "select"},
+		{"sel-false", "deselect"},
+		{"unscrolled-target", "scroll_to"},
+		{"overlay-inside-scroll", "scroll_to"},
+	} {
+		res := aw.Act(corebridge.AgentActRequest{
+			Rev: rev, Target: tc.target, Op: tc.op, GrantedCap: corebridge.AgentCapMutate,
+		})
+		if res.Err != nil || res.NextGen != 0 || !res.Executed {
+			t.Fatalf("no-op Act(%s, %s) = %+v, want NextGen=0 Executed=true", tc.target, tc.op, res)
+		}
+	}
+
+	// No-op Invoke returns NextGen == 0 even with active manual-clock animation.
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "noop.act", Target: "invoke-host", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil || res.NextGen != 0 || !res.Executed {
+		t.Fatalf("no-op Invoke = %+v, want NextGen=0 Executed=true", res)
+	}
+
+	// Invoke calling app.Post bumps extPostQueueLen -> returns NextGen == prevGen + 1.
+	prevGen := aw.WaitState().Gen
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "post.act", Target: "invoke-host", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil || res.NextGen != prevGen+1 {
+		t.Fatalf("post Invoke = %+v, want NextGen=%d", res, prevGen+1)
+	}
+	hc.PumpAppOnce()
+	if postRuns != 1 {
+		t.Fatalf("postRuns = %d, want 1", postRuns)
+	}
+
+	// State-mutating Act returns NextGen == prevGen + 1.
+	prevGen = aw.WaitState().Gen
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "mutate-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil || res.NextGen != prevGen+1 {
+		t.Fatalf("mutating Act = %+v, want NextGen=%d", res, prevGen+1)
+	}
+	hc.Frame()
+
+	// Panic inside withAgentDispatchScope cleans up dispatchDepth and runs wakeOnUnwindSafe.
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		aw.Act(corebridge.AgentActRequest{
+			Rev: aw.WaitState().SemRev, Target: "panic-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+		})
+	}()
+	if !panicked || hc.win.input.dispatchDepth != 0 {
+		t.Fatalf("panic unwind state: panicked=%v dispatchDepth=%d", panicked, hc.win.input.dispatchDepth)
+	}
+}
+
+func TestAgentFrameGenCommitAndFailureNoReplayOK(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	triggerPanic := NewState(false)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			if triggerPanic.Get(cx) {
+				panic("phase1 build failure")
+			}
+			return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+				triggerPanic.Set(true)
+			}).Build(), Div().ID("boom-btn"))
+		}),
+	})
+	aw := hc.win.agentWindow()
+	st0 := aw.WaitState()
+	if st0.Gen != 1 || st0.PresentedGen != 1 || !st0.HasPresented || st0.SemRev == 0 {
+		t.Fatalf("initial WaitState = %+v", st0)
+	}
+
+	res := aw.Act(corebridge.AgentActRequest{
+		Rev: st0.SemRev, Target: "boom-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	})
+	if res.Err != nil || res.NextGen != 2 || !res.Executed {
+		t.Fatalf("Act triggering failing frame = %+v, want NextGen=2", res)
+	}
+
+	buildPanicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				buildPanicked = true
+			}
+		}()
+		hc.Frame()
+	}()
+	if !buildPanicked {
+		t.Fatal("expected Phase 1 Build panic")
+	}
+	stFailed := aw.WaitState()
+	if stFailed.Gen < res.NextGen || stFailed.PresentedGen >= res.NextGen || !stFailed.HasPresented {
+		t.Fatalf("failed commit WaitState = %+v, want Gen>=%d PresentedGen<%d HasPresented=true", stFailed, res.NextGen, res.NextGen)
+	}
+
+	// Closing window retains historical Gen/PresentedGen/HasPresented/SemRev.
+	hc.Close()
+	stClosed := aw.WaitState()
+	if !stClosed.Closed || stClosed.Gen != stFailed.Gen || stClosed.PresentedGen != stFailed.PresentedGen ||
+		!stClosed.HasPresented || stClosed.SemRev != stFailed.SemRev {
+		t.Fatalf("closed WaitState = %+v, want historical fields from %+v", stClosed, stFailed)
+	}
+	// Nil receiver guards.
+	var nilWin *Window
+	if nilWin.agentWindow() != nil {
+		t.Fatal("(*Window)(nil).agentWindow() must return nil")
+	}
+	var emptyHandle agentWindowHandle
+	if info := emptyHandle.Info(); !info.Closed {
+		t.Fatalf("empty handle Info = %+v", info)
+	}
+	if st := emptyHandle.WaitState(); !st.Closed {
+		t.Fatalf("empty handle WaitState = %+v", st)
+	}
+	emptyHandle.FlushDiscreteInput()
+}
+
+func TestAgentScreenshotDelegatesM18b1AndMapsErrors(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:  app,
+		Root: Column(Text("Public"), Text("Secret").Private()),
+	})
+	aw := hc.win.agentWindow()
+
+	// nil callback is a safe no-op.
+	aw.Screenshot(true, nil)
+
+	// Unconfigured rasterizer factory -> AgentErrFailed.
+	var gotImg *image.RGBA
+	var gotErr *corebridge.AgentError
+	aw.Screenshot(true, func(img *image.RGBA, err *corebridge.AgentError) {
+		gotImg, gotErr = img, err
+	})
+	if gotImg != nil || gotErr == nil || gotErr.Code != corebridge.AgentErrFailed {
+		t.Fatalf("unconfigured factory screenshot = (%v, %+v), want failed", gotImg, gotErr)
+	}
+
+	// Configure mock OffscreenRasterizerFactory: success for redact=true and redact=false.
+	rast := &mockAgentOffscreenRasterizer{}
+	bridge := app.newBridgeHandle().(corebridge.OffscreenScreenshotConfig)
+	bridge.SetOffscreenRasterizerFactory(func() corebridge.OffscreenRasterizer {
+		return rast
+	})
+
+	for _, redact := range []bool{true, false} {
+		gotImg, gotErr = nil, nil
+		aw.Screenshot(redact, func(img *image.RGBA, err *corebridge.AgentError) {
+			gotImg, gotErr = img, err
+		})
+		if gotErr != nil || gotImg == nil {
+			t.Fatalf("Screenshot(redact=%v) = (%v, %+v), want non-nil image", redact, gotImg, gotErr)
+		}
+	}
+	if rast.calls != 2 {
+		t.Fatalf("rasterizer calls = %d, want 2", rast.calls)
+	}
+
+	// Rasterizer failure -> AgentErrFailed.
+	rast.err = errors.New("render boom")
+	gotImg, gotErr = nil, nil
+	aw.Screenshot(true, func(img *image.RGBA, err *corebridge.AgentError) {
+		gotImg, gotErr = img, err
+	})
+	if gotImg != nil || gotErr == nil || gotErr.Code != corebridge.AgentErrFailed {
+		t.Fatalf("rasterizer err screenshot = (%v, %+v), want failed", gotImg, gotErr)
+	}
+	rast.err = nil
+
+	// Unpresented window -> AgentErrNotFound.
+	unpresWin := &Window{id: nextWindowID.Add(1), app: app, pipeline: newFramePipeline(newTreeStore(app), nil)}
+	gotImg, gotErr = nil, nil
+	unpresWin.agentWindow().Screenshot(true, func(img *image.RGBA, err *corebridge.AgentError) {
+		gotImg, gotErr = img, err
+	})
+	if gotImg != nil || gotErr == nil || gotErr.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("unpresented screenshot = (%v, %+v), want not_found", gotImg, gotErr)
+	}
+
+	// Closed window -> AgentErrNotFound.
+	hc.Close()
+	gotImg, gotErr = nil, nil
+	aw.Screenshot(true, func(img *image.RGBA, err *corebridge.AgentError) {
+		gotImg, gotErr = img, err
+	})
+	if gotImg != nil || gotErr == nil || gotErr.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("closed screenshot = (%v, %+v), want not_found", gotImg, gotErr)
+	}
+}
+
+func TestAgentSharedAppCrossWindowBusyForAgent(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	pingAct := NewAction("shared.ping", Interact)
+	app.On(pingAct.Handle(func(*Cx) error { return nil }))
+
+	var hc2 *headlessCore
+	var checkedBusy bool
+	var unmountOrder []string
+
+	hc1 := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+				aw2 := hc2.win.agentWindow()
+				if !aw2.WaitState().BusyForAgent {
+					t.Error("w2 must report BusyForAgent=true while w1 is in dispatch")
+				}
+				if res := aw2.Act(corebridge.AgentActRequest{
+					Rev: aw2.WaitState().SemRev, Target: "w2-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+					t.Errorf("w2 Act while w1 busy = %+v, want failed", res)
+				}
+				if res := aw2.Invoke(corebridge.AgentInvokeRequest{
+					Action: "shared.ping", GrantedCap: corebridge.AgentCapInteract,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+					t.Errorf("w2 Invoke while w1 busy = %+v, want failed", res)
+				}
+				rt := app.newBridgeHandle().(corebridge.AgentRuntime)
+				if res := rt.AgentInvokeApp("shared.ping", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
+					t.Errorf("AgentInvokeApp while w1 busy = %+v, want failed", res)
+				}
+				if hc2.CanPumpInline() || hc2.PumpAppOnce() {
+					t.Error("CanPumpInline/PumpAppOnce must be false while w1 is busy")
+				}
+				checkedBusy = true
+			}).Build(), Div().ID("w1-btn")),
+		),
+	})
+
+	hc2 = newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(), Div().ID("w2-btn")),
+			Mount(func(*InitContext) *mountHookComp {
+				return &mountHookComp{onUnmount: func() {
+					unmountOrder = append(unmountOrder, "w2-unmount")
+					hc2.AfterCloseFinalize(func() {
+						if !hc2.win.closed {
+							t.Error("AfterCloseFinalize callback must run after finalizeClose marks win.closed")
+						}
+						unmountOrder = append(unmountOrder, "w2-after-finalize")
+					})
+				}}
+			}),
+		),
+	})
+
+	// Trigger w1 dispatch and verify cross-window busy checks.
+	aw1 := hc1.win.agentWindow()
+	if res := aw1.Act(corebridge.AgentActRequest{
+		Rev: aw1.WaitState().SemRev, Target: "w1-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil || !checkedBusy {
+		t.Fatalf("w1 Act = %+v checkedBusy=%v", res, checkedBusy)
+	}
+
+	// HeadlessAgentExt UI vs background goroutine checks.
+	if !hc1.IsUIThread() || !hc1.AppCanAttach() || !hc1.CanPumpInline() || hc1.ExtWakeCh() == nil {
+		t.Fatal("UI-thread HeadlessAgentExt checks failed")
+	}
+	var nilHC *headlessCore
+	if nilHC.IsUIThread() || nilHC.AppCanAttach() || nilHC.CanPumpInline() || nilHC.ExtWakeCh() != nil {
+		t.Fatal("nil headlessCore HeadlessAgentExt checks failed")
+	}
+	bgDone := make(chan bool, 1)
+	go func() {
+		bgDone <- !hc1.IsUIThread() && !hc1.CanPumpInline() && !hc1.PumpAppOnce()
+	}()
+	if !<-bgDone {
+		t.Fatal("background goroutine IsUIThread/CanPumpInline/PumpAppOnce must return false")
+	}
+
+	// Synchronous AfterCloseFinalize outside drainingUnmounts + nil fn guard.
+	hc1.AfterCloseFinalize(nil)
+	syncRan := false
+	hc1.AfterCloseFinalize(func() { syncRan = true })
+	if !syncRan {
+		t.Fatal("AfterCloseFinalize outside drainingUnmounts must run synchronously")
+	}
+
+	// Deferred AfterCloseFinalize during drainingUnmounts runs after finalizeClose.
+	hc2.Close()
+	if !slices.Equal(unmountOrder, []string{"w2-unmount", "w2-after-finalize"}) {
+		t.Fatalf("unmountOrder = %v, want [w2-unmount w2-after-finalize]", unmountOrder)
+	}
+
+	// Even after hc2 closed, hc2.CanPumpInline() still allows pumping shared live App.
+	if !hc2.CanPumpInline() {
+		t.Fatal("closed window handle on live shared App must still report CanPumpInline=true")
+	}
+
+	hc1.Close()
+	app.closeApp()
+	if hc1.AppCanAttach() {
+		t.Fatal("closed App must report AppCanAttach=false")
+	}
+}
+
+func TestAgentWaitIdleAsyncNoDirtyFrameWake(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+	bridge := app.newBridgeHandle()
+
+	// 1. Per-hook attachedCommitSeq 3 scenarios:
+	// Scenario A: Frame 1 commits with 0 hooks -> attach H1 -> non-quiescent flushDirtyCursors must not notify H1.
+	blockCh := make(chan struct{})
+	taskStarted := make(chan struct{})
+	var taskFinished atomic.Bool
+	dirtyState := NewState(0)
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			_ = dirtyState.Get(cx)
+			return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(cbCx *Cx) {
+				cbCx.Task("no-dirty", func(TaskContext) func(*Cx) {
+					close(taskStarted)
+					<-blockCh
+					return func(*Cx) {
+						taskFinished.Store(true)
+					}
+				})
+			}).Build(), Div().ID("task-btn"))
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	hook1 := &probeAgentHook{}
+	detach1, err := bridge.AttachAgentHook(hook1)
+	if err != nil {
+		t.Fatalf("AttachAgentHook(hook1) failed: %v", err)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "task-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil {
+		t.Fatalf("start task Act failed: %+v", res.Err)
+	}
+	<-taskStarted
+	// Keep UI non-quiescent (pending inset) while verifying per-hook attachedCommitSeq isolation.
+	hc.win.pendingInsets = &WindowInsets{SafeArea: EdgeInsets{Top: 1}}
+	hook1.resolved = 0
+	app.flushDirtyCursors()
+	if hook1.resolved != 0 {
+		t.Fatalf("Scenario A: H1 falsely notified for pre-attach commit: %d", hook1.resolved)
+	}
+
+	// Verify all 3 pendingAsyncTaskCount sources contribute to BusyTasks & Observe.BusyTasks.
+	if got := aw.WaitState().BusyTasks; got != 1 {
+		t.Fatalf("Cx.Task BusyTasks = %d, want 1", got)
+	}
+	if app.clipboard.activeImages == nil {
+		app.clipboard.activeImages = make(map[*clipboardImage]struct{})
+	}
+	dummyClipImg := &clipboardImage{}
+	app.clipboard.activeImages[dummyClipImg] = struct{}{}
+	sys := app.ensureSysOps()
+	sys.pendingOps.Add(1)
+	if got := aw.WaitState().BusyTasks; got != 3 {
+		t.Fatalf("combined BusyTasks (task+clipboard+sysOps) = %d, want 3", got)
+	}
+	if snap, aerr := aw.Observe(true, corebridge.AgentCapRead); aerr != nil || snap.BusyTasks != 3 {
+		t.Fatalf("Observe BusyTasks = %d err=%v, want 3", snap.BusyTasks, aerr)
+	}
+	delete(app.clipboard.activeImages, dummyClipImg)
+	sys.pendingOps.Add(-1)
+
+	// Scenario C: H1 alive -> commit frame while non-quiescent (task still pending) -> H1 gets notified ->
+	// attach H2 -> detach H1 -> non-quiescent flush must NOT leak H1's old commit to H2!
+	hc.win.pipeline.commitPresentedGen(hc.win.pipeline.frameGen)
+	hook2 := &probeAgentHook{}
+	detach2, err := bridge.AttachAgentHook(hook2)
+	if err != nil {
+		t.Fatalf("AttachAgentHook(hook2) failed: %v", err)
+	}
+	// Flush while H1 and H2 are both attached and UI is non-quiescent: H1 sees the new commit, H2 does not!
+	app.flushDirtyCursors()
+	if hook1.resolved == 0 {
+		t.Fatal("Scenario C: live H1 must receive new commit while UI is non-quiescent")
+	}
+	if hook2.resolved != 0 {
+		t.Fatalf("Scenario C: H2 falsely received pre-attach commit: %d", hook2.resolved)
+	}
+	// Another commit while H1 is alive, then attach H2b and detach H1 BEFORE flush: H2b must not receive H1's old commit.
+	hc.win.pipeline.commitPresentedGen(hc.win.pipeline.frameGen)
+	detach1()
+	app.flushDirtyCursors()
+	if hook2.resolved == 0 {
+		t.Fatal("Scenario C: H2 must receive commit created after H2 attached")
+	}
+
+	// Scenario B: detach H2 -> attach H3 after commit -> non-quiescent flush must NOT notify H3.
+	detach2()
+	hook3 := &probeAgentHook{}
+	detach3, err := bridge.AttachAgentHook(hook3)
+	if err != nil {
+		t.Fatalf("AttachAgentHook(hook3) failed: %v", err)
+	}
+	defer detach3()
+	app.flushDirtyCursors()
+	if hook3.resolved != 0 {
+		t.Fatalf("Scenario B: H3 falsely notified for old commit: %d", hook3.resolved)
+	}
+
+	// Complete the async task (callback does NOT dirty any frame): PumpAppOnce must wake OnResolveWaiters!
+	hc.win.pendingInsets = nil
+	hook3.resolved = 0
+	close(blockCh)
+	select {
+	case <-hc.ExtWakeCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ExtWakeCh after Cx.Task completion")
+	}
+	if !hc.PumpAppOnce() {
+		t.Fatal("PumpAppOnce must report progress when draining completed Cx.Task")
+	}
+	if !taskFinished.Load() || aw.WaitState().BusyTasks != 0 || !aw.WaitState().Stable {
+		t.Fatalf("post-task state: finished=%v waitState=%+v", taskFinished.Load(), aw.WaitState())
+	}
+	if hook3.resolved == 0 {
+		t.Fatal("completing no-dirty-frame async task must fire OnResolveWaiters")
+	}
+}
+
+func TestAgentWaitIdlePendingInputAndTimerInterleave(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	bridge := app.newBridgeHandle()
+
+	hook := &probeAgentHook{}
+	detach, err := bridge.AttachAgentHook(hook)
+	if err != nil {
+		t.Fatalf("AttachAgentHook failed: %v", err)
+	}
+	defer detach()
+
+	timerFired := false
+	postRan := false
+	mountRan := false
+	showExtra := NewState(false)
+	clockLabel := NewState("init")
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:         app,
+		ManualClock: true,
+		Root: Func(func(cx *Cx) Element {
+			children := []Element{
+				Text(clockLabel.Get(cx)),
+			}
+			if showExtra.Get(cx) {
+				children = append(children, Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onMount: func(mcx *Cx) {
+						mountRan = true
+						mcx.After(10*time.Millisecond, func(*Cx) {
+							timerFired = true
+							clockLabel.Set("after-timer")
+						})
+					}}
+				}))
+			}
+			return Column(children...)
+		}),
+	})
+	defer hc.Close()
+
+	// Interleave pendingInsets, app.postExternal, state mutation mounting a timer, and queued input.
+	hc.win.pendingInsets = &WindowInsets{SafeArea: EdgeInsets{Top: 12}}
+	app.postExternal(func() { postRan = true })
+	showExtra.Set(true)
+	hc.win.input.enqueuePendingInput(pendingInput{
+		kind:    inputKindPointer,
+		pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true},
+	})
+
+	pumps := 0
+	for hc.PumpAppOnce() && pumps < 10 {
+		pumps++
+	}
+	if pumps == 0 || !postRan || !mountRan || hc.win.pendingInsets != nil {
+		t.Fatalf("interleave pump failed: pumps=%d post=%v mount=%v insets=%v", pumps, postRan, mountRan, hc.win.pendingInsets)
+	}
+
+	// Advance manual clock past 10ms deadline so due timer runs via PumpAppOnce.
+	hc.win.pipeline.now = hc.win.pipeline.now.Add(20 * time.Millisecond)
+	hook.resolved = 0
+	for hc.PumpAppOnce() {
+	}
+	if !timerFired || clockLabel.Peek() != "after-timer" || hook.resolved == 0 {
+		t.Fatalf("due timer pump failed: fired=%v label=%q resolved=%d", timerFired, clockLabel.Peek(), hook.resolved)
+	}
+
+	// Wall-clock continuous animation must NOT cause PumpAppOnce to spin.
+	hcWall := newHeadlessCore(corebridge.HeadlessConfig{
+		App:         app,
+		ManualClock: false,
+		Root: Func(func(cx *Cx) Element {
+			cx.stillMoving()
+			return Div().Style(NewStyle().Width(20).Height(20).Build())
+		}),
+	})
+	defer hcWall.Close()
+	if hcWall.PumpAppOnce() {
+		t.Fatal("PumpAppOnce must skip wall-clock continuous-animation-only frames to avoid spin")
+	}
+}
+
+func TestAgentWaitIdleAsyncCallbackPanicNoPrematureResolve(t *testing.T) {
+	// Also exercise public NewApp() so core/agent_prod.go maybeAutoAttachAgent is covered in default builds.
+	pubApp := NewApp()
+	pubApp.closeApp()
+
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+	bridge := app.newBridgeHandle()
+
+	blockCh := make(chan struct{})
+	started := make(chan struct{})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(cx *Cx) {
+			cx.Task("panic-task", func(TaskContext) func(*Cx) {
+				close(started)
+				<-blockCh
+				return func(*Cx) {
+					panic("async callback boom")
+				}
+			})
+		}).Build(), Div().ID("panic-task-btn")),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "panic-task-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil {
+		t.Fatalf("start panic task Act failed: %+v", res.Err)
+	}
+	<-started
+
+	hook := &probeAgentHook{}
+	detach, err := bridge.AttachAgentHook(hook)
+	if err != nil {
+		t.Fatalf("AttachAgentHook failed: %v", err)
+	}
+	defer detach()
+	hook.resolved = 0
+
+	close(blockCh)
+	select {
+	case <-hc.ExtWakeCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ExtWakeCh")
+	}
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		app.drainExternalPosts()
+	}()
+	if !panicked {
+		t.Fatal("expected async callback panic")
+	}
+	if hook.resolved != 0 {
+		t.Fatalf("panicking async callback prematurely fired OnResolveWaiters: %d", hook.resolved)
+	}
+}

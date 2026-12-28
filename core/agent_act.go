@@ -1,0 +1,591 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+)
+
+type agentActOp uint8
+
+const (
+	agentOpActivate agentActOp = iota + 1
+	agentOpFocus
+	agentOpSetValue
+	agentOpToggle
+	agentOpScrollTo
+	agentOpContextMenu
+	agentOpSelect
+	agentOpDeselect
+	agentOpExpand
+	agentOpCollapse
+)
+
+func parseAgentActOp(op string) (agentActOp, bool) {
+	switch op {
+	case "activate":
+		return agentOpActivate, true
+	case "focus":
+		return agentOpFocus, true
+	case "set_value":
+		return agentOpSetValue, true
+	case "toggle":
+		return agentOpToggle, true
+	case "scroll_to":
+		return agentOpScrollTo, true
+	case "context_menu":
+		return agentOpContextMenu, true
+	case "select":
+		return agentOpSelect, true
+	case "deselect":
+		return agentOpDeselect, true
+	case "expand":
+		return agentOpExpand, true
+	case "collapse":
+		return agentOpCollapse, true
+	default:
+		return 0, false
+	}
+}
+
+func (op agentActOp) toSemMask() semActionMask {
+	switch op {
+	case agentOpActivate:
+		return semActActivate
+	case agentOpFocus:
+		return semActFocus
+	case agentOpSetValue:
+		return semActSetValue
+	case agentOpToggle:
+		return semActToggle
+	case agentOpContextMenu:
+		return semActContextMenu
+	case agentOpSelect:
+		return semActSelect
+	case agentOpDeselect:
+		return semActDeselect
+	case agentOpExpand:
+		return semActExpand
+	case agentOpCollapse:
+		return semActCollapse
+	default:
+		return 0
+	}
+}
+
+func (op agentActOp) blockedByBusy() bool {
+	return op != agentOpScrollTo && op != agentOpFocus && op != agentOpContextMenu
+}
+
+func (w *Window) effectiveAgentCap(reqGranted, reqHiddenMax uint8) uint8 {
+	liveMax := corebridge.AgentCapRead
+	liveHidden := corebridge.AgentCapRead
+	if w != nil && w.app != nil {
+		liveMax = mapCoreCapabilityToBridge(w.app.agentCfg.maxCap)
+		liveHidden = mapCoreCapabilityToBridge(w.app.agentCfg.hiddenMaxCap)
+	}
+	eff := min(reqGranted, liveMax)
+	if w != nil && w.hidden {
+		eff = min(eff, min(reqHiddenMax, liveHidden))
+	}
+	return eff
+}
+
+func nodeActivateCap(target *RenderNode) uint8 {
+	if target != nil && target.cold != nil && target.cold.interact != nil && !isEmptyActionCall(target.cold.interact.actionCall) {
+		return max(corebridge.AgentCapInteract, mapCoreCapabilityToBridge(target.cold.interact.actionCall.actionCap()))
+	}
+	return corebridge.AgentCapInteract
+}
+
+func actNodeCap(target *RenderNode, op agentActOp) uint8 {
+	switch op {
+	case agentOpSetValue:
+		if target != nil && target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.secure {
+			return corebridge.AgentCapSensitive
+		}
+		return corebridge.AgentCapMutate
+	case agentOpActivate, agentOpToggle:
+		return nodeActivateCap(target)
+	case agentOpExpand, agentOpCollapse:
+		if target != nil && target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.onExpand != nil {
+			return corebridge.AgentCapInteract
+		}
+		return nodeActivateCap(target)
+	default:
+		return corebridge.AgentCapInteract
+	}
+}
+
+func hasSameLayerScrollableAncestor(target *RenderNode) bool {
+	if target == nil {
+		return false
+	}
+	for cur := target.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagScrollable != 0 && cur.scrollCold() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Window) windowAgentPresentedTree() (*treeStore, *corebridge.AgentError) {
+	if w == nil || w.closed || w.app == nil || !w.app.canAcceptWindow() || !w.hasPresentedFrame() || w.pipeline.tree == nil {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: "no presented window",
+		}
+	}
+	return w.pipeline.tree, nil
+}
+
+func (w *Window) checkAgentAppModalBlocker() *corebridge.AgentError {
+	if w == nil || w.app == nil {
+		return nil
+	}
+	if blockerID, blocked := (&appBridgeHandle{app: w.app}).AgentAppModalBlocker(); blocked {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "window is blocked by modal window " + blockerID,
+		}
+	}
+	return nil
+}
+
+func (w *Window) resolveAgentTarget(tree *treeStore, targetID string) (*RenderNode, *corebridge.AgentError) {
+	if tree == nil || tree.sem.tree == nil {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: "no presented window",
+		}
+	}
+	sn, ok := tree.sem.tree.Find(targetID)
+	if !ok || !sn.NodeID().Valid() {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: w.noElementMessage(targetID),
+		}
+	}
+	target := tree.arena.resolve(sn.NodeID())
+	if target == nil || target.flags&flagDead != 0 {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: w.noElementMessage(targetID),
+		}
+	}
+	return target, nil
+}
+
+func nodeDisabledOrBlockedForAgent(tree *treeStore, target *RenderNode) bool {
+	return target.flags&(flagHidden|flagDisabled) != 0 ||
+		semanticNodeBlockedByModal(tree, target) ||
+		nodeBlockedByOverlay(tree, target)
+}
+
+func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp) (*RenderNode, *corebridge.AgentError) {
+	tree, aerr := w.windowAgentPresentedTree()
+	if aerr != nil {
+		return nil, aerr
+	}
+	if tree.sem.tree == nil {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: "no presented window",
+		}
+	}
+	effCap := w.effectiveAgentCap(req.GrantedCap, req.HiddenMaxCap)
+	if effCap < corebridge.AgentCapInteract {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability interact",
+		}
+	}
+	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+		return nil, modalErr
+	}
+	curRev := tree.sem.tree.Rev()
+	if req.Rev != curRev {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrStale,
+			Message: fmt.Sprintf("stale revision %d (current %d)", req.Rev, curRev),
+		}
+	}
+	target, aerr := w.resolveAgentTarget(tree, req.Target)
+	if aerr != nil {
+		return nil, aerr
+	}
+	if nodeDisabledOrBlockedForAgent(tree, target) {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is disabled or blocked",
+		}
+	}
+	needCap := actNodeCap(target, op)
+	if needCap > effCap {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability " + agentCapName(needCap),
+		}
+	}
+	if op.blockedByBusy() && target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.busy {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is busy",
+		}
+	}
+	if err := validateAgentActStatic(tree, target, req, op); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func validateAgentActStatic(
+	tree *treeStore,
+	target *RenderNode,
+	req corebridge.AgentActRequest,
+	op agentActOp,
+) *corebridge.AgentError {
+	if op == agentOpSetValue && !req.ValueIsString {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "set_value requires a JSON string value",
+		}
+	}
+	if op == agentOpScrollTo {
+		return nil
+	}
+	role := exportSemanticRole(target)
+	if role == RoleNone {
+		role = RoleGroup
+	}
+	if computeNodeSemanticActions(tree, target, role)&op.toSemMask() == 0 {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "element " + req.Target + " does not support " + req.Op,
+		}
+	}
+	return nil
+}
+
+func (w *Window) hasLivePipeline() bool {
+	return w != nil && !w.closed && w.pipeline != nil
+}
+
+func (w *Window) hasWindowFramePendingForAgent(prevExtQueueLen int) bool {
+	if !w.hasLivePipeline() {
+		return false
+	}
+	pipe := w.pipeline
+	if pipe.hasUnsettledFrameWork() ||
+		pipe.hasPendingLifecycleWork() ||
+		w.hasDueTimersNow() ||
+		w.pendingInsets != nil ||
+		w.input.canDrainPendingInputs() {
+		return true
+	}
+	if w.app != nil {
+		if w.app.hasPendingPostWork() || len(w.app.pendingImageUpdates) > 0 {
+			return true
+		}
+		if w.app.extPostQueueLen() > prevExtQueueLen {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Window) nextGenAfterAgentExec(prevGen uint64, prevExtQueueLen int) uint64 {
+	if !w.hasLivePipeline() {
+		return 0
+	}
+	pipe := w.pipeline
+	if pipe.frameGen > prevGen {
+		return pipe.frameGen
+	}
+	if w.hasWindowFramePendingForAgent(prevExtQueueLen) {
+		return pipe.frameGen + 1
+	}
+	return 0
+}
+
+func (w *Window) withAgentDispatchScope(fn func(epoch uint64)) {
+	router := &w.input
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+
+	router.enterAgentDispatch()
+	epoch := router.nextActionEpoch()
+	prevEpoch := router.pushActionEpoch(epoch)
+
+	completed := false
+	defer func() {
+		router.popActionEpoch(prevEpoch)
+		router.leaveInputDispatch()
+		if router.dispatchDepth != 0 {
+			return
+		}
+		if completed {
+			w.flushPostEventsIfSafe()
+			if w.app != nil {
+				w.app.flushDirtyCursors()
+			}
+			w.wakeIfNeedsNextFrame()
+			return
+		}
+		wakeOnUnwindSafe(w, w.app, true)
+	}()
+
+	fn(epoch)
+	completed = true
+}
+
+func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExecResult {
+	if _, aerr := w.windowAgentPresentedTree(); aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
+	}
+	if w.effectiveAgentCap(req.GrantedCap, req.HiddenMaxCap) < corebridge.AgentCapInteract {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability interact",
+		}}
+	}
+	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+		return corebridge.AgentExecResult{Err: modalErr}
+	}
+	op, ok := parseAgentActOp(req.Op)
+	if !ok {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "unknown op " + req.Op,
+		}}
+	}
+	if _, aerr := w.preflightAgentAct(req, op); aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
+	}
+	if w.isBusyForAgent() {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrFailed,
+			Message: "window is busy",
+		}}
+	}
+
+	w.flushDiscreteInputForAgent()
+
+	target, aerr := w.preflightAgentAct(req, op)
+	if aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
+	}
+	prevGen := w.pipeline.frameGen
+	prevExtQueueLen := w.app.extPostQueueLen()
+
+	if op == agentOpScrollTo {
+		if !hasSameLayerScrollableAncestor(target) {
+			return corebridge.AgentExecResult{NextGen: 0, Executed: true}
+		}
+		w.enqueueScrollIntoView(target.id, ScrollOptions{})
+		return corebridge.AgentExecResult{
+			NextGen:  w.nextGenAfterAgentExec(prevGen, prevExtQueueLen),
+			Executed: true,
+		}
+	}
+
+	var status semanticActionStatus
+	w.withAgentDispatchScope(func(epoch uint64) {
+		status = w.dispatchSemanticActionResult(target.id, op.toSemMask(), req.ValueString, epoch)
+	})
+	return w.mapSemanticActionStatus(req, status, prevGen, prevExtQueueLen)
+}
+
+func (w *Window) mapSemanticActionStatus(
+	req corebridge.AgentActRequest,
+	status semanticActionStatus,
+	prevGen uint64,
+	prevExtQueueLen int,
+) corebridge.AgentExecResult {
+	switch status {
+	case semActionOK:
+		return corebridge.AgentExecResult{
+			NextGen:  w.nextGenAfterAgentExec(prevGen, prevExtQueueLen),
+			Executed: true,
+		}
+	case semActionNotFound:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: w.noElementMessage(req.Target),
+		}}
+	case semActionDisabled:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is disabled",
+		}}
+	case semActionBlockedByOverlay:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is blocked by overlay",
+		}}
+	case semActionNotSupported:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "element " + req.Target + " does not support " + req.Op,
+		}}
+	case semActionInvalidValue:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "invalid value for " + req.Target,
+		}}
+	case semActionFilterReject:
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrFailed,
+				Message: "value rejected by input filter",
+			},
+		}
+	case semActionNotConsumed:
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrFailed,
+				Message: "context_menu was not consumed",
+			},
+		}
+	case semActionRevoked:
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrFailed,
+				Message: "dispatch was revoked",
+			},
+		}
+	default:
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrFailed,
+				Message: "semantic action failed",
+			},
+		}
+	}
+}
+
+func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMissing bool) (ActionCall, *corebridge.AgentError) {
+	if _, aerr := w.windowAgentPresentedTree(); aerr != nil {
+		return nil, aerr
+	}
+	meta := w.app.activeActionMeta(req.Action)
+	if meta == nil {
+		if allowMissing {
+			if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+				return nil, modalErr
+			}
+			return nil, nil
+		}
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: "no action " + req.Action,
+		}
+	}
+	needCap := mapCoreCapabilityToBridge(meta.cap)
+	effCap := w.effectiveAgentCap(req.GrantedCap, req.HiddenMaxCap)
+	if needCap > effCap {
+		return nil, &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability " + agentCapName(needCap),
+		}
+	}
+	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+		return nil, modalErr
+	}
+	return decodeAgentActionCall(meta, req.Arg, req.DecodeArg)
+}
+
+func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.AgentExecResult {
+	if _, aerr := w.preflightAgentInvoke(req, true); aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
+	}
+	if w.isBusyForAgent() {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrFailed,
+			Message: "window is busy",
+		}}
+	}
+
+	w.flushDiscreteInputForAgent()
+
+	call, aerr := w.preflightAgentInvoke(req, false)
+	if aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
+	}
+	tree := w.pipeline.tree
+	var explicitFromID NodeID
+	if req.Target != "" {
+		target, targetErr := w.resolveAgentTarget(tree, req.Target)
+		if targetErr != nil {
+			return corebridge.AgentExecResult{Err: targetErr}
+		}
+		if nodeDisabledOrBlockedForAgent(tree, target) {
+			return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrDisabled,
+				Message: "element " + req.Target + " is disabled or blocked",
+			}}
+		}
+		explicitFromID = target.id
+	}
+
+	prevGen := w.pipeline.frameGen
+	prevExtQueueLen := w.app.extPostQueueLen()
+
+	var handled bool
+	var dispatchErr error
+	w.withAgentDispatchScope(func(uint64) {
+		fromID := explicitFromID
+		if !fromID.Valid() {
+			fromID = w.keyActionOriginID()
+		}
+		handled, dispatchErr = w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
+	})
+	return w.mapInvokeDispatchResult(handled, dispatchErr, prevGen, prevExtQueueLen)
+}
+
+func (w *Window) mapInvokeDispatchResult(
+	handled bool,
+	dispatchErr error,
+	prevGen uint64,
+	prevExtQueueLen int,
+) corebridge.AgentExecResult {
+	if handled {
+		if dispatchErr == nil {
+			return corebridge.AgentExecResult{
+				NextGen:  w.nextGenAfterAgentExec(prevGen, prevExtQueueLen),
+				Executed: true,
+			}
+		}
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err:      mapActionHandlerError(dispatchErr),
+		}
+	}
+	if errors.Is(dispatchErr, errModalBlockedAction) {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: dispatchErr.Error(),
+		}}
+	}
+	if _, ok := errors.AsType[ErrNoHandler](dispatchErr); ok {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: dispatchErr.Error(),
+		}}
+	}
+	if dispatchErr == nil {
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrFailed,
+				Message: "dispatch was revoked",
+			},
+		}
+	}
+	return corebridge.AgentExecResult{Err: mapActionHandlerError(dispatchErr)}
+}

@@ -530,7 +530,9 @@ func newInitializedApp() *App {
 
 // NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
 func NewApp() *App {
-	return newInitializedApp()
+	app := newInitializedApp()
+	app.maybeAutoAttachAgent()
+	return app
 }
 
 // attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,

@@ -676,16 +676,18 @@ func (a *App) snapshotHooks() []agentHookEntry {
 }
 
 func (a *App) notifyWindowAdded(w *Window) {
+	aw := w.agentWindow()
 	for _, entry := range a.snapshotHooks() {
-		entry.hook.OnWindowAdded(w)
+		entry.hook.OnWindowAdded(aw)
 	}
 }
 
 func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
+	aw := w.agentWindow()
 	var merged any
 	for _, entry := range a.snapshotHooks() {
 		merged = mergePanic(merged, callRecover(func() {
-			entry.hook.OnWindowRemoved(w)
+			entry.hook.OnWindowRemoved(aw)
 		}))
 	}
 	return merged
@@ -735,9 +737,10 @@ func (a *App) notifyResolveWaitersIfIdle(w *Window) {
 	if hasNewCommit {
 		w.lastNotifiedCommitSeq = commitSeq
 	}
+	aw := w.agentWindow()
 	for _, entry := range a.snapshotHooks() {
 		if quiescent || (hasNewCommit && commitSeq > entry.attachedCommitSeq) {
-			entry.hook.OnResolveWaiters(w)
+			entry.hook.OnResolveWaiters(aw)
 		}
 	}
 }

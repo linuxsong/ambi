@@ -10,8 +10,8 @@ import (
 
 var (
 	reRegisterSpace = regexp.MustCompile(`(?i)\bregister\s*\([^)]*\bspace\s*[0-9]+`)
-	reSamplerArray  = regexp.MustCompile(`(?i)\bSamplerState\s+\w+\s*\[`)
-	reSamplerDecl   = regexp.MustCompile(`(?i)\bSamplerState\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	reSamplerArray  = regexp.MustCompile(`(?i)\bSampler(?:Comparison)?State\s+\w+\s*\[`)
+	reSamplerDecl   = regexp.MustCompile(`(?i)\bSampler(?:Comparison)?State\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	reRegisterBind  = regexp.MustCompile(`(?i)\bregister\s*\(\s*([btus][0-9]+)\s*\)`)
 	reMainEntry     = regexp.MustCompile(`\bmain\s*\(`)
 	reCrossInput    = regexp.MustCompile(`(?s)struct\s+SPIRV_Cross_Input\s*\{([^}]*)\}`)
@@ -23,7 +23,7 @@ var (
 // and vertex-input contracts on transpiled HLSL before emission and during -check.
 func validateHLSLSM50(contract moduleContract, hlslRaw []byte) error {
 	key := contract.canonicalKey()
-	stripped := stripHLSLComments(string(hlslRaw))
+	stripped := stripHLSLPreprocessorLines(stripHLSLComments(string(hlslRaw)))
 	lower := strings.ToLower(stripped)
 	if reRegisterSpace.MatchString(stripped) {
 		return fmt.Errorf("%s: disallowed register space qualifier in HLSL SM 5.0", key)
@@ -46,7 +46,10 @@ func validateHLSLSM50(contract moduleContract, hlslRaw []byte) error {
 	if err := validateTopLevelHLSLResources(key, stripped); err != nil {
 		return err
 	}
-	gotRegs := extractHLSLRegisters(stripped)
+	gotRegs, err := extractHLSLRegisters(key, stripped)
+	if err != nil {
+		return err
+	}
 	wantRegs := contract.expectedRegisters()
 	if !slices.Equal(gotRegs, wantRegs) {
 		return fmt.Errorf("%s: HLSL register set mismatch: got %v, want %v", key, gotRegs, wantRegs)
@@ -91,16 +94,38 @@ func stripHLSLComments(src string) string {
 }
 
 func skipBlockComment(src string, i int, b *strings.Builder) int {
-	for i+1 < len(src) {
-		if src[i] == '*' && src[i+1] == '/' {
+	sawNewline := false
+	for i < len(src) {
+		if i+1 < len(src) && src[i] == '*' && src[i+1] == '/' {
+			if !sawNewline {
+				b.WriteByte(' ')
+			}
 			return i + 2
 		}
 		if src[i] == '\n' {
+			sawNewline = true
 			b.WriteByte('\n')
 		}
 		i++
 	}
+	if !sawNewline {
+		b.WriteByte(' ')
+	}
 	return len(src)
+}
+
+func stripHLSLPreprocessorLines(src string) string {
+	lines := strings.Split(src, "\n")
+	inDirective := false
+	for i, line := range lines {
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if !inDirective && !strings.HasPrefix(trimmedLeft, "#") {
+			continue
+		}
+		inDirective = strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`)
+		lines[i] = ""
+	}
+	return strings.Join(lines, "\n")
 }
 
 func topLevelHLSLStatements(src string) []string {
@@ -152,7 +177,21 @@ func topLevelHLSLStatements(src string) []string {
 	return stmts
 }
 
+func stripLeadingHLSLQualifiers(stmt string) string {
+	for {
+		stmt = strings.TrimSpace(stmt)
+		tok := reLeadingIdent.FindString(stmt)
+		switch strings.ToLower(tok) {
+		case "uniform", "globallycoherent", "extern", "row_major", "column_major", "precise", "groupshared":
+			stmt = stmt[len(tok):]
+		default:
+			return stmt
+		}
+	}
+}
+
 func isHLSLResourceDecl(stmt string) bool {
+	stmt = stripLeadingHLSLQualifiers(stmt)
 	tok := reLeadingIdent.FindString(stmt)
 	if tok == "" {
 		return false
@@ -180,19 +219,20 @@ func validateTopLevelHLSLResources(key, stripped string) error {
 	return nil
 }
 
-func extractHLSLRegisters(hlsl string) []string {
+func extractHLSLRegisters(key, hlsl string) ([]string, error) {
 	matches := reRegisterBind.FindAllStringSubmatch(hlsl, -1)
 	seen := make(map[string]bool, len(matches))
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
 		reg := strings.ToLower(m[1])
-		if !seen[reg] {
-			seen[reg] = true
-			out = append(out, reg)
+		if seen[reg] {
+			return nil, fmt.Errorf("%s: duplicate HLSL register binding %s", key, reg)
 		}
+		seen[reg] = true
+		out = append(out, reg)
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
 }
 
 func validateVertexInputSemantics(key, hlsl string, attrCount int) error {

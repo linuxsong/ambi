@@ -721,3 +721,87 @@ func TestDeliverSecondInstance(t *testing.T) {
 		t.Fatal("DeliverSecondInstance(actReject) = true, want false")
 	}
 }
+
+type dummyPendingFileDialog struct {
+	req      FileDialogRequestDTO
+	canceled bool
+	settled  bool
+	closed   bool
+}
+
+func (d *dummyPendingFileDialog) Request() FileDialogRequestDTO { return d.req }
+func (d *dummyPendingFileDialog) Canceled() bool                { return d.canceled }
+func (d *dummyPendingFileDialog) ResolveOpen([]any, error) bool {
+	if d.settled {
+		return false
+	}
+	d.settled = true
+	return true
+}
+func (d *dummyPendingFileDialog) ResolveSave(any, error) bool {
+	if d.settled {
+		return false
+	}
+	d.settled = true
+	return true
+}
+func (d *dummyPendingFileDialog) CompleteNativeClose() { d.closed = true }
+
+type dummyFileDialogAndCloseBridge struct {
+	hold     bool
+	pending  []PendingFileDialogHandle
+	requests []FileDialogRequestDTO
+	closed   bool
+}
+
+func (b *dummyFileDialogAndCloseBridge) StubOpenFiles([]any, error) {}
+func (b *dummyFileDialogAndCloseBridge) StubSaveFile(any, error)    {}
+func (b *dummyFileDialogAndCloseBridge) HoldFileDialogs(hold bool)  { b.hold = hold }
+func (b *dummyFileDialogAndCloseBridge) PendingFileDialogs() []PendingFileDialogHandle {
+	return b.pending
+}
+func (b *dummyFileDialogAndCloseBridge) FileDialogRequests() []FileDialogRequestDTO {
+	return b.requests
+}
+func (b *dummyFileDialogAndCloseBridge) ClearFileDialogRequests() { b.requests = nil }
+func (b *dummyFileDialogAndCloseBridge) RequestClose()            { b.closed = true }
+
+func TestFileDialogAndWindowCloseBridgeContracts(t *testing.T) {
+	t.Parallel()
+	req := FileDialogRequestDTO{
+		Kind:            "open",
+		Title:           "Pick",
+		Multiple:        true,
+		Directories:     false,
+		AllowedSuffixes: []string{".txt"},
+		ParentWindowID:  7,
+	}
+	pend := &dummyPendingFileDialog{req: req, canceled: true}
+	bridge := &dummyFileDialogAndCloseBridge{
+		pending:  []PendingFileDialogHandle{pend},
+		requests: []FileDialogRequestDTO{req},
+	}
+	var fd FileDialogBridge = bridge
+	var wc WindowCloseBridge = bridge
+	fd.HoldFileDialogs(true)
+	fd.StubOpenFiles(nil, nil)
+	fd.StubSaveFile(nil, nil)
+	if len(fd.PendingFileDialogs()) != 1 || !fd.PendingFileDialogs()[0].Canceled() || fd.PendingFileDialogs()[0].Request().ParentWindowID != 7 {
+		t.Fatalf("unexpected PendingFileDialogs state")
+	}
+	if !pend.ResolveOpen(nil, nil) || pend.ResolveOpen(nil, nil) {
+		t.Fatalf("ResolveOpen settled semantics mismatch")
+	}
+	pend.CompleteNativeClose()
+	if !pend.closed || len(fd.FileDialogRequests()) != 1 {
+		t.Fatalf("unexpected pending/requests state")
+	}
+	fd.ClearFileDialogRequests()
+	if len(fd.FileDialogRequests()) != 0 {
+		t.Fatalf("ClearFileDialogRequests did not clear")
+	}
+	wc.RequestClose()
+	if !bridge.closed {
+		t.Fatalf("RequestClose did not invoke close")
+	}
+}

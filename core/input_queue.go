@@ -133,7 +133,7 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 }
 
 func (w *Window) isLiveActive() bool {
-	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
 }
 
 func (w *Window) isVisibleActive() bool {

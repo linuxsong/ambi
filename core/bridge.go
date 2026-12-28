@@ -785,6 +785,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 	firstPanic = mergePanic(firstPanic, callRecover(func() {
 		a.clipboard.closeAll(a)
 	}))
+	firstPanic = mergePanic(firstPanic, a.abortAllFilePanelsOnAppClose())
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any
@@ -820,6 +821,7 @@ func (a *App) closeBareWindowCollectPanic(w *Window) any {
 	w.closed = true
 	var merged any
 	merged = mergePanic(merged, callRecover(func() { a.cancelSystemOpsByWindow(w, true) }))
+	merged = mergePanic(merged, callRecover(w.onCloseSystemIntegration))
 	merged = mergePanic(merged, closeWindowResourcesCollectPanic(w))
 	var dropped []extPostItem
 	merged = mergePanic(merged, callRecover(func() { dropped = a.closeWindowExternalPosts(w) }))

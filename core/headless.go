@@ -723,6 +723,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}))
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
+	closePanic = mergePanic(closePanic, callRecover(win.onCloseSystemIntegration))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
@@ -2287,4 +2288,8 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
-var _ corebridge.HeadlessHandle = (*headlessCore)(nil)
+var (
+	_ corebridge.HeadlessHandle    = (*headlessCore)(nil)
+	_ corebridge.FileDialogBridge  = (*headlessCore)(nil)
+	_ corebridge.WindowCloseBridge = (*headlessCore)(nil)
+)

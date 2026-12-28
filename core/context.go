@@ -329,6 +329,8 @@ type App struct {
 	agentHooks             []agentHookEntry
 	plat                   platform.Platform
 	clipboard              appClipboardState
+	filePanels             []*activeFilePanel
+	fileDialogStub         *headlessFileDialogStub
 	sysOps                 atomic.Pointer[appSystemOps]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64

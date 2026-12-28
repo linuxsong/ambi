@@ -1387,3 +1387,42 @@ func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
 		t.Fatalf("live Painter failed to record anim clock symmetrically: target=%+v rec=%+v", okTarget, okRec)
 	}
 }
+
+func TestCommittedCanvasStaticAndSettledMotionModeToggleOracleClean(t *testing.T) {
+	t.Parallel()
+	var anim Animated[float32]
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Column(
+			Canvas(func(p *Painter) {
+				p.FillRect(0, 0, 40, 20, testRGB(0.2, 0.4, 0.8))
+			}).Style(NewStyle().Width(40).Height(20).Build()),
+			Canvas(func(p *Painter) {
+				w := anim.Value(p)
+				p.FillRect(0, 0, 10+w, 20, testRGB(0.8, 0.3, 0.2))
+			}).Style(NewStyle().Width(80).Height(20).Build()),
+		),
+		Width:                200,
+		Height:               120,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hc.Close)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.win.Run(func(cx *Cx) {
+		anim.AnimateTo(cx, 30, Timing{}.Duration(100*time.Millisecond).Ease(Linear))
+	})
+	hc.Frame()
+	hc.Advance(120 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	hc.app.setMotionMode(platform.MotionWithoutMovement)
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after setMotionMode(WithoutMovement) failed: %v", err)
+	}
+	hc.app.setMotionMode(platform.MotionFull)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+}

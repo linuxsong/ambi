@@ -30,6 +30,7 @@ type overlayCold struct {
 	hasInheritedCtx                bool
 	hasPresentedInheritedTextColor bool
 	presentedInheritedTextColor    Color
+	presentedTheme                 *Theme
 	placed                         PlacedOverlay
 	flippedHorizontal              bool
 	flippedVertical                bool
@@ -1426,7 +1427,10 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		if ov.hasPresentedInheritedTextColor {
 			ovPrevText = ov.presentedInheritedTextColor
 		}
-		ovPrevTheme := nodePresentedTheme(t, ovNode)
+		ovPrevTheme := ov.presentedTheme
+		if ov.state != overlayActive || ovPrevTheme == nil {
+			ovPrevTheme = nodePresentedTheme(t, ovNode)
+		}
 		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath, ovPrevText, ovPrevTheme)
 		sub.commitRecord()
 		if !p.overlayTx.deferOverlayAnimReconcile(ovNode.id, rec.stillMoving, rec.delayWakeAt) && t.canRecordAnimState() {
@@ -1988,6 +1992,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		s.deactivated = append(s.deactivated, ovNode.id)
 	}
 	ov.state = state
+	ov.presentedTheme = nil
 	ov.ovDirty = 0
 	ov.pendingInhMask = 0
 	ov.placed = PlacedOverlay{}
@@ -2464,6 +2469,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 			ov := n.overlayCold()
 			if ov == nil {
 				return
+			}
+			if ov.state != overlayActive {
+				p.styleTx.recordOverlayTextHost(n)
 			}
 			ov.state = overlayActive
 			ov.hasDiagSig = false

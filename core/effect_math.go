@@ -230,6 +230,12 @@ func stepEffectScale(n *RenderNode, accLogical, basePhys, es, er float32) (nextL
 	if !validEffectDomain(es, er) || !isInvertibleScale32(nextLogical) || !isInvertibleScale32(nextPhys) || !canMapBoundsFinite(n, es, er) {
 		return 0, false
 	}
+	origin := effectOriginPoint(n)
+	if !isFinite(origin.X) || !isFinite(origin.Y) ||
+		float64(nextPhys)*math.Abs(float64(origin.X)) > math.MaxFloat32 ||
+		float64(nextPhys)*math.Abs(float64(origin.Y)) > math.MaxFloat32 {
+		return 0, false
+	}
 	return nextLogical, true
 }
 

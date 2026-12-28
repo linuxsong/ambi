@@ -628,6 +628,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	vpChanged := p.viewportChanged()
 	scale := normalizeScale(p.viewScale)
 
+	p.prepareAnimationConsumersForFrame()
 	var preTree *treeStore
 	var oracle *frameOracleRun
 	verify := p.shouldVerifyIncremental()
@@ -637,7 +638,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	p.prepareAnimationConsumersForFrame()
 
 	normalReturn := false
 	presentSt := presentRestartState{

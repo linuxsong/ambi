@@ -954,6 +954,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				spec:                           sc.overlay.spec,
 				hasPresentedInheritedTextColor: sc.overlay.hasPresentedInheritedTextColor,
 				presentedInheritedTextColor:    sc.overlay.presentedInheritedTextColor,
+				presentedTheme:                 sc.overlay.presentedTheme,
 				placed:                         sc.overlay.placed,
 				flippedHorizontal:              sc.overlay.flippedHorizontal,
 				flippedVertical:                sc.overlay.flippedVertical,
@@ -1830,6 +1831,9 @@ func compareNodeOverlay(
 		return mismatchf("%s overlayCold presentedInheritedTextColor mismatch: main=(%v,%+v) ref=(%v,%+v)",
 			path, mo.hasPresentedInheritedTextColor, mo.presentedInheritedTextColor,
 			ro.hasPresentedInheritedTextColor, ro.presentedInheritedTextColor)
+	}
+	if !themesEqualPtr(mo.presentedTheme, ro.presentedTheme) {
+		return mismatchf("%s overlayCold presentedTheme mismatch", path)
 	}
 	if mo.lastMatchSig.enabled != ro.lastMatchSig.enabled ||
 		!float32Equal(mo.lastMatchSig.triggerWidth, ro.lastMatchSig.triggerWidth) ||

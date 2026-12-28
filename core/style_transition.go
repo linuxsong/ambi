@@ -210,7 +210,7 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 	d.lastStateFlags = s.lastStateFlags
 }
 
-const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
+const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
 
 type scrollRuntimeSnapshot struct {
 	hadScrollCold  bool
@@ -340,6 +340,7 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
 	}
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
+	updateFlag(&n.flags, flagHidden, n.flags&(flagStyleHidden|flagCollapsed) != 0)
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
@@ -510,8 +511,9 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 			p.styleScratch = resolvedStyle{}
 		}
 		prevEffScale, prevEffRot, prevEffActive = prevVisualEffectFromEntry(n, entry)
-		prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && n.cold.anim.scaleCooldownEnd.After(p.now)
+		prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && !n.cold.anim.scaleCooldownEnd.IsZero()
 		prevFlags = (n.flags &^ styleRollbackHotFlags) | entry.prevHotFlags
+		updateFlag(&prevFlags, flagHidden, prevFlags&(flagStyleHidden|flagCollapsed) != 0)
 		prevOpacity = entry.prevOpacity
 		prevDir = entry.prevLayoutDir
 		return
@@ -525,7 +527,7 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 		p.styleScratch = resolvedStyle{}
 	}
 	prevEffScale, prevEffRot, prevEffActive = nodeVisualEffect(n)
-	prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && n.cold.anim.scaleCooldownEnd.After(p.now)
+	prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && !n.cold.anim.scaleCooldownEnd.IsZero()
 	prevFlags = n.flags
 	prevOpacity = n.opacity
 	prevDir = n.effectiveLayoutDir()
@@ -632,6 +634,11 @@ func nodePresentedTheme(t *treeStore, n *RenderNode) *Theme {
 		if prev, ok := prevMap[cur.id]; ok && prev.theme != nil {
 			return prev.theme
 		}
+		if cur.isOverlayHost() {
+			if ov := cur.overlayCold(); ov != nil && ov.state == overlayActive && ov.presentedTheme != nil {
+				return ov.presentedTheme
+			}
+		}
 		if cur.cold != nil && cur.cold.theme != nil && cur.cold.theme.presentedOverride != nil {
 			return cur.cold.theme.presentedOverride
 		}
@@ -646,6 +653,11 @@ func nodePresentedTheme(t *treeStore, n *RenderNode) *Theme {
 }
 
 func prevNodePresentedTheme(t *treeStore, n *RenderNode, parentPrevTheme *Theme) *Theme {
+	if n != nil && t != nil {
+		if prev, ok := t.presented.prevMap[n.id]; ok && prev.theme != nil {
+			return prev.theme
+		}
+	}
 	if n != nil && n.cold != nil && n.cold.theme != nil && n.cold.theme.presentedOverride != nil {
 		return n.cold.theme.presentedOverride
 	}
@@ -914,9 +926,13 @@ func stepStyleTransitionChannel(
 	toVec := channelTargetVec(nextTargets, k)
 
 	if ch.active && (!verMatch || !allowed) {
+		snappedFrom := ch.to
 		*ch = animChannel{}
-	}
-	if ch.active && ch.to != toVec {
+		if !allowed || dur <= 0 || snappedFrom == toVec {
+			return vec4{}, animSettled, time.Time{}
+		}
+		ch.startTo(snappedFrom, toVec, vec4{}, dims, now, dur, delay, ease)
+	} else if ch.active && ch.to != toVec {
 		if dur <= 0 || !allowed {
 			*ch = animChannel{}
 		} else {
@@ -967,7 +983,7 @@ func (p *framePipeline) applyStyleTransitions(
 	if n.cold != nil {
 		prevAnim = n.cold.anim
 	}
-	if n.flags&flagStylePresented == 0 || n.flags&flagHidden != 0 {
+	if n.flags&flagStylePresented == 0 || n.flags&flagStyleHidden != 0 {
 		dyn.hasEffOverride = false
 		dyn.effScale = 0
 		dyn.effRotation = 0
@@ -1177,31 +1193,42 @@ func (p *framePipeline) promoteSkipPaintDynEntryToPrevMap(e *dynStyleTxEntry) {
 		return
 	}
 	t := p.tree
-	if n.flags&flagStylePresented != 0 {
-		if _, exists := t.presented.prevMap[n.id]; !exists {
-			prev := presentedStylePrev{
-				effInheritedText: nodePresentedInheritedRawTextColor(t, n),
-				theme:            nodePresentedTheme(t, n),
-			}
-			if e.hadDyn && e.prevSnap.hasResolved {
-				prev.rs = e.prevSnap.resolved
-				prev.hasStyle = true
-				prev.rawText, prev.hasRawText = presentedDynRawTextColor(n, &e.prevSnap.resolved, e.prevSnap.hasRawTextColor, e.prevSnap.lastRawTextColor)
-			} else {
-				var scratch resolvedStyle
-				rs, hasRaw, raw := declaredNodeStyleSnapshot(n, &scratch)
-				if rs != nil {
-					prev.rs = *rs
-					prev.hasStyle = true
-				}
-				prev.hasRawText = hasRaw
-				prev.rawText = raw
-			}
-			if t.presented.prevMap == nil {
-				t.presented.prevMap = make(map[NodeID]presentedStylePrev, 8)
-			}
-			t.presented.prevMap[n.id] = prev
+	_, hasPrev := t.presented.prevMap[n.id]
+	if !hasPrev && e.hadDyn && e.prevSnap.hasResolved && !e.retiredToStatic && n.cold != nil && n.cold.dynStyle != nil {
+		dyn := n.cold.dynStyle
+		if dyn.hasResolved &&
+			dyn.resolved == e.prevSnap.resolved &&
+			dyn.hasRawTextColor == e.prevSnap.hasRawTextColor &&
+			dyn.lastRawTextColor == e.prevSnap.lastRawTextColor &&
+			dyn.hasEffOverride == e.prevSnap.hasEffOverride &&
+			dyn.effScale == e.prevSnap.effScale &&
+			dyn.effRotation == e.prevSnap.effRotation {
+			return
 		}
+	}
+	if n.flags&flagStylePresented != 0 && !hasPrev {
+		prev := presentedStylePrev{
+			effInheritedText: nodePresentedInheritedRawTextColor(t, n),
+			theme:            nodePresentedTheme(t, n),
+		}
+		if e.hadDyn && e.prevSnap.hasResolved {
+			prev.rs = e.prevSnap.resolved
+			prev.hasStyle = true
+			prev.rawText, prev.hasRawText = presentedDynRawTextColor(n, &e.prevSnap.resolved, e.prevSnap.hasRawTextColor, e.prevSnap.lastRawTextColor)
+		} else {
+			var scratch resolvedStyle
+			rs, hasRaw, raw := declaredNodeStyleSnapshot(n, &scratch)
+			if rs != nil {
+				prev.rs = *rs
+				prev.hasStyle = true
+			}
+			prev.hasRawText = hasRaw
+			prev.rawText = raw
+		}
+		if t.presented.prevMap == nil {
+			t.presented.prevMap = make(map[NodeID]presentedStylePrev, 8)
+		}
+		t.presented.prevMap[n.id] = prev
 	}
 	t.markDirty(n, dirtyStyle)
 }
@@ -1218,14 +1245,13 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 		p.promoteSkipPaintDynEntryToPrevMap(&p.styleTx.dynEntries[i])
 	}
 	for i := range p.styleTx.animEntries {
-		if n := p.styleTx.animEntries[i].node; n != nil && n.flags&flagDead == 0 {
+		e := &p.styleTx.animEntries[i]
+		if n := e.node; n != nil && n.flags&flagDead == 0 &&
+			(e.clearAnim || !e.hasNextAnim || n.cold == nil || n.cold.anim == nil || *n.cold.anim != e.nextAnim) {
 			t.markDirty(n, dirtyStyle)
 		}
 	}
 	for _, id := range p.styleTx.presentedNodes {
-		if _, inDyn := p.styleTx.dynIndex[id]; inDyn {
-			continue
-		}
 		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 && n.flags&flagHidden != 0 && n.cold != nil && n.cold.anim != nil {
 			t.markDirty(n, dirtyStyle)
 		}
@@ -1374,6 +1400,11 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		if ov := ovNode.overlayCold(); ov != nil && ov.hasInheritedCtx {
 			ov.hasPresentedInheritedTextColor = true
 			ov.presentedInheritedTextColor = ov.inheritedCtx.textColor
+			if ov.state == overlayActive {
+				ov.presentedTheme = ov.inheritedCtx.theme
+			} else {
+				ov.presentedTheme = nil
+			}
 		}
 	}
 	t.presented.appTheme = baseTheme
@@ -1446,6 +1477,11 @@ func syncPresentedSubtree(n *RenderNode, inInactiveOverlay bool) {
 			if ov.hasInheritedCtx {
 				ov.hasPresentedInheritedTextColor = true
 				ov.presentedInheritedTextColor = ov.inheritedCtx.textColor
+				if ov.state == overlayActive {
+					ov.presentedTheme = ov.inheritedCtx.theme
+				} else {
+					ov.presentedTheme = nil
+				}
 			}
 			if ov.state != overlayActive {
 				nextInactive = true
@@ -1536,8 +1572,8 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()
-	p.rollbackStyleAnimTx()
 	p.rollbackScrollFrameMutations(st)
+	p.rollbackStyleAnimTx()
 	p.rollbackOverlayPublishTx()
 	if p.tree != nil {
 		p.tree.pruneDeadRefs()

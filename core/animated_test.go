@@ -1049,3 +1049,131 @@ func TestAnimatedColorKeyframesInThemeScopePaintBindings(t *testing.T) {
 		t.Fatalf("WithTheme PaintBindings Color Keyframes midpoint = %+v, want ~(0.5, 0.5, 0.2)", got)
 	}
 }
+
+func TestAnimatedColorAnimateToThemeSwitchDuringDelayAndMotion(t *testing.T) {
+	t.Parallel()
+	themeA := *LightTheme()
+	themeA.Surface = testRGB(0.1, 0.1, 0.9)
+	themeA.Accent = testRGB(0.1, 0.9, 0.1)
+	themeB := *DarkTheme()
+	themeB.Surface = testRGB(0.9, 0.1, 0.1)
+	themeB.Accent = testRGB(0.9, 0.9, 0.1)
+	themeC := *DarkTheme()
+	themeC.Surface = testRGB(0.2, 0.2, 0.2)
+	themeC.Accent = testRGB(0.2, 0.8, 0.8)
+
+	for _, ease := range []Easing{Linear, SpringBounce(0.2)} {
+		name := "linear"
+		if ease.isSpring() {
+			name = "spring"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var anim Animated[Color]
+			anim.Set(ColorSurface)
+			boxRef := NewRef()
+			hc := newAnimManualHeadless(t, Div().Ref(boxRef).Style(NewStyle().Width(50).Height(30).Build()).Paint(PaintBindings{
+				Background: &anim,
+			}), true)
+			hc.app.SetTheme(&themeA)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			hc.win.Run(func(cx *Cx) {
+				anim.AnimateTo(cx, ColorAccent, Timing{}.Duration(200*time.Millisecond).Delay(100*time.Millisecond).Ease(ease))
+			})
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			hc.Advance(50 * time.Millisecond)
+			hc.app.SetTheme(&themeB)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			box := resolveNodeByRef(hc, boxRef)
+			gotDelay := box.cold.dynStyle.resolved.bg
+			wantBStart := ColorSurface.Resolve(&themeB)
+			if !approxFloat32(gotDelay.R, wantBStart.R, 0.02) || !approxFloat32(gotDelay.G, wantBStart.G, 0.02) || !approxFloat32(gotDelay.B, wantBStart.B, 0.02) {
+				t.Fatalf("delay phase bg = %+v, want themeB.Surface %+v", gotDelay, wantBStart)
+			}
+
+			hc.Advance(50 * time.Millisecond)
+			assertVerifyClean(t, hc)
+			gotEdge := box.cold.dynStyle.resolved.bg
+			if !approxFloat32(gotEdge.R, wantBStart.R, 0.02) || !approxFloat32(gotEdge.G, wantBStart.G, 0.02) || !approxFloat32(gotEdge.B, wantBStart.B, 0.02) {
+				t.Fatalf("first moving frame past delay jumped to %+v, want themeB.Surface %+v", gotEdge, wantBStart)
+			}
+
+			if !ease.isSpring() {
+				hc.Advance(100 * time.Millisecond)
+				assertVerifyClean(t, hc)
+				gotMidB := box.cold.dynStyle.resolved.bg
+				if !approxFloat32(gotMidB.R, 0.9, 0.05) || !approxFloat32(gotMidB.G, 0.5, 0.05) || !approxFloat32(gotMidB.B, 0.1, 0.05) {
+					t.Fatalf("midpoint bg under themeB = %+v, want ~(0.9, 0.5, 0.1)", gotMidB)
+				}
+
+				hc.app.SetTheme(&themeC)
+				hc.Frame()
+				assertVerifyClean(t, hc)
+				gotMidC := box.cold.dynStyle.resolved.bg
+				if !approxFloat32(gotMidC.R, 0.2, 0.05) || !approxFloat32(gotMidC.G, 0.5, 0.05) || !approxFloat32(gotMidC.B, 0.5, 0.05) {
+					t.Fatalf("midpoint bg after motion-phase switch to themeC = %+v, want ~(0.2, 0.5, 0.5)", gotMidC)
+				}
+			}
+		})
+	}
+}
+
+func TestAnimatedSameTargetFastPathAcrossMotionEpochSettlesImmediately(t *testing.T) {
+	t.Parallel()
+	var anim Animated[float32]
+	hc := newAnimManualHeadless(t, Div().Style(NewStyle().Width(40).Height(40).Build()), true)
+	hc.Settle()
+
+	hc.win.Run(func(cx *Cx) {
+		anim.AnimateTo(cx, 100, Timing{}.Duration(200*time.Millisecond).Ease(Linear))
+	})
+	hc.Frame()
+	hc.Advance(40 * time.Millisecond)
+
+	hc.app.setMotionMode(platform.MotionWithoutMovement)
+	hc.app.setMotionMode(platform.MotionFull)
+
+	settled := 0
+	hc.win.Run(func(cx *Cx) {
+		anim.AnimateTo(cx, 100, Timing{}.Duration(200*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) {
+			settled++
+		})
+	})
+	hc.Advance(0)
+	if settled != 1 {
+		t.Fatalf("same-target AnimateTo.OnSettled after epoch bump must fire immediately, got settled=%d", settled)
+	}
+}
+
+func TestAnimatedExtremeCubicBezierOvershootStaysFinite(t *testing.T) {
+	t.Parallel()
+	hc := newAnimManualHeadless(t, Div().Style(NewStyle().Width(40).Height(40).Build()), true)
+	hc.Settle()
+
+	for _, ease := range []Easing{
+		CubicBezier(0.25, 1e38, 0.75, 1e38),
+		CubicBezier(0.25, -1e38, 0.75, -1e38),
+	} {
+		var animTo Animated[float32]
+		var animKeys Animated[float32]
+		hc.win.Run(func(cx *Cx) {
+			animTo.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Ease(ease))
+			animKeys.Keyframes(cx, Timing{}.Duration(100*time.Millisecond).Ease(ease), 0, 100)
+		})
+		now := hc.win.currentNow().Add(50 * time.Millisecond)
+		epoch := effectiveMotionEpoch(hc.app)
+		valTo, velTo, phaseTo, _ := animTo.evalAt(now, platform.MotionFull, epoch, LightTheme())
+		if phaseTo != animMoving || !isFinite(valTo) || !isFinite(velTo[0]) {
+			t.Fatalf("AnimateTo extreme CubicBezier produced non-finite output: phase=%v val=%v vel=%v", phaseTo, valTo, velTo[0])
+		}
+		valKeys, velKeys, phaseKeys, _ := animKeys.evalAt(now, platform.MotionFull, epoch, LightTheme())
+		if phaseKeys != animMoving || !isFinite(valKeys) || !isFinite(velKeys[0]) {
+			t.Fatalf("Keyframes extreme CubicBezier produced non-finite output: phase=%v val=%v vel=%v", phaseKeys, valKeys, velKeys[0])
+		}
+	}
+}

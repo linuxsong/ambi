@@ -188,7 +188,7 @@ func (a *Animated[T]) evalKeyframesAt(now time.Time, th *Theme) (val T, vel vec4
 	for d := range dims {
 		f0 := float64(vA[d])
 		diff := float64(vB[d]) - f0
-		out[d] = float32(f0 + diff*k)
+		out[d] = clampFloat32Finite(f0 + diff*k)
 		if segDurSec > 0 {
 			vel[d] = clampFloat32Finite(diff * dk / segDurSec)
 		}
@@ -206,7 +206,12 @@ func (a *Animated[T]) evalAt(now time.Time, mode platform.MotionMode, epoch moti
 	if !a.ch.active {
 		return a.targetRaw, vec4{}, animSettled, time.Time{}
 	}
-	v, vel, phase := a.ch.sample(now)
+	ch := a.ch
+	if isColorAnimated[T]() {
+		ch.from, _ = animatedToVec4(a.fromRaw, th)
+		ch.to, _ = animatedToVec4(a.targetRaw, th)
+	}
+	v, vel, phase := ch.sample(now)
 	switch phase {
 	case animSettled:
 		return a.targetRaw, vec4{}, animSettled, time.Time{}
@@ -508,6 +513,10 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	if !a.loop && !a.suppressedLoop && !keyframesInFlight && a.targetRaw == target {
 		a.axis = axis
 		if a.startEpoch != curEpoch || len(a.keysRaw) > 0 {
+			if a.startEpoch != curEpoch && a.settle == settlePending {
+				a.settle = settleReady
+				a.settleAt = now
+			}
 			a.ch = animChannel{}
 			a.keysRaw = nil
 			a.totalDur = 0

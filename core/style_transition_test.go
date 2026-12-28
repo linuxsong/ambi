@@ -2867,6 +2867,9 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 	if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
 		t.Fatalf("expected pure-layout skipPaint discrete input flush: %+v -> %+v", c0, c1)
 	}
+	if err := hc.pipeline().lastVerifyErr; err != nil {
+		t.Fatalf("skipPaint incremental verification failed: %v", err)
+	}
 	if activeNode.flags&flagHidden == 0 || delayedNode.flags&flagHidden == 0 {
 		t.Fatal("expected both OverflowRow items collapsed by skipPaint layout")
 	}
@@ -2906,6 +2909,184 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 	if !approxFloat32(gotDelayed.G, 0.8, 0.02) || !approxFloat32(gotDelayed.B, 0.2, 0.02) {
 		t.Fatalf("unfolded delayed item bg = %+v, want target Green ~(0.1, 0.8, 0.2)", gotDelayed)
 	}
+
+	t.Run("narrow_skipPaint_collapse_then_wide_visible_unfold_keeps_midflight", func(t *testing.T) {
+		t.Parallel()
+		start := NewState(false)
+		itemRef := NewRef()
+		red := testRGB(0.9, 0.1, 0.1)
+		blue := testRGB(0.1, 0.2, 0.9)
+		subHC := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			bg := blue
+			if start.Get(cx) {
+				bg = red
+			}
+			return Column(
+				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+				OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div().Style(NewStyle().Width(90).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div().Ref(itemRef).Style(
+								NewStyle().Width(90).Height(30).Background(bg).
+									Transition(200 * time.Millisecond).Ease(Linear).Build(),
+							),
+						},
+					},
+				}).Style(NewStyle().Height(30).Build()),
+			)
+		}), true)
+		subHC.Resize(320, 120, 1)
+		subHC.Settle()
+		assertVerifyClean(t, subHC)
+
+		start.Set(true)
+		subHC.Frame()
+		subHC.Advance(60 * time.Millisecond)
+		assertVerifyClean(t, subHC)
+
+		itemNode := resolveNodeByRef(subHC, itemRef)
+		subPipe := subHC.pipeline()
+		subPipe.viewWidth = 110
+		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
+		c0 := subHC.Counters()
+		subHC.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		c1 := subHC.Counters()
+		if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+			t.Fatalf("expected narrow skipPaint flush: %+v -> %+v", c0, c1)
+		}
+		if err := subHC.pipeline().lastVerifyErr; err != nil {
+			t.Fatalf("narrow skipPaint verification failed: %v", err)
+		}
+		if itemNode.flags&flagCollapsed == 0 {
+			t.Fatal("expected item collapsed by narrow skipPaint")
+		}
+
+		subPipe.viewWidth = 320
+		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
+		subPipe.now = subPipe.now.Add(40 * time.Millisecond)
+		subHC.Frame()
+		assertVerifyClean(t, subHC)
+		if itemNode.flags&flagHidden != 0 {
+			t.Fatal("expected item unfolded on wide visible frame")
+		}
+		if itemNode.cold == nil || itemNode.cold.anim == nil || !itemNode.cold.anim.channels[animChBg].active {
+			t.Fatalf("expected bg transition to stay active mid-flight after skipPaint collapse + wide unfold, got anim=%+v", itemNode.cold.anim)
+		}
+		got := itemNode.cold.dynStyle.resolved.bg
+		if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.B, 0.5, 0.06) {
+			t.Fatalf("unfolded midpoint bg = %+v, want ~(0.5, 0.15, 0.5)", got)
+		}
+	})
+
+	t.Run("two_consecutive_narrow_skipPaint_with_clock_advance", func(t *testing.T) {
+		t.Parallel()
+		start := NewState(false)
+		itemRef := NewRef()
+		red := testRGB(0.9, 0.1, 0.1)
+		blue := testRGB(0.1, 0.2, 0.9)
+		subHC := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			bg := blue
+			if start.Get(cx) {
+				bg = red
+			}
+			return Column(
+				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+				OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div().Style(NewStyle().Width(90).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div().Ref(itemRef).Style(
+								NewStyle().Width(90).Height(30).Background(bg).
+									Transition(200 * time.Millisecond).Ease(Linear).Build(),
+							),
+						},
+					},
+				}).Style(NewStyle().Height(30).Build()),
+			)
+		}), true)
+		subHC.Resize(320, 120, 1)
+		subHC.Settle()
+		assertVerifyClean(t, subHC)
+
+		start.Set(true)
+		subHC.Frame()
+		subHC.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, subHC)
+
+		itemNode := resolveNodeByRef(subHC, itemRef)
+		subPipe := subHC.pipeline()
+		subPipe.viewWidth = 110
+		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
+		c0 := subHC.Counters()
+		subHC.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		c1 := subHC.Counters()
+		if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+			t.Fatalf("expected first narrow skipPaint flush: %+v -> %+v", c0, c1)
+		}
+		if err := subHC.pipeline().lastVerifyErr; err != nil {
+			t.Fatalf("first narrow skipPaint verification failed: %v", err)
+		}
+
+		subPipe.now = subPipe.now.Add(50 * time.Millisecond)
+		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
+		c2 := subHC.Counters()
+		subHC.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseUp,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		c3 := subHC.Counters()
+		if c3.Layouts != c2.Layouts+1 || c3.Paints != c2.Paints {
+			t.Fatalf("expected second narrow skipPaint flush: %+v -> %+v", c2, c3)
+		}
+		if err := subHC.pipeline().lastVerifyErr; err != nil {
+			t.Fatalf("second narrow skipPaint verification failed: %v", err)
+		}
+		if itemNode.flags&flagCollapsed == 0 {
+			t.Fatal("expected item still collapsed after second narrow skipPaint")
+		}
+
+		subPipe.viewWidth = 320
+		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
+		subHC.Frame()
+		assertVerifyClean(t, subHC)
+		if itemNode.cold == nil || itemNode.cold.anim == nil || !itemNode.cold.anim.channels[animChBg].active {
+			t.Fatalf("expected transition still active mid-flight after consecutive narrow skipPaint + unfold, got anim=%+v", itemNode.cold.anim)
+		}
+		got := itemNode.cold.dynStyle.resolved.bg
+		if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.B, 0.5, 0.06) {
+			t.Fatalf("midpoint bg after two narrow skipPaint = %+v, want ~(0.5, 0.15, 0.5)", got)
+		}
+	})
 }
 
 func TestCollapsedDynamicChildUnderVisibleTextTransitionAncestor(t *testing.T) {
@@ -3168,4 +3349,612 @@ func TestUnwindPresentFailureRestoresScrollOffsetWhenPhase2DropsScrollable(t *te
 				box2.flags&flagScrollable != 0, box2.scrollCold().canScrollY)
 		}
 	})
+}
+
+func TestSkipPaintCleanDynamicNodesDiscreteInputOracleClean(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+	green := testRGB(0.1, 0.8, 0.2)
+	cleanHoverRef := NewRef()
+	cleanTransRef := NewRef()
+	btnRef := NewRef()
+
+	hc := newAnimManualHeadless(t, Column(
+		Div().Ref(btnRef).Style(
+			NewStyle().Width(60).Height(30).Background(blue).Active(NewStyle().Background(red).Build()).Build(),
+		),
+		Div().Ref(cleanHoverRef).Style(
+			NewStyle().Width(60).Height(30).Background(green).Hover(NewStyle().Background(red).Build()).Build(),
+		),
+		Div().Ref(cleanTransRef).Style(
+			NewStyle().Width(60).Height(30).Background(blue).Transition(150*time.Millisecond).Ease(Linear).Build(),
+		),
+	), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	pipe := hc.pipeline()
+	pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+	c0 := hc.Counters()
+	hc.SendPointer(corebridge.PointerInput{
+		Phase:     corebridge.PointerPhaseDown,
+		Type:      corebridge.PointerTypeMouse,
+		Primary:   true,
+		Button:    uint8(PointerButtonPrimary),
+		PointerID: int(MousePointerID),
+		PositionX: 10,
+		PositionY: 10,
+	})
+	c1 := hc.Counters()
+	if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+		t.Fatalf("expected skipPaint flush: %+v -> %+v", c0, c1)
+	}
+	if err := hc.pipeline().lastVerifyErr; err != nil {
+		t.Fatalf("skipPaint incremental verification failed: %v", err)
+	}
+	cleanHover := resolveNodeByRef(hc, cleanHoverRef)
+	cleanTrans := resolveNodeByRef(hc, cleanTransRef)
+	if _, exists := hc.liveTree().presented.prevMap[cleanHover.id]; exists {
+		t.Fatal("clean Hover node must not be promoted into prevMap on skipPaint")
+	}
+	if _, exists := hc.liveTree().presented.prevMap[cleanTrans.id]; exists {
+		t.Fatal("clean Transition node must not be promoted into prevMap on skipPaint")
+	}
+	hc.Frame()
+	assertVerifyClean(t, hc)
+}
+
+func TestStyleTransitionMotionEpochRoundTripNoResurrect(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+	green := testRGB(0.1, 0.8, 0.2)
+
+	t.Run("without_movement_to_full_unchanged_and_changed", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		boxRef := NewRef()
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sb := NewStyle().Width(60).Height(30).Transition(200 * time.Millisecond).Ease(Linear)
+			switch phase.Get(cx) {
+			case 0:
+				sb.Background(blue).ScaleEffect(1.0)
+			case 1:
+				sb.Background(red).ScaleEffect(2.0)
+			default:
+				sb.Background(red).ScaleEffect(3.0)
+			}
+			return Div().Ref(boxRef).Style(sb.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		phase.Set(1)
+		hc.Frame()
+		hc.Advance(80 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		box := resolveNodeByRef(hc, boxRef)
+		if box.cold == nil || box.cold.anim == nil || !box.cold.anim.channels[animChScale].active || !box.cold.anim.channels[animChBg].active {
+			t.Fatalf("expected active scale and bg transitions before epoch jump: %+v", box.cold.anim)
+		}
+
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		hc.app.setMotionMode(platform.MotionFull)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.cold.anim != nil && box.cold.anim.channels[animChScale].active {
+			t.Fatal("scale channel must snap without resurrecting after WithoutMovement -> Full with unchanged target")
+		}
+		gotScale, _, _ := nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 2.0, 0.01) {
+			t.Fatalf("snapped scale = %v, want 2.0", gotScale)
+		}
+		if box.cold.anim == nil || !box.cold.anim.channels[animChBg].active {
+			t.Fatal("bg channel must keep animating across WithoutMovement -> Full")
+		}
+
+		hc.Advance(200 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		phase.Set(0)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		hc.app.setMotionMode(platform.MotionFull)
+		phase.Set(2)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		midScale, _, _ := nodeVisualEffect(box)
+		if !approxFloat32(midScale, 2.0, 0.06) {
+			t.Fatalf("changed target after epoch jump must start from snappedFrom=1.0 to 3.0 (mid 2.0), got %v", midScale)
+		}
+	})
+
+	t.Run("instant_to_full_unchanged_and_changed", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		boxRef := NewRef()
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sb := NewStyle().Width(60).Height(30).Transition(200 * time.Millisecond).Ease(Linear)
+			switch phase.Get(cx) {
+			case 0:
+				sb.Background(blue).ScaleEffect(1.0)
+			case 1:
+				sb.Background(red).ScaleEffect(2.0)
+			default:
+				sb.Background(green).ScaleEffect(3.0)
+			}
+			return Div().Ref(boxRef).Style(sb.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		phase.Set(1)
+		hc.Frame()
+		hc.Advance(80 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		box := resolveNodeByRef(hc, boxRef)
+
+		hc.app.setMotionMode(platform.MotionInstant)
+		hc.app.setMotionMode(platform.MotionFull)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.cold.anim != nil && (box.cold.anim.channels[animChBg].active || box.cold.anim.channels[animChScale].active) {
+			t.Fatalf("channels must snap without resurrecting after Instant -> Full: %+v", box.cold.anim)
+		}
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.9, 0.02) {
+			t.Fatalf("snapped bg = %+v, want Red", box.cold.dynStyle.resolved.bg)
+		}
+
+		phase.Set(0)
+		hc.Frame()
+		hc.Advance(80 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		hc.app.setMotionMode(platform.MotionInstant)
+		hc.app.setMotionMode(platform.MotionFull)
+		phase.Set(2)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		midBg := box.cold.dynStyle.resolved.bg
+		if !approxFloat32(midBg.G, 0.5, 0.06) || !approxFloat32(midBg.B, 0.55, 0.06) {
+			t.Fatalf("bg after Instant -> Full + new target must start from snappedFrom=Blue to Green, got %+v", midBg)
+		}
+	})
+}
+
+func TestPrePONRRollbackPreservesFlagHiddenInvariantOnOverflowRow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		startWidth float32
+		nextWidth  float32
+	}{
+		{name: "collapse_then_panic", startWidth: 320, nextWidth: 110},
+		{name: "unfold_then_panic", startWidth: 110, nextWidth: 320},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			toggle := NewState(false)
+			itemRef := NewRef()
+			red := testRGB(0.9, 0.1, 0.1)
+			blue := testRGB(0.1, 0.2, 0.9)
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				bg := blue
+				if toggle.Get(cx) {
+					bg = red
+				}
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div().Style(NewStyle().Width(90).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div().Ref(itemRef).Style(
+								NewStyle().Width(90).Height(30).Background(bg).
+									Hover(NewStyle().Background(red).Build()).Build(),
+							),
+						},
+					},
+				}).Style(NewStyle().Height(30).Build())
+			}), true)
+			hc.Resize(tc.startWidth, 100, 1)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			item := resolveNodeByRef(hc, itemRef)
+			pipe := hc.pipeline()
+			toggle.Set(true)
+			pipe.viewWidth = tc.nextWidth
+			pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+			pipe.beforePublishStepHook = func(step int) {
+				if step == 2 {
+					panic("pre-PONR OverflowRow rollback test")
+				}
+			}
+			panicked := false
+			func() {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				hc.Frame()
+			}()
+			pipe.beforePublishStepHook = nil
+			if !panicked {
+				t.Fatal("expected pre-PONR panic")
+			}
+			gotHidden := item.flags&flagHidden != 0
+			wantHidden := item.flags&(flagStyleHidden|flagCollapsed) != 0
+			if gotHidden != wantHidden {
+				t.Fatalf("flagHidden invariant violated after unwind: flags=0x%x hidden=%v want=%v", item.flags, gotHidden, wantHidden)
+			}
+
+			pipe.beginStyleAnimTx()
+			entry := pipe.styleTx.ensureDynEntry(item)
+			origFlags := item.flags
+			updateFlag(&item.flags, flagCollapsed, origFlags&flagCollapsed == 0)
+			_, _, _, _, _, _, _, prevFlags, _, _ := pipe.resolveDynamicPrevBaseline(item, item.cold.dynStyle, entry)
+			item.flags = origFlags
+			pipe.clearStyleAnimTx()
+			if (prevFlags&flagHidden != 0) != (prevFlags&(flagStyleHidden|flagCollapsed) != 0) {
+				t.Fatalf("resolveDynamicPrevBaseline prevFlags invariant violated: 0x%x", prevFlags)
+			}
+
+			hc.Frame()
+			assertVerifyClean(t, hc)
+		})
+	}
+}
+
+func TestCrossWithThemeMigrationAfterSkipPaintRollbackAndOverlay(t *testing.T) {
+	t.Parallel()
+	themeA := *LightTheme()
+	themeA.Accent = testRGB(0.1, 0.2, 0.9)
+	themeB := *DarkTheme()
+	themeB.Accent = testRGB(0.9, 0.2, 0.1)
+
+	for _, viaRollback := range []bool{false, true} {
+		name := "container_skipPaint_then_descendant_transition"
+		if viaRollback {
+			name = "container_rollback_then_descendant_transition"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			gk := NewGlobalKey()
+			inB := NewState(false)
+			descTick := NewState(0)
+			descRef := NewRef()
+			red := testRGB(0.9, 0.1, 0.1)
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				container := Div(
+					Func(func(innerCx *Cx) Element {
+						pad := float32(descTick.Get(innerCx))
+						return Div().Ref(descRef).Style(
+							NewStyle().Width(60).Height(30).Padding(pad).Background(ColorAccent).
+								Transition(200 * time.Millisecond).Ease(Linear).Build(),
+						)
+					}),
+				).GlobalKey(gk).Style(NewStyle().Width(80).Height(40).Build())
+				btn := Div().Style(NewStyle().Width(40).Height(20).Active(NewStyle().Background(red).Build()).Build())
+				if inB.Get(cx) {
+					return Column(btn, WithTheme(&themeA, Div()), WithTheme(&themeB, Div(container)))
+				}
+				return Column(btn, WithTheme(&themeA, Div(container)), WithTheme(&themeB, Div()))
+			}), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			inB.Set(true)
+			pipe := hc.pipeline()
+			if viaRollback {
+				pipe.beforePublishStepHook = func(step int) {
+					if step == 2 {
+						panic("pre-PONR rollback after migration")
+					}
+				}
+				panicked := false
+				func() {
+					defer func() {
+						if recover() != nil {
+							panicked = true
+						}
+					}()
+					hc.Frame()
+				}()
+				pipe.beforePublishStepHook = nil
+				if !panicked {
+					t.Fatal("expected pre-PONR panic")
+				}
+			} else {
+				hc.SendPointer(corebridge.PointerInput{
+					Phase:     corebridge.PointerPhaseDown,
+					Type:      corebridge.PointerTypeMouse,
+					Primary:   true,
+					Button:    uint8(PointerButtonPrimary),
+					PointerID: int(MousePointerID),
+					PositionX: 10,
+					PositionY: 10,
+				})
+				if err := hc.pipeline().lastVerifyErr; err != nil {
+					t.Fatalf("skipPaint incremental verification failed: %v", err)
+				}
+			}
+
+			descTick.Set(1)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			hc.Advance(100 * time.Millisecond)
+			assertVerifyClean(t, hc)
+
+			desc := resolveNodeByRef(hc, descRef)
+			if desc.cold == nil || desc.cold.anim == nil || !desc.cold.anim.channels[animChBg].active {
+				t.Fatalf("expected active bg transition on descendant after deferred cross-theme migration, got anim=%+v", desc.cold.anim)
+			}
+			got := desc.cold.dynStyle.resolved.bg
+			if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.B, 0.5, 0.06) {
+				t.Fatalf("descendant bg midpoint = %+v, want ~(0.5, 0.2, 0.5)", got)
+			}
+		})
+	}
+
+	t.Run("globalkey_overlay_cross_theme_migration_and_reactivation", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		anchorRef := NewRef()
+		directRef := NewRef()
+		memoRef := NewRef()
+		inB := NewState(false)
+		hideAnchor := NewState(false)
+		memoTick := NewState(0)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			anchorStyle := NewStyle().Width(60).Height(20)
+			if hideAnchor.Get(cx) {
+				anchorStyle.Hidden(true)
+			}
+			anchor := Div().Ref(anchorRef).Style(anchorStyle.Build())
+			ov := GlobalKeyed(gk, Overlay(OverlaySpec{
+				AnchorRef: anchorRef,
+				Content: func(*Cx) Element {
+					return Column(
+						Div().Ref(directRef).Style(
+							NewStyle().Width(60).Height(20).Background(ColorAccent).
+								Transition(200*time.Millisecond).Ease(Linear).Build(),
+						),
+						Func(func(innerCx *Cx) Element {
+							_ = memoTick.Get(innerCx)
+							return Div().Ref(memoRef).Style(
+								NewStyle().Width(60).Height(20).Background(ColorAccent).
+									Transition(200 * time.Millisecond).Ease(Linear).Build(),
+							)
+						}),
+					)
+				},
+			}))
+			if inB.Get(cx) {
+				return Column(anchor, WithTheme(&themeA, Div()), WithTheme(&themeB, Div(ov)))
+			}
+			return Column(anchor, WithTheme(&themeA, Div(ov)), WithTheme(&themeB, Div()))
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		inB.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		direct := resolveNodeByRef(hc, directRef)
+		memo := resolveNodeByRef(hc, memoRef)
+		if direct.cold == nil || direct.cold.anim == nil || !direct.cold.anim.channels[animChBg].active {
+			t.Fatalf("expected active bg transition on rebuilt overlay child, got anim=%+v", direct.cold.anim)
+		}
+		if memo.cold == nil || memo.cold.anim == nil || !memo.cold.anim.channels[animChBg].active {
+			t.Fatalf("expected active bg transition on memoized overlay descendant, got anim=%+v", memo.cold.anim)
+		}
+		gotDirect := direct.cold.dynStyle.resolved.bg
+		gotMemo := memo.cold.dynStyle.resolved.bg
+		if !approxFloat32(gotDirect.R, 0.5, 0.06) || !approxFloat32(gotDirect.B, 0.5, 0.06) {
+			t.Fatalf("overlay direct child bg midpoint = %+v, want ~(0.5, 0.2, 0.5)", gotDirect)
+		}
+		if !approxFloat32(gotMemo.R, 0.5, 0.06) || !approxFloat32(gotMemo.B, 0.5, 0.06) {
+			t.Fatalf("overlay memoized child bg midpoint = %+v, want ~(0.5, 0.2, 0.5)", gotMemo)
+		}
+
+		hc.Advance(120 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		ovID := hc.liveTree().overlays[0]
+		ovNode := hc.liveTree().arena.resolve(ovID)
+
+		hideAnchor.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if ovNode.overlayCold().presentedTheme != nil {
+			t.Fatal("deactivating overlay must clear overlayCold.presentedTheme")
+		}
+
+		hideAnchor.Set(false)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if ovNode.overlayCold().presentedTheme == nil || *ovNode.overlayCold().presentedTheme != themeB {
+			t.Fatalf("re-activating overlay must sync presentedTheme to themeB, got %+v", ovNode.overlayCold().presentedTheme)
+		}
+	})
+}
+
+func TestSkipPaintDueDelayWakeMatchesOracle(t *testing.T) {
+	t.Parallel()
+	start := NewState(false)
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		bg := blue
+		if start.Get(cx) {
+			bg = red
+		}
+		return Column(
+			Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+			Div().Style(
+				NewStyle().Width(60).Height(30).Background(bg).
+					Delay(50*time.Millisecond).Transition(200*time.Millisecond).Ease(Linear).Build(),
+			),
+		)
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	start.Set(true)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+
+	pipe := hc.pipeline()
+	pipe.now = pipe.now.Add(60 * time.Millisecond)
+	pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+	c0 := hc.Counters()
+	hc.SendPointer(corebridge.PointerInput{
+		Phase:     corebridge.PointerPhaseDown,
+		Type:      corebridge.PointerTypeMouse,
+		Primary:   true,
+		Button:    uint8(PointerButtonPrimary),
+		PointerID: int(MousePointerID),
+		PositionX: 10,
+		PositionY: 10,
+	})
+	c1 := hc.Counters()
+	if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+		t.Fatalf("expected skipPaint flush: %+v -> %+v", c0, c1)
+	}
+	if err := hc.pipeline().lastVerifyErr; err != nil {
+		t.Fatalf("skipPaint incremental verification failed: %v", err)
+	}
+	hc.Frame()
+	assertVerifyClean(t, hc)
+}
+
+func TestUnwindPresentFailureScrollAxisSwitchWithSameFrameScrollBy(t *testing.T) {
+	t.Parallel()
+	useX := NewState(false)
+	boxRef := NewRef()
+	ctrl := NewScrollController()
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		sb := NewStyle().Width(100).Height(60)
+		if useX.Get(cx) {
+			sb.OverflowXScroll()
+		} else {
+			sb.OverflowYScroll()
+		}
+		return Div(
+			Div().Style(NewStyle().Width(300).Height(300).Build()),
+		).Ref(boxRef).ScrollController(ctrl).Style(sb.Build())
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.Run(func(any) {
+		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 120, ScrollOptions{})
+	})
+	hc.Settle()
+	assertVerifyClean(t, hc)
+	box := resolveNodeByRef(hc, boxRef)
+	sc := box.scrollCold()
+	if sc.offset != (Point{X: 0, Y: 120}) {
+		t.Fatalf("pre-panic offset = %+v, want (0, 120)", sc.offset)
+	}
+
+	pipe := hc.pipeline()
+	pipe.beforePublishStepHook = func(step int) {
+		if step == 2 {
+			panic("pre-PONR panic after axis switch + ScrollBy")
+		}
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		hc.Run(func(any) {
+			useX.Set(true)
+			ctrl.ScrollBy(hc.win.pipeline.tree.baseCx(), Point{X: 50, Y: 0}, ScrollOptions{})
+		})
+	}()
+	pipe.beforePublishStepHook = nil
+	if !panicked {
+		t.Fatal("expected pre-PONR panic")
+	}
+	if sc.offset != (Point{X: 0, Y: 120}) || !sc.canScrollY || sc.canScrollX {
+		t.Fatalf("post-unwind scroll state = (offset=%+v canX=%v canY=%v), want ((0,120), false, true)",
+			sc.offset, sc.canScrollX, sc.canScrollY)
+	}
+
+	useX.Set(false)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if sc.offset != (Point{X: 0, Y: 120}) {
+		t.Fatalf("post-recovery offset = %+v, want (0, 120)", sc.offset)
+	}
+}
+
+func TestScaleLayerCooldownNaturalExpiryDirtyStyleMarksDirtyPaint(t *testing.T) {
+	t.Parallel()
+	scaled := NewState(false)
+	boxRef := NewRef()
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		sc := float32(1.0)
+		if scaled.Get(cx) {
+			sc = 1.5
+		}
+		return Div().Ref(boxRef).Style(
+			NewStyle().Width(60).Height(40).Background(testRGB(0.2, 0.5, 0.8)).
+				ScaleEffect(sc).Transition(100 * time.Millisecond).Ease(Linear).Build(),
+		)
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	scaled.Set(true)
+	hc.Frame()
+	hc.Advance(100 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	box := resolveNodeByRef(hc, boxRef)
+	if box.cold == nil || box.cold.anim == nil || box.cold.anim.scaleCooldownEnd.IsZero() {
+		t.Fatal("expected active scale layer cooldown immediately after scale transition finishes")
+	}
+	cooldownEnd := box.cold.anim.scaleCooldownEnd
+	pipe := hc.pipeline()
+	pipe.now = cooldownEnd.Add(time.Millisecond)
+	box.dirty = 0
+	pipe.tree.markDirty(box, dirtyStyle)
+	if box.dirty&dirtyPaint != 0 {
+		t.Fatal("precondition failed: expected only dirtyStyle before Phase 2")
+	}
+
+	paintsBefore := hc.Counters().Paints
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if hc.Counters().Paints != paintsBefore+1 {
+		t.Fatalf("scale cooldown natural expiry with dirtyStyle-only must mark dirtyPaint and repaint: paints %d -> %d",
+			paintsBefore, hc.Counters().Paints)
+	}
+	if box.cold.anim != nil {
+		t.Fatalf("expected anim cleared after cooldown expiry, got %+v", box.cold.anim)
+	}
 }

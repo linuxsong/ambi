@@ -1326,3 +1326,102 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 		}
 	})
 }
+
+func TestEffect25DNestedLargeScaleOriginOverflowRejectsPaintAndHitTest(t *testing.T) {
+	t.Parallel()
+	innerRef := NewRef()
+	innerHit := false
+	innerCanvasDraws := 0
+
+	hc := newAnimManualHeadless(t, Column(
+		Div().Style(NewStyle().Width(40).Height(40).Build()),
+		Div(
+			OnPointer(
+				func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						innerHit = true
+					}
+					return true
+				},
+				Canvas(func(p *Painter) {
+					innerCanvasDraws++
+					p.FillRect(0, 0, 40, 40, testRGB(0.9, 0.2, 0.2))
+				}).Ref(innerRef).Style(NewStyle().Width(40).Height(40).ScaleEffect(1e18).Build()),
+			),
+		).Style(NewStyle().MarginLeft(20).Width(40).Height(40).ScaleEffect(1e19).Build()),
+	), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+	assertSceneFinite(t, hc.pipeline().render.presentedScene())
+
+	inner := resolveNodeByRef(hc, innerRef)
+	if innerCanvasDraws != 0 {
+		t.Fatalf("nested 1e19*1e18 non-zero origin node must be rejected by Paint, got draws=%d", innerCanvasDraws)
+	}
+	if _, ok := stepEffectScale(inner, 1e19, 1, 1e18, 0); ok {
+		t.Fatal("stepEffectScale must reject nested 1e19*1e18 when nextPhys*|origin| overflows float32")
+	}
+	origin := effectOriginPoint(inner)
+	if hit := hitTestTree(hc.liveTree(), origin); hit == inner {
+		t.Fatalf("HitTest must reject nested 1e19*1e18 non-zero origin node synchronously with Paint")
+	}
+	hc.SendPointer(corebridge.PointerInput{
+		Phase:     corebridge.PointerPhaseDown,
+		Type:      corebridge.PointerTypeMouse,
+		Primary:   true,
+		Button:    uint8(PointerButtonPrimary),
+		PointerID: int(MousePointerID),
+		PositionX: origin.X,
+		PositionY: origin.Y,
+	})
+	if innerHit {
+		t.Fatal("pointer dispatch must not hit rejected nested 1e19*1e18 node")
+	}
+}
+
+func TestEffect25DScrollbarSingularOrOverflowCurXFSkipsThumbAndRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		curXF scrollbarAffine2D
+	}{
+		{name: "singular_curXF", curXF: scrollbarAffine2D{}},
+		{name: "overflow_curXF", curXF: scrollbarAffine2D{a: 1e38, d: 1e38}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svRef := NewRef()
+			hc := newAnimManualHeadless(t, Div(
+				Div(
+					Div().Style(NewStyle().Width(80).Height(300).Build()),
+				).Ref(svRef).Style(
+					NewStyle().Width(80).Height(80).OverflowYScroll().
+						ScrollbarVisibilityY(ScrollbarVisibilityVisible).Build(),
+				),
+			).Style(NewStyle().Width(100).Height(100).ScaleEffect(1.25).Build()), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			sv := resolveNodeByRef(hc, svRef)
+			rs, _ := sv.effectiveResolvedStyle()
+			pipe := hc.pipeline()
+			sc := &scene.Scene{}
+			prevXF := pipe.scrollbar.curXF
+			prevRec := pipe.scrollbar.recordSnap
+			pipe.scrollbar.curXF = tc.curXF
+			pipe.scrollbar.recordSnap = true
+			workSnap := pipe.render.workScrollbarSnap()
+			workSnap.axes = workSnap.axes[:0]
+			pipe.paintNodeScrollbars(sc, sv, rs, LightTheme(), 1, false)
+			pipe.scrollbar.curXF = prevXF
+			pipe.scrollbar.recordSnap = prevRec
+
+			if len(sc.Quads) != 0 {
+				t.Fatalf("%s: expected 0 thumb quads emitted, got %d", tc.name, len(sc.Quads))
+			}
+			if len(workSnap.axes) != 0 {
+				t.Fatalf("%s: expected 0 recorded scrollbar axes, got %d", tc.name, len(workSnap.axes))
+			}
+		})
+	}
+}

@@ -3013,11 +3013,13 @@ func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *can
 	if !rec.delayWakeAt.IsZero() && !p.now.Before(rec.delayWakeAt) {
 		panic(mismatchf("committed canvas %q delay wake reached: wakeAt=%v current=%v", path, rec.delayWakeAt, p.now))
 	}
-	if rec.motionMode != p.effectiveMotionMode() {
-		panic(mismatchf("committed canvas %q motion mode drifted: recorded=%v current=%v", path, rec.motionMode, p.effectiveMotionMode()))
-	}
-	if rec.motionEpoch != p.effectiveMotionEpoch() {
-		panic(mismatchf("committed canvas %q motion epoch drifted: recorded=%+v current=%+v", path, rec.motionEpoch, p.effectiveMotionEpoch()))
+	if rec.stillMoving || !rec.delayWakeAt.IsZero() {
+		if rec.motionMode != p.effectiveMotionMode() {
+			panic(mismatchf("committed canvas %q motion mode drifted: recorded=%v current=%v", path, rec.motionMode, p.effectiveMotionMode()))
+		}
+		if rec.motionEpoch != p.effectiveMotionEpoch() {
+			panic(mismatchf("committed canvas %q motion epoch drifted: recorded=%+v current=%+v", path, rec.motionEpoch, p.effectiveMotionEpoch()))
+		}
 	}
 }
 

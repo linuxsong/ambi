@@ -150,6 +150,13 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		if err := compareCanvasDelayWakes(mainDelays, map[NodeID]time.Time{10: t0}, map[NodeID]NodeID{1: 10}); err != nil {
 			t.Fatalf("matching canvas delay wakes failed: %v", err)
 		}
+
+		// 5. compareNodeOverlay presentedTheme mismatch branch.
+		ovA := &RenderNode{kind: kindOverlay, cold: &nodeCold{overlay: &overlayCold{presentedTheme: LightTheme()}}}
+		ovB := &RenderNode{kind: kindOverlay, cold: &nodeCold{overlay: &overlayCold{presentedTheme: DarkTheme()}}}
+		if compareNodeOverlay("/ov", nil, nil, ovA, ovB, nil, nil, nil, false) == nil {
+			t.Fatal("expected overlayCold presentedTheme mismatch")
+		}
 	})
 
 	t.Run("oracle_writeExternal_false_preserves_shared_Ref_TextFieldState_ScrollController", func(t *testing.T) {

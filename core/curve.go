@@ -277,7 +277,7 @@ func (ch *animChannel) sample(now time.Time) (val, vel vec4, phase animPhase) {
 	for d := range dims {
 		f0 := float64(ch.from[d])
 		diff := float64(ch.to[d]) - f0
-		val[d] = float32(f0 + diff*k)
+		val[d] = clampFloat32Finite(f0 + diff*k)
 		vel[d] = clampFloat32Finite(diff * dk / durSec)
 	}
 	return val, vel, animMoving

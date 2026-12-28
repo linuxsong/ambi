@@ -436,13 +436,21 @@ func (p *framePipeline) paintNodeScrollbars(
 		}
 		axisMask |= 1 << uint8(axis)
 		if st.lastOpacity > 0 && geoms[axis].ok {
-			col := baseCol
-			col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
-			if col.A > 0 {
-				paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
+			emit := true
+			if geoms[axis].localLogical {
+				_, okInv := p.scrollbar.curXF.invert()
+				_, okAABB := p.scrollbar.curXF.mapRectAABB(geoms[axis].winHitRect)
+				emit = okInv && okAABB
 			}
-			if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
-				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis])
+			if emit {
+				col := baseCol
+				col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
+				if col.A > 0 {
+					paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
+				}
+				if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
+					p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis])
+				}
 			}
 		}
 		if st.phase == scrollbarPhaseFadeIn || st.phase == scrollbarPhaseFadeOut {

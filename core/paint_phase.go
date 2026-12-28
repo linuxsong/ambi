@@ -264,6 +264,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushStaleCanvasImagesAfterOracle()
 		}()
 	}
+	p.prepareAnimationConsumersForFrame()
 	var preTree *treeStore
 	var oracle *frameOracleRun
 	verify := p.shouldVerifyIncremental()
@@ -273,7 +274,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	p.prepareAnimationConsumersForFrame()
 	normalReturn := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()

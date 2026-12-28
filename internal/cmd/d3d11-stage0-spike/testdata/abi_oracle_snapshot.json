@@ -1,8 +1,6 @@
 {
   "schema_version": 1,
-  "oracle_status": "msvc_verified",
-  "msvc_version": "14.52.37025",
-  "sdk_version": "10.0.26100.0",
+  "oracle_status": "pending_msvc_ci",
   "pointer_size": 8,
   "slots": {
     "ID3D10Blob.GetBufferPointer": 3,
@@ -69,8 +67,12 @@
     "IDXGIFactory2.CreateSwapChainForHwnd": 15,
     "IDXGIFactory4.EnumWarpAdapter": 27,
     "IDXGIFactory6.EnumAdapterByGpuPreference": 29,
+    "IDXGIObject.GetParent": 6,
+    "IDXGISwapChain.GetBuffer": 9,
     "IDXGISwapChain.ResizeBuffers": 13,
     "IDXGISwapChain1.Present1": 22,
+    "IDXGISwapChain2.GetFrameLatencyWaitableObject": 33,
+    "IDXGISwapChain2.SetMaximumFrameLatency": 31,
     "IUnknown.QueryInterface": 0,
     "IUnknown.Release": 2
   },
@@ -286,11 +288,36 @@
         "VendorId": 256
       }
     },
+    "DXGI_PRESENT_PARAMETERS": {
+      "size": 32,
+      "offsets": {
+        "DirtyRectsCount": 0,
+        "pDirtyRects": 8,
+        "pScrollOffset": 24,
+        "pScrollRect": 16
+      }
+    },
     "DXGI_SAMPLE_DESC": {
       "size": 8,
       "offsets": {
         "Count": 0,
         "Quality": 4
+      }
+    },
+    "DXGI_SWAP_CHAIN_DESC1": {
+      "size": 48,
+      "offsets": {
+        "AlphaMode": 40,
+        "BufferCount": 28,
+        "BufferUsage": 24,
+        "Flags": 44,
+        "Format": 8,
+        "Height": 4,
+        "SampleDesc": 16,
+        "Scaling": 32,
+        "Stereo": 12,
+        "SwapEffect": 36,
+        "Width": 0
       }
     },
     "LUID": {
@@ -306,6 +333,7 @@
     "ID3D11Device5": "8ffde202-a0e7-45df-9e01-e837801b5ea0",
     "ID3D11DeviceContext4": "917600da-f58c-4c33-98d8-3e15b390fa24",
     "ID3D11Fence": "affde9d1-1df7-4bb7-8a34-0f46251dab80",
+    "ID3D11Texture2D": "6f15aaf2-d208-4e89-9ab4-489535d34f9c",
     "IDCompositionDesktopDevice": "5f4633fe-1e08-4cb8-8c75-ce24333f5602",
     "IDCompositionDevice": "c37ea93a-e7aa-450d-b16f-9746cb0407f3",
     "IDCompositionDevice2": "75f6468d-1b8e-447c-9bc6-75fea80b5b25",
@@ -317,6 +345,7 @@
     "IDXGIFactory4": "1bc6ea02-ef36-464f-bf0c-21ca39e5168a",
     "IDXGIFactory6": "c1b6694f-ff09-44a9-b03c-77900a0a1d17",
     "IDXGISwapChain1": "790a45f7-0d42-4876-983a-0a55cfe6f4aa",
+    "IDXGISwapChain2": "a8be2ac4-199f-4946-b331-79599fb98de7",
     "IUnknown": "00000000-0000-0000-c000-000000000046"
   },
   "constants": {
@@ -324,6 +353,10 @@
     "D3D11_FEATURE_D3D11_OPTIONS": 5,
     "D3D11_SDK_VERSION": 7,
     "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768,
-    "D3DCOMPILER_STRIP_FLAGS_MASK": 11
+    "D3DCOMPILER_STRIP_FLAGS_MASK": 11,
+    "DXGI_MWA_NO_ALT_ENTER": 2,
+    "DXGI_PRESENT_TEST": 1,
+    "DXGI_STATUS_OCCLUDED": 142213121,
+    "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT": 64
   }
 }

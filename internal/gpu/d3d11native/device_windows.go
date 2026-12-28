@@ -86,12 +86,23 @@ type testRuntimeHooks struct {
 	setEvent              func(ev windows.Handle) error
 	waitForMultiple       func(handles []windows.Handle, timeoutMS uint32) (uint32, error)
 	getRemovedReason      func(dev uintptr) uint32
+	queryFactory2         func(d3dDev uintptr) (uintptr, error)
+	createSwapChainHwnd   func(factory, device, hwnd uintptr, desc *dxgiSwapChainDesc1, out *uintptr) uint32
+	makeWindowAssociation func(factory, hwnd uintptr, flags uint32) uint32
+	qiSwapChain2          func(sc1 uintptr, iid *windows.GUID, out *uintptr) uint32
+	setMaxFrameLatency    func(sc2 uintptr, maxLatency uint32) uint32
+	getWaitableObj        func(sc2 uintptr) uintptr
+	resizeBuffers         func(sc uintptr, bufferCount, width, height, format, flags uint32) uint32
+	present1              func(sc1 uintptr, syncInterval, presentFlags uint32, params *dxgiPresentParameters) uint32
+	getBuffer             func(sc uintptr, index uint32, iid *windows.GUID, out *uintptr) uint32
+	releaseCOM            func(ptr uintptr)
+	closeHandle           func(h windows.Handle) error
 }
 
-// Device implements webgpu.RenderDevice, webgpu.SubmissionTracker, and
-// webgpu.DeviceEpochProvider over Direct3D 11.4 with a bounded in-flight ring
-// and a single background 4-event fence waiter goroutine.
-// Stage 2 deliberately does not implement SurfaceDevice (deferred to Stage 3A).
+// Device implements webgpu.Device (RenderDevice + SurfaceDevice),
+// webgpu.SubmissionTracker, and webgpu.DeviceEpochProvider over Direct3D 11.4
+// with a bounded in-flight ring, a single background 4-event fence waiter
+// goroutine, and CreateSwapChainForHwnd Flip+Waitable window surfaces.
 type Device struct {
 	// Immutable device metadata and capability bits.
 	epoch        uint64
@@ -114,6 +125,7 @@ type Device struct {
 	d3dDev4           uintptr
 	d3dCtx            uintptr
 	d3dCtx4           uintptr
+	dxgiFactory2      uintptr
 	fence             uintptr
 	removedCookie     uint32
 	removedRegistered bool
@@ -125,6 +137,7 @@ type Device struct {
 
 	// Asynchronous fence waiter, multi-slot submission ring, and deferred COM queue.
 	waiter           fenceWaiter
+	surfaceOpsWG     sync.WaitGroup
 	inFlight         inFlightRing
 	immediatePending bool
 
@@ -393,7 +406,7 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 	levels := [2]uint32{d3dFeatureLevel111, d3dFeatureLevel110}
 	var (
 		d3dDev, d3dCtx                                uintptr
-		dev4, dev5, ctx4, fence                       uintptr
+		dev4, dev5, ctx4, dxgiFactory2, fence         uintptr
 		rast, dss, linSamp, nearSamp                  uintptr
 		fenceEvent, submitEvent, stopEvent, removedEv windows.Handle
 		removedCookie                                 uint32
@@ -431,6 +444,7 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 		comRelease(dss)
 		comRelease(rast)
 		comRelease(fence)
+		comRelease(dxgiFactory2)
 		comRelease(ctx4)
 		comRelease(dev5)
 		comRelease(dev4)
@@ -484,6 +498,16 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 	}
 	comRelease(dev5)
 	dev5 = 0
+
+	var facErr error
+	if hooks != nil && hooks.queryFactory2 != nil {
+		dxgiFactory2, facErr = hooks.queryFactory2(d3dDev)
+	} else {
+		dxgiFactory2, facErr = querySameOriginDXGIFactory2(d3dDev)
+	}
+	if facErr != nil {
+		return nil, webgpu.StageDevice, facErr
+	}
 
 	probes, err := probeRequiredFormats(d3dDev, hooks)
 	rep.FormatProbes = probes
@@ -551,6 +575,7 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 		d3dDev4:           dev4,
 		d3dCtx:            d3dCtx,
 		d3dCtx4:           ctx4,
+		dxgiFactory2:      dxgiFactory2,
 		fence:             fence,
 		removedCookie:     removedCookie,
 		removedRegistered: removedRegistered,
@@ -812,8 +837,15 @@ func (d *Device) releaseRefLocked(obj any) {
 		}
 		r.refs--
 		if r.refs == 0 {
-			d.deferReleaseCOMLocked(r.srv, r.lastSubmitSeq)
-			d.deferReleaseCOMLocked(r.rtv, r.lastSubmitSeq)
+			if r.swapchain != nil {
+				delete(r.swapchain.views, r)
+				d.deferReleaseBundleCOMLocked(r.srv, r.lastSubmitSeq, r.swapchain)
+				d.deferReleaseBundleCOMLocked(r.rtv, r.lastSubmitSeq, r.swapchain)
+				r.swapchain = nil
+			} else {
+				d.deferReleaseCOMLocked(r.srv, r.lastSubmitSeq)
+				d.deferReleaseCOMLocked(r.rtv, r.lastSubmitSeq)
+			}
 			r.srv, r.rtv = 0, 0
 			d.releaseRefLocked(r.tex)
 			r.tex = nil
@@ -949,6 +981,10 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 		d.recordFault(fmt.Errorf("d3d11native: WriteTexture invalid texture %d", dst.Texture))
 		return
 	}
+	if texUnavailable(tex) {
+		d.recordFault(fmt.Errorf("d3d11native: WriteTexture texture %d unavailable", dst.Texture))
+		return
+	}
 	_, bpp, _ := dxgiFormatFor(tex.format)
 	if err := validateWriteTextureArgs(tex, dst.Origin, data, layout, size, bpp); err != nil {
 		d.recordFault(err)
@@ -970,7 +1006,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 		}
 		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(rowBytes), 0)
-		d.markImmediateWriteLocked(&tex.lastSubmitSeq)
+		d.markTexImmediateWriteLocked(tex)
 		return
 	}
 	// Branch 2: multiple rows with full trailing padding on the final row.
@@ -981,7 +1017,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 		}
 		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(bytesPerRow), 0)
-		d.markImmediateWriteLocked(&tex.lastSubmitSeq)
+		d.markTexImmediateWriteLocked(tex)
 		return
 	}
 	// Branch 3: multiple rows with truncated final row (no trailing padding).
@@ -997,7 +1033,7 @@ func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu
 		Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
 	}
 	ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &lastBox, unsafe.Pointer(&data[lastOff]), uint32(rowBytes), 0)
-	d.markImmediateWriteLocked(&tex.lastSubmitSeq)
+	d.markTexImmediateWriteLocked(tex)
 }
 
 func validateWriteTextureArgs(tex *textureRes, origin webgpu.Origin3D, data []byte, layout webgpu.TextureDataLayout, size webgpu.Extent3D, bpp uint32) error {
@@ -1148,6 +1184,11 @@ func (d *Device) resolveUniformBindingTargetLocked(e *resolvedBindEntry) (cb uin
 	return cb, uint32(localOff / 16), uint32(e.alignedBound / 16), cbWidth, true
 }
 
+// Close synchronously drains in-flight work, waits for active surface DXGI and
+// wait operations to return, and releases all GPU and swapchain resources.
+// Aligning with the ADR-040 dedicated render-thread model, callers must never
+// invoke Close from any synchronous WndProc callback stack frame (same-thread
+// or cross-thread).
 func (d *Device) Close() {
 	if d == nil {
 		return
@@ -1182,6 +1223,25 @@ func (d *Device) Close() {
 	d.broadcastWaiters()
 	d.signalWakeup()
 	d.waiter.waiterWG.Wait()
+	d.surfaceOpsWG.Wait()
+
+	// Release all swapchain backbuffers/views before releasing swapchains outside d.mu.
+	d.mu.Lock()
+	d.unbindAndFlushLocked()
+	var backbufCOMs []uintptr
+	var bundles []bundleReleasePayload
+	for h, obj := range d.handles {
+		s, ok := obj.(*surfaceRes)
+		if !ok {
+			continue
+		}
+		delete(d.handles, h)
+		d.extractSurfaceForCloseLocked(s, &backbufCOMs, &bundles)
+	}
+	d.extractDeferredSwapchainCOMsLocked(nil, &backbufCOMs)
+	d.mu.Unlock()
+
+	d.releaseBackbufsAndBundles(backbufCOMs, bundles)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1225,11 +1285,12 @@ func (d *Device) finishCloseLocked() {
 	d.nearestSampler, d.linearSampler, d.depthStencilState, d.rasterizerState = 0, 0, 0, 0
 
 	comRelease(d.fence)
+	comRelease(d.dxgiFactory2)
 	comRelease(d.d3dCtx4)
 	comRelease(d.d3dCtx)
 	comRelease(d.d3dDev4)
 	comRelease(d.d3dDev)
-	d.fence, d.d3dCtx4, d.d3dCtx, d.d3dDev4, d.d3dDev = 0, 0, 0, 0, 0
+	d.fence, d.dxgiFactory2, d.d3dCtx4, d.d3dCtx, d.d3dDev4, d.d3dDev = 0, 0, 0, 0, 0, 0
 
 	// Close the 4 Win32 events only after every COM interface that could signal them is released.
 	for _, ev := range []*windows.Handle{&d.waiter.fenceEvent, &d.waiter.submitEvent, &d.waiter.stopEvent, &d.waiter.removedEvent} {

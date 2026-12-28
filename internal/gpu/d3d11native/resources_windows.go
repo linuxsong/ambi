@@ -155,6 +155,10 @@ type textureRes struct {
 	width         uint32
 	height        uint32
 	d3dTex        uintptr
+	handleID      webgpu.Texture
+	ownerSurface  *surfaceRes
+	swapchain     *swapchainBundle
+	detached      bool
 	lastSubmitSeq uint64
 	refs          uint32
 }
@@ -162,13 +166,15 @@ type textureRes struct {
 func (r *textureRes) addRef() { r.refs++ }
 func (d *Device) releaseTextureCOMLocked(r *textureRes) {
 	if r.d3dTex != 0 {
-		d.deferReleaseCOMLocked(r.d3dTex, r.lastSubmitSeq)
+		d.deferReleaseBundleCOMLocked(r.d3dTex, r.lastSubmitSeq, r.swapchain)
 		r.d3dTex = 0
 	}
 }
 
 type textureViewRes struct {
 	tex           *textureRes
+	swapchain     *swapchainBundle
+	detached      bool
 	rtv           uintptr
 	srv           uintptr
 	lastSubmitSeq uint64
@@ -487,6 +493,10 @@ func (d *Device) CreateTextureView(handle webgpu.Texture) webgpu.TextureView {
 		d.recordFault(fmt.Errorf("d3d11native: CreateTextureView invalid texture %d", handle))
 		return 0
 	}
+	if texUnavailable(tex) {
+		d.recordFault(fmt.Errorf("d3d11native: CreateTextureView texture %d unavailable", handle))
+		return 0
+	}
 	var rtv, srv uintptr
 	if tex.usage&webgpu.TextureUsageRenderAttachment != 0 {
 		rd := d3d11RenderTargetViewDesc{Format: tex.dxgiFormat, ViewDimension: d3d11RTVDimTexture2D}
@@ -508,7 +518,10 @@ func (d *Device) CreateTextureView(handle webgpu.Texture) webgpu.TextureView {
 		return 0
 	}
 	tex.addRef()
-	view := &textureViewRes{tex: tex, rtv: rtv, srv: srv, refs: 1}
+	view := &textureViewRes{tex: tex, swapchain: tex.swapchain, rtv: rtv, srv: srv, refs: 1}
+	if tex.swapchain != nil {
+		tex.swapchain.views[view] = struct{}{}
+	}
 	return webgpu.TextureView(d.insertHandleLocked(view))
 }
 
@@ -702,7 +715,7 @@ func (d *Device) resolveBindGroupEntryLocked(layout webgpu.BindGroupLayoutDescri
 		}, nil
 	case bindingTexture:
 		view, ok := d.lookupTextureViewLocked(entry.TextureView)
-		if !ok || view.srv == 0 {
+		if !ok || viewUnavailable(view) || view.srv == 0 {
 			return resolvedBindEntry{}, fmt.Errorf("d3d11native: binding %d invalid SRV texture view %d", entry.Binding, entry.TextureView)
 		}
 		view.addRef()
@@ -906,8 +919,28 @@ func (d *Device) getOrCreateBlendStateLocked(src webgpu.BlendFactor, mask webgpu
 	return bs, nil
 }
 
-func (d *Device) ReleaseBuffer(h webgpu.Buffer)                   { d.releaseHandle(uint64(h)) }
-func (d *Device) ReleaseTexture(h webgpu.Texture)                 { d.releaseHandle(uint64(h)) }
+func (d *Device) ReleaseBuffer(h webgpu.Buffer) { d.releaseHandle(uint64(h)) }
+
+// ReleaseTexture detaches an active swapchain texture (preserving the waitable
+// semaphore token when Present is skipped) without double-decrementing refs.
+func (d *Device) ReleaseTexture(h webgpu.Texture) {
+	if h == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reapCompletedLocked()
+	obj, ok := d.handles[uint64(h)]
+	if !ok {
+		return
+	}
+	if tex, ok := obj.(*textureRes); ok && tex.ownerSurface != nil && !tex.detached {
+		d.detachCurrentTexLocked(tex.ownerSurface)
+		return
+	}
+	delete(d.handles, uint64(h))
+	d.releaseRefLocked(obj)
+}
 func (d *Device) ReleaseTextureView(h webgpu.TextureView)         { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseSampler(h webgpu.Sampler)                 { d.releaseHandle(uint64(h)) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule)       { d.releaseHandle(uint64(h)) }

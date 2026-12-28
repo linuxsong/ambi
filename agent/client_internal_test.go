@@ -271,3 +271,272 @@ func TestNewClientStdStreamSnapshot(t *testing.T) {
 		}
 	})
 }
+
+type hookWriter struct {
+	w         io.Writer
+	canCallFn func() error
+	waitFn    func(ctx context.Context, ch <-chan Response) (Response, bool, error)
+	shortOne  atomic.Bool
+	writeCnt  atomic.Int32
+}
+
+func (h *hookWriter) CanCall() error {
+	if h.canCallFn != nil {
+		return h.canCallFn()
+	}
+	return nil
+}
+
+func (h *hookWriter) WaitResponse(ctx context.Context, ch <-chan Response) (Response, bool, error) {
+	if h.waitFn != nil {
+		return h.waitFn(ctx, ch)
+	}
+	select {
+	case resp, ok := <-ch:
+		return resp, ok, nil
+	case <-ctx.Done():
+		return Response{}, false, ctx.Err()
+	}
+}
+
+func (h *hookWriter) Write(p []byte) (int, error) {
+	h.writeCnt.Add(1)
+	if h.shortOne.CompareAndSwap(true, false) {
+		if len(p) > 1 {
+			return len(p) - 1, nil
+		}
+		return 0, nil
+	}
+	return h.w.Write(p)
+}
+
+func (h *hookWriter) Close() error {
+	if cl, ok := h.w.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
+
+func TestClientPreCallCheckerResponseWaiterAndShortWrite(t *testing.T) {
+	t.Run("CanCall short-circuits before locking or writing", func(t *testing.T) {
+		cr, sw := io.Pipe()
+		sr, cw := io.Pipe()
+		defer sw.Close()
+		defer sr.Close()
+		sentinel := errors.New("reentrant call blocked")
+		hw := &hookWriter{
+			w:         cw,
+			canCallFn: func() error { return sentinel },
+		}
+		c := NewClient(cr, hw)
+		defer c.Close()
+
+		if _, err := c.Windows(); !errors.Is(err, sentinel) {
+			t.Fatalf("Windows() err = %v, want %v", err, sentinel)
+		}
+		if hw.writeCnt.Load() != 0 {
+			t.Fatalf("writeCnt = %d, want 0", hw.writeCnt.Load())
+		}
+		c.mu.Lock()
+		pending := len(c.pending)
+		c.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("pending = %d, want 0", pending)
+		}
+	})
+
+	t.Run("short write returns io.ErrShortWrite and cleans pending", func(t *testing.T) {
+		cr, sw := io.Pipe()
+		sr, cw := io.Pipe()
+		defer sw.Close()
+		defer sr.Close()
+		hw := &hookWriter{w: cw}
+		hw.shortOne.Store(true)
+		c := NewClient(cr, hw)
+		defer c.Close()
+
+		if _, err := c.Windows(); !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("Windows() err = %v, want io.ErrShortWrite", err)
+		}
+		c.mu.Lock()
+		pending := len(c.pending)
+		c.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("pending = %d, want 0", pending)
+		}
+	})
+
+	t.Run("out-of-order concurrent WaitResponse matches IDs and cleans cancel/closed", func(t *testing.T) {
+		cr, sw := io.Pipe()
+		sr, cw := io.Pipe()
+		var forceFalse atomic.Bool
+		hw := &hookWriter{
+			w: cw,
+			waitFn: func(ctx context.Context, ch <-chan Response) (Response, bool, error) {
+				if forceFalse.CompareAndSwap(true, false) {
+					return Response{}, false, nil
+				}
+				select {
+				case resp, ok := <-ch:
+					return resp, ok, nil
+				case <-ctx.Done():
+					return Response{}, false, ctx.Err()
+				}
+			},
+		}
+		c := NewClient(cr, hw)
+		defer c.Close()
+
+		reqs := make(chan Request, 8)
+		go func() {
+			sc := bufio.NewScanner(sr)
+			for sc.Scan() {
+				var req Request
+				if json.Unmarshal(sc.Bytes(), &req) != nil {
+					return
+				}
+				reqs <- req
+			}
+			close(reqs)
+		}()
+
+		// Concurrent out-of-order replies must route to the right caller.
+		res1 := make(chan string, 1)
+		res2 := make(chan string, 1)
+		go func() {
+			var out string
+			if err := c.Call("first", nil, &out); err != nil {
+				res1 <- "ERR:" + err.Error()
+				return
+			}
+			res1 <- out
+		}()
+		req1 := <-reqs
+		go func() {
+			var out string
+			if err := c.Call("second", nil, &out); err != nil {
+				res2 <- "ERR:" + err.Error()
+				return
+			}
+			res2 <- out
+		}()
+		req2 := <-reqs
+
+		enc := json.NewEncoder(sw)
+		raw2, _ := json.Marshal("resp-" + req2.Method)
+		raw1, _ := json.Marshal("resp-" + req1.Method)
+		_ = enc.Encode(Response{ID: req2.ID, Result: raw2})
+		_ = enc.Encode(Response{ID: req1.ID, Result: raw1})
+
+		if got1, got2 := <-res1, <-res2; got1 != "resp-first" || got2 != "resp-second" {
+			t.Fatalf("got (%q, %q), want (resp-first, resp-second)", got1, got2)
+		}
+
+		// Context cancel via WaitResponse cleans pending.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		if err := c.CallContext(ctx, "hang", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("hang CallContext err = %v, want DeadlineExceeded", err)
+		}
+		<-reqs
+		c.mu.Lock()
+		if len(c.pending) != 0 {
+			c.mu.Unlock()
+			t.Fatalf("pending leaked after waiter ctx cancel")
+		}
+		c.mu.Unlock()
+
+		// WaitResponse returning ok=false while c.err==nil cleans pending and falls back.
+		forceFalse.Store(true)
+		if err := c.Call("drop", nil, nil); err == nil || err.Error() != "agent: connection closed" {
+			t.Fatalf("drop Call err = %v, want fallback connection closed", err)
+		}
+		<-reqs
+		c.mu.Lock()
+		if len(c.pending) != 0 {
+			c.mu.Unlock()
+			t.Fatalf("pending leaked after ok=false")
+		}
+		c.mu.Unlock()
+
+		// Closing stream sets c.err and fails active WaitResponse with !ok.
+		closedCall := make(chan error, 1)
+		go func() {
+			closedCall <- c.Call("closing", nil, nil)
+		}()
+		<-reqs
+		_ = sw.Close()
+		if err := <-closedCall; err == nil {
+			t.Fatal("expected error when peer closes stream")
+		}
+		c.mu.Lock()
+		pendingEnd := len(c.pending)
+		c.mu.Unlock()
+		if pendingEnd != 0 {
+			t.Fatalf("pending = %d after stream close, want 0", pendingEnd)
+		}
+	})
+}
+
+func TestClientWritingReleasedDuringWaitResponseInternal(t *testing.T) {
+	cr, sw := io.Pipe()
+	sr, cw := io.Pipe()
+
+	inWait := make(chan struct{})
+	releaseWait := make(chan struct{})
+	var c *Client
+	var writingLenInWait atomic.Int32
+	writingLenInWait.Store(-1)
+
+	hw := &hookWriter{
+		w: cw,
+		waitFn: func(ctx context.Context, ch <-chan Response) (Response, bool, error) {
+			if writingLenInWait.CompareAndSwap(-1, int32(len(c.writing))) {
+				close(inWait)
+				<-releaseWait
+			}
+			select {
+			case resp, ok := <-ch:
+				return resp, ok, nil
+			case <-ctx.Done():
+				return Response{}, false, ctx.Err()
+			}
+		},
+	}
+	c = NewClient(cr, hw)
+	defer c.Close()
+
+	go func() {
+		defer sw.Close()
+		enc := json.NewEncoder(sw)
+		sc := bufio.NewScanner(sr)
+		for sc.Scan() {
+			var req Request
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				return
+			}
+			raw, _ := json.Marshal(req.Method)
+			_ = enc.Encode(Response{ID: req.ID, Result: raw})
+		}
+	}()
+
+	firstErr := make(chan error, 1)
+	go func() {
+		var out string
+		firstErr <- c.Call("first", nil, &out)
+	}()
+	<-inWait
+	if got := writingLenInWait.Load(); got != 0 {
+		t.Fatalf("len(c.writing) during WaitResponse = %d, want 0", got)
+	}
+	// A second concurrent call must be able to acquire writing and complete
+	// while the first call is still inside WaitResponse.
+	var secondOut string
+	if err := c.Call("second", nil, &secondOut); err != nil || secondOut != "second" {
+		t.Fatalf("second Call = (%q, %v), want (second, nil)", secondOut, err)
+	}
+	close(releaseWait)
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first Call err = %v", err)
+	}
+}

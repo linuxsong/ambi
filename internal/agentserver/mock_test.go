@@ -213,7 +213,7 @@ type mockWindow struct {
 	focus       string
 	flushes     int
 	flushFn     func()
-	observeFn   func(redactPrivate bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError)
+	observeFn   func(redactPrivate bool, maxActionCap uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError)
 	noElementFn func(id string) string
 	actFn       func(req corebridge.AgentActRequest) corebridge.AgentExecResult
 	invokeFn    func(req corebridge.AgentInvokeRequest) corebridge.AgentExecResult
@@ -265,7 +265,7 @@ func (w *mockWindow) FlushDiscreteInput() {
 	}
 }
 
-func (w *mockWindow) Observe(redactPrivate bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+func (w *mockWindow) Observe(redactPrivate bool, maxActionCap uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 	w.mu.Lock()
 	fn := w.observeFn
 	info := w.info
@@ -274,7 +274,7 @@ func (w *mockWindow) Observe(redactPrivate bool) (corebridge.AgentObserveSnapsho
 	focus := w.focus
 	w.mu.Unlock()
 	if fn != nil {
-		return fn(redactPrivate)
+		return fn(redactPrivate, maxActionCap)
 	}
 	return corebridge.AgentObserveSnapshot{
 		Window:    info.ID,

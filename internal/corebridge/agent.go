@@ -228,7 +228,7 @@ type AgentWindow interface {
 	Info() AgentWindowInfo
 	WaitState() AgentWindowWaitState
 	FlushDiscreteInput()
-	Observe(redactPrivate bool) (AgentObserveSnapshot, *AgentError)
+	Observe(redactPrivate bool, maxActionCap uint8) (AgentObserveSnapshot, *AgentError)
 	NoElementMessage(id string) string
 	// Act atomically performs read-only preflight, node-level capability and
 	// modal checks (AgentErrDenied before Disabled/Stale/BadRequest),

@@ -140,9 +140,46 @@ func TestClipboardCustomFormatCount(t *testing.T) {
 		}
 		delete(d.Custom, "x-extra")
 	}
-	d.Custom["bad key"] = nil
+	d.Custom["bad key"] = []byte{1}
 	if err := ValidateReadableClipboardData(d); !errors.Is(err, ErrDataTooLarge) {
 		t.Errorf("format overflow with invalid key: %v", err)
+	}
+	delete(d.Custom, "bad key")
+
+	// Zero-byte custom entries (even with reserved/invalid keys or >64 entries)
+	// are ignored on read validation, while write-side strictly rejects them.
+	d.Custom["bad key"] = nil
+	d.Custom["text/plain"] = []byte{}
+	if err := ValidateReadableClipboardData(d); err != nil {
+		t.Fatalf("ValidateReadableClipboardData with 0-byte invalid/reserved keys = %v, want nil", err)
+	}
+	if err := ValidateClipboardData(d); err == nil {
+		t.Fatal("ValidateClipboardData accepted 0-byte custom entries")
+	}
+
+	manyEmpty := ClipboardData{
+		Text:    "keep-text",
+		HasText: true,
+		Custom:  make(map[string][]byte, MaxCustomFormatsPerPackage+8),
+	}
+	for i := range MaxCustomFormatsPerPackage + 6 {
+		manyEmpty.Custom["application/x-empty-"+strconv.Itoa(i)] = nil
+	}
+	manyEmpty.Custom["text/plain"] = []byte{}
+	manyEmpty.Custom["bad key"] = nil
+	if err := ValidateReadableClipboardData(manyEmpty); err != nil {
+		t.Fatalf("ValidateReadableClipboardData(>64 0-byte custom) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(manyEmpty, ClipboardText|ClipboardCustom); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(>64 0-byte custom) = %v, want nil", err)
+	}
+	if err := ValidateClipboardData(manyEmpty); err == nil {
+		t.Fatal("ValidateClipboardData(>64 0-byte custom) unexpectedly succeeded")
+	}
+	if err := ValidateClipboardData(ClipboardData{
+		Custom: map[string][]byte{"text/plain": {1}},
+	}); err == nil {
+		t.Fatal("ValidateClipboardData(reserved non-empty custom key) unexpectedly succeeded")
 	}
 }
 

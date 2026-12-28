@@ -169,11 +169,16 @@ func ValidateReadableClipboardDataSize(html string, custom map[string][]byte) er
 	if len(html) > MaxDataPackageBytes {
 		return ErrDataTooLarge
 	}
-	if len(custom) > MaxCustomFormatsPerPackage {
-		return fmt.Errorf("%w: %d custom formats, maximum %d", ErrDataTooLarge, len(custom), MaxCustomFormatsPerPackage)
-	}
+	nonEmpty := 0
 	total := 0
 	for _, v := range custom {
+		if len(v) == 0 {
+			continue
+		}
+		nonEmpty++
+		if nonEmpty > MaxCustomFormatsPerPackage {
+			return fmt.Errorf("%w: >%d custom formats, maximum %d", ErrDataTooLarge, MaxCustomFormatsPerPackage, MaxCustomFormatsPerPackage)
+		}
 		if len(v) > MaxDataPackageBytes || total > MaxDataPackageBytes-len(v) {
 			return ErrDataTooLarge
 		}
@@ -241,7 +246,10 @@ func validateClipboardDataForFormats(d ClipboardData, want ClipboardFormat, requ
 	if err := validateSize(html, custom); err != nil {
 		return err
 	}
-	for key := range custom {
+	for key, val := range custom {
+		if !requireNonEmptyCustom && len(val) == 0 {
+			continue
+		}
 		if err := ValidateCustomKey(key); err != nil {
 			return err
 		}

@@ -100,18 +100,22 @@ func nodeHasExternalDrop(n *RenderNode) bool {
 	return spec != nil && spec.onDrop != nil
 }
 
-func nodeMatchesExternalDrop(n *RenderNode, formats DataFormat) bool {
+func nodeMatchesExternalDrop(n *RenderNode, formats DataFormat, allowed DropOperation) bool {
 	spec := nodeExternalDnDSpec(n)
-	return spec != nil && spec.onDrop != nil && spec.accept&formats != 0
+	if spec == nil || spec.onDrop == nil {
+		return false
+	}
+	matched := spec.accept & formats
+	return matched != 0 && constrainAllowedForFiles(allowed, matched&DataFormatFiles != 0) != DropNone
 }
 
-func findExternalDropTarget(t *treeStore, pos Point, formats DataFormat) *RenderNode {
-	if t == nil || formats == 0 {
+func findExternalDropTarget(t *treeStore, pos Point, formats DataFormat, allowed DropOperation) *RenderNode {
+	if t == nil || formats == 0 || allowed&allDropOperations == DropNone {
 		return nil
 	}
 	hit := enabledHitOrNil(hitTestTree(t, pos))
 	for cur := hit; cur != nil; cur = cur.parentPtr {
-		if nodeEligibleForExternalDrop(t, cur) && nodeMatchesExternalDrop(cur, formats) {
+		if nodeEligibleForExternalDrop(t, cur) && nodeMatchesExternalDrop(cur, formats, allowed) {
 			return cur
 		}
 		if cur.isOverlayHost() {
@@ -436,7 +440,7 @@ func (r *inputRouter) abortAllInAppDrags() {
 	}
 }
 
-func (r *inputRouter) isExternalDragHoverStillLive(seq uint64, targetID NodeID, formats DataFormat) bool {
+func (r *inputRouter) isExternalDragHoverStillLive(seq uint64, targetID NodeID, formats DataFormat, allowed DropOperation) bool {
 	if r.externalDragDispatchAborted() || !r.win.isLiveVisibleForExternalDrag() {
 		return false
 	}
@@ -445,7 +449,7 @@ func (r *inputRouter) isExternalDragHoverStillLive(seq uint64, targetID NodeID, 
 	}
 	t := r.tree()
 	n := t.arena.resolve(targetID)
-	return nodeEligibleForExternalDrop(t, n) && nodeMatchesExternalDrop(n, formats)
+	return nodeEligibleForExternalDrop(t, n) && nodeMatchesExternalDrop(n, formats, allowed)
 }
 
 func callRecoverCloseFileToken(a *App, tok *inboundOwnership[[]FileHandle]) {
@@ -732,20 +736,13 @@ func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.Dra
 	pos := Point{X: ev.X, Y: ev.Y}
 	formats := DataFormat(ev.Formats)
 	allowed := resolveExternalMoveAllowed(ev)
-	target := findExternalDropTarget(r.tree(), pos, formats)
+	target := findExternalDropTarget(r.tree(), pos, formats, allowed)
 	if target == nil {
 		r.leaveCurrentExternalDragTargetSync()
 		completed = true
 		return platform.DragNone
 	}
 	targetID := target.id
-	matched := formats & target.cold.interact.extDnd.accept
-	effAllowed := constrainAllowedForFiles(allowed, matched&DataFormatFiles != 0)
-	if effAllowed == DropNone {
-		r.leaveCurrentExternalDragTargetSync()
-		completed = true
-		return platform.DragNone
-	}
 	if r.extDrag.active && r.extDrag.targetID != targetID {
 		r.leaveCurrentExternalDragTargetSync()
 		if r.externalDragDispatchAborted() || !w.isLiveVisibleForExternalDrag() {
@@ -753,17 +750,13 @@ func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.Dra
 			return platform.DragNone
 		}
 		target = r.tree().arena.resolve(targetID)
-		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, formats) {
-			completed = true
-			return platform.DragNone
-		}
-		matched = formats & target.cold.interact.extDnd.accept
-		effAllowed = constrainAllowedForFiles(allowed, matched&DataFormatFiles != 0)
-		if effAllowed == DropNone {
+		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, formats, allowed) {
 			completed = true
 			return platform.DragNone
 		}
 	}
+	matched := formats & target.cold.interact.extDnd.accept
+	effAllowed := constrainAllowedForFiles(allowed, matched&DataFormatFiles != 0)
 
 	if !r.extDrag.active || r.extDrag.targetID != targetID {
 		r.extDrag = externalDragState{
@@ -788,7 +781,7 @@ func (w *Window) deliverExternalMove(ev platform.ExternalDragEvent) platform.Dra
 	if onDragOver := target.cold.interact.extDnd.onDragOver; onDragOver != nil {
 		overEv := r.buildExternalDropEventForNode(r.tree(), target, targetID, formats, allowed, DropNone, pos, false)
 		rawOp := r.invokeExternalDragOverGuarded(target, onDragOver, overEv)
-		if !r.isExternalDragHoverStillLive(seq, targetID, formats) {
+		if !r.isExternalDragHoverStillLive(seq, targetID, formats, allowed) {
 			if r.extDrag.active && r.extDrag.dropSeq == seq {
 				r.retireExternalDrag(w.externalDragRetireDelivery())
 			}
@@ -830,7 +823,7 @@ func (w *Window) deliverExternalDrop(
 		actualFormats |= DataFormatFiles
 	}
 	allowed := resolveExternalDropAllowed(ev, r.extDrag)
-	target := findExternalDropTarget(r.tree(), pos, actualFormats)
+	target := findExternalDropTarget(r.tree(), pos, actualFormats, allowed)
 	if target == nil {
 		completed = true
 		return platform.DragNone
@@ -843,7 +836,7 @@ func (w *Window) deliverExternalDrop(
 			return platform.DragNone
 		}
 		target = r.tree().arena.resolve(targetID)
-		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, actualFormats) {
+		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, actualFormats, allowed) {
 			completed = true
 			return platform.DragNone
 		}

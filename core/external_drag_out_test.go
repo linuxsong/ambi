@@ -647,6 +647,119 @@ func TestExternalDraggableProviderReentryCloseWindowAndAppNoLeak(t *testing.T) {
 	})
 }
 
+func TestExternalDraggablePathReentryCloseWindowAndAppNoLeak(t *testing.T) {
+	t.Parallel()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.NRGBA{R: 255, A: 255})
+
+	t.Run("native_close_window", func(t *testing.T) {
+		t.Parallel()
+		plat := &extDragMockPlatform{}
+		app := NewApp()
+		app.plat = plat
+		defer app.closeApp()
+		var hc *headlessCore
+		fileA := &extSpyFile{
+			name: "pw.txt",
+			onPath: func(int32) string {
+				hc.Close()
+				return "/tmp/pw.txt"
+			},
+		}
+		root := Div().ID("src").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return DataPackage{Image: img, Files: []FileHandle{fileA}}, DropCopy
+			}, nil)
+		hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: root, Width: 200, Height: 200})
+		hc.Frame()
+		startPrimaryMouseDrag(hc.win, Point{X: 20, Y: 20}, Point{X: 40, Y: 40})
+		if plat.calls != 0 || fileA.closeCalls.Load() != 1 || app.hasActiveExternalDragOut() || len(app.clipboard.activeImages) != 0 {
+			t.Fatalf("native_close_window leak: calls=%d closed=%d active=%v imgs=%d",
+				plat.calls, fileA.closeCalls.Load(), app.hasActiveExternalDragOut(), len(app.clipboard.activeImages))
+		}
+	})
+
+	t.Run("native_close_app", func(t *testing.T) {
+		t.Parallel()
+		plat := &extDragMockPlatform{}
+		var hc *headlessCore
+		fileA := &extSpyFile{
+			name: "pa.txt",
+			onPath: func(int32) string {
+				hc.app.closeApp()
+				return "/tmp/pa.txt"
+			},
+		}
+		root := Div().ID("src").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return DataPackage{Image: img, Files: []FileHandle{fileA}}, DropCopy
+			}, nil)
+		hc, _, _ = newExtDragOutTestHC(t, plat, root)
+		startPrimaryMouseDrag(hc.win, Point{X: 20, Y: 20}, Point{X: 40, Y: 40})
+		if plat.calls != 0 || fileA.closeCalls.Load() != 1 || hc.app.hasActiveExternalDragOut() || len(hc.app.clipboard.activeImages) != 0 {
+			t.Fatalf("native_close_app leak: calls=%d closed=%d active=%v imgs=%d",
+				plat.calls, fileA.closeCalls.Load(), hc.app.hasActiveExternalDragOut(), len(hc.app.clipboard.activeImages))
+		}
+	})
+
+	t.Run("headless_close_window", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		var hc *headlessCore
+		fileA := &extSpyFile{
+			name: "hpw.txt",
+			onPath: func(int32) string {
+				hc.Close()
+				return "/tmp/hpw.txt"
+			},
+		}
+		root := Div().ID("src").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return DataPackage{Files: []FileHandle{fileA}}, DropCopy
+			}, nil)
+		hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: root, Width: 200, Height: 200})
+		hc.Frame()
+		srcID, _ := hc.win.pipeline.tree.lookupByID("src")
+		_, _, err := hc.TriggerExternalDragNode(uint64(srcID), uint8(DropCopy))
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("headless_close_window err = %v, want ErrCanceled", err)
+		}
+		if fileA.closeCalls.Load() != 1 || app.hasActiveExternalDragOut() {
+			t.Fatalf("headless_close_window leak: closed=%d active=%v", fileA.closeCalls.Load(), app.hasActiveExternalDragOut())
+		}
+	})
+
+	t.Run("headless_close_app", func(t *testing.T) {
+		t.Parallel()
+		var hc *headlessCore
+		fileA := &extSpyFile{
+			name: "hpa.txt",
+			onPath: func(int32) string {
+				hc.app.closeApp()
+				return "/tmp/hpa.txt"
+			},
+		}
+		root := Div().ID("src").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+				return DataPackage{Files: []FileHandle{fileA}}, DropCopy
+			}, nil)
+		hc, _, _ = newExtDragOutTestHC(t, nil, root)
+		srcID, _ := hc.win.pipeline.tree.lookupByID("src")
+		_, _, err := hc.TriggerExternalDragNode(uint64(srcID), uint8(DropCopy))
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("headless_close_app err = %v, want ErrCanceled", err)
+		}
+		if fileA.closeCalls.Load() != 1 || hc.app.hasActiveExternalDragOut() {
+			t.Fatalf("headless_close_app leak: closed=%d active=%v", fileA.closeCalls.Load(), hc.app.hasActiveExternalDragOut())
+		}
+	})
+}
+
 func TestExternalDraggablePreservesExplicitEmptyTextHasText(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
@@ -1178,5 +1291,40 @@ func TestExternalDraggableLateDoneAfterWindowCloseDoesNotWakeClosedWindow(t *tes
 	<-doneCh
 	if wakes.Load() != 0 {
 		t.Fatalf("late external drag done woke closed window %d times, want 0", wakes.Load())
+	}
+}
+
+func TestExternalDraggableDoneOnNeedsFramePanicStillClosesFilesAndCallsOnEnd(t *testing.T) {
+	t.Parallel()
+	plat := &extDragMockPlatform{}
+	spyFile := &extSpyFile{name: "done-panic.txt", path: "/tmp/done-panic.txt"}
+	var endCalls int
+	var gotOp DropOperation
+	root := Div().ID("src").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+			return DataPackage{Files: []FileHandle{spyFile}}, DropCopy
+		}, func(_ *Cx, op DropOperation) {
+			endCalls++
+			gotOp = op
+		})
+	hc, _, _ := newExtDragOutTestHC(t, plat, root)
+
+	startPrimaryMouseDrag(hc.win, Point{X: 20, Y: 20}, Point{X: 40, Y: 40})
+	if plat.calls != 1 {
+		t.Fatalf("StartExternalDrag calls = %d, want 1", plat.calls)
+	}
+
+	plat.lastDone(platform.DragCopy)
+	hc.win.setOnNeedsFrame(func() {
+		panic("needs-frame-boom")
+	})
+	gotPanic := callRecover(hc.Settle)
+	if gotPanic != "needs-frame-boom" {
+		t.Fatalf("panic = %v, want needs-frame-boom", gotPanic)
+	}
+	if spyFile.closeCalls.Load() != 1 || endCalls != 1 || gotOp != DropCopy || hc.app.hasActiveExternalDragOut() {
+		t.Fatalf("post-panic cleanup: closeCalls=%d endCalls=%d gotOp=%v active=%v",
+			spyFile.closeCalls.Load(), endCalls, gotOp, hc.app.hasActiveExternalDragOut())
 	}
 }

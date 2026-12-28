@@ -949,6 +949,16 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		return
 	}
 	if !a.canAcceptWindow() {
+		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByAppClose))
+		tr.releaseQueuedWith(closeFilesIgnoredErr)
+		return
+	}
+	if (entry.callerCtx != nil && entry.callerCtx.Err() != nil) ||
+		entry.cancelCause.Load() != int32(cancelNone) ||
+		(entry.parentWin != nil && entry.parentWin.closed) ||
+		(entry.isCx && !a.isFileDialogOwnerLive(entry)) {
+		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByCtx))
+		releaseAndDeliverErr(ErrCanceled)
 		return
 	}
 	out, _ := tr.handOff(dedupFileHandles)

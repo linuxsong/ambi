@@ -242,9 +242,7 @@ func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
 		runRecover(func() { cb(platform.ClipboardData{}, platform.ErrCanceled) }, firstPanic, hasPanic)
 	}
 	fileDeliveries, remoteResults, openHandles := p.files.drainForTeardown()
-	for _, res := range remoteResults {
-		p.files.releaseRemoteDialogFiles(res)
-	}
+	p.files.releaseTeardownRemoteDialogs(remoteResults)
 	for _, h := range openHandles {
 		hh := h
 		runRecover(func() { _ = hh.Close() }, firstPanic, hasPanic)

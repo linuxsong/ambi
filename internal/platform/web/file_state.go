@@ -435,12 +435,16 @@ func (s *webFileState) isDialogDuplicateLocked(reqID uint64, kind fileDialogKind
 	return settled
 }
 
-func (s *webFileState) markDialogSettled(reqID uint64, kind fileDialogKind) {
-	s.mu.Lock()
+func (s *webFileState) markDialogSettledLocked(reqID uint64, kind fileDialogKind) {
 	if s.settledDialogs == nil {
 		s.settledDialogs = make(map[fileDialogKey]struct{})
 	}
 	s.settledDialogs[fileDialogKey{reqID: reqID, kind: kind}] = struct{}{}
+}
+
+func (s *webFileState) markDialogSettled(reqID uint64, kind fileDialogKind) {
+	s.mu.Lock()
+	s.markDialogSettledLocked(reqID, kind)
 	s.mu.Unlock()
 }
 
@@ -540,24 +544,24 @@ func (s *webFileState) releaseRemoteDialogFiles(res webFileDialogResult) {
 				toRelease = append(toRelease, meta.workerFileID)
 			}
 		}
+		if len(toRelease) > 0 && res.reqID > 0 {
+			s.markDialogSettledLocked(res.reqID, res.kind)
+		}
 		s.mu.Unlock()
 		for _, fid := range toRelease {
 			s.sendHostFire("fileRelease", float64(fid))
-		}
-		if len(toRelease) > 0 && res.reqID > 0 {
-			s.markDialogSettled(res.reqID, res.kind)
 		}
 		return
 	}
 	if res.kind == fileDialogSave && res.hasRemoteSave && res.reqID > 0 {
 		s.mu.Lock()
-		dup := s.isDialogDuplicateLocked(res.reqID, res.kind)
-		s.mu.Unlock()
-		if dup {
+		if s.isDialogDuplicateLocked(res.reqID, res.kind) {
+			s.mu.Unlock()
 			return
 		}
+		s.markDialogSettledLocked(res.reqID, res.kind)
+		s.mu.Unlock()
 		s.sendHostFire("fileWriteAbort", float64(res.reqID))
-		s.markDialogSettled(res.reqID, res.kind)
 	}
 }
 
@@ -831,6 +835,15 @@ func (s *webFileState) drainForTeardown() (deliveries []filePendingDelivery, rem
 	}
 	s.mu.Unlock()
 	return deliveries, remoteResults, openHandles
+}
+
+func (s *webFileState) releaseTeardownRemoteDialogs(remoteResults []webFileDialogResult) {
+	for _, res := range remoteResults {
+		s.releaseRemoteDialogFiles(res)
+	}
+	s.mu.Lock()
+	s.settledDialogs = nil
+	s.mu.Unlock()
 }
 
 func (s *webFileState) activeHandleCount() int {

@@ -1046,3 +1046,110 @@ func TestWebFileStateLateCleanupSettledIdempotencyAndTeardown(t *testing.T) {
 		t.Fatalf("settledDialogs not cleared by drainForTeardown: %v", state.settledDialogs)
 	}
 }
+
+func TestWebFileStateConcurrentReleaseRemoteDialogFilesAndTeardownClear(t *testing.T) {
+	state := newWebFileState()
+	var mu sync.Mutex
+	var sent []recordedHostCall
+	state.sendHost = func(method string, args ...any) bool {
+		mu.Lock()
+		sent = append(sent, recordedHostCall{method: method, args: append([]any(nil), args...)})
+		mu.Unlock()
+		return true
+	}
+	state.abortAllIO(platform.ErrCanceled)
+
+	const rounds = 64
+	for i := range rounds {
+		openReqID := uint64(1000 + i)
+		openRes := webFileDialogResult{
+			reqID:   openReqID,
+			kind:    fileDialogOpen,
+			errCode: FileErrNone,
+			files:   []webFileHandleMeta{{workerFileID: 5000 + uint64(i)}},
+		}
+		saveReqID := uint64(2000 + i)
+		saveRes := webFileDialogResult{
+			reqID:         saveReqID,
+			kind:          fileDialogSave,
+			errCode:       FileErrNone,
+			hasRemoteSave: true,
+		}
+
+		mu.Lock()
+		sent = nil
+		mu.Unlock()
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			<-start
+			state.releaseRemoteDialogFiles(openRes)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			state.pushDialogResult(openRes)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			state.releaseRemoteDialogFiles(saveRes)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			state.pushDialogResult(saveRes)
+		}()
+		close(start)
+		wg.Wait()
+
+		mu.Lock()
+		var openReleases, saveAborts int
+		for _, call := range sent {
+			switch call.method {
+			case "fileRelease":
+				openReleases++
+			case "fileWriteAbort":
+				saveAborts++
+			}
+		}
+		mu.Unlock()
+		if openReleases != 1 || saveAborts != 1 {
+			t.Fatalf("round %d concurrent release emitted open=%d save=%d, want 1/1", i, openReleases, saveAborts)
+		}
+	}
+
+	// Teardown release clears settledDialogs AFTER releasing queued remoteResults.
+	td := newWebFileState()
+	var tdSent []recordedHostCall
+	td.sendHost = func(method string, args ...any) bool {
+		tdSent = append(tdSent, recordedHostCall{method: method, args: append([]any(nil), args...)})
+		return true
+	}
+	td.pushDialogResult(webFileDialogResult{
+		reqID:   9001,
+		kind:    fileDialogOpen,
+		errCode: FileErrNone,
+		files:   []webFileHandleMeta{{workerFileID: 9010}},
+	})
+	td.pushDialogResult(webFileDialogResult{
+		reqID:         9002,
+		kind:          fileDialogSave,
+		errCode:       FileErrNone,
+		hasRemoteSave: true,
+	})
+	_, remotes, _ := td.drainForTeardown()
+	if len(remotes) != 2 {
+		t.Fatalf("drainForTeardown remotes = %d, want 2", len(remotes))
+	}
+	td.releaseTeardownRemoteDialogs(remotes)
+	if len(tdSent) != 2 || tdSent[0].method != "fileRelease" || tdSent[1].method != "fileWriteAbort" {
+		t.Fatalf("teardown remote release sent = %v, want [fileRelease fileWriteAbort]", tdSent)
+	}
+	if td.settledDialogs != nil {
+		t.Fatalf("settledDialogs remained populated after teardown release: %v", td.settledDialogs)
+	}
+}

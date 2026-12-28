@@ -1188,6 +1188,145 @@ func TestFileDialogPathReentrantAppShutdownSilencesDoneAndReleasesHandles(t *tes
 	}
 }
 
+func TestFileDialogPathReentrantCancelParentOwnerAndAppClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("caller_cancel", func(t *testing.T) {
+		t.Parallel()
+		hc := newFDTestHC(t, nil, nil)
+		hc.HoldFileDialogs(true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var doneCalls, successCalls int
+		var gotErr error
+		hc.app.OpenFiles(ctx, OpenFileOptions{Parent: hc.win}, func(files []FileHandle, err error) {
+			doneCalls++
+			gotErr = err
+			if err == nil && len(files) > 0 {
+				successCalls++
+			}
+		})
+		pend := hc.PendingFileDialogs()[0]
+		reentrantFile := &fdSpyFile{
+			name:   "cancel.txt",
+			path:   "/tmp/cancel.txt",
+			onPath: cancel,
+		}
+		pend.ResolveOpen([]any{reentrantFile}, nil)
+		hc.Settle()
+		if doneCalls != 1 || successCalls != 0 || !errors.Is(gotErr, ErrCanceled) {
+			t.Fatalf("caller_cancel: done=%d success=%d err=%v, want 1/0/ErrCanceled", doneCalls, successCalls, gotErr)
+		}
+		if !pend.Canceled() || reentrantFile.closeCalls.Load() != 1 {
+			t.Fatalf("caller_cancel state: canceled=%v closeCalls=%d", pend.Canceled(), reentrantFile.closeCalls.Load())
+		}
+	})
+
+	t.Run("close_non_owning_parent", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		hcOwner := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		t.Cleanup(func() { hcOwner.Close() })
+		hcOwner.Frame()
+		hcParent := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		hcParent.Frame()
+		hcOwner.HoldFileDialogs(true)
+
+		var doneCalls, successCalls int
+		var gotErr error
+		hcOwner.win.Run(func(cx *Cx) {
+			cx.OpenFiles(context.Background(), OpenFileOptions{Parent: hcParent.win}, func(_ *Cx, files []FileHandle, err error) {
+				doneCalls++
+				gotErr = err
+				if err == nil && len(files) > 0 {
+					successCalls++
+				}
+			})
+		})
+		pend := hcOwner.PendingFileDialogs()[0]
+		reentrantFile := &fdSpyFile{
+			name: "parent-close.txt",
+			path: "/tmp/parent-close.txt",
+			onPath: func() {
+				hcParent.Close()
+			},
+		}
+		pend.ResolveOpen([]any{reentrantFile}, nil)
+		hcOwner.Settle()
+		if doneCalls != 1 || successCalls != 0 || !errors.Is(gotErr, ErrCanceled) {
+			t.Fatalf("close_non_owning_parent: done=%d success=%d err=%v, want 1/0/ErrCanceled", doneCalls, successCalls, gotErr)
+		}
+		if reentrantFile.closeCalls.Load() != 1 || !app.canAcceptWindow() {
+			t.Fatalf("close_non_owning_parent state: closeCalls=%d appAlive=%v", reentrantFile.closeCalls.Load(), app.canAcceptWindow())
+		}
+	})
+
+	t.Run("close_cx_owner", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		hcOwner := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		hcOwner.Frame()
+		hcParent := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		t.Cleanup(func() { hcParent.Close() })
+		hcParent.Frame()
+		hcParent.HoldFileDialogs(true)
+
+		var doneCalls, successCalls int
+		var gotErr error
+		hcOwner.win.Run(func(cx *Cx) {
+			cx.OpenFiles(context.Background(), OpenFileOptions{Parent: hcParent.win}, func(_ *Cx, files []FileHandle, err error) {
+				doneCalls++
+				gotErr = err
+				if err == nil && len(files) > 0 {
+					successCalls++
+				}
+			})
+		})
+		pend := hcParent.PendingFileDialogs()[0]
+		reentrantFile := &fdSpyFile{
+			name: "owner-close.txt",
+			path: "/tmp/owner-close.txt",
+			onPath: func() {
+				hcOwner.Close()
+			},
+		}
+		pend.ResolveOpen([]any{reentrantFile}, nil)
+		hcParent.Settle()
+		if doneCalls != 1 || successCalls != 0 || !errors.Is(gotErr, ErrCanceled) {
+			t.Fatalf("close_cx_owner: done=%d success=%d err=%v, want 1/0/ErrCanceled", doneCalls, successCalls, gotErr)
+		}
+		if reentrantFile.closeCalls.Load() != 1 || !app.canAcceptWindow() {
+			t.Fatalf("close_cx_owner state: closeCalls=%d appAlive=%v", reentrantFile.closeCalls.Load(), app.canAcceptWindow())
+		}
+	})
+
+	t.Run("close_app", func(t *testing.T) {
+		t.Parallel()
+		hc := newFDTestHC(t, nil, nil)
+		hc.HoldFileDialogs(true)
+
+		var doneCalls int
+		hc.app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func([]FileHandle, error) {
+			doneCalls++
+		})
+		pend := hc.PendingFileDialogs()[0]
+		reentrantFile := &fdSpyFile{
+			name: "app-close.txt",
+			path: "/tmp/app-close.txt",
+			onPath: func() {
+				hc.app.closeApp()
+			},
+		}
+		pend.ResolveOpen([]any{reentrantFile}, nil)
+		hc.Settle()
+		if doneCalls != 0 || reentrantFile.closeCalls.Load() != 1 {
+			t.Fatalf("close_app: done=%d closeCalls=%d, want 0/1", doneCalls, reentrantFile.closeCalls.Load())
+		}
+	})
+}
+
 func TestFileDialogCrossAppParentDoesNotWakeForeignWindow(t *testing.T) {
 	t.Parallel()
 	hcA := newFDTestHC(t, nil, nil)

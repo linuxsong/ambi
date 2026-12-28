@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1960,6 +1961,220 @@ func TestExternalDropZeroByteCustomBubblesToAncestorTextTarget(t *testing.T) {
 	})
 	if op != platform.DragCopy || innerCalls != 0 || outerText != "bubbled-text" {
 		t.Fatalf("0-byte custom bubbling: op=%v innerCalls=%d outerText=%q", op, innerCalls, outerText)
+	}
+}
+
+func TestExternalDropZeroByteCustomIgnoredOnTextCustomTarget(t *testing.T) {
+	t.Parallel()
+	var gotText string
+	var gotCustom map[string][]byte
+	var drops int
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatText|DataFormatCustom, func(_ *Cx, ev ExternalDropEvent) bool {
+			drops++
+			gotText = ev.Data.Text
+			gotCustom = ev.Data.Custom
+			return true
+		})
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Reserved/invalid-key zero-byte entries do not poison valid Text on Text|Custom target.
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardCustom,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "ok-reserved",
+			HasText: true,
+			Custom: map[string][]byte{
+				"text/plain": {},
+				"bad key":    nil,
+			},
+		},
+	})
+	if op != platform.DragCopy || drops != 1 || gotText != "ok-reserved" || len(gotCustom) != 0 {
+		t.Fatalf("reserved/invalid 0-byte custom: op=%v drops=%d text=%q custom=%v", op, drops, gotText, gotCustom)
+	}
+
+	// 2. >64 zero-byte custom entries alongside valid Text still succeed.
+	manyEmpty := make(map[string][]byte, platform.MaxCustomFormatsPerPackage+8)
+	for i := range platform.MaxCustomFormatsPerPackage + 6 {
+		manyEmpty["application/x-empty-"+strconv.Itoa(i)] = nil
+	}
+	manyEmpty["text/html"] = []byte{}
+	manyEmpty["bad key"] = nil
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardCustom,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "ok-over64",
+			HasText: true,
+			Custom:  manyEmpty,
+		},
+	})
+	if op != platform.DragCopy || drops != 2 || gotText != "ok-over64" || len(gotCustom) != 0 {
+		t.Fatalf(">64 0-byte custom: op=%v drops=%d text=%q custom=%v", op, drops, gotText, gotCustom)
+	}
+
+	// 3. Non-empty reserved/invalid custom key is still rejected.
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardCustom,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "reject-me",
+			HasText: true,
+			Custom:  map[string][]byte{"text/plain": {1}},
+		},
+	})
+	if op != platform.DragNone || drops != 2 {
+		t.Fatalf("non-empty reserved custom key: op=%v drops=%d, want DragNone/2", op, drops)
+	}
+}
+
+func TestExternalDropMoveOnlyFilesInnerBubblesToAncestorTextTarget(t *testing.T) {
+	t.Parallel()
+	var outerLeaves, outerDrops int
+	var outerText string
+	var outerOp DropOperation
+	var outerFilesLen int
+	var innerFilesOvers, innerFilesDrops int
+	var innerMixedDrops int
+	var innerMixedText string
+	var innerMixedOp DropOperation
+
+	root := Row().ID("outer").
+		Style(NewStyle().Width(180).Height(100).Build()).
+		OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+			if ev.Leave {
+				outerLeaves++
+				return DropNone
+			}
+			return DropMove
+		}).
+		OnExternalDrop(DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+			outerDrops++
+			outerText = ev.Data.Text
+			outerOp = ev.Operation
+			outerFilesLen = len(ev.Data.Files)
+			return true
+		}).
+		Children(
+			Div().ID("inner-files").
+				Style(NewStyle().Width(60).Height(60).Build()).
+				OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+					innerFilesOvers++
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatFiles, func(_ *Cx, _ ExternalDropEvent) bool {
+					innerFilesDrops++
+					return true
+				}),
+			Div().ID("inner-mixed").
+				Style(NewStyle().Width(60).Height(60).Build()).
+				OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+					if ev.Leave {
+						return DropNone
+					}
+					return DropMove
+				}).
+				OnExternalDrop(DataFormatFiles|DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+					innerMixedDrops++
+					innerMixedText = ev.Data.Text
+					innerMixedOp = ev.Operation
+					return true
+				}),
+		)
+	hc, _, _ := newExtTestHeadless(t, root)
+	outerID, _ := hc.win.pipeline.tree.lookupByID("outer")
+	mixedID, _ := hc.win.pipeline.tree.lookupByID("inner-mixed")
+
+	// 1. Hover outer -> inner-files -> inner-mixed -> outer under Files|Text + DropMove:
+	// stays on outer with DropMove, flagHasDragOver preserved, 0 spurious Leave.
+	for _, pt := range []Point{{X: 150, Y: 50}, {X: 30, Y: 50}, {X: 90, Y: 50}, {X: 150, Y: 50}} {
+		op := hc.DragExternalAt(pt.X, pt.Y, uint16(DataFormatFiles|DataFormatText), uint8(DropMove), true)
+		if DropOperation(op) != DropMove {
+			t.Fatalf("hover at %v op = %v, want DropMove", pt, DropOperation(op))
+		}
+		outerNode := hc.win.pipeline.tree.arena.resolve(outerID)
+		if outerNode.flags&flagHasDragOver == 0 {
+			t.Fatalf("outer lost flagHasDragOver at %v", pt)
+		}
+	}
+	if outerLeaves != 0 || innerFilesOvers != 0 {
+		t.Fatalf("spurious hover transition: outerLeaves=%d innerFilesOvers=%d", outerLeaves, innerFilesOvers)
+	}
+
+	// 2. Drop {Text: "hello", Files: [spy]} at inner-files and inner-mixed under DropMove:
+	// bubbles to outer with DropMove, 0 inner drops, spy closed once.
+	spy1 := &extSpyFile{name: "a.txt", path: "/tmp/a.txt"}
+	op := hc.DropExternalAt(30, 50, DataPackage{Text: "hello", hasText: true, Files: []FileHandle{spy1}}, uint8(DropMove), true)
+	if DropOperation(op) != DropMove || outerDrops != 1 || outerText != "hello" || outerOp != DropMove || outerFilesLen != 0 {
+		t.Fatalf("drop at inner-files: op=%v drops=%d text=%q outerOp=%v files=%d",
+			DropOperation(op), outerDrops, outerText, outerOp, outerFilesLen)
+	}
+	if innerFilesDrops != 0 || innerMixedDrops != 0 || spy1.closeCalls.Load() != 1 {
+		t.Fatalf("inner-files drop side effects: innerFiles=%d innerMixed=%d spyClose=%d",
+			innerFilesDrops, innerMixedDrops, spy1.closeCalls.Load())
+	}
+
+	if op := hc.DragExternalAt(90, 50, uint16(DataFormatFiles|DataFormatText), uint8(DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("hover inner-mixed under Files|Text + Move = %v, want DropMove", DropOperation(op))
+	}
+	spy2 := &extSpyFile{name: "b.txt", path: "/tmp/b.txt"}
+	op = hc.DropExternalAt(90, 50, DataPackage{Text: "hello-mixed", hasText: true, Files: []FileHandle{spy2}}, uint8(DropMove), true)
+	if DropOperation(op) != DropMove || outerDrops != 2 || outerText != "hello-mixed" || outerOp != DropMove {
+		t.Fatalf("drop at inner-mixed: op=%v drops=%d text=%q outerOp=%v",
+			DropOperation(op), outerDrops, outerText, outerOp)
+	}
+	if innerMixedDrops != 0 || spy2.closeCalls.Load() != 1 {
+		t.Fatalf("inner-mixed drop side effects: innerMixed=%d spy2Close=%d", innerMixedDrops, spy2.closeCalls.Load())
+	}
+
+	// 3. Allowed = DropNone, AllowedSet = true returns DropNone and closes files.
+	if op := hc.DragExternalAt(150, 50, uint16(DataFormatText), uint8(DropNone), true); DropOperation(op) != DropNone {
+		t.Fatalf("Allowed=DropNone hover = %v, want DropNone", DropOperation(op))
+	}
+	spy3 := &extSpyFile{name: "c.txt", path: "/tmp/c.txt"}
+	if op := hc.DropExternalAt(30, 50, DataPackage{Text: "none", hasText: true, Files: []FileHandle{spy3}}, uint8(DropNone), true); DropOperation(op) != DropNone {
+		t.Fatalf("Allowed=DropNone drop = %v, want DropNone", DropOperation(op))
+	}
+	if spy3.closeCalls.Load() != 1 || outerDrops != 2 {
+		t.Fatalf("Allowed=DropNone side effects: spy3Close=%d outerDrops=%d", spy3.closeCalls.Load(), outerDrops)
+	}
+
+	// 4. Text-only Formats = DataFormatText under DropMove transitions outer -> inner-mixed cleanly.
+	if op := hc.DragExternalAt(150, 50, uint16(DataFormatText), uint8(DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("text-only hover on outer = %v, want DropMove", DropOperation(op))
+	}
+	leavesBefore := outerLeaves
+	if op := hc.DragExternalAt(90, 50, uint16(DataFormatText), uint8(DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("text-only hover on inner-mixed = %v, want DropMove", DropOperation(op))
+	}
+	if outerLeaves != leavesBefore+1 {
+		t.Fatalf("outer -> inner-mixed transition leaves = %d, want %d", outerLeaves, leavesBefore+1)
+	}
+	if hc.win.pipeline.tree.arena.resolve(outerID).flags&flagHasDragOver != 0 ||
+		hc.win.pipeline.tree.arena.resolve(mixedID).flags&flagHasDragOver == 0 {
+		t.Fatal("inner-mixed did not receive flagHasDragOver for text-only Move")
+	}
+	if op := hc.DropExternalAt(90, 50, DataPackage{Text: "text-only", hasText: true}, uint8(DropMove), true); DropOperation(op) != DropMove {
+		t.Fatalf("text-only drop on inner-mixed = %v, want DropMove", DropOperation(op))
+	}
+	if innerMixedDrops != 1 || innerMixedText != "text-only" || innerMixedOp != DropMove || outerDrops != 2 {
+		t.Fatalf("text-only inner-mixed drop = (drops=%d text=%q op=%v outerDrops=%d)",
+			innerMixedDrops, innerMixedText, innerMixedOp, outerDrops)
 	}
 }
 

@@ -247,6 +247,16 @@ func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (p
 	return cd, pendingImg, nil
 }
 
+func (r *inputRouter) isExternalDragOutStartLive(srcID NodeID) bool {
+	w := r.win
+	a := w.app
+	if !a.canAcceptWindow() || !w.isVisibleActive() || r.dispatchRevoked() {
+		return false
+	}
+	t := r.tree()
+	return t != nil && isEligibleExternalDragSource(t, t.arena.resolve(srcID))
+}
+
 func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID PointerID, typ PointerType, sessionGen uint64, button PointerButton) {
 	w := r.win
 	a := w.app
@@ -280,12 +290,7 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 		}
 	}()
 
-	if !a.canAcceptWindow() || !w.isVisibleActive() || r.dispatchRevoked() {
-		return
-	}
-	liveTree := r.tree()
-	liveNode := liveTree.arena.resolve(srcID)
-	if !isEligibleExternalDragSource(liveTree, liveNode) {
+	if !r.isExternalDragOutStartLive(srcID) {
 		return
 	}
 	allowed &= allDropOperations
@@ -293,6 +298,9 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 		return
 	}
 	prep, err := prepareDataPackage(pkg)
+	if !r.isExternalDragOutStartLive(srcID) {
+		return
+	}
 	if err != nil {
 		w.reportWindowError(err)
 		return
@@ -397,9 +405,12 @@ func (a *App) onExternalDragOutDoneOnUI(sess *externalDragOutSession, chosen Dro
 		sess.cancelOp()
 	}
 	a.cancelClipboardImageOnUI(pendingImg)
+	var wakePanic any
 	if win != nil && !win.closed {
-		win.input.syncInteractionFlags(srcID)
-		win.wakeOnNeedsFrame()
+		wakePanic = callRecover(func() {
+			win.input.syncInteractionFlags(srcID)
+			win.wakeOnNeedsFrame()
+		})
 	}
 
 	closePanic := callRecover(func() {
@@ -417,7 +428,7 @@ func (a *App) onExternalDragOutDoneOnUI(sess *externalDragOutSession, chosen Dro
 			}
 		}
 	}
-	if finalPanic := mergePanic(closePanic, endPanic); finalPanic != nil {
+	if finalPanic := mergePanic(wakePanic, mergePanic(closePanic, endPanic)); finalPanic != nil {
 		panic(finalPanic)
 	}
 }
@@ -584,6 +595,14 @@ func buildNonBlockingHeadlessDragSnapshot(prep preparedDataPackage) (DataPackage
 	}, nil
 }
 
+func (w *Window) isHeadlessExternalDragOutStartLive(srcID NodeID, hideGenBefore, commitGenBefore uint64) bool {
+	if !w.isLiveForHeadlessExternalDragOut() || w.hideGen != hideGenBefore || w.input.commitGen != commitGenBefore {
+		return false
+	}
+	t := w.input.tree()
+	return t != nil && isEligibleExternalDragSource(t, t.arena.resolve(srcID))
+}
+
 func (hc *headlessCore) TriggerExternalDragNode(nodeID uint64, chosen uint8) (any, uint8, error) {
 	if hc.isExternalDnDClosed() {
 		return DataPackage{}, 0, errHeadlessClosed
@@ -631,12 +650,7 @@ func (hc *headlessCore) TriggerExternalDragNode(nodeID uint64, chosen uint8) (an
 		}
 	}()
 
-	if !w.isLiveForHeadlessExternalDragOut() || w.hideGen != hideGenBefore || w.input.commitGen != commitGenBefore {
-		return DataPackage{}, 0, ErrCanceled
-	}
-	liveTree := w.input.tree()
-	liveNode := liveTree.arena.resolve(srcID)
-	if !isEligibleExternalDragSource(liveTree, liveNode) {
+	if !w.isHeadlessExternalDragOutStartLive(srcID, hideGenBefore, commitGenBefore) {
 		return DataPackage{}, 0, ErrCanceled
 	}
 	allowed &= allDropOperations
@@ -644,6 +658,9 @@ func (hc *headlessCore) TriggerExternalDragNode(nodeID uint64, chosen uint8) (an
 		return DataPackage{}, 0, fmt.Errorf("%w: ExternalDraggable returned empty allowed operations", ErrInvalidInput)
 	}
 	prep, err := prepareDataPackage(pkg)
+	if !w.isHeadlessExternalDragOutStartLive(srcID, hideGenBefore, commitGenBefore) {
+		return DataPackage{}, 0, ErrCanceled
+	}
 	if err != nil {
 		return DataPackage{}, 0, err
 	}

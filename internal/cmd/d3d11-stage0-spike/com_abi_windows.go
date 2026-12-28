@@ -415,6 +415,16 @@ type dxgiPresentParameters struct {
 	PScrollOffset   uintptr
 }
 
+type dxgiFrameStatistics struct {
+	_                   structs.HostLayout
+	PresentCount        uint32
+	PresentRefreshCount uint32
+	SyncRefreshCount    uint32
+	_pad                uint32
+	SyncQPCTime         int64
+	SyncGPUTime         int64
+}
+
 // Compile-time struct size and all non-padding field offset checks matching abi_spec.go.
 const (
 	_ = uint(0 - (unsafe.Sizeof(winLUID{}) ^ 8))
@@ -598,6 +608,13 @@ const (
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PDirtyRects) ^ 8))
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollRect) ^ 16))
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset) ^ 24))
+
+	_ = uint(0 - (unsafe.Sizeof(dxgiFrameStatistics{}) ^ 32))
+	_ = uint(0 - unsafe.Offsetof(dxgiFrameStatistics{}.PresentCount))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.PresentRefreshCount) ^ 4))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncRefreshCount) ^ 8))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncQPCTime) ^ 16))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncGPUTime) ^ 24))
 )
 
 // foreignPtr converts a foreign (non-Go) address returned by Windows/D3D11 to an unsafe.Pointer.

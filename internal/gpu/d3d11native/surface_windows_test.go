@@ -352,6 +352,15 @@ func TestD3D11SurfaceUnitSkipPresentReleaseAndTokenPreservation(t *testing.T) {
 	if st != webgpu.SurfaceStatusOptimal || tex1 == 0 {
 		t.Fatalf("first CurrentTexture = (%d, %v)", tex1, st)
 	}
+	// Verify immediate WriteTexture on an active swapchain texture advances bundle.lastSubmitSeq.
+	dev.WriteTexture(webgpu.TextureCopy{Texture: tex1}, []byte{1, 2, 3, 4}, webgpu.TextureDataLayout{BytesPerRow: 4}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+	dev.mu.Lock()
+	txRes := dev.handles[uint64(tex1)].(*textureRes)
+	bSeq := txRes.swapchain.lastSubmitSeq
+	dev.mu.Unlock()
+	if bSeq == 0 {
+		t.Fatal("WriteTexture on active swapchain texture did not advance bundle.lastSubmitSeq")
+	}
 	view1 := dev.CreateTextureView(tex1)
 	if view1 == 0 {
 		t.Fatalf("CreateTextureView failed: %v", dev.Fault())
@@ -539,7 +548,7 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 	dev2.ReleaseCommandEncoder(encBG)
 
 	// Verify other tombstone entry points on separate fresh devices so each branch executes.
-	for _, name := range []string{"CreateBindGroup", "WriteTexture", "CreateTextureView", "BeginRenderPass", "CopyTexToTex", "CopyTexToBuf", "Submit"} {
+	for _, name := range []string{"CreateBindGroup", "WriteTexture", "CreateTextureView", "BeginRenderPass", "SetPipeline", "CopyTexToTex", "CopyTexToBuf", "Submit"} {
 		t.Run("tombstone_"+name, func(t *testing.T) {
 			d, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
 			rig.mu.Lock()
@@ -602,6 +611,23 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 					t.Fatal("BeginRenderPass accepted detached view")
 				}
 				d.ReleaseCommandEncoder(enc)
+			case "SetPipeline":
+				d.mu.Lock()
+				pipe := webgpu.RenderPipeline(d.insertHandleLocked(&renderPipelineRes{format: webgpu.TextureFormatBGRA8Unorm, refs: 1}))
+				d.mu.Unlock()
+				enc := d.CreateCommandEncoder()
+				p := d.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+					ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+				})
+				d.mu.Lock()
+				if vr, ok := d.lookupTextureViewLocked(vw); ok {
+					vr.detached = true
+				}
+				d.mu.Unlock()
+				d.SetPipeline(p, pipe)
+				d.EndRenderPass(p)
+				d.ReleaseCommandEncoder(enc)
+				d.ReleaseRenderPipeline(pipe)
 			case "CopyTexToTex":
 				enc := d.CreateCommandEncoder()
 				d.CopyTextureToTexture(enc, webgpu.TextureCopy{Texture: tx}, webgpu.TextureCopy{Texture: off}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
@@ -1109,7 +1135,28 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 		if !dev.DeviceLost() {
 			t.Fatal("expected DeviceLost on CreateSwapChainForHwnd DEVICE_REMOVED")
 		}
+		if _, st := dev.CurrentTexture(s); st != webgpu.SurfaceStatusLost {
+			t.Fatalf("CurrentTexture on lost device = %v, want Lost", st)
+		}
+		if st := dev.Present(s); st != webgpu.SurfaceStatusLost {
+			t.Fatalf("Present on lost device = %v, want Lost", st)
+		}
 		dev.Close()
+		if _, st := dev.CurrentTexture(s); st != webgpu.SurfaceStatusLost {
+			t.Fatalf("CurrentTexture on lost+closed device = %v, want Lost", st)
+		}
+		if st := dev.Present(s); st != webgpu.SurfaceStatusLost {
+			t.Fatalf("Present on lost+closed device = %v, want Lost", st)
+		}
+		healthy, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
+		hs, _ := healthy.CreateSurface(platformTarget(fakeHWND1))
+		healthy.Close()
+		if _, st := healthy.CurrentTexture(hs); st != webgpu.SurfaceStatusError {
+			t.Fatalf("CurrentTexture on healthy closed device = %v, want Error", st)
+		}
+		if st := healthy.Present(hs); st != webgpu.SurfaceStatusError {
+			t.Fatalf("Present on healthy closed device = %v, want Error", st)
+		}
 		rig.assertZeroLeaks(t)
 	})
 

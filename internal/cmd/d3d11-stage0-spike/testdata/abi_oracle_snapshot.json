@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
-  "oracle_status": "pending_msvc_ci",
+  "oracle_status": "msvc_verified",
+  "msvc_version": "14.52.37025",
+  "sdk_version": "10.0.26100.0",
   "pointer_size": 8,
   "slots": {
     "ID3D10Blob.GetBufferPointer": 3,

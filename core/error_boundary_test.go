@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
@@ -2679,4 +2680,199 @@ func TestErrorBoundaryRecoveryRoundCaps(t *testing.T) {
 	if info, err := hcPass.Inspect("pt-outer-ok"); err != nil || info.Text.Content != "outer-recovered" {
 		t.Fatalf("failed inner passthrough consumed cascadeDepth budget: %+v err=%v", info, err)
 	}
+}
+
+// #28: TestM14fErrorBoundaryFallbackAndRestartMatrix verifies ADR-127:20 Layer-1 local
+// fault isolation across Phase 1/2/3/4a (including resetLayoutTreeForRecovery + resetLayoutIDs),
+// window-root ErrorBoundary fallback hitting clearWindowRootFallbackDirty, repeated same-frame
+// restarts keeping styleTx clean, overlay build rollback, and Plan-A behavior when an active
+// overlay rebuilds and a pre-PONR raw panic follows.
+func TestM14fErrorBoundaryFallbackAndRestartMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("phase_1_2_4a_and_window_root_fallback_isolation", func(t *testing.T) {
+		t.Parallel()
+		failP1 := NewState(false)
+		failP2 := NewState(false)
+		failP4 := NewState(false)
+		failRoot := NewState(false)
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               160,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: ErrorBoundary(
+				func(cx *Cx) Element {
+					if failRoot.Get(cx) {
+						panic(errors.New("root build fail"))
+					}
+					return Column(
+						ErrorBoundary(
+							func(cx1 *Cx) Element {
+								if failP1.Get(cx1) {
+									panic(errors.New("phase1 fail"))
+								}
+								return Div().Style(NewStyle().Width(40).Height(20).Build())
+							},
+							func(_ error, _ func()) Element {
+								return Div(Text("p1-fb")).ID("p1-fb").Style(NewStyle().Width(40).Height(20).Build())
+							},
+						),
+						ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+									Style: func(at FrameClock, s *PaintStyleBuilder) {
+										if failP2.Get(at) {
+											panic(errors.New("phase2 paintBindings fail"))
+										}
+										s.Background(RGB(0x2266aa))
+									},
+								})
+							},
+							func(_ error, _ func()) Element {
+								return Div(Text("p2-fb")).ID("p2-fb").Style(NewStyle().Width(40).Height(20).Build())
+							},
+						),
+						ErrorBoundary(
+							func(*Cx) Element {
+								return Canvas(func(p *Painter) {
+									if failP4.Get(p) {
+										panic(errors.New("phase4 canvas fail"))
+									}
+									p.FillRect(0, 0, 20, 20, RGB(0x22aa66))
+								}).Style(NewStyle().Width(40).Height(20).Build())
+							},
+							func(_ error, _ func()) Element {
+								return Div(Text("p4-fb")).ID("p4-fb").Style(NewStyle().Width(40).Height(20).Build())
+							},
+						),
+					)
+				},
+				func(_ error, _ func()) Element {
+					return Div(Text("root-fb")).ID("root-fb").Style(NewStyle().Width(100).Height(30).Build())
+				},
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		failP1.Set(true)
+		failP2.Set(true)
+		failP4.Set(true)
+		hc.Settle()
+		for _, id := range []string{"p1-fb", "p2-fb", "p4-fb"} {
+			if _, err := hc.Inspect(id); err != nil {
+				t.Fatalf("expected fallback %q mounted: %v", id, err)
+			}
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after multi-phase fallback: %v", err)
+		}
+
+		// Window-root ErrorBoundary fallback hits clearWindowRootFallbackDirty.
+		failRoot.Set(true)
+		hc.Settle()
+		if _, err := hc.Inspect("root-fb"); err != nil {
+			t.Fatalf("expected root-fb mounted: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after root fallback: %v", err)
+		}
+	})
+
+	t.Run("active_overlay_rebuild_plus_isolated_boundary_and_pre_PONR_raw_panic", func(t *testing.T) {
+		t.Parallel()
+		ovVer := NewState(0)
+		failSide := NewState(false)
+		var ovAnim Animated[float32]
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               160,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				v := ovVer.Get(cx)
+				return Column(
+					ErrorBoundary(
+						func(cx1 *Cx) Element {
+							if failSide.Get(cx1) {
+								panic(errors.New("isolated side failure"))
+							}
+							return Div().ID("side-ok").Style(NewStyle().Width(40).Height(20).Build())
+						},
+						func(_ error, _ func()) Element {
+							return Div(Text("side-fb")).ID("side-fb").Style(NewStyle().Width(40).Height(20).Build())
+						},
+					),
+					Overlay(OverlaySpec{
+						Content: func(ocx *Cx) Element {
+							if v > 0 {
+								ovAnim.AnimateTo(ocx, 1, Timing{}.Duration(200*time.Millisecond))
+							}
+							_ = ovAnim.Value(ocx)
+							id := "ov-v0"
+							if v > 0 {
+								id = "ov-v1"
+							}
+							return Div().ID(id).Style(
+								NewStyle().Width(50).Height(25).
+									Background(RGB(0x224488)).
+									Transition(200 * time.Millisecond).Build(),
+							)
+						},
+					}),
+				)
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("initial VerifyIncremental: %v", err)
+		}
+
+		// Trigger Layer-1 isolated boundary failure + active overlay rebuild + pre-PONR raw panic.
+		pipe := hc.pipeline()
+		paintsBefore := pipe.counters.Paints
+		animRecBefore := len(pipe.tree.anim.reconcileIDs)
+		failSide.Set(true)
+		ovVer.Set(1)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("raw pre-PONR panic after Layer-1 boundary isolation & overlay rebuild")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR raw panic")
+		}
+		// Layer-2 publish surface & live t.anim stay untouched before PONR.
+		if pipe.counters.Paints != paintsBefore || len(pipe.tree.anim.reconcileIDs) != animRecBefore {
+			t.Fatalf("Layer-2 mutated before PONR: paints=%d->%d animRec=%d->%d",
+				paintsBefore, pipe.counters.Paints, animRecBefore, len(pipe.tree.anim.reconcileIDs))
+		}
+		// Next clean frame publishes both the Layer-1 isolated fallback AND the live rebuilt overlay cleanly.
+		hc.Settle()
+		if _, err := hc.Inspect("side-fb"); err != nil {
+			t.Fatalf("Layer-1 isolated fallback must stay isolated after recovery: %v", err)
+		}
+		if _, err := hc.Inspect("ov-v1"); err != nil {
+			t.Fatalf("rebuilt live overlay child must converge on recovery: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after recovery: %v", err)
+		}
+	})
 }

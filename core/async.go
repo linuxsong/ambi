@@ -173,11 +173,36 @@ func (s *windowAsyncState) abortPasteQueue() {
 	s.pasteQueue = nil
 }
 
+var canceledContext = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
 func (s *windowAsyncState) ensureCtx() context.Context {
 	if s.ctx == nil {
-		s.init()
+		return canceledContext
 	}
 	return s.ctx
+}
+
+// Context returns the window's cancellation context, which is canceled when
+// the window closes. Nil, closed, or uninitialized windows return a
+// pre-canceled context. Safe to call from any goroutine.
+func (w *Window) Context() context.Context {
+	if w == nil || w.async.closedAtomic.Load() {
+		return canceledContext
+	}
+	return w.async.ensureCtx()
+}
+
+// WindowContext returns the owning window's cancellation context, or a
+// pre-canceled context when cx is nil, offline, or not bound to a live window.
+func (cx *Cx) WindowContext() context.Context {
+	if cx == nil || cx.offline != nil || cx.win == nil {
+		return canceledContext
+	}
+	return cx.win.Context()
 }
 
 func (s *windowAsyncState) cancelAllTasks() {

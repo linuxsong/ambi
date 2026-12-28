@@ -328,6 +328,7 @@ type App struct {
 	agentHooks             []agentHookEntry
 	plat                   platform.Platform
 	clipboard              appClipboardState
+	sysOps                 atomic.Pointer[appSystemOps]
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
 }

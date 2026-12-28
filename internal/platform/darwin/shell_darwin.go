@@ -724,10 +724,11 @@ func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platf
 }
 
 // shareItems converts d to picker items. HTML is shared as text only when no
-// plain text is given; Custom data is not shared.
+// plain text (including explicit empty text via HasText) is given; Custom data
+// is not shared.
 func shareItems(d platform.ClipboardData, png []byte) (objc.ID, error) {
 	items := send(class("NSMutableArray"), "array")
-	if d.Text != "" {
+	if d.HasText || d.Text != "" {
 		send(items, "addObject:", nsString(d.Text))
 	} else if d.HTML != "" {
 		send(items, "addObject:", nsString(d.HTML))

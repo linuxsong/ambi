@@ -945,9 +945,10 @@ func TestGUIDarwinShareItems(t *testing.T) {
 	onMain(t, func() {
 		withPool(func() {
 			for name, d := range map[string]platform.ClipboardData{
-				"text+html": {Text: "plain", HTML: "<b>x</b>"},
-				"html":      {HTML: "<b>x</b>"},
-				"all":       {Text: "t", URLs: []string{"https://example.com"}, Files: []string{file}},
+				"text+html":  {Text: "plain", HTML: "<b>x</b>"},
+				"empty-text": {HasText: true},
+				"html":       {HTML: "<b>x</b>"},
+				"all":        {Text: "t", URLs: []string{"https://example.com"}, Files: []string{file}},
 			} {
 				items, err := shareItems(d, nil)
 				if err != nil {
@@ -965,9 +966,49 @@ func TestGUIDarwinShareItems(t *testing.T) {
 			}
 		})
 	})
-	if counts["text+html"] != 1 || counts["html"] != 1 || counts["all"] != 3 || counts["image"] != 1 {
+	if counts["text+html"] != 1 || counts["empty-text"] != 1 || counts["html"] != 1 || counts["all"] != 3 || counts["image"] != 1 {
 		t.Fatalf("item counts = %v", counts)
 	}
+}
+
+func TestDarwinShareItemsEmptyHasText(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	onAnyMain(t, func() {
+		withPool(func() {
+			items, err := shareItems(platform.ClipboardData{HasText: true}, nil)
+			if err != nil {
+				t.Errorf("shareItems({HasText: true}) error = %v", err)
+			} else if got := uint64(send(items, "count")); got != 1 {
+				t.Errorf("shareItems({HasText: true}) count = %d, want 1", got)
+			} else if s := goString(send(items, "objectAtIndex:", uint64(0))); s != "" {
+				t.Errorf("shareItems({HasText: true})[0] = %q, want empty string", s)
+			}
+
+			itemsTextHTML, err := shareItems(platform.ClipboardData{HasText: true, HTML: "<b>x</b>"}, nil)
+			if err != nil {
+				t.Errorf("shareItems({HasText: true, HTML}) error = %v", err)
+			} else if got := uint64(send(itemsTextHTML, "count")); got != 1 {
+				t.Errorf("shareItems({HasText: true, HTML}) count = %d, want 1", got)
+			} else if s := goString(send(itemsTextHTML, "objectAtIndex:", uint64(0))); s != "" {
+				t.Errorf("shareItems({HasText: true, HTML})[0] = %q, want empty string", s)
+			}
+
+			itemsHTML, err := shareItems(platform.ClipboardData{HTML: "<b>x</b>"}, nil)
+			if err != nil {
+				t.Errorf("shareItems({HTML}) error = %v", err)
+			} else if got := uint64(send(itemsHTML, "count")); got != 1 {
+				t.Errorf("shareItems({HTML}) count = %d, want 1", got)
+			} else if s := goString(send(itemsHTML, "objectAtIndex:", uint64(0))); s != "<b>x</b>" {
+				t.Errorf("shareItems({HTML})[0] = %q, want <b>x</b>", s)
+			}
+
+			if _, err := shareItems(platform.ClipboardData{}, nil); err == nil {
+				t.Error("shareItems({}) unexpectedly succeeded")
+			}
+		})
+	})
 }
 
 var (

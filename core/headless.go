@@ -51,6 +51,7 @@ type Window struct {
 	focus           focusState
 	timers          timerQueue
 	async           windowAsyncState
+	share           *windowShareState
 	closeSelf       func()
 	errLedger       errorLedger
 	mountedActions  map[string]windowAction
@@ -669,6 +670,11 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
+	if app != nil {
+		closePanic = mergePanic(closePanic, callRecover(func() {
+			app.cancelSystemOpsByWindow(win, closeOwnedApp || !app.canAcceptWindow())
+		}))
+	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
@@ -1442,7 +1448,8 @@ func (hc *headlessCore) hasPendingAsyncWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0
+	s := hc.app.sysOps.Load()
+	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0 || (s != nil && s.pendingOps.Load() > 0)
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {

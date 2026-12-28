@@ -51,6 +51,7 @@ type overlayCold struct {
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
 	hasDiagSig          bool
+	lbLimitEpoch        uint64
 }
 
 func (ov *overlayCold) isIndependentModal() bool {
@@ -547,6 +548,12 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if root == nil {
 			continue
 		}
+		if p.tree.layoutBuilderCount > 0 && (st.phase1Ran || st.mainRecovered || mainLayoutsRan) {
+			if p.verifyMainDomainLBConflicts(root, st) {
+				st.mainRecovered = true
+				continue
+			}
+		}
 		p.processScrollCommandsForDomain(st, nil, 0)
 		needOverlay := st.forceOverlays ||
 			st.phase1Ran ||
@@ -658,7 +665,7 @@ func (p *framePipeline) overlayNeedsLayoutAndPlace(
 	prevActive bool,
 ) bool {
 	if needBuild || !prevActive || ctx.forceAll || ctx.vpChanged ||
-		ov.ovDirty&(ovDirtySpec|ovDirtyLayout) != 0 ||
+		ov.ovDirty&(ovDirtySpec|ovDirtyLayout|ovDirtyPostLayout) != 0 ||
 		p.overlayNeedsMatchResync(ov, visRoot, ctx.width) ||
 		(st != nil && st.fastPathPanic != nil && st.fastPathPanic.isLayout && st.fastPathPanic.ovID == ovNode.id) {
 		return true
@@ -698,7 +705,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 		if ov == nil || ov.state != overlayActive || ov.faultActive || ov.faultCloseID.Valid() || ov.faultDismiss != faultDismissIdle {
 			return false
 		}
-		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || p.ovHostSubNeedsRun(ovNode) {
+		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile|ovDirtyPostLayout) != 0 || p.ovHostSubNeedsRun(ovNode) {
 			return false
 		}
 		if multiOverlay {
@@ -758,6 +765,9 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 			}
 			ov.pendingInhMask = 0
 			ov.ovDirty &^= ovDirtyStyle
+			if ov.ovDirty&ovDirtyPostLayout != 0 {
+				return false, overlayPhaseResult{}, nil
+			}
 		}
 		visRoot := firstLayoutVisualChildNode(ovNode)
 		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width)) {
@@ -768,6 +778,9 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 			return false, overlayPhaseResult{}, nil
 		}
 		needLayout := p.overlayNeedsLayoutAndPlace(ovNode, ov, anchor, visRoot, ctx, st, false, true)
+		if needLayout && p.tree.layoutBuilderCount > 0 {
+			return false, overlayPhaseResult{}, nil
+		}
 		didLayout := false
 		if needLayout {
 			layoutRes, pep := p.layoutAndPlaceOverlayCore(ovNode, ov, anchor, ctx)
@@ -1263,7 +1276,12 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 			didLayout = true
 		}
 	} else {
-		ov.ovDirty &^= ovDirtyLayout
+		ov.ovDirty &^= ovDirtyLayout | ovDirtyPostLayout
+	}
+	if needBuild && p.tree.layoutBuilderCount > 0 {
+		if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx) {
+			return ovStepRejectedOrInactive
+		}
 	}
 
 	if ov.spec.modal && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissRetrying && subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
@@ -1520,6 +1538,12 @@ func (p *framePipeline) rollbackOverlayBuild(localSt *phase1State, ovNode *Rende
 			}
 		}
 	}
+	p.lbScratch.purgeSubtree(oldChildren, ovNode.id)
+	p.lbScratch.purgeSubtree(inactiveDetached, ovNode.id)
+	p.lbScratch.purgeSubtree(localSt.claimedOrder, ovNode.id)
+	tx.purgeLBSubtreeState(oldChildren, ovNode.id)
+	tx.purgeLBSubtreeState(inactiveDetached, ovNode.id)
+	tx.purgeLBSubtreeState(localSt.claimedOrder, ovNode.id)
 	// Preserve tombstones before staging unmounts so sibling layers/fallbacks still detect collisions.
 	for gk, id := range localSt.seenGlobalKeys {
 		if id == 0 {
@@ -2775,6 +2799,9 @@ func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCol
 		p.recoverBoundaryCascadeTx(target, fpPep.err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
 		return overlayLayoutResult{needMainRestart: true}
 	}
+	if p.tree.layoutBuilderCount > 0 {
+		return p.layoutAndPlaceOverlayWithBuilders(ovNode, ov, anchor, s, ctx, tx)
+	}
 	res, pep := p.layoutAndPlaceOverlayCore(ovNode, ov, anchor, ctx)
 	if pep != nil {
 		// Unique t.layout was reset: recover boundary and escalate to rerun main Phase 3a + 3c.
@@ -2804,7 +2831,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		ov.flippedVertical = false
 		ov.lastAnchorDir = 0
 		ov.lastInheritBesideFlip = false
-		ov.ovDirty &^= ovDirtyLayout
+		ov.ovDirty &^= ovDirtyLayout | ovDirtyPostLayout
 		ovNode.bounds = Rect{}
 		hadBusinessBounds := prevBounds != (Rect{}) && !ov.faultCloseID.Valid()
 		if prevPlaced != (PlacedOverlay{}) || hadBusinessBounds {
@@ -2865,7 +2892,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		ov.flippedVertical = false
 		ov.lastAnchorDir = 0
 		ov.lastInheritBesideFlip = false
-		ov.ovDirty &^= ovDirtyLayout
+		ov.ovDirty &^= ovDirtyLayout | ovDirtyPostLayout
 		ovNode.bounds = Rect{}
 		hadBusinessBounds := prevBounds != (Rect{}) && !ov.faultCloseID.Valid()
 		if ov.placed != prevPlaced || hadBusinessBounds {
@@ -2923,7 +2950,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	ov.flippedVertical = flipV
 	ov.lastAnchorDir = anchor.dir
 	ov.lastInheritBesideFlip = inheritBesideFlip
-	ov.ovDirty &^= ovDirtyLayout
+	ov.ovDirty &^= ovDirtyLayout | ovDirtyPostLayout
 	if ov.placed != prevPlaced {
 		ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
 	}
@@ -2987,7 +3014,10 @@ func clearOverlaySubtreeLayoutDirty(n *RenderNode) {
 	if isOverlaySubtreeBoundary(n) {
 		return
 	}
-	n.dirty &^= dirtyLayout | subDirtyLayout
+	n.dirty &^= dirtyLayout | subDirtyLayout | subDirtyPostLayout
+	if !n.isLayoutBuilder() || (n.flags&flagCollapsed == 0 && !nodeInPausedFallback(n)) {
+		n.dirty &^= dirtyPostLayout
+	}
 	for _, ch := range n.children {
 		clearOverlaySubtreeLayoutDirty(ch)
 	}

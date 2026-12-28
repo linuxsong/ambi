@@ -266,7 +266,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 }
 
 func (p *framePipeline) hasActiveOverlayCursorDirty() bool {
-	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtySummary
+	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtyPostLayout | ovDirtySummary
 	for _, id := range p.tree.overlays {
 		ovNode := p.tree.arena.resolve(id)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {

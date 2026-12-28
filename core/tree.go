@@ -687,8 +687,8 @@ func (idx *idIndex) pathOf(id NodeID) string {
 }
 
 type scopedGlobalKey struct {
-	overlayID NodeID
-	key       GlobalKey
+	hostID NodeID
+	key    GlobalKey
 }
 
 type textFieldHostEntry struct {
@@ -981,11 +981,34 @@ func outermostDeferredBuildHost(n *RenderNode) *RenderNode {
 	return top
 }
 
-func nodeDomainOverlayID(n *RenderNode) NodeID {
+func enclosingDeferredReconcileHostID(n *RenderNode) NodeID {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() || cur.isLayoutBuilder() {
+			return cur.id
+		}
+	}
+	return 0
+}
+
+func nodeGlobalKeyHostID(n *RenderNode) NodeID {
 	if n == nil {
 		return 0
 	}
-	return enclosingOverlayID(n.parentPtr)
+	return enclosingDeferredReconcileHostID(n.parentPtr)
+}
+
+func nodeInPausedFallback(n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.kind == kindErrorBoundary {
+			if b := cur.boundaryCold(); b != nil && b.failed && b.fallbackLayoutPaused {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func nodeInInactiveOverlay(n *RenderNode) bool {
@@ -1060,6 +1083,9 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	}
 	if flags&subDirtyCanvasCheck != 0 {
 		out |= ovDirtySubPaint
+	}
+	if flags&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+		out |= ovDirtyPostLayout
 	}
 	return out
 }
@@ -1688,7 +1714,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			c.editable = nil
 		}
 		if c.globalKey.Valid() {
-			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
+			sgk := scopedGlobalKey{hostID: nodeGlobalKeyHostID(n), key: c.globalKey}
 			if t.globalKeys[sgk] == n.id {
 				delete(t.globalKeys, sgk)
 			}

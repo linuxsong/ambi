@@ -124,13 +124,50 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 	defer func() {
 		p.layoutScale = prevScale
 	}()
+	if targetRect.Width <= 0 || targetRect.Height <= 0 {
+		if b := bn.boundaryCold(); b != nil {
+			b.fallbackLayoutPaused = true
+		}
+		p.clearFallbackSubtreeLayoutIDs(bn)
+		return invalidLayoutID, didReset, nil
+	}
+	if p.tree.layoutBuilderCount > 0 {
+		if tx == nil {
+			localTx := presentRestartState{
+				width:     targetRect.Width,
+				height:    targetRect.Height,
+				scale:     p.layoutScale,
+				baseTheme: p.tree.app.Theme(),
+				baseDir:   p.tree.effectiveLayoutDir(),
+			}
+			tx = &localTx
+		}
+		defer p.projectLBBlockedState(tx)
+	}
 	for {
 		fbLID = p.syncLayoutTree(bn)
-		if fbLID == invalidLayoutID || targetRect.Width <= 0 || targetRect.Height <= 0 {
+		if fbLID == invalidLayoutID {
+			if b := bn.boundaryCold(); b != nil {
+				b.fallbackLayoutPaused = true
+			}
+			p.clearFallbackSubtreeLayoutIDs(bn)
 			return fbLID, didReset, nil
 		}
 		pep, compErr := p.computeSubtreeLayoutSafe(fbLID, targetRect, scale)
 		if pep == nil && compErr == nil {
+			if b := bn.boundaryCold(); b != nil {
+				b.fallbackLayoutPaused = false
+			}
+			if p.tree.layoutBuilderCount > 0 {
+				p.resetFallbackPausedInScope()
+				waveRes := p.runFallbackLBWave(bn, seedMode, tx)
+				if waveRes.fatalErr != nil {
+					return invalidLayoutID, didReset, waveRes.fatalErr
+				}
+				if waveRes.rebuilt || waveRes.recoveredRetry {
+					continue
+				}
+			}
 			return fbLID, didReset, nil
 		}
 		if pep == nil {
@@ -237,10 +274,14 @@ func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
 }
 
 func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
+	p.syncedPausedBoundaries = p.syncedPausedBoundaries[:0]
+	p.pausedSyncDepth = 0
 	return p.syncLayoutTreeWithToolbar(n, -1, layout.ToolbarItemFixed, 0)
 }
 
 func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth float32) layout.NodeID {
+	p.syncedPausedBoundaries = p.syncedPausedBoundaries[:0]
+	p.pausedSyncDepth = 0
 	return p.syncLayoutTreeWithToolbar(n, matchMinWidth, layout.ToolbarItemFixed, 0)
 }
 
@@ -254,12 +295,7 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 		return invalidLayoutID
 	}
 	if n.isTransparentHost() {
-		for _, ch := range n.children {
-			if lid := p.syncLayoutTreeWithToolbar(ch, matchMinWidth, tbKind, tbPrio); lid != invalidLayoutID {
-				return lid
-			}
-		}
-		return invalidLayoutID
+		return p.syncTransparentHostLayout(n, matchMinWidth, tbKind, tbPrio)
 	}
 	rs, _ := n.effectiveResolvedStyle()
 	styleHidden := n.flags&flagStyleHidden != 0
@@ -413,9 +449,7 @@ func (p *framePipeline) appendSyncedChildIDsWithToolbar(n *RenderNode, tbKind la
 		return
 	}
 	if n.isTransparentHost() {
-		for _, ch := range n.children {
-			p.appendSyncedChildIDsWithToolbar(ch, tbKind, tbPrio)
-		}
+		p.appendSyncedTransparentChildren(n, tbKind, tbPrio)
 		return
 	}
 	lid := p.syncLayoutTreeWithToolbar(n, -1, tbKind, tbPrio)
@@ -654,9 +688,86 @@ func clearLayoutDirty(n *RenderNode) {
 	if n.skipMainLayer() {
 		return
 	}
-	n.dirty &^= dirtyLayout | subDirtyLayout | dirtyPostLayout | subDirtyPostLayout
+	n.dirty &^= dirtyLayout | subDirtyLayout | subDirtyPostLayout
+	if !n.isLayoutBuilder() || (n.flags&flagCollapsed == 0 && !nodeInPausedFallback(n)) {
+		n.dirty &^= dirtyPostLayout
+	}
 	for _, ch := range n.children {
 		clearLayoutDirty(ch)
+	}
+}
+
+func isPausedFallbackBoundary(n *RenderNode) bool {
+	if n == nil || n.kind != kindErrorBoundary {
+		return false
+	}
+	b := n.boundaryCold()
+	return b != nil && b.failed && b.fallbackLayoutPaused
+}
+
+func (p *framePipeline) syncTransparentHostLayout(
+	n *RenderNode,
+	matchMinWidth float32,
+	tbKind layout.ToolbarItemKind,
+	tbPrio int32,
+) layout.NodeID {
+	paused := isPausedFallbackBoundary(n)
+	if paused {
+		if p.pausedSyncDepth == 0 {
+			p.syncedPausedBoundaries = append(p.syncedPausedBoundaries, n)
+		}
+		p.pausedSyncDepth++
+		defer func() { p.pausedSyncDepth-- }()
+	}
+	for _, ch := range n.children {
+		if lid := p.syncLayoutTreeWithToolbar(ch, matchMinWidth, tbKind, tbPrio); lid != invalidLayoutID {
+			return lid
+		}
+	}
+	return invalidLayoutID
+}
+
+func (p *framePipeline) appendSyncedTransparentChildren(n *RenderNode, tbKind layout.ToolbarItemKind, tbPrio int32) {
+	paused := isPausedFallbackBoundary(n)
+	if paused {
+		if p.pausedSyncDepth == 0 {
+			p.syncedPausedBoundaries = append(p.syncedPausedBoundaries, n)
+		}
+		p.pausedSyncDepth++
+		defer func() { p.pausedSyncDepth-- }()
+	}
+	for _, ch := range n.children {
+		p.appendSyncedChildIDsWithToolbar(ch, tbKind, tbPrio)
+	}
+}
+
+func (p *framePipeline) clearFallbackSubtreeLayoutIDs(bn *RenderNode) {
+	if bn == nil || p.tree == nil {
+		return
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+			return
+		}
+		if n.layoutID != invalidLayoutID {
+			if p.tree.layout != nil {
+				p.tree.layout.Remove(n.layoutID)
+			}
+			n.layoutID = invalidLayoutID
+		}
+		if sc := n.scrollCold(); sc != nil && sc.contentLayoutID != invalidLayoutID {
+			if p.tree.layout != nil {
+				p.tree.layout.Remove(sc.contentLayoutID)
+			}
+			sc.contentLayoutID = invalidLayoutID
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	for _, ch := range bn.children {
+		walk(ch)
 	}
 }
 

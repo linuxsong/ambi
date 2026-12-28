@@ -95,6 +95,8 @@ type framePipeline struct {
 	frameRecoveryRounds     uint8
 	frameEpoch              uint64
 	mainLBLimitEpoch        uint64
+	syncedPausedBoundaries  []*RenderNode
+	pausedSyncDepth         int
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -1308,6 +1310,8 @@ func (p *framePipeline) runFallbackInPaintTx(
 			}
 		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
+		p.lbScratch.purgeSubtree(n.children, n.id)
+		tx.purgeLBSubtreeState(n.children, n.id)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
@@ -1443,7 +1447,7 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 	}
 	clearLayoutDirty(n)
 	clearPaintDirty(n)
-	const mask = dirtyLayout | subDirtyLayout | dirtyPaint | subDirtyPaint | subDirtyCanvasCheck
+	const mask = dirtyLayout | subDirtyLayout | dirtyPostLayout | subDirtyPostLayout | dirtyPaint | subDirtyPaint | subDirtyCanvasCheck
 	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 		cur.dirty &^= mask
 	}

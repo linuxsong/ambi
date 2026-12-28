@@ -149,10 +149,13 @@ func (p *framePipeline) recoverBoundaryTx(
 	if s != nil {
 		p.purgeSubtreeFromOverlayMaps(bn.children, s)
 	}
+	p.lbScratch.purgeSubtree(bn.children, bn.id)
+	tx.purgeLBSubtreeState(bn.children, bn.id)
 	p.stageSubtreeUnmount(bn.children)
 	bn.children = nil
 	b.failed = true
 	b.err = err
+	b.fallbackLayoutPaused = false
 	b.faultModal = captured
 	trackPhase := p.shouldTrackPhase()
 	if trackPhase {

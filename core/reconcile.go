@@ -15,6 +15,20 @@ var (
 	errDuplicateOverflowState = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
+type stagedGKUndo struct {
+	sgk        scopedGlobalKey
+	hadPrevUp  bool
+	prevUp     NodeID
+	hadPrevDel bool
+	prevDel    NodeID
+}
+
+type boundaryRollbackMarks struct {
+	claimMark  int
+	mountMark  int
+	gkUndoMark int
+}
+
 type phase1State struct {
 	tree                     *treeStore
 	baseCx                   *Cx
@@ -37,6 +51,15 @@ type phase1State struct {
 	deferGlobalKeyCommits    bool
 	stagedGKUpserts          map[scopedGlobalKey]NodeID
 	stagedGKDeletes          map[scopedGlobalKey]NodeID
+	stagedGKLog              []stagedGKUndo
+}
+
+func (st *phase1State) captureBoundaryRollbackMarks() boundaryRollbackMarks {
+	return boundaryRollbackMarks{
+		claimMark:  len(st.claimedOrder),
+		mountMark:  len(st.pendingMount),
+		gkUndoMark: len(st.stagedGKLog),
+	}
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -465,7 +488,7 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 			u.children = u.children[:0]
 		}
 		if u.cold != nil && u.cold.globalKey.Valid() {
-			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(u), key: u.cold.globalKey}
+			sgk := scopedGlobalKey{hostID: nodeGlobalKeyHostID(u), key: u.cold.globalKey}
 			t.stageOrDeleteGlobalKey(st, sgk, u.id)
 		}
 		st.pendingUnmount = append(st.pendingUnmount, u)
@@ -1045,7 +1068,7 @@ func (t *treeStore) matchCandidate(
 		if _, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup {
 			panic(errDuplicateGlobalKey)
 		}
-		sgk := scopedGlobalKey{overlayID: enclosingOverlayID(rc.parent), key: rc.meta.globalKey}
+		sgk := scopedGlobalKey{hostID: enclosingDeferredReconcileHostID(rc.parent), key: rc.meta.globalKey}
 		if id, ok := t.lookupGlobalKey(st, sgk); ok {
 			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
@@ -1254,14 +1277,15 @@ func (t *treeStore) applyNodeCommon(
 	st.checkRefAvailable(ref, n.id)
 
 	oldGK := n.globalKey()
-	domID := enclosingOverlayID(rc.parent)
-	if oldGK.Valid() && oldGK != rc.meta.globalKey {
-		oldSGK := scopedGlobalKey{overlayID: domID, key: oldGK}
+	oldHostID := nodeGlobalKeyHostID(n)
+	domID := enclosingDeferredReconcileHostID(rc.parent)
+	if oldGK.Valid() && (oldGK != rc.meta.globalKey || oldHostID != domID) {
+		oldSGK := scopedGlobalKey{hostID: oldHostID, key: oldGK}
 		t.stageOrDeleteGlobalKey(st, oldSGK, n.id)
 	}
 	if rc.meta.globalKey.Valid() {
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		t.stageOrWriteGlobalKey(st, scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}, n.id)
+		t.stageOrWriteGlobalKey(st, scopedGlobalKey{hostID: domID, key: rc.meta.globalKey}, n.id)
 	}
 	st.claimNode(n)
 	n.parentPtr = rc.parent
@@ -2077,6 +2101,7 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 		wasFailed := b.failed
 		b.failed = false
 		b.err = nil
+		b.fallbackLayoutPaused = false
 		b.faultModal = nil
 		if wasFailed {
 			if node.cold.buildSub != nil {
@@ -2166,11 +2191,10 @@ func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *error
 		return false
 	}
 	oldChildren := slices.Clone(n.children)
-	claimMark := len(st.claimedOrder)
-	mountMark := len(st.pendingMount)
+	marks := st.captureBoundaryRollbackMarks()
 	defer func() {
 		if r := recover(); r != nil {
-			t.rollbackBoundarySubtree(st, n, oldChildren, claimMark, mountMark)
+			t.rollbackBoundarySubtree(st, n, oldChildren, marks)
 			if isUncatchablePanic(r) {
 				panic(r)
 			}
@@ -2222,8 +2246,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	b := bn.boundaryCold()
 	sub := bn.cold.buildSub
 	oldChildren := slices.Clone(bn.children)
-	claimMark := len(st.claimedOrder)
-	mountMark := len(st.pendingMount)
+	marks := st.captureBoundaryRollbackMarks()
 	rec := sub.beginRecord()
 	committed := false
 	defer func() {
@@ -2232,7 +2255,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 			sub.abortRecord()
 		}
 		if r != nil {
-			t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+			t.rollbackBoundarySubtree(st, bn, oldChildren, marks)
 			if isUncatchablePanic(r) {
 				panic(r)
 			}
@@ -2276,8 +2299,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 
 func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx, nodePath string, fn func()) {
 	oldChildren := slices.Clone(bn.children)
-	claimMark := len(st.claimedOrder)
-	mountMark := len(st.pendingMount)
+	marks := st.captureBoundaryRollbackMarks()
 	detachMark := len(st.detachedRoots)
 	prevCascade := st.cascadeDepth
 	var caught any
@@ -2303,12 +2325,12 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	var meta purgedFaultMeta
 	var survivingHostOvID NodeID
 	if !b.failed {
-		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st, claimMark)
+		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st, marks.claimMark)
 		if captured != nil || enclosingOverlay(bn) != nil {
 			survivingHostOvID = enclosingOverlayID(bn)
 			collectDirectOwnedPurgedFaultMeta(oldChildren, bn, &meta)
 			collectDirectOwnedPurgedFaultMeta(bn.children, bn, &meta)
-			collectPurgedFaultMeta(st.claimedOrder[claimMark:], bn.id, nil, &meta)
+			collectPurgedFaultMeta(st.claimedOrder[marks.claimMark:], bn.id, nil, &meta)
 			for _, r := range st.detachedRoots[detachMark:] {
 				if r != nil && r != bn && isDescendantOrSelf(r, bn) {
 					collectPurgedFaultMeta([]*RenderNode{r}, bn.id, st.activeNodes, &meta)
@@ -2316,7 +2338,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 			}
 		}
 	}
-	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+	t.rollbackBoundarySubtree(st, bn, oldChildren, marks)
 	if b.failed {
 		panic(wrapBoundaryDoubleError(b.err, err))
 	}
@@ -2325,6 +2347,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	}
 	b.failed = true
 	b.err = err
+	b.fallbackLayoutPaused = false
 	b.faultModal = captured
 	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, st.purgedRefHosts, st.purgedNodeHosts)
 	recordPurgedHostEntries(meta.refs, meta.nodeIDs, purgedRefHost{
@@ -2349,13 +2372,14 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	st.cascadeDepth = prevCascade
 }
 
-func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, claimMark, mountMark int) {
-	if mountMark < len(st.pendingMount) {
-		clear(st.pendingMount[mountMark:])
-		st.pendingMount = st.pendingMount[:mountMark]
+func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, marks boundaryRollbackMarks) {
+	st.rollbackStagedGlobalKeys(marks.gkUndoMark)
+	if marks.mountMark < len(st.pendingMount) {
+		clear(st.pendingMount[marks.mountMark:])
+		st.pendingMount = st.pendingMount[:marks.mountMark]
 	}
-	if claimMark < len(st.claimedOrder) {
-		for i := len(st.claimedOrder) - 1; i >= claimMark; i-- {
+	if marks.claimMark < len(st.claimedOrder) {
+		for i := len(st.claimedOrder) - 1; i >= marks.claimMark; i-- {
 			u := st.claimedOrder[i]
 			if u == nil || u == bn {
 				continue
@@ -2378,8 +2402,8 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			}
 			st.queueSubtreeDetach(u)
 		}
-		clear(st.claimedOrder[claimMark:])
-		st.claimedOrder = st.claimedOrder[:claimMark]
+		clear(st.claimedOrder[marks.claimMark:])
+		st.claimedOrder = st.claimedOrder[:marks.claimMark]
 	}
 	for _, old := range oldChildren {
 		t.releaseFailedSubtree(st, old, bn)
@@ -2424,6 +2448,7 @@ func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
 		}
 		bc.failed = false
 		bc.err = nil
+		bc.fallbackLayoutPaused = false
 		if bc.faultModal == nil {
 			if ovHost := enclosingOverlay(bn); ovHost != nil {
 				if ov := ovHost.overlayCold(); ov != nil && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissPending {

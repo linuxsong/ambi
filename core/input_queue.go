@@ -624,11 +624,15 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		return true
 	}
 	childHasOverlayDirty := false
+	ovVisibleActive := ov.state == overlayActive && n.flags&flagHidden == 0
 	for _, ch := range overlayContentChildren(n) {
 		if ch == nil {
 			continue
 		}
 		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, ch) {
+			return true
+		}
+		if ovVisibleActive && ov.ovDirty&ovDirtyPostLayout != 0 && ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWork(t, ch) {
 			return true
 		}
 		if ch.dirty&subDirtyOverlay != 0 {
@@ -638,7 +642,7 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 			childHasOverlayDirty = childHasOverlayDirty || ch.dirty&subDirtyOverlay != 0
 		}
 	}
-	ov.ovDirty &^= ovDirtySubReconcile
+	ov.ovDirty &^= ovDirtySubReconcile | ovDirtyPostLayout
 	if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 		n.dirty &^= subDirtyOverlay
 	}

@@ -146,7 +146,11 @@ func (t *treeStore) markAnimationConsumersDirty() {
 			continue
 		}
 		n.cold.buildSub.state = computedDirty
-		t.markDirty(n, dirtyReconcile)
+		if n.cold.buildSub.kind == subPostLayout {
+			t.markDirty(n, dirtyPostLayout)
+		} else {
+			t.markDirty(n, dirtyReconcile)
+		}
 	}
 	for id := range a.paintIDs {
 		n := t.arena.resolve(id)
@@ -182,7 +186,7 @@ func (t *treeStore) markAnimationConsumersDirty() {
 }
 
 func isNodeAnimVisible(n *RenderNode) bool {
-	return n != nil && n.flags&(flagDead|flagHidden) == 0 && !nodeInInactiveOverlay(n)
+	return n != nil && n.flags&(flagDead|flagHidden) == 0 && !nodeInInactiveOverlay(n) && !nodeInPausedFallback(n)
 }
 
 // reconcileAnimatingState recomputes treeStore.anim.active strictly read-only

@@ -655,9 +655,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	}
 	idMap := make(map[NodeID]NodeID)
 	type gkPair struct {
-		overlayID NodeID
-		key       GlobalKey
-		dstID     NodeID
+		hostID NodeID
+		key    GlobalKey
+		dstID  NodeID
 	}
 	var gkPairs []gkPair
 	var eachPairs []struct {
@@ -699,9 +699,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			clonePreFrameCold(refTree, src, dst)
 			if src.cold != nil && src.cold.globalKey.Valid() {
 				gkPairs = append(gkPairs, gkPair{
-					overlayID: nodeDomainOverlayID(src),
-					key:       src.cold.globalKey,
-					dstID:     dst.id,
+					hostID: nodeGlobalKeyHostID(src),
+					key:    src.cold.globalKey,
+					dstID:  dst.id,
 				})
 			}
 			if src.cold != nil && src.cold.eachMap != nil {
@@ -757,11 +757,11 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 	}
 	for _, gp := range gkPairs {
-		var dstOvID NodeID
-		if gp.overlayID != 0 {
-			dstOvID = idMap[gp.overlayID]
+		var dstHostID NodeID
+		if gp.hostID != 0 {
+			dstHostID = idMap[gp.hostID]
 		}
-		refTree.globalKeys[scopedGlobalKey{overlayID: dstOvID, key: gp.key}] = gp.dstID
+		refTree.globalKeys[scopedGlobalKey{hostID: dstHostID, key: gp.key}] = gp.dstID
 	}
 	if len(mainTree.overlays) > 0 {
 		refTree.overlays = make([]NodeID, 0, len(mainTree.overlays))
@@ -3348,15 +3348,15 @@ func compareGlobalKeys(mainGKs, refGKs map[scopedGlobalKey]NodeID, mainToRef map
 		return mismatchf("globalKeys len main=%d ref=%d", len(mainGKs), len(refGKs))
 	}
 	for sgk, mid := range mainGKs {
-		var refOvID NodeID
-		if sgk.overlayID != 0 {
+		var refHostID NodeID
+		if sgk.hostID != 0 {
 			var ok bool
-			refOvID, ok = mainToRef[sgk.overlayID]
+			refHostID, ok = mainToRef[sgk.hostID]
 			if !ok {
-				return mismatchf("globalKeys overlay %d missing in mainToRef", sgk.overlayID)
+				return mismatchf("globalKeys host %d missing in mainToRef", sgk.hostID)
 			}
 		}
-		refSGK := scopedGlobalKey{overlayID: refOvID, key: sgk.key}
+		refSGK := scopedGlobalKey{hostID: refHostID, key: sgk.key}
 		rid, okR := refGKs[refSGK]
 		mapped, okM, match := nodeMappedTo(mainToRef, mid, rid, okR)
 		if !match {

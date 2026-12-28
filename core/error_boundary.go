@@ -130,15 +130,17 @@ func normalizeFaultModalState(fm *faultModalState) {
 }
 
 type errorBoundaryCold struct {
-	failed      bool
-	err         error
-	resetKey    any
-	hasResetKey bool
-	build       func(cx *Cx) Element
-	fallback    func(err error, retry func()) Element
-	onError     func(error)
-	retryFn     func()
-	faultModal  *faultModalState
+	failed               bool
+	err                  error
+	resetKey             any
+	hasResetKey          bool
+	build                func(cx *Cx) Element
+	fallback             func(err error, retry func()) Element
+	onError              func(error)
+	retryFn              func()
+	faultModal           *faultModalState
+	fallbackLayoutPaused bool
+	lbLimitEpoch         uint64
 }
 
 type boundaryDoubleError struct {

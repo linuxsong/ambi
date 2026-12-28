@@ -218,7 +218,7 @@ func (p *framePipeline) removeOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 		ovNode.bounds = Rect{}
 	}
 	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, true)
-	ov.ovDirty &^= ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+	ov.ovDirty &^= ovDirtyStyle | ovDirtyLayout | ovDirtyPostLayout | ovDirtySummary | ovDirtyPaint
 	p.render.visualStale = true
 	ctx.res.layoutsChanged = true
 	p.tree.ids.dirty = true
@@ -256,7 +256,7 @@ func (p *framePipeline) ensureOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 		ctx.res.layoutsChanged = true
 		p.tree.sem.dirty = true
 	}
-	ov.ovDirty &^= ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+	ov.ovDirty &^= ovDirtyStyle | ovDirtyLayout | ovDirtyPostLayout | ovDirtySummary | ovDirtyPaint
 }
 
 func isOverlaySingleSlotEmpty(el Element) bool {

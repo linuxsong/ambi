@@ -705,6 +705,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
+		if p.win != nil {
+			p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
+		}
 		p.flushPostFrameReconcileDirty()
 		if p.tree.isLiveAnimTree() {
 			p.tree.reconcileAnimatingState(root)
@@ -718,7 +721,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
-		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true

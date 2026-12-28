@@ -925,6 +925,57 @@ func TestAnimatedKeyframesLoopBoundariesAndZeroDurDelay(t *testing.T) {
 			t.Fatalf("AnimateTo stopping loop must settle once, got %d", settled)
 		}
 
+		// Running same-start-and-end Keyframes(0, 1, 0) interrupted at midpoint by AnimateTo(0, 0ms)
+		// must NOT hit the same-target fast path: clears keyframes, settles immediately, and fires OnSettled once.
+		kfSettled := 0
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1, 0)
+		})
+		hc.Advance(50 * time.Millisecond)
+		cx.now = hc.win.currentNow()
+		if v := a.Value(cx); math.Abs(float64(v-1)) > 1e-3 {
+			t.Fatalf("Keyframes(0,1,0) midpoint = %v, want 1", v)
+		}
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 0, Timing{}.Duration(0)).OnSettled(func(*Cx) { kfSettled++ })
+		})
+		if a.keysRaw != nil {
+			t.Fatalf("AnimateTo(0) interrupting Keyframes(0,1,0) must clear keysRaw immediately, got %v", a.keysRaw)
+		}
+		cx.now = hc.win.currentNow()
+		if a.Animating(cx) || a.Value(cx) != 0 {
+			t.Fatalf("post-interrupt Keyframes state: animating=%v val=%v, want (false, 0)", a.Animating(cx), a.Value(cx))
+		}
+		hc.Frame()
+		if kfSettled != 1 {
+			t.Fatalf("AnimateTo(0, 0ms) interrupting Keyframes(0,1,0) must settle once at current time, got %d", kfSettled)
+		}
+
+		// Naturally completed Keyframes(0, 1, 0) still takes same-target fast path on repeat AnimateTo(0).
+		completedSettled := 0
+		repeatSettled := 0
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1, 0).OnSettled(func(*Cx) { completedSettled++ })
+		})
+		hc.Advance(100 * time.Millisecond)
+		if completedSettled != 1 {
+			t.Fatalf("initial Keyframes(0,1,0) must settle once at 100ms, got %d", completedSettled)
+		}
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 0, Timing{}.Duration(100*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) { repeatSettled++ })
+		})
+		if a.keysRaw != nil {
+			t.Fatalf("completed Keyframes same-target fast path must clear keysRaw, got %v", a.keysRaw)
+		}
+		cx.now = hc.win.currentNow()
+		if a.Animating(cx) {
+			t.Fatal("completed Keyframes repeat AnimateTo(0) must stay non-animating on fast path")
+		}
+		hc.Advance(120 * time.Millisecond)
+		if repeatSettled != 0 {
+			t.Fatalf("completed Keyframes repeat AnimateTo(0) fast path must not re-fire OnSettled, got %d", repeatSettled)
+		}
+
 		// Loop(0, 1) -> positive-duration Keyframes(0, 1): clears loop and settles once.
 		hc.win.Run(func(cx *Cx) {
 			a.Loop(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1)

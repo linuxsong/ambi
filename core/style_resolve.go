@@ -189,7 +189,7 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 		childCtx = nextCtx
 		childInh |= nextInh
 	} else {
-		childCtx = inheritFromCleanNode(n, childCtx)
+		childCtx = inheritFromCleanNode(p.tree, n, childCtx)
 	}
 	if childInh != 0 {
 		n.addInhDirtyMask(childInh)
@@ -213,7 +213,7 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	n.setInhDirtyMask(0)
 }
 
-func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
+func inheritFromCleanNode(t *treeStore, n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
 	if n.isTransparentHost() {
 		ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
 		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
@@ -226,7 +226,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 	var hasRawText bool
 	if isResolved {
 		dyn := n.cold.dynStyle
-		rawText, hasRawText = presentedDynRawTextColor(n, &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor)
+		rawText, hasRawText = effectiveDynRawTextColor(t, n, &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor)
 	} else if rs != nil && rs.set[0]&sTextColor != 0 {
 		rawText = rs.rawTextColor()
 		hasRawText = true
@@ -1043,8 +1043,12 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	isScrollable := canX || canY
 	wasScrollable := n.flags&flagScrollable != 0
 	if isScrollable {
+		sc := n.scrollCold()
+		if (!wasScrollable || sc == nil || sc.canScrollX != canX || sc.canScrollY != canY) && p.styleTx.active {
+			p.styleTx.recordScrollRuntimeBaseline(n, sc, wasScrollable)
+		}
 		updateFlag(&n.flags, flagScrollable, true)
-		sc := n.ensureScrollCold()
+		sc = n.ensureScrollCold()
 		sc.canScrollX = canX
 		sc.canScrollY = canY
 		return
@@ -1057,8 +1061,8 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	// Preserve prevOffset/prevScale/hasPrevOffset until commitDirtyScrollPrev so
 	// Phase 1-4a retire snapshots keep accurate pre-frame coordinates.
 	hadState := sc.hasNonZeroRuntimeOrObservation()
-	if hadState && p.styleTx.active {
-		p.styleTx.recordScrollRuntimeClear(n, sc, wasScrollable)
+	if (hadState || wasScrollable) && p.styleTx.active {
+		p.styleTx.recordScrollRuntimeBaseline(n, sc, wasScrollable)
 	}
 	updateFlag(&n.flags, flagScrollable, false)
 	sc.clearRuntimeState()

@@ -698,6 +698,93 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 	})
 }
 
+func TestEffect25DScrollbarClippedByAncestorNoPadOverflow(t *testing.T) {
+	t.Parallel()
+	outerCtrl := NewScrollController()
+	innerVRef := NewRef()
+	innerHRef := NewRef()
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Func(func(*Cx) Element {
+			return Div(
+				Div(
+					Column(
+						// Right-clipped vertical scrollbar: local [60,100]x[20,60] (center 80,40) ->
+						// mapped [40,120]x[0,80], right edge clipped at 100.
+						Div(
+							Div().Style(NewStyle().Width(40).Height(300).Shrink(0).Build()),
+						).Ref(innerVRef).Style(
+							NewStyle().MarginLeft(60).MarginTop(20).Width(40).Height(40).Shrink(0).
+								OverflowYScroll().
+								ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+								ScaleEffect(2.0).Build(),
+						),
+						// Bottom-clipped horizontal scrollbar: local [20,60]x[60,100] (center 40,80) ->
+						// mapped [0,80]x[40,120], bottom edge clipped at 100.
+						Row(
+							Div().Style(NewStyle().Width(300).Height(40).Shrink(0).Build()),
+						).Ref(innerHRef).Style(
+							NewStyle().MarginLeft(20).Width(40).Height(40).Shrink(0).
+								OverflowXScroll().
+								ScrollbarVisibilityX(ScrollbarVisibilityVisible).
+								ScaleEffect(2.0).Build(),
+						),
+					).Style(NewStyle().Width(100).Height(400).Build()),
+				).ScrollController(outerCtrl).Style(
+					NewStyle().Width(100).Height(100).
+						OverflowYScroll().
+						ScrollbarVisibilityY(ScrollbarVisibilityHidden).Build(),
+				),
+			).Style(NewStyle().Width(100).Height(100).OverflowHidden().Build())
+		}),
+		Width:                200,
+		Height:               200,
+		Scale:                2,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hc.Close)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	innerV := resolveNodeByRef(hc, innerVRef)
+	innerH := resolveNodeByRef(hc, innerHRef)
+	snap := hc.pipeline().render.presentedScrollbars()
+	if len(snap.axes) != 2 {
+		t.Fatalf("expected 2 clipped scrollbar axes (V and H), got %d (%+v)", len(snap.axes), snap.axes)
+	}
+	const eps = 1e-3
+	for _, ax := range snap.axes {
+		target := innerV
+		if ax.nodeID == innerH.id {
+			target = innerH
+		}
+		mapped, ok := mapRectByEffect(target, 2.0, 0, ax.winHitRect)
+		if !ok {
+			t.Fatalf("mapRectByEffect failed for axis %v rect=%+v", ax.axis, ax.winHitRect)
+		}
+		right := mapped.X + mapped.Width
+		bottom := mapped.Y + mapped.Height
+		if right > 100+eps || bottom > 100+eps {
+			t.Fatalf("axis %v mapped winHitRect %+v overflows 100x100 clip (right=%v bottom=%v)",
+				ax.axis, mapped, right, bottom)
+		}
+	}
+
+	// Scroll innerH 0.5px outside the 100x100 clip (mapped bottom is 120.0 -> scroll 120.5px at Scale=2):
+	// unmapRectByEffectExact (pad=0) yields local clip top 100.25 > 100 -> zero scrollbar geometry emitted.
+	hc.Run(func(any) {
+		outerCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 120.5, ScrollOptions{})
+	})
+	hc.Settle()
+	assertVerifyClean(t, hc)
+	snapAfter := hc.pipeline().render.presentedScrollbars()
+	if len(snapAfter.axes) != 0 {
+		t.Fatalf("expected zero scrollbar geometry when scrolled 0.5px outside clip, got %+v", snapAfter.axes)
+	}
+}
+
 func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 	t.Parallel()
 

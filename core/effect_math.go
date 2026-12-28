@@ -258,6 +258,18 @@ func applyNodeSummaryEffect(n *RenderNode, ink, hit Rect, below subtreeFlags) (R
 }
 
 func unmapRectByEffect(n *RenderNode, es, er float32, r Rect) Rect {
+	pad := float64(0)
+	if es != 1 || er != 0 {
+		pad = 1
+	}
+	return unmapRectByEffectWithPad(n, es, er, r, pad)
+}
+
+func unmapRectByEffectExact(n *RenderNode, es, er float32, r Rect) Rect {
+	return unmapRectByEffectWithPad(n, es, er, r, 0)
+}
+
+func unmapRectByEffectWithPad(n *RenderNode, es, er float32, r Rect, pad float64) Rect {
 	if r == unboundedClipRect {
 		return unboundedClipRect
 	}
@@ -281,10 +293,6 @@ func unmapRectByEffect(n *RenderNode, es, er float32, r Rect) Rect {
 			return unboundedClipRect
 		}
 		unmapped[i] = up
-	}
-	pad := float64(0)
-	if es != 1 || er != 0 {
-		pad = 1
 	}
 	res, okAABB := aabbFromMappedCorners(unmapped, pad)
 	if !okAABB {

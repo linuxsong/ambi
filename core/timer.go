@@ -608,6 +608,12 @@ func (q *timerQueue) syncWallTimer() {
 		return
 	}
 	nextAt, ok := q.peekNextAt()
+	if w.hasPendingDeferredTimerWork() {
+		now := w.currentNow()
+		if !ok || nextAt.After(now) {
+			nextAt, ok = now, true
+		}
+	}
 	if !ok {
 		q.mu.Lock()
 		if q.wallTimer != nil {
@@ -797,7 +803,7 @@ func onAnimDelayWakeFired(w *Window) {
 	if w == nil || w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
-	fired := w.pipeline.tree.flushDueDelayWakes(w.currentNow())
+	fired := w.pipeline.tree.flushDueDelayWakes(w.currentNow(), false)
 	w.syncDelayWakeTimer()
 	if fired {
 		w.wakeIfNeedsNextFrame()

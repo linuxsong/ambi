@@ -168,6 +168,9 @@ func (p *framePipeline) needsAnimationFrame() bool {
 }
 
 func (p *framePipeline) prepareAnimationConsumersForFrame() {
+	if !p.verifyOnly {
+		p.tree.flushDueDelayWakes(p.now, true)
+	}
 	if p.verifyOnly || !p.tree.isLiveAnimTree() || !p.tree.anim.hasAnyConsumers() {
 		return
 	}
@@ -346,6 +349,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
+		if p.win != nil {
+			p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
+		}
 		p.flushPostFrameReconcileDirty()
 		if p.tree.isLiveAnimTree() {
 			p.tree.reconcileAnimatingState(root)
@@ -359,7 +365,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
-		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true

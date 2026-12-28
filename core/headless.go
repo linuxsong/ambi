@@ -134,7 +134,7 @@ func (w *Window) show() {
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
 	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.isLiveAnimTree() {
-		w.pipeline.tree.flushDueDelayWakes(w.currentNow())
+		w.pipeline.tree.flushDueDelayWakes(w.currentNow(), false)
 	}
 	w.syncDelayWakeTimer()
 	w.resumeScrollbars()

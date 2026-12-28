@@ -2512,6 +2512,129 @@ func TestSkipPaintPreservesHoverScaleTransitionAndDescendantTextTransition(t *te
 	})
 }
 
+func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direction_a_settle_frame_fallback_inherits_final_color_not_zero_alpha", func(t *testing.T) {
+		t.Parallel()
+		targetRed := NewState(false)
+		boom := NewState(false)
+		fbTextRef := NewRef()
+		parentRef := NewRef()
+		blue := testRGB(0.1, 0.2, 0.9)
+		red := testRGB(0.9, 0.1, 0.1)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			gpColor := blue
+			if targetRed.Get(cx) {
+				gpColor = red
+			}
+			shouldBoom := boom.Get(cx)
+			return Div(
+				Div(
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Canvas(func(p *Painter) {
+								if shouldBoom {
+									panic("phase4 paint boom on settle frame")
+								}
+								p.FillRect(0, 0, 10, 10, testRGB(0.3, 0.3, 0.3))
+							}).Style(NewStyle().Width(40).Height(20).Build())
+						},
+						func(_ error, _ func()) Element {
+							return Div(Text("fallback").Ref(fbTextRef)).Style(NewStyle().Width(60).Height(20).Build())
+						},
+					),
+				).Ref(parentRef).Style(
+					// No own TextColor: transitions inherited TextColor, so on the settle frame
+					// resolved.textColor is zero while pre-frame n.cold.anim is still active.
+					NewStyle().Width(80).Height(30).Transition(200 * time.Millisecond).Ease(Linear).Build(),
+				),
+			).Style(NewStyle().Width(100).Height(40).TextColor(gpColor).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start inherited text transition Blue -> Red on parent.
+		targetRed.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		parent := resolveNodeByRef(hc, parentRef)
+		if parent.cold == nil || parent.cold.anim == nil || !parent.cold.anim.channels[animChText].active {
+			t.Fatal("expected active animChText on parent before settle frame")
+		}
+
+		// On exact settle frame (t=200ms), trigger Phase 4 Canvas panic so ErrorBoundary
+		// restarts Phase 2 through inheritFromCleanNode on clean parent while styleTx is active.
+		boom.Set(true)
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		fbText := resolveNodeByRef(hc, fbTextRef)
+		got := fbText.cold.text.color
+		if got.A < 0.99 || !approxFloat32(got.R, 0.9, 0.02) || !approxFloat32(got.B, 0.1, 0.02) {
+			t.Fatalf("Direction A fallback text color = %+v, want settled Red ~(0.9, 0.1, 0.1, 1.0)", got)
+		}
+	})
+
+	t.Run("direction_b_delayed_start_frame_fallback_preserves_start_color", func(t *testing.T) {
+		t.Parallel()
+		targetBlue := NewState(false)
+		boom := NewState(false)
+		fbTextRef := NewRef()
+		red := testRGB(0.9, 0.1, 0.1)
+		blue := testRGB(0.1, 0.2, 0.9)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			c := red
+			if targetBlue.Get(cx) {
+				c = blue
+			}
+			shouldBoom := boom.Get(cx)
+			return Div(
+				ErrorBoundary(
+					func(*Cx) Element {
+						return Canvas(func(p *Painter) {
+							if shouldBoom {
+								panic("phase4 paint boom on delayed start frame")
+							}
+							p.FillRect(0, 0, 10, 10, testRGB(0.3, 0.3, 0.3))
+						}).Style(NewStyle().Width(40).Height(20).Build())
+					},
+					func(_ error, _ func()) Element {
+						return Div(Text("fallback").Ref(fbTextRef)).Style(NewStyle().Width(60).Height(20).Build())
+					},
+				),
+			).Style(
+				NewStyle().Width(100).Height(40).TextColor(c).
+					Delay(100 * time.Millisecond).
+					Transition(200 * time.Millisecond).Ease(Linear).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start delayed Red -> Blue text transition and trigger Phase 4 Canvas panic in the same frame:
+		// pre-frame n.cold.anim is nil, while staged tx.animEntries has active animChText.
+		targetBlue.Set(true)
+		boom.Set(true)
+		hc.Frame()
+		if err := hc.pipeline().lastVerifyErr; err != nil {
+			t.Fatalf("Direction B fallback frame Oracle error: %v", err)
+		}
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		fbText := resolveNodeByRef(hc, fbTextRef)
+		got := fbText.cold.text.color
+		if !approxFloat32(got.R, 0.9, 0.02) || !approxFloat32(got.B, 0.1, 0.02) {
+			t.Fatalf("Direction B fallback text color = %+v, want delayed start Red ~(0.9, 0.1, 0.1)", got)
+		}
+	})
+}
+
 func TestStyleTransitionOnThemeScopeNodeUsesOwnPresentedTheme(t *testing.T) {
 	t.Parallel()
 
@@ -2600,6 +2723,324 @@ func TestStyleTransitionOnThemeScopeNodeUsesOwnPresentedTheme(t *testing.T) {
 	})
 }
 
+func TestGlobalKeyContainerMigrationAcrossWithThemePreservesDescendantTransitions(t *testing.T) {
+	t.Parallel()
+	gk := NewGlobalKey()
+	descRef := NewRef()
+	inLight := NewState(false)
+	dark := DarkTheme()
+	light := LightTheme()
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		container := Div(
+			Div(Text("desc")).Ref(descRef).Style(
+				NewStyle().Width(80).Height(30).
+					Elevation(ElevationFloating).
+					Transition(100 * time.Millisecond).Ease(Linear).Build(),
+			),
+		).GlobalKey(gk).Style(NewStyle().Width(100).Height(40).Build())
+		if inLight.Get(cx) {
+			return Column(
+				WithTheme(dark, Div()),
+				WithTheme(light, Div(container)),
+			)
+		}
+		return Column(
+			WithTheme(dark, Div(container)),
+			WithTheme(light, Div()),
+		)
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	desc := resolveNodeByRef(hc, descRef)
+	darkElevBg := resolveElevation(&desc.cold.dynStyle.resolved, dark).bg
+	lightElevBg := resolveElevation(&desc.cold.dynStyle.resolved, light).bg
+	darkText := ColorText.Resolve(dark)
+	lightText := ColorText.Resolve(light)
+
+	// Migrate container from WithTheme(DarkTheme) to WithTheme(LightTheme).
+	inLight.Set(true)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+
+	// At t=50ms (midpoint of 100ms Linear), both inherited ColorText and Elevation surface bg must be mid-transition.
+	hc.Advance(50 * time.Millisecond)
+	assertVerifyClean(t, hc)
+	if desc.cold == nil || desc.cold.anim == nil ||
+		!desc.cold.anim.channels[animChBg].active || !desc.cold.anim.channels[animChText].active {
+		t.Fatalf("expected active bg and text transitions on migrated descendant, got anim=%+v", desc.cold.anim)
+	}
+	wantBgR := (darkElevBg.R + lightElevBg.R) * 0.5
+	wantTextR := (darkText.R + lightText.R) * 0.5
+	gotBg := desc.cold.dynStyle.resolved.bg
+	gotText := desc.cold.dynStyle.resolved.textColor
+	if !approxFloat32(gotBg.R, wantBgR, 0.06) {
+		t.Fatalf("migrated descendant Elevation bg midpoint = %+v, want R~%v (dark=%v light=%v)", gotBg, wantBgR, darkElevBg.R, lightElevBg.R)
+	}
+	if !approxFloat32(gotText.R, wantTextR, 0.06) {
+		t.Fatalf("migrated descendant inherited ColorText midpoint = %+v, want R~%v (dark=%v light=%v)", gotText, wantTextR, darkText.R, lightText.R)
+	}
+}
+
+func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
+	t.Parallel()
+	startAnim := NewState(false)
+	activeRef := NewRef()
+	delayedRef := NewRef()
+	btnRef := NewRef()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+	green := testRGB(0.1, 0.8, 0.2)
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		activeBg := blue
+		delayedBg := blue
+		if startAnim.Get(cx) {
+			activeBg = red
+			delayedBg = green
+		}
+		return Column(
+			Div().Ref(btnRef).Style(
+				NewStyle().Width(40).Height(20).Background(blue).
+					Active(NewStyle().Background(red).Build()).Build(),
+			),
+			OverflowRow(OverflowRowSpec{
+				Items: []OverflowItemSpec{
+					{
+						Priority: 10,
+						Child:    Div().Style(NewStyle().Width(100).Height(30).Build()),
+					},
+					{
+						Priority: 2,
+						Child: Div().Ref(activeRef).Style(
+							NewStyle().Width(80).Height(30).Background(activeBg).
+								Transition(200 * time.Millisecond).Ease(Linear).Build(),
+						),
+					},
+					{
+						Priority: 1,
+						Child: Div().Ref(delayedRef).Style(
+							NewStyle().Width(80).Height(30).Background(delayedBg).
+								Delay(150 * time.Millisecond).
+								Transition(200 * time.Millisecond).Ease(Linear).Build(),
+						),
+					},
+				},
+			}).Style(NewStyle().Height(30).Build()),
+		)
+	}), true)
+	hc.Resize(320, 120, 1)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	// Start both an active transition and a delayed transition, then advance 60ms so activeRef is mid-flight
+	// and delayedRef is still in Delay.
+	startAnim.Set(true)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	hc.Advance(60 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	activeNode := resolveNodeByRef(hc, activeRef)
+	delayedNode := resolveNodeByRef(hc, delayedRef)
+	if activeNode.cold == nil || activeNode.cold.anim == nil || delayedNode.cold == nil || delayedNode.cold.anim == nil {
+		t.Fatal("expected both active and delayed transitions live before skipPaint resize collapse")
+	}
+
+	// Shrink viewport width without painting and trigger a discrete input skipPaint flush
+	// (also dirtying btnRef via Active state so presentedNodes covers both inDyn and !inDyn paths).
+	pipe := hc.pipeline()
+	pipe.viewWidth = 110
+	pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+	c0 := hc.Counters()
+	hc.SendPointer(corebridge.PointerInput{
+		Phase:     corebridge.PointerPhaseDown,
+		Type:      corebridge.PointerTypeMouse,
+		Primary:   true,
+		Button:    uint8(PointerButtonPrimary),
+		PointerID: int(MousePointerID),
+		PositionX: 10,
+		PositionY: 10,
+	})
+	c1 := hc.Counters()
+	if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+		t.Fatalf("expected pure-layout skipPaint discrete input flush: %+v -> %+v", c0, c1)
+	}
+	if activeNode.flags&flagHidden == 0 || delayedNode.flags&flagHidden == 0 {
+		t.Fatal("expected both OverflowRow items collapsed by skipPaint layout")
+	}
+
+	// Full non-skipPaint Frame at the SAME now must restore targets, clear zombie cold.anim and anim clock slots, and match Oracle.
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after skipPaint pure-layout collapse failed: %v", err)
+	}
+	if activeNode.cold.anim != nil || delayedNode.cold.anim != nil {
+		t.Fatalf("expected zombie nodeAnimCold cleared after collapse frame: active=%+v delayed=%+v",
+			activeNode.cold.anim, delayedNode.cold.anim)
+	}
+	tree := hc.liveTree()
+	if _, ok := tree.anim.transitionIDs[activeNode.id]; ok {
+		t.Fatal("activeNode must be cleared from anim.transitionIDs")
+	}
+	if _, ok := tree.anim.transitionIDs[delayedNode.id]; ok {
+		t.Fatal("delayedNode must be cleared from anim.transitionIDs")
+	}
+	if _, ok := tree.anim.delayWakes[activeNode.id]; ok {
+		t.Fatal("activeNode must be cleared from anim.delayWakes")
+	}
+	if _, ok := tree.anim.delayWakes[delayedNode.id]; ok {
+		t.Fatal("delayedNode must be cleared from anim.delayWakes")
+	}
+
+	// Unfolding via Resize must render target colors (Red / Green), never mid-flight/pre-delay values.
+	hc.Resize(320, 120, 1)
+	assertVerifyClean(t, hc)
+	gotActive := activeNode.cold.dynStyle.resolved.bg
+	gotDelayed := delayedNode.cold.dynStyle.resolved.bg
+	if !approxFloat32(gotActive.R, 0.9, 0.02) || !approxFloat32(gotActive.B, 0.1, 0.02) {
+		t.Fatalf("unfolded active item bg = %+v, want target Red ~(0.9, 0.1, 0.1)", gotActive)
+	}
+	if !approxFloat32(gotDelayed.G, 0.8, 0.02) || !approxFloat32(gotDelayed.B, 0.2, 0.02) {
+		t.Fatalf("unfolded delayed item bg = %+v, want target Green ~(0.1, 0.8, 0.2)", gotDelayed)
+	}
+}
+
+func TestCollapsedDynamicChildUnderVisibleTextTransitionAncestor(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+
+	t.Run("hover_dynamic_child_pure_resize_collapse_matches_oracle", func(t *testing.T) {
+		t.Parallel()
+		targetBlue := NewState(false)
+		itemRef := NewRef()
+		itemTextRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			c := red
+			if targetBlue.Get(cx) {
+				c = blue
+			}
+			return Column(
+				OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div().Style(NewStyle().Width(100).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div(Text("hover-item").Ref(itemTextRef)).Ref(itemRef).Style(
+								NewStyle().Width(80).Height(30).
+									Hover(NewStyle().Background(testRGB(0.2, 0.2, 0.2)).Build()).Build(),
+							),
+						},
+					},
+				}).Style(NewStyle().Height(30).Build()),
+			).Style(
+				NewStyle().TextColor(c).
+					Delay(100 * time.Millisecond).
+					Transition(200 * time.Millisecond).Ease(Linear).Build(),
+			)
+		}), true)
+		hc.Resize(300, 80, 1)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start delayed Red -> Blue text transition on visible ancestor.
+		targetBlue.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(30 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		// Pure-Resize collapses .Hover non-transition dynamic child while ancestor is still visible and in Delay.
+		hc.Resize(110, 80, 1)
+		assertVerifyClean(t, hc)
+		if resolveNodeByRef(hc, itemRef).flags&flagCollapsed == 0 {
+			t.Fatal("expected .Hover item to be collapsed after Resize(110, 80, 1)")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental mismatch on pure-Resize collapsed .Hover child: %v", err)
+		}
+		got := resolveNodeByRef(hc, itemTextRef).cold.text.color
+		if !approxFloat32(got.R, 0.9, 0.02) || !approxFloat32(got.B, 0.1, 0.02) {
+			t.Fatalf("collapsed .Hover child text = %+v, want ancestor sampled Red ~(0.9, 0.1, 0.1)", got)
+		}
+	})
+
+	t.Run("bg_transition_child_collapse_and_unfold_during_ancestor_delay_no_color_tear", func(t *testing.T) {
+		t.Parallel()
+		trigger := NewState(false)
+		siblingTextRef := NewRef()
+		itemRef := NewRef()
+		itemTextRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			textC := red
+			itemBg := testRGB(0.2, 0.2, 0.2)
+			if trigger.Get(cx) {
+				textC = blue
+				itemBg = testRGB(0.2, 0.8, 0.2)
+			}
+			return Column(
+				OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div(Text("visible-sib").Ref(siblingTextRef)).Style(NewStyle().Width(100).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div(Text("bg-item").Ref(itemTextRef)).Ref(itemRef).Style(
+								NewStyle().Width(80).Height(30).Background(itemBg).
+									Transition(200 * time.Millisecond).Ease(Linear).Build(),
+							),
+						},
+					},
+				}).Style(NewStyle().Height(30).Build()),
+			).Style(
+				NewStyle().TextColor(textC).
+					Delay(150 * time.Millisecond).
+					Transition(200 * time.Millisecond).Ease(Linear).Build(),
+			)
+		}), true)
+		hc.Resize(300, 80, 1)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start ancestor delayed TextColor (Red -> Blue) AND child Background transition.
+		trigger.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(40 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		// Collapse child during ancestor Delay, then unfold STILL during ancestor Delay.
+		hc.Resize(110, 80, 1)
+		assertVerifyClean(t, hc)
+		if resolveNodeByRef(hc, itemRef).flags&flagCollapsed == 0 {
+			t.Fatal("expected bg-transition item to be collapsed after Resize(110, 80, 1)")
+		}
+		hc.Advance(30 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		hc.Resize(300, 80, 1)
+		assertVerifyClean(t, hc)
+		if resolveNodeByRef(hc, itemRef).flags&flagCollapsed != 0 {
+			t.Fatal("expected bg-transition item to be unfolded after Resize(300, 80, 1)")
+		}
+
+		sibColor := resolveNodeByRef(hc, siblingTextRef).cold.text.color
+		itemColor := resolveNodeByRef(hc, itemTextRef).cold.text.color
+		if itemColor != sibColor || !approxFloat32(itemColor.R, 0.9, 0.02) || !approxFloat32(itemColor.B, 0.1, 0.02) {
+			t.Fatalf("unfolded child text color = %+v, visible sibling = %+v, want both sampled Red ~(0.9, 0.1, 0.1)", itemColor, sibColor)
+		}
+	})
+}
+
 func TestUnwindPresentFailureRestoresScrollOffsetWhenPhase2DropsScrollable(t *testing.T) {
 	t.Parallel()
 	dropScroll := NewState(false)
@@ -2679,4 +3120,52 @@ func TestUnwindPresentFailureRestoresScrollOffsetWhenPhase2DropsScrollable(t *te
 	if scrollEvents != eventsBefore {
 		t.Fatalf("spurious OnScroll fired after rollback recovery: %d -> %d", eventsBefore, scrollEvents)
 	}
+
+	t.Run("non_scrollable_multipass_pass1_scrollable_pass2_non_scrollable_rollback", func(t *testing.T) {
+		t.Parallel()
+		boxRef2 := NewRef()
+		hc2 := newAnimManualHeadless(t, Func(func(*Cx) Element {
+			return Div(
+				Div().Style(NewStyle().Width(100).Height(300).Build()),
+			).Ref(boxRef2).Style(NewStyle().Width(100).Height(60).OverflowHidden().Build())
+		}), true)
+		hc2.Settle()
+		assertVerifyClean(t, hc2)
+
+		box2 := resolveNodeByRef(hc2, boxRef2)
+		if box2.flags&flagScrollable != 0 || box2.scrollCold() != nil {
+			t.Fatalf("expected pre-frame non-scrollable node with nil scrollCold, got flags=%v sc=%+v", box2.flags, box2.scrollCold())
+		}
+		pipe2 := hc2.pipeline()
+		scrollStyle := NewStyle().Width(100).Height(60).OverflowYScroll().Build()
+		hiddenStyle := NewStyle().Width(100).Height(60).OverflowHidden().Build()
+
+		// Sub-case 1: non-scrollable -> scrollable (pass 1) -> non-scrollable (pass 2) -> rollback.
+		pipe2.beginStyleAnimTx()
+		pipe2.syncNodeScrollableStyle(box2, &scrollStyle.spec.core)
+		if box2.flags&flagScrollable == 0 || box2.scrollCold() == nil || !box2.scrollCold().canScrollY {
+			t.Fatal("expected pass 1 to mark node scrollable")
+		}
+		pipe2.syncNodeScrollableStyle(box2, &hiddenStyle.spec.core)
+		if !box2.scrollCold().inDirtyPrev {
+			t.Fatal("expected pass 2 drop to mark dirtyScrollPrev")
+		}
+		pipe2.rollbackStyleAnimTx()
+		if box2.flags&flagScrollable != 0 {
+			t.Fatal("rollback must restore pre-frame non-scrollable flagScrollable == 0")
+		}
+		if sc2 := box2.scrollCold(); sc2 != nil && (sc2.canScrollY || sc2.canScrollX || sc2.inDirtyPrev) {
+			t.Fatalf("rollback must clear pass-1/2 scroll runtime state, got canX=%v canY=%v inDirtyPrev=%v",
+				sc2.canScrollX, sc2.canScrollY, sc2.inDirtyPrev)
+		}
+
+		// Sub-case 2: non-scrollable (sc != nil, clean) -> scrollable (pass 1) -> rollback (inDirtyPrev == false).
+		pipe2.beginStyleAnimTx()
+		pipe2.syncNodeScrollableStyle(box2, &scrollStyle.spec.core)
+		pipe2.rollbackStyleAnimTx()
+		if box2.flags&flagScrollable != 0 || box2.scrollCold().canScrollY {
+			t.Fatalf("single-pass enable rollback failed: scrollable=%v canY=%v",
+				box2.flags&flagScrollable != 0, box2.scrollCold().canScrollY)
+		}
+	})
 }

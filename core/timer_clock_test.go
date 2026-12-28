@@ -2373,3 +2373,64 @@ func TestTimerMetaIsolation512SaturationAndDrainingPhase(t *testing.T) {
 		}
 	})
 }
+
+func TestHiddenWallClockPendingAnimSettlesRearmsWallTimer(t *testing.T) {
+	t.Parallel()
+
+	for _, withFutureUserTimer := range []bool{false, true} {
+		name := "empty_heap"
+		if withFutureUserTimer {
+			name = "far_future_user_timer"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+				ManualClock:          false,
+				Root:                 Div().Style(NewStyle().Width(60).Height(30).Build()),
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			w := hc.win
+			w.hide()
+			paintsBefore := hc.Counters().Paints
+
+			if withFutureUserTimer {
+				w.pipeline.tree.baseCx().After(10*time.Second, func(*Cx) {})
+			}
+
+			const total = 550
+			var ran atomic.Int32
+			dueAt := time.Now()
+			for i := range total {
+				key := uint64(2000 + i)
+				w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, key, dueAt, 0, 0, func(win *Window) {
+					if win != nil {
+						ran.Add(1)
+					}
+				})
+			}
+
+			// Drain ONLY posted wall-timer callbacks via extWakeCh (never pump frames).
+			deadline := time.After(3 * time.Second)
+			for ran.Load() < total {
+				hc.win.drainAppWork()
+				if ran.Load() >= total {
+					break
+				}
+				select {
+				case <-hc.app.extWakeCh:
+				case <-deadline:
+					t.Fatalf("%s: timed out draining hidden pendingAnimSettles: ran=%d/%d pending=%d",
+						name, ran.Load(), total, len(w.timers.pendingAnimSettles)-w.timers.pendingSettlesHead)
+				}
+			}
+			if hc.Counters().Paints != paintsBefore {
+				t.Fatalf("%s: hidden window unexpectedly painted: %d -> %d", name, paintsBefore, hc.Counters().Paints)
+			}
+			if withFutureUserTimer && len(w.timers.entries) != 1 {
+				t.Fatalf("%s: far-future user timer count = %d, want 1", name, len(w.timers.entries))
+			}
+		})
+	}
+}

@@ -402,16 +402,22 @@ func (t *treeStore) earliestVisibleDelayWake() time.Time {
 	return earliest
 }
 
-// flushDueDelayWakes clears due (<= now) visible delay wake slots and marks
-// their owning nodes dirty for the upcoming frame.
-func (t *treeStore) flushDueDelayWakes(now time.Time) bool {
+// flushDueDelayWakes clears due (<= now) delay wake slots and marks their
+// owning nodes dirty for the upcoming frame. Timer wakes pass includeHidden=false
+// so hidden nodes never wake idle windows, while frame start passes true so
+// hidden and unhiding nodes stay in lockstep with the full Oracle.
+func (t *treeStore) flushDueDelayWakes(now time.Time, includeHidden bool) bool {
 	if !t.isLiveAnimTree() {
 		return false
 	}
 	a := &t.anim
+	if a.rootDelayWake.IsZero() && len(a.delayWakes) == 0 {
+		return false
+	}
 	fired := false
 	if !a.rootDelayWake.IsZero() && !a.rootDelayWake.After(now) {
-		if root := t.rootNode(); root != nil && root.flags&flagHidden == 0 {
+		root := t.rootNode()
+		if includeHidden || (root != nil && root.flags&flagHidden == 0) {
 			a.rootDelayWake = time.Time{}
 			if t.rootSub != nil {
 				t.rootSub.state = computedDirty
@@ -426,7 +432,7 @@ func (t *treeStore) flushDueDelayWakes(now time.Time) bool {
 			delete(a.delayWakes, id)
 			continue
 		}
-		if !isNodeAnimVisible(n) {
+		if !includeHidden && !isNodeAnimVisible(n) {
 			continue
 		}
 		nextRec, nodeFired := t.flushDueNodeDelayWake(n, rec, now)

@@ -224,6 +224,165 @@ func TestDelaySyncAll5HooksDE1BAndWindowHideShow(t *testing.T) {
 	})
 }
 
+func TestDelayWakeDueOnNodeUnhideAndFrameStartFlushesBeforePhase1(t *testing.T) {
+	t.Parallel()
+
+	t.Run("node_unhide_across_delay_and_hidden_timer_wake_suppressed", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		hideWrap := NewState(false)
+		paintRef := NewRef()
+		gotCanvasVal := float32(-1)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			wrapStyle := NewStyle().Width(80).Height(40)
+			if hideWrap.Get(cx) {
+				wrapStyle.Hidden(true)
+			}
+			return Div(
+				Div().Ref(paintRef).Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+					Opacity: &anim,
+				}),
+				Canvas(func(p *Painter) {
+					v := anim.Value(p)
+					gotCanvasVal = v
+					p.FillRect(0, 0, 10+v*10, 10, testRGB(0.2, 0.5, 0.8))
+				}).Style(NewStyle().Width(40).Height(20).Build()),
+			).Style(wrapStyle.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start delayed animation while visible so paint/canvas delayWakes are registered.
+		hc.win.Run(func(cx *Cx) {
+			anim.AnimateTo(cx, 1.0, Timing{}.Duration(100*time.Millisecond).Delay(60*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// Hide ancestor before delay expires, then advance past delay:
+		// timer callback onAnimDelayWakeFired(includeHidden=false) must NOT wake hidden nodes.
+		hideWrap.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(110 * time.Millisecond)
+		onAnimDelayWakeFired(hc.win)
+		if hc.Animating() {
+			t.Fatal("hidden nodes must not wake animating state via onAnimDelayWakeFired")
+		}
+		// Window.hide()/show() also calls flushDueDelayWakes(now, false) without waking hidden nodes.
+		hc.win.hide()
+		hc.win.show()
+		if hc.Animating() {
+			t.Fatal("Window.show() must not wake hidden nodes via flushDueDelayWakes(now, false)")
+		}
+
+		// Unhide ancestor and render Frame(): prepareAnimationConsumersForFrame must flush due
+		// delayWakes (including hidden nodes) before Phase 1 so paint & canvas sample mid-flight cleanly.
+		hideWrap.Set(false)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after node unhide across delay failed: %v", err)
+		}
+		gotPaintVal := resolveNodeByRef(hc, paintRef).opacity
+		if !approxFloat32(gotPaintVal, 0.5, 0.05) || !approxFloat32(gotCanvasVal, 0.5, 0.05) {
+			t.Fatalf("post-unhide values = (paint=%v, canvas=%v), want ~0.5", gotPaintVal, gotCanvasVal)
+		}
+	})
+
+	t.Run("hidden_node_sibling_dirty_frame_and_root_delay_wake_match_oracle", func(t *testing.T) {
+		t.Parallel()
+		var rootAnim Animated[float32]
+		var childAnim Animated[float32]
+		hideChild := NewState(false)
+		sibTick := NewState(0)
+		var gotRoot, gotChild float32
+
+		// Use root-level Each so rootAnim.Value(cx) records directly on t.rootSub -> anim.rootDelayWake.
+		hc := newAnimManualHeadless(t, Column(
+			Each([]int{1}, func(int) string { return "r" }, func(cx *Cx, _ int, _ int) Element {
+				gotRoot = rootAnim.Value(cx)
+				return Div().Style(NewStyle().Width(20 + gotRoot*0.1).Height(10).Build())
+			}),
+			Func(func(cx *Cx) Element {
+				return Div(Text("sib")).Style(NewStyle().Width(40 + float32(sibTick.Get(cx))).Height(20).Build())
+			}),
+			Func(func(cx *Cx) Element {
+				childStyle := NewStyle().Width(40).Height(20)
+				if hideChild.Get(cx) {
+					childStyle.Hidden(true)
+				}
+				return Div(
+					Func(func(ccx *Cx) Element {
+						gotChild = childAnim.Value(ccx)
+						return Div().Style(NewStyle().Width(20 + gotChild*0.1).Height(10).Build())
+					}),
+				).Style(childStyle.Build())
+			}),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.win.Run(func(cx *Cx) {
+			rootAnim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear))
+			childAnim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// Hide child subtree before delay expires, then advance clock directly past delay
+		// without running timers and trigger a sibling-dirty Frame().
+		hideChild.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		hc.pipeline().now = hc.pipeline().now.Add(100 * time.Millisecond)
+		sibTick.Set(5)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental on hidden-node sibling-dirty frame failed: %v", err)
+		}
+		if !approxFloat32(gotRoot, 50, 5) || !approxFloat32(gotChild, 50, 5) {
+			t.Fatalf("expected root and hidden child delay wakes flushed before Phase 1: root=%v child=%v, want ~50", gotRoot, gotChild)
+		}
+	})
+
+	t.Run("visible_due_delay_wake_direct_frame_including_canvas_slot", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		var gotCanvas float32
+
+		hc := newAnimManualHeadless(t, Func(func(*Cx) Element {
+			return Canvas(func(p *Painter) {
+				gotCanvas = anim.Value(p)
+				p.FillRect(0, 0, 10+gotCanvas*0.2, 10, testRGB(0.8, 0.3, 0.2))
+			}).Style(NewStyle().Width(60).Height(30).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.win.Run(func(cx *Cx) {
+			anim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(40*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// Simulate wall-clock VSync race: clock crosses delayWakeAt BEFORE delay timer fires,
+		// and Frame() runs directly. Must flush canvas delay slot instead of panicking in verifyCanvasRecording.
+		hc.pipeline().now = hc.pipeline().now.Add(90 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental on direct VSync-race Canvas Frame failed: %v", err)
+		}
+		if !approxFloat32(gotCanvas, 50, 5) {
+			t.Fatalf("Canvas direct Frame past delay = %v, want ~50", gotCanvas)
+		}
+	})
+}
+
 // #23: TestDelayExpiredBeforeSyncNeverDropped verifies earliestVisibleDelayWake retains
 // already-due deadlines (at <= now) so very short delays are never dropped and drain cleanly
 // under both manual clock Settle() and wall-clock mode without deadlock or infinite loops.

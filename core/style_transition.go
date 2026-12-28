@@ -213,6 +213,7 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
 
 type scrollRuntimeSnapshot struct {
+	hadScrollCold  bool
 	offset         Point
 	min            Point
 	max            Point
@@ -233,7 +234,7 @@ type dynStyleTxEntry struct {
 	prevOpacity      float32
 	prevHotFlags     nodeFlags
 	prevLayoutDir    LayoutDirection
-	hadScrollClear   bool
+	hasScrollSnap    bool
 	scrollSnap       scrollRuntimeSnapshot
 	hasTarget        bool
 	targetResolved   resolvedStyle
@@ -340,7 +341,7 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
-	if e.hadScrollClear {
+	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
 		return
 	}
@@ -350,6 +351,13 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
 
 func (p *framePipeline) restoreRolledBackScrollRuntime(n *RenderNode, snap scrollRuntimeSnapshot) {
 	updateFlag(&n.flags, flagScrollable, snap.wasScrollable)
+	if !snap.hadScrollCold {
+		if sc := n.scrollCold(); sc != nil {
+			sc.clearRuntimeState()
+			p.removeDirtyScrollPrev(n, sc)
+		}
+		return
+	}
 	sc := n.ensureScrollCold()
 	sc.offset = snap.offset
 	sc.min = snap.min
@@ -361,13 +369,20 @@ func (p *framePipeline) restoreRolledBackScrollRuntime(n *RenderNode, snap scrol
 	sc.hasPrevMax = snap.hasPrevMax
 	sc.prevMaxY = snap.prevMaxY
 	sc.invalidateContentCache()
-	if !snap.wasInDirtyPrev && sc.inDirtyPrev {
-		sc.inDirtyPrev = false
-		for i := len(p.dirtyScrollPrev) - 1; i >= 0; i-- {
-			if p.dirtyScrollPrev[i] == n.id {
-				p.dirtyScrollPrev = slices.Delete(p.dirtyScrollPrev, i, i+1)
-				break
-			}
+	if !snap.wasInDirtyPrev {
+		p.removeDirtyScrollPrev(n, sc)
+	}
+}
+
+func (p *framePipeline) removeDirtyScrollPrev(n *RenderNode, sc *scrollCold) {
+	if !sc.inDirtyPrev {
+		return
+	}
+	sc.inDirtyPrev = false
+	for i := len(p.dirtyScrollPrev) - 1; i >= 0; i-- {
+		if p.dirtyScrollPrev[i] == n.id {
+			p.dirtyScrollPrev = slices.Delete(p.dirtyScrollPrev, i, i+1)
+			break
 		}
 	}
 }
@@ -444,28 +459,29 @@ func (tx *styleFrameTx) hasAnimEntry(id NodeID) bool {
 	return ok
 }
 
-func (tx *styleFrameTx) recordScrollRuntimeClear(n *RenderNode, sc *scrollCold, wasScrollable bool) {
-	if sc == nil {
-		return
-	}
+func (tx *styleFrameTx) recordScrollRuntimeBaseline(n *RenderNode, sc *scrollCold, wasScrollable bool) {
 	e := tx.ensureDynEntry(n)
-	if e == nil || e.hadScrollClear {
+	if e == nil || e.hasScrollSnap {
 		return
 	}
-	e.hadScrollClear = true
-	e.scrollSnap = scrollRuntimeSnapshot{
-		offset:         sc.offset,
-		min:            sc.min,
-		max:            sc.max,
-		viewport:       sc.viewport,
-		contentSize:    sc.contentSize,
-		canScrollX:     sc.canScrollX,
-		canScrollY:     sc.canScrollY,
-		hasPrevMax:     sc.hasPrevMax,
-		prevMaxY:       sc.prevMaxY,
-		wasScrollable:  wasScrollable,
-		wasInDirtyPrev: sc.inDirtyPrev,
+	e.hasScrollSnap = true
+	snap := scrollRuntimeSnapshot{
+		wasScrollable: wasScrollable,
 	}
+	if sc != nil {
+		snap.hadScrollCold = true
+		snap.offset = sc.offset
+		snap.min = sc.min
+		snap.max = sc.max
+		snap.viewport = sc.viewport
+		snap.contentSize = sc.contentSize
+		snap.canScrollX = sc.canScrollX
+		snap.canScrollY = sc.canScrollY
+		snap.hasPrevMax = sc.hasPrevMax
+		snap.prevMaxY = sc.prevMaxY
+		snap.wasInDirtyPrev = sc.inDirtyPrev
+	}
+	e.scrollSnap = snap
 }
 
 func (p *framePipeline) resolveDynamicPrevBaseline(
@@ -608,7 +624,14 @@ func (t *treeStore) recordPresentedPrevStyle(n *RenderNode, prevText Color, prev
 }
 
 func nodePresentedTheme(t *treeStore, n *RenderNode) *Theme {
+	var prevMap map[NodeID]presentedStylePrev
+	if t != nil {
+		prevMap = t.presented.prevMap
+	}
 	for cur := n; cur != nil; cur = cur.parentPtr {
+		if prev, ok := prevMap[cur.id]; ok && prev.theme != nil {
+			return prev.theme
+		}
 		if cur.cold != nil && cur.cold.theme != nil && cur.cold.theme.presentedOverride != nil {
 			return cur.cold.theme.presentedOverride
 		}
@@ -682,6 +705,23 @@ func declaredNodeRawTextColor(p *RenderNode) (Color, bool) {
 
 func nodeHasActiveTextTransition(n *RenderNode) bool {
 	return n != nil && n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].active
+}
+
+func nodeEffectiveTextTransitionActive(t *treeStore, n *RenderNode) bool {
+	if n != nil && t != nil && t.styleTx != nil && t.styleTx.active {
+		if idx, ok := t.styleTx.animIndex[n.id]; ok {
+			e := &t.styleTx.animEntries[idx]
+			return !e.clearAnim && e.hasNextAnim && e.nextAnim.channels[animChText].active
+		}
+	}
+	return nodeHasActiveTextTransition(n)
+}
+
+func effectiveDynRawTextColor(t *treeStore, n *RenderNode, resolved *resolvedStyle, hasRaw bool, raw Color) (Color, bool) {
+	if nodeEffectiveTextTransitionActive(t, n) {
+		return resolved.textColor.Color(), true
+	}
+	return raw, hasRaw
 }
 
 func presentedDynRawTextColor(n *RenderNode, resolved *resolvedStyle, hasRaw bool, raw Color) (Color, bool) {
@@ -1182,6 +1222,14 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 			t.markDirty(n, dirtyStyle)
 		}
 	}
+	for _, id := range p.styleTx.presentedNodes {
+		if _, inDyn := p.styleTx.dynIndex[id]; inDyn {
+			continue
+		}
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 && n.flags&flagHidden != 0 && n.cold != nil && n.cold.anim != nil {
+			t.markDirty(n, dirtyStyle)
+		}
+	}
 	if !t.canRecordAnimState() {
 		return
 	}
@@ -1239,7 +1287,7 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		}
 		a := n.cold.anim
 		if a.hasTarget {
-			targetTheme, _ := logicalEffectiveThemeAndText(n, baseTheme)
+			targetTheme, _ := logicalEffectiveThemeAndText(t, n, baseTheme)
 			p.restoreCollapsedAnimTarget(n, &a.targetResolved, a.targetHasRawText, a.targetRawText, a.targetOpacity, targetTheme)
 			collapsedLayout = append(collapsedLayout, n)
 		} else {
@@ -1510,7 +1558,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	}
 }
 
-func logicalEffectiveThemeAndText(n *RenderNode, baseTheme *Theme) (*Theme, Color) {
+func logicalEffectiveThemeAndText(t *treeStore, n *RenderNode, baseTheme *Theme) (*Theme, Color) {
 	var stack [16]*RenderNode
 	chain := stack[:0]
 	for cur := n; cur != nil; cur = cur.parentPtr {
@@ -1526,7 +1574,9 @@ func logicalEffectiveThemeAndText(n *RenderNode, baseTheme *Theme) (*Theme, Colo
 			th = ov
 		}
 		if cur.hasResolvedDynStyle() {
-			if cur.cold.dynStyle.hasRawTextColor {
+			if cur.flags&flagHidden == 0 && nodeEffectiveTextTransitionActive(t, cur) {
+				textC = cur.cold.dynStyle.resolved.textColor.Color()
+			} else if cur.cold.dynStyle.hasRawTextColor {
 				textC = cur.cold.dynStyle.lastRawTextColor
 			}
 			continue
@@ -1539,7 +1589,7 @@ func logicalEffectiveThemeAndText(n *RenderNode, baseTheme *Theme) (*Theme, Colo
 }
 
 func (p *framePipeline) restoreCollapsedSubtreeTextTargets(root *RenderNode, baseTheme *Theme) {
-	th, textC := logicalEffectiveThemeAndText(root.parentPtr, baseTheme)
+	th, textC := logicalEffectiveThemeAndText(p.tree, root.parentPtr, baseTheme)
 	var walk func(n *RenderNode, curTheme *Theme, curText Color)
 	walk = func(n *RenderNode, curTheme *Theme, curText Color) {
 		if n == nil || n.flags&flagDead != 0 {

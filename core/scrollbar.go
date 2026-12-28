@@ -776,7 +776,7 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rec
 				return Rect{}, false
 			}
 			accLogical = nextLogical
-			clip = unmapRectByEffect(cur, es, er, clip)
+			clip = unmapRectByEffectExact(cur, es, er, clip)
 			if clip.Empty() {
 				return Rect{}, false
 			}

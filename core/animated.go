@@ -504,11 +504,13 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 
 	// Sole same-target fast path: preserve zero-value Animated[Color] hit and
 	// never resurrect a channel settled across a motion-epoch bump.
-	if !a.loop && !a.suppressedLoop && a.targetRaw == target {
+	keyframesInFlight := len(a.keysRaw) >= 2 && a.ch.active && now.Before(a.ch.end) && a.startEpoch == curEpoch && motionModeAllowsAxis(mode, axis)
+	if !a.loop && !a.suppressedLoop && !keyframesInFlight && a.targetRaw == target {
 		a.axis = axis
-		if a.startEpoch != curEpoch {
+		if a.startEpoch != curEpoch || len(a.keysRaw) > 0 {
 			a.ch = animChannel{}
 			a.keysRaw = nil
+			a.totalDur = 0
 			a.startEpoch = curEpoch
 		}
 		return a

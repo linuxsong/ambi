@@ -32,32 +32,87 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id              uint64
-	app             *App
-	plat            platform.Window
-	pipeline        *framePipeline
-	fonts           *text.FontSystem
-	offscreenRaster corebridge.OffscreenRasterizer
-	active          bool
-	hidden          bool
-	closed          bool
-	headless        bool
-	hideGen         uint64
-	onNeedsFrame    atomic.Pointer[func()]
-	input           inputRouter
-	cursor          windowCursorState
-	meta            windowMeta
-	env             *windowEnvValues
-	pendingInsets   *WindowInsets
-	focus           focusState
-	timers          timerQueue
-	async           windowAsyncState
-	share           *windowShareState
-	closeSelf       func()
-	errLedger       errorLedger
-	mountedActions  map[string]windowAction
-	announcements   []Announcement
-	scroll          scrollWindowState
+	id                    uint64
+	app                   *App
+	plat                  platform.Window
+	pipeline              *framePipeline
+	fonts                 *text.FontSystem
+	offscreenRaster       corebridge.OffscreenRasterizer
+	active                bool
+	hidden                bool
+	closed                bool
+	headless              bool
+	hideGen               uint64
+	onNeedsFrame          atomic.Pointer[func()]
+	input                 inputRouter
+	cursor                windowCursorState
+	meta                  windowMeta
+	env                   *windowEnvValues
+	pendingInsets         *WindowInsets
+	focus                 focusState
+	timers                timerQueue
+	async                 windowAsyncState
+	share                 *windowShareState
+	closeSelf             func()
+	errLedger             errorLedger
+	mountedActions        map[string]windowAction
+	announcements         []Announcement
+	scroll                scrollWindowState
+	lastSemRev            uint64
+	lastCommitSeq         uint64
+	lastNotifiedCommitSeq uint64
+}
+
+func (w *Window) pendingAsyncTaskCount() int {
+	if w == nil {
+		return 0
+	}
+	n := int(w.async.pending.Load())
+	if w.app != nil {
+		n += int(w.app.clipboard.pendingReads.Load()) + len(w.app.clipboard.activeImages)
+		if s := w.app.sysOps.Load(); s != nil {
+			n += int(s.pendingOps.Load())
+		}
+	}
+	return n
+}
+
+func (w *Window) isBusyForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	if w.isWindowOwnBusyForSideEffects() {
+		return true
+	}
+	return w.app != nil && w.app.isEngineOrPhaseBusyForAgent()
+}
+
+func (w *Window) isQuiescentForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	p := w.pipeline
+	if p == nil || w.isBusyForAgent() {
+		return false
+	}
+	if w.app != nil {
+		if !w.app.canAcceptWindow() ||
+			w.app.hasPendingPostWork() ||
+			w.app.hasPendingExternalPostsIgnoringCurrent() ||
+			len(w.app.pendingImageUpdates) > 0 {
+			return false
+		}
+	}
+	if p.hasPendingLifecycleWork() ||
+		p.hasUnsettledFrameWork() ||
+		(p.manualClock && p.needsAnimationFrame()) ||
+		w.input.canDrainPendingInputs() ||
+		w.hasDueTimersNow() ||
+		w.pendingInsets != nil ||
+		w.cursor.phase == cursorFlushDeferred {
+		return false
+	}
+	return true
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -576,7 +631,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var app *App
 	ownsApp := false
 	if cfg.App == nil {
-		app = NewApp()
+		app = newInitializedApp()
 		ownsApp = true
 		if cfg.Identity != (corebridge.AppIdentityDTO{}) {
 			app.ensureSysOps().identity = AppIdentity{
@@ -1492,11 +1547,7 @@ func (hc *headlessCore) settleAtCurrentNow(remaining *timerBudgets) (hitLimit, a
 }
 
 func (hc *headlessCore) hasPendingAsyncWork() bool {
-	if hc.isClosed() {
-		return false
-	}
-	s := hc.app.sysOps.Load()
-	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0 || (s != nil && s.pendingOps.Load() > 0)
+	return !hc.isClosed() && hc.win.pendingAsyncTaskCount() > 0
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {

@@ -3247,6 +3247,9 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	if !slices.Equal(mr.describedByIDs, rr.describedByIDs) {
 		return mismatchf("%s semNode describedByIDs mismatch", path)
 	}
+	if mr.hasOptions != rr.hasOptions || !slices.Equal(mr.options, rr.options) {
+		return mismatchf("%s semNode options mismatch", path)
+	}
 	return nil
 }
 

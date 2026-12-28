@@ -506,6 +506,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		app.frameTurnDepth++
 	}
 	completed := false
+	didWork := false
 	defer func() {
 		if app != nil {
 			app.frameTurnDepth--
@@ -516,7 +517,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if completed {
 			if app != nil {
 				app.flushOverflowStateWakes()
-				app.flushDirtyCursors()
+				if didWork {
+					app.flushDirtyCursors()
+				} else {
+					app.flushDirtyCursorsOnly()
+				}
 			}
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -524,6 +529,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		wakeOnUnwindSafe(p.win, app, false)
 	}()
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
@@ -531,6 +539,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
+		didWork = true
 		limitNow = p.win.currentNow()
 		hitMask = p.win.drainDueTimers(limitNow, budgets)
 		drained := p.win.drainAppWork()
@@ -543,6 +552,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
@@ -560,6 +572,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		completed = true
 		return hitMask, limitNow
 	}
+	didWork = true
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
@@ -599,7 +612,6 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	app.notifyResolveWaiters(p.win)
 	completed = true
 	return hitMask, limitNow
 }
@@ -608,6 +620,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	p.prepareFrameRecoveryState()
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
+	}
+	var gen uint64
+	if !p.verifyOnly && !skipPaint {
+		p.frameGen++
+		gen = p.frameGen
 	}
 	p.producingFrame = true
 	defer func() {
@@ -725,7 +742,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
-	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+	p.commitAndDrainWithGen(root, baseCx, presentSt.mainLayoutsChanged, gen)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
@@ -745,6 +762,10 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 }
 
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
+	p.commitAndDrainWithGen(root, baseCx, layoutsChanged, 0)
+}
+
+func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layoutsChanged bool, presentedGen uint64) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
 	discardSlots := p.lifecycle.discardSlots
@@ -759,6 +780,9 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	}
 	p.tree.arena.drainPendingFree(nil)
 	p.producingFrame = false
+	if presentedGen > 0 {
+		p.commitPresentedGen(presentedGen)
+	}
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
@@ -770,6 +794,28 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
+}
+
+func (p *framePipeline) commitPresentedGen(gen uint64) {
+	if p == nil || gen == 0 {
+		return
+	}
+	p.presentedGen = gen
+	p.hasEverPresented = true
+	w := p.win
+	if w == nil {
+		return
+	}
+	if p.tree != nil {
+		w.lastSemRev = p.tree.sem.rev
+	}
+	if w.app != nil {
+		seq := w.app.frameCommitSeq.Add(1)
+		w.lastCommitSeq = seq
+		if w.app.agentHookCount.Load() == 0 {
+			w.lastNotifiedCommitSeq = seq
+		}
+	}
 }
 
 func (p *framePipeline) drainCommitLifecycle(

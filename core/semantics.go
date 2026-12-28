@@ -54,6 +54,8 @@ const (
 	semSetGridView
 	semSetLabelledBy
 	semSetDescribedBy
+	semSetOnSelect
+	semSetOptions
 )
 
 // invalidMask bits record rejected caller inputs on a SemanticsBuilder so
@@ -129,11 +131,13 @@ type semanticsSpec struct {
 	labelledBy       semRefList
 	describedBy      semRefList
 
+	options     []string
 	onActivate  func(*Cx)
 	onIncrement func(*Cx)
 	onDecrement func(*Cx)
 	onSetValue  func(*Cx, string)
 	onExpand    func(*Cx, bool)
+	onSelect    func(*Cx, bool)
 }
 
 // semRefList stores deduplicated non-nil *Ref targets inline for 0/1 targets
@@ -867,6 +871,32 @@ func (b *SemanticsBuilder) OnExpand(fn func(*Cx, bool)) *SemanticsBuilder {
 	return b
 }
 
+// OnSelect registers a semantic selection callback (selected=true for select,
+// selected=false for deselect inside multiselectable containers). Passing nil
+// explicitly clears any inner OnSelect handler when merged.
+func (b *SemanticsBuilder) OnSelect(fn func(cx *Cx, selected bool)) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetOnSelect
+	s.onSelect = fn
+	return b
+}
+
+// Options sets selectable choices or search suggestions on the semantic node.
+// Canonical three-state semantics: nil omits/clears (clears inner options on merge),
+// non-nil empty []string{} exports "options":[], non-empty exports cloned items.
+func (b *SemanticsBuilder) Options(options []string) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetOptions
+	s.options = slices.Clone(options)
+	return b
+}
+
 type semanticsWrapperElement struct {
 	sem   Semantics
 	child Element
@@ -954,6 +984,9 @@ func mergeSemanticsTextAndRange(out, outer *semanticsSpec, m uint64) {
 		out.minVal = outer.minVal
 		out.maxVal = outer.maxVal
 		out.invalidMask = replaceInvalidBit(out.invalidMask, outer.invalidMask, semInvalidRange)
+	}
+	if m&semSetOptions != 0 {
+		out.options = outer.options
 	}
 }
 
@@ -1087,6 +1120,9 @@ func mergeSemanticsCoordsAndHandlers(out, outer *semanticsSpec, m uint64) {
 	if m&semSetOnExpand != 0 {
 		out.onExpand = outer.onExpand
 	}
+	if m&semSetOnSelect != 0 {
+		out.onSelect = outer.onSelect
+	}
 }
 
 func normalizeSemanticsSpec(raw semanticsSpec) (semanticsSpec, uint16) {
@@ -1158,6 +1194,13 @@ func specHasSignificantSemantics(sp *semanticsSpec) bool {
 	return sp != nil && sp.setMask&^semSetHidden != 0
 }
 
+func semanticsOptionsEqual(a, b []string) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return slices.Equal(a, b)
+}
+
 func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 	return a.role == b.role &&
 		specHasSignificantSemantics(a) == specHasSignificantSemantics(b) &&
@@ -1165,6 +1208,7 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		a.label == b.label &&
 		(a.setMask&semSetDescription != 0) == (b.setMask&semSetDescription != 0) &&
 		a.description == b.description &&
+		(a.setMask&semSetPlaceholder != 0) == (b.setMask&semSetPlaceholder != 0) &&
 		a.placeholder == b.placeholder &&
 		(a.setMask&semSetValue != 0) == (b.setMask&semSetValue != 0) &&
 		a.value == b.value &&
@@ -1186,12 +1230,14 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		a.secure == b.secure &&
 		a.busy == b.busy &&
 		a.modal == b.modal &&
+		(a.setMask&semSetMultiselectable != 0) == (b.setMask&semSetMultiselectable != 0) &&
 		a.multiselectable == b.multiselectable &&
 		a.hidden == b.hidden &&
 		a.excludeDescendants == b.excludeDescendants &&
 		a.editable == b.editable &&
 		a.highlightableSuggestion == b.highlightableSuggestion &&
-		a.gridView == b.gridView
+		a.gridView == b.gridView &&
+		semanticsOptionsEqual(a.options, b.options)
 }
 
 func semanticsCoordsEqual(a, b *semanticsSpec) bool {
@@ -1216,7 +1262,8 @@ func semanticsCallbacksPresentEqual(a, b *semanticsSpec) bool {
 		(a.onIncrement != nil) == (b.onIncrement != nil) &&
 		(a.onDecrement != nil) == (b.onDecrement != nil) &&
 		(a.onSetValue != nil) == (b.onSetValue != nil) &&
-		(a.onExpand != nil) == (b.onExpand != nil)
+		(a.onExpand != nil) == (b.onExpand != nil) &&
+		(a.onSelect != nil) == (b.onSelect != nil)
 }
 
 func resolveRawRefTarget(t *treeStore, r *Ref) NodeID {

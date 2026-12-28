@@ -88,6 +88,9 @@ type framePipeline struct {
 	lastWidth               float32
 	lastHeight              float32
 	lastScale               float32
+	frameGen                uint64
+	presentedGen            uint64
+	hasEverPresented        bool
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
@@ -96,7 +99,7 @@ type framePipeline struct {
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newTreeStore(NewApp())
+		tree = newTreeStore(newInitializedApp())
 	}
 	if tree.layout == nil {
 		tree.layout = layout.NewTree()
@@ -121,7 +124,7 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newVerifyTreeStore(NewApp())
+		tree = newVerifyTreeStore(newInitializedApp())
 	} else {
 		tree.arena.isVerifyArena = true
 	}
@@ -243,7 +246,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			app.endBatch(completed, tok)
 		}()
 	}
+	var gen uint64
 	if !p.verifyOnly {
+		p.frameGen++
+		gen = p.frameGen
 		p.producingFrame = true
 		defer func() {
 			p.producingFrame = false
@@ -370,6 +376,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.tree.arena.drainPendingFree(nil)
 	}
 	p.producingFrame = false
+	if !p.verifyOnly {
+		p.commitPresentedGen(gen)
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	l := &p.lifecycle
 	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())

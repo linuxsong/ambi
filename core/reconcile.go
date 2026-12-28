@@ -1797,6 +1797,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		stateSwapped := ec.state != elem.spec.State
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
 		ec.spec = elem.spec
 		if stateSwapped {
 			ec.state = elem.spec.State
@@ -1837,6 +1838,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if readOnlyChanged {
+			t.markDirty(node, dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)

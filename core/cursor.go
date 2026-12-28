@@ -597,14 +597,13 @@ func (w *Window) isWindowOwnBusyForSideEffects() bool {
 	return false
 }
 
-func (a *App) isEngineBusyForSideEffects() bool {
+func (a *App) isEngineBusyIgnoringExtDraining() bool {
 	if a == nil {
 		return false
 	}
 	if a.batchDepth > 0 ||
 		a.flushingSelDepth > 0 ||
 		a.draining ||
-		a.isExtDraining() ||
 		a.inOnError ||
 		a.inPostHook ||
 		a.panicUnwindDepth > 0 ||
@@ -620,6 +619,26 @@ func (a *App) isEngineBusyForSideEffects() bool {
 		}
 	}
 	return false
+}
+
+func (a *App) isEngineBusyForSideEffects() bool {
+	return a != nil && (a.isExtDraining() || a.isEngineBusyIgnoringExtDraining())
+}
+
+func (a *App) isEngineOrPhaseBusyForAgent() bool {
+	if a == nil {
+		return false
+	}
+	return a.isVerifyReadOnly() ||
+		a.effectivePhase() != phaseIdle ||
+		a.isEngineBusyIgnoringExtDraining()
+}
+
+func (a *App) canPumpCooperativeInline() bool {
+	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle {
+		return false
+	}
+	return !a.isEngineBusyForSideEffects()
 }
 
 // isEngineBusyForSideEffects is the single source of truth shared by both
@@ -775,9 +794,9 @@ func (a *App) snapshotWindowsForCursor(stack *[cursorWinStackCap]*Window) []*Win
 	return slices.Clone(a.windows)
 }
 
-func (a *App) flushDirtyCursors() {
+func (a *App) flushDirtyCursorsOnly() bool {
 	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle || a.isEngineBusyForSideEffects() {
-		return
+		return false
 	}
 	completed := false
 	defer func() {
@@ -813,6 +832,14 @@ func (a *App) flushDirtyCursors() {
 		}
 	}
 	completed = true
+	return true
+}
+
+func (a *App) flushDirtyCursors() {
+	if !a.flushDirtyCursorsOnly() {
+		return
+	}
+	a.notifyAllResolveWaitersIfIdle()
 }
 
 func (w *Window) finishInputDispatch(completed bool) {

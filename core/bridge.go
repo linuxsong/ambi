@@ -25,8 +25,9 @@ const (
 )
 
 type agentHookEntry struct {
-	id   uint64
-	hook corebridge.AgentHook
+	id                uint64
+	hook              corebridge.AgentHook
+	attachedCommitSeq uint64
 }
 
 var nextAgentHookID atomic.Uint64
@@ -332,11 +333,16 @@ func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach fun
 	a := h.app
 	id := nextAgentHookID.Add(1)
 	a.postMu.Lock()
-	if a.lifeState == appClosed {
+	if a.lifeState != appAlive {
 		a.postMu.Unlock()
 		return nil, errAppClosed
 	}
-	a.agentHooks = append(a.agentHooks, agentHookEntry{id: id, hook: hook})
+	a.agentHooks = append(a.agentHooks, agentHookEntry{
+		id:                id,
+		hook:              hook,
+		attachedCommitSeq: a.frameCommitSeq.Load(),
+	})
+	a.agentHookCount.Store(int32(len(a.agentHooks)))
 	a.postMu.Unlock()
 
 	var once sync.Once
@@ -348,6 +354,7 @@ func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach fun
 					copy(a.agentHooks[i:], a.agentHooks[i+1:])
 					a.agentHooks[len(a.agentHooks)-1] = agentHookEntry{}
 					a.agentHooks = a.agentHooks[:len(a.agentHooks)-1]
+					a.agentHookCount.Store(int32(len(a.agentHooks)))
 					break
 				}
 			}
@@ -684,9 +691,54 @@ func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
 	return merged
 }
 
-func (a *App) notifyResolveWaiters(w *Window) {
+func (a *App) hasPendingExternalPostsIgnoringCurrent() bool {
+	if a == nil {
+		return false
+	}
+	a.postMu.Lock()
+	defer a.postMu.Unlock()
+	if len(a.extPosts.queue) > 0 {
+		return true
+	}
+	if !a.extPosts.draining {
+		return false
+	}
+	for i := a.extPosts.drainHead; i < len(a.extPosts.drainBatch); i++ {
+		if !a.extPosts.drainBatch[i].isEmpty() {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) notifyAllResolveWaitersIfIdle() {
+	if a == nil || a.agentHookCount.Load() == 0 {
+		return
+	}
+	for _, w := range slices.Clone(a.windows) {
+		if w != nil && !w.closed {
+			a.notifyResolveWaitersIfIdle(w)
+		}
+	}
+}
+
+func (a *App) notifyResolveWaitersIfIdle(w *Window) {
+	if a == nil || w == nil || w.closed || a.agentHookCount.Load() == 0 {
+		return
+	}
+	quiescent := w.isQuiescentForAgent()
+	commitSeq := w.lastCommitSeq
+	hasNewCommit := commitSeq > w.lastNotifiedCommitSeq
+	if !quiescent && !hasNewCommit {
+		return
+	}
+	if hasNewCommit {
+		w.lastNotifiedCommitSeq = commitSeq
+	}
 	for _, entry := range a.snapshotHooks() {
-		entry.hook.OnResolveWaiters(w)
+		if quiescent || (hasNewCommit && commitSeq > entry.attachedCommitSeq) {
+			entry.hook.OnResolveWaiters(w)
+		}
 	}
 }
 
@@ -751,6 +803,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 	close(a.closedCh)
 	hooks := a.agentHooks
 	a.agentHooks = nil
+	a.agentHookCount.Store(0)
 	dropped := a.extractAllExternalPostsOnCloseLocked()
 	a.bindings = nil
 	a.actions = nil

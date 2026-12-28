@@ -130,21 +130,35 @@ type retireBatch struct {
 	clearedHover []NodeID
 }
 
+type inputDispatchFrame struct {
+	pointerID           PointerID
+	pointerType         PointerType
+	phase               PointerPhase
+	button              PointerButton
+	startCommitGen      uint64
+	startHideGen        uint64
+	aborted             bool
+	allowHiddenInactive bool
+}
+
 type inputRouter struct {
 	win *Window
 
-	dispatchDepth           int
-	commitGen               uint64
-	actionEpoch             uint64
-	activeActionEpoch       uint64
-	activePointerID         PointerID
-	activePointerType       PointerType
-	activePhase             PointerPhase
-	activeButton            PointerButton
-	activeStartCommitGen    uint64
-	activeStartHideGen      uint64
-	activeAborted           bool
-	escapeConsumedByOverlay bool
+	dispatchDepth             int
+	commitGen                 uint64
+	actionEpoch               uint64
+	activeActionEpoch         uint64
+	activePointerID           PointerID
+	activePointerType         PointerType
+	activePhase               PointerPhase
+	activeButton              PointerButton
+	activeStartCommitGen      uint64
+	activeStartHideGen        uint64
+	activeAborted             bool
+	activeAllowHiddenInactive bool
+	escapeConsumedByOverlay   bool
+	dispatchFrameBacking      [8]inputDispatchFrame
+	dispatchFrameStack        []inputDispatchFrame
 
 	pointers           []pointerSession
 	primaryTouchActive bool
@@ -190,7 +204,43 @@ func (r *inputRouter) wakeIfNeeded(needWake bool) {
 	}
 }
 
+func (r *inputRouter) pushActiveDispatchFrame() {
+	if r.dispatchFrameStack == nil {
+		r.dispatchFrameStack = r.dispatchFrameBacking[:0]
+	}
+	r.dispatchFrameStack = append(r.dispatchFrameStack, inputDispatchFrame{
+		pointerID:           r.activePointerID,
+		pointerType:         r.activePointerType,
+		phase:               r.activePhase,
+		button:              r.activeButton,
+		startCommitGen:      r.activeStartCommitGen,
+		startHideGen:        r.activeStartHideGen,
+		aborted:             r.activeAborted,
+		allowHiddenInactive: r.activeAllowHiddenInactive,
+	})
+}
+
+func (r *inputRouter) popActiveDispatchFrame() {
+	n := len(r.dispatchFrameStack)
+	if n == 0 {
+		return
+	}
+	f := r.dispatchFrameStack[n-1]
+	r.dispatchFrameStack = r.dispatchFrameStack[:n-1]
+	r.activePointerID = f.pointerID
+	r.activePointerType = f.pointerType
+	r.activePhase = f.phase
+	r.activeButton = f.button
+	r.activeStartCommitGen = f.startCommitGen
+	r.activeStartHideGen = f.startHideGen
+	r.activeAborted = f.aborted
+	r.activeAllowHiddenInactive = f.allowHiddenInactive
+}
+
 func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) {
+	if r.dispatchDepth > 0 {
+		r.pushActiveDispatchFrame()
+	}
 	r.dispatchDepth++
 	if r.win != nil && r.win.app != nil {
 		r.win.app.inputDispatchDepth++
@@ -209,6 +259,29 @@ func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase Po
 		r.activeStartHideGen = 0
 	}
 	r.activeAborted = false
+	r.activeAllowHiddenInactive = false
+}
+
+func (r *inputRouter) enterAgentDispatch() {
+	if r.dispatchDepth > 0 {
+		r.pushActiveDispatchFrame()
+	}
+	r.dispatchDepth++
+	if r.win != nil && r.win.app != nil {
+		r.win.app.inputDispatchDepth++
+	}
+	r.activePointerID = 0
+	r.activePointerType = PointerMouse
+	r.activePhase = 0
+	r.activeButton = PointerButtonNone
+	r.activeStartCommitGen = r.commitGen
+	if r.win != nil {
+		r.activeStartHideGen = r.win.hideGen
+	} else {
+		r.activeStartHideGen = 0
+	}
+	r.activeAborted = false
+	r.activeAllowHiddenInactive = true
 }
 
 func (r *inputRouter) leaveInputDispatch() {
@@ -218,6 +291,10 @@ func (r *inputRouter) leaveInputDispatch() {
 			r.win.app.inputDispatchDepth--
 		}
 	}
+	if r.dispatchDepth > 0 {
+		r.popActiveDispatchFrame()
+		return
+	}
 	if r.dispatchDepth == 0 {
 		r.activePointerID = 0
 		r.activePointerType = PointerMouse
@@ -226,17 +303,21 @@ func (r *inputRouter) leaveInputDispatch() {
 		r.activeStartCommitGen = 0
 		r.activeStartHideGen = 0
 		r.activeAborted = false
+		r.activeAllowHiddenInactive = false
+		if r.dispatchFrameStack != nil {
+			r.dispatchFrameStack = r.dispatchFrameStack[:0]
+		}
 	}
 }
 
 func (r *inputRouter) dismissDispatchAborted() bool {
-	return r == nil ||
-		r.win == nil ||
-		r.win.closed ||
-		r.win.hidden ||
-		!r.win.active ||
-		r.win.hideGen != r.activeStartHideGen ||
-		r.activeAborted
+	if r == nil || r.win == nil || r.win.closed {
+		return true
+	}
+	if !r.activeAllowHiddenInactive && (r.win.hidden || !r.win.active) {
+		return true
+	}
+	return r.win.hideGen != r.activeStartHideGen || r.activeAborted
 }
 
 func (r *inputRouter) dispatchRevoked() bool {

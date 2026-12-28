@@ -43,6 +43,7 @@ type Window struct {
 	closed          bool
 	headless        bool
 	hideGen         uint64
+	deactivateGen   uint64
 	onNeedsFrame    atomic.Pointer[func()]
 	input           inputRouter
 	cursor          windowCursorState
@@ -174,6 +175,7 @@ func (w *Window) setActive(active bool) {
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
 	if !active {
+		w.deactivateGen++
 		w.focus.pendingRovingActivate.invalidate()
 		w.bumpActiveEditPasteEpoch()
 		if w.focus.activeEdit.state != nil {

@@ -2231,6 +2231,7 @@ func buildFaultModalOverlayElement(bn *RenderNode, fm *faultModalState, contentF
 			restoreFocus:          fm.restoreFocus,
 			dismissOnOutsideClick: fm.dismissOnOutsideClick,
 			dismissOnEscape:       fm.dismissOnEscape,
+			dismissOnHidden:       fm.dismissOnHidden,
 			consumeOutsideClick:   true,
 			triggerRef:            fm.triggerRef,
 			triggerNode:           fm.triggerNode,

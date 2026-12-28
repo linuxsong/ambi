@@ -589,7 +589,7 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	if hasOwner {
 		return resolveCursorFromNode(t, t.arena.resolve(ownerID), false)
 	}
-	if _, ok := hitTestPresentedScrollbar(w.pipeline.render.presentedScrollbars(), w.input.cursorVisual.pos); ok {
+	if hit, ok := hitTestPresentedScrollbar(w.pipeline.render.presentedScrollbars(), w.input.cursorVisual.pos); ok && scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
 		return CursorDefault, true
 	}
 	hit := hitTestTree(t, w.input.cursorVisual.pos)

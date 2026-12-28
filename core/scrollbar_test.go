@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -2093,6 +2094,71 @@ func TestScrollbarIgnorePointerPassThroughAndDynamicToggle(t *testing.T) {
 		}
 		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 0 {
 			t.Fatalf("second IgnorePointer(ScrollView) left stale scrollbar axis: %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+	})
+
+	t.Run("ignore_pointer_without_frame_discrete_input_flushes_background_cursor", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			dispatch func(w *Window)
+		}{
+			{
+				name: "KeyDown",
+				dispatch: func(w *Window) {
+					w.sendKey(KeyEvent{Key: "a"})
+				},
+			},
+			{
+				name: "PointerDown+Up",
+				dispatch: func(w *Window) {
+					w.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
+					w.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 10))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := NewScrollController()
+				ignoreScroll := NewState(false)
+				hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+					var sv Element = ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+					}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build())
+					if ignoreScroll.Get(cx) {
+						sv = IgnorePointer(sv)
+					}
+					return Div().Style(NewStyle().Width(120).Height(120).Cursor(CursorPointer).Build()).Children(sv)
+				}), 150, 150, 1, nil)
+
+				fp := newFakeCursorPlat()
+				hc.win.plat = fp
+
+				// Hover visible scrollbar track: scrollbar steals cursor to CursorDefault.
+				hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 10))
+				hc.Frame()
+				if _, ok := hitTestPresentedScrollbar(hc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 10}); !ok {
+					t.Fatal("expected presented scrollbar hit at (95,10)")
+				}
+				if hc.win.cursor.committed != CursorDefault {
+					t.Fatalf("hovered scrollbar cursor = %v, want CursorDefault", hc.win.cursor.committed)
+				}
+
+				// Toggle IgnorePointer(true) WITHOUT calling Frame(), then dispatch discrete input.
+				// prepareDiscreteInput commits the logical tree while presentedScrollbars remains stale;
+				// resolveWindowCursor must check scrollbarAxisLiveForInteraction and flush CursorPointer.
+				fp.cursors = nil
+				ignoreScroll.Set(true)
+				tc.dispatch(hc.win)
+				if hc.win.cursor.committed != CursorPointer {
+					t.Fatalf("%s committed cursor = %v, want CursorPointer", tc.name, hc.win.cursor.committed)
+				}
+				if len(fp.cursors) == 0 || fp.cursors[len(fp.cursors)-1] != platform.CursorPointer {
+					t.Fatalf("%s platform SetCursor calls = %+v, want trailing CursorPointer", tc.name, fp.cursors)
+				}
+			})
 		}
 	})
 }

@@ -4922,3 +4922,82 @@ func TestNestedHiddenDismissTransferFromInactiveChildOverlay(t *testing.T) {
 		}
 	})
 }
+
+func TestTopologyBFaultModalDismissOnHidden(t *testing.T) {
+	t.Parallel()
+	// Verify normalizeFaultModalState clears dismissOnHidden when onDismiss is nil.
+	fm := faultModalState{
+		dismissOnOutsideClick: true,
+		dismissOnEscape:       true,
+		dismissOnHidden:       true,
+		onDismiss:             nil,
+	}
+	normalizeFaultModalState(&fm)
+	if fm.dismissOnOutsideClick || fm.dismissOnEscape || fm.dismissOnHidden {
+		t.Fatalf("normalizeFaultModalState did not clear dismiss flags when onDismiss==nil: %+v", fm)
+	}
+
+	trip := NewState(false)
+	hide := NewState(false)
+	dismissHits := 0
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  220,
+		Height: 160,
+		Root: Func(func(cx *Cx) Element {
+			return Div(
+				ErrorBoundary(
+					func(bcx *Cx) Element {
+						if trip.Get(bcx) {
+							panic("topology-b-hidden-dismiss")
+						}
+						return Overlay(OverlaySpec{
+							Modal:           true,
+							Scrim:           true,
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { dismissHits++ },
+							Content: func(*Cx) Element {
+								return Div().Style(NewStyle().Width(80).Height(40).Build())
+							},
+						})
+					},
+					func(error, func()) Element {
+						return Div().Style(NewStyle().Width(90).Height(50).Build())
+					},
+				),
+			).Style(NewStyle().Width(180).Height(120).Hidden(hide.Get(cx)).Build())
+		}),
+	})
+	defer hc.Close()
+
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("initial VerifyIncremental failed: %v", err)
+	}
+	// Trip ErrorBoundary to promote the modal into a Topology B fault modal.
+	trip.Set(true)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-trip VerifyIncremental failed: %v", err)
+	}
+	if dismissHits != 0 {
+		t.Fatalf("tripping boundary unexpectedly fired OnDismiss: %d", dismissHits)
+	}
+	if got := len(hc.win.pipeline.tree.overlays); got != 1 {
+		t.Fatalf("expected 1 active Topology B fault modal overlay, got %d", got)
+	}
+	// Hide ancestor -> Topology B fault modal must honor forwarded DismissOnHidden once.
+	hide.Set(true)
+	hc.Frame()
+	hc.Settle()
+	if dismissHits != 1 {
+		t.Fatalf("Topology B fault modal DismissOnHidden fired %d times, want 1", dismissHits)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-hide VerifyIncremental failed: %v", err)
+	}
+	// Repeated frame while still hidden must not fire OnDismiss again.
+	hc.Frame()
+	if dismissHits != 1 {
+		t.Fatalf("Topology B fault modal DismissOnHidden re-fired while hidden: %d", dismissHits)
+	}
+}

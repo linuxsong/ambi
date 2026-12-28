@@ -292,59 +292,59 @@ type appCloseBarrier struct {
 
 // App holds isolated per-application reactive scheduling and lifecycle phase state.
 type App struct {
-	thread                  threadGuard //nolint:unused // read under ambi_dev or race build tags.
-	phase                   framePhase
-	computedDepth           int
-	verifyCtx               *verifyReadContext
-	notifySeq               uint64
-	batchDepth              int
-	flushingSelDepth        int
-	postScheduled           bool
-	draining                bool
-	pendingOverflowWake     bool
-	panicUnwindDepth        int
-	inPostHook              bool
-	postHook                func()
-	postQueue               []func()
-	pendingEffects          []pendingReaction
-	pendingSel              []*selectorCore
-	errLedger               errorLedger
-	onError                 func(error)
-	pendingOnErrors         []error
-	pendingOnErrorDropped   int
-	inOnError               bool
-	stderrOut               io.Writer
-	bindings                []KeyBinding
-	actions                 *actionRegistry
-	actionHandlers          map[string]ActionHandler
-	theme                   *Theme
-	layoutDir               LayoutDirection
-	scrollbarAutoHide       bool
-	controlSize             ControlSize
-	controlSizeDep          sourceCore
-	componentStyles         *ComponentStyles
-	componentStylesDep      sourceCore
-	windows                 []*Window
-	offscreenRasterFactory  corebridge.OffscreenRasterizerFactory
-	windowRunDepth          int
-	inputDispatchDepth      int
-	frameTurnDepth          int
-	closeBarrier            appCloseBarrier
-	pendingImageUpdates     []pendingImageUpdate
-	postMu                  sync.Mutex
-	lifeState               appLifeState
-	closedCh                chan struct{}
-	extWakeCh               chan struct{}
-	drainableWinCount       int
-	extPosts                extPostState
-	agentHooks              []agentHookEntry
-	plat                    platform.Platform
-	clipboard               appClipboardState
-	sysOps                  atomic.Pointer[appSystemOps]
-	actBindGen              atomic.Uint64
-	uiGID                   atomic.Uint64
-	activeActionReportToken uint64
-	exclusivePhase          atomic.Uint32
+	thread                 threadGuard //nolint:unused // read under ambi_dev or race build tags.
+	phase                  framePhase
+	computedDepth          int
+	verifyCtx              *verifyReadContext
+	notifySeq              uint64
+	batchDepth             int
+	flushingSelDepth       int
+	postScheduled          bool
+	draining               bool
+	pendingOverflowWake    bool
+	panicUnwindDepth       int
+	inPostHook             bool
+	postHook               func()
+	postQueue              []func()
+	pendingEffects         []pendingReaction
+	pendingSel             []*selectorCore
+	errLedger              errorLedger
+	onError                func(error)
+	pendingOnErrors        []error
+	pendingOnErrorDropped  int
+	inOnError              bool
+	stderrOut              io.Writer
+	bindings               []KeyBinding
+	actions                *actionRegistry
+	actionHandlers         map[string]ActionHandler
+	theme                  *Theme
+	layoutDir              LayoutDirection
+	scrollbarAutoHide      bool
+	controlSize            ControlSize
+	controlSizeDep         sourceCore
+	componentStyles        *ComponentStyles
+	componentStylesDep     sourceCore
+	windows                []*Window
+	offscreenRasterFactory corebridge.OffscreenRasterizerFactory
+	windowRunDepth         int
+	inputDispatchDepth     int
+	frameTurnDepth         int
+	closeBarrier           appCloseBarrier
+	pendingImageUpdates    []pendingImageUpdate
+	postMu                 sync.Mutex
+	lifeState              appLifeState
+	closedCh               chan struct{}
+	extWakeCh              chan struct{}
+	drainableWinCount      int
+	extPosts               extPostState
+	agentHooks             []agentHookEntry
+	plat                   platform.Platform
+	clipboard              appClipboardState
+	sysOps                 atomic.Pointer[appSystemOps]
+	actBindGen             atomic.Uint64
+	uiGID                  atomic.Uint64
+	actionReportDepth      uint32
+	exclusivePhase         atomic.Uint32
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -1018,8 +1018,6 @@ func (a *App) drainPost() {
 	if a.panicUnwindDepth > 0 {
 		return
 	}
-	prevActionTok := a.pauseActionReportToken()
-	defer a.restoreActionReportToken(prevActionTok)
 	runDrain := func() {
 		prevPhase := a.phase
 		a.phase = phaseDraining

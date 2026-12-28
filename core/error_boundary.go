@@ -110,6 +110,7 @@ type faultModalState struct {
 	private               bool
 	dismissOnOutsideClick bool
 	dismissOnEscape       bool
+	dismissOnHidden       bool
 	triggerRef            *Ref
 	triggerNode           NodeID
 	onDismiss             func(*Cx)
@@ -126,6 +127,7 @@ func normalizeFaultModalState(fm *faultModalState) {
 	if fm.onDismiss == nil {
 		fm.dismissOnOutsideClick = false
 		fm.dismissOnEscape = false
+		fm.dismissOnHidden = false
 	}
 }
 

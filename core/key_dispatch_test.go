@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1525,7 +1526,7 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 			t.Fatalf("case 21c cross-window nested closed-window pre-reject OnError = %v", onErrs)
 		}
 
-		// Dead App closes inside handler: reported == false -> 0 OnError and no suppressedActionErr wrapper.
+		// Dead App closes inside handler: reported == false -> 0 OnError and unmodified err.
 		deadApp := NewApp()
 		var deadErrs []error
 		deadApp.OnError(func(err error) { deadErrs = append(deadErrs, err) })
@@ -1561,21 +1562,22 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		hcLiveB.Close()
 		liveB.closeApp()
 
-		// 23. Outer top-level Cx.Dispatch (prevToken == 0) must unwrap matching suppressedActionErr
-		// so callers never observe the unexported internal wrapper type.
+		// 23. Outer and nested Cx.Dispatch must return original error values unmodified
+		// (never wrapped in an internal suppression shell), including wrapped and joined chains,
+		// uncomparable custom error types, and nested OnError closing the App without reviving app.actions.
 		resetObs()
 		gotNestedFail := cx.Dispatch(actOuter.With(func(c *Cx) error { return c.Dispatch(actInnerFail) }))
 		if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) {
 			t.Fatalf("case 23a nested fail OnError = %v, want [innerFailErr]", onErrs)
 		}
-		if _, leaked := any(gotNestedFail).(suppressedActionErr); leaked || any(gotNestedFail) != any(innerFailErr) {
-			t.Fatalf("case 23a leaked suppressedActionErr or altered error: got %#v, want %#v", gotNestedFail, innerFailErr)
+		if any(gotNestedFail) != any(innerFailErr) {
+			t.Fatalf("case 23a altered error identity: got %#v, want %#v", gotNestedFail, innerFailErr)
 		}
 		resetObs()
 		gotDeepFail := cx.Dispatch(actOuter.With(func(c *Cx) error {
 			return c.Dispatch(actOuter.With(func(c2 *Cx) error { return c2.Dispatch(actInnerFail) }))
 		}))
-		if _, leaked := any(gotDeepFail).(suppressedActionErr); len(onErrs) != 1 || leaked || any(gotDeepFail) != any(innerFailErr) {
+		if len(onErrs) != 1 || any(gotDeepFail) != any(innerFailErr) {
 			t.Fatalf("case 23b 3-level nested fail: onErrs=%v got=%#v", onErrs, gotDeepFail)
 		}
 		resetObs()
@@ -1583,9 +1585,102 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
 			t.Fatalf("case 23c nested invalid: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
 		}
-		if _, leaked := any(gotNestedInv).(suppressedActionErr); leaked || !errors.Is(gotNestedInv, ErrInvalidInput) {
-			t.Fatalf("case 23c leaked suppressedActionErr on invalid pass-through: got %#v", gotNestedInv)
+		if !errors.Is(gotNestedInv, ErrInvalidInput) || any(errors.Unwrap(gotNestedInv)) != any(ErrInvalidInput) {
+			t.Fatalf("case 23c altered invalid error chain: got %#v", gotNestedInv)
 		}
+		// 23d. fmt.Errorf("wrap: %w", innerErr) preserves exact raw chain and does not double-report.
+		resetObs()
+		var wrappedInner error
+		gotWrapped := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			wrappedInner = fmt.Errorf("wrap: %w", c.Dispatch(actInnerFail))
+			return wrappedInner
+		}))
+		if len(onErrs) != 1 || any(onErrs[0]) != any(innerFailErr) {
+			t.Fatalf("case 23d wrapped inner OnError = %v, want [innerFailErr]", onErrs)
+		}
+		if any(gotWrapped) != any(wrappedInner) || any(errors.Unwrap(gotWrapped)) != any(innerFailErr) {
+			t.Fatalf("case 23d altered wrapped chain: got=%#v unwrap=%#v", gotWrapped, errors.Unwrap(gotWrapped))
+		}
+		// 23e. errors.Join(innerErr, otherErr) preserves exact joined error and reports only otherErr in outer.
+		resetObs()
+		var joinedInner error
+		gotJoined := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			joinedInner = errors.Join(c.Dispatch(actInnerFail), persistErr)
+			return joinedInner
+		}))
+		if len(onErrs) != 2 || any(onErrs[0]) != any(innerFailErr) || any(onErrs[1]) != any(persistErr) {
+			t.Fatalf("case 23e joined inner OnError = %v, want [innerFailErr, persistErr]", onErrs)
+		}
+		if any(gotJoined) != any(joinedInner) {
+			t.Fatalf("case 23e altered joined error identity: got=%#v want=%#v", gotJoined, joinedInner)
+		}
+		// 23f. Nested pruned multi-error records both err and reportErr so outer returning either never double-reports.
+		resetObs()
+		gotPrunedNested := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return c.Dispatch(actOuter.With(func(c2 *Cx) error {
+				return errors.Join(c2.Dispatch(actInnerFail), persistErr)
+			}))
+		}))
+		if len(onErrs) != 2 || any(onErrs[0]) != any(innerFailErr) || any(onErrs[1]) != any(persistErr) {
+			t.Fatalf("case 23f nested pruned multi OnError = %v, want [innerFailErr, persistErr]", onErrs)
+		}
+		if !errors.Is(gotPrunedNested, innerFailErr) || !errors.Is(gotPrunedNested, persistErr) {
+			t.Fatalf("case 23f lost errors in returned join: %#v", gotPrunedNested)
+		}
+		// 23g. Uncomparable custom error types (direct slice error and value struct wrapping slice error)
+		// deduplicate safely via reflect.DeepEqual without panicking, while distinct siblings still report.
+		actSliceFail := NewAction("e.sliceFail", Mutate)
+		app.On(actSliceFail.Handle(func(*Cx) error { return dispatchSliceErr{"a", "b"} }))
+		resetObs()
+		gotUncomp := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return errors.Join(fmt.Errorf("wrap-slice: %w", c.Dispatch(actSliceFail)), dispatchSliceErr{"a", "c"})
+		}))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 23g uncomparable dedup OnError len = %d (%v), want 2", len(onErrs), onErrs)
+		}
+		if !reflect.DeepEqual(onErrs[0], dispatchSliceErr{"a", "b"}) || !reflect.DeepEqual(onErrs[1], dispatchSliceErr{"a", "c"}) {
+			t.Fatalf("case 23g uncomparable OnError = %#v", onErrs)
+		}
+		if gotUncomp == nil {
+			t.Fatal("case 23g expected non-nil joined uncomparable error")
+		}
+		actBoxSliceFail := NewAction("e.boxSliceFail", Mutate)
+		app.On(actBoxSliceFail.Handle(func(*Cx) error { return validationWrapErr{cause: dispatchSliceErr{"x"}} }))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return fmt.Errorf("wrap-box: %w", c.Dispatch(actBoxSliceFail))
+		}))
+		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
+			t.Fatalf("case 23g boxed uncomparable invalid: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
+		}
+		// 23h. Closing App inside OnError during a nested dispatch must not revive app.actions.
+		closeInOnErrApp := NewApp()
+		closeInOnErrCount := 0
+		closeInOnErrApp.OnError(func(error) {
+			closeInOnErrCount++
+			closeInOnErrApp.closeApp()
+		})
+		closeInOnErrApp.On(actInnerFail.Handle(func(*Cx) error { return innerFailErr }))
+		closeInOnErrApp.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+		hcCloseInOnErr := newTestHeadless(t, corebridge.HeadlessConfig{App: closeInOnErrApp, Width: 80, Height: 80, Root: Div()})
+		gotCloseInOnErr := (&Cx{app: closeInOnErrApp, win: hcCloseInOnErr.win}).Dispatch(actOuter.With(func(c *Cx) error {
+			return c.Dispatch(actInnerFail)
+		}))
+		if closeInOnErrCount != 1 || closeInOnErrApp.actions != nil || any(gotCloseInOnErr) != any(innerFailErr) {
+			t.Fatalf("case 23h closeApp in nested OnError: count=%d actions=%v err=%#v", closeInOnErrCount, closeInOnErrApp.actions, gotCloseInOnErr)
+		}
+		hcCloseInOnErr.Close()
+		// 23i. Top-level Dispatch on a fresh App with app.actions == nil leaves app.actions == nil.
+		freshApp := NewApp()
+		var freshErrs []error
+		freshApp.OnError(func(err error) { freshErrs = append(freshErrs, err) })
+		hcFresh := newTestHeadless(t, corebridge.HeadlessConfig{App: freshApp, Width: 80, Height: 80, Root: Div()})
+		gotFresh := (&Cx{app: freshApp, win: hcFresh.win}).Dispatch(actInnerFail)
+		if nh, ok := any(gotFresh).(ErrNoHandler); !ok || nh.Action != actInnerFail.Name() || len(freshErrs) != 1 || freshApp.actions != nil {
+			t.Fatalf("case 23i fresh nil-actions Dispatch: err=%#v onErrs=%v actions=%v", gotFresh, freshErrs, freshApp.actions)
+		}
+		hcFresh.Close()
+		freshApp.closeApp()
 	})
 
 	t.Run("Ref_Activate_full_matrix", func(t *testing.T) {
@@ -1717,6 +1812,18 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 			t.Fatalf("post-onClick hideGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
 		}
 
+		// 2b) Deactivate->reactivate cycle inside onClick bumps deactivateGen while staying visible+active:
+		// must suppress trailing actionCall even when dispatchDepth == 0.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			hc1.win.setActive(false)
+			hc1.win.setActive(true)
+		}
+		dynRef.Activate(cx1)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick deactivateGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
 		// 3) Synchronous frame commit inside onClick bumps commitGen and excludes focus: must suppress trailing actionCall.
 		beforeClick, beforeAct = clickHits, actionHits
 		dynOnClickHook = func(*Cx) {
@@ -1834,7 +1941,7 @@ func TestOnErrorReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
 	closedCx := &Cx{app: app, win: hcClosed.win}
 
 	var onErrs []error
-	var gotPlain, gotNested, gotClosed error
+	var gotPlain, gotNested, gotClosed, gotSameSentinel error
 	ranReentrant := false
 	app.OnError(func(err error) {
 		onErrs = append(onErrs, err)
@@ -1842,6 +1949,7 @@ func TestOnErrorReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
 			return
 		}
 		ranReentrant = true
+		gotSameSentinel = liveCx.Dispatch(actOuterTrigger)
 		gotPlain = liveCx.Dispatch(actReentFail)
 		gotNested = liveCx.Dispatch(actReentOuter.With(func(c *Cx) error {
 			return c.Dispatch(actReentInner)
@@ -1849,34 +1957,57 @@ func TestOnErrorReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
 		gotClosed = closedCx.Dispatch(actReentFail)
 	})
 
-	gotTrigger := liveCx.Dispatch(actOuterTrigger)
+	// Run inside a nested dispatch so app.actions is non-nil on entry to flushPendingOnErrors
+	// AND verify OnError's dispatches neither suppress same-sentinel nor pollute the enclosing stack.
+	gotTrigger := liveCx.Dispatch(actReentOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actOuterTrigger)
+		return outerFailErr
+	}))
 	if any(gotTrigger) != any(outerFailErr) {
 		t.Fatalf("outer trigger err = %#v, want %#v", gotTrigger, outerFailErr)
 	}
-	if _, leaked := any(gotPlain).(suppressedActionErr); leaked || any(gotPlain) != any(reentFailErr) {
-		t.Fatalf("OnError reentrant plain Dispatch leaked wrapper or altered err: %#v", gotPlain)
+	if any(gotSameSentinel) != any(outerFailErr) {
+		t.Fatalf("OnError reentrant same-sentinel Dispatch altered err: %#v", gotSameSentinel)
 	}
-	if _, leaked := any(gotNested).(suppressedActionErr); leaked || any(gotNested) != any(reentInnerErr) {
-		t.Fatalf("OnError reentrant nested Dispatch leaked wrapper or altered err: %#v", gotNested)
+	if any(gotPlain) != any(reentFailErr) {
+		t.Fatalf("OnError reentrant plain Dispatch altered err: %#v", gotPlain)
 	}
-	if _, leaked := any(gotClosed).(suppressedActionErr); leaked || !errors.Is(gotClosed, context.Canceled) {
-		t.Fatalf("OnError reentrant closed-window Dispatch leaked wrapper or altered err: %#v", gotClosed)
+	if any(gotNested) != any(reentInnerErr) {
+		t.Fatalf("OnError reentrant nested Dispatch altered err: %#v", gotNested)
 	}
-	if len(onErrs) != 4 {
-		t.Fatalf("OnError count = %d (%v), want 4", len(onErrs), onErrs)
+	if !errors.Is(gotClosed, context.Canceled) || any(gotClosed) != any(context.Canceled) {
+		t.Fatalf("OnError reentrant closed-window Dispatch altered err: %#v", gotClosed)
 	}
-	if !errors.Is(onErrs[0], outerFailErr) || !errors.Is(onErrs[1], reentFailErr) || !errors.Is(onErrs[2], reentInnerErr) || !errors.Is(onErrs[3], context.Canceled) {
+	if len(onErrs) != 5 {
+		t.Fatalf("OnError count = %d (%v), want 5", len(onErrs), onErrs)
+	}
+	if any(onErrs[0]) != any(outerFailErr) || any(onErrs[1]) != any(outerFailErr) || any(onErrs[2]) != any(reentFailErr) || any(onErrs[3]) != any(reentInnerErr) || any(onErrs[4]) != any(context.Canceled) {
 		t.Fatalf("unexpected OnError sequence: %v", onErrs)
+	}
+
+	// Verify OnError isolation when outer dispatch also returns a sentinel that OnError dispatched independently:
+	// OnError's reportedErrs must be truncated on scope exit so the outer dispatch still reports its own error.
+	onErrs = nil
+	ranIsolated := false
+	app.OnError(func(err error) {
+		onErrs = append(onErrs, err)
+		if ranIsolated {
+			return
+		}
+		ranIsolated = true
+		_ = liveCx.Dispatch(actReentFail)
+	})
+	_ = liveCx.Dispatch(actReentOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actOuterTrigger)
+		return reentFailErr
+	}))
+	if len(onErrs) != 3 || any(onErrs[0]) != any(outerFailErr) || any(onErrs[1]) != any(reentFailErr) || any(onErrs[2]) != any(reentFailErr) {
+		t.Fatalf("OnError scope leaked into enclosing dispatch stack: onErrs=%v, want [outerFail, reentFail, reentFail]", onErrs)
 	}
 }
 
 func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
 	t.Parallel()
-
-	if got := (*App)(nil).pauseActionReportToken(); got != 0 {
-		t.Fatalf("nil App pauseActionReportToken = %d, want 0", got)
-	}
-	(*App)(nil).restoreActionReportToken(99)
 
 	outerFailErr := errors.New("ra-outer-fail")
 	reentFailErr := errors.New("ra-reent-fail")
@@ -1891,20 +2022,43 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 
 	app := NewApp()
 	btnRef := NewRef()
+	capRef := NewRef()
+	keyRef := NewRef()
 	showMount := NewState(false)
+	hideOv := NewState(false)
 
 	var gotPlain, gotNested, gotClosed, gotNoHandler error
 	var semPlain, semNoHandler error
 	var postPlain, postNoHandler error
 	var mountPlain, mountNoHandler error
+	var winRunPlain, winRunNoHandler error
+	var clipPlain, clipNoHandler error
+	var effPlain, effNoHandler error
+	var lostPlain, lostNoHandler error
+	var hiddenOvPlain, hiddenOvNoHandler error
+	var winPostPlain, winPostNoHandler error
+	var afterPlain, afterNoHandler error
+	var keyPlain, keyNoHandler error
+	var queuedSemPlain, queuedSemNoHandler error
+	var capHandle CaptureHandle
+	var effHandle EffectHandle
+	var queuedSemPhase bool
 	var liveCx, closedCx *Cx
 	var hcLive *headlessCore
+
+	unsubClip := app.OnClipboardChange(func(DataFormat) {
+		clipPlain = liveCx.Dispatch(actReentFail)
+		clipNoHandler = liveCx.Dispatch(actUnbound)
+	})
+	defer unsubClip()
 
 	app.On(actOuterInnerFail.Handle(func(*Cx) error { return outerFailErr }))
 	app.On(actReentFail.Handle(func(*Cx) error { return reentFailErr }))
 	app.On(actReentInner.Handle(func(*Cx) error { return reentInnerErr }))
 	app.On(actReentOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
 	app.On(actOuterTrigger.Handle(func(c *Cx) error {
+		// Drain pre-queued DismissOnHidden via !needFrame Frame() path first so postEvents is clear.
+		hcLive.Frame()
 		btnRef.Activate(c)
 		if !hcLive.win.performSemanticAction("sem-btn", "activate", "") {
 			t.Error("expected performSemanticAction to execute synchronously")
@@ -1914,6 +2068,39 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 			postNoHandler = liveCx.Dispatch(actUnbound)
 		})
 		app.drainPost()
+		if !hcLive.win.Run(func(rcx *Cx) {
+			winRunPlain = rcx.Dispatch(actReentFail)
+			winRunNoHandler = rcx.Dispatch(actUnbound)
+		}) {
+			t.Error("expected Window.Run to execute synchronously")
+		}
+		if err := c.WriteClipboard(TextPackage("ambi-r7")); err != nil {
+			t.Errorf("WriteClipboard failed: %v", err)
+		}
+		effHandle.Dispose()
+		c.ReleasePointer(capHandle)
+		if !hcLive.win.Post(func(pcx *Cx) {
+			winPostPlain = pcx.Dispatch(actReentFail)
+			winPostNoHandler = pcx.Dispatch(actUnbound)
+		}) {
+			t.Error("expected Window.Post to enqueue")
+		}
+		hcLive.Frame()
+		c.After(0, func(tcx *Cx) {
+			afterPlain = tcx.Dispatch(actReentFail)
+			afterNoHandler = tcx.Dispatch(actUnbound)
+		})
+		hcLive.Frame()
+		hcLive.win.sendKey(KeyEvent{Key: "x"})
+		// Drain queued inputKindSemantic via drainPendingInputsAtSafeExit.
+		queuedSemPhase = true
+		hcLive.win.input.dispatchDepth++
+		if hcLive.win.performSemanticAction("sem-btn", "activate", "") {
+			t.Error("expected performSemanticAction under dispatchDepth>0 to enqueue")
+		}
+		hcLive.win.input.dispatchDepth--
+		hcLive.win.drainPendingInputsAtSafeExit()
+		queuedSemPhase = false
 		showMount.Set(true)
 		hcLive.Frame()
 		return c.Dispatch(actOuterInnerFail)
@@ -1922,7 +2109,7 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 	hcLive = newTestHeadless(t, corebridge.HeadlessConfig{
 		App:    app,
 		Width:  160,
-		Height: 100,
+		Height: 160,
 		Root: Func(func(cx *Cx) Element {
 			var mounted Element
 			if showMount.Get(cx) {
@@ -1946,11 +2133,55 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 				}).Style(NewStyle().Width(60).Height(20).Build()),
 				WithSemantics(
 					NewSemantics().Role(RoleButton).OnActivate(func(scx *Cx) {
+						if queuedSemPhase {
+							queuedSemPlain = scx.Dispatch(actReentFail)
+							queuedSemNoHandler = scx.Dispatch(actUnbound)
+							return
+						}
 						semPlain = scx.Dispatch(actReentFail)
 						semNoHandler = scx.Dispatch(actUnbound)
 					}).Build(),
 					Div().ID("sem-btn").Style(NewStyle().Width(60).Height(20).Build()),
 				),
+				Div().Ref(capRef).Style(NewStyle().Width(60).Height(20).Build()).OnPointer(func(pcx *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						capHandle = pcx.CapturePointer(capRef.NodeID(), ev.PointerID, func(lcx *Cx) {
+							lostPlain = lcx.Dispatch(actReentFail)
+							lostNoHandler = lcx.Dispatch(actUnbound)
+						})
+					}
+					return true
+				}),
+				Div().Ref(keyRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()).OnKeyDown(func(kcx *Cx, ev KeyEvent) bool {
+					if ev.Key == "x" {
+						keyPlain = kcx.Dispatch(actReentFail)
+						keyNoHandler = kcx.Dispatch(actUnbound)
+						return true
+					}
+					return false
+				}),
+				Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss: func(dcx *Cx) {
+							hiddenOvPlain = dcx.Dispatch(actReentFail)
+							hiddenOvNoHandler = dcx.Dispatch(actUnbound)
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(20).Height(20).Build())
+						},
+					}),
+				).Style(NewStyle().Width(60).Height(20).Hidden(hideOv.Get(cx)).Build()),
+				Mount(func(ic *InitContext) *mountHookComp {
+					effHandle = Effect(ic, func(*Cx) func() {
+						return func() {
+							effPlain = liveCx.Dispatch(actReentFail)
+							effNoHandler = liveCx.Dispatch(actUnbound)
+						}
+					})
+					return &mountHookComp{}
+				}),
 				mounted,
 			)
 		}),
@@ -1963,27 +2194,42 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 	liveCx = &Cx{app: app, win: hcLive.win}
 	closedCx = &Cx{app: app, win: hcClosed.win}
 
+	// Prepare pointer capture, focused key target, disposable effect, and queued !needFrame DismissOnHidden.
+	capNode := hcLive.win.pipeline.tree.arena.resolve(capRef.NodeID())
+	capPt := Point{X: capNode.bounds.X + capNode.bounds.Width/2, Y: capNode.bounds.Y + capNode.bounds.Height/2}
+	hcLive.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: capPt})
+	if !capHandle.Valid() {
+		t.Fatal("expected valid CaptureHandle before ReleasePointer test")
+	}
+	keyRef.Focus(liveCx)
+	hcLive.Settle()
+	hcLive.win.input.dispatchDepth++
+	hideOv.Set(true)
+	hcLive.Frame()
+	hcLive.win.input.dispatchDepth--
+	if hcLive.win.pipeline.hasFrameWork() || !hcLive.win.pipeline.lifecycle.hasPostEvents() {
+		t.Fatalf("expected !needFrame with queued DismissOnHidden postEvent: frameWork=%v postEvents=%v",
+			hcLive.win.pipeline.hasFrameWork(), hcLive.win.pipeline.lifecycle.hasPostEvents())
+	}
+
 	var onErrs []error
 	app.OnError(func(err error) {
 		onErrs = append(onErrs, err)
 	})
 
 	gotTrigger := liveCx.Dispatch(actOuterTrigger)
-	if _, leaked := any(gotTrigger).(suppressedActionErr); leaked || any(gotTrigger) != any(outerFailErr) {
+	if any(gotTrigger) != any(outerFailErr) {
 		t.Fatalf("outer trigger err = %#v, want %#v", gotTrigger, outerFailErr)
 	}
 
 	checkPlain := func(label string, err error) {
 		t.Helper()
-		if _, leaked := any(err).(suppressedActionErr); leaked || any(err) != any(reentFailErr) {
-			t.Fatalf("%s plain Dispatch leaked wrapper or altered err: %#v", label, err)
+		if any(err) != any(reentFailErr) {
+			t.Fatalf("%s plain Dispatch altered err identity: %#v", label, err)
 		}
 	}
 	checkNoHandler := func(label string, err error) {
 		t.Helper()
-		if _, leaked := any(err).(suppressedActionErr); leaked {
-			t.Fatalf("%s ErrNoHandler Dispatch leaked suppressedActionErr: %#v", label, err)
-		}
 		nh, ok := any(err).(ErrNoHandler)
 		if !ok || nh.Action != actUnbound.Name() {
 			t.Fatalf("%s ErrNoHandler type assertion failed: got %#v", label, err)
@@ -1991,11 +2237,11 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 	}
 
 	checkPlain("Ref.Activate", gotPlain)
-	if _, leaked := any(gotNested).(suppressedActionErr); leaked || any(gotNested) != any(reentInnerErr) {
-		t.Fatalf("Ref.Activate nested Dispatch leaked wrapper or altered err: %#v", gotNested)
+	if any(gotNested) != any(reentInnerErr) {
+		t.Fatalf("Ref.Activate nested Dispatch altered err identity: %#v", gotNested)
 	}
-	if _, leaked := any(gotClosed).(suppressedActionErr); leaked || !errors.Is(gotClosed, context.Canceled) {
-		t.Fatalf("Ref.Activate closed-window Dispatch leaked wrapper or altered err: %#v", gotClosed)
+	if any(gotClosed) != any(context.Canceled) {
+		t.Fatalf("Ref.Activate closed-window Dispatch altered err identity: %#v", gotClosed)
 	}
 	checkNoHandler("Ref.Activate", gotNoHandler)
 
@@ -2003,14 +2249,32 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 	checkNoHandler("performSemanticAction", semNoHandler)
 	checkPlain("drainPost", postPlain)
 	checkNoHandler("drainPost", postNoHandler)
+	checkPlain("Window.Run", winRunPlain)
+	checkNoHandler("Window.Run", winRunNoHandler)
+	checkPlain("OnClipboardChange", clipPlain)
+	checkNoHandler("OnClipboardChange", clipNoHandler)
+	checkPlain("EffectHandle.Dispose", effPlain)
+	checkNoHandler("EffectHandle.Dispose", effNoHandler)
+	checkPlain("ReleasePointer.onLost", lostPlain)
+	checkNoHandler("ReleasePointer.onLost", lostNoHandler)
+	checkPlain("DismissOnHidden(!needFrame)", hiddenOvPlain)
+	checkNoHandler("DismissOnHidden(!needFrame)", hiddenOvNoHandler)
+	checkPlain("Window.Post+Frame", winPostPlain)
+	checkNoHandler("Window.Post+Frame", winPostNoHandler)
+	checkPlain("Cx.After+Frame", afterPlain)
+	checkNoHandler("Cx.After+Frame", afterNoHandler)
+	checkPlain("SendKey", keyPlain)
+	checkNoHandler("SendKey", keyNoHandler)
+	checkPlain("drainPendingInputs(semantic)", queuedSemPlain)
+	checkNoHandler("drainPendingInputs(semantic)", queuedSemNoHandler)
 	checkPlain("drainCommitLifecycle", mountPlain)
 	checkNoHandler("drainCommitLifecycle", mountNoHandler)
 
-	// 4 from Ref.Activate + 2 from performSemanticAction + 2 from drainPost + 2 from drainCommitLifecycle + 1 outer deduplicated = 11.
-	if len(onErrs) != 11 {
-		t.Fatalf("OnError count = %d (%v), want 11", len(onErrs), onErrs)
+	// 4 (Ref.Activate) + 12*2 (all sync void callbacks) + 1 outer deduplicated = 29.
+	if len(onErrs) != 29 {
+		t.Fatalf("OnError count = %d (%v), want 29", len(onErrs), onErrs)
 	}
-	if !errors.Is(onErrs[len(onErrs)-1], outerFailErr) {
+	if any(onErrs[len(onErrs)-1]) != any(outerFailErr) {
 		t.Fatalf("last OnError = %v, want outerFailErr", onErrs[len(onErrs)-1])
 	}
 }

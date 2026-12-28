@@ -2913,6 +2913,7 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 			mf.private != rf.private ||
 			mf.dismissOnOutsideClick != rf.dismissOnOutsideClick ||
 			mf.dismissOnEscape != rf.dismissOnEscape ||
+			mf.dismissOnHidden != rf.dismissOnHidden ||
 			mf.triggerRef != rf.triggerRef ||
 			mf.triggerNode != rf.triggerNode ||
 			(mf.onDismiss != nil) != (rf.onDismiss != nil) ||

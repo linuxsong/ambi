@@ -363,16 +363,16 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if !ok {
 		t.Fatal("App.sysOps field not found")
 	}
-	tokField, ok := appType.FieldByName("activeActionReportToken")
+	depthField, ok := appType.FieldByName("actionReportDepth")
 	if !ok {
-		t.Fatal("App.activeActionReportToken field not found")
+		t.Fatal("App.actionReportDepth field not found")
 	}
 	wantAppPtrData := sysOpsField.Offset + sysOpsField.Type.Size()
 	if got := typePtrData(appType); got != wantAppPtrData {
 		t.Fatalf("ptrdata(App) = %d, want %d (sysOps end; scalar fields must remain in tail)", got, wantAppPtrData)
 	}
-	if tokField.Offset < wantAppPtrData {
-		t.Fatalf("App.activeActionReportToken offset %d < ptrdata %d; must remain in pointer-free tail", tokField.Offset, wantAppPtrData)
+	if depthField.Offset < wantAppPtrData {
+		t.Fatalf("App.actionReportDepth offset %d < ptrdata %d; must remain in pointer-free tail", depthField.Offset, wantAppPtrData)
 	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)

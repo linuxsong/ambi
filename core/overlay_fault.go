@@ -471,6 +471,7 @@ func (c *faultModalCollector) addOverlay(ovNode *RenderNode, tier uint8, extraPr
 			private:               priv,
 			dismissOnOutsideClick: ov.spec.dismissOnOutsideClick,
 			dismissOnEscape:       ov.spec.dismissOnEscape,
+			dismissOnHidden:       ov.spec.dismissOnHidden,
 			triggerRef:            ov.spec.triggerRef,
 			triggerNode:           ov.spec.triggerNode,
 			onDismiss:             ov.spec.onDismiss,

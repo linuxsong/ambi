@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
-	"sync/atomic"
 )
 
 var (
@@ -124,11 +124,12 @@ func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible
 	return !requireFocusEligible || n.flags&flagFocusExcluded == 0
 }
 
-func (r *inputRouter) activationStillValid(startHideGen, startCommitGen uint64) bool {
+func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
 	return !r.inActiveDispatchRevoked() &&
 		r.win.isVisibleActive() &&
 		r.win.actionDispatchReady() &&
 		r.win.hideGen == startHideGen &&
+		r.win.deactivateGen == startDeactivateGen &&
 		r.commitGen == startCommitGen
 }
 
@@ -140,18 +141,16 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
 		return
 	}
-	app := r.win.app
-	prevActionTok := app.pauseActionReportToken()
-	defer app.restoreActionReportToken(prevActionTok)
 	targetID := target.id
 	onClick := target.cold.interact.onClick
 	call := target.cold.interact.actionCall
 	startHideGen := r.win.hideGen
+	startDeactivateGen := r.win.deactivateGen
 	startCommitGen := r.commitGen
 	if onClick != nil {
 		r.withNodeEventCx(t, target, onClick)
 	}
-	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startCommitGen) {
+	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startDeactivateGen, startCommitGen) {
 		return
 	}
 	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
@@ -739,16 +738,27 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 	return false, ErrNoHandler{Action: meta.name}
 }
 
-var nextActionReportToken atomic.Uint64
-
-type suppressedActionErr struct {
-	err   error
-	token uint64 // always non-zero: token of the App dispatch stack that already reported err
+// errMatchesRecorded reports whether err matches any error already recorded in
+// the active lexical action-report slice. Uses reflect.Value.Comparable before
+// direct interface equality so dynamic uncomparable values (including structs
+// holding slice/map/func interface fields) never panic and fall back safely to
+// reflect.DeepEqual.
+func errMatchesRecorded(err error, recorded []error) bool {
+	vErr := reflect.ValueOf(err)
+	errComparable := vErr.Comparable()
+	for _, rec := range recorded {
+		if errComparable {
+			if any(err) == any(rec) {
+				return true
+			}
+			continue
+		}
+		if reflect.TypeOf(rec) == vErr.Type() && reflect.DeepEqual(any(err), any(rec)) {
+			return true
+		}
+	}
+	return false
 }
-
-func (e suppressedActionErr) Error() string                 { return e.err.Error() }
-func (e suppressedActionErr) Unwrap() error                 { return e.err }
-func (e suppressedActionErr) suppressedActionToken() uint64 { return e.token }
 
 // isNodeInvalidInput checks a single node's direct shallow match against
 // ErrInvalidInput. Uses any(...) == any(...) to avoid errorlint while safely
@@ -785,42 +795,26 @@ func singleChainIsInvalidInput(head error) bool {
 // unwrapSingleErrorChain iteratively descends arbitrary-depth single-wrapper
 // chains in two stack-safe passes:
 //
-//	Pass 1 detects active/stale tokens and whether the chain reaches a multi-error
-//	node (Unwrap() []error). Any multi-error node or wrapper ancestor above a
-//	multi-error descendant NEVER invokes Is(ErrInvalidInput) before descending
-//	so sibling business errors are preserved.
+//	Pass 1 checks whether any node in the chain matches an already-reported error
+//	in recorded and whether the chain reaches a multi-error node (Unwrap() []error).
+//	Any multi-error node or wrapper ancestor above a multi-error descendant NEVER
+//	invokes Is(ErrInvalidInput) before descending so sibling business errors are
+//	preserved.
 //	Pass 2 runs ONLY when the chain has no multi-error descendant, delegating to
-//	singleChainIsInvalidInput(cleanHead).
+//	singleChainIsInvalidInput(err).
 type unwrappedErrChain struct {
-	cleanHead     error
-	terminal      error
-	suppressed    bool
-	invalid       bool
-	strippedStale bool
+	terminal   error
+	suppressed bool
+	invalid    bool
 }
 
-func unwrapSingleErrorChain(err error, activeToken uint64) unwrappedErrChain {
+func unwrapSingleErrorChain(err error, recorded []error) unwrappedErrChain {
 	cur := err
-	cleanHead := err
 	var terminal error
-	headPinned := false
 	hasMultiDescendant := false
-	strippedStale := false
-	for cur != nil {
-		if tokErr, ok := cur.(interface{ suppressedActionToken() uint64 }); ok {
-			if tokErr.suppressedActionToken() == activeToken {
-				return unwrappedErrChain{suppressed: true, strippedStale: true}
-			}
-			cur = errors.Unwrap(cur)
-			if !headPinned {
-				cleanHead = cur
-				strippedStale = true
-			}
-			continue
-		}
-		if !headPinned {
-			cleanHead = cur
-			headPinned = true
+	for {
+		if len(recorded) > 0 && errMatchesRecorded(cur, recorded) {
+			return unwrappedErrChain{suppressed: true}
 		}
 		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
 			hasMultiDescendant = true
@@ -840,12 +834,12 @@ func unwrapSingleErrorChain(err error, activeToken uint64) unwrappedErrChain {
 		cur = inner
 	}
 	if hasMultiDescendant {
-		return unwrappedErrChain{cleanHead: cleanHead, terminal: terminal, strippedStale: strippedStale}
+		return unwrappedErrChain{terminal: terminal}
 	}
-	if singleChainIsInvalidInput(cleanHead) {
-		return unwrappedErrChain{invalid: true, strippedStale: strippedStale}
+	if singleChainIsInvalidInput(err) {
+		return unwrappedErrChain{invalid: true}
 	}
-	return unwrappedErrChain{cleanHead: cleanHead, terminal: terminal, strippedStale: strippedStale}
+	return unwrappedErrChain{terminal: terminal}
 }
 
 type errFilterFrame struct {
@@ -866,25 +860,22 @@ func markSuppressedInvalidAncestors(frames []errFilterFrame, parentIdx int) {
 }
 
 // filterActionErrorForReport iteratively walks root with an explicit stack
-// (no depth cutoff), stripping suppressed branches, leading stale foreign tokens,
-// and ErrInvalidInput wrappers/leaves while preserving unaffected business errors.
-// Non-empty multi-error frames and their single-wrapper ancestors classify
-// ErrInvalidInput whenever their own subtree contains no suppressed ErrInvalidInput
-// branch, avoiding both false negatives under pruned==true and double-counting on
-// custom recursive-Is multi-error wrappers.
+// (no depth cutoff), stripping already-reported branches and ErrInvalidInput
+// wrappers/leaves while preserving unaffected business errors. Non-empty
+// multi-error frames and their single-wrapper ancestors classify ErrInvalidInput
+// whenever their own subtree contains no suppressed ErrInvalidInput branch,
+// avoiding both false negatives under pruned==true and double-counting on custom
+// recursive-Is multi-error wrappers.
 // Mathematical postcondition: reportable == nil || !errors.Is(reportable, ErrInvalidInput).
-func filterActionErrorForReport(root error, activeToken uint64) (reportable error, hasInvalid bool) {
+func filterActionErrorForReport(root error, recorded []error) (hasInvalid, pruned bool, reportable error) {
 	work := []errFilterTask{{err: root, parentIdx: -1}}
 	var frames []errFilterFrame
 	var kept []error
-	pruned := false
 
 	for len(work) > 0 {
 		task := work[len(work)-1]
 		work = work[:len(work)-1]
-		un := unwrapSingleErrorChain(task.err, activeToken)
-		cleanHead, term := un.cleanHead, un.terminal
-		pruned = pruned || un.strippedStale
+		un := unwrapSingleErrorChain(task.err, recorded)
 		if un.suppressed {
 			pruned = true
 			if task.parentIdx >= 0 && errors.Is(task.err, ErrInvalidInput) {
@@ -897,9 +888,9 @@ func filterActionErrorForReport(root error, activeToken uint64) (reportable erro
 			pruned = true
 			continue
 		}
-		multi, isMulti := term.(interface{ Unwrap() []error })
+		multi, isMulti := un.terminal.(interface{ Unwrap() []error })
 		if !isMulti {
-			kept = append(kept, cleanHead)
+			kept = append(kept, task.err)
 			continue
 		}
 		children := multi.Unwrap()
@@ -912,16 +903,16 @@ func filterActionErrorForReport(root error, activeToken uint64) (reportable erro
 			}
 		}
 		if !hasNonNil {
-			if singleChainIsInvalidInput(cleanHead) {
+			if singleChainIsInvalidInput(task.err) {
 				hasInvalid = true
 				pruned = true
 				continue
 			}
-			kept = append(kept, cleanHead)
+			kept = append(kept, task.err)
 			continue
 		}
 		frames = append(frames, errFilterFrame{
-			node:      cleanHead,
+			node:      task.err,
 			parentIdx: task.parentIdx,
 		})
 	}
@@ -935,22 +926,22 @@ func filterActionErrorForReport(root error, activeToken uint64) (reportable erro
 	}
 
 	if len(kept) == 0 {
-		return nil, hasInvalid
+		return hasInvalid, pruned, nil
 	}
 	if !pruned {
-		return root, false
+		return false, false, root
 	}
 	if len(kept) == 1 {
-		return kept[0], hasInvalid
+		return hasInvalid, true, kept[0]
 	}
-	return errors.Join(kept...), hasInvalid
+	return hasInvalid, true, errors.Join(kept...)
 }
 
 // reportDispatchClassifiedError routes a non-nil dispatch error through D033
 // classification: live window bound to the same live writable App ->
 // reportWindowError; closed/windowless/mismatched-window with live writable
 // App -> recordAppError. Returns true iff the error was actually recorded,
-// guaranteeing callers wrap with suppressedActionErr ONLY when reported.
+// guaranteeing callers append to reportedErrs ONLY when reported.
 func reportDispatchClassifiedError(w *Window, app *App, err error) bool {
 	if w != nil && !w.closed && w.app != nil && w.app == app && w.app.isAlive() && !w.app.isVerifyReadOnly() {
 		w.reportWindowError(err)
@@ -963,49 +954,78 @@ func reportDispatchClassifiedError(w *Window, app *App, err error) bool {
 	return false
 }
 
-func (a *App) pauseActionReportToken() uint64 {
-	if a == nil {
+func (a *App) reportedErrMark() int {
+	if a.actions == nil {
 		return 0
 	}
-	prev := a.activeActionReportToken
-	a.activeActionReportToken = 0
+	return len(a.actions.reportedErrs)
+}
+
+func (a *App) reportedErrsSince(start int) []error {
+	if a.actions == nil || start >= len(a.actions.reportedErrs) {
+		return nil
+	}
+	return a.actions.reportedErrs[start:]
+}
+
+func (a *App) recordActionReportedErr(err error) {
+	if !a.isAlive() {
+		return
+	}
+	r := a.ensureActions()
+	r.reportedErrs = append(r.reportedErrs, err)
+}
+
+func (a *App) leaveActionReportDepth() {
+	a.actionReportDepth--
+	if a.actionReportDepth == 0 && a.actions != nil {
+		r := a.actions
+		clear(r.reportedErrs)
+		r.reportedErrs = r.reportedErrs[:0]
+		r.reportBase = 0
+	}
+}
+
+func (a *App) pushActionReportScope() int {
+	if a.actions == nil {
+		return 0
+	}
+	r := a.actions
+	prev := r.reportBase
+	r.reportBase = len(r.reportedErrs)
 	return prev
 }
 
-func (a *App) restoreActionReportToken(prev uint64) {
-	if a == nil {
+func (a *App) popActionReportScope(prev int) {
+	if a.actions == nil {
 		return
 	}
-	a.activeActionReportToken = prev
+	r := a.actions
+	if r.reportBase < len(r.reportedErrs) {
+		clear(r.reportedErrs[r.reportBase:])
+		r.reportedErrs = r.reportedErrs[:r.reportBase]
+	}
+	r.reportBase = prev
 }
 
 // dispatchActionWithSingleReport executes run inside the App's single UI-thread
-// lexical dispatch token stack. All 3 callers (Cx.Dispatch, activateNode,
-// dispatchKeyL4Bindings) guarantee w.app != nil before entering.
+// lexical error-dedup stack. All 3 callers (Cx.Dispatch, activateNodeCore,
+// dispatchKeyL4Bindings) guarantee w.app != nil before entering. Always returns
+// err unmodified.
 func (w *Window) dispatchActionWithSingleReport(run func() error) error {
 	app := w.app
-	prevToken := app.activeActionReportToken
-	tok := prevToken
-	if tok == 0 {
-		tok = nextActionReportToken.Add(1)
-		app.activeActionReportToken = tok
-	}
-	defer func() {
-		app.activeActionReportToken = prevToken
-	}()
+	prevDepth := app.actionReportDepth
+	app.actionReportDepth = prevDepth + 1
+	startReported := app.reportedErrMark()
+	defer app.leaveActionReportDepth()
 	err := run()
 	if err == nil {
 		return nil
 	}
-	reportErr, hasInvalid := filterActionErrorForReport(err, tok)
+	hasInvalid, pruned, reportErr := filterActionErrorForReport(err, app.reportedErrsSince(startReported))
 	if reportErr == nil {
-		if hasInvalid && reportDispatchClassifiedError(w, app, ErrInvalidInput) && prevToken != 0 {
-			return suppressedActionErr{err: err, token: tok}
-		}
-		if prevToken == 0 {
-			if e, ok := any(err).(suppressedActionErr); ok && e.token == tok {
-				return e.err
-			}
+		if hasInvalid && reportDispatchClassifiedError(w, app, ErrInvalidInput) && prevDepth > 0 {
+			app.recordActionReportedErr(err)
 		}
 		return err
 	}
@@ -1015,18 +1035,21 @@ func (w *Window) dispatchActionWithSingleReport(run func() error) error {
 		// swallows persistErr.
 		_ = reportDispatchClassifiedError(w, app, ErrInvalidInput)
 	}
-	if reportDispatchClassifiedError(w, app, reportErr) && prevToken != 0 {
-		return suppressedActionErr{err: err, token: tok}
+	if reportDispatchClassifiedError(w, app, reportErr) && prevDepth > 0 {
+		app.recordActionReportedErr(err)
+		if pruned {
+			app.recordActionReportedErr(reportErr)
+		}
 	}
 	return err
 }
 
 // reportDispatchPreReject routes pre-rejected Cx.Dispatch errors through
-// reportDispatchClassifiedError and wraps with the CALLER App's active lexical
-// token ONLY when actually reported inside an active dispatch stack.
+// reportDispatchClassifiedError and records err in the caller App's active
+// lexical dedup slice ONLY when actually reported inside an active dispatch stack.
 func reportDispatchPreReject(w *Window, app *App, err error) error {
-	if reportDispatchClassifiedError(w, app, err) && app != nil && app.activeActionReportToken != 0 {
-		return suppressedActionErr{err: err, token: app.activeActionReportToken}
+	if reportDispatchClassifiedError(w, app, err) && app != nil && app.actionReportDepth > 0 {
+		app.recordActionReportedErr(err)
 	}
 	return err
 }

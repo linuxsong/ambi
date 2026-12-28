@@ -50,6 +50,8 @@
 #                            ambi/windows-vm on macOS, ~/.cache/... elsewhere)
 #   AMBI_VM_ARCH             guest test binary architecture: amd64 (default) or arm64
 #   AMBI_VM_GO_TAGS          optional comma-separated Go build tags passed via -tags
+#   AMBI_VM_GO_BUILD_FLAGS   optional space-separated Go build flags for go test -c
+#   AMBI_VM_FORBID_SKIP=1    fail if any test reports --- SKIP:
 #   AMBI_WINDOWS_ISO         a Windows 11 Arm64 ISO to install from
 #   AMBI_WINDOWS_LOCALE      language of that ISO (default en-US, the one
 #                            downloaded)
@@ -104,6 +106,10 @@ vm_arch=${AMBI_VM_ARCH:-amd64}
 go_tags=()
 if [[ -n ${AMBI_VM_GO_TAGS:-} ]]; then
 	go_tags=(-tags "$AMBI_VM_GO_TAGS")
+fi
+go_build_flags=()
+if [[ -n ${AMBI_VM_GO_BUILD_FLAGS:-} ]]; then
+	read -r -a go_build_flags <<<"$AMBI_VM_GO_BUILD_FLAGS"
 fi
 base=$dir/windows.qcow2
 base_vars=$dir/windows-vars.fd
@@ -534,7 +540,7 @@ build_job() {
 	printf 'set "work=%%SystemDrive%%\\ambi-job"\r\n' >>"$job/run.cmd"
 	# The agent runs in the auto-logon session, on the interactive desktop:
 	# the tests that open real windows and send them input run too.
-	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\n' >>"$job/run.cmd"
+	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\nif not exist "%%AMBI_VM_ARTIFACTS%%" mkdir "%%AMBI_VM_ARTIFACTS%%"\r\n' >>"$job/run.cmd"
 	if [[ $vm_arch == amd64 ]]; then
 		printf 'set AMBI_REQUIRE_GPU=1\r\n' >>"$job/run.cmd"
 	fi
@@ -676,7 +682,7 @@ build_job() {
 			wait_build_batch batch_pids batch_logs "building Windows test batch failed"
 		fi
 		log "building batch $idx (${#batch_pkgs[@]} package(s))"
-		GOOS=windows GOARCH="$vm_arch" go test -c ${go_tags[@]+"${go_tags[@]}"} -o "$bdir/" "${batch_pkgs[@]}" >"$b_log" 2>&1 &
+		GOOS=windows GOARCH="$vm_arch" go test -c ${go_build_flags[@]+"${go_build_flags[@]}"} ${go_tags[@]+"${go_tags[@]}"} -o "$bdir/" "${batch_pkgs[@]}" >"$b_log" 2>&1 &
 		batch_pids[${#batch_pids[@]}]=$!
 		_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
 		batch_logs[${#batch_logs[@]}]=$b_log
@@ -786,6 +792,9 @@ run_job() {
 	fi
 	if grep -qE '^--- SKIP: TestOnNextFrameInWindow \(' "$result"; then
 		die "TestOnNextFrameInWindow skipped in Windows VM (log: $dir/last-result.log)"
+	fi
+	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
+		die "forbidden SKIP detected in required suite (log: $dir/last-result.log)"
 	fi
 	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
 		grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||

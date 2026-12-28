@@ -112,6 +112,7 @@ var comInterfaces = []comInterfaceSpec{
 	{name: "IDXGIDeviceSubObject", parent: "IDXGIObject", ownMethods: 1, totalSlots: 8, headerGroup: "d3d11"},
 	{name: "IDXGISwapChain", parent: "IDXGIDeviceSubObject", ownMethods: 10, totalSlots: 18, headerGroup: "d3d11"},
 	{name: "IDXGISwapChain1", parent: "IDXGISwapChain", ownMethods: 11, totalSlots: 29, iid: "790a45f7-0d42-4876-983a-0a55cfe6f4aa", headerGroup: "d3d11"},
+	{name: "IDXGISwapChain2", parent: "IDXGISwapChain1", ownMethods: 7, totalSlots: 36, iid: "a8be2ac4-199f-4946-b331-79599fb98de7", headerGroup: "d3d11"},
 
 	{name: "ID3D10Blob", parent: "IUnknown", ownMethods: 2, totalSlots: 5, headerGroup: "d3d11"},
 
@@ -123,6 +124,8 @@ var comInterfaces = []comInterfaceSpec{
 	{name: "ID3D11Device5", parent: "ID3D11Device4", ownMethods: 2, totalSlots: 69, iid: "8ffde202-a0e7-45df-9e01-e837801b5ea0", headerGroup: "d3d11"},
 
 	{name: "ID3D11DeviceChild", parent: "IUnknown", ownMethods: 4, totalSlots: 7, headerGroup: "d3d11"},
+	{name: "ID3D11Resource", parent: "ID3D11DeviceChild", ownMethods: 3, totalSlots: 10, headerGroup: "d3d11"},
+	{name: "ID3D11Texture2D", parent: "ID3D11Resource", ownMethods: 1, totalSlots: 11, iid: "6f15aaf2-d208-4e89-9ab4-489535d34f9c", headerGroup: "d3d11"},
 	{name: "ID3D11DeviceContext", parent: "ID3D11DeviceChild", ownMethods: 108, totalSlots: 115, headerGroup: "d3d11"},
 	{name: "ID3D11DeviceContext1", parent: "ID3D11DeviceContext", ownMethods: 19, totalSlots: 134, headerGroup: "d3d11"},
 	{name: "ID3D11DeviceContext2", parent: "ID3D11DeviceContext1", ownMethods: 10, totalSlots: 144, headerGroup: "d3d11"},
@@ -146,6 +149,7 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IUnknown", method: "Release", slot: 2, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "ULONG(this)"},
 
 	// DXGI factory / adapter / device / swapchain.
+	{iface: "IDXGIObject", method: "GetParent", slot: 6, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, REFIID, void**)"},
 	{iface: "IDXGIFactory", method: "MakeWindowAssociation", slot: 8, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, HWND, UINT)"},
 	{iface: "IDXGIFactory1", method: "EnumAdapters1", slot: 12, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this, UINT, IDXGIAdapter1**)"},
 	{iface: "IDXGIFactory2", method: "CreateSwapChainForHwnd", slot: 15, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**)"},
@@ -154,8 +158,11 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IDXGIFactory6", method: "EnumAdapterByGpuPreference", slot: 29, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this, UINT, DXGI_GPU_PREFERENCE, REFIID, void**)"},
 	{iface: "IDXGIAdapter1", method: "GetDesc1", slot: 10, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "HRESULT(this, DXGI_ADAPTER_DESC1*)"},
 	{iface: "IDXGIDevice", method: "GetAdapter", slot: 7, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "HRESULT(this, IDXGIAdapter**)"},
+	{iface: "IDXGISwapChain", method: "GetBuffer", slot: 9, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, UINT, REFIID, void**)"},
 	{iface: "IDXGISwapChain", method: "ResizeBuffers", slot: 13, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, UINT, UINT, UINT, DXGI_FORMAT, UINT)"},
 	{iface: "IDXGISwapChain1", method: "Present1", slot: 22, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, UINT, UINT, const DXGI_PRESENT_PARAMETERS*)"},
+	{iface: "IDXGISwapChain2", method: "SetMaximumFrameLatency", slot: 31, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, UINT)"},
+	{iface: "IDXGISwapChain2", method: "GetFrameLatencyWaitableObject", slot: 33, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HANDLE(this)"},
 
 	// ID3D10Blob.
 	{iface: "ID3D10Blob", method: "GetBufferPointer", slot: 3, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "LPVOID(this)"},
@@ -226,7 +233,7 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IDCompositionVisual", method: "SetOffsetY", slot: 5, allowed: false, requirement: slotDeferred, oracleVerified: false, hasScalarFloat: true, signature: "HRESULT(this, float) [FORBIDDEN: scalar float]"},
 }
 
-// expectedStructs covers all 20 64-bit Windows SDK structs checked across Go,
+// expectedStructs covers all 22 64-bit Windows SDK structs checked across Go,
 // C11 Oracle, and the embedded oracle snapshot.
 var expectedStructs = []structLayoutExpect{
 	{Name: "LUID", Size: 8, Fields: []structFieldExpect{{"LowPart", 0}, {"HighPart", 4}}},
@@ -275,14 +282,26 @@ var expectedStructs = []structLayoutExpect{
 	{Name: "D3D11_RENDER_TARGET_VIEW_DESC", Size: 20, Fields: []structFieldExpect{
 		{"Format", 0}, {"ViewDimension", 4}, {"Texture2D", 8}, {"Texture2D.MipSlice", 8},
 	}},
+	{Name: "DXGI_SWAP_CHAIN_DESC1", Size: 48, Fields: []structFieldExpect{
+		{"Width", 0}, {"Height", 4}, {"Format", 8}, {"Stereo", 12}, {"SampleDesc", 16},
+		{"BufferUsage", 24}, {"BufferCount", 28}, {"Scaling", 32}, {"SwapEffect", 36},
+		{"AlphaMode", 40}, {"Flags", 44},
+	}},
+	{Name: "DXGI_PRESENT_PARAMETERS", Size: 32, Fields: []structFieldExpect{
+		{"DirtyRectsCount", 0}, {"pDirtyRects", 8}, {"pScrollRect", 16}, {"pScrollOffset", 24},
+	}},
 }
 
 var expectedConstants = map[string]uint64{
-	"D3D11_CREATE_DEVICE_BGRA_SUPPORT": 0x20,
-	"D3D11_FEATURE_D3D11_OPTIONS":      5,
-	"D3D11_SDK_VERSION":                7,
-	"D3DCOMPILE_OPTIMIZATION_LEVEL3":   0x8000,
-	"D3DCOMPILER_STRIP_FLAGS_MASK":     0xB,
+	"D3D11_CREATE_DEVICE_BGRA_SUPPORT":                   0x20,
+	"D3D11_FEATURE_D3D11_OPTIONS":                        5,
+	"D3D11_SDK_VERSION":                                  7,
+	"D3DCOMPILE_OPTIMIZATION_LEVEL3":                     0x8000,
+	"D3DCOMPILER_STRIP_FLAGS_MASK":                       0xB,
+	"DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT": 0x40,
+	"DXGI_MWA_NO_ALT_ENTER":                              0x2,
+	"DXGI_PRESENT_TEST":                                  0x1,
+	"DXGI_STATUS_OCCLUDED":                               0x087A0001,
 }
 
 func loadEmbeddedABIOracleSnapshot() (*abiOracleSnapshot, error) {

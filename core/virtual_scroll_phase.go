@@ -669,6 +669,9 @@ func (p *framePipeline) preprojectScrollCommandContainers(
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
+		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+			continue
+		}
 		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
 		if !found || domID != domainOverlayID || domNode == nil {
 			continue

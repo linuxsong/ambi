@@ -20,6 +20,8 @@ const (
 
 var (
 	_ webgpu.RenderDevice        = (*Device)(nil)
+	_ webgpu.SurfaceDevice       = (*Device)(nil)
+	_ webgpu.Device              = (*Device)(nil)
 	_ webgpu.SubmissionTracker   = (*Device)(nil)
 	_ webgpu.DeviceEpochProvider = (*Device)(nil)
 )
@@ -27,8 +29,9 @@ var (
 var nextDeviceEpoch atomic.Uint64
 
 type deferredCOM struct {
-	ptr uintptr
-	seq uint64
+	ptr   uintptr
+	seq   uint64
+	owner *swapchainBundle
 }
 
 type inFlightSlot struct {
@@ -523,18 +526,83 @@ func (d *Device) WaitIdle() {
 	d.mu.Unlock()
 }
 
-func (d *Device) deferReleaseCOMLocked(ptr uintptr, seq uint64) {
+func (d *Device) releaseCOMObj(ptr uintptr) {
 	if ptr == 0 {
 		return
 	}
-	if seq <= d.CompletedSeq() {
-		comRelease(ptr)
+	if d.hooks != nil && d.hooks.releaseCOM != nil {
+		d.hooks.releaseCOM(ptr)
+		return
+	}
+	comRelease(ptr)
+}
+
+func (d *Device) releaseCOMSlice(ptrs []uintptr) {
+	for _, ptr := range ptrs {
+		d.releaseCOMObj(ptr)
+	}
+}
+
+func (d *Device) deferReleaseCOMLocked(ptr uintptr, seq uint64) {
+	d.deferReleaseBundleCOMLocked(ptr, seq, nil)
+}
+
+func (d *Device) deferReleaseBundleCOMLocked(ptr uintptr, seq uint64, owner *swapchainBundle) {
+	if ptr == 0 {
+		return
+	}
+	// Swapchain-owned COM pointers must never be released while holding d.mu.
+	if owner == nil && seq <= d.CompletedSeq() {
+		d.releaseCOMObj(ptr)
 		return
 	}
 	if len(d.inFlight.deferred) == 0 || seq < d.inFlight.deferredMinSeq {
 		d.inFlight.deferredMinSeq = seq
 	}
-	d.inFlight.deferred = append(d.inFlight.deferred, deferredCOM{ptr: ptr, seq: seq})
+	d.inFlight.deferred = append(d.inFlight.deferred, deferredCOM{ptr: ptr, seq: seq, owner: owner})
+}
+
+// extractCompletedSwapchainCOMsLocked removes completed swapchain-owned deferred
+// COM entries matching owner (or all swapchain-owned entries when owner is nil)
+// so callers can release them outside d.mu.
+func (d *Device) extractCompletedSwapchainCOMsLocked(owner *swapchainBundle, out *[]uintptr) {
+	d.extractSwapchainCOMsLocked(owner, true, d.CompletedSeq(), out)
+}
+
+// extractDeferredSwapchainCOMsLocked removes deferred COM pointers owned by
+// owner (or all swapchain-owned entries when owner is nil) and appends them to out.
+func (d *Device) extractDeferredSwapchainCOMsLocked(owner *swapchainBundle, out *[]uintptr) {
+	d.extractSwapchainCOMsLocked(owner, false, 0, out)
+}
+
+func (d *Device) extractSwapchainCOMsLocked(owner *swapchainBundle, completedOnly bool, completed uint64, out *[]uintptr) {
+	list := d.inFlight.deferred
+	if len(list) == 0 {
+		return
+	}
+	kept := list[:0]
+	minSeq := uint64(math.MaxUint64)
+	for _, item := range list {
+		ownerMatch := (owner == nil && item.owner != nil) || (owner != nil && item.owner == owner)
+		due := !completedOnly || item.seq <= completed
+		if ownerMatch && due {
+			if item.ptr != 0 {
+				*out = append(*out, item.ptr)
+			}
+			continue
+		}
+		kept = append(kept, item)
+		if item.seq < minSeq {
+			minSeq = item.seq
+		}
+	}
+	clear(list[len(kept):])
+	d.inFlight.deferred = kept
+	if len(kept) == 0 {
+		d.inFlight.deferredMinSeq = 0
+	} else {
+		d.inFlight.deferredMinSeq = minSeq
+	}
 }
 
 func (d *Device) reapCompletedLocked() {
@@ -550,7 +618,8 @@ func (d *Device) reapCompletedLocked() {
 	kept := list[:0]
 	minSeq := uint64(math.MaxUint64)
 	for _, item := range list {
-		if item.seq <= completed {
+		// Never release swapchain-owned COM pointers while holding d.mu.
+		if item.owner == nil && item.seq <= completed {
 			if n < len(stackBuf) {
 				stackBuf[n] = item.ptr
 				n++
@@ -572,13 +641,15 @@ func (d *Device) reapCompletedLocked() {
 		d.inFlight.deferredMinSeq = minSeq
 	}
 	for i := range n {
-		comRelease(stackBuf[i])
+		d.releaseCOMObj(stackBuf[i])
 	}
 	for _, ptr := range overflow {
-		comRelease(ptr)
+		d.releaseCOMObj(ptr)
 	}
 }
 
+// Close extracts and releases all owner != nil swapchain entries outside d.mu
+// before finishCloseLocked calls drainAllDeferredCOMLocked.
 func (d *Device) drainAllDeferredCOMLocked() {
 	list := d.inFlight.deferred
 	d.inFlight.deferred = nil
@@ -586,7 +657,7 @@ func (d *Device) drainAllDeferredCOMLocked() {
 	for i := range list {
 		ptr := list[i].ptr
 		list[i] = deferredCOM{}
-		comRelease(ptr)
+		d.releaseCOMObj(ptr)
 	}
 }
 
@@ -596,14 +667,25 @@ func markSeqMax(dst *uint64, seq uint64) {
 	}
 }
 
+func markTexSeq(tex *textureRes, seq uint64) {
+	if tex == nil {
+		return
+	}
+	markSeqMax(&tex.lastSubmitSeq, seq)
+	if tex.swapchain != nil {
+		markSeqMax(&tex.swapchain.lastSubmitSeq, seq)
+	}
+}
+
 func markViewSeq(v *textureViewRes, seq uint64) {
 	if v == nil {
 		return
 	}
 	markSeqMax(&v.lastSubmitSeq, seq)
-	if v.tex != nil {
-		markSeqMax(&v.tex.lastSubmitSeq, seq)
+	if v.swapchain != nil {
+		markSeqMax(&v.swapchain.lastSubmitSeq, seq)
 	}
+	markTexSeq(v.tex, seq)
 }
 
 func markCmdBufResourcesSeqLocked(cmds []recordedCmd, seq uint64) {
@@ -613,16 +695,10 @@ func markCmdBufResourcesSeqLocked(cmds []recordedCmd, seq uint64) {
 		case cmdRenderPass:
 			markPassResourcesSeqLocked(cmd.pass, seq)
 		case cmdCopyTexToTex:
-			if cmd.texCopy.srcTex != nil {
-				markSeqMax(&cmd.texCopy.srcTex.lastSubmitSeq, seq)
-			}
-			if cmd.texCopy.dstTex != nil {
-				markSeqMax(&cmd.texCopy.dstTex.lastSubmitSeq, seq)
-			}
+			markTexSeq(cmd.texCopy.srcTex, seq)
+			markTexSeq(cmd.texCopy.dstTex, seq)
 		case cmdCopyTexToBuf:
-			if cmd.copy.srcTex != nil {
-				markSeqMax(&cmd.copy.srcTex.lastSubmitSeq, seq)
-			}
+			markTexSeq(cmd.copy.srcTex, seq)
 			if cmd.copy.dstBuf != nil {
 				markSeqMax(&cmd.copy.dstBuf.lastSubmitSeq, seq)
 			}

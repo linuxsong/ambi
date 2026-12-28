@@ -133,7 +133,7 @@ func (d *Device) BeginRenderPass(handle webgpu.CommandEncoder, desc webgpu.Rende
 		return 0
 	}
 	view, ok := d.lookupTextureViewLocked(desc.ColorAttachment.View)
-	if !ok || view.rtv == 0 {
+	if !ok || viewUnavailable(view) || view.rtv == 0 {
 		d.failEncoderLocked(enc, fmt.Errorf("d3d11native: BeginRenderPass invalid RTV view %d", desc.ColorAttachment.View))
 		return 0
 	}
@@ -185,6 +185,10 @@ func (d *Device) SetPipeline(handle webgpu.RenderPassEncoder, pipeHandle webgpu.
 		d.failEncoderLocked(pass.enc, fmt.Errorf("d3d11native: SetPipeline invalid pipeline %d", pipeHandle))
 		return
 	}
+	if viewUnavailable(pass.rtvView) {
+		d.failEncoderLocked(pass.enc, errors.New("d3d11native: SetPipeline pass RTV view unavailable"))
+		return
+	}
 	if pipe.format != pass.rtvView.tex.format {
 		d.failEncoderLocked(pass.enc, fmt.Errorf("d3d11native: pipeline format %d != pass RTV format %d", pipe.format, pass.rtvView.tex.format))
 		return
@@ -213,6 +217,12 @@ func (d *Device) SetBindGroup(handle webgpu.RenderPassEncoder, index uint32, gro
 	if !ok {
 		d.failEncoderLocked(pass.enc, fmt.Errorf("d3d11native: SetBindGroup invalid group %d", groupHandle))
 		return
+	}
+	for i := range bg.entryCount {
+		if e := &bg.entries[i]; e.view != nil && viewUnavailable(e.view) {
+			d.failEncoderLocked(pass.enc, fmt.Errorf("d3d11native: SetBindGroup group %d binding %d references unavailable view", groupHandle, e.binding))
+			return
+		}
 	}
 	bg.addRef()
 	pass.curGroups[index] = bg
@@ -314,6 +324,9 @@ func validateDrawState(pass *renderPassRes, vertexCount, instanceCount, firstVer
 	pipe := pass.curPipe
 	if pipe == nil {
 		return errors.New("d3d11native: Draw without active pipeline")
+	}
+	if viewUnavailable(pass.rtvView) {
+		return errors.New("d3d11native: Draw pass RTV view unavailable")
 	}
 	if pipe.format != pass.rtvView.tex.format {
 		return fmt.Errorf("d3d11native: Draw pipeline format %d != RTV format %d", pipe.format, pass.rtvView.tex.format)
@@ -444,12 +457,12 @@ func (d *Device) CopyTextureToTexture(encHandle webgpu.CommandEncoder, src, dst 
 		return
 	}
 	srcTex, ok := d.lookupTextureLocked(src.Texture)
-	if !ok || srcTex.usage&webgpu.TextureUsageCopySource == 0 {
+	if !ok || texUnavailable(srcTex) || srcTex.usage&webgpu.TextureUsageCopySource == 0 {
 		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture invalid source texture"))
 		return
 	}
 	dstTex, ok := d.lookupTextureLocked(dst.Texture)
-	if !ok || dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
+	if !ok || texUnavailable(dstTex) || dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
 		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToTexture invalid destination texture"))
 		return
 	}
@@ -498,7 +511,7 @@ func (d *Device) CopyTextureToBuffer(encHandle webgpu.CommandEncoder, src webgpu
 		return
 	}
 	srcTex, ok := d.lookupTextureLocked(src.Texture)
-	if !ok || srcTex.usage&webgpu.TextureUsageCopySource == 0 {
+	if !ok || texUnavailable(srcTex) || srcTex.usage&webgpu.TextureUsageCopySource == 0 {
 		d.failEncoderLocked(enc, errors.New("d3d11native: CopyTextureToBuffer invalid source texture"))
 		return
 	}
@@ -635,7 +648,87 @@ func (d *Device) validateSubmitCmdBufLocked(handle webgpu.CommandBuffer) (*cmdBu
 		d.recordFault(err)
 		return nil, false
 	}
+	if err := checkCmdBufSwapchainLocked(cb); err != nil {
+		d.recordFault(err)
+		return nil, false
+	}
 	return cb, true
+}
+
+func recordSwapchainBundle(seen **swapchainBundle, b *swapchainBundle) error {
+	if b == nil {
+		return nil
+	}
+	if *seen == nil {
+		*seen = b
+		return nil
+	}
+	if *seen != b {
+		return errors.New("d3d11native: Submit spans multiple surfaces or swapchain generations")
+	}
+	return nil
+}
+
+func checkCmdBufSwapchainLocked(cb *cmdBufRes) error {
+	var seen *swapchainBundle
+	for i := range cb.cmds {
+		cmd := &cb.cmds[i]
+		switch cmd.kind {
+		case cmdRenderPass:
+			if err := checkPassSwapchainLocked(cmd.pass, &seen); err != nil {
+				return err
+			}
+		case cmdCopyTexToTex:
+			if texUnavailable(cmd.texCopy.srcTex) || texUnavailable(cmd.texCopy.dstTex) {
+				return errors.New("d3d11native: Submit CopyTextureToTexture references unavailable texture")
+			}
+			if err := recordSwapchainBundle(&seen, cmd.texCopy.srcTex.swapchain); err != nil {
+				return err
+			}
+			if err := recordSwapchainBundle(&seen, cmd.texCopy.dstTex.swapchain); err != nil {
+				return err
+			}
+		case cmdCopyTexToBuf:
+			if texUnavailable(cmd.copy.srcTex) {
+				return errors.New("d3d11native: Submit CopyTextureToBuffer references unavailable texture")
+			}
+			if err := recordSwapchainBundle(&seen, cmd.copy.srcTex.swapchain); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkPassSwapchainLocked(pass *renderPassRes, seen **swapchainBundle) error {
+	if pass == nil {
+		return nil
+	}
+	if viewUnavailable(pass.rtvView) {
+		return errors.New("d3d11native: Submit render pass RTV view unavailable")
+	}
+	if err := recordSwapchainBundle(seen, pass.rtvView.swapchain); err != nil {
+		return err
+	}
+	for i := range pass.ops {
+		group := pass.ops[i].group
+		if group == nil {
+			continue
+		}
+		for j := range group.entryCount {
+			v := group.entries[j].view
+			if v == nil {
+				continue
+			}
+			if viewUnavailable(v) {
+				return errors.New("d3d11native: Submit bind group references unavailable texture view")
+			}
+			if err := recordSwapchainBundle(seen, v.swapchain); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (d *Device) Submit(handle webgpu.CommandBuffer) {

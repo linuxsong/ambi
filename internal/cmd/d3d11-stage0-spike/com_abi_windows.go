@@ -182,7 +182,7 @@ var winImplSlotTable = map[string]int{
 	"IDCompositionDesktopDevice.CreateVisual":    int(slotIDCompDesktopCreateVisual),
 }
 
-// 20 Windows SDK 64-bit host-layout structs matching d3d11_abi_oracle.c.
+// 22 Windows SDK 64-bit host-layout structs matching d3d11_abi_oracle.c.
 type winLUID struct {
 	_        structs.HostLayout
 	LowPart  uint32
@@ -391,6 +391,30 @@ type d3d11RenderTargetViewDesc struct {
 	_pad          [2]uint32
 }
 
+type dxgiSwapChainDesc1 struct {
+	_           structs.HostLayout
+	Width       uint32
+	Height      uint32
+	Format      uint32
+	Stereo      int32
+	SampleDesc  dxgiSampleDesc
+	BufferUsage uint32
+	BufferCount uint32
+	Scaling     uint32
+	SwapEffect  uint32
+	AlphaMode   uint32
+	Flags       uint32
+}
+
+type dxgiPresentParameters struct {
+	_               structs.HostLayout
+	DirtyRectsCount uint32
+	_pad            uint32
+	PDirtyRects     uintptr
+	PScrollRect     uintptr
+	PScrollOffset   uintptr
+}
+
 // Compile-time struct size and all non-padding field offset checks matching abi_spec.go.
 const (
 	_ = uint(0 - (unsafe.Sizeof(winLUID{}) ^ 8))
@@ -555,6 +579,25 @@ const (
 	_ = uint(0 - unsafe.Offsetof(d3d11RenderTargetViewDesc{}.Format))
 	_ = uint(0 - (unsafe.Offsetof(d3d11RenderTargetViewDesc{}.ViewDimension) ^ 4))
 	_ = uint(0 - (unsafe.Offsetof(d3d11RenderTargetViewDesc{}.MipSlice) ^ 8))
+
+	_ = uint(0 - (unsafe.Sizeof(dxgiSwapChainDesc1{}) ^ 48))
+	_ = uint(0 - unsafe.Offsetof(dxgiSwapChainDesc1{}.Width))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.Height) ^ 4))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.Format) ^ 8))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.Stereo) ^ 12))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.SampleDesc) ^ 16))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.BufferUsage) ^ 24))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.BufferCount) ^ 28))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.Scaling) ^ 32))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.SwapEffect) ^ 36))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.AlphaMode) ^ 40))
+	_ = uint(0 - (unsafe.Offsetof(dxgiSwapChainDesc1{}.Flags) ^ 44))
+
+	_ = uint(0 - (unsafe.Sizeof(dxgiPresentParameters{}) ^ 32))
+	_ = uint(0 - unsafe.Offsetof(dxgiPresentParameters{}.DirtyRectsCount))
+	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PDirtyRects) ^ 8))
+	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollRect) ^ 16))
+	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset) ^ 24))
 )
 
 // foreignPtr converts a foreign (non-Go) address returned by Windows/D3D11 to an unsafe.Pointer.

@@ -155,18 +155,29 @@ func rovingScanSkip(n *RenderNode) bool {
 	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.isOverlayHost()
 }
 
+func lookupTreeRef(t *treeStore, r *Ref, resolveRef func(*Ref) NodeID) NodeID {
+	if resolveRef != nil {
+		return resolveRef(r)
+	}
+	return t.refs[r]
+}
+
 func firstRovingSlot(t *treeStore, g, cur *RenderNode) *RenderNode {
+	return firstRovingSlotWithLookup(t, g, cur, nil)
+}
+
+func firstRovingSlotWithLookup(t *treeStore, g, cur *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	if rovingScanSkip(cur) {
 		return nil
 	}
 	if cur != g && isActiveRovingGroup(cur) {
-		return rovingStop(t, cur)
+		return rovingStopWithLookup(t, cur, resolveRef)
 	}
 	if canReceiveFocus(t, cur) {
 		return cur
 	}
 	for _, ch := range cur.children {
-		if slot := firstRovingSlot(t, g, ch); slot != nil {
+		if slot := firstRovingSlotWithLookup(t, g, ch, resolveRef); slot != nil {
 			return slot
 		}
 	}
@@ -174,13 +185,17 @@ func firstRovingSlot(t *treeStore, g, cur *RenderNode) *RenderNode {
 }
 
 func rovingStop(t *treeStore, g *RenderNode) *RenderNode {
+	return rovingStopWithLookup(t, g, nil)
+}
+
+func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	if t == nil || !nodeHasLiveRoving(g) {
 		return nil
 	}
 	rc := g.cold.roving
 	if ref := rc.opts.ActiveRef; ref != nil {
-		// Read t.refs directly to avoid ActiveRef.NodeID() lifecycle checks and cross-window leaks.
-		if id, ok := t.refs[ref]; ok {
+		// Read refs via lookupTreeRef to avoid ActiveRef.NodeID() lifecycle checks and cross-window leaks.
+		if id := lookupTreeRef(t, ref, resolveRef); id.Valid() {
 			if target := t.arena.resolve(id); target != nil && isSameLayerDescendantOrSelf(target, g) && canReceiveFocus(t, target) {
 				return target
 			}
@@ -194,14 +209,17 @@ func rovingStop(t *treeStore, g *RenderNode) *RenderNode {
 			}
 		}
 		if directSub != nil {
-			if stop := rovingStop(t, directSub); stop != nil {
+			if stop := rovingStopWithLookup(t, directSub, resolveRef); stop != nil {
 				return stop
 			}
 		} else if canReceiveFocus(t, cand) {
 			return cand
 		}
 	}
-	return firstRovingSlot(t, g, g)
+	if resolveRef == nil {
+		return firstRovingSlot(t, g, g)
+	}
+	return firstRovingSlotWithLookup(t, g, g, resolveRef)
 }
 
 type rovingCommand uint8
@@ -350,12 +368,12 @@ type rovingSlotCollector struct {
 	lostSlot NodeID
 }
 
-func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector) {
+func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, resolveRef func(*Ref) NodeID) {
 	if rovingScanSkip(cur) {
 		return
 	}
 	if cur != g && isActiveRovingGroup(cur) {
-		if stop := rovingStop(t, cur); stop != nil {
+		if stop := rovingStopWithLookup(t, cur, resolveRef); stop != nil {
 			sc.items = append(sc.items, stop.id)
 			if stop == sc.focused || (sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur)) {
 				sc.lostSlot = stop.id
@@ -370,13 +388,13 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector) 
 		}
 	}
 	for _, ch := range cur.children {
-		scanRovingSlots(t, g, ch, sc)
+		scanRovingSlots(t, g, ch, sc, resolveRef)
 	}
 }
 
-func collectRovingSlotIDs(t *treeStore, g, cur *RenderNode, dst []NodeID) []NodeID {
+func collectRovingSlotIDs(t *treeStore, g, cur *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
 	sc := rovingSlotCollector{items: dst}
-	scanRovingSlots(t, g, cur, &sc)
+	scanRovingSlots(t, g, cur, &sc, resolveRef)
 	return sc.items
 }
 
@@ -386,7 +404,7 @@ func capturePreFrameRovingScopes(t *treeStore, focused *RenderNode, dst []prevRo
 			continue
 		}
 		sc := rovingSlotCollector{focused: focused}
-		scanRovingSlots(t, cur, cur, &sc)
+		scanRovingSlots(t, cur, cur, &sc, nil)
 		dst = append(dst, prevRovingScope{
 			groupID:  cur.id,
 			items:    sc.items,

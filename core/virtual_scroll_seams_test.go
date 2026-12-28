@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -744,4 +745,220 @@ func TestVirtualScrollSeamDeferredBoundariesHostIDAndPhases(t *testing.T) {
 	if tree.virtualScrollCount != 0 {
 		t.Fatalf("virtualScrollCount after unmount = %d, want 0", tree.virtualScrollCount)
 	}
+}
+
+func TestVirtualScrollMergeEditableTextSeams(t *testing.T) {
+	t.Run("virtual_scroll_clips_without_explicit_css_overflow", func(t *testing.T) {
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  10,
+					ItemExtent: 20,
+					BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+						return Div(Text(strconv.Itoa(idx)))
+					},
+				}).ID("vs-static").Style(NewStyle().Width(180).Height(60).Build()),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  10,
+					ItemExtent: 20,
+					BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+						return Div(Text(strconv.Itoa(idx)))
+					},
+				}).ID("vs-dyn").Style(NewStyle().Width(180).Height(60).Hover(NewStyle().Opacity(0.9).Build()).Build()),
+			).Style(NewStyle().Width(200).Height(140).Build()),
+			Width:                200,
+			Height:               140,
+			VerifyIncrementalSet: true,
+			VerifyIncremental:    true,
+		})
+		defer hc.Close()
+		for _, idStr := range []string{"vs-static", "vs-dyn"} {
+			id, err := hc.liveTree().lookupByID(idStr)
+			if err != nil {
+				t.Fatalf("missing %s: %v", idStr, err)
+			}
+			n := hc.liveTree().arena.resolve(id)
+			if n == nil || n.flags&flagClips == 0 {
+				t.Fatalf("%s missing flagClips without explicit CSS overflow", idStr)
+			}
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("multiline_editable_typing_with_overlay_virtual_scroll_fast_path_and_oracle", func(t *testing.T) {
+		edState := NewTextFieldState(makeNumberedLines(40))
+		ovCtrl := NewScrollController()
+		ovBuilds := 0
+		ovPos := Point{X: 210, Y: 10}
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				EditableText(EditableTextSpec{
+					State:      edState,
+					LineLimits: MultiLine(2, 3),
+				}).ID("main-ed").Style(NewStyle().Width(180).Height(60).Build()),
+				Overlay(OverlaySpec{
+					Position: &ovPos,
+					Content: func(_ *Cx) Element {
+						return VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  100,
+							ItemExtent: 30,
+							Controller: ovCtrl,
+							BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+								if !IsVerifyReadOnly(vc) {
+									ovBuilds++
+								}
+								return Div(Text(strconv.Itoa(idx)))
+							},
+						}).ID("ov-vs").Style(NewStyle().Width(160).Height(90).Build())
+					},
+				}),
+			).Style(NewStyle().Width(400).Height(200).Build()),
+			Width:                400,
+			Height:               200,
+			VerifyIncrementalSet: true,
+			VerifyIncremental:    true,
+		})
+		defer hc.Close()
+
+		edID, err := hc.liveTree().lookupByID("main-ed")
+		if err != nil {
+			t.Fatalf("missing main-ed: %v", err)
+		}
+		edNode := hc.liveTree().arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		hc.Frame()
+
+		// Type at the end of the 40-line editable to enqueue scrollCmdRevealEditableCaret.
+		// Overlay VirtualScroll must remain on the fast path with 0 row rebuilds and full Oracle parity.
+		edState.SetSelection(CollapsedSelection(len(edState.text)))
+		hc.Frame()
+		ovBuildsBefore := ovBuilds
+		hc.SendText("!")
+		hc.Frame()
+		if edNode.scrollCold().offset.Y <= 0 {
+			t.Fatalf("expected caret reveal scroll offset > 0, got %v", edNode.scrollCold().offset)
+		}
+		if ovBuilds != ovBuildsBefore {
+			t.Fatalf("typing in main EditableText broke Overlay VirtualScroll fast path: ovBuilds %d -> %d", ovBuildsBefore, ovBuilds)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("Oracle mismatch after editable reveal + overlay fast path: %v", err)
+		}
+
+		// Same frame: ScrollController command on Overlay VirtualScroll + caret reveal on EditableText.
+		// preprojectScrollCommandContainers and hasUnconsumed must ignore scrollCmdRevealEditableCaret.
+		hc.SendText("\nnext")
+		hc.Run(func(any) {
+			ovCtrl.ScrollTo(hc.win.pipeline.tree.baseCx(), Point{Y: 120}, ScrollOptions{})
+		})
+		if ovCtrl.Offset().Y != 120 {
+			t.Fatalf("overlay VirtualScroll offset = %v, want 120", ovCtrl.Offset())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("Oracle mismatch after combined VirtualScroll cmd + editable reveal: %v", err)
+		}
+	})
+
+	t.Run("overlay_257_virtual_scroll_overflow_with_same_frame_editable_caret_reveal", func(t *testing.T) {
+		edState := NewTextFieldState(makeNumberedLines(40))
+		showOverflow := NewState(false)
+		built256 := 0
+		ovPos := Point{X: 10, Y: 10}
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				Overlay(OverlaySpec{
+					Position: &ovPos,
+					Content: func(cx *Cx) Element {
+						ed := EditableText(EditableTextSpec{
+							State:      edState,
+							LineLimits: MultiLine(2, 3),
+						}).ID("ov-ed").Style(NewStyle().Width(180).Height(60).Build())
+						if !showOverflow.Get(cx) {
+							return Div(ed).Style(NewStyle().Width(220).Height(180).Build())
+						}
+						kids := make([]Element, 0, 258)
+						kids = append(kids, ed)
+						for i := range 257 {
+							idx := i
+							kids = append(kids, VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 10,
+								BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+									if idx == 256 && !IsVerifyReadOnly(vc) {
+										built256++
+									}
+									return Div()
+								},
+							}).Style(NewStyle().Width(100).Height(10).Build()))
+						}
+						return Div(kids...).Style(NewStyle().Width(220).Height(180).Build())
+					},
+				}),
+			).Style(NewStyle().Width(300).Height(240).Build()),
+			Width:                300,
+			Height:               240,
+			VerifyIncrementalSet: true,
+			VerifyIncremental:    false,
+		})
+		defer hc.Close()
+
+		edID, err := hc.liveTree().lookupByID("ov-ed")
+		if err != nil {
+			t.Fatalf("missing ov-ed: %v", err)
+		}
+		edNode := hc.liveTree().arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		hc.Frame()
+		if edNode.scrollCold().offset.Y != 0 {
+			t.Fatalf("initial overlay editable offset = %v, want 0", edNode.scrollCold().offset)
+		}
+
+		// Trigger 257 VirtualScroll siblings (>256 overflow) AND editable caret reveal inside the same Overlay frame.
+		edState.SetSelection(CollapsedSelection(len(edState.text)))
+		hc.Frame()
+		if edNode.scrollCold().offset.Y != 0 {
+			t.Fatalf("offset before typing = %v, want 0", edNode.scrollCold().offset)
+		}
+		hc.SendText("!")
+		hc.Run(func(any) {
+			showOverflow.Set(true)
+		})
+		if edNode.scrollCold().offset.Y <= 0 {
+			t.Fatalf("expected overlay editable caret reveal offset > 0, got %v", edNode.scrollCold().offset)
+		}
+		if built256 != 0 {
+			t.Fatalf("257th VirtualScroll in Overlay unexpectedly built in frame 1: built256=%d", built256)
+		}
+		if !hc.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatal("hasUnsettledFrameWork() must remain true when Overlay VirtualScroll overflow coincides with editable caret reveal")
+		}
+		ovNode := enclosingOverlay(edNode)
+		if ovNode == nil || ovNode.overlayCold() == nil || ovNode.overlayCold().ovDirty&ovDirtyPostLayout == 0 {
+			t.Fatal("settleOverlayEditableReveal must preserve ovDirtyPostLayout while overlayHasPendingPostLayout is true")
+		}
+		if hc.liveTree().rootNode().dirty&subDirtyOverlay == 0 {
+			t.Fatal("processEditableCaretReveals must restore subDirtyOverlay on root via restorePendingOverlayPostLayoutSubDirty")
+		}
+
+		// Next frame must converge the 257th VirtualScroll and settle frame work cleanly.
+		hc.Frame()
+		if built256 != 1 {
+			t.Fatalf("257th VirtualScroll did not converge on next frame: built256=%d", built256)
+		}
+		if hc.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatal("hasUnsettledFrameWork() must be false after 257th VirtualScroll converges")
+		}
+		if ovNode.overlayCold().ovDirty&ovDirtyPostLayout != 0 {
+			t.Fatalf("ovDirtyPostLayout not cleared after convergence: %#x", ovNode.overlayCold().ovDirty)
+		}
+		if hc.liveTree().rootNode().dirty&subDirtyOverlay != 0 {
+			t.Fatalf("root subDirtyOverlay not cleared after convergence: %#x", hc.liveTree().rootNode().dirty)
+		}
+	})
 }

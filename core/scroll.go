@@ -771,6 +771,7 @@ const (
 	scrollCmdToIndex
 	scrollCmdIntoView
 	scrollCmdRevealFocus
+	scrollCmdRevealEditableCaret
 	scrollCmdFlash
 )
 
@@ -1159,6 +1160,9 @@ func (w *Window) scrollCmdAffectsContainer(t *treeStore, cmd scrollCommand, cont
 	if t == nil || !containerID.Valid() || cmd.kind == 0 || cmd.kind == scrollCmdFlash {
 		return false
 	}
+	if cmd.kind == scrollCmdRevealEditableCaret {
+		return cmd.targetNodeID == containerID
+	}
 	if isIntoViewCmdKind(cmd.kind) {
 		var raw *RenderNode
 		if cmd.targetRef != nil {
@@ -1381,11 +1385,56 @@ func (w *Window) enqueueRevealFocus(target NodeID) {
 	w.wakeIfNeedsNextFrame()
 }
 
+// enqueueRevealEditableCaret queues a post-layout caret reveal for target
+// without reserving a settlement slot or setting hadExplicitScroll.
+func (w *Window) enqueueRevealEditableCaret(target NodeID) {
+	if w == nil || w.closed || !target.Valid() {
+		return
+	}
+	w.scroll.commands = append(w.scroll.commands, scrollCommand{
+		kind:         scrollCmdRevealEditableCaret,
+		targetNodeID: target,
+	})
+	w.wakeIfNeedsNextFrame()
+}
+
+// cancelPendingEditableReveal tombstones queued caret reveal commands for
+// target in place so rawCount stays aligned with the frozen batch prefix.
+func (w *Window) cancelPendingEditableReveal(target NodeID) {
+	if w == nil || !target.Valid() {
+		return
+	}
+	for i := range w.scroll.commands {
+		c := &w.scroll.commands[i]
+		if c.kind == scrollCmdRevealEditableCaret && c.targetNodeID == target {
+			c.kind = 0
+		}
+	}
+}
+
+type editableRevealRoundTx struct {
+	touched []int              // batch indices marked consumed by L582 processEditableCaretReveals in this round
+	offsets []scrollOffsetUndo // pre-L582 offsets mutated by executeEditableCaretReveal in this round
+}
+
+func (tx *editableRevealRoundTx) reset() {
+	tx.touched = tx.touched[:0]
+	tx.offsets = tx.offsets[:0]
+}
+
 type scrollCmdBatch struct {
-	cmds     []scrollCommand
-	consumed []bool
-	cutoff   uint64
-	rawCount int
+	cmds          []scrollCommand
+	consumed      []bool
+	droppedReveal []bool
+	cutoff        uint64
+	rawCount      int
+}
+
+func (b *scrollCmdBatch) markDroppedReveal(idx int) {
+	if len(b.droppedReveal) < len(b.cmds) {
+		b.droppedReveal = make([]bool, len(b.cmds))
+	}
+	b.droppedReveal[idx] = true
 }
 
 func (b *scrollCmdBatch) empty() bool {
@@ -1397,7 +1446,7 @@ func (b *scrollCmdBatch) hasUnconsumed() bool {
 		return false
 	}
 	for i := range b.cmds {
-		if !b.consumed[i] {
+		if !b.consumed[i] && b.cmds[i].kind != 0 && b.cmds[i].kind != scrollCmdRevealEditableCaret {
 			return true
 		}
 	}
@@ -1520,6 +1569,7 @@ func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *pre
 
 type resolvedScrollCmd struct {
 	cmd         scrollCommand
+	batchIdx    int
 	slotIdx     int
 	node        *RenderNode
 	target      *RenderNode
@@ -1665,6 +1715,22 @@ func isScrollCmdSkipped(cmd scrollCommand, domNode *RenderNode, skipped map[Node
 	return false
 }
 
+func (p *framePipeline) supersedeEarlierEditableReveals(st *presentRestartState, beforeIdx int, targetNode *RenderNode) {
+	for j := range beforeIdx {
+		if st.scrollBatch.consumed[j] {
+			continue
+		}
+		cmd := st.scrollBatch.cmds[j]
+		if cmd.kind != scrollCmdRevealEditableCaret {
+			continue
+		}
+		if p.resolveScrollCmdNode(cmd.targetNodeID) == targetNode {
+			st.scrollBatch.consumed[j] = true
+			st.scrollBatch.markDroppedReveal(j)
+		}
+	}
+}
+
 func (p *framePipeline) processScrollCommandsForDomain(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -1685,6 +1751,9 @@ func (p *framePipeline) processScrollCommandsForDomain(
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
+		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+			continue
+		}
 		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
 		if !found || domID != domainOverlayID {
 			continue
@@ -1703,6 +1772,7 @@ func (p *framePipeline) processScrollCommandsForDomain(
 			p.setSettlementOutcome(st, slotIdx, settlementFalse)
 			continue
 		}
+		entry.batchIdx = i
 		entry.slotIdx = slotIdx
 		p.supersedeScrollSurvivor(st, survivors, entry)
 		survivors = append(survivors, entry)
@@ -1728,12 +1798,231 @@ func (p *framePipeline) processScrollCommandsForDomain(
 				cmdProgressed = true
 			}
 		} else {
+			p.supersedeEarlierEditableReveals(st, entry.batchIdx, entry.node)
 			if p.executeControllerCommand(st, rec, entry, projMap, applied) {
 				cmdProgressed = true
 			}
 		}
 	}
 	return cmdProgressed
+}
+
+func (p *framePipeline) hasLaterPendingEditableReveal(b *scrollCmdBatch, afterIdx int, target *RenderNode) bool {
+	for k := afterIdx + 1; k < len(b.cmds); k++ {
+		if !b.consumed[k] && b.cmds[k].kind == scrollCmdRevealEditableCaret && p.resolveScrollCmdNode(b.cmds[k].targetNodeID) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) predictSettledFocus(root *RenderNode, st *presentRestartState) NodeID {
+	w := p.win
+	var stackBuf [maxActiveOverlays]overlayFocusEntry
+	workStack := append(stackBuf[:0], w.focus.overlayStack...)
+	resolveRef := func(r *Ref) NodeID {
+		return p.resolvePendingRef(r, st, nil)
+	}
+	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, resolveRef, true)
+	return curFocus
+}
+
+func (p *framePipeline) settleOverlayEditableReveal(st *presentRestartState, n *RenderNode) bool {
+	ovNode := enclosingOverlay(n)
+	if ovNode == nil || ovNode.overlayCold() == nil {
+		return false
+	}
+	ov := ovNode.overlayCold()
+	p.summarizeOverlayLayer(ovNode, st.baseTheme, Rect{Width: st.width, Height: st.height}, false)
+	if ov.ovDirty&ovDirtyPaint != 0 {
+		p.render.visualStale = true
+	}
+	keepDirty := ovDirtySemantics | ovDirtySubPaint
+	if overlayHasPendingPostLayout(ovNode) {
+		keepDirty |= ovDirtyPostLayout
+	}
+	ov.ovDirty &= keepDirty
+	return true
+}
+
+func markOverlayRevealDirty(t *treeStore, n *RenderNode) {
+	ovNode := enclosingOverlay(n)
+	if ovNode == nil {
+		return
+	}
+	if ov := ovNode.overlayCold(); ov != nil {
+		ov.ovDirty |= ovDirtySummary | ovDirtyPaint
+	}
+	t.markOverlaySubDirty(ovNode)
+}
+
+func (p *framePipeline) processEditableCaretReveals(root *RenderNode, st *presentRestartState) {
+	st.revealTx.reset()
+	if st.scrollBatch.empty() {
+		return
+	}
+	hasPending := false
+	for i := range st.scrollBatch.cmds {
+		if !st.scrollBatch.consumed[i] && st.scrollBatch.cmds[i].kind == scrollCmdRevealEditableCaret {
+			hasPending = true
+			break
+		}
+	}
+	if !hasPending {
+		return
+	}
+	computedFocus := false
+	var settledFocusID NodeID
+	needClearOverlaySub := false
+	for i := range st.scrollBatch.cmds {
+		if st.scrollBatch.consumed[i] || st.scrollBatch.cmds[i].kind != scrollCmdRevealEditableCaret {
+			continue
+		}
+		st.scrollBatch.consumed[i] = true
+		st.revealTx.touched = append(st.revealTx.touched, i)
+		n := p.resolveScrollCmdNode(st.scrollBatch.cmds[i].targetNodeID)
+		if n == nil || !editableMultiLineScrollEligible(n) || n.flags&(flagDead|flagHidden|flagScrollable) != flagScrollable {
+			st.scrollBatch.markDroppedReveal(i)
+			continue
+		}
+		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), st.scrollBatch.cmds[i], n) {
+			st.scrollBatch.markDroppedReveal(i)
+			continue
+		}
+		if p.hasLaterPendingEditableReveal(&st.scrollBatch, i, n) {
+			st.scrollBatch.markDroppedReveal(i)
+			continue
+		}
+		if !p.verifyOnly && p.win != nil {
+			if !computedFocus {
+				computedFocus = true
+				if !p.win.closed {
+					settledFocusID = p.predictSettledFocus(root, st)
+				}
+			}
+			if settledFocusID != n.id {
+				st.scrollBatch.markDroppedReveal(i)
+				continue
+			}
+		}
+		if p.executeEditableCaretReveal(st, n) && p.settleOverlayEditableReveal(st, n) {
+			needClearOverlaySub = true
+		}
+	}
+	if needClearOverlaySub {
+		clearOverlaySubDirty(root)
+		p.restorePendingOverlayPostLayoutSubDirty()
+	}
+}
+
+func (p *framePipeline) rollbackEditableCaretRevealRound(st *presentRestartState) {
+	if len(st.revealTx.touched) == 0 && len(st.revealTx.offsets) == 0 {
+		return
+	}
+	for _, idx := range st.revealTx.touched {
+		st.scrollBatch.consumed[idx] = false
+		if idx < len(st.scrollBatch.droppedReveal) {
+			st.scrollBatch.droppedReveal[idx] = false
+		}
+	}
+	for _, o := range st.revealTx.offsets {
+		n := p.tree.arena.resolve(o.nodeID)
+		sc := n.scrollCold()
+		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 || sc == nil {
+			continue
+		}
+		restored := clampScrollPoint(Point{X: 0, Y: o.offset.Y}, sc.min, sc.max)
+		if sc.offset != restored {
+			sc.offset = restored
+			p.tree.markScrollOffsetDirty(n)
+			p.markScrollPrevDirty(n)
+			markOverlayRevealDirty(p.tree, n)
+		}
+	}
+	st.revealTx.reset()
+}
+
+func (p *framePipeline) finalizeDroppedEditableReveals(st *presentRestartState) {
+	for i, dropped := range st.scrollBatch.droppedReveal {
+		if dropped {
+			st.scrollBatch.cmds[i].kind = 0
+		}
+	}
+}
+
+func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *RenderNode) (offsetChanged bool) {
+	ec := n.editableCold()
+	sc := n.scrollCold()
+	scale := normalizeScale(p.tree.presentedScale)
+	padBox, contentRect, pad := editablePaddingAndContentRect(n)
+	var caretTop, caretBottom float32
+	if ec.state.text == "" {
+		caretTop = 0
+		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft)
+	} else {
+		placedPx := editableWrapWidthPx(contentRect.Width, scale)
+		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+		if blocks == nil {
+			return false
+		}
+		topPx, hPx := blocks.CaretLine(ec.state.sel.Focus, ec.state.affinity)
+		caretTop = topPx / scale
+		caretBottom = (topPx + hPx) / scale
+	}
+	nextY := computeEditableCaretRevealY(
+		caretTop, caretBottom,
+		pad[0], pad[2],
+		sc.contentSize.Height,
+		sc.offset.Y,
+		padBox.Height,
+		sc.min.Y, sc.max.Y,
+	)
+	prev := sc.offset
+	next := Point{X: 0, Y: nextY}
+	if next == prev {
+		return false
+	}
+	if !p.verifyOnly && p.win != nil {
+		st.recordScrollOffsetAndPinUndo(n, prev)
+	}
+	st.revealTx.offsets = append(st.revealTx.offsets, scrollOffsetUndo{nodeID: n.id, offset: prev})
+	sc.offset = next
+	p.tree.markScrollOffsetDirty(n)
+	p.markScrollPrevDirty(n)
+	return true
+}
+
+func computeEditableCaretRevealY(
+	caretTop, caretBottom, padTop, padBottom, contentH, curY, viewportH, minY, maxY float32,
+) float32 {
+	if viewportH <= 0 || maxY <= minY {
+		return clampScrollAxis(curY, minY, maxY)
+	}
+	nextY := curY
+	paddedTop := max(float32(0), caretTop)
+	paddedBot := min(contentH, padTop+caretBottom+padBottom)
+	if paddedBot-paddedTop <= viewportH {
+		if paddedTop < curY {
+			nextY = paddedTop
+		} else if paddedBot > curY+viewportH {
+			nextY = paddedBot - viewportH
+		}
+	} else {
+		rawTop := padTop + caretTop
+		rawBot := padTop + caretBottom
+		if rawBot-rawTop <= viewportH {
+			if rawTop < curY {
+				nextY = rawTop
+			} else if rawBot > curY+viewportH {
+				nextY = rawBot - viewportH
+			}
+		} else {
+			// Ultra-short viewport: top-align monotonically so caret never oscillates.
+			nextY = rawTop
+		}
+	}
+	return clampScrollAxis(nextY, minY, maxY)
 }
 
 func nodeLiveScrollable(n *RenderNode) bool {

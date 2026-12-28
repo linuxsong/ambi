@@ -194,6 +194,8 @@ type elemMeta struct {
 	actionHandlers      []ActionHandler
 	hasRoving           bool
 	roving              RovingOptions
+	ignorePointer       bool
+	rovingActive        bool
 	semantics           *semanticsSpec
 }
 
@@ -646,6 +648,14 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc.meta.hasRoving = true
 			rc.meta.roving = v.opts
 			el = v.child
+		case *ignorePointerElement:
+			rc = rc.withFlowDepth()
+			rc.meta.ignorePointer = true
+			el = v.child
+		case *rovingActiveElement:
+			rc = rc.withFlowDepth()
+			rc.meta.rovingActive = true
+			el = v.child
 		case *envElement:
 			rc = rc.withFlowDepth()
 			rc.meta.envScopes = append(slices.Clone(rc.meta.envScopes), envScopeSpec{
@@ -805,7 +815,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -1296,6 +1306,11 @@ func (t *treeStore) applyNodeCommon(
 		}
 		t.markDirty(n, dirtySemantics)
 	}
+	updateFlag(&n.flags, flagIgnorePointer, rc.meta.ignorePointer)
+	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
+		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
+		t.markDirty(n, dirtySummary)
+	}
 
 	hasElemInteract := elemInteract.hasInteractCallbacks()
 	if n.cold == nil && !needMetaCold(rc) && ref == nil && !hasElemInteract {
@@ -1596,6 +1611,34 @@ func sameSource[T any](a, b Source[T]) bool {
 	return any(a) == any(b)
 }
 
+func (t *treeStore) syncDivFlags(n *RenderNode, df divFlag) {
+	wantScope := df&divFlagInteractionScope != 0
+	if (n.flags&flagInteractionScope != 0) != wantScope {
+		updateFlag(&n.flags, flagInteractionScope, wantScope)
+		n.addInhDirtyMask(inhInteraction)
+		t.markDirty(n, dirtyStyle)
+	}
+	wantInherit := df&divFlagInheritInteraction != 0
+	if (n.flags&flagInheritInteraction != 0) != wantInherit {
+		updateFlag(&n.flags, flagInheritInteraction, wantInherit)
+		if n.flags&flagInteractionScope != 0 {
+			n.addInhDirtyMask(inhInteraction)
+		}
+		t.markDirty(n, dirtyStyle)
+	}
+	wantBlock := df&divFlagBlockActivation != 0
+	if (n.flags&flagBlockActivation != 0) != wantBlock {
+		updateFlag(&n.flags, flagBlockActivation, wantBlock)
+		t.markDirty(n, dirtySemantics)
+	}
+	wantExclude := df&divFlagExcludeFocus != 0
+	if (n.flags&flagOwnFocusExcluded != 0) != wantExclude {
+		updateFlag(&n.flags, flagOwnFocusExcluded, wantExclude)
+		n.addInhDirtyMask(inhFocusExcluded)
+		t.markDirty(n, dirtyStyle)
+	}
+}
+
 func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
 	created := node == nil
@@ -1603,6 +1646,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 		node = st.allocNode(kindDiv)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
+	t.syncDivFlags(node, elem.flags)
 	t.syncDivScrollConfig(st, node, elem.interact)
 	t.syncDivObserverConfig(node, elem.interact)
 	if created {

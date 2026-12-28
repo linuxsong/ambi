@@ -344,10 +344,26 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[ImageBuffer]()); got != 16 {
 		t.Fatalf("ptrdata(ImageBuffer) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(RovingOptions{}); got != 16 {
+		t.Fatalf("sizeof(RovingOptions) = %d, want 16", got)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)
 	if root := tree.rootNode(); root == nil || root.cold != nil {
 		t.Fatalf("static Div().Disabled(true) must keep cold == nil, got %+v", root)
+	}
+	pipe.runSyncFrame(
+		Column(
+			IgnorePointer(Div()),
+			RovingActive(Div()),
+			Div().InteractionScope(true).InheritInteractionState(true).BlockActivation(true).ExcludeFocus(true),
+		),
+		200, 100, 1,
+	)
+	for i, ch := range tree.rootNode().children {
+		if ch.cold != nil {
+			t.Fatalf("static wrapper/flag child[%d] must keep cold == nil, got %+v", i, ch.cold)
+		}
 	}
 }

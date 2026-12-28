@@ -116,7 +116,7 @@ func keyActivatable(t *treeStore, n *RenderNode) bool {
 }
 
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
-	if t == nil || !nodeEligibleForKeyInput(t, target) || target.cold == nil || target.cold.interact == nil {
+	if t == nil || !nodeEligibleForKeyInput(t, target) || nodeActivationBlocked(target) || target.cold == nil || target.cold.interact == nil {
 		return
 	}
 	targetID := target.id
@@ -207,19 +207,32 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
 }
 
+func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {
+	if key != KeyEnter && key != KeySpace {
+		return false
+	}
+	if key == KeySpace && isLinkSemanticNode(n) {
+		return false
+	}
+	if key == KeyEnter && isFormToggleSemanticRole(exportSemanticRole(n)) {
+		return false
+	}
+	return true
+}
+
 func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, epoch uint64) bool {
 	if w.focus.pendingSeq != focusSeqBefore || ev.Modifiers != ModifierNone {
 		return false
 	}
-	if ev.Key != KeyEnter && ev.Key != KeySpace {
-		return false
-	}
 	fn := w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !activationKeyMatchesNode(fn, ev.Key) {
 		return false
 	}
-	if ev.Key == KeySpace && isLinkSemanticNode(fn) {
+	if !keyActivatable(t, fn) && fn.flags&flagBlockActivation == 0 {
 		return false
+	}
+	if nodeActivationBlocked(fn) {
+		return true
 	}
 	if ev.Repeat {
 		return true
@@ -229,7 +242,7 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 		return true
 	}
 	fn = w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !keyActivatable(t, fn) || nodeActivationBlocked(fn) {
 		return true
 	}
 	w.input.activateNode(t, fn)

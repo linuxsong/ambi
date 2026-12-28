@@ -1617,7 +1617,106 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 	if err := compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef); err != nil {
 		return err
 	}
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	return compareTextLinkHitProjections(mainTree, refTree, mainToRef)
+}
+
+func compareIgnorePointerHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	var sampled map[Point]struct{}
+	if err := compareIgnorePointerPair(mainTree, refTree, mainTree.rootNode(), refTree.rootNode(), mainToRef, &sampled); err != nil {
+		return err
+	}
+	for _, ovID := range mainTree.overlays {
+		ovNode := mainTree.arena.resolve(ovID)
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			if ch == nil {
+				continue
+			}
+			rch := refTree.arena.resolve(mainToRef[ch.id])
+			if err := compareIgnorePointerPair(mainTree, refTree, ch, rch, mainToRef, &sampled); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compareIgnorePointerPair(
+	mainTree, refTree *treeStore,
+	m, r *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if m == nil || m.flags&(flagDead|flagHidden) != 0 || m.isOverlayHost() {
+		return nil
+	}
+	mIgn := m.flags&flagIgnorePointer != 0
+	rIgn := r != nil && r.flags&(flagDead|flagHidden) == 0 && !r.isOverlayHost() && r.flags&flagIgnorePointer != 0
+	if mIgn || rIgn {
+		if geom := eventGeometryNode(m); geom != nil && !geom.bounds.Empty() {
+			if err := sampleIgnorePointerPoint(mainTree, refTree, geom.bounds.Center(), mainToRef, sampled); err != nil {
+				return err
+			}
+		}
+		return sampleIgnorePointerSubtreeLeaves(mainTree, refTree, m, mainToRef, sampled)
+	}
+	for _, ch := range m.children {
+		if ch == nil {
+			continue
+		}
+		rch := refTree.arena.resolve(mainToRef[ch.id])
+		if err := compareIgnorePointerPair(mainTree, refTree, ch, rch, mainToRef, sampled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func skipIgnorePointerSampleNode(n *RenderNode) bool {
+	return n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost()
+}
+
+func sampleIgnorePointerSubtreeLeaves(
+	mainTree, refTree *treeStore,
+	n *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if skipIgnorePointerSampleNode(n) {
+		return nil
+	}
+	if !n.isTransparentHost() && !n.bounds.Empty() && len(n.children) == 0 {
+		if err := sampleIgnorePointerPoint(mainTree, refTree, n.bounds.Center(), mainToRef, sampled); err != nil {
+			return err
+		}
+	}
+	for _, ch := range n.children {
+		if err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, ch, mainToRef, sampled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sampleIgnorePointerPoint(
+	mainTree, refTree *treeStore,
+	pt Point,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if *sampled == nil {
+		*sampled = make(map[Point]struct{}, 8)
+	} else if _, seen := (*sampled)[pt]; seen {
+		return nil
+	}
+	(*sampled)[pt] = struct{}{}
+	return compareHitTestPoint("ignorePointer hitTestTree", mainTree, refTree, pt, mainToRef)
 }
 
 func compareTextLinkCount(mainTree, refTree *treeStore, mv oracleTreeView) error {

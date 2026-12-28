@@ -862,3 +862,218 @@ func TestD033ModalEdgeCasesAndKeyDispatchExtra(t *testing.T) {
 		t.Fatalf("SendKey+Settle advanced manual clock to %v", got)
 	}
 }
+
+func TestDivBlockActivationAndFormToggleEnter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pointer_block_retire_context_menu_and_busy_badge_passthrough", func(t *testing.T) {
+		t.Parallel()
+		blocked := NewState(true)
+		cardClicks := 0
+		btnClicks := 0
+		btnCtxMenus := 0
+		btnRef := NewRef()
+		roCbClicks := 0
+		checkedRadioClicks := 0
+
+		activeStyle := NewStyle().Width(60).Height(30).Active(NewStyle().Background(RGB(0xaa2222)).Build()).Build()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               240,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				blk := blocked.Get(cx)
+				return Column(
+					// 1. BlockActivation stops click & :active while preserving focus and right-click context menu.
+					Div().ID("blk-btn").Ref(btnRef).Focusable(true).BlockActivation(blk).Style(activeStyle).
+						OnClick(func(*Cx) { btnClicks++ }).
+						OnContextMenu(func(*Cx, ContextMenuEvent) bool { btnCtxMenus++; return true }),
+					// 2. Card with non-interactive RoleStatus+Busy badges (both plain and with active-style)
+					// MUST NOT block parent card clicks.
+					Div().ID("card").Style(NewStyle().Width(200).Height(50).Build()).OnClick(func(*Cx) { cardClicks++ }).Child(
+						Row(
+							WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+								Div().ID("busy-plain").Style(NewStyle().Width(60).Height(40).Build())),
+							WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+								Div().ID("busy-active-style").Style(activeStyle)),
+						),
+					),
+					// 3. ReadOnly toggle and Checked RoleRadio block pointer clicks.
+					WithSemantics(NewSemantics().Role(RoleCheckbox).ReadOnly(true).Build(),
+						Div().ID("ro-cb").Style(activeStyle).OnClick(func(*Cx) { roCbClicks++ })),
+					WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateTrue).Build(),
+						Div().ID("checked-radio").Style(activeStyle).OnClick(func(*Cx) { checkedRadioClicks++ })),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		clickAt := func(x, y float32) {
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: x, Y: y}})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: x, Y: y}})
+			hc.Frame()
+		}
+
+		// Blocked button: pointer down sets no :active, click does not fire, focus and context menu still work.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		btnNode := hc.win.pipeline.tree.arena.resolve(btnRef.NodeID())
+		if btnNode.flags&flagHasActive != 0 {
+			t.Fatal("BlockActivation(true) must prevent flagHasActive on press")
+		}
+		if btnNode.flags&flagHasFocus == 0 {
+			t.Fatal("BlockActivation(true) must still allow pointer focus")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnClicks != 0 {
+			t.Fatalf("blocked button fired click: %d", btnClicks)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonSecondary, Buttons: PointerButtonsSecondary, Position: Point{X: 15, Y: 15}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonSecondary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnCtxMenus != 1 {
+			t.Fatalf("BlockActivation(true) must preserve context menu: got %d, want 1", btnCtxMenus)
+		}
+
+		// Press while unblocked, then switch BlockActivation(true) mid-press -> retireSessionPresses clears :active.
+		blocked.Set(false)
+		hc.Frame()
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnNode.flags&flagHasActive == 0 {
+			t.Fatal("unblocked button expected flagHasActive on press")
+		}
+		blocked.Set(true)
+		hc.Frame()
+		if btnNode.flags&flagHasActive != 0 {
+			t.Fatal("mid-press BlockActivation(true) must retire active flag on commit")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnClicks != 0 {
+			t.Fatalf("retired press unexpectedly clicked: %d", btnClicks)
+		}
+
+		// Clicking both plain and active-style RoleStatus+Busy badges passes through to parent card!
+		clickAt(20, 45) // busy-plain inside card
+		clickAt(80, 45) // busy-active-style inside card
+		if cardClicks != 2 {
+			t.Fatalf("RoleStatus+Busy badges blocked parent card click: cardClicks=%d, want 2", cardClicks)
+		}
+
+		// ReadOnly checkbox and checked RoleRadio block clicks.
+		clickAt(15, 95)
+		clickAt(15, 125)
+		if roCbClicks != 0 || checkedRadioClicks != 0 {
+			t.Fatalf("ro-cb=%d checked-radio=%d, want 0/0", roCbClicks, checkedRadioClicks)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("keyboard_L2_form_toggle_Enter_bubbles_while_Space_toggles_and_menuitem_accepts_both", func(t *testing.T) {
+		t.Parallel()
+		formEnterHits := 0
+		cbAct := 0
+		swAct := 0
+		radAct := 0
+		miCbAct := 0
+		miRadAct := 0
+		busyNonActEnter := 0
+
+		cbRef := NewRef()
+		swRef := NewRef()
+		radRef := NewRef()
+		miCbRef := NewRef()
+		miRadRef := NewRef()
+		busyOnlyRef := NewRef()
+		blkNoClickRef := NewRef()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 240,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleCheckbox).Build(),
+					Div().Ref(cbRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { cbAct++ })),
+				WithSemantics(NewSemantics().Role(RoleSwitch).Build(),
+					Div().Ref(swRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { swAct++ })),
+				WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateFalse).Build(),
+					Div().Ref(radRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { radAct++ })),
+				WithSemantics(NewSemantics().Role(RoleMenuItemCheckbox).Build(),
+					Div().Ref(miCbRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { miCbAct++ })),
+				WithSemantics(NewSemantics().Role(RoleMenuItemRadio).Build(),
+					Div().Ref(miRadRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { miRadAct++ })),
+				WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+					Div().Ref(busyOnlyRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+						if ev.Key == KeyEnter {
+							busyNonActEnter++
+						}
+						return false
+					})),
+				Div().Ref(blkNoClickRef).Focusable(true).BlockActivation(true).Style(NewStyle().Width(20).Height(20).Build()),
+			).OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+				if ev.Key == KeyEnter {
+					formEnterHits++
+					return true
+				}
+				return false
+			}),
+		})
+		defer hc.Close()
+
+		focusAndKey := func(ref *Ref, key KeyName) {
+			hc.win.requestFocusRef(ref)
+			hc.Frame()
+			hc.win.sendKey(KeyEvent{Key: key})
+			hc.Frame()
+		}
+
+		// Form toggles: Enter bubbles to Form, Space toggles.
+		for _, tc := range []struct {
+			name  string
+			ref   *Ref
+			count *int
+		}{
+			{"checkbox", cbRef, &cbAct},
+			{"switch", swRef, &swAct},
+			{"radio", radRef, &radAct},
+		} {
+			beforeForm := formEnterHits
+			focusAndKey(tc.ref, KeyEnter)
+			if *tc.count != 0 || formEnterHits != beforeForm+1 {
+				t.Fatalf("%s Enter must bubble to Form: act=%d form=%d", tc.name, *tc.count, formEnterHits)
+			}
+			focusAndKey(tc.ref, KeySpace)
+			if *tc.count != 1 {
+				t.Fatalf("%s Space must toggle via L2: act=%d", tc.name, *tc.count)
+			}
+		}
+
+		// Menu item toggles: BOTH Enter and Space activate via L2 (Enter does NOT bubble to Form).
+		beforeMenuForm := formEnterHits
+		focusAndKey(miCbRef, KeyEnter)
+		focusAndKey(miCbRef, KeySpace)
+		focusAndKey(miRadRef, KeyEnter)
+		focusAndKey(miRadRef, KeySpace)
+		if miCbAct != 2 || miRadAct != 2 || formEnterHits != beforeMenuForm {
+			t.Fatalf("menuitem toggles failed: miCb=%d miRad=%d form=%d", miCbAct, miRadAct, formEnterHits)
+		}
+
+		// Non-activatable Busy focusable node does NOT swallow Enter (bubbles to Form).
+		beforeBusyForm := formEnterHits
+		focusAndKey(busyOnlyRef, KeyEnter)
+		if busyNonActEnter != 1 || formEnterHits != beforeBusyForm+1 {
+			t.Fatalf("non-activatable Busy node swallowed Enter: busyKey=%d form=%d", busyNonActEnter, formEnterHits)
+		}
+
+		// Explicit BlockActivation(true) even without onClick consumes Enter in L2.
+		beforeBlkForm := formEnterHits
+		focusAndKey(blkNoClickRef, KeyEnter)
+		if formEnterHits != beforeBlkForm {
+			t.Fatalf("explicit BlockActivation(true) leaked Enter to Form: %d -> %d", beforeBlkForm, formEnterHits)
+		}
+	})
+}

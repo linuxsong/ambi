@@ -15,9 +15,11 @@ type inheritedStyleCtx struct {
 	lang                langID
 	family              familyID
 	hasExplicitFamily   bool
+	interactionFlags    nodeFlags
 	hidden              bool
 	disabled            bool
 	private             bool
+	focusExcluded       bool
 	inErrorFallback     bool
 }
 
@@ -214,28 +216,27 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 }
 
 func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
-	if n.isTransparentHost() {
-		ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
-		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
-		ctx.private = ctx.private || n.flags&flagPrivate != 0
-		ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
-		return ctx
+	if !n.isTransparentHost() {
+		rs, isResolved := n.effectiveResolvedStyle()
+		var rawText Color
+		var hasRawText bool
+		if isResolved {
+			dyn := n.cold.dynStyle
+			rawText = dyn.lastRawTextColor
+			hasRawText = dyn.hasRawTextColor
+		} else if rs != nil && rs.set[0]&sTextColor != 0 {
+			rawText = rs.rawTextColor()
+			hasRawText = true
+		}
+		ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
+		if n.flags&flagInteractionScope != 0 {
+			ctx.interactionFlags = nodeScopeInteractionFlags(n, ctx.interactionFlags, n.flags&flagDisabled != 0, n.flags&flagStyleHidden != 0)
+		}
 	}
-	rs, isResolved := n.effectiveResolvedStyle()
-	var rawText Color
-	var hasRawText bool
-	if isResolved {
-		dyn := n.cold.dynStyle
-		rawText = dyn.lastRawTextColor
-		hasRawText = dyn.hasRawTextColor
-	} else if rs != nil && rs.set[0]&sTextColor != 0 {
-		rawText = rs.rawTextColor()
-		hasRawText = true
-	}
-	ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
 	ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
 	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 	ctx.private = ctx.private || n.flags&flagPrivate != 0
+	ctx.focusExcluded = ctx.focusExcluded || n.flags&flagFocusExcluded != 0
 	ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 	return ctx
 }
@@ -261,14 +262,17 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	effDisabled := ownDisabled || ctx.disabled
 	effStyleHidden := ownHidden || ctx.hidden
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || ctx.focusExcluded
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
+	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	n.setEffectiveLayoutDir(ctx.layoutDir)
 	ctx.private = effPrivate
 	ctx.disabled = effDisabled
 	ctx.hidden = effStyleHidden
+	ctx.focusExcluded = effFocusExcluded
 	ctx, fbInh := p.applyFallbackAndRedaction(n, ctx)
 	childInh |= fbInh
 	if prevDir != ctx.layoutDir {
@@ -279,6 +283,9 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
+	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		childInh |= inhFocusExcluded
 	}
 	styleHiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	if styleHiddenChanged {
@@ -323,9 +330,11 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	effDisabled := n.flags&flagOwnDisabled != 0 || nextCtx.disabled
 	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || nextCtx.focusExcluded
 	nextCtx.hidden = effStyleHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
+	nextCtx.focusExcluded = effFocusExcluded
 	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
 
 	opacity := float32(1)
@@ -340,6 +349,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
+	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	clips := n.kind == kindScrollView || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
 		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible)))
 	updateFlag(&n.flags, flagClips, clips)
@@ -358,8 +368,19 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
 		childInh |= inhPrivate
 	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		childInh |= inhFocusExcluded
+	}
 	if prevDir != nextCtx.layoutDir {
 		childInh |= inhLayoutDir
+	}
+	if n.flags&flagInteractionScope != 0 {
+		nextScopeFlags := nodeScopeInteractionFlags(n, nextCtx.interactionFlags, effDisabled, effStyleHidden)
+		if nextScopeFlags != nextCtx.interactionFlags ||
+			n.flags&(flagDisabled|flagStyleHidden) != prevFlags&(flagDisabled|flagStyleHidden) {
+			childInh |= inhInteraction
+		}
+		nextCtx.interactionFlags = nextScopeFlags
 	}
 
 	p.markStaticStyleDirty(n, rs, prevFlags, prevOpacity, prevDir, effMask, nextCtx.layoutDir)
@@ -397,6 +418,9 @@ func (p *framePipeline) markStaticStyleDirty(
 	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		p.tree.markDirty(n, dirtySemantics)
+	}
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
@@ -412,7 +436,24 @@ func (p *framePipeline) markStaticStyleDirty(
 // when a node is hidden via ctx.hidden or ownHidden. Pre-positioned for M1.6c-2
 // to append flagHasDragOver cleanly. effDisabled strips only
 // flagHasHover | flagHasActive (D4470 #4).
-const transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
+const (
+	transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
+	interactionStateMask       = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging
+)
+
+func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, effStyleHidden bool) nodeFlags {
+	flags := n.flags & interactionStateMask
+	if n.flags&flagInheritInteraction != 0 {
+		flags |= inherited
+	}
+	if effStyleHidden {
+		flags &^= transientPointerStateFlags
+	}
+	if effDisabled {
+		flags &^= flagHasHover | flagHasActive
+	}
+	return flags
+}
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
 	dyn := n.ensureDynStyle()
@@ -427,7 +468,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
-	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+	desiredStateFlags := n.flags & interactionStateMask
+	if n.flags&flagInheritInteraction != 0 {
+		desiredStateFlags |= ctx.interactionFlags
+	}
 	if ctx.hidden {
 		desiredStateFlags &^= transientPointerStateFlags
 	}
@@ -445,7 +489,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		nextCtx.hidden = n.flags&flagStyleHidden != 0
 		nextCtx.disabled = effDisabled
 		nextCtx.private = n.flags&flagPrivate != 0
+		nextCtx.focusExcluded = n.flags&flagFocusExcluded != 0
 		nextCtx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
+		if n.flags&flagInteractionScope != 0 {
+			nextCtx.interactionFlags = nodeScopeInteractionFlags(n, nextCtx.interactionFlags, effDisabled, nextCtx.hidden)
+		}
 		return nextCtx, 0
 	}
 
@@ -497,9 +545,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	effStyleHidden := ownHidden || nextCtx.hidden
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || nextCtx.focusExcluded
 	nextCtx.hidden = effStyleHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
+	nextCtx.focusExcluded = effFocusExcluded
 	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
 
 	dst.resolveColorTokens(nextCtx.theme)
@@ -516,6 +566,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
+	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	clips := n.kind == kindScrollView ||
 		(dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
 		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
@@ -540,8 +591,19 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
 		childInh |= inhPrivate
 	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		childInh |= inhFocusExcluded
+	}
 	if prevDir != nextCtx.layoutDir {
 		childInh |= inhLayoutDir
+	}
+	if n.flags&flagInteractionScope != 0 {
+		nextScopeFlags := nodeScopeInteractionFlags(n, nextCtx.interactionFlags, effDisabled, effStyleHidden)
+		if nextScopeFlags != nextCtx.interactionFlags ||
+			n.flags&(flagDisabled|flagStyleHidden) != prevFlags&(flagDisabled|flagStyleHidden) {
+			childInh |= inhInteraction
+		}
+		nextCtx.interactionFlags = nextScopeFlags
 	}
 
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
@@ -720,6 +782,9 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
+	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		p.tree.markDirty(n, dirtySemantics)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)

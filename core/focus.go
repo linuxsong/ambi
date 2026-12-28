@@ -76,16 +76,37 @@ type activeEditSession struct {
 	pasteEpoch       uint64
 }
 
+type pendingRovingActivateState struct {
+	gen         uint64 // monotonic invalidation epoch bumped on setPendingFocus/hide/setActive(false)
+	active      bool
+	expectedSeq uint64
+	groupID     NodeID
+	targetID    NodeID
+}
+
+func (s *pendingRovingActivateState) clearPending() {
+	s.active = false
+	s.expectedSeq = 0
+	s.groupID = 0
+	s.targetID = 0
+}
+
+func (s *pendingRovingActivateState) invalidate() {
+	s.gen++
+	s.clearPending()
+}
+
 type focusState struct {
-	nodeID            NodeID
-	focusVisible      bool
-	lastInputKeyboard bool
-	pending           pendingFocusIntent
-	pendingSeq        uint64
-	overlayStack      []overlayFocusEntry
-	snap              preFrameFocusSnapshot
-	activeEdit        activeEditSession
-	nextPasteEpoch    uint64
+	nodeID                NodeID
+	focusVisible          bool
+	lastInputKeyboard     bool
+	pending               pendingFocusIntent
+	pendingSeq            uint64
+	pendingRovingActivate pendingRovingActivateState
+	overlayStack          []overlayFocusEntry
+	snap                  preFrameFocusSnapshot
+	activeEdit            activeEditSession
+	nextPasteEpoch        uint64
 }
 
 func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
@@ -94,6 +115,7 @@ func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
 		n.flags&flagFocusable != 0 &&
 		n.flags&flagHidden == 0 &&
 		n.flags&flagDisabled == 0 &&
+		n.flags&flagFocusExcluded == 0 &&
 		!nodeBlockedByOwnOverlay(n)
 }
 
@@ -233,7 +255,7 @@ func buildOverlayTabPlan(t *treeStore, plan *overlayTabPlan, modalFilter *Render
 		var insertAfter NodeID
 		var insertAfterHost NodeID
 		if insertAfterNode != nil &&
-			insertAfterNode.flags&(flagDead|flagHidden|flagDisabled) == 0 &&
+			insertAfterNode.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) == 0 &&
 			!nodeBlockedByOverlay(t, insertAfterNode) {
 			if owner := rovingTabOwner(insertAfterNode); owner != nil {
 				insertAfterNode = owner
@@ -309,7 +331,7 @@ func collectTabStopsWithPlan(t *treeStore, root *RenderNode, dst []NodeID) []Nod
 }
 
 func skipFocusTraversalNode(n *RenderNode) bool {
-	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.isOverlayHost()
+	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) != 0 || n.isOverlayHost()
 }
 
 func collectTabStopsWithPlanNode(t *treeStore, n *RenderNode, plan *overlayTabPlan, dst []NodeID) []NodeID {
@@ -941,6 +963,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	startVisible := f.focusVisible
 	intent := f.pending
 	intentSeq := f.pendingSeq
+	act := f.pendingRovingActivate
+	f.pendingRovingActivate.clearPending()
 	f.pending = pendingFocusIntent{}
 
 	// Step 1: resolve explicit focus intent and distinguish programmatic vs pointer source.
@@ -993,6 +1017,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
 		if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {
 			oldNode.flags &^= flagHasFocus
+			if oldNode.flags&flagInteractionScope != 0 {
+				oldNode.addInhDirtyMask(inhInteraction)
+			}
 			tree.markDirty(oldNode, focusDirty)
 			if oldNode.kind == kindTextLink {
 				markTextLinkVisualDirty(tree, oldNode, true)
@@ -1000,6 +1027,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		}
 		if newNode := tree.arena.resolve(curFocus); newNode != nil {
 			newNode.flags |= flagHasFocus
+			if curFocus != startFocus && newNode.flags&flagInteractionScope != 0 {
+				newNode.addInhDirtyMask(inhInteraction)
+			}
 			tree.markDirty(newNode, focusDirty)
 			if newNode.kind == kindTextLink {
 				markTextLinkVisualDirty(tree, newNode, true)
@@ -1018,6 +1048,18 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	// Migrate active edit session unconditionally before any early return so
 	// same-node TextFieldState swaps and OnEditEnd updates still settle.
 	w.migrateActiveEditSession(tree, curFocus)
+
+	if act.active &&
+		intentHandled &&
+		intentSeq == act.expectedSeq &&
+		curFocus == act.targetID &&
+		f.pendingRovingActivate.gen == act.gen &&
+		resolvePendingRovingActivateTarget(tree, act.groupID, act.targetID) != nil {
+		groupID, targetID, expectedSeq, expectedGen := act.groupID, act.targetID, act.expectedSeq, act.gen
+		w.pipeline.enqueuePostEvent(func() {
+			w.runPendingRovingActivate(groupID, targetID, expectedSeq, expectedGen)
+		})
+	}
 }
 
 // bumpActiveEditPasteEpoch advances activeEdit.pasteEpoch while an editable
@@ -1154,6 +1196,7 @@ func expandRadii(radii [4]float32, delta float32) [4]float32 {
 }
 
 func (w *Window) setPendingFocus(intent pendingFocusIntent) {
+	w.focus.pendingRovingActivate.invalidate()
 	w.focus.pending = intent
 	w.focus.pendingSeq++
 	w.async.abortPasteQueue()

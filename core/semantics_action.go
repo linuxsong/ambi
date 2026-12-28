@@ -208,6 +208,9 @@ func semanticNodeSupportsAction(t *treeStore, n *RenderNode, op semActionMask) b
 }
 
 func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) {
+	if nodeActivationBlocked(target) {
+		return
+	}
 	if target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
 		fn := target.cold.semantics.spec.onActivate
 		w.input.withNodeEventCx(t, target, fn)

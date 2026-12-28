@@ -1038,7 +1038,7 @@ func TestRovingOracleHelpersAndUnitBranches(t *testing.T) {
 	if rovingStop(nil, mn) != nil || rovingStop(mt, nil) != nil {
 		t.Fatal("rovingStop nil guards failed")
 	}
-	if pickRovingTarget(rovingArrowScan{}, rovingCmdNone, RovingWrap) != nil {
+	if pickRovingTarget(rovingArrowScan{}, rovingCmdNone, RovingWrap).node != nil {
 		t.Fatal("pickRovingTarget default must return nil")
 	}
 	recordRovingFocus(nil, 0)
@@ -1368,4 +1368,401 @@ func BenchmarkRovingArrowZeroAllocs(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RovingActive_empty_typed_nil_scroll_priority_and_strict_encapsulation", func(t *testing.T) {
+		t.Parallel()
+		if RovingActive(nil) != emptySlotSingleton || RovingActive(When(false, Div())) != emptySlotSingleton {
+			t.Fatal("RovingActive empty slot must return emptySlotSingleton")
+		}
+		var nilRA *rovingActiveElement
+		if !nilRA.isNilElem() || nilRA.wrappedChild() != nil {
+			t.Fatal("typed-nil rovingActiveElement guard failed")
+		}
+
+		// Priority chain (ActiveRef > RovingActive > lastFocused > first) + ScrollView subRovingActive propagation.
+		useRef := NewState(false)
+		refA, refB, refC := NewRef(), NewRef(), NewRef()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				opts := RovingOptions{Orientation: RovingHorizontal}
+				if useRef.Get(cx) {
+					opts.ActiveRef = refC
+				}
+				return RovingGroup(opts,
+					ScrollView(ScrollViewSpec{
+						Child: Row(
+							rovingBtn(refA, "a"),
+							RovingActive(rovingBtn(refB, "b")),
+							rovingBtn(refC, "c"),
+						),
+					}).Style(NewStyle().Width(160).Height(60).Build()),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		stops := collectAllTabStops(tree, tree.rootNode(), nil)
+		if len(stops) != 1 || stops[0] != refB.NodeID() {
+			t.Fatalf("RovingActive stop through ScrollView = %v, want [b=%d]", stops, refB.NodeID())
+		}
+		useRef.Set(true)
+		hc.Frame()
+		stops2 := collectAllTabStops(tree, tree.rootNode(), nil)
+		if len(stops2) != 1 || stops2[0] != refC.NodeID() {
+			t.Fatalf("ActiveRef must take precedence over RovingActive: got %v, want [c=%d]", stops2, refC.NodeID())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+
+		// Strict subgroup encapsulation matrix (4 cases):
+		// 1. Same-axis Outer(H) -> [Sub1(H, RovingActive(b)), a]: Outer's own stop is NOT hijacked by Sub1's internal RovingActive.
+		// 2. Orthogonal Outer(V) -> [Sub1(H, RovingActive(btnC)), btnSave]: Outer's lastFocused(btnSave) is NOT hijacked.
+		// 3. Outer(H) -> RovingActive(Sub1(H)): Outer delegates to rovingStop(Sub1), preserving Sub1.lastFocused.
+		subB, subD, outerA, outerSave := NewRef(), NewRef(), NewRef(), NewRef()
+		markSub1 := NewState(false)
+		hcEnc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				sub1 := RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+					Row(rovingBtn(subD, "sub-d"), RovingActive(rovingBtn(subB, "sub-b"))),
+				)
+				firstChild := sub1
+				if markSub1.Get(cx) {
+					firstChild = RovingActive(sub1)
+				}
+				return RovingGroup(RovingOptions{Orientation: RovingVertical},
+					Column(
+						firstChild,
+						rovingBtn(outerSave, "save"),
+					),
+				)
+			}),
+		})
+		defer hcEnc.Close()
+		// Focus outerSave so Outer.lastFocused = outerSave; Sub1's internal RovingActive(subB) must NOT hijack Outer!
+		hcEnc.win.requestFocusRef(outerSave)
+		hcEnc.Frame()
+		encStops := collectAllTabStops(hcEnc.win.pipeline.tree, hcEnc.win.pipeline.tree.rootNode(), nil)
+		if len(encStops) != 1 || encStops[0] != outerSave.NodeID() {
+			t.Fatalf("subgroup internal RovingActive hijacked outer lastFocused: got %v, want [save=%d]", encStops, outerSave.NodeID())
+		}
+		// Explicitly wrapping Sub1 in RovingActive(sub1) delegates to rovingStop(sub1) == subB.
+		markSub1.Set(true)
+		hcEnc.Frame()
+		encStops2 := collectAllTabStops(hcEnc.win.pipeline.tree, hcEnc.win.pipeline.tree.rootNode(), nil)
+		if len(encStops2) != 1 || encStops2[0] != subB.NodeID() {
+			t.Fatalf("outer RovingActive(sub1) did not delegate to rovingStop(sub1): got %v, want [subB=%d]", encStops2, subB.NodeID())
+		}
+
+		// Same-axis Outer(H) -> [Sub1(H, RovingActive(subB)), RovingActive(outerA)]: outer chooses outerA, not subB.
+		subB2, outerA2 := NewRef(), NewRef()
+		hcSame := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 80,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				Row(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(RovingActive(rovingBtn(subB2, "sb2")))),
+					RovingActive(rovingBtn(outerA2, "oa2")),
+				),
+			),
+		})
+		defer hcSame.Close()
+		sameStops := collectAllTabStops(hcSame.win.pipeline.tree, hcSame.win.pipeline.tree.rootNode(), nil)
+		if len(sameStops) != 1 || sameStops[0] != outerA2.NodeID() {
+			t.Fatalf("same-axis subgroup internal RovingActive hijacked outer RovingActive: got %v, want [oa2=%d]", sameStops, outerA2.NodeID())
+		}
+		_ = outerA
+	})
+
+	t.Run("async_ActivateOnMove_three_stage_invalidation_and_guards", func(t *testing.T) {
+		t.Parallel()
+		activateOnMove := NewState(true)
+		blockTarget := NewState(false)
+		showPop := NewState(false)
+		popDismissDeactivate := false
+		popDismissBlock := false
+		popDismissDisable := false
+		popDismissed := 0
+		var activated []string
+
+		ref1, ref2, ref3, subRef := NewRef(), NewRef(), NewRef(), NewRef()
+		var hc *headlessCore
+		hc = newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               180,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				aom := activateOnMove.Get(cx)
+				blk := blockTarget.Get(cx)
+				var popContent func(*Cx) Element
+				if showPop.Get(cx) {
+					popContent = func(*Cx) Element { return Div().ID("pop").Style(NewStyle().Width(40).Height(30).Build()) }
+				}
+				return Column(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActivateOnMove: aom},
+						Row(
+							Div().ID("t1").Ref(ref1).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).
+								OnClick(func(*Cx) { activated = append(activated, "t1") }),
+							Div().ID("t2").Ref(ref2).Focusable(true).BlockActivation(blk).Style(NewStyle().Width(30).Height(24).Build()).
+								OnClick(func(*Cx) { activated = append(activated, "t2") }),
+							// Subgroup with distinct ActivateOnMove=false stays an independent active subgroup (no flattening)
+							// and moving onto it via outer arrow must NOT auto-activate subgroup slot.
+							RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActivateOnMove: false},
+								Row(
+									Div().ID("sub1").Ref(subRef).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).
+										OnClick(func(*Cx) { activated = append(activated, "sub1") }),
+								),
+							),
+							Div().ID("t3").Ref(ref3).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).
+								OnClick(func(*Cx) { activated = append(activated, "t3") }),
+						),
+					),
+					Overlay(OverlaySpec{
+						TriggerRef:            ref2,
+						Position:              &Point{X: 100, Y: 60},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							popDismissed++
+							if popDismissDeactivate {
+								hc.win.setActive(false)
+							}
+							if popDismissBlock {
+								blockTarget.Set(true)
+								if n := hc.win.pipeline.tree.arena.resolve(ref2.NodeID()); n != nil {
+									n.flags |= flagBlockActivation
+								}
+							}
+							if popDismissDisable {
+								activateOnMove.Set(false)
+								if n := hc.win.pipeline.tree.arena.resolve(ref2.NodeID()); n != nil {
+									if g := rovingDirectOwner(n); g != nil && g.cold != nil && g.cold.roving != nil {
+										g.cold.roving.opts.ActivateOnMove = false
+									}
+								}
+							}
+						},
+						Content: popContent,
+					}),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// 1. Focus t1, press Right -> Stage 1 records pendingRovingActivate, Stage 2 settles focus on t2 and
+		// enqueues Stage 3, Stage 3 activates t2 asynchronously in phaseDraining.
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		if len(activated) != 0 {
+			t.Fatalf("ActivateOnMove must NOT fire synchronously on KeyDown: %v", activated)
+		}
+		hc.Settle()
+		if hc.win.focus.nodeID != ref2.NodeID() || !slices.Equal(activated, []string{"t2"}) {
+			t.Fatalf("async ActivateOnMove t1->t2 mismatch: focus=%d activated=%v", hc.win.focus.nodeID, activated)
+		}
+
+		// 2. Move from t2 -> sub1 (fromSubGroup == true): focuses sub1 without auto-activating.
+		activated = nil
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+		if hc.win.focus.nodeID != subRef.NodeID() || len(activated) != 0 {
+			t.Fatalf("moving into subgroup must not ActivateOnMove: focus=%d activated=%v", hc.win.focus.nodeID, activated)
+		}
+
+		// 3. Re-entrant setPendingFocus away and back to same targetID invalidates pendingRovingActivate.
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		activated = nil
+		hc.win.sendKey(KeyEvent{Key: KeyRight}) // targets ref2
+		hc.win.requestFocusRef(ref3)            // invalidates gen & bumps seq
+		hc.win.requestFocusRef(ref2)            // back to ref2, but new seq/gen
+		hc.Settle()
+		if hc.win.focus.nodeID != ref2.NodeID() || len(activated) != 0 {
+			t.Fatalf("re-entrant setPendingFocus must cancel pending ActivateOnMove: focus=%d activated=%v", hc.win.focus.nodeID, activated)
+		}
+
+		// 4. hide()->show() and setActive(false)->setActive(true) before drain invalidate gen (without bumping hide pendingSeq).
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		activated = nil
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		seqBeforeHide := hc.win.focus.pendingSeq
+		hc.win.hide()
+		if hc.win.focus.pendingSeq != seqBeforeHide {
+			t.Fatalf("Window.hide must not bump pendingSeq: %d -> %d", seqBeforeHide, hc.win.focus.pendingSeq)
+		}
+		hc.win.show()
+		hc.Settle()
+		if len(activated) != 0 {
+			t.Fatalf("hide()->show() must cancel pending ActivateOnMove: %v", activated)
+		}
+
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		activated = nil
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		hc.win.setActive(false)
+		hc.win.setActive(true)
+		hc.Settle()
+		if len(activated) != 0 {
+			t.Fatalf("setActive(false)->setActive(true) must cancel pending ActivateOnMove: %v", activated)
+		}
+
+		// 5. Non-modal overlay anchored on trigger ref2: dismissOverlaysForActivation returns suppress==true -> no activate,
+		// and OnDismiss calling setActive(false) fires OnDismiss exactly once (pushActionEpoch).
+		hc.win.requestFocusRef(ref1)
+		showPop.Set(true)
+		hc.Frame()
+		activated = nil
+		popDismissed = 0
+		popDismissDeactivate = true
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+		popDismissDeactivate = false
+		hc.win.setActive(true)
+		showPop.Set(false)
+		hc.Frame()
+		if len(activated) != 0 || popDismissed != 1 {
+			t.Fatalf("overlay trigger suppress/OnDismiss mismatch: activated=%v popDismissed=%d", activated, popDismissed)
+		}
+
+		// 6. Dynamic ActivateOnMove=false before commit does not activate.
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		activated = nil
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		activateOnMove.Set(false)
+		hc.Settle()
+		if len(activated) != 0 {
+			t.Fatalf("disabling ActivateOnMove before commit unexpectedly activated: %v", activated)
+		}
+		activateOnMove.Set(true)
+		hc.Frame()
+
+		// 7. White-box direct checks for resolvePendingRovingActivateTarget all 4 early-return branches
+		// and Stage 3 inactive/hidden/revoked early returns.
+		tree := hc.win.pipeline.tree
+		t2Node := tree.arena.resolve(ref2.NodeID())
+		gNode := rovingDirectOwner(t2Node)
+		if gNode == nil {
+			t.Fatal("rovingDirectOwner(t2) returned nil")
+		}
+		if resolvePendingRovingActivateTarget(nil, gNode.id, t2Node.id) != nil {
+			t.Fatal("nil tree must return nil")
+		}
+		if resolvePendingRovingActivateTarget(tree, 0, t2Node.id) != nil {
+			t.Fatal("invalid groupID must return nil")
+		}
+		if resolvePendingRovingActivateTarget(tree, t2Node.id, t2Node.id) != nil {
+			t.Fatal("non-roving groupID must return nil")
+		}
+		if resolvePendingRovingActivateTarget(tree, gNode.id, subRef.NodeID()) != nil {
+			t.Fatal("subgroup target owned by inner group must return nil")
+		}
+		blockTarget.Set(true)
+		hc.Frame()
+		if resolvePendingRovingActivateTarget(tree, gNode.id, ref2.NodeID()) != nil {
+			t.Fatal("blocked target must return nil")
+		}
+		blockTarget.Set(false)
+		hc.Frame()
+
+		// Stage 3 early returns:
+		// (a) expectedGen mismatch, (b) hidden window, (c) pre-dismiss target becomes ineligible
+		// between Stage 2 and Stage 3, (d) post-dismiss target becomes ineligible inside non-trigger OnDismiss.
+		hc.win.requestFocusRef(ref2)
+		hc.Frame()
+		curSeq := hc.win.focus.pendingSeq
+		curGen := hc.win.focus.pendingRovingActivate.gen
+		hc.win.runPendingRovingActivate(gNode.id, ref2.NodeID(), curSeq, curGen+99)
+		hc.win.hide()
+		hc.win.runPendingRovingActivate(gNode.id, ref2.NodeID(), curSeq, hc.win.focus.pendingRovingActivate.gen)
+		hc.win.show()
+
+		// (c) Target becomes activation-blocked before Stage 3 runs (first resolvePendingRovingActivateTarget == nil).
+		activated = nil
+		curSeq = hc.win.focus.pendingSeq
+		curGen = hc.win.focus.pendingRovingActivate.gen
+		t2Node.flags |= flagBlockActivation
+		hc.win.runPendingRovingActivate(gNode.id, ref2.NodeID(), curSeq, curGen)
+		t2Node.flags &^= flagBlockActivation
+		if len(activated) != 0 {
+			t.Fatalf("Stage 3 pre-dismiss blocked target unexpectedly activated: %v", activated)
+		}
+
+		// (d) Non-trigger overlay (suppress == false) disables ActivateOnMove / blocks target inside OnDismiss,
+		// hitting the post-dismiss resolvePendingRovingActivateTarget == nil guard.
+		showNonTrig := NewState(true)
+		var nonTrigActivated []string
+		ntRef1, ntRef2 := NewRef(), NewRef()
+		var hcNT *headlessCore
+		hcNT = newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 120,
+			Root: Func(func(cx *Cx) Element {
+				var ovContent func(*Cx) Element
+				if showNonTrig.Get(cx) {
+					ovContent = func(*Cx) Element { return Div().ID("nt-pop").Style(NewStyle().Width(30).Height(20).Build()) }
+				}
+				return Column(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActivateOnMove: true},
+						Row(
+							Div().ID("nt1").Ref(ntRef1).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).
+								OnClick(func(*Cx) { nonTrigActivated = append(nonTrigActivated, "nt1") }),
+							Div().ID("nt2").Ref(ntRef2).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).
+								OnClick(func(*Cx) { nonTrigActivated = append(nonTrigActivated, "nt2") }),
+						),
+					),
+					Overlay(OverlaySpec{
+						Position:              &Point{X: 120, Y: 60},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							showNonTrig.Set(false)
+							if n := hcNT.win.pipeline.tree.arena.resolve(ntRef2.NodeID()); n != nil {
+								n.flags |= flagBlockActivation
+							}
+						},
+						Content: ovContent,
+					}),
+				)
+			}),
+		})
+		defer hcNT.Close()
+		hcNT.win.requestFocusRef(ntRef1)
+		hcNT.Frame()
+		sendKeyAndSettle(hcNT, KeyEvent{Key: KeyRight})
+		if len(nonTrigActivated) != 0 {
+			t.Fatalf("post-dismiss blocked target must not activate: %v", nonTrigActivated)
+		}
+
+		// Exercise popDismissBlock & popDismissDisable flags cleanly on trigger overlay too.
+		popDismissBlock = true
+		popDismissDisable = true
+		showPop.Set(true)
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+		popDismissBlock = false
+		popDismissDisable = false
+		blockTarget.Set(false)
+		activateOnMove.Set(true)
+		showPop.Set(false)
+		hc.Frame()
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after ActivateOnMove tests failed: %v", err)
+		}
+	})
 }

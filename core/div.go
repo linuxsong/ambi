@@ -1,5 +1,14 @@
 package core
 
+type divFlag uint8
+
+const (
+	divFlagInteractionScope   divFlag = 1 << iota // bit 0 -> flagInteractionScope (bit 23)
+	divFlagInheritInteraction                     // bit 1 -> flagInheritInteraction (bit 24)
+	divFlagBlockActivation                        // bit 2 -> flagBlockActivation (bit 25)
+	divFlagExcludeFocus                           // bit 3 -> flagOwnFocusExcluded (bit 26)
+)
+
 // DivElement describes a flex or grid container node produced by Div, Row, Column, or Grid.
 type DivElement struct {
 	children  []Element
@@ -14,6 +23,7 @@ type DivElement struct {
 	private   bool
 	disabled  bool
 	focusable bool
+	flags     divFlag
 	interact  *divInteract
 }
 
@@ -109,6 +119,42 @@ func (d *DivElement) Focusable(v bool) *DivElement {
 	}
 	d.focusable = v
 	return d
+}
+
+func (d *DivElement) setDivFlag(bit divFlag, v bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if v {
+		d.flags |= bit
+	} else {
+		d.flags &^= bit
+	}
+	return d
+}
+
+// InteractionScope publishes this container's effective interaction flags
+// (hover/focus/active/dragging) to descendants opting in via InheritInteractionState.
+func (d *DivElement) InteractionScope(v bool) *DivElement {
+	return d.setDivFlag(divFlagInteractionScope, v)
+}
+
+// InheritInteractionState merges the enclosing InteractionScope's effective
+// interaction flags into this container's dynamic state style resolution.
+func (d *DivElement) InheritInteractionState(v bool) *DivElement {
+	return d.setDivFlag(divFlagInheritInteraction, v)
+}
+
+// BlockActivation stops click, keyboard L2, and semantic activate/toggle
+// triggers on this container without blocking focus, hover, or context menus.
+func (d *DivElement) BlockActivation(v bool) *DivElement {
+	return d.setDivFlag(divFlagBlockActivation, v)
+}
+
+// ExcludeFocus excludes this container and its descendants (except modal
+// overlays) from keyboard focus traversal, programmatic focus, and semActFocus.
+func (d *DivElement) ExcludeFocus(v bool) *DivElement {
+	return d.setDivFlag(divFlagExcludeFocus, v)
 }
 
 func (d *DivElement) ensureInteract() *divInteract {

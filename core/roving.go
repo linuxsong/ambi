@@ -34,10 +34,11 @@ const (
 
 // RovingOptions configures a RovingGroup transparent focus wrapper.
 type RovingOptions struct {
-	Orientation RovingOrientation
-	Boundary    RovingBoundary
-	HomeEnd     RovingHomeEnd
-	ActiveRef   *Ref
+	Orientation    RovingOrientation
+	Boundary       RovingBoundary
+	HomeEnd        RovingHomeEnd
+	ActivateOnMove bool
+	ActiveRef      *Ref
 }
 
 type rovingCold struct {
@@ -74,6 +75,37 @@ func normalizeRovingOptions(opts RovingOptions) RovingOptions {
 	return opts
 }
 
+type rovingActiveElement struct {
+	child Element
+}
+
+func (*rovingActiveElement) isElement() {}
+
+func (r *rovingActiveElement) isNilElem() bool { return r == nil }
+
+func (r *rovingActiveElement) wrappedChild() Element {
+	if r == nil {
+		return nil
+	}
+	return r.child
+}
+
+// RovingActive marks child as the preferred roving tab-stop slot inside its
+// enclosing RovingGroup when ActiveRef is unset, without creating a RenderNode
+// or allocating nodeCold. Empty single-slot subtrees return emptySlotSingleton.
+func RovingActive(child Element) Element {
+	if isEmptySingleSlot(child) {
+		return emptySlotSingleton
+	}
+	return &rovingActiveElement{child: child}
+}
+
+var (
+	_ Element            = (*rovingActiveElement)(nil)
+	_ nilCheckable       = (*rovingActiveElement)(nil)
+	_ transparentWrapper = (*rovingActiveElement)(nil)
+)
+
 // RovingGroup wraps child as a roving-tabindex focus group without creating an extra layout box.
 // Valid empty single-slot subtrees return emptySlotSingleton with zero allocation;
 // multi-element control flow is rejected during reconciliation via reconcileSingleRoot.
@@ -107,7 +139,7 @@ func syncNodeRoving(c *nodeCold, meta elemMeta) {
 func nodeHasLiveRoving(n *RenderNode) bool {
 	return n != nil &&
 		!n.isOverlayHost() &&
-		n.flags&(flagDead|flagHidden|flagDisabled) == 0 &&
+		n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) == 0 &&
 		!nodeBlockedByOwnOverlay(n) &&
 		n.cold != nil &&
 		n.cold.roving != nil
@@ -118,14 +150,15 @@ func isActiveRovingGroup(n *RenderNode) bool {
 		return false
 	}
 	opts := n.cold.roving.opts
-	if opts.ActiveRef != nil || opts.Orientation == RovingBoth {
+	if opts.ActiveRef != nil || opts.Orientation == RovingBoth || n.sub&subRovingActive != 0 {
 		return true
 	}
 	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
 		if !nodeHasLiveRoving(cur) {
 			continue
 		}
-		return cur.cold.roving.opts.Orientation != opts.Orientation
+		return cur.cold.roving.opts.Orientation != opts.Orientation ||
+			cur.cold.roving.opts.ActivateOnMove != opts.ActivateOnMove
 	}
 	return true
 }
@@ -152,7 +185,38 @@ func recordRovingFocus(t *treeStore, focusedID NodeID) {
 }
 
 func rovingScanSkip(n *RenderNode) bool {
-	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.isOverlayHost()
+	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) != 0 || n.isOverlayHost()
+}
+
+func firstRovingActiveSlot(t *treeStore, g, cur *RenderNode, inheritedActive bool) *RenderNode {
+	if rovingScanSkip(cur) {
+		return nil
+	}
+	// Never treat an outer RovingActive(g) annotation as an inner slot anchor for g itself.
+	ownActive := cur != g && cur.flags&flagRovingActive != 0
+	activeHere := inheritedActive || ownActive
+	if cur != g && isActiveRovingGroup(cur) {
+		// Strict encapsulation: delegate to an independent active subgroup ONLY when
+		// g itself (or an enclosing wrapper inside g) explicitly marked cur with
+		// RovingActive(cur). A subgroup's internal RovingActive(child) belongs strictly
+		// to that subgroup and never hijacks g's lastFocused or g's own RovingActive.
+		if activeHere {
+			return rovingStop(t, cur)
+		}
+		return nil
+	}
+	if activeHere && canReceiveFocus(t, cur) {
+		return cur
+	}
+	if !activeHere && cur.below&subRovingActive == 0 {
+		return nil
+	}
+	for _, ch := range cur.children {
+		if slot := firstRovingActiveSlot(t, g, ch, activeHere); slot != nil {
+			return slot
+		}
+	}
+	return nil
 }
 
 func firstRovingSlot(t *treeStore, g, cur *RenderNode) *RenderNode {
@@ -185,6 +249,9 @@ func rovingStop(t *treeStore, g *RenderNode) *RenderNode {
 				return target
 			}
 		}
+	}
+	if activeSlot := firstRovingActiveSlot(t, g, g, false); activeSlot != nil {
+		return activeSlot
 	}
 	if cand := t.arena.resolve(rc.lastFocused); cand != nil && isSameLayerDescendantOrSelf(cand, g) {
 		var directSub *RenderNode
@@ -250,29 +317,35 @@ func resolveRovingCommand(opts RovingOptions, dir LayoutDirection, ev KeyEvent) 
 	return rovingCmdNone
 }
 
+type rovingSlotHit struct {
+	node         *RenderNode
+	fromSubGroup bool
+}
+
 type rovingArrowScan struct {
 	focused     *RenderNode
-	first       *RenderNode
-	prev        *RenderNode
-	after       *RenderNode
-	last        *RenderNode
-	matchedSlot *RenderNode
+	first       rovingSlotHit
+	prev        rovingSlotHit
+	after       rovingSlotHit
+	last        rovingSlotHit
+	matchedSlot rovingSlotHit
 	matched     bool
 }
 
 func (st *rovingArrowScan) visit(slot, subGroup *RenderNode) {
-	if st.first == nil {
-		st.first = slot
+	hit := rovingSlotHit{node: slot, fromSubGroup: subGroup != nil}
+	if st.first.node == nil {
+		st.first = hit
 	}
-	if st.matched && st.after == nil {
-		st.after = slot
+	if st.matched && st.after.node == nil {
+		st.after = hit
 	}
 	if slot == st.focused || (subGroup != nil && isSameLayerDescendantOrSelf(st.focused, subGroup)) {
 		st.matched = true
-		st.matchedSlot = slot
+		st.matchedSlot = hit
 		st.prev = st.last
 	}
-	st.last = slot
+	st.last = hit
 }
 
 func scanRovingArrow(t *treeStore, g, cur *RenderNode, st *rovingArrowScan) {
@@ -293,14 +366,14 @@ func scanRovingArrow(t *treeStore, g, cur *RenderNode, st *rovingArrowScan) {
 	}
 }
 
-func pickRovingTarget(st rovingArrowScan, cmd rovingCommand, boundary RovingBoundary) *RenderNode {
+func pickRovingTarget(st rovingArrowScan, cmd rovingCommand, boundary RovingBoundary) rovingSlotHit {
 	switch cmd {
 	case rovingCmdFirst:
 		return st.first
 	case rovingCmdLast:
 		return st.last
 	case rovingCmdNext:
-		if st.after != nil {
+		if st.after.node != nil {
 			return st.after
 		}
 		if boundary == RovingWrap {
@@ -308,7 +381,7 @@ func pickRovingTarget(st rovingArrowScan, cmd rovingCommand, boundary RovingBoun
 		}
 		return st.last
 	case rovingCmdPrev:
-		if st.prev != nil {
+		if st.prev.node != nil {
 			return st.prev
 		}
 		if boundary == RovingWrap {
@@ -316,8 +389,79 @@ func pickRovingTarget(st rovingArrowScan, cmd rovingCommand, boundary RovingBoun
 		}
 		return st.first
 	default:
+		return rovingSlotHit{}
+	}
+}
+
+func rovingDirectOwner(n *RenderNode) *RenderNode {
+	for cur := n; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if isActiveRovingGroup(cur) {
+			return cur
+		}
+	}
+	return nil
+}
+
+func resolvePendingRovingActivateTarget(t *treeStore, groupID, targetID NodeID) *RenderNode {
+	if t == nil || !groupID.Valid() || !targetID.Valid() {
 		return nil
 	}
+	groupNode := t.arena.resolve(groupID)
+	if !isActiveRovingGroup(groupNode) || !groupNode.cold.roving.opts.ActivateOnMove {
+		return nil
+	}
+	targetNode := t.arena.resolve(targetID)
+	if targetNode == nil || rovingDirectOwner(targetNode) != groupNode {
+		return nil
+	}
+	if !nodeEligibleForKeyInput(t, targetNode) || nodeActivationBlocked(targetNode) || !keyActivatable(t, targetNode) {
+		return nil
+	}
+	return targetNode
+}
+
+func (w *Window) runPendingRovingActivate(groupID, targetID NodeID, expectedSeq, expectedGen uint64) {
+	if w == nil || w.closed || !w.isVisibleActive() || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	if w.focus.nodeID != targetID ||
+		w.focus.pending.kind != focusIntentNone ||
+		w.focus.pendingSeq != expectedSeq ||
+		w.focus.pendingRovingActivate.gen != expectedGen {
+		return
+	}
+	t := w.pipeline.tree
+	target := resolvePendingRovingActivateTarget(t, groupID, targetID)
+	if target == nil {
+		return
+	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	r := &w.input
+	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	completed := false
+	defer func() {
+		w.finishInputDispatch(completed)
+	}()
+	epoch := r.nextActionEpoch()
+	prevEpoch := r.pushActionEpoch(epoch)
+	defer r.popActionEpoch(prevEpoch)
+	suppress := r.dismissOverlaysForActivation(t, target, epoch)
+	if r.dispatchRevoked() ||
+		suppress ||
+		w.focus.pendingSeq != expectedSeq ||
+		w.focus.pendingRovingActivate.gen != expectedGen ||
+		w.focus.nodeID != targetID {
+		completed = true
+		return
+	}
+	target = resolvePendingRovingActivateTarget(t, groupID, targetID)
+	if target == nil {
+		completed = true
+		return
+	}
+	r.activateNode(t, target)
+	completed = true
 }
 
 func (w *Window) handleRovingGroupKey(t *treeStore, g, from *RenderNode, ev KeyEvent) bool {
@@ -337,10 +481,17 @@ func (w *Window) handleRovingGroupKey(t *treeStore, g, from *RenderNode, ev KeyE
 	next := pickRovingTarget(st, cmd, opts.Boundary)
 	// Consume in place without calling requestFocusNode so focusVisible is preserved
 	// and nested subgroups whose focus differs from ActiveRef are never pulled back.
-	if next == st.matchedSlot {
+	if next.node == st.matchedSlot.node {
 		return true
 	}
-	w.requestFocusNode(next.id)
+	seqBefore := w.focus.pendingSeq
+	w.requestFocusNode(next.node.id)
+	if opts.ActivateOnMove && !next.fromSubGroup && w.focus.pendingSeq != seqBefore {
+		w.focus.pendingRovingActivate.active = true
+		w.focus.pendingRovingActivate.expectedSeq = w.focus.pendingSeq
+		w.focus.pendingRovingActivate.groupID = g.id
+		w.focus.pendingRovingActivate.targetID = next.node.id
+	}
 	return true
 }
 

@@ -2507,7 +2507,11 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	}
 	prevFlags := n.flags
 	childCtx := parentCtx
-	childInh := effMask
+	childCtx.interactionFlags = 0
+	childInh := effMask &^ inhInteraction
+	if ov.spec.modal {
+		childInh &^= inhFocusExcluded
+	}
 	if thOv := n.themeOverride(); thOv != nil {
 		childCtx.theme = thOv
 		themeChanged := effMask&inhTheme != 0 || forceAll
@@ -2531,13 +2535,16 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	effDisabled := n.flags&flagOwnDisabled != 0 || (!ov.spec.modal && childCtx.disabled)
 	effStyleHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || (!ov.spec.modal && childCtx.focusExcluded)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
+	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	childCtx.private = effPrivate
 	childCtx.disabled = effDisabled
 	childCtx.hidden = effStyleHidden
+	childCtx.focusExcluded = effFocusExcluded
 	childCtx, fbInh := p.applyFallbackAndRedaction(n, childCtx)
 	childInh |= fbInh
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
@@ -2545,6 +2552,9 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
+	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		childInh |= inhFocusExcluded
 	}
 	styleHiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
@@ -2615,6 +2625,12 @@ func diffInheritedStyleCtx(oldCtx, nextCtx inheritedStyleCtx, hadOld bool) inher
 	}
 	if oldCtx.inErrorFallback != nextCtx.inErrorFallback {
 		m |= inhFallback
+	}
+	if oldCtx.interactionFlags != nextCtx.interactionFlags {
+		m |= inhInteraction
+	}
+	if oldCtx.focusExcluded != nextCtx.focusExcluded {
+		m |= inhFocusExcluded
 	}
 	return m
 }

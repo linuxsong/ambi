@@ -103,6 +103,7 @@ func (w *Window) hide() {
 	wasVisibleActive := w.active
 	w.hidden = true
 	w.hideGen++
+	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
@@ -145,6 +146,7 @@ func (w *Window) setActive(active bool) {
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
 	if !active {
+		w.focus.pendingRovingActivate.invalidate()
 		w.bumpActiveEditPasteEpoch()
 		if w.focus.activeEdit.state != nil {
 			w.focus.activeEdit.state.breakUndoCoalescing()

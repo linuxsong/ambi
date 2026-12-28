@@ -514,6 +514,8 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	rc.meta.actionHandlers = nil
 	rc.meta.hasRoving = false
 	rc.meta.roving = RovingOptions{}
+	rc.meta.ignorePointer = false
+	rc.meta.rovingActive = false
 	rc.meta.semantics = nil
 
 	node, migrated := t.matchCandidate(st, &rc, kindOverlay, nil, nil)

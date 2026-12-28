@@ -990,3 +990,125 @@ func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
 		t.Fatalf("VerifyIncremental after EditableText FocusRing(false) failed: %v", err)
 	}
 }
+
+func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
+	t.Parallel()
+
+	exclude := NewState(false)
+	showModal := NewState(false)
+	showNonModal := NewState(true)
+	paintBg := NewState(RGB(0x222222))
+
+	btnOuterRef := NewRef()
+	btnInnerRef := NewRef()
+	btnDeepRef := NewRef()
+	btnModalRef := NewRef()
+	btnNonModalRef := NewRef()
+	paintSubRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                260,
+		Height:               220,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			ex := exclude.Get(cx)
+			var modalContent, nonModalContent func(*Cx) Element
+			if showModal.Get(cx) {
+				modalContent = func(*Cx) Element {
+					return Div().ID("modal-btn").Ref(btnModalRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+				}
+			}
+			if showNonModal.Get(cx) {
+				nonModalContent = func(*Cx) Element {
+					return Div().ID("nonmodal-btn").Ref(btnNonModalRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+				}
+			}
+			return Column(
+				Div().ID("outer-btn").Ref(btnOuterRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+				Column(
+					Div().ID("inner-btn").Ref(btnInnerRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					Div().ID("paint-wrap").Ref(paintSubRef).Style(NewStyle().Width(80).Height(40).Build()).Paint(PaintBindings{Background: paintBg}).Child(
+						Div().ID("deep-btn").Ref(btnDeepRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 140, Y: 10},
+						Content:  nonModalContent,
+					}),
+					Overlay(OverlaySpec{
+						Modal:   true,
+						Content: modalContent,
+					}),
+				).ID("ex-host").ExcludeFocus(ex).Style(NewStyle().Width(120).Height(120).Build()),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	// Focus inner-btn first, then enable ExcludeFocus(true) -> focus migrates away,
+	// inner/deep/non-modal are excluded from tab stops, Ref.Focus, and semActFocus.
+	hc.win.requestFocusRef(btnInnerRef)
+	hc.Frame()
+	if hc.win.focus.nodeID != btnInnerRef.NodeID() {
+		t.Fatal("initial focus on inner-btn failed")
+	}
+
+	exclude.Set(true)
+	hc.Frame()
+	if hc.win.focus.nodeID == btnInnerRef.NodeID() {
+		t.Fatal("ExcludeFocus(true) must evict focus from excluded subtree")
+	}
+	stops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(stops) != 1 || stops[0] != btnOuterRef.NodeID() {
+		t.Fatalf("tab stops with ExcludeFocus(true) = %v, want only [outer=%d]", stops, btnOuterRef.NodeID())
+	}
+	if hc.win.performSemanticAction("deep-btn", "focus", "") {
+		t.Fatal("semActFocus must reject focus-excluded node")
+	}
+	hc.win.requestFocusRef(btnDeepRef)
+	hc.Frame()
+	if hc.win.focus.nodeID == btnDeepRef.NodeID() {
+		t.Fatal("programmatic Ref.Focus must reject focus-excluded node")
+	}
+
+	// Hit paintSub short-circuit (:442-450) on paint-wrap while preserving nextCtx.focusExcluded.
+	pNode := tree.arena.resolve(paintSubRef.NodeID())
+	if pNode.cold != nil && pNode.cold.dynStyle != nil && pNode.cold.dynStyle.paintSub != nil {
+		pNode.cold.dynStyle.paintSub.state = computedCheck
+		tree.markDirty(pNode, dirtyStyle)
+		hc.Frame()
+		deepNode := tree.arena.resolve(btnDeepRef.NodeID())
+		if deepNode.flags&flagFocusExcluded == 0 {
+			t.Fatal("paintSub short-circuit dropped inherited focusExcluded")
+		}
+	}
+
+	// Modal overlay inside ExcludeFocus(true) host is isolated and focusable!
+	showModal.Set(true)
+	hc.Frame()
+	modalStops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(modalStops) != 1 || modalStops[0] != btnModalRef.NodeID() {
+		t.Fatalf("modal inside ExcludeFocus host tab stops = %v, want [modal=%d]", modalStops, btnModalRef.NodeID())
+	}
+	hc.win.requestFocusRef(btnModalRef)
+	hc.Settle()
+	if hc.win.focus.nodeID != btnModalRef.NodeID() {
+		t.Fatal("modal button inside ExcludeFocus host must be focusable")
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental with ExcludeFocus + Modal failed: %v", err)
+	}
+
+	// Close modal, re-enable focus -> all buttons return to tab stops.
+	showModal.Set(false)
+	exclude.Set(false)
+	hc.Settle()
+	restoredStops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(restoredStops) != 4 {
+		t.Fatalf("restored tab stops len = %d, want 4 (%v)", len(restoredStops), restoredStops)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after restoring ExcludeFocus failed: %v", err)
+	}
+}

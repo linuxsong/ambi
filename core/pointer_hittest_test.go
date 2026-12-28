@@ -942,3 +942,355 @@ func assertPanicsLifecyclePhase(t *testing.T, wantOp, wantPhase string, fn func(
 	}()
 	fn()
 }
+
+type emptyTestComp struct{}
+
+func (emptyTestComp) Build(*Cx) Element { return nil }
+
+func TestIgnorePointerWrapperSubtreeAndRetire(t *testing.T) {
+	t.Parallel()
+
+	// Empty single-slot wrappers return emptySlotSingleton; typed-nil wrappedChild returns nil.
+	if IgnorePointer(nil) != emptySlotSingleton || IgnorePointer(When(false, Div())) != emptySlotSingleton {
+		t.Fatal("IgnorePointer empty slot must return emptySlotSingleton")
+	}
+	var nilIgn *ignorePointerElement
+	if !nilIgn.isNilElem() || nilIgn.wrappedChild() != nil {
+		t.Fatal("typed-nil ignorePointerElement guard failed")
+	}
+
+	// Static IgnorePointer(Div()) keeps cold == nil.
+	tStatic := newTreeStore(NewApp())
+	pStatic := newFramePipeline(tStatic, nil)
+	pStatic.runSyncFrame(IgnorePointer(Div()), 100, 100, 1)
+	if r := tStatic.rootNode(); r == nil || r.cold != nil || r.flags&flagIgnorePointer == 0 {
+		t.Fatalf("static IgnorePointer(Div()) must set flagIgnorePointer with cold == nil: %+v", r)
+	}
+
+	// Dynamic toggle, hollow Row, Func/Component/ErrorBoundary empty transparent hosts,
+	// active Overlay inside IgnorePointer + IgnorePointer inside Overlay + retireOnCommit.
+	ignoreTop := NewState(true)
+	showOv := NewState(true)
+	underClicks := 0
+	topClicks := 0
+	ovClicks := 0
+	topRef := NewRef()
+	underRef := NewRef()
+
+	boxStyle := func(x, y, w, h float32) Style {
+		return NewStyle().Absolute().Left(x).Top(y).Width(w).Height(h).Build()
+	}
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                220,
+		Height:               180,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			ign := ignoreTop.Get(cx)
+			topContent := Div(
+				Row(
+					Div().ID("left-btn").Style(NewStyle().Width(30).Height(30).Build()),
+					Div().ID("gap").Style(NewStyle().Width(20).Height(30).Build()),
+					Div().ID("right-btn").Style(NewStyle().Width(30).Height(30).Build()),
+				),
+				Text("pass-through"),
+			).ID("top").Ref(topRef).Style(boxStyle(0, 0, 100, 80)).
+				OnClick(func(*Cx) { topClicks++ })
+			var topEl Element = topContent
+			if ign {
+				topEl = IgnorePointer(topContent)
+			}
+			var ovContent func(*Cx) Element
+			if showOv.Get(cx) {
+				ovContent = func(*Cx) Element {
+					return Div(IgnorePointer(Div().ID("ov-ign").Style(NewStyle().Width(40).Height(20).Build()))).
+						ID("ov-panel").Style(NewStyle().Width(60).Height(40).Build()).
+						OnClick(func(*Cx) { ovClicks++ })
+				}
+			}
+			return Div(
+				Div().ID("under").Ref(underRef).Style(boxStyle(0, 0, 100, 80)).OnClick(func(*Cx) { underClicks++ }),
+				topEl,
+				// Empty transparent hosts wrapped in IgnorePointer must never panic in Oracle.
+				IgnorePointer(Func(func(*Cx) Element { return nil })),
+				IgnorePointer(Mount(func(*InitContext) emptyTestComp { return emptyTestComp{} })),
+				IgnorePointer(ErrorBoundary(func(*Cx) Element { return nil }, func(error, func()) Element { return nil })),
+				// D4465: IgnorePointer around Overlay is cleared on the overlay host slot;
+				// nodeIgnorePointer stops at overlay host boundary so overlay content stays clickable.
+				IgnorePointer(Overlay(OverlaySpec{
+					Position: &Point{X: 120, Y: 10},
+					Content:  ovContent,
+				})),
+			).Style(NewStyle().Width(220).Height(180).Build())
+		}),
+	})
+	defer hc.Close()
+
+	// Click at (15,15) passes through IgnorePointer(top) to under.
+	clickAt := func(x, y float32) {
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: x, Y: y}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: x, Y: y}})
+		hc.Frame()
+	}
+	clickAt(15, 15)
+	if underClicks != 1 || topClicks != 0 {
+		t.Fatalf("IgnorePointer click pass-through mismatch: under=%d top=%d, want 1/0", underClicks, topClicks)
+	}
+
+	// Click inside Overlay passes through ov-ign to ov-panel (nodeIgnorePointer stops at overlay host).
+	clickAt(130, 20)
+	if ovClicks != 1 {
+		t.Fatalf("Overlay click mismatch (D4465 + inner IgnorePointer): ovClicks=%d, want 1", ovClicks)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental with IgnorePointer + empty transparent hosts + Overlay failed: %v", err)
+	}
+
+	// Turn off IgnorePointer, hover & press top, then dynamically enable IgnorePointer -> retireOnCommit clears hover & active.
+	ignoreTop.Set(false)
+	hc.Frame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 15, Y: 15}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 15, Y: 15}})
+	hc.Frame()
+	topNode := hc.win.pipeline.tree.arena.resolve(topRef.NodeID())
+	if topNode == nil || topNode.flags&(flagHasHover|flagHasActive) != (flagHasHover|flagHasActive) {
+		t.Fatalf("expected hover+active on top before dynamic IgnorePointer: flags=%#x", topNode.flags)
+	}
+	ignoreTop.Set(true)
+	hc.Frame()
+	if topNode.flags&(flagHasHover|flagHasActive) != 0 {
+		t.Fatalf("dynamic IgnorePointer(true) must retire hover and active flags: flags=%#x", topNode.flags)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after dynamic IgnorePointer toggle failed: %v", err)
+	}
+
+	// White-box Oracle union sampling: tamper mainTree-only and refTree-only flagIgnorePointer
+	// to verify compareIgnorePointerHitProjections catches both directions.
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	mainToRef := refTree.verifyMainToRef
+	for mid, rid := range mainToRef {
+		mn := mainTree.arena.resolve(mid)
+		rn := refTree.arena.resolve(rid)
+		if mn != nil && rn != nil {
+			rn.flags = mn.flags
+			rn.bounds = mn.bounds
+			rn.clipRect = mn.clipRect
+			rn.hitExtent = mn.hitExtent
+			rn.inkBounds = mn.inkBounds
+			rn.sub = mn.sub
+			rn.below = mn.below
+		}
+	}
+	mainTop := mainTree.arena.resolve(topRef.NodeID())
+	refTop := refTree.arena.resolve(mainToRef[topRef.NodeID()])
+	// Baseline matches.
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		t.Fatalf("baseline compareIgnorePointerHitProjections failed: %v", err)
+	}
+	// Direction 1: main has flagIgnorePointer, ref does not.
+	refTop.flags &^= flagIgnorePointer
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
+		t.Fatal("expected mismatch when main has flagIgnorePointer and ref does not")
+	}
+	// Direction 2: ref has flagIgnorePointer, main does not.
+	refTop.flags |= flagIgnorePointer
+	mainTop.flags &^= flagIgnorePointer
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
+		t.Fatal("expected mismatch when ref has flagIgnorePointer and main does not")
+	}
+	// Restore mainTop.
+	mainTop.flags |= flagIgnorePointer
+	if err := compareTabAndHitProjections(mainTree, refTree, mainToRef); err != nil {
+		t.Fatalf("restored compareTabAndHitProjections failed: %v", err)
+	}
+}
+
+func TestDivInteractionScopeAndInheritState(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver safety.
+	var nilDiv *DivElement
+	if nilDiv.InteractionScope(true) != nil || nilDiv.InheritInteractionState(true) != nil ||
+		nilDiv.BlockActivation(true) != nil || nilDiv.ExcludeFocus(true) != nil {
+		t.Fatal("nil DivElement flag setters must return nil")
+	}
+
+	hoverCol := RGB(0x11aa22)
+	focusCol := RGB(0x2244cc)
+	dragCol := RGB(0xcc5511)
+	baseCol := RGB(0x333333)
+	childStyle := NewStyle().Width(30).Height(30).Background(baseCol).
+		Hover(NewStyle().Background(hoverCol).Build()).
+		Focus(NewStyle().Background(focusCol).Build()).
+		Dragging(NewStyle().Background(dragCol).Build()).
+		Build()
+
+	scopeEnabled := NewState(true)
+	inheritEnabled := NewState(true)
+	hostHidden := NewState(false)
+	hostDisabled := NewState(false)
+	showOv := NewState(true)
+	paintBg := NewState(baseCol)
+
+	scopeRef := NewRef()
+	childRef := NewRef()
+	nestedScopeRef := NewRef()
+	nestedChildRef := NewRef()
+	ovChildRef := NewRef()
+	nonScopeChildRef := NewRef()
+	paintSubRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                260,
+		Height:               220,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			sc := scopeEnabled.Get(cx)
+			inh := inheritEnabled.Get(cx)
+			hid := hostHidden.Get(cx)
+			dis := hostDisabled.Get(cx)
+			hostStyle := NewStyle().Width(120).Height(80).Hidden(hid).Build()
+			var ovContent func(*Cx) Element
+			if showOv.Get(cx) {
+				ovContent = func(*Cx) Element {
+					return Div().ID("ov-child").Ref(ovChildRef).InheritInteractionState(true).Style(childStyle)
+				}
+			}
+			return Column(
+				// Static InteractionScope host (no state styles -> cold stays nil unless ref/interact attached).
+				Div(
+					Div().ID("inh-child").Ref(childRef).InheritInteractionState(inh).Style(childStyle),
+					// Nested node with both InteractionScope + InheritInteractionState (co-existence publishing).
+					Div(
+						Div().ID("nested-child").Ref(nestedChildRef).InheritInteractionState(true).Style(childStyle),
+					).ID("nested-scope").Ref(nestedScopeRef).InteractionScope(true).InheritInteractionState(true).
+						Style(NewStyle().Width(40).Height(40).Build()).Paint(PaintBindings{Background: paintBg}).Ref(paintSubRef),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 150, Y: 10},
+						Content:  ovContent,
+					}),
+				).ID("scope-host").Ref(scopeRef).Focusable(true).InteractionScope(sc).Disabled(dis).Style(hostStyle),
+				// Non-scope container must not broadcast hover to InheritInteractionState child.
+				Div().ID("plain-host").Style(NewStyle().Width(100).Height(40).Build()).Child(
+					Div().ID("plain-child").Ref(nonScopeChildRef).InheritInteractionState(true).Style(childStyle),
+				),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	childBg := func(r *Ref) ResolvedColor {
+		n := tree.arena.resolve(r.NodeID())
+		rs, _ := n.effectiveResolvedStyle()
+		return rs.bg
+	}
+	wantHover := hoverCol.Resolve(hc.app.Theme())
+	wantFocus := focusCol.Resolve(hc.app.Theme())
+	wantBase := baseCol.Resolve(hc.app.Theme())
+	wantDrag := dragCol.Resolve(hc.app.Theme())
+
+	// 1. Hover on scope-host outside inh-child (at x=100, y=10) activates child :hover AND nested-child :hover,
+	// while Overlay child stays isolated (Overlay clears interactionFlags).
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 100, Y: 10}})
+	hc.Frame()
+	if got := childBg(childRef); got != wantHover {
+		t.Fatalf("inh-child bg on scope hover = %+v, want hover %+v", got, wantHover)
+	}
+	if got := childBg(nestedChildRef); got != wantHover {
+		t.Fatalf("co-existing nested-child bg on outer scope hover = %+v, want hover %+v", got, wantHover)
+	}
+	if got := childBg(ovChildRef); got != wantBase {
+		t.Fatalf("overlay child leaked outer scope hover: %+v", got)
+	}
+
+	// 2. Hit paintSub short-circuit on nested-scope while keeping interactionFlags intact.
+	pNode := tree.arena.resolve(paintSubRef.NodeID())
+	if pNode.cold != nil && pNode.cold.dynStyle != nil && pNode.cold.dynStyle.paintSub != nil {
+		pNode.cold.dynStyle.paintSub.state = computedCheck
+		tree.markDirty(pNode, dirtyStyle)
+		hc.Frame()
+		if got := childBg(nestedChildRef); got != wantHover {
+			t.Fatalf("paintSub short-circuit dropped interactionFlags: %+v", got)
+		}
+	}
+
+	// 3. Move pointer onto non-scope plain-host (at x=80, y=95): scope-host loses hover (needWake=true),
+	// plain-host does NOT broadcast hover to plain-child.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 80, Y: 95}})
+	hc.Frame()
+	if got := childBg(childRef); got != wantBase {
+		t.Fatalf("inh-child did not clear hover on scope leave: %+v", got)
+	}
+	if got := childBg(nonScopeChildRef); got != wantBase {
+		t.Fatalf("non-scope host unexpectedly broadcast hover: %+v", got)
+	}
+
+	// 4. Focus on scope-host propagates flagHasFocus via settleFocusOnCommit -> inhInteraction.
+	hc.win.requestFocusRef(scopeRef)
+	hc.Settle()
+	if got := childBg(childRef); got != wantFocus {
+		t.Fatalf("inh-child bg on scope focus = %+v, want focus %+v", got, wantFocus)
+	}
+
+	// 5. D4470 #4: disabled strips hover|active but preserves dragging on InteractionScope.
+	scopeNode := tree.arena.resolve(scopeRef.NodeID())
+	scopeNode.flags |= flagHasDragging
+	scopeNode.addInhDirtyMask(inhInteraction)
+	tree.markDirty(scopeNode, dirtyStyle)
+	hostDisabled.Set(true)
+	hc.Frame()
+	if got := childBg(childRef); got != wantDrag {
+		t.Fatalf("D4470 #4 dragging through disabled scope = %+v, want drag %+v", got, wantDrag)
+	}
+	scopeNode.flags &^= flagHasDragging
+	hostDisabled.Set(false)
+	hc.Frame()
+
+	// 6. Hidden InteractionScope host hits effStyleHidden branch in nodeScopeInteractionFlags.
+	scopeNode.flags |= flagHasHover
+	hostHidden.Set(true)
+	hc.Frame()
+	if got := nodeScopeInteractionFlags(scopeNode, flagHasHover, false, true); got&transientPointerStateFlags != 0 {
+		t.Fatalf("hidden scope must strip transientPointerStateFlags: got %#x", got)
+	}
+	scopeNode.flags &^= flagHasHover
+	hostHidden.Set(false)
+	hc.Frame()
+
+	// 7. Dynamic toggle of InheritInteractionState and InteractionScope via syncDivFlags.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 100, Y: 10}})
+	hc.Frame()
+	inheritEnabled.Set(false)
+	hc.Frame()
+	if got := childBg(childRef); got != wantBase {
+		t.Fatalf("InheritInteractionState(false) did not clear inherited hover: %+v", got)
+	}
+	inheritEnabled.Set(true)
+	scopeEnabled.Set(false)
+	hc.Frame()
+	if got := childBg(childRef); got != wantBase {
+		t.Fatalf("InteractionScope(false) did not clear descendant inherited hover: %+v", got)
+	}
+
+	// 8. Direct white-box call to diffInheritedStyleCtx hits inhInteraction branch.
+	m := diffInheritedStyleCtx(inheritedStyleCtx{interactionFlags: 0}, inheritedStyleCtx{interactionFlags: flagHasHover}, true)
+	if m&inhInteraction == 0 {
+		t.Fatalf("diffInheritedStyleCtx missed inhInteraction: %#x", m)
+	}
+
+	// 9. Static InteractionScope host clearHoverFlag returns needWake==true.
+	tStatic := newTreeStore(NewApp())
+	pStatic := newFramePipeline(tStatic, nil)
+	pStatic.runSyncFrame(Div().InteractionScope(true).Style(NewStyle().Width(50).Height(50).Build()), 100, 100, 1)
+	if r := tStatic.rootNode(); r == nil || r.cold != nil {
+		t.Fatalf("static InteractionScope(true) must stay cold == nil: %+v", r)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after InteractionScope tests failed: %v", err)
+	}
+}

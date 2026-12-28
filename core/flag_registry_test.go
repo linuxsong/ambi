@@ -320,4 +320,25 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			union |= e.bit
 		}
 	})
+
+	t.Run("subscriberKind registry 0..5", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			kind subscriberKind
+			want subscriberKind
+		}{
+			{"subReconcile", subReconcile, 0},
+			{"subPaint", subPaint, 1},
+			{"subEditableText", subEditableText, 2},
+			{"subEditableSelection", subEditableSelection, 3},
+			{"subCanvas", subCanvas, 4},
+			{"subVirtualRow", subVirtualRow, 5},
+		}
+		for _, e := range entries {
+			if e.kind != e.want {
+				t.Fatalf("%s = %d, want %d", e.name, e.kind, e.want)
+			}
+		}
+	})
 }

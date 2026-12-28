@@ -121,7 +121,9 @@ func (d *listDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return fal
 
 func (d *listDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
-		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "List")
+		owner := d.depOwner()
+		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "List")
+		vrc.observeUnboundApp(owner, "List")
 	}
 	return d.src.version
 }

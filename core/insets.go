@@ -177,13 +177,18 @@ func checkClosedSourceRead(owner *App, rc ReadContext, op string) {
 	owner.checkUIThread(op)
 	checkReadAllowed(rc, op)
 	checkNotDisposing(owner, op)
-	app, vrc, _, isNil := inspectReadContext(rc)
+	app, vrc, _, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		checkPeekAllowed(owner, op)
 		return
 	}
+	if expired {
+		checkOwnerMatch(owner, app, op)
+		return
+	}
 	if vrc != nil {
-		checkGraphOwner(owner, nil, app, op)
+		resolved := checkGraphOwner(owner, nil, app, op)
+		vrc.observeUnboundApp(resolved, op)
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -311,6 +316,9 @@ func (cx *Cx) readWindowEdgeInset(
 	pickState func(*windowEnvValues) *State[EdgeInsets],
 ) EdgeInsets {
 	if cx == nil {
+		return EdgeInsets{}
+	}
+	if cx.guardExpired(op) {
 		return EdgeInsets{}
 	}
 	cx.app.checkUIThread(op)

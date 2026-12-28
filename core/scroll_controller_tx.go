@@ -61,7 +61,7 @@ func (t *treeStore) commitScrollControllers(next map[*ScrollController]NodeID) {
 }
 
 func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
 		t.commitScrollControllers(st.seenScrollControllers)
 		return
 	}
@@ -75,10 +75,8 @@ func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		if outer := outermostOverlay(n); outer != nil {
-			if _, active := st.activeNodes[outer.id]; active {
-				merged[c] = id
-			}
+		if isDeferredDescendantPreservedByPhase1(st, n) {
+			merged[c] = id
 		}
 	}
 	t.commitScrollControllers(merged)

@@ -439,6 +439,7 @@ func (s *sourceCore) depHasDrift(*map[depNode]struct{}, bool) bool { return fals
 func (s *sourceCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
 		checkOwnerMatch(s.ownerApp, requireVerifyReadApp(vrc), "State")
+		vrc.observeUnboundApp(s.ownerApp, "State")
 	}
 	return s.version
 }

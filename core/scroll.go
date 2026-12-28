@@ -1178,7 +1178,13 @@ func (w *Window) interruptScrollForNode(t *treeStore, containerID NodeID) {
 }
 
 func resolveScrollWriteWindow(cx *Cx, op string) *Window {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return nil
+	}
+	if cx.guardExpired(op) {
+		return nil
+	}
+	if cx.app == nil {
 		return nil
 	}
 	var p *framePipeline

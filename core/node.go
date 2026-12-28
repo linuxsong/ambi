@@ -238,6 +238,9 @@ type nodeCold struct {
 	inEachRow       bool
 	eachRowKey      string
 	eachRowScopePos int
+	virtualRowKind  uint8
+	virtualRowIdx   int
+	virtualRowKey   string
 	ref             *Ref
 
 	// Style extensions.
@@ -284,6 +287,9 @@ type nodeCold struct {
 
 	// Scroll container config, runtime state, and O(1) summary cache.
 	scroll *scrollCold
+
+	// VirtualScroll container config, extent index, and post-layout window state.
+	virtual *virtualScrollCold
 
 	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
 	overflow *overflowCold
@@ -379,6 +385,10 @@ func (n *RenderNode) isOverlayHost() bool {
 	return n != nil && n.kind == kindOverlay
 }
 
+func (n *RenderNode) isDeferredReconcileHost() bool {
+	return n != nil && (n.kind == kindOverlay || n.kind == kindVirtualScroll)
+}
+
 func (n *RenderNode) skipMainLayer() bool {
 	return n == nil || n.flags&flagDead != 0 || n.isOverlayHost()
 }
@@ -421,6 +431,21 @@ func (n *RenderNode) boundaryCold() *errorBoundaryCold {
 		return nil
 	}
 	return n.cold.boundary
+}
+
+func (n *RenderNode) virtualCold() *virtualScrollCold {
+	if n == nil || n.kind != kindVirtualScroll || n.cold == nil {
+		return nil
+	}
+	return n.cold.virtual
+}
+
+func (n *RenderNode) ensureVirtualCold() *virtualScrollCold {
+	c := n.ensureCold()
+	if c.virtual == nil {
+		c.virtual = newVirtualScrollCold()
+	}
+	return c.virtual
 }
 
 func (n *RenderNode) hasStaticStyleOnly() bool {

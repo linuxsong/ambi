@@ -18,6 +18,7 @@ const (
 	subEditableText
 	subEditableSelection
 	subCanvas
+	subVirtualRow
 )
 
 type nodeSubscriber struct {
@@ -76,6 +77,12 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		flag := subDirtyCanvasCheck
 		if dirty {
 			flag = dirtyPaint
+		}
+		s.tree.markDirty(target, flag)
+	case subVirtualRow:
+		flag := subDirtyPostLayout
+		if dirty {
+			flag = dirtyPostLayout
 		}
 		s.tree.markDirty(target, flag)
 	default:
@@ -285,6 +292,26 @@ func appendScopeSegment(prefix string, hasScope bool, seg string, allowEmpty boo
 		return esc, true
 	}
 	return prefix + "/" + esc, true
+}
+
+func appendRawScopeSegment(prefix string, hasScope bool, rawSeg string) string {
+	if !hasScope {
+		return rawSeg
+	}
+	return prefix + "/" + rawSeg
+}
+
+func virtualRowScopeSegment(kind uint8, idx int, key string) (string, bool) {
+	switch kind {
+	case vRowInt:
+		return "%i" + strconv.Itoa(idx), true
+	case vRowKey:
+		return "%k" + EscapePathSegment(key), true
+	case vRowTempIdx:
+		return "%t" + strconv.Itoa(idx), true
+	default:
+		return "", false
+	}
 }
 
 func joinScopeAndName(prefix string, hasScope bool, name string) string {
@@ -621,6 +648,10 @@ func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[n
 
 func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
 	next := scope
+	if seg, ok := virtualRowScopeSegment(c.virtualRowKind, c.virtualRowIdx, c.virtualRowKey); ok {
+		next.prefix = appendRawScopeSegment(next.prefix, next.hasScope, seg)
+		next.hasScope = true
+	}
 	if c.inEachRow {
 		pos := min(max(c.eachRowScopePos, 0), len(c.scopeIDs))
 		for _, seg := range c.scopeIDs[:pos] {
@@ -680,8 +711,8 @@ func (idx *idIndex) pathOf(id NodeID) string {
 }
 
 type scopedGlobalKey struct {
-	overlayID NodeID
-	key       GlobalKey
+	hostID NodeID
+	key    GlobalKey
 }
 
 type textFieldHostEntry struct {
@@ -702,6 +733,7 @@ type treeStore struct {
 	globalKeys               map[scopedGlobalKey]NodeID
 	overlays                 []NodeID
 	overlayHostCount         int
+	virtualScrollCount       int
 	nextOverlayOpenSeq       uint64
 	activeModalID            NodeID
 	refs                     map[*Ref]NodeID
@@ -970,6 +1002,51 @@ func nodeDomainOverlayID(n *RenderNode) NodeID {
 	return enclosingOverlayID(n.parentPtr)
 }
 
+func outermostDeferredReconcileHost(n *RenderNode) *RenderNode {
+	if n == nil {
+		return nil
+	}
+	var top *RenderNode
+	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.isDeferredReconcileHost() {
+			top = cur
+		}
+	}
+	return top
+}
+
+func enclosingDeferredReconcileHost(n *RenderNode) *RenderNode {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isDeferredReconcileHost() {
+			return cur
+		}
+	}
+	return nil
+}
+
+func enclosingDeferredReconcileHostID(n *RenderNode) NodeID {
+	if host := enclosingDeferredReconcileHost(n); host != nil {
+		return host.id
+	}
+	return 0
+}
+
+func nodeDeferredHostID(n *RenderNode) NodeID {
+	if n == nil {
+		return 0
+	}
+	return enclosingDeferredReconcileHostID(n.parentPtr)
+}
+
+func isDeferredDescendantPreservedByPhase1(st *phase1State, n *RenderNode) bool {
+	outer := outermostDeferredReconcileHost(n)
+	if outer == nil {
+		return false
+	}
+	_, active := st.activeNodes[outer.id]
+	return active
+}
+
 func nodeInInactiveOverlay(n *RenderNode) bool {
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if cur.isOverlayHost() {
@@ -1042,6 +1119,9 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	}
 	if flags&subDirtyCanvasCheck != 0 {
 		out |= ovDirtySubPaint
+	}
+	if flags&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+		out |= ovDirtyPostLayout
 	}
 	return out
 }
@@ -1137,6 +1217,10 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 	}
 	n.dirty |= dirtySummary | dirtyPaint
 	bubble := subDirtySummary | subDirtyPaint
+	if n.kind == kindVirtualScroll {
+		n.dirty |= dirtyPostLayout
+		bubble |= subDirtyPostLayout
+	}
 	crossedOverlay := n.isOverlayHost()
 	if crossedOverlay {
 		if ov := n.overlayCold(); ov != nil {
@@ -1173,8 +1257,9 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if n == nil || flags == 0 || n.flags&flagDead != 0 {
 		return
 	}
-	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
-	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics | dirtyPostLayout
+	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary | dirtyPostLayout | subDirtyPostLayout
+	const virtualAbsorbedBubble = subDirtyReconcile | subDirtyStyle | subDirtyLayout
 	if flags&logicalDirtyFlags != 0 {
 		t.fullDirtySeq++
 	}
@@ -1210,6 +1295,9 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 			if sc := p.scrollCold(); sc != nil {
 				sc.invalidateContentCache()
 			}
+		}
+		if p.kind == kindVirtualScroll {
+			bubble = absorbVirtualScrollBubble(p, flags, bubble, virtualAbsorbedBubble)
 		}
 		if p.isOverlayHost() {
 			crossedOverlay = true
@@ -1257,7 +1345,29 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	if flags&subDirtyCanvasCheck != 0 {
 		bubble |= subDirtyCanvasCheck
 	}
+	if flags&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+		bubble |= subDirtyPostLayout
+	}
 	return bubble
+}
+
+func absorbVirtualScrollBubble(host *RenderNode, srcFlags, bubble, absorbedMask dirtyFlags) dirtyFlags {
+	absorbed := bubble & absorbedMask
+	if absorbed == 0 {
+		return bubble
+	}
+	kept := bubble &^ absorbedMask
+	if absorbed&(subDirtyStyle|subDirtyLayout) != 0 || srcFlags&dirtyReconcile != 0 {
+		host.dirty |= dirtyPostLayout
+	}
+	return kept | subDirtyPostLayout
+}
+
+func subtreeSubscriberDirtyFlag(kind subscriberKind) dirtyFlags {
+	if kind == subVirtualRow {
+		return dirtyPostLayout
+	}
+	return dirtyReconcile
 }
 
 func isDescendantOrSelf(n, ancestor *RenderNode) bool {
@@ -1294,7 +1404,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 		}
 		if target := t.arena.resolve(s.nodeID); target != nil && isDescendantOrSelf(target, ancestor) {
 			s.state = computedDirty
-			t.markDirty(target, dirtyReconcile)
+			t.markDirty(target, subtreeSubscriberDirtyFlag(s.kind))
 		}
 	case *effectNode:
 		if s == nil || !s.activated || s.disposed || s.running {
@@ -1639,6 +1749,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.overlayHostCount--
 		t.removeOverlayID(n.id)
 	}
+	if n.kind == kindVirtualScroll {
+		t.virtualScrollCount--
+	}
 	if n.kind == kindEditableText {
 		t.editableNodeCount--
 	}
@@ -1660,7 +1773,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			c.editable = nil
 		}
 		if c.globalKey.Valid() {
-			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
+			sgk := scopedGlobalKey{hostID: nodeDeferredHostID(n), key: c.globalKey}
 			if t.globalKeys[sgk] == n.id {
 				delete(t.globalKeys, sgk)
 			}
@@ -1711,6 +1824,10 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			}
 			c.scroll.contentLayoutID = invalidLayoutID
 			c.scroll = nil
+		}
+		if c.virtual != nil {
+			c.virtual.teardownOnDead()
+			c.virtual = nil
 		}
 		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
 		c.overflow = nil

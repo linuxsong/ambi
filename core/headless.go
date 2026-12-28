@@ -357,7 +357,7 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		out.Elevation = mapBridgeElevation(rs.elevationValue())
 		out.Cursor = mapBridgeCursor(rs.cursor)
 	}
-	if n.kind == kindScrollView {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll {
 		if sc := n.scrollCold(); sc != nil {
 			switch sc.axis {
 			case ScrollAxisHorizontal:

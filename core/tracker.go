@@ -110,7 +110,8 @@ func (t *ReadTracker) depPull(sink *notifyPass, peekOp string, expectedApp *App,
 
 func (t *ReadTracker) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	vrcApp := requireVerifyReadApp(vrc)
-	checkGraphOwner(t.ownerApp, t.deps, vrcApp, "ReadTracker.Version")
+	resolved := checkGraphOwner(t.ownerApp, t.deps, vrcApp, "ReadTracker.Version")
+	vrc.observeUnboundApp(resolved, "ReadTracker.Version")
 	if t.evaluating {
 		panic("core: cycle detected in ReadTracker evaluation")
 	}
@@ -271,7 +272,22 @@ type trackerCallPlan struct {
 	targetApp    *App
 	readOnly     bool
 	vrc          *verifyReadContext
+	ownsVRC      bool
 	peekOp       string
+}
+
+func resolveTrackerReadOnlyVRC(expired bool, vrc *verifyReadContext, targetApp *App) (readOnly bool, outVRC *verifyReadContext, ownsVRC bool) {
+	readOnly = expired || vrc != nil || (targetApp != nil && targetApp.isVerifyReadOnly())
+	if !readOnly {
+		return false, nil, false
+	}
+	if vrc != nil {
+		return true, vrc, false
+	}
+	if targetApp != nil {
+		return true, targetApp.verifyCtxForReadOnly(), false
+	}
+	return true, &verifyReadContext{allowUnbound: true}, true
 }
 
 func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps bool) trackerCallPlan {
@@ -281,15 +297,15 @@ func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps 
 	if parentCC == nil {
 		hasParentCC = false
 	}
-	app, vrc, track, isNil := inspectReadContext(parent)
+	app, vrc, track, isNil, expired := inspectReadContext(parent)
 	deferredBind := hasParentCC && parentCC.app == nil && vrc == nil && !parentCC.isReadOnly()
 	if deferredBind {
 		if captureOldDeps {
 			captureNodeApp(parentCC, t.ownerApp, t.deps, op)
-			app, vrc, _, _ = inspectReadContext(parentCC)
+			app, vrc, _, _, _ = inspectReadContext(parentCC)
 		} else if t.ownerApp != nil {
 			parentCC.captureApp(t.ownerApp, op)
-			app, vrc, _, _ = inspectReadContext(parentCC)
+			app, vrc, _, _, _ = inspectReadContext(parentCC)
 		}
 	}
 	parentApp := app
@@ -317,10 +333,7 @@ func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps 
 	if hasParentCC && !parentCC.isReadOnly() && targetApp != nil && targetApp.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
-	readOnly := vrc != nil || (targetApp != nil && targetApp.isVerifyReadOnly())
-	if readOnly && vrc == nil {
-		vrc = targetApp.verifyCtxForReadOnly()
-	}
+	readOnly, vrc, ownsVRC := resolveTrackerReadOnlyVRC(expired, vrc, targetApp)
 	peekOp := ""
 	if isNil {
 		peekOp = op
@@ -342,6 +355,7 @@ func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps 
 		targetApp:    targetApp,
 		readOnly:     readOnly,
 		vrc:          vrc,
+		ownsVRC:      ownsVRC,
 		peekOp:       peekOp,
 	}
 }
@@ -475,6 +489,9 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 		return
 	}
 	plan := t.prepareCall(parent, "ReadTracker.Track", true)
+	if plan.ownsVRC {
+		defer plan.vrc.releaseUnboundGuard()
+	}
 	if !plan.deferredBind && !plan.readOnly && plan.track && plan.app != nil {
 		t.depBind(plan.app, "ReadTracker.Track")
 	}
@@ -552,6 +569,9 @@ func (t *ReadTracker) Replace(parent ReadContext, fn func(rc ReadContext)) {
 		return
 	}
 	plan := t.prepareCall(parent, "ReadTracker.Replace", false)
+	if plan.ownsVRC {
+		defer plan.vrc.releaseUnboundGuard()
+	}
 	if plan.readOnly && fn == nil {
 		return
 	}
@@ -683,7 +703,7 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		return 0
 	}
 	checkReadAllowed(rc, "ReadTracker.Version")
-	app, vrc, track, isNil := inspectReadContext(rc)
+	app, vrc, track, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		nodeApp := checkGraphOwner(t.ownerApp, t.deps, nil, "ReadTracker.Version(nil)")
 		checkPeekAllowed(nodeApp, "ReadTracker.Version(nil)")
@@ -694,9 +714,14 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		return t.version
 	}
 	checkNotDisposing(t.ownerApp, "ReadTracker.Version")
+	if expired && vrc == nil {
+		vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
+		defer vrc.releaseUnboundGuard()
+	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(t.ownerApp, t.deps, app, "ReadTracker.Version")
 		checkNotDisposing(nodeApp, "ReadTracker.Version")
+		vrc.observeUnboundApp(nodeApp, "ReadTracker.Version")
 		return t.depPeekVersionReadOnly(vrc)
 	}
 	checkWritableComputedContext(rc, "ReadTracker.Version")

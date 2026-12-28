@@ -1334,6 +1334,9 @@ func (cx *Cx) Announce(text string, politeness LivePoliteness) {
 	if cx == nil {
 		return
 	}
+	if cx.guardExpired("Cx.Announce") {
+		return
+	}
 	app := cx.app
 	if app == nil && cx.win != nil {
 		app = cx.win.app

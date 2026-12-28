@@ -258,7 +258,9 @@ func (d *textFieldDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { retur
 
 func (d *textFieldDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
-		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "TextFieldState")
+		owner := d.depOwner()
+		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "TextFieldState")
+		vrc.observeUnboundApp(owner, "TextFieldState")
 	}
 	return d.src.version
 }

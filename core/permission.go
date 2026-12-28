@@ -127,6 +127,9 @@ func (a *App) RequestPermission(ctx context.Context, kind PermissionKind, done f
 // PermissionStatus queries the current status of kind scoped to cx's owning
 // component/window. Passing nil done is a zero-side-effect no-op.
 func (cx *Cx) PermissionStatus(ctx context.Context, kind PermissionKind, done func(cx *Cx, status PermissionStatus, err error)) {
+	if cx.guardExpired("Cx.PermissionStatus") {
+		return
+	}
 	if done == nil {
 		return
 	}
@@ -149,6 +152,9 @@ func (cx *Cx) PermissionStatus(ctx context.Context, kind PermissionKind, done fu
 // RequestPermission prompts for kind scoped to cx's owning component/window.
 // Passing nil done is a zero-side-effect no-op.
 func (cx *Cx) RequestPermission(ctx context.Context, kind PermissionKind, done func(cx *Cx, status PermissionStatus, err error)) {
+	if cx.guardExpired("Cx.RequestPermission") {
+		return
+	}
 	if done == nil {
 		return
 	}
@@ -302,7 +308,10 @@ func (a *App) OpenPermissionSettings(kind PermissionKind) error {
 
 // OpenPermissionSettings opens the host permission settings page from a live Cx.
 func (cx *Cx) OpenPermissionSettings(kind PermissionKind) error {
-	app, p := resolveCxClipboardAppAndPipe(cx)
+	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.OpenPermissionSettings")
+	if expired {
+		return ErrUnavailable
+	}
 	checkWindowRunAllowed(app, p, "Cx.OpenPermissionSettings")
 	if !isLiveClipboardCx(cx, app) {
 		return ErrUnavailable

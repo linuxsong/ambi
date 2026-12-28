@@ -83,6 +83,9 @@ func (cx *Cx) After(d time.Duration, fn func(*Cx)) TimerHandle {
 	if cx == nil {
 		return TimerHandle{}
 	}
+	if cx.guardExpired("Cx.After") {
+		return TimerHandle{}
+	}
 	app := cx.app
 	var p *framePipeline
 	if cx.win != nil {

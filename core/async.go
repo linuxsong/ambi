@@ -199,6 +199,9 @@ func (w *Window) Context() context.Context {
 // WindowContext returns the owning window's cancellation context, or a
 // pre-canceled context when cx is nil, offline, or not bound to a live window.
 func (cx *Cx) WindowContext() context.Context {
+	if cx.guardExpired("Cx.WindowContext") {
+		return canceledContext
+	}
 	if cx == nil || cx.offline != nil || cx.win == nil {
 		return canceledContext
 	}
@@ -417,6 +420,11 @@ func (cx *Cx) Handle() *Handle {
 	if app == nil && cx.win != nil {
 		app = cx.win.app
 	}
+	if cx.liveness != nil {
+		_ = cx.guardExpired("Cx.Handle")
+		checkNotDisposing(app, "Cx.Handle")
+		return &Handle{}
+	}
 	checkNotDisposing(app, "Cx.Handle")
 	if cx.offline != nil || (app != nil && app.isVerifyReadOnly()) {
 		return &Handle{}
@@ -633,6 +641,9 @@ func (cx *Cx) Task(key string, work func(ctx TaskContext) func(cx *Cx)) {
 	if cx == nil {
 		return
 	}
+	if cx.guardExpired("Cx.Task") {
+		return
+	}
 	app := cx.app
 	var p *framePipeline
 	if cx.win != nil {
@@ -740,6 +751,9 @@ func (cx *Cx) CancelTask(key string) {
 	if cx == nil {
 		return
 	}
+	if cx.guardExpired("Cx.CancelTask") {
+		return
+	}
 	app := cx.app
 	var p *framePipeline
 	if cx.win != nil {
@@ -769,6 +783,9 @@ func (cx *Cx) CancelTask(key string) {
 // panics with a lifecycle phase error (matching Peek).
 func (cx *Cx) TaskRunning(key string) bool {
 	if cx == nil {
+		return false
+	}
+	if cx.guardExpired("Cx.TaskRunning") {
 		return false
 	}
 	app := cx.app

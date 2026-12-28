@@ -534,14 +534,19 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		return false
 	}
 	checkReadAllowed(rc, "Selector.Is")
-	app, vrc, track, isNil := inspectReadContext(rc)
+	app, vrc, track, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		return s.isUntracked(key)
 	}
 	checkNotDisposing(s.sel.core.ownerApp, "Selector.Is")
+	if expired && vrc == nil {
+		vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
+		defer vrc.releaseUnboundGuard()
+	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
 		checkNotDisposing(nodeApp, "Selector.Is")
+		vrc.observeUnboundApp(nodeApp, "Selector.Is")
 		return s.isReadOnlyKey(vrc, key)
 	}
 	checkWritableComputedContext(rc, "Selector.Is")

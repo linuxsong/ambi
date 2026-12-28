@@ -191,6 +191,12 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	} else {
 		childCtx = inheritFromCleanNode(n, childCtx)
 	}
+	if n.kind == kindVirtualScroll {
+		p.cacheVirtualScrollInheritedStyle(n, childCtx, childInh, hadSubDirty, forceAll)
+		n.dirty &^= dirtyStyle | subDirtyStyle
+		n.setInhDirtyMask(0)
+		return
+	}
 	if childInh != 0 {
 		n.addInhDirtyMask(childInh)
 	}
@@ -211,6 +217,27 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	// so recovery restarts never drop sibling inheritance updates.
 	n.dirty &^= dirtyStyle | subDirtyStyle
 	n.setInhDirtyMask(0)
+}
+
+func (p *framePipeline) cacheVirtualScrollInheritedStyle(
+	n *RenderNode,
+	childCtx inheritedStyleCtx,
+	childInh inheritedDirtyMask,
+	hadSubDirty bool,
+	forceAll bool,
+) {
+	vc := n.ensureVirtualCold()
+	ctxChanged := !vc.hasInheritedCtx || vc.inheritedCtx != childCtx
+	vc.inheritedCtx = childCtx
+	vc.hasInheritedCtx = true
+	if forceAll {
+		vc.pendingInhMask |= inhAll
+	} else if childInh != 0 {
+		vc.pendingInhMask |= childInh
+	}
+	if ctxChanged || childInh != 0 || hadSubDirty || forceAll {
+		p.tree.markDirty(n, dirtyPostLayout)
+	}
 }
 
 func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
@@ -340,7 +367,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := n.kind == kindScrollView || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
+	clips := n.kind == kindScrollView || n.kind == kindVirtualScroll || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
 		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible)))
 	updateFlag(&n.flags, flagClips, clips)
 	p.syncNodeScrollableStyle(n, rs)
@@ -516,7 +543,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := n.kind == kindScrollView ||
+	clips := n.kind == kindScrollView || n.kind == kindVirtualScroll ||
 		(dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
 		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
 	updateFlag(&n.flags, flagClips, clips)
@@ -991,7 +1018,7 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
 	var canX, canY bool
 	switch {
-	case n.kind == kindScrollView:
+	case n.kind == kindScrollView || n.kind == kindVirtualScroll:
 		sc := n.ensureScrollCold()
 		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
 		canY = sc.axis != ScrollAxisHorizontal

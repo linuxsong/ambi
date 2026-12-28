@@ -261,7 +261,9 @@ func (d *overflowDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return
 
 func (d *overflowDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
-		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "OverflowState")
+		owner := d.depOwner()
+		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "OverflowState")
+		vrc.observeUnboundApp(owner, "OverflowState")
 	}
 	return d.src.version
 }

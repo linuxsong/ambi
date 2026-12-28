@@ -1189,6 +1189,9 @@ func checkFocusQueryAllowed(cx *Cx, op string) bool {
 	if cx == nil {
 		return false
 	}
+	if cx.guardExpired(op) {
+		return false
+	}
 	if cx.app != nil {
 		cx.app.checkUIThread(op)
 		if cx.app.isVerifyReadOnly() {
@@ -1202,7 +1205,13 @@ func checkFocusQueryAllowed(cx *Cx, op string) bool {
 }
 
 func resolveFocusWriteWindow(cx *Cx, op string) *Window {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return nil
+	}
+	if cx.guardExpired(op) {
+		return nil
+	}
+	if cx.app == nil {
 		return nil
 	}
 	var p *framePipeline
@@ -1223,6 +1232,9 @@ func resolveFocusWriteWindow(cx *Cx, op string) *Window {
 // App returns the *App associated with cx, or nil when cx is nil.
 func (cx *Cx) App() *App {
 	if cx == nil {
+		return nil
+	}
+	if cx.guardExpired("Cx.App") {
 		return nil
 	}
 	checkReadAllowed(cx, "Cx.App")

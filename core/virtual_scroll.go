@@ -320,6 +320,25 @@ const (
 	virtualExtentVariable
 )
 
+const (
+	vRowNone uint8 = iota
+	vRowInt
+	vRowKey
+	vRowTempIdx
+)
+
+type virtualScrollPlacedSnapshot struct {
+	hostBounds   Rect
+	hostHidden   bool
+	viewport     Size
+	rowCross     float32
+	origin       Point
+	padMainStart float32
+	padMainEnd   float32
+	layoutDir    LayoutDirection
+	scale        float32
+}
+
 type virtualConfigValidation struct {
 	mode        virtualExtentMode
 	blockingErr error
@@ -344,16 +363,117 @@ type virtualScrollCold struct {
 	itemCount       int
 	itemExtent      float32
 	itemExtentAt    func(int) float32
+	dataVersion     uint64
 	overscan        int
+	itemKey         func(int) string
 	buildItem       func(*VirtualScrollContext, int) Element
+	pinFocused      bool
 	rawAxisInvalid  bool
 	extents         blockedExtentIndex
 	extentsValid    bool
 	pinnedTargetIdx int
+	inheritedCtx    inheritedStyleCtx
+	hasInheritedCtx bool
+	pendingInhMask  inheritedDirtyMask
+	placed          virtualScrollPlacedSnapshot
+	hasPlacedWindow bool
 }
 
 func newVirtualScrollCold() *virtualScrollCold {
 	return &virtualScrollCold{pinnedTargetIdx: -1}
+}
+
+func normalizeVirtualScrollAxis(axis ScrollAxis) (ScrollAxis, bool) {
+	switch axis {
+	case ScrollAxisVertical:
+		return ScrollAxisVertical, false
+	case ScrollAxisHorizontal:
+		return ScrollAxisHorizontal, false
+	default:
+		return ScrollAxisVertical, true
+	}
+}
+
+func clampVirtualOverscan(overscan int) int {
+	if overscan < 0 {
+		return 0
+	}
+	if overscan > maxVirtualOverscan {
+		return maxVirtualOverscan
+	}
+	return overscan
+}
+
+func (vc *virtualScrollCold) invalidatePlacedSnapshot() {
+	if vc != nil {
+		vc.hasPlacedWindow = false
+	}
+}
+
+func (vc *virtualScrollCold) teardownOnDead() {
+	if vc == nil {
+		return
+	}
+	vc.extents.reset()
+	vc.extentsValid = false
+	vc.itemExtentAt = nil
+	vc.itemKey = nil
+	vc.buildItem = nil
+	vc.inheritedCtx = inheritedStyleCtx{}
+	vc.hasInheritedCtx = false
+	vc.pendingInhMask = 0
+	vc.placed = virtualScrollPlacedSnapshot{}
+	vc.hasPlacedWindow = false
+	vc.pinnedTargetIdx = -1
+}
+
+func computeVirtualScrollPlacedSnapshot(n *RenderNode, sc *scrollCold, scale float32) virtualScrollPlacedSnapshot {
+	dir := n.effectiveLayoutDir()
+	if n.flags&flagHidden != 0 || n.layoutID == invalidLayoutID {
+		return virtualScrollPlacedSnapshot{
+			hostBounds: n.bounds,
+			hostHidden: true,
+			layoutDir:  dir,
+			scale:      scale,
+		}
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	borderW := resolvedBorderWidths(rs, dir)
+	pad := resolvedPadding(rs, dir)
+	padBox := paddingBoxRect(n.bounds, borderW)
+	isHoriz := sc != nil && sc.canScrollX && !sc.canScrollY
+	rtlHoriz := isHoriz && dir == LayoutDirectionRightToLeft
+
+	var padStart, padEnd, rowCross float32
+	var origin Point
+	switch {
+	case !isHoriz:
+		padStart = pad[0]
+		padEnd = pad[2]
+		rowCross = max(0, padBox.Width-pad[3]-pad[1])
+		origin = Point{X: padBox.X + pad[3], Y: padBox.Y + pad[0]}
+	case !rtlHoriz:
+		padStart = pad[3]
+		padEnd = pad[1]
+		rowCross = max(0, padBox.Height-pad[0]-pad[2])
+		origin = Point{X: padBox.X + pad[3], Y: padBox.Y + pad[0]}
+	default:
+		padStart = pad[1]
+		padEnd = pad[3]
+		rowCross = max(0, padBox.Height-pad[0]-pad[2])
+		origin = Point{X: padBox.X + padBox.Width - pad[1], Y: padBox.Y + pad[0]}
+	}
+	return virtualScrollPlacedSnapshot{
+		hostBounds:   n.bounds,
+		hostHidden:   false,
+		viewport:     Size{Width: padBox.Width, Height: padBox.Height},
+		rowCross:     rowCross,
+		origin:       origin,
+		padMainStart: padStart,
+		padMainEnd:   padEnd,
+		layoutDir:    dir,
+		scale:        scale,
+	}
 }
 
 func isFiniteFloat32(v float32) bool {
@@ -742,11 +862,7 @@ func computeVirtualWindow(
 	if count <= 0 || !(vpMain > 0) || math.IsInf(float64(vpMain), 0) {
 		return res
 	}
-	if overscan < 0 {
-		overscan = 0
-	} else if overscan > maxVirtualOverscan {
-		overscan = maxVirtualOverscan
-	}
+	overscan = clampVirtualOverscan(overscan)
 	total := totalExtent64(vc, idx)
 	viewStart := logicalOffset - float64(padMainStart)
 	bottomRowBudget := float64(vpMain) - float64(padMainEnd)

@@ -368,6 +368,10 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 		p.syncEditableStyle(n, rs, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh
@@ -547,6 +551,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		p.syncEditableStyle(n, dst, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh

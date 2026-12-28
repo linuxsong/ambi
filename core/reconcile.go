@@ -70,6 +70,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindOverflowRow {
 		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
 	}
+	if kind == kindPinnedRow {
+		st.tree.pinnedRowIDs = append(st.tree.pinnedRowIDs, n.id)
+	}
 	st.claimNode(n)
 	return n
 }
@@ -960,6 +963,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindOverflowRow)
 		}
 		return t.reconcileOverflowRow(st, v, rc)
+	case *PinnedRowElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindPinnedRow)
+		}
+		return t.reconcilePinnedRow(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {

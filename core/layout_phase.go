@@ -8,7 +8,7 @@ import (
 )
 
 func (p *framePipeline) needsLayoutPreFrameSnapshots() bool {
-	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0)
+	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || len(p.tree.pinnedRowIDs) > 0 || p.tree.textLinkCount > 0)
 }
 
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
@@ -744,7 +744,7 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 	}
 
 	walkClip := childClip
-	if isScrollable {
+	if isScrollable || isPinnedRowActive(n) {
 		// Decouple descendant summary clips from scroll position so pure scrolling
 		// never invalidates or re-walks off-screen rows.
 		walkClip = unboundedClipRect
@@ -774,6 +774,10 @@ func nodeChildClip(n *RenderNode, parentClip Rect) Rect {
 }
 
 func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
+	if isPinnedRowActive(n) {
+		p.aggregatePinnedRowSummary(n, nodeTheme, childClip)
+		return
+	}
 	if sc := n.scrollCold(); sc != nil && n.flags&flagScrollable != 0 {
 		var contentInk, contentHit Rect
 		var below subtreeFlags
@@ -889,6 +893,19 @@ func paddingBoxRect(bounds Rect, border [4]float32) Rect {
 		Y:      bounds.Y + border[0],
 		Width:  max(0, bounds.Width-border[3]-border[1]),
 		Height: max(0, bounds.Height-border[0]-border[2]),
+	}
+}
+
+func contentBoxRect(bounds Rect, border, pad [4]float32) Rect {
+	left := border[3] + pad[3]
+	right := border[1] + pad[1]
+	top := border[0] + pad[0]
+	bottom := border[2] + pad[2]
+	return Rect{
+		X:      bounds.X + left,
+		Y:      bounds.Y + top,
+		Width:  max(0, bounds.Width-left-right),
+		Height: max(0, bounds.Height-top-bottom),
 	}
 }
 

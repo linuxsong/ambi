@@ -71,6 +71,12 @@ var (
 			direction: dirGrid,
 		},
 	}
+	pinnedRowSpec = &styleSpec{
+		core: resolvedStyle{
+			set:       [2]uint64{sDirection, 0},
+			direction: dirRow,
+		},
+	}
 )
 
 type builderFlags uint8

@@ -1522,3 +1522,66 @@ func TestVerifyIncrementalIgnorePointerSkippedChildrenFallbackToSelf(t *testing.
 	mainOuter.flags |= flagIgnorePointer
 	mainVis.flags |= flagIgnorePointer
 }
+
+func TestCompareIgnorePointerSubtreeEmptyVisibleChildFallsBackToParent(t *testing.T) {
+	t.Parallel()
+
+	outerRef := NewRef()
+	visualRef := NewRef()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  120,
+		Height: 120,
+		Root: Div().Style(NewStyle().Width(120).Height(120).Build()).Children(
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+			IgnorePointer(
+				Div().Ref(outerRef).Style(NewStyle().Absolute().Left(0).Top(0).Width(20).Height(20).Build()).Children(
+					// Visual Div has only non-hidden children whose visible rects are empty (0x0 and clipped-out).
+					// sampleIgnorePointerSubtreeLeaves must propagate sampled=false so visualRef's center (75,75) is sampled.
+					Div().Ref(visualRef).Style(NewStyle().Absolute().Left(60).Top(60).Width(30).Height(30).OverflowHidden().Build()).Children(
+						Div().Style(NewStyle().Width(0).Height(0).Build()),
+						Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(10).Height(10).Build()),
+					),
+				),
+			),
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(20).Height(20).Build()),
+		),
+	})
+	defer hc.Close()
+
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	mainToRef := refTree.verifyMainToRef
+	for mid, rid := range mainToRef {
+		mn := mainTree.arena.resolve(mid)
+		rn := refTree.arena.resolve(rid)
+		if mn != nil && rn != nil {
+			rn.flags = mn.flags
+			rn.bounds = mn.bounds
+			rn.clipRect = mn.clipRect
+			rn.hitExtent = mn.hitExtent
+			rn.inkBounds = mn.inkBounds
+			rn.sub = mn.sub
+			rn.below = mn.below
+		}
+	}
+	var sampled map[Point]struct{}
+	if ok, err := sampleIgnorePointerNodeCenter(mainTree, refTree, nil, mainToRef, &sampled); ok || err != nil {
+		t.Fatalf("sampleIgnorePointerNodeCenter(nil) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		t.Fatalf("baseline compareIgnorePointerHitProjections failed: %v", err)
+	}
+
+	mainOuter := mainTree.arena.resolve(outerRef.NodeID())
+	mainVis := mainTree.arena.resolve(visualRef.NodeID())
+	ignNode := mainOuter.parentPtr
+	ignNode.flags &^= flagIgnorePointer
+	mainOuter.flags &^= flagIgnorePointer
+	mainVis.flags &^= flagIgnorePointer
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
+		t.Fatal("sampleIgnorePointerSubtreeLeaves missed tampered visual parent whose children had empty visible rects")
+	}
+	ignNode.flags |= flagIgnorePointer
+	mainOuter.flags |= flagIgnorePointer
+	mainVis.flags |= flagIgnorePointer
+}

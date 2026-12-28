@@ -2898,7 +2898,7 @@ func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
 		return
 	}
 	snap := r.win.pipeline.render.presentedScrollbars()
-	if !presentedScrollbarMayHit(snap, ev.Position) {
+	if snap == nil || len(snap.axes) == 0 {
 		return
 	}
 	hit, _, _, ok := livePresentedScrollbarAxisAtPoint(t, snap, ev.Position, hitTestTree(t, ev.Position))
@@ -3157,17 +3157,13 @@ func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis
 	return ok
 }
 
-func presentedScrollbarMayHit(snap *presentedScrollbarSnapshot, pt Point) bool {
-	return snap != nil && len(snap.axes) > 0 && snap.unionHit.Contains(pt)
-}
-
 func livePresentedScrollbarAxisAtPoint(
 	t *treeStore,
 	snap *presentedScrollbarSnapshot,
 	pt Point,
 	rawHit *RenderNode,
 ) (presentedScrollbarAxis, *RenderNode, scrollbarAxisGeom, bool) {
-	if t == nil || rawHit == nil || !presentedScrollbarMayHit(snap, pt) {
+	if t == nil || rawHit == nil || snap == nil || len(snap.axes) == 0 {
 		return presentedScrollbarAxis{}, nil, scrollbarAxisGeom{}, false
 	}
 	var bestAx presentedScrollbarAxis
@@ -3177,9 +3173,6 @@ func livePresentedScrollbarAxisAtPoint(
 	found := false
 	for i := range snap.axes {
 		ax := snap.axes[i]
-		if !ax.winHitRect.Contains(pt) || !pointMatchesPresentedClips(snap.clips, ax.clipStart, ax.clipCount, pt) {
-			continue
-		}
 		n, geom, ok := liveScrollbarAxisGeom(t, ax.nodeID, ax.axis, false)
 		if !ok || !geom.winHitRect.Contains(pt) {
 			continue
@@ -3213,7 +3206,7 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 		return false
 	}
 	snap := r.win.pipeline.render.presentedScrollbars()
-	if !presentedScrollbarMayHit(snap, ev.Position) {
+	if snap == nil || len(snap.axes) == 0 {
 		return false
 	}
 	t := r.tree()

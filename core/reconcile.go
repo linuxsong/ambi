@@ -632,7 +632,6 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc.flowPath = mixFlowBranch(rc.flowPath, v.thenBranch)
 			el = v.child
 		case *singleSlotGuard:
-			rc = rc.withFlowDepth()
 			el = v.child
 		case *identityElement:
 			rc = t.applyIdentityWrapper(v, rc, true)

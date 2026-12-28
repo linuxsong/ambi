@@ -5130,3 +5130,87 @@ func TestTopologyBFaultModalDismissOnHidden(t *testing.T) {
 		t.Fatalf("Topology B fault modal DismissOnHidden re-fired while hidden: %d", dismissHits)
 	}
 }
+
+func TestHiddenDismissUnwindAfterPresentBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("executeFramePipeline_unwind_during_oracle_enqueues_hidden_dismiss", func(t *testing.T) {
+		t.Parallel()
+		hide := NewState(false)
+		panicOracle := false
+		dismissed := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				if panicOracle && cx.app.isVerifyReadOnly() {
+					panic("oracle-unwind-after-present")
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { dismissed++ },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(80).Height(40).Hidden(hide.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.win.pipeline.verifyIncremental = true
+
+		hide.Set(true)
+		panicOracle = true
+		if pv := callRecover(func() { hc.Frame() }); pv == nil {
+			t.Fatal("expected uncaught oracle panic after runPresentStagesWithRestart")
+		}
+		if dismissed != 0 {
+			t.Fatalf("OnDismiss ran synchronously during unwind: %d", dismissed)
+		}
+		panicOracle = false
+		hc.Settle()
+		if dismissed != 1 {
+			t.Fatalf("OnDismiss after executeFramePipeline post-present unwind = %d, want 1", dismissed)
+		}
+	})
+
+	t.Run("runSyncFrameBody_unwind_during_oracle_enqueues_hidden_dismiss", func(t *testing.T) {
+		t.Parallel()
+		syncApp := NewApp()
+		syncTree := newTreeStore(syncApp)
+		syncPipe := newFramePipeline(syncTree, nil)
+		syncPipe.verifyIncremental = true
+		hide := NewState(false)
+		panicOracle := false
+		dismissed := 0
+		root := Func(func(cx *Cx) Element {
+			if panicOracle && cx.app.isVerifyReadOnly() {
+				panic("sync-oracle-unwind-after-present")
+			}
+			return Div(
+				Overlay(OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { dismissed++ },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+				}),
+			).Style(NewStyle().Width(80).Height(40).Hidden(hide.Get(cx)).Build())
+		})
+
+		syncPipe.runSyncFrame(root, 200, 140, 1)
+		hide.Set(true)
+		panicOracle = true
+		if pv := callRecover(func() { syncPipe.runSyncFrame(root, 200, 140, 1) }); pv == nil {
+			t.Fatal("expected uncaught sync oracle panic after runPresentStagesWithRestart")
+		}
+		if dismissed != 0 {
+			t.Fatalf("runSyncFrame OnDismiss ran synchronously during unwind: %d", dismissed)
+		}
+		panicOracle = false
+		syncPipe.runSyncFrame(root, 200, 140, 1)
+		if dismissed != 1 {
+			t.Fatalf("OnDismiss after runSyncFrameBody post-present unwind = %d, want 1", dismissed)
+		}
+	})
+}

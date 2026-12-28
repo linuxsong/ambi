@@ -1153,6 +1153,20 @@ type boxErr struct {
 
 func (e boxErr) Error() string { return "box-err" }
 
+type exportedBoxErr struct {
+	Detail any
+}
+
+func (e exportedBoxErr) Error() string { return "exported-box-err" }
+
+type exportedValidationWrapErr struct {
+	Cause error
+}
+
+func (e exportedValidationWrapErr) Error() string        { return "exp-validation: " + e.Cause.Error() }
+func (e exportedValidationWrapErr) Unwrap() error        { return e.Cause }
+func (e exportedValidationWrapErr) Is(target error) bool { return any(target) == any(ErrInvalidInput) }
+
 type floatErr float64
 
 func (e floatErr) Error() string { return fmt.Sprintf("float:%v", float64(e)) }
@@ -1718,14 +1732,14 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 
 		actBoxFuncFail := NewAction("e.boxFuncFail", Mutate)
 		app.On(actBoxFuncFail.Handle(func(*Cx) error {
-			return validationWrapErr{cause: boxErr{detail: noopA}}
+			return exportedValidationWrapErr{Cause: exportedBoxErr{Detail: noopA}}
 		}))
 		resetObs()
 		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
 			return fmt.Errorf("wrap-box-fn: %w", c.Dispatch(actBoxFuncFail))
 		}))
 		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
-			t.Fatalf("case 23g validationWrapErr{boxErr{func}} dedup: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
+			t.Fatalf("case 23g exportedValidationWrapErr{exportedBoxErr{func}} dedup: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
 		}
 
 		actNaNFail := NewAction("e.nanFail", Mutate)
@@ -2804,16 +2818,24 @@ func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
 	t.Parallel()
 
 	eq := func(a, b any) bool {
-		var visited map[errValVisit]struct{}
-		return errorValuesEqual(reflect.ValueOf(a), reflect.ValueOf(b), &visited)
+		return errorValuesEqual(makeAddressableValue(reflect.ValueOf(a)), makeAddressableValue(reflect.ValueOf(b)))
+	}
+
+	// makeAddressableValue handles invalid, already-addressable, and unexported values without panicking.
+	if got := makeAddressableValue(reflect.Value{}); got.IsValid() {
+		t.Fatal("makeAddressableValue(invalid) must remain invalid")
+	}
+	addrTarget := 42
+	addrVal := reflect.ValueOf(&addrTarget).Elem()
+	if got := makeAddressableValue(addrVal); !got.CanAddr() || got.UnsafeAddr() != addrVal.UnsafeAddr() {
+		t.Fatal("makeAddressableValue on addressable value must return it unchanged")
 	}
 
 	// Invalid / Kind mismatch / Type mismatch.
-	var vNil map[errValVisit]struct{}
-	if !errorValuesEqual(reflect.Value{}, reflect.Value{}, &vNil) {
+	if !errorValuesEqual(reflect.Value{}, reflect.Value{}) {
 		t.Fatal("Invalid == Invalid must be true")
 	}
-	if errorValuesEqual(reflect.Value{}, reflect.ValueOf(1), &vNil) {
+	if errorValuesEqual(reflect.Value{}, reflect.ValueOf(1)) {
 		t.Fatal("Invalid == int must be false")
 	}
 	type namedIntA int
@@ -2849,19 +2871,26 @@ func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
 	if !eq(unsafe.Pointer(&x1), unsafe.Pointer(&x1)) || eq(unsafe.Pointer(&x1), unsafe.Pointer(&x2)) {
 		t.Fatal("UnsafePointer mismatch")
 	}
-	fnA := func() { _ = 1 }
-	fnB := func() { _ = 2 }
-	if !eq((func())(nil), (func())(nil)) || eq((func())(nil), fnA) || !eq(fnA, fnA) || eq(fnA, fnB) {
+	makeCapture := func(tag string) func() string {
+		return func() string { return tag }
+	}
+	fnA := makeCapture("A")
+	fnB := makeCapture("B")
+	if !eq((func() string)(nil), (func() string)(nil)) || eq((func() string)(nil), fnA) || !eq(fnA, fnA) || eq(fnA, fnB) {
 		t.Fatal("Func mismatch")
 	}
 
-	// Interface fields.
-	type ifaceBox struct{ v any }
-	if !eq(ifaceBox{}, ifaceBox{}) || eq(ifaceBox{}, ifaceBox{v: 1}) || !eq(ifaceBox{v: fnA}, ifaceBox{v: fnA}) || eq(ifaceBox{v: 1}, ifaceBox{v: 2}) {
-		t.Fatal("Interface mismatch")
+	// Interface fields: exported interface boxing a closure compares real funcval; unexported interface conservatively returns false.
+	type expIfaceBox struct{ V any }
+	if !eq(expIfaceBox{}, expIfaceBox{}) || eq(expIfaceBox{}, expIfaceBox{V: 1}) || !eq(expIfaceBox{V: fnA}, expIfaceBox{V: fnA}) || eq(expIfaceBox{V: fnA}, expIfaceBox{V: fnB}) || eq(expIfaceBox{V: 1}, expIfaceBox{V: 2}) {
+		t.Fatal("Exported interface mismatch")
+	}
+	type unexpIfaceBox struct{ v any }
+	if !eq(unexpIfaceBox{}, unexpIfaceBox{}) || eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnA}) || eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnB}) {
+		t.Fatal("Unexported interface conservative func fallback mismatch")
 	}
 
-	// Pointer + cyclic pointer.
+	// Pointer + cyclic pointer (shallow identity, acyclic by construction).
 	type ptrCycle struct {
 		val  int
 		next *ptrCycle
@@ -2870,9 +2899,7 @@ func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
 	p1.next = p1
 	p2 := &ptrCycle{val: 5}
 	p2.next = p2
-	p3 := &ptrCycle{val: 6}
-	p3.next = p3
-	if !eq((*ptrCycle)(nil), (*ptrCycle)(nil)) || eq((*ptrCycle)(nil), p1) || !eq(p1, p1) || !eq(p1, p2) || eq(p1, p3) {
+	if !eq((*ptrCycle)(nil), (*ptrCycle)(nil)) || eq((*ptrCycle)(nil), p1) || !eq(p1, p1) || eq(p1, p2) {
 		t.Fatal("Pointer/cycle mismatch")
 	}
 
@@ -2884,39 +2911,412 @@ func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
 		t.Fatal("Struct mismatch")
 	}
 
-	// Slice + cyclic slice.
+	// Slice + cyclic slice (shallow header identity: nil/len/cap/data pointer).
 	sEmpty := []int{}
 	sNil := []int(nil)
-	if eq(sNil, sEmpty) || !eq(sEmpty, []int{}) || eq([]int{1}, []int{1, 2}) || eq([]int{1, 2}, []int{1, 3}) {
+	if eq(sNil, sEmpty) || !eq(sNil, sNil) || !eq(sEmpty, []int{}) {
 		t.Fatal("Slice mismatch")
 	}
-	s1 := []int{1, 2}
-	if !eq(s1, s1) || !eq(s1, []int{1, 2}) {
+	s1 := []int{1, 2, 3}
+	s2 := []int{1, 2, 3}
+	if !eq(s1, s1) || eq(s1, s2) || eq(s1[:1], s1[:2]) || eq(s1[:1:1], s1[:1:2]) {
 		t.Fatal("Slice equal mismatch")
 	}
 	cycS1 := make([]any, 1)
 	cycS1[0] = cycS1
 	cycS2 := make([]any, 1)
 	cycS2[0] = cycS2
-	if !eq(cycS1, cycS2) {
+	if !eq(cycS1, cycS1) || eq(cycS1, cycS2) {
 		t.Fatal("Cyclic slice mismatch")
 	}
 
-	// Map + cyclic map.
+	// Map + cyclic map (shallow pointer identity).
 	mEmpty := map[string]int{}
 	mNil := map[string]int(nil)
-	if eq(mNil, mEmpty) || !eq(mEmpty, map[string]int{}) || eq(map[string]int{"a": 1}, map[string]int{"b": 1}) || eq(map[string]int{"a": 1}, map[string]int{"a": 2}) {
+	if eq(mNil, mEmpty) || !eq(mNil, mNil) || !eq(mEmpty, mEmpty) || eq(mEmpty, map[string]int{}) {
 		t.Fatal("Map mismatch")
 	}
 	m1 := map[string]int{"a": 1}
-	if !eq(m1, m1) || !eq(m1, map[string]int{"a": 1}) {
+	if !eq(m1, m1) || eq(m1, map[string]int{"a": 1}) {
 		t.Fatal("Map equal mismatch")
 	}
 	cycM1 := map[string]any{}
 	cycM1["self"] = cycM1
 	cycM2 := map[string]any{}
 	cycM2["self"] = cycM2
-	if !eq(cycM1, cycM2) {
+	if !eq(cycM1, cycM1) || eq(cycM1, cycM2) {
 		t.Fatal("Cyclic map mismatch")
 	}
+}
+
+type wrappedShallowErr struct {
+	cause error
+}
+
+func (e wrappedShallowErr) Error() string { return "wrapped:" + e.cause.Error() }
+
+type sliceViewErr struct {
+	view []int
+	full []int
+}
+
+func (e sliceViewErr) Error() string { return fmt.Sprintf("sliceView:%d/%d", len(e.view), len(e.full)) }
+
+type cyclicPtrErr struct {
+	msg  string
+	next *cyclicPtrErr
+}
+
+func (e *cyclicPtrErr) Error() string { return e.msg }
+
+type structSliceErr struct {
+	items []int
+}
+
+func (e structSliceErr) Error() string { return fmt.Sprintf("items:%d", len(e.items)) }
+
+func TestActionErrorDedupShallowIdentityNoFalseSuppression(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	var onErrs []error
+	app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+	actInner := NewActionOf[func() error]("shallow.inner", Mutate)
+	actOuter := NewActionOf[func(*Cx) error]("shallow.outer", Mutate)
+	app.On(actInner.Handle(func(_ *Cx, fn func() error) error { return fn() }))
+	app.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+	nodeRef := NewRef()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  100,
+		Height: 100,
+		Root:   Div().Ref(nodeRef).Style(NewStyle().Width(80).Height(80).Build()),
+	})
+	defer hc.Close()
+	cx := &Cx{app: app, win: hc.win, nodeID: nodeRef.NodeID()}
+	resetObs := func() {
+		onErrs = nil
+		hc.win.errLedger.entries = nil
+	}
+
+	// 1. Same-literal closures capturing "A" vs "B" must NOT suppress each other; exact same closure DOES dedup.
+	makeClosure := func(tag string) funcErr {
+		return func() string { return tag }
+	}
+	clA := makeClosure("A")
+	clB := makeClosure("B")
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actInner.With(func() error { return clA }))
+		return clB
+	}))
+	if len(onErrs) != 2 || onErrs[0].Error() != "A" || onErrs[1].Error() != "B" {
+		t.Fatalf("same-literal closures A vs B OnError = %v, want [A B]", onErrs)
+	}
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		return fmt.Errorf("wrap-same-closure: %w", c.Dispatch(actInner.With(func() error { return clA })))
+	}))
+	if len(onErrs) != 1 || onErrs[0].Error() != "A" {
+		t.Fatalf("same closure passthrough OnError = %v, want [A]", onErrs)
+	}
+
+	// 2. Two distinct wrappedShallowErr{cause: errors.New("boom")} instances must NOT suppress each other.
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actInner.With(func() error { return wrappedShallowErr{cause: errors.New("boom")} }))
+		return wrappedShallowErr{cause: errors.New("boom")}
+	}))
+	if len(onErrs) != 2 {
+		t.Fatalf("distinct wrappedShallowErr instances OnError len = %d (%v), want 2", len(onErrs), onErrs)
+	}
+
+	// 3. sliceViewErr with distinct backing arrays OR same backing array / different slice length must NOT suppress.
+	b1 := []int{1, 2, 3}
+	b2 := []int{1, 2, 3}
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actInner.With(func() error { return sliceViewErr{view: b1[:1], full: b1} }))
+		return sliceViewErr{view: b2[:1], full: b2}
+	}))
+	if len(onErrs) != 2 {
+		t.Fatalf("distinct backing-array sliceViewErr OnError len = %d (%v), want 2", len(onErrs), onErrs)
+	}
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actInner.With(func() error { return sliceViewErr{view: b1[:1], full: b1} }))
+		return sliceViewErr{view: b1[:2], full: b1}
+	}))
+	if len(onErrs) != 2 {
+		t.Fatalf("same backing-array different-len sliceViewErr OnError len = %d (%v), want 2", len(onErrs), onErrs)
+	}
+
+	// 4. Unexported-interface-boxed closure fallback: no panic, no false suppression.
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		_ = c.Dispatch(actInner.With(func() error { return boxErr{detail: clA} }))
+		return boxErr{detail: clB}
+	}))
+	if len(onErrs) != 2 {
+		t.Fatalf("unexported-interface-boxed closure A vs B OnError len = %d (%v), want 2", len(onErrs), onErrs)
+	}
+
+	// 5. Positive dedup preserved for NaN, cyclic pointer error, and slice-bearing struct passthrough.
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		return fmt.Errorf("wrap-nan: %w", c.Dispatch(actInner.With(func() error { return floatErr(math.NaN()) })))
+	}))
+	if len(onErrs) != 1 {
+		t.Fatalf("NaN positive dedup OnError len = %d, want 1", len(onErrs))
+	}
+
+	cyc := &cyclicPtrErr{msg: "cyc"}
+	cyc.next = cyc
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		return fmt.Errorf("wrap-cyc: %w", c.Dispatch(actInner.With(func() error { return cyc })))
+	}))
+	if len(onErrs) != 1 {
+		t.Fatalf("cyclic pointer positive dedup OnError len = %d, want 1", len(onErrs))
+	}
+
+	slicePayload := structSliceErr{items: []int{7, 8}}
+	resetObs()
+	_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+		return fmt.Errorf("wrap-struct-slice: %w", c.Dispatch(actInner.With(func() error { return slicePayload })))
+	}))
+	if len(onErrs) != 1 {
+		t.Fatalf("slice-bearing struct passthrough positive dedup OnError len = %d, want 1", len(onErrs))
+	}
+}
+
+type actionScopeHostComp struct {
+	nodeRef *Ref
+	tfs     *TextFieldState
+}
+
+func (c *actionScopeHostComp) Build(*Cx) Element {
+	return Div().Ref(c.nodeRef).Style(NewStyle().Width(80).Height(80).Build()).Children(
+		EditableText(EditableTextSpec{State: c.tfs}).Style(NewStyle().Width(60).Height(24).Build()),
+	)
+}
+
+func TestActionReportScopePreservedAcrossSyncWriteWrappers(t *testing.T) {
+	t.Parallel()
+
+	innerErr := errors.New("sync-wrapper-inner")
+	derivedErr := errors.New("derived-batch-exit-err")
+
+	t.Run("sync_write_wrappers", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		actInner := NewAction("wrap.inner", Mutate)
+		actOuter := NewActionOf[func(*Cx) error]("wrap.outer", Mutate)
+		app.On(actInner.Handle(func(*Cx) error { return innerErr }))
+		app.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+		st := NewState(0)
+		cst := NewCustomState(0, func(a, b int) bool { return a == b })
+		cstWith := NewCustomState(0, func(a, b int) bool { return a == b })
+		tfs := NewTextFieldState("hello")
+		var res *Resource[int]
+		nodeRef := NewRef()
+
+		hostComp := Mount(func(ic *InitContext) *actionScopeHostComp {
+			res = NewResource(
+				ic,
+				func(ReadContext) (int, bool) { return 0, false },
+				func(ResourceContext, int) (int, error) { return 0, nil },
+			)
+			return &actionScopeHostComp{nodeRef: nodeRef, tfs: tfs}
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  120,
+			Height: 120,
+			Root:   Func(func(cx *Cx) Element { _ = st.Get(cx); _ = cst.Get(cx); return hostComp }),
+		})
+		defer hc.Close()
+		res.Mutate(1)
+		cx := &Cx{app: app, win: hc.win, nodeID: nodeRef.NodeID()}
+
+		cases := []struct {
+			name string
+			run  func(*Cx) error
+		}{
+			{
+				name: "App.Batch",
+				run: func(c *Cx) error {
+					var err error
+					c.App().Batch(func() { err = c.Dispatch(actInner) })
+					return err
+				},
+			},
+			{
+				name: "State.Update",
+				run: func(c *Cx) error {
+					var err error
+					st.Update(func(v int) int { err = c.Dispatch(actInner); return v + 1 })
+					return err
+				},
+			},
+			{
+				name: "CustomState.Update",
+				run: func(c *Cx) error {
+					var err error
+					cst.Update(func(v int) int { err = c.Dispatch(actInner); return v + 1 })
+					return err
+				},
+			},
+			{
+				name: "CustomState.UpdateWith",
+				run: func(c *Cx) error {
+					var err error
+					cstWith.UpdateWith(c, func(v int) int { err = c.Dispatch(actInner); return v + 1 })
+					return err
+				},
+			},
+			{
+				name: "TextFieldState.Edit",
+				run: func(c *Cx) error {
+					var err error
+					tfs.Edit(func(b *TextEditBuffer) {
+						end := len(b.Text())
+						b.Replace(TextRange{Start: end, End: end}, "!")
+						err = c.Dispatch(actInner)
+					})
+					return err
+				},
+			},
+			{
+				name: "Resource.MutateInPlace",
+				run: func(c *Cx) error {
+					outerDepth := app.actionReportDepth
+					err := c.Dispatch(actInner)
+					res.MutateInPlace(func(v *int) {
+						*v++
+					})
+					if outerDepth == 0 || app.actionReportDepth != outerDepth {
+						t.Errorf("Resource.MutateInPlace restored actionReportDepth = %d, want %d", app.actionReportDepth, outerDepth)
+					}
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			onErrs = nil
+			hc.win.errLedger.entries = nil
+			got := cx.Dispatch(actOuter.With(tc.run))
+			if !errors.Is(got, innerErr) {
+				t.Fatalf("%s returned %v, want %v", tc.name, got, innerErr)
+			}
+			if len(onErrs) != 1 || len(hc.win.errLedger.entries) != 1 {
+				t.Fatalf("%s single-report broken: onErrs=%d ledger=%d (want 1/1)", tc.name, len(onErrs), len(hc.win.errLedger.entries))
+			}
+		}
+	})
+
+	// Derived OnError and Effect triggered on App.Batch exit must each run in an isolated action scope.
+	t.Run("batch_exit_derived_onerror_and_effect_isolated_scope", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		var onErrs []error
+		onErrDepth := uint32(99)
+		onErrDispatched := false
+		actInner := NewAction("wrap.batch.inner", Mutate)
+		actDerived := NewAction("wrap.batch.derived", Mutate)
+		actOuter := NewActionOf[func(*Cx) error]("wrap.batch.outer", Mutate)
+		app.On(actInner.Handle(func(*Cx) error { return innerErr }))
+		app.On(actDerived.Handle(func(*Cx) error { return derivedErr }))
+		app.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+		var cx *Cx
+		app.OnError(func(err error) {
+			onErrs = append(onErrs, err)
+			if any(err) == any(innerErr) && !onErrDispatched && cx != nil {
+				onErrDispatched = true
+				onErrDepth = app.actionReportDepth
+				_ = cx.Dispatch(actDerived)
+			}
+		})
+
+		effectTrigger := NewState(0)
+		effectDepth := uint32(99)
+		effectRan := 0
+		nodeRef := NewRef()
+		tfs := NewTextFieldState("hello")
+		hostComp := Mount(func(ic *InitContext) *actionScopeHostComp {
+			Effect(ic, func(ecx *Cx) func() {
+				v := effectTrigger.Get(ecx)
+				if v > 0 && cx != nil {
+					effectRan++
+					effectDepth = app.actionReportDepth
+					_ = cx.Dispatch(actDerived)
+				}
+				return nil
+			})
+			return &actionScopeHostComp{nodeRef: nodeRef, tfs: tfs}
+		})
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  120,
+			Height: 120,
+			Root:   hostComp,
+		})
+		defer hc.Close()
+		cx = &Cx{app: app, win: hc.win, nodeID: nodeRef.NodeID()}
+
+		got := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			var err error
+			c.App().Batch(func() {
+				effectTrigger.Set(1)
+				err = c.Dispatch(actInner)
+			})
+			return err
+		}))
+		hc.Settle()
+		if !errors.Is(got, innerErr) {
+			t.Fatalf("outer err = %v, want %v", got, innerErr)
+		}
+		if onErrDepth != 0 {
+			t.Fatalf("Batch-exit OnError saw actionReportDepth = %d, want 0", onErrDepth)
+		}
+		if effectRan != 1 || effectDepth != 0 {
+			t.Fatalf("Batch-exit Effect ran=%d actionReportDepth=%d, want 1/0", effectRan, effectDepth)
+		}
+		// Expect: innerErr once (deduped across outer return) + derivedErr from OnError + derivedErr from Effect = 3.
+		if len(onErrs) != 3 || any(onErrs[0]) != any(innerErr) || any(onErrs[1]) != any(derivedErr) || any(onErrs[2]) != any(derivedErr) {
+			t.Fatalf("batch-exit isolated OnError sequence = %v, want [innerErr, derivedErr, derivedErr]", onErrs)
+		}
+	})
+
+	// White-box: computedContext.popActiveApp restores actionReportDepth even when uiGID == 0.
+	t.Run("computed_context_pop_active_app_zero_uigid", func(t *testing.T) {
+		t.Parallel()
+		zeroApp := NewApp()
+		zeroApp.uiGID.Store(0)
+		zeroApp.actionReportDepth = 2
+		var cc computedContext
+		cc.attachGuard(zeroApp)
+		if cc.activeAppTok.pushed || cc.activeAppTok.actionScopeApp != zeroApp || zeroApp.actionReportDepth != 0 {
+			t.Fatalf("attachGuard state = tok:%+v depth:%d, want !pushed, actionScopeApp=zeroApp, depth=0", cc.activeAppTok, zeroApp.actionReportDepth)
+		}
+		cc.popActiveApp()
+		if zeroApp.actionReportDepth != 2 || cc.activeAppTok.actionScopeApp != nil {
+			t.Fatalf("popActiveApp leaked actionReportDepth = %d tok=%+v, want 2/cleared", zeroApp.actionReportDepth, cc.activeAppTok)
+		}
+		// Idempotent second call.
+		cc.popActiveApp()
+		if zeroApp.actionReportDepth != 2 {
+			t.Fatalf("second popActiveApp mutated actionReportDepth = %d, want 2", zeroApp.actionReportDepth)
+		}
+		zeroApp.computedDepth--
+	})
 }

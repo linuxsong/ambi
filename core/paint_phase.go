@@ -313,7 +313,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
@@ -354,6 +353,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.enqueueOverlayPlacedEvents()
 		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	normalReturn = true
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}

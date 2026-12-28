@@ -2461,5 +2461,85 @@ func TestScrollbarIgnorePointerPassThroughAndDynamicToggle(t *testing.T) {
 				})
 			}
 		})
+
+		// 5. Moving ScrollView outside both old unionHit and old parent clip via skip-paint (without Frame()):
+		//    cursor enters scrollbar state, pre-interrupt cancels programmatic scroll, and PointerDown starts drag/page.
+		t.Run("move_outside_old_union_hit_and_parent_clip_via_skip_paint", func(t *testing.T) {
+			t.Parallel()
+			ctrl := NewScrollController()
+			clipW := NewState[float32](110)
+			svLeft := NewState[float32](0)
+			hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+				return Div().Style(NewStyle().Width(280).Height(120).Build()).Children(
+					Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(clipW.Get(cx)).Height(100).OverflowHidden().Build()).Children(
+						ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: ctrl,
+							Child:      Div().Style(NewStyle().Width(100).Height(500).Cursor(CursorPointer).Build()),
+						}).Style(NewStyle().Absolute().Left(svLeft.Get(cx)).Top(0).Width(100).Height(100).Build()),
+					),
+				)
+			}), 280, 120, 1, nil)
+			hc.Frame()
+
+			// Expand clipping parent and move ScrollView right via skip-paint without calling Frame().
+			clipW.Set(260)
+			svLeft.Set(140)
+			hc.win.sendKey(KeyEvent{Key: "a"})
+
+			newThumbPt := Point{X: 235, Y: 10}
+			newTrackPt := Point{X: 235, Y: 80}
+			snap := hc.win.pipeline.render.presentedScrollbars()
+			if len(snap.axes) != 1 {
+				t.Fatalf("expected 1 presented scrollbar axis, got %d", len(snap.axes))
+			}
+			if snap.unionHit.Contains(newThumbPt) {
+				t.Fatalf("precondition failed: stale unionHit %+v unexpectedly contains %+v", snap.unionHit, newThumbPt)
+			}
+			if pointMatchesPresentedClips(snap.clips, snap.axes[0].clipStart, snap.axes[0].clipCount, newThumbPt) {
+				t.Fatalf("precondition failed: stale presented clips unexpectedly contain %+v", newThumbPt)
+			}
+
+			// Cursor: body uses child's CursorPointer, new live track enters scrollbar CursorDefault.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 180, 50))
+			if hc.win.cursor.committed != CursorPointer {
+				t.Fatalf("cursor over moved body = %v, want CursorPointer", hc.win.cursor.committed)
+			}
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 235, 50))
+			if hc.win.cursor.committed != CursorDefault {
+				t.Fatalf("cursor over moved live scrollbar track = %v, want CursorDefault", hc.win.cursor.committed)
+			}
+
+			// Pre-interrupt + thumb drag on new live track (still without Frame()).
+			var settled []bool
+			liveCx := &Cx{app: hc.app, win: hc.win}
+			ctrl.ScrollToY(liveCx, 250, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+			})
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, newThumbPt.X, newThumbPt.Y))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragThumb {
+				t.Fatalf("moved live thumb drag = %+v, want active scrollbarDragThumb", hc.win.scroll.drag)
+			}
+			if ctrl.Offset().Y != 0 {
+				t.Fatalf("pre-interrupt failed at moved live track: offset=%v, want 0", ctrl.Offset().Y)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, newThumbPt.X, newThumbPt.Y))
+			hc.Settle()
+			if !slices.Equal(settled, []bool{false}) {
+				t.Fatalf("pre-interrupt OnSettled = %v, want [false]", settled)
+			}
+
+			// Track page click on new live track below thumb (still without Frame()).
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, newTrackPt.X, newTrackPt.Y))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragTrackPage || ctrl.Offset().Y <= 0 {
+				t.Fatalf("moved live track page failed: drag=%+v offY=%v", hc.win.scroll.drag, ctrl.Offset().Y)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, newTrackPt.X, newTrackPt.Y))
+
+			hc.Frame()
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("VerifyIncremental failed after moved live scrollbar interaction: %v", err)
+			}
+		})
 	})
 }

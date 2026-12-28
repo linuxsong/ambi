@@ -532,7 +532,7 @@ func (s *State[T]) Update(fn func(T) T) {
 		return
 	}
 	checkWriteAllowed(s.src.ownerApp, "State.Update")
-	tok := pushActiveUIApp(s.src.ownerApp)
+	tok := pushActiveUIAppKeepActionScope(s.src.ownerApp)
 	defer popActiveUIApp(tok)
 	next := fn(s.value)
 	if equalWithKind(s.cmp, s.value, next) {
@@ -612,7 +612,7 @@ func (s *CustomState[T]) Update(fn func(T) T) {
 		return
 	}
 	checkWriteAllowed(s.src.ownerApp, "CustomState.Update")
-	tok := pushActiveUIApp(s.src.ownerApp)
+	tok := pushActiveUIAppKeepActionScope(s.src.ownerApp)
 	defer popActiveUIApp(tok)
 	next := fn(s.value)
 	if s.equal(s.value, next) {
@@ -654,7 +654,7 @@ func (s *CustomState[T]) UpdateWith(cx *Cx, fn func(cur T) T) {
 	if s.src.ownerApp == nil && cxApp != nil {
 		s.src.ownerApp = cxApp
 	}
-	tok := pushActiveUIApp(targetApp)
+	tok := pushActiveUIAppKeepActionScope(targetApp)
 	defer popActiveUIApp(tok)
 	next := fn(s.value)
 	if s.equal(s.value, next) {

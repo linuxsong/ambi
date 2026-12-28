@@ -552,6 +552,9 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 		if hasCursor {
 			return c, true
 		}
+		if cur.kind == kindEditableText && cur.flags&flagFocusExcluded != 0 {
+			continue
+		}
 		if c, ok := implicitCursorForNode(cur.kind); ok {
 			return c, true
 		}

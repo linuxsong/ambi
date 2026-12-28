@@ -144,8 +144,12 @@ func nodeHasLiveRoving(n *RenderNode) bool {
 		n.cold.roving != nil
 }
 
+func rovingActiveDescendantPrunable(n *RenderNode) bool {
+	return n.below&subRovingActive == 0 && n.dirty&(dirtySummary|subDirtySummary) == 0
+}
+
 func nodeHasOwnRovingActive(n *RenderNode) bool {
-	if n.below&subRovingActive == 0 {
+	if rovingActiveDescendantPrunable(n) {
 		return false
 	}
 	return subtreeHasOwnRovingActive(n.children, false)
@@ -163,7 +167,7 @@ func subtreeHasOwnRovingActive(children []*RenderNode, inheritedActive bool) boo
 		if activeHere && canReceiveFocusUnblockedByModal(ch) {
 			return true
 		}
-		if !activeHere && ch.below&subRovingActive == 0 {
+		if !activeHere && rovingActiveDescendantPrunable(ch) {
 			continue
 		}
 		if subtreeHasOwnRovingActive(ch.children, activeHere) {
@@ -236,7 +240,7 @@ func firstRovingActiveSlot(t *treeStore, g, cur *RenderNode, inheritedActive boo
 	if activeHere && canReceiveFocus(t, cur) {
 		return cur
 	}
-	if !activeHere && cur.below&subRovingActive == 0 {
+	if !activeHere && rovingActiveDescendantPrunable(cur) {
 		return nil
 	}
 	for _, ch := range cur.children {

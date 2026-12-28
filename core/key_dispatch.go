@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"unsafe"
 )
 
 var (
@@ -745,62 +746,19 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 	return false, ErrNoHandler{Action: meta.name}
 }
 
-type errValVisit struct {
-	a, b uintptr
-	typ  reflect.Type
+func makeAddressableValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() || v.CanAddr() {
+		return v
+	}
+	if v.CanInterface() {
+		cp := reflect.New(v.Type()).Elem()
+		cp.Set(v)
+		return cp
+	}
+	return v
 }
 
-func markErrValVisited(visited *map[errValVisit]struct{}, a, b uintptr, typ reflect.Type) bool {
-	if *visited == nil {
-		*visited = make(map[errValVisit]struct{}, 4)
-	}
-	key := errValVisit{a: a, b: b, typ: typ}
-	if _, seen := (*visited)[key]; seen {
-		return true
-	}
-	(*visited)[key] = struct{}{}
-	return false
-}
-
-func errorSliceValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
-	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
-		return false
-	}
-	if a.Len() == 0 || a.Pointer() == b.Pointer() {
-		return true
-	}
-	if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
-		return true
-	}
-	for i := range a.Len() {
-		if !errorValuesEqual(a.Index(i), b.Index(i), visited) {
-			return false
-		}
-	}
-	return true
-}
-
-func errorMapValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
-	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
-		return false
-	}
-	if a.Len() == 0 || a.Pointer() == b.Pointer() {
-		return true
-	}
-	if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
-		return true
-	}
-	iter := a.MapRange()
-	for iter.Next() {
-		bv := b.MapIndex(iter.Key())
-		if !bv.IsValid() || !errorValuesEqual(iter.Value(), bv, visited) {
-			return false
-		}
-	}
-	return true
-}
-
-func errorValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
+func errorValuesEqual(a, b reflect.Value) bool {
 	if a.Kind() != b.Kind() {
 		return false
 	}
@@ -820,47 +778,37 @@ func errorValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) boo
 		return complex128Equal(a.Complex(), b.Complex())
 	case reflect.String:
 		return a.String() == b.String()
-	case reflect.Chan, reflect.UnsafePointer:
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.UnsafePointer:
 		return a.Pointer() == b.Pointer()
+	case reflect.Slice:
+		return a.IsNil() == b.IsNil() && a.Len() == b.Len() && a.Cap() == b.Cap() && a.Pointer() == b.Pointer()
 	case reflect.Func:
 		if a.IsNil() || b.IsNil() {
 			return a.IsNil() && b.IsNil()
 		}
-		return a.Pointer() == b.Pointer()
+		if a.CanAddr() && b.CanAddr() && a.Type().Size() == unsafe.Sizeof(uintptr(0)) {
+			return *(*uintptr)(a.Addr().UnsafePointer()) == *(*uintptr)(b.Addr().UnsafePointer())
+		}
+		return false
 	case reflect.Interface:
 		if a.IsNil() || b.IsNil() {
 			return a.IsNil() && b.IsNil()
 		}
-		return errorValuesEqual(a.Elem(), b.Elem(), visited)
-	case reflect.Pointer:
-		if a.Pointer() == b.Pointer() {
-			return true
-		}
-		if a.IsNil() || b.IsNil() {
-			return false
-		}
-		if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
-			return true
-		}
-		return errorValuesEqual(a.Elem(), b.Elem(), visited)
+		return errorValuesEqual(makeAddressableValue(a.Elem()), makeAddressableValue(b.Elem()))
 	case reflect.Array:
 		for i := range a.Len() {
-			if !errorValuesEqual(a.Index(i), b.Index(i), visited) {
+			if !errorValuesEqual(a.Index(i), b.Index(i)) {
 				return false
 			}
 		}
 		return true
 	case reflect.Struct:
 		for i := range a.NumField() {
-			if !errorValuesEqual(a.Field(i), b.Field(i), visited) {
+			if !errorValuesEqual(a.Field(i), b.Field(i)) {
 				return false
 			}
 		}
 		return true
-	case reflect.Slice:
-		return errorSliceValuesEqual(a, b, visited)
-	case reflect.Map:
-		return errorMapValuesEqual(a, b, visited)
 	default:
 		return !a.IsValid()
 	}
@@ -869,12 +817,15 @@ func errorValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) boo
 // errMatchesRecorded reports whether err matches any error already recorded in
 // the active lexical action-report slice. Fast-paths simple float-free and
 // interface-free comparable types with direct interface equality; falls back
-// to cycle-safe recursive errorValuesEqual so non-nil funcs and NaN floats
-// match reflexively without panicking.
+// to shallow value identity via errorValuesEqual so NaN floats, closures, and
+// uncomparable shallow containers match reflexively without panicking.
 func errMatchesRecorded(err error, recorded []error) bool {
 	vErr := reflect.ValueOf(err)
 	errType := vErr.Type()
 	fastEq := vErr.Comparable() && !typeContainsFloat(errType) && !typeContainsInterface(errType)
+	if !fastEq {
+		vErr = makeAddressableValue(vErr)
+	}
 	for _, rec := range recorded {
 		if fastEq {
 			if any(err) == any(rec) {
@@ -882,11 +833,8 @@ func errMatchesRecorded(err error, recorded []error) bool {
 			}
 			continue
 		}
-		if reflect.TypeOf(rec) == errType {
-			var visited map[errValVisit]struct{}
-			if errorValuesEqual(vErr, reflect.ValueOf(rec), &visited) {
-				return true
-			}
+		if reflect.TypeOf(rec) == errType && errorValuesEqual(vErr, makeAddressableValue(reflect.ValueOf(rec))) {
+			return true
 		}
 	}
 	return false

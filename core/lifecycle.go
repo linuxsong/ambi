@@ -675,7 +675,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
@@ -718,6 +717,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.enqueueOverlayPlacedEvents()
 		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	normalReturn = true
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)

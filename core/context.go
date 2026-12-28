@@ -860,11 +860,19 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 }
 
 func (a *App) beginBatch() activeUIAppToken {
+	return a.beginBatchWithActionScope(true)
+}
+
+func (a *App) beginBatchKeepActionScope() activeUIAppToken {
+	return a.beginBatchWithActionScope(false)
+}
+
+func (a *App) beginBatchWithActionScope(resetActionScope bool) activeUIAppToken {
 	if a == nil {
 		return activeUIAppToken{}
 	}
 	a.checkUIThread("App.Batch")
-	tok := pushActiveUIApp(a)
+	tok := pushActiveUIAppWithActionScope(a, resetActionScope)
 	a.batchDepth++
 	return tok
 }
@@ -891,7 +899,7 @@ func (a *App) Batch(fn func()) {
 		fn()
 		return
 	}
-	tok := a.beginBatch()
+	tok := a.beginBatchKeepActionScope()
 	completed := false
 	defer func() {
 		a.endBatch(completed, tok)
@@ -1665,7 +1673,7 @@ func (c *computedContext) attachGuard(target *App) {
 }
 
 func (c *computedContext) popActiveApp() {
-	if c == nil || !c.activeAppTok.pushed {
+	if c == nil || (!c.activeAppTok.pushed && c.activeAppTok.actionScopeApp == nil) {
 		return
 	}
 	tok := c.activeAppTok

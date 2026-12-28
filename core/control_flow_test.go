@@ -842,3 +842,41 @@ func TestSingleSlotNormalizationAndGuard(t *testing.T) {
 		t.Fatalf("unwrapSingleSlot(maxFlowDepth+1) err = %v", err)
 	}
 }
+
+func TestSingleSlotGuardDoesNotConsumeFlowDepth(t *testing.T) {
+	t.Parallel()
+	leaf := Div().Style(NewStyle().Width(10).Height(10).Build())
+
+	// 1. maxFlowDepth user wrappers around Fragment inside SingleSlot must report errMultiElementInSingleSlot,
+	//    not errMaxFlowDepthExceeded from singleSlotGuard consuming a flowDepth level.
+	guardedFrag, ok := SingleSlot(wrapMixedDepth(Fragment(leaf), maxFlowDepth))
+	if !ok {
+		t.Fatal("SingleSlot(maxFlowDepth wrapped Fragment) must return ok=true")
+	}
+	if _, isGuard := guardedFrag.(*singleSlotGuard); !isGuard {
+		t.Fatalf("SingleSlot(maxFlowDepth wrapped Fragment) returned %T, want *singleSlotGuard", guardedFrag)
+	}
+	pipe1 := newFramePipeline(newTreeStore(NewApp()), nil)
+	if pv := callRecover(func() { pipe1.runSyncFrame(Div(guardedFrag), 100, 100, 1) }); pv == nil {
+		t.Fatal("reconciling guarded maxFlowDepth Fragment did not panic")
+	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMultiElementInSingleSlot) {
+		t.Fatalf("reconciling guarded maxFlowDepth Fragment panic = %#v, want errMultiElementInSingleSlot", pv)
+	}
+
+	// 2. Internal singleSlotGuard wrapping a valid maxFlowDepth single-element chain reconciles cleanly.
+	pipe2 := newFramePipeline(newTreeStore(NewApp()), nil)
+	if pv := callRecover(func() {
+		pipe2.runSyncFrame(Div(&singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth)}), 100, 100, 1)
+	}); pv != nil {
+		t.Fatalf("reconciling singleSlotGuard(maxFlowDepth leaf) panicked: %v", pv)
+	}
+
+	// 3. maxFlowDepth+1 user wrappers still report errMaxFlowDepthExceeded.
+	guardedTooDeep, _ := SingleSlot(wrapMixedDepth(leaf, maxFlowDepth+1))
+	pipe3 := newFramePipeline(newTreeStore(NewApp()), nil)
+	if pv := callRecover(func() { pipe3.runSyncFrame(Div(guardedTooDeep), 100, 100, 1) }); pv == nil {
+		t.Fatal("reconciling guarded maxFlowDepth+1 leaf did not panic")
+	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMaxFlowDepthExceeded) {
+		t.Fatalf("reconciling guarded maxFlowDepth+1 leaf panic = %#v, want errMaxFlowDepthExceeded", pv)
+	}
+}

@@ -216,6 +216,11 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 }
 
 func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
+	ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
+	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
+	ctx.private = ctx.private || n.flags&flagPrivate != 0
+	ctx.focusExcluded = ctx.focusExcluded || n.flags&flagFocusExcluded != 0
+	ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 	if !n.isTransparentHost() {
 		rs, isResolved := n.effectiveResolvedStyle()
 		var rawText Color
@@ -230,14 +235,9 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 		}
 		ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
 		if n.flags&flagInteractionScope != 0 {
-			ctx.interactionFlags = nodeScopeInteractionFlags(n, ctx.interactionFlags, n.flags&flagDisabled != 0, n.flags&flagStyleHidden != 0)
+			ctx.interactionFlags = nodeScopeInteractionFlags(n, ctx.interactionFlags, ctx.disabled, ctx.hidden)
 		}
 	}
-	ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
-	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
-	ctx.private = ctx.private || n.flags&flagPrivate != 0
-	ctx.focusExcluded = ctx.focusExcluded || n.flags&flagFocusExcluded != 0
-	ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 	return ctx
 }
 
@@ -485,16 +485,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
 	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
-		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
-		nextCtx.hidden = n.flags&flagStyleHidden != 0
-		nextCtx.disabled = effDisabled
-		nextCtx.private = n.flags&flagPrivate != 0
-		nextCtx.focusExcluded = n.flags&flagFocusExcluded != 0
-		nextCtx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
-		if n.flags&flagInteractionScope != 0 {
-			nextCtx.interactionFlags = nodeScopeInteractionFlags(n, nextCtx.interactionFlags, effDisabled, nextCtx.hidden)
-		}
-		return nextCtx, 0
+		return inheritFromCleanNode(n, ctx), 0
 	}
 
 	hadResolved := dyn.hasResolved

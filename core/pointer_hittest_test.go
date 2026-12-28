@@ -1128,21 +1128,33 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 		Dragging(NewStyle().Background(dragCol).Build()).
 		Build()
 
+	app := NewApp()
 	scopeEnabled := NewState(true)
 	inheritEnabled := NewState(true)
 	hostHidden := NewState(false)
 	hostDisabled := NewState(false)
 	showOv := NewState(true)
-	paintBg := NewState(baseCol)
+	compTick := NewState(0)
+	compBg := NewComputed(func(rc ReadContext) Color {
+		_ = compTick.Get(rc)
+		return baseCol
+	})
+	paintStyleCalls := 0
 
 	scopeRef := NewRef()
 	childRef := NewRef()
 	nestedChildRef := NewRef()
 	ovChildRef := NewRef()
 	nonScopeChildRef := NewRef()
-	paintSubRef := NewRef()
+	paintScopeRef := NewRef()
+	paintScopeChildRef := NewRef()
+
+	paintChildStyle := NewStyle().Width(40).Height(20).Background(baseCol).
+		Hover(NewStyle().Background(hoverCol).Build()).
+		Build()
 
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
 		Width:                260,
 		Height:               220,
 		VerifyIncremental:    true,
@@ -1167,20 +1179,37 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 					Div(
 						Div().ID("nested-child").Ref(nestedChildRef).InheritInteractionState(true).Style(childStyle),
 					).ID("nested-scope").InteractionScope(true).InheritInteractionState(true).
-						Style(NewStyle().Width(40).Height(40).Build()).Paint(PaintBindings{Background: paintBg}).Ref(paintSubRef),
+						Style(NewStyle().Width(40).Height(40).Build()),
 					Overlay(OverlaySpec{
 						Position: &Point{X: 150, Y: 10},
 						Content:  ovContent,
 					}),
 				).ID("scope-host").Ref(scopeRef).Focusable(true).InteractionScope(sc).Disabled(dis).Style(hostStyle),
-				// Non-scope container must not broadcast hover to InheritInteractionState child.
+				// Non-scope container must not broadcast hover to InheritInteractionState child (y in [80, 120)).
 				Div().ID("plain-host").Style(NewStyle().Width(100).Height(40).Build()).Child(
 					Div().ID("plain-child").Ref(nonScopeChildRef).InheritInteractionState(true).Style(childStyle),
 				),
+				// Independent InteractionScope paintSub host outside scope-host (y in [120, 160)) so
+				// inCtx.interactionFlags == 0 -> outCtx.interactionFlags == flagHasHover on hover.
+				Div(
+					Div().ID("paint-scope-child").Ref(paintScopeChildRef).InheritInteractionState(true).Style(paintChildStyle),
+				).ID("paint-scope").Ref(paintScopeRef).InteractionScope(true).
+					Style(NewStyle().Width(100).Height(40).Build()).
+					Paint(PaintBindings{
+						Background: compBg,
+						Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+							if !app.isVerifyReadOnly() {
+								paintStyleCalls++
+							}
+						},
+					}),
 			)
 		}),
 	})
 	defer hc.Close()
+	if paintStyleCalls < 1 {
+		t.Fatalf("expected initial frame to run PaintBindings.Style at least once, got %d", paintStyleCalls)
+	}
 
 	tree := hc.win.pipeline.tree
 	childBg := func(r *Ref) ResolvedColor {
@@ -1207,27 +1236,50 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 		t.Fatalf("overlay child leaked outer scope hover: %+v", got)
 	}
 
-	// 2. Hit paintSub short-circuit on nested-scope while keeping interactionFlags intact,
-	// forcing nested-child to re-resolve and actively consume nextCtx.interactionFlags.
-	pNode := tree.arena.resolve(paintSubRef.NodeID())
+	// 2. Hit paintSub short-circuit on independent paint-scope outside scope-host
+	// (inCtx.interactionFlags == 0 -> outCtx.interactionFlags == flagHasHover): hover inside
+	// paint-scope (x=80, y=130) outside paint-scope-child (40x20), then dirty child + paintSub
+	// and assert child re-derives wantHover while PaintBindings.Style does NOT re-run.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 80, Y: 130}})
+	hc.Frame()
+	pNode := tree.arena.resolve(paintScopeRef.NodeID())
 	if pNode == nil || pNode.cold == nil || pNode.cold.dynStyle == nil || pNode.cold.dynStyle.paintSub == nil {
-		t.Fatalf("expected nested-scope paintSub node, got %+v", pNode)
+		t.Fatalf("expected paint-scope paintSub node, got %+v", pNode)
 	}
-	nestedChild := tree.arena.resolve(nestedChildRef.NodeID())
-	if nestedChild == nil || nestedChild.cold == nil || nestedChild.cold.dynStyle == nil {
-		t.Fatalf("expected nested-child dynStyle node, got %+v", nestedChild)
+	pChild := tree.arena.resolve(paintScopeChildRef.NodeID())
+	if pChild == nil || pChild.cold == nil || pChild.cold.dynStyle == nil {
+		t.Fatalf("expected paint-scope-child dynStyle node, got %+v", pChild)
 	}
-	nestedChild.cold.dynStyle.lastStateFlags = 0
-	nestedChild.cold.dynStyle.resolved.bg = wantBase
-	tree.markDirty(nestedChild, dirtyStyle)
+	if pNode.flags&flagHasHover == 0 || pChild.flags&flagHasHover != 0 {
+		t.Fatalf("unexpected pre-short-circuit hover flags: host=%#x child=%#x", pNode.flags, pChild.flags)
+	}
+	if got := childBg(paintScopeChildRef); got != wantHover {
+		t.Fatalf("paint-scope-child pre-short-circuit bg = %+v, want hover %+v", got, wantHover)
+	}
+	beforeCalls := paintStyleCalls
+	pChild.cold.dynStyle.lastStateFlags = 0
+	pChild.cold.dynStyle.resolved.bg = wantBase
+	tree.markDirty(pChild, dirtyStyle)
 	pNode.cold.dynStyle.paintSub.state = computedCheck
 	tree.markDirty(pNode, dirtyStyle)
 	hc.Frame()
 	if pNode.cold.dynStyle.paintSub.state != computedClean {
 		t.Fatalf("expected paintSub short-circuit to settle computedClean, got %v", pNode.cold.dynStyle.paintSub.state)
 	}
-	if got := childBg(nestedChildRef); got != wantHover {
+	if paintStyleCalls != beforeCalls {
+		t.Fatalf("paintSub short-circuit unexpectedly fell back to full evalPaintBindings: calls %d -> %d", beforeCalls, paintStyleCalls)
+	}
+	if pChild.flags&flagHasHover != 0 {
+		t.Fatalf("paint-scope-child unexpectedly gained own hover flag: %#x", pChild.flags)
+	}
+	if got := childBg(paintScopeChildRef); got != wantHover {
 		t.Fatalf("paintSub short-circuit dropped interactionFlags: %+v, want %+v", got, wantHover)
+	}
+	// Return pointer to scope-host so step 3 tests leaving scope-host onto plain-host.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 100, Y: 10}})
+	hc.Frame()
+	if got := childBg(childRef); got != wantHover {
+		t.Fatalf("inh-child hover restore before step 3 failed: %+v, want %+v", got, wantHover)
 	}
 
 	// 3. Move pointer onto non-scope plain-host (at x=80, y=95): scope-host loses hover (needWake=true),

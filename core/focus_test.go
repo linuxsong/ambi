@@ -994,21 +994,29 @@ func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
 func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 	t.Parallel()
 
+	app := NewApp()
 	exclude := NewState(false)
 	showModal := NewState(false)
 	showNonModal := NewState(true)
-	paintBg := NewState(RGB(0x222222))
+	compTick := NewState(0)
+	compBg := NewComputed(func(rc ReadContext) Color {
+		_ = compTick.Get(rc)
+		return RGB(0x222222)
+	})
+	paintStyleCalls := 0
 
 	btnOuterRef := NewRef()
 	btnInnerRef := NewRef()
 	btnDeepRef := NewRef()
 	btnModalRef := NewRef()
 	btnNonModalRef := NewRef()
-	paintSubRef := NewRef()
+	paintExHostRef := NewRef()
+	paintDeepRef := NewRef()
 
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
 		Width:                260,
-		Height:               220,
+		Height:               240,
 		VerifyIncremental:    true,
 		VerifyIncrementalSet: true,
 		Root: Func(func(cx *Cx) Element {
@@ -1028,7 +1036,7 @@ func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 				Div().ID("outer-btn").Ref(btnOuterRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
 				Column(
 					Div().ID("inner-btn").Ref(btnInnerRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
-					Div().ID("paint-wrap").Ref(paintSubRef).Style(NewStyle().Width(80).Height(40).Build()).Paint(PaintBindings{Background: paintBg}).Child(
+					Div().ID("deep-wrap").Style(NewStyle().Width(80).Height(40).Build()).Child(
 						Div().ID("deep-btn").Ref(btnDeepRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
 					),
 					Overlay(OverlaySpec{
@@ -1040,10 +1048,28 @@ func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 						Content: modalContent,
 					}),
 				).ID("ex-host").ExcludeFocus(ex).Style(NewStyle().Width(120).Height(120).Build()),
+				// Independent paintSub host outside ex-host so inCtx.focusExcluded is false while
+				// outCtx.focusExcluded becomes true when ex==true (100% mutation-proof short-circuit test).
+				Div().ID("paint-ex-host").Ref(paintExHostRef).ExcludeFocus(ex).
+					Style(NewStyle().Width(80).Height(40).Build()).
+					Paint(PaintBindings{
+						Background: compBg,
+						Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+							if !app.isVerifyReadOnly() {
+								paintStyleCalls++
+							}
+						},
+					}).
+					Child(
+						Div().ID("paint-deep-btn").Ref(paintDeepRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
 			)
 		}),
 	})
 	defer hc.Close()
+	if paintStyleCalls < 1 {
+		t.Fatalf("expected initial frame to run PaintBindings.Style at least once, got %d", paintStyleCalls)
+	}
 
 	tree := hc.win.pipeline.tree
 	// Focus inner-btn first, then enable ExcludeFocus(true) -> focus migrates away,
@@ -1072,26 +1098,34 @@ func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 		t.Fatal("programmatic Ref.Focus must reject focus-excluded node")
 	}
 
-	// Hit paintSub short-circuit (:442-450) on paint-wrap while preserving nextCtx.focusExcluded,
-	// forcing deep-btn to re-resolve and actively consume nextCtx.focusExcluded.
-	pNode := tree.arena.resolve(paintSubRef.NodeID())
+	// Hit paintSub short-circuit (resolveDynamicNodeStyle -> inheritFromCleanNode) on paint-ex-host
+	// where inCtx.focusExcluded == false -> outCtx.focusExcluded == true, forcing paint-deep-btn
+	// to re-resolve and actively consume outCtx while proving evalPaintBindings did NOT re-run.
+	pNode := tree.arena.resolve(paintExHostRef.NodeID())
 	if pNode == nil || pNode.cold == nil || pNode.cold.dynStyle == nil || pNode.cold.dynStyle.paintSub == nil {
-		t.Fatalf("expected paint-wrap paintSub node, got %+v", pNode)
+		t.Fatalf("expected paint-ex-host paintSub node, got %+v", pNode)
 	}
-	deepNode := tree.arena.resolve(btnDeepRef.NodeID())
-	if deepNode == nil {
-		t.Fatal("expected deep-btn node")
+	paintDeepNode := tree.arena.resolve(paintDeepRef.NodeID())
+	if paintDeepNode == nil {
+		t.Fatal("expected paint-deep-btn node")
 	}
-	deepNode.flags &^= flagFocusExcluded
-	tree.markDirty(deepNode, dirtyStyle)
+	beforeCalls := paintStyleCalls
+	paintDeepNode.flags &^= flagFocusExcluded
+	tree.markDirty(paintDeepNode, dirtyStyle)
 	pNode.cold.dynStyle.paintSub.state = computedCheck
 	tree.markDirty(pNode, dirtyStyle)
 	hc.Frame()
 	if pNode.cold.dynStyle.paintSub.state != computedClean {
 		t.Fatalf("expected paintSub short-circuit to settle computedClean, got %v", pNode.cold.dynStyle.paintSub.state)
 	}
-	if deepNode.flags&flagFocusExcluded == 0 {
+	if paintStyleCalls != beforeCalls {
+		t.Fatalf("paintSub short-circuit unexpectedly fell back to full evalPaintBindings: calls %d -> %d", beforeCalls, paintStyleCalls)
+	}
+	if paintDeepNode.flags&flagFocusExcluded == 0 {
 		t.Fatal("paintSub short-circuit dropped inherited focusExcluded")
+	}
+	if hc.win.performSemanticAction("paint-deep-btn", "focus", "") {
+		t.Fatal("semActFocus must reject focus-excluded paint-deep-btn after paintSub short-circuit")
 	}
 
 	// Modal overlay inside ExcludeFocus(true) host is isolated and focusable!
@@ -1115,8 +1149,8 @@ func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 	exclude.Set(false)
 	hc.Settle()
 	restoredStops := collectAllTabStops(tree, tree.rootNode(), nil)
-	if len(restoredStops) != 4 {
-		t.Fatalf("restored tab stops len = %d, want 4 (%v)", len(restoredStops), restoredStops)
+	if len(restoredStops) != 5 {
+		t.Fatalf("restored tab stops len = %d, want 5 (%v)", len(restoredStops), restoredStops)
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after restoring ExcludeFocus failed: %v", err)

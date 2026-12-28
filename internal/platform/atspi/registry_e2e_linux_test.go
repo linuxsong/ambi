@@ -563,3 +563,186 @@ doneE2E:
 		return mgr.state == mgrIdle
 	})
 }
+
+func TestRegistryE2ETableCellSelection(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regOwner := startRealRegistryd(t, addr)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("python3 required when AMBI_REQUIRE_ATSPI_CONSTANTS=1: %v", err)
+		}
+		t.Skip("python3 unavailable")
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+	})
+	posted := make(chan func(), 64)
+	post := func(fn func()) { posted <- fn }
+	rec := &focusRecorder{}
+	rowCount, colCount := 3, 2
+
+	w := newWindowAdapter(mgr, rec, 1, post, func() {})
+	w.SetRoot(&platform.AXNode{
+		ID: "winTbl", Role: "window", Label: "TblWin", W: 300, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "tbl", Role: "table", Label: "Users", Multiselectable: true,
+				RowCount: &rowCount, ColumnCount: &colCount, Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "hr", Role: "row", Checked: -1,
+						Children: []*platform.AXNode{
+							{ID: "h0", Role: "columnheader", Label: "Name", Checked: -1},
+							{ID: "h1", Role: "columnheader", Label: "Role", Checked: -1},
+						},
+					},
+					{
+						ID: "r1", Role: "row", Selected: true, Checked: -1, Actions: []string{"deselect"},
+						Children: []*platform.AXNode{
+							{ID: "c10", Role: "cell", Label: "Alice", Checked: -1},
+							{ID: "c11", Role: "cell", Label: "Admin", Checked: -1},
+						},
+					},
+					{
+						ID: "r2", Role: "row", Selected: false, Checked: -1, Actions: []string{"select"},
+						Children: []*platform.AXNode{
+							{ID: "c20", Role: "cell", Label: "Bob", Checked: -1},
+							{ID: "c21", Role: "cell", Label: "Guest", Checked: -1},
+						},
+					},
+				},
+			},
+			{
+				ID: "lb", Role: "listbox", Label: "Choices", Multiselectable: true, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "opt0", Role: "option", Label: "One", Checked: -1, Actions: []string{"select"}},
+					{ID: "opt1", Role: "option", Label: "Two", Selected: true, Checked: -1, Actions: []string{"deselect"}},
+				},
+			},
+		},
+	})
+
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1,
+	})
+	waitUntil(t, "table e2e active", func() bool {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				active, _, _ := mgr.windowTarget(w.winID)
+				return active
+			}
+		}
+	})
+	w.Update()
+
+	pyScript := `
+import json, os, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+os.environ["AT_SPI_BUS_ADDRESS"] = sys.argv[1]
+Atspi.init()
+desk = Atspi.get_desktop(0)
+app = None
+for i in range(desk.get_child_count()):
+    c = desk.get_child_at_index(i)
+    if c is not None and c.get_application() is not None and c.get_toolkit_name() == "ambi":
+        app = c
+        break
+assert app is not None, "ambi app missing"
+win = app.get_child_at_index(0)
+tbl_node = win.get_child_at_index(0)
+lb_node = win.get_child_at_index(1)
+
+tbl = tbl_node.get_table_iface()
+assert tbl is not None
+assert tbl.get_n_rows() == 3 and tbl.get_n_columns() == 2
+assert tbl.get_n_selected_rows() == 1 and tbl.get_n_selected_columns() == 0
+assert tbl.get_selected_rows() == [1]
+assert tbl.get_column_description(1) == "Role"
+assert tbl.get_column_header(1).get_name() == "Role"
+assert tbl.get_index_at(1, 0) == 2
+assert tbl.get_row_at_index(2) == 1 and tbl.get_column_at_index(2) == 0
+assert tbl.is_row_selected(1) is True and tbl.is_row_selected(0) is False
+assert tbl.is_selected(1, 0) is True and tbl.is_selected(2, 0) is False
+assert tbl.add_row_selection(2) is True
+assert tbl.remove_row_selection(1) is True
+
+c10 = tbl.get_accessible_at(1, 0)
+assert c10 is not None and c10.get_name() == "Alice"
+tc = c10.get_table_cell()
+assert tc is not None
+ok_pos, row, col = Atspi.TableCell.get_position(tc)
+assert ok_pos and (row, col) == (1, 0), (ok_pos, row, col)
+rr, cc, rspan, cspan = Atspi.TableCell.get_row_column_span(tc)
+assert (rr, cc, rspan, cspan) == (1, 0, 1, 1), (rr, cc, rspan, cspan)
+assert Atspi.TableCell.get_column_span(tc) == 1 and Atspi.TableCell.get_row_span(tc) == 1
+assert Atspi.TableCell.get_table(tc).get_name() == "Users"
+ch_cells = Atspi.TableCell.get_column_header_cells(tc)
+assert len(ch_cells) == 1 and ch_cells[0].get_name() == "Name", ch_cells
+
+sel = lb_node.get_selection_iface()
+assert sel is not None
+assert sel.get_n_selected_children() == 1
+assert sel.get_selected_child(0).get_name() == "Two"
+assert sel.is_child_selected(0) is False and sel.is_child_selected(1) is True
+assert sel.select_all() is True
+assert sel.clear_selection() is True
+print(json.dumps({"ok": True}))
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-c", pyScript, addr)
+	cmd.Env = []string{
+		"AT_SPI_BUS_ADDRESS=" + addr,
+		"DBUS_SESSION_BUS_ADDRESS=" + addr,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	done := make(chan struct{})
+	var out []byte
+	var runErr error
+	go func() {
+		defer close(done)
+		out, runErr = cmd.Output()
+	}()
+	for {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-done:
+			goto finishedTbl
+		}
+	}
+finishedTbl:
+	if runErr != nil {
+		t.Fatalf("python table/selection E2E failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+	}
+	got := rec.snapshot()
+	want := []string{"r2:select", "r1:deselect", "opt0:select", "opt1:deselect"}
+	if len(got) != len(want) {
+		t.Fatalf("E2E actions = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("E2E actions[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+	w.Close()
+	waitUntil(t, "table e2e manager idle", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.state == mgrIdle
+	})
+}

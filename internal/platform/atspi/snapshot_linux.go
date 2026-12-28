@@ -116,6 +116,9 @@ type pubNode struct {
 	attrs         []attrKV
 	actions       []actionEntry
 	value         pubValue
+	table         *pubTable
+	tableCell     *pubTableCell
+	selection     *pubSelection
 	fp            actionFingerprint
 	screenRect    rectI32
 	windowRect    rectI32
@@ -126,6 +129,8 @@ type pubNode struct {
 	mdiZOrder     int16
 	alpha         float64
 	focusable     bool
+	selected      bool
+	isHeaderRow   bool
 }
 
 func (n *pubNode) rectForCoord(coord uint32) rectI32 {
@@ -484,8 +489,25 @@ func (bc *buildContext) buildNode(
 	if hasValue {
 		ifaces |= ifaceValue
 	}
+	var tableBuilder *pubTable
+	var headerRows map[*platform.AXNode]bool
+	if !isRoot && tp != nil {
+		tableBuilder = newPubTableBuilder(tp, effectiveMulti)
+		headerRows = buildHeaderRowSet(tp)
+		ifaces |= ifaceTable
+	}
+	isHeaderRow := registerTableRow(pctx, n, entry.id)
+	tableCell := buildTableCell(pctx, n, entry.id)
+	if tableCell != nil {
+		ifaces |= ifaceTableCell
+	}
 	var fp actionFingerprint
-	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable) {
+	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable ||
+		exposesSelectionInterface(role) ||
+		(!isRoot && axplan.IsTableContainerRole(n.Role)) ||
+		pctx.inTable ||
+		isSelectableMember(n, pctx) ||
+		isDirectSelectionMember(pctx.rawRole, n.Role, false)) {
 		fp = captureFingerprint(n)
 	}
 	layer := LayerWidget
@@ -513,6 +535,8 @@ func (bc *buildContext) buildNode(
 		attrs:         buildAttrs(n, xmlRole, pctx, nodeLive),
 		actions:       actions,
 		value:         val,
+		table:         tableBuilder,
+		tableCell:     tableCell,
 		fp:            fp,
 		screenRect:    screen,
 		windowRect:    window,
@@ -522,16 +546,28 @@ func (bc *buildContext) buildNode(
 		layer:         layer,
 		alpha:         1.0,
 		focusable:     focusable,
+		selected:      n.Selected,
+		isHeaderRow:   isHeaderRow,
 	}
 	bc.nodes[entry.id] = pn
-	childTP := tp
-	childCtx := nextParentCtx(n, role, tp, pctx, nodeLive)
+	var childTP *axplan.TablePlan
+	if !isRoot {
+		childTP = tp
+	}
+	childCtx := nextParentCtx(n, isRoot, role, entry.id, tp, headerRows, tableBuilder, pctx, nodeLive)
 	if !isRoot && isRetainedTableWrapper(parentTP, n) {
 		childTP = parentTP
 		childCtx = pctx
 		childCtx.live = nodeLive
 	}
 	bc.appendChildren(pn, n.Children, childGeo, childCtx, childTP, depth+1)
+	if tableBuilder != nil {
+		finalizeTable(tableBuilder)
+	}
+	if exposesSelectionInterface(role) {
+		pn.ifaces |= ifaceSelection
+		pn.selection = buildSelection(bc.nodes, pn, n.Role, effectiveMulti)
+	}
 	return pn
 }
 

@@ -22,6 +22,9 @@ const (
 	componentIface   = "org.a11y.atspi.Component"
 	actionIface      = "org.a11y.atspi.Action"
 	valueIface       = "org.a11y.atspi.Value"
+	tableIface       = "org.a11y.atspi.Table"
+	tableCellIface   = "org.a11y.atspi.TableCell"
+	selectionIface   = "org.a11y.atspi.Selection"
 	propsIface       = "org.freedesktop.DBus.Properties"
 	introspectIface  = "org.freedesktop.DBus.Introspectable"
 
@@ -33,11 +36,15 @@ const (
 	errInvalidArgs      = "org.freedesktop.DBus.Error.InvalidArgs"
 	errAccessDenied     = "org.freedesktop.DBus.Error.AccessDenied"
 	errTimeout          = "org.freedesktop.DBus.Error.Timeout"
+	errFailed           = "org.freedesktop.DBus.Error.Failed"
 
 	accessibleIfaceVersion      uint32 = 1
 	componentIfaceVersion       uint32 = 1
 	actionIfaceVersion          uint32 = 1
 	valueIfaceVersion           uint32 = 1
+	tableIfaceVersion           uint32 = 1
+	tableCellIfaceVersion       uint32 = 1
+	selectionIfaceVersion       uint32 = 1
 	applicationInterfaceVersion uint32 = 1
 	atspiSpecVersion                   = "2.1"
 	toolkitName                        = "ambi"

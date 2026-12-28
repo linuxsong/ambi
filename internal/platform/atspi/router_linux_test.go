@@ -740,10 +740,10 @@ func TestQueueSettleRaceCancelWakeAndLazyPrune(t *testing.T) {
 	if _, exists := q.slots[seq]; exists {
 		t.Fatal("expected settled head slot to be removed from q.slots")
 	}
-	claimed, settled, outcome, headReady := q.tryCancelOrInspect(slot)
-	if claimed || !settled || outcome != outcomeTrue || headReady {
-		t.Fatalf("tryCancelOrInspect after settle(true) = (claimed=%v settled=%v outcome=%v headReady=%v)",
-			claimed, settled, outcome, headReady)
+	claimed, settled, res, headReady := q.tryCancelOrInspect(slot)
+	if claimed || !settled || res.status != outcomeTrue || headReady {
+		t.Fatalf("tryCancelOrInspect after settle(true) = (claimed=%v settled=%v res=%+v headReady=%v)",
+			claimed, settled, res, headReady)
 	}
 
 	// P1-3: cancelling non-head seq=2 does NOT wake UI; cancelling head seq=1 advances

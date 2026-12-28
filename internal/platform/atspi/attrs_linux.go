@@ -77,15 +77,33 @@ func ownSetSize(n *platform.AXNode) *int {
 	return n.Count
 }
 
-func nextParentCtx(n *platform.AXNode, mappedRole Role, tp *axplan.TablePlan, pctx treeParentCtx, nodeLive liveContext) treeParentCtx {
+func nextParentCtx(
+	n *platform.AXNode,
+	isRoot bool,
+	mappedRole Role,
+	tableNodeID uint64,
+	tp *axplan.TablePlan,
+	headerRows map[*platform.AXNode]bool,
+	tableBuilder *pubTable,
+	pctx treeParentCtx,
+	nodeLive liveContext,
+) treeParentCtx {
 	child := treeParentCtx{
+		rawRole: n.Role,
 		live:    nodeLive,
 		setSize: ownSetSize(n),
+	}
+	if isRoot {
+		return child
 	}
 	if axplan.IsTableContainerRole(n.Role) {
 		child.collectionRole = mappedRole
 		child.inTable = true
 		child.inGrid = n.Role == "grid"
+		child.tableNodeID = tableNodeID
+		child.tablePlan = tp
+		child.headerRows = headerRows
+		child.tableBuilder = tableBuilder
 		if tp != nil && tp.DataList != nil && tp.DataList.Count != nil && *tp.DataList.Count >= 0 {
 			child.setSize = tp.DataList.Count
 		}
@@ -93,9 +111,24 @@ func nextParentCtx(n *platform.AXNode, mappedRole Role, tp *axplan.TablePlan, pc
 	}
 	switch n.Role {
 	case "row":
+		if pctx.inTableRow {
+			// Isolate malformed nested row -> row from the enclosing table.
+			return child
+		}
 		child.collectionRole = pctx.collectionRole
 		child.inTable = pctx.inTable
 		child.inGrid = pctx.inGrid
+		if pctx.tableBuilder != nil {
+			child.tableNodeID = pctx.tableNodeID
+			child.tablePlan = pctx.tablePlan
+			child.headerRows = pctx.headerRows
+			child.tableBuilder = pctx.tableBuilder
+			child.inTableRow = true
+			if pctx.tablePlan != nil {
+				child.rowPos = pctx.tablePlan.RowPos[n]
+			}
+			child.colSeq = new(int)
+		}
 	case "list", "listbox", "tree", "tablist", "menu", "menubar":
 		child.collectionRole = mappedRole
 	}

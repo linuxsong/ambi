@@ -597,7 +597,7 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	}
 	pos := w.input.cursorVisual.pos
 	hit := hitTestTree(t, pos)
-	if _, _, _, ok := livePresentedScrollbarAxisAtPoint(t, w.pipeline.render.presentedScrollbars(), pos, hit); ok {
+	if _, _, _, ok := livePresentedScrollbarAxisAtPoint(t, pos, hit); ok {
 		return CursorDefault, true
 	}
 	if hit == nil {

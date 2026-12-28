@@ -758,6 +758,13 @@ func makeAddressableValue(v reflect.Value) reflect.Value {
 	return v
 }
 
+func unwrapInterfaceValueForEq(v reflect.Value) reflect.Value {
+	if !v.CanInterface() && v.CanAddr() {
+		v = reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
+	}
+	return makeAddressableValue(v.Elem())
+}
+
 func errorValuesEqual(a, b reflect.Value) bool {
 	if a.Kind() != b.Kind() {
 		return false
@@ -794,7 +801,7 @@ func errorValuesEqual(a, b reflect.Value) bool {
 		if a.IsNil() || b.IsNil() {
 			return a.IsNil() && b.IsNil()
 		}
-		return errorValuesEqual(makeAddressableValue(a.Elem()), makeAddressableValue(b.Elem()))
+		return errorValuesEqual(unwrapInterfaceValueForEq(a), unwrapInterfaceValueForEq(b))
 	case reflect.Array:
 		for i := range a.Len() {
 			if !errorValuesEqual(a.Index(i), b.Index(i)) {
@@ -872,6 +879,19 @@ func singleChainIsInvalidInput(head error) bool {
 	return false
 }
 
+func singleChainPrefixIsInvalidInput(head error, steps int) bool {
+	cur := head
+	for range steps {
+		if isNodeInvalidInput(cur) {
+			return true
+		}
+		if u, ok := cur.(interface{ Unwrap() error }); ok {
+			cur = u.Unwrap()
+		}
+	}
+	return false
+}
+
 // unwrapSingleErrorChain iteratively descends arbitrary-depth single-wrapper
 // chains in two stack-safe passes:
 //
@@ -883,18 +903,28 @@ func singleChainIsInvalidInput(head error) bool {
 //	Pass 2 runs ONLY when the chain has no multi-error descendant, delegating to
 //	singleChainIsInvalidInput(err).
 type unwrappedErrChain struct {
-	terminal   error
-	suppressed bool
-	invalid    bool
+	terminal          error
+	suppressed        bool
+	suppressedInvalid bool
+	invalid           bool
 }
 
 func unwrapSingleErrorChain(err error, recorded []error) unwrappedErrChain {
 	cur := err
 	var terminal error
 	hasMultiDescendant := false
-	for {
+	for steps := 0; ; steps++ {
 		if len(recorded) > 0 && errMatchesRecorded(cur, recorded) {
-			return unwrappedErrChain{suppressed: true}
+			supInv := errors.Is(cur, ErrInvalidInput)
+			invalid := false
+			if !supInv && steps > 0 {
+				invalid = singleChainPrefixIsInvalidInput(err, steps)
+			}
+			return unwrappedErrChain{
+				suppressed:        true,
+				suppressedInvalid: supInv,
+				invalid:           invalid,
+			}
 		}
 		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
 			hasMultiDescendant = true
@@ -958,7 +988,10 @@ func filterActionErrorForReport(root error, recorded []error) (hasInvalid, prune
 		un := unwrapSingleErrorChain(task.err, recorded)
 		if un.suppressed {
 			pruned = true
-			if task.parentIdx >= 0 && errors.Is(task.err, ErrInvalidInput) {
+			if un.invalid {
+				hasInvalid = true
+			}
+			if task.parentIdx >= 0 && un.suppressedInvalid {
 				markSuppressedInvalidAncestors(frames, task.parentIdx)
 			}
 			continue

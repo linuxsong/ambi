@@ -132,7 +132,7 @@ func (p *framePipeline) recordZeroOpacityOccludersIfNeeded(n *RenderNode, scale 
 }
 
 func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32) {
-	if n == nil || n.flags&(flagDead|flagHidden|flagIgnorePointer) != 0 || n.isOverlayHost() {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
 		return
 	}
 	snap := p.render.workScrollbarSnap()
@@ -301,7 +301,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			if col.A > 0 {
 				paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
 			}
-			if p.scrollbar.recordSnap && eligible && geoms[axis].trackSpan > 0 {
+			if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
 				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis].winHitRect, geoms[axis].winThumbRect)
 			}
 		}

@@ -636,7 +636,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.prepareAnimationConsumersForFrame()
 
-	normalReturn := false
+	presentCommitted := false
+	hiddenDismissEnqueued := false
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -648,8 +649,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
+		if !presentCommitted {
 			p.cleanupFrameUnwind(&presentSt)
+		} else if !hiddenDismissEnqueued {
+			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
 	root := p.tree.rootNode()
@@ -675,6 +678,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
+	presentCommitted = true
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
@@ -717,7 +721,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.enqueueOverlayPlacedEvents()
 		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
-	normalReturn = true
+	hiddenDismissEnqueued = true
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)

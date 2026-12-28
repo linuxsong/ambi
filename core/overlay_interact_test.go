@@ -5139,6 +5139,8 @@ func TestHiddenDismissUnwindAfterPresentBeforeEnqueue(t *testing.T) {
 		hide := NewState(false)
 		panicOracle := false
 		dismissed := 0
+		ctrl := NewScrollController()
+		var settled []bool
 
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			Width:  200,
@@ -5148,18 +5150,27 @@ func TestHiddenDismissUnwindAfterPresentBeforeEnqueue(t *testing.T) {
 					panic("oracle-unwind-after-present")
 				}
 				return Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(80).Height(400).Build()),
+					}).Style(NewStyle().Width(80).Height(80).Build()),
 					Overlay(OverlaySpec{
 						Position:        &Point{X: 10, Y: 10},
 						DismissOnHidden: true,
 						OnDismiss:       func(*Cx) { dismissed++ },
 						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
 					}),
-				).Style(NewStyle().Width(80).Height(40).Hidden(hide.Get(cx)).Build())
+				).Style(NewStyle().Width(80).Height(80).Hidden(hide.Get(cx)).Build())
 			}),
 		})
 		defer hc.Close()
 		hc.win.pipeline.verifyIncremental = true
 
+		liveCx := &Cx{app: hc.app, win: hc.win}
+		ctrl.ScrollTo(liveCx, Point{Y: 120}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+		})
 		hide.Set(true)
 		panicOracle = true
 		if pv := callRecover(func() { hc.Frame() }); pv == nil {
@@ -5168,10 +5179,26 @@ func TestHiddenDismissUnwindAfterPresentBeforeEnqueue(t *testing.T) {
 		if dismissed != 0 {
 			t.Fatalf("OnDismiss ran synchronously during unwind: %d", dismissed)
 		}
+		if got := ctrl.Offset().Y; got != 120 {
+			t.Fatalf("post-present unwind rolled back committed scroll offset: got %v, want 120", got)
+		}
 		panicOracle = false
 		hc.Settle()
 		if dismissed != 1 {
 			t.Fatalf("OnDismiss after executeFramePipeline post-present unwind = %d, want 1", dismissed)
+		}
+		if len(settled) != 1 || !settled[0] {
+			t.Fatalf("committed ScrollTo settlement after post-present unwind = %v, want [true]", settled)
+		}
+		// Unhide and issue a follow-up ScrollTo to prove pendingSettlements FIFO did not stall.
+		hide.Set(false)
+		hc.Frame()
+		ctrl.ScrollTo(liveCx, Point{Y: 200}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+		})
+		hc.Settle()
+		if got := ctrl.Offset().Y; got != 200 || len(settled) != 2 || !settled[1] {
+			t.Fatalf("follow-up ScrollTo after post-present unwind: off=%v settled=%v, want 200 [true true]", got, settled)
 		}
 	})
 

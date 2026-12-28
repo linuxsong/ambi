@@ -1437,6 +1437,32 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 			t.Fatalf("case 9b pure pruned ledger entry must be exact ErrInvalidInput, got %#v", hc.win.errLedger.entries)
 		}
 
+		// 9c. Single-chain validationWrapErr wrapping an already-recorded non-invalid error preserves outer ErrInvalidInput.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return validationWrapErr{cause: c.Dispatch(actInnerFail)}
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) || errors.Is(onErrs[0], ErrInvalidInput) {
+			t.Fatalf("case 9c single-chain outer invalid OnError = %v, want [innerFailErr]", onErrs)
+		}
+		if len(hc.win.errLedger.entries) != 2 || !errors.Is(hc.win.errLedger.entries[0], innerFailErr) || any(hc.win.errLedger.entries[1]) != any(ErrInvalidInput) {
+			t.Fatalf("case 9c single-chain outer invalid ledger = %#v, want [innerFailErr, ErrInvalidInput]", hc.win.errLedger.entries)
+		}
+
+		// 9d. Nested validationWrapErr above errors.Join containing validationWrapErr{cause: innerFailErr} + persistErr
+		//     must NOT pollute ancestor hasSuppressedInvalid or lose ErrInvalidInput.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return validationWrapErr{cause: errors.Join(validationWrapErr{cause: c.Dispatch(actInnerFail)}, persistErr)}
+		}))
+		if len(onErrs) != 2 || !errors.Is(onErrs[0], innerFailErr) || !errors.Is(onErrs[1], persistErr) || errors.Is(onErrs[1], ErrInvalidInput) {
+			t.Fatalf("case 9d nested outer invalid OnError = %v, want [innerFailErr, persistErr]", onErrs)
+		}
+		if len(hc.win.errLedger.entries) != 3 || !errors.Is(hc.win.errLedger.entries[0], innerFailErr) ||
+			any(hc.win.errLedger.entries[1]) != any(ErrInvalidInput) || !errors.Is(hc.win.errLedger.entries[2], persistErr) {
+			t.Fatalf("case 9d nested outer invalid ledger = %#v, want [innerFailErr, ErrInvalidInput, persistErr]", hc.win.errLedger.entries)
+		}
+
 		// 10. Sibling isolation: suppressed invalid on left does not pollute right validationWrapErr.
 		resetObs()
 		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
@@ -2470,11 +2496,10 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 					_ = c.Dispatch(actFailSlice)
 				},
 				outerReturn: func(wrap bool) error {
-					err := dispatchSliceErr{"a"}
 					if wrap {
-						return fmt.Errorf("outer-wrap: %w", err)
+						return fmt.Errorf("outer-wrap: %w", sameSlice)
 					}
-					return err
+					return sameSlice
 				},
 			},
 		}
@@ -2523,7 +2548,7 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 					subApp.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
 					subApp.On(actFailSentinel.Handle(func(*Cx) error { return sameSentinel }))
 					subApp.On(actFailInvalid.Handle(func(*Cx) error { return ErrInvalidInput }))
-					subApp.On(actFailSlice.Handle(func(*Cx) error { return dispatchSliceErr{"a"} }))
+					subApp.On(actFailSlice.Handle(func(*Cx) error { return sameSlice }))
 					subApp.On(actVoidBtn.Handle(func(*Cx) error { fired["activateAction"]++; return voidBtnErr }))
 					subApp.On(actVoidL4.Handle(func(*Cx) error { fired["keyL4"]++; return voidBtnErr }))
 
@@ -2880,14 +2905,28 @@ func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
 		t.Fatal("Func mismatch")
 	}
 
-	// Interface fields: exported interface boxing a closure compares real funcval; unexported interface conservatively returns false.
+	// Interface fields: both exported and unexported addressable interface fields boxing a closure compare real funcval.
 	type expIfaceBox struct{ V any }
 	if !eq(expIfaceBox{}, expIfaceBox{}) || eq(expIfaceBox{}, expIfaceBox{V: 1}) || !eq(expIfaceBox{V: fnA}, expIfaceBox{V: fnA}) || eq(expIfaceBox{V: fnA}, expIfaceBox{V: fnB}) || eq(expIfaceBox{V: 1}, expIfaceBox{V: 2}) {
 		t.Fatal("Exported interface mismatch")
 	}
 	type unexpIfaceBox struct{ v any }
-	if !eq(unexpIfaceBox{}, unexpIfaceBox{}) || eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnA}) || eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnB}) {
-		t.Fatal("Unexported interface conservative func fallback mismatch")
+	if !eq(unexpIfaceBox{}, unexpIfaceBox{}) || !eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnA}) || eq(unexpIfaceBox{v: fnA}, unexpIfaceBox{v: fnB}) {
+		t.Fatal("Unexported addressable interface func identity mismatch")
+	}
+	// Non-addressable unexported interface field falls back conservatively without panicking.
+	nonAddrUnexp := reflect.ValueOf(unexpIfaceBox{v: fnA}).Field(0)
+	if errorValuesEqual(nonAddrUnexp, nonAddrUnexp) {
+		t.Fatal("Non-addressable unexported interface func fallback should remain false")
+	}
+	// Reflexive errMatchesRecorded deduplication on value-type error with unexported error/any field holding a closure.
+	unexpFuncErrA := unexpIfaceFuncErr{payload: fnA}
+	unexpFuncErrB := unexpIfaceFuncErr{payload: fnB}
+	if !errMatchesRecorded(unexpFuncErrA, []error{unexpFuncErrA}) {
+		t.Fatal("errMatchesRecorded failed reflexive match for unexported interface field boxing closure")
+	}
+	if errMatchesRecorded(unexpFuncErrA, []error{unexpFuncErrB}) {
+		t.Fatal("errMatchesRecorded falsely matched distinct closures in unexported interface field")
 	}
 
 	// Pointer + cyclic pointer (shallow identity, acyclic by construction).
@@ -3198,14 +3237,13 @@ func TestActionReportScopePreservedAcrossSyncWriteWrappers(t *testing.T) {
 				name: "Resource.MutateInPlace",
 				run: func(c *Cx) error {
 					outerDepth := app.actionReportDepth
-					err := c.Dispatch(actInner)
 					res.MutateInPlace(func(v *int) {
 						*v++
 					})
 					if outerDepth == 0 || app.actionReportDepth != outerDepth {
 						t.Errorf("Resource.MutateInPlace restored actionReportDepth = %d, want %d", app.actionReportDepth, outerDepth)
 					}
-					return err
+					return c.Dispatch(actInner)
 				},
 			},
 		}
@@ -3220,6 +3258,159 @@ func TestActionReportScopePreservedAcrossSyncWriteWrappers(t *testing.T) {
 			if len(onErrs) != 1 || len(hc.win.errLedger.entries) != 1 {
 				t.Fatalf("%s single-report broken: onErrs=%d ledger=%d (want 1/1)", tc.name, len(onErrs), len(hc.win.errLedger.entries))
 			}
+		}
+
+		// Also prove Resource.MutateInPlace preserves errors recorded BEFORE it AND restores outer scope AFTER it.
+		afterErr := errors.New("wrap-after-mutate-err")
+		actAfter := NewAction("wrap.after.mutate", Mutate)
+		app.On(actAfter.Handle(func(*Cx) error { return afterErr }))
+		onErrs = nil
+		hc.win.errLedger.entries = nil
+		gotJoin := cx.Dispatch(actOuter.With(func(c *Cx) error {
+			errBefore := c.Dispatch(actInner)
+			res.MutateInPlace(func(v *int) { *v++ })
+			errAfter := c.Dispatch(actAfter)
+			return errors.Join(errBefore, errAfter)
+		}))
+		if !errors.Is(gotJoin, innerErr) || !errors.Is(gotJoin, afterErr) {
+			t.Fatalf("Resource.MutateInPlace before+after returned %v", gotJoin)
+		}
+		if len(onErrs) != 2 || len(hc.win.errLedger.entries) != 2 {
+			t.Fatalf("Resource.MutateInPlace before+after single-report broken: onErrs=%d ledger=%d (want 2/2)", len(onErrs), len(hc.win.errLedger.entries))
+		}
+	})
+
+	// Registered CustomState.equal callback must be isolated across Set, Update, and UpdateWith,
+	// while inline fn in Update and UpdateWith keeps caller action scope.
+	t.Run("custom_state_equal_isolated_across_set_update_updatewith", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		actInner := NewAction("wrap.eq.inner", Mutate)
+		actOuter := NewActionOf[func(*Cx) error]("wrap.eq.outer", Mutate)
+		app.On(actInner.Handle(func(*Cx) error { return innerErr }))
+		app.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+		var liveCx *Cx
+		eqDispatch := false
+		eqDepth := uint32(99)
+		cst := NewCustomState(0, func(a, b int) bool {
+			if eqDispatch && liveCx != nil {
+				eqDepth = app.actionReportDepth
+				_ = liveCx.Dispatch(actInner)
+			}
+			return a == b
+		})
+		nodeRef := NewRef()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  100,
+			Height: 100,
+			Root:   Func(func(cx *Cx) Element { _ = cst.Get(cx); return Div().Ref(nodeRef) }),
+		})
+		defer hc.Close()
+		liveCx = &Cx{app: app, win: hc.win, nodeID: nodeRef.NodeID()}
+
+		for _, tc := range []struct {
+			name string
+			step func(*Cx)
+		}{
+			{
+				name: "CustomState.Set",
+				step: func(*Cx) { cst.Set(cst.Peek() + 1) },
+			},
+			{
+				name: "CustomState.Update",
+				step: func(*Cx) { cst.Update(func(v int) int { return v + 1 }) },
+			},
+			{
+				name: "CustomState.UpdateWith",
+				step: func(c *Cx) { cst.UpdateWith(c, func(v int) int { return v + 1 }) },
+			},
+		} {
+			onErrs = nil
+			hc.win.errLedger.entries = nil
+			eqDispatch = true
+			eqDepth = 99
+			_ = liveCx.Dispatch(actOuter.With(func(c *Cx) error {
+				tc.step(c)
+				return innerErr
+			}))
+			eqDispatch = false
+			if eqDepth != 0 {
+				t.Fatalf("%s equal saw actionReportDepth=%d, want 0", tc.name, eqDepth)
+			}
+			if len(onErrs) != 2 || len(hc.win.errLedger.entries) != 2 {
+				t.Fatalf("%s equal isolation failed: onErrs=%d ledger=%d (want 2/2)", tc.name, len(onErrs), len(hc.win.errLedger.entries))
+			}
+		}
+	})
+
+	// Cross-App nested void callback on a shared UI goroutine must isolate prevApp's action scope
+	// and restore prevApp's depth/mark on exit.
+	t.Run("cross_app_nested_void_callback_isolates_prev_app_action_scope", func(t *testing.T) {
+		t.Parallel()
+		app1 := NewApp()
+		app2 := NewApp()
+		var onErrs1 []error
+		app1.OnError(func(err error) { onErrs1 = append(onErrs1, err) })
+
+		actInner1 := NewAction("wrap.xapp.inner1", Mutate)
+		actOuter1 := NewActionOf[func(*Cx) error]("wrap.xapp.outer1", Mutate)
+		app1.On(actInner1.Handle(func(*Cx) error { return innerErr }))
+		app1.On(actOuter1.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+		var cx1 *Cx
+		nestedDepth1 := uint32(99)
+		cst2 := NewCustomState(0, func(a, b int) bool {
+			if cx1 != nil {
+				nestedDepth1 = app1.actionReportDepth
+				_ = cx1.Dispatch(actInner1)
+			}
+			return a == b
+		})
+		ref1 := NewRef()
+		hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app1,
+			Width:  80,
+			Height: 80,
+			Root:   Div().Ref(ref1),
+		})
+		defer hc1.Close()
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app2,
+			Width:  80,
+			Height: 80,
+			Root:   Func(func(cx *Cx) Element { _ = cst2.Get(cx); return Div() }),
+		})
+		defer hc2.Close()
+		cx1 = &Cx{app: app1, win: hc1.win, nodeID: ref1.NodeID()}
+
+		// 1. Inside app1 action, app2's CustomState.Set runs equal under pushActiveUIApp(app2):
+		//    app1's action scope must be zeroed during equal so app1's outer return reports twice (2/2).
+		_ = cx1.Dispatch(actOuter1.With(func(*Cx) error {
+			cst2.Set(1)
+			return innerErr
+		}))
+		if nestedDepth1 != 0 {
+			t.Fatalf("cross-app void callback saw prevApp actionReportDepth=%d, want 0", nestedDepth1)
+		}
+		if len(onErrs1) != 2 || len(hc1.win.errLedger.entries) != 2 {
+			t.Fatalf("cross-app void callback leaked into prevApp action scope: onErrs=%d ledger=%d (want 2/2)", len(onErrs1), len(hc1.win.errLedger.entries))
+		}
+
+		// 2. After app2's void callback exits, app1's outer action scope must be restored so a subsequent
+		//    cx1.Dispatch(actInner1) returned from outer deduplicates cleanly.
+		onErrs1 = nil
+		hc1.win.errLedger.entries = nil
+		_ = cx1.Dispatch(actOuter1.With(func(c *Cx) error {
+			cst2.Set(2)
+			return c.Dispatch(actInner1)
+		}))
+		if len(onErrs1) != 2 || len(hc1.win.errLedger.entries) != 2 {
+			t.Fatalf("post-cross-app restored prevApp dedup failed: onErrs=%d ledger=%d (want 2/2)", len(onErrs1), len(hc1.win.errLedger.entries))
 		}
 	})
 
@@ -3320,3 +3511,9 @@ func TestActionReportScopePreservedAcrossSyncWriteWrappers(t *testing.T) {
 		zeroApp.computedDepth--
 	})
 }
+
+type unexpIfaceFuncErr struct {
+	payload any
+}
+
+func (unexpIfaceFuncErr) Error() string { return "unexp-iface-func-err" }

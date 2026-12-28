@@ -627,13 +627,15 @@ type activeUIAppEntry struct {
 }
 
 type activeUIAppToken struct {
-	prevApp               *App
-	actionScopeApp        *App
-	gid                   uint64
-	prevDepth             int
-	actionReportMark      int
-	prevActionReportDepth uint32
-	pushed                bool
+	prevApp                  *App
+	actionScopeApp           *App
+	gid                      uint64
+	prevDepth                int
+	actionReportMark         int
+	prevAppActionReportMark  int
+	prevActionReportDepth    uint32
+	prevAppActionReportDepth uint32
+	pushed                   bool
 }
 
 type activeUIAppsState struct {
@@ -660,11 +662,18 @@ func pushActiveUIAppWithActionScope(a *App, resetActionScope bool) activeUIAppTo
 	if gid := a.uiGID.Load(); gid != 0 {
 		tok = pushActiveUIAppForGID(gid, a)
 	}
-	if resetActionScope && a.actionReportDepth > 0 {
-		tok.actionScopeApp = a
-		tok.prevActionReportDepth = a.actionReportDepth
-		tok.actionReportMark = a.reportedErrMark()
-		a.actionReportDepth = 0
+	if resetActionScope {
+		if a.actionReportDepth > 0 {
+			tok.actionScopeApp = a
+			tok.prevActionReportDepth = a.actionReportDepth
+			tok.actionReportMark = a.reportedErrMark()
+			a.actionReportDepth = 0
+		}
+		if tok.pushed && tok.prevApp != nil && tok.prevApp != a && tok.prevApp.actionReportDepth > 0 {
+			tok.prevAppActionReportDepth = tok.prevApp.actionReportDepth
+			tok.prevAppActionReportMark = tok.prevApp.reportedErrMark()
+			tok.prevApp.actionReportDepth = 0
+		}
 	}
 	return tok
 }
@@ -727,6 +736,10 @@ func pushActiveUIAppForGID(gid uint64, a *App) activeUIAppToken {
 }
 
 func popActiveUIApp(tok activeUIAppToken) {
+	if tok.prevAppActionReportDepth > 0 {
+		tok.prevApp.truncateActionReportedErrs(tok.prevAppActionReportMark)
+		tok.prevApp.actionReportDepth = tok.prevAppActionReportDepth
+	}
 	if a := tok.actionScopeApp; a != nil {
 		a.truncateActionReportedErrs(tok.actionReportMark)
 		a.actionReportDepth = tok.prevActionReportDepth

@@ -290,11 +290,6 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 			return nil, false
 		}
 		return v.child, true
-	case *singleSlotGuard:
-		if v == nil {
-			return nil, false
-		}
-		return v.child, true
 	case transparentWrapper:
 		return v.wrappedChild(), true
 	default:
@@ -311,18 +306,22 @@ type singleSlotInfo struct {
 func inspectSingleSlot(el Element) singleSlotInfo {
 	cur := el
 	seenGuard := false
-	for depth := 0; ; depth++ {
+	depth := 0
+	for {
 		if isEmptyElement(cur) {
 			return singleSlotInfo{seenGuard: seenGuard}
 		}
-		if _, isGuard := cur.(*singleSlotGuard); isGuard {
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
 			seenGuard = true
+			cur = g.child
+			continue
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {
 				return singleSlotInfo{seenGuard: seenGuard, err: errMaxFlowDepthExceeded}
 			}
 			cur = next
+			depth++
 			continue
 		}
 		switch cur.(type) {
@@ -374,6 +373,10 @@ func elementHasContent(rc ReadContext, el Element, depth int) (bool, error) {
 	for {
 		if isEmptyElement(cur) {
 			return false, nil
+		}
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
+			cur = g.child
+			continue
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {

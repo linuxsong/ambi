@@ -1386,7 +1386,7 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if r.isUnavailableForMutation() {
 		return
 	}
-	tok := r.app.beginBatchKeepActionScope()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
 		r.app.endBatch(completed, tok)

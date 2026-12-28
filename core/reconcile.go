@@ -601,15 +601,21 @@ func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, chi
 
 func isMultiElementRoot(el Element) bool {
 	cur := el
-	for depth := 0; ; depth++ {
+	depth := 0
+	for {
 		if isEmptyElement(cur) {
 			return false
+		}
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
+			cur = g.child
+			continue
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {
 				panic(errMaxFlowDepthExceeded)
 			}
 			cur = next
+			depth++
 			continue
 		}
 		switch cur.(type) {
@@ -1313,7 +1319,7 @@ func (t *treeStore) applyNodeCommon(
 	}
 	if (n.flags&flagIgnorePointer != 0) != rc.meta.ignorePointer {
 		updateFlag(&n.flags, flagIgnorePointer, rc.meta.ignorePointer)
-		t.markDirty(n, dirtyPaint)
+		t.markActiveScrollbarDirtyOnIgnorePointer(n)
 	}
 	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
 		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
@@ -1367,6 +1373,25 @@ func (t *treeStore) applyNodeCommon(
 	}
 	if semChanged {
 		t.markDirty(n, dirtySemantics)
+	}
+}
+
+func (t *treeStore) markActiveScrollbarDirtyOnIgnorePointer(n *RenderNode) {
+	if t.win == nil {
+		return
+	}
+	var ids [2]NodeID
+	ids[0] = t.win.scroll.hover.target.nodeID
+	if t.win.scroll.drag.active() {
+		ids[1] = t.win.scroll.drag.target.nodeID
+	}
+	for _, id := range ids {
+		if !id.Valid() {
+			continue
+		}
+		if target := t.arena.resolve(id); target != nil && target.flags&flagDead == 0 && isSameLayerDescendantOrSelf(target, n) {
+			t.markDirty(target, dirtyPaint)
+		}
 	}
 }
 

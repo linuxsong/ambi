@@ -588,15 +588,19 @@ func (s *CustomState[T]) Peek() T {
 	return s.value
 }
 
+func (s *CustomState[T]) isEqual(app *App, a, b T) bool {
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
+	return s.equal(a, b)
+}
+
 // Set stores v and notifies subscribers if !equal(current, v).
 func (s *CustomState[T]) Set(v T) {
 	if s == nil {
 		return
 	}
 	checkWriteAllowed(s.src.ownerApp, "CustomState.Set")
-	tok := pushActiveUIApp(s.src.ownerApp)
-	defer popActiveUIApp(tok)
-	if s.equal(s.value, v) {
+	if s.isEqual(s.src.ownerApp, s.value, v) {
 		return
 	}
 	s.value = v
@@ -615,7 +619,7 @@ func (s *CustomState[T]) Update(fn func(T) T) {
 	tok := pushActiveUIAppKeepActionScope(s.src.ownerApp)
 	defer popActiveUIApp(tok)
 	next := fn(s.value)
-	if s.equal(s.value, next) {
+	if s.isEqual(s.src.ownerApp, s.value, next) {
 		return
 	}
 	s.value = next
@@ -657,7 +661,7 @@ func (s *CustomState[T]) UpdateWith(cx *Cx, fn func(cur T) T) {
 	tok := pushActiveUIAppKeepActionScope(targetApp)
 	defer popActiveUIApp(tok)
 	next := fn(s.value)
-	if s.equal(s.value, next) {
+	if s.isEqual(targetApp, s.value, next) {
 		return
 	}
 	s.value = next

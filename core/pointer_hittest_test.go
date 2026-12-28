@@ -1512,15 +1512,18 @@ func TestVerifyIncrementalIgnorePointerSkippedChildrenFallbackToSelf(t *testing.
 	mainOuter := mainTree.arena.resolve(outerRef.NodeID())
 	mainVis := mainTree.arena.resolve(visualRef.NodeID())
 	ignNode := mainOuter.parentPtr
+	origIgn := ignNode.flags
+	origOuter := mainOuter.flags
+	origVis := mainVis.flags
 	ignNode.flags &^= flagIgnorePointer
 	mainOuter.flags &^= flagIgnorePointer
 	mainVis.flags &^= flagIgnorePointer
 	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
 		t.Fatal("sampleIgnorePointerSubtreeLeaves missed tampered visual node whose children were all skipped")
 	}
-	ignNode.flags |= flagIgnorePointer
-	mainOuter.flags |= flagIgnorePointer
-	mainVis.flags |= flagIgnorePointer
+	ignNode.flags = origIgn
+	mainOuter.flags = origOuter
+	mainVis.flags = origVis
 }
 
 func TestCompareIgnorePointerSubtreeEmptyVisibleChildFallsBackToParent(t *testing.T) {
@@ -1575,13 +1578,16 @@ func TestCompareIgnorePointerSubtreeEmptyVisibleChildFallsBackToParent(t *testin
 	mainOuter := mainTree.arena.resolve(outerRef.NodeID())
 	mainVis := mainTree.arena.resolve(visualRef.NodeID())
 	ignNode := mainOuter.parentPtr
+	origIgn := ignNode.flags
+	origOuter := mainOuter.flags
+	origVis := mainVis.flags
 	ignNode.flags &^= flagIgnorePointer
 	mainOuter.flags &^= flagIgnorePointer
 	mainVis.flags &^= flagIgnorePointer
 	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
 		t.Fatal("sampleIgnorePointerSubtreeLeaves missed tampered visual parent whose children had empty visible rects")
 	}
-	ignNode.flags |= flagIgnorePointer
-	mainOuter.flags |= flagIgnorePointer
-	mainVis.flags |= flagIgnorePointer
+	ignNode.flags = origIgn
+	mainOuter.flags = origOuter
+	mainVis.flags = origVis
 }

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 type stubCustomListSource[T any] struct {
@@ -583,27 +585,40 @@ func TestMaxFlowDepthBoundaries(t *testing.T) {
 	if ok, err := hasNonEmptyChild(nil, []Element{wrapMixedDepth(leaf, maxFlowDepth+1)}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
 		t.Fatalf("hasNonEmptyChild(mixed depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
 	}
-	// singleSlotGuard depth boundary (both unwrapSingleSlot and hasNonEmptyChild).
-	guard32 := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth-1)}
-	if res, hasContent, err := unwrapSingleSlot(guard32); err != nil || !hasContent || res != guard32 {
-		t.Fatalf("unwrapSingleSlot(guard depth=%d) = (%#v, %v, %v), want success", maxFlowDepth, res, hasContent, err)
+	// singleSlotGuard is 0-depth transparent across unwrapSingleSlot, hasNonEmptyChild, and isMultiElementRoot.
+	guardMax := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth)}
+	if res, hasContent, err := unwrapSingleSlot(guardMax); err != nil || !hasContent || res != guardMax {
+		t.Fatalf("unwrapSingleSlot(guard + %d wrappers) = (%#v, %v, %v), want success", maxFlowDepth, res, hasContent, err)
 	}
-	if ok, err := hasNonEmptyChild(nil, []Element{guard32}); err != nil || !ok {
-		t.Fatalf("hasNonEmptyChild(guard depth=%d) = (%v, %v), want (true, nil)", maxFlowDepth, ok, err)
+	if ok, err := hasNonEmptyChild(nil, []Element{guardMax}); err != nil || !ok {
+		t.Fatalf("hasNonEmptyChild(guard + %d wrappers) = (%v, %v), want (true, nil)", maxFlowDepth, ok, err)
 	}
-	guard33 := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth)}
-	if res, hasContent, err := unwrapSingleSlot(guard33); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
-		t.Fatalf("unwrapSingleSlot(guard depth=%d) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	if isMultiElementRoot(guardMax) {
+		t.Fatalf("isMultiElementRoot(guard + %d wrappers leaf) = true, want false", maxFlowDepth)
 	}
-	if ok, err := hasNonEmptyChild(nil, []Element{guard33}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
-		t.Fatalf("hasNonEmptyChild(guard depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
+	if !isMultiElementRoot(&singleSlotGuard{child: wrapMixedDepth(Fragment(leaf), maxFlowDepth)}) {
+		t.Fatalf("isMultiElementRoot(guard + %d wrappers Fragment) = false, want true", maxFlowDepth)
 	}
-	innerGuard33 := wrapMixedDepth(&singleSlotGuard{child: leaf}, maxFlowDepth)
-	if res, hasContent, err := unwrapSingleSlot(innerGuard33); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
-		t.Fatalf("unwrapSingleSlot(inner guard depth=%d) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	innerGuardMax := wrapMixedDepth(&singleSlotGuard{child: leaf}, maxFlowDepth)
+	if res, hasContent, err := unwrapSingleSlot(innerGuardMax); err != nil || !hasContent || res != innerGuardMax {
+		t.Fatalf("unwrapSingleSlot(%d wrappers + inner guard) = (%#v, %v, %v), want success", maxFlowDepth, res, hasContent, err)
 	}
-	if ok, err := hasNonEmptyChild(nil, []Element{innerGuard33}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
-		t.Fatalf("hasNonEmptyChild(inner guard depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
+	if ok, err := hasNonEmptyChild(nil, []Element{innerGuardMax}); err != nil || !ok {
+		t.Fatalf("hasNonEmptyChild(%d wrappers + inner guard) = (%v, %v), want (true, nil)", maxFlowDepth, ok, err)
+	}
+	guardOver := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth+1)}
+	if res, hasContent, err := unwrapSingleSlot(guardOver); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
+		t.Fatalf("unwrapSingleSlot(guard + %d wrappers) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	}
+	if ok, err := hasNonEmptyChild(nil, []Element{guardOver}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
+		t.Fatalf("hasNonEmptyChild(guard + %d wrappers) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
+	}
+	innerGuardOver := wrapMixedDepth(&singleSlotGuard{child: leaf}, maxFlowDepth+1)
+	if res, hasContent, err := unwrapSingleSlot(innerGuardOver); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
+		t.Fatalf("unwrapSingleSlot(%d wrappers + inner guard) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	}
+	if ok, err := hasNonEmptyChild(nil, []Element{innerGuardOver}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
+		t.Fatalf("hasNonEmptyChild(%d wrappers + inner guard) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
 	}
 }
 
@@ -878,5 +893,46 @@ func TestSingleSlotGuardDoesNotConsumeFlowDepth(t *testing.T) {
 		t.Fatal("reconciling guarded maxFlowDepth+1 leaf did not panic")
 	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMaxFlowDepthExceeded) {
 		t.Fatalf("reconciling guarded maxFlowDepth+1 leaf panic = %#v, want errMaxFlowDepthExceeded", pv)
+	}
+
+	// 4. Topology B fault-modal fallback returning SingleSlot(wrapMixedDepth(Fragment(leaf), maxFlowDepth))
+	//    must bubble errMultiElementInSingleSlot (not errMaxFlowDepthExceeded) through unwrapSingleSlot.
+	tripModal := NewState(false)
+	var outerCaught error
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  240,
+		Height: 160,
+		Root: ErrorBoundary(
+			func(*Cx) Element {
+				return ErrorBoundary(
+					func(*Cx) Element {
+						return Overlay(OverlaySpec{
+							Modal: true,
+							Scrim: true,
+							Content: func(cx *Cx) Element {
+								if tripModal.Get(cx) {
+									panic("topology-b-modal-boom")
+								}
+								return Div().Style(NewStyle().Width(60).Height(40).Build())
+							},
+						})
+					},
+					func(error, func()) Element {
+						fb, _ := SingleSlot(wrapMixedDepth(Fragment(leaf), maxFlowDepth))
+						return fb
+					},
+				)
+			},
+			func(err error, _ func()) Element {
+				outerCaught = err
+				return Div().Style(NewStyle().Width(60).Height(40).Build())
+			},
+		),
+	})
+	defer hc.Close()
+	tripModal.Set(true)
+	hc.Frame()
+	if !errors.Is(outerCaught, errMultiElementInSingleSlot) || errors.Is(outerCaught, errMaxFlowDepthExceeded) {
+		t.Fatalf("Topology B guarded maxFlowDepth Fragment fallback caught %v, want errMultiElementInSingleSlot", outerCaught)
 	}
 }

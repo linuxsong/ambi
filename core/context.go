@@ -1018,6 +1018,8 @@ func (a *App) drainPost() {
 	if a.panicUnwindDepth > 0 {
 		return
 	}
+	prevActionTok := a.pauseActionReportToken()
+	defer a.restoreActionReportToken(prevActionTok)
 	runDrain := func() {
 		prevPhase := a.phase
 		a.phase = phaseDraining

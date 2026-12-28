@@ -2669,4 +2669,41 @@ func TestCursorInteractionScopeInheritanceAndOverlayBoundary(t *testing.T) {
 	if c, ok := resolveCursorFromNode(hcDeep.win.pipeline.tree, deepLeaf, false); !ok || c != CursorPointer {
 		t.Fatalf("deep (cap+1) InteractionScope cursor=(%v,%v), want (Pointer,true)", c, ok)
 	}
+
+	t.Run("root_interaction_scope_flushes_cursor_synchronously", func(t *testing.T) {
+		hoverStyle := NewStyle().Width(60).Height(20).
+			Hover(NewStyle().Cursor(CursorPointer).Build()).
+			Build()
+		hcRoot := newPointerTestHeadless(t,
+			Div().InteractionScope(true).Style(NewStyle().Width(80).Height(40).Build()).Child(
+				Div().InheritInteractionState(true).Style(hoverStyle),
+			),
+			120, 80,
+		)
+		defer hcRoot.Close()
+
+		w := hcRoot.win
+		root := w.pipeline.tree.rootNode()
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}})
+		if root.inhDirtyMask()&inhInteraction == 0 {
+			t.Fatalf("expected root inhInteraction dirty after hover, got %#x", root.inhDirtyMask())
+		}
+		if w.cursor.dirty || w.cursor.committed != CursorPointer {
+			t.Fatalf("root InteractionScope PointerMove in: dirty=%v committed=%v, want false/CursorPointer", w.cursor.dirty, w.cursor.committed)
+		}
+
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 100, Y: 60}})
+		if w.cursor.dirty || w.cursor.committed != CursorDefault {
+			t.Fatalf("root InteractionScope PointerMove out: dirty=%v committed=%v, want false/CursorDefault", w.cursor.dirty, w.cursor.committed)
+		}
+
+		root.addInhDirtyMask(inhTheme)
+		if !w.pipeline.hasUncommittedStructureOrThemeForCursor() {
+			t.Fatal("expected non-inhInteraction dirty bit on root to defer cursor flush")
+		}
+		hcRoot.Frame()
+		if err := hcRoot.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
 }

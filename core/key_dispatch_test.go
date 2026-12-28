@@ -1869,3 +1869,148 @@ func TestOnErrorReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
 		t.Fatalf("unexpected OnError sequence: %v", onErrs)
 	}
 }
+
+func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
+	t.Parallel()
+
+	if got := (*App)(nil).pauseActionReportToken(); got != 0 {
+		t.Fatalf("nil App pauseActionReportToken = %d, want 0", got)
+	}
+	(*App)(nil).restoreActionReportToken(99)
+
+	outerFailErr := errors.New("ra-outer-fail")
+	reentFailErr := errors.New("ra-reent-fail")
+	reentInnerErr := errors.New("ra-reent-inner-fail")
+
+	actOuterTrigger := NewAction("ra.outerTrigger", Mutate)
+	actOuterInnerFail := NewAction("ra.outerInnerFail", Mutate)
+	actReentFail := NewAction("ra.reentFail", Mutate)
+	actReentInner := NewAction("ra.reentInner", Mutate)
+	actReentOuter := NewActionOf[func(*Cx) error]("ra.reentOuter", Mutate)
+	actUnbound := NewAction("ra.unbound", Mutate)
+
+	app := NewApp()
+	btnRef := NewRef()
+	showMount := NewState(false)
+
+	var gotPlain, gotNested, gotClosed, gotNoHandler error
+	var semPlain, semNoHandler error
+	var postPlain, postNoHandler error
+	var mountPlain, mountNoHandler error
+	var liveCx, closedCx *Cx
+	var hcLive *headlessCore
+
+	app.On(actOuterInnerFail.Handle(func(*Cx) error { return outerFailErr }))
+	app.On(actReentFail.Handle(func(*Cx) error { return reentFailErr }))
+	app.On(actReentInner.Handle(func(*Cx) error { return reentInnerErr }))
+	app.On(actReentOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+	app.On(actOuterTrigger.Handle(func(c *Cx) error {
+		btnRef.Activate(c)
+		if !hcLive.win.performSemanticAction("sem-btn", "activate", "") {
+			t.Error("expected performSemanticAction to execute synchronously")
+		}
+		app.post(func() {
+			postPlain = liveCx.Dispatch(actReentFail)
+			postNoHandler = liveCx.Dispatch(actUnbound)
+		})
+		app.drainPost()
+		showMount.Set(true)
+		hcLive.Frame()
+		return c.Dispatch(actOuterInnerFail)
+	}))
+
+	hcLive = newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  160,
+		Height: 100,
+		Root: Func(func(cx *Cx) Element {
+			var mounted Element
+			if showMount.Get(cx) {
+				mounted = Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{
+						onMount: func(mcx *Cx) {
+							mountPlain = mcx.Dispatch(actReentFail)
+							mountNoHandler = mcx.Dispatch(actUnbound)
+						},
+					}
+				})
+			}
+			return Column(
+				Div().ID("act-btn").Ref(btnRef).OnClick(func(ccx *Cx) {
+					gotPlain = ccx.Dispatch(actReentFail)
+					gotNested = ccx.Dispatch(actReentOuter.With(func(c *Cx) error {
+						return c.Dispatch(actReentInner)
+					}))
+					gotClosed = closedCx.Dispatch(actReentFail)
+					gotNoHandler = ccx.Dispatch(actUnbound)
+				}).Style(NewStyle().Width(60).Height(20).Build()),
+				WithSemantics(
+					NewSemantics().Role(RoleButton).OnActivate(func(scx *Cx) {
+						semPlain = scx.Dispatch(actReentFail)
+						semNoHandler = scx.Dispatch(actUnbound)
+					}).Build(),
+					Div().ID("sem-btn").Style(NewStyle().Width(60).Height(20).Build()),
+				),
+				mounted,
+			)
+		}),
+	})
+	defer hcLive.Close()
+
+	hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 80, Root: Div()})
+	hcClosed.Close()
+
+	liveCx = &Cx{app: app, win: hcLive.win}
+	closedCx = &Cx{app: app, win: hcClosed.win}
+
+	var onErrs []error
+	app.OnError(func(err error) {
+		onErrs = append(onErrs, err)
+	})
+
+	gotTrigger := liveCx.Dispatch(actOuterTrigger)
+	if _, leaked := any(gotTrigger).(suppressedActionErr); leaked || any(gotTrigger) != any(outerFailErr) {
+		t.Fatalf("outer trigger err = %#v, want %#v", gotTrigger, outerFailErr)
+	}
+
+	checkPlain := func(label string, err error) {
+		t.Helper()
+		if _, leaked := any(err).(suppressedActionErr); leaked || any(err) != any(reentFailErr) {
+			t.Fatalf("%s plain Dispatch leaked wrapper or altered err: %#v", label, err)
+		}
+	}
+	checkNoHandler := func(label string, err error) {
+		t.Helper()
+		if _, leaked := any(err).(suppressedActionErr); leaked {
+			t.Fatalf("%s ErrNoHandler Dispatch leaked suppressedActionErr: %#v", label, err)
+		}
+		nh, ok := any(err).(ErrNoHandler)
+		if !ok || nh.Action != actUnbound.Name() {
+			t.Fatalf("%s ErrNoHandler type assertion failed: got %#v", label, err)
+		}
+	}
+
+	checkPlain("Ref.Activate", gotPlain)
+	if _, leaked := any(gotNested).(suppressedActionErr); leaked || any(gotNested) != any(reentInnerErr) {
+		t.Fatalf("Ref.Activate nested Dispatch leaked wrapper or altered err: %#v", gotNested)
+	}
+	if _, leaked := any(gotClosed).(suppressedActionErr); leaked || !errors.Is(gotClosed, context.Canceled) {
+		t.Fatalf("Ref.Activate closed-window Dispatch leaked wrapper or altered err: %#v", gotClosed)
+	}
+	checkNoHandler("Ref.Activate", gotNoHandler)
+
+	checkPlain("performSemanticAction", semPlain)
+	checkNoHandler("performSemanticAction", semNoHandler)
+	checkPlain("drainPost", postPlain)
+	checkNoHandler("drainPost", postNoHandler)
+	checkPlain("drainCommitLifecycle", mountPlain)
+	checkNoHandler("drainCommitLifecycle", mountNoHandler)
+
+	// 4 from Ref.Activate + 2 from performSemanticAction + 2 from drainPost + 2 from drainCommitLifecycle + 1 outer deduplicated = 11.
+	if len(onErrs) != 11 {
+		t.Fatalf("OnError count = %d (%v), want 11", len(onErrs), onErrs)
+	}
+	if !errors.Is(onErrs[len(onErrs)-1], outerFailErr) {
+		t.Fatalf("last OnError = %v, want outerFailErr", onErrs[len(onErrs)-1])
+	}
+}

@@ -792,6 +792,8 @@ func (p *framePipeline) drainCommitLifecycle(
 	canDrainPost bool,
 ) {
 	app := p.tree.app
+	prevActionTok := app.pauseActionReportToken()
+	defer app.restoreActionReportToken(prevActionTok)
 	phaseTok := app.enterPhase(phaseDraining)
 	completed := false
 	defer func() {

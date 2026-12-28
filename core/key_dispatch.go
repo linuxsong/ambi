@@ -140,6 +140,9 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
 		return
 	}
+	app := r.win.app
+	prevActionTok := app.pauseActionReportToken()
+	defer app.restoreActionReportToken(prevActionTok)
 	targetID := target.id
 	onClick := target.cold.interact.onClick
 	call := target.cold.interact.actionCall
@@ -958,6 +961,22 @@ func reportDispatchClassifiedError(w *Window, app *App, err error) bool {
 		return true
 	}
 	return false
+}
+
+func (a *App) pauseActionReportToken() uint64 {
+	if a == nil {
+		return 0
+	}
+	prev := a.activeActionReportToken
+	a.activeActionReportToken = 0
+	return prev
+}
+
+func (a *App) restoreActionReportToken(prev uint64) {
+	if a == nil {
+		return
+	}
+	a.activeActionReportToken = prev
 }
 
 // dispatchActionWithSingleReport executes run inside the App's single UI-thread

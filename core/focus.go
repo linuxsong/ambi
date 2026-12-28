@@ -239,7 +239,7 @@ func buildOverlayTabPlan(t *treeStore, plan *overlayTabPlan, modalFilter *Render
 			continue
 		}
 		ovNode := t.arena.resolve(id)
-		if !isOverlayInteractive(t, ovNode) {
+		if !isOverlayFocusInteractive(t, ovNode) {
 			continue
 		}
 		if modalFilter != nil {
@@ -502,7 +502,7 @@ func (w *Window) recoverLostFocus(tree *treeStore, root *RenderNode) NodeID {
 
 func (w *Window) recoverLostFocusInOverlay(tree *treeStore, ovID NodeID) NodeID {
 	ovNode := tree.arena.resolve(ovID)
-	if !isOverlayInteractive(tree, ovNode) {
+	if !isOverlayFocusInteractive(tree, ovNode) {
 		return 0
 	}
 	var curBuf [32]NodeID
@@ -943,7 +943,7 @@ func (w *Window) enterNewOverlaysOnCommit(
 		return curFocus, curVisible
 	}
 	topNode := tree.arena.resolve(topID)
-	if !isOverlayInteractive(tree, topNode) || !topNode.overlayCold().spec.focusOnOpen {
+	if !isOverlayFocusInteractive(tree, topNode) || !topNode.overlayCold().spec.focusOnOpen {
 		return curFocus, curVisible
 	}
 	if target := firstOverlayFocusTarget(tree, topNode); target != 0 {

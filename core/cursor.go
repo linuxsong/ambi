@@ -252,7 +252,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 	const cursorMainDirtyMask = dirtyReconcile | subDirtyReconcile |
 		dirtyLayout | subDirtyLayout |
 		dirtySummary | subDirtySummary
-	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask() != 0 {
+	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask()&^inhInteraction != 0 {
 		return true
 	}
 	// Only inspect active non-dead overlays when subDirtyOverlay is bubbled to root

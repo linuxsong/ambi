@@ -50,6 +50,9 @@ func (w *Window) performSemanticAction(id, op, value string) bool {
 		r.enqueuePendingInput(pendingInput{kind: inputKindSemantic, semantic: ev})
 		return false
 	}
+	app := w.app
+	prevActionTok := app.pauseActionReportToken()
+	defer app.restoreActionReportToken(prevActionTok)
 	executed, deferred := w.dispatchSemanticSync(ev)
 	if deferred {
 		return false

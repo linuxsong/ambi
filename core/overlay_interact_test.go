@@ -4736,4 +4736,189 @@ func TestNestedHiddenDismissTransferFromInactiveChildOverlay(t *testing.T) {
 			t.Fatalf("pending transferred hidden dismiss hits=%d, want 1", pendingHits)
 		}
 	})
+
+	t.Run("explicit_close_child_with_active_grandchild_and_restart_hiding_parent_skips_grandchild", func(t *testing.T) {
+		t.Parallel()
+		childOpen := NewState(true)
+		tripTrigger := NewState(false)
+		anchorRef := NewRef()
+		grandHits := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Child: ErrorBoundary(
+								func(*Cx) Element {
+									return Div(
+										Overlay(OverlaySpec{
+											AnchorRef: anchorRef,
+											Content: func(ocx *Cx) Element {
+												if tripTrigger.Get(ocx) {
+													panic("trigger-restart-hide-parent")
+												}
+												return Div().Style(NewStyle().Width(20).Height(20).Build())
+											},
+										}),
+									).Style(NewStyle().Width(40).Height(30).Build())
+								},
+								func(error, func()) Element {
+									return Div().Style(NewStyle().Width(180).Height(30).Build())
+								},
+							),
+						},
+						{
+							Child: Div(
+								Overlay(OverlaySpec{
+									Position: &Point{X: 10, Y: 50},
+									Content: func(pcx *Cx) Element {
+										var childContent func(*Cx) Element
+										if childOpen.Get(pcx) {
+											childContent = func(*Cx) Element {
+												return Overlay(OverlaySpec{
+													Position:        &Point{X: 50, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { grandHits++ },
+													Content: func(*Cx) Element {
+														return Div().Style(NewStyle().Width(30).Height(20).Build())
+													},
+												})
+											}
+										}
+										return Div(
+											Div().Ref(anchorRef).Style(NewStyle().Width(20).Height(20).Build()),
+											Overlay(OverlaySpec{
+												Position: &Point{X: 30, Y: 50},
+												Content:  childContent,
+											}),
+										).Style(NewStyle().Width(80).Height(40).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(30).Build()),
+						},
+					},
+				}).Style(NewStyle().Width(200).Height(60).Build())
+			}),
+		})
+		defer hc.Close()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 4 {
+			t.Fatalf("initial active overlays = %d, want 4", got)
+		}
+		childOpen.Set(false)
+		tripTrigger.Set(true)
+		hc.Settle()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 0 {
+			t.Fatalf("expected ParentOv to collapse and hide after restart, got %d active overlays", got)
+		}
+		if grandHits != 0 {
+			t.Fatalf("explicitly closed child leaked grandchild DismissOnHidden on parent hide: grandHits=%d, want 0", grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("explicit_close_already_inactive_child_with_queued_tickets_and_restart_hiding_parent", func(t *testing.T) {
+		t.Parallel()
+		childOpen := NewState(true)
+		childHidden := NewState(false)
+		tripTrigger := NewState(false)
+		anchorRef := NewRef()
+		childHits, grandHits := 0, 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Child: ErrorBoundary(
+								func(*Cx) Element {
+									return Div(
+										Overlay(OverlaySpec{
+											AnchorRef: anchorRef,
+											Content: func(ocx *Cx) Element {
+												if tripTrigger.Get(ocx) {
+													panic("trigger-restart-hide-parent-inactive")
+												}
+												return Div().Style(NewStyle().Width(20).Height(20).Build())
+											},
+										}),
+									).Style(NewStyle().Width(40).Height(30).Build())
+								},
+								func(error, func()) Element {
+									return Div().Style(NewStyle().Width(180).Height(30).Build())
+								},
+							),
+						},
+						{
+							Child: Div(
+								Overlay(OverlaySpec{
+									Position: &Point{X: 10, Y: 50},
+									Content: func(pcx *Cx) Element {
+										var childContent func(*Cx) Element
+										if childOpen.Get(pcx) {
+											childContent = func(*Cx) Element {
+												return Overlay(OverlaySpec{
+													Position:        &Point{X: 50, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { grandHits++ },
+													Content: func(*Cx) Element {
+														return Div().Style(NewStyle().Width(30).Height(20).Build())
+													},
+												})
+											}
+										}
+										return Div(
+											Div().Ref(anchorRef).Style(NewStyle().Width(20).Height(20).Build()),
+											Div(
+												Overlay(OverlaySpec{
+													Position:        &Point{X: 30, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { childHits++ },
+													Content:         childContent,
+												}),
+											).Style(NewStyle().Width(60).Height(30).Hidden(childHidden.Get(pcx)).Build()),
+										).Style(NewStyle().Width(80).Height(40).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(30).Build()),
+						},
+					},
+				}).Style(NewStyle().Width(200).Height(60).Build())
+			}),
+		})
+		defer hc.Close()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 4 {
+			t.Fatalf("initial active overlays = %d, want 4", got)
+		}
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		if got := len(hc.win.pipeline.lifecycle.pendingHiddenDismissals); got != 2 {
+			t.Fatalf("expected 2 queued hidden dismissals before explicit close, got %d", got)
+		}
+		childOpen.Set(false)
+		tripTrigger.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 0 {
+			t.Fatalf("expected ParentOv to collapse and hide after restart, got %d active overlays", got)
+		}
+		if childHits != 0 || grandHits != 0 {
+			t.Fatalf("explicitly closed inactive child transferred queued tickets: childHits=%d grandHits=%d, want 0/0", childHits, grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
 }

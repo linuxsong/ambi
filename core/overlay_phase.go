@@ -3491,7 +3491,10 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 		if childOv == nil {
 			continue
 		}
-		if childOv.state != overlayActive || childOv.spec.content == nil {
+		if childOv.spec.content == nil {
+			continue
+		}
+		if childOv.state != overlayActive {
 			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
 			p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)
 			continue

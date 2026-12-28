@@ -24,19 +24,27 @@ func isOverlayHostCandidate(t *treeStore, ovNode *RenderNode) bool {
 	return t != nil && ovNode != nil && ovNode.isOverlayHost()
 }
 
-func isOverlayFocusStackMember(t *treeStore, ovNode *RenderNode) bool {
+func isOverlayActiveHost(t *treeStore, ovNode *RenderNode, blockedFlags nodeFlags) bool {
 	if !isOverlayHostCandidate(t, ovNode) {
 		return false
 	}
-	if ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOwnOverlay(ovNode) {
+	if ovNode.flags&blockedFlags != 0 || nodeBlockedByOwnOverlay(ovNode) {
 		return false
 	}
 	ov := ovNode.overlayCold()
 	return ov != nil && ov.state == overlayActive
 }
 
-func isOverlayInteractive(t *treeStore, ovNode *RenderNode) bool {
+func isOverlayFocusStackMember(t *treeStore, ovNode *RenderNode) bool {
+	return isOverlayActiveHost(t, ovNode, flagDead|flagHidden|flagDisabled|flagFocusExcluded)
+}
+
+func isOverlayFocusInteractive(t *treeStore, ovNode *RenderNode) bool {
 	return isOverlayFocusStackMember(t, ovNode) && !nodeBlockedByModalOverlay(t, ovNode)
+}
+
+func isOverlayInteractive(t *treeStore, ovNode *RenderNode) bool {
+	return isOverlayActiveHost(t, ovNode, flagDead|flagHidden|flagDisabled) && !nodeBlockedByModalOverlay(t, ovNode)
 }
 
 func overlayCanReceiveDismiss(t *treeStore, ovNode *RenderNode) bool {

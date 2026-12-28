@@ -600,6 +600,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		app = typed
 	}
 
+	app.ensureHeadlessSystemLocaleSeeded()
+	if !app.canAcceptWindow() {
+		panic(errAppClosed)
+	}
+
 	var rootEl Element
 	if cfg.Root != nil {
 		typed, ok := cfg.Root.(Element)
@@ -617,6 +622,8 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var fontOpts text.Options
 	if cfg.Locale != "" {
 		fontOpts.Languages = []string{cfg.Locale}
+	} else if langs := app.effectiveLocale().Languages; len(langs) > 0 {
+		fontOpts.Languages = slices.Clone(langs)
 	}
 	fonts, err := text.NewFontSystem(fontOpts)
 	if err != nil {

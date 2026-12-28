@@ -123,6 +123,12 @@ type appSystemEnv struct {
 
 	prefSources appPrefSources
 
+	sysLocale      Locale
+	localeOverride *Locale
+	localeSource   CustomState[Locale]
+	localeSeeded   bool
+	autoDir        LayoutDirection
+
 	attachEpoch       uint64
 	attachingDepth    int
 	pendingRebind     bool
@@ -131,7 +137,9 @@ type appSystemEnv struct {
 	prefsSeeded       bool
 
 	onSysPrefs          func(SystemPreferences)
+	onLocale            func(Locale)
 	prefNotifyDirty     bool
+	localeNotifyDirty   bool
 	drainingOutbox      bool
 	outboxPostScheduled bool
 }
@@ -144,13 +152,18 @@ func newAppSystemEnv(app *App) *appSystemEnv {
 		startupTextScale: defaultTextScale,
 		textScaleMin:     minAllowedTextScale,
 		textScaleMax:     maxAllowedTextScale,
+		autoDir:          LayoutDirectionLeftToRight,
+		localeSource: CustomState[Locale]{
+			src:   sourceCore{ownerApp: app},
+			equal: localeEqual,
+		},
 	}
 	env.prefSources.init(app, prefs)
 	return env
 }
 
 func (s *appSystemEnv) hasDirtyOutbox() bool {
-	return s != nil && s.prefNotifyDirty
+	return s != nil && (s.prefNotifyDirty || s.localeNotifyDirty)
 }
 
 func (s *appSystemEnv) readyToDrainOutbox() bool {
@@ -162,6 +175,7 @@ func (s *appSystemEnv) clearDirtyOutboxes() {
 		return
 	}
 	s.prefNotifyDirty = false
+	s.localeNotifyDirty = false
 }
 
 func (a *App) ensureSysEnv() *appSystemEnv {
@@ -312,12 +326,18 @@ func (a *App) rollbackSystemWatchersIfUncommitted(s *appSystemEnv, p platform.Pl
 	}
 }
 
-func (a *App) installSystemWatchers(p platform.Platform, epoch uint64) {
+func (a *App) installSystemWatchers(s *appSystemEnv, p platform.Platform, epoch uint64) {
 	if src, ok := p.(platform.SystemPreferencesSource); ok {
 		src.WatchSystemPreferences(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
+	} else {
+		p.WatchAppearance(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
+	}
+	if a.isAttachAborted(s, p) {
 		return
 	}
-	p.WatchAppearance(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
+	if lw, ok := p.(platform.LocaleWatcher); ok {
+		lw.WatchLocale(a.wrapPlatformCallback(p, epoch, a.onPlatformLocaleChanged))
+	}
 }
 
 func (a *App) attachPlatformTx(p platform.Platform) {
@@ -408,7 +428,7 @@ func (a *App) attachPlatformOnce(
 	committed := false
 	defer a.rollbackSystemWatchersIfUncommitted(s, p, &committed)
 
-	a.installSystemWatchers(p, epoch)
+	a.installSystemWatchers(s, p, epoch)
 	if a.isAttachAborted(s, p) {
 		normalExit = true
 		return
@@ -416,6 +436,7 @@ func (a *App) attachPlatformOnce(
 
 	nextBaseline := readStartupTextScaleFactor(p)
 	nextPrefs, nextMotion := readPlatformPreferences(p)
+	nextLocale := readPlatformLocale(p)
 	if a.isAttachAborted(s, p) {
 		normalExit = true
 		return
@@ -424,23 +445,34 @@ func (a *App) attachPlatformOnce(
 	committed = true
 	prevPrefs := s.sysPrefs
 	wasPrefsSeeded := s.prefsSeeded
+	prevLocale := s.sysLocale
+	wasLocaleSeeded := s.localeSeeded
 	s.startupTextScale = nextBaseline
 	s.sysPrefs = nextPrefs
 	s.systemMotion = nextMotion
 	s.prefsSeeded = true
+	s.sysLocale = nextLocale.clone()
+	s.localeSeeded = true
 
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(s)
 		if !s.customTheme {
 			a.syncDefaultThemeInBatch(nextPrefs)
 		}
+		a.syncEffectiveLocaleInBatch(s)
 		if a.layoutTextScale() != *prevLayoutScale || s.sysPrefs.BoldText != *prevBold {
 			a.invalidateWindowsTextLayoutForPreferencesDirty()
 		}
 		if wasPrefsSeeded && nextPrefs != prevPrefs {
 			s.prefNotifyDirty = true
 		}
+		if wasLocaleSeeded && !localeEqual(s.sysLocale, prevLocale) {
+			s.localeNotifyDirty = true
+		}
 	})
+	if s.localeOverride == nil {
+		a.syncEffectiveLocaleFonts()
+	}
 	*prevLayoutScale = a.layoutTextScale()
 	*prevBold = s.sysPrefs.BoldText
 	normalExit = true
@@ -457,7 +489,9 @@ func (a *App) closeSystemEnvOnClose() {
 		env.pendingRebind = false
 		env.pendingRebindPlat = nil
 		env.onSysPrefs = nil
+		env.onLocale = nil
 		env.prefNotifyDirty = false
+		env.localeNotifyDirty = false
 		env.outboxPostScheduled = false
 		if hadWatchers && plat != nil {
 			merged = detachSystemWatchersCollectPanic(plat)
@@ -543,6 +577,15 @@ func (a *App) drainSystemOutboxes() {
 			}
 			continue
 		}
+		if env.localeNotifyDirty {
+			env.localeNotifyDirty = false
+			if cb := env.onLocale; cb != nil {
+				steps++
+				snap := env.sysLocale.clone()
+				cb(snap)
+			}
+			continue
+		}
 	}
 	normalReturn = true
 }
@@ -589,9 +632,9 @@ func walkLayerTextNodesForEnv(tree *treeStore, node *RenderNode, includeSemantic
 	return hit
 }
 
-func (w *Window) invalidateTextLayoutForPreferencesDirty() bool {
+func (w *Window) invalidateTextLayoutForPreferencesDirty() {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
-		return false
+		return
 	}
 	tree := w.pipeline.tree
 	hit := walkLayerTextNodesForEnv(tree, tree.rootNode(), true)
@@ -614,5 +657,4 @@ func (w *Window) invalidateTextLayoutForPreferencesDirty() bool {
 	if hit {
 		w.pipeline.render.visualStale = true
 	}
-	return hit
 }

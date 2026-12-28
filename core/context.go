@@ -473,11 +473,13 @@ func newApp() *App {
 	return a
 }
 
-// NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
 func NewApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
-	a.layoutDir = LayoutDirectionLeftToRight
+	a.layoutDir = LayoutDirectionAutomatic
 	return a
 }
 
@@ -578,34 +580,50 @@ func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platfo
 	}
 }
 
-// LayoutDirection returns the application default layout direction.
-// LayoutDirectionAutomatic resolves to LayoutDirectionLeftToRight.
+func (a *App) effectiveLayoutDir() LayoutDirection {
+	if a == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if a.layoutDir == LayoutDirectionLeftToRight || a.layoutDir == LayoutDirectionRightToLeft {
+		return a.layoutDir
+	}
+	if env := a.sysEnv.Load(); env != nil && env.autoDir == LayoutDirectionRightToLeft {
+		return LayoutDirectionRightToLeft
+	}
+	return LayoutDirectionLeftToRight
+}
+
+// LayoutDirection returns the application's effective layout direction.
+// LayoutDirectionAutomatic resolves from the effective Locale's preferred
+// languages (defaulting to LayoutDirectionLeftToRight).
 func (a *App) LayoutDirection() LayoutDirection {
 	if a != nil {
 		checkNotDisposing(a, "App.LayoutDirection")
 	}
-	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
-		return LayoutDirectionLeftToRight
-	}
-	return a.layoutDir
+	return a.effectiveLayoutDir()
 }
 
 // SetLayoutDirection updates the application default layout direction.
-// Out-of-range values normalize to LayoutDirectionAutomatic.
+// LayoutDirectionAutomatic (and out-of-range values) follow the effective
+// Locale's preferred language direction.
 // Guarded by UI-thread and writable-phase checks.
 func (a *App) SetLayoutDirection(dir LayoutDirection) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.SetLayoutDirection")
+	if !a.canAcceptWindow() {
+		return
+	}
 	if dir > LayoutDirectionRightToLeft {
 		dir = LayoutDirectionAutomatic
 	}
+	prevEff := a.effectiveLayoutDir()
 	if a.layoutDir == dir {
 		return
 	}
 	a.layoutDir = dir
-	if len(a.windows) == 0 {
+	if a.effectiveLayoutDir() == prevEff || len(a.windows) == 0 {
 		return
 	}
 	a.Batch(func() {
@@ -613,6 +631,7 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 			w.onAppLayoutDirectionChanged()
 		}
 	})
+	a.wakeVisibleLiveWindows()
 }
 
 func effectiveAppControlSize(size ControlSize) ControlSize {

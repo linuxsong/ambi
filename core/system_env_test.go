@@ -730,17 +730,32 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		coldApp := NewApp()
 		defer coldApp.closeApp()
 		var cs1, cs2 SystemPreferenceSources
+		var cl1, cl2 ReadSource[Locale]
 		coldApp.withPhase(phaseVerifyReadOnly, func() {
 			cs1 = coldApp.PreferenceSources()
 			cs2 = coldApp.PreferenceSources()
+			cl1 = coldApp.LocaleSource()
+			cl2 = coldApp.LocaleSource()
 		})
 		if coldApp.sysEnv.Load() != nil {
-			t.Fatal("PreferenceSources during verifyReadOnly allocated sysEnv")
+			t.Fatal("PreferenceSources/LocaleSource during verifyReadOnly allocated sysEnv")
 		}
 		if !sameOracleSource(cs1.Appearance, cs2.Appearance) ||
 			!sameOracleSource(cs1.AccentColor, cs2.AccentColor) ||
 			!sameOracleSource(cs1.TextScale, cs2.TextScale) {
 			t.Fatal("sameOracleSource on constReadSource returned false")
+		}
+		if !sameOracleSource(cl1, cl2) {
+			t.Fatal("sameOracleSource on constLocaleSource returned false")
+		}
+		if !localeEqual(cl1.Peek(), Locale{}) || !localeEqual(cl1.Get(nil), Locale{}) {
+			t.Fatalf("constLocaleSource returned non-zero locale: peek=%+v get=%+v", cl1.Peek(), cl1.Get(nil))
+		}
+		if !localeEqual((*App)(nil).LocaleSource().Peek(), Locale{}) {
+			t.Fatal("nil App LocaleSource().Peek() returned non-zero locale")
+		}
+		if !localeEqual((*App)(nil).SystemLocale(), Locale{}) {
+			t.Fatal("nil App SystemLocale() returned non-zero locale")
 		}
 
 		// 2. Cold live PreferenceSources allocates sysEnv and creates a real reactive subscription.
@@ -750,6 +765,10 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		}
 		if !sameOracleSource(sources.Appearance, coldApp.PreferenceSources().Appearance) {
 			t.Fatal("sameOracleSource on readOnlyState returned false")
+		}
+		locSrc := coldApp.LocaleSource()
+		if !sameOracleSource(locSrc, coldApp.LocaleSource()) {
+			t.Fatal("sameOracleSource on readOnlyLocaleSource returned false")
 		}
 		var observed []Appearance
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -783,6 +802,8 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 				{"App.SystemPreferences", func() { _ = coldApp.SystemPreferences() }},
 				{"App.PreferenceSources", func() { _ = coldApp.PreferenceSources() }},
 				{"App.ReducedMotion", func() { _ = coldApp.ReducedMotion() }},
+				{"App.SystemLocale", func() { _ = coldApp.SystemLocale() }},
+				{"App.LocaleSource", func() { _ = coldApp.LocaleSource() }},
 			}
 			var wg sync.WaitGroup
 			for _, tc := range cases {

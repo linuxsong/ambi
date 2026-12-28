@@ -100,3 +100,29 @@ func TestNoHeavyStdlibImports(t *testing.T) {
 		t.Fatal("expected at least one Go file")
 	}
 }
+
+func TestFilterPublicRelationIDs(t *testing.T) {
+	t.Parallel()
+
+	if got := FilterPublicRelationIDs(nil, func(string) bool { return true }); got != nil {
+		t.Fatalf("nil ids = %#v, want nil", got)
+	}
+	if got := FilterPublicRelationIDs([]string{"a"}, nil); got != nil {
+		t.Fatalf("nil predicate = %#v, want nil", got)
+	}
+	public := map[string]bool{
+		"field-label":        true,
+		"__ambi_ad:explicit": true,
+	}
+	got := FilterPublicRelationIDs(
+		[]string{"", "field-label", "__ambi_rel:anon/1", "__ambi_ad:explicit"},
+		func(id string) bool { return public[id] },
+	)
+	want := []string{"field-label", "__ambi_ad:explicit"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("FilterPublicRelationIDs = %#v, want %#v", got, want)
+	}
+	if gotAllDropped := FilterPublicRelationIDs([]string{"", "anon"}, func(string) bool { return false }); gotAllDropped != nil {
+		t.Fatalf("all-dropped = %#v, want nil", gotAllDropped)
+	}
+}

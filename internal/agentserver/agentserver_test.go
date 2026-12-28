@@ -63,17 +63,21 @@ func TestCorebridgeAgentConstantsAndNodeParity(t *testing.T) {
 		}
 	}
 
-	// Verify all 40 fields match 1:1 between corebridge.AgentNodeSnapshot and agent.Node.
+	// Verify first 42 fields match 1:1 between corebridge.AgentNodeSnapshot and agent.Node,
+	// followed by 2 internal privacy provenance fields on AgentNodeSnapshot only.
 	cbType := reflect.TypeFor[corebridge.AgentNodeSnapshot]()
 	agType := reflect.TypeFor[agent.Node]()
-	if cbType.NumField() != 40 || agType.NumField() != 40 {
-		t.Fatalf("field counts: corebridge=%d agent=%d, want 40/40", cbType.NumField(), agType.NumField())
+	if cbType.NumField() != 44 || agType.NumField() != 42 {
+		t.Fatalf("field counts: corebridge=%d agent=%d, want 44/42", cbType.NumField(), agType.NumField())
 	}
-	for i := range cbType.NumField() {
+	for i := range agType.NumField() {
 		cf, af := cbType.Field(i), agType.Field(i)
 		if cf.Name != af.Name {
 			t.Fatalf("field %d mismatch: corebridge=%s agent=%s", i, cf.Name, af.Name)
 		}
+	}
+	if cbType.Field(42).Name != "LabelDerivedPrivate" || cbType.Field(43).Name != "DescriptionDerivedPrivate" {
+		t.Fatalf("unexpected trailing provenance fields: %s, %s", cbType.Field(42).Name, cbType.Field(43).Name)
 	}
 }
 
@@ -1795,4 +1799,244 @@ func TestR3CloseAndLifecycleHardening(t *testing.T) {
 			t.Fatalf("expected handle defer closeUI to clear waiter on closed session, got %d", got)
 		}
 	})
+}
+
+func TestToAgentNodeRelationAndProvenanceRedaction(t *testing.T) {
+	t.Parallel()
+
+	if got := toAgentNode(nil, true); got != nil {
+		t.Fatalf("toAgentNode(nil) = %+v, want nil", got)
+	}
+	origLbl := []string{"lbl-1"}
+	origDesc := []string{"desc-1"}
+	src := &corebridge.AgentNodeSnapshot{
+		ID:   "root",
+		Role: "window",
+		Children: []*corebridge.AgentNodeSnapshot{
+			{
+				ID:                  "lbl-priv",
+				Role:                "textfield",
+				Label:               "Secret label",
+				Value:               "public-value",
+				Description:         "public-desc",
+				InlineSemantics:     []corebridge.AgentInlineSemanticSpan{{Start: 0, End: 6, Role: "code"}},
+				LabelledBy:          origLbl,
+				DescribedBy:         origDesc,
+				LabelDerivedPrivate: true,
+			},
+			{
+				ID:                        "desc-priv",
+				Role:                      "textfield",
+				Label:                     "public-label",
+				Value:                     "public-value",
+				Description:               "Secret desc",
+				DescribedBy:               []string{"secret-help"},
+				DescriptionDerivedPrivate: true,
+			},
+			{
+				ID:                        "both-priv",
+				Role:                      "textfield",
+				Label:                     "Secret label",
+				Value:                     "public-value",
+				Description:               "Secret desc",
+				LabelledBy:                []string{"s1"},
+				DescribedBy:               []string{"s2"},
+				LabelDerivedPrivate:       true,
+				DescriptionDerivedPrivate: true,
+			},
+			{
+				ID:          "self-priv",
+				Role:        "textfield",
+				Label:       "Own label",
+				Value:       "Own value",
+				Description: "Own desc",
+				Private:     true,
+				LabelledBy:  []string{"lbl-1"},
+				DescribedBy: []string{"desc-1"},
+			},
+			{
+				ID:                  "wv-derived",
+				Role:                "webview",
+				Label:               "Derived wv label",
+				Value:               "https://secret.example",
+				LabelDerivedPrivate: true,
+			},
+			{
+				ID:          "public-rel",
+				Role:        "button",
+				Label:       "Save",
+				Description: "Persist",
+				LabelledBy:  []string{"__ambi_ad:public"},
+				DescribedBy: []string{"save-desc"},
+			},
+		},
+	}
+
+	red := toAgentNode(src, true)
+	origLbl[0] = "mutated"
+	origDesc[0] = "mutated"
+
+	lp := red.Find("lbl-priv")
+	if lp.Label != "" || lp.InlineSemantics != nil || lp.Value != "public-value" || lp.Description != "public-desc" || lp.Private {
+		t.Fatalf("lbl-priv unexpected redaction: %+v", lp)
+	}
+	if !slices.Equal(lp.LabelledBy, []string{"lbl-1"}) || !slices.Equal(lp.DescribedBy, []string{"desc-1"}) {
+		t.Fatalf("lbl-priv relation slices not cloned/preserved: %+v", lp)
+	}
+
+	dp := red.Find("desc-priv")
+	if dp.Description != "" || dp.Label != "public-label" || dp.Value != "public-value" || dp.Private {
+		t.Fatalf("desc-priv unexpected redaction: %+v", dp)
+	}
+	if !slices.Equal(dp.DescribedBy, []string{"secret-help"}) {
+		t.Fatalf("desc-priv lost DescribedBy: %+v", dp)
+	}
+
+	bp := red.Find("both-priv")
+	if bp.Label != "" || bp.Description != "" || bp.Value != "public-value" || bp.Private {
+		t.Fatalf("both-priv unexpected redaction: %+v", bp)
+	}
+
+	sp := red.Find("self-priv")
+	if sp.Label != "" || sp.Value != "" || sp.Description != "" || !sp.Private {
+		t.Fatalf("self-priv unexpected redaction: %+v", sp)
+	}
+	if !slices.Equal(sp.LabelledBy, []string{"lbl-1"}) || !slices.Equal(sp.DescribedBy, []string{"desc-1"}) {
+		t.Fatalf("self-priv lost relation IDs: %+v", sp)
+	}
+
+	wv := red.Find("wv-derived")
+	if wv.Label != "" || wv.Value != "" {
+		t.Fatalf("wv-derived leaked label or value: %+v", wv)
+	}
+
+	pr := red.Find("public-rel")
+	if pr.Label != "Save" || pr.Description != "Persist" ||
+		!slices.Equal(pr.LabelledBy, []string{"__ambi_ad:public"}) ||
+		!slices.Equal(pr.DescribedBy, []string{"save-desc"}) {
+		t.Fatalf("public-rel unexpectedly modified: %+v", pr)
+	}
+
+	sens := toAgentNode(src, false)
+	if sens.Find("lbl-priv").Label != "Secret label" || sens.Find("desc-priv").Description != "Secret desc" || sens.Find("wv-derived").Value != "https://secret.example" {
+		t.Fatalf("sensitive view unexpectedly redacted derived/webview fields")
+	}
+}
+
+func TestAgentObserveRelationsAndProvenanceRedactionRPC(t *testing.T) {
+	t.Parallel()
+
+	app := newMockApp(false)
+	defer app.stop()
+	app.maxCap = corebridge.AgentCapSensitive
+	minVal, maxVal := 0.0, 100.0
+	checked, expanded := false, true
+	count, rc, cc, ri, ci, idx := 5, 2, 3, 0, 1, 0
+	w := newMockWindow(1, "main")
+	w.tree = &corebridge.AgentNodeSnapshot{
+		ID:   "root",
+		Role: "window",
+		Children: []*corebridge.AgentNodeSnapshot{
+			{
+				ID:                        "field",
+				Role:                      "textfield",
+				Label:                     "Derived Secret Label",
+				Value:                     "42",
+				ValueText:                 "forty-two",
+				Description:               "Derived Secret Help",
+				Placeholder:               "Enter number",
+				Min:                       &minVal,
+				Max:                       &maxVal,
+				Bounds:                    [4]float32{1, 2, 100, 30},
+				Checked:                   &checked,
+				Mixed:                     false,
+				Expanded:                  &expanded,
+				HasPopup:                  "listbox",
+				Multiselectable:           false,
+				Count:                     &count,
+				RowCount:                  &rc,
+				ColumnCount:               &cc,
+				RowIndex:                  &ri,
+				ColumnIndex:               &ci,
+				Index:                     &idx,
+				Level:                     1,
+				Disabled:                  false,
+				ReadOnly:                  false,
+				Required:                  true,
+				Invalid:                   false,
+				Orientation:               "horizontal",
+				SortDirection:             "ascending",
+				Live:                      "polite",
+				LiveAtomic:                true,
+				Focused:                   true,
+				Selected:                  false,
+				Secure:                    false,
+				Modal:                     false,
+				Busy:                      false,
+				Private:                   false,
+				Actions:                   []string{agent.OpFocus},
+				Options:                   []string{"a", "b"},
+				InlineSemantics:           []corebridge.AgentInlineSemanticSpan{{Start: 0, End: 7, Role: "code"}},
+				LabelledBy:                []string{"__ambi_ad:explicit", "lbl-node"},
+				DescribedBy:               []string{"desc-node"},
+				LabelDerivedPrivate:       true,
+				DescriptionDerivedPrivate: true,
+			},
+		},
+	}
+	app.windows = []*mockWindow{w}
+
+	srv, err := Attach(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	low := newPipeClient(t, srv)
+	if _, err := low.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead}}); err != nil {
+		t.Fatal(err)
+	}
+	lowObs, err := low.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowField := lowObs.Tree.Find("field")
+	if lowField == nil {
+		t.Fatal("missing field in low-priv observe")
+	}
+	if lowField.Label != "" || lowField.Description != "" || lowField.InlineSemantics != nil {
+		t.Fatalf("low-priv leaked derived private text: %+v", lowField)
+	}
+	if lowField.Value != "42" || lowField.Private {
+		t.Fatalf("low-priv altered host non-private fields: %+v", lowField)
+	}
+	if !slices.Equal(lowField.LabelledBy, []string{"__ambi_ad:explicit", "lbl-node"}) ||
+		!slices.Equal(lowField.DescribedBy, []string{"desc-node"}) {
+		t.Fatalf("low-priv altered relation IDs: %+v", lowField)
+	}
+	rawJSON, err := json.Marshal(lowField)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsStr := string(rawJSON)
+	if strings.Contains(jsStr, "DerivedPrivate") || strings.Contains(jsStr, "derived_private") {
+		t.Fatalf("internal provenance leaked into wire JSON: %s", jsStr)
+	}
+	if !strings.Contains(jsStr, `"labelled_by":["__ambi_ad:explicit","lbl-node"]`) ||
+		!strings.Contains(jsStr, `"described_by":["desc-node"]`) {
+		t.Fatalf("missing wire relation fields in %s", jsStr)
+	}
+
+	sens := newPipeClient(t, srv)
+	if _, err := sens.Hello(agent.HelloParams{Capabilities: []string{agent.CapSensitive}}); err != nil {
+		t.Fatal(err)
+	}
+	sensObs, err := sens.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sensField := sensObs.Tree.Find("field")
+	if sensField == nil || sensField.Label != "Derived Secret Label" || sensField.Description != "Derived Secret Help" || len(sensField.InlineSemantics) != 1 {
+		t.Fatalf("sensitive observe unexpectedly redacted: %+v", sensField)
+	}
 }

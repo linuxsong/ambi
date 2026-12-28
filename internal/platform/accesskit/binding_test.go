@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -947,4 +948,80 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 		t.Error("non-atomic polite node accesskit_node_is_live_atomic = true, want false")
 	}
 	free(polite)
+}
+
+func TestProceduresTableParity(t *testing.T) {
+	var p procedures
+	tbl := p.table()
+	pt := reflect.TypeOf(p)
+	if pt.NumField() != 50 || len(tbl) != 50 {
+		t.Fatalf("procedures fields=%d table=%d, want 50/50", pt.NumField(), len(tbl))
+	}
+	seenPtrs := make(map[uintptr]string, len(tbl))
+	seenNames := make(map[string]bool, len(tbl))
+	for _, b := range tbl {
+		if seenNames[b.name] {
+			t.Fatalf("duplicate symbol %q in table()", b.name)
+		}
+		seenNames[b.name] = true
+		ptr := reflect.ValueOf(b.fn).Pointer()
+		if prev, dup := seenPtrs[ptr]; dup {
+			t.Fatalf("duplicate field pointer for %q and %q", prev, b.name)
+		}
+		seenPtrs[ptr] = b.name
+	}
+	if !seenNames["accesskit_node_set_labelled_by"] || !seenNames["accesskit_node_set_described_by"] {
+		t.Fatal("missing labelled_by/described_by symbols in table()")
+	}
+}
+
+func TestBindingLabelledByDescribedBy(t *testing.T) {
+	lib := requireTestLibrary(t)
+	type idArray struct {
+		length uintptr
+		values *uint64
+	}
+	var (
+		nodeFree    func(uintptr)
+		labelledBy  func(uintptr) idArray
+		describedBy func(uintptr) idArray
+		readDesc    func(uintptr) *byte
+		freeString  func(*byte)
+	)
+	for _, b := range []symbolBinding{
+		{"accesskit_node_free", &nodeFree},
+		{"accesskit_node_labelled_by", &labelledBy},
+		{"accesskit_node_described_by", &describedBy},
+		{"accesskit_node_description", &readDesc},
+		{"accesskit_string_free", &freeString},
+	} {
+		if err := bindSymbol(lib.handle, b); err != nil {
+			t.Fatalf("bind %s: %v", b.name, err)
+		}
+	}
+	native := lib.common.makeNode(node{
+		role:        roleTextInput,
+		description: "Help text",
+		labelledBy:  []uint64{11, 22},
+		describedBy: []uint64{33},
+	})
+	defer nodeFree(native)
+	lblArr := labelledBy(native)
+	lblSlice := unsafe.Slice(lblArr.values, lblArr.length)
+	if len(lblSlice) != 2 || lblSlice[0] != 11 || lblSlice[1] != 22 {
+		t.Fatalf("labelled_by round-trip = %v, want [11 22]", lblSlice)
+	}
+	descArr := describedBy(native)
+	descSlice := unsafe.Slice(descArr.values, descArr.length)
+	if len(descSlice) != 1 || descSlice[0] != 33 {
+		t.Fatalf("described_by round-trip = %v, want [33]", descSlice)
+	}
+	dPtr := readDesc(native)
+	if dPtr == nil {
+		t.Fatal("described_by suppressed node.description")
+	}
+	defer freeString(dPtr)
+	if got := copyCString(dPtr); got != "Help text" {
+		t.Fatalf("node.description = %q, want Help text", got)
+	}
 }

@@ -16,6 +16,8 @@ type procedures struct {
 	nodeNew                                  func(role) uintptr
 	addAction                                func(uintptr, action)
 	setActiveDescendant                      func(uintptr, uint64)
+	setLabelledBy                            func(uintptr, uintptr, *uint64)
+	setDescribedBy                           func(uintptr, uintptr, *uint64)
 	setRowCount, setRowIndex, setColumnIndex func(uintptr, uintptr)
 	setColumnCount                           func(uintptr, uintptr)
 	setChildren                              func(uintptr, uintptr, *uint64)
@@ -77,6 +79,8 @@ func (p *procedures) table() []symbolBinding {
 		{"accesskit_node_add_action", &p.addAction},
 		{"accesskit_node_set_children", &p.setChildren},
 		{"accesskit_node_set_active_descendant", &p.setActiveDescendant},
+		{"accesskit_node_set_labelled_by", &p.setLabelledBy},
+		{"accesskit_node_set_described_by", &p.setDescribedBy},
 		{"accesskit_node_set_row_count", &p.setRowCount},
 		{"accesskit_node_set_column_count", &p.setColumnCount},
 		{"accesskit_node_set_row_index", &p.setRowIndex},
@@ -189,6 +193,14 @@ func (p *procedures) makeNode(n node) uintptr {
 	}
 	if n.activeDescendant != 0 {
 		p.setActiveDescendant(native, n.activeDescendant)
+	}
+	if len(n.labelledBy) != 0 {
+		p.setLabelledBy(native, uintptr(len(n.labelledBy)), unsafe.SliceData(n.labelledBy))
+	}
+	// Note: accesskit-c 0.23.2 consumer does not derive description() from described_by,
+	// so described_by is attached structurally and never suppresses node.description.
+	if len(n.describedBy) != 0 {
+		p.setDescribedBy(native, uintptr(len(n.describedBy)), unsafe.SliceData(n.describedBy))
 	}
 	if t := n.table; t != nil {
 		if t.rowCount != nil {

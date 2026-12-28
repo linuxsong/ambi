@@ -1623,7 +1623,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			t.win.async.cancelByOwner(n.id)
 		}
 	}
-	delete(t.sem.activeDescHosts, n.id)
+	delete(t.sem.relationHosts, n.id)
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {
 			t.layout.Remove(n.layoutID)

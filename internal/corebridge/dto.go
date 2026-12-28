@@ -287,6 +287,8 @@ type AccessibilityNode struct {
 	Live                    uint8
 	LiveAtomic              bool
 	ActiveDescendantID      string
+	LabelledBy              []string
+	DescribedBy             []string
 	Expanded                *bool
 	HasPopup                uint8
 	Level                   int

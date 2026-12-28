@@ -744,13 +744,27 @@ func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
 	return el
 }
 
-func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, ctx axCollectionCtx, prev axInfo, existed bool, info *axInfo, contentH float64) {
-	send(el, "setAccessibilityParent:", info.parent)
-	if (!existed && spec.title != "") || (existed && prev.title != spec.title) {
-		send(el, "setAccessibilityTitle:", nsNullableString(spec.title))
+func syncAXElementName(info *axInfo, wantTitle, wantDesc string) {
+	if info == nil {
+		return
 	}
-	if (!existed && spec.desc != "") || (existed && prev.desc != spec.desc) {
-		send(el, "setAccessibilityLabel:", nsNullableString(spec.desc))
+	if info.el == 0 {
+		return
+	}
+	if info.titleUI.appliedTitle != wantTitle {
+		send(info.el, "setAccessibilityTitle:", nsNullableString(wantTitle))
+		info.titleUI.appliedTitle = wantTitle
+	}
+	if info.titleUI.appliedDesc != wantDesc {
+		send(info.el, "setAccessibilityLabel:", nsNullableString(wantDesc))
+		info.titleUI.appliedDesc = wantDesc
+	}
+}
+
+func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, ctx axCollectionCtx, prev axInfo, existed bool, info *axInfo, contentH float64, manageTitleUI bool) {
+	send(el, "setAccessibilityParent:", info.parent)
+	if !manageTitleUI {
+		syncAXElementName(info, spec.title, spec.desc)
 	}
 	if (!existed && n.Description != "") || (existed && prev.help != n.Description) {
 		send(el, "setAccessibilityHelp:", nsNullableString(n.Description))

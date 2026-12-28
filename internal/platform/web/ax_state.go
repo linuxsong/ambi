@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -85,6 +86,7 @@ type axRenderSpec struct {
 	role               string
 	tag                string // "div" or "input"
 	text               string
+	textTruncated      bool
 	scroller           bool
 	proxyActiveDescID  string
 	focusable          bool
@@ -144,6 +146,7 @@ type axEntry struct {
 	rangeValue           float64
 	text                 string
 	attrs                map[string]string
+	rel                  axRelState
 	actionFP             axActionFP
 	actionEpoch          uint32
 	gen                  uint64
@@ -153,6 +156,22 @@ type axEntry struct {
 	subtreeFocusID       uint32
 	subtreeModalID       uint32
 	lastSentSig          string
+}
+
+type axRelState struct {
+	// Input snapshot written strictly by applyEntrySpec (immutable during post-pass):
+	labelledBySemanticIDs  []string
+	describedBySemanticIDs []string
+	rawLabel               string
+	rawDesc                string
+	labelFromRelation      bool // exact copy of AXNode.LabelFromRelation (NEVER cleared for statictext/text)
+	descFromRelation       bool
+	textTruncated          bool
+	hasDOMChildren         bool // exact copy of len(childIDs) > 0
+
+	// Resolved DOM ID output written EXCLUSIVELY by resolveLabelDescRelations (PS1 == 0):
+	labelledByIDs  []uint32
+	describedByIDs []uint32
 }
 
 type axPatchUpsert struct {
@@ -176,6 +195,8 @@ type axPatchUpsert struct {
 	ownsIDs          []uint32
 	controlsIDs      []uint32
 	activeDescID     uint32
+	labelledByIDs    []uint32
+	describedByIDs   []uint32
 }
 
 type axPatch struct {
@@ -202,6 +223,7 @@ type webAXState struct {
 	byID                   map[uint32]*axEntry
 	bySemanticID           map[string]*axEntry
 	activeDescOwners       map[uint32]struct{}
+	relationOwners         map[uint32]struct{}
 	nextNodeID             uint32
 	patchSeq               uint64
 	textBridgeLinkSeq      uint64
@@ -219,6 +241,7 @@ func (s *webAXState) ensureMaps() {
 		s.byID = make(map[uint32]*axEntry)
 		s.bySemanticID = make(map[string]*axEntry)
 		s.activeDescOwners = make(map[uint32]struct{})
+		s.relationOwners = make(map[uint32]struct{})
 	}
 }
 
@@ -227,6 +250,7 @@ func (s *webAXState) clearTree() {
 	s.byID = nil
 	s.bySemanticID = nil
 	s.activeDescOwners = nil
+	s.relationOwners = nil
 	s.focusNodeID = 0
 	s.modalNodeID = 0
 	s.lastSentFocusID = 0
@@ -829,7 +853,9 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 	}
 
 	applyTextAndLabelAttrs(&spec, n, role, roleDesc, nc.hasChildren)
-	spec.text = truncateUTF8Bytes(spec.text, MaxAXValueBytes)
+	rawText := spec.text
+	spec.text = truncateUTF8Bytes(rawText, MaxAXValueBytes)
+	spec.textTruncated = spec.text != rawText
 	applyStateAttrs(&spec, n, role, nc, readOnly)
 	applyCollectionAttrs(&spec, n, role, nc)
 
@@ -1017,6 +1043,10 @@ func computeEntrySig(e *axEntry) string {
 	b.WriteString(formatUintSlice(e.ownsIDs))
 	b.WriteByte('|')
 	b.WriteString(formatUintSlice(e.controlsIDs))
+	b.WriteByte('|')
+	b.WriteString(formatUintSlice(e.rel.labelledByIDs))
+	b.WriteByte('|')
+	b.WriteString(formatUintSlice(e.rel.describedByIDs))
 	if len(e.attrs) > 0 {
 		keys := make([]string, 0, len(e.attrs))
 		for k := range e.attrs {
@@ -1563,6 +1593,28 @@ func (s *webAXState) applyEntrySpec(
 	e.rangeValue = spec.rangeValue
 	e.text = spec.text
 	e.attrs = spec.attrs
+	e.rel.rawLabel = n.Label
+	e.rel.rawDesc = n.Description
+	e.rel.labelFromRelation = n.LabelFromRelation
+	e.rel.descFromRelation = n.DescFromRelation
+	e.rel.textTruncated = spec.textTruncated
+	e.rel.hasDOMChildren = len(childIDs) > 0
+
+	wantLabelRel := wantsWebNativeLabelledBy(n, spec.role)
+	wantDescRel := wantsWebNativeDescribedBy(n, spec.role)
+	if wantLabelRel {
+		e.rel.labelledBySemanticIDs = slices.Clone(n.LabelledByIDs)
+	} else {
+		e.rel.labelledBySemanticIDs = nil
+	}
+	if wantDescRel {
+		e.rel.describedBySemanticIDs = slices.Clone(n.DescribedByIDs)
+	} else {
+		e.rel.describedBySemanticIDs = nil
+	}
+	if wantLabelRel || wantDescRel {
+		s.relationOwners[e.id] = struct{}{}
+	}
 	e.actionFP = spec.actionFP
 	e.gen = ws.gen
 	e.skippedAtGen = 0
@@ -1684,6 +1736,28 @@ func collectActiveDescTargetSets(root, activeModal *platform.AXNode) (allTargets
 			}
 		} else {
 			recordProxyActiveDesc(n, nowInModal, allTargets, highTargets, highProxyOwners)
+		}
+		if n.LabelFromRelation {
+			for _, sid := range n.LabelledByIDs {
+				if sid == "" {
+					continue
+				}
+				allTargets[sid] = struct{}{}
+				if n.Focused || nowInModal {
+					highTargets[sid] = struct{}{}
+				}
+			}
+		}
+		if n.DescFromRelation {
+			for _, sid := range n.DescribedByIDs {
+				if sid == "" {
+					continue
+				}
+				allTargets[sid] = struct{}{}
+				if n.Focused || nowInModal {
+					highTargets[sid] = struct{}{}
+				}
+			}
 		}
 		for _, c := range n.Children {
 			walk(c, depth+1, nowInModal)
@@ -1903,11 +1977,13 @@ func (s *webAXState) finalizePatch(rootID uint32, ws *axWalkState, fullReset boo
 			delete(s.bySemanticID, e.semanticID)
 		}
 		delete(s.activeDescOwners, id)
+		delete(s.relationOwners, id)
 	}
 	if promoBySem != nil {
 		s.promoteDuplicateEntries(promoBySem)
 	}
 	relDirty := s.resolveActiveDescendants(ws.gen)
+	relDirty = s.resolveLabelDescRelations(ws.gen, relDirty)
 
 	var upserts []axPatchUpsert
 	upsertVisited := make(map[uint32]struct{}, len(s.byID))
@@ -1953,29 +2029,31 @@ func (s *webAXState) collectUpserts(nodeID uint32, gen uint64, fullReset bool, r
 		attrsCopy := make(map[string]string, len(e.attrs))
 		maps.Copy(attrsCopy, e.attrs)
 		*out = append(*out, axPatchUpsert{
-			id:            e.id,
-			parentID:      e.parentID,
-			tag:           e.tag,
-			role:          e.role,
-			text:          e.text,
-			scroller:      e.scroller,
-			actionEpoch:   e.actionEpoch,
-			winX:          e.winX,
-			winY:          e.winY,
-			w:             e.w,
-			h:             e.h,
-			focusable:     e.focusable,
-			disabled:      e.disabled,
-			isModal:       e.isModal,
-			useRangeInput: e.useRangeInput,
-			rangeMin:      e.rangeMin,
-			rangeMax:      e.rangeMax,
-			rangeValue:    e.rangeValue,
-			attrs:         attrsCopy,
-			childIDs:      slices.Clone(e.childIDs),
-			ownsIDs:       slices.Clone(e.ownsIDs),
-			controlsIDs:   slices.Clone(e.controlsIDs),
-			activeDescID:  e.activeDescNodeID,
+			id:             e.id,
+			parentID:       e.parentID,
+			tag:            e.tag,
+			role:           e.role,
+			text:           e.text,
+			scroller:       e.scroller,
+			actionEpoch:    e.actionEpoch,
+			winX:           e.winX,
+			winY:           e.winY,
+			w:              e.w,
+			h:              e.h,
+			focusable:      e.focusable,
+			disabled:       e.disabled,
+			isModal:        e.isModal,
+			useRangeInput:  e.useRangeInput,
+			rangeMin:       e.rangeMin,
+			rangeMax:       e.rangeMax,
+			rangeValue:     e.rangeValue,
+			attrs:          attrsCopy,
+			childIDs:       slices.Clone(e.childIDs),
+			ownsIDs:        slices.Clone(e.ownsIDs),
+			controlsIDs:    slices.Clone(e.controlsIDs),
+			activeDescID:   e.activeDescNodeID,
+			labelledByIDs:  slices.Clone(e.rel.labelledByIDs),
+			describedByIDs: slices.Clone(e.rel.describedByIDs),
 		})
 	}
 	for _, cid := range e.childIDs {
@@ -2136,4 +2214,314 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		end--
 	}
 	return s[:end]
+}
+
+// isWebNamingProhibitedRole reports whether the projected ARIA role cannot
+// receive an author-supplied accessible name (W3C ARIA 1.2 naming prohibited,
+// unmapped/generic empty role, and presentational roles; closing Codex P2-1).
+func isWebNamingProhibitedRole(role string) bool {
+	switch role {
+	case "", "none", "presentation", "generic", "paragraph", "code", "blockquote":
+		return true
+	default:
+		return false
+	}
+}
+
+func wantsWebNativeLabelledBy(n *platform.AXNode, role string) bool {
+	if isWebNamingProhibitedRole(role) {
+		return false
+	}
+	if n.Role == "statictext" || n.Role == "text" {
+		return false
+	}
+	if !n.LabelFromRelation {
+		return false
+	}
+	return len(n.LabelledByIDs) > 0
+}
+
+func wantsWebNativeDescribedBy(n *platform.AXNode, role string) bool {
+	if role == "none" {
+		return false
+	}
+	if !n.DescFromRelation {
+		return false
+	}
+	return len(n.DescribedByIDs) > 0
+}
+
+func setEntryAttrIfNonEmpty(e *axEntry, key, val string) {
+	if val == "" {
+		delete(e.attrs, key)
+		return
+	}
+	if e.attrs == nil {
+		e.attrs = make(map[string]string)
+	}
+	e.attrs[key] = val
+}
+
+func isAccNameWhitespaceNormalized(s string) bool {
+	if s == "" {
+		return false
+	}
+	prevSpace := true
+	for _, r := range s {
+		if r == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		if unicode.IsSpace(r) {
+			return false
+		}
+		prevSpace = false
+	}
+	return !prevSpace
+}
+
+func isWebContentRelationTarget(target *axEntry) bool {
+	switch target.role {
+	case "paragraph", "code", "blockquote", "group", "listitem":
+		return true
+	case "":
+		return target.origRole == "group"
+	default:
+		return false
+	}
+}
+
+// isWebContentWrapperDescendant positively allowlists transparent containers
+// by origRole (matching Core collectText) and rejects unmapped semantic
+// boundaries such as RoleTooltip even when projected role == "" (Codex P2-3).
+func isWebContentWrapperDescendant(ch *axEntry) bool {
+	if ch.role != "" && ch.role != "none" && ch.role != "group" {
+		return false
+	}
+	switch ch.origRole {
+	case "", "group", "scrollarea":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *webAXState) collectWebSubtreeLeafText(ch *axEntry) (string, bool, bool) {
+	isLeafText := (ch.origRole == "statictext" || ch.origRole == "text") && ch.role != "none" && !ch.rel.hasDOMChildren
+	if !isLeafText {
+		return "", false, false
+	}
+	if ch.text == "" {
+		return "", true, true
+	}
+	if ch.text != ch.rel.rawLabel {
+		return "", true, false
+	}
+	if !isAccNameWhitespaceNormalized(ch.text) {
+		return "", true, false
+	}
+	return ch.text, true, true
+}
+
+func (s *webAXState) walkWebContentChild(ch *axEntry, gen uint64, parts *[]string) bool {
+	if ch == nil || ch.gen != gen || !ch.subtreeComplete || ch.rel.textTruncated || ch.rel.labelFromRelation {
+		return false
+	}
+	if txt, handled, ok := s.collectWebSubtreeLeafText(ch); handled {
+		if !ok {
+			return false
+		}
+		if txt != "" {
+			*parts = append(*parts, txt)
+		}
+		return true
+	}
+	if len(ch.ownsIDs) > 0 || !isWebContentWrapperDescendant(ch) {
+		return false
+	}
+	if ch.attrs["aria-label"] != "" || ch.attrs["aria-live"] != "" {
+		return false
+	}
+	return s.walkWebContentIDs(ch.childIDs, gen, parts)
+}
+
+func (s *webAXState) walkWebContentIDs(ids []uint32, gen uint64, parts *[]string) bool {
+	for _, id := range ids {
+		if !s.walkWebContentChild(s.byID[id], gen, parts) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *webAXState) collectWebTargetSubtreeText(target *axEntry, gen uint64) (string, bool) {
+	if !target.subtreeComplete {
+		return "", false
+	}
+	if len(target.ownsIDs) > 0 {
+		return "", false
+	}
+	if len(target.childIDs) == 0 {
+		return "", false
+	}
+	var parts []string
+	if !s.walkWebContentIDs(target.childIDs, gen, &parts) {
+		return "", false
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	if len(parts) == 1 {
+		return parts[0], true
+	}
+	return strings.Join(parts, " "), true
+}
+
+func (s *webAXState) webTargetDirectText(target *axEntry, gen uint64) (string, bool) {
+	if target.role == "none" {
+		return "", false
+	}
+	if target.rel.labelFromRelation {
+		return "", false
+	}
+	if target.rel.textTruncated {
+		return "", false
+	}
+	switch target.origRole {
+	case "statictext", "text":
+		if target.rel.hasDOMChildren {
+			return "", false
+		}
+		if target.text == "" {
+			return "", false
+		}
+		if target.text != target.rel.rawLabel {
+			return "", false
+		}
+		if !isAccNameWhitespaceNormalized(target.text) {
+			return "", false
+		}
+		return target.text, true
+	}
+	if target.useRangeInput {
+		return "", false
+	}
+	if target.source != nil && isRangeARIARole(target.role, target.source) {
+		return "", false
+	}
+	if target.rel.rawLabel == "" {
+		if !isWebContentRelationTarget(target) {
+			return "", false
+		}
+		return s.collectWebTargetSubtreeText(target, gen)
+	}
+	if !isAccNameWhitespaceNormalized(target.rel.rawLabel) {
+		return "", false
+	}
+	if target.attrs["aria-label"] != target.rel.rawLabel {
+		return "", false
+	}
+	if isWebNamingProhibitedRole(target.role) {
+		return "", false
+	}
+	switch target.role {
+	case "textbox", "searchbox", "combobox", "listbox", "slider", "spinbutton", "separator":
+		return "", false
+	}
+	return target.rel.rawLabel, true
+}
+
+func (s *webAXState) resolveWebRelationList(owner *axEntry, semanticIDs []string, expectedText string, gen uint64) ([]uint32, bool) {
+	domIDs := make([]uint32, 0, len(semanticIDs))
+	parts := make([]string, 0, len(semanticIDs))
+	for _, sid := range semanticIDs {
+		if sid == "" {
+			return nil, false
+		}
+		target := s.bySemanticID[sid]
+		if target == nil || target.gen != gen || target.id == owner.id {
+			return nil, false
+		}
+		txt, ok := s.webTargetDirectText(target, gen)
+		if !ok {
+			return nil, false
+		}
+		if slices.Contains(domIDs, target.id) {
+			return nil, false
+		}
+		domIDs = append(domIDs, target.id)
+		if txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	if len(domIDs) == 0 {
+		return nil, false
+	}
+	joined := ""
+	if len(parts) == 1 {
+		joined = parts[0]
+	} else if len(parts) > 1 {
+		joined = strings.Join(parts, " ")
+	}
+	if joined != expectedText {
+		return nil, false
+	}
+	return domIDs, true
+}
+
+func (s *webAXState) resolveLabelDescRelations(gen uint64, relDirty map[uint32]struct{}) map[uint32]struct{} {
+	for ownerID := range s.relationOwners {
+		owner := s.byID[ownerID]
+		if owner == nil || owner.gen != gen {
+			delete(s.relationOwners, ownerID)
+			continue
+		}
+		prevLbl := owner.rel.labelledByIDs
+		prevDesc := owner.rel.describedByIDs
+		prevAriaLabel := owner.attrs["aria-label"]
+		prevAriaDesc := owner.attrs["aria-description"]
+
+		if len(owner.rel.labelledBySemanticIDs) > 0 {
+			if domIDs, ok := s.resolveWebRelationList(owner, owner.rel.labelledBySemanticIDs, owner.rel.rawLabel, gen); ok {
+				owner.rel.labelledByIDs = domIDs
+				delete(owner.attrs, "aria-label")
+			} else {
+				owner.rel.labelledByIDs = nil
+				setEntryAttrIfNonEmpty(owner, "aria-label", owner.rel.rawLabel)
+			}
+		} else {
+			owner.rel.labelledByIDs = nil
+		}
+
+		if len(owner.rel.describedBySemanticIDs) > 0 {
+			if domIDs, ok := s.resolveWebRelationList(owner, owner.rel.describedBySemanticIDs, owner.rel.rawDesc, gen); ok {
+				owner.rel.describedByIDs = domIDs
+				delete(owner.attrs, "aria-description")
+			} else {
+				owner.rel.describedByIDs = nil
+				setEntryAttrIfNonEmpty(owner, "aria-description", owner.rel.rawDesc)
+			}
+		} else {
+			owner.rel.describedByIDs = nil
+		}
+
+		if len(owner.rel.labelledBySemanticIDs) == 0 && len(owner.rel.describedBySemanticIDs) == 0 {
+			delete(s.relationOwners, ownerID)
+		}
+
+		changed := !slices.Equal(prevLbl, owner.rel.labelledByIDs) ||
+			!slices.Equal(prevDesc, owner.rel.describedByIDs) ||
+			prevAriaLabel != owner.attrs["aria-label"] ||
+			prevAriaDesc != owner.attrs["aria-description"]
+		if changed {
+			if relDirty == nil {
+				relDirty = make(map[uint32]struct{})
+			}
+			s.markAncestorsDirty(relDirty, owner.id)
+		}
+	}
+	return relDirty
 }

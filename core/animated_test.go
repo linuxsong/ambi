@@ -2,8 +2,10 @@ package core
 
 import (
 	"math"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -664,8 +666,8 @@ func TestAnimatedOnSettled4StateMachineAndResolveOwner(t *testing.T) {
 		// Unmount owning component -> cancelInternalByOwner invokes fn(nil) clearing settle state cleanly.
 		show.Set(false)
 		hc.Settle()
-		if a.settle != settleNone || a.settleWin != nil {
-			t.Fatalf("unmount bidirectional cancel failed: state=%v win=%v", a.settle, a.settleWin)
+		if a.settle != settleNone || a.settleWin.Value() != nil {
+			t.Fatalf("unmount bidirectional cancel failed: state=%v win=%v", a.settle, a.settleWin.Value())
 		}
 		hc.Advance(300 * time.Millisecond)
 		if settled != 0 {
@@ -700,8 +702,118 @@ func TestAnimatedOnSettled4StateMachineAndResolveOwner(t *testing.T) {
 			aClose.AnimateTo(cx, 12, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
 		})
 		hcClose.Close()
-		if aClose.settle != settleNone || aClose.settleWin != nil {
-			t.Fatalf("closeAll bidirectional cancel failed: state=%v win=%v", aClose.settle, aClose.settleWin)
+		if aClose.settle != settleNone || aClose.settleWin.Value() != nil {
+			t.Fatalf("closeAll bidirectional cancel failed: state=%v win=%v", aClose.settle, aClose.settleWin.Value())
+		}
+
+		// Never calling OnSettled must NOT pin a closed *Window; calling OnSettled afterward self-clears.
+		var aNever Animated[float32]
+		var neverWinWeak weak.Pointer[Window]
+		func() {
+			hcTmp := newHeadlessCore(corebridge.HeadlessConfig{Root: Div(), ManualClock: true})
+			hcTmp.Settle()
+			neverWinWeak = weak.Make(hcTmp.win)
+			hcTmp.win.Run(func(cx *Cx) {
+				aNever.AnimateTo(cx, 50, Timing{}.Ease(Linear).Duration(200*time.Millisecond))
+			})
+			hcTmp.Close()
+		}()
+		for range 20 {
+			runtime.GC()
+			if neverWinWeak.Value() == nil {
+				break
+			}
+		}
+		if neverWinWeak.Value() != nil {
+			t.Fatal("Animated without OnSettled must not strongly pin closed *Window")
+		}
+		aNever.OnSettled(func(*Cx) { settled++ })
+		if aNever.settle != settleNone || aNever.settleOwner != 0 || aNever.settleKey != 0 || aNever.settleWin.Value() != nil {
+			t.Fatalf("OnSettled on GC'd/closed window must self-clear: state=%v owner=%d key=%d win=%v",
+				aNever.settle, aNever.settleOwner, aNever.settleKey, aNever.settleWin.Value())
+		}
+
+		// OnSettled(fn) -> OnSettled(nil) allows re-attaching while window is live, and does not pin after close.
+		var aNilReattach Animated[float32]
+		reattachCalls := 0
+		hc2.win.Run(func(cx *Cx) {
+			aNilReattach.AnimateTo(cx, 10, Timing{}.Ease(Linear).Duration(60*time.Millisecond)).
+				OnSettled(func(*Cx) { settled++ })
+			aNilReattach.OnSettled(nil)
+			aNilReattach.OnSettled(func(*Cx) { reattachCalls++ })
+		})
+		hc2.Advance(60 * time.Millisecond)
+		if reattachCalls != 1 {
+			t.Fatalf("OnSettled(nil) then re-attach on live window calls = %d, want 1", reattachCalls)
+		}
+
+		// Interrupting a scheduled OnSettled animation with Set() cancels the live internal timer via weak pointer.
+		var aCancelLive Animated[float32]
+		cancelLiveCalls := 0
+		hc2.win.Run(func(cx *Cx) {
+			aCancelLive.AnimateTo(cx, 88, Timing{}.Ease(Linear).Duration(100*time.Millisecond)).
+				OnSettled(func(*Cx) { cancelLiveCalls++ })
+			aCancelLive.Set(0)
+		})
+		hc2.Advance(150 * time.Millisecond)
+		if cancelLiveCalls != 0 || aCancelLive.settle != settleNone || aCancelLive.settleGen != 0 {
+			t.Fatalf("Set() must cancel scheduled OnSettled timer: calls=%d state=%v gen=%d",
+				cancelLiveCalls, aCancelLive.settle, aCancelLive.settleGen)
+		}
+
+		var aNilClose Animated[float32]
+		var nilCloseWinWeak weak.Pointer[Window]
+		func() {
+			hcTmp := newHeadlessCore(corebridge.HeadlessConfig{Root: Div(), ManualClock: true})
+			hcTmp.Settle()
+			nilCloseWinWeak = weak.Make(hcTmp.win)
+			hcTmp.win.Run(func(cx *Cx) {
+				aNilClose.AnimateTo(cx, 77, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).
+					OnSettled(func(*Cx) { settled++ })
+				aNilClose.OnSettled(nil)
+			})
+			hcTmp.Close()
+		}()
+		for range 20 {
+			runtime.GC()
+			if nilCloseWinWeak.Value() == nil {
+				break
+			}
+		}
+		if nilCloseWinWeak.Value() != nil {
+			t.Fatal("Animated after OnSettled(nil) must not strongly pin closed *Window")
+		}
+		aNilClose.OnSettled(func(*Cx) { settled++ })
+		if aNilClose.settle != settleNone || aNilClose.settleOwner != 0 || aNilClose.settleKey != 0 {
+			t.Fatalf("OnSettled after nil+close must self-clear: state=%v owner=%d key=%d",
+				aNilClose.settle, aNilClose.settleOwner, aNilClose.settleKey)
+		}
+
+		// Unmounted owner without prior OnSettled self-clears via liveSettleWindow owner liveness check.
+		var aDeadOwner Animated[float32]
+		showOwner := NewState(true)
+		hcOwner := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if !showOwner.Get(cx) {
+				return Div()
+			}
+			return Mount(func(*InitContext) *animTestComp {
+				return &animTestComp{
+					build: func(ccx *Cx) Element {
+						aDeadOwner.AnimateTo(ccx, 42, Timing{}.Ease(Linear).Duration(200*time.Millisecond))
+						return Div()
+					},
+				}
+			})
+		}), false)
+		hcOwner.Settle()
+		showOwner.Set(false)
+		hcOwner.Settle()
+		hcOwner.win.Run(func(*Cx) {
+			aDeadOwner.OnSettled(func(*Cx) { settled++ })
+		})
+		if aDeadOwner.settle != settleNone || aDeadOwner.settleOwner != 0 || aDeadOwner.settleKey != 0 {
+			t.Fatalf("OnSettled on unmounted owner must self-clear: state=%v owner=%d key=%d",
+				aDeadOwner.settle, aDeadOwner.settleOwner, aDeadOwner.settleKey)
 		}
 	})
 }

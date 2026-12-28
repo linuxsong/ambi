@@ -21,8 +21,10 @@ type presentedStylePrev struct {
 }
 
 // presentedStyleState splits presented style authority into two explicit tiers:
-//   - Layer A (durable across raw-panic frames): pendingSync
-//   - Layer B (frame-transactional, rolled back via styleFrameTx): appTheme, prevMap
+//   - Layer A (durable across skipPaint and raw-panic frames): pendingSync, and prevMap
+//     which preserves pre-frame presented style snapshots under Plan A until consumed
+//     and cleared by the next successful non-skipPaint PONR Step B.4.
+//   - Layer B (published only at PONR Step B.4): appTheme.
 type presentedStyleState struct {
 	appTheme    *Theme
 	prevMap     map[NodeID]presentedStylePrev
@@ -80,36 +82,13 @@ type ovAnimOp struct {
 	delayAt   time.Time
 }
 
-// overlayPublishTx defers deactivated overlay unmounts/clearDeps and tree.anim
-// mutations until PONR Step B.5 (strictly after B.4 finalizePresentedStyleTx).
-// Per ADR-127:20, live overlay subtrees created in Phase 3c remain Layer-1 in-place.
+// overlayPublishTx stages overlay tree.anim updates until PONR Step B.5.
+// Build-sub dep clears and detached child stageSubtreeUnmount execute eagerly in place
+// because Plan A (ADR-127:20) never rewinds live tree topology and eager flagging prevents
+// same-frame restart GlobalKey/buildSub resurrection races.
 type overlayPublishTx struct {
-	active               bool
-	deferredUnmountRoots []*RenderNode
-	deferredClearSubs    []*nodeSubscriber
-	deferredAnimOps      []ovAnimOp
-}
-
-func (tx *overlayPublishTx) deferOverlayUnmount(roots []*RenderNode) bool {
-	if tx == nil || !tx.active {
-		return false
-	}
-	for _, r := range roots {
-		if r != nil {
-			tx.deferredUnmountRoots = append(tx.deferredUnmountRoots, r)
-		}
-	}
-	return true
-}
-
-func (tx *overlayPublishTx) deferOverlayClearSub(sub *nodeSubscriber) bool {
-	if tx == nil || !tx.active {
-		return false
-	}
-	if sub != nil {
-		tx.deferredClearSubs = append(tx.deferredClearSubs, sub)
-	}
-	return true
+	active          bool
+	deferredAnimOps []ovAnimOp
 }
 
 func (tx *overlayPublishTx) deferOverlayAnimClear(id NodeID) bool {
@@ -148,10 +127,6 @@ func (p *framePipeline) resetOverlayPublishTx() {
 	}
 	ov := &p.overlayTx
 	ov.active = false
-	clear(ov.deferredUnmountRoots)
-	ov.deferredUnmountRoots = ov.deferredUnmountRoots[:0]
-	clear(ov.deferredClearSubs)
-	ov.deferredClearSubs = ov.deferredClearSubs[:0]
 	clear(ov.deferredAnimOps)
 	ov.deferredAnimOps = ov.deferredAnimOps[:0]
 }
@@ -162,11 +137,6 @@ func (p *framePipeline) commitOverlayTx() {
 		return
 	}
 	ov := &p.overlayTx
-	for _, sub := range ov.deferredClearSubs {
-		if sub != nil {
-			sub.clearDeps()
-		}
-	}
 	if p.tree != nil && p.tree.canRecordAnimState() {
 		for _, op := range ov.deferredAnimOps {
 			if op.clearNode {
@@ -177,23 +147,15 @@ func (p *framePipeline) commitOverlayTx() {
 			p.tree.anim.setDelayWake(op.id, delaySlotReconcile, op.delayAt)
 		}
 	}
-	if len(ov.deferredUnmountRoots) > 0 {
-		p.stageSubtreeUnmount(ov.deferredUnmountRoots)
-	}
 }
 
-// rollbackOverlayPublishTx discards staged tree.anim writes while safely
-// finalizing already-detached overlay children so they do not leak in the arena.
+// rollbackOverlayPublishTx discards staged tree.anim writes and marks affected
+// live overlay hosts dirty so the next recovery frame recomputes their anim state.
 func (p *framePipeline) rollbackOverlayPublishTx() {
 	if p == nil || !p.overlayTx.active {
 		return
 	}
 	ov := &p.overlayTx
-	for _, sub := range ov.deferredClearSubs {
-		if sub != nil {
-			sub.clearDeps()
-		}
-	}
 	if p.tree != nil {
 		for _, op := range ov.deferredAnimOps {
 			if ovNode := p.tree.arena.resolve(op.id); ovNode != nil && ovNode.flags&flagDead == 0 {
@@ -203,9 +165,6 @@ func (p *framePipeline) rollbackOverlayPublishTx() {
 				p.tree.markOverlaySubDirty(ovNode)
 			}
 		}
-	}
-	if len(ov.deferredUnmountRoots) > 0 {
-		p.stageSubtreeUnmount(ov.deferredUnmountRoots)
 	}
 	p.resetOverlayPublishTx()
 }
@@ -247,10 +206,15 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 	d.lastStateFlags = s.lastStateFlags
 }
 
+const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
+
 type dynStyleTxEntry struct {
 	node             *RenderNode
 	hadDyn           bool
 	prevSnap         dynStyleValueSnapshot
+	prevOpacity      float32
+	prevHotFlags     nodeFlags
+	prevLayoutDir    LayoutDirection
 	hasTarget        bool
 	targetResolved   resolvedStyle
 	targetHasRawText bool
@@ -334,27 +298,39 @@ func (p *framePipeline) clearStyleAnimTx() {
 	}
 }
 
+func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
+	n := e.node
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if e.hadDyn {
+		if n.cold != nil && n.cold.dynStyle != nil {
+			dyn := n.cold.dynStyle
+			applyDynStyleValues(dyn, e.prevSnap)
+			if dyn.paintSub != nil {
+				dyn.paintSub.state = computedDirty
+			}
+		}
+	} else if n.cold != nil && n.cold.dynStyle != nil {
+		if liveSub := n.cold.dynStyle.paintSub; liveSub != nil {
+			liveSub.clearDeps()
+		}
+		n.cold.dynStyle = nil
+	}
+	n.opacity = e.prevOpacity
+	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
+	n.setEffectiveLayoutDir(e.prevLayoutDir)
+	rs, _ := n.effectiveResolvedStyle()
+	p.syncNodeScrollableStyle(n, rs)
+}
+
 func (p *framePipeline) rollbackStyleAnimTx() {
 	if p == nil || !p.styleTx.active {
 		return
 	}
 	tx := &p.styleTx
 	for i := range tx.dynEntries {
-		e := &tx.dynEntries[i]
-		if e.node == nil || e.node.flags&flagDead != 0 {
-			continue
-		}
-		if e.hadDyn {
-			if e.node.cold != nil && e.node.cold.dynStyle != nil {
-				applyDynStyleValues(e.node.cold.dynStyle, e.prevSnap)
-			}
-		} else if e.node.cold != nil && e.node.cold.dynStyle != nil {
-			liveSub := e.node.cold.dynStyle.paintSub
-			if liveSub != nil {
-				liveSub.clearDeps()
-			}
-			e.node.cold.dynStyle = nil
-		}
+		p.restoreRolledBackDynEntry(&tx.dynEntries[i])
 	}
 	if p.tree != nil {
 		for i := range tx.dynEntries {
@@ -369,6 +345,7 @@ func (p *framePipeline) rollbackStyleAnimTx() {
 		}
 		for _, n := range tx.themeShells {
 			if n != nil && n.flags&flagDead == 0 {
+				n.addInhDirtyMask(inhTheme)
 				p.tree.markDirty(n, dirtyStyle)
 			}
 		}
@@ -377,8 +354,10 @@ func (p *framePipeline) rollbackStyleAnimTx() {
 				p.tree.markDirty(n, dirtyStyle)
 			}
 		}
+		// Always arm durable pendingSync on rollback so the next successful non-skipPaint
+		// frame runs B.4 syncTreePresentedState to sweep stale theme shells and flags.
+		p.tree.presented.pendingSync = true
 	}
-	// Note: NEVER clear durable p.tree.presented.pendingSync on rollback.
 	p.clearStyleAnimTx()
 }
 
@@ -392,7 +371,12 @@ func (tx *styleFrameTx) ensureDynEntry(n *RenderNode) *dynStyleTxEntry {
 	if tx.dynIndex == nil {
 		tx.dynIndex = make(map[NodeID]int, 8)
 	}
-	e := dynStyleTxEntry{node: n}
+	e := dynStyleTxEntry{
+		node:          n,
+		prevOpacity:   n.opacity,
+		prevHotFlags:  n.flags & styleRollbackHotFlags,
+		prevLayoutDir: n.effectiveLayoutDir(),
+	}
 	if n.cold != nil && n.cold.dynStyle != nil {
 		e.hadDyn = true
 		e.prevSnap = snapshotDynStyleValues(n.cold.dynStyle)
@@ -527,6 +511,48 @@ func prevNodeEffectiveRawTextColor(t *treeStore, n *RenderNode, parentPrevText C
 	return parentPrevText
 }
 
+func declaredNodeRawTextColor(p *RenderNode) (Color, bool) {
+	var rs *resolvedStyle
+	var scratch resolvedStyle
+	if p.declaredStyle.spec != nil {
+		rs = &p.declaredStyle.spec.core
+	} else if p.cold != nil && p.cold.styleChain.s0 != nil {
+		if p.cold.styleChain.s1 == nil && p.cold.styleChain.more == nil {
+			rs = &p.cold.styleChain.s0.core
+		} else {
+			p.cold.styleChain.foldCore(&scratch)
+			rs = &scratch
+		}
+	}
+	if rs != nil && rs.set[0]&sTextColor != 0 {
+		return rs.rawTextColor(), true
+	}
+	return Color{}, false
+}
+
+func nodePresentedRawTextColor(t *treeStore, p *RenderNode) (Color, bool) {
+	if t != nil {
+		if prev, ok := t.presented.prevMap[p.id]; ok {
+			if prev.hasRawText {
+				return prev.rawText, true
+			}
+			return prev.effInheritedText, true
+		}
+		if t.styleTx != nil && t.styleTx.active {
+			if idx, ok := t.styleTx.dynIndex[p.id]; ok {
+				e := &t.styleTx.dynEntries[idx]
+				if e.hadDyn && e.prevSnap.hasResolved {
+					return e.prevSnap.lastRawTextColor, e.prevSnap.hasRawTextColor
+				}
+				return declaredNodeRawTextColor(p)
+			}
+		}
+	}
+	var scratch resolvedStyle
+	_, hasRaw, raw := snapshotNodePrevStyle(p, &scratch)
+	return raw, hasRaw
+}
+
 func nodePresentedInheritedRawTextColor(t *treeStore, n *RenderNode) Color {
 	if n == nil {
 		return ColorText
@@ -538,17 +564,7 @@ func nodePresentedInheritedRawTextColor(t *treeStore, n *RenderNode) Color {
 			}
 			return ColorText
 		}
-		if t != nil {
-			if prev, ok := t.presented.prevMap[p.id]; ok {
-				if prev.hasRawText {
-					return prev.rawText
-				}
-				return prev.effInheritedText
-			}
-		}
-		var scratch resolvedStyle
-		_, hasRaw, raw := snapshotNodePrevStyle(p, &scratch)
-		if hasRaw {
+		if raw, ok := nodePresentedRawTextColor(t, p); ok {
 			return raw
 		}
 	}
@@ -945,10 +961,20 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 	if p == nil || p.tree == nil {
 		return
 	}
-	p.tree.presented.pendingSync = true
+	t := p.tree
+	t.presented.pendingSync = true
 	for i := range p.styleTx.animEntries {
 		if n := p.styleTx.animEntries[i].node; n != nil && n.flags&flagDead == 0 {
-			p.tree.markDirty(n, dirtyStyle)
+			t.markDirty(n, dirtyStyle)
+		}
+	}
+	if !t.canRecordAnimState() {
+		return
+	}
+	for id, pe := range p.styleTx.paintAnimPool {
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			t.anim.setPaintMoving(id, pe.moving)
+			t.anim.setDelayWake(id, delaySlotPaint, pe.delayAt)
 		}
 	}
 }
@@ -1085,34 +1111,20 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 	t.presented.appTheme = baseTheme
 
 	if t.presented.pendingSync {
-		p.syncTreePresentedState(root, baseTheme, p.overlayTx.deferredUnmountRoots)
+		p.syncTreePresentedState(root, baseTheme)
 	}
 	clear(t.presented.prevMap)
 	t.presented.pendingSync = false
 }
 
-func (p *framePipeline) syncTreePresentedState(root *RenderNode, baseTheme *Theme, deferredUnmountRoots []*RenderNode) {
+func (p *framePipeline) syncTreePresentedState(root *RenderNode, baseTheme *Theme) {
 	if p == nil || p.tree == nil {
 		return
 	}
-	clearSubtreePresented(deferredUnmountRoots)
 	if root != nil {
 		syncPresentedSubtree(root, false)
 	}
 	p.tree.presented.appTheme = baseTheme
-}
-
-func clearSubtreePresented(roots []*RenderNode) {
-	for _, n := range roots {
-		if n == nil || n.flags&flagDead != 0 {
-			continue
-		}
-		n.flags &^= flagStylePresented
-		if n.cold != nil && n.cold.theme != nil && n.cold.theme.override == nil {
-			n.cold.theme = nil
-		}
-		clearSubtreePresented(n.children)
-	}
 }
 
 func syncPresentedSubtree(n *RenderNode, inInactiveOverlay bool) {
@@ -1181,10 +1193,10 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 	// B.3: External bindings double-buffer swap (with writeExternal guard & post-PONR st.initDeps) + scroll tail.
 	p.commitStagedFinalFrameState(root, st)
 
-	// B.4: Finalize presented style state (strictly BEFORE B.5 deferred overlay unmounts).
+	// B.4: Finalize presented style state (strictly BEFORE B.5 overlay anim commit).
 	p.finalizePresentedStyleTx(root, st.skipPaint, st.baseTheme)
 
-	// B.5: Deferred overlay clearSubs, deferredAnimOps, and deferredUnmountRoots.
+	// B.5: Deferred overlay anim clock operations.
 	p.commitOverlayTx()
 
 	// B.6: Reset all frame transaction buffers.
@@ -1236,6 +1248,12 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()
 	p.flushPostFrameReconcileDirty()
+	if !p.verifyOnly && p.tree != nil && p.tree.isLiveAnimTree() {
+		p.tree.reconcileAnimatingState(p.tree.rootNode())
+		if p.win != nil {
+			p.win.syncDelayWakeTimer()
+		}
+	}
 }
 
 func logicalEffectiveThemeAndText(n *RenderNode, baseTheme *Theme) (*Theme, Color) {

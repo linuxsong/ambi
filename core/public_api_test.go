@@ -10,6 +10,7 @@ import (
 	"go/types"
 	"image"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -485,7 +486,10 @@ func TestAnimatedPublicAPIContracts(t *testing.T) {
 		}
 	}
 
-	// go/types negative compilation lock: 5 allowed types pass, bool and string must fail.
+	// go/types negative compilation lock requires host go/importer (os/exec pipe), unavailable on js/wasm.
+	if runtime.GOOS == "js" {
+		return
+	}
 	typeCheck := func(src string) error {
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, "check.go", src, 0)

@@ -200,3 +200,47 @@ func TestSpringSettleLongDurationDoesNotHardSnap(t *testing.T) {
 		t.Fatalf("expected saturation to MaxInt64, got %v", dSat)
 	}
 }
+
+func TestAnimChannelExtremeVelocitySpringRetargetFinite(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1000, 0)
+
+	// 1. animChannel.sample derivative velocity clamps to finite float32 even for 1ns huge delta,
+	// so retargeting to Spring / critically-damped Spring never produces NaN or Inf.
+	var ch animChannel
+	ch.startTo(vec4{-1e35}, vec4{1e35}, vec4{}, 1, t0, 2*time.Nanosecond, 0, EaseInOut)
+	val, vel, ph := ch.sample(t0.Add(time.Nanosecond))
+	if ph != animMoving || !isFinite(val[0]) || !isFinite(vel[0]) {
+		t.Fatalf("extreme animChannel.sample non-finite: val=%v vel=%v phase=%v", val[0], vel[0], ph)
+	}
+	for _, ease := range []Easing{Spring, SpringBounce(0)} {
+		var sp animChannel
+		sp.startTo(val, vec4{0}, vel, 1, t0.Add(time.Nanosecond), 100*time.Millisecond, 0, ease)
+		for _, dt := range []time.Duration{time.Millisecond, 25 * time.Millisecond, 100 * time.Millisecond} {
+			sv, svel, _ := sp.sample(t0.Add(time.Nanosecond + dt))
+			if !isFinite(sv[0]) || !isFinite(svel[0]) {
+				t.Fatalf("spring retarget (%v) at +%v produced non-finite val=%v vel=%v", ease, dt, sv[0], svel[0])
+			}
+		}
+	}
+
+	// 2. Animated.Keyframes (evalKeyframesAt) extreme velocity retargeting to Spring remains finite.
+	var kf Animated[float32]
+	hc := newAnimManualHeadless(t, Div(), false)
+	hc.Settle()
+	hc.win.Run(func(cx *Cx) {
+		kf.Keyframes(cx, Timing{}.Duration(4*time.Nanosecond).Ease(EaseInOut), -1e35, 1e35, -1e35)
+	})
+	hc.Advance(time.Nanosecond)
+	hc.win.Run(func(cx *Cx) {
+		kf.AnimateTo(cx, 0, Timing{}.Duration(100*time.Millisecond).Ease(Spring))
+	})
+	hc.Advance(25 * time.Millisecond)
+	var sampled float32
+	hc.win.Run(func(cx *Cx) {
+		sampled = kf.Value(cx)
+	})
+	if !isFinite(sampled) {
+		t.Fatalf("Keyframes extreme velocity spring retarget produced non-finite value: %v", sampled)
+	}
+}

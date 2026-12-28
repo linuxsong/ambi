@@ -2026,9 +2026,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 	ovNode.sub = 0
 	ovNode.below = 0
 	if !keepBuildDeps && ovNode.cold != nil && ovNode.cold.buildSub != nil {
-		if !p.overlayTx.deferOverlayClearSub(ovNode.cold.buildSub) {
-			ovNode.cold.buildSub.clearDeps()
-		}
+		ovNode.cold.buildSub.clearDeps()
 	}
 	if !p.overlayTx.deferOverlayAnimClear(ovNode.id) && p.tree.canRecordAnimState() {
 		p.tree.anim.clearNode(ovNode.id)
@@ -2038,9 +2036,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		if s != nil {
 			p.purgeSubtreeFromOverlayMaps(ovNode.children, s)
 		}
-		if !p.overlayTx.deferOverlayUnmount(ovNode.children) {
-			p.stageSubtreeUnmount(ovNode.children)
-		}
+		p.stageSubtreeUnmount(ovNode.children)
 		ovNode.children = nil
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true

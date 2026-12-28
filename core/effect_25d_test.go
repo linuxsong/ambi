@@ -414,11 +414,39 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
+		assertRedactedPrivateScene := func(label string, s *scene.Scene, wantScale, wantRot float32) {
+			t.Helper()
+			if !s.HasRedaction() {
+				t.Fatalf("%s: Private() 2.5D scene must report HasRedaction()==true", label)
+			}
+			red := s.Redacted()
+			if red == nil || red == s {
+				t.Fatalf("%s: Redacted() must return a distinct redacted scene copy", label)
+			}
+			assertSceneFinite(t, red)
+			if len(red.Layers) != 1 || !approxFloat32(red.Layers[0].Scale, wantScale, 0.06) || !approxFloat32(red.Layers[0].Rotation, wantRot, 1e-4) {
+				t.Fatalf("%s: redacted layers = %+v, want 1 layer (scale~%v rot~%v)", label, red.Layers, wantScale, wantRot)
+			}
+			maskQuads := 0
+			for _, q := range red.Quads {
+				if q.Fill.A == 1 && !q.Bounds.Empty() {
+					maskQuads++
+				}
+				if approxFloat32(q.Fill.R, 0.3, 1e-3) && approxFloat32(q.Fill.G, 0.6, 1e-3) && approxFloat32(q.Fill.B, 0.9, 1e-3) {
+					t.Fatalf("%s: redacted scene leaked private background fill quad: %+v", label, q)
+				}
+			}
+			if maskQuads == 0 {
+				t.Fatalf("%s: redacted scene missing materialized opaque private mask quad (quads=%+v)", label, red.Quads)
+			}
+		}
+
 		sc := hc.pipeline().render.presentedScene()
 		assertSceneFinite(t, sc)
 		if len(sc.Layers) != 1 || sc.Layers[0].Scale != 1 || sc.Layers[0].Rotation != 0 {
 			t.Fatalf("settled static scale+opacity layers = %+v, want 1 opacity-only layer", sc.Layers)
 		}
+		assertRedactedPrivateScene("settled_static_scale", sc, 1, 0)
 
 		// Trigger scale transition -> single combined PushLayer with Scale != 1 and Opacity == 0.8.
 		scaleVal.Set(2.0)
@@ -429,6 +457,7 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 		if len(sc.Layers) != 1 || !approxFloat32(sc.Layers[0].Scale, 1.75, 0.06) || !approxFloat32(sc.Layers[0].Opacity, 0.8, 1e-4) {
 			t.Fatalf("mid-transition scale+opacity layers = %+v, want 1 combined layer (scale~1.75, op=0.8)", sc.Layers)
 		}
+		assertRedactedPrivateScene("mid_scale_layer", sc, 1.75, 0)
 
 		// Immediately after settle (t=200ms): 160ms cooldown still active => still 1 combined scale layer.
 		hc.Advance(100 * time.Millisecond)
@@ -455,6 +484,7 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 		if len(sc.Layers) != 1 || !approxFloat32(sc.Layers[0].Rotation, 0.5, 1e-4) || !approxFloat32(sc.Layers[0].Opacity, 0.8, 1e-4) {
 			t.Fatalf("rotation+opacity layers = %+v, want 1 combined layer", sc.Layers)
 		}
+		assertRedactedPrivateScene("rotation_opacity_layer", sc, 2.0, 0.5)
 	})
 
 	t.Run("hidpi_scrollView_zero_ULP_ancestor_scale2_scroll_cache_and_unclipped_overflow", func(t *testing.T) {
@@ -469,6 +499,8 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 				scaledScrollRef := NewRef()
 				overflowParentRef := NewRef()
 				overflowChildRef := NewRef()
+				var gotChildLocal Point
+				gotChildDown := false
 
 				hc := newHeadlessCore(corebridge.HeadlessConfig{
 					Width:                320,
@@ -485,7 +517,14 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 						Div(
 							ScrollView(ScrollViewSpec{
 								Controller: ctrlScaled,
-								Child:      Div().Ref(childRef).Style(NewStyle().Width(80).Height(200).Background(testRGB(0.8, 0.3, 0.2)).Build()),
+								Child: Div().Ref(childRef).Style(NewStyle().Width(80).Height(200).Background(testRGB(0.8, 0.3, 0.2)).Build()).
+									OnPointer(func(_ *Cx, ev PointerEvent) bool {
+										if ev.Phase == PointerDown {
+											gotChildDown = true
+											gotChildLocal = ev.LocalPosition
+										}
+										return true
+									}),
 							}).Ref(scaledScrollRef).Style(NewStyle().Width(80).Height(40).ScaleEffect(1.2).Build()),
 						).Style(NewStyle().Width(80).Height(40).ScaleEffect(2).Build()),
 						Div(
@@ -510,6 +549,43 @@ func TestEffect25DStaticScaleScrollViewAndUnboundedClip(t *testing.T) {
 				}
 
 				scaledSV := resolveNodeByRef(hc, scaledScrollRef)
+				childNode := resolveNodeByRef(hc, childRef)
+				// Exact analytic forward mapping through ancestor ScaleEffect(2), scaledSV ScaleEffect(1.2),
+				// and HiDPI-snapped presentedScrollShift(s): verify both windowToNodeHitPoint and live LocalPosition.
+				shift := scaledSV.scrollCold().presentedScrollShift(s)
+				wantLocal := Point{X: 50, Y: 50}
+				wantHitPt := Point{X: childNode.bounds.X + wantLocal.X, Y: childNode.bounds.Y + wantLocal.Y}
+				svSpacePt := wantHitPt.Sub(shift)
+				svCenter := effectOriginPoint(scaledSV)
+				parentCenter := effectOriginPoint(scaledSV.parentPtr)
+				afterSV := Point{X: svCenter.X + 1.2*(svSpacePt.X-svCenter.X), Y: svCenter.Y + 1.2*(svSpacePt.Y-svCenter.Y)}
+				winPt := Point{X: parentCenter.X + 2.0*(afterSV.X-parentCenter.X), Y: parentCenter.Y + 2.0*(afterSV.Y-parentCenter.Y)}
+				if gotHit, ok := windowToNodeHitPoint(hc.liveTree(), childNode, winPt); !ok ||
+					!approxFloat32(gotHit.X, wantHitPt.X, 1e-2) || !approxFloat32(gotHit.Y, wantHitPt.Y, 1e-2) {
+					t.Fatalf("dpi=%v windowToNodeHitPoint(%+v) = (%+v, %v), want (%+v, true)", s, winPt, gotHit, ok, wantHitPt)
+				}
+				hc.SendPointer(corebridge.PointerInput{
+					Phase:     corebridge.PointerPhaseDown,
+					Type:      corebridge.PointerTypeMouse,
+					Primary:   true,
+					Button:    corebridge.PointerButtonPrimary,
+					Buttons:   corebridge.PointerButtonsPrimary,
+					PointerID: int(MousePointerID),
+					PositionX: winPt.X,
+					PositionY: winPt.Y,
+				})
+				hc.SendPointer(corebridge.PointerInput{
+					Phase:     corebridge.PointerPhaseUp,
+					Type:      corebridge.PointerTypeMouse,
+					Primary:   true,
+					Button:    corebridge.PointerButtonPrimary,
+					PointerID: int(MousePointerID),
+					PositionX: winPt.X,
+					PositionY: winPt.Y,
+				})
+				if !gotChildDown || !approxFloat32(gotChildLocal.X, wantLocal.X, 1e-2) || !approxFloat32(gotChildLocal.Y, wantLocal.Y, 1e-2) {
+					t.Fatalf("dpi=%v live PointerDown LocalPosition = (%+v, down=%v), want (%+v, true)", s, gotChildLocal, gotChildDown, wantLocal)
+				}
 				if got := unmapRectByEffect(scaledSV, 2, 0, unboundedClipRect); got != unboundedClipRect {
 					t.Fatalf("unmapRectByEffect(unboundedClipRect) = %+v, want unbounded", got)
 				}

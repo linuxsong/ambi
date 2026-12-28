@@ -626,8 +626,12 @@ func (p *Painter) frameTime() time.Time {
 	return p.now
 }
 
+func (p *Painter) canRecordAnimClock() bool {
+	return p != nil && p.live() && p.readTarget != nil && p.app != nil && !p.app.isVerifyReadOnly()
+}
+
 func (p *Painter) stillMoving() {
-	if !p.live() || p.readTarget == nil || p.app.isVerifyReadOnly() {
+	if !p.canRecordAnimClock() {
 		return
 	}
 	p.readTarget.stillMoving = true
@@ -637,7 +641,7 @@ func (p *Painter) stillMoving() {
 }
 
 func (p *Painter) wakeAt(at time.Time) {
-	if p == nil || !p.live() || p.readTarget == nil || p.app == nil || p.app.isVerifyReadOnly() || at.IsZero() {
+	if !p.canRecordAnimClock() || at.IsZero() {
 		return
 	}
 	p.readTarget.recordWakeAt(at)

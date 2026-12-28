@@ -2876,3 +2876,117 @@ func TestM14fErrorBoundaryFallbackAndRestartMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestOverlaySameFrameDeactivateThenRestartReactivateGlobalKeyAndSub(t *testing.T) {
+	t.Parallel()
+	gk := NewGlobalKey()
+	anchorRef := NewRef()
+	ovChildRef := NewRef()
+	dropAnchorAndFail := NewState(false)
+	label := NewState("v1")
+	ovBuilds := 0
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                320,
+		Height:               200,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			ErrorBoundary(
+				func(cx *Cx) Element {
+					fail := dropAnchorAndFail.Get(cx)
+					var anchor Element
+					if !fail {
+						anchor = Div().Ref(anchorRef).ID("normal-anchor").Style(NewStyle().Width(60).Height(24).Build())
+					}
+					return Column(
+						anchor,
+						Canvas(func(p *Painter) {
+							if fail {
+								panic(errors.New("trigger same-frame restart to fallback anchor"))
+							}
+							p.FillRect(0, 0, 20, 20, testRGB(0.2, 0.6, 0.8))
+						}).Style(NewStyle().Width(20).Height(20).Build()),
+					)
+				},
+				func(_ error, _ func()) Element {
+					return Column(
+						Div().Ref(anchorRef).ID("fallback-anchor").Style(NewStyle().Width(60).Height(24).Build()),
+						Overlay(OverlaySpec{}),
+					)
+				},
+			),
+			Overlay(OverlaySpec{
+				AnchorRef: anchorRef,
+				Content: func(ocx *Cx) Element {
+					ovBuilds++
+					return Div(Text(label.Get(ocx)).ID("ov-gk-text")).
+						GlobalKey(gk).
+						Ref(ovChildRef).
+						ID("ov-gk-node").
+						Style(NewStyle().Width(80).Height(28).Build())
+				},
+			}),
+		),
+	})
+	defer hc.Close()
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("initial VerifyIncremental: %v", err)
+	}
+	firstChild := resolveNodeByRef(hc, ovChildRef)
+	if firstChild == nil || firstChild.flags&flagDead != 0 {
+		t.Fatal("initial overlay child with GlobalKey must be live")
+	}
+	firstChildID := firstChild.id
+	buildsBeforeRestart := ovBuilds
+
+	// Frame 2: Phase 1 drops anchor in normal branch -> first Phase 3c deactivates overlay eagerly ->
+	// Canvas panics in Phase 4a -> ErrorBoundary switches to fallback restoring anchorRef ->
+	// same-frame restart reactivates the SAME ovNode cleanly without UAF or cleared buildSub deps.
+	dropAnchorAndFail.Set(true)
+	hc.Frame()
+	if err := hc.pipeline().lastVerifyErr; err != nil {
+		t.Fatalf("same-frame restart frame Oracle error: %v", err)
+	}
+	if ovBuilds <= buildsBeforeRestart {
+		t.Fatalf("expected same-frame deactivate+reactivate rebuild of overlay, builds %d -> %d", buildsBeforeRestart, ovBuilds)
+	}
+	liveChild := resolveNodeByRef(hc, ovChildRef)
+	if liveChild == nil {
+		t.Fatal("reactivated overlay child missing after same-frame restart")
+	}
+	if liveChild.id == firstChildID {
+		t.Fatalf("expected eagerly unmounted GlobalKey child %d to be replaced by fresh node, got same ID", firstChildID)
+	}
+	if liveChild.flags&flagDead != 0 {
+		t.Fatal("reactivated overlay child must NOT have flagDead after PONR commit")
+	}
+	if liveChild.layoutID == invalidLayoutID {
+		t.Fatal("reactivated overlay child must have valid layoutID")
+	}
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-restart VerifyIncremental: %v", err)
+	}
+	info, err := hc.Inspect("ov-gk-text")
+	if err != nil || info.Text == nil || info.Text.Content != "v1" {
+		t.Fatalf("reactivated overlay text = (%+v, %v), want v1", info, err)
+	}
+
+	// Subsequent State update MUST still trigger overlay buildSub cleanly (deps not wiped by B.5).
+	buildsBefore := ovBuilds
+	label.Set("v2")
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-update VerifyIncremental: %v", err)
+	}
+	if ovBuilds <= buildsBefore {
+		t.Fatalf("overlay buildSub lost label dependency after same-frame restart: builds %d -> %d", buildsBefore, ovBuilds)
+	}
+	info, err = hc.Inspect("ov-gk-text")
+	if err != nil || info.Text == nil || info.Text.Content != "v2" {
+		t.Fatalf("updated overlay text = (%+v, %v), want v2", info, err)
+	}
+}

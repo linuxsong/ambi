@@ -1334,3 +1334,56 @@ func TestCanvasNonOracleDelayAndOracleCommittedTapeDrift(t *testing.T) {
 		}
 	})
 }
+
+func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
+	t.Parallel()
+	app := NewApp()
+	now := time.Unix(100, 0)
+	wake := now.Add(50 * time.Millisecond)
+
+	var nilP *Painter
+	nilP.stillMoving()
+	nilP.wakeAt(wake)
+
+	dummyPipe := &framePipeline{}
+	dummyNode := &RenderNode{}
+	for _, tc := range []struct {
+		name string
+		p    *Painter
+	}{
+		{name: "not_live", p: &Painter{app: app, readTarget: &readRecorder{}, now: now}},
+		{name: "nil_readTarget", p: &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, now: now}},
+		{name: "nil_app", p: &Painter{pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: &readRecorder{}, now: now}},
+	} {
+		rec := &canvasSceneRecording{}
+		tc.p.rec = rec
+		tc.p.stillMoving()
+		tc.p.wakeAt(wake)
+		if tc.p.readTarget != nil && (tc.p.readTarget.stillMoving || !tc.p.readTarget.delayWakeAt.IsZero()) {
+			t.Fatalf("%s: readTarget mutated unexpectedly: %+v", tc.name, tc.p.readTarget)
+		}
+		if !rec.now.IsZero() || !rec.delayWakeAt.IsZero() {
+			t.Fatalf("%s: recording mutated unexpectedly: %+v", tc.name, rec)
+		}
+	}
+
+	roTarget := &readRecorder{}
+	roRec := &canvasSceneRecording{}
+	roP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: roTarget, rec: roRec, now: now}
+	app.withPhase(phaseVerifyReadOnly, func() {
+		roP.stillMoving()
+		roP.wakeAt(wake)
+	})
+	if roTarget.stillMoving || !roTarget.delayWakeAt.IsZero() || !roRec.now.IsZero() || !roRec.delayWakeAt.IsZero() {
+		t.Fatalf("VerifyReadOnly must block both stillMoving and wakeAt: target=%+v rec=%+v", roTarget, roRec)
+	}
+
+	okTarget := &readRecorder{}
+	okRec := &canvasSceneRecording{}
+	okP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: okTarget, rec: okRec, now: now}
+	okP.stillMoving()
+	okP.wakeAt(wake)
+	if !okTarget.stillMoving || !okTarget.delayWakeAt.Equal(wake) || !okRec.now.Equal(now) || !okRec.delayWakeAt.Equal(wake) {
+		t.Fatalf("live Painter failed to record anim clock symmetrically: target=%+v rec=%+v", okTarget, okRec)
+	}
+}

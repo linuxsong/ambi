@@ -428,15 +428,16 @@ func (p *framePipeline) markStaticStyleDirty(
 const transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
-	dyn := n.ensureDynStyle()
+	var dyn *dynamicStyleCold
 	var b *PaintBindings
 	if n.cold != nil {
+		dyn = n.cold.dynStyle
 		b = n.cold.paintBindings
 	}
 	app := p.tree.app
 	readOnly := app.isVerifyReadOnly()
 	// Defense-in-depth guard against passing a live node with paintSub into a verify pipeline.
-	if readOnly && dyn.paintSub != nil {
+	if readOnly && dyn != nil && dyn.paintSub != nil {
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
@@ -455,7 +456,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
 	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
-	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+	if !readOnly && n.kind != kindEditableText && !isRichText && dyn != nil && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags &&
 		!p.hasStagedOrLiveAnim(n) &&
 		n.flags&flagStylePresented != 0 &&
@@ -471,6 +472,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	p.styleTx.recordPresentedCandidate(n)
 	p.styleTx.ensureDynEntry(n)
+	dyn = n.ensureDynStyle()
 
 	hadResolved := dyn.hasResolved
 	var oldHasRaw bool
@@ -934,44 +936,6 @@ func textStyleInheritedChanged(a, b *resolvedStyle) bool {
 		a.overflowWrap != b.overflowWrap ||
 		a.textScaleFixed != b.textScaleFixed ||
 		a.textRole != b.textRole
-}
-
-func stylesPaintCompatible(a, b *resolvedStyle, th *Theme) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	var zero resolvedStyle
-	if a == nil {
-		a = &zero
-	}
-	if b == nil {
-		b = &zero
-	}
-	return isPaintOnlyStyleChange(a, b, th)
-}
-
-func isPaintOnlyStyleChange(a, b *resolvedStyle, th *Theme) bool {
-	if paintCompatible(a, b, th) {
-		return true
-	}
-	// Non-zero-crossing Opacity changes stay on the paint-only fast path.
-	ca, cb := *a, *b
-	opA := float32(1)
-	if ca.set[0]&sOpacity != 0 {
-		opA = ca.opacity
-	}
-	opB := float32(1)
-	if cb.set[0]&sOpacity != 0 {
-		opB = cb.opacity
-	}
-	if (opA == 0) != (opB == 0) {
-		return false
-	}
-	ca.set[0] &^= sOpacity | sScrollbarVisibility
-	cb.set[0] &^= sOpacity | sScrollbarVisibility
-	ca.opacity, cb.opacity = 0, 0
-	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
-	return paintCompatible(&ca, &cb, th)
 }
 
 func styleUsesThemeShadow(rs *resolvedStyle) bool {

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -41,7 +42,7 @@ type Animated[T animatedValue] struct {
 	suppressedLoop bool
 
 	settle      settleState
-	settleWin   *Window
+	settleWin   weak.Pointer[Window]
 	settleOwner NodeID
 	settleKey   uint64
 	settleGen   uint64
@@ -184,7 +185,7 @@ func (a *Animated[T]) evalKeyframesAt(now time.Time, th *Theme) (val T, vel vec4
 		diff := float64(vB[d]) - f0
 		out[d] = float32(f0 + diff*k)
 		if segDurSec > 0 {
-			vel[d] = float32(diff * dk / segDurSec)
+			vel[d] = clampFloat32Finite(diff * dk / segDurSec)
 		}
 	}
 	return animatedFromVec4[T](out), vel, animMoving, time.Time{}
@@ -262,7 +263,7 @@ func (a *Animated[T]) Target() T {
 }
 
 func (a *Animated[T]) clearSettleTimerRefs() {
-	a.settleWin = nil
+	a.settleWin = weak.Pointer[Window]{}
 	a.settleOwner = 0
 	a.settleKey = 0
 	a.settleGen = 0
@@ -271,9 +272,20 @@ func (a *Animated[T]) clearSettleTimerRefs() {
 	a.settleMeta = 0
 }
 
+func (a *Animated[T]) liveSettleWindow() (*Window, bool) {
+	w := a.settleWin.Value()
+	if w == nil || w.closed || w.pipeline == nil || (w.app != nil && !w.app.isAlive()) {
+		return nil, false
+	}
+	if a.settleOwner != 0 && !w.isInternalTimerOwnerLive(a.settleOwner) {
+		return nil, false
+	}
+	return w, true
+}
+
 func (a *Animated[T]) cancelPendingSettle() {
-	if a.settleWin != nil && a.settleGen != 0 {
-		a.settleWin.timers.cancelInternalTimer(internalTimerAnimSettle, a.settleKey)
+	if w := a.settleWin.Value(); w != nil && a.settleGen != 0 {
+		w.timers.cancelInternalTimer(internalTimerAnimSettle, a.settleKey)
 	}
 	a.clearSettleTimerRefs()
 	a.settle = settleNone
@@ -301,7 +313,7 @@ func (a *Animated[T]) armSettlePending(cx *Cx, endAt time.Time, immediate, isCol
 	if isColorNonLoop {
 		meta = internalTimerMetaColorNonLoop
 	}
-	a.settleWin = cx.win
+	a.settleWin = weak.Make(cx.win)
 	a.settleOwner = ownerNodeID
 	a.settleKey = a.nextSettleKey(cx.win.app)
 	a.settleGen = 0
@@ -325,13 +337,14 @@ func (a *Animated[T]) fireSettled(w *Window) {
 		}
 		return
 	}
-	if (a.settle != settlePending && a.settle != settleReady) || a.settleWin != w {
+	if (a.settle != settlePending && a.settle != settleReady) || a.settleWin.Value() != w {
 		return
 	}
 	fn := a.settleFn
 	ownerID := a.settleOwner
+	liveWin, ok := a.liveSettleWindow()
 	a.clearSettleTimerRefs()
-	if fn == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+	if !ok || liveWin != w || fn == nil || w.pipeline.tree == nil {
 		a.settle = settleNone
 		return
 	}
@@ -704,8 +717,10 @@ func (a *Animated[T]) OnSettled(fn func(*Cx)) {
 		return
 	}
 	app := a.src.ownerApp
-	if app == nil && a.settleWin != nil {
-		app = a.settleWin.app
+	if app == nil {
+		if sw := a.settleWin.Value(); sw != nil {
+			app = sw.app
+		}
 	}
 	if app == nil {
 		if act, ok := currentActiveUIApp(currentGoroutineID()); ok {
@@ -727,8 +742,8 @@ func (a *Animated[T]) OnSettled(fn func(*Cx)) {
 	if a.settle == settleNone || a.settle == settleRun {
 		return
 	}
-	w := a.settleWin
-	if w == nil || w.closed || w.pipeline == nil || (w.app != nil && !w.app.isAlive()) {
+	w, ok := a.liveSettleWindow()
+	if !ok {
 		a.clearSettleTimerRefs()
 		a.settle = settleNone
 		return

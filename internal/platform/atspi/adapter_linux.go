@@ -5,6 +5,7 @@ package atspi
 import (
 	"image"
 	"math"
+	"slices"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/axplan"
@@ -230,8 +231,12 @@ func (a *WindowAdapter) runWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 	completed = true
 }
 
+func (a *WindowAdapter) writeSlotActive(q *epochWriteQueue, slot *writeSlot) bool {
+	return !a.closed && a.active && a.winEpoch == q.winEpoch && slot.req.pubEpoch == a.pubEpoch
+}
+
 func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
-	if a.closed || !a.active || a.winEpoch != q.winEpoch || slot.req.pubEpoch != a.pubEpoch {
+	if !a.writeSlotActive(q, slot) {
 		q.settle(slot.seq, false)
 		return
 	}
@@ -279,21 +284,271 @@ func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 		a.mgr.noteExternal()
 		vh.AXSetValue(slot.req.actionNodeID, slot.req.valueStr)
 		q.settle(slot.seq, true)
+	case writeAddRowSelection:
+		a.executeRowSelectionWrite(q, slot, node, true)
+	case writeRemoveRowSelection:
+		a.executeRowSelectionWrite(q, slot, node, false)
+	case writeSelectChild:
+		a.executeSingleSelectionWrite(q, slot, node, true)
+	case writeDeselectChild:
+		a.executeSingleSelectionWrite(q, slot, node, false)
+	case writeSelectAll:
+		a.executeBatchSelectionWrite(q, slot, node, true)
+	case writeClearSelection:
+		a.executeBatchSelectionWrite(q, slot, node, false)
 	default:
 		q.settle(slot.seq, false)
 	}
 }
 
-func (a *WindowAdapter) liveActionNode(req writeRequest) *platform.AXNode {
-	entry, ok := a.byKey[nodeKey{hasRawID: true, rawID: req.actionNodeID}]
-	if !ok || entry.id != req.nodeID || entry.incarnation != req.incarnation {
+func (a *WindowAdapter) liveNodeByIdentity(rawID string, nodeID, incarnation uint64, fp actionFingerprint) *platform.AXNode {
+	if rawID == "" {
 		return nil
 	}
-	node := findUniqueAXNodeByID(a.root, req.actionNodeID)
-	if !req.fp.matches(node) {
+	entry, ok := a.byKey[nodeKey{hasRawID: true, rawID: rawID}]
+	if !ok || entry.id != nodeID || entry.incarnation != incarnation {
+		return nil
+	}
+	node := findUniqueAXNodeByID(a.root, rawID)
+	if !fp.matches(node) {
 		return nil
 	}
 	return node
+}
+
+func (a *WindowAdapter) liveActionNode(req writeRequest) *platform.AXNode {
+	return a.liveNodeByIdentity(req.actionNodeID, req.nodeID, req.incarnation, req.fp)
+}
+
+func (a *WindowAdapter) liveTargetNode(req writeRequest) *platform.AXNode {
+	return a.liveNodeByIdentity(req.targetActionID, req.targetNodeID, req.targetIncarnation, req.targetFP)
+}
+
+func isContainerEligibleForSelection(container *platform.AXNode, tp *axplan.TablePlan, requireMulti bool) bool {
+	if container == nil || container.Disabled {
+		return false
+	}
+	if container.Role == "list" && !axplan.IsInteractiveList(container) {
+		return false
+	}
+	if requireMulti {
+		return container.Multiselectable || (tp != nil && tp.DataListMultiselectable)
+	}
+	return true
+}
+
+func selectionActionForWrite(n *platform.AXNode, containerRole string, inInteractiveList, wantSelected bool) (action string, alreadyAtGoal bool, ok bool) {
+	if wantSelected {
+		return selectActionForNode(n, containerRole, inInteractiveList)
+	}
+	return deselectActionForNode(n)
+}
+
+func (a *WindowAdapter) executeRowSelectionWrite(q *epochWriteQueue, slot *writeSlot, container *platform.AXNode, wantSelected bool) {
+	if !axplan.IsTableContainerRole(container.Role) {
+		q.settle(slot.seq, false)
+		return
+	}
+	row := a.liveTargetNode(slot.req)
+	if row == nil || row.Role != "row" {
+		q.settle(slot.seq, false)
+		return
+	}
+	tp := axplan.PlanTable(container)
+	if !isNonHeaderTableRow(&tp, row) {
+		q.settle(slot.seq, false)
+		return
+	}
+	action, alreadyAtGoal, ok := selectionActionForWrite(row, container.Role, false, wantSelected)
+	if !ok {
+		q.settle(slot.seq, false)
+		return
+	}
+	if alreadyAtGoal {
+		q.settle(slot.seq, true)
+		return
+	}
+	a.mgr.noteExternal()
+	a.handler.AXAction(slot.req.targetActionID, action)
+	q.settle(slot.seq, true)
+}
+
+func isNonHeaderTableRow(tp *axplan.TablePlan, row *platform.AXNode) bool {
+	for _, tc := range tp.Children {
+		if tc.Node == row {
+			return !tc.IsHeader
+		}
+	}
+	return false
+}
+
+func (a *WindowAdapter) executeSingleSelectionWrite(q *epochWriteQueue, slot *writeSlot, container *platform.AXNode, wantSelected bool) {
+	tp := planTablePtr(container)
+	if !isContainerEligibleForSelection(container, tp, false) {
+		q.settle(slot.seq, false)
+		return
+	}
+	target := a.liveTargetNode(slot.req)
+	if target == nil {
+		q.settle(slot.seq, false)
+		return
+	}
+	members := collectDirectSelectableChildren(container, tp)
+	if !slices.Contains(members, target) {
+		q.settle(slot.seq, false)
+		return
+	}
+	inInteractiveList := container.Role == "list"
+	action, alreadyAtGoal, ok := selectionActionForWrite(target, container.Role, inInteractiveList, wantSelected)
+	if !ok {
+		q.settle(slot.seq, false)
+		return
+	}
+	if alreadyAtGoal {
+		q.settle(slot.seq, true)
+		return
+	}
+	a.mgr.noteExternal()
+	a.handler.AXAction(slot.req.targetActionID, action)
+	q.settle(slot.seq, true)
+}
+
+type plannedSelectTarget struct {
+	id         string
+	entry      nodeEntry
+	hasEntry   bool
+	fp         actionFingerprint
+	actionName string
+}
+
+func (a *WindowAdapter) planBatchSelection(container *platform.AXNode, tp *axplan.TablePlan, wantSelected bool) ([]plannedSelectTarget, bool) {
+	members := collectDirectSelectableChildren(container, tp)
+	inInteractiveList := container.Role == "list"
+	var planned []plannedSelectTarget
+	for _, m := range members {
+		if m.Selected == wantSelected {
+			continue
+		}
+		if m.Disabled || findUniqueAXNodeByID(a.root, m.ID) != m {
+			return nil, false
+		}
+		action, alreadyAtGoal, ok := selectionActionForWrite(m, container.Role, inInteractiveList, wantSelected)
+		if !ok {
+			return nil, false
+		}
+		if alreadyAtGoal || action == "" {
+			continue
+		}
+		entry, hasEntry := a.byKey[nodeKey{hasRawID: true, rawID: m.ID}]
+		planned = append(planned, plannedSelectTarget{
+			id:         m.ID,
+			entry:      entry,
+			hasEntry:   hasEntry,
+			fp:         captureFingerprint(m),
+			actionName: action,
+		})
+	}
+	return planned, true
+}
+
+func (a *WindowAdapter) revalidateBatchContainer(q *epochWriteQueue, slot *writeSlot, wantSelected bool) (*platform.AXNode, *axplan.TablePlan, string) {
+	if !a.writeSlotActive(q, slot) {
+		return nil, nil, "window became inactive during batch selection"
+	}
+	container := a.liveActionNode(slot.req)
+	if container == nil {
+		return nil, nil, "selection container changed or closed during batch update"
+	}
+	tp := planTablePtr(container)
+	if !isContainerEligibleForSelection(container, tp, wantSelected) {
+		return nil, nil, "selection container lost eligibility during batch update"
+	}
+	return container, tp, ""
+}
+
+func (a *WindowAdapter) revalidateBatchTarget(
+	container *platform.AXNode,
+	members []*platform.AXNode,
+	item *plannedSelectTarget,
+	wantSelected bool,
+) (skip bool, errMsg string) {
+	target := findUniqueAXNodeByID(a.root, item.id)
+	if target == nil || !slices.Contains(members, target) {
+		return false, "selection member removed or ambiguous during batch update"
+	}
+	if item.hasEntry {
+		curEntry, ok := a.byKey[nodeKey{hasRawID: true, rawID: item.id}]
+		if !ok || curEntry != item.entry {
+			return false, "selection member identity changed during batch update"
+		}
+	}
+	// Check non-Actions identity fields before comparing Selected so a legitimate
+	// select->deselect action toggle after a synchronous SetRoot never causes a false failure.
+	if !item.fp.matchesIdentity(target) {
+		return false, "selection member state drifted during batch update"
+	}
+	if target.Selected == wantSelected {
+		return true, ""
+	}
+	if !item.fp.matches(target) {
+		return false, "selection member actions drifted during batch update"
+	}
+	action, alreadyAtGoal, ok := selectionActionForWrite(target, container.Role, container.Role == "list", wantSelected)
+	if !ok || (!alreadyAtGoal && action != item.actionName) {
+		return false, "selection action became unavailable during batch update"
+	}
+	return false, ""
+}
+
+func (a *WindowAdapter) executeBatchSelectionWrite(q *epochWriteQueue, slot *writeSlot, container *platform.AXNode, wantSelected bool) {
+	tp := planTablePtr(container)
+	if !isContainerEligibleForSelection(container, tp, wantSelected) {
+		q.settle(slot.seq, false)
+		return
+	}
+	initialRoot := a.root
+	planned, ok := a.planBatchSelection(container, tp, wantSelected)
+	if !ok {
+		q.settle(slot.seq, false)
+		return
+	}
+	if len(planned) == 0 {
+		q.settle(slot.seq, true)
+		return
+	}
+	for i := range planned {
+		item := &planned[i]
+		curContainer, curTP, errMsg := a.revalidateBatchContainer(q, slot, wantSelected)
+		if errMsg != "" {
+			q.settleErr(slot.seq, errFailed, errMsg)
+			return
+		}
+		members := collectDirectSelectableChildren(curContainer, curTP)
+		skip, errMsg := a.revalidateBatchTarget(curContainer, members, item, wantSelected)
+		if errMsg != "" {
+			q.settleErr(slot.seq, errFailed, errMsg)
+			return
+		}
+		if skip {
+			continue
+		}
+		a.mgr.noteExternal()
+		a.handler.AXAction(item.id, item.actionName)
+	}
+	finalContainer, finalTP, errMsg := a.revalidateBatchContainer(q, slot, wantSelected)
+	if errMsg != "" {
+		q.settleErr(slot.seq, errFailed, errMsg)
+		return
+	}
+	if a.root != initialRoot {
+		for _, m := range collectDirectSelectableChildren(finalContainer, finalTP) {
+			if m.Selected != wantSelected {
+				q.settleErr(slot.seq, errFailed, "selection changed during batch update")
+				return
+			}
+		}
+	}
+	q.settle(slot.seq, true)
 }
 
 type uniqueNodeFinder struct {
@@ -351,9 +606,12 @@ func (f *uniqueNodeFinder) walk(n *platform.AXNode, tp *axplan.TablePlan, depth 
 		}
 		f.found = n
 	}
-	childTP := planTablePtr(n)
-	if !isRoot && isRetainedTableWrapper(tp, n) {
-		childTP = tp
+	var childTP *axplan.TablePlan
+	if !isRoot {
+		childTP = planTablePtr(n)
+		if isRetainedTableWrapper(tp, n) {
+			childTP = tp
+		}
 	}
 	for _, child := range n.Children {
 		f.walk(child, childTP, depth+1)

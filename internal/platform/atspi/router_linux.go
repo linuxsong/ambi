@@ -260,6 +260,14 @@ func isQueuedWriteCall(msg *dbus.Message) (parsedPath, bool) {
 			len(msg.Body) >= 2 && msg.Body[0] == valueIface && msg.Body[1] == "CurrentValue" {
 			return parsed, true
 		}
+	case "AddRowSelection", "RemoveRowSelection":
+		if iface == tableIface || iface == "" {
+			return parsed, true
+		}
+	case "SelectChild", "DeselectChild", "DeselectSelectedChild", "SelectAll", "ClearSelection":
+		if iface == selectionIface || iface == "" {
+			return parsed, true
+		}
 	}
 	return parsedPath{}, false
 }
@@ -317,11 +325,18 @@ func (r *connRouter) cancelPending(msg *dbus.Message) {
 	}
 }
 
+func writeResultToReply(res writeResult) ([]any, error) {
+	if res.errName != "" {
+		return nil, makeDBusError(res.errName, res.errMsg)
+	}
+	return []any{res.status == outcomeTrue}, nil
+}
+
 func (r *connRouter) finishCanceledOrClaimed(pw pendingWrite, errMsg string) ([]any, error) {
-	claimed, settled, outcome, headReady := pw.queue.tryCancelOrInspect(pw.slot)
+	claimed, settled, res, headReady := pw.queue.tryCancelOrInspect(pw.slot)
 	r.maybePostDrain(pw.queue, headReady)
 	if settled {
-		return []any{outcome == outcomeTrue}, nil
+		return writeResultToReply(res)
 	}
 	if claimed {
 		return nil, makeDBusError(errTimeout, errMsg)
@@ -427,6 +442,18 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 		if o.kind == pathWindowNode && o.ifaces.has(ifaceValue) {
 			return routedInterface{obj: o, iface: name}, true
 		}
+	case tableIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceTable) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case tableCellIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceTableCell) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case selectionIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceSelection) {
+			return routedInterface{obj: o, iface: name}, true
+		}
 	}
 	return errInterface{
 		router: o.router,
@@ -467,7 +494,7 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 		return "", false
 	}
 	if kind == pathWindowNode {
-		candidates := [5]string{accessibleIface, componentIface, actionIface, propsIface, introspectIface}
+		candidates := [8]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, propsIface, introspectIface}
 		for _, cand := range candidates {
 			if hasMethod(kind, ifaces, cand, member) {
 				return cand, true
@@ -517,6 +544,36 @@ func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool
 		}
 		switch member {
 		case "GetDescription", "GetName", "GetLocalizedName", "GetKeyBinding", "GetActions", "DoAction":
+			return true
+		}
+	case tableIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceTable) {
+			return false
+		}
+		switch member {
+		case "GetAccessibleAt", "GetIndexAt", "GetRowAtIndex", "GetColumnAtIndex",
+			"GetRowColumnExtentsAtIndex", "GetRowDescription", "GetColumnDescription",
+			"GetRowExtentAt", "GetColumnExtentAt", "GetRowHeader", "GetColumnHeader",
+			"GetSelectedRows", "GetSelectedColumns", "IsRowSelected", "IsColumnSelected",
+			"IsSelected", "AddRowSelection", "RemoveRowSelection",
+			"AddColumnSelection", "RemoveColumnSelection":
+			return true
+		}
+	case tableCellIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceTableCell) {
+			return false
+		}
+		switch member {
+		case "GetRowColumnSpan", "GetColumnHeaderCells", "GetRowHeaderCells":
+			return true
+		}
+	case selectionIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceSelection) {
+			return false
+		}
+		switch member {
+		case "GetSelectedChild", "IsChildSelected", "SelectChild", "DeselectChild",
+			"DeselectSelectedChild", "SelectAll", "ClearSelection":
 			return true
 		}
 	case propsIface:
@@ -599,6 +656,12 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 	if m.iface == propsIface && m.method == "Set" {
 		return r.handlePropertiesSet(m.obj, env)
 	}
+	if m.iface == tableIface && (m.method == "AddRowSelection" || m.method == "RemoveRowSelection") {
+		return r.handleTableWrite(m.obj, m.method, env)
+	}
+	if m.iface == selectionIface && isSelectionWriteMethod(m.method) {
+		return r.handleSelectionWrite(m.obj, m.method, env)
+	}
 	r.cancelPending(env.msg)
 	switch m.iface {
 	case introspectIface:
@@ -613,6 +676,12 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleComponent(m.obj, m.method, env.body)
 	case actionIface:
 		return r.handleAction(m.obj, m.method, env.body)
+	case tableIface:
+		return r.handleTable(m.obj, m.method, env.body)
+	case tableCellIface:
+		return r.handleTableCell(m.obj, m.method, env.body)
+	case selectionIface:
+		return r.handleSelection(m.obj, m.method, env.body)
 	default:
 		return nil, makeDBusError(errUnknownInterface, m.iface)
 	}
@@ -681,6 +750,15 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 		if node.ifaces.has(ifaceValue) {
 			b.WriteString(xmlValueInterface)
 		}
+		if node.ifaces.has(ifaceSelection) {
+			b.WriteString(xmlSelectionInterface)
+		}
+		if node.ifaces.has(ifaceTable) {
+			b.WriteString(xmlTableInterface)
+		}
+		if node.ifaces.has(ifaceTableCell) {
+			b.WriteString(xmlTableCellInterface)
+		}
 		b.WriteString(xmlStandardInterfaces)
 	default:
 		return nil, makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(obj.path)))
@@ -737,6 +815,12 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 		return kind == pathWindowNode && ifaces.has(ifaceAction)
 	case valueIface:
 		return kind == pathWindowNode && ifaces.has(ifaceValue)
+	case tableIface:
+		return kind == pathWindowNode && ifaces.has(ifaceTable)
+	case tableCellIface:
+		return kind == pathWindowNode && ifaces.has(ifaceTableCell)
+	case selectionIface:
+		return kind == pathWindowNode && ifaces.has(ifaceSelection)
 	default:
 		return false
 	}
@@ -776,6 +860,12 @@ func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Var
 		return getActionProperty(node, prop)
 	case valueIface:
 		return getValueProperty(node, prop)
+	case tableIface:
+		return getTableProperty(node, prop)
+	case tableCellIface:
+		return getTableCellProperty(win, r.busNameString(), node, prop)
+	case selectionIface:
+		return getSelectionProperty(node, prop)
 	case accessibleIface:
 		return r.getAccessibleProperty(snap, win, node, prop)
 	default:
@@ -903,6 +993,12 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 			"CurrentValue":     dbus.MakeVariant(node.value.current),
 			"Text":             dbus.MakeVariant(node.value.text),
 		}, nil
+	case tableIface:
+		return allTableProperties(node), nil
+	case tableCellIface:
+		return allTableCellProperties(win, r.busNameString(), node), nil
+	case selectionIface:
+		return allSelectionProperties(node), nil
 	case accessibleIface:
 		return r.allAccessibleProperties(snap, win, node), nil
 	default:
@@ -961,6 +1057,18 @@ func hasProperty(iface, prop string) bool {
 		case "version", "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text":
 			return true
 		}
+	case tableIface:
+		switch prop {
+		case "version", "NRows", "NColumns", "Caption", "Summary", "NSelectedRows", "NSelectedColumns":
+			return true
+		}
+	case tableCellIface:
+		switch prop {
+		case "version", "ColumnSpan", "RowSpan", "Position", "Table":
+			return true
+		}
+	case selectionIface:
+		return prop == "version" || prop == "NSelectedChildren"
 	}
 	return false
 }
@@ -1562,8 +1670,8 @@ func (r *connRouter) waitBoolWriteResult(pw pendingWrite, label string) ([]any, 
 	timer := time.NewTimer(r.callTimeout)
 	defer timer.Stop()
 	select {
-	case outcome := <-pw.slot.resultCh:
-		return []any{outcome == outcomeTrue}, nil
+	case res := <-pw.slot.resultCh:
+		return writeResultToReply(res)
 	case <-timer.C:
 		return r.finishCanceledOrClaimed(pw, label+" timed out after UI claimed the request")
 	case <-r.done:

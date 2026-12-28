@@ -694,6 +694,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
+		dst.setEffectiveLayoutDir(src.effectiveLayoutDir())
 		idMap[src.id] = dst.id
 		if needsPreFrameCold(src) {
 			clonePreFrameCold(refTree, src, dst)

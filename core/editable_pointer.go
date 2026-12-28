@@ -125,8 +125,8 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 	now := r.eventNow()
 	prev := r.editable.lastClick
 	sameTarget := prev.count > 0 &&
-		prev.pointerID == ev.PointerID &&
 		prev.pointerType == ev.Type &&
+		(ev.Type == PointerTouch || prev.pointerID == ev.PointerID) &&
 		prev.targetID == target.id &&
 		prev.state == state &&
 		prev.textRev == state.textRev &&
@@ -169,6 +169,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 
 	idx, aff, ok := r.editableDragHitOffset(t, target, ev.Position)
 	if !ok {
+		r.clearEditableClickRecord()
 		return
 	}
 	multi := ec.effectiveMultiLine()
@@ -341,7 +342,7 @@ func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
 		}
 		return
 	}
-	if _, _, ok := editableScrollablePadBox(t, n); !ok {
+	if _, _, ok := r.editableScrollablePadBox(t, n); !ok {
 		r.disarmEditableEdgeScrollTimer()
 	}
 }
@@ -526,9 +527,12 @@ func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClip
 	return vis, topClipped, bottomClipped, true
 }
 
-func editableScrollablePadBox(t *treeStore, n *RenderNode) (Rect, *scrollCold, bool) {
+func (r *inputRouter) editableScrollablePadBox(t *treeStore, n *RenderNode) (Rect, *scrollCold, bool) {
 	visPadBox, _, _, ok := editableVisiblePadBox(t, n)
 	if !ok || n.flags&flagScrollable == 0 {
+		return Rect{}, nil, false
+	}
+	if r != nil && r.win != nil && r.win.scroll.drag.active() && r.win.scroll.drag.target.nodeID == n.id {
 		return Rect{}, nil, false
 	}
 	sc := n.scrollCold()
@@ -543,7 +547,7 @@ func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
 }
 
 func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
-	winPadBox, sc, ok := editableScrollablePadBox(r.tree(), n)
+	winPadBox, sc, ok := r.editableScrollablePadBox(r.tree(), n)
 	if !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return
@@ -593,7 +597,7 @@ func (w *Window) onEditableEdgeScrollTick() {
 		r.stopEditableDrag()
 		return
 	}
-	winPadBox, sc, ok := editableScrollablePadBox(t, n)
+	winPadBox, sc, ok := r.editableScrollablePadBox(t, n)
 	if !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return

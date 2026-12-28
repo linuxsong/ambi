@@ -509,6 +509,268 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		}
 	})
 
+	t.Run("touch_incrementing_pointer_id_multiclick_leave_cancel_and_mouse_leave", func(t *testing.T) {
+		st := NewTextFieldState("hello world\nsecond line\n")
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: MultiLine(2, 4),
+			}).ID("ed_touch").Style(NewStyle().Width(240).Height(64).Padding(4).Build())
+		}), 300, 120, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed_touch")
+		wb, _ := nodeWindowBounds(hc.win.pipeline.tree, hc.win.pipeline.tree.arena.resolve(edID))
+		pt := Point{X: wb.X + 16, Y: wb.Y + 12}
+
+		sendTouchTap := func(id PointerID, clicks int) {
+			hc.win.sendPointer(PointerEvent{
+				Phase:     PointerDown,
+				Type:      PointerTouch,
+				PointerID: id,
+				Primary:   true,
+				Button:    PointerButtonPrimary,
+				Buttons:   PointerButtonsPrimary,
+				Clicks:    clicks,
+				Position:  pt,
+			})
+			hc.win.sendPointer(PointerEvent{
+				Phase:     PointerUp,
+				Type:      PointerTouch,
+				PointerID: id,
+				Primary:   true,
+				Button:    PointerButtonPrimary,
+				Clicks:    clicks,
+				Position:  pt,
+			})
+			hc.win.sendPointer(PointerEvent{
+				Phase:     PointerLeave,
+				Type:      PointerTouch,
+				PointerID: id,
+				Primary:   true,
+				Position:  pt,
+			})
+		}
+
+		// 1. Platform rawClicks=1->2->3 with fresh incrementing touch PointerIDs (7->8->9) and PointerLeave on lift.
+		sendTouchTap(7, 1)
+		hc.Settle()
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("touch tap 1 failed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendTouchTap(8, 2)
+		if rng := st.PeekSelection().Range(); st.PeekText()[rng.Start:rng.End] != "hello" || hc.win.input.editable.lastClick.count != 2 {
+			t.Fatalf("touch double-tap (rawClicks=2) selected %q count=%d, want \"hello\" count=2",
+				st.PeekText()[rng.Start:rng.End], hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendTouchTap(9, 3)
+		if rng := st.PeekSelection().Range(); st.PeekText()[rng.Start:rng.End] != "hello world\n" || hc.win.input.editable.lastClick.count != 3 {
+			t.Fatalf("touch triple-tap (rawClicks=3) selected %q count=%d, want first paragraph count=3",
+				st.PeekText()[rng.Start:rng.End], hc.win.input.editable.lastClick.count)
+		}
+
+		// 2. Core fallback rawClicks=0 with incrementing touch PointerIDs (10->11->12) and PointerLeave on lift.
+		hc.Advance(600 * time.Millisecond)
+		sendTouchTap(10, 0)
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("touch fallback tap 1 failed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendTouchTap(11, 0)
+		if rng := st.PeekSelection().Range(); st.PeekText()[rng.Start:rng.End] != "hello" || hc.win.input.editable.lastClick.count != 2 {
+			t.Fatalf("touch fallback double-tap selected %q count=%d, want \"hello\" count=2",
+				st.PeekText()[rng.Start:rng.End], hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendTouchTap(12, 0)
+		if rng := st.PeekSelection().Range(); st.PeekText()[rng.Start:rng.End] != "hello world\n" || hc.win.input.editable.lastClick.count != 3 {
+			t.Fatalf("touch fallback triple-tap selected %q count=%d, want first paragraph count=3",
+				st.PeekText()[rng.Start:rng.End], hc.win.input.editable.lastClick.count)
+		}
+
+		// 3. Touch PointerCancel (full and single-button) breaks the multi-click sequence.
+		hc.Advance(600 * time.Millisecond)
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerTouch,
+			PointerID: 13,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Clicks:    1,
+			Position:  pt,
+		})
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerCancel,
+			Type:      PointerTouch,
+			PointerID: 13,
+			Primary:   true,
+			Position:  pt,
+		})
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("touch full PointerCancel must clear lastClick, got count=%d", hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(50 * time.Millisecond)
+		sendTouchTap(14, 2)
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("tap after touch cancel must stay collapsed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(50 * time.Millisecond)
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerTouch,
+			PointerID: 15,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Clicks:    2,
+			Position:  pt,
+		})
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerCancel,
+			Type:      PointerTouch,
+			PointerID: 15,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Position:  pt,
+		})
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("touch single-button PointerCancel must clear lastClick, got count=%d", hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(50 * time.Millisecond)
+		sendTouchTap(16, 3)
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("tap after single-button touch cancel must stay collapsed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+
+		// 4. Non-primary secondary touch (Primary=false) breaks the sequence.
+		hc.Advance(600 * time.Millisecond)
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerTouch,
+			PointerID: 17,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Clicks:    1,
+			Position:  pt,
+		})
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerTouch,
+			PointerID: 18,
+			Primary:   false,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Clicks:    1,
+			Position:  pt,
+		})
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("secondary non-primary touch must clear lastClick, got count=%d", hc.win.input.editable.lastClick.count)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 18, Primary: false, Button: PointerButtonPrimary, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 18, Primary: false, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 17, Primary: true, Button: PointerButtonPrimary, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 17, Primary: true, Position: pt})
+		hc.Advance(50 * time.Millisecond)
+		sendTouchTap(19, 2)
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("tap after secondary touch must stay collapsed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+
+		// 5. Mouse PointerLeave still resets editable.lastClick.
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, pt, ModifierNone, 1)
+		sendEditMouseUp(hc, pt)
+		if hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("mouse click 1 count = %d, want 1", hc.win.input.editable.lastClick.count)
+		}
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerLeave,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Primary:   true,
+			Position:  pt,
+		})
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("mouse PointerLeave must clear editable.lastClick, got count=%d", hc.win.input.editable.lastClick.count)
+		}
+		hc.Advance(50 * time.Millisecond)
+		sendEditMouseDown(hc, pt, ModifierNone, 2)
+		sendEditMouseUp(hc, pt)
+		if !st.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("mouse click after PointerLeave must stay collapsed: sel=%+v count=%d", st.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("empty_visible_padbox_click_clears_previous_lastClick", func(t *testing.T) {
+		stA := NewTextFieldState("hello world\nsecond line\n")
+		stB := NewTextFieldState("blocked field\n")
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:      stA,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed_pad_a").Style(NewStyle().Width(240).Height(28).Padding(2).Build()),
+				EditableText(EditableTextSpec{
+					State:      stB,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed_pad_b").Style(NewStyle().Width(240).Height(12).BorderWidth(6).Build()),
+			)
+		}), 300, 100, 1)
+		defer hc.Close()
+
+		idA, _ := hc.win.pipeline.tree.lookupByID("ed_pad_a")
+		idB, _ := hc.win.pipeline.tree.lookupByID("ed_pad_b")
+		nodeA := hc.win.pipeline.tree.arena.resolve(idA)
+		nodeB := hc.win.pipeline.tree.arena.resolve(idB)
+		wbA, _ := nodeWindowBounds(hc.win.pipeline.tree, nodeA)
+		wbB, _ := nodeWindowBounds(hc.win.pipeline.tree, nodeB)
+		ptA := Point{X: wbA.X + 16, Y: wbA.Y + wbA.Height - 2}
+		ptB := Point{X: wbB.X + 16, Y: wbB.Y + 2}
+		if distSq(ptA, ptB) > doubleClickMaxDistSq {
+			t.Fatalf("expected ptA=%+v and ptB=%+v within 5px slop, distSq=%v", ptA, ptB, distSq(ptA, ptB))
+		}
+		if hit := hitTestTree(hc.win.pipeline.tree, ptB); hit != nodeB {
+			t.Fatalf("ptB hit %v, want border-hittable editable B %v", hit, nodeB)
+		}
+		if _, _, _, visOK := editableVisiblePadBox(hc.win.pipeline.tree, nodeB); visOK {
+			t.Fatal("expected editable B visible padBox to be empty")
+		}
+
+		sendEditMouseDown(hc, ptA, ModifierNone, 0)
+		sendEditMouseUp(hc, ptA)
+		hc.Settle()
+		if !stA.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("click 1 on A failed: sel=%+v count=%d", stA.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+
+		hc.Advance(50 * time.Millisecond)
+		sendEditMouseDown(hc, ptB, ModifierNone, 0)
+		sendEditMouseUp(hc, ptB)
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("clicking empty-padBox editable B must clear previous lastClick, got count=%d", hc.win.input.editable.lastClick.count)
+		}
+
+		hc.Advance(50 * time.Millisecond)
+		sendEditMouseDown(hc, ptA, ModifierNone, 0)
+		sendEditMouseUp(hc, ptA)
+		if !stA.PeekSelection().Collapsed() || hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("follow-up click on A after empty-padBox B must stay collapsed with count=1: sel=%+v count=%d",
+				stA.PeekSelection(), hc.win.input.editable.lastClick.count)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("singleline_horizontal_reveal_and_width_relayout_invalidate_multiclick", func(t *testing.T) {
 		// 1. Overflowing RTL SingleLine: unfocused 1st click focuses & triggers horizontal reveal
 		// (committedScrollX > 0), so a 2nd click at the same coordinate within 500ms must stay collapsed.
@@ -2031,7 +2293,7 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		if _, _, _, wbOK := editableVisiblePadBox(hc.win.pipeline.tree, edNode); wbOK {
 			t.Fatal("empty padBox (height=0) must return ok=false")
 		}
-		if _, _, scOK := editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
+		if _, _, scOK := hc.win.input.editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
 			t.Fatal("empty padBox must fail editableScrollablePadBox")
 		}
 		edNode.bounds = origBounds
@@ -2045,7 +2307,7 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		}
 		edNode.bounds = origBounds
 		edNode.scrollCold().canScrollY = false
-		if _, _, scOK := editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
+		if _, _, scOK := hc.win.input.editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
 			t.Fatal("canScrollY=false must fail editableScrollablePadBox")
 		}
 		edNode.scrollCold().canScrollY = true

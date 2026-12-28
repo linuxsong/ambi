@@ -2002,7 +2002,9 @@ func isPenSessionIdle(s *pointerSession) bool {
 func (r *inputRouter) handleLeave(ev PointerEvent) {
 	r.updateCursorVisualLeave(ev)
 	r.lastClick = clickRecord{}
-	r.clearEditableClickRecord()
+	if ev.Type != PointerTouch {
+		r.clearEditableClickRecord()
+	}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
 	if sessIdx >= 0 {

@@ -955,7 +955,7 @@ func (p *framePipeline) commitEditableFrames() {
 	}
 }
 
-func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
+func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask, dirChanged bool) {
 	if n.cold == nil || n.cold.editable == nil {
 		return
 	}
@@ -977,7 +977,7 @@ func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx 
 	ec.selectionColor = selColor
 	ec.redacted = n.flags&flagRedacted != 0
 	_ = rs
-	metricsDirty := ec.metricsChanged(prev) || (effMask&inhTheme != 0 && (ec.fontSize != prev.fontSize || ec.family != prev.family))
+	metricsDirty := ec.metricsChanged(prev) || dirChanged || (effMask&inhTheme != 0 && (ec.fontSize != prev.fontSize || ec.family != prev.family))
 	if metricsDirty {
 		ec.clearLayoutCache()
 		ec.clearPreferredX()

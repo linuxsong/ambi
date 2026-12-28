@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
@@ -2172,6 +2173,135 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	t.Run("scrollbar_thumb_drag_vs_multi_pointer_edge_scroll", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(80))
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(4, 4),
+				ScrollController: ctrl,
+			}).ID("sb_mp_ed").Style(NewStyle().Width(220).Height(120).ScrollbarVisibility(ScrollbarVisibilityVisible).Build())
+		}), 280, 180, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("sb_mp_ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		sc := edNode.scrollCold()
+		wb, _ := nodeWindowBounds(hc.win.pipeline.tree, edNode)
+		insidePt := Point{X: wb.X + 20, Y: wb.Y + 20}
+		belowPt := Point{X: wb.X + 20, Y: wb.Y + wb.Height + 48}
+
+		thumbCenter := func() (Point, scrollbarAxisGeom) {
+			var ax presentedScrollbarAxis
+			found := false
+			for _, a := range hc.win.pipeline.render.presentedScrollbars().axes {
+				if a.nodeID == edID && a.axis == scrollbarVertical {
+					ax = a
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("missing presented vertical scrollbar for editable %d", edID)
+			}
+			_, geom, ok := liveScrollbarAxisGeom(hc.win.pipeline.tree, edID, scrollbarVertical, true)
+			if !ok || geom.trackSpan <= 0 {
+				t.Fatalf("expected live vertical scrollbar geom, got ok=%v geom=%+v", ok, geom)
+			}
+			return Point{X: ax.winThumbRect.X + ax.winThumbRect.Width/2, Y: ax.winThumbRect.Y + ax.winThumbRect.Height/2}, geom
+		}
+
+		// 1. Touch 1 edge-scrolls first, then Mouse grabs thumb -> tick yields and disarms without drifting offset.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 101, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: insidePt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 101, Primary: true, Buttons: PointerButtonsPrimary, Position: belowPt})
+		hc.Advance(16 * time.Millisecond)
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("expected Touch 1 edge auto-scroll to advance offset, got %v", ctrl.Offset().Y)
+		}
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer armed before scrollbar thumb grab")
+		}
+		hc.Settle()
+		thumbPt, _ := thumbCenter()
+		sendEditMouseDown(hc, thumbPt, ModifierNone, 1)
+		if !hc.win.scroll.drag.active() || hc.win.scroll.drag.target.nodeID != edID {
+			t.Fatalf("expected active scrollbar thumb drag, got %+v", hc.win.scroll.drag)
+		}
+		heldY := ctrl.Offset().Y
+		// If an edge-scroll timer tick fires before the next vsync commit, it must yield and disarm immediately.
+		hc.win.onEditableEdgeScrollTick()
+		if ctrl.Offset().Y != heldY || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("pre-vsync edge-scroll tick did not yield to thumb drag: off=%v want=%v armed=%v",
+				ctrl.Offset().Y, heldY, hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		hc.Advance(64 * time.Millisecond)
+		if ctrl.Offset().Y != heldY {
+			t.Fatalf("edge auto-scroll drifted during active thumb drag: got %v want %v", ctrl.Offset().Y, heldY)
+		}
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("edge auto-scroll timer must disarm when scrollbar thumb drag owns the node")
+		}
+		// Additional Touch 1 edge moves while Mouse holds thumb must not re-arm timer or drift offset.
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 101, Primary: true, Buttons: PointerButtonsPrimary, Position: Point{X: belowPt.X, Y: belowPt.Y + 4}})
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) || ctrl.Offset().Y != heldY {
+			t.Fatalf("Touch 1 move during thumb drag re-armed or drifted: armed=%v off=%v want=%v",
+				hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey), ctrl.Offset().Y, heldY)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 101, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 101, Primary: true, Position: belowPt})
+		sendEditMouseUp(hc, thumbPt)
+		hc.Settle()
+
+		// 2. Commit-time yield: Touch 1 arms timer, Mouse grabs thumb, Frame() disarms via retireEditableOnCommit.
+		scrollCtrlTo(hc, ctrl, Point{})
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 102, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: insidePt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 102, Primary: true, Buttons: PointerButtonsPrimary, Position: belowPt})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge auto-scroll timer armed before commit-time thumb grab")
+		}
+		thumbPt, _ = thumbCenter()
+		sendEditMouseDown(hc, thumbPt, ModifierNone, 1)
+		hc.Frame()
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("retireEditableOnCommit must disarm edge auto-scroll timer when scrollbar drag owns node")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 102, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 102, Primary: true, Position: belowPt})
+		sendEditMouseUp(hc, thumbPt)
+		hc.Settle()
+
+		// 3. Reverse ordering: Mouse grabs and drags thumb first, then Touch 1 drags past bottom -> no drift.
+		scrollCtrlTo(hc, ctrl, Point{})
+		thumbPt, geom := thumbCenter()
+		dragTarget := Point{X: thumbPt.X, Y: thumbPt.Y + float32(60)*geom.trackSpan/(sc.max.Y-sc.min.Y)}
+		sendEditMouseDown(hc, thumbPt, ModifierNone, 1)
+		sendEditMouseMove(hc, dragTarget)
+		if !hc.win.scroll.drag.active() || hc.win.scroll.drag.target.nodeID != edID {
+			t.Fatalf("expected active scrollbar thumb drag in reverse ordering, got %+v", hc.win.scroll.drag)
+		}
+		heldY2 := ctrl.Offset().Y
+		if !(heldY2 > 0 && heldY2 < sc.max.Y) {
+			t.Fatalf("expected mid-range thumb drag offset before Touch 1 drag, got %v (max=%v)", heldY2, sc.max.Y)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 103, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: insidePt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerTouch, PointerID: 103, Primary: true, Buttons: PointerButtonsPrimary, Position: belowPt})
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("edge auto-scroll timer must not arm while Mouse owns scrollbar thumb drag")
+		}
+		hc.Advance(64 * time.Millisecond)
+		if ctrl.Offset().Y != heldY2 {
+			t.Fatalf("reverse-ordering edge auto-scroll drifted during thumb drag: got %v want %v", ctrl.Offset().Y, heldY2)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 103, Primary: true, Button: PointerButtonPrimary, Position: belowPt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerTouch, PointerID: 103, Primary: true, Position: belowPt})
+		sendEditMouseUp(hc, dragTarget)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
@@ -2670,6 +2800,142 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 		}
 		if outerCtrl.Offset().Y != 0 {
 			t.Fatalf("outer ScrollView must not scroll on editable keys, got %v", outerCtrl.Offset().Y)
+		}
+	})
+
+	t.Run("preferredX_cleared_on_runtime_layout_direction_toggle", func(t *testing.T) {
+		neutralText := "123456789012345\n12\n123456789012345\n123456789012345\n123456789012345\n123456789012345\n"
+		st := NewTextFieldState(neutralText)
+		app := NewApp()
+		app.SetLayoutDirection(LayoutDirectionLeftToRight)
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: MultiLine(3, 3),
+			}).ID("ed_dir").Style(NewStyle().Width(260).Height(72).Build())
+		}), app, 320, 160, 1, LayoutDirectionAutomatic, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed_dir")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		ec := edNode.editableCold()
+		hc.Focus(uint64(edID))
+
+		// 1. Start LTR, step Down from col 12 of line 0 onto short line "12" to establish LTR preferredX.
+		st.SetSelection(CollapsedSelection(12))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		hc.Settle()
+		if !ec.preferredX.valid {
+			t.Fatal("expected valid LTR preferredX on short line")
+		}
+		staleLTRX := ec.preferredX.x
+
+		// Flip runtime LayoutDirection LTR -> RTL; preferredX must clear and incremental oracle must match.
+		app.SetLayoutDirection(LayoutDirectionRightToLeft)
+		hc.Settle()
+		if edNode.effectiveLayoutDir() != LayoutDirectionRightToLeft {
+			t.Fatalf("effectiveLayoutDir = %v, want RTL", edNode.effectiveLayoutDir())
+		}
+		if ec.preferredX.valid {
+			t.Fatalf("LTR->RTL flip must clear preferredX, got %+v", ec.preferredX)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		scale := normalizeScale(ec.resolvedSig.scale)
+		shiftFn := ec.lineShiftFunc(max(ec.resolvedSig.contentW, 0), scale)
+		freshRTLX, _ := ec.blocks.Caret(st.PeekSelection().Focus, st.affinity, shiftFn)
+		wantDownRTL, _ := ec.blocks.VerticalAt(st.PeekSelection().Focus, st.affinity, 1, freshRTLX, shiftFn)
+		staleDownLTR, _ := ec.blocks.VerticalAt(st.PeekSelection().Focus, st.affinity, 1, staleLTRX*scale, shiftFn)
+		if wantDownRTL == staleDownLTR {
+			t.Fatalf("test setup requires distinct RTL (%d) vs stale LTR (%d) Down targets (freshX=%v staleX=%v)",
+				wantDownRTL, staleDownLTR, freshRTLX, staleLTRX*scale)
+		}
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		hc.Settle()
+		if got := st.PeekSelection().Focus; got != wantDownRTL {
+			t.Fatalf("Down after LTR->RTL flip landed at %d, want fresh RTL %d (stale LTR=%d)", got, wantDownRTL, staleDownLTR)
+		}
+		if !ec.preferredX.valid {
+			t.Fatal("expected valid RTL preferredX after RTL Down")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Flip back RTL -> LTR (clears RTL preferredX), re-establish LTR preferredX, flip LTR -> RTL, verify PageDown.
+		app.SetLayoutDirection(LayoutDirectionLeftToRight)
+		hc.Settle()
+		if ec.preferredX.valid {
+			t.Fatalf("RTL->LTR flip must clear preferredX, got %+v", ec.preferredX)
+		}
+		st.SetSelection(CollapsedSelection(12))
+		hc.Settle()
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDown}, "linux")
+		hc.Settle()
+		if !ec.preferredX.valid {
+			t.Fatal("expected valid LTR preferredX before PageDown RTL toggle")
+		}
+		staleLTRX2 := ec.preferredX.x
+		app.SetLayoutDirection(LayoutDirectionRightToLeft)
+		hc.Settle()
+		if ec.preferredX.valid {
+			t.Fatalf("second LTR->RTL flip must clear preferredX, got %+v", ec.preferredX)
+		}
+		scale = normalizeScale(ec.resolvedSig.scale)
+		shiftFn = ec.lineShiftFunc(max(ec.resolvedSig.contentW, 0), scale)
+		pageH := editablePageHeight(edNode)
+		lineH := ec.blocks.LineHeight() / scale
+		pageLines := min(max(1, int(math.Floor(float64(pageH)/float64(lineH)))), max(1, ec.blocks.LineCount()))
+		freshRTLX2, _ := ec.blocks.Caret(st.PeekSelection().Focus, st.affinity, shiftFn)
+		wantPageRTL, _ := ec.blocks.VerticalAt(st.PeekSelection().Focus, st.affinity, pageLines, freshRTLX2, shiftFn)
+		stalePageLTR, _ := ec.blocks.VerticalAt(st.PeekSelection().Focus, st.affinity, pageLines, staleLTRX2*scale, shiftFn)
+		if wantPageRTL == stalePageLTR {
+			t.Fatalf("test setup requires distinct RTL (%d) vs stale LTR (%d) PageDown targets", wantPageRTL, stalePageLTR)
+		}
+		dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyPageDown}, "linux")
+		hc.Settle()
+		if got := st.PeekSelection().Focus; got != wantPageRTL {
+			t.Fatalf("PageDown after LTR->RTL flip landed at %d, want fresh RTL %d (stale LTR=%d)", got, wantPageRTL, stalePageLTR)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Dynamic-style editable toggling own LayoutDirection via signal covers resolveDynamicNodeStyle.
+		stDyn := NewTextFieldState(neutralText)
+		dirSig := NewState(LayoutDirectionLeftToRight)
+		hcDyn := newEditableTestHC(Func(func(cx *Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stDyn,
+				LineLimits: MultiLine(3, 3),
+			}).ID("ed_dyn_dir").Style(
+				NewStyle().Width(260).Height(72).LayoutDirection(dirSig.Get(cx)).
+					Focus(NewStyle().BorderWidth(1).Build()).Build(),
+			)
+		}), nil, 320, 160, 1, LayoutDirectionLeftToRight, true)
+		defer hcDyn.Close()
+
+		dynID, _ := hcDyn.win.pipeline.tree.lookupByID("ed_dyn_dir")
+		dynNode := hcDyn.win.pipeline.tree.arena.resolve(dynID)
+		dynEC := dynNode.editableCold()
+		hcDyn.Focus(uint64(dynID))
+		stDyn.SetSelection(CollapsedSelection(12))
+		hcDyn.Settle()
+		dispatchEditableKeyOS(hcDyn, dynID, KeyEvent{Key: KeyDown}, "linux")
+		hcDyn.Settle()
+		if !dynEC.preferredX.valid {
+			t.Fatal("expected valid preferredX on dynamic-style editable before dir flip")
+		}
+		dirSig.Set(LayoutDirectionRightToLeft)
+		hcDyn.Settle()
+		if dynNode.effectiveLayoutDir() != LayoutDirectionRightToLeft || dynEC.preferredX.valid {
+			t.Fatalf("dynamic-style LTR->RTL flip failed: dir=%v pref=%+v", dynNode.effectiveLayoutDir(), dynEC.preferredX)
+		}
+		if err := hcDyn.VerifyIncremental(); err != nil {
+			t.Fatal(err)
 		}
 	})
 

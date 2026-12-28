@@ -365,7 +365,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	case kindText:
 		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
 	case kindEditableText:
-		p.syncEditableStyle(n, rs, nextCtx, effMask)
+		p.syncEditableStyle(n, rs, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:
@@ -544,7 +544,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
 	case kindEditableText:
-		p.syncEditableStyle(n, dst, nextCtx, effMask)
+		p.syncEditableStyle(n, dst, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:

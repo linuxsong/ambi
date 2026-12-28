@@ -49,6 +49,7 @@ type framePipeline struct {
 	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
 	render                  renderBridge
+	scrollbar               scrollbarPaintState
 	canvasImages            canvasImageTracker
 	paths                   *pathCache
 	pendingCheckPanic       *pendingCheckPanic
@@ -102,6 +103,10 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 		tree:   tree,
 		fonts:  fonts,
 		render: newRenderBridge(),
+		scrollbar: scrollbarPaintState{
+			drawableAxes:     make(map[NodeID]uint8),
+			nextDrawableAxes: make(map[NodeID]uint8),
+		},
 	}
 }
 
@@ -396,11 +401,14 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 }
 
 type paintCanvasTxMark struct {
-	subLogLen   int
-	imageLogLen int
-	animLogLen  int
-	drawnLogLen int
-	recLogLen   int
+	subLogLen       int
+	imageLogLen     int
+	animLogLen      int
+	drawnLogLen     int
+	recLogLen       int
+	sbCommitLogLen  int
+	sbAnimLogLen    int
+	sbTrackedLogLen int
 }
 
 func (p *framePipeline) beginCanvasPaintTx() {
@@ -410,6 +418,10 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:0]
 	clear(p.pendingCanvasRecordings)
 	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
+	clear(p.scrollbar.commitLog)
+	p.scrollbar.commitLog = p.scrollbar.commitLog[:0]
+	p.scrollbar.animLog = p.scrollbar.animLog[:0]
+	p.scrollbar.trackedLog = p.scrollbar.trackedLog[:0]
 	if !p.verifyOnly {
 		p.canvasPaintTxActive = true
 		p.canvasImages.begin()
@@ -421,11 +433,14 @@ func (p *framePipeline) beginCanvasPaintTx() {
 
 func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
 	return paintCanvasTxMark{
-		subLogLen:   len(p.pendingCanvasSubLog),
-		imageLogLen: p.canvasImages.mark(),
-		animLogLen:  len(p.pendingCanvasAnimLog),
-		drawnLogLen: len(p.pendingDrawnCanvasLog),
-		recLogLen:   len(p.pendingCanvasRecordings),
+		subLogLen:       len(p.pendingCanvasSubLog),
+		imageLogLen:     p.canvasImages.mark(),
+		animLogLen:      len(p.pendingCanvasAnimLog),
+		drawnLogLen:     len(p.pendingDrawnCanvasLog),
+		recLogLen:       len(p.pendingCanvasRecordings),
+		sbCommitLogLen:  len(p.scrollbar.commitLog),
+		sbAnimLogLen:    len(p.scrollbar.animLog),
+		sbTrackedLogLen: len(p.scrollbar.trackedLog),
 	}
 }
 
@@ -452,6 +467,16 @@ func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
 		clear(p.pendingCanvasRecordings[m.recLogLen:])
 		p.pendingCanvasRecordings = p.pendingCanvasRecordings[:m.recLogLen]
 	}
+	if m.sbCommitLogLen < len(p.scrollbar.commitLog) {
+		clear(p.scrollbar.commitLog[m.sbCommitLogLen:])
+		p.scrollbar.commitLog = p.scrollbar.commitLog[:m.sbCommitLogLen]
+	}
+	if m.sbAnimLogLen < len(p.scrollbar.animLog) {
+		p.scrollbar.animLog = p.scrollbar.animLog[:m.sbAnimLogLen]
+	}
+	if m.sbTrackedLogLen < len(p.scrollbar.trackedLog) {
+		p.scrollbar.trackedLog = p.scrollbar.trackedLog[:m.sbTrackedLogLen]
+	}
 }
 
 func (p *framePipeline) rollbackCanvasPaintTx() {
@@ -466,6 +491,7 @@ func (p *framePipeline) rollbackCanvasPaintTx() {
 }
 
 func (p *framePipeline) commitCanvasPaintTx() {
+	p.commitScrollbarPaintTx()
 	if p.verifyOnly {
 		if len(p.pendingCanvasAnimLog) == 0 {
 			if len(p.verifyCanvasAnimIDs) > 0 {
@@ -556,6 +582,7 @@ func (p *framePipeline) clearEmptyCanvasState() {
 	if p == nil {
 		return
 	}
+	p.clearEmptyScrollbarState()
 	p.pendingCheckPanic = nil
 	if p.verifyOnly {
 		clear(p.verifyCanvasAnimIDs)
@@ -1020,6 +1047,9 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	}
 	if privateRich {
 		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
+	}
+	if !skipChildren && n.flags&flagScrollable != 0 {
+		p.paintNodeScrollbars(sc, n, rs, nodeTheme, scale, isPrivate)
 	}
 	if pushedClip {
 		sc.PopClip()

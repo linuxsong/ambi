@@ -104,6 +104,7 @@ func (w *Window) hide() {
 	w.hidden = true
 	w.hideGen++
 	w.bumpActiveEditPasteEpoch()
+	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		if wasVisibleActive {
@@ -129,7 +130,29 @@ func (w *Window) show() {
 	}
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
+	w.resumeScrollbars()
 	if w.animating() {
+		w.wakeIfNeedsNextFrame()
+	}
+}
+
+func (w *Window) resumeScrollbars() { //nolint:unused // invoked by Window.show/setActive (wired to host lifecycle in M1.6)
+	if w == nil || w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	needWake := false
+	if windowScrollbarAutoHideActive(w) {
+		if w.scroll.needAutoHideRebuild {
+			w.pipeline.render.visualStale = true
+			needWake = true
+		}
+		earliest, hasEarliest, anyDue := w.scanScrollbarAutoHideDeadlines(w.currentNow())
+		if anyDue {
+			needWake = true
+		}
+		w.syncScrollbarIdleTimer(earliest, hasEarliest)
+	}
+	if needWake {
 		w.wakeIfNeedsNextFrame()
 	}
 }

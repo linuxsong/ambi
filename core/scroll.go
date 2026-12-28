@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 )
@@ -32,6 +33,9 @@ const (
 )
 
 // ScrollViewSpec configures a ScrollView element.
+// ScrollbarX and ScrollbarY provide per-axis fallback visibility overrides;
+// explicit Style.ScrollbarVisibility declarations take precedence over spec values,
+// which in turn fall back to ScrollbarVisibilityAutomatic.
 type ScrollViewSpec struct {
 	Axis          ScrollAxis
 	Controller    *ScrollController
@@ -324,9 +328,19 @@ func (c *ScrollController) ScrollToIndex(cx *Cx, index int, opts ScrollOptions) 
 	c.enqueueCmd(cx, scrollCommand{kind: scrollCmdToIndex, index: index}, opts, "ScrollController.ScrollToIndex")
 }
 
-// FlashScrollbars validates the UI write phase and is a no-op until M1.4b-2.
+// FlashScrollbars validates the UI write phase and queues a transient scrollbar reveal.
 func (c *ScrollController) FlashScrollbars(cx *Cx) {
-	_ = resolveScrollWriteWindow(cx, "ScrollController.FlashScrollbars")
+	w := resolveScrollWriteWindow(cx, "ScrollController.FlashScrollbars")
+	if w == nil {
+		return
+	}
+	now := w.currentNow()
+	w.scroll.commands = append(w.scroll.commands, scrollCommand{
+		kind:       scrollCmdFlash,
+		ctrl:       c,
+		acceptedAt: now,
+	})
+	w.wakeIfNeedsNextFrame()
 }
 
 // ScrollIntoView scrolls enclosing scroll containers within the same layer so
@@ -455,6 +469,13 @@ type scrollCold struct {
 	childrenGeomEpoch  uint64
 	cachedGeomEpoch    uint64
 	cachedContentValid bool
+
+	// Scrollbar visual state committed atomically by commitScrollbarPaintTx.
+	scrollbar            [2]scrollbarAxisState
+	flashPending         bool
+	flashAcceptedAt      time.Time
+	lastPaintedOffset    Point
+	hasLastPaintedOffset bool
 
 	// Main-tree-only observation state (excluded from Oracle comparison).
 	inDirtyPrev         bool
@@ -660,6 +681,14 @@ func nodePrevWindowBounds(n *RenderNode) (Rect, bool) {
 }
 
 func nodeWindowClipRect(tree *treeStore, n *RenderNode) Rect {
+	var scale float32 = 1
+	if tree != nil {
+		scale = normalizeScale(tree.presentedScale)
+	}
+	return nodeWindowClipRectAtScale(n, scale)
+}
+
+func nodeWindowClipRectAtScale(n *RenderNode, scale float32) Rect {
 	geom := eventGeometryNode(n)
 	if geom == nil || geom.flags&flagHidden != 0 {
 		return Rect{}
@@ -667,10 +696,7 @@ func nodeWindowClipRect(tree *treeStore, n *RenderNode) Rect {
 	if geom.isOverlayHost() {
 		return geom.clipRect
 	}
-	var scale float32 = 1
-	if tree != nil {
-		scale = normalizeScale(tree.presentedScale)
-	}
+	s := normalizeScale(scale)
 	var clip Rect
 	hasClip := false
 	for cur := geom.parentPtr; cur != nil; cur = cur.parentPtr {
@@ -682,7 +708,7 @@ func nodeWindowClipRect(tree *treeStore, n *RenderNode) Rect {
 		}
 		if cur.flags&flagScrollable != 0 && hasClip {
 			if sc := cur.scrollCold(); sc != nil {
-				shift := sc.presentedScrollShift(scale)
+				shift := sc.presentedScrollShift(s)
 				clip.X -= shift.X
 				clip.Y -= shift.Y
 			}
@@ -739,6 +765,7 @@ const (
 	scrollCmdToIndex
 	scrollCmdIntoView
 	scrollCmdRevealFocus
+	scrollCmdFlash
 )
 
 type scrollCommand struct {
@@ -751,6 +778,7 @@ type scrollCommand struct {
 	offset           Point
 	index            int
 	hasCallback      bool
+	acceptedAt       time.Time
 }
 
 type settlementOutcome uint8
@@ -838,13 +866,56 @@ type scrollSettlementUndo struct {
 	membersExtra []NodeID
 }
 
+type scrollFlashUndo struct {
+	nodeID          NodeID
+	flashPending    bool
+	flashAcceptedAt time.Time
+}
+
 type scrollFrameUndo struct {
-	offsetsBuf [4]scrollOffsetUndo
-	offsetsLen int
-	offsetsExt []scrollOffsetUndo
-	slotsBuf   [4]scrollSettlementUndo
-	slotsLen   int
-	slotsExt   []scrollSettlementUndo
+	offsetsBuf         [4]scrollOffsetUndo
+	offsetsLen         int
+	offsetsExt         []scrollOffsetUndo
+	slotsBuf           [4]scrollSettlementUndo
+	slotsLen           int
+	slotsExt           []scrollSettlementUndo
+	hasPendingFlashLen bool
+	pendingFlashLen    int
+	flashBuf           [4]scrollFlashUndo
+	flashLen           int
+	flashExt           []scrollFlashUndo
+}
+
+func (st *presentRestartState) recordScrollFlashUndo(p *framePipeline, n *RenderNode, sc *scrollCold) {
+	if st == nil || p == nil || n == nil || sc == nil {
+		return
+	}
+	u := &st.scrollUndo
+	if !u.hasPendingFlashLen {
+		u.hasPendingFlashLen = true
+		u.pendingFlashLen = len(p.scrollbar.pendingFlashScrollIDs)
+	}
+	for i := range u.flashLen {
+		if u.flashBuf[i].nodeID == n.id {
+			return
+		}
+	}
+	for i := range u.flashExt {
+		if u.flashExt[i].nodeID == n.id {
+			return
+		}
+	}
+	entry := scrollFlashUndo{
+		nodeID:          n.id,
+		flashPending:    sc.flashPending,
+		flashAcceptedAt: sc.flashAcceptedAt,
+	}
+	if u.flashLen < len(u.flashBuf) {
+		u.flashBuf[u.flashLen] = entry
+		u.flashLen++
+		return
+	}
+	u.flashExt = append(u.flashExt, entry)
 }
 
 type executedExplicitScroll struct {
@@ -958,8 +1029,27 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 	for i := range u.slotsExt {
 		restoreSlot(u.slotsExt[i])
 	}
+	if u.hasPendingFlashLen && u.pendingFlashLen <= len(p.scrollbar.pendingFlashScrollIDs) {
+		p.scrollbar.pendingFlashScrollIDs = p.scrollbar.pendingFlashScrollIDs[:u.pendingFlashLen]
+	}
 	if p.tree == nil {
 		return
+	}
+	restoreFlash := func(f scrollFlashUndo) {
+		n := p.tree.arena.resolve(f.nodeID)
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if sc := n.scrollCold(); sc != nil {
+			sc.flashPending = f.flashPending
+			sc.flashAcceptedAt = f.flashAcceptedAt
+		}
+	}
+	for i := range u.flashLen {
+		restoreFlash(u.flashBuf[i])
+	}
+	for i := range u.flashExt {
+		restoreFlash(u.flashExt[i])
 	}
 	restoreOffset := func(o scrollOffsetUndo) {
 		n := p.tree.arena.resolve(o.nodeID)
@@ -992,10 +1082,12 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 }
 
 type scrollWindowState struct {
-	commands           []scrollCommand
-	pendingSettlements []pendingSettlement
-	nextSettlementSeq  uint64
-	offsetsDirty       bool
+	commands            []scrollCommand
+	pendingSettlements  []pendingSettlement
+	nextSettlementSeq   uint64
+	offsetsDirty        bool
+	autoHideTracked     []NodeID
+	needAutoHideRebuild bool
 }
 
 func (w *Window) hasPendingScrollWork() bool {
@@ -1351,13 +1443,13 @@ func (p *framePipeline) validateScrollCmd(cmd scrollCommand, domNode *RenderNode
 }
 
 func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivors []resolvedScrollCmd, next resolvedScrollCmd) {
-	if next.cmd.kind == scrollCmdRevealFocus {
+	if next.cmd.kind == scrollCmdRevealFocus || next.cmd.kind == scrollCmdFlash {
 		return
 	}
 	nextIsIntoView := next.cmd.kind == scrollCmdIntoView
 	for i := range survivors {
 		prev := &survivors[i]
-		if prev.cmd.kind == 0 || prev.cmd.kind == scrollCmdRevealFocus {
+		if prev.cmd.kind == 0 || prev.cmd.kind == scrollCmdRevealFocus || prev.cmd.kind == scrollCmdFlash {
 			continue
 		}
 		prevIsIntoView := prev.cmd.kind == scrollCmdIntoView
@@ -1413,6 +1505,10 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 		if entry.cmd.kind == 0 {
 			continue
 		}
+		if entry.cmd.kind == scrollCmdFlash {
+			p.executeFlashScrollbarsCommand(st, entry.cmd, entry.node)
+			continue
+		}
 		var rec *executedExplicitScroll
 		if !p.verifyOnly && p.win != nil && entry.cmd.kind != scrollCmdRevealFocus {
 			rec = st.allocExecutedExplicitScroll(entry.cmd)
@@ -1423,6 +1519,31 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 			p.executeControllerCommand(st, rec, entry.cmd, entry.node, entry.target, entry.slotIdx)
 		}
 	}
+}
+
+func nodeLiveScrollable(n *RenderNode) bool {
+	return n != nil && n.flags&flagDead == 0 && n.flags&flagScrollable != 0
+}
+
+func (p *framePipeline) executeFlashScrollbarsCommand(st *presentRestartState, cmd scrollCommand, n *RenderNode) {
+	if !nodeLiveScrollable(n) {
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		return
+	}
+	if !p.verifyOnly && p.win != nil {
+		st.recordScrollFlashUndo(p, n, sc)
+	}
+	if !sc.flashPending || cmd.acceptedAt.After(sc.flashAcceptedAt) {
+		sc.flashAcceptedAt = cmd.acceptedAt
+	}
+	sc.flashPending = true
+	if !slices.Contains(p.scrollbar.pendingFlashScrollIDs, n.id) {
+		p.scrollbar.pendingFlashScrollIDs = append(p.scrollbar.pendingFlashScrollIDs, n.id)
+	}
+	p.tree.markDirty(n, dirtyPaint)
 }
 
 func (p *framePipeline) processRemainingScrollCommands(st *presentRestartState) {

@@ -308,6 +308,7 @@ type App struct {
 	actionHandlers         map[string]ActionHandler
 	theme                  *Theme
 	layoutDir              LayoutDirection
+	scrollbarAutoHide      bool
 	controlSize            ControlSize
 	controlSizeDep         sourceCore
 	componentStyles        *ComponentStyles
@@ -537,6 +538,37 @@ func (a *App) SetTheme(t *Theme) {
 			w.onAppThemeChanged()
 		}
 	})
+}
+
+// setScrollbarAutoHide updates the application-wide scrollbar auto-hide policy
+// (wired to platform preference buses in M1.6).
+func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platform preference buses in M1.6
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.setScrollbarAutoHide")
+	if a.scrollbarAutoHide == on {
+		return
+	}
+	a.scrollbarAutoHide = on
+	for _, w := range a.windows {
+		if w == nil || w.closed || w.pipeline == nil {
+			continue
+		}
+		w.pipeline.render.visualStale = true
+		if !on {
+			w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
+			w.scroll.autoHideTracked = w.scroll.autoHideTracked[:0]
+			w.scroll.needAutoHideRebuild = false
+		} else if w.hidden {
+			w.scroll.needAutoHideRebuild = true
+		} else {
+			w.scroll.needAutoHideRebuild = false
+		}
+		if !w.hidden {
+			w.wakeIfNeedsNextFrame()
+		}
+	}
 }
 
 // LayoutDirection returns the application default layout direction.

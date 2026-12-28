@@ -630,8 +630,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.frameGen++
 		gen = p.frameGen
 	}
+	var prevSem semPublishSnapshot
+	semSaved := false
 	p.producingFrame = true
 	defer func() {
+		p.finishFrameSemantics(semSaved, gen, prevSem)
 		p.producingFrame = false
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
@@ -704,6 +707,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.tree.rebuildIDIndex()
 	}
 	if !skipPaint {
+		prevSem, semSaved = p.beginFrameSemantics(gen)
 		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
 	}
 	if verify {
@@ -800,12 +804,34 @@ func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layo
 	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
 }
 
+func (p *framePipeline) beginFrameSemantics(gen uint64) (semPublishSnapshot, bool) {
+	if gen == 0 || p == nil || p.tree == nil {
+		return semPublishSnapshot{}, false
+	}
+	snap := p.tree.sem.capturePublishSnapshot()
+	p.tree.sem.preCommitTree = snap.tree
+	return snap, true
+}
+
+func (p *framePipeline) finishFrameSemantics(semSaved bool, gen uint64, prevSem semPublishSnapshot) {
+	if !semSaved || p == nil || p.tree == nil {
+		return
+	}
+	p.tree.sem.preCommitTree = nil
+	if p.presentedGen < gen {
+		p.tree.sem.restorePublishSnapshot(prevSem)
+	}
+}
+
 func (p *framePipeline) commitPresentedGen(gen uint64) {
 	if p == nil || gen == 0 {
 		return
 	}
 	p.presentedGen = gen
 	p.hasEverPresented = true
+	if p.tree != nil {
+		p.tree.sem.preCommitTree = nil
+	}
 	w := p.win
 	if w == nil {
 		return

@@ -1154,6 +1154,7 @@ type semExportState struct {
 	axEnabled      bool
 	cache          map[NodeID]*semOut
 	tree           *SemanticTree
+	preCommitTree  *SemanticTree
 	axRoot         *platform.AXNode
 	semHash        uint64
 	axHash         uint64
@@ -1165,6 +1166,48 @@ type semExportState struct {
 	anonAXIDByNode map[NodeID]string
 }
 
+type semPublishSnapshot struct {
+	tree           *SemanticTree
+	axRoot         *platform.AXNode
+	semHash        uint64
+	axHash         uint64
+	rev            uint64
+	lastIDRev      uint64
+	lastViewW      float32
+	lastViewH      float32
+	anonAXIDByNode map[NodeID]string
+	dirty          bool
+}
+
+func (s *semExportState) capturePublishSnapshot() semPublishSnapshot {
+	return semPublishSnapshot{
+		tree:           s.tree,
+		axRoot:         s.axRoot,
+		semHash:        s.semHash,
+		axHash:         s.axHash,
+		rev:            s.rev,
+		lastIDRev:      s.lastIDRev,
+		lastViewW:      s.lastViewW,
+		lastViewH:      s.lastViewH,
+		anonAXIDByNode: s.anonAXIDByNode,
+		dirty:          s.dirty,
+	}
+}
+
+func (s *semExportState) restorePublishSnapshot(snap semPublishSnapshot) {
+	exported := s.tree != snap.tree || s.rev != snap.rev || s.semHash != snap.semHash
+	s.tree = snap.tree
+	s.axRoot = snap.axRoot
+	s.semHash = snap.semHash
+	s.axHash = snap.axHash
+	s.rev = snap.rev
+	s.lastIDRev = snap.lastIDRev
+	s.lastViewW = snap.lastViewW
+	s.lastViewH = snap.lastViewH
+	s.anonAXIDByNode = snap.anonAXIDByNode
+	s.dirty = snap.dirty || exported
+}
+
 func (s *semExportState) reset() {
 	if s == nil {
 		return
@@ -1174,6 +1217,7 @@ func (s *semExportState) reset() {
 	clear(s.cache)
 	s.cache = nil
 	s.tree = nil
+	s.preCommitTree = nil
 	s.axRoot = nil
 	s.semHash = 0
 	s.axHash = 0

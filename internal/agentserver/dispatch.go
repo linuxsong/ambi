@@ -369,7 +369,11 @@ func (sess *session) handleAct(req agent.Request) {
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Op, rev: p.Rev, arg: p.Value}
 	preAuth := func(w corebridge.AgentWindow) *agent.Error {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
-		return sess.requireOn(w, corebridge.AgentCapInteract, hiddenMax)
+		minCap := corebridge.AgentCapInteract
+		if p.Op == agent.OpSetValue {
+			minCap = corebridge.AgentCapMutate
+		}
+		return sess.requireOn(w, minCap, hiddenMax)
 	}
 	sess.once(req, p.RequestID, op, preAuth, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()

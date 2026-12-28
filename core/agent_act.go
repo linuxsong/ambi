@@ -93,10 +93,24 @@ func (w *Window) effectiveAgentCap(reqGranted, reqHiddenMax uint8) uint8 {
 }
 
 func nodeActivateCap(target *RenderNode) uint8 {
-	if target != nil && target.cold != nil && target.cold.interact != nil && !isEmptyActionCall(target.cold.interact.actionCall) {
-		return max(corebridge.AgentCapInteract, mapCoreCapabilityToBridge(target.cold.interact.actionCall.actionCap()))
+	if target == nil || target.cold == nil {
+		return corebridge.AgentCapInteract
 	}
-	return corebridge.AgentCapInteract
+	if target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
+		return corebridge.AgentCapMutate
+	}
+	ic := target.cold.interact
+	if ic == nil {
+		return corebridge.AgentCapInteract
+	}
+	need := corebridge.AgentCapInteract
+	if ic.onClick != nil {
+		need = corebridge.AgentCapMutate
+	}
+	if !isEmptyActionCall(ic.actionCall) {
+		need = max(need, mapCoreCapabilityToBridge(ic.actionCall.actionCap()))
+	}
+	return need
 }
 
 func actNodeCap(target *RenderNode, op agentActOp) uint8 {
@@ -397,18 +411,26 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 	}
 
 	var status semanticActionStatus
+	var dispatchErr error
 	w.withAgentDispatchScope(func(epoch uint64) {
-		status = w.dispatchSemanticActionResult(target.id, op.toSemMask(), req.ValueString, epoch)
+		status, dispatchErr = w.dispatchSemanticActionResult(target.id, op.toSemMask(), req.ValueString, epoch)
 	})
-	return w.mapSemanticActionStatus(req, status, prevGen, prevExtQueueLen)
+	return w.mapSemanticActionStatus(req, status, dispatchErr, prevGen, prevExtQueueLen)
 }
 
 func (w *Window) mapSemanticActionStatus(
 	req corebridge.AgentActRequest,
 	status semanticActionStatus,
+	dispatchErr error,
 	prevGen uint64,
 	prevExtQueueLen int,
 ) corebridge.AgentExecResult {
+	if dispatchErr != nil {
+		return corebridge.AgentExecResult{
+			Executed: true,
+			Err:      mapActionHandlerError(dispatchErr),
+		}
+	}
 	switch status {
 	case semActionOK:
 		return corebridge.AgentExecResult{

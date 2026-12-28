@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1041,5 +1042,121 @@ func TestDevAttachAgentRootComputedCheckCleanResolvesAct(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("Act timed out after single Frame() converging rootSub computedCheck -> computedClean")
+	}
+}
+
+func TestDevAgentActCapabilityMatrix(t *testing.T) {
+	interactAct := core.NewAction("e2e.cap.interact", core.Interact)
+	mutateAct := core.NewAction("e2e.cap.mutate", core.Mutate)
+	sensAct := core.NewAction("e2e.cap.sensitive", core.Sensitive)
+	var runs []string
+
+	h := dev.NewHeadless(core.Column(
+		core.Div().ID("pure-interact").Action(interactAct).
+			On(interactAct.Handle(func(*core.Cx) error { runs = append(runs, "pure-interact"); return nil })),
+		core.Div().ID("click-only").OnClick(func(*core.Cx) { runs = append(runs, "click-only") }),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleButton).OnActivate(func(*core.Cx) {
+				runs = append(runs, "sem-activate")
+			}).Build(),
+			core.Div().ID("sem-activate"),
+		),
+		core.Div().ID("hybrid-interact").
+			OnClick(func(*core.Cx) { runs = append(runs, "hybrid-int-click") }).
+			Action(interactAct).
+			On(interactAct.Handle(func(*core.Cx) error { runs = append(runs, "hybrid-int-act"); return nil })),
+		core.Div().ID("hybrid-sens").
+			OnClick(func(*core.Cx) { runs = append(runs, "hybrid-sens-click") }).
+			Action(sensAct).
+			On(sensAct.Handle(func(*core.Cx) error { runs = append(runs, "hybrid-sens-act"); return nil })),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleCheckbox).Checked(core.TriStateFalse).Build(),
+			core.Div().ID("toggle-click").OnClick(func(*core.Cx) { runs = append(runs, "toggle-click") }),
+		),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleButton).Expanded(false).OnActivate(func(*core.Cx) {
+				runs = append(runs, "exp-onactivate")
+			}).Build(),
+			core.Div().ID("exp-onactivate"),
+		),
+		core.WithSemantics(
+			core.NewSemantics().Role(core.RoleButton).Expanded(false).OnExpand(func(*core.Cx, bool) {
+				runs = append(runs, "exp-explicit")
+			}).Build(),
+			core.Div().ID("exp-explicit").Action(mutateAct),
+		),
+		core.Div().ID("plain-nonact"),
+	))
+	defer h.Close()
+	h.App().SetAgentCapability(core.Sensitive)
+
+	cInteract := h.Agent()
+	defer cInteract.Close()
+	mustHello(t, cInteract, agent.CapRead, agent.CapInteract)
+
+	cMutate := h.Agent()
+	defer cMutate.Close()
+	mustHello(t, cMutate, agent.CapRead, agent.CapInteract, agent.CapMutate)
+
+	cSensitive := h.Agent()
+	defer cSensitive.Close()
+	mustHello(t, cSensitive, agent.CapRead, agent.CapInteract, agent.CapMutate, agent.CapSensitive)
+
+	obs, err := cInteract.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Observe failed: %v", err)
+	}
+	rev := obs.Rev
+
+	// Allowed under Interact: pure Interact Action and explicit OnExpand.
+	if res, aerr := cInteract.Act(agent.ActParams{Rev: rev, Target: "pure-interact", Op: agent.OpActivate}); aerr != nil || !res.OK {
+		t.Fatalf("pure-interact under Interact = (%+v, %v), want OK", res, aerr)
+	}
+	if res, aerr := cInteract.Act(agent.ActParams{Rev: rev, Target: "exp-explicit", Op: agent.OpExpand}); aerr != nil || !res.OK {
+		t.Fatalf("exp-explicit under Interact = (%+v, %v), want OK", res, aerr)
+	}
+
+	// Non-activatable node returns ErrBadRequest (not ErrDenied) under both Interact and Mutate.
+	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "plain-nonact", Op: agent.OpActivate})
+	assertAgentErrCode(t, err, agent.ErrBadRequest)
+	_, err = cMutate.Act(agent.ActParams{Rev: rev, Target: "plain-nonact", Op: agent.OpActivate})
+	assertAgentErrCode(t, err, agent.ErrBadRequest)
+
+	// Denied under Interact, allowed under Mutate.
+	for _, tc := range []struct {
+		target string
+		op     string
+	}{
+		{"click-only", agent.OpActivate},
+		{"sem-activate", agent.OpActivate},
+		{"hybrid-interact", agent.OpActivate},
+		{"toggle-click", agent.OpToggle},
+		{"exp-onactivate", agent.OpExpand},
+	} {
+		_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: tc.target, Op: tc.op})
+		assertAgentErrCode(t, err, agent.ErrDenied)
+		if res, aerr := cMutate.Act(agent.ActParams{Rev: rev, Target: tc.target, Op: tc.op}); aerr != nil || !res.OK {
+			t.Fatalf("%s(%s) under Mutate = (%+v, %v), want OK", tc.target, tc.op, res, aerr)
+		}
+	}
+
+	// Hybrid OnClick + Sensitive Action: denied under Interact and Mutate, allowed under Sensitive.
+	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "hybrid-sens", Op: agent.OpActivate})
+	assertAgentErrCode(t, err, agent.ErrDenied)
+	_, err = cMutate.Act(agent.ActParams{Rev: rev, Target: "hybrid-sens", Op: agent.OpActivate})
+	assertAgentErrCode(t, err, agent.ErrDenied)
+	if res, aerr := cSensitive.Act(agent.ActParams{Rev: rev, Target: "hybrid-sens", Op: agent.OpActivate}); aerr != nil || !res.OK {
+		t.Fatalf("hybrid-sens under Sensitive = (%+v, %v), want OK", res, aerr)
+	}
+
+	wantRuns := []string{
+		"pure-interact", "exp-explicit",
+		"click-only", "sem-activate",
+		"hybrid-int-click", "hybrid-int-act",
+		"toggle-click", "exp-onactivate",
+		"hybrid-sens-click", "hybrid-sens-act",
+	}
+	if !slices.Equal(runs, wantRuns) {
+		t.Fatalf("runs = %v, want %v", runs, wantRuns)
 	}
 }

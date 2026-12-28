@@ -301,7 +301,7 @@ func (w *Window) agentWaitState() corebridge.AgentWindowWaitState {
 		state.HasPresented = pipe.hasEverPresented
 		state.Gen = pipe.frameGen
 		state.PresentedGen = pipe.presentedGen
-		if !w.closed && pipe.tree != nil && pipe.tree.sem.rev > state.SemRev {
+		if !w.closed && !pipe.producingFrame && pipe.presentedGen == pipe.frameGen && pipe.tree != nil && pipe.tree.sem.rev > state.SemRev {
 			state.SemRev = pipe.tree.sem.rev
 		}
 	}
@@ -401,6 +401,9 @@ func (w *Window) observeForAgent(redactPrivate bool, maxActionCap uint8) (corebr
 		return corebridge.AgentObserveSnapshot{}, aerr
 	}
 	rawTree := tree.sem.tree
+	if w.pipeline.producingFrame && tree.sem.preCommitTree != nil {
+		rawTree = tree.sem.preCommitTree
+	}
 	if rawTree == nil || rawTree.root == nil {
 		return corebridge.AgentObserveSnapshot{}, &corebridge.AgentError{
 			Code:    corebridge.AgentErrNotFound,

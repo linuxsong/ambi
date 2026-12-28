@@ -116,8 +116,14 @@ func keyActivatable(t *treeStore, n *RenderNode) bool {
 }
 
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
+	if err := r.activateNodeWithError(t, target); err != nil {
+		r.win.reportWindowError(err)
+	}
+}
+
+func (r *inputRouter) activateNodeWithError(t *treeStore, target *RenderNode) error {
 	if t == nil || !nodeEligibleForKeyInput(t, target) || target.cold == nil || target.cold.interact == nil {
-		return
+		return nil
 	}
 	targetID := target.id
 	onClick := target.cold.interact.onClick
@@ -126,14 +132,12 @@ func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
 		r.withNodeEventCx(t, target, onClick)
 	}
 	if isEmptyActionCall(call) || r.inActiveDispatchRevoked() {
-		return
+		return nil
 	}
 	if !nodeEligibleForKeyInput(t, t.arena.resolve(targetID)) {
-		return
+		return nil
 	}
-	if err := r.win.dispatchDirect(targetID, call); err != nil {
-		r.win.reportWindowError(err)
-	}
+	return r.win.dispatchDirect(targetID, call)
 }
 
 func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {

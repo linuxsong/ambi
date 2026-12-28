@@ -481,7 +481,16 @@ func TestAgentActCapCombinationsAndInvokeModalScope(t *testing.T) {
 	defer app.closeApp()
 	app.SetAgentCapability(Sensitive)
 
+	if got := nodeActivateCap(nil); got != corebridge.AgentCapInteract {
+		t.Fatalf("nodeActivateCap(nil) = %d, want AgentCapInteract", got)
+	}
+	if got := nodeActivateCap(&RenderNode{}); got != corebridge.AgentCapInteract {
+		t.Fatalf("nodeActivateCap(no cold) = %d, want AgentCapInteract", got)
+	}
+
+	interactAct := NewAction("cap.interact", Interact)
 	mutateAct := NewAction("cap.mutate", Mutate)
+	sensAct := NewAction("cap.sens", Sensitive)
 	typedSensAct := NewActionOf[int]("cap.typed_sens", Sensitive)
 	modalAct := NewAction("modal.inside", Interact)
 	outerAct := NewAction("modal.outside", Interact)
@@ -493,6 +502,27 @@ func TestAgentActCapCombinationsAndInvokeModalScope(t *testing.T) {
 		App: app,
 		Root: Func(func(cx *Cx) Element {
 			children := []Element{
+				Div().ID("pure-interact").Action(interactAct).
+					On(interactAct.Handle(func(*Cx) error { runs = append(runs, "pure-interact"); return nil })),
+				Div().ID("click-only").OnClick(func(*Cx) { runs = append(runs, "click-only") }),
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					runs = append(runs, "sem-activate")
+				}).Build(), Div().ID("sem-activate")),
+				Div().ID("hybrid-interact").
+					OnClick(func(*Cx) { runs = append(runs, "hybrid-int-click") }).
+					Action(interactAct).
+					On(interactAct.Handle(func(*Cx) error { runs = append(runs, "hybrid-int-act"); return nil })),
+				Div().ID("hybrid-sens").
+					OnClick(func(*Cx) { runs = append(runs, "hybrid-sens-click") }).
+					Action(sensAct).
+					On(sensAct.Handle(func(*Cx) error { runs = append(runs, "hybrid-sens-act"); return nil })),
+				WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateFalse).Build(),
+					Div().ID("toggle-click").OnClick(func(*Cx) { runs = append(runs, "toggle-click") }),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).OnActivate(func(*Cx) {
+					runs = append(runs, "exp-onactivate")
+				}).Build(), Div().ID("exp-onactivate")),
+				Div().ID("plain-nonact"),
 				Div().ID("act-btn").Action(mutateAct).
 					On(mutateAct.Handle(func(*Cx) error { runs = append(runs, "mutate"); return nil })),
 				Div().ID("argcall-btn").Action(typedSensAct.With(7)).
@@ -533,6 +563,70 @@ func TestAgentActCapCombinationsAndInvokeModalScope(t *testing.T) {
 
 	aw := hc.win.agentWindow()
 	rev := aw.WaitState().SemRev
+
+	// Pure Interact named .Action(...) succeeds under Interact.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "pure-interact", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil {
+		t.Fatalf("pure-interact under Interact failed: %+v", res)
+	}
+
+	// Plain OnClick requires Mutate.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "click-only", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("click-only under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "click-only", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("click-only under Mutate failed: %+v", res)
+	}
+
+	// Semantic OnActivate requires Mutate.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "sem-activate", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("sem-activate under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "sem-activate", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("sem-activate under Mutate failed: %+v", res)
+	}
+
+	// Hybrid OnClick + Interact Action requires Mutate (not downgraded to Interact).
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "hybrid-interact", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("hybrid-interact under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "hybrid-interact", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("hybrid-interact under Mutate failed: %+v", res)
+	}
+
+	// Hybrid OnClick + Sensitive Action requires Sensitive.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "hybrid-sens", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("hybrid-sens under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "hybrid-sens", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("hybrid-sens under Mutate = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "hybrid-sens", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}); res.Err != nil {
+		t.Fatalf("hybrid-sens under Sensitive failed: %+v", res)
+	}
+
+	// OnClick-backed toggle requires Mutate.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "toggle-click", Op: "toggle", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("toggle-click under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "toggle-click", Op: "toggle", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("toggle-click under Mutate failed: %+v", res)
+	}
+
+	// OnActivate-backed expand fallback requires Mutate.
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "exp-onactivate", Op: "expand", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("exp-onactivate under Interact = %+v, want denied", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "exp-onactivate", Op: "expand", GrantedCap: corebridge.AgentCapMutate}); res.Err != nil {
+		t.Fatalf("exp-onactivate under Mutate failed: %+v", res)
+	}
+
+	// Non-activatable node returns AgentErrBadRequest (never spurious AgentErrDenied).
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "plain-nonact", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("plain-nonact under Interact = %+v, want bad_request", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "plain-nonact", Op: "activate", GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("plain-nonact under Mutate = %+v, want bad_request", res)
+	}
 
 	// *Action callCap = Mutate: denied under Interact, allowed under Mutate.
 	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "act-btn", Op: "activate", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
@@ -576,8 +670,15 @@ func TestAgentActCapCombinationsAndInvokeModalScope(t *testing.T) {
 	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "modal.inside", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil {
 		t.Fatalf("modal.inside invoke failed: %+v", res)
 	}
-	if !slices.Equal(runs, []string{"mutate", "typed7", "exp-fallback", "exp-explicit", "modal"}) {
-		t.Fatalf("runs = %v", runs)
+	wantRuns := []string{
+		"pure-interact", "click-only", "sem-activate",
+		"hybrid-int-click", "hybrid-int-act",
+		"hybrid-sens-click", "hybrid-sens-act",
+		"toggle-click", "exp-onactivate",
+		"mutate", "typed7", "exp-fallback", "exp-explicit", "modal",
+	}
+	if !slices.Equal(runs, wantRuns) {
+		t.Fatalf("runs = %v, want %v", runs, wantRuns)
 	}
 }
 
@@ -767,6 +868,20 @@ func TestAgentHiddenAndInactiveWindowDispatchAndFlush(t *testing.T) {
 		t.Fatal("outer frame dismissDispatchAborted() = false after inner retireAll, want true")
 	}
 	router.leaveInputDispatch()
+
+	// P2-3: inner triggerPendingOverflow must also mark outer frames on dispatchFrameStack aborted.
+	router.enterAgentDispatch()
+	if router.dismissDispatchAborted() {
+		t.Fatal("outer agent dispatch frame must not start aborted before overflow")
+	}
+	router.enterInputDispatch(100, PointerMouse, PointerDown, PointerButtonPrimary)
+	router.triggerPendingOverflow()
+	router.leaveInputDispatch()
+	if !router.dismissDispatchAborted() {
+		t.Fatal("outer frame dismissDispatchAborted() = false after inner triggerPendingOverflow, want true")
+	}
+	router.leaveInputDispatch()
+	router.queue.overflow = false
 
 	// P2-2: Observe rejects appClosing with AgentErrNotFound.
 	app.postMu.Lock()
@@ -1108,10 +1223,31 @@ func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
 	openedHC.Close()
 
 	// 2. Window-scoped Invoke: typed arg, unfocused bubble to app handler, missing target, handler errors.
+	var reportedWinErrs []error
+	var disableSelfID NodeID
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		App:  app,
-		Root: Div().ID("root-box"),
+		App: app,
+		Root: Column(
+			Div().ID("root-box"),
+			Div().ID("act-badinput").Action(badInputAct),
+			Div().ID("act-fail").Action(failAct),
+			Div().ID("act-disable-self").OnClick(func(*Cx) {
+				if disableSelfID.Valid() {
+					if node := app.windows[len(app.windows)-1].pipeline.tree.arena.resolve(disableSelfID); node != nil {
+						node.flags |= flagDisabled
+					}
+				}
+			}).Action(failAct),
+			WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateFalse).Build(),
+				Div().ID("toggle-fail").Action(failAct),
+			),
+			WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).Build(),
+				Div().ID("expand-fail").Action(failAct),
+			),
+		),
 	})
+	app.OnError(func(err error) { reportedWinErrs = append(reportedWinErrs, err) })
+	defer app.OnError(nil)
 	aw := hc.win.agentWindow()
 	if res := aw.Invoke(corebridge.AgentInvokeRequest{
 		Action: "app.typed", Arg: []byte(`{"count":99}`), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapInteract,
@@ -1143,6 +1279,67 @@ func TestAgentInvokeTypedArgModalAndWindowless(t *testing.T) {
 	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
 		t.Fatalf("window Invoke denied = %+v", res)
 	}
+
+	// P2-2: Act activate / toggle / fallback expand propagate bound-action handler errors verbatim with Executed=true.
+	actRev := aw.WaitState().SemRev
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: actRev, Target: "act-badinput", Op: "activate", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || res.Err.Message != ErrInvalidInput.Error() || !res.Executed {
+		t.Fatalf("Act activate ErrInvalidInput = %+v, want bad_request+Executed+verbatim", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: actRev, Target: "act-fail", Op: "activate", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "boom" || !res.Executed {
+		t.Fatalf("Act activate generic err = %+v, want failed(boom)+Executed", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: actRev, Target: "toggle-fail", Op: "toggle", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "boom" || !res.Executed {
+		t.Fatalf("Act toggle generic err = %+v, want failed(boom)+Executed", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: actRev, Target: "expand-fail", Op: "expand", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "boom" || !res.Executed {
+		t.Fatalf("Act expand fallback generic err = %+v, want failed(boom)+Executed", res)
+	}
+	if len(reportedWinErrs) != 0 {
+		t.Fatalf("Agent Act must propagate action errors directly without reportWindowError, got %v", reportedWinErrs)
+	}
+	// Physical/AccessKit dispatchSemanticAction reports handler error via reportWindowError and returns false.
+	failSN, ok := hc.win.pipeline.tree.sem.tree.Find("act-fail")
+	if !ok {
+		t.Fatal("missing act-fail semantic node")
+	}
+	var physOK bool
+	hc.win.withAgentDispatchScope(func(epoch uint64) {
+		physOK = hc.win.dispatchSemanticAction(failSN.NodeID(), semActActivate, "", epoch)
+	})
+	if physOK || len(reportedWinErrs) != 1 || reportedWinErrs[0].Error() != "boom" {
+		t.Fatalf("physical dispatchSemanticAction err path: ok=%v errs=%v", physOK, reportedWinErrs)
+	}
+	// Physical activateNode still reports handler error via reportWindowError.
+	hc.win.withAgentDispatchScope(func(uint64) {
+		t := hc.win.pipeline.tree
+		hc.win.input.activateNode(t, t.arena.resolve(failSN.NodeID()))
+	})
+	if len(reportedWinErrs) != 2 || reportedWinErrs[1].Error() != "boom" {
+		t.Fatalf("physical activateNode err path: errs=%v", reportedWinErrs)
+	}
+	// Hybrid OnClick disqualifying target before bound Action returns nil without running Action.
+	disSN, ok := hc.win.pipeline.tree.sem.tree.Find("act-disable-self")
+	if !ok {
+		t.Fatal("missing act-disable-self semantic node")
+	}
+	disableSelfID = disSN.NodeID()
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: actRev, Target: "act-disable-self", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil || !res.Executed {
+		t.Fatalf("Act disable-self hybrid = %+v, want Executed without action err", res)
+	}
+	if len(reportedWinErrs) != 2 {
+		t.Fatalf("disable-self must not run failAct or reportWindowError, got %v", reportedWinErrs)
+	}
+
 	hc.Close()
 	app.closeApp()
 	if res := rt.AgentInvokeApp("app.plain", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed {
@@ -1339,6 +1536,119 @@ func TestAgentFrameGenCommitAndFailureNoReplayOK(t *testing.T) {
 	stFailed := aw.WaitState()
 	if stFailed.Gen < res.NextGen || stFailed.PresentedGen >= res.NextGen || !stFailed.HasPresented {
 		t.Fatalf("failed commit WaitState = %+v, want Gen>=%d PresentedGen<%d HasPresented=true", stFailed, res.NextGen, res.NextGen)
+	}
+
+	// P2-4: Post-export / pre-commit unwind in executeFramePipeline and runSyncFrameBody must isolate
+	// PresentedGen, SemRev, and Observe to the prior committed snapshot (both mid-frame and post-unwind).
+	labelState := NewState("committed-v1")
+	hoverHideStyle := NewStyle().Width(80).Height(32).Background(RGB(0x112233)).
+		Hover(NewStyle().Hidden(true).Build()).Build()
+	postRoot := Func(func(cx *Cx) Element {
+		return Column(
+			Div().ID("hover-retire").Style(hoverHideStyle),
+			WithSemantics(NewSemantics().Role(RoleButton).Label(labelState.Get(cx)).Build(),
+				Div().ID("post-label"),
+			),
+		)
+	})
+	hcPost := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  200,
+		Height: 120,
+		Root:   postRoot,
+	})
+	defer hcPost.Close()
+	awPost := hcPost.win.agentWindow()
+	obsCommit, obsErr := awPost.Observe(true, corebridge.AgentCapMutate)
+	if obsErr != nil || findAgentSnap(obsCommit.Tree, "post-label").Label != "committed-v1" {
+		t.Fatalf("initial post-export observe = (%+v, %v)", obsCommit, obsErr)
+	}
+
+	runPostExportUnwind := func(mode string, nextLabel string, runFrame func()) {
+		t.Helper()
+		prevSt := awPost.WaitState()
+		prevObs, perr := awPost.Observe(true, corebridge.AgentCapMutate)
+		if perr != nil {
+			t.Fatalf("%s pre-Observe err: %v", mode, perr)
+		}
+		prevLabel := findAgentSnap(prevObs.Tree, "post-label").Label
+		hcPost.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}})
+		labelState.Set(nextLabel)
+		midChecked := false
+		hcPost.win.setOnNeedsFrame(func() {
+			if !hcPost.win.pipeline.producingFrame {
+				return
+			}
+			if hcPost.win.pipeline.tree.sem.rev <= prevSt.SemRev {
+				t.Errorf("%s expected live sem.rev > %d after runSemanticsExportPhase, got %d",
+					mode, prevSt.SemRev, hcPost.win.pipeline.tree.sem.rev)
+			}
+			stMid := awPost.WaitState()
+			if stMid.PresentedGen != prevSt.PresentedGen || stMid.SemRev != prevSt.SemRev {
+				t.Errorf("%s mid-frame WaitState = %+v, want PresentedGen=%d SemRev=%d",
+					mode, stMid, prevSt.PresentedGen, prevSt.SemRev)
+			}
+			obsMid, merr := awPost.Observe(true, corebridge.AgentCapMutate)
+			if merr != nil || obsMid.Rev != prevSt.SemRev || obsMid.Frame != prevSt.PresentedGen ||
+				findAgentSnap(obsMid.Tree, "post-label").Label != prevLabel {
+				t.Errorf("%s mid-frame Observe = (%+v, %v), want Rev=%d Frame=%d Label=%q",
+					mode, obsMid, merr, prevSt.SemRev, prevSt.PresentedGen, prevLabel)
+			}
+			midChecked = true
+			panic("post-export pre-commit unwind")
+		})
+		unwound := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					unwound = true
+				}
+			}()
+			runFrame()
+		}()
+		hcPost.win.setOnNeedsFrame(nil)
+		if !unwound || !midChecked {
+			t.Fatalf("%s expected post-export unwind: unwound=%v midChecked=%v", mode, unwound, midChecked)
+		}
+		stAfter := awPost.WaitState()
+		if stAfter.Gen != prevSt.Gen+1 || stAfter.PresentedGen != prevSt.PresentedGen || stAfter.SemRev != prevSt.SemRev {
+			t.Fatalf("%s post-unwind WaitState = %+v, want Gen=%d PresentedGen=%d SemRev=%d",
+				mode, stAfter, prevSt.Gen+1, prevSt.PresentedGen, prevSt.SemRev)
+		}
+		obsAfter, aerr := awPost.Observe(true, corebridge.AgentCapMutate)
+		if aerr != nil || obsAfter.Rev != prevSt.SemRev || obsAfter.Frame != prevSt.PresentedGen ||
+			findAgentSnap(obsAfter.Tree, "post-label").Label != prevLabel {
+			t.Fatalf("%s post-unwind Observe = (%+v, %v), want Rev=%d Frame=%d Label=%q",
+				mode, obsAfter, aerr, prevSt.SemRev, prevSt.PresentedGen, prevLabel)
+		}
+		if !hcPost.win.pipeline.tree.sem.dirty {
+			t.Fatalf("%s expected sem.dirty=true after post-export rollback", mode)
+		}
+		// Recovery frame re-exports and commits cleanly.
+		hcPost.Frame()
+		stRec := awPost.WaitState()
+		obsRec, rerr := awPost.Observe(true, corebridge.AgentCapMutate)
+		if rerr != nil || stRec.PresentedGen != stRec.Gen || stRec.SemRev <= prevSt.SemRev ||
+			obsRec.Rev != stRec.SemRev || findAgentSnap(obsRec.Tree, "post-label").Label != nextLabel {
+			t.Fatalf("%s recovery frame = (st:%+v obs:%+v err:%v), want label=%q",
+				mode, stRec, obsRec, rerr, nextLabel)
+		}
+	}
+
+	runPostExportUnwind("executeFramePipeline", "uncommitted-lifecycle", func() {
+		hcPost.Frame()
+	})
+	// Exercise the runSyncFrameBody path in core/paint_phase.go.
+	runPostExportUnwind("runSyncFrameBody", "uncommitted-sync", func() {
+		hcPost.win.pipeline.runSyncFrame(postRoot, 200, 120, 1)
+	})
+	// Direct white-box runSemanticsExportPhase when idle & presentedGen == frameGen still surfaces updated SemRev.
+	stBeforeDirect := awPost.WaitState()
+	hcPost.win.pipeline.tree.sem.semHash ^= 1
+	hcPost.win.pipeline.tree.sem.dirty = true
+	hcPost.win.pipeline.runSemanticsExportPhase(hcPost.win.pipeline.tree.rootNode(), 200, 120, false)
+	if got := awPost.WaitState().SemRev; got != stBeforeDirect.SemRev+1 {
+		t.Fatalf("direct runSemanticsExportPhase WaitState.SemRev = %d, want %d", got, stBeforeDirect.SemRev+1)
 	}
 
 	// Closing window retains historical Gen/PresentedGen/HasPresented/SemRev.

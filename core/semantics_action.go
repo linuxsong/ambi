@@ -212,13 +212,13 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	return semGateProceed
 }
 
-func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) {
+func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) error {
 	if target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
 		fn := target.cold.semantics.spec.onActivate
 		w.input.withNodeEventCx(t, target, fn)
-		return
+		return nil
 	}
-	w.input.activateNode(t, target)
+	return w.input.activateNodeWithError(t, target)
 }
 
 func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActionMask) semanticActionStatus {
@@ -250,138 +250,140 @@ func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActi
 }
 
 func (w *Window) dispatchSemanticAction(targetID NodeID, op semActionMask, value string, epoch uint64) bool {
-	return w.dispatchSemanticActionResult(targetID, op, value, epoch) == semActionOK
+	status, err := w.dispatchSemanticActionResult(targetID, op, value, epoch)
+	if err != nil {
+		w.reportWindowError(err)
+	}
+	return status == semActionOK && err == nil
 }
 
-func (w *Window) dispatchSemanticActionResult(targetID NodeID, op semActionMask, value string, epoch uint64) semanticActionStatus {
+func (w *Window) dispatchSemanticActionResult(targetID NodeID, op semActionMask, value string, epoch uint64) (semanticActionStatus, error) {
 	r := &w.input
 	t := r.tree()
 	if t == nil || r.dispatchRevoked() {
-		return semActionRevoked
+		return semActionRevoked, nil
 	}
 	target := t.arena.resolve(targetID)
 	if st := checkSemanticActionEligibility(t, target, op); st != semActionOK {
-		return st
+		return st, nil
 	}
 	if isSemanticExpandIdempotent(target, op) || isSemanticSelectIdempotent(target, op) {
-		return semActionOK
+		return semActionOK, nil
 	}
 	switch w.resolveSemanticOverlayGate(t, target, op, epoch) {
 	case semGateBlock:
 		if r.dispatchRevoked() {
-			return semActionRevoked
+			return semActionRevoked, nil
 		}
-		return semActionBlockedByOverlay
+		return semActionBlockedByOverlay, nil
 	case semGateCompleted:
-		return semActionOK
+		return semActionOK, nil
 	case semGateProceed:
 	default:
-		return semActionFailed
+		return semActionFailed, nil
 	}
 	t = r.tree()
 	if t == nil || r.dispatchRevoked() {
-		return semActionRevoked
+		return semActionRevoked, nil
 	}
 	target = t.arena.resolve(targetID)
 	if st := checkSemanticActionEligibility(t, target, op); st != semActionOK {
-		return st
+		return st, nil
 	}
 	return w.executeSemanticActionOpResult(t, target, op, value)
 }
 
-func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode, op semActionMask, value string) semanticActionStatus {
+func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode, op semActionMask, value string) (semanticActionStatus, error) {
 	var spec *semanticsSpec
 	if target.cold != nil && target.cold.semantics != nil {
 		spec = &target.cold.semantics.spec
 	}
 	switch op {
 	case semActActivate, semActToggle:
-		w.invokeSemanticActivate(t, target)
-		return semActionOK
+		return semActionOK, w.invokeSemanticActivate(t, target)
 	case semActFocus:
 		if !canReceiveFocus(t, target) {
-			return semActionDisabled
+			return semActionDisabled, nil
 		}
 		w.requestFocusNode(target.id)
-		return semActionOK
+		return semActionOK, nil
 	case semActSetValue:
 		if spec != nil && spec.onSetValue != nil {
 			fn := spec.onSetValue
 			w.input.withNodeEventCx(t, target, func(cx *Cx) { fn(cx, value) })
-			return semActionOK
+			return semActionOK, nil
 		}
 		if !nodeEditableWritable(target) {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		ec := editableColdOf(target)
 		rng := TextRange{Start: 0, End: len(ec.state.text)}
 		handled, accepted, err := w.applyEditableEditResult(t, target.id, rng, value, editMergeNone)
 		if !handled {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		if err != nil {
 			w.reportWindowError(err)
-			return semActionInvalidValue
+			return semActionInvalidValue, nil
 		}
 		if !accepted {
-			return semActionFilterReject
+			return semActionFilterReject, nil
 		}
-		return semActionOK
+		return semActionOK, nil
 	case semActIncrement:
 		if spec == nil || spec.onIncrement == nil {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		fn := spec.onIncrement
 		w.input.withNodeEventCx(t, target, fn)
-		return semActionOK
+		return semActionOK, nil
 	case semActDecrement:
 		if spec == nil || spec.onDecrement == nil {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		fn := spec.onDecrement
 		w.input.withNodeEventCx(t, target, fn)
-		return semActionOK
+		return semActionOK, nil
 	case semActExpand, semActCollapse:
 		if spec == nil || !spec.hasExpanded {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		want := op == semActExpand
 		if spec.expanded == want {
-			return semActionOK
+			return semActionOK, nil
 		}
 		if spec.onExpand != nil {
 			fn := spec.onExpand
 			w.input.withNodeEventCx(t, target, func(cx *Cx) { fn(cx, want) })
-			return semActionOK
+			return semActionOK, nil
 		}
-		w.invokeSemanticActivate(t, target)
-		return semActionOK
+		return semActionOK, w.invokeSemanticActivate(t, target)
 	case semActSelect, semActDeselect:
 		if spec == nil || spec.onSelect == nil {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		if op == semActDeselect && !nodeInMultiselectableContainer(target) {
-			return semActionNotSupported
+			return semActionNotSupported, nil
 		}
 		if isSemanticSelectIdempotent(target, op) {
-			return semActionOK
+			return semActionOK, nil
 		}
 		fn := spec.onSelect
 		want := op == semActSelect
 		w.input.withNodeEventCx(t, target, func(cx *Cx) { fn(cx, want) })
-		return semActionOK
+		return semActionOK, nil
 	case semActContextMenu:
 		var buf [nodeChainStackCap]NodeID
 		chain := w.input.fillNodeChain(buf[:0], target)
 		anchorRect := nodeVisibleRect(t, target)
 		if w.input.dispatchContextMenu(chain, target.id, nil, ContextMenuSemantic, ModifierNone, anchorRect.Center()) {
-			return semActionOK
+			return semActionOK, nil
 		}
 		if w.input.dispatchRevoked() {
-			return semActionRevoked
+			return semActionRevoked, nil
 		}
-		return semActionNotConsumed
+		return semActionNotConsumed, nil
 	default:
-		return semActionNotSupported
+		return semActionNotSupported, nil
 	}
 }

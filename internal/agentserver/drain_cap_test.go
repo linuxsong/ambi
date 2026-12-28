@@ -173,19 +173,23 @@ func TestRuntimeCapabilityDowngradeRepeatHelloNoEscalate(t *testing.T) {
 }
 
 type slowBlockingWriter struct {
-	block  chan struct{}
-	closed chan struct{}
-	once   sync.Once
+	started   chan struct{}
+	startOnce sync.Once
+	block     chan struct{}
+	closed    chan struct{}
+	once      sync.Once
 }
 
 func newSlowBlockingWriter() *slowBlockingWriter {
 	return &slowBlockingWriter{
-		block:  make(chan struct{}),
-		closed: make(chan struct{}),
+		started: make(chan struct{}),
+		block:   make(chan struct{}),
+		closed:  make(chan struct{}),
 	}
 }
 
 func (w *slowBlockingWriter) Write(p []byte) (int, error) {
+	w.startOnce.Do(func() { close(w.started) })
 	select {
 	case <-w.block:
 		return len(p), nil
@@ -197,6 +201,122 @@ func (w *slowBlockingWriter) Write(p []byte) (int, error) {
 func (w *slowBlockingWriter) Close() error {
 	w.once.Do(func() { close(w.closed) })
 	return nil
+}
+
+type gatedPipeWriter struct {
+	w           io.WriteCloser
+	started     chan struct{}
+	startOnce   sync.Once
+	release     chan struct{}
+	releaseOnce sync.Once
+	closed      chan struct{}
+	closeOnce   sync.Once
+}
+
+func newGatedPipeWriter(w io.WriteCloser) *gatedPipeWriter {
+	return &gatedPipeWriter{
+		w:       w,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (g *gatedPipeWriter) Write(p []byte) (int, error) {
+	g.startOnce.Do(func() { close(g.started) })
+	select {
+	case <-g.closed:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+	select {
+	case <-g.release:
+		return g.w.Write(p)
+	case <-g.closed:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+func (g *gatedPipeWriter) unblock() {
+	g.releaseOnce.Do(func() { close(g.release) })
+}
+
+func (g *gatedPipeWriter) Close() error {
+	g.closeOnce.Do(func() { close(g.closed) })
+	return g.w.Close()
+}
+
+type countingWindowsApp struct {
+	*mockApp
+	windowsCalls atomic.Int32
+}
+
+func (a *countingWindowsApp) AgentWindows() []corebridge.AgentWindowInfo {
+	a.windowsCalls.Add(1)
+	return a.mockApp.AgentWindows()
+}
+
+func TestHandleActSetValuePreAuthBeforeBusy(t *testing.T) {
+	t.Parallel()
+
+	app := newMockApp(false)
+	defer app.stop()
+	app.maxCap = corebridge.AgentCapMutate
+	app.hiddenMaxCap = corebridge.AgentCapInteract
+
+	visWin := newMockWindow(1, "visible")
+	visWin.waitState.BusyForAgent = true
+	hidWin := newMockWindow(2, "hidden")
+	hidWin.info.Hidden = true
+	hidWin.waitState.BusyForAgent = true
+
+	var actCalls atomic.Int32
+	recordAct := func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+		actCalls.Add(1)
+		return corebridge.AgentExecResult{Executed: true}
+	}
+	visWin.actFn = recordAct
+	hidWin.actFn = recordAct
+	app.windows = []*mockWindow{visWin, hidWin}
+
+	srv, err := Attach(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. Visible busy window + CapInteract session -> set_value returns ErrDenied (not busy ErrFailed).
+	cInteract := newPipeClient(t, srv)
+	if _, err := cInteract.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead, agent.CapInteract}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cInteract.Act(agent.ActParams{
+		Window: "visible", Rev: 1, Target: "ed", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("visible busy set_value under CapInteract = %v, want ErrDenied", err)
+	}
+
+	// 2. Hidden busy window (hiddenMax=Interact) + CapMutate session -> set_value returns ErrDenied.
+	cMutate := newPipeClient(t, srv)
+	if _, err := cMutate.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cMutate.Act(agent.ActParams{
+		Window: "hidden", Rev: 1, Target: "ed", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("hidden busy set_value under CapMutate (hiddenMax=Interact) = %v, want ErrDenied", err)
+	}
+
+	// 3. Visible busy window + CapMutate session -> passes preAuth and returns transient busy ErrFailed.
+	if _, err := cMutate.Act(agent.ActParams{
+		Window: "visible", Rev: 1, Target: "ed", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrFailed {
+		t.Fatalf("visible busy set_value under CapMutate = %v, want ErrFailed (busy)", err)
+	}
+
+	if got := actCalls.Load(); got != 0 {
+		t.Fatalf("w.actFn calls = %d, want 0", got)
+	}
 }
 
 func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
@@ -541,6 +661,13 @@ func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 			})
 			return <-ch
 		})
+		for idx, sw := range writers {
+			select {
+			case <-sw.started:
+			case <-time.After(time.Second):
+				t.Fatalf("writer %d did not enter Write() before DrainClose", idx)
+			}
+		}
 
 		// Also push a line and close client writer during Phase 2 to exercise reader exit during draining.
 		start := time.Now()
@@ -569,7 +696,8 @@ func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 
 	t.Run("phase2_client_eof_preserves_flushing_queue", func(t *testing.T) {
 		t.Parallel()
-		app := newMockApp(false)
+		baseApp := newMockApp(false)
+		app := &countingWindowsApp{mockApp: baseApp}
 		defer app.stop()
 		w := newMockWindow(1, "main")
 		app.windows = []*mockWindow{w}
@@ -578,39 +706,53 @@ func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 			t.Fatal(err)
 		}
 		cr, sw := io.Pipe()
+		gw := newGatedPipeWriter(sw)
 		sr, cw := io.Pipe()
-		srv.Serve(sr, sw)
+		srv.Serve(sr, gw)
 		defer cr.Close()
 
-		// Trigger hello and close client write half immediately after DrainClose begins
-		// before client reads response from cr.
+		// 1. Send hello and wait until runSessionWriter is blocked inside gw.Write() with response 1.
 		if _, err := cw.Write([]byte(`{"id":1,"method":"hello","params":{}}` + "\n")); err != nil {
 			t.Fatal(err)
 		}
+		select {
+		case <-gw.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for writer to block on response 1")
+		}
+
+		// 2. Enqueue a second request (windows) so response 2 sits in state.queue while response 1 is blocked.
+		if _, err := cw.Write([]byte(`{"id":2,"method":"windows"}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
 		waitUntil(t, time.Second, func() bool {
-			ch := make(chan bool, 1)
-			app.Post(func() {
-				sessions := srv.snapshotSessions()
-				ch <- len(sessions) == 1 && sessions[0].hello
-			})
-			return <-ch
+			return app.windowsCalls.Load() >= 1
 		})
+		// Barrier on FIFO UI loop ensures handleWindows finished enqueueResponse into state.queue.
+		enqueued := make(chan struct{})
+		app.Post(func() { close(enqueued) })
+		<-enqueued
+
 		drained := make(chan struct{})
 		app.Post(func() {
 			srv.DrainClose()
 			close(drained)
 		})
 		<-drained
-		// Client closes write side (EOF) before reading response; Phase 2 must NOT tear down write queue.
+		// Client closes write side (EOF) during Phase 2 before unblocking writes; Phase 2 must preserve state.queue.
 		_ = cw.Close()
 		time.Sleep(10 * time.Millisecond)
+		gw.unblock()
+
 		sc := bufio.NewScanner(cr)
-		if !sc.Scan() {
-			t.Fatalf("expected queued hello response after client EOF during Phase 2, err=%v", sc.Err())
-		}
-		var resp agent.Response
-		if err := json.Unmarshal(sc.Bytes(), &resp); err != nil || resp.ID != 1 || resp.Error != nil {
-			t.Fatalf("unexpected response: %+v err=%v", resp, err)
+		for _, wantID := range []int64{1, 2} {
+			if !sc.Scan() {
+				t.Fatalf("expected response id=%d after client EOF during Phase 2, err=%v", wantID, sc.Err())
+			}
+			var resp agent.Response
+			if err := json.Unmarshal(sc.Bytes(), &resp); err != nil || resp.ID != wantID || resp.Error != nil {
+				t.Fatalf("unexpected response for wantID=%d: %+v err=%v", wantID, resp, err)
+			}
 		}
 	})
 }

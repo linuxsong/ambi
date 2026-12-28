@@ -28,7 +28,8 @@ func runSemAction(win *Window, targetID NodeID, op semActionMask, value string) 
 	epoch := router.nextActionEpoch()
 	prev := router.pushActionEpoch(epoch)
 	defer router.popActionEpoch(prev)
-	return win.dispatchSemanticActionResult(targetID, op, value, epoch)
+	st, _ := win.dispatchSemanticActionResult(targetID, op, value, epoch)
+	return st
 }
 
 func runApplyEditableEdit(win *Window, targetID NodeID, rng TextRange, inserted string) bool {

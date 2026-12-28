@@ -247,11 +247,14 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}()
 	}
 	var gen uint64
+	var prevSem semPublishSnapshot
+	semSaved := false
 	if !p.verifyOnly {
 		p.frameGen++
 		gen = p.frameGen
 		p.producingFrame = true
 		defer func() {
+			p.finishFrameSemantics(semSaved, gen, prevSem)
 			p.producingFrame = false
 			if p.win != nil {
 				p.win.input.clearPreFrameSnapshots()
@@ -328,6 +331,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
+	prevSem, semSaved = p.beginFrameSemantics(gen)
 	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
 		scrollbarNow := p.now

@@ -2319,13 +2319,18 @@ func invokePointerHandlers(cx *Cx, ev PointerEvent, onPointer PointerHandler, wr
 	return false
 }
 
-func (r *inputRouter) retireAll(delivery retirementDelivery) {
-	if r.dispatchDepth > 0 {
-		r.activeAborted = true
-		for idx := range r.dispatchFrameStack {
-			r.dispatchFrameStack[idx].aborted = true
-		}
+func (r *inputRouter) markDispatchAborted() {
+	if r.dispatchDepth <= 0 {
+		return
 	}
+	r.activeAborted = true
+	for idx := range r.dispatchFrameStack {
+		r.dispatchFrameStack[idx].aborted = true
+	}
+}
+
+func (r *inputRouter) retireAll(delivery retirementDelivery) {
+	r.markDispatchAborted()
 	if r.flush.phase != flushIdle {
 		r.flush.aborted = true
 	}

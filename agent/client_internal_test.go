@@ -476,6 +476,46 @@ func TestClientPreCallCheckerResponseWaiterAndShortWrite(t *testing.T) {
 			t.Fatalf("pending = %d after stream close, want 0", pendingEnd)
 		}
 	})
+
+	t.Run("WaitResponse panic cleans pending entry", func(t *testing.T) {
+		cr, sw := io.Pipe()
+		sr, cw := io.Pipe()
+		defer sw.Close()
+		defer sr.Close()
+		hw := &hookWriter{
+			w: cw,
+			waitFn: func(context.Context, <-chan Response) (Response, bool, error) {
+				panic("waiter boom")
+			},
+		}
+		c := NewClient(cr, hw)
+		defer c.Close()
+
+		go func() {
+			sc := bufio.NewScanner(sr)
+			for sc.Scan() {
+			}
+		}()
+
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_ = c.Call("windows", nil, nil)
+		}()
+		if !panicked {
+			t.Fatal("expected panic from WaitResponse")
+		}
+		c.mu.Lock()
+		pending := len(c.pending)
+		c.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("pending = %d after WaitResponse panic, want 0", pending)
+		}
+	})
 }
 
 func TestClientWritingReleasedDuringWaitResponseInternal(t *testing.T) {

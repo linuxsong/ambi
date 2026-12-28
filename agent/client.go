@@ -243,27 +243,29 @@ func (c *Client) CallContext(ctx context.Context, method string, params, out any
 	c.pending[id] = ch
 	c.mu.Unlock()
 
+	settled := false
+	defer func() {
+		if !settled {
+			c.mu.Lock()
+			delete(c.pending, id)
+			c.mu.Unlock()
+		}
+	}()
+
 	line, err := json.Marshal(Request{ID: id, Method: method, Params: raw})
 	if err == nil {
 		err = c.write(ctx, append(line, '\n'))
 	}
 	if err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
 		return err
 	}
 
 	resp, ok, waitErr := c.waitResponse(ctx, ch)
 	if waitErr != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
 		return waitErr
 	}
 	if !ok {
 		c.mu.Lock()
-		delete(c.pending, id)
 		err := c.err
 		c.mu.Unlock()
 		if err == nil {
@@ -271,6 +273,7 @@ func (c *Client) CallContext(ctx context.Context, method string, params, out any
 		}
 		return err
 	}
+	settled = true
 	if resp.Error != nil {
 		return resp.Error
 	}

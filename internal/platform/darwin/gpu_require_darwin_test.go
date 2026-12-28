@@ -27,6 +27,11 @@ type fakeTB struct {
 }
 
 func (f *fakeTB) Helper() {}
+func (f *fakeTB) Fatal(args ...any) {
+	f.fataled = true
+	f.msg = fmt.Sprint(args...)
+	panic(fakeTBStop{})
+}
 func (f *fakeTB) Skipf(format string, args ...any) {
 	f.skipped = true
 	f.msg = fmt.Sprintf(format, args...)

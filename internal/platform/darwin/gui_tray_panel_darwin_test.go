@@ -131,10 +131,10 @@ func TestGUITrayPanel(t *testing.T) {
 
 		onMain(t, func() {
 			if !panel.hidden || sendBool(panel.nsWindow, "isVisible") {
-				t.Fatalf("new tray panel should start hidden")
+				mainFatalf("new tray panel should start hidden")
 			}
 			if sendBool(panel.nsWindow, "canBecomeMainWindow") || !sendBool(panel.nsWindow, "canBecomeKeyWindow") {
-				t.Fatalf("panel window capabilities mismatch: canKey=%v canMain=%v",
+				mainFatalf("panel window capabilities mismatch: canKey=%v canMain=%v",
 					sendBool(panel.nsWindow, "canBecomeKeyWindow"), sendBool(panel.nsWindow, "canBecomeMainWindow"))
 			}
 			panel.ShowAtTray(nil)
@@ -416,7 +416,7 @@ func TestGUITrayPanel(t *testing.T) {
 			tr.armSuppressToggle(ev)
 			tr.clicked(ev)
 			if !panel.hidden {
-				t.Fatalf("anti-race suppression failed to stop immediate reopen")
+				mainFatalf("anti-race suppression failed to stop immediate reopen")
 			}
 		})
 
@@ -890,7 +890,7 @@ func TestGUITrayPanelAccessKit(t *testing.T) {
 		W: 320, H: 260, Children: []*platform.AXNode{btn}}
 	onMain(t, func() {
 		if panel.accessKit == nil {
-			t.Fatalf("panel accessKit adapter was not initialized")
+			mainFatalf("panel accessKit adapter was not initialized")
 		}
 		panel.ShowAtTray(nil)
 		panel.SetAccessibility(root)
@@ -902,7 +902,7 @@ func TestGUITrayPanelAccessKit(t *testing.T) {
 	onMain(t, func() {
 		b := axElementWithRole(panel.view, "AXButton")
 		if b == 0 {
-			t.Fatalf("AccessKit button missing on tray panel")
+			mainFatalf("AccessKit button missing on tray panel")
 		}
 		if got := goString(send(b, "accessibilityTitle")); got != "Connect" {
 			t.Errorf("button title = %q, want Connect", got)

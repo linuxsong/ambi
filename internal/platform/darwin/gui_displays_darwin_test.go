@@ -94,7 +94,7 @@ func TestGUIDisplayDarwin(t *testing.T) {
 			Hidden: true,
 		}, &darwinLifecycleStubHandler{})
 		if err != nil {
-			t.Fatalf("NewWindow failed: %v", err)
+			mainFatalf("NewWindow failed: %v", err)
 		}
 		idBeforeClose = win.(platform.WindowDisplay).DisplayID()
 		win.Close()

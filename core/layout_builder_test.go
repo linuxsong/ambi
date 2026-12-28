@@ -891,3 +891,131 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 	})
 }
+
+func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
+	st := NewTextFieldState(makeNumberedLines(60))
+	ctrl := NewScrollController()
+	var scrollCallbacks int
+	var runCmd func(*Cx)
+	root := LayoutBuilder(func(_ *Cx, c BoxConstraints) Element {
+		if c.MaxWidth < 160 {
+			return Div().ID("lb-ed-compact").Style(NewStyle().Width(60).Height(20).Build())
+		}
+		edW := min(c.MaxWidth-20, 220)
+		return Column(
+			EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(3, 5),
+				ScrollController: ctrl,
+				ScrollChain:      ScrollChainContain,
+				OnScroll: func(_ *Cx, _ ScrollInfo) {
+					scrollCallbacks++
+				},
+			}).ID("lb-ed").Style(NewStyle().Width(edW).Height(90).Build()),
+			Div().ID("lb-btn").OnClick(func(cx *Cx) {
+				if runCmd != nil {
+					runCmd(cx)
+				}
+			}).Style(NewStyle().Width(40).Height(20).Build()),
+		).Style(NewStyle().Width(c.MaxWidth).Height(120).Build())
+	}).Style(NewStyle().Flex1().Build())
+
+	hc := newLBHeadless(t, root, 360, 200, true)
+	tree := hc.win.pipeline.tree
+	clickBtn := func(fn func(*Cx)) {
+		t.Helper()
+		runCmd = fn
+		btnID, err := tree.lookupByID("lb-btn")
+		if err != nil {
+			t.Fatalf("lb-btn lookup failed: %v", err)
+		}
+		b := tree.arena.resolve(btnID).bounds
+		pt := Point{X: b.X + 5, Y: b.Y + 5}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		hc.Settle()
+	}
+
+	edID, err := tree.lookupByID("lb-ed")
+	if err != nil {
+		t.Fatalf("lb-ed not mounted: %v", err)
+	}
+	edNode := tree.arena.resolve(edID)
+	if edNode.flags&(flagScrollable|flagClips) != flagScrollable|flagClips {
+		t.Fatalf("lb-ed flags = %v, want scrollable+clips", edNode.flags)
+	}
+	if tree.scrollControllers[ctrl] != edID {
+		t.Fatalf("ScrollController bound to %v, want %v", tree.scrollControllers[ctrl], edID)
+	}
+	sc := edNode.scrollCold()
+	if sc == nil || sc.max.Y <= 0 {
+		t.Fatalf("syncPlacedEditableScrollMetrics did not populate max.Y after Phase 3b: sc=%+v", sc)
+	}
+	wideMaxY := sc.max.Y
+
+	var settled bool
+	clickBtn(func(cx *Cx) {
+		ctrl.ScrollToY(cx, 40, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settled = ok }})
+	})
+	if !settled || ctrl.Offset().Y != 40 {
+		t.Fatalf("ScrollToY(40) inside LB failed: settled=%v offset=%v", settled, ctrl.Offset())
+	}
+	if scrollCallbacks == 0 {
+		t.Fatal("expected OnScroll callback to fire for EditableText inside LB")
+	}
+
+	// Pure resize narrows LB width -> Phase 3b re-layout must resync editable scroll metrics.
+	rendersBefore := hc.win.pipeline.counters.Renders
+	hc.Resize(180, 200, 1)
+	if hc.win.pipeline.counters.Renders != rendersBefore {
+		t.Fatalf("pure resize unexpectedly ran Phase 1: %d -> %d", rendersBefore, hc.win.pipeline.counters.Renders)
+	}
+	edID, err = tree.lookupByID("lb-ed")
+	if err != nil {
+		t.Fatalf("lb-ed missing after narrow resize: %v", err)
+	}
+	edNode = tree.arena.resolve(edID)
+	if edNode.scrollCold().viewport.Width != 160 {
+		t.Fatalf("narrow viewport width = %v, want 160", edNode.scrollCold().viewport.Width)
+	}
+	if edNode.scrollCold().max.Y < wideMaxY {
+		t.Fatalf("narrower wrap unexpectedly reduced max.Y: wide=%v narrow=%v", wideMaxY, edNode.scrollCold().max.Y)
+	}
+
+	// Focus EditableText and trigger caret reveal to the bottom after Phase 3b.
+	hc.Focus(uint64(edID))
+	st.SetSelection(CollapsedSelection(len(st.PeekText())))
+	hc.SendText("Z")
+	hc.Settle()
+	if ctrl.Offset().Y <= 40 {
+		t.Fatalf("expected caret reveal to scroll EditableText toward bottom, got offset=%v", ctrl.Offset())
+	}
+
+	// Pure resize unmounts EditableText and unbinds ScrollController cleanly.
+	hc.Resize(120, 200, 1)
+	if tree.scrollControllers[ctrl].Valid() {
+		t.Fatalf("ScrollController still bound after LB unmount: %v", tree.scrollControllers[ctrl])
+	}
+	unmountedSettled := true
+	hc.Run(func(any) {
+		ctrl.ScrollToY(tree.baseCx(), 10, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { unmountedSettled = ok }})
+	})
+	hc.Frame()
+	if unmountedSettled {
+		t.Fatal("ScrollToY on unmounted LB EditableText must settle false")
+	}
+
+	// Pure resize remounts EditableText and rebinds ScrollController cleanly.
+	hc.Resize(360, 200, 1)
+	edID, err = tree.lookupByID("lb-ed")
+	if err != nil || tree.scrollControllers[ctrl] != edID {
+		t.Fatalf("ScrollController did not rebind on remount: err=%v bound=%v edID=%v", err, tree.scrollControllers[ctrl], edID)
+	}
+	remountSettled := false
+	clickBtn(func(cx *Cx) {
+		ctrl.ScrollToY(cx, 25, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { remountSettled = ok }})
+	})
+	if !remountSettled || ctrl.Offset().Y != 25 {
+		t.Fatalf("ScrollToY(25) after remount failed: settled=%v offset=%v", remountSettled, ctrl.Offset())
+	}
+}

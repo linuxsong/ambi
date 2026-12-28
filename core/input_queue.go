@@ -700,6 +700,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	clear(r.hoverScratch)
 	r.hoverScratch = r.hoverScratch[:0]
 	r.lastClick = clickRecord{}
+	r.resetEditableInteraction()
 	r.escapeConsumedByOverlay = false
 	r.resetCursorVisual()
 

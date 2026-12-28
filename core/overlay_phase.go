@@ -251,6 +251,7 @@ type presentRestartState struct {
 	relocatedLen             int
 	frameCutoffSeq           uint64
 	scrollBatch              scrollCmdBatch
+	revealTx                 editableRevealRoundTx
 	scrollUndo               scrollFrameUndo
 	explicitBuf              [4]executedExplicitScroll
 	explicitLen              int
@@ -460,6 +461,7 @@ func (p *framePipeline) finishPresentStages(finalRoot *RenderNode, st *presentRe
 	if !p.verifyOnly && p.win != nil {
 		p.processRemainingScrollCommands(st)
 		p.resolveFinalScrollFocusSuppression(st)
+		p.finalizeDroppedEditableReveals(st)
 		p.finalizeScrollBatchBeforeOracle(st)
 	}
 }
@@ -594,6 +596,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				st.mainRecovered = false
 			}
 		}
+		p.processEditableCaretReveals(root, st)
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}
 		forceSummary := st.forceSummary && !st.oracleSummaryDone
@@ -614,6 +617,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			p.finishPresentStages(finalRoot, st)
 			return finalRoot
 		}
+		p.rollbackEditableCaretRevealRound(st)
 		st.mainRecovered = true
 	}
 }

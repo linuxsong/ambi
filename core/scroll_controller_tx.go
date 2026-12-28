@@ -190,16 +190,16 @@ func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *
 			return id
 		}
 	}
-	if st != nil && st.phase1ScrollPending {
-		if id, ok := st.phase1ScrollControllers[c]; ok {
-			return id
-		}
-	}
 	if s == nil && st != nil && st.needLiveScrollCtrlCommit {
 		if found := findLiveScrollControllerNode(p.tree.rootNode(), c); found != nil {
 			return found.id
 		}
 		return 0
+	}
+	if st != nil && st.phase1ScrollPending {
+		if id, ok := st.phase1ScrollControllers[c]; ok {
+			return id
+		}
 	}
 	if id, ok := p.tree.scrollControllers[c]; ok {
 		if n := p.tree.arena.resolve(id); n != nil && nodeScrollController(n) == c {
@@ -224,16 +224,16 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 			return id
 		}
 	}
-	if st != nil && st.phase1RefsPending {
-		if id, ok := st.phase1Refs[r]; ok {
-			return id
-		}
-	}
 	if s == nil && st != nil && st.needLiveRefCommit {
 		if found := findLiveRefNode(p.tree.rootNode(), r); found != nil {
 			return found.id
 		}
 		return 0
+	}
+	if st != nil && st.phase1RefsPending {
+		if id, ok := st.phase1Refs[r]; ok {
+			return id
+		}
 	}
 	if id, ok := p.tree.refs[r]; ok {
 		if n := p.tree.arena.resolve(id); n != nil && nodeRef(n) == r {

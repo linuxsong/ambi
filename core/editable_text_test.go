@@ -14,6 +14,20 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
+func editableLineStartKey() KeyEvent {
+	if runtime.GOOS == "darwin" {
+		return KeyEvent{Key: KeyLeft, Modifiers: ModifierCommand}
+	}
+	return KeyEvent{Key: KeyHome}
+}
+
+func editableLineEndKey() KeyEvent {
+	if runtime.GOOS == "darwin" {
+		return KeyEvent{Key: KeyRight, Modifiers: ModifierCommand}
+	}
+	return KeyEvent{Key: KeyEnd}
+}
+
 func TestEditableTextSingleLineControlAndNavigation(t *testing.T) {
 	samples := []struct {
 		name string
@@ -151,7 +165,7 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 		t.Fatalf("expected contentRect clip %+v in scene clips %+v", cr, sc.Clips)
 	}
 	// Moving to start scrolls back so caret lands at contentRect.X (scroll == -min(0, InkLeft)).
-	hc.win.sendKey(KeyEvent{Key: KeyHome})
+	hc.win.sendKey(editableLineStartKey())
 	hc.Settle()
 	line := &n.cold.editable.para.Lines[0]
 	wantHomeScroll := -min(float32(0), line.InkLeft)
@@ -165,7 +179,7 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Window deactivation resets overflow scrollX and breaks undo coalescing.
-	hc.win.sendKey(KeyEvent{Key: KeyEnd})
+	hc.win.sendKey(editableLineEndKey())
 	hc.Settle()
 	hc.SetWindowActive(false)
 	hc.Settle()
@@ -759,10 +773,10 @@ func TestEditableTextR1Regressions(t *testing.T) {
 		if ec.blocks.LineCount() < 2 {
 			t.Fatalf("expected soft-wrapped multi-line text, got %d line(s)", ec.blocks.LineCount())
 		}
-		// Place caret at start of line 0, press End -> must stay on visual line 0.
+		// Place caret at start of line 0, press line-end key -> must stay on visual line 0.
 		st.SetSelection(CollapsedSelection(0))
 		hc.Settle()
-		hc.win.sendKey(KeyEvent{Key: KeyEnd})
+		hc.win.sendKey(editableLineEndKey())
 		hc.Settle()
 		_, li, _ := ec.blocks.LineOf(st.PeekSelection().Focus, st.affinity)
 		if li != 0 {
@@ -895,7 +909,7 @@ func TestEditableTextR1Regressions(t *testing.T) {
 		hcStale.Focus(uint64(staleID))
 		hcStale.Settle()
 		hcStale.win.sendKey(KeyEvent{Key: KeyDown})
-		hcStale.win.sendKey(KeyEvent{Key: KeyEnd})
+		hcStale.win.sendKey(editableLineEndKey())
 		hcStale.Settle()
 		staleEC := hcStale.win.pipeline.tree.arena.resolve(staleID).editableCold()
 		if staleEC.layoutTextRev != stStale.textRev || !staleEC.hasFreshBlocks() {
@@ -1157,7 +1171,7 @@ func TestEditableTextR2Regressions(t *testing.T) {
 		hc.Settle()
 		st.SetSelection(CollapsedSelection(0))
 		hc.Settle()
-		hc.win.sendKey(KeyEvent{Key: KeyEnd})
+		hc.win.sendKey(editableLineEndKey())
 		hc.Settle()
 		if st.affinity != text.AffinityStrong {
 			t.Fatalf("hard-break BiDi End affinity=%v, want AffinityStrong", st.affinity)
@@ -1790,7 +1804,7 @@ func TestEditableTextR3Regressions(t *testing.T) {
 		st.SetSelection(CollapsedSelection(0))
 		hc.Settle()
 		_, line0End := ec.blocks.LineBounds(0, text.AffinityStrong)
-		hc.win.sendKey(KeyEvent{Key: KeyEnd})
+		hc.win.sendKey(editableLineEndKey())
 		hc.Settle()
 		if ec.blocks.LineCount() < 2 || st.PeekSelection().Focus != text.PrevGrapheme(st.PeekText(), line0End) || st.affinity != text.AffinityStrong {
 			t.Fatalf("soft-wrap End got lines=%d sel=%+v aff=%v (line0End=%d)", ec.blocks.LineCount(), st.PeekSelection(), st.affinity, line0End)

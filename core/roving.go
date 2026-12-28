@@ -188,6 +188,45 @@ func rovingStop(t *treeStore, g *RenderNode) *RenderNode {
 	return rovingStopWithLookup(t, g, nil)
 }
 
+func firstRovingSlotForFKA(t *treeStore, g, cur *RenderNode) *RenderNode {
+	if rovingScanSkip(cur) {
+		return nil
+	}
+	if cur != g && isActiveRovingGroup(cur) {
+		return rovingStopForFKA(t, cur)
+	}
+	if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
+		return cur
+	}
+	for _, ch := range cur.children {
+		if slot := firstRovingSlotForFKA(t, g, ch); slot != nil {
+			return slot
+		}
+	}
+	return nil
+}
+
+func rovingStopForFKA(t *treeStore, g *RenderNode) *RenderNode {
+	stop := rovingStop(t, g)
+	if stop == nil {
+		return nil
+	}
+	if isNodeFKAExempt(stop) {
+		return stop
+	}
+	if stop != g {
+		for cur := stop.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+			if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
+				return cur
+			}
+			if cur == g {
+				break
+			}
+		}
+	}
+	return firstRovingSlotForFKA(t, g, g)
+}
+
 func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	if t == nil || !nodeHasLiveRoving(g) {
 		return nil

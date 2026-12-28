@@ -217,6 +217,11 @@ func TestPreferencesNormalizeThemeForPrefsColdSetThemeAndScaleRange(t *testing.T
 		// One-sided 0 keeps default bound on that side.
 		checkRange(0, 1.5, 0.5, 1.5, 1.5)
 		checkRange(1.0, 0, 1.0, 4.0, 2.0)
+		checkRange(0.1, 0.2, 0.5, 0.5, 0.5)
+		checkRange(0, 0.2, 0.5, 0.5, 0.5)
+		checkRange(8, 0, 4.0, 4.0, 4.0)
+		checkRange(5, 8, 4.0, 4.0, 4.0)
+		checkRange(1, 1, 1.0, 1.0, 1.0)
 		checkRange(1.25, 1.75, 1.25, 1.75, 1.75)
 
 		// Invalid combinations are no-ops and preserve [1.25, 1.75].
@@ -487,11 +492,16 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		// Anonymous focusable Div inside each of the 5 non-collection containers (even nested inside RoleList) is blocked.
 		for i, role := range blockedContainers {
 			ref := NewRef()
-			blockedRefs = append(blockedRefs, ref)
+			selfListRef := NewRef()
+			selfTableRef := NewRef()
+			blockedRefs = append(blockedRefs, ref, selfListRef, selfTableRef)
 			children = append(children, withRole(RoleList, Div(
-				withRole(role, Div(
+				withRole(role, Div().Key(fmt.Sprintf("bcs-list-%d", i)).Ref(selfListRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build()).Children(
 					Div().Key(fmt.Sprintf("bc-%d", i)).Ref(ref).Focusable(true).Style(NewStyle().Width(10).Height(10).Build()),
 				)),
+			)))
+			children = append(children, withRole(RoleTable, Div(
+				withRole(role, Div().Key(fmt.Sprintf("bcs-table-%d", i)).Ref(selfTableRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())),
 			)))
 		}
 		// Rich text link (kindTextLink) is blocked.
@@ -628,6 +638,203 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		hc.Settle()
 		if hc.FocusedNode() != uint64(refA.NodeID()) {
 			t.Fatalf("Shift+Tab after clicking button focused %d, want InputA %d", hc.FocusedNode(), refA.NodeID())
+		}
+	})
+
+	t.Run("FKA_roving_group_fallback_and_pure_toolbar_skip", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+
+		beforeRef := NewRef()
+		row1Ref := NewRef()
+		inlineBtnRef := NewRef()
+		row2Ref := NewRef()
+		afterRef := NewRef()
+		tbBtn1Ref := NewRef()
+		tbBtn2Ref := NewRef()
+		scanBtnRef := NewRef()
+		scanHiddenRowRef := NewRef()
+		scanNestedCellRef := NewRef()
+		scanFallbackRowRef := NewRef()
+		emptyRovingRef := NewRef()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  400,
+			Height: 360,
+			Root: Div().Style(NewStyle().Column().Width(400).Height(360).Build()).Children(
+				withRole(RoleTextField, Div().Ref(beforeRef).Focusable(true).Style(NewStyle().Width(120).Height(24).Build())),
+				RovingGroup(RovingOptions{Orientation: RovingVertical},
+					withRole(RoleList, Div().Style(NewStyle().Column().Width(200).Height(80).Build()).Children(
+						withRole(RoleListItem, Div().Ref(row1Ref).Focusable(true).Style(NewStyle().Row().Width(200).Height(32).Build()).Children(
+							withRole(RoleButton, Div().Ref(inlineBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+						)),
+						withRole(RoleListItem, Div().Ref(row2Ref).Focusable(true).Style(NewStyle().Width(200).Height(32).Build())),
+					)),
+				),
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+					withRole(RoleToolbar, Div().Focusable(true).Style(NewStyle().Row().Width(200).Height(32).Build()).Children(
+						withRole(RoleButton, Div().Ref(tbBtn1Ref).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+						withRole(RoleButton, Div().Ref(tbBtn2Ref).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+					)),
+				),
+				RovingGroup(RovingOptions{Orientation: RovingVertical},
+					withRole(RoleList, Div().Style(NewStyle().Column().Width(200).Height(120).Build()).Children(
+						withRole(RoleListItem, Div().Style(NewStyle().Width(200).Height(24).Build()).Children(
+							withRole(RoleButton, Div().Ref(scanBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())),
+						)),
+						withRole(RoleListItem, Div().Ref(scanHiddenRowRef).Focusable(true).Style(NewStyle().Hidden(true).Width(200).Height(20).Build())),
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							withRole(RoleToolbar, Div().Style(NewStyle().Row().Width(200).Height(20).Build()).Children(
+								withRole(RoleButton, Div().Focusable(true).Style(NewStyle().Width(50).Height(18).Build())),
+							)),
+						),
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							withRole(RoleRow, Div().Style(NewStyle().Row().Width(200).Height(20).Build()).Children(
+								withRole(RoleCell, Div().Ref(scanNestedCellRef).Focusable(true).Style(NewStyle().Width(50).Height(18).Build())),
+							)),
+						),
+						withRole(RoleListItem, Div().Ref(scanFallbackRowRef).Focusable(true).Style(NewStyle().Width(200).Height(20).Build())),
+					)),
+				),
+				RovingGroup(RovingOptions{Orientation: RovingVertical},
+					Div().Ref(emptyRovingRef).Style(NewStyle().Width(40).Height(10).Build()),
+				),
+				withRole(RoleTextField, Div().Ref(afterRef).Focusable(true).Style(NewStyle().Width(120).Height(24).Build())),
+			),
+		})
+		defer hc.Close()
+		hc.Frame()
+
+		clickNode := func(targetRef *Ref) {
+			t.Helper()
+			target := hc.win.pipeline.tree.arena.resolve(targetRef.NodeID())
+			if target == nil {
+				t.Fatalf("missing node for ref %v", targetRef.NodeID())
+			}
+			winBounds, ok := nodeWindowBounds(hc.win.pipeline.tree, target)
+			if !ok {
+				t.Fatalf("missing window bounds for node %d", target.id)
+			}
+			pos := Point{X: winBounds.X + winBounds.Width/2, Y: winBounds.Y + winBounds.Height/2}
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.Settle()
+		}
+
+		clickNode(inlineBtnRef)
+		if hc.FocusedNode() != uint64(inlineBtnRef.NodeID()) {
+			t.Fatalf("clicking inline RoleButton focused %d, want %d", hc.FocusedNode(), inlineBtnRef.NodeID())
+		}
+		clickNode(scanBtnRef)
+		if hc.FocusedNode() != uint64(scanBtnRef.NodeID()) {
+			t.Fatalf("clicking scan inline RoleButton focused %d, want %d", hc.FocusedNode(), scanBtnRef.NodeID())
+		}
+		clickNode(beforeRef)
+		if hc.FocusedNode() != uint64(beforeRef.NodeID()) {
+			t.Fatalf("clicking before field focused %d, want %d", hc.FocusedNode(), beforeRef.NodeID())
+		}
+
+		app.SetFullKeyboardAccessOverride(false)
+		wantOrder := []uint64{
+			uint64(beforeRef.NodeID()),
+			uint64(row1Ref.NodeID()),
+			uint64(scanNestedCellRef.NodeID()),
+			uint64(afterRef.NodeID()),
+		}
+		if gotOrder := hc.FocusOrder(); !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("FocusOrder(FKA=false) = %v, want %v", gotOrder, wantOrder)
+		}
+
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(row1Ref.NodeID()) {
+			t.Fatalf("Tab from beforeRef focused %d, want row1 %d", hc.FocusedNode(), row1Ref.NodeID())
+		}
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(scanNestedCellRef.NodeID()) {
+			t.Fatalf("Tab past row1 focused %d, want scanNestedCell %d", hc.FocusedNode(), scanNestedCellRef.NodeID())
+		}
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(afterRef.NodeID()) {
+			t.Fatalf("Tab past scan list focused %d, want afterRef %d", hc.FocusedNode(), afterRef.NodeID())
+		}
+
+		clickNode(inlineBtnRef)
+		clickNode(afterRef)
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab), Modifiers: uint8(ModifierShift)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(scanNestedCellRef.NodeID()) {
+			t.Fatalf("Shift+Tab from afterRef focused %d, want scanNestedCell %d", hc.FocusedNode(), scanNestedCellRef.NodeID())
+		}
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyTab), Modifiers: uint8(ModifierShift)})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(row1Ref.NodeID()) {
+			t.Fatalf("Shift+Tab into row1 list focused %d, want row1 %d", hc.FocusedNode(), row1Ref.NodeID())
+		}
+
+		tree := hc.win.pipeline.tree
+		if got := resolveTabStopForFKA(tree, 0); got != 0 {
+			t.Fatalf("resolveTabStopForFKA(0) = %d, want 0", got)
+		}
+		emptyGroup := tree.arena.resolve(emptyRovingRef.NodeID())
+		if got := rovingStopForFKA(tree, emptyGroup); got != nil {
+			t.Fatalf("rovingStopForFKA(empty) = %v, want nil", got)
+		}
+
+		app2 := NewApp()
+		defer app2.closeApp()
+		app2.SetFullKeyboardAccessOverride(false)
+		btnOnlyRowRef := NewRef()
+		plainRowRef := NewRef()
+		hc2 := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app2,
+			Width:  240,
+			Height: 120,
+			Root: RovingGroup(RovingOptions{Orientation: RovingVertical},
+				withRole(RoleList, Div().Style(NewStyle().Column().Width(200).Height(80).Build()).Children(
+					withRole(RoleListItem, Div().Style(NewStyle().Width(200).Height(24).Build()).Children(
+						withRole(RoleButton, Div().Ref(btnOnlyRowRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())),
+					)),
+					withRole(RoleListItem, Div().Ref(plainRowRef).Focusable(true).Style(NewStyle().Width(200).Height(24).Build())),
+				)),
+			),
+		})
+		defer hc2.Close()
+		hc2.Frame()
+		btnNode := hc2.win.pipeline.tree.arena.resolve(btnOnlyRowRef.NodeID())
+		winBounds, _ := nodeWindowBounds(hc2.win.pipeline.tree, btnNode)
+		pos := Point{X: winBounds.X + 10, Y: winBounds.Y + 10}
+		hc2.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+		hc2.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+		hc2.Settle()
+		if got := hc2.FocusOrder(); !slices.Equal(got, []uint64{uint64(plainRowRef.NodeID())}) {
+			t.Fatalf("document-order plain row fallback FocusOrder = %v, want [%d]", got, plainRowRef.NodeID())
+		}
+
+		// Pure RoleToolbar window under FKA=false has no eligible Tab stops -> KeyTab is a clean no-op.
+		appTB := NewApp()
+		defer appTB.closeApp()
+		appTB.SetFullKeyboardAccessOverride(false)
+		hcTB := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appTB,
+			Width:  200,
+			Height: 60,
+			Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				withRole(RoleToolbar, Div().Style(NewStyle().Row().Width(200).Height(40).Build()).Children(
+					withRole(RoleButton, Div().Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+					withRole(RoleButton, Div().Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+				)),
+			),
+		})
+		defer hcTB.Close()
+		hcTB.Frame()
+		hcTB.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcTB.Settle()
+		if hcTB.FocusedNode() != 0 {
+			t.Fatalf("KeyTab on pure RoleToolbar under FKA=false focused %d, want 0", hcTB.FocusedNode())
 		}
 	})
 

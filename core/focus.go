@@ -120,7 +120,8 @@ func isNodeFKAExempt(n *RenderNode) bool {
 		return true
 	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleSlider,
 		RoleLink, RoleColorWell, RoleTab,
-		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio,
+		RoleTabList, RoleToolbar, RoleRadioGroup, RoleMenu, RoleMenuBar:
 		return false
 	default:
 	}
@@ -136,14 +137,20 @@ func isNodeFKAExempt(n *RenderNode) bool {
 	return false
 }
 
-func isTabStopEligibleForFKA(t *treeStore, n *RenderNode) bool {
-	if t == nil || n == nil {
-		return false
+func resolveTabStopForFKA(t *treeStore, stopID NodeID) NodeID {
+	n := t.arena.resolve(stopID)
+	if n == nil {
+		return 0
 	}
-	if t.app == nil || t.app.effectiveFullKeyboardAccess() {
-		return true
+	if t.app == nil || t.app.effectiveFullKeyboardAccess() || isNodeFKAExempt(n) {
+		return stopID
 	}
-	return isNodeFKAExempt(n)
+	if owner := rovingTabOwner(n); owner != nil {
+		if fallback := rovingStopForFKA(t, owner); fallback != nil {
+			return fallback.id
+		}
+	}
+	return 0
 }
 
 func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
@@ -156,8 +163,8 @@ func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
 	}
 	outLen := 0
 	for _, stopID := range stops {
-		if isNodeFKAExempt(t.arena.resolve(stopID)) {
-			stops[outLen] = stopID
+		if resolved := resolveTabStopForFKA(t, stopID); resolved.Valid() {
+			stops[outLen] = resolved
 			outLen++
 		}
 	}

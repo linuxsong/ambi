@@ -221,20 +221,24 @@ func (a *App) canRunPlatformCallbackNow(s *appSystemEnv) bool {
 		(s == nil || s.attachingDepth == 0)
 }
 
-func (a *App) wrapPlatformCallback(p platform.Platform, epoch uint64, fn func()) func() {
+func (a *App) isCurrentPlatformToken(p platform.Platform, epoch uint64) bool {
+	if a == nil || p == nil || !a.canAcceptWindow() || a.plat != p {
+		return false
+	}
+	env := a.sysEnv.Load()
+	return env != nil && env.attachEpoch == epoch
+}
+
+func (a *App) wrapPlatformCallback(p platform.Platform, epoch uint64, fn func(platform.Platform, uint64)) func() {
 	return func() {
 		if !a.canAcceptWindow() {
 			return
 		}
 		run := func() {
-			if !a.canAcceptWindow() || a.plat != p {
+			if !a.isCurrentPlatformToken(p, epoch) {
 				return
 			}
-			env := a.sysEnv.Load()
-			if env == nil || env.attachEpoch != epoch {
-				return
-			}
-			fn()
+			fn(p, epoch)
 		}
 		if !a.isSameGoroutineAsCreator() {
 			a.postExternal(run)
@@ -273,19 +277,27 @@ func (a *App) detachOldPlatform(old platform.Platform, detachSysWatchers bool) {
 	if old == nil {
 		return
 	}
+	var merged any
 	if detachSysWatchers {
-		if panicVal := detachSystemWatchersCollectPanic(old); panicVal != nil {
-			panic(panicVal)
-		}
+		merged = mergePanic(merged, detachSystemWatchersCollectPanic(old))
 	}
 	if cw, ok := old.(platform.ClipboardWatcher); ok {
-		cw.WatchClipboard(nil)
+		merged = mergePanic(merged, callRecover(func() {
+			cw.WatchClipboard(nil)
+		}))
 	}
 	if ac, ok := old.(platform.AsyncClipboard); ok {
-		ac.SetClipboardWriteHandler(nil)
+		merged = mergePanic(merged, callRecover(func() {
+			ac.SetClipboardWriteHandler(nil)
+		}))
 	}
 	if ap, ok := old.(platform.ActivationPlatform); ok {
-		ap.SetActivationHandler(nil)
+		merged = mergePanic(merged, callRecover(func() {
+			ap.SetActivationHandler(nil)
+		}))
+	}
+	if merged != nil {
+		panic(merged)
 	}
 }
 
@@ -315,14 +327,16 @@ func (a *App) attachPlatformServices(s *appSystemEnv, p platform.Platform) bool 
 	return !a.isAttachAborted(s, p)
 }
 
-func (a *App) rollbackSystemWatchersIfUncommitted(s *appSystemEnv, p platform.Platform, committed *bool) {
-	if *committed {
-		return
-	}
+func (a *App) rollbackSystemWatchersIfUncommitted(s *appSystemEnv, p platform.Platform, normalExit *bool, orig any) {
+	var detachPanic any
 	if a.plat == p && s.watchersInstalled {
 		s.watchersInstalled = false
 		s.attachEpoch++
-		_ = detachSystemWatchersCollectPanic(p)
+		detachPanic = detachSystemWatchersCollectPanic(p)
+	}
+	if merged := mergePanic(orig, detachPanic); merged != nil {
+		*normalExit = false
+		panic(merged)
 	}
 }
 
@@ -338,6 +352,25 @@ func (a *App) installSystemWatchers(s *appSystemEnv, p platform.Platform, epoch 
 	if lw, ok := p.(platform.LocaleWatcher); ok {
 		lw.WatchLocale(a.wrapPlatformCallback(p, epoch, a.onPlatformLocaleChanged))
 	}
+}
+
+func (a *App) syncAttachTextLayoutInvalidation(env *appSystemEnv, prevLayoutScale *float32, prevBold *bool) {
+	if !a.canAcceptWindow() {
+		return
+	}
+	if a.layoutTextScale() != *prevLayoutScale || env.sysPrefs.BoldText != *prevBold {
+		a.invalidateWindowsTextLayoutForPreferencesDirty()
+		*prevLayoutScale = a.layoutTextScale()
+		*prevBold = env.sysPrefs.BoldText
+	}
+}
+
+func (a *App) finishSystemOutboxOnUnwind(env *appSystemEnv, normalReturn *bool) {
+	if *normalReturn || !a.canAcceptWindow() || !env.hasDirtyOutbox() {
+		return
+	}
+	a.enqueueSystemOutboxPost(env, true)
+	a.wakeWindowsWithPendingSideEffectsSafe()
 }
 
 func (a *App) attachPlatformTx(p platform.Platform) {
@@ -358,6 +391,11 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 	}
 	prevLayoutScale := a.layoutTextScale()
 	prevBold := env.sysPrefs.BoldText
+	normalReturn := false
+	defer func() {
+		a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
+		a.finishSystemOutboxOnUnwind(env, &normalReturn)
+	}()
 	a.attachPlatformOnce(env, p, &prevLayoutScale, &prevBold)
 	for rebinds := 0; env.pendingRebind; rebinds++ {
 		if rebinds >= maxAttachPlatformRebinds {
@@ -374,6 +412,8 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 		}
 		a.attachPlatformOnce(env, next, &prevLayoutScale, &prevBold)
 	}
+	normalReturn = true
+	a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
 	if a.canAcceptWindow() {
 		a.wakeVisibleLiveWindows()
 		a.flushOrScheduleSystemOutboxes()
@@ -411,10 +451,6 @@ func (a *App) attachPlatformOnce(
 		return
 	}
 	if p == nil {
-		if a.layoutTextScale() != *prevLayoutScale {
-			a.invalidateWindowsTextLayoutForPreferencesDirty()
-			*prevLayoutScale = a.layoutTextScale()
-		}
 		normalExit = true
 		return
 	}
@@ -426,7 +462,12 @@ func (a *App) attachPlatformOnce(
 	epoch := s.attachEpoch
 	s.watchersInstalled = true
 	committed := false
-	defer a.rollbackSystemWatchersIfUncommitted(s, p, &committed)
+	defer func() {
+		if committed {
+			return
+		}
+		a.rollbackSystemWatchersIfUncommitted(s, p, &normalExit, recover())
+	}()
 
 	a.installSystemWatchers(s, p, epoch)
 	if a.isAttachAborted(s, p) {
@@ -447,6 +488,7 @@ func (a *App) attachPlatformOnce(
 	wasPrefsSeeded := s.prefsSeeded
 	prevLocale := s.sysLocale
 	wasLocaleSeeded := s.localeSeeded
+	prevEffLangs := a.effectiveLocale().Languages
 	s.startupTextScale = nextBaseline
 	s.sysPrefs = nextPrefs
 	s.systemMotion = nextMotion
@@ -459,10 +501,8 @@ func (a *App) attachPlatformOnce(
 		if !s.customTheme {
 			a.syncDefaultThemeInBatch(nextPrefs)
 		}
-		a.syncEffectiveLocaleInBatch(s)
-		if a.layoutTextScale() != *prevLayoutScale || s.sysPrefs.BoldText != *prevBold {
-			a.invalidateWindowsTextLayoutForPreferencesDirty()
-		}
+		a.syncEffectiveLocaleAndFontsInBatch(s, prevEffLangs)
+		a.syncAttachTextLayoutInvalidation(s, prevLayoutScale, prevBold)
 		if wasPrefsSeeded && nextPrefs != prevPrefs {
 			s.prefNotifyDirty = true
 		}
@@ -470,11 +510,6 @@ func (a *App) attachPlatformOnce(
 			s.localeNotifyDirty = true
 		}
 	})
-	if s.localeOverride == nil {
-		a.syncEffectiveLocaleFonts()
-	}
-	*prevLayoutScale = a.layoutTextScale()
-	*prevBold = s.sysPrefs.BoldText
 	normalExit = true
 }
 

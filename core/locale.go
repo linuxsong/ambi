@@ -431,6 +431,13 @@ func (a *App) syncEffectiveLocaleInBatch(env *appSystemEnv) {
 	}
 }
 
+func (a *App) syncEffectiveLocaleAndFontsInBatch(env *appSystemEnv, prevEffLangs []string) {
+	a.syncEffectiveLocaleInBatch(env)
+	if !slices.Equal(a.effectiveLocale().Languages, prevEffLangs) {
+		a.syncEffectiveLocaleFonts()
+	}
+}
+
 func (a *App) syncEffectiveLocaleFonts() {
 	if a == nil || !a.canAcceptWindow() || len(a.windows) == 0 {
 		return
@@ -446,15 +453,17 @@ func (a *App) syncEffectiveLocaleFonts() {
 	}
 }
 
-func (a *App) onPlatformLocaleChanged() {
-	if a == nil || a.plat == nil || !a.canAcceptWindow() {
-		return
+func (a *App) readPlatformLocaleChangeForOS(p platform.Platform, goos string) Locale {
+	if _, hasSource := p.(platform.LocaleSource); hasSource || goos != "linux" {
+		return readPlatformLocale(p)
 	}
-	var next Locale
-	if _, hasSource := a.plat.(platform.LocaleSource); hasSource || runtime.GOOS != "linux" {
-		next = readPlatformLocale(a.plat)
-	} else {
-		next = applyDatePreferences(a.plat, a.storedSystemLocale().clone())
+	return applyDatePreferences(p, a.storedSystemLocale().clone())
+}
+
+func (a *App) onPlatformLocaleChanged(p platform.Platform, epoch uint64) {
+	next := a.readPlatformLocaleChangeForOS(p, runtime.GOOS)
+	if !a.isCurrentPlatformToken(p, epoch) {
+		return
 	}
 	a.applySystemLocale(next)
 }
@@ -482,16 +491,18 @@ func (a *App) applySystemLocale(next Locale) {
 	if !effChanged && !sysChanged {
 		return
 	}
+	normalReturn := false
+	defer a.finishSystemOutboxOnUnwind(env, &normalReturn)
 	a.Batch(func() {
 		if effChanged {
-			a.syncEffectiveLocaleInBatch(env)
+			a.syncEffectiveLocaleAndFontsInBatch(env, prevEff.Languages)
 		}
 		if sysChanged {
 			env.localeNotifyDirty = true
 		}
 	})
+	normalReturn = true
 	if effChanged {
-		a.syncEffectiveLocaleFonts()
 		a.wakeVisibleLiveWindows()
 	}
 	a.flushOrScheduleSystemOutboxes()
@@ -516,21 +527,15 @@ func (a *App) ensureHeadlessSystemLocaleSeeded() {
 		return
 	}
 	eff := seed.clone()
-	prevDir := a.effectiveLayoutDir()
-	env.autoDir = directionForLanguages(eff.Languages)
-	if env.localeSource.src.subs.len() == 0 && a.effectiveLayoutDir() == prevDir {
-		env.localeSource.value = eff
+	if len(a.windows) == 0 {
+		env.autoDir = directionForLanguages(eff.Languages)
+		env.localeSource.Set(eff)
 		return
 	}
 	a.Batch(func() {
-		env.localeSource.Set(eff)
-		if a.effectiveLayoutDir() != prevDir && len(a.windows) > 0 {
-			for _, w := range slices.Clone(a.windows) {
-				w.onAppLayoutDirectionChanged()
-			}
-		}
+		a.syncEffectiveLocaleInBatch(env)
+		a.syncEffectiveLocaleFonts()
 	})
-	a.syncEffectiveLocaleFonts()
 	a.wakeVisibleLiveWindows()
 }
 
@@ -614,9 +619,8 @@ func (a *App) SetLocale(locale Locale) {
 		return
 	}
 	a.Batch(func() {
-		a.syncEffectiveLocaleInBatch(env)
+		a.syncEffectiveLocaleAndFontsInBatch(env, prevEff.Languages)
 	})
-	a.syncEffectiveLocaleFonts()
 	a.wakeVisibleLiveWindows()
 }
 
@@ -640,9 +644,8 @@ func (a *App) ClearLocaleOverride() {
 		return
 	}
 	a.Batch(func() {
-		a.syncEffectiveLocaleInBatch(env)
+		a.syncEffectiveLocaleAndFontsInBatch(env, prevEff.Languages)
 	})
-	a.syncEffectiveLocaleFonts()
 	a.wakeVisibleLiveWindows()
 }
 

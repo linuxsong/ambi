@@ -555,7 +555,7 @@ func projectRichSemanticOutput(content string, spans []TextSpan) (semLabel strin
 
 func buildTextRuns(spans []TextSpan, scale, textScale float32, dst []text.Run) []text.Run {
 	scale = normalizeScale(scale)
-	textScale = normalizeEnvTextScale(textScale)
+	textScale = normalizeScale(textScale)
 	off := 0
 	for i := range spans {
 		sp := spans[i]

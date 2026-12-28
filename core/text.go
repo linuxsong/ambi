@@ -130,13 +130,6 @@ type textLayoutEnvSig struct {
 	fontLangGen        uint64
 }
 
-func normalizeEnvTextScale(scale float32) float32 {
-	if !(scale > 0) || !isFinite(scale) {
-		return 1
-	}
-	return scale
-}
-
 func (p *framePipeline) textLayoutEnv(fixed bool) textLayoutEnvSig {
 	scale := float32(1)
 	bold := false
@@ -161,7 +154,7 @@ func effectiveNodeFontSize(fontSize float32, env textLayoutEnvSig) float32 {
 	if !(fontSize > 0) || !isFinite(fontSize) {
 		fontSize = defaultFontSize
 	}
-	return fontSize * normalizeEnvTextScale(env.effectiveTextScale)
+	return fontSize * normalizeScale(env.effectiveTextScale)
 }
 
 func (tc *textCold) buildTextStyle(scale float32, rtl bool, env textLayoutEnvSig) text.Style {

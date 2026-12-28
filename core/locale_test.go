@@ -732,3 +732,209 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 		}
 	})
 }
+
+type linuxDateOnlyPlatform struct {
+	stubPlainPlatform
+	dp platform.DatePreferences
+}
+
+func (p *linuxDateOnlyPlatform) DatePreferences() platform.DatePreferences { return p.dp }
+
+func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
+	t.Run("U_P1_1_applySystemLocale_and_SetLocale_batch_exit_panic_syncs_fonts_and_delivers_outbox", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = app.drainPost
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 80,
+			Root:   Text("Hello").ID("loc-txt"),
+		})
+		defer hc.Close()
+		var seen []Locale
+		app.OnSystemLocaleChange(func(l Locale) { seen = append(seen, l) })
+
+		panicTarget := "ja-JP"
+		eff := Effect(&Cx{app: app, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if l := app.LocaleSource().Get(cx); len(l.Languages) > 0 && l.Languages[0] == panicTarget {
+				panicTarget = ""
+				panic("locale-batch-effect-boom")
+			}
+			return nil
+		})
+		defer eff.Dispose()
+		app.drainPost()
+
+		gen0 := hc.win.fonts.Generation()
+		pv := expectPanic(t, "applySystemLocale batch-exit effect panic", func() {
+			app.applySystemLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
+		})
+		if pv != "locale-batch-effect-boom" {
+			t.Fatalf("panic = %v, want locale-batch-effect-boom", pv)
+		}
+		if hc.win.fonts.Generation() <= gen0 {
+			t.Fatalf("applySystemLocale did not sync w.fonts before Batch-exit panic: %d <= %d", hc.win.fonts.Generation(), gen0)
+		}
+		if len(seen) != 0 {
+			t.Fatalf("applySystemLocale outbox reentered during unwind: %+v", seen)
+		}
+		app.drainPost()
+		if len(seen) != 1 || seen[0].RegionalFormat != "ja-JP" {
+			t.Fatalf("drainPost after applySystemLocale unwind missed snapshot: %+v", seen)
+		}
+
+		panicTarget = "ko-KR"
+		gen1 := hc.win.fonts.Generation()
+		pv = expectPanic(t, "SetLocale batch-exit effect panic", func() {
+			app.SetLocale(Locale{Languages: []string{"ko-KR"}, RegionalFormat: "ko-KR"})
+		})
+		if pv != "locale-batch-effect-boom" {
+			t.Fatalf("SetLocale panic = %v, want locale-batch-effect-boom", pv)
+		}
+		if hc.win.fonts.Generation() <= gen1 {
+			t.Fatalf("SetLocale did not sync w.fonts before Batch-exit panic: %d <= %d", hc.win.fonts.Generation(), gen1)
+		}
+		if hc.win.fonts.SetLanguages([]string{"ko-KR"}) {
+			t.Fatal("w.fonts did not contain ko-KR after SetLocale batch-exit panic")
+		}
+	})
+
+	t.Run("U_P1_patch_smell_1_headless_seed_bumps_version_for_inactive_Computed_ReadTracker_and_existing_windows", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		src := app.LocaleSource()
+		comp := NewComputed(func(rc ReadContext) string {
+			return src.Get(rc).RegionalFormat
+		})
+		tr := NewReadTracker()
+		tr.Track(nil, func(rc ReadContext) {
+			_ = src.Get(rc)
+		})
+		if got := comp.Peek(); got != "" {
+			t.Fatalf("pre-seed Computed.Peek() = %q, want empty", got)
+		}
+		v0 := tr.Version(nil)
+
+		var firstFrameRegion string
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  120,
+			Height: 60,
+			Root: Func(func(cx *Cx) Element {
+				if !cx.app.isVerifyReadOnly() && firstFrameRegion == "" {
+					firstFrameRegion = src.Get(cx).RegionalFormat
+				}
+				return Div()
+			}),
+		})
+		defer hc.Close()
+
+		if got := comp.Peek(); got != "en-US" {
+			t.Fatalf("post-seed inactive Computed.Peek() = %q, want en-US", got)
+		}
+		if v1 := tr.Version(nil); v1 <= v0 {
+			t.Fatalf("post-seed inactive ReadTracker version did not bump: %d -> %d", v0, v1)
+		}
+		if firstFrameRegion != "en-US" {
+			t.Fatalf("first-frame LocaleSource.Get(cx) = %q, want en-US", firstFrameRegion)
+		}
+
+		// Cover len(a.windows) > 0 branch of ensureHeadlessSystemLocaleSeeded.
+		appWithWin := NewApp()
+		defer appWithWin.closeApp()
+		fs, err := text.NewFontSystem(text.Options{})
+		if err != nil {
+			t.Fatalf("NewFontSystem: %v", err)
+		}
+		defer fs.Close()
+		preWin := &Window{app: appWithWin, fonts: fs}
+		appWithWin.windows = append(appWithWin.windows, preWin)
+		preGen := fs.Generation()
+		appWithWin.ensureHeadlessSystemLocaleSeeded()
+		if fs.Generation() <= preGen {
+			t.Fatalf("ensureHeadlessSystemLocaleSeeded with existing window did not sync fonts: %d -> %d", preGen, fs.Generation())
+		}
+		if appWithWin.LocaleSource().Peek().RegionalFormat != "en-US" {
+			t.Fatalf("existing-window seed locale = %+v, want en-US", appWithWin.LocaleSource().Peek())
+		}
+	})
+
+	t.Run("U_P2_1_non_Languages_updates_preserve_WithLocale_and_U_P2_4_edges", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 80,
+			Locale: "ar",
+			Root:   Text("Hello").ID("wl-txt"),
+		})
+		defer hc.Close()
+
+		genBefore := hc.win.fonts.Generation()
+		// Non-Languages updates across applySystemLocale, SetLocale, ClearLocaleOverride, and attachPlatform
+		// must NOT clobber per-window WithLocale("ar").
+		app.applySystemLocale(Locale{Languages: []string{"en-US"}, RegionalFormat: "en-GB", HourCycle: HourCycle24})
+		app.SetLocale(Locale{Languages: []string{"en-US"}, RegionalFormat: "en-CA", HourCycle: HourCycle12})
+		app.ClearLocaleOverride()
+		app.attachPlatform(&sysEnvRichPlatform{
+			locSnap: platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-AU"},
+		})
+		if hc.win.fonts.Generation() != genBefore {
+			t.Fatalf("non-Languages locale update clobbered WithLocale(ar) font generation: %d -> %d", genBefore, hc.win.fonts.Generation())
+		}
+		if hc.win.fonts.SetLanguages([]string{"ar"}) {
+			t.Fatal("non-Languages locale update clobbered per-window WithLocale(ar)")
+		}
+
+		// Actual Languages change DOES sync window fonts.
+		app.SetLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
+		if hc.win.fonts.Generation() <= genBefore || hc.win.fonts.SetLanguages([]string{"ja-JP"}) {
+			t.Fatalf("Languages change did not update fonts to ja-JP: gen=%d->%d", genBefore, hc.win.fonts.Generation())
+		}
+		app.ClearLocaleOverride()
+
+		// U-P2-4: &time.Sunday vs nil on "de-DE" (CLDR default Monday).
+		sun := time.Sunday
+		deNil := Locale{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"}
+		deSun := Locale{Languages: []string{"de-DE"}, RegionalFormat: "de-DE", FirstWeekday: &sun}
+		if deNil.ResolvedFirstWeekday() != time.Monday {
+			t.Fatalf("de-DE nil FirstWeekday = %v, want Monday", deNil.ResolvedFirstWeekday())
+		}
+		if deSun.ResolvedFirstWeekday() != time.Sunday {
+			t.Fatalf("de-DE &Sunday FirstWeekday = %v, want Sunday", deSun.ResolvedFirstWeekday())
+		}
+		if localeEqual(deNil, deSun) {
+			t.Fatal("localeEqual treated nil and &time.Sunday as equal")
+		}
+
+		// U-P2-4: post-call input mutation does not alias stored Locale in SetLocale or applySystemLocale.
+		wdIn := time.Wednesday
+		inLoc := Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR", FirstWeekday: &wdIn}
+		app.applySystemLocale(inLoc)
+		inLoc.Languages[0] = "MUTATED"
+		wdIn = time.Friday
+		sysGot := app.SystemLocale()
+		if !slices.Equal(sysGot.Languages, []string{"fr-FR"}) || sysGot.FirstWeekday == nil || *sysGot.FirstWeekday != time.Wednesday {
+			t.Fatalf("applySystemLocale aliased caller input: %+v", sysGot)
+		}
+		wdSet := time.Thursday
+		setLoc := Locale{Languages: []string{"es-ES"}, RegionalFormat: "es-ES", FirstWeekday: &wdSet}
+		app.SetLocale(setLoc)
+		setLoc.Languages[0] = "MUTATED"
+		wdSet = time.Saturday
+		effGot := app.LocaleSource().Peek()
+		if !slices.Equal(effGot.Languages, []string{"es-ES"}) || effGot.FirstWeekday == nil || *effGot.FirstWeekday != time.Thursday {
+			t.Fatalf("SetLocale aliased caller input: %+v", effGot)
+		}
+
+		// R-P1-1 Linux non-LocaleSource fallback path coverage.
+		sunPtr := time.Sunday
+		datePlat := &linuxDateOnlyPlatform{dp: platform.DatePreferences{FirstWeekday: &sunPtr, HourCycle: 24}}
+		gotLinux := app.readPlatformLocaleChangeForOS(datePlat, "linux")
+		if gotLinux.RegionalFormat != "fr-FR" || gotLinux.FirstWeekday == nil || *gotLinux.FirstWeekday != time.Sunday || gotLinux.HourCycle != HourCycle24 {
+			t.Fatalf("linux date-only fallback mismatch: %+v", gotLinux)
+		}
+	})
+}

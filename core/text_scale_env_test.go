@@ -3,12 +3,56 @@ package core
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
+
+func quadsOverlappingNode(sc *scene.Scene, box Rect, extraBottom float32) []scene.Quad {
+	var out []scene.Quad
+	for _, quad := range sc.Quads {
+		if quad.Bounds.W <= 0 || quad.Bounds.H <= 0 || (quad.Fill.A <= 0 && quad.BorderWidth <= 0) {
+			continue
+		}
+		if quad.Bounds.X+quad.Bounds.W <= box.X-1 || quad.Bounds.X >= box.X+box.Width+1 {
+			continue
+		}
+		if quad.Bounds.Y+quad.Bounds.H <= box.Y-1 || quad.Bounds.Y >= box.Y+box.Height+extraBottom {
+			continue
+		}
+		out = append(out, quad)
+	}
+	return out
+}
+
+func findCaretQuadInBox(sc *scene.Scene, box Rect) (scene.Quad, bool) {
+	for _, quad := range quadsOverlappingNode(sc, box, 2) {
+		if approxF32(quad.Bounds.W, 1, 1e-3) && quad.Bounds.H > 4 {
+			return quad, true
+		}
+	}
+	return scene.Quad{}, false
+}
+
+func rasterGlyphAlphaSum(fs *text.FontSystem, glyph text.Glyph) int {
+	mask, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{
+		Face:  glyph.Face,
+		Glyph: glyph.ID,
+		Size:  glyph.Size,
+	})
+	if !ok || mask == nil {
+		return 0
+	}
+	total := 0
+	for _, alpha := range mask.Pix {
+		total += int(alpha)
+	}
+	return total
+}
 
 func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 	t.Run("unsubscribed_text_rich_private_editable_and_bold_relayout_with_zero_renders", func(t *testing.T) {
@@ -25,7 +69,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    app,
 			Width:  480,
-			Height: 420,
+			Height: 760,
 			Scale:  1,
 			Root: Func(func(cx *Cx) Element {
 				if !cx.app.isVerifyReadOnly() {
@@ -97,14 +141,70 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		editSingleH1 := editSingleNode.bounds.Height
 		editMultiH1 := editMultiNode.bounds.Height
 
+		// Capture scale=1.0 scene geometry (D3612 anti-false-green checks).
+		scene1 := hc.win.pipeline.render.presentedScene()
+		caretSingle1, ok := findCaretQuadInBox(scene1, editSingleEmptyNode.bounds)
+		if !ok {
+			t.Fatalf("scale=1.0 missing focused empty single-line caret quad in %+v", editSingleEmptyNode.bounds)
+		}
+		privQuads1 := quadsOverlappingNode(scene1, privNode.bounds, 6)
+		if len(privQuads1) != 1 || !approxF32(privQuads1[0].Bounds.H, 16.0/14.0, 1e-3) {
+			t.Fatalf("scale=1.0 priv-ul-txt underline quads = %+v, want single quad H=%.4f", privQuads1, 16.0/14.0)
+		}
+		privULY1 := privQuads1[0].Bounds.Y
+		privMaskQuads1 := quadsOverlappingNode(scene1.Redacted(), privNode.bounds, 6)
+		if len(privMaskQuads1) == 0 {
+			t.Fatalf("scale=1.0 missing PrivateMask quad for priv-ul-txt in %+v", privNode.bounds)
+		}
+		privMaskH1 := privMaskQuads1[0].Bounds.H
+
+		richQuads1 := quadsOverlappingNode(scene1, richNode.bounds, 6)
+		richULCount1, richStrikeCount1, richGreekCount1 := 0, 0, 0
+		for _, quad := range richQuads1 {
+			switch {
+			case approxF32(quad.Bounds.H, 16.0/14.0, 1e-3):
+				richULCount1++
+			case approxF32(quad.Bounds.H, 22.0/14.0, 1e-3):
+				richStrikeCount1++
+			case approxF32(quad.Bounds.H, 0.4, 1e-3):
+				richGreekCount1++
+			}
+		}
+		if richULCount1 < 2 || richStrikeCount1 < 1 || richGreekCount1 < 1 {
+			t.Fatalf("scale=1.0 rich-txt quads mismatch (ul=%d strike=%d greek=%d): %+v",
+				richULCount1, richStrikeCount1, richGreekCount1, richQuads1)
+		}
+		editBase1 := (&editableLeaf{pipeline: hc.win.pipeline, nodeID: editSingleNode.id}).Baselines(layout.Size[float32]{
+			Width:  editSingleNode.bounds.Width,
+			Height: editSingleNode.bounds.Height,
+		})
+		if !editBase1.HasFirst || !(editBase1.First > 0) {
+			t.Fatalf("scale=1.0 editableLeaf.Baselines = %+v, want positive first baseline", editBase1)
+		}
+
 		// Focus empty multi-line editable as well before scaling.
 		hc.Focus(uint64(editMultiEmptyNode.id))
 		hc.Settle()
+		caretMulti1, ok := findCaretQuadInBox(hc.win.pipeline.render.presentedScene(), editMultiEmptyNode.bounds)
+		if !ok {
+			t.Fatalf("scale=1.0 missing focused empty multi-line caret quad in %+v", editMultiEmptyNode.bounds)
+		}
 
 		// Raise TextScale to 2.0 without any component reading Cx.TextScale().
 		p2 := defaultSystemPreferences()
 		p2.TextScale = 2.0
 		app.applySystemPreferences(p2, platform.MotionFull, true)
+
+		// R-P2-3: pre-Frame Inspect must report FontSize from cached layout env, not live env.
+		prePlainInspect, err := hc.Inspect("plain-txt")
+		if err != nil || prePlainInspect.Text == nil || !approxF32(prePlainInspect.Text.FontSize, 16, 1e-4) {
+			t.Fatalf("pre-Frame plain Inspect = %+v err=%v, want cached FontSize=16", prePlainInspect.Text, err)
+		}
+		preEditInspect, err := hc.Inspect("edit-single")
+		if err != nil || preEditInspect.Text == nil || !approxF32(preEditInspect.Text.FontSize, 16, 1e-4) {
+			t.Fatalf("pre-Frame editable Inspect = %+v err=%v, want cached FontSize=16", preEditInspect.Text, err)
+		}
+
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("scale=2.0 VerifyIncremental: %v", err)
@@ -141,6 +241,71 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 			t.Fatalf("placeholder layout did not pick up scale=2.0: key=%+v", editMultiEmptyNode.cold.editable.placeholderKey)
 		}
 
+		// Verify scale=2.0 scene geometry for underline, PrivateMask, rich decorations, greeking, caret, and baselines.
+		scene2 := hc.win.pipeline.render.presentedScene()
+		privQuads2 := quadsOverlappingNode(scene2, privNode.bounds, 10)
+		if len(privQuads2) != 1 || !approxF32(privQuads2[0].Bounds.H, 32.0/14.0, 1e-3) {
+			t.Fatalf("scale=2.0 priv-ul-txt underline quads = %+v, want single quad H=%.4f", privQuads2, 32.0/14.0)
+		}
+		if !(privQuads2[0].Bounds.Y > privULY1+4) {
+			t.Fatalf("scale=2.0 priv-ul-txt underline Y did not shift down: before=%v after=%v", privULY1, privQuads2[0].Bounds.Y)
+		}
+		privMaskQuads2 := quadsOverlappingNode(scene2.Redacted(), privNode.bounds, 10)
+		if len(privMaskQuads2) == 0 || !(privMaskQuads2[0].Bounds.H > privMaskH1*1.5) {
+			t.Fatalf("scale=2.0 PrivateMask height did not scale: before=%v after=%+v", privMaskH1, privMaskQuads2)
+		}
+		richQuads2 := quadsOverlappingNode(scene2, richNode.bounds, 10)
+		richULCount2, richStrikeCount2, richGreekCount2 := 0, 0, 0
+		for _, quad := range richQuads2 {
+			switch {
+			case approxF32(quad.Bounds.H, 32.0/14.0, 1e-3):
+				richULCount2++
+			case approxF32(quad.Bounds.H, 44.0/14.0, 1e-3):
+				richStrikeCount2++
+			case quad.Bounds.H < 0.9:
+				richGreekCount2++
+			}
+		}
+		if richULCount2 < 2 || richStrikeCount2 < 1 || richGreekCount2 != 0 {
+			t.Fatalf("scale=2.0 rich-txt quads mismatch (ul=%d strike=%d greek=%d): %+v",
+				richULCount2, richStrikeCount2, richGreekCount2, richQuads2)
+		}
+		foundUngreekedTinyGlyph := false
+		for _, glyph := range scene2.Glyphs {
+			if approxF32(glyph.Key.Size, 2.0, 1e-3) {
+				foundUngreekedTinyGlyph = true
+				break
+			}
+		}
+		if !foundUngreekedTinyGlyph {
+			t.Fatal("scale=2.0 expected un-greeked Size=2.0 glyphs for Tiny span")
+		}
+		caretMulti2, ok := findCaretQuadInBox(scene2, editMultiEmptyNode.bounds)
+		if !ok || !(caretMulti2.Bounds.H > caretMulti1.Bounds.H*1.5) {
+			t.Fatalf("scale=2.0 empty multi-line caret height did not scale: before=%+v after=%+v ok=%v", caretMulti1, caretMulti2, ok)
+		}
+		wantMultiLineH := editMultiEmptyNode.cold.editable.logicalLineHeight(hc.win.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
+		if !approxF32(caretMulti2.Bounds.H, wantMultiLineH, 1e-3) {
+			t.Fatalf("scale=2.0 empty multi-line caret H=%v, want %v", caretMulti2.Bounds.H, wantMultiLineH)
+		}
+		editBase2 := (&editableLeaf{pipeline: hc.win.pipeline, nodeID: editSingleNode.id}).Baselines(layout.Size[float32]{
+			Width:  editSingleNode.bounds.Width,
+			Height: editSingleNode.bounds.Height,
+		})
+		if !editBase2.HasFirst || !(editBase2.First > editBase1.First*1.5) {
+			t.Fatalf("scale=2.0 editableLeaf.Baselines did not scale: before=%+v after=%+v", editBase1, editBase2)
+		}
+		hc.Focus(uint64(editSingleEmptyNode.id))
+		hc.Settle()
+		caretSingle2, ok := findCaretQuadInBox(hc.win.pipeline.render.presentedScene(), editSingleEmptyNode.bounds)
+		if !ok || !(caretSingle2.Bounds.H > caretSingle1.Bounds.H*1.5) {
+			t.Fatalf("scale=2.0 empty single-line caret height did not scale: before=%+v after=%+v ok=%v", caretSingle1, caretSingle2, ok)
+		}
+		wantSingleLineH := editSingleEmptyNode.cold.editable.logicalLineHeight(hc.win.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
+		if !approxF32(caretSingle2.Bounds.H, wantSingleLineH, 1e-3) {
+			t.Fatalf("scale=2.0 empty single-line caret H=%v, want %v", caretSingle2.Bounds.H, wantSingleLineH)
+		}
+
 		// InspectNode reports effective scaled font size for Text and EditableText.
 		plainInspect, err := hc.Inspect("plain-txt")
 		if err != nil || plainInspect.Text == nil || !approxF32(plainInspect.Text.FontSize, 32, 1e-4) {
@@ -168,6 +333,9 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		}
 
 		// Toggle BoldText with zero component builds.
+		regPlainGlyph := plainNode.cold.text.para.Lines[0].Glyphs[0]
+		regEditGlyph := editSingleNode.cold.editable.para.Lines[0].Glyphs[0]
+		regPlainAlpha := rasterGlyphAlphaSum(hc.win.fonts, regPlainGlyph)
 		pBold := p2
 		pBold.BoldText = true
 		app.applySystemPreferences(pBold, platform.MotionFull, true)
@@ -181,6 +349,32 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		if !plainNode.cold.text.lastEnv.boldText || !editSingleNode.cold.editable.resolvedSig.env.boldText {
 			t.Fatalf("BoldText env not propagated: text=%+v edit=%+v",
 				plainNode.cold.text.lastEnv, editSingleNode.cold.editable.resolvedSig.env)
+		}
+		if !plainNode.cold.text.buildTextStyle(1, false, plainNode.cold.text.lastEnv).BoldText {
+			t.Fatal("textCold.buildTextStyle did not propagate BoldText=true")
+		}
+		if !editSingleNode.cold.editable.buildTextStyle(1, false, editSingleNode.cold.editable.resolvedSig.env).BoldText {
+			t.Fatal("editableCold.buildTextStyle did not propagate BoldText=true")
+		}
+		boldPlainGlyph := plainNode.cold.text.para.Lines[0].Glyphs[0]
+		boldEditGlyph := editSingleNode.cold.editable.para.Lines[0].Glyphs[0]
+		if boldPlainGlyph.Face == regPlainGlyph.Face || boldEditGlyph.Face == regEditGlyph.Face {
+			t.Fatalf("BoldText=true did not switch glyph Face: plain %d->%d edit %d->%d",
+				regPlainGlyph.Face, boldPlainGlyph.Face, regEditGlyph.Face, boldEditGlyph.Face)
+		}
+		boldPlainAlpha := rasterGlyphAlphaSum(hc.win.fonts, boldPlainGlyph)
+		if !(boldPlainAlpha > regPlainAlpha) {
+			t.Fatalf("BoldText=true did not increase glyph ink weight: regular=%d bold=%d", regPlainAlpha, boldPlainAlpha)
+		}
+		foundBoldFaceInScene := false
+		for _, glyph := range hc.win.pipeline.render.presentedScene().Glyphs {
+			if glyph.Key.Face == boldPlainGlyph.Face {
+				foundBoldFaceInScene = true
+				break
+			}
+		}
+		if !foundBoldFaceInScene {
+			t.Fatalf("BoldText=true face %d missing from hc.Scene().Glyphs", boldPlainGlyph.Face)
 		}
 	})
 
@@ -351,6 +545,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		// 1. Active fixed-box Overlay with RichText + hidden active Overlay (must NOT set ovDirtySemantics).
 		ovBuilds := 0
 		ovEditSt := NewTextFieldState("Overlay input")
+		missingAnchorRef := NewRef()
 		hcOv := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    app,
 			Width:  420,
@@ -372,6 +567,14 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 									Span("Link").FontSize(18).Href("https://example.com").Underline(UnderlineSolid),
 								).ID("ov-rich").Style(NewStyle().FontSize(14).Build()),
 								EditableText(EditableTextSpec{State: ovEditSt}).ID("ov-edit").Style(NewStyle().FontSize(14).Width(160).Build()),
+								Div().ID("nested-inactive-ov-wrap").Child(
+									Overlay(OverlaySpec{
+										AnchorRef: missingAnchorRef,
+										Content: func(*Cx) Element {
+											return Text("Nested inactive ov text")
+										},
+									}),
+								),
 							)
 						},
 					}),
@@ -466,6 +669,11 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		if inactiveHost == nil || inactiveHost.overlayCold() == nil || inactiveHost.overlayCold().state == overlayActive {
 			t.Fatal("expected inactive overlay host inside inactive-ov-wrap")
 		}
+		nestedInactiveWrap := findNodeByID(hcOv.win.pipeline.tree.rootNode(), "nested-inactive-ov-wrap")
+		nestedInactiveHost := findOverlayHost(nestedInactiveWrap)
+		if nestedInactiveHost == nil || nestedInactiveHost.overlayCold() == nil || nestedInactiveHost.overlayCold().state == overlayActive {
+			t.Fatal("expected inactive nested overlay host inside active overlay")
+		}
 		hiddenHost.flags |= flagHidden
 
 		pScale := defaultSystemPreferences()
@@ -484,6 +692,9 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		}
 		if inactiveHost.overlayCold().ovDirty != 0 {
 			t.Fatalf("inactive overlay must be skipped by invalidateTextLayoutForPreferencesDirty: dirty=%v", inactiveHost.overlayCold().ovDirty)
+		}
+		if nestedInactiveHost.overlayCold().ovDirty != 0 {
+			t.Fatalf("nested inactive overlay inside active overlay must be skipped: dirty=%v", nestedInactiveHost.overlayCold().ovDirty)
 		}
 		hiddenHost.flags &^= flagHidden
 		if divWakes != 0 || hcDiv.win.pipeline.render.visualStale {
@@ -595,8 +806,218 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		if !hcRoll.win.pipeline.tree.editableNeedsResolve {
 			t.Fatal("clearOverlaySubtreeTextCache did not set tree.editableNeedsResolve")
 		}
-		if math.IsNaN(float64(normalizeEnvTextScale(float32(math.NaN())))) || normalizeEnvTextScale(0) != 1 {
-			t.Fatal("normalizeEnvTextScale failed invalid input guard")
+		if math.IsNaN(float64(normalizeScale(float32(math.NaN())))) || normalizeScale(0) != 1 {
+			t.Fatal("normalizeScale failed invalid input guard")
+		}
+	})
+
+	t.Run("merge_seams_empty_multiline_caret_clip_dblclick_preferredX_and_click_env", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		app.SetTheme(LightTheme())
+
+		emptyScaleSt := NewTextFieldState("")
+		emptyFixedSt := NewTextFieldState("")
+		clickSt := NewTextFieldState("alpha beta")
+		prefScaleSt := NewTextFieldState("0123456789\nab\n0123456789")
+		prefFixedSt := NewTextFieldState("0123456789\nab\n0123456789")
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  420,
+			Height: 420,
+			Scale:  1,
+			Root: Div().Style(NewStyle().Column().Gap(8).Padding(8).Build()).Children(
+				EditableText(EditableTextSpec{
+					State:      emptyScaleSt,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed-empty-scale").Style(NewStyle().FontSize(16).Padding(6).Width(180).Height(56).Build()),
+				EditableText(EditableTextSpec{
+					State:      emptyFixedSt,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed-empty-fixed").Style(NewStyle().FontSize(16).TextScaleFixed(true).Padding(6).Width(180).Height(56).Build()),
+				EditableText(EditableTextSpec{
+					State:      clickSt,
+					LineLimits: SingleLine(),
+				}).ID("ed-dblclick").Style(NewStyle().FontSize(16).Width(200).Height(32).Build()),
+				EditableText(EditableTextSpec{
+					State:      prefScaleSt,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed-pref-scale").Style(NewStyle().FontSize(16).Width(200).Height(96).Build()),
+				EditableText(EditableTextSpec{
+					State:      prefFixedSt,
+					LineLimits: MultiLine(2, 4),
+				}).ID("ed-pref-fixed").Style(NewStyle().FontSize(16).TextScaleFixed(true).Width(200).Height(96).Build()),
+			),
+		})
+		t.Cleanup(hc.Close)
+
+		root := hc.win.pipeline.tree.rootNode()
+		emptyScaleNode := findNodeByID(root, "ed-empty-scale")
+		emptyFixedNode := findNodeByID(root, "ed-empty-fixed")
+		clickNode := findNodeByID(root, "ed-dblclick")
+		prefScaleNode := findNodeByID(root, "ed-pref-scale")
+		prefFixedNode := findNodeByID(root, "ed-pref-fixed")
+
+		// 1. DoubleClickInterval=800ms editable double-click (700ms double / 900ms single).
+		prefs := defaultSystemPreferences()
+		prefs.DoubleClickInterval = 800 * time.Millisecond
+		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		hc.Frame()
+
+		clickPoint := func(node *RenderNode, dx, dy float32) Point {
+			winBounds, ok := nodeWindowBounds(hc.win.pipeline.tree, node)
+			if !ok {
+				t.Fatalf("missing window bounds for %v", node.id)
+			}
+			return Point{X: winBounds.X + dx, Y: winBounds.Y + dy}
+		}
+		sendClick := func(pos Point) {
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.Settle()
+		}
+
+		wordPos := clickPoint(clickNode, 18, 12)
+		sendClick(wordPos)
+		hc.Advance(700 * time.Millisecond)
+		sendClick(wordPos)
+		if got := clickSt.PeekSelection().Range(); got.Start != 0 || got.End != 5 {
+			t.Fatalf("700ms gap under 800ms DoubleClickInterval sel=%+v, want [0,5] ('alpha')", got)
+		}
+		clickSt.SetSelection(CollapsedSelection(0))
+		hc.Advance(time.Second)
+		sendClick(wordPos)
+		hc.Advance(900 * time.Millisecond)
+		sendClick(wordPos)
+		if got := clickSt.PeekSelection(); !got.Collapsed() {
+			t.Fatalf("900ms gap under 800ms DoubleClickInterval unexpectedly double-clicked: sel=%+v", got)
+		}
+
+		// 2. Establish preferredX on both unfixed & TextScaleFixed multiline editables, then change TextScale -> Oracle 0-mismatch.
+		hc.Focus(uint64(prefScaleNode.id))
+		prefScaleSt.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		hc.Settle()
+		hc.Focus(uint64(prefFixedNode.id))
+		prefFixedSt.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		hc.Settle()
+		if !prefScaleNode.editableCold().preferredX.valid || !prefFixedNode.editableCold().preferredX.valid {
+			t.Fatalf("expected valid preferredX before scale change: scale=%+v fixed=%+v",
+				prefScaleNode.editableCold().preferredX, prefFixedNode.editableCold().preferredX)
+		}
+
+		// Click wordPos right before TextScale change so editableClickLayoutIdentity.env mismatch is tested.
+		hc.Advance(time.Second)
+		sendClick(wordPos)
+
+		prefs.TextScale = 2.0
+		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("TextScaleFixed + preferredX TextScale=2.0 VerifyIncremental: %v", err)
+		}
+		if prefScaleNode.editableCold().preferredX.valid {
+			t.Fatalf("TextScale change must invalidate unfixed preferredX, got %+v", prefScaleNode.editableCold().preferredX)
+		}
+		if !prefFixedNode.editableCold().preferredX.valid {
+			t.Fatalf("TextScaleFixed(true) must preserve preferredX across TextScale change, got %+v", prefFixedNode.editableCold().preferredX)
+		}
+		// Clicking within 100ms after TextScale change must NOT trigger double-click because layout.env changed.
+		hc.Advance(100 * time.Millisecond)
+		sendClick(clickPoint(clickNode, 18, 12))
+		if got := clickSt.PeekSelection(); !got.Collapsed() {
+			t.Fatalf("TextScale change failed to invalidate editableClickLayoutIdentity: sel=%+v", got)
+		}
+
+		// 3. Empty scrolled focused multiline editable caret Y/clip + TextScale vs TextScaleFixed caret H.
+		hc.Focus(uint64(emptyScaleNode.id))
+		hc.Settle()
+		unfixedCaret, ok := findCaretQuadInBox(hc.win.pipeline.render.presentedScene(), emptyScaleNode.bounds)
+		if !ok {
+			t.Fatalf("missing focused empty multiline caret at TextScale=2.0 in %+v", emptyScaleNode.bounds)
+		}
+		padBox, _, pad := editablePaddingAndContentRect(emptyScaleNode)
+		if !approxF32(unfixedCaret.Bounds.Y, padBox.Y+pad[0], 1e-3) {
+			t.Fatalf("empty multiline caret Y=%v, want padBox.Y+padTop=%v", unfixedCaret.Bounds.Y, padBox.Y+pad[0])
+		}
+		// Paint empty multiline caret scrolled completely past viewTopY -> must clip cleanly.
+		var clipScene scene.Scene
+		clipScene.Reset(420, 420, scene.Color{})
+		hc.win.pipeline.paintEditableMultiLine(
+			&clipScene,
+			emptyScaleNode.editableCold(),
+			padBox,
+			Rect{X: padBox.X + pad[3], Y: padBox.Y + pad[0], Width: padBox.Width - pad[1] - pad[3], Height: padBox.Height - pad[0] - pad[2]},
+			pad,
+			unfixedCaret.Bounds.H+pad[0]+4,
+			1,
+			1,
+			true,
+		)
+		if len(clipScene.Quads) != 0 {
+			t.Fatalf("scrolled-out empty multiline caret should be clipped, got quads=%+v", clipScene.Quads)
+		}
+
+		hc.Focus(uint64(emptyFixedNode.id))
+		hc.Settle()
+		fixedCaret, ok := findCaretQuadInBox(hc.win.pipeline.render.presentedScene(), emptyFixedNode.bounds)
+		if !ok {
+			t.Fatalf("missing focused TextScaleFixed empty multiline caret in %+v", emptyFixedNode.bounds)
+		}
+		if !(unfixedCaret.Bounds.H > fixedCaret.Bounds.H*1.5) {
+			t.Fatalf("TextScaleFixed caret H=%v should stay unscaled vs unfixed caret H=%v", fixedCaret.Bounds.H, unfixedCaret.Bounds.H)
+		}
+
+		// 4. BoldText invalidates both preferredX and editableClickLayoutIdentity.
+		hc.Focus(uint64(prefScaleNode.id))
+		prefScaleSt.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		hc.Settle()
+		if !prefScaleNode.editableCold().preferredX.valid {
+			t.Fatal("expected valid preferredX before BoldText toggle")
+		}
+		hc.Advance(time.Second)
+		sendClick(clickPoint(clickNode, 18, 12))
+
+		prefs.BoldText = true
+		app.applySystemPreferences(prefs, platform.MotionFull, true)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("BoldText=true VerifyIncremental: %v", err)
+		}
+		if prefScaleNode.editableCold().preferredX.valid || prefFixedNode.editableCold().preferredX.valid {
+			t.Fatalf("BoldText=true must invalidate preferredX: scale=%+v fixed=%+v",
+				prefScaleNode.editableCold().preferredX, prefFixedNode.editableCold().preferredX)
+		}
+		hc.Advance(100 * time.Millisecond)
+		sendClick(clickPoint(clickNode, 18, 12))
+		if got := clickSt.PeekSelection(); !got.Collapsed() {
+			t.Fatalf("BoldText=true failed to invalidate editableClickLayoutIdentity: sel=%+v", got)
+		}
+
+		// 5. Unresolved editableCold fallback uses live pipeline textLayoutEnv in both click geom and preferredX.
+		wantEnv := hc.win.pipeline.textLayoutEnv(clickNode.editableCold().textScaleFixed)
+		clickNode.editableCold().resolved = false
+		clickNode.editableCold().resolvedSig = editableResolvedSig{}
+		_, _, unresolvedLayout := hc.win.input.editableClickGeom(hc.win.pipeline.tree, clickNode, clickSt)
+		if unresolvedLayout.env != wantEnv {
+			t.Fatalf("unresolved editableClickGeom env = %+v, want %+v", unresolvedLayout.env, wantEnv)
+		}
+		hc.Focus(uint64(prefScaleNode.id))
+		prefScaleSt.SetSelection(CollapsedSelection(8))
+		hc.Settle()
+		prefScaleNode.editableCold().resolved = false
+		prefScaleNode.editableCold().resolvedSig = editableResolvedSig{}
+		hc.SendKey(corebridge.KeyInput{Key: string(KeyDown)})
+		wantPrefEnv := hc.win.pipeline.textLayoutEnv(prefScaleNode.editableCold().textScaleFixed)
+		if !prefScaleNode.editableCold().preferredX.valid || prefScaleNode.editableCold().preferredX.env != wantPrefEnv {
+			t.Fatalf("unresolved applyEditableSelectionMode preferredX = %+v, want valid with env=%+v",
+				prefScaleNode.editableCold().preferredX, wantPrefEnv)
 		}
 	})
 }

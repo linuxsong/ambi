@@ -1235,8 +1235,12 @@ func paintLineGlyphs(sc *scene.Scene, line *text.Line, originX, baseY, invScale 
 	sc.AddGlyphs(buf)
 }
 
-func buildInspectEditableText(n *RenderNode, ec *editableCold, env textLayoutEnvSig) *corebridge.InspectText {
+func buildInspectEditableText(n *RenderNode, ec *editableCold, fallbackEnv textLayoutEnvSig) *corebridge.InspectText {
 	redacted := ec.redacted || (n != nil && n.flags&flagRedacted != 0)
+	env := fallbackEnv
+	if ec.resolved {
+		env = ec.resolvedSig.env
+	}
 	fontSize := ec.fontSize
 	if fontSize > 0 && isFinite(fontSize) {
 		fontSize = effectiveNodeFontSize(fontSize, env)

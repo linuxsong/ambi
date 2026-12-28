@@ -375,10 +375,14 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 	return out
 }
 
-func buildInspectText(tc *textCold, env textLayoutEnvSig) *corebridge.InspectText {
+func buildInspectText(tc *textCold, fallbackEnv textLayoutEnvSig) *corebridge.InspectText {
 	content := tc.content
 	if tc.redacted {
 		content = ""
+	}
+	env := fallbackEnv
+	if tc.para != nil {
+		env = tc.lastEnv
 	}
 	fontSize := tc.fontSize
 	if fontSize > 0 && isFinite(fontSize) {
@@ -991,18 +995,18 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	if !changed {
 		return
 	}
-	if scaleChanged {
-		hc.win.commitWindowScale(p.viewScale)
-		if hc.isClosed() {
-			return
-		}
-	}
 	if root := p.tree.rootNode(); root != nil {
 		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	hc.win.markCursorDirty()
+	if scaleChanged {
+		hc.win.commitWindowScale(p.viewScale)
+		if hc.isClosed() {
+			return
+		}
+	}
 	hc.Frame()
 }
 

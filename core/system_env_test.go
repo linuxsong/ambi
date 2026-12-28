@@ -18,6 +18,7 @@ type sysEnvRichPlatform struct {
 
 	snap            platform.SystemPreferencesSnapshot
 	startupScale    float32
+	locSnap         platform.LocaleSnapshot
 	prefsWatcher    func()
 	appWatcher      func()
 	localeWatcher   func()
@@ -30,6 +31,7 @@ type sysEnvRichPlatform struct {
 
 	onWatchPrefs func(fn func())
 	onProbePrefs func()
+	onProbeLoc   func()
 	panicOnClose [3]any
 }
 
@@ -94,6 +96,66 @@ func (p *sysEnvRichPlatform) WatchLocale(fn func()) {
 	}
 	p.watchLocCalls++
 	p.mu.Unlock()
+}
+
+func (p *sysEnvRichPlatform) SystemLocale() platform.LocaleSnapshot {
+	p.mu.Lock()
+	hook := p.onProbeLoc
+	snap := platform.LocaleSnapshot{
+		Languages:      slices.Clone(p.locSnap.Languages),
+		RegionalFormat: p.locSnap.RegionalFormat,
+	}
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return snap
+}
+
+func (p *sysEnvRichPlatform) fireLocaleWatcher() {
+	p.mu.Lock()
+	cb := p.localeWatcher
+	p.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+type sysEnvFullDetachPlatform struct {
+	sysEnvRichPlatform
+	detachClip   int
+	detachAsync  int
+	detachAct    int
+	panicOnClip  any
+	panicOnAsync any
+	panicOnAct   any
+}
+
+func (p *sysEnvFullDetachPlatform) WatchClipboard(fn func()) {
+	if fn == nil {
+		p.detachClip++
+		if p.panicOnClip != nil {
+			panic(p.panicOnClip)
+		}
+	}
+}
+
+func (p *sysEnvFullDetachPlatform) SetClipboardWriteHandler(fn func(platform.ClipboardWriteResult)) {
+	if fn == nil {
+		p.detachAsync++
+		if p.panicOnAsync != nil {
+			panic(p.panicOnAsync)
+		}
+	}
+}
+
+func (p *sysEnvFullDetachPlatform) SetActivationHandler(fn func(platform.ActivationPayload)) {
+	if fn == nil {
+		p.detachAct++
+		if p.panicOnAct != nil {
+			panic(p.panicOnAct)
+		}
+	}
 }
 
 func (p *sysEnvRichPlatform) StartupTextScaleFactor() float32 {
@@ -560,6 +622,359 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		}
 		if col, ok := offCx.AccentColor(); !ok || col != beforePrefs.AccentColor {
 			t.Fatalf("hot closed AccentColor = (%+v, %v), want (%+v, true)", col, ok, beforePrefs.AccentColor)
+		}
+	})
+}
+
+func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T) {
+	t.Run("R_P1_1_reentrant_probe_rebind_discards_stale_prefs_and_locale", func(t *testing.T) {
+		// Symmetric case 1: preferences probe synchronously rebinds p1 -> p2.
+		appPrefs := NewApp()
+		defer appPrefs.closeApp()
+		p1 := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1.0},
+		}
+		p2 := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{Dark: true, HighContrast: true, BoldText: true, TextScale: 1.5},
+		}
+		var prefEvents []SystemPreferences
+		appPrefs.OnSystemPreferencesChange(func(sp SystemPreferences) {
+			prefEvents = append(prefEvents, sp)
+		})
+		appPrefs.attachPlatform(p1)
+		p1.mu.Lock()
+		p1.snap = platform.SystemPreferencesSnapshot{Dark: false, HighContrast: false, BoldText: false, TextScale: 2.5}
+		p1.onProbePrefs = func() {
+			p1.onProbePrefs = nil
+			appPrefs.attachPlatform(p2)
+		}
+		p1.mu.Unlock()
+
+		p1.firePrefsWatcher()
+		appPrefs.drainPost()
+		gotPrefs := appPrefs.SystemPreferences()
+		if gotPrefs.Appearance != AppearanceDark || !gotPrefs.HighContrast || !gotPrefs.BoldText || gotPrefs.TextScale != 1.5 {
+			t.Fatalf("stale p1 prefs overwrote p2: got=%+v", gotPrefs)
+		}
+		if !appPrefs.Theme().HighContrast || appPrefs.Theme().Background != ThemeForPreferences(gotPrefs).Background {
+			t.Fatalf("default theme did not stay aligned with p2: theme=%+v", appPrefs.Theme())
+		}
+		if len(prefEvents) == 0 || prefEvents[len(prefEvents)-1] != gotPrefs {
+			t.Fatalf("prefs notifications drifted from p2: events=%+v wantLast=%+v", prefEvents, gotPrefs)
+		}
+
+		// Symmetric case 2: locale probe synchronously rebinds p1 -> p2.
+		appLoc := NewApp()
+		defer appLoc.closeApp()
+		lp1 := &sysEnvRichPlatform{
+			locSnap: platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
+		}
+		lp2 := &sysEnvRichPlatform{
+			locSnap: platform.LocaleSnapshot{Languages: []string{"ar-EG"}, RegionalFormat: "ar-EG"},
+		}
+		var locEvents []Locale
+		appLoc.OnSystemLocaleChange(func(l Locale) {
+			locEvents = append(locEvents, l)
+		})
+		appLoc.attachPlatform(lp1)
+		lp1.mu.Lock()
+		lp1.locSnap = platform.LocaleSnapshot{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"}
+		lp1.onProbeLoc = func() {
+			lp1.onProbeLoc = nil
+			appLoc.attachPlatform(lp2)
+		}
+		lp1.mu.Unlock()
+
+		lp1.fireLocaleWatcher()
+		appLoc.drainPost()
+		gotLoc := appLoc.SystemLocale()
+		if !slices.Equal(gotLoc.Languages, []string{"ar-EG"}) || gotLoc.RegionalFormat != "ar-EG" {
+			t.Fatalf("stale lp1 locale overwrote lp2: got=%+v", gotLoc)
+		}
+		if appLoc.LayoutDirection() != LayoutDirectionRightToLeft {
+			t.Fatalf("auto RTL did not match lp2: got=%v", appLoc.LayoutDirection())
+		}
+		if len(locEvents) == 0 || !localeEqual(locEvents[len(locEvents)-1], gotLoc) {
+			t.Fatalf("locale notifications drifted from lp2: events=%+v wantLast=%+v", locEvents, gotLoc)
+		}
+	})
+
+	t.Run("U_P1_1_R_P2_2_batch_exit_and_pending_rebind_panic_deliver_outbox_and_sync_fonts", func(t *testing.T) {
+		// 1. applySystemPreferences sync Effect panics during Batch exit -> recover -> drainPost delivers snapshot.
+		app1 := NewApp()
+		defer app1.closeApp()
+		app1.postHook = app1.drainPost
+		var seen1 []SystemPreferences
+		app1.OnSystemPreferencesChange(func(sp SystemPreferences) {
+			seen1 = append(seen1, sp)
+		})
+		panicOnce := true
+		eff1 := Effect(&Cx{app: app1, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if app1.PreferenceSources().Appearance.Get(cx) == AppearanceDark && panicOnce {
+				panicOnce = false
+				panic("prefs-batch-effect-boom")
+			}
+			return nil
+		})
+		defer eff1.Dispose()
+		app1.drainPost()
+
+		pDark := defaultSystemPreferences()
+		pDark.Appearance = AppearanceDark
+		pDark.TextScale = 1.5
+		pv := expectPanic(t, "applySystemPreferences batch-exit effect panic", func() {
+			app1.applySystemPreferences(pDark, platform.MotionFull, true)
+		})
+		if pv != "prefs-batch-effect-boom" {
+			t.Fatalf("panic = %v, want prefs-batch-effect-boom", pv)
+		}
+		if len(seen1) != 0 {
+			t.Fatalf("outbox reentered during unwind: %+v", seen1)
+		}
+		app1.drainPost()
+		if len(seen1) != 1 || seen1[0].Appearance != AppearanceDark || seen1[0].TextScale != 1.5 {
+			t.Fatalf("drainPost after applySystemPreferences unwind missed snapshot: %+v", seen1)
+		}
+
+		// 2. attachPlatform sync Effect panics during Batch exit -> w.fonts updated AND drainPost delivers outboxes.
+		app2 := NewApp()
+		defer app2.closeApp()
+		app2.postHook = app2.drainPost
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app2,
+			Width:  160,
+			Height: 80,
+			Root:   Text("Hello").ID("t2"),
+		})
+		defer hc2.Close()
+		baseP := &sysEnvRichPlatform{
+			snap:    platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1.0},
+			locSnap: platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
+		}
+		app2.attachPlatform(baseP)
+		var seen2Prefs []SystemPreferences
+		var seen2Loc []Locale
+		app2.OnSystemPreferencesChange(func(sp SystemPreferences) { seen2Prefs = append(seen2Prefs, sp) })
+		app2.OnSystemLocaleChange(func(l Locale) { seen2Loc = append(seen2Loc, l) })
+		genBefore := hc2.win.fonts.Generation()
+		panicAttach := true
+		eff2 := Effect(&Cx{app: app2, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if slices.Equal(app2.LocaleSource().Get(cx).Languages, []string{"ja-JP"}) && panicAttach {
+				panicAttach = false
+				panic("attach-batch-effect-boom")
+			}
+			return nil
+		})
+		defer eff2.Dispose()
+		app2.drainPost()
+
+		nextP := &sysEnvRichPlatform{
+			snap:    platform.SystemPreferencesSnapshot{Dark: true, TextScale: 1.25},
+			locSnap: platform.LocaleSnapshot{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"},
+		}
+		pv = expectPanic(t, "attachPlatform batch-exit effect panic", func() {
+			app2.attachPlatform(nextP)
+		})
+		if pv != "attach-batch-effect-boom" {
+			t.Fatalf("panic = %v, want attach-batch-effect-boom", pv)
+		}
+		if hc2.win.fonts.Generation() <= genBefore {
+			t.Fatalf("w.fonts not synced before Batch-exit panic: gen=%d <= %d", hc2.win.fonts.Generation(), genBefore)
+		}
+		if len(seen2Prefs) != 0 || len(seen2Loc) != 0 {
+			t.Fatalf("attachPlatform outbox reentered during unwind: prefs=%d loc=%d", len(seen2Prefs), len(seen2Loc))
+		}
+		app2.drainPost()
+		if len(seen2Prefs) != 1 || seen2Prefs[0].Appearance != AppearanceDark || len(seen2Loc) != 1 || seen2Loc[0].RegionalFormat != "ja-JP" {
+			t.Fatalf("drainPost after attachPlatform batch-exit panic missed outboxes: prefs=%+v loc=%+v", seen2Prefs, seen2Loc)
+		}
+
+		// 3. p1 commits diff + pending p2 probe panics -> recover -> drainPost delivers p1 snapshot.
+		app3 := NewApp()
+		defer app3.closeApp()
+		app3.postHook = app3.drainPost
+		seedP := &sysEnvRichPlatform{
+			snap:    platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1.0},
+			locSnap: platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
+		}
+		app3.attachPlatform(seedP)
+		var seen3Prefs []SystemPreferences
+		var seen3Loc []Locale
+		app3.OnSystemPreferencesChange(func(sp SystemPreferences) { seen3Prefs = append(seen3Prefs, sp) })
+		app3.OnSystemLocaleChange(func(l Locale) { seen3Loc = append(seen3Loc, l) })
+		p1Commit := &sysEnvRichPlatform{
+			snap:    platform.SystemPreferencesSnapshot{Dark: true, TextScale: 1.5},
+			locSnap: platform.LocaleSnapshot{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"},
+		}
+		p2Bad := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{Dark: false},
+			onProbePrefs: func() {
+				panic("pending-p2-probe-boom")
+			},
+		}
+		queuedPending := false
+		eff3 := Effect(&Cx{app: app3, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if app3.PreferenceSources().Appearance.Get(cx) == AppearanceDark && !queuedPending {
+				queuedPending = true
+				app3.attachPlatform(p2Bad)
+			}
+			return nil
+		})
+		defer eff3.Dispose()
+		app3.drainPost()
+
+		pv = expectPanic(t, "pending p2 probe panic after p1 commit", func() {
+			app3.attachPlatform(p1Commit)
+		})
+		if pv != "pending-p2-probe-boom" {
+			t.Fatalf("panic = %v, want pending-p2-probe-boom", pv)
+		}
+		if len(seen3Prefs) != 0 || len(seen3Loc) != 0 {
+			t.Fatalf("outbox fired before recovery: prefs=%d loc=%d", len(seen3Prefs), len(seen3Loc))
+		}
+		app3.drainPost()
+		if len(seen3Prefs) != 1 || seen3Prefs[0].Appearance != AppearanceDark || len(seen3Loc) != 1 || seen3Loc[0].RegionalFormat != "de-DE" {
+			t.Fatalf("drainPost after pending p2 probe panic missed p1 snapshots: prefs=%+v loc=%+v", seen3Prefs, seen3Loc)
+		}
+	})
+
+	t.Run("U_P1_2_R_P1_2_startup_scale_abort_panic_invalidation_6_service_detach_and_rollback", func(t *testing.T) {
+		// 1. Cap-16 rebind abort with TextScale=2, StartupTextScaleFactor=2 invalidates text layout and passes Oracle.
+		appCap := NewApp()
+		defer appCap.closeApp()
+		hcCap := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appCap,
+			Width:  260,
+			Height: 120,
+			Root:   Text("Startup baseline text").ID("cap-txt").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcCap.Close()
+		pStart := &sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+			locSnap:      platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
+		}
+		appCap.attachPlatform(pStart)
+		hcCap.Frame()
+		if err := hcCap.VerifyIncremental(); err != nil {
+			t.Fatalf("initial startup baseline VerifyIncremental: %v", err)
+		}
+		hBefore := findNodeByID(hcCap.win.pipeline.tree.rootNode(), "cap-txt").bounds.Height
+		var loopPlat *sysEnvRichPlatform
+		loopPlat = &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			onWatchPrefs: func(func()) {
+				appCap.attachPlatform(loopPlat)
+			},
+		}
+		appCap.attachPlatform(loopPlat)
+		hcCap.Frame()
+		if err := hcCap.VerifyIncremental(); err != nil {
+			t.Fatalf("cap-16 abort VerifyIncremental: %v", err)
+		}
+		hAfter := findNodeByID(hcCap.win.pipeline.tree.rootNode(), "cap-txt").bounds.Height
+		if !(hAfter > hBefore*1.5) {
+			t.Fatalf("cap-16 abort did not invalidate startupTextScale layout: before=%v after=%v", hBefore, hAfter)
+		}
+
+		// 2. Probe-panic recovery with TextScale=2, StartupTextScaleFactor=2 invalidates text layout and passes Oracle.
+		appProbe := NewApp()
+		defer appProbe.closeApp()
+		hcProbe := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appProbe,
+			Width:  260,
+			Height: 120,
+			Root:   Text("Startup panic text").ID("probe-txt").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcProbe.Close()
+		appProbe.attachPlatform(&sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+			locSnap:      platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"},
+		})
+		hcProbe.Frame()
+		hProbeBefore := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
+		badProbe := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			onProbePrefs: func() {
+				panic("startup-probe-boom")
+			},
+		}
+		pv := expectPanic(t, "startupTextScale probe panic", func() {
+			appProbe.attachPlatform(badProbe)
+		})
+		if pv != "startup-probe-boom" {
+			t.Fatalf("panic = %v, want startup-probe-boom", pv)
+		}
+		hcProbe.Frame()
+		if err := hcProbe.VerifyIncremental(); err != nil {
+			t.Fatalf("probe-panic recovery VerifyIncremental: %v", err)
+		}
+		hProbeAfter := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
+		if !(hProbeAfter > hProbeBefore*1.5) {
+			t.Fatalf("probe-panic recovery did not invalidate startupTextScale layout: before=%v after=%v", hProbeBefore, hProbeAfter)
+		}
+
+		// 3. detachOldPlatform runs all 6 services unconditionally even when WatchSystemPreferences(nil) and Clipboard panic.
+		appDet := NewApp()
+		defer appDet.closeApp()
+		oldFull := &sysEnvFullDetachPlatform{
+			panicOnClip: "old-clip-boom",
+		}
+		oldFull.snap = platform.SystemPreferencesSnapshot{Dark: false}
+		oldFull.panicOnClose = [3]any{"old-prefs-boom", nil, nil}
+		appDet.attachPlatform(oldFull)
+		pv = expectPanic(t, "detachOldPlatform 6-service panic", func() {
+			appDet.attachPlatform(&sysEnvRichPlatform{snap: platform.SystemPreferencesSnapshot{Dark: true}})
+		})
+		if pv != "old-prefs-boom" {
+			t.Fatalf("detachOldPlatform panic = %v, want old-prefs-boom", pv)
+		}
+		if oldFull.detachPrefs != 1 || oldFull.detachApp != 1 || oldFull.detachLoc != 1 ||
+			oldFull.detachClip != 1 || oldFull.detachAsync != 1 || oldFull.detachAct != 1 {
+			t.Fatalf("detachOldPlatform did not detach all 6 services once: prefs=%d app=%d loc=%d clip=%d async=%d act=%d",
+				oldFull.detachPrefs, oldFull.detachApp, oldFull.detachLoc,
+				oldFull.detachClip, oldFull.detachAsync, oldFull.detachAct)
+		}
+
+		// 4. rollbackSystemWatchersIfUncommitted preserves original probe panic when rollback detach also panics,
+		// AND propagates abort-triggered rollback watcher panic while clearing pendingRebind.
+		appRb := NewApp()
+		defer appRb.closeApp()
+		bothPanic := &sysEnvRichPlatform{
+			panicOnClose: [3]any{"rb-detach-boom", nil, nil},
+			onProbePrefs: func() { panic("rb-orig-boom") },
+		}
+		pv = expectPanic(t, "rollback preserves original panic", func() {
+			appRb.attachPlatform(bothPanic)
+		})
+		if pv != "rb-orig-boom" {
+			t.Fatalf("rollback panic = %v, want rb-orig-boom", pv)
+		}
+		if bothPanic.detachPrefs != 1 || bothPanic.detachApp != 1 || bothPanic.detachLoc != 1 {
+			t.Fatalf("rollback did not detach all 3 system watchers: %d/%d/%d",
+				bothPanic.detachPrefs, bothPanic.detachApp, bothPanic.detachLoc)
+		}
+
+		nextTarget := &sysEnvRichPlatform{snap: platform.SystemPreferencesSnapshot{Dark: true}}
+		abortDetachPanic := &sysEnvRichPlatform{
+			panicOnClose: [3]any{"abort-rollback-boom", nil, nil},
+		}
+		abortDetachPanic.onWatchPrefs = func(func()) {
+			appRb.attachPlatform(nextTarget)
+		}
+		pv = expectPanic(t, "abort-triggered rollback detach panic propagates", func() {
+			appRb.attachPlatform(abortDetachPanic)
+		})
+		if pv != "abort-rollback-boom" {
+			t.Fatalf("abort rollback panic = %v, want abort-rollback-boom", pv)
+		}
+		if env := appRb.sysEnv.Load(); env.pendingRebind || env.pendingRebindPlat != nil || env.watchersInstalled {
+			t.Fatalf("abort rollback panic left stale state: pending=%v installed=%v", env.pendingRebind, env.watchersInstalled)
+		}
+		appRb.attachPlatform(nextTarget)
+		if appRb.SystemPreferences().Appearance != AppearanceDark {
+			t.Fatalf("subsequent attachPlatform after rollback panic failed: %+v", appRb.SystemPreferences())
 		}
 	})
 }

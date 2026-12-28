@@ -1025,3 +1025,119 @@ func TestThemeForPreferencesMatchesThemePackage(t *testing.T) {
 		t.Fatal("transparent accent in ThemeForPreferences was not ignored")
 	}
 }
+
+func TestHighContrastPresetFrozenGoldenBaselines(t *testing.T) {
+	t.Parallel()
+	wantSpacing := core.Spacing{
+		ExtraSmall: 4,
+		Small:      8,
+		Medium:     12,
+		Large:      16,
+		ExtraLarge: 24,
+	}
+	cases := []struct {
+		name string
+		got  *core.Theme
+		want core.Theme
+	}{
+		{
+			name: "HighContrastLight",
+			got:  theme.HighContrastLight(),
+			want: core.Theme{
+				Background:        core.RGB(0xf4f6fa),
+				Surface:           core.RGB(0xffffff),
+				SurfaceHover:      core.RGB(0xe4e9f2),
+				SurfaceActive:     core.RGB(0xd0d8e6),
+				Border:            core.RGB(0x4a5261),
+				BorderStrong:      core.RGB(0x000000),
+				Text:              core.RGB(0x000000),
+				TextMuted:         core.RGB(0x2a303b),
+				Accent:            core.RGB(0x003eb3),
+				AccentFill:        core.RGB(0x003399),
+				AccentHover:       core.RGB(0x002673),
+				AccentActive:      core.RGB(0x001a52),
+				AccentText:        core.RGB(0xffffff),
+				Danger:            core.RGB(0x99110b),
+				DangerFill:        core.RGB(0x99110b),
+				DangerHover:       core.RGB(0x7d0d08),
+				DangerActive:      core.RGB(0x610906),
+				DangerText:        core.RGB(0xffffff),
+				Success:           core.RGB(0x0a5c2e),
+				SuccessFill:       core.RGB(0x0a5c2e),
+				Warning:           core.RGB(0x733d00),
+				WarningFill:       core.RGB(0x733d00),
+				Focus:             core.RGB(0x003cb3),
+				Selection:         core.RGB(0x3b7cf2),
+				SelectionInactive: core.RGB(0xd2d8e2),
+				Scrim:             core.RGBA(0x000000, 0.5),
+				Knob:              core.RGB(0xffffff),
+				Spacing:           wantSpacing,
+				FontSize:          14,
+				RadiusSmall:       4,
+				Radius:            6,
+				RadiusLarge:       8,
+				RadiusExtraLarge:  12,
+				ControlHeight:     30,
+				DurationFast:      120 * time.Millisecond,
+				DurationMedium:    200 * time.Millisecond,
+				DurationSlow:      300 * time.Millisecond,
+				EasingStandard:    core.EaseOut,
+				EasingEnter:       core.EaseOut,
+				EasingExit:        core.EaseIn,
+				HighContrast:      true,
+			},
+		},
+		{
+			name: "HighContrastDark",
+			got:  theme.HighContrastDark(),
+			want: core.Theme{
+				Background:        core.RGB(0x000000),
+				Surface:           core.RGB(0x0d0f14),
+				SurfaceHover:      core.RGB(0x1c2029),
+				SurfaceActive:     core.RGB(0x2b313e),
+				Border:            core.RGB(0xa3abbb),
+				BorderStrong:      core.RGB(0xffffff),
+				Text:              core.RGB(0xffffff),
+				TextMuted:         core.RGB(0xd9dfe8),
+				Accent:            core.RGB(0x8ac2ff),
+				AccentFill:        core.RGB(0x7ab8ff),
+				AccentHover:       core.RGB(0x9bcaff),
+				AccentActive:      core.RGB(0x5aa3fa),
+				AccentText:        core.RGB(0x000000),
+				Danger:            core.RGB(0xff9b92),
+				DangerFill:        core.RGB(0x941511),
+				DangerHover:       core.RGB(0xa61914),
+				DangerActive:      core.RGB(0x750e0a),
+				DangerText:        core.RGB(0xffffff),
+				Success:           core.RGB(0x5ce672),
+				SuccessFill:       core.RGB(0x0b5c2d),
+				Warning:           core.RGB(0xf7c552),
+				WarningFill:       core.RGB(0x854900),
+				Focus:             core.RGB(0xffe066),
+				Selection:         core.RGB(0x2663c7),
+				SelectionInactive: core.RGB(0x3a404d),
+				Scrim:             core.RGBA(0x000000, 0.6),
+				Knob:              core.RGB(0xffffff),
+				Spacing:           wantSpacing,
+				FontSize:          14,
+				RadiusSmall:       4,
+				Radius:            6,
+				RadiusLarge:       8,
+				RadiusExtraLarge:  12,
+				ControlHeight:     30,
+				DurationFast:      120 * time.Millisecond,
+				DurationMedium:    200 * time.Millisecond,
+				DurationSlow:      300 * time.Millisecond,
+				EasingStandard:    core.EaseOut,
+				EasingEnter:       core.EaseOut,
+				EasingExit:        core.EaseIn,
+				HighContrast:      true,
+			},
+		},
+	}
+	for _, tc := range cases {
+		if *tc.got != tc.want {
+			t.Fatalf("%s frozen golden baseline mismatch:\ngot  %+v\nwant %+v", tc.name, *tc.got, tc.want)
+		}
+	}
+}

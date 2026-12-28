@@ -355,11 +355,11 @@ func (a *App) syncDefaultThemeInBatch(prefs SystemPreferences) {
 	}
 }
 
-func (a *App) onPlatformPreferencesChanged() {
-	if a.plat == nil {
+func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
+	nextPrefs, nextMotion := readPlatformPreferences(p)
+	if !a.isCurrentPlatformToken(p, epoch) {
 		return
 	}
-	nextPrefs, nextMotion := readPlatformPreferences(a.plat)
 	a.applySystemPreferences(nextPrefs, nextMotion, true)
 }
 
@@ -385,6 +385,8 @@ func (a *App) applySystemPreferences(next SystemPreferences, nextMotion platform
 	env.systemMotion = nextMotion
 	env.prefsSeeded = true
 
+	normalReturn := false
+	defer a.finishSystemOutboxOnUnwind(env, &normalReturn)
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
 		if !env.customTheme {
@@ -397,6 +399,7 @@ func (a *App) applySystemPreferences(next SystemPreferences, nextMotion platform
 			env.prefNotifyDirty = true
 		}
 	})
+	normalReturn = true
 	a.wakeVisibleLiveWindows()
 	a.flushOrScheduleSystemOutboxes()
 }

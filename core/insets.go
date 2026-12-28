@@ -145,14 +145,17 @@ func (w *Window) clearEnvValuesSilent() (safeChanged, kbChanged, scaleChanged bo
 	}
 	if w.env.safeArea.value != (EdgeInsets{}) {
 		w.env.safeArea.value = EdgeInsets{}
+		w.env.safeArea.src.version++
 		safeChanged = true
 	}
 	if w.env.keyboard.value != (EdgeInsets{}) {
 		w.env.keyboard.value = EdgeInsets{}
+		w.env.keyboard.src.version++
 		kbChanged = true
 	}
 	if w.env.scale.value != 1 {
 		w.env.scale.value = 1
+		w.env.scale.src.version++
 		scaleChanged = true
 	}
 	return safeChanged, kbChanged, scaleChanged

@@ -283,3 +283,210 @@ func TestWindowScaleSourceResizeCloseAndOracleVerifyScale(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowScaleR1SilentCloseVersionBumpResizeDirtyAndEdgeGuards(t *testing.T) {
+	t.Run("U_P1_3_clearEnvValuesSilent_bumps_version_for_inactive_Computed_and_ReadTracker", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		hcA := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 150,
+			Scale:  2,
+			Root:   Div(),
+		})
+		defer hcA.Close()
+		hcA.win.commitWindowInsets(WindowInsets{
+			SafeArea: EdgeInsets{Top: 12, Bottom: 8},
+			Keyboard: EdgeInsets{Bottom: 240},
+		})
+
+		scaleSrc := hcA.win.ScaleSource()
+		safeSrc := hcA.win.SafeAreaInsetsSource()
+		kbSrc := hcA.win.KeyboardInsetsSource()
+
+		// Inactive Computed and ReadTracker readers on scale, safeArea, and keyboard.
+		scaleComp := NewComputed(func(rc ReadContext) float32 { return scaleSrc.Get(rc) })
+		safeComp := NewComputed(func(rc ReadContext) EdgeInsets { return safeSrc.Get(rc) })
+		kbComp := NewComputed(func(rc ReadContext) EdgeInsets { return kbSrc.Get(rc) })
+		scaleTr := NewReadTracker()
+		scaleTr.Track(nil, func(rc ReadContext) { _ = scaleSrc.Get(rc) })
+		safeTr := NewReadTracker()
+		safeTr.Track(nil, func(rc ReadContext) { _ = safeSrc.Get(rc) })
+		kbTr := NewReadTracker()
+		kbTr.Track(nil, func(rc ReadContext) { _ = kbSrc.Get(rc) })
+
+		if scaleComp.Peek() != 2 || safeComp.Peek().Top != 12 || kbComp.Peek().Bottom != 240 {
+			t.Fatalf("pre-close Peek mismatch: scale=%v safe=%+v kb=%+v", scaleComp.Peek(), safeComp.Peek(), kbComp.Peek())
+		}
+		vScale0, vSafe0, vKB0 := scaleTr.Version(nil), safeTr.Version(nil), kbTr.Version(nil)
+
+		// Live cross-window reader on hcB observing scaleComp via Get(cx).
+		var seenB []float32
+		hcB := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 120,
+			Scale:  1,
+			Root: Func(func(cx *Cx) Element {
+				v := scaleSrc.Get(cx)
+				if !cx.app.isVerifyReadOnly() {
+					seenB = append(seenB, v)
+				}
+				return Div()
+			}),
+		})
+		t.Cleanup(hcB.Close)
+		if len(seenB) != 1 || seenB[0] != 2 {
+			t.Fatalf("hcB initial scale = %v, want [2]", seenB)
+		}
+
+		hcA.Close()
+		if scaleComp.Peek() != 1 || safeComp.Peek() != (EdgeInsets{}) || kbComp.Peek() != (EdgeInsets{}) {
+			t.Fatalf("post-close inactive Computed.Peek() stayed stale: scale=%v safe=%+v kb=%+v",
+				scaleComp.Peek(), safeComp.Peek(), kbComp.Peek())
+		}
+		if scaleTr.Version(nil) <= vScale0 || safeTr.Version(nil) <= vSafe0 || kbTr.Version(nil) <= vKB0 {
+			t.Fatalf("post-close inactive ReadTracker versions did not bump: scale %d->%d safe %d->%d kb %d->%d",
+				vScale0, scaleTr.Version(nil), vSafe0, safeTr.Version(nil), vKB0, kbTr.Version(nil))
+		}
+		hcB.Frame()
+		if len(seenB) != 2 || seenB[1] != 1 {
+			t.Fatalf("hcB did not observe 1.0 after hcA close: %v", seenB)
+		}
+	})
+
+	t.Run("U_P2_2_resize_marks_dirty_before_commitWindowScale_effect_panic", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		app.postHook = app.drainPost
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 150,
+			Scale:  1,
+			Root:   Text("Resize scale").ID("rsz-txt"),
+		})
+		t.Cleanup(hc.Close)
+		panicOnce := true
+		eff := Effect(&Cx{app: app, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if hc.win.ScaleSource().Get(cx) == 2 && panicOnce {
+				panicOnce = false
+				panic("resize-scale-effect-boom")
+			}
+			return nil
+		})
+		defer eff.Dispose()
+		app.drainPost()
+
+		pv := expectPanic(t, "Resize ScaleSource Effect panic", func() {
+			hc.Resize(300, 220, 2)
+		})
+		if pv != "resize-scale-effect-boom" {
+			t.Fatalf("panic = %v, want resize-scale-effect-boom", pv)
+		}
+		p := hc.win.pipeline
+		root := p.tree.rootNode()
+		if root.dirty&(dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary) == 0 ||
+			!p.tree.sem.dirty || !p.render.visualStale || !hc.win.cursor.dirty {
+			t.Fatalf("Resize did not mark dirty before commitWindowScale panic: rootDirty=%v sem=%v visual=%v cursor=%v",
+				root.dirty, p.tree.sem.dirty, p.render.visualStale, hc.win.cursor.dirty)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-panic Resize Frame VerifyIncremental: %v", err)
+		}
+		if p.lastWidth != 300 || p.lastHeight != 220 || p.lastScale != 2 {
+			t.Fatalf("post-panic Resize did not commit 300x220@2: got %gx%g@%g", p.lastWidth, p.lastHeight, p.lastScale)
+		}
+
+		// Resize early-returns cleanly when a scale Effect closes the window during commitWindowScale.
+		appClose := NewApp()
+		t.Cleanup(appClose.closeApp)
+		appClose.postHook = appClose.drainPost
+		hcClose := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appClose,
+			Width:  160,
+			Height: 100,
+			Scale:  1,
+			Root:   Div(),
+		})
+		defer hcClose.Close()
+		closeEff := Effect(&Cx{app: appClose, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if hcClose.win.ScaleSource().Get(cx) > 1 {
+				hcClose.Close()
+			}
+			return nil
+		})
+		defer closeEff.Dispose()
+		appClose.drainPost()
+		hcClose.Resize(200, 120, 2)
+		if !hcClose.isClosed() {
+			t.Fatal("expected Resize scale Effect to close window cleanly")
+		}
+	})
+
+	t.Run("U_P2_4_closed_noop_build_phase_before_closed_and_scale1_cross_window_unsubscribe", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 100,
+			Scale:  1,
+			Root:   Div(),
+		})
+		defer hc1.Close()
+
+		// Scale: 1 cross-window subscriber + unsubscribe on hc1 close.
+		reads := 0
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 100,
+			Scale:  1,
+			Root: Func(func(cx *Cx) Element {
+				if got := hc1.win.ScaleSource().Get(cx); got != 1 {
+					t.Errorf("scale1 cross-window Get = %v, want 1", got)
+				}
+				if !cx.app.isVerifyReadOnly() {
+					reads++
+				}
+				return Div()
+			}),
+		})
+		t.Cleanup(hc2.Close)
+		if hc1.win.env.scale.src.subs.len() != 1 {
+			t.Fatalf("expected 1 subscriber on hc1 scale, got %d", hc1.win.env.scale.src.subs.len())
+		}
+		hc1.Close()
+		// Closed-window no-ops.
+		hc1.Resize(320, 240, 2)
+		hc1.win.invalidateTextLayoutForPreferencesDirty()
+		// hc1.Close() notified scale subscribers even at Scale=1 so hc2 rebuilds and drops old dep.
+		hc2.Frame()
+		if hc1.win.env.scale.src.subs.len() != 0 {
+			t.Fatalf("scale=1 cross-window subscriber did not unsubscribe after hc1 close: subs=%d", hc1.win.env.scale.src.subs.len())
+		}
+		if reads != 2 {
+			t.Fatalf("expected 2 reads on hc2, got %d", reads)
+		}
+
+		// Build-phase panic occurs BEFORE closed check on closed window ScaleSource & closed App writers.
+		closedSrc := hc1.win.ScaleSource()
+		app.withPhase(phaseBuild, func() {
+			pv1 := expectPanic(t, "closed ScaleSource.Peek during phaseBuild", func() {
+				_ = closedSrc.Peek()
+			})
+			if _, ok := pv1.(lifecyclePhaseError); !ok {
+				t.Fatalf("ScaleSource.Peek panic = %#v, want lifecyclePhaseError", pv1)
+			}
+			pv2 := expectPanic(t, "closed ScaleSource.Get(nil) during phaseBuild", func() {
+				_ = closedSrc.Get(nil)
+			})
+			if _, ok := pv2.(lifecyclePhaseError); !ok {
+				t.Fatalf("ScaleSource.Get(nil) panic = %#v, want lifecyclePhaseError", pv2)
+			}
+		})
+	})
+}

@@ -786,6 +786,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 		a.clipboard.closeAll(a)
 	}))
 	firstPanic = mergePanic(firstPanic, a.abortAllFilePanelsOnAppClose())
+	firstPanic = mergePanic(firstPanic, a.abortAllExternalDragOutsOnAppClose())
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any

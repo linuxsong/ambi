@@ -662,6 +662,8 @@ func (w *Window) interruptForModalFilePanel() {
 		return
 	}
 	w.bumpActiveEditPasteEpoch()
+	w.input.extOutPending = externalDragOutPending{}
+	w.input.retireExternalDragNoWake(deliveryNotify)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		w.wakeIfPendingDeferredWork()
@@ -1048,6 +1050,9 @@ func (w *Window) onCloseSystemIntegration() {
 		return
 	}
 	w.cancelFilePanelsOnWindowClose()
+	w.input.extOutPending = externalDragOutPending{}
+	w.input.retireExternalDragNoWake(deliverySilent)
+	w.cancelExternalDragOutsOnWindowClose()
 }
 
 func (a *App) abortAllFilePanelsOnAppClose() any {

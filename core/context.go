@@ -331,6 +331,8 @@ type App struct {
 	clipboard              appClipboardState
 	filePanels             []*activeFilePanel
 	fileDialogStub         *headlessFileDialogStub
+	extDragOuts            []*externalDragOutSession
+	extDragOutStarting     bool
 	sysOps                 atomic.Pointer[appSystemOps]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64

@@ -129,6 +129,11 @@ const (
 	flagHasDragging                           // node is the active in-app drag target (D4470 #4)
 )
 
+// flagHasDragOver marks a node currently highlighted as an active drag-over
+// target (shared across M1.6c-2 external drop and future M1.4h-1 in-app drop;
+// sole declaration site, written exclusively via inputRouter.syncDragOverFlag).
+const flagHasDragOver nodeFlags = 1 << 28
+
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.

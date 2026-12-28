@@ -106,6 +106,7 @@ func (w *Window) hide() {
 	w.hidden = true
 	w.hideGen++
 	w.bumpActiveEditPasteEpoch()
+	w.input.retireExternalDragNoWake(deliveryNotify)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
@@ -2292,4 +2293,5 @@ var (
 	_ corebridge.HeadlessHandle    = (*headlessCore)(nil)
 	_ corebridge.FileDialogBridge  = (*headlessCore)(nil)
 	_ corebridge.WindowCloseBridge = (*headlessCore)(nil)
+	_ corebridge.ExternalDnDBridge = (*headlessCore)(nil)
 )

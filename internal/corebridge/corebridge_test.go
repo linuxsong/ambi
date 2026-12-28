@@ -805,3 +805,47 @@ func TestFileDialogAndWindowCloseBridgeContracts(t *testing.T) {
 		t.Fatalf("RequestClose did not invoke close")
 	}
 }
+
+type dummyExternalDnDBridge struct {
+	lastDragOp  uint8
+	lastDropOp  uint8
+	leftCount   int
+	triggerNode uint64
+}
+
+func (d *dummyExternalDnDBridge) DragExternalAt(_, _ float32, _ uint16, allowed uint8, _ bool) uint8 {
+	d.lastDragOp = allowed
+	return allowed
+}
+
+func (d *dummyExternalDnDBridge) DropExternalAt(_, _ float32, _ any, allowed uint8, _ bool) uint8 {
+	d.lastDropOp = allowed
+	return allowed
+}
+
+func (d *dummyExternalDnDBridge) LeaveExternalDrag() {
+	d.leftCount++
+}
+
+func (d *dummyExternalDnDBridge) TriggerExternalDragNode(nodeID uint64, chosen uint8) (any, uint8, error) {
+	d.triggerNode = nodeID
+	return "payload", chosen, nil
+}
+
+func TestExternalDnDBridgeContract(t *testing.T) {
+	t.Parallel()
+	impl := &dummyExternalDnDBridge{}
+	var b ExternalDnDBridge = impl
+	if got := b.DragExternalAt(10, 20, 1, 2, true); got != 2 {
+		t.Fatalf("DragExternalAt = %d, want 2", got)
+	}
+	if got := b.DropExternalAt(10, 20, "x", 2, true); got != 2 {
+		t.Fatalf("DropExternalAt = %d, want 2", got)
+	}
+	b.LeaveExternalDrag()
+	pkg, allowed, err := b.TriggerExternalDragNode(42, 2)
+	if err != nil || pkg != "payload" || allowed != 2 || impl.triggerNode != 42 || impl.leftCount != 1 {
+		t.Fatalf("unexpected TriggerExternalDragNode/Leave result: pkg=%v allowed=%d err=%v node=%d left=%d",
+			pkg, allowed, err, impl.triggerNode, impl.leftCount)
+	}
+}

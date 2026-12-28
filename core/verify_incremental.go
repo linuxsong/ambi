@@ -23,7 +23,7 @@ import (
 // privacy bits (needed if a Phase 1 ErrorBoundary crashes before reconciling
 // oldChildren and captures deep-content .Private() into faultModalState; all
 // surviving nodes overwrite flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagOwnPrivate | flagPrivate
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagOwnPrivate | flagPrivate
 
 type oracleMismatchError struct {
 	msg string
@@ -2069,7 +2069,32 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 	if err := compareActionHandlers(path, "wrapActionHandlers", mi.wrapActionHandlers, ri.wrapActionHandlers); err != nil {
 		return err
 	}
+	if err := compareNodeExternalDnD(path, mi.extDnd, ri.extDnd); err != nil {
+		return err
+	}
 	return compareActionCall(path, mi.actionCall, ri.actionCall)
+}
+
+func compareNodeExternalDnD(path string, me, re *externalDnDSpec) error {
+	mEmpty := me == nil || me.isEmpty()
+	rEmpty := re == nil || re.isEmpty()
+	if mEmpty != rEmpty {
+		return mismatchf("%s extDnd presence mismatch: main=%v ref=%v", path, !mEmpty, !rEmpty)
+	}
+	if mEmpty {
+		return nil
+	}
+	if me.accept != re.accept ||
+		(me.onDrop == nil) != (re.onDrop == nil) ||
+		(me.onDragOver == nil) != (re.onDragOver == nil) ||
+		(me.dragProvider == nil) != (re.dragProvider == nil) ||
+		(me.dragOnEnd == nil) != (re.dragOnEnd == nil) {
+		return mismatchf("%s extDnd semantic mismatch: main=(accept=%#x drop=%v over=%v prov=%v end=%v) ref=(accept=%#x drop=%v over=%v prov=%v end=%v)",
+			path,
+			me.accept, me.onDrop != nil, me.onDragOver != nil, me.dragProvider != nil, me.dragOnEnd != nil,
+			re.accept, re.onDrop != nil, re.onDragOver != nil, re.dragProvider != nil, re.dragOnEnd != nil)
+	}
+	return nil
 }
 
 func compareNodeObserver(path string, mn, rn *RenderNode) error {

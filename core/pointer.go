@@ -227,6 +227,19 @@ type ContextMenuEvent struct {
 // ContextMenuHandler handles a ContextMenuEvent and returns true to stop propagation.
 type ContextMenuHandler func(cx *Cx, ev ContextMenuEvent) bool
 
+type externalDnDSpec struct {
+	accept           DataFormat
+	onDrop           func(cx *Cx, e ExternalDropEvent) bool
+	onDragOver       func(cx *Cx, e ExternalDropEvent) DropOperation
+	dragProvider     func(cx *Cx) (DataPackage, DropOperation)
+	dragOnEnd        func(cx *Cx, chosen DropOperation)
+	conflictReported bool
+}
+
+func (s *externalDnDSpec) isEmpty() bool {
+	return s == nil || (s.onDrop == nil && s.onDragOver == nil && s.dragProvider == nil)
+}
+
 // divInteract stores optional interaction callbacks behind a single cold pointer
 // on DivElement so static layout containers pay zero extra per-callback slots.
 type divInteract struct {
@@ -241,6 +254,7 @@ type divInteract struct {
 	actionCall     ActionCall
 	scroll         *divScrollConfig
 	observer       *divObserverConfig
+	extDnd         *externalDnDSpec
 }
 
 func (di *divInteract) hasInteractCallbacks() bool {
@@ -253,7 +267,8 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onKeyDown != nil ||
 			di.onWheel != nil ||
 			len(di.actionHandlers) > 0 ||
-			!isEmptyActionCall(di.actionCall))
+			!isEmptyActionCall(di.actionCall) ||
+			(di.extDnd != nil && !di.extDnd.isEmpty()))
 }
 
 func (di *divInteract) hasScrollConfig() bool {
@@ -285,6 +300,7 @@ type interactCold struct {
 	wrapKeyDowns       []KeyHandler
 	wrapWheels         []WheelHandler
 	wrapActionHandlers []ActionHandler
+	extDnd             *externalDnDSpec
 }
 
 type pointerWrapperElement struct {

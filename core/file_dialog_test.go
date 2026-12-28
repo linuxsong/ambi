@@ -410,7 +410,11 @@ func TestFileDialogOwnerNodeUnmountWhileAppAliveDeliversCanceledOnce(t *testing.
 	show := NewState(true)
 	var savedCx *Cx
 	child := Mount(func(*InitContext) *fdOwnerComp {
-		return &fdOwnerComp{onRender: func(cx *Cx) { savedCx = cx }}
+		return &fdOwnerComp{onRender: func(cx *Cx) {
+			if !cx.app.isVerifyReadOnly() {
+				savedCx = cx
+			}
+		}}
 	})
 	root := Func(func(cx *Cx) Element {
 		if !show.Get(cx) {
@@ -1151,18 +1155,25 @@ func TestSettleDoesNotDeadlockOnHeldFileDialog(t *testing.T) {
 func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) {
 	t.Parallel()
 	st := NewTextFieldState("init")
-	var ptrCount, keyCount, wheelCount, clickCount int
+	var ptrCount, keyCount, wheelCount, clickCount, dropCount int
 	root := Column(
 		Div().ID("btn").Focusable(true).
-			Style(NewStyle().Width(100).Height(40).Build()).
+			Style(NewStyle().Width(100).Height(24).Build()).
 			OnPointer(func(*Cx, PointerEvent) bool { ptrCount++; return true }).
 			OnKeyDown(func(*Cx, KeyEvent) bool { keyCount++; return true }).
 			OnClick(func(*Cx) { clickCount++ }),
 		Div().ID("scroll").
-			Style(NewStyle().Width(100).Height(40).OverflowYScroll().Build()).
+			Style(NewStyle().Width(100).Height(24).OverflowYScroll().Build()).
 			OnWheel(func(*Cx, WheelEvent) bool { wheelCount++; return true }).
 			Children(Div().Style(NewStyle().Width(100).Height(200).Build())),
-		EditableText(EditableTextSpec{State: st}).ID("ed").Style(NewStyle().Width(100).Height(32).Build()),
+		EditableText(EditableTextSpec{State: st}).ID("ed").Style(NewStyle().Width(100).Height(24).Build()),
+		Div().ID("drop").
+			Style(NewStyle().Width(100).Height(32).Build()).
+			OnExternalDrop(DataFormatFiles|DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+				dropCount++
+				_ = closeFilesWithPanicIsolation(ev.Data.Files)
+				return true
+			}),
 	)
 	hc := newFDTestHC(t, nil, root)
 	edID, _ := hc.win.pipeline.tree.lookupByID("ed")
@@ -1179,17 +1190,43 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 	// 3. Text
 	hc.win.sendText("xyz")
 	// 4. Wheel
-	hc.win.sendWheel(WheelEvent{Position: Point{X: 10, Y: 55}, Delta: Point{Y: 20}})
+	hc.win.sendWheel(WheelEvent{Position: Point{X: 10, Y: 36}, Delta: Point{Y: 20}})
 	// 5. Semantic action
 	if hc.win.performSemanticAction("btn", "click", "") {
 		t.Fatal("semantic action succeeded during modal file panel")
 	}
 	// 6. Native paste
 	hc.win.deliverPaste(platform.PasteData{Text: "pasted", HasText: true})
+	// 7. Inbound external drag & drop
+	blockedFile := &fdSpyFile{path: "/tmp/blocked.txt"}
+	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragMove,
+		X:          10,
+		Y:          85,
+		Formats:    platform.ClipboardFiles,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+	}); op != platform.DragNone {
+		t.Fatalf("external drag move op = %v during modal panel, want DragNone", op)
+	}
+	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           10,
+		Y:           85,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy,
+		AllowedSet:  true,
+		FileHandles: []platform.FileHandle{blockedFile},
+	}); op != platform.DragNone {
+		t.Fatalf("external drop op = %v during modal panel, want DragNone", op)
+	}
 
 	hc.Settle()
-	if ptrCount != 0 || keyCount != 0 || wheelCount != 0 || clickCount != 0 || st.PeekText() != "init" {
-		t.Fatalf("blocked channels leaked: ptr=%d key=%d wheel=%d click=%d text=%q", ptrCount, keyCount, wheelCount, clickCount, st.PeekText())
+	if ptrCount != 0 || keyCount != 0 || wheelCount != 0 || clickCount != 0 || dropCount != 0 || st.PeekText() != "init" {
+		t.Fatalf("blocked channels leaked: ptr=%d key=%d wheel=%d click=%d drop=%d text=%q", ptrCount, keyCount, wheelCount, clickCount, dropCount, st.PeekText())
+	}
+	if got := blockedFile.closeCalls.Load(); got != 1 {
+		t.Fatalf("blocked drop file closed %d times, want 1", got)
 	}
 	// Dismiss dialog -> channels unblock cleanly.
 	hc.PendingFileDialogs()[0].CompleteNativeClose()
@@ -1198,6 +1235,21 @@ func TestModalFileDialogBlocksAllSevenInputChannelsIncludingPaste(t *testing.T) 
 	hc.Settle()
 	if st.PeekText() != "init!" {
 		t.Fatalf("paste after modal dismiss = %q, want init!", st.PeekText())
+	}
+	unblockedFile := &fdSpyFile{path: "/tmp/unblocked.txt"}
+	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           10,
+		Y:           85,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy,
+		AllowedSet:  true,
+		FileHandles: []platform.FileHandle{unblockedFile},
+	}); op != platform.DragCopy {
+		t.Fatalf("external drop op after dismiss = %v, want DragCopy", op)
+	}
+	if dropCount != 1 || unblockedFile.closeCalls.Load() != 1 {
+		t.Fatalf("post-dismiss drop count=%d closed=%d, want 1, 1", dropCount, unblockedFile.closeCalls.Load())
 	}
 }
 

@@ -22,6 +22,8 @@ const (
 
 type pendingInputKind uint8
 
+const inputKindNone pendingInputKind = 0
+
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
@@ -138,6 +140,13 @@ func (w *Window) isLiveActive() bool {
 
 func (w *Window) isVisibleActive() bool {
 	return w.isLiveActive() && !w.hidden
+}
+
+func (w *Window) isLiveForLogicalFlush(requireActive bool) bool {
+	if requireActive {
+		return w.isVisibleActive()
+	}
+	return w.isLiveVisibleForExternalDrag()
 }
 
 func (r *inputRouter) isEngineIdleForInput() bool {
@@ -474,6 +483,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 }
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
+	return w.prepareLogicalFlush(in, true)
+}
+
+func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	r := &w.input
 	r.flush = discreteFlushState{
 		phase:       flushDraining,
@@ -505,7 +518,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive) {
 		completed = true
 		return false
 	}
@@ -529,7 +542,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
+	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive)
 	completed = true
 	return !aborted
 }
@@ -666,6 +679,8 @@ func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
 func (r *inputRouter) retireForFlushAbort() {
 	r.flush.aborted = true
 	r.discardPendingInputsOnExit()
+	r.extOutPending = externalDragOutPending{}
+	extNeedWake := r.retireExternalDragNoWake(deliveryNotify)
 	r.clearPreFrameSnapshots()
 
 	var hBuf [nodeChainStackCap]NodeID
@@ -702,10 +717,12 @@ func (r *inputRouter) retireForFlushAbort() {
 		if keep == 0 {
 			continue
 		}
+		r.nextPointerSessionGen++
 		r.pointers[kept] = pointerSession{
 			id:              s.id,
 			typ:             s.typ,
 			primary:         s.primary,
+			gen:             r.nextPointerSessionGen,
 			retainedButtons: keep,
 		}
 		kept++
@@ -714,7 +731,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.pointers = r.pointers[:kept]
 	r.recomputePrimaryTouchActive()
 
-	needWake := false
+	needWake := extNeedWake
 	t := r.tree()
 	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
 		needWake = true

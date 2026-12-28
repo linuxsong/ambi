@@ -196,36 +196,61 @@ func ValidateClipboardDataSize(html string, custom map[string][]byte) error {
 	return nil
 }
 
-func validateClipboardData(d ClipboardData, requireNonEmptyCustom bool) error {
-	if len(d.Text) > MaxDataPackageBytes {
+const allClipboardFormats ClipboardFormat = ClipboardText | ClipboardHTML | ClipboardImage | ClipboardURLs | ClipboardFiles | ClipboardCustom
+
+func validateStringSliceBytes(items []string) error {
+	var total int
+	for _, item := range items {
+		if len(item) > MaxDataPackageBytes || total > MaxDataPackageBytes-len(item) {
+			return ErrDataTooLarge
+		}
+		total += len(item)
+	}
+	return nil
+}
+
+func validateClipboardDataForFormats(d ClipboardData, want ClipboardFormat, requireNonEmptyCustom bool) error {
+	if want&ClipboardText != 0 && len(d.Text) > MaxDataPackageBytes {
 		return ErrDataTooLarge
 	}
-	var urlsBytes, filesBytes int
-	for _, u := range d.URLs {
-		if len(u) > MaxDataPackageBytes || urlsBytes > MaxDataPackageBytes-len(u) {
-			return ErrDataTooLarge
-		}
-		urlsBytes += len(u)
+	if want&ClipboardImage != 0 && len(d.ImageBytes) > MaxClipboardImageBytes {
+		return ErrDataTooLarge
 	}
-	for _, p := range d.Files {
-		if len(p) > MaxDataPackageBytes || filesBytes > MaxDataPackageBytes-len(p) {
-			return ErrDataTooLarge
+	if want&ClipboardURLs != 0 {
+		if err := validateStringSliceBytes(d.URLs); err != nil {
+			return err
 		}
-		filesBytes += len(p)
+	}
+	if want&ClipboardFiles != 0 {
+		if err := validateStringSliceBytes(d.Files); err != nil {
+			return err
+		}
+	}
+	var html string
+	if want&ClipboardHTML != 0 {
+		html = d.HTML
+	}
+	var custom map[string][]byte
+	if want&ClipboardCustom != 0 {
+		custom = d.Custom
 	}
 	validateSize := ValidateReadableClipboardDataSize
 	if requireNonEmptyCustom {
 		validateSize = ValidateClipboardDataSize
 	}
-	if err := validateSize(d.HTML, d.Custom); err != nil {
+	if err := validateSize(html, custom); err != nil {
 		return err
 	}
-	for k := range d.Custom {
-		if err := ValidateCustomKey(k); err != nil {
+	for key := range custom {
+		if err := ValidateCustomKey(key); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateClipboardData(d ClipboardData, requireNonEmptyCustom bool) error {
+	return validateClipboardDataForFormats(d, allClipboardFormats, requireNonEmptyCustom)
 }
 
 // ValidateClipboardData validates custom keys, non-empty payloads, and byte limits in d for writing.
@@ -234,9 +259,17 @@ func ValidateClipboardData(d ClipboardData) error {
 }
 
 // ValidateReadableClipboardData validates custom keys and byte limits for incoming
-// clipboard/drag data while permitting empty custom values from external peers.
+// clipboard/drag data while permitting empty custom values from external peers
+// and enforcing MaxClipboardImageBytes on ImageBytes.
 func ValidateReadableClipboardData(d ClipboardData) error {
 	return validateClipboardData(d, false)
+}
+
+// ValidateReadableClipboardDataForFormats validates only the fields enabled in
+// want without cloning payloads, tolerating zero-byte Custom values from external peers
+// and enforcing MaxClipboardImageBytes on ImageBytes.
+func ValidateReadableClipboardDataForFormats(d ClipboardData, want ClipboardFormat) error {
+	return validateClipboardDataForFormats(d, want, false)
 }
 
 // CloneCustomMap returns a deep copy of src (nil when src is empty).
@@ -297,7 +330,16 @@ func FilterClipboardData(d ClipboardData, want ClipboardFormat) ClipboardData {
 		out.Files = slices.Clone(d.Files)
 	}
 	if want&ClipboardCustom != 0 && len(d.Custom) > 0 {
-		out.Custom = CloneCustomMap(d.Custom)
+		filtered := make(map[string][]byte, len(d.Custom))
+		for key, val := range d.Custom {
+			if len(val) == 0 {
+				continue
+			}
+			filtered[key] = slices.Clone(val)
+		}
+		if len(filtered) > 0 {
+			out.Custom = filtered
+		}
 	}
 	out.Sensitive = d.Sensitive
 	return out

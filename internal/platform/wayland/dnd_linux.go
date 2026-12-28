@@ -141,9 +141,10 @@ func wlDndActionsToPlatform(actions uint32) platform.DragOperation {
 }
 
 func constrainWaylandDragOp(op, allowed platform.DragOperation) platform.DragOperation {
-	if allowed != 0 {
-		op &= allowed
+	if allowed == 0 {
+		return platform.DragNone
 	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
 		return platform.DragCopy
@@ -157,7 +158,7 @@ func constrainWaylandDragOp(op, allowed platform.DragOperation) platform.DragOpe
 }
 
 func constrainWaylandFileDragOp(op, allowed platform.DragOperation) platform.DragOperation {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return platform.DragNone
 	}
 	if op&platform.DragCopy != 0 {
@@ -167,10 +168,10 @@ func constrainWaylandFileDragOp(op, allowed platform.DragOperation) platform.Dra
 }
 
 func platformDragOperationToWL(op, allowed platform.DragOperation) (supported, preferred uint32) {
-	masked := op
-	if allowed != 0 {
-		masked &= allowed
+	if allowed == 0 {
+		return wlDndActionNone, wlDndActionNone
 	}
+	masked := op & allowed
 	if masked&platform.DragLink != 0 {
 		masked |= platform.DragCopy
 	}
@@ -283,7 +284,7 @@ func (s *inputSeat) evaluateDragMove() {
 	formats := info.formats
 	mime := info.dragAcceptMIME()
 	allowed := wlDndActionsToPlatform(d.offer.sourceActions)
-	if s.offerVersion(d.offer) < 3 || allowed == 0 {
+	if s.offerVersion(d.offer) < 3 || !d.offer.hasSourceActions {
 		allowed = platform.DragCopy
 	}
 	d.formats = formats
@@ -292,11 +293,12 @@ func (s *inputSeat) evaluateDragMove() {
 	op := platform.DragNone
 	if eh, ok := d.window.handler.(platform.ExternalDragHandler); ok {
 		rawOp := eh.ExternalDrag(d.window, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragMove,
-			X:       d.x,
-			Y:       d.y,
-			Formats: formats,
-			Allowed: allowed,
+			Kind:       platform.ExternalDragMove,
+			X:          d.x,
+			Y:          d.y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
 		})
 		if isPureWaylandFileOffer(info) {
 			op = constrainWaylandFileDragOp(rawOp, allowed)
@@ -388,7 +390,7 @@ func (s *inputSeat) completeDragDrop(d seatDragState, data platform.ClipboardDat
 				dropFormats &^= platform.ClipboardURLs
 			}
 		}
-		hasNonFile := data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.Custom) > 0 || len(data.URLs) > 0 || len(data.Files) == 0
+		hasNonFile := data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.Custom) > 0 || len(data.URLs) > 0 || len(data.Files) == 0
 		if eh, ok := d.window.handler.(platform.ExternalDragHandler); ok {
 			if !hasNonFile && isFileDrop && d.op != platform.DragCopy {
 				eh.ExternalDrag(d.window, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
@@ -396,12 +398,13 @@ func (s *inputSeat) completeDragDrop(d seatDragState, data platform.ClipboardDat
 				// Drop can re-hit-test and negotiate again. Only the confirmed
 				// operation is legal, even if the source originally offered both.
 				op := eh.ExternalDrag(d.window, platform.ExternalDragEvent{
-					Kind:    platform.ExternalDragDrop,
-					X:       d.x,
-					Y:       d.y,
-					Formats: dropFormats,
-					Allowed: d.op,
-					Data:    data,
+					Kind:       platform.ExternalDragDrop,
+					X:          d.x,
+					Y:          d.y,
+					Formats:    dropFormats,
+					Allowed:    d.op,
+					AllowedSet: true,
+					Data:       data,
 				})
 				accepted = op&d.op != 0
 			}

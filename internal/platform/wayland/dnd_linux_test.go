@@ -81,6 +81,93 @@ func TestWaylandDragActionMapping(t *testing.T) {
 	if sup, pref := platformDragOperationToWL(platform.DragMove, platform.DragCopy); sup != 0 || pref != 0 {
 		t.Fatalf("disallowed Move should yield (0, 0), got (%d, %d)", sup, pref)
 	}
+	if got := constrainWaylandDragOp(platform.DragCopy|platform.DragMove, 0); got != platform.DragNone {
+		t.Fatalf("constrainWaylandDragOp(..., 0) = %v, want DragNone", got)
+	}
+	if got := constrainWaylandFileDragOp(platform.DragCopy, 0); got != platform.DragNone {
+		t.Fatalf("constrainWaylandFileDragOp(Copy, 0) = %v, want DragNone", got)
+	}
+	if sup, pref := platformDragOperationToWL(platform.DragCopy|platform.DragMove, 0); sup != wlDndActionNone || pref != wlDndActionNone {
+		t.Fatalf("platformDragOperationToWL(..., 0) = (%#x, %#x), want (0, 0)", sup, pref)
+	}
+}
+
+func TestWaylandV3MissingSourceActionsDefaultsToDragCopy(t *testing.T) {
+	p := &Platform{client: &client{
+		version: func(uintptr) uint32 { return 3 },
+		marshal: func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { return 0 },
+		flush:   func(uintptr) int32 { return 0 },
+	}}
+	rec := &waylandDragRecorder{reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
+		if ev.Kind == platform.ExternalDragLeave {
+			return platform.DragNone
+		}
+		return platform.DragCopy
+	}}
+	seat := inputSeat{input: &input{p: p}}
+	seat.drag = seatDragState{
+		window: &window{p: p, handler: rec},
+		offer:  &selectionOffer{proxy: 1, hasSourceActions: false, sourceActions: 0, types: map[string]string{clipboardTextPlain: clipboardTextPlain}},
+	}
+	seat.evaluateDragMove()
+	if len(rec.events) != 1 || !rec.events[0].AllowedSet || rec.events[0].Allowed != platform.DragCopy || seat.drag.op != platform.DragCopy {
+		t.Fatalf("missing source_actions v3 events=%+v op=%v, want AllowedSet=true Allowed=DragCopy", rec.events, seat.drag.op)
+	}
+}
+
+func TestWaylandV3ExplicitZeroSourceActionsEmitsAllowedSetTrueAllowedNone(t *testing.T) {
+	p := &Platform{client: &client{
+		version: func(uintptr) uint32 { return 3 },
+		marshal: func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { return 0 },
+		flush:   func(uintptr) int32 { return 0 },
+	}}
+	rec := &waylandDragRecorder{reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
+		if ev.Kind == platform.ExternalDragLeave {
+			return platform.DragNone
+		}
+		return platform.DragCopy | platform.DragMove
+	}}
+	seat := inputSeat{input: &input{p: p}}
+	seat.drag = seatDragState{
+		window: &window{p: p, handler: rec},
+		offer:  &selectionOffer{proxy: 2, hasSourceActions: true, sourceActions: 0, types: map[string]string{clipboardTextPlain: clipboardTextPlain}},
+	}
+	seat.evaluateDragMove()
+	if len(rec.events) != 1 || !rec.events[0].AllowedSet || rec.events[0].Allowed != platform.DragNone || seat.drag.op != platform.DragNone || seat.drag.accepted {
+		t.Fatalf("explicit zero source_actions v3 events=%+v drag=%+v, want AllowedSet=true Allowed=DragNone rejected", rec.events, seat.drag)
+	}
+}
+
+func TestWaylandDropHasTextEmptyStringDominance(t *testing.T) {
+	var finished bool
+	p := &Platform{client: &client{
+		version: func(uintptr) uint32 { return 3 },
+		marshal: func(_ uintptr, op uint32, _ *wlInterface, _, _ uint32, _ *uintptr) uintptr {
+			finished = finished || op == 3
+			return 0
+		},
+	}}
+	rec := &waylandDragRecorder{reply: func(platform.ExternalDragEvent) platform.DragOperation {
+		return platform.DragMove
+	}}
+	seat := inputSeat{input: &input{p: p}}
+	drag := seatDragState{
+		window: &window{p: p, handler: rec},
+		offer: &selectionOffer{
+			proxy:            3,
+			hasSourceActions: true,
+			sourceActions:    wlDndActionMove,
+			action:           wlDndActionMove,
+			types:            map[string]string{clipboardURIList: clipboardURIList, clipboardTextPlain: clipboardTextPlain},
+		},
+		op:      platform.DragMove,
+		allowed: platform.DragMove,
+		formats: platform.ClipboardFiles | platform.ClipboardText,
+	}
+	seat.completeDragDrop(drag, platform.ClipboardData{Text: "", HasText: true, Files: []string{"/a"}}, nil)
+	if !finished || len(rec.events) != 1 || rec.events[0].Kind != platform.ExternalDragDrop || !rec.events[0].AllowedSet || !rec.events[0].Data.HasText {
+		t.Fatalf("HasText empty string dominance failed: finished=%v events=%+v", finished, rec.events)
+	}
 }
 
 func TestWaylandDropHonorsConfirmedAction(t *testing.T) {

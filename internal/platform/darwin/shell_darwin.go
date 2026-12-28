@@ -168,9 +168,10 @@ func darwinDragOperationsToPlatform(mask uint64) platform.DragOperation {
 }
 
 func platformDragOperationToDarwin(op, allowed platform.DragOperation) uint64 {
-	if allowed != 0 {
-		op &= allowed
+	if allowed == 0 {
+		return nsDragOperationNone
 	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
 		return nsDragOperationCopy
@@ -184,7 +185,7 @@ func platformDragOperationToDarwin(op, allowed platform.DragOperation) uint64 {
 }
 
 func platformFileDragOperationToDarwin(op, allowed platform.DragOperation) uint64 {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return nsDragOperationNone
 	}
 	if op&platform.DragCopy != 0 {
@@ -252,11 +253,12 @@ func (w *window) draggingMove(sender objc.ID) uint64 {
 		x, y := draggingViewLocation(w, sender)
 		w.extDragActive = true
 		op := eh.ExternalDrag(w, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragMove,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
+			Kind:       platform.ExternalDragMove,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
 		})
 		if formats&platform.ClipboardFiles != 0 && formats&(platform.ClipboardText|platform.ClipboardHTML|platform.ClipboardImage|platform.ClipboardURLs|platform.ClipboardCustom) == 0 {
 			opMask = platformFileDragOperationToDarwin(op, allowed)
@@ -327,14 +329,15 @@ func (w *window) performDragOperation(sender objc.ID) bool {
 			return
 		}
 		op := eh.ExternalDrag(w, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragDrop,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
-			Data:    data,
+			Kind:       platform.ExternalDragDrop,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
+			Data:       data,
 		})
-		hasNonFile := data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
+		hasNonFile := data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
 		if !hasNonFile && len(data.Files) > 0 {
 			accepted = platformFileDragOperationToDarwin(op, allowed) != nsDragOperationNone
 		} else {

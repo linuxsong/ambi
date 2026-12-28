@@ -182,6 +182,11 @@ func (p *Services) OpenFiles(ctx context.Context, opts platform.OpenOptions, don
 	if done == nil {
 		return
 	}
+	var doneOnce sync.Once
+	orig := done
+	done = func(paths []string, err error) {
+		doneOnce.Do(func() { orig(paths, err) })
+	}
 	if p.closed || (ctx != nil && ctx.Err() != nil) {
 		p.post(func() { done(nil, platform.ErrCanceled) })
 		return
@@ -203,6 +208,11 @@ func (p *Services) OpenFiles(ctx context.Context, opts platform.OpenOptions, don
 func (p *Services) SaveFile(ctx context.Context, opts platform.SaveOptions, done func(path string, err error)) {
 	if done == nil {
 		return
+	}
+	var doneOnce sync.Once
+	orig := done
+	done = func(path string, err error) {
+		doneOnce.Do(func() { orig(path, err) })
 	}
 	if p.closed || (ctx != nil && ctx.Err() != nil) {
 		p.post(func() { done("", platform.ErrCanceled) })

@@ -26,7 +26,7 @@ func TestWin32DropEffectMapping(t *testing.T) {
 		{platform.DragMove, platform.DragCopy | platform.DragMove, dropEffectMove},
 		{platform.DragLink, platform.DragCopy | platform.DragLink, dropEffectLink},
 		{platform.DragMove, platform.DragCopy, dropEffectNone},
-		{platform.DragCopy, 0, dropEffectCopy},
+		{platform.DragCopy, 0, dropEffectNone},
 		{platform.DragNone, platform.DragCopy, dropEffectNone},
 	}
 	for _, tc := range cases {
@@ -42,6 +42,7 @@ func TestWin32DropEffectMapping(t *testing.T) {
 		{platform.DragCopy, platform.DragCopy | platform.DragMove, dropEffectCopy},
 		{platform.DragCopy | platform.DragMove, platform.DragMove, dropEffectNone},
 		{platform.DragMove, platform.DragMove, dropEffectNone},
+		{platform.DragCopy, 0, dropEffectNone},
 		{platform.DragNone, platform.DragCopy, dropEffectNone},
 	}
 	for _, tc := range fileCases {

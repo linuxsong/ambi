@@ -2473,3 +2473,56 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 		mh4.release()
 	}
 }
+
+func TestWebFileDialogDoneOnce(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh.release()
+	p := newWithHost(mh.obj)
+	var openCalls, saveCalls int
+	if err := p.Run(func() {
+		p.Post(func() {
+			p.OpenFileHandles(context.Background(), platform.OpenOptions{}, func(hs []platform.FileHandle, _ error) {
+				openCalls++
+				for _, fh := range hs {
+					_ = fh.Close()
+				}
+				p.SaveFileHandle(context.Background(), platform.SaveOptions{Name: "once.txt"}, func(fh platform.FileHandle, _ error) {
+					saveCalls++
+					if fh != nil {
+						_ = fh.Close()
+					}
+					p.Quit()
+				})
+				saveReq := mh.fileSaves[len(mh.fileSaves)-1]
+				saveMsg := map[string]any{
+					"type":     "fileDialogResult",
+					"reqID":    float64(saveReq),
+					"kind":     "save",
+					"errCode":  float64(FileErrNone),
+					"saveName": "once.txt",
+					"saveMIME": "text/plain",
+				}
+				mh.onFile.Invoke(saveMsg)
+				mh.onFile.Invoke(saveMsg)
+			})
+			openReq := mh.fileOpens[len(mh.fileOpens)-1]
+			openMsg := map[string]any{
+				"type":    "fileDialogResult",
+				"reqID":   float64(openReq),
+				"kind":    "open",
+				"errCode": float64(FileErrNone),
+				"files":   []any{},
+			}
+			mh.onFile.Invoke(openMsg)
+			mh.onFile.Invoke(openMsg)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if openCalls != 1 || saveCalls != 1 {
+		t.Fatalf("web file dialog doneOnce calls = (open=%d, save=%d), want (1, 1)", openCalls, saveCalls)
+	}
+}

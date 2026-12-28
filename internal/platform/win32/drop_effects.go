@@ -24,9 +24,10 @@ func winDropEffectsToPlatform(mask uint32) platform.DragOperation {
 }
 
 func platformDragOperationToWinEffect(op, allowed platform.DragOperation) uint32 {
-	if allowed != 0 {
-		op &= allowed
+	if allowed == 0 {
+		return dropEffectNone
 	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
 		return dropEffectCopy
@@ -40,7 +41,7 @@ func platformDragOperationToWinEffect(op, allowed platform.DragOperation) uint32
 }
 
 func platformFileDragOperationToWinEffect(op, allowed platform.DragOperation) uint32 {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return dropEffectNone
 	}
 	if op&platform.DragCopy != 0 {

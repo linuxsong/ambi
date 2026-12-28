@@ -44,7 +44,7 @@ func TestDarwinDragOperationMapping(t *testing.T) {
 		{platform.DragMove, platform.DragCopy | platform.DragMove, nsDragOperationMove},
 		{platform.DragLink, platform.DragCopy | platform.DragLink, nsDragOperationLink},
 		{platform.DragMove, platform.DragCopy, nsDragOperationNone},
-		{platform.DragCopy, 0, nsDragOperationCopy},
+		{platform.DragCopy, 0, nsDragOperationNone},
 		{platform.DragNone, platform.DragCopy, nsDragOperationNone},
 	}
 	for _, tc := range cases {
@@ -60,6 +60,7 @@ func TestDarwinDragOperationMapping(t *testing.T) {
 		{platform.DragCopy, platform.DragCopy | platform.DragMove, nsDragOperationCopy},
 		{platform.DragCopy | platform.DragMove, platform.DragMove, nsDragOperationNone},
 		{platform.DragMove, platform.DragMove, nsDragOperationNone},
+		{platform.DragCopy, 0, nsDragOperationNone},
 		{platform.DragNone, platform.DragCopy, nsDragOperationNone},
 	}
 	for _, tc := range fileCases {
@@ -67,6 +68,157 @@ func TestDarwinDragOperationMapping(t *testing.T) {
 			t.Errorf("platformFileDragOperationToDarwin(%v, %v) = %d, want %d", tc.op, tc.allowed, got, tc.want)
 		}
 	}
+}
+
+var (
+	testDragViewSpyOnce sync.Once
+	clsTestDragViewSpy  objc.Class
+	testSpyPBOnce       sync.Once
+	clsTestSpyPB        objc.Class
+	testSpyPBTypes      objc.ID
+	testSpyPBString     objc.ID
+	testSpyPBHasString  bool
+	testSpyPBObjects    objc.ID
+)
+
+func testDragViewSpyClass() objc.Class {
+	testDragViewSpyOnce.Do(func() {
+		cls, err := objc.RegisterClass("AmbiTestDragViewSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("convertPoint:fromView:"), Fn: func(_ objc.ID, _ objc.SEL, pt nsPoint, _ objc.ID) nsPoint {
+				return pt
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+		clsTestDragViewSpy = cls
+	})
+	return clsTestDragViewSpy
+}
+
+func testSpyPasteboardClass() objc.Class {
+	testSpyPBOnce.Do(func() {
+		cls, err := objc.RegisterClass("AmbiTestPasteboardSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("types"), Fn: func(objc.ID, objc.SEL) objc.ID { return testSpyPBTypes }},
+			{Cmd: sel("dataForType:"), Fn: func(objc.ID, objc.SEL, objc.ID) objc.ID { return 0 }},
+			{Cmd: sel("stringForType:"), Fn: func(_ objc.ID, _ objc.SEL, typ objc.ID) objc.ID {
+				if testSpyPBHasString && typ != 0 && nsPasteboardTypeString != 0 && sendBool(typ, "isEqualToString:", nsPasteboardTypeString) {
+					return testSpyPBString
+				}
+				return 0
+			}},
+			{Cmd: sel("readObjectsForClasses:options:"), Fn: func(objc.ID, objc.SEL, objc.ID, objc.ID) objc.ID {
+				return testSpyPBObjects
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+		clsTestSpyPB = cls
+	})
+	return clsTestSpyPB
+}
+
+func TestDarwinDraggingMoveAndPerformDropAllowedSet(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(fileA, []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	onAnyMain(t, func() {
+		var pb, dragInfo, spyView objc.ID
+		withPool(func() {
+			pb = send(objc.ID(testSpyPasteboardClass()), "new")
+			dragInfo = send(objc.ID(testDraggingInfoClass()), "new")
+			spyView = send(objc.ID(testDragViewSpyClass()), "new")
+		})
+		defer withPool(func() {
+			testSpyPBTypes = 0
+			testSpyPBString = 0
+			testSpyPBHasString = false
+			testSpyPBObjects = 0
+			if spyView != 0 {
+				send(spyView, "release")
+			}
+			if dragInfo != 0 {
+				send(dragInfo, "release")
+			}
+			if pb != 0 {
+				send(pb, "release")
+			}
+		})
+
+		rec := &dragRecorder{
+			recorder: &recorder{},
+			reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
+				if ev.Kind == platform.ExternalDragLeave {
+					return platform.DragNone
+				}
+				return platform.DragMove | platform.DragCopy
+			},
+		}
+		win := &window{app: &app{}, ready: true, view: spyView, h: rec}
+		testDragPB = pb
+		testDragLoc = nsPoint{X: 42, Y: 24}
+
+		// 1. Explicit allowed == 0 emits AllowedSet: true, Allowed: DragNone and rejects with nsDragOperationNone.
+		withPool(func() {
+			testSpyPBTypes = send(class("NSArray"), "arrayWithObject:", nsPasteboardTypeString)
+			testSpyPBString = nsString("hello")
+			testSpyPBHasString = true
+			testSpyPBObjects = 0
+			testDragMask = nsDragOperationNone
+			if gotOp := win.draggingMove(dragInfo); gotOp != nsDragOperationNone {
+				t.Errorf("draggingMove(allowed=0) = %d, want nsDragOperationNone", gotOp)
+				return
+			}
+			if len(rec.events) != 1 || !rec.events[0].AllowedSet || rec.events[0].Allowed != platform.DragNone {
+				t.Errorf("draggingMove(allowed=0) event = %+v, want AllowedSet=true Allowed=DragNone", rec.events)
+				return
+			}
+			if win.performDragOperation(dragInfo) {
+				t.Error("performDragOperation(allowed=0) = true, want false")
+				return
+			}
+			if len(rec.events) != 2 || !rec.events[1].AllowedSet || rec.events[1].Allowed != platform.DragNone {
+				t.Errorf("performDragOperation(allowed=0) event = %+v", rec.events)
+				return
+			}
+		})
+
+		// 2. HasText dominance: empty string + file URL with Move-only allowed must treat payload as non-pure-file and accept Move.
+		rec.events = nil
+		withPool(func() {
+			types := send(class("NSMutableArray"), "array")
+			send(types, "addObject:", nsPasteboardTypeFileURL)
+			send(types, "addObject:", nsPasteboardTypeString)
+			testSpyPBTypes = types
+			testSpyPBString = nsString("")
+			testSpyPBHasString = true
+			testSpyPBObjects = send(class("NSArray"), "arrayWithObject:", send(class("NSURL"), "fileURLWithPath:", nsString(fileA)))
+			testDragMask = nsDragOperationMove
+			if gotOp := win.draggingMove(dragInfo); gotOp != nsDragOperationMove {
+				t.Errorf("draggingMove(empty text + file, Move) = %d, want nsDragOperationMove", gotOp)
+				return
+			}
+			if !win.performDragOperation(dragInfo) {
+				t.Error("performDragOperation(HasText=true Text=\"\" + file, Move-only) = false, want true")
+				return
+			}
+			if len(rec.events) != 2 {
+				t.Errorf("expected 2 events, got %d: %+v", len(rec.events), rec.events)
+				return
+			}
+			dropEv := rec.events[1]
+			if !dropEv.AllowedSet || dropEv.Allowed != platform.DragMove || !dropEv.Data.HasText || dropEv.Data.Text != "" || len(dropEv.Data.Files) != 1 {
+				t.Errorf("drop event = %+v, want AllowedSet=true Allowed=Move HasText=true Text=\"\" Files=[%q]", dropEv, fileA)
+			}
+		})
+	})
 }
 
 func TestDarwinLauncherCancelAndValidation(t *testing.T) {

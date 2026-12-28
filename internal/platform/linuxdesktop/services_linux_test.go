@@ -333,3 +333,25 @@ func TestFileChooserSnapshotsSuffixes(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxDesktopFileDialogDoneOnce(t *testing.T) {
+	var posted []func()
+	svc := New("x11", func(fn func()) { posted = append(posted, fn) })
+	svc.ResolveParentWindow = func(_ context.Context, _ platform.Window, done func(ParentWindowResult, error)) {
+		done(ParentWindowResult{}, errors.New("parent resolve failed"))
+		done(ParentWindowResult{}, errors.New("duplicate parent resolve"))
+	}
+	var openCalls, saveCalls int
+	svc.OpenFiles(context.Background(), platform.OpenOptions{Parent: stubParentWindow{}}, func(_ []string, _ error) {
+		openCalls++
+	})
+	svc.SaveFile(context.Background(), platform.SaveOptions{Parent: stubParentWindow{}}, func(_ string, _ error) {
+		saveCalls++
+	})
+	for _, fn := range posted {
+		fn()
+	}
+	if openCalls != 1 || saveCalls != 1 {
+		t.Fatalf("doneOnce calls = (open=%d, save=%d), want (1, 1)", openCalls, saveCalls)
+	}
+}

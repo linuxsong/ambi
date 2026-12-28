@@ -396,3 +396,91 @@ func TestClipboardDataHasTextEmptyRoundTrip(t *testing.T) {
 		t.Fatalf("FilterClipboardData(non-empty, ClipboardText) = %+v, want HasText=true Text=hello", filteredImplicit)
 	}
 }
+
+func TestValidateReadableClipboardDataForFormatsNoCloneAndImageLimit(t *testing.T) {
+	oversizedImage := make([]byte, MaxClipboardImageBytes+1)
+	oversizedText := strings.Repeat("t", MaxDataPackageBytes+1)
+	data := ClipboardData{
+		Text:       oversizedText,
+		HTML:       "<b>ok</b>",
+		ImageBytes: oversizedImage,
+		ImageType:  "image/png",
+		URLs:       []string{strings.Repeat("u", MaxDataPackageBytes+1)},
+		Files:      []string{strings.Repeat("f", MaxDataPackageBytes+1)},
+		Custom: map[string][]byte{
+			"bad key":           {1},
+			"application/x-nil": {},
+		},
+	}
+
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardHTML); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(HTML) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardImage); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Image oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardData(ClipboardData{ImageBytes: oversizedImage}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardData(Image oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(ClipboardData{ImageBytes: make([]byte, MaxClipboardImageBytes)}, ClipboardImage); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Image exact cap) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardText); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Text oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardURLs); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(URLs oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardFiles); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Files oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardCustom); err == nil {
+		t.Fatal("ValidateReadableClipboardDataForFormats(Custom bad key) = nil, want error")
+	}
+	if err := ValidateReadableClipboardDataForFormats(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}},
+	}, ClipboardCustom); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(empty custom) = %v, want nil", err)
+	}
+	sample := ClipboardData{
+		Text:       "hello",
+		HTML:       "<p>x</p>",
+		ImageBytes: []byte{1, 2, 3},
+		URLs:       []string{"https://example.com"},
+		Files:      []string{"/tmp/a"},
+		Custom:     map[string][]byte{"application/x-ok": {1, 2}},
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := ValidateReadableClipboardDataForFormats(sample, allClipboardFormats); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ValidateReadableClipboardDataForFormats allocated %v allocs/op, want 0", allocs)
+	}
+}
+
+func TestFilterClipboardDataDropsEmptyCustomAndPreservesHasText(t *testing.T) {
+	src := ClipboardData{
+		Text:    "",
+		HasText: true,
+		Custom: map[string][]byte{
+			"application/x-empty": {},
+			"application/x-nil":   nil,
+			"application/x-keep":  {0x41, 0x42},
+		},
+	}
+	out := FilterClipboardData(src, ClipboardText|ClipboardCustom)
+	if !out.HasText || out.Text != "" {
+		t.Fatalf("FilterClipboardData lost HasText: %+v", out)
+	}
+	if len(out.Custom) != 1 || !bytes.Equal(out.Custom["application/x-keep"], []byte{0x41, 0x42}) {
+		t.Fatalf("FilterClipboardData custom = %v, want only application/x-keep", out.Custom)
+	}
+	onlyEmpty := FilterClipboardData(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}},
+	}, ClipboardCustom)
+	if onlyEmpty.Custom != nil {
+		t.Fatalf("FilterClipboardData(only empty custom) = %v, want nil", onlyEmpty.Custom)
+	}
+}

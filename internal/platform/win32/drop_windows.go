@@ -226,11 +226,12 @@ func (st *dropTargetState) dragEnter(pDataObj uintptr, screenPt point, pdwEffect
 	if eh, ok := st.w.h.(platform.ExternalDragHandler); ok {
 		x, y := st.w.logical(st.w.clientPoint(screenPt))
 		op := dispatchExternalDrag(st.w.p, st.w, eh, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragMove,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
+			Kind:       platform.ExternalDragMove,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
 		})
 		if formats&platform.ClipboardFiles != 0 && formats&(platform.ClipboardText|platform.ClipboardHTML|platform.ClipboardImage|platform.ClipboardURLs|platform.ClipboardCustom) == 0 {
 			effect = platformFileDragOperationToWinEffect(op, allowed)
@@ -260,11 +261,12 @@ func (st *dropTargetState) dragOver(screenPt point, pdwEffect uintptr) uintptr {
 	if eh, ok := st.w.h.(platform.ExternalDragHandler); ok {
 		x, y := st.w.logical(st.w.clientPoint(screenPt))
 		op := dispatchExternalDrag(st.w.p, st.w, eh, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragMove,
-			X:       x,
-			Y:       y,
-			Formats: st.formats,
-			Allowed: allowed,
+			Kind:       platform.ExternalDragMove,
+			X:          x,
+			Y:          y,
+			Formats:    st.formats,
+			Allowed:    allowed,
+			AllowedSet: true,
 		})
 		if st.formats&platform.ClipboardFiles != 0 && st.formats&(platform.ClipboardText|platform.ClipboardHTML|platform.ClipboardImage|platform.ClipboardURLs|platform.ClipboardCustom) == 0 {
 			effect = platformFileDragOperationToWinEffect(op, allowed)
@@ -341,14 +343,15 @@ func (st *dropTargetState) drop(pDataObj uintptr, screenPt point, pdwEffect uint
 	if eh, ok := st.w.h.(platform.ExternalDragHandler); ok {
 		x, y := st.w.logical(st.w.clientPoint(screenPt))
 		op := dispatchExternalDrag(st.w.p, st.w, eh, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragDrop,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
-			Data:    data,
+			Kind:       platform.ExternalDragDrop,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
+			Data:       data,
 		})
-		hasNonFile := data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
+		hasNonFile := data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
 		if !hasNonFile && len(data.Files) > 0 {
 			effect = platformFileDragOperationToWinEffect(op, allowed)
 		} else {

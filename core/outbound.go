@@ -722,7 +722,7 @@ func retainShareStreams(files []shareFileItem) error {
 		if sf.MIMEType == "" {
 			sf.MIMEType = files[i].mimeType
 		}
-		if sf.Size == 0 {
+		if sf.Size == 0 && files[i].size > 0 {
 			sf.Size = files[i].size
 		}
 		files[i].kind = shareFileRetained

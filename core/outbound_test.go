@@ -492,6 +492,42 @@ func TestWindowShareStreamZeroDeadlockRetainerOffUIAndValidateBudget(t *testing.
 		if !errors.Is(firstErr, ErrCanceled) || fastErr != nil {
 			t.Fatalf("fast path superseded old = %v, new = %v", firstErr, fastErr)
 		}
+
+		// Known 0-byte retained stream MUST NOT be overwritten by unknown handle Size() == -1.
+		retZero := newRetainerStreamFile("empty.txt", "text/plain", -1,
+			func() (platform.ShareStreamFile, error) {
+				return platform.ShareStreamFile{
+					Size: 0,
+					OpenRead: func() (io.ReadCloser, error) {
+						return io.NopCloser(strings.NewReader("")), nil
+					},
+				}, nil
+			})
+		var zeroErr error
+		hc.win.Share(t.Context(), FilesPackage(retZero), Rect{}, func(err error) { zeroErr = err })
+		if len(gotStreams) != 1 || gotStreams[0].Size != 0 {
+			t.Fatalf("retained known 0-byte stream Size = %d, want 0 (must not overwrite with -1)", gotStreams[0].Size)
+		}
+		activeDone(nil)
+		hc.Settle()
+		if zeroErr != nil {
+			t.Fatalf("retained 0-byte stream share err = %v", zeroErr)
+		}
+
+		// Bridge CapabilitySupport enum mapping: Supported, RequiresPackage, Unsupported, and unknown fail-closed.
+		hcFailClosed := newAsyncTestHeadless(t, Div().ID("cap-fail-closed"), nil)
+		hcFailClosed.SetShareSupport(99)
+		if got := hcFailClosed.app.ShareSupport(); got != CapabilityUnsupported {
+			t.Fatalf("SetShareSupport(99) = %v, want CapabilityUnsupported", got)
+		}
+		hcFailClosed.SetShareSupport(uint8(CapabilityRequiresPackage))
+		if got := hcFailClosed.app.ShareSupport(); got != CapabilityRequiresPackage {
+			t.Fatalf("SetShareSupport(RequiresPackage) = %v, want CapabilityRequiresPackage", got)
+		}
+		hcFailClosed.SetShareSupport(uint8(CapabilitySupported))
+		if got := hcFailClosed.app.ShareSupport(); got != CapabilitySupported {
+			t.Fatalf("SetShareSupport(Supported) = %v, want CapabilitySupported", got)
+		}
 	})
 
 	t.Run("foreign_close_nonblocking_panic_isolation_and_post_read_cancel", func(t *testing.T) {

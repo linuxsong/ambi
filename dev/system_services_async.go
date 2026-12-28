@@ -20,12 +20,12 @@ type OpenedTarget struct {
 
 func toBridgeCapabilitySupport(s core.CapabilitySupport) uint8 {
 	switch s {
-	case core.CapabilityUnsupported:
-		return 1
+	case core.CapabilitySupported:
+		return 0
 	case core.CapabilityRequiresPackage:
 		return 2
 	default:
-		return 0
+		return 1
 	}
 }
 

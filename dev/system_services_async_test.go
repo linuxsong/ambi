@@ -1,6 +1,10 @@
 package dev_test
 
 import (
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"image"
 	"image/color"
 	"io"
@@ -8,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -58,6 +63,66 @@ func TestAsyncServicesPhaseGuardsAndHeadlessStubDeepCopyIsolation(t *testing.T) 
 				t.Fatalf("*dev.Headless missing approved method %q", name)
 			}
 		}
+
+		// Tightly lock all exported symbols declared in dev/system_services_async.go
+		// to ONLY OpenedTarget + the exact 12 approved *Headless methods, and verify
+		// unapproved symbols such as WithIdentity are absent across package dev.
+		fset := token.NewFileSet()
+		asyncFile, err := parser.ParseFile(fset, "system_services_async.go", nil, 0)
+		if err != nil {
+			t.Fatalf("parse system_services_async.go: %v", err)
+		}
+		var gotExportedTypes, gotExportedFuncs, gotExportedMethods []string
+		for _, decl := range asyncFile.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.IsExported() {
+						gotExportedTypes = append(gotExportedTypes, ts.Name.Name)
+					}
+				}
+			case *ast.FuncDecl:
+				if !d.Name.IsExported() {
+					continue
+				}
+				if d.Recv == nil {
+					gotExportedFuncs = append(gotExportedFuncs, d.Name.Name)
+				} else {
+					gotExportedMethods = append(gotExportedMethods, d.Name.Name)
+				}
+			}
+		}
+		if !slices.Equal(gotExportedTypes, []string{"OpenedTarget"}) {
+			t.Fatalf("system_services_async.go exported types = %v, want [OpenedTarget]", gotExportedTypes)
+		}
+		if len(gotExportedFuncs) != 0 {
+			t.Fatalf("system_services_async.go exported package funcs = %v, want none", gotExportedFuncs)
+		}
+		slices.Sort(gotExportedMethods)
+		wantMethods := slices.Clone(approved12)
+		slices.Sort(wantMethods)
+		if !slices.Equal(gotExportedMethods, wantMethods) {
+			t.Fatalf("system_services_async.go exported methods = %v, want exact 12 %v", gotExportedMethods, wantMethods)
+		}
+
+		entries, err := os.ReadDir(".")
+		if err != nil {
+			t.Fatalf("ReadDir(dev): %v", err)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, ent.Name(), nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", ent.Name(), err)
+			}
+			for _, decl := range f.Decls {
+				if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "WithIdentity" {
+					t.Fatalf("forbidden unapproved symbol WithIdentity found in %s", ent.Name())
+				}
+			}
+		}
 	})
 
 	t.Run("nil_and_zero_value_headless_12_methods_safe", func(t *testing.T) {
@@ -99,6 +164,19 @@ func TestAsyncServicesPhaseGuardsAndHeadlessStubDeepCopyIsolation(t *testing.T) 
 		h.SetShareSupport(core.CapabilityRequiresPackage)
 		if h.App().ShareSupport() != core.CapabilityRequiresPackage {
 			t.Fatal("SetShareSupport(RequiresPackage) mismatch")
+		}
+		// Unknown CapabilitySupport enum fails closed to CapabilityUnsupported.
+		h.SetShareSupport(core.CapabilitySupport(99))
+		if h.App().ShareSupport() != core.CapabilityUnsupported {
+			t.Fatalf("SetShareSupport(99) = %v, want CapabilityUnsupported", h.App().ShareSupport())
+		}
+		var unsupShareErr error
+		h.Window().Share(t.Context(), core.TextPackage("fail-closed"), core.Rect{}, func(err error) {
+			unsupShareErr = err
+		})
+		h.Settle()
+		if !errors.Is(unsupShareErr, core.ErrUnsupported) {
+			t.Fatalf("Window.Share under SetShareSupport(99) err = %v, want ErrUnsupported", unsupShareErr)
 		}
 		h.SetShareSupport(core.CapabilitySupported)
 		if h.App().ShareSupport() != core.CapabilitySupported {

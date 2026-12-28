@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -256,6 +258,18 @@ func (s *appSystemOps) allocateNotifID() string {
 	}
 }
 
+func (s *appSystemOps) reserveExplicitNotifID(id string) {
+	suffix, ok := strings.CutPrefix(id, "notif-")
+	if !ok || suffix == "" || suffix[0] < '1' || suffix[0] > '9' {
+		return
+	}
+	n, err := strconv.ParseUint(suffix, 10, 64)
+	if err != nil || n == math.MaxUint64 || n <= s.notif.nextID {
+		return
+	}
+	s.notif.nextID = n
+}
+
 func (a *App) cancelPendingNotification(s *appSystemOps, id string) {
 	old, ok := s.notif.pending[id]
 	if !ok {
@@ -370,6 +384,8 @@ func (a *App) sendNotification(
 	id := n.ID
 	if strings.TrimSpace(id) == "" {
 		id = s.allocateNotifID()
+	} else {
+		s.reserveExplicitNotifID(id)
 	}
 	a.cancelPendingNotification(s, id)
 

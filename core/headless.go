@@ -1911,12 +1911,12 @@ func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
 
 func fromBridgeCapabilitySupport(v uint8) CapabilitySupport {
 	switch v {
-	case uint8(CapabilityUnsupported):
-		return CapabilityUnsupported
+	case uint8(CapabilitySupported):
+		return CapabilitySupported
 	case uint8(CapabilityRequiresPackage):
 		return CapabilityRequiresPackage
 	default:
-		return CapabilitySupported
+		return CapabilityUnsupported
 	}
 }
 

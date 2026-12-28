@@ -244,9 +244,9 @@ func (l *opLease) release() {
 // postWithLease is used ONLY for op-less validation failures (failValidationAsync),
 // which have no sysAsyncOp state. requestCancelOnUI uses postExternalIfAliveAndCondWithDrop
 // directly to merge CAS(Active -> CancelQueued) and enqueue under one postMu lock.
-func (a *App) postWithLease(s *appSystemOps, fn func()) {
+func (a *App) postWithLease(s *appSystemOps, win *Window, fn func()) {
 	wl := s.acquireLease(a)
-	if !a.postExternalIfAliveWithDrop(func() {
+	if !a.postExternalIfAliveAndCondWithDrop(win, nil, func() {
 		defer wl.release()
 		fn()
 	}, wl.release) {
@@ -302,7 +302,11 @@ type failValidationSpec struct {
 }
 
 func (a *App) failValidationAsync(s *appSystemOps, spec failValidationSpec) {
-	a.postWithLease(s, func() {
+	var win *Window
+	if spec.isCx {
+		win = spec.win
+	}
+	a.postWithLease(s, win, func() {
 		if !a.canAcceptWindow() {
 			return
 		}

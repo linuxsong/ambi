@@ -303,7 +303,7 @@ func TestAsyncSilentCloseAbortWindowContextAtomicAndCancelByOwner(t *testing.T) 
 		// Closed App rejection via postExternalIfAliveWithDrop, postWithLease, and postOpCompletionWithExistingLease.
 		hc2.Close()
 		app2.closeApp()
-		app2.postWithLease(s2, func() { t.Fatal("postWithLease on closed App must not run") })
+		app2.postWithLease(s2, nil, func() { t.Fatal("postWithLease on closed App must not run") })
 		if app2.postExternalIfAliveWithDrop(func() {}, nil) {
 			t.Fatal("postExternalIfAliveWithDrop must reject closed App")
 		}
@@ -360,6 +360,30 @@ func TestAsyncSilentCloseAbortWindowContextAtomicAndCancelByOwner(t *testing.T) 
 		if trashCbCalls != 0 || remQ != 0 || s3.pendingOps.Load() != 0 || len(s3.inflight) != 0 {
 			t.Fatalf("pre-close Cx.TrashFile completion leak: cb=%d queue=%d pending=%d inflight=%d",
 				trashCbCalls, remQ, s3.pendingOps.Load(), len(s3.inflight))
+		}
+
+		// (d) Cx.* validation failure is bound to spec.win so closing the window on a
+		// shared live App immediately extracts it and releases pendingOps to 0.
+		app4 := NewApp()
+		t.Cleanup(app4.closeApp)
+		hc4a := newHeadlessCore(corebridge.HeadlessConfig{App: app4, Root: Div().ID("val-w1")})
+		hc4b := newHeadlessCore(corebridge.HeadlessConfig{App: app4, Root: Div().ID("val-w2")})
+		t.Cleanup(hc4b.Close)
+		var valCbCalls int
+		hc4a.win.Run(func(cx *Cx) {
+			cx.OpenURL(t.Context(), "   ", func(*Cx, error) { valCbCalls++ })
+		})
+		s4 := app4.sysOps.Load()
+		if s4.pendingOps.Load() != 1 {
+			t.Fatalf("expected 1 pending Cx validation op before Close, got %d", s4.pendingOps.Load())
+		}
+		hc4a.Close()
+		app4.postMu.Lock()
+		remQ4 := len(app4.extPosts.queue)
+		app4.postMu.Unlock()
+		if s4.pendingOps.Load() != 0 || remQ4 != 0 || valCbCalls != 0 {
+			t.Fatalf("Cx validation failure not extracted on window close: pending=%d queue=%d calls=%d",
+				s4.pendingOps.Load(), remQ4, valCbCalls)
 		}
 	})
 

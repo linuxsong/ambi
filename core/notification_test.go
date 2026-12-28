@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -320,9 +321,25 @@ func TestNotificationTwoPhaseF03IconRecheckAsyncDismissAndIdentity(t *testing.T)
 		}
 		maxNotificationIconPNGBytes = origMax
 
-		// Icon send superseded by same-ID new send, DismissNotification, DismissAll, and Close.
+		makeNoisyIcon := func(w, h int) *image.RGBA {
+			img := image.NewRGBA(image.Rect(0, 0, w, h))
+			for y := range h {
+				for x := range w {
+					img.SetRGBA(x, y, color.RGBA{
+						R: uint8((x*37 + y*17) ^ (x >> 1)),
+						G: uint8((x*13 + y*53) ^ (y >> 1)),
+						B: uint8((x*29 + y*41) ^ ((x + y) >> 2)),
+						A: 255,
+					})
+				}
+			}
+			return img
+		}
+		noisyIcon := makeNoisyIcon(128, 128)
+
+		// 1) In-flight icon send superseded by same-ID new send.
 		var eOldIcon, eNewIcon error
-		hc.app.SendNotification(t.Context(), Notification{ID: "rep", Title: "Old", Icon: makeShareTestRGBA()}, func(err error) { eOldIcon = err })
+		hc.app.SendNotification(t.Context(), Notification{ID: "rep", Title: "Old", Icon: noisyIcon}, func(err error) { eOldIcon = err })
 		hc.app.SendNotification(t.Context(), Notification{ID: "rep", Title: "New", Icon: makeShareTestRGBA()}, func(err error) { eNewIcon = err })
 		hc.Settle()
 		if !errors.Is(eOldIcon, ErrCanceled) || eNewIcon != nil {
@@ -330,6 +347,48 @@ func TestNotificationTwoPhaseF03IconRecheckAsyncDismissAndIdentity(t *testing.T)
 		}
 		if len(hc.app.sysOps.Load().notif.pending) != 0 || hc.app.sysOps.Load().pendingOps.Load() != 0 {
 			t.Fatal("pending/pendingOps leaked after icon supersede")
+		}
+
+		// 2) In-flight icon send canceled by DismissNotification.
+		hc.ClearNotifications()
+		var eIconDismiss error
+		hc.app.SendNotification(t.Context(), Notification{ID: "icon-dismiss", Title: "DismissMe", Icon: noisyIcon}, func(err error) { eIconDismiss = err })
+		if err := hc.app.DismissNotification("icon-dismiss"); err != nil {
+			t.Fatalf("DismissNotification(icon-dismiss) err = %v", err)
+		}
+		hc.Settle()
+		if !errors.Is(eIconDismiss, ErrCanceled) || len(hc.Notifications()) != 0 ||
+			len(hc.app.sysOps.Load().notif.pending) != 0 || hc.app.sysOps.Load().pendingOps.Load() != 0 {
+			t.Fatalf("in-flight icon DismissNotification = (err=%v active=%d pending=%d ops=%d)",
+				eIconDismiss, len(hc.Notifications()), len(hc.app.sysOps.Load().notif.pending), hc.app.sysOps.Load().pendingOps.Load())
+		}
+
+		// 3) In-flight icon send canceled by DismissAllNotifications.
+		var eIconDismissAll error
+		hc.app.SendNotification(t.Context(), Notification{ID: "icon-dismiss-all", Title: "DismissAll", Icon: noisyIcon}, func(err error) { eIconDismissAll = err })
+		if err := hc.app.DismissAllNotifications(); err != nil {
+			t.Fatalf("DismissAllNotifications err = %v", err)
+		}
+		hc.Settle()
+		if !errors.Is(eIconDismissAll, ErrCanceled) || len(hc.Notifications()) != 0 ||
+			len(hc.app.sysOps.Load().notif.pending) != 0 || hc.app.sysOps.Load().pendingOps.Load() != 0 {
+			t.Fatalf("in-flight icon DismissAllNotifications = (err=%v active=%d pending=%d ops=%d)",
+				eIconDismissAll, len(hc.Notifications()), len(hc.app.sysOps.Load().notif.pending), hc.app.sysOps.Load().pendingOps.Load())
+		}
+
+		// 4) In-flight icon send silently aborted by Close (owned App).
+		hcCloseIcon := newHeadlessCore(corebridge.HeadlessConfig{Root: Div().ID("icon-close")})
+		var closeIconCalls atomic.Int32
+		hcCloseIcon.app.SendNotification(t.Context(), Notification{ID: "icon-close", Title: "CloseMe", Icon: noisyIcon}, func(error) {
+			closeIconCalls.Add(1)
+		})
+		sCloseIcon := hcCloseIcon.app.sysOps.Load()
+		hcCloseIcon.Close()
+		waitUntil(t, 2*time.Second, func() bool {
+			return sCloseIcon.pendingOps.Load() == 0
+		}, "in-flight icon send lease released after Close")
+		if closeIconCalls.Load() != 0 || len(sCloseIcon.notif.pending) != 0 {
+			t.Fatalf("in-flight icon Close = (calls=%d pending=%d)", closeIconCalls.Load(), len(sCloseIcon.notif.pending))
 		}
 
 		// Headless pending -> rebind 3 states on commitPendingNotificationOnUI:
@@ -472,6 +531,53 @@ func TestNotificationTwoPhaseF03IconRecheckAsyncDismissAndIdentity(t *testing.T)
 		hcU.Settle()
 		if unmountCalls != 0 || appU.sysOps.Load().pendingOps.Load() != 0 {
 			t.Fatalf("unmounted Cx.SendNotification = (calls=%d pending=%d)", unmountCalls, appU.sysOps.Load().pendingOps.Load())
+		}
+	})
+
+	t.Run("native_explicit_notif_id_watermark_prevents_auto_id_collision", func(t *testing.T) {
+		hc := newAsyncTestHeadless(t, Div().ID("notif-wm"), nil)
+		np := &notifTestPlatform{caps: platform.NotificationCapabilities{Supported: true}}
+		hc.app.attachPlatform(np)
+
+		// Send and complete explicit "notif-1" and "notif-5" on native platform.
+		for _, id := range []string{"notif-1", "notif-5"} {
+			var sendErr error
+			hc.app.SendNotification(t.Context(), Notification{ID: id, Title: "Explicit " + id}, func(err error) { sendErr = err })
+			hc.Settle()
+			if sendErr != nil {
+				t.Fatalf("explicit SendNotification(%q) err = %v", id, sendErr)
+			}
+		}
+		// Lower explicit ID ("notif-2"), non-matching/malformed IDs, and MaxUint64
+		// MUST NOT lower, corrupt, or wrap the monotonic watermark (still 5).
+		for _, id := range []string{
+			"notif-2",
+			"custom",
+			"notif-",
+			"notif-0",
+			"notif-01",
+			"notif-abc",
+			"notif-1a",
+			"notif-18446744073709551615",
+			"notif-99999999999999999999999999",
+		} {
+			var sendErr error
+			hc.app.SendNotification(t.Context(), Notification{ID: id, Title: "NonAdvancing " + id}, func(err error) { sendErr = err })
+			hc.Settle()
+			if sendErr != nil {
+				t.Fatalf("explicit SendNotification(%q) err = %v", id, sendErr)
+			}
+		}
+		// Subsequent empty-ID send MUST allocate "notif-6", never colliding with "notif-1" or "notif-5".
+		var autoErr error
+		hc.app.SendNotification(t.Context(), Notification{Title: "AutoAfterExplicit"}, func(err error) { autoErr = err })
+		hc.Settle()
+		if autoErr != nil {
+			t.Fatalf("auto-ID SendNotification err = %v", autoErr)
+		}
+		gotID := np.sentSpecs[len(np.sentSpecs)-1].ID
+		if gotID != "notif-6" {
+			t.Fatalf("native auto-allocated ID after notif-1/notif-5 = %q, want %q", gotID, "notif-6")
 		}
 	})
 }

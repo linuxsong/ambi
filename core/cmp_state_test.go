@@ -362,3 +362,91 @@ func TestPhaseGatesUnboundStateCrossAppAndEnvironment(t *testing.T) {
 		t.Fatalf("State.readSource mismatch")
 	}
 }
+
+type unexportedIfaceHolder struct {
+	v any
+}
+
+func doesAnyEqNotPanic(v any) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	other := v
+	_ = v == other
+	return true
+}
+
+func assertIsComparableMatchesSpec[T any](t *testing.T, name string, v T, want bool) {
+	t.Helper()
+	got := IsComparable(v)
+	if got != want {
+		t.Fatalf("%s: IsComparable(%T) = %v, want %v", name, v, got, want)
+	}
+	if spec := doesAnyEqNotPanic(any(v)); got != spec {
+		t.Fatalf("%s: IsComparable(%T) = %v != doesAnyEqNotPanic = %v", name, v, got, spec)
+	}
+}
+
+func TestIsComparablePublicPrimitive(t *testing.T) {
+	t.Parallel()
+
+	// Uncomparable static and dynamic values (must return false).
+	assertIsComparableMatchesSpec(t, "nil_slice", []int(nil), false)
+	assertIsComparableMatchesSpec(t, "nil_map", map[string]int(nil), false)
+	assertIsComparableMatchesSpec(t, "nil_func", (func())(nil), false)
+	assertIsComparableMatchesSpec(t, "struct_blank_slice", struct {
+		_  []int
+		ID int
+	}{nil, 1}, false)
+	assertIsComparableMatchesSpec(t, "struct_blank_zero_func_array", struct {
+		_  [0]func()
+		ID int
+	}{[0]func(){}, 1}, false)
+	assertIsComparableMatchesSpec(t, "zero_func_array", [0]func(){}, false)
+	assertIsComparableMatchesSpec(t, "zero_slice_array", [0][]int{}, false)
+	assertIsComparableMatchesSpec(t, "any_slice", any([]int{1}), false)
+	assertIsComparableMatchesSpec(t, "any_struct_blank_slice", any(struct {
+		_  []int
+		ID int
+	}{nil, 1}), false)
+	assertIsComparableMatchesSpec(t, "any_zero_func_array", any([0]func(){}), false)
+	assertIsComparableMatchesSpec(t, "struct_float_and_any_slice", struct {
+		A float64
+		B any
+	}{1.0, []int{1}}, false)
+	// NaN in field A short-circuits Go's v == v before inspecting B, but the value
+	// still carries an uncomparable dynamic field so IsComparable must return false.
+	if IsComparable(struct {
+		A float64
+		B any
+	}{math.NaN(), []int{1}}) {
+		t.Fatal("struct{A: NaN, B: []int{1}} must not be reported comparable")
+	}
+	assertIsComparableMatchesSpec(t, "array_any_map", [2]any{1, map[int]int{}}, false)
+	assertIsComparableMatchesSpec(t, "unexported_iface_slice", unexportedIfaceHolder{v: []int{1}}, false)
+
+	// Comparable static and dynamic values (must return true).
+	assertIsComparableMatchesSpec(t, "int", 42, true)
+	assertIsComparableMatchesSpec(t, "nan_float64", math.NaN(), true)
+	assertIsComparableMatchesSpec(t, "ptr_to_slice", (*[]int)(nil), true)
+	assertIsComparableMatchesSpec(t, "any_nil", any(nil), true)
+	assertIsComparableMatchesSpec(t, "error_nil", error(nil), true)
+	assertIsComparableMatchesSpec(t, "any_int", any(42), true)
+	assertIsComparableMatchesSpec(t, "any_ptr_to_slice", any((*[]int)(nil)), true)
+	assertIsComparableMatchesSpec(t, "zero_any_array", [0]any{}, true)
+	assertIsComparableMatchesSpec(t, "struct_blank_any_slice_id", struct {
+		_  any
+		ID int
+	}{[]int{1}, 1}, true)
+	assertIsComparableMatchesSpec(t, "struct_blank_any_slice_x", struct {
+		_ any
+		X any
+	}{[]int{1}, 42}, true)
+	assertIsComparableMatchesSpec(t, "any_struct_blank_any_slice", any(struct {
+		_  any
+		ID int
+	}{[]int{1}, 1}), true)
+	assertIsComparableMatchesSpec(t, "unexported_iface_int", unexportedIfaceHolder{v: 7}, true)
+}

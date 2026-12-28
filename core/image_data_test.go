@@ -5,6 +5,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -12,21 +13,21 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
-func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
+func TestImageBufferConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 	t.Run("private_copy_stable_key_empty_and_zero_value", func(t *testing.T) {
-		var nilImg *ImageData
+		var nilImg *ImageBuffer
 		if w, h := nilImg.Size(); w != 0 || h != 0 {
-			t.Fatalf("nil ImageData.Size() = (%d,%d), want (0,0)", w, h)
+			t.Fatalf("nil ImageBuffer.Size() = (%d,%d), want (0,0)", w, h)
 		}
 		nilImg.Update(makeTestRGBA(2, 2, 1)) // safe no-op
 
-		emptyImg := NewImage(nil)
+		emptyImg := NewImageBuffer(nil)
 		if w, h := emptyImg.Size(); w != 0 || h != 0 {
-			t.Fatalf("NewImage(nil).Size() = (%d,%d), want (0,0)", w, h)
+			t.Fatalf("NewImageBuffer(nil).Size() = (%d,%d), want (0,0)", w, h)
 		}
 
 		src := makeTestRGBA(4, 3, 10)
-		d := NewImage(src)
+		d := NewImageBuffer(src)
 		origKey := d.key
 		origVer := d.version
 		if w, h := d.Size(); w != 4 || h != 3 {
@@ -36,7 +37,7 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		origPix0 := d.rgba.Pix[0]
 		src.Pix[0] ^= 0xff
 		if d.rgba.Pix[0] != origPix0 {
-			t.Fatal("NewImage must deep-copy *image.RGBA")
+			t.Fatal("NewImageBuffer must deep-copy *image.RGBA")
 		}
 
 		// Update from non-RGBA (NRGBA) keeps key stable and advances version.
@@ -44,7 +45,7 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		nrgba.SetNRGBA(2, 2, color.NRGBA{R: 200, G: 100, B: 50, A: 255})
 		d.Update(nrgba)
 		if d.key != origKey {
-			t.Fatalf("Update changed ImageData.key: %d -> %d", origKey, d.key)
+			t.Fatalf("Update changed ImageBuffer.key: %d -> %d", origKey, d.key)
 		}
 		if d.version <= origVer {
 			t.Fatalf("Update did not increment version: %d -> %d", origVer, d.version)
@@ -54,17 +55,17 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		}
 
 		// Zero-value &ImageData{} lazily allocates a stable key on first Update.
-		var zero ImageData
+		var zero ImageBuffer
 		zero.Update(makeTestRGBA(2, 2, 5))
 		k1 := zero.key
 		zero.Update(makeTestRGBA(3, 3, 6))
 		if k1 == 0 || zero.key != k1 {
-			t.Fatalf("zero-value ImageData key stability failed: k1=%d k2=%d", k1, zero.key)
+			t.Fatalf("zero-value ImageBuffer key stability failed: k1=%d k2=%d", k1, zero.key)
 		}
 	})
 
 	t.Run("five_windows_heap_subs_and_five_canvas_nodes_extra", func(t *testing.T) {
-		img := NewImage(makeTestRGBA(4, 4, 1))
+		img := NewImageBuffer(makeTestRGBA(4, 4, 1))
 		app := NewApp()
 
 		// 5 windows (spills stackSubs [4] -> heapSubs) + 5 Canvas nodes in window 0 (spills inline [4] -> extra).
@@ -78,14 +79,14 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 				for range 5 {
 					nodes = append(nodes, Canvas(func(p *Painter) {
 						paintCounts[idx]++
-						p.DrawImage(img, Rect{X: 0, Y: 0, Width: 10, Height: 10})
+						p.DrawImageBuffer(img, Rect{X: 0, Y: 0, Width: 10, Height: 10})
 					}).Style(NewStyle().Width(20).Height(20).Build()))
 				}
 				root = Row(nodes...)
 			} else {
 				root = Canvas(func(p *Painter) {
 					paintCounts[idx]++
-					p.DrawImage(img, Rect{X: 0, Y: 0, Width: 10, Height: 10})
+					p.DrawImageBuffer(img, Rect{X: 0, Y: 0, Width: 10, Height: 10})
 				}).Style(NewStyle().Width(20).Height(20).Build())
 			}
 			wins[i] = newTestHeadless(t, corebridge.HeadlessConfig{
@@ -126,7 +127,7 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 			t.Fatalf("post-drain errors on wins[0]: %v", errs)
 		}
 		if err := wins[0].VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental after concurrent background ImageData.Update failed: %v", err)
+			t.Fatalf("VerifyIncremental after concurrent background ImageBuffer.Update failed: %v", err)
 		}
 		// Direct unit verification of canvasImageEntry.addOrMin inline(4) + extra deduplication and minDrawnVer lowering.
 		var entry canvasImageEntry
@@ -169,14 +170,14 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 
 	t.Run("torn_frame_minDrawnVer_empty_to_grown_and_verify_readonly_deferral", func(t *testing.T) {
 		// 1. Empty image -> out-of-bounds Source -> Update expands image -> auto repaints.
-		img := NewImage(nil)
+		img := NewImageBuffer(nil)
 		paintCount := 0
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			Width:  100,
 			Height: 100,
 			Root: Canvas(func(p *Painter) {
 				paintCount++
-				p.DrawImage(img, Rect{X: 0, Y: 0, Width: 40, Height: 40}, DrawImageOptions{
+				p.DrawImageBuffer(img, Rect{X: 0, Y: 0, Width: 40, Height: 40}, DrawImageOptions{
 					Source: Rect{X: 10, Y: 10, Width: 4, Height: 4},
 				})
 			}).Style(NewStyle().Width(80).Height(80).Build()),
@@ -210,7 +211,7 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		// Frame 1: all 9 Canvases draw v1, 9th Canvas triggers Update to v2 and draws v2 -> staleNodes len=9 > 8 -> flushStale heap copy schedules frame 2.
 		// Frame 2: hcTorn.win is already subscribed in tornImg.subs, so 9th Canvas calling Update(v3) on the UI thread during phasePaint
 		// hits deliverCanvasImageUpdateOnUI postExternalForWindow deferral (L567-L570), converging on Frame 3.
-		tornImg := NewImage(makeTestRGBA(4, 4, 1))
+		tornImg := NewImageBuffer(makeTestRGBA(4, 4, 1))
 		midUpdateStep := 0
 		tornPaints := make([]int, 9)
 		tornNodes := make([]Element, 9)
@@ -218,11 +219,11 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 			idx := i
 			tornNodes[i] = Canvas(func(p *Painter) {
 				tornPaints[idx]++
-				p.DrawImage(tornImg, Rect{X: 0, Y: 0, Width: 10, Height: 10})
+				p.DrawImageBuffer(tornImg, Rect{X: 0, Y: 0, Width: 10, Height: 10})
 				if idx == 8 && midUpdateStep < 2 {
 					midUpdateStep++
 					tornImg.Update(makeTestRGBA(4, 4, byte(1+midUpdateStep)))
-					p.DrawImage(tornImg, Rect{X: 12, Y: 0, Width: 10, Height: 10})
+					p.DrawImageBuffer(tornImg, Rect{X: 12, Y: 0, Width: 10, Height: 10})
 				}
 			}).Style(NewStyle().Width(24).Height(12).Build())
 		}
@@ -252,7 +253,7 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 			}
 		}
 
-		// 3. Nested VerifyReadOnly defers same-UI-thread ImageData.Update into App.pendingImageUpdates,
+		// 3. Nested VerifyReadOnly defers same-UI-thread ImageBuffer.Update into App.pendingImageUpdates,
 		// reports isBusyOrPending()==true, and flushes on outermost exit.
 		paintsBeforeRO := hc.Counters().Paints
 		hc.app.withPhase(phaseVerifyReadOnly, func() {
@@ -278,13 +279,13 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		// 3b. P2-1: when App closes while pendingImageUpdates is populated under VerifyReadOnly,
 		// exiting VerifyReadOnly must clear and nil pendingImageUpdates without delivering or leaking.
 		closedApp := NewApp()
-		closedImg := NewImage(makeTestRGBA(4, 4, 3))
+		closedImg := NewImageBuffer(makeTestRGBA(4, 4, 3))
 		hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    closedApp,
 			Width:  80,
 			Height: 80,
 			Root: Canvas(func(p *Painter) {
-				p.DrawImage(closedImg, Rect{Width: 20, Height: 20})
+				p.DrawImageBuffer(closedImg, Rect{Width: 20, Height: 20})
 			}).Style(NewStyle().Width(60).Height(60).Build()),
 		})
 		defer func() {
@@ -313,13 +314,13 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		closedApp.lifeState = appAlive
 		closedApp.postMu.Unlock()
 
-		// 4. Invalid DrawImage options report ErrInvalidInput both with win != nil and win == nil.
+		// 4. Invalid DrawImageBuffer options report ErrInvalidInput both with win != nil and win == nil.
 		hcErr := newTestHeadless(t, corebridge.HeadlessConfig{
 			Width:  100,
 			Height: 100,
 			Root: Canvas(func(p *Painter) {
-				p.DrawImage(img, Rect{Width: 10, Height: 10}, DrawImageOptions{}, DrawImageOptions{})
-				p.DrawImage(img, Rect{Width: 10, Height: 10}, DrawImageOptions{Filter: ImageFilter(99)})
+				p.DrawImageBuffer(img, Rect{Width: 10, Height: 10}, DrawImageOptions{}, DrawImageOptions{})
+				p.DrawImageBuffer(img, Rect{Width: 10, Height: 10}, DrawImageOptions{Filter: ImageFilter(99)})
 			}).Style(NewStyle().Width(80).Height(80).Build()),
 		})
 		defer hcErr.Close()
@@ -337,11 +338,32 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		winlessTree := newTreeStore(winlessApp)
 		winlessPipe := newFramePipeline(winlessTree, nil)
 		winlessPipe.runSyncFrame(Canvas(func(p *Painter) {
-			p.DrawImage(img, Rect{Width: 10, Height: 10})
-			p.DrawImage(img, Rect{Width: 10, Height: 10}, DrawImageOptions{Filter: ImageFilter(77)})
+			p.DrawImageBuffer(img, Rect{Width: 10, Height: 10})
+			p.DrawImageBuffer(img, Rect{Width: 10, Height: 10}, DrawImageOptions{Filter: ImageFilter(77)})
 		}).Style(NewStyle().Width(40).Height(40).Build()), 100, 100, 1)
 		if len(winlessApp.errLedger.entries) != 1 || !errors.Is(winlessApp.errLedger.entries[0], ErrInvalidInput) {
 			t.Fatalf("win == nil invalid filter did not record App ErrInvalidInput: %+v", winlessApp.errLedger.entries)
+		}
+
+		// 5. finishCloseApp clears and nils App.pendingImageUpdates (including backing pointer slots).
+		closeQueueApp := NewApp()
+		closeQueueBuf := NewImageBuffer(makeTestRGBA(4, 4, 9))
+		hcCloseQueue := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    closeQueueApp,
+			Width:  60,
+			Height: 60,
+			Root: Canvas(func(p *Painter) {
+				p.DrawImageBuffer(closeQueueBuf, Rect{Width: 20, Height: 20})
+			}).Style(NewStyle().Width(40).Height(40).Build()),
+		})
+		backing := []pendingImageUpdate{{win: hcCloseQueue.win, buf: closeQueueBuf, ver: 42}}
+		closeQueueApp.pendingImageUpdates = backing
+		closeQueueApp.closeApp()
+		if closeQueueApp.pendingImageUpdates != nil {
+			t.Fatalf("finishCloseApp must nil pendingImageUpdates, got len=%d", len(closeQueueApp.pendingImageUpdates))
+		}
+		if backing[0].win != nil || backing[0].buf != nil || backing[0].ver != 0 {
+			t.Fatalf("finishCloseApp must clear pendingImageUpdates backing slot, got %+v", backing[0])
 		}
 	})
 }
@@ -398,14 +420,14 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 		// App A owns a Canvas subscribed to imgB. App B runs user callbacks on the same
 		// goroutine and calls imgB.Update(...); every entry point must route App A's
 		// notification through extPostQueue rather than mutating App A's tree inline.
-		img := NewImage(makeTestRGBA(4, 4, 1))
+		img := NewImageBuffer(makeTestRGBA(4, 4, 1))
 		appA := NewApp()
 		hcA := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    appA,
 			Width:  100,
 			Height: 100,
 			Root: Canvas(func(p *Painter) {
-				p.DrawImage(img, Rect{Width: 40, Height: 40})
+				p.DrawImageBuffer(img, Rect{Width: 40, Height: 40})
 			}).Style(NewStyle().Width(80).Height(80).Build()),
 		})
 		defer hcA.Close()
@@ -775,16 +797,16 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 }
 
 func TestImageUpdateConcurrentWindowClose(t *testing.T) {
-	// P2-5: barrier-synchronized concurrent ImageData.Update and hc.Close() overlap under -race.
+	// P2-5: barrier-synchronized concurrent ImageBuffer.Update and hc.Close() overlap under -race.
 	for iter := range 16 {
 		app := NewApp()
-		img := NewImage(makeTestRGBA(4, 4, byte(iter+1)))
+		img := NewImageBuffer(makeTestRGBA(4, 4, byte(iter+1)))
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    app,
 			Width:  100,
 			Height: 100,
 			Root: Canvas(func(p *Painter) {
-				p.DrawImage(img, Rect{X: 0, Y: 0, Width: 20, Height: 20})
+				p.DrawImageBuffer(img, Rect{X: 0, Y: 0, Width: 20, Height: 20})
 			}).Style(NewStyle().Width(80).Height(80).Build()),
 		})
 		if got := img.subCount(); got != 1 {
@@ -818,4 +840,262 @@ func TestImageUpdateConcurrentWindowClose(t *testing.T) {
 		}
 		app.closeApp()
 	}
+}
+
+type imgDataToctouBoundsImage struct {
+	calls int
+	img   *image.RGBA
+}
+
+func (t *imgDataToctouBoundsImage) ColorModel() color.Model { return color.RGBAModel }
+func (t *imgDataToctouBoundsImage) Bounds() image.Rectangle {
+	t.calls++
+	if t.calls == 1 {
+		return image.Rect(0, 0, 4, 4)
+	}
+	return image.Rect(0, 0, 8, 8)
+}
+func (t *imgDataToctouBoundsImage) At(x, y int) color.Color { return t.img.At(x, y) }
+
+type imgDataPanicBoundsImage struct{}
+
+func (imgDataPanicBoundsImage) ColorModel() color.Model { return color.RGBAModel }
+func (imgDataPanicBoundsImage) Bounds() image.Rectangle { panic("boom-bounds") }
+func (imgDataPanicBoundsImage) At(int, int) color.Color { return color.Transparent }
+
+type imgDataPanicAtImage struct{}
+
+func (imgDataPanicAtImage) ColorModel() color.Model { return color.RGBAModel }
+func (imgDataPanicAtImage) Bounds() image.Rectangle { return image.Rect(0, 0, 2, 2) }
+func (imgDataPanicAtImage) At(int, int) color.Color { panic("boom-at") }
+
+func TestImageDataImmutableFromRGBAAndOOMGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_empty_and_private_copy", func(t *testing.T) {
+		t.Parallel()
+		var nilImg *ImageData
+		if w, h := nilImg.Size(); w != 0 || h != 0 {
+			t.Fatalf("nil ImageData.Size() = (%d,%d), want (0,0)", w, h)
+		}
+		if w, h := NewImage(nil).Size(); w != 0 || h != 0 {
+			t.Fatalf("NewImage(nil).Size() = (%d,%d), want (0,0)", w, h)
+		}
+		if w, h := NewImage(image.NewRGBA(image.Rect(3, 3, 3, 3))).Size(); w != 0 || h != 0 {
+			t.Fatalf("NewImage(empty).Size() = (%d,%d), want (0,0)", w, h)
+		}
+		src := makeTestRGBA(4, 3, 17)
+		d := NewImage(src)
+		if w, h := d.Size(); w != 4 || h != 3 {
+			t.Fatalf("NewImage Size() = (%d,%d), want (4,3)", w, h)
+		}
+		orig := d.rgba.Pix[0]
+		src.Pix[0] ^= 0xff
+		if d.rgba.Pix[0] != orig {
+			t.Fatal("NewImage must deep-copy caller *image.RGBA")
+		}
+	})
+
+	t.Run("NewImageFromRGBA_zero_copy_and_fallbacks", func(t *testing.T) {
+		t.Parallel()
+		// 1. Canonical exact-length RGBA adopts backing slice without copy.
+		srcExact := makeTestRGBA(4, 3, 21)
+		need := 4 * 3 * 4
+		dExact := NewImageFromRGBA(srcExact)
+		if dExact.rgba == nil || &dExact.rgba.Pix[0] != &srcExact.Pix[0] || len(dExact.rgba.Pix) != need || cap(dExact.rgba.Pix) != need {
+			t.Fatalf("exact RGBA not zero-copy adopted: len=%d cap=%d samePtr=%v", len(dExact.rgba.Pix), cap(dExact.rgba.Pix), &dExact.rgba.Pix[0] == &srcExact.Pix[0])
+		}
+
+		// 2. Extra-capacity slice adopts Pix[:need:need] with cap clamped to need.
+		pixExtraCap := make([]byte, need, need+16)
+		pixExtraCap[0] = 0x5a
+		srcExtraCap := &image.RGBA{Pix: pixExtraCap, Stride: 4 * 4, Rect: image.Rect(0, 0, 4, 3)}
+		dExtraCap := NewImageFromRGBA(srcExtraCap)
+		if dExtraCap.rgba == nil || &dExtraCap.rgba.Pix[0] != &srcExtraCap.Pix[0] || len(dExtraCap.rgba.Pix) != need || cap(dExtraCap.rgba.Pix) != need {
+			t.Fatalf("extra-cap RGBA not zero-copy adopted with cap clamp: len=%d cap=%d", len(dExtraCap.rgba.Pix), cap(dExtraCap.rgba.Pix))
+		}
+
+		// 3. Extra-length slice adopts Pix[:need:need] with len and cap clamped to need.
+		pixExtraLen := make([]byte, need+12)
+		pixExtraLen[0] = 0xa5
+		srcExtraLen := &image.RGBA{Pix: pixExtraLen, Stride: 4 * 4, Rect: image.Rect(0, 0, 4, 3)}
+		dExtraLen := NewImageFromRGBA(srcExtraLen)
+		if dExtraLen.rgba == nil || &dExtraLen.rgba.Pix[0] != &srcExtraLen.Pix[0] || len(dExtraLen.rgba.Pix) != need || cap(dExtraLen.rgba.Pix) != need {
+			t.Fatalf("extra-len RGBA not zero-copy adopted with clamp: len=%d cap=%d", len(dExtraLen.rgba.Pix), cap(dExtraLen.rgba.Pix))
+		}
+
+		// 4. Five non-canonical fallbacks: nil, non-zero origin, padded stride, short pix, oversized.
+		if w, h := NewImageFromRGBA(nil).Size(); w != 0 || h != 0 {
+			t.Fatalf("NewImageFromRGBA(nil) size = (%d,%d), want (0,0)", w, h)
+		}
+		nonZero := image.NewRGBA(image.Rect(2, 3, 6, 6))
+		nonZero.SetRGBA(2, 3, color.RGBA{R: 99, G: 88, B: 77, A: 255})
+		dNonZero := NewImageFromRGBA(nonZero)
+		if w, h := dNonZero.Size(); w != 4 || h != 3 {
+			t.Fatalf("non-zero origin fallback size = (%d,%d), want (4,3)", w, h)
+		}
+		if &dNonZero.rgba.Pix[0] == &nonZero.Pix[0] || dNonZero.rgba.RGBAAt(0, 0) != (color.RGBA{R: 99, G: 88, B: 77, A: 255}) {
+			t.Fatal("non-zero origin must fall back to normalized private copy")
+		}
+
+		padded := &image.RGBA{Pix: make([]byte, 3*20), Stride: 20, Rect: image.Rect(0, 0, 4, 3)}
+		padded.SetRGBA(1, 2, color.RGBA{R: 11, G: 22, B: 33, A: 255})
+		dPadded := NewImageFromRGBA(padded)
+		if w, h := dPadded.Size(); w != 4 || h != 3 || &dPadded.rgba.Pix[0] == &padded.Pix[0] {
+			t.Fatal("padded stride must fall back to tight private copy")
+		}
+		if dPadded.rgba.RGBAAt(1, 2) != (color.RGBA{R: 11, G: 22, B: 33, A: 255}) {
+			t.Fatal("padded stride fallback lost pixel value")
+		}
+
+		shortPix := &image.RGBA{Pix: make([]byte, need-1), Stride: 4 * 4, Rect: image.Rect(0, 0, 4, 3)}
+		if w, h := NewImageFromRGBA(shortPix).Size(); w != 0 || h != 0 {
+			t.Fatalf("short pix RGBA must produce empty ImageData, got (%d,%d)", w, h)
+		}
+
+		oversized := &image.RGBA{Pix: make([]byte, 8193*4), Stride: 8193 * 4, Rect: image.Rect(0, 0, 8193, 1)}
+		if w, h := NewImageFromRGBA(oversized).Size(); w != 0 || h != 0 {
+			t.Fatalf("oversized RGBA must produce empty ImageData, got (%d,%d)", w, h)
+		}
+	})
+
+	t.Run("layer1_bounds_tight_ceiling_and_uniform", func(t *testing.T) {
+		t.Parallel()
+		// ADR-045:183 / D4472 / D4473 GPU pixel primitive ceiling: 8192 px per side and 256 MiB
+		// total RGBA bytes (independent of the 32 MP clipboard/drag-drop codec limit in core/data_package.go:38-39).
+		if w, h, ok := validImageBounds(image.Rect(0, 0, 8192, 8192)); !ok || w != 8192 || h != 8192 {
+			t.Fatalf("validImageBounds(8192x8192) = (%d,%d,%v), want (8192,8192,true)", w, h, ok)
+		}
+		if _, _, ok := validImageBounds(image.Rect(0, 0, 8193, 1)); ok {
+			t.Fatal("validImageBounds(8193x1) must fail")
+		}
+		if _, _, ok := validImageBounds(image.Rect(0, 0, 1, 8193)); ok {
+			t.Fatal("validImageBounds(1x8193) must fail")
+		}
+		if _, _, ok := validImageBounds(image.Rectangle{Min: image.Pt(5, 5), Max: image.Pt(1, 1)}); ok {
+			t.Fatal("inverted empty bounds must fail")
+		}
+		if _, _, ok := validImageBounds(image.Rectangle{Min: image.Pt(math.MinInt, 0), Max: image.Pt(math.MaxInt, 1)}); ok {
+			t.Fatal("extreme signed-overflow bounds must fail")
+		}
+		if w, h := NewImage(image.NewUniform(color.White)).Size(); w != 0 || h != 0 {
+			t.Fatalf("image.Uniform must be rejected by bounds ceiling, got (%d,%d)", w, h)
+		}
+	})
+
+	t.Run("layer2_all_12_stdlib_types_and_malformed_backing", func(t *testing.T) {
+		t.Parallel()
+		pal := color.Palette{color.RGBA{R: 10, G: 20, B: 30, A: 255}, color.RGBA{R: 40, G: 50, B: 60, A: 255}}
+		validCases := []struct {
+			name string
+			img  image.Image
+		}{
+			{"RGBA", image.NewRGBA(image.Rect(0, 0, 4, 3))},
+			{"NRGBA", image.NewNRGBA(image.Rect(1, 1, 5, 4))},
+			{"CMYK", image.NewCMYK(image.Rect(0, 0, 4, 3))},
+			{"RGBA64", image.NewRGBA64(image.Rect(0, 0, 4, 3))},
+			{"NRGBA64", image.NewNRGBA64(image.Rect(0, 0, 4, 3))},
+			{"Gray16", image.NewGray16(image.Rect(0, 0, 4, 3))},
+			{"Alpha16", image.NewAlpha16(image.Rect(0, 0, 4, 3))},
+			{"Gray", image.NewGray(image.Rect(0, 0, 4, 3))},
+			{"Alpha", image.NewAlpha(image.Rect(0, 0, 4, 3))},
+			{"Paletted", image.NewPaletted(image.Rect(0, 0, 4, 3), pal)},
+			{"YCbCr444", image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio444)},
+			{"YCbCr422", image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio422)},
+			{"YCbCr420", image.NewYCbCr(image.Rect(-1, -1, 3, 3), image.YCbCrSubsampleRatio420)},
+			{"YCbCr440", image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio440)},
+			{"YCbCr410", image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio410)},
+			{"YCbCr411", image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio411)},
+			{"YCbCrDefault", &image.YCbCr{
+				Y:              make([]byte, 16),
+				Cb:             make([]byte, 16),
+				Cr:             make([]byte, 16),
+				YStride:        4,
+				CStride:        4,
+				SubsampleRatio: image.YCbCrSubsampleRatio(99),
+				Rect:           image.Rect(0, 0, 4, 4),
+			}},
+			{"NYCbCrA", image.NewNYCbCrA(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio420)},
+		}
+		for _, tc := range validCases {
+			got := NewImage(tc.img)
+			wantB := tc.img.Bounds()
+			if w, h := got.Size(); w != wantB.Dx() || h != wantB.Dy() {
+				t.Fatalf("%s: Size() = (%d,%d), want (%d,%d)", tc.name, w, h, wantB.Dx(), wantB.Dy())
+			}
+		}
+
+		// Malformed backing stores (short slices, huge overflow stride, empty palette, short chroma/alpha).
+		badCases := []struct {
+			name string
+			img  image.Image
+		}{
+			{"RGBA_short", &image.RGBA{Pix: make([]byte, 8), Stride: 16, Rect: image.Rect(0, 0, 4, 4)}},
+			{"RGBA_huge_stride", &image.RGBA{Pix: make([]byte, 64), Stride: 1 << 62, Rect: image.Rect(0, 0, 4, 4)}},
+			{"NRGBA_bad_stride", &image.NRGBA{Pix: make([]byte, 64), Stride: 4, Rect: image.Rect(0, 0, 4, 4)}},
+			{"CMYK_short", &image.CMYK{Pix: make([]byte, 16), Stride: 16, Rect: image.Rect(0, 0, 4, 2)}},
+			{"RGBA64_short", &image.RGBA64{Pix: make([]byte, 16), Stride: 32, Rect: image.Rect(0, 0, 4, 2)}},
+			{"NRGBA64_short", &image.NRGBA64{Pix: make([]byte, 16), Stride: 32, Rect: image.Rect(0, 0, 4, 2)}},
+			{"Gray16_short", &image.Gray16{Pix: make([]byte, 4), Stride: 8, Rect: image.Rect(0, 0, 4, 2)}},
+			{"Alpha16_short", &image.Alpha16{Pix: make([]byte, 4), Stride: 8, Rect: image.Rect(0, 0, 4, 2)}},
+			{"Gray_short", &image.Gray{Pix: make([]byte, 2), Stride: 4, Rect: image.Rect(0, 0, 4, 2)}},
+			{"Alpha_short", &image.Alpha{Pix: make([]byte, 2), Stride: 4, Rect: image.Rect(0, 0, 4, 2)}},
+			{"Paletted_empty_palette", &image.Paletted{Pix: make([]byte, 16), Stride: 4, Rect: image.Rect(0, 0, 4, 4)}},
+			{"YCbCr_short_Y", &image.YCbCr{Y: make([]byte, 2), Cb: make([]byte, 16), Cr: make([]byte, 16), YStride: 4, CStride: 4, Rect: image.Rect(0, 0, 4, 4)}},
+			{"YCbCr_short_Cb", &image.YCbCr{Y: make([]byte, 16), Cb: make([]byte, 1), Cr: make([]byte, 16), YStride: 4, CStride: 4, Rect: image.Rect(0, 0, 4, 4)}},
+			{"NYCbCrA_short_A", &image.NYCbCrA{
+				YCbCr:   *image.NewYCbCr(image.Rect(0, 0, 4, 4), image.YCbCrSubsampleRatio420),
+				A:       make([]byte, 2),
+				AStride: 4,
+			}},
+		}
+		for _, tc := range badCases {
+			if w, h := NewImage(tc.img).Size(); w != 0 || h != 0 {
+				t.Fatalf("%s: malformed backing should yield empty ImageData, got (%d,%d)", tc.name, w, h)
+			}
+		}
+		if validStridedPix(10, 4, 0, 2, 4) {
+			t.Fatal("validStridedPix with w=0 must fail")
+		}
+	})
+
+	t.Run("layer3_typed_nil_toctou_and_recover", func(t *testing.T) {
+		t.Parallel()
+		var typedNilRGBA *image.RGBA
+		var typedNilNRGBA *image.NRGBA
+		if w, h := NewImage(typedNilRGBA).Size(); w != 0 || h != 0 {
+			t.Fatalf("typed-nil *image.RGBA size = (%d,%d), want (0,0)", w, h)
+		}
+		if w, h := NewImage(typedNilNRGBA).Size(); w != 0 || h != 0 {
+			t.Fatalf("typed-nil *image.NRGBA size = (%d,%d), want (0,0)", w, h)
+		}
+
+		// Custom image whose Bounds() grows on subsequent calls is frozen to first Bounds().
+		toctou := &imgDataToctouBoundsImage{img: makeTestRGBA(4, 4, 55)}
+		dToctou := NewImage(toctou)
+		if w, h := dToctou.Size(); w != 4 || h != 4 {
+			t.Fatalf("TOCTOU custom image size = (%d,%d), want (4,4)", w, h)
+		}
+		if dToctou.rgba.RGBAAt(0, 0) != toctou.img.RGBAAt(0, 0) {
+			t.Fatal("TOCTOU custom image lost pixel content")
+		}
+
+		// Panicking Bounds() and At() recover safely into empty ImageData.
+		if w, h := NewImage(imgDataPanicBoundsImage{}).Size(); w != 0 || h != 0 {
+			t.Fatalf("imgDataPanicBoundsImage size = (%d,%d), want (0,0)", w, h)
+		}
+		if w, h := NewImage(imgDataPanicAtImage{}).Size(); w != 0 || h != 0 {
+			t.Fatalf("imgDataPanicAtImage size = (%d,%d), want (0,0)", w, h)
+		}
+		// Paletted with out-of-range palette index also recovers safely.
+		badPal := &image.Paletted{
+			Pix:     []byte{5, 0, 0, 0},
+			Stride:  2,
+			Rect:    image.Rect(0, 0, 2, 2),
+			Palette: color.Palette{color.Black},
+		}
+		if w, h := NewImage(badPal).Size(); w != 0 || h != 0 {
+			t.Fatalf("out-of-range paletted index size = (%d,%d), want (0,0)", w, h)
+		}
+	})
 }

@@ -714,6 +714,10 @@ func (a *App) finishCloseApp(firstPanic any) {
 		clear(a.postQueue)
 		a.postQueue = a.postQueue[:0]
 	}
+	if len(a.pendingImageUpdates) > 0 {
+		clear(a.pendingImageUpdates)
+		a.pendingImageUpdates = nil
+	}
 	if a.postScheduled {
 		a.postScheduled = false
 	}
@@ -811,24 +815,32 @@ func (a *App) isSameGoroutineAsCreator() bool {
 	return a.uiGID.Load() == gid
 }
 
+var goroutineIDBufPool = sync.Pool{
+	New: func() any { return new([64]byte) },
+}
+
 func currentGoroutineID() uint64 {
-	var buf [64]byte
+	buf, _ := goroutineIDBufPool.Get().(*[64]byte)
+	if buf == nil {
+		buf = new([64]byte)
+	}
 	n := runtime.Stack(buf[:], false)
 	const prefix = "goroutine "
-	if n <= len(prefix) {
-		return 0
-	}
 	var id uint64
-	for i := len(prefix); i < n; i++ {
-		c := buf[i]
-		if c == ' ' {
-			return id
+	if n > len(prefix) {
+		for i := len(prefix); i < n; i++ {
+			c := buf[i]
+			if c == ' ' {
+				break
+			}
+			if c < '0' || c > '9' {
+				id = 0
+				break
+			}
+			id = id*10 + uint64(c-'0')
 		}
-		if c < '0' || c > '9' {
-			return 0
-		}
-		id = id*10 + uint64(c-'0')
 	}
+	goroutineIDBufPool.Put(buf)
 	return id
 }
 

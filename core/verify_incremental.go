@@ -68,11 +68,11 @@ type frameOracleRun struct {
 	mainCanvasImages       *canvasImageTracker
 }
 
-func (o *frameOracleRun) deliveredImageVer(img *ImageData) (uint64, bool) {
-	if o == nil || o.mainCanvasImages == nil || img == nil {
+func (o *frameOracleRun) deliveredImageVer(buf *ImageBuffer) (uint64, bool) {
+	if o == nil || o.mainCanvasImages == nil || buf == nil {
 		return 0, false
 	}
-	entry, ok := o.mainCanvasImages.committed[img]
+	entry, ok := o.mainCanvasImages.committed[buf]
 	if !ok {
 		return 0, false
 	}
@@ -1936,10 +1936,7 @@ func compareActionCall(path string, mc, rc ActionCall) error {
 }
 
 func actionArgEqual(a, b any) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return reflect.DeepEqual(a, b)
+	return oracleValuesEqual(a, b)
 }
 
 func compareNodeCanvas(path string, mn, rn *RenderNode) error {

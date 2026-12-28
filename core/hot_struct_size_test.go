@@ -332,6 +332,18 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
 		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(ImageData{}); got != 24 {
+		t.Fatalf("sizeof(ImageData) = %d, want 24", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageData]()); got != 8 {
+		t.Fatalf("ptrdata(ImageData) = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(ImageBuffer{}); got != 32 {
+		t.Fatalf("sizeof(ImageBuffer) = %d, want 32", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageBuffer]()); got != 16 {
+		t.Fatalf("ptrdata(ImageBuffer) = %d, want 16", got)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)

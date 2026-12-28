@@ -201,6 +201,23 @@ func equalSlow[T comparable](kind cmpKind, a, b T) bool {
 	}
 }
 
+// IsComparable reports whether v can be compared with Go's == operator at
+// runtime without panicking. Static uncomparable types (including structs
+// with uncomparable blank fields and zero-length arrays of uncomparable
+// elements) return false; comparable types without interface fields return
+// true with zero reflection allocations; interface-bearing values recursively
+// inspect dynamic concrete values while skipping blank struct fields.
+func IsComparable[T any](v T) bool {
+	t := reflect.TypeFor[T]()
+	if !t.Comparable() {
+		return false
+	}
+	if !typeContainsInterface(t) {
+		return true
+	}
+	return valueDynamicallyComparable(reflect.ValueOf(v))
+}
+
 // valuesEqual compares two arbitrary values without reflect.DeepEqual,
 // treating uncomparable dynamic types as unequal without panicking and
 // comparing NaN floats as equal when all other fields match.

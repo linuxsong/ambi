@@ -991,7 +991,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 
 	t.Run("committed_canvas_dynamic_input_drift_detection", func(t *testing.T) {
 		sig := NewState(1)
-		img := NewImage(makeTestRGBA(4, 4, 1))
+		img := NewImageBuffer(makeTestRGBA(4, 4, 1))
 		paintCalls := 0
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			Width:                160,
@@ -1003,7 +1003,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 				paintCalls++
 				_ = sig.Get(p)
 				_ = p.frameTime()
-				p.DrawImage(img, Rect{X: 0, Y: 0, Width: 20, Height: 20})
+				p.DrawImageBuffer(img, Rect{X: 0, Y: 0, Width: 20, Height: 20})
 			}).Style(NewStyle().Width(80).Height(80).Build()),
 		})
 		defer hc.Close()
@@ -1184,5 +1184,216 @@ func TestPainterTextColorLiveInheritedThemeAndInactiveGuard(t *testing.T) {
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after Painter.TextColor theme switch: %v", err)
+	}
+}
+
+func TestCanvasDrawImageAndBufferContracts(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	imm := NewImageFromRGBA(makeTestRGBA(8, 8, 44))
+	buf := NewImageBuffer(makeTestRGBA(8, 8, 77))
+	immPaintCalls := 0
+	bufPaintCalls := 0
+	hcImm := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                120,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Canvas(func(p *Painter) {
+			immPaintCalls++
+			p.DrawImage(imm, Rect{Width: 30, Height: 30})
+			p.DrawImage(nil, Rect{Width: 10, Height: 10})
+			p.DrawImage(imm, Rect{Width: 10, Height: 10}, DrawImageOptions{}, DrawImageOptions{})
+			p.DrawImage(imm, Rect{Width: 10, Height: 10}, DrawImageOptions{Filter: ImageFilter(9)})
+		}).Style(NewStyle().Width(50).Height(50).Build()),
+	})
+	defer hcImm.Close()
+	hcBuf := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                120,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Canvas(func(p *Painter) {
+			bufPaintCalls++
+			p.DrawImageBuffer(buf, Rect{Width: 30, Height: 30})
+			p.DrawImageBuffer(nil, Rect{Width: 10, Height: 10})
+		}).Style(NewStyle().Width(50).Height(50).Build()),
+	})
+	defer hcBuf.Close()
+
+	// Immutable DrawImage creates zero subscriptions and does not record into committedCanvasTape.images.
+	if len(hcImm.win.pipeline.canvasImages.committed) != 0 {
+		t.Fatalf("immutable window canvasImages.committed len = %d, want 0", len(hcImm.win.pipeline.canvasImages.committed))
+	}
+	for _, rec := range hcImm.win.pipeline.committedCanvasTape {
+		if len(rec.images) != 0 {
+			t.Fatalf("immutable Canvas recorded %d image subscriptions, want 0", len(rec.images))
+		}
+	}
+	if len(hcImm.win.errLedger.entries) != 2 {
+		t.Fatalf("expected 2 ErrInvalidInput entries from DrawImage invalid opts, got %d", len(hcImm.win.errLedger.entries))
+	}
+	if len(hcBuf.win.pipeline.canvasImages.committed) != 1 || buf.subCount() != 1 {
+		t.Fatalf("ImageBuffer subscription mismatch: committed=%d subCount=%d, want 1/1", len(hcBuf.win.pipeline.canvasImages.committed), buf.subCount())
+	}
+
+	// Updating ImageBuffer triggers repaint only on hcBuf, leaving hcImm completely clean.
+	buf.Update(makeTestRGBA(8, 8, 88))
+	hcImm.Frame()
+	hcBuf.Frame()
+	if immPaintCalls != 1 {
+		t.Fatalf("immutable Canvas repainted unexpectedly: immPaintCalls=%d, want 1", immPaintCalls)
+	}
+	if bufPaintCalls != 2 {
+		t.Fatalf("ImageBuffer Canvas did not repaint after Update: bufPaintCalls=%d, want 2", bufPaintCalls)
+	}
+	if err := hcImm.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental on immutable Canvas failed: %v", err)
+	}
+	if err := hcBuf.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental on ImageBuffer Canvas failed: %v", err)
+	}
+
+	// Inactive painter calls are safe no-ops.
+	var inactive Painter
+	inactive.DrawImage(imm, Rect{Width: 10, Height: 10})
+	inactive.DrawImageBuffer(buf, Rect{Width: 10, Height: 10})
+}
+
+func TestAnimationTimePublicPrimitive(t *testing.T) {
+	t.Parallel()
+
+	// Nil interface and all 4 typed-nil FrameClock implementations return zero time cleanly.
+	if got := AnimationTime(nil); !got.IsZero() {
+		t.Fatalf("AnimationTime(nil) = %v, want zero", got)
+	}
+	var nilPainter *Painter
+	var nilCx *Cx
+	var nilPaintCtx *paintReadCtx
+	var nilVerifyCtx *verifyReadContext
+	for _, fc := range []FrameClock{nilPainter, nilCx, nilPaintCtx, nilVerifyCtx} {
+		if got := AnimationTime(fc); !got.IsZero() {
+			t.Fatalf("AnimationTime(%T(nil)) = %v, want zero", fc, got)
+		}
+	}
+
+	animate := NewState(true)
+	var gotTimes []time.Time
+	var eventTime time.Time
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                120,
+		Height:               120,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			Canvas(func(p *Painter) {
+				if animate.Get(p) {
+					gotTimes = append(gotTimes, AnimationTime(p))
+				}
+			}).Style(NewStyle().Width(60).Height(40).Build()),
+			Div().Style(NewStyle().Width(60).Height(40).Build()).OnClick(func(cx *Cx) {
+				eventTime = AnimationTime(cx)
+			}),
+		),
+	})
+	defer hc.Close()
+
+	if !hc.Animating() {
+		t.Fatal("Canvas calling AnimationTime(p) must mark window Animating()")
+	}
+	if len(gotTimes) != 1 || gotTimes[0].IsZero() {
+		t.Fatalf("unexpected initial AnimationTime samples: %v", gotTimes)
+	}
+	hc.Advance(16 * time.Millisecond)
+	hc.Frame()
+	if len(gotTimes) != 2 || !gotTimes[1].After(gotTimes[0]) {
+		t.Fatalf("AnimationTime did not advance across animated frame: %v", gotTimes)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental while animating failed: %v", err)
+	}
+
+	// Stopping AnimationTime calls transitions Animating() back to false.
+	animate.Set(false)
+	hc.Frame()
+	if hc.Animating() {
+		t.Fatal("window must stop Animating() once AnimationTime is no longer called")
+	}
+
+	// Event Cx calling AnimationTime returns a timestamp without starting continuous animation.
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 10, Y: 55}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 55}})
+	if eventTime.IsZero() {
+		t.Fatal("AnimationTime(eventCx) returned zero time")
+	}
+	if hc.Animating() {
+		t.Fatal("AnimationTime(eventCx) must not enable window Animating()")
+	}
+}
+
+func TestPainterLayoutDirectionLiveAndInactive(t *testing.T) {
+	t.Parallel()
+
+	var nilPainter *Painter
+	if got := nilPainter.LayoutDirection(); got != LayoutDirectionLeftToRight {
+		t.Fatalf("nil Painter.LayoutDirection() = %v, want LTR", got)
+	}
+	if got := (&Painter{}).LayoutDirection(); got != LayoutDirectionLeftToRight {
+		t.Fatalf("inactive Painter.LayoutDirection() = %v, want LTR", got)
+	}
+
+	var gotLTR, gotRTL, gotInvalidCTM LayoutDirection
+	var retained *Painter
+	dirState := NewState(LayoutDirectionRightToLeft)
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                160,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			Canvas(func(p *Painter) {
+				gotLTR = p.LayoutDirection()
+				retained = p
+				p.Save()
+				p.Scale(float32(math.NaN()), 1)
+				gotInvalidCTM = p.LayoutDirection()
+				p.Restore()
+			}).Style(NewStyle().Size(40).Build()),
+			Func(func(cx *Cx) Element {
+				return Div().Style(NewStyle().LayoutDirection(dirState.Get(cx)).Build()).Child(
+					Canvas(func(p *Painter) {
+						gotRTL = p.LayoutDirection()
+					}).Style(NewStyle().Size(40).Build()),
+				)
+			}),
+		),
+	})
+	defer hc.Close()
+
+	if gotLTR != LayoutDirectionLeftToRight {
+		t.Fatalf("default LayoutDirection() = %v, want LTR", gotLTR)
+	}
+	if gotRTL != LayoutDirectionRightToLeft {
+		t.Fatalf("RTL inherited LayoutDirection() = %v, want RTL", gotRTL)
+	}
+	if gotInvalidCTM != LayoutDirectionLeftToRight {
+		t.Fatalf("invalid CTM LayoutDirection() = %v, want LTR", gotInvalidCTM)
+	}
+	if retained == nil || retained.LayoutDirection() != LayoutDirectionLeftToRight {
+		t.Fatalf("stale Painter.LayoutDirection() = %v, want LTR", retained.LayoutDirection())
+	}
+
+	dirState.Set(LayoutDirectionLeftToRight)
+	hc.Frame()
+	if gotRTL != LayoutDirectionLeftToRight {
+		t.Fatalf("switched LayoutDirection() = %v, want LTR", gotRTL)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after LayoutDirection switch failed: %v", err)
 	}
 }

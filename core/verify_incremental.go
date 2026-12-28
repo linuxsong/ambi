@@ -644,6 +644,8 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
 	refTree.verifyInsets = mainTree.win.currentWindowInsets()
+	refTree.verifyMotionMode = effectiveMotionMode(mainTree.app, mainTree.win)
+	refTree.verifyMotionEpoch = effectiveMotionEpoch(mainTree.app)
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq
@@ -993,7 +995,13 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	refPipe.rootEl = rootEl
 
 	replayTape := tape.cloneForReplay()
-	vrc := &verifyReadContext{app: app, now: now}
+	vrc := &verifyReadContext{
+		app:               app,
+		now:               now,
+		motionModeVal:     refTree.verifyMotionMode,
+		motionEpochVal:    refTree.verifyMotionEpoch,
+		hasMotionSnapshot: true,
+	}
 	refPipe.oracle = &frameOracleRun{
 		tape:                   replayTape,
 		vrc:                    vrc,

@@ -658,7 +658,7 @@ func (a *App) wakeOtherWindowsWithPendingSideEffectsSafe(skip *Window) {
 		return
 	}
 	for _, win := range a.windows {
-		if win != nil && win != skip && !win.closed && win.hasPendingWindowSideEffects() {
+		if win != nil && win != skip && !win.closed && (win.hasPendingWindowSideEffects() || win.hasPendingDeferredTimerWork()) {
 			_ = callRecover(func() { win.wakeIfPendingDeferredWork() })
 		}
 	}

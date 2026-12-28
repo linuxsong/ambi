@@ -1,24 +1,62 @@
 package core
 
-// animClockState tracks active FrameClock consumers (via stillMoving) for one treeStore.
+import "time"
+
+type delayWakeRec struct {
+	reconcileAt     time.Time
+	paintAt         time.Time
+	canvasAt        time.Time
+	transitionAt    time.Time
+	scaleCooldownAt time.Time
+}
+
+func minNonZeroTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func (r delayWakeRec) earliest() time.Time {
+	t := minNonZeroTime(r.reconcileAt, r.paintAt)
+	t = minNonZeroTime(t, r.canvasAt)
+	t = minNonZeroTime(t, r.transitionAt)
+	return minNonZeroTime(t, r.scaleCooldownAt)
+}
+
+// animClockState tracks active FrameClock consumers (via stillMoving) and delay
+// wake deadlines across 5 orthogonal slots for one treeStore.
 // All fields are UI-thread exclusive and never mutated under VerifyReadOnly or verify arenas.
 type animClockState struct {
 	reconcileIDs  map[NodeID]struct{}
 	paintIDs      map[NodeID]struct{}
 	canvasIDs     map[NodeID]struct{}
+	transitionIDs map[NodeID]struct{}
+	delayWakes    map[NodeID]delayWakeRec
 	rootReconcile bool
+	rootDelayWake time.Time
 	active        bool
 }
 
 func (a *animClockState) hasAnyConsumers() bool {
-	return a.rootReconcile || len(a.reconcileIDs) > 0 || len(a.paintIDs) > 0 || len(a.canvasIDs) > 0
+	return a.rootReconcile ||
+		len(a.reconcileIDs) > 0 ||
+		len(a.paintIDs) > 0 ||
+		len(a.canvasIDs) > 0 ||
+		len(a.transitionIDs) > 0
 }
 
 func (a *animClockState) reset() {
 	clear(a.reconcileIDs)
 	clear(a.paintIDs)
 	clear(a.canvasIDs)
+	clear(a.transitionIDs)
+	clear(a.delayWakes)
 	a.rootReconcile = false
+	a.rootDelayWake = time.Time{}
 	a.active = false
 }
 
@@ -99,16 +137,26 @@ func (a *animClockState) clearNode(id NodeID) {
 	if len(a.canvasIDs) > 0 {
 		delete(a.canvasIDs, id)
 	}
+	if len(a.transitionIDs) > 0 {
+		delete(a.transitionIDs, id)
+	}
+	if len(a.delayWakes) > 0 {
+		delete(a.delayWakes, id)
+	}
+}
+
+func (t *treeStore) isLiveAnimTree() bool {
+	return t != nil && !t.arena.isVerifyArena && !t.app.isVerifyReadOnly()
 }
 
 func (t *treeStore) canTrackAnim() bool {
-	return t != nil && !t.arena.isVerifyArena && !t.app.isVerifyReadOnly()
+	return t.isLiveAnimTree()
 }
 
 // markAnimationConsumersDirty invalidates every live FrameClock consumer recorded
 // on t so the upcoming frame re-evaluates them at the new pipeline frame time.
 func (t *treeStore) markAnimationConsumersDirty() {
-	if !t.canTrackAnim() {
+	if !t.isLiveAnimTree() {
 		return
 	}
 	a := &t.anim
@@ -147,6 +195,165 @@ func (t *treeStore) markAnimationConsumersDirty() {
 		n.cold.canvas.sub.state = computedDirty
 		t.markDirty(n, dirtyPaint)
 	}
+	for id := range a.transitionIDs {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			delete(a.transitionIDs, id)
+			continue
+		}
+		t.markDirty(n, dirtyStyle)
+	}
+}
+
+func (t *treeStore) markAllAnimAndDelayConsumersDirty() {
+	if !t.isLiveAnimTree() {
+		return
+	}
+	t.markAnimationConsumersDirty()
+	a := &t.anim
+	if !a.rootDelayWake.IsZero() {
+		if t.rootSub != nil {
+			t.rootSub.state = computedDirty
+		}
+		t.fullDirtySeq++
+	}
+	for id, rec := range a.delayWakes {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			delete(a.delayWakes, id)
+			continue
+		}
+		t.markDelayWakeRecDirty(n, rec)
+	}
+}
+
+func (t *treeStore) markDelayWakeRecDirty(n *RenderNode, rec delayWakeRec) {
+	if !rec.reconcileAt.IsZero() {
+		if n.cold != nil && n.cold.buildSub != nil {
+			n.cold.buildSub.state = computedDirty
+		}
+		t.markDirty(n, dirtyReconcile)
+	}
+	if !rec.paintAt.IsZero() {
+		if sub := n.paintSubscriber(); sub != nil {
+			sub.state = computedDirty
+		}
+		t.markDirty(n, dirtyStyle)
+	}
+	if !rec.canvasAt.IsZero() {
+		if n.cold != nil && n.cold.canvas != nil && n.cold.canvas.sub != nil {
+			n.cold.canvas.sub.state = computedDirty
+		}
+		t.markDirty(n, dirtyPaint)
+	}
+	if !rec.transitionAt.IsZero() {
+		t.markDirty(n, dirtyStyle)
+	}
+	if !rec.scaleCooldownAt.IsZero() {
+		t.markDirty(n, dirtyStyle|dirtyPaint)
+	}
+}
+
+// earliestVisibleDelayWake returns the earliest delay wake time across all
+// visible nodes (including already-expired entries <= now so they are never dropped).
+func (t *treeStore) earliestVisibleDelayWake() time.Time {
+	if !t.isLiveAnimTree() {
+		return time.Time{}
+	}
+	a := &t.anim
+	var earliest time.Time
+	if !a.rootDelayWake.IsZero() {
+		if root := t.rootNode(); root != nil && root.flags&flagHidden == 0 {
+			earliest = a.rootDelayWake
+		}
+	}
+	for id, rec := range a.delayWakes {
+		if !isNodeAnimVisible(t.arena.resolve(id)) {
+			continue
+		}
+		earliest = minNonZeroTime(earliest, rec.earliest())
+	}
+	return earliest
+}
+
+// flushDueDelayWakes clears due (<= now) visible delay wake slots and marks
+// their owning nodes dirty for the upcoming frame.
+func (t *treeStore) flushDueDelayWakes(now time.Time) bool {
+	if !t.isLiveAnimTree() {
+		return false
+	}
+	a := &t.anim
+	fired := false
+	if !a.rootDelayWake.IsZero() && !a.rootDelayWake.After(now) {
+		if root := t.rootNode(); root != nil && root.flags&flagHidden == 0 {
+			a.rootDelayWake = time.Time{}
+			if t.rootSub != nil {
+				t.rootSub.state = computedDirty
+			}
+			t.fullDirtySeq++
+			fired = true
+		}
+	}
+	for id, rec := range a.delayWakes {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			delete(a.delayWakes, id)
+			continue
+		}
+		if !isNodeAnimVisible(n) {
+			continue
+		}
+		nextRec, nodeFired := t.flushDueNodeDelayWake(n, rec, now)
+		if !nodeFired {
+			continue
+		}
+		fired = true
+		if nextRec.earliest().IsZero() {
+			delete(a.delayWakes, id)
+		} else {
+			a.delayWakes[id] = nextRec
+		}
+	}
+	return fired
+}
+
+func (t *treeStore) flushDueNodeDelayWake(n *RenderNode, rec delayWakeRec, now time.Time) (delayWakeRec, bool) {
+	fired := false
+	if !rec.reconcileAt.IsZero() && !rec.reconcileAt.After(now) {
+		rec.reconcileAt = time.Time{}
+		if n.cold != nil && n.cold.buildSub != nil {
+			n.cold.buildSub.state = computedDirty
+		}
+		t.markDirty(n, dirtyReconcile)
+		fired = true
+	}
+	if !rec.paintAt.IsZero() && !rec.paintAt.After(now) {
+		rec.paintAt = time.Time{}
+		if sub := n.paintSubscriber(); sub != nil {
+			sub.state = computedDirty
+		}
+		t.markDirty(n, dirtyStyle)
+		fired = true
+	}
+	if !rec.canvasAt.IsZero() && !rec.canvasAt.After(now) {
+		rec.canvasAt = time.Time{}
+		if n.cold != nil && n.cold.canvas != nil && n.cold.canvas.sub != nil {
+			n.cold.canvas.sub.state = computedDirty
+		}
+		t.markDirty(n, dirtyPaint)
+		fired = true
+	}
+	if !rec.transitionAt.IsZero() && !rec.transitionAt.After(now) {
+		rec.transitionAt = time.Time{}
+		t.markDirty(n, dirtyStyle)
+		fired = true
+	}
+	if !rec.scaleCooldownAt.IsZero() && !rec.scaleCooldownAt.After(now) {
+		rec.scaleCooldownAt = time.Time{}
+		t.markDirty(n, dirtyStyle|dirtyPaint)
+		fired = true
+	}
+	return rec, fired
 }
 
 func isNodeAnimVisible(n *RenderNode) bool {
@@ -156,7 +363,7 @@ func isNodeAnimVisible(n *RenderNode) bool {
 // reconcileAnimatingState recomputes treeStore.anim.active strictly read-only
 // without mutating dirty flags or allocating memory.
 func (t *treeStore) reconcileAnimatingState(root *RenderNode) {
-	if !t.canTrackAnim() {
+	if !t.isLiveAnimTree() {
 		return
 	}
 	a := &t.anim
@@ -177,6 +384,12 @@ func (t *treeStore) reconcileAnimatingState(root *RenderNode) {
 		}
 	}
 	for id := range a.canvasIDs {
+		if isNodeAnimVisible(t.arena.resolve(id)) {
+			a.active = true
+			return
+		}
+	}
+	for id := range a.transitionIDs {
 		if isNodeAnimVisible(t.arena.resolve(id)) {
 			a.active = true
 			return

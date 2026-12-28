@@ -104,6 +104,7 @@ func (w *Window) hide() {
 	w.hidden = true
 	w.hideGen++
 	w.bumpActiveEditPasteEpoch()
+	w.cancelAnimDelayWake()
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		if wasVisibleActive {
@@ -129,9 +130,11 @@ func (w *Window) show() {
 	}
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
-	if w.animating() {
-		w.wakeIfNeedsNextFrame()
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.isLiveAnimTree() {
+		w.pipeline.tree.flushDueDelayWakes(w.currentNow())
 	}
+	w.syncDelayWakeTimer()
+	w.wakeIfNeedsNextFrame()
 }
 
 func (w *Window) setActive(active bool) {
@@ -1347,7 +1350,7 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
+	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueOrPendingTimerWork()
 }
 
 func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimitMask, framesLeft *int) (aborted bool) {
@@ -1577,7 +1580,7 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 	}
 	target := pipe.now.Add(d)
 	remaining := defaultAdvanceTimerBudgets()
-	if hc.hasPendingWorkIgnoringTimers() {
+	if hc.hasPendingWorkIgnoringTimers() || win.hasPendingDeferredTimerWork() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
 		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
 			return
@@ -1593,7 +1596,11 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 			stepAt = pipe.now
 		}
 		pipe.now = stepAt
-		if hitMask := win.drainDueTimers(stepAt, &remaining); hitMask != 0 {
+		hitMask := win.drainPendingDeferredTimerWork(stepAt, &remaining)
+		if hitMask == 0 && !hc.isClosed() && win.app.isAlive() && win.hasDueTimersNow() {
+			hitMask = win.drainDueTimers(stepAt, &remaining)
+		}
+		if hitMask != 0 {
 			if !hc.isClosed() {
 				framesLeft := maxHeadlessSettleFrames
 				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)

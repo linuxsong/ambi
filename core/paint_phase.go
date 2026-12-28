@@ -268,6 +268,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			p.flushPostFrameReconcileDirty()
 		}
 	}()
 	root := p.tree.rootNode()
@@ -312,8 +313,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
-		if p.tree.canTrackAnim() {
+		p.flushPostFrameReconcileDirty()
+		if p.tree.isLiveAnimTree() {
 			p.tree.reconcileAnimatingState(root)
+			if p.win != nil {
+				p.win.syncDelayWakeTimer()
+			}
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true

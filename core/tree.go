@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -31,7 +33,65 @@ type nodeSubscriber struct {
 	nextReads readRecorder
 }
 
+type postFrameReconcileEntry struct {
+	nodeID NodeID
+	dirty  bool
+}
+
+func (t *treeStore) enqueuePostFrameReconcileDirty(nodeID NodeID, dirty bool) {
+	if t == nil || nodeID == 0 || t.arena.isVerifyArena || t.app.isVerifyReadOnly() {
+		return
+	}
+	for i := range t.postFrameReconcileDirty {
+		if t.postFrameReconcileDirty[i].nodeID == nodeID {
+			if dirty {
+				t.postFrameReconcileDirty[i].dirty = true
+			}
+			return
+		}
+	}
+	t.postFrameReconcileDirty = append(t.postFrameReconcileDirty, postFrameReconcileEntry{
+		nodeID: nodeID,
+		dirty:  dirty,
+	})
+}
+
+func (p *framePipeline) flushPostFrameReconcileDirty() {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return
+	}
+	t := p.tree
+	if t.postFrameRootDirty {
+		t.postFrameRootDirty = false
+		if t.rootSub != nil && t.rootSub.state != computedClean {
+			t.fullDirtySeq++
+		}
+	}
+	if len(t.postFrameReconcileDirty) == 0 {
+		return
+	}
+	for _, e := range t.postFrameReconcileDirty {
+		target := t.arena.resolve(e.nodeID)
+		if target == nil || target.flags&flagDead != 0 {
+			continue
+		}
+		if target.cold != nil && target.cold.buildSub != nil && target.cold.buildSub.state == computedClean {
+			continue
+		}
+		flag := subDirtyReconcile
+		if e.dirty {
+			flag = dirtyReconcile
+		}
+		t.markDirty(target, flag)
+	}
+	clear(t.postFrameReconcileDirty)
+	t.postFrameReconcileDirty = t.postFrameReconcileDirty[:0]
+}
+
 func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
+	if s.recording {
+		return
+	}
 	if dirty {
 		s.state = computedDirty
 	} else if s.state == computedClean {
@@ -40,11 +100,24 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	if s.tree == nil {
 		return
 	}
+	inBuild := s.tree.app != nil && s.tree.app.effectivePhase() == phaseBuild
 	if s.isRoot {
+		if inBuild && s.tree.app.motion.declarativeNotifyDepth > 0 {
+			if dirty {
+				s.tree.postFrameRootDirty = true
+			}
+			return
+		}
 		if dirty {
 			s.tree.fullDirtySeq++
 		}
 		return
+	}
+	if s.kind == subReconcile && inBuild {
+		s.tree.enqueuePostFrameReconcileDirty(s.nodeID, dirty)
+		if s.tree.app.motion.declarativeNotifyDepth > 0 {
+			return
+		}
 	}
 	target := s.tree.arena.resolve(s.nodeID)
 	if target == nil {
@@ -91,6 +164,7 @@ func (s *nodeSubscriber) beginRecord() *readRecorder {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 	s.recording = true
 	return &s.nextReads
 }
@@ -121,7 +195,7 @@ func (s *nodeSubscriber) commitRecord() {
 		if s.nextReads.index != nil {
 			clear(s.nextReads.index)
 		}
-		s.state = computedClean
+		s.finishCommitDeps(s.deps)
 		return
 	}
 	for _, oldRec := range old {
@@ -140,7 +214,52 @@ func (s *nodeSubscriber) commitRecord() {
 	if s.nextReads.index != nil {
 		clear(s.nextReads.index)
 	}
-	s.state = computedClean
+	s.finishCommitDeps(s.deps)
+}
+
+func isColdComputedInitialEval(rec depRecord) bool {
+	if rec.version != 0 || rec.dep.depIsStale() {
+		return false
+	}
+	_, ok := rec.dep.(*computedCore)
+	return ok
+}
+
+func (s *nodeSubscriber) finishCommitDeps(recorded []depRecord) {
+	staleDirty := false
+	staleCheck := false
+	for _, rec := range recorded {
+		if rec.dep.depVersion() != rec.version && !isColdComputedInitialEval(rec) {
+			staleDirty = true
+			break
+		}
+		if rec.dep.depIsStale() {
+			staleCheck = true
+		}
+	}
+	if !staleDirty && !staleCheck {
+		s.state = computedClean
+		return
+	}
+	if staleDirty {
+		s.state = computedDirty
+	} else {
+		s.state = computedCheck
+	}
+	if s.tree == nil || s.tree.arena.isVerifyArena || s.tree.app.isVerifyReadOnly() {
+		return
+	}
+	if s.isRoot {
+		if staleDirty {
+			s.tree.postFrameRootDirty = true
+		}
+		return
+	}
+	if s.kind == subReconcile {
+		s.tree.enqueuePostFrameReconcileDirty(s.nodeID, staleDirty)
+		return
+	}
+	s.onInvalidate(nil, staleDirty)
 }
 
 // commitRecordMergeOnPanic preserves all existing subscriptions while merging
@@ -166,6 +285,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 			s.deps = append(s.deps, newRec)
 		}
 	}
+	s.finishCommitDeps(next)
 	clear(next)
 	s.nextReads.reads = next[:0]
 	if s.nextReads.index != nil {
@@ -173,7 +293,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
-	s.state = computedClean
+	s.nextReads.delayWakeAt = time.Time{}
 }
 
 func (s *nodeSubscriber) abortRecord() {
@@ -188,6 +308,7 @@ func (s *nodeSubscriber) abortRecord() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 }
 
 func (s *nodeSubscriber) clearDeps() {
@@ -201,6 +322,7 @@ func (s *nodeSubscriber) clearDeps() {
 	s.nextReads.index = nil
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 	s.recording = false
 	s.state = computedDirty
 }
@@ -693,46 +815,50 @@ type textFieldHostEntry struct {
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app                  *App
-	win                  *Window
-	arena                nodeArena
-	layout               *layout.Tree
-	root                 NodeID
-	rootSub              *nodeSubscriber
-	globalKeys           map[scopedGlobalKey]NodeID
-	overlays             []NodeID
-	overlayHostCount     int
-	nextOverlayOpenSeq   uint64
-	activeModalID        NodeID
-	refs                 map[*Ref]NodeID
-	scrollControllers    map[*ScrollController]NodeID
-	textFieldHosts       map[*TextFieldState]textFieldHostEntry
-	overflowRowIDs       []NodeID
-	overflowStates       map[*OverflowState]NodeID
-	overflowSlotScratch  []overflowSlotMeta
-	editableNodeCount    int
-	textLinkCount        int
-	editableNeedsResolve bool
-	presentedScale       float32
-	verifyWindowActive   bool
-	verifySourceTree     *treeStore
-	verifyMainToRef      map[NodeID]NodeID
-	verifyFocusVisible   bool
-	verifyInsets         WindowInsets
-	ids                  idIndex
-	sem                  semExportState
-	observers            observerTreeState
-	themeDep             *sourceCore
-	layoutDirDep         *sourceCore
-	defaultEnvDeps       map[uint32]*sourceCore
-	nodeErrors           []error
-	fullDirtySeq         uint64
-	windowDir            LayoutDirection
-	allowDuplicateIDs    bool
-	actionsDirty         bool
-	anim                 animClockState
-	leafMeasureHook      func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode      func(*scene.Scene, *RenderNode)
+	app                     *App
+	win                     *Window
+	arena                   nodeArena
+	layout                  *layout.Tree
+	root                    NodeID
+	rootSub                 *nodeSubscriber
+	globalKeys              map[scopedGlobalKey]NodeID
+	overlays                []NodeID
+	overlayHostCount        int
+	nextOverlayOpenSeq      uint64
+	activeModalID           NodeID
+	refs                    map[*Ref]NodeID
+	scrollControllers       map[*ScrollController]NodeID
+	textFieldHosts          map[*TextFieldState]textFieldHostEntry
+	overflowRowIDs          []NodeID
+	overflowStates          map[*OverflowState]NodeID
+	overflowSlotScratch     []overflowSlotMeta
+	editableNodeCount       int
+	textLinkCount           int
+	editableNeedsResolve    bool
+	presentedScale          float32
+	verifyWindowActive      bool
+	verifySourceTree        *treeStore
+	verifyMainToRef         map[NodeID]NodeID
+	verifyFocusVisible      bool
+	verifyInsets            WindowInsets
+	verifyMotionMode        platform.MotionMode
+	verifyMotionEpoch       motionEpochState
+	postFrameReconcileDirty []postFrameReconcileEntry
+	postFrameRootDirty      bool
+	ids                     idIndex
+	sem                     semExportState
+	observers               observerTreeState
+	themeDep                *sourceCore
+	layoutDirDep            *sourceCore
+	defaultEnvDeps          map[uint32]*sourceCore
+	nodeErrors              []error
+	fullDirtySeq            uint64
+	windowDir               LayoutDirection
+	allowDuplicateIDs       bool
+	actionsDirty            bool
+	anim                    animClockState
+	leafMeasureHook         func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode         func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {

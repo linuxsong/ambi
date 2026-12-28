@@ -525,9 +525,12 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
+	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueOrPendingTimerWork() {
 		limitNow = p.win.currentNow()
-		hitMask = p.win.drainDueTimers(limitNow, budgets)
+		hitMask = p.win.drainPendingDeferredTimerWork(limitNow, budgets)
+		if hitMask == 0 && !p.win.closed && app.isAlive() && p.win.hasDueTimersNow() {
+			hitMask = p.win.drainDueTimers(limitNow, budgets)
+		}
 		drained := p.win.drainAppWork()
 		if app != nil {
 			app.flushOverflowStateWakes()
@@ -648,6 +651,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.tree.pruneOrphanObservers()
 			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
+			p.flushPostFrameReconcileDirty()
 		}
 	}()
 	root := p.tree.rootNode()
@@ -685,8 +689,12 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
-		if p.tree.canTrackAnim() {
+		p.flushPostFrameReconcileDirty()
+		if p.tree.isLiveAnimTree() {
 			p.tree.reconcileAnimatingState(root)
+			if p.win != nil {
+				p.win.syncDelayWakeTimer()
+			}
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true

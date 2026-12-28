@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/paint"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -528,6 +529,9 @@ type canvasSceneRecording struct {
 	deps        []depRecord
 	images      []recordedImageVer
 	now         time.Time
+	delayWakeAt time.Time
+	motionMode  platform.MotionMode
+	motionEpoch motionEpochState
 	stillMoving bool
 	panicVal    any
 }
@@ -567,25 +571,27 @@ type canvasCold struct {
 // pixels with the origin at the element's top-left border-box corner.
 // Painter implements ReadContext and FrameClock only while its paint callback is active.
 type Painter struct {
-	pipe          *framePipeline
-	sc            *scene.Scene
-	win           *Window
-	tree          *treeStore
-	app           *App
-	node          *RenderNode
-	readTarget    *readRecorder
-	theme         *Theme
-	rec           *canvasSceneRecording
-	now           time.Time
-	opacity       float32
-	scale         float32
-	origX         float64
-	origY         float64
-	ctm           affine2D
-	stackInline   [inlineTransformDepth]affine2D
-	stackOverflow []affine2D
-	stackLen      int
-	clipPolys     [][]paint.Pt
+	pipe           *framePipeline
+	sc             *scene.Scene
+	win            *Window
+	tree           *treeStore
+	app            *App
+	node           *RenderNode
+	readTarget     *readRecorder
+	theme          *Theme
+	rec            *canvasSceneRecording
+	now            time.Time
+	motionModeVal  platform.MotionMode
+	motionEpochVal motionEpochState
+	opacity        float32
+	scale          float32
+	origX          float64
+	origY          float64
+	ctm            affine2D
+	stackInline    [inlineTransformDepth]affine2D
+	stackOverflow  []affine2D
+	stackLen       int
+	clipPolys      [][]paint.Pt
 }
 
 var (
@@ -628,6 +634,30 @@ func (p *Painter) stillMoving() {
 	if p.rec != nil {
 		p.rec.now = p.now
 	}
+}
+
+func (p *Painter) wakeAt(at time.Time) {
+	if p == nil || !p.live() || p.readTarget == nil || p.app == nil || p.app.isVerifyReadOnly() || at.IsZero() {
+		return
+	}
+	p.readTarget.recordWakeAt(at)
+	if p.rec != nil {
+		p.rec.delayWakeAt = minNonZeroTime(p.rec.delayWakeAt, at)
+	}
+}
+
+func (p *Painter) motionMode() platform.MotionMode {
+	if !p.live() {
+		return platform.MotionFull
+	}
+	return p.motionModeVal
+}
+
+func (p *Painter) motionEpoch() motionEpochState {
+	if !p.live() {
+		return motionEpochState{}
+	}
+	return p.motionEpochVal
 }
 
 // Size returns the element's logical border-box size, or Size{} when p is not
@@ -2813,9 +2843,16 @@ func (p *framePipeline) executeCanvasPaint(
 	rec := cc.sub.beginRecord()
 	var sceneRec *canvasSceneRecording
 	var nodePath string
+	curMode := p.effectiveMotionMode()
+	curEpoch := p.effectiveMotionEpoch()
 	if p.verifyIncremental && p.oracle != nil && p.oracle.tape != nil && !p.oracle.tape.replayOnly {
 		sig := makeCanvasPaintInputSig(n, sc.CurrentClip(), prevXF, cc.textStyle, effScale, th)
-		sceneRec = &canvasSceneRecording{inputSig: sig, now: p.now}
+		sceneRec = &canvasSceneRecording{
+			inputSig:    sig,
+			now:         p.now,
+			motionMode:  curMode,
+			motionEpoch: curEpoch,
+		}
 		nodePath = canonicalPathOfNode(n)
 	}
 
@@ -2830,6 +2867,8 @@ func (p *framePipeline) executeCanvasPaint(
 	painter.theme = th
 	painter.rec = sceneRec
 	painter.now = p.now
+	painter.motionModeVal = curMode
+	painter.motionEpochVal = curEpoch
 	painter.opacity = 1
 	painter.scale = effScale
 	painter.origX = float64(n.bounds.X)*float64(effScale) + float64(prevXF.X)
@@ -2887,6 +2926,8 @@ func (p *Painter) resetAfterPaint() {
 	p.theme = nil
 	p.rec = nil
 	p.now = time.Time{}
+	p.motionModeVal = 0
+	p.motionEpochVal = motionEpochState{}
 	p.opacity = 0
 	p.scale = 0
 	p.origX = 0
@@ -2953,6 +2994,15 @@ func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *can
 	}
 	if rec.stillMoving && !p.now.Equal(rec.now) {
 		panic(mismatchf("committed canvas %q frame clock drifted: recorded=%v current=%v", path, rec.now, p.now))
+	}
+	if !rec.delayWakeAt.IsZero() && !p.now.Before(rec.delayWakeAt) {
+		panic(mismatchf("committed canvas %q delay wake reached: wakeAt=%v current=%v", path, rec.delayWakeAt, p.now))
+	}
+	if rec.motionMode != p.effectiveMotionMode() {
+		panic(mismatchf("committed canvas %q motion mode drifted: recorded=%v current=%v", path, rec.motionMode, p.effectiveMotionMode()))
+	}
+	if rec.motionEpoch != p.effectiveMotionEpoch() {
+		panic(mismatchf("committed canvas %q motion epoch drifted: recorded=%+v current=%+v", path, rec.motionEpoch, p.effectiveMotionEpoch()))
 	}
 }
 

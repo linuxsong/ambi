@@ -152,10 +152,18 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 				ControlSizeInherit, ControlSizeCompact, ControlSizeRegular, ControlSizeLarge)
 		}
 		if internalTimerScrollbar != 0 || internalTimerMotion != 1 || internalTimerEdgeScroll != 2 ||
-			internalTimerCaretBlink != 3 || internalTimerTextSelect != 4 {
-			t.Fatalf("internalTimerKind enum drift: %d %d %d %d %d",
+			internalTimerCaretBlink != 3 || internalTimerTextSelect != 4 || internalTimerAnimSettle != 5 {
+			t.Fatalf("internalTimerKind enum drift: %d %d %d %d %d %d",
 				internalTimerScrollbar, internalTimerMotion, internalTimerEdgeScroll,
-				internalTimerCaretBlink, internalTimerTextSelect)
+				internalTimerCaretBlink, internalTimerTextSelect, internalTimerAnimSettle)
+		}
+		if internalTimerMetaColorNonLoop != 1<<0 || internalTimerMetaAnimDelayWake != 1<<1 {
+			t.Fatalf("internalTimerMeta drift: color=%#x delay=%#x", internalTimerMetaColorNonLoop, internalTimerMetaAnimDelayWake)
+		}
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			if got := unsafe.Sizeof(internalTimerEntry{}); got != 72 {
+				t.Fatalf("sizeof(internalTimerEntry) = %d, want 72", got)
+			}
 		}
 		if timerLimitUser != 1<<0 || timerLimitInternal != 1<<1 || timerLimitUser&timerLimitInternal != 0 {
 			t.Fatalf("timerLimitMask drift: user=%#x internal=%#x", timerLimitUser, timerLimitInternal)

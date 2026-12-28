@@ -1,0 +1,856 @@
+package core
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func newAnimManualHeadless(t *testing.T, root Element, verify bool) *headlessCore {
+	t.Helper()
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 root,
+		Width:                320,
+		Height:               200,
+		ManualClock:          true,
+		VerifyIncremental:    verify,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hc.Close)
+	return hc
+}
+
+func TestBuildCrossSiblingReadAfterWriteAndFinishCommitDeps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("write_before_read_zero_extra_frames", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		builds := 0
+		var seen float32
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if !IsVerifyReadOnly(cx) {
+				builds++
+			}
+			anim.AnimateTo(cx, 10, Timing{}.Duration(0))
+			seen = anim.Value(cx)
+			return Div()
+		}), true)
+		hc.Settle()
+		if builds != 1 || hc.Counters().Renders != 1 || seen != 10 {
+			t.Fatalf("write-before-read: builds=%d renders=%d seen=%v, want 1 / 1 / 10", builds, hc.Counters().Renders, seen)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("same_component_read_then_write_converges_next_frame", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		trigger := NewState(false)
+		var lastSeen float32
+		builds := 0
+		hc := newAnimManualHeadless(t, Div(Func(func(cx *Cx) Element {
+			builds++
+			lastSeen = anim.Value(cx)
+			if trigger.Get(cx) {
+				anim.AnimateTo(cx, 42, Timing{}.Duration(0))
+			}
+			return Div()
+		})), false)
+		hc.Settle()
+		if lastSeen != 0 || builds != 1 {
+			t.Fatalf("initial: builds=%d seen=%v", builds, lastSeen)
+		}
+		trigger.Set(true)
+		hc.Settle()
+		if lastSeen != 42 || builds != 3 {
+			t.Fatalf("same-component read-after-write: builds=%d seen=%v, want 3 / 42", builds, lastSeen)
+		}
+	})
+
+	t.Run("nested_and_cross_sibling_read_after_write_and_computed_check_clean", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		trigger := NewState(false)
+		sibAReads := 0
+		var sibASeen float32
+		parentSeen := float32(-1)
+		// Computed always returns 0 (parity of int(v)%1) to exercise Check->Clean.
+		constComp := NewComputed(func(rc ReadContext) int {
+			_ = anim.Target()
+			return 0
+		})
+		// Computed depending on anim via State mirror or direct Animated dependency via Check->Clean:
+		// Use a real Computed reading State triggered by sibling write, plus direct Animated cross-sibling.
+		_ = constComp
+		parityBuilds := 0
+		parityState := NewState(0)
+		parityComp := NewComputed(func(rc ReadContext) int { return parityState.Get(rc) % 2 })
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			parentSeen = anim.Value(cx)
+			return Column(
+				Func(func(cx *Cx) Element {
+					sibAReads++
+					sibASeen = anim.Value(cx)
+					return Div()
+				}),
+				Func(func(cx *Cx) Element {
+					parityBuilds++
+					_ = parityComp.Get(cx)
+					return Div()
+				}),
+				Func(func(cx *Cx) Element {
+					if trigger.Get(cx) {
+						anim.AnimateTo(cx, 77, Timing{}.Duration(0))
+					}
+					return Div()
+				}),
+			)
+		}), false)
+		hc.Settle()
+		if sibASeen != 0 || parentSeen != 0 {
+			t.Fatalf("initial: parent=%v sibA=%v", parentSeen, sibASeen)
+		}
+		parityBefore := parityBuilds
+		parityState.Set(2) // same parity => Check -> Clean (no rebuild)
+		hc.Settle()
+		if parityBuilds != parityBefore {
+			t.Fatalf("Computed Check->Clean unexpectedly rebuilt: %d -> %d", parityBefore, parityBuilds)
+		}
+		trigger.Set(true)
+		hc.Settle()
+		if sibASeen != 77 || parentSeen != 77 || sibAReads < 2 {
+			t.Fatalf("cross-sibling/nested convergence failed: parent=%v sibA=%v sibAReads=%d", parentSeen, sibASeen, sibAReads)
+		}
+	})
+
+	t.Run("commit_record_and_merge_on_panic_hit_dep_is_stale_and_abort_dual_branch", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		tree := newTreeStore(app)
+		src := NewState(1)
+		comp := NewComputed(func(rc ReadContext) int { return src.Get(rc) * 10 })
+		cx := tree.baseCx()
+		// Prime Computed cleanly (version=1).
+		if got := comp.Get(cx); got != 10 {
+			t.Fatalf("comp = %d, want 10", got)
+		}
+
+		// 1. commitRecord hits depIsStale() when cold/hot Computed is invalidated mid-record.
+		sub1 := &nodeSubscriber{tree: tree, nodeID: 0, kind: subReconcile, isRoot: true}
+		rec1 := sub1.beginRecord()
+		cx1 := *cx
+		cx1.readTarget = rec1
+		_ = comp.Get(&cx1)
+		src.Set(2) // comp becomes stale (depIsStale() == true) while version stays 1
+		sub1.commitRecord()
+		if sub1.state != computedCheck {
+			t.Fatalf("commitRecord with stale Computed: state=%v, want computedCheck", sub1.state)
+		}
+		sub1.clearDeps()
+
+		// 2. commitRecordMergeOnPanic hits depIsStale() on newly recorded dep.
+		if got := comp.Get(cx); got != 20 {
+			t.Fatalf("comp = %d, want 20", got)
+		}
+		sub2 := &nodeSubscriber{tree: tree, nodeID: 0, kind: subReconcile, isRoot: true}
+		rec2 := sub2.beginRecord()
+		cx2 := *cx
+		cx2.readTarget = rec2
+		_ = comp.Get(&cx2)
+		src.Set(3) // comp becomes stale mid-record before catchable panic
+		sub2.commitRecordMergeOnPanic()
+		if sub2.state != computedCheck {
+			t.Fatalf("commitRecordMergeOnPanic with stale Computed: state=%v, want computedCheck", sub2.state)
+		}
+		sub2.clearDeps()
+
+		// 3. abortRecord covers both recording==false and recording==true branches.
+		sub3 := &nodeSubscriber{tree: tree, kind: subReconcile}
+		sub3.abortRecord() // recording == false no-op
+		rec3 := sub3.beginRecord()
+		rec3.recordWakeAt(time.Unix(100, 0))
+		sub3.abortRecord() // recording == true clears delayWakeAt
+		if sub3.recording || !sub3.nextReads.delayWakeAt.IsZero() {
+			t.Fatalf("abortRecord failed to clear state: recording=%v wakeAt=%v", sub3.recording, sub3.nextReads.delayWakeAt)
+		}
+	})
+}
+
+func TestAnimatedZeroValueGuardsAndOnSettledPhase(t *testing.T) {
+	t.Parallel()
+
+	t.Run("zero_value_early_exit_color_and_set", func(t *testing.T) {
+		t.Parallel()
+		var af Animated[float32]
+		var ac Animated[Color]
+		settledF, settledC := 0, 0
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			// Zero-value same-target early exit for float32 and Color.
+			af.AnimateTo(cx, 0, Timing{}.Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settledF++ })
+			ac.AnimateTo(cx, Color{}, Timing{}.Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settledC++ })
+			return Div()
+		}), true)
+		hc.Settle()
+		hc.Advance(300 * time.Millisecond)
+		if settledF != 0 || settledC != 0 {
+			t.Fatalf("zero-value same-target early exit must not arm OnSettled: f=%d c=%d", settledF, settledC)
+		}
+
+		// Set then same-target AnimateTo also early-exits cleanly.
+		af.Set(5)
+		hc.win.Run(func(cx *Cx) {
+			af.AnimateTo(cx, 5, Timing{}.Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settledF++ })
+		})
+		hc.Advance(300 * time.Millisecond)
+		if settledF != 0 || af.Target() != 5 {
+			t.Fatalf("Set + same-target AnimateTo: settled=%d target=%v", settledF, af.Target())
+		}
+	})
+
+	t.Run("first_write_target_and_set_restarts_loop", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		restarted := 0
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			restarted++
+			a.Loop(cx, Timing{}.Ease(Linear).Duration(100*time.Millisecond), 0, 10)
+			_ = a.Value(cx)
+			return Div()
+		}), false)
+		hc.Settle()
+		if !a.loop || a.Target() != 0 {
+			t.Fatalf("expected active loop at target 0, got loop=%v target=%v", a.loop, a.Target())
+		}
+		before := restarted
+		a.Set(3) // Clears full state and notifies subscribers -> restarts Loop on next Build.
+		hc.Settle()
+		if restarted <= before || !a.loop {
+			t.Fatalf("Set did not notify/restart Loop: renders %d->%d loop=%v", before, restarted, a.loop)
+		}
+	})
+
+	t.Run("delayed_spring_zero_v0_and_non_finite_ignored", func(t *testing.T) {
+		t.Parallel()
+		var af Animated[float32]
+		var ap Animated[Point]
+		var as Animated[Size]
+		var ac Animated[Color]
+		var ar Animated[Rect]
+		nan := float32(math.NaN())
+		inf := float32(math.Inf(1))
+
+		hc := newAnimManualHeadless(t, Div(), false)
+		hc.Settle()
+		hc.win.Run(func(cx *Cx) {
+			af.AnimateTo(cx, 100, Timing{}.Duration(200*time.Millisecond).Ease(Linear))
+		})
+		hc.Advance(50 * time.Millisecond)
+		hc.win.Run(func(cx *Cx) {
+			// Retarget with positive delay and critical spring -> v0 must be 0 (no forward overshoot past start).
+			af.AnimateTo(cx, 0, Timing{}.Duration(200*time.Millisecond).Delay(50*time.Millisecond).Ease(SpringBounce(0)))
+			if af.ch.v0 != (vec4{}) {
+				t.Fatalf("delayed spring v0 = %+v, want zero", af.ch.v0)
+			}
+			// Non-finite values ignored across all 5 generic types.
+			af.AnimateTo(cx, nan, Timing{}.Duration(100*time.Millisecond))
+			af.AnimateTo(cx, inf, Timing{}.Duration(100*time.Millisecond))
+			ap.AnimateTo(cx, Point{X: nan, Y: 1}, Timing{}.Duration(100*time.Millisecond))
+			as.AnimateTo(cx, Size{Width: 1, Height: inf}, Timing{}.Duration(100*time.Millisecond))
+			ac.AnimateTo(cx, Color{r: nan, a: 1}, Timing{}.Duration(100*time.Millisecond))
+			ar.AnimateTo(cx, Rect{X: 1, Y: 2, Width: nan, Height: 4}, Timing{}.Duration(100*time.Millisecond))
+			af.Keyframes(cx, Timing{}.Duration(100*time.Millisecond), 0, nan)
+			af.Loop(cx, Timing{}.Duration(100*time.Millisecond), 0, inf)
+		})
+		if af.Target() != 0 || ap.Target() != (Point{}) || as.Target() != (Size{}) || ac.Target() != (Color{}) || ar.Target() != (Rect{}) {
+			t.Fatal("non-finite values must be ignored across all 5 generic Animated types")
+		}
+	})
+
+	t.Run("verify_readonly_noop_illegal_phase_and_cross_app_panic", func(t *testing.T) {
+		t.Parallel()
+		app1 := NewApp()
+		app2 := NewApp()
+		var a Animated[float32]
+		cx1 := newCx(app1)
+		cx2 := newCx(app2)
+
+		a.AnimateTo(cx1, 5, Timing{}.Duration(0))
+		// VerifyReadOnly is strict no-op for AnimateTo/Keyframes/Loop/OnSettled.
+		app1.withVerifyReadOnly(nil, func() {
+			a.AnimateTo(cx1, 99, Timing{}.Duration(100*time.Millisecond))
+			a.Keyframes(cx1, Timing{}.Duration(100*time.Millisecond), 1, 2)
+			a.Loop(cx1, Timing{}.Duration(100*time.Millisecond), 1, 2)
+			a.OnSettled(func(*Cx) {})
+		})
+		if a.Target() != 5 {
+			t.Fatalf("VerifyReadOnly mutated target: got %v, want 5", a.Target())
+		}
+
+		// Set panics in phaseBuild and phaseVerifyReadOnly.
+		app1.withPhase(phaseBuild, func() {
+			assertLifecycleOpPhase(t, "Animated.Set", phaseBuild.String(), func() { a.Set(1) })
+		})
+		app1.withVerifyReadOnly(nil, func() {
+			assertLifecycleOpPhase(t, "Animated.Set", phaseVerifyReadOnly.String(), func() { a.Set(1) })
+		})
+
+		// Forbidden phases panic for declarative writes & OnSettled.
+		for _, ph := range []framePhase{phaseComputed, phaseStyle, phasePaint, phaseMeasure} {
+			app1.withPhase(ph, func() {
+				assertLifecycleOpPhase(t, "Animated.AnimateTo", ph.String(), func() {
+					a.AnimateTo(cx1, 10, Timing{}.Duration(100*time.Millisecond))
+				})
+				assertLifecycleOpPhase(t, "Animated.OnSettled", ph.String(), func() {
+					a.OnSettled(func(*Cx) {})
+				})
+			})
+		}
+
+		// Cross-App access panics.
+		assertLifecycleOpPhase(t, "Animated.AnimateTo", "cross-app access", func() {
+			a.AnimateTo(cx2, 20, Timing{}.Duration(100*time.Millisecond))
+		})
+	})
+}
+
+func TestAnimatedColorSemanticDualState(t *testing.T) {
+	t.Parallel()
+
+	var ac Animated[Color]
+	var got Color
+	var mode string
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		switch mode {
+		case "anim":
+			ac.AnimateTo(cx, ColorDanger, Timing{}.Duration(200*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear))
+		case "kf":
+			ac.Keyframes(cx, Timing{}.Duration(200*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear), ColorAccent, ColorDanger)
+		case "loop":
+			ac.Loop(cx, Timing{}.Duration(200*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear), ColorAccent, ColorDanger)
+		}
+		got = ac.Value(cx)
+		return Div()
+	}), false)
+
+	// 1. Set(ColorAccent) preserves semantic token across theme switch.
+	ac.Set(ColorAccent)
+	hc.Settle()
+	if got != ColorAccent || !got.IsSemantic() {
+		t.Fatalf("Set semantic color lost token: %+v", got)
+	}
+	hc.app.SetTheme(DarkTheme())
+	if got.Resolve(hc.app.Theme()) != DarkTheme().Accent.Resolve(DarkTheme()) {
+		t.Fatal("semantic token did not follow DarkTheme")
+	}
+	hc.app.SetTheme(LightTheme())
+
+	// 2. AnimateTo: Delay preserves semantic start -> mid is smooth literal -> settled returns semantic target.
+	mode = "anim"
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Settle()
+	if got != ColorAccent {
+		t.Fatalf("AnimateTo delay start = %+v, want semantic ColorAccent", got)
+	}
+	hc.Advance(150 * time.Millisecond) // t0+150ms = midpoint of [50ms, 250ms]
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Frame()
+	if got.IsSemantic() {
+		t.Fatalf("AnimateTo mid-flight must be interpolated literal color, got semantic %+v", got)
+	}
+	hc.Advance(150 * time.Millisecond) // t0+300ms settled
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Frame()
+	if got != ColorDanger {
+		t.Fatalf("AnimateTo settled = %+v, want semantic ColorDanger", got)
+	}
+
+	// 3. Keyframes: Delay preserves keys[0], mid literal, settled returns last semantic color.
+	mode = ""
+	hc.win.Run(func(cx *Cx) {
+		ac.Keyframes(cx, Timing{}.Duration(200*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear), ColorAccent, ColorDanger)
+	})
+	hc.Settle()
+	if got != ColorAccent {
+		t.Fatalf("Keyframes delay start = %+v, want ColorAccent", got)
+	}
+	hc.Advance(150 * time.Millisecond)
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Frame()
+	if got.IsSemantic() {
+		t.Fatalf("Keyframes mid-flight must be literal, got %+v", got)
+	}
+	hc.Advance(150 * time.Millisecond)
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Frame()
+	if got != ColorDanger {
+		t.Fatalf("Keyframes settled = %+v, want ColorDanger", got)
+	}
+
+	// 4. Loop: Delay preserves keys[0], mid literal, restricted mode rests at semantic keys[0].
+	mode = "loop"
+	hc.win.pipeline.tree.rootSub.state = computedDirty
+	hc.Settle()
+	if got != ColorAccent {
+		t.Fatalf("Loop delay start = %+v, want ColorAccent", got)
+	}
+	hc.app.setMotionMode(platform.MotionWithoutMovement)
+	hc.Settle()
+	if got != ColorAccent || !got.IsSemantic() {
+		t.Fatalf("Loop restricted mode = %+v, want semantic ColorAccent", got)
+	}
+}
+
+func TestAnimatedADR033MatrixAndAsyncSettleAdvance(t *testing.T) {
+	t.Parallel()
+
+	t.Run("color_non_loop_exception_and_epoch_advance_with_oracle", func(t *testing.T) {
+		t.Parallel()
+		var af Animated[float32]
+		var ac Animated[Color]
+		var acLoop Animated[Color]
+		settledF, settledC, settledCLoop := 0, 0, 0
+		var valF float32
+		var valC Color
+		var animF, animC bool
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			valF = af.Value(cx)
+			animF = af.Animating(cx)
+			valC = ac.Value(cx)
+			animC = ac.Animating(cx)
+			_ = acLoop.Value(cx)
+			return Div()
+		}), true)
+		hc.Settle()
+
+		// Start in MotionFull: float32 AnimateTo, Color AnimateTo, Color Loop.
+		hc.win.Run(func(cx *Cx) {
+			af.AnimateTo(cx, 100, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settledF++ })
+			ac.AnimateTo(cx, White, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settledC++ })
+			acLoop.Loop(cx, Timing{}.Ease(Linear).Duration(200*time.Millisecond), Black, White).OnSettled(func(*Cx) { settledCLoop++ })
+		})
+		hc.Advance(50 * time.Millisecond)
+		if !animF || !animC || valF <= 0 || valF >= 100 {
+			t.Fatalf("MotionFull mid-flight invalid: valF=%v animF=%v animC=%v", valF, animF, animC)
+		}
+
+		// Switch to MotionWithoutMovement:
+		// - float32 snaps immediately and its OnSettled advances asynchronously;
+		// - Color Loop stops at first value (no OnSettled);
+		// - Color AnimateTo keeps smoothly interpolating and its OnSettled is NOT advanced!
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		// Same-mode set is no-op.
+		movVerBefore := hc.app.motion.movementVersion
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		if hc.app.motion.movementVersion != movVerBefore {
+			t.Fatal("same-mode setMotionMode must be a no-op")
+		}
+		hc.Settle()
+		if valF != 100 || animF || settledF != 1 {
+			t.Fatalf("WithoutMovement float32: valF=%v animF=%v settledF=%d, want 100/false/1", valF, animF, settledF)
+		}
+		if !animC || settledC != 0 || valC == White {
+			t.Fatalf("WithoutMovement Color AnimateTo must keep interpolating: valC=%+v animC=%v settledC=%d", valC, animC, settledC)
+		}
+		if acLoop.Value(hc.win.pipeline.tree.baseCx()) != Black || settledCLoop != 0 {
+			t.Fatalf("WithoutMovement Color Loop must rest at first value without settling")
+		}
+
+		// Switch to MotionInstant: now Color AnimateTo snaps and its OnSettled fires once asynchronously.
+		hc.app.setMotionMode(platform.MotionInstant)
+		hc.Settle()
+		if valC != White || animC || settledC != 1 {
+			t.Fatalf("MotionInstant Color AnimateTo: valC=%+v animC=%v settledC=%d, want White/false/1", valC, animC, settledC)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed after MotionInstant: %v", err)
+		}
+	})
+
+	t.Run("cross_epoch_same_target_never_resurrects_and_loop_restarts_on_return", func(t *testing.T) {
+		t.Parallel()
+		var af Animated[float32]
+		var lp Animated[float32]
+		settled := 0
+		var gotF float32
+		var animF bool
+		redeclareLoop := false
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if redeclareLoop {
+				lp.Loop(cx, Timing{}.Ease(Linear).Duration(200*time.Millisecond), 0, 10)
+			}
+			gotF = af.Value(cx)
+			animF = af.Animating(cx)
+			return Div()
+		}), true)
+		hc.Settle()
+
+		// Full (in-flight) -> WithoutMovement -> Full -> same-target AnimateTo:
+		// must clear ch/keysRaw, keep Animating()==false, not jump backward or double-settle!
+		hc.win.Run(func(cx *Cx) {
+			af.AnimateTo(cx, 50, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+			lp.Loop(cx, Timing{}.Ease(Linear).Duration(200*time.Millisecond), 0, 10)
+		})
+		hc.Advance(50 * time.Millisecond)
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		hc.Settle()
+		if settled != 1 || gotF != 50 {
+			t.Fatalf("after WithoutMovement: gotF=%v settled=%d", gotF, settled)
+		}
+		// Return to MotionFull: suppressed/old animations must NOT replay on their own.
+		hc.app.setMotionMode(platform.MotionFull)
+		hc.Advance(20 * time.Millisecond)
+		if gotF != 50 || animF || lp.Animating(hc.win.pipeline.tree.baseCx()) {
+			t.Fatalf("returning to MotionFull must not replay settled/suppressed animations: gotF=%v animF=%v", gotF, animF)
+		}
+		// Same-target AnimateTo across epoch must clear stale channel and never resurrect.
+		hc.win.Run(func(cx *Cx) {
+			af.AnimateTo(cx, 50, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+		})
+		hc.Advance(50 * time.Millisecond)
+		if gotF != 50 || animF || settled != 1 || af.ch.active {
+			t.Fatalf("cross-epoch same-target AnimateTo resurrected old anim: gotF=%v animF=%v settled=%d active=%v",
+				gotF, animF, settled, af.ch.active)
+		}
+
+		// Redeclaring Loop with identical params after returning to MotionFull restarts cleanly!
+		redeclareLoop = true
+		hc.win.pipeline.tree.rootSub.state = computedDirty
+		hc.Settle()
+		hc.Advance(100 * time.Millisecond)
+		if !lp.loop || lp.suppressedLoop {
+			t.Fatalf("redeclared Loop after returning to MotionFull did not restart: loop=%v suppressed=%v", lp.loop, lp.suppressedLoop)
+		}
+	})
+
+	t.Run("non_manual_clock_headless_and_nil_clock_guards", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		// Nil clock guards.
+		if a.Value(nil) != 0 || a.Animating(nil) {
+			t.Fatal("nil FrameClock must return stationary zero")
+		}
+		var nilCx *Cx
+		if a.Value(nilCx) != 0 || a.Animating(nilCx) {
+			t.Fatal("typed-nil *Cx must return stationary zero")
+		}
+		// Headless without ManualClock resolves to MotionInstant without mutating app.motion.mode.
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:        Div(),
+			Width:       200,
+			Height:      100,
+			ManualClock: false,
+		})
+		defer hc.Close()
+		hc.Settle()
+		if hc.app.motion.mode != platform.MotionFull {
+			t.Fatalf("app.motion.mode mutated: %v", hc.app.motion.mode)
+		}
+		settled := 0
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 88, Timing{}.Ease(Linear).Duration(500*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+		})
+		hc.Settle()
+		if a.Value(hc.win.pipeline.tree.baseCx()) != 88 || settled != 1 {
+			t.Fatalf("headless without ManualClock must snap instantly and settle once: val=%v settled=%d",
+				a.Value(hc.win.pipeline.tree.baseCx()), settled)
+		}
+	})
+}
+
+func TestAnimatedOnSettled4StateMachineAndResolveOwner(t *testing.T) {
+	t.Parallel()
+
+	t.Run("offline_and_windowless_cx_safe", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		app := NewApp()
+		windowlessCx := newCx(app)
+		called := 0
+		a.AnimateTo(windowlessCx, 10, Timing{}.Ease(Linear).Duration(100*time.Millisecond)).OnSettled(func(*Cx) { called++ })
+		if a.settle != settleNone || called != 0 {
+			t.Fatalf("windowless Cx must not arm settle: state=%v called=%d", a.settle, called)
+		}
+		offlineCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+		a.AnimateTo(offlineCx, 20, Timing{}.Ease(Linear).Duration(100*time.Millisecond)).OnSettled(func(*Cx) { called++ })
+		if a.settle != settleNone || called != 0 {
+			t.Fatalf("offline Cx must not arm settle: state=%v called=%d", a.settle, called)
+		}
+	})
+
+	t.Run("four_state_transitions_late_attach_replace_and_zero_dur_keyframes", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		hc := newAnimManualHeadless(t, Div(), false)
+		hc.Settle()
+
+		calls1, calls2 := 0, 0
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 10, Timing{}.Ease(Linear).Duration(100*time.Millisecond))
+			a.OnSettled(func(*Cx) { calls1++ })
+			// Replacing callback before settle does not stack.
+			a.OnSettled(func(*Cx) { calls2++ })
+		})
+		hc.Advance(100 * time.Millisecond)
+		if calls1 != 0 || calls2 != 1 {
+			t.Fatalf("replace before settle: calls1=%d calls2=%d, want 0/1", calls1, calls2)
+		}
+		// Calling OnSettled again after settleRun is a no-op.
+		hc.win.Run(func(*Cx) {
+			a.OnSettled(func(*Cx) { calls2++ })
+		})
+		hc.Advance(50 * time.Millisecond)
+		if calls2 != 1 {
+			t.Fatalf("OnSettled after settleRun must be no-op, got %d", calls2)
+		}
+
+		// Late attach after animation already ended fires once asynchronously at 0ms.
+		lateCalls := 0
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 20, Timing{}.Ease(Linear).Duration(50*time.Millisecond))
+		})
+		hc.Advance(100 * time.Millisecond)
+		hc.win.Run(func(*Cx) {
+			a.OnSettled(func(*Cx) { lateCalls++ })
+		})
+		if lateCalls != 0 {
+			t.Fatal("late-attached OnSettled must run asynchronously, not synchronously")
+		}
+		hc.Settle()
+		if lateCalls != 1 {
+			t.Fatalf("late-attached OnSettled calls=%d, want 1", lateCalls)
+		}
+
+		// Single-value and zero-duration Keyframes trigger OnSettled once.
+		kfSingle, kfZero := 0, 0
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Ease(Linear).Duration(100*time.Millisecond), 30).OnSettled(func(*Cx) { kfSingle++ })
+		})
+		hc.Settle()
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Duration(0), 30, 40).OnSettled(func(*Cx) { kfZero++ })
+		})
+		hc.Settle()
+		if kfSingle != 1 || kfZero != 1 {
+			t.Fatalf("degenerate Keyframes OnSettled: single=%d zero=%d, want 1/1", kfSingle, kfZero)
+		}
+	})
+
+	t.Run("bidirectional_cancel_on_unmount_and_close_and_root_dirty", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		show := NewState(true)
+		settled := 0
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			if !show.Get(cx) {
+				return Div()
+			}
+			return Mount(func(*InitContext) *animTestComp {
+				return &animTestComp{
+					build: func(ccx *Cx) Element {
+						a.AnimateTo(ccx, 50, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+						return Div()
+					},
+				}
+			})
+		}), false)
+		hc.Settle()
+		// Unmount owning component -> cancelInternalByOwner invokes fn(nil) clearing settle state cleanly.
+		show.Set(false)
+		hc.Settle()
+		if a.settle != settleNone || a.settleWin != nil {
+			t.Fatalf("unmount bidirectional cancel failed: state=%v win=%v", a.settle, a.settleWin)
+		}
+		hc.Advance(300 * time.Millisecond)
+		if settled != 0 {
+			t.Fatalf("unmounted owner OnSettled must not fire, got %d", settled)
+		}
+
+		// Re-arming on root owner (ownerID == 0) marks rootSub dirty and fires cleanly.
+		rootRenders := 0
+		hc2 := newHeadlessCore(corebridge.HeadlessConfig{
+			App:         hc.app,
+			Root:        Func(func(cx *Cx) Element { rootRenders++; return Div() }),
+			Width:       200,
+			Height:      100,
+			ManualClock: true,
+		})
+		defer hc2.Close()
+		hc2.Settle()
+		beforeRoot := rootRenders
+		hc2.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 99, Timing{}.Ease(Linear).Duration(50*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+		})
+		hc2.Advance(50 * time.Millisecond)
+		if settled != 1 || rootRenders <= beforeRoot {
+			t.Fatalf("ownerID==0 settle must dirty rootSub: settled=%d renders=%d->%d", settled, beforeRoot, rootRenders)
+		}
+
+		// Window close triggers closeAll bidirectional cancel fn(nil) cleanly.
+		var aClose Animated[float32]
+		hcClose := newHeadlessCore(corebridge.HeadlessConfig{Root: Div(), ManualClock: true})
+		hcClose.Settle()
+		hcClose.win.Run(func(cx *Cx) {
+			aClose.AnimateTo(cx, 12, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
+		})
+		hcClose.Close()
+		if aClose.settle != settleNone || aClose.settleWin != nil {
+			t.Fatalf("closeAll bidirectional cancel failed: state=%v win=%v", aClose.settle, aClose.settleWin)
+		}
+	})
+}
+
+type animTestComp struct {
+	build func(*Cx) Element
+}
+
+func (c *animTestComp) Build(cx *Cx) Element {
+	if c.build != nil {
+		return c.build(cx)
+	}
+	return nil
+}
+
+func TestAnimatedKeyframesLoopBoundariesAndZeroDurDelay(t *testing.T) {
+	t.Parallel()
+
+	t.Run("implicit_loop_preserves_period_and_explicit_same_loop_idempotent", func(t *testing.T) {
+		t.Parallel()
+		var aImplicit, aExplicit Animated[float32]
+		var explicitVal float32
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			aImplicit.Loop(cx, Timing{}.Ease(Linear), 0, 100)
+			aExplicit.Loop(cx, Timing{}.Duration(200*time.Millisecond).Ease(Linear), 0, 1)
+			explicitVal = aExplicit.Value(cx)
+			return Div()
+		}), false)
+		hc.Settle()
+		if aImplicit.totalDur != 200*time.Millisecond {
+			t.Fatalf("initial implicit loop dur = %v, want 200ms", aImplicit.totalDur)
+		}
+		// Change Theme.DurationMedium to 500ms: running implicit Loop keeps original 200ms period.
+		th := LightTheme()
+		th.DurationMedium = 500 * time.Millisecond
+		hc.app.SetTheme(th)
+		hc.Advance(100 * time.Millisecond)
+		if aImplicit.totalDur != 200*time.Millisecond {
+			t.Fatalf("running implicit loop must preserve initial 200ms period, got %v", aImplicit.totalDur)
+		}
+		// Explicit Loop(cx, Timing{}.Ease(Linear).Duration(200ms), 0, 1) redeclared at t0+100ms hits sameLoop and stays at midpoint ~0.5!
+		if math.Abs(float64(explicitVal-0.5)) > 1e-4 {
+			t.Fatalf("explicit sameLoop at t0+100ms = %v, want 0.5 (must not reset to 0)", explicitVal)
+		}
+
+		// Explicit .Duration(0) interrupts running implicit Loop and rests at first value without OnSettled.
+		settled := 0
+		hc.win.Run(func(cx *Cx) {
+			aImplicit.Loop(cx, Timing{}.Duration(0), 0, 100).OnSettled(func(*Cx) { settled++ })
+		})
+		hc.Settle()
+		if aImplicit.loop || aImplicit.Target() != 0 || settled != 0 {
+			t.Fatalf("explicit Duration(0) Loop: loop=%v target=%v settled=%d", aImplicit.loop, aImplicit.Target(), settled)
+		}
+
+		// Fresh Loop under Theme.DurationMedium == 0 rests at first value without OnSettled.
+		thZero := LightTheme()
+		thZero.DurationMedium = 0
+		hc.app.SetTheme(thZero)
+		var aFresh Animated[float32]
+		hc.win.Run(func(cx *Cx) {
+			aFresh.Loop(cx, Timing{}, 7, 9).OnSettled(func(*Cx) { settled++ })
+		})
+		hc.Settle()
+		if aFresh.loop || aFresh.Target() != 7 || settled != 0 {
+			t.Fatalf("zero-theme fresh Loop: loop=%v target=%v settled=%d", aFresh.loop, aFresh.Target(), settled)
+		}
+	})
+
+	t.Run("loop_delay_first_cycle_only_and_atomic_transitions", func(t *testing.T) {
+		t.Parallel()
+		var a Animated[float32]
+		settled := 0
+		hc := newAnimManualHeadless(t, Div(), false)
+		hc.Settle()
+		t0 := hc.win.currentNow()
+
+		// Loop Delay applies ONLY to the first cycle.
+		hc.win.Run(func(cx *Cx) {
+			a.Loop(cx, Timing{}.Duration(100*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear), 0, 10)
+		})
+		cx := hc.win.pipeline.tree.baseCx()
+		cx.now = t0.Add(25 * time.Millisecond)
+		if v := a.Value(cx); v != 0 || !a.Animating(cx) {
+			t.Fatalf("Loop first-cycle delay: val=%v animating=%v", v, a.Animating(cx))
+		}
+		cx.now = t0.Add(150 * time.Millisecond) // exact end of cycle 1 => start of cycle 2 (NO delay!)
+		if v := a.Value(cx); v != 0 {
+			t.Fatalf("Loop cycle 2 start = %v, want 0", v)
+		}
+		cx.now = t0.Add(200 * time.Millisecond) // midpoint of cycle 2 => 5 (not delayed!)
+		if v := a.Value(cx); math.Abs(float64(v-5)) > 1e-4 {
+			t.Fatalf("Loop cycle 2 midpoint = %v, want 5 (delay must not repeat)", v)
+		}
+
+		// Loop(0, 1) -> AnimateTo(0): must NOT same-target early-exit; stops loop immediately!
+		hc.win.Run(func(cx *Cx) {
+			a.Loop(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1)
+		})
+		hc.Advance(50 * time.Millisecond)
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 0, Timing{}.Duration(100*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) { settled++ })
+		})
+		if a.loop {
+			t.Fatal("Loop(0,1) -> AnimateTo(0) must clear loop immediately")
+		}
+		hc.Advance(120 * time.Millisecond)
+		if settled != 1 {
+			t.Fatalf("AnimateTo stopping loop must settle once, got %d", settled)
+		}
+
+		// Loop(0, 1) -> positive-duration Keyframes(0, 1): clears loop and settles once.
+		hc.win.Run(func(cx *Cx) {
+			a.Loop(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1)
+			a.Keyframes(cx, Timing{}.Duration(100*time.Millisecond).Ease(Spring), 0, 1).OnSettled(func(*Cx) { settled++ })
+		})
+		if a.loop || a.ch.ease != EaseInOut || a.Target() != 1 {
+			t.Fatalf("Keyframes after Loop: loop=%v ease=%v target=%v", a.loop, a.ch.ease, a.Target())
+		}
+		hc.Advance(100 * time.Millisecond)
+		if settled != 2 {
+			t.Fatalf("Keyframes after Loop must settle once, got %d", settled)
+		}
+
+		// AnimateTo(2) -> first Loop(0, 1) updates Target() == 0!
+		hc.win.Run(func(cx *Cx) {
+			a.AnimateTo(cx, 2, Timing{}.Duration(0))
+			a.Loop(cx, Timing{}.Duration(100*time.Millisecond).Ease(Linear), 0, 1)
+		})
+		if a.Target() != 0 {
+			t.Fatalf("AnimateTo(2) -> Loop(0,1): Target()=%v, want 0", a.Target())
+		}
+
+		// Keyframes with tiny totalDur=2ns and 5 segments: zero divide-by-zero panic.
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Duration(2*time.Nanosecond).Ease(Linear), 0, 1, 2, 3, 4, 5)
+		})
+		cx.now = hc.win.currentNow().Add(time.Nanosecond)
+		if v := a.Value(cx); !isFinite(v) {
+			t.Fatalf("2ns Keyframes produced non-finite value %v", v)
+		}
+		// Empty values no-op.
+		beforeTarget := a.Target()
+		hc.win.Run(func(cx *Cx) {
+			a.Keyframes(cx, Timing{}.Duration(100*time.Millisecond))
+			a.Loop(cx, Timing{}.Duration(100*time.Millisecond))
+		})
+		if a.Target() != beforeTarget {
+			t.Fatal("empty Keyframes/Loop must be no-op")
+		}
+	})
+}

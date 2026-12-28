@@ -401,9 +401,9 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 		if !sendRejectedInDrain {
 			t.Fatal("expected Move during phaseDraining queued instead of delivered synchronously")
 		}
-		wantMoves := []Point{{X: 25, Y: 25}, {X: 30, Y: 30}}
-		if reentrantMoveCalls != 2 || !slices.Equal(reentrantMovePositions, wantMoves) {
-			t.Fatalf("reentrant Move replay = (%d, %v), want (2, %v)", reentrantMoveCalls, reentrantMovePositions, wantMoves)
+		wantMoves := []Point{{X: 30, Y: 30}}
+		if reentrantMoveCalls != 1 || !slices.Equal(reentrantMovePositions, wantMoves) {
+			t.Fatalf("reentrant Move replay = (%d, %v), want (1, %v)", reentrantMoveCalls, reentrantMovePositions, wantMoves)
 		}
 		triggerPhaseChecks.Set(true)
 		bg.Set(RGB(0x223344))

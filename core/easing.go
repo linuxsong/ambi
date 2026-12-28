@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"time"
 	"unique"
 )
@@ -108,6 +109,111 @@ func (e Easing) preset() easePreset {
 		}
 	}
 	return easeCustom
+}
+
+func (e Easing) resolve() easingSpec {
+	if e.spec == (unique.Handle[easingSpec]{}) {
+		return easingSpec{kind: easeKindOut}
+	}
+	return e.spec.Value()
+}
+
+// eval evaluates the easing curve at normalized progress t in [0, 1].
+// Non-positive or NaN inputs return 0; inputs >= 1 return 1.
+func (e Easing) eval(t float32) float32 {
+	tf := float64(t)
+	if math.IsNaN(tf) || tf <= 0 {
+		return 0
+	}
+	if tf >= 1 {
+		return 1
+	}
+	spec := e.resolve()
+	switch spec.kind {
+	case easeKindLinear:
+		return t
+	case easeKindIn:
+		return float32(tf * tf * tf)
+	case easeKindInOut:
+		if tf < 0.5 {
+			return float32(4 * tf * tf * tf)
+		}
+		u := -2*tf + 2
+		return float32(1 - u*u*u/2)
+	case easeKindBezier:
+		return float32(evalCubicBezier(spec.p, tf))
+	case easeKindSpring:
+		return float32(evalSpringNormalized(spec.p[0], tf))
+	case easeKindOut:
+		u := 1 - tf
+		return float32(1 - u*u*u)
+	default:
+		u := 1 - tf
+		return float32(1 - u*u*u)
+	}
+}
+
+func evalCubicBezier(p [4]float32, x float64) float64 {
+	x1, y1, x2, y2 := float64(p[0]), float64(p[1]), float64(p[2]), float64(p[3])
+	cx := 3 * x1
+	bx := 3*(x2-x1) - cx
+	ax := 1 - cx - bx
+	cy := 3 * y1
+	by := 3*(y2-y1) - cy
+	ay := 1 - cy - by
+	const eps = 1e-7
+	u, found := x, false
+	for range 8 {
+		d := ((ax*u+bx)*u+cx)*u - x
+		if math.Abs(d) < eps {
+			found = true
+			break
+		}
+		dx := (3*ax*u+2*bx)*u + cx
+		if math.Abs(dx) < 1e-6 {
+			break
+		}
+		u -= d / dx
+	}
+	if !found || u < 0 || u > 1 {
+		u = bisectCubicBezierU(ax, bx, cx, x, eps)
+	}
+	return ((ay*u+by)*u + cy) * u
+}
+
+func bisectCubicBezierU(ax, bx, cx, x, eps float64) float64 {
+	lo, hi := 0.0, 1.0
+	u := x
+	for range 64 {
+		d := ((ax*u+bx)*u+cx)*u - x
+		if math.Abs(d) < eps {
+			break
+		}
+		if d > 0 {
+			hi = u
+		} else {
+			lo = u
+		}
+		u = (lo + hi) / 2
+	}
+	return u
+}
+
+func evalSpringNormalized(damping float32, t float64) float64 {
+	zeta := float64(damping)
+	if !isFinite(damping) || zeta <= 0 {
+		zeta = springDamping
+	} else if zeta > 1 {
+		zeta = 1
+	}
+	w0 := 2 * math.Pi
+	if 1-zeta < 1e-3 {
+		return 1 - (1+w0*t)*math.Exp(-w0*t)
+	}
+	a := zeta * w0
+	wd := w0 * math.Sqrt(1-zeta*zeta)
+	d := math.Exp(-a * t)
+	return 1 - d*(math.Cos(wd*t)+(a/wd)*math.Sin(wd*t))
 }
 
 const timingInstant time.Duration = -1

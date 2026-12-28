@@ -242,7 +242,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 		p.tree.rootSub.state != computedClean ||
 		p.tree.ids.dirty ||
 		p.viewportChanged() ||
-		(p.win != nil && p.win.hasPendingScrollWork()) {
+		(p.win != nil && p.win.hasPendingLogicalScrollWork()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -550,6 +550,9 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.pipeline.tree == nil {
 		return CursorDefault, true
 	}
+	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {
+		return CursorDefault, true
+	}
 	ownerID, hasOwner := w.input.activeCursorOwner()
 	if !hasOwner && w.input.cursorVisual.state != cursorPosInside {
 		return CursorDefault, true
@@ -560,6 +563,9 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	t := w.pipeline.tree
 	if hasOwner {
 		return resolveCursorFromNode(t, t.arena.resolve(ownerID), false)
+	}
+	if _, ok := hitTestPresentedScrollbar(w.pipeline.render.presentedScrollbars(), w.input.cursorVisual.pos); ok {
+		return CursorDefault, true
 	}
 	hit := hitTestTree(t, w.input.cursorVisual.pos)
 	if hit == nil {

@@ -319,6 +319,7 @@ type App struct {
 	actionHandlers          map[string]ActionHandler
 	theme                   *Theme
 	layoutDir               LayoutDirection
+	scrollbarAutoHide       bool
 	controlSize             ControlSize
 	controlSizeDep          sourceCore
 	componentStyles         *ComponentStyles
@@ -570,6 +571,40 @@ func (a *App) SetTheme(t *Theme) {
 			w.onAppThemeChanged()
 		}
 	})
+}
+
+// setScrollbarAutoHide updates the application-wide scrollbar auto-hide policy
+// (wired to platform preference buses in M1.6).
+func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platform preference buses in M1.6
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.setScrollbarAutoHide")
+	if a.scrollbarAutoHide == on {
+		return
+	}
+	a.scrollbarAutoHide = on
+	// Pass 1: pure state update across all live windows before any reentrant host callbacks.
+	// render.visualStale is cleared only by renderBridge.swap(), so hidden windows retain
+	// stale visual state across hide/show cycles without a shadow flag.
+	for _, w := range a.windows {
+		if w == nil || w.closed || w.pipeline == nil {
+			continue
+		}
+		w.pipeline.render.visualStale = true
+		if !on {
+			w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
+			w.scroll.autoHideTracked = w.scroll.autoHideTracked[:0]
+		}
+	}
+	// Pass 2: wake visible live windows over a snapshot, re-checking liveness and visibility
+	// so closing/hiding a window inside onNeedsFrame never skips siblings or wakes dead windows.
+	for _, w := range slices.Clone(a.windows) {
+		if w == nil || w.closed || w.hidden {
+			continue
+		}
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 // LayoutDirection returns the application default layout direction.

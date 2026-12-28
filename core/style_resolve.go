@@ -421,7 +421,7 @@ func (p *framePipeline) markStaticStyleDirty(
 	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
 		p.tree.markDirty(n, dirtySemantics)
 	}
-	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
+	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && (styleUsesThemeColor(rs) || n.flags&flagScrollable != 0)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
 	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
@@ -932,9 +932,10 @@ func isPaintOnlyStyleChange(a, b *resolvedStyle, th *Theme) bool {
 	if (opA == 0) != (opB == 0) {
 		return false
 	}
-	ca.set[0] &^= sOpacity
-	cb.set[0] &^= sOpacity
+	ca.set[0] &^= sOpacity | sScrollbarVisibility
+	cb.set[0] &^= sOpacity | sScrollbarVisibility
 	ca.opacity, cb.opacity = 0, 0
+	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
 	return paintCompatible(&ca, &cb, th)
 }
 

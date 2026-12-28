@@ -3319,6 +3319,9 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 	if skipCloseBtn != nil {
 		children = overlayContentChildren(ovNode)
 	}
+	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, ovNode)
+	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
+	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
 	var panicVal any

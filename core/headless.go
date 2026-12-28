@@ -107,6 +107,7 @@ func (w *Window) hide() {
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
+	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		if wasVisibleActive {
@@ -132,8 +133,33 @@ func (w *Window) show() {
 	}
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
-	if w.animating() {
-		w.wakeIfNeedsNextFrame()
+	w.resumeScrollbars()
+	w.wakeIfNeedsNextFrame()
+}
+
+// resumeScrollbars performs pure scrollbar state reconciliation when a window becomes
+// visible/active; callers follow with a single wakeIfNeedsNextFrame() call.
+func (w *Window) resumeScrollbars() { //nolint:unused // invoked by Window.show/setActive (wired to host lifecycle in M1.6)
+	if w == nil || w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	t := w.pipeline.tree
+	// Stage 1: unconditionally mark nodes with a pending hold release dirty so 8px thumbs
+	// shrink back to 5px upon show()/setActive(true) regardless of autoHide or deadline.
+	for _, id := range w.scroll.pendingReleaseNodes {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		if sc := n.scrollCold(); sc != nil &&
+			(sc.scrollbarRelease[scrollbarHorizontal].hasReleasedAt || sc.scrollbarRelease[scrollbarVertical].hasReleasedAt) {
+			t.markDirty(n, dirtyPaint)
+		}
+	}
+	// Stage 2: autoHide-gated deadline reconciliation (due nodes are marked dirtyPaint by the scan).
+	if windowScrollbarAutoHideActive(w) {
+		earliest, hasEarliest, _ := w.scanScrollbarAutoHideDeadlines(w.currentNow())
+		w.syncScrollbarIdleTimer(earliest, hasEarliest)
 	}
 }
 
@@ -159,7 +185,9 @@ func (w *Window) setActive(active bool) {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
-		w.wakeIfNeedsNextFrame()
+		if !active {
+			w.wakeIfNeedsNextFrame()
+		}
 	}
 	if !active {
 		w.input.retireAll(deliveryNotify)
@@ -167,6 +195,11 @@ func (w *Window) setActive(active bool) {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		w.flushPostAndPendingAtSafeExit()
+	} else {
+		if !w.hidden {
+			w.resumeScrollbars()
+		}
+		w.wakeIfNeedsNextFrame()
 	}
 }
 
@@ -367,6 +400,9 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 }
 
 func effectiveNodeOpacity(n *RenderNode) float32 {
+	if n == nil {
+		return 0
+	}
 	op := float32(1)
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if cur.isOverlayHost() {
@@ -376,6 +412,9 @@ func effectiveNodeOpacity(n *RenderNode) float32 {
 			continue
 		}
 		op *= cur.opacity
+		if op <= 0 {
+			return 0
+		}
 	}
 	return op
 }
@@ -1670,7 +1709,12 @@ func (hc *headlessCore) VerifyIncremental() error {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
+	now := p.oracleNow()
+	scrollbarNow := now
+	if p.scrollbar.hasLastPaintNow {
+		scrollbarNow = p.scrollbar.lastPaintNow
+	}
+	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
 }
 
 func (hc *headlessCore) SemanticTree() any {

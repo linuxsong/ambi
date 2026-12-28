@@ -116,6 +116,9 @@ type pubNode struct {
 	attrs         []attrKV
 	actions       []actionEntry
 	value         pubValue
+	table         *pubTable
+	tableCell     *pubTableCell
+	selection     *pubSelection
 	fp            actionFingerprint
 	screenRect    rectI32
 	windowRect    rectI32
@@ -126,6 +129,8 @@ type pubNode struct {
 	mdiZOrder     int16
 	alpha         float64
 	focusable     bool
+	selected      bool
+	isHeaderRow   bool
 }
 
 func (n *pubNode) rectForCoord(coord uint32) rectI32 {
@@ -254,9 +259,12 @@ func walkUniqueIDs(
 	if n.ID != "" {
 		counts[n.ID]++
 	}
-	childTP := planTablePtr(n)
-	if !isRoot && isRetainedTableWrapper(tp, n) {
-		childTP = tp
+	var childTP *axplan.TablePlan
+	if !isRoot {
+		childTP = planTablePtr(n)
+		if isRetainedTableWrapper(tp, n) {
+			childTP = tp
+		}
 	}
 	for _, child := range n.Children {
 		walkUniqueIDs(child, childTP, depth+1, visiting, counts)
@@ -452,7 +460,10 @@ func (bc *buildContext) buildNode(
 		bc.focusedFieldID = n.ID
 	}
 
-	tp := planTablePtr(n)
+	var tp *axplan.TablePlan
+	if !isRoot {
+		tp = planTablePtr(n)
+	}
 	effectiveFocused, effectiveActiveID, effectiveMulti := resolveFocusAndMulti(n, tp, depth, bc.visiting)
 	if effectiveFocused && effectiveActiveID != "" {
 		bc.activeRequests = append(bc.activeRequests, activeDescReq{
@@ -462,8 +473,14 @@ func (bc *buildContext) buildNode(
 	}
 
 	screen, window, parent, showing, childGeo := bc.computeCoords(n, isRoot, gf)
-	role, xmlRole := mapRole(n, isRoot, pctx)
-	nodeLive := resolveNodeLive(n, pctx.live)
+	effectivePctx := pctx
+	if pctx.inTableRow && n.Role == "row" {
+		// Isolate malformed nested row -> row before mapping role, states, attrs, or fp.
+		effectivePctx = treeParentCtx{live: pctx.live}
+	}
+	role, xmlRole := mapRole(n, isRoot, effectivePctx)
+	nodeLive := resolveNodeLive(n, effectivePctx.live)
+	isHeaderRow := registerTableRow(effectivePctx, n, entry.id)
 	focusable := isFocusableNode(n) && uniqueID
 	states := buildStates(nodeStateInput{
 		node:            n,
@@ -473,7 +490,8 @@ func (bc *buildContext) buildNode(
 		focusable:       focusable,
 		focused:         effectiveFocused,
 		multiselectable: effectiveMulti,
-		parentCtx:       pctx,
+		parentCtx:       effectivePctx,
+		isHeaderRow:     isHeaderRow,
 	})
 	actions := buildActions(n)
 	val, hasValue := buildValue(n, actionNodeID)
@@ -484,8 +502,24 @@ func (bc *buildContext) buildNode(
 	if hasValue {
 		ifaces |= ifaceValue
 	}
+	var tableBuilder *pubTable
+	var headerRows map[*platform.AXNode]bool
+	if tp != nil {
+		tableBuilder = newPubTableBuilder(tp, effectiveMulti)
+		headerRows = buildHeaderRowSet(tp)
+		ifaces |= ifaceTable
+	}
+	tableCell := buildTableCell(effectivePctx, n, entry.id)
+	if tableCell != nil {
+		ifaces |= ifaceTableCell
+	}
 	var fp actionFingerprint
-	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable) {
+	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable ||
+		exposesSelectionInterface(role) ||
+		tp != nil ||
+		effectivePctx.inTable ||
+		isSelectableMember(n, effectivePctx) ||
+		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false)) {
 		fp = captureFingerprint(n)
 	}
 	layer := LayerWidget
@@ -510,9 +544,11 @@ func (bc *buildContext) buildNode(
 		name:          sanitizeText(n.Label),
 		description:   sanitizeText(n.Description),
 		states:        states,
-		attrs:         buildAttrs(n, xmlRole, pctx, nodeLive),
+		attrs:         buildAttrs(n, xmlRole, effectivePctx, nodeLive),
 		actions:       actions,
 		value:         val,
+		table:         tableBuilder,
+		tableCell:     tableCell,
 		fp:            fp,
 		screenRect:    screen,
 		windowRect:    window,
@@ -522,16 +558,25 @@ func (bc *buildContext) buildNode(
 		layer:         layer,
 		alpha:         1.0,
 		focusable:     focusable,
+		selected:      n.Selected,
+		isHeaderRow:   isHeaderRow,
 	}
 	bc.nodes[entry.id] = pn
 	childTP := tp
-	childCtx := nextParentCtx(n, role, tp, pctx, nodeLive)
+	childCtx := nextParentCtx(n, isRoot, role, entry.id, tp, headerRows, tableBuilder, effectivePctx, nodeLive)
 	if !isRoot && isRetainedTableWrapper(parentTP, n) {
 		childTP = parentTP
-		childCtx = pctx
+		childCtx = effectivePctx
 		childCtx.live = nodeLive
 	}
 	bc.appendChildren(pn, n.Children, childGeo, childCtx, childTP, depth+1)
+	if tableBuilder != nil {
+		finalizeTable(tableBuilder)
+	}
+	if exposesSelectionInterface(role) {
+		pn.ifaces |= ifaceSelection
+		pn.selection = buildSelection(bc.nodes, pn, n.Role, effectiveMulti)
+	}
 	return pn
 }
 

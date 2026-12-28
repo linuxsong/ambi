@@ -19,7 +19,14 @@ const (
 	outcomeFalse writeOutcome = iota
 	outcomeTrue
 	outcomeSkipped
+	outcomeFailed
 )
+
+type writeResult struct {
+	status  writeOutcome
+	errName string
+	errMsg  string
+}
 
 type writeKind uint8
 
@@ -27,27 +34,37 @@ const (
 	writeGrabFocus writeKind = iota
 	writeDoAction
 	writeSetValue
+	writeSelectChild
+	writeDeselectChild
+	writeSelectAll
+	writeClearSelection
+	writeAddRowSelection
+	writeRemoveRowSelection
 )
 
 type writeRequest struct {
-	kind         writeKind
-	pubEpoch     uint64
-	winEpoch     uint64
-	nodeID       uint64
-	incarnation  uint64
-	actionNodeID string
-	fp           actionFingerprint
-	actionName   string
-	valueStr     string
-	valueFloat   float64
+	kind              writeKind
+	pubEpoch          uint64
+	winEpoch          uint64
+	nodeID            uint64
+	incarnation       uint64
+	actionNodeID      string
+	fp                actionFingerprint
+	targetNodeID      uint64
+	targetIncarnation uint64
+	targetActionID    string
+	targetFP          actionFingerprint
+	actionName        string
+	valueStr          string
+	valueFloat        float64
 }
 
 type writeSlot struct {
 	seq      uint64
 	state    slotState
-	outcome  writeOutcome
+	result   writeResult
 	req      writeRequest
-	resultCh chan writeOutcome
+	resultCh chan writeResult
 }
 
 // epochWriteQueue enforces per-(connGen, winEpoch) wire-order execution of
@@ -82,7 +99,7 @@ func (q *epochWriteQueue) reserve() (uint64, *writeSlot, bool) {
 	slot := &writeSlot{
 		seq:      seq,
 		state:    slotPending,
-		resultCh: make(chan writeOutcome, 1),
+		resultCh: make(chan writeResult, 1),
 	}
 	q.slots[seq] = slot
 	return seq, slot, true
@@ -100,14 +117,14 @@ func (q *epochWriteQueue) submit(seq uint64, req writeRequest) bool {
 	return true
 }
 
-func (q *epochWriteQueue) settleLocked(slot *writeSlot, outcome writeOutcome) {
+func (q *epochWriteQueue) settleLocked(slot *writeSlot, res writeResult) {
 	if slot.state == slotSettled {
 		return
 	}
 	slot.state = slotSettled
-	slot.outcome = outcome
+	slot.result = res
 	select {
-	case slot.resultCh <- outcome:
+	case slot.resultCh <- res:
 	default:
 	}
 }
@@ -145,7 +162,7 @@ func (q *epochWriteQueue) cancel(seq uint64) bool {
 		return false
 	}
 	before := q.nextConsumeSeq
-	q.settleLocked(slot, outcomeSkipped)
+	q.settleLocked(slot, writeResult{status: outcomeSkipped})
 	q.advanceConsumeLocked()
 	return q.nextConsumeSeq != before && q.headReadyLocked()
 }
@@ -153,26 +170,26 @@ func (q *epochWriteQueue) cancel(seq uint64) bool {
 // tryCancelOrInspect atomically cancels a slot that has not been claimed yet.
 // It inspects slot state directly under q.mu (never relying on q.slots presence)
 // so a concurrent settle(true) + prefix advance is never misreported as skipped.
-// Once a slot is slotClaimed, it returns claimed=true so GrabFocus surfaces a
+// Once a slot is slotClaimed, it returns claimed=true so callers surface a
 // transport timeout rather than falsely claiming zero side effects (D3614-5).
-func (q *epochWriteQueue) tryCancelOrInspect(slot *writeSlot) (claimed, settled bool, outcome writeOutcome, headReady bool) {
+func (q *epochWriteQueue) tryCancelOrInspect(slot *writeSlot) (claimed, settled bool, res writeResult, headReady bool) {
 	if slot == nil {
-		return false, true, outcomeSkipped, false
+		return false, true, writeResult{status: outcomeSkipped}, false
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	switch slot.state {
 	case slotPending, slotReady:
 		before := q.nextConsumeSeq
-		q.settleLocked(slot, outcomeSkipped)
+		q.settleLocked(slot, writeResult{status: outcomeSkipped})
 		q.advanceConsumeLocked()
-		return false, true, outcomeSkipped, q.nextConsumeSeq != before && q.headReadyLocked()
+		return false, true, writeResult{status: outcomeSkipped}, q.nextConsumeSeq != before && q.headReadyLocked()
 	case slotClaimed:
-		return true, false, outcomeFalse, false
+		return true, false, writeResult{status: outcomeFalse}, false
 	case slotSettled:
-		return false, true, slot.outcome, false
+		return false, true, slot.result, false
 	default:
-		return false, true, outcomeSkipped, false
+		return false, true, writeResult{status: outcomeSkipped}, false
 	}
 }
 
@@ -201,7 +218,18 @@ func (q *epochWriteQueue) settle(seq uint64, ok bool) {
 	if ok {
 		outcome = outcomeTrue
 	}
-	q.settleLocked(slot, outcome)
+	q.settleLocked(slot, writeResult{status: outcome})
+	q.advanceConsumeLocked()
+}
+
+func (q *epochWriteQueue) settleErr(seq uint64, errName, errMsg string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	slot, exists := q.slots[seq]
+	if !exists {
+		return
+	}
+	q.settleLocked(slot, writeResult{status: outcomeFailed, errName: errName, errMsg: errMsg})
 	q.advanceConsumeLocked()
 }
 
@@ -218,7 +246,7 @@ func (q *epochWriteQueue) retire() {
 		if slot.state == slotClaimed {
 			continue
 		}
-		q.settleLocked(slot, outcomeSkipped)
+		q.settleLocked(slot, writeResult{status: outcomeSkipped})
 	}
 	q.advanceConsumeLocked()
 }

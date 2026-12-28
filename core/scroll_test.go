@@ -255,6 +255,8 @@ func TestScrollControllerQueriesNonScrollDivAndCommands(t *testing.T) {
 		t.Fatalf("expected errDuplicateScrollController, got %v", caught)
 	}
 
+	assertNoVerifyErr(t, hc)
+
 	// shiftOffset seam clamps within [min, max].
 	svNode := hc.win.pipeline.tree.arena.resolve(ctrl.NodeID())
 	svNode.scrollCold().shiftOffset(Point{Y: 150})
@@ -265,6 +267,8 @@ func TestScrollControllerQueriesNonScrollDivAndCommands(t *testing.T) {
 	if svNode.scrollCold().offset.Y != 400 {
 		t.Fatalf("shiftOffset clamp Y = %v, want 400", svNode.scrollCold().offset.Y)
 	}
+	hc.win.pipeline.tree.markScrollOffsetDirty(svNode)
+	hc.Settle()
 	assertNoVerifyErr(t, hc)
 }
 

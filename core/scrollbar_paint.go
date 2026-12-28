@@ -224,20 +224,17 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 		p.recordTextLinkOccluders(n)
 		return
 	}
-	prevEffectScale := p.paintEffectScale
+	prevPhys := p.paintPhys
 	prevCurXF := p.scrollbar.curXF
 	prevEffectDepth := p.scrollbar.effectDepth
 	es, er, effActive := nodeVisualEffect(n)
+	nextPhys, okStep := prevPhys.stepNode(n)
+	if !okStep || (effActive && n.hitExtent.Empty()) {
+		return
+	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
 	if effActive {
-		accLogical := p.paintEffectScale
-		if accLogical == 0 {
-			accLogical = 1
-		}
-		nextLogical, okStep := stepEffectScale(n, accLogical, normalizeScale(scale), es, er)
-		if !okStep || n.hitExtent.Empty() {
-			return
-		}
-		p.paintEffectScale = nextLogical
 		p.scrollbar.curXF = prevCurXF.concatEffect(effectOriginPoint(n), es, er)
 		p.scrollbar.effectDepth = prevEffectDepth + 1
 	}
@@ -250,13 +247,20 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 		p.recordZeroOpacityChildrenOccluders(n, borderW, radii, scale)
 	}
 	if effActive {
-		p.paintEffectScale = prevEffectScale
 		p.scrollbar.curXF = prevCurXF
 		p.scrollbar.effectDepth = prevEffectDepth
 	}
 }
 
 func (p *framePipeline) recordZeroOpacityChildrenOccluders(n *RenderNode, borderW, radii [4]float32, scale float32) {
+	prevPhys := p.paintPhys
+	childPhys := prevPhys.stepClip(n)
+	childPhys, okScroll := childPhys.stepScroll(n)
+	if !okScroll {
+		return
+	}
+	p.paintPhys = childPhys
+	defer func() { p.paintPhys = prevPhys }()
 	pushedClip := n.flags&flagClips != 0
 	if pushedClip {
 		p.pushPresentedClipForNode(n, borderW, radii)
@@ -284,14 +288,9 @@ func (p *framePipeline) recordZeroOpacityChildrenOccluders(n *RenderNode, border
 	}
 }
 
-func (p *framePipeline) recordPresentedScrollbarAxis(nodeID NodeID, axis scrollbarAxis, geom scrollbarAxisGeom) {
+func (p *framePipeline) recordPresentedScrollbarAxis(nodeID NodeID, axis scrollbarAxis, geom scrollbarAxisGeom, invXF scrollbarAffine2D, winAABB Rect) {
 	snap := p.render.workScrollbarSnap()
 	if geom.localLogical {
-		invXF, okInv := p.scrollbar.curXF.invert()
-		winAABB, okAABB := p.scrollbar.curXF.mapRectAABB(geom.winHitRect)
-		if !okInv || !okAABB {
-			return
-		}
 		snap.paintSeq++
 		clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
 		snap.axes = append(snap.axes, presentedScrollbarAxis{
@@ -402,6 +401,8 @@ func (p *framePipeline) paintNodeScrollbars(
 	var axisMask uint8
 	nodeAnimating := false
 	nodeTracked := false
+	var cachedInvXF scrollbarAffine2D
+	var okInv, hasInv bool
 	for axis := range scrollbarAxis(2) {
 		canAxis := scCold.canScrollY
 		hasOverflow := scCold.max.Y > scCold.min.Y
@@ -411,11 +412,22 @@ func (p *framePipeline) paintNodeScrollbars(
 			hasOverflow = scCold.max.X > scCold.min.X
 			axisMoved = movedX
 		}
+		geomOK := geoms[axis].ok
+		var winAABB Rect
+		if geomOK && geoms[axis].localLogical {
+			if !hasInv {
+				cachedInvXF, okInv = p.scrollbar.curXF.invert()
+				hasInv = true
+			}
+			var okAABB bool
+			winAABB, okAABB = p.scrollbar.curXF.mapRectAABB(geoms[axis].winHitRect)
+			geomOK = okInv && okAABB
+		}
 		rel := scCold.scrollbarRelease[axis]
 		in := scrollbarSampleInput{
 			canAxis:         canAxis,
 			hasOverflow:     hasOverflow,
-			geomOK:          geoms[axis].ok,
+			geomOK:          geomOK,
 			autoHide:        autoHide,
 			axisMoved:       axisMoved,
 			flashPending:    scCold.flashPending,
@@ -435,22 +447,14 @@ func (p *framePipeline) paintNodeScrollbars(
 			continue
 		}
 		axisMask |= 1 << uint8(axis)
-		if st.lastOpacity > 0 && geoms[axis].ok {
-			emit := true
-			if geoms[axis].localLogical {
-				_, okInv := p.scrollbar.curXF.invert()
-				_, okAABB := p.scrollbar.curXF.mapRectAABB(geoms[axis].winHitRect)
-				emit = okInv && okAABB
+		if st.lastOpacity > 0 {
+			col := baseCol
+			col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
+			if col.A > 0 {
+				paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
 			}
-			if emit {
-				col := baseCol
-				col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
-				if col.A > 0 {
-					paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
-				}
-				if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
-					p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis])
-				}
+			if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
+				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis], cachedInvXF, winAABB)
 			}
 		}
 		if st.phase == scrollbarPhaseFadeIn || st.phase == scrollbarPhaseFadeOut {

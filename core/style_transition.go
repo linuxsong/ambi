@@ -319,10 +319,10 @@ func (p *framePipeline) clearStyleAnimTx() {
 	}
 }
 
-func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
+func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 	n := e.node
 	if n == nil || n.flags&flagDead != 0 {
-		return
+		return false
 	}
 	if e.hadDyn {
 		if n.cold != nil && n.cold.dynStyle != nil {
@@ -344,10 +344,11 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
-		return
+		return true
 	}
 	rs, _ := n.effectiveResolvedStyle()
 	p.syncNodeScrollableStyle(n, rs)
+	return false
 }
 
 func (p *framePipeline) restoreRolledBackScrollRuntime(n *RenderNode, snap scrollRuntimeSnapshot) {
@@ -388,19 +389,26 @@ func (p *framePipeline) removeDirtyScrollPrev(n *RenderNode, sc *scrollCold) {
 	}
 }
 
-func (p *framePipeline) rollbackStyleAnimTx() {
+func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 	if p == nil || !p.styleTx.active {
-		return
+		return snapRestored
 	}
 	tx := &p.styleTx
 	tx.active = false
 	for i := range tx.dynEntries {
-		p.restoreRolledBackDynEntry(&tx.dynEntries[i])
+		if p.restoreRolledBackDynEntry(&tx.dynEntries[i]) {
+			snapRestored = append(snapRestored, tx.dynEntries[i].node.id)
+		}
 	}
 	if p.tree != nil {
 		for i := range tx.dynEntries {
-			if n := tx.dynEntries[i].node; n != nil && n.flags&flagDead == 0 {
-				p.tree.markDirty(n, dirtyStyle)
+			e := &tx.dynEntries[i]
+			if n := e.node; n != nil && n.flags&flagDead == 0 {
+				dirty := dirtyStyle
+				if e.hasScrollSnap {
+					dirty |= dirtyLayout | dirtySummary | dirtyPaint | dirtySemantics
+				}
+				p.tree.markDirty(n, dirty)
 			}
 		}
 		for _, id := range tx.presentedNodes {
@@ -424,6 +432,7 @@ func (p *framePipeline) rollbackStyleAnimTx() {
 		p.tree.presented.pendingSync = true
 	}
 	p.clearStyleAnimTx()
+	return snapRestored
 }
 
 func (tx *styleFrameTx) ensureDynEntry(n *RenderNode) *dynStyleTxEntry {
@@ -1246,9 +1255,17 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 	}
 	for i := range p.styleTx.animEntries {
 		e := &p.styleTx.animEntries[i]
-		if n := e.node; n != nil && n.flags&flagDead == 0 &&
-			(e.clearAnim || !e.hasNextAnim || n.cold == nil || n.cold.anim == nil || *n.cold.anim != e.nextAnim) {
-			t.markDirty(n, dirtyStyle)
+		if n := e.node; n != nil && n.flags&flagDead == 0 {
+			animChanged := e.clearAnim || !e.hasNextAnim || n.cold == nil || n.cold.anim == nil || *n.cold.anim != e.nextAnim
+			if !animChanged && t.canRecordAnimState() {
+				rec := t.anim.delayWakes[n.id]
+				animChanged = t.anim.hasTransition(n.id) != e.moving ||
+					!rec.transitionAt.Equal(e.delayAt) ||
+					!rec.scaleCooldownAt.Equal(e.cooldownEnd)
+			}
+			if animChanged {
+				t.markDirty(n, dirtyStyle)
+			}
 		}
 	}
 	for _, id := range p.styleTx.presentedNodes {
@@ -1572,8 +1589,9 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()
-	p.rollbackScrollFrameMutations(st)
-	p.rollbackStyleAnimTx()
+	var snapBuf [4]NodeID
+	snapRestored := p.rollbackStyleAnimTx(snapBuf[:0])
+	p.rollbackScrollFrameMutations(st, snapRestored)
 	p.rollbackOverlayPublishTx()
 	if p.tree != nil {
 		p.tree.pruneDeadRefs()

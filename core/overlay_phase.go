@@ -3222,6 +3222,7 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
 	var panicVal any

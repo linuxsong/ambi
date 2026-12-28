@@ -229,6 +229,11 @@ func (a *animClockState) setTransitionMoving(id NodeID, moving bool) {
 	a.transitionIDs[id] = struct{}{}
 }
 
+func (a *animClockState) hasTransition(id NodeID) bool {
+	_, ok := a.transitionIDs[id]
+	return ok
+}
+
 func (a *animClockState) setDelayWake(id NodeID, slot delayWakeSlot, at time.Time) {
 	if id == 0 {
 		return

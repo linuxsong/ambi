@@ -3331,7 +3331,7 @@ func TestUnwindPresentFailureRestoresScrollOffsetWhenPhase2DropsScrollable(t *te
 		if !box2.scrollCold().inDirtyPrev {
 			t.Fatal("expected pass 2 drop to mark dirtyScrollPrev")
 		}
-		pipe2.rollbackStyleAnimTx()
+		pipe2.rollbackStyleAnimTx(nil)
 		if box2.flags&flagScrollable != 0 {
 			t.Fatal("rollback must restore pre-frame non-scrollable flagScrollable == 0")
 		}
@@ -3343,7 +3343,7 @@ func TestUnwindPresentFailureRestoresScrollOffsetWhenPhase2DropsScrollable(t *te
 		// Sub-case 2: non-scrollable (sc != nil, clean) -> scrollable (pass 1) -> rollback (inDirtyPrev == false).
 		pipe2.beginStyleAnimTx()
 		pipe2.syncNodeScrollableStyle(box2, &scrollStyle.spec.core)
-		pipe2.rollbackStyleAnimTx()
+		pipe2.rollbackStyleAnimTx(nil)
 		if box2.flags&flagScrollable != 0 || box2.scrollCold().canScrollY {
 			t.Fatalf("single-pass enable rollback failed: scrollable=%v canY=%v",
 				box2.flags&flagScrollable != 0, box2.scrollCold().canScrollY)
@@ -3845,11 +3845,115 @@ func TestSkipPaintDueDelayWakeMatchesOracle(t *testing.T) {
 	assertVerifyClean(t, hc)
 }
 
+func TestSkipPaintExactDelayStartDoesNotFreezeTransition(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+
+	for _, tc := range []struct {
+		name       string
+		ease       Easing
+		dur        time.Duration
+		withOp     bool
+		settleWait time.Duration
+	}{
+		{name: "linear_background", ease: Linear, dur: 200 * time.Millisecond, withOp: false, settleWait: 260 * time.Millisecond},
+		{name: "spring_background_and_opacity", ease: Spring, dur: 100 * time.Millisecond, withOp: true, settleWait: 260 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			start := NewState(false)
+			boxRef := NewRef()
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				bg := blue
+				op := float32(0.25)
+				if start.Get(cx) {
+					bg = red
+					op = 1.0
+				}
+				sb := NewStyle().Width(60).Height(30).Background(bg).
+					Delay(50 * time.Millisecond).Transition(tc.dur).Ease(tc.ease)
+				if tc.withOp {
+					sb.Opacity(op)
+				}
+				return Column(
+					Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+					Div().Ref(boxRef).Style(sb.Build()),
+				)
+			}), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			start.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			pipe := hc.pipeline()
+			t0 := pipe.now
+			pipe.now = t0.Add(50 * time.Millisecond)
+			pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+			c0 := hc.Counters()
+			hc.SendPointer(corebridge.PointerInput{
+				Phase:     corebridge.PointerPhaseDown,
+				Type:      corebridge.PointerTypeMouse,
+				Primary:   true,
+				Button:    uint8(PointerButtonPrimary),
+				PointerID: int(MousePointerID),
+				PositionX: 10,
+				PositionY: 10,
+			})
+			c1 := hc.Counters()
+			if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+				t.Fatalf("%s: expected skipPaint flush at now==ch.start: %+v -> %+v", tc.name, c0, c1)
+			}
+			if err := pipe.lastVerifyErr; err != nil {
+				t.Fatalf("%s: skipPaint incremental verification failed: %v", tc.name, err)
+			}
+
+			// Advance to t0+150ms (mid-flight) and verify transition progresses rather than freezing.
+			pipe.now = t0.Add(150 * time.Millisecond)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			box := resolveNodeByRef(hc, boxRef)
+			rs, _ := box.effectiveResolvedStyle()
+			blueR := blue.Resolve(LightTheme()).R
+			redR := red.Resolve(LightTheme()).R
+			if rs == nil || !(rs.bg.R > blueR+0.1 && rs.bg.R < redR+0.2) {
+				t.Fatalf("%s: expected mid-flight bg at t0+150ms, got %+v", tc.name, rs)
+			}
+			if tc.withOp && !(box.opacity > 0.35) {
+				t.Fatalf("%s: expected mid-flight opacity > 0.35 at t0+150ms, got %v", tc.name, box.opacity)
+			}
+			if box.cold == nil || box.cold.anim == nil || !hc.liveTree().anim.hasTransition(box.id) {
+				t.Fatalf("%s: expected active transition at t0+150ms", tc.name)
+			}
+
+			// Advance to t0+260ms and verify transition completes and clears n.cold.anim.
+			pipe.now = t0.Add(tc.settleWait)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			if box.cold != nil && box.cold.anim != nil {
+				t.Fatalf("%s: expected n.cold.anim cleared at t0+%v, got %+v", tc.name, tc.settleWait, box.cold.anim)
+			}
+			rs, _ = box.effectiveResolvedStyle()
+			if rs == nil || rs.bg != red.Resolve(LightTheme()) {
+				t.Fatalf("%s: expected settled red bg, got %+v", tc.name, rs)
+			}
+			if tc.withOp && !approxFloat32(box.opacity, 1.0, 1e-4) {
+				t.Fatalf("%s: expected settled opacity=1, got %v", tc.name, box.opacity)
+			}
+		})
+	}
+}
+
 func TestUnwindPresentFailureScrollAxisSwitchWithSameFrameScrollBy(t *testing.T) {
 	t.Parallel()
 	useX := NewState(false)
 	boxRef := NewRef()
 	ctrl := NewScrollController()
+	normalRef := NewRef()
+	normalCtrl := NewScrollController()
 
 	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
 		sb := NewStyle().Width(100).Height(60)
@@ -3858,22 +3962,30 @@ func TestUnwindPresentFailureScrollAxisSwitchWithSameFrameScrollBy(t *testing.T)
 		} else {
 			sb.OverflowYScroll()
 		}
-		return Div(
-			Div().Style(NewStyle().Width(300).Height(300).Build()),
-		).Ref(boxRef).ScrollController(ctrl).Style(sb.Build())
+		return Column(
+			Div(
+				Div().Style(NewStyle().Width(300).Height(300).Build()),
+			).Ref(boxRef).ScrollController(ctrl).Style(sb.Build()),
+			Div(
+				Div().Style(NewStyle().Width(100).Height(300).Build()),
+			).Ref(normalRef).ScrollController(normalCtrl).Style(NewStyle().Width(100).Height(60).OverflowYScroll().Build()),
+		)
 	}), true)
 	hc.Settle()
 	assertVerifyClean(t, hc)
 
 	hc.Run(func(any) {
 		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 120, ScrollOptions{})
+		normalCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 80, ScrollOptions{})
 	})
 	hc.Settle()
 	assertVerifyClean(t, hc)
 	box := resolveNodeByRef(hc, boxRef)
 	sc := box.scrollCold()
-	if sc.offset != (Point{X: 0, Y: 120}) {
-		t.Fatalf("pre-panic offset = %+v, want (0, 120)", sc.offset)
+	normalBox := resolveNodeByRef(hc, normalRef)
+	normalSc := normalBox.scrollCold()
+	if sc.offset != (Point{X: 0, Y: 120}) || normalSc.offset != (Point{X: 0, Y: 80}) {
+		t.Fatalf("pre-panic offsets = (%+v, %+v), want ((0,120), (0,80))", sc.offset, normalSc.offset)
 	}
 
 	pipe := hc.pipeline()
@@ -3892,6 +4004,7 @@ func TestUnwindPresentFailureScrollAxisSwitchWithSameFrameScrollBy(t *testing.T)
 		hc.Run(func(any) {
 			useX.Set(true)
 			ctrl.ScrollBy(hc.win.pipeline.tree.baseCx(), Point{X: 50, Y: 0}, ScrollOptions{})
+			normalCtrl.ScrollBy(hc.win.pipeline.tree.baseCx(), Point{X: 0, Y: 40}, ScrollOptions{})
 		})
 	}()
 	pipe.beforePublishStepHook = nil
@@ -3902,12 +4015,248 @@ func TestUnwindPresentFailureScrollAxisSwitchWithSameFrameScrollBy(t *testing.T)
 		t.Fatalf("post-unwind scroll state = (offset=%+v canX=%v canY=%v), want ((0,120), false, true)",
 			sc.offset, sc.canScrollX, sc.canScrollY)
 	}
+	if normalSc.offset != (Point{X: 0, Y: 80}) {
+		t.Fatalf("post-unwind normal scroll offset = %+v, want (0, 80)", normalSc.offset)
+	}
 
 	useX.Set(false)
 	hc.Frame()
 	assertVerifyClean(t, hc)
 	if sc.offset != (Point{X: 0, Y: 120}) {
 		t.Fatalf("post-recovery offset = %+v, want (0, 120)", sc.offset)
+	}
+	if normalSc.offset != (Point{X: 0, Y: 120}) {
+		t.Fatalf("post-recovery replayed normal ScrollBy offset = %+v, want (0, 120)", normalSc.offset)
+	}
+}
+
+func TestUnwindPresentFailureScrollSnapDirectRecoveryWithoutRevert(t *testing.T) {
+	t.Parallel()
+
+	t.Run("overflowY_to_overflowX_keep_useX_true", func(t *testing.T) {
+		t.Parallel()
+		useX := NewState(false)
+		var refs [5]*Ref
+		var ctrls [5]*ScrollController
+		for i := range refs {
+			refs[i] = NewRef()
+			ctrls[i] = NewScrollController()
+		}
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sb := NewStyle().Width(100).Height(60)
+			if useX.Get(cx) {
+				sb.OverflowXScroll()
+			} else {
+				sb.OverflowYScroll()
+			}
+			st := sb.Build()
+			var items []Element
+			for i := range refs {
+				items = append(items, Div(
+					Div().Style(NewStyle().Width(300).Height(300).Shrink(0).Build()),
+				).Ref(refs[i]).ScrollController(ctrls[i]).Style(st))
+			}
+			return Column(items...)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.Run(func(any) {
+			for _, c := range ctrls {
+				c.ScrollToY(hc.win.pipeline.tree.baseCx(), 120, ScrollOptions{})
+			}
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic on Y->X direct recovery")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			hc.Run(func(any) {
+				useX.Set(true)
+				ctrls[0].ScrollBy(hc.win.pipeline.tree.baseCx(), Point{X: 50, Y: 0}, ScrollOptions{})
+			})
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		for i, r := range refs {
+			sc := resolveNodeByRef(hc, r).scrollCold()
+			if sc.offset != (Point{X: 0, Y: 120}) || !sc.canScrollY || sc.canScrollX {
+				t.Fatalf("box[%d] post-unwind = (offset=%+v canX=%v canY=%v), want ((0,120), false, true)",
+					i, sc.offset, sc.canScrollX, sc.canScrollY)
+			}
+		}
+
+		// Recover directly with useX still true (no state revert).
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		for i, r := range refs {
+			sc := resolveNodeByRef(hc, r).scrollCold()
+			wantOff := Point{X: 0, Y: 0}
+			if i == 0 {
+				wantOff = Point{X: 50, Y: 0}
+			}
+			if !sc.canScrollX || sc.canScrollY || sc.viewport != (Size{Width: 100, Height: 60}) ||
+				sc.max != (Point{X: 200, Y: 0}) || sc.offset != wantOff {
+				t.Fatalf("box[%d] post-direct-recovery = (canX=%v canY=%v vp=%+v max=%+v off=%+v), want (true,false,(100,60),(200,0),%+v)",
+					i, sc.canScrollX, sc.canScrollY, sc.viewport, sc.max, sc.offset, wantOff)
+			}
+		}
+	})
+
+	t.Run("overflowVisible_to_overflowY_direct_recovery", func(t *testing.T) {
+		t.Parallel()
+		scrollable := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sb := NewStyle().Width(100).Height(60)
+			if scrollable.Get(cx) {
+				sb.OverflowYScroll()
+			}
+			return Div(
+				Div().Style(NewStyle().Width(100).Height(300).Build()),
+			).Ref(boxRef).Style(sb.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic on Visible->Y direct recovery")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			scrollable.Set(true)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		box := resolveNodeByRef(hc, boxRef)
+		if box.flags&flagScrollable != 0 {
+			t.Fatal("post-unwind must restore non-scrollable flag")
+		}
+
+		// Recover directly with scrollable still true (no state revert).
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		sc := box.scrollCold()
+		if box.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY || sc.canScrollX ||
+			sc.viewport != (Size{Width: 100, Height: 60}) || sc.max != (Point{X: 0, Y: 240}) || sc.offset != (Point{}) {
+			t.Fatalf("post-direct-recovery scroll state = (flags=%v sc=%+v), want scrollable Y vp=(100,60) max=(0,240) off=(0,0)",
+				box.flags&flagScrollable != 0, sc)
+		}
+	})
+}
+
+func TestSyncNodeStyleStaticToDynamicStateSlotPreservesPrevMapBaseline(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+		focused  bool
+	}{
+		{name: "focused_slot", focused: true},
+		{name: "disabled_slot", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			useDyn := NewState(false)
+			boxRef := NewRef()
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				sb := NewStyle().Width(60).Height(30).Background(blue)
+				if useDyn.Get(cx) {
+					slot := NewStyle().Background(red).Build()
+					if tc.focused {
+						sb.Focus(slot)
+					}
+					if tc.disabled {
+						sb.Disabled(slot)
+					}
+					sb.Transition(200 * time.Millisecond).Ease(Linear)
+				}
+				el := Div().Ref(boxRef).Style(sb.Build())
+				if tc.focused {
+					el = el.Focusable(true)
+				}
+				if tc.disabled {
+					el = el.Disabled(true)
+				}
+				return el
+			}), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			if tc.focused {
+				hc.Run(func(any) {
+					boxRef.Focus(hc.win.pipeline.tree.baseCx())
+				})
+				hc.Settle()
+				assertVerifyClean(t, hc)
+			}
+			box := resolveNodeByRef(hc, boxRef)
+			if tc.focused && box.flags&flagHasFocus == 0 {
+				t.Fatal("precondition failed: expected static node focused")
+			}
+			if tc.disabled && box.flags&flagDisabled == 0 {
+				t.Fatal("precondition failed: expected static node disabled")
+			}
+
+			// Switch static -> dynamic with identical core + state slot override + Transition(200ms).
+			useDyn.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			if box.cold == nil || box.cold.anim == nil || !hc.liveTree().anim.hasTransition(box.id) {
+				t.Fatalf("%s: first frame after static->dynamic switch must start animMoving", tc.name)
+			}
+			rs0, _ := box.effectiveResolvedStyle()
+			if rs0 == nil || !approxFloat32(rs0.bg.R, blue.Resolve(LightTheme()).R, 1e-3) {
+				t.Fatalf("%s: first frame must start from static blue baseline, not jump to red: got %+v", tc.name, rs0)
+			}
+
+			hc.Advance(100 * time.Millisecond)
+			assertVerifyClean(t, hc)
+			rsMid, _ := box.effectiveResolvedStyle()
+			if rsMid == nil || !(rsMid.bg.R > 0.35 && rsMid.bg.R < 0.65) {
+				t.Fatalf("%s: expected intermediate color at 100ms, got %+v", tc.name, rsMid)
+			}
+
+			hc.Advance(120 * time.Millisecond)
+			assertVerifyClean(t, hc)
+			if box.cold.anim != nil {
+				t.Fatalf("%s: expected transition settled and cleared, got %+v", tc.name, box.cold.anim)
+			}
+			rsEnd, _ := box.effectiveResolvedStyle()
+			if rsEnd == nil || rsEnd.bg != red.Resolve(LightTheme()) {
+				t.Fatalf("%s: expected settled red bg, got %+v", tc.name, rsEnd)
+			}
+		})
 	}
 }
 

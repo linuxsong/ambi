@@ -1162,7 +1162,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 		normalReturn := false
 		defer func() {
 			if !normalReturn {
-				refPipe.rollbackStyleAnimTx()
+				refPipe.rollbackStyleAnimTx(nil)
 				refPipe.rollbackOverlayPublishTx()
 				refTree.pruneDeadRefs()
 				refTree.pruneDeadTextFieldHosts()
@@ -2191,12 +2191,12 @@ func compareScrollbarAutoHideTimer(mainPipe, refPipe *framePipeline, mainToRef m
 }
 
 func scrollbarAffine2DEqual(a, b scrollbarAffine2D) bool {
-	return float32Equal(a.a, b.a) &&
-		float32Equal(a.b, b.b) &&
-		float32Equal(a.c, b.c) &&
-		float32Equal(a.d, b.d) &&
-		float32Equal(a.tx, b.tx) &&
-		float32Equal(a.ty, b.ty)
+	return float64Equal(a.a, b.a) &&
+		float64Equal(a.b, b.b) &&
+		float64Equal(a.c, b.c) &&
+		float64Equal(a.d, b.d) &&
+		float64Equal(a.tx, b.tx) &&
+		float64Equal(a.ty, b.ty)
 }
 
 func comparePresentedScrollbars(mainRB, refRB *renderBridge, mainToRef map[NodeID]NodeID) error {

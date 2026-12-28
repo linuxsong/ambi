@@ -33,9 +33,10 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if t == nil {
 		return nil
 	}
+	scale := normalizeScale(t.presentedScale)
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(t)
 	if escapeCloseBtn != nil && !nodeBlockedByOverlay(t, escapeModal) {
-		if hit := hitTestNode(t, escapeCloseBtn, pt, 1); hit != nil {
+		if hit := hitTestNode(t, escapeCloseBtn, pt, newPhysEffectState(layerRootViewport(escapeCloseBtn), scale)); hit != nil {
 			return hit
 		}
 	}
@@ -52,7 +53,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 			children = overlayContentChildren(ovNode)
 		}
 		for _, ch := range slices.Backward(children) {
-			if hit := hitTestNode(t, ch, pt, 1); hit != nil {
+			if hit := hitTestNode(t, ch, pt, newPhysEffectState(ovNode.clipRect, scale)); hit != nil {
 				return hit
 			}
 		}
@@ -63,10 +64,11 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if activeModalNode(t) != nil {
 		return nil
 	}
-	return hitTestNode(t, t.rootNode(), pt, 1)
+	root := t.rootNode()
+	return hitTestNode(t, root, pt, newPhysEffectState(layerRootViewport(root), scale))
 }
 
-func hitTestNode(t *treeStore, n *RenderNode, pt Point, accLogical float32) *RenderNode {
+func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *RenderNode {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
 		return nil
 	}
@@ -76,36 +78,30 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, accLogical float32) *Ren
 	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
 		return nil
 	}
-	nextLogical := accLogical
+	nextPhys, ok := phys.stepNode(n)
+	if !ok {
+		return nil
+	}
 	if es, er, effActive := nodeVisualEffect(n); effActive {
-		basePhys := float32(1)
-		if t != nil {
-			basePhys = normalizeScale(t.presentedScale)
-		}
-		var ok bool
-		nextLogical, ok = stepEffectScale(n, accLogical, basePhys, es, er)
-		if !ok {
-			return nil
-		}
 		pt, ok = unmapPointByEffect(n, es, er, pt)
 		if !ok {
 			return nil
 		}
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
-		childPt := pt
-		if n.flags&flagScrollable != 0 {
-			if sc := n.scrollCold(); sc != nil {
-				var scale float32 = 1
-				if t != nil {
-					scale = normalizeScale(t.presentedScale)
+		childPhys := nextPhys.stepClip(n)
+		childPhys, ok = childPhys.stepScroll(n)
+		if ok {
+			childPt := pt
+			if n.flags&flagScrollable != 0 {
+				if sc := n.scrollCold(); sc != nil {
+					childPt = childPt.Add(sc.presentedScrollShift(childPhys.basePhys))
 				}
-				childPt = childPt.Add(sc.presentedScrollShift(scale))
 			}
-		}
-		for _, ch := range slices.Backward(n.children) {
-			if hit := hitTestNode(t, ch, childPt, nextLogical); hit != nil {
-				return hit
+			for _, ch := range slices.Backward(n.children) {
+				if hit := hitTestNode(t, ch, childPt, childPhys); hit != nil {
+					return hit
+				}
 			}
 		}
 	}

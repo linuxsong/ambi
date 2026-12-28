@@ -222,21 +222,184 @@ func canMapBoundsFinite(n *RenderNode, es, er float32) bool {
 	return ok
 }
 
-// stepEffectScale checks the shared dual-domain (logical + physical) scale
-// invertibility and finite-bounds guard across Paint, HitTest, and Unmap.
-func stepEffectScale(n *RenderNode, accLogical, basePhys, es, er float32) (nextLogical float32, ok bool) {
-	nextLogical = accLogical * es
-	nextPhys := basePhys * nextLogical
-	if !validEffectDomain(es, er) || !isInvertibleScale32(nextLogical) || !isInvertibleScale32(nextPhys) || !canMapBoundsFinite(n, es, er) {
-		return 0, false
+// physEffectState mirrors internal/scene's cumulative physical transform and
+// clip stack across Paint, HitTest, Unmap, and Scrollbar so visual existence
+// and pointer interaction agree identically on all 2.5D trees.
+type physEffectState struct {
+	basePhys   float32
+	accLogical float32
+	xf         scene.Transform
+	physClip   scene.Rect
+	has25D     bool
+}
+
+func layerRootViewport(top *RenderNode) Rect {
+	if top == nil {
+		return Rect{}
 	}
-	origin := effectOriginPoint(n)
-	if !isFinite(origin.X) || !isFinite(origin.Y) ||
-		float64(nextPhys)*math.Abs(float64(origin.X)) > math.MaxFloat32 ||
-		float64(nextPhys)*math.Abs(float64(origin.Y)) > math.MaxFloat32 {
-		return 0, false
+	if top.parentPtr != nil && top.parentPtr.isOverlayHost() {
+		return top.parentPtr.clipRect
 	}
-	return nextLogical, true
+	return top.clipRect
+}
+
+func newPhysEffectState(viewport Rect, scale float32) physEffectState {
+	basePhys := normalizeScale(scale)
+	physW := float32(int(math.Round(float64(viewport.Width) * float64(basePhys))))
+	physH := float32(int(math.Round(float64(viewport.Height) * float64(basePhys))))
+	return physEffectState{
+		basePhys:   basePhys,
+		accLogical: 1,
+		xf:         scene.Transform{Scale: basePhys},
+		physClip:   scene.Rect{X: viewport.X * basePhys, Y: viewport.Y * basePhys, W: physW, H: physH},
+	}
+}
+
+func sceneRectFinite(r scene.Rect) bool {
+	return isFinite(r.X) && isFinite(r.Y) && isFinite(r.W) && isFinite(r.H) &&
+		isFinite(r.X+r.W) && isFinite(r.Y+r.H)
+}
+
+func nodePhysGeometryFinite(n *RenderNode, xf scene.Transform) bool {
+	if !sceneRectFinite(xf.Rect(toSceneRect(n.bounds))) {
+		return false
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	radii := resolvedRadii(rs, dir)
+	borderW := resolvedBorderWidths(rs, dir)
+	var maxR, maxB float32
+	for i := range 4 {
+		maxR = max(maxR, radii[i])
+		maxB = max(maxB, borderW[i])
+	}
+	if (maxR > 0 && !isFinite(maxR*xf.Scale)) || (maxB > 0 && !isFinite(maxB*xf.Scale)) {
+		return false
+	}
+	if n.flags&flagHasFocus != 0 && !n.bounds.Empty() {
+		ringBounds := expandRect(n.bounds, focusRingWidth)
+		if !sceneRectFinite(xf.Rect(toSceneRect(ringBounds))) || !isFinite((maxR+focusRingWidth)*xf.Scale) {
+			return false
+		}
+	}
+	return true
+}
+
+// sceneLayerVisibleRect mirrors internal/scene's Layer.visible(nil, r) so
+// Paint, HitTest, Unmap, and Scrollbar synchronously reject rotation layers
+// whose inverse-mapped physical clip overflows float32.
+func sceneLayerVisibleRect(es, er float32, layerOrigin scene.Point, r scene.Rect) (scene.Rect, bool) {
+	if r.Empty() {
+		return scene.Rect{}, false
+	}
+	inv := scene.Layer{Scale: float32(1 / float64(es)), Rotation: -er, Origin: layerOrigin}
+	x0, y0 := float32(math.Inf(1)), float32(math.Inf(1))
+	x1, y1 := float32(math.Inf(-1)), float32(math.Inf(-1))
+	for _, c := range [4]scene.Point{
+		{X: r.X, Y: r.Y},
+		{X: r.X + r.W, Y: r.Y},
+		{X: r.X, Y: r.Y + r.H},
+		{X: r.X + r.W, Y: r.Y + r.H},
+	} {
+		p := inv.Map(c)
+		if !isFinite(p.X) || !isFinite(p.Y) {
+			return scene.Rect{}, false
+		}
+		x0, y0, x1, y1 = min(x0, p.X), min(y0, p.Y), max(x1, p.X), max(y1, p.Y)
+	}
+	x0, y0 = float32(math.Floor(float64(x0)-1)), float32(math.Floor(float64(y0)-1))
+	x1, y1 = float32(math.Ceil(float64(x1)+1)), float32(math.Ceil(float64(y1)+1))
+	res := scene.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+	if !sceneRectFinite(res) || res.Empty() {
+		return scene.Rect{}, false
+	}
+	return res, true
+}
+
+func stepSceneScrollTransform(xf scene.Transform, snapX, snapY, basePhys float32) (scene.Transform, bool) {
+	if snapX == 0 && snapY == 0 {
+		return xf, true
+	}
+	nextXF := xf
+	if nextXF.Scale == basePhys {
+		nextXF.X -= snapX
+		nextXF.Y -= snapY
+	} else {
+		inv := 1 / basePhys
+		nextXF = nextXF.Translate(-snapX*inv, -snapY*inv)
+	}
+	if !validSceneTransform(nextXF) {
+		return scene.Transform{}, false
+	}
+	return nextXF, true
+}
+
+func (s physEffectState) stepNode(n *RenderNode) (physEffectState, bool) {
+	if n.isTransparentHost() {
+		return s, true
+	}
+	next := s
+	es, er, effActive := nodeVisualEffect(n)
+	if effActive {
+		nextLogical := s.accLogical * es
+		nextPhys := s.basePhys * nextLogical
+		origin := effectOriginPoint(n)
+		if !validEffectDomain(es, er) || !isInvertibleScale32(nextLogical) || !isInvertibleScale32(nextPhys) ||
+			!isFinite(origin.X) || !isFinite(origin.Y) || !canMapBoundsFinite(n, es, er) {
+			return physEffectState{}, false
+		}
+		next.accLogical = nextLogical
+		next.has25D = true
+		if er != 0 {
+			layerOrigin := s.xf.Apply(toScenePoint(origin))
+			if !isFinite(layerOrigin.X) || !isFinite(layerOrigin.Y) {
+				return physEffectState{}, false
+			}
+			layerVis, okVis := sceneLayerVisibleRect(es, er, layerOrigin, s.physClip)
+			if !okVis {
+				return physEffectState{}, false
+			}
+			next.physClip = layerVis
+		} else {
+			nextXF := s.xf.ScaleAbout(es, toScenePoint(origin))
+			if !validSceneTransform(nextXF) {
+				return physEffectState{}, false
+			}
+			next.xf = nextXF
+		}
+	}
+	if next.has25D && !nodePhysGeometryFinite(n, next.xf) {
+		return physEffectState{}, false
+	}
+	return next, true
+}
+
+func (s physEffectState) stepClip(n *RenderNode) physEffectState {
+	if n.flags&flagClips == 0 {
+		return s
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
+	inner := paddingBoxRect(n.bounds, borderW)
+	s.physClip = s.xf.Rect(toSceneRect(inner)).Intersect(s.physClip)
+	return s
+}
+
+func (s physEffectState) stepScroll(n *RenderNode) (physEffectState, bool) {
+	var scCold *scrollCold
+	if n.flags&flagScrollable != 0 {
+		scCold = n.scrollCold()
+	}
+	if scCold == nil {
+		return s, true
+	}
+	snapX, snapY := scCold.snappedPhysicalShift(s.basePhys)
+	nextXF, ok := stepSceneScrollTransform(s.xf, snapX, snapY, s.basePhys)
+	if !ok {
+		return physEffectState{}, false
+	}
+	s.xf = nextXF
+	return s, true
 }
 
 // applyNodeSummaryEffect applies 2.5D visual effect bounds expansion to (ink, hit)
@@ -338,25 +501,37 @@ func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point,
 		}
 		chain = append(chain, cur)
 	}
-	basePhys := normalizeScale(t.presentedScale)
-	accLogical := float32(1)
+	var phys physEffectState
+	if len(chain) > 0 {
+		phys = newPhysEffectState(layerRootViewport(chain[len(chain)-1]), t.presentedScale)
+	}
 	pt := winPt
 	for i := range slices.Backward(chain) {
 		cur := chain[i]
+		var ok bool
+		phys, ok = phys.stepNode(cur)
+		if !ok {
+			return Point{}, false
+		}
 		if es, er, effActive := nodeVisualEffect(cur); effActive {
-			nextLogical, ok := stepEffectScale(cur, accLogical, basePhys, es, er)
-			if !ok || cur.hitExtent.Empty() {
+			if cur.hitExtent.Empty() {
 				return Point{}, false
 			}
 			pt, ok = unmapPointByEffect(cur, es, er, pt)
 			if !ok {
 				return Point{}, false
 			}
-			accLogical = nextLogical
 		}
-		if i > 0 && cur.flags&flagScrollable != 0 {
-			if sc := cur.scrollCold(); sc != nil {
-				pt = pt.Add(sc.presentedScrollShift(basePhys))
+		if i > 0 {
+			phys = phys.stepClip(cur)
+			phys, ok = phys.stepScroll(cur)
+			if !ok {
+				return Point{}, false
+			}
+			if cur.flags&flagScrollable != 0 {
+				if sc := cur.scrollCold(); sc != nil {
+					pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
+				}
 			}
 		}
 	}

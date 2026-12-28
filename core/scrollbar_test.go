@@ -836,7 +836,7 @@ func TestScrollbarAutoHideFixedPoint2BitMaskDisplacementFlashAndEmptyRoot(t *tes
 		if st.scrollUndo.flashLen != 4 || len(st.scrollUndo.flashExt) != 1 {
 			t.Fatalf("expected scrollFrameUndo cap=4 + 1 slow-path ext, got len=%d ext=%d", st.scrollUndo.flashLen, len(st.scrollUndo.flashExt))
 		}
-		hc5.win.pipeline.rollbackScrollFrameMutations(st)
+		hc5.win.pipeline.rollbackScrollFrameMutations(st, nil)
 		if len(hc5.win.pipeline.scrollbar.pendingFlashScrollIDs) != 0 {
 			t.Fatalf("rollback failed to truncate pendingFlashScrollIDs: %v", hc5.win.pipeline.scrollbar.pendingFlashScrollIDs)
 		}

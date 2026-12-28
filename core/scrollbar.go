@@ -38,7 +38,7 @@ type scrollbarAxisState struct {
 }
 
 type scrollbarAffine2D struct {
-	a, b, c, d, tx, ty float32
+	a, b, c, d, tx, ty float64
 }
 
 func identityScrollbarAffine2D() scrollbarAffine2D {
@@ -50,20 +50,18 @@ func (m scrollbarAffine2D) isLinearIdentity() bool {
 }
 
 func (m scrollbarAffine2D) isFinite() bool {
-	return isFinite(m.a) && isFinite(m.b) && isFinite(m.c) && isFinite(m.d) && isFinite(m.tx) && isFinite(m.ty)
+	return isFinite64(m.a) && isFinite64(m.b) && isFinite64(m.c) && isFinite64(m.d) && isFinite64(m.tx) && isFinite64(m.ty)
 }
 
 func (m scrollbarAffine2D) translate(dx, dy float32) scrollbarAffine2D {
 	dx64, dy64 := float64(dx), float64(dy)
-	tx := float64(m.tx) + float64(m.a)*dx64 + float64(m.c)*dy64
-	ty := float64(m.ty) + float64(m.b)*dx64 + float64(m.d)*dy64
 	return scrollbarAffine2D{
 		a:  m.a,
 		b:  m.b,
 		c:  m.c,
 		d:  m.d,
-		tx: float32(tx),
-		ty: float32(ty),
+		tx: m.tx + m.a*dx64 + m.c*dy64,
+		ty: m.ty + m.b*dx64 + m.d*dy64,
 	}
 }
 
@@ -81,14 +79,13 @@ func (m scrollbarAffine2D) concatEffect(origin Point, es, er float32) scrollbarA
 	}
 	etx := ox - (m00*ox + m01*oy)
 	ety := oy - (m10*ox + m11*oy)
-	a, b, c, d := float64(m.a), float64(m.b), float64(m.c), float64(m.d)
 	return scrollbarAffine2D{
-		a:  float32(a*m00 + c*m10),
-		b:  float32(b*m00 + d*m10),
-		c:  float32(a*m01 + c*m11),
-		d:  float32(b*m01 + d*m11),
-		tx: float32(a*etx + c*ety + float64(m.tx)),
-		ty: float32(b*etx + d*ety + float64(m.ty)),
+		a:  m.a*m00 + m.c*m10,
+		b:  m.b*m00 + m.d*m10,
+		c:  m.a*m01 + m.c*m11,
+		d:  m.b*m01 + m.d*m11,
+		tx: m.a*etx + m.c*ety + m.tx,
+		ty: m.b*etx + m.d*ety + m.ty,
 	}
 }
 
@@ -96,24 +93,22 @@ func (m scrollbarAffine2D) invert() (scrollbarAffine2D, bool) {
 	if !m.isFinite() {
 		return scrollbarAffine2D{}, false
 	}
-	a, b, c, d := float64(m.a), float64(m.b), float64(m.c), float64(m.d)
-	det := a*d - b*c
+	det := m.a*m.d - m.b*m.c
 	if !(det > 0) || math.IsInf(det, 0) {
 		return scrollbarAffine2D{}, false
 	}
 	invDet := 1.0 / det
-	ia := d * invDet
-	ib := -b * invDet
-	ic := -c * invDet
-	id := a * invDet
-	tx, ty := float64(m.tx), float64(m.ty)
+	ia := m.d * invDet
+	ib := -m.b * invDet
+	ic := -m.c * invDet
+	id := m.a * invDet
 	res := scrollbarAffine2D{
-		a:  float32(ia),
-		b:  float32(ib),
-		c:  float32(ic),
-		d:  float32(id),
-		tx: float32(-(ia*tx + ic*ty)),
-		ty: float32(-(ib*tx + id*ty)),
+		a:  ia,
+		b:  ib,
+		c:  ic,
+		d:  id,
+		tx: -(ia*m.tx + ic*m.ty),
+		ty: -(ib*m.tx + id*m.ty),
 	}
 	if !res.isFinite() {
 		return scrollbarAffine2D{}, false
@@ -125,8 +120,8 @@ func (m scrollbarAffine2D) apply(pt Point) (Point, bool) {
 	if !isFinite(pt.X) || !isFinite(pt.Y) {
 		return Point{}, false
 	}
-	x := float64(m.a)*float64(pt.X) + float64(m.c)*float64(pt.Y) + float64(m.tx)
-	y := float64(m.b)*float64(pt.X) + float64(m.d)*float64(pt.Y) + float64(m.ty)
+	x := m.a*float64(pt.X) + m.c*float64(pt.Y) + m.tx
+	y := m.b*float64(pt.X) + m.d*float64(pt.Y) + m.ty
 	fx, okX := finiteFloat32From64(x)
 	fy, okY := finiteFloat32From64(y)
 	if !okX || !okY {
@@ -523,20 +518,25 @@ func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) 
 		}
 		chain = append(chain, cur)
 	}
-	basePhys := normalizeScale(t.presentedScale)
-	accLogical := float32(1)
+	var phys physEffectState
+	if len(chain) > 0 {
+		phys = newPhysEffectState(layerRootViewport(chain[len(chain)-1]), t.presentedScale)
+	}
 	pt := winPt
 	for i, cur := range slices.Backward(chain) {
+		var ok bool
+		phys, ok = phys.stepNode(cur)
+		if !ok {
+			return Point{}, false
+		}
 		if es, er, effActive := nodeVisualEffect(cur); effActive {
-			nextLogical, ok := stepEffectScale(cur, accLogical, basePhys, es, er)
-			if !ok || cur.hitExtent.Empty() {
+			if cur.hitExtent.Empty() {
 				return Point{}, false
 			}
 			pt, ok = unmapPointByEffect(cur, es, er, pt)
 			if !ok {
 				return Point{}, false
 			}
-			accLogical = nextLogical
 		}
 		if cur.flags&flagClips != 0 {
 			rs, _ := cur.effectiveResolvedStyle()
@@ -545,9 +545,16 @@ func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) 
 				return Point{}, false
 			}
 		}
-		if i > 0 && cur.flags&flagScrollable != 0 {
-			if sc := cur.scrollCold(); sc != nil {
-				pt = pt.Add(sc.presentedScrollShift(basePhys))
+		if i > 0 {
+			phys = phys.stepClip(cur)
+			phys, ok = phys.stepScroll(cur)
+			if !ok {
+				return Point{}, false
+			}
+			if cur.flags&flagScrollable != 0 {
+				if sc := cur.scrollCold(); sc != nil {
+					pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
+				}
 			}
 		}
 	}
@@ -761,21 +768,19 @@ func buildLocalScrollbarAxisGeom(
 
 func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rect, bool) {
 	top := chain[len(chain)-1]
-	clip := top.clipRect
-	if top.parentPtr != nil && top.parentPtr.isOverlayHost() {
-		clip = top.parentPtr.clipRect
-	}
+	clip := layerRootViewport(top)
 	if clip.Empty() {
 		return Rect{}, false
 	}
-	accLogical := float32(1)
+	phys := newPhysEffectState(clip, s)
 	for i, cur := range slices.Backward(chain) {
-		if es, er, effActive := nodeVisualEffect(cur); effActive {
-			nextLogical, ok := stepEffectScale(cur, accLogical, s, es, er)
-			if !ok || cur.inkBounds.Empty() {
-				return Rect{}, false
-			}
-			accLogical = nextLogical
+		es, er, effActive := nodeVisualEffect(cur)
+		var ok bool
+		phys, ok = phys.stepNode(cur)
+		if !ok || (effActive && cur.inkBounds.Empty()) {
+			return Rect{}, false
+		}
+		if effActive {
 			clip = unmapRectByEffectExact(cur, es, er, clip)
 			if clip.Empty() {
 				return Rect{}, false
@@ -783,6 +788,11 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rec
 		}
 		if i == 0 {
 			continue
+		}
+		phys = phys.stepClip(cur)
+		phys, ok = phys.stepScroll(cur)
+		if !ok {
+			return Rect{}, false
 		}
 		if cur.flags&flagClips != 0 {
 			ancRS, _ := cur.effectiveResolvedStyle()

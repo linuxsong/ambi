@@ -16,12 +16,26 @@ func assertSceneFinite(t *testing.T, sc *scene.Scene) {
 		return
 	}
 	for i, q := range sc.Quads {
-		if !isFinite(q.Bounds.X) || !isFinite(q.Bounds.Y) || !isFinite(q.Bounds.W) || !isFinite(q.Bounds.H) {
-			t.Fatalf("quad[%d] has non-finite bounds: %+v", i, q.Bounds)
+		if !sceneRectFinite(q.Bounds) || !isFinite(q.BorderWidth) ||
+			!isFinite(q.Radii[0]) || !isFinite(q.Radii[1]) || !isFinite(q.Radii[2]) || !isFinite(q.Radii[3]) {
+			t.Fatalf("quad[%d] has non-finite fields: %+v", i, q)
+		}
+	}
+	for i, cm := range sc.ClipMasks {
+		if !sceneRectFinite(cm.Rect) ||
+			!isFinite(cm.Radii[0]) || !isFinite(cm.Radii[1]) || !isFinite(cm.Radii[2]) || !isFinite(cm.Radii[3]) ||
+			!isFinite(cm.Insets[0]) || !isFinite(cm.Insets[1]) || !isFinite(cm.Insets[2]) || !isFinite(cm.Insets[3]) {
+			t.Fatalf("clipMask[%d] has non-finite fields: %+v", i, cm)
+		}
+	}
+	for i, sh := range sc.Shadows {
+		if !sceneRectFinite(sh.Bounds) || !isFinite(sh.Blur) || !isFinite(sh.Spread) ||
+			!isFinite(sh.Radii[0]) || !isFinite(sh.Radii[1]) || !isFinite(sh.Radii[2]) || !isFinite(sh.Radii[3]) {
+			t.Fatalf("shadow[%d] has non-finite fields: %+v", i, sh)
 		}
 	}
 	for i, l := range sc.Layers {
-		if !isFinite(l.Scale) || !isFinite(l.Rotation) || !isFinite(l.Origin.X) || !isFinite(l.Origin.Y) {
+		if !isFinite(l.Scale) || !isFinite(l.Rotation) || !isFinite(l.Origin.X) || !isFinite(l.Origin.Y) || !sceneRectFinite(l.Bounds) {
 			t.Fatalf("layer[%d] has non-finite fields: %+v", i, l)
 		}
 	}
@@ -1261,7 +1275,7 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 		if _, ok := (scrollbarAffine2D{}).invert(); ok {
 			t.Fatal("zero affine must fail invert")
 		}
-		if _, ok := (scrollbarAffine2D{a: float32(math.NaN()), d: 1}).invert(); ok {
+		if _, ok := (scrollbarAffine2D{a: math.NaN(), d: 1}).invert(); ok {
 			t.Fatal("NaN affine must fail invert")
 		}
 		if _, ok := identityScrollbarAffine2D().apply(Point{X: float32(math.Inf(1)), Y: 0}); ok {
@@ -1270,7 +1284,7 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 		if _, ok := identityScrollbarAffine2D().mapRectAABB(Rect{}); ok {
 			t.Fatal("empty rect must fail mapRectAABB")
 		}
-		if pointInPresentedClip(presentedScrollbarClip{winBounds: Rect{Width: 10, Height: 10}, hasXF: true, invXF: scrollbarAffine2D{a: float32(math.Inf(1)), d: 1}}, Point{X: 1, Y: 1}) {
+		if pointInPresentedClip(presentedScrollbarClip{winBounds: Rect{Width: 10, Height: 10}, hasXF: true, invXF: scrollbarAffine2D{a: math.Inf(1), d: 1}}, Point{X: 1, Y: 1}) {
 			t.Fatal("non-finite invXF clip must fail closed")
 		}
 
@@ -1358,10 +1372,10 @@ func TestEffect25DNestedLargeScaleOriginOverflowRejectsPaintAndHitTest(t *testin
 	if innerCanvasDraws != 0 {
 		t.Fatalf("nested 1e19*1e18 non-zero origin node must be rejected by Paint, got draws=%d", innerCanvasDraws)
 	}
-	if _, ok := stepEffectScale(inner, 1e19, 1, 1e18, 0); ok {
-		t.Fatal("stepEffectScale must reject nested 1e19*1e18 when nextPhys*|origin| overflows float32")
-	}
 	origin := effectOriginPoint(inner)
+	if _, ok := windowToNodeHitPoint(hc.liveTree(), inner, origin); ok {
+		t.Fatal("windowToNodeHitPoint must reject nested 1e19*1e18 overflow")
+	}
 	if hit := hitTestTree(hc.liveTree(), origin); hit == inner {
 		t.Fatalf("HitTest must reject nested 1e19*1e18 non-zero origin node synchronously with Paint")
 	}
@@ -1408,6 +1422,9 @@ func TestEffect25DScrollbarSingularOrOverflowCurXFSkipsThumbAndRecord(t *testing
 			sc := &scene.Scene{}
 			prevXF := pipe.scrollbar.curXF
 			prevRec := pipe.scrollbar.recordSnap
+			pipe.scrollbar.commitLog = pipe.scrollbar.commitLog[:0]
+			pipe.scrollbar.animLog = pipe.scrollbar.animLog[:0]
+			pipe.scrollbar.trackedLog = pipe.scrollbar.trackedLog[:0]
 			pipe.scrollbar.curXF = tc.curXF
 			pipe.scrollbar.recordSnap = true
 			workSnap := pipe.render.workScrollbarSnap()
@@ -1422,6 +1439,593 @@ func TestEffect25DScrollbarSingularOrOverflowCurXFSkipsThumbAndRecord(t *testing
 			if len(workSnap.axes) != 0 {
 				t.Fatalf("%s: expected 0 recorded scrollbar axes, got %d", tc.name, len(workSnap.axes))
 			}
+			if len(pipe.scrollbar.commitLog) != 0 || len(pipe.scrollbar.animLog) != 0 || len(pipe.scrollbar.trackedLog) != 0 {
+				t.Fatalf("%s: non-emittable scrollbar axis must leave commit/anim/tracked logs empty, got (%d,%d,%d)",
+					tc.name, len(pipe.scrollbar.commitLog), len(pipe.scrollbar.animLog), len(pipe.scrollbar.trackedLog))
+			}
 		})
 	}
+}
+
+func TestEffect25DUnifiedPhysStepperCounterexampleMatrix(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.2, 0.2)
+
+	t.Run("1_hidpi_scale2_1e37_origin0", func(t *testing.T) {
+		t.Parallel()
+		ref := NewRef()
+		svRef := NewRef()
+		draws := 0
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				ScrollView(ScrollViewSpec{
+					Axis:  ScrollAxisVertical,
+					Child: Div().Style(NewStyle().Width(40).Height(120).Build()),
+				}).Ref(svRef).Style(NewStyle().Width(40).Height(40).ScrollbarVisibilityY(ScrollbarVisibilityVisible).Build()),
+				Div().Style(
+					NewStyle().Absolute().Top(0).Left(0).Width(20).Height(20).Opacity(0).
+						ScaleEffect(1e37).EffectOrigin(0, 0).Build(),
+				),
+				Canvas(func(p *Painter) {
+					draws++
+					p.FillRect(0, 0, 20, 20, red)
+				}).Ref(ref).Style(
+					NewStyle().Absolute().Top(0).Left(0).Width(20).Height(20).Background(red).
+						ScaleEffect(1e37).EffectOrigin(0, 0).Build(),
+				),
+			),
+			Width:                200,
+			Height:               200,
+			Scale:                2.0,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if draws != 0 {
+			t.Fatalf("HiDPI scale=2 1e37 origin(0,0) must be rejected by Paint: draws=%d", draws)
+		}
+		n := resolveNodeByRef(hc, ref)
+		paintsBefore := hc.Counters().Paints
+		hc.liveTree().markDirty(n, subDirtyCanvasCheck)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore || draws != 0 {
+			t.Fatalf("check-only pre-scan must reject HiDPI scale=2 1e37 node without repaint: paints %d->%d draws=%d",
+				paintsBefore, hc.Counters().Paints, draws)
+		}
+		pt := Point{X: 5, Y: 5}
+		if hit := hitTestTree(hc.liveTree(), pt); hit == n {
+			t.Fatal("HitTest must reject HiDPI scale=2 1e37 origin(0,0)")
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), n, pt); ok {
+			t.Fatal("windowToNodeHitPoint must reject HiDPI scale=2 1e37 origin(0,0)")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), n, pt); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject HiDPI scale=2 1e37 origin(0,0)")
+		}
+		sv := resolveNodeByRef(hc, svRef)
+		for _, ax := range hc.pipeline().render.presentedScrollbars().axes {
+			if ax.nodeID != sv.id {
+				t.Fatalf("unexpected presented scrollbar axis %+v", ax)
+			}
+		}
+	})
+
+	t.Run("2_overflow_hidden_nested_1e19_1e18_origin0", func(t *testing.T) {
+		t.Parallel()
+		innerRef := NewRef()
+		draws := 0
+		hc := newAnimManualHeadless(t, Div(
+			Div(
+				Canvas(func(p *Painter) {
+					draws++
+					p.FillRect(0, 0, 40, 40, red)
+				}).Style(NewStyle().Width(40).Height(40).Build()),
+			).Ref(innerRef).Style(
+				NewStyle().Width(40).Height(40).OverflowHidden().Radius(6).Background(red).
+					ScaleEffect(1e18).EffectOrigin(0, 0).Build(),
+			),
+		).Style(
+			NewStyle().Width(40).Height(40).OverflowHidden().Radius(8).
+				ScaleEffect(1e19).EffectOrigin(0, 0).Build(),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if draws != 0 {
+			t.Fatalf("nested OverflowHidden 1e19*1e18 origin(0,0) must reject inner Paint, got draws=%d", draws)
+		}
+		inner := resolveNodeByRef(hc, innerRef)
+		pt := Point{X: 10, Y: 10}
+		if hit := hitTestTree(hc.liveTree(), pt); hit == inner {
+			t.Fatal("HitTest must reject nested OverflowHidden 1e19*1e18 origin(0,0)")
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), inner, pt); ok {
+			t.Fatal("windowToNodeHitPoint must reject nested OverflowHidden 1e19*1e18 origin(0,0)")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), inner, pt); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject nested OverflowHidden 1e19*1e18 origin(0,0)")
+		}
+	})
+
+	t.Run("3a_cumulative_translation_1_18e36_x_1_35", func(t *testing.T) {
+		t.Parallel()
+		childRef := NewRef()
+		draws := 0
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				Canvas(func(p *Painter) {
+					draws++
+					p.FillRect(0, 0, 40, 40, red)
+				}).Ref(childRef).Style(
+					NewStyle().Width(40).Height(40).Background(red).
+						ScaleEffect(1.35).EffectOrigin(212.0/40.0, 212.0/40.0).Build(),
+				),
+			).Style(
+				NewStyle().Width(40).Height(40).
+					ScaleEffect(1.18e36).EffectOrigin(220.0/40.0, 220.0/40.0).Build(),
+			),
+			Width:                300,
+			Height:               300,
+			Scale:                1.0,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if draws != 0 {
+			t.Fatalf("cumulative translation overflow (1.18e36 * 1.35) must reject child Paint, got draws=%d", draws)
+		}
+		child := resolveNodeByRef(hc, childRef)
+		pt := Point{X: 212, Y: 212}
+		if hit := hitTestTree(hc.liveTree(), pt); hit == child {
+			t.Fatal("HitTest must reject cumulative translation overflow (1.18e36 * 1.35)")
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), child, pt); ok {
+			t.Fatal("windowToNodeHitPoint must reject cumulative translation overflow (1.18e36 * 1.35)")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), child, pt); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject cumulative translation overflow (1.18e36 * 1.35)")
+		}
+	})
+
+	t.Run("3b_redteam_2p100_O_2p28m64_C_0_25", func(t *testing.T) {
+		t.Parallel()
+		pScale := float32(math.Ldexp(1, 100))
+		bigOrigin := float32((1 << 28) - 64)
+		childRef := NewRef()
+		draws := 0
+		hc := newAnimManualHeadless(t, Div(
+			Canvas(func(p *Painter) {
+				draws++
+				p.FillRect(0, 0, 1, 1, red)
+			}).Ref(childRef).Style(
+				NewStyle().Width(1).Height(1).Background(red).
+					ScaleEffect(0.25).EffectOrigin(-bigOrigin, -bigOrigin).Build(),
+			),
+		).Style(
+			NewStyle().Width(1).Height(1).
+				ScaleEffect(pScale).EffectOrigin(bigOrigin, bigOrigin).Build(),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if draws != 0 {
+			t.Fatalf("redteam 2^100 * 0.25 opposite-origin translation overflow must reject child Paint, got draws=%d", draws)
+		}
+		child := resolveNodeByRef(hc, childRef)
+		pt := Point{X: 1, Y: 1}
+		if hit := hitTestTree(hc.liveTree(), pt); hit == child {
+			t.Fatal("HitTest must reject redteam 2^100 * 0.25 overflow")
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), child, pt); ok {
+			t.Fatal("windowToNodeHitPoint must reject redteam 2^100 * 0.25 overflow")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), child, pt); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject redteam 2^100 * 0.25 overflow")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		rot  float32
+	}{
+		{name: "4a_shrinking_child_1e38_x_0_2_er0", rot: 0},
+		{name: "4b_shrinking_child_1e38_x_0_2_er0_1", rot: 0.1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			childRef := NewRef()
+			draws := 0
+			childSB := NewStyle().MarginLeft(4).MarginTop(4).Width(2).Height(2).
+				Background(red).ScaleEffect(0.2)
+			if tc.rot != 0 {
+				childSB.RotationEffect(tc.rot)
+			}
+			hc := newAnimManualHeadless(t, Div(
+				Canvas(func(p *Painter) {
+					draws++
+					p.FillRect(0, 0, 2, 2, red)
+				}).Ref(childRef).Style(childSB.Build()),
+			).Style(
+				NewStyle().Width(2).Height(2).ScaleEffect(1e38).EffectOrigin(0, 0).Build(),
+			), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			sc := hc.pipeline().render.presentedScene()
+			assertSceneFinite(t, sc)
+			if draws != 0 {
+				t.Fatalf("%s: shrinking child must be rejected by Paint, got draws=%d", tc.name, draws)
+			}
+			child := resolveNodeByRef(hc, childRef)
+			pt := Point{X: 5, Y: 5}
+			if hit := hitTestTree(hc.liveTree(), pt); hit == child {
+				t.Fatalf("%s: HitTest must reject shrinking child", tc.name)
+			}
+			if _, ok := windowToNodeHitPoint(hc.liveTree(), child, pt); ok {
+				t.Fatalf("%s: windowToNodeHitPoint must reject shrinking child", tc.name)
+			}
+			if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), child, pt); ok {
+				t.Fatalf("%s: mapWindowPointToNodeChecked must reject shrinking child", tc.name)
+			}
+		})
+	}
+
+	t.Run("5_magnified_scrollview_1e38_offset_y5", func(t *testing.T) {
+		t.Parallel()
+		svRef := NewRef()
+		childRef := NewRef()
+		innerSVRef := NewRef()
+		ctrl := NewScrollController()
+		occCtrl := NewScrollController()
+		draws := 0
+
+		hc := newAnimManualHeadless(t, Div(
+			// Visible ScrollView enables presentedScrollbarSnapshot recording so the Opacity(0) ScrollView exercises zero-opacity child scroll rejection.
+			ScrollView(ScrollViewSpec{
+				Axis:  ScrollAxisVertical,
+				Child: Div().Style(NewStyle().Width(40).Height(120).Build()),
+			}).Style(NewStyle().Width(40).Height(40).ScrollbarVisibilityY(ScrollbarVisibilityVisible).Build()),
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: occCtrl,
+				Child:      Div().Style(NewStyle().Width(1).Height(2).MarginBottom(10).Build()),
+			}).Style(NewStyle().Absolute().Top(0).Left(0).Width(2).Height(2).Opacity(0).ScaleEffect(1e38).EffectOrigin(0, 0).Build()),
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child: Div(
+					Canvas(func(p *Painter) {
+						draws++
+						p.FillRect(0, 0, 1, 2, red)
+					}).Ref(childRef).Style(NewStyle().Width(1).Height(2).MarginBottom(10).Build()),
+					Div(
+						Div().Style(NewStyle().Width(1).Height(10).Build()),
+					).Ref(innerSVRef).Style(
+						NewStyle().Absolute().Inset(0).Width(1).Height(2).OverflowYScroll().
+							ScrollbarVisibilityY(ScrollbarVisibilityVisible).Build(),
+					),
+				).Style(NewStyle().Width(1).Height(2).MarginBottom(10).Build()),
+			}).Ref(svRef).Style(
+				NewStyle().Absolute().Top(0).Left(0).Width(2).Height(2).ScaleEffect(1e38).EffectOrigin(0, 0).Build(),
+			),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		assertSceneFinite(t, hc.pipeline().render.presentedScene())
+		if draws == 0 {
+			t.Fatal("precondition failed: child must draw at offset.Y == 0")
+		}
+
+		drawsBeforeScroll := draws
+		// Scroll by Y=5 -> 1e38 * (-5) = -Inf in child layer transform!
+		hc.Run(func(any) {
+			ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 5, ScrollOptions{})
+			occCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 5, ScrollOptions{})
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		assertSceneFinite(t, hc.pipeline().render.presentedScene())
+		if draws != drawsBeforeScroll {
+			t.Fatalf("magnified ScrollView 1e38 + offset.Y=5 must skip child Paint, draws %d -> %d", drawsBeforeScroll, draws)
+		}
+
+		// Trigger canvas check-only pre-scan while scrolled at offset.Y=5 so walkCanvasCheckSubtree exercises stepScroll rejection.
+		child := resolveNodeByRef(hc, childRef)
+		paintsBefore := hc.Counters().Paints
+		hc.liveTree().markDirty(child, subDirtyCanvasCheck)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore || draws != drawsBeforeScroll {
+			t.Fatalf("canvas check-only pre-scan must also skip rejected scrolled child, paints %d->%d draws %d -> %d",
+				paintsBefore, hc.Counters().Paints, drawsBeforeScroll, draws)
+		}
+
+		innerSV := resolveNodeByRef(hc, innerSVRef)
+		pt := Point{X: 1, Y: 1}
+		if hit := hitTestTree(hc.liveTree(), pt); hit == child || hit == innerSV {
+			t.Fatalf("HitTest must reject children of ScrollView 1e38 + offset.Y=5, got %v", hit.id)
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), child, pt); ok {
+			t.Fatal("windowToNodeHitPoint must reject child of ScrollView 1e38 + offset.Y=5")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), child, pt); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject child of ScrollView 1e38 + offset.Y=5")
+		}
+		innerRS, _ := innerSV.effectiveResolvedStyle()
+		innerGeoms := computeScrollbarGeometry(innerSV, innerRS, 1, [2]bool{})
+		if innerGeoms[scrollbarVertical].ok || innerGeoms[scrollbarHorizontal].ok {
+			t.Fatalf("computeScrollbarLocalVisPB25D must reject nested ScrollView under 1e38 + offset.Y=5, got %+v", innerGeoms)
+		}
+		sv := resolveNodeByRef(hc, svRef)
+		for _, ax := range hc.pipeline().render.presentedScrollbars().axes {
+			if ax.nodeID == innerSV.id || ax.nodeID == sv.id {
+				t.Fatalf("expected rejected scrolled subtree to have no presented scrollbar axis, got %+v", ax)
+			}
+		}
+	})
+
+	t.Run("6_small_scale_rotation_layer_visible_overflow", func(t *testing.T) {
+		t.Parallel()
+		svRef := NewRef()
+		draws := 0
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisVertical,
+				Child: Canvas(func(p *Painter) {
+					draws++
+					p.FillRect(0, 0, 80, 300, red)
+				}).Style(NewStyle().Width(80).Height(300).Build()),
+			}).Ref(svRef).Style(
+				NewStyle().Width(80).Height(80).Background(red).
+					ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+					ScaleEffect(5e-38).RotationEffect(0.1).Build(),
+			),
+			Width:                300,
+			Height:               300,
+			Scale:                1.0,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if len(sc.Layers) != 0 || len(sc.Quads) != 0 || draws != 0 {
+			t.Fatalf("small-scale rotation Layer.visible overflow must reject before PushLayer/Canvas: layers=%d quads=%d draws=%d",
+				len(sc.Layers), len(sc.Quads), draws)
+		}
+		if axes := hc.pipeline().render.presentedScrollbars().axes; len(axes) != 0 {
+			t.Fatalf("small-scale rotation Layer.visible overflow must record 0 ghost scrollbars, got %+v", axes)
+		}
+		sv := resolveNodeByRef(hc, svRef)
+		origin := effectOriginPoint(sv)
+		if hit := hitTestTree(hc.liveTree(), origin); hit != nil {
+			t.Fatalf("HitTest must reject small-scale rotation Layer.visible overflow, got %v", hit.id)
+		}
+		if _, ok := windowToNodeHitPoint(hc.liveTree(), sv, origin); ok {
+			t.Fatal("windowToNodeHitPoint must reject small-scale rotation Layer.visible overflow")
+		}
+		if _, ok := mapWindowPointToNodeChecked(hc.liveTree(), sv, origin); ok {
+			t.Fatal("mapWindowPointToNodeChecked must reject small-scale rotation Layer.visible overflow")
+		}
+		svRS, _ := sv.effectiveResolvedStyle()
+		svGeoms := computeScrollbarGeometry(sv, svRS, 1, [2]bool{})
+		if svGeoms[scrollbarVertical].ok || svGeoms[scrollbarHorizontal].ok {
+			t.Fatalf("computeScrollbarGeometry must reject small-scale rotation Layer.visible overflow, got %+v", svGeoms)
+		}
+	})
+
+	t.Run("stepper_edge_guards_radius_border_focus_and_layer_visible_span", func(t *testing.T) {
+		t.Parallel()
+		// Empty viewport clip & layerRootViewport(nil).
+		if got := layerRootViewport(nil); !got.Empty() {
+			t.Fatalf("layerRootViewport(nil) = %+v, want empty", got)
+		}
+		if _, ok := sceneLayerVisibleRect(1, 0.1, scene.Point{}, scene.Rect{}); ok {
+			t.Fatal("empty clip must fail sceneLayerVisibleRect")
+		}
+		// Finite corners [-2e38, +2e38] whose span w=x1-x0 overflows float32.
+		if _, ok := sceneLayerVisibleRect(8e-37, 0.1, scene.Point{X: 150, Y: 150}, scene.Rect{X: 0, Y: 0, W: 300, H: 300}); ok {
+			t.Fatal("overflowing x1-x0 span must fail sceneLayerVisibleRect")
+		}
+
+		// nodePhysGeometryFinite: border radius, border width, and focus ring physical expansion overflow on 1x1 bounds.
+		phys := newPhysEffectState(Rect{Width: 100, Height: 100}, 1)
+		bigXF := scene.Transform{Scale: 1e38}
+		radNode := &RenderNode{bounds: Rect{Width: 1, Height: 1}, declaredStyle: NewStyle().Radius(8).Build()}
+		if nodePhysGeometryFinite(radNode, bigXF) {
+			t.Fatal("expected radius physical overflow rejection")
+		}
+		borderNode := &RenderNode{bounds: Rect{Width: 1, Height: 1}, declaredStyle: NewStyle().BorderWidth(8).Build()}
+		if nodePhysGeometryFinite(borderNode, bigXF) {
+			t.Fatal("expected border width physical overflow rejection")
+		}
+		focusNode := &RenderNode{bounds: Rect{Width: 1, Height: 1}, flags: flagHasFocus}
+		if nodePhysGeometryFinite(focusNode, bigXF) {
+			t.Fatal("expected focus ring physical bounds overflow rejection")
+		}
+		okNode := &RenderNode{bounds: Rect{Width: 1, Height: 1}}
+		if !nodePhysGeometryFinite(okNode, bigXF) {
+			t.Fatal("expected plain 1x1 node at scale 1e38 to remain finite")
+		}
+		if _, ok := phys.stepNode(&RenderNode{kind: kindFunc}); !ok {
+			t.Fatal("transparent host must pass stepNode unchanged")
+		}
+		if _, ok := (scrollbarAffine2D{a: 1e-150, d: 1e-150, tx: 1e200}).invert(); ok {
+			t.Fatal("expected float64 scrollbarAffine2D.invert to reject tx overflow")
+		}
+
+		// mapWindowPointToNodeChecked on a child inside a valid scrolled ScrollView applies presentedScrollShift.
+		childRef := NewRef()
+		ctrl := NewScrollController()
+		hc := newAnimManualHeadless(t, Div(
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child:      Div().Ref(childRef).Style(NewStyle().Width(60).Height(200).Build()),
+			}).Style(NewStyle().Width(60).Height(60).Build()),
+		), true)
+		hc.Settle()
+		hc.Run(func(any) {
+			ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 20, ScrollOptions{})
+		})
+		hc.Settle()
+		if mapped, ok := mapWindowPointToNodeChecked(hc.liveTree(), resolveNodeByRef(hc, childRef), Point{X: 10, Y: 10}); !ok || !approxFloat32(mapped.Y, 30, 0.5) {
+			t.Fatalf("mapWindowPointToNodeChecked scrolled child = (%+v, %v), want Y~=30", mapped, ok)
+		}
+	})
+}
+
+func TestEffect25DScale1eMinus37ScrollViewEndToEnd(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.2, 0.4, 0.8)
+	green := testRGB(0.2, 0.7, 0.3)
+
+	t.Run("default_center_origin_float64_invxf", func(t *testing.T) {
+		t.Parallel()
+		svRef := NewRef()
+		occRef := NewRef()
+		showOcc := NewState(false)
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			children := []Element{
+				ScrollView(ScrollViewSpec{
+					Axis: ScrollAxisVertical,
+					Child: Div().Style(
+						NewStyle().Width(80).Height(300).Background(blue).Build(),
+					),
+				}).Ref(svRef).Style(
+					NewStyle().Width(80).Height(80).Background(blue).
+						ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+						ScaleEffect(1e-37).Build(),
+				),
+			}
+			if showOcc.Get(cx) {
+				children = append(children,
+					Div().Ref(occRef).Style(
+						NewStyle().Absolute().Inset(0).Width(80).Height(80).Background(green).
+							ScaleEffect(1e-37).Build(),
+					),
+				)
+			}
+			return Div(Div(children...).Style(NewStyle().Width(80).Height(80).Build()))
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		assertSceneFinite(t, hc.pipeline().render.presentedScene())
+
+		sv := resolveNodeByRef(hc, svRef)
+		snap := hc.pipeline().render.presentedScrollbars()
+		if len(snap.axes) != 1 || snap.axes[0].nodeID != sv.id || !snap.axes[0].hasXF || !snap.axes[0].invXF.isFinite() {
+			t.Fatalf("float64 scrollbarAffine2D must preserve presentedScrollbarAxis for ScaleEffect(1e-37), got %+v", snap.axes)
+		}
+		if math.Abs(snap.axes[0].invXF.tx) <= math.MaxFloat32 {
+			t.Fatalf("expected float64 invXF.tx to exceed float32 range (-o/s = -4e38), got %v", snap.axes[0].invXF.tx)
+		}
+		if len(snap.clips) == 0 || !snap.clips[0].hasXF || !snap.clips[0].invXF.isFinite() {
+			t.Fatalf("expected finite hasXF presented clip for ScaleEffect(1e-37), got %+v", snap.clips)
+		}
+
+		// Hover at fixed origin (center, outside right-edge track) must stay clean without panic or spurious hover.
+		origin := effectOriginPoint(sv)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseMove,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			PointerID: int(MousePointerID),
+			PositionX: origin.X,
+			PositionY: origin.Y,
+		})
+		if hc.win.scroll.hover.target.nodeID.Valid() {
+			t.Fatalf("expected no spurious scrollbar hover at center origin %+v, got %+v", origin, hc.win.scroll.hover.target)
+		}
+
+		// Enable occluder covering the same origin: occluder must record finite float64 invXF and keep hover suppressed.
+		paintedSV := false
+		hc.liveTree().beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if n.id == sv.id {
+				paintedSV = true
+			}
+		}
+		showOcc.Set(true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+		if !paintedSV {
+			t.Fatal("expected Paint to enter valid ScaleEffect(1e-37) ScrollView")
+		}
+		snap = hc.pipeline().render.presentedScrollbars()
+		if len(snap.occluders) == 0 || !snap.occluders[0].hasXF || !snap.occluders[0].invXF.isFinite() {
+			t.Fatalf("expected finite hasXF presented occluder for ScaleEffect(1e-37), got %+v", snap.occluders)
+		}
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseMove,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			PointerID: int(MousePointerID),
+			PositionX: origin.X,
+			PositionY: origin.Y,
+		})
+		if hc.win.scroll.hover.target.nodeID.Valid() {
+			t.Fatalf("expected no spurious scrollbar hover under occluder at %+v, got %+v", origin, hc.win.scroll.hover.target)
+		}
+		assertVerifyClean(t, hc)
+	})
+
+	t.Run("origin0_emits_quads", func(t *testing.T) {
+		t.Parallel()
+		svRef := NewRef()
+		hc := newAnimManualHeadless(t, Div(
+			Div(
+				ScrollView(ScrollViewSpec{
+					Axis: ScrollAxisVertical,
+					Child: Div().Style(
+						NewStyle().Width(80).Height(300).Background(blue).Build(),
+					),
+				}).Ref(svRef).Style(
+					NewStyle().Width(80).Height(80).Background(blue).
+						ScrollbarVisibilityY(ScrollbarVisibilityVisible).
+						ScaleEffect(1e-37).EffectOrigin(0, 0).Build(),
+				),
+				Div().Style(
+					NewStyle().Absolute().Inset(0).Width(80).Height(80).Background(green).
+						ScaleEffect(1e-37).EffectOrigin(0, 0).Build(),
+				),
+			).Style(NewStyle().Width(80).Height(80).Build()),
+		), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		sc := hc.pipeline().render.presentedScene()
+		assertSceneFinite(t, sc)
+		if len(sc.Quads) < 2 {
+			t.Fatalf("expected Paint to emit quads for ScaleEffect(1e-37) origin(0,0), got %d", len(sc.Quads))
+		}
+		sv := resolveNodeByRef(hc, svRef)
+		snap := hc.pipeline().render.presentedScrollbars()
+		if len(snap.axes) != 1 || snap.axes[0].nodeID != sv.id || !snap.axes[0].hasXF || !snap.axes[0].invXF.isFinite() {
+			t.Fatalf("expected presentedScrollbarAxis for ScaleEffect(1e-37) origin(0,0), got %+v", snap.axes)
+		}
+		if len(snap.occluders) == 0 || !snap.occluders[0].hasXF || !snap.occluders[0].invXF.isFinite() {
+			t.Fatalf("expected presented occluder for ScaleEffect(1e-37) origin(0,0), got %+v", snap.occluders)
+		}
+	})
 }

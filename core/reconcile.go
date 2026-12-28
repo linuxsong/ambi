@@ -1620,7 +1620,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	oldRS, oldHasRaw, oldRaw := snapshotNodePrevStyle(n, &oldScratch)
 	newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
 	paintRemoved := c.paintBindings != nil && paint == nil
-	if paintChanged || ((declChanged || !styleChainValueEqual(c.styleChain, chain)) && (oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS))) {
+	if paintChanged || declChanged || (!styleChainValueEqual(c.styleChain, chain) && (oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS))) {
 		t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 	}
 

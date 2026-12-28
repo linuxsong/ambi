@@ -620,7 +620,7 @@ func (p *Painter) frameTime() time.Time {
 	if !p.live() {
 		return time.Time{}
 	}
-	if p.rec != nil {
+	if p.rec != nil && p.canRecordAnimClock() {
 		p.rec.now = p.now
 	}
 	return p.now

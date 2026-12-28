@@ -1344,6 +1344,9 @@ func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
 	var nilP *Painter
 	nilP.stillMoving()
 	nilP.wakeAt(wake)
+	if got := nilP.frameTime(); !got.IsZero() {
+		t.Fatalf("nil Painter.frameTime() = %v, want zero", got)
+	}
 
 	dummyPipe := &framePipeline{}
 	dummyNode := &RenderNode{}
@@ -1357,6 +1360,14 @@ func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
 	} {
 		rec := &canvasSceneRecording{}
 		tc.p.rec = rec
+		gotNow := tc.p.frameTime()
+		if tc.p.live() {
+			if !gotNow.Equal(now) {
+				t.Fatalf("%s: frameTime() = %v, want %v", tc.name, gotNow, now)
+			}
+		} else if !gotNow.IsZero() {
+			t.Fatalf("%s: frameTime() = %v, want zero", tc.name, gotNow)
+		}
 		tc.p.stillMoving()
 		tc.p.wakeAt(wake)
 		if tc.p.readTarget != nil && (tc.p.readTarget.stillMoving || !tc.p.readTarget.delayWakeAt.IsZero()) {
@@ -1371,6 +1382,9 @@ func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
 	roRec := &canvasSceneRecording{}
 	roP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: roTarget, rec: roRec, now: now}
 	app.withPhase(phaseVerifyReadOnly, func() {
+		if got := roP.frameTime(); !got.Equal(now) {
+			t.Fatalf("VerifyReadOnly frameTime() = %v, want %v", got, now)
+		}
 		roP.stillMoving()
 		roP.wakeAt(wake)
 	})
@@ -1381,6 +1395,10 @@ func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
 	okTarget := &readRecorder{}
 	okRec := &canvasSceneRecording{}
 	okP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: okTarget, rec: okRec, now: now}
+	if got := okP.frameTime(); !got.Equal(now) || !okRec.now.Equal(now) {
+		t.Fatalf("live Painter.frameTime() = %v (rec.now=%v), want %v", got, okRec.now, now)
+	}
+	okRec.now = time.Time{}
 	okP.stillMoving()
 	okP.wakeAt(wake)
 	if !okTarget.stillMoving || !okTarget.delayWakeAt.Equal(wake) || !okRec.now.Equal(now) || !okRec.delayWakeAt.Equal(wake) {

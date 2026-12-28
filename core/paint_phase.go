@@ -90,7 +90,7 @@ type framePipeline struct {
 	lastWidth               float32
 	lastHeight              float32
 	lastScale               float32
-	paintEffectScale        float32
+	paintPhys               physEffectState
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
@@ -774,8 +774,9 @@ func (p *framePipeline) runCanvasCheckOnlyPreScan(root *RenderNode, viewport Rec
 }
 
 func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect, scale float32) bool {
+	initPhys := newPhysEffectState(viewport, scale)
 	if root != nil && root.dirty&subDirtyCanvasCheck != 0 {
-		if p.walkCanvasCheckSubtree(root, 1, viewport, scale, 1) {
+		if p.walkCanvasCheckSubtree(root, 1, viewport, scale, initPhys) {
 			return true
 		}
 	}
@@ -789,7 +790,7 @@ func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect
 			continue
 		}
 		for _, ch := range ovNode.children {
-			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale, 1) {
+			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale, initPhys) {
 				return true
 			}
 		}
@@ -829,13 +830,13 @@ func (p *framePipeline) childViewportForCanvasCheck(n *RenderNode, viewport Rect
 	return childViewport, false
 }
 
-func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32, accLogical float32) bool {
+func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32, phys physEffectState) bool {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() || n.dirty&subDirtyCanvasCheck == 0 {
 		return false
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale, accLogical) {
+			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale, phys) {
 				return true
 			}
 		}
@@ -849,13 +850,12 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 		return false
 	}
 	localViewport := viewport
-	nextLogical := accLogical
-	if es, er, effActive := nodeVisualEffect(n); effActive {
-		var ok bool
-		nextLogical, ok = stepEffectScale(n, accLogical, normalizeScale(scale), es, er)
-		if !ok || n.inkBounds.Empty() {
-			return false
-		}
+	es, er, effActive := nodeVisualEffect(n)
+	nextPhys, ok := phys.stepNode(n)
+	if !ok || (effActive && n.inkBounds.Empty()) {
+		return false
+	}
+	if effActive {
 		localViewport = unmapRectByEffect(n, es, er, viewport)
 	}
 	if n.kind == kindCanvas {
@@ -868,8 +868,13 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if skipChildren {
 		return false
 	}
+	childPhys := nextPhys.stepClip(n)
+	childPhys, ok = childPhys.stepScroll(n)
+	if !ok {
+		return false
+	}
 	for _, ch := range n.children {
-		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, nextLogical) {
+		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, childPhys) {
 			return true
 		}
 	}
@@ -1006,6 +1011,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
 	scrimHostID := topScrimHostID(p.tree)
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(p.tree)
@@ -1084,6 +1090,7 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
 	done := false
@@ -1136,28 +1143,19 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		return
 	}
 	es, er, effActive := nodeVisualEffect(n)
-	if effActive {
-		accLogical := p.paintEffectScale
-		if accLogical == 0 {
-			accLogical = 1
-		}
-		nextLogical, ok := stepEffectScale(n, accLogical, normalizeScale(scale), es, er)
-		if !ok || n.inkBounds.Empty() {
-			return
-		}
-		prevEffectScale := p.paintEffectScale
-		p.paintEffectScale = nextLogical
-		defer func() { p.paintEffectScale = prevEffectScale }()
+	prevPhys := p.paintPhys
+	nextPhys, okPhys := prevPhys.stepNode(n)
+	if !okPhys || (effActive && n.inkBounds.Empty()) {
+		return
 	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
 	needEffectLayer := effActive && (er != 0 || p.paintScaleCooldownEnd(n).After(p.now))
 	var prevXF, staticXF scene.Transform
 	useStaticScale := effActive && !needEffectLayer
 	if useStaticScale {
 		prevXF = sc.Transform()
 		staticXF = prevXF.ScaleAbout(es, toScenePoint(effectOriginPoint(n)))
-		if !validSceneTransform(staticXF) {
-			return
-		}
 	}
 	prevCurXF := p.scrollbar.curXF
 	prevEffectDepth := p.scrollbar.effectDepth
@@ -1223,6 +1221,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		}
 		p.pushPresentedClipForNode(n, borderW, radii)
 		pushedClip = true
+		p.paintPhys = nextPhys.stepClip(n)
 		visInner := inner
 		if !localViewport.Empty() {
 			visInner = inner.Intersect(localViewport)
@@ -1294,6 +1293,13 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		}
 		return
 	}
+	prevPhys := p.paintPhys
+	nextPhys, ok := prevPhys.stepScroll(n)
+	if !ok {
+		return
+	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
 	prevShiftLen := len(p.scrollbar.scrollShiftStack)
 	prevCurXF := p.scrollbar.curXF
 	sh := scCold.presentedScrollShift(scale)
@@ -1301,21 +1307,11 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 	p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
 	defer p.restoreScrollbarScrollState(prevShiftLen, prevCurXF)
 	snapX, snapY := scCold.snappedPhysicalShift(scale)
-	prevXF := sc.Transform()
 	if snapX != 0 || snapY != 0 {
 		normScale := normalizeScale(scale)
 		inv := 1 / normScale
-		var nextXF scene.Transform
-		if prevXF.Scale == normScale {
-			nextXF = prevXF
-			nextXF.X -= snapX
-			nextXF.Y -= snapY
-		} else {
-			nextXF = prevXF.Translate(-snapX*inv, -snapY*inv)
-		}
-		if !validSceneTransform(nextXF) {
-			return
-		}
+		prevXF := sc.Transform()
+		nextXF, _ := stepSceneScrollTransform(prevXF, snapX, snapY, normScale)
 		sc.SetTransform(nextXF)
 		defer sc.SetTransform(prevXF)
 		childViewport = Rect{

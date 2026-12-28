@@ -1138,12 +1138,11 @@ type semCacheOp struct {
 }
 
 type semExportScratch struct {
-	cacheOps         map[NodeID]semCacheOp
-	anonSelfDirty    map[NodeID]struct{}
-	anonSubDirty     map[NodeID]struct{}
-	anonOverlayDirty map[NodeID]struct{}
-	clearedNodes     []*RenderNode
-	clearedOvs       []*overlayCold
+	cacheOps      map[NodeID]semCacheOp
+	anonSelfDirty map[NodeID]struct{}
+	anonSubDirty  map[NodeID]struct{}
+	clearedNodes  []*RenderNode
+	clearedOvs    []*overlayCold
 }
 
 func (s *semExportScratch) reset() {
@@ -1153,7 +1152,6 @@ func (s *semExportScratch) reset() {
 	clear(s.cacheOps)
 	clear(s.anonSelfDirty)
 	clear(s.anonSubDirty)
-	clear(s.anonOverlayDirty)
 	clear(s.clearedNodes)
 	s.clearedNodes = s.clearedNodes[:0]
 	clear(s.clearedOvs)
@@ -1165,12 +1163,6 @@ func (s *semExportScratch) recordAnonDirtyNode(t *treeStore, n *RenderNode) {
 		return
 	}
 	if n.isOverlayHost() {
-		if _, ok := isActiveVisibleOverlayHost(n); ok {
-			if s.anonOverlayDirty == nil {
-				s.anonOverlayDirty = make(map[NodeID]struct{}, 4)
-			}
-			s.anonOverlayDirty[n.id] = struct{}{}
-		}
 		return
 	}
 	if s.anonSelfDirty == nil {
@@ -1179,12 +1171,6 @@ func (s *semExportScratch) recordAnonDirtyNode(t *treeStore, n *RenderNode) {
 	s.anonSelfDirty[n.id] = struct{}{}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
 		if p.isOverlayHost() {
-			if _, ok := isActiveVisibleOverlayHost(p); ok {
-				if s.anonOverlayDirty == nil {
-					s.anonOverlayDirty = make(map[NodeID]struct{}, 4)
-				}
-				s.anonOverlayDirty[p.id] = struct{}{}
-			}
 			return
 		}
 		if p.dirty&subDirtySemantics != 0 {

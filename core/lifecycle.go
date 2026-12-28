@@ -792,6 +792,8 @@ func (p *framePipeline) drainCommitLifecycle(
 	canDrainPost bool,
 ) {
 	app := p.tree.app
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
 	phaseTok := app.enterPhase(phaseDraining)
 	completed := false
 	defer func() {
@@ -850,6 +852,8 @@ func (p *framePipeline) drainPostEvents() {
 	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
+	tok := pushActiveUIApp(treeApp(p.tree))
+	defer popActiveUIApp(tok)
 	l := &p.lifecycle
 	l.drainingPostEvents = true
 	defer func() {

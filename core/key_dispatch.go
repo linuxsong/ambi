@@ -23,6 +23,12 @@ func (r *inputRouter) withNodeEventCx(t *treeStore, n *RenderNode, fn func(*Cx))
 	fn(cx)
 }
 
+func (r *inputRouter) withNodeEventCxKeepActionScope(t *treeStore, n *RenderNode, fn func(*Cx)) {
+	cx, depth := r.pushEventCxKeepActionScope(t, n, r.eventNow())
+	defer r.popEventCx(depth)
+	fn(cx)
+}
+
 func nodeEligibleForActionHandler(n *RenderNode) bool {
 	return n != nil && n.flags&(flagDead|flagHidden|flagDisabled) == 0
 }
@@ -156,7 +162,7 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
 		return
 	}
-	_ = r.win.dispatchActionWithSingleReport(func() error {
+	r.win.dispatchVoidActionWithSingleReport(func() error {
 		return r.win.dispatchDirect(targetID, call)
 	})
 }
@@ -344,7 +350,7 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 		}
 		fromID := w.keyActionOriginID()
 		handled := false
-		_ = w.dispatchActionWithSingleReport(func() error {
+		w.dispatchVoidActionWithSingleReport(func() error {
 			var err error
 			handled, err = w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
 			if !handled {
@@ -627,7 +633,7 @@ func (w *Window) dispatchNodeChainOnly(from *RenderNode, call ActionCall, stopAt
 			return false, nil
 		}
 		if h, found := matchNodeActionHandler(cur, callMeta); found {
-			r.withNodeEventCx(t, cur, func(cx *Cx) {
+			r.withNodeEventCxKeepActionScope(t, cur, func(cx *Cx) {
 				err = h.run(cx, arg)
 			})
 			return true, err
@@ -657,7 +663,7 @@ func (w *Window) dispatchAppActionHandler(call ActionCall) (handled bool, err er
 		layoutDir: w.pipeline.tree.effectiveLayoutDir(),
 		now:       w.input.eventNow(),
 	}
-	tok := pushActiveUIApp(w.app)
+	tok := pushActiveUIAppKeepActionScope(w.app)
 	defer popActiveUIApp(tok)
 	return true, h.run(cx, call.actionArg())
 }
@@ -739,23 +745,148 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 	return false, ErrNoHandler{Action: meta.name}
 }
 
+type errValVisit struct {
+	a, b uintptr
+	typ  reflect.Type
+}
+
+func markErrValVisited(visited *map[errValVisit]struct{}, a, b uintptr, typ reflect.Type) bool {
+	if *visited == nil {
+		*visited = make(map[errValVisit]struct{}, 4)
+	}
+	key := errValVisit{a: a, b: b, typ: typ}
+	if _, seen := (*visited)[key]; seen {
+		return true
+	}
+	(*visited)[key] = struct{}{}
+	return false
+}
+
+func errorSliceValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
+	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+		return false
+	}
+	if a.Len() == 0 || a.Pointer() == b.Pointer() {
+		return true
+	}
+	if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
+		return true
+	}
+	for i := range a.Len() {
+		if !errorValuesEqual(a.Index(i), b.Index(i), visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func errorMapValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
+	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+		return false
+	}
+	if a.Len() == 0 || a.Pointer() == b.Pointer() {
+		return true
+	}
+	if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
+		return true
+	}
+	iter := a.MapRange()
+	for iter.Next() {
+		bv := b.MapIndex(iter.Key())
+		if !bv.IsValid() || !errorValuesEqual(iter.Value(), bv, visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func errorValuesEqual(a, b reflect.Value, visited *map[errValVisit]struct{}) bool {
+	if a.Kind() != b.Kind() {
+		return false
+	}
+	if a.IsValid() && a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return float64Equal(a.Float(), b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		return complex128Equal(a.Complex(), b.Complex())
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Chan, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		return a.Pointer() == b.Pointer()
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		return errorValuesEqual(a.Elem(), b.Elem(), visited)
+	case reflect.Pointer:
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		if a.IsNil() || b.IsNil() {
+			return false
+		}
+		if markErrValVisited(visited, a.Pointer(), b.Pointer(), a.Type()) {
+			return true
+		}
+		return errorValuesEqual(a.Elem(), b.Elem(), visited)
+	case reflect.Array:
+		for i := range a.Len() {
+			if !errorValuesEqual(a.Index(i), b.Index(i), visited) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !errorValuesEqual(a.Field(i), b.Field(i), visited) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice:
+		return errorSliceValuesEqual(a, b, visited)
+	case reflect.Map:
+		return errorMapValuesEqual(a, b, visited)
+	default:
+		return !a.IsValid()
+	}
+}
+
 // errMatchesRecorded reports whether err matches any error already recorded in
-// the active lexical action-report slice. Uses reflect.Value.Comparable before
-// direct interface equality so dynamic uncomparable values (including structs
-// holding slice/map/func interface fields) never panic and fall back safely to
-// reflect.DeepEqual.
+// the active lexical action-report slice. Fast-paths simple float-free and
+// interface-free comparable types with direct interface equality; falls back
+// to cycle-safe recursive errorValuesEqual so non-nil funcs and NaN floats
+// match reflexively without panicking.
 func errMatchesRecorded(err error, recorded []error) bool {
 	vErr := reflect.ValueOf(err)
-	errComparable := vErr.Comparable()
+	errType := vErr.Type()
+	fastEq := vErr.Comparable() && !typeContainsFloat(errType) && !typeContainsInterface(errType)
 	for _, rec := range recorded {
-		if errComparable {
+		if fastEq {
 			if any(err) == any(rec) {
 				return true
 			}
 			continue
 		}
-		if reflect.TypeOf(rec) == vErr.Type() && reflect.DeepEqual(any(err), any(rec)) {
-			return true
+		if reflect.TypeOf(rec) == errType {
+			var visited map[errValVisit]struct{}
+			if errorValuesEqual(vErr, reflect.ValueOf(rec), &visited) {
+				return true
+			}
 		}
 	}
 	return false
@@ -977,36 +1108,31 @@ func (a *App) recordActionReportedErr(err error) {
 	r.reportedErrs = append(r.reportedErrs, err)
 }
 
-func (a *App) leaveActionReportDepth() {
-	a.actionReportDepth--
-	if a.actionReportDepth == 0 && a.actions != nil {
+func (a *App) truncateActionReportedErrs(mark int) {
+	if a.actions != nil && mark < len(a.actions.reportedErrs) {
 		r := a.actions
-		clear(r.reportedErrs)
-		r.reportedErrs = r.reportedErrs[:0]
-		r.reportBase = 0
+		clear(r.reportedErrs[mark:])
+		r.reportedErrs = r.reportedErrs[:mark]
 	}
 }
 
-func (a *App) pushActionReportScope() int {
-	if a.actions == nil {
-		return 0
+func (a *App) leaveActionReportDepth(startReported int) {
+	a.actionReportDepth--
+	if a.actionReportDepth == 0 {
+		a.truncateActionReportedErrs(startReported)
 	}
-	r := a.actions
-	prev := r.reportBase
-	r.reportBase = len(r.reportedErrs)
-	return prev
 }
 
-func (a *App) popActionReportScope(prev int) {
-	if a.actions == nil {
-		return
-	}
-	r := a.actions
-	if r.reportBase < len(r.reportedErrs) {
-		clear(r.reportedErrs[r.reportBase:])
-		r.reportedErrs = r.reportedErrs[:r.reportBase]
-	}
-	r.reportBase = prev
+func (w *Window) dispatchVoidActionWithSingleReport(run func() error) {
+	app := w.app
+	prevDepth := app.actionReportDepth
+	mark := app.reportedErrMark()
+	app.actionReportDepth = 0
+	defer func() {
+		app.truncateActionReportedErrs(mark)
+		app.actionReportDepth = prevDepth
+	}()
+	_ = w.dispatchActionWithSingleReport(run)
 }
 
 // dispatchActionWithSingleReport executes run inside the App's single UI-thread
@@ -1018,7 +1144,7 @@ func (w *Window) dispatchActionWithSingleReport(run func() error) error {
 	prevDepth := app.actionReportDepth
 	app.actionReportDepth = prevDepth + 1
 	startReported := app.reportedErrMark()
-	defer app.leaveActionReportDepth()
+	defer app.leaveActionReportDepth(startReported)
 	err := run()
 	if err == nil {
 		return nil

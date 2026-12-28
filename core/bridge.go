@@ -809,10 +809,14 @@ func closeWindowResourcesCollectPanic(w *Window) any {
 	merged = mergePanic(merged, callRecover(w.closeScreenshot))
 	merged = mergePanic(merged, callRecover(w.timers.closeAll))
 	merged = mergePanic(merged, callRecover(w.async.cancelAllTasks))
-	if w.pipeline != nil && w.pipeline.tree != nil {
-		merged = mergePanic(merged, callRecover(func() {
-			_ = w.pipeline.tree.unbindOverflowStatesForClose()
-		}))
+	if w.pipeline != nil {
+		clear(w.pipeline.lifecycle.pendingHiddenDismissals)
+		w.pipeline.lifecycle.pendingHiddenDismissals = nil
+		if w.pipeline.tree != nil {
+			merged = mergePanic(merged, callRecover(func() {
+				_ = w.pipeline.tree.unbindOverflowStatesForClose()
+			}))
+		}
 	}
 	return merged
 }

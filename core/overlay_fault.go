@@ -45,6 +45,8 @@ func faultCloseStyleCtx(base inheritedStyleCtx) inheritedStyleCtx {
 	clean := base
 	clean.hidden = false
 	clean.disabled = false
+	clean.focusExcluded = false
+	clean.interactionFlags = 0
 	clean.inErrorFallback = false
 	return clean
 }

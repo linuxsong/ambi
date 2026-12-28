@@ -33,7 +33,7 @@ func TestImageBufferConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		if w, h := d.Size(); w != 4 || h != 3 {
 			t.Fatalf("Size() = (%d,%d), want (4,3)", w, h)
 		}
-		// Mutating caller *image.RGBA must not affect ImageData pixels.
+		// Mutating caller *image.RGBA must not affect ImageBuffer pixels.
 		origPix0 := d.rgba.Pix[0]
 		src.Pix[0] ^= 0xff
 		if d.rgba.Pix[0] != origPix0 {
@@ -54,7 +54,7 @@ func TestImageBufferConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 			t.Fatalf("Size() after Update = (%d,%d), want (5,4)", w, h)
 		}
 
-		// Zero-value &ImageData{} lazily allocates a stable key on first Update.
+		// Zero-value &ImageBuffer{} lazily allocates a stable key on first Update.
 		var zero ImageBuffer
 		zero.Update(makeTestRGBA(2, 2, 5))
 		k1 := zero.key
@@ -1031,7 +1031,7 @@ func TestImageDataImmutableFromRGBAAndOOMGuards(t *testing.T) {
 			img  image.Image
 		}{
 			{"RGBA_short", &image.RGBA{Pix: make([]byte, 8), Stride: 16, Rect: image.Rect(0, 0, 4, 4)}},
-			{"RGBA_huge_stride", &image.RGBA{Pix: make([]byte, 64), Stride: 1 << 62, Rect: image.Rect(0, 0, 4, 4)}},
+			{"RGBA_huge_stride", &image.RGBA{Pix: make([]byte, 64), Stride: math.MaxInt / 2, Rect: image.Rect(0, 0, 4, 4)}},
 			{"NRGBA_bad_stride", &image.NRGBA{Pix: make([]byte, 64), Stride: 4, Rect: image.Rect(0, 0, 4, 4)}},
 			{"CMYK_short", &image.CMYK{Pix: make([]byte, 16), Stride: 16, Rect: image.Rect(0, 0, 4, 2)}},
 			{"RGBA64_short", &image.RGBA64{Pix: make([]byte, 16), Stride: 32, Rect: image.Rect(0, 0, 4, 2)}},

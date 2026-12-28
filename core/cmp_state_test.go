@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"math"
+	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -449,4 +451,45 @@ func TestIsComparablePublicPrimitive(t *testing.T) {
 		ID int
 	}{[]int{1}, 1}), true)
 	assertIsComparableMatchesSpec(t, "unexported_iface_int", unexportedIfaceHolder{v: 7}, true)
+}
+
+func TestIsComparablePlainStructZeroAllocs(t *testing.T) {
+	type plainPoint struct {
+		_ int
+		X int
+		Y string
+		Z bool
+	}
+	v := plainPoint{X: 3, Y: "ok", Z: true}
+	pt := reflect.TypeFor[plainPoint]()
+	if !IsComparable(v) || typeContainsInterface(pt) || typeContainsFloat(pt) {
+		t.Fatal("unexpected comparability classification for plainPoint")
+	}
+	// Go's reflect.(*structType).Field(i) uses zero-alloc staticuint64s on native OSes,
+	// but allocates []int{i} per field on js/wasip1 (no read-only data segment).
+	wantMax := float64(0)
+	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		wantMax = float64(pt.NumField())
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !IsComparable(v) {
+			t.Fatal("plainPoint must be comparable")
+		}
+	}); allocs > wantMax {
+		t.Fatalf("IsComparable(plainPoint) allocated %v allocs/op, want <= %v", allocs, wantMax)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if typeContainsInterface(pt) {
+			t.Fatal("plainPoint must not contain interface")
+		}
+	}); allocs > wantMax {
+		t.Fatalf("typeContainsInterface(plainPoint) allocated %v allocs/op, want <= %v", allocs, wantMax)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if typeContainsFloat(pt) {
+			t.Fatal("plainPoint must not contain float")
+		}
+	}); allocs > wantMax {
+		t.Fatalf("typeContainsFloat(plainPoint) allocated %v allocs/op, want <= %v", allocs, wantMax)
+	}
 }

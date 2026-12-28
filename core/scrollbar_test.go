@@ -2161,4 +2161,305 @@ func TestScrollbarIgnorePointerPassThroughAndDynamicToggle(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("skip_paint_live_scrollbar_mask_overlay_geom_clip_thumb_and_fallback", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Sibling mask toggles IgnorePointer(false) without Frame():
+		//    blocks PointerDown, resolves mask cursor, and prevents preInterruptPresentedScrollbarScroll.
+		t.Run("mask_ignore_pointer_false", func(t *testing.T) {
+			t.Parallel()
+			ctrl := NewScrollController()
+			maskIgnore := NewState(true)
+			maskDowns := 0
+			hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+				var mask Element = Div().
+					Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Cursor(CursorPointer).Build()).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if ev.Phase == PointerDown {
+							maskDowns++
+						}
+						return true
+					})
+				if maskIgnore.Get(cx) {
+					mask = IgnorePointer(mask)
+				}
+				return Div().Style(NewStyle().Width(120).Height(120).Build()).Children(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+					}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+					mask,
+				)
+			}), 150, 150, 1, nil)
+
+			// Hover visible scrollbar through IgnorePointer mask -> CursorDefault.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 80))
+			hc.Frame()
+			if hc.win.cursor.committed != CursorDefault {
+				t.Fatalf("initial hovered scrollbar cursor = %v, want CursorDefault", hc.win.cursor.committed)
+			}
+
+			// Toggle mask IgnorePointer(false) without Frame(), commit logical tree via KeyDown (skipPaint).
+			maskIgnore.Set(false)
+			hc.win.sendKey(KeyEvent{Key: "a"})
+			if hc.win.cursor.committed != CursorPointer {
+				t.Fatalf("cursor after mask IgnorePointer(false) without Frame() = %v, want CursorPointer", hc.win.cursor.committed)
+			}
+			// Queue programmatic scroll; immediate PointerDown on occluded scrollbar must NOT pre-interrupt or drag.
+			settled := false
+			settledOK := false
+			ctrl.ScrollToY(&Cx{app: hc.app, win: hc.win}, 200, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) {
+					settled = true
+					settledOK = ok
+				},
+			})
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 80))
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 80))
+			if maskDowns != 1 {
+				t.Fatalf("mask PointerDown count = %d, want 1", maskDowns)
+			}
+			if hc.win.scroll.drag.active() {
+				t.Fatalf("occluded scrollbar started drag: %+v", hc.win.scroll.drag)
+			}
+			if ctrl.Offset().Y != 200 {
+				t.Fatalf("pending ScrollToY was interrupted by occluded scrollbar click: offsetY=%v, want 200", ctrl.Offset().Y)
+			}
+			hc.Frame()
+			if !settled || !settledOK {
+				t.Fatalf("ScrollToY settlement = (%v, %v), want (true, true)", settled, settledOK)
+			}
+		})
+
+		// 2. Non-modal overlay opens over scrollbar, ScrollView moves/shrinks, and inner rounded clip tightens without Frame().
+		t.Run("non_modal_overlay_move_shrink_and_inner_clip", func(t *testing.T) {
+			t.Parallel()
+			ctrl := NewScrollController()
+			showOv := NewState(false)
+			svLeft := NewState(float32(0))
+			svWidth := NewState(float32(100))
+			svRadius := NewState(float32(0))
+			ovDowns := 0
+			hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+				var ov Element
+				if showOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position: &Point{X: 80, Y: 0},
+						Content: func(*Cx) Element {
+							return Div().
+								Style(NewStyle().Width(30).Height(100).Cursor(CursorPointer).Build()).
+								OnPointer(func(_ *Cx, ev PointerEvent) bool {
+									if ev.Phase == PointerDown {
+										ovDowns++
+									}
+									return true
+								})
+						},
+					})
+				}
+				return Div().Style(NewStyle().Width(140).Height(140).Cursor(CursorText).Build()).Children(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+					}).Style(NewStyle().
+						Absolute().
+						Left(svLeft.Get(cx)).
+						Top(0).
+						Width(svWidth.Get(cx)).
+						Height(100).
+						Border(6, RGB(0x222222)).
+						Radius(svRadius.Get(cx)).
+						Build()),
+					ov,
+				)
+			}), 150, 150, 1, nil)
+
+			// Hover visible scrollbar inside padding box (84..94, 6..94) -> CursorDefault.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 90, 50))
+			hc.Frame()
+			if hc.win.cursor.committed != CursorDefault {
+				t.Fatalf("initial scrollbar cursor = %v, want CursorDefault", hc.win.cursor.committed)
+			}
+
+			// 2a. Open non-modal overlay covering scrollbar WITHOUT Frame(): click goes to overlay & cursor becomes CursorPointer.
+			showOv.Set(true)
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 90, 50))
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 90, 50))
+			if ovDowns != 1 || hc.win.scroll.drag.active() || ctrl.Offset().Y != 0 {
+				t.Fatalf("non-modal overlay failed to block scrollbar without Frame(): ovDowns=%d drag=%+v off=%v",
+					ovDowns, hc.win.scroll.drag, ctrl.Offset())
+			}
+			if hc.win.cursor.committed != CursorPointer {
+				t.Fatalf("cursor over non-modal overlay = %v, want CursorPointer", hc.win.cursor.committed)
+			}
+			showOv.Set(false)
+			hc.Frame()
+
+			// 2b. Tighten inner rounded clip (Border=6, BorderRadius=10) WITHOUT Frame():
+			//     point (93.5, 6.5) is inside outer rounded rect (rawHit == ScrollView) and rectangular winHitRect,
+			//     but outside inner rounded clip -> hits !nodeAndAncestorsWindowInnerClipContains.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 93.5, 6.5))
+			hc.Frame()
+			if hc.win.cursor.committed != CursorDefault {
+				t.Fatalf("unclipped corner cursor = %v, want CursorDefault", hc.win.cursor.committed)
+			}
+			svRadius.Set(10)
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 93.5, 6.5))
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 93.5, 6.5))
+			if hc.win.scroll.drag.active() || ctrl.Offset().Y != 0 {
+				t.Fatalf("inner-clipped corner hit scrollbar without Frame(): drag=%+v off=%v", hc.win.scroll.drag, ctrl.Offset())
+			}
+			svRadius.Set(0)
+			hc.Frame()
+
+			// 2c. Shrink ScrollView width from 100 to 60 WITHOUT Frame(): old track at (90, 50) no longer hits.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 90, 50))
+			hc.Frame()
+			svWidth.Set(60)
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 90, 50))
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 90, 50))
+			if hc.win.scroll.drag.active() || ctrl.Offset().Y != 0 {
+				t.Fatalf("shrunk ScrollView old track hit scrollbar without Frame(): drag=%+v off=%v", hc.win.scroll.drag, ctrl.Offset())
+			}
+			if hc.win.cursor.committed != CursorText {
+				t.Fatalf("cursor after ScrollView shrink without Frame() = %v, want CursorText", hc.win.cursor.committed)
+			}
+			svWidth.Set(100)
+			hc.Frame()
+
+			// 2d. Move ScrollView right by 20px WITHOUT Frame(): old track at (90, 50) is now body, not live track.
+			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 90, 50))
+			hc.Frame()
+			svLeft.Set(20)
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 90, 50))
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 90, 50))
+			if hc.win.scroll.drag.active() || ctrl.Offset().Y != 0 {
+				t.Fatalf("moved ScrollView old track hit scrollbar without Frame(): drag=%+v off=%v", hc.win.scroll.drag, ctrl.Offset())
+			}
+		})
+
+		// 3. Programmatic ScrollController scroll without Frame(): clicking new live thumb starts drag,
+		//    and clicking old thumb position pages in the live direction (both vertical and horizontal).
+		t.Run("programmatic_scroll_live_thumb_and_page_direction", func(t *testing.T) {
+			t.Parallel()
+			vCtrl := NewScrollController()
+			hCtrl := NewScrollController()
+			hc := newScrollbarTestHeadless(t, Div().Style(NewStyle().Width(240).Height(120).Build()).Children(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: vCtrl,
+					Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+				}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: hCtrl,
+					Child:      Div().Style(NewStyle().Width(500).Height(100).Build()),
+				}).Style(NewStyle().Absolute().Left(120).Top(0).Width(100).Height(100).Build()),
+			), 240, 120, 1, nil)
+			hc.Frame()
+
+			// Scroll both to max (400) via skipPaint (KeyDown) WITHOUT calling Frame().
+			liveCx := &Cx{app: hc.app, win: hc.win}
+			vCtrl.ScrollToY(liveCx, 400, ScrollOptions{})
+			hCtrl.ScrollToX(liveCx, 400, ScrollOptions{})
+			hc.win.sendKey(KeyEvent{Key: "a"})
+			if vCtrl.Offset().Y != 400 || hCtrl.Offset().X != 400 {
+				t.Fatalf("skipPaint scroll did not commit: v=%v h=%v", vCtrl.Offset().Y, hCtrl.Offset().X)
+			}
+
+			// Vertical: click new live thumb at (95, 90) -> must start thumb drag, NOT page!
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 90))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragThumb {
+				t.Fatalf("vertical new-thumb click mode = %+v, want active scrollbarDragThumb", hc.win.scroll.drag)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 90))
+
+			// Vertical: click old thumb position (95, 10), now above live thumb -> must page UP!
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragTrackPage || vCtrl.Offset().Y >= 400 {
+				t.Fatalf("vertical old-thumb click did not page up: drag=%+v offY=%v", hc.win.scroll.drag, vCtrl.Offset().Y)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 10))
+
+			// Horizontal: click new live thumb at (210, 95) -> must start thumb drag!
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 210, 95))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragThumb {
+				t.Fatalf("horizontal new-thumb click mode = %+v, want active scrollbarDragThumb", hc.win.scroll.drag)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 210, 95))
+
+			// Horizontal: click old thumb position (130, 95), now left of live thumb -> must page LEFT!
+			hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 130, 95))
+			if !hc.win.scroll.drag.active() || hc.win.scroll.drag.mode != scrollbarDragTrackPage || hCtrl.Offset().X >= 400 {
+				t.Fatalf("horizontal old-thumb click did not page left: drag=%+v offX=%v", hc.win.scroll.drag, hCtrl.Offset().X)
+			}
+			hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 130, 95))
+		})
+
+		// 4. Overlapping inner/outer ScrollViews: inner toggles IgnorePointer(true) without Frame()
+		//    -> immediate click & cursor fall back to outer live scrollbar.
+		t.Run("overlapping_scrollviews_inner_ignore_pointer_falls_back_to_outer", func(t *testing.T) {
+			t.Parallel()
+			for _, nested := range []bool{true, false} {
+				name := "sibling"
+				if nested {
+					name = "nested"
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					outerCtrl := NewScrollController()
+					innerCtrl := NewScrollController()
+					innerIgnore := NewState(false)
+					hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+						var inner Element = ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: innerCtrl,
+							Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+						}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build())
+						if innerIgnore.Get(cx) {
+							inner = IgnorePointer(inner)
+						}
+						if nested {
+							return ScrollView(ScrollViewSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: outerCtrl,
+								Child:      Div().Style(NewStyle().Width(100).Height(500).Build()).Children(inner),
+							}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build())
+						}
+						return Div().Style(NewStyle().Width(120).Height(120).Cursor(CursorPointer).Build()).Children(
+							ScrollView(ScrollViewSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: outerCtrl,
+								Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+							}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+							inner,
+						)
+					}), 140, 140, 1, nil)
+
+					hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 80))
+					hc.Frame()
+					if len(hc.win.pipeline.render.presentedScrollbars().axes) != 2 {
+						t.Fatalf("expected 2 overlapping scrollbar axes, got %d", len(hc.win.pipeline.render.presentedScrollbars().axes))
+					}
+
+					// Toggle inner IgnorePointer(true) WITHOUT Frame(): click at (95, 80) must fall back to outer.
+					innerIgnore.Set(true)
+					hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 80))
+					if !hc.win.scroll.drag.active() || hc.win.scroll.drag.target.nodeID != outerCtrl.NodeID() {
+						t.Fatalf("%s fallback drag = %+v, want outer node %d", name, hc.win.scroll.drag, outerCtrl.NodeID())
+					}
+					if outerCtrl.Offset().Y <= 0 || innerCtrl.Offset().Y != 0 {
+						t.Fatalf("%s offsets after fallback click: outer=%v inner=%v", name, outerCtrl.Offset().Y, innerCtrl.Offset().Y)
+					}
+					hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 80))
+					if hc.win.cursor.committed != CursorDefault {
+						t.Fatalf("%s cursor over fallback outer scrollbar = %v, want CursorDefault", name, hc.win.cursor.committed)
+					}
+				})
+			}
+		})
+	})
 }

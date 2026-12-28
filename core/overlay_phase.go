@@ -82,13 +82,13 @@ func overlayPriorityKeyHigher(a, b overlayPriorityKey) bool {
 	return a.declIdx > b.declIdx
 }
 
-func snapshotOverlayPriorityKey(s *overlayScratch, t *treeStore, ovNode *RenderNode, ov *overlayCold) overlayPriorityKey {
+func snapshotOverlayPriorityKey(tx *presentRestartState, t *treeStore, ovNode *RenderNode, ov *overlayCold) overlayPriorityKey {
 	if ov == nil {
 		return overlayPriorityKey{}
 	}
 	var order []NodeID
-	if s != nil && len(s.prevOverlays) > 0 {
-		order = s.prevOverlays
+	if tx != nil && tx.prevOverlaysInit {
+		order = tx.prevOverlays[:tx.prevOverlaysLen]
 	} else if t != nil {
 		order = t.overlays
 	}
@@ -250,7 +250,6 @@ type overlayScratch struct {
 	nextQueue                  []*RenderNode
 	dfs                        []NodeID
 	placedOrder                []NodeID
-	prevOverlays               []NodeID
 	frameGKs                   map[GlobalKey]NodeID
 	frameRefs                  map[*Ref]NodeID
 	frameOverflowStates        map[*OverflowState]NodeID
@@ -269,7 +268,6 @@ func (s *overlayScratch) resetFast() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.prevOverlays = s.prevOverlays[:0]
 }
 
 func (s *overlayScratch) ensureMaps() {
@@ -315,7 +313,6 @@ func (s *overlayScratch) clearAll() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.prevOverlays = s.prevOverlays[:0]
 	clear(s.frameGKs)
 	clear(s.frameRefs)
 	if len(s.frameOverflowStates) > overflowScratchRetainCap {
@@ -393,6 +390,9 @@ type presentRestartState struct {
 	nestedHiddenDismissals   []pendingHiddenDismiss
 	relocatedOverlays        [maxActiveOverlays]NodeID
 	relocatedLen             int
+	prevOverlays             [maxActiveOverlays]NodeID
+	prevOverlaysLen          int
+	prevOverlaysInit         bool
 	frameCutoffSeq           uint64
 	scrollBatch              scrollCmdBatch
 	revealTx                 editableRevealRoundTx
@@ -405,6 +405,14 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+}
+
+func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
+	if st == nil || st.prevOverlaysInit {
+		return
+	}
+	st.prevOverlaysInit = true
+	st.prevOverlaysLen = copy(st.prevOverlays[:], overlays)
 }
 
 func (st *presentRestartState) recordNestedHiddenDismiss(item pendingHiddenDismiss) {
@@ -646,6 +654,7 @@ func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentResta
 
 func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
 	p.tree.presentedScale = normalizeScale(st.scale)
+	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
 	for {
 		root := p.tree.rootNode()
@@ -968,9 +977,9 @@ func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *Render
 func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx, tx *presentRestartState) overlayPhaseResult {
 	tx.markNeedLiveRefCommit()
 	tx.markNeedLiveScrollCtrlCommit()
+	tx.capturePrevOverlaysOnce(p.tree.overlays)
 	s := &p.ovScratch
 	s.ensureMaps()
-	s.prevOverlays = append(s.prevOverlays[:0], p.tree.overlays...)
 	defer s.clearAll()
 
 	if !p.verifyOnly && p.win != nil {
@@ -3482,13 +3491,13 @@ func (p *framePipeline) transferInactiveChildHiddenDismissals(ownerOv, childOv *
 	}
 }
 
-func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, s *overlayScratch, tx *presentRestartState) {
+func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, tx *presentRestartState) {
 	for _, n := range nodes {
 		if n == nil || n.flags&flagDead != 0 {
 			continue
 		}
 		if !n.isOverlayHost() {
-			p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
 			continue
 		}
 		childOv := n.overlayCold()
@@ -3500,15 +3509,15 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 		}
 		if childOv.state != overlayActive {
 			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
-			p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
 			continue
 		}
-		p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)
+		p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
 		if childOv.hiddenDismiss == hiddenDismissIdle &&
 			childOv.spec.dismissOnHidden &&
 			childOv.spec.onDismiss != nil &&
 			childOv.canTriggerHiddenDismiss() {
-			key := snapshotOverlayPriorityKey(s, p.tree, n, childOv)
+			key := snapshotOverlayPriorityKey(tx, p.tree, n, childOv)
 			childOv.beginHiddenDismiss(key)
 			if !p.verifyOnly && tx != nil {
 				// Advance to Queued and move ticket ownership to the live owner host
@@ -3540,13 +3549,13 @@ func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overl
 		return true
 	}
 	if ovNode.flags&flagHidden != 0 {
-		p.collectNestedHiddenDismissals(ov, ovNode.children, s, tx)
+		p.collectNestedHiddenDismissals(ov, ovNode.children, tx)
 		trigger := ov.hiddenDismiss == hiddenDismissIdle &&
 			ov.state == overlayActive &&
 			ov.spec.dismissOnHidden &&
 			ov.spec.onDismiss != nil &&
 			ov.canTriggerHiddenDismiss()
-		prevKey := snapshotOverlayPriorityKey(s, p.tree, ovNode, ov)
+		prevKey := snapshotOverlayPriorityKey(tx, p.tree, ovNode, ov)
 		p.deactivateOverlay(ovNode, overlayInactive, s, tx)
 		if trigger {
 			ov.beginHiddenDismiss(prevKey)

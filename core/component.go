@@ -128,6 +128,8 @@ func (n *effectNode) dispose() {
 	n.env = nil
 	if cleanup := n.cleanup; cleanup != nil {
 		n.cleanup = nil
+		tok := pushActiveUIApp(n.app)
+		defer popActiveUIApp(tok)
 		cleanup()
 	}
 }

@@ -1032,7 +1032,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 			t.Fatalf("dep drift check must not re-invoke paintFn: paintCalls=%d", paintCalls)
 		}
 
-		// 2. DE-2: ImageData deliveredVer drift (UI received newer version without repainting Canvas) detected read-only.
+		// 2. DE-2: ImageBuffer deliveredVer drift (UI received newer version without repainting Canvas) detected read-only.
 		entry := pipe.canvasImages.committed[img]
 		origDelivered := entry.deliveredVer
 		entry.deliveredVer = origDelivered + 1
@@ -1041,7 +1041,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 		entry.deliveredVer = origDelivered
 		pipe.canvasImages.committed[img] = entry
 		if err == nil {
-			t.Fatal("expected committed canvas ImageData drift mismatch")
+			t.Fatal("expected committed canvas ImageBuffer drift mismatch")
 		}
 
 		// 3. DE-1: Frame clock drift detected read-only when stillMoving == true && rec.now != p.now.
@@ -1332,6 +1332,106 @@ func TestAnimationTimePublicPrimitive(t *testing.T) {
 	}
 	if hc.Animating() {
 		t.Fatal("AnimationTime(eventCx) must not enable window Animating()")
+	}
+
+	// Forbidden lifecycle phases (OnUnmount / App.Close -> phaseDisposing, Resource.MutateInPlace -> phaseMutatingInPlace)
+	// must reject AnimationTime on a captured *Cx with lifecyclePhaseError{op: "AnimationTime"}.
+	showChild := NewState(true)
+	var capturedCx *Cx
+	var rootRes, childRes *Resource[int]
+	unmountChecked := false
+	closeUnmountChecked := false
+	closeApp := NewApp()
+	hcPhase := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:         closeApp,
+		Width:       80,
+		Height:      80,
+		ManualClock: true,
+		Root: Func(func(cx *Cx) Element {
+			var child Element
+			if showChild.Get(cx) {
+				child = Mount(func(ic *InitContext) *mountHookComp {
+					childRes = NewResource(
+						ic,
+						func(ReadContext) (int, bool) { return 0, false },
+						func(ResourceContext, int) (int, error) { return 0, nil },
+						WithDispose(func(int) {
+							unmountChecked = true
+							assertLifecycleOpPhase(t, "AnimationTime", phaseDisposing.String(), func() {
+								_ = AnimationTime(capturedCx)
+							})
+						}),
+					)
+					return &mountHookComp{}
+				})
+			}
+			return Column(
+				Mount(func(ic *InitContext) *mountHookComp {
+					rootRes = NewResource(
+						ic,
+						func(ReadContext) (int, bool) { return 0, false },
+						func(ResourceContext, int) (int, error) { return 0, nil },
+						WithDispose(func(int) {
+							closeUnmountChecked = true
+							assertLifecycleOpPhase(t, "AnimationTime", phaseDisposing.String(), func() {
+								_ = AnimationTime(capturedCx)
+							})
+						}),
+					)
+					return &mountHookComp{}
+				}),
+				child,
+			)
+		}),
+	})
+	hcPhase.win.Run(func(cx *Cx) { capturedCx = cx })
+	if capturedCx == nil || rootRes == nil || childRes == nil {
+		t.Fatal("failed to capture *Cx or *Resource for AnimationTime phase guard test")
+	}
+
+	rootRes.Mutate(7)
+	childRes.Mutate(9)
+	mutateChecked := false
+	rootRes.MutateInPlace(func(*int) {
+		mutateChecked = true
+		assertLifecycleOpPhase(t, "AnimationTime", phaseMutatingInPlace.String(), func() {
+			_ = AnimationTime(capturedCx)
+		})
+	})
+	if !mutateChecked {
+		t.Fatal("Resource.MutateInPlace callback did not run")
+	}
+
+	showChild.Set(false)
+	hcPhase.Frame()
+	if !unmountChecked {
+		t.Fatal("OnUnmount resource WithDispose callback did not run")
+	}
+
+	closeApp.closeApp()
+	if !closeUnmountChecked {
+		t.Fatal("App.Close resource WithDispose callback did not run")
+	}
+	hcPhase.Close()
+}
+
+func TestAnimationTimeCxZeroAllocs(t *testing.T) {
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:       64,
+		Height:      64,
+		ManualClock: true,
+		Root:        Div(),
+	})
+	defer hc.Close()
+	cx := &Cx{app: hc.app, win: hc.win, now: hc.win.pipeline.now}
+	if got := AnimationTime(cx); got.IsZero() {
+		t.Fatal("AnimationTime(cx) returned zero time")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = AnimationTime(cx)
+	})
+	if allocs != 0 {
+		t.Fatalf("AnimationTime(cx) allocated %v allocs/op, want 0", allocs)
 	}
 }
 

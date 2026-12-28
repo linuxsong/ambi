@@ -1631,6 +1631,10 @@ func compareNodeOverlay(
 			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated,
 			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.lastAnchorDir, ro.lastInheritBesideFlip, ro.hiddenDismiss, ro.hiddenDismissKey)
 	}
+	if (mo.dismissTicket == nil) != (ro.dismissTicket == nil) ||
+		(mo.dismissTicket != nil && mo.dismissTicket.state != ro.dismissTicket.state) {
+		return mismatchf("%s overlayCold dismissTicket mismatch: main=%+v ref=%+v", path, mo.dismissTicket, ro.dismissTicket)
+	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)
 	}
@@ -1766,7 +1770,8 @@ func compareIgnorePointerPair(
 		if err := sampleIgnorePointerNodeCenter(mainTree, refTree, eventGeometryNode(m), mainToRef, sampled); err != nil {
 			return err
 		}
-		return sampleIgnorePointerSubtreeLeaves(mainTree, refTree, m, mainToRef, sampled)
+		_, err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, m, mainToRef, sampled)
+		return err
 	}
 	for _, ch := range m.children {
 		if ch == nil {
@@ -1805,21 +1810,27 @@ func sampleIgnorePointerSubtreeLeaves(
 	n *RenderNode,
 	mainToRef map[NodeID]NodeID,
 	sampled *map[Point]struct{},
-) error {
+) (bool, error) {
 	if skipIgnorePointerSampleNode(n) {
-		return nil
+		return false, nil
 	}
-	if !n.isTransparentHost() && len(n.children) == 0 {
-		if err := sampleIgnorePointerNodeCenter(mainTree, refTree, n, mainToRef, sampled); err != nil {
-			return err
-		}
-	}
+	sampledAny := false
 	for _, ch := range n.children {
-		if err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, ch, mainToRef, sampled); err != nil {
-			return err
+		childSampled, err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, ch, mainToRef, sampled)
+		if err != nil {
+			return false, err
+		}
+		if childSampled {
+			sampledAny = true
 		}
 	}
-	return nil
+	if !sampledAny && !n.isTransparentHost() {
+		if err := sampleIgnorePointerNodeCenter(mainTree, refTree, n, mainToRef, sampled); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return sampledAny, nil
 }
 
 func sampleIgnorePointerPoint(

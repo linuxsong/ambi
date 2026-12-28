@@ -676,9 +676,17 @@ func freezeOfflineNodeCx(tree *treeStore, n *RenderNode, now time.Time, bounds R
 }
 
 func (r *inputRouter) pushEventCx(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
+	return r.pushEventCxWithActionScope(tree, n, now, true)
+}
+
+func (r *inputRouter) pushEventCxKeepActionScope(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
+	return r.pushEventCxWithActionScope(tree, n, now, false)
+}
+
+func (r *inputRouter) pushEventCxWithActionScope(tree *treeStore, n *RenderNode, now time.Time, resetActionScope bool) (*Cx, int) {
 	depth := r.eventCxDepth
 	r.eventCxDepth++
-	tok := pushActiveUIApp(treeApp(tree))
+	tok := pushActiveUIAppWithActionScope(treeApp(tree), resetActionScope)
 	if depth < len(r.eventCxStack) {
 		r.eventActiveAppStack[depth] = tok
 		cx := &r.eventCxStack[depth]
@@ -967,6 +975,8 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	if !ok {
 		return false
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
 	completed := false
 	defer func() {
@@ -2887,8 +2897,12 @@ func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
 	if plan := r.planOutsideClickDismiss(t, ev, 0, 0); plan.consumedOutside {
 		return
 	}
-	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
-	if !ok || !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
+	snap := r.win.pipeline.render.presentedScrollbars()
+	if !presentedScrollbarMayHit(snap, ev.Position) {
+		return
+	}
+	hit, _, _, ok := livePresentedScrollbarAxisAtPoint(t, snap, ev.Position, hitTestTree(t, ev.Position))
+	if !ok {
 		return
 	}
 	r.win.interruptScrollForNode(t, hit.nodeID)
@@ -3143,22 +3157,73 @@ func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis
 	return ok
 }
 
+func presentedScrollbarMayHit(snap *presentedScrollbarSnapshot, pt Point) bool {
+	return snap != nil && len(snap.axes) > 0 && snap.unionHit.Contains(pt)
+}
+
+func livePresentedScrollbarAxisAtPoint(
+	t *treeStore,
+	snap *presentedScrollbarSnapshot,
+	pt Point,
+	rawHit *RenderNode,
+) (presentedScrollbarAxis, *RenderNode, scrollbarAxisGeom, bool) {
+	if t == nil || rawHit == nil || !presentedScrollbarMayHit(snap, pt) {
+		return presentedScrollbarAxis{}, nil, scrollbarAxisGeom{}, false
+	}
+	var bestAx presentedScrollbarAxis
+	var bestNode *RenderNode
+	var bestGeom scrollbarAxisGeom
+	var bestCand scrollbarHitCandidate
+	found := false
+	for i := range snap.axes {
+		ax := snap.axes[i]
+		if !ax.winHitRect.Contains(pt) || !pointMatchesPresentedClips(snap.clips, ax.clipStart, ax.clipCount, pt) {
+			continue
+		}
+		n, geom, ok := liveScrollbarAxisGeom(t, ax.nodeID, ax.axis, false)
+		if !ok || !geom.winHitRect.Contains(pt) {
+			continue
+		}
+		if !nodeAndAncestorsWindowInnerClipContains(t, n, pt) {
+			continue
+		}
+		if !isSameLayerDescendantOrSelf(rawHit, n) {
+			continue
+		}
+		cand := scrollbarHitCandidate{
+			nodeID:     ax.nodeID,
+			axis:       ax.axis,
+			paintOrder: ax.paintOrder,
+			visible:    true,
+			inThumb:    pointInScrollbarThumbBand(ax.axis, geom.winHitRect, geom.winThumbRect, pt),
+		}
+		if !found || scrollbarCandidateBetter(cand, bestCand) {
+			bestAx = ax
+			bestNode = n
+			bestGeom = geom
+			bestCand = cand
+			found = true
+		}
+	}
+	return bestAx, bestNode, bestGeom, found
+}
+
 func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnIdx int, mask PointerButtons, ev PointerEvent) bool {
 	if r.win.scroll.drag.active() {
 		return false
 	}
-	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
-	if !ok {
+	snap := r.win.pipeline.render.presentedScrollbars()
+	if !presentedScrollbarMayHit(snap, ev.Position) {
 		return false
 	}
 	t := r.tree()
-	if !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
+	hit, n, geom, ok := livePresentedScrollbarAxisAtPoint(t, snap, ev.Position, hitTestTree(t, ev.Position))
+	if !ok {
 		return false
 	}
-	n := t.arena.resolve(hit.nodeID)
 	sc := n.scrollCold()
 	target := scrollbarTarget{nodeID: hit.nodeID, axis: hit.axis}
-	inThumb := pointInScrollbarThumbBand(hit.axis, hit.winHitRect, hit.winThumbRect, ev.Position)
+	inThumb := pointInScrollbarThumbBand(hit.axis, geom.winHitRect, geom.winThumbRect, ev.Position)
 	if inThumb {
 		ptrAxis, startOff := ev.Position.Y, sc.offset.Y
 		if hit.axis == scrollbarHorizontal {
@@ -3184,14 +3249,14 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 		next := sc.offset
 		if hit.axis == scrollbarHorizontal {
 			pageStep := max(float32(1), sc.viewport.Width*keyScrollPageRatio)
-			if ev.Position.X < hit.winThumbRect.X {
+			if ev.Position.X < geom.winThumbRect.X {
 				next.X = clampScrollAxis(sc.offset.X-pageStep, sc.min.X, sc.max.X)
 			} else {
 				next.X = clampScrollAxis(sc.offset.X+pageStep, sc.min.X, sc.max.X)
 			}
 		} else {
 			pageStep := max(float32(1), sc.viewport.Height*keyScrollPageRatio)
-			if ev.Position.Y < hit.winThumbRect.Y {
+			if ev.Position.Y < geom.winThumbRect.Y {
 				next.Y = clampScrollAxis(sc.offset.Y-pageStep, sc.min.Y, sc.max.Y)
 			} else {
 				next.Y = clampScrollAxis(sc.offset.Y+pageStep, sc.min.Y, sc.max.Y)

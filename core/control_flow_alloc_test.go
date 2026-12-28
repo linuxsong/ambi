@@ -57,7 +57,7 @@ func TestControlFlowEmptyPathsZeroAllocs(t *testing.T) {
 func TestSingleSlotZeroAllocs(t *testing.T) {
 	leaf := &stubElem{tag: "leaf"}
 	var typedNil *stubNilElem
-	wrappedEmpty := WithID("e", emptySlotSingleton)
+	wrappedEmpty := &identityElement{kind: identityExplicitID, text: "e", child: emptySlotSingleton}
 	wrappedLeaf := WithID("k", leaf)
 
 	cases := []struct {

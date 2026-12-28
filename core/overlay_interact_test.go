@@ -4091,6 +4091,79 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 			t.Fatalf("equal-(modalRank,attached,openSeq) declIdx drain order = %v, want [B A]", sibOrder)
 		}
 
+		// 1c. R8 P2-1: Same-frame needMainRestart after an earlier sibling overlay deactivates in pass 1
+		// must preserve frame-start prevOverlays in presentRestartState so later sibling keeps declIdx=2.
+		hideRest := NewState(false)
+		crashMid := NewState(false)
+		var restOrder []string
+		hcRest := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 10, Y: 10},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { restOrder = append(restOrder, "A") },
+							Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+					).Style(NewStyle().Width(60).Height(20).Hidden(hideRest.Get(cx)).Build()),
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Overlay(OverlaySpec{
+								Position: &Point{X: 60, Y: 10},
+								Content: func(ocx *Cx) Element {
+									if crashMid.Get(ocx) {
+										panic("r8-p2-1-restart-boom")
+									}
+									return Div().Style(NewStyle().Width(30).Height(20).Build())
+								},
+							})
+						},
+						func(error, func()) Element {
+							return Div().ID("r8-p2-1-fb").Style(NewStyle().Width(30).Height(20).Build())
+						},
+					),
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 110, Y: 10},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { restOrder = append(restOrder, "B") },
+							Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+					).Style(NewStyle().Width(60).Height(20).Hidden(hideRest.Get(cx)).Build()),
+				)
+			}),
+		})
+		defer hcRest.Close()
+		restTree := hcRest.win.pipeline.tree
+		if len(restTree.overlays) != 3 {
+			t.Fatalf("expected 3 initial overlays, got %d", len(restTree.overlays))
+		}
+		rOvAID, rOvBID := restTree.overlays[0], restTree.overlays[2]
+		hcRest.win.input.dispatchDepth++
+		hideRest.Set(true)
+		crashMid.Set(true)
+		hcRest.Frame()
+		if _, err := hcRest.Inspect("r8-p2-1-fb"); err != nil {
+			t.Fatalf("expected middle ErrorBoundary fallback mounted after needMainRestart: %v", err)
+		}
+		rOvA := restTree.arena.resolve(rOvAID).overlayCold()
+		rOvB := restTree.arena.resolve(rOvBID).overlayCold()
+		if rOvA.hiddenDismissKey.declIdx != 0 || rOvB.hiddenDismissKey.declIdx != 2 {
+			t.Fatalf("same-frame needMainRestart drifted declIdx: A=%d B=%d, want 0/2",
+				rOvA.hiddenDismissKey.declIdx, rOvB.hiddenDismissKey.declIdx)
+		}
+		for i := range hcRest.win.pipeline.lifecycle.pendingHiddenDismissals {
+			hcRest.win.pipeline.lifecycle.pendingHiddenDismissals[i].priority.openSeq = 99
+		}
+		hcRest.win.input.dispatchDepth--
+		hcRest.Settle()
+		if !slices.Equal(restOrder, []string{"B", "A"}) {
+			t.Fatalf("same-frame needMainRestart declIdx drain order = %v, want [B A]", restOrder)
+		}
+
 		// 2. ADR-108 phaseDraining contract: calling hc.Frame() synchronously inside DismissOnHidden OnDismiss
 		// panics with lifecyclePhaseError, and defer re-enqueues remaining entries so second overlay still dismisses.
 		hidePanic := NewState(false)
@@ -4321,6 +4394,62 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		rn.cold.overlay.hiddenDismiss = hiddenDismissPending
 		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
 			t.Fatal("compareNodeOverlay must detect hiddenDismissKey mismatch")
+		}
+		// R8 P2-2: White-box compareNodeOverlay tamper on dismissTicket nil-ness and state.
+		rn.cold.overlay.hiddenDismissKey = mn.cold.overlay.hiddenDismissKey
+		mn.cold.overlay.dismissTicket = &overlayDismissTicket{state: dismissTicketOpen}
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect dismissTicket nil vs non-nil mismatch")
+		}
+		rn.cold.overlay.dismissTicket = &overlayDismissTicket{state: dismissTicketHiddenClaimed}
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect dismissTicket.state mismatch")
+		}
+		rn.cold.overlay.dismissTicket.state = dismissTicketOpen
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err != nil {
+			t.Fatalf("compareNodeOverlay rejected matching dismissTicket: %v", err)
+		}
+
+		// R8 P2-4: Window close paths (headless hc.Close and bridge closeWindowResourcesCollectPanic)
+		// must clear pendingHiddenDismissals so queued closures/tickets are not retained.
+		hideDrop := NewState(false)
+		hcDrop := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  120,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) {},
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(20).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(40).Height(20).Hidden(hideDrop.Get(cx)).Build())
+			}),
+		})
+		hcDrop.win.input.dispatchDepth++
+		hideDrop.Set(true)
+		hcDrop.Frame()
+		hcDrop.win.input.dispatchDepth--
+		if len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals) != 1 {
+			t.Fatalf("expected 1 queued pendingHiddenDismiss before hc.Close, got %d", len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals))
+		}
+		hcDrop.Close()
+		if hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals != nil {
+			t.Fatalf("hc.Close leaked pendingHiddenDismissals: len=%d", len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals))
+		}
+
+		bareApp := NewApp()
+		barePipe := newFramePipeline(newTreeStore(bareApp), nil)
+		barePipe.lifecycle.pendingHiddenDismissals = []pendingHiddenDismiss{
+			{ticket: &overlayDismissTicket{state: dismissTicketOpen}, onDismiss: func(*Cx) {}},
+		}
+		bareWin := &Window{app: bareApp, pipeline: barePipe}
+		if pv := closeWindowResourcesCollectPanic(bareWin); pv != nil {
+			t.Fatalf("closeWindowResourcesCollectPanic panicked: %v", pv)
+		}
+		if barePipe.lifecycle.pendingHiddenDismissals != nil {
+			t.Fatalf("closeWindowResourcesCollectPanic leaked pendingHiddenDismissals: len=%d", len(barePipe.lifecycle.pendingHiddenDismissals))
 		}
 	})
 

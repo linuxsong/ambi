@@ -728,8 +728,12 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
-	if win.pipeline != nil && win.pipeline.tree != nil {
-		win.pipeline.tree.anim.reset()
+	if win.pipeline != nil {
+		if win.pipeline.tree != nil {
+			win.pipeline.tree.anim.reset()
+		}
+		clear(win.pipeline.lifecycle.pendingHiddenDismissals)
+		win.pipeline.lifecycle.pendingHiddenDismissals = nil
 	}
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {

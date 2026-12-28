@@ -1600,7 +1600,7 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 		// M1.6a contract: direct cross-thread / mid-paint app.closeApp() panics Fail-Fast
 		// without touching the live tree being painted on the UI thread.
 		directClosePanic = callRecover(app.closeApp)
-		// Legitimate cross-thread shutdown routes via external post queue alongside concurrent ImageData.Update.
+		// Legitimate cross-thread shutdown routes via external post queue alongside concurrent ImageBuffer.Update.
 		postedClose = app.postExternal(app.closeApp)
 		img.Update(makeTestRGBA(8, 8, 99))
 		close(resumePaint)
@@ -1626,7 +1626,7 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 	if got := img.subCount(); got != 0 {
 		t.Fatalf("img.subCount() after drained closeApp = %d, want 0", got)
 	}
-	// Further ImageData.Update after shutdown remains race-free and never re-subscribes.
+	// Further ImageBuffer.Update after shutdown remains race-free and never re-subscribes.
 	img.Update(makeTestRGBA(8, 8, 100))
 	if got := img.subCount(); got != 0 {
 		t.Fatalf("img.subCount() after post-close Update = %d, want 0", got)

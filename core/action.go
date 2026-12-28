@@ -139,7 +139,6 @@ type actionRegistry struct {
 	bindings     map[string]*actionMeta
 	nextSeq      uint64
 	reportedErrs []error
-	reportBase   int
 }
 
 func (a *App) ensureActions() *actionRegistry {

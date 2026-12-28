@@ -1458,3 +1458,67 @@ func TestVerifyIncrementalIgnorePointerInsideScrolledContainer(t *testing.T) {
 	}
 	mainVis.flags |= flagIgnorePointer
 }
+
+func TestVerifyIncrementalIgnorePointerSkippedChildrenFallbackToSelf(t *testing.T) {
+	t.Parallel()
+	outerRef := NewRef()
+	visualRef := NewRef()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  120,
+		Height: 120,
+		Root: Div().Style(NewStyle().Width(120).Height(120).Build()).Children(
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()),
+			IgnorePointer(
+				Div().Ref(outerRef).Style(NewStyle().Absolute().Left(0).Top(0).Width(20).Height(20).Build()).Children(
+					// Visual Div has only skipped children (Hidden + Overlay host) so len(children) > 0
+					// while every child returns sampledAny == false; sampleIgnorePointerSubtreeLeaves
+					// must fall back to sampling visualRef's own center (75, 75).
+					Div().Ref(visualRef).Style(NewStyle().Absolute().Left(60).Top(60).Width(30).Height(30).Build()).Children(
+						Div().Style(NewStyle().Width(40).Height(40).Hidden(true).Build()),
+						Overlay(OverlaySpec{
+							Position: &Point{X: 20, Y: 20},
+							Content:  func(*Cx) Element { return Div().Style(NewStyle().Width(10).Height(10).Build()) },
+						}),
+					),
+				),
+			),
+			// Non-ignored cover over outerRef's center (10,10) so eventGeometryNode sampling matches
+			// and ONLY sampleIgnorePointerSubtreeLeaves's fallback to visualRef (75,75) catches the tamper.
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(20).Height(20).Build()),
+		),
+	})
+	defer hc.Close()
+
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	mainToRef := refTree.verifyMainToRef
+	for mid, rid := range mainToRef {
+		mn := mainTree.arena.resolve(mid)
+		rn := refTree.arena.resolve(rid)
+		if mn != nil && rn != nil {
+			rn.flags = mn.flags
+			rn.bounds = mn.bounds
+			rn.clipRect = mn.clipRect
+			rn.hitExtent = mn.hitExtent
+			rn.inkBounds = mn.inkBounds
+			rn.sub = mn.sub
+			rn.below = mn.below
+		}
+	}
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		t.Fatalf("baseline compareIgnorePointerHitProjections failed: %v", err)
+	}
+
+	mainOuter := mainTree.arena.resolve(outerRef.NodeID())
+	mainVis := mainTree.arena.resolve(visualRef.NodeID())
+	ignNode := mainOuter.parentPtr
+	ignNode.flags &^= flagIgnorePointer
+	mainOuter.flags &^= flagIgnorePointer
+	mainVis.flags &^= flagIgnorePointer
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
+		t.Fatal("sampleIgnorePointerSubtreeLeaves missed tampered visual node whose children were all skipped")
+	}
+	ignNode.flags |= flagIgnorePointer
+	mainOuter.flags |= flagIgnorePointer
+	mainVis.flags |= flagIgnorePointer
+}

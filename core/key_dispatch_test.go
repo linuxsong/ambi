@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
@@ -1129,6 +1131,32 @@ type dispatchSliceErr []string
 
 func (e dispatchSliceErr) Error() string { return strings.Join(e, ",") }
 
+type funcErr func() string
+
+func (f funcErr) Error() string {
+	if f == nil {
+		return "nil-func-err"
+	}
+	return f()
+}
+
+type structFuncErr struct {
+	msg string
+	fn  func()
+}
+
+func (e structFuncErr) Error() string { return e.msg }
+
+type boxErr struct {
+	detail any
+}
+
+func (e boxErr) Error() string { return "box-err" }
+
+type floatErr float64
+
+func (e floatErr) Error() string { return fmt.Sprintf("float:%v", float64(e)) }
+
 type sliceMultiErr []error
 
 func (e sliceMultiErr) Error() string   { return "slice-multi" }
@@ -1653,6 +1681,79 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
 			t.Fatalf("case 23g boxed uncomparable invalid: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
 		}
+		// 23g-2. Non-nil func, struct-with-func, boxed-func-invalid, and NaN float errors match reflexively.
+		fnErrA := funcErr(func() string { return "fn-a" })
+		fnErrB := funcErr(func() string { return "fn-b" })
+		actFuncFail := NewAction("e.funcFail", Mutate)
+		app.On(actFuncFail.Handle(func(*Cx) error { return fnErrA }))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return c.Dispatch(actFuncFail)
+		}))
+		if len(onErrs) != 1 {
+			t.Fatalf("case 23g funcErr direct passthrough OnError len = %d (%v), want 1", len(onErrs), onErrs)
+		}
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return errors.Join(fmt.Errorf("wrap-fn: %w", c.Dispatch(actFuncFail)), fnErrB, funcErr(nil))
+		}))
+		if len(onErrs) != 2 || onErrs[0].Error() != "fn-a" || onErrs[1].Error() != "fn-b\nnil-func-err" {
+			t.Fatalf("case 23g funcErr wrap + distinct siblings OnError = %v, want [fn-a, fn-b\\nnil-func-err]", onErrs)
+		}
+
+		noopA := func() { _ = 1 }
+		noopB := func() { _ = 2 }
+		actStructFuncFail := NewAction("e.structFuncFail", Mutate)
+		app.On(actStructFuncFail.Handle(func(*Cx) error { return structFuncErr{msg: "sf", fn: noopA} }))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return errors.Join(
+				fmt.Errorf("wrap-sf: %w", c.Dispatch(actStructFuncFail)),
+				structFuncErr{msg: "sf", fn: noopB},
+			)
+		}))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 23g structFuncErr dedup OnError len = %d (%v), want 2", len(onErrs), onErrs)
+		}
+
+		actBoxFuncFail := NewAction("e.boxFuncFail", Mutate)
+		app.On(actBoxFuncFail.Handle(func(*Cx) error {
+			return validationWrapErr{cause: boxErr{detail: noopA}}
+		}))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return fmt.Errorf("wrap-box-fn: %w", c.Dispatch(actBoxFuncFail))
+		}))
+		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
+			t.Fatalf("case 23g validationWrapErr{boxErr{func}} dedup: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
+		}
+
+		actNaNFail := NewAction("e.nanFail", Mutate)
+		app.On(actNaNFail.Handle(func(*Cx) error { return floatErr(math.NaN()) }))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return c.Dispatch(actNaNFail)
+		}))
+		if len(onErrs) != 1 {
+			t.Fatalf("case 23g NaN floatErr direct passthrough OnError len = %d (%v), want 1", len(onErrs), onErrs)
+		}
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return errors.Join(fmt.Errorf("wrap-nan: %w", c.Dispatch(actNaNFail)), floatErr(1.5))
+		}))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 23g NaN floatErr wrap + sibling OnError len = %d (%v), want 2", len(onErrs), onErrs)
+		}
+
+		actBoxNaNFail := NewAction("e.boxNaNFail", Mutate)
+		app.On(actBoxNaNFail.Handle(func(*Cx) error { return boxErr{detail: floatErr(math.NaN())} }))
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return fmt.Errorf("wrap-box-nan: %w", c.Dispatch(actBoxNaNFail))
+		}))
+		if len(onErrs) != 1 {
+			t.Fatalf("case 23g boxed NaN floatErr OnError len = %d (%v), want 1", len(onErrs), onErrs)
+		}
 		// 23h. Closing App inside OnError during a nested dispatch must not revive app.actions.
 		closeInOnErrApp := NewApp()
 		closeInOnErrCount := 0
@@ -2050,7 +2151,7 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 		clipPlain = liveCx.Dispatch(actReentFail)
 		clipNoHandler = liveCx.Dispatch(actUnbound)
 	})
-	defer unsubClip()
+	t.Cleanup(unsubClip)
 
 	app.On(actOuterInnerFail.Handle(func(*Cx) error { return outerFailErr }))
 	app.On(actReentFail.Handle(func(*Cx) error { return reentFailErr }))
@@ -2186,7 +2287,7 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 			)
 		}),
 	})
-	defer hcLive.Close()
+	t.Cleanup(hcLive.Close)
 
 	hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 80, Root: Div()})
 	hcClosed.Close()
@@ -2276,5 +2377,546 @@ func TestRefActivateReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T
 	}
 	if any(onErrs[len(onErrs)-1]) != any(outerFailErr) {
 		t.Fatalf("last OnError = %v, want outerFailErr", onErrs[len(onErrs)-1])
+	}
+
+	t.Run("same_sentinel_and_same_value_isolation_all_void_callbacks", func(t *testing.T) {
+		t.Parallel()
+
+		sameSentinel := errors.New("ra-same-sentinel")
+		sameSlice := dispatchSliceErr{"a"}
+
+		actOuter := NewActionOf[func(*Cx) error]("ra.sameOuter", Mutate)
+		actFailSentinel := NewAction("ra.sameSentinel", Mutate)
+		actFailInvalid := NewAction("ra.sameInvalid", Mutate)
+		actFailSlice := NewAction("ra.sameSlice", Mutate)
+		actSameUnbound := NewAction("ra.sameUnbound", Mutate)
+		actVoidBtn := NewAction("ra.sameVoidBtn", Mutate)
+		actVoidL4 := NewAction("ra.sameVoidL4", Mutate)
+
+		type errVariant struct {
+			name        string
+			isInvalid   bool
+			voidFire    func(c *Cx, closedC *Cx)
+			outerReturn func(wrap bool) error
+		}
+		variants := []errVariant{
+			{
+				name: "sentinel",
+				voidFire: func(c *Cx, _ *Cx) {
+					_ = c.Dispatch(actFailSentinel)
+				},
+				outerReturn: func(wrap bool) error {
+					if wrap {
+						return fmt.Errorf("outer-wrap: %w", sameSentinel)
+					}
+					return sameSentinel
+				},
+			},
+			{
+				name: "ErrNoHandler",
+				voidFire: func(c *Cx, _ *Cx) {
+					_ = c.Dispatch(actSameUnbound)
+				},
+				outerReturn: func(wrap bool) error {
+					err := ErrNoHandler{Action: actSameUnbound.Name()}
+					if wrap {
+						return fmt.Errorf("outer-wrap: %w", err)
+					}
+					return err
+				},
+			},
+			{
+				name: "context.Canceled",
+				voidFire: func(_ *Cx, closedC *Cx) {
+					_ = closedC.Dispatch(actFailSentinel)
+				},
+				outerReturn: func(wrap bool) error {
+					if wrap {
+						return fmt.Errorf("outer-wrap: %w", context.Canceled)
+					}
+					return context.Canceled
+				},
+			},
+			{
+				name:      "ErrInvalidInput",
+				isInvalid: true,
+				voidFire: func(c *Cx, _ *Cx) {
+					_ = c.Dispatch(actFailInvalid)
+				},
+				outerReturn: func(wrap bool) error {
+					if wrap {
+						return fmt.Errorf("outer-wrap: %w", ErrInvalidInput)
+					}
+					return ErrInvalidInput
+				},
+			},
+			{
+				name: "same_value_slice_err",
+				voidFire: func(c *Cx, _ *Cx) {
+					_ = c.Dispatch(actFailSlice)
+				},
+				outerReturn: func(wrap bool) error {
+					err := dispatchSliceErr{"a"}
+					if wrap {
+						return fmt.Errorf("outer-wrap: %w", err)
+					}
+					return err
+				},
+			},
+		}
+
+		for _, v := range variants {
+			for _, wrapOuter := range []bool{false, true} {
+				subName := v.name
+				if wrapOuter {
+					subName += "_wrapped"
+				}
+				t.Run(subName, func(t *testing.T) {
+					t.Parallel()
+					subApp := NewApp()
+					if err := subApp.BindKeys(Key("z", actVoidL4)); err != nil {
+						t.Fatalf("BindKeys failed: %v", err)
+					}
+
+					var curFire func(c *Cx)
+					var liveC, closedC *Cx
+					var hc *headlessCore
+					var capH CaptureHandle
+					var effH EffectHandle
+					var edState = NewTextFieldState("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10")
+					var edCbArmed bool
+					var voidBtnErr error
+					switch v.name {
+					case "sentinel":
+						voidBtnErr = sameSentinel
+					case "ErrNoHandler":
+						voidBtnErr = ErrNoHandler{Action: actSameUnbound.Name()}
+					case "context.Canceled":
+						voidBtnErr = context.Canceled
+					case "ErrInvalidInput":
+						voidBtnErr = ErrInvalidInput
+					case "same_value_slice_err":
+						voidBtnErr = sameSlice
+					}
+
+					fired := make(map[string]int, 17)
+					fireNamed := func(tag string, c *Cx) {
+						fired[tag]++
+						if curFire != nil {
+							curFire(c)
+						}
+					}
+					subApp.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+					subApp.On(actFailSentinel.Handle(func(*Cx) error { return sameSentinel }))
+					subApp.On(actFailInvalid.Handle(func(*Cx) error { return ErrInvalidInput }))
+					subApp.On(actFailSlice.Handle(func(*Cx) error { return dispatchSliceErr{"a"} }))
+					subApp.On(actVoidBtn.Handle(func(*Cx) error { fired["activateAction"]++; return voidBtnErr }))
+					subApp.On(actVoidL4.Handle(func(*Cx) error { fired["keyL4"]++; return voidBtnErr }))
+
+					actBtnRef := NewRef()
+					capBtnRef := NewRef()
+					keyBtnRef := NewRef()
+					edRef := NewRef()
+					showMnt := NewState(false)
+					hideO := NewState(false)
+
+					unsub := subApp.OnClipboardChange(func(DataFormat) {
+						if curFire != nil {
+							fireNamed("clipboardChange", liveC)
+						}
+					})
+					defer unsub()
+
+					hc = newTestHeadless(t, corebridge.HeadlessConfig{
+						App:         subApp,
+						Width:       160,
+						Height:      200,
+						ManualClock: true,
+						Root: Func(func(cx *Cx) Element {
+							var mnt Element
+							if showMnt.Get(cx) {
+								mnt = Mount(func(*InitContext) *mountHookComp {
+									return &mountHookComp{onMount: func(mcx *Cx) {
+										if curFire != nil {
+											fireNamed("onMount", mcx)
+										}
+									}}
+								})
+							}
+							return Column(
+								Div().Ref(actBtnRef).Action(actVoidBtn).OnClick(func(ccx *Cx) {
+									if curFire != nil {
+										fireNamed("activateOnClick", ccx)
+									}
+								}).Style(NewStyle().Width(60).Height(20).Build()),
+								WithSemantics(
+									NewSemantics().Role(RoleButton).OnActivate(func(scx *Cx) {
+										if curFire != nil {
+											fireNamed("semActivate", scx)
+										}
+									}).Build(),
+									Div().ID("same-sem-btn").Style(NewStyle().Width(60).Height(20).Build()),
+								),
+								Div().Ref(capBtnRef).Style(NewStyle().Width(60).Height(20).Build()).OnPointer(func(pcx *Cx, ev PointerEvent) bool {
+									if ev.Phase == PointerDown {
+										capH = pcx.CapturePointer(capBtnRef.NodeID(), ev.PointerID, func(lcx *Cx) {
+											if curFire != nil {
+												fireNamed("captureLost", lcx)
+											}
+										})
+									}
+									return true
+								}),
+								Div().Ref(keyBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()).OnKeyDown(func(kcx *Cx, ev KeyEvent) bool {
+									if ev.Key == "x" {
+										if curFire != nil {
+											fireNamed("keyDown", kcx)
+										}
+										return true
+									}
+									return false
+								}),
+								EditableText(EditableTextSpec{
+									State:      edState,
+									LineLimits: MultiLine(2, 3),
+									OnSelectionChange: func(ecx *Cx, _ TextSelection) {
+										if edCbArmed && fired["edgeScroll"] == 0 && curFire != nil {
+											fireNamed("edgeScroll", ecx)
+										}
+									},
+								}).Ref(edRef).Style(NewStyle().Width(100).Height(40).Build()),
+								Div(
+									Overlay(OverlaySpec{
+										Position:        &Point{X: 10, Y: 10},
+										DismissOnHidden: true,
+										OnDismiss: func(dcx *Cx) {
+											if curFire != nil {
+												fireNamed("onDismiss", dcx)
+											}
+										},
+										Content: func(*Cx) Element {
+											return Div().Style(NewStyle().Width(20).Height(20).Build())
+										},
+									}),
+								).Style(NewStyle().Width(60).Height(20).Hidden(hideO.Get(cx)).Build()),
+								Mount(func(ic *InitContext) *mountHookComp {
+									effH = Effect(ic, func(*Cx) func() {
+										return func() {
+											if curFire != nil {
+												fireNamed("effectDispose", liveC)
+											}
+										}
+									})
+									return &mountHookComp{}
+								}),
+								mnt,
+							)
+						}),
+					})
+					defer hc.Close()
+
+					hcCl := newTestHeadless(t, corebridge.HeadlessConfig{App: subApp, Width: 60, Height: 60, Root: Div()})
+					hcCl.Close()
+					liveC = &Cx{app: subApp, win: hc.win}
+					closedC = &Cx{app: subApp, win: hcCl.win}
+
+					// Set up capture, focus, editable drag, and queued DismissOnHidden.
+					capN := hc.win.pipeline.tree.arena.resolve(capBtnRef.NodeID())
+					capPos := Point{X: capN.bounds.X + 5, Y: capN.bounds.Y + 5}
+					hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: capPos})
+					keyBtnRef.Focus(liveC)
+					hc.Settle()
+					hc.win.input.dispatchDepth++
+					hideO.Set(true)
+					hc.Frame()
+					hc.win.input.dispatchDepth--
+
+					onErrCount := 0
+					onErrReentered := false
+					subApp.OnError(func(error) {
+						onErrCount++
+						if !onErrReentered && curFire != nil {
+							onErrReentered = true
+							fireNamed("onError", liveC)
+						}
+					})
+					hc.win.errLedger.reset()
+
+					curFire = func(c *Cx) { v.voidFire(c, closedC) }
+					beforeOuterOnErr := 0
+					beforeOuterLedger := 0
+					_ = liveC.Dispatch(actOuter.With(func(c *Cx) error {
+						hc.Frame()                                                   // 1. DismissOnHidden via drainPostEvents
+						actBtnRef.Activate(c)                                        // 2+3. Ref.Activate OnClick + Action (activateNodeCore)
+						hc.win.performSemanticAction("same-sem-btn", "activate", "") // 4. performSemanticAction
+						subApp.post(func() { fireNamed("drainPost", liveC) })
+						subApp.drainPost()                                        // 5. drainPost
+						hc.win.Run(func(rcx *Cx) { fireNamed("windowRun", rcx) }) // 6. Window.Run
+						_ = c.WriteClipboard(TextPackage("same-r8"))              // 7. OnClipboardChange
+						effH.Dispose()                                            // 8. EffectHandle.Dispose
+						c.ReleasePointer(capH)                                    // 9. ReleasePointer.onLost
+						sendEditMouseUp(hc, capPos)
+						hc.win.Post(func(pcx *Cx) { fireNamed("windowPost", pcx) })
+						hc.Frame() // 10. Window.Post+Frame
+						c.After(0, func(tcx *Cx) { fireNamed("cxAfter", tcx) })
+						hc.Frame() // 11. Cx.After+Frame
+						// 12. M1.5-text-2a editable edge-scroll timer tick
+						edN := hc.win.pipeline.tree.arena.resolve(edRef.NodeID())
+						edStart := Point{X: edN.bounds.X + 5, Y: edN.bounds.Y + 5}
+						edBelow := Point{X: edN.bounds.X + 5, Y: edN.bounds.Y + edN.bounds.Height + 40}
+						sendEditMouseDown(hc, edStart, ModifierNone, 1)
+						sendEditMouseMove(hc, edBelow)
+						if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+							t.Fatalf("edge-scroll timer not armed: edBounds=%+v scrollable=%v sc=%+v drag=%+v",
+								edN.bounds, edN.flags&flagScrollable != 0, edN.scrollCold(), hc.win.input.editable.drag)
+						}
+						edCbArmed = true
+						hc.Advance(160 * time.Millisecond)
+						hc.Frame()
+						edCbArmed = false
+						sendEditMouseUp(hc, edBelow)
+						keyBtnRef.Focus(c)
+						hc.Frame()
+						hc.win.sendKey(KeyEvent{Key: "x"}) // 13. sendKey OnKeyDown
+						hc.win.sendKey(KeyEvent{Key: "z"}) // 14. sendKey L4 binding (dispatchKeyL4Bindings)
+						hc.win.input.dispatchDepth++
+						hc.win.performSemanticAction("same-sem-btn", "activate", "")
+						hc.win.input.dispatchDepth--
+						hc.win.drainPendingInputsAtSafeExit() // 15. drainPendingInputsAtSafeExit
+						showMnt.Set(true)
+						hc.Frame() // 16. drainCommitLifecycle (OnMount)
+						beforeOuterOnErr = onErrCount
+						beforeOuterLedger = len(hc.win.errLedger.entries)
+						return v.outerReturn(wrapOuter)
+					}))
+					wantTags := []string{
+						"onDismiss", "activateOnClick", "activateAction", "semActivate",
+						"drainPost", "windowRun", "clipboardChange", "effectDispose",
+						"captureLost", "windowPost", "cxAfter", "edgeScroll",
+						"keyDown", "keyL4", "onMount",
+					}
+					for _, tag := range wantTags {
+						if fired[tag] == 0 {
+							t.Fatalf("void callback %q did not fire (fired=%v)", tag, fired)
+						}
+					}
+					if fired["semActivate"] < 2 {
+						t.Fatalf("expected semActivate >= 2 (direct + drainPendingInputsAtSafeExit), got %d (fired=%v)", fired["semActivate"], fired)
+					}
+					if !v.isInvalid && fired["onError"] == 0 {
+						t.Fatalf("reentrant OnError did not fire (fired=%v)", fired)
+					}
+					if v.isInvalid {
+						if onErrCount != 0 {
+							t.Fatalf("ErrInvalidInput must not trigger OnError, got %d", onErrCount)
+						}
+						if beforeOuterLedger < 16 {
+							t.Fatalf("expected all >=16 void callbacks to record ErrInvalidInput, got %d", beforeOuterLedger)
+						}
+						if len(hc.win.errLedger.entries) != beforeOuterLedger+1 {
+							t.Fatalf("outer ErrInvalidInput suppressed by void callbacks: before=%d after=%d", beforeOuterLedger, len(hc.win.errLedger.entries))
+						}
+						return
+					}
+					// 16 void callbacks + 1 reentrant OnError callback = >=17 before outer returns.
+					if beforeOuterOnErr < 17 {
+						t.Fatalf("expected >=17 void/OnError dispatches before outer return, got %d", beforeOuterOnErr)
+					}
+					if onErrCount != beforeOuterOnErr+1 {
+						t.Fatalf("outer return suppressed by isolated void callbacks: before=%d after=%d", beforeOuterOnErr, onErrCount)
+					}
+					if len(hc.win.errLedger.entries) != beforeOuterLedger+1 {
+						t.Fatalf("outer errLedger entry suppressed: before=%d after=%d", beforeOuterLedger, len(hc.win.errLedger.entries))
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("nil_actions_OnError_single_dispatch_and_3level_nested_dedup", func(t *testing.T) {
+		t.Parallel()
+		// 1. Fresh App with app.actions == nil: single Cx.Dispatch inside OnError must NOT allocate app.actions.
+		freshApp := NewApp()
+		actMissing := NewAction("r8.missing", Mutate)
+		var seen []error
+		reentered := false
+		hcFresh := newTestHeadless(t, corebridge.HeadlessConfig{App: freshApp, Width: 80, Height: 80, Root: Div()})
+		defer hcFresh.Close()
+		freshCx := &Cx{app: freshApp, win: hcFresh.win}
+		freshApp.OnError(func(err error) {
+			seen = append(seen, err)
+			if !reentered {
+				reentered = true
+				_ = freshCx.Dispatch(actMissing)
+			}
+		})
+		_ = freshCx.Dispatch(actMissing)
+		if len(seen) != 2 {
+			t.Fatalf("OnError reentrant single dispatch count = %d (%v), want 2", len(seen), seen)
+		}
+		if freshApp.actions != nil {
+			t.Fatal("single Cx.Dispatch inside OnError allocated app.actions unexpectedly")
+		}
+
+		// 2. 3-level nested direct Cx.Dispatch return chain (node -> app -> node) deduplicates
+		// even when an isolated void callback runs between L2 returning and L1 returning.
+		nestApp := NewApp()
+		leafErr := errors.New("r8-3level-leaf")
+		voidErr := errors.New("r8-3level-void")
+		actL1 := NewAction("r8.l1", Mutate)
+		actL2 := NewAction("r8.l2", Mutate)
+		actL3 := NewAction("r8.l3", Mutate)
+		actVoid := NewAction("r8.void", Mutate)
+		nodeRef := NewRef()
+		var nestErrs []error
+		nestApp.OnError(func(err error) { nestErrs = append(nestErrs, err) })
+		nestApp.On(actL2.Handle(func(c *Cx) error {
+			return fmt.Errorf("l2: %w", c.Dispatch(actL3))
+		}))
+		nestApp.On(actVoid.Handle(func(*Cx) error { return voidErr }))
+		hcNest := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    nestApp,
+			Width:  100,
+			Height: 100,
+			Root: Div().Ref(nodeRef).
+				On(actL1.Handle(func(c *Cx) error {
+					err := c.Dispatch(actL2)
+					// Interleaved void callback must NOT wipe L2/L3's recorded error from L1's scope.
+					c.win.Run(func(rcx *Cx) { _ = rcx.Dispatch(actVoid) })
+					return fmt.Errorf("l1: %w", err)
+				})).
+				On(actL3.Handle(func(*Cx) error { return leafErr })).
+				Style(NewStyle().Width(80).Height(80).Build()),
+		})
+		defer hcNest.Close()
+		nCx := &Cx{app: nestApp, win: hcNest.win, nodeID: nodeRef.NodeID()}
+		got := nCx.Dispatch(actL1)
+		if !errors.Is(got, leafErr) {
+			t.Fatalf("3-level nested dispatch err = %v, want wraps leafErr", got)
+		}
+		if len(nestErrs) != 2 || any(nestErrs[0]) != any(leafErr) || any(nestErrs[1]) != any(voidErr) {
+			t.Fatalf("3-level nested + interleaved void OnError = %v, want [leafErr, voidErr]", nestErrs)
+		}
+	})
+}
+
+func TestErrorValuesEqualKindsAndCycles(t *testing.T) {
+	t.Parallel()
+
+	eq := func(a, b any) bool {
+		var visited map[errValVisit]struct{}
+		return errorValuesEqual(reflect.ValueOf(a), reflect.ValueOf(b), &visited)
+	}
+
+	// Invalid / Kind mismatch / Type mismatch.
+	var vNil map[errValVisit]struct{}
+	if !errorValuesEqual(reflect.Value{}, reflect.Value{}, &vNil) {
+		t.Fatal("Invalid == Invalid must be true")
+	}
+	if errorValuesEqual(reflect.Value{}, reflect.ValueOf(1), &vNil) {
+		t.Fatal("Invalid == int must be false")
+	}
+	type namedIntA int
+	type namedIntB int
+	if eq(namedIntA(1), namedIntB(1)) {
+		t.Fatal("distinct named int types must not be equal")
+	}
+
+	// Scalars: Bool, Int, Uint, Float, Complex, String, Chan, UnsafePointer, Func.
+	if !eq(true, true) || eq(true, false) {
+		t.Fatal("Bool mismatch")
+	}
+	if !eq(int(-7), int(-7)) || eq(int(-7), int(7)) {
+		t.Fatal("Int mismatch")
+	}
+	if !eq(uint(9), uint(9)) || eq(uint(9), uint(10)) {
+		t.Fatal("Uint mismatch")
+	}
+	if !eq(float64(math.NaN()), float64(math.NaN())) || eq(float32(1), float32(2)) {
+		t.Fatal("Float mismatch")
+	}
+	if !eq(complex(math.NaN(), 2), complex(math.NaN(), 2)) || eq(complex(1, 2), complex(1, 3)) {
+		t.Fatal("Complex mismatch")
+	}
+	if !eq("abc", "abc") || eq("abc", "def") {
+		t.Fatal("String mismatch")
+	}
+	ch1, ch2 := make(chan int), make(chan int)
+	if !eq(ch1, ch1) || eq(ch1, ch2) {
+		t.Fatal("Chan mismatch")
+	}
+	x1, x2 := 1, 2
+	if !eq(unsafe.Pointer(&x1), unsafe.Pointer(&x1)) || eq(unsafe.Pointer(&x1), unsafe.Pointer(&x2)) {
+		t.Fatal("UnsafePointer mismatch")
+	}
+	fnA := func() { _ = 1 }
+	fnB := func() { _ = 2 }
+	if !eq((func())(nil), (func())(nil)) || eq((func())(nil), fnA) || !eq(fnA, fnA) || eq(fnA, fnB) {
+		t.Fatal("Func mismatch")
+	}
+
+	// Interface fields.
+	type ifaceBox struct{ v any }
+	if !eq(ifaceBox{}, ifaceBox{}) || eq(ifaceBox{}, ifaceBox{v: 1}) || !eq(ifaceBox{v: fnA}, ifaceBox{v: fnA}) || eq(ifaceBox{v: 1}, ifaceBox{v: 2}) {
+		t.Fatal("Interface mismatch")
+	}
+
+	// Pointer + cyclic pointer.
+	type ptrCycle struct {
+		val  int
+		next *ptrCycle
+	}
+	p1 := &ptrCycle{val: 5}
+	p1.next = p1
+	p2 := &ptrCycle{val: 5}
+	p2.next = p2
+	p3 := &ptrCycle{val: 6}
+	p3.next = p3
+	if !eq((*ptrCycle)(nil), (*ptrCycle)(nil)) || eq((*ptrCycle)(nil), p1) || !eq(p1, p1) || !eq(p1, p2) || eq(p1, p3) {
+		t.Fatal("Pointer/cycle mismatch")
+	}
+
+	// Array & Struct.
+	if !eq([2]float64{math.NaN(), 1}, [2]float64{math.NaN(), 1}) || eq([2]int{1, 2}, [2]int{1, 3}) {
+		t.Fatal("Array mismatch")
+	}
+	if !eq(struct{ a int }{1}, struct{ a int }{1}) || eq(struct{ a int }{1}, struct{ a int }{2}) {
+		t.Fatal("Struct mismatch")
+	}
+
+	// Slice + cyclic slice.
+	sEmpty := []int{}
+	sNil := []int(nil)
+	if eq(sNil, sEmpty) || !eq(sEmpty, []int{}) || eq([]int{1}, []int{1, 2}) || eq([]int{1, 2}, []int{1, 3}) {
+		t.Fatal("Slice mismatch")
+	}
+	s1 := []int{1, 2}
+	if !eq(s1, s1) || !eq(s1, []int{1, 2}) {
+		t.Fatal("Slice equal mismatch")
+	}
+	cycS1 := make([]any, 1)
+	cycS1[0] = cycS1
+	cycS2 := make([]any, 1)
+	cycS2[0] = cycS2
+	if !eq(cycS1, cycS2) {
+		t.Fatal("Cyclic slice mismatch")
+	}
+
+	// Map + cyclic map.
+	mEmpty := map[string]int{}
+	mNil := map[string]int(nil)
+	if eq(mNil, mEmpty) || !eq(mEmpty, map[string]int{}) || eq(map[string]int{"a": 1}, map[string]int{"b": 1}) || eq(map[string]int{"a": 1}, map[string]int{"a": 2}) {
+		t.Fatal("Map mismatch")
+	}
+	m1 := map[string]int{"a": 1}
+	if !eq(m1, m1) || !eq(m1, map[string]int{"a": 1}) {
+		t.Fatal("Map equal mismatch")
+	}
+	cycM1 := map[string]any{}
+	cycM1["self"] = cycM1
+	cycM2 := map[string]any{}
+	cycM2["self"] = cycM2
+	if !eq(cycM1, cycM2) {
+		t.Fatal("Cyclic map mismatch")
 	}
 }

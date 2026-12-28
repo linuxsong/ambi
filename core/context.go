@@ -41,6 +41,7 @@ func AnimationTime(fc FrameClock) time.Time {
 	if fc == nil {
 		return time.Time{}
 	}
+	checkReadAllowed(fc, "AnimationTime")
 	fc.stillMoving()
 	return fc.frameTime()
 }

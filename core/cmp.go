@@ -54,7 +54,8 @@ func typeContainsInterface(t reflect.Type) bool {
 	case reflect.Array:
 		return typeContainsInterface(t.Elem())
 	case reflect.Struct:
-		for f := range t.Fields() {
+		for i := range t.NumField() { //nolint:modernize // reflect.Type.Fields allocates an iterator closure on plain structs.
+			f := t.Field(i)
 			if f.Name == "_" {
 				continue
 			}
@@ -75,7 +76,8 @@ func typeContainsFloat(t reflect.Type) bool {
 	case reflect.Array:
 		return typeContainsFloat(t.Elem())
 	case reflect.Struct:
-		for f := range t.Fields() {
+		for i := range t.NumField() { //nolint:modernize // reflect.Type.Fields allocates an iterator closure on plain structs.
+			f := t.Field(i)
 			if f.Name == "_" {
 				continue
 			}

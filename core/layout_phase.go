@@ -681,7 +681,7 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 		return
 	}
 	n.clipRect = parentClip
-	childClip := nodeChildClip(n, parentClip)
+	childClip := nodeEffectiveChildClip(n, parentClip)
 
 	sc := n.scrollCold()
 	isScrollable := sc != nil && n.flags&flagScrollable != 0
@@ -710,15 +710,6 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 
 	p.aggregateNodeSummary(n, nodeTheme, childClip)
 	n.dirty &^= dirtySummary | subDirtySummary
-}
-
-func nodeChildClip(n *RenderNode, parentClip Rect) Rect {
-	if n != nil && n.flags&flagClips != 0 {
-		rs, _ := n.effectiveResolvedStyle()
-		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
-		return parentClip.Intersect(paddingBoxRect(n.bounds, borderW))
-	}
-	return parentClip
 }
 
 func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
@@ -757,6 +748,7 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 			hit = hit.Union(ch.hitExtent)
 		}
 	}
+	ink, hit, below = applyNodeSummaryEffect(n, ink, hit, below)
 	p.storeNodeSummary(n, ink, hit, below)
 }
 
@@ -771,7 +763,8 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 	shiftedHit := shiftRect(sc.cachedContentHit, -shift.X, -shift.Y)
 	ink = ink.Union(shiftedInk.Intersect(childClip))
 	hit = hit.Union(shiftedHit.Intersect(childClip))
-	p.storeNodeSummary(n, ink, hit, sc.cachedContentBelow)
+	ink, hit, below := applyNodeSummaryEffect(n, ink, hit, sc.cachedContentBelow)
+	p.storeNodeSummary(n, ink, hit, below)
 }
 
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {

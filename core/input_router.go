@@ -2119,7 +2119,11 @@ func (r *inputRouter) invokeNodePointer(t *treeStore, n *RenderNode, ev PointerE
 	ev.Target = n.id
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, ev.Position); ok {
+			ev.LocalPosition = local
+		} else {
+			ev.LocalPosition = Point{}
+		}
 	} else {
 		ev.TargetSize = Size{}
 		ev.LocalPosition = Point{}

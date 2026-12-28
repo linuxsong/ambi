@@ -78,6 +78,7 @@ type framePipeline struct {
 	lastWidth               float32
 	lastHeight              float32
 	lastScale               float32
+	paintEffectScale        float32
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
@@ -664,7 +665,7 @@ func (p *framePipeline) runCanvasCheckOnlyPreScan(root *RenderNode, viewport Rec
 
 func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect, scale float32) bool {
 	if root != nil && root.dirty&subDirtyCanvasCheck != 0 {
-		if p.walkCanvasCheckSubtree(root, 1, viewport, scale) {
+		if p.walkCanvasCheckSubtree(root, 1, viewport, scale, 1) {
 			return true
 		}
 	}
@@ -678,7 +679,7 @@ func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect
 			continue
 		}
 		for _, ch := range ovNode.children {
-			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale) {
+			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale, 1) {
 				return true
 			}
 		}
@@ -718,13 +719,13 @@ func (p *framePipeline) childViewportForCanvasCheck(n *RenderNode, viewport Rect
 	return childViewport, false
 }
 
-func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32) bool {
+func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32, accLogical float32) bool {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() || n.dirty&subDirtyCanvasCheck == 0 {
 		return false
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale) {
+			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale, accLogical) {
 				return true
 			}
 		}
@@ -737,18 +738,28 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
 		return false
 	}
+	localViewport := viewport
+	nextLogical := accLogical
+	if es, er, effActive := nodeVisualEffect(n); effActive {
+		var ok bool
+		nextLogical, ok = stepEffectScale(n, accLogical, normalizeScale(scale), es, er)
+		if !ok || n.inkBounds.Empty() {
+			return false
+		}
+		localViewport = unmapRectByEffect(n, es, er, viewport)
+	}
 	if n.kind == kindCanvas {
 		return p.checkSingleCanvasSub(n)
 	}
 	if len(n.children) == 0 {
 		return false
 	}
-	childViewport, skipChildren := p.childViewportForCanvasCheck(n, viewport, scale)
+	childViewport, skipChildren := p.childViewportForCanvasCheck(n, localViewport, scale)
 	if skipChildren {
 		return false
 	}
 	for _, ch := range n.children {
-		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
+		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, nextLogical) {
 			return true
 		}
 	}
@@ -995,17 +1006,56 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.paintTextLinkFocusRings(sc, n, nodeTheme)
 		return
 	}
+	es, er, effActive := nodeVisualEffect(n)
+	if effActive {
+		accLogical := p.paintEffectScale
+		if accLogical == 0 {
+			accLogical = 1
+		}
+		nextLogical, ok := stepEffectScale(n, accLogical, normalizeScale(scale), es, er)
+		if !ok || n.inkBounds.Empty() {
+			return
+		}
+		prevEffectScale := p.paintEffectScale
+		p.paintEffectScale = nextLogical
+		defer func() { p.paintEffectScale = prevEffectScale }()
+	}
+	needEffectLayer := effActive && (er != 0 || p.paintScaleCooldownEnd(n).After(p.now))
+	var prevXF, staticXF scene.Transform
+	useStaticScale := effActive && !needEffectLayer
+	if useStaticScale {
+		prevXF = sc.Transform()
+		staticXF = prevXF.ScaleAbout(es, toScenePoint(effectOriginPoint(n)))
+		if !validSceneTransform(staticXF) {
+			return
+		}
+	}
 	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
 	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
 	if enteredPrivate {
 		sc.BeginPrivate()
 	}
+	localViewport := viewport
+	if effActive {
+		localViewport = unmapRectByEffect(n, es, er, viewport)
+	}
 	pushedLayer := false
-	if n.opacity < 1 {
+	if needEffectLayer {
+		sc.PushLayer(scene.Layer{
+			Opacity:  n.opacity,
+			Scale:    es,
+			Rotation: er,
+			Origin:   toScenePoint(effectOriginPoint(n)),
+		})
+		pushedLayer = true
+	} else if n.opacity < 1 {
 		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
 		// around drawn ink including overflowing shadows and clipped content.
 		sc.PushLayer(scene.Layer{Opacity: n.opacity, Scale: 1})
 		pushedLayer = true
+	}
+	if useStaticScale {
+		sc.SetTransform(staticXF)
 	}
 	if p.tree.beforePaintNode != nil {
 		p.tree.beforePaintNode(sc, n)
@@ -1018,13 +1068,13 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii, scale, isPrivate)
 	}
 	if n.kind == kindCanvas {
-		p.paintCanvasNode(sc, n, nodeTheme, viewport, scale)
+		p.paintCanvasNode(sc, n, nodeTheme, localViewport, scale)
 		if isPrivate && canvasWouldPaint(n) {
 			sc.AddPrivateMask(toSceneRect(n.bounds))
 		}
 	}
 	pushedClip := false
-	childViewport := viewport
+	childViewport := localViewport
 	skipChildren := false
 	if n.flags&flagClips != 0 {
 		inner := paddingBoxRect(n.bounds, borderW)
@@ -1037,8 +1087,8 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		}
 		pushedClip = true
 		visInner := inner
-		if !viewport.Empty() {
-			visInner = inner.Intersect(viewport)
+		if !localViewport.Empty() {
+			visInner = inner.Intersect(localViewport)
 		}
 		if visInner.Empty() {
 			skipChildren = true
@@ -1077,6 +1127,9 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 			sc.AddPrivateRoundedMask(ringBounds, ringRadii)
 		}
 	}
+	if useStaticScale {
+		sc.SetTransform(prevXF)
+	}
 	if pushedLayer {
 		sc.PopLayer()
 	}
@@ -1099,12 +1152,21 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 	snapX, snapY := scCold.snappedPhysicalShift(scale)
 	prevXF := sc.Transform()
 	if snapX != 0 || snapY != 0 {
-		nextXF := prevXF
-		nextXF.X -= snapX
-		nextXF.Y -= snapY
+		normScale := normalizeScale(scale)
+		inv := 1 / normScale
+		var nextXF scene.Transform
+		if prevXF.Scale == normScale {
+			nextXF = prevXF
+			nextXF.X -= snapX
+			nextXF.Y -= snapY
+		} else {
+			nextXF = prevXF.Translate(-snapX*inv, -snapY*inv)
+		}
+		if !validSceneTransform(nextXF) {
+			return
+		}
 		sc.SetTransform(nextXF)
 		defer sc.SetTransform(prevXF)
-		inv := 1 / normalizeScale(scale)
 		childViewport = Rect{
 			X:      childViewport.X + snapX*inv - inv,
 			Y:      childViewport.Y + snapY*inv - inv,
@@ -1371,7 +1433,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 			if sc := cur.scrollCold(); sc != nil {
 				sc.invalidateContentCache()
 			}
-			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeChildClip(cur, cur.clipRect))
+			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeEffectiveChildClip(cur, cur.clipRect))
 		}
 		p.aggregateNodeSummary(ov, nodeEffectiveTheme(ov, appTheme), ov.clipRect)
 	}

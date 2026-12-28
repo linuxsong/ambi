@@ -35,7 +35,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	}
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(t)
 	if escapeCloseBtn != nil && !nodeBlockedByOverlay(t, escapeModal) {
-		if hit := hitTestNode(t, escapeCloseBtn, pt); hit != nil {
+		if hit := hitTestNode(t, escapeCloseBtn, pt, 1); hit != nil {
 			return hit
 		}
 	}
@@ -52,7 +52,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 			children = overlayContentChildren(ovNode)
 		}
 		for _, ch := range slices.Backward(children) {
-			if hit := hitTestNode(t, ch, pt); hit != nil {
+			if hit := hitTestNode(t, ch, pt, 1); hit != nil {
 				return hit
 			}
 		}
@@ -63,10 +63,10 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if activeModalNode(t) != nil {
 		return nil
 	}
-	return hitTestNode(t, t.rootNode(), pt)
+	return hitTestNode(t, t.rootNode(), pt, 1)
 }
 
-func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
+func hitTestNode(t *treeStore, n *RenderNode, pt Point, accLogical float32) *RenderNode {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
 		return nil
 	}
@@ -75,6 +75,22 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	// without excluding a node's own border box or in-viewport overflow children.
 	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
 		return nil
+	}
+	nextLogical := accLogical
+	if es, er, effActive := nodeVisualEffect(n); effActive {
+		basePhys := float32(1)
+		if t != nil {
+			basePhys = normalizeScale(t.presentedScale)
+		}
+		var ok bool
+		nextLogical, ok = stepEffectScale(n, accLogical, basePhys, es, er)
+		if !ok {
+			return nil
+		}
+		pt, ok = unmapPointByEffect(n, es, er, pt)
+		if !ok {
+			return nil
+		}
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
 		childPt := pt
@@ -88,7 +104,7 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 			}
 		}
 		for _, ch := range slices.Backward(n.children) {
-			if hit := hitTestNode(t, ch, childPt); hit != nil {
+			if hit := hitTestNode(t, ch, childPt, nextLogical); hit != nil {
 				return hit
 			}
 		}

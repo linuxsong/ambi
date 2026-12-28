@@ -2755,7 +2755,11 @@ func canvasWouldPaint(n *RenderNode) bool {
 }
 
 func canvasVisibleInClip(n *RenderNode) bool {
-	return !n.bounds.Intersect(n.clipRect).Empty()
+	clip := n.clipRect
+	if es, er, active := nodeVisualEffect(n); active {
+		clip = unmapRectByEffect(n, es, er, clip)
+	}
+	return !n.bounds.Intersect(clip).Empty()
 }
 
 func (p *framePipeline) paintCanvasNode(sc *scene.Scene, n *RenderNode, th *Theme, _ Rect, scale float32) {

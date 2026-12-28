@@ -81,7 +81,9 @@ func (r *inputRouter) invokeNodeWheel(t *treeStore, n *RenderNode, ev WheelEvent
 	ev.Target = n.id
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, ev.Position); ok {
+			ev.LocalPosition = local
+		}
 	}
 	consumed := false
 	r.withNodeEventCx(t, n, func(cx *Cx) {

@@ -119,6 +119,7 @@ type pubNode struct {
 	table         *pubTable
 	tableCell     *pubTableCell
 	selection     *pubSelection
+	text          *pubText
 	fp            actionFingerprint
 	screenRect    rectI32
 	windowRect    rectI32
@@ -193,6 +194,7 @@ type buildContext struct {
 	visiting         map[*platform.AXNode]struct{}
 	activeRequests   []activeDescReq
 	focusedFieldID   string
+	textTargets      []textTarget
 	nextID           *atomic.Uint64
 	nextIncarnate    *atomic.Uint64
 }
@@ -513,13 +515,21 @@ func (bc *buildContext) buildNode(
 	if tableCell != nil {
 		ifaces |= ifaceTableCell
 	}
+	hasText := exposesTextInterface(n)
+	if hasText {
+		ifaces |= ifaceText
+	}
+	if exposesEditableTextInterface(n) {
+		ifaces |= ifaceEditableText
+	}
 	var fp actionFingerprint
 	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable ||
 		exposesSelectionInterface(role) ||
 		tp != nil ||
 		effectivePctx.inTable ||
 		isSelectableMember(n, effectivePctx) ||
-		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false)) {
+		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false) ||
+		ifaces.has(ifaceText) || ifaces.has(ifaceEditableText)) {
 		fp = captureFingerprint(n)
 	}
 	layer := LayerWidget
@@ -560,6 +570,18 @@ func (bc *buildContext) buildNode(
 		focusable:     focusable,
 		selected:      n.Selected,
 		isHeaderRow:   isHeaderRow,
+	}
+	if hasText {
+		tIn := makeTextBuildInput(bc, n, entry.id, actionNodeID, gf, window, parentOriginX, parentOriginY)
+		if axplan.IsTextFieldLike(n) {
+			bc.textTargets = append(bc.textTargets, textTarget{
+				pubNode: pn,
+				input:   tIn,
+				focused: uniqueID && n.ID == bc.focusedFieldID,
+			})
+		} else {
+			pn.text = buildSimpleTextPub(n, tIn)
+		}
 	}
 	bc.nodes[entry.id] = pn
 	childTP := tp

@@ -325,8 +325,114 @@ func (r *inputRouter) triggerPendingOverflow() {
 	r.wakeIfNeeded(true)
 }
 
+var contextMenuSlotButtons = [2]PointerButtons{
+	0: PointerButtonsPrimary,
+	1: PointerButtonsSecondary,
+}
+
+func (r *inputRouter) anchorNeedsWitness(anchorPos Point, fromIdx, tailIdx int, id PointerID, typ PointerType, tailPos, nextPos Point) bool {
+	if distSq(anchorPos, tailPos) < defaultDragThresholdSq || distSq(anchorPos, nextPos) >= defaultDragThresholdSq {
+		return false
+	}
+	for i := tailIdx - 1; i >= fromIdx; i-- {
+		q := r.queue.events[i]
+		if q.kind == inputKindPointer && q.pointer.Phase == PointerMove &&
+			q.pointer.PointerID == id && q.pointer.Type == typ &&
+			distSq(anchorPos, q.pointer.Position) >= defaultDragThresholdSq {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *inputRouter) secondaryPendingNeedsWitness(sess *pointerSession, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
+	for slot := range sess.secondary.pending {
+		p := sess.secondary.pending[slot]
+		if !p.active || closedButtons&contextMenuSlotButtons[slot] != 0 {
+			continue
+		}
+		if r.anchorNeedsWitness(p.startPos, r.queue.head, tailIdx, sess.id, sess.typ, tailPos, nextPos) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) preQueueAnchorsNeedWitness(id PointerID, typ PointerType, closedButtons PointerButtons, tailIdx int, tailPos, nextPos Point) bool {
+	if r.activeDownAnchor.valid && r.activeDownAnchor.pointerID == id && r.activeDownAnchor.typ == typ {
+		if mask, ok := r.activeDownAnchor.button.Mask(); ok && closedButtons&mask == 0 &&
+			r.anchorNeedsWitness(r.activeDownAnchor.pos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
+			return true
+		}
+	}
+	sessIdx := r.findSessionIdx(id, typ)
+	if sessIdx < 0 {
+		return false
+	}
+	sess := &r.pointers[sessIdx]
+	if sess.drag.state == dragPending && closedButtons&PointerButtonsPrimary == 0 &&
+		r.anchorNeedsWitness(sess.drag.startPos, r.queue.head, tailIdx, id, typ, tailPos, nextPos) {
+		return true
+	}
+	return r.secondaryPendingNeedsWitness(sess, closedButtons, tailIdx, tailPos, nextPos)
+}
+
+func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
+	if ev.kind != inputKindPointer || ev.pointer.Phase != PointerMove || !r.hasPendingInputs() {
+		return false
+	}
+	tailIdx := len(r.queue.events) - 1
+	tail := &r.queue.events[tailIdx]
+	if tail.kind != inputKindPointer || tail.pointer.Phase != PointerMove {
+		return false
+	}
+	a, b := tail.pointer, ev.pointer
+	if a.PointerID != b.PointerID || a.Type != b.Type || a.Modifiers != b.Modifiers || a.Eraser != b.Eraser {
+		return false
+	}
+	id, typ := b.PointerID, b.Type
+	tailPos, nextPos := a.Position, b.Position
+
+	var closedButtons PointerButtons
+	fullCanceled := false
+	for i := tailIdx - 1; i >= r.queue.head && !fullCanceled; i-- {
+		q := r.queue.events[i]
+		if q.kind != inputKindPointer || q.pointer.PointerID != id || q.pointer.Type != typ {
+			continue
+		}
+		pe := q.pointer
+		switch pe.Phase {
+		case PointerUp:
+			if mask, ok := pe.Button.Mask(); ok {
+				closedButtons |= mask
+			}
+		case PointerCancel:
+			if pe.Button == PointerButtonNone {
+				fullCanceled = true
+			} else if mask, ok := pe.Button.Mask(); ok {
+				closedButtons |= mask
+			}
+		case PointerDown:
+			if mask, ok := pe.Button.Mask(); ok && closedButtons&mask == 0 &&
+				r.anchorNeedsWitness(pe.Position, i+1, tailIdx, id, typ, tailPos, nextPos) {
+				return false
+			}
+		default: // PointerMove, PointerEnter, PointerLeave never close threshold anchors.
+		}
+	}
+
+	if !fullCanceled && r.preQueueAnchorsNeedWitness(id, typ, closedButtons, tailIdx, tailPos, nextPos) {
+		return false
+	}
+	*tail = ev
+	return true
+}
+
 func (r *inputRouter) enqueuePendingInput(ev pendingInput) {
 	if r.queue.overflow {
+		return
+	}
+	if r.tryCoalesceTrailingPointerMove(ev) {
 		return
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {

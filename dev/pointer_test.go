@@ -555,7 +555,11 @@ func TestHeadlessQueueFlushAndOverflow(t *testing.T) {
 		OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
 			if ev.Phase == core.PointerDown {
 				for i := range 1025 {
-					ho.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: core.Point{X: float32(i % 50), Y: 10}})
+					mod := core.ModifierNone
+					if i%2 == 1 {
+						mod = core.ModifierShift
+					}
+					ho.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Modifiers: mod, Position: core.Point{X: float32(i % 50), Y: 10}})
 				}
 			}
 			return true

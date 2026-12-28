@@ -111,6 +111,14 @@ type leaveObligation struct {
 	livePref  bool
 }
 
+type downAnchor struct {
+	valid     bool
+	pointerID PointerID
+	typ       PointerType
+	button    PointerButton
+	pos       Point
+}
+
 type retireKey struct {
 	pointerID PointerID
 	typ       PointerType
@@ -166,6 +174,7 @@ type inputRouter struct {
 	queue                   pendingInputQueue
 	lastFlushedFullDirtySeq uint64
 	flush                   discreteFlushState
+	activeDownAnchor        downAnchor
 
 	eventCxStack        [eventCxStackCap]Cx
 	eventEnvStack       [eventCxStackCap][eventEnvStackCap]envScope
@@ -913,8 +922,23 @@ func validButtonForPhase(phase PointerPhase, btn *PointerButton) bool {
 	}
 }
 
+func (r *inputRouter) restoreDownAnchor(prev downAnchor) {
+	r.activeDownAnchor = prev
+}
+
 func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	r := &w.input
+	if ev.Phase == PointerDown {
+		prevAnchor := r.activeDownAnchor
+		r.activeDownAnchor = downAnchor{
+			valid:     true,
+			pointerID: ev.PointerID,
+			typ:       ev.Type,
+			button:    ev.Button,
+			pos:       ev.Position,
+		}
+		defer r.restoreDownAnchor(prevAnchor)
+	}
 	if ev.Phase == PointerDown || ev.Phase == PointerUp {
 		in := pendingInput{kind: inputKindPointer, pointer: ev}
 		if !w.prepareDiscreteInput(in) {

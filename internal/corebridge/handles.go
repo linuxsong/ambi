@@ -31,6 +31,7 @@ type HeadlessConfig struct {
 	MaxHeight            float32
 	Insets               WindowInsets
 	State                uint8
+	Identity             AppIdentityDTO
 }
 
 // HeadlessHandle is the core M1.2 headless window bridge contract backed by
@@ -87,6 +88,30 @@ type HeadlessHandle interface {
 	SetClipboardWriteError(err error)
 	EnableAsyncClipboardMode(enabled bool)
 	SettleAsyncClipboardWrite(err error) bool
+	HeadlessAsyncBridge
+}
+
+// HeadlessAsyncBridge exposes the 12 approved headless stubs for outbound shell,
+// sharing, activation, notifications, and permissions.
+type HeadlessAsyncBridge interface {
+	SetShareSupport(support uint8)
+	OpenedTargets() []OpenedTargetDTO
+	ClearOpenedTargets()
+	Activate(ev ActivationEventDTO) bool
+	Notifications() []NotificationDTO
+	ClearNotifications()
+	ClickNotification(id string)
+	TriggerNotificationAction(id, actionID, inputText string)
+	DismissNotificationEvent(id string)
+	SetPermissionStatus(kind, status uint8)
+	SetPermissionRequestResult(kind, status uint8)
+	PermissionSettingsOpened() []uint8
+}
+
+// ActivationBridge is an optional narrow interface implemented by core's
+// AppHandle to accept secondary-instance handoffs without mutating AppHandle.
+type ActivationBridge interface {
+	DeliverSecondInstance(payload SecondInstancePayload) bool
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

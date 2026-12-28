@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -57,24 +58,93 @@ type openedTargetRecord struct {
 }
 
 type headlessAsyncStub struct {
-	shareSupport  CapabilitySupport
-	openedTargets []openedTargetRecord
+	shareSupport   CapabilitySupport
+	openedTargets  []openedTargetRecord
+	activeNotifs   []notificationRecord
+	permStatus     map[PermissionKind]PermissionStatus
+	permRequest    map[PermissionKind]PermissionStatus
+	settingsOpened []PermissionKind
 }
 
 func (h *headlessAsyncStub) recordOpenedTarget(rec openedTargetRecord) {
 	h.openedTargets = append(h.openedTargets, rec)
 }
 
+func (h *headlessAsyncStub) clearOpenedTargets() {
+	h.openedTargets = nil
+}
+
+func (h *headlessAsyncStub) hasNotification(id string) bool {
+	for i := range h.activeNotifs {
+		if h.activeNotifs[i].id == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *headlessAsyncStub) upsertNotification(rec notificationRecord) {
+	for i := range h.activeNotifs {
+		if h.activeNotifs[i].id == rec.id {
+			h.activeNotifs[i] = rec
+			return
+		}
+	}
+	h.activeNotifs = append(h.activeNotifs, rec)
+}
+
+func (h *headlessAsyncStub) removeNotification(id string) {
+	h.activeNotifs = slices.DeleteFunc(h.activeNotifs, func(r notificationRecord) bool {
+		return r.id == id
+	})
+}
+
+func (h *headlessAsyncStub) clearNotifications() {
+	h.activeNotifs = nil
+}
+
+func (h *headlessAsyncStub) permissionStatus(kind PermissionKind) PermissionStatus {
+	if st, ok := h.permStatus[kind]; ok {
+		return st
+	}
+	return PermissionUnsupported
+}
+
+func (h *headlessAsyncStub) permissionRequestResult(kind PermissionKind) PermissionStatus {
+	if st, ok := h.permRequest[kind]; ok {
+		return st
+	}
+	return PermissionUnsupported
+}
+
+func (h *headlessAsyncStub) setPermissionStatus(kind PermissionKind, status PermissionStatus) {
+	h.permStatus[kind] = status
+}
+
+func (h *headlessAsyncStub) setPermissionRequestResult(kind PermissionKind, status PermissionStatus) {
+	h.permRequest[kind] = status
+}
+
+func (h *headlessAsyncStub) recordPermissionSettingsOpened(kind PermissionKind) {
+	h.settingsOpened = append(h.settingsOpened, kind)
+}
+
 type appSystemOps struct {
+	identity      AppIdentity
 	lastInputWin  *Window
 	pendingOps    atomic.Int64
 	inflight      map[*sysAsyncOp]struct{}
+	act           appActivationState
+	notif         appNotificationState
 	headlessAsync *headlessAsyncStub
 }
 
 func (s *appSystemOps) ensureHeadlessAsync() *headlessAsyncStub {
 	if s.headlessAsync == nil {
-		s.headlessAsync = &headlessAsyncStub{}
+		s.headlessAsync = &headlessAsyncStub{
+			permStatus:  map[PermissionKind]PermissionStatus{PermissionNotifications: PermissionGranted},
+			permRequest: map[PermissionKind]PermissionStatus{PermissionNotifications: PermissionGranted},
+		}
 	}
 	return s.headlessAsync
 }
@@ -268,6 +338,7 @@ const (
 	sysCancelReasonContext sysCancelReason = iota
 	sysCancelReasonWindowClosed
 	sysCancelReasonSuperseded
+	sysCancelReasonNotificationDismissed
 )
 
 type sysAsyncOpSpec struct {
@@ -536,12 +607,20 @@ func (a *App) cancelSystemOpsByWindow(w *Window, appClosing bool) {
 }
 
 func (a *App) abortSystemServicesOnClose() any {
+	a.actBindGen.Add(1)
+	var merged any
+	if ap, ok := a.plat.(platform.ActivationPlatform); ok {
+		merged = mergePanic(merged, callRecover(func() {
+			ap.SetActivationHandler(nil)
+		}))
+	}
 	s := a.sysOps.Load()
 	if s == nil {
-		return nil
+		return merged
 	}
 	s.lastInputWin = nil
-	var merged any
+	clear(s.notif.pending)
+	s.notif.pending = nil
 	ops := make([]*sysAsyncOp, 0, len(s.inflight))
 	for op := range s.inflight {
 		ops = append(ops, op)
@@ -549,6 +628,7 @@ func (a *App) abortSystemServicesOnClose() any {
 	for _, op := range ops {
 		merged = mergePanic(merged, callRecover(op.abortLifecycle))
 	}
+	merged = mergePanic(merged, s.closeActivationsCollectPanic())
 	s.headlessAsync = nil
 	return merged
 }

@@ -273,7 +273,15 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 	return nil
 }
 
-var _ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
+var (
+	_ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
+	_ corebridge.ActivationBridge          = (*appBridgeHandle)(nil)
+)
+
+// Caller corebridge.DeliverSecondInstance guarantees h != nil && h.app != nil.
+func (h *appBridgeHandle) DeliverSecondInstance(payload corebridge.SecondInstancePayload) bool {
+	return h.app.deliverSecondInstance(payload)
+}
 
 func (h *appBridgeHandle) HasOffscreenRasterizerFactory() bool {
 	if h == nil || h.app == nil {

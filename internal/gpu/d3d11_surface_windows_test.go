@@ -4,8 +4,10 @@ package gpu
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -13,19 +15,33 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func loadedD3D11RuntimeDLLs() map[string]bool {
-	out := make(map[string]bool)
+var gpuSwapchainEverCreated atomic.Bool
+
+func loadedD3D11RuntimeDLLs(t *testing.T) map[string]bool {
+	t.Helper()
 	proc := windows.CurrentProcess()
-	var mods [512]windows.Handle
+	mods := make([]windows.Handle, 512)
 	var needed uint32
-	if err := windows.EnumProcessModules(proc, &mods[0], uint32(unsafe.Sizeof(mods)), &needed); err != nil {
-		return out
+	ptrSize := uint32(unsafe.Sizeof(mods[0]))
+	for range 8 {
+		cb := uint32(len(mods)) * ptrSize
+		if err := windows.EnumProcessModules(proc, &mods[0], cb, &needed); err != nil {
+			t.Fatalf("EnumProcessModules: %v", err)
+		}
+		if needed <= cb {
+			break
+		}
+		mods = make([]windows.Handle, int(needed/ptrSize)+64)
 	}
-	count := min(int(needed/uint32(unsafe.Sizeof(mods[0]))), len(mods))
+	if needed > uint32(len(mods))*ptrSize {
+		t.Fatalf("EnumProcessModules buffer remained too small (needed=%d cap=%d)", needed, uint32(len(mods))*ptrSize)
+	}
+	count := int(needed / ptrSize)
+	out := make(map[string]bool, count)
 	var nameBuf [260]uint16
 	for i := range count {
 		if err := windows.GetModuleBaseName(proc, mods[i], &nameBuf[0], uint32(len(nameBuf))); err != nil {
-			continue
+			t.Fatalf("GetModuleBaseName(%#x): %v", mods[i], err)
 		}
 		out[strings.ToLower(windows.UTF16ToString(nameBuf[:]))] = true
 	}
@@ -34,8 +50,12 @@ func loadedD3D11RuntimeDLLs() map[string]bool {
 
 func assertNoForbiddenPreSwapchainDLLs(t *testing.T, stage string) {
 	t.Helper()
-	mods := loadedD3D11RuntimeDLLs()
-	for _, name := range []string{"dcomp.dll", "d3dcompiler_47.dll", "wgpu_native.dll"} {
+	mods := loadedD3D11RuntimeDLLs(t)
+	banned := []string{"d3dcompiler_47.dll", "wgpu_native.dll"}
+	if !gpuSwapchainEverCreated.Load() {
+		banned = append([]string{"dcomp.dll"}, banned...)
+	}
+	for _, name := range banned {
 		if mods[name] {
 			t.Fatalf("forbidden runtime DLL loaded at %s: %s", stage, name)
 		}
@@ -47,7 +67,7 @@ func assertNoForbiddenPreSwapchainDLLs(t *testing.T, stage string) {
 // dxgi.dll implicitly loads system dcomp.dll for Flip-Model presentation (D4565 W3-1-A).
 func assertNoForbiddenPostSwapchainDLLs(t *testing.T) {
 	t.Helper()
-	mods := loadedD3D11RuntimeDLLs()
+	mods := loadedD3D11RuntimeDLLs(t)
 	for _, name := range []string{"d3dcompiler_47.dll", "wgpu_native.dll"} {
 		if mods[name] {
 			t.Fatalf("forbidden runtime DLL loaded after ConfigureSurface: %s", name)
@@ -80,6 +100,7 @@ func TestD3D11SurfaceQuadPresentAndResize(t *testing.T) {
 		Height:    96,
 		AlphaMode: webgpu.AlphaModeOpaque,
 	}
+	gpuSwapchainEverCreated.Store(true)
 	dev.ConfigureSurface(surf, cfg)
 	if ferr := dev.Fault(); ferr != nil {
 		t.Fatalf("ConfigureSurface fault: %v", ferr)
@@ -154,6 +175,12 @@ func TestD3D11SurfaceQuadPresentAndResize(t *testing.T) {
 	defer dev.ReleaseBuffer(vb)
 	dev.WriteBuffer(vb, 0, vbData)
 
+	readback := dev.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination,
+		Size:  256,
+	})
+	defer dev.ReleaseBuffer(readback)
+
 	renderFrame := func(w, h uint32) {
 		var vpBytes [16]byte
 		binary.LittleEndian.PutUint32(vpBytes[0:], math.Float32bits(float32(w)))
@@ -177,9 +204,34 @@ func TestD3D11SurfaceQuadPresentAndResize(t *testing.T) {
 		dev.SetScissorRect(pass, 0, 0, w, h)
 		dev.Draw(pass, 6, 1, 0, 0)
 		dev.EndRenderPass(pass)
+		dev.CopyTextureToBuffer(
+			enc,
+			webgpu.TextureCopy{Texture: tex, Origin: webgpu.Origin3D{X: 32, Y: 32}},
+			webgpu.BufferCopy{Buffer: readback, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}},
+			webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		)
 		cmd := dev.Finish(enc)
 		dev.Submit(cmd)
 		dev.ReleaseCommandBuffer(cmd)
+		var px [4]byte
+		var mapErr error
+		dev.MapRead(readback, 0, 4, func(data []byte, err error) {
+			mapErr = err
+			copy(px[:], data)
+		})
+		if mapErr != nil {
+			t.Fatalf("MapRead(%dx%d): %v", w, h, mapErr)
+		}
+		var r, g, b uint8
+		if format == webgpu.TextureFormatBGRA8Unorm {
+			b, g, r = px[0], px[1], px[2]
+		} else {
+			r, g, b = px[0], px[1], px[2]
+		}
+		// Quad covers [16..80, 16..64] filled with (0.2, 0.7, 0.9); clear is (0.05, 0.08, 0.12).
+		if r < 30 || g < 140 || b < 190 {
+			t.Fatalf("%s", fmt.Sprintf("quad center pixel mismatch at %dx%d (fmt=%d): got RGB=(%d,%d,%d), want non-clear near (51,179,230)", w, h, format, r, g, b))
+		}
 		if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
 			t.Fatalf("Present(%dx%d) = %v, want Optimal", w, h, pst)
 		}
@@ -190,6 +242,7 @@ func TestD3D11SurfaceQuadPresentAndResize(t *testing.T) {
 	renderFrame(128, 96)
 	win.resize(192, 144)
 	cfg.Width, cfg.Height = 192, 144
+	gpuSwapchainEverCreated.Store(true)
 	dev.ConfigureSurface(surf, cfg)
 	renderFrame(192, 144)
 	assertNoForbiddenPostSwapchainDLLs(t)

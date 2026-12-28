@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -30,14 +31,17 @@ var (
 	procDestroyMenu      = user32TestDLL.NewProc("DestroyMenu")
 	procGetDpiForWindow  = user32TestDLL.NewProc("GetDpiForWindow")
 	procGetClientRect    = user32TestDLL.NewProc("GetClientRect")
+	procSendMessageW     = user32TestDLL.NewProc("SendMessageW")
 	procGetModuleHandleW = kernel32TestDLL.NewProc("GetModuleHandleW")
 
-	realWinClassOnce sync.Once
-	realWinClassName = windows.StringToUTF16Ptr("AmbiD3D11Stage3ATest")
-	realWinClassErr  error
+	realWinClassOnce     sync.Once
+	realWinClassName     = windows.StringToUTF16Ptr("AmbiD3D11Stage3ATest")
+	realWinClassErr      error
+	swapchainEverCreated atomic.Bool
 )
 
 const (
+	testWMDpiChanged       uint32  = 0x02E0
 	testWSOverlappedWindow uint32  = 0x00CF0000
 	testWSPopup            uint32  = 0x80000000
 	testWSChild            uint32  = 0x40000000
@@ -199,31 +203,66 @@ func (w *testRealWindow) dpi() uint32 {
 	return uint32(d)
 }
 
-func loadedRuntimeDLLs() map[string]bool {
-	out := make(map[string]bool)
-	proc := windows.CurrentProcess()
-	var mods [512]windows.Handle
-	var needed uint32
-	if err := windows.EnumProcessModules(proc, &mods[0], uint32(unsafe.Sizeof(mods)), &needed); err != nil {
-		return out
+type moduleEnumFn func(proc windows.Handle, mods *windows.Handle, cb uint32, needed *uint32) error
+type moduleNameFn func(proc, mod windows.Handle, buf *uint16, size uint32) error
+
+func loadedRuntimeDLLsWith(initCap int, enumFn moduleEnumFn, nameFn moduleNameFn) (map[string]bool, error) {
+	if initCap < 1 {
+		initCap = 1
 	}
-	count := min(int(needed/uint32(unsafe.Sizeof(mods[0]))), len(mods))
+	proc := windows.CurrentProcess()
+	mods := make([]windows.Handle, initCap)
+	var needed uint32
+	ptrSize := uint32(unsafe.Sizeof(mods[0]))
+	for range 8 {
+		cb := uint32(len(mods)) * ptrSize
+		if err := enumFn(proc, &mods[0], cb, &needed); err != nil {
+			return nil, fmt.Errorf("EnumProcessModules: %w", err)
+		}
+		if needed <= cb {
+			break
+		}
+		nextLen := int(needed/ptrSize) + 64
+		if nextLen <= len(mods) {
+			nextLen = len(mods) * 2
+		}
+		mods = make([]windows.Handle, nextLen)
+	}
+	if needed > uint32(len(mods))*ptrSize {
+		return nil, fmt.Errorf("EnumProcessModules buffer remained too small (needed=%d cap=%d)", needed, uint32(len(mods))*ptrSize)
+	}
+	count := int(needed / ptrSize)
+	out := make(map[string]bool, count)
 	var nameBuf [260]uint16
 	for i := range count {
-		if err := windows.GetModuleBaseName(proc, mods[i], &nameBuf[0], uint32(len(nameBuf))); err != nil {
-			continue
+		if err := nameFn(proc, mods[i], &nameBuf[0], uint32(len(nameBuf))); err != nil {
+			return nil, fmt.Errorf("GetModuleBaseName(%#x): %w", mods[i], err)
 		}
 		out[strings.ToLower(windows.UTF16ToString(nameBuf[:]))] = true
 	}
-	return out
+	return out, nil
+}
+
+func loadedRuntimeDLLs(t *testing.T) map[string]bool {
+	t.Helper()
+	mods, err := loadedRuntimeDLLsWith(512, windows.EnumProcessModules, windows.GetModuleBaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mods
 }
 
 // assertNoForbiddenPreSwapchainDLLs verifies that Open and CreateSurface do not
-// load dcomp.dll, d3dcompiler_47.dll, or wgpu_native.dll.
+// load dcomp.dll, d3dcompiler_47.dll, or wgpu_native.dll (only strict before the
+// process creates its first Flip-Model swapchain, keeping -count=2 idempotent).
 func assertNoForbiddenPreSwapchainDLLs(t *testing.T, stage string) {
 	t.Helper()
-	mods := loadedRuntimeDLLs()
-	for _, name := range []string{"dcomp.dll", "d3dcompiler_47.dll", "wgpu_native.dll"} {
+	mods := loadedRuntimeDLLs(t)
+	banned := []string{"d3dcompiler_47.dll", "wgpu_native.dll"}
+	if !swapchainEverCreated.Load() {
+		banned = append([]string{"dcomp.dll"}, banned...)
+	}
+	for _, name := range banned {
 		if mods[name] {
 			t.Fatalf("forbidden runtime DLL loaded at %s: %s", stage, name)
 		}
@@ -235,11 +274,35 @@ func assertNoForbiddenPreSwapchainDLLs(t *testing.T, stage string) {
 // dxgi.dll implicitly loads system dcomp.dll for Flip-Model presentation (D4565 W3-1-A).
 func assertNoForbiddenPostSwapchainDLLs(t *testing.T) {
 	t.Helper()
-	mods := loadedRuntimeDLLs()
+	mods := loadedRuntimeDLLs(t)
 	for _, name := range []string{"d3dcompiler_47.dll", "wgpu_native.dll"} {
 		if mods[name] {
 			t.Fatalf("forbidden runtime DLL loaded after ConfigureSurface: %s", name)
 		}
+	}
+}
+
+func TestLoadedRuntimeDLLsHelper(t *testing.T) {
+	// Verify dynamic buffer resize retry when initial capacity is too small.
+	mods, err := loadedRuntimeDLLsWith(1, windows.EnumProcessModules, windows.GetModuleBaseName)
+	if err != nil || len(mods) == 0 {
+		t.Fatalf("expected resized EnumProcessModules success, got len=%d err=%v", len(mods), err)
+	}
+	// Verify EnumProcessModules failure returns error (fail-closed).
+	if _, err := loadedRuntimeDLLsWith(8, func(windows.Handle, *windows.Handle, uint32, *uint32) error {
+		return windows.ERROR_ACCESS_DENIED
+	}, windows.GetModuleBaseName); err == nil {
+		t.Fatal("expected error when EnumProcessModules fails")
+	}
+	// Verify GetModuleBaseName failure returns error (fail-closed).
+	if _, err := loadedRuntimeDLLsWith(8, func(_ windows.Handle, out *windows.Handle, _ uint32, needed *uint32) error {
+		*out = 1
+		*needed = uint32(unsafe.Sizeof(windows.Handle(0)))
+		return nil
+	}, func(windows.Handle, windows.Handle, *uint16, uint32) error {
+		return windows.ERROR_INVALID_HANDLE
+	}); err == nil {
+		t.Fatal("expected error when GetModuleBaseName fails")
 	}
 }
 
@@ -289,9 +352,11 @@ func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {
 			t.Fatal("SurfaceCapabilities returned empty Formats")
 		}
 		cw, ch := win.clientSize()
+		swapchainEverCreated.Store(true)
 		dev.ConfigureSurface(surf, defaultSurfaceCfg(cw, ch))
+		postMods := loadedRuntimeDLLs(t)
 		t.Logf("after ConfigureSurface: dcomp.dll=%v d3dcompiler_47.dll=%v wgpu_native.dll=%v",
-			loadedRuntimeDLLs()["dcomp.dll"], loadedRuntimeDLLs()["d3dcompiler_47.dll"], loadedRuntimeDLLs()["wgpu_native.dll"])
+			postMods["dcomp.dll"], postMods["d3dcompiler_47.dll"], postMods["wgpu_native.dll"])
 		assertNoForbiddenPostSwapchainDLLs(t)
 		if ferr := dev.Fault(); ferr != nil {
 			t.Fatalf("ConfigureSurface fault: %v", ferr)
@@ -418,6 +483,9 @@ func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {
 				}
 				return swapChain1Present1(sc1, syncInterval, flags, params)
 			},
+			getRemovedReason: func(_ uintptr) uint32 {
+				return dxgiErrorDeviceHung
+			},
 		}
 		dev1, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, occHook)
 		s1, err := dev1.CreateSurface(target)
@@ -444,6 +512,15 @@ func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {
 		if !dev1.DeviceLost() {
 			t.Fatal("expected DeviceLost() after TDR")
 		}
+		if got := dev1.removedReason.Load(); got != dxgiErrorDeviceHung {
+			t.Fatalf("removedReason = %#x, want %#x", got, dxgiErrorDeviceHung)
+		}
+		if stage, ok := webgpu.StageOf(dev1.Fault()); !ok || stage != webgpu.StageDeviceLost {
+			t.Fatalf("Fault stage = (%v, %v), want StageDeviceLost (err=%v)", stage, ok, dev1.Fault())
+		}
+		if !strings.Contains(strings.ToLower(dev1.Fault().Error()), "0x887a0006") {
+			t.Fatalf("Fault error missing removedReason hex: %v", dev1.Fault())
+		}
 		dev1.ReleaseSurface(s1)
 		dev1.Close()
 
@@ -460,6 +537,30 @@ func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {
 		win.pump()
 		dev2.ReleaseSurface(s2)
 		dev2.Close()
+		assertNoForbiddenPostSwapchainDLLs(t)
+	})
+
+	t.Run("dpi_changed_reconfigure_and_present", func(t *testing.T) {
+		win, target := newRealTestWindow(t, 128, 96, false)
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, nil)
+		surf, err := dev.CreateSurface(target)
+		if err != nil {
+			t.Fatalf("CreateSurface: %v", err)
+		}
+		dev.ConfigureSurface(surf, defaultSurfaceCfg(128, 96))
+		if st := clearAndPresentFrame(t, dev, surf, 0.2, 0.3, 0.4); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("initial Present = %v", st)
+		}
+		suggested := testWinRect{left: 0, top: 0, right: 192, bottom: 144}
+		wParam := uintptr((144 << 16) | 144)
+		_, _, _ = procSendMessageW.Call(win.hwnd, uintptr(testWMDpiChanged), wParam, uintptr(unsafe.Pointer(&suggested)))
+		win.pump()
+		dev.ConfigureSurface(surf, defaultSurfaceCfg(uint32(suggested.right-suggested.left), uint32(suggested.bottom-suggested.top)))
+		if st := clearAndPresentFrame(t, dev, surf, 0.4, 0.7, 0.2); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("post-WM_DPICHANGED Present = %v, want Optimal", st)
+		}
+		dev.ReleaseSurface(surf)
+		dev.Close()
 		assertNoForbiddenPostSwapchainDLLs(t)
 	})
 

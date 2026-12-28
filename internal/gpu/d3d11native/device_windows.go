@@ -1225,9 +1225,10 @@ func (d *Device) Close() {
 	d.waiter.waiterWG.Wait()
 	d.surfaceOpsWG.Wait()
 
-	// Release all swapchain backbuffers/views before releasing swapchains outside d.mu.
+	// Release all swapchain backbuffers/views outside d.mu, flush, then release swapchains.
 	d.mu.Lock()
-	d.unbindAndFlushLocked()
+	d.unbindOMAndSRVLocked()
+	d.reapCompletedLocked()
 	var backbufCOMs []uintptr
 	var bundles []bundleReleasePayload
 	for h, obj := range d.handles {
@@ -1239,11 +1240,7 @@ func (d *Device) Close() {
 		d.extractSurfaceForCloseLocked(s, &backbufCOMs, &bundles)
 	}
 	d.extractDeferredSwapchainCOMsLocked(nil, &backbufCOMs)
-	d.mu.Unlock()
-
-	d.releaseBackbufsAndBundles(backbufCOMs, bundles)
-
-	d.mu.Lock()
+	d.releaseBackbufsFlushAndBundlesLocked(backbufCOMs, bundles)
 	defer d.mu.Unlock()
 	for h, obj := range d.handles {
 		delete(d.handles, h)

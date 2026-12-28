@@ -537,6 +537,12 @@ func (d *Device) releaseCOMObj(ptr uintptr) {
 	comRelease(ptr)
 }
 
+func (d *Device) releaseCOMSlice(ptrs []uintptr) {
+	for _, ptr := range ptrs {
+		d.releaseCOMObj(ptr)
+	}
+}
+
 func (d *Device) deferReleaseCOMLocked(ptr uintptr, seq uint64) {
 	d.deferReleaseBundleCOMLocked(ptr, seq, nil)
 }
@@ -545,7 +551,8 @@ func (d *Device) deferReleaseBundleCOMLocked(ptr uintptr, seq uint64, owner *swa
 	if ptr == 0 {
 		return
 	}
-	if seq <= d.CompletedSeq() {
+	// Swapchain-owned COM pointers must never be released while holding d.mu.
+	if owner == nil && seq <= d.CompletedSeq() {
 		d.releaseCOMObj(ptr)
 		return
 	}
@@ -555,9 +562,20 @@ func (d *Device) deferReleaseBundleCOMLocked(ptr uintptr, seq uint64, owner *swa
 	d.inFlight.deferred = append(d.inFlight.deferred, deferredCOM{ptr: ptr, seq: seq, owner: owner})
 }
 
+// extractCompletedSwapchainCOMsLocked removes completed swapchain-owned deferred
+// COM entries matching owner (or all swapchain-owned entries when owner is nil)
+// so callers can release them outside d.mu.
+func (d *Device) extractCompletedSwapchainCOMsLocked(owner *swapchainBundle, out *[]uintptr) {
+	d.extractSwapchainCOMsLocked(owner, true, d.CompletedSeq(), out)
+}
+
 // extractDeferredSwapchainCOMsLocked removes deferred COM pointers owned by
 // owner (or all swapchain-owned entries when owner is nil) and appends them to out.
 func (d *Device) extractDeferredSwapchainCOMsLocked(owner *swapchainBundle, out *[]uintptr) {
+	d.extractSwapchainCOMsLocked(owner, false, 0, out)
+}
+
+func (d *Device) extractSwapchainCOMsLocked(owner *swapchainBundle, completedOnly bool, completed uint64, out *[]uintptr) {
 	list := d.inFlight.deferred
 	if len(list) == 0 {
 		return
@@ -565,8 +583,9 @@ func (d *Device) extractDeferredSwapchainCOMsLocked(owner *swapchainBundle, out 
 	kept := list[:0]
 	minSeq := uint64(math.MaxUint64)
 	for _, item := range list {
-		match := (owner == nil && item.owner != nil) || (owner != nil && item.owner == owner)
-		if match {
+		ownerMatch := (owner == nil && item.owner != nil) || (owner != nil && item.owner == owner)
+		due := !completedOnly || item.seq <= completed
+		if ownerMatch && due {
 			if item.ptr != 0 {
 				*out = append(*out, item.ptr)
 			}
@@ -599,7 +618,8 @@ func (d *Device) reapCompletedLocked() {
 	kept := list[:0]
 	minSeq := uint64(math.MaxUint64)
 	for _, item := range list {
-		if item.seq <= completed {
+		// Never release swapchain-owned COM pointers while holding d.mu.
+		if item.owner == nil && item.seq <= completed {
 			if n < len(stackBuf) {
 				stackBuf[n] = item.ptr
 				n++

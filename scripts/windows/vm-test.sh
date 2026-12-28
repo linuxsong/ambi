@@ -793,7 +793,7 @@ run_job() {
 	if grep -qE '^--- SKIP: TestOnNextFrameInWindow \(' "$result"; then
 		die "TestOnNextFrameInWindow skipped in Windows VM (log: $dir/last-result.log)"
 	fi
-	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^--- SKIP:' "$result"; then
+	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
 		die "forbidden SKIP detected in required suite (log: $dir/last-result.log)"
 	fi
 	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then

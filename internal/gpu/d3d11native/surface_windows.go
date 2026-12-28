@@ -133,23 +133,39 @@ func (d *Device) releaseBundlePayload(p bundleReleasePayload) {
 	d.releaseCOMObj(p.swapChain1)
 }
 
-func (d *Device) releaseBackbufsAndBundles(backbufCOMs []uintptr, bundles []bundleReleasePayload) {
-	for _, ptr := range backbufCOMs {
-		d.releaseCOMObj(ptr)
+func (d *Device) takeCompletedSwapchainCOMsIfOpenLocked(owner *swapchainBundle) (coms []uintptr, addedWG bool) {
+	if d.closeState.Load() != uint32(deviceOpen) {
+		return nil, false
 	}
+	d.extractCompletedSwapchainCOMsLocked(owner, &coms)
+	if len(coms) == 0 {
+		return nil, false
+	}
+	d.surfaceOpsWG.Add(1)
+	return coms, true
+}
+
+func (d *Device) releaseBackbufsFlushAndBundlesLocked(backbufCOMs []uintptr, bundles []bundleReleasePayload) {
+	if len(backbufCOMs) == 0 && len(bundles) == 0 {
+		return
+	}
+	d.mu.Unlock()
+	d.releaseCOMSlice(backbufCOMs)
+	d.mu.Lock()
+	if d.d3dCtx != 0 {
+		ctxFlush(d.d3dCtx)
+	}
+	d.mu.Unlock()
 	for i := range bundles {
 		d.releaseBundlePayload(bundles[i])
 	}
+	d.mu.Lock()
 }
 
-func (d *Device) unbindAndFlushLocked() {
+func (d *Device) unbindOMAndSRVLocked() {
 	if d.d3dCtx != 0 {
 		ctxOMSetRenderTargets(d.d3dCtx, 0, nil, 0)
 		ctxPSSetShaderResources(d.d3dCtx, 0, 2, &nullTwoSRVs[0])
-	}
-	d.reapCompletedLocked()
-	if d.d3dCtx != 0 {
-		ctxFlush(d.d3dCtx)
 	}
 }
 
@@ -319,33 +335,29 @@ func (d *Device) detachForRetireLocked(s *surfaceRes) {
 }
 
 // beginDrainLocked closes new submissions against b, optionally signals pending
-// immediate writes (even on healthFaulted devices when the waiter is healthy),
-// and returns the fence target that must complete before releasing b's buffers.
+// immediate writes while deviceOpen (even on healthFaulted devices when the
+// waiter is healthy), and returns the clamped fence sequence that must complete
+// before releasing b's buffers.
 func (d *Device) beginDrainLocked(s *surfaceRes, b *swapchainBundle) uint64 {
 	b.retiring = true
 	d.detachCurrentTexLocked(s)
 	drainSeq := b.lastSubmitSeq
-	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && d.immediatePending {
+	if d.closeState.Load() == uint32(deviceOpen) &&
+		!d.DeviceLost() && !d.waiter.waiterFaulted.Load() && d.immediatePending {
 		if seq, committed, _ := d.signalFenceAsyncLocked(); committed && seq > drainSeq {
 			drainSeq = seq
 		}
 	}
-	return drainSeq
+	// Clamp to the actually published sequence so a failed Signal on a faulted
+	// device never stalls waitForDrain on an unpublished target.
+	return min(drainSeq, d.waiter.lastSubmittedSeq.Load())
 }
 
-func (d *Device) waitForBundleDrainLocked(drainSeq uint64) {
-	if drainSeq <= d.CompletedSeq() || d.DeviceLost() || d.waiter.waiterFaulted.Load() {
-		return
-	}
-	d.mu.Unlock()
-	d.waitForSeq(drainSeq)
-	d.mu.Lock()
-}
-
-// dropBundleRefLocked decrements the caller's borrow on b. If b hits zero refs,
-// it drains (while deviceOpen), extracts b-owned backbuffers/views, releases
-// them before releasing the swapchain outside d.mu, and decrements s.retiringBundles.
-// It always returns with d.mu held.
+// dropBundleRefLocked decrements the caller's borrow on b. When b reaches zero
+// refs, it drains via waitForDrain (even under deviceClosingDraining so Close's
+// broadcastWaiters cannot prematurely release in-flight backbuffers), extracts
+// b-owned backbuffers/views, releases them outside d.mu, flushes, releases the
+// swapchain outside d.mu, and decrements s.retiringBundles. Returns with d.mu held.
 func (d *Device) dropBundleRefLocked(s *surfaceRes, b *swapchainBundle) {
 	if b == nil {
 		return
@@ -356,50 +368,21 @@ func (d *Device) dropBundleRefLocked(s *surfaceRes, b *swapchainBundle) {
 	if b.refs != 0 {
 		return
 	}
-	if d.closeState.Load() == uint32(deviceOpen) && !d.DeviceLost() && !d.waiter.waiterFaulted.Load() {
-		drainSeq := d.beginDrainLocked(s, b)
-		d.waitForBundleDrainLocked(drainSeq)
+	drainSeq := d.beginDrainLocked(s, b)
+	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
+		d.mu.Unlock()
+		d.waitForDrain(drainSeq)
+		d.mu.Lock()
 	}
-	d.unbindAndFlushLocked()
+	d.unbindOMAndSRVLocked()
+	d.reapCompletedLocked()
 	var backbufCOMs []uintptr
 	d.extractDeferredSwapchainCOMsLocked(b, &backbufCOMs)
 	payload := b.takeReleasePayload()
-	d.mu.Unlock()
-	d.releaseBackbufsAndBundles(backbufCOMs, []bundleReleasePayload{payload})
-	d.mu.Lock()
+	d.releaseBackbufsFlushAndBundlesLocked(backbufCOMs, []bundleReleasePayload{payload})
 	if s.retiringBundles > 0 {
 		s.retiringBundles--
 	}
-}
-
-// retireBundleInline retires s.bundle when !s.dxgiInFlight. It keeps s.bundle
-// attached during waitForSeq so a concurrent Device.Close() that wakes the wait
-// owns final cleanup without double-freeing or racing against teardown.
-// It returns true if retirement completed on an open device, or false if Close() took over.
-func (d *Device) retireBundleInlineLocked(s *surfaceRes, b *swapchainBundle) bool {
-	s.configured = false
-	s.configGen++
-	s.retiringBundles++
-	b.refs++
-	drainSeq := d.beginDrainLocked(s, b)
-	d.waitForBundleDrainLocked(drainSeq)
-	if d.closeState.Load() != uint32(deviceOpen) {
-		if s.retiringBundles > 0 {
-			s.retiringBundles--
-		}
-		if b.refs > 0 {
-			b.refs--
-		}
-		return false
-	}
-	if s.bundle == b {
-		s.bundle = nil
-		if b.refs > 0 {
-			b.refs--
-		}
-	}
-	d.dropBundleRefLocked(s, b)
-	return true
 }
 
 func validateSurfaceConfig(cfg webgpu.SurfaceConfiguration) (dxgiFmt, dxgiUsage uint32, err error) {
@@ -512,16 +495,16 @@ func (d *Device) ConfigureSurface(h webgpu.Surface, cfg webgpu.SurfaceConfigurat
 		return
 	}
 	if s.bundle != nil {
+		b := s.bundle
 		oldGen := s.configGen
-		if !d.retireBundleInlineLocked(s, s.bundle) {
+		b.refs++
+		d.detachForRetireLocked(s)
+		d.dropBundleRefLocked(s, b)
+		if d.closeState.Load() != uint32(deviceOpen) || s.released || s.lost || !d.canOperateLocked("ConfigureSurface") {
 			d.mu.Unlock()
 			return
 		}
-		if s.released || s.lost || !d.canOperateLocked("ConfigureSurface") {
-			d.mu.Unlock()
-			return
-		}
-		// retireBundleInlineLocked increments configGen once; any extra change means reentry.
+		// detachForRetireLocked increments configGen once; any extra change means reentry.
 		if s.configGen != oldGen+1 || s.dxgiInFlight || s.retiringBundles > 0 {
 			s.outdated = true
 			d.mu.Unlock()
@@ -538,14 +521,35 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	s.dxgiInFlight = true
 	b.refs++
 	drainSeq := d.beginDrainLocked(s, b)
-	d.waitForBundleDrainLocked(drainSeq)
+	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
+		d.mu.Unlock()
+		d.waitForDrain(drainSeq)
+		d.mu.Lock()
+	}
 	if d.closeState.Load() != uint32(deviceOpen) ||
 		s.released || s.lost || s.bundle != b || s.configGen != myGen || !d.canOperateLocked("ConfigureSurface") {
 		s.dxgiInFlight = false
 		d.dropBundleRefLocked(s, b)
 		return
 	}
-	d.unbindAndFlushLocked()
+	// Strictly: unbind RTV/SRV -> release all b-owned backbuffers/views outside
+	// d.mu -> relock flush & recheck invariants -> unlock ResizeBuffers.
+	d.unbindOMAndSRVLocked()
+	d.reapCompletedLocked()
+	var backbufCOMs []uintptr
+	d.extractDeferredSwapchainCOMsLocked(b, &backbufCOMs)
+	d.mu.Unlock()
+	d.releaseCOMSlice(backbufCOMs)
+	d.mu.Lock()
+	if d.d3dCtx != 0 {
+		ctxFlush(d.d3dCtx)
+	}
+	if d.closeState.Load() != uint32(deviceOpen) ||
+		s.released || s.lost || s.bundle != b || s.configGen != myGen || !d.canOperateLocked("ConfigureSurface") {
+		s.dxgiInFlight = false
+		d.dropBundleRefLocked(s, b)
+		return
+	}
 	sc1 := b.swapChain1
 	d.mu.Unlock()
 
@@ -640,9 +644,9 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 	}
 
 	d.mu.Lock()
-	s.dxgiInFlight = false
 	if failOp != "" {
 		d.handleCreateSwapchainFailureLocked(s, failOp, failHR, payload)
+		s.dxgiInFlight = false
 		return
 	}
 	if d.closeState.Load() != uint32(deviceOpen) ||
@@ -650,6 +654,7 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 		d.mu.Unlock()
 		d.releaseBundlePayload(payload)
 		d.mu.Lock()
+		s.dxgiInFlight = false
 		return
 	}
 	s.bundle = &swapchainBundle{
@@ -666,6 +671,7 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 	}
 	s.configured = true
 	s.outdated = false
+	s.dxgiInFlight = false
 }
 
 func (d *Device) handleCreateSwapchainFailureLocked(s *surfaceRes, op string, hr uint32, partial bundleReleasePayload) {
@@ -708,31 +714,32 @@ func (d *Device) teardownSurface(h webgpu.Surface, release bool) {
 		d.mu.Unlock()
 		return
 	}
+	if release {
+		s.released = true
+		delete(d.handles, uint64(h))
+	}
 	if s.dxgiInFlight {
-		if release {
-			s.released = true
-			delete(d.handles, uint64(h))
-		}
 		d.detachForRetireLocked(s)
 		d.mu.Unlock()
 		return
 	}
 	b := s.bundle
 	if b != nil {
-		if !d.retireBundleInlineLocked(s, b) {
-			d.mu.Unlock()
-			return
-		}
-	} else {
-		s.configured = false
-		s.configGen++
-		d.detachCurrentTexLocked(s)
+		b.refs++
+		d.detachForRetireLocked(s)
+		d.dropBundleRefLocked(s, b)
+		d.mu.Unlock()
+		return
 	}
-	if release {
-		s.released = true
-		delete(d.handles, uint64(h))
+	s.configured = false
+	s.configGen++
+	d.detachCurrentTexLocked(s)
+	var coms []uintptr
+	if d.closeState.Load() == uint32(deviceOpen) {
+		d.extractCompletedSwapchainCOMsLocked(nil, &coms)
 	}
 	d.mu.Unlock()
+	d.releaseCOMSlice(coms)
 }
 
 func (d *Device) statusWhenInoperableLocked() webgpu.SurfaceStatus {
@@ -743,12 +750,12 @@ func (d *Device) statusWhenInoperableLocked() webgpu.SurfaceStatus {
 }
 
 func (d *Device) finishCurrentTextureLocked(s *surfaceRes, b *swapchainBundle, releaseBackbuf uintptr, status webgpu.SurfaceStatus) (webgpu.Texture, webgpu.SurfaceStatus) {
-	s.dxgiInFlight = false
 	if releaseBackbuf != 0 {
 		d.mu.Unlock()
 		d.releaseCOMObj(releaseBackbuf)
 		d.mu.Lock()
 	}
+	s.dxgiInFlight = false
 	d.dropBundleRefLocked(s, b)
 	return 0, status
 }
@@ -963,11 +970,14 @@ func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
 
 	b := s.bundle
 	d.detachCurrentTexLocked(s)
+	var completedCOMs []uintptr
+	d.extractCompletedSwapchainCOMsLocked(b, &completedCOMs)
 	s.dxgiInFlight = true
 	b.refs++
 	sc1 := b.swapChain1
 	d.mu.Unlock()
 
+	d.releaseCOMSlice(completedCOMs)
 	hr := d.callPresent1(sc1, 1, 0)
 
 	d.mu.Lock()

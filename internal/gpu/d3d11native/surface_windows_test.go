@@ -4,6 +4,7 @@ package d3d11native
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -58,18 +59,34 @@ type fakeSurfaceRig struct {
 	lastResizeH   uint32
 	lastResizeFmt uint32
 
-	useRealBackbuf bool
-	d3dDev         uintptr
+	useRealBackbuf   bool
+	d3dDev           uintptr
+	unlockedCheckDev *Device
 
-	onCreate  func(factory, dev, hwnd uintptr, desc *dxgiSwapChainDesc1, out *uintptr) uint32
-	onMWA     func(factory, hwnd uintptr, flags uint32) uint32
-	onQISC2   func(sc1 uintptr, iid *windows.GUID, out *uintptr) uint32
-	onSetLat  func(sc2 uintptr, maxLatency uint32) uint32
-	onGetWait func(sc2 uintptr) uintptr
-	onResize  func(sc uintptr, count, w, h, fmt, flags uint32) uint32
-	onPresent func(sc1 uintptr, syncInterval, flags uint32, params *dxgiPresentParameters) uint32
-	onGetBuf  func(sc uintptr, idx uint32, iid *windows.GUID, out *uintptr) uint32
-	onWait    func(handles []windows.Handle, timeoutMS uint32) (uint32, error)
+	onCreate     func(factory, dev, hwnd uintptr, desc *dxgiSwapChainDesc1, out *uintptr) uint32
+	onMWA        func(factory, hwnd uintptr, flags uint32) uint32
+	onQISC2      func(sc1 uintptr, iid *windows.GUID, out *uintptr) uint32
+	onSetLat     func(sc2 uintptr, maxLatency uint32) uint32
+	onGetWait    func(sc2 uintptr) uintptr
+	onResize     func(sc uintptr, count, w, h, fmt, flags uint32) uint32
+	onPresent    func(sc1 uintptr, syncInterval, flags uint32, params *dxgiPresentParameters) uint32
+	onGetBuf     func(sc uintptr, idx uint32, iid *windows.GUID, out *uintptr) uint32
+	onWait       func(handles []windows.Handle, timeoutMS uint32) (uint32, error)
+	onReleaseCOM func(kind string, ptr uintptr)
+	onWaitErr    atomic.Value
+}
+
+func (r *fakeSurfaceRig) attachDevice(dev *Device) {
+	r.mu.Lock()
+	r.d3dDev = dev.d3dDev
+	r.unlockedCheckDev = dev
+	r.mu.Unlock()
+}
+
+func (r *fakeSurfaceRig) hasAnyRelease() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.releaseOrder) > 0
 }
 
 func newFakeSurfaceRig() *fakeSurfaceRig {
@@ -239,7 +256,11 @@ func (r *fakeSurfaceRig) hooks(extra *testRuntimeHooks) *testRuntimeHooks {
 			r.mu.Lock()
 			r.waitCalls++
 			cb := r.onWait
+			dev := r.unlockedCheckDev
 			r.mu.Unlock()
+			if dev != nil && (handles[0] != dev.waiter.stopEvent || handles[1] != dev.waiter.removedEvent) {
+				r.onWaitErr.Store("surface wait handles must be [stopEvent, removedEvent, waitableObj]")
+			}
 			if cb != nil {
 				return cb(handles, timeoutMS)
 			}
@@ -250,30 +271,57 @@ func (r *fakeSurfaceRig) hooks(extra *testRuntimeHooks) *testRuntimeHooks {
 		}
 		return windows.WaitForMultipleObjects(handles, false, timeoutMS)
 	}
+	assertUnlocked := func(dev *Device, kind string) {
+		if dev == nil {
+			return
+		}
+		if !dev.mu.TryLock() {
+			panic("d3d11native: swapchain-owned COM released while holding d.mu: " + kind)
+		}
+		dev.mu.Unlock()
+	}
 	h.releaseCOM = func(ptr uintptr) {
 		r.mu.Lock()
+		dev := r.unlockedCheckDev
+		cb := r.onReleaseCOM
 		if _, ok := r.sc1s[ptr]; ok {
 			r.sc1s[ptr]--
 			r.releaseOrder = append(r.releaseOrder, fakeReleaseEvent{kind: "sc1", ptr: ptr})
 			r.mu.Unlock()
+			assertUnlocked(dev, "sc1")
+			if cb != nil {
+				cb("sc1", ptr)
+			}
 			return
 		}
 		if _, ok := r.sc2s[ptr]; ok {
 			r.sc2s[ptr]--
 			r.releaseOrder = append(r.releaseOrder, fakeReleaseEvent{kind: "sc2", ptr: ptr})
 			r.mu.Unlock()
+			assertUnlocked(dev, "sc2")
+			if cb != nil {
+				cb("sc2", ptr)
+			}
 			return
 		}
 		if _, ok := r.fakeTexs[ptr]; ok {
 			r.fakeTexs[ptr]--
 			r.releaseOrder = append(r.releaseOrder, fakeReleaseEvent{kind: "tex", ptr: ptr})
 			r.mu.Unlock()
+			assertUnlocked(dev, "tex")
+			if cb != nil {
+				cb("tex", ptr)
+			}
 			return
 		}
 		if r.realTexs[ptr] {
 			delete(r.realTexs, ptr)
 			r.releaseOrder = append(r.releaseOrder, fakeReleaseEvent{kind: "real_tex", ptr: ptr})
 			r.mu.Unlock()
+			assertUnlocked(dev, "real_tex")
+			if cb != nil {
+				cb("real_tex", ptr)
+			}
 			comRelease(ptr)
 			return
 		}
@@ -320,6 +368,9 @@ func (r *fakeSurfaceRig) assertZeroLeaks(t *testing.T) {
 	}
 	if len(r.realTexs) != 0 {
 		t.Fatalf("realTexs leaked: %d remaining", len(r.realTexs))
+	}
+	if msg, ok := r.onWaitErr.Load().(string); ok && msg != "" {
+		t.Fatal(msg)
 	}
 }
 
@@ -548,12 +599,27 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 	dev2.ReleaseCommandEncoder(encBG)
 
 	// Verify other tombstone entry points on separate fresh devices so each branch executes.
-	for _, name := range []string{"CreateBindGroup", "WriteTexture", "CreateTextureView", "BeginRenderPass", "SetPipeline", "CopyTexToTex", "CopyTexToBuf", "Submit"} {
+	tombCases := []struct {
+		name   string
+		wantOp string
+	}{
+		{"CreateBindGroup", "invalid SRV texture view"},
+		{"WriteTexture", "WriteTexture"},
+		{"CreateTextureView", "CreateTextureView"},
+		{"BeginRenderPass", "BeginRenderPass"},
+		{"SetPipeline", "SetPipeline"},
+		{"Draw", "Draw"},
+		{"CopyTexToTex", "CopyTextureToTexture"},
+		{"CopyTexToBuf", "CopyTextureToBuffer"},
+		{"Submit", "Submit"},
+	}
+	for _, tc := range tombCases {
+		name := tc.name
 		t.Run("tombstone_"+name, func(t *testing.T) {
-			d, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
-			rig.mu.Lock()
-			rig.d3dDev = d.d3dDev
-			rig.mu.Unlock()
+			localRig := newFakeSurfaceRig()
+			localRig.useRealBackbuf = true
+			d, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, localRig.hooks(nil))
+			localRig.attachDevice(d)
 			s, _ := d.CreateSurface(platformTarget(fakeHWND1))
 			d.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
 			tx, _ := d.CurrentTexture(s)
@@ -578,19 +644,38 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 				d.EndRenderPass(p)
 				preCmd = d.Finish(enc)
 			}
+			if name == "CreateBindGroup" {
+				d.mu.Lock()
+				v, ok := d.lookupTextureViewLocked(vw)
+				hasSRV := ok && v.srv != 0
+				d.mu.Unlock()
+				if !hasSRV {
+					t.Fatal("expected valid SRV before Present for tombstone_CreateBindGroup")
+				}
+			}
 			// Keep handle in table for WriteTexture/CreateTextureView/Copy* by simulating detach directly.
-			if name == "WriteTexture" || name == "CreateTextureView" || name == "CopyTexToTex" || name == "CopyTexToBuf" {
+			// SetPipeline and Draw must create a valid render pass BEFORE Present detaches vw.
+			switch name {
+			case "WriteTexture", "CreateTextureView", "CopyTexToTex", "CopyTexToBuf":
 				d.mu.Lock()
 				if res, ok := d.lookupTextureLocked(tx); ok {
 					res.detached = true
 				}
 				d.mu.Unlock()
-			} else {
+			case "SetPipeline", "Draw":
+				// Handled inside switch after creating valid pass.
+			default:
 				_ = d.Present(s)
 			}
 
 			switch name {
 			case "CreateBindGroup":
+				d.mu.Lock()
+				if v, ok := d.lookupTextureViewLocked(vw); !ok || !v.detached {
+					d.mu.Unlock()
+					t.Fatalf("expected detached view before CreateBindGroup: ok=%v", ok)
+				}
+				d.mu.Unlock()
 				if h := d.CreateBindGroup(webgpu.BindGroupDescriptor{
 					Layout: bgLayout, EntryCount: 1,
 					Entries: [4]webgpu.BindGroupEntry{{Binding: 0, TextureView: vw}},
@@ -619,12 +704,35 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 				p := d.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
 					ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
 				})
-				d.mu.Lock()
-				if vr, ok := d.lookupTextureViewLocked(vw); ok {
-					vr.detached = true
+				if p == 0 || d.Fault() != nil {
+					t.Fatalf("BeginRenderPass before Present failed: p=%d fault=%v", p, d.Fault())
 				}
-				d.mu.Unlock()
+				if st := d.Present(s); st != webgpu.SurfaceStatusOptimal {
+					t.Fatalf("Present before SetPipeline = %v", st)
+				}
 				d.SetPipeline(p, pipe)
+				d.EndRenderPass(p)
+				d.ReleaseCommandEncoder(enc)
+				d.ReleaseRenderPipeline(pipe)
+			case "Draw":
+				d.mu.Lock()
+				pipe := webgpu.RenderPipeline(d.insertHandleLocked(&renderPipelineRes{format: webgpu.TextureFormatBGRA8Unorm, refs: 1}))
+				d.mu.Unlock()
+				enc := d.CreateCommandEncoder()
+				p := d.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+					ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+				})
+				if p == 0 || d.Fault() != nil {
+					t.Fatalf("BeginRenderPass before Draw failed: p=%d fault=%v", p, d.Fault())
+				}
+				d.SetPipeline(p, pipe)
+				if d.Fault() != nil {
+					t.Fatalf("SetPipeline before Present failed: %v", d.Fault())
+				}
+				if st := d.Present(s); st != webgpu.SurfaceStatusOptimal {
+					t.Fatalf("Present before Draw = %v", st)
+				}
+				d.Draw(p, 6, 1, 0, 0)
 				d.EndRenderPass(p)
 				d.ReleaseCommandEncoder(enc)
 				d.ReleaseRenderPipeline(pipe)
@@ -639,12 +747,13 @@ func TestD3D11SurfaceUnitTombstoneAllPathsAndCrossSurfaceReject(t *testing.T) {
 			case "Submit":
 				d.Submit(preCmd)
 			}
-			if d.Fault() == nil {
-				t.Fatalf("expected Fault() for tombstone path %s", name)
+			if d.Fault() == nil || !strings.Contains(d.Fault().Error(), tc.wantOp) {
+				t.Fatalf("expected Fault() containing %q for tombstone path %s, got %v", tc.wantOp, name, d.Fault())
 			}
 			d.ReleaseTextureView(vw)
 			d.ReleaseCommandBuffer(preCmd)
 			d.Close()
+			localRig.assertZeroLeaks(t)
 		})
 	}
 
@@ -1182,7 +1291,7 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 				return windows.WaitForMultipleObjects(handles, false, timeoutMS)
 			},
 		}))
-		rig.d3dDev = dev.d3dDev
+		rig.attachDevice(dev)
 		rig.useRealBackbuf = true
 		s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
 		dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
@@ -1207,14 +1316,13 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			dev.mu.Lock()
-			res := dev.handles[uint64(s)].(*surfaceRes)
-			retiring := res.retiringBundles > 0
+			_, exists := dev.handles[uint64(s)]
 			dev.mu.Unlock()
-			if retiring {
+			if !exists {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("ReleaseSurface did not enter retireBundleInlineLocked")
+				t.Fatal("ReleaseSurface did not detach handle before drain")
 			}
 			time.Sleep(time.Millisecond)
 		}
@@ -1223,13 +1331,423 @@ func TestD3D11SurfaceUnitOcclusionWaitableZeroAndCloseOrdering(t *testing.T) {
 			dev.Close()
 			close(closeDone)
 		}()
-		// ReleaseSurface must observe closeState != deviceOpen and return before Close frees bundle.
-		<-relDone
+		// Neither ReleaseSurface nor Close may release in-flight backbuffers/swapchain
+		// before the GPU fence advances (P0-3).
+		select {
+		case <-relDone:
+			t.Fatal("ReleaseSurface returned before in-flight GPU work drained")
+		case <-closeDone:
+			t.Fatal("Close returned before in-flight GPU work drained")
+		case <-time.After(30 * time.Millisecond):
+		}
+		if rig.hasAnyRelease() {
+			t.Fatalf("premature swapchain/backbuffer release while GPU work in flight: %v", rig.releaseOrder)
+		}
 		gate.Store(false)
 		close(release)
-		<-closeDone
+		select {
+		case <-relDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReleaseSurface hung after fence released")
+		}
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close hung after fence released")
+		}
 		dev.ReleaseTextureView(vw)
 		dev.ReleaseCommandBuffer(cmd)
 		rig.assertZeroLeaks(t)
+	})
+}
+
+func makeInFlightFenceGate(extra *testRuntimeHooks) (entered <-chan struct{}, release chan struct{}, gate *atomic.Bool, hooks *testRuntimeHooks) {
+	ent := make(chan struct{}, 1)
+	rel := make(chan struct{})
+	g := &atomic.Bool{}
+	var fenceEv atomic.Uintptr
+	h := &testRuntimeHooks{}
+	if extra != nil {
+		*h = *extra
+	}
+	h.fenceSetEvent = func(fence uintptr, val uint64, ev uintptr) uint32 {
+		fenceEv.Store(ev)
+		return fenceSetEventOnCompletion(fence, val, ev)
+	}
+	h.waitForMultiple = func(handles []windows.Handle, timeoutMS uint32) (uint32, error) {
+		if ev := windows.Handle(fenceEv.Load()); ev != 0 && handles[2] == ev && g.Load() {
+			select {
+			case ent <- struct{}{}:
+			default:
+			}
+			<-rel
+		}
+		return windows.WaitForMultipleObjects(handles, false, timeoutMS)
+	}
+	return ent, rel, g, h
+}
+
+func TestD3D11SurfaceR1ConcurrencyClampAndDXGIInFlight(t *testing.T) {
+	t.Run("signal_oom_after_write_texture_clamps_drain_no_deadlock", func(t *testing.T) {
+		for _, op := range []string{"resize", "release"} {
+			t.Run(op, func(t *testing.T) {
+				rig := newFakeSurfaceRig()
+				var failSig atomic.Bool
+				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(&testRuntimeHooks{
+					fenceSignal: func(ctx4, fence uintptr, val uint64) uint32 {
+						if failSig.Load() {
+							return hrOutOfMemory
+						}
+						return ctx4Signal(ctx4, fence, val)
+					},
+				}))
+				rig.attachDevice(dev)
+				rig.useRealBackbuf = true
+				s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
+				dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+				tx, _ := dev.CurrentTexture(s)
+				dev.WriteTexture(webgpu.TextureCopy{Texture: tx}, []byte{1, 2, 3, 4}, webgpu.TextureDataLayout{BytesPerRow: 4}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+				failSig.Store(true)
+
+				done := make(chan struct{})
+				go func() {
+					if op == "resize" {
+						dev.ConfigureSurface(s, defaultSurfaceCfg(96, 96))
+					} else {
+						dev.ReleaseSurface(s)
+					}
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s deadlocked after failed fenceSignal following WriteTexture", op)
+				}
+				dev.Close()
+				rig.assertZeroLeaks(t)
+			})
+		}
+	})
+
+	t.Run("concurrent_double_unconfigure_usage_rebuild_and_close", func(t *testing.T) {
+		for _, mode := range []string{"double_unconfigure", "unconfigure_plus_usage", "double_unconfigure_plus_close"} {
+			t.Run(mode, func(t *testing.T) {
+				rig := newFakeSurfaceRig()
+				entered, release, gate, gateHooks := makeInFlightFenceGate(nil)
+				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(gateHooks))
+				rig.attachDevice(dev)
+				rig.useRealBackbuf = true
+				s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
+				dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+				tx, _ := dev.CurrentTexture(s)
+				vw := dev.CreateTextureView(tx)
+
+				gate.Store(true)
+				enc := dev.CreateCommandEncoder()
+				p := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+					ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+				})
+				dev.EndRenderPass(p)
+				cmd := dev.Finish(enc)
+				dev.Submit(cmd)
+				<-entered
+
+				done1, done2, doneClose := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				go func() { dev.UnconfigureSurface(s); close(done1) }()
+				go func() {
+					if mode == "unconfigure_plus_usage" {
+						cfg := defaultSurfaceCfg(96, 96)
+						cfg.Usage = webgpu.TextureUsageRenderAttachment
+						dev.ConfigureSurface(s, cfg)
+					} else {
+						dev.UnconfigureSurface(s)
+					}
+					close(done2)
+				}()
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					dev.mu.Lock()
+					res := dev.handles[uint64(s)].(*surfaceRes)
+					retiring := res.retiringBundles
+					dev.mu.Unlock()
+					if retiring == 1 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("expected retiringBundles==1, got %d", retiring)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if mode == "double_unconfigure_plus_close" {
+					go func() { dev.Close(); close(doneClose) }()
+					time.Sleep(25 * time.Millisecond)
+					if rig.hasAnyRelease() {
+						t.Fatalf("premature release before fence completed: %v", rig.releaseOrder)
+					}
+				}
+				gate.Store(false)
+				close(release)
+				<-done1
+				<-done2
+				if mode == "double_unconfigure_plus_close" {
+					<-doneClose
+				} else {
+					dev.mu.Lock()
+					res := dev.handles[uint64(s)].(*surfaceRes)
+					retiring := res.retiringBundles
+					dev.mu.Unlock()
+					if retiring != 0 {
+						t.Fatalf("retiringBundles stuck at %d after concurrent teardown", retiring)
+					}
+					dev.ConfigureSurface(s, defaultSurfaceCfg(80, 80))
+					if _, st := dev.CurrentTexture(s); st != webgpu.SurfaceStatusOptimal {
+						t.Fatalf("rebuild after concurrent teardown = %v, want Optimal", st)
+					}
+					dev.Close()
+				}
+				dev.ReleaseTextureView(vw)
+				dev.ReleaseCommandBuffer(cmd)
+				rig.assertZeroLeaks(t)
+			})
+		}
+	})
+
+	t.Run("present_reentry_unconfigure_and_close_both_orders", func(t *testing.T) {
+		for _, closeFirst := range []bool{true, false} {
+			name := "present_unwinds_first"
+			if closeFirst {
+				name = "close_enters_first"
+			}
+			t.Run(name, func(t *testing.T) {
+				rig := newFakeSurfaceRig()
+				entered, release, gate, gateHooks := makeInFlightFenceGate(nil)
+				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(gateHooks))
+				rig.attachDevice(dev)
+				rig.useRealBackbuf = true
+				s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
+				dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+				tx, _ := dev.CurrentTexture(s)
+				vw := dev.CreateTextureView(tx)
+
+				gate.Store(true)
+				enc := dev.CreateCommandEncoder()
+				p := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+					ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+				})
+				dev.EndRenderPass(p)
+				cmd := dev.Finish(enc)
+				dev.Submit(cmd)
+				<-entered
+
+				inPresent := make(chan struct{})
+				unblockPresent := make(chan struct{})
+				rig.onPresent = func(_ uintptr, _, _ uint32, _ *dxgiPresentParameters) uint32 {
+					dev.UnconfigureSurface(s)
+					close(inPresent)
+					<-unblockPresent
+					return 0
+				}
+				presDone := make(chan struct{})
+				go func() {
+					_ = dev.Present(s)
+					close(presDone)
+				}()
+				<-inPresent
+				closeDone := make(chan struct{})
+				if closeFirst {
+					go func() { dev.Close(); close(closeDone) }()
+					time.Sleep(25 * time.Millisecond)
+					close(unblockPresent)
+				} else {
+					close(unblockPresent)
+					time.Sleep(25 * time.Millisecond)
+					go func() { dev.Close(); close(closeDone) }()
+				}
+				time.Sleep(25 * time.Millisecond)
+				if rig.hasAnyRelease() {
+					t.Fatalf("premature release while GPU fence still blocked: %v", rig.releaseOrder)
+				}
+				gate.Store(false)
+				close(release)
+				<-presDone
+				<-closeDone
+				dev.ReleaseTextureView(vw)
+				dev.ReleaseCommandBuffer(cmd)
+				rig.assertZeroLeaks(t)
+			})
+		}
+	})
+
+	t.Run("dxgi_inflight_held_during_unlocked_stale_and_orphan_release", func(t *testing.T) {
+		for _, mode := range []string{"stale_sc1", "orphan_backbuf"} {
+			t.Run(mode, func(t *testing.T) {
+				rig := newFakeSurfaceRig()
+				dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
+				rig.attachDevice(dev)
+				s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
+
+				relEntered := make(chan struct{}, 1)
+				relUnblock := make(chan struct{})
+				if mode == "stale_sc1" {
+					rig.onCreate = func(_, _, _ uintptr, _ *dxgiSwapChainDesc1, out *uintptr) uint32 {
+						*out = rig.allocSC1()
+						dev.ConfigureSurface(s, defaultSurfaceCfg(80, 80)) // bumps configGen -> stale
+						return 0
+					}
+					rig.onReleaseCOM = func(kind string, _ uintptr) {
+						if kind == "sc1" {
+							select {
+							case relEntered <- struct{}{}:
+							default:
+							}
+							<-relUnblock
+						}
+					}
+					done := make(chan struct{})
+					go func() {
+						dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+						close(done)
+					}()
+					<-relEntered
+					dev.ConfigureSurface(s, defaultSurfaceCfg(96, 96))
+					dev.mu.Lock()
+					res := dev.handles[uint64(s)].(*surfaceRes)
+					inFlight, outdated, lost := res.dxgiInFlight, res.outdated, res.lost
+					dev.mu.Unlock()
+					if !inFlight || !outdated || lost {
+						t.Fatalf("expected dxgiInFlight=true outdated=true lost=false during stale sc1 release, got %v %v %v", inFlight, outdated, lost)
+					}
+					close(relUnblock)
+					<-done
+				} else {
+					dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+					rig.onGetBuf = func(_ uintptr, _ uint32, _ *windows.GUID, out *uintptr) uint32 {
+						p, hr := rig.allocBackbuf()
+						*out = p
+						dev.ConfigureSurface(s, defaultSurfaceCfg(80, 80)) // bumps configGen -> orphan backbuf
+						return hr
+					}
+					rig.onReleaseCOM = func(kind string, _ uintptr) {
+						if kind == "tex" {
+							select {
+							case relEntered <- struct{}{}:
+							default:
+							}
+							<-relUnblock
+						}
+					}
+					done := make(chan struct{})
+					go func() {
+						_, st := dev.CurrentTexture(s)
+						if st != webgpu.SurfaceStatusOutdated {
+							t.Errorf("CurrentTexture orphan = %v, want Outdated", st)
+						}
+						close(done)
+					}()
+					<-relEntered
+					dev.ConfigureSurface(s, defaultSurfaceCfg(96, 96))
+					dev.mu.Lock()
+					res := dev.handles[uint64(s)].(*surfaceRes)
+					inFlight, outdated, lost := res.dxgiInFlight, res.outdated, res.lost
+					dev.mu.Unlock()
+					if !inFlight || !outdated || lost {
+						t.Fatalf("expected dxgiInFlight=true outdated=true lost=false during orphan backbuf release, got %v %v %v", inFlight, outdated, lost)
+					}
+					close(relUnblock)
+					<-done
+				}
+				rig.onReleaseCOM = nil
+				rig.onCreate = nil
+				rig.onGetBuf = nil
+				dev.Close()
+				rig.assertZeroLeaks(t)
+			})
+		}
+	})
+
+	t.Run("retiring_bundle_rejects_prerecorded_submit_and_stop_event_wakes_wait", func(t *testing.T) {
+		rig := newFakeSurfaceRig()
+		dev, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, rig.hooks(nil))
+		rig.attachDevice(dev)
+		rig.useRealBackbuf = true
+		s, _ := dev.CreateSurface(platformTarget(fakeHWND1))
+		dev.ConfigureSurface(s, defaultSurfaceCfg(64, 64))
+		tx, _ := dev.CurrentTexture(s)
+		vw := dev.CreateTextureView(tx)
+		enc := dev.CreateCommandEncoder()
+		p := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: vw, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.EndRenderPass(p)
+		cmd := dev.Finish(enc)
+
+		dev.mu.Lock()
+		res := dev.handles[uint64(s)].(*surfaceRes)
+		res.bundle.retiring = true
+		dev.mu.Unlock()
+		dev.Submit(cmd)
+		if dev.Fault() == nil || !strings.Contains(dev.Fault().Error(), "Submit") {
+			t.Fatalf("expected Submit rejection while bundle retiring, got %v", dev.Fault())
+		}
+		dev.mu.Lock()
+		res.bundle.retiring = false
+		dev.mu.Unlock()
+		dev.ReleaseTextureView(vw)
+		dev.ReleaseCommandBuffer(cmd)
+		dev.Close()
+		rig.assertZeroLeaks(t)
+
+		// Real blocking WaitForMultipleObjects on unsignaled event woken by Close()'s stopEvent (waitObject0).
+		unsig, err := windows.CreateEventEx(nil, nil, windows.CREATE_EVENT_MANUAL_RESET, eventModifyStateAndSync)
+		if err != nil {
+			t.Fatalf("CreateEventEx(unsig): %v", err)
+		}
+		defer windows.CloseHandle(unsig)
+		rig2 := newFakeSurfaceRig()
+		baseHooks := rig2.hooks(nil)
+		baseClose := baseHooks.closeHandle
+		var sawStop atomic.Bool
+		var enteredOnce sync.Once
+		enteredWait := make(chan struct{})
+		baseHooks.getWaitableObj = func(_ uintptr) uintptr { return uintptr(unsig) }
+		baseHooks.closeHandle = func(h windows.Handle) error {
+			if h == unsig {
+				return nil
+			}
+			return baseClose(h)
+		}
+		baseHooks.waitForMultiple = func(handles []windows.Handle, timeoutMS uint32) (uint32, error) {
+			enteredOnce.Do(func() { close(enteredWait) })
+			r, werr := windows.WaitForMultipleObjects(handles, false, timeoutMS)
+			if len(handles) == 3 && handles[2] == unsig && r == waitObject0 {
+				sawStop.Store(true)
+			}
+			return r, werr
+		}
+		dev2, _ := openTestDeviceOpts(t, OpenOptions{MaxInFlight: 2}, baseHooks)
+		rig2.attachDevice(dev2)
+		s2, _ := dev2.CreateSurface(platformTarget(fakeHWND1))
+		dev2.ConfigureSurface(s2, defaultSurfaceCfg(64, 64))
+		resCh := make(chan webgpu.SurfaceStatus, 1)
+		go func() {
+			_, st := dev2.CurrentTexture(s2)
+			resCh <- st
+		}()
+		select {
+		case <-enteredWait:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for CurrentTexture to enter waitForMultiple")
+		}
+		time.Sleep(15 * time.Millisecond)
+		dev2.Close()
+		select {
+		case st := <-resCh:
+			if st != webgpu.SurfaceStatusError || !sawStop.Load() {
+				t.Fatalf("expected stopEvent wake returning Error, got st=%v sawStop=%v", st, sawStop.Load())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for CurrentTexture stopEvent wake")
+		}
+		rig2.assertZeroLeaks(t)
 	})
 }

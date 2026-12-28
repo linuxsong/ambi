@@ -604,7 +604,7 @@ func newVerifyTreeStore(app *App) *treeStore {
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
-		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindCanvas
+		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindVirtualScroll || src.kind == kindCanvas
 	}
 	return c.hasSlotIndex ||
 		c.flowPath != 0 ||
@@ -613,6 +613,9 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.inEachRow ||
 		c.eachRowKey != "" ||
 		c.eachRowScopePos != 0 ||
+		c.virtualRowKind != vRowNone ||
+		c.virtualRowIdx != 0 ||
+		c.virtualRowKey != "" ||
 		c.ref != nil ||
 		c.comp != nil ||
 		src.kind == kindFunc ||
@@ -629,7 +632,9 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.textLink != nil ||
 		src.kind == kindTextLink ||
 		c.scroll != nil ||
-		src.kind == kindScrollView
+		src.kind == kindScrollView ||
+		c.virtual != nil ||
+		src.kind == kindVirtualScroll
 }
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
@@ -669,6 +674,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst *RenderNode
 	}
 	var overlayPairs []struct {
+		src *RenderNode
+		dst *RenderNode
+	}
+	var virtualPairs []struct {
 		src *RenderNode
 		dst *RenderNode
 	}
@@ -725,6 +734,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 					dst *RenderNode
 				}{src: src, dst: dst})
 			}
+			if src.cold != nil && src.cold.virtual != nil {
+				virtualPairs = append(virtualPairs, struct {
+					src *RenderNode
+					dst *RenderNode
+				}{src: src, dst: dst})
+			}
 		}
 		if len(src.children) > 0 {
 			dst.children = make([]*RenderNode, 0, len(src.children))
@@ -743,6 +758,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.root = refRoot.id
 	refTree.verifyMainToRef = idMap
 	if mainTree.win != nil {
+		if fid := mainTree.win.focus.nodeID; fid.Valid() {
+			refTree.verifyFocusedID = idMap[fid]
+		}
 		if h := mainTree.win.scroll.hover; h.target.nodeID.Valid() {
 			if rid, ok := idMap[h.target.nodeID]; ok {
 				h.target.nodeID = rid
@@ -825,7 +843,40 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			dstOv.faultCloseID = idMap[srcOv.faultCloseID]
 		}
 	}
+	for _, pair := range virtualPairs {
+		cloneVirtualMountedRows(refTree, pair.src.cold.virtual, pair.dst, idMap)
+	}
 	return refTree
+}
+
+func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *RenderNode, idMap map[NodeID]NodeID) {
+	if sv == nil || len(sv.mountedRows) == 0 || dst == nil || dst.cold == nil || dst.cold.virtual == nil {
+		return
+	}
+	dv := dst.cold.virtual
+	dv.mountedRows = make([]virtualRowEntry, 0, len(sv.mountedRows))
+	for _, entry := range sv.mountedRows {
+		rid, ok := idMap[entry.nodeID]
+		if !ok {
+			continue
+		}
+		var clonedSub *nodeSubscriber
+		if entry.rowSub != nil {
+			clonedSub = &nodeSubscriber{
+				tree:   refTree,
+				nodeID: dst.id,
+				kind:   subVirtualRow,
+				state:  computedDirty,
+			}
+		}
+		dv.mountedRows = append(dv.mountedRows, virtualRowEntry{
+			index:   entry.index,
+			rowKind: entry.rowKind,
+			rowKey:  entry.rowKey,
+			nodeID:  rid,
+			rowSub:  clonedSub,
+		})
+	}
 }
 
 func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
@@ -841,6 +892,9 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.inEachRow = sc.inEachRow
 		dc.eachRowKey = sc.eachRowKey
 		dc.eachRowScopePos = sc.eachRowScopePos
+		dc.virtualRowKind = sc.virtualRowKind
+		dc.virtualRowIdx = sc.virtualRowIdx
+		dc.virtualRowKey = sc.virtualRowKey
 		dc.ref = sc.ref
 		if sc.roving != nil {
 			dc.roving = &rovingCold{opts: sc.roving.opts}
@@ -957,9 +1011,41 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				hasLastPaintedOffset: src.hasLastPaintedOffset,
 			}
 		}
+		if sc.virtual != nil {
+			sv := sc.virtual
+			dc.virtual = &virtualScrollCold{
+				itemCount:         sv.itemCount,
+				itemExtent:        sv.itemExtent,
+				itemExtentAt:      sv.itemExtentAt,
+				dataVersion:       sv.dataVersion,
+				overscan:          sv.overscan,
+				itemKey:           sv.itemKey,
+				buildItem:         sv.buildItem,
+				pinFocused:        sv.pinFocused,
+				rawAxisInvalid:    sv.rawAxisInvalid,
+				extents:           cloneBlockedExtentIndex(sv.extents),
+				extentsValid:      sv.extentsValid,
+				syncedMode:        sv.syncedMode,
+				syncedItemCount:   sv.syncedItemCount,
+				syncedDataVersion: sv.syncedDataVersion,
+				windowStart:       sv.windowStart,
+				windowEnd:         sv.windowEnd,
+				pinnedTargetIdx:   sv.pinnedTargetIdx,
+				pinnedFocusIdx:    sv.pinnedFocusIdx,
+				specDirty:         sv.specDirty,
+				inheritedCtx:      sv.inheritedCtx,
+				hasInheritedCtx:   sv.hasInheritedCtx,
+				pendingInhMask:    sv.pendingInhMask,
+				placed:            sv.placed,
+				hasPlacedWindow:   sv.hasPlacedWindow,
+			}
+		}
 	}
-	if src.kind == kindScrollView && dc.scroll == nil {
+	if (src.kind == kindScrollView || src.kind == kindVirtualScroll) && dc.scroll == nil {
 		dc.scroll = newScrollCold()
+	}
+	if src.kind == kindVirtualScroll && dc.virtual == nil {
+		dc.virtual = newVirtualScrollCold()
 	}
 	if (src.kind == kindFunc || src.kind == kindOverlay) && dc.buildSub == nil {
 		dc.buildSub = &nodeSubscriber{
@@ -967,6 +1053,14 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			nodeID: dst.id,
 			state:  computedDirty,
 		}
+	}
+}
+
+func cloneBlockedExtentIndex(src blockedExtentIndex) blockedExtentIndex {
+	return blockedExtentIndex{
+		extents:     slices.Clone(src.extents),
+		blockPrefix: slices.Clone(src.blockPrefix),
+		blockHasPos: slices.Clone(src.blockHasPos),
 	}
 }
 
@@ -1109,6 +1203,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 		refBaseCx := refTree.baseCx()
 		refBaseCx.now = now
 		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
+		hadDeferred := refTree.virtualScrollCount > 0
 		if len(st.pendingUnmount) > 0 {
 			refPipe.stageUnmountNodes(st.pendingUnmount)
 			st.pendingUnmount = st.pendingUnmount[:0]
@@ -1118,28 +1213,23 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 			oracleScroll = scrollBatch.cloneForOracle()
 		}
 		presentSt := presentRestartState{
-			forceStyleAndLayout:     true,
-			forceSummary:            true,
-			forceOverlays:           true,
-			phase1Ran:               true,
-			hadPhase1:               true,
-			phase1Refs:              st.seenRefs,
-			phase1RefsPending:       true,
-			phase1TextStates:        st.seenTextStates,
-			phase1TextPending:       true,
-			phase1ScrollControllers: st.seenScrollControllers,
-			phase1ScrollPending:     true,
-			skipPaint:               skipPaint,
-			width:                   width,
-			height:                  height,
-			scale:                   scale,
-			baseTheme:               refBaseCx.theme,
-			baseDir:                 refBaseCx.layoutDir,
-			trackOracle:             true,
-			scrollBatch:             oracleScroll,
+			forceStyleAndLayout: true,
+			forceSummary:        true,
+			forceOverlays:       true,
+			phase1Ran:           true,
+			hadPhase1:           true,
+			skipPaint:           skipPaint,
+			width:               width,
+			height:              height,
+			scale:               scale,
+			baseTheme:           refBaseCx.theme,
+			baseDir:             refBaseCx.layoutDir,
+			trackOracle:         true,
+			scrollBatch:         oracleScroll,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.importPhase1FaultTracking(st)
+		presentSt.recordPhase1Handles(st, hadDeferred)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
 		if refTree.ids.dirty {
@@ -1261,6 +1351,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	}
 	if mainTree.overlayHostCount != refTree.overlayHostCount {
 		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
+	}
+	if mainTree.virtualScrollCount != refTree.virtualScrollCount {
+		return mismatchf("virtualScrollCount mismatch: main=%d ref=%d", mainTree.virtualScrollCount, refTree.virtualScrollCount)
 	}
 	if mainTree.nextOverlayOpenSeq != refTree.nextOverlayOpenSeq {
 		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
@@ -1404,6 +1497,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeScroll(path, mn, rn); err != nil {
+		return err
+	}
+	if err := compareNodeVirtualScroll(path, mn, rn, mainToRef); err != nil {
 		return err
 	}
 	if err := compareNodeOverlay(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
@@ -1923,6 +2019,182 @@ func scrollbarReleaseEqual(a, b scrollbarReleasePending) bool {
 	return a.hasReleasedAt == b.hasReleasedAt && a.at.Equal(b.at)
 }
 
+func compareNodeVirtualScroll(path string, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	mv, rv := mn.virtualCold(), rn.virtualCold()
+	if (mv == nil) != (rv == nil) {
+		return mismatchf("%s virtualCold presence main=%v ref=%v", path, mv != nil, rv != nil)
+	}
+	if mv == nil {
+		return nil
+	}
+	if err := compareVirtualScrollSpecAndSync(path, mv, rv); err != nil {
+		return err
+	}
+	if err := compareBlockedExtentIndex(path, &mv.extents, &rv.extents); err != nil {
+		return err
+	}
+	if err := compareVirtualScrollStateAndPlacement(path, mv, rv); err != nil {
+		return err
+	}
+	return compareVirtualMountedRows(path, mn.id, rn.id, mv.mountedRows, rv.mountedRows, mainToRef)
+}
+
+func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) error {
+	if mv.itemCount != rv.itemCount ||
+		!float32Equal(mv.itemExtent, rv.itemExtent) ||
+		(mv.itemExtentAt == nil) != (rv.itemExtentAt == nil) ||
+		mv.dataVersion != rv.dataVersion ||
+		mv.overscan != rv.overscan ||
+		(mv.itemKey == nil) != (rv.itemKey == nil) ||
+		(mv.buildItem == nil) != (rv.buildItem == nil) ||
+		mv.pinFocused != rv.pinFocused ||
+		mv.rawAxisInvalid != rv.rawAxisInvalid {
+		return mismatchf("%s virtualCold spec mismatch", path)
+	}
+	if mv.extentsValid != rv.extentsValid ||
+		mv.syncedMode != rv.syncedMode ||
+		mv.syncedItemCount != rv.syncedItemCount ||
+		mv.syncedDataVersion != rv.syncedDataVersion {
+		return mismatchf("%s virtualCold sync mismatch: main=(%v,%v,%d,%d) ref=(%v,%v,%d,%d)",
+			path, mv.extentsValid, mv.syncedMode, mv.syncedItemCount, mv.syncedDataVersion,
+			rv.extentsValid, rv.syncedMode, rv.syncedItemCount, rv.syncedDataVersion)
+	}
+	return nil
+}
+
+func compareVirtualScrollStateAndPlacement(path string, mv, rv *virtualScrollCold) error {
+	if mv.windowStart != rv.windowStart ||
+		mv.windowEnd != rv.windowEnd ||
+		mv.pinnedTargetIdx != rv.pinnedTargetIdx ||
+		mv.pinnedFocusIdx != rv.pinnedFocusIdx ||
+		mv.specDirty != rv.specDirty ||
+		mv.hasInheritedCtx != rv.hasInheritedCtx ||
+		mv.pendingInhMask != rv.pendingInhMask ||
+		mv.hasPlacedWindow != rv.hasPlacedWindow {
+		return mismatchf("%s virtualCold window/state mismatch: main=(win=%d..%d pin=%d/%d spec=%v inh=%v/%x placed=%v) ref=(win=%d..%d pin=%d/%d spec=%v inh=%v/%x placed=%v)",
+			path, mv.windowStart, mv.windowEnd, mv.pinnedTargetIdx, mv.pinnedFocusIdx, mv.specDirty, mv.hasInheritedCtx, mv.pendingInhMask, mv.hasPlacedWindow,
+			rv.windowStart, rv.windowEnd, rv.pinnedTargetIdx, rv.pinnedFocusIdx, rv.specDirty, rv.hasInheritedCtx, rv.pendingInhMask, rv.hasPlacedWindow)
+	}
+	if mv.hasInheritedCtx && !inheritedStyleCtxEqual(mv.inheritedCtx, rv.inheritedCtx) {
+		return mismatchf("%s virtualCold inheritedCtx mismatch", path)
+	}
+	if mv.hasPlacedWindow && !virtualScrollPlacedEqual(mv.placed, rv.placed) {
+		return mismatchf("%s virtualCold placed mismatch: main=%+v ref=%+v", path, mv.placed, rv.placed)
+	}
+	return nil
+}
+
+func compareBlockedExtentIndex(path string, ma, rb *blockedExtentIndex) error {
+	if len(ma.extents) != len(rb.extents) ||
+		len(ma.blockPrefix) != len(rb.blockPrefix) ||
+		len(ma.blockHasPos) != len(rb.blockHasPos) {
+		return mismatchf("%s blockedExtentIndex lens mismatch: main=(%d,%d,%d) ref=(%d,%d,%d)",
+			path, len(ma.extents), len(ma.blockPrefix), len(ma.blockHasPos),
+			len(rb.extents), len(rb.blockPrefix), len(rb.blockHasPos))
+	}
+	for i := range ma.extents {
+		if !float32Equal(ma.extents[i], rb.extents[i]) {
+			return mismatchf("%s blockedExtentIndex.extents[%d] main=%v ref=%v", path, i, ma.extents[i], rb.extents[i])
+		}
+	}
+	for i := range ma.blockPrefix {
+		if math.Float64bits(ma.blockPrefix[i]) != math.Float64bits(rb.blockPrefix[i]) && ma.blockPrefix[i] != rb.blockPrefix[i] {
+			return mismatchf("%s blockedExtentIndex.blockPrefix[%d] main=%v ref=%v", path, i, ma.blockPrefix[i], rb.blockPrefix[i])
+		}
+	}
+	if !slices.Equal(ma.blockHasPos, rb.blockHasPos) {
+		return mismatchf("%s blockedExtentIndex.blockHasPos mismatch", path)
+	}
+	return nil
+}
+
+func virtualScrollPlacedEqual(a, b virtualScrollPlacedSnapshot) bool {
+	return oracleRectEqual(a.hostBounds, b.hostBounds) &&
+		a.hostHidden == b.hostHidden &&
+		float32Equal(a.viewport.Width, b.viewport.Width) &&
+		float32Equal(a.viewport.Height, b.viewport.Height) &&
+		float32Equal(a.rowCross, b.rowCross) &&
+		float32Equal(a.origin.X, b.origin.X) &&
+		float32Equal(a.origin.Y, b.origin.Y) &&
+		float32Equal(a.padMainStart, b.padMainStart) &&
+		float32Equal(a.padMainEnd, b.padMainEnd) &&
+		a.layoutDir == b.layoutDir &&
+		float32Equal(a.scale, b.scale)
+}
+
+func inheritedStyleCtxEqual(a, b inheritedStyleCtx) bool {
+	if (a.theme == nil) != (b.theme == nil) || (a.theme != nil && *a.theme != *b.theme) {
+		return false
+	}
+	return a.layoutDir == b.layoutDir &&
+		a.textColor == b.textColor &&
+		float32Equal(a.fontSize, b.fontSize) &&
+		a.hasExplicitFontSize == b.hasExplicitFontSize &&
+		float32Equal(a.lineHeight, b.lineHeight) &&
+		a.weight == b.weight &&
+		a.textAlign == b.textAlign &&
+		a.maxLines == b.maxLines &&
+		a.truncate == b.truncate &&
+		a.overflowW == b.overflowW &&
+		a.lang == b.lang &&
+		a.family == b.family &&
+		a.hasExplicitFamily == b.hasExplicitFamily &&
+		a.hidden == b.hidden &&
+		a.disabled == b.disabled &&
+		a.private == b.private &&
+		a.inErrorFallback == b.inErrorFallback
+}
+
+func compareVirtualMountedRows(
+	path string,
+	mainHostID, refHostID NodeID,
+	mRows, rRows []virtualRowEntry,
+	mainToRef map[NodeID]NodeID,
+) error {
+	if len(mRows) != len(rRows) {
+		return mismatchf("%s mountedRows len main=%d ref=%d", path, len(mRows), len(rRows))
+	}
+	for i := range mRows {
+		mr, rr := mRows[i], rRows[i]
+		if mr.index != rr.index || mr.rowKind != rr.rowKind || mr.rowKey != rr.rowKey {
+			return mismatchf("%s mountedRows[%d] identity main=(%d,%d,%q) ref=(%d,%d,%q)",
+				path, i, mr.index, mr.rowKind, mr.rowKey, rr.index, rr.rowKind, rr.rowKey)
+		}
+		mappedID, ok := mainToRef[mr.nodeID]
+		if !ok || mappedID != rr.nodeID {
+			return mismatchf("%s mountedRows[%d].nodeID main=%d(mapped=%d) ref=%d",
+				path, i, mr.nodeID, mappedID, rr.nodeID)
+		}
+		if err := compareNormalizedRowSub(path, i, mr.rowSub, rr.rowSub, mainHostID, refHostID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareNormalizedRowSub(path string, idx int, mSub, rSub *nodeSubscriber, mainHostID, refHostID NodeID) error {
+	if (mSub == nil) != (rSub == nil) {
+		return mismatchf("%s mountedRows[%d].rowSub presence main=%v ref=%v", path, idx, mSub != nil, rSub != nil)
+	}
+	if mSub == nil {
+		return nil
+	}
+	if mSub.kind != subVirtualRow || rSub.kind != subVirtualRow {
+		return mismatchf("%s mountedRows[%d].rowSub kind main=%v ref=%v", path, idx, mSub.kind, rSub.kind)
+	}
+	if mSub.nodeID != mainHostID || rSub.nodeID != refHostID {
+		return mismatchf("%s mountedRows[%d].rowSub hostID main=%d(want %d) ref=%d(want %d)",
+			path, idx, mSub.nodeID, mainHostID, rSub.nodeID, refHostID)
+	}
+	if mSub.recording || rSub.recording {
+		return mismatchf("%s mountedRows[%d].rowSub still recording main=%v ref=%v", path, idx, mSub.recording, rSub.recording)
+	}
+	if mSub.state != rSub.state {
+		return mismatchf("%s mountedRows[%d].rowSub state main=%v ref=%v", path, idx, mSub.state, rSub.state)
+	}
+	return nil
+}
+
 func compareScrollbarAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
 	if len(mainIDs) != len(refIDs) {
 		return mismatchf("scrollbar anim IDs len mismatch: main=%d ref=%d", len(mainIDs), len(refIDs))
@@ -2259,6 +2531,13 @@ func nodeEachInfo(n *RenderNode) (bool, string, int) {
 	return n.cold.inEachRow, n.cold.eachRowKey, n.cold.eachRowScopePos
 }
 
+func nodeVirtualRowInfo(n *RenderNode) (uint8, int, string) {
+	if n == nil || n.cold == nil {
+		return vRowNone, 0, ""
+	}
+	return n.cold.virtualRowKind, n.cold.virtualRowIdx, n.cold.virtualRowKey
+}
+
 func compareNodeIdentityAndScopes(
 	path string,
 	mn, rn *RenderNode,
@@ -2283,6 +2562,11 @@ func compareNodeIdentityAndScopes(
 	rIn, rKey, rPos := nodeEachInfo(rn)
 	if mIn != rIn || mKey != rKey || mPos != rPos {
 		return mismatchf("%s eachRow main=(%v,%q,%d) ref=(%v,%q,%d)", path, mIn, mKey, mPos, rIn, rKey, rPos)
+	}
+	mVKind, mVIdx, mVKey := nodeVirtualRowInfo(mn)
+	rVKind, rVIdx, rVKey := nodeVirtualRowInfo(rn)
+	if mVKind != rVKind || mVIdx != rVIdx || mVKey != rVKey {
+		return mismatchf("%s virtualRow main=(%d,%d,%q) ref=(%d,%d,%q)", path, mVKind, mVIdx, mVKey, rVKind, rVIdx, rVKey)
 	}
 	mRef, rRef := nodeRef(mn), nodeRef(rn)
 	if mRef != rRef {

@@ -421,6 +421,8 @@ type postLayoutScratch struct {
 	domainHandlesReady   bool
 	domainHandles        domainHandleMaps
 	unwindDirtyIDs       []NodeID
+	roVRC                verifyReadContext
+	roAttached           bool
 }
 
 func shrinkOrClearSlice[T any](s []T) []T {
@@ -521,7 +523,16 @@ func (p *framePipeline) commitPostLayoutPrevBoundsAfterOracle(st *presentRestart
 }
 
 func (p *framePipeline) currentFocusedNodeID() NodeID {
-	if p == nil || p.verifyOnly || p.win == nil {
+	if p == nil {
+		return 0
+	}
+	if p.verifyOnly {
+		if p.tree != nil {
+			return p.tree.verifyFocusedID
+		}
+		return 0
+	}
+	if p.win == nil {
 		return 0
 	}
 	return p.win.focus.nodeID
@@ -1001,6 +1012,28 @@ func commitBarrierSeenDeterministic(dm domainHandleMaps, sc *postLayoutScratch) 
 
 // --- Barrier Phase A (100% pure read-only, zero writes to live tree or authoritative tables) ---
 
+func (p *framePipeline) acquirePhaseAROVRC() *verifyReadContext {
+	if p.oracle != nil && p.oracle.vrc != nil {
+		return p.oracle.vrc
+	}
+	sc := &p.postLayoutScratch
+	if !sc.roAttached {
+		sc.roVRC = verifyReadContext{app: p.tree.app, now: p.now}
+		sc.roVRC.attachUnboundGuard(p.tree.app)
+		sc.roAttached = true
+	}
+	return &sc.roVRC
+}
+
+func (p *framePipeline) releasePhaseAROVRC() {
+	sc := &p.postLayoutScratch
+	if sc.roAttached {
+		sc.roVRC.releaseUnboundGuard()
+		sc.roVRC = verifyReadContext{}
+		sc.roAttached = false
+	}
+}
+
 func (p *framePipeline) runVirtualScrollLevelPhaseA(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -1013,32 +1046,15 @@ func (p *framePipeline) runVirtualScrollLevelPhaseA(
 ) (failingHost *RenderNode, caught any) {
 	sc := &p.postLayoutScratch
 	defer func() {
+		p.releasePhaseAROVRC()
 		if r := recover(); r != nil {
 			caught = r
 		}
 	}()
-	var roVRC verifyReadContext
-	roAttached := false
-	defer func() {
-		if roAttached {
-			roVRC.releaseUnboundGuard()
-		}
-	}()
-	getROVRC := func() *verifyReadContext {
-		if p.oracle != nil && p.oracle.vrc != nil {
-			return p.oracle.vrc
-		}
-		if !roAttached {
-			roVRC = verifyReadContext{app: p.tree.app, now: p.now}
-			roVRC.attachUnboundGuard(p.tree.app)
-			roAttached = true
-		}
-		return &roVRC
-	}
 
 	for i, n := range batch {
 		failingHost = n
-		p.planVirtualScrollContainer(n, scale, getROVRC, &sc.levelPlans[i])
+		p.planVirtualScrollContainer(n, scale, &sc.levelPlans[i])
 	}
 
 	if !requireFullHandleAudit && len(auditOnly) == 0 && len(overflow) == 0 && countNonShortCircuitPlans(sc.levelPlans) == 0 {
@@ -1174,7 +1190,6 @@ func configValidationDiagSig(val virtualConfigValidation) virtualDiagSig {
 func (p *framePipeline) planVirtualScrollContainer(
 	n *RenderNode,
 	scale float32,
-	getROVRC func() *verifyReadContext,
 	plan *virtualContainerPlan,
 ) {
 	sc := &p.postLayoutScratch
@@ -1236,7 +1251,7 @@ func (p *framePipeline) planVirtualScrollContainer(
 		return
 	}
 
-	p.populateVirtualContainerPlanItems(vc, proj, &winRes, pinFocusIdx, getROVRC, plan)
+	p.populateVirtualContainerPlanItems(vc, proj, &winRes, pinFocusIdx, plan)
 }
 
 func canShortCircuitEmptyVirtualScroll(n *RenderNode, vc *virtualScrollCold, sc *scrollCold, proj *virtualProjectedMetrics) bool {
@@ -1483,7 +1498,6 @@ func (p *framePipeline) populateVirtualContainerPlanItems(
 	proj *virtualProjectedMetrics,
 	winRes *virtualWindowResult,
 	pinFocusIdx int,
-	getROVRC func() *verifyReadContext,
 	plan *virtualContainerPlan,
 ) {
 	sc := &p.postLayoutScratch
@@ -1508,7 +1522,7 @@ func (p *framePipeline) populateVirtualContainerPlanItems(
 		item.extent = canonicalExtent(vc, proj.extentsPtr, item.index)
 		item.pos = itemOffset64(vc, proj.extentsPtr, item.index)
 		computeVirtualRowBox(proj, item)
-		p.classifyVirtualRowAction(item, forceRebuildAll, getROVRC)
+		p.classifyVirtualRowAction(item, forceRebuildAll)
 	}
 	plan.items = items
 	for oldPos, entry := range vc.mountedRows {
@@ -1633,7 +1647,6 @@ func computeVirtualRowBox(proj *virtualProjectedMetrics, item *virtualRowPlanIte
 func (p *framePipeline) classifyVirtualRowAction(
 	item *virtualRowPlanItem,
 	forceRebuildAll bool,
-	getROVRC func() *verifyReadContext,
 ) {
 	if item.oldPos < 0 || item.oldNode == nil || item.oldNode.flags&flagDead != 0 {
 		item.action = vBuildNew
@@ -1648,7 +1661,7 @@ func (p *framePipeline) classifyVirtualRowAction(
 		item.action = vBuildRebuild
 		return
 	}
-	if nodeSubscriberNeedsRunReadOnly(item.oldSub, getROVRC) {
+	if p.nodeSubscriberNeedsRunReadOnly(item.oldSub) {
 		item.action = vBuildRebuild
 		return
 	}
@@ -1656,7 +1669,7 @@ func (p *framePipeline) classifyVirtualRowAction(
 		item.clearCheckOnlyInPhaseB = true
 	}
 	if item.oldNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-		if subtreeNeedsVirtualRowReconcileReadOnly(item.oldNode, getROVRC) {
+		if p.subtreeNeedsVirtualRowReconcileReadOnly(item.oldNode) {
 			item.action = vBuildReconcileExisting
 			item.clearCheckOnlyInPhaseB = false
 			return
@@ -1666,14 +1679,14 @@ func (p *framePipeline) classifyVirtualRowAction(
 	item.action = vBuildReuse
 }
 
-func nodeSubscriberNeedsRunReadOnly(s *nodeSubscriber, getROVRC func() *verifyReadContext) bool {
+func (p *framePipeline) nodeSubscriberNeedsRunReadOnly(s *nodeSubscriber) bool {
 	if s == nil || s.state == computedDirty {
 		return true
 	}
 	if s.state == computedClean {
 		return false
 	}
-	vrc := getROVRC()
+	vrc := p.acquirePhaseAROVRC()
 	for _, rec := range s.deps {
 		if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
 			return true
@@ -1682,14 +1695,14 @@ func nodeSubscriberNeedsRunReadOnly(s *nodeSubscriber, getROVRC func() *verifyRe
 	return false
 }
 
-func subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode, getROVRC func() *verifyReadContext) bool {
+func (p *framePipeline) subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isDeferredReconcileHost() {
 		return false
 	}
 	if n.kind == kindErrorBoundary || n.dirty&dirtyReconcile != 0 {
 		return true
 	}
-	if n.cold != nil && n.cold.buildSub != nil && nodeSubscriberNeedsRunReadOnly(n.cold.buildSub, getROVRC) {
+	if n.cold != nil && n.cold.buildSub != nil && p.nodeSubscriberNeedsRunReadOnly(n.cold.buildSub) {
 		return true
 	}
 	for _, ch := range n.children {
@@ -1699,7 +1712,7 @@ func subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode, getROVRC func() *ver
 		if ch.dirty&(dirtyReconcile|subDirtyReconcile) == 0 {
 			continue
 		}
-		if subtreeNeedsVirtualRowReconcileReadOnly(ch, getROVRC) {
+		if p.subtreeNeedsVirtualRowReconcileReadOnly(ch) {
 			return true
 		}
 	}

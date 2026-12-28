@@ -44,35 +44,25 @@ func resolveWordStarts(pt *pubText, vlines []platform.TextLine, linesOK bool) []
 	return fallbackWordStarts(pt.text)
 }
 
-func appendLineFallbackWordStarts(out []int, text string, baseRune int) []int {
-	if text == "" {
-		return out
-	}
-	for _, s := range fallbackWordStarts(text) {
-		out = append(out, baseRune+s)
-	}
-	return out
-}
-
 func extractWordStartsFromLines(pt *pubText, vlines []platform.TextLine) ([]int, bool) {
 	var out []int
 	anyProvided := false
 	for i := range vlines {
 		l := &vlines[i]
 		if len(l.WordStarts) == 0 {
-			out = appendLineFallbackWordStarts(out, pt.text[l.Start:l.End], pt.byteToRune(l.Start))
 			continue
 		}
 		anyProvided = true
 		prev := -1
+		clusterIdx, byteOff := 0, l.Start
 		for _, wi := range l.WordStarts {
 			if wi < 0 || wi >= len(l.Clusters) || wi <= prev {
 				return nil, false
 			}
 			prev = wi
-			byteOff := l.Start
-			for j := range wi {
-				byteOff += l.Clusters[j]
+			for clusterIdx < wi {
+				byteOff += l.Clusters[clusterIdx]
+				clusterIdx++
 			}
 			out = append(out, pt.byteToRune(byteOff))
 		}
@@ -113,7 +103,9 @@ func fallbackWordStarts(text string) []int {
 	prevKind := 0 // 0=start/space, 1=word, 2=punct
 	for _, r := range text {
 		kind := 2
-		if unicode.IsSpace(r) {
+		if unicode.IsMark(r) && prevKind != 0 {
+			kind = prevKind
+		} else if unicode.IsSpace(r) {
 			kind = 0
 		} else if isWordRune(r) {
 			kind = 1
@@ -214,13 +206,20 @@ func isSentenceClosingRune(r rune) bool {
 	}
 }
 
-func (t *pubText) advanceSentenceEnd(i int) int {
+func isCJKSentenceEndRune(r rune) bool {
+	return r == '。' || r == '！' || r == '？'
+}
+
+func (t *pubText) advanceSentenceEnd(i int, allowNoSpace bool) (next int, split bool) {
 	j := i + 1
 	for j < t.runeCount && isSentenceClosingRune(t.runeAt(j)) {
 		j++
 	}
-	if j >= t.runeCount || !unicode.IsSpace(t.runeAt(j)) {
-		return j
+	if j >= t.runeCount {
+		return j, false
+	}
+	if !unicode.IsSpace(t.runeAt(j)) {
+		return j, allowNoSpace
 	}
 	for j < t.runeCount && unicode.IsSpace(t.runeAt(j)) && t.runeAt(j) != '\n' {
 		j++
@@ -228,7 +227,7 @@ func (t *pubText) advanceSentenceEnd(i int) int {
 	if j < t.runeCount && t.runeAt(j) == '\n' {
 		j++
 	}
-	return j
+	return j, j < t.runeCount
 }
 
 func (t *pubText) sentenceStartOffsets() []int {
@@ -250,8 +249,8 @@ func (t *pubText) sentenceStartOffsets() []int {
 			i++
 			continue
 		}
-		j := t.advanceSentenceEnd(i)
-		if j > i+1 && unicode.IsSpace(t.runeAt(j-1)) && j < t.runeCount {
+		j, split := t.advanceSentenceEnd(i, isCJKSentenceEndRune(r))
+		if split {
 			starts = append(starts, j)
 		}
 		i = j
@@ -307,9 +306,13 @@ func (t *pubText) buildLineSpans() []textSpan {
 	if len(t.lines) == 0 {
 		return t.buildParagraphSpans()
 	}
-	spans := make([]textSpan, len(t.lines))
+	spans := make([]textSpan, len(t.lines), len(t.lines)+1)
 	for i, l := range t.lines {
 		spans[i] = textSpan{start: int(l.startRune), end: int(l.endRune)}
+	}
+	last := spans[len(spans)-1]
+	if last.end > last.start && last.end == t.runeCount && t.runeAt(last.end-1) == '\n' {
+		spans = append(spans, textSpan{start: t.runeCount, end: t.runeCount})
 	}
 	return spans
 }
@@ -432,6 +435,9 @@ func (t *pubText) textAtBoundary(offset int, boundary TextBoundary, rel int) (st
 	if !t.hasQueryOffset(offset) {
 		return "", 0, 0
 	}
+	if boundary == TextBoundaryChar && rel == 0 && offset == t.runeCount {
+		return "", int32(t.runeCount), int32(t.runeCount)
+	}
 	spans := t.spansForBoundary(boundary)
 	if len(spans) == 0 {
 		return "", 0, 0
@@ -442,7 +448,14 @@ func (t *pubText) textAtBoundary(offset int, boundary TextBoundary, rel int) (st
 		if idx <= 0 {
 			return "", 0, 0
 		}
-		s := spans[idx-1]
+		target := idx - 1
+		if boundary != TextBoundaryChar && offset == t.runeCount && idx == len(spans) {
+			target = idx - 2
+		}
+		if target < 0 {
+			return "", 0, 0
+		}
+		s := spans[target]
 		return t.textSlice(s.start, s.end), int32(s.start), int32(s.end)
 	case rel == 0:
 		if idx >= len(spans) {

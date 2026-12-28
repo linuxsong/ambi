@@ -892,13 +892,50 @@ assert Atspi.Text.get_text(t, 0, -1) == "hello 你🌱z"
 assert chr(Atspi.Text.get_character_at_offset(t, 6)) == "你"
 assert chr(Atspi.Text.get_character_at_offset(t, 7)) == "🌱"
 
+expected_at = {
+    0: ("h", 0, 1),
+    1: ("hello ", 0, 6),
+    2: ("hello", 0, 5),
+    3: ("hello 你🌱z", 0, 9),
+    4: ("hello 你🌱z", 0, 9),
+    5: ("hello 你🌱z", 0, 9),
+    6: ("hello 你🌱z", 0, 9),
+}
+expected_before = {
+    0: (" ", 5, 6),
+    1: ("hello ", 0, 6),
+    2: ("hello", 0, 5),
+    3: ("", 0, 0),
+    4: ("", 0, 0),
+    5: ("", 0, 0),
+    6: ("", 0, 0),
+}
+expected_after = {
+    0: ("e", 1, 2),
+    1: ("你🌱z", 6, 9),
+    2: (" 你🌱z", 5, 9),
+    3: ("", 9, 9),
+    4: ("", 9, 9),
+    5: ("", 9, 9),
+    6: ("", 9, 9),
+}
 for bt in range(7):
-    _ = Atspi.Text.get_text_before_offset(t, 6, bt)
-    _ = Atspi.Text.get_text_at_offset(t, 0, bt)
-    _ = Atspi.Text.get_text_after_offset(t, 0, bt)
+    br_b = Atspi.Text.get_text_before_offset(t, 6, bt)
+    assert (br_b.content, br_b.start_offset, br_b.end_offset) == expected_before[bt], (bt, br_b.content, br_b.start_offset, br_b.end_offset)
+    br_a = Atspi.Text.get_text_at_offset(t, 0, bt)
+    assert (br_a.content, br_a.start_offset, br_a.end_offset) == expected_at[bt], (bt, br_a.content, br_a.start_offset, br_a.end_offset)
+    br_f = Atspi.Text.get_text_after_offset(t, 0, bt)
+    assert (br_f.content, br_f.start_offset, br_f.end_offset) == expected_after[bt], (bt, br_f.content, br_f.start_offset, br_f.end_offset)
+expected_gran = {
+    0: ("h", 0, 1),
+    1: ("hello ", 0, 6),
+    2: ("hello 你🌱z", 0, 9),
+    3: ("hello 你🌱z", 0, 9),
+    4: ("hello 你🌱z", 0, 9),
+}
 for gran in range(5):
     sr = Atspi.Text.get_string_at_offset(t, 0, gran)
-    assert isinstance(sr.content, str)
+    assert (sr.content, sr.start_offset, sr.end_offset) == expected_gran[gran], (gran, sr.content, sr.start_offset, sr.end_offset)
 
 ext = Atspi.Text.get_character_extents(t, 0, Atspi.CoordType.WINDOW)
 assert ext.width == 10 and ext.height == 20, (ext.x, ext.y, ext.width, ext.height)

@@ -283,46 +283,24 @@ func buildWindowSnapshot(
 	prevKeys map[nodeKey]nodeEntry,
 	nextID, nextIncarnate *atomic.Uint64,
 ) (*winSnapshot, map[nodeKey]nodeEntry, string) {
-	if root == nil || root.Role == "webview" {
-		return &winSnapshot{
-			winID:    winID,
-			winEpoch: winEpoch,
-			pubEpoch: pubEpoch,
-			order:    order,
-		}, make(map[nodeKey]nodeEntry), ""
-	}
-	bc := &buildContext{
-		winEpoch:         winEpoch,
-		winFocused:       winFocused,
-		scale:            normalizeScale(scale),
-		hasBounds:        hasBounds,
-		inner:            inner,
-		prevKeys:         prevKeys,
-		nextKeys:         make(map[nodeKey]nodeEntry),
-		idCounts:         scanUniqueIDs(root),
-		uniquePubByRawID: make(map[string]uint64),
-		seenAnon:         make(map[anonKey]int),
-		nodes:            make(map[uint64]*pubNode),
-		visiting:         make(map[*platform.AXNode]struct{}),
-		nextID:           nextID,
-		nextIncarnate:    nextIncarnate,
-	}
-	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, nil, 0)
-	bc.projectActiveDescendants()
-	sortedIDs := make([]uint64, 0, len(bc.nodes))
-	for id := range bc.nodes {
-		sortedIDs = append(sortedIDs, id)
-	}
-	slices.Sort(sortedIDs)
-	return &winSnapshot{
-		winID:     winID,
-		winEpoch:  winEpoch,
-		pubEpoch:  pubEpoch,
-		order:     order,
-		rootID:    rootNode.id,
-		nodes:     bc.nodes,
-		sortedIDs: sortedIDs,
-	}, bc.nextKeys, bc.focusedFieldID
+	ws, nextKeys, focusedFieldID, _, _ := buildWindowSnapshotWithText(
+		winID,
+		winEpoch,
+		pubEpoch,
+		order,
+		root,
+		winFocused,
+		scale,
+		hasBounds,
+		inner,
+		prevKeys,
+		nextID,
+		nextIncarnate,
+		nil,
+		nil,
+		nil,
+	)
+	return ws, nextKeys, focusedFieldID
 }
 
 func (bc *buildContext) isUniqueID(rawID string) bool {

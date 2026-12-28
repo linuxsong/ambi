@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"image"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -251,29 +252,32 @@ func (t *pubText) textSlice(start, end int) string {
 }
 
 func buildStaticPubText(raw string, input textBuildInput) *pubText {
+	cleanDoc := isCleanPlainText(raw)
 	clean := sanitizeText(raw)
 	cps, rc := buildCheckpoints(clean)
 	return &pubText{
 		text:          clean,
 		runeCount:     rc,
 		checkpoints:   cps,
+		wordStarts:    fallbackWordStarts(clean),
 		screenOriginX: input.screenOriginX,
 		screenOriginY: input.screenOriginY,
 		parentOriginX: input.parentOriginX,
 		parentOriginY: input.parentOriginY,
 		fieldWinRect:  input.fieldWinRect,
 		canWholeWrite: input.canWholeWrite,
-		canLocalEdit:  input.canLocalEdit,
-		canSelectText: input.canSelectText,
+		canLocalEdit:  input.canLocalEdit && cleanDoc,
+		canSelectText: input.canSelectText && cleanDoc,
 	}
 }
 
 func buildSimpleTextPub(n *platform.AXNode, input textBuildInput) *pubText {
+	if n.Secure {
+		pt, _ := buildUnfocusedSecurePubText(input, 0, nil)
+		return pt
+	}
 	if n.Role == "statictext" || n.Role == "text" {
 		return buildStaticPubText(n.Label, input)
-	}
-	if n.Secure {
-		return buildStaticPubText("", input)
 	}
 	if n.ValueText != "" {
 		return buildStaticPubText(n.ValueText, input)
@@ -281,8 +285,12 @@ func buildSimpleTextPub(n *platform.AXNode, input textBuildInput) *pubText {
 	return buildStaticPubText(n.Value, input)
 }
 
+func isFinite32(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
+
 func roundClusterRectI32(r rectF) rectI32 {
-	if !(r.y2 > r.y1) || r.x2 < r.x1 {
+	if !(r.y2 > r.y1 && r.x2 >= r.x1) {
 		return rectI32{}
 	}
 	x1 := roundCoordInt64(r.x1)
@@ -308,7 +316,13 @@ func validateTextLines(at platform.AccessibleText) ([]platform.TextLine, bool) {
 	if !utf8.ValidString(at.Text) {
 		return nil, false
 	}
+	if at.Source != nil && (at.Source.Count < 0 || (at.Source.Count > 0 && at.Source.At == nil)) {
+		return nil, false
+	}
 	count := at.LineCount()
+	if count < 0 || count > len(at.Text)+1 {
+		return nil, false
+	}
 	if count == 0 {
 		if at.Text != "" {
 			return nil, false
@@ -333,6 +347,9 @@ func validateTextLines(at platform.AccessibleText) ([]platform.TextLine, bool) {
 
 func validateSingleLine(l platform.TextLine, text string, expectedStart int) bool {
 	if l.Start != expectedStart || l.End < l.Start || l.End > len(text) {
+		return false
+	}
+	if l.Start == l.End && text != "" && (l.Start != len(text) || text[len(text)-1] != '\n') {
 		return false
 	}
 	if l.End < len(text) && !utf8.RuneStart(text[l.End]) {
@@ -378,6 +395,9 @@ func buildLineWinRect(l platform.TextLine, fieldVis axplan.Rect, hasVis bool, dx
 }
 
 func buildClusterWinRect(cx, cw float32, lineVis axplan.Rect, dx, dy float32, scale float64) (rectI32, bool) {
+	if !isFinite32(cx) || !isFinite32(cw) {
+		return rectI32{}, false
+	}
 	if cw > 0 {
 		raw := axplan.Rect{X: cx, Y: lineVis.Y, W: cw, H: lineVis.H}
 		clipped, ok := axplan.ClipRect(raw, lineVis)
@@ -392,7 +412,7 @@ func buildClusterWinRect(cx, cw float32, lineVis axplan.Rect, dx, dy float32, sc
 		})
 		return wr, wr.h > 0
 	}
-	if cw < 0 || cx < lineVis.X || cx > lineVis.X+lineVis.W {
+	if cw != 0 || !(cx >= lineVis.X && cx <= lineVis.X+lineVis.W) {
 		return rectI32{}, false
 	}
 	sx := (float64(cx) + float64(dx)) * scale
@@ -774,14 +794,15 @@ func buildWindowSnapshotWithText(
 	nextID, nextIncarnate *atomic.Uint64,
 	handler platform.Handler,
 	prevCache map[uint64]*fieldTextState,
-) (*winSnapshot, map[nodeKey]nodeEntry, string, map[uint64]*fieldTextState) {
+	abort func() bool,
+) (*winSnapshot, map[nodeKey]nodeEntry, string, map[uint64]*fieldTextState, bool) {
 	if root == nil || root.Role == "webview" {
 		return &winSnapshot{
 			winID:    winID,
 			winEpoch: winEpoch,
 			pubEpoch: pubEpoch,
 			order:    order,
-		}, make(map[nodeKey]nodeEntry), "", nil
+		}, make(map[nodeKey]nodeEntry), "", nil, false
 	}
 	bc := &buildContext{
 		winEpoch:         winEpoch,
@@ -806,7 +827,10 @@ func buildWindowSnapshotWithText(
 		sortedIDs = append(sortedIDs, id)
 	}
 	slices.Sort(sortedIDs)
-	nextCache := populateTextSnapshots(bc.textTargets, handler, prevCache)
+	nextCache, aborted := populateTextSnapshots(bc.textTargets, handler, prevCache, abort)
+	if aborted {
+		return nil, nil, "", nil, true
+	}
 	return &winSnapshot{
 		winID:     winID,
 		winEpoch:  winEpoch,
@@ -815,39 +839,50 @@ func buildWindowSnapshotWithText(
 		rootID:    rootNode.id,
 		nodes:     bc.nodes,
 		sortedIDs: sortedIDs,
-	}, bc.nextKeys, bc.focusedFieldID, nextCache
+	}, bc.nextKeys, bc.focusedFieldID, nextCache, false
 }
 
-func populateTextSnapshots(targets []textTarget, handler platform.Handler, prevCache map[uint64]*fieldTextState) map[uint64]*fieldTextState {
+func populateTextSnapshots(
+	targets []textTarget,
+	handler platform.Handler,
+	prevCache map[uint64]*fieldTextState,
+	abort func() bool,
+) (map[uint64]*fieldTextState, bool) {
 	if len(targets) == 0 {
-		return nil
+		return nil, false
 	}
 	_, hasFocused := handler.(platform.TextLinesHandler)
 	_, hasUnfocused := handler.(platform.UnfocusedTextLinesHandler)
 	if !hasFocused && !hasUnfocused {
 		for i := range targets {
 			tgt := &targets[i]
-			fallback := tgt.input.fallbackValue
 			if tgt.input.secure {
-				fallback = ""
+				tgt.pubNode.text, _ = buildUnfocusedSecurePubText(tgt.input, 0, nil)
+				continue
 			}
-			tgt.pubNode.text = buildStaticPubText(fallback, tgt.input)
+			tgt.pubNode.text = buildStaticPubText(tgt.input.fallbackValue, tgt.input)
 		}
-		return nil
+		return nil, false
 	}
 	nextCache := make(map[uint64]*fieldTextState, len(targets))
 	for i := range targets {
+		if abort != nil && abort() {
+			return nil, true
+		}
 		tgt := &targets[i]
 		pt, st := sampleFieldText(tgt.input, tgt.focused, prevCache[tgt.input.pubNodeID], handler)
+		if abort != nil && abort() {
+			return nil, true
+		}
 		tgt.pubNode.text = pt
 		if tgt.input.rawID != "" {
 			nextCache[tgt.input.pubNodeID] = st
 		}
 	}
 	if len(nextCache) == 0 {
-		return nil
+		return nil, false
 	}
-	return nextCache
+	return nextCache, false
 }
 
 func makeTextBuildInput(

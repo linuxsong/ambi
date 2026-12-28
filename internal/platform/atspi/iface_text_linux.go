@@ -643,7 +643,7 @@ func populateEditableTextRequest(win *winSnapshot, node *pubNode, t *pubText, me
 
 func (a *WindowAdapter) executeTextWriteSlot(q *epochWriteQueue, slot *writeSlot, node *platform.AXNode) {
 	req := slot.req
-	if !axplan.IsTextFieldLike(node) || node.Disabled || node.Busy || axplan.IsDerivedReadOnly(node) {
+	if !axplan.IsTextFieldLike(node) || node.Disabled || node.Busy || axplan.IsDerivedReadOnly(node) || node.Secure != req.secure {
 		q.settle(slot.seq, false)
 		return
 	}
@@ -657,12 +657,24 @@ func (a *WindowAdapter) executeTextWriteSlot(q *epochWriteQueue, slot *writeSlot
 		q.settle(slot.seq, false)
 		return
 	}
-	if !validByteBoundary(st.Text, req.textStartByte) || !validByteBoundary(st.Text, req.textEndByte) {
+	startByte, endByte := req.textStartByte, req.textEndByte
+	if req.kind == writeRemoveSelection {
+		if st.SelStart == st.SelEnd {
+			q.settle(slot.seq, false)
+			return
+		}
+		caret := st.SelEnd
+		if st.SelectionReversed {
+			caret = st.SelStart
+		}
+		startByte, endByte = caret, caret
+	}
+	if !validByteBoundary(st.Text, startByte) || !validByteBoundary(st.Text, endByte) {
 		q.settle(slot.seq, false)
 		return
 	}
 	a.mgr.noteExternal()
-	a.handler.SelectText(req.textStartByte, req.textEndByte)
+	a.handler.SelectText(startByte, endByte)
 	a.refreshTextAfterWrite(q.winEpoch)
 	q.settle(slot.seq, true)
 }
@@ -743,12 +755,21 @@ func (a *WindowAdapter) refreshTextSnapshots() {
 	if ws == nil || ws.winID != a.winID || ws.pubEpoch != a.pubEpoch {
 		return
 	}
-	snapRoot, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.root, a.winEpoch, a.policyGen, a.pubEpoch
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.stateSeq, a.winEpoch, a.policyGen, a.pubEpoch
+	abort := func() bool {
+		return a.publishBarrierChanged(snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch)
+	}
 	nextCache := make(map[uint64]*fieldTextState, len(a.textCache))
 	var changed map[uint64]*pubText
 	for id, prev := range a.textCache {
+		if abort() {
+			return
+		}
 		focused := prev.input.rawID != "" && prev.input.rawID == a.focusedFieldID
 		pt, st := sampleFieldText(prev.input, focused, prev, a.handler)
+		if abort() {
+			return
+		}
 		nextCache[id] = st
 		if pt != prev.pub {
 			if changed == nil {
@@ -757,8 +778,7 @@ func (a *WindowAdapter) refreshTextSnapshots() {
 			changed[id] = pt
 		}
 	}
-	if a.closed || !a.active || a.root != snapRoot || a.winEpoch != snapWinEpoch ||
-		a.policyGen != snapPolicyGen || a.pubEpoch != snapPubEpoch {
+	if abort() {
 		return
 	}
 	if len(changed) == 0 {
@@ -779,5 +799,6 @@ func (a *WindowAdapter) refreshTextSnapshots() {
 	nextWS.nodes = nextNodes
 	if a.mgr.commitWindowSnapshot(a.winID, snapPolicyGen, snapWinEpoch, &nextWS) {
 		a.textCache = nextCache
+		a.stateSeq++
 	}
 }

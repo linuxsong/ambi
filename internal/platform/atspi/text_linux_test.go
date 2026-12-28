@@ -5,6 +5,7 @@ package atspi
 import (
 	"errors"
 	"image"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -508,6 +509,7 @@ func TestTextBoundariesAndGranularities(t *testing.T) {
 	in := textBuildInput{fieldRect: fieldRectDefault(), fieldWinRect: rectI32{0, 0, 400, 80}, scale: 1}
 	nl := strings.IndexByte(text, '\n') + 1
 	l0 := platform.TextLine{ID: 1, Start: 0, End: nl, X: 0, Y: 0, Width: 200, Height: 20, Clusters: ones(nl), WordStarts: []int{0, 6}}
+	// Field-wide WordStarts policy: empty WordStarts on a line (e.g. wrapped continuation) stays empty.
 	l1 := platform.TextLine{ID: 2, Start: nl, End: len(text), X: 0, Y: 20, Width: 200, Height: 20, Clusters: ones(len(text) - nl)}
 	l2 := platform.TextLine{ID: 3, Start: len(text), End: len(text), X: 0, Y: 40, Width: 0, Height: 20}
 	pt, _ := buildPubText(in, platform.AccessibleText{ID: "t", Text: text, Anchor: 0, Caret: 0, Lines: []platform.TextLine{l0, l1, l2}}, true, nil)
@@ -519,8 +521,14 @@ func TestTextBoundariesAndGranularities(t *testing.T) {
 		t.Fatalf("WORD_START before 6 = (%q,%d,%d)", s, a, b)
 	}
 	nl32 := int32(nl)
-	if s, a, b := pt.textAtBoundary(0, TextBoundaryWordStart, 1); s != "world.\n" || a != 6 || b != nl32 {
-		t.Fatalf("WORD_START after 0 = (%q,%d,%d)", s, a, b)
+	if s, a, b := pt.textAtBoundary(0, TextBoundaryWordStart, 1); s != "world.\nbye! \"ok\"\n" || a != 6 || b != int32(len(text)) {
+		t.Fatalf("WORD_START after 0 (field-wide WordStarts) = (%q,%d,%d)", s, a, b)
+	}
+	// When all lines provide WordStarts, multi-line boundaries stay exact with O(C) cursor scan.
+	l1Full := platform.TextLine{ID: 2, Start: nl, End: len(text), X: 0, Y: 20, Width: 200, Height: 20, Clusters: ones(len(text) - nl), WordStarts: []int{0, 6}}
+	ptFull, _ := buildPubText(in, platform.AccessibleText{ID: "t", Text: text, Anchor: 0, Caret: 0, Lines: []platform.TextLine{l0, l1Full, l2}}, true, nil)
+	if s, a, b := ptFull.textAtBoundary(0, TextBoundaryWordStart, 1); s != "world.\n" || a != 6 || b != nl32 {
+		t.Fatalf("WORD_START after 0 (all lines provided) = (%q,%d,%d)", s, a, b)
 	}
 	if s, a, b := pt.textAtBoundary(0, TextBoundaryWordEnd, 0); s != "hello" || a != 0 || b != 5 {
 		t.Fatalf("WORD_END at 0 = (%q,%d,%d)", s, a, b)
@@ -549,6 +557,12 @@ func TestTextBoundariesAndGranularities(t *testing.T) {
 	if s, a, b := pt.textAtBoundary(0, TextBoundaryChar, -1); s != "" || a != 0 || b != 0 {
 		t.Fatalf("before 0 = (%q,%d,%d)", s, a, b)
 	}
+	if s, a, b := pt.textAtBoundary(pt.runeCount, TextBoundaryChar, 0); s != "" || a != int32(pt.runeCount) || b != int32(pt.runeCount) {
+		t.Fatalf("CHAR at runeCount = (%q,%d,%d), want empty", s, a, b)
+	}
+	if s, a, b := pt.textAtBoundary(pt.runeCount, TextBoundaryChar, -1); s != "\n" || a != int32(pt.runeCount-1) || b != int32(pt.runeCount) {
+		t.Fatalf("CHAR before runeCount = (%q,%d,%d)", s, a, b)
+	}
 	if s, a, b := pt.textAtBoundary(pt.runeCount, TextBoundaryChar, 1); s != "" || a != int32(pt.runeCount) || b != int32(pt.runeCount) {
 		t.Fatalf("after end = (%q,%d,%d)", s, a, b)
 	}
@@ -560,6 +574,9 @@ func TestTextBoundariesAndGranularities(t *testing.T) {
 	fb := fallbackWordStarts("hi,  you!")
 	if !reflect.DeepEqual(fb, []int{0, 2, 5, 8}) {
 		t.Fatalf("fallbackWordStarts = %v", fb)
+	}
+	if got := fallbackWordStarts("e\u0301x hi\u0301 there"); !reflect.DeepEqual(got, []int{0, 4, 8}) {
+		t.Fatalf("combining mark fallbackWordStarts = %v, want [0 4 8]", got)
 	}
 	badWS := []platform.TextLine{{Start: 0, End: 3, Clusters: []int{1, 1, 1}, WordStarts: []int{2, 1}}}
 	if _, ok := extractWordStartsFromLines(buildStaticPubText("abc", in), badWS); ok {
@@ -580,70 +597,85 @@ func TestTextGeometryCoordsRTLAndBoundedRanges(t *testing.T) {
 		fieldRect: axplan.Rect{X: 10, Y: 20, W: 100, H: 40},
 		hasClip:   true, clipRect: axplan.Rect{X: 0, Y: 0, W: 120, H: 60},
 		gfDX: 5, gfDY: -10, scale: 2,
-		fieldWinRect:  rectI32{x: 20, y: 20, w: 220, h: 80},
+		// True transformed field rect: (10+5)*2=30, (20-10)*2=20, 100*2=200, 40*2=80.
+		fieldWinRect:  rectI32{x: 30, y: 20, w: 200, h: 80},
 		screenOriginX: 100, screenOriginY: 200,
 		parentOriginX: 10, parentOriginY: 8,
 	}
 	rtlLine := platform.TextLine{
-		ID: 1, Start: 0, End: 3, X: 10, Y: 20, Width: 60, Height: 20, RightToLeft: true,
-		Clusters: []int{1, 1, 1}, ClusterX: []float32{50, 30, 10}, ClusterWidth: []float32{20, 20, 0},
+		ID: 1, Start: 0, End: 3, X: 10, Y: 20, Width: 80, Height: 20, RightToLeft: true,
+		Clusters: []int{1, 1, 1}, ClusterX: []float32{60, 40, 20}, ClusterWidth: []float32{20, 20, 0},
 	}
 	pt, _ := buildPubText(in, platform.AccessibleText{ID: "r", Text: "ab\n", Anchor: 0, Caret: 0, Lines: []platform.TextLine{rtlLine}}, true, nil)
-	// Cluster 0: logical x=[50,70], +dx(5)=[55,75], *2=[110,150]; y=20-10=10,*2=20,h=40.
+	// Cluster 0 ('a'): [60,80]+dx(5)=[65,85], *2=[130,170]; Cluster 1 ('b'): [90,130]; Cluster 2 ('\n'): x=50,w=0.
 	winBox := pt.charExtents(0, CoordWindow)
 	scrBox := pt.charExtents(0, CoordScreen)
 	parBox := pt.charExtents(0, CoordParent)
-	if winBox != (rectI32{x: 110, y: 20, w: 40, h: 40}) {
+	if winBox != (rectI32{x: 130, y: 20, w: 40, h: 40}) {
 		t.Fatalf("winBox = %+v", winBox)
 	}
-	if scrBox != (rectI32{x: 210, y: 220, w: 40, h: 40}) || parBox != (rectI32{x: 100, y: 12, w: 40, h: 40}) {
+	if scrBox != (rectI32{x: 230, y: 220, w: 40, h: 40}) || parBox != (rectI32{x: 120, y: 12, w: 40, h: 40}) {
 		t.Fatalf("scrBox=%+v parBox=%+v", scrBox, parBox)
 	}
 	// Zero-width newline cluster keeps w=0, h>0.
 	zw := pt.charExtents(2, CoordWindow)
-	if zw.w != 0 || zw.h != 40 || zw.x != 30 {
+	if zw.w != 0 || zw.h != 40 || zw.x != 50 {
 		t.Fatalf("zero-width cluster box = %+v", zw)
 	}
 	rng := pt.rangeExtents(0, 2, CoordWindow)
-	if rng != (rectI32{x: 70, y: 20, w: 80, h: 40}) {
+	if rng != (rectI32{x: 90, y: 20, w: 80, h: 40}) {
 		t.Fatalf("rangeExtents = %+v", rng)
 	}
-	if pt.offsetAtPoint(120, 30, CoordWindow) != 0 {
+	if pt.offsetAtPoint(140, 30, CoordWindow) != 0 {
 		t.Fatalf("hit cluster 0 failed")
 	}
-	if pt.offsetAtPoint(220, 230, CoordScreen) != 0 || pt.offsetAtPoint(110, 22, CoordParent) != 0 {
+	if pt.offsetAtPoint(240, 230, CoordScreen) != 0 || pt.offsetAtPoint(130, 22, CoordParent) != 0 {
 		t.Fatalf("screen/parent offsetAtPoint failed")
 	}
-	// RTL: left of all clusters (x=25 < minX=30) maps to endRune (3); right maps to startRune (0).
-	if got := pt.offsetAtPoint(25, 30, CoordWindow); got != 3 {
+	// RTL: inside field (x=31) and left of all clusters (minX=50) maps to endRune (3); right maps to startRune (0).
+	if got := pt.offsetAtPoint(31, 30, CoordWindow); got != 3 {
 		t.Fatalf("RTL left-edge offset = %d, want 3", got)
 	}
 	if got := pt.offsetAtPoint(200, 30, CoordWindow); got != 0 {
 		t.Fatalf("RTL right-edge offset = %d, want 0", got)
 	}
-	if pt.offsetAtPoint(0, 0, CoordWindow) != -1 {
+	if pt.offsetAtPoint(29, 30, CoordWindow) != -1 {
 		t.Fatal("outside field must return -1")
 	}
 	// BoundedRanges clip modes 0=NONE, 1=MIN, 2=MAX, 3=BOTH.
-	// Cluster 0 ('a') is [110,150), Cluster 1 ('b') is [70,110).
-	brNone := pt.boundedRanges(120, 20, 20, 40, CoordWindow, 0, 0)
+	brNone := pt.boundedRanges(140, 20, 20, 40, CoordWindow, 0, 0)
 	if len(brNone) != 1 || brNone[0].Content != "a" {
 		t.Fatalf("clip NONE = %+v", brNone)
 	}
-	brMin := pt.boundedRanges(120, 20, 40, 40, CoordWindow, 1, 0)
+	brMin := pt.boundedRanges(140, 20, 40, 40, CoordWindow, 1, 0)
 	if len(brMin) != 0 {
-		t.Fatalf("clip MIN should exclude cluster starting at 110 < 120: %+v", brMin)
+		t.Fatalf("clip MIN should exclude cluster starting at 130 < 140: %+v", brMin)
 	}
-	brMax := pt.boundedRanges(100, 20, 40, 40, CoordWindow, 2, 0)
+	brMax := pt.boundedRanges(120, 20, 40, 40, CoordWindow, 2, 0)
 	if len(brMax) != 1 || brMax[0].Content != "b" {
-		t.Fatalf("clip MAX should exclude 'a' ([110,150)) and keep 'b' ([70,110)): %+v", brMax)
+		t.Fatalf("clip MAX should exclude 'a' ([130,170)) and keep 'b' ([90,130)): %+v", brMax)
 	}
-	brBoth := pt.boundedRanges(70, 20, 80, 40, CoordWindow, 3, 3)
+	brBoth := pt.boundedRanges(90, 20, 80, 40, CoordWindow, 3, 3)
 	if len(brBoth) != 1 || brBoth[0].Start != 0 || brBoth[0].End != 2 || brBoth[0].Content != "ab" {
 		t.Fatalf("clip BOTH = %+v", brBoth)
 	}
 	if got := pt.boundedRanges(0, 0, 0, 10, CoordWindow, 0, 0); len(got) != 0 {
 		t.Fatalf("empty width boundedRanges = %+v", got)
+	}
+
+	// NaN/Inf cluster coordinates are rejected cleanly.
+	vis := axplan.Rect{X: 0, Y: 0, W: 100, H: 40}
+	if _, ok := buildClusterWinRect(float32(math.NaN()), 10, vis, 0, 0, 1); ok {
+		t.Fatal("NaN cluster X must be rejected")
+	}
+	if _, ok := buildClusterWinRect(10, float32(math.Inf(1)), vis, 0, 0, 1); ok {
+		t.Fatal("Inf cluster W must be rejected")
+	}
+	if _, ok := buildClusterWinRect(float32(math.Inf(-1)), 0, vis, 0, 0, 1); ok {
+		t.Fatal("-Inf zero-width cluster X must be rejected")
+	}
+	if r := roundClusterRectI32(rectF{x1: math.NaN(), y1: 0, x2: 10, y2: 10}); r != (rectI32{}) {
+		t.Fatalf("NaN roundClusterRectI32 = %+v", r)
 	}
 }
 
@@ -1029,5 +1061,227 @@ func TestTextAndEditableTextDBusWireAndWrites(t *testing.T) {
 	}
 	if got := zwPT.offsetAtPoint(50, 80, CoordWindow); got != -1 {
 		t.Fatalf("point outside lines = %d, want -1", got)
+	}
+}
+
+func TestTextR1Regressions(t *testing.T) {
+	in := textBuildInput{fieldRect: fieldRectDefault(), fieldWinRect: rectI32{0, 0, 400, 40}, scale: 1, canWholeWrite: true, canLocalEdit: true, canSelectText: true}
+
+	// P1-2: Static text supports WORD boundaries and rejects invalid UTF-8 edit/select flags.
+	staticPT := buildStaticPubText("Hello world", in)
+	if s, a, b := staticPT.stringAtOffset(0, TextGranularityWord); s != "Hello " || a != 0 || b != 6 {
+		t.Fatalf("static WORD at 0 = (%q,%d,%d)", s, a, b)
+	}
+	badUTF8PT := buildStaticPubText(string([]byte{0xff}), in)
+	if badUTF8PT.canLocalEdit || badUTF8PT.canSelectText {
+		t.Fatalf("invalid UTF-8 static pubText must disable local edit/select: %+v", badUTF8PT)
+	}
+
+	// P1-3: Non-CHAR Before(runeCount) without trailing empty line skips the final span.
+	twoWords := buildStaticPubText("hello world", in)
+	if s, a, b := twoWords.textAtBoundary(twoWords.runeCount, TextBoundaryWordStart, -1); s != "hello " || a != 0 || b != 6 {
+		t.Fatalf("WORD_START before end = (%q,%d,%d), want (\"hello \",0,6)", s, a, b)
+	}
+	oneWord := buildStaticPubText("solo", in)
+	if s, a, b := oneWord.textAtBoundary(oneWord.runeCount, TextBoundaryWordStart, -1); s != "" || a != 0 || b != 0 {
+		t.Fatalf("single-word WORD_START before end = (%q,%d,%d), want empty", s, a, b)
+	}
+
+	// P1-4: Missing text handlers and Secure simple roles stay Secure with zero write rights.
+	secDate := &platform.AXNode{ID: "sd", Role: "datefield", Value: "secret", Secure: true}
+	secSimple := buildSimpleTextPub(secDate, in)
+	if !secSimple.secure || secSimple.text != "" || secSimple.canWholeWrite || secSimple.canLocalEdit || secSimple.canSelectText {
+		t.Fatalf("secure simple text leaked state: %+v", secSimple)
+	}
+	noHandlerNode := &pubNode{}
+	secTarget := []textTarget{{pubNode: noHandlerNode, input: textBuildInput{rawID: "pw", secure: true, fieldRect: fieldRectDefault(), canWholeWrite: true, canLocalEdit: true, canSelectText: true}}}
+	populateTextSnapshots(secTarget, nil, nil, nil)
+	if !noHandlerNode.text.secure || noHandlerNode.text.text != "" || noHandlerNode.text.canSelectText {
+		t.Fatalf("no-handler secure field leaked state: %+v", noHandlerNode.text)
+	}
+
+	// P1-5: Malformed TextLineSource never panics or OOMs.
+	for _, tc := range []struct {
+		name string
+		src  *platform.TextLineSource
+	}{
+		{"negative", &platform.TextLineSource{Count: -1}},
+		{"nilAt", &platform.TextLineSource{Count: 1}},
+		{"huge", &platform.TextLineSource{Count: 1 << 30, At: func(int) platform.TextLine { return platform.TextLine{} }}},
+	} {
+		if _, ok := validateTextLines(platform.AccessibleText{ID: "x", Text: "a", Source: tc.src}); ok {
+			t.Fatalf("malformed source %s should be rejected", tc.name)
+		}
+	}
+	if _, ok := validateTextLines(platform.AccessibleText{ID: "x", Text: "a", Lines: []platform.TextLine{{Start: 0, End: 0}, {Start: 0, End: 0}}}); ok {
+		t.Fatal("zero-length line in non-empty text should be rejected")
+	}
+
+	// P2-2: buildLineSpans appends trailing empty line when last line ends with '\n'.
+	nlPT := &pubText{text: "ab\n", runeCount: 3, checkpoints: []int{0}, lines: []pubTextLine{{startRune: 0, endRune: 3}}}
+	if spans := nlPT.buildLineSpans(); len(spans) != 2 || spans[1] != (textSpan{start: 3, end: 3}) {
+		t.Fatalf("buildLineSpans trailing empty = %+v", spans)
+	}
+
+	// P2-4: CJK sentences split without whitespace; ASCII version string stays intact.
+	cjk := buildStaticPubText("你好。世界！再见？下一句", in)
+	if s, a, b := cjk.stringAtOffset(0, TextGranularitySentence); s != "你好。" || a != 0 || b != 3 {
+		t.Fatalf("CJK sentence 0 = (%q,%d,%d)", s, a, b)
+	}
+	if s, a, b := cjk.textAtBoundary(0, TextBoundarySentenceStart, 1); s != "世界！" || a != 3 || b != 6 {
+		t.Fatalf("CJK sentence 1 = (%q,%d,%d)", s, a, b)
+	}
+	cjkQuote := buildStaticPubText("你好。”下一句", in)
+	if s, a, b := cjkQuote.stringAtOffset(0, TextGranularitySentence); s != "你好。”" || a != 0 || b != 4 {
+		t.Fatalf("CJK quoted sentence = (%q,%d,%d)", s, a, b)
+	}
+	ver := buildStaticPubText("v1.2 release", in)
+	if s, a, b := ver.stringAtOffset(0, TextGranularitySentence); s != "v1.2 release" || a != 0 || b != int32(ver.runeCount) {
+		t.Fatalf("ASCII version split wrongly = (%q,%d,%d)", s, a, b)
+	}
+
+	// buildCheckpoints boundaries at 64, 65, and 128 runes.
+	cp64, rc64 := buildCheckpoints(strings.Repeat("a", 64))
+	cp65, rc65 := buildCheckpoints(strings.Repeat("a", 65))
+	cp128, rc128 := buildCheckpoints(strings.Repeat("a", 128))
+	if rc64 != 64 || len(cp64) != 1 || rc65 != 65 || len(cp65) != 2 || rc128 != 128 || len(cp128) != 2 {
+		t.Fatalf("checkpoint boundaries wrong: 64=%v 65=%v 128=%v", cp64, cp65, cp128)
+	}
+
+	// P1-1: Reentrant SetWindowBounds / SetFocused / same-pointer SetRoot, callback panic keeping dirty,
+	// and Close() stopping subsequent field callbacks immediately.
+	h := newTextTestHandler()
+	h.fields["tf"] = &textTestField{
+		text: "abc", anchor: 0, caret: 2, markStart: -1, focused: true, axTextTarget: true, returnOK: true,
+		lines: []platform.TextLine{makeSimpleLine("abc", 10, 10, 20, false)},
+	}
+	h.fields["tf2"] = &textTestField{text: "def", anchor: -1, caret: -1, markStart: -1, returnOK: true}
+	h.focusedID = "tf"
+	root := &platform.AXNode{
+		ID: "win", Role: "window", Label: "W", W: 400, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tf", Role: "textfield", Label: "T1", X: 10, Y: 10, W: 200, H: 30, Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "tf2", Role: "textfield", Label: "T2", X: 10, Y: 50, W: 200, H: 30, Checked: -1, Actions: []string{"focus", "set_value"}},
+		},
+	}
+	busName, mgr, w, client, posted := startTextTestServer(t, root, h, 1, false, image.Rectangle{})
+	tfObj := client.Object(busName, nodePathByRawID(t, mgr, w.winEpoch, "tf"))
+
+	// Same-pointer SetRoot inside TextLines aborts stale publish and leaves dirty=true.
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.SetRoot(root)
+	}
+	h.mu.Unlock()
+	w.SetRoot(root)
+	w.Update()
+	if !w.dirty {
+		t.Fatal("same-pointer reentrant SetRoot must leave dirty=true")
+	}
+	w.Update()
+	if w.dirty {
+		t.Fatal("follow-up Update must commit and clear dirty")
+	}
+
+	// SetWindowBounds and SetFocused during !dirty refresh abort outer stale cache writeback.
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.SetWindowBounds(image.Rect(5, 5, 405, 205), image.Rect(5, 5, 405, 205))
+	}
+	h.mu.Unlock()
+	w.Update()
+	if !w.hasBounds || w.inner.Min.X != 5 {
+		t.Fatal("SetWindowBounds during refresh did not apply")
+	}
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.SetFocused(false)
+	}
+	h.mu.Unlock()
+	w.Update()
+	if w.focused {
+		t.Fatal("SetFocused during refresh did not apply")
+	}
+
+	// Panic inside TextLines keeps dirty=true so the next Update publishes.
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		panic("boom")
+	}
+	h.mu.Unlock()
+	w.SetRoot(root)
+	func() {
+		defer func() { _ = recover() }()
+		w.Update()
+	}()
+	if !w.dirty {
+		t.Fatal("callback panic must preserve dirty=true")
+	}
+	w.Update()
+	if w.dirty {
+		t.Fatal("post-panic Update must succeed")
+	}
+
+	// P1-4 + P2-5: executeTextWriteSlot rejects node.Secure mismatch; RemoveSelection checks live state.
+	var ok bool
+	h.mu.Lock()
+	h.fields["tf"].anchor, h.fields["tf"].caret = 1, 1
+	h.mu.Unlock()
+	// Snapshot still thinks [0,2) is selected; live TextState is collapsed -> RemoveSelection returns false.
+	callAsync(t, posted, func() {
+		if err := tfObj.Call(textIface+".RemoveSelection", 0, int32(0)).Store(&ok); err != nil || ok {
+			t.Fatalf("live-collapsed RemoveSelection = (%v,%v), want (false,nil)", ok, err)
+		}
+	})
+	// Reversed live selection folds to SelStart.
+	h.mu.Lock()
+	h.fields["tf"].anchor, h.fields["tf"].caret = 3, 1
+	h.mu.Unlock()
+	callAsync(t, posted, func() {
+		if err := tfObj.Call(textIface+".RemoveSelection", 0, int32(0)).Store(&ok); err != nil || !ok {
+			t.Fatalf("reversed RemoveSelection = (%v,%v), want (true,nil)", ok, err)
+		}
+	})
+	if h.fields["tf"].anchor != 1 || h.fields["tf"].caret != 1 {
+		t.Fatalf("reversed RemoveSelection folded to (%d,%d), want (1,1)", h.fields["tf"].anchor, h.fields["tf"].caret)
+	}
+	// Early-exit invalid queued write releases readSeq so subsequent valid write runs.
+	callAsync(t, posted, func() {
+		if err := tfObj.Call(editableTextIface+".InsertText", 0, int32(999), "x", int32(-1)).Store(&ok); err != nil || ok {
+			t.Fatalf("OOB InsertText = (%v,%v), want (false,nil)", ok, err)
+		}
+		if err := tfObj.Call(textIface+".SetCaretOffset", 0, int32(2)).Store(&ok); err != nil || !ok {
+			t.Fatalf("post-rejected SetCaretOffset = (%v,%v), want (true,nil)", ok, err)
+		}
+	})
+	// Secure mismatch check in executeTextWriteSlot.
+	q := newEpochWriteQueue(1, w.winEpoch)
+	_, slot, _ := q.reserve()
+	q.submit(slot.seq, writeRequest{kind: writeSetCaretOffset, actionNodeID: "tf", secure: true, pubEpoch: w.pubEpoch, winEpoch: w.winEpoch})
+	claimed := q.drainReady()
+	w.executeTextWriteSlot(q, claimed, root.Children[0])
+	if res := <-claimed.resultCh; res.status != outcomeFalse {
+		t.Fatalf("secure mismatch must settle false, got %+v", res)
+	}
+
+	// Close() inside first field callback stops remaining callbacks immediately.
+	calls := 0
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		calls++
+		w.Close()
+	}
+	h.onUnfocusedLines = func(string) {
+		calls++
+		w.Close()
+	}
+	h.mu.Unlock()
+	w.Update()
+	if calls != 1 {
+		t.Fatalf("Close inside first text callback invoked %d callbacks, want 1", calls)
 	}
 }

@@ -997,6 +997,10 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 	done = true
 }
 
+func (p *framePipeline) restoreScrollbarRecordSnap(prev bool) {
+	p.scrollbar.recordSnap = prev
+}
+
 func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState) {
 	p.paintNodeWithPrivacyTx(sc, n, th, parentOpacity, viewport, scale, tx, false)
 }
@@ -1004,6 +1008,10 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
 	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 || n.isOverlayHost() {
 		return
+	}
+	if n.flags&flagIgnorePointer != 0 && p.scrollbar.recordSnap {
+		p.scrollbar.recordSnap = false
+		defer p.restoreScrollbarRecordSnap(true)
 	}
 	// Resolve nodeTheme before transparent-host recursion so WithTheme(dark, Mount(...))
 	// and WithTheme(dark, Func(...)) pass the overridden theme to descendants.

@@ -1807,3 +1807,65 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		hcLiveWinDeadApp.Close()
 	})
 }
+
+func TestOnErrorReentrantDispatchDoesNotLeakSuppressedActionErr(t *testing.T) {
+	t.Parallel()
+	outerFailErr := errors.New("outer-fail")
+	reentFailErr := errors.New("reent-fail")
+	reentInnerErr := errors.New("reent-inner-fail")
+
+	actOuterTrigger := NewAction("oe.trigger", Mutate)
+	actReentFail := NewAction("oe.reentFail", Mutate)
+	actReentInner := NewAction("oe.reentInner", Mutate)
+	actReentOuter := NewActionOf[func(*Cx) error]("oe.reentOuter", Mutate)
+
+	app := NewApp()
+	app.On(actOuterTrigger.Handle(func(*Cx) error { return outerFailErr }))
+	app.On(actReentFail.Handle(func(*Cx) error { return reentFailErr }))
+	app.On(actReentInner.Handle(func(*Cx) error { return reentInnerErr }))
+	app.On(actReentOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+	hcLive := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 120, Height: 80, Root: Div()})
+	defer hcLive.Close()
+	hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 80, Root: Div()})
+	hcClosed.Close()
+
+	liveCx := &Cx{app: app, win: hcLive.win}
+	closedCx := &Cx{app: app, win: hcClosed.win}
+
+	var onErrs []error
+	var gotPlain, gotNested, gotClosed error
+	ranReentrant := false
+	app.OnError(func(err error) {
+		onErrs = append(onErrs, err)
+		if ranReentrant {
+			return
+		}
+		ranReentrant = true
+		gotPlain = liveCx.Dispatch(actReentFail)
+		gotNested = liveCx.Dispatch(actReentOuter.With(func(c *Cx) error {
+			return c.Dispatch(actReentInner)
+		}))
+		gotClosed = closedCx.Dispatch(actReentFail)
+	})
+
+	gotTrigger := liveCx.Dispatch(actOuterTrigger)
+	if any(gotTrigger) != any(outerFailErr) {
+		t.Fatalf("outer trigger err = %#v, want %#v", gotTrigger, outerFailErr)
+	}
+	if _, leaked := any(gotPlain).(suppressedActionErr); leaked || any(gotPlain) != any(reentFailErr) {
+		t.Fatalf("OnError reentrant plain Dispatch leaked wrapper or altered err: %#v", gotPlain)
+	}
+	if _, leaked := any(gotNested).(suppressedActionErr); leaked || any(gotNested) != any(reentInnerErr) {
+		t.Fatalf("OnError reentrant nested Dispatch leaked wrapper or altered err: %#v", gotNested)
+	}
+	if _, leaked := any(gotClosed).(suppressedActionErr); leaked || !errors.Is(gotClosed, context.Canceled) {
+		t.Fatalf("OnError reentrant closed-window Dispatch leaked wrapper or altered err: %#v", gotClosed)
+	}
+	if len(onErrs) != 4 {
+		t.Fatalf("OnError count = %d (%v), want 4", len(onErrs), onErrs)
+	}
+	if !errors.Is(onErrs[0], outerFailErr) || !errors.Is(onErrs[1], reentFailErr) || !errors.Is(onErrs[2], reentInnerErr) || !errors.Is(onErrs[3], context.Canceled) {
+		t.Fatalf("unexpected OnError sequence: %v", onErrs)
+	}
+}

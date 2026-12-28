@@ -4518,3 +4518,222 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		}
 	})
 }
+
+func TestNestedHiddenDismissTransferFromInactiveChildOverlay(t *testing.T) {
+	t.Parallel()
+
+	t.Run("frame1_hide_child_frame2_hide_parent_preserves_child_dismiss_and_ctx", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		parentHits, childHits := 0, 0
+		var childDir LayoutDirection
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { parentHits++ },
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss: func(dcx *Cx) {
+										childHits++
+										childDir = dcx.LayoutDirection()
+									},
+									Content: func(*Cx) Element {
+										return Div().Style(NewStyle().Width(40).Height(20).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).LayoutDirection(LayoutDirectionRightToLeft).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		// Hold drain window open across Frame 1 (hide ChildOv) and Frame 2 (hide ParentOv).
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if childHits != 1 || parentHits != 1 || childDir != LayoutDirectionRightToLeft {
+			t.Fatalf("transferred inactive child dismiss mismatch: childHits=%d parentHits=%d childDir=%v, want 1/1/RTL",
+				childHits, parentHits, childDir)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("frame1_hide_nondismiss_child_with_grandchild_frame2_hide_parent_preserves_grandchild", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		parentHits, childHits, grandHits := 0, 0, 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						OnDismiss:       func(*Cx) { parentHits++ },
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: false,
+									OnDismiss:       func(*Cx) { childHits++ },
+									Content: func(*Cx) Element {
+										return Overlay(OverlaySpec{
+											Position:        &Point{X: 50, Y: 50},
+											DismissOnHidden: true,
+											OnDismiss:       func(*Cx) { grandHits++ },
+											Content: func(*Cx) Element {
+												return Div().Style(NewStyle().Width(30).Height(20).Build())
+											},
+										})
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if grandHits != 1 || childHits != 0 || parentHits != 0 {
+			t.Fatalf("transferred grandchild nestedHiddenTickets mismatch: grand=%d child=%d parent=%d, want 1/0/0",
+				grandHits, childHits, parentHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("parent_reshow_before_drain_cancels_all_transferred_child_and_grandchild_tickets", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		childHits, grandHits := 0, 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { childHits++ },
+									Content: func(*Cx) Element {
+										return Overlay(OverlaySpec{
+											Position:        &Point{X: 50, Y: 50},
+											DismissOnHidden: true,
+											OnDismiss:       func(*Cx) { grandHits++ },
+											Content: func(*Cx) Element {
+												return Div().Style(NewStyle().Width(30).Height(20).Build())
+											},
+										})
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(false)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if childHits != 0 || grandHits != 0 {
+			t.Fatalf("parent re-show before drain failed to cancel transferred tickets: child=%d grand=%d, want 0/0",
+				childHits, grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("same_frame_pending_inactive_child_transfers_to_owner_and_drains", func(t *testing.T) {
+		t.Parallel()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 120,
+			Root:   Div(),
+		})
+		defer hc.Close()
+
+		p := hc.win.pipeline
+		ownerOv := &overlayCold{}
+		pendingHits := 0
+		pendingTk := &overlayDismissTicket{state: dismissTicketOpen}
+		childOv := &overlayCold{
+			state:            overlayInactive,
+			hiddenDismiss:    hiddenDismissPending,
+			hiddenDismissKey: overlayPriorityKey{openSeq: 7},
+			dismissTicket:    pendingTk,
+			spec: overlaySnapshot{
+				dismissOnHidden: true,
+				onDismiss:       func(*Cx) { pendingHits++ },
+			},
+		}
+		var tx presentRestartState
+		// Also cover detachQueuedHiddenDismiss returning false when queue has no matching entry.
+		if p.detachQueuedHiddenDismiss(&overlayDismissTicket{state: dismissTicketOpen}, nil, LayoutDirectionLeftToRight) {
+			t.Fatal("detachQueuedHiddenDismiss should return false for absent ticket")
+		}
+		// Verify verifyOnly/nil-tx guard does not mutate ownerOv or childOv, and nil-ticket returns cleanly.
+		p.transferInactiveChildHiddenDismissals(ownerOv, childOv, nil)
+		p.transferInactiveChildHiddenDismissals(ownerOv, &overlayCold{}, &tx)
+		if len(ownerOv.nestedHiddenTickets) != 0 || childOv.dismissTicket != pendingTk {
+			t.Fatal("nil-tx or nil-ticket guard mutated state unexpectedly")
+		}
+		p.transferInactiveChildHiddenDismissals(ownerOv, childOv, &tx)
+		if len(ownerOv.nestedHiddenTickets) != 1 || ownerOv.nestedHiddenTickets[0] != pendingTk || childOv.dismissTicket != nil {
+			t.Fatalf("pending transfer ownership mismatch: owner=%+v childTk=%v", ownerOv.nestedHiddenTickets, childOv.dismissTicket)
+		}
+		if len(tx.nestedHiddenDismissals) != 1 {
+			t.Fatalf("expected 1 detached nested hidden dismiss in tx, got %d", len(tx.nestedHiddenDismissals))
+		}
+		p.enqueueOverlayHiddenDismissEvents(&tx, false)
+		hc.Settle()
+		if pendingHits != 1 {
+			t.Fatalf("pending transferred hidden dismiss hits=%d, want 1", pendingHits)
+		}
+	})
+}

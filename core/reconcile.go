@@ -1312,7 +1312,10 @@ func (t *treeStore) applyNodeCommon(
 		}
 		t.markDirty(n, dirtySemantics)
 	}
-	updateFlag(&n.flags, flagIgnorePointer, rc.meta.ignorePointer)
+	if (n.flags&flagIgnorePointer != 0) != rc.meta.ignorePointer {
+		updateFlag(&n.flags, flagIgnorePointer, rc.meta.ignorePointer)
+		t.markDirty(n, dirtyPaint)
+	}
 	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
 		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
 		t.markDirty(n, dirtySummary)

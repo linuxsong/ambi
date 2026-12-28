@@ -251,8 +251,11 @@ func (a *App) flushPendingOnErrors() {
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
 	completed := false
+	prevActionTok := a.activeActionReportToken
+	a.activeActionReportToken = 0
 	a.inOnError = true
 	defer func() {
+		a.activeActionReportToken = prevActionTok
 		a.inOnError = false
 		if completed {
 			a.flushDirtyCursors()

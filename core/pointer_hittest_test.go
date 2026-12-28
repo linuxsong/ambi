@@ -1395,3 +1395,66 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 		t.Fatalf("VerifyIncremental after InteractionScope tests failed: %v", err)
 	}
 }
+
+func TestVerifyIncrementalIgnorePointerInsideScrolledContainer(t *testing.T) {
+	t.Parallel()
+	ctrl := NewScrollController()
+	offscreenRef := NewRef()
+	visibleOverlayRef := NewRef()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                120,
+		Height:               100,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			Child: Div().Style(NewStyle().Width(100).Height(320).Build()).Children(
+				// At y=[0..40]: will scroll completely offscreen once scrollY=140 (vis.Empty() == true).
+				IgnorePointer(Div().Ref(offscreenRef).Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(40).Build())),
+				// At y=[150..200]: local bounds.Center().Y=175 is outside window height 100,
+				// but after scrolling by 140 its window visible rect is y=[10..60] (center y=35).
+				Div().Style(NewStyle().Absolute().Left(0).Top(150).Width(80).Height(50).Build()),
+				IgnorePointer(Div().Ref(visibleOverlayRef).Style(NewStyle().Absolute().Left(0).Top(150).Width(80).Height(50).Build())),
+			),
+		}).Style(NewStyle().Width(100).Height(80).Build()),
+	})
+	defer hc.Close()
+
+	ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 140, ScrollOptions{})
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("baseline VerifyIncremental inside scrolled container failed: %v", err)
+	}
+
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	mainToRef := refTree.verifyMainToRef
+	for mid, rid := range mainToRef {
+		mn := mainTree.arena.resolve(mid)
+		rn := refTree.arena.resolve(rid)
+		if mn != nil && rn != nil {
+			rn.flags = mn.flags
+			rn.bounds = mn.bounds
+			rn.clipRect = mn.clipRect
+			rn.hitExtent = mn.hitExtent
+			rn.inkBounds = mn.inkBounds
+			rn.sub = mn.sub
+			rn.below = mn.below
+			if mn.cold != nil && mn.cold.scroll != nil && rn.cold != nil && rn.cold.scroll != nil {
+				rn.cold.scroll.offset = mn.cold.scroll.offset
+			}
+		}
+	}
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		t.Fatalf("baseline scrolled compareIgnorePointerHitProjections failed: %v", err)
+	}
+	// Tamper mainTree visible scrolled IgnorePointer node: removing flagIgnorePointer must be caught
+	// via nodeWindowVisibleRect center (y=35), whereas local bounds.Center (y=175) would miss the viewport.
+	mainVis := mainTree.arena.resolve(visibleOverlayRef.NodeID())
+	mainVis.flags &^= flagIgnorePointer
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err == nil {
+		t.Fatal("compareIgnorePointerHitProjections missed tampered IgnorePointer node inside scrolled viewport")
+	}
+	mainVis.flags |= flagIgnorePointer
+}

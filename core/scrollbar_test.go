@@ -1873,3 +1873,226 @@ func TestScrollbarLayeredIncrementalOracleAndNonPaintNow(t *testing.T) {
 		}
 	})
 }
+
+func TestScrollbarIgnorePointerPassThroughAndDynamicToggle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ignore_pointer_occluders_visible_transparent_and_zero_opacity", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			sibling Element
+		}{
+			{
+				name:    "visible_ignore_pointer",
+				sibling: IgnorePointer(Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Background(RGB(0x334455)).Build())),
+			},
+			{
+				name: "transparent_host_ignore_pointer",
+				sibling: IgnorePointer(Func(func(*Cx) Element {
+					return Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Background(RGB(0x334455)).Build())
+				})),
+			},
+			{
+				name:    "outer_ignore_pointer_opacity0",
+				sibling: IgnorePointer(Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Opacity(0).Build())),
+			},
+			{
+				name: "outer_opacity0_inner_ignore_pointer",
+				sibling: Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Opacity(0).Build()).Children(
+					IgnorePointer(Div().Style(NewStyle().Width(30).Height(100).Build())),
+				),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := NewScrollController()
+				hc := newScrollbarTestHeadless(t, Div().Style(NewStyle().Width(120).Height(120).Build()).Children(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+					}).Style(NewStyle().Width(100).Height(100).Build()),
+					tc.sibling,
+				), 150, 150, 1, nil)
+
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("%s initial VerifyIncremental failed: %v", tc.name, err)
+				}
+				// For outer_opacity0_inner_ignore_pointer, the outer non-IgnorePointer Opacity(0) node itself
+				// intentionally occludes (while its IgnorePointer child is skipped in recordZeroOpacityOccluders).
+				if tc.name == "outer_opacity0_inner_ignore_pointer" {
+					if _, ok := hitTestPresentedScrollbar(hc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 50}); ok {
+						t.Fatalf("%s outer non-IgnorePointer Opacity(0) container should still occlude", tc.name)
+					}
+					return
+				}
+				// Hover scrollbar track at (95, 10).
+				hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 10))
+				hc.Frame()
+				if hc.win.scroll.hover.target.nodeID != ctrl.NodeID() || hc.win.scroll.hover.target.axis != scrollbarVertical {
+					t.Fatalf("%s hover missed scrollbar behind IgnorePointer: got %+v, want node=%d", tc.name, hc.win.scroll.hover.target, ctrl.NodeID())
+				}
+				// Click below thumb (95, 80) -> page down.
+				hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 80))
+				hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 80))
+				hc.Settle()
+				pagedY := ctrl.Offset().Y
+				if pagedY <= 0 {
+					t.Fatalf("%s track click behind IgnorePointer failed to scroll: offsetY=%v", tc.name, pagedY)
+				}
+				// Drag thumb further down.
+				snap := hc.win.pipeline.render.presentedScrollbars()
+				if len(snap.axes) != 1 {
+					t.Fatalf("%s presented axes len=%d, want 1", tc.name, len(snap.axes))
+				}
+				thumb := snap.axes[0].winThumbRect
+				startY := thumb.Y + thumb.Height/2
+				hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, startY))
+				hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, startY+25))
+				hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, startY+25))
+				hc.Settle()
+				if ctrl.Offset().Y <= pagedY {
+					t.Fatalf("%s thumb drag behind IgnorePointer did not advance offset: before=%v after=%v", tc.name, pagedY, ctrl.Offset().Y)
+				}
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("%s post-drag VerifyIncremental failed: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ignore_pointer_scrollview_pass_through_cursor_and_lower_scrollbar", func(t *testing.T) {
+		t.Parallel()
+		ctrlA := NewScrollController()
+		ctrlB := NewScrollController()
+		hc := newScrollbarTestHeadless(t, Div().Style(NewStyle().Width(120).Height(120).Build()).Children(
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrlA,
+				Child:      Div().Style(NewStyle().Width(100).Height(500).Cursor(CursorPointer).Build()),
+			}).Style(NewStyle().Width(100).Height(100).Build()),
+			IgnorePointer(ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrlB,
+				Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+			}).Style(NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build())),
+		), 150, 150, 1, nil)
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("initial VerifyIncremental failed: %v", err)
+		}
+		snap := hc.win.pipeline.render.presentedScrollbars()
+		if len(snap.axes) != 1 || snap.axes[0].nodeID != ctrlA.NodeID() {
+			t.Fatalf("IgnorePointer(ScrollView B) polluted presentedScrollbarSnapshot: axes=%+v want only A=%d", snap.axes, ctrlA.NodeID())
+		}
+		// Cursor passes through IgnorePointer(ScrollView B) to CursorPointer content inside A.
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 30, 30))
+		if cur, _ := resolveWindowCursor(hc.win); cur != CursorPointer {
+			t.Fatalf("IgnorePointer(ScrollView B) stole cursor: got %v, want CursorPointer", cur)
+		}
+		// Clicking track at (95, 80) pages lower ScrollView A while B stays at 0.
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 80))
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 80))
+		hc.Settle()
+		if ctrlA.Offset().Y <= 0 || ctrlB.Offset().Y != 0 {
+			t.Fatalf("lower ScrollView A click failed or B scrolled: A=%v B=%v", ctrlA.Offset().Y, ctrlB.Offset().Y)
+		}
+		// Dragging thumb moves lower ScrollView A.
+		beforeDrag := ctrlA.Offset().Y
+		thumb := hc.win.pipeline.render.presentedScrollbars().axes[0].winThumbRect
+		startY := thumb.Y + thumb.Height/2
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, startY))
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, startY+25))
+		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, startY+25))
+		hc.Settle()
+		if ctrlA.Offset().Y <= beforeDrag || ctrlB.Offset().Y != 0 {
+			t.Fatalf("lower ScrollView A drag failed: before=%v after=%v B=%v", beforeDrag, ctrlA.Offset().Y, ctrlB.Offset().Y)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-drag VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("dynamic_toggle_ignore_pointer_marks_dirtyPaint_and_converges_snapshot", func(t *testing.T) {
+		t.Parallel()
+		ctrl := NewScrollController()
+		ignoreScroll := NewState(false)
+		ignoreMask := NewState(true)
+		hc := newScrollbarTestHeadless(t, Func(func(cx *Cx) Element {
+			var sv Element = ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child:      Div().Style(NewStyle().Width(100).Height(500).Build()),
+			}).Style(NewStyle().Width(100).Height(100).Build())
+			if ignoreScroll.Get(cx) {
+				sv = IgnorePointer(sv)
+			}
+			var mask Element = Div().Style(NewStyle().Absolute().Left(80).Top(0).Width(30).Height(100).Background(RGB(0x223344)).Build())
+			if ignoreMask.Get(cx) {
+				mask = IgnorePointer(mask)
+			}
+			return Div().Style(NewStyle().Width(120).Height(120).Build()).Children(sv, mask)
+		}), 150, 150, 1, nil)
+
+		// Establish hovered scrollbar track.
+		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 10))
+		hc.Frame()
+		if _, ok := hitTestPresentedScrollbar(hc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 10}); !ok {
+			t.Fatal("baseline scrollbar track should be hit-testable")
+		}
+
+		// 1. Toggle overlay sibling from IgnorePointer -> normal: single Frame() must dirtyPaint & occlude track.
+		ignoreMask.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after ignoreMask=false failed: %v", err)
+		}
+		if _, ok := hitTestPresentedScrollbar(hc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 10}); ok {
+			t.Fatal("non-IgnorePointer mask failed to occlude scrollbar after single Frame")
+		}
+
+		// 2. Toggle sibling back to IgnorePointer: single Frame() restores scrollbar track.
+		ignoreMask.Set(true)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after ignoreMask=true failed: %v", err)
+		}
+		if _, ok := hitTestPresentedScrollbar(hc.win.pipeline.render.presentedScrollbars(), Point{X: 95, Y: 10}); !ok {
+			t.Fatal("IgnorePointer mask failed to release scrollbar after single Frame")
+		}
+
+		// 3. Toggle hovered ScrollView itself to IgnorePointer: single Frame() removes its axis from snapshot
+		// and post-commit retireScrollbarTargets clears hover (which queues one follow-up repaint).
+		ignoreScroll.Set(true)
+		hc.Frame()
+		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 0 {
+			t.Fatalf("IgnorePointer(ScrollView) left stale scrollbar axis on single Frame: %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+		if hc.win.scroll.hover.target.nodeID.Valid() {
+			t.Fatalf("IgnorePointer(ScrollView) failed to retire scrollbar hover: %+v", hc.win.scroll.hover)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after hovered ignoreScroll=true failed: %v", err)
+		}
+
+		// 4. Toggle ScrollView back to normal & back to IgnorePointer without hover: single Frame() converges cleanly.
+		ignoreScroll.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after ignoreScroll=false failed: %v", err)
+		}
+		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 1 {
+			t.Fatalf("restored ScrollView missing scrollbar axis: %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+		ignoreScroll.Set(true)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after non-hovered ignoreScroll=true failed: %v", err)
+		}
+		if len(hc.win.pipeline.render.presentedScrollbars().axes) != 0 {
+			t.Fatalf("second IgnorePointer(ScrollView) left stale scrollbar axis: %+v", hc.win.pipeline.render.presentedScrollbars().axes)
+		}
+	})
+}

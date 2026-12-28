@@ -1753,10 +1753,8 @@ func compareIgnorePointerPair(
 	mIgn := m.flags&flagIgnorePointer != 0
 	rIgn := r != nil && r.flags&(flagDead|flagHidden) == 0 && !r.isOverlayHost() && r.flags&flagIgnorePointer != 0
 	if mIgn || rIgn {
-		if geom := eventGeometryNode(m); geom != nil && !geom.bounds.Empty() {
-			if err := sampleIgnorePointerPoint(mainTree, refTree, geom.bounds.Center(), mainToRef, sampled); err != nil {
-				return err
-			}
+		if err := sampleIgnorePointerNodeCenter(mainTree, refTree, eventGeometryNode(m), mainToRef, sampled); err != nil {
+			return err
 		}
 		return sampleIgnorePointerSubtreeLeaves(mainTree, refTree, m, mainToRef, sampled)
 	}
@@ -1776,6 +1774,22 @@ func skipIgnorePointerSampleNode(n *RenderNode) bool {
 	return n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost()
 }
 
+func sampleIgnorePointerNodeCenter(
+	mainTree, refTree *treeStore,
+	n *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if n == nil {
+		return nil
+	}
+	vis := nodeWindowVisibleRect(mainTree, n)
+	if vis.Empty() {
+		return nil
+	}
+	return sampleIgnorePointerPoint(mainTree, refTree, vis.Center(), mainToRef, sampled)
+}
+
 func sampleIgnorePointerSubtreeLeaves(
 	mainTree, refTree *treeStore,
 	n *RenderNode,
@@ -1785,8 +1799,8 @@ func sampleIgnorePointerSubtreeLeaves(
 	if skipIgnorePointerSampleNode(n) {
 		return nil
 	}
-	if !n.isTransparentHost() && !n.bounds.Empty() && len(n.children) == 0 {
-		if err := sampleIgnorePointerPoint(mainTree, refTree, n.bounds.Center(), mainToRef, sampled); err != nil {
+	if !n.isTransparentHost() && len(n.children) == 0 {
+		if err := sampleIgnorePointerNodeCenter(mainTree, refTree, n, mainToRef, sampled); err != nil {
 			return err
 		}
 	}

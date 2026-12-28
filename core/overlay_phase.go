@@ -3419,6 +3419,65 @@ func subtreeContainsOverlay(n *RenderNode) bool {
 	return false
 }
 
+func (p *framePipeline) detachQueuedHiddenDismiss(tk *overlayDismissTicket, th *Theme, dir LayoutDirection) bool {
+	for i := range p.lifecycle.pendingHiddenDismissals {
+		item := &p.lifecycle.pendingHiddenDismissals[i]
+		if item.isLive && item.ticket == tk {
+			item.isLive = false
+			item.ovID = 0
+			item.theme = th
+			item.layoutDir = dir
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) transferInactiveChildHiddenDismissals(ownerOv, childOv *overlayCold, tx *presentRestartState) {
+	if p.verifyOnly || tx == nil || ownerOv == nil || childOv == nil {
+		return
+	}
+	for _, tk := range childOv.nestedHiddenTickets {
+		if tk != nil && tk.state == dismissTicketOpen {
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+		}
+	}
+	clear(childOv.nestedHiddenTickets)
+	childOv.nestedHiddenTickets = childOv.nestedHiddenTickets[:0]
+
+	tk := childOv.dismissTicket
+	if tk == nil || tk.state != dismissTicketOpen {
+		return
+	}
+	ih := overlayInheritedCtx(childOv, p.tree)
+	switch childOv.hiddenDismiss {
+	case hiddenDismissIdle:
+	case hiddenDismissQueued:
+		if p.detachQueuedHiddenDismiss(tk, ih.theme, ih.layoutDir) {
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+			childOv.dismissTicket = nil
+		}
+		childOv.hiddenDismiss = hiddenDismissIdle
+		childOv.hiddenDismissKey = overlayPriorityKey{}
+	case hiddenDismissPending:
+		key := childOv.hiddenDismissKey
+		childOv.hiddenDismiss = hiddenDismissIdle
+		childOv.hiddenDismissKey = overlayPriorityKey{}
+		if childOv.spec.onDismiss != nil {
+			childOv.dismissTicket = nil
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+			tx.recordNestedHiddenDismiss(pendingHiddenDismiss{
+				priority:  key,
+				ticket:    tk,
+				isLive:    false,
+				onDismiss: childOv.spec.onDismiss,
+				theme:     ih.theme,
+				layoutDir: ih.layoutDir,
+			})
+		}
+	}
+}
+
 func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, s *overlayScratch, tx *presentRestartState) {
 	for _, n := range nodes {
 		if n == nil || n.flags&flagDead != 0 {
@@ -3429,7 +3488,12 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 			continue
 		}
 		childOv := n.overlayCold()
-		if childOv == nil || childOv.state != overlayActive || childOv.spec.content == nil {
+		if childOv == nil {
+			continue
+		}
+		if childOv.state != overlayActive || childOv.spec.content == nil {
+			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)
 			continue
 		}
 		p.collectNestedHiddenDismissals(ownerOv, n.children, s, tx)

@@ -234,7 +234,7 @@ func TestEditableTextAsyncPasteInvalidatedByArrowKeyAndSelectAll(t *testing.T) {
 			case "arrow_left":
 				hc.win.sendKey(KeyEvent{Key: KeyLeft})
 			case "home":
-				hc.win.sendKey(KeyEvent{Key: KeyHome})
+				hc.win.sendKey(editableLineStartKey())
 			case "mod_a":
 				hc.win.sendKey(KeyEvent{Key: "a", Modifiers: mod})
 			case "manual_type":

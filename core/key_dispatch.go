@@ -164,6 +164,7 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	if t == nil || r.dispatchRevoked() {
 		return
 	}
+	r.clearEditableClickRecord()
 	w.focus.lastInputKeyboard = true
 	if r.activeActionEpoch == 0 && (ev.Key != KeyEscape || !ev.Repeat) {
 		r.escapeConsumedByOverlay = false

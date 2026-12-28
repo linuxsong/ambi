@@ -695,6 +695,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
+		dst.setEffectiveLayoutDir(src.effectiveLayoutDir())
 		idMap[src.id] = dst.id
 		if needsPreFrameCold(src) {
 			clonePreFrameCold(refTree, src, dst)
@@ -853,8 +854,18 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		if sc.editable != nil {
 			dc.editable = &editableCold{
 				state:            sc.editable.state,
+				spec:             EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder},
+				fontSize:         sc.editable.fontSize,
+				lineHeight:       sc.editable.lineHeight,
+				weight:           sc.editable.weight,
+				textAlign:        sc.editable.textAlign,
+				lang:             sc.editable.lang,
+				family:           sc.editable.family,
+				redacted:         sc.editable.redacted,
+				textScaleFixed:   sc.editable.textScaleFixed,
 				committedScrollX: sc.editable.committedScrollX,
 				frameScrollX:     sc.editable.committedScrollX,
+				preferredX:       sc.editable.preferredX,
 			}
 		}
 		if sc.textLink != nil {
@@ -2687,6 +2698,9 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 		me.spec.ReadOnly != re.spec.ReadOnly ||
 		me.spec.AcceptsTab != re.spec.AcceptsTab ||
 		me.spec.Placeholder != re.spec.Placeholder ||
+		me.spec.ScrollController != re.spec.ScrollController ||
+		me.spec.ScrollChain != re.spec.ScrollChain ||
+		(me.spec.OnScroll == nil) != (re.spec.OnScroll == nil) ||
 		(me.spec.InputFilter == nil) != (re.spec.InputFilter == nil) ||
 		(me.spec.OnChange == nil) != (re.spec.OnChange == nil) ||
 		(me.spec.OnSelectionChange == nil) != (re.spec.OnSelectionChange == nil) ||
@@ -2711,6 +2725,12 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	}
 	if !float32Equal(me.committedScrollX, re.committedScrollX) ||
 		!float32Equal(me.frameScrollX, re.frameScrollX) ||
+		me.preferredX.valid != re.preferredX.valid ||
+		(me.preferredX.valid && (!float32Equal(me.preferredX.x, re.preferredX.x) ||
+			me.preferredX.textRev != re.preferredX.textRev ||
+			me.preferredX.sel != re.preferredX.sel ||
+			me.preferredX.affinity != re.preferredX.affinity ||
+			me.preferredX.env != re.preferredX.env)) ||
 		me.resolved != re.resolved ||
 		me.resolvedSig != re.resolvedSig ||
 		me.layoutTextRev != re.layoutTextRev ||

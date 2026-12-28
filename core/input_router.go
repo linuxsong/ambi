@@ -193,6 +193,9 @@ func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase Po
 	r.dispatchDepth++
 	if r.win != nil && r.win.app != nil {
 		r.win.app.inputDispatchDepth++
+		if !r.win.closed && !r.win.app.isVerifyReadOnly() && phase != PointerLeave && phase != PointerCancel {
+			r.win.app.recordLastInputWindow(r.win)
+		}
 	}
 	r.activePointerID = id
 	r.activePointerType = typ

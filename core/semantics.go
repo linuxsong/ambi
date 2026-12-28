@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"slices"
 )
 
 const maxAnnouncementsCap = 256
@@ -51,6 +52,8 @@ const (
 	semSetEditable
 	semSetHighlightableSuggestion
 	semSetGridView
+	semSetLabelledBy
+	semSetDescribedBy
 )
 
 // invalidMask bits record rejected caller inputs on a SemanticsBuilder so
@@ -123,12 +126,67 @@ type semanticsSpec struct {
 	hasColumnCount bool
 
 	activeDescendant *Ref
+	labelledBy       semRefList
+	describedBy      semRefList
 
 	onActivate  func(*Cx)
 	onIncrement func(*Cx)
 	onDecrement func(*Cx)
 	onSetValue  func(*Cx, string)
 	onExpand    func(*Cx, bool)
+}
+
+// semRefList stores deduplicated non-nil *Ref targets inline for 0/1 targets
+// (zero heap allocations) and spills extra targets into more (len >= 1).
+type semRefList struct {
+	one  *Ref
+	more []*Ref
+}
+
+func makeSemRefList(targets []*Ref) semRefList {
+	var out semRefList
+	for _, r := range targets {
+		if r == nil {
+			continue
+		}
+		if out.one == nil {
+			out.one = r
+			continue
+		}
+		if r == out.one {
+			continue
+		}
+		if slices.Contains(out.more, r) {
+			continue
+		}
+		out.more = append(out.more, r)
+	}
+	return out
+}
+
+func (l semRefList) empty() bool {
+	return l.one == nil
+}
+
+func (l semRefList) len() int {
+	if l.one == nil {
+		return 0
+	}
+	return 1 + len(l.more)
+}
+
+func (l semRefList) at(i int) *Ref {
+	if i == 0 {
+		return l.one
+	}
+	return l.more[i-1]
+}
+
+func (l semRefList) equalRefs(other semRefList) bool {
+	if l.one != other.one {
+		return false
+	}
+	return slices.Equal(l.more, other.more)
 }
 
 type semanticsCold struct {
@@ -422,6 +480,37 @@ func (b *SemanticsBuilder) ActiveDescendant(target *Ref) *SemanticsBuilder {
 	s := b.mutate()
 	s.setMask |= semSetActiveDescendant
 	s.activeDescendant = target
+	return b
+}
+
+// LabelledBy replaces the LabelledBy relation target list on b. Passing no
+// arguments (or only nil targets) clears the relation. Nil targets are ignored
+// and duplicate *Ref pointers are deduplicated while preserving first-seen order.
+// Targets may be explicit-ID or anonymous mounted nodes bound via Ref, provided
+// the target actually exports to the semantic tree (e.g. Text, TextLink, controls,
+// explicit-ID nodes, or containers carrying semantics such as RoleGroup; bare
+// unsemantic layout Div/Row nodes are spliced out and skipped).
+func (b *SemanticsBuilder) LabelledBy(targets ...*Ref) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetLabelledBy
+	s.labelledBy = makeSemRefList(targets)
+	return b
+}
+
+// DescribedBy replaces the DescribedBy relation target list on b. Passing no
+// arguments (or only nil targets) clears the relation. Nil targets are ignored
+// and duplicate *Ref pointers are deduplicated while preserving first-seen order.
+// Target export eligibility follows the same contract as LabelledBy.
+func (b *SemanticsBuilder) DescribedBy(targets ...*Ref) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetDescribedBy
+	s.describedBy = makeSemRefList(targets)
 	return b
 }
 
@@ -899,6 +988,12 @@ func mergeSemanticsEnumsAndFlags(out, outer *semanticsSpec, m uint64) {
 	if m&semSetActiveDescendant != 0 {
 		out.activeDescendant = outer.activeDescendant
 	}
+	if m&semSetLabelledBy != 0 {
+		out.labelledBy = outer.labelledBy
+	}
+	if m&semSetDescribedBy != 0 {
+		out.describedBy = outer.describedBy
+	}
 	mergeSemanticsBoolFlags(out, outer, m)
 }
 
@@ -1068,8 +1163,10 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		specHasSignificantSemantics(a) == specHasSignificantSemantics(b) &&
 		(a.setMask&semSetLabel != 0) == (b.setMask&semSetLabel != 0) &&
 		a.label == b.label &&
+		(a.setMask&semSetDescription != 0) == (b.setMask&semSetDescription != 0) &&
 		a.description == b.description &&
 		a.placeholder == b.placeholder &&
+		(a.setMask&semSetValue != 0) == (b.setMask&semSetValue != 0) &&
 		a.value == b.value &&
 		a.valueText == b.valueText &&
 		a.hasRange == b.hasRange &&
@@ -1129,6 +1226,45 @@ func resolveRawRefTarget(t *treeStore, r *Ref) NodeID {
 	return t.refs[r]
 }
 
+func semRefListsTargetEqual(aTree, bTree *treeStore, a, b *semRefList, mainToRef map[NodeID]NodeID) bool {
+	n := a.len()
+	if n != b.len() {
+		return false
+	}
+	for i := range n {
+		aid := resolveRawRefTarget(aTree, a.at(i))
+		if mainToRef != nil && aid.Valid() {
+			aid = mainToRef[aid]
+		}
+		if aid != resolveRawRefTarget(bTree, b.at(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+// specHasExternalRelationRefs reports whether sp declares LabelledBy or
+// DescribedBy refs (orthogonal to activeDescendant for semOut propagation).
+func specHasExternalRelationRefs(sp *semanticsSpec) bool {
+	if sp == nil {
+		return false
+	}
+	if !sp.labelledBy.empty() {
+		return true
+	}
+	return !sp.describedBy.empty()
+}
+
+func specHasRelationRefs(sp *semanticsSpec) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.activeDescendant != nil {
+		return true
+	}
+	return specHasExternalRelationRefs(sp)
+}
+
 func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semanticsSpec) {
 	oldCold := c.semantics
 	if nextRaw == nil || nextRaw.setMask == 0 {
@@ -1137,7 +1273,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 		}
 		visChanged := oldCold.spec.hidden || oldCold.spec.excludeDescendants
 		c.semantics = nil
-		t.setActiveDescHost(n.id, false)
+		t.setRelationHost(n.id, false)
 		t.markDirty(n, dirtySemantics)
 		if visChanged {
 			t.ids.dirty = true
@@ -1151,7 +1287,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 			spec:    norm,
 			diagSig: diagMask,
 		}
-		t.setActiveDescHost(n.id, norm.activeDescendant != nil)
+		t.setRelationHost(n.id, specHasRelationRefs(&norm))
 		reportSemanticsInvalidDiag(t, diagMask)
 		t.markDirty(n, dirtySemantics)
 		if norm.hidden || norm.excludeDescendants {
@@ -1168,10 +1304,13 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 	oldTarget := resolveRawRefTarget(t, oldSpec.activeDescendant)
 	nextTarget := resolveRawRefTarget(t, norm.activeDescendant)
 	visChanged := oldSpec.hidden != norm.hidden || oldSpec.excludeDescendants != norm.excludeDescendants
-	changed := !semanticsSpecEquivalent(&oldSpec, &norm, oldTarget, nextTarget) || oldSpec.activeDescendant != norm.activeDescendant
-	// Always store the latest spec so closure pointers and activeDescendant stay fresh.
+	changed := !semanticsSpecEquivalent(&oldSpec, &norm, oldTarget, nextTarget) ||
+		oldSpec.activeDescendant != norm.activeDescendant ||
+		!oldSpec.labelledBy.equalRefs(norm.labelledBy) ||
+		!oldSpec.describedBy.equalRefs(norm.describedBy)
+	// Always store the latest spec so closure pointers and relation refs stay fresh.
 	oldCold.spec = norm
-	t.setActiveDescHost(n.id, norm.activeDescendant != nil)
+	t.setRelationHost(n.id, specHasRelationRefs(&norm))
 	if changed {
 		t.markDirty(n, dirtySemantics)
 	}

@@ -73,7 +73,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		}
 	})
 
-	t.Run("semNodeFlags uint32 bit ownership 0..17", func(t *testing.T) {
+	t.Run("semNodeFlags uint32 bit ownership 0..21", func(t *testing.T) {
 		t.Parallel()
 		if got := unsafe.Sizeof(semNodeFlags(0)); got != 4 {
 			t.Fatalf("sizeof(semNodeFlags) = %d, want 4 (uint32)", got)
@@ -101,6 +101,10 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"semFlagScroller", semFlagScroller, 1 << 15},
 			{"semFlagHighlightableSuggestion", semFlagHighlightableSuggestion, 1 << 16},
 			{"semFlagGridView", semFlagGridView, 1 << 17},
+			{"semFlagLabelFromRelation", semFlagLabelFromRelation, 1 << 18},
+			{"semFlagDescFromRelation", semFlagDescFromRelation, 1 << 19},
+			{"semFlagLabelDerivedPrivate", semFlagLabelDerivedPrivate, 1 << 20},
+			{"semFlagDescDerivedPrivate", semFlagDescDerivedPrivate, 1 << 21},
 		}
 		var union semNodeFlags
 		for _, e := range entries {
@@ -129,6 +133,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"semHasColumnIndex", semHasColumnIndex, 1 << 5},
 			{"semHasRowCount", semHasRowCount, 1 << 6},
 			{"semHasColumnCount", semHasColumnCount, 1 << 7},
+			{"semHasLabelledBy", semHasLabelledBy, 1 << 8},
+			{"semHasDescribedBy", semHasDescribedBy, 1 << 9},
 		}
 		for _, e := range entries {
 			if e.bit != e.want {
@@ -136,7 +142,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 		}
 		wantRare := semHasRange | semHasIndex | semHasCount |
-			semHasRowIndex | semHasColumnIndex | semHasRowCount | semHasColumnCount
+			semHasRowIndex | semHasColumnIndex | semHasRowCount | semHasColumnCount |
+			semHasLabelledBy | semHasDescribedBy
 		if semRarePresentMask != wantRare {
 			t.Fatalf("semRarePresentMask = %#x, want %#x", semRarePresentMask, wantRare)
 		}
@@ -209,6 +216,13 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			t.Fatalf("SpanRole enum drift: %d %d %d %d %d %d %d",
 				SpanRoleNone, SpanRoleCode, SpanRoleEmphasis, SpanRoleStrong,
 				SpanRoleMark, SpanRoleInsertion, SpanRoleDeletion)
+		}
+	})
+
+	t.Run("semanticsSpec setMask relation bits 41..42", func(t *testing.T) {
+		t.Parallel()
+		if semSetLabelledBy != 1<<41 || semSetDescribedBy != 1<<42 {
+			t.Fatalf("setMask drift: labelledBy=%#x describedBy=%#x", semSetLabelledBy, semSetDescribedBy)
 		}
 	})
 

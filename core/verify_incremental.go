@@ -1436,6 +1436,18 @@ func compareNodeSemantics(path string, mainTree, refTree *treeStore, mn, rn *Ren
 		mappedMTarget = mainToRef[mTarget]
 	}
 	rTarget := resolveRawRefTarget(refTree, rs.spec.activeDescendant)
+	if !ms.spec.labelledBy.equalRefs(rs.spec.labelledBy) {
+		return mismatchf("%s semantics labelledBy refs mismatch", path)
+	}
+	if !ms.spec.describedBy.equalRefs(rs.spec.describedBy) {
+		return mismatchf("%s semantics describedBy refs mismatch", path)
+	}
+	if !semRefListsTargetEqual(mainTree, refTree, &ms.spec.labelledBy, &rs.spec.labelledBy, mainToRef) {
+		return mismatchf("%s semantics labelledBy targets mismatch", path)
+	}
+	if !semRefListsTargetEqual(mainTree, refTree, &ms.spec.describedBy, &rs.spec.describedBy, mainToRef) {
+		return mismatchf("%s semantics describedBy targets mismatch", path)
+	}
 	if !semanticsSpecEquivalent(&ms.spec, &rs.spec, mappedMTarget, rTarget) {
 		return mismatchf("%s semantics spec mismatch", path)
 	}
@@ -2688,10 +2700,10 @@ func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[Node
 		if err := compareAnonAXIDMaps(ms.tree.anonAXIDByNode, rs.tree.anonAXIDByNode, mainToRef); err != nil {
 			return err
 		}
-		if err := compareActiveDescHosts(ms.activeDescHosts, rs.activeDescHosts, mainToRef); err != nil {
+		if err := compareRelationHosts(ms.relationHosts, rs.relationHosts, mainToRef); err != nil {
 			return err
 		}
-		if err := verifyAnonActiveDescInvariants(mainPipe.tree, ms.tree, ms.axRoot, ms.axEnabled); err != nil {
+		if err := verifyRelationAndAnonInvariants(mainPipe.tree, ms.tree, ms.axRoot, ms.axEnabled); err != nil {
 			return err
 		}
 	}
@@ -2710,17 +2722,17 @@ func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[Node
 	return nil
 }
 
-func compareActiveDescHosts(m, r map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
+func compareRelationHosts(m, r map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
 	if len(m) != len(r) {
-		return mismatchf("sem.activeDescHosts len main=%d ref=%d", len(m), len(r))
+		return mismatchf("sem.relationHosts len main=%d ref=%d", len(m), len(r))
 	}
 	for mid := range m {
 		rid, ok := mainToRef[mid]
 		if !ok {
-			return mismatchf("sem.activeDescHosts main node %d missing from mainToRef", mid)
+			return mismatchf("sem.relationHosts main node %d missing from mainToRef", mid)
 		}
 		if _, ok := r[rid]; !ok {
-			return mismatchf("sem.activeDescHosts ref node %d missing", rid)
+			return mismatchf("sem.relationHosts ref node %d missing", rid)
 		}
 	}
 	return nil
@@ -2743,7 +2755,89 @@ func compareAnonAXIDMaps(m, r map[NodeID]string, mainToRef map[NodeID]NodeID) er
 	return nil
 }
 
-func verifyAnonActiveDescInvariants(t *treeStore, st *SemanticTree, axRoot *platform.AXNode, axEnabled bool) error {
+func expectedRelationIDs(t *treeStore, st *SemanticTree, exported map[NodeID]*semNode, hostID NodeID, list *semRefList, adAnon, relAnon map[NodeID]struct{}) []string {
+	var want []string
+	n := list.len()
+	for i := range n {
+		targetID := t.refs[list.at(i)]
+		if !targetID.Valid() || targetID == hostID {
+			continue
+		}
+		targetSem, ok := exported[targetID]
+		if !ok {
+			continue
+		}
+		id := targetSem.id
+		if id == "" {
+			if _, inAD := adAnon[targetID]; !inAD {
+				relAnon[targetID] = struct{}{}
+			}
+			id = st.anonAXIDByNode[targetID]
+		}
+		if id == "" || slices.Contains(want, id) {
+			continue
+		}
+		want = append(want, id)
+	}
+	return want
+}
+
+func checkHostExternalRelations(t *treeStore, st *SemanticTree, exported map[NodeID]*semNode, nid NodeID, sn *semNode, rn *RenderNode, adAnon, relAnon map[NodeID]struct{}) error {
+	var gotLbl, gotDesc []string
+	if sn.rare != nil {
+		gotLbl = sn.rare.labelledByIDs
+		gotDesc = sn.rare.describedByIDs
+	}
+	if nodeIsSemRedacted(rn) {
+		if len(gotLbl) != 0 || len(gotDesc) != 0 || sn.flags&semRelationFlagsMask != 0 {
+			return mismatchf("redacted host %d retained relation IDs or flags", nid)
+		}
+		return nil
+	}
+	sp := &rn.cold.semantics.spec
+	wantLbl := expectedRelationIDs(t, st, exported, nid, &sp.labelledBy, adAnon, relAnon)
+	wantDesc := expectedRelationIDs(t, st, exported, nid, &sp.describedBy, adAnon, relAnon)
+	if !slices.Equal(gotLbl, wantLbl) {
+		return mismatchf("exported host %d labelledByIDs=%v, want %v", nid, gotLbl, wantLbl)
+	}
+	if !slices.Equal(gotDesc, wantDesc) {
+		return mismatchf("exported host %d describedByIDs=%v, want %v", nid, gotDesc, wantDesc)
+	}
+	return nil
+}
+
+func verifyAnonAliasMap(st *SemanticTree, exported map[NodeID]*semNode, adAnon, relAnon map[NodeID]struct{}) error {
+	if len(st.anonAXIDByNode) != len(adAnon)+len(relAnon) {
+		return mismatchf("anonAXIDByNode len=%d, want exact count=%d", len(st.anonAXIDByNode), len(adAnon)+len(relAnon))
+	}
+	for nid, alias := range st.anonAXIDByNode {
+		_, inAD := adAnon[nid]
+		_, inRel := relAnon[nid]
+		if !inAD && !inRel {
+			return mismatchf("ghost anonAXIDByNode entry for node %d (%q)", nid, alias)
+		}
+		wantPrefix := anonRelationPrefix
+		if inAD {
+			wantPrefix = anonActiveDescPrefix
+		}
+		if !strings.HasPrefix(alias, wantPrefix) {
+			return mismatchf("anonAXIDByNode[%d] = %q lacks prefix %q", nid, alias, wantPrefix)
+		}
+		if _, collides := st.byID[alias]; collides {
+			return mismatchf("anonAXIDByNode[%d] alias %q collides with public st.byID", nid, alias)
+		}
+		sn := exported[nid]
+		if sn == nil {
+			return mismatchf("anonAXIDByNode[%d] missing from exported SemNode tree", nid)
+		}
+		if sn.id != "" {
+			return mismatchf("anonAXIDByNode[%d] must remain anonymous on SemNode (SemNode.ID=%q)", nid, sn.id)
+		}
+	}
+	return nil
+}
+
+func verifyRelationAndAnonInvariants(t *treeStore, st *SemanticTree, axRoot *platform.AXNode, axEnabled bool) error {
 	if st == nil || st.root == nil {
 		return nil
 	}
@@ -2762,7 +2856,7 @@ func verifyAnonActiveDescInvariants(t *treeStore, st *SemanticTree, axRoot *plat
 	}
 	collect(st.root)
 
-	expectedAnonTargets := make(map[NodeID]struct{})
+	expectedADAnon := make(map[NodeID]struct{})
 	for nid, sn := range exported {
 		rn := t.arena.resolve(nid)
 		if rn == nil || rn.cold == nil || rn.cold.semantics == nil {
@@ -2786,32 +2880,26 @@ func verifyAnonActiveDescInvariants(t *treeStore, st *SemanticTree, axRoot *plat
 			}
 			continue
 		}
-		expectedAnonTargets[targetID] = struct{}{}
+		expectedADAnon[targetID] = struct{}{}
 		alias := st.anonAXIDByNode[targetID]
 		if alias == "" || sn.activeDescendantID != alias {
 			return mismatchf("exported host %d activeDescendantID=%q, want anon alias %q for target %d", nid, sn.activeDescendantID, alias, targetID)
 		}
 	}
 
-	if len(st.anonAXIDByNode) != len(expectedAnonTargets) {
-		return mismatchf("anonAXIDByNode len=%d, want exact exported-referenced anon target count=%d", len(st.anonAXIDByNode), len(expectedAnonTargets))
-	}
-	for nid, alias := range st.anonAXIDByNode {
-		if _, ok := expectedAnonTargets[nid]; !ok {
-			return mismatchf("ghost anonAXIDByNode entry for node %d (%q)", nid, alias)
+	expectedRelAnon := make(map[NodeID]struct{})
+	for nid, sn := range exported {
+		rn := t.arena.resolve(nid)
+		if rn == nil || rn.cold == nil || rn.cold.semantics == nil {
+			continue
 		}
-		if !strings.HasPrefix(alias, anonActiveDescPrefix) {
-			return mismatchf("anonAXIDByNode[%d] = %q lacks prefix %q", nid, alias, anonActiveDescPrefix)
-		}
-		sn := exported[nid]
-		if sn == nil {
-			return mismatchf("anonAXIDByNode[%d] missing from exported SemNode tree", nid)
-		}
-		if sn.id != "" {
-			return mismatchf("anonAXIDByNode[%d] must remain anonymous on SemNode (SemNode.ID=%q)", nid, sn.id)
+		if err := checkHostExternalRelations(t, st, exported, nid, sn, rn, expectedADAnon, expectedRelAnon); err != nil {
+			return err
 		}
 	}
-
+	if err := verifyAnonAliasMap(st, exported, expectedADAnon, expectedRelAnon); err != nil {
+		return err
+	}
 	if axEnabled && axRoot != nil {
 		if err := verifyAXIDUniquenessAndAnonTargets(st.root, axRoot, st.anonAXIDByNode); err != nil {
 			return err
@@ -2940,6 +3028,12 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	if !slices.Equal(mr.inlineSemantics, rr.inlineSemantics) {
 		return mismatchf("%s semNode inlineSemantics mismatch", path)
 	}
+	if !slices.Equal(mr.labelledByIDs, rr.labelledByIDs) {
+		return mismatchf("%s semNode labelledByIDs mismatch", path)
+	}
+	if !slices.Equal(mr.describedByIDs, rr.describedByIDs) {
+		return mismatchf("%s semNode describedByIDs mismatch", path)
+	}
 	return nil
 }
 
@@ -3001,7 +3095,9 @@ func compareAXNodeFields(path string, m, r *platform.AXNode) error {
 		m.Required != r.Required || m.Invalid != r.Invalid || m.Editable != r.Editable ||
 		m.Multiline != r.Multiline || m.HighlightableSuggestion != r.HighlightableSuggestion ||
 		m.LiveAtomic != r.LiveAtomic || m.Level != r.Level || m.GridView != r.GridView ||
-		m.Multiselectable != r.Multiselectable {
+		m.Multiselectable != r.Multiselectable ||
+		m.LabelFromRelation != r.LabelFromRelation ||
+		m.DescFromRelation != r.DescFromRelation {
 		return mismatchf("%s axNode state mismatch", path)
 	}
 	if !equalFloat64Ptr(m.Min, r.Min) || !equalFloat64Ptr(m.Max, r.Max) ||
@@ -3009,7 +3105,9 @@ func compareAXNodeFields(path string, m, r *platform.AXNode) error {
 		!equalIntPtr(m.Index, r.Index) || !equalIntPtr(m.Count, r.Count) ||
 		!equalIntPtr(m.RowCount, r.RowCount) || !equalIntPtr(m.ColumnCount, r.ColumnCount) ||
 		!equalIntPtr(m.RowIndex, r.RowIndex) || !equalIntPtr(m.ColumnIndex, r.ColumnIndex) ||
-		!slices.Equal(m.Actions, r.Actions) {
+		!slices.Equal(m.Actions, r.Actions) ||
+		!slices.Equal(m.LabelledByIDs, r.LabelledByIDs) ||
+		!slices.Equal(m.DescribedByIDs, r.DescribedByIDs) {
 		return mismatchf("%s axNode ptr/actions mismatch", path)
 	}
 	return nil

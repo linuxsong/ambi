@@ -1128,6 +1128,9 @@ func (w *Window) scrollCmdAffectsContainer(t *treeStore, cmd scrollCommand, cont
 	if t == nil || !containerID.Valid() || cmd.kind == 0 || cmd.kind == scrollCmdFlash {
 		return false
 	}
+	if cmd.kind == scrollCmdRevealEditableCaret {
+		return cmd.targetNodeID == containerID
+	}
 	if isIntoViewCmdKind(cmd.kind) {
 		var raw *RenderNode
 		if cmd.targetRef != nil {
@@ -1740,6 +1743,10 @@ func (p *framePipeline) processEditableCaretReveals(root *RenderNode, st *presen
 		st.revealTx.touched = append(st.revealTx.touched, i)
 		n := p.resolveScrollCmdNode(st.scrollBatch.cmds[i].targetNodeID)
 		if n == nil || !editableMultiLineScrollEligible(n) || n.flags&(flagDead|flagHidden|flagScrollable) != flagScrollable {
+			st.scrollBatch.markDroppedReveal(i)
+			continue
+		}
+		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), st.scrollBatch.cmds[i], n) {
 			st.scrollBatch.markDroppedReveal(i)
 			continue
 		}

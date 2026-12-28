@@ -2003,6 +2003,175 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 			t.Fatalf("ultra-short monotonic top-align failed: y0=%v y1=%v y2=%v", y0, y1, y2)
 		}
 	})
+
+	t.Run("scrollbar_press_preinterrupt_cancels_pending_caret_reveal", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(80))
+		ctrl := NewScrollController()
+		extraDirty := NewState(0)
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			_ = extraDirty.Get(cx)
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(4, 4),
+				ScrollController: ctrl,
+			}).ID("sb_ed").Style(NewStyle().Width(220).Height(120).ScrollbarVisibility(ScrollbarVisibilityVisible).Build())
+		}), nil, 280, 180, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("sb_ed")
+		hc.Focus(uint64(edID))
+		st.SetSelection(CollapsedSelection(0))
+		scrollCtrlTo(hc, ctrl, Point{Y: 200})
+		if ctrl.Offset().Y != 200 {
+			t.Fatalf("setup scroll offset = %v, want 200", ctrl.Offset().Y)
+		}
+
+		findVertAxis := func() presentedScrollbarAxis {
+			for _, ax := range hc.win.pipeline.render.presentedScrollbars().axes {
+				if ax.nodeID == edID && ax.axis == scrollbarVertical {
+					return ax
+				}
+			}
+			t.Fatalf("missing presented vertical scrollbar for editable %d", edID)
+			return presentedScrollbarAxis{}
+		}
+
+		// Case 1: Only scrollCmdRevealEditableCaret queued (no other logical dirty).
+		// Pressing the Thumb must tombstone the pending reveal in interruptScrollForNode
+		// so pre-flush is unnecessary and drag starts at exact offset 200.
+		if hc.win.scrollCmdAffectsContainer(hc.win.pipeline.tree, scrollCommand{kind: scrollCmdRevealEditableCaret, targetNodeID: edID}, edID+9999) {
+			t.Fatal("scrollCmdAffectsContainer must not match reveal targeting a different container")
+		}
+		ax := findVertAxis()
+		thumbPt := Point{X: ax.winThumbRect.X + ax.winThumbRect.Width/2, Y: ax.winThumbRect.Y + ax.winThumbRect.Height/2}
+		hc.win.enqueueRevealEditableCaret(edID)
+		sendEditMouseDown(hc, thumbPt, ModifierNone, 1)
+		if !hc.win.scroll.drag.active() || hc.win.scroll.drag.target.nodeID != edID {
+			t.Fatalf("thumb press did not start scrollbar drag: %+v", hc.win.scroll.drag)
+		}
+		if ctrl.Offset().Y != 200 || hc.win.scroll.drag.startOffset != 200 {
+			t.Fatalf("pending caret reveal was not cancelled on thumb press: off=%v startOffset=%v",
+				ctrl.Offset().Y, hc.win.scroll.drag.startOffset)
+		}
+		sendEditMouseUp(hc, thumbPt)
+		hc.Settle()
+		if ctrl.Offset().Y != 200 {
+			t.Fatalf("offset drifted after thumb release: %v", ctrl.Offset().Y)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 2: Queued Reveal + extra logical dirty forcing discrete pre-flush on Thumb press.
+		ax = findVertAxis()
+		thumbPt = Point{X: ax.winThumbRect.X + ax.winThumbRect.Width/2, Y: ax.winThumbRect.Y + ax.winThumbRect.Height/2}
+		hc.win.enqueueRevealEditableCaret(edID)
+		extraDirty.Set(1)
+		sendEditMouseDown(hc, thumbPt, ModifierNone, 1)
+		if !hc.win.scroll.drag.active() || ctrl.Offset().Y != 200 || hc.win.scroll.drag.startOffset != 200 {
+			t.Fatalf("pre-flush thumb press leaked caret reveal: active=%v off=%v startOffset=%v",
+				hc.win.scroll.drag.active(), ctrl.Offset().Y, hc.win.scroll.drag.startOffset)
+		}
+		sendEditMouseUp(hc, thumbPt)
+		hc.Settle()
+		if ctrl.Offset().Y != 200 {
+			t.Fatalf("offset drifted after pre-flush thumb release: %v", ctrl.Offset().Y)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 3: Queued Reveal + extra logical dirty forcing discrete pre-flush on lower Track press.
+		// Track press must page DOWN from 200 (> 200), not snap back to 0 first.
+		ax = findVertAxis()
+		trackPt := Point{X: ax.winHitRect.X + ax.winHitRect.Width/2, Y: ax.winHitRect.Y + ax.winHitRect.Height - 2}
+		if ax.winThumbRect.Contains(trackPt) {
+			t.Fatalf("track point %+v unexpectedly inside thumb %+v", trackPt, ax.winThumbRect)
+		}
+		hc.win.enqueueRevealEditableCaret(edID)
+		extraDirty.Set(2)
+		sendEditMouseDown(hc, trackPt, ModifierNone, 1)
+		if ctrl.Offset().Y <= 200 {
+			t.Fatalf("lower track press paged from wrong offset (reveal leaked): off=%v, want > 200", ctrl.Offset().Y)
+		}
+		sendEditMouseUp(hc, trackPt)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("scrollbar_thumb_drag_drops_caret_reveal_until_release", func(t *testing.T) {
+		st := NewTextFieldState(makeNumberedLines(80))
+		ctrl := NewScrollController()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(4, 4),
+				ScrollController: ctrl,
+			}).ID("sb_drag_ed").Style(NewStyle().Width(220).Height(120).ScrollbarVisibility(ScrollbarVisibilityVisible).Build())
+		}), nil, 280, 180, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("sb_drag_ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		hc.Focus(uint64(edID))
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+
+		var ax presentedScrollbarAxis
+		found := false
+		for _, a := range hc.win.pipeline.render.presentedScrollbars().axes {
+			if a.nodeID == edID && a.axis == scrollbarVertical {
+				ax = a
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing presented vertical scrollbar for editable %d", edID)
+		}
+		_, geom, ok := liveScrollbarAxisGeom(hc.win.pipeline.tree, edID, scrollbarVertical, true)
+		if !ok || geom.trackSpan <= 0 {
+			t.Fatalf("expected live vertical scrollbar geom, got ok=%v geom=%+v", ok, geom)
+		}
+		sc := edNode.scrollCold()
+		thumbStart := Point{X: ax.winThumbRect.X + ax.winThumbRect.Width/2, Y: ax.winThumbRect.Y + ax.winThumbRect.Height/2}
+		dragDeltaY := float32(200) * geom.trackSpan / (sc.max.Y - sc.min.Y)
+		dragTarget := Point{X: thumbStart.X, Y: thumbStart.Y + dragDeltaY}
+
+		sendEditMouseDown(hc, thumbStart, ModifierNone, 1)
+		sendEditMouseMove(hc, dragTarget)
+		if !hc.win.scroll.drag.active() || hc.win.scroll.drag.target.nodeID != edID {
+			t.Fatalf("expected active scrollbar thumb drag, got %+v", hc.win.scroll.drag)
+		}
+		draggedY := ctrl.Offset().Y
+		if math.Abs(float64(draggedY-200)) > 0.5 {
+			t.Fatalf("thumb drag reached %v, want ~200", draggedY)
+		}
+
+		// While thumb drag stays held, typing and moving caret near offset 0 enqueue
+		// scrollCmdRevealEditableCaret; Frame() must drop them without snapping back.
+		hc.SendText("X")
+		hc.win.sendKey(KeyEvent{Key: KeyRight})
+		hc.Frame()
+		if !hc.win.scroll.drag.active() {
+			t.Fatal("typing during scrollbar drag unexpectedly terminated drag")
+		}
+		if ctrl.Offset().Y != draggedY {
+			t.Fatalf("caret reveal snapped scroll during active thumb drag: got %v want %v", ctrl.Offset().Y, draggedY)
+		}
+
+		// Releasing thumb must keep draggedY (dropped reveals never replay on release) and pass incremental oracle.
+		sendEditMouseUp(hc, dragTarget)
+		hc.Settle()
+		if ctrl.Offset().Y != draggedY {
+			t.Fatalf("dropped caret reveal replayed after thumb release: got %v want %v", ctrl.Offset().Y, draggedY)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {

@@ -20,14 +20,27 @@ const (
 	editableSelectParagraph
 )
 
+type editableClickLayoutIdentity struct {
+	scale      float32
+	multiLine  bool
+	rtl        bool
+	textAlign  Align
+	fontSize   float32
+	lineHeight float32
+	weight     Weight
+	lang       langID
+	family     familyID
+}
+
 type editableClickRecord struct {
 	pointerID    PointerID
 	pointerType  PointerType
 	targetID     NodeID
 	state        *TextFieldState
-	textRev      uint64 // invalidates multi-click across programmatic SetText/Replace
-	targetBounds Rect   // content rect in window coords; invalidates across ancestor scroll/relayout/resize
-	targetScroll Point  // own vertical scroll offset (multi-line) or single-line visual X offset
+	textRev      uint64                      // invalidates multi-click across programmatic SetText/Replace
+	targetBounds Rect                        // content rect in window coords; invalidates across ancestor scroll/relayout/resize
+	targetScroll Point                       // own vertical scroll offset (multi-line) or single-line visual X offset
+	layout       editableClickLayoutIdentity // invalidates across mode/align/dir/font/lineHeight/DPI changes
 	pos          Point
 	at           time.Time
 	count        int
@@ -75,28 +88,40 @@ func (r *inputRouter) findEditablePointerTarget(chain []NodeID) *RenderNode {
 	return nil
 }
 
-func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState) (bounds Rect, scrollOff Point) {
+func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState) (bounds Rect, scrollOff Point, layout editableClickLayoutIdentity) {
 	_, localContentRect, _ := editablePaddingAndContentRect(target)
 	bounds = shiftRectToWindowCoords(t, target, localContentRect)
 	ec := target.editableCold()
-	if ec.effectiveMultiLine() {
+	scale := normalizeScale(t.presentedScale)
+	multi := ec.effectiveMultiLine()
+	layout = editableClickLayoutIdentity{
+		scale:      scale,
+		multiLine:  multi,
+		rtl:        target.effectiveLayoutDir() == LayoutDirectionRightToLeft,
+		textAlign:  ec.textAlign,
+		fontSize:   ec.fontSize,
+		lineHeight: ec.lineHeight,
+		weight:     ec.weight,
+		lang:       ec.lang,
+		family:     ec.family,
+	}
+	if multi {
 		if sc := target.scrollCold(); sc != nil {
 			scrollOff = sc.offset
 		}
-		return bounds, scrollOff
+		return bounds, scrollOff, layout
 	}
 	if ec.para != nil && len(ec.para.Lines) > 0 && ec.layoutTextRev == state.textRev {
 		focused := target.flags&flagHasFocus != 0 && r.win.active
-		scale := normalizeScale(t.presentedScale)
 		scrollOff.X = singleLineOriginX(&ec.para.Lines[0], bounds, scale, ec.textAlign, focused, ec.committedScrollX) - bounds.X
 	} else {
 		scrollOff.X = -ec.committedScrollX
 	}
-	return bounds, scrollOff
+	return bounds, scrollOff, layout
 }
 
 func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
-	bounds, scrollOff := r.editableClickGeom(t, target, state)
+	bounds, scrollOff, layout := r.editableClickGeom(t, target, state)
 	now := r.eventNow()
 	prev := r.editable.lastClick
 	sameTarget := prev.count > 0 &&
@@ -106,7 +131,8 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 		prev.state == state &&
 		prev.textRev == state.textRev &&
 		prev.targetBounds == bounds &&
-		prev.targetScroll == scrollOff
+		prev.targetScroll == scrollOff &&
+		prev.layout == layout
 	clicks := 1
 	if rawClicks > 1 {
 		if sameTarget {
@@ -126,6 +152,7 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 		textRev:      state.textRev,
 		targetBounds: bounds,
 		targetScroll: scrollOff,
+		layout:       layout,
 		pos:          ev.Position,
 		at:           now,
 		count:        clicks,
@@ -308,6 +335,10 @@ func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
 	// disarming edge auto-scroll.
 	if !n.editableCold().effectiveMultiLine() {
 		r.disarmEditableEdgeScrollTimer()
+		if r.editable.drag.mode == editableSelectParagraph {
+			r.editable.drag.anchorStart = 0
+			r.editable.drag.anchorEnd = len(n.editableCold().state.text)
+		}
 		return
 	}
 	if _, _, ok := editableScrollablePadBox(t, n); !ok {

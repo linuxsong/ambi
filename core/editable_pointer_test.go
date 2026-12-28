@@ -596,8 +596,53 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		eID, _ := hcEmpty.win.pipeline.tree.lookupByID("empty_sl")
 		eNode := hcEmpty.win.pipeline.tree.arena.resolve(eID)
 		stEmpty.SetText("stale-unsettled")
-		if _, off := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty); off.X != -eNode.editableCold().committedScrollX {
+		if _, off, _ := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty); off.X != -eNode.editableCold().committedScrollX {
 			t.Fatalf("stale single-line editableClickGeom scrollX=%v, want %v", off.X, -eNode.editableCold().committedScrollX)
+		}
+
+		// 4. Same-bounds TextAlign change (Start -> End) and MultiLine -> SingleLine switch
+		// both change layout identity and must block multi-click at the same coordinate.
+		stLayout := NewTextFieldState("hello world\nsecond line")
+		alignSt := NewState(Start)
+		multiSt := NewState(true)
+		hcLayout := newManualClockEditableHC(Func(func(cx *Cx) Element {
+			lim := SingleLine()
+			if multiSt.Get(cx) {
+				lim = MultiLine(2, 3)
+			}
+			return EditableText(EditableTextSpec{
+				State:      stLayout,
+				LineLimits: lim,
+			}).ID("layout_ed").Style(NewStyle().Width(220).Height(56).Padding(4).TextAlign(alignSt.Get(cx)).Build())
+		}), 280, 100, 1)
+		defer hcLayout.Close()
+		lID, _ := hcLayout.win.pipeline.tree.lookupByID("layout_ed")
+		lNode := hcLayout.win.pipeline.tree.arena.resolve(lID)
+		hcLayout.Focus(uint64(lID))
+		hcLayout.Settle()
+		wbL, _ := nodeWindowBounds(hcLayout.win.pipeline.tree, lNode)
+		ptL := Point{X: wbL.X + 24, Y: wbL.Y + 14}
+		sendEditMouseDown(hcLayout, ptL, ModifierNone, 1)
+		sendEditMouseUp(hcLayout, ptL)
+		alignSt.Set(End)
+		hcLayout.Settle()
+		hcLayout.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hcLayout, ptL, ModifierNone, 2)
+		sendEditMouseUp(hcLayout, ptL)
+		if !stLayout.PeekSelection().Collapsed() {
+			t.Fatalf("same-bounds TextAlign Start->End must block multi-click escalation, got %+v", stLayout.PeekSelection())
+		}
+		multiSt.Set(false)
+		hcLayout.Settle()
+		hcLayout.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hcLayout, ptL, ModifierNone, 2)
+		sendEditMouseUp(hcLayout, ptL)
+		if !stLayout.PeekSelection().Collapsed() {
+			t.Fatalf("same-bounds MultiLine->SingleLine must block multi-click escalation, got %+v", stLayout.PeekSelection())
+		}
+		hcLayout.Settle()
+		if err := hcLayout.VerifyIncremental(); err != nil {
+			t.Fatal(err)
 		}
 		hcRTL.Settle()
 		if err := hcRTL.VerifyIncremental(); err != nil {
@@ -1391,6 +1436,42 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		}
 		sendEditMouseUp(hc, belowPt)
 		multiMode.Set(true)
+		hc.Settle()
+
+		// D2. Live switch multi-line -> single-line during triple-click paragraph drag:
+		// retireEditableOnCommit disarms edge scroll AND re-anchors to full single-line [0, len(text)]
+		// so subsequent Move never inherits a stale multi-line sub-paragraph anchor.
+		st.SetText("para1\npara2\npara3\n")
+		hc.Settle()
+		para2Pt := Point{X: pt1.X + 8, Y: pt1.Y + 20}
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, para2Pt, ModifierNone, 1)
+		sendEditMouseUp(hc, para2Pt)
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, para2Pt, ModifierNone, 2)
+		sendEditMouseUp(hc, para2Pt)
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, para2Pt, ModifierNone, 3)
+		if hc.win.input.editable.drag.mode != editableSelectParagraph || hc.win.input.editable.drag.anchorStart == 0 {
+			t.Fatalf("expected multi-line paragraph drag on 2nd paragraph, got mode=%d anchor=[%d,%d]",
+				hc.win.input.editable.drag.mode, hc.win.input.editable.drag.anchorStart, hc.win.input.editable.drag.anchorEnd)
+		}
+		multiMode.Set(false)
+		hc.Settle()
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("triple-click paragraph drag must remain active on multi->single switch")
+		}
+		if hc.win.input.editable.drag.anchorStart != 0 || hc.win.input.editable.drag.anchorEnd != len(st.PeekText()) {
+			t.Fatalf("multi->single paragraph drag anchor not rebased to [0,%d]: got [%d,%d]",
+				len(st.PeekText()), hc.win.input.editable.drag.anchorStart, hc.win.input.editable.drag.anchorEnd)
+		}
+		sendEditMouseMove(hc, pt1)
+		if sel := st.PeekSelection(); sel != (TextSelection{Anchor: 0, Focus: len(st.PeekText())}) {
+			t.Fatalf("Move after multi->single paragraph drag got %+v, want full single-line [0,%d]", sel, len(st.PeekText()))
+		}
+		sendEditMouseUp(hc, pt1)
+		multiMode.Set(true)
+		st.SetText("alpha beta\n" + makeNumberedLines(25))
 		hc.Settle()
 
 		// E. Move OnSelectionChange unmounts node via Frame() -> stops drag cleanly.

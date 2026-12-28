@@ -2487,15 +2487,70 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 }
 
 func TestEditableUAX29WordNavigationAndDelete(t *testing.T) {
+	// Independent hardcoded UAX #29 (UCD 18.0.0) literal oracle (never self-tested via text.NextWordEnd/PrevWordStart).
 	samples := []struct {
-		name string
-		text string
+		name        string
+		text        string
+		start       int
+		wantNext    int
+		wantPrev    int
+		wantDelFwd  string
+		wantDelBack string
 	}{
-		{"contraction", "don't stop"},
-		{"decimal", "pi 3.14 end"},
-		{"cjk", "你好世界 hello"},
-		{"emoji_zwj", "a 👨‍👩‍👧‍👦 b"},
-		{"combining", "cafe\u0301 test"},
+		{
+			name:        "contraction",
+			text:        "don't stop",
+			start:       0,
+			wantNext:    5,
+			wantPrev:    0,
+			wantDelFwd:  " stop",
+			wantDelBack: "don't ",
+		},
+		{
+			name:        "decimal",
+			text:        "3.14 end",
+			start:       0,
+			wantNext:    4,
+			wantPrev:    0,
+			wantDelFwd:  " end",
+			wantDelBack: "3.14 ",
+		},
+		{
+			name:        "decimal_across_space",
+			text:        "pi 3.14 end",
+			start:       2,
+			wantNext:    7,
+			wantPrev:    3,
+			wantDelFwd:  "pi end",
+			wantDelBack: "pi 3.14 ",
+		},
+		{
+			name:        "cjk",
+			text:        "你好世界 hello",
+			start:       0,
+			wantNext:    3,
+			wantPrev:    0,
+			wantDelFwd:  "好世界 hello",
+			wantDelBack: "你好世界 ",
+		},
+		{
+			name:        "emoji_zwj",
+			text:        "👨‍👩‍👧‍👦 ok",
+			start:       0,
+			wantNext:    25,
+			wantPrev:    0,
+			wantDelFwd:  " ok",
+			wantDelBack: "👨‍👩‍👧‍👦 ",
+		},
+		{
+			name:        "combining",
+			text:        "cafe\u0301 test",
+			start:       0,
+			wantNext:    6,
+			wantPrev:    0,
+			wantDelFwd:  " test",
+			wantDelBack: "cafe\u0301 ",
+		},
 	}
 	for _, tc := range samples {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2510,47 +2565,44 @@ func TestEditableUAX29WordNavigationAndDelete(t *testing.T) {
 
 			edID, _ := hc.win.pipeline.tree.lookupByID("w")
 			hc.Focus(uint64(edID))
-			st.SetSelection(CollapsedSelection(0))
+			st.SetSelection(CollapsedSelection(tc.start))
 			hc.Settle()
 
-			// Forward Opt+Right (darwin) & Ctrl+Right (linux) match text.NextWordEnd exactly.
-			wantNext := text.NextWordEnd(tc.text, 0)
+			// Forward Opt+Right (darwin) matches independent UAX #29 word end byte offset.
 			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyRight, Modifiers: ModifierAlt}, "darwin") {
 				t.Fatal("darwin Opt+Right not handled")
 			}
-			if got := st.PeekSelection().Focus; got != wantNext {
-				t.Fatalf("%s Opt+Right = %d, want NextWordEnd %d", tc.name, got, wantNext)
+			if got := st.PeekSelection().Focus; got != tc.wantNext {
+				t.Fatalf("%s Opt+Right = %d, want %d", tc.name, got, tc.wantNext)
 			}
 
-			// Backward Ctrl+Left (linux) matches text.PrevWordStart exactly.
-			wantPrev := text.PrevWordStart(tc.text, wantNext)
+			// Backward Ctrl+Left (linux) matches independent UAX #29 word start byte offset.
 			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyLeft, Modifiers: ModifierControl}, "linux") {
 				t.Fatal("linux Ctrl+Left not handled")
 			}
-			if got := st.PeekSelection().Focus; got != wantPrev {
-				t.Fatalf("%s Ctrl+Left = %d, want PrevWordStart %d", tc.name, got, wantPrev)
+			if got := st.PeekSelection().Focus; got != tc.wantPrev {
+				t.Fatalf("%s Ctrl+Left = %d, want %d", tc.name, got, tc.wantPrev)
 			}
 
-			// Forward word delete (Opt+Delete) matches NextWordEnd slice removal.
-			st.SetSelection(CollapsedSelection(0))
+			// Forward word delete (Opt+Delete) from tc.start produces exact literal text.
+			st.SetSelection(CollapsedSelection(tc.start))
 			hc.Settle()
 			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyDelete, Modifiers: ModifierAlt}, "darwin") {
 				t.Fatal("darwin Opt+Delete not handled")
 			}
-			if got := st.PeekText(); got != tc.text[wantNext:] {
-				t.Fatalf("%s Opt+Delete = %q, want %q", tc.name, got, tc.text[wantNext:])
+			if got := st.PeekText(); got != tc.wantDelFwd {
+				t.Fatalf("%s Opt+Delete = %q, want %q", tc.name, got, tc.wantDelFwd)
 			}
 
-			// Backward word delete (Ctrl+Backspace) from end matches PrevWordStart.
+			// Backward word delete (Ctrl+Backspace) from end produces exact literal text.
 			st.SetText(tc.text)
 			st.SetSelection(CollapsedSelection(len(tc.text)))
 			hc.Settle()
-			wantTailPrev := text.PrevWordStart(tc.text, len(tc.text))
 			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyBackspace, Modifiers: ModifierControl}, "linux") {
 				t.Fatal("linux Ctrl+Backspace not handled")
 			}
-			if got := st.PeekText(); got != tc.text[:wantTailPrev] {
-				t.Fatalf("%s Ctrl+Backspace = %q, want %q", tc.name, got, tc.text[:wantTailPrev])
+			if got := st.PeekText(); got != tc.wantDelBack {
+				t.Fatalf("%s Ctrl+Backspace = %q, want %q", tc.name, got, tc.wantDelBack)
 			}
 		})
 	}

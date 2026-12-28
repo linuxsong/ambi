@@ -46,6 +46,11 @@ func sendEditMouseUp(hc *headlessCore, pos Point) {
 	})
 }
 
+func scrollCtrlTo(hc *headlessCore, ctrl *ScrollController, pt Point) {
+	ctrl.ScrollTo(&Cx{app: hc.win.app, win: hc.win}, pt, ScrollOptions{})
+	hc.Settle()
+}
+
 func newManualClockEditableHC(root Element, w, h, scale float32) *headlessCore {
 	return newHeadlessCore(corebridge.HeadlessConfig{
 		Root:                 root,
@@ -1173,12 +1178,13 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		if hc.win.input.editable.drag.active {
 			t.Fatal("handleSingleButtonCancel must stop editable drag")
 		}
-		// G3. abortDragOnMovePanic before sessIdx < 0.
+		// G3. abortDragOnMovePanic before sessIdx < 0 resets drag and lastClick symmetrically with begin/tick unwind.
 		sendEditMouseDown(hc, pt1, ModifierNone, 0)
 		hc.win.input.pointers = hc.win.input.pointers[:0]
 		hc.win.input.abortDragOnMovePanic(MousePointerID, PointerMouse)
-		if hc.win.input.editable.drag.active {
-			t.Fatal("abortDragOnMovePanic must stop editable drag even when session missing")
+		if hc.win.input.editable.drag.active || hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("abortDragOnMovePanic must reset editable drag & lastClick even when session missing: active=%v clicks=%d",
+				hc.win.input.editable.drag.active, hc.win.input.editable.lastClick.count)
 		}
 		// G4. retireForFlushAbort resets editable interaction.
 		sendEditMouseDown(hc, pt1, ModifierNone, 0)
@@ -1194,15 +1200,15 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		hc.win.onEditableEdgeScrollTick() // inactive drag -> resolveLiveEditableForDrag returns nil
 		sendEditMouseDown(hc, pt1, ModifierNone, 0)
 		hc.win.onEditableEdgeScrollTick() // lastPos inside viewport -> dir == 0 -> disarms
-		// Non-scrollable node guard inside onEditableEdgeScrollTick & syncEditableEdgeScrollTimer + editableWindowPadBox hidden guard.
+		// Non-scrollable node guard inside onEditableEdgeScrollTick & syncEditableEdgeScrollTimer + editableVisiblePadBox hidden guard.
 		edNode := hc.win.pipeline.tree.arena.resolve(edID)
 		origFlags := edNode.flags
 		edNode.flags &^= flagScrollable
 		hc.win.onEditableEdgeScrollTick()
 		hc.win.input.syncEditableEdgeScrollTimer(edNode, belowPt)
 		edNode.flags |= flagHidden
-		if _, ok := editableWindowPadBox(hc.win.pipeline.tree, edNode); ok {
-			t.Fatal("hidden node editableWindowPadBox must return ok=false")
+		if _, _, _, ok := editableVisiblePadBox(hc.win.pipeline.tree, edNode); ok {
+			t.Fatal("hidden node editableVisiblePadBox must return ok=false")
 		}
 		hc.win.input.beginEditablePointerGesture(edNode, PointerEvent{Position: pt1}, 0)
 		edNode.flags = origFlags
@@ -1226,6 +1232,416 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		if hc.win.input.editable.lastClick.count != 0 {
 			t.Fatal("retireEditableOnCommit must clear lastClick when node unmounts")
 		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("outer_scrollview_clip_nested_and_clip_empty_recovery", func(t *testing.T) {
+		// Anchor 1: Small outer ScrollView (H=100) clipping a tall scrollable multi-line EditableText (H=500, 60 lines).
+		caretWinY := func(t *testing.T, tr *treeStore, n *RenderNode, offset int, aff text.Affinity) (float32, float32) {
+			t.Helper()
+			ec := n.editableCold()
+			localPadBox, localContentRect, pad := editablePaddingAndContentRect(n)
+			winPadBox := shiftRectToWindowCoords(tr, n, localPadBox)
+			scale := normalizeScale(tr.presentedScale)
+			var scrollY float32
+			if sc := n.scrollCold(); sc != nil {
+				scrollY = sc.presentedScrollShift(scale).Y
+			}
+			textOriginY := winPadBox.Y + pad[0] - scrollY
+			shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
+			_, cyPx := ec.blocks.Caret(offset, aff, shiftFn)
+			return textOriginY + cyPx/scale, ec.blocks.LineHeight() / scale
+		}
+
+		// 1A: Single outer ScrollView vertical clip + overshoot clamp + at-bottom clipped guard + clip-empty & scroll-back recovery + topClipped upward drag.
+		st := NewTextFieldState(makeNumberedLines(60))
+		edCtrl := NewScrollController()
+		outerCtrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Column(
+				Div().Style(NewStyle().Width(20).Height(20).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: outerCtrl,
+					Child: Column(
+						Div().Style(NewStyle().Width(220).Height(80).Build()),
+						EditableText(EditableTextSpec{
+							State:            st,
+							LineLimits:       MultiLine(2, 60),
+							ScrollController: edCtrl,
+						}).ID("ed").Style(NewStyle().Width(220).Height(500).Padding(4).Build()),
+						Div().Style(NewStyle().Width(220).Height(400).Build()),
+					),
+				}).ID("outer").Style(NewStyle().Width(240).Height(100).Build()),
+			)
+		}), 300, 200, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		// Focus ed first so pointer down does not enqueue RevealFocus and move outer ScrollView away from Y=80.
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		// Scroll outer down by 80px programmatically (without clicking outside) so EditableText stays focused and bottom-clipped.
+		scrollCtrlTo(hc, outerCtrl, Point{Y: 80})
+
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		vis, topClip, botClip, ok := editableVisiblePadBox(hc.win.pipeline.tree, edNode)
+		if !ok || topClip || !botClip || vis.Height < 90 || vis.Height > 105 {
+			t.Fatalf("expected bottom-clipped visPadBox ~100px, got vis=%+v topClip=%v botClip=%v ok=%v", vis, topClip, botClip, ok)
+		}
+		visBottom := vis.Y + vis.Height
+		insidePt := Point{X: vis.X + 16, Y: vis.Y + 12}
+
+		// Pointer 1px past visible bottom (still well inside full 500px padBox) must arm timer and scroll editor!
+		sendEditMouseDown(hc, insidePt, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: visBottom + 1})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("dragging 1px past outer ScrollView visible bottom must arm edge scroll timer")
+		}
+		hc.Advance(40 * time.Millisecond)
+		hc.Frame()
+		if edCtrl.Offset().Y <= 0 {
+			t.Fatalf("edge scroll did not scroll bottom-clipped editable: offset=%v", edCtrl.Offset().Y)
+		}
+
+		// Large overshoot (+150px, still inside 500px full padBox): selection must clamp strictly to visible bottom line!
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: visBottom + 150})
+		selAtMove := st.PeekSelection()
+		cy, lineH := caretWinY(t, hc.win.pipeline.tree, edNode, selAtMove.Focus, st.affinity)
+		if cy > visBottom+0.5 || selAtMove.Focus >= len(st.PeekText()) {
+			t.Fatalf("clipped overshoot leaked selection below visible bottom: focus=%d len=%d caretY=%v visBottom=%v",
+				selAtMove.Focus, len(st.PeekText()), cy, visBottom)
+		}
+		// Advance ticks: selection advances smoothly while staying inside visible clip even after hitting edCtrl.Info().Max.Y!
+		for range 160 {
+			hc.Advance(20 * time.Millisecond)
+		}
+		hc.Frame()
+		if !edCtrl.Info().AtBottom() {
+			t.Fatalf("expected clipped editable to reach bottom, got %+v", edCtrl.Info())
+		}
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: visBottom + 150})
+		selAtBottom := st.PeekSelection()
+		cyBottom, _ := caretWinY(t, hc.win.pipeline.tree, edNode, selAtBottom.Focus, st.affinity)
+		if cyBottom > visBottom+0.5 || selAtBottom.Focus >= len(st.PeekText()) {
+			t.Fatalf("bottom-clipped editable at max.Y must NOT penetrate outer clip to len(text): focus=%d len=%d caretY=%v visBottom=%v bounds=%+v edInfo=%+v",
+				selAtBottom.Focus, len(st.PeekText()), cyBottom, visBottom, edNode.bounds, edCtrl.Info())
+		}
+		if selAtBottom.Focus <= selAtMove.Focus {
+			t.Fatalf("selection did not advance as clipped editable scrolled: move=%d bottom=%d", selAtMove.Focus, selAtBottom.Focus)
+		}
+
+		// Reverse drag above visible top scrolls upward and clamps to visible top line.
+		offBeforeUp := edCtrl.Offset().Y
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: vis.Y - 20})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("dragging above visible top must arm upward edge scroll timer")
+		}
+		hc.Advance(50 * time.Millisecond)
+		hc.Frame()
+		if edCtrl.Offset().Y >= offBeforeUp {
+			t.Fatalf("upward edge scroll failed: before=%v after=%v", offBeforeUp, edCtrl.Offset().Y)
+		}
+		cyUp, _ := caretWinY(t, hc.win.pipeline.tree, edNode, st.PeekSelection().Focus, st.affinity)
+		if cyUp < vis.Y-lineH || cyUp > visBottom {
+			t.Fatalf("upward drag caret escaped visible clip: caretY=%v vis=[%v,%v]", cyUp, vis.Y, visBottom)
+		}
+
+		// Ancestor shifts intersection so editable is topClipped too: scroll outer down by 120px (top 40px of editor clipped!).
+		scrollCtrlTo(hc, outerCtrl, Point{Y: 120})
+		vis2, topClip2, botClip2, ok2 := editableVisiblePadBox(hc.win.pipeline.tree, edNode)
+		if !ok2 || !topClip2 || !botClip2 {
+			t.Fatalf("expected both topClip and botClip after outer scroll 120, got top=%v bot=%v ok=%v", topClip2, botClip2, ok2)
+		}
+		// Keep scrolling up to offset 0 while topClipped -> must NOT jump to offset 0 above clipped top edge!
+		for range 120 {
+			hc.Advance(20 * time.Millisecond)
+		}
+		hc.Frame()
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: vis2.Y - 30})
+		if st.PeekSelection().Focus == 0 {
+			t.Fatalf("topClipped editable at offset 0 must not penetrate top outer clip to byte 0: sel=%+v", st.PeekSelection())
+		}
+
+		// Vertical clip-empty: scroll outer past editor (Y=700) -> retireEditableOnCommit disarms timer, keeps drag alive, Move does NOT mutate selection!
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: vis2.Y + vis2.Height + 30})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected armed timer before clipping editor out of view")
+		}
+		scrollCtrlTo(hc, outerCtrl, Point{Y: 700})
+		if _, _, _, visOK := editableVisiblePadBox(hc.win.pipeline.tree, edNode); visOK {
+			t.Fatal("expected editor vertically clipped out of view")
+		}
+		if !hc.win.input.editable.drag.active {
+			t.Fatal("vertical clip-empty must keep drag session alive")
+		}
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("retireEditableOnCommit must immediately disarm edge timer when clipped out of view")
+		}
+		selWhileHidden := st.PeekSelection()
+		offWhileHidden := edCtrl.Offset().Y
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: vis2.Y + vis2.Height + 80})
+		hc.win.onEditableEdgeScrollTick()
+		if st.PeekSelection() != selWhileHidden || edCtrl.Offset().Y != offWhileHidden ||
+			hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("clipped-empty editor must not mutate selection, scroll, or arm timer: sel %+v->%+v off %v->%v",
+				selWhileHidden, st.PeekSelection(), offWhileHidden, edCtrl.Offset().Y)
+		}
+
+		// Scroll outer back into view (Y=80) -> dragging recovers immediately!
+		scrollCtrlTo(hc, outerCtrl, Point{Y: 80})
+		sendEditMouseMove(hc, Point{X: insidePt.X, Y: visBottom + 40})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("scrolling editor back into view must restore edge scroll timer on drag")
+		}
+		hc.Advance(40 * time.Millisecond)
+		hc.Frame()
+		if edCtrl.Offset().Y <= offWhileHidden {
+			t.Fatalf("scrolling editor back into view must resume edge auto-scroll: before=%v after=%v", offWhileHidden, edCtrl.Offset().Y)
+		}
+		sendEditMouseUp(hc, Point{X: insidePt.X, Y: visBottom + 40})
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1B: Horizontal clip-empty stops timer and prevents blind selection mutation while keeping drag alive.
+		stH := NewTextFieldState(makeNumberedLines(40))
+		edCtrlH := NewScrollController()
+		outerCtrlH := NewScrollController()
+		hcH := newManualClockEditableHC(Func(func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisHorizontal,
+				Controller: outerCtrlH,
+				Child: Row(
+					EditableText(EditableTextSpec{
+						State:            stH,
+						LineLimits:       MultiLine(2, 4),
+						ScrollController: edCtrlH,
+					}).ID("edh").Style(NewStyle().Width(120).Height(80).Build()),
+					Div().Style(NewStyle().Width(400).Height(80).Build()),
+				),
+			}).Style(NewStyle().Width(120).Height(90).Build())
+		}), 200, 140, 1)
+		defer hcH.Close()
+		edHID, _ := hcH.win.pipeline.tree.lookupByID("edh")
+		hcH.Focus(uint64(edHID))
+		hcH.Settle()
+		edHNode := hcH.win.pipeline.tree.arena.resolve(edHID)
+		visH, _, _, okH := editableVisiblePadBox(hcH.win.pipeline.tree, edHNode)
+		if !okH {
+			t.Fatal("expected horizontal editor initially visible")
+		}
+		sendEditMouseDown(hcH, Point{X: visH.X + 12, Y: visH.Y + 12}, ModifierNone, 0)
+		sendEditMouseMove(hcH, Point{X: visH.X + 12, Y: visH.Y + visH.Height + 30})
+		if !hcH.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected armed timer before horizontal clip-out")
+		}
+		scrollCtrlTo(hcH, outerCtrlH, Point{X: 250})
+		if _, _, _, stillVis := editableVisiblePadBox(hcH.win.pipeline.tree, edHNode); stillVis {
+			t.Fatal("expected horizontally scrolled-out editor to return visOK=false")
+		}
+		if !hcH.win.input.editable.drag.active || hcH.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("horizontal clip-empty must keep drag active while disarming edge timer")
+		}
+		selHBefore := stH.PeekSelection()
+		sendEditMouseMove(hcH, Point{X: visH.X + 12, Y: visH.Y + visH.Height + 80})
+		if stH.PeekSelection() != selHBefore {
+			t.Fatalf("horizontally clipped-empty editor must not mutate selection: %+v -> %+v", selHBefore, stH.PeekSelection())
+		}
+		sendEditMouseUp(hcH, Point{X: visH.X + 12, Y: visH.Y + visH.Height + 80})
+
+		// 1C: Two-level nested ScrollViews with both scrolled offsets -> intersection governs trigger and clamping.
+		stN := NewTextFieldState(makeNumberedLines(60))
+		edCtrlN := NewScrollController()
+		innerSVCtrl := NewScrollController()
+		outerSVCtrl := NewScrollController()
+		hcN := newManualClockEditableHC(Func(func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerSVCtrl,
+				Child: Column(
+					Div().Style(NewStyle().Width(220).Height(30).Build()),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: innerSVCtrl,
+						Child: Column(
+							Div().Style(NewStyle().Width(200).Height(25).Build()),
+							EditableText(EditableTextSpec{
+								State:            stN,
+								LineLimits:       MultiLine(2, 60),
+								ScrollController: edCtrlN,
+							}).ID("edn").Style(NewStyle().Width(200).Height(400).Build()),
+						),
+					}).Style(NewStyle().Width(220).Height(140).Build()),
+					Div().Style(NewStyle().Width(220).Height(200).Build()),
+				),
+			}).Style(NewStyle().Width(240).Height(110).Build())
+		}), 280, 160, 1)
+		defer hcN.Close()
+		edNID, _ := hcN.win.pipeline.tree.lookupByID("edn")
+		hcN.Focus(uint64(edNID))
+		hcN.Settle()
+		scrollCtrlTo(hcN, outerSVCtrl, Point{Y: 30})
+		scrollCtrlTo(hcN, innerSVCtrl, Point{Y: 25})
+		edNNode := hcN.win.pipeline.tree.arena.resolve(edNID)
+		visN, _, botClipN, okN := editableVisiblePadBox(hcN.win.pipeline.tree, edNNode)
+		if !okN || !botClipN || visN.Height < 105 || visN.Height > 115 {
+			t.Fatalf("nested ScrollViews expected ~110px intersection height, got vis=%+v botClip=%v ok=%v", visN, botClipN, okN)
+		}
+		visNBottom := visN.Y + visN.Height
+		sendEditMouseDown(hcN, Point{X: visN.X + 12, Y: visN.Y + 12}, ModifierNone, 0)
+		sendEditMouseMove(hcN, Point{X: visN.X + 12, Y: visNBottom + 1})
+		if !hcN.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("nested ScrollViews: dragging 1px past intersection bottom must arm timer")
+		}
+		hcN.Advance(40 * time.Millisecond)
+		hcN.Frame()
+		if edCtrlN.Offset().Y <= 0 {
+			t.Fatalf("nested ScrollViews edge scroll failed: offset=%v", edCtrlN.Offset().Y)
+		}
+		cyN, _ := caretWinY(t, hcN.win.pipeline.tree, edNNode, stN.PeekSelection().Focus, stN.affinity)
+		if cyN > visNBottom+0.5 {
+			t.Fatalf("nested ScrollViews selection penetrated intersection bottom: caretY=%v visBottom=%v", cyN, visNBottom)
+		}
+		sendEditMouseUp(hcN, Point{X: visN.X + 12, Y: visNBottom + 1})
+		if err := hcN.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("unclipped_large_overshoot_clamp_boundary_settle_nonscrollable_and_whitebox", func(t *testing.T) {
+		// Anchor 2A: Unclipped scrollable multi-line editor with pad==0 (60 lines, H=80):
+		// Throwing pointer +600px below bottom on Move must clamp strictly to first-screen visible bottom line
+		// (NEVER jumping to line 34 or len(text)), then smoothly settle to len(text) once ticks reach bottom!
+		st := NewTextFieldState(makeNumberedLines(60))
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            st,
+				LineLimits:       MultiLine(3, 4),
+				ScrollController: ctrl,
+			}).ID("ed").Style(NewStyle().Width(220).Height(80).Build())
+		}), 280, 200, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		ec := edNode.editableCold()
+		vis, topClip, botClip, ok := editableVisiblePadBox(hc.win.pipeline.tree, edNode)
+		if !ok || topClip || botClip {
+			t.Fatalf("expected unclipped visible padBox, got vis=%+v top=%v bot=%v ok=%v", vis, topClip, botClip, ok)
+		}
+		visBottom := vis.Y + vis.Height
+		scale := normalizeScale(hc.win.pipeline.tree.presentedScale)
+		lineH := ec.blocks.LineHeight() / scale
+		localPadBox, localContentRect, pad := editablePaddingAndContentRect(edNode)
+		winPadBox := shiftRectToWindowCoords(hc.win.pipeline.tree, edNode, localPadBox)
+		shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
+
+		// Down near top, then throw pointer +600px below bottom while offset.Y == 0.
+		sendEditMouseDown(hc, Point{X: vis.X + 10, Y: vis.Y + 6}, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: vis.X + 10, Y: visBottom + 600})
+		selMove := st.PeekSelection()
+		_, cyMovePx := ec.blocks.Caret(selMove.Focus, st.affinity, shiftFn)
+		cyMove := winPadBox.Y + pad[0] - edNode.scrollCold().presentedScrollShift(scale).Y + cyMovePx/scale
+		if cyMove > visBottom+0.5 || selMove.Focus > 200 {
+			t.Fatalf("unclipped +600px overshoot jumped off-screen: focus=%d caretY=%v visBottom=%v", selMove.Focus, cyMove, visBottom)
+		}
+		// Advance ticks until reaching bottom -> with pad==0 and !botClip, selection cleanly settles to len(text)!
+		for range 160 {
+			hc.Advance(20 * time.Millisecond)
+		}
+		hc.Frame()
+		if !ctrl.Info().AtBottom() || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("expected bottom reached & timer disarmed: info=%+v hasTimer=%v",
+				ctrl.Info(), hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		if st.PeekSelection().Focus != len(st.PeekText()) {
+			t.Fatalf("at unclipped bottom (pad==0), selection must settle to len(text)=%d, got %+v", len(st.PeekText()), st.PeekSelection())
+		}
+
+		// Throw pointer -600px above top while at bottom -> Move clamps to current visible top line (focus > 0),
+		// then advancing ticks to top settles cleanly to byte 0!
+		sendEditMouseMove(hc, Point{X: vis.X + 10, Y: vis.Y - 600})
+		selUpMove := st.PeekSelection()
+		if selUpMove.Focus == 0 {
+			t.Fatalf("unclipped -600px upward overshoot jumped straight to 0 before scrolling: sel=%+v", selUpMove)
+		}
+		_, cyUpPx := ec.blocks.Caret(selUpMove.Focus, st.affinity, shiftFn)
+		cyUp := winPadBox.Y + pad[0] - edNode.scrollCold().presentedScrollShift(scale).Y + cyUpPx/scale
+		if cyUp < vis.Y-lineH || cyUp > visBottom {
+			t.Fatalf("upward overshoot caret not on visible top line: caretY=%v vis=[%v,%v]", cyUp, vis.Y, visBottom)
+		}
+		for range 160 {
+			hc.Advance(20 * time.Millisecond)
+		}
+		hc.Frame()
+		if !ctrl.Info().AtTop() || st.PeekSelection().Focus != 0 {
+			t.Fatalf("at unclipped top (pad==0), selection must settle to 0: info=%+v sel=%+v", ctrl.Info(), st.PeekSelection())
+		}
+		sendEditMouseUp(hc, Point{X: vis.X + 10, Y: vis.Y - 600})
+
+		// Anchor 2B: Non-scrollable unclipped multi-line editor (3 short lines, max.Y == 0):
+		// Dragging below bottom selects len(text) directly; dragging above top selects 0 directly.
+		stShort := NewTextFieldState("line0\nline1\nline2")
+		ctrlShort := NewScrollController()
+		hcShort := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:            stShort,
+				LineLimits:       MultiLine(3, 6),
+				ScrollController: ctrlShort,
+			}).ID("short").Style(NewStyle().Width(200).Height(120).Build())
+		}), 240, 160, 1)
+		defer hcShort.Close()
+		sID, _ := hcShort.win.pipeline.tree.lookupByID("short")
+		sNode := hcShort.win.pipeline.tree.arena.resolve(sID)
+		if ctrlShort.Info().Max.Y != 0 {
+			t.Fatalf("expected non-scrollable max.Y==0, got %+v", ctrlShort.Info())
+		}
+		sb := sNode.bounds
+		sendEditMouseDown(hcShort, Point{X: sb.X + 15, Y: sb.Y + 25}, ModifierNone, 0)
+		sendEditMouseMove(hcShort, Point{X: sb.X + 15, Y: sb.Y + sb.Height + 100})
+		if stShort.PeekSelection().Focus != len(stShort.PeekText()) {
+			t.Fatalf("non-scrollable drag below must select to len(text)=%d, got %+v", len(stShort.PeekText()), stShort.PeekSelection())
+		}
+		sendEditMouseMove(hcShort, Point{X: sb.X + 15, Y: sb.Y - 100})
+		if stShort.PeekSelection().Focus != 0 {
+			t.Fatalf("non-scrollable drag above must select to 0, got %+v", stShort.PeekSelection())
+		}
+		sendEditMouseUp(hcShort, Point{X: sb.X + 15, Y: sb.Y - 100})
+
+		// Anchor 2C: editableVisiblePadBox & editableScrollablePadBox white-box boundary coverage.
+		if _, _, _, wbOK := editableVisiblePadBox(nil, edNode); wbOK {
+			t.Fatal("t == nil must return ok=false")
+		}
+		if _, _, _, wbOK := editableVisiblePadBox(hc.win.pipeline.tree, nil); wbOK {
+			t.Fatal("n == nil must return ok=false")
+		}
+		origBounds := edNode.bounds
+		edNode.bounds.Height = 0
+		if _, _, _, wbOK := editableVisiblePadBox(hc.win.pipeline.tree, edNode); wbOK {
+			t.Fatal("empty padBox (height=0) must return ok=false")
+		}
+		if _, _, scOK := editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
+			t.Fatal("empty padBox must fail editableScrollablePadBox")
+		}
+		edNode.bounds = origBounds
+		edNode.bounds.X = float32(math.Inf(1))
+		if _, _, _, wbOK := editableVisiblePadBox(hc.win.pipeline.tree, edNode); wbOK {
+			t.Fatal("+Inf bounds must return ok=false")
+		}
+		edNode.bounds.X = float32(math.NaN())
+		if _, _, _, wbOK := editableVisiblePadBox(hc.win.pipeline.tree, edNode); wbOK {
+			t.Fatal("NaN bounds must return ok=false")
+		}
+		edNode.bounds = origBounds
+		edNode.scrollCold().canScrollY = false
+		if _, _, scOK := editableScrollablePadBox(hc.win.pipeline.tree, edNode); scOK {
+			t.Fatal("canScrollY=false must fail editableScrollablePadBox")
+		}
+		edNode.scrollCold().canScrollY = true
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)
 		}

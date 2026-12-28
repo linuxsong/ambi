@@ -225,7 +225,7 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 	mode, anchorStart, anchorEnd := d.mode, d.anchorStart, d.anchorEnd
 	multi := n.editableCold().effectiveMultiLine()
 
-	if idx, aff, ok := r.editableHitOffset(t, n, ev.Position); ok {
+	if idx, aff, ok := r.editableDragHitOffset(t, n, ev.Position); ok {
 		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
 		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
 		if nextSel != state.sel {
@@ -288,9 +288,14 @@ func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
 		r.stopEditableDrag()
 		return
 	}
-	// If the live editable switched to single-line (or lost scrollability),
-	// keep drag selection alive while immediately disarming edge auto-scroll.
-	if n.flags&flagScrollable == 0 || !n.editableCold().effectiveMultiLine() {
+	// If the live editable switched to single-line, lost scrollability, or was
+	// clipped completely out of view, keep drag selection alive while immediately
+	// disarming edge auto-scroll.
+	if !n.editableCold().effectiveMultiLine() {
+		r.disarmEditableEdgeScrollTimer()
+		return
+	}
+	if _, _, ok := editableScrollablePadBox(t, n); !ok {
 		r.disarmEditableEdgeScrollTimer()
 	}
 }
@@ -308,6 +313,26 @@ func (r *inputRouter) resolveLiveEditableForDrag(t *treeStore, d *editableDragSe
 		return nil
 	}
 	return n
+}
+
+func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
+	ec := n.editableCold()
+	if !ec.effectiveMultiLine() {
+		return r.editableHitOffset(t, n, winPos)
+	}
+	visPadBox, topClipped, bottomClipped, ok := editableVisiblePadBox(t, n)
+	if !ok {
+		return 0, text.AffinityStrong, false
+	}
+	hitPos := winPos
+	sc := n.scrollCold()
+	if hitPos.Y < visPadBox.Y && (editableEdgeCanScrollFurther(sc, -1) || topClipped) {
+		hitPos.Y = visPadBox.Y
+	} else if visBottom := visPadBox.Y + visPadBox.Height; hitPos.Y > visBottom && (editableEdgeCanScrollFurther(sc, 1) || bottomClipped) {
+		scale := normalizeScale(t.presentedScale)
+		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
+	}
+	return r.editableHitOffset(t, n, hitPos)
 }
 
 func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
@@ -433,27 +458,38 @@ func editableEdgeScrollVelocity(dist float32) float32 {
 	return 120 + t*(900-120)
 }
 
-func editableWindowPadBox(t *treeStore, n *RenderNode) (Rect, bool) {
-	winBounds, ok := nodeWindowBounds(t, n)
-	if !ok {
-		return Rect{}, false
+// editableVisiblePadBox returns the editable node's window-space padding box
+// intersected with all ancestor/root/overlay clips, along with whether the
+// top or bottom edge is strictly clipped by that clip rect.
+func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClipped, bottomClipped, ok bool) {
+	if t == nil || n == nil || n.flags&flagHidden != 0 {
+		return Rect{}, false, false, false
 	}
 	localPadBox, _, _ := editablePaddingAndContentRect(n)
-	return Rect{
-		X:      localPadBox.X + (winBounds.X - n.bounds.X),
-		Y:      localPadBox.Y + (winBounds.Y - n.bounds.Y),
-		Width:  localPadBox.Width,
-		Height: localPadBox.Height,
-	}, true
+	if localPadBox.Empty() {
+		return Rect{}, false, false, false
+	}
+	winPadBox := shiftRectToWindowCoords(t, n, localPadBox)
+	clip := nodeWindowClipRect(t, n)
+	vis := winPadBox.Intersect(clip)
+	if vis.Empty() || !isFiniteRect(vis) || !isFiniteRect(winPadBox) || !isFiniteRect(clip) {
+		return Rect{}, false, false, false
+	}
+	topClipped = clip.Y > winPadBox.Y
+	bottomClipped = clip.Y+clip.Height < winPadBox.Y+winPadBox.Height
+	return vis, topClipped, bottomClipped, true
 }
 
 func editableScrollablePadBox(t *treeStore, n *RenderNode) (Rect, *scrollCold, bool) {
-	sc := n.scrollCold()
-	winPadBox, ok := editableWindowPadBox(t, n)
-	if !ok || t == nil || n.flags&flagScrollable == 0 || sc == nil || !sc.canScrollY {
+	visPadBox, _, _, ok := editableVisiblePadBox(t, n)
+	if !ok || n.flags&flagScrollable == 0 {
 		return Rect{}, nil, false
 	}
-	return winPadBox, sc, true
+	sc := n.scrollCold()
+	if sc == nil || !sc.canScrollY {
+		return Rect{}, nil, false
+	}
+	return visPadBox, sc, true
 }
 
 func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
@@ -557,7 +593,7 @@ func (w *Window) onEditableEdgeScrollTick() {
 		w.wakeIfNeedsNextFrame()
 	}()
 
-	if idx, aff, hitOK := r.editableHitOffset(t, n, lastPos); hitOK {
+	if idx, aff, hitOK := r.editableDragHitOffset(t, n, lastPos); hitOK {
 		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
 		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
 		nextAff := aff

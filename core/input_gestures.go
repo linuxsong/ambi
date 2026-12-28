@@ -260,7 +260,7 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 		return
 	}
 	if r.isEditableDragPointer(id, typ) {
-		r.stopEditableDrag()
+		r.resetEditableInteraction()
 	}
 	sessIdx := r.findSessionIdx(id, typ)
 	if sessIdx < 0 {

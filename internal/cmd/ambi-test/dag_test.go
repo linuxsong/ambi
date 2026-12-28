@@ -411,8 +411,9 @@ func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
 	}
 
 	// 2. Direct beforeFallback cancellation branch hits runner.go error path cleanly.
+	rFB, _ := env.newRunner()
 	t.Run("before_fallback_ctx_cancel", func(t *testing.T) {
-		rFB, _ := env.newRunner()
+		t.Parallel()
 		rFB.ProbeHost = func(h Host) (bool, string) { return h == HostLinux, "" }
 		doneTask := &remoteTask{
 			session: "fb-cancel-sess",
@@ -915,6 +916,7 @@ func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
 	// 1. End-to-end lock_busy after prestart launches during notify: guiGate must
 	// stop the running remote unit immediately and write env.txt.
 	t.Run("lock_busy", func(t *testing.T) {
+		t.Parallel()
 		env := newFakeRemoteEnv(t)
 		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
 		if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
@@ -972,6 +974,7 @@ func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
 		{"expired_deadline", "10m", true, "deadline expired"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			env := newFakeRemoteEnv(t)
 			if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
 				t.Fatal(err)

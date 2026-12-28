@@ -35,8 +35,9 @@
 #      console window, which otherwise comes to the front whenever a test
 #      window closes or loses the foreground, and logs each change of the
 #      foreground window;
-#   3. prints result.log, kept as last-result.log (the foreground changes
-#      as last-foreground.log), copies any failed
+#   3. prints result.log, saved per run as result-<UTC>.XXXXXX and refreshed
+#      at last-result.log (the foreground changes as foreground-<UTC>.XXXXXX
+#      and last-foreground.log), copies any failed
 #      screenshot test images and extracts any test artifacts; fails
 #      when a test fails,
 #      when a test skips for lack of the library, adapter or renderer, or on
@@ -86,16 +87,34 @@
 # the probe; use AMBI_VM_REINSTALL=1 to provision it. Delete $AMBI_VM_DIR
 # to free the space.
 set -euo pipefail
+caller_pwd=$PWD
 cd "$(dirname "$0")/../.."
 root=$PWD
 here=$root/scripts/windows
 # shellcheck source=scripts/lib/native-deps.sh
 source "$root/scripts/lib/native-deps.sh"
 
+# resolve_caller_path resolves a relative path against the caller's working
+# directory captured before changing to the repo root, without requiring it to
+# exist yet.
+resolve_caller_path() {
+	local path=$1
+	if [[ -z $path || $path == /* ]]; then
+		printf '%s\n' "$path"
+		return 0
+	fi
+	printf '%s/%s\n' "${caller_pwd%/}" "$path"
+}
+
 case "$(uname -s)" in
 Darwin) dir=${AMBI_VM_DIR:-$HOME/Library/Caches/ambi/windows-vm} ;;
 *) dir=${AMBI_VM_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ambi/windows-vm} ;;
 esac
+dir=$(resolve_caller_path "$dir")
+iso_env=
+if [[ -n ${AMBI_WINDOWS_ISO:-} ]]; then
+	iso_env=$(resolve_caller_path "$AMBI_WINDOWS_ISO")
+fi
 locale=${AMBI_WINDOWS_LOCALE:-en-US}
 cpus=${AMBI_VM_CPUS:-4}
 memory=${AMBI_VM_MEMORY:-8G}
@@ -388,11 +407,11 @@ install_base() {
 		log "the Windows base image $base is missing; run scripts/windows/vm-test.sh once by hand to install it"
 		exit 2
 	fi
-	local iso=${AMBI_WINDOWS_ISO:-$dir/windows11-arm64.iso} free
+	local iso=${iso_env:-$dir/windows11-arm64.iso} free
 	free=$(df -Pk "$dir" | awk 'NR == 2 { print int($4 / 1048576) }')
 	if ((free < 30)); then log "warning: $free GB free in $dir; the install needs about 30 GB"; fi
 	if [[ ! -f $iso ]]; then
-		[[ -z ${AMBI_WINDOWS_ISO:-} ]] || die "AMBI_WINDOWS_ISO=$iso does not exist"
+		[[ -z $iso_env ]] || die "AMBI_WINDOWS_ISO=$iso does not exist"
 		[[ $locale == en-US ]] || die "only the en-US ISO is downloaded; set AMBI_WINDOWS_ISO for $locale"
 		log "fetching the Windows 11 Arm64 ISO from Microsoft"
 		download_iso "$iso" || die "the automated download failed; download the Arm64 ISO from
@@ -735,9 +754,20 @@ copy_out() {
 	fi
 }
 
+atomic_copy() {
+	local src=$1 dst=$2 tmp
+	tmp=$(mktemp "$(dirname -- "$dst")/.$(basename -- "$dst").XXXXXX")
+	if cp "$src" "$tmp" && mv -f "$tmp" "$dst"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
 run_job() {
 	# Parse this run's own copy: runs from other worktrees may share $dir.
 	local image=$work/job.img result=$work/result.log code last
+	local stamp= run_log= fg_log=
 	make_job_disk "$image"
 
 	qemu-img create -q -f qcow2 -b "$base" -F qcow2 "$work/run.qcow2"
@@ -757,11 +787,17 @@ run_job() {
 	if mcopy -n -i "$image@@1M" ::/ambi-job/result.log "$work/result.raw" 2>/dev/null; then
 		tr -d '\r' <"$work/result.raw" >"$result"
 		cat "$result"
-		cp "$result" "$dir/last-result.log.$$" && mv -f "$dir/last-result.log.$$" "$dir/last-result.log"
+		stamp=$(date -u +%Y%m%dT%H%M%SZ)
+		run_log=$(mktemp "$dir/result-$stamp.XXXXXX")
+		cp "$result" "$run_log"
+		atomic_copy "$result" "$dir/last-result.log"
 	fi
 	if mcopy -n -i "$image@@1M" ::/ambi-job/foreground.log "$work/foreground.raw" 2>/dev/null; then
-		tr -d '\r' <"$work/foreground.raw" >"$dir/last-foreground.log.$$" && mv -f "$dir/last-foreground.log.$$" "$dir/last-foreground.log"
-		log "foreground window changes: $dir/last-foreground.log"
+		if [[ -z $stamp ]]; then stamp=$(date -u +%Y%m%dT%H%M%SZ); fi
+		fg_log=$(mktemp "$dir/foreground-$stamp.XXXXXX")
+		tr -d '\r' <"$work/foreground.raw" >"$fg_log"
+		atomic_copy "$fg_log" "$dir/last-foreground.log"
+		log "foreground window changes: $fg_log (latest: $dir/last-foreground.log)"
 	fi
 	copy_out "$image" screenshots "failed screenshot test images"
 	copy_out "$image" artifacts "test artifacts"
@@ -769,9 +805,13 @@ run_job() {
 	if ((status != 0)); then
 		last=$({ grep '^### ' "$result" 2>/dev/null || true; } | tail -n 1)
 		if [[ $last ]]; then log "the last package started: ${last#'### '}"; fi
+		if [[ -n $run_log ]]; then
+			die "the VM did not finish the run (log: $run_log)"
+		fi
 		die "the VM did not finish the run"
 	fi
 	[[ $code ]] || die "the agent recorded no result; the guest screen is in $dir/screen.png"
+	[[ -n $run_log && -f $result ]] || die "the agent recorded no result.log; the guest screen is in $dir/screen.png"
 
 	echo
 	grep -Eo 'adapter "[^"]*" backend [0-9]+ software (true|false)' "$result" | sort | uniq -c || true
@@ -786,32 +826,32 @@ run_job() {
 	# The VM has the GPU, WebView2, and AccessKit libraries: no test may skip
 	# for lack of them. Platform-specific and opt-in tests skip (as in ci.yml).
 	bash "$root/scripts/check-no-gpu-skip.sh" "$result" ||
-		die "tests were skipped or degraded without GPU (log: $dir/last-result.log)"
+		die "tests were skipped or degraded without GPU (log: $run_log)"
 	if grep -E 'no installed AccessKit library|AccessKit library not available|win32: AccessKit unavailable' "$result"; then
-		die "tests were skipped or degraded without AccessKit (log: $dir/last-result.log)"
+		die "tests were skipped or degraded without AccessKit (log: $run_log)"
 	fi
 	if grep -qE '^--- SKIP: TestOnNextFrameInWindow \(' "$result"; then
-		die "TestOnNextFrameInWindow skipped in Windows VM (log: $dir/last-result.log)"
+		die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
 	fi
 	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
-		die "forbidden SKIP detected in required suite (log: $dir/last-result.log)"
+		die "forbidden SKIP detected in required suite (log: $run_log)"
 	fi
 	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
 		grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
-			die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $dir/last-result.log)"
+			die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
 	fi
-	((code == 0)) || die "tests failed (exit $code; log: $dir/last-result.log)"
+	((code == 0)) || die "tests failed (exit $code; log: $run_log)"
 	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
-		die "required tests did not run (log: $dir/last-result.log)"
+		die "required tests did not run (log: $run_log)"
 	fi
 	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then
-		die "filtered test run reported no PASS lines (log: $dir/last-result.log)"
+		die "filtered test run reported no PASS lines (log: $run_log)"
 	fi
 	# A binary that is killed may exit 0 without its final PASS line.
 	local unfinished
 	unfinished=$(awk '/^### /{if (p != "" && !ok) print p; p = $2; ok = 0} /^PASS$/{ok = 1} END{if (p != "" && !ok) print p}' "$result")
-	[[ -z $unfinished ]] || die "no final PASS from: $unfinished (log: $dir/last-result.log)"
-	log "passed (log: $dir/last-result.log)"
+	[[ -z $unfinished ]] || die "no final PASS from: $unfinished (log: $run_log)"
+	log "passed (log: $run_log)"
 }
 
 main() {

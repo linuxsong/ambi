@@ -745,3 +745,104 @@ func TestAtspiScriptsPythonUnitTests(t *testing.T) {
 		t.Fatalf("python3 AT-SPI unit tests failed: %v\n%s", err, out)
 	}
 }
+
+func TestBash32SyntaxCheck(t *testing.T) {
+	if _, err := os.Stat("/bin/bash"); err != nil {
+		t.Skip("/bin/bash unavailable")
+	}
+	cmd := exec.Command("/bin/bash", "-n", "test.sh", "lib/native-deps.sh", "windows/vm-test.sh")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("/bin/bash -n failed: %v\n%s", err, out)
+	}
+}
+
+func TestNativeDepsResolveFileAndVerifyFailures(t *testing.T) {
+	wt := t.TempDir()
+	libPath := filepath.Join(wt, "third_party", "wgpu", "darwin-arm64", "libwgpu_native.dylib")
+	if err := os.MkdirAll(filepath.Dir(libPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(libPath, []byte("dylib"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create a CDPATH trap containing a directory matching a basename under wt.
+	cdpathTrap := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cdpathTrap, "darwin-arm64"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `set -euo pipefail
+source lib/native-deps.sh
+
+if out=$(ambi_resolve_file); then
+  echo "NO_ARG_OK" >&2; exit 1
+elif [[ -n $out ]]; then
+  echo "NO_ARG_STDOUT=$out" >&2; exit 1
+fi
+
+if out=$(ambi_resolve_file ""); then
+  echo "EMPTY_OK" >&2; exit 1
+elif [[ -n $out ]]; then
+  echo "EMPTY_STDOUT=$out" >&2; exit 1
+fi
+
+if out=$(ambi_resolve_file "$WT/missing-dir/foo.dylib" 2>/dev/null); then
+  echo "MISSING_OK" >&2; exit 1
+elif [[ -n $out ]]; then
+  echo "MISSING_STDOUT=$out" >&2; exit 1
+fi
+
+root_out=$(ambi_resolve_file "/foo.dylib")
+if [[ $root_out != "/foo.dylib" ]]; then
+  echo "ROOT_GOT=$root_out" >&2; exit 1
+fi
+
+# Leading dash filename must not be parsed as an option to dirname/basename.
+dash_dir="$WT/-dashdir"
+mkdir -p "$dash_dir"
+dash_out=$(ambi_resolve_file "$dash_dir/-lib.dylib")
+want_dash_dir=$(CDPATH='' cd -- "$dash_dir" && pwd -P)
+if [[ $dash_out != "$want_dash_dir/-lib.dylib" ]]; then
+  echo "DASH_GOT=$dash_out want=$want_dash_dir/-lib.dylib" >&2; exit 1
+fi
+
+# CDPATH must not divert relative resolution or pollute stdout.
+cd "$WT/third_party/wgpu"
+cdpath_out=$(CDPATH="$CDPATH_TRAP" ambi_resolve_file "darwin-arm64/libwgpu_native.dylib")
+want_cdpath_dir=$(CDPATH='' cd -- "$WT/third_party/wgpu/darwin-arm64" && pwd -P)
+if [[ $cdpath_out != "$want_cdpath_dir/libwgpu_native.dylib" ]]; then
+  echo "CDPATH_GOT=$cdpath_out want=$want_cdpath_dir/libwgpu_native.dylib" >&2; exit 1
+fi
+
+# ambi_verify_third_party must propagate ambi_resolve_file failures instead of returning 0.
+go() {
+  printf '%s\n' "$WT/no-such-dir/libwgpu_native.dylib"
+  return 0
+}
+if vout=$(ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dylib "$WT" "$WT" 2>"$WT/bad.err"); then
+  echo "VERIFY_BAD_DIR_OK" >&2; exit 1
+elif [[ -n $vout ]]; then
+  echo "VERIFY_BAD_DIR_STDOUT=$vout" >&2; exit 1
+fi
+if ! grep -q "ignoring " "$WT/bad.err"; then
+  echo "VERIFY_BAD_DIR_MISSING_IGNORING" >&2; exit 1
+fi
+
+go() {
+  return 0
+}
+if vout=$(ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dylib "$WT" "$WT" 2>"$WT/empty.err"); then
+  echo "VERIFY_EMPTY_OK" >&2; exit 1
+elif [[ -n $vout ]]; then
+  echo "VERIFY_EMPTY_STDOUT=$vout" >&2; exit 1
+fi
+if ! grep -q "ignoring " "$WT/empty.err"; then
+  echo "VERIFY_EMPTY_MISSING_IGNORING" >&2; exit 1
+fi
+`
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = append(os.Environ(), "WT="+wt, "CDPATH_TRAP="+cdpathTrap)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("native-deps failure tests failed: %v\n%s", err, out)
+	}
+}

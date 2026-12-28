@@ -2402,6 +2402,42 @@ if ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dy
   echo "UNEXPECTED_OK"
   exit 1
 fi
+if bad_out=$(ambi_resolve_file); then
+  echo "NO_ARG_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "NO_ARG_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if bad_out=$(ambi_resolve_file ""); then
+  echo "EMPTY_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "EMPTY_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if bad_out=$(ambi_resolve_file "$WT/missing-dir/foo.dylib" 2>/dev/null); then
+  echo "MISSING_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "MISSING_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if [[ $(ambi_resolve_file "/foo.dylib") != "/foo.dylib" ]]; then
+  echo "ROOT_SLASH_MISMATCH" >&2
+  exit 1
+fi
+go() {
+  printf '%s\n' "$WT/bad-dir/libwgpu_native.dylib"
+  return 0
+}
+if bad_out=$(ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dylib "$WT" "$WT"); then
+  echo "VERIFY_BAD_DIR_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "VERIFY_BAD_DIR_STDOUT=$bad_out" >&2
+  exit 1
+fi
 `
 	var outNative, errNative bytes.Buffer
 	cmdNative := exec.Command("bash", "-c", scriptNative)
@@ -5050,6 +5086,9 @@ esac
 		writeMock, run := h.writeMock, h.run
 		// vm-test.sh: no install in an unattended run.
 		writeMock("qemu-system-aarch64", `set -euo pipefail
+	if [[ ${MOCK_QEMU_EXIT:-0} != 0 ]]; then
+	  exit "$MOCK_QEMU_EXIT"
+	fi
 	printf 'VM status: paused (shutdown)\n'
 	while IFS= read -r cmd; do [[ $cmd == quit ]] && break; done
 	exit 0
@@ -5068,10 +5107,20 @@ esac
 	    cp -R "$a" "$MOCK_JOB_DIR_OUT"
 	  fi
 	  if [[ $a == ::/ambi-job/result.log ]]; then
+	    if [[ ${MOCK_VM_NO_RESULT_LOG:-0} == 1 ]]; then
+	      exit 1
+	    fi
 	    if [[ -n ${MOCK_VM_RESULT:-} ]]; then
 	      printf '%s' "$MOCK_VM_RESULT" >"$last"
 	    else
 	      printf '### pkg\nPASS\n' >"$last"
+	    fi
+	  fi
+	  if [[ $a == ::/ambi-job/foreground.log ]]; then
+	    if [[ -n ${MOCK_VM_FOREGROUND:-} ]]; then
+	      printf '%s' "$MOCK_VM_FOREGROUND" >"$last"
+	    else
+	      exit 1
 	    fi
 	  fi
 	done
@@ -5102,9 +5151,38 @@ esac
 			}
 		}
 		runCmdOut := filepath.Join(st.TempDir(), "run.cmd")
-		vmPassEnv := append([]string{"MOCK_RUN_CMD_OUT=" + runCmdOut}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmPassEnv); rc != 0 || !strings.Contains(out, "passed") {
-			st.Fatalf("vm-test rc=%d, want 0 from its own result\n%s", rc, out)
+		vmPassEnv := append([]string{
+			"MOCK_RUN_CMD_OUT=" + runCmdOut,
+			"MOCK_VM_FOREGROUND=12:00:00 TestWin\r\n",
+		}, vmEnv...)
+		rcPass, outPass := run("scripts/windows/vm-test.sh", nil, vmPassEnv)
+		if rcPass != 0 || !strings.Contains(outPass, "passed (log: ") {
+			st.Fatalf("vm-test rc=%d, want 0 with per-run log path\n%s", rcPass, outPass)
+		}
+		logPathRe := regexp.MustCompile(`passed \(log: ([^)\n]+)\)`)
+		logMatch := logPathRe.FindStringSubmatch(outPass)
+		if logMatch == nil {
+			st.Fatalf("vm-test output missing per-run log path:\n%s", outPass)
+		}
+		runLogPath := logMatch[1]
+		if filepath.Dir(runLogPath) != vmDir || !strings.HasPrefix(filepath.Base(runLogPath), "result-") || strings.HasSuffix(runLogPath, "last-result.log") {
+			st.Fatalf("unexpected per-run log path %q (vmDir=%q)", runLogPath, vmDir)
+		}
+		runLogData, err := os.ReadFile(runLogPath)
+		if err != nil || string(runLogData) != "### pkg\nPASS\n" {
+			st.Fatalf("per-run log corrupted by concurrent last-result.log overwrite: err=%v data=%q", err, runLogData)
+		}
+		fgMatches, err := filepath.Glob(filepath.Join(vmDir, "foreground-*"))
+		if err != nil || len(fgMatches) != 1 {
+			st.Fatalf("expected 1 per-run foreground log, got %v (err=%v)", fgMatches, err)
+		}
+		fgData, err := os.ReadFile(fgMatches[0])
+		if err != nil || string(fgData) != "12:00:00 TestWin\n" {
+			st.Fatalf("per-run foreground log = %q, err=%v", fgData, err)
+		}
+		lastFgData, err := os.ReadFile(filepath.Join(vmDir, "last-foreground.log"))
+		if err != nil || string(lastFgData) != "12:00:00 TestWin\n" {
+			st.Fatalf("last-foreground.log = %q, err=%v", lastFgData, err)
 		}
 		runCmdData, err := os.ReadFile(runCmdOut)
 		if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
@@ -5115,6 +5193,71 @@ esac
 		}
 		if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
 			st.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
+		}
+
+		// Verify missing result.log with exit-code.txt fails explicitly.
+		vmNoResultEnv := append([]string{"MOCK_VM_NO_RESULT_LOG=1"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoResultEnv); rc != 1 || !strings.Contains(out, "the agent recorded no result.log; the guest screen is in "+vmDir+"/screen.png") {
+			st.Fatalf("vm-test missing result.log rc=%d, want 1 with explicit message\n%s", rc, out)
+		}
+
+		// Verify incomplete VM run with a captured result.log reports the per-run log path.
+		vmCrashEnv := append([]string{"MOCK_QEMU_EXIT=1"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmCrashEnv); rc != 1 || !strings.Contains(out, "the VM did not finish the run (log: "+vmDir+"/result-") {
+			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
+		}
+
+		// Verify relative AMBI_VM_DIR and AMBI_WINDOWS_ISO resolve against caller cwd,
+		// while absolute AMBI_WINDOWS_ISO is preserved verbatim.
+		callerDir := st.TempDir()
+		runFromCaller := func(extraEnv []string) (int, string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join(wtDir, "scripts", "windows", "vm-test.sh"))
+			cmd.WaitDelay = 5 * time.Second
+			cmd.Dir = callerDir
+			cmd.Env = append([]string{
+				"PATH=" + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + st.TempDir(),
+				"TMPDIR=" + st.TempDir(),
+				"GOCACHE=" + testGoCache,
+				"GOFLAGS=-mod=mod",
+				"AMBI_VM_ACCEL=hvf",
+				"AMBI_VM_TIMEOUT=60",
+			}, extraEnv...)
+			out, err := cmd.CombinedOutput()
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				return exitErr.ExitCode(), string(out)
+			}
+			if err != nil {
+				st.Fatalf("run vm-test from callerDir: %v", err)
+			}
+			return 0, string(out)
+		}
+		realCallerDir, err := filepath.EvalSymlinks(callerDir)
+		if err != nil {
+			st.Fatalf("EvalSymlinks(%s): %v", callerDir, err)
+		}
+		relVMDir := filepath.Join("rel", "windows-vm")
+		wantRelVMDir := filepath.Join(realCallerDir, relVMDir)
+		relEnv := append([]string{"AMBI_VM_DIR=" + relVMDir}, unattended...)
+		if rc, out := runFromCaller(relEnv); rc != 2 || !strings.Contains(out, "the Windows base image "+wantRelVMDir+"/windows.qcow2 is missing") {
+			st.Fatalf("relative AMBI_VM_DIR rc=%d, want 2 at %s\n%s", rc, wantRelVMDir, out)
+		}
+		if _, err := os.Stat(wantRelVMDir); err != nil {
+			st.Fatalf("relative AMBI_VM_DIR was not created under callerDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(wtDir, relVMDir)); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("relative AMBI_VM_DIR leaked into repo root: %v", err)
+		}
+		relISO := filepath.Join("isos", "missing.iso")
+		wantRelISO := filepath.Join(realCallerDir, relISO)
+		if rc, out := runFromCaller([]string{"AMBI_VM_DIR=" + relVMDir, "AMBI_WINDOWS_ISO=" + relISO}); rc != 1 || !strings.Contains(out, "AMBI_WINDOWS_ISO="+wantRelISO+" does not exist") {
+			st.Fatalf("relative AMBI_WINDOWS_ISO rc=%d, want 1 at %s\n%s", rc, wantRelISO, out)
+		}
+		absISO := filepath.Join(st.TempDir(), "abs-missing.iso")
+		if rc, out := runFromCaller([]string{"AMBI_VM_DIR=" + relVMDir, "AMBI_WINDOWS_ISO=" + absISO}); rc != 1 || !strings.Contains(out, "AMBI_WINDOWS_ISO="+absISO+" does not exist") {
+			st.Fatalf("absolute AMBI_WINDOWS_ISO rc=%d, want 1 at %s\n%s", rc, absISO, out)
 		}
 
 		// Verify AMBI_VM_ARCH rejects unsupported architectures.

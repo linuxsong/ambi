@@ -28,8 +28,16 @@ ambi_main_repo_root() {
 
 # ambi_resolve_file <path> prints the absolute path with canonicalized directory.
 ambi_resolve_file() {
-	local path=$1
-	printf '%s/%s\n' "$(cd "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
+	local path dir base
+	path=${1-}
+	[[ -n $path ]] || return 1
+	dir=$(CDPATH='' cd -- "$(dirname -- "$path")" && pwd -P) || return 1
+	base=$(basename -- "$path")
+	if [[ $dir == / ]]; then
+		printf '/%s\n' "$base"
+	else
+		printf '%s/%s\n' "$dir" "$base"
+	fi
 }
 
 # ambi_verify_third_party <component> <target> <relpath> <root_dir> <wt_root>
@@ -51,8 +59,7 @@ ambi_verify_third_party() {
 	# through, so they never end up in the path.
 	local resolved
 	if resolved=$(cd "$wt_root" && go run ./cmd/ambi-dependencies path -dir "$root_dir" -components "$component" -target "$target"); then
-		ambi_resolve_file "$resolved"
-		return 0
+		ambi_resolve_file "$resolved" && return 0
 	fi
 	echo "native-deps: ignoring $cand (incomplete or mismatched installation; missing/mismatched manifest files or SHA-256)" >&2
 	return 1

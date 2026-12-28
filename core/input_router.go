@@ -600,6 +600,13 @@ func collectAncestors(n *RenderNode, buf *[nodeChainStackCap]*RenderNode) []*Ren
 	return anc
 }
 
+func nodeIDOrZero(n *RenderNode) NodeID {
+	if n == nil {
+		return 0
+	}
+	return n.id
+}
+
 func populateNodeCx(dst *Cx, envBuf *[eventEnvStackCap]envScope, tree *treeStore, n *RenderNode, now time.Time) {
 	var ancBuf [nodeChainStackCap]*RenderNode
 	anc := collectAncestors(n, &ancBuf)
@@ -648,6 +655,7 @@ func populateNodeCx(dst *Cx, envBuf *[eventEnvStackCap]envScope, tree *treeStore
 		layoutDir: dir,
 		now:       now,
 		scope:     scope,
+		nodeID:    nodeIDOrZero(n),
 	}
 }
 

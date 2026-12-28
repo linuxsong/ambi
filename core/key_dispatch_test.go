@@ -1,8 +1,11 @@
 package core
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1074,6 +1077,580 @@ func TestDivBlockActivationAndFormToggleEnter(t *testing.T) {
 		focusAndKey(blkNoClickRef, KeyEnter)
 		if formEnterHits != beforeBlkForm {
 			t.Fatalf("explicit BlockActivation(true) leaked Enter to Form: %d -> %d", beforeBlkForm, formEnterHits)
+		}
+	})
+}
+
+type validationWrapErr struct {
+	cause error
+}
+
+func (e validationWrapErr) Error() string { return "validation: " + e.cause.Error() }
+func (e validationWrapErr) Unwrap() error { return e.cause }
+func (e validationWrapErr) Is(target error) bool {
+	return any(target) == any(ErrInvalidInput)
+}
+
+type emptyMultiInvalidErr struct{}
+
+func (emptyMultiInvalidErr) Error() string   { return "empty-multi-invalid" }
+func (emptyMultiInvalidErr) Unwrap() []error { return []error{nil} }
+func (emptyMultiInvalidErr) Is(target error) bool {
+	return any(target) == any(ErrInvalidInput)
+}
+
+type multiInvalidWithSibling struct {
+	errs []error
+}
+
+func (e multiInvalidWithSibling) Error() string   { return "multi-invalid-sibling" }
+func (e multiInvalidWithSibling) Unwrap() []error { return e.errs }
+func (e multiInvalidWithSibling) Is(target error) bool {
+	return any(target) == any(ErrInvalidInput)
+}
+
+type recursiveMultiErr struct {
+	errs []error
+}
+
+func (e recursiveMultiErr) Error() string   { return "recursive-multi" }
+func (e recursiveMultiErr) Unwrap() []error { return e.errs }
+func (e recursiveMultiErr) Is(target error) bool {
+	for _, sub := range e.errs {
+		if errors.Is(sub, target) {
+			return true
+		}
+	}
+	return false
+}
+
+type dispatchSliceErr []string
+
+func (e dispatchSliceErr) Error() string { return strings.Join(e, ",") }
+
+type sliceMultiErr []error
+
+func (e sliceMultiErr) Error() string   { return "slice-multi" }
+func (e sliceMultiErr) Unwrap() []error { return e }
+
+type nilUnwrapErr struct{}
+
+func (nilUnwrapErr) Error() string { return "nil-unwrap" }
+func (nilUnwrapErr) Unwrap() error { return nil }
+
+func wrapNTimes(err error, n int) error {
+	cur := err
+	for i := range n {
+		cur = fmt.Errorf("wrap-%d: %w", i, cur)
+	}
+	return cur
+}
+
+func TestCxDispatchAndRefActivate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_zero_winOnly_phase_guard_modal_passthrough_and_observer_nodeID", func(t *testing.T) {
+		t.Parallel()
+		actNode := NewAction("doc.local", Mutate)
+		actApp := NewAction("doc.app", Mutate)
+
+		// nil *Cx returns errInvalidActionCall without panicking.
+		var nilCx *Cx
+		if err := nilCx.Dispatch(actNode); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("nil Cx.Dispatch err = %v, want ErrInvalidInput", err)
+		}
+		// Zero &Cx{} returns errInvalidActionCall for invalid call and context.Canceled for valid call.
+		if err := (&Cx{}).Dispatch(nil); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("zero Cx.Dispatch(nil) err = %v, want ErrInvalidInput", err)
+		}
+		if err := (&Cx{}).Dispatch(actNode); !errors.Is(err, context.Canceled) {
+			t.Fatalf("zero Cx.Dispatch(valid) err = %v, want context.Canceled", err)
+		}
+
+		app := NewApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		localHits := 0
+		appHits := 0
+		obsHits := 0
+		showModal := NewState(true)
+		app.On(actApp.Handle(func(*Cx) error {
+			appHits++
+			return nil
+		}))
+
+		btnRef := NewRef()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				// Build / VerifyReadOnly phase guard (both cx and winOnlyCx on live windowed frames).
+				if pv := callRecover(func() { _ = cx.Dispatch(actNode) }); pv == nil {
+					t.Error("Cx.Dispatch during Build/VerifyReadOnly must panic")
+				}
+				if cx.win != nil {
+					winOnly := &Cx{win: cx.win}
+					if pv := callRecover(func() { _ = winOnly.Dispatch(actNode) }); pv == nil {
+						t.Error("winOnlyCx.Dispatch during Build must panic")
+					}
+				}
+				var modalContent func(*Cx) Element
+				if showModal.Get(cx) {
+					modalContent = func(*Cx) Element {
+						return Div().ID("modal").Style(NewStyle().Width(60).Height(40).Build())
+					}
+				}
+				return Column(
+					OnAction(actNode.Handle(func(*Cx) error {
+						localHits++
+						return nil
+					}), Div().ID("obs-box").Ref(btnRef).Style(NewStyle().Width(80).Height(40).Build()).
+						OnSizeChange(func(ocx *Cx, _ Size) {
+							// observer.go:627 sets nodeID -> hits enclosing OnAction(actNode)!
+							if err := ocx.Dispatch(actNode); err != nil {
+								t.Errorf("observer Cx.Dispatch err = %v", err)
+							}
+							obsHits++
+						})),
+					Overlay(OverlaySpec{Modal: true, Content: modalContent}),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// Observer callback dispatched actNode from its own nodeID even while Modal is active (D033 no modal truncation!).
+		if obsHits != 1 || localHits != 1 {
+			t.Fatalf("observer Cx.Dispatch under Modal: obsHits=%d localHits=%d, want 1/1", obsHits, localHits)
+		}
+
+		// winOnlyCx with nil cx.app falls back to cx.win.app and dispatches across Modal cleanly.
+		winOnly := &Cx{win: hc.win, nodeID: btnRef.NodeID()}
+		if err := winOnly.Dispatch(actNode); err != nil || localHits != 2 {
+			t.Fatalf("winOnlyCx.Dispatch(actNode) err=%v localHits=%d, want nil/2", err, localHits)
+		}
+		// Dead/zero nodeID falls back to keyActionOriginID -> reaches app handler.
+		if err := (&Cx{app: app, win: hc.win}).Dispatch(actApp); err != nil || appHits != 1 {
+			t.Fatalf("fallback Cx.Dispatch(actApp) err=%v appHits=%d, want nil/1", err, appHits)
+		}
+		if len(onErrs) != 0 {
+			t.Fatalf("unexpected OnError entries: %v", onErrs)
+		}
+
+		// L4 binding with no handler or blocked by modal must NOT report OnError.
+		unboundAct := NewAction("doc.unbound", Mutate)
+		_ = app.BindKeys(Key("ctrl-k", unboundAct))
+		hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+		hc.Frame()
+		if len(onErrs) != 0 {
+			t.Fatalf("L4 unhandled/modal-blocked binding reported OnError: %v", onErrs)
+		}
+	})
+
+	t.Run("single_report_lossless_22_error_filter_and_close_window_semantics", func(t *testing.T) {
+		t.Parallel()
+		persistErr := errors.New("persist-failed")
+		errA := errors.New("err-a")
+		errB := errors.New("err-b")
+		innerFailErr := errors.New("inner-fail")
+
+		actInnerFail := NewAction("e.innerFail", Mutate)
+		actInnerInvalid := NewAction("e.innerInvalid", Mutate)
+		actOuter := NewActionOf[func(*Cx) error]("e.outer", Mutate)
+		actCloseBAndFail := NewAction("e.closeBAndFail", Mutate)
+		actCloseAppAndFail := NewAction("e.closeAppAndFail", Mutate)
+		actCancel := NewAction("e.cancel", Mutate)
+
+		app := NewApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		app.On(actInnerFail.Handle(func(*Cx) error { return innerFailErr }))
+		app.On(actInnerInvalid.Handle(func(*Cx) error { return fmt.Errorf("bad arg: %w", ErrInvalidInput) }))
+		app.On(actOuter.Handle(func(cx *Cx, fn func(*Cx) error) error { return fn(cx) }))
+		app.On(actCancel.Handle(func(*Cx) error { return context.Canceled }))
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  160,
+			Height: 120,
+			Root:   Div().Focusable(true).Action(actCancel).Style(NewStyle().Width(60).Height(30).Build()),
+		})
+		defer hc.Close()
+		cx := &Cx{app: app, win: hc.win}
+
+		resetObs := func() {
+			onErrs = nil
+			hc.win.errLedger.reset()
+			app.errLedger.reset()
+		}
+
+		// Produce a stale foreign token error from an independent App stack.
+		foreignApp := NewApp()
+		hcForeign := newTestHeadless(t, corebridge.HeadlessConfig{App: foreignApp, Width: 80, Height: 80, Root: Div()})
+		var staleTokenErr error
+		actForeignInner := NewAction("f.inner", Mutate)
+		actForeignOuter := NewAction("f.outer", Mutate)
+		foreignApp.On(actForeignInner.Handle(func(*Cx) error { return errors.New("foreign-inner") }))
+		foreignApp.On(actForeignOuter.Handle(func(fcx *Cx) error {
+			staleTokenErr = fcx.Dispatch(actForeignInner)
+			return nil
+		}))
+		_ = (&Cx{app: foreignApp, win: hcForeign.win}).Dispatch(actForeignOuter)
+		hcForeign.Close()
+		foreignApp.closeApp()
+
+		// 1. errors.Join(cx.Dispatch(ActionCall{}), persistErr) -> OnError == 1 (persistErr)
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error { return errors.Join(c.Dispatch(nil), persistErr) }))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 1 OnError = %v, want [persistErr]", onErrs)
+		}
+
+		// 2. errors.Join(fmt.Errorf("bad: %w", ErrInvalidInput), persistErr) -> 1 ledger + 1 OnError(persistErr)
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return errors.Join(fmt.Errorf("bad: %w", ErrInvalidInput), persistErr)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) || errors.Is(onErrs[0], ErrInvalidInput) {
+			t.Fatalf("case 2 OnError = %v, want pure [persistErr]", onErrs)
+		}
+
+		// 3. errors.Join(validationWrapErr{cause: strconv.ErrSyntax}, persistErr)
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return errors.Join(validationWrapErr{cause: strconv.ErrSyntax}, persistErr)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 3 OnError = %v", onErrs)
+		}
+
+		// 4. 65-deep wrapper chain around Join(ErrInvalidInput, persistErr)
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return wrapNTimes(errors.Join(fmt.Errorf("bad: %w", ErrInvalidInput), persistErr), 65)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 4 (65-deep) OnError = %v", onErrs)
+		}
+
+		// 5. errors.Join(fmt.Errorf("outer: %w", emptyMultiInvalidErr{}), persistErr)
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return errors.Join(fmt.Errorf("outer: %w", emptyMultiInvalidErr{}), persistErr)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 5 OnError = %v", onErrs)
+		}
+
+		// 6 & 7. validationWrapErr{cause: errors.Join(persistErr)} and multiInvalidWithSibling{errs: []error{persistErr}}
+		for name, mk := range map[string]func() error{
+			"case6": func() error { return validationWrapErr{cause: errors.Join(persistErr)} },
+			"case7": func() error { return multiInvalidWithSibling{errs: []error{persistErr}} },
+		} {
+			resetObs()
+			_ = cx.Dispatch(actOuter.With(func(*Cx) error { return mk() }))
+			if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+				t.Fatalf("%s OnError = %v", name, onErrs)
+			}
+			foundInv := false
+			for _, le := range hc.win.errLedger.entries {
+				if errors.Is(le, ErrInvalidInput) {
+					foundInv = true
+				}
+			}
+			if !foundInv {
+				t.Fatalf("%s did not record ErrInvalidInput in ledger: %v", name, hc.win.errLedger.entries)
+			}
+		}
+
+		// 8 & 9. pruned==true with staleTokenErr + multiInvalidWithSibling / validationWrapErr + pure pruned branch ledger purity
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return errors.Join(staleTokenErr, multiInvalidWithSibling{errs: []error{persistErr}})
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) || errors.Is(onErrs[0], ErrInvalidInput) {
+			t.Fatalf("case 8 OnError = %v", onErrs)
+		}
+
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return validationWrapErr{cause: errors.Join(staleTokenErr, persistErr)}
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) || errors.Is(onErrs[0], ErrInvalidInput) {
+			t.Fatalf("case 9a OnError = %v", onErrs)
+		}
+
+		// Pure pruned branch (reportErr == nil && hasInvalid): ledger receives pure ErrInvalidInput (never leaks suppressed innerFailErr).
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return validationWrapErr{cause: errors.Join(c.Dispatch(actInnerFail))}
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) {
+			t.Fatalf("case 9b OnError = %v, want [innerFailErr]", onErrs)
+		}
+		if len(hc.win.errLedger.entries) != 2 || any(hc.win.errLedger.entries[1]) != any(ErrInvalidInput) {
+			t.Fatalf("case 9b pure pruned ledger entry must be exact ErrInvalidInput, got %#v", hc.win.errLedger.entries)
+		}
+
+		// 10. Sibling isolation: suppressed invalid on left does not pollute right validationWrapErr.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return errors.Join(c.Dispatch(nil), validationWrapErr{cause: errors.Join(persistErr)})
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 10 OnError = %v", onErrs)
+		}
+
+		// 11. Recursive Is multi-error wrapper containing suppressed invalid + persistErr -> 0 double ledger!
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return recursiveMultiErr{errs: []error{c.Dispatch(nil), persistErr}}
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 11 OnError = %v", onErrs)
+		}
+		invCount := 0
+		for _, le := range hc.win.errLedger.entries {
+			if errors.Is(le, ErrInvalidInput) {
+				invCount++
+			}
+		}
+		if invCount != 1 {
+			t.Fatalf("case 11 recursive Is double-counted ErrInvalidInput: count=%d entries=%v", invCount, hc.win.errLedger.entries)
+		}
+
+		// 12 & 13. Wrapped join and multi kept errors (errA, errB).
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			return fmt.Errorf("outer: %w", errors.Join(c.Dispatch(nil), errA, errB))
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], errA) || !errors.Is(onErrs[0], errB) {
+			t.Fatalf("case 12/13 OnError = %v", onErrs)
+		}
+
+		// 14. Pure unsuppressed ErrInvalidInput (and nested pass-through) -> ledger 1, OnError 0.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error { return c.Dispatch(actInnerInvalid) }))
+		if len(onErrs) != 0 || len(hc.win.errLedger.entries) != 1 {
+			t.Fatalf("case 14 invalid pass-through: onErrs=%v ledger=%v", onErrs, hc.win.errLedger.entries)
+		}
+
+		// 15 & 16. Join(innerFail, persistErr) -> OnError 2; Join(invalid, innerFail) -> OnError 1.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error { return errors.Join(c.Dispatch(actInnerFail), persistErr) }))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 15 OnError len = %d, want 2 (%v)", len(onErrs), onErrs)
+		}
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error { return errors.Join(c.Dispatch(nil), c.Dispatch(actInnerFail)) }))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) {
+			t.Fatalf("case 16 OnError = %v", onErrs)
+		}
+
+		// 17. Uncomparable custom sliceErr (wrapped 2 layers), empty sliceMultiErr, nilUnwrapErr.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return errors.Join(fmt.Errorf("l1: %w", fmt.Errorf("l2: %w", dispatchSliceErr{"a", "b"})), sliceMultiErr{}, nilUnwrapErr{})
+		}))
+		if len(onErrs) != 1 {
+			t.Fatalf("case 17 OnError = %v, want 1", onErrs)
+		}
+
+		// 18. Handler returning context.Canceled reports OnError == 1 across Dispatch, activateNode, and L4 binding.
+		resetObs()
+		_ = cx.Dispatch(actCancel)
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], context.Canceled) {
+			t.Fatalf("case 18a Dispatch context.Canceled OnError = %v", onErrs)
+		}
+		resetObs()
+		hc.win.input.activateNode(hc.win.pipeline.tree, hc.win.pipeline.tree.rootNode())
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], context.Canceled) {
+			t.Fatalf("case 18b activateNode context.Canceled OnError = %v", onErrs)
+		}
+		resetObs()
+		_ = app.BindKeys(Key("ctrl-j", actCancel))
+		hc.win.sendKey(KeyEvent{Key: "j", Modifiers: ModifierControl})
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], context.Canceled) {
+			t.Fatalf("case 18c L4 context.Canceled OnError = %v", onErrs)
+		}
+
+		// 19 & 20. Same-level siblings returning same sentinel + reusing stale foreign token (bare & wrapped).
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(c *Cx) error {
+			_ = c.Dispatch(actInnerFail)
+			_ = c.Dispatch(actInnerFail)
+			return nil
+		}))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 19 sibling same sentinel OnError len = %d, want 2", len(onErrs))
+		}
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error { return staleTokenErr }))
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error { return fmt.Errorf("wrap: %w", staleTokenErr) }))
+		if len(onErrs) != 2 {
+			t.Fatalf("case 20 stale foreign token reuse OnError len = %d, want 2", len(onErrs))
+		}
+
+		// 21. Handler closing window B on live App (top-level & cross-window nested) + pre-reject on closed window B
+		// + handler closing App itself (reported==false, no token wrap).
+		hcB1 := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 80, Root: Div()})
+		hcB2 := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 80, Root: Div()})
+		var closeTarget *headlessCore
+		app.On(actCloseBAndFail.Handle(func(*Cx) error {
+			closeTarget.Close()
+			return persistErr
+		}))
+		resetObs()
+		closeTarget = hcB1
+		_ = (&Cx{app: app, win: hcB1.win}).Dispatch(actCloseBAndFail)
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 21a self-close window top-level OnError = %v", onErrs)
+		}
+		resetObs()
+		closeTarget = hcB2
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return (&Cx{app: app, win: hcB2.win}).Dispatch(actCloseBAndFail)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+			t.Fatalf("case 21b cross-window nested self-close OnError = %v", onErrs)
+		}
+		// Pre-reject on already-closed window B nested inside live window A -> single report via App token.
+		resetObs()
+		_ = cx.Dispatch(actOuter.With(func(*Cx) error {
+			return (&Cx{app: app, win: hcB1.win}).Dispatch(actInnerFail)
+		}))
+		if len(onErrs) != 1 || !errors.Is(onErrs[0], context.Canceled) {
+			t.Fatalf("case 21c cross-window nested closed-window pre-reject OnError = %v", onErrs)
+		}
+
+		// Dead App closes inside handler: reported == false -> 0 OnError and no suppressedActionErr wrapper.
+		deadApp := NewApp()
+		var deadErrs []error
+		deadApp.OnError(func(err error) { deadErrs = append(deadErrs, err) })
+		hcDead := newTestHeadless(t, corebridge.HeadlessConfig{App: deadApp, Width: 80, Height: 80, Root: Div()})
+		deadApp.On(actCloseAppAndFail.Handle(func(*Cx) error {
+			deadApp.closeApp()
+			return persistErr
+		}))
+		gotDeadErr := (&Cx{app: deadApp, win: hcDead.win}).Dispatch(actCloseAppAndFail)
+		if len(deadErrs) != 0 || any(gotDeadErr) != any(persistErr) {
+			t.Fatalf("case 21d dead-app handler: errs=%v ret=%#v", deadErrs, gotDeadErr)
+		}
+
+		// 22. White-box mismatched Cx{app: liveB, win: deadAppWindowA} (Codex P2-7):
+		// reportDispatchClassifiedError must fall back to liveB.recordAppError and return true.
+		liveB := NewApp()
+		var liveBErrs []error
+		liveB.OnError(func(err error) { liveBErrs = append(liveBErrs, err) })
+		mismatchedCx := &Cx{app: liveB, win: hcDead.win}
+		_ = mismatchedCx.Dispatch(actInnerFail)
+		if len(liveBErrs) != 1 || !errors.Is(liveBErrs[0], context.Canceled) {
+			t.Fatalf("case 22 mismatched Cx top-level OnError = %v, want 1", liveBErrs)
+		}
+		hcLiveB := newTestHeadless(t, corebridge.HeadlessConfig{App: liveB, Width: 80, Height: 80, Root: Div()})
+		liveB.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+		liveBErrs = nil
+		_ = (&Cx{app: liveB, win: hcLiveB.win}).Dispatch(actOuter.With(func(*Cx) error {
+			return (&Cx{app: liveB, win: hcDead.win}).Dispatch(actInnerFail)
+		}))
+		if len(liveBErrs) != 1 || !errors.Is(liveBErrs[0], context.Canceled) {
+			t.Fatalf("case 22 mismatched Cx nested OnError = %v, want 1", liveBErrs)
+		}
+		hcLiveB.Close()
+		liveB.closeApp()
+	})
+
+	t.Run("Ref_Activate_full_matrix", func(t *testing.T) {
+		t.Parallel()
+		actFire := NewAction("ref.fire", Mutate)
+		app := NewApp()
+		clickHits := 0
+		actionHits := 0
+		app.On(actFire.Handle(func(*Cx) error {
+			actionHits++
+			return nil
+		}))
+
+		okRef := NewRef()
+		blkRef := NewRef()
+		exRef := NewRef()
+		unboundRef := NewRef()
+		otherWinRef := NewRef()
+
+		hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				// Build / VerifyReadOnly phase guard (both cx and winOnlyCx on live windowed frames).
+				if pv := callRecover(func() { okRef.Activate(cx) }); pv == nil {
+					t.Error("Ref.Activate during Build/VerifyReadOnly must panic")
+				}
+				if cx.win != nil {
+					if pv := callRecover(func() { okRef.Activate(&Cx{win: cx.win}) }); pv == nil {
+						t.Error("winOnlyCx Ref.Activate during Build must panic")
+					}
+				}
+				return Column(
+					Div().Ref(okRef).Focusable(true).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(blkRef).Focusable(true).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(exRef).Focusable(true).ExcludeFocus(true).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+				)
+			}),
+		})
+		defer hc1.Close()
+
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  100,
+			Height: 100,
+			Root: Div().Ref(otherWinRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()).
+				OnClick(func(*Cx) { clickHits++ }),
+		})
+		defer hc2.Close()
+
+		cx1 := &Cx{app: app, win: hc1.win}
+		// Nil guards.
+		var nilRef *Ref
+		nilRef.Activate(cx1)
+		okRef.Activate(nil)
+		// Windowless / unbound / cross-window / excluded / blocked no-ops.
+		okRef.Activate(&Cx{app: app})
+		unboundRef.Activate(cx1)
+		otherWinRef.Activate(cx1)
+		blkRef.Activate(cx1)
+		exRef.Activate(cx1)
+		if clickHits != 0 || actionHits != 0 {
+			t.Fatalf("blocked/invalid Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
+		// Hidden / inactive window no-ops.
+		hc1.win.hide()
+		okRef.Activate(cx1)
+		hc1.win.show()
+		hc1.win.setActive(false)
+		okRef.Activate(cx1)
+		hc1.win.setActive(true)
+		if clickHits != 0 || actionHits != 0 {
+			t.Fatalf("hidden/inactive Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
+		// Live active window + winOnlyCx normal activation triggers onClick + actionCall.
+		okRef.Activate(&Cx{win: hc1.win})
+		if clickHits != 1 || actionHits != 1 {
+			t.Fatalf("live Ref.Activate mismatch: click=%d action=%d, want 1/1", clickHits, actionHits)
+		}
+
+		// Closed window no-op.
+		hc2.Close()
+		otherWinRef.Activate(&Cx{app: app, win: hc2.win})
+		if clickHits != 1 {
+			t.Fatalf("closed window Ref.Activate fired click: %d", clickHits)
 		}
 	})
 }

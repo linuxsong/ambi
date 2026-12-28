@@ -19,18 +19,20 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
-	unmountSlots        []*componentSlot
-	discardSlots        []*componentSlot
-	pendingOnError      []pendingBoundaryError
-	pendingMount        []NodeID
-	pendingScrollEvents []pendingScrollEvent
-	scrollHead          int
-	observerEvents      observerEventQueue
-	postEvents          []func()
-	postHead            int
-	drainingPostEvents  bool
-	drainingUnmounts    bool
-	onUnmountBatchDone  []func(outerPanicking bool)
+	unmountSlots            []*componentSlot
+	discardSlots            []*componentSlot
+	pendingOnError          []pendingBoundaryError
+	pendingMount            []NodeID
+	pendingScrollEvents     []pendingScrollEvent
+	scrollHead              int
+	observerEvents          observerEventQueue
+	postEvents              []func()
+	postHead                int
+	pendingHiddenDismissals []pendingHiddenDismiss
+	hiddenDismissFrameGen   uint64
+	drainingPostEvents      bool
+	drainingUnmounts        bool
+	onUnmountBatchDone      []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -710,6 +712,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt)
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
@@ -840,6 +843,8 @@ func (p *framePipeline) drainPostEvents() {
 			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
+			clear(l.pendingHiddenDismissals)
+			l.pendingHiddenDismissals = nil
 			return
 		}
 		if l.scrollHead > 0 {

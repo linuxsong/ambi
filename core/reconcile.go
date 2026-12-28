@@ -1172,13 +1172,17 @@ func syncNodeInteract(
 		c.interact = ic
 	}
 	prevCall := actionCallMeta(ic.actionCall)
+	prevDeclared := ic.declaredAction
 	var nextCall *actionMeta
+	var nextDeclared *actionMeta
 	var nextHandlers []ActionHandler
 	if hasElem {
 		nextCall = actionCallMeta(elemInteract.actionCall)
+		nextDeclared = elemInteract.declaredAction
 		nextHandlers = elemInteract.actionHandlers
 	}
 	actionsChanged = prevCall != nextCall ||
+		prevDeclared != nextDeclared ||
 		!actionHandlersMetaEqual(ic.actionHandlers, nextHandlers) ||
 		!actionHandlersMetaEqual(ic.wrapActionHandlers, wrapActionHandlers)
 	if hasElem {
@@ -1190,6 +1194,7 @@ func syncNodeInteract(
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
 		ic.actionCall = elemInteract.actionCall
+		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
 			ic.actionHandlers = nil
 		} else {
@@ -1204,6 +1209,7 @@ func syncNodeInteract(
 		ic.onKeyDown = nil
 		ic.onWheel = nil
 		ic.actionCall = nil
+		ic.declaredAction = nil
 		ic.actionHandlers = nil
 	}
 	if len(wrapPointers) == 0 {

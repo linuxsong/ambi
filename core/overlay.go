@@ -54,6 +54,7 @@ type OverlaySpec struct {
 	DismissOnOutsideClick bool
 	ConsumeOutsideClick   bool
 	DismissOnEscape       bool
+	DismissOnHidden       bool
 	FocusOnOpen           bool
 	RestoreFocus          bool
 	TriggerRef            *Ref
@@ -171,6 +172,7 @@ type overlaySnapshot struct {
 	dismissOnOutsideClick bool
 	consumeOutsideClick   bool
 	dismissOnEscape       bool
+	dismissOnHidden       bool
 	focusOnOpen           bool
 	restoreFocus          bool
 	triggerRef            *Ref
@@ -194,6 +196,7 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 		dismissOnOutsideClick: spec.DismissOnOutsideClick,
 		consumeOutsideClick:   spec.ConsumeOutsideClick,
 		dismissOnEscape:       spec.DismissOnEscape,
+		dismissOnHidden:       spec.DismissOnHidden,
 		focusOnOpen:           spec.FocusOnOpen,
 		restoreFocus:          spec.RestoreFocus,
 		triggerRef:            spec.TriggerRef,
@@ -238,6 +241,7 @@ func overlaySpecEqual(a, b overlaySnapshot) bool {
 		a.dismissOnOutsideClick == b.dismissOnOutsideClick &&
 		a.consumeOutsideClick == b.consumeOutsideClick &&
 		a.dismissOnEscape == b.dismissOnEscape &&
+		a.dismissOnHidden == b.dismissOnHidden &&
 		a.focusOnOpen == b.focusOnOpen &&
 		a.restoreFocus == b.restoreFocus &&
 		a.triggerRef == b.triggerRef &&
@@ -295,6 +299,9 @@ func (s overlaySnapshot) missingOnDismissMask() uint64 {
 	}
 	if s.consumeOutsideClick && !s.modal {
 		mask |= 1 << 2
+	}
+	if s.dismissOnHidden {
+		mask |= 1 << 3
 	}
 	return mask
 }

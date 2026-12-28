@@ -898,6 +898,9 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				faultDismiss:          sc.overlay.faultDismiss,
 				lastAnchorDir:         sc.overlay.lastAnchorDir,
 				lastInheritBesideFlip: sc.overlay.lastInheritBesideFlip,
+				hiddenDismiss:         sc.overlay.hiddenDismiss,
+				hiddenDismissKey:      sc.overlay.hiddenDismissKey,
+				dismissTicket:         cloneOverlayDismissTicket(sc.overlay.dismissTicket),
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -1520,12 +1523,13 @@ func compareNodeOverlay(
 		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated ||
 		mo.openSeq != ro.openSeq || mo.modalRank != ro.modalRank ||
 		mo.faultActive != ro.faultActive || mo.faultDismiss != ro.faultDismiss ||
-		mo.lastAnchorDir != ro.lastAnchorDir || mo.lastInheritBesideFlip != ro.lastInheritBesideFlip {
-		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v)",
+		mo.lastAnchorDir != ro.lastAnchorDir || mo.lastInheritBesideFlip != ro.lastInheritBesideFlip ||
+		mo.hiddenDismiss != ro.hiddenDismiss || mo.hiddenDismissKey != ro.hiddenDismissKey {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v hid=%d/%+v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v hid=%d/%+v)",
 			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
-			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.lastAnchorDir, mo.lastInheritBesideFlip,
+			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.lastAnchorDir, mo.lastInheritBesideFlip, mo.hiddenDismiss, mo.hiddenDismissKey,
 			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated,
-			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.lastAnchorDir, ro.lastInheritBesideFlip)
+			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.lastAnchorDir, ro.lastInheritBesideFlip, ro.hiddenDismiss, ro.hiddenDismissKey)
 	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)
@@ -1953,7 +1957,24 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 	if err := compareActionHandlers(path, "wrapActionHandlers", mi.wrapActionHandlers, ri.wrapActionHandlers); err != nil {
 		return err
 	}
+	if err := compareDeclaredAction(path, mi.declaredAction, ri.declaredAction); err != nil {
+		return err
+	}
 	return compareActionCall(path, mi.actionCall, ri.actionCall)
+}
+
+func compareDeclaredAction(path string, ma, ra *actionMeta) error {
+	if (ma == nil) != (ra == nil) {
+		return mismatchf("%s declaredAction presence mismatch: main=%v ref=%v", path, ma != nil, ra != nil)
+	}
+	if ma == nil {
+		return nil
+	}
+	if ma != ra || ma.name != ra.name || ma.cap != ra.cap || ma.argTyp != ra.argTyp {
+		return mismatchf("%s declaredAction mismatch: main=(%q,%v,%p) ref=(%q,%v,%p)",
+			path, ma.name, ma.cap, ma, ra.name, ra.cap, ra)
+	}
+	return nil
 }
 
 func compareNodeObserver(path string, mn, rn *RenderNode) error {

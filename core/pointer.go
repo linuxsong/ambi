@@ -239,6 +239,7 @@ type divInteract struct {
 	onWheel        WheelHandler
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
+	declaredAction *actionMeta
 	scroll         *divScrollConfig
 	observer       *divObserverConfig
 }
@@ -253,7 +254,8 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onKeyDown != nil ||
 			di.onWheel != nil ||
 			len(di.actionHandlers) > 0 ||
-			!isEmptyActionCall(di.actionCall))
+			!isEmptyActionCall(di.actionCall) ||
+			di.declaredAction != nil)
 }
 
 func (di *divInteract) hasScrollConfig() bool {
@@ -280,6 +282,7 @@ type interactCold struct {
 	onWheel            WheelHandler
 	actionHandlers     []ActionHandler
 	actionCall         ActionCall
+	declaredAction     *actionMeta
 	wrapPointers       []PointerHandler
 	wrapContextMenus   []ContextMenuHandler
 	wrapKeyDowns       []KeyHandler

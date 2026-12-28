@@ -347,6 +347,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(RovingOptions{}); got != 16 {
 		t.Fatalf("sizeof(RovingOptions) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(OverlaySpec{}); got != 104 {
+		t.Fatalf("sizeof(OverlaySpec) = %d, want 104", got)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)

@@ -114,29 +114,19 @@ func releaseReservedOverlay(n *RenderNode) {
 // descending, then declaration index descending.
 func overlayHigherPriority(a, b *RenderNode, idxA, idxB int) bool {
 	ovA, ovB := a.overlayCold(), b.overlayCold()
-	var rankA, rankB uint8
-	var attachedA, attachedB bool
-	var seqA, seqB uint64
+	keyA := overlayPriorityKey{declIdx: idxA}
+	keyB := overlayPriorityKey{declIdx: idxB}
 	if ovA != nil {
-		rankA = ovA.modalRank
-		attachedA = ovA.isAttachedChild()
-		seqA = ovA.openSeq
+		keyA.modalRank = ovA.modalRank
+		keyA.attached = ovA.isAttachedChild()
+		keyA.openSeq = ovA.openSeq
 	}
 	if ovB != nil {
-		rankB = ovB.modalRank
-		attachedB = ovB.isAttachedChild()
-		seqB = ovB.openSeq
+		keyB.modalRank = ovB.modalRank
+		keyB.attached = ovB.isAttachedChild()
+		keyB.openSeq = ovB.openSeq
 	}
-	if rankA != rankB {
-		return rankA > rankB
-	}
-	if attachedA != attachedB {
-		return attachedA
-	}
-	if seqA != seqB {
-		return seqA > seqB
-	}
-	return idxA > idxB
+	return overlayPriorityKeyHigher(keyA, keyB)
 }
 
 func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []NodeID {
@@ -338,7 +328,39 @@ func (r *inputRouter) invokeOverlayDismiss(t *treeStore, ovNode *RenderNode, fn 
 	fn(cx)
 }
 
+func (r *inputRouter) invokeDetachedOverlayDismiss(t *treeStore, fn func(*Cx), th *Theme, dir LayoutDirection) {
+	if fn == nil || t == nil {
+		return
+	}
+	prevPhase, prevBtn := r.activePhase, r.activeButton
+	r.activePhase = 0
+	r.activeButton = PointerButtonNone
+	cx, depth := r.pushEventCx(t, nil, r.eventNow())
+	cx.scope = nil
+	if th != nil {
+		cx.theme = th
+	}
+	cx.layoutDir = dir
+	defer func() {
+		r.popEventCx(depth)
+		r.activePhase = prevPhase
+		r.activeButton = prevBtn
+		if r.win != nil {
+			r.win.wakeIfNeedsNextFrame()
+		}
+	}()
+	fn(cx)
+}
+
 func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *RenderNode, epoch uint64) {
+	var fn func(*Cx)
+	if ov := ovNode.overlayCold(); ov != nil {
+		fn = ov.spec.onDismiss
+	}
+	r.invokeMarkedOverlayDismissFn(curTree, ovNode, epoch, fn)
+}
+
+func (r *inputRouter) invokeMarkedOverlayDismissFn(curTree *treeStore, ovNode *RenderNode, epoch uint64, fn func(*Cx)) {
 	ov := ovNode.overlayCold()
 	if curTree == nil || ov == nil || ov.dismissState != overlayDismissIdle {
 		return
@@ -346,6 +368,7 @@ func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *Ren
 	ovID := ovNode.id
 	ov.dismissedEpoch = epoch
 	ov.dismissState = overlayDismissInFlight
+	ov.dismissTicket.claimInteractive()
 	defer func() {
 		if t := r.tree(); t != nil {
 			if c := t.arena.resolve(ovID).overlayCold(); c != nil && c.dismissState == overlayDismissInFlight {
@@ -353,7 +376,7 @@ func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *Ren
 			}
 		}
 	}()
-	r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
+	r.invokeOverlayDismiss(curTree, ovNode, fn)
 }
 
 func (r *inputRouter) dismissFaultModal(t *treeStore, ovNode *RenderNode, epoch uint64) {

@@ -500,3 +500,23 @@ var (
 	_ Element      = (*DivElement)(nil)
 	_ nilCheckable = (*DivElement)(nil)
 )
+
+// DeclareAction registers desc in the window/App action catalog while this
+// container is mounted and visible, without wiring click, keyboard, modal,
+// press, or semantic activate capabilities. Passing nil or an unnamed
+// descriptor clears any earlier DeclareAction on this builder.
+func (d *DivElement) DeclareAction(desc ActionDescriptor) *DivElement {
+	if d == nil {
+		return nil
+	}
+	meta := actionDescriptorMeta(desc)
+	if meta == nil {
+		if d.interact != nil {
+			d.interact.declaredAction = nil
+			d.pruneInteract()
+		}
+		return d
+	}
+	d.ensureInteract().declaredAction = meta
+	return d
+}

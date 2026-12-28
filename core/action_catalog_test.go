@@ -586,3 +586,156 @@ func TestSyncNodeInteractClearsLastAction(t *testing.T) {
 		t.Fatal("expected host hidden solo.act masked")
 	}
 }
+
+func TestDivDeclareActionCatalogAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	// 1. actionDescriptorMeta 4 branches: nil, typed-nil (*Action / *ActionOf), unnamed, valid.
+	var nilAct *Action
+	var nilActOf *ActionOf[int]
+	unnamed := NewAction("", Read)
+	actA := NewAction("catalog.alpha", Read)
+	actB := NewActionOf[int]("catalog.beta", Mutate)
+	if actionDescriptorMeta(nil) != nil ||
+		actionDescriptorMeta(nilAct) != nil ||
+		actionDescriptorMeta(nilActOf) != nil ||
+		actionDescriptorMeta(unnamed) != nil ||
+		actionDescriptorMeta(actA) != actA.meta ||
+		actionDescriptorMeta(actB) != actB.meta {
+		t.Fatal("actionDescriptorMeta 4-branch contract mismatch")
+	}
+
+	// 2. Build-time divInteract.declaredAction overwrite A->B and nil clear (plus nil receiver safety).
+	var nilDiv *DivElement
+	if nilDiv.DeclareAction(actA) != nil {
+		t.Fatal("nil DivElement.DeclareAction must return nil")
+	}
+	d := Div().DeclareAction(actA)
+	if d.interact == nil || d.interact.declaredAction != actA.meta {
+		t.Fatal("DeclareAction(actA) did not set divInteract.declaredAction")
+	}
+	d.DeclareAction(actB)
+	if d.interact.declaredAction != actB.meta {
+		t.Fatal("DeclareAction(actB) did not overwrite divInteract.declaredAction")
+	}
+	d.DeclareAction(nil)
+	if d.interact != nil {
+		t.Fatal("DeclareAction(nil) must prune empty divInteract")
+	}
+
+	// 3. Catalog registration, hide removal, and 5-way isolation (click, key L2, modal, :active, semantic activate).
+	app := NewApp()
+	showHost := NewState(true)
+	useB := NewState(false)
+	clearDecl := NewState(false)
+	hostRef := NewRef()
+	cardClicks := 0
+	keyBubbleHits := 0
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                200,
+		Height:               140,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			var desc ActionDescriptor = actA
+			if useB.Get(cx) {
+				desc = actB
+			}
+			if clearDecl.Get(cx) {
+				desc = nil
+			}
+			return Div(
+				Div().ID("decl-div").Ref(hostRef).Focusable(true).
+					DeclareAction(actA).DeclareAction(desc).
+					Style(NewStyle().Width(80).Height(40).Hidden(!showHost.Get(cx)).Build()),
+			).Style(NewStyle().Width(120).Height(80).Build()).
+				OnClick(func(*Cx) { cardClicks++ }).
+				OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+					if ev.Key == KeyEnter {
+						keyBubbleHits++
+						return true
+					}
+					return false
+				})
+		}),
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	hostNode := tree.arena.resolve(hostRef.NodeID())
+	if hostNode == nil || hostNode.cold == nil || hostNode.cold.interact == nil || hostNode.cold.interact.declaredAction != actA.meta {
+		t.Fatalf("reconciled interactCold.declaredAction mismatch: %+v", hostNode)
+	}
+	if app.lookupAction("catalog.alpha") != actA.meta {
+		t.Fatal("DeclareAction did not register actA in App action catalog")
+	}
+
+	// 5-way isolation checks:
+	// (a) Pointer click passes through decl-div to parent card (not a click target) and sets no :active.
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 20, Y: 20}})
+	hc.Frame()
+	if hostNode.flags&flagHasActive != 0 {
+		t.Fatal("DeclareAction-only Div must not become :active target")
+	}
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+	hc.Frame()
+	if cardClicks != 1 {
+		t.Fatalf("DeclareAction-only Div intercepted click from parent card: cardClicks=%d", cardClicks)
+	}
+	// (b) Keyboard L2 does NOT treat decl-div as keyActivatable -> Enter bubbles to parent OnKeyDown.
+	hc.win.requestFocusRef(hostRef)
+	hc.Settle()
+	hc.win.sendKey(KeyEvent{Key: KeyEnter})
+	hc.Frame()
+	if keyBubbleHits != 1 {
+		t.Fatalf("DeclareAction-only Div swallowed Enter in L2: keyBubbleHits=%d", keyBubbleHits)
+	}
+	// (c) Semantic capabilities: no semActActivate.
+	if semanticNodeSupportsAction(tree, hostNode, semActActivate) {
+		t.Fatal("DeclareAction-only Div must not expose semActActivate")
+	}
+
+	// Update A -> B, hide removes from catalog, show restores, clear removes.
+	useB.Set(true)
+	hc.Frame()
+	if app.lookupAction("catalog.alpha") != nil || app.lookupAction("catalog.beta") != actB.meta {
+		t.Fatalf("DeclareAction A->B catalog update failed: a=%v b=%v", app.lookupAction("catalog.alpha"), app.lookupAction("catalog.beta"))
+	}
+	showHost.Set(false)
+	hc.Frame()
+	if app.lookupAction("catalog.beta") != nil {
+		t.Fatal("hiding DeclareAction Div must remove action from catalog")
+	}
+	showHost.Set(true)
+	hc.Frame()
+	if app.lookupAction("catalog.beta") != actB.meta {
+		t.Fatal("re-showing DeclareAction Div must restore action in catalog")
+	}
+	clearDecl.Set(true)
+	hc.Frame()
+	if app.lookupAction("catalog.beta") != nil {
+		t.Fatal("clearing DeclareAction(nil) must remove action from catalog")
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after DeclareAction transitions failed: %v", err)
+	}
+
+	// 4. White-box compareDeclaredAction / compareNodeInteract all branches.
+	nA := &RenderNode{cold: &nodeCold{interact: &interactCold{declaredAction: actA.meta}}}
+	nB := &RenderNode{cold: &nodeCold{interact: &interactCold{declaredAction: actB.meta}}}
+	nNil := &RenderNode{cold: &nodeCold{interact: &interactCold{}}}
+	if err := compareNodeInteract("/eq", nA, nA); err != nil {
+		t.Fatalf("compareNodeInteract equal declaredAction failed: %v", err)
+	}
+	if err := compareNodeInteract("/nil", nNil, nNil); err != nil {
+		t.Fatalf("compareNodeInteract nil declaredAction failed: %v", err)
+	}
+	if err := compareNodeInteract("/pres", nA, nNil); err == nil {
+		t.Fatal("expected declaredAction presence mismatch")
+	}
+	if err := compareNodeInteract("/diff", nA, nB); err == nil {
+		t.Fatal("expected declaredAction meta mismatch")
+	}
+}

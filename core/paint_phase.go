@@ -337,6 +337,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt)
 	}
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)

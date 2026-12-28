@@ -228,7 +228,7 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 	prevCurXF := p.scrollbar.curXF
 	prevEffectDepth := p.scrollbar.effectDepth
 	es, er, effActive := nodeVisualEffect(n)
-	nextPhys, okStep := prevPhys.stepNode(n)
+	nextPhys, _, okStep := prevPhys.stepNode(n, p.paintWantScaleLayer(n))
 	if !okStep || (effActive && n.hitExtent.Empty()) {
 		return
 	}
@@ -389,7 +389,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			active[axis] = hoverMatches || dragMatches
 		}
 	}
-	geoms := computeScrollbarGeometry(n, rs, s, active)
+	geoms := computeScrollbarGeometryWith(n, rs, s, active, p.paintWantScaleLayer)
 	now := p.scrollbarSampleNow()
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))

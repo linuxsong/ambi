@@ -346,8 +346,6 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
 		return true
 	}
-	rs, _ := n.effectiveResolvedStyle()
-	p.syncNodeScrollableStyle(n, rs)
 	return false
 }
 
@@ -404,11 +402,7 @@ func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 		for i := range tx.dynEntries {
 			e := &tx.dynEntries[i]
 			if n := e.node; n != nil && n.flags&flagDead == 0 {
-				dirty := dirtyStyle
-				if e.hasScrollSnap {
-					dirty |= dirtyLayout | dirtySummary | dirtyPaint | dirtySemantics
-				}
-				p.tree.markDirty(n, dirty)
+				p.tree.markDirty(n, dirtyStyle|dirtyLayout|dirtySummary|dirtyPaint|dirtySemantics)
 			}
 		}
 		for _, id := range tx.presentedNodes {
@@ -811,6 +805,10 @@ func (p *framePipeline) paintScaleCooldownEnd(n *RenderNode) time.Time {
 		return n.cold.anim.scaleCooldownEnd
 	}
 	return time.Time{}
+}
+
+func (p *framePipeline) paintWantScaleLayer(n *RenderNode) bool {
+	return p.paintScaleCooldownEnd(n).After(p.now)
 }
 
 func (p *framePipeline) hasStagedOrLiveAnim(n *RenderNode) bool {

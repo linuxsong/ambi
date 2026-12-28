@@ -30,6 +30,7 @@ type editableClickLayoutIdentity struct {
 	weight     Weight
 	lang       langID
 	family     familyID
+	effXF      scrollbarAffine2D
 }
 
 type editableClickRecord struct {
@@ -104,6 +105,7 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		weight:     ec.weight,
 		lang:       ec.lang,
 		family:     ec.family,
+		effXF:      nodeSameLayerAffine2D(t, target),
 	}
 	if multi {
 		if sc := target.scrollCold(); sc != nil {
@@ -367,11 +369,14 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 	if !ec.effectiveMultiLine() {
 		return r.editableHitOffset(t, n, winPos)
 	}
+	hitPos, isLocal, ok := editablePointerPos(t, n, winPos)
+	if !ok {
+		return 0, text.AffinityStrong, false
+	}
 	visPadBox, topClipped, bottomClipped, ok := editableVisiblePadBox(t, n)
 	if !ok {
 		return 0, text.AffinityStrong, false
 	}
-	hitPos := winPos
 	sc := n.scrollCold()
 	if hitPos.Y < visPadBox.Y && (editableEdgeCanScrollFurther(sc, -1) || topClipped) {
 		hitPos.Y = visPadBox.Y
@@ -379,13 +384,30 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 		scale := normalizeScale(t.presentedScale)
 		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
 	}
-	return r.editableHitOffset(t, n, hitPos)
+	return r.editableHitOffsetInSpace(t, n, hitPos, isLocal)
 }
 
 func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
-	winBounds, ok := nodeWindowBounds(t, n)
+	pos, isLocal, ok := editablePointerPos(t, n, winPos)
 	if !ok {
 		return 0, text.AffinityStrong, false
+	}
+	return r.editableHitOffsetInSpace(t, n, pos, isLocal)
+}
+
+func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos Point, isLocal bool) (int, text.Affinity, bool) {
+	var dx, dy float32
+	if isLocal {
+		if n.flags&flagHidden != 0 {
+			return 0, text.AffinityStrong, false
+		}
+	} else {
+		winBounds, ok := nodeWindowBounds(t, n)
+		if !ok {
+			return 0, text.AffinityStrong, false
+		}
+		dx = winBounds.X - n.bounds.X
+		dy = winBounds.Y - n.bounds.Y
 	}
 	ec := n.editableCold()
 	state := ec.state
@@ -393,8 +415,6 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 		return 0, text.AffinityStrong, true
 	}
 	localPadBox, localContentRect, pad := editablePaddingAndContentRect(n)
-	dx := winBounds.X - n.bounds.X
-	dy := winBounds.Y - n.bounds.Y
 	contentX := localContentRect.X + dx
 	contentY := localContentRect.Y + dy
 	padBoxY := localPadBox.Y + dy
@@ -410,7 +430,7 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 		}
 		textOriginY := padBoxY + pad[0] - scrollY
 		shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
-		idx, aff := ec.blocks.IndexAt((winPos.X-contentX)*scale, (winPos.Y-textOriginY)*scale, shiftFn)
+		idx, aff := ec.blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
 		return idx, aff, true
 	}
 	if ec.para == nil || len(ec.para.Lines) == 0 || ec.layoutTextRev != state.textRev {
@@ -425,7 +445,7 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 	}
 	focused := n.flags&flagHasFocus != 0 && r.win.active
 	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, ec.committedScrollX)
-	projIdx, aff := line.IndexAtX((winPos.X - originX) * scale)
+	projIdx, aff := line.IndexAtX((pos.X - originX) * scale)
 	return projToOrigOffset(projIdx, ec.breakMap), aff, true
 }
 
@@ -505,9 +525,52 @@ func editableEdgeScrollVelocity(dist float32) float32 {
 	return 120 + t*(900-120)
 }
 
-// editableVisiblePadBox returns the editable node's window-space padding box
-// intersected with all ancestor/root/overlay clips, along with whether the
-// top or bottom edge is strictly clipped by that clip rect.
+func nodeChainHas25D(n *RenderNode) bool {
+	for cur := n; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if _, _, effActive := nodeVisualEffect(cur); effActive {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeSameLayerAffine2D(t *treeStore, target *RenderNode) scrollbarAffine2D {
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, has25D := appendSameLayerChain(chainBuf[:0], target)
+	if !has25D {
+		return scrollbarAffine2D{}
+	}
+	scale := normalizeScale(t.presentedScale)
+	xf := identityScrollbarAffine2D()
+	for i, cur := range slices.Backward(chain) {
+		if es, er, effActive := nodeVisualEffect(cur); effActive {
+			xf = xf.concatEffect(effectOriginPoint(cur), es, er)
+		}
+		if i > 0 && cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				sh := sc.presentedScrollShift(scale)
+				xf = xf.translate(-sh.X, -sh.Y)
+			}
+		}
+	}
+	return xf
+}
+
+func editablePointerPos(t *treeStore, n *RenderNode, winPos Point) (Point, bool, bool) {
+	if nodeChainHas25D(n) {
+		localPos, ok := windowToNodeHitPoint(t, n, winPos)
+		if !ok {
+			return Point{}, true, false
+		}
+		return localPos, true, true
+	}
+	return winPos, false, true
+}
+
+// editableVisiblePadBox returns the editable node's visible padding box
+// intersected with all ancestor/root/overlay clips (in node-local hit space
+// under active 2.5D transforms, or window space otherwise), along with whether
+// the top or bottom edge is strictly clipped by that clip rect.
 func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClipped, bottomClipped, ok bool) {
 	if t == nil || n == nil || n.flags&flagHidden != 0 {
 		return Rect{}, false, false, false
@@ -515,6 +578,20 @@ func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClip
 	localPadBox, _, _ := editablePaddingAndContentRect(n)
 	if localPadBox.Empty() {
 		return Rect{}, false, false, false
+	}
+	var chainBuf [nodeChainStackCap]*RenderNode
+	if chain, has25D := appendSameLayerChain(chainBuf[:0], n); has25D {
+		clip, okClip := computeNodeLocalClip25D(chain, normalizeScale(t.presentedScale), nodeHasPresentedScaleLayer)
+		if !okClip {
+			return Rect{}, false, false, false
+		}
+		vis := localPadBox.Intersect(clip)
+		if vis.Empty() {
+			return Rect{}, false, false, false
+		}
+		topClipped = clip.Y > localPadBox.Y
+		bottomClipped = clip.Y+clip.Height < localPadBox.Y+localPadBox.Height
+		return vis, topClipped, bottomClipped, true
 	}
 	winPadBox := shiftRectToWindowCoords(t, n, localPadBox)
 	clip := nodeWindowClipRect(t, n)
@@ -546,14 +623,24 @@ func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
 	r.syncEditableEdgeScrollTimerAt(n, winPos, r.eventNow())
 }
 
-func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
-	winPadBox, sc, ok := r.editableScrollablePadBox(r.tree(), n)
+func (r *inputRouter) editableEdgeScrollContext(t *treeStore, n *RenderNode, winPos Point) (*scrollCold, int, float32, bool) {
+	pos, _, ok := editablePointerPos(t, n, winPos)
 	if !ok {
-		r.disarmEditableEdgeScrollTimer()
-		return
+		return nil, 0, 0, false
 	}
-	dir, _ := editableEdgeScrollDirection(winPadBox, winPos.Y)
+	padBox, sc, ok := r.editableScrollablePadBox(t, n)
+	if !ok {
+		return nil, 0, 0, false
+	}
+	dir, dist := editableEdgeScrollDirection(padBox, pos.Y)
 	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
+		return nil, 0, 0, false
+	}
+	return sc, dir, dist, true
+}
+
+func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
+	if _, _, _, ok := r.editableEdgeScrollContext(r.tree(), n, winPos); !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}
@@ -597,13 +684,8 @@ func (w *Window) onEditableEdgeScrollTick() {
 		r.stopEditableDrag()
 		return
 	}
-	winPadBox, sc, ok := r.editableScrollablePadBox(t, n)
+	sc, dir, dist, ok := r.editableEdgeScrollContext(t, n, d.lastPos)
 	if !ok {
-		r.disarmEditableEdgeScrollTimer()
-		return
-	}
-	dir, dist := editableEdgeScrollDirection(winPadBox, d.lastPos.Y)
-	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}

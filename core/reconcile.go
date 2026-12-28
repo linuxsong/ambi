@@ -310,7 +310,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		t.markExistingActive(st, oldRoot, rootPath)
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
-		t.app.withPhase(phaseBuild, runBody)
+		t.app.withBuildPhase(t, runBody)
 	} else {
 		runBody()
 	}

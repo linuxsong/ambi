@@ -525,7 +525,7 @@ func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) 
 	pt := winPt
 	for i, cur := range slices.Backward(chain) {
 		var ok bool
-		phys, ok = phys.stepNode(cur)
+		phys, _, ok = phys.stepNode(cur, nodeHasPresentedScaleLayer(cur))
 		if !ok {
 			return Point{}, false
 		}
@@ -766,7 +766,7 @@ func buildLocalScrollbarAxisGeom(
 	}
 }
 
-func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rect, bool) {
+func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
 	top := chain[len(chain)-1]
 	clip := layerRootViewport(top)
 	if clip.Empty() {
@@ -776,7 +776,7 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rec
 	for i, cur := range slices.Backward(chain) {
 		es, er, effActive := nodeVisualEffect(cur)
 		var ok bool
-		phys, ok = phys.stepNode(cur)
+		phys, _, ok = phys.stepNode(cur, wantScaleLayer(cur))
 		if !ok || (effActive && cur.inkBounds.Empty()) {
 			return Rect{}, false
 		}
@@ -810,6 +810,14 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rec
 			}
 		}
 	}
+	return clip, true
+}
+
+func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
+	clip, ok := computeNodeLocalClip25D(chain, s, wantScaleLayer)
+	if !ok {
+		return Rect{}, false
+	}
 	localVisPB := pb.Intersect(clip)
 	if localVisPB.Empty() {
 		return Rect{}, false
@@ -818,6 +826,16 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32) (Rec
 }
 
 func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
+	return computeScrollbarGeometryWith(n, rs, scale, active, nodeHasPresentedScaleLayer)
+}
+
+func computeScrollbarGeometryWith(
+	n *RenderNode,
+	rs *resolvedStyle,
+	scale float32,
+	active [2]bool,
+	wantScaleLayer func(*RenderNode) bool,
+) [2]scrollbarAxisGeom {
 	if n == nil || n.flags&(flagDead|flagHidden|flagCollapsed) != 0 || n.flags&flagScrollable == 0 {
 		return [2]scrollbarAxisGeom{}
 	}
@@ -833,21 +851,14 @@ func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, a
 		return [2]scrollbarAxisGeom{}
 	}
 	var chainBuf [nodeChainStackCap]*RenderNode
-	chain := chainBuf[:0]
-	has25D := false
-	for cur := n; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-		chain = append(chain, cur)
-		if _, _, effActive := nodeVisualEffect(cur); effActive {
-			has25D = true
-		}
-	}
+	chain, has25D := appendSameLayerChain(chainBuf[:0], n)
 	canDrawY := sc.canScrollY && sc.max.Y > sc.min.Y && effectiveScrollbarVisibility(n, rs, scrollbarVertical) != ScrollbarVisibilityHidden
 	canDrawX := sc.canScrollX && sc.max.X > sc.min.X && effectiveScrollbarVisibility(n, rs, scrollbarHorizontal) != ScrollbarVisibilityHidden
 	if !canDrawY && !canDrawX {
 		return [2]scrollbarAxisGeom{}
 	}
 	if has25D {
-		localVisPB, ok := computeScrollbarLocalVisPB25D(chain, pb, s)
+		localVisPB, ok := computeScrollbarLocalVisPB25D(chain, pb, s, wantScaleLayer)
 		if !ok {
 			return [2]scrollbarAxisGeom{}
 		}

@@ -244,6 +244,16 @@ func (a *Animated[T]) Value(at FrameClock) T {
 		return a.targetRaw
 	}
 	val, _, phase, wakeAt := a.evalAt(at.frameTime(), at.motionMode(), at.motionEpoch(), clockTheme(at))
+	if isColorAnimated[T]() && phase == animMoving {
+		if cx, ok := at.(*Cx); ok {
+			if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+				cx.readTarget.readScope = true
+			}
+			if cx.themeDep != nil {
+				cx.recordRead(cx.themeDep)
+			}
+		}
+	}
 	recordClockPhase(at, phase, wakeAt)
 	return val
 }

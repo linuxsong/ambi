@@ -3919,7 +3919,11 @@ func TestSkipPaintExactDelayStartDoesNotFreezeTransition(t *testing.T) {
 			rs, _ := box.effectiveResolvedStyle()
 			blueR := blue.Resolve(LightTheme()).R
 			redR := red.Resolve(LightTheme()).R
-			if rs == nil || !(rs.bg.R > blueR+0.1 && rs.bg.R < redR+0.2) {
+			maxR := redR - 0.1
+			if tc.ease == Spring {
+				maxR = redR + 0.2
+			}
+			if rs == nil || !(rs.bg.R > blueR+0.1 && rs.bg.R < maxR) {
 				t.Fatalf("%s: expected mid-flight bg at t0+150ms, got %+v", tc.name, rs)
 			}
 			if tc.withOp && !(box.opacity > 0.35) {
@@ -4305,5 +4309,447 @@ func TestScaleLayerCooldownNaturalExpiryDirtyStyleMarksDirtyPaint(t *testing.T) 
 	}
 	if box.cold.anim != nil {
 		t.Fatalf("expected anim cleared after cooldown expiry, got %+v", box.cold.anim)
+	}
+}
+
+func TestSkipPaintUnchangedNextAnimDelayOrCooldownChangeMarksDirtyStyle(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+	blue := testRGB(0.1, 0.2, 0.9)
+
+	t.Run("delayAt_changed_while_nextAnim_equal", func(t *testing.T) {
+		t.Parallel()
+		step := NewState(0)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			s := step.Get(cx)
+			sb := NewStyle().Width(60).Height(30).Background(blue).Opacity(0.2).
+				Transition(200 * time.Millisecond).Ease(Linear)
+			switch s {
+			case 1:
+				sb.Opacity(1.0)
+			case 2:
+				sb.Opacity(1.0).Background(red).Delay(50 * time.Millisecond)
+			}
+			return Column(
+				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+				Div().Ref(boxRef).Style(sb.Build()),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start Opacity moving at t0.
+		step.Set(1)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// At t0+20ms, add delayed Background (start = t0+70ms) while Opacity remains moving.
+		hc.Advance(20 * time.Millisecond)
+		step.Set(2)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		pipe := hc.pipeline()
+		delayStart := hc.liveTree().anim.delayWakes[box.id].transitionAt
+		if delayStart.IsZero() || !hc.liveTree().anim.hasTransition(box.id) {
+			t.Fatalf("expected moving opacity + armed delayAt, got delayStart=%v moving=%v",
+				delayStart, hc.liveTree().anim.hasTransition(box.id))
+		}
+
+		// Trigger skipPaint flush at exact now == delayStart: *n.cold.anim == e.nextAnim and
+		// hasTransition == e.moving == true, yet rec.transitionAt != e.delayAt (zero).
+		pipe.now = delayStart
+		pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+		pipe.tree.markDirty(box, dirtyStyle)
+		c0 := hc.Counters()
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		c1 := hc.Counters()
+		if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
+			t.Fatalf("expected skipPaint flush: %+v -> %+v", c0, c1)
+		}
+		if box.dirty&dirtyStyle == 0 {
+			t.Fatal("expected skipPaint to mark dirtyStyle when delayAt changed with unchanged nextAnim")
+		}
+		if err := pipe.lastVerifyErr; err != nil {
+			t.Fatalf("skipPaint incremental verification failed: %v", err)
+		}
+
+		// Next painted frame advances cleanly and clears transitionAt.
+		pipe.now = delayStart.Add(100 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if !hc.liveTree().anim.delayWakes[box.id].transitionAt.IsZero() {
+			t.Fatalf("expected transitionAt cleared after delayed bg started, got %v",
+				hc.liveTree().anim.delayWakes[box.id].transitionAt)
+		}
+	})
+
+	t.Run("cooldownEnd_changed_while_nextAnim_equal", func(t *testing.T) {
+		t.Parallel()
+		scaled := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sc := float32(1)
+			if scaled.Get(cx) {
+				sc = 1.5
+			}
+			return Column(
+				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
+				Div().Ref(boxRef).Style(
+					NewStyle().Width(60).Height(30).Background(blue).
+						ScaleEffect(sc).Transition(100*time.Millisecond).Ease(Linear).Build(),
+				),
+			)
+		}), true)
+		hc.Settle()
+		scaled.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond) // settled into 160ms scaleCooldownEnd
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.scaleCooldownEnd.IsZero() {
+			t.Fatal("expected active scaleCooldownEnd")
+		}
+		// Desync recorded scaleCooldownAt so skipPaint must detect !rec.scaleCooldownAt.Equal(e.cooldownEnd)
+		// while *n.cold.anim == e.nextAnim, hasTransition == false == e.moving, and transitionAt == zero == e.delayAt.
+		hc.liveTree().anim.setDelayWake(box.id, delaySlotScaleCooldown, time.Time{})
+		pipe := hc.pipeline()
+		pipe.now = pipe.now.Add(10 * time.Millisecond)
+		pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+		pipe.tree.markDirty(box, dirtyStyle)
+		pipe.verifyOnly = true
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		pipe.verifyOnly = false
+		if box.dirty&dirtyStyle == 0 {
+			t.Fatal("expected skipPaint to mark dirtyStyle when cooldownEnd differed from recorded scaleCooldownAt")
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+	})
+}
+
+func TestRollbackStyleAnimTxMarksFullDirtyForAllLiveDynEntries(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+
+	for _, tc := range []struct {
+		name       string
+		hoverStyle Style
+		verifyBase func(t *testing.T, box *RenderNode)
+	}{
+		{
+			name:       "hover_width_100_to_200",
+			hoverStyle: NewStyle().Width(200).Build(),
+			verifyBase: func(t *testing.T, box *RenderNode) {
+				t.Helper()
+				if !approxFloat32(box.bounds.Width, 100, 0.5) {
+					t.Fatalf("expected rolled-back width=100 after un-hover, got %v", box.bounds.Width)
+				}
+			},
+		},
+		{
+			name:       "hover_hidden_true",
+			hoverStyle: NewStyle().Hidden(true).Build(),
+			verifyBase: func(t *testing.T, box *RenderNode) {
+				t.Helper()
+				if box.flags&flagHidden != 0 || !approxFloat32(box.bounds.Width, 100, 0.5) {
+					t.Fatalf("expected visible width=100 after un-hover, flags=%v width=%v", box.flags, box.bounds.Width)
+				}
+			},
+		},
+		{
+			name:       "hover_scale_effect_2",
+			hoverStyle: NewStyle().ScaleEffect(2).Build(),
+			verifyBase: func(t *testing.T, box *RenderNode) {
+				t.Helper()
+				es, er, active := nodeVisualEffect(box)
+				if active || es != 1 || er != 0 {
+					t.Fatalf("expected reset ScaleEffect(1) after un-hover, got scale=%v rot=%v active=%v", es, er, active)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			boxRef := NewRef()
+			hc := newAnimManualHeadless(t, Div(
+				Div().Ref(boxRef).Style(
+					NewStyle().Width(100).Height(40).Background(blue).Hover(tc.hoverStyle).Build(),
+				),
+			).Style(NewStyle().Width(300).Height(100).Build()), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			box := resolveNodeByRef(hc, boxRef)
+			tc.verifyBase(t, box)
+
+			// Hover enters box and triggers pre-PONR panic AFTER Phase 3a layout wrote hover style to Taffy.
+			pipe := hc.pipeline()
+			pipe.beforePublishStepHook = func(step int) {
+				if step == 2 {
+					panic("pre-PONR panic during hover frame")
+				}
+			}
+			panicked := false
+			func() {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				hc.SendPointer(corebridge.PointerInput{
+					Phase:     corebridge.PointerPhaseMove,
+					Type:      corebridge.PointerTypeMouse,
+					Primary:   true,
+					PointerID: int(MousePointerID),
+					PositionX: 50,
+					PositionY: 20,
+				})
+				hc.Frame()
+			}()
+			pipe.beforePublishStepHook = nil
+			if !panicked {
+				t.Fatal("expected pre-PONR panic")
+			}
+			const wantDirty = dirtyStyle | dirtyLayout | dirtySummary | dirtyPaint | dirtySemantics
+			if box.dirty&wantDirty != wantDirty {
+				t.Fatalf("rollbackStyleAnimTx must mark full dirty bits on rolled-back dynEntry, got %v want %v", box.dirty, wantDirty)
+			}
+
+			// Un-hover on next frame: Taffy/summary/paint must converge back to baseline with incremental verify clean.
+			hc.SendPointer(corebridge.PointerInput{
+				Phase:     corebridge.PointerPhaseMove,
+				Type:      corebridge.PointerTypeMouse,
+				Primary:   true,
+				PointerID: int(MousePointerID),
+				PositionX: 280,
+				PositionY: 90,
+			})
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			tc.verifyBase(t, box)
+		})
+	}
+}
+
+func TestRollbackStyleAnimTxPreservesScrollabilityWithoutStaleFallback(t *testing.T) {
+	t.Parallel()
+	bgStyle := NewStyle().Width(100).Height(60).Background(testRGB(0.2, 0.4, 0.8)).Build()
+	scrollYStyle := NewStyle().OverflowYScroll().Build()
+	overflowHiddenStyle := NewStyle().OverflowHidden().Build()
+
+	t.Run("scrollable_static_to_multistyle_chain_preserves_scroll_state", func(t *testing.T) {
+		t.Parallel()
+		useChain := NewState(false)
+		boxRef := NewRef()
+		ctrl := NewScrollController()
+		onScrollCalls := 0
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			d := Div(
+				Div().Style(NewStyle().Width(100).Height(300).Build()),
+			).Ref(boxRef).ScrollController(ctrl).OnScroll(func(*Cx, ScrollInfo) {
+				onScrollCalls++
+			})
+			if useChain.Get(cx) {
+				// s0 has no scroll, s1 adds OverflowYScroll: scrollability unchanged (hasScrollSnap == false).
+				return d.Style(bgStyle).Style(scrollYStyle)
+			}
+			return d.Style(NewStyle().Width(100).Height(60).OverflowYScroll().Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.Run(func(any) {
+			ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 120, ScrollOptions{})
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		sc := box.scrollCold()
+		if sc == nil || !approxFloat32(sc.offset.Y, 120, 0.5) || sc.max.Y <= 0 {
+			t.Fatalf("unexpected pre-panic scroll state: %+v", sc)
+		}
+		prevMax := sc.max.Y
+		callsBefore := onScrollCalls
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic switching scrollable static to multi-style chain")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			useChain.Set(true)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		if box.flags&flagScrollable == 0 || sc.offset.Y != 120 || sc.max.Y != prevMax {
+			t.Fatalf("rollback corrupted scrollable node: flags=%v offset=%+v max=%+v want maxY=%v",
+				box.flags, sc.offset, sc.max, prevMax)
+		}
+		if onScrollCalls != callsBefore {
+			t.Fatalf("rollback triggered spurious OnScroll calls: %d -> %d", callsBefore, onScrollCalls)
+		}
+
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.flags&flagScrollable == 0 || !approxFloat32(sc.offset.Y, 120, 0.5) {
+			t.Fatalf("post-recovery scroll state mismatch: flags=%v offset=%+v", box.flags, sc.offset)
+		}
+	})
+
+	t.Run("non_scrollable_static_to_override_chain_stays_non_scrollable", func(t *testing.T) {
+		t.Parallel()
+		useChain := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			d := Div(
+				Div().Style(NewStyle().Width(100).Height(300).Build()),
+			).Ref(boxRef)
+			if useChain.Get(cx) {
+				// s0 has OverflowYScroll, s1 overrides to OverflowHidden: effectively non-scrollable (hasScrollSnap == false).
+				return d.Style(NewStyle().Width(100).Height(60).OverflowYScroll().Build()).Style(overflowHiddenStyle)
+			}
+			return d.Style(NewStyle().Width(100).Height(60).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		if box.flags&flagScrollable != 0 || box.scrollCold() != nil {
+			t.Fatalf("precondition failed: expected non-scrollable box, flags=%v sc=%+v", box.flags, box.scrollCold())
+		}
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic switching non-scrollable static to override chain")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			useChain.Set(true)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		if box.flags&flagScrollable != 0 || box.scrollCold() != nil {
+			t.Fatalf("rollback falsely marked non-scrollable node scrollable: flags=%v sc=%+v", box.flags, box.scrollCold())
+		}
+
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.flags&flagScrollable != 0 {
+			t.Fatalf("post-recovery node must remain non-scrollable, flags=%v", box.flags)
+		}
+	})
+}
+
+func TestResolveStaticNodeStyleScrollRollbackRestoresClipsFlag(t *testing.T) {
+	t.Parallel()
+	makeVisible := NewState(false)
+	boxRef := NewRef()
+	ctrl := NewScrollController()
+
+	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		sb := NewStyle().Width(100).Height(60)
+		if makeVisible.Get(cx) {
+			sb.Opacity(0.4)
+		} else {
+			sb.OverflowYScroll().Opacity(0.8)
+		}
+		return Div(
+			Div().Style(NewStyle().Width(100).Height(300).Build()),
+		).Ref(boxRef).ScrollController(ctrl).Style(sb.Build())
+	}), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.Run(func(any) {
+		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 100, ScrollOptions{})
+	})
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	box := resolveNodeByRef(hc, boxRef)
+	if box.flags&flagScrollable == 0 || box.flags&flagClips == 0 || !approxFloat32(box.opacity, 0.8, 1e-4) {
+		t.Fatalf("precondition failed: flags=%v opacity=%v", box.flags, box.opacity)
+	}
+
+	pipe := hc.pipeline()
+	pipe.beforePublishStepHook = func(step int) {
+		if step == 2 {
+			panic("pre-PONR panic on static OverflowYScroll -> OverflowVisible")
+		}
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		makeVisible.Set(true)
+		hc.Frame()
+	}()
+	pipe.beforePublishStepHook = nil
+	if !panicked {
+		t.Fatal("expected pre-PONR panic")
+	}
+	if box.flags&flagScrollable == 0 || box.flags&flagClips == 0 {
+		t.Fatalf("rollback must preserve flagScrollable => flagClips invariant: flags=%v", box.flags)
+	}
+	if !approxFloat32(box.opacity, 0.8, 1e-4) {
+		t.Fatalf("rollback must restore pre-frame opacity=0.8, got %v", box.opacity)
+	}
+	if sc := box.scrollCold(); sc == nil || !approxFloat32(sc.offset.Y, 100, 0.5) {
+		t.Fatalf("rollback must preserve scroll offset=100, got %+v", sc)
+	}
+
+	makeVisible.Set(false)
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if box.flags&flagScrollable == 0 || box.flags&flagClips == 0 {
+		t.Fatalf("post-recovery node must retain flagScrollable & flagClips: flags=%v", box.flags)
 	}
 }

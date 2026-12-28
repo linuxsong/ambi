@@ -31,6 +31,14 @@ type appMotionState struct {
 	movementVersion        uint64
 	allMotionVersion       uint64
 	nextSettleKey          uint64
+	activeBuildTree        *treeStore
+}
+
+func (a *App) withBuildPhase(t *treeStore, fn func()) {
+	prevTree := a.motion.activeBuildTree
+	a.motion.activeBuildTree = t
+	defer func() { a.motion.activeBuildTree = prevTree }()
+	a.withPhase(phaseBuild, fn)
 }
 
 func motionModeAllowsAxis(mode platform.MotionMode, axis motionEpochAxis) bool {

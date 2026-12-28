@@ -583,12 +583,16 @@ func (q *timerQueue) discardInternalDue(limitNow time.Time) {
 	}
 }
 
-func (q *timerQueue) discardDueByMask(limitNow time.Time, mask timerLimitMask) {
+func (w *Window) discardDueByMask(limitNow time.Time, mask timerLimitMask) {
 	if mask&timerLimitUser != 0 {
-		q.discardDue(limitNow)
+		w.timers.discardDue(limitNow)
 	}
 	if mask&timerLimitInternal != 0 {
-		q.discardInternalDue(limitNow)
+		w.recoverScrollbarIdleTimer(limitNow)
+		w.timers.discardInternalDue(limitNow)
+		if w.input.editable.drag.active {
+			w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
+		}
 	}
 }
 
@@ -957,7 +961,7 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 	completed := false
 	defer func() {
 		if hitMask != 0 && !w.closed {
-			w.timers.discardDueByMask(limitNow, hitMask)
+			w.discardDueByMask(limitNow, hitMask)
 		}
 		w.timers.draining = false
 		w.timers.drainNow = time.Time{}
@@ -1022,11 +1026,7 @@ func (w *Window) drainOneInternalTimer(limitNow time.Time, budgets *timerBudgets
 	}
 	if budgets.internal <= 0 {
 		*hitMask |= timerLimitInternal
-		w.recoverScrollbarIdleTimer(limitNow)
-		w.timers.discardInternalDue(limitNow)
-		if w.input.editable.drag.active {
-			w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
-		}
+		w.discardDueByMask(limitNow, timerLimitInternal)
 		w.reportWindowError(errTimerLimitExceeded)
 		return
 	}

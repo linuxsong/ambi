@@ -851,7 +851,7 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	}
 	localViewport := viewport
 	es, er, effActive := nodeVisualEffect(n)
-	nextPhys, ok := phys.stepNode(n)
+	nextPhys, _, ok := phys.stepNode(n, p.paintWantScaleLayer(n))
 	if !ok || (effActive && n.inkBounds.Empty()) {
 		return false
 	}
@@ -1144,15 +1144,15 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	}
 	es, er, effActive := nodeVisualEffect(n)
 	prevPhys := p.paintPhys
-	nextPhys, okPhys := prevPhys.stepNode(n)
+	nextPhys, usedLayer, okPhys := prevPhys.stepNode(n, p.paintWantScaleLayer(n))
 	if !okPhys || (effActive && n.inkBounds.Empty()) {
 		return
 	}
 	p.paintPhys = nextPhys
 	defer func() { p.paintPhys = prevPhys }()
-	needEffectLayer := effActive && (er != 0 || p.paintScaleCooldownEnd(n).After(p.now))
+	needEffectLayer := usedLayer
 	var prevXF, staticXF scene.Transform
-	useStaticScale := effActive && !needEffectLayer
+	useStaticScale := effActive && !usedLayer
 	if useStaticScale {
 		prevXF = sc.Transform()
 		staticXF = prevXF.ScaleAbout(es, toScenePoint(effectOriginPoint(n)))
@@ -1311,7 +1311,10 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		normScale := normalizeScale(scale)
 		inv := 1 / normScale
 		prevXF := sc.Transform()
-		nextXF, _ := stepSceneScrollTransform(prevXF, snapX, snapY, normScale)
+		nextXF, ok := stepSceneScrollTransform(prevXF, snapX, snapY, normScale)
+		if !ok {
+			return
+		}
 		sc.SetTransform(nextXF)
 		defer sc.SetTransform(prevXF)
 		childViewport = Rect{

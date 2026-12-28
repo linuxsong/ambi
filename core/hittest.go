@@ -78,7 +78,7 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *R
 	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
 		return nil
 	}
-	nextPhys, ok := phys.stepNode(n)
+	nextPhys, _, ok := phys.stepNode(n, nodeHasPresentedScaleLayer(n))
 	if !ok {
 		return nil
 	}

@@ -917,7 +917,7 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 	}
 
 	if p.shouldTrackPhase() {
-		p.tree.app.withPhase(phaseBuild, runBody)
+		p.tree.app.withBuildPhase(p.tree, runBody)
 	} else {
 		runBody()
 	}

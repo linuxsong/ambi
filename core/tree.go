@@ -100,9 +100,14 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	if s.tree == nil {
 		return
 	}
-	inBuild := s.tree.app != nil && s.tree.app.effectivePhase() == phaseBuild
+	app := s.tree.app
+	otherTreeBuilding := app != nil && app.motion.activeBuildTree != nil && app.motion.activeBuildTree != s.tree
+	if otherTreeBuilding {
+		app.pendingOverflowWake = true
+	}
+	inBuild := app != nil && app.effectivePhase() == phaseBuild && !otherTreeBuilding
 	if s.isRoot {
-		if inBuild && s.tree.app.motion.declarativeNotifyDepth > 0 {
+		if inBuild && app.motion.declarativeNotifyDepth > 0 {
 			if dirty {
 				s.tree.postFrameRootDirty = true
 			}
@@ -115,7 +120,7 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	}
 	if s.kind == subReconcile && inBuild {
 		s.tree.enqueuePostFrameReconcileDirty(s.nodeID, dirty)
-		if s.tree.app.motion.declarativeNotifyDepth > 0 {
+		if app.motion.declarativeNotifyDepth > 0 {
 			return
 		}
 	}

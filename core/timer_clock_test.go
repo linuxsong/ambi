@@ -2434,3 +2434,164 @@ func TestHiddenWallClockPendingAnimSettlesRearmsWallTimer(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingAnimSettlesBudgetExhaustionRecoversEdgeScrollAndScrollbar(t *testing.T) {
+	t.Parallel()
+	longText := "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n"
+
+	setup := func(t *testing.T) (*headlessCore, *ScrollController, *ScrollController, *ScrollController) {
+		t.Helper()
+		ctrl1 := NewScrollController()
+		ctrl2 := NewScrollController()
+		edCtrl := NewScrollController()
+		st := NewTextFieldState(longText)
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Width:       260,
+			Height:      260,
+			Root: Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl1,
+					Child:      Div().Style(NewStyle().Width(80).Height(300).Build()),
+				}).Style(NewStyle().Width(80).Height(60).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl2,
+					Child:      Div().Style(NewStyle().Width(80).Height(300).Build()),
+				}).Style(NewStyle().Width(80).Height(60).Build()),
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: edCtrl,
+				}).ID("ed_budget").Style(NewStyle().Width(160).Height(70).Padding(4).Build()),
+			),
+		})
+		hc.app.setScrollbarAutoHide(true)
+		hc.Frame()
+		// Advance 200ms and flash ctrl2 so ctrl1's idle deadline is 200ms earlier than ctrl2's.
+		hc.Advance(200 * time.Millisecond)
+		hc.Run(func(any) { ctrl2.FlashScrollbars(hc.win.pipeline.tree.baseCx()) })
+		hc.Frame()
+		// Advance to 16ms before ctrl1's scrollbar idle deadline so BOTH internalTimerScrollbar
+		// and internalTimerEdgeScroll become due at the exact same timestamp.
+		hc.Advance(scrollbarIdleDelay - 200*time.Millisecond - editableEdgeScrollInterval)
+
+		// Start active editable drag past bottom edge so internalTimerEdgeScroll is armed at dueAt.
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed_budget")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		eb := edNode.bounds
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Position:  Point{X: eb.X + 12, Y: eb.Y + 12},
+		})
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerMove,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Primary:   true,
+			Buttons:   PointerButtonsPrimary,
+			Position:  Point{X: eb.X + 12, Y: eb.Y + eb.Height + 30},
+		})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("precondition failed: expected internalTimerEdgeScroll armed")
+		}
+		hc.Settle()
+		return hc, ctrl1, ctrl2, edCtrl
+	}
+
+	t.Run("runFrameWithTimerBudget_recovers_both", func(t *testing.T) {
+		t.Parallel()
+		hc, ctrl1, ctrl2, edCtrl := setup(t)
+		defer hc.Close()
+		w := hc.win
+		var errCount int
+		hc.app.OnError(func(err error) {
+			if errors.Is(err, errTimerLimitExceeded) {
+				errCount++
+			}
+		})
+
+		dueAt := hc.pipeline().now.Add(editableEdgeScrollInterval)
+		for i := range maxInternalTimersPerTurn + 8 {
+			w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles, internalTimerEntry{
+				kind: internalTimerAnimSettle,
+				key:  uint64(5000 + i),
+				at:   dueAt,
+				fn:   func(*Window) {},
+			})
+		}
+		hc.pipeline().now = dueAt
+		budgets := defaultTurnTimerBudgets()
+		hitMask, _ := hc.pipeline().runFrameWithTimerBudget(&budgets, false)
+		if hitMask&timerLimitInternal == 0 || errCount == 0 {
+			t.Fatalf("expected timerLimitInternal from pendingAnimSettles exhaustion, hitMask=%v errCount=%d", hitMask, errCount)
+		}
+		n1 := hc.liveTree().arena.resolve(ctrl1.NodeID())
+		if n1.dirty&dirtyPaint == 0 {
+			t.Fatal("expected ctrl1 marked dirtyPaint by Window.discardDueByMask -> recoverScrollbarIdleTimer")
+		}
+		nextScrollAt, okScroll := w.timers.hasScrollbarIdleTimerAt()
+		if !okScroll || !nextScrollAt.After(dueAt) {
+			t.Fatalf("expected ctrl2 future scrollbar deadline preserved: ok=%v nextAt=%v dueAt=%v", okScroll, nextScrollAt, dueAt)
+		}
+		if !w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected internalTimerEdgeScroll re-armed by Window.discardDueByMask")
+		}
+		// Drain remaining 8 pending settles + advance 32ms: edge scroll must still tick and scroll!
+		hc.Advance(32 * time.Millisecond)
+		if edCtrl.Info().Offset.Y <= 0 {
+			t.Fatalf("recovered edge scroll failed to scroll after pendingAnimSettles exhaustion: %+v", edCtrl.Info())
+		}
+		if sc1 := n1.scrollCold(); sc1 == nil || sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeOut {
+			t.Fatalf("recovered ctrl1 failed to transition to FadeOut: %+v", sc1)
+		}
+		if sc2 := hc.liveTree().arena.resolve(ctrl2.NodeID()).scrollCold(); sc2 == nil || sc2.scrollbar[scrollbarVertical].phase != scrollbarPhaseVisible {
+			t.Fatalf("expected ctrl2 still visible before its +200ms deadline, got %+v", sc2)
+		}
+	})
+
+	t.Run("advance_settleAfterTimerLimit_recovers_both", func(t *testing.T) {
+		t.Parallel()
+		hc, ctrl1, ctrl2, edCtrl := setup(t)
+		defer hc.Close()
+		w := hc.win
+		dueDelta := editableEdgeScrollInterval
+		dueAt := hc.pipeline().now.Add(dueDelta)
+		for i := range maxInternalTimersPerTurn + 8 {
+			w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles, internalTimerEntry{
+				kind: internalTimerAnimSettle,
+				key:  uint64(6000 + i),
+				at:   dueAt,
+				fn:   func(*Window) {},
+			})
+		}
+		// Advance hits pendingAnimSettles budget limit, triggers lifecycle.go discardDueByMask AND
+		// headless.go settleAfterTimerLimit (both discardDueByMask call sites) without stalling!
+		hc.Advance(dueDelta)
+		n1 := hc.liveTree().arena.resolve(ctrl1.NodeID())
+		if sc1 := n1.scrollCold(); sc1 == nil || sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeOut {
+			t.Fatalf("expected ctrl1 recovered and settled into FadeOut via settleAfterTimerLimit, got %+v", sc1)
+		}
+		nextScrollAt, okScroll := w.timers.hasScrollbarIdleTimerAt()
+		if !okScroll || !nextScrollAt.After(dueAt) {
+			t.Fatalf("expected ctrl2 future scrollbar deadline preserved after settleAfterTimerLimit: ok=%v nextAt=%v", okScroll, nextScrollAt)
+		}
+		if !w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected internalTimerEdgeScroll preserved across settleAfterTimerLimit")
+		}
+		hc.Advance(32 * time.Millisecond)
+		if edCtrl.Info().Offset.Y <= 0 {
+			t.Fatalf("edge scroll stalled after settleAfterTimerLimit: %+v", edCtrl.Info())
+		}
+		hc.Advance(LightTheme().DurationSlow + 250*time.Millisecond)
+		if sc2 := hc.liveTree().arena.resolve(ctrl2.NodeID()).scrollCold(); sc2 == nil || sc2.scrollbar[scrollbarVertical].phase == scrollbarPhaseVisible {
+			t.Fatalf("ctrl2 scrollbar stalled instead of auto-hiding: %+v", sc2)
+		}
+	})
+}

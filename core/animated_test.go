@@ -1177,3 +1177,219 @@ func TestAnimatedExtremeCubicBezierOvershootStaysFinite(t *testing.T) {
 		}
 	}
 }
+
+func TestAnimatedColorMovingValueSubscribesThemeDep(t *testing.T) {
+	t.Parallel()
+	themeA := *LightTheme()
+	themeA.Surface = testRGB(0.1, 0.1, 0.9)
+	themeA.Accent = testRGB(0.1, 0.9, 0.1)
+	themeB := *DarkTheme()
+	themeB.Surface = testRGB(0.9, 0.1, 0.1)
+	themeB.Accent = testRGB(0.9, 0.9, 0.1)
+
+	t.Run("app_set_theme_same_timestamp", func(t *testing.T) {
+		t.Parallel()
+		var colAnim Animated[Color]
+		colAnim.Set(ColorSurface)
+		boxRef := NewRef()
+		runs := 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Div(
+				Func(func(cx *Cx) Element {
+					runs++
+					// Deliberately read ONLY colAnim.Value(cx) without calling cx.Theme().
+					c := colAnim.Value(cx)
+					return Div().Ref(boxRef).Style(
+						NewStyle().Width(50).Height(30).Background(c).Build(),
+					)
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.app.SetTheme(&themeA)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.win.Run(func(cx *Cx) {
+			colAnim.AnimateTo(cx, ColorAccent, Timing{}.Duration(200*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		rsBefore, _ := box.effectiveResolvedStyle()
+		if rsBefore == nil || !approxFloat32(rsBefore.bg.R, 0.1, 0.06) {
+			t.Fatalf("expected themeA mid-flight bg.R ~ 0.1, got %+v", rsBefore)
+		}
+		runsBefore := runs
+
+		// Switch App theme at the exact same timestamp (t0+100ms) while anim is animMoving.
+		hc.app.SetTheme(&themeB)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if runs <= runsBefore {
+			t.Fatalf("Func reading Animated[Color].Value(cx) mid-motion did not re-run on SetTheme: runs %d -> %d", runsBefore, runs)
+		}
+		rsAfter, _ := box.effectiveResolvedStyle()
+		if rsAfter == nil || !approxFloat32(rsAfter.bg.R, 0.9, 0.06) {
+			t.Fatalf("expected themeB mid-flight bg.R ~ 0.9 at same timestamp, got %+v", rsAfter)
+		}
+	})
+
+	t.Run("ancestor_with_theme_same_timestamp", func(t *testing.T) {
+		t.Parallel()
+		var colAnim Animated[Color]
+		colAnim.Set(ColorSurface)
+		useB := NewState(false)
+		boxRef := NewRef()
+		runs := 0
+
+		child := Func(func(cx *Cx) Element {
+			runs++
+			// Deliberately read ONLY colAnim.Value(cx) without calling cx.Theme().
+			c := colAnim.Value(cx)
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(50).Height(30).Background(c).Build(),
+			)
+		})
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			th := &themeA
+			if useB.Get(cx) {
+				th = &themeB
+			}
+			return WithTheme(th, child)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.win.Run(func(cx *Cx) {
+			colAnim.AnimateTo(cx, ColorAccent, Timing{}.Duration(200*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		rsBefore, _ := box.effectiveResolvedStyle()
+		if rsBefore == nil || !approxFloat32(rsBefore.bg.R, 0.1, 0.06) {
+			t.Fatalf("expected themeA mid-flight bg.R ~ 0.1, got %+v", rsBefore)
+		}
+		runsBefore := runs
+
+		// Switch ancestor WithTheme at the exact same timestamp (t0+100ms).
+		useB.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if runs <= runsBefore {
+			t.Fatalf("Func reading Animated[Color].Value(cx) mid-motion did not re-run on ancestor WithTheme: runs %d -> %d", runsBefore, runs)
+		}
+		rsAfter, _ := box.effectiveResolvedStyle()
+		if rsAfter == nil || !approxFloat32(rsAfter.bg.R, 0.9, 0.06) {
+			t.Fatalf("expected themeB mid-flight bg.R ~ 0.9 after WithTheme switch, got %+v", rsAfter)
+		}
+	})
+}
+
+func TestDeclarativeBuildNotifyDoesNotDeferOtherWindowTree(t *testing.T) {
+	t.Parallel()
+	for _, rootSub := range []bool{false, true} {
+		name := "component_subscriber"
+		if rootSub {
+			name = "root_subscriber"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := NewApp()
+			defer app.closeApp()
+
+			var sharedAnim Animated[float32]
+			sharedAnim.Set(20)
+			trigger := NewState(false)
+			w2BoxRef := NewRef()
+			var w2Val float32
+
+			hc1 := newHeadlessCore(corebridge.HeadlessConfig{
+				App:                  app,
+				Width:                160,
+				Height:               100,
+				ManualClock:          true,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+				Root: Func(func(cx *Cx) Element {
+					if trigger.Get(cx) {
+						sharedAnim.AnimateTo(cx, 100, Timing{}.Duration(0))
+					}
+					return Div().Style(NewStyle().Width(40).Height(40).Build())
+				}),
+			})
+			defer hc1.Close()
+
+			w2Body := Func(func(cx *Cx) Element {
+				w2Val = sharedAnim.Value(cx)
+				return Div().Ref(w2BoxRef).Style(NewStyle().Width(w2Val).Height(20).Build())
+			})
+			var w2Root Element = Div(w2Body)
+			if rootSub {
+				w2Root = w2Body
+			}
+			hc2 := newHeadlessCore(corebridge.HeadlessConfig{
+				App:                  app,
+				Width:                160,
+				Height:               100,
+				ManualClock:          true,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+				Root:                 w2Root,
+			})
+			defer hc2.Close()
+
+			hc1.Settle()
+			hc2.Settle()
+			assertVerifyClean(t, hc1)
+			assertVerifyClean(t, hc2)
+			if !approxFloat32(w2Val, 20, 0.5) {
+				t.Fatalf("precondition failed: w2Val=%v want 20", w2Val)
+			}
+
+			w2Wakes := 0
+			hc2.win.setOnNeedsFrame(func() { w2Wakes++ })
+			w2Tree := hc2.liveTree()
+			prevFullDirtySeq := w2Tree.fullDirtySeq
+
+			// W1 declaratively animates sharedAnim to 100 during W1's phaseBuild.
+			trigger.Set(true)
+			hc1.Frame()
+			assertVerifyClean(t, hc1)
+
+			// W2 MUST be marked dirty immediately (NOT deferred to postFrame*), and woken up!
+			if w2Tree.postFrameRootDirty || len(w2Tree.postFrameReconcileDirty) != 0 {
+				t.Fatalf("W1 build improperly deferred W2 invalidation to postFrame*: rootDirty=%v reconcileLen=%d",
+					w2Tree.postFrameRootDirty, len(w2Tree.postFrameReconcileDirty))
+			}
+			if rootSub {
+				if w2Tree.fullDirtySeq <= prevFullDirtySeq {
+					t.Fatalf("expected W2 root fullDirtySeq bumped immediately: %d -> %d", prevFullDirtySeq, w2Tree.fullDirtySeq)
+				}
+			} else if !hc2.pipeline().hasFrameWork() {
+				t.Fatal("expected W2 component subscriber marked dirty immediately")
+			}
+			if w2Wakes == 0 {
+				t.Fatal("expected W2 woken via onNeedsFrame after W1 build wrote sharedAnim")
+			}
+
+			hc2.Frame()
+			assertVerifyClean(t, hc2)
+			w2Box := resolveNodeByRef(hc2, w2BoxRef)
+			if !approxFloat32(w2Val, 100, 0.5) || !approxFloat32(w2Box.bounds.Width, 100, 0.5) {
+				t.Fatalf("expected W2 to render updated value 100, got val=%v width=%v", w2Val, w2Box.bounds.Width)
+			}
+		})
+	}
+}

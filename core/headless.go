@@ -1415,7 +1415,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		if !win.drainAppWork() {
 			return false
 		}
-		win.timers.discardDueByMask(limitNow, mask)
+		win.discardDueByMask(limitNow, mask)
 		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
 			return false
 		}
@@ -1427,7 +1427,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		var zero timerBudgets
 		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
-			win.timers.discardDueByMask(limitNow, mask)
+			win.discardDueByMask(limitNow, mask)
 		}
 	}
 }

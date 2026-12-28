@@ -344,6 +344,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	if rs != nil && rs.set[0]&sOpacity != 0 {
 		opacity = rs.opacity
 	}
+	p.syncNodeScrollableStyle(n, rs)
 	n.opacity = opacity
 	n.setEffectiveLayoutDir(nextCtx.layoutDir)
 
@@ -353,7 +354,6 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagClips, nodeClipsContent(n, rs))
-	p.syncNodeScrollableStyle(n, rs)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
 	childInh := fbInh

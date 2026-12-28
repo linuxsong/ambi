@@ -358,7 +358,7 @@ func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, er
 		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false, nodePath, fbPrevText, fbPrevTheme)
 	}
 	if p.shouldTrackPhase() {
-		p.tree.app.withPhase(phaseBuild, runBody)
+		p.tree.app.withBuildPhase(p.tree, runBody)
 		return nil
 	}
 	runBody()
@@ -513,7 +513,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			app.frameTurnDepth--
 		}
 		if hitMask != 0 && p.win != nil && !p.win.closed {
-			p.win.timers.discardDueByMask(limitNow, hitMask)
+			p.win.discardDueByMask(limitNow, hitMask)
 		}
 		if completed {
 			if app != nil {

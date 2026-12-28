@@ -897,6 +897,7 @@ func TestSummarizeBenchTiming(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			status, lines := summarizeBenchTiming(
 				tc.timingFails, tc.timingNoises, tc.timingNotes,
 				tc.allocNotes, tc.copyWarnings, tc.timingBlocked, tc.noisePct,

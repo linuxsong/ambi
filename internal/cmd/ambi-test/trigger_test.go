@@ -95,6 +95,7 @@ func TestEvalConcurrencyASTAndSamePackageSymbols(t *testing.T) {
 	}
 
 	t.Run("ignores comments strings and production Parallel", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"pkg/vec.go": "package pkg\ntype Vec struct{}\nfunc (Vec) Parallel() {}\n",
 		})
@@ -111,6 +112,7 @@ func f(v Vec) { v.Parallel() }
 	})
 
 	t.Run("detects test Parallel and RunParallel", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\n"})
 		writeFile(t, repo, "pkg/a_test.go", "package pkg\nimport \"testing\"\nfunc TestP(t *testing.T) { t.Parallel() }\n")
 		writeFile(t, repo, "pkg/b_test.go", "package pkg\nimport \"testing\"\nfunc BenchmarkP(b *testing.B) { b.RunParallel(func(pb *testing.PB) {}) }\n")
@@ -131,6 +133,7 @@ func f(v Vec) { v.Parallel() }
 	})
 
 	t.Run("detects cross-file sync and atomic symbols", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"pkg/defs.go": `package pkg
 import (
@@ -171,6 +174,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("detects time.AfterFunc runtime.LockOSThread and generic go call", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\n"})
 		for name, src := range map[string]string{
 			"after_func": "package pkg\nimport tm \"time\"\nfunc f() { tm.AfterFunc(0, func() {}) }\n",
@@ -189,6 +193,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("deleted subdir definition and caller still trigger from mergeBase", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"internal/sub/defs.go":         "package sub\nimport \"sync/atomic\"\ntype State struct { count atomic.Int64 }\n",
 			"internal/sub/use.go":          "package sub\nfunc bump(s *State) { s.count.Add(1) }\n",
@@ -204,6 +209,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("deleted root definition and caller still trigger from mergeBase", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"defs.go": "package root\nimport \"sync/atomic\"\nvar rootCount atomic.Int64\n",
 			"use.go":  "package root\nfunc bump() { rootCount.Add(1) }\n",
@@ -218,6 +224,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("non-test file ignores test-only sync symbols in same package", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"pkg/helper_test.go": "package pkg\nimport \"sync/atomic\"\nvar testOnly struct { slot atomic.Int64 }\n",
 		})
@@ -234,6 +241,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("malformed go falls back to regex even with nil pattern", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\n"})
 		writeFile(t, repo, "pkg/broken.go", "package pkg\nfunc ( { time.AfterFunc(0, f)\n")
 		got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{"pkg/broken.go"}, nil, nil)
@@ -243,6 +251,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("custom race pattern ORs with AST", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\n"})
 		writeFile(t, repo, "pkg/custom.go", "package pkg\n// CUSTOM_ASYNC_TOKEN\nfunc f() {}\n")
 		custom := regexp.MustCompile(`CUSTOM_ASYNC_TOKEN`)
@@ -253,6 +262,7 @@ var globalFlag a.Bool
 	})
 
 	t.Run("promoted embedded types aliases and receiver propagation", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"pkg/defs.go": `package pkg
 import (
@@ -340,6 +350,7 @@ var condDot = NewCond(new(Mutex))
 	})
 
 	t.Run("detects func values chan types and type switch expr", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\nvar ch chan int\nvar anyCh chan any\n"})
 		for name, src := range map[string]string{
 			"cleanup_lock_os":  "package pkg\nimport (\"runtime\"; \"testing\")\nfunc f(t *testing.T) { t.Cleanup(runtime.LockOSThread) }\n",
@@ -366,6 +377,7 @@ var condDot = NewCond(new(Mutex))
 	})
 
 	t.Run("isolates external test package and projects exported base symbols", func(t *testing.T) {
+		t.Parallel()
 		repo := newRepo(t, map[string]string{
 			"pkg/defs.go": `package pkg
 import "sync/atomic"

@@ -330,7 +330,6 @@ type App struct {
 	frameTurnDepth          int
 	closeBarrier            appCloseBarrier
 	pendingImageUpdates     []pendingImageUpdate
-	activeActionReportToken uint64
 	postMu                  sync.Mutex
 	lifeState               appLifeState
 	closedCh                chan struct{}
@@ -343,6 +342,7 @@ type App struct {
 	sysOps                  atomic.Pointer[appSystemOps]
 	actBindGen              atomic.Uint64
 	uiGID                   atomic.Uint64
+	activeActionReportToken uint64
 	exclusivePhase          atomic.Uint32
 }
 

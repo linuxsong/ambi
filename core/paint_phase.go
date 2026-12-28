@@ -262,12 +262,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	defer func() {
 		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
+			p.cleanupFrameUnwind(&presentSt)
 		}
 	}()
 	root := p.tree.rootNode()
@@ -337,7 +332,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
-		p.enqueueOverlayHiddenDismissEvents(&presentSt)
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)

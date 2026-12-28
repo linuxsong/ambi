@@ -644,12 +644,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	defer func() {
 		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
+			p.cleanupFrameUnwind(&presentSt)
 		}
 	}()
 	root := p.tree.rootNode()
@@ -712,7 +707,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
-		p.enqueueOverlayHiddenDismissEvents(&presentSt)
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
@@ -720,6 +715,19 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+}
+
+// cleanupFrameUnwind restores tree registries and converts any overlays that
+// already entered hiddenDismissPending before an uncaught panic into queued
+// post-events without invoking user callbacks or host wakes during unwind.
+func (p *framePipeline) cleanupFrameUnwind(st *presentRestartState) {
+	p.tree.pruneDeadRefs()
+	p.tree.pruneDeadTextFieldHosts()
+	p.tree.pruneDeadScrollControllers()
+	p.tree.pruneOrphanObservers()
+	p.unbindDeadOverflowStatesOnUnwind()
+	p.rollbackScrollFrameMutations(st)
+	p.enqueueOverlayHiddenDismissEvents(st, false)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {

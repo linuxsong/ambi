@@ -250,7 +250,6 @@ type overlayScratch struct {
 	nextQueue                  []*RenderNode
 	dfs                        []NodeID
 	placedOrder                []NodeID
-	deactivated                []NodeID
 	prevOverlays               []NodeID
 	frameGKs                   map[GlobalKey]NodeID
 	frameRefs                  map[*Ref]NodeID
@@ -270,7 +269,6 @@ func (s *overlayScratch) resetFast() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.deactivated = s.deactivated[:0]
 	s.prevOverlays = s.prevOverlays[:0]
 }
 
@@ -317,7 +315,6 @@ func (s *overlayScratch) clearAll() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.deactivated = s.deactivated[:0]
 	s.prevOverlays = s.prevOverlays[:0]
 	clear(s.frameGKs)
 	clear(s.frameRefs)
@@ -340,7 +337,6 @@ type overlayPhaseResult struct {
 	layoutsChanged  bool
 	mainRecovered   bool
 	needMainRestart bool
-	deactivated     []NodeID
 }
 
 type fastPathPanic struct {
@@ -729,9 +725,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				if res.mainRecovered {
 					st.mainRecovered = true
 				}
-				if len(res.deactivated) > 0 {
-					st.deactivatedOverlays = append(st.deactivatedOverlays, res.deactivated...)
-				}
 				if res.needMainRestart {
 					st.phase1Ran = false
 					st.mainRecovered = true
@@ -1030,9 +1023,6 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 		p.tree.app.withPhase(phaseBuild, runBody)
 	} else {
 		runBody()
-	}
-	if len(s.deactivated) > 0 {
-		ctx.res.deactivated = append(ctx.res.deactivated, s.deactivated...)
 	}
 	return ctx.res
 }
@@ -2089,8 +2079,8 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 			wasReady = true
 		}
 	}
-	if (wasActive || wasReady) && s != nil {
-		s.deactivated = append(s.deactivated, ovNode.id)
+	if (wasActive || wasReady) && tx != nil {
+		tx.deactivatedOverlays = append(tx.deactivatedOverlays, ovNode.id)
 	}
 	ov.state = state
 	ov.ovDirty = 0
@@ -3504,17 +3494,17 @@ func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overl
 	return false
 }
 
-func (p *framePipeline) reviveHiddenDismissedOverlayIfVisible(ovNode *RenderNode, ov *overlayCold) {
+func (p *framePipeline) reviveHiddenDismissedOverlayIfVisible(ovNode *RenderNode, ov *overlayCold, allowWake bool) {
 	if ovNode.flags&flagHidden == 0 && ov.spec.content != nil {
 		ov.ovDirty |= ovDirtySpec
 		p.tree.markDirty(ovNode, dirtyReconcile)
-		if p.win != nil {
+		if allowWake && p.win != nil {
 			p.win.wakeIfNeedsNextFrame()
 		}
 	}
 }
 
-func (p *framePipeline) enqueueOverlayHiddenDismissEvents(st *presentRestartState) {
+func (p *framePipeline) enqueueOverlayHiddenDismissEvents(st *presentRestartState, allowWake bool) {
 	if p == nil || p.verifyOnly || p.tree == nil || st == nil {
 		return
 	}
@@ -3543,7 +3533,7 @@ func (p *framePipeline) enqueueOverlayHiddenDismissEvents(st *presentRestartStat
 			ov.hiddenDismiss = hiddenDismissIdle
 			ov.hiddenDismissKey = overlayPriorityKey{}
 			_ = ov.dismissTicket.tryClaimHidden()
-			p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov)
+			p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov, allowWake)
 			continue
 		}
 		ov.queueHiddenDismiss()
@@ -3625,7 +3615,7 @@ func (p *framePipeline) runPendingHiddenDismiss(entry pendingHiddenDismiss) {
 		}
 		ov.hiddenDismiss = hiddenDismissIdle
 		ov.hiddenDismissKey = overlayPriorityKey{}
-		p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov)
+		p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov, true)
 		if p.win != nil {
 			epoch := p.win.input.deactivateActionEpoch()
 			prevEpoch := p.win.input.pushActionEpoch(epoch)

@@ -7,6 +7,195 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
+func (p *framePipeline) restoreScrollShiftLen(prevLen int) {
+	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevLen]
+}
+
+func (p *framePipeline) rewindScrollbarSnapshotTx(m paintCanvasTxMark) {
+	snap := p.render.workScrollbarSnap()
+	if m.sbAxisLen < len(snap.axes) {
+		snap.axes = snap.axes[:m.sbAxisLen]
+	}
+	if m.sbOccLen < len(snap.occluders) {
+		snap.occluders = snap.occluders[:m.sbOccLen]
+	}
+	if m.sbClipLen < len(snap.clips) {
+		snap.clips = snap.clips[:m.sbClipLen]
+	}
+	snap.paintSeq = m.sbPaintSeq
+	snap.unionHit = m.sbUnionHit
+	if m.sbClipStackLen < len(p.scrollbar.clipStack) {
+		p.scrollbar.clipStack = p.scrollbar.clipStack[:m.sbClipStackLen]
+	}
+	if m.sbScrollShiftStackLen < len(p.scrollbar.scrollShiftStack) {
+		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:m.sbScrollShiftStackLen]
+	}
+	p.scrollbar.recordSnap = m.sbRecordSnap
+}
+
+func (p *framePipeline) pushPresentedClipForNode(n *RenderNode, borderW, radii [4]float32) {
+	if !p.scrollbar.recordSnap {
+		return
+	}
+	inner := paddingBoxRect(n.bounds, borderW)
+	var clip presentedScrollbarClip
+	if inner.Empty() || !hasPositiveRadius(radii) {
+		clip = presentedScrollbarClip{
+			winBounds: shiftLocalRectByAncestors(inner, p.scrollbar.scrollShiftStack),
+		}
+	} else if borderW == ([4]float32{}) {
+		clip = presentedScrollbarClip{
+			winBounds: shiftLocalRectByAncestors(inner, p.scrollbar.scrollShiftStack),
+			radii:     radii,
+		}
+	} else {
+		clip = presentedScrollbarClip{
+			winBounds: shiftLocalRectByAncestors(n.bounds, p.scrollbar.scrollShiftStack),
+			borderW:   borderW,
+			radii:     radii,
+		}
+	}
+	p.scrollbar.clipStack = append(p.scrollbar.clipStack, clip)
+}
+
+func (p *framePipeline) pushPresentedRectClip(winRect Rect) {
+	if !p.scrollbar.recordSnap {
+		return
+	}
+	p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{winBounds: winRect})
+}
+
+func (p *framePipeline) popPresentedClip() {
+	if !p.scrollbar.recordSnap || len(p.scrollbar.clipStack) == 0 {
+		return
+	}
+	p.scrollbar.clipStack = p.scrollbar.clipStack[:len(p.scrollbar.clipStack)-1]
+}
+
+func (p *framePipeline) appendCurrentClipsToSnap(snap *presentedScrollbarSnapshot) (uint16, uint16) {
+	n := len(p.scrollbar.clipStack)
+	if n == 0 {
+		return 0, 0
+	}
+	start := len(snap.clips)
+	snap.clips = append(snap.clips, p.scrollbar.clipStack...)
+	return uint16(start), uint16(n)
+}
+
+func (p *framePipeline) recordPresentedOccluder(winBounds Rect, radii [4]float32) {
+	if !p.scrollbar.recordSnap || winBounds.Empty() {
+		return
+	}
+	snap := p.render.workScrollbarSnap()
+	if snap.unionHit.Empty() || winBounds.Intersect(snap.unionHit).Empty() {
+		return
+	}
+	snap.paintSeq++
+	clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
+	snap.occluders = append(snap.occluders, presentedScrollbarOccluder{
+		paintOrder: snap.paintSeq,
+		winBounds:  winBounds,
+		radii:      radii,
+		clipStart:  clipStart,
+		clipCount:  clipCount,
+	})
+}
+
+func (p *framePipeline) recordVisualNodeOccluder(n *RenderNode, radii [4]float32) {
+	if !p.scrollbar.recordSnap || n == nil || n.bounds.Empty() {
+		return
+	}
+	p.recordPresentedOccluder(shiftLocalRectByAncestors(n.bounds, p.scrollbar.scrollShiftStack), radii)
+}
+
+func (p *framePipeline) recordTextLinkOccluders(n *RenderNode) {
+	if !p.scrollbar.recordSnap || n == nil || n.cold == nil || n.cold.textLink == nil {
+		return
+	}
+	for _, hit := range n.cold.textLink.hits {
+		p.recordPresentedOccluder(shiftLocalRectByAncestors(hit, p.scrollbar.scrollShiftStack), [4]float32{})
+	}
+}
+
+func (p *framePipeline) recordZeroOpacityOccludersIfNeeded(n *RenderNode, scale float32) {
+	if !p.scrollbar.recordSnap || n == nil {
+		return
+	}
+	snap := p.render.workScrollbarSnap()
+	if snap.unionHit.Empty() {
+		return
+	}
+	if shiftLocalRectByAncestors(n.hitExtent, p.scrollbar.scrollShiftStack).Intersect(snap.unionHit).Empty() {
+		return
+	}
+	p.recordZeroOpacityOccluders(n, scale)
+}
+
+func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32) {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return
+	}
+	snap := p.render.workScrollbarSnap()
+	if shiftLocalRectByAncestors(n.hitExtent, p.scrollbar.scrollShiftStack).Intersect(snap.unionHit).Empty() {
+		return
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			p.recordZeroOpacityOccluders(ch, scale)
+		}
+		return
+	}
+	if n.kind == kindTextLink {
+		p.recordTextLinkOccluders(n)
+		return
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	radii := resolvedRadii(rs, dir)
+	borderW := resolvedBorderWidths(rs, dir)
+	p.recordVisualNodeOccluder(n, radii)
+	if len(n.children) == 0 {
+		return
+	}
+	pushedClip := n.flags&flagClips != 0
+	if pushedClip {
+		p.pushPresentedClipForNode(n, borderW, radii)
+	}
+	prevShiftLen := len(p.scrollbar.scrollShiftStack)
+	pushedShift := false
+	if n.flags&flagScrollable != 0 {
+		if scCold := n.scrollCold(); scCold != nil {
+			p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
+			pushedShift = true
+		}
+	}
+	for _, ch := range n.children {
+		p.recordZeroOpacityOccluders(ch, scale)
+	}
+	if pushedShift {
+		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+	}
+	if pushedClip {
+		p.popPresentedClip()
+	}
+}
+
+func (p *framePipeline) recordPresentedScrollbarAxis(nodeID NodeID, axis scrollbarAxis, winHitRect, winThumbRect Rect) {
+	snap := p.render.workScrollbarSnap()
+	snap.paintSeq++
+	clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
+	snap.axes = append(snap.axes, presentedScrollbarAxis{
+		nodeID:       nodeID,
+		axis:         axis,
+		paintOrder:   snap.paintSeq,
+		winHitRect:   winHitRect,
+		winThumbRect: winThumbRect,
+		clipStart:    clipStart,
+		clipCount:    clipCount,
+	})
+	snap.unionHit = unionRect(snap.unionHit, winHitRect)
+}
+
 func paintDefaultScrollbarThumb(sc *scene.Scene, geom scrollbarAxisGeom, col ResolvedColor, isPrivate bool) {
 	prevXF := sc.Transform()
 	sc.SetTransform(scene.Transform{X: prevXF.X, Y: prevXF.Y, Scale: 1})
@@ -39,8 +228,23 @@ func (p *framePipeline) paintNodeScrollbars(
 		nodeTheme = normalizeTheme(nil)
 	}
 	s := normalizeScale(scale)
-	geoms := computeScrollbarGeometry(n, rs, s)
 	autoHide := treeScrollbarAutoHide(p.tree)
+	var hover scrollbarHoverState
+	var drag scrollbarDragState
+	if !p.verifyOnly && p.win != nil {
+		hover = p.win.scroll.hover
+		drag = p.win.scroll.drag
+	}
+	eligible := nodeEligibleForPointer(p.tree, n)
+	var active [2]bool
+	if eligible {
+		for axis := range scrollbarAxis(2) {
+			hoverMatches := hover.target.nodeID == n.id && hover.target.axis == axis
+			dragMatches := drag.active() && drag.target.nodeID == n.id && drag.target.axis == axis
+			active[axis] = hoverMatches || dragMatches
+		}
+	}
+	geoms := computeScrollbarGeometry(n, rs, s, active)
 	now := p.now
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))
@@ -61,6 +265,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			hasOverflow = scCold.max.X > scCold.min.X
 			axisMoved = movedX
 		}
+		rel := scCold.scrollbarRelease[axis]
 		in := scrollbarSampleInput{
 			canAxis:         canAxis,
 			hasOverflow:     hasOverflow,
@@ -69,6 +274,9 @@ func (p *framePipeline) paintNodeScrollbars(
 			axisMoved:       axisMoved,
 			flashPending:    scCold.flashPending,
 			flashAcceptedAt: scCold.flashAcceptedAt,
+			held:            active[axis],
+			releasedAt:      rel.at,
+			hasReleasedAt:   rel.hasReleasedAt,
 			durFast:         nodeTheme.DurationFast,
 			durSlow:         nodeTheme.DurationSlow,
 			easeEnter:       nodeTheme.EasingEnter,
@@ -86,6 +294,9 @@ func (p *framePipeline) paintNodeScrollbars(
 			col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
 			if col.A > 0 {
 				paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
+			}
+			if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
+				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis].winHitRect, geoms[axis].winThumbRect)
 			}
 		}
 		if st.phase == scrollbarPhaseFadeIn || st.phase == scrollbarPhaseFadeOut {
@@ -114,7 +325,7 @@ func (p *framePipeline) paintNodeScrollbars(
 func (p *framePipeline) commitScrollbarPaintTx() {
 	p.applyScrollbarCommitLog()
 	p.clearRemovedScrollbarAxes()
-	p.consumePendingScrollbarFlashes()
+	p.consumePendingScrollbarFlashesAndReleases()
 	p.syncScrollbarPostCommitState()
 }
 
@@ -180,7 +391,22 @@ func (p *framePipeline) clearRemovedScrollbarAxes() {
 	sb.drawableAxes, sb.nextDrawableAxes = sb.nextDrawableAxes, sb.drawableAxes
 }
 
-func (p *framePipeline) consumePendingScrollbarFlashes() {
+func (p *framePipeline) clearPendingReleaseIDs(ids []NodeID) {
+	if p.tree == nil {
+		return
+	}
+	for _, id := range ids {
+		n := p.tree.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		if sc := n.scrollCold(); sc != nil {
+			sc.scrollbarRelease = [2]scrollbarReleasePending{}
+		}
+	}
+}
+
+func (p *framePipeline) consumePendingScrollbarFlashesAndReleases() {
 	sb := &p.scrollbar
 	if p.tree != nil {
 		for _, id := range sb.pendingFlashScrollIDs {
@@ -195,6 +421,10 @@ func (p *framePipeline) consumePendingScrollbarFlashes() {
 		}
 	}
 	sb.pendingFlashScrollIDs = sb.pendingFlashScrollIDs[:0]
+	if !p.verifyOnly && p.win != nil && len(p.win.scroll.pendingReleaseNodes) > 0 {
+		p.clearPendingReleaseIDs(p.win.scroll.pendingReleaseNodes)
+		p.win.scroll.pendingReleaseNodes = p.win.scroll.pendingReleaseNodes[:0]
+	}
 }
 
 func (p *framePipeline) earliestTrackedScrollbarDeadline(ids []NodeID) (time.Time, bool) {
@@ -267,7 +497,10 @@ func (p *framePipeline) clearEmptyScrollbarState() {
 	sb.commitLog = sb.commitLog[:0]
 	sb.animLog = sb.animLog[:0]
 	sb.trackedLog = sb.trackedLog[:0]
-	p.consumePendingScrollbarFlashes()
+	sb.scrollShiftStack = sb.scrollShiftStack[:0]
+	sb.clipStack = sb.clipStack[:0]
+	sb.recordSnap = false
+	p.consumePendingScrollbarFlashesAndReleases()
 	if p.verifyOnly {
 		return
 	}

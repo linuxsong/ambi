@@ -140,7 +140,22 @@ func (w *Window) resumeScrollbars() { //nolint:unused // invoked by Window.show/
 	if w == nil || w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
+	t := w.pipeline.tree
 	needWake := false
+	// Stage 1: unconditionally repaint nodes with a pending hold release so 8px thumbs
+	// shrink back to 5px upon show()/setActive(true) regardless of autoHide or deadline.
+	for _, id := range w.scroll.pendingReleaseNodes {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		if sc := n.scrollCold(); sc != nil &&
+			(sc.scrollbarRelease[scrollbarHorizontal].hasReleasedAt || sc.scrollbarRelease[scrollbarVertical].hasReleasedAt) {
+			t.markDirty(n, dirtyPaint)
+			needWake = true
+		}
+	}
+	// Stage 2: autoHide-gated deadline reconciliation and rebuild recovery.
 	if windowScrollbarAutoHideActive(w) {
 		if w.scroll.needAutoHideRebuild {
 			w.pipeline.render.visualStale = true
@@ -186,6 +201,8 @@ func (w *Window) setActive(active bool) {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		w.flushPostAndPendingAtSafeExit()
+	} else if !w.hidden {
+		w.resumeScrollbars()
 	}
 }
 
@@ -386,6 +403,9 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 }
 
 func effectiveNodeOpacity(n *RenderNode) float32 {
+	if n == nil {
+		return 0
+	}
 	op := float32(1)
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if cur.isOverlayHost() {
@@ -395,6 +415,9 @@ func effectiveNodeOpacity(n *RenderNode) float32 {
 			continue
 		}
 		op *= cur.opacity
+		if op <= 0 {
+			return 0
+		}
 	}
 	return op
 }

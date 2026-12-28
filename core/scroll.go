@@ -472,6 +472,7 @@ type scrollCold struct {
 
 	// Scrollbar visual state committed atomically by commitScrollbarPaintTx.
 	scrollbar            [2]scrollbarAxisState
+	scrollbarRelease     [2]scrollbarReleasePending
 	flashPending         bool
 	flashAcceptedAt      time.Time
 	lastPaintedOffset    Point
@@ -1088,6 +1089,10 @@ type scrollWindowState struct {
 	offsetsDirty        bool
 	autoHideTracked     []NodeID
 	needAutoHideRebuild bool
+	hover               scrollbarHoverState
+	drag                scrollbarDragState
+	preInterruptTarget  NodeID
+	pendingReleaseNodes []NodeID
 }
 
 func (w *Window) hasPendingScrollWork() bool {
@@ -1098,6 +1103,79 @@ func (w *Window) hasPendingScrollWork() bool {
 		return true
 	}
 	return len(w.scroll.pendingSettlements) > 0
+}
+
+func (w *Window) hasPendingLogicalScrollWork() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	if w.scroll.offsetsDirty {
+		return true
+	}
+	for _, cmd := range w.scroll.commands {
+		if cmd.kind != 0 && cmd.kind != scrollCmdFlash {
+			return true
+		}
+	}
+	return false
+}
+
+func isLiveIntoViewGeom(geom *RenderNode) bool {
+	return geom != nil && !geom.isOverlayHost() && geom.flags&(flagDead|flagHidden) == 0
+}
+
+func (w *Window) scrollCmdAffectsContainer(t *treeStore, cmd scrollCommand, containerID NodeID) bool {
+	if t == nil || !containerID.Valid() || cmd.kind == 0 || cmd.kind == scrollCmdFlash {
+		return false
+	}
+	if isIntoViewCmdKind(cmd.kind) {
+		var raw *RenderNode
+		if cmd.targetRef != nil {
+			if cmd.targetRef.ownerTree == t {
+				raw = t.arena.resolve(cmd.targetRef.boundNode)
+			}
+		} else {
+			raw = t.arena.resolve(cmd.targetNodeID)
+		}
+		geom := eventGeometryNode(raw)
+		if !isLiveIntoViewGeom(geom) {
+			return false
+		}
+		for cur := geom.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+			if cur.flags&flagScrollable != 0 && cur.id == containerID {
+				return true
+			}
+		}
+		return false
+	}
+	return cmd.ctrl != nil && cmd.ctrl.ownerTree == t && cmd.ctrl.boundNode == containerID
+}
+
+// interruptScrollForNode tombstones pending bound scroll commands targeting containerID
+// (or scrolling it as an ancestor of an into-view target), settling their callbacks false
+// while leaving FlashScrollbars untouched.
+func (w *Window) interruptScrollForNode(t *treeStore, containerID NodeID) {
+	if w == nil || w.closed || t == nil || !containerID.Valid() || len(w.scroll.commands) == 0 {
+		return
+	}
+	interrupted := false
+	for i := range w.scroll.commands {
+		cmd := w.scroll.commands[i]
+		if !w.scrollCmdAffectsContainer(t, cmd, containerID) {
+			continue
+		}
+		w.scroll.commands[i].kind = 0
+		interrupted = true
+		if !cmd.hasCallback {
+			continue
+		}
+		if idx := w.findPendingSettlementIdx(cmd.seq); idx >= 0 && w.scroll.pendingSettlements[idx].outcome == settlementPending {
+			w.scroll.pendingSettlements[idx].outcome = settlementFalse
+		}
+	}
+	if interrupted {
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 func resolveScrollWriteWindow(cx *Cx, op string) *Window {
@@ -1490,6 +1568,10 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 		slotIdx := p.scrollSettlementSlot(cmd)
 		node, target, ok := p.validateScrollCmd(cmd, domNode)
 		if !ok {
+			p.setSettlementOutcome(st, slotIdx, settlementFalse)
+			continue
+		}
+		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, node) {
 			p.setSettlementOutcome(st, slotIdx, settlementFalse)
 			continue
 		}

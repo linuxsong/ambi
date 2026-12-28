@@ -12,10 +12,11 @@ import (
 )
 
 type renderBridge struct {
-	buffers      [2]*scene.Scene
-	front        int
-	visualStale  bool
-	hasPresented bool
+	buffers       [2]*scene.Scene
+	scrollbarSnap [2]presentedScrollbarSnapshot
+	front         int
+	visualStale   bool
+	hasPresented  bool
 }
 
 func newRenderBridge() renderBridge {
@@ -31,6 +32,14 @@ func (rb *renderBridge) workBuffer() *scene.Scene {
 
 func (rb *renderBridge) presentedScene() *scene.Scene {
 	return rb.buffers[rb.front]
+}
+
+func (rb *renderBridge) workScrollbarSnap() *presentedScrollbarSnapshot {
+	return &rb.scrollbarSnap[1-rb.front]
+}
+
+func (rb *renderBridge) presentedScrollbars() *presentedScrollbarSnapshot {
+	return &rb.scrollbarSnap[rb.front]
 }
 
 func (rb *renderBridge) swap() {
@@ -390,6 +399,7 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	physH := int(math.Round(float64(height) * float64(scale)))
 	sc := p.render.workBuffer()
 	sc.Reset(physW, physH, clearColor)
+	p.render.workScrollbarSnap().reset()
 	sc.SetTransform(scene.Transform{Scale: scale})
 	p.render.swap()
 	if !p.verifyOnly && p.paths != nil {
@@ -401,14 +411,22 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 }
 
 type paintCanvasTxMark struct {
-	subLogLen       int
-	imageLogLen     int
-	animLogLen      int
-	drawnLogLen     int
-	recLogLen       int
-	sbCommitLogLen  int
-	sbAnimLogLen    int
-	sbTrackedLogLen int
+	subLogLen             int
+	imageLogLen           int
+	animLogLen            int
+	drawnLogLen           int
+	recLogLen             int
+	sbCommitLogLen        int
+	sbAnimLogLen          int
+	sbTrackedLogLen       int
+	sbAxisLen             int
+	sbOccLen              int
+	sbClipLen             int
+	sbClipStackLen        int
+	sbPaintSeq            uint32
+	sbUnionHit            Rect
+	sbScrollShiftStackLen int
+	sbRecordSnap          bool
 }
 
 func (p *framePipeline) beginCanvasPaintTx() {
@@ -422,6 +440,9 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	p.scrollbar.commitLog = p.scrollbar.commitLog[:0]
 	p.scrollbar.animLog = p.scrollbar.animLog[:0]
 	p.scrollbar.trackedLog = p.scrollbar.trackedLog[:0]
+	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
+	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.scrollbar.recordSnap = false
 	if !p.verifyOnly {
 		p.canvasPaintTxActive = true
 		p.canvasImages.begin()
@@ -432,15 +453,24 @@ func (p *framePipeline) beginCanvasPaintTx() {
 }
 
 func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
+	snap := p.render.workScrollbarSnap()
 	return paintCanvasTxMark{
-		subLogLen:       len(p.pendingCanvasSubLog),
-		imageLogLen:     p.canvasImages.mark(),
-		animLogLen:      len(p.pendingCanvasAnimLog),
-		drawnLogLen:     len(p.pendingDrawnCanvasLog),
-		recLogLen:       len(p.pendingCanvasRecordings),
-		sbCommitLogLen:  len(p.scrollbar.commitLog),
-		sbAnimLogLen:    len(p.scrollbar.animLog),
-		sbTrackedLogLen: len(p.scrollbar.trackedLog),
+		subLogLen:             len(p.pendingCanvasSubLog),
+		imageLogLen:           p.canvasImages.mark(),
+		animLogLen:            len(p.pendingCanvasAnimLog),
+		drawnLogLen:           len(p.pendingDrawnCanvasLog),
+		recLogLen:             len(p.pendingCanvasRecordings),
+		sbCommitLogLen:        len(p.scrollbar.commitLog),
+		sbAnimLogLen:          len(p.scrollbar.animLog),
+		sbTrackedLogLen:       len(p.scrollbar.trackedLog),
+		sbAxisLen:             len(snap.axes),
+		sbOccLen:              len(snap.occluders),
+		sbClipLen:             len(snap.clips),
+		sbClipStackLen:        len(p.scrollbar.clipStack),
+		sbPaintSeq:            snap.paintSeq,
+		sbUnionHit:            snap.unionHit,
+		sbScrollShiftStackLen: len(p.scrollbar.scrollShiftStack),
+		sbRecordSnap:          p.scrollbar.recordSnap,
 	}
 }
 
@@ -477,6 +507,7 @@ func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
 	if m.sbTrackedLogLen < len(p.scrollbar.trackedLog) {
 		p.scrollbar.trackedLog = p.scrollbar.trackedLog[:m.sbTrackedLogLen]
 	}
+	p.rewindScrollbarSnapshotTx(m)
 }
 
 func (p *framePipeline) rollbackCanvasPaintTx() {
@@ -834,6 +865,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)
+	p.render.workScrollbarSnap().reset()
 	sc.SetTransform(scene.Transform{Scale: scale})
 	app := p.tree.app
 	swapped := false
@@ -871,6 +903,9 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	for _, ovID := range p.tree.overlays {
 		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
 	}
+	p.scrollbar.recordSnap = activeModalNode(p.tree) == nil
+	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
+	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
 	scrimHostID := topScrimHostID(p.tree)
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(p.tree)
@@ -935,11 +970,16 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 	if escTheme == nil {
 		escTheme = baseTheme
 	}
+	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, escapeModal)
+	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
+	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	m := sc.Mark()
+	txMark := p.markCanvasPaintTx()
 	done := false
 	defer func() {
 		if !done {
 			sc.Rewind(m)
+			p.rewindCanvasPaintTx(txMark)
 		}
 	}()
 	p.paintNodeWithPrivacyTx(sc, closeBtn, escTheme, 1, viewport, scale, tx, true)
@@ -973,12 +1013,14 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	}
 	effOpacity := parentOpacity * n.opacity
 	if effOpacity <= 0 {
+		p.recordZeroOpacityOccludersIfNeeded(n, scale)
 		return
 	}
 	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
 		return
 	}
 	if n.kind == kindTextLink {
+		p.recordTextLinkOccluders(n)
 		p.paintTextLinkFocusRings(sc, n, nodeTheme)
 		return
 	}
@@ -1004,6 +1046,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	if rs != nil || (n.flags&flagRedacted != 0 && !n.bounds.Empty()) {
 		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii, scale, isPrivate)
 	}
+	p.recordVisualNodeOccluder(n, radii)
 	if n.kind == kindCanvas {
 		p.paintCanvasNode(sc, n, nodeTheme, viewport, scale)
 		if isPrivate && canvasWouldPaint(n) {
@@ -1022,6 +1065,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		} else {
 			sc.PushInsetClip(toSceneRect(inner), radii, borderW)
 		}
+		p.pushPresentedClipForNode(n, borderW, radii)
 		pushedClip = true
 		visInner := inner
 		if !viewport.Empty() {
@@ -1052,6 +1096,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.paintNodeScrollbars(sc, n, rs, nodeTheme, scale, isPrivate)
 	}
 	if pushedClip {
+		p.popPresentedClip()
 		sc.PopClip()
 	}
 	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
@@ -1086,6 +1131,9 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		}
 		return
 	}
+	prevShiftLen := len(p.scrollbar.scrollShiftStack)
+	p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
+	defer p.restoreScrollShiftLen(prevShiftLen)
 	snapX, snapY := scCold.snappedPhysicalShift(scale)
 	prevXF := sc.Transform()
 	if snapX != 0 || snapY != 0 {
@@ -1207,9 +1255,11 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	}()
 	if pushClip {
 		sc.PushClip(toSceneRect(clipRect))
+		p.pushPresentedRectClip(shiftLocalRectByAncestors(clipRect, p.scrollbar.scrollShiftStack))
 	}
 	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx, false)
 	if pushClip {
+		p.popPresentedClip()
 		sc.PopClip()
 	}
 	sc.ReleaseMark(m2)

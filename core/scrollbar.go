@@ -2,16 +2,18 @@ package core
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
 const (
-	scrollbarTrackWidth     float32 = 10
-	scrollbarRestThumbWidth float32 = 5
-	scrollbarMinThumbLen    float32 = 24
-	scrollbarBaseAlpha      float32 = 0.8
-	scrollbarIdleDelay              = 800 * time.Millisecond
-	scrollbarIdleTimerKey   uint64  = 1
+	scrollbarTrackWidth       float32 = 10
+	scrollbarRestThumbWidth   float32 = 5
+	scrollbarActiveThumbWidth float32 = 8
+	scrollbarMinThumbLen      float32 = 24
+	scrollbarBaseAlpha        float32 = 0.8
+	scrollbarIdleDelay                = 800 * time.Millisecond
+	scrollbarIdleTimerKey     uint64  = 1
 )
 
 type scrollbarPhase uint8
@@ -32,12 +34,102 @@ type scrollbarAxisState struct {
 	hasDeadline bool
 	lastOpacity float32
 	wasDrawable bool
+	wasHeld     bool
 }
 
 type scrollbarAxisGeom struct {
 	ok            bool
 	localPhysRect Rect
 	physRadius    float32
+	winHitRect    Rect
+	winThumbRect  Rect
+	trackSpan     float32
+}
+
+type scrollbarTarget struct {
+	nodeID NodeID
+	axis   scrollbarAxis
+}
+
+type scrollbarHoverState struct {
+	target      scrollbarTarget
+	pointerID   PointerID
+	pointerType PointerType
+}
+
+func (h scrollbarHoverState) matchesPointer(id PointerID, typ PointerType) bool {
+	return h.target.nodeID.Valid() && h.pointerID == id && h.pointerType == typ
+}
+
+type scrollbarDragMode uint8
+
+const (
+	scrollbarDragNone scrollbarDragMode = iota
+	scrollbarDragThumb
+	scrollbarDragTrackPage
+)
+
+type scrollbarDragState struct {
+	mode             scrollbarDragMode
+	target           scrollbarTarget
+	pointerID        PointerID
+	pointerType      PointerType
+	owningButton     PointerButton
+	startPointerAxis float32
+	startOffset      float32
+}
+
+func (d scrollbarDragState) active() bool {
+	return d.mode != scrollbarDragNone && d.target.nodeID.Valid()
+}
+
+func (d scrollbarDragState) matchesPointer(id PointerID, typ PointerType) bool {
+	return d.active() && d.pointerID == id && d.pointerType == typ
+}
+
+type scrollbarReleasePending struct {
+	at            time.Time
+	hasReleasedAt bool
+}
+
+type presentedScrollbarClip struct {
+	winBounds Rect
+	borderW   [4]float32
+	radii     [4]float32
+}
+
+type presentedScrollbarAxis struct {
+	nodeID       NodeID
+	axis         scrollbarAxis
+	paintOrder   uint32
+	winHitRect   Rect
+	winThumbRect Rect
+	clipStart    uint16
+	clipCount    uint16
+}
+
+type presentedScrollbarOccluder struct {
+	paintOrder uint32
+	winBounds  Rect
+	radii      [4]float32
+	clipStart  uint16
+	clipCount  uint16
+}
+
+type presentedScrollbarSnapshot struct {
+	axes      []presentedScrollbarAxis
+	occluders []presentedScrollbarOccluder
+	clips     []presentedScrollbarClip
+	unionHit  Rect
+	paintSeq  uint32
+}
+
+func (s *presentedScrollbarSnapshot) reset() {
+	s.axes = s.axes[:0]
+	s.occluders = s.occluders[:0]
+	s.clips = s.clips[:0]
+	s.unionHit = Rect{}
+	s.paintSeq = 0
 }
 
 type scrollbarAxisCommit struct {
@@ -54,6 +146,10 @@ type scrollbarPaintState struct {
 	drawableAxes          map[NodeID]uint8
 	nextDrawableAxes      map[NodeID]uint8
 	pendingFlashScrollIDs []NodeID
+
+	recordSnap       bool
+	scrollShiftStack []Point
+	clipStack        []presentedScrollbarClip
 }
 
 type scrollbarSampleInput struct {
@@ -64,10 +160,21 @@ type scrollbarSampleInput struct {
 	axisMoved       bool
 	flashPending    bool
 	flashAcceptedAt time.Time
+	held            bool
+	releasedAt      time.Time
+	hasReleasedAt   bool
 	durFast         time.Duration
 	durSlow         time.Duration
 	easeEnter       Easing
 	easeExit        Easing
+}
+
+type scrollbarHitCandidate struct {
+	nodeID     NodeID
+	axis       scrollbarAxis
+	paintOrder uint32
+	visible    bool
+	inThumb    bool
 }
 
 func treeScrollbarAutoHide(t *treeStore) bool {
@@ -96,6 +203,190 @@ func effectiveScrollbarVisibility(n *RenderNode, rs *resolvedStyle, axis scrollb
 func scrollbarTrackVisible(track, visBounds Rect) bool {
 	vis := track.Intersect(visBounds)
 	return vis.Width >= scrollbarTrackWidth && vis.Height >= scrollbarTrackWidth
+}
+
+func unionRect(a, b Rect) Rect {
+	if a.Empty() {
+		return b
+	}
+	if b.Empty() {
+		return a
+	}
+	x0 := min(a.X, b.X)
+	y0 := min(a.Y, b.Y)
+	x1 := max(a.X+a.Width, b.X+b.Width)
+	y1 := max(a.Y+a.Height, b.Y+b.Height)
+	return Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}
+}
+
+// shiftLocalRectByAncestors subtracts ancestor presentedScrollShift values in
+// inner-to-outer order, matching shiftRectToWindowCoords bit-for-bit.
+func shiftLocalRectByAncestors(r Rect, shifts []Point) Rect {
+	for _, sh := range slices.Backward(shifts) {
+		r.X -= sh.X
+		r.Y -= sh.Y
+	}
+	return r
+}
+
+// pointInScrollbarThumbBand tests whether window-logical pt falls inside the
+// full 10px track cross-axis width aligned with the thumb's scroll-axis interval.
+func pointInScrollbarThumbBand(axis scrollbarAxis, winHitRect, winThumbRect Rect, pt Point) bool {
+	if !winHitRect.Contains(pt) {
+		return false
+	}
+	if axis == scrollbarHorizontal {
+		return pt.X >= winThumbRect.X && pt.X < winThumbRect.X+winThumbRect.Width
+	}
+	return pt.Y >= winThumbRect.Y && pt.Y < winThumbRect.Y+winThumbRect.Height
+}
+
+func scrollbarCandidateBetter(cand, best scrollbarHitCandidate) bool {
+	candThumb := cand.visible && cand.inThumb
+	bestThumb := best.visible && best.inThumb
+	if candThumb != bestThumb {
+		return candThumb
+	}
+	if candThumb {
+		if cand.paintOrder != best.paintOrder {
+			return cand.paintOrder > best.paintOrder
+		}
+	} else if cand.paintOrder != best.paintOrder {
+		return cand.paintOrder < best.paintOrder
+	}
+	if cand.nodeID == best.nodeID && cand.axis != best.axis {
+		return cand.axis == scrollbarVertical
+	}
+	return false
+}
+
+func pointInPresentedClip(c presentedScrollbarClip, pt Point) bool {
+	if c.borderW != ([4]float32{}) {
+		return pointInInsetRoundedClip(c.winBounds, c.borderW, c.radii, pt)
+	}
+	return pointInRoundedRect(c.winBounds, c.radii, pt)
+}
+
+func pointMatchesPresentedClips(clips []presentedScrollbarClip, start, count uint16, pt Point) bool {
+	s := int(start)
+	e := s + int(count)
+	if e > len(clips) {
+		return false
+	}
+	for i := s; i < e; i++ {
+		if !pointInPresentedClip(clips[i], pt) {
+			return false
+		}
+	}
+	return true
+}
+
+func presentedAxisOccluded(snap *presentedScrollbarSnapshot, axOrder uint32, pt Point) bool {
+	for _, occ := range slices.Backward(snap.occluders) {
+		if occ.paintOrder <= axOrder {
+			break
+		}
+		if pointInRoundedRect(occ.winBounds, occ.radii, pt) &&
+			pointMatchesPresentedClips(snap.clips, occ.clipStart, occ.clipCount, pt) {
+			return true
+		}
+	}
+	return false
+}
+
+func hitTestPresentedScrollbar(snap *presentedScrollbarSnapshot, pt Point) (presentedScrollbarAxis, bool) {
+	if snap == nil || len(snap.axes) == 0 || !snap.unionHit.Contains(pt) {
+		return presentedScrollbarAxis{}, false
+	}
+	var best presentedScrollbarAxis
+	var bestCand scrollbarHitCandidate
+	found := false
+	for i := range snap.axes {
+		ax := snap.axes[i]
+		if !ax.winHitRect.Contains(pt) || !pointMatchesPresentedClips(snap.clips, ax.clipStart, ax.clipCount, pt) {
+			continue
+		}
+		if presentedAxisOccluded(snap, ax.paintOrder, pt) {
+			continue
+		}
+		cand := scrollbarHitCandidate{
+			nodeID:     ax.nodeID,
+			axis:       ax.axis,
+			paintOrder: ax.paintOrder,
+			visible:    true,
+			inThumb:    pointInScrollbarThumbBand(ax.axis, ax.winHitRect, ax.winThumbRect, pt),
+		}
+		if !found || scrollbarCandidateBetter(cand, bestCand) {
+			best = ax
+			bestCand = cand
+			found = true
+		}
+	}
+	return best, found
+}
+
+func nodeWindowInnerClipContains(t *treeStore, node *RenderNode, pt Point) bool {
+	if node == nil || node.flags&flagClips == 0 {
+		return true
+	}
+	rs, _ := node.effectiveResolvedStyle()
+	dir := node.effectiveLayoutDir()
+	borderW := resolvedBorderWidths(rs, dir)
+	radii := resolvedRadii(rs, dir)
+	winBounds := shiftRectToWindowCoords(t, node, node.bounds)
+	return pointInInsetRoundedClip(winBounds, borderW, radii, pt)
+}
+
+func nodeAndAncestorsWindowInnerClipContains(t *treeStore, node *RenderNode, pt Point) bool {
+	for anc := node; anc != nil && !anc.isOverlayHost(); anc = anc.parentPtr {
+		if !nodeWindowInnerClipContains(t, anc, pt) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveScrollbarHoverTarget(t *treeStore, rawHit *RenderNode, pt Point) (scrollbarTarget, bool) {
+	if t == nil || rawHit == nil {
+		return scrollbarTarget{}, false
+	}
+	var best scrollbarHitCandidate
+	found := false
+	scale := normalizeScale(t.presentedScale)
+	var depthOrder uint32
+	for cur := rawHit; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		depthOrder++
+		if cur.flags&flagScrollable == 0 || !nodeEligibleForPointer(t, cur) || effectiveNodeOpacity(cur) <= 0 {
+			continue
+		}
+		if !nodeAndAncestorsWindowInnerClipContains(t, cur, pt) {
+			continue
+		}
+		rs, _ := cur.effectiveResolvedStyle()
+		geoms := computeScrollbarGeometry(cur, rs, scale, [2]bool{})
+		sc := cur.scrollCold()
+		for ax := range scrollbarAxis(2) {
+			geom := geoms[ax]
+			if !geom.ok || geom.trackSpan <= 0 || !geom.winHitRect.Contains(pt) {
+				continue
+			}
+			cand := scrollbarHitCandidate{
+				nodeID:     cur.id,
+				axis:       ax,
+				paintOrder: depthOrder,
+				visible:    sc != nil && sc.scrollbar[ax].lastOpacity > 0,
+				inThumb:    pointInScrollbarThumbBand(ax, geom.winHitRect, geom.winThumbRect, pt),
+			}
+			if !found || scrollbarCandidateBetter(cand, best) {
+				best = cand
+				found = true
+			}
+		}
+	}
+	if !found {
+		return scrollbarTarget{}, false
+	}
+	return scrollbarTarget{nodeID: best.nodeID, axis: best.axis}, true
 }
 
 func verticalScrollbarTrack(winPB, winVisPB Rect, dir LayoutDirection) (Rect, bool) {
@@ -152,6 +443,7 @@ func buildScrollbarAxisGeom(
 	winTrack Rect,
 	view, minOff, maxOff, offset float32,
 	s, ancPhysShiftX, ancPhysShiftY float32,
+	active bool,
 ) scrollbarAxisGeom {
 	trackLen := winTrack.Height
 	trackOrigin := winTrack.Y
@@ -168,6 +460,9 @@ func buildScrollbarAxisGeom(
 	trackSpan := max(float32(0), trackLen-thumbLen)
 	ratio := clamp01Finite((offset - minOff) / (maxOff - minOff))
 	thumbW := scrollbarRestThumbWidth
+	if active {
+		thumbW = scrollbarActiveThumbWidth
+	}
 	inset := (scrollbarTrackWidth - thumbW) * 0.5
 	var rawWinThumb Rect
 	if axis == scrollbarHorizontal {
@@ -206,10 +501,18 @@ func buildScrollbarAxisGeom(
 			Height: winPhysH,
 		},
 		physRadius: min(winPhysW, winPhysH) * 0.5,
+		winHitRect: winTrack,
+		winThumbRect: Rect{
+			X:      winPhysX0 / s,
+			Y:      winPhysY0 / s,
+			Width:  winPhysW / s,
+			Height: winPhysH / s,
+		},
+		trackSpan: trackSpan,
 	}
 }
 
-func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32) [2]scrollbarAxisGeom {
+func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
 	if n == nil || n.flags&(flagDead|flagHidden|flagCollapsed) != 0 || n.flags&flagScrollable == 0 {
 		return [2]scrollbarAxisGeom{}
 	}
@@ -247,7 +550,7 @@ func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32) [
 		if vTrack, ok := verticalScrollbarTrack(winPB, winVisPB, dir); ok {
 			geoms[scrollbarVertical] = buildScrollbarAxisGeom(
 				scrollbarVertical, vTrack, sc.viewport.Height, sc.min.Y, sc.max.Y, sc.offset.Y,
-				s, ancPhysShiftX, ancPhysShiftY,
+				s, ancPhysShiftX, ancPhysShiftY, active[scrollbarVertical],
 			)
 		}
 	}
@@ -255,7 +558,7 @@ func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32) [
 		if hTrack, ok := horizontalScrollbarTrack(winVisPB, dir, geoms[scrollbarVertical].ok); ok {
 			geoms[scrollbarHorizontal] = buildScrollbarAxisGeom(
 				scrollbarHorizontal, hTrack, sc.viewport.Width, sc.min.X, sc.max.X, sc.offset.X,
-				s, ancPhysShiftX, ancPhysShiftY,
+				s, ancPhysShiftX, ancPhysShiftY, active[scrollbarHorizontal],
 			)
 		}
 	}
@@ -375,9 +678,15 @@ func ensureRevealed(
 	durFast time.Duration,
 	easeExit Easing,
 	nextDeadline time.Time,
+	hasNextDeadline bool,
 ) scrollbarAxisState {
-	st.deadline = nextDeadline
-	st.hasDeadline = true
+	if hasNextDeadline {
+		st.deadline = nextDeadline
+		st.hasDeadline = true
+	} else {
+		st.deadline = time.Time{}
+		st.hasDeadline = false
+	}
 	switch st.phase {
 	case scrollbarPhaseHidden:
 		if durFast <= 0 {
@@ -431,6 +740,39 @@ func shouldApplyLateFlash(st scrollbarAxisState, flashDL time.Time, durSlow time
 	return true
 }
 
+func resolveUnheldRevealDeadline(prev, st scrollbarAxisState, in scrollbarSampleInput, now time.Time) (time.Time, bool) {
+	var targetDL time.Time
+	shouldReveal := false
+	if prev.wasHeld {
+		releaseBase := now
+		if in.hasReleasedAt && !in.releasedAt.After(now) {
+			releaseBase = in.releasedAt
+		}
+		targetDL = releaseBase.Add(scrollbarIdleDelay)
+		shouldReveal = true
+	}
+	needDeadline := !prev.wasHeld && !st.hasDeadline && (st.phase == scrollbarPhaseVisible || st.phase == scrollbarPhaseFadeIn)
+	if in.axisMoved || !prev.wasDrawable || needDeadline {
+		actDL := now.Add(scrollbarIdleDelay)
+		if !shouldReveal || actDL.After(targetDL) {
+			targetDL = actDL
+		}
+		shouldReveal = true
+	}
+	if in.flashPending {
+		flashDL := in.flashAcceptedAt.Add(scrollbarIdleDelay)
+		if shouldReveal {
+			if flashDL.After(targetDL) {
+				targetDL = flashDL
+			}
+		} else if now.Before(flashDL) || shouldApplyLateFlash(st, flashDL, in.durSlow, now) {
+			targetDL = flashDL
+			shouldReveal = true
+		}
+	}
+	return targetDL, shouldReveal
+}
+
 func sampleScrollbarAxis(
 	prev scrollbarAxisState,
 	curVis ScrollbarVisibility,
@@ -446,33 +788,24 @@ func sampleScrollbarAxis(
 			phase:       scrollbarPhaseVisible,
 			lastOpacity: 1,
 			wasDrawable: true,
+			wasHeld:     in.held,
 		}, true
 	}
 	st := advanceScrollbarPhase(prev, now, in.durFast, in.durSlow, in.easeEnter, in.easeExit)
-	immediateActivity := in.axisMoved || !prev.wasDrawable || (!st.hasDeadline && (st.phase == scrollbarPhaseVisible || st.phase == scrollbarPhaseFadeIn))
-	var targetDL time.Time
-	shouldReveal := false
-	if immediateActivity {
-		targetDL = now.Add(scrollbarIdleDelay)
-		shouldReveal = true
+	if in.held {
+		st = ensureRevealed(st, now, in.durFast, in.easeExit, time.Time{}, false)
+		st = advanceScrollbarPhase(st, now, in.durFast, in.durSlow, in.easeEnter, in.easeExit)
+		st.wasDrawable = true
+		st.wasHeld = true
+		return st, true
 	}
-	if in.flashPending {
-		flashDL := in.flashAcceptedAt.Add(scrollbarIdleDelay)
-		if shouldReveal {
-			if flashDL.After(targetDL) {
-				targetDL = flashDL
-			}
-		} else if now.Before(flashDL) || shouldApplyLateFlash(st, flashDL, in.durSlow, now) {
-			targetDL = flashDL
-			shouldReveal = true
-		}
-	}
-	if shouldReveal {
+	if targetDL, shouldReveal := resolveUnheldRevealDeadline(prev, st, in, now); shouldReveal {
 		targetDL = maxScrollbarDeadline(st.deadline, st.hasDeadline, targetDL)
-		st = ensureRevealed(st, now, in.durFast, in.easeExit, targetDL)
+		st = ensureRevealed(st, now, in.durFast, in.easeExit, targetDL, true)
 	}
 	st = advanceScrollbarPhase(st, now, in.durFast, in.durSlow, in.easeEnter, in.easeExit)
 	st.wasDrawable = true
+	st.wasHeld = false
 	return st, true
 }
 
@@ -499,6 +832,21 @@ func (w *Window) scanScrollbarAutoHideDeadlines(now time.Time) (earliest time.Ti
 		for ax := range scrollbarAxis(2) {
 			if sc.scrollbar[ax].hasDeadline {
 				considerDL(n, sc.scrollbar[ax].deadline)
+			}
+		}
+	}
+	for _, id := range w.scroll.pendingReleaseNodes {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		sc := n.scrollCold()
+		if sc == nil {
+			continue
+		}
+		for ax := range scrollbarAxis(2) {
+			if sc.scrollbarRelease[ax].hasReleasedAt {
+				considerDL(n, sc.scrollbarRelease[ax].at.Add(scrollbarIdleDelay))
 			}
 		}
 	}
@@ -543,4 +891,40 @@ func (w *Window) reconcileDueScrollbarTimers(now time.Time) {
 	if anyDue {
 		w.wakeIfNeedsNextFrame()
 	}
+}
+
+func (p *framePipeline) activeScrollbarDrag() scrollbarDragState {
+	if p.verifyOnly || p.win == nil {
+		return scrollbarDragState{}
+	}
+	return p.win.scroll.drag
+}
+
+func (p *framePipeline) activePreInterruptTarget() NodeID {
+	if p.verifyOnly || p.win == nil {
+		return 0
+	}
+	return p.win.scroll.preInterruptTarget
+}
+
+func scrollNodeBlockedByContainer(containerID NodeID, cmd scrollCommand, node *RenderNode) bool {
+	if !containerID.Valid() || node == nil || cmd.kind == 0 || cmd.kind == scrollCmdFlash {
+		return false
+	}
+	if isIntoViewCmdKind(cmd.kind) {
+		for cur := node.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+			if cur.flags&flagScrollable != 0 && cur.id == containerID {
+				return true
+			}
+		}
+		return false
+	}
+	return node.id == containerID
+}
+
+func scrollResolvedCmdBlockedByScrollbarTakeover(drag scrollbarDragState, preTarget NodeID, cmd scrollCommand, node *RenderNode) bool {
+	if drag.active() && scrollNodeBlockedByContainer(drag.target.nodeID, cmd, node) {
+		return true
+	}
+	return preTarget.Valid() && scrollNodeBlockedByContainer(preTarget, cmd, node)
 }

@@ -572,6 +572,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
+		w.scroll.preInterruptTarget = 0
 		if completed {
 			if w.app != nil {
 				w.app.flushOverflowStateWakes()
@@ -592,6 +593,9 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		completed = true
 		return false
 	}
+	if in.kind == inputKindPointer && in.pointer.Phase == PointerDown {
+		r.preInterruptPresentedScrollbarScroll(in.pointer)
+	}
 	if !w.hasLogicalWorkForDiscreteFlush() {
 		completed = true
 		return true
@@ -601,6 +605,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		r.flush.phase = flushRunning
 		defer func() {
 			r.flush.phase = flushDraining
+			w.scroll.preInterruptTarget = 0
 		}()
 		w.pipeline.executeFramePipeline(w.app, true)
 	})
@@ -624,7 +629,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 		t.editableNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
-		w.hasPendingScrollWork() ||
+		w.hasPendingLogicalScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true
@@ -794,7 +799,11 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.recomputePrimaryTouchActive()
 
 	needWake := false
-	if r.tree() != nil {
+	t := r.tree()
+	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
+		needWake = true
+	}
+	if t != nil {
 		for _, id := range oldHover {
 			if r.clearHoverFlag(id) {
 				needWake = true

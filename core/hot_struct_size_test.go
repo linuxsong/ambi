@@ -84,6 +84,20 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 	}
 }
 
+func TestBoxConstraintsSizeAndPtrData(t *testing.T) {
+	t.Parallel()
+	if got := unsafe.Sizeof(BoxConstraints{}); got != 16 {
+		t.Fatalf("sizeof(BoxConstraints) = %d, want 16", got)
+	}
+	if got := typePtrData(reflect.TypeFor[BoxConstraints]()); got != 0 {
+		t.Fatalf("ptrdata(BoxConstraints) = %d, want 0", got)
+	}
+	assertComparable[BoxConstraints]()
+	if got := unsafe.Sizeof(LayoutBuilderElement{}); got > 160 {
+		t.Fatalf("sizeof(LayoutBuilderElement) = %d, want <= 160", got)
+	}
+}
+
 func TestSemNodeSizeAndPtrData(t *testing.T) {
 	t.Parallel()
 	if unsafe.Sizeof(uintptr(0)) != 8 {

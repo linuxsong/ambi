@@ -820,3 +820,472 @@ func TestObservedConstraintsRandomMixedTreeFixedPoint(t *testing.T) {
 			numTrees, tightXCount, tightYCount, looseBoundedCount, unboundedCount)
 	}
 }
+
+type countingFixedLeaf struct {
+	width    float32
+	height   float32
+	measures *int
+}
+
+func (leaf countingFixedLeaf) Measure(known Size[float32], _ Size[AvailableSpace]) Size[float32] {
+	if leaf.measures != nil {
+		*leaf.measures++
+	}
+	width := leaf.width
+	if known.Width == known.Width {
+		width = known.Width
+	}
+	height := leaf.height
+	if known.Height == known.Height {
+		height = known.Height
+	}
+	return Size[float32]{Width: width, Height: height}
+}
+
+func (leaf countingFixedLeaf) Baselines(size Size[float32]) LeafBaselines {
+	return LeafBaselines{First: size.Height}
+}
+
+func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
+	t.Run("ledger invalid IDs idempotency reparent and zero count cleanup", func(t *testing.T) {
+		tree := NewTree()
+		tree.ObserveConstraints(NodeID(777), true)
+		tree.ObserveConstraints(NodeID(777), false)
+		if obs := tree.ObservedConstraints(NodeID(777)); obs.Active {
+			t.Fatalf("invalid ID unexpectedly active: %+v", obs)
+		}
+		if tree.observedConstraints != nil || tree.observedSubtree != nil || tree.observedFeedForward != nil {
+			t.Fatalf("zero-observer maps must stay nil")
+		}
+
+		root := tree.NewNode(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(360), Height: Length(180)}
+		}))
+		branchA := tree.NewNode(DefaultStyle())
+		branchB := tree.NewNode(DefaultStyle())
+		target := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexBasis = Length(0)
+		}))
+		tree.SetChildren(branchA, target)
+		tree.SetChildren(root, branchA, branchB)
+
+		tree.ObserveConstraints(target, true)
+		tree.ObserveConstraints(target, true)
+		if tree.observedSubtree[target] != 1 || tree.observedSubtree[branchA] != 1 || tree.observedSubtree[root] != 1 {
+			t.Fatalf("observedSubtree mismatch after idempotent enable: %v", tree.observedSubtree)
+		}
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(360), Height: Definite(180)})
+		if !tree.observedFeedForward[branchA].valid || !tree.observedFeedForward[target].valid {
+			t.Fatalf("expected valid feed-forward caches after compute")
+		}
+
+		tree.SetChildren(branchA)
+		if _, ok := tree.observedSubtree[branchA]; ok {
+			t.Fatalf("branchA subtree count should be deleted at zero")
+		}
+		if _, ok := tree.observedFeedForward[branchA]; ok {
+			t.Fatalf("branchA feed-forward cache should be deleted at zero")
+		}
+		tree.SetChildren(branchB, target)
+		if tree.observedSubtree[branchB] != 1 || tree.observedSubtree[root] != 1 {
+			t.Fatalf("observedSubtree mismatch after reparent: %v", tree.observedSubtree)
+		}
+
+		tree.ObserveConstraints(target, false)
+		tree.ObserveConstraints(target, false)
+		if len(tree.observedConstraints) != 0 || len(tree.observedSubtree) != 0 || len(tree.observedFeedForward) != 0 {
+			t.Fatalf("disable should clear all observation maps: obs=%v sub=%v ff=%v",
+				tree.observedConstraints, tree.observedSubtree, tree.observedFeedForward)
+		}
+	})
+
+	t.Run("revalidate cutoff preserves zero sibling relayout and invalid savedCtx falls back", func(t *testing.T) {
+		tree := NewTree()
+		root := tree.NewNode(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(400), Height: Length(160)}
+		}))
+		siblingMeasures := 0
+		sibling := tree.NewLeaf(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(120), Height: Length(160)}
+			st.FlexShrink = 0
+		}), countingFixedLeaf{width: 120, height: 160, measures: &siblingMeasures})
+		observedBox := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexShrink = 1
+			st.FlexBasis = Length(0)
+		}))
+		innerLeaf := tree.NewLeaf(DefaultStyle(), fixedLeaf{w: 40, h: 20})
+		tree.SetChildren(observedBox, innerLeaf)
+		tree.SetChildren(root, sibling, observedBox)
+		tree.ObserveConstraints(observedBox, true)
+
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(160)})
+		assertObs(t, "initial box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+		beforeSiblingMeasures := siblingMeasures
+
+		tree.SetLeaf(innerLeaf, fixedLeaf{w: 90, h: 35})
+		tree.MarkDirty(innerLeaf)
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(160)})
+		if !layoutCheckEnabled && siblingMeasures != beforeSiblingMeasures {
+			t.Fatalf("expected zero sibling relayout on revalidate cutoff: before=%d after=%d", beforeSiblingMeasures, siblingMeasures)
+		}
+		assertObs(t, "post-cutoff box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+
+		delete(tree.observedFeedForward, observedBox)
+		tree.SetLeaf(innerLeaf, fixedLeaf{w: 70, h: 25})
+		tree.MarkDirty(innerLeaf)
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(160)})
+		assertObs(t, "post-invalid-savedCtx box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+	})
+
+	t.Run("feed-forward context switch clears all measure cache slots and matches fresh tree", func(t *testing.T) {
+		tree := NewTree()
+		root := tree.NewNode(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(400), Height: Length(180)}
+		}))
+		mid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexShrink = 1
+			st.FlexBasis = Length(0)
+		}))
+		innerObs := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+		}))
+		leaf := tree.NewLeaf(DefaultStyle(), wrappingLeaf{minW: 40, maxW: 260, baseH: 20})
+		tree.SetChildren(innerObs, leaf)
+		tree.SetChildren(mid, innerObs)
+		tree.SetChildren(root, mid)
+		tree.ObserveConstraints(innerObs, true)
+
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(180)})
+		assertObs(t, "context 400", tree.ObservedConstraints(innerObs), 400, 400, 180, 180, true)
+
+		tree.nodes[mid].cache.validEntries = (1 << 9) - 1
+		tree.SetStyle(root, mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(260), Height: Length(140)}
+		}))
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(260), Height: Definite(140)})
+		assertObs(t, "context 260", tree.ObservedConstraints(innerObs), 260, 260, 140, 140, true)
+		if tree.nodes[mid].cache.validEntries == (1<<9)-1 {
+			t.Fatalf("expected context switch to clear pre-existing 9-slot measure entries")
+		}
+
+		fresh := NewTree()
+		freshRoot := fresh.NewNode(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(260), Height: Length(140)}
+		}))
+		freshMid := fresh.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexShrink = 1
+			st.FlexBasis = Length(0)
+		}))
+		freshObs := fresh.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+		}))
+		freshLeaf := fresh.NewLeaf(DefaultStyle(), wrappingLeaf{minW: 40, maxW: 260, baseH: 20})
+		fresh.SetChildren(freshObs, freshLeaf)
+		fresh.SetChildren(freshMid, freshObs)
+		fresh.SetChildren(freshRoot, freshMid)
+		fresh.ObserveConstraints(freshObs, true)
+		mustComputeObs(t, fresh, freshRoot, Size[AvailableSpace]{Width: Definite(260), Height: Definite(140)})
+		if tree.ObservedConstraints(innerObs) != fresh.ObservedConstraints(freshObs) {
+			t.Fatalf("incremental vs fresh mismatch: inc=%+v fresh=%+v",
+				tree.ObservedConstraints(innerObs), fresh.ObservedConstraints(freshObs))
+		}
+	})
+}
+
+func TestLayoutObserveConstraintsFlexGridScrollAndOOF(t *testing.T) {
+	inf := float32(math.Inf(1))
+
+	t.Run("flex wrap and toolbar overflow degrade safely", func(t *testing.T) {
+		tree := NewTree()
+		wrapRow := tree.NewNode(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(300), Height: Length(120)}
+			st.FlexWrap = FlexWrapWrap
+		}))
+		child := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexBasis = Length(0)
+		}))
+		sib := tree.NewLeaf(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(180), Height: Length(40)}
+		}), fixedLeaf{w: 180, h: 40})
+		tree.SetChildren(wrapRow, child, sib)
+		tree.ObserveConstraints(child, true)
+		mustComputeObs(t, tree, wrapRow, Size[AvailableSpace]{Width: Definite(300), Height: Definite(120)})
+		obs := tree.ObservedConstraints(child)
+		if !obs.Active {
+			t.Fatalf("wrap child must be active")
+		}
+		if obs.MinWidth == obs.MaxWidth && obs.MinHeight == obs.MaxHeight {
+			t.Fatalf("FlexWrap multi-item line must degrade at least one axis: %+v", obs)
+		}
+
+		tbRow := tree.NewNode(mkStyle(func(st *Style) {
+			st.ToolbarOverflow = true
+			st.Size = Size[Dimension]{Width: Length(200), Height: Length(40)}
+		}))
+		tbChild := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexBasis = Auto()
+			st.ToolbarItemKind = ToolbarItemCollapsible
+			st.ToolbarPriority = 5
+		}))
+		tbFixed := tree.NewLeaf(mkStyle(func(st *Style) {
+			st.Size = Size[Dimension]{Width: Length(140), Height: Length(40)}
+			st.FlexShrink = 0
+			st.ToolbarItemKind = ToolbarItemCollapsible
+			st.ToolbarPriority = 1
+		}), fixedLeaf{w: 140, h: 40})
+		tree.SetChildren(tbRow, tbChild, tbFixed)
+		tree.ObserveConstraints(tbChild, true)
+		mustComputeObs(t, tree, tbRow, Size[AvailableSpace]{Width: Definite(200), Height: Definite(40)})
+		obsTB := tree.ObservedConstraints(tbChild)
+		if !obsTB.Active || obsTB.MinWidth == obsTB.MaxWidth {
+			t.Fatalf("ToolbarOverflow auto-basis item must degrade main axis: %+v", obsTB)
+		}
+	})
+
+	t.Run("grid stretchedSingleAuto non-fixed sibling minmax max-content and 6 safe unsafe variants", func(t *testing.T) {
+		tree := NewTree()
+		twoAuto := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.Size = Size[Dimension]{Width: Length(360), Height: Length(120)}
+			st.GridTemplateColumns = NewGridTemplateTracks(
+				GridTemplateSingle(TrackAuto()),
+				GridTemplateSingle(TrackAuto()),
+			)
+		}))
+		autoItem := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+		}))
+		autoSib := tree.NewLeaf(DefaultStyle(), fixedLeaf{w: 80, h: 20})
+		tree.SetChildren(twoAuto, autoItem, autoSib)
+		tree.ObserveConstraints(autoItem, true)
+		mustComputeObs(t, tree, twoAuto, Size[AvailableSpace]{Width: Definite(360), Height: Definite(120)})
+		if obs := tree.ObservedConstraints(autoItem); !obs.Active || obs.MinWidth == obs.MaxWidth {
+			t.Fatalf("non-fixed sibling auto track must degrade width: %+v", obs)
+		}
+
+		for _, maxTrack := range []MaxTrackSizingFunction{MaxTrackAutoFunc(), MaxTrackFlexFunc(1)} {
+			grid := tree.NewNode(mkStyle(func(st *Style) {
+				st.Display = DisplayGrid
+				st.Size = Size[Dimension]{Width: Length(300), Height: Length(120)}
+				st.GridTemplateColumns = NewGridTemplateTracks(
+					GridTemplateSingle(TrackMinMax(MinTrackMaxContentFunc(), maxTrack)),
+				)
+			}))
+			item := tree.NewNode(mkStyle(func(st *Style) {
+				st.Display = DisplayGrid
+			}))
+			wrapChild := tree.NewLeaf(DefaultStyle(), wrappingLeaf{minW: 40, maxW: 420, baseH: 20})
+			tree.SetChildren(item, wrapChild)
+			tree.SetChildren(grid, item)
+			tree.ObserveConstraints(item, true)
+			mustComputeObs(t, tree, grid, Size[AvailableSpace]{Width: Definite(300), Height: Definite(120)})
+			if obs := tree.ObservedConstraints(item); !obs.Active || obs.MinWidth == obs.MaxWidth {
+				t.Fatalf("minmax(max-content, %v) must degrade width: %+v", maxTrack, obs)
+			}
+		}
+
+		distributed := []AlignContent{
+			AlignContentSpaceBetween.Safe(),
+			AlignContentSpaceBetween.Unsafe(),
+			AlignContentSpaceAround.Safe(),
+			AlignContentSpaceAround.Unsafe(),
+			AlignContentSpaceEvenly.Safe(),
+			AlignContentSpaceEvenly.Unsafe(),
+		}
+		for _, mode := range distributed {
+			grid := tree.NewNode(mkStyle(func(st *Style) {
+				st.Display = DisplayGrid
+				st.Size = Size[Dimension]{Width: Length(400), Height: Length(100)}
+				st.JustifyContent = mode
+				st.GridTemplateColumns = NewGridTemplateTracks(
+					GridTemplateSingle(TrackLength(100)),
+					GridTemplateSingle(TrackAuto()),
+				)
+			}))
+			spanItem := tree.NewNode(mkStyle(func(st *Style) {
+				st.Display = DisplayGrid
+				st.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(3)}
+			}))
+			tree.SetChildren(grid, spanItem)
+			tree.ObserveConstraints(spanItem, true)
+			mustComputeObs(t, tree, grid, Size[AvailableSpace]{Width: Definite(400), Height: Definite(100)})
+			if obs := tree.ObservedConstraints(spanItem); !obs.Active || obs.MinWidth == obs.MaxWidth {
+				t.Fatalf("distributed %v spanning intrinsic track must degrade width: %+v", mode, obs)
+			}
+		}
+	})
+
+	t.Run("dual-axis AspectRatio with stretch and independent percent bounds", func(t *testing.T) {
+		tree := NewTree()
+		unboundedParent := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		}))
+		arItem := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+			st.AlignSelf = AlignSelfStretch
+			st.JustifySelf = AlignSelfStretch
+		}))
+		tree.SetChildren(unboundedParent, arItem)
+		tree.ObserveConstraints(arItem, true)
+		mustComputeObs(t, tree, unboundedParent, Size[AvailableSpace]{Width: MaxContent(), Height: MaxContent()})
+		if obs := tree.ObservedConstraints(arItem); !obs.Active || obs.MinWidth == obs.MaxWidth || obs.MinHeight == obs.MaxHeight {
+			t.Fatalf("AspectRatio with unknown percent basis must not report spurious tight: %+v", obs)
+		}
+
+		lockedChild := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.Size = Size[Dimension]{Width: Percent(0.5), Height: Length(40)}
+			st.MinSize = Size[Dimension]{Width: Length(100), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Length(50), Height: Auto()}
+		}))
+		tree.SetChildren(unboundedParent, lockedChild)
+		tree.ObserveConstraints(lockedChild, true)
+		mustComputeObs(t, tree, unboundedParent, Size[AvailableSpace]{Width: MaxContent(), Height: MaxContent()})
+		assertObs(t, "Size:50%+Min:100+Max:50 must be tight 100", tree.ObservedConstraints(lockedChild), 100, 100, 40, 40, true)
+
+		cappedChild := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.Size = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Length(100), Height: Auto()}
+		}))
+		tree.SetChildren(unboundedParent, cappedChild)
+		tree.ObserveConstraints(cappedChild, true)
+		mustComputeObs(t, tree, unboundedParent, Size[AvailableSpace]{Width: MaxContent(), Height: MaxContent()})
+		assertObs(t, "Width:50%+MaxWidth:100 preserves abs max", tree.ObservedConstraints(cappedChild), 0, 100, 0, inf, true)
+	})
+}
+
+func TestLayoutFeedForwardLocalFixedPointProperty(t *testing.T) {
+	const numTrees = 5200
+	rng := rand.New(rand.NewPCG(0x14d2feed, 0x20261229))
+	allDistributed := []AlignContent{
+		AlignContentSpaceBetween.Safe(),
+		AlignContentSpaceBetween.Unsafe(),
+		AlignContentSpaceAround.Safe(),
+		AlignContentSpaceAround.Unsafe(),
+		AlignContentSpaceEvenly.Safe(),
+		AlignContentSpaceEvenly.Unsafe(),
+	}
+
+	tightChecked := 0
+	for iter := range numTrees {
+		spec := buildRandomMixedTreeSpec(rng)
+		if iter%3 == 0 && len(spec.styles) > 0 {
+			mode := allDistributed[iter%len(allDistributed)]
+			spec.styles[0].JustifyContent = mode
+			spec.styles[0].AlignContent = mode
+		}
+		tree, rootID, obsID, obsChildID := instantiateTree(&spec, nil)
+		if err := tree.Compute(rootID, spec.rootAvail, Options{}); err != nil {
+			t.Fatalf("tree %d: Compute failed: %v", iter, err)
+		}
+		obs := tree.ObservedConstraints(obsID)
+		if !obs.Active {
+			continue
+		}
+		tightX := obs.MinWidth == obs.MaxWidth
+		tightY := obs.MinHeight == obs.MaxHeight
+		if !tightX && !tightY {
+			continue
+		}
+		tightChecked++
+		baseSize := tree.Layout(obsID).Size
+		wrapBaseH := float32(14)
+		if tightY {
+			wrapBaseH = obs.MinHeight * 0.1
+		} else if !math.IsInf(float64(obs.MaxHeight), 1) {
+			wrapBaseH = obs.MaxHeight * 0.1
+		}
+		probes := []Leaf{
+			fixedLeaf{w: 0, h: 0},
+			fixedLeaf{w: obs.MinWidth * 0.5, h: obs.MinHeight * 0.5},
+			wrappingLeaf{minW: obs.MinWidth * 0.3, maxW: obs.MinWidth + 320, baseH: wrapBaseH},
+		}
+		for probeIdx, probe := range probes {
+			tree.SetLeaf(obsChildID, probe)
+			tree.MarkDirty(obsChildID)
+			if err := tree.Compute(rootID, spec.rootAvail, Options{}); err != nil {
+				t.Fatalf("tree %d probe %d: Compute failed: %v", iter, probeIdx, err)
+			}
+			gotSize := tree.Layout(obsID).Size
+			if tightX && !f32BitEq(gotSize.Width, baseSize.Width) {
+				t.Fatalf("tree %d probe %d: Tight X bit-level violation: base=%v got=%v obs=%+v",
+					iter, probeIdx, baseSize.Width, gotSize.Width, obs)
+			}
+			if tightY && !f32BitEq(gotSize.Height, baseSize.Height) {
+				t.Fatalf("tree %d probe %d: Tight Y bit-level violation: base=%v got=%v obs=%+v",
+					iter, probeIdx, baseSize.Height, gotSize.Height, obs)
+			}
+		}
+	}
+	if tightChecked < 1500 {
+		t.Fatalf("expected >= 1500 tight checks, got %d", tightChecked)
+	}
+}
+
+func TestLayoutObserveConstraintsDirectAndNestedCollapse(t *testing.T) {
+	tree := NewTree()
+	bar := tree.NewNode(mkStyle(func(st *Style) {
+		st.ToolbarOverflow = true
+		st.Size = Size[Dimension]{Width: Length(120), Height: Length(40)}
+	}))
+	kept := tree.NewNode(mkStyle(func(st *Style) {
+		st.Display = DisplayGrid
+		st.Size = Size[Dimension]{Width: Length(90), Height: Length(40)}
+		st.FlexShrink = 0
+		st.ToolbarItemKind = ToolbarItemCollapsible
+		st.ToolbarPriority = 10
+	}))
+	directCollapsed := tree.NewNode(mkStyle(func(st *Style) {
+		st.Display = DisplayGrid
+		st.Size = Size[Dimension]{Width: Length(80), Height: Length(40)}
+		st.FlexShrink = 0
+		st.ToolbarItemKind = ToolbarItemCollapsible
+		st.ToolbarPriority = 2
+	}))
+	nestedWrapper := tree.NewNode(mkStyle(func(st *Style) {
+		st.Size = Size[Dimension]{Width: Length(80), Height: Length(40)}
+		st.FlexShrink = 0
+		st.ToolbarItemKind = ToolbarItemCollapsible
+		st.ToolbarPriority = 1
+	}))
+	nestedObserved := tree.NewNode(mkStyle(func(st *Style) {
+		st.Display = DisplayGrid
+		st.Size = Size[Dimension]{Width: Length(60), Height: Length(30)}
+	}))
+	tree.SetChildren(nestedWrapper, nestedObserved)
+	tree.SetChildren(bar, kept, directCollapsed, nestedWrapper)
+	tree.ObserveConstraints(kept, true)
+	tree.ObserveConstraints(directCollapsed, true)
+	tree.ObserveConstraints(nestedObserved, true)
+
+	mustComputeObs(t, tree, bar, Size[AvailableSpace]{Width: Definite(120), Height: Definite(40)})
+	assertObs(t, "kept narrow", tree.ObservedConstraints(kept), 90, 90, 40, 40, true)
+	assertObs(t, "direct collapsed narrow", tree.ObservedConstraints(directCollapsed), 0, 0, 0, 0, false)
+	assertObs(t, "nested collapsed narrow", tree.ObservedConstraints(nestedObserved), 0, 0, 0, 0, false)
+
+	tree.SetStyle(bar, mkStyle(func(st *Style) {
+		st.ToolbarOverflow = true
+		st.Size = Size[Dimension]{Width: Length(320), Height: Length(40)}
+	}))
+	mustComputeObs(t, tree, bar, Size[AvailableSpace]{Width: Definite(320), Height: Definite(40)})
+	assertObs(t, "kept expanded", tree.ObservedConstraints(kept), 90, 90, 40, 40, true)
+	assertObs(t, "direct expanded", tree.ObservedConstraints(directCollapsed), 80, 80, 40, 40, true)
+	assertObs(t, "nested expanded", tree.ObservedConstraints(nestedObserved), 60, 60, 30, 30, true)
+}

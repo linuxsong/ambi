@@ -125,6 +125,9 @@ const (
 	ovDirtySemantics
 	ovDirtySubPaint
 	ovDirtyPostLayout
+
+	ovDirtyLayoutGroup    = ovDirtyLayout | ovDirtyPostLayout
+	ovDirtyFaultProbeMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyPostLayout
 )
 
 type overlayRejectCode uint8

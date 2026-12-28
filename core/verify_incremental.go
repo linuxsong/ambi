@@ -49,12 +49,31 @@ type oracleCompQueue struct {
 	pos   int
 }
 
+type oracleLBKey struct {
+	gk   GlobalKey
+	path string
+}
+
+type oracleBoolQueue struct {
+	items []bool
+	pos   int
+}
+
+const (
+	lbUnfreezeReconciled   uint8 = 1 << 0
+	lbUnfreezeSubReconcile uint8 = 1 << 1
+)
+
 type verifyBuildTape struct {
 	byPath             map[string]*oracleCompQueue
 	byGlobalKey        map[GlobalKey]*oracleCompQueue
 	forcedResetsByPath map[string]int
 	forcedResetsByGK   map[GlobalKey]int
 	canvasByPath       map[string]*oracleCanvasQueue
+	lbSubNeedsRunLog   map[oracleLBKey]*oracleBoolQueue
+	lbSubReconcileLog  map[oracleLBKey]*oracleBoolQueue
+	lbReconciledCount  map[oracleLBKey]int
+	unfrozenBlockedLB  map[oracleLBKey]uint8
 	canvasDidPaint     bool
 	replayOnly         bool
 }
@@ -194,6 +213,137 @@ func (t *verifyBuildTape) consumeCanvas(path string) (*canvasSceneRecording, boo
 	return rec, true
 }
 
+func makeOracleLBKey(gk GlobalKey, path string) oracleLBKey {
+	if gk.Valid() {
+		return oracleLBKey{gk: gk}
+	}
+	return oracleLBKey{path: path}
+}
+
+func recordOracleBool(m *map[oracleLBKey]*oracleBoolQueue, key oracleLBKey, v bool) {
+	if *m == nil {
+		*m = make(map[oracleLBKey]*oracleBoolQueue)
+	}
+	q := (*m)[key]
+	if q == nil {
+		q = &oracleBoolQueue{}
+		(*m)[key] = q
+	}
+	q.items = append(q.items, v)
+}
+
+func consumeOracleBool(m map[oracleLBKey]*oracleBoolQueue, key oracleLBKey) bool {
+	if len(m) == 0 {
+		return false
+	}
+	q := m[key]
+	if q == nil || q.pos >= len(q.items) {
+		return false
+	}
+	v := q.items[q.pos]
+	q.pos++
+	return v
+}
+
+func cloneOracleBoolMap(src map[oracleLBKey]*oracleBoolQueue) map[oracleLBKey]*oracleBoolQueue {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[oracleLBKey]*oracleBoolQueue, len(src))
+	for k, q := range src {
+		dst[k] = &oracleBoolQueue{items: slices.Clone(q.items)}
+	}
+	return dst
+}
+
+func (t *verifyBuildTape) recordLBSubNeedsRun(gk GlobalKey, path string, needs bool) {
+	if t == nil || t.replayOnly {
+		return
+	}
+	recordOracleBool(&t.lbSubNeedsRunLog, makeOracleLBKey(gk, path), needs)
+}
+
+func (t *verifyBuildTape) consumeLBSubNeedsRun(gk GlobalKey, path string) bool {
+	if t == nil {
+		return false
+	}
+	return consumeOracleBool(t.lbSubNeedsRunLog, makeOracleLBKey(gk, path))
+}
+
+func (t *verifyBuildTape) recordLBSubReconcile(gk GlobalKey, path string, dirty bool) {
+	if t == nil || t.replayOnly {
+		return
+	}
+	recordOracleBool(&t.lbSubReconcileLog, makeOracleLBKey(gk, path), dirty)
+}
+
+func (t *verifyBuildTape) consumeLBSubReconcile(gk GlobalKey, path string) bool {
+	if t == nil {
+		return false
+	}
+	return consumeOracleBool(t.lbSubReconcileLog, makeOracleLBKey(gk, path))
+}
+
+func (t *verifyBuildTape) recordLBReconciled(gk GlobalKey, path string, wasBlocked bool) {
+	if t == nil || t.replayOnly {
+		return
+	}
+	key := makeOracleLBKey(gk, path)
+	if t.lbReconciledCount == nil {
+		t.lbReconciledCount = make(map[oracleLBKey]int)
+	}
+	t.lbReconciledCount[key]++
+	if wasBlocked {
+		t.recordUnfrozenBlockedLBBit(gk, path, lbUnfreezeReconciled)
+	}
+}
+
+func (t *verifyBuildTape) consumeLBReconciled(gk GlobalKey, path string) bool {
+	if t == nil || len(t.lbReconciledCount) == 0 {
+		return false
+	}
+	key := makeOracleLBKey(gk, path)
+	rem := t.lbReconciledCount[key]
+	if rem <= 0 {
+		return false
+	}
+	if rem == 1 {
+		delete(t.lbReconciledCount, key)
+	} else {
+		t.lbReconciledCount[key] = rem - 1
+	}
+	t.consumeUnfrozenBlockedLBBit(gk, path, lbUnfreezeReconciled)
+	return true
+}
+
+func (t *verifyBuildTape) recordUnfrozenBlockedLBBit(gk GlobalKey, path string, bit uint8) {
+	if t == nil || t.replayOnly || bit == 0 {
+		return
+	}
+	if t.unfrozenBlockedLB == nil {
+		t.unfrozenBlockedLB = make(map[oracleLBKey]uint8)
+	}
+	t.unfrozenBlockedLB[makeOracleLBKey(gk, path)] |= bit
+}
+
+func (t *verifyBuildTape) consumeUnfrozenBlockedLBBit(gk GlobalKey, path string, bit uint8) bool {
+	if t == nil || len(t.unfrozenBlockedLB) == 0 || bit == 0 {
+		return false
+	}
+	key := makeOracleLBKey(gk, path)
+	bits := t.unfrozenBlockedLB[key]
+	if bits&bit == 0 {
+		return false
+	}
+	bits &^= bit
+	if bits == 0 {
+		delete(t.unfrozenBlockedLB, key)
+	} else {
+		t.unfrozenBlockedLB[key] = bits
+	}
+	return true
+}
+
 func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 	if t == nil {
 		return nil
@@ -203,6 +353,10 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 		canvasDidPaint:     t.canvasDidPaint,
 		forcedResetsByPath: maps.Clone(t.forcedResetsByPath),
 		forcedResetsByGK:   maps.Clone(t.forcedResetsByGK),
+		lbSubNeedsRunLog:   cloneOracleBoolMap(t.lbSubNeedsRunLog),
+		lbSubReconcileLog:  cloneOracleBoolMap(t.lbSubReconcileLog),
+		lbReconciledCount:  maps.Clone(t.lbReconciledCount),
+		unfrozenBlockedLB:  maps.Clone(t.unfrozenBlockedLB),
 	}
 	if len(t.byPath) > 0 {
 		cp.byPath = make(map[string]*oracleCompQueue, len(t.byPath))
@@ -252,6 +406,26 @@ func (t *verifyBuildTape) unconsumedSummary() string {
 	for path, q := range t.canvasByPath {
 		if q.pos < len(q.items) {
 			return fmt.Sprintf("unconsumed recorded canvas execution(s) at path %q (%d remaining)", path, len(q.items)-q.pos)
+		}
+	}
+	for k, bits := range t.unfrozenBlockedLB {
+		if bits != 0 {
+			return fmt.Sprintf("unconsumed unfrozen blocked LayoutBuilder entry (globalKey=%v path=%q bits=%#x)", k.gk, k.path, bits)
+		}
+	}
+	for k, rem := range t.lbReconciledCount {
+		if rem > 0 {
+			return fmt.Sprintf("unconsumed LayoutBuilder reconciled entry (globalKey=%v path=%q rem=%d)", k.gk, k.path, rem)
+		}
+	}
+	for k, q := range t.lbSubNeedsRunLog {
+		if q.pos < len(q.items) {
+			return fmt.Sprintf("unconsumed LayoutBuilder subNeedsRun entry (globalKey=%v path=%q rem=%d)", k.gk, k.path, len(q.items)-q.pos)
+		}
+	}
+	for k, q := range t.lbSubReconcileLog {
+		if q.pos < len(q.items) {
+			return fmt.Sprintf("unconsumed LayoutBuilder subReconcile entry (globalKey=%v path=%q rem=%d)", k.gk, k.path, len(q.items)-q.pos)
 		}
 	}
 	return ""
@@ -604,7 +778,7 @@ func newVerifyTreeStore(app *App) *treeStore {
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
-		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindCanvas
+		return src.kind == kindFunc || src.kind == kindScrollView || src.kind == kindCanvas || src.kind == kindLayoutBuilder
 	}
 	return c.hasSlotIndex ||
 		c.flowPath != 0 ||
@@ -621,6 +795,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.boundary != nil ||
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
+		c.layoutBuilder != nil ||
+		src.kind == kindLayoutBuilder ||
 		c.overflow != nil ||
 		src.kind == kindOverflowRow ||
 		c.eachMap != nil ||
@@ -672,8 +848,8 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		src *RenderNode
 		dst *RenderNode
 	}
-	var cloneNode func(src, parent *RenderNode) *RenderNode
-	cloneNode = func(src, parent *RenderNode) *RenderNode {
+	var cloneNode func(src, parent *RenderNode, insideLB bool) *RenderNode
+	cloneNode = func(src, parent *RenderNode, insideLB bool) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
 			return nil
 		}
@@ -682,6 +858,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.kind = src.kind
 		if src.kind == kindOverlay {
 			refTree.overlayHostCount++
+		}
+		if src.kind == kindLayoutBuilder {
+			refTree.layoutBuilderCount++
 		}
 		if src.kind == kindEditableText {
 			refTree.editableNodeCount++
@@ -693,10 +872,18 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			refTree.overflowRowIDs = append(refTree.overflowRowIDs, dst.id)
 		}
 		dst.prevBounds = src.prevBounds
-		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
+		if insideLB {
+			dst.declaredStyle = src.declaredStyle
+			dst.flags = src.flags & (flagMounted | oraclePreservedFlags | flagOwnHidden | flagOwnDisabled | flagPrivate | flagFocusable | flagInErrorFallback)
+		} else {
+			dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
+		}
 		idMap[src.id] = dst.id
-		if needsPreFrameCold(src) {
+		if needsPreFrameCold(src) || (insideLB && src.cold != nil) {
 			clonePreFrameCold(refTree, src, dst)
+			if insideLB && src.cold != nil {
+				cloneRetainedLBDescendantCold(src.cold, dst.ensureCold())
+			}
 			if src.cold != nil && src.cold.globalKey.Valid() {
 				gkPairs = append(gkPairs, gkPair{
 					hostID: nodeGlobalKeyHostID(src),
@@ -724,18 +911,22 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 		if len(src.children) > 0 {
+			childInsideLB := insideLB || src.kind == kindLayoutBuilder
 			dst.children = make([]*RenderNode, 0, len(src.children))
 			for _, ch := range src.children {
-				if cloned := cloneNode(ch, dst); cloned != nil {
+				if cloned := cloneNode(ch, dst, childInsideLB); cloned != nil {
 					dst.children = append(dst.children, cloned)
 				}
 			}
 		}
 		return dst
 	}
-	refRoot := cloneNode(mainRoot, nil)
+	refRoot := cloneNode(mainRoot, nil, false)
 	if refRoot == nil {
 		return refTree
+	}
+	if refTree.layoutBuilderCount > 0 {
+		refTree.ids.dirty = true
 	}
 	refTree.root = refRoot.id
 	refTree.verifyMainToRef = idMap
@@ -795,6 +986,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		for c, mid := range mainTree.scrollControllers {
 			if rid, ok := idMap[mid]; ok {
 				refTree.scrollControllers[c] = rid
+			}
+		}
+	}
+	if len(mainTree.overflowStates) > 0 {
+		refTree.overflowStates = make(map[*OverflowState]NodeID, len(mainTree.overflowStates))
+		for os, mid := range mainTree.overflowStates {
+			if rid, ok := idMap[mid]; ok {
+				refTree.overflowStates[os] = rid
 			}
 		}
 	}
@@ -889,11 +1088,15 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				fmCopy = &cp
 			}
 			dc.boundary = &errorBoundaryCold{
-				resetKey:    sc.boundary.resetKey,
-				hasResetKey: sc.boundary.hasResetKey,
-				failed:      sc.boundary.failed,
-				err:         sc.boundary.err,
-				faultModal:  fmCopy,
+				resetKey:             sc.boundary.resetKey,
+				hasResetKey:          sc.boundary.hasResetKey,
+				failed:               sc.boundary.failed,
+				err:                  sc.boundary.err,
+				build:                sc.boundary.build,
+				fallback:             sc.boundary.fallback,
+				onError:              sc.boundary.onError,
+				faultModal:           fmCopy,
+				fallbackLayoutPaused: sc.boundary.fallbackLayoutPaused,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -921,6 +1124,26 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				tree:   refTree,
 				nodeID: dst.id,
 				state:  computedDirty,
+			}
+		}
+		if sc.layoutBuilder != nil {
+			dc.layoutBuilder = &layoutBuilderCold{
+				buildFn:               sc.layoutBuilder.buildFn,
+				needsBuild:            sc.layoutBuilder.needsBuild,
+				subReconcileDirty:     sc.layoutBuilder.subReconcileDirty,
+				lastConstraints:       sc.layoutBuilder.lastConstraints,
+				hasBuilt:              sc.layoutBuilder.hasBuilt,
+				pendingParentMigrated: sc.layoutBuilder.pendingParentMigrated,
+				childStyleCtx:         sc.layoutBuilder.childStyleCtx,
+				hasChildStyleCtx:      sc.layoutBuilder.hasChildStyleCtx,
+				lastFrameBlocked:      sc.layoutBuilder.lastFrameBlocked,
+				blockedConstraints:    sc.layoutBuilder.blockedConstraints,
+			}
+			dc.buildSub = &nodeSubscriber{
+				tree:   refTree,
+				nodeID: dst.id,
+				kind:   subPostLayout,
+				state:  computedClean,
 			}
 		}
 		if sc.scroll != nil {
@@ -958,11 +1181,71 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 	if src.kind == kindScrollView && dc.scroll == nil {
 		dc.scroll = newScrollCold()
 	}
+	if src.kind == kindLayoutBuilder && dc.layoutBuilder == nil {
+		dc.layoutBuilder = &layoutBuilderCold{}
+	}
+	if src.kind == kindLayoutBuilder && dc.buildSub == nil {
+		dc.buildSub = &nodeSubscriber{
+			tree:   refTree,
+			nodeID: dst.id,
+			kind:   subPostLayout,
+			state:  computedClean,
+		}
+	}
 	if (src.kind == kindFunc || src.kind == kindOverlay) && dc.buildSub == nil {
 		dc.buildSub = &nodeSubscriber{
 			tree:   refTree,
 			nodeID: dst.id,
 			state:  computedDirty,
+		}
+	}
+}
+
+func cloneRetainedLBDescendantCold(sc, dc *nodeCold) {
+	dc.explicitID = sc.explicitID
+	dc.scopeIDs = slices.Clone(sc.scopeIDs)
+	dc.styleChain = styleChain{
+		s0: sc.styleChain.s0,
+		s1: sc.styleChain.s1,
+	}
+	if sc.styleChain.more != nil {
+		moreCopy := slices.Clone(*sc.styleChain.more)
+		dc.styleChain.more = &moreCopy
+	}
+	if sc.paintBindings != nil {
+		cp := *sc.paintBindings
+		dc.paintBindings = &cp
+	}
+	dc.buildFn = sc.buildFn
+	dc.envScopes = slices.Clone(sc.envScopes)
+	if sc.theme != nil {
+		dc.theme = &themeScopeCold{
+			override: sc.theme.override,
+			dep:      sc.theme.dep,
+		}
+	}
+	if sc.text != nil {
+		dc.text = &textCold{
+			content: sc.text.content,
+			rich:    sc.text.rich,
+		}
+	}
+	if sc.interact != nil {
+		cp := *sc.interact
+		dc.interact = &cp
+	}
+	if sc.semantics != nil {
+		dc.semantics = &semanticsCold{
+			spec: sc.semantics.spec,
+		}
+	}
+	if sc.observer != nil {
+		dc.observer = &observerCold{
+			onSizeChange: sc.observer.onSizeChange,
+			onVisibility: sc.observer.onVisibility,
+			visOpts:      sc.observer.visOpts,
+			hasVis:       sc.observer.hasVis,
+			visValid:     sc.observer.visValid,
 		}
 	}
 }
@@ -1056,6 +1339,10 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	refPipe := newVerifyFramePipeline(refTree, p.fonts)
 	seedVerifyScrollbarState(refPipe, scrollbarNow)
 	refPipe.now = now
+	refPipe.frameEpoch = p.frameEpoch
+	if refPipe.frameEpoch == 0 {
+		refPipe.frameEpoch = 1
+	}
 	refPipe.viewWidth = width
 	refPipe.viewHeight = height
 	refPipe.viewScale = scale
@@ -1259,6 +1546,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if mainTree.overlayHostCount != refTree.overlayHostCount {
 		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
 	}
+	if mainTree.layoutBuilderCount != refTree.layoutBuilderCount {
+		return mismatchf("layoutBuilderCount mismatch: main=%d ref=%d", mainTree.layoutBuilderCount, refTree.layoutBuilderCount)
+	}
 	if mainTree.nextOverlayOpenSeq != refTree.nextOverlayOpenSeq {
 		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
 	}
@@ -1406,6 +1696,9 @@ func compareNodePairWithMode(
 	if err := compareNodeOverlay(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
 		return err
 	}
+	if err := compareNodeLayoutBuilder(path, mn, rn); err != nil {
+		return err
+	}
 	if err := compareNodeOverflow(path, mn, rn); err != nil {
 		return err
 	}
@@ -1413,6 +1706,42 @@ func compareNodePairWithMode(
 		return err
 	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func boxConstraintsBitEqual(a, b BoxConstraints) bool {
+	return float32Equal(a.MinWidth, b.MinWidth) &&
+		float32Equal(a.MaxWidth, b.MaxWidth) &&
+		float32Equal(a.MinHeight, b.MinHeight) &&
+		float32Equal(a.MaxHeight, b.MaxHeight)
+}
+
+func compareNodeLayoutBuilder(path string, mn, rn *RenderNode) error {
+	ml, rl := mn.layoutBuilderCold(), rn.layoutBuilderCold()
+	if (ml == nil) != (rl == nil) {
+		return mismatchf("%s layoutBuilderCold presence main=%v ref=%v", path, ml != nil, rl != nil)
+	}
+	if ml == nil {
+		return nil
+	}
+	if (ml.buildFn != nil) != (rl.buildFn != nil) ||
+		ml.needsBuild != rl.needsBuild ||
+		ml.subReconcileDirty != rl.subReconcileDirty ||
+		ml.hasBuilt != rl.hasBuilt ||
+		!boxConstraintsBitEqual(ml.lastConstraints, rl.lastConstraints) ||
+		ml.pendingParentMigrated != rl.pendingParentMigrated ||
+		ml.lastFrameBlocked != rl.lastFrameBlocked ||
+		!boxConstraintsBitEqual(ml.blockedConstraints, rl.blockedConstraints) {
+		return mismatchf("%s layoutBuilderCold mismatch: main=(fn=%v needs=%v subRec=%v built=%v last=%+v mig=%v blocked=%d bc=%+v) ref=(fn=%v needs=%v subRec=%v built=%v last=%+v mig=%v blocked=%d bc=%+v)",
+			path, ml.buildFn != nil, ml.needsBuild, ml.subReconcileDirty, ml.hasBuilt, ml.lastConstraints, ml.pendingParentMigrated, ml.lastFrameBlocked, ml.blockedConstraints,
+			rl.buildFn != nil, rl.needsBuild, rl.subReconcileDirty, rl.hasBuilt, rl.lastConstraints, rl.pendingParentMigrated, rl.lastFrameBlocked, rl.blockedConstraints)
+	}
+	if ml.hasChildStyleCtx != rl.hasChildStyleCtx {
+		return mismatchf("%s layoutBuilderCold hasChildStyleCtx main=%v ref=%v", path, ml.hasChildStyleCtx, rl.hasChildStyleCtx)
+	}
+	if ml.hasChildStyleCtx && diffInheritedStyleCtx(ml.childStyleCtx, rl.childStyleCtx, true) != 0 {
+		return mismatchf("%s layoutBuilderCold childStyleCtx mismatch", path)
+	}
+	return nil
 }
 
 func compareOverflowRowIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
@@ -2201,6 +2530,9 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 	if skipPaint {
 		mask &^= dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics | subDirtyCanvasCheck
 	}
+	if mn.isLayoutBuilder() && (mn.flags&flagCollapsed != 0 || nodeInPausedFallback(mn)) {
+		mask &^= dirtyPostLayout
+	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)
 	}
@@ -2763,6 +3095,9 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 	}
 	if mb == nil {
 		return nil
+	}
+	if mb.fallbackLayoutPaused != rb.fallbackLayoutPaused {
+		return mismatchf("%s errorBoundary fallbackLayoutPaused main=%v ref=%v", path, mb.fallbackLayoutPaused, rb.fallbackLayoutPaused)
 	}
 	if mb.failed != rb.failed || mb.hasResetKey != rb.hasResetKey || !oracleValuesEqual(mb.resetKey, rb.resetKey) {
 		return mismatchf("%s errorBoundary state main=(failed=%v hasRK=%v rk=%#v) ref=(failed=%v hasRK=%v rk=%#v)",

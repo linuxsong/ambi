@@ -1361,7 +1361,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if layoutErr != nil {
 		return layoutErr
 	}
-	if didReset || p.layoutResetInPaint {
+	if didReset || p.layoutResetInPaint || subtreeContainsOverlay(n) {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true

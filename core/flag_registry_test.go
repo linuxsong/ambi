@@ -237,6 +237,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"kindCanvas", kindCanvas, 8, "canvas"},
 			{"kindOverflowRow", kindOverflowRow, 9, "overflow-row"},
 			{"kindTextLink", kindTextLink, 10, "link"},
+			{"kindLayoutBuilder", kindLayoutBuilder, 11, "layout-builder"},
 		}
 		for _, k := range kinds {
 			if k.got != k.want {
@@ -245,6 +246,26 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			if gotTag := kindTagName(k.got); gotTag != k.tag {
 				t.Fatalf("kindTagName(%s) = %q, want %q", k.name, gotTag, k.tag)
 			}
+		}
+	})
+
+	t.Run("LayoutBuilder dirty, overlay dirty, and subscriberKind bit ownership", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(dirtyFlags(0)); got != 2 {
+			t.Fatalf("sizeof(dirtyFlags) = %d, want 2 (uint16)", got)
+		}
+		if dirtyPostLayout != 1<<14 || subDirtyPostLayout != 1<<15 {
+			t.Fatalf("post-layout dirty bits drifted: dirtyPostLayout=%#x subDirtyPostLayout=%#x",
+				dirtyPostLayout, subDirtyPostLayout)
+		}
+		if framePhaseDirtyMask&(dirtyPostLayout|subDirtyPostLayout) != (dirtyPostLayout | subDirtyPostLayout) {
+			t.Fatalf("framePhaseDirtyMask (%#x) missing post-layout dirty bits", framePhaseDirtyMask)
+		}
+		if ovDirtyPostLayout != 1<<9 {
+			t.Fatalf("ovDirtyPostLayout = %#x, want 0x200 (1<<9)", ovDirtyPostLayout)
+		}
+		if subPostLayout != 5 {
+			t.Fatalf("subPostLayout = %d, want 5", subPostLayout)
 		}
 	})
 }

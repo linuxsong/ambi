@@ -254,7 +254,7 @@ const (
 	// layout-mode overrides are set; the 5 Grid child-placement bits on set[1]
 	// (GridColumn, GridRow, GridColumnSpan, GridRowSpan, JustifySelf) do NOT
 	// disable the default Grid container mode.
-	lbLayoutOverrideSet0 = sDirection | sWrap | sAlignItems | sAlignContent | sJustify
+	lbLayoutOverrideSet0 = sDisplay | sDirection | sWrap | sAlignItems | sAlignContent | sJustify | sGapX | sGapY
 	lbLayoutOverrideSet1 = sGridBits &^ (sGridColumn | sGridRow | sGridColumnSpan | sGridRowSpan | sJustifySelf)
 )
 

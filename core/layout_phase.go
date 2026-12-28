@@ -3,7 +3,7 @@ package core
 import "github.com/linuxsong/ambi/internal/layout"
 
 func (p *framePipeline) needsLayoutPreFrameSnapshots() bool {
-	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0)
+	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0 || p.tree.layoutBuilderCount > 0)
 }
 
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
@@ -132,17 +132,7 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 		return invalidLayoutID, didReset, nil
 	}
 	if p.tree.layoutBuilderCount > 0 {
-		if tx == nil {
-			localTx := presentRestartState{
-				width:     targetRect.Width,
-				height:    targetRect.Height,
-				scale:     p.layoutScale,
-				baseTheme: p.tree.app.Theme(),
-				baseDir:   p.tree.effectiveLayoutDir(),
-			}
-			tx = &localTx
-		}
-		defer p.projectLBBlockedState(tx)
+		return p.computeFallbackLayoutWithBuilders(bn, targetRect, scale, seedMode, tx)
 	}
 	for {
 		fbLID = p.syncLayoutTree(bn)
@@ -159,18 +149,15 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				b.fallbackLayoutPaused = false
 			}
 			if p.tree.layoutBuilderCount > 0 {
-				p.resetFallbackPausedInScope()
-				waveRes := p.runFallbackLBWave(bn, seedMode, tx)
-				if waveRes.fatalErr != nil {
-					return invalidLayoutID, didReset, waveRes.fatalErr
-				}
-				if waveRes.rebuilt || waveRes.recoveredRetry {
-					continue
-				}
+				return p.computeFallbackLayoutWithBuilders(bn, targetRect, scale, seedMode, tx)
 			}
 			return fbLID, didReset, nil
 		}
 		if pep == nil {
+			if b := bn.boundaryCold(); b != nil {
+				b.fallbackLayoutPaused = true
+			}
+			p.clearFallbackSubtreeLayoutIDs(bn)
 			return invalidLayoutID, didReset, wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
 		}
 		p.resetLayoutTreeForRecovery()
@@ -697,6 +684,14 @@ func clearLayoutDirty(n *RenderNode) {
 	}
 }
 
+func isFailedErrorBoundary(n *RenderNode) bool {
+	if n == nil || n.kind != kindErrorBoundary {
+		return false
+	}
+	b := n.boundaryCold()
+	return b != nil && b.failed
+}
+
 func isPausedFallbackBoundary(n *RenderNode) bool {
 	if n == nil || n.kind != kindErrorBoundary {
 		return false
@@ -711,9 +706,9 @@ func (p *framePipeline) syncTransparentHostLayout(
 	tbKind layout.ToolbarItemKind,
 	tbPrio int32,
 ) layout.NodeID {
-	paused := isPausedFallbackBoundary(n)
-	if paused {
-		if p.pausedSyncDepth == 0 {
+	failed := isFailedErrorBoundary(n)
+	if failed {
+		if p.pausedSyncDepth == 0 && isPausedFallbackBoundary(n) {
 			p.syncedPausedBoundaries = append(p.syncedPausedBoundaries, n)
 		}
 		p.pausedSyncDepth++
@@ -728,9 +723,9 @@ func (p *framePipeline) syncTransparentHostLayout(
 }
 
 func (p *framePipeline) appendSyncedTransparentChildren(n *RenderNode, tbKind layout.ToolbarItemKind, tbPrio int32) {
-	paused := isPausedFallbackBoundary(n)
-	if paused {
-		if p.pausedSyncDepth == 0 {
+	failed := isFailedErrorBoundary(n)
+	if failed {
+		if p.pausedSyncDepth == 0 && isPausedFallbackBoundary(n) {
 			p.syncedPausedBoundaries = append(p.syncedPausedBoundaries, n)
 		}
 		p.pausedSyncDepth++

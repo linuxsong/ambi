@@ -1255,6 +1255,22 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 				sc.invalidateContentCache()
 			}
 		}
+		if p.isLayoutBuilder() && bubble&subDirtyReconcile != 0 {
+			if lb := p.layoutBuilderCold(); lb != nil {
+				lb.subReconcileDirty = true
+			}
+			pFlags := (bubble &^ subDirtyReconcile) | subDirtyPostLayout
+			bubble = (bubble &^ subDirtyReconcile) | subDirtyPostLayout
+			missing := pFlags &^ p.dirty
+			if missing != 0 {
+				p.dirty |= missing
+				continue
+			}
+			if crossedOverlay || !invalidatesScrollCache {
+				return
+			}
+			continue
+		}
 		if p.isOverlayHost() {
 			crossedOverlay = true
 			ovFlags := toOverlayDirtyFlags(bubble)

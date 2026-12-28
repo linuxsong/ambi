@@ -24,9 +24,11 @@ type stagedGKUndo struct {
 }
 
 type boundaryRollbackMarks struct {
-	claimMark  int
-	mountMark  int
-	gkUndoMark int
+	claimMark      int
+	mountMark      int
+	gkUndoMark     int
+	lbRecMark      int
+	retainedLBMark int
 }
 
 type phase1State struct {
@@ -52,13 +54,18 @@ type phase1State struct {
 	stagedGKUpserts          map[scopedGlobalKey]NodeID
 	stagedGKDeletes          map[scopedGlobalKey]NodeID
 	stagedGKLog              []stagedGKUndo
+	retainedChildLBs         []*RenderNode
+	retainedDescendantIDs    map[NodeID]struct{}
+	lbReconciled             []NodeID
 }
 
 func (st *phase1State) captureBoundaryRollbackMarks() boundaryRollbackMarks {
 	return boundaryRollbackMarks{
-		claimMark:  len(st.claimedOrder),
-		mountMark:  len(st.pendingMount),
-		gkUndoMark: len(st.stagedGKLog),
+		claimMark:      len(st.claimedOrder),
+		mountMark:      len(st.pendingMount),
+		gkUndoMark:     len(st.stagedGKLog),
+		lbRecMark:      len(st.lbReconciled),
+		retainedLBMark: len(st.retainedChildLBs),
 	}
 }
 
@@ -341,6 +348,9 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 	} else {
 		runBody()
 	}
+	if len(st.retainedChildLBs) > 0 {
+		t.verifyRetainedChildLBs(st, true)
+	}
 	t.finalizeDetached(st)
 	if commitRefsNow {
 		t.commitPhase1Refs(st)
@@ -504,7 +514,13 @@ func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath 
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() || n.isLayoutBuilder() {
+	if n.isOverlayHost() {
+		return
+	}
+	if n.isLayoutBuilder() {
+		if len(n.children) > 0 {
+			st.retainedChildLBs = append(st.retainedChildLBs, n)
+		}
 		return
 	}
 	if n.kind == kindErrorBoundary {
@@ -541,9 +557,16 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() || n.isLayoutBuilder() {
+	if n.isOverlayHost() {
 		return
 	}
+	if n.isLayoutBuilder() {
+		if len(n.children) > 0 {
+			st.retainedChildLBs = append(st.retainedChildLBs, n)
+		}
+		return
+	}
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	childCx := childCxForNode(parentCx, n)
 	if b := n.boundaryCold(); b != nil {
 		t.reconcileExistingBoundary(st, n, b, childCx, nodePath)
@@ -560,7 +583,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 			return
 		}
 	}
-	if n.dirty&subDirtyReconcile != 0 {
+	if verifyRO || n.dirty&subDirtyReconcile != 0 {
 		t.reconcileExistingSubtree(st, n, childCx, nodePath)
 		n.dirty &^= dirtyReconcile | subDirtyReconcile
 		return
@@ -569,6 +592,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 }
 
 func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b *errorBoundaryCold, childCx *Cx, nodePath string) {
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	if !b.failed {
 		t.callInBoundary(st, n, childCx, nodePath, func() {
 			subNeeds := n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
@@ -576,7 +600,7 @@ func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b 
 				t.rebuildBoundaryBodyInner(st, n, childCx, false, nodePath)
 				return
 			}
-			if n.dirty&subDirtyReconcile != 0 {
+			if verifyRO || n.dirty&subDirtyReconcile != 0 {
 				t.reconcileExistingSubtree(st, n, childCx, nodePath)
 				n.dirty &^= dirtyReconcile | subDirtyReconcile
 				return
@@ -591,7 +615,7 @@ func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b 
 		return
 	}
 	t.callInBoundary(st, n, childCx, nodePath, func() {
-		if n.dirty&subDirtyReconcile != 0 {
+		if verifyRO || n.dirty&subDirtyReconcile != 0 {
 			t.reconcileExistingSubtree(st, n, childCx, nodePath)
 			n.dirty &^= dirtyReconcile | subDirtyReconcile
 			return
@@ -605,6 +629,7 @@ func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, chi
 	if st.oracle != nil && len(n.children) > 0 {
 		sibCounts = make(map[string]int, len(n.children))
 	}
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	for ci, ch := range n.children {
 		if ch == nil {
 			continue
@@ -616,7 +641,7 @@ func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, chi
 		if st.oracle != nil {
 			chPath = nextChildNodeCanonicalPath(parentPath, sibCounts, ch, ci)
 		}
-		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+		if verifyRO || ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 			t.reconcileExistingNode(st, ch, childCx, chPath)
 			continue
 		}
@@ -1949,7 +1974,7 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 		t.rebuildComponentBody(st, node, childCx, migrated || rc.parentMigrated, rc.nodePath)
 		return node
 	}
-	if node.dirty&subDirtyReconcile != 0 {
+	if verifyRO || node.dirty&subDirtyReconcile != 0 {
 		skipCx := *childCx
 		skipCx.readTarget = nil
 		t.reconcileExistingSubtree(st, node, &skipCx, rc.nodePath)
@@ -2374,6 +2399,13 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 
 func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, marks boundaryRollbackMarks) {
 	st.rollbackStagedGlobalKeys(marks.gkUndoMark)
+	if marks.lbRecMark < len(st.lbReconciled) {
+		st.lbReconciled = st.lbReconciled[:marks.lbRecMark]
+	}
+	if marks.retainedLBMark < len(st.retainedChildLBs) {
+		clear(st.retainedChildLBs[marks.retainedLBMark:])
+		st.retainedChildLBs = st.retainedChildLBs[:marks.retainedLBMark]
+	}
 	if marks.mountMark < len(st.pendingMount) {
 		clear(st.pendingMount[marks.mountMark:])
 		st.pendingMount = st.pendingMount[:marks.mountMark]

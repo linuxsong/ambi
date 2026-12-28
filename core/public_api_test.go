@@ -415,4 +415,53 @@ func TestPublicAPIContracts(t *testing.T) {
 	_ = m16c1b.disposeFile(nil)
 	_ = m16c1b.disposeFiles(nil)
 	_ = m16c1b.disposePkg(nil)
+
+	m14d2 := struct {
+		hasBoundedW func(core.BoxConstraints) bool
+		hasBoundedH func(core.BoxConstraints) bool
+		hasTightW   func(core.BoxConstraints) bool
+		hasTightH   func(core.BoxConstraints) bool
+		isTight     func(core.BoxConstraints) bool
+		constrain   func(core.BoxConstraints, core.Size) core.Size
+		smallest    func(core.BoxConstraints) core.Size
+		biggest     func(core.BoxConstraints) core.Size
+		builder     func(func(*core.Cx, core.BoxConstraints) core.Element) *core.LayoutBuilderElement
+		style       func(*core.LayoutBuilderElement, ...core.Style) *core.LayoutBuilderElement
+		paint       func(*core.LayoutBuilderElement, core.PaintBindings) *core.LayoutBuilderElement
+		ref         func(*core.LayoutBuilderElement, *core.Ref) *core.LayoutBuilderElement
+		id          func(*core.LayoutBuilderElement, string) *core.LayoutBuilderElement
+		scopeID     func(*core.LayoutBuilderElement, string) *core.LayoutBuilderElement
+		key         func(*core.LayoutBuilderElement, string) *core.LayoutBuilderElement
+		globalKey   func(*core.LayoutBuilderElement, core.GlobalKey) *core.LayoutBuilderElement
+		private     func(*core.LayoutBuilderElement) *core.LayoutBuilderElement
+		disabled    func(*core.LayoutBuilderElement, bool) *core.LayoutBuilderElement
+	}{
+		hasBoundedW: core.BoxConstraints.HasBoundedWidth,
+		hasBoundedH: core.BoxConstraints.HasBoundedHeight,
+		hasTightW:   core.BoxConstraints.HasTightWidth,
+		hasTightH:   core.BoxConstraints.HasTightHeight,
+		isTight:     core.BoxConstraints.IsTight,
+		constrain:   core.BoxConstraints.Constrain,
+		smallest:    core.BoxConstraints.Smallest,
+		biggest:     core.BoxConstraints.Biggest,
+		builder:     core.LayoutBuilder,
+		style:       (*core.LayoutBuilderElement).Style,
+		paint:       (*core.LayoutBuilderElement).Paint,
+		ref:         (*core.LayoutBuilderElement).Ref,
+		id:          (*core.LayoutBuilderElement).ID,
+		scopeID:     (*core.LayoutBuilderElement).ScopeID,
+		key:         (*core.LayoutBuilderElement).Key,
+		globalKey:   (*core.LayoutBuilderElement).GlobalKey,
+		private:     (*core.LayoutBuilderElement).Private,
+		disabled:    (*core.LayoutBuilderElement).Disabled,
+	}
+	var _ core.Element = m14d2.builder(nil)
+	if m14d2.hasBoundedW == nil || m14d2.hasBoundedH == nil || m14d2.hasTightW == nil ||
+		m14d2.hasTightH == nil || m14d2.isTight == nil || m14d2.constrain == nil ||
+		m14d2.smallest == nil || m14d2.biggest == nil || m14d2.builder == nil ||
+		m14d2.style == nil || m14d2.paint == nil || m14d2.ref == nil || m14d2.id == nil ||
+		m14d2.scopeID == nil || m14d2.key == nil || m14d2.globalKey == nil ||
+		m14d2.private == nil || m14d2.disabled == nil {
+		t.Fatal("M1.4d2 exported signatures must be non-nil")
+	}
 }

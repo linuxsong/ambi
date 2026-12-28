@@ -1519,6 +1519,7 @@ func (cx *Cx) ReleasePointer(h CaptureHandle) {
 // paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.
 type paintReadCtx struct {
 	app            *App
+	theme          *Theme
 	readTarget     *readRecorder
 	now            time.Time
 	motionModeVal  platform.MotionMode

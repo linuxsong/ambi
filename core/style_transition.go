@@ -158,12 +158,16 @@ func (p *framePipeline) rollbackOverlayPublishTx() {
 	ov := &p.overlayTx
 	if p.tree != nil {
 		for _, op := range ov.deferredAnimOps {
-			if ovNode := p.tree.arena.resolve(op.id); ovNode != nil && ovNode.flags&flagDead == 0 {
-				if oc := ovNode.overlayCold(); oc != nil {
-					oc.ovDirty |= ovDirtyContent
+			ovNode := p.tree.arena.resolve(op.id)
+			active := ovNode != nil && ovNode.flags&flagDead == 0 && ovNode.overlayCold() != nil && ovNode.overlayCold().state == overlayActive
+			if op.clearNode || !active {
+				if p.tree.canRecordAnimState() {
+					p.tree.anim.clearNode(op.id)
 				}
-				p.tree.markOverlaySubDirty(ovNode)
+				continue
 			}
+			ovNode.overlayCold().ovDirty |= ovDirtyContent
+			p.tree.markOverlaySubDirty(ovNode)
 		}
 	}
 	p.resetOverlayPublishTx()
@@ -208,6 +212,20 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 
 const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
 
+type scrollRuntimeSnapshot struct {
+	offset         Point
+	min            Point
+	max            Point
+	viewport       Size
+	contentSize    Size
+	canScrollX     bool
+	canScrollY     bool
+	hasPrevMax     bool
+	prevMaxY       float32
+	wasScrollable  bool
+	wasInDirtyPrev bool
+}
+
 type dynStyleTxEntry struct {
 	node             *RenderNode
 	hadDyn           bool
@@ -215,6 +233,8 @@ type dynStyleTxEntry struct {
 	prevOpacity      float32
 	prevHotFlags     nodeFlags
 	prevLayoutDir    LayoutDirection
+	hadScrollClear   bool
+	scrollSnap       scrollRuntimeSnapshot
 	hasTarget        bool
 	targetResolved   resolvedStyle
 	targetHasRawText bool
@@ -320,8 +340,36 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) {
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
+	if e.hadScrollClear {
+		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
+		return
+	}
 	rs, _ := n.effectiveResolvedStyle()
 	p.syncNodeScrollableStyle(n, rs)
+}
+
+func (p *framePipeline) restoreRolledBackScrollRuntime(n *RenderNode, snap scrollRuntimeSnapshot) {
+	updateFlag(&n.flags, flagScrollable, snap.wasScrollable)
+	sc := n.ensureScrollCold()
+	sc.offset = snap.offset
+	sc.min = snap.min
+	sc.max = snap.max
+	sc.viewport = snap.viewport
+	sc.contentSize = snap.contentSize
+	sc.canScrollX = snap.canScrollX
+	sc.canScrollY = snap.canScrollY
+	sc.hasPrevMax = snap.hasPrevMax
+	sc.prevMaxY = snap.prevMaxY
+	sc.invalidateContentCache()
+	if !snap.wasInDirtyPrev && sc.inDirtyPrev {
+		sc.inDirtyPrev = false
+		for i := len(p.dirtyScrollPrev) - 1; i >= 0; i-- {
+			if p.dirtyScrollPrev[i] == n.id {
+				p.dirtyScrollPrev = slices.Delete(p.dirtyScrollPrev, i, i+1)
+				break
+			}
+		}
+	}
 }
 
 func (p *framePipeline) rollbackStyleAnimTx() {
@@ -329,6 +377,7 @@ func (p *framePipeline) rollbackStyleAnimTx() {
 		return
 	}
 	tx := &p.styleTx
+	tx.active = false
 	for i := range tx.dynEntries {
 		p.restoreRolledBackDynEntry(&tx.dynEntries[i])
 	}
@@ -385,6 +434,101 @@ func (tx *styleFrameTx) ensureDynEntry(n *RenderNode) *dynStyleTxEntry {
 	tx.dynEntries = append(tx.dynEntries, e)
 	tx.dynIndex[n.id] = idx
 	return &tx.dynEntries[idx]
+}
+
+func (tx *styleFrameTx) hasAnimEntry(id NodeID) bool {
+	if tx == nil || !tx.active {
+		return false
+	}
+	_, ok := tx.animIndex[id]
+	return ok
+}
+
+func (tx *styleFrameTx) recordScrollRuntimeClear(n *RenderNode, sc *scrollCold, wasScrollable bool) {
+	if sc == nil {
+		return
+	}
+	e := tx.ensureDynEntry(n)
+	if e == nil || e.hadScrollClear {
+		return
+	}
+	e.hadScrollClear = true
+	e.scrollSnap = scrollRuntimeSnapshot{
+		offset:         sc.offset,
+		min:            sc.min,
+		max:            sc.max,
+		viewport:       sc.viewport,
+		contentSize:    sc.contentSize,
+		canScrollX:     sc.canScrollX,
+		canScrollY:     sc.canScrollY,
+		hasPrevMax:     sc.hasPrevMax,
+		prevMaxY:       sc.prevMaxY,
+		wasScrollable:  wasScrollable,
+		wasInDirtyPrev: sc.inDirtyPrev,
+	}
+}
+
+func (p *framePipeline) resolveDynamicPrevBaseline(
+	n *RenderNode,
+	dyn *dynamicStyleCold,
+	entry *dynStyleTxEntry,
+) (
+	hadResolved bool,
+	oldHasRaw bool,
+	oldRaw Color,
+	prevEffScale float32,
+	prevEffRot float32,
+	prevEffActive bool,
+	prevHadScaleLayer bool,
+	prevFlags nodeFlags,
+	prevOpacity float32,
+	prevDir LayoutDirection,
+) {
+	if entry != nil {
+		hadResolved = entry.hadDyn && entry.prevSnap.hasResolved
+		if hadResolved {
+			p.styleScratch = entry.prevSnap.resolved
+			oldHasRaw = entry.prevSnap.hasRawTextColor
+			oldRaw = entry.prevSnap.lastRawTextColor
+		} else {
+			p.styleScratch = resolvedStyle{}
+		}
+		prevEffScale, prevEffRot, prevEffActive = prevVisualEffectFromEntry(n, entry)
+		prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && n.cold.anim.scaleCooldownEnd.After(p.now)
+		prevFlags = (n.flags &^ styleRollbackHotFlags) | entry.prevHotFlags
+		prevOpacity = entry.prevOpacity
+		prevDir = entry.prevLayoutDir
+		return
+	}
+	hadResolved = dyn.hasResolved
+	if hadResolved {
+		p.styleScratch = dyn.resolved
+		oldHasRaw = dyn.hasRawTextColor
+		oldRaw = dyn.lastRawTextColor
+	} else {
+		p.styleScratch = resolvedStyle{}
+	}
+	prevEffScale, prevEffRot, prevEffActive = nodeVisualEffect(n)
+	prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && n.cold.anim.scaleCooldownEnd.After(p.now)
+	prevFlags = n.flags
+	prevOpacity = n.opacity
+	prevDir = n.effectiveLayoutDir()
+	return
+}
+
+func prevVisualEffectFromEntry(n *RenderNode, entry *dynStyleTxEntry) (scale, rot float32, active bool) {
+	if entry.hadDyn && entry.prevSnap.hasResolved {
+		if entry.prevSnap.hasEffOverride {
+			s, r := entry.prevSnap.effScale, entry.prevSnap.effRotation
+			return s, r, s != 1 || r != 0
+		}
+		s, r := styleEffectiveScaleRotation(&entry.prevSnap.resolved)
+		return s, r, s != 1 || r != 0
+	}
+	var scratch resolvedStyle
+	rs, _, _ := declaredNodeStyleSnapshot(n, &scratch)
+	s, r := styleEffectiveScaleRotation(rs)
+	return s, r, s != 1 || r != 0
 }
 
 func (tx *styleFrameTx) recordPaintAnim(id NodeID, moving bool, delayAt time.Time) bool {
@@ -451,14 +595,11 @@ func (t *treeStore) recordPresentedPrevStyle(n *RenderNode, prevText Color, prev
 		hasRawText:       hasRaw,
 		rawText:          raw,
 		effInheritedText: prevText,
-		theme:            prevTheme,
+		theme:            prevNodePresentedTheme(t, n, prevTheme),
 	}
 	if rs != nil {
 		prev.rs = *rs
 		prev.hasStyle = true
-	}
-	if prev.theme == nil {
-		prev.theme = nodePresentedTheme(t, n)
 	}
 	if t.presented.prevMap == nil {
 		t.presented.prevMap = make(map[NodeID]presentedStylePrev, 8)
@@ -511,23 +652,43 @@ func prevNodeEffectiveRawTextColor(t *treeStore, n *RenderNode, parentPrevText C
 	return parentPrevText
 }
 
-func declaredNodeRawTextColor(p *RenderNode) (Color, bool) {
-	var rs *resolvedStyle
-	var scratch resolvedStyle
+func declaredNodeStyleSnapshot(p *RenderNode, scratch *resolvedStyle) (rs *resolvedStyle, hasRaw bool, raw Color) {
+	if p == nil {
+		return nil, false, Color{}
+	}
 	if p.declaredStyle.spec != nil {
 		rs = &p.declaredStyle.spec.core
 	} else if p.cold != nil && p.cold.styleChain.s0 != nil {
 		if p.cold.styleChain.s1 == nil && p.cold.styleChain.more == nil {
 			rs = &p.cold.styleChain.s0.core
 		} else {
-			p.cold.styleChain.foldCore(&scratch)
-			rs = &scratch
+			*scratch = resolvedStyle{}
+			p.cold.styleChain.foldCore(scratch)
+			rs = scratch
 		}
 	}
 	if rs != nil && rs.set[0]&sTextColor != 0 {
-		return rs.rawTextColor(), true
+		raw = rs.rawTextColor()
+		return rs, true, raw
 	}
-	return Color{}, false
+	return rs, false, Color{}
+}
+
+func declaredNodeRawTextColor(p *RenderNode) (Color, bool) {
+	var scratch resolvedStyle
+	_, hasRaw, raw := declaredNodeStyleSnapshot(p, &scratch)
+	return raw, hasRaw
+}
+
+func nodeHasActiveTextTransition(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].active
+}
+
+func presentedDynRawTextColor(n *RenderNode, resolved *resolvedStyle, hasRaw bool, raw Color) (Color, bool) {
+	if nodeHasActiveTextTransition(n) {
+		return resolved.textColor.Color(), true
+	}
+	return raw, hasRaw
 }
 
 func nodePresentedRawTextColor(t *treeStore, p *RenderNode) (Color, bool) {
@@ -542,7 +703,7 @@ func nodePresentedRawTextColor(t *treeStore, p *RenderNode) (Color, bool) {
 			if idx, ok := t.styleTx.dynIndex[p.id]; ok {
 				e := &t.styleTx.dynEntries[idx]
 				if e.hadDyn && e.prevSnap.hasResolved {
-					return e.prevSnap.lastRawTextColor, e.prevSnap.hasRawTextColor
+					return presentedDynRawTextColor(p, &e.prevSnap.resolved, e.prevSnap.hasRawTextColor, e.prevSnap.lastRawTextColor)
 				}
 				return declaredNodeRawTextColor(p)
 			}
@@ -770,7 +931,7 @@ func (p *framePipeline) applyStyleTransitions(
 		dyn.hasEffOverride = false
 		dyn.effScale = 0
 		dyn.effRotation = 0
-		if prevAnim != nil {
+		if prevAnim != nil || tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
 		return false, Color{}, false
@@ -781,6 +942,9 @@ func (p *framePipeline) applyStyleTransitions(
 		dyn.hasEffOverride = false
 		dyn.effScale = 0
 		dyn.effRotation = 0
+		if tx.hasAnimEntry(n.id) {
+			p.stageAnimClear(n)
+		}
 		return false, Color{}, false
 	}
 
@@ -822,6 +986,16 @@ func (p *framePipeline) applyStyleTransitions(
 	if prevAnim != nil {
 		nextAnim = *prevAnim
 	}
+	// Capture pure logical target values BEFORE applySampledChannelValue overwrites dst/n.opacity.
+	nextAnim.targetResolved = *dst
+	nextAnim.targetHasRawText = nextHasRaw
+	if nextHasRaw {
+		nextAnim.targetRawText = nextRaw
+	} else {
+		nextAnim.targetRawText = Color{}
+	}
+	nextAnim.targetOpacity = n.opacity
+	nextAnim.hasTarget = true
 	anyActive := false
 	anyMoving := false
 	var earliestDelay time.Time
@@ -859,7 +1033,7 @@ func (p *framePipeline) applyStyleTransitions(
 		nextAnim.scaleCooldownEnd = time.Time{}
 	}
 	if !anyActive && !cooldownActive {
-		if prevAnim != nil {
+		if prevAnim != nil || tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
 		return effChanged, textTransColor, hasTextTrans
@@ -957,12 +1131,52 @@ func applySampledChannelValue(
 
 // --- PONR Step B.4: Finalize Presented Style & Two-Pass Collapsed Target Restore ---
 
+func (p *framePipeline) promoteSkipPaintDynEntryToPrevMap(e *dynStyleTxEntry) {
+	n := e.node
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	t := p.tree
+	if n.flags&flagStylePresented != 0 {
+		if _, exists := t.presented.prevMap[n.id]; !exists {
+			prev := presentedStylePrev{
+				effInheritedText: nodePresentedInheritedRawTextColor(t, n),
+				theme:            nodePresentedTheme(t, n),
+			}
+			if e.hadDyn && e.prevSnap.hasResolved {
+				prev.rs = e.prevSnap.resolved
+				prev.hasStyle = true
+				prev.rawText, prev.hasRawText = presentedDynRawTextColor(n, &e.prevSnap.resolved, e.prevSnap.hasRawTextColor, e.prevSnap.lastRawTextColor)
+			} else {
+				var scratch resolvedStyle
+				rs, hasRaw, raw := declaredNodeStyleSnapshot(n, &scratch)
+				if rs != nil {
+					prev.rs = *rs
+					prev.hasStyle = true
+				}
+				prev.hasRawText = hasRaw
+				prev.rawText = raw
+			}
+			if t.presented.prevMap == nil {
+				t.presented.prevMap = make(map[NodeID]presentedStylePrev, 8)
+			}
+			t.presented.prevMap[n.id] = prev
+		}
+	}
+	t.markDirty(n, dirtyStyle)
+}
+
 func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 	if p == nil || p.tree == nil {
 		return
 	}
 	t := p.tree
 	t.presented.pendingSync = true
+	// Must execute while p.styleTx.active == true (strictly before B.6 clearStyleAnimTx)
+	// so nodePresentedInheritedRawTextColor reads true pre-frame ancestor snapshots.
+	for i := range p.styleTx.dynEntries {
+		p.promoteSkipPaintDynEntryToPrevMap(&p.styleTx.dynEntries[i])
+	}
 	for i := range p.styleTx.animEntries {
 		if n := p.styleTx.animEntries[i].node; n != nil && n.flags&flagDead == 0 {
 			t.markDirty(n, dirtyStyle)
@@ -1000,35 +1214,38 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		}
 		if e.retiredToStatic && n.cold != nil {
 			n.cold.anim = nil
-			if t.canRecordAnimState() {
-				t.anim.setTransitionMoving(n.id, false)
-				t.anim.setDelayWake(n.id, delaySlotTransition, time.Time{})
-				t.anim.setDelayWake(n.id, delaySlotScaleCooldown, time.Time{})
+			if n.cold.dynStyle != nil && n.cold.dynStyle.paintSub == nil {
+				n.cold.dynStyle = nil
 			}
+			p.clearNodeStyleTransitionClock(n.id)
 			continue
 		}
 		if n.flags&flagHidden == 0 || !e.hasTarget {
 			continue
 		}
-		if n.cold != nil && n.cold.dynStyle != nil {
-			dyn := n.cold.dynStyle
-			dyn.resolved = e.targetResolved
-			dyn.hasRawTextColor = e.targetHasRawText
-			dyn.lastRawTextColor = e.targetRawText
-			dyn.hasEffOverride = false
-			dyn.effScale = 0
-			dyn.effRotation = 0
-			n.opacity = e.targetOpacity
-			updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, &dyn.resolved, e.targetTheme))
+		p.restoreCollapsedAnimTarget(n, &e.targetResolved, e.targetHasRawText, e.targetRawText, e.targetOpacity, e.targetTheme)
+	}
+	// Also restore pure-layout/resize collapsed nodes that skipped Phase 2 (not in tx.dynEntries)
+	// using the logical target snapshot persisted on cold nodeAnimCold.
+	var collapsedLayoutBuf [8]*RenderNode
+	collapsedLayout := collapsedLayoutBuf[:0]
+	for _, id := range tx.presentedNodes {
+		if _, inDyn := tx.dynIndex[id]; inDyn {
+			continue
 		}
-		if n.cold != nil {
+		n := t.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden == 0 || n.cold == nil || n.cold.anim == nil {
+			continue
+		}
+		a := n.cold.anim
+		if a.hasTarget {
+			targetTheme, _ := logicalEffectiveThemeAndText(n, baseTheme)
+			p.restoreCollapsedAnimTarget(n, &a.targetResolved, a.targetHasRawText, a.targetRawText, a.targetOpacity, targetTheme)
+			collapsedLayout = append(collapsedLayout, n)
+		} else {
 			n.cold.anim = nil
-		}
-		n.flags &^= flagStylePresented
-		if t.canRecordAnimState() {
-			t.anim.setTransitionMoving(n.id, false)
-			t.anim.setDelayWake(n.id, delaySlotTransition, time.Time{})
-			t.anim.setDelayWake(n.id, delaySlotScaleCooldown, time.Time{})
+			n.flags &^= flagStylePresented
+			p.clearNodeStyleTransitionClock(n.id)
 		}
 	}
 	// Pass 1b: resync collapsed descendants' Text/Editable/Canvas logical target colors
@@ -1039,6 +1256,9 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden == 0 || !e.hasTarget || e.retiredToStatic {
 			continue
 		}
+		p.restoreCollapsedSubtreeTextTargets(n, baseTheme)
+	}
+	for _, n := range collapsedLayout {
 		p.restoreCollapsedSubtreeTextTargets(n, baseTheme)
 	}
 
@@ -1115,6 +1335,40 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 	}
 	clear(t.presented.prevMap)
 	t.presented.pendingSync = false
+}
+
+func (p *framePipeline) clearNodeStyleTransitionClock(id NodeID) {
+	if p != nil && p.tree != nil && p.tree.canRecordAnimState() {
+		p.tree.anim.setTransitionMoving(id, false)
+		p.tree.anim.setDelayWake(id, delaySlotTransition, time.Time{})
+		p.tree.anim.setDelayWake(id, delaySlotScaleCooldown, time.Time{})
+	}
+}
+
+func (p *framePipeline) restoreCollapsedAnimTarget(
+	n *RenderNode,
+	targetRS *resolvedStyle,
+	hasRaw bool,
+	raw Color,
+	opacity float32,
+	targetTheme *Theme,
+) {
+	if n.cold != nil && n.cold.dynStyle != nil {
+		dyn := n.cold.dynStyle
+		dyn.resolved = *targetRS
+		dyn.hasRawTextColor = hasRaw
+		dyn.lastRawTextColor = raw
+		dyn.hasEffOverride = false
+		dyn.effScale = 0
+		dyn.effRotation = 0
+		n.opacity = opacity
+		updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, &dyn.resolved, targetTheme))
+	}
+	if n.cold != nil {
+		n.cold.anim = nil
+	}
+	n.flags &^= flagStylePresented
+	p.clearNodeStyleTransitionClock(n.id)
 }
 
 func (p *framePipeline) syncTreePresentedState(root *RenderNode, baseTheme *Theme) {
@@ -1234,8 +1488,8 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()
-	p.rollbackScrollFrameMutations(st)
 	p.rollbackStyleAnimTx()
+	p.rollbackScrollFrameMutations(st)
 	p.rollbackOverlayPublishTx()
 	if p.tree != nil {
 		p.tree.pruneDeadRefs()

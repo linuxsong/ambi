@@ -966,3 +966,35 @@ func TestAnimatedKeyframesLoopBoundariesAndZeroDurDelay(t *testing.T) {
 		}
 	})
 }
+
+func TestAnimatedColorKeyframesInThemeScopePaintBindings(t *testing.T) {
+	t.Parallel()
+	dark := *DarkTheme()
+	dark.Accent = testRGB(0.1, 0.9, 0.2)
+	dark.Danger = testRGB(0.9, 0.1, 0.2)
+
+	var colAnim Animated[Color]
+	boxRef := NewRef()
+	hc := newAnimManualHeadless(t,
+		WithTheme(&dark, Div().Ref(boxRef).Style(NewStyle().Width(50).Height(30).Build()).Paint(PaintBindings{
+			Background: &colAnim,
+		})),
+		true,
+	)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.win.Run(func(cx *Cx) {
+		colAnim.Keyframes(cx, Timing{}.Duration(200*time.Millisecond).Ease(Linear), ColorAccent, ColorDanger)
+	})
+	hc.Frame()
+	hc.Advance(100 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	box := resolveNodeByRef(hc, boxRef)
+	got := box.cold.dynStyle.resolved.bg
+	// Midpoint between dark.Accent (0.1,0.9,0.2) and dark.Danger (0.9,0.1,0.2) is (0.5,0.5,0.2), NOT LightTheme Accent/Danger!
+	if !approxFloat32(got.R, 0.5, 0.06) || !approxFloat32(got.G, 0.5, 0.06) || !approxFloat32(got.B, 0.2, 0.06) {
+		t.Fatalf("WithTheme PaintBindings Color Keyframes midpoint = %+v, want ~(0.5, 0.5, 0.2)", got)
+	}
+}

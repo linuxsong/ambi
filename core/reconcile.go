@@ -1272,7 +1272,7 @@ func (t *treeStore) applyNodeCommon(
 	prevTheme = rc.prevPresentedTheme
 	if migrated && n.flags&flagStylePresented != 0 {
 		prevText = nodePresentedInheritedRawTextColor(t, n)
-		prevTheme = nodePresentedTheme(t, n.parentPtr)
+		prevTheme = nodePresentedTheme(t, n)
 		t.recordPresentedPrevStyle(n, prevText, prevTheme)
 	}
 	st.claimNode(n)
@@ -1502,7 +1502,8 @@ func snapshotNodePrevStyle(n *RenderNode, scratch *resolvedStyle) (rs *resolvedS
 	}
 	if n.hasResolvedDynStyle() {
 		dyn := n.cold.dynStyle
-		return &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor
+		raw, hasRaw := presentedDynRawTextColor(n, &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor)
+		return &dyn.resolved, hasRaw, raw
 	}
 	if n.declaredStyle.spec != nil {
 		rs = &n.declaredStyle.spec.core
@@ -1584,6 +1585,7 @@ func (t *treeStore) markStyleDiffDirty(n *RenderNode, oldRS *resolvedStyle, oldH
 }
 
 func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintBindings, prevText Color, prevTheme *Theme) {
+	selfPrevTheme := prevNodePresentedTheme(t, n, prevTheme)
 	// Single-style static nodes (including semantic Theme colors) keep cold == nil.
 	if chainIsStaticOnly(chain, paint) {
 		nextDecl := Style{spec: chain.s0}
@@ -1596,7 +1598,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
 		paintRemoved := n.cold != nil && n.cold.paintBindings != nil
 		if paintRemoved || oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS) {
-			t.recordPresentedPrevStyle(n, prevText, prevTheme)
+			t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 		}
 		n.declaredStyle = nextDecl
 		if n.cold != nil {
@@ -1619,7 +1621,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
 	paintRemoved := c.paintBindings != nil && paint == nil
 	if paintChanged || oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS) {
-		t.recordPresentedPrevStyle(n, prevText, prevTheme)
+		t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 	}
 
 	n.declaredStyle = Style{}

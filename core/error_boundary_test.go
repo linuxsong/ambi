@@ -2990,3 +2990,69 @@ func TestOverlaySameFrameDeactivateThenRestartReactivateGlobalKeyAndSub(t *testi
 		t.Fatalf("updated overlay text = (%+v, %v), want v2", info, err)
 	}
 }
+
+func TestForceDismissOverlayPrePONRPanicDoesNotLeakAnimReconcileID(t *testing.T) {
+	t.Parallel()
+	ovOpen := NewState(true)
+	var ovAnim Animated[float32]
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                320,
+		Height:               200,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			var content func(*Cx) Element
+			if ovOpen.Get(cx) {
+				content = func(ocx *Cx) Element {
+					ovAnim.AnimateTo(ocx, 100, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+					_ = ovAnim.Value(ocx)
+					return Div().ID("ov-anim-body").Style(NewStyle().Width(60).Height(30).Build())
+				}
+			}
+			return Overlay(OverlaySpec{Content: content})
+		}),
+	})
+	defer hc.Close()
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("initial VerifyIncremental: %v", err)
+	}
+	pipe := hc.pipeline()
+	if len(pipe.tree.anim.reconcileIDs) != 1 || !hc.win.animating() {
+		t.Fatalf("expected 1 active overlay anim reconcileID before dismiss, got len=%d animating=%v",
+			len(pipe.tree.anim.reconcileIDs), hc.win.animating())
+	}
+
+	// Dismiss overlay and inject pre-PONR raw panic at step 2: rollbackOverlayPublishTx must
+	// clear the deactivated overlay's reconcileID immediately so animating() never stalls/leaks.
+	ovOpen.Set(false)
+	pipe.beforePublishStepHook = func(s int) {
+		if s == 2 {
+			panic("pre-PONR panic after overlay deactivation")
+		}
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		hc.Frame()
+	}()
+	pipe.beforePublishStepHook = nil
+	if !panicked {
+		t.Fatal("expected pre-PONR panic")
+	}
+	if len(pipe.tree.anim.reconcileIDs) != 0 || hc.win.animating() {
+		t.Fatalf("deactivated overlay leaked anim reconcileID across pre-PONR rollback: len=%d animating=%v",
+			len(pipe.tree.anim.reconcileIDs), hc.win.animating())
+	}
+
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-recovery VerifyIncremental: %v", err)
+	}
+}

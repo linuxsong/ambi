@@ -137,8 +137,13 @@ func clockTheme(at FrameClock) *Theme {
 			return c.theme
 		}
 	case *paintReadCtx:
-		if c != nil && c.app != nil {
-			return c.app.Theme()
+		if c != nil {
+			if c.theme != nil {
+				return c.theme
+			}
+			if c.app != nil {
+				return c.app.Theme()
+			}
 		}
 	case *verifyReadContext:
 		if c != nil && c.app != nil {
@@ -474,7 +479,7 @@ func (a *Animated[T]) Set(v T) {
 	a.loop = false
 	a.loopThemeTime = false
 	a.suppressedLoop = false
-	a.startEpoch = effectiveMotionEpoch(a.src.ownerApp).versionFor(a.axis)
+	a.startEpoch = effectiveMotionEpoch(app).versionFor(a.axis)
 	a.src.notifyChanged()
 }
 

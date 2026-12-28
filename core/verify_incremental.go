@@ -2754,7 +2754,12 @@ func compareNodeAnimCold(path string, mn, rn *RenderNode) error {
 	}
 	if ma.styleAllMotionVer != ra.styleAllMotionVer ||
 		ma.styleMovementVer != ra.styleMovementVer ||
-		!ma.scaleCooldownEnd.Equal(ra.scaleCooldownEnd) {
+		!ma.scaleCooldownEnd.Equal(ra.scaleCooldownEnd) ||
+		ma.hasTarget != ra.hasTarget ||
+		ma.targetHasRawText != ra.targetHasRawText ||
+		ma.targetRawText != ra.targetRawText ||
+		!float32Equal(ma.targetOpacity, ra.targetOpacity) ||
+		ma.targetResolved != ra.targetResolved {
 		return mismatchf("%s nodeAnimCold meta mismatch", path)
 	}
 	for k := range animChannelCount {

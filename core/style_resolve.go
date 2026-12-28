@@ -226,8 +226,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 	var hasRawText bool
 	if isResolved {
 		dyn := n.cold.dynStyle
-		rawText = dyn.lastRawTextColor
-		hasRawText = dyn.hasRawTextColor
+		rawText, hasRawText = presentedDynRawTextColor(n, &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor)
 	} else if rs != nil && rs.set[0]&sTextColor != 0 {
 		rawText = rs.rawTextColor()
 		hasRawText = true
@@ -313,7 +312,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 			n.cold.dynStyle.effScale = 0
 			n.cold.dynStyle.effRotation = 0
 		}
-		if n.cold.anim != nil {
+		if n.cold.anim != nil || p.styleTx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
 	}
@@ -471,25 +470,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 
 	p.styleTx.recordPresentedCandidate(n)
-	p.styleTx.ensureDynEntry(n)
+	entry := p.styleTx.ensureDynEntry(n)
 	dyn = n.ensureDynStyle()
 
-	hadResolved := dyn.hasResolved
-	var oldHasRaw bool
-	var oldRaw Color
-	if hadResolved {
-		p.styleScratch = dyn.resolved
-		oldHasRaw = dyn.hasRawTextColor
-		oldRaw = dyn.lastRawTextColor
-	} else {
-		p.styleScratch = resolvedStyle{}
-	}
-	prevEffScale, prevEffRot, prevEffActive := nodeVisualEffect(n)
-	prevHadScaleLayer := p.paintScaleCooldownEnd(n).After(p.now)
-	prevHadTextAnim := n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].active
-	prevFlags := n.flags
-	prevOpacity := n.opacity
-	prevDir := n.effectiveLayoutDir()
+	hadResolved, oldHasRaw, oldRaw, prevEffScale, prevEffRot, prevEffActive, prevHadScaleLayer, prevFlags, prevOpacity, prevDir := p.resolveDynamicPrevBaseline(n, dyn, entry)
+	prevHadTextAnim := nodeHasActiveTextTransition(n)
 
 	// Fold declared core and active interaction states in place to avoid allocations.
 	dst := &dyn.resolved
@@ -608,6 +593,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		}
 		p.paintRC = paintReadCtx{
 			app:            app,
+			theme:          th,
 			readTarget:     recPtr,
 			now:            p.now,
 			motionModeVal:  p.effectiveMotionMode(),
@@ -615,6 +601,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			verifyArena:    p.verifyOnly,
 		}
 		defer func() {
+			p.paintRC.theme = nil
 			p.paintRC.readTarget = nil
 			if r := recover(); r != nil {
 				if isUncatchablePanic(r) {
@@ -652,6 +639,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		if app != nil {
 			app.phase = prevPhase
 		}
+		p.paintRC.theme = nil
 		p.paintRC.readTarget = nil
 		if !committed {
 			dyn.paintSub.abortRecord()
@@ -668,6 +656,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	}()
 	p.paintRC = paintReadCtx{
 		app:            app,
+		theme:          th,
 		readTarget:     rec,
 		now:            p.now,
 		motionModeVal:  p.effectiveMotionMode(),
@@ -1052,8 +1041,9 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	default:
 	}
 	isScrollable := canX || canY
-	updateFlag(&n.flags, flagScrollable, isScrollable)
+	wasScrollable := n.flags&flagScrollable != 0
 	if isScrollable {
+		updateFlag(&n.flags, flagScrollable, true)
 		sc := n.ensureScrollCold()
 		sc.canScrollX = canX
 		sc.canScrollY = canY
@@ -1061,11 +1051,16 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	}
 	sc := n.scrollCold()
 	if sc == nil {
+		updateFlag(&n.flags, flagScrollable, false)
 		return
 	}
 	// Preserve prevOffset/prevScale/hasPrevOffset until commitDirtyScrollPrev so
 	// Phase 1-4a retire snapshots keep accurate pre-frame coordinates.
 	hadState := sc.hasNonZeroRuntimeOrObservation()
+	if hadState && p.styleTx.active {
+		p.styleTx.recordScrollRuntimeClear(n, sc, wasScrollable)
+	}
+	updateFlag(&n.flags, flagScrollable, false)
 	sc.clearRuntimeState()
 	if hadState {
 		p.markScrollPrevDirty(n)

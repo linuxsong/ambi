@@ -182,6 +182,11 @@ type nodeAnimCold struct {
 	styleAllMotionVer uint64
 	styleMovementVer  uint64
 	scaleCooldownEnd  time.Time
+	targetResolved    resolvedStyle
+	targetRawText     Color
+	targetOpacity     float32
+	targetHasRawText  bool
+	hasTarget         bool
 }
 
 type themeScopeCold struct {

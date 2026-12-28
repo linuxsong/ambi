@@ -71,6 +71,31 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		if compareNodeAnimCold("/n", rnA, rnB) == nil {
 			t.Fatal("expected channel mismatch")
 		}
+		na.channels[animChScale] = animChannel{}
+		na.hasTarget = true
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected hasTarget mismatch")
+		}
+		nb.hasTarget = true
+		na.targetHasRawText = true
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected targetHasRawText mismatch")
+		}
+		nb.targetHasRawText = true
+		na.targetRawText = testRGB(0.2, 0.3, 0.4)
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected targetRawText mismatch")
+		}
+		nb.targetRawText = na.targetRawText
+		na.targetOpacity = 0.5
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected targetOpacity mismatch")
+		}
+		nb.targetOpacity = 0.5
+		na.targetResolved.opacity = 0.75
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected targetResolved mismatch")
+		}
 
 		// 3. compareAnimClockState 5-slot + moving sets mismatch branches.
 		am := &animClockState{rootReconcile: true}

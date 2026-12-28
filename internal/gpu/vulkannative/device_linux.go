@@ -20,8 +20,9 @@ var (
 )
 
 type deviceWSICaps struct {
-	hasXlibWSI   bool
-	hasSwapchain bool
+	hasXlibWSI    bool
+	hasWaylandWSI bool
+	hasSwapchain  bool
 }
 
 var nextDeviceEpoch atomic.Uint64

@@ -47,6 +47,7 @@ func (w *window) reportStateIfChanged() {
 	w.p.enterUI()
 	w.h.StateChanged()
 	w.p.leaveUI()
+	w.syncAccessibilityWindowState()
 }
 
 // SetSize implements platform.GeometryWindow: resizes a Normal window in logical

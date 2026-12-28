@@ -13,6 +13,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 // axClassKind selects the Objective-C class backing an accessibility element.
@@ -41,6 +42,11 @@ func (k axClassKind) hasText() bool {
 }
 
 func (k axClassKind) isEditable() bool { return k == axClassEditableText }
+
+func (k axClassKind) hasSetValue() bool {
+	return k == axClassEditableText || k == axClassSliderValue ||
+		k == axClassExpandableValue || k == axClassValue
+}
 
 func (k axClassKind) objcClass() objc.ID {
 	switch k {
@@ -533,9 +539,11 @@ func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 	expandable := n.Expanded != nil && (hasAction(n, "expand") || hasAction(n, "collapse"))
 	baseActionable := press || toggle || focus || adjust
 	isTextRole := isTextInputRole(n.Role)
-	text := isTextRole && !n.Secure && baseActionable && !adjust
-	editable := text && hasAction(n, "set_value")
-	setValue := !isTextRole && !n.Secure && hasAction(n, "set_value")
+	canExposeSetValue := n.ID != "" && n.Role != "progressbar" && !n.Secure &&
+		!axplan.IsDerivedReadOnly(n) && axplan.HasAction(n, "set_value")
+	text := isTextRole && !n.Secure && (baseActionable || canExposeSetValue) && !adjust
+	editable := text && canExposeSetValue
+	setValue := !text && canExposeSetValue
 
 	staticDocList := isStaticDocList(n)
 	role, subrole := resolveAXRole(n, ctx, staticDocList)
@@ -571,7 +579,7 @@ func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 		highlightable: n.HighlightableSuggestion,
 		hasSelect:     hasSelect,
 		hasDeselect:   hasDeselect,
-		hasSetValue:   setValue,
+		hasSetValue:   classKind.hasSetValue(),
 		classKind:     classKind,
 		collection:    axCollectionOf(n, staticDocList),
 		ext:           axExtAttrsOf(n),
@@ -917,8 +925,12 @@ func syncAXRegistry(w *window, key axKey, el objc.ID, elemID uint64, n *platform
 		elemID:        elemID,
 		id:            n.ID,
 		role:          n.Role,
+		disabled:      n.Disabled,
+		readOnly:      n.ReadOnly,
+		busy:          n.Busy,
 		editable:      n.Editable,
 		secure:        n.Secure,
+		modal:         n.Modal,
 		multiline:     n.Multiline,
 		highlightable: n.HighlightableSuggestion,
 		actions:       actions,

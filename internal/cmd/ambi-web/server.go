@@ -30,7 +30,8 @@ const (
 	// ModeProd enables wasm-opt/compression defaults, manifest emission, and RFC 9110 negotiation.
 	ModeProd BundleMode = "prod"
 
-	manifestFilename = "bundle-manifest.json"
+	manifestFilename  = "bundle-manifest.json"
+	contentHashHexLen = 16
 )
 
 func parseBundleMode(raw string) (BundleMode, error) {
@@ -56,9 +57,13 @@ type BundleFiles struct {
 	WasmExecJS       []byte
 	AppWasm          []byte
 
-	Gzip     map[string][]byte
-	Brotli   map[string][]byte
-	Manifest []byte
+	// AssetNames maps logical asset names (e.g. "app.wasm") to on-disk and URL
+	// filenames (e.g. "app.<16hex>.wasm" in ModeProd). Missing entries default to
+	// the logical name.
+	AssetNames map[string]string
+	Gzip       map[string][]byte
+	Brotli     map[string][]byte
+	Manifest   []byte
 }
 
 type bundleAssetDef struct {
@@ -121,6 +126,8 @@ var bundleAssetDefs = []bundleAssetDef{
 
 type manifestAsset struct {
 	Name        string `json:"name"`
+	File        string `json:"file,omitempty"`
+	Hashed      bool   `json:"hashed,omitempty"`
 	RawBytes    int    `json:"rawBytes"`
 	GzipBytes   int    `json:"gzipBytes,omitempty"`
 	BrotliBytes int    `json:"brotliBytes,omitempty"`
@@ -130,6 +137,100 @@ type manifestAsset struct {
 type bundleManifest struct {
 	Mode   BundleMode      `json:"mode"`
 	Assets []manifestAsset `json:"assets"`
+}
+
+type bundleAssetsPayload struct {
+	Worker         string `json:"worker"`
+	GPUExecutor    string `json:"gpuExecutor"`
+	WebGL2Executor string `json:"webgl2Executor"`
+	WebGL2Shaders  string `json:"webgl2Shaders"`
+	WasmExec       string `json:"wasmExec"`
+	AppWasm        string `json:"appWasm"`
+}
+
+func lookupAssetDef(logicalName string) (bundleAssetDef, bool) {
+	for _, def := range bundleAssetDefs {
+		if def.name == logicalName {
+			return def, true
+		}
+	}
+	return bundleAssetDef{}, false
+}
+
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		ch := s[i]
+		isDigit := ch >= '0' && ch <= '9'
+		isHexLower := ch >= 'a' && ch <= 'f'
+		if !isDigit && !isHexLower {
+			return false
+		}
+	}
+	return true
+}
+
+func splitAssetName(logicalName string) (stem, ext string) {
+	dot := strings.LastIndexByte(logicalName, '.')
+	if dot <= 0 {
+		return logicalName, ""
+	}
+	return logicalName[:dot], logicalName[dot:]
+}
+
+func hashedFilenameFromSum(logicalName string, sum [sha256.Size]byte) string {
+	if logicalName == "index.html" {
+		return logicalName
+	}
+	stem, ext := splitAssetName(logicalName)
+	return stem + "." + hex.EncodeToString(sum[:])[:contentHashHexLen] + ext
+}
+
+func isHashedAssetFilename(logicalName, filename string) bool {
+	if logicalName == "index.html" {
+		return false
+	}
+	stem, ext := splitAssetName(logicalName)
+	prefix := stem + "."
+	if len(filename) != len(prefix)+contentHashHexLen+len(ext) {
+		return false
+	}
+	if !strings.HasPrefix(filename, prefix) || !strings.HasSuffix(filename, ext) {
+		return false
+	}
+	hashPart := filename[len(prefix) : len(filename)-len(ext)]
+	return isLowerHex(hashPart)
+}
+
+func isValidAssetFilename(logicalName, filename string) bool {
+	return filename == logicalName || isHashedAssetFilename(logicalName, filename)
+}
+
+func isManagedBundleFilename(name string) bool {
+	if name == manifestFilename {
+		return true
+	}
+	base := name
+	if trimmed, ok := strings.CutSuffix(base, ".gz"); ok {
+		base = trimmed
+	} else if trimmed, ok := strings.CutSuffix(base, ".br"); ok {
+		base = trimmed
+	}
+	for _, def := range bundleAssetDefs {
+		if isValidAssetFilename(def.name, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAssetFilename(files BundleFiles, logicalName string) string {
+	if name := files.AssetNames[logicalName]; name != "" {
+		return name
+	}
+	return logicalName
 }
 
 // LocateWasmExec locates Go's wasm_exec.js beneath the provided GOROOT without
@@ -156,21 +257,56 @@ func RenderIndexHTML(title string) []byte {
 	return RenderIndexHTMLWithMode(title, ModeDev)
 }
 
-// RenderIndexHTMLWithMode builds the minimal HTML entrypoint loading ./host.mjs.
-// In stage 7A both modes emit only modulepreload for ./host.mjs (no app.wasm
-// preload yet, avoiding unused-preload warnings and duplicate fetches).
-func RenderIndexHTMLWithMode(title string, _ BundleMode) []byte {
+// RenderIndexHTMLWithMode builds the minimal HTML entrypoint loading ./host.mjs
+// with default logical asset names.
+func RenderIndexHTMLWithMode(title string, mode BundleMode) []byte {
+	return RenderIndexHTMLWithAssets(title, mode, nil)
+}
+
+// RenderIndexHTMLWithAssets builds the HTML entrypoint referencing assetNames
+// (falling back to logical names). Production bundles with a content-hashed
+// app.wasm emit a matching fetch preload hint and #ambi-bundle-assets map.
+func RenderIndexHTMLWithAssets(title string, mode BundleMode, assetNames map[string]string) []byte {
 	if title == "" {
 		title = "ambi"
 	}
-	escaped := html.EscapeString(title)
+	resolve := func(logical string) string {
+		if n := assetNames[logical]; n != "" {
+			return n
+		}
+		return logical
+	}
+	hostFile := resolve("host.mjs")
+	appWasmFile := resolve("app.wasm")
+	payload := bundleAssetsPayload{
+		Worker:         "./" + resolve("worker.mjs"),
+		GPUExecutor:    "./" + resolve("gpu_executor.mjs"),
+		WebGL2Executor: "./" + resolve("webgl2_executor.mjs"),
+		WebGL2Shaders:  "./" + resolve("webgl2_shaders_gen.mjs"),
+		WasmExec:       "./" + resolve("wasm_exec.js"),
+		AppWasm:        "./" + appWasmFile,
+	}
+	assetsJSON, err := json.Marshal(payload)
+	if err != nil {
+		// bundleAssetsPayload contains only plain strings; Marshal cannot fail.
+		panic(err)
+	}
+	preloadWasm := ""
+	if mode == ModeProd && isHashedAssetFilename("app.wasm", appWasmFile) {
+		// Omit crossorigin so the preload uses default no-cors/include semantics,
+		// matching same-origin fetch() and avoiding WebKit 26.4 Origin-header mismatch double fetches.
+		preloadWasm = fmt.Sprintf("\n<link rel=\"preload\" href=\"./%s\" as=\"fetch\">", html.EscapeString(appWasmFile))
+	}
+	escapedTitle := html.EscapeString(title)
+	escapedHost := html.EscapeString(hostFile)
 	doc := fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>%s</title>
-<link rel="modulepreload" href="./host.mjs">
+<link rel="modulepreload" href="./%s">%s
+<script type="application/json" id="ambi-bundle-assets">%s</script>
 <style>
 html, body {
   margin: 0;
@@ -183,10 +319,10 @@ html, body {
 </style>
 </head>
 <body>
-<script type="module" src="./host.mjs"></script>
+<script type="module" src="./%s"></script>
 </body>
 </html>
-`, escaped)
+`, escapedTitle, escapedHost, preloadWasm, string(assetsJSON), escapedHost)
 	return []byte(doc)
 }
 
@@ -198,8 +334,7 @@ func AssembleBundle(title string, wasmExecJS, appWasm []byte) BundleFiles {
 
 // AssembleBundleWithMode constructs a BundleFiles for the given BundleMode.
 func AssembleBundleWithMode(title string, mode BundleMode, wasmExecJS, appWasm []byte) BundleFiles {
-	return BundleFiles{
-		IndexHTML:        RenderIndexHTMLWithMode(title, mode),
+	files := BundleFiles{
 		HostJS:           []byte(platweb.HostJS),
 		WorkerJS:         []byte(platweb.WorkerJS),
 		GPUExecutorJS:    []byte(browser.ExecutorJS),
@@ -208,15 +343,31 @@ func AssembleBundleWithMode(title string, mode BundleMode, wasmExecJS, appWasm [
 		WasmExecJS:       wasmExecJS,
 		AppWasm:          appWasm,
 	}
+	if mode == ModeProd {
+		files.AssetNames = make(map[string]string, len(bundleAssetDefs))
+		files.AssetNames["index.html"] = "index.html"
+		for _, def := range bundleAssetDefs {
+			if def.name == "index.html" {
+				continue
+			}
+			sum := sha256.Sum256(def.get(&files))
+			files.AssetNames[def.name] = hashedFilenameFromSum(def.name, sum)
+		}
+	}
+	files.IndexHTML = RenderIndexHTMLWithAssets(title, mode, files.AssetNames)
+	return files
 }
 
 func buildManifest(files BundleFiles, mode BundleMode) ([]byte, error) {
 	assets := make([]manifestAsset, 0, len(bundleAssetDefs))
 	for _, def := range bundleAssetDefs {
 		raw := def.get(&files)
+		actualName := resolveAssetFilename(files, def.name)
 		sum := sha256.Sum256(raw)
 		assets = append(assets, manifestAsset{
 			Name:        def.name,
+			File:        actualName,
+			Hashed:      isHashedAssetFilename(def.name, actualName),
 			RawBytes:    len(raw),
 			GzipBytes:   len(files.Gzip[def.name]),
 			BrotliBytes: len(files.Brotli[def.name]),
@@ -249,39 +400,115 @@ func gzipBytes(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func writeOrRemove(path string, data []byte) error {
-	if len(data) > 0 {
-		return os.WriteFile(path, data, 0o644)
+type bundleWritePlan struct {
+	name string
+	data []byte
+}
+
+func prepareBundleWritePlan(files BundleFiles) ([]bundleWritePlan, map[string]bool, error) {
+	writes := make([]bundleWritePlan, 0, len(bundleAssetDefs)*3+1)
+	desired := make(map[string]bool, len(bundleAssetDefs)*3+1)
+	hasHashed := false
+
+	for _, def := range bundleAssetDefs {
+		raw := def.get(&files)
+		if len(raw) == 0 {
+			return nil, nil, fmt.Errorf("ambi-web: empty bundle asset %s", def.name)
+		}
+		actualName := resolveAssetFilename(files, def.name)
+		if !isValidAssetFilename(def.name, actualName) {
+			return nil, nil, fmt.Errorf("ambi-web: invalid bundle filename %q for %s", actualName, def.name)
+		}
+		if desired[actualName] {
+			return nil, nil, fmt.Errorf("ambi-web: duplicate bundle filename %q", actualName)
+		}
+		if isHashedAssetFilename(def.name, actualName) {
+			hasHashed = true
+		}
+		desired[actualName] = true
+		writes = append(writes, bundleWritePlan{name: actualName, data: raw})
+		if gz := files.Gzip[def.name]; len(gz) > 0 {
+			gzName := actualName + ".gz"
+			desired[gzName] = true
+			writes = append(writes, bundleWritePlan{name: gzName, data: gz})
+		}
+		if br := files.Brotli[def.name]; len(br) > 0 {
+			brName := actualName + ".br"
+			desired[brName] = true
+			writes = append(writes, bundleWritePlan{name: brName, data: br})
+		}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if hasHashed && len(files.Manifest) == 0 {
+		return nil, nil, errors.New("ambi-web: hashed bundle requires non-empty bundle-manifest.json")
+	}
+	if len(files.Manifest) > 0 {
+		desired[manifestFilename] = true
+		writes = append(writes, bundleWritePlan{name: manifestFilename, data: files.Manifest})
+	}
+	return writes, desired, nil
+}
+
+func cleanupStaleManagedFiles(dir string, desired map[string]bool) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !isManagedBundleFilename(name) || desired[name] {
+			continue
+		}
+		typ := entry.Type()
+		// DirEntry.Type() == 0 covers regular files and DT_UNKNOWN; Lstat confirms the real mode.
+		if typ == 0 {
+			info, statErr := os.Lstat(filepath.Join(dir, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return statErr
+			}
+			typ = info.Mode()
+		}
+		if typ&os.ModeSymlink != 0 || !typ.IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
 
-// WriteBundle writes all eight static assets into dir and reconciles every
-// .gz/.br sidecar plus bundle-manifest.json across both dev and prod modes:
-// non-empty bytes are written, empty bytes remove any stale file on disk.
+// WriteBundle validates all assets before touching disk, writes the new asset
+// set first, and then deletes stale managed regular files in dir (skipping
+// directories, symlinks, and unmanaged files).
 func WriteBundle(dir string, files BundleFiles) error {
+	writes, desired, err := prepareBundleWritePlan(files)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for _, def := range bundleAssetDefs {
-		raw := def.get(&files)
-		if len(raw) == 0 {
-			return fmt.Errorf("ambi-web: empty bundle asset %s", def.name)
+	for _, item := range writes {
+		info, statErr := os.Lstat(filepath.Join(dir, item.name))
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
 		}
-		if err := os.WriteFile(filepath.Join(dir, def.name), raw, 0o644); err != nil {
-			return err
+		if statErr != nil {
+			return statErr
 		}
-		if err := writeOrRemove(filepath.Join(dir, def.name+".gz"), files.Gzip[def.name]); err != nil {
-			return err
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("ambi-web: refusing to overwrite non-regular asset %s", item.name)
 		}
-		if err := writeOrRemove(filepath.Join(dir, def.name+".br"), files.Brotli[def.name]); err != nil {
+	}
+	for _, item := range writes {
+		if err := os.WriteFile(filepath.Join(dir, item.name), item.data, 0o644); err != nil {
 			return err
 		}
 	}
-	return writeOrRemove(filepath.Join(dir, manifestFilename), files.Manifest)
+	return cleanupStaleManagedFiles(dir, desired)
 }
 
 func readOptionalSidecar(dir, name string) ([]byte, error) {
@@ -298,9 +525,122 @@ func readOptionalSidecar(dir, name string) ([]byte, error) {
 	return data, nil
 }
 
-// LoadBundle reads all eight static assets and any present .gz/.br sidecars
-// from dir. Existing zero-byte primary assets or sidecars return an error.
-func LoadBundle(dir string) (BundleFiles, error) {
+func readSidecarChecked(dir, diskName string, expectedLen int, fromManifest bool) ([]byte, error) {
+	if expectedLen < 0 {
+		return nil, fmt.Errorf("ambi-web: negative sidecar size for %s", diskName)
+	}
+	data, err := readOptionalSidecar(dir, diskName)
+	if err != nil {
+		return nil, err
+	}
+	if fromManifest && expectedLen == 0 && len(data) > 0 {
+		return nil, fmt.Errorf("ambi-web: unexpected sidecar %s not declared in manifest", diskName)
+	}
+	if expectedLen > 0 && len(data) == 0 {
+		return nil, fmt.Errorf("ambi-web: missing sidecar %s declared in manifest", diskName)
+	}
+	if expectedLen > 0 && len(data) != expectedLen {
+		return nil, fmt.Errorf("ambi-web: sidecar %s size=%d, manifest expects %d", diskName, len(data), expectedLen)
+	}
+	return data, nil
+}
+
+func readBundleSidecars(dir, logicalName, actualName string, gzLen, brLen int, fromManifest bool, files *BundleFiles) error {
+	gz, err := readSidecarChecked(dir, actualName+".gz", gzLen, fromManifest)
+	if err != nil {
+		return err
+	}
+	if len(gz) > 0 {
+		if files.Gzip == nil {
+			files.Gzip = make(map[string][]byte)
+		}
+		files.Gzip[logicalName] = gz
+	}
+	br, err := readSidecarChecked(dir, actualName+".br", brLen, fromManifest)
+	if err != nil {
+		return err
+	}
+	if len(br) > 0 {
+		if files.Brotli == nil {
+			files.Brotli = make(map[string][]byte)
+		}
+		files.Brotli[logicalName] = br
+	}
+	return nil
+}
+
+func validateManifestEntry(dir string, entry manifestAsset, seenLogical, seenFiles map[string]bool, files *BundleFiles) error {
+	def, ok := lookupAssetDef(entry.Name)
+	if !ok {
+		return fmt.Errorf("ambi-web: unknown manifest asset %q", entry.Name)
+	}
+	if seenLogical[entry.Name] {
+		return fmt.Errorf("ambi-web: duplicate manifest asset %q", entry.Name)
+	}
+	if !isValidAssetFilename(entry.Name, entry.File) {
+		return fmt.Errorf("ambi-web: invalid manifest filename %q for %s", entry.File, entry.Name)
+	}
+	if seenFiles[entry.File] {
+		return fmt.Errorf("ambi-web: duplicate manifest filename %q", entry.File)
+	}
+	wantHashed := isHashedAssetFilename(entry.Name, entry.File)
+	if entry.Hashed != wantHashed {
+		return fmt.Errorf("ambi-web: manifest hashed=%t mismatch for %s (%s)", entry.Hashed, entry.Name, entry.File)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, entry.File))
+	if err != nil {
+		return fmt.Errorf("ambi-web: read %s: %w", entry.File, err)
+	}
+	if len(raw) == 0 {
+		return fmt.Errorf("ambi-web: empty bundle asset %s", entry.File)
+	}
+	if len(raw) != entry.RawBytes {
+		return fmt.Errorf("ambi-web: asset %s size=%d, manifest expects %d", entry.File, len(raw), entry.RawBytes)
+	}
+	rawSum := sha256.Sum256(raw)
+	actualSHA := hex.EncodeToString(rawSum[:])
+	if entry.SHA256 != actualSHA {
+		return fmt.Errorf("ambi-web: asset %s sha256=%s, manifest expects %s", entry.File, actualSHA, entry.SHA256)
+	}
+	if wantHashed && entry.File != hashedFilenameFromSum(entry.Name, rawSum) {
+		return fmt.Errorf("ambi-web: hashed filename %s does not match content hash %s", entry.File, hashedFilenameFromSum(entry.Name, rawSum))
+	}
+	seenLogical[entry.Name] = true
+	seenFiles[entry.File] = true
+	def.set(files, raw)
+	files.AssetNames[entry.Name] = entry.File
+	return readBundleSidecars(dir, entry.Name, entry.File, entry.GzipBytes, entry.BrotliBytes, true, files)
+}
+
+func loadBundleFromManifest(dir string, manifestBytes []byte) (BundleFiles, error) {
+	if len(manifestBytes) == 0 {
+		return BundleFiles{}, errors.New("ambi-web: empty bundle-manifest.json")
+	}
+	var manifest bundleManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return BundleFiles{}, fmt.Errorf("ambi-web: parse %s: %w", manifestFilename, err)
+	}
+	if manifest.Mode != ModeProd {
+		return BundleFiles{}, fmt.Errorf("ambi-web: unsupported manifest mode %q (expected prod)", manifest.Mode)
+	}
+	if len(manifest.Assets) != len(bundleAssetDefs) {
+		return BundleFiles{}, fmt.Errorf("ambi-web: manifest lists %d assets, expected %d", len(manifest.Assets), len(bundleAssetDefs))
+	}
+	files := BundleFiles{
+		AssetNames: make(map[string]string, len(bundleAssetDefs)),
+		Manifest:   manifestBytes,
+	}
+	seenLogical := make(map[string]bool, len(bundleAssetDefs))
+	seenFiles := make(map[string]bool, len(bundleAssetDefs))
+	for _, entry := range manifest.Assets {
+		if err := validateManifestEntry(dir, entry, seenLogical, seenFiles, &files); err != nil {
+			return BundleFiles{}, err
+		}
+	}
+	return files, nil
+}
+
+func loadUnmanifestedBundle(dir string) (BundleFiles, error) {
 	var files BundleFiles
 	for _, def := range bundleAssetDefs {
 		data, err := os.ReadFile(filepath.Join(dir, def.name))
@@ -311,30 +651,26 @@ func LoadBundle(dir string) (BundleFiles, error) {
 			return BundleFiles{}, fmt.Errorf("ambi-web: empty bundle asset %s", def.name)
 		}
 		def.set(&files, data)
-
-		gz, err := readOptionalSidecar(dir, def.name+".gz")
-		if err != nil {
+		if err := readBundleSidecars(dir, def.name, def.name, 0, 0, false, &files); err != nil {
 			return BundleFiles{}, err
-		}
-		if len(gz) > 0 {
-			if files.Gzip == nil {
-				files.Gzip = make(map[string][]byte)
-			}
-			files.Gzip[def.name] = gz
-		}
-
-		br, err := readOptionalSidecar(dir, def.name+".br")
-		if err != nil {
-			return BundleFiles{}, err
-		}
-		if len(br) > 0 {
-			if files.Brotli == nil {
-				files.Brotli = make(map[string][]byte)
-			}
-			files.Brotli[def.name] = br
 		}
 	}
 	return files, nil
+}
+
+// LoadBundle loads all eight static assets and any present .gz/.br sidecars
+// from dir. When bundle-manifest.json is present it is verified strictly and
+// retained in BundleFiles.Manifest; only os.ErrNotExist falls back to fixed
+// unhashed filenames.
+func LoadBundle(dir string) (BundleFiles, error) {
+	manifestBytes, err := os.ReadFile(filepath.Join(dir, manifestFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return loadUnmanifestedBundle(dir)
+	}
+	if err != nil {
+		return BundleFiles{}, fmt.Errorf("ambi-web: read %s: %w", manifestFilename, err)
+	}
+	return loadBundleFromManifest(dir, manifestBytes)
 }
 
 type encodedRep struct {
@@ -356,20 +692,24 @@ func strongETag(data []byte) string {
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
-func buildAssetRoute(def bundleAssetDef, files BundleFiles, mode BundleMode) assetRoute {
+func buildAssetRoute(def bundleAssetDef, files BundleFiles, mode BundleMode) (actualName string, route assetRoute) {
 	raw := def.get(&files)
+	actualName = resolveAssetFilename(files, def.name)
+	rawSum := sha256.Sum256(raw)
 	cc := "no-store"
 	if mode == ModeProd {
-		// Stage 5B-1 serves unhashed fixed URLs; revalidate via strong representation ETag
-		// until stage 5B-2 introduces content-hashed filenames for immutable caching (D2932).
-		cc = "public, no-cache"
+		if def.name != "index.html" && actualName == hashedFilenameFromSum(def.name, rawSum) {
+			cc = "public, max-age=31536000, immutable"
+		} else {
+			cc = "public, no-cache"
+		}
 	}
 
-	route := assetRoute{
+	route = assetRoute{
 		contentType:  def.contentType,
 		cacheControl: cc,
 		identity: encodedRep{
-			etag: strongETag(raw),
+			etag: `"` + hex.EncodeToString(rawSum[:]) + `"`,
 			data: raw,
 		},
 	}
@@ -389,7 +729,7 @@ func buildAssetRoute(def bundleAssetDef, files BundleFiles, mode BundleMode) ass
 			}
 		}
 	}
-	return route
+	return actualName, route
 }
 
 func (rt *assetRoute) selectRepresentation(mode BundleMode, acceptEncoding []string) encodedRep {
@@ -565,13 +905,14 @@ func NewHandler(files BundleFiles) http.Handler {
 	return NewHandlerWithMode(files, ModeDev)
 }
 
-// NewHandlerWithMode serves "/" and the eight static bundle assets according to
-// mode (bundle-manifest.json and all other paths return 404).
+// NewHandlerWithMode serves "/" and the eight static bundle assets resolved
+// via resolveAssetFilename according to mode (bundle-manifest.json and all
+// other paths, including stale unhashed prod names, return 404).
 func NewHandlerWithMode(files BundleFiles, mode BundleMode) http.Handler {
 	routes := make(map[string]assetRoute, len(bundleAssetDefs)+1)
 	for _, def := range bundleAssetDefs {
-		rt := buildAssetRoute(def, files, mode)
-		routes["/"+def.name] = rt
+		actualName, rt := buildAssetRoute(def, files, mode)
+		routes["/"+actualName] = rt
 		if def.name == "index.html" {
 			routes["/"] = rt
 		}

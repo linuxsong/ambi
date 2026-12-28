@@ -224,6 +224,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 	send(w.layer, "setContentsGravity:", nsString("topLeft"))
 	send(w.layer, "setOpaque:", true)
 	send(w.layer, "setZPosition:", float64(-1))
+	applyDefaultMetalLayerColorSpace(w.layer)
 	if panel != nil {
 		send(w.viewLayer, "setCornerRadius:", trayPanelCornerRadius)
 		send(w.viewLayer, "setMasksToBounds:", true)
@@ -370,6 +371,24 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 }
 
 func (w *window) live() bool { return w.ready && !w.closed }
+
+// applyMetalLayerColorSpace assigns the named CGColorSpace to a CAMetalLayer
+// and releases the owned handle immediately because CAMetalLayer retains it.
+func applyMetalLayerColorSpace(layer, name uintptr, create func(uintptr) uintptr, release func(uintptr)) {
+	if layer == 0 || name == 0 || create == nil || release == nil {
+		return
+	}
+	cs := create(name)
+	if cs == 0 {
+		return
+	}
+	defer release(cs)
+	send(objc.ID(layer), "setColorspace:", cs)
+}
+
+func applyDefaultMetalLayerColorSpace(layer objc.ID) {
+	applyMetalLayerColorSpace(uintptr(layer), kCGColorSpaceSRGB, cgColorSpaceCreateWithName, cgColorSpaceRelease)
+}
 
 func (w *window) measure() (width, height, scale float64) {
 	b := msgRect(w.view, sel("bounds"))

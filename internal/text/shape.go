@@ -116,12 +116,12 @@ func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style
 	// A short slice of a document must only retain the bytes charged to
 	// the caches. Share this copy with layout keys and line sources.
 	k.s = strings.Clone(s)
-	gen := fs.gen
+	gen := fs.gen.Load()
 	sh := fs.shape(k.s, runs, st)
 	if fs.closed || sh == nil {
 		return nil
 	}
-	if gen == fs.gen {
+	if gen == fs.gen.Load() {
 		fs.shapes.putSized(k, sh, sh.approxBytes()+len(enc))
 	}
 	return sh
@@ -724,15 +724,22 @@ func (fs *FontSystem) faceFor(ch *chain, g []rune) *faceRec {
 // fallback.
 const maxFallbackMisses = 1024
 
+// fallbackLocaleCT resolves the BCP 47 language tag passed to CoreText's
+// per-grapheme fallback query, matching DirectWrite (fallbackLocaleDW),
+// Fontconfig (fallbackLocaleFC), and HarfBuzz (shapingLanguage) (D4476).
+func (fs *FontSystem) fallbackLocaleCT(ch *chain, g []rune) string {
+	return fs.scriptLocaleTag(graphemeScript(g), ch.key.lang)
+}
+
 // fallbackFace asks CoreText which font draws g when no face of the chain
 // covers it, registers that face (a synthetic oblique for italic chains)
 // and inserts it before the Go fonts, so later text of the same script
 // reuses it without asking again. Color fonts are left to the emoji face.
 // The query starts from the system UI font of the chain's weight, slant and
-// query size, as AppKit text in the system font does (ADR-008). Chains with
-// a language ask for fonts of that language (ADR-010): CJK characters for
-// the chain's Han convention, others for the language itself; chains
-// without one let CoreText apply the system's preferred languages.
+// query size, as AppKit text in the system font does (ADR-008). The query
+// language is resolved via fallbackLocaleCT / scriptLocaleTag so explicit run
+// languages and FontSystem preferred languages behave consistently across
+// CoreText, DirectWrite, Fontconfig, and HarfBuzz (ADR-010, D4476).
 func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 	if fs.directWrite {
 		_, allowEmoji := classifyEmoji(g)
@@ -757,11 +764,7 @@ func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 			return nil
 		}
 	}
-	lang := ch.key.lang
-	if lang != "" && cjkScript(graphemeScript(g)) {
-		lang = cjkTags[fs.hanLocale(lang)]
-	}
-	ref, ok := ch.query.fallback(g, lang)
+	ref, ok := ch.query.fallback(g, fs.fallbackLocaleCT(ch, g))
 	var r *faceRec
 	if ok && !ref.color {
 		r = fs.register(&faceRec{family: ref.family, psName: ref.ps, weight: ch.key.w, path: ref.path, index: ref.index,

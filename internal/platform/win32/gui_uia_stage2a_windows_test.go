@@ -671,15 +671,21 @@ func runWin32UIANativeStage2AClient(t *testing.T, raw string) {
 		})
 	})
 
-	// 4. SelectionItem: opt2.Select() raises ElementSelected; opt1 container is nil in 2A.
+	// 4. SelectionItem: opt2.Select() raises ElementSelected; container resolves to listbox.
 	selPat2 := uiaPattern(byID["opt2"].Elem, uiaPatternSelectionItem, &iidUIASelectionItemPatternClient)
 	if selPat2 == 0 {
 		t.Fatal("missing SelectionItem on opt2")
 	}
 	var container uintptr
-	if hr := selPat2.call(uiaSelItemContainer, uintptr(unsafe.Pointer(&container))); failed(hr) || container != 0 {
+	if hr := selPat2.call(uiaSelItemContainer, uintptr(unsafe.Pointer(&container))); failed(hr) || container == 0 {
 		selPat2.release()
-		t.Fatalf("SelectionContainer = (%#x, %#x), want (0, 0)", hr, container)
+		t.Fatalf("SelectionContainer = (%#x, %#x), want non-nil listbox", hr, container)
+	}
+	containerID := getElemPropString(comObject(container), uiaPropAutomationID)
+	comObject(container).release()
+	if containerID != "lb" {
+		selPat2.release()
+		t.Fatalf("SelectionContainer AutomationID = %q, want lb", containerID)
 	}
 	if hr := selPat2.call(uiaSelItemSelect); failed(hr) {
 		selPat2.release()

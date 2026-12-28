@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import http.client
+import http.server
 import io
 import json
 import os
@@ -23,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
@@ -2138,6 +2141,359 @@ def run_session_g2_aria_bridge(browser, label: str, url: str, expect_backend: st
     print(f"SESSION_G2_PASS label={label} backend={expect_backend} scenarios=6", flush=True)
 
 
+class CountingProxyServer:
+    """Zero-mutation transparent HTTP reverse proxy that counts requests without context.route."""
+
+    _HOP_BY_HOP = frozenset({
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "date",
+        "server",
+    })
+
+    def __init__(self, upstream_url: str) -> None:
+        parsed = urlparse(upstream_url)
+        assert parsed.hostname and parsed.port, f"invalid upstream URL: {upstream_url}"
+        self.upstream_host = parsed.hostname
+        self.upstream_port = parsed.port
+        self.lock = threading.Lock()
+        self.counts: dict[str, int] = {}
+        self.records: list[dict[str, str | int]] = []
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def _forward(self, method: str) -> None:
+                parsed_req = urlparse(self.path)
+                req_path = parsed_req.path or "/"
+                fwd_headers = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in proxy._HOP_BY_HOP or kl == "host":
+                        continue
+                    fwd_headers[k] = v
+                fwd_headers["Connection"] = "close"
+                conn = http.client.HTTPConnection(proxy.upstream_host, proxy.upstream_port, timeout=15)
+                try:
+                    conn.request(method, self.path, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    body = b"" if method == "HEAD" or resp.status == 304 else resp.read()
+                    resp_headers = list(resp.getheaders())
+                    status = resp.status
+                finally:
+                    conn.close()
+
+                hdr_map = {k.lower(): v for k, v in resp_headers}
+                with proxy.lock:
+                    proxy.counts[req_path] = proxy.counts.get(req_path, 0) + 1
+                    proxy.records.append({
+                        "method": method,
+                        "path": req_path,
+                        "status": status,
+                        "cache_control": hdr_map.get("cache-control", ""),
+                        "etag": hdr_map.get("etag", ""),
+                        "content_encoding": hdr_map.get("content-encoding", ""),
+                        "vary": hdr_map.get("vary", ""),
+                    })
+
+                self.send_response(status)
+                has_cl = False
+                for k, v in resp_headers:
+                    kl = k.lower()
+                    if kl in proxy._HOP_BY_HOP:
+                        continue
+                    if kl == "content-length":
+                        has_cl = True
+                    self.send_header(k, v)
+                if not has_cl and status != 304:
+                    self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if method != "HEAD" and status != 304 and body:
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._forward("GET")
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self._forward("HEAD")
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def reset(self) -> None:
+        with self.lock:
+            self.counts.clear()
+            self.records.clear()
+
+    def snapshot(self) -> tuple[dict[str, int], list[dict[str, str | int]]]:
+        with self.lock:
+            return dict(self.counts), list(self.records)
+
+
+def build_prod_bundle(bin_path: Path, tmp: Path) -> Path:
+    prod_dir = tmp / "dist-prod"
+    subprocess.check_call(
+        [
+            str(bin_path),
+            "build",
+            "-mode=prod",
+            "-wasm-opt=off",
+            "-pkg", "./internal/cmd/web-platform-smoke",
+            "-out", str(prod_dir),
+            "-title", "ADR-084 5B-2 Prod Smoke",
+        ],
+        cwd=str(REPO_ROOT),
+    )
+    return prod_dir
+
+
+def start_server_with_mode(bin_path: Path, bundle_dir: Path, mode: str) -> tuple[subprocess.Popen, str]:
+    proc = subprocess.Popen(
+        [str(bin_path), "serve", "-mode", mode, "-dir", str(bundle_dir), "-addr", "127.0.0.1:0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline().strip()
+    if not line.startswith("AMBI_WEB_URL="):
+        stderr = proc.stderr.read() if proc.stderr else ""
+        proc.kill()
+        raise RuntimeError(f"ambi-web serve ({mode}) failed to report URL: {line!r} stderr={stderr!r}")
+    return proc, line.split("=", 1)[1]
+
+
+def _http_get_raw(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", path, headers=headers or {})
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+
+def _parse_bundle_assets_from_manifest(prod_dir: Path) -> dict[str, str]:
+    manifest = json.loads((prod_dir / "bundle-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["mode"] == "prod", manifest
+    out: dict[str, str] = {}
+    for entry in manifest["assets"]:
+        out[entry["name"]] = entry["file"]
+    return out
+
+
+def _drive_session_h_once(browser, target_url: str, tag: str) -> tuple[str, str, list[str], list[str]]:
+    logs: list[str] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    context = browser.new_context(viewport={"width": 661, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    page = context.new_page()
+
+    def on_console(msg):
+        logs.append(msg.text)
+        if msg.type == "warning":
+            warnings.append(msg.text)
+        elif msg.type == "error":
+            errors.append(msg.text)
+
+    page.on("console", on_console)
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(target_url, wait_until="domcontentloaded")
+    gpu_line = wait_for_marker(page, logs, "SMOKE_5B2_GPU_READY ", timeout_ms=25000)
+    wasm_phase = page.evaluate("() => window.__ambiHostController.getState().wasmBootPhase")
+    page.set_viewport_size({"width": 662, "height": 480})
+    closed_line = wait_for_marker(page, logs, "SMOKE_H_CLOSED ")
+    assert "gpu_live_js_funcs=0" in closed_line, f"[{tag}] expected gpu_live_js_funcs=0: {closed_line}"
+    wait_for_marker(page, logs, "SMOKE_OK platform_live_js_funcs=0 gpu_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1, (tag, term_events)
+    real_errors = [e for e in errors if not ("status of 404" in e)]
+    assert not real_errors, f"[{tag}] browser errors: {errors}"
+    context.close()
+    return gpu_line, wasm_phase, warnings, logs
+
+
+def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir: Path, dev_url: str) -> None:
+    """Verify ADR-084 5B-2 startup parallelism, immutable cache, and ModeDev count via zero-route transparent proxies."""
+    asset_map = _parse_bundle_assets_from_manifest(prod_dir)
+    core_names = ["host.mjs", "worker.mjs", "gpu_executor.mjs", "wasm_exec.js", "app.wasm"]
+    gl2_names = ["webgl2_executor.mjs", "webgl2_shaders_gen.mjs"]
+    core_paths = ["/" + asset_map[n] for n in core_names]
+    gl2_paths = ["/" + asset_map[n] for n in gl2_names]
+    app_path = "/" + asset_map["app.wasm"]
+
+    prod_proc, prod_upstream = start_server_with_mode(bin_path, prod_dir, "prod")
+    prod_proxy = CountingProxyServer(prod_upstream)
+    dev_proxy = CountingProxyServer(dev_url)
+    prod_proxy.start()
+    dev_proxy.start()
+    try:
+        # HTTP contract probes: unhashed paths and manifest return 404; hashed asset returns immutable + 304 on ETag.
+        for bad_path in ("/app.wasm", "/host.mjs", "/bundle-manifest.json"):
+            st, _ = _http_get_raw(prod_proxy.port, bad_path)
+            assert st == 404, f"prod {bad_path} expected 404, got {st}"
+        root_st, root_hdr = _http_get_raw(prod_proxy.port, "/")
+        assert root_st == 200 and root_hdr.get("cache-control") == "public, no-cache", (root_st, root_hdr)
+        app_st, app_hdr = _http_get_raw(prod_proxy.port, app_path)
+        assert app_st == 200 and app_hdr.get("cache-control") == "public, max-age=31536000, immutable", (app_st, app_hdr)
+        etag = app_hdr.get("etag", "")
+        assert etag.startswith('"') and etag.endswith('"'), f"expected strong ETag, got {etag!r}"
+        not_mod_st, _ = _http_get_raw(prod_proxy.port, app_path, {"If-None-Match": etag})
+        assert not_mod_st == 304, f"expected 304 for matching strong ETag, got {not_mod_st}"
+
+        def check_browser(b_name: str, launcher) -> None:
+            browser = launcher()
+            try:
+                # 1. ModeProd cold start + same-context reload (no context.route).
+                prod_proxy.reset()
+                logs: list[str] = []
+                warnings: list[str] = []
+                errors: list[str] = []
+                context = browser.new_context(viewport={"width": 661, "height": 480})
+                context.add_init_script(MAIN_PROBE_INIT)
+                page = context.new_page()
+
+                def on_console(msg):
+                    logs.append(msg.text)
+                    if msg.type == "warning":
+                        warnings.append(msg.text)
+                    elif msg.type == "error":
+                        errors.append(msg.text)
+
+                page.on("console", on_console)
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(prod_proxy.url, wait_until="domcontentloaded")
+                gpu_line = wait_for_marker(page, logs, "SMOKE_5B2_GPU_READY ", timeout_ms=25000)
+                prod_phase = page.evaluate("() => window.__ambiHostController.getState().wasmBootPhase")
+                assert prod_phase == "ready", f"[5B2:{b_name}:prod] unexpected wasmBootPhase={prod_phase!r}"
+                page.set_viewport_size({"width": 662, "height": 480})
+                closed_line = wait_for_marker(page, logs, "SMOKE_H_CLOSED ")
+                assert "gpu_live_js_funcs=0" in closed_line, f"[5B2:{b_name}:prod] {closed_line}"
+                wait_for_marker(page, logs, "SMOKE_OK platform_live_js_funcs=0 gpu_live_js_funcs=0")
+                term_events, term_calls = wait_for_terminated(page)
+                assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+
+                counts, records = prod_proxy.snapshot()
+                unexpected_404s = [r for r in records if r["status"] == 404 and r["path"] != "/favicon.ico"]
+                assert not unexpected_404s, f"[5B2:{b_name}:prod] unexpected 404 responses: {unexpected_404s}"
+                for pth in core_paths:
+                    assert counts.get(pth, 0) == 1, f"[5B2:{b_name}:prod] {pth} count={counts.get(pth, 0)}, want 1; counts={counts}"
+                if b_name == "chromium":
+                    assert "backend=webgpu" in gpu_line, f"[5B2:chromium] expected webgpu, got {gpu_line}"
+                    for pth in gl2_paths:
+                        assert counts.get(pth, 0) == 0, f"[5B2:chromium:webgpu] {pth} count={counts.get(pth, 0)}, want 0"
+                else:
+                    assert "backend=webgl2" in gpu_line, f"[5B2:{b_name}] expected webgl2 fallback, got {gpu_line}"
+                    for pth in gl2_paths:
+                        assert counts.get(pth, 0) == 1, f"[5B2:{b_name}:webgl2] {pth} count={counts.get(pth, 0)}, want 1"
+                for rec in records:
+                    if rec["path"] in core_paths or rec["path"] in gl2_paths:
+                        assert rec["status"] == 200 and rec["cache_control"] == "public, max-age=31536000, immutable", rec
+                        assert str(rec["etag"]).startswith('"') and str(rec["etag"]).endswith('"'), rec
+
+                # Same-context reload must hit immutable cache with 0 additional app.<h16>.wasm requests.
+                before_reload_app = counts.get(app_path, 0)
+                reload_mark = len(logs)
+                page.set_viewport_size({"width": 661, "height": 480})
+                page.reload(wait_until="domcontentloaded")
+                wait_for_marker(page, logs, "SMOKE_5B2_GPU_READY ", timeout_ms=25000, since=reload_mark)
+                page.set_viewport_size({"width": 662, "height": 480})
+                wait_for_marker(page, logs, "SMOKE_OK platform_live_js_funcs=0 gpu_live_js_funcs=0", since=reload_mark)
+                reload_term_events, reload_term_calls = wait_for_terminated(page)
+                assert len(reload_term_events) == 1 and reload_term_events[0]["code"] == 0 and reload_term_calls >= 1, (b_name, reload_term_events)
+                counts_after, records_after = prod_proxy.snapshot()
+                unexpected_404s_after = [r for r in records_after if r["status"] == 404 and r["path"] != "/favicon.ico"]
+                assert not unexpected_404s_after, f"[5B2:{b_name}:reload] unexpected 404 responses: {unexpected_404s_after}"
+                reload_delta = counts_after.get(app_path, 0) - before_reload_app
+                assert reload_delta == 0, f"[5B2:{b_name}:reload] app.wasm delta={reload_delta}, want 0"
+                preload_warns = [w for w in warnings if "preload" in w.lower()]
+                assert not preload_warns, f"[5B2:{b_name}] preload warnings: {preload_warns}"
+                real_errors = [e for e in errors if not ("status of 404" in e)]
+                assert not real_errors, f"[5B2:{b_name}] prod errors: {errors}"
+                context.close()
+
+                # 2. Chromium explicit ?backend=webgl2 forces both WebGL2 hashed assets == 1.
+                if b_name == "chromium":
+                    prod_proxy.reset()
+                    gl2_line, gl2_phase, gl2_warns, _ = _drive_session_h_once(
+                        browser, prod_proxy.url + "?backend=webgl2", "5B2:chromium:webgl2",
+                    )
+                    assert "backend=webgl2" in gl2_line, f"[5B2:chromium:webgl2] got {gl2_line}"
+                    assert gl2_phase == "ready", f"[5B2:chromium:webgl2] unexpected wasmBootPhase={gl2_phase!r}"
+                    gl2_counts, gl2_records = prod_proxy.snapshot()
+                    assert not [r for r in gl2_records if r["status"] == 404 and r["path"] != "/favicon.ico"], gl2_records
+                    for pth in core_paths + gl2_paths:
+                        assert gl2_counts.get(pth, 0) == 1, f"[5B2:chromium:webgl2] {pth} count={gl2_counts.get(pth, 0)}, want 1"
+                    assert not [w for w in gl2_warns if "preload" in w.lower()], gl2_warns
+                    print(f"SESSION_H_5B2_WEBGL2_FORCED browser=chromium wasmBootPhase={gl2_phase} {gl2_line}", flush=True)
+
+                # 3. ModeDev lightweight single-fetch check (no-store, count == 1, linked to Q1).
+                dev_proxy.reset()
+                dev_line, dev_phase, _, _ = _drive_session_h_once(browser, dev_proxy.url, f"5B2:{b_name}:dev")
+                assert dev_phase == "ready", f"[5B2:{b_name}:dev] unexpected wasmBootPhase={dev_phase!r}"
+                dev_counts, dev_records = dev_proxy.snapshot()
+                assert not [r for r in dev_records if r["status"] == 404 and r["path"] != "/favicon.ico"], dev_records
+                assert dev_counts.get("/app.wasm", 0) == 1, f"[5B2:{b_name}:dev] /app.wasm count={dev_counts.get('/app.wasm', 0)}, want 1; counts={dev_counts}"
+                dev_app_recs = [r for r in dev_records if r["path"] == "/app.wasm"]
+                assert dev_app_recs and dev_app_recs[0]["cache_control"] == "no-store", dev_app_recs
+                print(
+                    f"SESSION_H_5B2_PASS browser={b_name} prod_wasmBootPhase={prod_phase} dev_wasmBootPhase={dev_phase} "
+                    f"reload_app_delta={reload_delta} prod_app_count={counts.get(app_path, 0)} dev_app_count={dev_counts.get('/app.wasm', 0)} {gpu_line} | dev:{dev_line}",
+                    flush=True,
+                )
+            finally:
+                browser.close()
+
+        with tempfile.TemporaryDirectory(prefix="ambi-web-5b2-ff-") as ff_tmp_str:
+            ff_tmp = Path(ff_tmp_str)
+            with sync_playwright() as p:
+                if "chromium" in selected:
+                    check_browser("chromium", lambda: _launch_chromium(p, []))
+                if "firefox" in selected:
+                    ff_app = ff_tmp / "firefox-app-data"
+                    ff_local = ff_tmp / "firefox-local-data"
+                    ff_app.mkdir(parents=True, exist_ok=True)
+                    ff_local.mkdir(parents=True, exist_ok=True)
+                    ff_env = dict(os.environ)
+                    ff_env["MOZ_APP_DATA"] = str(ff_app)
+                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+                    check_browser("firefox", lambda: p.firefox.launch(headless=True, env=ff_env))
+                if "webkit" in selected:
+                    check_browser("webkit", lambda: p.webkit.launch(headless=True))
+    finally:
+        prod_proxy.close()
+        dev_proxy.close()
+        prod_proc.terminate()
+        try:
+            prod_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            prod_proc.kill()
+
+
 def _default_workers(cap: int) -> int:
     return min(cap, max(1, (os.cpu_count() or 2) // 2))
 
@@ -2259,6 +2615,7 @@ def main() -> int:
         tmp = Path(tmp_str)
         print("Building ambi-web, default bundle, and ambi_metrics bundle...", flush=True)
         bin_path, bundle_dir, metrics_dir = build_ambi_web_and_bundles(tmp)
+        prod_dir = build_prod_bundle(bin_path, tmp)
         proc, url = start_server(bin_path, bundle_dir)
         metrics_proc, metrics_url = start_server(bin_path, metrics_dir)
         print(f"Serving default bundle at {url} and metrics bundle at {metrics_url} (workers={args.workers})", flush=True)
@@ -2294,6 +2651,7 @@ def main() -> int:
                     visibility_trigger = res["meta"].get("visibility_trigger", visibility_trigger)
             if failed:
                 raise SystemExit(1)
+            run_session_h_5b2_prod_startup(selected, bin_path, prod_dir, url)
         finally:
             for sp in (proc, metrics_proc):
                 sp.terminate()
@@ -2311,10 +2669,10 @@ def main() -> int:
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
         if selected == valid:
-            print("ALL PLAYWRIGHT CROSS-BROWSER 4A-2 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+            print("ALL PLAYWRIGHT CROSS-BROWSER 5B-2 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         else:
             subset = ",".join(sorted(selected))
-            print(f"SUBSET PLAYWRIGHT 4A-2 ACCEPTANCE ASSERTIONS PASSED browsers={subset}", flush=True)
+            print(f"SUBSET PLAYWRIGHT 5B-2 ACCEPTANCE ASSERTIONS PASSED browsers={subset}", flush=True)
         return 0
 
 

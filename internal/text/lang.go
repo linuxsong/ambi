@@ -3,6 +3,7 @@ package text
 import (
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/go-text/typesetting/language"
@@ -216,14 +217,28 @@ func (fs *FontSystem) chainLang(tag string) string {
 	return ""
 }
 
-// cjkScript reports scripts whose characters are shared by, or specific to,
-// Chinese, Japanese and Korean.
-func cjkScript(s language.Script) bool {
-	switch s {
-	case language.Han, language.Hiragana, language.Katakana, language.Hangul, language.Bopomofo:
-		return true
+// SetLanguages updates the preferred languages used when Style.Lang and
+// Run.Lang are empty (ADR-010, ADR-025, D4476). Tags are canonicalized,
+// deduplicated, and copied; invalid tags are dropped. Passing nil, an empty
+// slice, or only invalid tags clears preferred languages (returning true when
+// previously non-empty). When the canonical list changes, it clears cached
+// fallback chains, shaped runs, and layouts, advances Generation(), and
+// returns true. Calling SetLanguages on a nil or closed FontSystem, or with a
+// list canonicalizing to the current preferred languages, is a no-op and
+// returns false.
+func (fs *FontSystem) SetLanguages(langs []string) bool {
+	if fs == nil {
+		return false
 	}
-	return false
+	next := canonLangs(langs)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.closed || slices.Equal(fs.langs, next) {
+		return false
+	}
+	fs.langs = next
+	fs.invalidateAfterRegisterLocked()
+	return true
 }
 
 // scriptLocaleTag resolves the BCP 47 locale tag for script s under tag:

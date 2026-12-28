@@ -70,7 +70,6 @@ const (
 	uiaA64StubNoOut uiaARM64DispatchKind = iota
 	uiaA64StubOutPtr
 	uiaA64StubOutI32
-	uiaA64StubOutF64
 	uiaA64Custom
 )
 
@@ -135,35 +134,8 @@ func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
 	// Fragment (Navigate=10, GetRuntimeId=11, SetFocus=14 are custom handlers)
 	mark(13, uiaA64StubOutPtr, 1)
 	// FragmentRoot (GetFocus=20 is a custom handler)
-	// Invoke / Toggle / SelectionItem / ExpandCollapse / Value / RangeValue are custom handlers.
-	// Selection
-	mark(33, uiaA64StubOutPtr, 1)
-	mark(34, uiaA64StubOutI32, 1)
-	mark(35, uiaA64StubOutI32, 1)
-	// Grid / GridItem / Table / TableItem
-	mark(69, uiaA64StubOutPtr, 3)
-	mark(70, uiaA64StubOutI32, 1)
-	mark(71, uiaA64StubOutI32, 1)
-	mark(75, uiaA64StubOutI32, 1)
-	mark(76, uiaA64StubOutI32, 1)
-	mark(77, uiaA64StubOutI32, 1)
-	mark(78, uiaA64StubOutI32, 1)
-	mark(79, uiaA64StubOutPtr, 1)
-	mark(83, uiaA64StubOutPtr, 1)
-	mark(84, uiaA64StubOutPtr, 1)
-	mark(85, uiaA64StubOutI32, 1)
-	mark(89, uiaA64StubOutPtr, 1)
-	mark(90, uiaA64StubOutPtr, 1)
-	// Window
-	mark(94, uiaA64StubNoOut, 0)
-	mark(95, uiaA64StubNoOut, 0)
-	mark(96, uiaA64StubOutI32, 2)
-	mark(97, uiaA64StubOutI32, 1)
-	mark(98, uiaA64StubOutI32, 1)
-	mark(99, uiaA64StubOutI32, 1)
-	mark(100, uiaA64StubOutI32, 1)
-	mark(101, uiaA64StubOutI32, 1)
-	mark(102, uiaA64StubOutI32, 1)
+	// Invoke / Toggle / Selection / SelectionItem / ExpandCollapse / Value /
+	// RangeValue / Grid / GridItem / Table / TableItem / Window are custom handlers.
 	// TextProvider2 stubs
 	mark(108, uiaA64StubOutPtr, 2)
 	mark(112, uiaA64StubOutPtr, 2)
@@ -203,14 +175,8 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaNodeRelease(f.r[0], entry.slot)
 	}
 	switch entry.kind {
-	case uiaA64StubNoOut:
-		return uiaHandleNodeStubNoOut(f.r[0], entry.slot)
 	case uiaA64StubOutPtr:
 		return uiaHandleNodeStubOutPtr(f.r[0], entry.slot, f.r[entry.outArg])
-	case uiaA64StubOutI32:
-		return uiaHandleNodeStubOutI32(f.r[0], entry.slot, f.r[entry.outArg])
-	case uiaA64StubOutF64:
-		return uiaHandleRangeValueStubOutF64(f.r[0], f.r[entry.outArg])
 	case uiaA64Custom:
 	}
 	switch f.dispatchID {
@@ -243,6 +209,12 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleToggle(f.r[0])
 	case 29:
 		return uiaHandleGetToggleState(f.r[0], f.r[1])
+	case 33:
+		return uiaHandleSelectionGetSelection(f.r[0], f.r[1])
+	case 34:
+		return uiaHandleSelectionCanSelectMultiple(f.r[0], f.r[1])
+	case 35:
+		return uiaHandleSelectionIsSelectionRequired(f.r[0], f.r[1])
 	case 39:
 		return uiaHandleSelectionItemSelect(f.r[0])
 	case 40:
@@ -280,6 +252,53 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleRangeGetLargeChange(f.r[0], f.r[1])
 	case 65:
 		return uiaHandleRangeGetSmallChange(f.r[0], f.r[1])
+	case 69:
+		// AAPCS64: X0=this, W1=row, W2=col, X3=out
+		return uiaHandleGridGetItem(f.r[0], f.r[1], f.r[2], f.r[3])
+	case 70:
+		return uiaHandleGridGetRowCount(f.r[0], f.r[1])
+	case 71:
+		return uiaHandleGridGetColumnCount(f.r[0], f.r[1])
+	case 75:
+		return uiaHandleGridItemGetRow(f.r[0], f.r[1])
+	case 76:
+		return uiaHandleGridItemGetColumn(f.r[0], f.r[1])
+	case 77:
+		return uiaHandleGridItemGetRowSpan(f.r[0], f.r[1])
+	case 78:
+		return uiaHandleGridItemGetColumnSpan(f.r[0], f.r[1])
+	case 79:
+		return uiaHandleGridItemGetContainingGrid(f.r[0], f.r[1])
+	case 83:
+		return uiaHandleTableGetRowHeaders(f.r[0], f.r[1])
+	case 84:
+		return uiaHandleTableGetColumnHeaders(f.r[0], f.r[1])
+	case 85:
+		return uiaHandleTableGetRowOrColumnMajor(f.r[0], f.r[1])
+	case 89:
+		return uiaHandleTableItemGetRowHeaderItems(f.r[0], f.r[1])
+	case 90:
+		return uiaHandleTableItemGetColumnHeaderItems(f.r[0], f.r[1])
+	case 94:
+		// AAPCS64: X0=this, W1=state
+		return uiaHandleWindowSetVisualState(f.r[0], f.r[1])
+	case 95:
+		return uiaHandleWindowClose(f.r[0])
+	case 96:
+		// AAPCS64: X0=this, W1=milliseconds, X2=out
+		return uiaHandleWindowWaitForInputIdle(f.r[0], f.r[1], f.r[2])
+	case 97:
+		return uiaHandleWindowCanMaximize(f.r[0], f.r[1])
+	case 98:
+		return uiaHandleWindowCanMinimize(f.r[0], f.r[1])
+	case 99:
+		return uiaHandleWindowIsModal(f.r[0], f.r[1])
+	case 100:
+		return uiaHandleWindowGetVisualState(f.r[0], f.r[1])
+	case 101:
+		return uiaHandleWindowGetInteractionState(f.r[0], f.r[1])
+	case 102:
+		return uiaHandleWindowIsTopmost(f.r[0], f.r[1])
 	case 106, 107:
 		return uiaHandleTextEmptySafeArray(f.r[0], f.r[1])
 	case 109:

@@ -23,6 +23,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unsafe"
 
@@ -430,8 +431,8 @@ type FontSystem struct {
 
 	system           bool
 	serifDiscovered  bool
-	closed           bool   // guarded by mu; prevents use after Close
-	gen              uint64 // incremented when application fonts are registered
+	closed           bool          // guarded by mu; prevents use after Close
+	gen              atomic.Uint64 // incremented when application fonts or preferred languages change
 	nextAppID        uint64
 	shapeCalls       uint64 // number of HarfBuzz shaping passes run by this FontSystem
 	appFamilies      map[string][]*faceRec
@@ -483,7 +484,6 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 		cmaps:           map[fontKey]*cmapEntry{},
 		chains:          map[chainKey]*chain{},
 		system:          opts.System,
-		gen:             1,
 		appFamilies:     map[string][]*faceRec{},
 		registeredBlobs: map[[32]byte][]registeredBlob{},
 		sysFamilies:     map[string]sysFamilyEntry{},
@@ -491,6 +491,7 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 		layouts:         newByteLRU[layoutKey, *Paragraph](layoutCacheSize, layoutCacheHard, cacheKeepFrames, layoutCacheBytes, layoutCacheBytesHard, layoutCacheMaxEntry),
 		colors:          map[colorKey]*ColorGlyph{},
 	}
+	fs.gen.Store(1)
 	if err := fs.registerGoFonts(); err != nil {
 		return nil, err
 	}
@@ -797,7 +798,7 @@ func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
 		if fs.closed {
 			return &Paragraph{}
 		}
-		gen := fs.gen
+		gen := fs.gen.Load()
 		sh := fs.shapeRunsCached(key.s, runs, key.runs, key.st)
 		if fs.closed || sh == nil {
 			return &Paragraph{}
@@ -806,7 +807,7 @@ func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
 		if fs.closed {
 			return &Paragraph{}
 		}
-		if gen == fs.gen {
+		if gen == fs.gen.Load() {
 			key.s = sh.src
 			fs.layouts.putSized(key, p, p.approxBytes()+len(key.runs))
 			return p

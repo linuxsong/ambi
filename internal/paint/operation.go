@@ -62,9 +62,8 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 	c := o.DerivedCache
 	id := o.PathID
 	if c != nil && !c.disabled && id != 0 && len(o.Path.verbs) >= c.threshold() {
-		if scale, tx, ty, ok := o.derivedDynamicEligible(); ok {
-			scaleTag := uint8(scale)
-			slot, hit := c.lookup(id, scaleTag)
+		if scale, scaleBits, tx, ty, ok := o.derivedDynamicEligible(); ok {
+			slot, hit := c.lookup(id, scaleBits)
 			if hit && slot.qual == derivedQualDisqualified {
 				c.stats.BoundsFallbacks++
 				return o.boundsUncached(growX, growY, c)
@@ -76,7 +75,7 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 				hi = Pt{slot.rawHiX + tx, slot.rawHiY + ty}
 				return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
 			}
-			return o.boundsColdAndCache(c, id, scaleTag, scale, tx, ty, growX, growY, slot)
+			return o.boundsColdAndCache(c, id, scaleBits, scale, tx, ty, growX, growY, slot)
 		}
 		c.stats.BoundsFallbacks++
 		return o.boundsUncached(growX, growY, c)
@@ -84,26 +83,26 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 	return o.boundsUncached(growX, growY, nil)
 }
 
-func (o *Operation) derivedDynamicEligible() (scale, tx, ty float64, ok bool) {
+func (o *Operation) derivedDynamicEligible() (scale float64, scaleBits uint64, tx, ty float64, ok bool) {
 	if o.ForceUncached || o.StrokeInUserSpace || len(o.ClipPolys) > 0 || !o.Transform.Finite() {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	if o.Stroke != nil {
 		if len(o.Stroke.Dash) > 0 {
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
 		outset, ok := o.Stroke.Outset()
 		if !ok || math.Abs(outset) > derivedCacheMaxCoord || !onGrid2Neg32(outset) {
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
 	} else if o.FillRule != FillNonZero {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	scale, tx, ty, ok = o.Transform.IsUniformScale()
-	if !ok || (scale != 1 && scale != 2) || !isSafeIntCoord(tx) || !isSafeIntCoord(ty) {
-		return 0, 0, 0, false
+	if !ok || !isSafeDerivedScale(scale) || !isSafeIntCoord(tx) || !isSafeIntCoord(ty) {
+		return 0, 0, 0, 0, false
 	}
-	return scale, tx, ty, true
+	return scale, math.Float64bits(scale), tx, ty, true
 }
 
 func (o *Operation) boundsUncached(growX, growY float64, c *PathDerivedCache) (lo, hi Pt, ok bool) {
@@ -148,7 +147,7 @@ func (o *Operation) boundsUncached(growX, growY float64, c *PathDerivedCache) (l
 	return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
 }
 
-func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag uint8, scale, tx, ty, growX, growY float64, existingSlot *derivedPathSlot) (lo, hi Pt, ok bool) {
+func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id, scaleBits uint64, scale, tx, ty, growX, growY float64, existingSlot *derivedPathSlot) (lo, hi Pt, ok bool) {
 	c.stats.BoundsMisses++
 	c.stats.CommandScans += uint64(len(o.Path.verbs))
 	t := o.Transform
@@ -172,7 +171,7 @@ func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag 
 			eligible = false
 			if !finite(float64(a[0])) || !finite(float64(a[1])) || !finite(float64(a[2])) ||
 				!finite(float64(a[3])) || !finite(float64(a[4])) {
-				c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+				c.recordBounds(existingSlot, id, scaleBits, derivedQualDisqualified, Pt{}, Pt{})
 				return Pt{}, Pt{}, false
 			}
 			cPt := t.Apply(float64(a[0]), float64(a[1]))
@@ -200,15 +199,15 @@ func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag 
 		a = a[n:]
 	}
 	if !(hi.X >= lo.X && hi.Y >= lo.Y) || !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) {
-		c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+		c.recordBounds(existingSlot, id, scaleBits, derivedQualDisqualified, Pt{}, Pt{})
 		return Pt{}, Pt{}, false
 	}
 	if eligible {
-		c.recordBounds(existingSlot, id, scaleTag, derivedQualOK, rawLo, rawHi)
+		c.recordBounds(existingSlot, id, scaleBits, derivedQualOK, rawLo, rawHi)
 		lo = Pt{rawLo.X + tx, rawLo.Y + ty}
 		hi = Pt{rawHi.X + tx, rawHi.Y + ty}
 	} else {
-		c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+		c.recordBounds(existingSlot, id, scaleBits, derivedQualDisqualified, Pt{}, Pt{})
 	}
 	return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
 }
@@ -480,14 +479,13 @@ func (o *Operation) keyWithDerivedCache(
 	h hasher, h0 uint64, r image.Rectangle, ox, oy float64, withPaint bool,
 	c *PathDerivedCache, id uint64,
 ) (uint64, bool) {
-	scale, tx, ty, ok := o.derivedDynamicEligible()
+	scale, scaleBits, tx, ty, ok := o.derivedDynamicEligible()
 	if !ok {
 		c.stats.KeyFallbacks++
 		c.stats.CommandScans += uint64(len(o.Path.verbs))
 		return 0, false
 	}
-	scaleTag := uint8(scale)
-	slot, hit := c.lookup(id, scaleTag)
+	slot, hit := c.lookup(id, scaleBits)
 	if hit && slot.qual == derivedQualDisqualified {
 		c.stats.KeyFallbacks++
 		c.stats.CommandScans += uint64(len(o.Path.verbs))
@@ -504,12 +502,12 @@ func (o *Operation) keyWithDerivedCache(
 		c.stats.CommandScans += uint64(len(o.Path.verbs))
 		return 0, false
 	}
-	return o.keyColdAndCache(h, h0, r, ox, oy, withPaint, c, id, scaleTag, scale, slot, hit)
+	return o.keyColdAndCache(h, h0, r, ox, oy, withPaint, c, id, scaleBits, scale, slot, hit)
 }
 
 func (o *Operation) keyColdAndCache(
 	h hasher, h0 uint64, r image.Rectangle, ox, oy float64, withPaint bool,
-	c *PathDerivedCache, id uint64, scaleTag uint8, scale float64,
+	c *PathDerivedCache, id, scaleBits uint64, scale float64,
 	existing *derivedPathSlot, hit bool,
 ) (uint64, bool) {
 	refX, refY, p0LocalX, p0LocalY, hasRef := o.firstFinitePointRef(o.Transform)
@@ -529,11 +527,11 @@ func (o *Operation) keyColdAndCache(
 	}
 	if eligible && hasRef {
 		if localRefX, localRefY, ok := computeLocalRef(p0LocalX, p0LocalY, scale); ok {
-			c.recordHash(existing, id, scaleTag, derivedQualOK, h0, uint64(h), localRefX, localRefY)
+			c.recordHash(existing, id, scaleBits, derivedQualOK, h0, uint64(h), localRefX, localRefY)
 			return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint), true
 		}
 	}
-	c.recordHash(existing, id, scaleTag, derivedQualDisqualified, 0, 0, 0, 0)
+	c.recordHash(existing, id, scaleBits, derivedQualDisqualified, 0, 0, 0, 0)
 	return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint), true
 }
 

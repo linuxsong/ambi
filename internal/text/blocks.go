@@ -101,7 +101,7 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 		b.resetEmptyLocked()
 		return
 	}
-	b.s, b.runs, b.gen = s, runs, b.fs.gen
+	b.s, b.runs, b.gen = s, runs, b.fs.gen.Load()
 	// Old paragraphs left beyond the new ones would keep their texts alive.
 	clear(b.paras)
 	b.paras = b.paras[:0]
@@ -356,7 +356,7 @@ func (b *Blocks) aggregate(k int) {
 		return
 	}
 	// A file callback may have registered fonts between paragraphs.
-	if b.gen != b.fs.gen {
+	if b.gen != b.fs.gen.Load() {
 		b.rebuildLocked(b.s, b.runs)
 		return
 	}

@@ -1303,13 +1303,14 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 		t.Fatalf("rc=2 concurrent abort = (rc=%d, aborted=%v, out=%q), want (2, false, with replay)", rcAtt, abAtt, outAtt.String())
 	}
 	sCtxTO, cancelTO := context.WithCancel(context.Background())
+	defer cancelTO()
+	scTO := &stepContext{ctx: sCtxTO, session: "to-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
 	rKeepOK.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
-		// Step times out first, then a concurrent sibling triggers schedCtx cancel.
-		time.Sleep(60 * time.Millisecond)
+		// Wait until step timeout fires, then a concurrent sibling triggers schedCtx cancel.
+		<-scTO.ctx.Done()
 		cancelTO()
 		return 1
 	}
-	scTO := &stepContext{ctx: sCtxTO, session: "to-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
 	if rcTO, noteTO, abTO := rKeepOK.runStepWithLogMode(context.Background(), sCtxTO, 20*time.Millisecond, "fuzz-explore", scTO, scTO.logDir, scTO.cleanups, outputBuffered, &lockedWriter{w: outKeepOK}); rcTO != 1 || abTO || !strings.Contains(noteTO, "timed out") {
 		t.Fatalf("timeout+abort = (rc=%d, note=%q, aborted=%v), want (1, timed out, false)", rcTO, noteTO, abTO)
 	}
@@ -1994,5 +1995,270 @@ func TestDAGManualOSesSorted(t *testing.T) {
 	want := []string{"darwin", "linux", "linux-arm64", "windows", "custom"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("sortManualOSes = %v, want %v", got, want)
+	}
+}
+
+func TestDAGStageTopologyNextLayoutCoreFuzz(t *testing.T) {
+	t.Parallel()
+	repo := initTestGitRepo(t)
+	if err := execGitCmd(repo, "branch", "base"); err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range map[string]string{
+		"core/inc.go":             "package core\n",
+		"internal/layout/tree.go": "package layout\n",
+		"internal/gpu/m_test.go":  "//go:build ambi_metrics\n\npackage gpu\n\nimport \"testing\"\n\nfunc TestM(t *testing.T) {}\n",
+	} {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := execGitCmd(repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := execGitCmd(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "next layout core and gpu metrics"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "ui")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected repo without ./ui, stat err=%v", err)
+	}
+
+	stateDir := t.TempDir()
+	steps := []string{"bench", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "gui-if-touched"}
+	cfg, err := LoadConfig(DefaultManifest(), []string{
+		"HOME=" + stateDir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
+		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_BASE=base",
+		"AMBI_TEST_STEPS=" + strings.Join(steps, " "),
+		"AMBI_TEST_MAX_PARALLEL=4",
+		"AMBI_TEST_GUI_DARWIN=echo darwin",
+		"AMBI_TEST_GUI_WINDOWS=echo windows",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.OS = "darwin"
+	r.hostMemBytes = func() uint64 { return 32 << 30 }
+	r.ProbeHost = func(h Host) (bool, string) {
+		return h == HostLocal || h == HostWindows, "linux unavailable"
+	}
+
+	const linesPerStep = 2400 // > 128 KiB each across buffered replay chunks
+	payload := func(tag string) string {
+		var b strings.Builder
+		for i := range linesPerStep {
+			fmt.Fprintf(&b, "%s-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", tag, i)
+		}
+		return b.String()
+	}
+	layoutPayload := payload("NEXT_LAYOUT")
+	fuzzPayload := payload("NEXT_FUZZ")
+	winPayload := payload("NEXT_WIN")
+
+	var (
+		mu              sync.Mutex
+		events          []string
+		active          int
+		maxActive       int
+		activeSet       = map[string]bool{}
+		benchRan        bool
+		benchActive     bool
+		benchSawActive  int
+		benchOverlapped bool
+		raceTriggered   bool
+		notifyRan       bool
+		darwinRan       bool
+		darwinSawActive []string
+		metricsArgv     []string
+		fuzzArgv        []string
+		layoutArgvs     [][]string
+		threeReady      = make(chan struct{})
+		threeOnce       sync.Once
+	)
+	enter := func(name string) {
+		mu.Lock()
+		if benchActive {
+			benchOverlapped = true
+		}
+		active++
+		activeSet[name] = true
+		if active > maxActive {
+			maxActive = active
+		}
+		if active >= 3 {
+			threeOnce.Do(func() { close(threeReady) })
+		}
+		events = append(events, "+"+name)
+		if name == "darwin" {
+			darwinRan = true
+			for k := range activeSet {
+				if k != "darwin" {
+					darwinSawActive = append(darwinSawActive, k)
+				}
+			}
+		}
+		mu.Unlock()
+	}
+	leave := func(name string) {
+		mu.Lock()
+		delete(activeSet, name)
+		active--
+		events = append(events, "-"+name)
+		mu.Unlock()
+	}
+	waitThree := func(name string) {
+		select {
+		case <-threeReady:
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s timed out waiting for 3-way parallel barrier", name)
+		}
+	}
+
+	r.RunBenchFunc = func(_, _ string, _ []string, _ string, _ io.Writer) int {
+		mu.Lock()
+		benchRan = true
+		benchActive = true
+		if active > benchSawActive {
+			benchSawActive = active
+		}
+		events = append(events, "+bench")
+		mu.Unlock()
+		mu.Lock()
+		if active > benchSawActive {
+			benchSawActive = active
+		}
+		benchActive = false
+		events = append(events, "-bench")
+		mu.Unlock()
+		return 0
+	}
+	r.ExecStep = func(_ string, extraEnv []string, w io.Writer, argv []string) int {
+		switch {
+		case filepath.Base(argv[0]) == "check.sh":
+			mu.Lock()
+			if slices.Contains(extraEnv, "RACE=1") {
+				raceTriggered = true
+			}
+			mu.Unlock()
+			enter("race-if-touched")
+			leave("race-if-touched")
+		case slices.Contains(argv, "ambi_metrics"):
+			mu.Lock()
+			metricsArgv = slices.Clone(argv)
+			mu.Unlock()
+			enter("metrics")
+			leave("metrics")
+		case filepath.Base(argv[0]) == "verify-notify.sh":
+			mu.Lock()
+			notifyRan = true
+			mu.Unlock()
+			enter("notify")
+			leave("notify")
+		case slices.Contains(argv, "ambi_layoutcheck"):
+			mu.Lock()
+			layoutArgvs = append(layoutArgvs, slices.Clone(argv))
+			mu.Unlock()
+			enter("layoutcheck")
+			waitThree("layoutcheck")
+			_, _ = io.WriteString(w, layoutPayload)
+			leave("layoutcheck")
+		case slices.Contains(argv, "./core") && slices.Contains(argv, "-v"):
+			mu.Lock()
+			fuzzArgv = slices.Clone(argv)
+			mu.Unlock()
+			enter("fuzz")
+			waitThree("fuzz")
+			_, _ = io.WriteString(w, fuzzPayload)
+			leave("fuzz")
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "windows":
+			enter("windows")
+			waitThree("windows")
+			_, _ = io.WriteString(w, winPayload)
+			leave("windows")
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			enter("darwin")
+			leave("darwin")
+		default:
+			t.Errorf("unexpected ExecStep argv: %v", argv)
+			return 1
+		}
+		return 0
+	}
+
+	rc := r.RunTier("stage")
+	s := out.String()
+	if rc != 2 {
+		t.Fatalf("rc=%d, want 2 (attention for manual linux)\n%s", rc, s)
+	}
+	if strings.Contains(s, "no base revision to compare with") {
+		t.Fatalf("expected valid git base comparison, log contained missing-base warning:\n%s", s)
+	}
+	if !strings.Contains(s, "gui: also run the real-window tests on: linux") {
+		t.Fatalf("expected gui manual linux notice in output:\n%s", s)
+	}
+	if !benchRan || benchSawActive != 0 || benchOverlapped {
+		t.Fatalf("bench exclusivity violated: ran=%v sawActive=%d overlapped=%v events=%v",
+			benchRan, benchSawActive, benchOverlapped, events)
+	}
+	if !raceTriggered || !notifyRan || !darwinRan {
+		t.Fatalf("expected all steps to execute: raceTriggered=%v notifyRan=%v darwinRan=%v events=%v",
+			raceTriggered, notifyRan, darwinRan, events)
+	}
+	if !slices.Contains(fuzzArgv, "./core") || slices.Contains(fuzzArgv, "./ui") {
+		t.Fatalf("fuzz argv = %v, want ./core without ./ui", fuzzArgv)
+	}
+	if !slices.Contains(metricsArgv, "-race") || !slices.Contains(metricsArgv, "./internal/gpu") || slices.Contains(metricsArgv, "./ui") {
+		t.Fatalf("metrics argv = %v, want -race and ./internal/gpu without ./ui", metricsArgv)
+	}
+	if len(layoutArgvs) != 1 || !slices.Contains(layoutArgvs[0], "./internal/layout") || slices.Contains(layoutArgvs[0], "./ui") {
+		t.Fatalf("layoutcheck argvs = %v, want single run on ./internal/layout without ./ui", layoutArgvs)
+	}
+	if maxActive < 3 {
+		t.Fatalf("expected maxActive >= 3 across layoutcheck/fuzz/windows, got %d; events=%v", maxActive, events)
+	}
+	if len(darwinSawActive) > 0 {
+		t.Fatalf("gui:darwin overlapped with %v; events=%v", darwinSawActive, events)
+	}
+
+	iLayout := strings.Index(s, "=== layoutcheck-if-touched\n")
+	iFuzz := strings.Index(s, "=== fuzz\n")
+	iWin := strings.Index(s, "=== gui (windows)\n")
+	if iLayout < 0 || iFuzz < 0 || iWin < 0 {
+		t.Fatalf("missing replay headers: layout=%d fuzz=%d win=%d", iLayout, iFuzz, iWin)
+	}
+	if !strings.Contains(s[iLayout:], layoutPayload) || !strings.Contains(s[iFuzz:], fuzzPayload) || !strings.Contains(s[iWin:], winPayload) {
+		t.Fatalf("buffered multi-line payloads interleaved or truncated")
+	}
+
+	sumData, err := os.ReadFile(filepath.Join(latestLogDir(t, stateDir), "summary"))
+	if err != nil {
+		t.Fatalf("read summary: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(sumData)), "\n")
+	if len(lines) != len(steps) {
+		t.Fatalf("summary lines = %d, want %d:\n%s", len(lines), len(steps), string(sumData))
+	}
+	for i, wantStep := range steps {
+		fields := strings.Fields(lines[i])
+		wantLabel := "pass"
+		if wantStep == "gui-if-touched" {
+			wantLabel = "attention"
+		}
+		if len(fields) < 2 || fields[0] != wantStep || fields[1] != wantLabel {
+			t.Fatalf("summary[%d] = %q, want step=%s label=%s\nfull summary:\n%s",
+				i, lines[i], wantStep, wantLabel, string(sumData))
+		}
 	}
 }

@@ -346,9 +346,11 @@ func (p *plat) showOwned(ctx context.Context, d comObject, explicitParent *windo
 	}
 	p.dialog = d
 	p.dialogOwner = owner
+	p.syncAccessibilityWindowStates()
 	hr := d.call(modalWindowShow, owner)
 	p.dialog = 0
 	p.dialogOwner = 0
+	p.syncAccessibilityWindowStates()
 	switch {
 	case hr == hrCancelled || p.quit.Load():
 		return ownerW, false, nil

@@ -1970,7 +1970,7 @@ echo "mock benchstat"
 	_ = shCmd.Wait()
 
 	// 4. Alloc-only run with AMBI_TEST_LOCK_WAIT=5s waits for active LOCK_EX release and succeeds (rc=2).
-	cmd2, _ := startLockHelperProcess(t, lockPath, "bench", 200*time.Millisecond)
+	helper := startControlledLockHelper(t, lockPath, "exclusive", "bench")
 	outDirWait := filepath.Join(tmp, "out-alloc-wait")
 	cfg, err := LoadConfig(DefaultManifest(), []string{
 		"HOME=" + stateDir,
@@ -1991,19 +1991,21 @@ echo "mock benchstat"
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+	out := newTriggerWriter("lock: waiting for", helper.release)
+	r, err := NewRunner(DefaultManifest(), cfg, repo, out, out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.BenchProbe = cleanProbe
 	r.lockPollInterval = 20 * time.Millisecond
-	rc := r.RunBench(repo, "HEAD", nil, outDirWait, &out)
-	_ = cmd2.Wait()
+	rc := r.RunBench(repo, "HEAD", nil, outDirWait, out)
+	if err := helper.wait(); err != nil {
+		t.Fatalf("controlled lock helper exited with error: %v", err)
+	}
 	if rc != 2 {
 		t.Fatalf("alloc-only wait rc = %d, want 2\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "lock: waiting for") {
+	if !out.Triggered() {
 		t.Fatalf("expected wait log message in output:\n%s", out.String())
 	}
 }

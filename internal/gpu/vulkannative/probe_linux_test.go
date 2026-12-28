@@ -185,21 +185,42 @@ func TestLoadVulkanErrors(t *testing.T) {
 			return 0x1000
 		})
 		missingSym = "vkCreateDebugUtilsMessengerEXT"
-		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err != nil {
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err != nil {
 			t.Fatalf("loadInstanceProcsWith(validation=false) rejected missing debug sym: %v", err)
 		}
-		if _, err := loadInstanceProcsWith(getter, 1, true, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadInstanceProcsWith(getter, 1, true, wsiInstanceExts{}, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(validation=true) err = %v, want missing %s", err, missingSym)
 		}
 		missingSym = "vkCreateXlibSurfaceKHR"
-		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err != nil {
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err != nil {
 			t.Fatalf("loadInstanceProcsWith(xlibWSI=false) rejected missing WSI sym: %v", err)
 		}
-		if _, err := loadInstanceProcsWith(getter, 1, false, true, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{wayland: true}, s); err != nil {
+			t.Fatalf("loadInstanceProcsWith(wayland-only) resolved disabled Xlib sym: %v", err)
+		}
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{xlib: true}, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(xlibWSI=true) err = %v, want missing %s", err, missingSym)
 		}
+		for _, wlSym := range []string{
+			"vkDestroySurfaceKHR",
+			"vkCreateWaylandSurfaceKHR",
+			"vkGetPhysicalDeviceWaylandPresentationSupportKHR",
+		} {
+			missingSym = wlSym
+			if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err != nil {
+				t.Fatalf("loadInstanceProcsWith(wsi=none, missing %s) err = %v", wlSym, err)
+			}
+			if wlSym != "vkDestroySurfaceKHR" {
+				if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{xlib: true}, s); err != nil {
+					t.Fatalf("loadInstanceProcsWith(xlib-only, missing %s) resolved disabled Wayland sym: %v", wlSym, err)
+				}
+			}
+			if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{wayland: true}, s); err == nil || !strings.Contains(err.Error(), wlSym) {
+				t.Fatalf("loadInstanceProcsWith(waylandWSI=true, missing %s) err = %v, want missing %s", wlSym, err, wlSym)
+			}
+		}
 		missingSym = "vkCreateDevice"
-		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadInstanceProcsWith(getter, 1, false, wsiInstanceExts{}, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(required missing) err = %v, want missing %s", err, missingSym)
 		}
 		missingSym = "vkCmdPipelineBarrier"
@@ -303,7 +324,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	probeAPI := realVKProbeAPI{loader: &vkLoader{getInstanceProcAddr: instGetter}}
 
 	missingInstSym = "vkCreateDevice"
-	if api, err := probeAPI.loadInstance(0xabc1, false, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc1, false, wsiInstanceExts{}, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing required) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 1 || destroyedInst != 0xabc1 || destroyedInstAlc != 0 {
@@ -311,7 +332,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	}
 
 	missingInstSym = "vkCreateDebugUtilsMessengerEXT"
-	if api, err := probeAPI.loadInstance(0xabc2, true, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc2, true, wsiInstanceExts{}, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing debug) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 2 || destroyedInst != 0xabc2 || destroyedInstAlc != 0 {
@@ -319,7 +340,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	}
 
 	missingInstSym = "vkDestroyInstance"
-	if api, err := probeAPI.loadInstance(0xabc3, false, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc3, false, wsiInstanceExts{}, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing destroy) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 2 {
@@ -487,56 +508,61 @@ type fakeVulkanState struct {
 	lastCollectorToken       uintptr
 
 	// WSI fake hooks and recorded observations.
-	observedInstExts       []string
-	observedDevExts        []string
-	observedWaitDstStages  []uint32
-	observedWaitSemVals    []uint64
-	observedSigSemVals     []uint64
-	observedBarriers       []vkImageMemoryBarrier
-	observedSwapchainInfos []vkSwapchainCreateInfoKHR
-	observedSubmitCBCounts []uint32
-	observedCreateDevFam   uint32
-	surfaceCaps            vkSurfaceCapabilitiesKHR
-	surfaceFormats         []vkSurfaceFormatKHR
-	surfacePresentModes    []uint32
-	surfaceSupport         map[uint32]bool
-	surfaceSupportFunc     func(phys uintptr, family uint32, surface uint64) (uint32, int32)
-	failCreateXlibSurface  int32
-	failSurfaceCaps        int32
-	failSurfaceFormats     int32
-	failSurfaceModes       int32
-	failCreateSwapchain    int32
-	createSwapchainHook    func() int32
-	failGetSwapchainImgs   int32
-	swapchainImgCount      int
-	swapchainImages        []uint64
-	failQueueWaitIdle      int32
-	queueWaitIdleHook      func() int32
-	failAcquireNextImage   int32
-	acquireNextImageHook   func(sem, fence uint64) (uint32, int32)
-	acquireImageIdx        uint32
-	failQueuePresent       int32
-	queuePresentHook       func() int32
-	waitForFencesHook      func(fence uint64) int32
-	resetFencesHook        func(fence uint64) int32
-	createFenceHook        func(h uint64) int32
-	createBinarySemHook    func(h uint64) int32
-	destroySurfaceCalls    int
-	destroySwapchainCalls  int
-	destroyFenceCalls      int
-	queueWaitIdleCalls     int
-	waitForFencesCalls     int
-	acquireCalls           int
-	presentCalls           int
-	presentModesCalls      int
-	surfaceCapsCalls       int
-	wsiBinarySems          map[uint64]bool
+	observedInstExts         []string
+	observedDevExts          []string
+	observedWaitDstStages    []uint32
+	observedWaitSemVals      []uint64
+	observedSigSemVals       []uint64
+	observedBarriers         []vkImageMemoryBarrier
+	observedSwapchainInfos   []vkSwapchainCreateInfoKHR
+	observedSubmitCBCounts   []uint32
+	observedCreateDevFam     uint32
+	surfaceCaps              vkSurfaceCapabilitiesKHR
+	surfaceFormats           []vkSurfaceFormatKHR
+	surfacePresentModes      []uint32
+	surfaceSupport           map[uint32]bool
+	surfaceSupportFunc       func(phys uintptr, family uint32, surface uint64) (uint32, int32)
+	waylandPresSupportFunc   func(phys uintptr, family uint32, display uintptr) uint32
+	waylandPresSupportCalls  int
+	failCreateXlibSurface    int32
+	failCreateWaylandSurface int32
+	createWaylandSurfCalls   int
+	failSurfaceCaps          int32
+	failSurfaceFormats       int32
+	failSurfaceModes         int32
+	failCreateSwapchain      int32
+	createSwapchainHook      func() int32
+	failGetSwapchainImgs     int32
+	swapchainImgCount        int
+	swapchainImages          []uint64
+	failQueueWaitIdle        int32
+	queueWaitIdleHook        func() int32
+	failAcquireNextImage     int32
+	acquireNextImageHook     func(sem, fence uint64) (uint32, int32)
+	acquireImageIdx          uint32
+	failQueuePresent         int32
+	queuePresentHook         func() int32
+	waitForFencesHook        func(fence uint64) int32
+	resetFencesHook          func(fence uint64) int32
+	createFenceHook          func(h uint64) int32
+	createBinarySemHook      func(h uint64) int32
+	destroySurfaceCalls      int
+	destroySwapchainCalls    int
+	destroyFenceCalls        int
+	queueWaitIdleCalls       int
+	waitForFencesCalls       int
+	acquireCalls             int
+	presentCalls             int
+	presentModesCalls        int
+	surfaceCapsCalls         int
+	wsiBinarySems            map[uint64]bool
 }
 
 type fakePhysDevice struct {
 	handle            uintptr
 	name              string
 	apiVersion        uint32
+	driverID          uint32
 	timelineSemaphore bool
 	queueFlags        uint32
 	queueFamilyFlags  []uint32
@@ -761,7 +787,7 @@ func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr ui
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) loadInstance(instance uintptr, _, _ bool, _ *vkABIScratch) (vkInstanceAPI, error) {
+func (f *fakeVulkanState) loadInstance(instance uintptr, _ bool, _ wsiInstanceExts, _ *vkABIScratch) (vkInstanceAPI, error) {
 	if f.failLoadInstance != nil {
 		f.destroyInstance(instance)
 		return nil, f.failLoadInstance
@@ -843,6 +869,8 @@ func (f *fakeVulkanState) getPhysicalDeviceProperties2(phys, props2Addr uintptr)
 		drv := (*vkPhysicalDeviceDriverProperties)(addrToUnsafePtr(p2.pNext))
 		if f.driverIDZero {
 			drv.driverID = 0
+		} else if d.driverID != 0 {
+			drv.driverID = d.driverID
 		} else {
 			drv.driverID = vkDriverIDMesaLLVMpipe
 		}
@@ -1500,6 +1528,24 @@ func (f *fakeVulkanState) createXlibSurfaceKHR(_, _, outSurfaceAddr uintptr) int
 	}
 	*(*uint64)(addrToUnsafePtr(outSurfaceAddr)) = f.nextObjHandle()
 	return vkSuccess
+}
+
+func (f *fakeVulkanState) createWaylandSurfaceKHR(_, _, outSurfaceAddr uintptr) int32 {
+	f.createWaylandSurfCalls++
+	f.appendEvent("createWaylandSurfaceKHR")
+	if f.failCreateWaylandSurface != 0 {
+		return f.failCreateWaylandSurface
+	}
+	*(*uint64)(addrToUnsafePtr(outSurfaceAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) getPhysicalDeviceWaylandPresentationSupportKHR(phys uintptr, queueFamily uint32, display uintptr) uint32 {
+	f.waylandPresSupportCalls++
+	if f.waylandPresSupportFunc != nil {
+		return f.waylandPresSupportFunc(phys, queueFamily, display)
+	}
+	return vkTrue
 }
 
 func (f *fakeVulkanState) queueWaitIdle(_ uintptr) int32 {

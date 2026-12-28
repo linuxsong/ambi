@@ -4,6 +4,10 @@
 #include <X11/Xlib.h>
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
+#if defined(__has_include) && __has_include(<wayland-client.h>)
+#include <wayland-client.h>
+#define VK_USE_PLATFORM_WAYLAND_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 #ifndef VK_USE_PLATFORM_XLIB_KHR
@@ -19,6 +23,22 @@ typedef struct VkXlibSurfaceCreateInfoKHR {
 } VkXlibSurfaceCreateInfoKHR;
 #ifndef VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR
 #define VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR 1000004000
+#endif
+#endif
+
+#ifndef VK_USE_PLATFORM_WAYLAND_KHR
+struct wl_display;
+struct wl_surface;
+typedef VkFlags VkWaylandSurfaceCreateFlagsKHR;
+typedef struct VkWaylandSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void *pNext;
+    VkWaylandSurfaceCreateFlagsKHR flags;
+    struct wl_display *display;
+    struct wl_surface *surface;
+} VkWaylandSurfaceCreateInfoKHR;
+#ifndef VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR
+#define VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR 1000006000
 #endif
 #endif
 
@@ -118,6 +138,7 @@ static const AbiStructLayout kLayouts[] = {
     LAYOUT(VkImageCopy),
     LAYOUT(VkViewport),
     LAYOUT(VkXlibSurfaceCreateInfoKHR),
+    LAYOUT(VkWaylandSurfaceCreateInfoKHR),
     LAYOUT(VkSurfaceCapabilitiesKHR),
     LAYOUT(VkSurfaceFormatKHR),
     LAYOUT(VkSwapchainCreateInfoKHR),
@@ -666,6 +687,12 @@ static const AbiFieldOffset kOffsets[] = {
     FIELD(VkXlibSurfaceCreateInfoKHR, dpy),
     FIELD(VkXlibSurfaceCreateInfoKHR, window),
 
+    FIELD(VkWaylandSurfaceCreateInfoKHR, sType),
+    FIELD(VkWaylandSurfaceCreateInfoKHR, pNext),
+    FIELD(VkWaylandSurfaceCreateInfoKHR, flags),
+    FIELD(VkWaylandSurfaceCreateInfoKHR, display),
+    FIELD(VkWaylandSurfaceCreateInfoKHR, surface),
+
     FIELD(VkSurfaceCapabilitiesKHR, minImageCount),
     FIELD(VkSurfaceCapabilitiesKHR, maxImageCount),
     FIELD(VkSurfaceCapabilitiesKHR, currentExtent),
@@ -858,10 +885,14 @@ static const AbiConstant kConstants[] = {
     { "VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR", VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR },
     { "VK_STRUCTURE_TYPE_PRESENT_INFO_KHR", VK_STRUCTURE_TYPE_PRESENT_INFO_KHR },
     { "VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR", VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR },
+    { "VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR", VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR },
     { "VK_IMAGE_LAYOUT_PRESENT_SRC_KHR", VK_IMAGE_LAYOUT_PRESENT_SRC_KHR },
     { "VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT },
     { "VK_COLOR_SPACE_SRGB_NONLINEAR_KHR", VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    { "VK_PRESENT_MODE_IMMEDIATE_KHR", VK_PRESENT_MODE_IMMEDIATE_KHR },
+    { "VK_PRESENT_MODE_MAILBOX_KHR", VK_PRESENT_MODE_MAILBOX_KHR },
     { "VK_PRESENT_MODE_FIFO_KHR", VK_PRESENT_MODE_FIFO_KHR },
+    { "VK_PRESENT_MODE_FIFO_RELAXED_KHR", VK_PRESENT_MODE_FIFO_RELAXED_KHR },
     { "VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR", VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR },
     { "VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR", VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR },
     { "VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR", VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR },

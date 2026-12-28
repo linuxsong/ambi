@@ -81,6 +81,8 @@ var (
 	cfUUIDCreateString               func(alloc, uuid uintptr) uintptr
 	cfReleaseDisplay                 func(cf uintptr)
 	cgDisplayCreateUUIDFromDisplayID func(displayID uint32) uintptr
+	cgColorSpaceCreateWithName       func(name uintptr) uintptr
+	cgColorSpaceRelease              func(cs uintptr)
 
 	nsAccessibilityPostNotification             func(element, name objc.ID)
 	nsAccessibilityPostNotificationWithUserInfo func(element, name, userInfo objc.ID)
@@ -89,6 +91,7 @@ var (
 
 	kCFRunLoopDefaultMode                            uintptr // CFStringRef
 	kCFRunLoopCommonModes                            uintptr // CFStringRef
+	kCGColorSpaceSRGB                                uintptr // CFStringRef
 	nsRunLoopCommonModes                             objc.ID // NSString*
 	nsPasteboardTypeString                           objc.ID // NSString*
 	nsPasteboardTypeHTML                             objc.ID // NSString*
@@ -179,6 +182,10 @@ func doLoadRuntime() error {
 	if err != nil {
 		return err
 	}
+	cg, err := open(pathCG)
+	if err != nil {
+		return err
+	}
 	quartzCore, err := open(pathQuartzCore)
 	if err != nil {
 		return err
@@ -249,12 +256,12 @@ func doLoadRuntime() error {
 		}
 	}
 	if cgDisplayCreateUUIDFromDisplayID == nil {
-		if cg, err := purego.Dlopen(pathCG, purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
-			if sym, err := purego.Dlsym(cg, "CGDisplayCreateUUIDFromDisplayID"); err == nil {
-				purego.RegisterFunc(&cgDisplayCreateUUIDFromDisplayID, sym)
-			}
+		if sym, err := purego.Dlsym(cg, "CGDisplayCreateUUIDFromDisplayID"); err == nil {
+			purego.RegisterFunc(&cgDisplayCreateUUIDFromDisplayID, sym)
 		}
 	}
+	purego.RegisterLibFunc(&cgColorSpaceCreateWithName, cg, "CGColorSpaceCreateWithName")
+	purego.RegisterLibFunc(&cgColorSpaceRelease, cg, "CGColorSpaceRelease")
 	if err := bindDatePreferences(cf); err != nil {
 		return err
 	}
@@ -266,6 +273,9 @@ func doLoadRuntime() error {
 		return err
 	}
 	if kCFRunLoopCommonModes, err = loadPointer(cf, "kCFRunLoopCommonModes"); err != nil {
+		return err
+	}
+	if kCGColorSpaceSRGB, err = loadPointer(cg, "kCGColorSpaceSRGB"); err != nil {
 		return err
 	}
 	p, err := loadPointer(foundation, "NSRunLoopCommonModes")

@@ -18,6 +18,7 @@ const (
 	subEditableText
 	subEditableSelection
 	subCanvas
+	subPostLayout
 )
 
 type nodeSubscriber struct {
@@ -76,6 +77,12 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		flag := subDirtyCanvasCheck
 		if dirty {
 			flag = dirtyPaint
+		}
+		s.tree.markDirty(target, flag)
+	case subPostLayout:
+		flag := subDirtyPostLayout
+		if dirty {
+			flag = dirtyPostLayout
 		}
 		s.tree.markDirty(target, flag)
 	default:
@@ -702,6 +709,7 @@ type treeStore struct {
 	globalKeys               map[scopedGlobalKey]NodeID
 	overlays                 []NodeID
 	overlayHostCount         int
+	layoutBuilderCount       int
 	nextOverlayOpenSeq       uint64
 	activeModalID            NodeID
 	refs                     map[*Ref]NodeID
@@ -963,6 +971,16 @@ func outermostOverlay(n *RenderNode) *RenderNode {
 	return top
 }
 
+func outermostDeferredBuildHost(n *RenderNode) *RenderNode {
+	var top *RenderNode
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() || (cur != n && cur.isLayoutBuilder()) {
+			top = cur
+		}
+	}
+	return top
+}
+
 func nodeDomainOverlayID(n *RenderNode) NodeID {
 	if n == nil {
 		return 0
@@ -1173,8 +1191,8 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if n == nil || flags == 0 || n.flags&flagDead != 0 {
 		return
 	}
-	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
-	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics | dirtyPostLayout
+	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary | dirtyPostLayout | subDirtyPostLayout
 	if flags&logicalDirtyFlags != 0 {
 		t.fullDirtySeq++
 	}
@@ -1257,6 +1275,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	if flags&subDirtyCanvasCheck != 0 {
 		bubble |= subDirtyCanvasCheck
 	}
+	if flags&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+		bubble |= subDirtyPostLayout
+	}
 	return bubble
 }
 
@@ -1294,7 +1315,11 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 		}
 		if target := t.arena.resolve(s.nodeID); target != nil && isDescendantOrSelf(target, ancestor) {
 			s.state = computedDirty
-			t.markDirty(target, dirtyReconcile)
+			if s.kind == subPostLayout {
+				t.markDirty(target, dirtyPostLayout)
+			} else {
+				t.markDirty(target, dirtyReconcile)
+			}
 		}
 	case *effectNode:
 		if s == nil || !s.activated || s.disposed || s.running {
@@ -1648,6 +1673,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	if n.kind == kindOverflowRow {
 		t.removeOverflowRowID(n.id)
 	}
+	if n.kind == kindLayoutBuilder {
+		t.layoutBuilderCount--
+	}
 	if c := n.cold; c != nil {
 		if c.text != nil {
 			c.text.rich = nil
@@ -1716,6 +1744,10 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		c.overflow = nil
 		if c.observer != nil {
 			retireNodeObserver(t, n)
+		}
+		if c.layoutBuilder != nil {
+			c.layoutBuilder.buildFn = nil
+			c.layoutBuilder = nil
 		}
 	}
 	delete(t.sem.cache, n.id)

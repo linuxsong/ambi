@@ -26,6 +26,8 @@ const (
 	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
 	subDirtySemantics                          // Phase 4b: descendant needs semantics export
 	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
+	dirtyPostLayout                            // Phase 3b: LayoutBuilder needs post-layout rebuild
+	subDirtyPostLayout                         // Phase 3b: descendant LayoutBuilder needs post-layout work
 )
 
 type inheritedDirtyMask uint16
@@ -73,6 +75,7 @@ const (
 	kindCanvas
 	kindOverflowRow
 	kindTextLink
+	kindLayoutBuilder
 )
 
 func kindTagName(k nodeKind) string {
@@ -99,6 +102,8 @@ func kindTagName(k nodeKind) string {
 		return "overflow-row"
 	case kindTextLink:
 		return "link"
+	case kindLayoutBuilder:
+		return "layout-builder"
 	default:
 		return "node"
 	}
@@ -285,6 +290,20 @@ type nodeCold struct {
 
 	// Geometry and viewport visibility observer declarations and delivery state (nil when unobserved).
 	observer *observerCold
+
+	// LayoutBuilder post-layout constraint builder state (nil for non-LayoutBuilder nodes).
+	layoutBuilder *layoutBuilderCold
+}
+
+func (n *RenderNode) layoutBuilderCold() *layoutBuilderCold {
+	if n == nil || n.cold == nil {
+		return nil
+	}
+	return n.cold.layoutBuilder
+}
+
+func (n *RenderNode) isLayoutBuilder() bool {
+	return n != nil && n.kind == kindLayoutBuilder
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {

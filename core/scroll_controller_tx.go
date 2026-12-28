@@ -61,7 +61,7 @@ func (t *treeStore) commitScrollControllers(next map[*ScrollController]NodeID) {
 }
 
 func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.layoutBuilderCount == 0 {
 		t.commitScrollControllers(st.seenScrollControllers)
 		return
 	}
@@ -75,7 +75,7 @@ func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		if outer := outermostOverlay(n); outer != nil {
+		if outer := outermostDeferredBuildHost(n); outer != nil {
 			if _, active := st.activeNodes[outer.id]; active {
 				merged[c] = id
 			}
@@ -203,7 +203,7 @@ func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *
 	}
 	if id, ok := p.tree.scrollControllers[c]; ok {
 		if n := p.tree.arena.resolve(id); n != nil && nodeScrollController(n) == c {
-			if st != nil && st.phase1ScrollPending && enclosingOverlayID(n) == 0 {
+			if st != nil && st.phase1ScrollPending && outermostDeferredBuildHost(n) == nil {
 				return 0
 			}
 			return id
@@ -237,7 +237,7 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 	}
 	if id, ok := p.tree.refs[r]; ok {
 		if n := p.tree.arena.resolve(id); n != nil && nodeRef(n) == r {
-			if st != nil && st.phase1RefsPending && enclosingOverlayID(n) == 0 {
+			if st != nil && st.phase1RefsPending && outermostDeferredBuildHost(n) == nil {
 				return 0
 			}
 			return id

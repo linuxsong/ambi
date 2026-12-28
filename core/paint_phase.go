@@ -55,6 +55,7 @@ type framePipeline struct {
 	dirtyScrollPrev         []NodeID
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
+	lbScratch               lbFrameScratch
 	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
 	render                  renderBridge
@@ -92,6 +93,8 @@ type framePipeline struct {
 	producingFrame          bool
 	layoutResetInPaint      bool
 	frameRecoveryRounds     uint8
+	frameEpoch              uint64
+	mainLBLimitEpoch        uint64
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {

@@ -249,6 +249,13 @@ const (
 	sGridBits     = sGridColumns | sGridRows | sGridColumn | sGridRow | sGridColumnSpan | sGridRowSpan |
 		sJustifyItems | sJustifySelf | sGridAutoRows | sGridAutoFlow | sGridAutoColumns
 	layoutRareBits = sLogicalEdges | sGridBits
+
+	// LayoutBuilder defaults to layout.DisplayGrid unless explicit container
+	// layout-mode overrides are set; the 5 Grid child-placement bits on set[1]
+	// (GridColumn, GridRow, GridColumnSpan, GridRowSpan, JustifySelf) do NOT
+	// disable the default Grid container mode.
+	lbLayoutOverrideSet0 = sDirection | sWrap | sAlignItems | sAlignContent | sJustify
+	lbLayoutOverrideSet1 = sGridBits &^ (sGridColumn | sGridRow | sGridColumnSpan | sGridRowSpan | sJustifySelf)
 )
 
 const (

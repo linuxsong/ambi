@@ -258,6 +258,10 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+	lbScopeIters             map[NodeID]uint8
+	lbBlocked                map[NodeID]BoxConstraints
+	lbUnfrozen               map[NodeID]struct{}
+	lbNodeRounds             map[NodeID]uint8
 }
 
 func (st *presentRestartState) recordRelocatedOverlay(t *treeStore, id NodeID) {
@@ -405,7 +409,7 @@ func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestar
 	if st == nil {
 		return
 	}
-	if st.needLiveRefCommit {
+	if st.needLiveRefCommit || (st.phase1RefsPending && p.tree.layoutBuilderCount > 0) {
 		p.tree.commitLiveRefs(root)
 	} else if st.phase1RefsPending {
 		p.tree.commitRefs(st.phase1Refs)
@@ -419,7 +423,7 @@ func (p *framePipeline) commitFinalFrameTextHosts(root *RenderNode, st *presentR
 	if st == nil {
 		return
 	}
-	if st.needLiveTextCommit {
+	if st.needLiveTextCommit || (st.phase1TextPending && p.tree.layoutBuilderCount > 0) {
 		p.tree.commitLiveTextFieldHosts(root)
 	} else if st.phase1TextPending {
 		p.tree.commitTextFieldHosts(st.phase1TextStates)
@@ -433,7 +437,7 @@ func (p *framePipeline) commitFinalFrameScrollControllers(root *RenderNode, st *
 	if st == nil {
 		return
 	}
-	if st.needLiveScrollCtrlCommit {
+	if st.needLiveScrollCtrlCommit || (st.phase1ScrollPending && p.tree.layoutBuilderCount > 0) {
 		p.tree.commitLiveScrollControllers(root)
 	} else if st.phase1ScrollPending {
 		p.tree.commitScrollControllers(st.phase1ScrollControllers)

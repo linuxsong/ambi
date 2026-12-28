@@ -191,6 +191,9 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	} else {
 		childCtx = inheritFromCleanNode(n, childCtx)
 	}
+	if n.isLayoutBuilder() {
+		p.syncLayoutBuilderStyleCtx(n, childCtx)
+	}
 	if childInh != 0 {
 		n.addInhDirtyMask(childInh)
 	}

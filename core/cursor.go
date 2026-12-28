@@ -251,7 +251,8 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 	}
 	const cursorMainDirtyMask = dirtyReconcile | subDirtyReconcile |
 		dirtyLayout | subDirtyLayout |
-		dirtySummary | subDirtySummary
+		dirtySummary | subDirtySummary |
+		dirtyPostLayout | subDirtyPostLayout
 	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask() != 0 {
 		return true
 	}

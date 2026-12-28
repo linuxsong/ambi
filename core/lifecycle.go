@@ -16,7 +16,8 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyPaint | subDirtyPaint |
 	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
-	subDirtyOverlay | subDirtyCanvasCheck
+	subDirtyOverlay | subDirtyCanvasCheck |
+	dirtyPostLayout | subDirtyPostLayout
 
 type lifecycleHub struct {
 	unmountSlots        []*componentSlot
@@ -63,6 +64,7 @@ func (p *framePipeline) prepareFrameRecoveryState() {
 		return
 	}
 	p.frameRecoveryRounds = 0
+	p.frameEpoch++
 }
 
 func (p *framePipeline) stageUnmountNodes(nodes []*RenderNode) {

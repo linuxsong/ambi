@@ -539,7 +539,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	t := p.tree
 	r := &w.input
 	root := t.rootNode()
-	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary | dirtyPostLayout
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		t.editableNeedsResolve ||
@@ -555,6 +555,11 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	}
 	if root != nil && root.dirty&subDirtyReconcile != 0 {
 		if resolveCheckOnlyDirtySubtree(t, root) {
+			return true
+		}
+	}
+	if root != nil && root.dirty&subDirtyPostLayout != 0 {
+		if resolvePostLayoutLogicalWork(t, root) {
 			return true
 		}
 	}

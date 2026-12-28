@@ -16,7 +16,11 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 		return
 	}
 	scale = normalizeScale(scale)
-	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale {
+	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout|dirtyPostLayout|subDirtyPostLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale {
+		return
+	}
+	if p.tree.layoutBuilderCount > 0 {
+		p.runMainLayoutWithBuildersTx(root, width, height, scale, tx)
 		return
 	}
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
@@ -260,6 +264,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	rs, _ := n.effectiveResolvedStyle()
 	styleHidden := n.flags&flagStyleHidden != 0
 	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), styleHidden)
+	if n.kind == kindLayoutBuilder && !styleHidden && (rs == nil || (rs.set[0]&lbLayoutOverrideSet0 == 0 && rs.set[1]&lbLayoutOverrideSet1 == 0)) {
+		ls.Display = layout.DisplayGrid
+	}
 	if !styleHidden {
 		ls.ToolbarItemKind = tbKind
 		ls.ToolbarPriority = tbPrio
@@ -291,6 +298,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 		}
 	} else {
 		p.tree.layout.SetStyle(n.layoutID, ls)
+	}
+	if n.kind == kindLayoutBuilder {
+		p.tree.layout.ObserveConstraints(n.layoutID, true)
 	}
 	if n.kind == kindText || n.kind == kindEditableText {
 		return n.layoutID
@@ -644,7 +654,7 @@ func clearLayoutDirty(n *RenderNode) {
 	if n.skipMainLayer() {
 		return
 	}
-	n.dirty &^= dirtyLayout | subDirtyLayout
+	n.dirty &^= dirtyLayout | subDirtyLayout | dirtyPostLayout | subDirtyPostLayout
 	for _, ch := range n.children {
 		clearLayoutDirty(ch)
 	}

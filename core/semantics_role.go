@@ -315,7 +315,7 @@ func defaultSemanticRole(kind nodeKind) SemanticRole {
 		return RoleLink
 	case kindEditableText:
 		return RoleTextField
-	case kindDiv, kindOverflowRow, kindComponent, kindFunc, kindScrollView, kindCanvas:
+	case kindDiv, kindOverflowRow, kindComponent, kindFunc, kindScrollView, kindCanvas, kindLayoutBuilder:
 		return RoleGroup
 	case kindErrorBoundary, kindOverlay:
 		return RoleNone

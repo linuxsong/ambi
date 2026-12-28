@@ -34,6 +34,9 @@ type phase1State struct {
 	pendingMount             []*RenderNode
 	pendingUnmount           []*RenderNode
 	cascadeDepth             uint8
+	deferGlobalKeyCommits    bool
+	stagedGKUpserts          map[scopedGlobalKey]NodeID
+	stagedGKDeletes          map[scopedGlobalKey]NodeID
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -69,6 +72,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	}
 	if kind == kindOverflowRow {
 		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
+	}
+	if kind == kindLayoutBuilder {
+		st.tree.layoutBuilderCount++
 	}
 	st.claimNode(n)
 	return n
@@ -322,7 +328,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 }
 
 func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.layoutBuilderCount == 0 {
 		t.commitTextFieldHosts(st.seenTextStates)
 		return
 	}
@@ -336,7 +342,7 @@ func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		if outer := outermostOverlay(n); outer != nil {
+		if outer := outermostDeferredBuildHost(n); outer != nil {
 			if _, active := st.activeNodes[outer.id]; active {
 				merged[s] = entry.nodeID
 			}
@@ -346,7 +352,7 @@ func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
 }
 
 func (t *treeStore) commitPhase1Refs(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.layoutBuilderCount == 0 {
 		t.commitRefs(st.seenRefs)
 		return
 	}
@@ -360,8 +366,8 @@ func (t *treeStore) commitPhase1Refs(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		// Use outermost overlay host membership in st.activeNodes (flagDead is not set yet).
-		if outer := outermostOverlay(n); outer != nil {
+		// Use outermost deferred host membership in st.activeNodes (flagDead is not set yet).
+		if outer := outermostDeferredBuildHost(n); outer != nil {
 			if _, active := st.activeNodes[outer.id]; active {
 				merged[r] = id
 			}
@@ -460,9 +466,7 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 		}
 		if u.cold != nil && u.cold.globalKey.Valid() {
 			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(u), key: u.cold.globalKey}
-			if t.globalKeys[sgk] == u.id {
-				delete(t.globalKeys, sgk)
-			}
+			t.stageOrDeleteGlobalKey(st, sgk, u.id)
 		}
 		st.pendingUnmount = append(st.pendingUnmount, u)
 	}
@@ -477,7 +481,7 @@ func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath 
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() {
+	if n.isOverlayHost() || n.isLayoutBuilder() {
 		return
 	}
 	if n.kind == kindErrorBoundary {
@@ -514,7 +518,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() {
+	if n.isOverlayHost() || n.isLayoutBuilder() {
 		return
 	}
 	childCx := childCxForNode(parentCx, n)
@@ -999,6 +1003,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindOverlay)
 		}
 		return t.reconcileOverlay(st, v, rc)
+	case *LayoutBuilderElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindLayoutBuilder)
+		}
+		return t.reconcileLayoutBuilder(st, v, rc)
 	case mountedElement:
 		k, hasKey, gk, id, scopeID := v.mountedMeta()
 		rc.meta = mergeElemMeta(rc.meta, k, hasKey, gk, id, scopeID)
@@ -1036,7 +1046,7 @@ func (t *treeStore) matchCandidate(
 			panic(errDuplicateGlobalKey)
 		}
 		sgk := scopedGlobalKey{overlayID: enclosingOverlayID(rc.parent), key: rc.meta.globalKey}
-		if id, ok := t.globalKeys[sgk]; ok {
+		if id, ok := t.lookupGlobalKey(st, sgk); ok {
 			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
@@ -1247,13 +1257,11 @@ func (t *treeStore) applyNodeCommon(
 	domID := enclosingOverlayID(rc.parent)
 	if oldGK.Valid() && oldGK != rc.meta.globalKey {
 		oldSGK := scopedGlobalKey{overlayID: domID, key: oldGK}
-		if t.globalKeys[oldSGK] == n.id {
-			delete(t.globalKeys, oldSGK)
-		}
+		t.stageOrDeleteGlobalKey(st, oldSGK, n.id)
 	}
 	if rc.meta.globalKey.Valid() {
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		t.globalKeys[scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}] = n.id
+		t.stageOrWriteGlobalKey(st, scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}, n.id)
 	}
 	st.claimNode(n)
 	n.parentPtr = rc.parent
@@ -1263,6 +1271,9 @@ func (t *treeStore) applyNodeCommon(
 		flags := dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
 		if n.dirty&subDirtyOverlay != 0 {
 			flags |= subDirtyOverlay
+		}
+		if n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+			flags |= n.dirty & (dirtyPostLayout | subDirtyPostLayout)
 		}
 		t.markDirty(n, flags)
 		t.ids.dirty = true

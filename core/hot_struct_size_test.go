@@ -75,8 +75,8 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 		t.Skip("64-bit struct size assertions only")
 	}
 	size := unsafe.Sizeof(RenderNode{})
-	if size > 176 {
-		t.Fatalf("sizeof(RenderNode) = %d, want <= 176 (ADR-127 cap 256)", size)
+	if size != 168 {
+		t.Fatalf("sizeof(RenderNode) = %d, want 168 (ADR-127 cap 256)", size)
 	}
 	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
 	if ptrData != 32 {

@@ -105,6 +105,65 @@ func isTabStop(t *treeStore, n *RenderNode) bool {
 	return canReceiveFocus(t, n)
 }
 
+func isNodeFKAExempt(n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == kindEditableText {
+		return true
+	}
+	switch exportSemanticRole(n) {
+	case RoleTextField, RoleSearchBox, RoleComboBox, RoleSpinButton,
+		RoleDateField, RoleTimeField, RoleDateRangeField, RoleWebView,
+		RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid,
+		RoleListItem, RoleRow, RoleOption, RoleTreeItem, RoleGridCell, RoleCell:
+		return true
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleSlider,
+		RoleLink, RoleColorWell, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		return false
+	default:
+	}
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		switch exportSemanticRole(cur) {
+		case RoleTabList, RoleToolbar, RoleRadioGroup, RoleMenu, RoleMenuBar:
+			return false
+		case RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func isTabStopEligibleForFKA(t *treeStore, n *RenderNode) bool {
+	if t == nil || n == nil {
+		return false
+	}
+	if t.app == nil || t.app.effectiveFullKeyboardAccess() {
+		return true
+	}
+	return isNodeFKAExempt(n)
+}
+
+func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
+	if t == nil {
+		return dst
+	}
+	stops := collectAllTabStops(t, t.rootNode(), dst)
+	if t.app == nil || t.app.effectiveFullKeyboardAccess() {
+		return stops
+	}
+	outLen := 0
+	for _, stopID := range stops {
+		if isNodeFKAExempt(t.arena.resolve(stopID)) {
+			stops[outLen] = stopID
+			outLen++
+		}
+	}
+	return stops[:outLen]
+}
+
 type overlayTabPlanEntry struct {
 	ovID                   NodeID
 	ovNode                 *RenderNode

@@ -7,11 +7,10 @@ import (
 )
 
 const (
-	doubleClickMaxInterval = 500 * time.Millisecond
-	doubleClickMaxDistSq   = 16.0
-	eventCxStackCap        = 8
-	eventEnvStackCap       = 8
-	nodeChainStackCap      = 16
+	doubleClickMaxDistSq = 16.0
+	eventCxStackCap      = 8
+	eventEnvStackCap     = 8
+	nodeChainStackCap    = 16
 )
 
 type retirementDelivery uint8
@@ -1144,7 +1143,7 @@ func (r *inputRouter) resolveDownClicks(ev PointerEvent, clickTarget NodeID) int
 		return 1
 	}
 	dt := r.eventNow().Sub(prev.at)
-	if dt < 0 || dt > doubleClickMaxInterval || distSq(ev.Position, prev.pos) > doubleClickMaxDistSq {
+	if dt < 0 || dt > r.win.doubleClickInterval() || distSq(ev.Position, prev.pos) > doubleClickMaxDistSq {
 		return 1
 	}
 	return prev.count + 1
@@ -1167,7 +1166,7 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 	sess := &r.pointers[sessIdx]
 	sess.lastPos = ev.Position
 	sess.hasLastPos = true
-	sess.secondary.cancelPendingBeyondThreshold(ev.Position, defaultDragThresholdSq)
+	sess.secondary.cancelPendingBeyondThreshold(ev.Position, r.win.dragThresholdSq())
 	ev.Primary = sess.primary
 	outButtons := visibleButtons(sess)
 	ev.Buttons = outButtons
@@ -1636,7 +1635,7 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 	r.activeButton = ev.Button
 	handled := r.dispatchChainPointer(chain, ev, -1)
 	r.tryDeliverDragEnd(&drag, ev)
-	if hadPending && !handled && !r.dispatchRevoked() && distSq(sec.startPos, ev.Position) < defaultDragThresholdSq {
+	if hadPending && !handled && !r.dispatchRevoked() && distSq(sec.startPos, ev.Position) < r.win.dragThresholdSq() {
 		if r.dispatchPendingContextMenuOnUp(sec, ev) {
 			press.clickEligible = false
 		}

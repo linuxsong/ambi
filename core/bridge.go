@@ -777,6 +777,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 
 	a.offscreenRasterFactory = nil
 	firstPanic = mergePanic(firstPanic, a.abortSystemServicesOnClose())
+	firstPanic = mergePanic(firstPanic, callRecover(a.closeSystemEnvOnClose))
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))

@@ -1323,7 +1323,7 @@ func (hc *headlessCore) FocusOrder() []uint64 {
 		return nil
 	}
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
+	stops := collectEligibleTabStops(t, buf[:0])
 	if len(stops) == 0 {
 		return nil
 	}

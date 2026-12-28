@@ -364,28 +364,50 @@ func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) 
 	if len(stops) == 0 {
 		return
 	}
-	idx := indexOfNodeID(stops, focusedID)
-	if idx < 0 {
-		if owner := rovingTabOwner(t.arena.resolve(focusedID)); owner != nil {
-			for i, id := range stops {
-				if isSameLayerDescendantOrSelf(t.arena.resolve(id), owner) {
-					idx = i
-					break
-				}
-			}
-		}
-	}
-	nextIdx := 0
-	if idx < 0 {
-		if reverse {
-			nextIdx = len(stops) - 1
-		}
-	} else if reverse {
-		nextIdx = (idx - 1 + len(stops)) % len(stops)
-	} else {
-		nextIdx = (idx + 1) % len(stops)
+	idx := findFocusedTabStopIndex(t, stops, focusedID)
+	nextIdx := pickNextTabStopIndex(t, stops, idx, reverse)
+	if nextIdx < 0 {
+		return
 	}
 	w.requestFocusNode(stops[nextIdx])
+}
+
+func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {
+	idx := indexOfNodeID(stops, focusedID)
+	if idx >= 0 {
+		return idx
+	}
+	owner := rovingTabOwner(t.arena.resolve(focusedID))
+	if owner == nil {
+		return -1
+	}
+	for pos, stopID := range stops {
+		if isSameLayerDescendantOrSelf(t.arena.resolve(stopID), owner) {
+			return pos
+		}
+	}
+	return -1
+}
+
+func pickNextTabStopIndex(t *treeStore, stops []NodeID, idx int, reverse bool) int {
+	count := len(stops)
+	delta := 1
+	start := 0
+	if reverse {
+		delta = -1
+		start = count - 1
+	}
+	if idx >= 0 {
+		start = (idx + delta + count) % count
+	}
+	cand := start
+	for range count {
+		if isTabStopEligibleForFKA(t, t.arena.resolve(stops[cand])) {
+			return cand
+		}
+		cand = (cand + delta + count) % count
+	}
+	return -1
 }
 
 func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev KeyEvent) bool {

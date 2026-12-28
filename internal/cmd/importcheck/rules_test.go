@@ -958,7 +958,31 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/widgets"}},
 			wantFail: true,
-			wantSub:  "theme may only import stdlib, core and theme packages",
+			wantSub:  "theme may only import stdlib, core, internal/themecalc and theme packages",
+		},
+		{
+			name: "p1_2_theme_allows_internal_themecalc",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{"math", modPrefix + "/core", modPrefix + "/internal/themecalc"}},
+		},
+		{
+			name:     "p1_2_theme_rejects_other_internal_pkg",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "theme may only import internal/themecalc among ambi internals",
+		},
+		{
+			name:     "p1_2_themecalc_rejects_non_stdlib",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/themecalc", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "themecalc uses the standard library only",
+		},
+		{
+			name: "p1_2_themecalc_allows_stdlib_and_xtest_self",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/themecalc", Imports: []string{"math", "slices"}, XTestImports: []string{"testing", modPrefix + "/internal/themecalc"}},
 		},
 		{
 			name: "p1_2_collections_allows_core_and_self",

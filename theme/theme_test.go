@@ -945,3 +945,83 @@ func TestWithAccentDirtyBaseSparseTransparentNoOpAndNilBase(t *testing.T) {
 	assertDerivedAccentLiteral(t, cleanDerived)
 	assertAccentContrast(t, cleanDerived, false)
 }
+
+func TestThemeForPreferencesMatchesThemePackage(t *testing.T) {
+	t.Parallel()
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceLight}), theme.Light(); *got != *want {
+		t.Fatalf("Light ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceDark}), theme.Dark(); *got != *want {
+		t.Fatalf("Dark ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceLight, HighContrast: true}), theme.HighContrastLight(); *got != *want {
+		t.Fatalf("HighContrastLight ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceLight, ForcedColors: true}), theme.HighContrastLight(); *got != *want {
+		t.Fatalf("ForcedColors Light ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceDark, HighContrast: true}), theme.HighContrastDark(); *got != *want {
+		t.Fatalf("HighContrastDark ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{Appearance: core.AppearanceDark, ForcedColors: true}), theme.HighContrastDark(); *got != *want {
+		t.Fatalf("ForcedColors Dark ThemeForPreferences mismatch:\ngot  %+v\nwant %+v", *got, *want)
+	}
+
+	accents := []core.Color{
+		core.RGB(0x2563eb),
+		core.RGB(0xfacc15),
+		core.RGB(0x7c3aed),
+		core.RGB(0xef4444),
+		core.RGBA(0x10b981, 0.4),
+	}
+	bases := []struct {
+		name       string
+		appearance core.Appearance
+		hc         bool
+		build      func() *core.Theme
+	}{
+		{"Light", core.AppearanceLight, false, theme.Light},
+		{"Dark", core.AppearanceDark, false, theme.Dark},
+		{"HighContrastLight", core.AppearanceLight, true, theme.HighContrastLight},
+		{"HighContrastDark", core.AppearanceDark, true, theme.HighContrastDark},
+	}
+	for _, base := range bases {
+		for _, accent := range accents {
+			got := core.ThemeForPreferences(core.SystemPreferences{
+				Appearance:     base.appearance,
+				HighContrast:   base.hc,
+				HasAccentColor: true,
+				AccentColor:    accent,
+			})
+			want := theme.WithAccent(base.build(), accent)
+			if *got != *want {
+				t.Fatalf("%s accent=%+v mismatch between ThemeForPreferences and theme.WithAccent", base.name, accent)
+			}
+			assertAccentContrast(t, got, base.hc)
+			if base.hc {
+				if ratio := contrastRatio(got.Accent, got.Background, got); ratio < 7.0 {
+					t.Fatalf("%s accent=%+v Accent/Background contrast = %.2f, want >= 7.0", base.name, accent, ratio)
+				}
+				if ratio := contrastRatio(got.AccentText, got.AccentFill, got); ratio < 7.0 {
+					t.Fatalf("%s accent=%+v AccentText/AccentFill contrast = %.2f, want >= 7.0", base.name, accent, ratio)
+				}
+			}
+		}
+	}
+
+	// Semantic and transparent accent inputs are ignored by ThemeForPreferences.
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{
+		Appearance:     core.AppearanceDark,
+		HasAccentColor: true,
+		AccentColor:    core.ColorAccent,
+	}), theme.Dark(); *got != *want {
+		t.Fatal("semantic accent in ThemeForPreferences was not ignored")
+	}
+	if got, want := core.ThemeForPreferences(core.SystemPreferences{
+		Appearance:     core.AppearanceDark,
+		HasAccentColor: true,
+		AccentColor:    core.RGBA(0x2563eb, 0),
+	}), theme.Dark(); *got != *want {
+		t.Fatal("transparent accent in ThemeForPreferences was not ignored")
+	}
+}

@@ -1,0 +1,614 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+const (
+	maxAttachPlatformRebinds  = 16
+	maxSystemOutboxDrainSteps = 32
+)
+
+type overrideMode uint8
+
+const (
+	overrideFollowSystem overrideMode = iota
+	overrideForceTrue
+	overrideForceFalse
+)
+
+type appPrefSources struct {
+	appearance          State[Appearance]
+	accentColor         State[Color]
+	reducedMotion       State[bool]
+	reducedTransparency State[bool]
+	highContrast        State[bool]
+	forcedColors        State[bool]
+	boldText            State[bool]
+	textScale           State[float32]
+	fullKeyboardAccess  State[bool]
+	screenReaderActive  State[bool]
+}
+
+func initPrefState[T comparable](st *State[T], app *App, initial T) {
+	st.src = sourceCore{ownerApp: app}
+	st.value = initial
+	st.cmp = classifyCmpKind[T]()
+}
+
+func (ps *appPrefSources) init(app *App, prefs SystemPreferences) {
+	initPrefState(&ps.appearance, app, prefs.Appearance)
+	initPrefState(&ps.accentColor, app, effectiveAccentColor(prefs))
+	initPrefState(&ps.reducedMotion, app, prefs.ReducedMotion)
+	initPrefState(&ps.reducedTransparency, app, prefs.ReducedTransparency)
+	initPrefState(&ps.highContrast, app, prefs.HighContrast)
+	initPrefState(&ps.forcedColors, app, prefs.ForcedColors)
+	initPrefState(&ps.boldText, app, prefs.BoldText)
+	initPrefState(&ps.textScale, app, prefs.TextScale)
+	initPrefState(&ps.fullKeyboardAccess, app, prefs.FullKeyboardAccess)
+	initPrefState(&ps.screenReaderActive, app, prefs.ScreenReaderActive)
+}
+
+func (ps *appPrefSources) readSources() SystemPreferenceSources {
+	return SystemPreferenceSources{
+		Appearance:          readOnlyState[Appearance]{state: &ps.appearance},
+		AccentColor:         readOnlyState[Color]{state: &ps.accentColor},
+		ReducedMotion:       readOnlyState[bool]{state: &ps.reducedMotion},
+		ReducedTransparency: readOnlyState[bool]{state: &ps.reducedTransparency},
+		HighContrast:        readOnlyState[bool]{state: &ps.highContrast},
+		ForcedColors:        readOnlyState[bool]{state: &ps.forcedColors},
+		BoldText:            readOnlyState[bool]{state: &ps.boldText},
+		TextScale:           readOnlyState[float32]{state: &ps.textScale},
+		FullKeyboardAccess:  readOnlyState[bool]{state: &ps.fullKeyboardAccess},
+		ScreenReaderActive:  readOnlyState[bool]{state: &ps.screenReaderActive},
+	}
+}
+
+type readOnlyState[T comparable] struct {
+	state *State[T]
+}
+
+func (s readOnlyState[T]) isNilSource() bool          { return s.state == nil }
+func (readOnlyState[T]) isStableSource()              {}
+func (s readOnlyState[T]) readSource(fc FrameClock) T { return s.Get(fc) }
+func (s readOnlyState[T]) Get(rc ReadContext) T       { return s.state.Get(rc) }
+func (s readOnlyState[T]) Peek() T                    { return s.state.Peek() }
+
+type constReadSource[T comparable] struct {
+	owner *App
+	val   T
+}
+
+func (constReadSource[T]) isNilSource() bool            { return false }
+func (constReadSource[T]) isStableSource()              {}
+func (s constReadSource[T]) readSource(fc FrameClock) T { return s.Get(fc) }
+
+func (s constReadSource[T]) Get(rc ReadContext) T {
+	checkClosedSourceRead(s.owner, rc, "PreferenceSource.Get")
+	return s.val
+}
+
+func (s constReadSource[T]) Peek() T {
+	checkPeekAllowed(s.owner, "PreferenceSource.Peek")
+	return s.val
+}
+
+func constSystemPreferenceSources(app *App) SystemPreferenceSources {
+	return SystemPreferenceSources{
+		Appearance:          constReadSource[Appearance]{owner: app, val: AppearanceLight},
+		AccentColor:         constReadSource[Color]{owner: app},
+		ReducedMotion:       constReadSource[bool]{owner: app},
+		ReducedTransparency: constReadSource[bool]{owner: app},
+		HighContrast:        constReadSource[bool]{owner: app},
+		ForcedColors:        constReadSource[bool]{owner: app},
+		BoldText:            constReadSource[bool]{owner: app},
+		TextScale:           constReadSource[float32]{owner: app, val: defaultTextScale},
+		FullKeyboardAccess:  constReadSource[bool]{owner: app, val: true},
+		ScreenReaderActive:  constReadSource[bool]{owner: app},
+	}
+}
+
+type appSystemEnv struct {
+	sysPrefs         SystemPreferences
+	systemMotion     platform.MotionMode
+	startupTextScale float32
+	motionPref       overrideMode
+	fkaPref          overrideMode
+	textScaleMin     float32
+	textScaleMax     float32
+	customTheme      bool
+
+	prefSources appPrefSources
+
+	attachEpoch       uint64
+	attachingDepth    int
+	pendingRebind     bool
+	pendingRebindPlat platform.Platform
+	watchersInstalled bool
+	prefsSeeded       bool
+
+	onSysPrefs          func(SystemPreferences)
+	prefNotifyDirty     bool
+	drainingOutbox      bool
+	outboxPostScheduled bool
+}
+
+func newAppSystemEnv(app *App) *appSystemEnv {
+	prefs := defaultSystemPreferences()
+	env := &appSystemEnv{
+		sysPrefs:         prefs,
+		systemMotion:     platform.MotionFull,
+		startupTextScale: defaultTextScale,
+		textScaleMin:     minAllowedTextScale,
+		textScaleMax:     maxAllowedTextScale,
+	}
+	env.prefSources.init(app, prefs)
+	return env
+}
+
+func (s *appSystemEnv) hasDirtyOutbox() bool {
+	return s != nil && s.prefNotifyDirty
+}
+
+func (s *appSystemEnv) readyToDrainOutbox() bool {
+	return s != nil && !s.drainingOutbox && s.hasDirtyOutbox()
+}
+
+func (s *appSystemEnv) clearDirtyOutboxes() {
+	if s == nil {
+		return
+	}
+	s.prefNotifyDirty = false
+}
+
+func (a *App) ensureSysEnv() *appSystemEnv {
+	if a == nil {
+		return nil
+	}
+	if env := a.sysEnv.Load(); env != nil {
+		return env
+	}
+	a.postMu.Lock()
+	defer a.postMu.Unlock()
+	if env := a.sysEnv.Load(); env != nil {
+		return env
+	}
+	if a.lifeState != appAlive {
+		return nil
+	}
+	env := newAppSystemEnv(a)
+	a.sysEnv.Store(env)
+	return env
+}
+
+func (a *App) wakeVisibleLiveWindows() {
+	if a == nil || len(a.windows) == 0 {
+		return
+	}
+	for _, win := range slices.Clone(a.windows) {
+		if win == nil || win.closed || win.hidden {
+			continue
+		}
+		win.wakeIfNeedsNextFrame()
+	}
+}
+
+func (a *App) isAttachAborted(s *appSystemEnv, p platform.Platform) bool {
+	return !a.canAcceptWindow() || s.pendingRebind || a.plat != p
+}
+
+func (a *App) canRunPlatformCallbackNow(s *appSystemEnv) bool {
+	return a.effectivePhase() == phaseIdle &&
+		!a.isVerifyReadOnly() &&
+		!a.isEngineBusyForSideEffects() &&
+		(s == nil || s.attachingDepth == 0)
+}
+
+func (a *App) wrapPlatformCallback(p platform.Platform, epoch uint64, fn func()) func() {
+	return func() {
+		if !a.canAcceptWindow() {
+			return
+		}
+		run := func() {
+			if !a.canAcceptWindow() || a.plat != p {
+				return
+			}
+			env := a.sysEnv.Load()
+			if env == nil || env.attachEpoch != epoch {
+				return
+			}
+			fn()
+		}
+		if !a.isSameGoroutineAsCreator() {
+			a.postExternal(run)
+			return
+		}
+		if !a.canRunPlatformCallbackNow(a.sysEnv.Load()) {
+			a.postExternal(run)
+			return
+		}
+		run()
+	}
+}
+
+func detachSystemWatchersCollectPanic(p platform.Platform) any {
+	if p == nil {
+		return nil
+	}
+	var merged any
+	if src, ok := p.(platform.SystemPreferencesSource); ok {
+		merged = mergePanic(merged, callRecover(func() {
+			src.WatchSystemPreferences(nil)
+		}))
+	}
+	merged = mergePanic(merged, callRecover(func() {
+		p.WatchAppearance(nil)
+	}))
+	if lw, ok := p.(platform.LocaleWatcher); ok {
+		merged = mergePanic(merged, callRecover(func() {
+			lw.WatchLocale(nil)
+		}))
+	}
+	return merged
+}
+
+func (a *App) detachOldPlatform(old platform.Platform, detachSysWatchers bool) {
+	if old == nil {
+		return
+	}
+	if detachSysWatchers {
+		if panicVal := detachSystemWatchersCollectPanic(old); panicVal != nil {
+			panic(panicVal)
+		}
+	}
+	if cw, ok := old.(platform.ClipboardWatcher); ok {
+		cw.WatchClipboard(nil)
+	}
+	if ac, ok := old.(platform.AsyncClipboard); ok {
+		ac.SetClipboardWriteHandler(nil)
+	}
+	if ap, ok := old.(platform.ActivationPlatform); ok {
+		ap.SetActivationHandler(nil)
+	}
+}
+
+func (a *App) attachPlatformServices(s *appSystemEnv, p platform.Platform) bool {
+	if ac, ok := p.(platform.AsyncClipboard); ok {
+		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+	}
+	a.ensureClipboardWatcherAttached()
+	if a.isAttachAborted(s, p) {
+		return false
+	}
+	if ip, ok := p.(platform.IdentityPlatform); ok {
+		if id := a.Identity(); id != (AppIdentity{}) {
+			ip.SetIdentity(platform.AppIdentity{
+				ID:      id.ID,
+				Name:    id.Name,
+				Version: id.Version,
+			})
+		}
+	}
+	if ap, ok := p.(platform.ActivationPlatform); ok {
+		gen := a.actBindGen.Add(1)
+		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
+			a.enqueuePlatformActivation(gen, payload)
+		})
+	}
+	return !a.isAttachAborted(s, p)
+}
+
+func (a *App) rollbackSystemWatchersIfUncommitted(s *appSystemEnv, p platform.Platform, committed *bool) {
+	if *committed {
+		return
+	}
+	if a.plat == p && s.watchersInstalled {
+		s.watchersInstalled = false
+		s.attachEpoch++
+		_ = detachSystemWatchersCollectPanic(p)
+	}
+}
+
+func (a *App) installSystemWatchers(p platform.Platform, epoch uint64) {
+	if src, ok := p.(platform.SystemPreferencesSource); ok {
+		src.WatchSystemPreferences(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
+		return
+	}
+	p.WatchAppearance(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
+}
+
+func (a *App) attachPlatformTx(p platform.Platform) {
+	if a.plat == nil && p == nil {
+		return
+	}
+	if !a.canAcceptWindow() {
+		return
+	}
+	env := a.ensureSysEnv()
+	if env == nil {
+		return
+	}
+	if env.attachingDepth > 0 {
+		env.pendingRebind = true
+		env.pendingRebindPlat = p
+		return
+	}
+	prevLayoutScale := a.layoutTextScale()
+	prevBold := env.sysPrefs.BoldText
+	a.attachPlatformOnce(env, p, &prevLayoutScale, &prevBold)
+	for rebinds := 0; env.pendingRebind; rebinds++ {
+		if rebinds >= maxAttachPlatformRebinds {
+			env.pendingRebind = false
+			env.pendingRebindPlat = nil
+			a.recordAppError(fmt.Errorf("core: platform rebind loop exceeded %d steps", maxAttachPlatformRebinds))
+			break
+		}
+		next := env.pendingRebindPlat
+		env.pendingRebind = false
+		env.pendingRebindPlat = nil
+		if !a.canAcceptWindow() {
+			return
+		}
+		a.attachPlatformOnce(env, next, &prevLayoutScale, &prevBold)
+	}
+	if a.canAcceptWindow() {
+		a.wakeVisibleLiveWindows()
+		a.flushOrScheduleSystemOutboxes()
+	}
+}
+
+func (a *App) attachPlatformOnce(
+	s *appSystemEnv,
+	p platform.Platform,
+	prevLayoutScale *float32,
+	prevBold *bool,
+) {
+	s.attachingDepth++
+	normalExit := false
+	defer func() {
+		s.attachingDepth--
+		if !normalExit {
+			s.pendingRebind = false
+			s.pendingRebindPlat = nil
+		}
+	}()
+
+	old := a.plat
+	oldHadSysWatchers := s.watchersInstalled
+	s.attachEpoch++
+	s.watchersInstalled = false
+	s.startupTextScale = defaultTextScale
+	a.actBindGen.Add(1)
+	a.clipboard.clearLast()
+	a.clipboard.watcherAttached = false
+	a.plat = p
+	a.detachOldPlatform(old, oldHadSysWatchers)
+	if a.isAttachAborted(s, p) {
+		normalExit = true
+		return
+	}
+	if p == nil {
+		if a.layoutTextScale() != *prevLayoutScale {
+			a.invalidateWindowsTextLayoutForPreferencesDirty()
+			*prevLayoutScale = a.layoutTextScale()
+		}
+		normalExit = true
+		return
+	}
+	if !a.attachPlatformServices(s, p) {
+		normalExit = true
+		return
+	}
+
+	epoch := s.attachEpoch
+	s.watchersInstalled = true
+	committed := false
+	defer a.rollbackSystemWatchersIfUncommitted(s, p, &committed)
+
+	a.installSystemWatchers(p, epoch)
+	if a.isAttachAborted(s, p) {
+		normalExit = true
+		return
+	}
+
+	nextBaseline := readStartupTextScaleFactor(p)
+	nextPrefs, nextMotion := readPlatformPreferences(p)
+	if a.isAttachAborted(s, p) {
+		normalExit = true
+		return
+	}
+
+	committed = true
+	prevPrefs := s.sysPrefs
+	wasPrefsSeeded := s.prefsSeeded
+	s.startupTextScale = nextBaseline
+	s.sysPrefs = nextPrefs
+	s.systemMotion = nextMotion
+	s.prefsSeeded = true
+
+	a.Batch(func() {
+		a.syncPrefSourcesInBatch(s)
+		if !s.customTheme {
+			a.syncDefaultThemeInBatch(nextPrefs)
+		}
+		if a.layoutTextScale() != *prevLayoutScale || s.sysPrefs.BoldText != *prevBold {
+			a.invalidateWindowsTextLayoutForPreferencesDirty()
+		}
+		if wasPrefsSeeded && nextPrefs != prevPrefs {
+			s.prefNotifyDirty = true
+		}
+	})
+	*prevLayoutScale = a.layoutTextScale()
+	*prevBold = s.sysPrefs.BoldText
+	normalExit = true
+}
+
+func (a *App) closeSystemEnvOnClose() {
+	env := a.sysEnv.Load()
+	plat := a.plat
+	var merged any
+	if env != nil {
+		env.attachEpoch++
+		hadWatchers := env.watchersInstalled
+		env.watchersInstalled = false
+		env.pendingRebind = false
+		env.pendingRebindPlat = nil
+		env.onSysPrefs = nil
+		env.prefNotifyDirty = false
+		env.outboxPostScheduled = false
+		if hadWatchers && plat != nil {
+			merged = detachSystemWatchersCollectPanic(plat)
+		}
+	} else if plat != nil {
+		merged = detachSystemWatchersCollectPanic(plat)
+	}
+	if merged != nil {
+		panic(merged)
+	}
+}
+
+func (a *App) canDrainSystemOutboxNow() bool {
+	return a != nil && a.canFlushNow() && a.flushingSelDepth == 0 && !a.isVerifyReadOnly()
+}
+
+func (a *App) enqueueSystemOutboxPost(s *appSystemEnv, unwinding bool) {
+	if !s.outboxPostScheduled {
+		s.outboxPostScheduled = true
+		a.postQueue = append(a.postQueue, a.runScheduledSystemOutboxes)
+	}
+	if unwinding {
+		a.schedulePostOnUnwind()
+		return
+	}
+	a.schedulePostIfReady()
+}
+
+func (a *App) runScheduledSystemOutboxes() {
+	if env := a.sysEnv.Load(); env != nil {
+		env.outboxPostScheduled = false
+	}
+	a.drainSystemOutboxes()
+}
+
+func (a *App) flushOrScheduleSystemOutboxes() {
+	if a == nil {
+		return
+	}
+	env := a.sysEnv.Load()
+	if !env.readyToDrainOutbox() {
+		return
+	}
+	if !a.canAcceptWindow() {
+		return
+	}
+	if !a.canDrainSystemOutboxNow() {
+		a.enqueueSystemOutboxPost(env, false)
+		return
+	}
+	a.drainSystemOutboxes()
+}
+
+func (a *App) drainSystemOutboxes() {
+	if a == nil {
+		return
+	}
+	env := a.sysEnv.Load()
+	if !env.readyToDrainOutbox() {
+		return
+	}
+	env.drainingOutbox = true
+	normalReturn := false
+	defer func() {
+		env.drainingOutbox = false
+		if a.canAcceptWindow() && env.hasDirtyOutbox() {
+			a.enqueueSystemOutboxPost(env, !normalReturn)
+		}
+	}()
+	steps := 0
+	for a.canAcceptWindow() && env.hasDirtyOutbox() {
+		if steps >= maxSystemOutboxDrainSteps {
+			env.clearDirtyOutboxes()
+			a.recordAppError(fmt.Errorf("core: system environment notification loop exceeded %d steps", maxSystemOutboxDrainSteps))
+			break
+		}
+		if env.prefNotifyDirty {
+			env.prefNotifyDirty = false
+			if cb := env.onSysPrefs; cb != nil {
+				steps++
+				snap := env.sysPrefs
+				cb(snap)
+			}
+			continue
+		}
+	}
+	normalReturn = true
+}
+
+func (a *App) invalidateWindowsTextLayoutForPreferencesDirty() {
+	if a == nil || len(a.windows) == 0 {
+		return
+	}
+	for _, win := range a.windows {
+		if win != nil {
+			win.invalidateTextLayoutForPreferencesDirty()
+		}
+	}
+}
+
+func markTextNodeDirtyForEnv(tree *treeStore, node *RenderNode, includeSemantics bool) bool {
+	if node.kind != kindText && node.kind != kindEditableText {
+		return false
+	}
+	if node.layoutID != invalidLayoutID && tree.layout != nil {
+		tree.layout.MarkDirty(node.layoutID)
+	}
+	flags := dirtyLayout | dirtyPaint
+	if includeSemantics {
+		flags |= dirtySemantics
+	}
+	if node.kind == kindEditableText {
+		tree.editableNeedsResolve = true
+	}
+	tree.markDirty(node, flags)
+	return true
+}
+
+func walkLayerTextNodesForEnv(tree *treeStore, node *RenderNode, includeSemantics bool) bool {
+	if node == nil || node.skipMainLayer() {
+		return false
+	}
+	hit := markTextNodeDirtyForEnv(tree, node, includeSemantics)
+	for _, child := range node.children {
+		if walkLayerTextNodesForEnv(tree, child, includeSemantics) {
+			hit = true
+		}
+	}
+	return hit
+}
+
+func (w *Window) invalidateTextLayoutForPreferencesDirty() bool {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+		return false
+	}
+	tree := w.pipeline.tree
+	hit := walkLayerTextNodesForEnv(tree, tree.rootNode(), true)
+	for _, ovID := range tree.overlays {
+		ovNode := tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		includeSem := ovNode.flags&flagHidden == 0
+		for _, child := range ovNode.children {
+			if walkLayerTextNodesForEnv(tree, child, includeSem) {
+				hit = true
+			}
+		}
+	}
+	if hit {
+		w.pipeline.render.visualStale = true
+	}
+	return hit
+}

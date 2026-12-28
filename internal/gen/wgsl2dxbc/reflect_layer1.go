@@ -38,12 +38,13 @@ type reflectStageVar struct {
 }
 
 type reflectResource struct {
-	Type      string   `json:"type"`
-	Name      string   `json:"name"`
-	BlockSize uint32   `json:"block_size"`
-	Set       uint32   `json:"set"`
-	Binding   uint32   `json:"binding"`
-	Array     []uint32 `json:"array"`
+	Type               string   `json:"type"`
+	Name               string   `json:"name"`
+	BlockSize          uint32   `json:"block_size"`
+	Set                uint32   `json:"set"`
+	Binding            uint32   `json:"binding"`
+	Array              []uint32 `json:"array"`
+	ArraySizeIsLiteral []bool   `json:"array_size_is_literal"`
 }
 
 type spirvCrossReflectJSON struct {
@@ -52,19 +53,19 @@ type spirvCrossReflectJSON struct {
 	Inputs              []reflectStageVar   `json:"inputs"`
 	Outputs             []reflectStageVar   `json:"outputs"`
 	UBOs                []reflectResource   `json:"ubos"`
-	SSBOs               []reflectResource   `json:"ssbos"`
-	SubpassInputs       []reflectResource   `json:"subpass_inputs"`
-	StorageImages       []reflectResource   `json:"storage_images"`
-	Textures            []reflectResource   `json:"textures"`
-	Images              []reflectResource   `json:"images"`
+	SSBOs               []json.RawMessage   `json:"ssbos"`
+	SubpassInputs       []json.RawMessage   `json:"subpass_inputs"`
+	StorageImages       []json.RawMessage   `json:"storage_images"`
+	Textures            []json.RawMessage   `json:"textures"`
+	Images              []json.RawMessage   `json:"images"`
 	SeparateImages      []reflectResource   `json:"separate_images"`
 	SeparateSamplers    []reflectResource   `json:"separate_samplers"`
-	AtomicCounters      []reflectResource   `json:"atomic_counters"`
-	Counters            []reflectResource   `json:"counters"`
-	AccelerationStruct  []reflectResource   `json:"acceleration_structures"`
-	PushConstantBuffers []reflectResource   `json:"push_constant_buffers"`
-	PushConstants       []reflectResource   `json:"push_constants"`
-	Tensors             []reflectResource   `json:"tensors"`
+	AtomicCounters      []json.RawMessage   `json:"atomic_counters"`
+	Counters            []json.RawMessage   `json:"counters"`
+	AccelerationStruct  []json.RawMessage   `json:"acceleration_structures"`
+	PushConstantBuffers []json.RawMessage   `json:"push_constant_buffers"`
+	PushConstants       []json.RawMessage   `json:"push_constants"`
+	Tensors             []json.RawMessage   `json:"tensors"`
 }
 
 func decodeReflectJSONStrict(key string, data []byte) (spirvCrossReflectJSON, error) {
@@ -169,8 +170,9 @@ func matchReflectedBindings(contract moduleContract, doc *spirvCrossReflectJSON)
 	seenNames := make(map[string]bool)
 
 	add := func(kind resourceKind, res reflectResource) error {
-		if len(res.Array) != 0 {
-			return fmt.Errorf("%s: %s (%d,%d) must not be a resource array (array=%v)", key, kind, res.Set, res.Binding, res.Array)
+		if len(res.Array) != 0 || len(res.ArraySizeIsLiteral) != 0 {
+			return fmt.Errorf("%s: %s (%d,%d) must not be a resource array (array=%v literal=%v)",
+				key, kind, res.Set, res.Binding, res.Array, res.ArraySizeIsLiteral)
 		}
 		if res.Name == "" {
 			return fmt.Errorf("%s: %s (%d,%d) has empty reflect name", key, kind, res.Set, res.Binding)

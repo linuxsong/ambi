@@ -23,7 +23,12 @@ var (
 // and vertex-input contracts on transpiled HLSL before emission and during -check.
 func validateHLSLSM50(contract moduleContract, hlslRaw []byte) error {
 	key := contract.canonicalKey()
-	stripped := stripHLSLPreprocessorLines(stripHLSLComments(string(hlslRaw)))
+	spliced := spliceHLSLLineContinuations(string(hlslRaw))
+	noComments := stripHLSLComments(spliced)
+	stripped, err := stripHLSLPreprocessorLines(key, noComments)
+	if err != nil {
+		return err
+	}
 	lower := strings.ToLower(stripped)
 	if reRegisterSpace.MatchString(stripped) {
 		return fmt.Errorf("%s: disallowed register space qualifier in HLSL SM 5.0", key)
@@ -71,20 +76,18 @@ func checkSamplerIndexing(key, stripped string) error {
 	return nil
 }
 
-func stripHLSLComments(src string) string {
+// spliceHLSLLineContinuations implements HLSL translation Phase 2: remove
+// backslashes immediately followed by LF or CRLF without trimming trailing spaces.
+func spliceHLSLLineContinuations(src string) string {
 	var b strings.Builder
 	b.Grow(len(src))
-	i := 0
-	for i < len(src) {
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
+	for i := 0; i < len(src); {
+		if src[i] == '\\' && i+1 < len(src) && src[i+1] == '\n' {
+			i += 2
 			continue
 		}
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
-			i += 2
-			i = skipBlockComment(src, i, &b)
+		if src[i] == '\\' && i+2 < len(src) && src[i+1] == '\r' && src[i+2] == '\n' {
+			i += 3
 			continue
 		}
 		b.WriteByte(src[i])
@@ -93,16 +96,62 @@ func stripHLSLComments(src string) string {
 	return b.String()
 }
 
-func skipBlockComment(src string, i int, b *strings.Builder) int {
+func stripHLSLComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	atLineStart := true
+	inDirective := false
+	for i := 0; i < len(src); {
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
+			i = skipLineComment(src, i+2)
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
+			var sawNewline bool
+			i, sawNewline = skipBlockComment(src, i+2, &b, !inDirective)
+			if sawNewline {
+				atLineStart = true
+			}
+			continue
+		}
+		ch := src[i]
+		b.WriteByte(ch)
+		i++
+		atLineStart, inDirective = advanceCommentLineState(ch, atLineStart, inDirective)
+	}
+	return b.String()
+}
+
+func skipLineComment(src string, i int) int {
+	for i < len(src) && src[i] != '\n' {
+		i++
+	}
+	return i
+}
+
+func advanceCommentLineState(ch byte, atLineStart, inDirective bool) (bool, bool) {
+	switch ch {
+	case '\n':
+		return true, false
+	case ' ', '\t', '\r':
+		return atLineStart, inDirective
+	case '#':
+		return false, inDirective || atLineStart
+	default:
+		return false, inDirective
+	}
+}
+
+func skipBlockComment(src string, i int, b *strings.Builder, preserveNewlines bool) (int, bool) {
 	sawNewline := false
 	for i < len(src) {
 		if i+1 < len(src) && src[i] == '*' && src[i+1] == '/' {
 			if !sawNewline {
 				b.WriteByte(' ')
 			}
-			return i + 2
+			return i + 2, sawNewline
 		}
-		if src[i] == '\n' {
+		if preserveNewlines && src[i] == '\n' {
 			sawNewline = true
 			b.WriteByte('\n')
 		}
@@ -111,21 +160,25 @@ func skipBlockComment(src string, i int, b *strings.Builder) int {
 	if !sawNewline {
 		b.WriteByte(' ')
 	}
-	return len(src)
+	return len(src), sawNewline
 }
 
-func stripHLSLPreprocessorLines(src string) string {
+// stripHLSLPreprocessorLines implements Phase 4 after physical line splicing and
+// comment removal: only single-line #pragma and #line directives are allowed.
+func stripHLSLPreprocessorLines(key, src string) (string, error) {
 	lines := strings.Split(src, "\n")
-	inDirective := false
 	for i, line := range lines {
-		trimmedLeft := strings.TrimLeft(line, " \t")
-		if !inDirective && !strings.HasPrefix(trimmedLeft, "#") {
+		trimmedLeft := strings.TrimLeft(line, " \t\r")
+		if !strings.HasPrefix(trimmedLeft, "#") {
 			continue
 		}
-		inDirective = strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`)
+		dir := reLeadingIdent.FindString(strings.TrimLeft(trimmedLeft[1:], " \t"))
+		if dir != "pragma" && dir != "line" {
+			return "", fmt.Errorf("%s: disallowed HLSL preprocessor directive #%s", key, dir)
+		}
 		lines[i] = ""
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }
 
 func topLevelHLSLStatements(src string) []string {

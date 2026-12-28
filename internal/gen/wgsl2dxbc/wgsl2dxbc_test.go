@@ -115,6 +115,7 @@ type testRDEFBind struct {
 	dim       uint32
 	bindPoint uint32
 	bindNum   uint32
+	flags     uint32
 }
 
 type testRDEFOpts struct {
@@ -132,12 +133,12 @@ func buildTestRDEFEx(opts testRDEFOpts) []byte {
 		bindStructSize = rdefBindSizeSM50
 	}
 	cbOff := opts.cbOff
-	if cbOff == 0 {
+	if cbOff == 0 && len(opts.cbs) > 0 {
 		cbOff = rdefHeaderSizeSM50
 	}
 	bindOff := opts.bindOff
 	if bindOff == 0 {
-		bindOff = cbOff + uint32(len(opts.cbs))*rdefBufferSizeSM50
+		bindOff = max(cbOff+uint32(len(opts.cbs))*rdefBufferSizeSM50, rdefHeaderSizeSM50)
 	}
 	strOff := max(cbOff+uint32(len(opts.cbs))*rdefBufferSizeSM50, bindOff+uint32(len(opts.binds))*bindStructSize, rdefHeaderSizeSM50)
 	var strs bytes.Buffer
@@ -158,15 +159,9 @@ func buildTestRDEFEx(opts testRDEFOpts) []byte {
 	}
 	out := make([]byte, int(strOff)+strs.Len())
 	binary.LittleEndian.PutUint32(out[0:4], uint32(len(opts.cbs)))
-	binary.LittleEndian.PutUint32(out[4:8], opts.cbOff)
-	if opts.cbOff == 0 {
-		binary.LittleEndian.PutUint32(out[4:8], cbOff)
-	}
+	binary.LittleEndian.PutUint32(out[4:8], cbOff)
 	binary.LittleEndian.PutUint32(out[8:12], uint32(len(opts.binds)))
-	binary.LittleEndian.PutUint32(out[12:16], opts.bindOff)
-	if opts.bindOff == 0 {
-		binary.LittleEndian.PutUint32(out[12:16], bindOff)
-	}
+	binary.LittleEndian.PutUint32(out[12:16], bindOff)
 	out[16] = 0
 	out[17] = 5
 	binary.LittleEndian.PutUint16(out[18:20], opts.progType)
@@ -189,6 +184,7 @@ func buildTestRDEFEx(opts testRDEFOpts) []byte {
 		binary.LittleEndian.PutUint32(out[base+12:base+16], b.dim)
 		binary.LittleEndian.PutUint32(out[base+20:base+24], b.bindPoint)
 		binary.LittleEndian.PutUint32(out[base+24:base+28], b.bindNum)
+		binary.LittleEndian.PutUint32(out[base+28:base+32], b.flags)
 	}
 	copy(out[strOff:], strs.Bytes())
 	return out
@@ -259,6 +255,7 @@ func TestLayer1ReflectionValidationAndNegatives(t *testing.T) {
 		{"wrong_input_count", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[]}`, "inputs len=0"},
 		{"unexpected_ssbo", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ssbos":[{"name":"s"}]}`, "unexpected ssbos"},
 		{"unexpected_images", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"images":[{"name":"i"}]}`, "unexpected images"},
+		{"unexpected_storage_image_with_format", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"storage_images":[{"type":"image2D","name":"si","format":"rgba8","set":0,"binding":1}]}`, "unexpected storage_images"},
 		{"unexpected_push_constants", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"push_constants":[{"name":"p"}]}`, "unexpected push_constants"},
 		{"unexpected_counters", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"counters":[{"name":"c"}]}`, "unexpected counters"},
 		{"unexpected_tensors", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"tensors":[{"name":"t"}]}`, "unexpected tensors"},
@@ -271,6 +268,7 @@ func TestLayer1ReflectionValidationAndNegatives(t *testing.T) {
 		{"ubo_array_resource", contract, `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":16,"set":0,"binding":0,"array":[2]}]}`, "must not be a resource array"},
 		{"image_array_resource", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0}],"separate_images":[{"type":"texture2D","name":"_14","set":0,"binding":1,"array":[2]},{"type":"texture2D","name":"_16","set":1,"binding":0}],"separate_samplers":[{"type":"sampler","name":"_17","set":1,"binding":1}]}`, "must not be a resource array"},
 		{"sampler_array_resource", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0}],"separate_images":[{"type":"texture2D","name":"_14","set":0,"binding":1},{"type":"texture2D","name":"_16","set":1,"binding":0}],"separate_samplers":[{"type":"sampler","name":"_17","set":1,"binding":1,"array":[2]}]}`, "must not be a resource array"},
+		{"array_size_is_literal", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0}],"separate_images":[{"type":"texture2D","name":"_14","set":0,"binding":1,"array_size_is_literal":[true]},{"type":"texture2D","name":"_16","set":1,"binding":0}],"separate_samplers":[{"type":"sampler","name":"_17","set":1,"binding":1}]}`, "must not be a resource array"},
 		{"ps_missing_outputs", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}]}`, "reflect outputs="},
 		{"ps_two_outputs", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":0},{"type":"vec4","location":1}]}`, "reflect outputs="},
 		{"ps_wrong_output_location", psContract, `{"entryPoints":[{"name":"fs_image","mode":"frag"}],"outputs":[{"type":"vec4","location":1}]}`, "reflect outputs="},
@@ -345,6 +343,18 @@ func TestSHEXDecoderCustomDataAndForbiddenOpcodes(t *testing.T) {
 	badSampMode := append(makeRawDeclInst(d3d10OpcodeDclSampler, 1, d3d10OperandTypeSampler, 1), (1<<24)|62)
 	if _, err := decodeSHEXRegisters(psContract, buildTestSHEX(shexProgramPS, badSampMode)); err == nil || !strings.Contains(err.Error(), "invalid mode") {
 		t.Fatalf("expected non-DEFAULT dcl_sampler rejection, got %v", err)
+	}
+	overlongCB := append(makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 1, 99), (1<<24)|62)
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, overlongCB)); err == nil || !strings.Contains(err.Error(), "invalid size encoding") {
+		t.Fatalf("expected overlong dcl_constantbuffer rejection, got %v", err)
+	}
+	overlongRes := append(makeRawDeclInst(d3d10OpcodeDclResource, d3d10SBResourceDimTexture2D, d3d10OperandTypeResource, 0, d3d10SBReturnTypeFloat4, 99), (1<<24)|62)
+	if _, err := decodeSHEXRegisters(psContract, buildTestSHEX(shexProgramPS, overlongRes)); err == nil || !strings.Contains(err.Error(), "invalid return type") {
+		t.Fatalf("expected overlong dcl_resource rejection, got %v", err)
+	}
+	overlongSamp := append(makeRawDeclInst(d3d10OpcodeDclSampler, 0, d3d10OperandTypeSampler, 1, 99), (1<<24)|62)
+	if _, err := decodeSHEXRegisters(psContract, buildTestSHEX(shexProgramPS, overlongSamp)); err == nil || !strings.Contains(err.Error(), "unexpected trailing words") {
+		t.Fatalf("expected overlong dcl_sampler rejection, got %v", err)
 	}
 	shortCBContract := contract
 	shortCBContract.Resources = slices.Clone(contract.Resources)
@@ -787,6 +797,12 @@ func TestValidateUnstrippedRDEFNegatives(t *testing.T) {
 	vsBindings := []reflectedBinding{{Set: 0, Binding: 0, Role: "viewport", Kind: resKindCBuffer, Register: "b0", BindPoint: 0, ReflectName: "_16_15", MinCBBytes: 16}}
 	psContract := expectedModuleContracts["fragment:fs_atlas"]
 	psBindings := []reflectedBinding{{Set: 1, Binding: 0, Role: "tex", Kind: resKindTexture, Register: "t0", BindPoint: 0, ReflectName: "_11"}}
+	psImgContract := expectedModuleContracts["fragment:fs_image"]
+	psImgBindings := []reflectedBinding{
+		{Set: 0, Binding: 1, Role: "mask_tex", Kind: resKindTexture, Register: "t1", BindPoint: 1, ReflectName: "_14"},
+		{Set: 1, Binding: 0, Role: "tex", Kind: resKindTexture, Register: "t0", BindPoint: 0, ReflectName: "_16"},
+		{Set: 1, Binding: 1, Role: "samp", Kind: resKindSampler, Register: "s1", BindPoint: 1, ReflectName: "_17"},
+	}
 
 	wrap := func(rdef []byte) []byte {
 		return buildTestDXBC([]struct {
@@ -951,6 +967,20 @@ func TestValidateUnstrippedRDEFNegatives(t *testing.T) {
 			}),
 			want: "point=3",
 		},
+		{
+			name:     "comparison_sampler_flag",
+			contract: psImgContract,
+			bindings: psImgBindings,
+			rdef: buildTestRDEFEx(testRDEFOpts{
+				progType: rdefProgramPS,
+				binds: []testRDEFBind{
+					{name: "_14", inType: d3dSITTexture, retType: d3dReturnTypeFloat, dim: d3dSRVDimTexture2D, bindPoint: 1, bindNum: 1},
+					{name: "_16", inType: d3dSITTexture, retType: d3dReturnTypeFloat, dim: d3dSRVDimTexture2D, bindPoint: 0, bindNum: 1},
+					{name: "_17", inType: d3dSITSampler, bindPoint: 1, bindNum: 1, flags: d3dSIFComparisonSampler},
+				},
+			}),
+			want: "D3D_SIF_COMPARISON_SAMPLER",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -973,13 +1003,19 @@ float4 main() : SV_Target0 { return _16.SampleLevel(_17, float2(0, 0), 0); }
 	if err := validateHLSLSM50(psContract, []byte(validPS)); err != nil {
 		t.Fatalf("valid PS rejected: %v", err)
 	}
-	// Preprocessor lines (with optional leading whitespace and backslash continuations)
-	// and static helper declarations must not trigger false positives.
-	withDirectivesAndStatic := "  \t#pragma warning(disable: 1234) \\\n  SV_InstanceID register(s9)\nstatic Texture2D<float4> _local;\n" + validPS
+	// Only physical backslash+LF/CRLF continuations are spliced (Phase 2),
+	// multiline block comments inside #pragma/#line directives stay on the
+	// directive line (Phase 3), and static helper declarations are ignored.
+	withDirectivesAndStatic := "  \t#pragma warning(disable: 1234) \\\n  SV_InstanceID register(s9)\n" +
+		"# pragma warning(disable: 5678) \\\r\n  register(s8)\r\n" +
+		"#line 42 \"virtual.hlsl\"\n" +
+		"#pragma warning(disable: /*\n*/ 1234) SV_InstanceID\n" +
+		"static Texture2D<float4> _local;\n" + validPS
 	if err := validateHLSLSM50(psContract, []byte(withDirectivesAndStatic)); err != nil {
-		t.Fatalf("valid PS with #pragma continuation and static resource rejected: %v", err)
+		t.Fatalf("valid PS with #pragma/#line continuations and static resource rejected: %v", err)
 	}
-	// Block comment with newline preserves line separation; unterminated block comment at EOF is tolerated.
+	// Block comment handling preserves newlines outside directives and collapses
+	// multiline comments inside directives to a single space.
 	if got := stripHLSLComments("a/*line1\nline2*/b"); got != "a\nb" {
 		t.Fatalf("multiline block comment got %q, want %q", got, "a\nb")
 	}
@@ -989,8 +1025,20 @@ float4 main() : SV_Target0 { return _16.SampleLevel(_17, float2(0, 0), 0); }
 	if got := stripHLSLComments("a/*unterminated\n"); got != "a\n" {
 		t.Fatalf("unterminated newline block comment got %q, want %q", got, "a\n")
 	}
-	if got := stripHLSLPreprocessorLines(stripHLSLComments("#pragma a \\ /*note*/\ncontinued\nkeep\n")); got != "\n\nkeep\n" {
-		t.Fatalf("preprocessor strip got %q, want %q", got, "\n\nkeep\n")
+	if got := stripHLSLComments("a /*\n*/ #pragma warning(disable: /*\n*/ 1234) #x\nb"); got != "a \n #pragma warning(disable:   1234) #x\nb" {
+		t.Fatalf("directive block comment handling got %q", got)
+	}
+	if got := stripHLSLComments("#pragma foo // line comment\nkeep"); got != "#pragma foo \nkeep" {
+		t.Fatalf("line comment after directive got %q", got)
+	}
+	// A space/comment between '\' and newline is NOT a physical line continuation,
+	// so the following line must never be swallowed.
+	gotAfterNonCont, err := stripHLSLPreprocessorLines(psContract.canonicalKey(), stripHLSLComments(spliceHLSLLineContinuations("#pragma a \\ /*note*/\ncontinued\nkeep\n")))
+	if err != nil {
+		t.Fatalf("unexpected preprocessor error: %v", err)
+	}
+	if gotAfterNonCont != "\ncontinued\nkeep\n" {
+		t.Fatalf("non-continuation line was swallowed: got %q, want %q", gotAfterNonCont, "\ncontinued\nkeep\n")
 	}
 	cases := []struct {
 		name string
@@ -1005,6 +1053,13 @@ float4 main() : SV_Target0 { return _16.SampleLevel(_17, float2(0, 0), 0); }
 		{"sampler_comparison_index", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerComparisonState _17 : register(s1);", 1) + "\nvoid f(){ _17[0]; }\n", "sampler indexing"},
 		{"block_comment_token_glue_sampler", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState/*gap*/_17[2] : register(s1);", 1), "SamplerState array"},
 		{"block_comment_token_glue_uniform", validPS + "\nuniform/*gap*/Texture2D<float4> _u;\n", "missing register binding"},
+		{"pragma_space_line_comment_followed_by_unbound", "#pragma a \\ // note\nTexture2D<float4> _evil;\n" + validPS, "missing register binding"},
+		{"pragma_space_block_comment_followed_by_unbound", "#pragma a \\ /*note*/\nTexture2D<float4> _evil;\n" + validPS, "missing register binding"},
+		{"spliced_uniform_unbound", validPS + "\nuniform \\\nTexture2D<float4> _evil;\n", "missing register binding"},
+		{"spliced_sampler_array", strings.Replace(validPS, "SamplerState _17 : register(s1);", "SamplerState _17\\\n[2] : register(s1);", 1), "SamplerState array"},
+		{"disallowed_define", "#define FOO 1\n" + validPS, "disallowed HLSL preprocessor directive #define"},
+		{"disallowed_include", "#include \"evil.hlsl\"\n" + validPS, "disallowed HLSL preprocessor directive #include"},
+		{"disallowed_if", "#if 1\n#endif\n" + validPS, "disallowed HLSL preprocessor directive #if"},
 		{"uniform_unbound", validPS + "\nuniform Texture2D<float4> _u;\n", "missing register binding"},
 		{"globallycoherent_unbound", validPS + "\ngloballycoherent RWTexture2D<float4> _u;\n", "missing register binding"},
 		{"extern_row_major_unbound", validPS + "\nextern row_major cbuffer _u { float4 x; };\n", "missing register binding"},

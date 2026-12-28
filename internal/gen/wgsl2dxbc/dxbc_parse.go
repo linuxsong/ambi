@@ -28,9 +28,10 @@ const (
 	d3dSITTexture uint32 = 2 // D3D_SIT_TEXTURE
 	d3dSITSampler uint32 = 3 // D3D_SIT_SAMPLER
 
-	// SM 5.0 RDEF texture return type and SRV dimension constants.
-	d3dReturnTypeFloat uint32 = 5 // D3D_RETURN_TYPE_FLOAT
-	d3dSRVDimTexture2D uint32 = 4 // D3D_SRV_DIMENSION_TEXTURE2D
+	// SM 5.0 RDEF texture return type, SRV dimension, and input binding flags.
+	d3dReturnTypeFloat      uint32 = 5   // D3D_RETURN_TYPE_FLOAT
+	d3dSRVDimTexture2D      uint32 = 4   // D3D_SRV_DIMENSION_TEXTURE2D
+	d3dSIFComparisonSampler uint32 = 0x2 // D3D_SIF_COMPARISON_SAMPLER
 
 	// SM 5.0 SHEX declaration field encodings.
 	d3d10SBResourceDimTexture2D uint32 = 3
@@ -439,6 +440,7 @@ func checkRDEFBindingEntry(key string, entry []byte, name string, byName map[str
 	dim := binary.LittleEndian.Uint32(entry[12:16])
 	bindPoint := binary.LittleEndian.Uint32(entry[20:24])
 	bindNum := binary.LittleEndian.Uint32(entry[24:28])
+	flags := binary.LittleEndian.Uint32(entry[28:32])
 	exp, ok := byName[name]
 	if !ok {
 		return fmt.Errorf("%s: RDEF unexpected binding name %q (type=%d slot=%d)", key, name, inType, bindPoint)
@@ -458,6 +460,9 @@ func checkRDEFBindingEntry(key string, entry []byte, name string, byName map[str
 	if exp.Kind == resKindTexture && (retType != d3dReturnTypeFloat || dim != d3dSRVDimTexture2D) {
 		return fmt.Errorf("%s: RDEF texture %q = (retType=%d dim=%d), want (FLOAT(%d) TEXTURE2D(%d))",
 			key, name, retType, dim, d3dReturnTypeFloat, d3dSRVDimTexture2D)
+	}
+	if exp.Kind == resKindSampler && (flags&d3dSIFComparisonSampler) != 0 {
+		return fmt.Errorf("%s: RDEF sampler %q must not set D3D_SIF_COMPARISON_SAMPLER (flags=%#x)", key, name, flags)
 	}
 	return nil
 }
@@ -681,7 +686,7 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, uint64, error) {
 		if opType != d3d10OperandTypeCBuffer || indexDim != 2 {
 			return "", 0, fmt.Errorf("dcl_constantbuffer invalid operand (type=%d dim=%d)", opType, indexDim)
 		}
-		if idx1Rep != d3d10OperandIndexImm32 || idx+1 >= len(inst) || inst[idx+1] == 0 {
+		if idx1Rep != d3d10OperandIndexImm32 || idx+2 != len(inst) || inst[idx+1] == 0 {
 			return "", 0, fmt.Errorf("dcl_constantbuffer invalid size encoding (idx1Rep=%d words=%d)", idx1Rep, len(inst)-idx-1)
 		}
 		return fmt.Sprintf("b%d", regNum), uint64(inst[idx+1]) * 16, nil
@@ -693,7 +698,7 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, uint64, error) {
 		if resDim != d3d10SBResourceDimTexture2D {
 			return "", 0, fmt.Errorf("dcl_resource invalid dimension %d, want TEXTURE2D(%d)", resDim, d3d10SBResourceDimTexture2D)
 		}
-		if idx+1 >= len(inst) || inst[idx+1] != d3d10SBReturnTypeFloat4 {
+		if idx+2 != len(inst) || inst[idx+1] != d3d10SBReturnTypeFloat4 {
 			return "", 0, fmt.Errorf("dcl_resource invalid return type encoding (words=%d)", len(inst)-idx-1)
 		}
 		return fmt.Sprintf("t%d", regNum), 0, nil
@@ -704,6 +709,9 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, uint64, error) {
 		}
 		if sampMode != d3d10SBSamplerModeDefault {
 			return "", 0, fmt.Errorf("dcl_sampler invalid mode %d, want DEFAULT(%d)", sampMode, d3d10SBSamplerModeDefault)
+		}
+		if idx+1 != len(inst) {
+			return "", 0, fmt.Errorf("dcl_sampler unexpected trailing words (words=%d)", len(inst)-idx-1)
 		}
 		return fmt.Sprintf("s%d", regNum), 0, nil
 	default:

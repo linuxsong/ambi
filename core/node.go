@@ -208,6 +208,8 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	textScaleFixed bool
+	lastEnv        textLayoutEnvSig
 	rich           *richTextCold
 }
 

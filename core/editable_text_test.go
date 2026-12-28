@@ -970,7 +970,7 @@ func TestEditableTextR1Regressions(t *testing.T) {
 		// P2-8: buildInspectEditableText enforces n.flags&flagRedacted even when ec.redacted is false.
 		ec.redacted = false
 		n.flags |= flagRedacted
-		info := buildInspectEditableText(n, ec)
+		info := buildInspectEditableText(n, ec, textLayoutEnvSig{effectiveTextScale: 1})
 		if !info.Redacted || info.Content != "" {
 			t.Fatalf("buildInspectEditableText leaked unredacted content: %+v", info)
 		}
@@ -1797,11 +1797,11 @@ func TestEditableTextR3Regressions(t *testing.T) {
 		}
 		// Non-finite lineHeightPx guard.
 		badEC := editableCold{fontSize: 16, lineHeight: float32(math.NaN())}
-		if badEC.lineHeightPx(1) != 0 {
+		if badEC.lineHeightPx(1, textLayoutEnvSig{effectiveTextScale: 1}) != 0 {
 			t.Fatal("NaN lineHeight must yield 0 lineHeightPx")
 		}
 		badEC.lineHeight = float32(math.Inf(1))
-		if badEC.lineHeightPx(1) != 0 {
+		if badEC.lineHeightPx(1, textLayoutEnvSig{effectiveTextScale: 1}) != 0 {
 			t.Fatal("+Inf lineHeight must yield 0 lineHeightPx")
 		}
 		if err := hc.VerifyIncremental(); err != nil {

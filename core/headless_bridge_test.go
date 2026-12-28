@@ -1232,17 +1232,17 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 		lastScale:  2,
 		fontSize:   14,
 		lineHeight: 1.5,
-	})
+	}, textLayoutEnvSig{effectiveTextScale: 1})
 	if !approxF32(fromPara.LineHeight, 24, 1e-4) {
 		t.Fatalf("para LineHeight = %v, want 24 (48/2)", fromPara.LineHeight)
 	}
 
 	// Fallback LineHeight when para == nil.
-	fb := buildInspectText(&textCold{content: "x", fontSize: 16, lineHeight: 1.5})
+	fb := buildInspectText(&textCold{content: "x", fontSize: 16, lineHeight: 1.5}, textLayoutEnvSig{effectiveTextScale: 1})
 	if !approxF32(fb.LineHeight, 24, 1e-4) {
 		t.Fatalf("fallback LineHeight = %v, want 24", fb.LineHeight)
 	}
-	if z := buildInspectText(&textCold{content: "x"}); z.LineHeight != 0 {
+	if z := buildInspectText(&textCold{content: "x"}, textLayoutEnvSig{effectiveTextScale: 1}); z.LineHeight != 0 {
 		t.Fatalf("zero LineHeight = %v, want 0", z.LineHeight)
 	}
 

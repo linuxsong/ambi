@@ -218,6 +218,7 @@ type editableLayoutKey struct {
 	weight     Weight
 	lang       langID
 	family     familyID
+	env        textLayoutEnvSig
 }
 
 type editableResolvedSig struct {
@@ -235,6 +236,7 @@ type editableResolvedSig struct {
 	redacted       bool
 	multiLine      bool
 	hasPlaceholder bool
+	env            textLayoutEnvSig
 }
 
 // editableCold stores layout caches and scroll projection for a kindEditableText
@@ -255,6 +257,7 @@ type editableCold struct {
 	caretColor       ResolvedColor
 	placeholderColor ResolvedColor
 	redacted         bool
+	textScaleFixed   bool
 
 	para            *text.Paragraph
 	placeholderPara *text.Paragraph
@@ -285,12 +288,9 @@ func (ec *editableCold) clearLayoutCache() {
 	ec.placeholderText = ""
 }
 
-func (ec *editableCold) buildTextStyle(scale float32, rtl bool) text.Style {
+func (ec *editableCold) buildTextStyle(scale float32, rtl bool, env textLayoutEnvSig) text.Style {
 	scale = normalizeScale(scale)
-	fontSize := ec.fontSize
-	if !(fontSize > 0) || !isFinite(fontSize) {
-		fontSize = defaultFontSize
-	}
+	fontSize := effectiveNodeFontSize(ec.fontSize, env)
 	var fam, lang string
 	if ec.family != 0 {
 		fam = ec.family.String()
@@ -306,6 +306,7 @@ func (ec *editableCold) buildTextStyle(scale float32, rtl bool) text.Style {
 		Size:                fontSize * scale,
 		Weight:              w,
 		Mono:                ec.family == monoGenericID && monoGenericID != 0,
+		BoldText:            env.boldText,
 		FallbackRightToLeft: rtl,
 		Scale:               scale,
 		Lang:                lang,
@@ -313,9 +314,9 @@ func (ec *editableCold) buildTextStyle(scale float32, rtl bool) text.Style {
 	}
 }
 
-func (ec *editableCold) lineHeightPx(scale float32) float32 {
+func (ec *editableCold) lineHeightPx(scale float32, env textLayoutEnvSig) float32 {
 	if ec.lineHeight > 0 && isFinite(ec.lineHeight) {
-		px := ec.fontSize * ec.lineHeight * normalizeScale(scale)
+		px := effectiveNodeFontSize(ec.fontSize, env) * ec.lineHeight * normalizeScale(scale)
 		if isFinite(px) && px > 0 {
 			return px
 		}
@@ -323,15 +324,15 @@ func (ec *editableCold) lineHeightPx(scale float32) float32 {
 	return 0
 }
 
-func (ec *editableCold) logicalLineHeight(fonts *text.FontSystem, scale float32, rtl bool) float32 {
+func (ec *editableCold) logicalLineHeight(fonts *text.FontSystem, scale float32, rtl bool, env textLayoutEnvSig) float32 {
 	scale = normalizeScale(scale)
-	if lh := ec.lineHeightPx(scale); lh > 0 {
+	if lh := ec.lineHeightPx(scale, env); lh > 0 {
 		return lh / scale
 	}
 	if fonts == nil {
-		return defaultFontSize
+		return effectiveNodeFontSize(ec.fontSize, env)
 	}
-	m := fonts.Metrics(ec.buildTextStyle(scale, rtl))
+	m := fonts.Metrics(ec.buildTextStyle(scale, rtl, env))
 	return m.LineHeight / scale
 }
 
@@ -342,7 +343,8 @@ func (ec *editableCold) metricsChanged(prev editableCold) bool {
 		ec.textAlign != prev.textAlign ||
 		ec.lang != prev.lang ||
 		ec.family != prev.family ||
-		ec.redacted != prev.redacted
+		ec.redacted != prev.redacted ||
+		ec.textScaleFixed != prev.textScaleFixed
 }
 
 func (ec *editableCold) colorsChanged(prev editableCold) bool {
@@ -352,7 +354,7 @@ func (ec *editableCold) colorsChanged(prev editableCold) bool {
 		ec.placeholderColor != prev.placeholderColor
 }
 
-func (ec *editableCold) makeLayoutKey(scale, maxWidthPx float32, rtl, multi bool) editableLayoutKey {
+func (ec *editableCold) makeLayoutKey(scale, maxWidthPx float32, rtl, multi bool, env textLayoutEnvSig) editableLayoutKey {
 	return editableLayoutKey{
 		scale:      scale,
 		maxWidthPx: maxWidthPx,
@@ -363,25 +365,26 @@ func (ec *editableCold) makeLayoutKey(scale, maxWidthPx float32, rtl, multi bool
 		weight:     ec.weight,
 		lang:       ec.lang,
 		family:     ec.family,
+		env:        env,
 	}
 }
 
-func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale float32, rtl bool) *text.Paragraph {
+func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale float32, rtl bool, env textLayoutEnvSig) *text.Paragraph {
 	if fonts == nil || ec.state == nil {
 		return nil
 	}
 	scale = normalizeScale(scale)
-	key := ec.makeLayoutKey(scale, 0, rtl, false)
+	key := ec.makeLayoutKey(scale, 0, rtl, false, env)
 	if ec.para != nil && ec.layoutTextRev == ec.state.textRev && ec.layoutKey == key {
 		return ec.para
 	}
 	proj, breakMap := projectSingleLine(ec.state.text)
-	st := ec.buildTextStyle(scale, rtl)
+	st := ec.buildTextStyle(scale, rtl, env)
 	opt := text.LayoutOptions{
 		MaxWidth:            0,
 		Wrap:                false,
 		NoHangTrailingSpace: true,
-		LineHeight:          ec.lineHeightPx(scale),
+		LineHeight:          ec.lineHeightPx(scale, env),
 	}
 	ec.para = fonts.Layout(proj, st, opt)
 	ec.blocks = nil
@@ -408,7 +411,7 @@ func foldEditDiffs(diffs []editDiffEntry) (start, oldEnd, newEnd int) {
 	return start, oldEnd, newEnd
 }
 
-func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool) *text.Blocks {
+func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool, env textLayoutEnvSig) *text.Blocks {
 	if fonts == nil || ec.state == nil {
 		return nil
 	}
@@ -416,7 +419,7 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 	if !(maxWidthPx > 0) || !isFinite(maxWidthPx) {
 		maxWidthPx = 0
 	}
-	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, true)
+	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, true, env)
 	if ec.blocks != nil && ec.layoutKey == key {
 		if ec.layoutTextRev == ec.state.textRev {
 			return ec.blocks
@@ -429,11 +432,11 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 			return ec.blocks
 		}
 	}
-	st := ec.buildTextStyle(scale, rtl)
+	st := ec.buildTextStyle(scale, rtl, env)
 	opt := text.LayoutOptions{
 		MaxWidth:   maxWidthPx,
 		Wrap:       true,
-		LineHeight: ec.lineHeightPx(scale),
+		LineHeight: ec.lineHeightPx(scale, env),
 	}
 	if ec.blocks != nil {
 		ec.blocks.Reset(ec.state.text, nil, st, opt)
@@ -448,7 +451,7 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 	return ec.blocks
 }
 
-func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool) *text.Paragraph {
+func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool, env textLayoutEnvSig) *text.Paragraph {
 	if fonts == nil || ec.state == nil || ec.state.text != "" || ec.spec.Placeholder == "" {
 		ec.placeholderPara = nil
 		ec.placeholderText = ""
@@ -460,15 +463,15 @@ func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidth
 	if !multi {
 		maxWidthPx = 0
 	}
-	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi)
+	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi, env)
 	if ec.placeholderPara != nil && ec.placeholderText == ec.spec.Placeholder && ec.placeholderKey == key {
 		return ec.placeholderPara
 	}
-	st := ec.buildTextStyle(scale, rtl)
+	st := ec.buildTextStyle(scale, rtl, env)
 	opt := text.LayoutOptions{
 		MaxWidth:   maxWidthPx,
 		Wrap:       multi,
-		LineHeight: ec.lineHeightPx(scale),
+		LineHeight: ec.lineHeightPx(scale, env),
 	}
 	ec.placeholderPara = fonts.Layout(ec.spec.Placeholder, st, opt)
 	ec.placeholderText = ec.spec.Placeholder
@@ -551,8 +554,9 @@ func isKnownDim(v float32) bool {
 }
 
 func (l *editableLeaf) measureSingleLine(ec *editableCold, known layout.Size[float32], scale float32, rtl bool) layout.Size[float32] {
-	para := ec.ensureSingleLineLayout(l.pipeline.fonts, scale, rtl)
-	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl)
+	env := l.pipeline.textLayoutEnv(ec.textScaleFixed)
+	para := ec.ensureSingleLineLayout(l.pipeline.fonts, scale, rtl, env)
+	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl, env)
 	var w, h float32
 	if para != nil {
 		w = float32(math.Ceil(float64(para.Width / scale)))
@@ -590,9 +594,10 @@ func resolveEditableMultiWidthPx(knownW float32, availW layout.AvailableSpace, s
 }
 
 func (l *editableLeaf) measureMultiLine(ec *editableCold, known layout.Size[float32], available layout.Size[layout.AvailableSpace], scale float32, rtl bool) layout.Size[float32] {
+	env := l.pipeline.textLayoutEnv(ec.textScaleFixed)
 	maxWidthPx := resolveEditableMultiWidthPx(known.Width, available.Width, scale)
-	blocks := ec.ensureMultiLineLayout(l.pipeline.fonts, maxWidthPx, scale, rtl)
-	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl)
+	blocks := ec.ensureMultiLineLayout(l.pipeline.fonts, maxWidthPx, scale, rtl, env)
+	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl, env)
 	rows := 1
 	var w float32
 	if blocks != nil {
@@ -633,10 +638,11 @@ func (l *editableLeaf) Baselines(content layout.Size[float32]) layout.LeafBaseli
 	}
 	scale := normalizeScale(l.pipeline.layoutScale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	env := l.pipeline.textLayoutEnv(ec.textScaleFixed)
 	// Compute strut baseline live (matching internal/text/layout.go) instead of
 	// reading mutable cached layouts that may come from a different scale/frame.
-	m := l.pipeline.fonts.Metrics(ec.buildTextStyle(scale, rtl))
-	lh := ec.lineHeightPx(scale)
+	m := l.pipeline.fonts.Metrics(ec.buildTextStyle(scale, rtl, env))
+	lh := ec.lineHeightPx(scale, env)
 	if lh <= 0 {
 		lh = m.LineHeight
 	}
@@ -822,7 +828,8 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	if multi {
 		maxWidthPx = max(contentRect.Width, 1) * scale
 	}
-	wantKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi)
+	env := p.textLayoutEnv(ec.textScaleFixed)
+	wantKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi, env)
 	sig := editableResolvedSig{
 		state:          ec.state,
 		textRev:        ec.state.textRev,
@@ -838,6 +845,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		redacted:       ec.redacted,
 		multiLine:      multi,
 		hasPlaceholder: hasPlaceholder,
+		env:            env,
 	}
 	layoutFresh := ec.layoutTextRev == ec.state.textRev && ec.layoutKey == wantKey &&
 		((multi && ec.blocks != nil) || (!multi && ec.para != nil))
@@ -847,10 +855,10 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		return
 	}
 	if multi {
-		ec.ensureMultiLineLayout(p.fonts, maxWidthPx, scale, rtl)
+		ec.ensureMultiLineLayout(p.fonts, maxWidthPx, scale, rtl, env)
 		ec.frameScrollX = 0
 	} else {
-		para := ec.ensureSingleLineLayout(p.fonts, scale, rtl)
+		para := ec.ensureSingleLineLayout(p.fonts, scale, rtl, env)
 		if para != nil && len(para.Lines) > 0 {
 			projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
 			_, ec.frameScrollX = computeSingleLineScrollX(
@@ -869,7 +877,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 			ec.frameScrollX = 0
 		}
 	}
-	ec.ensurePlaceholderLayout(p.fonts, maxWidthPx, scale, rtl)
+	ec.ensurePlaceholderLayout(p.fonts, maxWidthPx, scale, rtl, env)
 	ec.resolved = true
 	ec.resolvedSig = sig
 }
@@ -906,6 +914,7 @@ func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx 
 	ec.textAlign = ctx.textAlign
 	ec.lang = ctx.lang
 	ec.family = ctx.family
+	ec.textScaleFixed = ctx.textScaleFixed
 	ec.color = ctx.textColor.Resolve(ctx.theme)
 	ec.caretColor = ec.color
 	ec.placeholderColor = ColorTextMuted.Resolve(ctx.theme)
@@ -982,7 +991,7 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, max(0, contentRect.Width-1), ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
 		if focused && ec.caretColor.A > 0 {
-			lineH := ec.logicalLineHeight(p.fonts, scale, ec.resolvedSig.rtl)
+			lineH := ec.logicalLineHeight(p.fonts, scale, ec.resolvedSig.rtl, p.textLayoutEnv(ec.textScaleFixed))
 			x := emptyEditableCaretX(contentRect, ec.textAlign, ec.placeholderPara, ec.resolvedSig.rtl)
 			sc.AddQuad(scene.Quad{
 				Bounds: scene.Rect{X: x, Y: contentRect.Y, W: 1, H: lineH},
@@ -1032,7 +1041,7 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, contentRect.Width, ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
 		if focused && ec.caretColor.A > 0 {
-			lineH := ec.logicalLineHeight(p.fonts, scale, ec.resolvedSig.rtl)
+			lineH := ec.logicalLineHeight(p.fonts, scale, ec.resolvedSig.rtl, p.textLayoutEnv(ec.textScaleFixed))
 			x := emptyEditableCaretX(contentRect, ec.textAlign, ec.placeholderPara, ec.resolvedSig.rtl)
 			sc.AddQuad(scene.Quad{
 				Bounds: scene.Rect{X: x, Y: contentRect.Y, W: 1, H: lineH},
@@ -1126,11 +1135,15 @@ func paintLineGlyphs(sc *scene.Scene, line *text.Line, originX, baseY, invScale 
 	sc.AddGlyphs(buf)
 }
 
-func buildInspectEditableText(n *RenderNode, ec *editableCold) *corebridge.InspectText {
+func buildInspectEditableText(n *RenderNode, ec *editableCold, env textLayoutEnvSig) *corebridge.InspectText {
 	redacted := ec.redacted || (n != nil && n.flags&flagRedacted != 0)
+	fontSize := ec.fontSize
+	if fontSize > 0 && isFinite(fontSize) {
+		fontSize = effectiveNodeFontSize(fontSize, env)
+	}
 	out := &corebridge.InspectText{
 		Redacted: redacted,
-		FontSize: ec.fontSize,
+		FontSize: fontSize,
 	}
 	if !redacted && ec.state != nil {
 		out.Content = ec.state.text
@@ -1146,7 +1159,7 @@ func buildInspectEditableText(n *RenderNode, ec *editableCold) *corebridge.Inspe
 			out.LineHeight = ec.para.LineHeight / sc
 		}
 	} else if ec.lineHeight > 0 && ec.fontSize > 0 {
-		out.LineHeight = ec.fontSize * ec.lineHeight
+		out.LineHeight = fontSize * ec.lineHeight
 	}
 	return out
 }

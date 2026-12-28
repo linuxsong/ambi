@@ -565,7 +565,7 @@ func markTextNodeDirtyForEnv(tree *treeStore, node *RenderNode, includeSemantics
 	if node.layoutID != invalidLayoutID && tree.layout != nil {
 		tree.layout.MarkDirty(node.layoutID)
 	}
-	flags := dirtyLayout | dirtyPaint
+	flags := dirtyLayout | dirtyPaint | dirtySummary
 	if includeSemantics {
 		flags |= dirtySemantics
 	}
@@ -598,6 +598,10 @@ func (w *Window) invalidateTextLayoutForPreferencesDirty() bool {
 	for _, ovID := range tree.overlays {
 		ovNode := tree.arena.resolve(ovID)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive {
 			continue
 		}
 		includeSem := ovNode.flags&flagHidden == 0

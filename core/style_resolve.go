@@ -15,6 +15,7 @@ type inheritedStyleCtx struct {
 	lang                langID
 	family              familyID
 	hasExplicitFamily   bool
+	textScaleFixed      bool
 	hidden              bool
 	disabled            bool
 	private             bool
@@ -794,6 +795,9 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 		ctx.family = rs.fontFamily
 		ctx.hasExplicitFamily = rs.fontFamily != 0
 	}
+	if rs.set[1]&sTextScaleFixed != 0 {
+		ctx.textScaleFixed = rs.textScaleFixed
+	}
 	return ctx
 }
 
@@ -934,6 +938,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc.overflowWrap = ctx.overflowW
 	tc.lang = ctx.lang
 	tc.family = ctx.family
+	tc.textScaleFixed = ctx.textScaleFixed
 	tc.color = ctx.textColor.Resolve(ctx.theme)
 	tc.redacted = n.flags&flagRedacted != 0
 	if rs != nil && rs.set[0]&sUnderline != 0 {

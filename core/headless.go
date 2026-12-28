@@ -288,9 +288,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		}
 	}
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
-		info.Text = buildInspectText(geomNode.cold.text)
+		info.Text = buildInspectText(geomNode.cold.text, w.pipeline.textLayoutEnv(geomNode.cold.text.textScaleFixed))
 	} else if geomNode.kind == kindEditableText && geomNode.cold != nil && geomNode.cold.editable != nil {
-		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable)
+		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable, w.pipeline.textLayoutEnv(geomNode.cold.editable.textScaleFixed))
 	}
 	return info, nil
 }
@@ -375,15 +375,19 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 	return out
 }
 
-func buildInspectText(tc *textCold) *corebridge.InspectText {
+func buildInspectText(tc *textCold, env textLayoutEnvSig) *corebridge.InspectText {
 	content := tc.content
 	if tc.redacted {
 		content = ""
 	}
+	fontSize := tc.fontSize
+	if fontSize > 0 && isFinite(fontSize) {
+		fontSize = effectiveNodeFontSize(fontSize, env)
+	}
 	out := &corebridge.InspectText{
 		Content:  content,
 		Redacted: tc.redacted,
-		FontSize: tc.fontSize,
+		FontSize: fontSize,
 	}
 	if tc.para != nil {
 		out.Lines = len(tc.para.Lines)
@@ -392,7 +396,7 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 	if tc.para != nil && tc.lastScale > 0 {
 		out.LineHeight = tc.para.LineHeight / tc.lastScale
 	} else if tc.lineHeight > 0 && tc.fontSize > 0 {
-		out.LineHeight = tc.fontSize * tc.lineHeight
+		out.LineHeight = fontSize * tc.lineHeight
 	}
 	return out
 }
@@ -647,7 +651,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			maxSize:       Size{Width: maxW, Height: maxH},
 			headlessState: initState,
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets)),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -710,9 +714,10 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	}
 	win.pendingInsets = nil
 	win.cursor.resetOnClose()
-	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
+	envSafeChanged, envKBChanged, envScaleChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
+	envScaleNotify := envScaleChanged || win.envScaleHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
@@ -810,10 +815,10 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify) && !closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify) && !closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
-					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {
@@ -974,9 +979,16 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	p := hc.win.pipeline
 	changed := updatePositiveDim(&p.viewWidth, width)
 	changed = updatePositiveDim(&p.viewHeight, height) || changed
-	changed = updatePositiveDim(&p.viewScale, scale) || changed
+	scaleChanged := updatePositiveDim(&p.viewScale, scale)
+	changed = scaleChanged || changed
 	if !changed {
 		return
+	}
+	if scaleChanged {
+		hc.win.commitWindowScale(p.viewScale)
+		if hc.isClosed() {
+			return
+		}
 	}
 	if root := p.tree.rootNode(); root != nil {
 		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)

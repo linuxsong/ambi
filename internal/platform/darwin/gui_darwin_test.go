@@ -147,12 +147,12 @@ func dispatchMain(tb testing.TB, dead *atomic.Bool, enqueue func(func()), timeou
 
 func onAnyMain(t *testing.T, fn func()) {
 	t.Helper()
-	if gui != nil {
-		onMain(t, fn)
-		return
-	}
 	if isMainThread() {
 		fn()
+		return
+	}
+	if gui != nil {
+		onMain(t, fn)
 		return
 	}
 	dispatchMain(t, &mainPumpDead, func(work func()) {
@@ -2268,21 +2268,44 @@ func TestMainThreadDispatchGuard(t *testing.T) {
 	if got := (mainAbort{msg: "sentinel-msg"}).String(); got != "sentinel-msg" {
 		t.Fatalf("mainAbort.String() = %q, want %q", got, "sentinel-msg")
 	}
+	callerLine := func() int {
+		_, _, ln, _ := runtime.Caller(1)
+		return ln
+	}
+	var wantLine int
 	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		wantLine = callerLine() + 1
 		mainFatalf("formatted %s=%d", "x", 7)
 	})
-	if !tb.fataled || !strings.Contains(tb.msg, "gui_darwin_test.go:") || !strings.Contains(tb.msg, "formatted x=7") || strings.Contains(tb.msg, "panic on") {
-		t.Fatalf("mainFatalf branch: fataled=%v msg=%q", tb.fataled, tb.msg)
+	wantMsg := fmt.Sprintf("gui_darwin_test.go:%d: formatted x=7", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") {
+		t.Fatalf("mainFatalf branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
 	}
 	assertPumpAlive("after mainFatalf")
 
 	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		wantLine = callerLine() + 1
 		mainFail("plain", "-", 42)
 	})
-	if !tb.fataled || !strings.Contains(tb.msg, "gui_darwin_test.go:") || !strings.Contains(tb.msg, "plain-42") || strings.Contains(tb.msg, "panic on") {
-		t.Fatalf("mainFail branch: fataled=%v msg=%q", tb.fataled, tb.msg)
+	wantMsg = fmt.Sprintf("gui_darwin_test.go:%d: plain-42", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") {
+		t.Fatalf("mainFail branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
 	}
 	assertPumpAlive("after mainFail")
+
+	// 2b. Reentrant onAnyMain inside an outer main-thread closure executes inline
+	// without deadlocking and propagates mainAbort to the outermost dispatchMain.
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		onAnyMain(t, func() {
+			wantLine = callerLine() + 1
+			mainFatalf("reentrant %d", 99)
+		})
+	})
+	wantMsg = fmt.Sprintf("gui_darwin_test.go:%d: reentrant 99", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") || strings.Contains(tb.msg, "timed out") {
+		t.Fatalf("reentrant onAnyMain branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
+	}
+	assertPumpAlive("after reentrant onAnyMain mainFatalf")
 
 	// 3. Unexpected panic branches (ordinary value and nil panic) keep the pump alive.
 	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
@@ -2316,9 +2339,21 @@ func TestMainThreadDispatchGuard(t *testing.T) {
 		enqueued++
 		workerCh <- work
 	}
-	tb = runCaptured(&dead, oneShotEnqueue, 5*time.Second, "isolated worker", func() {
-		runtime.Goexit()
-	})
+	tb = &fakeTB{}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			if _, ok := r.(fakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		dispatchMain(tb, &dead, oneShotEnqueue, 5*time.Second, false, "isolated worker", func() {
+			runtime.Goexit()
+		})
+	}()
 	<-workerDone
 	if !tb.fataled || !dead.Load() || !strings.Contains(tb.msg, "runtime.Goexit") {
 		t.Fatalf("goexit branch: fataled=%v dead=%v msg=%q", tb.fataled, dead.Load(), tb.msg)
@@ -2338,7 +2373,19 @@ func TestMainThreadDispatchGuard(t *testing.T) {
 
 	// 5. Timeout branch with a dropping enqueue.
 	var timeoutDead atomic.Bool
-	tb = runCaptured(&timeoutDead, func(func()) {}, 20*time.Millisecond, "drop worker", func() {})
+	tb = &fakeTB{}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			if _, ok := r.(fakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		dispatchMain(tb, &timeoutDead, func(func()) {}, 20*time.Millisecond, false, "drop worker", func() {})
+	}()
 	if !tb.fataled || timeoutDead.Load() || !strings.Contains(tb.msg, "timed out waiting for the drop worker") {
 		t.Fatalf("timeout branch: fataled=%v dead=%v msg=%q", tb.fataled, timeoutDead.Load(), tb.msg)
 	}

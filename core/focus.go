@@ -109,13 +109,13 @@ type focusState struct {
 	nextPasteEpoch        uint64
 }
 
+func nodeFocusPruned(n *RenderNode) bool {
+	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) != 0
+}
+
 func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
-	return n != nil &&
-		n.flags&flagDead == 0 &&
+	return !nodeFocusPruned(n) &&
 		n.flags&flagFocusable != 0 &&
-		n.flags&flagHidden == 0 &&
-		n.flags&flagDisabled == 0 &&
-		n.flags&flagFocusExcluded == 0 &&
 		!nodeBlockedByOwnOverlay(n)
 }
 
@@ -254,8 +254,7 @@ func buildOverlayTabPlan(t *treeStore, plan *overlayTabPlan, modalFilter *Render
 		}
 		var insertAfter NodeID
 		var insertAfterHost NodeID
-		if insertAfterNode != nil &&
-			insertAfterNode.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) == 0 &&
+		if !nodeFocusPruned(insertAfterNode) &&
 			!nodeBlockedByOverlay(t, insertAfterNode) {
 			if owner := rovingTabOwner(insertAfterNode); owner != nil {
 				insertAfterNode = owner
@@ -331,7 +330,7 @@ func collectTabStopsWithPlan(t *treeStore, root *RenderNode, dst []NodeID) []Nod
 }
 
 func skipFocusTraversalNode(n *RenderNode) bool {
-	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) != 0 || n.isOverlayHost()
+	return nodeFocusPruned(n) || n.isOverlayHost()
 }
 
 func collectTabStopsWithPlanNode(t *treeStore, n *RenderNode, plan *overlayTabPlan, dst []NodeID) []NodeID {

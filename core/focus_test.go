@@ -1072,16 +1072,26 @@ func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
 		t.Fatal("programmatic Ref.Focus must reject focus-excluded node")
 	}
 
-	// Hit paintSub short-circuit (:442-450) on paint-wrap while preserving nextCtx.focusExcluded.
+	// Hit paintSub short-circuit (:442-450) on paint-wrap while preserving nextCtx.focusExcluded,
+	// forcing deep-btn to re-resolve and actively consume nextCtx.focusExcluded.
 	pNode := tree.arena.resolve(paintSubRef.NodeID())
-	if pNode.cold != nil && pNode.cold.dynStyle != nil && pNode.cold.dynStyle.paintSub != nil {
-		pNode.cold.dynStyle.paintSub.state = computedCheck
-		tree.markDirty(pNode, dirtyStyle)
-		hc.Frame()
-		deepNode := tree.arena.resolve(btnDeepRef.NodeID())
-		if deepNode.flags&flagFocusExcluded == 0 {
-			t.Fatal("paintSub short-circuit dropped inherited focusExcluded")
-		}
+	if pNode == nil || pNode.cold == nil || pNode.cold.dynStyle == nil || pNode.cold.dynStyle.paintSub == nil {
+		t.Fatalf("expected paint-wrap paintSub node, got %+v", pNode)
+	}
+	deepNode := tree.arena.resolve(btnDeepRef.NodeID())
+	if deepNode == nil {
+		t.Fatal("expected deep-btn node")
+	}
+	deepNode.flags &^= flagFocusExcluded
+	tree.markDirty(deepNode, dirtyStyle)
+	pNode.cold.dynStyle.paintSub.state = computedCheck
+	tree.markDirty(pNode, dirtyStyle)
+	hc.Frame()
+	if pNode.cold.dynStyle.paintSub.state != computedClean {
+		t.Fatalf("expected paintSub short-circuit to settle computedClean, got %v", pNode.cold.dynStyle.paintSub.state)
+	}
+	if deepNode.flags&flagFocusExcluded == 0 {
+		t.Fatal("paintSub short-circuit dropped inherited focusExcluded")
 	}
 
 	// Modal overlay inside ExcludeFocus(true) host is isolated and focusable!

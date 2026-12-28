@@ -3802,6 +3802,58 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		if hits2 != 0 {
 			t.Fatalf("hide->unmount before drain fired OnDismiss: %d", hits2)
 		}
+
+		// P2-4: hide parent overlay with captured nested child overlay, then unmount owner before drain ->
+		// markNodeDead must call invalidateDismissTickets() marking the nested ticket Invalidated and 0 child OnDismiss.
+		hideOwner := NewState(false)
+		mountOwner := NewState(true)
+		nestedChildHits := 0
+		hcOwnerDead := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				if !mountOwner.Get(cx) {
+					return Div()
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						Content: func(*Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { nestedChildHits++ },
+									Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+								}),
+							).Style(NewStyle().Width(60).Height(50).Build())
+						},
+					}),
+				).Style(NewStyle().Width(100).Height(60).Hidden(hideOwner.Get(cx)).Build())
+			}),
+		})
+		defer hcOwnerDead.Close()
+		ownerTree := hcOwnerDead.win.pipeline.tree
+		ownerOvID := ownerTree.overlays[0]
+		ownerOv := ownerTree.arena.resolve(ownerOvID).overlayCold()
+		hcOwnerDead.win.input.dispatchDepth++
+		hideOwner.Set(true)
+		hcOwnerDead.Frame()
+		if len(ownerOv.nestedHiddenTickets) != 1 || ownerOv.nestedHiddenTickets[0].state != dismissTicketOpen {
+			t.Fatalf("expected 1 open nestedHiddenTicket on owner, got %+v", ownerOv.nestedHiddenTickets)
+		}
+		capturedNestedTk := ownerOv.nestedHiddenTickets[0]
+		mountOwner.Set(false)
+		hcOwnerDead.Frame()
+		if capturedNestedTk.state != dismissTicketInvalidated {
+			t.Fatalf("markNodeDead did not invalidate captured nested ticket: state=%v", capturedNestedTk.state)
+		}
+		hcOwnerDead.win.input.dispatchDepth--
+		hcOwnerDead.Settle()
+		if nestedChildHits != 0 {
+			t.Fatalf("unmounted owner fired nested child OnDismiss: %d", nestedChildHits)
+		}
 	})
 
 	t.Run("live_snapshot_onDismiss_and_nil_callback_revive_visible_overlay", func(t *testing.T) {
@@ -3838,6 +3890,39 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		hc.Settle()
 		if v1Hits != 1 || v2Hits != 0 {
 			t.Fatalf("live snapshot v1->v2 mismatch: v1=%d v2=%d, want 1/0", v1Hits, v2Hits)
+		}
+
+		// 1b. P2-5: Live Queued v1 -> nil (with DismissOnHidden=false) deferred drain still invokes snapshotted v1.
+		hidNil := NewState(false)
+		clearCB := NewState(false)
+		v1NilHits := 0
+		hcV1Nil := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				spec := OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { v1NilHits++ },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+				}
+				if clearCB.Get(cx) {
+					spec.DismissOnHidden = false
+					spec.OnDismiss = nil
+				}
+				return Div(Overlay(spec)).Style(NewStyle().Width(80).Height(40).Hidden(hidNil.Get(cx)).Build())
+			}),
+		})
+		defer hcV1Nil.Close()
+		hcV1Nil.win.input.dispatchDepth++
+		hidNil.Set(true)
+		hcV1Nil.Frame() // live entry queued with snapshotted v1
+		clearCB.Set(true)
+		hcV1Nil.Frame() // clears spec.onDismiss -> nil & dismissOnHidden -> false while queued
+		hcV1Nil.win.input.dispatchDepth--
+		hcV1Nil.Settle()
+		if v1NilHits != 1 {
+			t.Fatalf("live Queued v1->nil deferred drain mismatch: v1NilHits=%d, want 1", v1NilHits)
 		}
 
 		// 2. Codex P1-1 regression: same-frame hide -> visible restore (frozen in Pending) while changing
@@ -3941,6 +4026,53 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 			t.Fatalf("4-key priority order = %v, want [attached modal late-nonmodal]", order)
 		}
 
+		// 1b. P2-5: Same-frame hide of two sibling overlays preserves non-drifting declIdx via
+		// overlayScratch.prevOverlays (0 and 1, not both 0) and drains in declIdx desc when
+		// (modalRank, attached, openSeq) match.
+		hideSib := NewState(false)
+		var sibOrder []string
+		hcSib := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { sibOrder = append(sibOrder, "A") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 60, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { sibOrder = append(sibOrder, "B") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hideSib.Get(cx)).Build())
+			}),
+		})
+		defer hcSib.Close()
+		sibTree := hcSib.win.pipeline.tree
+		ovAID, ovBID := sibTree.overlays[0], sibTree.overlays[1]
+		hcSib.win.input.dispatchDepth++
+		hideSib.Set(true)
+		hcSib.Frame()
+		ovA := sibTree.arena.resolve(ovAID).overlayCold()
+		ovB := sibTree.arena.resolve(ovBID).overlayCold()
+		if ovA.hiddenDismissKey.declIdx != 0 || ovB.hiddenDismissKey.declIdx != 1 {
+			t.Fatalf("prevOverlays drifted same-frame declIdx: A=%d B=%d, want 0/1",
+				ovA.hiddenDismissKey.declIdx, ovB.hiddenDismissKey.declIdx)
+		}
+		// Align openSeq on queued entries to isolate the 4th key (declIdx desc) under real drain.
+		for i := range hcSib.win.pipeline.lifecycle.pendingHiddenDismissals {
+			hcSib.win.pipeline.lifecycle.pendingHiddenDismissals[i].priority.openSeq = 42
+		}
+		hcSib.win.input.dispatchDepth--
+		hcSib.Settle()
+		if !slices.Equal(sibOrder, []string{"B", "A"}) {
+			t.Fatalf("equal-(modalRank,attached,openSeq) declIdx drain order = %v, want [B A]", sibOrder)
+		}
+
 		// 2. ADR-108 phaseDraining contract: calling hc.Frame() synchronously inside DismissOnHidden OnDismiss
 		// panics with lifecyclePhaseError, and defer re-enqueues remaining entries so second overlay still dismisses.
 		hidePanic := NewState(false)
@@ -4037,13 +4169,13 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		pipe := hcCross.win.pipeline
 		l := &pipe.lifecycle
 		futureRan := false
-		futureTicket := &overlayDismissTicket{openSeq: 999, state: dismissTicketOpen}
+		futureTicket := &overlayDismissTicket{state: dismissTicketOpen}
 		l.hiddenDismissFrameGen = 2
 		l.pendingHiddenDismissals = []pendingHiddenDismiss{
 			{
 				frameGen: 2,
 				priority: overlayPriorityKey{openSeq: 1},
-				ticket:   &overlayDismissTicket{openSeq: 1, state: dismissTicketOpen},
+				ticket:   &overlayDismissTicket{state: dismissTicketOpen},
 				isLive:   false,
 				onDismiss: func(*Cx) {
 					// Inject future frameGen=3 entry while preserving entry.frameGen <= l.hiddenDismissFrameGen.
@@ -4105,7 +4237,7 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		deadWinApp.postMu.Unlock()
 		deadWinCalled := false
 		hcDeadWin.win.pipeline.runPendingHiddenDismiss(pendingHiddenDismiss{
-			ticket:    &overlayDismissTicket{openSeq: 1, state: dismissTicketOpen},
+			ticket:    &overlayDismissTicket{state: dismissTicketOpen},
 			onDismiss: func(*Cx) { deadWinCalled = true },
 		})
 		if deadWinCalled {
@@ -4142,7 +4274,7 @@ func TestOverlayDismissOnHiddenContract(t *testing.T) {
 		// Windowless detached nested dismiss + dead App early return + nil guards.
 		wlDetachedCalled := 0
 		wlPipe.runPendingHiddenDismiss(pendingHiddenDismiss{
-			ticket:    &overlayDismissTicket{openSeq: 2, state: dismissTicketOpen},
+			ticket:    &overlayDismissTicket{state: dismissTicketOpen},
 			isLive:    false,
 			onDismiss: func(*Cx) { wlDetachedCalled++ },
 			theme:     LightTheme(),

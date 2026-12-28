@@ -821,9 +821,6 @@ var goroutineIDBufPool = sync.Pool{
 
 func currentGoroutineID() uint64 {
 	buf, _ := goroutineIDBufPool.Get().(*[64]byte)
-	if buf == nil {
-		buf = new([64]byte)
-	}
 	n := runtime.Stack(buf[:], false)
 	const prefix = "goroutine "
 	var id uint64

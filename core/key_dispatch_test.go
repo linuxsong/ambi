@@ -1646,11 +1646,59 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 			t.Fatalf("live Ref.Activate mismatch: click=%d action=%d, want 1/1", clickHits, actionHits)
 		}
 
+		// Active revoked dispatch stack (hide->show bumps hideGen while window stays visible+active):
+		// Ref.Activate must hit inActiveDispatchRevoked() and be a strict no-op.
+		hc1.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hc1.win.hide()
+		hc1.win.show()
+		if !hc1.win.isVisibleActive() || !hc1.win.input.inActiveDispatchRevoked() {
+			t.Fatal("expected visible active window with revoked active dispatch stack")
+		}
+		okRef.Activate(cx1)
+		hc1.win.finishInputDispatch(true)
+		if clickHits != 1 || actionHits != 1 {
+			t.Fatalf("revoked-dispatch Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
 		// Closed window no-op.
 		hc2.Close()
 		otherWinRef.Activate(&Cx{app: app, win: hc2.win})
 		if clickHits != 1 {
 			t.Fatalf("closed window Ref.Activate fired click: %d", clickHits)
 		}
+
+		// P2-6: Live window (!w.closed, visible & active) bound to a closed App (!app.isAlive()):
+		// detach from deadApp.windows before closeApp() so win stays open while deadApp transitions to appClosed.
+		deadApp := NewApp()
+		var deadAppOnErrs []error
+		deadApp.OnError(func(err error) { deadAppOnErrs = append(deadAppOnErrs, err) })
+		deadClicks := 0
+		deadRef := NewRef()
+		hcLiveWinDeadApp := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    deadApp,
+			Width:  120,
+			Height: 80,
+			Root: Div().Ref(deadRef).Focusable(true).Action(actFire).Style(NewStyle().Width(50).Height(30).Build()).
+				OnClick(func(*Cx) { deadClicks++ }),
+		})
+		deadApp.windows = nil
+		deadApp.closeApp()
+		if hcLiveWinDeadApp.win.closed || !hcLiveWinDeadApp.win.isVisibleActive() || deadApp.isAlive() {
+			t.Fatalf("expected live visible active window with dead App: closed=%v visActive=%v alive=%v",
+				hcLiveWinDeadApp.win.closed, hcLiveWinDeadApp.win.isVisibleActive(), deadApp.isAlive())
+		}
+		deadCx := &Cx{app: deadApp, win: hcLiveWinDeadApp.win}
+		if err := deadCx.Dispatch(actFire); !errors.Is(err, context.Canceled) {
+			t.Fatalf("live-win/dead-app Cx.Dispatch err = %v, want context.Canceled", err)
+		}
+		if len(deadAppOnErrs) != 0 || len(hcLiveWinDeadApp.win.errLedger.entries) != 0 || len(deadApp.errLedger.entries) != 0 {
+			t.Fatalf("live-win/dead-app Cx.Dispatch recorded errors: onErr=%d winLedger=%d appLedger=%d",
+				len(deadAppOnErrs), len(hcLiveWinDeadApp.win.errLedger.entries), len(deadApp.errLedger.entries))
+		}
+		deadRef.Activate(deadCx)
+		if deadClicks != 0 {
+			t.Fatalf("live-win/dead-app Ref.Activate fired click: %d", deadClicks)
+		}
+		hcLiveWinDeadApp.Close()
 	})
 }

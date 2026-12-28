@@ -1137,7 +1137,6 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 
 	scopeRef := NewRef()
 	childRef := NewRef()
-	nestedScopeRef := NewRef()
 	nestedChildRef := NewRef()
 	ovChildRef := NewRef()
 	nonScopeChildRef := NewRef()
@@ -1167,7 +1166,7 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 					// Nested node with both InteractionScope + InheritInteractionState (co-existence publishing).
 					Div(
 						Div().ID("nested-child").Ref(nestedChildRef).InheritInteractionState(true).Style(childStyle),
-					).ID("nested-scope").Ref(nestedScopeRef).InteractionScope(true).InheritInteractionState(true).
+					).ID("nested-scope").InteractionScope(true).InheritInteractionState(true).
 						Style(NewStyle().Width(40).Height(40).Build()).Paint(PaintBindings{Background: paintBg}).Ref(paintSubRef),
 					Overlay(OverlaySpec{
 						Position: &Point{X: 150, Y: 10},
@@ -1208,15 +1207,27 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 		t.Fatalf("overlay child leaked outer scope hover: %+v", got)
 	}
 
-	// 2. Hit paintSub short-circuit on nested-scope while keeping interactionFlags intact.
+	// 2. Hit paintSub short-circuit on nested-scope while keeping interactionFlags intact,
+	// forcing nested-child to re-resolve and actively consume nextCtx.interactionFlags.
 	pNode := tree.arena.resolve(paintSubRef.NodeID())
-	if pNode.cold != nil && pNode.cold.dynStyle != nil && pNode.cold.dynStyle.paintSub != nil {
-		pNode.cold.dynStyle.paintSub.state = computedCheck
-		tree.markDirty(pNode, dirtyStyle)
-		hc.Frame()
-		if got := childBg(nestedChildRef); got != wantHover {
-			t.Fatalf("paintSub short-circuit dropped interactionFlags: %+v", got)
-		}
+	if pNode == nil || pNode.cold == nil || pNode.cold.dynStyle == nil || pNode.cold.dynStyle.paintSub == nil {
+		t.Fatalf("expected nested-scope paintSub node, got %+v", pNode)
+	}
+	nestedChild := tree.arena.resolve(nestedChildRef.NodeID())
+	if nestedChild == nil || nestedChild.cold == nil || nestedChild.cold.dynStyle == nil {
+		t.Fatalf("expected nested-child dynStyle node, got %+v", nestedChild)
+	}
+	nestedChild.cold.dynStyle.lastStateFlags = 0
+	nestedChild.cold.dynStyle.resolved.bg = wantBase
+	tree.markDirty(nestedChild, dirtyStyle)
+	pNode.cold.dynStyle.paintSub.state = computedCheck
+	tree.markDirty(pNode, dirtyStyle)
+	hc.Frame()
+	if pNode.cold.dynStyle.paintSub.state != computedClean {
+		t.Fatalf("expected paintSub short-circuit to settle computedClean, got %v", pNode.cold.dynStyle.paintSub.state)
+	}
+	if got := childBg(nestedChildRef); got != wantHover {
+		t.Fatalf("paintSub short-circuit dropped interactionFlags: %+v, want %+v", got, wantHover)
 	}
 
 	// 3. Move pointer onto non-scope plain-host (at x=80, y=95): scope-host loses hover (needWake=true),
@@ -1251,10 +1262,25 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 	hostDisabled.Set(false)
 	hc.Frame()
 
-	// 6. Hidden InteractionScope host hits effStyleHidden branch in nodeScopeInteractionFlags.
+	// 6. Hidden InteractionScope host strips transientPointerStateFlags in live Phase 2 and direct helper.
+	hc.Blur()
+	hc.Frame()
 	scopeNode.flags |= flagHasHover
+	scopeNode.addInhDirtyMask(inhInteraction)
+	tree.markDirty(scopeNode, dirtyStyle)
+	hc.Frame()
+	if got := childBg(childRef); got != wantHover {
+		t.Fatalf("pre-hide hover propagation failed: %+v, want %+v", got, wantHover)
+	}
 	hostHidden.Set(true)
 	hc.Frame()
+	childNode := tree.arena.resolve(childRef.NodeID())
+	if got := childBg(childRef); got != wantBase {
+		t.Fatalf("hidden InteractionScope leaked hover style to child: %+v, want %+v", got, wantBase)
+	}
+	if childNode.cold == nil || childNode.cold.dynStyle == nil || childNode.cold.dynStyle.lastStateFlags&transientPointerStateFlags != 0 {
+		t.Fatalf("hidden InteractionScope leaked transient flags to child: %+v", childNode.cold)
+	}
 	if got := nodeScopeInteractionFlags(scopeNode, flagHasHover, false, true); got&transientPointerStateFlags != 0 {
 		t.Fatalf("hidden scope must strip transientPointerStateFlags: got %#x", got)
 	}
@@ -1283,12 +1309,35 @@ func TestDivInteractionScopeAndInheritState(t *testing.T) {
 		t.Fatalf("diffInheritedStyleCtx missed inhInteraction: %#x", m)
 	}
 
-	// 9. Static InteractionScope host clearHoverFlag returns needWake==true.
-	tStatic := newTreeStore(NewApp())
-	pStatic := newFramePipeline(tStatic, nil)
-	pStatic.runSyncFrame(Div().InteractionScope(true).Style(NewStyle().Width(50).Height(50).Build()), 100, 100, 1)
-	if r := tStatic.rootNode(); r == nil || r.cold != nil {
-		t.Fatalf("static InteractionScope(true) must stay cold == nil: %+v", r)
+	// 9. Static InteractionScope(true) host stays cold==nil and both clearHoverFlag and
+	// syncInteractionFlags return needWake==true while marking dirtyStyle + inhInteraction.
+	hcStatic := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  100,
+		Height: 100,
+		Root:   Div().InteractionScope(true).Style(NewStyle().Width(50).Height(50).Build()),
+	})
+	defer hcStatic.Close()
+	staticRoot := hcStatic.win.pipeline.tree.rootNode()
+	if staticRoot == nil || staticRoot.cold != nil {
+		t.Fatalf("static InteractionScope(true) must stay cold == nil: %+v", staticRoot)
+	}
+	staticRoot.flags |= flagHasHover
+	staticRoot.dirty = 0
+	staticRoot.setInhDirtyMask(0)
+	if !hcStatic.win.input.clearHoverFlag(staticRoot.id) {
+		t.Fatal("clearHoverFlag on static InteractionScope(true) host must return needWake==true")
+	}
+	if staticRoot.dirty&dirtyStyle == 0 || staticRoot.inhDirtyMask()&inhInteraction == 0 {
+		t.Fatalf("clearHoverFlag on static InteractionScope(true) missed dirty masks: dirty=%#x inh=%#x", staticRoot.dirty, staticRoot.inhDirtyMask())
+	}
+	staticRoot.flags |= flagHasActive
+	staticRoot.dirty = 0
+	staticRoot.setInhDirtyMask(0)
+	if !hcStatic.win.input.syncInteractionFlags(staticRoot.id) {
+		t.Fatal("syncInteractionFlags on static InteractionScope(true) host must return needWake==true")
+	}
+	if staticRoot.dirty&dirtyStyle == 0 || staticRoot.inhDirtyMask()&inhInteraction == 0 {
+		t.Fatalf("syncInteractionFlags on static InteractionScope(true) missed dirty masks: dirty=%#x inh=%#x", staticRoot.dirty, staticRoot.inhDirtyMask())
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after InteractionScope tests failed: %v", err)

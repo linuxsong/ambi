@@ -1542,12 +1542,16 @@ func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
 							}
 							if popDismissBlock {
 								blockTarget.Set(true)
+								// White-box mutation simulating synchronous node state change to exercise
+								// the post-dismiss resolvePendingRovingActivateTarget re-check (ADR-108 State.Set
+								// takes effect on the next frame, not synchronously inside phaseDraining).
 								if n := hc.win.pipeline.tree.arena.resolve(ref2.NodeID()); n != nil {
 									n.flags |= flagBlockActivation
 								}
 							}
 							if popDismissDisable {
 								activateOnMove.Set(false)
+								// White-box mutation for the same post-dismiss synchronous re-check guard.
 								if n := hc.win.pipeline.tree.arena.resolve(ref2.NodeID()); n != nil {
 									if g := rovingDirectOwner(n); g != nil && g.cold != nil && g.cold.roving != nil {
 										g.cold.roving.opts.ActivateOnMove = false
@@ -1580,6 +1584,36 @@ func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
 		sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
 		if hc.win.focus.nodeID != subRef.NodeID() || len(activated) != 0 {
 			t.Fatalf("moving into subgroup must not ActivateOnMove: focus=%d activated=%v", hc.win.focus.nodeID, activated)
+		}
+
+		// 2b. P1-1 regression: SendKey(Right) followed by SendKey(Home) before Frame() cancels
+		// pending focus to t2 and pending ActivateOnMove, leaving focus on t1 with zero activation.
+		hc.win.requestFocusRef(ref1)
+		hc.Frame()
+		activated = nil
+		// No-pending in-place Home must preserve focusVisible and pendingSeq untouched.
+		seqIdle := hc.win.focus.pendingSeq
+		visIdle := hc.win.focus.focusVisible
+		hc.win.sendKey(KeyEvent{Key: KeyHome})
+		if hc.win.focus.pendingSeq != seqIdle || hc.win.focus.focusVisible != visIdle {
+			t.Fatalf("idle in-place Home mutated focus state: seq %d->%d vis %v->%v", seqIdle, hc.win.focus.pendingSeq, visIdle, hc.win.focus.focusVisible)
+		}
+		// Now dispatch Right (queues pending focus to t2 + ActivateOnMove) followed immediately by
+		// Home (resolves in place to committed slot t1) before Frame() runs.
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hc.win.dispatchKeyEvent(KeyEvent{Key: KeyRight})
+		if hc.win.focus.pending.kind == focusIntentNone || !hc.win.focus.pendingRovingActivate.active {
+			t.Fatal("expected Right to queue pending focus and ActivateOnMove before Home")
+		}
+		hc.win.dispatchKeyEvent(KeyEvent{Key: KeyHome})
+		if hc.win.focus.pending.kind != focusIntentNone || hc.win.focus.pendingRovingActivate.active {
+			t.Fatal("in-place Home did not cancel pending focus and ActivateOnMove")
+		}
+		hc.win.finishInputDispatch(true)
+		hc.Settle()
+		if hc.win.focus.nodeID != ref1.NodeID() || len(activated) != 0 {
+			t.Fatalf("SendKey(Right)->SendKey(Home) before Frame() failed to cancel pending focus/activation: focus=%d want=%d activated=%v",
+				hc.win.focus.nodeID, ref1.NodeID(), activated)
 		}
 
 		// 3. Re-entrant setPendingFocus away and back to same targetID invalidates pendingRovingActivate.
@@ -1730,6 +1764,8 @@ func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
 						DismissOnOutsideClick: true,
 						OnDismiss: func(*Cx) {
 							showNonTrig.Set(false)
+							// White-box mutation exercising core/roving.go:458 post-dismiss synchronous
+							// resolvePendingRovingActivateTarget re-check guard under suppress==false.
 							if n := hcNT.win.pipeline.tree.arena.resolve(ntRef2.NodeID()); n != nil {
 								n.flags |= flagBlockActivation
 							}
@@ -1745,6 +1781,57 @@ func TestRovingActiveWrapperAndAsyncActivateOnMove(t *testing.T) {
 		sendKeyAndSettle(hcNT, KeyEvent{Key: KeyRight})
 		if len(nonTrigActivated) != 0 {
 			t.Fatalf("post-dismiss blocked target must not activate: %v", nonTrigActivated)
+		}
+
+		// (e) Public API blocking inside non-trigger OnDismiss (Focus / Blur / hide):
+		// each cancels Stage 3 activation via pendingSeq/gen/dispatchRevoked without white-box mutation.
+		for _, mode := range []string{"focus", "blur", "hide"} {
+			pubOpen := NewState(true)
+			var pubActs []string
+			pRef1, pRef2, pRef3 := NewRef(), NewRef(), NewRef()
+			var hcPub *headlessCore
+			hcPub = newTestHeadless(t, corebridge.HeadlessConfig{
+				Width:  220,
+				Height: 120,
+				Root: Func(func(cx *Cx) Element {
+					var ovContent func(*Cx) Element
+					if pubOpen.Get(cx) {
+						ovContent = func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) }
+					}
+					return Column(
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActivateOnMove: true},
+							Row(
+								Div().Ref(pRef1).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).OnClick(func(*Cx) { pubActs = append(pubActs, "p1") }),
+								Div().Ref(pRef2).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).OnClick(func(*Cx) { pubActs = append(pubActs, "p2") }),
+								Div().Ref(pRef3).Focusable(true).Style(NewStyle().Width(30).Height(24).Build()).OnClick(func(*Cx) { pubActs = append(pubActs, "p3") }),
+							),
+						),
+						Overlay(OverlaySpec{
+							Position:              &Point{X: 120, Y: 60},
+							DismissOnOutsideClick: true,
+							OnDismiss: func(dcx *Cx) {
+								pubOpen.Set(false)
+								switch mode {
+								case "focus":
+									pRef3.Focus(dcx)
+								case "blur":
+									dcx.Blur()
+								case "hide":
+									hcPub.win.hide()
+								}
+							},
+							Content: ovContent,
+						}),
+					)
+				}),
+			})
+			hcPub.win.requestFocusRef(pRef1)
+			hcPub.Frame()
+			sendKeyAndSettle(hcPub, KeyEvent{Key: KeyRight})
+			if len(pubActs) != 0 {
+				t.Fatalf("public API OnDismiss(%s) failed to cancel ActivateOnMove: %v", mode, pubActs)
+			}
+			hcPub.Close()
 		}
 
 		// Exercise popDismissBlock & popDismissDisable flags cleanly on trigger overlay too.

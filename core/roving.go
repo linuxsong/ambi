@@ -137,9 +137,8 @@ func syncNodeRoving(c *nodeCold, meta elemMeta) {
 }
 
 func nodeHasLiveRoving(n *RenderNode) bool {
-	return n != nil &&
+	return !nodeFocusPruned(n) &&
 		!n.isOverlayHost() &&
-		n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) == 0 &&
 		!nodeBlockedByOwnOverlay(n) &&
 		n.cold != nil &&
 		n.cold.roving != nil
@@ -185,7 +184,7 @@ func recordRovingFocus(t *treeStore, focusedID NodeID) {
 }
 
 func rovingScanSkip(n *RenderNode) bool {
-	return n == nil || n.flags&(flagDead|flagHidden|flagDisabled|flagFocusExcluded) != 0 || n.isOverlayHost()
+	return nodeFocusPruned(n) || n.isOverlayHost()
 }
 
 func firstRovingActiveSlot(t *treeStore, g, cur *RenderNode, inheritedActive bool) *RenderNode {
@@ -481,7 +480,14 @@ func (w *Window) handleRovingGroupKey(t *treeStore, g, from *RenderNode, ev KeyE
 	next := pickRovingTarget(st, cmd, opts.Boundary)
 	// Consume in place without calling requestFocusNode so focusVisible is preserved
 	// and nested subgroups whose focus differs from ActiveRef are never pulled back.
+	// If an earlier key in the same pre-frame batch queued a pending focus or
+	// ActivateOnMove transaction, cancel it so returning to the current slot wins.
 	if next.node == st.matchedSlot.node {
+		if w.focus.pending.kind != focusIntentNone || w.focus.pendingRovingActivate.active {
+			w.focus.pending = pendingFocusIntent{}
+			w.focus.pendingSeq++
+			w.focus.pendingRovingActivate.invalidate()
+		}
 		return true
 	}
 	seqBefore := w.focus.pendingSeq

@@ -125,8 +125,7 @@ const (
 // shared by interactive dismissal paths (invokeMarkedOverlayDismissFn), live
 // hidden-dismissal entries, and detached nested hidden-dismissal snapshots.
 type overlayDismissTicket struct {
-	openSeq uint64
-	state   overlayDismissTicketState
+	state overlayDismissTicketState
 }
 
 func cloneOverlayDismissTicket(src *overlayDismissTicket) *overlayDismissTicket {
@@ -2228,8 +2227,7 @@ func (p *framePipeline) assignOverlayOpenSeqs(s *overlayScratch) {
 		ov.openSeq = p.tree.nextOverlayOpenSeq
 		ov.dismissTicket.invalidate()
 		ov.dismissTicket = &overlayDismissTicket{
-			openSeq: ov.openSeq,
-			state:   dismissTicketOpen,
+			state: dismissTicketOpen,
 		}
 	}
 	for _, id := range s.placedOrder {

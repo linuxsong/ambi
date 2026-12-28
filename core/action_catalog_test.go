@@ -628,9 +628,11 @@ func TestDivDeclareActionCatalogAndIsolation(t *testing.T) {
 	showHost := NewState(true)
 	useB := NewState(false)
 	clearDecl := NewState(false)
+	showModal := NewState(false)
 	hostRef := NewRef()
 	cardClicks := 0
 	keyBubbleHits := 0
+	bgActionHits := 0
 
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
 		App:                  app,
@@ -646,19 +648,31 @@ func TestDivDeclareActionCatalogAndIsolation(t *testing.T) {
 			if clearDecl.Get(cx) {
 				desc = nil
 			}
-			return Div(
-				Div().ID("decl-div").Ref(hostRef).Focusable(true).
-					DeclareAction(actA).DeclareAction(desc).
-					Style(NewStyle().Width(80).Height(40).Hidden(!showHost.Get(cx)).Build()),
-			).Style(NewStyle().Width(120).Height(80).Build()).
-				OnClick(func(*Cx) { cardClicks++ }).
-				OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
-					if ev.Key == KeyEnter {
-						keyBubbleHits++
-						return true
-					}
-					return false
-				})
+			var modalContent func(*Cx) Element
+			if showModal.Get(cx) {
+				modalContent = func(*Cx) Element {
+					return Div().ID("modal-box").Focusable(true).Style(NewStyle().Width(60).Height(40).Build())
+				}
+			}
+			return Column(
+				Div(
+					Div().ID("decl-div").Ref(hostRef).Focusable(true).
+						DeclareAction(actA).DeclareAction(desc).
+						Style(NewStyle().Width(80).Height(40).Hidden(!showHost.Get(cx)).Build()),
+				).Style(NewStyle().Width(120).Height(80).Build()).
+					OnClick(func(*Cx) { cardClicks++ }).
+					OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+						if ev.Key == KeyEnter {
+							keyBubbleHits++
+							return true
+						}
+						return false
+					}),
+				Overlay(OverlaySpec{
+					Modal:   true,
+					Content: modalContent,
+				}),
+			)
 		}),
 	})
 	defer hc.Close()
@@ -718,6 +732,30 @@ func TestDivDeclareActionCatalogAndIsolation(t *testing.T) {
 	if app.lookupAction("catalog.beta") != nil {
 		t.Fatal("clearing DeclareAction(nil) must remove action from catalog")
 	}
+
+	// (d) Modal isolation: restore DeclareAction(actA) on background Div, register app handler,
+	// and open Modal overlay -> background DeclareAction-only Div neither bypasses modal blocking
+	// on pointer/key input nor unlocks modal-blocked indirect dispatch.
+	useB.Set(false)
+	clearDecl.Set(false)
+	app.On(actA.Handle(func(*Cx) error {
+		bgActionHits++
+		return nil
+	}))
+	showModal.Set(true)
+	hc.Frame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 20, Y: 20}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+	hc.win.sendKey(KeyEvent{Key: KeyEnter})
+	hc.Frame()
+	if cardClicks != 1 || keyBubbleHits != 1 {
+		t.Fatalf("DeclareAction-only background Div bypassed modal overlay: clicks=%d keys=%d", cardClicks, keyBubbleHits)
+	}
+	if handled, err := hc.win.dispatchIndirectInScope(hostRef.NodeID(), actA, activeModalNode(tree)); handled || !errors.Is(err, errModalBlockedAction) || bgActionHits != 0 {
+		t.Fatalf("DeclareAction-only background Div unlocked modal-blocked dispatch: handled=%v err=%v hits=%d", handled, err, bgActionHits)
+	}
+	showModal.Set(false)
+	hc.Frame()
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after DeclareAction transitions failed: %v", err)
 	}

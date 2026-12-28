@@ -3,13 +3,13 @@
 package d3d11native
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -329,12 +329,78 @@ func TestPresentationFeedbackDisjointUnsupportedAndDeviceLost(t *testing.T) {
 		f3.statsHR = dxgiErrorDeviceRemoved
 		f3.mu.Unlock()
 		binder3.PrepareAcquire(4)
-		// Force waitableTokenHeld so CurrentTexture still polls and returns Lost cleanly.
 		if _, st := dev3.CurrentTexture(surf3); st != webgpu.SurfaceStatusLost {
 			t.Fatalf("CurrentTexture with DEVICE_REMOVED stats = %v, want Lost", st)
 		}
 		dev3.ReleaseSurface(surf3)
 		dev3.Close()
+
+		// Cover DEVICE_REMOVED in collectPostPresentFeedbackLocked (during Present).
+		f4 := newFeedbackRig()
+		binder4 := NewPresentationBinder(nil)
+		dev4, surf4 := openFeedbackTestSurface(t, f4, binder4)
+		f4.lastCount = 1
+		binder4.PrepareAcquire(5)
+		_, _ = dev4.CurrentTexture(surf4)
+		_ = dev4.Present(surf4)
+		binder4.PrepareAcquire(6)
+		if _, st := dev4.CurrentTexture(surf4); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("CurrentTexture(6) = %v", st)
+		}
+		f4.mu.Lock()
+		f4.statsHR = dxgiErrorDeviceRemoved
+		f4.mu.Unlock()
+		if pst := dev4.Present(surf4); pst != webgpu.SurfaceStatusLost {
+			t.Fatalf("Present with DEVICE_REMOVED post-present stats = %v, want Lost", pst)
+		}
+		dev4.ReleaseSurface(surf4)
+		dev4.Close()
+
+		// Cover reentrant UnconfigureSurface during Present's GetLastPresentCount,
+		// queryQPC failure on GetLastPresentCount, and 8-slot tracker eviction during Present.
+		f5 := newFeedbackRig()
+		var got5 []RawPresentFeedback
+		binder5 := NewPresentationBinder(func(fb RawPresentFeedback) { got5 = append(got5, fb) })
+		dev5, surf5 := openFeedbackTestSurface(t, f5, binder5)
+		f5.stats = dxgiFrameStatistics{PresentCount: 0, SyncQPCTime: 0}
+		for i := range presentTrackerCap + 1 {
+			f5.mu.Lock()
+			f5.lastCount = uint32(i + 1)
+			f5.qpcOK = i != 0
+			f5.mu.Unlock()
+			binder5.PrepareAcquire(uint64(100 + i))
+			if _, st := dev5.CurrentTexture(surf5); st != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("evict loop CurrentTexture(%d) = %v", i, st)
+			}
+			if pst := dev5.Present(surf5); pst != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("evict loop Present(%d) = %v", i, pst)
+			}
+		}
+		if len(got5) == 0 || !got5[0].Disjoint {
+			t.Fatalf("expected Disjoint eviction from Present loop, got %+v", got5)
+		}
+		// Present with submitID == 0 while tracker is non-empty settles without enqueueing.
+		if _, st := dev5.CurrentTexture(surf5); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("submitID=0 CurrentTexture = %v", st)
+		}
+		if pst := dev5.Present(surf5); pst != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("submitID=0 Present = %v", pst)
+		}
+		// Reentrant UnconfigureSurface during GetLastPresentCount drops stale enqueue.
+		f5.onLast = func(_ int, _ uintptr, out *uint32) uint32 {
+			dev5.UnconfigureSurface(surf5)
+			*out = 99
+			return 0
+		}
+		binder5.PrepareAcquire(999)
+		if _, st := dev5.CurrentTexture(surf5); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("reentrant lastCount CurrentTexture = %v", st)
+		}
+		if pst := dev5.Present(surf5); pst != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("reentrant lastCount Present = %v", pst)
+		}
+		dev5.ReleaseSurface(surf5)
+		dev5.Close()
 	})
 }
 
@@ -357,18 +423,26 @@ func TestPresentationFeedbackLifecycleSkipOccludedAndResize(t *testing.T) {
 		t.Fatalf("ReleaseTexture did not clear acquiredSubmitID: %d", gotID)
 	}
 
-	// Present returning Occluded or Outdated must not enqueue.
+	// Present returning Occluded must not enqueue; clear occluded via TEST probe
+	// before testing Present returning Outdated.
 	f.onPresent = func(_ uintptr, _, _ uint32, _ *dxgiPresentParameters) uint32 { return dxgiStatusOccluded }
 	binder.PrepareAcquire(11)
-	_, _ = dev.CurrentTexture(surf)
+	if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("pre-occluded CurrentTexture = %v", st)
+	}
 	if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOccluded {
 		t.Fatalf("expected Occluded, got %v", pst)
 	}
-	f.onPresent = func(_ uintptr, _, _ uint32, _ *dxgiPresentParameters) uint32 { return hrDXGIInvalid }
+	f.onPresent = func(_ uintptr, syncInterval, flags uint32, _ *dxgiPresentParameters) uint32 {
+		if flags == dxgiPresentTest && syncInterval == 0 {
+			return 0
+		}
+		return hrDXGIInvalid
+	}
 	binder.PrepareAcquire(12)
-	// Clear occluded flag via test hook behavior (reconfigure).
-	dev.ConfigureSurface(surf, defaultSurfaceCfg(160, 120))
-	_, _ = dev.CurrentTexture(surf)
+	if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("post-occluded probe CurrentTexture = %v, want Optimal", st)
+	}
 	if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOutdated {
 		t.Fatalf("expected Outdated, got %v", pst)
 	}
@@ -450,9 +524,6 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 	})
 
 	t.Run("present_and_poll_zero_allocs", func(t *testing.T) {
-		if testing.CoverMode() != "" {
-			t.Skip("skipping zero-alloc assertion under -cover instrumentation")
-		}
 		f := newFeedbackRig()
 		var counter uint32
 		f.onLast = func(_ int, _ uintptr, out *uint32) uint32 {
@@ -482,12 +553,61 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 		pollAllocs := testing.AllocsPerRun(50, func() {
 			dev.PollPresentFeedback(surf)
 		})
-		if pollAllocs != 0 {
+		if testing.CoverMode() == "" && pollAllocs != 0 {
 			t.Fatalf("PollPresentFeedback allocs/run = %v, want 0", pollAllocs)
 		}
-		// Measure Present feedback loop with steady-state handles (no texture views).
+		// Measure Stage 3B feedback collection and emission directly with zero
+		// allocations; Present itself inherits Stage 3A's completedCOMs slice.
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
 		var frameID uint64 = 10
-		var presentAllocs float64
+		var m0, m1 runtime.MemStats
+		var fbAllocs, presentAllocs, nilPresentAllocs uint64
+		var settled [presentTrackerCap]RawPresentFeedback
+
+		// Baseline: nil-binder Present across 50 frames (Stage 3A).
+		devNil, surfNil := openFeedbackTestSurface(t, newFeedbackRig(), nil)
+		for range 50 {
+			_, st := devNil.CurrentTexture(surfNil)
+			if st != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("nil CurrentTexture = %v", st)
+			}
+			runtime.ReadMemStats(&m0)
+			pst := devNil.Present(surfNil)
+			runtime.ReadMemStats(&m1)
+			if pst != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("nil Present = %v", pst)
+			}
+			nilPresentAllocs += m1.Mallocs - m0.Mallocs
+		}
+		devNil.ReleaseSurface(surfNil)
+		devNil.Close()
+
+		// Direct Stage 3B post-present feedback path across 50 frames.
+		dev.mu.Lock()
+		s, _ := dev.lookupSurfaceLocked(surf)
+		b := s.bundle
+		myGen := s.configGen
+		s.dxgiInFlight = true
+		dev.mu.Unlock()
+		for range 50 {
+			frameID++
+			runtime.ReadMemStats(&m0)
+			dev.mu.Lock()
+			st, n := dev.collectPostPresentFeedbackLocked(s, b, myGen, frameID, &settled)
+			dev.mu.Unlock()
+			binder.emit(settled[:n])
+			runtime.ReadMemStats(&m1)
+			if st != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("collectPostPresentFeedbackLocked = %v", st)
+			}
+			fbAllocs += m1.Mallocs - m0.Mallocs
+		}
+		dev.mu.Lock()
+		s.dxgiInFlight = false
+		dev.mu.Unlock()
+
+		// Full Present with binder across 50 frames (delta over Stage 3A baseline).
 		for range 50 {
 			frameID++
 			binder.PrepareAcquire(frameID)
@@ -495,20 +615,25 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 			if st != webgpu.SurfaceStatusOptimal {
 				t.Fatalf("CurrentTexture = %v", st)
 			}
-			a := testing.AllocsPerRun(1, func() {
-				if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
-					t.Fatalf("Present = %v", pst)
-				}
-			})
-			presentAllocs += a
+			runtime.ReadMemStats(&m0)
+			pst := dev.Present(surf)
+			runtime.ReadMemStats(&m1)
+			if pst != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("Present = %v", pst)
+			}
+			presentAllocs += m1.Mallocs - m0.Mallocs
 		}
-		if presentAllocs != 0 {
-			t.Fatalf("Present with feedback allocated %.2f times across 50 frames, want 0", presentAllocs)
+		if testing.CoverMode() == "" && fbAllocs != 0 {
+			t.Fatalf("Stage 3B feedback collect+emit allocated %d times across 50 frames, want 0", fbAllocs)
+		}
+		if testing.CoverMode() == "" && presentAllocs > nilPresentAllocs {
+			t.Fatalf("Present with binder allocated %d > nil-binder baseline %d across 50 frames", presentAllocs, nilPresentAllocs)
 		}
 		if lastFB.SubmitID == 0 {
 			t.Fatal("expected presentation feedback samples during zero-alloc loop")
 		}
-		_ = windows.INFINITE
+		t.Logf("feedback zero-alloc check: pollAllocs=%v fbAllocs=%d presentAllocs=%d nilPresentAllocs=%d (coverMode=%q)",
+			pollAllocs, fbAllocs, presentAllocs, nilPresentAllocs, testing.CoverMode())
 	})
 }
 

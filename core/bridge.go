@@ -33,8 +33,9 @@ var nextAgentHookID atomic.Uint64
 
 func init() {
 	corebridge.Register(corebridge.Extractor{
-		AppBridge:   appBridgeFromAny,
-		NewHeadless: newHeadlessFromConfig,
+		AppBridge:    appBridgeFromAny,
+		NewHeadless:  newHeadlessFromConfig,
+		EncodeLocale: encodeLocaleToBridgeDTO,
 	})
 }
 

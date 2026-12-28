@@ -633,4 +633,102 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("bridge_codec_valid_invalid_enums_and_headless_guards", func(t *testing.T) {
+		// EncodeLocale handles Locale, *Locale, typed-nil *Locale, nil, and invalid enums.
+		var nilLocPtr *Locale
+		if got := encodeLocaleToBridgeDTO(nil); got.RegionalFormat != "" {
+			t.Fatalf("encodeLocaleToBridgeDTO(nil) = %+v", got)
+		}
+		if got := encodeLocaleToBridgeDTO(nilLocPtr); got.RegionalFormat != "" {
+			t.Fatalf("encodeLocaleToBridgeDTO(nil *Locale) = %+v", got)
+		}
+		if got := encodeLocaleToBridgeDTO("bad"); got.RegionalFormat != "" {
+			t.Fatalf("encodeLocaleToBridgeDTO(bad) = %+v", got)
+		}
+		thu := time.Thursday
+		valid8 := platform.NumberGrouping{
+			Kind:       platform.NumberGroupingPattern,
+			Sizes:      [8]uint8{3, 2, 1, 2, 3, 2, 1, 9},
+			Count:      8,
+			RepeatLast: true,
+		}
+		src := Locale{
+			Languages:            []string{"de-DE"},
+			RegionalFormat:       "de-DE",
+			FirstWeekday:         &thu,
+			HourCycle:            HourCycle24,
+			DecimalSeparator:     ",",
+			GroupingSeparator:    ".",
+			sourceRegionalFormat: "de-DE",
+			numberFormatRegion:   "C",
+			hasNumberSource:      true,
+			numberGrouping:       valid8,
+		}
+		dto := encodeLocaleToBridgeDTO(&src)
+		if round := decodeLocaleFromBridgeDTO(dto); !localeEqual(round, src) {
+			t.Fatalf("bridge round-trip mismatch: got %+v, want %+v", round, src)
+		}
+		// Disabled grouping and invalid grouping encode safely.
+		dis := Locale{HourCycle: HourCycle12, numberGrouping: platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}}
+		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(dis)); dec.HourCycle != HourCycle12 || dec.numberGrouping.Kind != platform.NumberGroupingDisabled {
+			t.Fatalf("disabled grouping round-trip = %+v", dec)
+		}
+		badEnc := Locale{HourCycle: HourCycle(99), numberGrouping: platform.NumberGrouping{Kind: platform.NumberGroupingPattern, Count: 9}}
+		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(badEnc)); dec.HourCycle != HourCycleDefault || dec.numberGrouping.Kind != platform.NumberGroupingUnset {
+			t.Fatalf("invalid enum encode fallback = %+v", dec)
+		}
+		// Invalid DTO enums decode safely without panicking.
+		for _, badDTO := range []corebridge.LocaleDTO{
+			{HourCycle: 99, NumberGrouping: corebridge.NumberGroupingDTO{Kind: 99}},
+			{NumberGrouping: corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingPattern, Count: 9, Sizes: [8]uint8{3, 3, 3, 3, 3, 3, 3, 3}}},
+			{NumberGrouping: corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingPattern, Count: 2, Sizes: [8]uint8{3, 0}}},
+			{NumberGrouping: corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingPattern, Count: 2, Sizes: [8]uint8{9, 10}}},
+		} {
+			dec := decodeLocaleFromBridgeDTO(badDTO)
+			if dec.HourCycle != HourCycleDefault || dec.numberGrouping.Kind != platform.NumberGroupingUnset {
+				t.Fatalf("decodeLocaleFromBridgeDTO(%+v) = %+v", badDTO, dec)
+			}
+		}
+		// Appearance=99 falls back to AppearanceLight.
+		prefs, motion := decodeSystemPreferencesFromBridgeDTO(corebridge.SystemPreferencesDTO{Appearance: 99})
+		if prefs.Appearance != AppearanceLight || motion != platform.MotionFull {
+			t.Fatalf("Appearance=99 decode = (%v, %v), want (Light, MotionFull)", prefs.Appearance, motion)
+		}
+		// Nil and closed headlessCore guards.
+		var nilHC *headlessCore
+		nilHC.SetSystemPreferences(corebridge.SystemPreferencesDTO{Appearance: corebridge.AppearanceDark})
+		nilHC.SetSystemLocale(corebridge.LocaleDTO{RegionalFormat: "fr-FR"})
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  80,
+			Height: 40,
+			Root:   Div().Style(NewStyle().Width(80).Height(40).Build()),
+		})
+		hc.SetSystemPreferences(corebridge.SystemPreferencesDTO{
+			Appearance:     corebridge.AppearanceDark,
+			AccentRGBA:     [4]float32{0.1, 0.4, 0.9, 1.0},
+			HasAccentColor: true,
+			ReducedMotion:  true,
+		})
+		if sp := hc.app.SystemPreferences(); sp.Appearance != AppearanceDark || !sp.HasAccentColor || !hc.app.ReducedMotion() {
+			t.Fatalf("live headlessCore.SetSystemPreferences mismatch: %+v rm=%v", sp, hc.app.ReducedMotion())
+		}
+		hc.SetSystemLocale(corebridge.LocaleDTO{
+			Languages:         []string{"de-DE"},
+			RegionalFormat:    "de-DE",
+			DecimalSeparator:  ";",
+			GroupingSeparator: "'",
+		})
+		if loc := hc.app.SystemLocale(); !loc.hasNumberSource || loc.sourceRegionalFormat != "de-DE" || loc.ResolvedDecimalSeparator() != ";" {
+			t.Fatalf("live headlessCore.SetSystemLocale did not auto-pair manual separators: %+v", loc)
+		}
+		hc.Close()
+		hc.SetSystemPreferences(corebridge.SystemPreferencesDTO{Appearance: corebridge.AppearanceLight})
+		hc.SetSystemLocale(corebridge.LocaleDTO{RegionalFormat: "fr-FR"})
+		if hc.app.SystemPreferences().Appearance != AppearanceDark || hc.app.SystemLocale().RegionalFormat != "de-DE" {
+			t.Fatalf("closed headlessCore accepted system env writes: prefs=%+v loc=%+v",
+				hc.app.SystemPreferences(), hc.app.SystemLocale())
+		}
+	})
 }

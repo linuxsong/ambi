@@ -89,6 +89,7 @@ type HeadlessHandle interface {
 	EnableAsyncClipboardMode(enabled bool)
 	SettleAsyncClipboardWrite(err error) bool
 	HeadlessAsyncBridge
+	HeadlessSystemEnvBridge
 }
 
 // HeadlessAsyncBridge exposes the 12 approved headless stubs for outbound shell,
@@ -106,6 +107,13 @@ type HeadlessAsyncBridge interface {
 	SetPermissionStatus(kind, status uint8)
 	SetPermissionRequestResult(kind, status uint8)
 	PermissionSettingsOpened() []uint8
+}
+
+// HeadlessSystemEnvBridge exposes the headless stubs for synchronous system
+// preferences and locale injection.
+type HeadlessSystemEnvBridge interface {
+	SetSystemPreferences(prefs SystemPreferencesDTO)
+	SetSystemLocale(locale LocaleDTO)
 }
 
 // ActivationBridge is an optional narrow interface implemented by core's

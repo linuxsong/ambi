@@ -2306,4 +2306,70 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
+func decodeAppearanceFromBridge(v uint8) Appearance {
+	switch v {
+	case corebridge.AppearanceDark:
+		return AppearanceDark
+	default:
+		return AppearanceLight
+	}
+}
+
+func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) (SystemPreferences, platform.MotionMode) {
+	var accent Color
+	if dto.HasAccentColor {
+		accent = ResolvedColor{
+			R: dto.AccentRGBA[0],
+			G: dto.AccentRGBA[1],
+			B: dto.AccentRGBA[2],
+			A: dto.AccentRGBA[3],
+		}.Color()
+	}
+	motion := platform.MotionFull
+	if dto.ReducedMotion {
+		motion = platform.MotionWithoutMovement
+	}
+	prefs := normalizeSystemPreferences(SystemPreferences{
+		Appearance:          decodeAppearanceFromBridge(dto.Appearance),
+		AccentColor:         accent,
+		HasAccentColor:      dto.HasAccentColor,
+		ReducedMotion:       dto.ReducedMotion,
+		ReducedTransparency: dto.ReducedTransparency,
+		HighContrast:        dto.HighContrast,
+		ForcedColors:        dto.ForcedColors,
+		BoldText:            dto.BoldText,
+		TextScale:           dto.TextScale,
+		DoubleClickInterval: dto.DoubleClickInterval,
+		DragThreshold:       dto.DragThreshold,
+		CaretBlinkInterval:  dto.CaretBlinkInterval,
+		FullKeyboardAccess:  dto.FullKeyboardAccess,
+		ScreenReaderActive:  dto.ScreenReaderActive,
+	})
+	return prefs, motion
+}
+
+func (hc *headlessCore) SetSystemPreferences(dto corebridge.SystemPreferencesDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemPreferences")
+	if hc.isClosed() {
+		return
+	}
+	prefs, motion := decodeSystemPreferencesFromBridgeDTO(dto)
+	hc.app.applySystemPreferences(prefs, motion, true)
+}
+
+func (hc *headlessCore) SetSystemLocale(dto corebridge.LocaleDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemLocale")
+	if hc.isClosed() {
+		return
+	}
+	loc := pairManualLocaleSeparators(decodeLocaleFromBridgeDTO(dto))
+	hc.app.applySystemLocale(loc)
+}
+
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

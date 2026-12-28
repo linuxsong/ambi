@@ -67,6 +67,8 @@ type dummyHeadless struct {
 	clipErr    error
 	asyncClip  bool
 	settleNext bool
+	sysPrefs   []SystemPreferencesDTO
+	sysLocales []LocaleDTO
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -141,6 +143,10 @@ func (h *dummyHeadless) DismissNotificationEvent(string)                  {}
 func (h *dummyHeadless) SetPermissionStatus(uint8, uint8)                 {}
 func (h *dummyHeadless) SetPermissionRequestResult(uint8, uint8)          {}
 func (h *dummyHeadless) PermissionSettingsOpened() []uint8                { return nil }
+func (h *dummyHeadless) SetSystemPreferences(p SystemPreferencesDTO) {
+	h.sysPrefs = append(h.sysPrefs, p)
+}
+func (h *dummyHeadless) SetSystemLocale(l LocaleDTO) { h.sysLocales = append(h.sysLocales, l) }
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -153,6 +159,12 @@ func dummyExtractor() Extractor {
 		},
 		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 			return &dummyHeadless{cfg: cfg}
+		},
+		EncodeLocale: func(locale any) LocaleDTO {
+			if dto, ok := locale.(LocaleDTO); ok {
+				return dto
+			}
+			return LocaleDTO{}
 		},
 	}
 }
@@ -182,6 +194,9 @@ func TestUnregisteredPanics(t *testing.T) {
 	})
 	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
 		_ = NewHeadless(HeadlessConfig{Width: 640, Height: 480})
+	})
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = EncodeLocale(nil)
 	})
 }
 
@@ -233,6 +248,7 @@ func TestNilAndTypedNilReturnNil(t *testing.T) {
 			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 				return &dummyHeadless{cfg: cfg}
 			},
+			EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 		})
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -264,6 +280,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 				NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 					return &dummyHeadless{cfg: cfg}
 				},
+				EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 			})
 		})
 	})
@@ -273,7 +290,21 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 		t.Cleanup(resetForTest)
 		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
 			Register(Extractor{
+				AppBridge:    func(app any) AppHandle { return nil },
+				EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
+			})
+		})
+	})
+
+	t.Run("missing_encode_locale", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{
 				AppBridge: func(app any) AppHandle { return nil },
+				NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+					return &dummyHeadless{cfg: cfg}
+				},
 			})
 		})
 	})
@@ -318,6 +349,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 				return &dummyHeadless{cfg: cfg}
 			},
+			EncodeLocale: func(any) LocaleDTO { return LocaleDTO{RegionalFormat: "orig"} },
 		}
 		Register(ext)
 		ext.AppBridge = func(any) AppHandle {
@@ -325,6 +357,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 			return nil
 		}
 		ext.NewHeadless = nil
+		ext.EncodeLocale = nil
 
 		app := &dummyApp{name: "copied"}
 		if ah := AppBridge(app); ah == nil {
@@ -335,6 +368,9 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 		}
 		if hh := NewHeadless(HeadlessConfig{App: app}); hh == nil {
 			t.Fatal("NewHeadless returned nil after clearing caller extractor copy")
+		}
+		if got := EncodeLocale(nil); got.RegionalFormat != "orig" {
+			t.Fatalf("EncodeLocale after clearing caller copy = %+v, want RegionalFormat=orig", got)
 		}
 	})
 
@@ -679,6 +715,7 @@ func TestDeliverSecondInstance(t *testing.T) {
 		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 			return &dummyHeadless{cfg: cfg}
 		},
+		EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 	})
 
 	payload := SecondInstancePayload{
@@ -719,5 +756,122 @@ func TestDeliverSecondInstance(t *testing.T) {
 	actReject := &dummyActivationApp{result: false}
 	if DeliverSecondInstance(actReject, payload) {
 		t.Fatal("DeliverSecondInstance(actReject) = true, want false")
+	}
+}
+
+func TestEncodeLocaleBridge(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	// 1. Missing EncodeLocale must fail Register without poisoning the slot.
+	assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+		Register(Extractor{
+			AppBridge:   func(any) AppHandle { return nil },
+			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle { return &dummyHeadless{cfg: cfg} },
+		})
+	})
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = EncodeLocale(LocaleDTO{RegionalFormat: "en-US"})
+	})
+
+	// 2. Valid registration wires EncodeLocale and HeadlessSystemEnvBridge.
+	var encodedInputs []any
+	Register(Extractor{
+		AppBridge:   dummyExtractor().AppBridge,
+		NewHeadless: dummyExtractor().NewHeadless,
+		EncodeLocale: func(v any) LocaleDTO {
+			encodedInputs = append(encodedInputs, v)
+			if dto, ok := v.(LocaleDTO); ok {
+				return dto
+			}
+			return LocaleDTO{}
+		},
+	})
+
+	wed := time.Wednesday
+	validLocale := LocaleDTO{
+		Languages:            []string{"de-DE", "en-US"},
+		RegionalFormat:       "de-DE",
+		FirstWeekday:         &wed,
+		HourCycle:            HourCycle24,
+		DecimalSeparator:     ",",
+		GroupingSeparator:    ".",
+		SourceRegionalFormat: "de-DE",
+		NumberFormatRegion:   "C",
+		HasNumberSource:      true,
+		NumberGrouping: NumberGroupingDTO{
+			Kind:       NumberGroupingPattern,
+			Sizes:      [8]uint8{3, 2, 1, 2, 3, 2, 1, 9},
+			Count:      8,
+			RepeatLast: true,
+		},
+	}
+	if got := EncodeLocale(validLocale); got.RegionalFormat != "de-DE" ||
+		got.HourCycle != HourCycle24 ||
+		got.NumberFormatRegion != "C" ||
+		!got.HasNumberSource ||
+		got.FirstWeekday == nil || *got.FirstWeekday != time.Wednesday ||
+		got.NumberGrouping != validLocale.NumberGrouping {
+		t.Fatalf("EncodeLocale(validLocale) = %+v", got)
+	}
+	if got := EncodeLocale("unsupported"); got.RegionalFormat != "" || got.HasNumberSource {
+		t.Fatalf("EncodeLocale(unsupported) = %+v, want zero DTO", got)
+	}
+	if len(encodedInputs) != 2 {
+		t.Fatalf("EncodeLocale invocation count = %d, want 2", len(encodedInputs))
+	}
+
+	// 3. HeadlessHandle embeds HeadlessSystemEnvBridge and forwards valid & invalid enum DTOs.
+	hh := NewHeadless(HeadlessConfig{Width: 320, Height: 240})
+	var _ HeadlessSystemEnvBridge = hh
+	dh := hh.(*dummyHeadless)
+
+	validPrefs := SystemPreferencesDTO{
+		Appearance:          AppearanceDark,
+		AccentRGBA:          [4]float32{0.1, 0.4, 0.9, 1.0},
+		HasAccentColor:      true,
+		ReducedMotion:       true,
+		ReducedTransparency: true,
+		HighContrast:        true,
+		ForcedColors:        true,
+		BoldText:            true,
+		TextScale:           1.5,
+		DoubleClickInterval: 400 * time.Millisecond,
+		DragThreshold:       6,
+		CaretBlinkInterval:  600 * time.Millisecond,
+		FullKeyboardAccess:  false,
+		ScreenReaderActive:  true,
+	}
+	invalidPrefs := SystemPreferencesDTO{
+		Appearance: 99,
+	}
+	hh.SetSystemPreferences(validPrefs)
+	hh.SetSystemPreferences(invalidPrefs)
+
+	invalidLocales := []LocaleDTO{
+		{HourCycle: 99, NumberGrouping: NumberGroupingDTO{Kind: 99}},
+		{HourCycle: HourCycle12, NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingDisabled}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 8, Sizes: [8]uint8{3, 2, 1, 2, 3, 2, 1, 9}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 9, Sizes: [8]uint8{3, 3, 3, 3, 3, 3, 3, 3}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 2, Sizes: [8]uint8{3, 0}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 2, Sizes: [8]uint8{9, 10}}},
+	}
+	hh.SetSystemLocale(validLocale)
+	for _, loc := range invalidLocales {
+		hh.SetSystemLocale(loc)
+	}
+
+	if len(dh.sysPrefs) != 2 || dh.sysPrefs[0] != validPrefs || dh.sysPrefs[1].Appearance != 99 {
+		t.Fatalf("dummyHeadless sysPrefs = %+v", dh.sysPrefs)
+	}
+	if len(dh.sysLocales) != 1+len(invalidLocales) ||
+		dh.sysLocales[1].HourCycle != 99 ||
+		dh.sysLocales[1].NumberGrouping.Kind != 99 ||
+		dh.sysLocales[3].NumberGrouping.Count != 8 ||
+		dh.sysLocales[4].NumberGrouping.Count != 9 ||
+		dh.sysLocales[5].NumberGrouping.Sizes[1] != 0 ||
+		dh.sysLocales[6].NumberGrouping.Sizes[0] != 9 ||
+		dh.sysLocales[6].NumberGrouping.Sizes[1] != 10 {
+		t.Fatalf("dummyHeadless sysLocales = %+v", dh.sysLocales)
 	}
 }

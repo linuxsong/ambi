@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/localedata"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
@@ -657,4 +658,126 @@ func (cx *Cx) Locale() Locale {
 		return app.effectiveLocale().clone()
 	}
 	return app.localeSourceForRead().Get(cx)
+}
+
+func encodeHourCycleToBridge(hc HourCycle) uint8 {
+	switch hc {
+	case HourCycle12:
+		return corebridge.HourCycle12
+	case HourCycle24:
+		return corebridge.HourCycle24
+	default:
+		return corebridge.HourCycleDefault
+	}
+}
+
+func decodeHourCycleFromBridge(v uint8) HourCycle {
+	switch v {
+	case corebridge.HourCycle12:
+		return HourCycle12
+	case corebridge.HourCycle24:
+		return HourCycle24
+	default:
+		return HourCycleDefault
+	}
+}
+
+func encodeGroupingToBridge(g platform.NumberGrouping) corebridge.NumberGroupingDTO {
+	switch g.Kind {
+	case platform.NumberGroupingDisabled:
+		return corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingDisabled}
+	case platform.NumberGroupingPattern:
+		if !validNumberGrouping(g) {
+			return corebridge.NumberGroupingDTO{}
+		}
+		var sizes [8]uint8
+		copy(sizes[:g.Count], g.Sizes[:g.Count])
+		return corebridge.NumberGroupingDTO{
+			Kind:       corebridge.NumberGroupingPattern,
+			Sizes:      sizes,
+			Count:      g.Count,
+			RepeatLast: g.RepeatLast,
+		}
+	default:
+		return corebridge.NumberGroupingDTO{}
+	}
+}
+
+func decodeGroupingFromBridge(dto corebridge.NumberGroupingDTO) platform.NumberGrouping {
+	switch dto.Kind {
+	case corebridge.NumberGroupingDisabled:
+		return platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}
+	case corebridge.NumberGroupingPattern:
+		if dto.Count == 0 || int(dto.Count) > len(dto.Sizes) {
+			return platform.NumberGrouping{}
+		}
+		var sizes [8]uint8
+		copy(sizes[:dto.Count], dto.Sizes[:dto.Count])
+		g := platform.NumberGrouping{
+			Kind:       platform.NumberGroupingPattern,
+			Sizes:      sizes,
+			Count:      dto.Count,
+			RepeatLast: dto.RepeatLast,
+		}
+		if !validNumberGrouping(g) {
+			return platform.NumberGrouping{}
+		}
+		return g
+	default:
+		return platform.NumberGrouping{}
+	}
+}
+
+func encodeLocaleToBridgeDTO(locale any) corebridge.LocaleDTO {
+	var loc Locale
+	switch v := locale.(type) {
+	case Locale:
+		loc = v.clone()
+	case *Locale:
+		if v == nil {
+			return corebridge.LocaleDTO{}
+		}
+		loc = v.clone()
+	default:
+		return corebridge.LocaleDTO{}
+	}
+	return corebridge.LocaleDTO{
+		Languages:            loc.Languages,
+		RegionalFormat:       loc.RegionalFormat,
+		FirstWeekday:         loc.FirstWeekday,
+		HourCycle:            encodeHourCycleToBridge(loc.HourCycle),
+		DecimalSeparator:     loc.DecimalSeparator,
+		GroupingSeparator:    loc.GroupingSeparator,
+		SourceRegionalFormat: loc.sourceRegionalFormat,
+		NumberFormatRegion:   loc.numberFormatRegion,
+		HasNumberSource:      loc.hasNumberSource,
+		NumberGrouping:       encodeGroupingToBridge(loc.numberGrouping),
+	}
+}
+
+func decodeLocaleFromBridgeDTO(dto corebridge.LocaleDTO) Locale {
+	loc := Locale{
+		Languages:            slices.Clone(dto.Languages),
+		RegionalFormat:       dto.RegionalFormat,
+		HourCycle:            decodeHourCycleFromBridge(dto.HourCycle),
+		DecimalSeparator:     dto.DecimalSeparator,
+		GroupingSeparator:    dto.GroupingSeparator,
+		sourceRegionalFormat: dto.SourceRegionalFormat,
+		numberFormatRegion:   dto.NumberFormatRegion,
+		hasNumberSource:      dto.HasNumberSource,
+		numberGrouping:       decodeGroupingFromBridge(dto.NumberGrouping),
+	}
+	if dto.FirstWeekday != nil {
+		wd := *dto.FirstWeekday
+		loc.FirstWeekday = &wd
+	}
+	return loc
+}
+
+func pairManualLocaleSeparators(loc Locale) Locale {
+	if !loc.hasNumberSource && (loc.DecimalSeparator != "" || loc.GroupingSeparator != "") {
+		loc.sourceRegionalFormat = loc.RegionalFormat
+		loc.hasNumberSource = true
+	}
+	return loc
 }

@@ -203,6 +203,10 @@ func (w *window) createOnTheSpotIC() uintptr {
 // setPreedit replaces the composition; the change is reported by
 // deliverPreedit.
 func (w *window) setPreedit(text []rune, caret int) {
+	w.updatePreedit(text, caret, false)
+}
+
+func (w *window) updatePreedit(text []rune, caret int, fromXIM bool) {
 	if w.secure {
 		text = nil // a late draw for a composition before the password field
 	}
@@ -212,6 +216,7 @@ func (w *window) setPreedit(text []rune, caret int) {
 	w.preedit = text
 	w.preeditCaret = max(0, min(len(text), caret))
 	w.preeditDirty = true
+	w.preeditFromXIM = fromXIM
 }
 
 func (w *window) ximPreeditIgnored() bool {
@@ -222,7 +227,7 @@ func (w *window) ximPreeditReset() {
 	if w.ximPreeditIgnored() {
 		return
 	}
-	w.setPreedit(nil, 0)
+	w.updatePreedit(nil, 0, true)
 }
 
 func (w *window) drawPreedit(d *ximPreeditDraw) {
@@ -243,14 +248,14 @@ func (w *window) drawPreedit(d *ximPreeditDraw) {
 	if t := d.text; t != nil {
 		if t.str == nil && t.length > 0 {
 			// Only the feedback (highlighting) changed.
-			w.setPreedit(w.preedit, int(d.caret))
+			w.updatePreedit(w.preedit, int(d.caret), true)
 			return
 		}
 		repl = ximTextRunes(t)
 	}
 	text := make([]rune, 0, n-(end-first)+len(repl))
 	text = append(append(append(text, w.preedit[:first]...), repl...), w.preedit[end:]...)
-	w.setPreedit(text, int(d.caret))
+	w.updatePreedit(text, int(d.caret), true)
 }
 
 func (w *window) movePreeditCaret(d *ximPreeditCaret) {
@@ -271,7 +276,7 @@ func (w *window) movePreeditCaret(d *ximPreeditCaret) {
 	case ximAbsolutePosition:
 		pos = int(d.position)
 	}
-	w.setPreedit(w.preedit, pos)
+	w.updatePreedit(w.preedit, pos, true)
 	d.position = int32(w.preeditCaret) // the input method reads the result back
 }
 
@@ -299,7 +304,7 @@ func ximTextRunes(t *ximText) []rune {
 }
 
 // clearPreedit drops the composition (context reset or gone).
-func (w *window) clearPreedit() { w.setPreedit(nil, 0) }
+func (w *window) clearPreedit() { w.updatePreedit(nil, 0, false) }
 
 // clearPreeditSilent drops local preedit state without marking preeditDirty
 // so deliverPreedit does not echo Preedit("") into a new or reset session.
@@ -307,20 +312,23 @@ func (w *window) clearPreeditSilent() {
 	w.preedit = nil
 	w.preeditCaret = 0
 	w.preeditDirty = false
+	w.preeditFromXIM = false
 }
 
 // deliverPreedit reports changed compositions to the handlers. It runs
-// from the event loop, outside Xlib calls. Late non-empty preedit draws
-// after focus loss, field switch, or during XmbResetIC drain are dropped
-// consistently with acceptsIMCommit (P2-4).
+// from the event loop, outside Xlib calls. Late non-empty preedit draws and
+// XIM-originated empty resets after focus loss, field switch, or during
+// XmbResetIC drain are dropped consistently with acceptsIMCommit (P2-4, P2-1).
 func (p *plat) deliverPreedit() {
 	for _, w := range p.order {
 		if !w.preeditDirty || w.closed {
 			continue
 		}
+		fromXIM := w.preeditFromXIM
 		w.preeditDirty = false
+		w.preeditFromXIM = false
 		s, caret := string(w.preedit), len(string(w.preedit[:w.preeditCaret]))
-		if s != "" && !w.acceptsIMCommit() {
+		if (s != "" || fromXIM) && !w.acceptsIMCommit() {
 			imTrace("preedit window=%d dropped (inactive or stale field)", w.id)
 			w.preedit = nil
 			w.preeditCaret = 0

@@ -732,10 +732,24 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 
 type sessionIMEHandler struct {
 	imeRecorder
-	activeKey uint64
+	activeKey       uint64
+	onSessionActive func(uint64) bool
+	onTextState     func()
 }
 
-func (h *sessionIMEHandler) TextInputSessionActive(key uint64) bool { return h.activeKey == key }
+func (h *sessionIMEHandler) TextInputSessionActive(key uint64) bool {
+	if h.onSessionActive != nil {
+		return h.onSessionActive(key)
+	}
+	return h.activeKey == key
+}
+
+func (h *sessionIMEHandler) TextState() (platform.TextState, bool) {
+	if h.onTextState != nil {
+		h.onTextState()
+	}
+	return h.imeRecorder.TextState()
+}
 
 func TestWaylandAnonymousFieldKeyAndD4672Semantics(t *testing.T) {
 	var ops []uint32
@@ -918,6 +932,130 @@ func TestWaylandWaitForDoneSurroundingAndSilentEmptyDone(t *testing.T) {
 		s.applyTextInput(s.commits)
 		if len(h.events) != 0 {
 			t.Fatalf("empty done after same-session reset echoed Preedit: events=%v", h.events)
+		}
+	})
+}
+
+func TestWaylandR3CauseSequenceAndMatchesReentrancy(t *testing.T) {
+	newSeat := func() (*window, *inputSeat, *sessionIMEHandler, *[]string, *[]uint32) {
+		var sentSurrounds []string
+		var sentCauses []uint32
+		p := &Platform{
+			windows: make(map[uintptr]*window),
+			client: &client{
+				version: func(uintptr) uint32 { return 1 },
+				marshal: func(_ uintptr, op uint32, _ *wlInterface, _, _ uint32, args *uintptr) uintptr {
+					switch op {
+					case 3:
+						if args != nil {
+							sentSurrounds = append(sentSurrounds, nativeString(*args))
+						}
+					case 4:
+						if args != nil {
+							sentCauses = append(sentCauses, uint32(*args))
+						}
+					}
+					return 0
+				},
+			},
+		}
+		p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
+		h := &sessionIMEHandler{
+			imeRecorder: imeRecorder{doc: platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}},
+			activeKey:   77,
+		}
+		w := &window{p: p, surface: 42, handler: h, scale: 1}
+		p.windows[w.surface] = w
+		s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+		p.input.seats[1] = s
+		return w, s, h, &sentSurrounds, &sentCauses
+	}
+
+	// 1. P1-1: Deferred IMECommit cause (imeChangeInputMethod) must survive stale
+	//    TextChangeExternal on the pre-commit TextInput, and s.cause always resets
+	//    even when sendTextInput early-returns on next == s.sent.
+	t.Run("deferredCausePreservedAndAlwaysCleared", func(t *testing.T) {
+		w, s, _, surrounds, causes := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 10, CaretH: 16, ChangeCause: platform.TextChangeExternal})
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 20, CaretH: 16, ChangeCause: platform.TextChangeExternal})
+		*surrounds, *causes = nil, nil
+		s.batch = textInputBatch{commit: "X", preedit: "p", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(1) // waitForDone=true, s.cause=imeChangeInputMethod
+		s.batch = textInputBatch{preedit: "pp", cursorBegin: 2, cursorEnd: 2}
+		s.applyTextInput(2)
+		if !slices.Equal(*surrounds, []string{"oldX"}) || !slices.Equal(*causes, []uint32{imeChangeInputMethod}) || s.cause != imeChangeOther {
+			t.Fatalf("deferred cause mismatch: surrounds=%v causes=%v remCause=%d", *surrounds, *causes, s.cause)
+		}
+
+		// Simulate sendTextInput early-return (next == s.sent) after waitForDone:
+		// s.cause must still reset to imeChangeOther.
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "oldX", SelStart: 4, SelEnd: 4, CaretX: 30, CaretH: 16})
+		staleSerial := s.commits - 1
+		s.batch = textInputBatch{commit: "Y", preedit: "q", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(staleSerial)
+		if s.cause != imeChangeInputMethod {
+			t.Fatalf("expected deferred imeChangeInputMethod, got %d", s.cause)
+		}
+		// External edit reverts committed text back to already-sent "oldX" during waitForDone.
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "oldX", SelStart: 4, SelEnd: 4, CaretX: 30, CaretH: 16})
+		s.batch = textInputBatch{preedit: "qq", cursorBegin: 2, cursorEnd: 2}
+		s.applyTextInput(s.commits)
+		if s.cause != imeChangeOther {
+			t.Fatalf("s.cause leaked after no-op sendTextInput: got %d, want %d", s.cause, imeChangeOther)
+		}
+	})
+
+	// 2. P1-4: Pointer-reused SetTextInput and reentrant SetTextInput inside TextState
+	//    are distinguished by monotonic window.textInputSeq (no pointer aliasing).
+	t.Run("textInputSeqPointerReuseAndTextStateReentrancy", func(t *testing.T) {
+		w, s, h, surrounds, _ := newSeat()
+		ti := &platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 10, CaretH: 16}
+		w.SetTextInput(ti)
+		ti.CaretX = 20
+		w.SetTextInput(ti)
+		*surrounds = nil
+
+		// Reentrant SetTextInput inside TextState mutates the same *TextInput pointer
+		// during waitForDone; applyTextInput must discard the stale snapshot.
+		reentered := false
+		h.onTextState = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			ti.Text = "oldNEW"
+			ti.SelStart, ti.SelEnd = 6, 6
+			w.SetTextInput(ti)
+		}
+		s.batch = textInputBatch{commit: "X", preedit: "p", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(1)
+		h.onTextState = nil
+		if !reentered || s.pendingSurround.valid {
+			t.Fatalf("stale snapshot survived TextState reentrancy: reentered=%v pending=%+v", reentered, s.pendingSurround)
+		}
+		s.batch = textInputBatch{preedit: "pp", cursorBegin: 2, cursorEnd: 2}
+		s.applyTextInput(2)
+		if s.sent.surround.text != "oldNEW" || !slices.Equal(*surrounds, []string{"oldNEW"}) {
+			t.Fatalf("pointer-reused newer TextInput missed: sent=%+v surrounds=%v", s.sent.surround, *surrounds)
+		}
+	})
+
+	// 3. P1-6: Reentrant focus/session mutation inside matchesTextField (CheckTextInputSession)
+	//    must reject the batch before delivering IMECommit/Preedit to the new field.
+	t.Run("matchesTextFieldReentrantFocusChangeRejectsBatch", func(t *testing.T) {
+		w, s, h, _, _ := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretH: 16})
+		h.events = nil
+		h.onSessionActive = func(uint64) bool {
+			h.activeKey = 88
+			w.SetTextInput(&platform.TextInput{FieldKey: 88, Text: "other", SelStart: 5, SelEnd: 5, CaretH: 16})
+			return true
+		}
+		s.batch = textInputBatch{commit: "LEAK", preedit: "p", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(s.commits)
+		h.onSessionActive = nil
+		if len(h.events) != 0 || s.fieldKey != 88 {
+			t.Fatalf("batch leaked after matchesTextField reentrancy: events=%v fieldKey=%d", h.events, s.fieldKey)
 		}
 	})
 }

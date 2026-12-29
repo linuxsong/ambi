@@ -11,16 +11,20 @@ import (
 
 type commitRecorder struct {
 	platform.Handler
-	focus     string
-	activeKey uint64
-	useKey    bool
-	text      string
-	preedits  int
-	commits   []platform.IMECommitEvent
+	focus           string
+	activeKey       uint64
+	useKey          bool
+	onSessionActive func(uint64) bool
+	text            string
+	preedits        int
+	commits         []platform.IMECommitEvent
 }
 
 func (h *commitRecorder) TextInputFocused(id string) bool { return id == h.focus }
 func (h *commitRecorder) TextInputSessionActive(key uint64) bool {
+	if h.onSessionActive != nil {
+		return h.onSessionActive(key)
+	}
 	if !h.useKey {
 		return true
 	}
@@ -175,6 +179,83 @@ func TestX11ResetWindowIgnoresXIMPreeditAndCrossSessionSilent(t *testing.T) {
 	if h.preedits != 0 || len(w.preedit) != 0 || w.textFieldKey != 8 {
 		t.Fatalf("inactive cross-session SetTextInput echoed Preedit: preedits=%d rem=%q key=%d",
 			h.preedits, string(w.preedit), w.textFieldKey)
+	}
+}
+
+func TestX11R3CheckSessionReentrancyAndXIMEmptyPreeditEcho(t *testing.T) {
+	p := &plat{scale: 1, x: &xlibAPI{
+		utf8LookupString: func(_ uintptr, _ *xEvent, buf *byte, _ int32, _ *uint64, status *int32) int32 {
+			*buf, *status = 'z', lookupChars
+			return 1
+		},
+		mbResetIC:    func(uintptr) unsafe.Pointer { return nil },
+		eventsQueued: func(uintptr, int32) int32 { return 0 },
+	}}
+	h := &commitRecorder{useKey: true, activeKey: 7}
+	w := &window{p: p, h: h, ic: 1, icFocused: true, focused: true}
+	p.order = []*window{w}
+	w.SetTextInput(&platform.TextInput{FieldKey: 7})
+	w.syncIM()
+
+	// 1. P1-5: Reentrant SetTextInput inside CheckTextInputSession during SetTextInput
+	//    must win without being clobbered by the outer call.
+	reentered := false
+	h.onSessionActive = func(uint64) bool {
+		if reentered {
+			return true
+		}
+		reentered = true
+		h.activeKey = 9
+		w.SetTextInput(&platform.TextInput{FieldKey: 9})
+		return true
+	}
+	w.SetTextInput(&platform.TextInput{FieldKey: 8})
+	h.onSessionActive = nil
+	if !reentered || w.textFieldKey != 9 {
+		t.Fatalf("reentrant SetTextInput clobbered: reentered=%v fieldKey=%d", reentered, w.textFieldKey)
+	}
+	w.syncIM()
+
+	// 2. P1-5: Reentrant SetTextInput inside CheckTextInputSession during acceptsIMCommit
+	//    must reject the stale XIM commit.
+	h.onSessionActive = func(uint64) bool {
+		w.SetTextInput(&platform.TextInput{FieldKey: 9, CompositionResetSeq: 1})
+		return true
+	}
+	w.keyPress(&xEvent{})
+	h.onSessionActive = nil
+	if len(h.commits) != 0 {
+		t.Fatalf("stale XIM commit bypassed acceptsIMCommit textInputSeq guard: commits=%+v", h.commits)
+	}
+	w.syncIM()
+
+	// 3. P2-1: Between frames after focus moved (TextInputSessionActive == false),
+	//    XIM preeditDone and empty drawPreedit must not echo Preedit("") to the new focus.
+	w.preedit = []rune("拼")
+	w.preeditCaret = 1
+	h.activeKey = 10
+	w.ximPreeditReset()
+	p.deliverPreedit()
+	if h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("inter-frame XIM preeditDone echoed Preedit: preedits=%d rem=%q", h.preedits, string(w.preedit))
+	}
+
+	w.preedit = []rune("拼")
+	w.preeditCaret = 1
+	w.drawPreedit(&ximPreeditDraw{chgFirst: 0, chgLength: 1})
+	p.deliverPreedit()
+	if h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("inter-frame XIM empty drawPreedit echoed Preedit: preedits=%d rem=%q", h.preedits, string(w.preedit))
+	}
+
+	// Active session still receives normal XIM preeditDone cancellation.
+	w.preedit = []rune("拼")
+	w.preeditCaret = 1
+	h.activeKey = 9
+	w.ximPreeditReset()
+	p.deliverPreedit()
+	if h.preedits != 1 || len(w.preedit) != 0 {
+		t.Fatalf("active session XIM preeditDone dropped: preedits=%d rem=%q", h.preedits, string(w.preedit))
 	}
 }
 

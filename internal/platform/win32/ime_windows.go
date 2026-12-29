@@ -23,6 +23,7 @@ type imeState struct {
 	resetSeq   uint32   // last CompositionResetSeq within session
 	secure     bool     // it is a password field
 	generation uint64   // changes with the field or input context, including a switch back
+	commitSeq  uint64   // monotonic counter incremented on each delivered IMECommit
 	spot       textSpot // where it is, as last told to the input method
 
 	started      bool   // between WM_IME_STARTCOMPOSITION and WM_IME_ENDCOMPOSITION
@@ -135,6 +136,7 @@ func (w *window) applyIMEComposition(hasResult bool, resultText string, hasComp 
 	plan := win32PlanComposition(hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
 	switch plan.action {
 	case win32IMECommit:
+		w.ime.commitSeq++
 		w.ime.preedit, w.ime.preeditCaret = plan.nextPreedit, plan.nextCaret
 		w.p.enterUI()
 		w.h.IMECommit(plan.commit)
@@ -199,23 +201,30 @@ func (w *window) CommitComposition() {
 // separators). One that does not at once has the shown text committed,
 // its composition canceled and what it reports about it ignored.
 func (w *window) commitComposition() {
+	w.commitCompositionWith(w.completeComposition)
+}
+
+func (w *window) commitCompositionWith(complete func()) {
 	if !w.composing() {
 		return
 	}
 	gen := w.ime.generation
-	w.completeComposition()
+	commitSeq := w.ime.commitSeq
+	complete()
 	if w.closed {
 		return
 	}
-	if pre := w.ime.preedit; pre != "" {
+	if w.ime.commitSeq == commitSeq && w.ime.preedit != "" {
 		if !w.imeTargetCurrent(gen) {
 			if !w.closed && w.ime.generation == gen {
 				w.dropCompositionSilent()
 			}
 			return
 		}
+		pre := w.ime.preedit
 		w.ime.preedit, w.ime.preeditCaret = "", 0
 		if pre = sanitizeText(pre); pre != "" {
+			w.ime.commitSeq++
 			w.p.enterUI()
 			w.h.IMECommit(platform.IMECommitEvent{Text: pre})
 			w.p.leaveUI()
@@ -230,20 +239,24 @@ func (w *window) commitComposition() {
 		}
 		return
 	}
-	if w.ime.generation == gen && w.ime.started {
+	if w.ime.generation == gen && w.ime.preedit == "" && w.ime.started {
 		w.cancelComposition()
 	}
 }
 
-// dropCompositionSilent cancels the native IME and clears local preedit state
-// without notifying Handler.Preedit (used for same-session CompositionResetSeq
-// and stale-target rejection).
+// dropCompositionSilent clears local preedit state before canceling the native
+// IME so a synchronous WM_IME_ENDCOMPOSITION from CPS_CANCEL cannot echo
+// Preedit("") or recurse back into dropCompositionSilent.
 func (w *window) dropCompositionSilent() {
+	w.dropCompositionSilentWith(w.cancelComposition)
+}
+
+func (w *window) dropCompositionSilentWith(cancel func()) {
 	if !w.composing() {
 		return
 	}
-	w.cancelComposition()
 	w.ime.preedit, w.ime.preeditCaret = "", 0
+	cancel()
 }
 
 // dropComposition ends the composition without committing it, when the
@@ -270,6 +283,7 @@ func (w *window) cancelComposition() {
 	if himc == 0 {
 		return
 	}
+	w.ime.stale = true
 	call(procImmNotifyIME, himc, niCompositionStr, cpsCancel, 0)
 	w.ime.stale = !w.closed && int32(call(procImmGetCompositionStringW, himc, gcsCompStr, 0, 0)) > 0
 	call(procImmReleaseContext, w.hwnd, himc)

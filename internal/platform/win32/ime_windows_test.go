@@ -198,3 +198,56 @@ func TestWin32CommitCompositionFallbackAndSessionReset(t *testing.T) {
 			h3.preedits, w3.ime.preedit, w3.ime.fieldKey)
 	}
 }
+
+func TestWin32R3DropSilentReentrancyAndCommitSeqFallback(t *testing.T) {
+	// 1. P1-2: dropCompositionSilent clears local preedit before CPS_CANCEL so a
+	//    synchronous WM_IME_ENDCOMPOSITION neither echoes Preedit("") for an active
+	//    session nor recurses for an inactive session.
+	for _, activeKey := range []uint64{42, 99} {
+		h := &sessionResultHandler{activeKey: activeKey}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:      true,
+				focused:      true,
+				field:        true,
+				fieldKey:     42,
+				started:      true,
+				preedit:      "拼",
+				preeditCaret: len("拼"),
+			},
+		}
+		w.dropCompositionSilentWith(func() {
+			w.imeMessage(wmIMEEndComposition, 0, 0)
+		})
+		if len(h.preedits) != 0 || w.ime.preedit != "" || w.ime.started {
+			t.Fatalf("activeKey=%d: synchronous WM_IME_ENDCOMPOSITION leaked preedit or state: preedits=%+v preedit=%q started=%v",
+				activeKey, h.preedits, w.ime.preedit, w.ime.started)
+		}
+	}
+
+	// 2. P1-3: When CPS_COMPLETE synchronously delivers GCS_RESULTSTR + follow-up
+	//    GCS_COMPSTR via WM_IME_COMPOSITION, commitComposition must observe the
+	//    incremented commitSeq and skip fallback (no duplicate IMECommit, no stale=true).
+	h := &sessionResultHandler{activeKey: 7}
+	w := &window{
+		h: h,
+		ime: imeState{
+			enabled:      true,
+			focused:      true,
+			field:        true,
+			fieldKey:     7,
+			started:      true,
+			preedit:      "きょうは",
+			preeditCaret: len("きょうは"),
+		},
+	}
+	w.commitCompositionWith(func() {
+		w.imeResult("今日", true, "は", len("は"))
+	})
+	if len(h.commits) != 1 || h.commits[0].Text != "今日" || !h.commits[0].HasNextPreedit ||
+		h.commits[0].NextPreedit.Text != "は" || w.ime.stale || w.ime.preedit != "は" {
+		t.Fatalf("CPS_COMPLETE sync follow-up preedit corrupted by fallback: commits=%+v stale=%v preedit=%q",
+			h.commits, w.ime.stale, w.ime.preedit)
+	}
+}

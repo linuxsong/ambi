@@ -108,6 +108,7 @@ type window struct {
 	options       platform.WindowOptions
 	title         string
 	textInput     *platform.TextInput
+	textInputSeq  uint64 // monotonic revision incremented on every SetTextInput
 	accessibility *windowAccessibility
 	webHosts      *linuxwpe.WindowHosts
 

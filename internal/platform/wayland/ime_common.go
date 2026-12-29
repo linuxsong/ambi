@@ -122,24 +122,42 @@ func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32,
 }
 
 // waylandPreeditFallback selects the committed surrounding fallback for a
-// pure-preedit zwp_text_input_v3::done event. While w.textInput still matches
-// the TextInput snapshot recorded at the last commit or sync (curTI ==
-// commitTI), pending (from a commit deferred under waitForDone) takes
-// precedence over sent so deferred committed text is neither lost nor rolled
-// back by stale curTI.Text. Once a newer SetTextInput arrives (curTI !=
-// commitTI), returning an invalid fallback lets waylandCommittedSurrounding
-// read the newer curTI.Text instead.
+// pure-preedit zwp_text_input_v3::done event. While w.textInputSeq still
+// matches commitSeq recorded at the last commit or sync, pending (from a
+// commit deferred under waitForDone) takes precedence over sent so deferred
+// committed text is neither lost nor rolled back by stale curTI.Text. Once a
+// newer SetTextInput arrives (curSeq != commitSeq), returning an invalid
+// fallback lets waylandCommittedSurrounding read the newer TextInput.Text.
 func waylandPreeditFallback(
-	curTI, commitTI *platform.TextInput,
+	curSeq, commitSeq uint64,
 	pending, sent surroundingText,
 ) surroundingText {
-	if curTI != commitTI {
+	if curSeq != commitSeq {
 		return surroundingText{}
 	}
 	if pending.valid {
 		return pending
 	}
 	return sent
+}
+
+// waylandDoneChangeCause chooses zwp_text_input_v3::change_cause when flushing
+// surrounding_text at the end of applyTextInput. For a commit batch or a
+// pure-preedit batch still on the same TextInput revision (curSeq ==
+// commitSeq), pendingCause is preserved so a stale TextChangeExternal carried
+// on an earlier TextInput cannot overwrite a deferred imeChangeInputMethod.
+// Only when a newer TextInput revision arrived (curSeq != commitSeq) does
+// value.ChangeCause take effect (defaulting to imeChangeOther).
+func waylandDoneChangeCause(
+	isCommit bool,
+	curSeq, commitSeq uint64,
+	value *platform.TextInput,
+	pendingCause uint32,
+) uint32 {
+	if isCommit || curSeq == commitSeq {
+		return pendingCause
+	}
+	return waylandChangeCause(value, imeChangeOther)
 }
 
 // waylandCommittedSurrounding derives the committed surrounding text to report

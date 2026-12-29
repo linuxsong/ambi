@@ -176,6 +176,7 @@ type window struct {
 	textID       string // accessibility / legacy ID of the active text field
 	textFieldKey uint64 // non-zero monotonic IME session key (D4672)
 	textResetSeq uint32 // last CompositionResetSeq within session
+	textInputSeq uint64 // monotonic revision incremented on every SetTextInput
 	secure       bool   // the active field is a password field: keys bypass the input method
 	icFocused    bool
 	spotValid    bool   // spot has been sent to the current ic
@@ -185,11 +186,12 @@ type window struct {
 	focusPending, resetPending, spotPending bool
 	resetDraining                           bool // XmbResetIC itself queued events from the previous field
 
-	preedit      []rune                // on-the-spot composition (see preedit_linux.go)
-	preeditCaret int                   // in runes
-	preeditDirty bool                  // changed since last reported
-	webHosts     *linuxwpe.WindowHosts // lazy WPE WebView hosts (see webview_linux.go)
-	xdnd         xdndDragState
+	preedit        []rune                // on-the-spot composition (see preedit_linux.go)
+	preeditCaret   int                   // in runes
+	preeditDirty   bool                  // changed since last reported
+	preeditFromXIM bool                  // latest dirty preedit update originated from XIM callback
+	webHosts       *linuxwpe.WindowHosts // lazy WPE WebView hosts (see webview_linux.go)
+	xdnd           xdndDragState
 }
 
 // NewWindow implements platform.Platform.
@@ -1060,9 +1062,10 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
+	w.textInputSeq++
+	seq := w.textInputSeq
 	prevSession := w.textSession()
 	prevID := w.textID
-	w.textActive = ti != nil
 	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
 	if ti != nil {
 		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
@@ -1075,8 +1078,12 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		// avoid echoing Preedit("") into the newly focused field.
 		imTrace("reset window=%d field=%q->%q key=%d->%d secure=%v resetSeq=%d->%d",
 			w.id, w.textID, id, w.textFieldKey, fieldKey, secure, w.textResetSeq, resetSeq)
+		live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID)
+		if w.closed || w.textInputSeq != seq {
+			return
+		}
 		w.resetPending = w.ic != 0
-		if live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID); checked && !live {
+		if checked && !live {
 			w.clearPreeditSilent()
 		} else {
 			w.clearPreedit()
@@ -1090,6 +1097,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		w.clearPreeditSilent()
 	case x11IMResetNone:
 	}
+	w.textActive = ti != nil
 	w.textID, w.textFieldKey, w.secure, w.textResetSeq = id, fieldKey, secure, resetSeq
 	switch {
 	case ti != nil && ti.CaretH > 0:
@@ -1918,12 +1926,17 @@ func (p *plat) baseKeysym(e *xKeyEvent) uint32 {
 	return uint32(p.x.keycodeToKeysym(p.dpy, uint8(e.Keycode), group, 0))
 }
 
+func (w *window) imCommitEligible() bool {
+	return !w.closed && w.focused && w.textActive && !w.secure && !w.resetPending && !w.resetDraining
+}
+
 func (w *window) acceptsIMCommit() bool {
-	if w.closed || !w.focused || !w.textActive || w.secure || w.resetPending || w.resetDraining {
+	if !w.imCommitEligible() {
 		return false
 	}
+	seq := w.textInputSeq
 	live, _ := platform.CheckTextInputSession(w.h, w.textSession(), w.textID)
-	return live
+	return live && w.textInputSeq == seq && w.imCommitEligible()
 }
 
 func (w *window) keyPress(ev *xEvent) {
@@ -1946,9 +1959,7 @@ func (w *window) keyPress(ev *xEvent) {
 			// separate Preedit("") first (D4672). ibus-x11 does not clear
 			// preedit after committing, so clear local state before IMECommit.
 			if len(w.preedit) > 0 || w.preeditDirty {
-				w.preedit = nil
-				w.preeditCaret = 0
-				w.preeditDirty = false
+				w.clearPreeditSilent()
 			}
 			if platform.MeasureInputTime {
 				platform.NoteInputTime(w.h, inputTime(e.Time))

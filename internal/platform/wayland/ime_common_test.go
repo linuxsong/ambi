@@ -163,18 +163,42 @@ func TestWaylandCommittedSurrounding(t *testing.T) {
 }
 
 func TestWaylandPreeditFallback(t *testing.T) {
-	ti1 := &platform.TextInput{FieldKey: 7, Text: "old"}
-	ti2 := &platform.TextInput{FieldKey: 7, Text: "oldNEW"}
 	pending := surroundingText{text: "oldX", cursor: 4, anchor: 4, valid: true}
 	sent := surroundingText{text: "old", cursor: 3, anchor: 3, valid: true}
 
-	if got := waylandPreeditFallback(ti1, ti1, pending, sent); got != pending {
-		t.Fatalf("same TI with valid pending: got %+v, want %+v", got, pending)
+	if got := waylandPreeditFallback(1, 1, pending, sent); got != pending {
+		t.Fatalf("same seq with valid pending: got %+v, want %+v", got, pending)
 	}
-	if got := waylandPreeditFallback(ti1, ti1, surroundingText{}, sent); got != sent {
-		t.Fatalf("same TI without pending: got %+v, want %+v", got, sent)
+	if got := waylandPreeditFallback(1, 1, surroundingText{}, sent); got != sent {
+		t.Fatalf("same seq without pending: got %+v, want %+v", got, sent)
 	}
-	if got := waylandPreeditFallback(ti2, ti1, pending, sent); got.valid {
-		t.Fatalf("newer TI must invalidate stale fallback: got %+v", got)
+	if got := waylandPreeditFallback(2, 1, pending, sent); got.valid {
+		t.Fatalf("newer seq must invalidate stale fallback: got %+v", got)
+	}
+}
+
+func TestWaylandDoneChangeCause(t *testing.T) {
+	extTI := &platform.TextInput{FieldKey: 7, ChangeCause: platform.TextChangeExternal}
+	imeTI := &platform.TextInput{FieldKey: 7, ChangeCause: platform.TextChangeIME}
+	noneTI := &platform.TextInput{FieldKey: 7, ChangeCause: platform.TextChangeNone}
+
+	// 1. Commit batch always keeps pendingCause regardless of stale TextInput.ChangeCause.
+	if got := waylandDoneChangeCause(true, 1, 1, extTI, imeChangeInputMethod); got != imeChangeInputMethod {
+		t.Fatalf("commit batch cause = %d, want %d", got, imeChangeInputMethod)
+	}
+	// 2. Pure preedit on same TextInput revision preserves deferred imeChangeInputMethod
+	//    even if earlier TextInput carried TextChangeExternal (P1-1).
+	if got := waylandDoneChangeCause(false, 2, 2, extTI, imeChangeInputMethod); got != imeChangeInputMethod {
+		t.Fatalf("same-seq pure preedit cause = %d, want %d", got, imeChangeInputMethod)
+	}
+	// 3. Newer TextInput revision evaluates value.ChangeCause and defaults to imeChangeOther.
+	if got := waylandDoneChangeCause(false, 3, 2, noneTI, imeChangeInputMethod); got != imeChangeOther {
+		t.Fatalf("newer-seq TextChangeNone cause = %d, want %d", got, imeChangeOther)
+	}
+	if got := waylandDoneChangeCause(false, 3, 2, imeTI, imeChangeOther); got != imeChangeInputMethod {
+		t.Fatalf("newer-seq TextChangeIME cause = %d, want %d", got, imeChangeInputMethod)
+	}
+	if got := waylandDoneChangeCause(false, 3, 2, extTI, imeChangeInputMethod); got != imeChangeOther {
+		t.Fatalf("newer-seq TextChangeExternal cause = %d, want %d", got, imeChangeOther)
 	}
 }

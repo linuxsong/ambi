@@ -132,7 +132,7 @@ type appSystemEnv struct {
 	attaching         bool
 	pendingRebind     bool
 	pendingRebindPlat platform.Platform
-	installedWatchers attachServiceMask
+	installedServices attachServiceMask
 	prefsSeeded       bool
 
 	onSysPrefs          func(SystemPreferences)
@@ -202,6 +202,9 @@ func (a *App) wakeVisibleLiveWindows() {
 		return
 	}
 	for _, win := range slices.Clone(a.windows) {
+		if !a.canAcceptWindow() {
+			break
+		}
 		if !isVisibleLiveWindow(win) {
 			continue
 		}
@@ -279,7 +282,7 @@ const (
 	attachSvcWatchPrefs
 	attachSvcWatchAppear
 	attachSvcWatchLocale
-	attachSvcAllServices = attachSvcAsyncClip | attachSvcClipWatch | attachSvcActivation
+	attachSvcAllWatchers = attachSvcWatchPrefs | attachSvcWatchAppear | attachSvcWatchLocale
 )
 
 func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask) any {
@@ -320,18 +323,22 @@ func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask)
 	return merged
 }
 
-func detachPlatformCollectPanic(p platform.Platform, watchMask attachServiceMask) any {
-	return detachPlatformMaskCollectPanic(p, attachSvcAllServices|watchMask)
-}
-
-func (a *App) detachOldPlatform(old platform.Platform, watchMask attachServiceMask) {
-	if merged := detachPlatformCollectPanic(old, watchMask); merged != nil {
+func (a *App) detachOldPlatform(old platform.Platform, mask attachServiceMask) {
+	if merged := detachPlatformMaskCollectPanic(old, mask); merged != nil {
 		panic(merged)
 	}
 }
 
+func (a *App) installedPlatformDetachMask(s *appSystemEnv) attachServiceMask {
+	mask := s.installedServices
+	if a.clipboard.watcherAttached {
+		mask |= attachSvcClipWatch
+	}
+	return mask
+}
+
 func (a *App) clearPlatformBindingState(s *appSystemEnv) {
-	s.installedWatchers = 0
+	s.installedServices = 0
 	s.attachEpoch++
 	s.startupTextScale = defaultTextScale
 	a.actBindGen.Add(1)
@@ -343,11 +350,10 @@ func (a *App) clearPlatformBindingState(s *appSystemEnv) {
 func (a *App) attachPlatformServices(
 	s *appSystemEnv,
 	p platform.Platform,
-	installed *attachServiceMask,
 	inFlightHook *attachServiceMask,
 ) bool {
 	if ac, ok := p.(platform.AsyncClipboard); ok {
-		*installed |= attachSvcAsyncClip
+		s.installedServices |= attachSvcAsyncClip
 		*inFlightHook = attachSvcAsyncClip
 		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
 		if a.isAttachAborted(s, p) {
@@ -356,7 +362,6 @@ func (a *App) attachPlatformServices(
 		*inFlightHook = 0
 	}
 	if _, ok := p.(platform.ClipboardWatcher); ok && len(a.clipboard.changeSubs) > 0 {
-		*installed |= attachSvcClipWatch
 		*inFlightHook = attachSvcClipWatch
 		a.ensureClipboardWatcherAttached()
 		*inFlightHook = 0
@@ -377,7 +382,7 @@ func (a *App) attachPlatformServices(
 		}
 	}
 	if ap, ok := p.(platform.ActivationPlatform); ok {
-		*installed |= attachSvcActivation
+		s.installedServices |= attachSvcActivation
 		*inFlightHook = attachSvcActivation
 		gen := a.actBindGen.Add(1)
 		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
@@ -395,17 +400,14 @@ func (a *App) installSystemWatchers(
 	s *appSystemEnv,
 	p platform.Platform,
 	epoch uint64,
-	installed *attachServiceMask,
 	inFlightHook *attachServiceMask,
 ) bool {
 	if src, ok := p.(platform.SystemPreferencesSource); ok {
-		*installed |= attachSvcWatchPrefs
-		s.installedWatchers |= attachSvcWatchPrefs
+		s.installedServices |= attachSvcWatchPrefs
 		*inFlightHook = attachSvcWatchPrefs
 		src.WatchSystemPreferences(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
 	} else {
-		*installed |= attachSvcWatchAppear
-		s.installedWatchers |= attachSvcWatchAppear
+		s.installedServices |= attachSvcWatchAppear
 		*inFlightHook = attachSvcWatchAppear
 		p.WatchAppearance(a.wrapPlatformCallback(p, epoch, a.onPlatformPreferencesChanged))
 	}
@@ -414,8 +416,7 @@ func (a *App) installSystemWatchers(
 	}
 	*inFlightHook = 0
 	if lw, ok := p.(platform.LocaleWatcher); ok {
-		*installed |= attachSvcWatchLocale
-		s.installedWatchers |= attachSvcWatchLocale
+		s.installedServices |= attachSvcWatchLocale
 		*inFlightHook = attachSvcWatchLocale
 		lw.WatchLocale(a.wrapPlatformCallback(p, epoch, a.onPlatformLocaleChanged))
 		if a.isAttachAborted(s, p) {
@@ -443,9 +444,7 @@ func (a *App) finishSystemOutboxOnUnwindCollectPanic(env *appSystemEnv) any {
 	}
 	var merged any
 	if env.hasDirtyOutbox() {
-		merged = mergePanic(merged, callRecover(func() {
-			a.enqueueSystemOutboxPost(env, true)
-		}))
+		merged = mergePanic(merged, a.enqueueSystemOutboxPostOnUnwindCollectPanic(env))
 	}
 	return mergePanic(merged, a.wakeVisibleLiveWindowsCollectUncatchable())
 }
@@ -496,9 +495,9 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 				env.pendingRebind = false
 				env.pendingRebindPlat = nil
 				if a.plat != nil && a.canAcceptWindow() {
-					old, hadWatchers := a.plat, env.installedWatchers
+					old, oldMask := a.plat, a.installedPlatformDetachMask(env)
 					a.clearPlatformBindingState(env)
-					a.detachOldPlatform(old, hadWatchers)
+					a.detachOldPlatform(old, oldMask)
 				}
 				capExceeded = true
 				return
@@ -528,15 +527,14 @@ func (a *App) attachPlatformOnce(
 	prevLayoutScale *float32,
 	prevBold *bool,
 ) {
-	oldPlat, oldWatchers := a.plat, s.installedWatchers
+	oldPlat, oldMask := a.plat, a.installedPlatformDetachMask(s)
 	a.clearPlatformBindingState(s)
-	a.detachOldPlatform(oldPlat, oldWatchers)
+	a.detachOldPlatform(oldPlat, oldMask)
 	if !a.canAcceptWindow() || s.pendingRebind || p == nil {
 		return
 	}
 
 	a.plat = p
-	var installed attachServiceMask
 	var inFlightHook attachServiceMask
 	committed := false
 	defer func() {
@@ -546,12 +544,8 @@ func (a *App) attachPlatformOnce(
 		orig := recover()
 		var detachMask attachServiceMask
 		if a.isAlive() && a.plat == p {
-			installed |= s.installedWatchers
-			if a.clipboard.watcherAttached {
-				installed |= attachSvcClipWatch
-			}
+			detachMask = a.installedPlatformDetachMask(s)
 			a.clearPlatformBindingState(s)
-			detachMask = installed
 		} else if !a.isAlive() {
 			if a.plat == p {
 				a.plat = nil
@@ -564,10 +558,10 @@ func (a *App) attachPlatformOnce(
 		}
 	}()
 
-	if !a.attachPlatformServices(s, p, &installed, &inFlightHook) {
+	if !a.attachPlatformServices(s, p, &inFlightHook) {
 		return
 	}
-	if !a.installSystemWatchers(s, p, s.attachEpoch, &installed, &inFlightHook) {
+	if !a.installSystemWatchers(s, p, s.attachEpoch, &inFlightHook) {
 		return
 	}
 
@@ -619,8 +613,8 @@ func (a *App) closeSystemEnvOnClose() {
 	}
 	plat := a.plat
 	env.attachEpoch++
-	watchMask := env.installedWatchers
-	env.installedWatchers = 0
+	watchMask := env.installedServices & attachSvcAllWatchers
+	env.installedServices = 0
 	env.pendingRebind = false
 	env.pendingRebindPlat = nil
 	env.onSysPrefs = nil
@@ -636,17 +630,23 @@ func (a *App) canDrainSystemOutboxNow() bool {
 	return a != nil && a.canFlushNow() && a.flushingSelDepth == 0 && !a.isVerifyReadOnly()
 }
 
-func (a *App) enqueueSystemOutboxPost(s *appSystemEnv, unwinding bool) {
+func (a *App) queueSystemOutboxPostEntry(s *appSystemEnv) {
 	if !s.outboxPostScheduled {
 		s.outboxPostScheduled = true
 		a.postQueue = append(a.postQueue, a.runScheduledSystemOutboxes)
 	}
-	if unwinding {
-		a.schedulePostOnUnwind()
-		a.wakeWindowsWithPendingSideEffectsSafe()
-		return
-	}
+}
+
+func (a *App) enqueueSystemOutboxPost(s *appSystemEnv) {
+	a.queueSystemOutboxPostEntry(s)
 	a.schedulePostIfReady()
+}
+
+func (a *App) enqueueSystemOutboxPostOnUnwindCollectPanic(s *appSystemEnv) any {
+	a.queueSystemOutboxPostEntry(s)
+	schedPanic := callRecover(a.schedulePostOnUnwind)
+	wakePanic := a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
+	return mergePanic(schedPanic, wakePanic)
 }
 
 func (a *App) runScheduledSystemOutboxes() {
@@ -668,7 +668,7 @@ func (a *App) flushOrScheduleSystemOutboxes() {
 		return
 	}
 	if !a.canDrainSystemOutboxNow() {
-		a.enqueueSystemOutboxPost(env, false)
+		a.enqueueSystemOutboxPost(env)
 		return
 	}
 	a.drainSystemOutboxes()
@@ -732,10 +732,8 @@ func (a *App) drainSystemOutboxes() {
 		}
 		env.drainingOutbox = false
 		var postPanic any
-		if a.canAcceptWindow() && env.hasDirtyOutbox() {
-			postPanic = callRecover(func() {
-				a.enqueueSystemOutboxPost(env, !normalReturn)
-			})
+		if !normalReturn && a.canAcceptWindow() && env.hasDirtyOutbox() {
+			postPanic = a.enqueueSystemOutboxPostOnUnwindCollectPanic(env)
 		}
 		if merged := mergePanic(orig, postPanic); merged != nil {
 			panic(merged)

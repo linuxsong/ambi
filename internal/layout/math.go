@@ -470,6 +470,78 @@ func resolveRectOrZero(r Rect[Dimension], ctx optF32) Rect[float32] {
 	}
 }
 
+// quantizeBorderWidth snaps a resolved border width to integer physical pixels
+// under ADR-137 Q5=A (CSS Values 4 / Blink Chrome 109+):
+// w <= 0 -> 0; w > 0 -> max(1, floor(float64(w) * float64(scale))).
+// It returns both the snapped logical width and the exact integer physical
+// width so callers never suffer float32 round-trip truncation at non-power-of-two
+// scales.
+func quantizeBorderWidth(w, scale float32) (float32, int32) {
+	if w <= 0 {
+		return w, 0
+	}
+	s := float64(scale)
+	scaled := math.Floor(float64(w) * s)
+	var phys int32
+	switch {
+	case scaled < 1:
+		phys = 1
+	case scaled > math.MaxInt32:
+		phys = math.MaxInt32
+	default:
+		phys = int32(scaled)
+	}
+	return float32(float64(phys) / s), phys
+}
+
+// resolveBorder resolves all four border edges against ctx and, when scale > 0,
+// quantizes each edge to integer physical pixels (ADR-137 Q5=A).
+// It returns the resolved logical border and the exact integer physical border
+// widths (zero when scale <= 0).
+func resolveBorder(r Rect[Dimension], ctx optF32, scale float32) (Rect[float32], Rect[int32]) {
+	raw := resolveRectOrZero(r, ctx)
+	if scale <= 0 {
+		return raw, Rect[int32]{}
+	}
+	var logical Rect[float32]
+	var physical Rect[int32]
+	logical.Left, physical.Left = quantizeBorderWidth(raw.Left, scale)
+	logical.Right, physical.Right = quantizeBorderWidth(raw.Right, scale)
+	logical.Top, physical.Top = quantizeBorderWidth(raw.Top, scale)
+	logical.Bottom, physical.Bottom = quantizeBorderWidth(raw.Bottom, scale)
+	return logical, physical
+}
+
+// roundPhysCoord rounds a viewport-relative coordinate in float64 to the
+// nearest integer physical pixel, rounding halves toward +inf to match roundf.
+func roundPhysCoord(v, scale float64) int32 {
+	r := math.Floor(v*scale + 0.5)
+	if r < math.MinInt32 {
+		return math.MinInt32
+	}
+	if r > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(r)
+}
+
+// ensureSliceLen extends s to at least n elements while reusing capacity and
+// zeroing newly exposed elements so stale values never leak across Reset.
+func ensureSliceLen[T any](s []T, n int) []T {
+	if len(s) >= n {
+		return s
+	}
+	if cap(s) >= n {
+		old := len(s)
+		s = s[:n]
+		clear(s[old:])
+		return s
+	}
+	next := make([]T, n, max(n, cap(s)*2))
+	copy(next, s)
+	return next
+}
+
 // roundf rounds to the nearest integer, rounding halves up (towards +inf),
 // like Taffy's util::sys::round: `(value + 0.5).floor()` in f32 arithmetic.
 func roundf(v float32) float32 { return float32(math.Floor(float64(v + 0.5))) }

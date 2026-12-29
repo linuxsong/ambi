@@ -110,6 +110,12 @@ type Options struct {
 	RoundingOrigin Point[float32]
 }
 
+// PhysRect holds a node's snapped viewport-relative border-box edges in
+// integer physical pixels.
+type PhysRect struct {
+	X0, Y0, X1, Y1 int32
+}
+
 // Layout is the computed layout of a node.
 type Layout struct {
 	// Order is the node's index among its parent's children.
@@ -350,6 +356,17 @@ type Tree struct {
 	// roundAll is transient for a single Compute (cleared on exit): it forces
 	// the rounding pass of that Compute to visit every node under root.
 	roundAll bool
+	// activeRoundingScale is transient for a single Compute (cleared on exit):
+	// when > 0, resolveBorder quantizes borders before layout (ADR-137 Q5=A).
+	activeRoundingScale float32
+	// physRects holds each node's snapped viewport-relative border-box edges
+	// in integer physical pixels for the latest rounded Compute, indexed by
+	// NodeID. Stored out-of-line to keep unsafe.Sizeof(node{}) at 1024.
+	physRects []PhysRect
+	// physBorders holds each node's quantized integer physical border widths
+	// indexed by NodeID, avoiding float32 round-trip truncation at
+	// non-power-of-two scales (ADR-137 Q5=A).
+	physBorders []Rect[int32]
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -424,6 +441,9 @@ func (t *Tree) Reset() {
 	}
 	t.roots = t.roots[:0]
 	t.roundAll = false
+	t.activeRoundingScale = 0
+	t.physRects = t.physRects[:0]
+	t.physBorders = t.physBorders[:0]
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -687,6 +707,12 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	children := n.children[:0]
 	*n = node{children: children}
+	if int(id) < len(t.physRects) {
+		t.physRects[id] = PhysRect{}
+	}
+	if int(id) < len(t.physBorders) {
+		t.physBorders[id] = Rect[int32]{}
+	}
 	t.free = append(t.free, id)
 	t.live--
 }
@@ -1054,10 +1080,17 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.baselines.memo.reset()
 	}
 
+	t.activeRoundingScale = opts.RoundingScale
+	if opts.RoundingScale > 0 {
+		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
+		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+	}
+
 	completed := false
 	defer func() {
 		wasRoundAll := t.roundAll
 		t.roundAll = false
+		t.activeRoundingScale = 0
 		if completed {
 			return
 		}
@@ -1178,6 +1211,36 @@ func (t *Tree) UnroundedOrigin(id NodeID) (Point[float32], bool) {
 		X: n.roundOrigin.X + n.unrounded.location.X,
 		Y: n.roundOrigin.Y + n.unrounded.location.Y,
 	}, true
+}
+
+// PhysicalRect returns id's snapped viewport-relative border-box edges in
+// integer physical pixels. It is available only when id's latest layout was
+// rounded.
+func (t *Tree) PhysicalRect(id NodeID) (PhysRect, bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physRects) {
+		return PhysRect{}, false
+	}
+	return t.physRects[id], true
+}
+
+// PhysicalBorder returns id's quantized border widths in integer physical
+// pixels. It is available only when id's latest layout was rounded.
+func (t *Tree) PhysicalBorder(id NodeID) (Rect[int32], bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physBorders) {
+		return Rect[int32]{}, false
+	}
+	return t.physBorders[id], true
+}
+
+func (t *Tree) setPhysBorder(id NodeID, border Rect[int32]) {
+	t.checkGeometryWrite()
+	if t.activeRoundingScale <= 0 {
+		return
+	}
+	if int(id) >= len(t.physBorders) {
+		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+	}
+	t.physBorders[id] = border
 }
 
 // Layout returns the computed layout of a node (the zero Layout for an

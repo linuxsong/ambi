@@ -86,6 +86,9 @@ func (t *Tree) prepareCheckScratch() *Tree {
 		s.baselines.memo.reset()
 	}
 	s.roundAll = true
+	s.activeRoundingScale = 0
+	s.physRects = s.physRects[:0]
+	s.physBorders = s.physBorders[:0]
 	s.err = nil
 	t.check.pairs = t.check.pairs[:0]
 	t.check.childScratch = t.check.childScratch[:0]
@@ -229,6 +232,7 @@ func (t *Tree) verifyDescendantLayouts(checkName, actualLabel, expectedLabel str
 }
 
 func (t *Tree) cloneSubtreeForCheck(s *Tree, orig NodeID) NodeID {
+	s.activeRoundingScale = t.activeRoundingScale
 	copyID := NodeID(len(s.nodes))
 	if int(copyID) < cap(s.nodes) {
 		s.nodes = s.nodes[:len(s.nodes)+1]

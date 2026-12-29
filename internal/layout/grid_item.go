@@ -24,6 +24,7 @@ type gridItem struct {
 	padding     Rect[Dimension]
 	border      Rect[Dimension]
 	margin      Rect[Dimension]
+	physBorder  Rect[int32]
 
 	alignSelf         AlignItems
 	justifySelf       AlignItems
@@ -165,11 +166,11 @@ func (it *gridItem) spannedFixedTrackLimit(axis abstractAxis, axisTracks []gridT
 	return some(sum)
 }
 
-func (it *gridItem) knownDimensionsCached(gridAreaSize Size[optF32]) Size[optF32] {
+func (it *gridItem) knownDimensionsCached(gridAreaSize Size[optF32], scale float32) Size[optF32] {
 	if it.hasKnownDimensionsCache && optSizeEq(it.knownDimensionsCache.gridAreaSize, gridAreaSize) {
 		return it.knownDimensionsCache.knownDimensions
 	}
-	kd, _, _, _ := it.gridConstraints(gridAreaSize, nil)
+	kd, _, _, _ := it.gridConstraints(gridAreaSize, scale, nil)
 	it.knownDimensionsCache = knownDimensionsCacheEntry{
 		gridAreaSize:    gridAreaSize,
 		knownDimensions: kd,
@@ -263,7 +264,7 @@ func (it *gridItem) availableSpaceMinusMargins(gridAreaSize, availableSpace Size
 }
 
 func (it *gridItem) minContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
-	known := it.knownDimensionsCached(gridAreaSize)
+	known := it.knownDimensionsCached(gridAreaSize, tree.activeRoundingScale)
 	if sz := known.getAbstract(axis); sz.isSome() {
 		return float32(sz)
 	}
@@ -285,7 +286,7 @@ func (it *gridItem) minContentContributionCached(axis abstractAxis, tree *Tree, 
 }
 
 func (it *gridItem) maxContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
-	known := it.knownDimensionsCached(gridAreaSize)
+	known := it.knownDimensionsCached(gridAreaSize, tree.activeRoundingScale)
 	if sz := known.getAbstract(axis); sz.isSome() {
 		return float32(sz)
 	}
@@ -308,7 +309,7 @@ func (it *gridItem) maxContentContributionCached(axis abstractAxis, tree *Tree, 
 
 func (it *gridItem) minimumContribution(tree *Tree, axis abstractAxis, axisTracks []gridTrack, gridAreaSize, innerNodeSize Size[optF32]) float32 {
 	padding := resolveRectOrZero(it.padding, gridAreaSize.Width)
-	border := resolveRectOrZero(it.border, gridAreaSize.Width)
+	border, _ := resolveBorder(it.border, gridAreaSize.Width, tree.activeRoundingScale)
 	paddingBorderSize := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if it.boxSizing == ContentBox {

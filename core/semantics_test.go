@@ -35,6 +35,7 @@ func TestSemanticsBuilderCOWEnumsAndNilSafety(t *testing.T) {
 		Expanded(true).ClearExpanded().ActiveDescendant(nil).LiveAtomic(true).
 		Invalid(true).Required(true).ReadOnly(true).Secure(true).Busy(true).
 		Modal(true).Multiselectable(true).Hidden(true).ExcludeDescendants(true).
+		PresentationalDescendants(true).
 		HeadingLevel(2).Level(1).Index(0).Count(1).RowIndex(0).ColumnIndex(0).
 		RowCount(1).ColumnCount(1).OnActivate(nil).OnIncrement(nil).OnDecrement(nil).
 		OnSetValue(nil).OnExpand(nil) != nil {
@@ -62,6 +63,11 @@ func TestSemanticsBuilderCOWEnumsAndNilSafety(t *testing.T) {
 	}
 	if s2.spec.label != "Mute" || s2.spec.minVal != 10 || s2.spec.maxVal != 50 {
 		t.Fatalf("s2 unexpected: label=%q range=(%v,%v)", s2.spec.label, s2.spec.minVal, s2.spec.maxVal)
+	}
+	p1 := NewSemantics().PresentationalDescendants(true).Build()
+	p2 := mergeSemanticsSpecs(NewSemantics().PresentationalDescendants(false).Build().spec, p1.spec)
+	if !p1.spec.presentationalDescendants || p2.presentationalDescendants {
+		t.Fatalf("PresentationalDescendants merge mismatch: p1=%v p2=%v", p1.spec.presentationalDescendants, p2.presentationalDescendants)
 	}
 
 	// Enum String() tables including out-of-range fallback.

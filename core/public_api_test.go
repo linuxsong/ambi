@@ -3,7 +3,14 @@ package core_test
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"image"
+	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -470,5 +477,190 @@ func TestPublicAPIContracts(t *testing.T) {
 		Ref(nil).ID("x").ScopeID("s").Key("k").GlobalKey(core.NewGlobalKey()).Private().
 		Disabled(true).Focusable(true).OnWheel(nil) != nil {
 		t.Fatal("nil *VirtualScrollElement fluent modifiers must stay nil")
+	}
+
+	// Lock M1.6b-2 PinnedRow, PinnedRowSpec, and all 23 *PinnedRowElement methods bidirectionally.
+	var specRef core.Ref
+	specVal := core.PinnedRowSpec{
+		ScrollSource: &specRef,
+		StartCount:   1,
+		EndCount:     1,
+		PinSurface:   core.ColorSurface,
+		PinShadow:    true,
+	}
+	if reflect.TypeFor[core.PinnedRowSpec]().NumField() != 5 {
+		t.Fatalf("PinnedRowSpec field count = %d, want 5", reflect.TypeFor[core.PinnedRowSpec]().NumField())
+	}
+	m16b2 := struct {
+		ctor          func(core.PinnedRowSpec, ...core.Element) *core.PinnedRowElement
+		style         func(*core.PinnedRowElement, ...core.Style) *core.PinnedRowElement
+		paint         func(*core.PinnedRowElement, core.PaintBindings) *core.PinnedRowElement
+		ref           func(*core.PinnedRowElement, *core.Ref) *core.PinnedRowElement
+		id            func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		scopeID       func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		key           func(*core.PinnedRowElement, string) *core.PinnedRowElement
+		globalKey     func(*core.PinnedRowElement, core.GlobalKey) *core.PinnedRowElement
+		private       func(*core.PinnedRowElement) *core.PinnedRowElement
+		disabled      func(*core.PinnedRowElement, bool) *core.PinnedRowElement
+		child         func(*core.PinnedRowElement, core.Element) *core.PinnedRowElement
+		children      func(*core.PinnedRowElement, ...core.Element) *core.PinnedRowElement
+		focusable     func(*core.PinnedRowElement, bool) *core.PinnedRowElement
+		onClick       func(*core.PinnedRowElement, func(*core.Cx)) *core.PinnedRowElement
+		onDoubleClick func(*core.PinnedRowElement, func(*core.Cx)) *core.PinnedRowElement
+		onPointer     func(*core.PinnedRowElement, core.PointerHandler) *core.PinnedRowElement
+		onDrag        func(*core.PinnedRowElement, core.DragHandler) *core.PinnedRowElement
+		onContextMenu func(*core.PinnedRowElement, core.ContextMenuHandler) *core.PinnedRowElement
+		onKeyDown     func(*core.PinnedRowElement, core.KeyHandler) *core.PinnedRowElement
+		onWheel       func(*core.PinnedRowElement, core.WheelHandler) *core.PinnedRowElement
+		on            func(*core.PinnedRowElement, core.ActionHandler) *core.PinnedRowElement
+		action        func(*core.PinnedRowElement, core.ActionCall) *core.PinnedRowElement
+		onSizeChange  func(*core.PinnedRowElement, func(*core.Cx, core.Size)) *core.PinnedRowElement
+		onVisChange   func(*core.PinnedRowElement, core.VisibilityOptions, func(*core.Cx, core.VisibilityInfo)) *core.PinnedRowElement
+	}{
+		ctor:          core.PinnedRow,
+		style:         (*core.PinnedRowElement).Style,
+		paint:         (*core.PinnedRowElement).Paint,
+		ref:           (*core.PinnedRowElement).Ref,
+		id:            (*core.PinnedRowElement).ID,
+		scopeID:       (*core.PinnedRowElement).ScopeID,
+		key:           (*core.PinnedRowElement).Key,
+		globalKey:     (*core.PinnedRowElement).GlobalKey,
+		private:       (*core.PinnedRowElement).Private,
+		disabled:      (*core.PinnedRowElement).Disabled,
+		child:         (*core.PinnedRowElement).Child,
+		children:      (*core.PinnedRowElement).Children,
+		focusable:     (*core.PinnedRowElement).Focusable,
+		onClick:       (*core.PinnedRowElement).OnClick,
+		onDoubleClick: (*core.PinnedRowElement).OnDoubleClick,
+		onPointer:     (*core.PinnedRowElement).OnPointer,
+		onDrag:        (*core.PinnedRowElement).OnDrag,
+		onContextMenu: (*core.PinnedRowElement).OnContextMenu,
+		onKeyDown:     (*core.PinnedRowElement).OnKeyDown,
+		onWheel:       (*core.PinnedRowElement).OnWheel,
+		on:            (*core.PinnedRowElement).On,
+		action:        (*core.PinnedRowElement).Action,
+		onSizeChange:  (*core.PinnedRowElement).OnSizeChange,
+		onVisChange:   (*core.PinnedRowElement).OnVisibilityChange,
+	}
+	if m16b2.ctor(specVal) == nil {
+		t.Fatal("core.PinnedRow must return non-nil *PinnedRowElement")
+	}
+	wantPinnedMethods := map[string]struct{}{
+		"Style": {}, "Paint": {}, "Ref": {}, "ID": {}, "ScopeID": {},
+		"Key": {}, "GlobalKey": {}, "Private": {}, "Disabled": {}, "Child": {}, "Children": {},
+		"Focusable": {}, "OnClick": {}, "OnDoubleClick": {}, "OnPointer": {}, "OnDrag": {},
+		"OnContextMenu": {}, "OnKeyDown": {}, "OnWheel": {}, "On": {}, "Action": {},
+		"OnSizeChange": {}, "OnVisibilityChange": {},
+	}
+	rt := reflect.TypeFor[*core.PinnedRowElement]()
+	if rt.NumMethod() != len(wantPinnedMethods) {
+		t.Fatalf("*PinnedRowElement method count = %d, want %d", rt.NumMethod(), len(wantPinnedMethods))
+	}
+	for m := range rt.Methods() {
+		if _, ok := wantPinnedMethods[m.Name]; !ok {
+			t.Fatalf("unexpected exported method on *PinnedRowElement: %q", m.Name)
+		}
+	}
+	var _ core.Element = m16b2.ctor(specVal)
+	_ = m16b2.style
+	_ = m16b2.paint
+	_ = m16b2.ref
+	_ = m16b2.onVisChange
+}
+
+func TestAnimatedPublicAPIContracts(t *testing.T) {
+	t.Parallel()
+
+	// Lock Source[T] conformance across all 5 allowed types.
+	var _ core.Source[float32] = (*core.Animated[float32])(nil)
+	var _ core.Source[core.Point] = (*core.Animated[core.Point])(nil)
+	var _ core.Source[core.Size] = (*core.Animated[core.Size])(nil)
+	var _ core.Source[core.Color] = (*core.Animated[core.Color])(nil)
+	var _ core.Source[core.Rect] = (*core.Animated[core.Rect])(nil)
+
+	// Ensure Animated[T] does NOT implement ReadSource[T].
+	var a any = (*core.Animated[float32])(nil)
+	if _, ok := a.(core.ReadSource[float32]); ok {
+		t.Fatal("Animated[T] must not implement ReadSource[T]")
+	}
+
+	// Compile-time exact signature lock (ADR-032:112).
+	sigs := struct {
+		value     func(*core.Animated[float32], core.FrameClock) float32
+		animating func(*core.Animated[float32], core.FrameClock) bool
+		target    func(*core.Animated[float32]) float32
+		animateTo func(*core.Animated[float32], *core.Cx, float32, core.Timing) *core.Animated[float32]
+		keyframes func(*core.Animated[float32], *core.Cx, core.Timing, ...float32) *core.Animated[float32]
+		loop      func(*core.Animated[float32], *core.Cx, core.Timing, ...float32) *core.Animated[float32]
+		set       func(*core.Animated[float32], float32)
+		onSettled func(*core.Animated[float32], func(*core.Cx))
+	}{
+		value:     (*core.Animated[float32]).Value,
+		animating: (*core.Animated[float32]).Animating,
+		target:    (*core.Animated[float32]).Target,
+		animateTo: (*core.Animated[float32]).AnimateTo,
+		keyframes: (*core.Animated[float32]).Keyframes,
+		loop:      (*core.Animated[float32]).Loop,
+		set:       (*core.Animated[float32]).Set,
+		onSettled: (*core.Animated[float32]).OnSettled,
+	}
+	if sigs.value == nil || sigs.animating == nil || sigs.target == nil || sigs.animateTo == nil ||
+		sigs.keyframes == nil || sigs.loop == nil || sigs.set == nil || sigs.onSettled == nil {
+		t.Fatal("Animated[T] exported signatures must be non-nil")
+	}
+
+	// Lock exact exported method count (8 methods).
+	rt := reflect.TypeFor[*core.Animated[float32]]()
+	wantMethods := map[string]bool{
+		"Value":     true,
+		"Animating": true,
+		"Target":    true,
+		"AnimateTo": true,
+		"Keyframes": true,
+		"Loop":      true,
+		"Set":       true,
+		"OnSettled": true,
+	}
+	if rt.NumMethod() != len(wantMethods) {
+		t.Fatalf("Animated[T] exported method count = %d, want %d", rt.NumMethod(), len(wantMethods))
+	}
+	for m := range rt.Methods() {
+		if !wantMethods[m.Name] {
+			t.Fatalf("unexpected exported method on Animated[T]: %s", m.Name)
+		}
+	}
+
+	// go/types negative compilation lock requires host go/importer (os/exec pipe), unavailable on js/wasm.
+	if runtime.GOOS == "js" {
+		return
+	}
+	typeCheck := func(src string) error {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "check.go", src, 0)
+		if err != nil {
+			return err
+		}
+		conf := types.Config{Importer: importer.ForCompiler(fset, "source", nil)}
+		_, err = conf.Check("p", fset, []*ast.File{f}, nil)
+		return err
+	}
+	const validSrc = `package p
+import "github.com/linuxsong/ambi/core"
+var (
+	_ core.Animated[float32]
+	_ core.Animated[core.Point]
+	_ core.Animated[core.Size]
+	_ core.Animated[core.Color]
+	_ core.Animated[core.Rect]
+)
+`
+	if err := typeCheck(validSrc); err != nil {
+		t.Fatalf("valid Animated instantiations failed type-check: %v", err)
+	}
+	for _, bad := range []string{"bool", "string"} {
+		src := "package p\nimport \"github.com/linuxsong/ambi/core\"\nvar _ core.Animated[" + bad + "]\n"
+		if err := typeCheck(src); err == nil {
+			t.Fatalf("Animated[%s] unexpectedly passed type-check", bad)
+		}
 	}
 }

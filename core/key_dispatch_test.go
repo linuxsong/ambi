@@ -901,7 +901,8 @@ func TestDivBlockActivationAndFormToggleEnter(t *testing.T) {
 								Div().ID("busy-active-style").Style(activeStyle)),
 						),
 					),
-					// 3. ReadOnly toggle and Checked RoleRadio block pointer clicks.
+					// 3. Pure semantic ReadOnly toggle allows physical clicks (D4664 #Y2),
+					// while checked RoleRadio still blocks pointer clicks.
 					WithSemantics(NewSemantics().Role(RoleCheckbox).ReadOnly(true).Build(),
 						Div().ID("ro-cb").Style(activeStyle).OnClick(func(*Cx) { roCbClicks++ })),
 					WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateTrue).Build(),
@@ -965,11 +966,11 @@ func TestDivBlockActivationAndFormToggleEnter(t *testing.T) {
 			t.Fatalf("RoleStatus+Busy badges blocked parent card click: cardClicks=%d, want 2", cardClicks)
 		}
 
-		// ReadOnly checkbox and checked RoleRadio block clicks.
+		// Pure semantic ReadOnly checkbox allows physical clicks (D4664 #Y2); checked RoleRadio blocks clicks.
 		clickAt(15, 95)
 		clickAt(15, 125)
-		if roCbClicks != 0 || checkedRadioClicks != 0 {
-			t.Fatalf("ro-cb=%d checked-radio=%d, want 0/0", roCbClicks, checkedRadioClicks)
+		if roCbClicks != 1 || checkedRadioClicks != 0 {
+			t.Fatalf("ro-cb=%d checked-radio=%d, want 1/0", roCbClicks, checkedRadioClicks)
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental failed: %v", err)
@@ -1810,4 +1811,106 @@ func TestCxDispatchAndRefActivate(t *testing.T) {
 		}
 		hcLiveWinDeadApp.Close()
 	})
+}
+
+func TestSemanticsReadOnlyDoesNotBlockPhysicalInput(t *testing.T) {
+	t.Parallel()
+
+	semOnlyClicks := 0
+	physBlockedClicks := 0
+	roBtnClicks := 0
+	semOnlyRef := NewRef()
+	physBlockedRef := NewRef()
+	roBtnRef := NewRef()
+
+	boxStyle := NewStyle().Width(60).Height(30).Build()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  200,
+		Height: 160,
+		Root: Column(
+			// Pure semantic ReadOnly checkbox without BlockActivation(true):
+			// physical clicks and Space pass through, semantic toggle/activate/press are rejected.
+			WithSemantics(NewSemantics().Role(RoleCheckbox).ReadOnly(true).Build(),
+				Div().ID("sem-ro-cb").Ref(semOnlyRef).Focusable(true).Style(boxStyle).
+					OnClick(func(*Cx) { semOnlyClicks++ })),
+			// Control-managed physical read-only: BlockActivation(true) + semantic ReadOnly(true).
+			WithSemantics(NewSemantics().Role(RoleCheckbox).ReadOnly(true).Build(),
+				Div().ID("phys-ro-cb").Ref(physBlockedRef).Focusable(true).BlockActivation(true).Style(boxStyle).
+					OnClick(func(*Cx) { physBlockedClicks++ })),
+			// Non-toggle ReadOnly button: semantic activate remains allowed.
+			WithSemantics(NewSemantics().Role(RoleButton).ReadOnly(true).Build(),
+				Div().ID("ro-btn").Ref(roBtnRef).Focusable(true).Style(boxStyle).
+					OnClick(func(*Cx) { roBtnClicks++ })),
+		),
+	})
+	defer hc.Close()
+
+	clickNode := func(ref *Ref) {
+		n := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
+		pt := Point{X: n.bounds.X + n.bounds.Width/2, Y: n.bounds.Y + n.bounds.Height/2}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: pt})
+		hc.Frame()
+	}
+
+	// 1. Pure semantic ReadOnly checkbox allows physical click and Space.
+	clickNode(semOnlyRef)
+	if semOnlyClicks != 1 {
+		t.Fatalf("pure semantic ReadOnly checkbox blocked physical click: got %d, want 1", semOnlyClicks)
+	}
+	hc.win.requestFocusRef(semOnlyRef)
+	hc.Frame()
+	hc.win.sendKey(KeyEvent{Key: KeySpace})
+	hc.Frame()
+	if semOnlyClicks != 2 {
+		t.Fatalf("pure semantic ReadOnly checkbox blocked physical Space: got %d, want 2", semOnlyClicks)
+	}
+
+	// 2. Semantic toggle/activate/press are all rejected on ReadOnly toggle role.
+	tree := hc.win.pipeline.tree
+	semOnlyNode := tree.arena.resolve(semOnlyRef.NodeID())
+	if semanticActionAllowed(tree, semOnlyNode, semActToggle) {
+		t.Fatal("semanticActionAllowed(toggle) must be false on ReadOnly checkbox")
+	}
+	if semanticActionAllowed(tree, semOnlyNode, semActActivate) {
+		t.Fatal("semanticActionAllowed(activate) must be false on ReadOnly checkbox")
+	}
+	for _, op := range []string{"toggle", "activate", "press"} {
+		if hc.win.performSemanticAction("sem-ro-cb", op, "") {
+			t.Fatalf("performSemanticAction(%q) unexpectedly succeeded on ReadOnly checkbox", op)
+		}
+	}
+	if semOnlyClicks != 2 {
+		t.Fatalf("rejected semantic actions fired click: got %d, want 2", semOnlyClicks)
+	}
+	sn, ok := tree.sem.tree.Find("sem-ro-cb")
+	if !ok || !sn.ReadOnly() {
+		t.Fatalf("expected ReadOnly SemNode for sem-ro-cb, got ok=%v ro=%v", ok, sn.ReadOnly())
+	}
+	for act := range sn.Actions() {
+		if act == "toggle" || act == "activate" {
+			t.Fatalf("ReadOnly checkbox must not expose %q semantic action", act)
+		}
+	}
+
+	// 3. Explicit BlockActivation(true) blocks physical click, Space, and semantic actions.
+	clickNode(physBlockedRef)
+	hc.win.requestFocusRef(physBlockedRef)
+	hc.Frame()
+	hc.win.sendKey(KeyEvent{Key: KeySpace})
+	hc.Frame()
+	if hc.win.performSemanticAction("phys-ro-cb", "toggle", "") {
+		t.Fatal("performSemanticAction(toggle) unexpectedly succeeded on BlockActivation+ReadOnly checkbox")
+	}
+	if physBlockedClicks != 0 {
+		t.Fatalf("BlockActivation+ReadOnly checkbox fired click: got %d, want 0", physBlockedClicks)
+	}
+
+	// 4. Non-toggle ReadOnly button still permits semantic activate.
+	if !hc.win.performSemanticAction("ro-btn", "activate", "") || roBtnClicks != 1 {
+		t.Fatalf("ReadOnly button semantic activate failed: clicks=%d, want 1", roBtnClicks)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
 }

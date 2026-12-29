@@ -83,7 +83,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -98,7 +98,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -642,16 +642,12 @@ func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBou
 		n.dirty &^= subDirtyOverlay
 		return false
 	}
-	phase := faultDismissPhaseOf(t, n)
+	phase := faultDismissPhaseOf(n)
 	if phase.isPendingOrRetrying() {
 		return true
 	}
 	if phase == faultDismissForced {
-		if ov.faultBoundaryID.Valid() {
-			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
-				return true
-			}
-		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile|ovDirtyPostLayout) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile|ovDirtyPostLayout) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
 			return true
 		}
 		ov.ovDirty = 0

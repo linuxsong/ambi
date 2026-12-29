@@ -20,6 +20,9 @@ func (w *window) Announce(message string, assertive bool) platform.AnnounceResul
 	if message == "" || w.app == nil || !w.app.voiceOverEnabled || !w.live() || w.hidden {
 		return platform.AnnounceNoListener
 	}
+	if w.ax.disabled {
+		return platform.AnnounceUnsupported
+	}
 	if w.app.nsApp == 0 || nsAccessibilityPostNotificationWithUserInfo == nil ||
 		nsAccessibilityAnnouncementRequestedNotification == 0 ||
 		nsAccessibilityAnnouncementKey == 0 || nsAccessibilityPriorityKey == 0 {

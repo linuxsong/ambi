@@ -117,25 +117,20 @@ func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
 	t.commitScrollControllers(merged)
 }
 
-func (t *treeStore) commitLiveScrollControllers(root *RenderNode) {
-	if t == nil {
-		return
-	}
+func collectLiveScrollControllersInto(root *RenderNode, dst *map[*ScrollController]NodeID) {
 	if root == nil {
-		t.commitScrollControllers(nil)
 		return
 	}
-	var live map[*ScrollController]NodeID
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
 			return
 		}
 		if c := nodeScrollController(n); c != nil {
-			if live == nil {
-				live = make(map[*ScrollController]NodeID)
+			if *dst == nil {
+				*dst = make(map[*ScrollController]NodeID)
 			}
-			live[c] = n.id
+			(*dst)[c] = n.id
 		}
 		if n.isOverlayHost() {
 			ov := n.overlayCold()
@@ -148,7 +143,51 @@ func (t *treeStore) commitLiveScrollControllers(root *RenderNode) {
 		}
 	}
 	walk(root)
-	t.commitScrollControllers(live)
+}
+
+func (t *treeStore) collectLiveScrollControllers(root *RenderNode) map[*ScrollController]NodeID {
+	if t == nil || root == nil {
+		return nil
+	}
+	var live map[*ScrollController]NodeID
+	collectLiveScrollControllersInto(root, &live)
+	return live
+}
+
+func (t *treeStore) commitStagedScrollControllers(staged *map[*ScrollController]NodeID) {
+	if t == nil || staged == nil || (len(t.scrollControllers) == 0 && len(*staged) == 0) {
+		return
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	for c, oldID := range t.scrollControllers {
+		if _, stillHere := (*staged)[c]; !stillHere && writeExternal && c.ownerTree == t && c.boundNode == oldID {
+			c.unbind()
+		}
+	}
+	if writeExternal {
+		for c, newID := range *staged {
+			c.bindToTree(t, newID)
+		}
+	}
+	if len(*staged) == 0 {
+		if t.scrollControllers != nil {
+			clear(t.scrollControllers)
+			if *staged == nil {
+				*staged = t.scrollControllers
+			}
+			t.scrollControllers = nil
+		}
+		return
+	}
+	t.scrollControllers, *staged = *staged, t.scrollControllers
+	clear(*staged)
+}
+
+func (t *treeStore) commitLiveScrollControllers(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	t.commitScrollControllers(t.collectLiveScrollControllers(root))
 }
 
 func (t *treeStore) pruneDeadScrollControllers() {
@@ -257,7 +296,7 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 			return id
 		}
 	}
-	if s == nil && st != nil && st.needLiveRefCommit {
+	if s == nil && ((st != nil && st.needLiveRefCommit) || p.pendingBindingsSync) {
 		if found := findLiveRefNode(p.tree.rootNode(), r); found != nil {
 			return found.id
 		}

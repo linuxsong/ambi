@@ -949,7 +949,7 @@ func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualC
 		}
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
-		t.app.withPhase(phaseBuild, runBuild)
+		t.app.withBuildPhase(t, runBuild)
 	} else {
 		runBuild()
 	}

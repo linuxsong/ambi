@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -378,8 +379,19 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		if got := app.startupTextScaleFactor(); got != 1.5 {
 			t.Fatalf("startupTextScaleFactor = %v, want 1.5", got)
 		}
-		if got := app.layoutTextScale(); got != 2.0/1.5 {
-			t.Fatalf("layoutTextScale = %v, want %v", got, float32(2.0/1.5))
+		wantRatio := float32(2.0 / 1.5)
+		if got := app.layoutTextScale(); got != wantRatio {
+			t.Fatalf("layoutTextScale = %v, want %v", got, wantRatio)
+		}
+		if got := app.SystemPreferences().TextScale; got != 2.0 {
+			t.Fatalf("SystemPreferences().TextScale = %v, want raw OS 2.0 (D4675)", got)
+		}
+		if got := app.PreferenceSources().TextScale.Peek(); got != wantRatio {
+			t.Fatalf("PreferenceSources().TextScale = %v, want E/B %v (D4675)", got, wantRatio)
+		}
+		offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+		if got := offCx.TextScale(); got != wantRatio {
+			t.Fatalf("offline Cx.TextScale() = %v, want E/B %v (D4675)", got, wantRatio)
 		}
 	})
 
@@ -936,11 +948,17 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		defer appCap.closeApp()
 		unsubCap := appCap.OnClipboardChange(func(DataFormat) {})
 		defer unsubCap()
+		var capLiveScale float32
 		hcCap := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    appCap,
 			Width:  260,
 			Height: 120,
-			Root:   Text("Startup baseline text").ID("cap-txt").Style(NewStyle().FontSize(16).Build()),
+			Root: Func(func(cx *Cx) Element {
+				if !cx.app.isVerifyReadOnly() {
+					capLiveScale = cx.TextScale()
+				}
+				return Text("Startup baseline text").ID("cap-txt").Style(NewStyle().FontSize(16).Build())
+			}),
 		})
 		defer hcCap.Close()
 		pStart := &sysEnvFullDetachPlatform{}
@@ -951,6 +969,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		hcCap.Frame()
 		if err := hcCap.VerifyIncremental(); err != nil {
 			t.Fatalf("initial startup baseline VerifyIncremental: %v", err)
+		}
+		if capLiveScale != 1.0 || appCap.PreferenceSources().TextScale.Peek() != 1.0 {
+			t.Fatalf("initial cap live/source TextScale = %v/%v, want 1.0/1.0", capLiveScale, appCap.PreferenceSources().TextScale.Peek())
 		}
 		hBefore := findNodeByID(hcCap.win.pipeline.tree.rootNode(), "cap-txt").bounds.Height
 		loopPlat := &sysEnvFullDetachPlatform{}
@@ -968,6 +989,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if got := appCap.layoutTextScale(); got != 2.0 {
 			t.Fatalf("cap-16 abort layoutTextScale = %v, want 2.0", got)
 		}
+		if got := appCap.PreferenceSources().TextScale.Peek(); got != 2.0 {
+			t.Fatalf("cap-16 abort PreferenceSources().TextScale = %v, want 2.0 (D4675)", got)
+		}
 		wantLoopDetaches := maxAttachPlatformRebinds + 1
 		if loopPlat.lastAsyncNonNil || loopPlat.lastActNonNil ||
 			loopPlat.detachAsync != wantLoopDetaches || loopPlat.detachClip != wantLoopDetaches ||
@@ -981,6 +1005,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		hcCap.Frame()
 		if err := hcCap.VerifyIncremental(); err != nil {
 			t.Fatalf("cap-16 abort VerifyIncremental: %v", err)
+		}
+		if capLiveScale != 2.0 {
+			t.Fatalf("cap-16 abort live Cx.TextScale() subscriber = %v, want 2.0 (D4675)", capLiveScale)
 		}
 		hAfter := findNodeByID(hcCap.win.pipeline.tree.rootNode(), "cap-txt").bounds.Height
 		if !(hAfter > hBefore*1.5) {
@@ -997,14 +1024,20 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		}
 
 		// 2. Probe-panic unidirectional cleanup with TextScale=2, StartupTextScaleFactor=2 resets to clean unbound state,
-		// invalidates text layout, wakes live window on unwind, passes Oracle, and ignores stale P1 callbacks.
+		// invalidates text layout, refreshes PreferenceSources().TextScale & live Cx.TextScale() subscribers, wakes live window on unwind, passes Oracle, and ignores stale P1 callbacks.
 		appProbe := NewApp()
 		defer appProbe.closeApp()
+		var probeLiveScale float32
 		hcProbe := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    appProbe,
 			Width:  260,
 			Height: 120,
-			Root:   Text("Startup panic text").ID("probe-txt").Style(NewStyle().FontSize(16).Build()),
+			Root: Func(func(cx *Cx) Element {
+				if !cx.app.isVerifyReadOnly() {
+					probeLiveScale = cx.TextScale()
+				}
+				return Text("Startup panic text").ID("probe-txt").Style(NewStyle().FontSize(16).Build())
+			}),
 		})
 		defer hcProbe.Close()
 		p1 := &sysEnvRichPlatform{
@@ -1014,6 +1047,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		}
 		appProbe.attachPlatform(p1)
 		hcProbe.Frame()
+		if probeLiveScale != 1.0 || appProbe.PreferenceSources().TextScale.Peek() != 1.0 {
+			t.Fatalf("initial probe live/source TextScale = %v/%v, want 1.0/1.0", probeLiveScale, appProbe.PreferenceSources().TextScale.Peek())
+		}
 		probeWakes := 0
 		hcProbe.win.setOnNeedsFrame(func() { probeWakes++ })
 		hProbeBefore := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
@@ -1038,6 +1074,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if got := appProbe.layoutTextScale(); got != 2.0 {
 			t.Fatalf("probe panic layoutTextScale = %v, want 2.0", got)
 		}
+		if got := appProbe.PreferenceSources().TextScale.Peek(); got != 2.0 {
+			t.Fatalf("probe panic PreferenceSources().TextScale = %v, want 2.0 (D4675)", got)
+		}
 		if badProbe.detachPrefs != 1 || badProbe.detachApp != 0 || badProbe.detachLoc != 1 {
 			t.Fatalf("badProbe watchers detach mismatch: %d/%d/%d, want 1/0/1", badProbe.detachPrefs, badProbe.detachApp, badProbe.detachLoc)
 		}
@@ -1047,6 +1086,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		hcProbe.Frame()
 		if err := hcProbe.VerifyIncremental(); err != nil {
 			t.Fatalf("probe-panic recovery VerifyIncremental: %v", err)
+		}
+		if probeLiveScale != 2.0 {
+			t.Fatalf("probe panic live Cx.TextScale() subscriber = %v, want 2.0 (D4675)", probeLiveScale)
 		}
 		hProbeAfter := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
 		if !(hProbeAfter > hProbeBefore*1.5) {
@@ -2620,4 +2662,475 @@ func TestAppCloseSeamSysEnvClipboardFilePanelAndExternalDragOut(t *testing.T) {
 	run(nil, "seam-clip-boom")
 	errDragUnc := lifecyclePhaseError{op: "seam-ext-drag-uncatchable", phase: "test"}
 	run(errDragUnc, errDragUnc)
+}
+
+func TestD4675NonUnitStartupBaselineTextScaleContract(t *testing.T) {
+	// 1. StartupTextScaleFactor = 1.5 with OS TextScale = 2.0:
+	//    SystemPreferences().TextScale keeps raw OS 2.0, while PreferenceSources().TextScale,
+	//    live Cx.TextScale(), and offline Cx.TextScale() all return E/B = 2.0/1.5.
+	t.Run("ratio_1_5_baseline_live_offline_and_range_clamp", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		plat := &sysEnvRichPlatform{
+			startupScale: 1.5,
+			snap: platform.SystemPreferencesSnapshot{
+				TextScale:          2.0,
+				HasFullKeyboard:    true,
+				FullKeyboardAccess: true,
+			},
+		}
+		app.attachPlatform(plat)
+
+		var liveScale float32
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                300,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				if !cx.app.isVerifyReadOnly() {
+					liveScale = cx.TextScale()
+				}
+				return Text("Scale").ID("d4675-15-txt").Style(NewStyle().FontSize(15).Build())
+			}),
+		})
+		defer hc.Close()
+
+		want := float32(2.0 / 1.5)
+		offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+		if app.SystemPreferences().TextScale != 2.0 {
+			t.Fatalf("SystemPreferences().TextScale = %v, want raw OS 2.0", app.SystemPreferences().TextScale)
+		}
+		if !approxF32(app.PreferenceSources().TextScale.Peek(), want, 1e-5) ||
+			!approxF32(liveScale, want, 1e-5) ||
+			!approxF32(offCx.TextScale(), want, 1e-5) {
+			t.Fatalf("E/B mismatch: source=%v live=%v offline=%v, want %v",
+				app.PreferenceSources().TextScale.Peek(), liveScale, offCx.TextScale(), want)
+		}
+		if info, err := hc.Inspect("d4675-15-txt"); err != nil || !approxF32(info.Text.FontSize, 15*want, 1e-3) {
+			t.Fatalf("Inspect FontSize = %+v err=%v, want %v", info.Text, err, 15*want)
+		}
+
+		// SetTextScaleRange(0.5, 1.8) clamps E to 1.8 -> E/B = 1.8/1.5 = 1.2.
+		app.SetTextScaleRange(0.5, 1.8)
+		hc.Frame()
+		wantClamped := float32(1.8 / 1.5)
+		if app.SystemPreferences().TextScale != 2.0 {
+			t.Fatalf("after SetTextScaleRange raw SystemPreferences().TextScale = %v, want 2.0", app.SystemPreferences().TextScale)
+		}
+		if !approxF32(app.PreferenceSources().TextScale.Peek(), wantClamped, 1e-5) ||
+			!approxF32(liveScale, wantClamped, 1e-5) ||
+			!approxF32(offCx.TextScale(), wantClamped, 1e-5) {
+			t.Fatalf("clamped E/B mismatch: source=%v live=%v offline=%v, want %v",
+				app.PreferenceSources().TextScale.Peek(), liveScale, offCx.TextScale(), wantClamped)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("clamped VerifyIncremental: %v", err)
+		}
+	})
+
+	// 2. StartupTextScaleFactor = 1.25 end-to-end parity with control MinHeight = round(30 * max(1, cx.TextScale())):
+	//    - Initial OS TextScale = 1.25 -> logical scale 1.0 (no double scaling: MinHeight=30, FontSize=14);
+	//    - Dynamic OS TextScale = 1.50 -> logical scale 1.2 (MinHeight=36, FontSize=16.8);
+	//    - SetTextScaleRange(1.0, 1.375) -> logical scale 1.1 (MinHeight=33, FontSize=15.4);
+	//    - attachPlatform(nil) unbind resets baseline to 1.0 -> live subscriber refreshes to 1.375 (MinHeight=41, FontSize=19.25).
+	t.Run("gnome_1_25_baseline_control_and_text_parity_plus_unbind", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		app.SetTheme(LightTheme())
+		plat := &sysEnvRichPlatform{
+			startupScale: 1.25,
+			snap: platform.SystemPreferencesSnapshot{
+				TextScale:          1.25,
+				HasFullKeyboard:    true,
+				FullKeyboardAccess: true,
+			},
+		}
+		app.attachPlatform(plat)
+
+		var liveScale float32
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                320,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				ts := cx.TextScale()
+				if !cx.app.isVerifyReadOnly() {
+					liveScale = ts
+				}
+				geomScale := float32(1)
+				if ts > 1 && isFinite(ts) {
+					geomScale = ts
+				}
+				minH := float32(math.Round(float64(30 * geomScale)))
+				return Div(
+					Text("Regular").ID("d4675-txt").Style(NewStyle().FontSize(14).Build()),
+				).ID("d4675-ctrl").Style(NewStyle().Row().AlignItems(Center).MinHeight(minH).Build())
+			}),
+		})
+		defer hc.Close()
+
+		assertState := func(stage string, wantRaw, wantEff, wantMinH, wantFont float32) {
+			t.Helper()
+			if !approxF32(app.SystemPreferences().TextScale, wantRaw, 1e-5) {
+				t.Fatalf("%s raw SystemPreferences().TextScale = %v, want %v", stage, app.SystemPreferences().TextScale, wantRaw)
+			}
+			if !approxF32(app.PreferenceSources().TextScale.Peek(), wantEff, 1e-5) || !approxF32(liveScale, wantEff, 1e-5) {
+				t.Fatalf("%s effective TextScale source=%v live=%v, want %v", stage, app.PreferenceSources().TextScale.Peek(), liveScale, wantEff)
+			}
+			ctrlInfo, err := hc.Inspect("d4675-ctrl")
+			if err != nil || !approxF32(ctrlInfo.Bounds.Height, wantMinH, 1e-3) {
+				t.Fatalf("%s ctrl height = %+v err=%v, want %v", stage, ctrlInfo.Bounds, err, wantMinH)
+			}
+			txtInfo, err := hc.Inspect("d4675-txt")
+			if err != nil || txtInfo.Text == nil || !approxF32(txtInfo.Text.FontSize, wantFont, 1e-3) {
+				t.Fatalf("%s txt FontSize = %+v err=%v, want %v", stage, txtInfo.Text, err, wantFont)
+			}
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("%s VerifyIncremental: %v", stage, err)
+			}
+		}
+
+		// Startup 1.25 / 1.25 = 1.0 (no double scaling).
+		assertState("startup_1_25", 1.25, 1.0, 30, 14)
+
+		// Dynamic OS bump to 1.50 -> 1.50 / 1.25 = 1.2.
+		plat.mu.Lock()
+		plat.snap.TextScale = 1.50
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		hc.Frame()
+		assertState("dynamic_1_50", 1.50, 1.2, 36, 16.8)
+
+		// Range clamp to [1.0, 1.375] -> 1.375 / 1.25 = 1.1.
+		app.SetTextScaleRange(1.0, 1.375)
+		hc.Frame()
+		assertState("clamped_1_375", 1.50, 1.1, 33, 15.4)
+
+		// Unbind platform (attachPlatform(nil)): startupTextScale resets to 1.0,
+		// so E/B becomes 1.375 / 1.0 = 1.375 and live Cx.TextScale() subscribers refresh immediately.
+		app.attachPlatform(nil)
+		hc.Frame()
+		assertState("unbind_nil", 1.50, 1.375, 41, 19.25)
+	})
+
+	// 3. P1-1: Probe-panic unwind parks Selector/Effect via beginBatch/endBatch(false)
+	//    (never runs user callbacks during unwind, still invalidates text layout,
+	//    and records catchable panicking postHook errors without swallowing original panic).
+	t.Run("unwind_isolates_selector_effect_and_panicking_post_hook", func(t *testing.T) {
+		// (a) Selector + sync postHook=drainPost Effect under probe-panic unwind.
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = app.drainPost
+
+		selRuns := 0
+		var selLast float32
+		sel := NewSelector(func(rc ReadContext) float32 {
+			v := app.PreferenceSources().TextScale.Get(rc)
+			if !app.isVerifyReadOnly() {
+				selRuns++
+				selLast = v
+			}
+			return v
+		})
+		effRuns := 0
+		var effLast float32
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Mount(func(ic *InitContext) *d4675ScaleObserverComp {
+				Effect(ic, func(cx *Cx) func() {
+					effRuns++
+					effLast = cx.TextScale()
+					return nil
+				})
+				return &d4675ScaleObserverComp{sel: sel}
+			}),
+		})
+		defer hc.Close()
+
+		p1 := &sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+		}
+		app.attachPlatform(p1)
+		hc.Frame()
+		hBefore := findNodeByID(hc.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		selRunsBefore := selRuns
+		effRunsBefore := effRuns
+
+		badProbe := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			onProbePrefs: func() {
+				panic("unwind-selector-boom")
+			},
+		}
+		pv := expectPanic(t, "probe panic unwind with selector and sync postHook", func() {
+			app.attachPlatform(badProbe)
+		})
+		if pv != "unwind-selector-boom" {
+			t.Fatalf("panic = %v, want unwind-selector-boom", pv)
+		}
+		// User Selector and Effect callbacks MUST NOT have run during unwind.
+		if selRuns != selRunsBefore || effRuns != effRunsBefore {
+			t.Fatalf("user callbacks ran during unwind: sel=%d->%d eff=%d->%d",
+				selRunsBefore, selRuns, effRunsBefore, effRuns)
+		}
+		if app.startupTextScaleFactor() != 1.0 || app.layoutTextScale() != 2.0 ||
+			app.PreferenceSources().TextScale.Peek() != 2.0 {
+			t.Fatalf("unwind state mismatch: baseline=%v layout=%v source=%v",
+				app.startupTextScaleFactor(), app.layoutTextScale(), app.PreferenceSources().TextScale.Peek())
+		}
+		// Text layout invalidation happened before endBatch(false) and takes effect on next Frame.
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-unwind Frame VerifyIncremental: %v", err)
+		}
+		hAfter := findNodeByID(hc.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		if !(hAfter > hBefore*1.5) {
+			t.Fatalf("unwind skipped text layout invalidation: before=%v after=%v", hBefore, hAfter)
+		}
+		// Subsequent drainPost delivers parked Selector & Effect callbacks cleanly.
+		app.drainPost()
+		if selLast != 2.0 || effLast != 2.0 || effRuns <= effRunsBefore {
+			t.Fatalf("post-unwind drain did not deliver updated scale: selLast=%v effLast=%v effRuns=%d->%d",
+				selLast, effLast, effRunsBefore, effRuns)
+		}
+
+		// (b) Panicking postHook during unwind: caught into errLedger, original panic preserved, text invalidated.
+		app2 := NewApp()
+		defer app2.closeApp()
+		sel2 := NewSelector(func(rc ReadContext) float32 {
+			return app2.PreferenceSources().TextScale.Get(rc)
+		})
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app2,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Mount(func(ic *InitContext) *d4675ScaleObserverComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = cx.TextScale()
+					return nil
+				})
+				return &d4675ScaleObserverComp{sel: sel2}
+			}),
+		})
+		defer hc2.Close()
+		app2.attachPlatform(&sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+		})
+		hc2.Frame()
+		h2Before := findNodeByID(hc2.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		app2.postHook = func() { panic("d4675-posthook-unwind-boom") }
+		pv2 := expectPanic(t, "probe panic with panicking postHook", func() {
+			app2.attachPlatform(&sysEnvRichPlatform{
+				snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+				onProbePrefs: func() { panic("d4675-probe-orig-boom") },
+			})
+		})
+		app2.postHook = nil
+		if pv2 != "d4675-probe-orig-boom" {
+			t.Fatalf("original panic swallowed by postHook: got %v, want d4675-probe-orig-boom", pv2)
+		}
+		foundHookErr := false
+		for _, err := range app2.errLedger.entries {
+			if strings.Contains(err.Error(), "postHook panic during unwind: d4675-posthook-unwind-boom") {
+				foundHookErr = true
+				break
+			}
+		}
+		if !foundHookErr {
+			t.Fatalf("expected recorded postHook unwind error in errLedger, got %v", app2.errLedger.entries)
+		}
+		hc2.Frame()
+		if err := hc2.VerifyIncremental(); err != nil {
+			t.Fatalf("panicking postHook recovery VerifyIncremental: %v", err)
+		}
+		h2After := findNodeByID(hc2.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		if !(h2After > h2Before*1.5) {
+			t.Fatalf("panicking postHook unwind skipped text invalidation: before=%v after=%v", h2Before, h2After)
+		}
+	})
+
+	// 4. P1-1 normal tail batch convergence: capExceeded OnError and attachPlatform(nil)
+	//    observe already-converged TextScale source, motion mode, and text invalidation.
+	t.Run("cap_exceeded_onerror_and_unbind_see_converged_state", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Text("Converge").ID("cap-conv-txt").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hc.Close()
+		pStart := &sysEnvFullDetachPlatform{}
+		pStart.snap = platform.SystemPreferencesSnapshot{
+			TextScale:  2.0,
+			MotionMode: platform.MotionWithoutMovement,
+		}
+		pStart.startupScale = 2.0
+		app.attachPlatform(pStart)
+		hc.Frame()
+		if !app.ReducedMotion() || app.PreferenceSources().TextScale.Peek() != 1.0 {
+			t.Fatalf("initial cap convergence setup mismatch: reduced=%v scale=%v",
+				app.ReducedMotion(), app.PreferenceSources().TextScale.Peek())
+		}
+
+		onErrCalls := 0
+		var errScale, errLayout float32
+		var errDirty bool
+		app.OnError(func(error) {
+			onErrCalls++
+			errScale = app.PreferenceSources().TextScale.Peek()
+			errLayout = app.layoutTextScale()
+			txtNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt")
+			errDirty = txtNode != nil && txtNode.dirty&dirtyLayout != 0
+		})
+		loopPlat := &sysEnvFullDetachPlatform{}
+		loopPlat.snap = platform.SystemPreferencesSnapshot{TextScale: 2.0}
+		loopPlat.onWatchPrefs = func(func()) {
+			app.attachPlatform(loopPlat)
+		}
+		app.attachPlatform(loopPlat)
+		if onErrCalls != 1 || errScale != 2.0 || errLayout != 2.0 || !errDirty {
+			t.Fatalf("capExceeded OnError observed unconverged state: calls=%d scale=%v layout=%v dirty=%v",
+				onErrCalls, errScale, errLayout, errDirty)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("capExceeded VerifyIncremental: %v", err)
+		}
+
+		// Re-attach pStart then unbind via attachPlatform(nil): source, motion mode, and text invalidation all converge.
+		app.attachPlatform(pStart)
+		hc.Frame()
+		hBound := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt").bounds.Height
+		app.attachPlatform(nil)
+		if app.PreferenceSources().TextScale.Peek() != app.layoutTextScale() || app.layoutTextScale() != 2.0 {
+			t.Fatalf("attachPlatform(nil) unconverged TextScale: source=%v layout=%v",
+				app.PreferenceSources().TextScale.Peek(), app.layoutTextScale())
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("attachPlatform(nil) VerifyIncremental: %v", err)
+		}
+		hUnbound := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt").bounds.Height
+		if !(hUnbound > hBound*1.5) {
+			t.Fatalf("attachPlatform(nil) did not invalidate text: before=%v after=%v", hBound, hUnbound)
+		}
+	})
+
+	// 5. P1-2: closeApp() during attachPlatform transition from p1(B=2.0, E=2.0) to p2
+	//    must preserve frozen startupTextScale=2.0 so PreferenceSources().TextScale and
+	//    offline Cx.TextScale() both stay 1.0 (never torn to 2.0).
+	t.Run("close_during_attach_preserves_frozen_baseline_parity", func(t *testing.T) {
+		runCase := func(name string, setup func(app *App, p1, p2 *sysEnvRichPlatform), expectPanicVal any) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				app := NewApp()
+				p1 := &sysEnvRichPlatform{
+					snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+					startupScale: 2.0,
+				}
+				app.attachPlatform(p1)
+				if app.PreferenceSources().TextScale.Peek() != 1.0 {
+					t.Fatalf("p1 setup source = %v, want 1.0", app.PreferenceSources().TextScale.Peek())
+				}
+				p2 := &sysEnvRichPlatform{
+					snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+					startupScale: 1.0,
+				}
+				setup(app, p1, p2)
+				if expectPanicVal != nil {
+					got := expectPanic(t, name, func() { app.attachPlatform(p2) })
+					if got != expectPanicVal {
+						t.Fatalf("panic = %v, want %v", got, expectPanicVal)
+					}
+				} else {
+					app.attachPlatform(p2)
+				}
+				if app.isAlive() {
+					t.Fatalf("%s did not close app", name)
+				}
+				offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+				gotSource := app.PreferenceSources().TextScale.Peek()
+				gotOffline := offCx.TextScale()
+				if gotSource != 1.0 || gotOffline != 1.0 {
+					t.Fatalf("%s tore frozen TextScale after closeApp: source=%v offline=%v (baseline=%v), want 1.0/1.0",
+						name, gotSource, gotOffline, app.startupTextScaleFactor())
+				}
+			})
+		}
+
+		runCase("close_in_watch_install", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onWatchPrefs = func(func()) { app.closeApp() }
+		}, nil)
+		runCase("close_in_probe_return", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onProbePrefs = func() { app.closeApp() }
+		}, nil)
+		runCase("close_in_probe_panic", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onProbePrefs = func() {
+				app.closeApp()
+				panic("close-then-panic")
+			}
+		}, "close-then-panic")
+		t.Run("close_in_detach_old", func(t *testing.T) {
+			app := NewApp()
+			p1 := &detachClosePlatform{
+				onDetachPrefs: func() { app.closeApp() },
+			}
+			p1.snap = platform.SystemPreferencesSnapshot{TextScale: 2.0}
+			p1.startupScale = 2.0
+			app.attachPlatform(p1)
+			if app.PreferenceSources().TextScale.Peek() != 1.0 {
+				t.Fatalf("p1 setup source = %v, want 1.0", app.PreferenceSources().TextScale.Peek())
+			}
+			p2 := &sysEnvRichPlatform{
+				snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+				startupScale: 1.0,
+			}
+			app.attachPlatform(p2)
+			if app.isAlive() {
+				t.Fatal("close_in_detach_old did not close app")
+			}
+			offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+			if gotSource, gotOffline := app.PreferenceSources().TextScale.Peek(), offCx.TextScale(); gotSource != 1.0 || gotOffline != 1.0 {
+				t.Fatalf("close_in_detach_old tore frozen TextScale: source=%v offline=%v (baseline=%v), want 1.0/1.0",
+					gotSource, gotOffline, app.startupTextScaleFactor())
+			}
+		})
+	})
+}
+
+type detachClosePlatform struct {
+	sysEnvRichPlatform
+	onDetachPrefs func()
+}
+
+func (p *detachClosePlatform) WatchSystemPreferences(fn func()) {
+	if fn == nil && p.onDetachPrefs != nil {
+		p.onDetachPrefs()
+	}
+	p.sysEnvRichPlatform.WatchSystemPreferences(fn)
+}
+
+type d4675ScaleObserverComp struct {
+	sel *Selector[float32]
+}
+
+func (c *d4675ScaleObserverComp) Build(cx *Cx) Element {
+	_ = c.sel.Is(cx, 2.0)
+	return Text("Observed").ID("d4675-obs-txt").Style(NewStyle().FontSize(16).Build())
 }

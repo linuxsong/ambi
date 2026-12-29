@@ -19,7 +19,6 @@ type virtualContainerTx struct {
 
 func (p *framePipeline) runSingleContainerPhaseB(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	dm domainHandleMaps,
 	plan *virtualContainerPlan,
@@ -35,13 +34,12 @@ func (p *framePipeline) runSingleContainerPhaseB(
 		return false, nil
 	}
 	domainBaseCx := p.buildPostLayoutBaseCx()
-	p.runVirtualScrollStage2Container(st, s, pass, dm, domainBaseCx, plan, tx)
+	p.runVirtualScrollStage2Container(st, pass, dm, domainBaseCx, plan, tx)
 	return p.containerCheckOnlyNeedsRetry(plan), nil
 }
 
 func (p *framePipeline) runVirtualScrollStage2Container(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	dm domainHandleMaps,
 	domainBaseCx *Cx,
@@ -62,9 +60,6 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 	localSt.baseCx = domainBaseCx
 	localSt.oracle = p.oracle
 	localSt.cascadeDepth = p.frameRecoveryRounds
-	if st != nil {
-		localSt.priorRecoveredFaultBoundaries = st.recoveredFaultBoundaries
-	}
 	if p.shouldTrackPhase() {
 		localSt.onBoundaryError = func(fn func(error), err error) {
 			if fn != nil {
@@ -119,7 +114,7 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 		var rowNode *RenderNode
 		var activeSub *nodeSubscriber
 		if item.action == vBuildReuse {
-			p.auditReuseVirtualRowInTx(st, s, vsNode, item.oldNode, tx)
+			p.auditReuseVirtualRowInTx(st, vsNode, item.oldNode, tx)
 			rowNode, activeSub = item.oldNode, item.oldSub
 		} else {
 			rowNode, activeSub = p.reconcileVirtualRowInTx(localSt, vsNode, &reconcileCx, parentPath, item, tx)
@@ -145,7 +140,7 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 			builtScrollOffset: builtOff,
 		})
 		dstEntry := &tx.nextRows[len(tx.nextRows)-1]
-		p.runStyleLayoutPlaceRowWithRecoveryInTx(st, s, vsNode, vc, &plan.proj, item, rowNode, prevEntry, dstEntry, styleCtx, inhMask, tx)
+		p.runStyleLayoutPlaceRowWithRecoveryInTx(st, vsNode, vc, &plan.proj, item, rowNode, prevEntry, dstEntry, styleCtx, inhMask, tx)
 	}
 }
 
@@ -163,18 +158,16 @@ func validateVirtualRowRootInTx(localSt *phase1State, vsNode, rowNode *RenderNod
 
 func (p *framePipeline) auditReuseVirtualRowInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	vsNode *RenderNode,
 	rowNode *RenderNode,
 	tx *virtualContainerTx,
 ) {
 	validateVirtualRowRootInTx(tx.localSt, vsNode, rowNode)
-	p.auditReuseNodeInTx(st, s, rowNode, tx)
+	p.auditReuseNodeInTx(st, rowNode, tx)
 }
 
 func (p *framePipeline) auditReuseNodeInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	n *RenderNode,
 	tx *virtualContainerTx,
 ) {
@@ -188,15 +181,14 @@ func (p *framePipeline) auditReuseNodeInTx(
 		return
 	}
 	if n.kind == kindErrorBoundary {
-		p.auditReuseBoundaryChildrenInTx(st, s, n, tx)
+		p.auditReuseBoundaryChildrenInTx(st, n, tx)
 		return
 	}
-	p.auditReuseChildrenInTx(st, s, n, tx)
+	p.auditReuseChildrenInTx(st, n, tx)
 }
 
 func (p *framePipeline) auditReuseChildrenInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	n *RenderNode,
 	tx *virtualContainerTx,
 ) {
@@ -208,13 +200,12 @@ func (p *framePipeline) auditReuseChildrenInTx(
 		if ch.parentPtr != n {
 			panic(errDuplicateGlobalKey)
 		}
-		p.auditReuseNodeInTx(st, s, ch, tx)
+		p.auditReuseNodeInTx(st, ch, tx)
 	}
 }
 
 func (p *framePipeline) auditReuseBoundaryChildrenInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	bn *RenderNode,
 	tx *virtualContainerTx,
 ) {
@@ -225,7 +216,7 @@ func (p *framePipeline) auditReuseBoundaryChildrenInTx(
 				caught = r
 			}
 		}()
-		p.auditReuseChildrenInTx(st, s, bn, tx)
+		p.auditReuseChildrenInTx(st, bn, tx)
 	}()
 	if caught == nil {
 		return
@@ -246,11 +237,7 @@ func (p *framePipeline) auditReuseBoundaryChildrenInTx(
 	}
 	p.frameRecoveryRounds++
 	tx.localSt.cascadeDepth = p.frameRecoveryRounds
-	capCtx := faultModalCaptureCtx{
-		scratch:        s,
-		failingPrivate: s != nil && overlaySubtreeHasPrivate(bn),
-	}
-	if fbErr := p.recoverSingleRowBoundaryInTx(st, bn, err, tx, capCtx); fbErr != nil {
+	if fbErr := p.recoverSingleRowBoundaryInTx(st, bn, err, tx); fbErr != nil {
 		panic(fbErr)
 	}
 	tx.contentChanged = true
@@ -277,17 +264,14 @@ func (p *framePipeline) findEnclosingBoundaryWithin(start, rowRoot, vsNode *Rend
 
 func (p *framePipeline) recoverInRowBoundaryCascadeInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	vsNode *RenderNode,
 	rowNode *RenderNode,
 	startNode *RenderNode,
 	err error,
 	tx *virtualContainerTx,
-	capPrivate bool,
 ) (recovered bool, escapedErr error) {
 	curNode := startNode
 	curErr := err
-	curCapPrivate := capPrivate
 	for {
 		bn, routedErr := p.findEnclosingBoundaryWithin(curNode, rowNode, vsNode, curErr)
 		if bn == nil {
@@ -298,16 +282,11 @@ func (p *framePipeline) recoverInRowBoundaryCascadeInTx(
 		}
 		p.frameRecoveryRounds++
 		tx.localSt.cascadeDepth = p.frameRecoveryRounds
-		capCtx := faultModalCaptureCtx{
-			scratch:        s,
-			failingPrivate: curCapPrivate,
-		}
-		fbErr := p.recoverSingleRowBoundaryInTx(st, bn, routedErr, tx, capCtx)
+		fbErr := p.recoverSingleRowBoundaryInTx(st, bn, routedErr, tx)
 		if fbErr == nil {
 			tx.contentChanged = true
 			return true, nil
 		}
-		curCapPrivate = false
 		curNode = bn.parentPtr
 		curErr = fbErr
 	}
@@ -315,7 +294,7 @@ func (p *framePipeline) recoverInRowBoundaryCascadeInTx(
 
 // recoverSingleRowBoundaryInTx is the shared in-transaction ErrorBoundary recovery
 // primitive for in-row captures (both vBuildReuse audit and style/layout/place),
-// closing all 6 invariants (frameRecoveryRounds, Fault Modal + purged hosts,
+// closing all invariants (frameRecoveryRounds, overlay-only purged hosts,
 // handleUndo-backed stripping + GK Tombstone 0 + emittedTombstones, sticky
 // failed/err/tx.pendingOnError, and phaseBuild-guarded reconcileBoundaryFallback).
 func (p *framePipeline) recoverSingleRowBoundaryInTx(
@@ -323,7 +302,6 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	bn *RenderNode,
 	err error,
 	tx *virtualContainerTx,
-	capCtx faultModalCaptureCtx,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -332,17 +310,11 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	localSt := tx.localSt
 	ownedChildren := collectDirectOwnedChildren(bn)
 
-	mergedRecovered := localSt.effectiveRecoveredFaultBoundaries()
-	hasTrack := st != nil || len(mergedRecovered) > 0
-	captured := p.tree.captureFaultModalFromRootsWithRecovered(bn, ownedChildren, nil, capCtx, hasTrack, mergedRecovered)
-	if captured != nil || enclosingOverlay(bn) != nil {
-		survivingHostOvID := enclosingOverlayID(bn)
+	if survivingHostOvID := enclosingOverlayID(bn); survivingHostOvID.Valid() {
 		var meta purgedFaultMeta
 		collectDirectOwnedPurgedFaultMeta(ownedChildren, bn, &meta)
-		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, localSt.purgedRefHosts, localSt.purgedNodeHosts)
-		localSt.recordPurgedHostRemap(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id)
-		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
-		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &localSt.purgedRefHosts, &localSt.purgedNodeHosts)
+		remapPurgedHosts(meta.deadOverlayIDs, survivingHostOvID, localSt.purgedRefHosts, localSt.purgedNodeHosts)
+		recordPurgedHostEntries(meta.refs, meta.nodeIDs, survivingHostOvID, &localSt.purgedRefHosts, &localSt.purgedNodeHosts)
 	}
 	st.purgeBuiltOverlaysInSubtree(ownedChildren)
 
@@ -353,7 +325,6 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 
 	b.failed = true
 	b.err = err
-	b.faultModal = captured
 	if p.shouldTrackPhase() && b.onError != nil {
 		tx.pendingOnError = append(tx.pendingOnError, pendingBoundaryError{fn: b.onError, err: err})
 	}
@@ -368,6 +339,8 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	}
 	fbCx := p.tree.buildNodeCx(bn, localSt.baseCx)
 	fbCx.readTarget = nil
+	fbPrevText := prevNodeEffectiveRawTextColor(p.tree, bn, nodePresentedInheritedRawTextColor(p.tree, bn))
+	fbPrevTheme := nodePresentedTheme(p.tree, bn)
 	var fbCaught any
 	func() {
 		defer func() {
@@ -376,10 +349,10 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 			}
 		}()
 		runFallback := func() {
-			p.tree.reconcileBoundaryFallback(localSt, bn, fbCx, err, false, nodePath)
+			p.tree.reconcileBoundaryFallback(localSt, bn, fbCx, err, false, nodePath, fbPrevText, fbPrevTheme)
 		}
 		if p.shouldTrackPhase() {
-			p.tree.app.withPhase(phaseBuild, runFallback)
+			p.tree.app.withBuildPhase(p.tree, runFallback)
 			return
 		}
 		runFallback()
@@ -459,11 +432,13 @@ func (p *framePipeline) reconcileVirtualRowInTx(
 		if localSt.oracle != nil {
 			rowPath = canonicalPathOfNode(rowNode)
 		}
+		rowPrevText := prevNodeEffectiveRawTextColor(t, vsNode, nodePresentedInheritedRawTextColor(t, vsNode))
+		rowPrevTheme := nodePresentedTheme(t, vsNode)
 		runRec := func() {
-			t.reconcileExistingNode(localSt, rowNode, reconcileCx, rowPath)
+			t.reconcileExistingNode(localSt, rowNode, reconcileCx, rowPath, rowPrevText, rowPrevTheme)
 		}
 		if t.app != nil && !t.app.isVerifyReadOnly() {
-			t.app.withPhase(phaseBuild, runRec)
+			t.app.withBuildPhase(t, runRec)
 		} else {
 			runRec()
 		}
@@ -474,14 +449,16 @@ func (p *framePipeline) reconcileVirtualRowInTx(
 	var candBuf [1]*RenderNode
 	var usedBuf [1]bool
 	rc := reconcileContext{
-		cx:             reconcileCx,
-		parent:         vsNode,
-		slotIndex:      0,
-		flowPath:       virtualRowFlowPath(item.rowKind, item.index, item.rowKey),
-		virtualRowKind: item.rowKind,
-		virtualRowIdx:  item.index,
-		virtualRowKey:  item.rowKey,
-		parentPath:     parentPath,
+		cx:                     reconcileCx,
+		parent:                 vsNode,
+		slotIndex:              0,
+		flowPath:               virtualRowFlowPath(item.rowKind, item.index, item.rowKey),
+		virtualRowKind:         item.rowKind,
+		virtualRowIdx:          item.index,
+		virtualRowKey:          item.rowKey,
+		parentPath:             parentPath,
+		prevInheritedTextColor: prevNodeEffectiveRawTextColor(t, vsNode, nodePresentedInheritedRawTextColor(t, vsNode)),
+		prevPresentedTheme:     nodePresentedTheme(t, vsNode),
 	}
 	if item.action == vBuildRebuild && item.oldNode != nil {
 		candBuf[0] = item.oldNode
@@ -496,7 +473,7 @@ func (p *framePipeline) reconcileVirtualRowInTx(
 		}
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
-		t.app.withPhase(phaseBuild, runRec)
+		t.app.withBuildPhase(t, runRec)
 	} else {
 		runRec()
 	}
@@ -508,7 +485,6 @@ func (p *framePipeline) reconcileVirtualRowInTx(
 
 func (p *framePipeline) runStyleLayoutPlaceRowWithRecoveryInTx(
 	st *presentRestartState,
-	s *overlayScratch,
 	vsNode *RenderNode,
 	vc *virtualScrollCold,
 	proj *virtualProjectedMetrics,
@@ -544,8 +520,7 @@ func (p *framePipeline) runStyleLayoutPlaceRowWithRecoveryInTx(
 				failNode = resolved
 			}
 		}
-		capPrivate := s != nil && overlaySubtreeHasPrivate(failNode)
-		recovered, escapedErr := p.recoverInRowBoundaryCascadeInTx(st, s, vsNode, rowNode, failNode, recoveredToError(caught), tx, capPrivate)
+		recovered, escapedErr := p.recoverInRowBoundaryCascadeInTx(st, vsNode, rowNode, failNode, recoveredToError(caught), tx)
 		if !recovered {
 			panic(escapedErr)
 		}
@@ -726,7 +701,6 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 	vc := plan.vc
 	scNode := plan.sc
 	proj := &plan.proj
-	trackAnim := t.canTrackAnim()
 
 	if plan.poolPopped > 0 {
 		rem := len(vc.freeRowSubs) - plan.poolPopped
@@ -739,12 +713,10 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 		item := &plan.items[i]
 		if item.newSub != nil {
 			item.newSub.commitRecord()
-			if trackAnim {
-				t.anim.setVirtualRowMoving(item.newSub, item.stillMoving)
-			}
+			p.stageVirtualRowAnim(item.newSub, item.stillMoving)
 		}
 		if item.action == vBuildRebuild && item.oldSub != nil && item.oldSub != item.newSub {
-			recycleVirtualRowSub(t, vc, item.oldSub)
+			p.recycleVirtualRowSub(vc, item.oldSub)
 		}
 	}
 
@@ -752,7 +724,7 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 	unmountedAny := false
 	if tx.localSt != nil {
 		for i := range plan.leavingRows {
-			recycleVirtualRowSub(t, vc, plan.leavingRows[i].rowSub)
+			p.recycleVirtualRowSub(vc, plan.leavingRows[i].rowSub)
 			if n := t.arena.resolve(plan.leavingRows[i].nodeID); n != nil && n.flags&flagDead == 0 {
 				tx.localSt.detachedRoots = append(tx.localSt.detachedRoots, n)
 			}
@@ -839,13 +811,14 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 	return topoChanged || tx.contentChanged || scrollChanged
 }
 
-func recycleVirtualRowSub(t *treeStore, vc *virtualScrollCold, sub *nodeSubscriber) {
+func (p *framePipeline) recycleVirtualRowSub(vc *virtualScrollCold, sub *nodeSubscriber) {
 	if sub == nil {
 		return
 	}
 	sub.clearDeps()
-	if t != nil && t.canTrackAnim() {
-		t.anim.clearVirtualRowSub(sub)
+	p.clearStagedVirtualRowAnim(sub)
+	if p != nil && p.tree != nil && p.tree.canRecordAnimState() {
+		p.tree.anim.clearVirtualRowSub(sub)
 	}
 	if vc != nil && len(vc.freeRowSubs) < maxVirtualRowSubPool {
 		vc.freeRowSubs = append(vc.freeRowSubs, sub)
@@ -864,7 +837,7 @@ func (p *framePipeline) unmountLeavingVirtualRows(
 	}
 	var roots []*RenderNode
 	for i := range leaving {
-		recycleVirtualRowSub(p.tree, vc, leaving[i].rowSub)
+		p.recycleVirtualRowSub(vc, leaving[i].rowSub)
 		if n := p.tree.arena.resolve(leaving[i].nodeID); n != nil && n.flags&flagDead == 0 {
 			roots = append(roots, n)
 		}
@@ -1236,8 +1209,8 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 	// 1. Replay C's handle undo log in reverse order.
 	sc.handleUndo.replay(p.tree)
 
-	// 2. Roll back ONLY C itself (pre-sampling FaultModal & purged-host metadata BEFORE unmounting rows).
-	capCtx := p.rollbackVirtualScrollStage2Container(st, s, dm, plan, tx, !uncatchable)
+	// 2. Roll back ONLY C itself (collecting overlay-only purged-host metadata BEFORE unmounting rows).
+	extraPurged := p.rollbackVirtualScrollStage2Container(st, s, dm, plan, tx, !uncatchable)
 
 	// 3. Sweep any dead owners left in authoritative/domain tables by handleUndo replay.
 	sweepDeadUndoOwners(p.tree, &sc.handleUndo)
@@ -1258,92 +1231,25 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 	if plan.node != nil {
 		start = plan.node.parentPtr
 	}
-	p.recoverPostLayoutPanic(start, capCtx, caught, s, st)
+	p.recoverPostLayoutPanic(start, extraPurged, caught, s, st)
 }
 
-func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
-	st *presentRestartState,
-	s *overlayScratch,
+func collectVirtualScrollEscapePurgedMeta(
 	vsNode *RenderNode,
 	oldRoots []*RenderNode,
 	localSt *phase1State,
-) faultModalCaptureCtx {
-	recovered := localSt.effectiveRecoveredFaultBoundaries()
-	if len(recovered) == 0 && st != nil {
-		recovered = st.recoveredFaultBoundaries
+) *purgedFaultMeta {
+	if vsNode == nil || enclosingOverlay(vsNode) == nil {
+		return nil
 	}
-	col := faultModalCollector{
-		tree:                p.tree,
-		hasRecoveryTrack:    st != nil || len(recovered) > 0,
-		recoveredBoundaries: recovered,
-	}
-	for _, r := range oldRoots {
-		col.scanSubtree(r, vsNode, s)
-	}
-	hostOv := enclosingOverlay(vsNode)
-	failingPrivate := overlaySubtreeHasPrivate(vsNode) || subtreeListHasPrivate(oldRoots)
 	var meta purgedFaultMeta
 	collectPurgedFaultMeta(oldRoots, vsNode.id, nil, &meta)
 	if localSt != nil {
-		for _, u := range localSt.claimedOrder {
-			if u != nil && u != vsNode {
-				col.scanSubtree(u, vsNode, s)
-			}
-		}
-		for _, r := range localSt.detachedRoots {
-			col.scanSubtree(r, vsNode, s)
-		}
-		failingPrivate = failingPrivate || localStHasPrivateInLayer(hostOv, vsNode, localSt)
 		collectPurgedFaultMeta(localSt.claimedOrder, vsNode.id, nil, &meta)
 		collectPurgedFaultMeta(localSt.detachedRoots, vsNode.id, localSt.activeNodes, &meta)
 		mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
-		mergePurgedHostRemapsIntoMeta(localSt.purgedHostRemaps, &meta)
 	}
-	for _, ovID := range p.tree.overlays {
-		ovNode := p.tree.arena.resolve(ovID)
-		if ovNode == nil || ovNode.flags&flagDead != 0 || !isDescendantOrSelf(ovNode, vsNode) {
-			continue
-		}
-		if ov := ovNode.overlayCold(); ov != nil && ov.isIndependentModal() {
-			extraPriv := localStHasPrivateUnderOverlay(ovNode, localSt)
-			col.addOverlay(ovNode, 4, extraPriv)
-		}
-	}
-	return faultModalCaptureCtx{
-		scratch:         s,
-		failingOverlay:  hostOv,
-		failingPrivate:  failingPrivate,
-		preCaptured:     col.items,
-		purgedRefs:      meta.refs,
-		purgedNodeIDs:   meta.nodeIDs,
-		deadBoundaryIDs: meta.deadBoundaryIDs,
-		deadOverlayIDs:  meta.deadOverlayIDs,
-	}
-}
-
-func localStHasPrivateInLayer(layerOv, exclude *RenderNode, localSt *phase1State) bool {
-	if localSt == nil {
-		return false
-	}
-	for _, u := range localSt.claimedOrder {
-		if u != nil && u != exclude && u.flags&flagDead == 0 && !u.isOverlayHost() &&
-			u.flags&(flagOwnPrivate|flagPrivate) != 0 && enclosingOverlay(u) == layerOv {
-			return true
-		}
-	}
-	for _, r := range localSt.detachedRoots {
-		if r != nil && r != exclude && enclosingOverlay(r) == layerOv && subtreeListHasPrivate([]*RenderNode{r}) {
-			return true
-		}
-	}
-	return false
-}
-
-func localStHasPrivateUnderOverlay(ovNode *RenderNode, localSt *phase1State) bool {
-	if ovNode == nil {
-		return false
-	}
-	return localStHasPrivateInLayer(ovNode, ovNode, localSt)
+	return &meta
 }
 
 func (p *framePipeline) rollbackVirtualScrollStage2Container(
@@ -1353,10 +1259,11 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	plan *virtualContainerPlan,
 	tx *virtualContainerTx,
 	writeTombstones bool,
-) faultModalCaptureCtx {
+) *purgedFaultMeta {
 	t := p.tree
 	vsNode := plan.node
 	vc := plan.vc
+	trackAnim := t.canRecordAnimState()
 
 	if len(tx.pendingOnError) > 0 {
 		clear(tx.pendingOnError)
@@ -1366,7 +1273,9 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 		if sub != nil {
 			sub.abortRecord()
 			sub.clearDeps()
-			if t.canTrackAnim() {
+			sub.state = computedDirty
+			p.clearStagedVirtualRowAnim(sub)
+			if trackAnim {
 				t.anim.clearVirtualRowSub(sub)
 			}
 		}
@@ -1383,7 +1292,11 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 		for i := range vc.mountedRows {
 			if sub := vc.mountedRows[i].rowSub; sub != nil {
 				sub.clearDeps()
-				if t.canTrackAnim() {
+				// Stage 2 rollback forces re-planning without reusing stale plans;
+				// marking sub computedDirty guarantees vBuildRebuild re-stages FrameClock via S2.
+				sub.state = computedDirty
+				p.clearStagedVirtualRowAnim(sub)
+				if trackAnim {
 					t.anim.clearVirtualRowSub(sub)
 				}
 			}
@@ -1394,9 +1307,9 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	}
 
 	localSt := tx.localSt
-	var capCtx faultModalCaptureCtx
+	var extraPurged *purgedFaultMeta
 	if writeTombstones {
-		capCtx = p.captureVirtualScrollEscapeFaultCtx(st, s, vsNode, oldRoots, localSt)
+		extraPurged = collectVirtualScrollEscapePurgedMeta(vsNode, oldRoots, localSt)
 	}
 	st.purgeBuiltOverlaysInSubtree(oldRoots)
 	if localSt != nil {
@@ -1476,7 +1389,7 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	t.markDirty(vsNode, dirtyPostLayout)
 	st.markNeedLiveRefCommit()
 	st.markNeedLiveScrollCtrlCommit()
-	return capCtx
+	return extraPurged
 }
 
 func (p *framePipeline) recordPostLayoutTombstone(gk GlobalKey, s *overlayScratch, dm domainHandleMaps, tx *presentRestartState) {
@@ -1522,7 +1435,7 @@ func (p *framePipeline) recordSubtreePostLayoutTombstones(
 
 func (p *framePipeline) recoverPostLayoutPanic(
 	start *RenderNode,
-	capCtx faultModalCaptureCtx,
+	extraPurged *purgedFaultMeta,
 	caught any,
 	s *overlayScratch,
 	tx *presentRestartState,
@@ -1532,13 +1445,9 @@ func (p *framePipeline) recoverPostLayoutPanic(
 		err = pep.err
 		if pepNode := p.tree.arena.resolve(pep.nodeID); pepNode != nil && pepNode.flags&flagDead == 0 {
 			start = pepNode
-			if s != nil {
-				capCtx.failingPrivate = capCtx.failingPrivate || overlaySubtreeHasPrivate(pepNode)
-			}
 		}
 	} else {
 		err = recoveredToError(caught)
 	}
-	capCtx.scratch = s
-	p.recoverBoundaryCascadeTx(start, err, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), s, tx, capCtx)
+	p.recoverBoundaryCascadeTx(start, err, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), s, tx, extraPurged)
 }

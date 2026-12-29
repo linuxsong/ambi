@@ -945,13 +945,7 @@ func (p *framePipeline) auditContainerReadOnlyAndCommit(
 		if failingNode != nil {
 			start = failingNode.parentPtr
 		}
-		wasPrivate := s != nil && failingNode != nil && overlaySubtreeHasPrivate(failingNode)
-		capCtx := faultModalCaptureCtx{
-			scratch:        s,
-			failingOverlay: enclosingOverlay(failingNode),
-			failingPrivate: wasPrivate,
-		}
-		p.recoverPostLayoutPanic(start, capCtx, caught, s, st)
+		p.recoverPostLayoutPanic(start, nil, caught, s, st)
 		pass.needMainRestart = true
 		return true
 	}

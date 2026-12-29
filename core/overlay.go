@@ -68,9 +68,7 @@ type OverlaySpec struct {
 }
 
 type overlayElement struct {
-	spec            overlaySnapshot
-	ownPrivate      bool
-	faultBoundaryID NodeID
+	spec overlaySnapshot
 }
 
 func (*overlayElement) isElement() {}
@@ -552,9 +550,8 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	ov := c.overlay
 	prevSpec := ov.spec
 	ov.spec = elem.spec
-	ov.faultBoundaryID = elem.faultBoundaryID
 
-	t.applyNodeCommon(st, node, rc, nil, elem.ownPrivate, false, false, nil, migrated)
+	t.applyNodeCommon(st, node, rc, nil, false, false, false, nil, migrated)
 	ov.pendingParentMigrated = ov.pendingParentMigrated || migrated || rc.parentMigrated
 
 	specChanged := created || !overlaySpecEqual(prevSpec, ov.spec)

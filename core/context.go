@@ -30,18 +30,26 @@ type EnvironmentContext interface {
 // *computedContext intentionally does not implement FrameClock.
 type FrameClock interface {
 	ReadContext
+	hasAnimationClock() bool
 	frameTime() time.Time
 	stillMoving()
+	wakeAt(time.Time)
+	motionMode() platform.MotionMode
+	motionEpoch() motionEpochState
 }
 
 // AnimationTime returns the current frame timestamp from fc and marks the
 // active consumer as animating so the pipeline continues scheduling frames.
-// Returns the zero time when fc is nil.
+// Returns the zero time without marking animation active when fc is nil or
+// belongs to a headless window without a manual clock.
 func AnimationTime(fc FrameClock) time.Time {
 	if fc == nil {
 		return time.Time{}
 	}
 	checkReadAllowed(fc, "AnimationTime")
+	if !fc.hasAnimationClock() {
+		return time.Time{}
+	}
 	fc.stillMoving()
 	return fc.frameTime()
 }
@@ -358,6 +366,7 @@ type App struct {
 	extPosts               extPostState
 	agentHooks             []agentHookEntry
 	plat                   platform.Platform
+	motion                 appMotionState
 	clipboard              appClipboardState
 	filePanels             []*activeFilePanel
 	fileDialogStub         *headlessFileDialogStub
@@ -1440,6 +1449,16 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	return nil, false
 }
 
+func (cx *Cx) hasAnimationClock() bool {
+	if cx == nil {
+		return false
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return !cx.tree.verifyNoAnimClock
+	}
+	return windowHasAnimationClock(cx.win)
+}
+
 func (cx *Cx) frameTime() time.Time {
 	if cx == nil {
 		return time.Time{}
@@ -1450,11 +1469,51 @@ func (cx *Cx) frameTime() time.Time {
 	return cx.now
 }
 
+func (cx *Cx) canRecordAnimClock() bool {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
+		return false
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return true
+	}
+	if cx.app != nil {
+		return !cx.app.isVerifyReadOnly()
+	}
+	return !isActiveUIAppVerifyReadOnly()
+}
+
 func (cx *Cx) stillMoving() {
-	if cx == nil || cx.isExpired() || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if !cx.canRecordAnimClock() {
 		return
 	}
 	cx.readTarget.stillMoving = true
+}
+
+func (cx *Cx) wakeAt(at time.Time) {
+	if !cx.canRecordAnimClock() {
+		return
+	}
+	cx.readTarget.recordWakeAt(at)
+}
+
+func (cx *Cx) motionMode() platform.MotionMode {
+	if cx == nil {
+		return platform.MotionFull
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return cx.tree.verifyMotionMode
+	}
+	return effectiveMotionMode(cx.app, cx.win)
+}
+
+func (cx *Cx) motionEpoch() motionEpochState {
+	if cx == nil {
+		return motionEpochState{}
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return cx.tree.verifyMotionEpoch
+	}
+	return effectiveMotionEpoch(cx.app)
 }
 
 func disposeExpiredScopeResource(r scopedLifecycle) {
@@ -1608,16 +1667,44 @@ func (cx *Cx) ReleasePointer(h CaptureHandle) {
 
 // paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.
 type paintReadCtx struct {
-	app        *App
-	readTarget *readRecorder
-	now        time.Time
+	app            *App
+	theme          *Theme
+	readTarget     *readRecorder
+	now            time.Time
+	motionModeVal  platform.MotionMode
+	motionEpochVal motionEpochState
+	verifyArena    bool
+	noAnimClock    bool
+}
+
+func (c *paintReadCtx) canRecordAnimClock() bool {
+	if c == nil || c.readTarget == nil {
+		return false
+	}
+	if c.verifyArena {
+		return true
+	}
+	if c.app != nil {
+		return !c.app.isVerifyReadOnly()
+	}
+	return !isActiveUIAppVerifyReadOnly()
 }
 
 func (c *paintReadCtx) recordRead(dep depNode) {
-	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+	if c == nil || c.readTarget == nil || c.verifyArena {
+		return
+	}
+	if c.app != nil && c.app.isVerifyReadOnly() {
+		return
+	}
+	if c.app == nil && isActiveUIAppVerifyReadOnly() {
 		return
 	}
 	c.readTarget.record(dep)
+}
+
+func (c *paintReadCtx) hasAnimationClock() bool {
+	return c != nil && !c.noAnimClock
 }
 
 func (c *paintReadCtx) frameTime() time.Time {
@@ -1628,25 +1715,56 @@ func (c *paintReadCtx) frameTime() time.Time {
 }
 
 func (c *paintReadCtx) stillMoving() {
-	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+	if !c.canRecordAnimClock() {
 		return
 	}
 	c.readTarget.stillMoving = true
 }
 
+func (c *paintReadCtx) wakeAt(at time.Time) {
+	if !c.canRecordAnimClock() {
+		return
+	}
+	c.readTarget.recordWakeAt(at)
+}
+
+func (c *paintReadCtx) motionMode() platform.MotionMode {
+	if c == nil {
+		return platform.MotionFull
+	}
+	if c.verifyArena || c.motionModeVal != 0 {
+		return c.motionModeVal
+	}
+	return effectiveMotionMode(c.app, nil)
+}
+
+func (c *paintReadCtx) motionEpoch() motionEpochState {
+	if c == nil {
+		return motionEpochState{}
+	}
+	if c.verifyArena || c.motionEpochVal != (motionEpochState{}) {
+		return c.motionEpochVal
+	}
+	return effectiveMotionEpoch(c.app)
+}
+
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
 type verifyReadContext struct {
-	app            *App
-	env            *envScope
-	now            time.Time
-	checks         map[depNode]any
-	propsOverrides map[any]any
-	allowUnbound   bool
-	guardApp       *App
-	activeAppTok   activeUIAppToken
-	prevVRC        *verifyReadContext
-	pushedVerify   bool
+	app               *App
+	env               *envScope
+	now               time.Time
+	motionModeVal     platform.MotionMode
+	motionEpochVal    motionEpochState
+	hasMotionSnapshot bool
+	noAnimClock       bool
+	checks            map[depNode]any
+	propsOverrides    map[any]any
+	allowUnbound      bool
+	guardApp          *App
+	activeAppTok      activeUIAppToken
+	prevVRC           *verifyReadContext
+	pushedVerify      bool
 }
 
 func (v *verifyReadContext) attachUnboundGuard(target *App) {
@@ -1746,6 +1864,10 @@ func (v *verifyReadContext) readEnvironment(keyID uint32) (any, bool) {
 	return nil, false
 }
 
+func (v *verifyReadContext) hasAnimationClock() bool {
+	return v != nil && !v.noAnimClock
+}
+
 func (v *verifyReadContext) frameTime() time.Time {
 	if v == nil {
 		return time.Time{}
@@ -1755,6 +1877,28 @@ func (v *verifyReadContext) frameTime() time.Time {
 
 func (v *verifyReadContext) stillMoving() {}
 
+func (v *verifyReadContext) wakeAt(time.Time) {}
+
+func (v *verifyReadContext) motionMode() platform.MotionMode {
+	if v == nil {
+		return platform.MotionFull
+	}
+	if v.hasMotionSnapshot {
+		return v.motionModeVal
+	}
+	return effectiveMotionMode(v.app, nil)
+}
+
+func (v *verifyReadContext) motionEpoch() motionEpochState {
+	if v == nil {
+		return motionEpochState{}
+	}
+	if v.hasMotionSnapshot {
+		return v.motionEpochVal
+	}
+	return effectiveMotionEpoch(v.app)
+}
+
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
 	reads        []depRecord
@@ -1762,6 +1906,14 @@ type readRecorder struct {
 	readScope    bool
 	stillMoving  bool
 	verifyShadow bool
+	delayWakeAt  time.Time
+}
+
+func (r *readRecorder) recordWakeAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.delayWakeAt = minNonZeroTime(r.delayWakeAt, at)
 }
 
 type depRecord struct {
@@ -2054,6 +2206,36 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 	}
 }
 
+func activeUIAppIfVerifyReadOnly() *App {
+	gid := currentGoroutineID()
+	if gid == 0 {
+		return nil
+	}
+	if act, found := currentActiveUIApp(gid); found && act != nil && act.isVerifyReadOnly() {
+		return act
+	}
+	return nil
+}
+
+func isActiveUIAppVerifyReadOnly() bool {
+	return activeUIAppIfVerifyReadOnly() != nil
+}
+
+func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
+	if app == nil {
+		if act := activeUIAppIfVerifyReadOnly(); act != nil {
+			vrc := act.verifyCtxForReadOnly()
+			return act, vrc, false, false, false
+		}
+		return nil, nil, true, false, false
+	}
+	if app.isVerifyReadOnly() {
+		vrc := app.verifyCtxForReadOnly()
+		return app, vrc, false, false, false
+	}
+	return app, nil, true, false, false
+}
+
 func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil, expired bool) {
 	switch ctx := rc.(type) {
 	case nil:
@@ -2084,11 +2266,7 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			}
 			return effApp, nil, false, false, true
 		}
-		if ctx.app.isVerifyReadOnly() {
-			vrc := ctx.app.verifyCtxForReadOnly()
-			return ctx.app, vrc, false, false, false
-		}
-		return ctx.app, nil, true, false, false
+		return inspectBoundAppReadContext(ctx.app)
 	case *VirtualScrollContext:
 		if ctx == nil {
 			return nil, nil, false, true, false
@@ -2100,27 +2278,17 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			}
 			return ctx.app, nil, false, false, true
 		}
-		if ctx.app.isVerifyReadOnly() {
-			vrc := ctx.app.verifyCtxForReadOnly()
-			return ctx.app, vrc, false, false, false
-		}
-		return ctx.app, nil, true, false, false
+		return inspectBoundAppReadContext(ctx.app)
 	case *paintReadCtx:
 		if ctx == nil {
 			return nil, nil, false, true, false
 		}
-		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false, false
-		}
-		return ctx.app, nil, true, false, false
+		return inspectBoundAppReadContext(ctx.app)
 	case *Painter:
 		if ctx == nil || !ctx.live() {
 			return nil, nil, false, true, false
 		}
-		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false, false
-		}
-		return ctx.app, nil, true, false, false
+		return inspectBoundAppReadContext(ctx.app)
 	default:
 		return nil, nil, true, false, false
 	}

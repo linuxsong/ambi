@@ -565,6 +565,14 @@ func (sc *scrollCold) snappedPhysicalShift(scale float32) (float32, float32) {
 	return sx, sy
 }
 
+func (sc *scrollCold) snappedPrevPhysicalShiftX() float32 {
+	if sc == nil || !sc.hasPrevOffset {
+		return 0
+	}
+	s := normalizeScale(sc.prevScale)
+	return float32(math.Round(float64(sc.prevOffset.X) * float64(s)))
+}
+
 func (n *RenderNode) scrollCold() *scrollCold {
 	if n == nil || n.cold == nil {
 		return nil
@@ -633,13 +641,20 @@ func shiftRectToWindowCoords(tree *treeStore, geom *RenderNode, r Rect) Rect {
 	if tree != nil {
 		scale = normalizeScale(tree.presentedScale)
 	}
-	for cur := geom.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+	pinnedXDone := false
+	for child, cur := geom, geom.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if !pinnedXDone && isPinnedRowActive(cur) {
+			r, pinnedXDone = applyPinnedWindowShiftX(tree, cur, child, scale, r)
+			continue
+		}
 		if cur.flags&flagScrollable == 0 {
 			continue
 		}
 		if sc := cur.scrollCold(); sc != nil {
 			shift := sc.presentedScrollShift(scale)
-			r.X -= shift.X
+			if !pinnedXDone {
+				r.X -= shift.X
+			}
 			r.Y -= shift.Y
 		}
 	}
@@ -667,7 +682,7 @@ func nodeWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
 // nodePrevWindowBounds projects prevBounds using sc.hasPrevOffset only — never
 // checking current-frame flagScrollable so retiring a scroll container in the
 // same frame preserves pre-frame hit/retire coordinates.
-func nodePrevWindowBounds(n *RenderNode) (Rect, bool) {
+func nodePrevWindowBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
 	geom := eventGeometryNode(n)
 	if geom == nil {
 		return Rect{}, false
@@ -676,11 +691,28 @@ func nodePrevWindowBounds(n *RenderNode) (Rect, bool) {
 		return geom.prevBounds, true
 	}
 	r := geom.prevBounds
-	for cur := geom.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+	if tree != nil && len(tree.migratedPrevOps) > 0 {
+		if ops, ok := tree.migratedPrevOps[geom.id]; ok {
+			return applyMigratedPrevOps(r, ops, false), true
+		}
+	}
+	pinnedXDone := false
+	for child, cur := geom, geom.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if !pinnedXDone && tree != nil && cur.kind == kindPinnedRow {
+			r, pinnedXDone = applyPrevPinnedWindowShiftX(tree, cur, child, r)
+		}
 		if sc := cur.scrollCold(); sc != nil && sc.hasPrevOffset {
 			shift := sc.presentedPrevScrollShift()
-			r.X -= shift.X
+			if !pinnedXDone {
+				r.X -= shift.X
+			}
 			r.Y -= shift.Y
+		}
+		if tree != nil && len(tree.migratedPrevOps) > 0 {
+			if ops, ok := tree.migratedPrevOps[cur.id]; ok {
+				r = applyMigratedPrevOps(r, ops, pinnedXDone)
+				break
+			}
 		}
 	}
 	return r, true
@@ -691,10 +723,10 @@ func nodeWindowClipRect(tree *treeStore, n *RenderNode) Rect {
 	if tree != nil {
 		scale = normalizeScale(tree.presentedScale)
 	}
-	return nodeWindowClipRectAtScale(n, scale)
+	return nodeWindowClipRectAtScale(tree, n, scale)
 }
 
-func nodeWindowClipRectAtScale(n *RenderNode, scale float32) Rect {
+func nodeWindowClipRectAtScale(tree *treeStore, n *RenderNode, scale float32) Rect {
 	geom := eventGeometryNode(n)
 	if geom == nil || geom.flags&flagHidden != 0 {
 		return Rect{}
@@ -705,12 +737,19 @@ func nodeWindowClipRectAtScale(n *RenderNode, scale float32) Rect {
 	s := normalizeScale(scale)
 	var clip Rect
 	hasClip := false
-	for cur := geom.parentPtr; cur != nil; cur = cur.parentPtr {
+	for child, cur := geom, geom.parentPtr; cur != nil; child, cur = cur, cur.parentPtr {
 		if cur.isOverlayHost() {
 			if hasClip {
 				return clip.Intersect(cur.clipRect)
 			}
 			return cur.clipRect
+		}
+		if isPinnedRowActive(cur) {
+			var ok bool
+			clip, hasClip, ok = applyPinnedAncestorClip(tree, cur, child, s, clip, hasClip)
+			if !ok {
+				return Rect{}
+			}
 		}
 		if cur.flags&flagScrollable != 0 && hasClip {
 			if sc := cur.scrollCold(); sc != nil {
@@ -720,9 +759,7 @@ func nodeWindowClipRectAtScale(n *RenderNode, scale float32) Rect {
 			}
 		}
 		if cur.flags&flagClips != 0 {
-			rs, _ := cur.effectiveResolvedStyle()
-			borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
-			padBox := paddingBoxRect(cur.bounds, borderW)
+			padBox := nodePaddingBox(tree, cur, s)
 			if hasClip {
 				clip = clip.Intersect(padBox)
 			} else {
@@ -1028,7 +1065,7 @@ func (st *presentRestartState) allocExecutedExplicitScroll(cmd scrollCommand) *e
 
 // rollbackScrollFrameMutations restores scroll offsets and pendingSettlement slots
 // mutated during an aborted frame while leaving win.scroll.commands intact for replay.
-func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
+func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, skipOffsets []NodeID) {
 	if p == nil || p.verifyOnly || p.win == nil || st == nil {
 		return
 	}
@@ -1075,14 +1112,17 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 		restoreFlash(u.flashExt[i])
 	}
 	for i := range u.offsetsLen {
-		p.restoreScrollOffsetUndo(u.offsetsBuf[i])
+		p.restoreScrollOffsetUndo(u.offsetsBuf[i], skipOffsets)
 	}
 	for i := range u.offsetsExt {
-		p.restoreScrollOffsetUndo(u.offsetsExt[i])
+		p.restoreScrollOffsetUndo(u.offsetsExt[i], skipOffsets)
 	}
 }
 
-func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo) {
+func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets []NodeID) {
+	if slices.Contains(skipOffsets, o.nodeID) {
+		return
+	}
 	n := p.tree.arena.resolve(o.nodeID)
 	if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
 		return
@@ -2441,6 +2481,7 @@ func (p *framePipeline) executeIntoViewCommand(
 		p.win.scroll.pendingSettlements[slotIdx].targetNodeID = target.id
 	}
 	scale := normalizeScale(p.tree.presentedScale)
+	rules := collectPinnedRevealRules(target, nil)
 	targetRect := target.bounds
 	anyMember := false
 	progressed := false
@@ -2458,9 +2499,7 @@ func (p *framePipeline) executeIntoViewCommand(
 			p.win.scroll.pendingSettlements[slotIdx].addMember(cur.id)
 		}
 		st.recordConsumedScrollOwner(cur.id, slotIdx, p.winIfLive())
-		rs, _ := cur.effectiveResolvedStyle()
-		borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
-		padBox := paddingBoxRect(cur.bounds, borderW)
+		padBox := nodePaddingBox(p.tree, cur, scale)
 		prevLive := sc.offset
 		baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(cur, sc, projMap, applied)
 		if hasProj && applied != nil {
@@ -2474,12 +2513,15 @@ func (p *framePipeline) executeIntoViewCommand(
 			Height: padBox.Height,
 		}
 		next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
+		if rule, ok := rules.findBySource(cur.id); ok {
+			next.X = solveStickyAxisRevealMetrics(p.tree, cur, sc, baseOffset.X, minOff.X, maxOff.X, rule, targetRect, padBox, scale)
+		}
 		nextPin := preservedZeroExtentPinForTarget(cur, target, projMap)
 		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, nextPin) {
 			progressed = true
 		}
+		targetRect = projectRevealTargetAcrossScroll(p.tree, cur, &rules, targetRect, scale)
 		nextShift := snappedScrollShift(next, scale)
-		targetRect.X -= nextShift.X
 		targetRect.Y -= nextShift.Y
 	}
 	if !anyMember && cmd.kind == scrollCmdIntoView {
@@ -2518,9 +2560,8 @@ func computeScrollIntoNodeOffset(
 	applied map[NodeID]struct{},
 ) Point {
 	scale := normalizeScale(tree.presentedScale)
-	rs, _ := container.effectiveResolvedStyle()
-	borderW := resolvedBorderWidths(rs, container.effectiveLayoutDir())
-	padBox := paddingBoxRect(container.bounds, borderW)
+	rules := collectPinnedRevealRules(target, container)
+	padBox := nodePaddingBox(tree, container, scale)
 	curShift := snappedScrollShift(baseOffset, scale)
 	// Compute target rect in container's unscrolled content space.
 	targetRect := target.bounds
@@ -2529,7 +2570,11 @@ func computeScrollIntoNodeOffset(
 			if csc := cur.scrollCold(); csc != nil {
 				curBase, _, _, _ := scrollEffectiveMetrics(cur, csc, projMap, applied)
 				sh := snappedScrollShift(curBase, scale)
-				targetRect.X -= sh.X
+				if rule, ok := rules.findBySource(cur.id); ok && rule.zone != pinnedZoneCenter {
+					targetRect = projectRevealTargetAcrossScroll(tree, cur, &rules, targetRect, scale)
+				} else {
+					targetRect.X -= sh.X
+				}
 				targetRect.Y -= sh.Y
 			}
 		}
@@ -2540,7 +2585,11 @@ func computeScrollIntoNodeOffset(
 		Width:  padBox.Width,
 		Height: padBox.Height,
 	}
-	return computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
+	next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
+	if rule, ok := rules.findBySource(container.id); ok {
+		next.X = solveStickyAxisRevealMetrics(tree, container, sc, baseOffset.X, minOff.X, maxOff.X, rule, targetRect, padBox, scale)
+	}
+	return next
 }
 
 func computeMinimalRevealOffset(sc *scrollCold, baseOffset, minOff, maxOff Point, target, view Rect) Point {

@@ -499,10 +499,15 @@ func (vc *virtualScrollCold) teardownOnDead(t *treeStore) {
 	if vc == nil {
 		return
 	}
-	trackAnim := t != nil && t.canTrackAnim()
+	trackAnim := t != nil && t.canRecordAnimState()
+	var styleTx *styleFrameTx
+	if t != nil {
+		styleTx = t.styleTx
+	}
 	for i := range vc.mountedRows {
 		if sub := vc.mountedRows[i].rowSub; sub != nil {
 			sub.clearDeps()
+			styleTx.clearVirtualRowAnim(sub)
 			if trackAnim {
 				t.anim.clearVirtualRowSub(sub)
 			}
@@ -513,6 +518,7 @@ func (vc *virtualScrollCold) teardownOnDead(t *treeStore) {
 	for i := range vc.freeRowSubs {
 		if sub := vc.freeRowSubs[i]; sub != nil {
 			sub.clearDeps()
+			styleTx.clearVirtualRowAnim(sub)
 			if trackAnim {
 				t.anim.clearVirtualRowSub(sub)
 			}
@@ -600,7 +606,7 @@ func computeVirtualScrollPlacedSnapshot(n *RenderNode, sc *scrollCold, scale flo
 		}
 	}
 	rs, _ := n.effectiveResolvedStyle()
-	borderW := resolvedBorderWidths(rs, dir)
+	borderW := resolvedQuantizedBorderWidths(rs, dir, scale)
 	pad := resolvedPadding(rs, dir)
 	padBox := paddingBoxRect(n.bounds, borderW)
 	isHoriz := sc != nil && sc.canScrollX && !sc.canScrollY

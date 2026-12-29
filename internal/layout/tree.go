@@ -110,6 +110,17 @@ type Options struct {
 	RoundingOrigin Point[float32]
 }
 
+type physBorderUndoEntry struct {
+	id   NodeID
+	prev Rect[int32]
+}
+
+// PhysRect holds a node's snapped viewport-relative border-box edges in
+// integer physical pixels.
+type PhysRect struct {
+	X0, Y0, X1, Y1 int32
+}
+
 // Layout is the computed layout of a node.
 type Layout struct {
 	// Order is the node's index among its parent's children.
@@ -350,6 +361,20 @@ type Tree struct {
 	// roundAll is transient for a single Compute (cleared on exit): it forces
 	// the rounding pass of that Compute to visit every node under root.
 	roundAll bool
+	// activeRoundingScale is transient for a single Compute (cleared on exit):
+	// when > 0, resolveBorder quantizes borders before layout (ADR-137 Q5=A).
+	activeRoundingScale float32
+	// physRects holds each node's snapped viewport-relative border-box edges
+	// in integer physical pixels for the latest rounded Compute, indexed by
+	// NodeID. Stored out-of-line to keep unsafe.Sizeof(node{}) at 1024.
+	physRects []PhysRect
+	// physBorders holds each node's quantized integer physical border widths
+	// indexed by NodeID, avoiding float32 round-trip truncation at
+	// non-power-of-two scales (ADR-137 Q5=A).
+	physBorders []Rect[int32]
+	// physBorderUndo records modified physBorders entries for the current
+	// Compute so a panic rolls them back in O(dirty) without copying the table.
+	physBorderUndo []physBorderUndoEntry
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -424,6 +449,10 @@ func (t *Tree) Reset() {
 	}
 	t.roots = t.roots[:0]
 	t.roundAll = false
+	t.activeRoundingScale = 0
+	t.physRects = t.physRects[:0]
+	t.physBorders = t.physBorders[:0]
+	t.physBorderUndo = t.physBorderUndo[:0]
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -579,6 +608,14 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	t.clearNodeErr(id, false, false, true)
 	t.markPending(id)
 	t.markChanged(id)
+	// Reparenting across roots may cross RoundingScale boundaries (Q5=A), so
+	// drop cached answers computed under the source root before detaching.
+	newTop := t.topRoot(id)
+	for _, c := range children {
+		if t.topRoot(c) != newTop {
+			t.clearSubtreeCaches(c)
+		}
+	}
 	for _, c := range n.children {
 		t.clearParent(c)
 	}
@@ -687,6 +724,12 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	children := n.children[:0]
 	*n = node{children: children}
+	if int(id) < len(t.physRects) {
+		t.physRects[id] = PhysRect{}
+	}
+	if int(id) < len(t.physBorders) {
+		t.physBorders[id] = Rect[int32]{}
+	}
 	t.free = append(t.free, id)
 	t.live--
 }
@@ -1043,6 +1086,12 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale < 0 {
 		return errors.New("layout: RoundingScale must be finite and non-negative")
 	}
+	if opts.RoundingScale > 0 && math.IsInf(float64(float32(1.0/scale)), 0) {
+		return errors.New("layout: RoundingScale is too small to invert in float32")
+	}
+	if !isFinite(opts.RoundingOrigin.X) || !isFinite(opts.RoundingOrigin.Y) {
+		return errors.New("layout: RoundingOrigin must be finite")
+	}
 	if t.hasNodeErrUnderRoot(root) {
 		return t.subtreeErr(root)
 	}
@@ -1054,13 +1103,28 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.baselines.memo.reset()
 	}
 
+	t.activeRoundingScale = opts.RoundingScale
+	t.physBorderUndo = t.physBorderUndo[:0]
+	if opts.RoundingScale > 0 {
+		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
+		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+	}
+
 	completed := false
 	defer func() {
 		wasRoundAll := t.roundAll
 		t.roundAll = false
+		t.activeRoundingScale = 0
 		if completed {
+			t.physBorderUndo = t.physBorderUndo[:0]
 			return
 		}
+		for _, u := range slices.Backward(t.physBorderUndo) {
+			if int(u.id) < len(t.physBorders) {
+				t.physBorders[u.id] = u.prev
+			}
+		}
+		t.physBorderUndo = t.physBorderUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1105,6 +1169,11 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.computeRootLayout(root, available)
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
+		for _, u := range t.physBorderUndo {
+			if t.valid(u.id) && int(u.id) < len(t.physBorders) && t.physBorders[u.id] != u.prev {
+				t.markChanged(u.id)
+			}
+		}
 	} else {
 		t.markSubtreeUnrounded(root, all)
 	}
@@ -1119,15 +1188,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 // Generation reports how many Computes have completed.
 func (t *Tree) Generation() uint64 { return t.generation }
 
-// ChangedSince reports whether the Layout of id or of a node in its subtree,
-// or the subtree's structure, may differ from right after the Compute that
-// completed generation gen. It may report a change that did not happen, never
-// the reverse. Unknown nodes report true.
+// ChangedSince reports whether the Layout, PhysicalRect, or PhysicalBorder of
+// id or of a node in its subtree, or the subtree's structure, may differ from
+// right after the Compute that completed generation gen. It may report a
+// change that did not happen, never the reverse. Unknown nodes report true.
 //
-// Rounding compares each layout it recomputes with the previous one, so the
-// report is exact for rounded Computes. Unrounded layouts are not tracked:
-// any node whose latest layout is unrounded reports true until a rounded
-// Compute completes for it.
+// Rounding compares each layout, PhysicalRect, and PhysicalBorder it
+// recomputes with the previous one, so the report is exact for rounded
+// Computes. Unrounded layouts are not tracked: any node whose latest layout is
+// unrounded reports true until a rounded Compute completes for it.
 func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
 	if !t.valid(id) || gen > t.generation {
 		return true
@@ -1178,6 +1247,52 @@ func (t *Tree) UnroundedOrigin(id NodeID) (Point[float32], bool) {
 		X: n.roundOrigin.X + n.unrounded.location.X,
 		Y: n.roundOrigin.Y + n.unrounded.location.Y,
 	}, true
+}
+
+// PhysicalRect returns id's snapped viewport-relative border-box edges in
+// integer physical pixels. It is available only when id's latest layout was
+// rounded.
+func (t *Tree) PhysicalRect(id NodeID) (PhysRect, bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physRects) {
+		return PhysRect{}, false
+	}
+	return t.physRects[id], true
+}
+
+// PhysicalBorder returns id's quantized border widths in integer physical
+// pixels. It is available only when id's latest layout was rounded.
+func (t *Tree) PhysicalBorder(id NodeID) (Rect[int32], bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physBorders) {
+		return Rect[int32]{}, false
+	}
+	return t.physBorders[id], true
+}
+
+// RoundingScale returns the rounding scale recorded by id's latest rounded
+// Compute. It returns (0, false) when id is invalid or was not rounded.
+func (t *Tree) RoundingScale(id NodeID) (float32, bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 {
+		return 0, false
+	}
+	return t.nodes[id].roundScale, true
+}
+
+func (t *Tree) setPhysBorder(id NodeID, border Rect[int32]) {
+	t.checkGeometryWrite()
+	if t.activeRoundingScale <= 0 {
+		return
+	}
+	if int(id) >= len(t.physBorders) {
+		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+	}
+	prev := t.physBorders[id]
+	if prev == border {
+		return
+	}
+	if !t.checkActive() {
+		t.physBorderUndo = append(t.physBorderUndo, physBorderUndoEntry{id: id, prev: prev})
+	}
+	t.physBorders[id] = border
 }
 
 // Layout returns the computed layout of a node (the zero Layout for an

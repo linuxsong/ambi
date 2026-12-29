@@ -46,12 +46,12 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx, nil); err != nil {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState, outCapCtx *faultModalCaptureCtx) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -63,19 +63,16 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 		}
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
-		var capCtx faultModalCaptureCtx
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, stopAt, curErr)
 			if bn == nil {
-				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return routedErr
 			}
 			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTxCascade(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, &capCtx); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -195,7 +192,7 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 		childCtx = nextCtx
 		childInh |= nextInh
 	} else {
-		childCtx = inheritFromCleanNode(n, childCtx)
+		childCtx = inheritFromCleanNode(p.tree, n, childCtx)
 	}
 	if n.kind == kindVirtualScroll {
 		p.cacheVirtualScrollInheritedStyle(n, childCtx, childInh, hadSubDirty, forceAll)
@@ -246,7 +243,7 @@ func (p *framePipeline) cacheVirtualScrollInheritedStyle(
 	}
 }
 
-func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
+func inheritFromCleanNode(t *treeStore, n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
 	ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
 	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 	ctx.private = ctx.private || n.flags&flagPrivate != 0
@@ -258,8 +255,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 		var hasRawText bool
 		if isResolved {
 			dyn := n.cold.dynStyle
-			rawText = dyn.lastRawTextColor
-			hasRawText = dyn.hasRawTextColor
+			rawText, hasRawText = effectiveDynRawTextColor(t, n, &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor)
 		} else if rs != nil && rs.set[0]&sTextColor != 0 {
 			rawText = rs.rawTextColor()
 			hasRawText = true
@@ -283,6 +279,7 @@ func (p *framePipeline) resolveSingleNodeStyle(n *RenderNode, ctx inheritedStyle
 }
 
 func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	p.styleTx.recordPresentedCandidate(n)
 	prevFlags := n.flags
 	prevDir := n.effectiveLayoutDir()
 	var childInh inheritedDirtyMask
@@ -337,10 +334,22 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 }
 
 func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
-	if n.cold != nil && n.cold.dynStyle != nil {
-		n.cold.dynStyle.hasResolved = false
-		n.cold.dynStyle.hasRawTextColor = false
-		n.cold.dynStyle.lastRawTextColor = Color{}
+	p.styleTx.recordPresentedCandidate(n)
+	if n.cold != nil && (n.cold.dynStyle != nil || n.cold.anim != nil) {
+		if entry := p.styleTx.ensureDynEntry(n); entry != nil {
+			entry.retiredToStatic = true
+		}
+		if n.cold.dynStyle != nil {
+			n.cold.dynStyle.hasResolved = false
+			n.cold.dynStyle.hasRawTextColor = false
+			n.cold.dynStyle.lastRawTextColor = Color{}
+			n.cold.dynStyle.hasEffOverride = false
+			n.cold.dynStyle.effScale = 0
+			n.cold.dynStyle.effRotation = 0
+		}
+		if n.cold.anim != nil || p.styleTx.hasAnimEntry(n.id) {
+			p.stageAnimClear(n)
+		}
 	}
 	var rs *resolvedStyle
 	if n.declaredStyle.spec != nil {
@@ -372,6 +381,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	if rs != nil && rs.set[0]&sOpacity != 0 {
 		opacity = rs.opacity
 	}
+	p.syncNodeScrollableStyle(n, rs)
 	n.opacity = opacity
 	n.setEffectiveLayoutDir(nextCtx.layoutDir)
 
@@ -382,7 +392,6 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	updateFlag(&n.flags, flagClips, nodeClipsContent(n, rs))
-	p.syncNodeScrollableStyle(n, rs)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
 	childInh := fbInh
@@ -420,6 +429,10 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 		p.syncEditableStyle(n, rs, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh
@@ -486,51 +499,52 @@ func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, 
 }
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
-	dyn := n.ensureDynStyle()
+	var dyn *dynamicStyleCold
 	var b *PaintBindings
 	if n.cold != nil {
+		dyn = n.cold.dynStyle
 		b = n.cold.paintBindings
 	}
 	app := p.tree.app
 	readOnly := app.isVerifyReadOnly()
 	// Defense-in-depth guard against passing a live node with paintSub into a verify pipeline.
-	if readOnly && dyn.paintSub != nil {
+	if readOnly && dyn != nil && dyn.paintSub != nil {
 		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
-	desiredStateFlags := n.flags & interactionStateMask
-	if n.flags&flagInheritInteraction != 0 {
-		desiredStateFlags |= ctx.interactionFlags
-	}
-	if ctx.hidden {
-		desiredStateFlags &^= transientPointerStateFlags
-	}
-	if effDisabled {
-		desiredStateFlags &^= disabledStrippedStateFlags
-		desiredStateFlags |= flagDisabled
+	var desiredStateFlags nodeFlags
+	if n.hasInteractiveStates() {
+		desiredStateFlags = n.flags & interactionStateMask
+		if n.flags&flagInheritInteraction != 0 {
+			desiredStateFlags |= ctx.interactionFlags
+		}
+		if ctx.hidden {
+			desiredStateFlags &^= transientPointerStateFlags
+		}
+		if effDisabled {
+			desiredStateFlags &^= disabledStrippedStateFlags
+			desiredStateFlags |= flagDisabled
+		}
 	}
 
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
 	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
-	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
-		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
-		return inheritFromCleanNode(n, ctx), 0
+	if !readOnly && n.kind != kindEditableText && !isRichText && dyn != nil && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+		desiredStateFlags == dyn.lastStateFlags &&
+		!p.hasStagedOrLiveAnim(n) &&
+		n.flags&flagStylePresented != 0 &&
+		!p.tree.hasPresentedPrev(n.id) &&
+		!paintSubNeedsRunSafe(n, dyn.paintSub, app) {
+		return inheritFromCleanNode(p.tree, n, ctx), 0
 	}
 
-	hadResolved := dyn.hasResolved
-	var oldHasRaw bool
-	var oldRaw Color
-	if hadResolved {
-		p.styleScratch = dyn.resolved
-		oldHasRaw = dyn.hasRawTextColor
-		oldRaw = dyn.lastRawTextColor
-	} else {
-		p.styleScratch = resolvedStyle{}
-	}
-	prevFlags := n.flags
-	prevOpacity := n.opacity
-	prevDir := n.effectiveLayoutDir()
+	p.styleTx.recordPresentedCandidate(n)
+	entry := p.styleTx.ensureDynEntry(n)
+	dyn = n.ensureDynStyle()
+
+	hadResolved, oldHasRaw, oldRaw, prevEffScale, prevEffRot, prevEffActive, prevMovingScale, prevFlags, prevOpacity, prevDir := p.resolveDynamicPrevBaseline(n, dyn, entry)
+	prevHadTextAnim := nodeHasActiveTextTransition(n)
 
 	// Fold declared core and active interaction states in place to avoid allocations.
 	dst := &dyn.resolved
@@ -590,14 +604,22 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	updateFlag(&n.flags, flagClips, nodeClipsContent(n, dst))
 	p.syncNodeScrollableStyle(n, dst)
-	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
 
 	dyn.hasResolved = true
 	dyn.hasRawTextColor = hasRawText
 	dyn.lastRawTextColor = rawText
 	dyn.lastStateFlags = desiredStateFlags
 
+	textTransColor, hasTextTrans := p.applyStyleTransitions(n, dyn, &p.styleScratch, hadResolved, &nextCtx, hasRawText, rawText)
+	if hasTextTrans {
+		nextCtx.textColor = textTransColor
+	}
+	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
+
 	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
+	if hasTextTrans || prevHadTextAnim {
+		childInh |= inhTextColor
+	}
 	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
@@ -624,7 +646,13 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		nextCtx.interactionFlags = nextScopeFlags
 	}
 
-	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
+	nextEffScale, nextEffRot, nextEffActive := nodeVisualEffect(n)
+	if prevEffActive != nextEffActive {
+		p.styleTx.effectActiveChanged = true
+	}
+	effChanged := prevEffActive != nextEffActive || (nextEffActive && (prevEffScale != nextEffScale || prevEffRot != nextEffRot))
+	nextMovingScale := p.paintWantScaleLayer(n)
+	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevMovingScale != nextMovingScale)
 	switch n.kind {
 	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
@@ -632,6 +660,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		p.syncEditableStyle(n, dst, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh
@@ -642,8 +674,23 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	if readOnly {
 		// Under phaseVerifyReadOnly, evaluate strictly read-only without
 		// mutating App.phase or registering paintSub dependencies.
-		p.paintRC = paintReadCtx{app: app, now: p.now}
+		var verifyRec readRecorder
+		var recPtr *readRecorder
+		if p.verifyOnly {
+			recPtr = &verifyRec
+		}
+		p.paintRC = paintReadCtx{
+			app:            app,
+			theme:          th,
+			readTarget:     recPtr,
+			now:            p.now,
+			motionModeVal:  p.effectiveMotionMode(),
+			motionEpochVal: p.effectiveMotionEpoch(),
+			verifyArena:    p.verifyOnly,
+			noAnimClock:    !p.hasAnimationClock(),
+		}
 		defer func() {
+			p.paintRC.theme = nil
 			p.paintRC.readTarget = nil
 			if r := recover(); r != nil {
 				if isUncatchablePanic(r) {
@@ -653,6 +700,12 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			}
 		}()
 		evalPaintBindings(&p.paintRC, th, *b, dst)
+		if p.verifyOnly {
+			if !p.styleTx.recordPaintAnim(n.id, verifyRec.stillMoving, verifyRec.delayWakeAt) && p.tree.canRecordAnimState() {
+				p.tree.anim.setPaintMoving(n.id, verifyRec.stillMoving)
+				p.tree.anim.setDelayWake(n.id, delaySlotPaint, verifyRec.delayWakeAt)
+			}
+		}
 		return
 	}
 	if dyn.paintSub == nil {
@@ -675,6 +728,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		if app != nil {
 			app.phase = prevPhase
 		}
+		p.paintRC.theme = nil
 		p.paintRC.readTarget = nil
 		if !committed {
 			dyn.paintSub.abortRecord()
@@ -689,11 +743,21 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			panic(phaseErrorPanic{nodeID: n.id, err: recoveredToError(r)})
 		}
 	}()
-	p.paintRC = paintReadCtx{app: app, readTarget: rec, now: p.now}
+	p.paintRC = paintReadCtx{
+		app:            app,
+		theme:          th,
+		readTarget:     rec,
+		now:            p.now,
+		motionModeVal:  p.effectiveMotionMode(),
+		motionEpochVal: p.effectiveMotionEpoch(),
+		verifyArena:    p.verifyOnly,
+		noAnimClock:    !p.hasAnimationClock(),
+	}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()
-	if p.tree.canTrackAnim() {
+	if !p.styleTx.recordPaintAnim(n.id, rec.stillMoving, rec.delayWakeAt) && p.tree.canRecordAnimState() {
 		p.tree.anim.setPaintMoving(n.id, rec.stillMoving)
+		p.tree.anim.setDelayWake(n.id, delaySlotPaint, rec.delayWakeAt)
 	}
 	committed = true
 }
@@ -782,8 +846,23 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	th *Theme,
 	nextDir LayoutDirection,
 	effMask inheritedDirtyMask,
+	effChanged bool,
+	scaleLayerChanged bool,
 ) {
-	if !hadResolved {
+	var prevRS *resolvedStyle
+	if hadResolved {
+		prevRS = old
+	} else if n.flags&flagStylePresented != 0 {
+		if prev, ok := p.tree.presented.prevMap[n.id]; ok {
+			var zero resolvedStyle
+			if prev.hasStyle {
+				prevRS = &prev.rs
+			} else {
+				prevRS = &zero
+			}
+		}
+	}
+	if prevRS == nil {
 		if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
@@ -811,17 +890,30 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
-	if isPaintOnlyStyleChange(old, next, th) {
+	if effChanged {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	} else if scaleLayerChanged {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+	switch classifyStyleDiff(prevRS, next, th) {
+	case styleDiffNone:
+		if effMask&inhTheme != 0 || prevOpacity != n.opacity {
+			p.tree.markDirty(n, dirtyPaint)
+		}
+		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
+			p.tree.markDirty(n, dirtySummary)
+		}
+	case styleDiffPaintOnly:
 		if effMask&inhTheme != 0 && styleUsesThemeElevation(next) && next.set[1]&sShadow == 0 {
 			p.tree.markDirty(n, dirtyPaint|dirtySummary)
 			return
 		}
-		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
-			p.tree.markDirty(n, dirtyPaint)
-		}
-		return
+		p.tree.markDirty(n, dirtyPaint)
+	case styleDiffSummary:
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	default:
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
-	p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 }
 
 func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Color, hasRawText bool) inheritedStyleCtx {
@@ -935,44 +1027,6 @@ func textStyleInheritedChanged(a, b *resolvedStyle) bool {
 		a.textRole != b.textRole
 }
 
-func stylesPaintCompatible(a, b *resolvedStyle, th *Theme) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	var zero resolvedStyle
-	if a == nil {
-		a = &zero
-	}
-	if b == nil {
-		b = &zero
-	}
-	return isPaintOnlyStyleChange(a, b, th)
-}
-
-func isPaintOnlyStyleChange(a, b *resolvedStyle, th *Theme) bool {
-	if paintCompatible(a, b, th) {
-		return true
-	}
-	// Non-zero-crossing Opacity changes stay on the paint-only fast path.
-	ca, cb := *a, *b
-	opA := float32(1)
-	if ca.set[0]&sOpacity != 0 {
-		opA = ca.opacity
-	}
-	opB := float32(1)
-	if cb.set[0]&sOpacity != 0 {
-		opB = cb.opacity
-	}
-	if (opA == 0) != (opB == 0) {
-		return false
-	}
-	ca.set[0] &^= sOpacity | sScrollbarVisibility
-	cb.set[0] &^= sOpacity | sScrollbarVisibility
-	ca.opacity, cb.opacity = 0, 0
-	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
-	return paintCompatible(&ca, &cb, th)
-}
-
 func styleUsesThemeShadow(rs *resolvedStyle) bool {
 	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
 }
@@ -998,12 +1052,8 @@ func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
 	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
 		return false
 	}
-	if rs.set[0]&(sScaleEffect|sRotationEffect) != 0 {
-		eff := rs.effects()
-		if (rs.set[0]&sScaleEffect != 0 && eff.scale != 1) ||
-			(rs.set[0]&sRotationEffect != 0 && eff.rotation != 0) {
-			return false
-		}
+	if _, _, effActive := nodeVisualEffect(n); effActive {
+		return false
 	}
 	elev := resolveElevation(rs, th)
 	return elev.bgSet && elev.bg.A >= 1
@@ -1102,9 +1152,14 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	default:
 	}
 	isScrollable := canX || canY
-	updateFlag(&n.flags, flagScrollable, isScrollable)
+	wasScrollable := n.flags&flagScrollable != 0
 	if isScrollable {
-		sc := n.ensureScrollCold()
+		sc := n.scrollCold()
+		if (!wasScrollable || sc == nil || sc.canScrollX != canX || sc.canScrollY != canY) && p.styleTx.active {
+			p.styleTx.recordScrollRuntimeBaseline(n, sc, wasScrollable)
+		}
+		updateFlag(&n.flags, flagScrollable, true)
+		sc = n.ensureScrollCold()
 		sc.canScrollX = canX
 		sc.canScrollY = canY
 		if sc.hasPrevOffset && sc.prevOffset != sc.offset {
@@ -1114,11 +1169,16 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	}
 	sc := n.scrollCold()
 	if sc == nil {
+		updateFlag(&n.flags, flagScrollable, false)
 		return
 	}
 	// Preserve prevOffset/prevScale/hasPrevOffset until commitDirtyScrollPrev so
 	// Phase 1-4a retire snapshots keep accurate pre-frame coordinates.
 	hadState := sc.hasNonZeroRuntimeOrObservation()
+	if (hadState || wasScrollable) && p.styleTx.active {
+		p.styleTx.recordScrollRuntimeBaseline(n, sc, wasScrollable)
+	}
+	updateFlag(&n.flags, flagScrollable, false)
 	sc.clearRuntimeState()
 	if hadState {
 		p.markScrollPrevDirty(n)

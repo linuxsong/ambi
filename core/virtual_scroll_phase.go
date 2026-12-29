@@ -204,6 +204,9 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 			p.flushSurvivingPostLayoutOnErrors()
 			return true
 		}
+		if stepProgressed && len(p.tree.pinnedRowIDs) > 0 {
+			p.syncPinnedRowBindingsForDomain(st, s, domainOverlayID, scale)
+		}
 		clearPostLayoutSubDirty(scopeRoot, domainOverlayID != 0)
 		if !(cmdProgressed || stepProgressed || cmdDeferred) || st == nil || !st.scrollBatch.hasUnconsumed() {
 			p.flushSurvivingPostLayoutOnErrors()
@@ -655,7 +658,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 		}
 
 		tx := &sc.activeTx
-		isRetry, phaseBCaught := p.runSingleContainerPhaseB(st, s, pass, dm, plan, tx)
+		isRetry, phaseBCaught := p.runSingleContainerPhaseB(st, pass, dm, plan, tx)
 		if phaseBCaught != nil {
 			p.rollbackSingleContainerPhaseB(st, s, dm, plan, tx, phaseBCaught)
 			sc.clearActivePlanAndTx()
@@ -687,13 +690,7 @@ func (p *framePipeline) handleSingleContainerPhaseAPanic(
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	wasPrivate := s != nil && overlaySubtreeHasPrivate(vsNode)
-	capCtx := faultModalCaptureCtx{
-		scratch:        s,
-		failingOverlay: enclosingOverlay(vsNode),
-		failingPrivate: wasPrivate,
-	}
-	p.recoverPostLayoutPanic(vsNode.parentPtr, capCtx, caught, s, st)
+	p.recoverPostLayoutPanic(vsNode.parentPtr, nil, caught, s, st)
 	pass.needMainRestart = true
 }
 

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -861,4 +863,951 @@ func TestD033ModalEdgeCasesAndKeyDispatchExtra(t *testing.T) {
 	if got := hcP.win.pipeline.now; !got.Equal(time.Unix(0, 0).UTC()) {
 		t.Fatalf("SendKey+Settle advanced manual clock to %v", got)
 	}
+}
+
+func TestDivBlockActivationAndFormToggleEnter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pointer_block_retire_context_menu_and_busy_badge_passthrough", func(t *testing.T) {
+		t.Parallel()
+		blocked := NewState(true)
+		cardClicks := 0
+		btnClicks := 0
+		btnCtxMenus := 0
+		btnRef := NewRef()
+		roCbClicks := 0
+		checkedRadioClicks := 0
+
+		activeStyle := NewStyle().Width(60).Height(30).Active(NewStyle().Background(RGB(0xaa2222)).Build()).Build()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               240,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				blk := blocked.Get(cx)
+				return Column(
+					// 1. BlockActivation stops click & :active while preserving focus and right-click context menu.
+					Div().ID("blk-btn").Ref(btnRef).Focusable(true).BlockActivation(blk).Style(activeStyle).
+						OnClick(func(*Cx) { btnClicks++ }).
+						OnContextMenu(func(*Cx, ContextMenuEvent) bool { btnCtxMenus++; return true }),
+					// 2. Card with non-interactive RoleStatus+Busy badges (both plain and with active-style)
+					// MUST NOT block parent card clicks.
+					Div().ID("card").Style(NewStyle().Width(200).Height(50).Build()).OnClick(func(*Cx) { cardClicks++ }).Child(
+						Row(
+							WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+								Div().ID("busy-plain").Style(NewStyle().Width(60).Height(40).Build())),
+							WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+								Div().ID("busy-active-style").Style(activeStyle)),
+						),
+					),
+					// 3. ReadOnly toggle and Checked RoleRadio block pointer clicks.
+					WithSemantics(NewSemantics().Role(RoleCheckbox).ReadOnly(true).Build(),
+						Div().ID("ro-cb").Style(activeStyle).OnClick(func(*Cx) { roCbClicks++ })),
+					WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateTrue).Build(),
+						Div().ID("checked-radio").Style(activeStyle).OnClick(func(*Cx) { checkedRadioClicks++ })),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		clickAt := func(x, y float32) {
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: x, Y: y}})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: x, Y: y}})
+			hc.Frame()
+		}
+
+		// Blocked button: pointer down sets no :active, click does not fire, focus and context menu still work.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		btnNode := hc.win.pipeline.tree.arena.resolve(btnRef.NodeID())
+		if btnNode.flags&flagHasActive != 0 {
+			t.Fatal("BlockActivation(true) must prevent flagHasActive on press")
+		}
+		if btnNode.flags&flagHasFocus == 0 {
+			t.Fatal("BlockActivation(true) must still allow pointer focus")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnClicks != 0 {
+			t.Fatalf("blocked button fired click: %d", btnClicks)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonSecondary, Buttons: PointerButtonsSecondary, Position: Point{X: 15, Y: 15}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonSecondary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnCtxMenus != 1 {
+			t.Fatalf("BlockActivation(true) must preserve context menu: got %d, want 1", btnCtxMenus)
+		}
+
+		// Press while unblocked, then switch BlockActivation(true) mid-press -> retireSessionPresses clears :active.
+		blocked.Set(false)
+		hc.Frame()
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnNode.flags&flagHasActive == 0 {
+			t.Fatal("unblocked button expected flagHasActive on press")
+		}
+		blocked.Set(true)
+		hc.Frame()
+		if btnNode.flags&flagHasActive != 0 {
+			t.Fatal("mid-press BlockActivation(true) must retire active flag on commit")
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 15, Y: 15}})
+		hc.Frame()
+		if btnClicks != 0 {
+			t.Fatalf("retired press unexpectedly clicked: %d", btnClicks)
+		}
+
+		// Clicking both plain and active-style RoleStatus+Busy badges passes through to parent card!
+		clickAt(20, 45) // busy-plain inside card
+		clickAt(80, 45) // busy-active-style inside card
+		if cardClicks != 2 {
+			t.Fatalf("RoleStatus+Busy badges blocked parent card click: cardClicks=%d, want 2", cardClicks)
+		}
+
+		// ReadOnly checkbox and checked RoleRadio block clicks.
+		clickAt(15, 95)
+		clickAt(15, 125)
+		if roCbClicks != 0 || checkedRadioClicks != 0 {
+			t.Fatalf("ro-cb=%d checked-radio=%d, want 0/0", roCbClicks, checkedRadioClicks)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("keyboard_L2_form_toggle_Enter_bubbles_while_Space_toggles_and_menuitem_accepts_both", func(t *testing.T) {
+		t.Parallel()
+		formEnterHits := 0
+		cbAct := 0
+		swAct := 0
+		radAct := 0
+		miCbAct := 0
+		miRadAct := 0
+		busyNonActEnter := 0
+
+		cbRef := NewRef()
+		swRef := NewRef()
+		radRef := NewRef()
+		miCbRef := NewRef()
+		miRadRef := NewRef()
+		busyOnlyRef := NewRef()
+		blkNoClickRef := NewRef()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 240,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleCheckbox).Build(),
+					Div().Ref(cbRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { cbAct++ })),
+				WithSemantics(NewSemantics().Role(RoleSwitch).Build(),
+					Div().Ref(swRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { swAct++ })),
+				WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateFalse).Build(),
+					Div().Ref(radRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { radAct++ })),
+				WithSemantics(NewSemantics().Role(RoleMenuItemCheckbox).Build(),
+					Div().Ref(miCbRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { miCbAct++ })),
+				WithSemantics(NewSemantics().Role(RoleMenuItemRadio).Build(),
+					Div().Ref(miRadRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnClick(func(*Cx) { miRadAct++ })),
+				WithSemantics(NewSemantics().Role(RoleStatus).Busy(true).Build(),
+					Div().Ref(busyOnlyRef).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+						if ev.Key == KeyEnter {
+							busyNonActEnter++
+						}
+						return false
+					})),
+				Div().Ref(blkNoClickRef).Focusable(true).BlockActivation(true).Style(NewStyle().Width(20).Height(20).Build()),
+			).OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+				if ev.Key == KeyEnter {
+					formEnterHits++
+					return true
+				}
+				return false
+			}),
+		})
+		defer hc.Close()
+
+		focusAndKey := func(ref *Ref, key KeyName) {
+			hc.win.requestFocusRef(ref)
+			hc.Frame()
+			hc.win.sendKey(KeyEvent{Key: key})
+			hc.Frame()
+		}
+
+		// Form toggles: Enter bubbles to Form, Space toggles.
+		for _, tc := range []struct {
+			name  string
+			ref   *Ref
+			count *int
+		}{
+			{"checkbox", cbRef, &cbAct},
+			{"switch", swRef, &swAct},
+			{"radio", radRef, &radAct},
+		} {
+			beforeForm := formEnterHits
+			focusAndKey(tc.ref, KeyEnter)
+			if *tc.count != 0 || formEnterHits != beforeForm+1 {
+				t.Fatalf("%s Enter must bubble to Form: act=%d form=%d", tc.name, *tc.count, formEnterHits)
+			}
+			focusAndKey(tc.ref, KeySpace)
+			if *tc.count != 1 {
+				t.Fatalf("%s Space must toggle via L2: act=%d", tc.name, *tc.count)
+			}
+		}
+
+		// Menu item toggles: BOTH Enter and Space activate via L2 (Enter does NOT bubble to Form).
+		beforeMenuForm := formEnterHits
+		focusAndKey(miCbRef, KeyEnter)
+		focusAndKey(miCbRef, KeySpace)
+		focusAndKey(miRadRef, KeyEnter)
+		focusAndKey(miRadRef, KeySpace)
+		if miCbAct != 2 || miRadAct != 2 || formEnterHits != beforeMenuForm {
+			t.Fatalf("menuitem toggles failed: miCb=%d miRad=%d form=%d", miCbAct, miRadAct, formEnterHits)
+		}
+
+		// Non-activatable Busy focusable node does NOT swallow Enter (bubbles to Form).
+		beforeBusyForm := formEnterHits
+		focusAndKey(busyOnlyRef, KeyEnter)
+		if busyNonActEnter != 1 || formEnterHits != beforeBusyForm+1 {
+			t.Fatalf("non-activatable Busy node swallowed Enter: busyKey=%d form=%d", busyNonActEnter, formEnterHits)
+		}
+
+		// Explicit BlockActivation(true) even without onClick consumes Enter in L2.
+		beforeBlkForm := formEnterHits
+		focusAndKey(blkNoClickRef, KeyEnter)
+		if formEnterHits != beforeBlkForm {
+			t.Fatalf("explicit BlockActivation(true) leaked Enter to Form: %d -> %d", beforeBlkForm, formEnterHits)
+		}
+	})
+}
+
+func TestCxDispatchAndRefActivate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_zero_winOnly_phase_guard_modal_passthrough_and_observer_nodeID", func(t *testing.T) {
+		t.Parallel()
+		actNode := NewAction("doc.local", Mutate)
+		actApp := NewAction("doc.app", Mutate)
+
+		// nil *Cx returns errInvalidActionCall without panicking.
+		var nilCx *Cx
+		if err := nilCx.Dispatch(actNode); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("nil Cx.Dispatch err = %v, want ErrInvalidInput", err)
+		}
+		// Zero &Cx{} returns errInvalidActionCall for invalid call and context.Canceled for valid call.
+		if err := (&Cx{}).Dispatch(nil); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("zero Cx.Dispatch(nil) err = %v, want ErrInvalidInput", err)
+		}
+		if err := (&Cx{}).Dispatch(actNode); !errors.Is(err, context.Canceled) {
+			t.Fatalf("zero Cx.Dispatch(valid) err = %v, want context.Canceled", err)
+		}
+
+		app := NewApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		localHits := 0
+		appHits := 0
+		obsHits := 0
+		showModal := NewState(true)
+		app.On(actApp.Handle(func(*Cx) error {
+			appHits++
+			return nil
+		}))
+
+		btnRef := NewRef()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				// Build / VerifyReadOnly phase guard (both cx and winOnlyCx on live windowed frames).
+				if pv := callRecover(func() { _ = cx.Dispatch(actNode) }); pv == nil {
+					t.Error("Cx.Dispatch during Build/VerifyReadOnly must panic")
+				}
+				if cx.win != nil {
+					winOnly := &Cx{win: cx.win}
+					if pv := callRecover(func() { _ = winOnly.Dispatch(actNode) }); pv == nil {
+						t.Error("winOnlyCx.Dispatch during Build must panic")
+					}
+				}
+				var modalContent func(*Cx) Element
+				if showModal.Get(cx) {
+					modalContent = func(*Cx) Element {
+						return Div().ID("modal").Style(NewStyle().Width(60).Height(40).Build())
+					}
+				}
+				return Column(
+					OnAction(actNode.Handle(func(*Cx) error {
+						localHits++
+						return nil
+					}), Div().ID("obs-box").Ref(btnRef).Style(NewStyle().Width(80).Height(40).Build()).
+						OnSizeChange(func(ocx *Cx, _ Size) {
+							// observer.go:627 sets nodeID -> hits enclosing OnAction(actNode)!
+							if err := ocx.Dispatch(actNode); err != nil {
+								t.Errorf("observer Cx.Dispatch err = %v", err)
+							}
+							obsHits++
+						})),
+					Overlay(OverlaySpec{Modal: true, Content: modalContent}),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// Observer callback dispatched actNode from its own nodeID even while Modal is active (D033 no modal truncation!).
+		if obsHits != 1 || localHits != 1 {
+			t.Fatalf("observer Cx.Dispatch under Modal: obsHits=%d localHits=%d, want 1/1", obsHits, localHits)
+		}
+
+		// winOnlyCx with nil cx.app falls back to cx.win.app and dispatches across Modal cleanly.
+		winOnly := &Cx{win: hc.win, nodeID: btnRef.NodeID()}
+		if err := winOnly.Dispatch(actNode); err != nil || localHits != 2 {
+			t.Fatalf("winOnlyCx.Dispatch(actNode) err=%v localHits=%d, want nil/2", err, localHits)
+		}
+		// Dead/zero nodeID falls back to keyActionOriginID -> reaches app handler.
+		if err := (&Cx{app: app, win: hc.win}).Dispatch(actApp); err != nil || appHits != 1 {
+			t.Fatalf("fallback Cx.Dispatch(actApp) err=%v appHits=%d, want nil/1", err, appHits)
+		}
+		if len(onErrs) != 0 {
+			t.Fatalf("unexpected OnError entries: %v", onErrs)
+		}
+
+		// L4 binding with no handler or blocked by modal must NOT report OnError or Headless.Errors.
+		unboundAct := NewAction("doc.unbound", Mutate)
+		_ = app.BindKeys(Key("ctrl-k", unboundAct), Key("ctrl-m", actNode))
+		hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+		hc.win.sendKey(KeyEvent{Key: "m", Modifiers: ModifierControl})
+		hc.Frame()
+		if localHits != 2 {
+			t.Fatalf("modal-blocked L4 binding unexpectedly invoked outer handler: localHits=%d, want 2", localHits)
+		}
+		if len(onErrs) != 0 || len(hc.Errors()) != 0 {
+			t.Fatalf("L4 unhandled/modal-blocked binding reported errors: onErrs=%v headless=%v", onErrs, hc.Errors())
+		}
+	})
+
+	t.Run("d4666_cx_dispatch_direct_return_no_reporting", func(t *testing.T) {
+		t.Parallel()
+		persistErr := errors.New("persist-failed")
+		innerFailErr := errors.New("inner-fail")
+
+		actInnerFail := NewAction("d4666.innerFail", Mutate)
+		actInnerInvalid := NewAction("d4666.innerInvalid", Mutate)
+		actCancel := NewAction("d4666.cancel", Mutate)
+		actOuter := NewActionOf[func(*Cx) error]("d4666.outer", Mutate)
+		actUnbound := NewAction("d4666.unbound", Mutate)
+		actSelfClose := NewAction("d4666.selfClose", Mutate)
+
+		app := NewApp()
+		defer app.closeApp()
+		var onErrs []error
+		app.OnError(func(err error) { onErrs = append(onErrs, err) })
+
+		app.On(actInnerFail.Handle(func(*Cx) error { return innerFailErr }))
+		app.On(actInnerInvalid.Handle(func(*Cx) error { return fmt.Errorf("bad arg: %w", ErrInvalidInput) }))
+		app.On(actCancel.Handle(func(*Cx) error { return context.Canceled }))
+		app.On(actOuter.Handle(func(c *Cx, fn func(*Cx) error) error { return fn(c) }))
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  120,
+			Height: 80,
+			Root:   Div().Style(NewStyle().Width(60).Height(30).Build()),
+		})
+		defer hc.Close()
+
+		hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 60, Root: Div()})
+		hcClosed.Close()
+
+		hcSelfClose := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 60, Root: Div()})
+		app.On(actSelfClose.Handle(func(*Cx) error {
+			hcSelfClose.Close()
+			return persistErr
+		}))
+
+		liveCx := &Cx{app: app, win: hc.win}
+		cases := []struct {
+			name          string
+			call          func() error
+			wantIs        error
+			wantNoHandler string
+			wantSubstr    string
+		}{
+			{
+				name:   "nil_call",
+				call:   func() error { return liveCx.Dispatch(nil) },
+				wantIs: ErrInvalidInput,
+			},
+			{
+				name:   "unnamed_call",
+				call:   func() error { return liveCx.Dispatch(NewAction("", Mutate)) },
+				wantIs: ErrInvalidInput,
+			},
+			{
+				name:   "windowless_cx",
+				call:   func() error { return (&Cx{app: app}).Dispatch(actInnerFail) },
+				wantIs: context.Canceled,
+			},
+			{
+				name:   "closed_window",
+				call:   func() error { return (&Cx{app: app, win: hcClosed.win}).Dispatch(actInnerFail) },
+				wantIs: context.Canceled,
+			},
+			{
+				name: "revoked_dispatch",
+				call: func() error {
+					hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+					hc.win.hide()
+					hc.win.show()
+					defer hc.win.finishInputDispatch(true)
+					return liveCx.Dispatch(actInnerFail)
+				},
+				wantIs: context.Canceled,
+			},
+			{
+				name:          "no_handler",
+				call:          func() error { return liveCx.Dispatch(actUnbound) },
+				wantNoHandler: actUnbound.Name(),
+			},
+			{
+				name:   "handler_business_err",
+				call:   func() error { return liveCx.Dispatch(actInnerFail) },
+				wantIs: innerFailErr,
+			},
+			{
+				name:   "handler_context_canceled",
+				call:   func() error { return liveCx.Dispatch(actCancel) },
+				wantIs: context.Canceled,
+			},
+			{
+				name:   "handler_invalid_input",
+				call:   func() error { return liveCx.Dispatch(actInnerInvalid) },
+				wantIs: ErrInvalidInput,
+			},
+			{
+				name: "nested_wrapped_error_preserved",
+				call: func() error {
+					return liveCx.Dispatch(actOuter.With(func(c *Cx) error {
+						return fmt.Errorf("outer-context: %w", c.Dispatch(actInnerFail))
+					}))
+				},
+				wantIs:     innerFailErr,
+				wantSubstr: "outer-context:",
+			},
+			{
+				name:   "handler_self_close_window_returns_error_without_reporting",
+				call:   func() error { return (&Cx{app: app, win: hcSelfClose.win}).Dispatch(actSelfClose) },
+				wantIs: persistErr,
+			},
+		}
+
+		for _, tc := range cases {
+			onErrs = nil
+			hc.win.errLedger.reset()
+			app.errLedger.reset()
+			err := tc.call()
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("%s: err = %v, want errors.Is(%v)", tc.name, err, tc.wantIs)
+			}
+			if tc.wantNoHandler != "" {
+				var nh ErrNoHandler
+				if !errors.As(err, &nh) || nh.Action != tc.wantNoHandler {
+					t.Fatalf("%s: err = %v, want ErrNoHandler(%q)", tc.name, err, tc.wantNoHandler)
+				}
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("%s: err = %v, want substring %q", tc.name, err, tc.wantSubstr)
+			}
+			if len(onErrs) != 0 || len(hc.Errors()) != 0 || len(app.errLedger.entries) != 0 {
+				t.Fatalf("%s: Cx.Dispatch must not report errors: onErrs=%v headless=%v appLedger=%v",
+					tc.name, onErrs, hc.Errors(), app.errLedger.entries)
+			}
+		}
+	})
+
+	t.Run("d4666_void_entries_single_report_swallow_self_close_and_invalid_input", func(t *testing.T) {
+		t.Parallel()
+		innerFailErr := errors.New("void-inner-fail")
+		persistErr := errors.New("void-persist-fail")
+
+		actInner := NewAction("d4666.void.inner", Mutate)
+		actEntry := NewAction("d4666.void.entry", Mutate)
+
+		type voidTrigger struct {
+			name    string
+			trigger func(hc *headlessCore, btnRef *Ref)
+		}
+		triggers := []voidTrigger{
+			{
+				name: "L4_keybinding",
+				trigger: func(hc *headlessCore, _ *Ref) {
+					hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+				},
+			},
+			{
+				name: "L2_enter",
+				trigger: func(hc *headlessCore, btnRef *Ref) {
+					hc.win.requestFocusRef(btnRef)
+					hc.Frame()
+					hc.win.sendKey(KeyEvent{Key: KeyEnter})
+				},
+			},
+			{
+				name: "pointer_click",
+				trigger: func(hc *headlessCore, btnRef *Ref) {
+					n := hc.win.pipeline.tree.arena.resolve(btnRef.NodeID())
+					pt := Point{X: n.bounds.X + n.bounds.Width/2, Y: n.bounds.Y + n.bounds.Height/2}
+					hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt})
+					hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: pt})
+				},
+			},
+			{
+				name: "Ref_Activate",
+				trigger: func(hc *headlessCore, btnRef *Ref) {
+					btnRef.Activate(&Cx{app: hc.win.app, win: hc.win})
+				},
+			},
+		}
+
+		// 1. Nested Cx.Dispatch wrapped with outer context reports exactly once with full outer context;
+		//    swallowing the inner error and returning nil reports 0 errors.
+		for _, trig := range triggers {
+			t.Run("wrap_and_swallow_"+trig.name, func(t *testing.T) {
+				t.Parallel()
+				app := NewApp()
+				defer app.closeApp()
+				var onErrs []error
+				app.OnError(func(err error) { onErrs = append(onErrs, err) })
+				app.On(actInner.Handle(func(*Cx) error { return innerFailErr }))
+				if err := app.BindKeys(Key("ctrl-k", actEntry)); err != nil {
+					t.Fatalf("BindKeys: %v", err)
+				}
+
+				var mode string
+				var sawInnerErr error
+				app.On(actEntry.Handle(func(c *Cx) error {
+					sawInnerErr = c.Dispatch(actInner)
+					if mode == "swallow" {
+						return nil
+					}
+					return fmt.Errorf("outer(%s): %w", trig.name, sawInnerErr)
+				}))
+
+				btnRef := NewRef()
+				hc := newTestHeadless(t, corebridge.HeadlessConfig{
+					App:    app,
+					Width:  120,
+					Height: 80,
+					Root:   Div().Ref(btnRef).Focusable(true).Action(actEntry).Style(NewStyle().Width(60).Height(30).Build()),
+				})
+				defer hc.Close()
+
+				// Wrapped error: reported once with outer context intact.
+				mode = "wrap"
+				trig.trigger(hc, btnRef)
+				if !errors.Is(sawInnerErr, innerFailErr) {
+					t.Fatalf("inner Dispatch err = %v, want %v", sawInnerErr, innerFailErr)
+				}
+				if len(onErrs) != 1 || !errors.Is(onErrs[0], innerFailErr) || !strings.Contains(onErrs[0].Error(), "outer("+trig.name+")") {
+					t.Fatalf("OnError = %v, want 1 outer-wrapped error", onErrs)
+				}
+				hErrs := hc.Errors()
+				if len(hErrs) != 1 || !errors.Is(hErrs[0], innerFailErr) || !strings.Contains(hErrs[0].Error(), "outer("+trig.name+")") {
+					t.Fatalf("Headless.Errors() = %v, want 1 outer-wrapped error", hErrs)
+				}
+
+				// Swallowed error: 0 reports.
+				onErrs = nil
+				hc.win.errLedger.reset()
+				app.errLedger.reset()
+				sawInnerErr = nil
+				mode = "swallow"
+				trig.trigger(hc, btnRef)
+				if !errors.Is(sawInnerErr, innerFailErr) {
+					t.Fatalf("swallow path inner Dispatch err = %v, want %v", sawInnerErr, innerFailErr)
+				}
+				if len(onErrs) != 0 || len(hc.Errors()) != 0 {
+					t.Fatalf("swallowed error must report 0, got onErrs=%v headless=%v", onErrs, hc.Errors())
+				}
+			})
+		}
+
+		// 2. Void entry handler self-closes its window and returns a business error ->
+		//    falls back to app.recordAppError (triggers App.OnError and visible in surviving window's Headless.Errors()).
+		for _, trig := range triggers {
+			t.Run("self_close_window_"+trig.name, func(t *testing.T) {
+				t.Parallel()
+				app := NewApp()
+				defer app.closeApp()
+				var onErrs []error
+				app.OnError(func(err error) { onErrs = append(onErrs, err) })
+				if err := app.BindKeys(Key("ctrl-k", actEntry)); err != nil {
+					t.Fatalf("BindKeys: %v", err)
+				}
+
+				btnRef := NewRef()
+				var hcTarget *headlessCore
+				app.On(actEntry.Handle(func(*Cx) error {
+					hcTarget.Close()
+					return persistErr
+				}))
+
+				hcTarget = newTestHeadless(t, corebridge.HeadlessConfig{
+					App:    app,
+					Width:  120,
+					Height: 80,
+					Root:   Div().Ref(btnRef).Focusable(true).Action(actEntry).Style(NewStyle().Width(60).Height(30).Build()),
+				})
+				hcSurviving := newTestHeadless(t, corebridge.HeadlessConfig{
+					App:    app,
+					Width:  80,
+					Height: 60,
+					Root:   Div(),
+				})
+				defer hcSurviving.Close()
+
+				trig.trigger(hcTarget, btnRef)
+				if len(onErrs) != 1 || !errors.Is(onErrs[0], persistErr) {
+					t.Fatalf("self-close OnError = %v, want [persistErr]", onErrs)
+				}
+				survErrs := hcSurviving.Errors()
+				if len(survErrs) != 1 || !errors.Is(survErrs[0], persistErr) {
+					t.Fatalf("surviving Headless.Errors() = %v, want [persistErr]", survErrs)
+				}
+				if len(hcTarget.Errors()) != 0 {
+					t.Fatalf("closed target Headless.Errors() snapshot = %v, want empty", hcTarget.Errors())
+				}
+			})
+		}
+
+		// 3. Void entry handler closes the App itself -> 0 OnError, 0 ledger, 0 panic.
+		t.Run("self_close_app_no_report_no_panic", func(t *testing.T) {
+			t.Parallel()
+			app := NewApp()
+			var onErrs []error
+			app.OnError(func(err error) { onErrs = append(onErrs, err) })
+			if err := app.BindKeys(Key("ctrl-k", actEntry)); err != nil {
+				t.Fatalf("BindKeys: %v", err)
+			}
+			app.On(actEntry.Handle(func(*Cx) error {
+				app.closeApp()
+				return persistErr
+			}))
+			btnRef := NewRef()
+			hc := newTestHeadless(t, corebridge.HeadlessConfig{
+				App:    app,
+				Width:  120,
+				Height: 80,
+				Root:   Div().Ref(btnRef).Focusable(true).Action(actEntry).Style(NewStyle().Width(60).Height(30).Build()),
+			})
+			defer hc.Close()
+
+			hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+			if len(onErrs) != 0 || len(app.errLedger.entries) != 0 {
+				t.Fatalf("closed App reported errors: onErrs=%v ledger=%v", onErrs, app.errLedger.entries)
+			}
+		})
+
+		// 4. D031 ErrInvalidInput and errors.Join(ErrInvalidInput, persistErr):
+		//    recorded intact in errLedger / Headless.Errors() with 0 OnError (no error-tree pruning).
+		t.Run("d031_invalid_input_and_joined_error", func(t *testing.T) {
+			t.Parallel()
+			invalidCases := []struct {
+				name      string
+				makeErr   func() error
+				wantOther error
+			}{
+				{
+					name:    "wrapped_invalid_input",
+					makeErr: func() error { return fmt.Errorf("bad input: %w", ErrInvalidInput) },
+				},
+				{
+					name:      "joined_invalid_and_persist",
+					makeErr:   func() error { return errors.Join(fmt.Errorf("bad input: %w", ErrInvalidInput), persistErr) },
+					wantOther: persistErr,
+				},
+			}
+			for _, tc := range invalidCases {
+				app := NewApp()
+				var onErrs []error
+				app.OnError(func(err error) { onErrs = append(onErrs, err) })
+				if err := app.BindKeys(Key("ctrl-k", actEntry)); err != nil {
+					t.Fatalf("BindKeys: %v", err)
+				}
+				var closeSelf bool
+				var hcTarget *headlessCore
+				app.On(actEntry.Handle(func(*Cx) error {
+					if closeSelf {
+						hcTarget.Close()
+					}
+					return tc.makeErr()
+				}))
+				hcTarget = newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 100, Height: 80, Root: Div()})
+				hcSurviving := newTestHeadless(t, corebridge.HeadlessConfig{App: app, Width: 80, Height: 60, Root: Div()})
+
+				// Open window path -> window ledger records intact error, 0 OnError.
+				hcTarget.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+				hErrs := hcTarget.Errors()
+				if len(onErrs) != 0 || len(hErrs) != 1 || !errors.Is(hErrs[0], ErrInvalidInput) {
+					t.Fatalf("%s open-window: onErrs=%v headless=%v", tc.name, onErrs, hErrs)
+				}
+				if tc.wantOther != nil && !errors.Is(hErrs[0], tc.wantOther) {
+					t.Fatalf("%s open-window joined error lost sibling: %v", tc.name, hErrs[0])
+				}
+
+				// Self-close window path -> app ledger records intact error, visible via surviving window, 0 OnError.
+				closeSelf = true
+				hcTarget.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+				sErrs := hcSurviving.Errors()
+				if len(onErrs) != 0 || len(sErrs) != 1 || !errors.Is(sErrs[0], ErrInvalidInput) {
+					t.Fatalf("%s self-close: onErrs=%v surviving=%v", tc.name, onErrs, sErrs)
+				}
+				if tc.wantOther != nil && !errors.Is(sErrs[0], tc.wantOther) {
+					t.Fatalf("%s self-close joined error lost sibling: %v", tc.name, sErrs[0])
+				}
+				hcSurviving.Close()
+				app.closeApp()
+			}
+		})
+
+		// 5. White-box boundary guards for reportActionError (nil window, nil error, closed window with nil app).
+		t.Run("reportActionError_guards", func(t *testing.T) {
+			t.Parallel()
+			var nilWin *Window
+			nilWin.reportActionError(persistErr)
+			(&Window{}).reportActionError(nil)
+			(&Window{closed: true}).reportActionError(persistErr)
+		})
+	})
+
+	t.Run("Ref_Activate_full_matrix", func(t *testing.T) {
+		t.Parallel()
+		actFire := NewAction("ref.fire", Mutate)
+		app := NewApp()
+		clickHits := 0
+		actionHits := 0
+		app.On(actFire.Handle(func(*Cx) error {
+			actionHits++
+			return nil
+		}))
+
+		okRef := NewRef()
+		blkRef := NewRef()
+		exRef := NewRef()
+		dynRef := NewRef()
+		unboundRef := NewRef()
+		otherWinRef := NewRef()
+		excludeDyn := NewState(false)
+		var dynOnClickHook func(*Cx)
+
+		hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				// Build / VerifyReadOnly phase guard (both cx and winOnlyCx on live windowed frames).
+				if pv := callRecover(func() { okRef.Activate(cx) }); pv == nil {
+					t.Error("Ref.Activate during Build/VerifyReadOnly must panic")
+				}
+				if cx.win != nil {
+					if pv := callRecover(func() { okRef.Activate(&Cx{win: cx.win}) }); pv == nil {
+						t.Error("winOnlyCx Ref.Activate during Build must panic")
+					}
+				}
+				return Column(
+					Div().Ref(okRef).Focusable(true).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(blkRef).Focusable(true).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(exRef).Focusable(true).ExcludeFocus(true).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(*Cx) { clickHits++ }),
+					Div().Ref(dynRef).Focusable(true).ExcludeFocus(excludeDyn.Get(cx)).Action(actFire).Style(NewStyle().Width(60).Height(30).Build()).
+						OnClick(func(c *Cx) {
+							clickHits++
+							if dynOnClickHook != nil {
+								dynOnClickHook(c)
+							}
+						}),
+				)
+			}),
+		})
+		defer hc1.Close()
+
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  100,
+			Height: 100,
+			Root: Div().Ref(otherWinRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()).
+				OnClick(func(*Cx) { clickHits++ }),
+		})
+		defer hc2.Close()
+
+		cx1 := &Cx{app: app, win: hc1.win}
+		// Nil guards.
+		var nilRef *Ref
+		nilRef.Activate(cx1)
+		okRef.Activate(nil)
+		// Windowless / unbound / cross-window / excluded / blocked no-ops.
+		okRef.Activate(&Cx{app: app})
+		unboundRef.Activate(cx1)
+		otherWinRef.Activate(cx1)
+		blkRef.Activate(cx1)
+		exRef.Activate(cx1)
+		if clickHits != 0 || actionHits != 0 {
+			t.Fatalf("blocked/invalid Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
+		// Hidden / inactive window no-ops.
+		hc1.win.hide()
+		okRef.Activate(cx1)
+		hc1.win.show()
+		hc1.win.setActive(false)
+		okRef.Activate(cx1)
+		hc1.win.setActive(true)
+		if clickHits != 0 || actionHits != 0 {
+			t.Fatalf("hidden/inactive Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
+		// Live active window + winOnlyCx normal activation triggers onClick + actionCall.
+		okRef.Activate(&Cx{win: hc1.win})
+		if clickHits != 1 || actionHits != 1 {
+			t.Fatalf("live Ref.Activate mismatch: click=%d action=%d, want 1/1", clickHits, actionHits)
+		}
+
+		// Active revoked dispatch stack (hide->show bumps hideGen while window stays visible+active):
+		// Ref.Activate must hit inActiveDispatchRevoked() and be a strict no-op.
+		hc1.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hc1.win.hide()
+		hc1.win.show()
+		if !hc1.win.isVisibleActive() || !hc1.win.input.inActiveDispatchRevoked() {
+			t.Fatal("expected visible active window with revoked active dispatch stack")
+		}
+		okRef.Activate(cx1)
+		hc1.win.finishInputDispatch(true)
+		if clickHits != 1 || actionHits != 1 {
+			t.Fatalf("revoked-dispatch Ref.Activate triggered side effects: click=%d action=%d", clickHits, actionHits)
+		}
+
+		// Post-onClick re-validation in dispatchDepth == 0 (Ref.Activate):
+		// 1) Window deactivation inside onClick must suppress trailing actionCall.
+		beforeClick, beforeAct := clickHits, actionHits
+		dynOnClickHook = func(*Cx) { hc1.win.setActive(false) }
+		dynRef.Activate(cx1)
+		hc1.win.setActive(true)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick deactivate leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 2) Hide->show cycle inside onClick bumps hideGen while staying visible+active: must suppress trailing actionCall.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			hc1.win.hide()
+			hc1.win.show()
+		}
+		dynRef.Activate(cx1)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick hideGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 2b) Deactivate->reactivate cycle inside onClick bumps deactivateGen while staying visible+active:
+		// must suppress trailing actionCall even when dispatchDepth == 0.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			hc1.win.setActive(false)
+			hc1.win.setActive(true)
+		}
+		dynRef.Activate(cx1)
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick deactivateGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 3) Synchronous frame commit inside onClick bumps commitGen and excludes focus: must suppress trailing actionCall.
+		beforeClick, beforeAct = clickHits, actionHits
+		dynOnClickHook = func(*Cx) {
+			excludeDyn.Set(true)
+			hc1.Frame()
+		}
+		dynRef.Activate(cx1)
+		excludeDyn.Set(false)
+		hc1.Frame()
+		if clickHits != beforeClick+1 || actionHits != beforeAct {
+			t.Fatalf("post-onClick commitGen bump leaked action: click=%d action=%d", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// 4) Direct in-place flagFocusExcluded / flagBlockActivation mutation without frame commit
+		// exercises the post-onClick live node re-check branch directly.
+		for _, flag := range []nodeFlags{flagFocusExcluded, flagBlockActivation} {
+			beforeClick, beforeAct = clickHits, actionHits
+			f := flag
+			dynOnClickHook = func(*Cx) {
+				if n := hc1.win.pipeline.tree.arena.resolve(dynRef.NodeID()); n != nil {
+					n.flags |= f
+				}
+			}
+			dynRef.Activate(cx1)
+			if n := hc1.win.pipeline.tree.arena.resolve(dynRef.NodeID()); n != nil {
+				n.flags &^= f
+			}
+			if clickHits != beforeClick+1 || actionHits != beforeAct {
+				t.Fatalf("post-onClick node flag %#x leaked action: click=%d action=%d", f, clickHits-beforeClick, actionHits-beforeAct)
+			}
+		}
+		dynOnClickHook = nil
+
+		// Pointer click on ExcludeFocus(true) node must still dispatch both onClick and actionCall
+		// (requireFocusEligible=false for pointer/semantic activation).
+		beforeClick, beforeAct = clickHits, actionHits
+		exNode := hc1.win.pipeline.tree.arena.resolve(exRef.NodeID())
+		if exNode == nil {
+			t.Fatal("expected live exRef node")
+		}
+		pt := Point{X: exNode.bounds.X + exNode.bounds.Width/2, Y: exNode.bounds.Y + exNode.bounds.Height/2}
+		hc1.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: pt})
+		hc1.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pt})
+		if clickHits != beforeClick+1 || actionHits != beforeAct+1 {
+			t.Fatalf("pointer click on ExcludeFocus node mismatch: click=%d action=%d, want 1/1", clickHits-beforeClick, actionHits-beforeAct)
+		}
+
+		// Closed window no-op.
+		beforeClick = clickHits
+		hc2.Close()
+		otherWinRef.Activate(&Cx{app: app, win: hc2.win})
+		if clickHits != beforeClick {
+			t.Fatalf("closed window Ref.Activate fired click: delta=%d", clickHits-beforeClick)
+		}
+
+		// P2-6: Live window (!w.closed, visible & active) bound to a closed App (!app.isAlive()):
+		// detach from deadApp.windows before closeApp() so win stays open while deadApp transitions to appClosed.
+		deadApp := NewApp()
+		var deadAppOnErrs []error
+		deadApp.OnError(func(err error) { deadAppOnErrs = append(deadAppOnErrs, err) })
+		deadClicks := 0
+		deadRef := NewRef()
+		hcLiveWinDeadApp := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    deadApp,
+			Width:  120,
+			Height: 80,
+			Root: Div().Ref(deadRef).Focusable(true).Action(actFire).Style(NewStyle().Width(50).Height(30).Build()).
+				OnClick(func(*Cx) { deadClicks++ }),
+		})
+		deadApp.windows = nil
+		deadApp.closeApp()
+		if hcLiveWinDeadApp.win.closed || !hcLiveWinDeadApp.win.isVisibleActive() || deadApp.isAlive() {
+			t.Fatalf("expected live visible active window with dead App: closed=%v visActive=%v alive=%v",
+				hcLiveWinDeadApp.win.closed, hcLiveWinDeadApp.win.isVisibleActive(), deadApp.isAlive())
+		}
+		deadCx := &Cx{app: deadApp, win: hcLiveWinDeadApp.win}
+		if err := deadCx.Dispatch(actFire); !errors.Is(err, context.Canceled) {
+			t.Fatalf("live-win/dead-app Cx.Dispatch err = %v, want context.Canceled", err)
+		}
+		if len(deadAppOnErrs) != 0 || len(hcLiveWinDeadApp.win.errLedger.entries) != 0 || len(deadApp.errLedger.entries) != 0 {
+			t.Fatalf("live-win/dead-app Cx.Dispatch recorded errors: onErr=%d winLedger=%d appLedger=%d",
+				len(deadAppOnErrs), len(hcLiveWinDeadApp.win.errLedger.entries), len(deadApp.errLedger.entries))
+		}
+		deadRef.Activate(deadCx)
+		if deadClicks != 0 {
+			t.Fatalf("live-win/dead-app Ref.Activate fired click: %d", deadClicks)
+		}
+		hcLiveWinDeadApp.Close()
+	})
 }

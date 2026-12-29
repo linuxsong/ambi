@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -31,46 +32,63 @@ type reflectEntryPoint struct {
 }
 
 type reflectStageVar struct {
-	Type     string `json:"type"`
-	Name     string `json:"name"`
-	Location uint32 `json:"location"`
+	Type     string  `json:"type"`
+	Name     string  `json:"name"`
+	Location *uint32 `json:"location"`
 }
 
 type reflectResource struct {
-	Type      string `json:"type"`
-	Name      string `json:"name"`
-	BlockSize uint32 `json:"block_size"`
-	Set       uint32 `json:"set"`
-	Binding   uint32 `json:"binding"`
+	Type               string   `json:"type"`
+	Name               string   `json:"name"`
+	BlockSize          *uint32  `json:"block_size"`
+	Set                *uint32  `json:"set"`
+	Binding            *uint32  `json:"binding"`
+	Array              []uint32 `json:"array"`
+	ArraySizeIsLiteral []bool   `json:"array_size_is_literal"`
 }
 
 type spirvCrossReflectJSON struct {
+	Types               json.RawMessage     `json:"types"`
 	EntryPoints         []reflectEntryPoint `json:"entryPoints"`
 	Inputs              []reflectStageVar   `json:"inputs"`
 	Outputs             []reflectStageVar   `json:"outputs"`
 	UBOs                []reflectResource   `json:"ubos"`
-	SSBOs               []reflectResource   `json:"ssbos"`
-	SubpassInputs       []reflectResource   `json:"subpass_inputs"`
-	StorageImages       []reflectResource   `json:"storage_images"`
-	Textures            []reflectResource   `json:"textures"`
-	Images              []reflectResource   `json:"images"`
+	SSBOs               []json.RawMessage   `json:"ssbos"`
+	SubpassInputs       []json.RawMessage   `json:"subpass_inputs"`
+	StorageImages       []json.RawMessage   `json:"storage_images"`
+	Textures            []json.RawMessage   `json:"textures"`
+	Images              []json.RawMessage   `json:"images"`
 	SeparateImages      []reflectResource   `json:"separate_images"`
 	SeparateSamplers    []reflectResource   `json:"separate_samplers"`
-	AtomicCounters      []reflectResource   `json:"atomic_counters"`
-	Counters            []reflectResource   `json:"counters"`
-	AccelerationStruct  []reflectResource   `json:"acceleration_structures"`
-	PushConstantBuffers []reflectResource   `json:"push_constant_buffers"`
-	PushConstants       []reflectResource   `json:"push_constants"`
-	Tensors             []reflectResource   `json:"tensors"`
+	AtomicCounters      []json.RawMessage   `json:"atomic_counters"`
+	Counters            []json.RawMessage   `json:"counters"`
+	AccelerationStruct  []json.RawMessage   `json:"acceleration_structures"`
+	PushConstantBuffers []json.RawMessage   `json:"push_constant_buffers"`
+	PushConstants       []json.RawMessage   `json:"push_constants"`
+	Tensors             []json.RawMessage   `json:"tensors"`
+}
+
+func decodeReflectJSONStrict(key string, data []byte) (spirvCrossReflectJSON, error) {
+	var doc spirvCrossReflectJSON
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return spirvCrossReflectJSON{}, fmt.Errorf("%s: decode spirv-cross --reflect JSON: %w", key, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return spirvCrossReflectJSON{}, fmt.Errorf("%s: trailing token after spirv-cross --reflect JSON", key)
+	}
+	return doc, nil
 }
 
 // validateLayer1Reflection checks the raw JSON emitted by `spirv-cross - --reflect`
 // against the exact module contract and extracts the canonical unique reflectName
 // for every binding so Layer 2 (DXBC RDEF) can match without guessing anonymous names.
 func validateLayer1Reflection(contract moduleContract, reflectData []byte) ([]reflectedBinding, error) {
-	var doc spirvCrossReflectJSON
-	if err := json.Unmarshal(reflectData, &doc); err != nil {
-		return nil, fmt.Errorf("%s: decode spirv-cross --reflect JSON: %w", contract.canonicalKey(), err)
+	doc, err := decodeReflectJSONStrict(contract.canonicalKey(), reflectData)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkReflectEntryAndInputs(contract, &doc); err != nil {
 		return nil, err
@@ -95,20 +113,28 @@ func checkReflectEntryAndInputs(contract moduleContract, doc *spirvCrossReflectJ
 		return fmt.Errorf("%s: unexpected entry point (%q, mode=%q), want (%q, mode=%q)",
 			key, ep.Name, ep.Mode, contract.Entry, wantMode)
 	}
-	if contract.Stage != stageVertex {
+	if contract.Stage == stageFragment {
+		if len(doc.Outputs) != 1 || doc.Outputs[0].Location == nil || *doc.Outputs[0].Location != 0 || doc.Outputs[0].Type != "vec4" {
+			return fmt.Errorf("%s: reflect outputs=%+v, want single (loc=0, type=\"vec4\")", key, doc.Outputs)
+		}
 		return nil
 	}
 	if len(doc.Inputs) != contract.AttrCount {
 		return fmt.Errorf("%s: reflect inputs len=%d, want %d", key, len(doc.Inputs), contract.AttrCount)
 	}
+	for i, in := range doc.Inputs {
+		if in.Location == nil {
+			return fmt.Errorf("%s: reflect input[%d] missing location", key, i)
+		}
+	}
 	sorted := slices.Clone(doc.Inputs)
 	slices.SortFunc(sorted, func(a, b reflectStageVar) int {
-		return cmp.Compare(a.Location, b.Location)
+		return cmp.Compare(*a.Location, *b.Location)
 	})
 	for i, in := range sorted {
-		if int(in.Location) != i || in.Type != "vec4" {
+		if int(*in.Location) != i || in.Type != "vec4" {
 			return fmt.Errorf("%s: reflect input[%d] = (loc=%d, type=%q), want (loc=%d, type=\"vec4\")",
-				key, i, in.Location, in.Type, i)
+				key, i, *in.Location, in.Type, i)
 		}
 	}
 	return nil
@@ -149,23 +175,38 @@ func matchReflectedBindings(contract moduleContract, doc *spirvCrossReflectJSON)
 	seenNames := make(map[string]bool)
 
 	add := func(kind resourceKind, res reflectResource) error {
+		if res.Set == nil || res.Binding == nil {
+			return fmt.Errorf("%s: %s missing set/binding field", key, kind)
+		}
+		set, binding := *res.Set, *res.Binding
+		if kind == resKindCBuffer && res.BlockSize == nil {
+			return fmt.Errorf("%s: cbuffer (%d,%d) missing block_size field", key, set, binding)
+		}
+		if len(res.Array) != 0 || len(res.ArraySizeIsLiteral) != 0 {
+			return fmt.Errorf("%s: %s (%d,%d) must not be a resource array (array=%v literal=%v)",
+				key, kind, set, binding, res.Array, res.ArraySizeIsLiteral)
+		}
 		if res.Name == "" {
-			return fmt.Errorf("%s: %s (%d,%d) has empty reflect name", key, kind, res.Set, res.Binding)
+			return fmt.Errorf("%s: %s (%d,%d) has empty reflect name", key, kind, set, binding)
 		}
 		if seenNames[res.Name] {
 			return fmt.Errorf("%s: duplicate reflect name %q", key, res.Name)
 		}
 		seenNames[res.Name] = true
-		bk := bindKey{set: res.Set, binding: res.Binding}
+		bk := bindKey{set: set, binding: binding}
 		if _, dup := got[bk]; dup {
-			return fmt.Errorf("%s: duplicate resource at (set=%d, binding=%d)", key, res.Set, res.Binding)
+			return fmt.Errorf("%s: duplicate resource at (set=%d, binding=%d)", key, set, binding)
+		}
+		var minCB uint32
+		if res.BlockSize != nil {
+			minCB = *res.BlockSize
 		}
 		got[bk] = reflectedBinding{
-			Set:         res.Set,
-			Binding:     res.Binding,
+			Set:         set,
+			Binding:     binding,
 			Kind:        kind,
 			ReflectName: res.Name,
-			MinCBBytes:  res.BlockSize,
+			MinCBBytes:  minCB,
 		}
 		return nil
 	}
@@ -177,13 +218,16 @@ func matchReflectedBindings(contract moduleContract, doc *spirvCrossReflectJSON)
 	}
 	for _, r := range doc.SeparateImages {
 		if r.Type != "texture2D" {
-			return nil, fmt.Errorf("%s: separate_image (%d,%d) type=%q, want texture2D", key, r.Set, r.Binding, r.Type)
+			return nil, fmt.Errorf("%s: separate_image type=%q, want texture2D", key, r.Type)
 		}
 		if err := add(resKindTexture, r); err != nil {
 			return nil, err
 		}
 	}
 	for _, r := range doc.SeparateSamplers {
+		if r.Type != "sampler" {
+			return nil, fmt.Errorf("%s: separate_sampler type=%q, want sampler", key, r.Type)
+		}
 		if err := add(resKindSampler, r); err != nil {
 			return nil, err
 		}

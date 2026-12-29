@@ -40,6 +40,13 @@ const (
 	writeClearSelection
 	writeAddRowSelection
 	writeRemoveRowSelection
+	writeSetCaretOffset
+	writeSetSelection
+	writeAddSelection
+	writeRemoveSelection
+	writeSetTextContents
+	writeInsertText
+	writeDeleteText
 )
 
 type writeRequest struct {
@@ -57,6 +64,12 @@ type writeRequest struct {
 	actionName        string
 	valueStr          string
 	valueFloat        float64
+	textStartByte     int
+	textEndByte       int
+	docText           string
+	secure            bool
+	docHash           [32]byte
+	origByteLen       int
 }
 
 type writeSlot struct {

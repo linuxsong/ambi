@@ -94,6 +94,34 @@ func isEmptyElement(e Element) bool {
 	return isNilElement(e)
 }
 
+// SingleSlot normalizes a single-element slot for widget and layout builders.
+//
+//   - Empty slots (nil, typed-nil, emptySlotSingleton, or transparent/branch
+//     wrappers evaluating to empty) return (emptySlotSingleton, false) with zero allocations.
+//   - Valid single elements return (el, true) unchanged with zero allocations.
+//   - Multi-element control flow (Fragment, Each, EachList) or nesting deeper
+//     than maxFlowDepth returns a guarded element with ok=true so Phase 1
+//     reconciliation deterministically reports errMultiElementInSingleSlot (or
+//     errMaxFlowDepthExceeded). If a singleSlotGuard already exists along the
+//     wrapper chain (including under WithID), el is returned as-is without
+//     stacking redundant guards.
+func SingleSlot(el Element) (Element, bool) {
+	if isEmptyElement(el) {
+		return emptySlotSingleton, false
+	}
+	info := inspectSingleSlot(el)
+	if info.err != nil {
+		if info.seenGuard {
+			return el, true
+		}
+		return &singleSlotGuard{child: el}, true
+	}
+	if !info.hasContent {
+		return emptySlotSingleton, false
+	}
+	return el, true
+}
+
 // GlobalKey uniquely identifies a node across reparenting within a single window.
 type GlobalKey struct {
 	id uint64

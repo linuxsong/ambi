@@ -10,13 +10,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Production system DLL tables: strictly d3d11.dll and dxgi.dll (zero d3dcompiler_47.dll, zero dcomp.dll, zero wgpu_native.dll, zero user32.dll).
+// Production system DLL tables: strictly d3d11.dll, dxgi.dll, and kernel32.dll
+// (zero d3dcompiler_47.dll, zero dcomp.dll, zero wgpu_native.dll, zero user32.dll).
 var (
-	d3d11DLL = windows.NewLazySystemDLL("d3d11.dll")
-	dxgiDLL  = windows.NewLazySystemDLL("dxgi.dll")
+	d3d11DLL    = windows.NewLazySystemDLL("d3d11.dll")
+	dxgiDLL     = windows.NewLazySystemDLL("dxgi.dll")
+	kernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
 
-	procD3D11CreateDevice  = d3d11DLL.NewProc("D3D11CreateDevice")
-	procCreateDXGIFactory2 = dxgiDLL.NewProc("CreateDXGIFactory2")
+	procD3D11CreateDevice       = d3d11DLL.NewProc("D3D11CreateDevice")
+	procCreateDXGIFactory2      = dxgiDLL.NewProc("CreateDXGIFactory2")
+	procQueryPerformanceCounter = kernel32DLL.NewProc("QueryPerformanceCounter")
 )
 
 var (
@@ -33,7 +36,7 @@ var (
 	iidID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [8]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
 )
 
-// Exact 58 active COM vtable slots used by Stage 3A (verified against
+// Exact 60 active COM vtable slots used by Stage 3B (verified against
 // testdata/abi_oracle_snapshot.json in TestWindowsActiveCOMSlotsMatchOracle).
 const (
 	slotIUnknownQueryInterface uintptr = 0
@@ -49,6 +52,8 @@ const (
 	slotIDXGIDeviceGetAdapter               uintptr = 7
 	slotIDXGISwapChainGetBuffer             uintptr = 9
 	slotIDXGISwapChainResizeBuffers         uintptr = 13
+	slotIDXGISwapChainGetFrameStatistics    uintptr = 16
+	slotIDXGISwapChainGetLastPresentCount   uintptr = 17
 	slotIDXGISwapChain1Present1             uintptr = 22
 	slotIDXGISwapChain2SetMaxFrameLatency   uintptr = 31
 	slotIDXGISwapChain2GetWaitableObject    uintptr = 33
@@ -128,6 +133,8 @@ var (
 		"IDXGIDevice.GetAdapter":                        int(slotIDXGIDeviceGetAdapter),
 		"IDXGISwapChain.GetBuffer":                      int(slotIDXGISwapChainGetBuffer),
 		"IDXGISwapChain.ResizeBuffers":                  int(slotIDXGISwapChainResizeBuffers),
+		"IDXGISwapChain.GetFrameStatistics":             int(slotIDXGISwapChainGetFrameStatistics),
+		"IDXGISwapChain.GetLastPresentCount":            int(slotIDXGISwapChainGetLastPresentCount),
 		"IDXGISwapChain1.Present1":                      int(slotIDXGISwapChain1Present1),
 		"IDXGISwapChain2.SetMaximumFrameLatency":        int(slotIDXGISwapChain2SetMaxFrameLatency),
 		"IDXGISwapChain2.GetFrameLatencyWaitableObject": int(slotIDXGISwapChain2GetWaitableObject),
@@ -410,6 +417,16 @@ type dxgiPresentParameters struct {
 	PScrollOffset   uintptr
 }
 
+type dxgiFrameStatistics struct {
+	_                   structs.HostLayout
+	PresentCount        uint32
+	PresentRefreshCount uint32
+	SyncRefreshCount    uint32
+	_pad                uint32
+	SyncQPCTime         int64
+	SyncGPUTime         int64
+}
+
 // zeroPresentParams lives in static storage so Present1 never passes a Go stack
 // address across synchronous WndProc callbacks that may trigger copystack.
 var zeroPresentParams dxgiPresentParameters
@@ -459,6 +476,11 @@ const (
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PDirtyRects) ^ 8))
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollRect) ^ 16))
 	_ = uint(0 - (unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset) ^ 24))
+	_ = uint(0 - (unsafe.Sizeof(dxgiFrameStatistics{}) ^ 32))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.PresentRefreshCount) ^ 4))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncRefreshCount) ^ 8))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncQPCTime) ^ 16))
+	_ = uint(0 - (unsafe.Offsetof(dxgiFrameStatistics{}.SyncGPUTime) ^ 24))
 )
 
 // foreignPtr converts a foreign (non-Go) address returned by Windows/D3D11 to an unsafe.Pointer.
@@ -540,6 +562,24 @@ func dxgiFactory2CreateSwapChainForHwnd(factory, device, hwnd uintptr, desc *dxg
 func swapChainGetBuffer(sc uintptr, index uint32, iid *windows.GUID, out *uintptr) uint32 {
 	r, _, _ := syscall.SyscallN(comVtableFn(sc, slotIDXGISwapChainGetBuffer), sc, uintptr(index), uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(out)))
 	return uint32(r)
+}
+
+func swapChainGetFrameStatistics(sc uintptr, stats *dxgiFrameStatistics) uint32 {
+	r, _, _ := syscall.SyscallN(comVtableFn(sc, slotIDXGISwapChainGetFrameStatistics), sc, uintptr(unsafe.Pointer(stats)))
+	return uint32(r)
+}
+
+func swapChainGetLastPresentCount(sc uintptr, count *uint32) uint32 {
+	r, _, _ := syscall.SyscallN(comVtableFn(sc, slotIDXGISwapChainGetLastPresentCount), sc, uintptr(unsafe.Pointer(count)))
+	return uint32(r)
+}
+
+func queryQPC(out *int64) bool {
+	if procQueryPerformanceCounter.Find() != nil {
+		return false
+	}
+	r, _, _ := syscall.SyscallN(procQueryPerformanceCounter.Addr(), uintptr(unsafe.Pointer(out)))
+	return r != 0
 }
 
 func swapChainResizeBuffers(sc uintptr, bufferCount, width, height, format, flags uint32) uint32 {

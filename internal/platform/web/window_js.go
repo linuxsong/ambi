@@ -232,6 +232,19 @@ func (w *Window) checkTextTarget(sessionGen uint64, fieldID string, cancelGen ui
 // terminal clear before emitting setTextInput, and only then emits a single
 // idempotent Preedit("", 0) clear if a session change ended an active composition.
 func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged bool, prevFieldID string) {
+	w.reconcileTextInputWithForce(emitPreeditClear, isFieldSwitch, metaChanged, prevFieldID, false)
+}
+
+// repushActiveTextInput idempotently resends the active IME snapshot with the
+// latest AX link without bumping sessionGen or emitting a synthetic preedit clear.
+func (w *Window) repushActiveTextInput() {
+	if w.closed || w.plat.quitRequested.Load() || !w.textActive() {
+		return
+	}
+	w.reconcileTextInputWithForce(false, false, false, w.text.fieldID, true)
+}
+
+func (w *Window) reconcileTextInputWithForce(emitPreeditClear, isFieldSwitch, metaChanged bool, prevFieldID string, forceSend bool) {
 	cancelGen := w.input.cancelGen
 	sessionChanged, prevComposing, snap, shouldSend, linkOverflow := w.text.applyTransitionWithLink(
 		w.textActive(),
@@ -239,6 +252,7 @@ func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged
 		func(wantMode webTextMode) (uint32, uint64, bool) {
 			return w.ax.peekTextBridgeLink(w.resolveTextBridgeNodeID(wantMode))
 		},
+		forceSend,
 	)
 	nextGen, nextMode, nextFieldID := w.text.sessionGen, w.text.mode, w.text.fieldID
 	if linkOverflow {

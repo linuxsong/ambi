@@ -194,6 +194,8 @@ type elemMeta struct {
 	actionHandlers      []ActionHandler
 	hasRoving           bool
 	roving              RovingOptions
+	ignorePointer       bool
+	rovingActive        bool
 	semantics           *semanticsSpec
 }
 
@@ -606,15 +608,21 @@ func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, chi
 
 func isMultiElementRoot(el Element) bool {
 	cur := el
-	for depth := 0; ; depth++ {
+	depth := 0
+	for {
 		if isEmptyElement(cur) {
 			return false
+		}
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
+			cur = g.child
+			continue
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {
 				panic(errMaxFlowDepthExceeded)
 			}
 			cur = next
+			depth++
 			continue
 		}
 		switch cur.(type) {
@@ -637,7 +645,6 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc.flowPath = mixFlowBranch(rc.flowPath, v.thenBranch)
 			el = v.child
 		case *singleSlotGuard:
-			rc = rc.withFlowDepth()
 			el = v.child
 		case *identityElement:
 			rc = t.applyIdentityWrapper(v, rc, true)
@@ -652,6 +659,14 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc = rc.withFlowDepth()
 			rc.meta.hasRoving = true
 			rc.meta.roving = v.opts
+			el = v.child
+		case *ignorePointerElement:
+			rc = rc.withFlowDepth()
+			rc.meta.ignorePointer = true
+			el = v.child
+		case *rovingActiveElement:
+			rc = rc.withFlowDepth()
+			rc.meta.rovingActive = true
 			el = v.child
 		case *envElement:
 			rc = rc.withFlowDepth()
@@ -816,7 +831,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -1175,13 +1190,17 @@ func syncNodeInteract(
 		c.interact = ic
 	}
 	prevCall := actionCallMeta(ic.actionCall)
+	prevDeclared := ic.declaredAction
 	var nextCall *actionMeta
+	var nextDeclared *actionMeta
 	var nextHandlers []ActionHandler
 	if hasElem {
 		nextCall = actionCallMeta(elemInteract.actionCall)
+		nextDeclared = elemInteract.declaredAction
 		nextHandlers = elemInteract.actionHandlers
 	}
 	actionsChanged = prevCall != nextCall ||
+		prevDeclared != nextDeclared ||
 		!actionHandlersMetaEqual(ic.actionHandlers, nextHandlers) ||
 		!actionHandlersMetaEqual(ic.wrapActionHandlers, wrapActionHandlers)
 	if hasElem {
@@ -1193,6 +1212,7 @@ func syncNodeInteract(
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
 		ic.actionCall = elemInteract.actionCall
+		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
 			ic.actionHandlers = nil
 		} else {
@@ -1207,6 +1227,7 @@ func syncNodeInteract(
 		ic.onKeyDown = nil
 		ic.onWheel = nil
 		ic.actionCall = nil
+		ic.declaredAction = nil
 		ic.actionHandlers = nil
 	}
 	if len(wrapPointers) == 0 {
@@ -1316,6 +1337,14 @@ func (t *treeStore) applyNodeCommon(
 		}
 		t.markDirty(n, dirtySemantics)
 	}
+	if (n.flags&flagIgnorePointer != 0) != rc.meta.ignorePointer {
+		updateFlag(&n.flags, flagIgnorePointer, rc.meta.ignorePointer)
+		t.markActiveScrollbarDirtyOnIgnorePointer(n)
+	}
+	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
+		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
+		t.markDirty(n, dirtySummary)
+	}
 
 	hasElemInteract := elemInteract.hasInteractCallbacks()
 	if n.cold == nil && !needMetaCold(rc) && ref == nil && !hasElemInteract {
@@ -1366,6 +1395,25 @@ func (t *treeStore) applyNodeCommon(
 		t.markDirty(n, dirtySemantics)
 	}
 	return prevText, prevTheme
+}
+
+func (t *treeStore) markActiveScrollbarDirtyOnIgnorePointer(n *RenderNode) {
+	if t.win == nil {
+		return
+	}
+	var ids [2]NodeID
+	ids[0] = t.win.scroll.hover.target.nodeID
+	if t.win.scroll.drag.active() {
+		ids[1] = t.win.scroll.drag.target.nodeID
+	}
+	for _, id := range ids {
+		if !id.Valid() {
+			continue
+		}
+		if target := t.arena.resolve(id); target != nil && target.flags&flagDead == 0 && isSameLayerDescendantOrSelf(target, n) {
+			t.markDirty(target, dirtyPaint)
+		}
+	}
 }
 
 func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envScopeSpec) {
@@ -1672,6 +1720,34 @@ func sameSource[T any](a, b Source[T]) bool {
 	return any(a) == any(b)
 }
 
+func (t *treeStore) syncDivFlags(n *RenderNode, df divFlag) {
+	wantScope := df&divFlagInteractionScope != 0
+	if (n.flags&flagInteractionScope != 0) != wantScope {
+		updateFlag(&n.flags, flagInteractionScope, wantScope)
+		n.addInhDirtyMask(inhInteraction)
+		t.markDirty(n, dirtyStyle)
+	}
+	wantInherit := df&divFlagInheritInteraction != 0
+	if (n.flags&flagInheritInteraction != 0) != wantInherit {
+		updateFlag(&n.flags, flagInheritInteraction, wantInherit)
+		if n.flags&flagInteractionScope != 0 {
+			n.addInhDirtyMask(inhInteraction)
+		}
+		t.markDirty(n, dirtyStyle)
+	}
+	wantBlock := df&divFlagBlockActivation != 0
+	if (n.flags&flagBlockActivation != 0) != wantBlock {
+		updateFlag(&n.flags, flagBlockActivation, wantBlock)
+		t.markDirty(n, dirtySemantics)
+	}
+	wantExclude := df&divFlagExcludeFocus != 0
+	if (n.flags&flagOwnFocusExcluded != 0) != wantExclude {
+		updateFlag(&n.flags, flagOwnFocusExcluded, wantExclude)
+		n.addInhDirtyMask(inhFocusExcluded)
+		t.markDirty(n, dirtyStyle)
+	}
+}
+
 func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
 	created := node == nil
@@ -1681,6 +1757,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
 	childPrevText := prevNodeEffectiveRawTextColor(t, node, nodePrevText)
 	childPrevTheme := prevNodePresentedTheme(t, node, nodePrevTheme)
+	t.syncDivFlags(node, elem.flags)
 	t.syncDivScrollConfig(st, node, elem.interact)
 	t.syncDivObserverConfig(node, elem.interact)
 	if created {
@@ -2305,6 +2382,7 @@ func buildFaultModalOverlayElement(bn *RenderNode, fm *faultModalState, contentF
 			restoreFocus:          fm.restoreFocus,
 			dismissOnOutsideClick: fm.dismissOnOutsideClick,
 			dismissOnEscape:       fm.dismissOnEscape,
+			dismissOnHidden:       fm.dismissOnHidden,
 			consumeOutsideClick:   true,
 			triggerRef:            fm.triggerRef,
 			triggerNode:           fm.triggerNode,

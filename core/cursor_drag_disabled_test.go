@@ -273,7 +273,7 @@ func TestDisabledDuringDragHasSingleLifecycle(t *testing.T) {
 	// Verify effDisabled in style resolution does NOT strip flagHasDragging directly (D4470 #4):
 	// single lifecycle truth is retireSessionDrag during commit.
 	n := w.pipeline.tree.arena.resolve(targetRef.NodeID())
-	desired := computeCursorDesiredFlags(n, true, false, false)
+	desired := computeCursorDesiredFlags(n, true, false, 0, false)
 	if desired&flagHasDragging == 0 {
 		t.Fatalf("effDisabled must not strip flagHasDragging in desired flags: %#x", desired)
 	}

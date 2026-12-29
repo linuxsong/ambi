@@ -275,6 +275,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		defer func() { p.oracle = nil }()
 	}
 	normalReturn := false
+	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
@@ -290,6 +291,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	defer func() {
 		if !normalReturn {
 			p.unwindPresentFailure(&presentSt)
+		} else if !hiddenDismissEnqueued {
+			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
 	p.beginStyleAnimTx()
@@ -380,7 +383,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	hiddenDismissEnqueued = true
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}

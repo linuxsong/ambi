@@ -392,7 +392,8 @@ func RadialGradient(cx, cy, radius float32, stops ...GradientStop) Gradient {
 	return Gradient{cx: cx, cy: cy, radius: radius, radial: true, stops: stops}
 }
 
-// ImageFilter selects texel filtering when Painter.DrawImage samples pixels.
+// ImageFilter selects texel filtering when Painter.DrawImage or
+// Painter.DrawImageBuffer samples pixels.
 type ImageFilter uint8
 
 const (
@@ -402,7 +403,7 @@ const (
 	FilterNearest
 )
 
-// DrawImageOptions configures Painter.DrawImage.
+// DrawImageOptions configures Painter.DrawImage and Painter.DrawImageBuffer.
 type DrawImageOptions struct {
 	// Source selects a sub-rectangle in source image pixel coordinates; zero samples the whole image.
 	Source Rect
@@ -517,7 +518,7 @@ type canvasRecordedOp struct {
 }
 
 type recordedImageVer struct {
-	img *ImageData
+	buf *ImageBuffer
 	key uint64
 	ver uint64
 }
@@ -689,6 +690,15 @@ func (p *Painter) TextColor() ResolvedColor {
 		return ResolvedColor{}
 	}
 	return p.canvasInheritedTextStyle().color
+}
+
+// LayoutDirection returns the canvas element's resolved inherited layout direction,
+// or LayoutDirectionLeftToRight when p is not live or its current transform is invalid.
+func (p *Painter) LayoutDirection() LayoutDirection {
+	if !p.ready() {
+		return LayoutDirectionLeftToRight
+	}
+	return p.canvasInheritedTextStyle().layoutDir
 }
 
 // PixelScale returns the rotation-invariant physical pixel scale factors along
@@ -2517,33 +2527,23 @@ func (p *Painter) appendAffineGlyphSprite(
 	})
 }
 
-// DrawImage draws img mapped into dst under the current transform and clip.
-func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) {
-	if !p.live() {
-		return
-	}
+func (p *Painter) parseDrawImageOptions(op string, opts []DrawImageOptions) (DrawImageOptions, bool) {
 	if len(opts) > 1 {
-		p.reportError(fmt.Errorf("core: DrawImage: at most one DrawImageOptions may be passed (got %d): %w", len(opts), ErrInvalidInput))
-		return
+		p.reportError(fmt.Errorf("core: %s: at most one DrawImageOptions may be passed (got %d): %w", op, len(opts), ErrInvalidInput))
+		return DrawImageOptions{}, false
 	}
 	var opt DrawImageOptions
 	if len(opts) == 1 {
 		opt = opts[0]
 	}
 	if opt.Filter > FilterNearest {
-		p.reportError(fmt.Errorf("core: DrawImage: invalid ImageFilter %d: %w", opt.Filter, ErrInvalidInput))
-		return
+		p.reportError(fmt.Errorf("core: %s: invalid ImageFilter %d: %w", op, opt.Filter, ErrInvalidInput))
+		return DrawImageOptions{}, false
 	}
-	if img == nil {
-		return
-	}
-	rgba, key, ver := img.snapshot()
-	if !p.pipe.verifyOnly {
-		p.pipe.canvasImages.record(p.node.id, img, ver)
-	}
-	if p.rec != nil {
-		p.rec.images = append(p.rec.images, recordedImageVer{img: img, key: key, ver: ver})
-	}
+	return opt, true
+}
+
+func (p *Painter) drawRGBA(rgba *image.RGBA, key, ver uint64, dst Rect, filter ImageFilter, srcOpt Rect) {
 	if p.ctm.invalid || rgba == nil || !(p.opacity > 0) {
 		return
 	}
@@ -2551,20 +2551,53 @@ func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) 
 	if imgW <= 0 || imgH <= 0 || !allFinite32(dst.X, dst.Y, dst.Width, dst.Height) || !(dst.Width > 0 && dst.Height > 0) {
 		return
 	}
-	cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, srcRect, ok := resolveImageDrawGeometry(imgW, imgH, dst, opt.Source)
+	cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, srcRect, ok := resolveImageDrawGeometry(imgW, imgH, dst, srcOpt)
 	if !ok {
 		return
 	}
 	if len(p.clipPolys) > 0 {
-		p.drawImageClipped(rgba, key, ver, cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, opt.Filter)
+		p.drawImageClipped(rgba, key, ver, cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, filter)
 		return
 	}
 	m := p.ctm
 	if m.b == 0 && m.c == 0 && m.a > 0 && m.d > 0 {
-		p.drawImageAxisAligned(rgba, key, ver, dx0, dy0, dw, dh, srcRect, opt.Filter)
+		p.drawImageAxisAligned(rgba, key, ver, dx0, dy0, dw, dh, srcRect, filter)
 		return
 	}
-	p.drawImageAffine(rgba, key, ver, dx0, dy0, dw, dh, srcRect, opt.Filter)
+	p.drawImageAffine(rgba, key, ver, dx0, dy0, dw, dh, srcRect, filter)
+}
+
+// DrawImage draws an immutable ImageData mapped into dst under the current
+// transform and clip. It performs no locking and registers no subscriptions.
+func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) {
+	if !p.live() {
+		return
+	}
+	opt, ok := p.parseDrawImageOptions("DrawImage", opts)
+	if !ok || img == nil {
+		return
+	}
+	p.drawRGBA(img.rgba, img.key, img.version, dst, opt.Filter, opt.Source)
+}
+
+// DrawImageBuffer draws a mutable ImageBuffer mapped into dst under the current
+// transform and clip, subscribing this Canvas node to subsequent Update calls.
+func (p *Painter) DrawImageBuffer(buf *ImageBuffer, dst Rect, opts ...DrawImageOptions) {
+	if !p.live() {
+		return
+	}
+	opt, ok := p.parseDrawImageOptions("DrawImageBuffer", opts)
+	if !ok || buf == nil {
+		return
+	}
+	rgba, key, ver := buf.snapshot()
+	if !p.pipe.verifyOnly {
+		p.pipe.canvasImages.record(p.node.id, buf, ver)
+	}
+	if p.rec != nil {
+		p.rec.images = append(p.rec.images, recordedImageVer{buf: buf, key: key, ver: ver})
+	}
+	p.drawRGBA(rgba, key, ver, dst, opt.Filter, opt.Source)
 }
 
 func resolveImageDrawGeometry(imgW, imgH int, dst, optSource Rect) (cx0, cy0, cx1, cy1, dx0, dy0, dw, dh float64, srcRect scene.Rect, ok bool) {
@@ -3002,9 +3035,9 @@ func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *can
 		}
 	}
 	for _, imgRec := range rec.images {
-		deliveredVer, ok := p.oracle.deliveredImageVer(imgRec.img)
+		deliveredVer, ok := p.oracle.deliveredImageVer(imgRec.buf)
 		if (imgRec.key != 0 && !ok) || deliveredVer > imgRec.ver {
-			panic(mismatchf("committed canvas %q ImageData drifted: recorded=(%d,%d) delivered=%d present=%v", path, imgRec.key, imgRec.ver, deliveredVer, ok))
+			panic(mismatchf("committed canvas %q ImageBuffer drifted: recorded=(%d,%d) delivered=%d present=%v", path, imgRec.key, imgRec.ver, deliveredVer, ok))
 		}
 	}
 	if rec.stillMoving && !p.now.Equal(rec.now) {

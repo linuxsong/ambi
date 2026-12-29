@@ -69,7 +69,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 }
 
 func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *RenderNode {
-	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+	if n == nil || n.flags&(flagDead|flagHidden|flagIgnorePointer) != 0 || n.isOverlayHost() {
 		return nil
 	}
 	// Prune using both subtree hitExtent and inherited parent clipRect so

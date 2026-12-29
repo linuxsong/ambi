@@ -12,7 +12,7 @@ import (
 )
 
 // pathKeyBit marks scene image and tile keys owned by rasterized Canvas paths:
-// ImageData keys count up from 1 and color glyph keys set bit 63, so key
+// ImageData and ImageBuffer keys count up from 1 and color glyph keys set bit 63, so key
 // namespaces remain disjoint.
 const pathKeyBit = 1 << 62
 

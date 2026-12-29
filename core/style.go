@@ -261,13 +261,17 @@ const (
 	sRadiusTopEnd
 	sRadiusBottomEnd
 	sRadiusBottomStart
-	sElevation uint64 = 1 << 47
+)
+
+const (
+	sFocusRing uint64 = 1 << 41 // bit 41: StyleBuilder.FocusRing(visible bool) (D4474 #3)
+	sElevation uint64 = 1 << 47 // bit 47
 )
 
 const (
 	sRadiusPhys    = sRadiusTopLeft | sRadiusTopRight | sRadiusBottomRight | sRadiusBottomLeft
 	sRadiusLogical = sRadiusTopStart | sRadiusTopEnd | sRadiusBottomEnd | sRadiusBottomStart
-	paintRareBits  = sShadow | sRadiusLogical | sElevation
+	paintRareBits  = sShadow | sRadiusLogical | sFocusRing | sElevation
 )
 
 const (
@@ -383,9 +387,10 @@ type layoutRareStyle struct {
 
 // paintRareStyle holds sparsely set paint declarations (56 B on 64-bit, within the 64 B span).
 type paintRareStyle struct {
-	shadow       BoxShadow
-	radiiLogical [4]float32
-	elevation    Elevation
+	shadow          BoxShadow
+	radiiLogical    [4]float32
+	elevation       Elevation
+	focusRingHidden bool
 }
 
 func (s *resolvedStyle) setBg(c Color) {
@@ -554,6 +559,10 @@ func (s *resolvedStyle) elevationValue() Elevation {
 	return s.paintRareValues().elevation
 }
 
+func (s *resolvedStyle) focusRingHidden() bool {
+	return s != nil && s.set[1]&sFocusRing != 0 && s.paintRareValues().focusRingHidden
+}
+
 func (s *resolvedStyle) apply(r *resolvedStyle) {
 	if r == nil {
 		return
@@ -678,6 +687,9 @@ func (s *resolvedStyle) applyPaintRare(r *resolvedStyle, m1 uint64) {
 	if m1&sElevation != 0 {
 		v.elevation = rv.elevation
 	}
+	if m1&sFocusRing != 0 {
+		v.focusRingHidden = rv.focusRingHidden
+	}
 	if m1&sRadiusLogical != 0 {
 		applyFourSides(&v.radiiLogical, &rv.radiiLogical, m1, sRadiusLogical, sRadiusTopStart)
 	}
@@ -696,6 +708,12 @@ func (s *resolvedStyle) applyTextRare(r *resolvedStyle, m1 uint64) {
 	}
 	if m1&sTextRole != 0 {
 		s.textRole = r.textRole
+		if r.textRole != TextRoleInherit {
+			s.set[0] &^= sFontSize | sLineHeight | sWeight
+			s.fontSize = 0
+			s.lineHeight = 0
+			s.weight = 0
+		}
 	}
 }
 

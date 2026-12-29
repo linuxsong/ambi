@@ -1145,12 +1145,12 @@ func TestGUIAccessibilityPopover(t *testing.T) {
 	onMain(t, func() {
 		publishAXNow(w, makeTree(false, false, false, false))
 		if info := w.ax.nodes[axKey{id: "pop"}]; info != nil {
-			t.Fatalf("closed popover unexpectedly in ax nodes: %+v", info)
+			mainFatalf("closed popover unexpectedly in ax nodes: %+v", info)
 		}
 		publishAXNow(w, makeTree(true, false, true, false))
 		popInfo := w.ax.nodes[axKey{id: "pop"}]
 		if popInfo == nil {
-			t.Fatal("open popover missing from ax nodes")
+			mainFail("open popover missing from ax nodes")
 		}
 		if got := goString(send(popInfo.el, "accessibilityRole")); got != "AXGroup" {
 			t.Errorf("popover role = %q, want AXGroup", got)

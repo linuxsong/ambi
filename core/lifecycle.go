@@ -19,18 +19,20 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
-	unmountSlots        []*componentSlot
-	discardSlots        []*componentSlot
-	pendingOnError      []pendingBoundaryError
-	pendingMount        []NodeID
-	pendingScrollEvents []pendingScrollEvent
-	scrollHead          int
-	observerEvents      observerEventQueue
-	postEvents          []func()
-	postHead            int
-	drainingPostEvents  bool
-	drainingUnmounts    bool
-	onUnmountBatchDone  []func(outerPanicking bool)
+	unmountSlots            []*componentSlot
+	discardSlots            []*componentSlot
+	pendingOnError          []pendingBoundaryError
+	pendingMount            []NodeID
+	pendingScrollEvents     []pendingScrollEvent
+	scrollHead              int
+	observerEvents          observerEventQueue
+	postEvents              []func()
+	postHead                int
+	pendingHiddenDismissals []pendingHiddenDismiss
+	hiddenDismissFrameGen   uint64
+	drainingPostEvents      bool
+	drainingUnmounts        bool
+	onUnmountBatchDone      []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -640,6 +642,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 
 	normalReturn := false
+	hiddenDismissEnqueued := false
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -653,6 +656,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.unwindPresentFailure(&presentSt)
+		} else if !hiddenDismissEnqueued {
+			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
 	p.beginStyleAnimTx()
@@ -736,7 +741,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	hiddenDismissEnqueued = true
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
@@ -798,6 +805,8 @@ func (p *framePipeline) drainCommitLifecycle(
 	canDrainPost bool,
 ) {
 	app := p.tree.app
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
 	phaseTok := app.enterPhase(phaseDraining)
 	completed := false
 	defer func() {
@@ -856,6 +865,8 @@ func (p *framePipeline) drainPostEvents() {
 	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
+	tok := pushActiveUIApp(treeApp(p.tree))
+	defer popActiveUIApp(tok)
 	l := &p.lifecycle
 	l.drainingPostEvents = true
 	defer func() {
@@ -866,6 +877,8 @@ func (p *framePipeline) drainPostEvents() {
 			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
+			clear(l.pendingHiddenDismissals)
+			l.pendingHiddenDismissals = nil
 			return
 		}
 		if l.scrollHead > 0 {

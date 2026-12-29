@@ -1182,7 +1182,7 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 						},
 					),
 				).ScrollController(outerCtrl).Style(
-					NewStyle().MarginLeft(40).MarginTop(20).Width(110).Height(90).
+					NewStyle().MarginLeft(40).MarginTop(55).Width(110).Height(90).
 						OverflowYScroll().ScrollbarVisibilityY(ScrollbarVisibilityVisible).
 						ScaleEffect(2.0).Build(),
 				),

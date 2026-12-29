@@ -594,6 +594,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	}
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()
+	p.enqueueOverlayHiddenDismissEvents(st, false)
 	p.flushPostFrameReconcileDirty()
 	if !p.verifyOnly && p.tree != nil && p.tree.isLiveAnimTree() {
 		p.tree.reconcileAnimatingState(p.tree.rootNode())

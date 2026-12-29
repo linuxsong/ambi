@@ -119,6 +119,7 @@ type pubNode struct {
 	table         *pubTable
 	tableCell     *pubTableCell
 	selection     *pubSelection
+	text          *pubText
 	fp            actionFingerprint
 	screenRect    rectI32
 	windowRect    rectI32
@@ -193,6 +194,7 @@ type buildContext struct {
 	visiting         map[*platform.AXNode]struct{}
 	activeRequests   []activeDescReq
 	focusedFieldID   string
+	textTargets      []textTarget
 	nextID           *atomic.Uint64
 	nextIncarnate    *atomic.Uint64
 }
@@ -281,46 +283,24 @@ func buildWindowSnapshot(
 	prevKeys map[nodeKey]nodeEntry,
 	nextID, nextIncarnate *atomic.Uint64,
 ) (*winSnapshot, map[nodeKey]nodeEntry, string) {
-	if root == nil || root.Role == "webview" {
-		return &winSnapshot{
-			winID:    winID,
-			winEpoch: winEpoch,
-			pubEpoch: pubEpoch,
-			order:    order,
-		}, make(map[nodeKey]nodeEntry), ""
-	}
-	bc := &buildContext{
-		winEpoch:         winEpoch,
-		winFocused:       winFocused,
-		scale:            normalizeScale(scale),
-		hasBounds:        hasBounds,
-		inner:            inner,
-		prevKeys:         prevKeys,
-		nextKeys:         make(map[nodeKey]nodeEntry),
-		idCounts:         scanUniqueIDs(root),
-		uniquePubByRawID: make(map[string]uint64),
-		seenAnon:         make(map[anonKey]int),
-		nodes:            make(map[uint64]*pubNode),
-		visiting:         make(map[*platform.AXNode]struct{}),
-		nextID:           nextID,
-		nextIncarnate:    nextIncarnate,
-	}
-	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, nil, 0)
-	bc.projectActiveDescendants()
-	sortedIDs := make([]uint64, 0, len(bc.nodes))
-	for id := range bc.nodes {
-		sortedIDs = append(sortedIDs, id)
-	}
-	slices.Sort(sortedIDs)
-	return &winSnapshot{
-		winID:     winID,
-		winEpoch:  winEpoch,
-		pubEpoch:  pubEpoch,
-		order:     order,
-		rootID:    rootNode.id,
-		nodes:     bc.nodes,
-		sortedIDs: sortedIDs,
-	}, bc.nextKeys, bc.focusedFieldID
+	ws, nextKeys, focusedFieldID, _, _ := buildWindowSnapshotWithText(
+		winID,
+		winEpoch,
+		pubEpoch,
+		order,
+		root,
+		winFocused,
+		scale,
+		hasBounds,
+		inner,
+		prevKeys,
+		nextID,
+		nextIncarnate,
+		nil,
+		nil,
+		nil,
+	)
+	return ws, nextKeys, focusedFieldID
 }
 
 func (bc *buildContext) isUniqueID(rawID string) bool {
@@ -513,13 +493,21 @@ func (bc *buildContext) buildNode(
 	if tableCell != nil {
 		ifaces |= ifaceTableCell
 	}
+	hasText := exposesTextInterface(n)
+	if hasText {
+		ifaces |= ifaceText
+	}
+	if exposesEditableTextInterface(n) {
+		ifaces |= ifaceEditableText
+	}
 	var fp actionFingerprint
 	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable ||
 		exposesSelectionInterface(role) ||
 		tp != nil ||
 		effectivePctx.inTable ||
 		isSelectableMember(n, effectivePctx) ||
-		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false)) {
+		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false) ||
+		ifaces.has(ifaceText) || ifaces.has(ifaceEditableText)) {
 		fp = captureFingerprint(n)
 	}
 	layer := LayerWidget
@@ -560,6 +548,18 @@ func (bc *buildContext) buildNode(
 		focusable:     focusable,
 		selected:      n.Selected,
 		isHeaderRow:   isHeaderRow,
+	}
+	if hasText {
+		tIn := makeTextBuildInput(bc, n, entry.id, actionNodeID, gf, window, parentOriginX, parentOriginY)
+		if axplan.IsTextFieldLike(n) {
+			bc.textTargets = append(bc.textTargets, textTarget{
+				pubNode: pn,
+				input:   tIn,
+				focused: uniqueID && n.ID == bc.focusedFieldID,
+			})
+		} else {
+			pn.text = buildSimpleTextPub(n, tIn)
+		}
 	}
 	bc.nodes[entry.id] = pn
 	childTP := tp

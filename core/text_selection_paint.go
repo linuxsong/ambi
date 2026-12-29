@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
@@ -26,7 +27,7 @@ func nodeScrollShiftFromAncestors(t *treeStore, n *RenderNode, scale float32) Po
 }
 
 func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, scale float32) (contentPt Point, inside bool) {
-	if t == nil || target == nil {
+	if t == nil || target == nil || !isFinite(winPos.X) || !isFinite(winPos.Y) {
 		return Point{}, false
 	}
 	var chainBuf [nodeChainStackCap]*RenderNode
@@ -40,6 +41,9 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 	s := normalizeScale(scale)
 	curPt := winPos
 	for _, cur := range slices.Backward(path) {
+		if !cur.hitExtent.Contains(curPt) || !cur.clipRect.Contains(curPt) {
+			return Point{}, false
+		}
 		if cur != target {
 			if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
 				return Point{}, false
@@ -66,10 +70,13 @@ func pointInNodeRoundedAndClips25D(path []*RenderNode, winPos Point, scale float
 	phys := newPhysEffectState(layerRootViewport(top), scale)
 	curPt := winPos
 	for i, cur := range slices.Backward(path) {
+		if !cur.hitExtent.Contains(curPt) || !cur.clipRect.Contains(curPt) {
+			return Point{}, false
+		}
 		es, er, effActive := nodeVisualEffect(cur)
 		var ok bool
 		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
-		if !ok || (effActive && cur.hitExtent.Empty()) {
+		if !ok {
 			return Point{}, false
 		}
 		if effActive {
@@ -103,29 +110,290 @@ func pointInNodeRoundedAndClips25D(path []*RenderNode, winPos Point, scale float
 	return curPt, true
 }
 
-func textParticipantVisibleContentBox(t *treeStore, part *RenderNode, scale float32) (Rect, bool, bool) {
-	var chainBuf [nodeChainStackCap]*RenderNode
-	chain, has25D := appendSameLayerChain(chainBuf[:0], part)
+func textParticipantVisibleContentBox(t *treeStore, chain []*RenderNode, has25D bool, scale float32) (visBox, clipBox Rect, ok bool) {
 	if len(chain) == 0 {
-		return Rect{}, false, false
+		return Rect{}, Rect{}, false
+	}
+	part := chain[0]
+	partBox := part.bounds
+	selfClips := part.flags&flagClips != 0
+	if selfClips {
+		rs, _ := part.effectiveResolvedStyle()
+		partBox = paddingBoxRect(part.bounds, resolvedBorderWidths(rs, part.effectiveLayoutDir()))
 	}
 	if has25D {
 		clip, okClip := computeNodeLocalClip25D(chain, scale, nodeHasLiveMovingScale)
 		if !okClip {
-			return Rect{}, true, false
+			return Rect{}, Rect{}, false
 		}
-		vis := part.bounds.Intersect(clip)
+		vis := partBox.Intersect(clip)
 		if vis.Empty() {
-			return Rect{}, true, false
+			return Rect{}, Rect{}, false
 		}
-		return vis, true, true
+		if selfClips {
+			clip = vis
+		}
+		return vis, clip, true
 	}
-	visWin := nodeWindowVisibleRect(t, part)
+	boundsWin, okBounds := nodeWindowBounds(t, part)
+	if !okBounds {
+		return Rect{}, Rect{}, false
+	}
+	clipWin := nodeWindowClipRect(t, part)
+	visWin := boundsWin.Intersect(clipWin)
 	if visWin.Empty() {
-		return Rect{}, false, false
+		return Rect{}, Rect{}, false
 	}
 	shift := nodeScrollShiftFromAncestors(t, part, scale)
-	return shiftRect(visWin, shift.X, shift.Y), false, true
+	clip := shiftRect(clipWin, shift.X, shift.Y)
+	vis := shiftRect(visWin, shift.X, shift.Y).Intersect(partBox)
+	if vis.Empty() {
+		return Rect{}, Rect{}, false
+	}
+	if selfClips {
+		clip = vis
+	}
+	return vis, clip, true
+}
+
+func chainHasRoundedClip(chain []*RenderNode) bool {
+	for _, cur := range chain {
+		if cur.flags&flagClips == 0 {
+			continue
+		}
+		rs, _ := cur.effectiveResolvedStyle()
+		if hasPositiveRadius(resolvedRadii(rs, cur.effectiveLayoutDir())) {
+			return true
+		}
+	}
+	return false
+}
+
+func clipSegmentByNodeRoundedClip(n *RenderNode, ptA, ptB Point, t0, t1 float64) (float64, float64, bool) {
+	if n.flags&flagClips == 0 {
+		return t0, t1, true
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	radii := resolvedRadii(rs, dir)
+	if !hasPositiveRadius(radii) {
+		return t0, t1, true
+	}
+	return clipSegmentToInsetRoundedRect(n.bounds, resolvedBorderWidths(rs, dir), radii, ptA, ptB, t0, t1)
+}
+
+func mapSegmentByNodeEffect(n *RenderNode, ptA, ptB Point) (Point, Point, bool) {
+	es, er, effActive := nodeVisualEffect(n)
+	if !effActive {
+		return ptA, ptB, true
+	}
+	var okA, okB bool
+	ptA, okA = mapPointByEffect(n, es, er, ptA)
+	ptB, okB = mapPointByEffect(n, es, er, ptB)
+	return ptA, ptB, okA && okB
+}
+
+func clipLineSegmentByRoundedClips(chain []*RenderNode, scale float32, left, right, yMid float32) (float32, float32, bool) {
+	t0, t1 := 0.0, 1.0
+	ptA := Point{X: left, Y: yMid}
+	ptB := Point{X: right, Y: yMid}
+	var ok bool
+	for i, cur := range chain {
+		if i > 0 && cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				sh := sc.presentedScrollShift(scale)
+				ptA = ptA.Sub(sh)
+				ptB = ptB.Sub(sh)
+			}
+		}
+		if t0, t1, ok = clipSegmentByNodeRoundedClip(cur, ptA, ptB, t0, t1); !ok {
+			return 0, 0, false
+		}
+		if i+1 < len(chain) {
+			if ptA, ptB, ok = mapSegmentByNodeEffect(cur, ptA, ptB); !ok {
+				return 0, 0, false
+			}
+		}
+	}
+	span := float64(right - left)
+	return float32(float64(left) + t0*span), float32(float64(left) + t1*span), true
+}
+
+type insetRoundedBox struct {
+	sx, sy, ex, ey float64
+	rxTL, ryTL     float64
+	rxTR, ryTR     float64
+	rxBR, ryBR     float64
+	rxBL, ryBL     float64
+}
+
+func makeInsetRoundedBox(outerBounds Rect, borderW, radii [4]float32) (insetRoundedBox, bool) {
+	inner := paddingBoxRect(outerBounds, borderW)
+	if inner.Empty() {
+		return insetRoundedBox{}, false
+	}
+	outerRadii := scene.NormalizeRadii(toSceneRect(outerBounds), radii)
+	top, right, bottom, left := float64(borderW[0]), float64(borderW[1]), float64(borderW[2]), float64(borderW[3])
+	r0, r1, r2, r3 := float64(outerRadii[0]), float64(outerRadii[1]), float64(outerRadii[2]), float64(outerRadii[3])
+	return insetRoundedBox{
+		sx:   float64(outerBounds.X) + left,
+		sy:   float64(outerBounds.Y) + top,
+		ex:   float64(outerBounds.X) + float64(outerBounds.Width) - right,
+		ey:   float64(outerBounds.Y) + float64(outerBounds.Height) - bottom,
+		rxTL: r0 - left, ryTL: r0 - top,
+		rxTR: r1 - right, ryTR: r1 - top,
+		rxBR: r2 - right, ryBR: r2 - bottom,
+		rxBL: r3 - left, ryBL: r3 - bottom,
+	}, true
+}
+
+func clipSegmentToInsetRoundedRect(outerBounds Rect, borderW, radii [4]float32, a, b Point, t0, t1 float64) (float64, float64, bool) {
+	box, ok := makeInsetRoundedBox(outerBounds, borderW, radii)
+	if !ok {
+		return 0, 0, false
+	}
+	if a.Y == b.Y {
+		return clipHorizontalSegmentToInsetRounded(box, float64(a.X), float64(b.X), float64(a.Y), t0, t1)
+	}
+	return clipGeneralSegmentToInsetRounded(box, float64(a.X), float64(a.Y), float64(b.X), float64(b.Y), t0, t1)
+}
+
+func cornerHorizontalInset(distFromCornerCenter, rx, ry float64) float64 {
+	if rx <= 0 || ry <= 0 || distFromCornerCenter <= 0 {
+		return 0
+	}
+	u := distFromCornerCenter / ry
+	if u >= 1 {
+		return rx
+	}
+	return rx * (1 - math.Sqrt(1-u*u))
+}
+
+func clipHorizontalSegmentToInsetRounded(box insetRoundedBox, ax, bx, y, t0, t1 float64) (float64, float64, bool) {
+	if y < box.sy || y > box.ey {
+		return 0, 0, false
+	}
+	minX := box.sx + max(
+		cornerHorizontalInset(box.sy+box.ryTL-y, box.rxTL, box.ryTL),
+		cornerHorizontalInset(y-(box.ey-box.ryBL), box.rxBL, box.ryBL),
+	)
+	maxX := box.ex - max(
+		cornerHorizontalInset(box.sy+box.ryTR-y, box.rxTR, box.ryTR),
+		cornerHorizontalInset(y-(box.ey-box.ryBR), box.rxBR, box.ryBR),
+	)
+	if minX > maxX {
+		return 0, 0, false
+	}
+	dx := bx - ax
+	if dx == 0 {
+		return t0, t1, ax >= minX && ax <= maxX
+	}
+	if dx > 0 {
+		t0 = max(t0, (minX-ax)/dx)
+		t1 = min(t1, (maxX-ax)/dx)
+	} else {
+		t0 = max(t0, (maxX-ax)/dx)
+		t1 = min(t1, (minX-ax)/dx)
+	}
+	return t0, t1, t0 <= t1
+}
+
+func clipLinearLE(a0, da, lo, hi float64) (float64, float64, bool) {
+	if da == 0 {
+		return lo, hi, a0 <= 0
+	}
+	root := -a0 / da
+	if da > 0 {
+		hi = min(hi, root)
+	} else {
+		lo = max(lo, root)
+	}
+	return lo, hi, lo <= hi
+}
+
+func clipLinearPositive(c0, dc, lo, hi float64) (float64, float64, bool) {
+	if dc == 0 {
+		return lo, hi, c0 > 0
+	}
+	root := -c0 / dc
+	if dc > 0 {
+		lo = max(lo, root)
+	} else {
+		hi = min(hi, root)
+	}
+	return lo, hi, lo < hi
+}
+
+func excludeCornerSubinterval(t0, t1, q0, q1 float64) (float64, float64, bool) {
+	if q0 <= t0 && q1 >= t1 {
+		return 0, 0, false
+	}
+	if q0 <= t0 {
+		return q1, t1, q1 <= t1
+	}
+	return t0, q0, t0 <= q0
+}
+
+func clipSegmentToCornerQuadrant(ax, ay, dx, dy, cx, cy, rx, ry, signX, signY, t0, t1 float64) (float64, float64, bool) {
+	if rx <= 0 || ry <= 0 {
+		return t0, t1, true
+	}
+	u0, du := signX*(ax-cx)/rx, signX*dx/rx
+	v0, dv := signY*(ay-cy)/ry, signY*dy/ry
+	q0, q1, ok := clipLinearPositive(u0, du, t0, t1)
+	if !ok {
+		return t0, t1, true
+	}
+	q0, q1, ok = clipLinearPositive(v0, dv, q0, q1)
+	if !ok {
+		return t0, t1, true
+	}
+	qa := du*du + dv*dv
+	qb := u0*du + v0*dv
+	qc := u0*u0 + v0*v0 - 1
+	disc := qb*qb - qa*qc
+	if disc < 0 {
+		return excludeCornerSubinterval(t0, t1, q0, q1)
+	}
+	sq := math.Sqrt(disc)
+	r0, r1 := (-qb-sq)/qa, (-qb+sq)/qa
+	if r1 < q0 || r0 > q1 {
+		return excludeCornerSubinterval(t0, t1, q0, q1)
+	}
+	if q0 <= t0 && r0 > t0 {
+		t0 = r0
+	}
+	if q1 >= t1 && r1 < t1 {
+		t1 = r1
+	}
+	return t0, t1, t0 <= t1
+}
+
+func clipGeneralSegmentToInsetRounded(box insetRoundedBox, ax, ay, bx, by, t0, t1 float64) (float64, float64, bool) {
+	dx, dy := bx-ax, by-ay
+	var ok bool
+	if t0, t1, ok = clipLinearLE(box.sx-ax, -dx, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipLinearLE(ax-box.ex, dx, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipLinearLE(box.sy-ay, -dy, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipLinearLE(ay-box.ey, dy, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipSegmentToCornerQuadrant(ax, ay, dx, dy, box.sx+box.rxTL, box.sy+box.ryTL, box.rxTL, box.ryTL, -1, -1, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipSegmentToCornerQuadrant(ax, ay, dx, dy, box.ex-box.rxTR, box.sy+box.ryTR, box.rxTR, box.ryTR, 1, -1, t0, t1); !ok {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipSegmentToCornerQuadrant(ax, ay, dx, dy, box.ex-box.rxBR, box.ey-box.ryBR, box.rxBR, box.ryBR, 1, 1, t0, t1); !ok {
+		return 0, 0, false
+	}
+	return clipSegmentToCornerQuadrant(ax, ay, dx, dy, box.sx+box.rxBL, box.ey-box.ryBL, box.rxBL, box.ryBL, -1, 1, t0, t1)
 }
 
 func clampFloat32(v, lo, hi float32) float32 {
@@ -186,11 +454,50 @@ type textLineHitResult struct {
 	found       bool
 }
 
+func clipLineBoxToVisible(
+	originX, lineTop, lineW, lineH float32,
+	clipContentBox Rect,
+	chain []*RenderNode,
+	hasRoundedClip bool,
+	scale float32,
+) (visLeft, visRight, clipLeft, clipRight, visTop, visBottom float32, ok bool) {
+	if lineH <= 0 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	visTop = max(lineTop, clipContentBox.Y)
+	visBottom = min(lineTop+lineH, clipContentBox.Y+clipContentBox.Height)
+	if visTop >= visBottom {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	clipLeft, clipRight = clipContentBox.X, clipContentBox.X+clipContentBox.Width
+	if hasRoundedClip {
+		clipLeft, clipRight, ok = clipLineSegmentByRoundedClips(chain, scale, clipLeft, clipRight, (visTop+visBottom)*0.5)
+		if !ok {
+			return 0, 0, 0, 0, 0, 0, false
+		}
+	}
+	if lineW > 0 {
+		visLeft = max(originX, clipLeft)
+		visRight = min(originX+lineW, clipRight)
+		if visLeft >= visRight {
+			return 0, 0, 0, 0, 0, 0, false
+		}
+	} else {
+		if originX < clipLeft || originX > clipRight {
+			return 0, 0, 0, 0, 0, 0, false
+		}
+		visLeft, visRight = originX, originX
+	}
+	return visLeft, visRight, clipLeft, clipRight, visTop, visBottom, true
+}
+
 func hitTestTextNodeLines(
 	p *framePipeline,
 	n *RenderNode,
+	chain []*RenderNode,
+	hasRoundedClip bool,
 	contentPt Point,
-	visContentBox Rect,
+	visContentBox, clipContentBox Rect,
 	scale float32,
 ) (offset int, affinity text.Affinity, softLineEnd bool, dy, dx float32, clampedPt Point, ok bool) {
 	if n == nil || n.cold == nil || n.cold.text == nil || n.cold.text.redacted {
@@ -208,50 +515,61 @@ func hitTestTextNodeLines(
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
 	if len(para.Lines) == 0 {
-		dy = axisDist(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height)
-		dx = axisDist(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width)
+		visLeft, visRight := visContentBox.X, visContentBox.X+visContentBox.Width
+		visTop, visBottom := visContentBox.Y, visContentBox.Y+visContentBox.Height
+		if hasRoundedClip {
+			var okRound bool
+			visLeft, visRight, okRound = clipLineSegmentByRoundedClips(chain, scale, visLeft, visRight, (visTop+visBottom)*0.5)
+			if !okRound {
+				return 0, text.AffinityStrong, false, 0, 0, Point{}, false
+			}
+		}
+		dy = axisDist(contentPt.Y, visTop, visBottom)
+		dx = axisDist(contentPt.X, visLeft, visRight)
 		clamped := Point{
-			X: clampFloat32(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width),
-			Y: clampFloat32(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height),
+			X: clampFloat32(contentPt.X, visLeft, visRight),
+			Y: clampFloat32(contentPt.Y, visTop, visBottom),
 		}
 		return 0, text.AffinityStrong, false, dy, dx, clamped, true
 	}
 	bestDY := float32(math.Inf(1))
 	bestDX := float32(math.Inf(1))
 	bestLineIdx := -1
-	var bestOriginX, bestLineTop, bestLineW, bestLineH float32
+	var bestOriginX, bestVisLeft, bestVisRight, bestClipLeft, bestClipRight, bestVisTop, bestVisBottom float32
 	for li := range para.Lines {
 		line := &para.Lines[li]
 		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 		lineW := line.Width * invScale
-		lineRect := Rect{X: originX, Y: lineTop, Width: max(lineW, 1), Height: max(lineH, 1)}
-		if !visContentBox.Empty() && lineRect.Intersect(visContentBox).Empty() {
+		visLeft, visRight, clipLeft, clipRight, visTop, visBottom, okLine := clipLineBoxToVisible(originX, lineTop, lineW, lineH, clipContentBox, chain, hasRoundedClip, scale)
+		if !okLine {
 			continue
 		}
-		curDY := axisDist(contentPt.Y, lineTop, lineTop+lineH)
-		curDX := axisDist(contentPt.X, originX, originX+lineW)
+		curDY := axisDist(contentPt.Y, visTop, visBottom)
+		curDX := axisDist(contentPt.X, visLeft, visRight)
 		if curDY < bestDY || (curDY == bestDY && curDX < bestDX) {
 			bestDY = curDY
 			bestDX = curDX
 			bestLineIdx = li
 			bestOriginX = originX
-			bestLineTop = lineTop
-			bestLineW = lineW
-			bestLineH = lineH
+			bestVisLeft = visLeft
+			bestVisRight = visRight
+			bestClipLeft = clipLeft
+			bestClipRight = clipRight
+			bestVisTop = visTop
+			bestVisBottom = visBottom
 		}
 	}
 	if bestLineIdx < 0 {
 		return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 	}
 	line := &para.Lines[bestLineIdx]
-	lineLocalPhysX := (contentPt.X - bestOriginX) * scale
+	clampedX := clampFloat32(contentPt.X, bestVisLeft, bestVisRight)
+	clampedY := clampFloat32(contentPt.Y, bestVisTop, bestVisBottom)
+	hitX := clampFloat32(contentPt.X, bestClipLeft, bestClipRight)
+	lineLocalPhysX := (hitX - bestOriginX) * scale
 	off, aff := line.IndexAtX(lineLocalPhysX)
 	aff, softLineEnd = normalizeSoftWrapLineEnd(para, bestLineIdx, off, aff)
-	clamped := Point{
-		X: clampFloat32(contentPt.X, bestOriginX, bestOriginX+bestLineW),
-		Y: clampFloat32(contentPt.Y, bestLineTop, bestLineTop+bestLineH),
-	}
-	return off, aff, softLineEnd, bestDY, bestDX, clamped, true
+	return off, aff, softLineEnd, bestDY, bestDX, Point{X: clampedX, Y: clampedY}, true
 }
 
 // normalizeSoftWrapLineEnd classifies whether (lineIdx, off, aff) lands at a
@@ -286,7 +604,7 @@ func axisDist(v, lo, hi float32) float32 {
 }
 
 func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos Point) textLineHitResult {
-	if p == nil || p.tree == nil || scopeRoot == nil {
+	if p == nil || p.tree == nil || scopeRoot == nil || !isFinite(winPos.X) || !isFinite(winPos.Y) {
 		return textLineHitResult{}
 	}
 	t := p.tree
@@ -297,16 +615,19 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 	scale := normalizeScale(t.presentedScale)
 
 	// Pass 1: direct hit inside a participant's rounded bounds and all ancestor clips.
+	var chainBuf [nodeChainStackCap]*RenderNode
 	for _, part := range parts {
 		contentPt, inside := pointInNodeRoundedAndClips(t, part, winPos, scale)
 		if !inside {
 			continue
 		}
-		visContent, _, okVis := textParticipantVisibleContentBox(t, part, scale)
+		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
+		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, has25D, scale)
 		if !okVis {
 			continue
 		}
-		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
+		hasRoundedClip := chainHasRoundedClip(chain)
+		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, chain, hasRoundedClip, contentPt, visContent, clipContent, scale); ok {
 			return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
 		}
 	}
@@ -316,7 +637,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 	bestDX := float32(math.Inf(1))
 	var best textLineHitResult
 	for _, part := range parts {
-		visContent, has25D, okVis := textParticipantVisibleContentBox(t, part, scale)
+		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
+		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, has25D, scale)
 		if !okVis {
 			continue
 		}
@@ -330,7 +652,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		} else {
 			contentPt = winPos.Add(nodeScrollShiftFromAncestors(t, part, scale))
 		}
-		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
+		hasRoundedClip := chainHasRoundedClip(chain)
+		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, chain, hasRoundedClip, contentPt, visContent, clipContent, scale)
 		if !ok {
 			continue
 		}
@@ -448,7 +771,7 @@ func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affini
 	return line.Start, text.AffinityStrong, false
 }
 
-func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Affinity, softLineEnd bool) float32 {
+func (p *framePipeline) readOnlyCaretFlowX(n *RenderNode, off int, aff text.Affinity, softLineEnd bool) float32 {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
@@ -461,16 +784,10 @@ func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Af
 		originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 		caretContentX = originX + line.CaretXAffinity(off, aff)*invScale
 	}
-	if nodeChainHas25D(n) {
-		xf := nodeSameLayerAffine2D(p.tree, n)
-		if xf.b == 0 && xf.c == 0 && xf.a > 0 && isFinite64(xf.a) && isFinite64(xf.tx) {
-			return float32(xf.a*float64(caretContentX) + xf.tx)
-		}
-	}
 	return caretContentX - nodeScrollShiftFromAncestors(p.tree, n, scale).X
 }
 
-func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, goalWinX float32) (int, text.Affinity, bool) {
+func (p *framePipeline) readOnlyLineOffsetAtFlowX(n *RenderNode, lineIdx int, goalFlowX float32) (int, text.Affinity, bool) {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
@@ -479,13 +796,7 @@ func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, 
 	}
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
-	goalContentX := goalWinX + nodeScrollShiftFromAncestors(p.tree, n, scale).X
-	if nodeChainHas25D(n) {
-		xf := nodeSameLayerAffine2D(p.tree, n)
-		if xf.b == 0 && xf.c == 0 && xf.a > 0 && isFinite64(xf.a) && isFinite64(xf.tx) {
-			goalContentX = float32((float64(goalWinX) - xf.tx) / xf.a)
-		}
-	}
+	goalContentX := goalFlowX + nodeScrollShiftFromAncestors(p.tree, n, scale).X
 	line := &tc.para.Lines[lineIdx]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	off, aff := line.IndexAtX((goalContentX - originX) * scale)
@@ -498,7 +809,7 @@ func (p *framePipeline) stepReadOnlyVerticalLine(
 	idx, off int,
 	aff text.Affinity,
 	softLineEnd bool,
-	goalWinX float32,
+	goalFlowX float32,
 	dir int,
 ) (int, int, text.Affinity, bool) {
 	scale := normalizeScale(p.tree.presentedScale)
@@ -509,7 +820,7 @@ func (p *framePipeline) stepReadOnlyVerticalLine(
 		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
 		nextLine := li + dir
 		if nextLine >= 0 && nextLine < len(tc.para.Lines) {
-			nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtWindowX(cur, nextLine, goalWinX)
+			nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtFlowX(cur, nextLine, goalFlowX)
 			return idx, nextOff, nextAff, nextSoftEnd
 		}
 	}
@@ -530,6 +841,6 @@ func (p *framePipeline) stepReadOnlyVerticalLine(
 	if dir < 0 {
 		lineIdx = len(targetTC.para.Lines) - 1
 	}
-	nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtWindowX(target, lineIdx, goalWinX)
+	nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtFlowX(target, lineIdx, goalFlowX)
 	return nextIdx, nextOff, nextAff, nextSoftEnd
 }

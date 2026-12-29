@@ -324,7 +324,14 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
 	recomputeStyleDerivedHotFlags(&n.flags)
 	if n.kind == kindText && n.cold != nil && n.cold.text != nil {
-		n.cold.text.redacted = n.flags&flagRedacted != 0
+		nextRedacted := n.flags&flagRedacted != 0
+		if n.cold.text.redacted != nextRedacted {
+			n.cold.text.redacted = nextRedacted
+			n.cold.text.para = nil
+			if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
+				p.tree.layout.MarkDirty(n.layoutID)
+			}
+		}
 	}
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {

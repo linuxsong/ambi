@@ -3885,10 +3885,10 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 			t.Fatalf("soft-wrap right-edge hit = (found=%v off=%d want %d aff=%v want AffinityBefore softEnd=%v)",
 				hit.found, hit.offset, line0.End, hit.affinity, hit.softLineEnd)
 		}
-		// readOnlyLineOffsetAtWindowX at far right edge of line 0 also normalizes Strong->Before.
-		offAtX, affAtX, softEndAtX := hc.win.pipeline.readOnlyLineOffsetAtWindowX(soft, 0, originX+line0.Width+40)
+		// readOnlyLineOffsetAtFlowX at far right edge of line 0 also normalizes Strong->Before.
+		offAtX, affAtX, softEndAtX := hc.win.pipeline.readOnlyLineOffsetAtFlowX(soft, 0, originX+line0.Width+40)
 		if offAtX != line0.End || affAtX != text.AffinityBefore || !softEndAtX {
-			t.Fatalf("readOnlyLineOffsetAtWindowX right edge = (%d, %v, %v), want (%d, AffinityBefore, true)",
+			t.Fatalf("readOnlyLineOffsetAtFlowX right edge = (%d, %v, %v), want (%d, AffinityBefore, true)",
 				offAtX, affAtX, softEndAtX, line0.End)
 		}
 		// Subsequent Shift+Home from that normalized line-0-end point stays on line 0 (returns to 0, NOT line 1 start).
@@ -3935,10 +3935,10 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		if li := textSoftLineIndexForOffset(bidiPara, bHit.offset, bHit.affinity, bHit.softLineEnd); li != 0 {
 			t.Fatalf("mixed-BiDi softLineEnd mapped to line %d, want 0", li)
 		}
-		// readOnlyCaretWindowX stays at outer right edge (strongX), NOT inner edge (beforeX).
+		// readOnlyCaretFlowX stays at outer right edge (strongX), NOT inner edge (beforeX).
 		wantWinX := bOriginX + strongX
-		if gotWinX := hcBidi.win.pipeline.readOnlyCaretWindowX(bidiSoft, bHit.offset, bHit.affinity, bHit.softLineEnd); math.Abs(float64(gotWinX-wantWinX)) > 0.5 {
-			t.Fatalf("mixed-BiDi readOnlyCaretWindowX = %v, want outer edge %v (beforeX=%v)", gotWinX, wantWinX, bOriginX+beforeX)
+		if gotWinX := hcBidi.win.pipeline.readOnlyCaretFlowX(bidiSoft, bHit.offset, bHit.affinity, bHit.softLineEnd); math.Abs(float64(gotWinX-wantWinX)) > 0.5 {
+			t.Fatalf("mixed-BiDi readOnlyCaretFlowX = %v, want outer edge %v (beforeX=%v)", gotWinX, wantWinX, bOriginX+beforeX)
 		}
 		// textOffsetLineRectInContentCoords reveals line 0 (not line 1) at outer edge X.
 		if revealR, ok := hcBidi.win.pipeline.textOffsetLineRectInContentCoords(bidiSoft, bHit.offset, bHit.affinity, bHit.softLineEnd, 1); !ok || math.Abs(float64(revealR.Y-bLineTop)) > 0.5 || math.Abs(float64(revealR.X-wantWinX)) > 0.5 {
@@ -3960,8 +3960,8 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		}
 		roSendKey(hcBidi, KeyDown, ModifierShift, false)
 		hcBidi.Settle()
-		wantLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtWindowX(bidiSoft, 1, wantWinX)
-		innerLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtWindowX(bidiSoft, 1, bOriginX+beforeX)
+		wantLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtFlowX(bidiSoft, 1, wantWinX)
+		innerLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtFlowX(bidiSoft, 1, bOriginX+beforeX)
 		if wantLine1Off == innerLine1Off {
 			t.Fatalf("mixed-BiDi Shift+Down column discrimination failed: outer=%d == inner=%d", wantLine1Off, innerLine1Off)
 		}
@@ -4044,9 +4044,9 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		if len(botNode.cold.text.para.Lines) < 2 {
 			t.Fatalf("expected >=2 soft-wrapped lines in r2_h_bot, got %d", len(botNode.cold.text.para.Lines))
 		}
-		// Caret at offset 15 inside h-scrolled topNode maps to a smaller window X than unscrolled content X.
-		winX := hcH.win.pipeline.readOnlyCaretWindowX(topNode, 15, text.AffinityStrong, false)
-		botOff, _, _ := hcH.win.pipeline.readOnlyLineOffsetAtWindowX(botNode, 0, winX)
+		// Caret at offset 15 inside h-scrolled topNode maps to a smaller flow X than unscrolled content X.
+		winX := hcH.win.pipeline.readOnlyCaretFlowX(topNode, 15, text.AffinityStrong, false)
+		botOff, _, _ := hcH.win.pipeline.readOnlyLineOffsetAtFlowX(botNode, 0, winX)
 		if botOff >= 15 {
 			t.Fatalf("P2-3: vertical goalX did not subtract horizontal scroll shift: winX=%v botOff=%d (want < 15)", winX, botOff)
 		}
@@ -4269,8 +4269,8 @@ func TestReadOnlySelectionR4Regressions(t *testing.T) {
 		}
 		hContentX, hContentY, hAvailW := textContentBox(hardNode)
 		hOriginX, _, _, _ := richLineMetrics(hardNode.cold.text, hLine0, hContentX, hContentY, hAvailW, 1)
-		if gotX := hc.win.pipeline.readOnlyCaretWindowX(hardNode, endOff, endAff, endSoft); math.Abs(float64(gotX-(hOriginX+hStrongX))) > 0.5 {
-			t.Fatalf("hard-break end CaretWindowX = %v, want outer %v (before=%v)", gotX, hOriginX+hStrongX, hOriginX+hBeforeX)
+		if gotX := hc.win.pipeline.readOnlyCaretFlowX(hardNode, endOff, endAff, endSoft); math.Abs(float64(gotX-(hOriginX+hStrongX))) > 0.5 {
+			t.Fatalf("hard-break end CaretFlowX = %v, want outer %v (before=%v)", gotX, hOriginX+hStrongX, hOriginX+hBeforeX)
 		}
 
 		// 2. Empty 0-line paragraph readOnlyLineEdge(end=true) also returns AffinityStrong.
@@ -4484,9 +4484,8 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		}
 
 		// (d) ScaleEffect(0.5) viewport clipping + scrollable 2.5D ancestor clip check:
-		// Layout width 300 fits inside viewport 200 when scaled 0.5x from origin (0,0) -> visual width 150,
-		// so text beyond unscaled x=200 (e.g. local x=240 -> visual x=120) remains visible and hit-testable,
-		// while a ScrollView + clip box under 2.5D clips points outside the clip rect.
+		// ScrollView viewport width 300 with wider child width 420 fits inside viewport 200 when scaled 0.5x
+		// from origin (0,0) -> visual width 150, while real horizontal scroll offset > 0 tests scroll shift.
 		sCtrl := NewScrollController()
 		hcHalf := newROSelHC(
 			WithID("f25d_half_scope", SelectionScope(
@@ -4494,26 +4493,38 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 					ScrollView(ScrollViewSpec{
 						Axis:       ScrollAxisHorizontal,
 						Controller: sCtrl,
-						Child:      Text("0123456789abcdefghijklmnopqrstuvwxyz").ID("f25d_half_txt").Style(NewStyle().Width(300).Height(24).Build()),
+						Child:      Text("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ").ID("f25d_half_txt").Style(NewStyle().Width(420).Height(24).Build()),
 					}).Style(NewStyle().Width(300).Height(30).Build()),
 				).Style(NewStyle().Width(300).Height(30).ScaleEffect(0.5).EffectOrigin(0, 0).Build()),
 			)),
 			200, 100, 1, true,
 		)
 		defer hcHalf.Close()
-		sCtrl.ScrollTo(&Cx{app: hcHalf.win.app, win: hcHalf.win}, Point{X: 10}, ScrollOptions{})
+		sCtrl.ScrollTo(&Cx{app: hcHalf.win.app, win: hcHalf.win}, Point{X: 40}, ScrollOptions{})
 		hcHalf.Settle()
+		if sCtrl.Offset().X <= 0 {
+			t.Fatalf("ScaleEffect(0.5) horizontal scroll precondition failed: offset=%+v (want X > 0)", sCtrl.Offset())
+		}
 		halfScope := roLookupNode(t, hcHalf, "f25d_half_scope")
 		halfTxt := roLookupNode(t, hcHalf, "f25d_half_txt")
-		visBox, has25D, okVis := textParticipantVisibleContentBox(hcHalf.win.pipeline.tree, halfTxt, 1)
-		if !okVis || !has25D || visBox.Width < 250 {
-			t.Fatalf("ScaleEffect(0.5) visible content box should span scaled viewport (~300), got %+v has25D=%v ok=%v", visBox, has25D, okVis)
+		var halfChainBuf [nodeChainStackCap]*RenderNode
+		halfChain, has25D := appendSameLayerChain(halfChainBuf[:0], halfTxt)
+		visBox, _, okVis := textParticipantVisibleContentBox(hcHalf.win.pipeline.tree, halfChain, has25D, 1)
+		if !okVis || !has25D || visBox.Width < 250 || visBox.Width > 305 || visBox.X < 35 {
+			t.Fatalf("ScaleEffect(0.5) visible content box should span scrolled 300px viewport (~X=40..340), got %+v has25D=%v ok=%v", visBox, has25D, okVis)
 		}
 		// Point outside ancestor clip (Y=40 > scaled height 15) must fail pointInNodeRoundedAndClips25D clip check.
 		if _, inside := pointInNodeRoundedAndClips(hcHalf.win.pipeline.tree, halfTxt, Point{X: 50, Y: 40}, 1); inside {
 			t.Fatal("point outside clipped 2.5D ScrollView must return inside=false")
 		}
-		// Visual X=120 corresponds to local X=240+10=250 -> must hit right side of text directly in Pass 1!
+		// Non-finite pointer coordinates must fail closed without NaN selection.
+		if hit := hcHalf.win.pipeline.hitTestScopeParticipants(halfScope, Point{X: float32(math.NaN()), Y: 6}); hit.found {
+			t.Fatalf("NaN pointer must fail closed, got %+v", hit)
+		}
+		if _, inside := pointInNodeRoundedAndClips(hcHalf.win.pipeline.tree, halfTxt, Point{X: float32(math.Inf(1)), Y: 6}, 1); inside {
+			t.Fatal("Inf pointer must fail pointInNodeRoundedAndClips")
+		}
+		// Visual X=120 corresponds to local X=240+40=280 -> must hit right side of text directly in Pass 1!
 		if hit := hcHalf.win.pipeline.hitTestScopeParticipants(halfScope, Point{X: 120, Y: 6}); !hit.found || hit.node != halfTxt || hit.offset < 15 {
 			t.Fatalf("ScaleEffect(0.5) hit at visual X=120 = %+v, want halfTxt offset>=15", hit)
 		}
@@ -4528,7 +4539,9 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		)
 		defer hcOff.Close()
 		offTxt := roLookupNode(t, hcOff, "f25d_off_txt")
-		if _, _, okOff := textParticipantVisibleContentBox(hcOff.win.pipeline.tree, offTxt, 1); okOff {
+		var offChainBuf [nodeChainStackCap]*RenderNode
+		offChain, offHas25D := appendSameLayerChain(offChainBuf[:0], offTxt)
+		if _, _, okOff := textParticipantVisibleContentBox(hcOff.win.pipeline.tree, offChain, offHas25D, 1); okOff {
 			t.Fatal("offscreen 2.5D node must have empty clipped visible box")
 		}
 
@@ -4560,7 +4573,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2_1_PrePONRRollbackSyncsTextColdRedactedBothDirections", func(t *testing.T) {
+	t.Run("P1_1_PrePONRRollbackInvalidatesTextParaAndMarksLayoutDirtyBothDirections", func(t *testing.T) {
 		privState := NewState(false)
 		opaState := NewState[float32](1.0)
 		hc := newROSelHC(
@@ -4590,7 +4603,9 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 			t.Fatalf("initial fallback state mismatch: flags=%#x tc.redacted=%v", redTxt.flags, redTxt.cold.text.redacted)
 		}
 
-		// Direction 1: Private false -> true rolls back at beforePublishStepHook(2) -> tc.redacted must revert to false!
+		// Direction 1: Private false -> true rolls back at beforePublishStepHook(2) ->
+		// tc.redacted reverts to false, stale redacted empty para is cleared (nil), and layout is marked dirty
+		// so subsequent hit-testing on the right half rebuilds real shaped glyphs (offset > 3, NOT empty para offset 0).
 		privState.Set(true)
 		opaState.Set(0.8)
 		hc.win.pipeline.beforePublishStepHook = func(step int) {
@@ -4607,9 +4622,12 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 			t.Fatalf("rollback false->true desynced redacted: flagRedacted=%v tc.redacted=%v",
 				redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
-		// Hit-test must still succeed immediately after rollback (not falsely blocked by stale tc.redacted=true).
-		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 12, Y: redTxt.bounds.Y + 10}); !hit.found || hit.node != redTxt {
-			t.Fatalf("hitTest after false->true rollback failed: %+v", hit)
+		if redTxt.cold.text.para != nil {
+			t.Fatalf("rollback false->true retained stale redacted empty para: %+v", redTxt.cold.text.para)
+		}
+		// Hit-test right half of text -> must rebuild full plaintext paragraph and yield offset > 3 (not 0).
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 70, Y: redTxt.bounds.Y + 10}); !hit.found || hit.node != redTxt || hit.offset <= 3 {
+			t.Fatalf("hitTest right half after false->true rollback = %+v, want redTxt offset > 3", hit)
 		}
 
 		// Commit Private=true cleanly.
@@ -4618,7 +4636,8 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 			t.Fatalf("expected committed redacted=true: flag=%v tc=%v", redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
 
-		// Direction 2: Private true -> false rolls back at beforePublishStepHook(2) -> tc.redacted must revert to true!
+		// Direction 2: Private true -> false rolls back at beforePublishStepHook(2) ->
+		// tc.redacted reverts to true, leaked plaintext para is cleared (nil), Inspect stays redacted, and hit-test fails.
 		privState.Set(false)
 		opaState.Set(0.9)
 		hc.win.pipeline.beforePublishStepHook = func(step int) {
@@ -4635,34 +4654,410 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 			t.Fatalf("rollback true->false desynced redacted: flagRedacted=%v tc.redacted=%v",
 				redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
-		// Hit-test must remain blocked immediately after rollback (never leaking redacted text before next frame).
-		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 12, Y: redTxt.bounds.Y + 10}); hit.found {
+		if redTxt.cold.text.para != nil {
+			t.Fatalf("rollback true->false retained leaked plaintext para: %+v", redTxt.cold.text.para)
+		}
+		info, err := hc.Inspect("f25d_red_txt")
+		if err != nil {
+			t.Fatalf("Inspect(f25d_red_txt) failed: %v", err)
+		}
+		if info.Text == nil || !info.Text.Redacted || strings.Contains(info.Text.Content, "TopSecretPayload") {
+			t.Fatalf("Inspect leaked plaintext after true->false rollback: %+v text=%+v", info, info.Text)
+		}
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 70, Y: redTxt.bounds.Y + 10}); hit.found {
 			t.Fatalf("hitTest after true->false rollback leaked redacted text: %+v", hit)
 		}
 	})
 
-	t.Run("P2_2_VerticalGoalXAxisAlignedScale2AndRotationFallbackNoNaN", func(t *testing.T) {
-		// Axis-aligned ScaleEffect(2.0).EffectOrigin(0,0) top sibling -> unscaled bottom sibling:
-		// offset 5 on 2x scaled top projects to ~2x window X, so Shift+Down lands well past offset 5 on bottom,
-		// and Shift+Up back onto 2x scaled top divides by 2 back near offset 5.
+	t.Run("P1_2_OverflowHiddenVisibleClipClampsHitAndIndexAtX", func(t *testing.T) {
+		longText := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+		// Long single-line Text (Width 320) clipped by an OverflowHidden parent of Width 80.
+		hc := newROSelHC(
+			WithID("f25d_ov_scope", SelectionScope(
+				Div(
+					Text(longText).ID("f25d_ov_txt").Style(NewStyle().Width(320).Height(22).Build()),
+				).Style(NewStyle().Width(80).Height(24).OverflowHidden().Build()),
+			)),
+			360, 100, 1, true,
+		)
+		defer hc.Close()
+		ovScope := roLookupNode(t, hc, "f25d_ov_scope")
+		ovTxt := roLookupNode(t, hc, "f25d_ov_txt")
+		hc.win.pipeline.ensureTextParagraphForBounds(ovTxt, 1)
+		if len(ovTxt.cold.text.para.Lines) != 1 || ovTxt.cold.text.para.Lines[0].Width <= 160 {
+			t.Fatalf("OverflowHidden precondition failed: lines=%d width=%v", len(ovTxt.cold.text.para.Lines), ovTxt.cold.text.para.Lines[0].Width)
+		}
+		// Compute exact visible right-edge offset at X=80 (end of clipped container).
+		contentX, _, availW := textContentBox(ovTxt)
+		originX, _, _, _ := richLineMetrics(ovTxt.cold.text, &ovTxt.cold.text.para.Lines[0], contentX, 0, availW, 1)
+		maxVisOff, _ := ovTxt.cold.text.para.Lines[0].IndexAtX(80 - originX)
+		if maxVisOff <= 2 || maxVisOff >= len(longText)-10 {
+			t.Fatalf("unexpected visible right edge offset %d for %d-byte text", maxVisOff, len(longText))
+		}
+
+		// Pass 2 drag far beyond the clipped box (X=260) MUST clamp to the visible right edge (<= maxVisOff),
+		// never selecting invisible clipped tail bytes!
+		hitFarRight := hc.win.pipeline.hitTestScopeParticipants(ovScope, Point{X: 260, Y: 10})
+		if !hitFarRight.found || hitFarRight.node != ovTxt || hitFarRight.offset > maxVisOff {
+			t.Fatalf("OverflowHidden far-right hit = %+v, want ovTxt offset <= %d (must not select clipped tail)", hitFarRight, maxVisOff)
+		}
+		// Also check end-to-end drag from X=2 to X=260 only selects visible prefix.
+		hc.Focus(uint64(ovScope.id))
+		hc.Settle()
+		roSendMouseDown(hc, Point{X: 2, Y: 10}, ModifierNone, 1)
+		roSendMouseMove(hc, Point{X: 260, Y: 10}, PointerButtonsPrimary)
+		roSendMouseUp(hc, Point{X: 260, Y: 10})
+		hc.Settle()
+		snap, ok := roSemTree(hc).TextSelection()
+		if !ok || len(snap.PlainText) == 0 || len(snap.PlainText) > maxVisOff {
+			t.Fatalf("OverflowHidden drag selected %q (len=%d), want non-empty prefix <= %d bytes", snap.PlainText, len(snap.PlainText), maxVisOff)
+		}
+
+		// Empty-line (lineW == 0) branch in clipLineBoxToVisible: inside vs outside horizontal visible box,
+		// plus vertical clip-out and self OverflowHidden+BorderWidth padding-box clipping.
+		visRect := Rect{X: 10, Y: 10, Width: 60, Height: 20}
+		if l, r, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 0, 14, visRect, nil, false, 1); !ok || l != 25 || r != 25 {
+			t.Fatalf("empty line inside visible box = (%v,%v,ok=%v), want (25,25,true)", l, r, ok)
+		}
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(80, 12, 0, 14, visRect, nil, false, 1); ok {
+			t.Fatal("empty line outside visible X box must be clipped out")
+		}
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 40, 20, 14, visRect, nil, false, 1); ok {
+			t.Fatal("line outside visible Y box must be clipped out")
+		}
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(85, 12, 20, 14, visRect, nil, false, 1); ok {
+			t.Fatal("non-empty line completely beyond visible right edge must be clipped out")
+		}
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 20, 0, visRect, nil, false, 1); ok {
+			t.Fatal("zero-height line must be rejected")
+		}
+
+		// Text node with self OverflowHidden + BorderWidth clips its own visible content box to paddingBox
+		// (both regular and 2.5D paths, plus regular offscreen visWin.Empty() and border-collapsed empty box).
+		hcSelf := newROSelHC(
+			WithID("f25d_selfclip_scope", SelectionScope(
+				Column(
+					Text(longText).ID("f25d_selfclip_txt").Style(NewStyle().
+						Width(80).Height(24).BorderWidth(10).OverflowHidden().Build()),
+					Div(
+						Text(longText).ID("f25d_selfclip_25d").Style(NewStyle().
+							Width(80).Height(24).BorderWidth(10).OverflowHidden().Build()),
+					).Style(NewStyle().Width(80).Height(24).ScaleEffect(1.2).EffectOrigin(0, 0).Build()),
+					Text(longText).ID("f25d_selfclip_zero").Style(NewStyle().
+						Width(20).Height(20).BorderWidth(12).OverflowHidden().Build()),
+					Text("OffReg").ID("f25d_selfclip_off").Style(NewStyle().
+						MarginLeft(260).Width(60).Height(20).Build()),
+				),
+			)),
+			200, 140, 1, true,
+		)
+		defer hcSelf.Close()
+		var selfChainBuf [nodeChainStackCap]*RenderNode
+		selfTxt := roLookupNode(t, hcSelf, "f25d_selfclip_txt")
+		selfChain, selfHas25D := appendSameLayerChain(selfChainBuf[:0], selfTxt)
+		selfVis, selfClip, okSelf := textParticipantVisibleContentBox(hcSelf.win.pipeline.tree, selfChain, selfHas25D, 1)
+		if !okSelf || selfVis.Width > 60.5 || selfClip != selfVis {
+			t.Fatalf("self OverflowHidden+BorderWidth(10) visible/clip width = %+v / %+v (ok=%v), want <= 60", selfVis, selfClip, okSelf)
+		}
+		self25D := roLookupNode(t, hcSelf, "f25d_selfclip_25d")
+		s25Chain, s25Has := appendSameLayerChain(selfChainBuf[:0], self25D)
+		s25Vis, s25Clip, okS25 := textParticipantVisibleContentBox(hcSelf.win.pipeline.tree, s25Chain, s25Has, 1)
+		if !okS25 || !s25Has || s25Vis.Width > 60.5 || s25Clip != s25Vis {
+			t.Fatalf("2.5D self OverflowHidden+BorderWidth(10) = %+v / %+v (ok=%v)", s25Vis, s25Clip, okS25)
+		}
+		selfZero := roLookupNode(t, hcSelf, "f25d_selfclip_zero")
+		szChain, szHas := appendSameLayerChain(selfChainBuf[:0], selfZero)
+		if _, _, okSZ := textParticipantVisibleContentBox(hcSelf.win.pipeline.tree, szChain, szHas, 1); okSZ {
+			t.Fatal("self OverflowHidden with border >= size/2 must return ok=false")
+		}
+		selfOff := roLookupNode(t, hcSelf, "f25d_selfclip_off")
+		soChain, soHas := appendSameLayerChain(selfChainBuf[:0], selfOff)
+		if _, _, okSO := textParticipantVisibleContentBox(hcSelf.win.pipeline.tree, soChain, soHas, 1); okSO {
+			t.Fatal("offscreen regular text must return ok=false")
+		}
+	})
+
+	t.Run("P1_3_HitExtentAndClipRectRejectOffscreenPass1", func(t *testing.T) {
+		// Regular (non-2.5D) node placed past viewport right edge: bounds/rounded rect contains winPos,
+		// but viewport clipRect/hitExtent rejects it in pointInNodeRoundedAndClips.
+		hcReg := newROSelHC(
+			WithID("f25d_p13_reg_scope", SelectionScope(
+				Div(
+					Text("OffscreenRegular").ID("f25d_p13_reg_txt").Style(NewStyle().MarginLeft(240).Width(100).Height(24).Build()),
+				).Style(NewStyle().Width(360).Height(30).Build()),
+			)),
+			160, 80, 1, true,
+		)
+		defer hcReg.Close()
+		regTxt := roLookupNode(t, hcReg, "f25d_p13_reg_txt")
+		offPt := Point{X: regTxt.bounds.X + 10, Y: regTxt.bounds.Y + 10}
+		if !regTxt.bounds.Contains(offPt) {
+			t.Fatalf("precondition failed: %+v not inside bounds %+v", offPt, regTxt.bounds)
+		}
+		if _, inside := pointInNodeRoundedAndClips(hcReg.win.pipeline.tree, regTxt, offPt, 1); inside {
+			t.Fatal("P1-3 regular: off-viewport point inside node bounds must be rejected by hitExtent/clipRect")
+		}
+
+		// 2.5D transformed node outside viewport: hitTestNode rejects via hitExtent/clipRect,
+		// so pointInNodeRoundedAndClips25D must equally reject it.
+		hc25 := newROSelHC(
+			WithID("f25d_p13_25d_scope", SelectionScope(
+				Div(
+					Text("Offscreen25D").ID("f25d_p13_25d_txt").Style(NewStyle().Width(80).Height(24).Build()),
+				).Style(NewStyle().MarginLeft(240).Width(80).Height(24).ScaleEffect(1.2).EffectOrigin(0, 0).Build()),
+			)),
+			160, 80, 1, true,
+		)
+		defer hc25.Close()
+		n25 := roLookupNode(t, hc25, "f25d_p13_25d_txt")
+		off25Pt := Point{X: n25.bounds.X + 10, Y: n25.bounds.Y + 10}
+		if _, inside := pointInNodeRoundedAndClips(hc25.win.pipeline.tree, n25, off25Pt, 1); inside {
+			t.Fatal("P1-3 2.5D: off-viewport point must be rejected by hitExtent/clipRect in pointInNodeRoundedAndClips25D")
+		}
+	})
+
+	t.Run("P1_4_RoundedClip1DSegmentShrinkHorizontalAndRotated25D", func(t *testing.T) {
+		// (a) Horizontal rounded-clip ancestor (Radius 40, BorderWidth 2, Width 200, Height 100):
+		// Line 0 spans y≈0..18 where TL/TR rounded arcs carve away both left and right corners,
+		// while the center span remains visible!
+		// Dragging/probing at the cut-off top-left corner (X=2, Y=6) must NOT kill line 0 and must clamp
+		// into the arc-visible inner X (offset > 0), while a short text sitting purely inside the cut-off corner is skipped!
+		hcRound := newROSelHC(
+			WithID("f25d_rnd_scope", SelectionScope(
+				Div(
+					Column(
+						Text("I").ID("f25d_rnd_corner_only").Style(NewStyle().Width(10).Height(10).Build()),
+						Text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").ID("f25d_rnd_wide").Style(NewStyle().Width(196).Height(18).Build()),
+					),
+				).Style(NewStyle().
+					Width(200).Height(100).
+					BorderWidth(2).
+					Radius(48).
+					OverflowHidden().Build()),
+			)),
+			240, 140, 1, true,
+		)
+		defer hcRound.Close()
+		rndScope := roLookupNode(t, hcRound, "f25d_rnd_scope")
+		cornerOnly := roLookupNode(t, hcRound, "f25d_rnd_corner_only")
+		wideTxt := roLookupNode(t, hcRound, "f25d_rnd_wide")
+		// Verify cornerOnly is completely cut off by the TL radius=48 arc (yMid ≈ 7 => horizontal inset ≈ 29px > width 10px).
+		var cBuf [nodeChainStackCap]*RenderNode
+		cChain, cHas25D := appendSameLayerChain(cBuf[:0], cornerOnly)
+		cVis, cClip, okCVis := textParticipantVisibleContentBox(hcRound.win.pipeline.tree, cChain, cHas25D, 1)
+		if !okCVis {
+			t.Fatal("cornerOnly precondition failed: axis-aligned vis box should be non-empty before rounded shrink")
+		}
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcRound.win.pipeline, cornerOnly, cChain, chainHasRoundedClip(cChain), Point{X: 4, Y: 6}, cVis, cClip, 1); okHit {
+			t.Fatal("cornerOnly line completely outside rounded arc must be skipped by 1D rounded shrink")
+		}
+		// Wide line at top-left corner outside arc (X=2, Y=wideTxt.bounds.Y+4): hits wideTxt (NOT killed!)
+		// and clamps X inward past the rounded arc so offset > 0!
+		wideY := wideTxt.bounds.Y + 4
+		hitArc := hcRound.win.pipeline.hitTestScopeParticipants(rndScope, Point{X: 2, Y: wideY})
+		if !hitArc.found || hitArc.node != wideTxt || hitArc.offset <= 0 {
+			t.Fatalf("rounded-clip wide line corner hit = %+v, want wideTxt with arc-clamped offset > 0", hitArc)
+		}
+		// Center of wide line at Y=wideY stays directly hit-testable inside the arc.
+		hitMid := hcRound.win.pipeline.hitTestScopeParticipants(rndScope, Point{X: 100, Y: wideY})
+		if !hitMid.found || hitMid.node != wideTxt || hitMid.offset <= hitArc.offset {
+			t.Fatalf("rounded-clip wide line center hit = %+v, want wideTxt offset > %d", hitMid, hitArc.offset)
+		}
+
+		// (b) 0-line empty paragraph inside rounded clip: corner-only empty text is clipped out,
+		// while center empty text survives rounded shrink cleanly.
+		hcEmpty := newROSelHC(
+			WithID("f25d_rnd_empty_scope", SelectionScope(
+				Div(
+					Column(
+						Text("").ID("f25d_rnd_empty_corner").Style(NewStyle().Width(14).Height(10).Build()),
+						Text("").ID("f25d_rnd_empty_center").Style(NewStyle().MarginTop(35).MarginLeft(40).Width(20).Height(12).Build()),
+					),
+				).Style(NewStyle().Width(100).Height(100).Radius(45).OverflowHidden().Build()),
+			)),
+			140, 140, 1, true,
+		)
+		defer hcEmpty.Close()
+		emptyCorner := roLookupNode(t, hcEmpty, "f25d_rnd_empty_corner")
+		emptyCenter := roLookupNode(t, hcEmpty, "f25d_rnd_empty_center")
+		// Force true 0-line paragraphs to exercise the len(para.Lines)==0 rounded-clip path.
+		emptyCorner.cold.text.para = &text.Paragraph{}
+		emptyCenter.cold.text.para = &text.Paragraph{}
+		var eBuf [nodeChainStackCap]*RenderNode
+		eChain, eHas25D := appendSameLayerChain(eBuf[:0], emptyCorner)
+		eVis, eClip, okEVis := textParticipantVisibleContentBox(hcEmpty.win.pipeline.tree, eChain, eHas25D, 1)
+		if !okEVis {
+			t.Fatal("emptyCorner precondition failed")
+		}
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCorner, eChain, chainHasRoundedClip(eChain), Point{X: 2, Y: 2}, eVis, eClip, 1); okHit {
+			t.Fatal("0-line empty text completely in cut-off rounded corner must fail closed")
+		}
+		ecChain, ecHas25D := appendSameLayerChain(eBuf[:0], emptyCenter)
+		ecVis, ecClip, okECVis := textParticipantVisibleContentBox(hcEmpty.win.pipeline.tree, ecChain, ecHas25D, 1)
+		if !okECVis {
+			t.Fatal("emptyCenter precondition failed")
+		}
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCenter, ecChain, chainHasRoundedClip(ecChain), Point{X: 50, Y: 50}, ecVis, ecClip, 1); !okHit {
+			t.Fatal("0-line empty text at center of rounded container must succeed")
+		}
+		// Non-empty line whose entire horizontal clip band is cut off (y in rounded corner tip via clipped box)
+		// exercises clipLineBoxToVisible -> clipLineSegmentByRoundedClips returning false.
+		if _, _, _, _, _, _, okClipOut := clipLineBoxToVisible(2, 2, 10, 4, Rect{X: 0, Y: 0, Width: 10, Height: 10}, eChain, true, 1); okClipOut {
+			t.Fatal("line inside corner-only clip band must fail clipLineBoxToVisible")
+		}
+
+		// (c) Scrollable rounded ancestor + child 2.5D RotationEffect(pi/4): exercises general rotated segment
+		// clipping through clipLineSegmentByRoundedClips -> clipGeneralSegmentToInsetRounded -> clipSegmentToCornerQuadrant!
+		rScroll := NewScrollController()
+		hcRotRnd := newROSelHC(
+			WithID("f25d_rotrnd_scope", SelectionScope(
+				Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: rScroll,
+						Child: Div(
+							Text("RotatedInsideRoundedContainer123456").ID("f25d_rotrnd_txt").Style(NewStyle().Width(180).Height(20).Build()),
+						).Style(NewStyle().MarginTop(50).Width(180).Height(20).RotationEffect(float32(math.Pi / 4)).Build()),
+					}).Style(NewStyle().Width(160).Height(160).Build()),
+				).Style(NewStyle().Width(160).Height(160).Radius(50).OverflowHidden().Build()),
+			)),
+			220, 220, 1, true,
+		)
+		defer hcRotRnd.Close()
+		rScroll.ScrollTo(&Cx{app: hcRotRnd.win.app, win: hcRotRnd.win}, Point{Y: 8}, ScrollOptions{})
+		hcRotRnd.Settle()
+		rotRndScope := roLookupNode(t, hcRotRnd, "f25d_rotrnd_scope")
+		rotRndTxt := roLookupNode(t, hcRotRnd, "f25d_rotrnd_txt")
+		// Point inside the visible center of the rotated line hits rotRndTxt cleanly.
+		hitRotCenter := hcRotRnd.win.pipeline.hitTestScopeParticipants(rotRndScope, Point{X: 80, Y: 60})
+		if !hitRotCenter.found || hitRotCenter.node != rotRndTxt {
+			t.Fatalf("rotated text inside scrolled rounded container failed center hit: %+v", hitRotCenter)
+		}
+		// Point far outside the top-left rounded corner (X=2, Y=2) clamps onto the arc-shrunk visible span.
+		hitRotCorner := hcRotRnd.win.pipeline.hitTestScopeParticipants(rotRndScope, Point{X: 2, Y: 2})
+		if !hitRotCorner.found || hitRotCorner.node != rotRndTxt {
+			t.Fatalf("rotated text inside scrolled rounded container corner probe failed: %+v", hitRotCorner)
+		}
+
+		// (d) Direct unit verification of clipSegmentToInsetRoundedRect analytical primitives:
+		// covers inner.Empty(), horizontal dx>0 / dx<0 / dx==0 / y-out, and general sloped segments
+		// covering disc<0 corner rejection, r1<q0/r0>q1 rejection, partial corner truncation, and all 4 quadrants.
+		boxOuter := Rect{X: 0, Y: 0, Width: 100, Height: 100}
+		boxRadii := [4]float32{30, 30, 30, 30}
+		boxBorder := [4]float32{2, 2, 2, 2}
+		// Empty inner box (border >= size/2) fails closed.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, [4]float32{60, 60, 60, 60}, boxRadii, Point{X: 10, Y: 50}, Point{X: 90, Y: 50}, 0, 1); ok {
+			t.Fatal("empty inner box must return ok=false")
+		}
+		// Horizontal y outside [sy, ey] fails closed.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 10, Y: 1}, Point{X: 90, Y: 1}, 0, 1); ok {
+			t.Fatal("horizontal segment above inner sy must return ok=false")
+		}
+		// Horizontal forward (dx > 0) near top edge (y=6, inside TL/TR arcs) shrinks symmetrically from both ends.
+		ft0, ft1, okF := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 0, Y: 6}, Point{X: 100, Y: 6}, 0, 1)
+		if !okF || ft0 <= 0.12 || ft1 >= 0.88 || math.Abs((ft0+ft1)-1.0) > 1e-6 {
+			t.Fatalf("horizontal forward arc clip = [%v, %v] (ok=%v), want symmetric inner interval", ft0, ft1, okF)
+		}
+		// Horizontal reverse (dx < 0) at same y produces exact mirror interval.
+		rt0, rt1, okR := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 100, Y: 6}, Point{X: 0, Y: 6}, 0, 1)
+		if !okR || math.Abs(rt0-ft0) > 1e-6 || math.Abs(rt1-ft1) > 1e-6 {
+			t.Fatalf("horizontal reverse arc clip = [%v, %v] (ok=%v), want [%v, %v]", rt0, rt1, okR, ft0, ft1)
+		}
+		// Degenerate point (dx == 0): inside passes, in cut-off corner fails.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 50, Y: 6}, Point{X: 50, Y: 6}, 0, 1); !ok {
+			t.Fatal("horizontal point inside rounded rect must pass")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 4, Y: 4}, Point{X: 4, Y: 4}, 0, 1); ok {
+			t.Fatal("horizontal point in cut-off corner must fail")
+		}
+		// Horizontal tangent at exact top edge y == box.sy (u >= 1 in cornerHorizontalInset).
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 0, Y: 2}, Point{X: 100, Y: 2}, 0, 1); !ok {
+			t.Fatal("horizontal segment at top tangent y=sy must survive flat middle edge")
+		}
+		// Sloped segment grazing purely through cut-off TL/TR/BR corners outside ellipse fails closed:
+		// TL with disc < 0; TL with disc >= 0 but roots outside [q0, q1] (r1 < q0 / r0 > q1); TR fail; BR fail.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 2, Y: 8}, Point{X: 8, Y: 2}, 0, 1); ok {
+			t.Fatal("sloped segment purely outside TL arc (disc<0) must fail closed")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 5, Y: 3}, Point{X: 5.1, Y: 8}, 0, 1); ok {
+			t.Fatal("short sloped segment in TL outer corner whose line intersects circle outside [q0,q1] must fail closed")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 92, Y: 2}, Point{X: 98, Y: 8}, 0, 1); ok {
+			t.Fatal("sloped segment purely outside TR arc must fail closed")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 92, Y: 98}, Point{X: 98, Y: 92}, 0, 1); ok {
+			t.Fatal("sloped segment purely outside BR arc must fail closed")
+		}
+		// Sloped diagonal from (-10,-10) to (110,110) trims both TL and BR corners symmetrically.
+		dt0, dt1, okD := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: -10, Y: -10}, Point{X: 110, Y: 110}, 0, 1)
+		if !okD || dt0 <= 0.14 || dt1 >= 0.86 || math.Abs((dt0+dt1)-1.0) > 1e-6 {
+			t.Fatalf("TL->BR diagonal rounded clip = [%v, %v] (ok=%v), want symmetric arc-trimmed interval", dt0, dt1, okD)
+		}
+		// Anti-diagonal from (110,-10) to (-10,110) trims TR and BL corners symmetrically.
+		at0, at1, okA := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 110, Y: -10}, Point{X: -10, Y: 110}, 0, 1)
+		if !okA || math.Abs(at0-dt0) > 1e-6 || math.Abs(at1-dt1) > 1e-6 {
+			t.Fatalf("TR->BL anti-diagonal rounded clip = [%v, %v] (ok=%v), want [%v, %v]", at0, at1, okA, dt0, dt1)
+		}
+		// Vertical segment (dx == 0, dy != 0) near left edge hits clipLinearLE(da==0) and trims TL+BL arcs.
+		vt0, vt1, okV := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 6, Y: 0}, Point{X: 6, Y: 100}, 0, 1)
+		if !okV || vt0 <= 0.12 || vt1 >= 0.88 {
+			t.Fatalf("vertical segment near left arc = [%v, %v] (ok=%v), want trimmed top & bottom", vt0, vt1, okV)
+		}
+		// Vertical segment completely outside left border fails clipLinearLE(da==0).
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 1, Y: 0}, Point{X: 1, Y: 100}, 0, 1); ok {
+			t.Fatal("vertical segment outside left border must fail")
+		}
+		// Sloped segment outside right/top/bottom linear bounds exercises remaining clipLinearLE failure exits.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 99, Y: 0}, Point{X: 99, Y: 100}, 0, 1); ok {
+			t.Fatal("vertical segment outside right border must fail")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 0, Y: -10}, Point{X: 100, Y: -5}, 0, 1); ok {
+			t.Fatal("sloped segment above top border must fail")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, boxBorder, boxRadii, Point{X: 0, Y: 105}, Point{X: 100, Y: 110}, 0, 1); ok {
+			t.Fatal("sloped segment below bottom border must fail")
+		}
+		// Segment with thick border exceeding corner radius (rx<=0) hits early pass-through in clipSegmentToCornerQuadrant.
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, [4]float32{35, 35, 35, 35}, boxRadii, Point{X: 40, Y: 40}, Point{X: 60, Y: 60}, 0, 1); !ok {
+			t.Fatal("thick border (rx<=0) interior segment must pass")
+		}
+		// Segment whose horizontal span starts inside TL corner cut-off and ends outside left-side clip
+		// exercises excludeCornerSubinterval partial left/right trimming.
+		if q0, q1, ok := excludeCornerSubinterval(0, 1, 0, 0.3); !ok || q0 != 0.3 || q1 != 1 {
+			t.Fatalf("excludeCornerSubinterval left trim = (%v,%v,%v), want (0.3,1,true)", q0, q1, ok)
+		}
+		if q0, q1, ok := excludeCornerSubinterval(0, 1, 0.7, 1); !ok || q0 != 0 || q1 != 0.7 {
+			t.Fatalf("excludeCornerSubinterval right trim = (%v,%v,%v), want (0,0.7,true)", q0, q1, ok)
+		}
+	})
+
+	t.Run("P2_2_VerticalGoalXLayoutFlowSymmetricAcrossScaleAndRotation", func(t *testing.T) {
+		// Plan B: vertical keyboard Shift+Up/Down operates strictly in 2D layout-flow coordinates
+		// (ignoring ScaleEffect / RotationEffect). Stepping across ScaleEffect(2.0) -> 1.0x ->
+		// RotationEffect(pi/4) -> RotationEffect(pi/2) and back lands symmetrically at layout offset 5
+		// with zero jump and strictly finite goalXPx.
 		hc := newROSelHC(
 			SelectionScope(Column(
 				Div(
-					Text("0123456789abcdefghij").ID("f25d_g_top").Style(NewStyle().Width(180).Height(22).Build()),
-				).Style(NewStyle().Width(180).Height(22).ScaleEffect(2.0).EffectOrigin(0, 0).Build()),
-				Text("0123456789abcdefghij").ID("f25d_g_bot").Style(NewStyle().MarginTop(30).Width(360).Height(22).Build()),
+					Text("0123456789abcdefghij").ID("f25d_g_top").Style(NewStyle().Width(200).Height(22).Build()),
+				).Style(NewStyle().Width(200).Height(22).ScaleEffect(2.0).EffectOrigin(0, 0).Build()),
+				Text("0123456789abcdefghij").ID("f25d_g_mid").Style(NewStyle().MarginTop(24).Width(200).Height(22).Build()),
 				Div(
-					Text("0123456789abcdefghij").ID("f25d_g_rot").Style(NewStyle().Width(120).Height(22).Build()),
-				).Style(NewStyle().MarginTop(30).Width(120).Height(22).RotationEffect(float32(math.Pi/2)).Build()),
+					Text("0123456789abcdefghij").ID("f25d_g_rot45").Style(NewStyle().Width(200).Height(22).Build()),
+				).Style(NewStyle().MarginTop(24).Width(200).Height(22).RotationEffect(float32(math.Pi/4)).Build()),
+				Div(
+					Text("0123456789abcdefghij").ID("f25d_g_rot90").Style(NewStyle().Width(200).Height(22).Build()),
+				).Style(NewStyle().MarginTop(24).Width(200).Height(22).RotationEffect(float32(math.Pi/2)).Build()),
 			).ID("f25d_g_scope")),
-			400, 260, 1, true,
+			400, 320, 1, true,
 		)
 		defer hc.Close()
 
 		scope := roLookupNode(t, hc, "f25d_g_scope")
 		topNode := roLookupNode(t, hc, "f25d_g_top")
-		botNode := roLookupNode(t, hc, "f25d_g_bot")
-		rotNode := roLookupNode(t, hc, "f25d_g_rot")
+		midNode := roLookupNode(t, hc, "f25d_g_mid")
+		rot45Node := roLookupNode(t, hc, "f25d_g_rot45")
+		rot90Node := roLookupNode(t, hc, "f25d_g_rot90")
 
 		hc.Focus(uint64(scope.id))
 		hc.Settle()
@@ -4674,25 +5069,37 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		})
 		hc.Settle()
 
-		roSendKey(hc, KeyDown, ModifierShift, false)
-		hc.Settle()
-		if hc.win.textSel.focus.nodeID != botNode.id || hc.win.textSel.focus.offset < 8 {
-			t.Fatalf("Shift+Down from 2x scaled top@5 landed at %+v, want botNode offset>=8 (2x visual X)", hc.win.textSel.focus)
+		// Step Down: ScaleEffect(2.0) -> 1.0x -> RotationEffect(pi/4) -> RotationEffect(pi/2)
+		for _, want := range []*RenderNode{midNode, rot45Node, rot90Node} {
+			roSendKey(hc, KeyDown, ModifierShift, false)
+			hc.Settle()
+			if !isFinite(hc.win.textSel.goalXPx) {
+				t.Fatalf("goalXPx became non-finite: %v", hc.win.textSel.goalXPx)
+			}
+			if hc.win.textSel.focus.nodeID != want.id || hc.win.textSel.focus.offset != 5 {
+				t.Fatalf("Shift+Down landed at %+v, want node=%d offset=5 (layout-flow symmetry)", hc.win.textSel.focus, want.id)
+			}
 		}
-		roSendKey(hc, KeyUp, ModifierShift, false)
-		hc.Settle()
-		if hc.win.textSel.focus.nodeID != topNode.id || hc.win.textSel.focus.offset < 4 || hc.win.textSel.focus.offset > 6 {
-			t.Fatalf("Shift+Up back onto 2x scaled top landed at %+v, want topNode offset near 5", hc.win.textSel.focus)
+		// Step Up back: RotationEffect(pi/2) -> RotationEffect(pi/4) -> 1.0x -> ScaleEffect(2.0)
+		for _, want := range []*RenderNode{rot45Node, midNode, topNode} {
+			roSendKey(hc, KeyUp, ModifierShift, false)
+			hc.Settle()
+			if !isFinite(hc.win.textSel.goalXPx) {
+				t.Fatalf("goalXPx became non-finite on Shift+Up: %v", hc.win.textSel.goalXPx)
+			}
+			if hc.win.textSel.focus.nodeID != want.id || hc.win.textSel.focus.offset != 5 {
+				t.Fatalf("Shift+Up landed at %+v, want node=%d offset=5 (layout-flow symmetry)", hc.win.textSel.focus, want.id)
+			}
 		}
 
-		// RotationEffect(pi/2): readOnlyCaretWindowX and readOnlyLineOffsetAtWindowX fall back cleanly without NaN/degeneration.
-		rotWinX := hc.win.pipeline.readOnlyCaretWindowX(rotNode, 5, text.AffinityStrong, false)
-		if !isFinite(rotWinX) {
-			t.Fatalf("RotationEffect(pi/2) readOnlyCaretWindowX returned non-finite %v", rotWinX)
+		// Direct helper check on RotationEffect(pi/2): finite flow X round-trips cleanly to offset 5.
+		rotFlowX := hc.win.pipeline.readOnlyCaretFlowX(rot90Node, 5, text.AffinityStrong, false)
+		if !isFinite(rotFlowX) {
+			t.Fatalf("RotationEffect(pi/2) readOnlyCaretFlowX returned non-finite %v", rotFlowX)
 		}
-		rotOff, _, _ := hc.win.pipeline.readOnlyLineOffsetAtWindowX(rotNode, 0, rotWinX)
-		if rotOff < 4 || rotOff > 6 {
-			t.Fatalf("RotationEffect(pi/2) layout-flow fallback offset = %d, want near 5", rotOff)
+		rotOff, _, _ := hc.win.pipeline.readOnlyLineOffsetAtFlowX(rot90Node, 0, rotFlowX)
+		if rotOff != 5 {
+			t.Fatalf("RotationEffect(pi/2) readOnlyLineOffsetAtFlowX = %d, want 5", rotOff)
 		}
 	})
 }

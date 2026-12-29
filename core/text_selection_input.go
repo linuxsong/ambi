@@ -678,7 +678,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	case roKeyMoveLineUp, roKeyMoveLineDown:
 		keepGoal = true
 		if !w.textSel.hasGoalX {
-			goalX = w.pipeline.readOnlyCaretWindowX(parts[focusIdx], focusOff, focusAff, focusSoftEnd)
+			goalX = w.pipeline.readOnlyCaretFlowX(parts[focusIdx], focusOff, focusAff, focusSoftEnd)
 		}
 		dir := 1
 		if move == roKeyMoveLineUp {

@@ -40,6 +40,7 @@ import (
 //     indirect paths remain covered by the runtime Goexit guard from #124.
 
 const (
+	darwinPkgImportPath      = "github.com/linuxsong/ambi/internal/platform/darwin"
 	darwinPlatformImportPath = "github.com/linuxsong/ambi/internal/platform"
 	metricsBuildTag          = "ambi_metrics"
 )
@@ -135,12 +136,16 @@ type exportCache struct {
 var sharedExports = exportCache{byTags: map[string]map[string]string{}}
 
 type memoryFallbackImporter struct {
-	target *types.Package
-	base   types.Importer
+	target     *types.Package
+	base       types.Importer
+	targetHits *int
 }
 
 func (m memoryFallbackImporter) Import(path string) (*types.Package, error) {
 	if m.target != nil && path == m.target.Path() {
+		if m.targetHits != nil {
+			*m.targetHits++
+		}
 		return m.target, nil
 	}
 	return m.base.Import(path)
@@ -155,6 +160,7 @@ func TestMainThreadGuard(t *testing.T) {
 
 	for _, lp := range loaded {
 		t.Run("RealPackage/"+lp.view.name, func(t *testing.T) {
+			assertRequiredSymbols(t, loadSymbols(lp.pkg, lp.pkg))
 			for _, v := range analyzeLoadedPackage(lp) {
 				t.Errorf("%s", v.format())
 			}
@@ -181,7 +187,7 @@ func loadDarwinView(t *testing.T, view buildView) *loadedPackage {
 
 	imp := importer.ForCompiler(fs, "gc", exportOpener(exports))
 	info := newTypesInfo()
-	pkg, err := (&types.Config{Importer: imp}).Check(bp.ImportPath, fs, files, info)
+	pkg, err := (&types.Config{Importer: imp}).Check(darwinPkgImportPath, fs, files, info)
 	if err != nil {
 		t.Fatalf("type-check %s view: %v", view.name, err)
 	}
@@ -191,7 +197,7 @@ func loadDarwinView(t *testing.T, view buildView) *loadedPackage {
 		xfiles := parseFileList(t, fs, bp.XTestGoFiles)
 		xinfo := newTypesInfo()
 		ximp := memoryFallbackImporter{target: pkg, base: imp}
-		xpkg, xerr := (&types.Config{Importer: ximp}).Check(bp.ImportPath+"_test", fs, xfiles, xinfo)
+		xpkg, xerr := (&types.Config{Importer: ximp}).Check(darwinPkgImportPath+"_test", fs, xfiles, xinfo)
 		if xerr != nil {
 			t.Fatalf("type-check %s xtest view: %v", view.name, xerr)
 		}
@@ -204,7 +210,7 @@ func collectViewDeps(bp *build.Package) []string {
 	set := map[string]struct{}{}
 	for _, list := range [][]string{bp.Imports, bp.TestImports, bp.XTestImports} {
 		for _, imp := range list {
-			if imp != "unsafe" && imp != "C" && imp != bp.ImportPath {
+			if imp != "unsafe" && imp != "C" && imp != bp.ImportPath && imp != darwinPkgImportPath {
 				set[imp] = struct{}{}
 			}
 		}
@@ -296,7 +302,6 @@ func newTypesInfo() *types.Info {
 		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
-		Types:      map[ast.Expr]types.TypeAndValue{},
 	}
 }
 
@@ -433,11 +438,44 @@ func (v violation) format() string {
 	return fmt.Sprintf("%s: forbidden %s (%s) inside %s context (via %s)", v.pos, v.name, v.kind, v.mode, strings.Join(v.via, " -> "))
 }
 
+func assertRequiredSymbols(t *testing.T, s guardSymbols) {
+	t.Helper()
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"testing.TB", s.testingTB != nil},
+		{"platform.Platform", s.platformIface != nil},
+		{"onMain", s.onMainFn != nil},
+		{"onAnyMain", s.onAnyMainFn != nil},
+		{"dispatchMain", s.dispatchMainFn != nil},
+		{"whenMenuOpens", s.whenMenuOpensFn != nil},
+		{"mainFail", s.mainFailFn != nil},
+		{"mainFatalf", s.mainFatalfFn != nil},
+		{"withPool", s.withPoolFn != nil},
+		{"drainAppQueue", s.drainAppQueueFn != nil},
+		{"gui", s.guiVar != nil},
+		{"nonGUIMainQueue", s.nonGUIMainQueueVar != nil},
+		{"mainPumpDead", s.mainPumpDeadVar != nil},
+		{"(*app).Post", s.postMethod != nil},
+		{"(*app).Run", s.runMethod != nil},
+		{"(*app).readPasteboard", s.readPasteboardFn != nil},
+		{"(*app).drainPosted", s.drainPostedFn != nil},
+		{"(*app).drainPostedBatch", s.drainPostedBatchFn != nil},
+	}
+	for _, c := range checks {
+		if !c.ok {
+			t.Errorf("required guard symbol %s not found; update main_thread_guard_darwin_test.go", c.name)
+		}
+	}
+}
+
 type localFn struct {
-	lit    *ast.FuncLit
-	fn     *types.Func
-	forbid forbiddenKind
-	name   string
+	lit      *ast.FuncLit
+	fn       *types.Func
+	recvType types.Type
+	forbid   forbiddenKind
+	name     string
 }
 
 type syncMeta struct {
@@ -451,11 +489,12 @@ type visitKey struct {
 }
 
 type entrySpec struct {
-	mode     entryMode
-	fnArg    int
-	deadArg  int
-	recvExpr ast.Expr
-	isPost   bool
+	mode      entryMode
+	fnArg     int
+	deadArg   int
+	recvExpr  ast.Expr
+	recvIface bool
+	isPost    bool
 }
 
 type mainGuard struct {
@@ -464,6 +503,7 @@ type mainGuard struct {
 	syms      guardSymbols
 	files     []*ast.File
 	funcDecls map[*types.Func]*ast.FuncDecl
+	params    map[*types.Var]bool
 	visited   map[visitKey]bool
 	seen      map[violationKey]bool
 	viols     []violation
@@ -486,6 +526,7 @@ func newMainGuard(fs *token.FileSet, info *types.Info, syms guardSymbols, files 
 		syms:      syms,
 		files:     files,
 		funcDecls: map[*types.Func]*ast.FuncDecl{},
+		params:    map[*types.Var]bool{},
 		visited:   map[visitKey]bool{},
 		seen:      map[violationKey]bool{},
 	}
@@ -500,6 +541,16 @@ func (g *mainGuard) run() []violation {
 				}
 			}
 		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncDecl:
+				g.recordParams(x.Recv)
+				g.recordParams(x.Type.Params)
+			case *ast.FuncLit:
+				g.recordParams(x.Type.Params)
+			}
+			return true
+		})
 	}
 	for _, f := range g.files {
 		for _, decl := range f.Decls {
@@ -528,15 +579,28 @@ func (g *mainGuard) run() []violation {
 	return g.viols
 }
 
+func (g *mainGuard) recordParams(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			if v, ok := g.info.Defs[name].(*types.Var); ok {
+				g.params[v] = true
+			}
+		}
+	}
+}
+
 func (g *mainGuard) isEntryPrimitiveDecl(fn *ast.FuncDecl) bool {
 	obj, _ := g.info.Defs[fn.Name].(*types.Func)
 	return obj != nil && (obj == g.syms.onMainFn || obj == g.syms.onAnyMainFn || obj == g.syms.dispatchMainFn || obj == g.syms.whenMenuOpensFn)
 }
 
-func (g *mainGuard) collectLocalFns(body *ast.BlockStmt, outer map[*types.Var]localFn) map[*types.Var]localFn {
+func (g *mainGuard) collectLocalFns(body *ast.BlockStmt, outer map[*types.Var][]localFn) map[*types.Var][]localFn {
 	locals := maps.Clone(outer)
 	if locals == nil {
-		locals = map[*types.Var]localFn{}
+		locals = map[*types.Var][]localFn{}
 	}
 	if body == nil {
 		return locals
@@ -572,28 +636,39 @@ func (g *mainGuard) collectLocalFns(body *ast.BlockStmt, outer map[*types.Var]lo
 	return locals
 }
 
-func (g *mainGuard) recordLocalFn(locals map[*types.Var]localFn, v *types.Var, rhs ast.Expr) {
+func (g *mainGuard) recordLocalFn(locals map[*types.Var][]localFn, v *types.Var, rhs ast.Expr) {
+	var lf localFn
 	switch r := unwrapParens(rhs).(type) {
 	case *ast.FuncLit:
-		locals[v] = localFn{lit: r}
+		lf = localFn{lit: r}
 	case *ast.Ident:
-		if fn, ok := g.info.Uses[r].(*types.Func); ok {
-			kind, name := g.classifyForbidden(fn, nil)
-			locals[v] = localFn{fn: fn, forbid: kind, name: name}
-		}
-	case *ast.SelectorExpr:
-		if sel := g.info.Selections[r]; sel != nil {
-			if fn, ok := sel.Obj().(*types.Func); ok {
-				kind, name := g.classifyForbidden(fn, sel.Recv())
-				locals[v] = localFn{fn: fn, forbid: kind, name: name}
-			}
+		fn, ok := g.info.Uses[r].(*types.Func)
+		if !ok {
 			return
 		}
-		if fn, ok := g.info.Uses[r.Sel].(*types.Func); ok {
+		kind, name := g.classifyForbidden(fn, nil)
+		lf = localFn{fn: fn, forbid: kind, name: name}
+	case *ast.SelectorExpr:
+		if sel := g.info.Selections[r]; sel != nil {
+			fn, ok := sel.Obj().(*types.Func)
+			if !ok {
+				return
+			}
+			kind, name := g.classifyForbidden(fn, sel.Recv())
+			lf = localFn{fn: fn, recvType: sel.Recv(), forbid: kind, name: name}
+		} else if fn, ok := g.info.Uses[r.Sel].(*types.Func); ok {
 			kind, name := g.classifyForbidden(fn, nil)
-			locals[v] = localFn{fn: fn, forbid: kind, name: name}
+			lf = localFn{fn: fn, forbid: kind, name: name}
+		} else {
+			return
 		}
+	default:
+		return
 	}
+	if slices.Contains(locals[v], lf) {
+		return
+	}
+	locals[v] = append(slices.Clip(locals[v]), lf)
 }
 
 // collectTopLevelDrained gathers local app vars drained directly in body
@@ -613,6 +688,14 @@ func (g *mainGuard) collectTopLevelDrained(body *ast.BlockStmt) syncMeta {
 		case *ast.SendStmt:
 			if g.isNonGUIMainQueueSend(x) {
 				return false
+			}
+		case *ast.ValueSpec:
+			for i, name := range x.Names {
+				if i < len(x.Values) {
+					if v, ok := g.info.Defs[name].(*types.Var); ok && g.isLocalVar(v) && g.varObj(unwrapParens(x.Values[i])) == g.syms.guiVar {
+						meta.guiVars[v] = true
+					}
+				}
 			}
 		case *ast.AssignStmt:
 			if (x.Tok == token.DEFINE || x.Tok == token.ASSIGN) && len(x.Lhs) == len(x.Rhs) {
@@ -638,8 +721,25 @@ func (g *mainGuard) collectTopLevelDrained(body *ast.BlockStmt) syncMeta {
 	return meta
 }
 
+func mergeSyncMeta(parent, child syncMeta) syncMeta {
+	drained := maps.Clone(child.drained)
+	if drained == nil {
+		drained = map[*types.Var]bool{}
+	}
+	maps.Copy(drained, parent.drained)
+	guiVars := maps.Clone(child.guiVars)
+	if guiVars == nil {
+		guiVars = map[*types.Var]bool{}
+	}
+	maps.Copy(guiVars, parent.guiVars)
+	return syncMeta{drained: drained, guiVars: guiVars}
+}
+
 func (g *mainGuard) drainTargetVar(call *ast.CallExpr) *types.Var {
 	fn := g.calleeFunc(call.Fun)
+	if fn == nil {
+		return nil
+	}
 	switch {
 	case fn == g.syms.drainPostedFn || fn == g.syms.drainPostedBatchFn:
 		if sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr); ok {
@@ -653,7 +753,7 @@ func (g *mainGuard) drainTargetVar(call *ast.CallExpr) *types.Var {
 	return nil
 }
 
-func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var]localFn, meta syncMeta, chain []string) {
+func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var][]localFn, meta syncMeta, chain []string) {
 	if node == nil {
 		return
 	}
@@ -663,9 +763,10 @@ func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var]lo
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
-			if mode == modeNone {
-				g.enterLit(x, modeNone, locals, g.collectTopLevelDrained(x.Body), nil)
-			}
+			// Scan nested FuncLits independently at modeNone so nested main-thread
+			// entries (e.g. inside OpenFiles callbacks or go foo(func(){ onMain(...) }))
+			// are never skipped.
+			g.enterLit(x, modeNone, locals, syncMeta{}, nil)
 			return false
 		case *ast.DeferStmt:
 			g.walkCall(x.Call, mode, locals, meta, chain)
@@ -675,11 +776,10 @@ func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var]lo
 			for _, arg := range x.Call.Args {
 				g.walk(arg, mode, locals, meta, chain)
 			}
-			g.scanDetachedLit(x.Call.Fun, locals)
 			return false
 		case *ast.SendStmt:
 			g.walk(x.Chan, mode, locals, meta, chain)
-			g.walk(x.Value, mode, locals, meta, chain)
+			g.walkNonLitExpr(x.Value, mode, locals, meta, chain)
 			if g.isNonGUIMainQueueSend(x) {
 				g.enterTarget(x.Value, x.Value.Pos(), modeBare, locals, syncMeta{}, appendChain(chain, "nonGUIMainQueue"))
 			}
@@ -692,12 +792,19 @@ func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var]lo
 	})
 }
 
-func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*types.Var]localFn, meta syncMeta, chain []string) {
+func (g *mainGuard) walkNonLitExpr(expr ast.Expr, mode entryMode, locals map[*types.Var][]localFn, meta syncMeta, chain []string) {
+	if _, isLit := unwrapParens(expr).(*ast.FuncLit); !isLit {
+		g.walk(expr, mode, locals, meta, chain)
+	}
+}
+
+func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*types.Var][]localFn, meta syncMeta, chain []string) {
 	if detachedIdx, ok := g.detachedCallbackArg(call); ok {
-		g.walk(call.Fun, mode, locals, meta, chain)
+		g.walkNonLitExpr(call.Fun, mode, locals, meta, chain)
 		for i, arg := range call.Args {
 			if i == detachedIdx {
-				g.scanDetachedLit(arg, locals)
+				// FuncLit enters modeNone via walk; non-FuncLit evaluates synchronously in mode.
+				g.walk(arg, mode, locals, meta, chain)
 				continue
 			}
 			g.walk(arg, mode, locals, meta, chain)
@@ -705,9 +812,10 @@ func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*typ
 		return
 	}
 	if passIdx, ok := g.passthroughCallbackArg(call); ok {
-		g.walk(call.Fun, mode, locals, meta, chain)
+		g.walkNonLitExpr(call.Fun, mode, locals, meta, chain)
 		for i, arg := range call.Args {
 			if i == passIdx {
+				g.walkNonLitExpr(arg, mode, locals, meta, chain)
 				g.enterTarget(arg, arg.Pos(), mode, locals, meta, appendChain(chain, g.callLabel(call)))
 				continue
 			}
@@ -716,7 +824,7 @@ func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*typ
 		return
 	}
 	if spec, ok := g.matchEntry(call); ok {
-		g.walk(call.Fun, mode, locals, meta, chain)
+		g.walkNonLitExpr(call.Fun, mode, locals, meta, chain)
 		for i, arg := range call.Args {
 			if i != spec.fnArg {
 				g.walk(arg, mode, locals, meta, chain)
@@ -725,21 +833,23 @@ func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*typ
 		if spec.fnArg >= len(call.Args) {
 			return
 		}
-		if spec.deadArg >= 0 && g.isIsolatedDispatch(call, spec.deadArg) {
-			g.scanDetachedLit(call.Args[spec.fnArg], locals)
+		fnArg := call.Args[spec.fnArg]
+		if spec.deadArg >= 0 && g.isIsolatedDispatch(call, spec.deadArg, locals) {
+			g.walk(fnArg, mode, locals, meta, chain)
 			return
 		}
+		g.walkNonLitExpr(fnArg, mode, locals, meta, chain)
 		nextMode := spec.mode
 		nextMeta := syncMeta{}
 		if spec.isPost && g.isSyncPostEligible(mode, spec.recvExpr, meta) {
 			nextMode = modeSyncPost
 			nextMeta = meta
 		}
-		g.enterTarget(call.Args[spec.fnArg], call.Args[spec.fnArg].Pos(), nextMode, locals, nextMeta, appendChain(chain, g.callLabel(call)))
+		g.enterTarget(fnArg, fnArg.Pos(), nextMode, locals, nextMeta, appendChain(chain, g.callLabel(call)))
 		return
 	}
 
-	g.walk(call.Fun, mode, locals, meta, chain)
+	g.walkNonLitExpr(call.Fun, mode, locals, meta, chain)
 	for _, arg := range call.Args {
 		g.walk(arg, mode, locals, meta, chain)
 	}
@@ -749,13 +859,7 @@ func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*typ
 	g.enterTarget(call.Fun, call.Pos(), mode, locals, meta, chain)
 }
 
-func (g *mainGuard) scanDetachedLit(expr ast.Expr, locals map[*types.Var]localFn) {
-	if lit, ok := unwrapParens(expr).(*ast.FuncLit); ok {
-		g.enterLit(lit, modeNone, locals, g.collectTopLevelDrained(lit.Body), nil)
-	}
-}
-
-func (g *mainGuard) enterLit(lit *ast.FuncLit, mode entryMode, locals map[*types.Var]localFn, meta syncMeta, chain []string) {
+func (g *mainGuard) enterLit(lit *ast.FuncLit, mode entryMode, locals map[*types.Var][]localFn, parentMeta syncMeta, chain []string) {
 	if lit == nil || lit.Body == nil {
 		return
 	}
@@ -764,28 +868,24 @@ func (g *mainGuard) enterLit(lit *ast.FuncLit, mode entryMode, locals map[*types
 		return
 	}
 	g.visited[vk] = true
-	litMeta := meta
-	if mode == modeNone {
-		litMeta = g.collectTopLevelDrained(lit.Body)
+	litMeta := g.collectTopLevelDrained(lit.Body)
+	if mode == modeSyncPost {
+		litMeta = mergeSyncMeta(parentMeta, litMeta)
 	}
 	g.walk(lit.Body, mode, g.collectLocalFns(lit.Body, locals), litMeta, chain)
 }
 
-func (g *mainGuard) enterTarget(expr ast.Expr, pos token.Pos, mode entryMode, locals map[*types.Var]localFn, meta syncMeta, chain []string) {
+func (g *mainGuard) enterTarget(expr ast.Expr, pos token.Pos, mode entryMode, locals map[*types.Var][]localFn, meta syncMeta, chain []string) {
 	switch x := unwrapParens(expr).(type) {
 	case *ast.FuncLit:
-		litMeta := g.collectTopLevelDrained(x.Body)
-		if mode == modeSyncPost {
-			litMeta = meta
-		}
-		g.enterLit(x, mode, locals, litMeta, chain)
+		g.enterLit(x, mode, locals, meta, chain)
 	case *ast.Ident:
 		if fn, ok := g.info.Uses[x].(*types.Func); ok {
 			g.enterFunc(fn, nil, pos, mode, chain)
 			return
 		}
 		if v := g.varObj(x); v != nil {
-			if lf, ok := locals[v]; ok {
+			for _, lf := range locals[v] {
 				g.enterLocalFn(lf, pos, mode, locals, meta, chain)
 			}
 		}
@@ -802,7 +902,7 @@ func (g *mainGuard) enterTarget(expr ast.Expr, pos token.Pos, mode entryMode, lo
 	}
 }
 
-func (g *mainGuard) enterLocalFn(lf localFn, pos token.Pos, mode entryMode, locals map[*types.Var]localFn, meta syncMeta, chain []string) {
+func (g *mainGuard) enterLocalFn(lf localFn, pos token.Pos, mode entryMode, locals map[*types.Var][]localFn, meta syncMeta, chain []string) {
 	if lf.forbid != forbidNone {
 		if mode.forbids(lf.forbid) {
 			g.record(pos, mode, lf.name, lf.forbid, chain)
@@ -814,7 +914,7 @@ func (g *mainGuard) enterLocalFn(lf localFn, pos token.Pos, mode entryMode, loca
 		return
 	}
 	if lf.fn != nil {
-		g.enterFunc(lf.fn, nil, pos, mode, chain)
+		g.enterFunc(lf.fn, lf.recvType, pos, mode, chain)
 	}
 }
 
@@ -841,7 +941,7 @@ func (g *mainGuard) matchEntry(call *ast.CallExpr) (entrySpec, bool) {
 	switch x := unwrapParens(call.Fun).(type) {
 	case *ast.Ident:
 		fn, _ := g.info.Uses[x].(*types.Func)
-		return g.matchEntryFunc(fn, nil, false)
+		return g.matchEntryFunc(fn, nil, false, false)
 	case *ast.SelectorExpr:
 		if sel := g.info.Selections[x]; sel != nil {
 			fn, _ := sel.Obj().(*types.Func)
@@ -850,22 +950,23 @@ func (g *mainGuard) matchEntry(call *ast.CallExpr) (entrySpec, bool) {
 			if isME && len(call.Args) > 0 {
 				recv = call.Args[0]
 			}
+			_, isIface := sel.Recv().Underlying().(*types.Interface)
 			if g.isPlatformMethod(sel.Recv(), fn, "Post") {
-				return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, isPost: true}, true
+				return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, recvIface: isIface, isPost: true}, true
 			}
 			if g.isPlatformMethod(sel.Recv(), fn, "Run") {
-				return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv}, true
+				return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, recvIface: isIface}, true
 			}
-			return g.matchEntryFunc(fn, recv, isME)
+			return g.matchEntryFunc(fn, recv, isME, isIface)
 		}
 		fn, _ := g.info.Uses[x.Sel].(*types.Func)
-		return g.matchEntryFunc(fn, nil, false)
+		return g.matchEntryFunc(fn, nil, false, false)
 	default:
 		return entrySpec{}, false
 	}
 }
 
-func (g *mainGuard) matchEntryFunc(fn *types.Func, recv ast.Expr, isME bool) (entrySpec, bool) {
+func (g *mainGuard) matchEntryFunc(fn *types.Func, recv ast.Expr, isME, recvIface bool) (entrySpec, bool) {
 	switch fn {
 	case nil:
 		return entrySpec{}, false
@@ -876,22 +977,19 @@ func (g *mainGuard) matchEntryFunc(fn *types.Func, recv ast.Expr, isME bool) (en
 	case g.syms.whenMenuOpensFn:
 		return entrySpec{mode: modeBare, fnArg: 1, deadArg: -1}, true
 	case g.syms.postMethod:
-		return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, isPost: true}, true
+		return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, recvIface: recvIface, isPost: true}, true
 	case g.syms.runMethod:
-		return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv}, true
+		return entrySpec{mode: modeBare, fnArg: methodArgIdx(isME), deadArg: -1, recvExpr: recv, recvIface: recvIface}, true
 	default:
 		return entrySpec{}, false
 	}
 }
 
-func (g *mainGuard) isIsolatedDispatch(call *ast.CallExpr, deadArg int) bool {
+func (g *mainGuard) isIsolatedDispatch(call *ast.CallExpr, deadArg int, locals map[*types.Var][]localFn) bool {
 	if deadArg >= len(call.Args) || !g.isLocalAtomicBoolAddr(call.Args[deadArg]) {
 		return false
 	}
-	if len(call.Args) > 2 && g.enqueueMayHitMain(call.Args[2]) {
-		return false
-	}
-	return true
+	return len(call.Args) <= 2 || !g.enqueueMayHitMain(call.Args[2], locals, map[*ast.BlockStmt]bool{})
 }
 
 func (g *mainGuard) isLocalAtomicBoolAddr(expr ast.Expr) bool {
@@ -908,28 +1006,52 @@ func (g *mainGuard) isLocalAtomicBoolAddr(expr ast.Expr) bool {
 		named.Obj().Pkg().Path() == "sync/atomic" && named.Obj().Name() == "Bool"
 }
 
-func (g *mainGuard) enqueueMayHitMain(expr ast.Expr) bool {
-	var body *ast.BlockStmt
+func (g *mainGuard) enqueueMayHitMain(expr ast.Expr, locals map[*types.Var][]localFn, seen map[*ast.BlockStmt]bool) bool {
 	switch x := unwrapParens(expr).(type) {
 	case *ast.FuncLit:
-		body = x.Body
+		return g.enqueueBodyHitsMain(x.Body, seen)
 	case *ast.SelectorExpr:
 		sel := g.info.Selections[x]
 		if sel == nil {
 			return false
 		}
 		fn, _ := sel.Obj().(*types.Func)
-		return fn == g.syms.postMethod || g.isPlatformMethod(sel.Recv(), fn, "Post")
+		return g.isMainPostFunc(fn, sel.Recv())
 	case *ast.Ident:
 		if fn, ok := g.info.Uses[x].(*types.Func); ok {
 			if decl := g.funcDecls[fn]; decl != nil {
-				body = decl.Body
+				return g.enqueueBodyHitsMain(decl.Body, seen)
+			}
+			return false
+		}
+		if v := g.varObj(x); v != nil {
+			for _, lf := range locals[v] {
+				if lf.lit != nil && g.enqueueBodyHitsMain(lf.lit.Body, seen) {
+					return true
+				}
+				if g.isMainPostFunc(lf.fn, lf.recvType) {
+					return true
+				}
+				if lf.fn != nil {
+					if decl := g.funcDecls[lf.fn]; decl != nil && g.enqueueBodyHitsMain(decl.Body, seen) {
+						return true
+					}
+				}
 			}
 		}
 	}
-	if body == nil {
+	return false
+}
+
+func (g *mainGuard) isMainPostFunc(fn *types.Func, recv types.Type) bool {
+	return fn != nil && (fn == g.syms.postMethod || g.isPlatformMethod(recv, fn, "Post"))
+}
+
+func (g *mainGuard) enqueueBodyHitsMain(body *ast.BlockStmt, seen map[*ast.BlockStmt]bool) bool {
+	if body == nil || seen[body] {
 		return false
 	}
+	seen[body] = true
 	hit := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if hit || n == nil {
@@ -942,16 +1064,11 @@ func (g *mainGuard) enqueueMayHitMain(expr ast.Expr) bool {
 				return false
 			}
 		case *ast.CallExpr:
-			sel, ok := unwrapParens(x.Fun).(*ast.SelectorExpr)
+			spec, ok := g.matchEntry(x)
 			if !ok {
 				return true
 			}
-			infoSel := g.info.Selections[sel]
-			if infoSel == nil {
-				return true
-			}
-			fn, _ := infoSel.Obj().(*types.Func)
-			if (fn == g.syms.postMethod || g.isPlatformMethod(infoSel.Recv(), fn, "Post")) && g.varObj(unwrapParens(sel.X)) == g.syms.guiVar {
+			if !spec.isPost || spec.recvIface || g.varObj(unwrapParens(spec.recvExpr)) == g.syms.guiVar {
 				hit = true
 				return false
 			}
@@ -1064,7 +1181,7 @@ func (g *mainGuard) isNonGUIMainQueueSend(stmt *ast.SendStmt) bool {
 }
 
 func (g *mainGuard) isLocalVar(v *types.Var) bool {
-	return v != nil && !v.IsField() && v.Parent() != nil && v.Parent() != g.syms.pkg.Scope()
+	return v != nil && !v.IsField() && v.Parent() != nil && v.Parent() != g.syms.pkg.Scope() && !g.params[v]
 }
 
 func (g *mainGuard) lhsLocalVar(expr ast.Expr) *types.Var {
@@ -1270,7 +1387,7 @@ func checkSyntheticWithXTest(t *testing.T, xtestSrc string) []violation {
 	t.Helper()
 	exports := loadExportMap(t, nil, []string{"sync/atomic", "testing", "time", "runtime", darwinPlatformImportPath})
 	fs := token.NewFileSet()
-	harness, err := parser.ParseFile(fs, "harness_test.go", syntheticHarnessSrc, 0)
+	harness, err := parser.ParseFile(fs, "harness_test.go", syntheticHarnessSrc+"\nvar ExportedGUI = &app{}\n", 0)
 	if err != nil {
 		t.Fatalf("parse harness: %v", err)
 	}
@@ -1285,9 +1402,13 @@ func checkSyntheticWithXTest(t *testing.T, xtestSrc string) []violation {
 		t.Fatalf("parse xtest: %v", err)
 	}
 	xinfo := newTypesInfo()
-	xpkg, err := (&types.Config{Importer: memoryFallbackImporter{target: pkg, base: imp}}).Check("example.com/synth/darwin_test", fs, []*ast.File{xf}, xinfo)
+	var targetHits int
+	xpkg, err := (&types.Config{Importer: memoryFallbackImporter{target: pkg, base: imp, targetHits: &targetHits}}).Check("example.com/synth/darwin_test", fs, []*ast.File{xf}, xinfo)
 	if err != nil {
 		t.Fatalf("type-check synth xtest: %v", err)
+	}
+	if targetHits == 0 {
+		t.Fatal("memoryFallbackImporter fallback branch was not hit")
 	}
 	return newMainGuard(fs, xinfo, loadSymbols(pkg, xpkg), []*ast.File{xf}).run()
 }
@@ -1334,13 +1455,22 @@ func shadow() {
 type fakeApp struct{}
 func (fakeApp) Post(func()) {}
 
-func TestCases(t *testing.T) {
+func TestCases(t *testing.T, cond bool) {
 	var mt *myT = t
 	var tb myTB = t
 	var ma *myApp = gui
 	var fa fakeApp
 	fn := func() { t.Fatal("local-fn") } // want: guarded tb-abort
 	onMain(t, fn)
+
+	// Reassigning a local function variable across branches keeps every target.
+	var branchFn func()
+	if cond {
+		branchFn = func() { t.Fatal("branch-first-bad") } // want: guarded tb-abort
+	} else {
+		branchFn = func() { t.Error("branch-second-ok") }
+	}
+	onMain(t, branchFn)
 
 	fatalVal := t.Fatal
 	onMain(t, func() {
@@ -1401,11 +1531,21 @@ func TestFlow(t *testing.T) {
 		go func() { t.Fatal("go-ok") }()
 		go func() { onMain(t, func() { t.Fatal("nested-in-go") }) }() // want: guarded tb-abort
 		go mustVal(t)()
+		go func(cb func()) { cb() }(func() { onMain(t, func() { t.Fatal("nested-in-go-arg") }) }) // want: guarded tb-abort
+		bg := func() { onMain(t, func() { t.Fatal("nested-in-bg-local") }) } // want: guarded tb-abort
+		go bg()
 		t.Cleanup(func() { t.Fatal("cleanup-ok") })
+		t.Cleanup(mustVal(t))
 		time.AfterFunc(0, func() { t.Fatal("timer-ok") })
 		_ = testing.AllocsPerRun(1, func() { t.Fatal("allocs-bad") }) // want: guarded tb-abort
 		withPool(func() { t.Skip("pool-bad") }) // want: guarded tb-abort
 		gui.readPasteboard(func() { t.FailNow() }) // want: guarded tb-abort
+		gui.readPasteboard(mustVal(t))
+		func() { gui.Post(func() { t.Fatal("nested-in-iife-bare") }) }() // want: bare tb-abort
+		onAnyMain(t, func() {
+			bg2 := func() { gui.Post(func() { mainFail("nested-in-main-lit") }) } // want: bare mainfail
+			_ = bg2
+		})
 	})
 }
 `,
@@ -1457,6 +1597,22 @@ func TestModes(t *testing.T, p platform.Platform) {
 	dispatchMain(t, &dead, func(w func()) { nonGUIMainQueue <- w }, 0, false, "iso-q", func() {
 		t.Fatal("iso-q-bad") // want: guarded tb-abort
 	})
+	liveLocal := func(w func()) { gui.Post(w) }
+	dispatchMain(t, &dead, liveLocal, 0, false, "iso-local-gui", func() {
+		runtime.Goexit() // want: guarded goexit
+	})
+	liveMethodExpr := func(w func()) { (*app).Post(gui, w) }
+	dispatchMain(t, &dead, liveMethodExpr, 0, false, "iso-me-gui", func() {
+		t.Fatal("iso-me-gui-bad") // want: guarded tb-abort
+	})
+	livePlatform := func(w func()) { p.Post(w) }
+	dispatchMain(t, &dead, livePlatform, 0, false, "iso-plat-post", func() {
+		t.Fatal("iso-plat-post-bad") // want: guarded tb-abort
+	})
+	localApp := &app{}
+	dispatchMain(t, &dead, func(w func()) { localApp.Post(w) }, 0, false, "iso-local-app", func() {
+		runtime.Goexit()
+	})
 	dispatchMain(t, &mainPumpDead, func(func()) {}, 0, false, "live", func() {
 		mainFail("ok")
 		t.Fatal("live-bad") // want: guarded tb-abort
@@ -1480,6 +1636,12 @@ func TestModes(t *testing.T, p platform.Platform) {
 		a.Post(func() { t.Fatal("nested-sync-ok") })
 		t.Fatal("sync-ok")
 		mainFail("sync-mf-bad") // want: sync-post mainfail
+		inner := &app{}
+		inner.Post(func() {
+			t.Fatal("inner-sync-ok")
+			mainFail("inner-sync-mf-bad") // want: sync-post mainfail
+		})
+		inner.drainPosted()
 	})
 	a.drainPostedBatch(func() {})
 
@@ -1494,6 +1656,17 @@ func TestModes(t *testing.T, p platform.Platform) {
 	alias := gui
 	alias.Post(func() { t.Fatal("alias-gui-bad") }) // want: bare tb-abort
 	alias.drainPosted()
+
+	var varAlias = gui
+	varAlias.Post(func() { t.Fatal("var-alias-gui-bad") }) // want: bare tb-abort
+	varAlias.drainPosted()
+
+	// Function parameter app vars are excluded from sync-post exemption.
+	checkParamApp := func(paramApp *app) {
+		paramApp.Post(func() { t.Fatal("param-app-bad") }) // want: bare tb-abort
+		paramApp.drainPosted()
+	}
+	_ = checkParamApp
 
 	undrained := &app{}
 	undrained.Post(func() { t.Fatal("undrained-bad") }) // want: bare tb-abort
@@ -1540,10 +1713,12 @@ func TestModes(t *testing.T, p platform.Platform) {
 import (
 	"testing"
 	"github.com/linuxsong/ambi/internal/platform"
+	"example.com/synth/darwin"
 )
 
 func TestExt(t *testing.T, p platform.Platform) {
 	p.Post(func() { t.Fatal("xtest-bare-post") }) // want: bare tb-abort
+	darwin.ExportedGUI.Post(func() { t.Fatal("xtest-exported-post") }) // want: bare tb-abort
 }
 `,
 		}

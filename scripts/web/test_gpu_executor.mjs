@@ -2625,7 +2625,23 @@ async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
       }
     }
 
-    // 4) setUnpackRowLength exception sentinel self-heals on next upload (count=2 leaves sentinel -1 after finally).
+    // 4) h===1 strided RGBA8 uses tight zero-copy path without setting non-zero UNPACK_ROW_LENGTH.
+    const oneRowU8 = new Uint8Array(mem.buffer, stagingOff, 5 * 4);
+    for (let c = 0; c < 5; c += 1) {
+      oneRowU8[c * 4 + 0] = 40 + c;
+      oneRowU8[c * 4 + 1] = 50 + c;
+      oneRowU8[c * 4 + 2] = 60 + c;
+      oneRowU8[c * 4 + 3] = 255;
+    }
+    writeMeta(metaOff, 0, 0, 0, 5, 1, 1, 0, 64, 1);
+    m.stats.texSubImageLog.length = 0;
+    m.stats.pixelStoreCalls.length = 0;
+    assert.equal(e.writeDirect(1, 140, 0, stagingOff, oneRowU8.byteLength, metaOff, 40), "");
+    assert.equal(m.stats.texSubImageLog[0].buffer, mem.buffer, "h=1 strided upload must be zero-copy");
+    assert.equal(m.stats.texSubImageLog[0].unpackRowLength, 0);
+    assert.ok(!m.stats.pixelStoreCalls.some(([p, v]) => p === m.gl.UNPACK_ROW_LENGTH && v > 0));
+
+    // 5) setUnpackRowLength exception sentinel self-heals on next upload (count=2 leaves sentinel -1 after finally).
     writeMeta(metaOff, 0, 0, 0, 5, 3, 1, 0, 64, 3);
     m.throwOnce("pixelStoreUnpackRowLength", "rowLength sentinel", 2);
     assert.match(e.writeDirect(1, 140, 0, stagingOff, srcU8.byteLength, metaOff, 40), /rowLength sentinel/);
@@ -3360,6 +3376,7 @@ async function main() {
     gl2_set_unpack_row_length_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_unpack_row_length_sentinel", "glState.unpackRowLength = -1;", "function setUnpackRowLength(rowLength) {"),
     gl2_upload_rgba8_row_length: assertHit(gl2Cov, gl2Src, "gl2:upload_rgba8_row_length", "rowLength = effBpr / spec.bpp;\n      uploadView = data.subarray(lOff, lOff + needBytes);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
     gl2_upload_rgba32f_row_length: assertHit(gl2Cov, gl2Src, "gl2:upload_rgba32f_row_length", "rowLength = effBpr / spec.bpp;\n        uploadView = new Float32Array(data.buffer, absOff, needBytes / 4);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_upload_h1_tight: assertHit(gl2Cov, gl2Src, "gl2:upload_h1_tight", "else if (h === 1 || effBpr === tightRow) {\n      uploadView = data.subarray(lOff, lOff + tightTotal);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
     gl2_upload_unaligned_scratch: assertHit(gl2Cov, gl2Src, "gl2:upload_unaligned_scratch", "const dst = new Uint8Array(ensureUploadScratch(tightTotal), 0, tightTotal);\n      for (let row = 0; row < h; row += 1) {\n        const s = lOff + row * effBpr;", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
     gl2_upload_row_length_reset: assertHit(gl2Cov, gl2Src, "gl2:upload_row_length_reset", "if (rowLength > 0 || glState.unpackRowLength !== 0) {\n        safeCall(() => setUnpackRowLength(0));\n      }", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
     gl2_set_pack_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_pack_sentinel", "glState.packAlign = -1;", "function setPackAlignment(align) {"),

@@ -26,42 +26,26 @@ type tiledImage struct {
 }
 
 type tileSpan struct {
-	gridIdx    int
-	content0   int
-	content1   int
-	tex0       int
-	tex1       int
-	srcL       float64
-	srcR       float64
-	dstL       float64
-	dstR       float64
-	visL       float64
-	visR       float64
-	scissor0   int64
-	scissor1   int64
-	innerStart bool
-	innerEnd   bool
+	gridIdx  int
+	tex0     int
+	tex1     int
+	dstL     float64
+	dstR     float64
+	scissor0 int64
+	scissor1 int64
 }
 
 type tileDrawPlan struct {
-	tileIndex   int
-	cx, cy      int
-	texX0       int
-	texY0       int
-	texW        int
-	texH        int
-	contentX0   int
-	contentX1   int
-	contentY0   int
-	contentY1   int
-	dstL, dstR  float64
-	dstT, dstB  float64
-	innerLeft   bool
-	innerRight  bool
-	innerTop    bool
-	innerBottom bool
-	scissor     [4]uint32
-	radii       [4]float32
+	tileIndex int
+	texX0     int
+	texY0     int
+	texW      int
+	texH      int
+	dstL      float64
+	dstR      float64
+	dstT      float64
+	dstB      float64
+	scissor   [4]uint32
 }
 
 type tileGridSpec struct {
@@ -290,11 +274,34 @@ func clampScissorBound(v float64, lo, hi int64) int64 {
 	return int64(v)
 }
 
+func quantizeInnerStart(fL, dstOrigin, dstEnd float64, ps0, ps1 int64) (dstL float64, sc0 int64) {
+	kL := math.Floor(fL + 0.5)
+	if kL <= dstOrigin {
+		return dstOrigin, ps0
+	}
+	if kL >= dstEnd {
+		return dstEnd, ps0
+	}
+	return kL, max(ps0, clampScissorBound(kL, ps0, ps1))
+}
+
+func quantizeInnerEnd(fR, dstOrigin, dstEnd float64, ps0, ps1 int64) (dstR float64, sc1 int64) {
+	kR := math.Floor(fR + 0.5)
+	if kR >= dstEnd {
+		return dstEnd, ps1
+	}
+	if kR <= dstOrigin {
+		return dstOrigin, ps1
+	}
+	return kR, min(ps1, clampScissorBound(kR, ps0, ps1))
+}
+
 func planTileAxisSpans(srcDim, step int, s0, s1, dstOrigin, dstLen float64, ps0, ps1 int64, axisAligned bool, out []tileSpan) []tileSpan {
 	stepF := float64(step)
 	cMin := max(0, int(math.Floor(s0/stepF)))
 	cMax := min((srcDim-1)/step, int(math.Floor(math.Nextafter(s1, s0)/stepF)))
 	srcSpan := s1 - s0
+	dstEnd := dstOrigin + dstLen
 	for ci := cMin; ci <= cMax; ci++ {
 		content0 := ci * step
 		content1 := min(content0+step, srcDim)
@@ -308,37 +315,25 @@ func planTileAxisSpans(srcDim, step int, s0, s1, dstOrigin, dstLen float64, ps0,
 		fL := dstOrigin + (tileSrcL-s0)/srcSpan*dstLen
 		fR := dstOrigin + (tileSrcR-s0)/srcSpan*dstLen
 		span := tileSpan{
-			gridIdx:    ci,
-			content0:   content0,
-			content1:   content1,
-			tex0:       max(0, content0-1),
-			tex1:       min(srcDim, content1+1),
-			srcL:       tileSrcL,
-			srcR:       tileSrcR,
-			dstL:       fL,
-			dstR:       fR,
-			visL:       fL,
-			visR:       fR,
-			scissor0:   ps0,
-			scissor1:   ps1,
-			innerStart: innerStart,
-			innerEnd:   innerEnd,
+			gridIdx:  ci,
+			tex0:     max(0, content0-1),
+			tex1:     min(srcDim, content1+1),
+			dstL:     fL,
+			dstR:     fR,
+			scissor0: ps0,
+			scissor1: ps1,
 		}
 		if axisAligned {
 			if innerStart {
-				kL := math.Floor(fL + 0.5)
-				span.dstL = kL
-				span.scissor0 = max(ps0, clampScissorBound(kL, ps0, ps1))
+				span.dstL, span.scissor0 = quantizeInnerStart(fL, dstOrigin, dstEnd, ps0, ps1)
 			}
 			if innerEnd {
-				kR := math.Floor(fR + 0.5)
-				span.dstR = kR
-				span.scissor1 = min(ps1, clampScissorBound(kR, ps0, ps1))
+				span.dstR, span.scissor1 = quantizeInnerEnd(fR, dstOrigin, dstEnd, ps0, ps1)
 			}
 			if !(span.dstR > span.dstL) || span.scissor1 <= span.scissor0 {
 				continue
 			}
-			if fL-1 >= float64(span.scissor1) || fR+1 <= float64(span.scissor0) {
+			if span.dstL-1 >= float64(span.scissor1) || span.dstR+1 <= float64(span.scissor0) {
 				continue
 			}
 		}
@@ -350,118 +345,57 @@ func planTileAxisSpans(srcDim, step int, s0, s1, dstOrigin, dstLen float64, ps0,
 func appendTilePlans(plans []tileDrawPlan, grid tileGridSpec, xSpans, ySpans []tileSpan, axisAligned bool) []tileDrawPlan {
 	for _, ys := range ySpans {
 		for _, xs := range xSpans {
+			scissor := grid.ps
 			if axisAligned {
 				scW := uint32(xs.scissor1 - xs.scissor0)
 				scH := uint32(ys.scissor1 - ys.scissor0)
 				if scW == 0 || scH == 0 {
 					continue
 				}
-				plans = append(plans, tileDrawPlan{
-					tileIndex:   ys.gridIdx*grid.cols + xs.gridIdx,
-					cx:          xs.gridIdx,
-					cy:          ys.gridIdx,
-					texX0:       xs.tex0,
-					texY0:       ys.tex0,
-					texW:        xs.tex1 - xs.tex0,
-					texH:        ys.tex1 - ys.tex0,
-					contentX0:   xs.content0,
-					contentX1:   xs.content1,
-					contentY0:   ys.content0,
-					contentY1:   ys.content1,
-					dstL:        xs.dstL,
-					dstR:        xs.dstR,
-					dstT:        ys.dstL,
-					dstB:        ys.dstR,
-					innerLeft:   xs.innerStart,
-					innerRight:  xs.innerEnd,
-					innerTop:    ys.innerStart,
-					innerBottom: ys.innerEnd,
-					scissor:     [4]uint32{uint32(xs.scissor0), uint32(ys.scissor0), scW, scH},
-				})
-				continue
+				scissor = [4]uint32{uint32(xs.scissor0), uint32(ys.scissor0), scW, scH}
 			}
 			plans = append(plans, tileDrawPlan{
-				tileIndex:   ys.gridIdx*grid.cols + xs.gridIdx,
-				cx:          xs.gridIdx,
-				cy:          ys.gridIdx,
-				texX0:       xs.tex0,
-				texY0:       ys.tex0,
-				texW:        xs.tex1 - xs.tex0,
-				texH:        ys.tex1 - ys.tex0,
-				contentX0:   xs.content0,
-				contentX1:   xs.content1,
-				contentY0:   xs.content0,
-				contentY1:   ys.content1,
-				dstL:        xs.dstL,
-				dstR:        xs.dstR,
-				dstT:        ys.dstL,
-				dstB:        ys.dstR,
-				innerLeft:   xs.innerStart,
-				innerRight:  xs.innerEnd,
-				innerTop:    ys.innerStart,
-				innerBottom: ys.innerEnd,
-				scissor:     grid.ps,
+				tileIndex: ys.gridIdx*grid.cols + xs.gridIdx,
+				texX0:     xs.tex0,
+				texY0:     ys.tex0,
+				texW:      xs.tex1 - xs.tex0,
+				texH:      ys.tex1 - ys.tex0,
+				dstL:      xs.dstL,
+				dstR:      xs.dstR,
+				dstT:      ys.dstL,
+				dstB:      ys.dstR,
+				scissor:   scissor,
 			})
 		}
 	}
 	return plans
 }
 
-// applyTiledRadii assigns each non-zero corner radius to its matching outer
-// corner tile when it fits wholly inside that tile; otherwise it returns
-// crossTile=true so callers switch to a single whole-image clipMaskGPU.
-func applyTiledRadii(plans []tileDrawPlan, nr [4]float32) (crossTile bool) {
-	if nr == [4]float32{} {
-		return false
-	}
-	var assigned [4]bool
-	for i := range plans {
-		p := &plans[i]
-		tw, th := p.dstR-p.dstL, p.dstB-p.dstT
-		cornerMask := [4]bool{
-			!p.innerLeft && !p.innerTop,
-			!p.innerRight && !p.innerTop,
-			!p.innerRight && !p.innerBottom,
-			!p.innerLeft && !p.innerBottom,
-		}
-		for c := range 4 {
-			if nr[c] > 0 && cornerMask[c] {
-				if float64(nr[c]) > tw || float64(nr[c]) > th {
-					return true
-				}
-				p.radii[c] = nr[c]
-				assigned[c] = true
-			}
-		}
-	}
-	for c := range 4 {
-		if nr[c] > 0 && !assigned[c] {
-			return true
-		}
-	}
-	return false
-}
-
-func tileClampAxisUV(s0, s1 float64, tex0, tex1, content0, content1 int, innerStart, innerEnd, nearest bool) (float32, float32) {
+// tileClampAxisUV maps the global valid sample interval into a tile's local
+// texture coordinates. Outer edges retain the SrcRect half-texel clamp while
+// internal seams automatically open to the real 1 px gutter texel center.
+func tileClampAxisUV(s0, s1 float64, tex0, tex1 int, nearest bool) (float32, float32) {
 	texW := float64(tex1 - tex0)
-	localS0 := max(s0, float64(tex0)) - float64(tex0)
-	localS1 := min(s1, float64(tex1)) - float64(tex0)
-	baseMin, baseMax := clampAxisUV(localS0, localS1, texW, nearest)
 	if nearest {
-		return baseMin, baseMax
+		localS0 := max(s0, float64(tex0)) - float64(tex0)
+		localS1 := min(s1, float64(tex1)) - float64(tex0)
+		return clampAxisUV(localS0, localS1, texW, true)
 	}
-	minU, maxU := float64(baseMin), float64(baseMax)
-	if innerStart {
-		minU = (max(s0+0.5, float64(content0)-0.5) - float64(tex0)) / texW
+	tMin := float64(tex0) + 0.5
+	tMax := float64(tex1) - 0.5
+	if s1-s0 <= 1 {
+		gMid := min(max((s0+s1)*0.5, tMin), tMax)
+		u := float32((gMid - float64(tex0)) / texW)
+		return u, u
 	}
-	if innerEnd {
-		maxU = (min(s1-0.5, float64(content1)+0.5) - float64(tex0)) / texW
+	gMin := max(s0+0.5, tMin)
+	gMax := min(s1-0.5, tMax)
+	if gMax < gMin {
+		gMid := min(max((gMin+gMax)*0.5, tMin), tMax)
+		u := float32((gMid - float64(tex0)) / texW)
+		return u, u
 	}
-	if maxU < minU {
-		mid := float32((minU + maxU) * 0.5)
-		return mid, mid
-	}
-	return float32(minU), float32(maxU)
+	return float32((gMin - float64(tex0)) / texW), float32((gMax - float64(tex0)) / texW)
 }
 
 func affineBoxAndSlack(rect [4]float32, m [4]float32) (box clipBox, extraSlack float64, barrier, ok bool) {
@@ -499,76 +433,77 @@ func affineBoxAndSlack(rect [4]float32, m [4]float32) (box clipBox, extraSlack f
 	return box, extraSlack, false, true
 }
 
-func encodeTileInstance(img *scene.Image, grid tileGridSpec, p *tileDrawPlan, crossTileRadii bool) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
-	dstL, dstR, dstT, dstB := p.dstL, p.dstR, p.dstT, p.dstB
-	radii := p.radii
-	if crossTileRadii {
-		// Expand outer edges by 1 px so the whole-image clipMaskGPU owns the
-		// single AA contour without double-darkening outer edges.
-		radii = [4]float32{}
-		if !p.innerLeft {
-			dstL -= 1
-		}
-		if !p.innerRight {
-			dstR += 1
-		}
-		if !p.innerTop {
-			dstT -= 1
-		}
-		if !p.innerBottom {
-			dstB += 1
-		}
-	}
-	rect := [4]float32{float32(dstL), float32(dstT), float32(dstR - dstL), float32(dstB - dstT)}
-	if img.HasAffine {
-		m := img.Affine
-		ox := float64(dstL) - grid.dstX
-		oy := float64(dstT) - grid.dstY
-		rect[0] = float32(grid.dstX + float64(m[0])*ox + float64(m[1])*oy)
-		rect[1] = float32(grid.dstY + float64(m[2])*ox + float64(m[3])*oy)
-	}
+func encodeTileInstance(img *scene.Image, grid tileGridSpec, p *tileDrawPlan, nr [4]float32) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
 	texW, texH := float64(p.texW), float64(p.texH)
-	invDstW := (grid.sx1 - grid.sx0) / grid.dstW
-	invDstH := (grid.sy1 - grid.sy0) / grid.dstH
-	u0 := (grid.sx0 + (dstL-grid.dstX)*invDstW - float64(p.texX0)) / texW
-	u1 := (grid.sx0 + (dstR-grid.dstX)*invDstW - float64(p.texX0)) / texW
-	v0 := (grid.sy0 + (dstT-grid.dstY)*invDstH - float64(p.texY0)) / texH
-	v1 := (grid.sy0 + (dstB-grid.dstY)*invDstH - float64(p.texY0)) / texH
 	nearest := img.Filter == scene.FilterNearest
-	cMinU, cMaxU := tileClampAxisUV(grid.sx0, grid.sx1, p.texX0, p.texX0+p.texW, p.contentX0, p.contentX1, p.innerLeft, p.innerRight, nearest)
-	cMinV, cMaxV := tileClampAxisUV(grid.sy0, grid.sy1, p.texY0, p.texY0+p.texH, p.contentY0, p.contentY1, p.innerTop, p.innerBottom, nearest)
+	cMinU, cMaxU := tileClampAxisUV(grid.sx0, grid.sx1, p.texX0, p.texX0+p.texW, nearest)
+	cMinV, cMaxV := tileClampAxisUV(grid.sy0, grid.sy1, p.texY0, p.texY0+p.texH, nearest)
 	var nearestF float32
 	if nearest {
 		nearestF = 1
 	}
 	if !img.HasAffine {
-		if !scene.ImageRectSafe(scene.Rect{X: rect[0], Y: rect[1], W: rect[2], H: rect[3]}) {
+		tileRect := [4]float32{float32(p.dstL), float32(p.dstT), float32(p.dstR - p.dstL), float32(p.dstB - p.dstT)}
+		if !scene.ImageRectSafe(scene.Rect{X: tileRect[0], Y: tileRect[1], W: tileRect[2], H: tileRect[3]}) ||
+			(!disableBatching && rectHasNaN(tileRect)) {
 			return inst, batchBox, clipBoxMask, 0, false, false
 		}
-		if !disableBatching && rectHasNaN(rect) {
-			return inst, batchBox, clipBoxMask, 0, false, false
+		rect := tileRect
+		var u0, u1, v0, v1 float64
+		if nr != [4]float32{} {
+			// Pass the whole image rect and normalized radii directly so native
+			// fs_image sd_round_rect4 owns the exact contour without adding any
+			// clipMaskGPU (safe even at scene.MaxClipMaskDepth=32). Tile p.scissor
+			// restricts rasterization to this tile's exact integer pixel bounds.
+			rect = [4]float32{float32(grid.dstX), float32(grid.dstY), float32(grid.dstW), float32(grid.dstH)}
+			u0 = (grid.sx0 - float64(p.texX0)) / texW
+			u1 = (grid.sx1 - float64(p.texX0)) / texW
+			v0 = (grid.sy0 - float64(p.texY0)) / texH
+			v1 = (grid.sy1 - float64(p.texY0)) / texH
+		} else {
+			invDstW := (grid.sx1 - grid.sx0) / grid.dstW
+			invDstH := (grid.sy1 - grid.sy0) / grid.dstH
+			u0 = (grid.sx0 + (p.dstL-grid.dstX)*invDstW - float64(p.texX0)) / texW
+			u1 = (grid.sx0 + (p.dstR-grid.dstX)*invDstW - float64(p.texX0)) / texW
+			v0 = (grid.sy0 + (p.dstT-grid.dstY)*invDstH - float64(p.texY0)) / texH
+			v1 = (grid.sy0 + (p.dstB-grid.dstY)*invDstH - float64(p.texY0)) / texH
 		}
 		x0, y0, x1, y1, rBarrier := rectBoundsAndBarrier(rect)
 		inst = imageInstance{
 			rect:    rect,
-			radii:   radii,
+			radii:   nr,
 			params:  [4]float32{min(img.Opacity, 1), -1, nearestF, 0},
 			srcUV:   [4]float32{float32(u0), float32(v0), float32(u1), float32(v1)},
 			clampUV: [4]float32{cMinU, cMinV, cMaxU, cMaxV},
 			xform:   [4]float32{1, 0, 0, 1},
 		}
-		return inst, clipBox{x0, y0, x1, y1}, rectBox(rect[0], rect[1], rect[2], rect[3], 1), 0, rBarrier, true
+		return inst, clipBox{x0, y0, x1, y1}, rectBox(tileRect[0], tileRect[1], tileRect[2], tileRect[3], 1), 0, rBarrier, true
 	}
-	box, extra, aBarrier, valid := affineBoxAndSlack(rect, img.Affine)
+	m := img.Affine
+	ox := p.dstL - grid.dstX
+	oy := p.dstT - grid.dstY
+	rect := [4]float32{
+		float32(grid.dstX + float64(m[0])*ox + float64(m[1])*oy),
+		float32(grid.dstY + float64(m[2])*ox + float64(m[3])*oy),
+		float32(p.dstR - p.dstL),
+		float32(p.dstB - p.dstT),
+	}
+	box, extra, aBarrier, valid := affineBoxAndSlack(rect, m)
 	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
 	}
+	invDstW := (grid.sx1 - grid.sx0) / grid.dstW
+	invDstH := (grid.sy1 - grid.sy0) / grid.dstH
+	u0 := (grid.sx0 + (p.dstL-grid.dstX)*invDstW - float64(p.texX0)) / texW
+	u1 := (grid.sx0 + (p.dstR-grid.dstX)*invDstW - float64(p.texX0)) / texW
+	v0 := (grid.sy0 + (p.dstT-grid.dstY)*invDstH - float64(p.texY0)) / texH
+	v1 := (grid.sy0 + (p.dstB-grid.dstY)*invDstH - float64(p.texY0)) / texH
 	inst = imageInstance{
 		rect:    rect,
 		params:  [4]float32{min(img.Opacity, 1), -1, nearestF, 1},
 		srcUV:   [4]float32{float32(u0), float32(v0), float32(u1), float32(v1)},
 		clampUV: [4]float32{cMinU, cMinV, cMaxU, cMaxV},
-		xform:   img.Affine,
+		xform:   m,
 	}
 	return inst, box, box, extra, aBarrier, true
 }
@@ -642,24 +577,19 @@ func (c *Context) buildTiledImageCmd(t *drawTarget, img *scene.Image, srcW, srcH
 		return nil
 	}
 	var nr [4]float32
-	crossTileRadii := false
 	if !img.HasAffine {
 		nr = scene.NormalizeRadii(b, img.Radii)
-		crossTileRadii = applyTiledRadii(plans, nr)
 	}
 	ti, reusable, err := c.selectTiledSet(img, grid, cached, len(plans))
 	if err != nil {
 		return err
 	}
-	emitErr := c.emitTiledPlans(t, img, grid, ti, reusable, cached != nil, plans, nr, crossTileRadii, width, height)
-	if emitErr != nil {
-		if cached == nil && len(ti.tiles) == 0 {
-			c.unlinkTiled(ti)
-		}
-		return emitErr
-	}
+	emitErr := c.emitTiledPlans(t, img, grid, ti, reusable, cached != nil, plans, nr, width, height)
 	if cached == nil && len(ti.tiles) == 0 {
 		c.unlinkTiled(ti)
+	}
+	if emitErr != nil {
+		return emitErr
 	}
 	if reusable != nil {
 		c.evictTiled(reusable)
@@ -728,50 +658,18 @@ func (c *Context) resolveTile(active, reusable *tiledImage, cachedOnly bool, img
 	return e, nil
 }
 
-func (c *Context) appendCrossTileClipMask(parentIdx int32, rect [4]float32, radii [4]float32) (float32, error) {
-	depth := 0
-	for p := parentIdx; p >= 0; p = int32(c.clipMasks[p].meta[0]) {
-		depth++
-	}
-	if depth >= scene.MaxClipMaskDepth {
-		return 0, sceneContentErr(fmt.Errorf("gpu: tiled rounded image exceeds max clip mask depth %d", scene.MaxClipMaskDepth))
-	}
-	idx := int32(len(c.clipMasks))
-	c.clipMasks = append(c.clipMasks, clipMaskGPU{
-		rect:  rect,
-		radii: radii,
-		meta:  [4]float32{float32(parentIdx), 0, 0, 0},
-	})
-	return float32(idx), nil
-}
-
-func (c *Context) emitTiledPlans(t *drawTarget, img *scene.Image, grid tileGridSpec, active, reusable *tiledImage, cachedOnly bool, plans []tileDrawPlan, nr [4]float32, crossTileRadii bool, width, height int) error {
-	wholeMaskRect := [4]float32{float32(grid.dstX), float32(grid.dstY), float32(grid.dstW), float32(grid.dstH)}
-	lastParent := int32(-2)
-	var lastMaskIdx float32
+func (c *Context) emitTiledPlans(t *drawTarget, img *scene.Image, grid tileGridSpec, active, reusable *tiledImage, cachedOnly bool, plans []tileDrawPlan, nr [4]float32, width, height int) error {
 	curUnbatchedScissor := t.physScissor
 	scissorChanged := false
 	for i := range plans {
 		p := &plans[i]
-		inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeTileInstance(img, grid, p, crossTileRadii)
+		inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeTileInstance(img, grid, p, nr)
 		if !ok {
 			continue
 		}
 		clipIndex, shown := c.clipForBatch(t, clipBoxForMask, extraSlack, barrier, width, height)
 		if !shown {
 			continue
-		}
-		if crossTileRadii {
-			parentIdx := int32(clipIndex)
-			if parentIdx != lastParent {
-				var err error
-				lastMaskIdx, err = c.appendCrossTileClipMask(parentIdx, wholeMaskRect, nr)
-				if err != nil {
-					return err
-				}
-				lastParent = parentIdx
-			}
-			clipIndex = lastMaskIdx
 		}
 		e, err := c.resolveTile(active, reusable, cachedOnly, img, p)
 		if err != nil {

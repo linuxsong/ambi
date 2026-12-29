@@ -8,88 +8,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/scene"
 )
-
-// renderWholeImageClipMaskRef renders img as one un-tiled texture with zero
-// instance radii, outer edges expanded by 1 px (srcUV shifted in lockstep,
-// clampUV unchanged), and the rounded contour applied by a single clipMaskGPU.
-// This matches the exact shader path used by the cross-tile rounded slow path.
-func renderWholeImageClipMaskRef(t *testing.T, c *Context, targetW, targetH int, bg scene.Color, img scene.Image) *image.RGBA {
-	t.Helper()
-	var sc scene.Scene
-	sc.Reset(targetW, targetH, bg)
-	sc.PushRoundedClip(img.Bounds, img.Radii)
-	noRadii := img
-	noRadii.Radii = [4]float32{}
-	sc.AddImage(noRadii)
-	sc.PopClip()
-	if err := c.prepare(&sc, nil, targetW, targetH, webgpu.TextureFormatRGBA8Unorm); err != nil {
-		t.Fatal(err)
-	}
-	if len(c.imageData) != 1 || len(c.clipMasks) != 1 {
-		t.Fatalf("expected 1 image instance and 1 clip mask, got %d and %d", len(c.imageData), len(c.clipMasks))
-	}
-	inst := &c.imageData[0]
-	b := img.Bounds
-	sw, sh := float64(img.Src.Rect.Dx()), float64(img.Src.Rect.Dy())
-	u0, v0 := -1.0/float64(b.W), -1.0/float64(b.H)
-	u1, v1 := 1.0+1.0/float64(b.W), 1.0+1.0/float64(b.H)
-	inst.rect = [4]float32{b.X - 1, b.Y - 1, b.W + 2, b.H + 2}
-	inst.srcUV = [4]float32{float32(u0), float32(v0), float32(u1), float32(v1)}
-	inst.clampUV = [4]float32{float32(0.5 / sw), float32(0.5 / sh), float32((sw - 0.5) / sw), float32((sh - 0.5) / sh)}
-	s := c.activeSlot()
-	c.draw.WriteBuffer(s.images.buffer, 0, bytesOf(c.imageData))
-	if c.batch.active {
-		if c.batch.usedSorted[batchImage] {
-			c.batch.sortedImageData[0] = *inst
-			c.draw.WriteBuffer(s.images.buffer, 0, bytesOf(c.batch.sortedImageData))
-		}
-		// Match cross-tile rounded slow path: no hard scissor at Bounds edges,
-		// so clipMaskGPU owns the entire 4-tap RGSS contour including the bottom seam.
-		for i := range c.batch.drawBatches {
-			c.batch.drawBatches[i].scissor = [4]uint32{0, 0, uint32(targetW), uint32(targetH)}
-		}
-	}
-	size := webgpu.Extent3D{Width: uint32(targetW), Height: uint32(targetH), DepthOrArrayLayers: 1}
-	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
-		Label: "ref_offscreen", Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
-		Size: size, Format: webgpu.TextureFormatRGBA8Unorm,
-	})
-	defer c.draw.ReleaseTexture(tex)
-	view := c.draw.CreateTextureView(tex)
-	defer c.draw.ReleaseTextureView(view)
-	stride := readbackStride(targetW)
-	bufSize := uint64(stride * targetH)
-	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
-		Label: "ref_readback", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: bufSize,
-	})
-	defer c.draw.ReleaseBuffer(buf)
-	enc := c.draw.CreateCommandEncoder()
-	defer c.draw.ReleaseCommandEncoder(enc)
-	if err := c.encode(enc, view, webgpu.TextureFormatRGBA8Unorm, targetW, targetH, &sc); err != nil {
-		t.Fatal(err)
-	}
-	c.draw.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(targetH)}, Buffer: buf}, size)
-	if err := c.submit(enc); err != nil {
-		t.Fatal(err)
-	}
-	var out *image.RGBA
-	var mapErr error
-	c.draw.MapRead(buf, 0, bufSize, func(data []byte, err error) {
-		if err != nil {
-			mapErr = err
-			return
-		}
-		out, mapErr = copyReadbackRGBA(data, targetW, targetH, stride, webgpu.TextureFormatRGBA8Unorm)
-	})
-	if mapErr != nil {
-		t.Fatal(mapErr)
-	}
-	return out
-}
 
 func imageDiffMetrics(a, b *image.RGBA) (rmse float64, maxDiff uint8, worstX, worstY int) {
 	bounds := a.Bounds()
@@ -146,6 +66,7 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 
 	opaqueSrc := makeRichGradientImage(600, 320, false)
 	alphaSrc := makeRichGradientImage(600, 320, true)
+	bg := scene.Color{R: 0.12, G: 0.28, B: 0.55, A: 1}
 
 	cases := []struct {
 		name         string
@@ -153,9 +74,9 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 		targetW      int
 		targetH      int
 		img          scene.Image
-		useClipRef   bool
 		maxRMSE      float64
 		maxPixelDiff uint8
+		unbatched    bool
 	}{
 		{
 			name:    "opaque_fractional_scale_translate_max256",
@@ -237,7 +158,40 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 				Opacity: 0.85,
 				Filter:  scene.FilterLinear,
 			},
-			useClipRef:   true,
+			maxRMSE:      0.5,
+			maxPixelDiff: 1,
+		},
+		{
+			name:    "cross_tile_large_radii_subrect_max256",
+			maxTex:  256,
+			targetW: 480,
+			targetH: 280,
+			img: scene.Image{
+				Bounds:  scene.Rect{X: 10.5, Y: 8.5, W: 360, H: 220},
+				SrcRect: scene.Rect{X: 60.5, Y: 30.25, W: 480.5, H: 260.5},
+				Src:     opaqueSrc,
+				Key:     108,
+				Version: 1,
+				Radii:   scene.UniformRadii(95),
+				Opacity: 0.9,
+				Filter:  scene.FilterLinear,
+			},
+			maxRMSE:      0.5,
+			maxPixelDiff: 1,
+		},
+		{
+			name:    "small_width_outer_aa_max256",
+			maxTex:  256,
+			targetW: 16,
+			targetH: 16,
+			img: scene.Image{
+				Bounds:  scene.Rect{X: 0.2, Y: 1, W: 0.4, H: 10},
+				Src:     opaqueSrc,
+				Key:     107,
+				Version: 1,
+				Opacity: 1,
+				Filter:  scene.FilterLinear,
+			},
 			maxRMSE:      0.5,
 			maxPixelDiff: 1,
 		},
@@ -256,26 +210,21 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 			},
 			maxRMSE:      0.5,
 			maxPixelDiff: 1,
+			unbatched:    true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "unbatched_seamless_max256" {
+			if tc.unbatched {
 				old := disableBatching
 				disableBatching = true
 				t.Cleanup(func() { disableBatching = old })
 			}
-			bg := scene.Color{R: 0.12, G: 0.28, B: 0.55, A: 1}
-			var refOut *image.RGBA
-			if tc.useClipRef {
-				refOut = renderWholeImageClipMaskRef(t, refCtx, tc.targetW, tc.targetH, bg, tc.img)
-			} else {
-				var refSc scene.Scene
-				refSc.Reset(tc.targetW, tc.targetH, bg)
-				refSc.AddImage(tc.img)
-				refOut = render(t, refCtx, &refSc, nil)
-			}
+			var refSc scene.Scene
+			refSc.Reset(tc.targetW, tc.targetH, bg)
+			refSc.AddImage(tc.img)
+			refOut := render(t, refCtx, &refSc, nil)
 
 			tiledCtx.cache.maxTexDim = tc.maxTex
 			var tiledSc scene.Scene
@@ -285,8 +234,12 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 			tiledOut := render(t, tiledCtx, &tiledSc, nil)
 			after := tiledCtx.Stats()
 
-			if after.ImageUploads-before.ImageUploads <= 1 {
-				t.Fatalf("expected multi-tile upload, got %d", after.ImageUploads-before.ImageUploads)
+			wantMinTiles := uint64(2)
+			if tc.name == "small_width_outer_aa_max256" {
+				wantMinTiles = 1
+			}
+			if after.ImageUploads-before.ImageUploads < wantMinTiles {
+				t.Fatalf("expected >= %d tile uploads, got %d", wantMinTiles, after.ImageUploads-before.ImageUploads)
 			}
 			rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
 			t.Logf("%s: tiles=%d rmse=%.4f maxDiff=%d at (%d,%d) ref=%v got=%v",
@@ -298,6 +251,93 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify 32-deep rounded clip chain + cross-tile rounded tiled image renders
+	// identically to the single-texture reference without hitting MaxClipMaskDepth.
+	t.Run("max_clip_depth_32_with_cross_tile_radii", func(t *testing.T) {
+		build := func() *scene.Scene {
+			var sc scene.Scene
+			sc.Reset(640, 360, bg)
+			for i := range scene.MaxClipMaskDepth {
+				sc.PushRoundedClip(scene.Rect{X: 16, Y: 12, W: 320, H: 220}, scene.UniformRadii(float32(40+i%3)))
+			}
+			sc.AddImage(scene.Image{
+				Bounds:  scene.Rect{X: 16.5, Y: 12.5, W: 320, H: 220},
+				Src:     alphaSrc,
+				Key:     109,
+				Version: 1,
+				Radii:   scene.UniformRadii(105),
+				Opacity: 0.9,
+				Filter:  scene.FilterLinear,
+			})
+			for range scene.MaxClipMaskDepth {
+				sc.PopClip()
+			}
+			return &sc
+		}
+		oldSkip := disableClipSkip
+		disableClipSkip = true
+		t.Cleanup(func() { disableClipSkip = oldSkip })
+		refOut := render(t, refCtx, build(), nil)
+		tiledCtx.cache.maxTexDim = 256
+		tiledOut := render(t, tiledCtx, build(), nil)
+		if len(tiledCtx.clipMasks) != scene.MaxClipMaskDepth {
+			t.Fatalf("clipMasks=%d, want %d", len(tiledCtx.clipMasks), scene.MaxClipMaskDepth)
+		}
+		rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
+		t.Logf("max_clip_depth_32_with_cross_tile_radii: rmse=%.4f maxDiff=%d at (%d,%d)", rmse, maxDiff, wx, wy)
+		if rmse > 0.5 || maxDiff > 1 {
+			t.Fatalf("mismatch: rmse=%.4f maxDiff=%d at (%d,%d)", rmse, maxDiff, wx, wy)
+		}
+	})
+
+	// Multi-row linear affine image catches axis-swap bugs (e.g. contentY0 vs contentX0).
+	// Seam hard-cut AA is Phase 3 (D4700), so compare pixels well inside each tile.
+	t.Run("multirow_affine_linear_interior_max256", func(t *testing.T) {
+		affSrc := makeRichGradientImage(600, 300, false)
+		img := scene.Image{
+			Bounds:    scene.Rect{X: 220, Y: 40, W: 360, H: 180},
+			Src:       affSrc,
+			Key:       110,
+			Version:   1,
+			Affine:    [4]float32{0.8, -0.6, 0.6, 0.8},
+			HasAffine: true,
+			Opacity:   1,
+			Filter:    scene.FilterLinear,
+		}
+		var refSc scene.Scene
+		refSc.Reset(640, 500, bg)
+		refSc.AddImage(img)
+		refOut := render(t, refCtx, &refSc, nil)
+
+		tiledCtx.cache.maxTexDim = 256
+		var tiledSc scene.Scene
+		tiledSc.Reset(640, 500, bg)
+		tiledSc.AddImage(img)
+		tiledOut := render(t, tiledCtx, &tiledSc, nil)
+
+		// Sample interior points inside every tile row/col away from diagonal seams.
+		step := 254.0
+		sxScale := img.Bounds.W / float32(affSrc.Rect.Dx())
+		syScale := img.Bounds.H / float32(affSrc.Rect.Dy())
+		m := img.Affine
+		for _, sy := range []float64{60, 275} {
+			for _, sx := range []float64{60, 380, 550} {
+				if sx >= step-10 && sx <= step+10 {
+					continue
+				}
+				lx := float64(sxScale) * sx
+				ly := float64(syScale) * sy
+				px := int(math.Floor(float64(img.Bounds.X) + float64(m[0])*lx + float64(m[1])*ly))
+				py := int(math.Floor(float64(img.Bounds.Y) + float64(m[2])*lx + float64(m[3])*ly))
+				r := refOut.RGBAAt(px, py)
+				g := tiledOut.RGBAAt(px, py)
+				if !near(r, g, 1) {
+					t.Fatalf("affine interior src(%v,%v)->dst(%d,%d): ref=%v got=%v", sx, sy, px, py, r, g)
+				}
+			}
+		}
+	})
 
 	// Verify 4096 device limit automatically tiles an 8200x64 banner seamlessly.
 	t.Run("banner_8200_at_max4096", func(t *testing.T) {
@@ -312,7 +352,6 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 		if uploads != 5 { // tileCap=min(4096,2048)=2048, step=2046, ceil(8200/2046)=5
 			t.Fatalf("8200x64 @ max4096 uploaded %d tiles, want 5", uploads)
 		}
-		// Spot-check exact texels across all tile seams using nearest sampling.
 		for _, tx := range []int{10, 255, 256, 511, 512, 767, 768, 1000} {
 			sx := int((float64(tx) + 0.5) / 1024.0 * 8200.0)
 			want := banner.RGBAAt(sx, 32)

@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -53,41 +54,73 @@ func TestValidateSourceImageBudgetsAndOverflow(t *testing.T) {
 	const wasmMax = int64(128 << 20)
 
 	cases := []struct {
-		name     string
-		src      *image.RGBA
-		maxBytes int64
-		wantErr  bool
+		name      string
+		src       *image.RGBA
+		maxBytes  int64
+		wantErr   bool
+		wantSub   string
+		wantEmpty bool
 	}{
-		{name: "empty_zero", src: &image.RGBA{Rect: image.Rect(0, 0, 0, 10)}, maxBytes: desktopMax, wantErr: false},
-		{name: "desktop_max_dim_thin", src: image.NewRGBA(image.Rect(0, 0, maxSourceImageDim, 1)), maxBytes: desktopMax, wantErr: false},
-		{name: "over_max_dim_width", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim+1, 1), Stride: (maxSourceImageDim + 1) * 4}, maxBytes: desktopMax, wantErr: true},
-		{name: "over_max_dim_height", src: &image.RGBA{Rect: image.Rect(0, 0, 1, maxSourceImageDim+1), Stride: 4}, maxBytes: desktopMax, wantErr: true},
-		{name: "desktop_256mib_over_by_one_row", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, 2049), Stride: maxSourceImageDim * 4}, maxBytes: desktopMax, wantErr: true},
-		{name: "wasm_128mib_over_by_one_row", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, 1025), Stride: maxSourceImageDim * 4}, maxBytes: wasmMax, wantErr: true},
-		{name: "32767x32767_int64_no_wrap", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, maxSourceImageDim), Stride: maxSourceImageDim * 4}, maxBytes: desktopMax, wantErr: true},
-		{name: "hostile_stride_overflow", src: &image.RGBA{Rect: image.Rect(0, 0, 2, 2), Stride: math.MaxInt, Pix: make([]byte, 16)}, maxBytes: desktopMax, wantErr: true},
-		{name: "short_stride", src: &image.RGBA{Rect: image.Rect(0, 0, 4, 2), Stride: 8, Pix: make([]byte, 64)}, maxBytes: desktopMax, wantErr: true},
-		{name: "truncated_pix", src: &image.RGBA{Rect: image.Rect(0, 0, 4, 2), Stride: 16, Pix: make([]byte, 20)}, maxBytes: desktopMax, wantErr: true},
-		{name: "subimage_valid", src: image.NewRGBA(image.Rect(0, 0, 8, 8)).SubImage(image.Rect(2, 2, 6, 6)).(*image.RGBA), maxBytes: desktopMax, wantErr: false},
+		{name: "empty_zero", src: &image.RGBA{Rect: image.Rect(0, 0, 0, 10)}, maxBytes: desktopMax, wantEmpty: true},
+		{name: "reversed_extreme_rect_empty", src: &image.RGBA{Rect: image.Rectangle{Min: image.Pt(math.MaxInt, 0), Max: image.Pt(math.MinInt, 10)}}, maxBytes: desktopMax, wantEmpty: true},
+		{name: "forward_extreme_rect_no_wrap", src: &image.RGBA{Rect: image.Rectangle{Min: image.Pt(math.MinInt, 0), Max: image.Pt(math.MaxInt, 1)}}, maxBytes: desktopMax, wantErr: true, wantSub: "larger than"},
+		{name: "desktop_max_dim_thin", src: image.NewRGBA(image.Rect(0, 0, maxSourceImageDim, 1)), maxBytes: desktopMax},
+		{name: "over_max_dim_width", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim+1, 1), Stride: (maxSourceImageDim + 1) * 4}, maxBytes: desktopMax, wantErr: true, wantSub: "pixels per side"},
+		{name: "over_max_dim_height", src: &image.RGBA{Rect: image.Rect(0, 0, 1, maxSourceImageDim+1), Stride: 4}, maxBytes: desktopMax, wantErr: true, wantSub: "pixels per side"},
+		{name: "desktop_256mib_over_by_one_row", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, 2049), Stride: maxSourceImageDim * 4}, maxBytes: desktopMax, wantErr: true, wantSub: "byte limit"},
+		{name: "wasm_128mib_over_by_one_row", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, 1025), Stride: maxSourceImageDim * 4}, maxBytes: wasmMax, wantErr: true, wantSub: "byte limit"},
+		{name: "32767x32767_int64_no_wrap", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, maxSourceImageDim), Stride: maxSourceImageDim * 4}, maxBytes: desktopMax, wantErr: true, wantSub: "byte limit"},
+		{name: "hostile_stride_overflow", src: &image.RGBA{Rect: image.Rect(0, 0, 2, 2), Stride: math.MaxInt, Pix: make([]byte, 16)}, maxBytes: desktopMax, wantErr: true, wantSub: "malformed"},
+		{name: "short_stride", src: &image.RGBA{Rect: image.Rect(0, 0, 4, 2), Stride: 8, Pix: make([]byte, 64)}, maxBytes: desktopMax, wantErr: true, wantSub: "malformed"},
+		{name: "truncated_pix", src: &image.RGBA{Rect: image.Rect(0, 0, 4, 2), Stride: 16, Pix: make([]byte, 20)}, maxBytes: desktopMax, wantErr: true, wantSub: "malformed"},
+		{name: "subimage_valid", src: image.NewRGBA(image.Rect(0, 0, 8, 8)).SubImage(image.Rect(2, 2, 6, 6)).(*image.RGBA), maxBytes: desktopMax},
+		// Exact platform maxSourceImageBytes passes budget check and reaches Pix length check.
+		{name: "exact_platform_budget_passes_budget_gate", src: &image.RGBA{Rect: image.Rect(0, 0, 16384, int(maxSourceImageBytes/(16384*4))), Stride: 16384 * 4}, maxBytes: maxSourceImageBytes, wantErr: true, wantSub: "malformed"},
+		{name: "platform_budget_plus_one_row_rejected", src: &image.RGBA{Rect: image.Rect(0, 0, maxSourceImageDim, int(maxSourceImageBytes/(maxSourceImageDim*4))+1), Stride: maxSourceImageDim * 4}, maxBytes: maxSourceImageBytes, wantErr: true, wantSub: "byte limit"},
+	}
+	if (^uint(0) >> 63) != 0 {
+		// On 64-bit platforms, h==1 with Stride=(1<<32)+4 would truncate uint32(Stride) to 4.
+		cases = append(cases, struct {
+			name      string
+			src       *image.RGBA
+			maxBytes  int64
+			wantErr   bool
+			wantSub   string
+			wantEmpty bool
+		}{
+			name:     "h1_stride_over_uint32_max",
+			src:      &image.RGBA{Rect: image.Rect(0, 0, 4, 1), Stride: int((int64(1) << 32) + 4), Pix: make([]byte, 16)},
+			maxBytes: desktopMax,
+			wantErr:  true,
+			wantSub:  "malformed",
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateSourceImage(1, tc.src, tc.maxBytes)
-			if tc.wantErr && !errors.Is(err, ErrSceneContent) {
-				t.Fatalf("err = %v, want ErrSceneContent", err)
+			v, err := validateSourceImage(1, tc.src, tc.maxBytes)
+			if tc.wantErr {
+				if !errors.Is(err, ErrSceneContent) {
+					t.Fatalf("err = %v, want ErrSceneContent", err)
+				}
+				if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSub)
+				}
+				return
 			}
-			if !tc.wantErr && err != nil {
+			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
+			}
+			if tc.wantEmpty && (v.w != 0 || v.h != 0) {
+				t.Fatalf("got %dx%d, want empty", v.w, v.h)
 			}
 		})
 	}
 
-	// Exact boundary acceptance without allocating 256 MiB: test RenderImage rejects
-	// 32767x32767 and >maxSourceImageBytes via ErrSceneContent with a healthy device.
+	// RenderImage rejects oversized source images via ErrSceneContent without poisoning device.
 	c, d := recordingContext(t)
 	for _, rect := range []image.Rectangle{
 		image.Rect(0, 0, maxSourceImageDim, maxSourceImageDim),
-		image.Rect(0, 0, maxSourceImageDim, 2049),
+		image.Rect(0, 0, maxSourceImageDim, int(maxSourceImageBytes/(maxSourceImageDim*4))+1),
 	} {
 		sc := imageScene(scene.Image{
 			Bounds:  scene.Rect{W: 32, H: 32},
@@ -101,6 +134,38 @@ func TestValidateSourceImageBudgetsAndOverflow(t *testing.T) {
 	}
 	if d.Fault() != nil {
 		t.Fatalf("content error poisoned device: %v", d.Fault())
+	}
+}
+
+func TestTileClampUVGlobalClosedIntervalAndQuantizeClamp(t *testing.T) {
+	// Cross-split SrcRect of width <= 1 (0.8 px straddling split 254): both tiles
+	// must clamp to the exact same global midpoint 254.0 in their own local coords.
+	u0Min, u0Max := tileClampAxisUV(253.6, 254.4, 0, 255, false)
+	u1Min, u1Max := tileClampAxisUV(253.6, 254.4, 253, 508, false)
+	g0 := float64(u0Min)*255.0 + 0.0
+	g1 := float64(u1Min)*255.0 + 253.0
+	if u0Min != u0Max || u1Min != u1Max {
+		t.Fatalf("width<=1 clamp must collapse to single point: t0=[%v,%v] t1=[%v,%v]", u0Min, u0Max, u1Min, u1Max)
+	}
+	if math.Abs(g0-254.0) > 1e-4 || math.Abs(g1-254.0) > 1e-4 {
+		t.Fatalf("cross-split global midpoints differ: t0=%v t1=%v, want 254.0", g0, g1)
+	}
+
+	// s1-s0 > 1 whose interval lies beyond a tile's texMax hits gMax < gMin branch
+	// and clamps cleanly to the tile's nearest valid texel center (254.5).
+	oMin, oMax := tileClampAxisUV(254.8, 256.2, 0, 255, false)
+	if oMin != oMax || math.Abs(float64(oMin)*255.0-254.5) > 1e-4 {
+		t.Fatalf("disjoint >1px clamp = [%v, %v] (global %v), want 254.5", oMin, oMax, float64(oMin)*255.0)
+	}
+
+	// planTileAxisSpans clamps quantized inner splits to [dstOrigin, dstOrigin+dstLen],
+	// preserving exact [0.2, 0.6] outer AA bounds when outer empty tiles are dropped.
+	spans := planTileAxisSpans(600, 254, 0, 600, 0.2, 0.4, 0, 10, true, nil)
+	if len(spans) != 1 || math.Abs(spans[0].dstL-0.2) > 1e-9 || math.Abs(spans[0].dstR-0.6) > 1e-9 {
+		t.Fatalf("small-width spans = %+v, want single span [0.2, 0.6]", spans)
+	}
+	if spans[0].scissor0 != 0 || spans[0].scissor1 != 10 {
+		t.Fatalf("small-width outer scissor = [%d, %d), want [0, 10)", spans[0].scissor0, spans[0].scissor1)
 	}
 }
 
@@ -124,7 +189,7 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 	// Oversized 1020x64 image with maxTex=256 (step=254): 5 columns (ceil(1020/254)=5).
 	wide := makeCheckerPattern(1020, 64)
 	s0 := c.Stats()
-	// Viewport shows only [0, 200) -> only tile 0 is visible and uploaded!
+	// Viewport shows only [0, 200) -> only tile 0 is visible and uploaded.
 	var vpLeft scene.Scene
 	vpLeft.Reset(200, 64, black)
 	vpLeft.AddImage(scene.Image{Bounds: scene.Rect{X: 0, Y: 0, W: 1020, H: 64}, Src: wide, Key: 10, Version: 1, Opacity: 1})
@@ -133,7 +198,6 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 	if s1.ImageUploads-s0.ImageUploads != 1 {
 		t.Fatalf("left viewport uploads = %d, want 1 visible tile", s1.ImageUploads-s0.ImageUploads)
 	}
-	// Verify tile 0 width is content 254 + 1 px right gutter = 255 <= 256.
 	ti := c.cache.tiled[10]
 	if ti == nil || len(ti.tiles) != 1 || ti.tiles[0].extent.Width != 255 {
 		t.Fatalf("unexpected tile 0 metadata: %+v", ti)
@@ -167,8 +231,7 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 		t.Fatalf("pan to middle tile: uploads=%d len=%d tile1=%+v", s2.ImageUploads-s1.ImageUploads, len(ti.tiles), ti.tiles[1])
 	}
 
-	// Shrink cache budget so only 1 tile fits: drawing tile 1 evicts tile 0 independently
-	// without evicting the tiledImage entry or tile 1.
+	// Shrink cache budget so only 1 tile fits: drawing tile 1 evicts tile 0 independently.
 	tile1Bytes := ti.tiles[1].bytes
 	c.cache.budget = tile1Bytes
 	var vpMidNoSrc scene.Scene
@@ -184,7 +247,7 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 		t.Fatalf("evicted tile with nil Src err = %v, want ErrSceneContent", err)
 	}
 
-	// Update() version 2 reuses matching tile 1 texture handle with zero extra texture creation.
+	// Update() version 2 reuses matching tile 1 texture handle.
 	c.cache.budget = imageCacheBudget
 	oldTex := ti.tiles[1].texture
 	wideV2 := makeCheckerPattern(1020, 64)
@@ -221,8 +284,6 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 }
 
 func TestTiledImagePlanInlineCapAndSlowPath(t *testing.T) {
-	// Exercise exact inline cap (16 tiles) and cap+1 (17 tiles) so both the
-	// stack fast path and slice growth slow path execute and stay within limit.
 	c, _ := recordingContextWithMaxTex(t, 256) // step=254
 	for _, tc := range []struct {
 		name      string
@@ -247,13 +308,14 @@ func TestTiledImagePlanInlineCapAndSlowPath(t *testing.T) {
 	}
 }
 
-func TestTiledImageCrossTileRadiiDepthLimit(t *testing.T) {
-	c, _ := recordingContextWithMaxTex(t, 64) // step=62 so radii=60 spans? use radii=64 > 62
+func TestTiledImageRoundedAtMaxClipDepthAndScrolledMidTile(t *testing.T) {
+	// Keep device limit >= clipMaskTexWidth (256) and lower cache.maxTexDim to 64
+	// (step=62) so radii=64 spans multiple tiles while clip mask allocation succeeds.
+	c, _ := recordingContextWithMaxTex(t, 256)
+	c.cache.maxTexDim = 64
 	src := makeCheckerPattern(600, 128)
 	var sc scene.Scene
 	sc.Reset(600, 128, black)
-	// Build a maximal 32-deep non-trivial rounded clip chain whose corners are
-	// not culled around the tiled image bounds.
 	for i := range scene.MaxClipMaskDepth {
 		sc.PushRoundedClip(scene.Rect{X: 0, Y: 0, W: 600, H: 128}, scene.UniformRadii(float32(30+i%4)))
 	}
@@ -271,16 +333,37 @@ func TestTiledImageCrossTileRadiiDepthLimit(t *testing.T) {
 	oldSkip := disableClipSkip
 	disableClipSkip = true
 	t.Cleanup(func() { disableClipSkip = oldSkip })
-	if err := c.prepare(&sc, nil, 600, 128, webgpu.TextureFormatRGBA8Unorm); !errors.Is(err, ErrSceneContent) {
-		t.Fatalf("32-deep clip + cross-tile radii err = %v, want ErrSceneContent", err)
+	prepareFrame(t, c, &sc, nil)
+	if len(c.clipMasks) != scene.MaxClipMaskDepth {
+		t.Fatalf("32-deep clip + rounded tiled image produced %d clip masks, want exactly %d", len(c.clipMasks), scene.MaxClipMaskDepth)
 	}
-	if c.cache.tiled[55] != nil {
-		t.Fatal("failed cross-tile radii left empty tiledImage entry")
+
+	// Scrolling so only a middle non-corner tile is visible still uses native
+	// fs_image radii with 0 clipMaskGPU allocations.
+	disableClipSkip = false
+	var midSc scene.Scene
+	midSc.Reset(60, 128, black)
+	midSc.AddImage(scene.Image{
+		Bounds:  scene.Rect{X: -200, Y: 0, W: 600, H: 128},
+		Src:     src,
+		Key:     56,
+		Version: 1,
+		Radii:   scene.UniformRadii(64),
+		Opacity: 1,
+	})
+	prepareFrame(t, c, &midSc, nil)
+	if len(c.clipMasks) != 0 || len(c.imageData) == 0 {
+		t.Fatalf("scrolled middle rounded tile: clipMasks=%d imageData=%d, want 0 and >0", len(c.clipMasks), len(c.imageData))
+	}
+	wantRadii := scene.NormalizeRadii(scene.Rect{X: -200, Y: 0, W: 600, H: 128}, scene.UniformRadii(64))
+	if c.imageData[0].radii != wantRadii {
+		t.Fatalf("scrolled middle tile radii = %v, want %v", c.imageData[0].radii, wantRadii)
 	}
 }
 
-func TestTiledImageCrossTileRadiiClipMaskAndUnbatched(t *testing.T) {
+func TestTiledImageRoundedNativeRadiiAndUnbatchedRestore(t *testing.T) {
 	c, _ := recordingContextWithMaxTex(t, 256)
+	c.cache.maxTexDim = 64
 	src := makeCheckerPattern(600, 128)
 	var sc scene.Scene
 	sc.Reset(600, 128, black)
@@ -289,28 +372,23 @@ func TestTiledImageCrossTileRadiiClipMaskAndUnbatched(t *testing.T) {
 		Src:     src,
 		Key:     66,
 		Version: 1,
-		Radii:   scene.UniformRadii(64), // spans corner tile (254x128) -> wait, 64 <= 128; make radius > 254? Use maxTex=64!
+		Radii:   scene.UniformRadii(64),
 		Opacity: 1,
 	})
-	// Use maxTex=64 (step=62) so Radii=64 exceeds corner tile width=62.
-	c.cache.maxTexDim = 64
 	old := disableBatching
 	disableBatching = true
 	t.Cleanup(func() { disableBatching = old })
 	prepareFrame(t, c, &sc, nil)
-	if len(c.clipMasks) != 1 {
-		t.Fatalf("cross-tile rounded image produced %d clip masks, want 1 shared mask", len(c.clipMasks))
+	if len(c.clipMasks) != 0 {
+		t.Fatalf("native rounded tiled image produced %d clip masks, want 0", len(c.clipMasks))
 	}
-	// Ensure unbatched path emitted scissor ranges and restored scissor.
-	hasScissor := false
-	for _, r := range c.ranges {
-		if r.kind == cmdScissor {
-			hasScissor = true
-			break
-		}
+	if len(c.ranges) == 0 || c.ranges[len(c.ranges)-1].kind != cmdScissor {
+		t.Fatalf("unbatched tiled draw must end by restoring scissor, got %+v", c.ranges)
 	}
-	if !hasScissor {
-		t.Fatal("unbatched tiled draw emitted no cmdScissor ranges")
+	restored := c.scissors[c.ranges[len(c.ranges)-1].start]
+	wantSc := [4]uint32{0, 0, 600, 128}
+	if restored != wantSc {
+		t.Fatalf("restored unbatched scissor = %v, want %v", restored, wantSc)
 	}
 }
 

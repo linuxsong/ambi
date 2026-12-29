@@ -1507,9 +1507,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       uploadView = dst;
     } else if (tex.format === FORMAT_RGBA32FLOAT) {
       const absOff = data.byteOffset + lOff;
-      if (effBpr === tightRow && (absOff & 3) === 0) {
+      if ((h === 1 || effBpr === tightRow) && (absOff & 3) === 0) {
         uploadView = new Float32Array(data.buffer, absOff, tightTotal / 4);
-      } else if (effBpr % spec.bpp === 0 && (absOff & 3) === 0) {
+      } else if (effBpr % spec.bpp === 0 && effBpr / spec.bpp <= 0x7fffffff && (absOff & 3) === 0) {
         rowLength = effBpr / spec.bpp;
         uploadView = new Float32Array(data.buffer, absOff, needBytes / 4);
       } else {
@@ -1521,9 +1521,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         }
         uploadView = new Float32Array(scratch, 0, tightTotal / 4);
       }
-    } else if (effBpr === tightRow) {
+    } else if (h === 1 || effBpr === tightRow) {
       uploadView = data.subarray(lOff, lOff + tightTotal);
-    } else if (effBpr % spec.bpp === 0) {
+    } else if (effBpr % spec.bpp === 0 && effBpr / spec.bpp <= 0x7fffffff) {
       rowLength = effBpr / spec.bpp;
       uploadView = data.subarray(lOff, lOff + needBytes);
     } else {

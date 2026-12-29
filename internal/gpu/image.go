@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"fmt"
 	"image"
+	"math"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 
@@ -64,8 +65,7 @@ type imageCache struct {
 }
 
 type validatedSourceImage struct {
-	w, h  int
-	start int
+	w, h int
 }
 
 // imageMaxTexDim returns the effective per-texture edge limit for source images.
@@ -77,23 +77,26 @@ func (c *Context) imageMaxTexDim() int {
 }
 
 // validateSourceImage enforces maxSourceImageDim, maxBytes, and overflow-safe
-// RGBA8 backing-slice bounds using int64 and division checks so 32-bit targets
-// (js/wasm) and hostile strides cannot wrap around.
+// RGBA8 backing-slice bounds using unsigned rect spans, int64 byte checks,
+// uint32 stride cap, and division checks so 32-bit targets (js/wasm), extreme
+// rects, and hostile strides cannot wrap around or truncate.
 func validateSourceImage(key uint64, src *image.RGBA, maxBytes int64) (validatedSourceImage, error) {
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	if w <= 0 || h <= 0 {
-		return validatedSourceImage{w: w, h: h}, nil
+	if src.Rect.Max.X <= src.Rect.Min.X || src.Rect.Max.Y <= src.Rect.Min.Y {
+		return validatedSourceImage{}, nil
 	}
-	if w > maxSourceImageDim || h > maxSourceImageDim {
-		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x is %dx%d, larger than %d pixels per side", key, w, h, maxSourceImageDim))
+	wU := uint64(src.Rect.Max.X) - uint64(src.Rect.Min.X)
+	hU := uint64(src.Rect.Max.Y) - uint64(src.Rect.Min.Y)
+	if wU > maxSourceImageDim || hU > maxSourceImageDim {
+		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x is %dx%d, larger than %d pixels per side", key, wU, hU, maxSourceImageDim))
 	}
-	totalBytes := int64(w) * int64(h) * 4
+	w64, h64 := int64(wU), int64(hU)
+	totalBytes := w64 * h64 * 4
 	if totalBytes > maxBytes {
-		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x needs %d bytes (%dx%d), larger than %d-byte limit", key, totalBytes, w, h, maxBytes))
+		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x needs %d bytes (%dx%d), larger than %d-byte limit", key, totalBytes, w64, h64, maxBytes))
 	}
-	rowBytes := int64(w) * 4
+	rowBytes := w64 * 4
 	stride := int64(src.Stride)
-	if stride < rowBytes {
+	if stride < rowBytes || stride > math.MaxUint32 {
 		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x: malformed image.RGBA", key))
 	}
 	start := src.PixOffset(src.Rect.Min.X, src.Rect.Min.Y)
@@ -101,10 +104,10 @@ func validateSourceImage(key uint64, src *image.RGBA, maxBytes int64) (validated
 	if start < 0 || avail < rowBytes {
 		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x: malformed image.RGBA", key))
 	}
-	if h > 1 && stride > (avail-rowBytes)/int64(h-1) {
+	if h64 > 1 && stride > (avail-rowBytes)/(h64-1) {
 		return validatedSourceImage{}, sceneContentErr(fmt.Errorf("gpu: image key %#x: malformed image.RGBA", key))
 	}
-	return validatedSourceImage{w: w, h: h, start: start}, nil
+	return validatedSourceImage{w: int(w64), h: int(h64)}, nil
 }
 
 // image returns the whole-image texture for img, uploading pixels if needed,

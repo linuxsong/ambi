@@ -192,17 +192,17 @@ func loadPath(path string) (*Library, error) {
 			purego.RegisterFunc(e.fn, sym)
 		}
 	}
-	lib.version = lib.fn.getVersion()
-	if err := checkVersion(lib.version); err != nil {
-		closeLibrary(handle)
-		return nil, err
-	}
 	limitsSym, err := librarySymbol(handle, "wgpuDeviceGetLimits")
 	if err != nil {
 		closeLibrary(handle)
 		return nil, fmt.Errorf("missing symbol wgpuDeviceGetLimits: %w", err)
 	}
 	purego.RegisterFunc(&lib.deviceGetLimits, limitsSym)
+	lib.version = lib.fn.getVersion()
+	if err := checkVersion(lib.version); err != nil {
+		closeLibrary(handle)
+		return nil, err
+	}
 	if libraries.byPath == nil {
 		libraries.byPath = map[string]*Library{}
 	}

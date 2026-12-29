@@ -793,7 +793,7 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 		}
 	})
 
-	// 6. pendingNextLevel cross-retry accumulation: C0 converges with nested N0 while C1 triggers Gate B retry.
+	// 6. Cross-retry nested VirtualScroll descent: C0 converges with nested N0 while C1 triggers Gate B retry.
 	t.Run("pending_next_level_survives_gate_b_retry", func(t *testing.T) {
 		nestedState := NewState(0)
 		c1Base := NewState(0)

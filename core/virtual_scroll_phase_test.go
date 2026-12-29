@@ -837,7 +837,7 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 		t.Fatal("resolvePostLayoutLogicalWork must return true on kindErrorBoundary")
 	}
 
-	// 8. pendingNextLevel cross-retry accumulation (Neon P1-3):
+	// 8. Cross-retry nested VirtualScroll descent:
 	// C0 converges with nested VirtualScroll N0; sibling C1 triggers Gate B retry via check-only Computed;
 	// N0 must still be expanded in the same frame!
 	src := NewState(0)
@@ -912,6 +912,6 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 		t.Fatalf("C1 did not rebuild after Gate B retry: %d -> %d", c1Before, c1Built)
 	}
 	if n0Built != n0Before+1 {
-		t.Fatalf("pendingNextLevel lost nested N0 during sibling Gate B retry: n0Built %d -> %d", n0Before, n0Built)
+		t.Fatalf("nested N0 was not rebuilt during sibling Gate B retry: n0Built %d -> %d", n0Before, n0Built)
 	}
 }

@@ -1637,7 +1637,11 @@ func TestVirtualScrollR1P1Blueprint617OverflowPhaseAPanicZeroMutation(t *testing
 		requireFullHandleAudit: true,
 	}
 	var plan virtualContainerPlan
-	phaseACaught := p.runSingleContainerPhaseA(&pass, batch0, &plan)
+	planCaught := p.planSingleContainerPhaseA(&pass, batch0, &plan)
+	if planCaught != nil {
+		t.Fatalf("expected planSingleContainerPhaseA to succeed before Stage 1 BuildItem panic, got %v", planCaught)
+	}
+	phaseACaught := p.buildSingleContainerStage1PhaseA(&plan)
 	rollbackSingleVirtualScrollStage1(&plan)
 	if phaseACaught == nil {
 		t.Fatal("expected Phase A panic on batch0, got nil")
@@ -2502,11 +2506,11 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			t.Fatalf("expected Gate B retry to push frameStage2Count over 512 (roSeen=%d, writableHit=%v)", roSeen, writableHit)
 		}
 		if !hc.win.pipeline.hasUnsettledFrameWork() {
-			t.Fatal("expected unsettled frame work after >512 budget exceeded with pendingNextLevel")
+			t.Fatal("expected unsettled frame work after >512 budget exceeded with nested VirtualScroll")
 		}
 		hc.Frame()
 		if nestedBuilds <= nestedBefore {
-			t.Fatalf("pendingNextLevel container starved after >512 Stage 2 truncation: %d -> %d", nestedBefore, nestedBuilds)
+			t.Fatalf("nested VirtualScroll starved after >512 Stage 2 truncation: %d -> %d", nestedBefore, nestedBuilds)
 		}
 	})
 
@@ -2594,7 +2598,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			frameText:     make(map[*TextFieldState]NodeID),
 			frameScroll:   make(map[*ScrollController]NodeID),
 		}
-		p.finalizeVirtualStage2LocalState(st, nil, dm, localSt)
+		p.finalizeVirtualStage2LocalState(st, nil, dm, localSt, nil)
 		if st.hasBuiltOverlay(ovHost.id) {
 			t.Fatalf("expected finalizeVirtualStage2LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}

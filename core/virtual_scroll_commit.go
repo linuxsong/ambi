@@ -6,6 +6,13 @@ import (
 	"github.com/linuxsong/ambi/internal/layout"
 )
 
+type pendingPurgedHostRemap struct {
+	deadBoundaryIDs   []NodeID
+	deadOverlayIDs    []NodeID
+	survivingHostOvID NodeID
+	newBoundaryID     NodeID
+}
+
 type virtualContainerTx struct {
 	started           bool
 	localSt           *phase1State
@@ -13,6 +20,7 @@ type virtualContainerTx struct {
 	acquiredRowSubs   []*nodeSubscriber
 	nextRows          []virtualRowEntry
 	pendingOnError    []pendingBoundaryError
+	purgedHostRemaps  []pendingPurgedHostRemap
 	contentChanged    bool
 	placedAnyRow      bool
 }
@@ -135,6 +143,16 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 
 // --- In-Tx vBuildReuse Audit & Shared In-Row ErrorBoundary Recovery ---
 
+func validateVirtualRowRootInTx(localSt *phase1State, vsNode, rowNode *RenderNode) {
+	if rowNode == nil || rowNode.flags&flagDead != 0 {
+		panic(errDuplicateGlobalKey)
+	}
+	// Type A at row root: stolen rowNode escapes C directly.
+	if _, claimed := localSt.activeNodes[rowNode.id]; claimed || rowNode.parentPtr != vsNode {
+		panic(errDuplicateGlobalKey)
+	}
+}
+
 func (p *framePipeline) auditReuseVirtualRowInTx(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -142,13 +160,7 @@ func (p *framePipeline) auditReuseVirtualRowInTx(
 	rowNode *RenderNode,
 	tx *virtualContainerTx,
 ) {
-	if rowNode == nil || rowNode.flags&flagDead != 0 {
-		panic(errDuplicateGlobalKey)
-	}
-	// Type A at row root: stolen rowNode escapes C directly.
-	if _, claimed := tx.localSt.activeNodes[rowNode.id]; claimed || rowNode.parentPtr != vsNode {
-		panic(errDuplicateGlobalKey)
-	}
+	validateVirtualRowRootInTx(tx.localSt, vsNode, rowNode)
 	p.auditReuseNodeInTx(st, s, rowNode, tx)
 }
 
@@ -298,6 +310,23 @@ func (p *framePipeline) recoverInRowBoundaryCascadeInTx(
 // closing all 6 invariants (frameRecoveryRounds, Fault Modal + purged hosts,
 // handleUndo-backed stripping + GK Tombstone 0 + emittedTombstones, sticky
 // failed/err/tx.pendingOnError, and phaseBuild-guarded reconcileBoundaryFallback).
+func unionRecoveredFaultBoundaries(a, b []NodeID) []NodeID {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]NodeID, len(a), len(a)+len(b))
+	copy(out, a)
+	for _, id := range b {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	st *presentRestartState,
 	bn *RenderNode,
@@ -312,12 +341,26 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	localSt := tx.localSt
 	ownedChildren := collectDirectOwnedChildren(bn)
 
-	captured := p.tree.captureFaultModalFromRoots(bn, ownedChildren, nil, capCtx, st)
+	hasTrack := st != nil || len(localSt.recoveredFaultBoundaries) > 0
+	var stRecovered []NodeID
+	if st != nil {
+		stRecovered = st.recoveredFaultBoundaries
+	}
+	mergedRecovered := unionRecoveredFaultBoundaries(stRecovered, localSt.recoveredFaultBoundaries)
+	captured := p.tree.captureFaultModalFromRootsWithRecovered(bn, ownedChildren, nil, capCtx, hasTrack, mergedRecovered)
 	if captured != nil || enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
 		collectDirectOwnedPurgedFaultMeta(ownedChildren, bn, &meta)
 		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, localSt.purgedRefHosts, localSt.purgedNodeHosts)
+		if len(meta.deadBoundaryIDs) > 0 || len(meta.deadOverlayIDs) > 0 {
+			tx.purgedHostRemaps = append(tx.purgedHostRemaps, pendingPurgedHostRemap{
+				deadBoundaryIDs:   meta.deadBoundaryIDs,
+				deadOverlayIDs:    meta.deadOverlayIDs,
+				survivingHostOvID: survivingHostOvID,
+				newBoundaryID:     bn.id,
+			})
+		}
 		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
 		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &localSt.purgedRefHosts, &localSt.purgedNodeHosts)
 	}
@@ -431,6 +474,7 @@ func (p *framePipeline) reconcileVirtualRowInTx(
 	tx.contentChanged = true
 	if item.action == vBuildReconcileExisting {
 		rowNode := item.oldNode
+		validateVirtualRowRootInTx(localSt, vsNode, rowNode)
 		var rowPath string
 		if localSt.oracle != nil {
 			rowPath = canonicalPathOfNode(rowNode)
@@ -597,20 +641,14 @@ func (p *framePipeline) styleLayoutPlaceVirtualRowInTx(
 		tx.contentChanged = true
 	}
 
-	placeStale := visVisible &&
-		(prevEntry == nil ||
-			!prevEntry.hasLayoutBox ||
-			prevEntry.lastPlacedX != item.rowX ||
-			prevEntry.lastPlacedY != item.rowY)
-	needPlace := needLayout || originChanged || placeStale
-	if needPlace {
+	if needLayout {
 		p.placeNode(rowNode, item.rowX, item.rowY, proj.placed.scale, false)
 		st.recordPostLayoutPlaced(rowNode.id)
 		tx.placedAnyRow = true
 		tx.contentChanged = true
 	}
 
-	writeVirtualRowLayoutBox(dstEntry, prevEntry, visVisible, rowLID, needLayout || needPlace, item)
+	writeVirtualRowLayoutBox(dstEntry, prevEntry, visVisible, rowLID, needLayout, item)
 }
 
 func writeVirtualRowLayoutBox(
@@ -735,7 +773,7 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 				tx.localSt.detachedRoots = append(tx.localSt.detachedRoots, n)
 			}
 		}
-		if p.finalizeVirtualStage2LocalState(st, s, dm, tx.localSt) {
+		if p.finalizeVirtualStage2LocalState(st, s, dm, tx.localSt, tx.purgedHostRemaps) {
 			unmountedAny = true
 		}
 	} else {
@@ -862,6 +900,7 @@ func (p *framePipeline) finalizeVirtualStage2LocalState(
 	s *overlayScratch,
 	dm domainHandleMaps,
 	localSt *phase1State,
+	purgedHostRemaps []pendingPurgedHostRemap,
 ) bool {
 	t := p.tree
 	unmounted := false
@@ -871,6 +910,12 @@ func (p *framePipeline) finalizeVirtualStage2LocalState(
 			if u != nil && u.isOverlayHost() {
 				delete(st.builtOverlays, u.id)
 			}
+		}
+	}
+	if st != nil {
+		for i := range purgedHostRemaps {
+			r := purgedHostRemaps[i]
+			remapPurgedHosts(r.deadBoundaryIDs, r.deadOverlayIDs, r.survivingHostOvID, r.newBoundaryID, st.purgedRefHosts, st.purgedNodeHosts)
 		}
 	}
 	st.importPhase1FaultTracking(localSt)

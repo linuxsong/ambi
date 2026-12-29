@@ -590,13 +590,29 @@ func (c *faultModalCollector) finalize() *faultModalState {
 }
 
 func (t *treeStore) captureFaultModalFromRoots(bn *RenderNode, roots []*RenderNode, extraRoots []*RenderNode, capCtx faultModalCaptureCtx, tx *presentRestartState) *faultModalState {
+	hasTrack := tx != nil
+	var recovered []NodeID
+	if tx != nil {
+		recovered = tx.recoveredFaultBoundaries
+	}
+	return t.captureFaultModalFromRootsWithRecovered(bn, roots, extraRoots, capCtx, hasTrack, recovered)
+}
+
+func (t *treeStore) captureFaultModalFromRootsWithRecovered(
+	bn *RenderNode,
+	roots []*RenderNode,
+	extraRoots []*RenderNode,
+	capCtx faultModalCaptureCtx,
+	hasRecoveryTrack bool,
+	recoveredBoundaries []NodeID,
+) *faultModalState {
 	if t == nil || bn == nil {
 		return nil
 	}
-	col := faultModalCollector{tree: t}
-	if tx != nil {
-		col.hasRecoveryTrack = true
-		col.recoveredBoundaries = tx.recoveredFaultBoundaries
+	col := faultModalCollector{
+		tree:                t,
+		hasRecoveryTrack:    hasRecoveryTrack,
+		recoveredBoundaries: recoveredBoundaries,
 	}
 	for _, r := range roots {
 		col.scanSubtree(r, bn, capCtx.scratch)

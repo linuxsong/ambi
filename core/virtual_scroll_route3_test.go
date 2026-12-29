@@ -716,6 +716,284 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 			t.Fatalf("expected recoverPostLayoutPanic to resolve live pep.nodeID inclusive onto pep-eb, got %v", pepCaught)
 		}
 	})
+
+	t.Run("n_p0_1_reconcile_existing_stolen_row_root_rejected_no_dag", func(t *testing.T) {
+		gkRow1Root := NewGlobalKey()
+		steal := NewState(false)
+		row1ChildTick := NewState(0)
+		var outerErr error
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(vc *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								if steal.Get(vc) {
+									return Div(Div().GlobalKey(gkRow1Root).ID("stolen-row1-in-row0")).ID("row0-steal-existing")
+								}
+								return Div().ID("row0-existing-idle")
+							}
+							// Row 1 BuildItem does NOT read steal/row1ChildTick; its child Func reads row1ChildTick,
+							// so when row1ChildTick changes, row 1 enters vBuildReconcileExisting!
+							return Div(
+								Func(func(cx *Cx) Element {
+									return Text("r1-" + strconv.Itoa(row1ChildTick.Get(cx)))
+								}),
+							).GlobalKey(gkRow1Root).ID("row1-reconcile-existing-root")
+						},
+					}).Style(vsBoxStyle(120, 60))
+				},
+				func(_ error, _ func()) Element { return Div().ID("outer-reconcile-existing-fb") },
+			).OnError(func(err error) { outerErr = err }),
+			Width:                140,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Row 0 steals row 1's root via GlobalKey while row 1 is classified as vBuildReconcileExisting.
+		// validateVirtualRowRootInTx MUST reject the stolen root (preventing a 2-parent DAG).
+		hc.Run(func(any) {
+			hc.app.Batch(func() {
+				steal.Set(true)
+				row1ChildTick.Set(1)
+			})
+		})
+		if !errors.Is(outerErr, errDuplicateGlobalKey) {
+			t.Fatalf("expected stolen vBuildReconcileExisting row root to panic errDuplicateGlobalKey, got %v", outerErr)
+		}
+		if _, err := hc.Inspect("outer-reconcile-existing-fb"); err != nil {
+			t.Fatalf("expected outer-reconcile-existing-fb rendered: %v", err)
+		}
+
+		// Also cover nil/dead row root defense in validateVirtualRowRootInTx.
+		for _, tc := range []struct {
+			name string
+			row  *RenderNode
+		}{
+			{name: "nil", row: nil},
+			{name: "dead", row: &RenderNode{flags: flagDead}},
+		} {
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				validateVirtualRowRootInTx(&phase1State{}, &RenderNode{}, tc.row)
+			}()
+			if err, ok := caught.(error); !ok || !errors.Is(err, errDuplicateGlobalKey) {
+				t.Fatalf("validateVirtualRowRootInTx(%s) panic = %v, want errDuplicateGlobalKey", tc.name, caught)
+			}
+		}
+	})
+
+	t.Run("p2_inner_retry_does_not_migrate_stale_fault_modal_to_outer", func(t *testing.T) {
+		innerShowModal := NewState(true)
+		innerBoom := NewState(false)
+		outerStyleBoom := NewState(false)
+		var retryInner func()
+		var outerErr error
+		innerRecoveredCount := 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 40,
+				BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+					return ErrorBoundary(
+						func(*Cx) Element {
+							return Column(
+								ErrorBoundary(
+									func(cx *Cx) Element {
+										if innerBoom.Get(cx) {
+											return Func(func(*Cx) Element { panic("inner-modal-boom") })
+										}
+										if innerShowModal.Get(cx) {
+											return Column(
+												Overlay(OverlaySpec{
+													Modal:   true,
+													Scrim:   true,
+													Content: func(*Cx) Element { return Div().ID("inner-modal-body") },
+												}),
+												Div().ID("inner-modal-open"),
+											)
+										}
+										innerRecoveredCount++
+										return Div().ID("inner-recovered-no-modal")
+									},
+									func(_ error, retry func()) Element {
+										// Guard against VerifyIncremental's Cold Oracle overwriting the live retry closure.
+										if retryInner == nil {
+											retryInner = retry
+										}
+										return Div().ID("inner-eb-fb")
+									},
+								).ID("inner-eb"),
+								Func(func(cx *Cx) Element {
+									el := Div().ID("outer-style-node")
+									if outerStyleBoom.Get(cx) {
+										el = el.Paint(PaintBindings{
+											Style: func(FrameClock, *PaintStyleBuilder) { panic("outer-after-inner-retry") },
+										})
+									}
+									return el
+								}),
+							)
+						},
+						func(_ error, _ func()) Element { return Div().ID("outer-eb-fb") },
+					).ID("outer-eb").OnError(func(err error) { outerErr = err })
+				},
+			}).Style(vsBoxStyle(120, 50)),
+			Width:                140,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Frame 2: trip inner-eb while its active modal overlay is live -> captures faultModal!
+		hc.Run(func(any) { innerBoom.Set(true) })
+		if retryInner == nil {
+			t.Fatal("expected inner EB failed and captured retry callback")
+		}
+		tr := hc.liveTree()
+		innerID, err := tr.lookupByID("inner-eb")
+		if err != nil {
+			t.Fatalf("lookup inner-eb: %v", err)
+		}
+		if b := tr.arena.resolve(innerID).boundaryCold(); b == nil || !b.failed || b.faultModal == nil {
+			t.Fatalf("expected inner-eb failed with faultModal before retry, got %+v", b)
+		}
+
+		// Frame 3: retry inner-eb without any modal overlay (retains stale faultModal on inner-eb until commit
+		// while recording inner-eb in localSt.recoveredFaultBoundaries) AND trigger outer-eb style panic!
+		hc.Run(func(any) {
+			hc.app.Batch(func() {
+				innerShowModal.Set(false)
+				innerBoom.Set(false)
+				retryInner()
+				outerStyleBoom.Set(true)
+			})
+		})
+		if innerRecoveredCount == 0 {
+			t.Fatal("expected inner-eb to actually rebuild its recovered body in Frame 3")
+		}
+		if outerErr == nil || !strings.Contains(outerErr.Error(), "outer-after-inner-retry") {
+			t.Fatalf("expected outer-eb to catch style panic, got %v", outerErr)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental mismatch after inner retry + outer style panic: %v", err)
+		}
+		outerID, err := tr.lookupByID("outer-eb")
+		if err != nil {
+			t.Fatalf("lookup outer-eb: %v", err)
+		}
+		outerCold := tr.arena.resolve(outerID).boundaryCold()
+		if outerCold == nil || !outerCold.failed {
+			t.Fatalf("expected outer-eb failed, got %+v", outerCold)
+		}
+		if outerCold.faultModal != nil {
+			t.Fatalf("outer-eb MUST NOT inherit stale faultModal from already-recovered inner-eb, got %+v", outerCold.faultModal)
+		}
+
+		// Directly exercise unionRecoveredFaultBoundaries with non-empty overlapping inputs.
+		merged := unionRecoveredFaultBoundaries([]NodeID{10, 20}, []NodeID{20, 30})
+		if len(merged) != 3 || merged[0] != 10 || merged[1] != 20 || merged[2] != 30 {
+			t.Fatalf("unionRecoveredFaultBoundaries = %v, want [10 20 30]", merged)
+		}
+	})
+
+	t.Run("p2_finalize_remaps_purged_ref_hosts_on_commit", func(t *testing.T) {
+		prevRef := NewRef()
+		outerBoom := NewState(false)
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Overlay(OverlaySpec{
+				Position: &Point{X: 4, Y: 4},
+				Content: func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  1,
+						ItemExtent: 40,
+						BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+							boom := outerBoom.Get(vc)
+							return ErrorBoundary(
+								func(*Cx) Element {
+									el := Div().ID("remap-trigger")
+									if boom {
+										el = el.Paint(PaintBindings{
+											Style: func(FrameClock, *PaintStyleBuilder) { panic("remap-outer-boom") },
+										})
+									}
+									return Column(
+										el,
+										ErrorBoundary(
+											func(*Cx) Element { return Div().ID("dead-inner-body") },
+											func(_ error, _ func()) Element { return Div().ID("dead-inner-fb") },
+										).ID("dead-inner-eb"),
+									)
+								},
+								func(_ error, _ func()) Element { return Div().ID("remap-outer-fb") },
+							).ID("remap-outer-eb")
+						},
+					}).Style(vsBoxStyle(100, 40))
+				},
+			}),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		deadInnerID, err := tr.lookupByID("dead-inner-eb")
+		if err != nil {
+			t.Fatalf("lookup dead-inner-eb: %v", err)
+		}
+		outerID, err := tr.lookupByID("remap-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup remap-outer-eb: %v", err)
+		}
+		outerNode := tr.arena.resolve(outerID)
+		ovID := enclosingOverlayID(outerNode)
+
+		// Exercise recoverSingleRowBoundaryInTx -> finalizeVirtualStage2LocalState remap on st.purgedRefHosts/NodeHosts.
+		st := &presentRestartState{
+			purgedRefHosts:  map[*Ref]purgedRefHost{prevRef: {hostOverlayID: ovID, hostBoundaryID: deadInnerID}},
+			purgedNodeHosts: map[NodeID]purgedRefHost{NodeID(999): {hostOverlayID: ovID, hostBoundaryID: deadInnerID}},
+		}
+		localSt := newPhase1State(tr)
+		localSt.baseCx = tr.baseCx()
+		tx := &virtualContainerTx{localSt: localSt}
+		if fbErr := hc.win.pipeline.recoverSingleRowBoundaryInTx(st, outerNode, errors.New("remap-outer-boom"), tx, faultModalCaptureCtx{}); fbErr != nil {
+			t.Fatalf("recoverSingleRowBoundaryInTx failed: %v", fbErr)
+		}
+		// Global st MUST NOT be mutated before finalize commit.
+		if st.purgedRefHosts[prevRef].hostBoundaryID != deadInnerID {
+			t.Fatalf("st.purgedRefHosts mutated prematurely before commit: %+v", st.purgedRefHosts[prevRef])
+		}
+		if len(tx.purgedHostRemaps) == 0 {
+			t.Fatal("expected pending purgedHostRemaps recorded in tx")
+		}
+		dm := domainHandleMaps{
+			frameGKs:      make(map[GlobalKey]NodeID),
+			frameRefs:     make(map[*Ref]NodeID),
+			frameOverflow: make(map[*OverflowState]NodeID),
+			frameText:     make(map[*TextFieldState]NodeID),
+			frameScroll:   make(map[*ScrollController]NodeID),
+		}
+		hc.win.pipeline.finalizeVirtualStage2LocalState(st, nil, dm, localSt, tx.purgedHostRemaps)
+		if got := st.purgedRefHosts[prevRef].hostBoundaryID; got != outerID {
+			t.Fatalf("expected st.purgedRefHosts remapped to outerID=%d on commit, got %d", outerID, got)
+		}
+		if got := st.purgedNodeHosts[NodeID(999)].hostBoundaryID; got != outerID {
+			t.Fatalf("expected st.purgedNodeHosts remapped to outerID=%d on commit, got %d", outerID, got)
+		}
+	})
 }
 
 func TestVirtualScrollRoute3IncrementalCrossContainerAndLeavingMigration(t *testing.T) {
@@ -1612,6 +1890,207 @@ func TestVirtualScrollRoute3DiagnosticsRestartNoSwallowAndOnErrorPanic(t *testin
 		vc.diagSig.duplicateItemKey = false
 		if hc.win.pipeline.canShortCircuitSingleOverlayVirtualScroll(vsNode, 1) {
 			t.Fatal("Overlay fast-path must NOT short-circuit when vRowTempIdx exists with !diagSig.duplicateItemKey")
+		}
+	})
+
+	t.Run("r_p1_1_sibling_unwind_preserves_committed_c0_on_error", func(t *testing.T) {
+		trip := NewState(false)
+		c0OnErrorCount := 0
+		c1Panic := true
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				// C0 commits an in-row EB recovery and queues its OnError callback in domain scratch.
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 20,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						trp := trip.Get(vc)
+						return ErrorBoundary(
+							func(*Cx) Element {
+								if trp {
+									return Func(func(*Cx) Element { panic("c0-committed-eb-boom") })
+								}
+								return Div().ID("r-p1-1-c0-ok")
+							},
+							func(_ error, _ func()) Element { return Div().ID("r-p1-1-c0-fb") },
+						).OnError(func(error) { c0OnErrorCount++ })
+					},
+				}).Style(vsBoxStyle(80, 20)),
+				// C1 has NO enclosing ErrorBoundary -> panics and unwinds the domain abnormally!
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 20,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						if trip.Get(vc) && c1Panic {
+							return Func(func(*Cx) Element { panic("c1-unhandled-unwind") })
+						}
+						return Div().ID("r-p1-1-c1-ok")
+					},
+				}).Style(vsBoxStyle(80, 20)),
+			),
+			Width:                100,
+			Height:               60,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		var unwound any
+		func() {
+			defer func() { unwound = recover() }()
+			hc.Run(func(any) { trip.Set(true) })
+		}()
+		if unwound == nil || !strings.Contains(recoveredToError(unwound).Error(), "c1-unhandled-unwind") {
+			t.Fatalf("expected unhandled C1 panic unwind, got %v", unwound)
+		}
+		// Abnormal defer MUST have flushed surviving committed C0's OnError into p.lifecycle.pendingOnError!
+		if len(hc.win.pipeline.lifecycle.pendingOnError) != 1 {
+			t.Fatalf("expected committed C0 OnError preserved in lifecycle.pendingOnError after C1 unwind, got len=%d",
+				len(hc.win.pipeline.lifecycle.pendingOnError))
+		}
+		// Next clean frame drains C0's OnError exactly once without double-firing.
+		c1Panic = false
+		hc.Frame()
+		if c0OnErrorCount != 1 {
+			t.Fatalf("expected committed C0 OnError fired exactly once after recovery frame, got %d", c0OnErrorCount)
+		}
+	})
+}
+
+func TestVirtualScrollRoute3BudgetShortCircuitAnd512ZeroBuildItem(t *testing.T) {
+	t.Run("256_shortcircuit_plus_257th_real_dirty_not_truncated", func(t *testing.T) {
+		app := NewApp()
+		var diags []error
+		app.onError = func(err error) { diags = append(diags, err) }
+
+		dirtyLast := NewState(0)
+		lastBuilt := 0
+		sibs := make([]Element, 257)
+		for i := range 257 {
+			idx := i
+			sibs[i] = VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 4,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					if idx == 256 {
+						v := dirtyLast.Get(vc)
+						if !IsVerifyReadOnly(vc) {
+							lastBuilt = v
+						}
+						return Div(Text(strconv.Itoa(v))).ID("sc256-real-257")
+					}
+					return Div()
+				},
+			}).ID("sc-vs-" + strconv.Itoa(idx)).Style(vsBoxStyle(30, 4))
+		}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:                  app,
+			Root:                 Column(sibs...),
+			Width:                40,
+			Height:               1200,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		diags = nil
+		// Mark all first 256 containers dirtyPostLayout (they have unchanged window/state -> shortCircuit!)
+		// AND make container #257 genuinely dirty -> must converge in 1 frame with zero truncation!
+		hc.Run(func(any) {
+			tr := hc.liveTree()
+			for i := range 256 {
+				if id, err := tr.lookupByID("sc-vs-" + strconv.Itoa(i)); err == nil {
+					if n := tr.arena.resolve(id); n != nil {
+						tr.markDirty(n, dirtyPostLayout)
+					}
+				}
+			}
+			dirtyLast.Set(42)
+		})
+		if lastBuilt != 42 {
+			t.Fatalf("expected 257th real dirty container built in same frame after 256 short-circuits, got lastBuilt=%d", lastBuilt)
+		}
+		if hc.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatal("expected settled in 1 frame without false 256 truncation")
+		}
+		for _, err := range diags {
+			if errors.Is(err, errVirtualScrollNestBudgetExceeded) {
+				t.Fatalf("256 short-circuit containers must NOT consume 256 budget or emit nestBudgetExceeded: %v", diags)
+			}
+		}
+	})
+
+	t.Run("512_budget_exceeded_zero_build_item_invocations", func(t *testing.T) {
+		tick := NewState(0)
+		build513Calls := 0
+		makeBatch := func(n int) Element {
+			kids := make([]Element, n)
+			for i := range n {
+				kids[i] = VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 4,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						_ = tick.Get(vc)
+						return Div()
+					},
+				}).Style(vsBoxStyle(10, 4))
+			}
+			return Column(kids...)
+		}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				makeBatch(256),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 1, Y: 1},
+					Content:  func(*Cx) Element { return makeBatch(256) },
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 2, Y: 2},
+					Content: func(*Cx) Element {
+						return VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  1,
+							ItemExtent: 10,
+							BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+								_ = tick.Get(vc)
+								if !IsVerifyReadOnly(vc) {
+									build513Calls++
+								}
+								return Div().ID("vs-513-row")
+							},
+						}).Style(vsBoxStyle(20, 10))
+					},
+				}),
+			),
+			Width:                40,
+			Height:               1200,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		callsBefore := build513Calls
+		hc.Run(func(any) { tick.Set(1) })
+		// Container #513 hit 512 frameStage2Count cap BEFORE buildSingleContainerStage1PhaseA -> 0 BuildItem calls!
+		if build513Calls != callsBefore {
+			t.Fatalf("expected 0 BuildItem calls on 512-truncated #513 container, got %d -> %d", callsBefore, build513Calls)
+		}
+		if !hc.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatal("expected unsettled frame work for deferred #513 container")
+		}
+		// Next frame converges #513 cleanly.
+		hc.Frame()
+		if build513Calls != callsBefore+1 {
+			t.Fatalf("expected #513 container built on next frame, got %d -> %d", callsBefore, build513Calls)
 		}
 	})
 }

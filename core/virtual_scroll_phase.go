@@ -190,6 +190,7 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 			p.flushSurvivingPostLayoutDiagnostics()
 			return
 		}
+		p.flushSurvivingPostLayoutOnErrors()
 		p.revertPendingPostLayoutDiagnostics()
 	}()
 	scale := normalizeScale(p.tree.presentedScale)
@@ -522,12 +523,6 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 		return
 	}
-	if pass.passContainers+1 > maxVirtualScrollContainersPerPass {
-		pass.budgetTruncated = true
-		p.handleVirtualScrollBudgetTruncated(st, s, pass, vsNode, depth)
-		return
-	}
-	pass.passContainers++
 	p.executeSingleVirtualScrollContainer(st, s, pass, vsNode)
 	if pass.needMainRestart {
 		return
@@ -589,15 +584,8 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	for attempt := 0; ; attempt++ {
 		sc.clearActivePlanAndTx()
 		plan := &sc.activePlan
-		if caught := p.runSingleContainerPhaseA(pass, vsNode, plan); caught != nil {
-			rollbackSingleVirtualScrollStage1(plan)
-			sc.clearActivePlanAndTx()
-			if isUncatchablePanic(caught) {
-				panic(caught)
-			}
-			wasPrivate := s != nil && overlaySubtreeHasPrivate(vsNode)
-			p.recoverPostLayoutPanic(vsNode.parentPtr, wasPrivate, caught, s, st)
-			pass.needMainRestart = true
+		if caught := p.planSingleContainerPhaseA(pass, vsNode, plan); caught != nil {
+			p.handleSingleContainerPhaseAPanic(st, s, pass, vsNode, plan, caught)
 			return
 		}
 
@@ -614,6 +602,11 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 
 		if p.checkStage2BudgetExceededForAttempt(st, s, pass, vsNode, plan, attempt) {
 			sc.clearActivePlanAndTx()
+			return
+		}
+
+		if caught := p.buildSingleContainerStage1PhaseA(plan); caught != nil {
+			p.handleSingleContainerPhaseAPanic(st, s, pass, vsNode, plan, caught)
 			return
 		}
 
@@ -644,6 +637,24 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	}
 }
 
+func (p *framePipeline) handleSingleContainerPhaseAPanic(
+	st *presentRestartState,
+	s *overlayScratch,
+	pass *vsDFSPassState,
+	vsNode *RenderNode,
+	plan *virtualContainerPlan,
+	caught any,
+) {
+	rollbackSingleVirtualScrollStage1(plan)
+	p.postLayoutScratch.clearActivePlanAndTx()
+	if isUncatchablePanic(caught) {
+		panic(caught)
+	}
+	wasPrivate := s != nil && overlaySubtreeHasPrivate(vsNode)
+	p.recoverPostLayoutPanic(vsNode.parentPtr, wasPrivate, caught, s, st)
+	pass.needMainRestart = true
+}
+
 func (p *framePipeline) checkStage2BudgetExceededForAttempt(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -652,12 +663,10 @@ func (p *framePipeline) checkStage2BudgetExceededForAttempt(
 	plan *virtualContainerPlan,
 	attempt int,
 ) bool {
-	overPass := attempt > 0 && pass.passContainers+1 > maxVirtualScrollContainersPerPass
+	overPass := pass.passContainers+1 > maxVirtualScrollContainersPerPass
 	overFrame := st != nil && st.frameStage2Count+1 > maxVirtualScrollTotalStage2PerFrame
 	if !overPass && !overFrame {
-		if attempt > 0 {
-			pass.passContainers++
-		}
+		pass.passContainers++
 		if st != nil {
 			st.frameStage2Count++
 		}
@@ -677,7 +686,7 @@ func (p *framePipeline) checkStage2BudgetExceededForAttempt(
 	return true
 }
 
-func (p *framePipeline) runSingleContainerPhaseA(
+func (p *framePipeline) planSingleContainerPhaseA(
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	plan *virtualContainerPlan,
@@ -690,9 +699,20 @@ func (p *framePipeline) runSingleContainerPhaseA(
 	}()
 	p.planVirtualScrollContainer(vsNode, pass.scale, plan)
 	p.releasePhaseAROVRC()
-	if plan.shortCircuit || plan.emptyOrInvalid {
+	return nil
+}
+
+func (p *framePipeline) buildSingleContainerStage1PhaseA(
+	plan *virtualContainerPlan,
+) (caught any) {
+	if plan.emptyOrInvalid {
 		return nil
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			caught = r
+		}
+	}()
 	domainBaseCx := p.buildPostLayoutBaseCx()
 	p.planVirtualScrollStage1(domainBaseCx, plan)
 	return nil

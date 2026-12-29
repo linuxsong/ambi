@@ -341,6 +341,10 @@ type App struct {
 	agentHooks             []agentHookEntry
 	plat                   platform.Platform
 	clipboard              appClipboardState
+	filePanels             []*activeFilePanel
+	fileDialogStub         *headlessFileDialogStub
+	extDragOuts            []*externalDragOutSession
+	extDragOutStarting     bool
 	sysOps                 atomic.Pointer[appSystemOps]
 	sysEnv                 atomic.Pointer[appSystemEnv]
 	actBindGen             atomic.Uint64

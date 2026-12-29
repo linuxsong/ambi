@@ -831,7 +831,7 @@ func (t *treeStore) applyDerivedLinkCommon(
 			elemInteract.onClick = defaultHrefClick
 		}
 	}
-	actionsChanged, semChanged := syncNodeInteract(c, &elemInteract, nil, nil, nil, nil, nil)
+	actionsChanged, semChanged := syncNodeInteract(t, c, &elemInteract, nil, nil, nil, nil, nil)
 	if actionsChanged {
 		t.actionsDirty = true
 	}

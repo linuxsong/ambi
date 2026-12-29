@@ -2572,3 +2572,52 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		}
 	})
 }
+
+func TestAppCloseSeamSysEnvClipboardFilePanelAndExternalDragOut(t *testing.T) {
+	run := func(dragPanic any, wantPanic any) {
+		t.Helper()
+		app := NewApp()
+		unsub := app.OnClipboardChange(func(DataFormat) {})
+		defer unsub()
+		plat := &sysEnvFullDetachPlatform{
+			panicOnClip: "seam-clip-boom",
+		}
+		app.attachPlatform(plat)
+
+		panelCanceled := false
+		dragCanceled := false
+		app.filePanels = append(app.filePanels, &activeFilePanel{
+			app:         app,
+			cancelPanel: func() { panelCanceled = true },
+		})
+		app.extDragOuts = append(app.extDragOuts, &externalDragOutSession{
+			cancelOp: func() {
+				dragCanceled = true
+				if dragPanic != nil {
+					panic(dragPanic)
+				}
+			},
+		})
+
+		got := expectPanic(t, "M1.6c-2 x M1.6c-3a finishCloseApp seam", func() {
+			app.closeApp()
+		})
+		if got != wantPanic {
+			t.Fatalf("closeApp panic = %#v, want %#v", got, wantPanic)
+		}
+		if plat.detachAct != 1 || plat.detachPrefs != 1 || plat.detachApp != 0 ||
+			plat.detachLoc != 1 || plat.detachClip != 1 || plat.detachAsync != 1 {
+			t.Fatalf("closeApp platform detach mismatch: act=%d prefs=%d app=%d loc=%d clip=%d async=%d",
+				plat.detachAct, plat.detachPrefs, plat.detachApp, plat.detachLoc, plat.detachClip, plat.detachAsync)
+		}
+		if !panelCanceled || !dragCanceled || len(app.filePanels) != 0 || len(app.extDragOuts) != 0 ||
+			app.sysEnv.Load().installedServices != 0 {
+			t.Fatalf("closeApp seam cleanup incomplete: panel=%v drag=%v panels=%d drags=%d services=%v",
+				panelCanceled, dragCanceled, len(app.filePanels), len(app.extDragOuts), app.sysEnv.Load().installedServices)
+		}
+	}
+
+	run(nil, "seam-clip-boom")
+	errDragUnc := lifecyclePhaseError{op: "seam-ext-drag-uncatchable", phase: "test"}
+	run(errDragUnc, errDragUnc)
+}

@@ -5,6 +5,7 @@ package darwin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -53,6 +54,9 @@ type app struct {
 	// filePanels tracks the currently open NSOpenPanel / NSSavePanel keyed
 	// by owning NSWindow ID (0 for application-wide unowned panels).
 	filePanels map[objc.ID]*filePanelSlot
+	// pendingFilePanelCancels tracks deferred file panel cancel callbacks
+	// posted during normal execution so shutdown drains them after clearing queue.
+	pendingFilePanelCancels []*filePanelSlot
 	// webDataClears tracks in-flight ClearWebsiteData requests so every
 	// non-nil done callback settles exactly once, including across shutdown.
 	webDataClears map[*webDataClearRequest]struct{}
@@ -547,8 +551,17 @@ func (a *app) shutdown() {
 	a.outbound.MarkDead()
 	a.mu.Unlock()
 	clear(q)
+	a.drainPendingFilePanelCancels()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	a.share.completionsPosted = false
 	a.drainShareCompletions()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
 		a.pendingReleases = nil
@@ -719,6 +732,9 @@ func (a *app) unwindOnMainForFatal() {
 
 func (a *app) minimalTeardownOnFatal() {
 	a.outbound.Abort()
+	a.pendingFilePanelCancels = nil
+	clear(a.filePanels)
+	a.filePanels = nil
 	a.running = false
 	a.dead.Store(true)
 	a.invalidateDisplayCache()
@@ -836,9 +852,18 @@ func (a *app) MotionMode(forceReduction bool) platform.MotionMode {
 	return platform.MotionFull
 }
 
+const (
+	panelStateOpen      int32 = 0
+	panelStateCanceling int32 = 1
+	panelStateDone      int32 = 2
+)
+
 type filePanelSlot struct {
-	panel  objc.ID
-	cancel func(deferCallback bool)
+	panel         objc.ID
+	state         atomic.Int32
+	deferCancel   atomic.Bool
+	cancel        func(deferCallback bool)
+	deliverCancel func()
 }
 
 func (a *app) activeFilePanel(parentID objc.ID) objc.ID {
@@ -849,6 +874,57 @@ func (a *app) activeFilePanel(parentID objc.ID) objc.ID {
 		return slot.panel
 	}
 	return 0
+}
+
+func (a *app) hasConflictingFilePanel(ownerID objc.ID) bool {
+	if a == nil || len(a.filePanels) == 0 {
+		return false
+	}
+	if ownerID == 0 || a.filePanels[0] != nil {
+		return true
+	}
+	return a.filePanels[ownerID] != nil
+}
+
+func (a *app) trackPendingFilePanelCancel(slot *filePanelSlot) {
+	if a == nil || slot == nil || slices.Contains(a.pendingFilePanelCancels, slot) {
+		return
+	}
+	a.pendingFilePanelCancels = append(a.pendingFilePanelCancels, slot)
+}
+
+func (a *app) flushPendingFilePanelCancel(slot *filePanelSlot) {
+	if a == nil || slot == nil {
+		return
+	}
+	if idx := slices.Index(a.pendingFilePanelCancels, slot); idx >= 0 {
+		a.pendingFilePanelCancels = slices.Delete(a.pendingFilePanelCancels, idx, idx+1)
+	}
+	if slot.deliverCancel != nil {
+		slot.deliverCancel()
+	}
+}
+
+func (a *app) drainPendingFilePanelCancels() {
+	if a == nil || len(a.pendingFilePanelCancels) == 0 {
+		return
+	}
+	a.enterCallback()
+	defer a.leaveCallback()
+	for len(a.pendingFilePanelCancels) > 0 {
+		if a.ffiTripped() {
+			return
+		}
+		slot := a.pendingFilePanelCancels[0]
+		a.pendingFilePanelCancels[0] = nil
+		a.pendingFilePanelCancels = a.pendingFilePanelCancels[1:]
+		if len(a.pendingFilePanelCancels) == 0 {
+			a.pendingFilePanelCancels = nil
+		}
+		if slot != nil && slot.deliverCancel != nil {
+			slot.deliverCancel()
+		}
+	}
 }
 
 func (a *app) resolveFilePanelParent(parent platform.Window) (ownerID, sheetParentID objc.ID, err error) {
@@ -878,7 +954,12 @@ func (a *app) cancelAllFilePanels() {
 	if a == nil || len(a.filePanels) == 0 {
 		return
 	}
+	a.enterCallback()
+	defer a.leaveCallback()
 	for _, slot := range maps.Clone(a.filePanels) {
+		if a.ffiTripped() {
+			return
+		}
 		if slot != nil && slot.cancel != nil {
 			slot.cancel(false)
 		}
@@ -895,74 +976,81 @@ func (a *app) beginNativeFilePanel(
 	onCancel func(),
 	onErr func(error),
 ) {
-	if a.shuttingDown || !a.running {
-		if onCancel != nil {
-			onCancel()
+	var doneOnce sync.Once
+	deliverOK := func(panel objc.ID, response int64) {
+		if onOK != nil {
+			doneOnce.Do(func() { onOK(panel, response) })
 		}
+	}
+	deliverCancel := func() {
+		if onCancel != nil {
+			doneOnce.Do(onCancel)
+		}
+	}
+	deliverErr := func(err error) {
+		if onErr != nil {
+			doneOnce.Do(func() { onErr(err) })
+		}
+	}
+
+	if a.shuttingDown || !a.running {
+		deliverCancel()
 		return
 	}
 	if ctx != nil && ctx.Err() != nil {
-		if onCancel != nil {
-			a.Post(onCancel)
-		}
+		a.Post(deliverCancel)
 		return
 	}
 	ownerID, sheetParentID, err := a.resolveFilePanelParent(parent)
 	if err != nil {
-		if onErr != nil {
-			a.Post(func() { onErr(err) })
-		}
+		a.Post(func() { deliverErr(err) })
 		return
 	}
-	if a.activeFilePanel(ownerID) != 0 {
-		if onErr != nil {
-			a.Post(func() { onErr(errFilePanelShown) })
-		}
+	if a.hasConflictingFilePanel(ownerID) {
+		a.Post(func() { deliverErr(errFilePanelShown) })
 		return
 	}
 	withPool(func() {
 		panel := createPanel()
 		if panel == 0 {
-			if onErr != nil {
-				a.Post(func() { onErr(unavailableErr) })
-			}
+			a.Post(func() { deliverErr(unavailableErr) })
 			return
 		}
 		send(panel, "retain")
+		var releaseOnce sync.Once
 		if a.filePanels == nil {
 			a.filePanels = make(map[objc.ID]*filePanelSlot)
 		}
-		slot := &filePanelSlot{panel: panel}
+		slot := &filePanelSlot{panel: panel, deliverCancel: deliverCancel}
 		a.filePanels[ownerID] = slot
 
-		var state atomic.Int32 // 0=open, 1=done, 2=canceled
-		var cancelOnce sync.Once
-		deliverCancel := func() {
-			cancelOnce.Do(func() {
-				if onCancel != nil {
-					onCancel()
-				}
-			})
-		}
 		var stopAfter func() bool
 		cancelNow := func(deferCallback bool) {
-			if state.CompareAndSwap(0, 2) {
+			if deferCallback {
+				slot.deferCancel.Store(true)
+			}
+			if slot.state.CompareAndSwap(panelStateOpen, panelStateCanceling) {
 				if stopAfter != nil {
 					stopAfter()
 				}
-				if a.filePanels != nil && a.filePanels[ownerID] == slot {
-					delete(a.filePanels, ownerID)
+				withPool(func() {
 					send(panel, "cancel:", objc.ID(0))
-					if sheetParentID != 0 && send(panel, "sheetParent") == sheetParentID {
+					if a.ffiTripped() {
+						return
+					}
+					if sheetParentID != 0 && slot.state.Load() == panelStateCanceling && send(panel, "sheetParent") == sheetParentID {
 						send(sheetParentID, "endSheet:", panel)
 					}
+				})
+			}
+			if a.ffiTripped() {
+				return
+			}
+			if (!a.running || a.shuttingDown) && slot.state.CompareAndSwap(panelStateCanceling, panelStateDone) {
+				if a.filePanels != nil && a.filePanels[ownerID] == slot {
+					delete(a.filePanels, ownerID)
 				}
-				// Defer business callbacks when closing a window so OnClosed runs before any reentrant handler.
-				if deferCallback && a.running && !a.shuttingDown {
-					a.Post(deliverCancel)
-				} else {
-					deliverCancel()
-				}
+				deliverCancel()
 			}
 		}
 		slot.cancel = cancelNow
@@ -985,7 +1073,9 @@ func (a *app) beginNativeFilePanel(
 			}
 			// AppKit may still use the panel after the handler returns;
 			// drop our reference when the current pool drains.
-			send(panel, "autorelease")
+			releaseOnce.Do(func() {
+				send(panel, "autorelease")
+			})
 			if sheetParentID != 0 && a.running && !a.shuttingDown {
 				a.Post(func() {
 					for _, w := range a.windows {
@@ -996,15 +1086,18 @@ func (a *app) beginNativeFilePanel(
 					}
 				})
 			}
-			if runCancel, runOK := resolveFilePanelCompletionState(ctx, &state); runCancel {
-				deliverCancel()
+			if runCancel, runOK := resolveFilePanelCompletionState(ctx, &slot.state); runCancel {
+				if slot.deferCancel.Load() && a.running && !a.shuttingDown {
+					a.trackPendingFilePanelCancel(slot)
+					a.Post(func() { a.flushPendingFilePanelCancel(slot) })
+				} else {
+					deliverCancel()
+				}
 				return
 			} else if !runOK {
 				return
 			}
-			if onOK != nil {
-				onOK(panel, response)
-			}
+			deliverOK(panel, response)
 		})
 		setWindowAppearance(panel, appearance)
 		if sheetParentID != 0 {
@@ -1017,13 +1110,14 @@ func (a *app) beginNativeFilePanel(
 }
 
 func resolveFilePanelCompletionState(ctx context.Context, state *atomic.Int32) (runCancel, runOK bool) {
-	if ctx != nil && ctx.Err() != nil {
-		return state.CompareAndSwap(0, 2), false
+	prev := state.Swap(panelStateDone)
+	if prev == panelStateDone {
+		return false, false
 	}
-	if state.CompareAndSwap(0, 1) {
-		return false, true
+	if prev == panelStateCanceling || (ctx != nil && ctx.Err() != nil) {
+		return true, false
 	}
-	return false, false
+	return false, true
 }
 
 // OpenFiles shows a non-blocking NSOpenPanel; done runs on the UI thread.
@@ -1080,7 +1174,7 @@ func (a *app) OpenFiles(ctx context.Context, opts platform.OpenOptions, done fun
 	)
 }
 
-var errFilePanelShown = errors.New("darwin: a file panel is already shown")
+var errFilePanelShown = fmt.Errorf("darwin: a file panel is already shown: %w", platform.ErrUnavailable)
 
 // SaveFile shows an NSSavePanel without blocking. The panel confirms
 // replacing an existing file and, with suffixes, appends the first one to

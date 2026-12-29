@@ -172,15 +172,15 @@ type window struct {
 	downClicks           [platform.PointerButtonCount]int // click count of the press, repeated on release
 	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
-	textActive   bool
-	textID       string // optional accessibility semantic ID
-	textSession  uint64 // process-wide monotonic non-zero IME session token (D4676)
-	textInputSeq uint64 // monotonic revision incremented on every SetTextInput
-	imSessionGen uint64 // monotonic IME session generation (session switch/reset, FocusOut, IC recreate/destroy)
-	secure       bool   // the active field is a password field: keys bypass the input method
-	icFocused    bool
-	spotValid    bool   // spot has been sent to the current ic
-	spot         xPoint // IME spot of the active text field (physical pixels)
+	textActive    bool
+	textID        string          // optional accessibility semantic ID
+	textSession   uint64          // process-wide monotonic non-zero IME session token (D4676)
+	textTargetRev uint64          // monotonic IME target binding/lifecycle epoch
+	activeOp      []x11IMEOpFrame // attribution envelope stack for XFilterEvent and XIC calls (D4676 P0-3)
+	secure        bool            // the active field is a password field: keys bypass the input method
+	icFocused     bool
+	spotValid     bool   // spot has been sent to the current ic
+	spot          xPoint // IME spot of the active text field (physical pixels)
 	// Requests that wait for the input method's reply, issued by syncIM
 	// (see there) rather than where they arise.
 	focusPending, resetPending, spotPending bool
@@ -190,6 +190,8 @@ type window struct {
 	preeditCaret   int                   // in runes
 	preeditDirty   bool                  // changed since last reported
 	preeditFromXIM bool                  // latest dirty preedit update originated from XIM callback
+	preeditSession uint64                // session captured when preedit was updated
+	preeditRev     uint64                // textTargetRev captured when preedit was updated
 	webHosts       *linuxwpe.WindowHosts // lazy WPE WebView hosts (see webview_linux.go)
 	xdnd           xdndDragState
 }
@@ -584,24 +586,26 @@ func (w *window) reconcileHintsWith(work x11Rect, frame platform.FrameInsets) {
 // (SetTextInput); a recreated context (reopenIM) picks both up again.
 func (w *window) createIC() {
 	p := w.p
-	w.imSessionGen++
+	w.textTargetRev++
 	w.icFocused, w.spotValid = false, false
 	w.clearPreedit()
 	if p.im == 0 {
 		return
 	}
-	p.imCall("create context", func() {
-		if p.imStyle&ximPreeditCallbacks != 0 {
-			if w.ic = w.createOnTheSpotIC(); w.ic == 0 {
-				p.imStyle = ximPreeditNothing | ximStatusNothing
+	w.withIMEOp(0, w.textTargetRev, true, func() {
+		p.imCall("create context", func() {
+			if p.imStyle&ximPreeditCallbacks != 0 {
+				if w.ic = w.createOnTheSpotIC(); w.ic == 0 {
+					p.imStyle = ximPreeditNothing | ximStatusNothing
+				}
 			}
-		}
-		if w.ic == 0 {
-			w.ic = p.x.createIC(p.im,
-				cPtr(xnInputStyle), ximPreeditNothing|ximStatusNothing,
-				cPtr(xnClientWindow), uintptr(w.id),
-				cPtr(xnFocusWindow), uintptr(w.id), 0, 0, 0)
-		}
+			if w.ic == 0 {
+				w.ic = p.x.createIC(p.im,
+					cPtr(xnInputStyle), ximPreeditNothing|ximStatusNothing,
+					cPtr(xnClientWindow), uintptr(w.id),
+					cPtr(xnFocusWindow), uintptr(w.id), 0, 0, 0)
+			}
+		})
 	})
 	if w.ic == 0 {
 		imTrace("ic window=%d: create failed", w.id)
@@ -609,11 +613,13 @@ func (w *window) createIC() {
 	}
 	imTrace("ic window=%d style=%s", w.id, styleName(p.imStyle))
 	filter := new(uint64) // C long; heap-allocated because C writes through it
-	p.imCall("create context", func() {
-		if p.x.getICValues(w.ic, cPtr(xnFilterEvents), filter, 0) == 0 {
-			p.x.selectInput(p.dpy, w.id, windowEventMask|int64(*filter))
-		}
-		p.x.unsetICFocus(w.ic)
+	w.withIMEOp(0, w.textTargetRev, true, func() {
+		p.imCall("create context", func() {
+			if p.x.getICValues(w.ic, cPtr(xnFilterEvents), filter, 0) == 0 {
+				p.x.selectInput(p.dpy, w.id, windowEventMask|int64(*filter))
+			}
+			p.x.unsetICFocus(w.ic)
+		})
 	})
 	w.spotPending = w.textActive
 	w.updateICFocus()
@@ -621,10 +627,12 @@ func (w *window) createIC() {
 
 // destroyIC releases the window's input context.
 func (w *window) destroyIC() {
-	w.imSessionGen++
+	w.textTargetRev++
 	if w.ic != 0 {
 		if !w.p.skipNativeCleanup() && w.p.x != nil && w.p.x.destroyIC != nil {
-			w.p.imCall("destroy context", func() { w.p.x.destroyIC(w.ic) })
+			w.withIMEOp(0, w.textTargetRev, true, func() {
+				w.p.imCall("destroy context", func() { w.p.x.destroyIC(w.ic) })
+			})
 		}
 		w.ic = 0
 	}
@@ -1064,7 +1072,6 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
-	w.textInputSeq++
 	id, secure := "", false
 	session := platform.ActiveIMESession(ti)
 	if ti != nil {
@@ -1073,7 +1080,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if x11IMResetKindFor(w.textSession, w.secure, ti) == x11IMResetSessionChanged {
 		imTrace("reset window=%d field=%q->%q session=%d->%d secure=%v",
 			w.id, w.textID, id, w.textSession, session, secure)
-		w.imSessionGen++
+		w.textTargetRev++
 		w.resetPending = w.ic != 0
 		w.clearPreeditSilent()
 	}
@@ -1126,10 +1133,12 @@ func (w *window) syncIM() {
 	}
 	if w.resetPending {
 		if w.ic != 0 {
-			p.imCall("reset", func() {
-				if s := p.x.mbResetIC(w.ic); s != nil {
-					p.x.free(s)
-				}
+			w.withIMEOp(0, w.textTargetRev, true, func() {
+				p.imCall("reset", func() {
+					if s := p.x.mbResetIC(w.ic); s != nil {
+						p.x.free(s)
+					}
+				})
 			})
 			if p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 				w.resetDraining = true
@@ -1161,7 +1170,9 @@ func (w *window) applySpot() {
 	}
 	// Input methods that ignore the spot for this style report failure;
 	// that is harmless.
-	p.imCall("spot", func() { p.x.setICValues(w.ic, cPtr(xnPreeditAttributes), list, 0) })
+	w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
+		p.imCall("spot", func() { p.x.setICValues(w.ic, cPtr(xnPreeditAttributes), list, 0) })
+	})
 	p.x.free(list)
 }
 
@@ -1182,12 +1193,14 @@ func (w *window) applyICFocus() {
 	w.icFocused = want
 	imTrace("focus window=%d ic=%v", w.id, want)
 	// Both wait for a reply (Xlib asks for the filter events first).
-	w.p.imCall("focus", func() {
-		if want {
-			w.p.x.setICFocus(w.ic)
-		} else {
-			w.p.x.unsetICFocus(w.ic)
-		}
+	if want {
+		w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
+			w.p.imCall("focus", func() { w.p.x.setICFocus(w.ic) })
+		})
+		return
+	}
+	w.withIMEOp(0, w.textTargetRev, true, func() {
+		w.p.imCall("focus", func() { w.p.x.unsetICFocus(w.ic) })
 	})
 }
 
@@ -1805,7 +1818,7 @@ func (w *window) focusChange(e *xFocusChangeEvent) {
 	}
 	w.focused = focused
 	if !focused {
-		w.imSessionGen++
+		w.textTargetRev++
 	}
 	w.syncAccessibilityFocus()
 	w.updateICFocus()

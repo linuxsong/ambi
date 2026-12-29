@@ -846,11 +846,16 @@ func TestX11SecureFieldBypassesIM(t *testing.T) {
 		srv.preeditDraw(ic, 1, 0, 0, &pre)
 		h.waitFor("composition", func() bool { return len(r.preedits) > 0 && r.preedits[len(r.preedits)-1].text == "x" }, dump)
 
-		// The password field: composition dropped, context unfocused, keys
-		// decoded locally and never forwarded.
+		// The password field: composition retired silently, context unfocused,
+		// keys decoded locally and never forwarded (D4676).
 		field("pw", true)
-		h.waitFor("composition dropped", func() bool { return r.preedits[len(r.preedits)-1].text == "" }, dump)
 		h.waitFor("context unfocused", focused(false))
+		h.do(func() {
+			if len(w.preedit) != 0 || w.preeditDirty {
+				t.Errorf("password field retained preedit: %q dirty=%v", string(w.preedit), w.preeditDirty)
+			}
+			r.preedits = nil
+		})
 		forwards := srv.count(ximForwardEvent)
 		h.do(func() { r.texts = nil })
 		tx.tap('b')
@@ -863,7 +868,7 @@ func TestX11SecureFieldBypassesIM(t *testing.T) {
 		tx.tap('d')
 		h.waitFor("typed text after the commit", func() bool { return slices.Contains(r.texts, "d") }, dump)
 		h.do(func() {
-			if !slices.Equal(r.texts, []string{"b", "c", "d"}) || r.preedits[len(r.preedits)-1].text != "" {
+			if !slices.Equal(r.texts, []string{"b", "c", "d"}) || len(r.preedits) != 0 {
 				t.Errorf("in the password field: %s", dump())
 			}
 		})

@@ -259,7 +259,7 @@ func (p *plat) imLost() {
 	imTrace("lost")
 	p.im, p.imPreferred, p.imReopen = 0, false, true
 	for _, w := range p.order {
-		w.imSessionGen++
+		w.textTargetRev++
 		w.ic, w.icFocused, w.spotValid = 0, false, false
 		w.clearPreedit()
 	}

@@ -8,6 +8,18 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+type win32IMEOpFrame struct {
+	session   uint64
+	targetRev uint64
+	muteEcho  bool
+}
+
+type win32IMECommitFrame struct {
+	session         uint64
+	targetRev       uint64
+	resultDelivered bool
+}
+
 // imeState is a window's side of the input method (IMM32). The window has
 // its default input context only while a text field that is not a
 // password field is focused, so input methods take no keys elsewhere. The
@@ -15,16 +27,16 @@ import (
 // but not its composition window: the composition goes to
 // Handler.Preedit and the ui draws it in the field.
 type imeState struct {
-	focused      bool     // The framework HWND, rather than a native child, has keyboard focus.
-	enabled      bool     // the window has its input context
-	field        bool     // a text field is focused
-	id           string   // optional accessibility semantic ID
-	session      uint64   // process-wide monotonic non-zero IME session token (D4676)
-	secure       bool     // it is a password field
-	generation   uint64   // changes with the field or input context, including a switch back
-	textInputSeq uint64   // monotonic revision incremented on every SetTextInput
-	commitSeq    uint64   // monotonic counter incremented on each delivered IMECommit
-	spot         textSpot // where it is, as last told to the input method
+	focused      bool                  // The framework HWND, rather than a native child, has keyboard focus.
+	enabled      bool                  // the window has its input context
+	field        bool                  // a text field is focused
+	id           string                // optional accessibility semantic ID
+	session      uint64                // process-wide monotonic non-zero IME session token (D4676)
+	secure       bool                  // it is a password field
+	targetRev    uint64                // single binding/lifecycle epoch for the active IME target
+	activeOp     []win32IMEOpFrame     // attribution envelope stack for outbound IMM calls (D4676 P1-1)
+	activeCommit []win32IMECommitFrame // nested commitCompositionWith frame stack
+	spot         textSpot              // where it is, as last told to the input method
 
 	started      bool   // between WM_IME_STARTCOMPOSITION and WM_IME_ENDCOMPOSITION
 	preedit      string // the composition last reported to Handler.Preedit
@@ -39,6 +51,54 @@ type imeState struct {
 	caret bool // a hidden system caret marks the composition (Chinese input methods)
 }
 
+func (w *window) withIMEOp(session, targetRev uint64, muteEcho bool, fn func()) {
+	w.ime.activeOp = append(w.ime.activeOp, win32IMEOpFrame{
+		session:   session,
+		targetRev: targetRev,
+		muteEcho:  muteEcho,
+	})
+	defer func() {
+		if n := len(w.ime.activeOp); n > 0 {
+			w.ime.activeOp = w.ime.activeOp[:n-1]
+		}
+	}()
+	fn()
+}
+
+func (w *window) imeMatchesTarget(snapSession, snapRev uint64) bool {
+	return !w.closed && w.ime.focused && w.ime.enabled &&
+		snapSession != 0 && w.ime.session == snapSession && w.ime.targetRev == snapRev
+}
+
+// imeOwnsLocalState reports whether the window still owns the active, focused,
+// enabled, non-stale IME target captured as (snapSession, snapRev) (D4676 P1-1).
+func (w *window) imeOwnsLocalState(snapSession, snapRev uint64) bool {
+	return !w.ime.stale && w.imeMatchesTarget(snapSession, snapRev)
+}
+
+func (w *window) resolveIMEEnvelope() (win32IMEOpFrame, bool) {
+	if n := len(w.ime.activeOp); n > 0 {
+		top := w.ime.activeOp[n-1]
+		if top.muteEcho || top.session == 0 {
+			return win32IMEOpFrame{}, false
+		}
+		return top, true
+	}
+	if !w.imeMatchesTarget(w.ime.session, w.ime.targetRev) {
+		return win32IMEOpFrame{}, false
+	}
+	return win32IMEOpFrame{session: w.ime.session, targetRev: w.ime.targetRev}, true
+}
+
+func (w *window) markActiveCommitDelivered(session, targetRev uint64) {
+	if n := len(w.ime.activeCommit); n > 0 {
+		top := &w.ime.activeCommit[n-1]
+		if top.session == session && top.targetRev == targetRev {
+			top.resultDelivered = true
+		}
+	}
+}
+
 // imeMessage handles the WM_IME_* messages that the window takes part in.
 func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 	switch m {
@@ -49,7 +109,12 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 		return w.def(m, wParam, lParam)
 	case wmIMEStartComposition:
 		// Not passed on: DefWindowProc would have the input method show
-		// its own composition window.
+		// its own composition window. Never let a muted or mismatched START
+		// clear stale on a newer target (D4676 P1-1).
+		env, ok := w.resolveIMEEnvelope()
+		if !ok || !w.imeMatchesTarget(env.session, env.targetRev) {
+			return 0
+		}
 		w.ime.started, w.ime.stale = true, false
 		w.createCaret()
 		w.placeIME()
@@ -62,16 +127,7 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmIMEEndComposition:
-		w.ime.started, w.ime.stale = false, false
-		w.destroyCaret()
-		if w.ime.preedit != "" {
-			gen := w.ime.generation
-			if w.imeTargetCurrent(gen) {
-				w.setPreedit("", 0)
-			} else if !w.closed && w.ime.generation == gen {
-				w.ime.preedit, w.ime.preeditCaret = "", 0
-			}
-		}
+		w.wmIMEEndComposition()
 		if w.closed {
 			return 0
 		}
@@ -83,6 +139,26 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 		}
 	}
 	return w.def(m, wParam, lParam)
+}
+
+func (w *window) wmIMEEndComposition() {
+	env, ok := w.resolveIMEEnvelope()
+	if !ok || !w.imeMatchesTarget(env.session, env.targetRev) {
+		return
+	}
+	wasStale := w.ime.stale
+	w.ime.started, w.ime.stale = false, false
+	w.destroyCaret()
+	if w.ime.preedit == "" {
+		return
+	}
+	if !wasStale && w.imeOwnsLocalState(env.session, env.targetRev) {
+		w.setPreedit("", 0)
+		return
+	}
+	if w.imeMatchesTarget(env.session, env.targetRev) {
+		w.ime.preedit, w.ime.preeditCaret = "", 0
+	}
 }
 
 // imeComposition reports a WM_IME_COMPOSITION: a result is committed
@@ -111,23 +187,19 @@ func (w *window) imeComposition(lParam uintptr) {
 	w.applyIMEComposition(hasResult, resultText, hasComp, compText, compCaret)
 }
 
-func (w *window) imeTargetCurrent(generation uint64) bool {
-	return !w.closed && w.ime.focused && w.ime.enabled && !w.ime.stale && w.ime.session != 0 && w.ime.generation == generation
-}
-
 // applyIMEComposition atomically delivers a WM_IME_COMPOSITION payload
 // (GCS_RESULTSTR, GCS_COMPSTR, or cancel) through win32PlanComposition and
-// reports whether the focused field still matches afterward.
+// reports whether the focused field still owns the session afterward.
 func (w *window) applyIMEComposition(hasResult bool, resultText string, hasComp bool, compText string, compCaret int) bool {
-	generation := w.ime.generation
-	if !w.imeTargetCurrent(generation) {
+	env, ok := w.resolveIMEEnvelope()
+	if !ok || !w.imeOwnsLocalState(env.session, env.targetRev) {
 		return false
 	}
-	session := w.ime.session
-	plan := win32PlanComposition(session, hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
+	plan := win32PlanComposition(env.session, hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
 	switch plan.action {
+	case win32IMENoop:
 	case win32IMECommit:
-		w.ime.commitSeq++
+		w.markActiveCommitDelivered(env.session, env.targetRev)
 		w.ime.preedit, w.ime.preeditCaret = plan.nextPreedit, plan.nextCaret
 		w.p.enterUI()
 		w.h.IMECommit(plan.commit)
@@ -135,7 +207,7 @@ func (w *window) applyIMEComposition(hasResult bool, resultText string, hasComp 
 	case win32IMEPreedit:
 		w.deliverPreedit(plan.nextPreedit, plan.nextCaret, plan.preedit)
 	}
-	return w.imeTargetCurrent(generation)
+	return w.imeOwnsLocalState(env.session, env.targetRev)
 }
 
 // imeResult delivers a GCS_RESULTSTR (plus optional simultaneous GCS_COMPSTR).
@@ -180,7 +252,7 @@ var _ platform.CompositionController = (*window)(nil)
 
 // CommitComposition completes any active native composition for session (D4676).
 func (w *window) CommitComposition(session uint64) {
-	if session == 0 || w.closed || !w.ime.focused || !w.ime.enabled || w.ime.stale || w.ime.session != session {
+	if !w.imeOwnsLocalState(session, w.ime.targetRev) {
 		return
 	}
 	w.commitComposition()
@@ -200,46 +272,53 @@ func (w *window) commitCompositionWith(complete, cancel func()) {
 	if !w.composing() {
 		return
 	}
-	gen := w.ime.generation
-	session := w.ime.session
-	commitSeq := w.ime.commitSeq
-	complete()
-	if w.closed {
+	snapSession, snapRev := w.ime.session, w.ime.targetRev
+	if !w.imeOwnsLocalState(snapSession, snapRev) {
 		return
 	}
-	if w.ime.commitSeq == commitSeq && w.ime.preedit != "" {
-		if !w.imeTargetCurrent(gen) {
-			if !w.closed && w.ime.generation == gen {
-				w.dropCompositionSilent()
-			}
-			return
-		}
-		pre := w.ime.preedit
-		w.ime.preedit, w.ime.preeditCaret = "", 0
-		if pre = sanitizeText(pre); pre != "" {
-			w.ime.commitSeq++
-			w.p.enterUI()
-			w.h.IMECommit(platform.IMECommitEvent{
-				Session:         session,
-				FromComposition: true,
-				Text:            pre,
-			})
-			w.p.leaveUI()
-		} else {
-			w.p.enterUI()
-			w.h.Preedit(platform.PreeditEvent{Session: session})
-			w.p.leaveUI()
-		}
-		if !w.closed && w.ime.generation == gen {
-			cancel()
-			if !w.closed && w.ime.generation == gen {
-				w.ime.stale = true
-			}
-		}
+	w.ime.activeCommit = append(w.ime.activeCommit, win32IMECommitFrame{
+		session:   snapSession,
+		targetRev: snapRev,
+	})
+	idx := len(w.ime.activeCommit) - 1
+	w.withIMEOp(snapSession, snapRev, false, complete)
+	delivered := w.ime.activeCommit[idx].resultDelivered
+	w.ime.activeCommit = w.ime.activeCommit[:idx]
+	if !w.imeOwnsLocalState(snapSession, snapRev) {
 		return
 	}
-	if w.ime.generation == gen && w.ime.preedit == "" && w.ime.started {
-		cancel()
+	if !delivered && w.ime.preedit != "" {
+		w.fallbackCommitPreedit(snapSession, snapRev, cancel)
+		return
+	}
+	if w.ime.preedit == "" && w.ime.started {
+		w.withIMEOp(snapSession, snapRev, true, cancel)
+	}
+}
+
+func (w *window) fallbackCommitPreedit(snapSession, snapRev uint64, cancel func()) {
+	pre := w.ime.preedit
+	w.ime.preedit, w.ime.preeditCaret = "", 0
+	if pre = sanitizeText(pre); pre != "" {
+		w.markActiveCommitDelivered(snapSession, snapRev)
+		w.p.enterUI()
+		w.h.IMECommit(platform.IMECommitEvent{
+			Session:         snapSession,
+			FromComposition: true,
+			Text:            pre,
+		})
+		w.p.leaveUI()
+	} else {
+		w.p.enterUI()
+		w.h.Preedit(platform.PreeditEvent{Session: snapSession})
+		w.p.leaveUI()
+	}
+	if !w.imeOwnsLocalState(snapSession, snapRev) {
+		return
+	}
+	w.withIMEOp(snapSession, snapRev, true, cancel)
+	if w.imeMatchesTarget(snapSession, snapRev) {
+		w.ime.stale = true
 	}
 }
 
@@ -254,8 +333,9 @@ func (w *window) dropCompositionSilentWith(cancel func()) {
 	if !w.composing() {
 		return
 	}
+	snapSession, snapRev := w.ime.session, w.ime.targetRev
 	w.ime.preedit, w.ime.preeditCaret = "", 0
-	cancel()
+	w.withIMEOp(snapSession, snapRev, true, cancel)
 }
 
 // dropComposition cancels the native composition without committing or
@@ -270,7 +350,7 @@ func (w *window) dropComposition() {
 // composition still held when ImmNotifyIME returns makes the window
 // ignore what follows.
 func (w *window) cancelComposition() {
-	gen := w.ime.generation
+	snapSession, snapRev := w.ime.session, w.ime.targetRev
 	w.ime.started, w.ime.stale = false, false
 	w.destroyCaret()
 	himc := call(procImmGetContext, w.hwnd)
@@ -278,8 +358,10 @@ func (w *window) cancelComposition() {
 		return
 	}
 	w.ime.stale = true
-	call(procImmNotifyIME, himc, niCompositionStr, cpsCancel, 0)
-	if !w.closed && w.ime.generation == gen {
+	w.withIMEOp(snapSession, snapRev, true, func() {
+		call(procImmNotifyIME, himc, niCompositionStr, cpsCancel, 0)
+	})
+	if w.imeMatchesTarget(snapSession, snapRev) {
 		w.ime.stale = int32(call(procImmGetCompositionStringW, himc, gcsCompStr, 0, 0)) > 0
 	}
 	call(procImmReleaseContext, w.hwnd, himc)
@@ -310,16 +392,21 @@ func (w *window) createCaret() {
 // WM_KILLFOCUS commit does not run: the composition would otherwise
 // carry over to the next window that focuses a text field.
 func (w *window) releaseIME() {
+	oldSession, oldRev := w.ime.session, w.ime.targetRev
 	hadComp := w.composing() || w.ime.stale
+	w.ime.targetRev++
+	w.ime.session, w.ime.field = 0, false
 	w.ime.preedit, w.ime.preeditCaret = "", 0
-	if hadComp {
-		w.cancelComposition()
-	}
-	w.destroyCaret()
-	if w.ime.enabled {
-		w.ime.enabled = false
-		call(procImmAssociateContextEx, w.hwnd, 0, 0)
-	}
+	w.withIMEOp(oldSession, oldRev, true, func() {
+		if hadComp {
+			w.cancelComposition()
+		}
+		w.destroyCaret()
+		if w.ime.enabled {
+			w.ime.enabled = false
+			call(procImmAssociateContextEx, w.hwnd, 0, 0)
+		}
+	})
 }
 
 func (w *window) destroyCaret() {
@@ -397,8 +484,6 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
-	w.ime.textInputSeq++
-	seq := w.ime.textInputSeq
 	id, secure := "", false
 	session := platform.ActiveIMESession(ti)
 	if ti != nil {
@@ -410,9 +495,12 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		spot = spotOf(ti)
 	}
 	if win32SessionResetKindFor(w.ime.session, w.ime.secure, ti) == win32SessionChanged {
-		w.ime.generation++
-		w.dropCompositionSilent()
-		if w.closed || w.ime.textInputSeq != seq {
+		oldSession, oldRev := w.ime.session, w.ime.targetRev
+		w.ime.targetRev++
+		cancelRev := w.ime.targetRev
+		w.ime.field, w.ime.session = false, 0
+		w.withIMEOp(oldSession, oldRev, true, w.dropCompositionSilent)
+		if w.closed || w.ime.targetRev != cancelRev {
 			return
 		}
 	}
@@ -431,17 +519,27 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 
 // syncIMEContext keeps the default context on the focused framework HWND.
 // A WebView2 child manages its own keyboard focus and input context.
+// Disassociating wraps the call in a muted old-target envelope; associating
+// wraps the call in a live new-target envelope (D4676 P1-1).
 func (w *window) syncIMEContext() bool {
 	enabled := w.ime.focused && w.ime.session != 0 && !w.ime.secure
 	if enabled == w.ime.enabled {
 		return false
 	}
-	w.ime.enabled = enabled
-	w.ime.generation++
-	var flags uintptr
-	if enabled {
-		flags = iaceDefault
+	if !enabled {
+		oldSession, oldRev := w.ime.session, w.ime.targetRev
+		w.ime.targetRev++
+		w.ime.enabled = false
+		w.withIMEOp(oldSession, oldRev, true, func() {
+			call(procImmAssociateContextEx, w.hwnd, 0, 0)
+		})
+		return true
 	}
-	call(procImmAssociateContextEx, w.hwnd, 0, flags)
+	w.ime.targetRev++
+	w.ime.enabled = true
+	newSession, newRev := w.ime.session, w.ime.targetRev
+	w.withIMEOp(newSession, newRev, false, func() {
+		call(procImmAssociateContextEx, w.hwnd, 0, iaceDefault)
+	})
 	return true
 }

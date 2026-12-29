@@ -632,7 +632,14 @@ func (p *plat) dispatch(ev *xEvent) {
 		}
 		return
 	}
-	consumed := p.x.filterEvent(ev, 0) != 0
+	var consumed bool
+	if w := p.windows[ev.any().Window]; w != nil {
+		w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
+			consumed = p.x.filterEvent(ev, 0) != 0
+		})
+	} else {
+		consumed = p.x.filterEvent(ev, 0) != 0
+	}
 	if p.ffiTripped() {
 		return
 	}

@@ -923,21 +923,24 @@ func TestWaylandShutdownSkipsWindowTeardownProtocolCalls(t *testing.T) {
 		p, w, base := newTestWaylandWindow(mc)
 		h := &testShutdownDragTextHandler{testPresentHandler: base}
 		w.handler = h
-		seat := &inputSeat{input: p.input, textInputProxy: 8003, textWindow: w, field: "notes"}
+		w.textInput = platform.TextInput{Session: 1, ID: "notes"}
+		w.hasTextInput = true
+		seat := &inputSeat{input: p.input}
+		seat.textInputProxy, seat.textWindow, seat.session, seat.field, seat.preeditActive = 8003, w, 1, "notes", true
 		p.input.seats[1] = seat
 
 		var ss platform.ShutdownSafety = p
 		ss.MarkRenderThreadAbandoned()
-		seat.resetTextInput(true)
+		seat.freezeUnboundWindow(w, true)
 
 		mc.mu.Lock()
 		calls := len(mc.calls)
 		mc.mu.Unlock()
 		if calls != 0 {
-			t.Fatalf("resetTextInput while abandoned issued %d marshal calls, want 0", calls)
+			t.Fatalf("freezeUnboundWindow while abandoned issued %d marshal calls, want 0", calls)
 		}
-		if h.preedits != 1 || seat.field != "" {
-			t.Fatalf("local Preedit or field reset failed: preedits=%d field=%q", h.preedits, seat.field)
+		if h.preedits != 1 || seat.session != 0 || seat.field != "" {
+			t.Fatalf("local Preedit or session reset failed: preedits=%d session=%d field=%q", h.preedits, seat.session, seat.field)
 		}
 	})
 

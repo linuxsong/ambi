@@ -83,7 +83,8 @@ func (h *changingIMEFocus) IMECommit(e platform.IMECommitEvent) {
 
 func TestIMEFocusChangeWithinBatch(t *testing.T) {
 	for _, reenable := range []bool{false, true} {
-		h := &changingIMEFocus{imeRecorder: imeRecorder{session: 1, id: "web"}}
+		h := &changingIMEFocus{}
+		h.session, h.id = 1, "web"
 		p := &Platform{client: &client{
 			version: func(uintptr) uint32 { return 1 },
 			marshal: func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr {
@@ -92,10 +93,8 @@ func TestIMEFocusChangeWithinBatch(t *testing.T) {
 			},
 		}}
 		w := &window{p: p, handler: h, textInput: platform.TextInput{Session: 1, ID: "web"}, hasTextInput: true}
-		s := &inputSeat{
-			input:         &input{p: p},
-			seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w, session: 1, field: "web", enabledAt: 1, commits: 1},
-		}
+		s := &inputSeat{input: &input{p: p}}
+		s.textInputProxy, s.textWindow, s.session, s.field, s.enabledAt, s.commits = 9, w, 1, "web", 1, 1
 		h.onClear = func() {
 			if reenable {
 				s.enabledAt, s.commits = 3, 3
@@ -338,6 +337,14 @@ func TestTextInputTransaction(t *testing.T) {
 		t.Fatalf("late event applied to a new active session: %v", h.events)
 	}
 	w.SetTextInput(&platform.TextInput{Session: 2, ID: "b", CaretH: 16})
+	// Two-phase done barrier: disable+commit first, then matching done enables Session 2.
+	if s.wirePhase != wireAwaitingDisableDone || s.session != 0 {
+		t.Fatalf("session switch did not enter wireAwaitingDisableDone: phase=%v session=%d", s.wirePhase, s.session)
+	}
+	s.applyTextInput(s.commits)
+	if s.wirePhase != wireIdle || s.session != 2 {
+		t.Fatalf("matching done after disable did not enable Session 2: phase=%v session=%d", s.wirePhase, s.session)
+	}
 	serial := s.commits
 	s.batch = textInputBatch{commit: "stale"}
 	s.applyTextInput(serial - 1)
@@ -437,25 +444,25 @@ func TestIMEResetClearsStateBeforePreeditCallback(t *testing.T) {
 				return
 			}
 			reentered = true
-			sawCleanState = s.session == 0 && s.field == "" && s.batch == (textInputBatch{}) && s.sent == (textInputSnapshot{}) && !s.waitForDone
+			sawCleanState = s.session == 0 && s.field == "" && s.batch == (textInputBatch{}) && s.sent == (textInputSnapshot{}) && !s.waitForDone && s.wirePhase == wireIdle
 			h.session, h.id = 2, "b"
 			w.SetTextInput(&platform.TextInput{Session: 2, ID: "b", CaretH: 16})
 		}
 
-		s.resetTextInputForWindow(w, true, true)
+		s.freezeUnboundWindow(w, true)
 
 		if !sawCleanState {
-			t.Fatal("resetTextInputForWindow dispatched Preedit before clearing seat state")
+			t.Fatal("freezeUnboundWindow dispatched Preedit before clearing seat state")
 		}
 		if s.session != 2 || s.field != "b" {
-			t.Fatalf("resetTextInputForWindow clobbered reentrant field: got session=%d field=%q, want 2/%q", s.session, s.field, "b")
+			t.Fatalf("freezeUnboundWindow clobbered reentrant field: got session=%d field=%q, want 2/%q", s.session, s.field, "b")
 		}
 		if !slices.Contains(*ops, 1) {
 			t.Fatalf("reentrant SetTextInput did not enable new field: ops=%v", *ops)
 		}
 	})
 
-	t.Run("reentrantResetDoesNotDoubleDisableOrRecurse", func(t *testing.T) {
+	t.Run("reentrantFreezeDoesNotDoubleNotifyOrRecurse", func(t *testing.T) {
 		h := newReentrantIMEHandler("hi", 0)
 		_, w, s, ops := newTestIMESeat(h)
 		w.SetTextInput(&platform.TextInput{Session: 1, ID: "a", CaretH: 16})
@@ -465,16 +472,16 @@ func TestIMEResetClearsStateBeforePreeditCallback(t *testing.T) {
 		preeditCalls := 0
 		h.onPreedit = func() {
 			preeditCalls++
-			s.resetTextInputForWindow(w, true, true)
+			s.freezeUnboundWindow(w, true)
 		}
 
-		s.resetTextInputForWindow(w, true, true)
+		s.freezeUnboundWindow(w, true)
 
 		if preeditCalls != 1 {
 			t.Fatalf("Preedit called %d times, want 1", preeditCalls)
 		}
-		if !slices.Equal(*ops, []uint32{2, 7}) {
-			t.Fatalf("ops = %v, want single [disable commit]", *ops)
+		if len(*ops) != 0 {
+			t.Fatalf("freezeUnboundWindow emitted unexpected wire ops: %v", *ops)
 		}
 	})
 }
@@ -748,12 +755,13 @@ func TestWaylandAnonymousSessionAndD4676Semantics(t *testing.T) {
 		},
 	}
 	p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
-	h := &sessionIMEHandler{
-		imeRecorder: imeRecorder{session: 77, doc: platform.TextState{Text: "hello", SelStart: 5, SelEnd: 5, MarkStart: -1, MarkEnd: -1}},
-	}
+	h := &sessionIMEHandler{}
+	h.session = 77
+	h.doc = platform.TextState{Text: "hello", SelStart: 5, SelEnd: 5, MarkStart: -1, MarkEnd: -1}
 	w := &window{p: p, surface: 42, handler: h, scale: 1}
 	p.windows[w.surface] = w
-	s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+	s := &inputSeat{input: p.input}
+	s.textInputProxy, s.textWindow = 9, w
 	p.input.seats[1] = s
 
 	// 1. Anonymous field (Session > 0, ID == "") enables once and stays idempotent across frames;
@@ -801,15 +809,21 @@ func TestWaylandAnonymousSessionAndD4676Semantics(t *testing.T) {
 		t.Fatalf("causes = %v, want [%d %d]", causes, imeChangeInputMethod, imeChangeOther)
 	}
 
-	// 4. Switching Session silently issues disable + enable without echoing Preedit("") back into Handler.
+	// 4. Switching Session silently issues disable+commit first (single in-flight commit, P0-2),
+	//    then matching done enables the new session without echoing Preedit("") back into Handler.
 	s.batch = textInputBatch{preedit: "拼", cursorBegin: 3, cursorEnd: 3}
 	s.applyTextInput(s.commits)
 	h.events = nil
 	ops = nil
 	h.session = 78
 	w.SetTextInput(&platform.TextInput{Session: 78, ID: "", CaretX: 10, CaretY: 20, CaretH: 16})
-	if len(h.events) != 0 || !slices.Contains(ops, 2) || !slices.Contains(ops, 1) || s.session != 78 {
-		t.Fatalf("Session switch did not silently disable+enable: events=%v ops=%v session=%d", h.events, ops, s.session)
+	if len(h.events) != 0 || !slices.Equal(ops, []uint32{2, 7}) || s.wirePhase != wireAwaitingDisableDone || s.session != 0 {
+		t.Fatalf("Session switch did not barrier on disable+commit: events=%v ops=%v phase=%v session=%d", h.events, ops, s.wirePhase, s.session)
+	}
+	ops = nil
+	s.applyTextInput(s.commits)
+	if len(h.events) != 0 || !slices.Contains(ops, 1) || s.wirePhase != wireIdle || s.session != 78 {
+		t.Fatalf("matching done after disable did not enable Session 78: events=%v ops=%v phase=%v session=%d", h.events, ops, s.wirePhase, s.session)
 	}
 
 	// 5. Consecutive atomic IMECommit(HasNextPreedit) followed by same-frame pure Preedit
@@ -854,12 +868,13 @@ func TestWaylandWaitForDoneSurroundingAndSilentEmptyDone(t *testing.T) {
 			},
 		}
 		p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
-		h := &sessionIMEHandler{
-			imeRecorder: imeRecorder{session: 77, doc: platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}},
-		}
+		h := &sessionIMEHandler{}
+		h.session = 77
+		h.doc = platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}
 		w := &window{p: p, surface: 42, handler: h, scale: 1}
 		p.windows[w.surface] = w
-		s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+		s := &inputSeat{input: p.input}
+		s.textInputProxy, s.textWindow = 9, w
 		p.input.seats[1] = s
 		return w, s, h, &sentSurrounds
 	}
@@ -910,10 +925,125 @@ func TestWaylandWaitForDoneSurroundingAndSilentEmptyDone(t *testing.T) {
 		h.events = nil
 		h.session = 78
 		w.SetTextInput(&platform.TextInput{Session: 78, Text: "old", SelStart: 3, SelEnd: 3, CaretH: 16})
+		// First done acknowledges disable and enables Session 78; second empty done must not echo Preedit.
+		s.applyTextInput(s.commits)
 		s.batch = textInputBatch{}
 		s.applyTextInput(s.commits)
-		if len(h.events) != 0 {
-			t.Fatalf("empty done after session switch echoed Preedit: events=%v", h.events)
+		if len(h.events) != 0 || s.session != 78 {
+			t.Fatalf("empty done after session switch echoed Preedit: events=%v session=%d", h.events, s.session)
+		}
+	})
+}
+
+func TestWaylandLeaveZeroWireDisableTwoPhaseDoneBarrierAndMultiSeat(t *testing.T) {
+	t.Run("leaveDuringWaitForDoneEmitsZeroWireOpsAndPreservesTextWindowRev", func(t *testing.T) {
+		h := newReentrantIMEHandler("hello", 5)
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{Session: 1, ID: "a", CaretH: 16})
+		s.preeditActive = true
+		s.waitForDone = true
+		winRevBefore := w.textWindowRev
+		seatRevBefore := s.seatTargetRev
+		*ops = nil
+
+		// P0-1: leave must only freeze local seat state and NEVER emit wire disable+commit.
+		s.textInputEvent(1, []uintptr{w.surface})
+		if len(*ops) != 0 {
+			t.Fatalf("leave emitted wire ops %v, want 0 (text-input-unstable-v3.xml:347-356)", *ops)
+		}
+		if w.textWindowRev != winRevBefore {
+			t.Fatalf("leave mutated window.textWindowRev: %d -> %d", winRevBefore, w.textWindowRev)
+		}
+		if s.seatTargetRev <= seatRevBefore || s.textWindow != nil || s.session != 0 || s.wirePhase != wireIdle || s.waitForDone {
+			t.Fatalf("leave did not freeze local seat state: seatRev=%d->%d win=%v sess=%d phase=%v wait=%v",
+				seatRevBefore, s.seatTargetRev, s.textWindow, s.session, s.wirePhase, s.waitForDone)
+		}
+		if !slices.Equal(h.events, []string{`preedit "" 0`}) {
+			t.Fatalf("leave Preedit clear = %v", h.events)
+		}
+	})
+
+	t.Run("twoPhaseDoneBarrierUnderWaitForDone", func(t *testing.T) {
+		h := newReentrantIMEHandler("hello", 5)
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{Session: 1, CaretX: 10, CaretH: 16})
+		w.SetTextInput(&platform.TextInput{Session: 1, CaretX: 20, CaretH: 16})
+		// Trigger waitForDone via stale done(1) while commits==2.
+		s.batch = textInputBatch{preedit: "拼", cursorBegin: 3, cursorEnd: 3}
+		s.applyTextInput(1)
+		if !s.waitForDone {
+			t.Fatal("expected waitForDone=true after stale serial")
+		}
+		*ops = nil
+		h.events = nil
+
+		// Switch session while waitForDone: freeze local state and record wireNeedDisable (0 wire ops).
+		h.session = 2
+		w.SetTextInput(&platform.TextInput{Session: 2, CaretX: 10, CaretH: 16})
+		if len(*ops) != 0 || s.wirePhase != wireNeedDisable || s.session != 0 || !s.waitForDone {
+			t.Fatalf("switch during waitForDone violated single in-flight commit: ops=%v phase=%v sess=%d wait=%v",
+				*ops, s.wirePhase, s.session, s.waitForDone)
+		}
+
+		// Stale done serial while waiting must be ignored.
+		s.batch = textInputBatch{commit: "STALE"}
+		s.applyTextInput(s.commits - 1)
+		if len(*ops) != 0 || len(h.events) != 0 || s.wirePhase != wireNeedDisable {
+			t.Fatalf("stale done advanced wireNeedDisable: ops=%v events=%v phase=%v", *ops, h.events, s.wirePhase)
+		}
+
+		// Matching done(2): emit ONLY disable+commit (op 2, 7) and enter wireAwaitingDisableDone.
+		// Never issue enable+commit in the same callback!
+		s.applyTextInput(s.commits)
+		if !slices.Equal(*ops, []uint32{2, 7}) || s.wirePhase != wireAwaitingDisableDone || !s.waitForDone || s.session != 0 {
+			t.Fatalf("first barrier done did not issue sole disable+commit: ops=%v phase=%v wait=%v sess=%d",
+				*ops, s.wirePhase, s.waitForDone, s.session)
+		}
+
+		// Second matching done(3): acknowledge disable, transition to wireIdle, and enable Session 2.
+		*ops = nil
+		s.applyTextInput(s.commits)
+		if !slices.Contains(*ops, 1) || s.wirePhase != wireIdle || s.waitForDone || s.session != 2 {
+			t.Fatalf("second barrier done did not enable Session 2: ops=%v phase=%v wait=%v sess=%d",
+				*ops, s.wirePhase, s.waitForDone, s.session)
+		}
+	})
+
+	t.Run("multiSeatIsolationAndAXIDOnlyUpdate", func(t *testing.T) {
+		h := newReentrantIMEHandler("hello", 5)
+		p, w, s1, ops := newTestIMESeat(h)
+		s2 := &inputSeat{input: p.input}
+		s2.textInputProxy, s2.textWindow = 10, w
+		p.input.seats[2] = s2
+
+		w.SetTextInput(&platform.TextInput{Session: 1, ID: "ax-1", CaretX: 10, CaretH: 16})
+		if s1.session != 1 || s2.session != 1 {
+			t.Fatalf("both seats should bind Session 1: s1=%d s2=%d", s1.session, s2.session)
+		}
+		winRev := w.textWindowRev
+		s1Rev, s2Rev := s1.seatTargetRev, s2.seatTargetRev
+		*ops = nil
+
+		// AX-ID-only update under same Session does not bump textWindowRev or emit ops.
+		w.SetTextInput(&platform.TextInput{Session: 1, ID: "ax-2", CaretX: 10, CaretH: 16})
+		if w.textWindowRev != winRev || s1.seatTargetRev != s1Rev || s2.seatTargetRev != s2Rev || len(*ops) != 0 || s1.field != "ax-2" || s2.field != "ax-2" {
+			t.Fatalf("ID-only update mutated revisions or sent ops: winRev=%d->%d ops=%v f1=%q f2=%q",
+				winRev, w.textWindowRev, *ops, s1.field, s2.field)
+		}
+
+		// Seat 1 leaving must not mutate window.textWindowRev or Seat 2's seatTargetRev/session.
+		s1.textInputEvent(1, []uintptr{w.surface})
+		if w.textWindowRev != winRev || s2.seatTargetRev != s2Rev || s2.session != 1 || len(*ops) != 0 {
+			t.Fatalf("seat1 leave polluted window or seat2: winRev=%d->%d s2Rev=%d->%d s2Sess=%d ops=%v",
+				winRev, w.textWindowRev, s2Rev, s2.seatTargetRev, s2.session, *ops)
+		}
+
+		// Seat 2 continues receiving IME commits independently.
+		h.events = nil
+		s2.batch = textInputBatch{commit: "OK"}
+		s2.applyTextInput(s2.commits)
+		if !slices.Equal(h.events, []string{`imecommit del=0,0 text="OK"`}) {
+			t.Fatalf("seat2 commit affected by seat1 leave: events=%v", h.events)
 		}
 	})
 }
@@ -942,12 +1072,13 @@ func TestWaylandR3CauseSequenceAndMatchesReentrancy(t *testing.T) {
 			},
 		}
 		p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
-		h := &sessionIMEHandler{
-			imeRecorder: imeRecorder{session: 77, doc: platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}},
-		}
+		h := &sessionIMEHandler{}
+		h.session = 77
+		h.doc = platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}
 		w := &window{p: p, surface: 42, handler: h, scale: 1}
 		p.windows[w.surface] = w
-		s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+		s := &inputSeat{input: p.input}
+		s.textInputProxy, s.textWindow = 9, w
 		p.input.seats[1] = s
 		return w, s, h, &sentSurrounds, &sentCauses
 	}

@@ -109,7 +109,7 @@ type window struct {
 	title         string
 	textInput     platform.TextInput
 	hasTextInput  bool
-	textInputSeq  uint64 // monotonic revision incremented on every SetTextInput
+	textWindowRev uint64 // monotonic revision for semantic text-input changes, hide, or close (never seat enter/leave)
 	accessibility *windowAccessibility
 	webHosts      *linuxwpe.WindowHosts
 

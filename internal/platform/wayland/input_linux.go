@@ -157,7 +157,7 @@ func (i *input) removeSeat(name uint32) {
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prevText, false, true)
+		s.freezeUnboundWindow(prevText, true)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()
@@ -214,6 +214,7 @@ type seatRetireSnapshot struct {
 	retiredTouch    []wlTouchContact
 	tabletPlans     []tabletRetirePlan
 	prevTextSession uint64
+	deferDisable    bool
 }
 
 func (i *input) windowClosed(w *window) {
@@ -223,6 +224,7 @@ func (i *input) windowClosed(w *window) {
 func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	if w != nil {
 		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+		w.textWindowRev++
 	}
 	if i == nil || w == nil {
 		return
@@ -249,9 +251,17 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	for idx := range snaps {
 		sn := &snaps[idx]
 		s := sn.seat
-		if sn.prevTextSession != 0 && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
-			s.p.send(s.textInputProxy, 2)
-			s.commitTextInput("disable")
+		if sn.prevTextSession == 0 || s.textInputProxy == 0 || s.p == nil || s.p.skipNativeCleanup() {
+			continue
+		}
+		if sn.deferDisable {
+			continue
+		}
+		s.p.send(s.textInputProxy, 2)
+		s.commitTextInput("disable")
+		if mode == retireHide {
+			s.wirePhase = wireAwaitingDisableDone
+			s.waitForDone = true
 		}
 	}
 	if mode == retireHide {
@@ -318,9 +328,19 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 	}
 	if s.textWindow == w {
 		snap.prevTextSession = s.session
-		s.clearLocalState()
+		wasWaiting := s.waitForDone
+		s.seatTargetRev++
 		if mode == retireClose {
+			s.clearAllLocalState()
 			s.textWindow = nil
+		} else {
+			s.clearSessionLocalState()
+			s.pendingWindow, s.pendingWinRev = nil, 0
+			if snap.prevTextSession != 0 && wasWaiting {
+				snap.deferDisable = true
+				s.wirePhase = wireNeedDisable
+				s.waitForDone = true
+			}
 		}
 	}
 	if s.focused == w {

@@ -2,7 +2,9 @@ package wayland
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -116,6 +118,16 @@ func TestWaylandChangeCauseAndSyncAction(t *testing.T) {
 	if got := waylandSyncAction(7, &platform.TextInput{ID: "named-zero"}); got != waylandSyncDisable {
 		t.Fatalf("Session==0 with non-empty ID = %v, want waylandSyncDisable", got)
 	}
+
+	a := platform.TextInput{Session: 7, ID: "ax-1", CaretX: 10, CaretH: 16}
+	b := platform.TextInput{Session: 7, ID: "ax-2", CaretX: 10, CaretH: 16}
+	c := platform.TextInput{Session: 7, ID: "ax-1", CaretX: 20, CaretH: 16}
+	if !waylandTextInputSemanticEqual(a, b) {
+		t.Fatal("ID-only difference must be semantically equal")
+	}
+	if waylandTextInputSemanticEqual(a, c) {
+		t.Fatal("CaretX difference must not be semantically equal")
+	}
 }
 
 func TestWaylandCommittedSurrounding(t *testing.T) {
@@ -194,5 +206,24 @@ func TestWaylandDoneChangeCause(t *testing.T) {
 	}
 	if got := waylandDoneChangeCause(false, 3, 2, extTI, imeChangeInputMethod); got != imeChangeOther {
 		t.Fatalf("newer-seq TextChangeExternal cause = %d, want %d", got, imeChangeOther)
+	}
+}
+
+func TestWaylandTrimSurroundingBoundaries(t *testing.T) {
+	text := strings.Repeat("a🙂中", 1400)
+	for _, offsets := range [][2]int{{0, 0}, {1, 1}, {5606, 5594}, {len(text), len(text)}, {5594, 5606}} {
+		cursor, anchor := textRuneFloor(text, offsets[0]), textRuneFloor(text, offsets[1])
+		got := trimSurrounding(text, offsets[0], offsets[1])
+		if !got.valid || len(got.text) > maxSurroundingBytes || !utf8.ValidString(got.text) {
+			t.Fatalf("invalid cropped surrounding (%d, %d), length %d", cursor, anchor, len(got.text))
+		}
+		start := cursor - got.cursor
+		if start < 0 || start+len(got.text) > len(text) || got.text != text[start:start+len(got.text)] ||
+			got.anchor != anchor-start {
+			t.Fatalf("invalid offsets (%d, %d) in cropped document", got.cursor, got.anchor)
+		}
+	}
+	if trimSurrounding(text, 0, len(text)).valid {
+		t.Fatal("selection exceeding maxSurroundingBytes must not be advertised")
 	}
 }

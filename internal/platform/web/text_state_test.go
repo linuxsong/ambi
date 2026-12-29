@@ -256,6 +256,12 @@ func TestWebTextStateTransitions(t *testing.T) {
 		t.Fatalf("clearing declared Secure field failed: res=%+v decl=%t sec=%t", res, sec.declared, sec.secure)
 	}
 
+	// Direct fail-closed guard in desiredMode when declared without a non-zero Session.
+	zeroSess := webTextState{declared: true, fieldID: "ax-only", session: 0}
+	if got := zeroSess.desiredMode(true); got != textModeOff {
+		t.Fatalf("desiredMode with declared=true session=0 = %d, want textModeOff", got)
+	}
+
 	// Overflow guard at maxSafeJSInt fails closed to textModeOff.
 	var ov webTextState
 	ov.sessionGen = maxSafeJSInt

@@ -433,11 +433,11 @@ func TestDarwinSessionAndFailClosedQueries(t *testing.T) {
 	rec := &recorder{doc: &fakeDoc{text: "ok", caret: 2}, activeSession: 10}
 	wSess := &window{ready: true, h: rec}
 	wSess.setDrawn(anon1)
-	if _, sess, ok := wSess.imeTextState(); !ok || sess != 10 {
+	if _, sess, _, ok := wSess.imeTextState(); !ok || sess != 10 {
 		t.Fatalf("active Session should return TextState, got sess=%d ok=%v", sess, ok)
 	}
 	rec.activeSession = 99
-	if _, _, ok := wSess.imeTextState(); ok {
+	if _, _, _, ok := wSess.imeTextState(); ok {
 		t.Fatal("mismatched Session must reject imeTextState")
 	}
 
@@ -445,11 +445,11 @@ func TestDarwinSessionAndFailClosedQueries(t *testing.T) {
 	legacy := &darwinLegacyOnlyHandler{state: platform.TextState{Text: "ok", SelStart: 2, SelEnd: 2, MarkStart: -1, MarkEnd: -1}}
 	wLegacy := &window{ready: true, h: legacy}
 	wLegacy.setDrawn(&platform.TextInput{ID: "legacy"})
-	if _, _, ok := wLegacy.imeTextState(); ok {
+	if _, _, _, ok := wLegacy.imeTextState(); ok {
 		t.Fatal("Session == 0 must fail closed on imeTextState")
 	}
 	wLegacy.setDrawn(&platform.TextInput{Session: 12, ID: "legacy"})
-	if _, _, ok := wLegacy.imeTextState(); ok {
+	if _, _, _, ok := wLegacy.imeTextState(); ok {
 		t.Fatal("handler without TextInputSessionReader must fail closed on imeTextState")
 	}
 }
@@ -480,6 +480,8 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 	}
 
 	var activeICDiscard func()
+	var activeICInvalidate func()
+	var activeICHandleEvent func(objc.ID) bool
 	var activeICObj objc.ID
 
 	onAnyMain(t, func() {
@@ -498,7 +500,20 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 				},
 				{
 					Cmd: sel("invalidateCharacterCoordinates"),
-					Fn:  func(objc.ID, objc.SEL) {},
+					Fn: func(objc.ID, objc.SEL) {
+						if activeICInvalidate != nil {
+							activeICInvalidate()
+						}
+					},
+				},
+				{
+					Cmd: sel("handleEvent:"),
+					Fn: func(_ objc.ID, _ objc.SEL, ev objc.ID) bool {
+						if activeICHandleEvent != nil {
+							return activeICHandleEvent(ev)
+						}
+						return false
+					},
 				},
 			})
 			if err != nil {
@@ -523,7 +538,12 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		ic := send(objc.ID(icCls), "new")
 		defer send(ic, "release")
 		activeICObj = ic
-		defer func() { activeICObj = 0; activeICDiscard = nil }()
+		defer func() {
+			activeICObj = 0
+			activeICDiscard = nil
+			activeICInvalidate = nil
+			activeICHandleEvent = nil
+		}()
 		view := send(objc.ID(viewCls), "new")
 		defer send(view, "release")
 
@@ -536,13 +556,13 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		h.onTextState = func() {
 			w.setDrawn(&platform.TextInput{Session: 2})
 		}
-		if _, _, ok := w.imeTextState(); ok {
+		if _, _, _, ok := w.imeTextState(); ok {
 			t.Error("imeTextState succeeded after reentrant setDrawn inside TextStateFor")
 		}
 		h.onTextState = nil
 		h.activeSession = 2
 		h.onTextState = func() { w.closed = true }
-		if _, _, ok := w.imeTextState(); ok {
+		if _, _, _, ok := w.imeTextState(); ok {
 			t.Error("imeTextState succeeded after reentrant close inside TextStateFor")
 		}
 		h.onTextState = nil
@@ -552,7 +572,7 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		var sawMuted bool
 		activeICDiscard = func() {
 			discards++
-			sawMuted = w.ime.muted
+			sawMuted = w.imeMuted()
 		}
 		w = &window{ready: true, h: h, view: view}
 		h.activeSession = 10
@@ -569,8 +589,8 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		w.CommitComposition(10)
 		h.onIMECommit = nil
 		wantLog(t, &h.recorder, "recursive CommitComposition single delivery", "imecommit:拼")
-		if discards != 1 || !sawMuted || w.ime.muted {
-			t.Errorf("CommitComposition discard state: discards=%d sawMuted=%v postMuted=%v", discards, sawMuted, w.ime.muted)
+		if discards != 1 || !sawMuted || w.imeMuted() {
+			t.Errorf("CommitComposition discard state: discards=%d sawMuted=%v postMuted=%v", discards, sawMuted, w.imeMuted())
 		}
 
 		// 3. endComposition skips discardInput when IMECommit reentrantly switches session.
@@ -625,5 +645,50 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		if discards != 1 {
 			t.Errorf("same-session setDrawn inside CommitComposition skipped discardInput: discards=%d, want 1", discards)
 		}
+
+		// 6. invalidateCharacterCoordinates pushes an activeOp envelope; reentrant
+		//    session switch inside it fails closed on stale callbacks and aborts outer setDrawn (P1-2).
+		w = &window{ready: true, h: h, view: view}
+		h.activeSession = 60
+		h.doc = &fakeDoc{text: "abc", caret: 3}
+		w.setDrawn(&platform.TextInput{Session: 60, CaretX: 10, CaretY: 10, CaretH: 16})
+		h.takeLog()
+		var sawOpDepth int
+		var sawEnvelopeSession uint64
+		var rejectedAfterSwitch bool
+		activeICInvalidate = func() {
+			sawOpDepth = len(w.ime.activeOp)
+			if sawOpDepth > 0 {
+				sawEnvelopeSession = w.ime.activeOp[sawOpDepth-1].session
+			}
+			h.activeSession = 61
+			w.setDrawn(&platform.TextInput{Session: 61, CaretX: 20, CaretY: 10, CaretH: 16})
+			// Outer activeOp still belongs to Session 60, so stale insertText must be rejected.
+			w.imeInsertText("LEAK", noRange)
+			rejectedAfterSwitch = len(h.takeLog()) == 0
+		}
+		toggled, applied = w.setDrawn(&platform.TextInput{Session: 60, CaretX: 30, CaretY: 10, CaretH: 16})
+		activeICInvalidate = nil
+		if sawOpDepth != 1 || sawEnvelopeSession != 60 || !rejectedAfterSwitch || toggled || applied || w.ime.session != 61 {
+			t.Errorf("invalidateCharacterCoordinates envelope guard failed: depth=%d envSess=%d rej=%v toggled=%v applied=%v sess=%d",
+				sawOpDepth, sawEnvelopeSession, rejectedAfterSwitch, toggled, applied, w.ime.session)
+		}
+
+		// 7. imeMouse pushes activeOp and rechecks ownerSession/ownerRev before setting w.ime.mouse
+		//    or ending composition when handleEvent: reentrantly switches sessions (P1-2).
+		w = &window{ready: true, h: h, view: view}
+		h.activeSession = 70
+		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "拼", preeditCaret: 3}
+		w.setDrawn(&platform.TextInput{Session: 70})
+		h.takeLog()
+		activeICHandleEvent = func(objc.ID) bool {
+			h.activeSession = 71
+			w.setDrawn(&platform.TextInput{Session: 71})
+			return true
+		}
+		if !w.imeMouse(0, platform.PointerDown) || w.ime.mouse || w.ime.session != 71 {
+			t.Errorf("imeMouse set mouse=true on switched session: mouse=%v sess=%d", w.ime.mouse, w.ime.session)
+		}
+		activeICHandleEvent = nil
 	})
 }

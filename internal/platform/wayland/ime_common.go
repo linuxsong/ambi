@@ -106,6 +106,14 @@ const (
 	waylandSyncSwitchSession
 )
 
+// waylandTextInputSemanticEqual reports whether two TextInput snapshots are
+// identical across all IME-relevant fields, ignoring accessibility ID only.
+func waylandTextInputSemanticEqual(a, b platform.TextInput) bool {
+	a.ID = ""
+	b.ID = ""
+	return a == b
+}
+
 // waylandSyncAction determines whether SetTextInput(value) should disable
 // text-input, switch sessions, or perform an in-place update (D4676).
 // Session == 0 never falls back to ID.

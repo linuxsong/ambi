@@ -163,3 +163,92 @@ func TestWin32DropSilentAndCommitSeqFallback(t *testing.T) {
 		t.Fatalf("releaseIME left local preedit: %q/%d", w3.ime.preedit, w3.ime.preeditCaret)
 	}
 }
+
+func TestWin32OwnershipPredicateStartGuardAndNestedCommit(t *testing.T) {
+	// 1. Muted or mismatched WM_IME_STARTCOMPOSITION must NEVER clear stale on a newer target (P1-1).
+	h := &sessionResultHandler{}
+	w := &window{
+		h: h,
+		ime: imeState{
+			enabled:   true,
+			focused:   true,
+			field:     true,
+			session:   20,
+			targetRev: 5,
+			stale:     true,
+		},
+	}
+	w.withIMEOp(10, 4, true, func() {
+		w.imeMessage(wmIMEStartComposition, 0, 0)
+	})
+	if !w.ime.stale || w.ime.started {
+		t.Fatalf("muted START cleared stale on newer target: stale=%v started=%v", w.ime.stale, w.ime.started)
+	}
+	w.withIMEOp(10, 4, false, func() {
+		w.imeMessage(wmIMEStartComposition, 0, 0)
+	})
+	if !w.ime.stale || w.ime.started {
+		t.Fatalf("stale-session START cleared stale on newer target: stale=%v started=%v", w.ime.stale, w.ime.started)
+	}
+	// Unfocused window also rejects START.
+	w.ime.focused = false
+	w.imeMessage(wmIMEStartComposition, 0, 0)
+	if !w.ime.stale || w.ime.started {
+		t.Fatalf("unfocused START cleared stale: stale=%v started=%v", w.ime.stale, w.ime.started)
+	}
+	// Active focused non-muted target accepts START and clears stale.
+	w.ime.focused = true
+	w.imeMessage(wmIMEStartComposition, 0, 0)
+	if w.ime.stale || !w.ime.started {
+		t.Fatalf("live target START did not start composition: stale=%v started=%v", w.ime.stale, w.ime.started)
+	}
+
+	// 2. Nested commitCompositionWith stack isolates inner/outer sessions; outer never
+	//    runs fallback commit, cancel, or stale write against the switched inner session.
+	h2 := &sessionResultHandler{}
+	w2 := &window{
+		h: h2,
+		ime: imeState{
+			enabled:      true,
+			focused:      true,
+			field:        true,
+			session:      10,
+			targetRev:    1,
+			started:      true,
+			preedit:      "old",
+			preeditCaret: 3,
+		},
+	}
+	outerCanceled := false
+	innerCanceled := false
+	w2.commitCompositionWith(func() {
+		// Reentrantly switch to Session 20 and run nested commit with live result.
+		w2.ime.session = 20
+		w2.ime.targetRev++
+		w2.ime.started = true
+		w2.ime.preedit = "new"
+		w2.ime.preeditCaret = 3
+		w2.commitCompositionWith(func() {
+			w2.imeResult("新", false, "", 0)
+		}, func() { innerCanceled = true })
+	}, func() { outerCanceled = true })
+	if outerCanceled || innerCanceled || w2.ime.stale || w2.ime.session != 20 || len(h2.commits) != 1 || h2.commits[0].Session != 20 || h2.commits[0].Text != "新" {
+		t.Fatalf("nested commit corrupted switched target: outerCancel=%v innerCancel=%v stale=%v sess=%d commits=%+v",
+			outerCanceled, innerCanceled, w2.ime.stale, w2.ime.session, h2.commits)
+	}
+
+	// 3. CommitComposition is a strict no-op when stale or unfocused.
+	w2.ime.started = true
+	w2.ime.preedit = "残"
+	w2.ime.stale = true
+	w2.CommitComposition(20)
+	if len(h2.commits) != 1 {
+		t.Fatalf("CommitComposition acted while stale: commits=%+v", h2.commits)
+	}
+	w2.ime.stale = false
+	w2.ime.focused = false
+	w2.CommitComposition(20)
+	if len(h2.commits) != 1 {
+		t.Fatalf("CommitComposition acted while unfocused: commits=%+v", h2.commits)
+	}
+}

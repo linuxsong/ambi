@@ -3360,7 +3360,7 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	}
 	if !rectBitsEqual(m.bounds, r.bounds) || m.present != r.present || m.flags != r.flags || m.actionMask != r.actionMask ||
 		m.checked != r.checked || m.hasPopup != r.hasPopup || m.orientation != r.orientation ||
-		m.sortDirection != r.sortDirection || m.live != r.live {
+		m.sortDirection != r.sortDirection || m.live != r.live || m.agentMeta != r.agentMeta {
 		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x)",
 			path, m.bounds, m.present, m.flags, m.actionMask, r.bounds, r.present, r.flags, r.actionMask)
 	}

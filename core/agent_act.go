@@ -75,7 +75,7 @@ func (op agentActOp) toSemMask() semActionMask {
 }
 
 func (op agentActOp) blockedByBusy() bool {
-	return op != agentOpScrollTo && op != agentOpFocus && op != agentOpContextMenu
+	return op != 0 && op != agentOpScrollTo && op != agentOpFocus && op != agentOpContextMenu
 }
 
 func (w *Window) effectiveAgentCap(reqGranted, reqHiddenMax uint8) uint8 {
@@ -92,14 +92,7 @@ func (w *Window) effectiveAgentCap(reqGranted, reqHiddenMax uint8) uint8 {
 	return eff
 }
 
-func nodeActivateCap(target *RenderNode) uint8 {
-	if target == nil || target.cold == nil {
-		return corebridge.AgentCapInteract
-	}
-	if target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
-		return corebridge.AgentCapMutate
-	}
-	ic := target.cold.interact
+func interactActivateCap(ic *interactCold) uint8 {
 	if ic == nil {
 		return corebridge.AgentCapInteract
 	}
@@ -111,6 +104,16 @@ func nodeActivateCap(target *RenderNode) uint8 {
 		need = max(need, mapCoreCapabilityToBridge(ic.actionCall.actionCap()))
 	}
 	return need
+}
+
+func nodeActivateCap(target *RenderNode) uint8 {
+	if target == nil || target.cold == nil {
+		return corebridge.AgentCapInteract
+	}
+	if target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
+		return corebridge.AgentCapMutate
+	}
+	return interactActivateCap(target.cold.interact)
 }
 
 func actNodeCap(target *RenderNode, op agentActOp) uint8 {
@@ -196,16 +199,69 @@ func nodeDisabledOrBlockedForAgent(tree *treeStore, target *RenderNode) bool {
 		nodeBlockedByOverlay(tree, target)
 }
 
+func (w *Window) presentedSemTree(tree *treeStore) *SemanticTree {
+	if w.pipeline.producingFrame && tree.sem.preCommitTree != nil {
+		return tree.sem.preCommitTree
+	}
+	return tree.sem.tree
+}
+
+func semNodeBlockedByOverlay(sn SemNode) bool {
+	return sn.n.agentMeta&semAgentMetaBlockedByOverlay != 0
+}
+
+func semNodeActCap(sn SemNode, op agentActOp) uint8 {
+	switch op {
+	case agentOpSetValue:
+		if sn.Secure() {
+			return corebridge.AgentCapSensitive
+		}
+		return corebridge.AgentCapMutate
+	case agentOpActivate, agentOpToggle:
+		return (sn.n.agentMeta & semAgentMetaActivateCapMask) >> semAgentMetaActivateCapShift
+	case agentOpExpand, agentOpCollapse:
+		if sn.n.agentMeta&semAgentMetaHasOnExpand != 0 {
+			return corebridge.AgentCapInteract
+		}
+		return (sn.n.agentMeta & semAgentMetaActivateCapMask) >> semAgentMetaActivateCapShift
+	default:
+		return corebridge.AgentCapInteract
+	}
+}
+
+func (w *Window) busyActRequiredCap(rev uint64, target, opName string) uint8 {
+	op, ok := parseAgentActOp(opName)
+	if !ok {
+		return corebridge.AgentCapInteract
+	}
+	needCap := corebridge.AgentCapInteract
+	if op == agentOpSetValue {
+		needCap = corebridge.AgentCapMutate
+	}
+	tree, aerr := w.windowAgentPresentedTree()
+	if aerr != nil {
+		return needCap
+	}
+	semTree := w.presentedSemTree(tree)
+	if semTree == nil || rev != semTree.Rev() {
+		return needCap
+	}
+	sn, found := semTree.Find(target)
+	if !found || !sn.NodeID().Valid() || sn.Disabled() || semNodeBlockedByOverlay(sn) {
+		return needCap
+	}
+	return max(needCap, semNodeActCap(sn, op))
+}
+
 func (w *Window) semTreeDesyncedFromArena(tree *treeStore) bool {
-	if tree.ids.rev != tree.sem.lastIDRev || tree.sem.dirty {
+	if tree.ids.dirty || tree.ids.rev != tree.sem.lastIDRev || tree.sem.dirty {
 		return true
 	}
 	if !w.pipeline.render.visualStale {
 		return false
 	}
 	root := tree.rootNode()
-	return tree.ids.dirty ||
-		tree.hasDirtyOverlaySemantics() ||
+	return tree.hasDirtyOverlaySemantics() ||
 		(root != nil && root.dirty&(dirtySemantics|subDirtySemantics) != 0)
 }
 
@@ -213,6 +269,7 @@ func (w *Window) preflightAgentActSemOnly(
 	tree *treeStore,
 	req corebridge.AgentActRequest,
 	op agentActOp,
+	opOK bool,
 	effCap uint8,
 ) *corebridge.AgentError {
 	sn, ok := tree.sem.tree.Find(req.Target)
@@ -222,28 +279,17 @@ func (w *Window) preflightAgentActSemOnly(
 			Message: w.noElementMessage(req.Target),
 		}
 	}
-	if sn.Disabled() {
+	if sn.Disabled() || semNodeBlockedByOverlay(sn) {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrDisabled,
 			Message: "element " + req.Target + " is disabled or blocked",
 		}
 	}
-	// When actionMask == 0 on an un-disabled snapshot node, the node may have been
-	// blocked by a modal overlay at export time (ErrDisabled precedes ErrDenied/ErrBadRequest).
-	// Defer capability/static checks to post-flush live validation once sem.tree is re-exported.
-	if sn.n.actionMask == 0 {
-		return nil
-	}
-	if op == agentOpSetValue {
-		needCap := corebridge.AgentCapMutate
-		if sn.Secure() {
-			needCap = corebridge.AgentCapSensitive
-		}
-		if needCap > effCap {
-			return &corebridge.AgentError{
-				Code:    corebridge.AgentErrDenied,
-				Message: "requires capability " + agentCapName(needCap),
-			}
+	needCap := semNodeActCap(sn, op)
+	if needCap > effCap {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability " + agentCapName(needCap),
 		}
 	}
 	if op.blockedByBusy() && sn.Busy() {
@@ -252,22 +298,10 @@ func (w *Window) preflightAgentActSemOnly(
 			Message: "element " + req.Target + " is busy",
 		}
 	}
-	if op == agentOpSetValue && !req.ValueIsString {
-		return &corebridge.AgentError{
-			Code:    corebridge.AgentErrBadRequest,
-			Message: "set_value requires a JSON string value",
-		}
-	}
-	if op != agentOpScrollTo && sn.n.actionMask&op.toSemMask() == 0 {
-		return &corebridge.AgentError{
-			Code:    corebridge.AgentErrBadRequest,
-			Message: "element " + req.Target + " does not support " + req.Op,
-		}
-	}
-	return nil
+	return validateAgentActStaticMask(req, op, opOK, sn.n.actionMask)
 }
 
-func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp, allowSemOnly bool) (*RenderNode, *corebridge.AgentError) {
+func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp, opOK, allowSemOnly bool) (*RenderNode, *corebridge.AgentError) {
 	tree, aerr := w.windowAgentPresentedTree()
 	if aerr != nil {
 		return nil, aerr
@@ -299,7 +333,7 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 	// pre-flush strictly against immutable sem.tree metadata so stale NodeIDs
 	// never dereference the mutated arena and raise spurious not_found/disabled.
 	if allowSemOnly && w.semTreeDesyncedFromArena(tree) {
-		return nil, w.preflightAgentActSemOnly(tree, req, op, effCap)
+		return nil, w.preflightAgentActSemOnly(tree, req, op, opOK, effCap)
 	}
 	target, aerr := w.resolveAgentTarget(tree, req.Target)
 	if aerr != nil {
@@ -324,18 +358,24 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 			Message: "element " + req.Target + " is busy",
 		}
 	}
-	if err := validateAgentActStatic(tree, target, req, op); err != nil {
+	if err := validateAgentActStatic(tree, target, req, op, opOK); err != nil {
 		return nil, err
 	}
 	return target, nil
 }
 
-func validateAgentActStatic(
-	tree *treeStore,
-	target *RenderNode,
+func validateAgentActStaticMask(
 	req corebridge.AgentActRequest,
 	op agentActOp,
+	opOK bool,
+	mask semActionMask,
 ) *corebridge.AgentError {
+	if !opOK {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "unknown op " + req.Op,
+		}
+	}
 	if op == agentOpSetValue && !req.ValueIsString {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrBadRequest,
@@ -345,17 +385,30 @@ func validateAgentActStatic(
 	if op == agentOpScrollTo {
 		return nil
 	}
-	role := exportSemanticRole(target)
-	if role == RoleNone {
-		role = RoleGroup
-	}
-	if computeNodeSemanticActions(tree, target, role)&op.toSemMask() == 0 {
+	if mask&op.toSemMask() == 0 {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrBadRequest,
 			Message: "element " + req.Target + " does not support " + req.Op,
 		}
 	}
 	return nil
+}
+
+func validateAgentActStatic(
+	tree *treeStore,
+	target *RenderNode,
+	req corebridge.AgentActRequest,
+	op agentActOp,
+	opOK bool,
+) *corebridge.AgentError {
+	if !opOK || op == agentOpScrollTo || (op == agentOpSetValue && !req.ValueIsString) {
+		return validateAgentActStaticMask(req, op, opOK, 0)
+	}
+	role := exportSemanticRole(target)
+	if role == RoleNone {
+		role = RoleGroup
+	}
+	return validateAgentActStaticMask(req, op, opOK, computeNodeSemanticActions(tree, target, role))
 }
 
 func (w *Window) hasLivePipeline() bool {
@@ -444,18 +497,11 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
 		return corebridge.AgentExecResult{Err: modalErr}
 	}
-	op, ok := parseAgentActOp(req.Op)
-	if !ok {
-		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
-			Code:    corebridge.AgentErrBadRequest,
-			Message: "unknown op " + req.Op,
-		}}
-	}
 	if w.isBusyForAgent() {
-		if op == agentOpSetValue && effCap < corebridge.AgentCapMutate {
+		if needCap := w.busyActRequiredCap(req.Rev, req.Target, req.Op); needCap > effCap {
 			return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 				Code:    corebridge.AgentErrDenied,
-				Message: "requires capability mutate",
+				Message: "requires capability " + agentCapName(needCap),
 			}}
 		}
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
@@ -463,13 +509,14 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 			Message: "window is busy",
 		}}
 	}
-	if _, aerr := w.preflightAgentAct(req, op, true); aerr != nil {
+	op, opOK := parseAgentActOp(req.Op)
+	if _, aerr := w.preflightAgentAct(req, op, opOK, true); aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}
 
 	w.flushDiscreteInputForAgent()
 
-	target, aerr := w.preflightAgentAct(req, op, false)
+	target, aerr := w.preflightAgentAct(req, op, opOK, false)
 	if aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}
@@ -574,7 +621,7 @@ func (w *Window) mapSemanticActionStatus(
 	}
 }
 
-func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMissing bool) (ActionCall, *corebridge.AgentError) {
+func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMissing bool) (*actionMeta, *corebridge.AgentError) {
 	if _, aerr := w.windowAgentPresentedTree(); aerr != nil {
 		return nil, aerr
 	}
@@ -602,7 +649,7 @@ func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMi
 	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
 		return nil, modalErr
 	}
-	return decodeAgentActionCall(meta, req.Arg, req.DecodeArg)
+	return meta, nil
 }
 
 func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.AgentExecResult {
@@ -618,7 +665,7 @@ func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.Ag
 
 	w.flushDiscreteInputForAgent()
 
-	call, aerr := w.preflightAgentInvoke(req, false)
+	meta, aerr := w.preflightAgentInvoke(req, false)
 	if aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}
@@ -636,6 +683,10 @@ func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.Ag
 			}}
 		}
 		explicitFromID = target.id
+	}
+	call, aerr := decodeAgentActionCall(meta, req.Arg, req.DecodeArg)
+	if aerr != nil {
+		return corebridge.AgentExecResult{Err: aerr}
 	}
 
 	prevGen := w.pipeline.frameGen

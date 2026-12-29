@@ -421,8 +421,28 @@ type semNode struct {
 	orientation   SemanticOrientation
 	sortDirection SortDirection
 	live          LivePoliteness
+	agentMeta     uint8 // internal read-only agent preflight projection; fits in existing 3 B pad, excluded from hashes
 
 	children []*semNode
+}
+
+const (
+	semAgentMetaBlockedByOverlay uint8 = 1 << 0
+	semAgentMetaHasOnExpand      uint8 = 1 << 1
+	semAgentMetaActivateCapShift       = 2
+	semAgentMetaActivateCapMask  uint8 = 0x3 << semAgentMetaActivateCapShift
+)
+
+func packSemAgentMeta(n *RenderNode, spec *semanticsSpec, anc semAncCtx) uint8 {
+	var meta uint8
+	if anc.blockedByOverlay {
+		meta |= semAgentMetaBlockedByOverlay
+	}
+	if spec != nil && spec.onExpand != nil {
+		meta |= semAgentMetaHasOnExpand
+	}
+	meta |= (nodeActivateCap(n) & 0x3) << semAgentMetaActivateCapShift
+	return meta
 }
 
 func (n *semNode) ensureRare() *semNodeRare {
@@ -2164,6 +2184,7 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 		bounds:             n.bounds,
 		activeDescendantID: activeDescID,
 		actionMask:         computeNodeSemanticActionsWithCtx(t, n, role, anc.inMultiselectable),
+		agentMeta:          packSemAgentMeta(n, spec, anc),
 	}
 	applySemNodeBaseFlags(sn, n, spec)
 	applySemNodeTextAndProps(sn, n, spec, role, rel)

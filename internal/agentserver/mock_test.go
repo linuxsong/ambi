@@ -215,6 +215,7 @@ type mockWindow struct {
 	flushFn     func()
 	observeFn   func(redactPrivate bool, maxActionCap uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError)
 	noElementFn func(id string) string
+	busyCapFn   func(rev uint64, target, op string) uint8
 	actFn       func(req corebridge.AgentActRequest) corebridge.AgentExecResult
 	invokeFn    func(req corebridge.AgentInvokeRequest) corebridge.AgentExecResult
 	screenFn    func(redactPrivate bool, done func(img *image.RGBA, err *corebridge.AgentError))
@@ -294,6 +295,19 @@ func (w *mockWindow) NoElementMessage(id string) string {
 		return fn(id)
 	}
 	return "no element " + id
+}
+
+func (w *mockWindow) BusyActRequiredCap(rev uint64, target, op string) uint8 {
+	w.mu.Lock()
+	fn := w.busyCapFn
+	w.mu.Unlock()
+	if fn != nil {
+		return fn(rev, target, op)
+	}
+	if op == agent.OpSetValue {
+		return corebridge.AgentCapMutate
+	}
+	return corebridge.AgentCapInteract
 }
 
 func (w *mockWindow) Act(req corebridge.AgentActRequest) corebridge.AgentExecResult {

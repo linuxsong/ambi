@@ -387,7 +387,27 @@ func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
 	aw := hc.win.agentWindow()
 	curRev := func() uint64 { return aw.WaitState().SemRev }
 
-	// Reject non-agent ops ("press", "increment", "decrement", "bogus").
+	// Reject non-agent ops ("press", "increment", "decrement", "bogus") after Stale/NotFound/Disabled.
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: curRev() + 99, Target: "btn", Op: "press", GrantedCap: corebridge.AgentCapSensitive,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrStale {
+		t.Fatalf("unknown op with stale rev = %+v, want stale", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: curRev(), Target: "missing", Op: "press", GrantedCap: corebridge.AgentCapSensitive,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("unknown op with missing target = %+v, want not_found", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: curRev(), Target: "dis-btn", Op: "press", GrantedCap: corebridge.AgentCapSensitive,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("unknown op on disabled target = %+v, want disabled", res)
+	}
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: curRev(), Target: "busy-btn", Op: "press", GrantedCap: corebridge.AgentCapSensitive,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("unknown op on busy target = %+v, want bad_request", res)
+	}
 	for _, badOp := range []string{"press", "increment", "decrement", "bogus"} {
 		res := aw.Act(corebridge.AgentActRequest{
 			Rev: curRev(), Target: "btn", Op: badOp, GrantedCap: corebridge.AgentCapSensitive,
@@ -2264,9 +2284,16 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 	btnGen := NewState(1)
 	showEphemeral := NewState(true)
 	disableToggleBtn := NewState(false)
+	showModal := NewState(false)
+	useSensAction := NewState(false)
 	editState := NewTextFieldState("init")
 	secState := NewTextFieldState("secret")
+	interactAct := NewAction("r4.interact", Interact)
+	sensAct := NewAction("r4.sens", Sensitive)
+	app.On(interactAct.Handle(func(*Cx) error { return nil }))
+	app.On(sensAct.Handle(func(*Cx) error { return nil }))
 	var targetHits []int
+	var expandHits int
 
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
 		App:    app,
@@ -2278,10 +2305,26 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 			if g == 2 {
 				key = "k2"
 			}
+			var capCall ActionCall = interactAct
+			if useSensAction.Get(cx) {
+				capCall = sensAct
+			}
 			children := []Element{
 				WithSemantics(NewSemantics().Role(RoleButton).Label("Target").OnActivate(func(*Cx) {
 					targetHits = append(targetHits, g)
 				}).Build(), Div().Key(key).ID("target-btn").Style(NewStyle().Width(80).Height(24).Build())),
+				WithSemantics(NewSemantics().Role(RoleCheckbox).Checked(TriStateFalse).Build(),
+					Div().ID("toggle-click").OnClick(func(*Cx) {}),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).Build(),
+					Div().ID("exp-click").OnClick(func(*Cx) {}),
+				),
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).OnExpand(func(*Cx, bool) {
+					expandHits++
+				}).Build(), Div().ID("exp-explicit")),
+				WithSemantics(NewSemantics().Role(RoleButton).Label("CapShift").Build(),
+					Div().ID("cap-shift").Action(capCall),
+				),
 				WithSemantics(NewSemantics().Role(RoleButton).Label("ToggleDis").OnActivate(func(*Cx) {}).Build(),
 					Div().ID("toggle-dis-btn").Disabled(disableToggleBtn.Get(cx)).Style(NewStyle().Width(80).Height(24).Build()),
 				),
@@ -2295,12 +2338,25 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 				WithSemantics(NewSemantics().Role(RoleButton).Busy(true).OnActivate(func(*Cx) {}).Build(),
 					Div().ID("busy-focus").Focusable(true),
 				),
+				WithSemantics(NewSemantics().Role(RoleButton).Busy(true).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("busy-nofocus"),
+				),
 				Div().ID("plain-static"),
 			}
 			if showEphemeral.Get(cx) {
 				children = append(children, WithSemantics(NewSemantics().Role(RoleButton).Label("Eph").OnActivate(func(*Cx) {}).Build(),
 					Div().ID("ephemeral-btn"),
 				))
+			}
+			if showModal.Get(cx) {
+				children = append(children, Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(*Cx) Element {
+						return WithSemantics(NewSemantics().Role(RoleDialog).Modal(true).Build(),
+							Div().ID("modal-box").Style(NewStyle().Width(100).Height(60).Build()),
+						)
+					},
+				}))
 			}
 			return Column(children...)
 		}),
@@ -2326,6 +2382,12 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 			Position:  Point{X: 300, Y: 220},
 		})
 	}
+	enqueueProbeInput := func() {
+		hc.win.input.enqueuePendingInput(pendingInput{
+			kind:    inputKindPointer,
+			pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 299, Y: 219}},
+		})
+	}
 
 	// 1. Rebuild target-btn under a new Key so skipPaint=true frees old NodeID while preserving semantics.
 	rev0 := aw.WaitState().SemRev
@@ -2349,7 +2411,9 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 		t.Fatal("expected skipPaint drainPendingFree to reclaim old target-btn NodeID")
 	}
 
-	// 1a. Verify preflightAgentActSemOnly rejects invalid/unauthorized requests pre-flush (0 extra paints).
+	// 1a. Verify preflightAgentActSemOnly rejects invalid/unauthorized requests pre-flush:
+	//     enqueued discrete input MUST remain pending, 0 extra paints, semRev unchanged.
+	enqueueProbeInput()
 	paintsBefore := hc.Counters().Paints
 	for _, tc := range []struct {
 		name string
@@ -2358,24 +2422,60 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 	}{
 		{"missing", corebridge.AgentActRequest{Rev: rev0, Target: "no-such", Op: "activate", GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrNotFound},
 		{"disabled", corebridge.AgentActRequest{Rev: rev0, Target: "already-dis", Op: "activate", GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrDisabled},
+		{"low_cap_activate", corebridge.AgentActRequest{Rev: rev0, Target: "target-btn", Op: "activate", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"low_cap_toggle", corebridge.AgentActRequest{Rev: rev0, Target: "toggle-click", Op: "toggle", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"low_cap_expand_fallback", corebridge.AgentActRequest{Rev: rev0, Target: "exp-click", Op: "expand", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"low_cap_collapse_fallback", corebridge.AgentActRequest{Rev: rev0, Target: "exp-click", Op: "collapse", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"low_cap_busy_focus", corebridge.AgentActRequest{Rev: rev0, Target: "busy-focus", Op: "activate", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"busy_focus_activate", corebridge.AgentActRequest{Rev: rev0, Target: "busy-focus", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrDisabled},
+		{"low_cap_busy_nofocus_mask0", corebridge.AgentActRequest{Rev: rev0, Target: "busy-nofocus", Op: "activate", GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
+		{"busy_nofocus_mask0_disabled", corebridge.AgentActRequest{Rev: rev0, Target: "busy-nofocus", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrDisabled},
+		{"static_mask0_bad_request", corebridge.AgentActRequest{Rev: rev0, Target: "plain-static", Op: "activate", GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrBadRequest},
 		{"set_value_interact", corebridge.AgentActRequest{Rev: rev0, Target: "edit", Op: "set_value", ValueString: "a", ValueIsString: true, GrantedCap: corebridge.AgentCapInteract}, corebridge.AgentErrDenied},
 		{"set_value_secure_mutate", corebridge.AgentActRequest{Rev: rev0, Target: "sec-edit", Op: "set_value", ValueString: "a", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrDenied},
-		{"busy_focus_activate", corebridge.AgentActRequest{Rev: rev0, Target: "busy-focus", Op: "activate", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrDisabled},
 		{"set_value_non_string", corebridge.AgentActRequest{Rev: rev0, Target: "edit", Op: "set_value", ValueIsString: false, GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrBadRequest},
 		{"unsupported_op", corebridge.AgentActRequest{Rev: rev0, Target: "edit", Op: "expand", GrantedCap: corebridge.AgentCapMutate}, corebridge.AgentErrBadRequest},
+		{"unknown_op_disabled_first", corebridge.AgentActRequest{Rev: rev0, Target: "already-dis", Op: "bogus", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrDisabled},
+		{"unknown_op_busy_bad_req", corebridge.AgentActRequest{Rev: rev0, Target: "busy-focus", Op: "bogus", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrBadRequest},
+		{"unknown_op_on_edit", corebridge.AgentActRequest{Rev: rev0, Target: "edit", Op: "bogus", GrantedCap: corebridge.AgentCapSensitive}, corebridge.AgentErrBadRequest},
 	} {
 		res := aw.Act(tc.req)
 		if res.Err == nil || res.Err.Code != tc.want {
 			t.Fatalf("desynced preflight(%s) = %+v, want %s", tc.name, res, tc.want)
 		}
-	}
-	if hc.Counters().Paints != paintsBefore {
-		t.Fatalf("desynced pre-flush rejections triggered unexpected paint: %d -> %d", paintsBefore, hc.Counters().Paints)
+		if !hc.win.input.canDrainPendingInputs() {
+			t.Fatalf("desynced preflight(%s) unexpectedly drained pending input", tc.name)
+		}
+		if hc.Counters().Paints != paintsBefore || aw.WaitState().SemRev != rev0 {
+			t.Fatalf("desynced preflight(%s) caused flush/paint/rev drift: paints=%d->%d rev=%d->%d",
+				tc.name, paintsBefore, hc.Counters().Paints, rev0, aw.WaitState().SemRev)
+		}
 	}
 
-	// 1b. Valid Act on rebuilt target-btn flushes, re-exports sem.tree (same rev, new NodeID), and hits gen=2 node.
+	// 1b. Desynced explicit OnExpand under Interact + scroll_to under Interact both pass semNodeActCap.
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: rev0, Target: "exp-explicit", Op: "expand", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err != nil || !res.Executed || expandHits != 1 {
+		t.Fatalf("desynced explicit OnExpand under Interact = %+v hits=%d, want OK/1", res, expandHits)
+	}
+	hc.Settle()
+
+	// Re-trigger skipPaint rebuild and verify scroll_to + target-btn hit gen=2 node.
+	rev0b := aw.WaitState().SemRev
+	btnGen.Set(1)
+	triggerSkipPaint()
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: rev0b, Target: "plain-static", Op: "scroll_to", GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err != nil || !res.Executed {
+		t.Fatalf("desynced scroll_to under Interact = %+v, want OK", res)
+	}
+	hc.Settle()
+
+	rev0c := aw.WaitState().SemRev
+	btnGen.Set(2)
+	triggerSkipPaint()
 	resHit := aw.Act(corebridge.AgentActRequest{
-		Rev: rev0, Target: "target-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+		Rev: rev0c, Target: "target-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
 	})
 	if resHit.Err != nil || !resHit.Executed {
 		t.Fatalf("Act on skipPaint-rebuilt target-btn = %+v, want OK", resHit)
@@ -2383,6 +2483,46 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 	if !slices.Equal(targetHits, []int{2}) {
 		t.Fatalf("targetHits = %v, want [2]", targetHits)
 	}
+	hc.Settle()
+
+	// 1c. Verify interactSemanticCapBits refreshes sem.cache agentMeta without bumping semRev.
+	revCapBefore := aw.WaitState().SemRev
+	useSensAction.Set(true)
+	hc.Settle()
+	if aw.WaitState().SemRev != revCapBefore {
+		t.Fatalf("capability-only action swap bumped semRev: %d -> %d", revCapBefore, aw.WaitState().SemRev)
+	}
+	btnGen.Set(1)
+	triggerSkipPaint()
+	enqueueProbeInput()
+	paintsCap := hc.Counters().Paints
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: revCapBefore, Target: "cap-shift", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("desynced cap-shift(Sensitive) under Mutate = %+v, want denied", res)
+	}
+	if !hc.win.input.canDrainPendingInputs() || hc.Counters().Paints != paintsCap {
+		t.Fatal("desynced cap-shift rejection must not flush or paint")
+	}
+	hc.Settle()
+
+	// 1d. Modal overlay blocked node in sem.tree rejects pre-flush with ErrDisabled (precedes ErrDenied/ErrBadRequest).
+	showModal.Set(true)
+	hc.Settle()
+	revModal := aw.WaitState().SemRev
+	btnGen.Set(2)
+	triggerSkipPaint()
+	enqueueProbeInput()
+	paintsModal := hc.Counters().Paints
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: revModal, Target: "sec-edit", Op: "set_value", ValueString: "x", ValueIsString: true, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("desynced modal-blocked sec-edit = %+v, want disabled", res)
+	}
+	if !hc.win.input.canDrainPendingInputs() || hc.Counters().Paints != paintsModal {
+		t.Fatal("desynced modal-blocked rejection must not flush or paint")
+	}
+	showModal.Set(false)
 	hc.Settle()
 
 	// 2. Unmount ephemeral-btn via skipPaint=true: must return ErrStale (never spurious ErrNotFound).
@@ -2419,29 +2559,219 @@ func TestAgentActSkipPaintNoCrossGenTear(t *testing.T) {
 	}
 	hc.Settle()
 
-	// 4. Desynced node with actionMask == 0 defers to post-flush live validation (ErrBadRequest when rev unchanged).
+	// 4. Phase 1/2/3 unwind desync (ids.dirty=true while visualStale=false) hits semTreeDesyncedFromArena head guard.
 	rev3 := aw.WaitState().SemRev
-	btnGen.Set(1)
-	triggerSkipPaint()
+	hc.win.pipeline.render.visualStale = false
+	hc.win.pipeline.tree.ids.dirty = true
+	enqueueProbeInput()
 	if res := aw.Act(corebridge.AgentActRequest{
-		Rev: rev3, Target: "plain-static", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
-	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
-		t.Fatalf("Act on desynced actionMask==0 static node = %+v, want bad_request", res)
+		Rev: rev3, Target: "already-dis", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("ids.dirty(!visualStale) desync = %+v, want disabled", res)
+	}
+	if !hc.win.input.canDrainPendingInputs() {
+		t.Fatal("ids.dirty desync rejection must not flush pending input")
 	}
 	hc.Settle()
 
-	// 5. Visual-stale + node dirtySemantics desync (ids.rev == lastIDRev, !sem.dirty) hits semTreeDesyncedFromArena tail branch.
+	// 5. Visual-stale + node dirtySemantics desync (ids.dirty=false, ids.rev==lastIDRev, !sem.dirty):
+	//    mark live editNode disabled + CapMutate -> live path would return ErrDisabled, whereas
+	//    tail branch routes to sem-only preflight -> flushes & re-exports -> returns ErrStale.
 	rev4 := aw.WaitState().SemRev
 	editSN, _ := hc.win.pipeline.tree.sem.tree.Find("edit")
 	editNode := hc.win.pipeline.tree.arena.resolve(editSN.NodeID())
+	editNode.flags |= flagDisabled
 	hc.win.pipeline.render.visualStale = true
 	hc.win.pipeline.tree.markDirty(editNode, dirtySemantics)
 	if res := aw.Act(corebridge.AgentActRequest{
-		Rev: rev4, Target: "edit", Op: "set_value", ValueString: "ok", ValueIsString: true, GrantedCap: corebridge.AgentCapInteract,
-	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
-		t.Fatalf("visualStale+dirtySemantics desync set_value under Interact = %+v, want denied", res)
+		Rev: rev4, Target: "edit", Op: "set_value", ValueString: "ok", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrStale {
+		t.Fatalf("visualStale+dirtySemantics tail branch = %+v, want stale (proving sem-only preflight ran)", res)
 	}
+	editNode.flags &^= flagDisabled
 	hc.Settle()
+}
+
+func TestAgentBusyWindowExactTargetAuthAndUnknownOp(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+
+	interactAct := NewAction("busy.interact", Interact)
+	sensAct := NewAction("busy.sens", Sensitive)
+	app.On(interactAct.Handle(func(*Cx) error { return nil }))
+	app.On(sensAct.Handle(func(*Cx) error { return nil }))
+
+	secState := NewTextFieldState("secret")
+	editState := NewTextFieldState("plain")
+	var checked bool
+	var hc *headlessCore
+
+	hc = newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+				aw := hc.win.agentWindow()
+				rev := aw.WaitState().SemRev
+				paints0 := hc.Counters().Paints
+				hc.win.input.enqueuePendingInput(pendingInput{
+					kind:    inputKindPointer,
+					pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true},
+				})
+
+				// Busy + CapMutate on Secure set_value -> ErrDenied (Sensitive), not window is busy.
+				if got := aw.BusyActRequiredCap(rev, "sec-ed", "set_value"); got != corebridge.AgentCapSensitive {
+					t.Errorf("BusyActRequiredCap(sec-ed, set_value) = %d, want Sensitive", got)
+				}
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "sec-ed", Op: "set_value", ValueString: "pw", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied || res.Err.Message != "requires capability sensitive" {
+					t.Errorf("busy Secure set_value under Mutate = %+v, want denied(sensitive)", res)
+				}
+				// Busy + CapInteract on OnClick activate -> ErrDenied (Mutate), not window is busy.
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "click-btn", Op: "activate", GrantedCap: corebridge.AgentCapInteract,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied || res.Err.Message != "requires capability mutate" {
+					t.Errorf("busy OnClick activate under Interact = %+v, want denied(mutate)", res)
+				}
+				// Busy + CapMutate on Sensitive Action activate -> ErrDenied (Sensitive).
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "sens-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied || res.Err.Message != "requires capability sensitive" {
+					t.Errorf("busy Sensitive action activate under Mutate = %+v, want denied(sensitive)", res)
+				}
+				// Busy + CapInteract on Interact Action activate -> ErrFailed (window is busy).
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "int-btn", Op: "activate", GrantedCap: corebridge.AgentCapInteract,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("busy Interact action activate under Interact = %+v, want busy", res)
+				}
+				// Busy + CapSensitive on unknown op -> ErrFailed (window is busy), matching agentserver.
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "click-btn", Op: "bogus", GrantedCap: corebridge.AgentCapSensitive,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("busy unknown op = %+v, want busy", res)
+				}
+				// Busy + CapMutate on disabled Secure field -> ErrFailed (busy), does not leak Secure.
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "dis-sec", Op: "set_value", ValueString: "pw", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("busy disabled Secure under Mutate = %+v, want busy", res)
+				}
+				// Busy + CapMutate on plain edit set_value -> ErrFailed (busy).
+				if res := aw.Act(corebridge.AgentActRequest{
+					Rev: rev, Target: "plain-ed", Op: "set_value", ValueString: "ok", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+				}); res.Err == nil || res.Err.Code != corebridge.AgentErrFailed || res.Err.Message != "window is busy" {
+					t.Errorf("busy plain set_value under Mutate = %+v, want busy", res)
+				}
+				if hc.Counters().Paints != paints0 || !hc.win.input.hasPendingInputs() {
+					t.Errorf("busy preflight checks must not paint or drain pending inputs: paints=%d->%d pending=%v",
+						paints0, hc.Counters().Paints, hc.win.input.hasPendingInputs())
+				}
+				checked = true
+			}).Build(), Div().ID("trigger-btn")),
+			Div().ID("click-btn").OnClick(func(*Cx) {}),
+			Div().ID("int-btn").Action(interactAct),
+			Div().ID("sens-btn").Action(sensAct),
+			EditableText(EditableTextSpec{State: editState}).ID("plain-ed"),
+			WithSemantics(NewSemantics().Secure(true).Build(),
+				EditableText(EditableTextSpec{State: secState}).ID("sec-ed"),
+			),
+			WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).OnSetValue(func(*Cx, string) {}).Build(),
+				Div().ID("dis-sec").Disabled(true),
+			),
+		),
+	})
+	defer hc.Close()
+
+	aw := hc.win.agentWindow()
+	if res := aw.Act(corebridge.AgentActRequest{
+		Rev: aw.WaitState().SemRev, Target: "trigger-btn", Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+	}); res.Err != nil || !checked {
+		t.Fatalf("busy exact auth probe failed: res=%+v checked=%v", res, checked)
+	}
+	// Verify BusyActRequiredCap directly on closed window hits unpresented guard safely.
+	hc.Close()
+	if got := aw.BusyActRequiredCap(1, "sec-ed", "set_value"); got != corebridge.AgentCapMutate {
+		t.Fatalf("closed window BusyActRequiredCap(set_value) = %d, want Mutate", got)
+	}
+}
+
+func TestAgentInvokeDeferredDecodeOrdering(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	type payload struct {
+		Count int `json:"count"`
+	}
+	typedAct := NewActionOf[payload]("inv.typed", Interact)
+	var runs int
+	app.On(typedAct.Handle(func(_ *Cx, _ payload) error {
+		runs++
+		return nil
+	}))
+
+	flushedState := NewState("before")
+	var pointerFlushed bool
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			return Column(
+				Div().ID("host").Style(NewStyle().Width(80).Height(30).Build()).OnPointer(func(*Cx, PointerEvent) bool {
+					pointerFlushed = true
+					flushedState.Set("after")
+					return true
+				}),
+				Text(flushedState.Get(cx)).ID("status"),
+				Div().ID("dis-target").Disabled(true),
+			)
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	// 1. Low capability + malformed arg must reject pre-flush (pending input stays queued).
+	hc.win.input.enqueuePendingInput(pendingInput{
+		kind:    inputKindPointer,
+		pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 10, Y: 10}},
+	})
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "inv.typed", Arg: []byte("{bad"), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapRead,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("low cap malformed invoke = %+v, want denied", res)
+	}
+	if pointerFlushed || !hc.win.input.canDrainPendingInputs() {
+		t.Fatal("denied invoke must not flush pending discrete input")
+	}
+
+	// 2. Authorized malformed arg + pending input MUST flush first (ADR-004:60 / D3424 #2) before decode ErrBadRequest.
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "inv.typed", Arg: []byte("{bad"), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("malformed invoke after flush = %+v, want bad_request", res)
+	}
+	if !pointerFlushed || hc.win.input.canDrainPendingInputs() {
+		t.Fatal("authorized invoke with malformed arg must flush pending input before decoding arg")
+	}
+
+	// 3. Malformed arg + missing explicit target MUST return ErrNotFound before decode ErrBadRequest.
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "inv.typed", Target: "missing-el", Arg: []byte("{bad"), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrNotFound {
+		t.Fatalf("malformed invoke missing target = %+v, want not_found", res)
+	}
+
+	// 4. Malformed arg + disabled explicit target MUST return ErrDisabled before decode ErrBadRequest.
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{
+		Action: "inv.typed", Target: "dis-target", Arg: []byte("{bad"), DecodeArg: json.Unmarshal, GrantedCap: corebridge.AgentCapInteract,
+	}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("malformed invoke disabled target = %+v, want disabled", res)
+	}
+
+	if runs != 0 {
+		t.Fatalf("failed invokes unexpectedly ran handler: runs=%d", runs)
+	}
 }
 
 func TestAgentInvokeAppCapabilityClamp(t *testing.T) {

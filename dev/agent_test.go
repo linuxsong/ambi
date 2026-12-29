@@ -1211,4 +1211,16 @@ func TestDevAgentIdleSetValueOrdering(t *testing.T) {
 		Rev: rev, Target: "ed", Op: agent.OpSetValue, Value: []byte(`"x"`),
 	})
 	assertAgentErrCode(t, err, agent.ErrDenied)
+
+	// Idle unknown op follows D3424 #1: CapRead(Denied) -> Stale -> NotFound -> Disabled -> BadRequest.
+	_, err = cRead.Act(agent.ActParams{Rev: rev + 99, Target: "missing", Op: "bogus"})
+	assertAgentErrCode(t, err, agent.ErrDenied)
+	_, err = cInteract.Act(agent.ActParams{Rev: rev + 99, Target: "missing", Op: "bogus"})
+	assertAgentErrCode(t, err, agent.ErrStale)
+	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "missing", Op: "bogus"})
+	assertAgentErrCode(t, err, agent.ErrNotFound)
+	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "dis-ed", Op: "bogus"})
+	assertAgentErrCode(t, err, agent.ErrDisabled)
+	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "ed", Op: "bogus"})
+	assertAgentErrCode(t, err, agent.ErrBadRequest)
 }

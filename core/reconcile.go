@@ -1143,6 +1143,7 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	var bits uint8
 	if ic.onClick != nil || !isEmptyActionCall(ic.actionCall) {
 		bits |= 1 << 0
+		bits |= (interactActivateCap(ic) & 0x3) << 2
 	}
 	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
 		bits |= 1 << 1

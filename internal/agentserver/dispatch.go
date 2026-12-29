@@ -370,8 +370,8 @@ func (sess *session) handleAct(req agent.Request) {
 	preAuth := func(w corebridge.AgentWindow, busy bool) *agent.Error {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
 		minCap := corebridge.AgentCapInteract
-		if busy && p.Op == agent.OpSetValue {
-			minCap = corebridge.AgentCapMutate
+		if busy {
+			minCap = max(minCap, w.BusyActRequiredCap(p.Rev, p.Target, p.Op))
 		}
 		return sess.requireOn(w, minCap, hiddenMax)
 	}

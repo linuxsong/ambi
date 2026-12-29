@@ -401,10 +401,7 @@ func (w *Window) observeForAgent(redactPrivate bool, maxActionCap uint8) (corebr
 	if aerr != nil {
 		return corebridge.AgentObserveSnapshot{}, aerr
 	}
-	rawTree := tree.sem.tree
-	if w.pipeline.producingFrame && tree.sem.preCommitTree != nil {
-		rawTree = tree.sem.preCommitTree
-	}
+	rawTree := w.presentedSemTree(tree)
 	if rawTree == nil || rawTree.root == nil {
 		return corebridge.AgentObserveSnapshot{}, &corebridge.AgentError{
 			Code:    corebridge.AgentErrNotFound,
@@ -677,6 +674,10 @@ func (h agentWindowHandle) Observe(redactPrivate bool, maxActionCap uint8) (core
 
 func (h agentWindowHandle) NoElementMessage(id string) string {
 	return h.win.noElementMessage(id)
+}
+
+func (h agentWindowHandle) BusyActRequiredCap(rev uint64, target, op string) uint8 {
+	return h.win.busyActRequiredCap(rev, target, op)
 }
 
 func (h agentWindowHandle) Act(req corebridge.AgentActRequest) corebridge.AgentExecResult {

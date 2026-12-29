@@ -417,6 +417,39 @@ func TestHandleActIdleSetValueDefersMutatePreAuth(t *testing.T) {
 	if got := actCalls.Load(); got != 5 {
 		t.Fatalf("busy preAuth must not call w.Act: actCalls=%d", got)
 	}
+
+	// 5. Busy window exact target capability probe via BusyActRequiredCap (Secure set_value -> Sensitive,
+	//    OnClick activate -> Mutate, unknown op -> busy ErrFailed; none enter replay cache or invoke w.Act).
+	visWin.mu.Lock()
+	visWin.busyCapFn = func(_ uint64, target, op string) uint8 {
+		switch {
+		case target == "sec-ed" && op == agent.OpSetValue:
+			return corebridge.AgentCapSensitive
+		case target == "click-btn" && op == agent.OpActivate:
+			return corebridge.AgentCapMutate
+		default:
+			return corebridge.AgentCapInteract
+		}
+	}
+	visWin.mu.Unlock()
+	if _, err := cMutate.Act(agent.ActParams{
+		Window: "visible", Rev: 1, Target: "sec-ed", Op: agent.OpSetValue, Value: json.RawMessage(`"pw"`), RequestID: "busy-sec-req",
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("busy Secure set_value under CapMutate = %v, want ErrDenied", err)
+	}
+	if _, err := cInteract.Act(agent.ActParams{
+		Window: "visible", Rev: 1, Target: "click-btn", Op: agent.OpActivate, RequestID: "busy-click-req",
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("busy OnClick activate under CapInteract = %v, want ErrDenied", err)
+	}
+	if _, err := cInteract.Act(agent.ActParams{
+		Window: "visible", Rev: 1, Target: "click-btn", Op: "bogus",
+	}); agent.ErrorCode(err) != agent.ErrFailed {
+		t.Fatalf("busy unknown op under CapInteract = %v, want ErrFailed (busy)", err)
+	}
+	if got := actCalls.Load(); got != 5 {
+		t.Fatalf("busy exact probe must not invoke w.Act: actCalls=%d", got)
+	}
 }
 
 func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
@@ -822,11 +855,12 @@ func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 		}
 
 		// 2. Enqueue a second request (windows) so response 2 sits in state.queue while response 1 is blocked.
+		// handleHello already called AgentWindows() once, so wait for the second call from handleWindows.
 		if _, err := cw.Write([]byte(`{"id":2,"method":"windows"}` + "\n")); err != nil {
 			t.Fatal(err)
 		}
 		waitUntil(t, time.Second, func() bool {
-			return app.windowsCalls.Load() >= 1
+			return app.windowsCalls.Load() >= 2
 		})
 		// Barrier on FIFO UI loop ensures handleWindows finished enqueueResponse into state.queue.
 		enqueued := make(chan struct{})

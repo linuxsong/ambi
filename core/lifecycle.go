@@ -465,7 +465,7 @@ func (p *framePipeline) runIdleOracleCheck() {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -686,14 +686,14 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.tree.rebuildIDIndex()
 	}
 	if !skipPaint {
-		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
+		p.runSemanticsExportPhaseWithSelection(root, p.viewWidth, p.viewHeight, false, presentSt.resolvedTextSel)
 	}
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.resolvedTextSel, false)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

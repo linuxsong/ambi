@@ -725,6 +725,7 @@ type treeStore struct {
 	verifyPreInterruptTarget NodeID
 	verifyTextSel            frameTextSelectionInput
 	verifyFocusInput         focusSettlementInput
+	verifyPreSem             verifyPreSemBaseline
 	selTopoGen               uint64
 	scrollGeomGen            uint64
 	ids                      idIndex

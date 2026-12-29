@@ -96,20 +96,26 @@ func (s *uiaTextStore) SelectionRanges(fieldRID int32) ([]uiaTextRangeState, uin
 	return []uiaTextRangeState{st.normalizeRange(fieldRID, lo, hi, lo == hi)}, hrUIASOK
 }
 
+func uiaHasAnyLineRect(lines []uiaTextLine) bool {
+	for i := range lines {
+		if lines[i].hasRect {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *uiaTextStore) VisibleRanges(fieldRID int32) ([]uiaTextRangeState, uint32) {
 	st, ok := s.Field(fieldRID)
 	if !ok {
 		return nil, hrUIAElementNotAvailable
 	}
 	fieldVis, hasFieldVis := uiaFieldVisibleRect(st.geom)
-	if st.geom.hasFieldRaw && !hasFieldVis {
-		return nil, hrUIASOK
-	}
-	if len(st.snap.lines) == 0 {
-		return []uiaTextRangeState{{fieldRID: fieldRID, startU16: 0, endU16: st.snap.u16Len, rev: st.rev}}, hrUIASOK
-	}
 	if !hasFieldVis {
 		return nil, hrUIASOK
+	}
+	if !uiaHasAnyLineRect(st.snap.lines) {
+		return []uiaTextRangeState{{fieldRID: fieldRID, startU16: 0, endU16: st.snap.u16Len, rev: st.rev}}, hrUIASOK
 	}
 	var spans []uiaTextSpan
 	for i := range st.snap.lines {
@@ -159,18 +165,18 @@ func (s *uiaTextStore) RangeFromClientPoint(fieldRID int32, cx, cy float64) (uia
 	if !uiaFiniteFloat64(cx) || !uiaFiniteFloat64(cy) {
 		return uiaTextRangeState{}, false, uiaEInvalidArg
 	}
-	if !st.geom.clientBounds.contains(cx, cy) || len(st.snap.lines) == 0 {
+	fieldVis, hasFieldVis := uiaFieldVisibleRect(st.geom)
+	if !st.geom.clientBounds.contains(cx, cy) || !hasFieldVis {
 		return uiaTextRangeState{}, false, hrUIASOK
 	}
-	fieldVis, hasFieldVis := uiaFieldVisibleRect(st.geom)
-	if !hasFieldVis {
-		return uiaTextRangeState{}, false, hrUIASOK
+	if st.snap.u16Len == 0 || !uiaHasAnyLineRect(st.snap.lines) {
+		return st.normalizeRange(fieldRID, 0, 0, true), true, hrUIASOK
 	}
 	bestLine, bestVis, found := uiaPickNearestLine(st.snap.lines, fieldVis, st.geom.dx, st.geom.dy, cy)
 	if !found {
 		return uiaTextRangeState{}, false, hrUIASOK
 	}
-	pos := uiaOffsetInLineClient(bestLine, bestVis, st.geom.dx, st.geom.dy, cx)
+	pos := uiaOffsetInLineClient(st.snap, bestLine, bestVis, st.geom.dx, st.geom.dy, cx)
 	return st.normalizeRange(fieldRID, pos, pos, true), true, hrUIASOK
 }
 
@@ -197,7 +203,15 @@ func uiaPickNearestLine(lines []uiaTextLine, fieldVis axplan.Rect, dx, dy float3
 	return best, bestVis, best != nil
 }
 
-func uiaOffsetInLineClient(l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, cx float64) int {
+func uiaLineHitEndPos(snap *uiaTextSnapshot, l *uiaTextLine) int {
+	if !snap.secure && l.endU16 > l.startU16 && snap.endsWithNewline(l.endU16) {
+		return snap.alignDownU16(l.endU16 - 1)
+	}
+	return l.endU16
+}
+
+func uiaOffsetInLineClient(snap *uiaTextSnapshot, l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, cx float64) int {
+	lineEndPos := uiaLineHitEndPos(snap, l)
 	if !l.hasClusters {
 		return l.startU16
 	}
@@ -206,6 +220,9 @@ func uiaOffsetInLineClient(l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, 
 	bestDist := math.Inf(1)
 	anyVisible := false
 	for _, c := range l.clusters {
+		if !snap.secure && lineEndPos < l.endU16 && c.startU16 >= lineEndPos {
+			continue
+		}
 		rect, ok := uiaTextClusterClientRect(c, lineVis, dx, dy)
 		if !ok {
 			continue
@@ -215,11 +232,19 @@ func uiaOffsetInLineClient(l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, 
 		minX = min(minX, x0)
 		maxX = max(maxX, x1)
 		if rect.w > 0 && cx >= x0 && cx < x1 {
-			return c.startU16
+			return min(c.startU16, lineEndPos)
+		}
+		leftPos, rightPos := c.startU16, min(c.endU16, lineEndPos)
+		if l.rightToLeft {
+			leftPos, rightPos = rightPos, leftPos
 		}
 		if d := math.Abs(cx - x0); d < bestDist {
 			bestDist = d
-			bestPos = c.startU16
+			bestPos = leftPos
+		}
+		if d := math.Abs(cx - x1); d < bestDist {
+			bestDist = d
+			bestPos = rightPos
 		}
 	}
 	if !anyVisible {
@@ -227,7 +252,7 @@ func uiaOffsetInLineClient(l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, 
 	}
 	if cx < minX {
 		if l.rightToLeft {
-			return l.endU16
+			return lineEndPos
 		}
 		return l.startU16
 	}
@@ -235,9 +260,9 @@ func uiaOffsetInLineClient(l *uiaTextLine, lineVis axplan.Rect, dx, dy float32, 
 		if l.rightToLeft {
 			return l.startU16
 		}
-		return l.endU16
+		return lineEndPos
 	}
-	return bestPos
+	return min(max(bestPos, l.startU16), lineEndPos)
 }
 
 // --- ITextRangeProvider (18 pure Go methods) ---
@@ -263,12 +288,6 @@ func (s *uiaTextStore) Compare(a, b uiaTextRangeState) (bool, uint32) {
 }
 
 func (s *uiaTextStore) CompareEndpoints(a uiaTextRangeState, epA int32, b uiaTextRangeState, epB int32) (int32, uint32) {
-	if !uiaValidTextEndpoint(epA) || !uiaValidTextEndpoint(epB) {
-		return 0, uiaEInvalidArg
-	}
-	if a.fieldRID != b.fieldRID {
-		return 0, uiaEInvalidArg
-	}
 	_, na, hr := s.resolveRange(a)
 	if hr != hrUIASOK {
 		return 0, hr
@@ -276,6 +295,12 @@ func (s *uiaTextStore) CompareEndpoints(a uiaTextRangeState, epA int32, b uiaTex
 	_, nb, hr := s.resolveRange(b)
 	if hr != hrUIASOK {
 		return 0, hr
+	}
+	if !uiaValidTextEndpoint(epA) || !uiaValidTextEndpoint(epB) {
+		return 0, uiaEInvalidArg
+	}
+	if a.fieldRID != b.fieldRID {
+		return 0, uiaEInvalidArg
 	}
 	pa := uiaRangeEndpoint(na, epA)
 	pb := uiaRangeEndpoint(nb, epB)
@@ -399,17 +424,23 @@ func uiaFindTextPlain(st *uiaTextFieldState, nr uiaTextRangeState, needle string
 	curU16 := nr.startU16
 	for byteOff := 0; byteOff < len(hay); {
 		r, sz := utf8.DecodeRuneInString(hay[byteOff:])
-		if snap.isClusterBoundary(curU16) {
-			if endU16, ok := uiaMatchRunesAt(hay[byteOff:], curU16, needleRunes, ignoreCase); ok && snap.isClusterBoundary(endU16) {
-				if !backward {
-					return uiaTextRangeState{fieldRID: nr.fieldRID, startU16: curU16, endU16: endU16, rev: st.rev}, true, hrUIASOK
-				}
-				found = true
-				bestStart, bestEnd = curU16, endU16
-			}
+		nextByte := byteOff + sz
+		nextU16 := curU16 + uiaRuneUTF16Len(r)
+		if !snap.isClusterBoundary(curU16) {
+			byteOff, curU16 = nextByte, nextU16
+			continue
 		}
-		byteOff += sz
-		curU16 += uiaRuneUTF16Len(r)
+		endU16, ok := uiaMatchRunesAt(hay[byteOff:], curU16, needleRunes, ignoreCase)
+		if !ok || !snap.isClusterBoundary(endU16) {
+			byteOff, curU16 = nextByte, nextU16
+			continue
+		}
+		if !backward {
+			return uiaTextRangeState{fieldRID: nr.fieldRID, startU16: curU16, endU16: endU16, rev: st.rev}, true, hrUIASOK
+		}
+		found = true
+		bestStart, bestEnd = curU16, endU16
+		byteOff, curU16 = nextByte, nextU16
 	}
 	if !found {
 		return uiaTextRangeState{}, false, hrUIASOK
@@ -637,17 +668,15 @@ func (s *uiaTextStore) Move(r uiaTextRangeState, unit, count int32) (uiaTextRang
 }
 
 func uiaMoveDegenerate(st *uiaTextFieldState, nr uiaTextRangeState, unit, count int32) (uiaTextRangeState, int32, uint32) {
-	bounds := st.snap.moveDegenerateStops(unit)
+	bounds := st.snap.endpointBounds(unit)
 	if len(bounds) <= 1 {
 		return nr, 0, hrUIASOK
 	}
-	idx := uiaFindFloorIndex(bounds, nr.startU16)
-	target := uiaClampIndex(idx, count, len(bounds)-1)
-	if target == idx {
+	pos, moved := uiaStepEndpoint(bounds, nr.startU16, count)
+	if moved == 0 {
 		return nr, 0, hrUIASOK
 	}
-	pos := bounds[target]
-	return st.normalizeRange(nr.fieldRID, pos, pos, true), int32(target - idx), hrUIASOK
+	return st.normalizeRange(nr.fieldRID, pos, pos, true), moved, hrUIASOK
 }
 
 func uiaMoveNonDegenerate(st *uiaTextFieldState, nr uiaTextRangeState, unit, count int32) (uiaTextRangeState, int32, uint32) {
@@ -736,12 +765,6 @@ func uiaStepEndpoint(bounds []int, pos int, count int32) (int, int32) {
 }
 
 func (s *uiaTextStore) MoveEndpointByRange(dst uiaTextRangeState, dstEP int32, src uiaTextRangeState, srcEP int32) (uiaTextRangeState, uint32) {
-	if !uiaValidTextEndpoint(dstEP) || !uiaValidTextEndpoint(srcEP) {
-		return uiaTextRangeState{}, uiaEInvalidArg
-	}
-	if dst.fieldRID != src.fieldRID {
-		return uiaTextRangeState{}, uiaEInvalidArg
-	}
 	st, nd, hr := s.resolveRange(dst)
 	if hr != hrUIASOK {
 		return uiaTextRangeState{}, hr
@@ -749,6 +772,12 @@ func (s *uiaTextStore) MoveEndpointByRange(dst uiaTextRangeState, dstEP int32, s
 	_, ns, hr := s.resolveRange(src)
 	if hr != hrUIASOK {
 		return uiaTextRangeState{}, hr
+	}
+	if !uiaValidTextEndpoint(dstEP) || !uiaValidTextEndpoint(srcEP) {
+		return uiaTextRangeState{}, uiaEInvalidArg
+	}
+	if dst.fieldRID != src.fieldRID {
+		return uiaTextRangeState{}, uiaEInvalidArg
 	}
 	targetPos := uiaRangeEndpoint(ns, srcEP)
 	if dstEP == uiaTextEndpointStart {
@@ -886,20 +915,6 @@ func (t *uiaTextSnapshot) endpointBounds(unit int32) []int {
 	return bounds
 }
 
-func (t *uiaTextSnapshot) moveDegenerateStops(unit int32) []int {
-	if unit == uiaTextUnitCharacter {
-		return t.charBounds()
-	}
-	spans := t.unitSpans(unit)
-	stops := make([]int, 0, len(spans))
-	for _, sp := range spans {
-		if len(stops) == 0 || stops[len(stops)-1] != sp.start {
-			stops = append(stops, sp.start)
-		}
-	}
-	return stops
-}
-
 func (t *uiaTextSnapshot) charBounds() []int {
 	if t.secure {
 		out := make([]int, t.u16Len+1)
@@ -1024,17 +1039,6 @@ func uiaFindSpanIndex(spans []uiaTextSpan, offset int) int {
 		}
 	}
 	return len(spans)
-}
-
-func uiaFindFloorIndex(bounds []int, pos int) int {
-	idx := sort.SearchInts(bounds, pos)
-	if idx < len(bounds) && bounds[idx] == pos {
-		return idx
-	}
-	if idx == 0 {
-		return 0
-	}
-	return idx - 1
 }
 
 func uiaClampIndex(idx int, count int32, maxIdx int) int {

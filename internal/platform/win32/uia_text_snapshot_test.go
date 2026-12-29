@@ -297,14 +297,42 @@ func TestUIATextSecureZeroPlaintextAndNoWordOracle(t *testing.T) {
 		t.Fatalf("secure static retained text=%q len=%d", st11.snap.text, st11.snap.u16Len)
 	}
 
-	// Secure focused with invalid lines clears docHash and disables Select safely.
+	// Secure focused with invalid lines clears docHash, disables Select, and clears lastSel
+	// so a subsequent Selecting=true frame cannot resurrect a ghost selection.
 	store.SyncFocused(12, platform.AccessibleText{
-		ID: "pw", Text: "abc", Anchor: 0, Caret: 1,
+		ID: "pw", Text: "abcd", Anchor: 1, Caret: 3,
+		Lines: []platform.TextLine{{Start: 0, End: 4, Clusters: []int{1, 1, 1, 1}}},
+	}, meta)
+	store.SyncFocused(12, platform.AccessibleText{
+		ID: "pw", Text: "abc", Anchor: 0, Caret: 2,
 		Lines: []platform.TextLine{{Start: 0, End: 2, Clusters: []int{1, 1}}},
 	}, meta)
 	st12, _ := store.Field(12)
-	if st12.snap.hasDocHash || st12.snap.canSelectText || st12.snap.text != "" {
-		t.Fatalf("invalid secure fallback unsafe: %+v", st12.snap)
+	if st12.snap.hasDocHash || st12.snap.canSelectText || st12.snap.text != "" || st12.hasLastSel || st12.snap.hasSelection {
+		t.Fatalf("invalid secure fallback unsafe: snap=%+v hasLastSel=%v", st12.snap, st12.hasLastSel)
+	}
+	store.SyncFocused(12, platform.AccessibleText{
+		ID: "pw", Text: "abc", Anchor: 0, Caret: 3, Selecting: true,
+		Lines: []platform.TextLine{{Start: 0, End: 3, Clusters: []int{1, 1, 1}}},
+	}, meta)
+	st12, _ = store.Field(12)
+	if st12.snap.hasSelection || st12.hasLastSel {
+		t.Fatalf("ghost selection resurrected after invalid secure frame: hasSel=%v hasLastSel=%v", st12.snap.hasSelection, st12.hasLastSel)
+	}
+
+	// Non-clean plaintext (embedded NUL) must fail closed on selection and caret.
+	store.SyncFocused(13, platform.AccessibleText{
+		ID: "nul", Text: "ab\x00cd", Anchor: 0, Caret: 2,
+	}, testFieldMeta(false))
+	st13, _ := store.Field(13)
+	if st13.snap.cleanDoc || st13.snap.hasSelection || st13.hasLastSel {
+		t.Fatalf("non-clean text exposed selection: clean=%v hasSel=%v hasLastSel=%v", st13.snap.cleanDoc, st13.snap.hasSelection, st13.hasLastSel)
+	}
+	if _, active, hr := store.CaretRange(13); hr != hrUIASOK || active {
+		t.Fatalf("non-clean CaretRange active=%v hr=%#x, want false", active, hr)
+	}
+	if sels, hr := store.SelectionRanges(13); hr != hrUIASOK || len(sels) != 0 {
+		t.Fatalf("non-clean SelectionRanges = (%+v, %#x), want empty", sels, hr)
 	}
 }
 
@@ -392,6 +420,34 @@ func TestUIATextEditRingExact64AndOverflow65AndNoOpUpdates(t *testing.T) {
 	gotAfterSec, _ := store.Clone(gotTail)
 	if gotAfterSec.startU16 != 0 || gotAfterSec.endU16 != 0 {
 		t.Fatalf("plain->secure clamp = %+v, want [0,0]", gotAfterSec)
+	}
+
+	// Overflow edit #65 truncating into a multi-codepoint ZWJ cluster realigns safely without splitting it.
+	zwj := "👨\u200d👩\u200d👧\u200d👦"
+	zwjText := zwj + "x"
+	store.SyncFocused(3, platform.AccessibleText{
+		ID: "zwj", Text: strings.Repeat("a", 20), Anchor: 0, Caret: 0,
+		Lines: []platform.TextLine{{Start: 0, End: 20, Clusters: makeRuneClusters(strings.Repeat("a", 20))}},
+	}, meta)
+	st3, _ := store.Field(3)
+	oldDeg := uiaTextRangeState{fieldRID: 3, startU16: 5, endU16: 5, rev: st3.rev}
+	oldSpan := uiaTextRangeState{fieldRID: 3, startU16: 4, endU16: 6, rev: st3.rev}
+	cur := strings.Repeat("a", 20)
+	for range uiaTextEditRingCap {
+		cur = "z" + cur
+		store.SyncStatic(3, cur, meta)
+	}
+	store.SyncFocused(3, platform.AccessibleText{
+		ID: "zwj", Text: zwjText, Anchor: 0, Caret: 0,
+		Lines: []platform.TextLine{{Start: 0, End: len(zwjText), Clusters: []int{len(zwj), 1}}},
+	}, meta)
+	gotDeg, hr := store.Clone(oldDeg)
+	if hr != hrUIASOK || gotDeg.startU16 != 0 || gotDeg.endU16 != 0 || gotDeg.rev != st3.rev {
+		t.Fatalf("overflow ZWJ deg align = (%+v, %#x), want [0,0]@rev%d", gotDeg, hr, st3.rev)
+	}
+	gotSpan, hr := store.Clone(oldSpan)
+	if hr != hrUIASOK || gotSpan.startU16 != 0 || gotSpan.endU16 != 11 || gotSpan.rev != st3.rev {
+		t.Fatalf("overflow ZWJ span align = (%+v, %#x), want [0,11]@rev%d", gotSpan, hr, st3.rev)
 	}
 }
 

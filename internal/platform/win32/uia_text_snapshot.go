@@ -358,6 +358,12 @@ func (s *uiaTextStore) SyncFocused(fieldRID int32, at platform.AccessibleText, m
 		st.hasLastSel = prev.hasLastSel
 		return delta
 	}
+	if !snap.hasSelection {
+		st.lastAnchorByte = -1
+		st.lastCaretByte = -1
+		st.hasLastSel = false
+		return delta
+	}
 	st.lastAnchorByte = anchorByte
 	st.lastCaretByte = caretByte
 	st.hasLastSel = hasSel
@@ -738,12 +744,10 @@ func uiaBuildPlainSnapshot(at platform.AccessibleText, meta uiaTextFieldMeta, in
 		}
 	}
 	snap.wordStartsU16 = uiaResolveWordStartsU16(snap, cleanDoc)
-	if interactive && hasSel {
+	if interactive && hasSel && cleanDoc {
 		snap.hasSelection = true
-		if cleanDoc {
-			snap.anchorU16 = snap.alignDownU16(snap.byteToU16(anchorByte))
-			snap.caretU16 = snap.alignDownU16(snap.byteToU16(caretByte))
-		}
+		snap.anchorU16 = snap.alignDownU16(snap.byteToU16(anchorByte))
+		snap.caretU16 = snap.alignDownU16(snap.byteToU16(caretByte))
 	}
 	return snap, anchorByte, caretByte, hasSel
 }
@@ -774,13 +778,10 @@ func uiaBuildFocusedSecureSnapshot(at platform.AccessibleText, meta uiaTextField
 	}
 	if len(vlines) > 0 {
 		uiaAttachSecureLines(snap, vlines, at.Text)
-	} else if at.Text == "" {
+	} else {
 		snap.origByteLen = 0
 		snap.docHash = uiaKeyedDocHash("")
 		snap.hasDocHash = true
-	} else {
-		snap.canSelectText = false
-		return snap
 	}
 	if hasSel {
 		snap.hasSelection = true
@@ -877,6 +878,10 @@ func uiaValidateSingleLine(l platform.TextLine, text string, expectedStart int, 
 	return true
 }
 
+func uiaHasClusterGeom(l *platform.TextLine) bool {
+	return len(l.Clusters) > 0 && len(l.ClusterX) == len(l.Clusters) && len(l.ClusterWidth) == len(l.Clusters)
+}
+
 func uiaAttachPlainLines(snap *uiaTextSnapshot, vlines []platform.TextLine) {
 	totalClusters := 0
 	for i := range vlines {
@@ -900,7 +905,7 @@ func uiaAttachPlainLines(snap *uiaTextSnapshot, vlines []platform.TextLine) {
 			hasRect:     hasRect,
 			rightToLeft: l.RightToLeft,
 		}
-		hasGeom := len(l.ClusterX) == len(l.Clusters) && len(l.ClusterWidth) == len(l.Clusters) && len(l.Clusters) > 0
+		hasGeom := uiaHasClusterGeom(l)
 		if hasGeom {
 			pl.hasClusters = true
 			pl.clusters = make([]uiaTextClusterRaw, len(l.Clusters))
@@ -960,7 +965,7 @@ func uiaAttachSecureLines(snap *uiaTextSnapshot, vlines []platform.TextLine, raw
 			hasRect:     hasRect,
 			rightToLeft: l.RightToLeft,
 		}
-		if len(l.ClusterX) == len(l.Clusters) && len(l.ClusterWidth) == len(l.Clusters) && len(l.Clusters) > 0 {
+		if uiaHasClusterGeom(l) {
 			pl.hasClusters = true
 			pl.clusters = make([]uiaTextClusterRaw, len(l.Clusters))
 			for ci := range l.Clusters {

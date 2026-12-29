@@ -65,16 +65,49 @@ func TestUIATextProvider5NodeMethods(t *testing.T) {
 		t.Fatalf("RangeFromClientPoint(NaN) hr = %#x, want E_INVALIDARG", hr)
 	}
 
-	// RTL line left/right edges invert.
+	// RTL line left/right edges invert and gap click uses symmetric two-sided distance.
 	syncSimpleLines(&store, 2, "ab", meta, -1, -1, []platform.TextLine{{
 		Start: 0, End: 2, X: 10, Y: 20, Width: 40, Height: 20, RightToLeft: true,
-		Clusters: []int{1, 1}, ClusterX: []float32{30, 10}, ClusterWidth: []float32{20, 20},
+		Clusters: []int{1, 1}, ClusterX: []float32{30, 10}, ClusterWidth: []float32{10, 10},
 	}})
 	if r, ok, _ := store.RangeFromClientPoint(2, 110, 225); !ok || r.startU16 != 1 {
 		t.Fatalf("RTL left cluster hit = (%+v, %v)", r, ok)
 	}
+	if r, ok, _ := store.RangeFromClientPoint(2, 125, 225); !ok || r.startU16 != 1 {
+		t.Fatalf("RTL gap click cx=125 = (%+v, %v), want 1", r, ok)
+	}
 	if r, ok, _ := store.RangeFromClientPoint(2, 200, 225); !ok || r.startU16 != 0 {
 		t.Fatalf("RTL right edge = (%+v, %v), want 0", r, ok)
+	}
+
+	// Hard newline right-edge click stays before '\n' instead of jumping to line 2.
+	syncSimpleLines(&store, 5, "abc\ndef", meta, -1, -1, []platform.TextLine{
+		{Start: 0, End: 4, X: 10, Y: 20, Width: 80, Height: 20, Clusters: []int{1, 1, 1, 1}, ClusterX: []float32{10, 20, 30, 40}, ClusterWidth: []float32{10, 10, 10, 0}},
+		{Start: 4, End: 7, X: 10, Y: 40, Width: 80, Height: 20, Clusters: []int{1, 1, 1}, ClusterX: []float32{10, 20, 30}, ClusterWidth: []float32{10, 10, 10}},
+	})
+	if r, ok, _ := store.RangeFromClientPoint(5, 200, 225); !ok || r.startU16 != 3 {
+		t.Fatalf("hard newline right click = (%+v, %v), want 3", r, ok)
+	}
+
+	// Visible empty doc and visible rectless lexical lines return [0,0] on hit and full doc on VisibleRanges.
+	store.SyncStatic(6, "", meta)
+	if r, ok, hr := store.RangeFromClientPoint(6, 120, 225); hr != hrUIASOK || !ok || r.startU16 != 0 || r.endU16 != 0 {
+		t.Fatalf("empty visible RangeFromClientPoint = (%+v, %v, %#x)", r, ok, hr)
+	}
+	syncSimpleLines(&store, 7, "ab", meta, -1, -1, []platform.TextLine{{Start: 0, End: 2, Clusters: []int{1, 1}}})
+	if vr, hr := store.VisibleRanges(7); hr != hrUIASOK || len(vr) != 1 || vr[0].startU16 != 0 || vr[0].endU16 != 2 {
+		t.Fatalf("rectless lexical VisibleRanges = (%+v, %#x), want [0,2]", vr, hr)
+	}
+	if r, ok, hr := store.RangeFromClientPoint(7, 120, 225); hr != hrUIASOK || !ok || r.startU16 != 0 || r.endU16 != 0 {
+		t.Fatalf("rectless lexical RangeFromClientPoint = (%+v, %v, %#x)", r, ok, hr)
+	}
+
+	// Missing fieldRaw fails closed on VisibleRanges even when lines are empty.
+	noGeomMeta := meta
+	noGeomMeta.Geom = uiaTextGeomCtx{}
+	store.SyncStatic(8, "no-geom", noGeomMeta)
+	if vr, hr := store.VisibleRanges(8); hr != hrUIASOK || len(vr) != 0 {
+		t.Fatalf("no-hasFieldRaw VisibleRanges = (%+v, %#x), want nil", vr, hr)
 	}
 
 	// Unfocused field reports inactive caret and empty selection ranges.
@@ -149,6 +182,36 @@ func TestUIATextRangeCompareEndpointsAndCrossField(t *testing.T) {
 	if _, hr := store.MoveEndpointByRange(a, 5, b, uiaTextEndpointStart); hr != uiaEInvalidArg {
 		t.Fatalf("MoveEndpointByRange bad enum hr = %#x, want E_INVALIDARG", hr)
 	}
+
+	// Cross-revision Compare / CompareEndpoints / MoveEndpointByRange auto-remap stale ranges.
+	store.SyncStatic(1, "xxhello", meta)
+	st1, _ := store.Field(1)
+	bFresh := uiaTextRangeState{fieldRID: 1, startU16: 3, endU16: 6, rev: st1.rev}
+	if eq, hr := store.Compare(a, bFresh); hr != hrUIASOK || !eq {
+		t.Fatalf("cross-rev Compare = (%v, %#x), want (true, S_OK)", eq, hr)
+	}
+	if cmp, hr := store.CompareEndpoints(a, uiaTextEndpointStart, bFresh, uiaTextEndpointStart); hr != hrUIASOK || cmp != 0 {
+		t.Fatalf("cross-rev CompareEndpoints = (%d, %#x), want 0", cmp, hr)
+	}
+	srcFresh := uiaTextRangeState{fieldRID: 1, startU16: 2, endU16: 7, rev: st1.rev}
+	if merged, hr := store.MoveEndpointByRange(a, uiaTextEndpointEnd, srcFresh, uiaTextEndpointEnd); hr != hrUIASOK || merged.startU16 != 3 || merged.endU16 != 7 || merged.rev != st1.rev {
+		t.Fatalf("cross-rev MoveEndpointByRange = (%+v, %#x), want [3,7]@rev%d", merged, hr, st1.rev)
+	}
+
+	// L1 (ELEMENTNOTAVAILABLE) precedes L2 (invalid enum / cross-field).
+	store.Remove(2)
+	if _, hr := store.CompareEndpoints(a, 99, c, uiaTextEndpointStart); hr != hrUIAElementNotAvailable {
+		t.Fatalf("removed CompareEndpoints bad enum hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	if _, hr := store.CompareEndpoints(a, uiaTextEndpointStart, c, uiaTextEndpointStart); hr != hrUIAElementNotAvailable {
+		t.Fatalf("removed CompareEndpoints cross-field hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	if _, hr := store.MoveEndpointByRange(a, 99, c, uiaTextEndpointStart); hr != hrUIAElementNotAvailable {
+		t.Fatalf("removed MoveEndpointByRange bad enum hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	if _, hr := store.MoveEndpointByRange(a, uiaTextEndpointStart, c, uiaTextEndpointStart); hr != hrUIAElementNotAvailable {
+		t.Fatalf("removed MoveEndpointByRange cross-field hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
 }
 
 func TestUIATextRangeExpandAndMoveBoundaries(t *testing.T) {
@@ -189,9 +252,17 @@ func TestUIATextRangeExpandAndMoveBoundaries(t *testing.T) {
 		t.Fatalf("non-deg a\\n Move(Line,+1) = (%+v, mv=%d, %#x), want rollback [0,2],0", rb, mv, hr)
 	}
 
-	// 2. Non-empty end "abc" (u16Len=3): Char stays [3,3], Word/Line/Para back up to [0,3].
+	// Non-empty end "abc" (u16Len=3): Char stays [3,3], Word/Line/Para back up to [0,3];
+	// degenerate Move(Line) steps between line start and end cleanly.
 	store.SyncStatic(2, "abc", meta)
 	endNonEmpty := uiaTextRangeState{fieldRID: 2, startU16: 3, endU16: 3, rev: 1}
+	startLine0 := uiaTextRangeState{fieldRID: 2, startU16: 0, endU16: 0, rev: 1}
+	if g, mv, hr := store.Move(endNonEmpty, uiaTextUnitLine, -1); hr != hrUIASOK || mv != -1 || g.startU16 != 0 || g.endU16 != 0 {
+		t.Fatalf("abc [3,3] Move(Line,-1) = (%+v, mv=%d, %#x), want [0,0],-1", g, mv, hr)
+	}
+	if g, mv, hr := store.Move(startLine0, uiaTextUnitLine, 1); hr != hrUIASOK || mv != 1 || g.startU16 != 3 || g.endU16 != 3 {
+		t.Fatalf("abc [0,0] Move(Line,+1) = (%+v, mv=%d, %#x), want [3,3],+1", g, mv, hr)
+	}
 	if g, _ := store.ExpandToEnclosingUnit(endNonEmpty, uiaTextUnitCharacter); g.startU16 != 3 || g.endU16 != 3 {
 		t.Fatalf("abc Expand(Char) at end = %+v, want [3,3]", g)
 	}
@@ -232,6 +303,39 @@ func TestUIATextRangeExpandAndMoveBoundaries(t *testing.T) {
 	}
 	// MoveEndpointByUnit exact and partial unit steps + cross-flattening + overflow safety.
 	store.SyncStatic(4, "hello world", meta)
+	degMoveCases := []struct {
+		pos   int
+		count int32
+		want  int
+		mv    int32
+	}{
+		{4, -1, 0, -1},
+		{8, -1, 6, -1},
+		{6, 1, 11, 1},
+		{11, 1, 11, 0},
+		{11, -1, 6, -1},
+	}
+	for _, tc := range degMoveCases {
+		r := uiaTextRangeState{fieldRID: 4, startU16: tc.pos, endU16: tc.pos, rev: 1}
+		if g, mv, hr := store.Move(r, uiaTextUnitWord, tc.count); hr != hrUIASOK || mv != tc.mv || g.startU16 != tc.want || g.endU16 != tc.want {
+			t.Fatalf("deg Move(Word,%d) at %d = (%+v, mv=%d, %#x), want %d,%d", tc.count, tc.pos, g, mv, hr, tc.want, tc.mv)
+		}
+	}
+	// Soft-wrapped single hard paragraph splits Line but keeps Paragraph whole.
+	syncSimpleLines(&store, 6, "hello world", meta, -1, -1, []platform.TextLine{
+		{Start: 0, End: 6, Clusters: makeRuneClusters("hello ")},
+		{Start: 6, End: 11, Clusters: makeRuneClusters("world")},
+	})
+	sw0 := uiaTextRangeState{fieldRID: 6, startU16: 2, endU16: 2, rev: 1}
+	if g, _ := store.ExpandToEnclosingUnit(sw0, uiaTextUnitLine); g.startU16 != 0 || g.endU16 != 6 {
+		t.Fatalf("soft-wrap Expand(Line) = %+v, want [0,6]", g)
+	}
+	if g, _ := store.ExpandToEnclosingUnit(sw0, uiaTextUnitParagraph); g.startU16 != 0 || g.endU16 != 11 {
+		t.Fatalf("soft-wrap Expand(Paragraph) = %+v, want [0,11]", g)
+	}
+	if g, mv, _ := store.Move(uiaTextRangeState{fieldRID: 6, startU16: 0, endU16: 6, rev: 1}, uiaTextUnitLine, 1); mv != 1 || g.startU16 != 6 || g.endU16 != 11 {
+		t.Fatalf("soft-wrap non-deg Move(Line,+1) = (%+v, %d), want [6,11],1", g, mv)
+	}
 	rWord := uiaTextRangeState{fieldRID: 4, startU16: 0, endU16: 2, rev: 1}
 	if g, mv, hr := store.MoveEndpointByUnit(rWord, uiaTextEndpointEnd, uiaTextUnitWord, 1); hr != hrUIASOK || mv != 1 || g.endU16 != 6 {
 		t.Fatalf("partial MoveEndpointByUnit(End,Word,+1) = (%+v, mv=%d, %#x)", g, mv, hr)
@@ -325,6 +429,20 @@ func TestUIATextFindTextUnicodeIgnoreCaseAndSecure(t *testing.T) {
 	}
 	if m, ok, _ := store.FindText(pwDoc, "••", true, false); !ok || m.startU16 != 4 || m.endU16 != 6 {
 		t.Fatalf("secure FindText bullets bwd = (%+v, %v)", m, ok)
+	}
+
+	// Multi-codepoint ZWJ cluster rejects sub-codepoint matches and matches the whole cluster.
+	zwj := "👨\u200d👩\u200d👧\u200d👦"
+	zwjText := zwj + "x"
+	syncSimpleLines(&store, 5, zwjText, meta, -1, -1, []platform.TextLine{{
+		Start: 0, End: len(zwjText), Clusters: []int{len(zwj), 1},
+	}})
+	zwjDoc, _ := store.DocumentRange(5)
+	if _, ok, hr := store.FindText(zwjDoc, "👨", false, false); hr != hrUIASOK || ok {
+		t.Fatalf("FindText split ZWJ cluster: (%v, %#x)", ok, hr)
+	}
+	if m, ok, hr := store.FindText(zwjDoc, zwj, false, false); hr != hrUIASOK || !ok || m.startU16 != 0 || m.endU16 != 11 {
+		t.Fatalf("FindText whole ZWJ cluster = (%+v, %v, %#x), want [0,11]", m, ok, hr)
 	}
 }
 

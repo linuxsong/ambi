@@ -88,6 +88,8 @@ type framePipeline struct {
 	lastWidth               float32
 	lastHeight              float32
 	lastScale               float32
+	lastPaintedSelSig       uint64
+	selScopeCache           selScopeCacheEntry
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
@@ -190,6 +192,10 @@ func (p *framePipeline) liveOpenWindow() *Window {
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
+	var semPubBefore uint64
+	if p != nil && p.tree != nil {
+		semPubBefore = p.tree.sem.publishSeq
+	}
 	defer func() {
 		if completed {
 			p.flushLiveOverflowStateWakes()
@@ -204,6 +210,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		w.drainPendingInsets()
 	}
 	p.flushLiveOverflowStateWakes()
+	if w := p.liveOpenWindow(); w != nil && p.tree != nil && p.tree.sem.publishSeq != semPubBefore {
+		w.app.notifyResolveWaiters(w)
+	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
@@ -338,6 +347,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel)
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
@@ -939,6 +949,9 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	if !p.verifyOnly {
 		p.scrollbar.lastPaintNow = p.now
 		p.scrollbar.hasLastPaintNow = true
+		if tx != nil && tx.resolvedTextSel != nil {
+			p.lastPaintedSelSig = tx.resolvedTextSel.paintSig
+		}
 	}
 	p.commitCanvasPaintTx()
 	p.render.hasPresented = true
@@ -1330,6 +1343,13 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return styleErr
 	}
 	if hadOverlay || subtreeContainsOverlay(n) {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		p.render.visualStale = true
+		committed = true
+		return errOverlayTopologyRestart
+	}
+	if tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active {
+		p.tree.selTopoGen++
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true

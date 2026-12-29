@@ -59,6 +59,7 @@ type Window struct {
 	mountedActions  map[string]windowAction
 	announcements   []Announcement
 	scroll          scrollWindowState
+	textSel         readOnlyTextSelectionState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -174,6 +175,12 @@ func (w *Window) setActive(active bool) {
 	}
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
+	if w.textSel.active && w.pipeline != nil {
+		w.pipeline.render.visualStale = true
+		if !active {
+			w.wakeIfNeedsNextFrame()
+		}
+	}
 	if !active {
 		w.deactivateGen++
 		w.focus.pendingRovingActivate.invalidate()

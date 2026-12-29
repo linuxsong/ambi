@@ -723,6 +723,10 @@ type treeStore struct {
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState
 	verifyPreInterruptTarget NodeID
+	verifyTextSel            frameTextSelectionInput
+	verifyFocusInput         focusSettlementInput
+	selTopoGen               uint64
+	scrollGeomGen            uint64
 	ids                      idIndex
 	sem                      semExportState
 	observers                observerTreeState
@@ -1132,6 +1136,7 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 		return
 	}
 	t.fullDirtySeq++
+	t.scrollGeomGen++
 	if t.canDeliverObservers() && len(t.observers.active) > 0 {
 		t.observers.dirty = true
 	}

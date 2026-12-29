@@ -1105,6 +1105,7 @@ type semExportState struct {
 	lastViewH      float32
 	relationHosts  map[NodeID]struct{}
 	anonAXIDByNode map[NodeID]string
+	publishSeq     uint64
 }
 
 func (s *semExportState) reset() {
@@ -1122,6 +1123,7 @@ func (s *semExportState) reset() {
 	s.rev = 0
 	s.lastIDRev = 0
 	s.lastViewW = 0
+	s.publishSeq = 0
 	s.lastViewH = 0
 	clear(s.relationHosts)
 	s.relationHosts = nil
@@ -2673,6 +2675,7 @@ func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height 
 		anonAXIDByNode: nextAnon,
 		needsRedaction: needsRed,
 	}
+	t.sem.publishSeq++
 	if wantAX {
 		t.sem.axRoot = buildAXNodeFromSem(winSem, nextAnon, topEntries)
 		t.sem.axHash = nextAXHash

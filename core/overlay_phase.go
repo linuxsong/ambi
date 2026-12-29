@@ -405,6 +405,10 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+	attemptGen               uint64
+	attemptScopeCache        map[NodeID][]*RenderNode
+	willFocusEditable        bool
+	resolvedTextSel          *resolvedFrameTextSelection
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -657,11 +661,17 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
 	for {
+		st.attemptGen++
+		clear(st.attemptScopeCache)
 		root := p.tree.rootNode()
 		if root == nil {
 			p.clearEmptyCanvasState()
 			p.tree.clearOverlays()
 			p.tree.sem.dirty = true
+			p.tree.selTopoGen++
+			in, _, _ := p.currentStage1TextSelectionInput()
+			st.willFocusEditable = false
+			st.resolvedTextSel = resolveEmptyFrameTextSelection(in)
 			if st.skipPaint {
 				if p.tree.canTrackAnim() {
 					p.tree.anim.reset()
@@ -671,11 +681,15 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
 			} else {
 				p.clearEmptyFrame(st.baseTheme, st.width, st.height, st.scale)
+				if !p.verifyOnly {
+					p.lastPaintedSelSig = 0
+				}
 			}
 			p.finishPresentStages(nil, st)
 			return nil
 		}
 		if st.vpChanged {
+			p.tree.scrollGeomGen++
 			p.render.visualStale = true
 		}
 		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
@@ -707,6 +721,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		mainLayoutsRan := p.counters.Layouts != layoutsBefore
 		if mainLayoutsRan {
 			st.mainLayoutsChanged = true
+			p.tree.selTopoGen++
 		}
 		root = p.tree.rootNode()
 		if root == nil {
@@ -732,6 +747,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				res := p.runOverlayPhase(root, st, mainLayoutsRan)
 				if res.layoutsChanged {
 					st.overlayLayoutsChanged = true
+					p.tree.selTopoGen++
 				}
 				if res.mainRecovered {
 					st.mainRecovered = true
@@ -754,6 +770,11 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			st.oracleSummaryDone = true
 		}
 		p.resolveEditableFrames(root, st.scale)
+		st.willFocusEditable = p.predictWillFocusEditable(root, st)
+		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
+		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
+			p.render.visualStale = true
+		}
 		if st.skipPaint {
 			p.render.visualStale = true
 			finalRoot := p.tree.rootNode()

@@ -296,6 +296,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		oldRoot := t.rootNode()
 		if forceRun || t.rootSub.needsRun(t.app) {
 			t.ids.dirty = true
+			t.selTopoGen++
 			t.runRootRebuild(st, baseCx, oldRoot, rootEl)
 			return
 		}
@@ -310,6 +311,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 			skipCx := *baseCx
 			skipCx.readTarget = nil
 			t.ids.dirty = true
+			t.selTopoGen++
 			t.reconcileExistingNode(st, oldRoot, &skipCx, rootPath)
 			return
 		}

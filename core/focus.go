@@ -1199,6 +1199,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	if curFocus != startFocus || curVisible != startVisible {
 		f.nodeID = curFocus
 		f.focusVisible = curVisible
+		if curFocus != startFocus && w.textSel.active && w.pipeline != nil {
+			w.pipeline.render.visualStale = true
+		}
 
 		const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
 		if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {

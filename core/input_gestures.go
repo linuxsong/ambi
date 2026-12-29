@@ -269,7 +269,11 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if sessIdx < 0 {
 		return
 	}
-	r.abortExistingDrag(&r.pointers[sessIdx])
+	sess := &r.pointers[sessIdx]
+	if _, cleared := r.clearSessionCapture(sess, captureClearMovePanic); cleared {
+		r.win.markCursorDirty()
+	}
+	r.abortExistingDrag(sess)
 }
 
 func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
@@ -284,7 +288,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
+		if pointerHandled || sess.capture.isActive() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)

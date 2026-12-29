@@ -555,6 +555,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
+	semPubBefore := p.tree.sem.publishSeq
 	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
@@ -601,7 +602,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	app.notifyResolveWaiters(p.win)
+	if p.tree.sem.publishSeq != semPubBefore || needFrame || hasDrainablePostEvents {
+		app.notifyResolveWaiters(p.win)
+	}
 	completed = true
 	return hitMask, limitNow
 }
@@ -702,6 +705,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel)
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)

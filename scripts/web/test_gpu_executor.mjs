@@ -3427,7 +3427,187 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
     assert.ok(recLen >= 4);
     assert.equal(syncOutDV.getUint32(0, true), 2); // SYNC_CONFIG_RECOVERY_FAILED
     assert.equal(configured, false);
+
+    // After Defense 3 (configured=false, lastValidConfig!=null), unknown colorSpace returns 2,
+    // and failing same-color retry/restore also returns 2 (never throws to poison Device).
+    writeConfigure(10, 3, 1, 0x10, 100, 80, 2);
+    const unkRecLen = exec.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(unkRecLen >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 2); // SYNC_CONFIG_RECOVERY_FAILED
+    writeConfigure(10, 3, 1, 0x10, 100, 80, 0);
+    const retryFailLen = exec.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(retryFailLen >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 2); // SYNC_CONFIG_RECOVERY_FAILED
+    assert.equal(configured, false);
+
+    // Restore works again once driver stops failing; then same-color resize failure rolls back size & config.
+    failRestore = false;
+    mode = "ok";
+    writeConfigure(10, 3, 1, 0x10, 100, 80, 0);
+    assert.equal(exec.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+    assert.equal(configured, true);
+    let failResize120 = true;
+    const origCtxFn = fakeCanvas.getContext.bind(fakeCanvas);
+    const innerCtx = origCtxFn("webgpu");
+    const wrappedCanvas = {
+      get width() { return fakeCanvas.width; },
+      set width(v) { fakeCanvas.width = v; },
+      get height() { return fakeCanvas.height; },
+      set height(v) { fakeCanvas.height = v; },
+      getContext(kind) {
+        if (kind !== "webgpu") return null;
+        return {
+          ...innerCtx,
+          configure(cfg) {
+            if (failResize120 && fakeCanvas.width === 120 && fakeCanvas.height === 90) {
+              configured = false;
+              activeCfg = null;
+              throw new Error("resize configure failed");
+            }
+            return innerCtx.configure(cfg);
+          },
+        };
+      },
+    };
+    const execR = gpuExecMod.createGPUExecutor({
+      canvases: new Map([[1, wrappedCanvas]]),
+      getWasmMemory: () => mem,
+      supportsDisplayP3: async () => true,
+    });
+    const fbR = makeFakeCB();
+    execR.open(2, fbR.cb);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(fbR.async[0].ok, true);
+    writeU64(syncArgDV, 0, 11); writeU64(syncArgDV, 8, 1);
+    assert.equal(execR.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+    // Unconfigured unknown colorSpace returns 1 without throwing.
+    writeConfigure(11, 3, 1, 0x10, 100, 80, 2);
+    const unkInitLen = execR.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(unkInitLen >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1); // SYNC_CONFIG_REJECTED
+    // Unconfigured deferred DisplayP3 failure restores canvas size and returns 1 (never throws).
+    mode = "throw_p3";
+    _w = 50; _h = 40;
+    writeConfigure(11, 3, 1, 0x10, 120, 90, 1);
+    const initP3Len = execR.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(initP3Len >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1); // SYNC_CONFIG_REJECTED
+    assert.equal(configured, false);
+    assert.equal(_w, 50);
+    assert.equal(_h, 40);
+    // Initial sRGB failure still throws (negative code) for failConfigure compatibility.
+    writeConfigure(11, 3, 1, 0x10, 120, 90, 0);
+    assert.ok(execR.syncCall(3, syncArgOff, 36, syncOutOff, 128) < 0);
+    // Valid initial sRGB, then same-color resize failure restores old 100x80 and lastValidConfig.
+    mode = "ok";
+    failResize120 = false;
+    writeConfigure(11, 3, 1, 0x10, 100, 80, 0);
+    assert.equal(execR.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+    failResize120 = true;
+    writeConfigure(11, 3, 1, 0x10, 120, 90, 0);
+    const resFailLen = execR.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(resFailLen >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1); // SYNC_CONFIG_REJECTED
+    assert.equal(_w, 100);
+    assert.equal(_h, 80);
+    assert.equal(configured, true);
+    assert.equal(activeCfg.colorSpace, "srgb");
+    execR.dispose();
+
     exec.dispose();
+
+    // Async OffscreenCanvas probe with pushErrorScope/popErrorScope isolation:
+    // validation error degrades to [srgb] with zero uncapturederror events.
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+    let probeScopeErr = { message: "invalid colorSpace" };
+    let uncapturedCount = 0;
+    let scopeBalance = 0;
+    let devUncapturedListener = null;
+    Object.defineProperty(globalThis, "OffscreenCanvas", {
+      configurable: true,
+      value: class FakeOffscreenCanvas {
+        getContext(kind) {
+          if (kind !== "webgpu") return null;
+          let pCfg = null;
+          return {
+            configure(cfg) {
+              pCfg = { ...cfg };
+              // Mirror W3C WebGPU: emit uncapturederror if no validation scope is active.
+              if (probeScopeErr && scopeBalance === 0 && devUncapturedListener) {
+                devUncapturedListener({ error: probeScopeErr });
+              }
+            },
+            getConfiguration() { return pCfg ? { ...pCfg } : null; },
+            unconfigure() { pCfg = null; },
+          };
+        }
+      },
+    });
+    const prevGPU = fakeGPU.requestAdapter;
+    fakeGPU.requestAdapter = async () => ({
+      info: { device: "mock", architecture: "mock", description: "mock" },
+      requestDevice: async () => ({
+        limits: { maxTextureDimension2D: 8192 },
+        queue: { onSubmittedWorkDone: async () => {}, submit() {} },
+        pushErrorScope() { scopeBalance += 1; },
+        popErrorScope: async () => { scopeBalance -= 1; return probeScopeErr; },
+        addEventListener(name, fn) {
+          if (name === "uncapturederror") {
+            devUncapturedListener = (ev) => {
+              uncapturedCount += 1;
+              fn(ev);
+            };
+          }
+        },
+        removeEventListener() {},
+        destroy() {},
+      }),
+    });
+    try {
+      const execScopeErr = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+      });
+      const fbSE = makeFakeCB();
+      execScopeErr.open(3, fbSE.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbSE.async[0].ok, true);
+      assert.equal(scopeBalance, 0);
+      assert.equal(uncapturedCount, 0);
+      writeU64(syncArgDV, 0, 12); writeU64(syncArgDV, 8, 1);
+      assert.equal(execScopeErr.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      writeU64(syncArgDV, 0, 12);
+      assert.equal(execScopeErr.syncCall(2, syncArgOff, 8, syncOutOff, 128), 24);
+      assert.equal(syncOutDV.getUint32(16, true), 1); // degraded to [srgb]
+      execScopeErr.dispose();
+
+      probeScopeErr = null;
+      const execScopeOK = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+      });
+      const fbSO = makeFakeCB();
+      execScopeOK.open(4, fbSO.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbSO.async[0].ok, true);
+      assert.equal(scopeBalance, 0);
+      writeU64(syncArgDV, 0, 13); writeU64(syncArgDV, 8, 1);
+      assert.equal(execScopeOK.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      writeU64(syncArgDV, 0, 13);
+      assert.equal(execScopeOK.syncCall(2, syncArgOff, 8, syncOutOff, 128), 28);
+      assert.equal(syncOutDV.getUint32(16, true), 2); // [srgb, display-p3]
+      execScopeOK.dispose();
+    } finally {
+      fakeGPU.requestAdapter = prevGPU;
+      if (prevOffscreenDesc) {
+        Object.defineProperty(globalThis, "OffscreenCanvas", prevOffscreenDesc);
+      } else {
+        delete globalThis.OffscreenCanvas;
+      }
+    }
   } finally {
     if (prevNavDesc) {
       Object.defineProperty(globalThis, "navigator", prevNavDesc);
@@ -3508,6 +3688,54 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
     writeConfigure(30, 2, 1, 0x10, 64, 48, 1);
     assert.equal(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
     assert.equal(backingCS, "display-p3");
+    // Unknown colorSpace returns non-fatal SYNC_CONFIG_REJECTED = 1.
+    writeConfigure(30, 2, 1, 0x10, 64, 48, 2);
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1);
+    glExec.dispose();
+  }
+
+  // 4. WebGL2 restore failure after rejected switch sets configured=false and returns SYNC_CONFIG_RECOVERY_FAILED = 2.
+  {
+    const mock = makeMockGL2();
+    let backingCS = "srgb";
+    let failRestore = false;
+    Object.defineProperty(mock.gl, "drawingBufferColorSpace", {
+      configurable: true,
+      get() { return backingCS; },
+      set(v) {
+        if (v === "display-p3") {
+          backingCS = "corrupted";
+          throw new Error("p3 rejected");
+        }
+        if (failRestore && v === "srgb") {
+          throw new Error("restore srgb rejected");
+        }
+        backingCS = v;
+      },
+    });
+    const glExec = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, mock.canvas]]),
+      getWasmMemory: () => mem,
+      supportsDisplayP3: () => false,
+      shaders: shadersMod,
+    });
+    const fb = makeFakeCB();
+    glExec.open(1, fb.cb);
+    await flushMicrotasks();
+    writeU64(syncArgDV, 0, 40); writeU64(syncArgDV, 8, 1);
+    assert.equal(glExec.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+    writeU64(syncArgDV, 0, 40);
+    assert.equal(glExec.syncCall(2, syncArgOff, 8, syncOutOff, 128), 24);
+    assert.equal(syncOutDV.getUint32(16, true), 1);
+    writeConfigure(40, 2, 1, 0x10, 64, 48, 0);
+    assert.equal(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+    failRestore = true;
+    writeConfigure(40, 2, 1, 0x10, 64, 48, 1);
+    const len = glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+    assert.ok(len >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 2); // SYNC_CONFIG_RECOVERY_FAILED
+    assert.ok(glExec.syncCall(5, syncArgOff, 16, syncOutOff, 128) < 0); // configured became false
     glExec.dispose();
   }
 }
@@ -3649,10 +3877,14 @@ async function main() {
     gl2_apply_pipe_fail_return: assertHit(gl2Cov, gl2Src, "gl2:apply_pipe_fail_return", "handleProgramFailure(ph, \"draw\");\n      return false;", "function applyPipelineState(pipe, target) {"),
     gl2_submit_applied_pipe_null: assertHit(gl2Cov, gl2Src, "gl2:submit_applied_pipe_null", "if (curPipe !== appliedPipe && !applyPipelineState(curPipe, target)) {\n              appliedPipe = null;\n              break;\n            }", "function execSubmit(cmd, seq) {"),
     gl2_ext_throw_catch: assertHit(gl2Cov, gl2Src, "gl2:ext_throw_catch", "parallelCompileExt = null;\n    }", "function execOpen(reqID, cb) {"),
-    gpu_cs_rollback_ok: assertHit(gpuCov, gpuSrc, "gpu:cs_rollback_ok", "return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gpu_cs_rollback_ok: assertHit(gpuCov, gpuSrc, "gpu:cs_rollback_ok", "surf.configured = true;\n      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gpu_cs_recovery_failed: assertHit(gpuCov, gpuSrc, "gpu:cs_recovery_failed", "return writeSyncConfigRejection(\n        outPtr,\n        outCap,\n        SYNC_CONFIG_RECOVERY_FAILED,", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gpu_cs_init_p3_reject: assertHit(gpuCov, gpuSrc, "gpu:cs_init_p3_reject", 'if (wantCS !== "srgb") {\n        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);', "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gpu_cs_probe_scope: assertHit(gpuCov, gpuSrc, "gpu:cs_probe_scope", "scopeErr = await dev.popErrorScope();", "async function probeSupportedColorSpaces(dev, fmt, gen) {"),
     gl2_cs_readback_reject: assertHit(gl2Cov, gl2Src, "gl2:cs_readback_reject", "return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, csErr);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gl2_cs_recovery_failed: assertHit(gl2Cov, gl2Src, "gl2:cs_recovery_failed", "surf.configured = false;\n          return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED,", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gl2_cs_probe_p3: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_p3", "return [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3];", "function probeWebGL2ColorSpaces(glCtx) {"),
+    gl2_cs_probe_fn: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_fn", 'if (typeof supportsDisplayP3 === "function") {', "function probeWebGL2ColorSpaces(glCtx) {"),
   };
   console.log("V8_ASSERT_HIT_PASS", JSON.stringify(hitCounts));
   console.log("ALL NODE GPU/WEBGL2 EXECUTOR TESTS & V8 COVERAGE SELF-CHECKS PASSED");

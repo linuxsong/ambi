@@ -251,6 +251,9 @@ func toMetalSurfaceFormat(f webgpu.TextureFormat) (uint64, bool) {
 	}
 }
 
+// ConfigureSurface applies cfg without poisoning the shared Device on
+// recoverable color-space rejection. Callers that need the rejection error
+// should use ConfigureSurfaceColor.
 func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
 	_ = d.ConfigureSurfaceColor(surface, cfg)
 }

@@ -1189,6 +1189,9 @@ func (d *Device) SurfaceCapabilities(s webgpu.Surface) webgpu.SurfaceCapabilitie
 	return caps
 }
 
+// ConfigureSurface applies cfg without poisoning the shared Device on
+// recoverable color-space rejection. Callers that need the rejection error
+// should use ConfigureSurfaceColor.
 func (d *Device) ConfigureSurface(s webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
 	_ = d.ConfigureSurfaceColor(s, cfg)
 }

@@ -475,13 +475,13 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     return 4 + n;
   }
 
-  function probeSupportedColorSpaces(dev, fmt) {
+  async function probeSupportedColorSpaces(dev, fmt, gen) {
     if (typeof supportsDisplayP3 === "boolean") {
       return supportsDisplayP3 ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
     }
     if (typeof supportsDisplayP3 === "function") {
       try {
-        return supportsDisplayP3(dev, fmt) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+        return (await supportsDisplayP3(dev, fmt)) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
       } catch {
         return [COLOR_SPACE_SRGB];
       }
@@ -489,11 +489,18 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     if (typeof OffscreenCanvas !== "function") {
       return [COLOR_SPACE_SRGB];
     }
+    const useScope = typeof dev.pushErrorScope === "function" && typeof dev.popErrorScope === "function";
+    let scopePushed = false;
     let probeCtx = null;
+    let syncOK = false;
     try {
       const probeCanvas = new OffscreenCanvas(1, 1);
       probeCtx = probeCanvas.getContext("webgpu");
       if (probeCtx && typeof probeCtx.configure === "function" && typeof probeCtx.getConfiguration === "function") {
+        if (useScope) {
+          dev.pushErrorScope("validation");
+          scopePushed = true;
+        }
         probeCtx.configure({
           device: dev,
           format: fmt,
@@ -501,18 +508,27 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
           colorSpace: "display-p3",
         });
         const applied = probeCtx.getConfiguration();
-        if (applied && applied.colorSpace === "display-p3") {
-          return [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3];
-        }
+        syncOK = Boolean(applied && applied.colorSpace === "display-p3");
       }
     } catch {
-      // Unsupported colorSpace enum or probe failure degrades cleanly to sRGB.
+      syncOK = false;
     } finally {
       if (probeCtx && typeof probeCtx.unconfigure === "function") {
         safeCall(() => probeCtx.unconfigure());
       }
     }
-    return [COLOR_SPACE_SRGB];
+    let scopeErr = null;
+    if (scopePushed) {
+      try {
+        scopeErr = await dev.popErrorScope();
+      } catch (err) {
+        scopeErr = err;
+      }
+    }
+    if (!isLive(gen)) {
+      return [COLOR_SPACE_SRGB];
+    }
+    return syncOK && scopeErr == null ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
   }
 
   function lookupCanvas(canvasID) {
@@ -546,8 +562,6 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       ctx,
       configured: false,
       lastValidConfig: null,
-      lastValidFormat: 0,
-      lastValidColorSpace: COLOR_SPACE_SRGB,
     });
     activeCanvasIDs.add(canvasID);
     return 0;
@@ -632,15 +646,13 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     const wantCS = COLOR_SPACE[colorSpace];
     if (!wantCS) {
       const msg = `unsupported surface color space code: ${colorSpace}`;
-      if (surf.configured && surf.lastValidConfig !== null) {
-        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
+      if (surf.lastValidConfig !== null && !surf.configured) {
+        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED, msg);
       }
-      throw new Error(msg);
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
     }
     const fmtStr = mapTextureFormat(format);
     const alphaStr = mapAlphaMode(alphaMode);
-    const hasPrior = surf.configured && surf.lastValidConfig !== null;
-    const isColorOrFormatSwitch = hasPrior && (colorSpace !== surf.lastValidColorSpace || format !== surf.lastValidFormat);
     const newCfg = {
       device: dev,
       format: fmtStr,
@@ -666,17 +678,19 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     }
     if (applyErr === "") {
       surf.lastValidConfig = { ...newCfg };
-      surf.lastValidFormat = format;
-      surf.lastValidColorSpace = colorSpace;
       surf.configured = true;
       return 0;
-    }
-    if (!isColorOrFormatSwitch) {
-      throw new Error(applyErr);
     }
     if (sizeChanged && (surf.canvas.width !== prevW || surf.canvas.height !== prevH)) {
       surf.canvas.width = prevW;
       surf.canvas.height = prevH;
+    }
+    if (surf.lastValidConfig === null) {
+      surf.configured = false;
+      if (wantCS !== "srgb") {
+        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);
+      }
+      throw new Error(applyErr);
     }
     try {
       surf.ctx.configure(surf.lastValidConfig);
@@ -707,8 +721,6 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     }
     surf.configured = false;
     surf.lastValidConfig = null;
-    surf.lastValidFormat = 0;
-    surf.lastValidColorSpace = COLOR_SPACE_SRGB;
     return 0;
   }
 
@@ -1325,7 +1337,9 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       if (typeof gpu.getPreferredCanvasFormat === "function") {
         safeCall(() => { preferredFormat = gpu.getPreferredCanvasFormat() || "bgra8unorm"; });
       }
-      supportedColorSpaces = probeSupportedColorSpaces(dev, preferredFormat);
+      const probedColorSpaces = await probeSupportedColorSpaces(dev, preferredFormat, gen);
+      if (!isLive(gen)) return;
+      supportedColorSpaces = probedColorSpaces;
       let info = adapter.info || null;
       if (!info && typeof adapter.requestAdapterInfo === "function") {
         try {

@@ -164,6 +164,15 @@ func isValidSurfaceColorPair(format webgpu.TextureFormat, cs webgpu.SurfaceColor
 	}
 }
 
+func (s *Surface) applySurfaceConfig(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+	c := s.c
+	if cc, ok := c.surface.(webgpu.SurfaceColorConfigurator); ok {
+		return cc.ConfigureSurfaceColor(h, cfg)
+	}
+	c.surface.ConfigureSurface(h, cfg)
+	return c.fault()
+}
+
 // ConfigureColor switches the surface format and presentation color space
 // without poisoning the shared device on unsupported or rejected transitions.
 // When the surface is not yet configured, it records the target pair and defers
@@ -219,13 +228,7 @@ func (s *Surface) ConfigureColor(format webgpu.TextureFormat, colorSpace webgpu.
 		AlphaMode:  s.alphaMode,
 		ColorSpace: colorSpace,
 	}
-	var cfgErr error
-	if cc, ok := c.surface.(webgpu.SurfaceColorConfigurator); ok {
-		cfgErr = cc.ConfigureSurfaceColor(h, cfg)
-	} else {
-		c.surface.ConfigureSurface(h, cfg)
-		cfgErr = c.fault()
-	}
+	cfgErr := s.applySurfaceConfig(h, cfg)
 	if err := c.fault(); err != nil {
 		return c.stageSurfaceErr(err)
 	}
@@ -235,6 +238,7 @@ func (s *Surface) ConfigureColor(format webgpu.TextureFormat, colorSpace webgpu.
 	if cfgErr == nil {
 		s.format = format
 		s.colorSpace = colorSpace
+		s.recovery.reconfigurePending = false
 		return nil
 	}
 	// Keep the prior safe configuration active. If the backend reported that
@@ -386,10 +390,23 @@ func (s *Surface) configure(width, height int, valid func() bool) error {
 	cfg := webgpu.SurfaceConfiguration{
 		Format: s.format, Usage: webgpu.TextureUsageRenderAttachment, Width: uint32(width), Height: uint32(height), AlphaMode: s.alphaMode, ColorSpace: s.colorSpace,
 	}
-	c.surface.ConfigureSurface(h, cfg)
+	cfgErr := s.applySurfaceConfig(h, cfg)
+	if err := c.fault(); err != nil {
+		return c.stageSurfaceErr(err)
+	}
+	if c.draw.DeviceLost() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost during surface configure"))
+	}
+	if cfgErr != nil {
+		if s.configured && (errors.Is(cfgErr, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(cfgErr, webgpu.ErrSurfaceConfigRejected)) {
+			s.recovery.reconfigurePending = true
+		}
+		return webgpu.WrapStage(webgpu.StageSurface, cfgErr)
+	}
 	s.width, s.height = width, height
 	s.configured = true
-	return c.stageSurfaceErr(c.fault())
+	s.recovery.reconfigurePending = false
+	return nil
 }
 
 // recreate replaces a lost native surface with a new one for the same target.
@@ -525,7 +542,6 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if err := s.configure(s.width, s.height, nextValid); err != nil {
 			return err
 		}
-		s.recovery.reconfigurePending = false
 	}
 	var prepareErr error
 	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format) })

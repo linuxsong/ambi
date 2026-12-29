@@ -261,9 +261,22 @@ func initMetalRuntime() {
 		return
 	}
 	var memcpyFn func(dst unsafe.Pointer, src uintptr, n uintptr) uintptr
-	purego.RegisterLibFunc(&memcpyFn, libSystem, "memcpy")
-	purego.RegisterLibFunc(&mtlRT.cgColorSpaceCreateWithName, libCG, "CGColorSpaceCreateWithName")
-	purego.RegisterLibFunc(&mtlRT.cgColorSpaceRelease, libCG, "CGColorSpaceRelease")
+	for _, s := range []struct {
+		lib uintptr
+		fn  any
+		nm  string
+	}{
+		{libSystem, &memcpyFn, "memcpy"},
+		{libCG, &mtlRT.cgColorSpaceCreateWithName, "CGColorSpaceCreateWithName"},
+		{libCG, &mtlRT.cgColorSpaceRelease, "CGColorSpaceRelease"},
+	} {
+		addr, derr := purego.Dlsym(s.lib, s.nm)
+		if derr != nil {
+			mtlErr = fmt.Errorf("gpu: lookup %s: %w", s.nm, derr)
+			return
+		}
+		purego.RegisterFunc(s.fn, addr)
+	}
 	if sym, serr := purego.Dlsym(libCG, "kCGColorSpaceSRGB"); serr == nil && sym != 0 {
 		memcpyFn(unsafe.Pointer(&mtlRT.cgColorSpaceSRGB), sym, unsafe.Sizeof(mtlRT.cgColorSpaceSRGB))
 	}

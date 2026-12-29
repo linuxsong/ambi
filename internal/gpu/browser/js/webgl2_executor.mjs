@@ -62,6 +62,7 @@ const ALPHA_MODE_OPAQUE = 1;
 const COLOR_SPACE_SRGB = 0;
 const COLOR_SPACE_DISPLAY_P3 = 1;
 const SYNC_CONFIG_REJECTED = 1;
+const SYNC_CONFIG_RECOVERY_FAILED = 2;
 const COLOR_SPACE = {
   [COLOR_SPACE_SRGB]: "srgb",
   [COLOR_SPACE_DISPLAY_P3]: "display-p3",
@@ -1379,6 +1380,13 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (typeof supportsDisplayP3 === "boolean") {
       return supportsDisplayP3 ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
     }
+    if (typeof supportsDisplayP3 === "function") {
+      try {
+        return supportsDisplayP3(glCtx) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+      } catch {
+        return [COLOR_SPACE_SRGB];
+      }
+    }
     if (!glCtx || !("drawingBufferColorSpace" in glCtx)) {
       return [COLOR_SPACE_SRGB];
     }
@@ -1477,10 +1485,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const wantCS = COLOR_SPACE[colorSpace];
     if (!wantCS) {
       const msg = `unsupported webgl2 surface color space code: ${colorSpace}`;
-      if (surf.configured) {
-        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
-      }
-      throw new Error(msg);
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
     }
     const hasCSProp = "drawingBufferColorSpace" in gl;
     if (!hasCSProp && wantCS !== "srgb") {
@@ -1498,12 +1503,20 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         csErr = errMessage(err);
       }
       if (csErr !== "") {
+        let restoreErr = "";
         try {
           if (gl.drawingBufferColorSpace !== prevCS) {
             gl.drawingBufferColorSpace = prevCS;
           }
-        } catch {
-          // Ignore restore failure while preserving prior Go-side state.
+          if (gl.drawingBufferColorSpace !== prevCS) {
+            restoreErr = `drawingBufferColorSpace restore stayed ${String(gl.drawingBufferColorSpace)} (want ${prevCS})`;
+          }
+        } catch (err) {
+          restoreErr = errMessage(err);
+        }
+        if (restoreErr !== "") {
+          surf.configured = false;
+          return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED, `${csErr}; restore failed: ${restoreErr}`);
         }
         return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, csErr);
       }

@@ -87,7 +87,6 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 		{"undefined_format", webgpu.TextureFormatUndefined, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
 		{"unsupported_format", webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}},
 		{"unsupported_colorspace", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
-		{"empty_caps_rejects_p3", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d.SurfaceColorSpaces = tc.caps
@@ -111,8 +110,38 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 		})
 	}
 
+	// Genuine empty ColorSpaces slice (nil, not normalized by webgputest) must reject DisplayP3.
+	t.Run("empty_caps_rejects_p3", func(t *testing.T) {
+		ce, base := recordingContext(t)
+		dev := &nonColorConfigDevice{
+			RenderDevice: base,
+			sd:           base,
+			caps: webgpu.SurfaceCapabilities{
+				Formats:    []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm},
+				AlphaModes: []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
+			},
+		}
+		ce.setDeviceForTest(dev)
+		se, err := ce.NewSurface(platform.SurfaceTarget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base.Calls = nil
+		err = se.ConfigureColor(webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3)
+		if !errors.Is(err, ErrUnsupportedSurfaceColor) {
+			t.Fatalf("got err=%v, want ErrUnsupportedSurfaceColor", err)
+		}
+		if got := configureCallCount(base.Calls); got != 0 {
+			t.Fatalf("empty caps Defense 1 invoked ConfigureSurface %d times", got)
+		}
+		if base.Fault() != nil || se.recovery != (surfaceRecovery{}) {
+			t.Fatalf("empty caps mutated fault=%v or recovery=%+v", base.Fault(), se.recovery)
+		}
+	})
+
 	// Unconfigured surface records target colorSpace and defers ConfigureSurface
-	// until Configure(width, height).
+	// until Configure(width, height). If initial deferred P3 configure is rejected,
+	// Configure must propagate error and leave surface unconfigured with 0x0 size.
 	d.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}
 	d.Calls = nil
 	if err := s.ConfigureColor(webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3); err != nil {
@@ -124,6 +153,19 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	if got := configureCallCount(d.Calls); got != 0 {
 		t.Fatalf("deferred ConfigureColor configured backend early (%d calls)", got)
 	}
+	d.ConfigureSurfaceColorHook = func(_ webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+		if cfg.ColorSpace == webgpu.SurfaceColorSpaceDisplayP3 {
+			return webgpu.ErrSurfaceConfigRejected
+		}
+		return nil
+	}
+	if err := s.Configure(64, 48); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("deferred initial P3 Configure err = %v, want ErrSurfaceConfigRejected", err)
+	}
+	if s.configured || s.width != 0 || s.height != 0 || d.Fault() != nil {
+		t.Fatalf("rejected initial Configure mutated state: cfg=%v size=%dx%d fault=%v", s.configured, s.width, s.height, d.Fault())
+	}
+	d.ConfigureSurfaceColorHook = nil
 	if err := s.Configure(64, 48); err != nil {
 		t.Fatalf("Configure after deferred ConfigureColor failed: %v", err)
 	}
@@ -209,7 +251,21 @@ func TestSurfaceConfigureColorDefense2AndDefense3(t *testing.T) {
 			t.Fatalf("unexpected rollback state: fmt=%v cs=%v", s.Format(), s.ColorSpace())
 		}
 
-		// Next Render must perform deferred reconfigure with safe (BGRA8Unorm, SRGB) and succeed.
+		// Next Render attempts deferred reconfigure; if recovery fails again,
+		// surface must stay configured=true with reconfigurePending=true until a
+		// subsequent frame succeeds.
+		d.ConfigureSurfaceColorHook = func(_ webgpu.Surface, _ webgpu.SurfaceConfiguration) error {
+			return webgpu.ErrSurfaceConfigRecoveryFailed
+		}
+		if err := s.Render(surfaceFrame(), nil); !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+			t.Fatalf("Render during repeated recovery failure = %v, want ErrSurfaceConfigRecoveryFailed", err)
+		}
+		if !s.configured || !s.recovery.reconfigurePending {
+			t.Fatalf("repeated recovery failure lost retry state: cfg=%v recovery=%+v", s.configured, s.recovery)
+		}
+
+		// Clearing hook lets the following Render complete deferred reconfigure with safe sRGB.
+		d.ConfigureSurfaceColorHook = nil
 		d.Calls = nil
 		if err := s.Render(surfaceFrame(), nil); err != nil {
 			t.Fatalf("Render after Defense 3 failed: %v", err)
@@ -228,6 +284,37 @@ func TestSurfaceConfigureColorDefense2AndDefense3(t *testing.T) {
 		}
 		if !reconfiguredSRGB {
 			t.Fatalf("next Render did not reconfigure safe sRGB state: %+v", d.Calls)
+		}
+
+		// Configured resize rejection must propagate error without mutating width/height.
+		d.ConfigureSurfaceColorHook = func(_ webgpu.Surface, _ webgpu.SurfaceConfiguration) error {
+			return webgpu.ErrSurfaceConfigRejected
+		}
+		if err := s.Configure(128, 96); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("rejected resize err = %v, want ErrSurfaceConfigRejected", err)
+		}
+		if s.width != 64 || s.height != 48 || !s.configured || s.recovery.reconfigurePending {
+			t.Fatalf("rejected resize mutated state: size=%dx%d cfg=%v recovery=%+v", s.width, s.height, s.configured, s.recovery)
+		}
+
+		// Configured resize recovery failure keeps configured=true, old size, and sets reconfigurePending.
+		d.ConfigureSurfaceColorHook = func(_ webgpu.Surface, _ webgpu.SurfaceConfiguration) error {
+			return webgpu.ErrSurfaceConfigRecoveryFailed
+		}
+		if err := s.Configure(128, 96); !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+			t.Fatalf("recovery-failed resize err = %v, want ErrSurfaceConfigRecoveryFailed", err)
+		}
+		if s.width != 64 || s.height != 48 || !s.configured || !s.recovery.reconfigurePending {
+			t.Fatalf("recovery-failed resize mutated state: size=%dx%d cfg=%v recovery=%+v", s.width, s.height, s.configured, s.recovery)
+		}
+
+		// Successful ConfigureColor clears reconfigurePending.
+		d.ConfigureSurfaceColorHook = nil
+		if err := s.ConfigureColor(webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3); err != nil {
+			t.Fatalf("ConfigureColor after recovery-failed resize failed: %v", err)
+		}
+		if s.recovery.reconfigurePending {
+			t.Fatal("successful ConfigureColor did not clear reconfigurePending")
 		}
 	})
 

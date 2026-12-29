@@ -54,7 +54,9 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 			result.AlphaModes = append(result.AlphaModes, webgpu.AlphaModeOpaque)
 		}
 	}
-	result.ColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	if len(result.Formats) > 0 {
+		result.ColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	}
 	return result
 }
 

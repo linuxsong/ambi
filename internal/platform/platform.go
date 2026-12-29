@@ -1306,6 +1306,10 @@ type TextInput struct {
 	// leaves it unset: each one is told as it is selected, as NSTextView
 	// does.
 	Selecting bool
+	// AppChanges increments when the application mutates the field outside
+	// user input (ADR-049 §4.9, D4669). Platforms compare it against the
+	// previous value to discard any native composition state.
+	AppChanges uint32
 }
 
 // TextState is a self-drawn field's document as an input method sees it:

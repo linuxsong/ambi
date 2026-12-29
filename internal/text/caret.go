@@ -839,6 +839,90 @@ func (l *Line) RangeExtents(start, end int) []Extent {
 	return l.AppendRangeExtents(nil, start, end)
 }
 
+// FirstVisualSpan returns the physical x interval [x0, x1] and covered source
+// byte range [first, last) of the longest visually contiguous prefix of [start,
+// end) on l. Both ends are clamped to [l.Start, l.End] and aligned back to
+// grapheme boundaries; ok is false when the aligned range is empty.
+//
+// Allocation contract: monotonic LTR lines allocate 0 times regardless of line
+// length; BiDi or non-monotonic lines allocate 0 times for <= 128 graphemes and
+// <= 128 clusters, falling back to heap scratch buffers beyond that threshold.
+func (l *Line) FirstVisualSpan(start, end int) (x0, x1 float32, first, last int, ok bool) {
+	s := min(max(start, l.Start), l.End)
+	e := min(max(end, l.Start), l.End)
+	if s >= e {
+		return 0, 0, 0, 0, false
+	}
+	if lineLeft, lineRight, mono := l.monotonicLTRBounds(); mono {
+		return l.firstVisualSpanLTR(s, e, lineLeft, lineRight)
+	}
+	var segBuf [caretInlineCap]grapheme
+	c := l.buildCaretLine(segBuf[:0])
+	k0, k1 := c.boundary(s), c.boundary(e)
+	if k0 >= k1 {
+		return 0, 0, 0, 0, false
+	}
+	var slotBuf [caretInlineCap]visualSlot
+	var rankBuf [caretInlineCap]int
+	slots := slotBuf[:0]
+	var ranks []int
+	if len(c.segs) > caretInlineCap {
+		slots = make([]visualSlot, 0, len(c.segs))
+		ranks = make([]int, len(c.segs))
+	} else {
+		ranks = rankBuf[:len(c.segs)]
+	}
+	for i, seg := range c.segs {
+		slots = append(slots, visualSlot{seg: seg, idx: i})
+	}
+	slices.SortFunc(slots, compareVisualSlot)
+	for v := range slots {
+		ranks[slots[v].idx] = v
+	}
+	minR, maxR := ranks[k0], ranks[k0]
+	x0, x1 = c.segs[k0].left, c.segs[k0].right
+	kLast := k0
+	for k := k0 + 1; k < k1; k++ {
+		r := ranks[k]
+		switch r {
+		case minR - 1:
+			minR = r
+		case maxR + 1:
+			maxR = r
+		default:
+			return x0, x1, c.segs[k0].start, c.segs[kLast].end, true
+		}
+		x0 = min(x0, c.segs[k].left)
+		x1 = max(x1, c.segs[k].right)
+		kLast = k
+	}
+	return x0, x1, c.segs[k0].start, c.segs[kLast].end, true
+}
+
+func (l *Line) firstVisualSpanLTR(s, e int, lineLeft, lineRight float32) (x0, x1 float32, first, last int, ok bool) {
+	it := newLTRGraphemeIter(l, lineLeft)
+	has0 := false
+	first, last = 0, l.End
+	x0, x1 = lineLeft, lineRight
+	for {
+		g, more := it.next()
+		if !more {
+			break
+		}
+		if !has0 && g.end > s {
+			first, x0, has0 = g.start, g.left, true
+		}
+		if g.end > e {
+			last, x1 = g.start, g.left
+			break
+		}
+	}
+	if !has0 || first >= last {
+		return 0, 0, 0, 0, false
+	}
+	return x0, x1, first, last, true
+}
+
 // RangeBoxes yields the horizontal bounding box of each successive range
 // from offsets in text order. Empty ranges and ranges outside the line
 // yield a zero-width box at the corresponding caret. The same caret

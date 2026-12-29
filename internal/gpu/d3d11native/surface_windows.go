@@ -12,17 +12,18 @@ import (
 )
 
 const (
-	dxgiStatusOccluded              uint32 = 0x087A0001
-	dxgiUsageShaderInput            uint32 = 0x10
-	dxgiUsageRenderTargetOutput     uint32 = 0x20
-	dxgiScalingNone                 uint32 = 1
-	dxgiSwapEffectFlipDiscard       uint32 = 4
-	dxgiAlphaModeIgnore             uint32 = 3
-	dxgiSwapChainFlagWaitableObject uint32 = 0x40
-	dxgiMWANoAltEnter               uint32 = 0x2
-	dxgiPresentTest                 uint32 = 0x1
-	dxgiSwapChainBufferCount        uint32 = 3
-	dxgiMaxFrameLatency             uint32 = 1
+	dxgiStatusOccluded               uint32 = 0x087A0001
+	dxgiErrorFrameStatisticsDisjoint uint32 = 0x887A000B
+	dxgiUsageShaderInput             uint32 = 0x10
+	dxgiUsageRenderTargetOutput      uint32 = 0x20
+	dxgiScalingNone                  uint32 = 1
+	dxgiSwapEffectFlipDiscard        uint32 = 4
+	dxgiAlphaModeIgnore              uint32 = 3
+	dxgiSwapChainFlagWaitableObject  uint32 = 0x40
+	dxgiMWANoAltEnter                uint32 = 0x2
+	dxgiPresentTest                  uint32 = 0x1
+	dxgiSwapChainBufferCount         uint32 = 3
+	dxgiMaxFrameLatency              uint32 = 1
 
 	allowedSurfaceUsage = webgpu.TextureUsageCopySource |
 		webgpu.TextureUsageCopyDestination |
@@ -31,33 +32,39 @@ const (
 )
 
 type surfaceRes struct {
-	hwnd            uintptr
-	configured      bool
-	lost            bool
-	outdated        bool
-	released        bool
-	configGen       uint64
-	dxgiInFlight    bool
-	retiringBundles int
-	bundle          *swapchainBundle
-	currentTex      *textureRes
+	hwnd             uintptr
+	configured       bool
+	lost             bool
+	outdated         bool
+	released         bool
+	configGen        uint64
+	dxgiInFlight     bool
+	retiringBundles  int
+	bundle           *swapchainBundle
+	currentTex       *textureRes
+	binder           *PresentationBinder
+	acquiredSubmitID uint64
+	tracker          presentTracker
 }
 
 type swapchainBundle struct {
-	swapChain1        uintptr
-	swapChain2        uintptr
-	waitableObj       windows.Handle
-	refs              uint32
-	retiring          bool
-	waitableTokenHeld bool
-	occluded          bool
-	width             uint32
-	height            uint32
-	format            webgpu.TextureFormat
-	dxgiFormat        uint32
-	usage             webgpu.TextureUsage
-	views             map[*textureViewRes]struct{}
-	lastSubmitSeq     uint64
+	swapChain1         uintptr
+	swapChain2         uintptr
+	waitableObj        windows.Handle
+	refs               uint32
+	retiring           bool
+	waitableTokenHeld  bool
+	occluded           bool
+	width              uint32
+	height             uint32
+	format             webgpu.TextureFormat
+	dxgiFormat         uint32
+	usage              webgpu.TextureUsage
+	views              map[*textureViewRes]struct{}
+	lastSubmitSeq      uint64
+	statsScratch       dxgiFrameStatistics
+	lastPresentScratch uint32
+	qpcScratch         int64
 }
 
 type bundleReleasePayload struct {
@@ -213,9 +220,101 @@ func (d *Device) callGetBuffer(sc uintptr, out *uintptr) uint32 {
 	return swapChainGetBuffer(sc, 0, &iidID3D11Texture2D, out)
 }
 
+func (d *Device) callGetFrameStatistics(sc uintptr, out *dxgiFrameStatistics) uint32 {
+	if d.hooks != nil && d.hooks.getFrameStatistics != nil {
+		return d.hooks.getFrameStatistics(sc, out)
+	}
+	return swapChainGetFrameStatistics(sc, out)
+}
+
+func (d *Device) callGetLastPresentCount(sc uintptr, out *uint32) uint32 {
+	if d.hooks != nil && d.hooks.getLastPresentCount != nil {
+		return d.hooks.getLastPresentCount(sc, out)
+	}
+	return swapChainGetLastPresentCount(sc, out)
+}
+
+func (d *Device) callQueryQPC(out *int64) bool {
+	if d.hooks != nil && d.hooks.queryQPC != nil {
+		return d.hooks.queryQPC(out)
+	}
+	return queryQPC(out)
+}
+
+func (s *surfaceRes) clearAcquiredSubmitLocked() {
+	id := s.acquiredSubmitID
+	s.acquiredSubmitID = 0
+	if id != 0 && s.binder != nil {
+		s.binder.clearAcquired(id)
+	}
+}
+
+func (s *surfaceRes) takePresentedSubmitIDLocked() uint64 {
+	id := s.acquiredSubmitID
+	s.acquiredSubmitID = 0
+	if id == 0 || s.binder == nil {
+		return 0
+	}
+	return s.binder.takeAcquired(id)
+}
+
+func (s *surfaceRes) canPollFeedbackLocked() bool {
+	return !s.released && !s.lost && s.configured && s.bundle != nil && !s.dxgiInFlight && !s.bundle.retiring
+}
+
+func (d *Device) surfaceGenerationLiveLocked(op string, s *surfaceRes, b *swapchainBundle, myGen uint64) bool {
+	return d.canOperateLocked(op) &&
+		!s.released && !s.lost && s.bundle == b && s.configGen == myGen && !b.retiring
+}
+
+func (d *Device) pollFrameStatsUnlocked(b *swapchainBundle) (hr uint32, stats dxgiFrameStatistics, qpcNow int64) {
+	b.statsScratch = dxgiFrameStatistics{}
+	b.qpcScratch = 0
+	hr = d.callGetFrameStatistics(b.swapChain1, &b.statsScratch)
+	if !d.callQueryQPC(&b.qpcScratch) {
+		b.qpcScratch = 0
+	}
+	return hr, b.statsScratch, b.qpcScratch
+}
+
+func (d *Device) pollLastPresentCountUnlocked(b *swapchainBundle) (hr, count uint32, qpcNow int64) {
+	b.lastPresentScratch = 0
+	b.qpcScratch = 0
+	hr = d.callGetLastPresentCount(b.swapChain1, &b.lastPresentScratch)
+	if !d.callQueryQPC(&b.qpcScratch) {
+		b.qpcScratch = 0
+	}
+	return hr, b.lastPresentScratch, b.qpcScratch
+}
+
+func (d *Device) applyFrameStatsLocked(
+	op string, s *surfaceRes, b *swapchainBundle, myGen uint64,
+	hr uint32, stats dxgiFrameStatistics, qpcNow int64,
+	out []RawPresentFeedback,
+) int {
+	if isDeviceLostHRESULT(hr) {
+		d.recordHRFault("IDXGISwapChain.GetFrameStatistics", hr)
+		if s.bundle == b && s.configGen == myGen {
+			s.tracker.reset()
+		}
+		return 0
+	}
+	if !d.surfaceGenerationLiveLocked(op, s, b, myGen) {
+		return 0
+	}
+	if hr == 0 {
+		return s.tracker.settleOK(stats.PresentCount, stats.SyncRefreshCount, stats.SyncQPCTime, qpcNow, out)
+	}
+	// DXGI_ERROR_FRAME_STATISTICS_DISJOINT and other non-device-lost errors
+	// (such as UNSUPPORTED/NOT_CURRENTLY_AVAILABLE/E_FAIL on RDP or WARP)
+	// must not poison Device.fault; honestly drain pending entries as Disjoint.
+	return s.tracker.drainDisjoint(qpcNow, out)
+}
+
 // detachCurrentTexLocked invalidates the surface's active backbuffer texture
 // and all views registered on its bundle, moving COM pointers into deferred release.
 func (d *Device) detachCurrentTexLocked(s *surfaceRes) {
+	s.clearAcquiredSubmitLocked()
 	tex := s.currentTex
 	if tex == nil {
 		return
@@ -265,6 +364,8 @@ func (d *Device) extractSurfaceForCloseLocked(s *surfaceRes, backbufCOMs *[]uint
 	s.released = true
 	s.configured = false
 	s.configGen++
+	s.clearAcquiredSubmitLocked()
+	s.tracker.reset()
 	if tex := s.currentTex; tex != nil {
 		s.currentTex = nil
 		tex.detached = true
@@ -316,6 +417,7 @@ func (d *Device) detachForRetireLocked(s *surfaceRes) {
 	b := s.bundle
 	s.configured = false
 	s.configGen++
+	s.tracker.reset()
 	d.detachCurrentTexLocked(s)
 	if b == nil {
 		return
@@ -421,7 +523,8 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 	if target.Kind != platform.SurfaceWin32 || target.Win32Window == 0 {
 		return 0, webgpu.WrapStage(webgpu.StageSurface, fmt.Errorf("d3d11native: invalid Win32 surface target (kind=%v hwnd=%#x)", target.Kind, target.Win32Window))
 	}
-	s := &surfaceRes{hwnd: target.Win32Window}
+	binder, _ := target.Binder.(*PresentationBinder)
+	s := &surfaceRes{hwnd: target.Win32Window, binder: binder}
 	return webgpu.Surface(d.insertHandleLocked(s)), nil
 }
 
@@ -513,6 +616,7 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	b := s.bundle
 	myGen := s.configGen
 	s.dxgiInFlight = true
+	s.tracker.reset()
 	b.refs++
 	drainSeq := d.beginDrainLocked(s, b)
 	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
@@ -570,6 +674,9 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	if s.bundle == b && !s.released && !s.lost && d.canOperateLocked("ConfigureSurface") {
 		b.retiring = false
 		if s.configGen == myGen {
+			s.configGen++
+			s.tracker.reset()
+			s.clearAcquiredSubmitLocked()
 			s.configured = true
 			s.outdated = false
 		}
@@ -750,21 +857,30 @@ func (d *Device) finishCurrentTextureLocked(s *surfaceRes, b *swapchainBundle, r
 }
 
 // CurrentTexture waits on [stopEvent, removedEvent, waitableObj] (unless the
-// waitable semaphore token is already held), probes occlusion via DXGI_PRESENT_TEST
-// when needed, and returns a single-use handle to backbuffer 0.
+// waitable semaphore token is already held), polls pending presentation feedback
+// before acquiring, probes occlusion via DXGI_PRESENT_TEST when needed, and
+// returns a single-use handle to backbuffer 0. Any settled RawPresentFeedback
+// samples are emitted after releasing d.mu and surfaceOpsWG.
 func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.SurfaceStatus) {
-	if d == nil {
-		return 0, webgpu.SurfaceStatusError
+	var settled [presentTrackerCap]RawPresentFeedback
+	tex, st, binder, myGen, n := d.currentTextureInner(h, settled[:])
+	if n == 0 || binder == nil || binder.onRaw == nil {
+		return tex, st
 	}
+	binder.emit(settled[:n])
+	if st != webgpu.SurfaceStatusOptimal {
+		return tex, st
+	}
+	return d.revalidateAcquiredTextureAfterCallback(h, tex, myGen)
+}
+
+func (d *Device) revalidateAcquiredTextureAfterCallback(h webgpu.Surface, tex webgpu.Texture, myGen uint64) (webgpu.Texture, webgpu.SurfaceStatus) {
 	d.mu.Lock()
 	if !d.canOperateLocked("CurrentTexture") {
 		st := d.statusWhenInoperableLocked()
 		d.mu.Unlock()
 		return 0, st
 	}
-	d.surfaceOpsWG.Add(1)
-	defer d.surfaceOpsWG.Done()
-
 	s, ok := d.lookupSurfaceLocked(h)
 	if !ok || s.released {
 		d.mu.Unlock()
@@ -774,17 +890,54 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusLost
 	}
-	if s.outdated {
+	genStale := !s.configured || s.bundle == nil || s.configGen != myGen || s.outdated || s.bundle.retiring
+	texStale := s.currentTex == nil || s.currentTex.handleID != tex || s.currentTex.detached
+	if genStale || texStale {
+		if s.currentTex != nil && s.currentTex.handleID == tex {
+			d.detachCurrentTexLocked(s)
+		}
 		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusOutdated
 	}
+	d.mu.Unlock()
+	return tex, webgpu.SurfaceStatusOptimal
+}
+
+func (d *Device) currentTextureInner(h webgpu.Surface, out []RawPresentFeedback) (webgpu.Texture, webgpu.SurfaceStatus, *PresentationBinder, uint64, int) {
+	if d == nil {
+		return 0, webgpu.SurfaceStatusError, nil, 0, 0
+	}
+	d.mu.Lock()
+	if !d.canOperateLocked("CurrentTexture") {
+		st := d.statusWhenInoperableLocked()
+		d.mu.Unlock()
+		return 0, st, nil, 0, 0
+	}
+	d.surfaceOpsWG.Add(1)
+	defer d.surfaceOpsWG.Done()
+
+	s, ok := d.lookupSurfaceLocked(h)
+	if !ok || s.released {
+		d.mu.Unlock()
+		return 0, webgpu.SurfaceStatusError, nil, 0, 0
+	}
+	if s.lost {
+		d.mu.Unlock()
+		return 0, webgpu.SurfaceStatusLost, nil, 0, 0
+	}
+	if s.outdated {
+		d.mu.Unlock()
+		return 0, webgpu.SurfaceStatusOutdated, nil, 0, 0
+	}
 	if !s.configured || s.bundle == nil || s.currentTex != nil || s.dxgiInFlight || s.bundle.retiring {
 		d.mu.Unlock()
-		return 0, webgpu.SurfaceStatusError
+		return 0, webgpu.SurfaceStatusError, nil, 0, 0
 	}
 
 	b := s.bundle
 	myGen := s.configGen
+	binder := s.binder
+	settledN := 0
 	s.dxgiInFlight = true
 	b.refs++
 
@@ -797,7 +950,7 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 		if st, ok := d.checkPostWaitSurfaceStateLocked(s, b, myGen); !ok {
 			tex, ret := d.finishCurrentTextureLocked(s, b, 0, st)
 			d.mu.Unlock()
-			return tex, ret
+			return tex, ret, binder, myGen, settledN
 		}
 	}
 
@@ -805,14 +958,25 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 		if st := d.waitForSurfaceTokenLocked(s, b, myGen); st != webgpu.SurfaceStatusOptimal {
 			tex, ret := d.finishCurrentTextureLocked(s, b, 0, st)
 			d.mu.Unlock()
-			return tex, ret
+			return tex, ret, binder, myGen, settledN
+		}
+	}
+	if binder != nil && s.tracker.count > 0 {
+		d.mu.Unlock()
+		statHR, stats, qpcNow := d.pollFrameStatsUnlocked(b)
+		d.mu.Lock()
+		settledN = d.applyFrameStatsLocked("CurrentTexture", s, b, myGen, statHR, stats, qpcNow, out)
+		if st, ok := d.checkPostWaitSurfaceStateLocked(s, b, myGen); !ok {
+			tex, ret := d.finishCurrentTextureLocked(s, b, 0, st)
+			d.mu.Unlock()
+			return tex, ret, binder, myGen, settledN
 		}
 	}
 	if b.occluded {
 		if st := d.probeSurfaceOcclusionLocked(s, b, myGen); st != webgpu.SurfaceStatusOptimal {
 			tex, ret := d.finishCurrentTextureLocked(s, b, 0, st)
 			d.mu.Unlock()
-			return tex, ret
+			return tex, ret, binder, myGen, settledN
 		}
 	}
 
@@ -833,12 +997,12 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 		}
 		tex, ret := d.finishCurrentTextureLocked(s, b, backbuf, st)
 		d.mu.Unlock()
-		return tex, ret
+		return tex, ret, binder, myGen, settledN
 	}
 	if st, ok := d.checkPostWaitSurfaceStateLocked(s, b, myGen); !ok {
 		tex, ret := d.finishCurrentTextureLocked(s, b, backbuf, st)
 		d.mu.Unlock()
-		return tex, ret
+		return tex, ret, binder, myGen, settledN
 	}
 
 	tex := &textureRes{
@@ -855,10 +1019,13 @@ func (d *Device) CurrentTexture(h webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 	id := webgpu.Texture(d.insertHandleLocked(tex))
 	tex.handleID = id
 	s.currentTex = tex
+	if binder != nil {
+		s.acquiredSubmitID = binder.takePendingAndMarkAcquired()
+	}
 	s.dxgiInFlight = false
 	d.dropBundleRefLocked(s, b)
 	d.mu.Unlock()
-	return id, webgpu.SurfaceStatusOptimal
+	return id, webgpu.SurfaceStatusOptimal, binder, myGen, settledN
 }
 
 func (d *Device) waitForSurfaceTokenLocked(s *surfaceRes, b *swapchainBundle, myGen uint64) webgpu.SurfaceStatus {
@@ -942,16 +1109,26 @@ func (d *Device) checkPostWaitSurfaceStateLocked(s *surfaceRes, b *swapchainBund
 // Present detaches the acquired backbuffer and calls IDXGISwapChain1.Present1.
 // DXGI_STATUS_OCCLUDED returns SurfaceStatusOccluded while preserving the
 // waitable semaphore token; non-device-lost errors on a healthy device mark
-// the surface outdated without poisoning the shared Device.
+// the surface outdated without poisoning the shared Device. When a
+// PresentationBinder is attached, Present settles prior pending frames before
+// enqueueing the newly presented submission ID and emits settled samples after
+// releasing d.mu and surfaceOpsWG.
 func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
+	var settled [presentTrackerCap + 1]RawPresentFeedback
+	st, binder, n := d.presentInner(h, settled[:])
+	binder.emit(settled[:n])
+	return st
+}
+
+func (d *Device) presentInner(h webgpu.Surface, out []RawPresentFeedback) (webgpu.SurfaceStatus, *PresentationBinder, int) {
 	if d == nil {
-		return webgpu.SurfaceStatusError
+		return webgpu.SurfaceStatusError, nil, 0
 	}
 	d.mu.Lock()
 	if !d.canOperateLocked("Present") {
 		st := d.statusWhenInoperableLocked()
 		d.mu.Unlock()
-		return st
+		return st, nil, 0
 	}
 	d.surfaceOpsWG.Add(1)
 	defer d.surfaceOpsWG.Done()
@@ -959,18 +1136,22 @@ func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
 	s, ok := d.lookupSurfaceLocked(h)
 	if !ok || s.released {
 		d.mu.Unlock()
-		return webgpu.SurfaceStatusError
+		return webgpu.SurfaceStatusError, nil, 0
 	}
 	if s.lost {
 		d.mu.Unlock()
-		return webgpu.SurfaceStatusLost
+		return webgpu.SurfaceStatusLost, nil, 0
 	}
 	if !s.configured || s.bundle == nil || s.currentTex == nil || s.dxgiInFlight || s.bundle.retiring {
 		d.mu.Unlock()
-		return webgpu.SurfaceStatusError
+		return webgpu.SurfaceStatusError, nil, 0
 	}
 
 	b := s.bundle
+	myGen := s.configGen
+	binder := s.binder
+	submitID := s.takePresentedSubmitIDLocked()
+	needFeedback := binder != nil && (submitID != 0 || s.tracker.count > 0)
 	d.detachCurrentTexLocked(s)
 	var completedCOMs []uintptr
 	d.extractCompletedSwapchainCOMsLocked(b, &completedCOMs)
@@ -983,11 +1164,14 @@ func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
 	hr := d.callPresent1(sc1, 1, 0)
 
 	d.mu.Lock()
-	s.dxgiInFlight = false
 	var st webgpu.SurfaceStatus
+	settledN := 0
 	switch {
 	case isDeviceLostHRESULT(hr):
 		d.recordHRFault("IDXGISwapChain1.Present1", hr)
+		if s.bundle == b && s.configGen == myGen {
+			s.tracker.reset()
+		}
 		st = webgpu.SurfaceStatusLost
 	case hr == 0:
 		if s.bundle == b && !s.released {
@@ -995,6 +1179,9 @@ func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
 			b.occluded = false
 		}
 		st = webgpu.SurfaceStatusOptimal
+		if needFeedback {
+			st, settledN = d.collectPostPresentFeedbackLocked(s, b, myGen, submitID, out)
+		}
 	case hr == dxgiStatusOccluded:
 		if s.bundle == b && !s.released {
 			b.occluded = true
@@ -1008,7 +1195,104 @@ func (d *Device) Present(h webgpu.Surface) webgpu.SurfaceStatus {
 		}
 		st = webgpu.SurfaceStatusOutdated
 	}
+	s.dxgiInFlight = false
 	d.dropBundleRefLocked(s, b)
 	d.mu.Unlock()
-	return st
+	return st, binder, settledN
+}
+
+// collectPostPresentFeedbackLocked settles older pending frames before
+// enqueueing submitID so an initial DXGI_ERROR_FRAME_STATISTICS_DISJOINT never
+// discards the newly presented frame. Caller holds d.mu with s.dxgiInFlight
+// true and b.refs borrowed.
+func (d *Device) collectPostPresentFeedbackLocked(
+	s *surfaceRes, b *swapchainBundle, myGen, submitID uint64,
+	out []RawPresentFeedback,
+) (webgpu.SurfaceStatus, int) {
+	settledN := 0
+	if d.surfaceGenerationLiveLocked("Present", s, b, myGen) && s.tracker.count > 0 {
+		d.mu.Unlock()
+		statHR, stats, qpcNow := d.pollFrameStatsUnlocked(b)
+		d.mu.Lock()
+		settledN = d.applyFrameStatsLocked("Present", s, b, myGen, statHR, stats, qpcNow, out)
+		if isDeviceLostHRESULT(statHR) {
+			return webgpu.SurfaceStatusLost, settledN
+		}
+	}
+	if submitID == 0 || !d.surfaceGenerationLiveLocked("Present", s, b, myGen) {
+		return webgpu.SurfaceStatusOptimal, settledN
+	}
+	d.mu.Unlock()
+	lpHR, lastCount, lpQPC := d.pollLastPresentCountUnlocked(b)
+	d.mu.Lock()
+	if isDeviceLostHRESULT(lpHR) {
+		d.recordHRFault("IDXGISwapChain.GetLastPresentCount", lpHR)
+		if s.bundle == b && s.configGen == myGen {
+			s.tracker.reset()
+		}
+		return webgpu.SurfaceStatusLost, settledN
+	}
+	if !d.surfaceGenerationLiveLocked("Present", s, b, myGen) {
+		return webgpu.SurfaceStatusOptimal, settledN
+	}
+	if int32(lpHR) < 0 {
+		if settledN < len(out) {
+			out[settledN] = RawPresentFeedback{
+				SubmitID: submitID,
+				QPCNow:   lpQPC,
+				Disjoint: true,
+			}
+			settledN++
+		}
+		return webgpu.SurfaceStatusOptimal, settledN
+	}
+	if ev, hasEv := s.tracker.enqueue(submitID, lastCount, lpQPC); hasEv && settledN < len(out) {
+		out[settledN] = ev
+		settledN++
+	}
+	return webgpu.SurfaceStatusOptimal, settledN
+}
+
+// PollPresentFeedback drains any pending DXGI presentation feedback for h
+// without acquiring a backbuffer or presenting a new frame. Callers may invoke
+// it when rendering goes idle so the trailing frame reports feedback without
+// background timers or goroutines.
+func (d *Device) PollPresentFeedback(h webgpu.Surface) {
+	var settled [presentTrackerCap]RawPresentFeedback
+	binder, n := d.pollPresentFeedbackInner(h, settled[:])
+	binder.emit(settled[:n])
+}
+
+func (d *Device) pollPresentFeedbackInner(h webgpu.Surface, out []RawPresentFeedback) (*PresentationBinder, int) {
+	if d == nil || h == 0 {
+		return nil, 0
+	}
+	d.mu.Lock()
+	if !d.canOperateLocked("PollPresentFeedback") {
+		d.mu.Unlock()
+		return nil, 0
+	}
+	d.surfaceOpsWG.Add(1)
+	defer d.surfaceOpsWG.Done()
+
+	s, ok := d.lookupSurfaceLocked(h)
+	if !ok || !s.canPollFeedbackLocked() || s.binder == nil || s.tracker.count == 0 {
+		d.mu.Unlock()
+		return nil, 0
+	}
+	b := s.bundle
+	myGen := s.configGen
+	binder := s.binder
+	s.dxgiInFlight = true
+	b.refs++
+	d.mu.Unlock()
+
+	hr, stats, qpcNow := d.pollFrameStatsUnlocked(b)
+
+	d.mu.Lock()
+	s.dxgiInFlight = false
+	n := d.applyFrameStatsLocked("PollPresentFeedback", s, b, myGen, hr, stats, qpcNow, out)
+	d.dropBundleRefLocked(s, b)
+	d.mu.Unlock()
+	return binder, n
 }

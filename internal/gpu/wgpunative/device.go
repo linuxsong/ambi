@@ -258,6 +258,11 @@ func OpenWithOptions(lib *Library, compatible *platform.SurfaceTarget, opts Open
 		// surface here: wgpu-native v29.0.1.1 aborts the process on configure
 		// error, and configuring a live native target outside the platform's
 		// CATransaction / Wayland role contract corrupts presentation state.
+		//
+		// Because requiredLimits is left nil, WGPUDevice applies WebGPU default
+		// limits (e.g. maxTextureDimension2D=8192) even when the adapter reports
+		// more. Record the created device's true limit as the single source of truth.
+		cand.info.MaxTextureDimension2D = queryDeviceMaxTextureDimension2D(lib.deviceGetLimits, devHandle, cand.info.MaxTextureDimension2D)
 		selectedHandle = h
 		c.adapter = h
 		c.device = devHandle
@@ -379,6 +384,21 @@ func releaseUnselectedAdapters(handles []uintptr, selected uintptr, release func
 			release(h)
 		}
 	}
+}
+
+const defaultMaxTextureDimension2D uint32 = 8192
+
+func queryDeviceMaxTextureDimension2D(getLimits func(uintptr, *wgpuLimits) uint32, devHandle uintptr, adapterMax uint32) uint32 {
+	if getLimits != nil {
+		var limits wgpuLimits
+		if getLimits(devHandle, &limits) == statusSuccess && limits.maxTextureDimension2D > 0 {
+			return limits.maxTextureDimension2D
+		}
+	}
+	if adapterMax > 0 && adapterMax < defaultMaxTextureDimension2D {
+		return adapterMax
+	}
+	return defaultMaxTextureDimension2D
 }
 
 func readAdapterMetadata(fn *procs, adapter uintptr, wgpuVersion string, vkDrivers vulkanDriverTable) (adapterSnapshot, webgpu.AdapterInfo) {

@@ -2,8 +2,10 @@ package win32
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -32,7 +34,21 @@ const (
 
 	minDWMRefreshInterval = 2 * time.Millisecond   // 500 Hz sanity ceiling
 	maxDWMRefreshInterval = 100 * time.Millisecond // 10 Hz sanity floor
+
+	qpcMinRawDelta     = -10 * time.Second
+	qpcMaxRawDelta     = time.Second
+	qpcRecalSkew       = 500 * time.Millisecond
+	qpcRejectSkew      = 10 * time.Second
+	qpcAnchorMaxAge    = time.Hour
+	qpcAnchorSampleNum = 16
 )
+
+// DWMTiming holds a read-only snapshot parsed from Win32 DWM_TIMING_INFO.
+type DWMTiming struct {
+	RefreshInterval time.Duration
+	QPCVBlank       int64
+	QPCFreq         uint64
+}
 
 // dwmTimingQuery holds a reusable packed buffer so frameClock ticks allocate zero bytes.
 type dwmTimingQuery struct {
@@ -84,18 +100,26 @@ func validRefreshDuration(ns uint64) (time.Duration, bool) {
 	return d, true
 }
 
-// parseDWMTimingBuffer extracts the display refresh period from a packed
-// 292-byte DWM_TIMING_INFO buffer (ADR-021 §2.5). It prefers qpcRefreshPeriod
-// divided by qpcFreq and falls back to rateRefresh (numerator/denominator Hz).
-func parseDWMTimingBuffer(buf *[dwmTimingInfoSize]byte, qpcFreq uint64) (time.Duration, bool) {
+// parseDWMTimingSnapshot extracts the refresh period and qpcVBlank timestamp
+// from a packed 292-byte DWM_TIMING_INFO buffer (ADR-021 §2.5, ADR-133 §4.5.2).
+// It prefers qpcRefreshPeriod divided by qpcFreq and falls back to rateRefresh
+// (numerator/denominator Hz). Non-positive or >MaxInt64 qpcVBlank values map
+// to zero.
+func parseDWMTimingSnapshot(buf *[dwmTimingInfoSize]byte, qpcFreq uint64) (DWMTiming, bool) {
 	if buf == nil || binary.LittleEndian.Uint32(buf[dwmTimingCBSizeOffset:dwmTimingCBSizeOffset+4]) != dwmTimingInfoSize {
-		return 0, false
+		return DWMTiming{}, false
+	}
+	out := DWMTiming{QPCFreq: qpcFreq}
+	rawVBlank := binary.LittleEndian.Uint64(buf[dwmTimingQPCVBlankOff : dwmTimingQPCVBlankOff+8])
+	if rawVBlank > 0 && rawVBlank <= math.MaxInt64 {
+		out.QPCVBlank = int64(rawVBlank)
 	}
 	qpcPeriod := binary.LittleEndian.Uint64(buf[dwmTimingQPCRefreshOff : dwmTimingQPCRefreshOff+8])
 	if qpcFreq > 0 && qpcPeriod > 0 {
 		if ns, ok := mulDivUint64(qpcPeriod, uint64(time.Second), qpcFreq); ok {
 			if d, valid := validRefreshDuration(ns); valid {
-				return d, true
+				out.RefreshInterval = d
+				return out, true
 			}
 		}
 	}
@@ -104,11 +128,245 @@ func parseDWMTimingBuffer(buf *[dwmTimingInfoSize]byte, qpcFreq uint64) (time.Du
 	if num > 0 && den > 0 {
 		if ns, ok := mulDivUint64(uint64(den), uint64(time.Second), uint64(num)); ok {
 			if d, valid := validRefreshDuration(ns); valid {
-				return d, true
+				out.RefreshInterval = d
+				return out, true
 			}
 		}
 	}
-	return 0, false
+	if out.QPCVBlank > 0 {
+		return out, true
+	}
+	return DWMTiming{}, false
+}
+
+// parseDWMTimingBuffer extracts the display refresh period from a packed
+// 292-byte DWM_TIMING_INFO buffer (ADR-021 §2.5).
+func parseDWMTimingBuffer(buf *[dwmTimingInfoSize]byte, qpcFreq uint64) (time.Duration, bool) {
+	snap, ok := parseDWMTimingSnapshot(buf, qpcFreq)
+	if !ok || snap.RefreshInterval <= 0 {
+		return 0, false
+	}
+	return snap.RefreshInterval, true
+}
+
+// qpcTicksToDuration converts a signed QPC tick delta into time.Duration using
+// 128-bit integer scaling so large QPC counts avoid float64 precision loss.
+func qpcTicksToDuration(delta int64, freq uint64) (time.Duration, bool) {
+	if freq == 0 {
+		return 0, false
+	}
+	if delta == 0 {
+		return 0, true
+	}
+	neg := delta < 0
+	var abs uint64
+	if neg {
+		// Safe against math.MinInt64 without signed overflow.
+		abs = uint64(-(delta + 1)) + 1
+	} else {
+		abs = uint64(delta)
+	}
+	ns, ok := mulDivUint64(abs, uint64(time.Second), freq)
+	if !ok {
+		return 0, false
+	}
+	if neg {
+		if ns > uint64(math.MaxInt64)+1 {
+			return 0, false
+		}
+		if ns == uint64(math.MaxInt64)+1 {
+			return time.Duration(math.MinInt64), true
+		}
+		return -time.Duration(ns), true
+	}
+	if ns > math.MaxInt64 {
+		return 0, false
+	}
+	return time.Duration(ns), true
+}
+
+// ConvertQPCDelta maps targetQPC into Go's monotonic time.Time domain from a
+// single paired (hostNow, qpcNow) reading. Non-positive timestamps or deltas
+// outside [-10s, +1s] are rejected.
+func ConvertQPCDelta(hostNow time.Time, qpcNow, targetQPC int64, freq uint64) (time.Time, bool) {
+	if qpcNow <= 0 || targetQPC <= 0 || freq == 0 {
+		return time.Time{}, false
+	}
+	d, ok := qpcTicksToDuration(targetQPC-qpcNow, freq)
+	if !ok || d < qpcMinRawDelta || d > qpcMaxRawDelta {
+		return time.Time{}, false
+	}
+	return hostNow.Add(d), true
+}
+
+type qpcClockAnchor struct {
+	host time.Time
+	qpc  int64
+	freq uint64
+}
+
+// QPCClock anchors Windows QueryPerformanceCounter timestamps to Go's monotonic
+// time.Time domain using a 16-sample minimum-RTT bracket (symmetric to macOS
+// mediaClockConverter). Hot-path reads are lock-free; skew above 500 ms or an
+// anchor older than 1 hour triggers recalibration, and samples remaining beyond
+// +-10 s after recalibration are honestly rejected.
+type QPCClock struct {
+	mu         sync.Mutex
+	anchor     atomic.Pointer[qpcClockAnchor]
+	sampleNow  func() time.Time
+	sampleQPC  func() (int64, bool)
+	sampleFreq func() (uint64, bool)
+}
+
+// NewQPCClock constructs a QPCClock backed by explicit clock samplers.
+func NewQPCClock(sampleNow func() time.Time, sampleQPC func() (int64, bool), sampleFreq func() (uint64, bool)) *QPCClock {
+	return &QPCClock{
+		sampleNow:  sampleNow,
+		sampleQPC:  sampleQPC,
+		sampleFreq: sampleFreq,
+	}
+}
+
+func (c *QPCClock) now() time.Time {
+	if c.sampleNow != nil {
+		return c.sampleNow()
+	}
+	return time.Now()
+}
+
+func (c *QPCClock) ensure() *qpcClockAnchor {
+	if a := c.anchor.Load(); a != nil {
+		return a
+	}
+	return c.recalibrate(nil, true)
+}
+
+func (c *QPCClock) recalibrate(prev *qpcClockAnchor, keepExisting bool) *qpcClockAnchor {
+	if c.sampleQPC == nil || c.sampleFreq == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Reuse any newer anchor published by a racing goroutine to avoid redundant sampling.
+	if cur := c.anchor.Load(); cur != nil && (keepExisting || cur != prev) {
+		return cur
+	}
+	freq, ok := c.sampleFreq()
+	if !ok || freq == 0 {
+		return nil
+	}
+	var best *qpcClockAnchor
+	bestSpan := time.Duration(math.MaxInt64)
+	for range qpcAnchorSampleNum {
+		t1 := c.now()
+		q, qOK := c.sampleQPC()
+		t2 := c.now()
+		if !qOK || q <= 0 {
+			continue
+		}
+		span := t2.Sub(t1)
+		if span >= 0 && span < bestSpan {
+			bestSpan = span
+			best = &qpcClockAnchor{
+				host: t1.Add(span / 2),
+				qpc:  q,
+				freq: freq,
+			}
+		}
+	}
+	if best != nil {
+		c.anchor.Store(best)
+	}
+	return best
+}
+
+func anchorNeedsRecal(a *qpcClockAnchor, now time.Time, qpcNow int64) (skew time.Duration, recal bool) {
+	hostElapsed := now.Sub(a.host)
+	if hostElapsed > qpcAnchorMaxAge || hostElapsed < -qpcAnchorMaxAge {
+		return 0, true
+	}
+	expectedDelta, ok := qpcTicksToDuration(qpcNow-a.qpc, a.freq)
+	if !ok {
+		return 0, true
+	}
+	skew = expectedDelta - hostElapsed
+	if skew > qpcRecalSkew || skew < -qpcRecalSkew {
+		return skew, true
+	}
+	return skew, false
+}
+
+func validRawQPCDelta(syncQPC, qpcNow int64, freq uint64) bool {
+	d, ok := qpcTicksToDuration(syncQPC-qpcNow, freq)
+	return ok && d >= qpcMinRawDelta && d <= qpcMaxRawDelta
+}
+
+// Convert maps syncQPC into Go's monotonic time.Time domain using the paired
+// qpcNow sample for domain validation and anchor drift checks.
+func (c *QPCClock) Convert(now time.Time, syncQPC, qpcNow int64) (time.Time, bool) {
+	if c == nil || syncQPC <= 0 || qpcNow <= 0 {
+		return time.Time{}, false
+	}
+	a := c.ensure()
+	if a == nil || !validRawQPCDelta(syncQPC, qpcNow, a.freq) {
+		return time.Time{}, false
+	}
+	if _, recal := anchorNeedsRecal(a, now, qpcNow); recal {
+		a = c.recalibrate(a, false)
+		if a == nil || !validRawQPCDelta(syncQPC, qpcNow, a.freq) {
+			return time.Time{}, false
+		}
+		hostElapsed := now.Sub(a.host)
+		expectedDelta, ok := qpcTicksToDuration(qpcNow-a.qpc, a.freq)
+		if !ok {
+			return time.Time{}, false
+		}
+		skew := expectedDelta - hostElapsed
+		if skew > qpcRejectSkew || skew < -qpcRejectSkew {
+			return time.Time{}, false
+		}
+	}
+	syncDelta, ok := qpcTicksToDuration(syncQPC-a.qpc, a.freq)
+	if !ok {
+		return time.Time{}, false
+	}
+	return a.host.Add(syncDelta), true
+}
+
+// ConvertPresentFeedback turns raw DXGI presentation timing scalars into a
+// platform.PresentationFeedback without importing d3d11native. Disjoint or
+// invalid samples honestly leave PresentedAt zero.
+func (c *QPCClock) ConvertPresentFeedback(
+	now time.Time,
+	submitID uint64,
+	syncQPC, qpcNow int64,
+	disjoint bool,
+	timing DWMTiming,
+) platform.PresentationFeedback {
+	fb := platform.PresentationFeedback{
+		FrameID:         submitID,
+		RefreshInterval: timing.RefreshInterval,
+	}
+	if c == nil || disjoint || syncQPC <= 0 || qpcNow <= 0 {
+		return fb
+	}
+	if presented, ok := c.Convert(now, syncQPC, qpcNow); ok {
+		fb.PresentedAt = presented
+	}
+	return fb
+}
+
+// ConvertVBlank maps timing.QPCVBlank into Go's monotonic time.Time domain using
+// a fresh QPC reading sampled in the same domain.
+func (c *QPCClock) ConvertVBlank(now time.Time, timing DWMTiming) (time.Time, bool) {
+	if c == nil || timing.QPCVBlank <= 0 || c.sampleQPC == nil {
+		return time.Time{}, false
+	}
+	qpcNow, ok := c.sampleQPC()
+	if !ok || qpcNow <= 0 {
+		return time.Time{}, false
+	}
+	return c.Convert(now, timing.QPCVBlank, qpcNow)
 }
 
 // resolveFrameClockInterval resolves the active pacing interval after querying

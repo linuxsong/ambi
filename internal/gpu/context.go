@@ -280,6 +280,10 @@ func newContext(draw webgpu.RenderDevice, surface webgpu.SurfaceDevice, quota *A
 	c.atlas.initial, c.atlas.max = atlasInitialSize, atlasMaxSize
 	c.atlas.entries = map[scene.GlyphKey]atlasEntry{}
 	c.cache.budget, c.cache.maxIdle = imageCacheBudget, imageMaxIdleFrames
+	c.cache.maxTexDim = int(draw.AdapterInfo().MaxTextureDimension2D)
+	if c.cache.maxTexDim <= 0 {
+		c.cache.maxTexDim = maxImageSize
+	}
 	c.cache.entries = map[uint64]*imageEntry{}
 	c.maskCache.budget, c.maskCache.max, c.maskCache.maxIdle = maskPageBudget, maskMaxPages, maskMaxIdleFrames
 	c.maskCache.entries = map[uint64]*maskEntry{}

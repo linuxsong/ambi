@@ -2570,6 +2570,159 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			t.Fatalf("evalPinnedRevealSpan drifted at Scale=1.1 offset=1e8: got=[%v,%v] want=[0,80]", revStart, revEnd)
 		}
 	})
+
+	t.Run("ExtremeScaleAndNonFiniteTerminationAndSafety", func(t *testing.T) {
+		t.Parallel()
+		nan32 := float32(math.NaN())
+		posInf32 := float32(math.Inf(1))
+		negInf32 := float32(math.Inf(-1))
+		nan64 := math.NaN()
+		posInf64 := math.Inf(1)
+		negInf64 := math.Inf(-1)
+
+		// 1. clampFiniteFloat32 covers NaN, +Inf, -Inf, and finite paths.
+		if got := clampFiniteFloat32(nan64, -7); got != -7 {
+			t.Fatalf("clampFiniteFloat32(NaN) = %v, want -7", got)
+		}
+		if got := clampFiniteFloat32(1e39, 0); got != math.MaxFloat32 {
+			t.Fatalf("clampFiniteFloat32(+1e39) = %v, want MaxFloat32", got)
+		}
+		if got := clampFiniteFloat32(-1e39, 0); got != -math.MaxFloat32 {
+			t.Fatalf("clampFiniteFloat32(-1e39) = %v, want -MaxFloat32", got)
+		}
+		if got := clampFiniteFloat32(42.5, 0); got != 42.5 {
+			t.Fatalf("clampFiniteFloat32(42.5) = %v, want 42.5", got)
+		}
+
+		// 2. quantizePinnedLeft / quantizePinnedRight must never flip -Inf -> +MaxFloat32 or hang.
+		if got := quantizePinnedLeft(negInf32, 10); got != 0 {
+			t.Fatalf("quantizePinnedLeft(-Inf, 10) = %v, want 0", got)
+		}
+		if got := quantizePinnedLeft(nan32, 10); got != 0 {
+			t.Fatalf("quantizePinnedLeft(NaN, 10) = %v, want 0", got)
+		}
+		if got := quantizePinnedLeft(-50, nan64); got != -50 {
+			t.Fatalf("quantizePinnedLeft(-50, NaN) = %v, want -50", got)
+		}
+		if got := quantizePinnedLeft(math.MaxFloat32, 1e38); got != math.MaxFloat32 {
+			t.Fatalf("quantizePinnedLeft(MaxFloat32, 1e38) = %v, want MaxFloat32", got)
+		}
+		if got := quantizePinnedLeft(0, posInf64); got != math.MaxFloat32 {
+			t.Fatalf("quantizePinnedLeft(0, +Inf) = %v, want MaxFloat32", got)
+		}
+		if got := quantizePinnedRight(posInf32, -10); got != 0 {
+			t.Fatalf("quantizePinnedRight(+Inf, -10) = %v, want 0", got)
+		}
+		if got := quantizePinnedRight(nan32, -10); got != 0 {
+			t.Fatalf("quantizePinnedRight(NaN, -10) = %v, want 0", got)
+		}
+		if got := quantizePinnedRight(50, nan64); got != 50 {
+			t.Fatalf("quantizePinnedRight(50, NaN) = %v, want 50", got)
+		}
+		if got := quantizePinnedRight(-math.MaxFloat32, -1e38); got != -math.MaxFloat32 {
+			t.Fatalf("quantizePinnedRight(-MaxFloat32, -1e38) = %v, want -MaxFloat32", got)
+		}
+		if got := quantizePinnedRight(0, negInf64); got != -math.MaxFloat32 {
+			t.Fatalf("quantizePinnedRight(0, -Inf) = %v, want -MaxFloat32", got)
+		}
+
+		// 3. backoffPinnedLeft / backoffPinnedRight non-finite and overflow-edge guards.
+		if got := backoffPinnedLeft(10, 1, nan32, 20); got != 0 {
+			t.Fatalf("backoffPinnedLeft(prevXFX=NaN) = %v, want 0", got)
+		}
+		if got := backoffPinnedLeft(nan32, 1, 5, 20); got != 5 {
+			t.Fatalf("backoffPinnedLeft(x=NaN) = %v, want 5", got)
+		}
+		if got := backoffPinnedLeft(10, 1e-40, 5, 20); got != 5 {
+			t.Fatalf("backoffPinnedLeft(s=1e-40) = %v, want 5", got)
+		}
+		if got := backoffPinnedLeft(1e10, 1e37, 5, 20); got != 5 {
+			t.Fatalf("backoffPinnedLeft(curEdge=+Inf) = %v, want 5", got)
+		}
+		if got := backoffPinnedRight(10, 1, nan32, -20); got != 0 {
+			t.Fatalf("backoffPinnedRight(prevXFX=NaN) = %v, want 0", got)
+		}
+		if got := backoffPinnedRight(nan32, 1, -5, -20); got != -5 {
+			t.Fatalf("backoffPinnedRight(x=NaN) = %v, want -5", got)
+		}
+		if got := backoffPinnedRight(10, 1e-40, -5, -20); got != -5 {
+			t.Fatalf("backoffPinnedRight(s=1e-40) = %v, want -5", got)
+		}
+		if got := backoffPinnedRight(-1e10, 1e37, -5, -20); got != -5 {
+			t.Fatalf("backoffPinnedRight(curEdge=-Inf) = %v, want -5", got)
+		}
+
+		// 4. solveTwoSidedPinnedOffsets terminates cleanly on NaN/±Inf/extreme scale and step cap.
+		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, nan32, 10, -10); l != 0 || r != 0 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(prevXFX=NaN) = (%v,%v), want (0,0)", l, r)
+		}
+		if l, r := solveTwoSidedPinnedOffsets(nan32, 200, 1, -10, 5, -20); l != -10 || r != -10 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(lMax=NaN) = (%v,%v), want (-10,-10)", l, r)
+		}
+		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1e-40, -10, 5, -20); l != -10 || r != -10 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(s=1e-40) = (%v,%v), want (-10,-10)", l, r)
+		}
+		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, 0, nan32, negInf32); l != 0 || r != 0 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(nextXFL=NaN,nextXFR=-Inf) = (%v,%v), want (0,0)", l, r)
+		}
+		// Exceeding 256 backoff steps falls back to (prevXFX, prevXFX) instead of spinning.
+		if l, r := solveTwoSidedPinnedOffsets(100, 100, 1, 0, 1000, -1000); l != 0 || r != 0 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(step-cap) = (%v,%v), want (0,0)", l, r)
+		}
+
+		// 5. pinnedZonePhysicalBounds & computePinnedRowMetricsFromState under extreme scales & non-finite inputs.
+		geom := pinnedRowGeom{
+			hasStart: true, hasEnd: true,
+			startMinX: 0, startMaxX: 80, startW: 80,
+			endMinX: 520, endMaxX: 600, endW: 80,
+		}
+		rowCB := Rect{X: 0, Y: 0, Width: 600, Height: 40}
+		srcPad := Rect{X: 0, Y: 0, Width: 300, Height: 40}
+		if hi, lo := pinnedZonePhysicalBounds(geom, rowCB, 1e-40); hi != 0 || lo != 0 {
+			t.Fatalf("pinnedZonePhysicalBounds(1e-40) = (%v,%v), want (0,0)", hi, lo)
+		}
+		if hi, lo := pinnedZonePhysicalBounds(geom, Rect{X: nan32, Width: 600, Height: 40}, 1); hi != 0 || lo != 0 {
+			t.Fatalf("pinnedZonePhysicalBounds(NaN rowCB) = (%v,%v), want (0,0)", hi, lo)
+		}
+		hi37, lo37 := pinnedZonePhysicalBounds(geom, rowCB, 1e37)
+		if !isFinite(hi37) || !isFinite(lo37) || hi37 < 0 || lo37 > 0 {
+			t.Fatalf("pinnedZonePhysicalBounds(1e37) non-finite: (%v,%v)", hi37, lo37)
+		}
+		rightOnlyGeom := pinnedRowGeom{hasEnd: true, endMinX: 520, endMaxX: 600, endW: 80}
+		leftOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 2e38, startW: 2e38}
+		badMetricCases := []struct {
+			name   string
+			geom   pinnedRowGeom
+			rowCB  Rect
+			srcPad Rect
+			snapX  float32
+			scale  float32
+			baseXF float32
+		}{
+			{"Scale1e-40", geom, rowCB, srcPad, 0, 1e-40, 0},
+			{"Scale1e37LeftOverflow", geom, rowCB, srcPad, 0, 1e37, 0},
+			{"Scale1e37RightOverflow", rightOnlyGeom, rowCB, srcPad, 0, 1e37, 0},
+			{"SnapXNaN", geom, rowCB, srcPad, nan32, 1, 0},
+			{"BaseXFXNegInf", geom, rowCB, srcPad, 0, 1, negInf32},
+			{"RowCBNaN", geom, Rect{X: nan32, Width: 600}, srcPad, 0, 1, 0},
+			{"VisLeftOverflow", geom, rowCB, srcPad, 1e5, 1e-35, 0},
+			{"LeftInnerOutputOverflow", leftOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
+		}
+		for _, tc := range badMetricCases {
+			if m := computePinnedRowMetricsFromState(tc.geom, tc.rowCB, tc.rowCB, tc.srcPad, tc.snapX, tc.scale, tc.baseXF); m.active {
+				t.Fatalf("%s: expected inactive metrics, got %+v", tc.name, m)
+			}
+		}
+
+		// 6. pinnedTrackViewport rejects extreme/invalid scale and overflowed unprojection.
+		vp := Rect{X: 100, Y: 0, Width: 200, Height: 40}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e-40, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); !got.Empty() {
+			t.Fatalf("pinnedTrackViewport(scale=1e-40) = %+v, want empty", got)
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e20, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, Rect{X: 1e30, Width: 100, Height: 40}); !got.Empty() {
+			t.Fatalf("pinnedTrackViewport(overflow x0) = %+v, want empty", got)
+		}
+	})
 }
 
 // TestPinnedRowDeepRecursionBaseTransformAndInheritedSurface verifies arbitrary-depth
@@ -4541,6 +4694,121 @@ func TestPinnedRowVisibilityObserverIntegration(t *testing.T) {
 		assertPinnedVerifyOK(t, hc, "nested-6-occluders")
 		if !nestedVis.Visible || nestedVis.Ratio <= 0 || nestedVis.Ratio >= 1 {
 			t.Fatalf("expected partial visibility under 6 nested pinned occluders, got %+v", nestedVis)
+		}
+	})
+
+	t.Run("ViewportInnerGapsOccludedWhileOuterMarginPreloadPreserved", func(t *testing.T) {
+		t.Parallel()
+		// 1. Direct unit check of addPinnedCenterOccluders gap extension bounded by [srcWinLeft, srcWinRight].
+		geomGap := pinnedRowGeom{
+			hasStart: true, hasEnd: true,
+			startMinX: 40, startMaxX: 120, startW: 80,
+			endMinX: 180, endMaxX: 260, endW: 80,
+		}
+		mGap := computePinnedRowMetricsFromState(
+			geomGap,
+			Rect{X: 40, Y: 0, Width: 220, Height: 40},
+			Rect{X: 40, Y: 0, Width: 220, Height: 40},
+			Rect{X: 0, Y: 0, Width: 300, Height: 40},
+			0, 1, 0,
+		)
+		var occs pinnedOccluderSet
+		addPinnedCenterOccluders(&occs, mGap)
+		if occs.len() != 2 {
+			t.Fatalf("expected 2 gap-aligned occluders, got %d", occs.len())
+		}
+		if occs.at(0).x0 != 0 || occs.at(0).x1 != 120 {
+			t.Fatalf("left occluder = [%v,%v], want [0,120] covering viewport gap [0,40]", occs.at(0).x0, occs.at(0).x1)
+		}
+		if occs.at(1).x0 != 180 || occs.at(1).x1 != 300 {
+			t.Fatalf("right occluder = [%v,%v], want [180,300] covering viewport gap [260,300]", occs.at(1).x0, occs.at(1).x1)
+		}
+
+		// 2. End-to-end headless verification:
+		// ScrollView width=300, content width=600, PinnedRow indented at [40, 560] (width=520).
+		// At offset=0: left pinned=[40,110] leaves left viewport gap [0,40];
+		//   - gap-left in [10,30] MUST be invisible (aligned with Paint/HitTest/Inspect.VisibleRect);
+		//   - preload-left in [-30,-10] with Margin=40 MUST stay visible (outer preload preserved).
+		// At offset=300: right pinned=[190,260] (window) leaves right viewport gap [260,300];
+		//   - gap-right at content [570,590] -> window [270,290] MUST be invisible;
+		//   - preload-right at content [610,630] -> window [310,330] with Margin=40 MUST stay visible.
+		scrollRef := NewRef()
+		ctrl := NewScrollController()
+		var gapLeftVis, preloadLeftVis, centerVis, gapRightVis, preloadRightVis VisibilityInfo
+		pinStyle := NewStyle().Width(70).Height(40).Background(ColorSurface).Build()
+
+		centerZone := Row(
+			Div().ID("gap-left").
+				Style(NewStyle().Width(20).Height(40).MarginLeft(-100).MarginRight(80).Build()).
+				OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) { gapLeftVis = info }),
+			Div().ID("preload-left").
+				Style(NewStyle().Width(20).Height(40).MarginLeft(-140).MarginRight(120).Build()).
+				OnVisibilityChange(VisibilityOptions{Margin: UniformMargins(40)}, func(_ *Cx, info VisibilityInfo) { preloadLeftVis = info }),
+			Div().ID("center-ok").
+				Style(NewStyle().Width(40).Height(40).MarginLeft(10).Build()).
+				OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) { centerVis = info }),
+			Div().ID("gap-right").
+				Style(NewStyle().Width(20).Height(40).MarginLeft(410).MarginRight(-430).Build()).
+				OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) { gapRightVis = info }),
+			Div().ID("preload-right").
+				Style(NewStyle().Width(20).Height(40).MarginLeft(450).MarginRight(-470).Build()).
+				OnVisibilityChange(VisibilityOptions{Margin: UniformMargins(40)}, func(_ *Cx, info VisibilityInfo) { preloadRightVis = info }),
+		).Style(NewStyle().Width(380).Height(40).Build())
+
+		root := ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: ctrl,
+			Child: Div().Style(NewStyle().Width(600).Height(40).Build()).Child(
+				PinnedRow(
+					PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+					Div().ID("gap-pin-l").Style(pinStyle),
+					centerZone,
+					Div().ID("gap-pin-r").Style(pinStyle),
+				).ID("gap-row").Style(NewStyle().Width(520).Height(40).MarginLeft(40).Build()),
+			),
+		}).ID("gap-sv").Ref(scrollRef).Style(NewStyle().Width(300).Height(80).Build())
+
+		hc := newPinnedHeadless(t, root, 300, 80, 1)
+		tree := hc.win.pipeline.tree
+		assertPinnedVerifyOK(t, hc, "gap-init")
+
+		if !isPinnedRowActive(mustFindPinnedNode(t, tree, "gap-row")) {
+			t.Fatal("gap-row must be active")
+		}
+		gapLeftNode := mustFindPinnedNode(t, tree, "gap-left")
+		if vis := nodeWindowVisibleRect(tree, gapLeftNode); !vis.Empty() {
+			t.Fatalf("gap-left should be clipped out of VisibleRect, got %+v", vis)
+		}
+		if hit := hitTestTree(tree, Point{X: 20, Y: 20}); hit == gapLeftNode {
+			t.Fatal("gap-left in viewport left gap must not be hit-testable")
+		}
+		if gapLeftVis.Visible {
+			t.Fatalf("gap-left inside [srcWinLeft=0, lMin=40] gap must be occluded: %+v", gapLeftVis)
+		}
+		if !preloadLeftVis.Visible || preloadLeftVis.Ratio <= 0 {
+			t.Fatalf("preload-left in [-30,-10] with Margin=40 must remain visible (no over-occlusion): %+v", preloadLeftVis)
+		}
+		if !centerVis.Visible {
+			t.Fatalf("center-ok in open channel must be visible: %+v", centerVis)
+		}
+
+		// Scroll to max right (offset=300): right pinned occupies [190,260], leaving right gap [260,300].
+		hc.Run(func(any) { ctrl.ScrollToX(tree.baseCx(), 300, ScrollOptions{}) })
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "gap-right-end")
+
+		gapRightNode := mustFindPinnedNode(t, tree, "gap-right")
+		if vis := nodeWindowVisibleRect(tree, gapRightNode); !vis.Empty() {
+			t.Fatalf("gap-right should be clipped out of VisibleRect, got %+v", vis)
+		}
+		if hit := hitTestTree(tree, Point{X: 280, Y: 20}); hit == gapRightNode {
+			t.Fatal("gap-right in viewport right gap must not be hit-testable")
+		}
+		if gapRightVis.Visible {
+			t.Fatalf("gap-right inside [rMax_win=260, srcWinRight=300] gap must be occluded: %+v", gapRightVis)
+		}
+		if !preloadRightVis.Visible || preloadRightVis.Ratio <= 0 {
+			t.Fatalf("preload-right in [310,330] with Margin=40 must remain visible (no over-occlusion): %+v", preloadRightVis)
 		}
 	})
 }

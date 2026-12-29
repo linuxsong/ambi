@@ -1009,6 +1009,24 @@ func (p *framePipeline) clearPinnedFrameStateOnClose() {
 	p.dirtyPinnedPrev = nil
 }
 
+func isValidPinnedScale(s float32) bool {
+	return isFinite(s) && s > 0 && isFinite(1/s)
+}
+
+func clampFiniteFloat32(v float64, fallback float32) float32 {
+	if math.IsNaN(v) {
+		return fallback
+	}
+	f := float32(v)
+	if math.IsInf(float64(f), 1) {
+		return math.MaxFloat32
+	}
+	if math.IsInf(float64(f), -1) {
+		return -math.MaxFloat32
+	}
+	return f
+}
+
 // pinnedZonePhysicalBounds computes epsilon-free physical pixel displacement
 // bounds [0, physHiLeft] and [physLoRight, 0] backed off under float32 so
 // lMax + physHiLeft/s <= leftUpper and rMin + physLoRight/s >= rightLower.
@@ -1016,6 +1034,9 @@ func pinnedZonePhysicalBounds(geom pinnedRowGeom, rowCB Rect, scale float32) (ph
 	s := normalizeScale(scale)
 	rowMinX := rowCB.X
 	rowMaxX := rowCB.X + rowCB.Width
+	if !isValidPinnedScale(s) || !isFinite(rowMinX) || !isFinite(rowMaxX) {
+		return 0, 0
+	}
 	hasLeft, _, lMax, _ := geom.physicalLeft()
 	hasRight, rMin, _, _ := geom.physicalRight()
 	leftUpper := rowMaxX
@@ -1024,35 +1045,37 @@ func pinnedZonePhysicalBounds(geom pinnedRowGeom, rowCB Rect, scale float32) (ph
 		leftUpper = min(rowMaxX, rMin)
 		rightLower = max(rowMinX, lMax)
 	}
-	if hasLeft {
+	maxPhys := float64(math.MaxFloat32)
+	if s < 1 {
+		maxPhys *= float64(s)
+	}
+	if hasLeft && isFinite(lMax) && isFinite(leftUpper) {
 		rawHi := max(0, float64(leftUpper)-float64(lMax)) * float64(s)
-		if hasRight {
+		if hasRight && isFinite(rMin) {
 			gapPx := max(0, float64(rMin)-float64(lMax)) * float64(s)
 			rawHi = min(rawHi, gapPx)
 		}
-		hi := float32(rawHi)
-		if math.IsInf(float64(hi), 0) {
-			hi = math.MaxFloat32
-		}
-		for hi > 0 && (math.IsInf(float64(hi/s), 0) || lMax+hi/s > leftUpper) {
+		hi := clampFiniteFloat32(min(rawHi, maxPhys), 0)
+		for steps := 0; steps < 64 && hi > 0 && (!isFinite(hi/s) || lMax+hi/s > leftUpper); steps++ {
 			hi = math.Nextafter32(hi, 0)
 		}
-		physHiLeft = max(0, hi)
+		if isFinite(hi/s) && lMax+hi/s <= leftUpper {
+			physHiLeft = max(0, hi)
+		}
 	}
-	if hasRight {
+	if hasRight && isFinite(rMin) && isFinite(rightLower) {
 		rawLo := -max(0, float64(rMin)-float64(rightLower)) * float64(s)
-		if hasLeft {
+		if hasLeft && isFinite(lMax) {
 			negGapPx := -max(0, float64(rMin)-float64(lMax)) * float64(s)
 			rawLo = max(rawLo, negGapPx)
 		}
-		lo := float32(rawLo)
-		if math.IsInf(float64(lo), 0) {
-			lo = -math.MaxFloat32
-		}
-		for lo < 0 && (math.IsInf(float64(lo/s), 0) || rMin+lo/s < rightLower) {
+		lo := clampFiniteFloat32(max(rawLo, -maxPhys), 0)
+		for steps := 0; steps < 64 && lo < 0 && (!isFinite(lo/s) || rMin+lo/s < rightLower); steps++ {
 			lo = math.Nextafter32(lo, 0)
 		}
-		physLoRight = min(0, lo)
+		if isFinite(lo/s) && rMin+lo/s >= rightLower {
+			physLoRight = min(0, lo)
+		}
 	}
 	return physHiLeft, physLoRight
 }
@@ -1279,35 +1302,29 @@ func pinnedRightBelowPhysBound(rMin, rightLower, s, prevXFX, nextXFR float32) bo
 }
 
 func quantizePinnedLeft(prevXFX float32, rawPhys float64) float32 {
-	if rawPhys <= 0 {
+	if !isFinite(prevXFX) {
+		return 0
+	}
+	if math.IsNaN(rawPhys) || rawPhys <= 0 {
 		return prevXFX
 	}
-	cand := float32(float64(prevXFX) + rawPhys)
-	if math.IsInf(float64(cand), 0) {
-		cand = math.MaxFloat32
-	}
-	for cand > prevXFX && float64(cand)-float64(prevXFX) > rawPhys {
+	cand := clampFiniteFloat32(float64(prevXFX)+rawPhys, prevXFX)
+	for steps := 0; steps < 64 && cand > prevXFX && float64(cand)-float64(prevXFX) > rawPhys; steps++ {
 		cand = math.Nextafter32(cand, prevXFX)
-	}
-	if cand < prevXFX {
-		return prevXFX
 	}
 	return cand
 }
 
 func quantizePinnedRight(prevXFX float32, rawPhys float64) float32 {
-	if rawPhys >= 0 {
+	if !isFinite(prevXFX) {
+		return 0
+	}
+	if math.IsNaN(rawPhys) || rawPhys >= 0 {
 		return prevXFX
 	}
-	cand := float32(float64(prevXFX) + rawPhys)
-	if math.IsInf(float64(cand), 0) {
-		cand = -math.MaxFloat32
-	}
-	for cand < prevXFX && float64(cand)-float64(prevXFX) < rawPhys {
+	cand := clampFiniteFloat32(float64(prevXFX)+rawPhys, prevXFX)
+	for steps := 0; steps < 64 && cand < prevXFX && float64(cand)-float64(prevXFX) < rawPhys; steps++ {
 		cand = math.Nextafter32(cand, prevXFX)
-	}
-	if cand > prevXFX {
-		return prevXFX
 	}
 	return cand
 }
@@ -1315,17 +1332,23 @@ func quantizePinnedRight(prevXFX float32, rawPhys float64) float32 {
 // backoffPinnedLeft strictly reduces max(unfused, FMA) of the left zone's right
 // edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
 func backoffPinnedLeft(x, s, prevXFX, nextXFL float32) float32 {
-	if nextXFL <= prevXFX {
+	if !isFinite(prevXFX) {
+		return 0
+	}
+	if !isFinite(x) || !isValidPinnedScale(s) || !isFinite(nextXFL) || nextXFL <= prevXFX {
 		return prevXFX
 	}
 	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFL)
 	curEdge := max(curUnf, curFma)
+	if !isFinite(curEdge) {
+		return prevXFX
+	}
 	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(-1)))
 	delta := max(float64(curEdge)-float64(targetEdge), float64(ulp32(nextXFL)))
 	step1 := math.Nextafter32(nextXFL, prevXFX)
 	step2 := float32(float64(nextXFL) - delta)
 	cand := max(min(step1, step2), prevXFX)
-	for cand > prevXFX {
+	for steps := 0; steps < 256 && cand > prevXFX; steps++ {
 		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
 		if max(nUnf, nFma) < curEdge {
 			return cand
@@ -1343,17 +1366,23 @@ func backoffPinnedLeft(x, s, prevXFX, nextXFL float32) float32 {
 // backoffPinnedRight strictly increases min(unfused, FMA) of the right zone's
 // left edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
 func backoffPinnedRight(x, s, prevXFX, nextXFR float32) float32 {
-	if nextXFR >= prevXFX {
+	if !isFinite(prevXFX) {
+		return 0
+	}
+	if !isFinite(x) || !isValidPinnedScale(s) || !isFinite(nextXFR) || nextXFR >= prevXFX {
 		return prevXFX
 	}
 	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFR)
 	curEdge := min(curUnf, curFma)
+	if !isFinite(curEdge) {
+		return prevXFX
+	}
 	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(1)))
 	delta := max(float64(targetEdge)-float64(curEdge), float64(ulp32(nextXFR)))
 	step1 := math.Nextafter32(nextXFR, prevXFX)
 	step2 := float32(float64(nextXFR) + delta)
 	cand := min(max(step1, step2), prevXFX)
-	for cand < prevXFX {
+	for steps := 0; steps < 256 && cand < prevXFX; steps++ {
 		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
 		if min(nUnf, nFma) > curEdge {
 			return cand
@@ -1369,10 +1398,22 @@ func backoffPinnedRight(x, s, prevXFX, nextXFR float32) float32 {
 }
 
 func solveTwoSidedPinnedOffsets(lMax, rMin, s, prevXFX, nextXFL, nextXFR float32) (float32, float32) {
-	for {
+	if !isFinite(prevXFX) {
+		return 0, 0
+	}
+	if !isFinite(lMax) || !isFinite(rMin) || !isValidPinnedScale(s) {
+		return prevXFX, prevXFX
+	}
+	if !isFinite(nextXFL) || nextXFL < prevXFX {
+		nextXFL = prevXFX
+	}
+	if !isFinite(nextXFR) || nextXFR > prevXFX {
+		nextXFR = prevXFX
+	}
+	for range 256 {
 		dxL := (nextXFL - prevXFX) / s
 		dxR := (nextXFR - prevXFX) / s
-		if !pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR) && lMax+dxL <= rMin+dxR {
+		if isFinite(dxL) && isFinite(dxR) && !pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR) && lMax+dxL <= rMin+dxR {
 			return nextXFL, nextXFR
 		}
 		leftSpan := float64(nextXFL) - float64(prevXFX)
@@ -1388,6 +1429,7 @@ func solveTwoSidedPinnedOffsets(lMax, rMin, s, prevXFX, nextXFL, nextXFR float32
 			nextXFL = backoffPinnedLeft(lMax, s, prevXFX, nextXFL)
 		}
 	}
+	return prevXFX, prevXFX
 }
 
 // pinnedRowMetrics is the single stack-allocated coordinate authority shared by
@@ -1504,30 +1546,45 @@ func computePinnedRowMetricsFromState(
 	snapX, scale, baseXFX float32,
 ) pinnedRowMetrics {
 	s := normalizeScale(scale)
+	if !isValidPinnedScale(s) || !isFinite(snapX) || !isFinite(baseXFX) {
+		return pinnedRowMetrics{}
+	}
 	hasLeft, lMin, lMax, _ := geom.physicalLeft()
 	hasRight, rMin, rMax, _ := geom.physicalRight()
 	if !hasLeft && !hasRight {
 		return pinnedRowMetrics{}
 	}
-	physHiLeft, physLoRight := pinnedZonePhysicalBounds(geom, rowCB, s)
 	rowMinX := rowCB.X
 	rowMaxX := rowCB.X + rowCB.Width
+	if !isFinite(rowMinX) || !isFinite(rowMaxX) || !isFinite(srcPadBox.X) || !isFinite(srcPadBox.Width) {
+		return pinnedRowMetrics{}
+	}
 	leftUpper := rowMaxX
 	rightLower := rowMinX
 	if hasLeft && hasRight {
 		leftUpper = min(rowMaxX, rMin)
 		rightLower = max(rowMinX, lMax)
 	}
+	if hasLeft && (!isFinite(lMin*s) || !isFinite(lMax*s) || !isFinite(leftUpper*s)) {
+		return pinnedRowMetrics{}
+	}
+	if hasRight && (!isFinite(rMin*s) || !isFinite(rMax*s) || !isFinite(rightLower*s)) {
+		return pinnedRowMetrics{}
+	}
 	visLeft64 := float64(srcPadBox.X) + float64(snapX)/float64(s)
 	visRight64 := visLeft64 + float64(srcPadBox.Width)
 	visLeft := float32(visLeft64)
 	visRight := float32(visRight64)
+	if !isFinite(visLeft) || !isFinite(visRight) {
+		return pinnedRowMetrics{}
+	}
+	physHiLeft, physLoRight := pinnedZonePhysicalBounds(geom, rowCB, s)
 
 	nextXFL := baseXFX
 	if hasLeft {
 		rawPhys := min(max((float64(srcPadBox.X)-float64(lMin))*float64(s)+float64(snapX), 0), float64(physHiLeft))
 		nextXFL = quantizePinnedLeft(baseXFX, rawPhys)
-		for nextXFL > baseXFX && (pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, nextXFL) || lMax+(nextXFL-baseXFX)/s > leftUpper) {
+		for steps := 0; steps < 256 && nextXFL > baseXFX && (pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, nextXFL) || lMax+(nextXFL-baseXFX)/s > leftUpper); steps++ {
 			nextXFL = backoffPinnedLeft(lMax, s, baseXFX, nextXFL)
 		}
 	}
@@ -1535,7 +1592,7 @@ func computePinnedRowMetricsFromState(
 	if hasRight {
 		rawPhys := max(min((float64(srcPadBox.X)+float64(srcPadBox.Width)-float64(rMax))*float64(s)+float64(snapX), 0), float64(physLoRight))
 		nextXFR = quantizePinnedRight(baseXFX, rawPhys)
-		for nextXFR < baseXFX && (pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, nextXFR) || rMin+(nextXFR-baseXFX)/s < rightLower) {
+		for steps := 0; steps < 256 && nextXFR < baseXFX && (pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, nextXFR) || rMin+(nextXFR-baseXFX)/s < rightLower); steps++ {
 			nextXFR = backoffPinnedRight(rMin, s, baseXFX, nextXFR)
 		}
 	}
@@ -1555,6 +1612,9 @@ func computePinnedRowMetricsFromState(
 		rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
 		rightInner = (min(rUnf, rFma) - baseXFX) / s
 		centerClipRight = min(centerClipRight, rightInner)
+	}
+	if !isFinite(nextXFL) || !isFinite(nextXFR) || !isFinite(centerClipLeft) || !isFinite(centerClipRight) {
+		return pinnedRowMetrics{}
 	}
 	showLeftEdge := hasLeft && nextXFL > baseXFX && centerClipRight > centerClipLeft && leftInner >= visLeft && leftInner <= visRight
 	showRightEdge := hasRight && nextXFR < baseXFX && centerClipRight > centerClipLeft && rightInner >= visLeft && rightInner <= visRight
@@ -2036,9 +2096,15 @@ func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport R
 	if childViewport.Empty() || m.zoneNextXF(zone) == m.baseXFX {
 		return childViewport
 	}
+	if !isValidPinnedScale(m.scale) {
+		return Rect{}
+	}
 	inv := 1 / m.scale
 	x0 := m.unprojectZonePtX(zone, childViewport.X) - inv
 	x1 := m.unprojectZonePtX(zone, childViewport.X+childViewport.Width) + inv
+	if !isFinite(x0) || !isFinite(x1) || !isFinite(x1-x0) {
+		return Rect{}
+	}
 	return Rect{
 		X:      x0,
 		Y:      childViewport.Y,
@@ -2726,11 +2792,14 @@ func (s *pinnedOccluderSet) add(r rect64) {
 
 func addPinnedCenterOccluders(occs *pinnedOccluderSet, m pinnedRowMetrics) {
 	s := m.scale
+	srcWinLeft := float64(m.visLeft) + float64(m.baseXFX)/float64(s)
+	srcWinRight := float64(m.visRight) + float64(m.baseXFX)/float64(s)
 	if hasLeft, lMin, lMax, _ := m.geom.physicalLeft(); hasLeft {
 		x0 := float64(lMin)
 		if m.nextXFL != 0 {
 			x0 = float64(float32(lMin*s)+m.nextXFL) / float64(s)
 		}
+		x0 = min(x0, srcWinLeft)
 		lUnf, lFma := pinnedPhysEdgePair(lMax, s, m.nextXFL)
 		x1 := float64(max(lUnf, lFma)) / float64(s)
 		occs.add(rect64{
@@ -2747,6 +2816,7 @@ func addPinnedCenterOccluders(occs *pinnedOccluderSet, m pinnedRowMetrics) {
 		if m.nextXFR != 0 {
 			x1 = float64(float32(rMax*s)+m.nextXFR) / float64(s)
 		}
+		x1 = max(x1, srcWinRight)
 		occs.add(rect64{
 			x0: x0,
 			y0: -float64(unboundedClipCoord),

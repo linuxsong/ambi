@@ -52,8 +52,8 @@ func TestWebViewSRGBColorSpaceAndSnapshot(t *testing.T) {
 			if cs == 0 {
 				panic("createWebSRGBColorSpace returned 0")
 			}
+			defer webColorSpaceRelease(cs)
 			name := api.getName(cs)
-			webColorSpaceRelease(cs)
 			if name == 0 || api.cfEqual(name, api.srgbName) == 0 {
 				panic(fmt.Errorf("created colorspace name = %#x, want kCGColorSpaceSRGB (%#x)", name, api.srgbName))
 			}
@@ -72,7 +72,7 @@ func TestWebViewSRGBColorSpaceAndSnapshot(t *testing.T) {
 			}
 			srcImg := createBitmapImg(srcCtx)
 			webContextRelease(srcCtx)
-			runtime.KeepAlive(srcPix)
+			defer runtime.KeepAlive(srcPix)
 			if srcImg == 0 {
 				panic("failed to create Display P3 CGImage")
 			}

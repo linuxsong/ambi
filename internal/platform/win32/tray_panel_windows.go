@@ -312,6 +312,9 @@ func (tp *trayPanel) applyDPIChanged() (pending win32DPIChangeState, outermost b
 		tp.placeIME()
 	}
 	tp.accessibilityScaleChanged()
+	if tp.dpiChange.sawSize {
+		tp.resizeDirectManipulation()
+	}
 	return
 }
 

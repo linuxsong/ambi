@@ -26,6 +26,36 @@ func TestWindowBufferSizeAndInterface(t *testing.T) {
 	}
 }
 
+func TestWindowCanDeliverSyncResizeGuards(t *testing.T) {
+	p := &plat{}
+	base := func() *window {
+		return &window{p: p, inSizeMove: true, frameRequested: true}
+	}
+	if !base().canDeliverSyncResize() {
+		t.Fatal("expected active live-resize window with requested frame to allow SyncResize")
+	}
+	cases := []struct {
+		name   string
+		mutate func(w *window)
+	}{
+		{"minimized", func(w *window) { w.minimized = true }},
+		{"not_in_size_move", func(w *window) { w.inSizeMove = false }},
+		{"no_frame_requested", func(w *window) { w.frameRequested = false }},
+		{"in_frame", func(w *window) { w.inFrame = true }},
+		{"closed", func(w *window) { w.closed = true }},
+		{"hidden_panel", func(w *window) { w.panel = &trayPanel{window: w}; w.hidden = true }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := base()
+			tc.mutate(w)
+			if w.canDeliverSyncResize() {
+				t.Fatalf("canDeliverSyncResize() = true, want false for %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestWindowDragThresholdUsesCurrentDPI(t *testing.T) {
 	metric := func(index int, dpi uint32) int32 {
 		switch dpi {

@@ -819,45 +819,29 @@ func (w *window) applyDPIChanged(lParam uintptr) (pending win32DPIChangeState, o
 }
 
 func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
-	if w.closed || (w.panel != nil && w.hidden) {
-		return
-	}
-	if pending.sawSize {
-		w.reportStateIfChanged()
-		if w.closed {
-			return
-		}
-	}
-	prevMax := w.titleBarMaximized
-	if pending.sawSize {
-		w.reportTitleBarMaximized()
-		if w.closed {
-			return
-		}
-	}
-	if w.overlayActive() && w.titleBarMaximized == prevMax {
-		w.p.enterUI()
-		w.h.TitleBarChanged()
-		w.p.leaveUI()
-		if w.closed {
-			return
-		}
-	}
-	w.reportSize()
-	if w.closed {
-		return
-	}
-	if pending.restored {
-		w.RequestFrame()
-	}
-	if pending.wantSyncFrame && w.canDeliverSyncResize() {
-		w.frameRequested = false
-		w.deliverFrame(platform.FrameInfo{SyncResize: true})
-	}
+	win32FlushDPIChange(pending, win32DPIChangeActions{
+		skip:                 func() bool { return w.closed || (w.panel != nil && w.hidden) },
+		closed:               func() bool { return w.closed },
+		reportStateIfChanged: w.reportStateIfChanged,
+		reportTitleBarMax:    w.reportTitleBarMaximized,
+		shouldNotifyTitleBar: func() bool { return w.overlayActive() && !w.geomPhase.suppressingCallbacks() },
+		notifyTitleBarChanged: func() {
+			w.p.enterUI()
+			w.h.TitleBarChanged()
+			w.p.leaveUI()
+		},
+		reportSize:           w.reportSize,
+		requestFrame:         w.RequestFrame,
+		canDeliverSyncResize: w.canDeliverSyncResize,
+		deliverSyncResizeFrame: func() {
+			w.frameRequested = false
+			w.deliverFrame(platform.FrameInfo{SyncResize: true})
+		},
+	})
 }
 
 func (w *window) canDeliverSyncResize() bool {
-	return w.inSizeMove && w.frameRequested && !w.inFrame && w.p.uiBusy == 0 && !w.closed && !(w.panel != nil && w.hidden)
+	return w.inSizeMove && w.frameRequested && !w.inFrame && !w.minimized && w.p.uiBusy == 0 && !w.closed && !(w.panel != nil && w.hidden)
 }
 
 // resized handles WM_SIZE. While the user moves or resizes the window, a
@@ -891,7 +875,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 		w.normalWidth, w.normalHeight = s[0], s[1]
 	}
 	if w.dpiChange.active() {
-		w.dpiChange.recordSize(restored, w.canDeliverSyncResize())
+		w.dpiChange.recordSize(true, restored)
 		return
 	}
 	if restored && w.geomPhase.isFullScreen() && !w.closed {

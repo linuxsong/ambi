@@ -5810,6 +5810,7 @@ async function testResizeObserverDevicePixelContentBox(hostMod) {
 
   // 1. Authoritative devicePixelContentBoxSize with +-1 px subpixel offset.
   const fx = makeFixture();
+  assert.equal(fx.canvas.style.writingMode, "horizontal-tb");
   assert.equal(fx.observeCalls.length, 1);
   assert.deepEqual(fx.observeCalls[0].opts, { box: "device-pixel-content-box" });
   // Initial Math.round(Math.fround(300.4) * 1.25) = 375, Math.round(Math.fround(200.4) * 1.25) = 250.
@@ -5879,13 +5880,39 @@ async function testResizeObserverDevicePixelContentBox(hostMod) {
   assert.equal(fx.decodeLastResize().physWidth, 600);
   assert.equal(fx.decodeLastResize().physHeight, 400);
 
-  // Teardown disconnects observer and clears cached state.
+  // ResizeObserver arriving before watchDPR must preserve the authoritative +-1 px box
+  // and must not regress to Math.round(css*dpr) or emit a duplicate resize packet.
+  fx.win.devicePixelRatio = 1.5;
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 451, blockSize: 299 }] },
+  ]);
+  assert.equal(fx.posted.length, 8);
+  assert.deepEqual(fx.decodeLastResize(), {
+    type: 1,
+    width: 300,
+    height: 200,
+    scale: 1.5,
+    physWidth: 451,
+    physHeight: 299,
+  });
+  fx.getMql("(resolution: 2dppx)").emit("change");
+  assert.equal(fx.posted.length, 8);
+  assert.equal(fx.decodeLastResize().physWidth, 451);
+  assert.equal(fx.decodeLastResize().physHeight, 299);
+
+  // Teardown disconnects observer and late callbacks exit before touching DOM or posting.
   fx.ctrl.finalize(0, "");
   assert.equal(fx.isDisconnected(), true);
+  let rectReadsAfterFinalize = 0;
+  fx.canvas.getBoundingClientRect = () => {
+    rectReadsAfterFinalize += 1;
+    return fx.canvas._rect;
+  };
   fx.getResizeCB()([
     { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 601, blockSize: 400 }] },
   ]);
-  assert.equal(fx.posted.length, 7);
+  assert.equal(rectReadsAfterFinalize, 0);
+  assert.equal(fx.posted.length, 8);
 
   // 2. Old browser throwing on { box: "device-pixel-content-box" } falls back to observe(canvas).
   const fb = makeFixture({ throwOnBoxOption: true });
@@ -6246,6 +6273,8 @@ async function main() {
     ["host:ro_sample_uses_box", hostCov, hostSource, "physWidth: lastDevicePixelBox.physWidth,", "function sampleCanvasGeometry() {"],
     ["host:ro_update_zero_geom_clear", hostCov, hostSource, "if (geom === null) {\n      lastDevicePixelBox = null;\n      return;\n    }", "function updateDevicePixelBoxFromEntries(entries) {"],
     ["host:ro_observe_fallback_catch", hostCov, hostSource, "lastDevicePixelBox = null;\n      observer.observe(target);", "function observeCanvasDevicePixelBox(observer, target) {"],
+    ["host:ro_watchdpr_clear_stale", hostCov, hostSource, "if (lastDevicePixelBox !== null && lastDevicePixelBox.dpr !== nextDpr) {\n            lastDevicePixelBox = null;\n          }", "function watchDPR(signal) {"],
+    ["host:ro_cb_stopped_return", hostCov, hostSource, "if (finalized || fatalShown) return;\n        updateDevicePixelBoxFromEntries(entries);", "function bindInputs() {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

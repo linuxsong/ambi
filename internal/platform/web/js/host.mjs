@@ -3694,6 +3694,12 @@ export function createHostController(env = {}) {
     return { left: 0, top: 0, width: 0, height: 0 };
   }
 
+  function readWindowDPR() {
+    return win && Number.isFinite(win.devicePixelRatio) && win.devicePixelRatio > 0
+      ? win.devicePixelRatio
+      : 1;
+  }
+
   function sampleCanvasGeometry() {
     const dpr = win ? win.devicePixelRatio : 1;
     const rect = readCanvasRect();
@@ -3723,7 +3729,7 @@ export function createHostController(env = {}) {
       lastDevicePixelBox = null;
       return;
     }
-    const dpr = win ? win.devicePixelRatio : 1;
+    const dpr = readWindowDPR();
     const rect = readCanvasRect();
     const geom = normalizeGeometry(rect.width, rect.height, dpr);
     if (geom === null) {
@@ -3731,6 +3737,7 @@ export function createHostController(env = {}) {
       return;
     }
     lastDevicePixelBox = {
+      dpr,
       width: geom.width,
       height: geom.height,
       scale: geom.scale,
@@ -5739,9 +5746,7 @@ export function createHostController(env = {}) {
 
   function watchDPR(signal) {
     if (finalized || fatalShown || !signal || signal.aborted) return;
-    const curDpr = win && Number.isFinite(win.devicePixelRatio) && win.devicePixelRatio > 0
-      ? win.devicePixelRatio
-      : 1;
+    const curDpr = readWindowDPR();
     activeDpr = curDpr;
     const mql = queryMedia(`(resolution: ${curDpr}dppx)`);
     activeDprMql = mql;
@@ -5750,11 +5755,11 @@ export function createHostController(env = {}) {
       "change",
       () => {
         if (finalized || fatalShown || signal.aborted) return;
-        const nextDpr = win && Number.isFinite(win.devicePixelRatio) && win.devicePixelRatio > 0
-          ? win.devicePixelRatio
-          : 1;
+        const nextDpr = readWindowDPR();
         if (nextDpr !== activeDpr) {
-          lastDevicePixelBox = null;
+          if (lastDevicePixelBox !== null && lastDevicePixelBox.dpr !== nextDpr) {
+            lastDevicePixelBox = null;
+          }
           handleResize();
         }
         watchDPR(signal);
@@ -5876,6 +5881,7 @@ export function createHostController(env = {}) {
 
     if (createResizeObserver && canvas) {
       resizeObserver = createResizeObserver((entries) => {
+        if (finalized || fatalShown) return;
         updateDevicePixelBoxFromEntries(entries);
         handleResize();
       });
@@ -6100,6 +6106,7 @@ export function createHostController(env = {}) {
     el.style.touchAction = "none";
     el.style.userSelect = "none";
     el.style.webkitUserSelect = "none";
+    el.style.writingMode = "horizontal-tb";
   }
 
   function ensureCanvas() {

@@ -149,15 +149,16 @@ func (n *pubNode) rectForCoord(coord uint32) rectI32 {
 }
 
 type winSnapshot struct {
-	winID        uint64
-	winEpoch     uint64
-	pubEpoch     uint64
-	order        uint64
-	rootID       uint64
-	windowActive bool
-	queue        *epochWriteQueue
-	nodes        map[uint64]*pubNode
-	sortedIDs    []uint64
+	winID          uint64
+	winEpoch       uint64
+	pubEpoch       uint64
+	order          uint64
+	rootID         uint64
+	fallbackSlotID uint64
+	windowActive   bool
+	queue          *epochWriteQueue
+	nodes          map[uint64]*pubNode
+	sortedIDs      []uint64
 }
 
 type busSnapshot struct {

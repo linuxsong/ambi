@@ -20,24 +20,28 @@ const (
 	sigSnapshotBarrier
 )
 
+type fallbackCancelRef struct {
+	winID     uint64
+	winEpoch  uint64
+	slotID    uint64
+	cancelGen uint64
+}
+
 type busSignal struct {
-	kind           signalKind
-	winID          uint64
-	cancelGen      uint64
-	fallbackWinID  uint64
-	fallbackEpoch  uint64
-	fallbackSlotID uint64
-	fallbackOnly   bool
-	path           dbus.ObjectPath
-	iface          string
-	member         string
-	cacheItem      cacheItem
-	cacheRef       objectRef
-	detail         string
-	detail1        int32
-	detail2        int32
-	anyData        dbus.Variant
-	snap           *busSnapshot
+	kind         signalKind
+	winID        uint64
+	cancelGen    uint64
+	fallbackRefs []fallbackCancelRef
+	path         dbus.ObjectPath
+	iface        string
+	member       string
+	cacheItem    cacheItem
+	cacheRef     objectRef
+	detail       string
+	detail1      int32
+	detail2      int32
+	anyData      dbus.Variant
+	snap         *busSnapshot
 }
 
 var (

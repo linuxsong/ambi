@@ -144,9 +144,7 @@ func (a *WindowAdapter) syncFromManager() {
 		return
 	}
 	if a.fallbackAnnounce.slotID == 0 && a.mgr.hasAnnounceListener.Load() && len(a.announceQueue) > 0 && !a.dirty {
-		if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
-			a.publishCurrentTree()
-		}
+		a.flushOrPublishAnnouncements()
 		return
 	}
 }
@@ -212,9 +210,7 @@ func (a *WindowAdapter) Update() {
 	a.detachFallbackIfListenerOnline()
 	if !a.dirty {
 		if len(a.announceQueue) > 0 && a.root != nil {
-			if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
-				a.publishCurrentTree()
-			}
+			a.flushOrPublishAnnouncements()
 			return
 		}
 		if len(a.textCache) > 0 && a.root != nil {
@@ -263,16 +259,7 @@ func (a *WindowAdapter) publishCurrentTree() {
 	}
 	nextFallback, consumed := a.applyFallbackAnnouncementForBuild(ws)
 	preserveStep := nextFallback.attached && (nextFallback.publishedMsg != a.fallbackAnnounce.publishedMsg || nextFallback.liveMode != a.fallbackAnnounce.liveMode)
-	fb := fallbackBarrierMeta{}
-	if preserveStep {
-		fb = fallbackBarrierMeta{
-			active:   true,
-			winID:    a.winID,
-			winEpoch: snapWinEpoch,
-			slotID:   nextFallback.slotID,
-		}
-	}
-	if a.mgr.commitWindowSnapshotWithFallback(a.winID, snapPolicyGen, snapWinEpoch, ws, fb) {
+	if a.mgr.commitWindowSnapshotMode(a.winID, snapPolicyGen, snapWinEpoch, ws, preserveStep) {
 		a.byKey = nextKeys
 		a.focusedFieldID = focusedFieldID
 		a.textCache = nextTextCache

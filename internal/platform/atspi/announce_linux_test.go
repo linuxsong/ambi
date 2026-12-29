@@ -212,6 +212,7 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 
 	// Listener coming online while dirty (wasDirty == true) must NOT preemptively
 	// publish newRoot in syncFromManager; Update() flushes newRoot and detaches slot together.
+	drainPosted()
 	w.Announce("MountedBeforeDirty", false)
 	if !w.fallbackAnnounce.attached {
 		t.Fatal("expected fallback slot mounted before dirty listener transition")
@@ -225,6 +226,7 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
 	})
 	waitUntil(t, "hasAnnounceListener=true while dirty", mgr.hasAnnounceListener.Load)
+	waitUntil(t, "postSyncAll queued while dirty", func() bool { return len(posted) > 0 })
 	drainPosted()
 	if !w.dirty || !w.fallbackAnnounce.attached || mgr.snapshot.Load() != prevSnap {
 		t.Fatalf("syncFromManager preemptively published while dirty: dirty=%v attached=%v snapChanged=%v",

@@ -92,9 +92,7 @@ func (a *WindowAdapter) Announce(message string, assertive bool) {
 			a.publishCurrentTree()
 			return
 		}
-		if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
-			a.publishCurrentTree()
-		}
+		a.flushOrPublishAnnouncements()
 		return
 	}
 	a.publishCurrentTree()
@@ -114,6 +112,12 @@ func (a *WindowAdapter) ClearAnnouncements() {
 	}
 	a.dirty = true
 	if !wasDirty && a.active && a.root != nil {
+		a.publishCurrentTree()
+	}
+}
+
+func (a *WindowAdapter) flushOrPublishAnnouncements() {
+	if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
 		a.publishCurrentTree()
 	}
 }
@@ -175,6 +179,7 @@ func attachFallbackNode(ws *winSnapshot, slotID uint64, message, liveMode string
 	}
 	slotNode := buildFallbackStatusNode(slotID, ws.rootID, int32(len(root.children)), message, liveMode)
 	ws.nodes[slotID] = slotNode
+	ws.fallbackSlotID = slotID
 	root.children = append(root.children, slotID)
 	if len(ws.sortedIDs) == 0 || slotID > ws.sortedIDs[len(ws.sortedIDs)-1] {
 		ws.sortedIDs = append(ws.sortedIDs, slotID)

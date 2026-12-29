@@ -617,8 +617,8 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 			}()),
 		}
 		return &busSnapshot{
-			connGen: 1, rootEpochs: []uint64{1},
-			windows: map[uint64]*winSnapshot{1: {winID: 1, winEpoch: 1, rootID: 1, nodes: nodes, sortedIDs: []uint64{1, 2, slotID}}},
+			connGen: 1, rootEpochs: []uint64{1}, sortedEpochs: []uint64{1},
+			windows: map[uint64]*winSnapshot{1: {winID: 1, winEpoch: 1, rootID: 1, fallbackSlotID: slotID, nodes: nodes, sortedIDs: []uint64{1, 2, slotID}}},
 		}
 	}
 	baseSnap := makeSnap("W", "a", "")
@@ -635,21 +635,13 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 
 	// Block sender inside an in-flight batch containing:
 	// hold -> canceled direct Announcement (win1) -> kept direct Announcement (win2)
-	// -> fallback-only barrier (win1, must be skipped) -> mixed fallback+text barrier (win1, must strip slot but keep TextChanged).
+	// -> fallback-only barrier (win1, slot stripped) -> mixed fallback+text barrier (win1, slot stripped, TextChanged kept).
 	s.enqueueOrdered(makeAnnouncementSignal(99, appRootPath, "hold", false))
 	<-entered
 	s.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "cancel-w1", false))
 	s.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-w2", false))
-	s.publishOrderedSnapshotBarrier(busSignal{
-		kind: sigSnapshotBarrier, snap: makeSnap("W", "a", "stale-only"),
-		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: true,
-	})
-	s.publishOrderedSnapshotBarrier(busSignal{
-		kind: sigSnapshotBarrier, snap: makeSnap("W", "ab", "stale-mixed"),
-		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: false,
-	})
-	// Force takeBatch race simulation on a fresh synchronous sender to also verify
-	// cancellation AFTER takeBatch popped the batch from s.ordered!
+	s.publishOrderedSnapshot(makeSnap("W", "a", "stale-only"))
+	s.publishOrderedSnapshot(makeSnap("W", "ab", "stale-mixed"))
 	s.cancelWindowAnnouncements(1)
 	close(gate)
 	waitUntil(t, "mixed text change emitted", func() bool {
@@ -660,6 +652,9 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 	mu.Lock()
 	gotLog := append([]string(nil), log...)
 	mu.Unlock()
+	if !slices.Contains(gotLog, "ann:keep-w2") {
+		t.Fatalf("kept win2 announcement missing: %v", gotLog)
+	}
 	for _, entry := range gotLog {
 		if entry == "ann:cancel-w1" || entry == "name:stale-only" || entry == "name:stale-mixed" {
 			t.Fatalf("canceled announcement leaked: %v", gotLog)
@@ -688,14 +683,8 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 		return nil
 	}
 	sIF.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "drop-inflight", false))
-	sIF.publishOrderedSnapshotBarrier(busSignal{
-		kind: sigSnapshotBarrier, snap: makeSnap("W", "a", "drop-fb-only"),
-		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: true,
-	})
-	sIF.publishOrderedSnapshotBarrier(busSignal{
-		kind: sigSnapshotBarrier, snap: makeSnap("W", "ac", "drop-fb-mixed"),
-		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: false,
-	})
+	sIF.publishOrderedSnapshot(makeSnap("W", "a", "drop-fb-only"))
+	sIF.publishOrderedSnapshot(makeSnap("W", "ac", "drop-fb-mixed"))
 	batch, ok, _ := sIF.takeBatch()
 	if !ok {
 		t.Fatal("expected non-empty batch")
@@ -707,6 +696,266 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 	}
 	if !reflectEqualStrings(inFlightLog, []string{"text:insert:c"}) {
 		t.Fatalf("in-flight cancel log = %v, want [text:insert:c]", inFlightLog)
+	}
+}
+
+func TestFallbackCancelRealPaths(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regConn := dialPrivateBus(t, addr)
+	regSrv := &fakeSocketRegistry{}
+	if err := regConn.Export(regSrv, appRootPath, socketIface); err != nil {
+		t.Fatal(err)
+	}
+	regOwner := regConn.Names()[0]
+
+	var mu sync.Mutex
+	var log []string
+	var holdGate chan struct{}
+	var holdEntered chan struct{}
+	recordEmit := func(name string, values []any) {
+		switch name {
+		case eventObjectIface + ".Announcement":
+			if len(values) >= 4 {
+				v, _ := values[3].(dbus.Variant)
+				msg := fmt.Sprint(v.Value())
+				if msg == "hold" {
+					mu.Lock()
+					g := holdGate
+					e := holdEntered
+					mu.Unlock()
+					if e != nil {
+						select {
+						case e <- struct{}{}:
+						default:
+						}
+					}
+					if g != nil {
+						<-g
+					}
+					return
+				}
+				mu.Lock()
+				log = append(log, "ann:"+msg)
+				mu.Unlock()
+			}
+		case eventObjectIface + ".PropertyChange":
+			if len(values) >= 4 && values[0] == "accessible-name" {
+				v, _ := values[3].(dbus.Variant)
+				mu.Lock()
+				log = append(log, "name:"+fmt.Sprint(v.Value()))
+				mu.Unlock()
+			}
+		case eventObjectIface + ".TextChanged":
+			if len(values) >= 4 {
+				det, _ := values[0].(string)
+				v, _ := values[3].(dbus.Variant)
+				mu.Lock()
+				log = append(log, "text:"+det+":"+fmt.Sprint(v.Value()))
+				mu.Unlock()
+			}
+		}
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+		wrapSenderEmit: func(_ uint64, orig func(dbus.ObjectPath, string, ...any) error) func(dbus.ObjectPath, string, ...any) error {
+			return func(path dbus.ObjectPath, name string, values ...any) error {
+				recordEmit(name, values)
+				return orig(path, name, values...)
+			}
+		},
+	})
+	posted := make(chan func(), 128)
+	post := func(fn func()) { posted <- fn }
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	clearLog := func() {
+		mu.Lock()
+		log = nil
+		mu.Unlock()
+	}
+	snapshotLog := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), log...)
+	}
+	holdSender := func(w *WindowAdapter) func() {
+		g := make(chan struct{})
+		e := make(chan struct{}, 1)
+		mu.Lock()
+		holdGate = g
+		holdEntered = e
+		mu.Unlock()
+		mgr.enqueueAnnouncement(w.winID, w.policyGen, w.winEpoch, "hold", false)
+		<-e
+		return func() { close(g) }
+	}
+	hasEntry := func(want string) func() bool {
+		return func() bool {
+			return slices.Contains(snapshotLog(), want)
+		}
+	}
+
+	h1 := newTextTestHandler()
+	h1.fields["ed"] = &textTestField{
+		text:     "a",
+		lines:    []platform.TextLine{makeSimpleLine("a", 0, 0, 20, false)},
+		returnOK: true,
+	}
+	w1Root := func(title string) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "w1", Role: "window", Label: title, W: 200, H: 120, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "ed", Role: "textfield", Label: "Editor", X: 5, Y: 5, W: 100, H: 20, Checked: -1},
+			},
+		}
+	}
+	w2Root := func(title string) *platform.AXNode {
+		return &platform.AXNode{ID: "w2", Role: "window", Label: title, W: 200, H: 120, Checked: -1}
+	}
+
+	w1 := newWindowAdapter(mgr, h1, 1, post, func() {})
+	defer w1.Close()
+	w2 := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w2.Close()
+	w1.SetRoot(w1Root("W1"))
+	w2.SetRoot(w2Root("W2"))
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "w1 and w2 active", func() bool {
+		drainPosted()
+		a1, _, _ := mgr.windowTarget(w1.winID)
+		a2, _, _ := mgr.windowTarget(w2.winID)
+		return a1 && a2 && w1.Publishes() && w2.Publishes()
+	})
+	w1.Update()
+	w2.Update()
+	waitUntil(t, "initial snapshots flushed", func() bool {
+		mgr.pubMu.Lock()
+		s := mgr.pubSender
+		mgr.pubMu.Unlock()
+		if s == nil {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.hasLatestSnap && len(s.ordered) == 0 && !s.readyPending
+	})
+
+	// Path 1: single-window refreshTextSnapshots() shallow-copy barrier inheriting fallbackSlotID.
+	clearLog()
+	release := holdSender(w1)
+	w1.Announce("stale-text-fb", false)
+	h1.mu.Lock()
+	h1.fields["ed"].text = "ab"
+	h1.fields["ed"].lines = []platform.TextLine{makeSimpleLine("ab", 0, 0, 20, false)}
+	h1.mu.Unlock()
+	w1.Update() // !dirty && len(textCache)>0 -> refreshTextSnapshots() shallow copies *ws with fallbackSlotID.
+	if ws := mgr.snapshot.Load().windows[w1.winEpoch]; ws == nil || ws.fallbackSlotID == 0 {
+		release()
+		t.Fatalf("expected fallbackSlotID retained on refreshTextSnapshots snapshot: %+v", ws)
+	}
+	w1.ClearAnnouncements()
+	release()
+	waitUntil(t, "refreshTextSnapshots TextChanged emitted", hasEntry("text:insert:b"))
+	if got := snapshotLog(); slices.Contains(got, "name:stale-text-fb") {
+		t.Fatalf("path 1 leaked canceled fallback via refreshTextSnapshots barrier: %v", got)
+	}
+
+	// Path 2: single-window non-preserveStep tree update carrying fallbackSlotID in latestSnap / batch.snap.
+	clearLog()
+	release = holdSender(w1)
+	w1.Announce("stale-latest-fb", false)
+	w1.SetRoot(w1Root("W1Renamed"))
+	w1.Update()
+	w1.mgr.cancelWindowAnnouncements(w1.winID)
+	release()
+	waitUntil(t, "non-preserveStep rename emitted", hasEntry("name:W1Renamed"))
+	if got := snapshotLog(); slices.Contains(got, "name:stale-latest-fb") {
+		t.Fatalf("path 2 leaked canceled fallback via latestSnap: %v", got)
+	}
+	w1.ClearAnnouncements()
+
+	// Path 3: multi-window maps.Copy carries w1's fallbackSlotID into w2's update.
+	clearLog()
+	release = holdSender(w1)
+	w1.Announce("stale-w1-fb", false)
+	w2.SetRoot(w2Root("W2Renamed"))
+	w2.Update()
+	w1.ClearAnnouncements()
+	release()
+	waitUntil(t, "w2 rename emitted", hasEntry("name:W2Renamed"))
+	if got := snapshotLog(); slices.Contains(got, "name:stale-w1-fb") {
+		t.Fatalf("path 3 leaked canceled w1 fallback via w2 update: %v", got)
+	}
+
+	// Deterministic unit assertions for both latestSnap freeze-to-barrier and batch.snap post-takeBatch cancel.
+	const slotID = fallbackSlotBase + 88
+	makeSingleSnap := func(label, slotMsg string) *busSnapshot {
+		nodes := map[uint64]*pubNode{
+			1:      {id: 1, children: []uint64{slotID}, role: RoleFrame, name: label},
+			slotID: buildFallbackStatusNode(slotID, 1, 0, slotMsg, "polite"),
+		}
+		return &busSnapshot{
+			connGen: 1, rootEpochs: []uint64{1}, sortedEpochs: []uint64{1},
+			windows: map[uint64]*winSnapshot{1: {winID: 1, winEpoch: 1, rootID: 1, fallbackSlotID: slotID, nodes: nodes, sortedIDs: []uint64{1, slotID}}},
+		}
+	}
+	baseSnap := makeSingleSnap("Base", "")
+	newSyncSender := func(out *[]string) *signalSender {
+		ss := &signalSender{connGen: 1, busName: ":1.32", orderedCap: 16, cancelGen: make(map[uint64]uint64), sent: baseSnap}
+		ss.emitFn = func(_ dbus.ObjectPath, name string, values ...any) error {
+			if name == eventObjectIface+".Announcement" && len(values) >= 4 {
+				v, _ := values[3].(dbus.Variant)
+				*out = append(*out, "ann:"+fmt.Sprint(v.Value()))
+			}
+			if name == eventObjectIface+".PropertyChange" && len(values) >= 4 && values[0] == "accessible-name" {
+				v, _ := values[3].(dbus.Variant)
+				*out = append(*out, "name:"+fmt.Sprint(v.Value()))
+			}
+			return nil
+		}
+		return ss
+	}
+
+	var frozenLog []string
+	sFrozen := newSyncSender(&frozenLog)
+	sFrozen.publishSnapshot(makeSingleSnap("FrozenRename", "stale-freeze-fb"))
+	sFrozen.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-after-freeze", false))
+	sFrozen.cancelWindowAnnouncements(1)
+	b1, ok1, _ := sFrozen.takeBatch()
+	if !ok1 || !sFrozen.processBatch(b1) {
+		t.Fatalf("frozen batch failed: ok=%v", ok1)
+	}
+	if !reflectEqualStrings(frozenLog, []string{"name:FrozenRename", "ann:keep-after-freeze"}) {
+		t.Fatalf("frozen latestSnap cancel log = %v, want [name:FrozenRename ann:keep-after-freeze]", frozenLog)
+	}
+
+	var batchSnapLog []string
+	sBatch := newSyncSender(&batchSnapLog)
+	sBatch.publishSnapshot(makeSingleSnap("BatchSnapRename", "stale-batch-fb"))
+	b2, ok2, _ := sBatch.takeBatch()
+	if !ok2 || !b2.hasSnap || len(b2.snapRefs) != 1 {
+		t.Fatalf("expected batch.hasSnap with 1 fallback ref: ok=%v hasSnap=%v refs=%v", ok2, b2.hasSnap, b2.snapRefs)
+	}
+	sBatch.cancelWindowAnnouncements(1)
+	if !sBatch.processBatch(b2) {
+		t.Fatal("batch.snap processBatch failed")
+	}
+	if !reflectEqualStrings(batchSnapLog, []string{"name:BatchSnapRename"}) {
+		t.Fatalf("batch.snap cancel log = %v, want [name:BatchSnapRename]", batchSnapLog)
 	}
 }
 

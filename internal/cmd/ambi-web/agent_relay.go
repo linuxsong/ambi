@@ -20,12 +20,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	agentEventsPath  = "/__ambi/agent/events"
-	agentMessagePath = "/__ambi/agent/message"
-	agentTokenHeader = "X-Ambi-Agent-Token" //nolint:gosec // HTTP header name, not a credential.
+	agentEventsPath    = "/__ambi/agent/events"
+	agentMessagePath   = "/__ambi/agent/message"
+	agentTokenHeader   = "X-Ambi-Agent-Token" //nolint:gosec // HTTP header name, not a credential.
+	agentSessionHeader = "X-Ambi-Agent-Session"
 
 	maxAgentRelayClients       = 4
 	maxAgentRelayLineBytes     = 16 << 20
@@ -34,9 +36,17 @@ const (
 	maxAgentSSEQueueLen        = 256
 	maxAgentSSEQueueBytes      = 64 << 20
 	maxAgentClientQueueLen     = 128
-	maxAgentClientQueueBytes   = 64 << 20
+	maxAgentClientQueueBytes   = maxAgentRelayOutboundBytes
 
 	agentSSEHeartbeatInterval = 15 * time.Second
+)
+
+type enqueueStatus uint8
+
+const (
+	enqueueOK enqueueStatus = iota
+	enqueueClosing
+	enqueueOverflow
 )
 
 var (
@@ -51,8 +61,9 @@ type bundleAgentConfig struct {
 }
 
 type sseEvent struct {
-	name string
-	data string
+	name    string
+	session uint64
+	data    string
 }
 
 type ssePeer struct {
@@ -73,6 +84,10 @@ func newSSEPeer() *ssePeer {
 }
 
 func (p *ssePeer) enqueue(name, data string) bool {
+	return p.enqueueSession(name, 0, data)
+}
+
+func (p *ssePeer) enqueueSession(name string, session uint64, data string) bool {
 	size := len(data)
 	p.mu.Lock()
 	if p.closed || size > maxAgentSSEQueueBytes-p.queuedBytes {
@@ -84,7 +99,7 @@ func (p *ssePeer) enqueue(name, data string) bool {
 		return false
 	}
 	select {
-	case p.ch <- sseEvent{name: name, data: data}:
+	case p.ch <- sseEvent{name: name, session: session, data: data}:
 		p.queuedBytes += size
 		p.mu.Unlock()
 		return true
@@ -133,12 +148,13 @@ type relayClient struct {
 	conn      net.Conn
 	closeOnce sync.Once
 
-	mu          sync.Mutex
-	closed      bool
-	closing     bool
-	queuedBytes int
-	sendCh      chan []byte
-	done        chan struct{}
+	mu              sync.Mutex
+	closed          bool
+	closing         bool
+	closedByBrowser bool
+	queuedBytes     int
+	sendCh          chan []byte
+	done            chan struct{}
 }
 
 func newRelayClient(id uint64, conn net.Conn) *relayClient {
@@ -150,37 +166,47 @@ func newRelayClient(id uint64, conn net.Conn) *relayClient {
 	}
 }
 
+func relayPayloadSize(line []byte) int {
+	if len(line) == 0 {
+		return 0
+	}
+	if line[len(line)-1] == '\n' {
+		return len(line) - 1
+	}
+	return len(line)
+}
+
 func (c *relayClient) closeConn() {
 	c.closeOnce.Do(func() {
 		_ = c.conn.Close()
 	})
 }
 
-func (c *relayClient) enqueue(line []byte) bool {
-	size := len(line)
+func (c *relayClient) enqueue(line []byte) enqueueStatus {
+	size := relayPayloadSize(line)
 	c.mu.Lock()
 	if c.closed || c.closing {
 		c.mu.Unlock()
-		return false
+		return enqueueClosing
 	}
 	if size > maxAgentClientQueueBytes-c.queuedBytes {
 		c.closed = true
 		close(c.done)
 		c.mu.Unlock()
 		c.closeConn()
-		return false
+		return enqueueOverflow
 	}
 	select {
 	case c.sendCh <- line:
 		c.queuedBytes += size
 		c.mu.Unlock()
-		return true
+		return enqueueOK
 	default:
 		c.closed = true
 		close(c.done)
 		c.mu.Unlock()
 		c.closeConn()
-		return false
+		return enqueueOverflow
 	}
 }
 
@@ -188,6 +214,7 @@ func (c *relayClient) enqueue(line []byte) bool {
 // flush to the Unix peer before closing conn. Returns false if it had to force-close.
 func (c *relayClient) enqueueClose() bool {
 	c.mu.Lock()
+	c.closedByBrowser = true
 	if c.closed || c.closing {
 		c.mu.Unlock()
 		return true
@@ -206,7 +233,22 @@ func (c *relayClient) enqueueClose() bool {
 	}
 }
 
-func (c *relayClient) markDequeued(size int) {
+func (c *relayClient) isClosing() bool {
+	c.mu.Lock()
+	v := c.closing || c.closed
+	c.mu.Unlock()
+	return v
+}
+
+func (c *relayClient) wasClosedByBrowser() bool {
+	c.mu.Lock()
+	v := c.closedByBrowser
+	c.mu.Unlock()
+	return v
+}
+
+func (c *relayClient) markDequeued(line []byte) {
+	size := relayPayloadSize(line)
 	c.mu.Lock()
 	c.queuedBytes -= size
 	if c.queuedBytes < 0 {
@@ -335,8 +377,10 @@ func (r *agentRelay) detachClient(id uint64, target *relayClient, notifyBrowser 
 	r.mu.Unlock()
 
 	target.close()
-	if notifyBrowser && peer != nil {
-		peer.enqueue("agent_close", `{"session":`+strconv.FormatUint(id, 10)+`}`)
+	if notifyBrowser && !target.wasClosedByBrowser() && peer != nil {
+		if !peer.enqueue("agent_close", `{"session":`+strconv.FormatUint(id, 10)+`}`) {
+			r.detachBrowser(peer)
+		}
 	}
 }
 
@@ -347,7 +391,7 @@ func (r *agentRelay) deliverToClient(id uint64, line []byte) {
 	if c == nil {
 		return
 	}
-	if !c.enqueue(line) {
+	if c.enqueue(line) == enqueueOverflow {
 		r.detachClient(id, c, true)
 	}
 }
@@ -355,10 +399,9 @@ func (r *agentRelay) deliverToClient(id uint64, line []byte) {
 func (r *agentRelay) closeClient(id uint64) {
 	r.mu.Lock()
 	c := r.clients[id]
-	if c != nil {
-		delete(r.clients, id)
-	}
 	r.mu.Unlock()
+	// Keep c in r.clients until its pumps exit and detachClient removes it, so
+	// shutdown()/detachBrowser() still supervise closing clients and enforce the slot cap.
 	if c != nil {
 		_ = c.enqueueClose()
 	}
@@ -403,17 +446,21 @@ func (r *agentRelay) ServeSocket(ctx context.Context, ln net.Listener) {
 		return
 	}
 	r.listener = ln
+	// Register both goroutines before releasing r.mu so concurrent Close() cannot race wg.Wait().
+	r.wg.Add(2)
 	r.mu.Unlock()
 
-	r.wg.Go(func() {
+	go func() {
+		defer r.wg.Done()
 		select {
 		case <-ctx.Done():
 			r.shutdown()
 		case <-r.stopCh:
 		}
-	})
+	}()
 
-	r.wg.Go(func() {
+	go func() {
+		defer r.wg.Done()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -431,11 +478,21 @@ func (r *agentRelay) ServeSocket(ctx context.Context, ln net.Listener) {
 			}
 			r.startClientPumps(c, peer)
 		}
-	})
+	}()
 }
 
 func (r *agentRelay) startClientPumps(c *relayClient, peer *ssePeer) {
-	r.wg.Go(func() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		c.close()
+		return
+	}
+	r.wg.Add(2)
+	r.mu.Unlock()
+
+	go func() {
+		defer r.wg.Done()
 		defer c.close()
 		defer r.detachClient(c.id, c, true)
 		for {
@@ -446,37 +503,40 @@ func (r *agentRelay) startClientPumps(c *relayClient, peer *ssePeer) {
 				if line == nil {
 					return
 				}
-				c.markDequeued(len(line))
+				c.markDequeued(line)
 				if _, err := c.conn.Write(line); err != nil {
 					return
 				}
 			}
 		}
-	})
-	r.wg.Go(func() {
+	}()
+	go func() {
+		defer r.wg.Done()
+		defer c.close()
 		defer r.detachClient(c.id, c, true)
 		br := bufio.NewReaderSize(c.conn, 64*1024)
 		for {
 			line, err := readBoundedLine(br, maxAgentRelayLineBytes)
-			if err != nil {
+			if err != nil || c.isClosing() {
 				return
 			}
 			if len(line) == 0 {
 				continue
 			}
-			if !json.Valid(line) {
+			if !utf8ValidNoNewlines(line) || !json.Valid(line) {
 				return
 			}
-			evData, mErr := json.Marshal(struct {
-				Session uint64 `json:"session"`
-				Line    string `json:"line"`
-			}{Session: c.id, Line: string(line)})
-			if mErr != nil || !peer.enqueue("agent_line", string(evData)) {
-				r.detachBrowser(peer)
+			// Forward raw JSON via a two-data-line SSE event (1.0x size, zero re-escaping).
+			// Never detachBrowser here so one misbehaving or overflowing session does not kill siblings.
+			if !peer.enqueueSession("agent_line", c.id, string(line)) {
 				return
 			}
 		}
-	})
+	}()
+}
+
+func utf8ValidNoNewlines(line []byte) bool {
+	return !bytes.ContainsAny(line, "\r\n") && utf8.Valid(line)
 }
 
 func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
@@ -623,24 +683,28 @@ func (r *agentRelay) handleEvents(w http.ResponseWriter, req *http.Request) {
 	defer ticker.Stop()
 
 	for {
+		// Prioritize terminal signals ahead of queued events so agent_replaced fires immediately.
+		select {
+		case <-peer.replaced:
+			writeSSEReplaced(w, flusher)
+			return
+		case <-peer.done:
+			writeSSEReplacedIfSet(w, flusher, peer)
+			return
+		default:
+		}
 		select {
 		case <-req.Context().Done():
 			return
 		case <-peer.replaced:
-			_, _ = io.WriteString(w, "event: agent_replaced\ndata: {}\n\n")
-			flusher.Flush()
+			writeSSEReplaced(w, flusher)
 			return
 		case <-peer.done:
-			select {
-			case <-peer.replaced:
-				_, _ = io.WriteString(w, "event: agent_replaced\ndata: {}\n\n")
-				flusher.Flush()
-			default:
-			}
+			writeSSEReplacedIfSet(w, flusher, peer)
 			return
 		case ev := <-peer.ch:
 			peer.markDequeued(len(ev.data))
-			if _, err := io.WriteString(w, "event: "+ev.name+"\ndata: "+ev.data+"\n\n"); err != nil {
+			if err := writeSSEEvent(w, ev); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -650,6 +714,28 @@ func (r *agentRelay) handleEvents(w http.ResponseWriter, req *http.Request) {
 			}
 			flusher.Flush()
 		}
+	}
+}
+
+func writeSSEEvent(w io.Writer, ev sseEvent) error {
+	if ev.session != 0 {
+		_, err := io.WriteString(w, "event: "+ev.name+"\ndata: "+strconv.FormatUint(ev.session, 10)+"\ndata: "+ev.data+"\n\n")
+		return err
+	}
+	_, err := io.WriteString(w, "event: "+ev.name+"\ndata: "+ev.data+"\n\n")
+	return err
+}
+
+func writeSSEReplaced(w io.Writer, flusher http.Flusher) {
+	_, _ = io.WriteString(w, "event: agent_replaced\ndata: {}\n\n")
+	flusher.Flush()
+}
+
+func writeSSEReplacedIfSet(w io.Writer, flusher http.Flusher, peer *ssePeer) {
+	select {
+	case <-peer.replaced:
+		writeSSEReplaced(w, flusher)
+	default:
 	}
 }
 
@@ -685,52 +771,74 @@ func normalizeOutboundJSON(raw json.RawMessage) ([]byte, error) {
 	return line, nil
 }
 
+func (r *agentRelay) rejectPost(w http.ResponseWriter, status int, hdrSession, bodySession uint64) {
+	if hdrSession != 0 {
+		r.closeClient(hdrSession)
+	}
+	if bodySession != 0 && bodySession != hdrSession {
+		r.closeClient(bodySession)
+	}
+	http.Error(w, http.StatusText(status), status)
+}
+
+func parseAgentSessionHeader(raw string) (uint64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, true
+	}
+	id, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return id, true
+}
+
 func (r *agentRelay) handleMessage(w http.ResponseWriter, req *http.Request) {
 	if status := validateMessageAuth(req, r.token); status != 0 {
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	hdrSession, hdrOK := parseAgentSessionHeader(req.Header.Get(agentSessionHeader))
+	if !hdrOK {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
 	req.Body = http.MaxBytesReader(w, req.Body, maxAgentPostBodyBytes)
 	dec := json.NewDecoder(req.Body)
 	var msg agentPostMsg
 	if err := dec.Decode(&msg); err != nil {
+		status := http.StatusBadRequest
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-			return
+			status = http.StatusRequestEntityTooLarge
 		}
-		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		r.rejectPost(w, status, hdrSession, msg.Session)
 		return
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		if msg.Session != 0 {
-			r.closeClient(msg.Session)
-		}
-		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		r.rejectPost(w, http.StatusBadRequest, hdrSession, msg.Session)
 		return
 	}
-	if msg.Session == 0 {
-		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+	if msg.Session == 0 || (hdrSession != 0 && hdrSession != msg.Session) {
+		r.rejectPost(w, http.StatusBadRequest, hdrSession, msg.Session)
 		return
 	}
 	switch msg.Op {
 	case "line":
 		line, err := normalizeOutboundJSON(msg.Payload)
 		if err != nil {
-			r.closeClient(msg.Session)
 			status := http.StatusBadRequest
 			if errors.Is(err, errRelayLineTooLarge) {
 				status = http.StatusRequestEntityTooLarge
 			}
-			http.Error(w, http.StatusText(status), status)
+			r.rejectPost(w, status, hdrSession, msg.Session)
 			return
 		}
 		r.deliverToClient(msg.Session, line)
 	case "close":
 		r.closeClient(msg.Session)
 	default:
-		r.closeClient(msg.Session)
-		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		r.rejectPost(w, http.StatusBadRequest, hdrSession, msg.Session)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

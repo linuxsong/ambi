@@ -36,22 +36,13 @@ func (p *Platform) hasAgentHandler() bool {
 }
 
 func (p *Platform) bindAgentHandlerIfRunning() {
-	if p.state.Load() != platRunning || p.quitRequested.Load() {
-		return
-	}
-	if !p.agentHandlerBound.CompareAndSwap(false, true) {
-		return
-	}
 	p.mu.Lock()
-	var fn js.Func
-	hasFn := len(p.jsFuncs) > 4
-	if hasFn {
-		fn = p.jsFuncs[4]
+	if p.state.Load() == platRunning && !p.quitRequested.Load() && !p.agentHandlerBound && len(p.jsFuncs) > 4 {
+		p.agentHandlerBound = true
+		// worker.mjs setAgentHandler only stores the callback and schedules drain without re-entering Go.
+		p.callHostSafe("setAgentHandler", p.jsFuncs[4])
 	}
 	p.mu.Unlock()
-	if hasFn {
-		p.callHostSafe("setAgentHandler", fn)
-	}
 }
 
 func (p *Platform) sendAgentLine(connID uint64, line string) bool {

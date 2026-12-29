@@ -279,7 +279,9 @@ func (c *webAgentConn) drainOutboundLines(p []byte) ([]string, error) {
 				return nil, errAgentLineTooLarge
 			}
 			c.outBuf = append(c.outBuf, rem...)
-			if len(c.outBuf) > maxAgentOutboundBytes {
+			// Permit exactly maxAgentOutboundBytes+1 only when the trailing byte is '\r' awaiting '\n'.
+			if len(c.outBuf) > maxAgentOutboundBytes+1 ||
+				(len(c.outBuf) == maxAgentOutboundBytes+1 && c.outBuf[len(c.outBuf)-1] != '\r') {
 				return nil, errAgentLineTooLarge
 			}
 			break

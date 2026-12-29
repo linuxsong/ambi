@@ -98,7 +98,7 @@ type Platform struct {
 	clip              webClipboardState
 	files             webFileState
 	agent             webAgentState
-	agentHandlerBound atomic.Bool
+	agentHandlerBound bool
 	appHandler        platform.AppHandler
 }
 
@@ -306,7 +306,9 @@ func (p *Platform) installJSFuncs() {
 	onAgent := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSAgent(args)
 	})
+	p.mu.Lock()
 	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent}
+	p.mu.Unlock()
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
 
@@ -314,6 +316,7 @@ func (p *Platform) releaseJSFuncs() {
 	p.mu.Lock()
 	funcs := p.jsFuncs
 	p.jsFuncs = nil
+	p.agentHandlerBound = false
 	p.mu.Unlock()
 	for _, fn := range funcs {
 		fn.Release()

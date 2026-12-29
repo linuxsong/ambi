@@ -177,6 +177,21 @@ func TestPlatformAgentBridgeWasm(t *testing.T) {
 	if p.LiveJSFuncs() != 0 {
 		t.Fatalf("LiveJSFuncs after Run = %d, want 0", p.LiveJSFuncs())
 	}
+	// SetAgentSessionHandler while platRunning but before installJSFuncs must not consume agentHandlerBound.
+	earlyPlat := newWithHost(mah.obj)
+	earlyPlat.state.Store(platRunning)
+	earlyPlat.SetAgentSessionHandler(agentHandler)
+	earlyPlat.installJSFuncs()
+	earlyPlat.bindAgentHandlerIfRunning()
+	if !earlyPlat.agentHandlerBound || mah.onAgent.Type() != js.TypeFunction {
+		earlyPlat.releaseJSFuncs()
+		t.Fatal("expected late bindAgentHandlerIfRunning to succeed once jsFuncs installed")
+	}
+	earlyPlat.releaseJSFuncs()
+	if earlyPlat.agentHandlerBound {
+		t.Fatal("releaseJSFuncs must reset agentHandlerBound")
+	}
+
 	// agentOpen after shutdown closes immediately.
 	before := len(mah.closedIDs)
 	p.handleJSAgent([]js.Value{jsAgentMsg("agentOpen", 99, "")})

@@ -2522,7 +2522,13 @@ def start_server_with_agent(bin_path: Path, bundle_dir: Path, sock_path: Path) -
         stderr = proc.stderr.read() if proc.stderr else ""
         proc.kill()
         raise RuntimeError(f"ambi-web serve -agent failed: {url_line!r} {sock_line!r} stderr={stderr!r}")
-    return proc, url_line.split("=", 1)[1], sock_line.split("=", 1)[1]
+    raw_sock = sock_line.split("=", 1)[1]
+    parsed_sock = json.loads(raw_sock) if raw_sock.startswith('"') else raw_sock
+    if not isinstance(parsed_sock, str) or not parsed_sock or not Path(parsed_sock).exists():
+        proc.kill()
+        raise RuntimeError(f"ambi-web reported invalid agent socket path: {raw_sock!r}")
+    os.stat(parsed_sock)
+    return proc, url_line.split("=", 1)[1], parsed_sock
 
 
 def _http_post_raw(port: int, path: str, body: bytes = b"{}", headers: dict[str, str] | None = None) -> int:
@@ -2594,15 +2600,31 @@ def _dispatch_page_transition(page, event_name: str, persisted: bool) -> None:
     )
 
 
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, prod_dir: Path) -> None:
     """Verify ADR-084 stage 4B-1 (D2933) across browsers: prod 404/undefined, __ambiAgent, Unix+SSE+POST, BFCache."""
-    prod_proc, prod_url = start_server_with_mode(bin_path, prod_dir, "prod")
-    prod_port = urlparse(prod_url).port
-    assert prod_port is not None
-    short_sock_dir = Path(tempfile.mkdtemp(prefix="amb-ag-", dir="/tmp"))
-    sock_path = short_sock_dir / "a.sock"
-    dev_proc, dev_url, _ = start_server_with_agent(bin_path, dev_dir, sock_path)
+    prod_proc: subprocess.Popen | None = None
+    dev_proc: subprocess.Popen | None = None
+    short_sock_dir: Path | None = None
     try:
+        prod_proc, prod_url = start_server_with_mode(bin_path, prod_dir, "prod")
+        prod_port = urlparse(prod_url).port
+        assert prod_port is not None
+        short_sock_dir = Path(tempfile.mkdtemp(prefix="amb-ag-", dir="/tmp"))
+        sock_path = short_sock_dir / "a.sock"
+        dev_proc, dev_url, reported_sock = start_server_with_agent(bin_path, dev_dir, sock_path)
+        assert Path(reported_sock) == sock_path, (reported_sock, str(sock_path))
+
         # ModeProd hard-rejects agent endpoints.
         st_ev, _ = _http_get_raw(prod_port, "/__ambi/agent/events")
         st_msg = _http_post_raw(prod_port, "/__ambi/agent/message")
@@ -2640,6 +2662,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                         if (!a || !Object.isFrozen(a)) {
                           throw new Error("missing or unfrozen window.__ambiAgent");
                         }
+                        const ltBefore = window.__longTasks || 0;
                         const h = await a.hello();
                         const w = await a.windows();
                         const act = await a.act({ echo: "act-ok" });
@@ -2657,12 +2680,13 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                         try { await a.call("no_such_method"); } catch (e) { missingCode = e && e.code || ""; }
                         const big = "Q".repeat(bigLen);
                         const bigRes = await a.observe({ echo: big });
+                        const ltAfter = window.__longTasks || 0;
                         return {
                           h, w, act, inv, wt, sc, slow, fast, order,
                           badCode, missingCode,
                           bigLen: bigRes.len,
                           bigMatch: bigRes.echo === big,
-                          longTasks: window.__longTasks || 0,
+                          longTaskDelta: ltAfter - ltBefore,
                           supportsLongTask: Boolean(window.__supportsLongTask),
                         };
                     }""",
@@ -2677,7 +2701,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 assert res["badCode"] == "bad_request" and res["missingCode"] == "not_found", res
                 assert res["bigLen"] == big_len and res["bigMatch"] is True, res
                 if res["supportsLongTask"]:
-                    assert res["longTasks"] == 0, f"[4B1:{b_name}] longTasks={res['longTasks']}"
+                    assert res["longTaskDelta"] == 0, f"[4B1:{b_name}] longTaskDelta={res['longTaskDelta']}"
 
                 # 3. Host Unix socket -> ambi-web SSE+POST relay -> real browser Worker/Wasm.
                 big_sock = "R" * big_len
@@ -2695,13 +2719,25 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 assert resp_ids.index(3) < resp_ids.index(2), f"[4B1:{b_name}] unexpected unix order: {resp_ids}"
                 assert by_id[4]["result"]["len"] == big_len and by_id[4]["result"]["echo"] == big_sock
 
-                # 4. BFCache suspend closes SSE & rejects unix client; pageshow reconnects cleanly.
-                _dispatch_page_transition(page, "pagehide", True)
-                _wait_agent_phase(page, "suspended")
-                _unix_expect_disconnect(sock_path)
+                # 4. Keep an active Unix session open across pagehide; confirm EOF on that live socket, then reconnect.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as live_sock:
+                    live_sock.settimeout(5.0)
+                    live_sock.connect(str(sock_path))
+                    live_sock.sendall((json.dumps({"id": 5, "method": "hello"}) + "\n").encode("utf-8"))
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = live_sock.recv(4096)
+                        assert chunk, "live unix socket closed before hello reply"
+                        buf += chunk
+                    hello_reply = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                    assert hello_reply["result"]["protocol"] == "ambi.agent/2", hello_reply
+                    _dispatch_page_transition(page, "pagehide", True)
+                    _wait_agent_phase(page, "suspended")
+                    eof_chunk = live_sock.recv(128)
+                    assert eof_chunk == b"", f"expected EOF on live unix socket after pagehide, got {eof_chunk!r}"
                 _dispatch_page_transition(page, "pageshow", True)
                 _wait_agent_phase(page, "open")
-                reconn = _unix_json_roundtrip(sock_path, [{"id": 5, "method": "hello"}])
+                reconn = _unix_json_roundtrip(sock_path, [{"id": 6, "method": "hello"}])
                 assert reconn[0]["result"]["protocol"] == "ambi.agent/2", reconn
 
                 # Clean exit verifies LiveJSFuncs() == 0.
@@ -2714,7 +2750,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 ctx.close()
                 print(
                     f"SESSION_I_4B1_PASS browser={b_name} prod_undefined=true relay_big_bytes={big_len} "
-                    f"out_of_order=ok bfcache_reconnect=ok long_tasks={res['longTasks']} (supported={res['supportsLongTask']})",
+                    f"out_of_order=ok bfcache_reconnect=ok long_task_delta={res['longTaskDelta']} (supported={res['supportsLongTask']})",
                     flush=True,
                 )
             finally:
@@ -2733,17 +2769,17 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                     ff_env = dict(os.environ)
                     ff_env["MOZ_APP_DATA"] = str(ff_app)
                     ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    check_browser("firefox", lambda: p.firefox.launch(headless=True, env=ff_env))
+                    ff_kwargs = {"headless": True, "env": ff_env}
+                    if ALLOW_SOFTWARE_GPU and sys.platform != "darwin":
+                        ff_kwargs["firefox_user_prefs"] = {"webgl.force-enabled": True}
+                    check_browser("firefox", lambda: p.firefox.launch(**ff_kwargs))
                 if "webkit" in selected:
                     check_browser("webkit", lambda: p.webkit.launch(headless=True))
     finally:
-        for sp in (prod_proc, dev_proc):
-            sp.terminate()
-            try:
-                sp.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                sp.kill()
-        shutil.rmtree(short_sock_dir, ignore_errors=True)
+        _stop_proc(prod_proc)
+        _stop_proc(dev_proc)
+        if short_sock_dir is not None:
+            shutil.rmtree(short_sock_dir, ignore_errors=True)
 
 
 def _default_workers(cap: int) -> int:

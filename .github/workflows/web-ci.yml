@@ -86,7 +86,7 @@ jobs:
         if: steps.filter.outputs.run == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri
           python3 -m pip install playwright==1.60.0
           python3 -m playwright install --with-deps chromium firefox webkit
       - name: Run Playwright cross-browser smoke matrix

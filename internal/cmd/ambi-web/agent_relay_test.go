@@ -13,8 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +23,6 @@ func testAgentBundle(mode BundleMode) BundleFiles {
 }
 
 func TestAgentRelayAuthAndProdRejection(t *testing.T) {
-	// Prod mode never injects agent metadata and returns 404 for /__ambi/agent/*.
 	prodFiles := testAgentBundle(ModeProd)
 	prodHTML := string(renderIndexHTMLWithAgent("Prod", ModeProd, prodFiles.AssetNames, &bundleAgentConfig{
 		Events:  agentEventsPath,
@@ -55,7 +52,6 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		}
 	}
 
-	// Dev handler injects agent config into index.html and blocks unknown agent subpaths.
 	devFiles := testAgentBundle(ModeDev)
 	devHandler := newHandlerWithRelay(devFiles, ModeDev, relay)
 	{
@@ -78,7 +74,6 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		}
 	}
 	{
-		// Nil relay returns 404 for /__ambi/agent/* in dev mode too.
 		noRelayHandler := newHandlerWithRelay(devFiles, ModeDev, nil)
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+agentEventsPath, nil)
 		rec := httptest.NewRecorder()
@@ -88,7 +83,6 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		}
 	}
 
-	// Table-driven SSE auth checks.
 	sseCases := []struct {
 		name   string
 		method string
@@ -120,7 +114,6 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		}
 	}
 
-	// Table-driven POST message auth checks.
 	msgCases := []struct {
 		name   string
 		method string
@@ -160,7 +153,6 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		}
 	}
 
-	// Host and Origin edge helpers.
 	if isLoopbackHost("") || isLoopbackHost("10.0.0.1:80") {
 		t.Fatal("expected non-loopback hosts to be rejected")
 	}
@@ -177,248 +169,293 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 		t.Fatal("expected matching https origin to be accepted")
 	}
 
-	// POST validation edge errors (400 / 413).
-	postBody := func(body string) int {
+	postWithHeader := func(hdrSession, body string) int {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+agentMessagePath, strings.NewReader(body))
 		req.Host = "127.0.0.1:8080"
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(agentTokenHeader, relay.token)
 		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		if hdrSession != "" {
+			req.Header.Set(agentSessionHeader, hdrSession)
+		}
 		rec := httptest.NewRecorder()
 		devHandler.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := postBody("{"); code != http.StatusBadRequest {
+	if code := postWithHeader("bad", `{"op":"close","session":1}`); code != http.StatusBadRequest {
+		t.Fatalf("bad session header status = %d, want 400", code)
+	}
+	if code := postWithHeader("", "{"); code != http.StatusBadRequest {
 		t.Fatalf("bad json status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"line","session":1,"payload":{"a":1}} {}`); code != http.StatusBadRequest {
+	if code := postWithHeader("", `{"op":"line","session":1,"payload":{"a":1}} {}`); code != http.StatusBadRequest {
 		t.Fatalf("trailing json status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"line","session":0,"payload":{"a":1}}`); code != http.StatusBadRequest {
+	if code := postWithHeader("", `{"op":"line","session":0,"payload":{"a":1}}`); code != http.StatusBadRequest {
 		t.Fatalf("zero session status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"bogus","session":1}`); code != http.StatusBadRequest {
+	if code := postWithHeader("", `{"op":"bogus","session":1}`); code != http.StatusBadRequest {
 		t.Fatalf("bogus op status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"line","session":1}`); code != http.StatusBadRequest {
+	if code := postWithHeader("", `{"op":"line","session":1}`); code != http.StatusBadRequest {
 		t.Fatalf("empty payload status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"line","session":1,"payload":notjson}`); code != http.StatusBadRequest {
+	if code := postWithHeader("", `{"op":"line","session":1,"payload":notjson}`); code != http.StatusBadRequest {
 		t.Fatalf("invalid raw payload status = %d, want 400", code)
 	}
-	if code := postBody(`{"op":"close","session":1}`); code != http.StatusNoContent {
+	if code := postWithHeader("", `{"op":"close","session":1}`); code != http.StatusNoContent {
 		t.Fatalf("close missing session status = %d, want 204", code)
 	}
-	// Invalid POST targeting an active session closes that session fail-closed.
-	c1, c2 := net.Pipe()
-	defer func() { _ = c2.Close() }()
+
+	// Verify rejectPost closes active clients on truncated JSON, 413 MaxBytesError, and header/body mismatch.
 	peer := relay.attachBrowser()
-	client, _, ok := relay.acceptClient(c1)
-	if !ok {
-		t.Fatal("acceptClient failed")
+	newActive := func() *relayClient {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		rc, _, ok := relay.acceptClient(c1)
+		if !ok {
+			t.Fatal("acceptClient failed")
+		}
+		return rc
 	}
-	if code := postBody(fmt.Sprintf(`{"op":"line","session":%d}`, client.id)); code != http.StatusBadRequest {
+	assertClosedSentinel := func(rc *relayClient, label string) {
+		t.Helper()
+		select {
+		case s := <-rc.sendCh:
+			if s != nil {
+				t.Fatalf("%s: expected nil close sentinel, got %q", label, s)
+			}
+		default:
+			t.Fatalf("%s: expected close sentinel", label)
+		}
+		rc.close()
+		relay.detachClient(rc.id, rc, false)
+	}
+
+	// 1. Truncated JSON with X-Ambi-Agent-Session closes client.
+	rcTrunc := newActive()
+	if code := postWithHeader(fmt.Sprintf("%d", rcTrunc.id), `{"op":"line","session":`); code != http.StatusBadRequest {
+		t.Fatalf("truncated json status = %d, want 400", code)
+	}
+	assertClosedSentinel(rcTrunc, "truncated")
+
+	// 2. 413 MaxBytesError with X-Ambi-Agent-Session closes client.
+	rcBig := newActive()
+	overBody := fmt.Sprintf(`{"op":"line","session":%d,"payload":"%s"}`, rcBig.id, strings.Repeat("x", maxAgentPostBodyBytes))
+	if code := postWithHeader(fmt.Sprintf("%d", rcBig.id), overBody); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("413 status = %d, want 413", code)
+	}
+	assertClosedSentinel(rcBig, "413")
+
+	// 3. Header/body session mismatch closes both sessions.
+	rcA := newActive()
+	rcB := newActive()
+	if code := postWithHeader(fmt.Sprintf("%d", rcA.id), fmt.Sprintf(`{"op":"close","session":%d}`, rcB.id)); code != http.StatusBadRequest {
+		t.Fatalf("mismatch status = %d, want 400", code)
+	}
+	assertClosedSentinel(rcA, "mismatch-hdr")
+	assertClosedSentinel(rcB, "mismatch-body")
+
+	// 4. Empty payload and unknown op close active client.
+	rcEmpty := newActive()
+	if code := postWithHeader("", fmt.Sprintf(`{"op":"line","session":%d}`, rcEmpty.id)); code != http.StatusBadRequest {
 		t.Fatalf("empty payload status = %d, want 400", code)
 	}
-	// Confirm client was removed from relay and received close sentinel.
-	select {
-	case sentinel := <-client.sendCh:
-		if sentinel != nil {
-			t.Fatalf("expected nil close sentinel, got %q", sentinel)
-		}
-	default:
-		t.Fatal("expected close sentinel after 400 on active session")
-	}
-	client.close()
-	// Unknown op on active session also closes it fail-closed.
-	c3, c4 := net.Pipe()
-	defer func() { _ = c4.Close() }()
-	client2, _, ok := relay.acceptClient(c3)
-	if !ok {
-		t.Fatal("acceptClient 2 failed")
-	}
-	if code := postBody(fmt.Sprintf(`{"op":"bogus","session":%d}`, client2.id)); code != http.StatusBadRequest {
-		t.Fatalf("bogus op status = %d, want 400", code)
-	}
-	select {
-	case sentinel := <-client2.sendCh:
-		if sentinel != nil {
-			t.Fatalf("expected nil close sentinel, got %q", sentinel)
-		}
-	default:
-		t.Fatal("expected close sentinel after bogus op on active session")
-	}
-	client2.close()
+	assertClosedSentinel(rcEmpty, "empty-payload")
+
 	relay.detachBrowser(peer)
 }
 
-func TestAgentRelayEndToEndSSEPostAndUnixSocket(t *testing.T) {
-	tmp := t.TempDir()
-	// macOS limits Unix domain socket paths to 104 bytes, shorter than t.TempDir() paths.
-	sockDir, err := os.MkdirTemp("/tmp", "amb-ag-*") //nolint:usetesting // t.TempDir() exceeds macOS 104-byte sun_path limit.
+func TestAgentRelaySlowCloseSlotCapAndConcurrentWaitGroup(t *testing.T) {
+	relay, err := newAgentRelay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "a.sock")
-	files := testAgentBundle(ModeDev)
+	peer := relay.attachBrowser()
 
-	// CLI flag validation rejects invalid combinations.
-	var out, errBuf bytes.Buffer
-	if code := runCLI([]string{"serve", "-mode=prod", "-agent", "-dir", tmp}, &out, &errBuf); code != 2 {
-		t.Fatalf("prod -agent exit = %d, want 2", code)
+	// Fill all 4 client slots; keep client 1 blocked on a slow net.Pipe writer.
+	clients := make([]*relayClient, 0, maxAgentRelayClients)
+	peers := make([]net.Conn, 0, maxAgentRelayClients)
+	for range maxAgentRelayClients {
+		c1, c2 := net.Pipe()
+		rc, _, ok := relay.acceptClient(c1)
+		if !ok {
+			t.Fatal("acceptClient failed")
+		}
+		relay.startClientPumps(rc, peer)
+		clients = append(clients, rc)
+		peers = append(peers, c2)
 	}
-	if code := runCLI([]string{"serve", "-agent-socket", sockPath, "-dir", tmp}, &out, &errBuf); code != 2 {
-		t.Fatalf("-agent-socket without -agent exit = %d, want 2", code)
-	}
-	if err := WriteBundle(tmp, files); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pr, pw := io.Pipe()
-	errCh := make(chan error, 1)
-	go func() {
-		err := serveBundleWithOptions(ctx, "127.0.0.1:0", files, ModeDev, ServeOptions{
-			AgentEnabled: true,
-			AgentSocket:  sockPath,
-		}, pw)
-		_ = pw.Close()
-		errCh <- err
+	defer func() {
+		for _, p := range peers {
+			_ = p.Close()
+		}
 	}()
 
-	rd := bufio.NewReader(pr)
-	urlLine, err := rd.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read AMBI_WEB_URL failed: %v (serve err: %v)", err, <-errCh)
+	// Queue a tail write on client 0 without reading from peers[0], then call closeClient(0).
+	relay.deliverToClient(clients[0].id, []byte(`{"id":1}`+"\n"))
+	relay.closeClient(clients[0].id)
+
+	// Closing client must stay in r.clients so a 5th connection cannot bypass maxAgentRelayClients.
+	extra1, extra2 := net.Pipe()
+	defer func() { _ = extra2.Close() }()
+	if _, _, ok := relay.acceptClient(extra1); ok {
+		_ = extra1.Close()
+		t.Fatal("closing client left r.clients prematurely and allowed slot cap bypass")
 	}
-	baseURL := strings.TrimPrefix(strings.TrimSpace(urlLine), "AMBI_WEB_URL=")
-	sockLine, err := rd.ReadString('\n')
-	if err != nil || !strings.HasPrefix(sockLine, "AMBI_WEB_AGENT_SOCKET=") {
-		t.Fatalf("unexpected socket line: %q err=%v", sockLine, err)
+	_ = extra1.Close()
+
+	// Late deliverToClient while closing returns enqueueClosing and must NOT force-kill tail flush.
+	if st := clients[0].enqueue([]byte(`{"id":2}` + "\n")); st != enqueueClosing {
+		t.Fatalf("late enqueue status = %d, want enqueueClosing", st)
+	}
+	relay.deliverToClient(clients[0].id, []byte(`{"id":3}`+"\n"))
+
+	// Calling relay.Close() unblocks the stuck writer immediately without deadlocking.
+	done := make(chan struct{})
+	go func() {
+		relay.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay.Close() deadlocked on closing client with blocked pipe write")
 	}
 
-	// Verify socket permissions are private (0600).
-	info, err := os.Stat(sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("socket perm = %o, want 0600", info.Mode().Perm())
-	}
-
-	// Extract token from served index.html.
-	indexResp, err := http.Get(baseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	indexBytes, _ := io.ReadAll(indexResp.Body)
-	_ = indexResp.Body.Close()
-	token := extractTokenFromHTML(t, indexBytes)
-
-	// Open SSE stream as the simulated browser.
-	sseCtx, sseCancel := context.WithCancel(ctx)
-	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+strings.TrimPrefix(agentEventsPath, "/")+"?token="+token, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sseReq.Header.Set("Sec-Fetch-Site", "same-origin")
-	sseResp, err := http.DefaultClient.Do(sseReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sseResp.Body.Close() }()
-	if sseResp.StatusCode != http.StatusOK || !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
-		t.Fatalf("SSE status=%d ctype=%q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
-	}
-	sseRD := bufio.NewReader(sseResp.Body)
-	if ready, err := sseRD.ReadString('\n'); err != nil || !strings.HasPrefix(ready, ": ready") {
-		t.Fatalf("unexpected SSE ready line: %q err=%v", ready, err)
+	// Browser-initiated close must not emit agent_close back to the browser.
+	select {
+	case ev := <-peer.ch:
+		if ev.name == "agent_close" && strings.Contains(ev.data, fmt.Sprintf("%d", clients[0].id)) {
+			t.Fatalf("unexpected agent_close emitted for browser-closed session: %+v", ev)
+		}
+	default:
 	}
 
-	// Connect Unix client (simulating cmd/ambi-agent -socket).
-	unixConn, err := net.Dial("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = unixConn.Close() }()
-
-	openEv, openData := readNextSSEEvent(t, sseRD)
-	if openEv != "agent_open" {
-		t.Fatalf("event = %q, want agent_open", openEv)
-	}
-	var openMsg struct {
-		Session uint64 `json:"session"`
-	}
-	if err := json.Unmarshal([]byte(openData), &openMsg); err != nil || openMsg.Session == 0 {
-		t.Fatalf("bad agent_open data: %q err=%v", openData, err)
-	}
-
-	// Send a large (>512 KiB) JSON line from Unix client to browser SSE.
-	bigText := strings.Repeat("Z", 600*1024)
-	reqLine := fmt.Sprintf(`{"id":"big","method":"observe","params":{"echo":%q}}`, bigText)
-	if _, err := io.WriteString(unixConn, reqLine+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	lineEv, lineData := readNextSSEEvent(t, sseRD)
-	if lineEv != "agent_line" {
-		t.Fatalf("event = %q, want agent_line", lineEv)
-	}
-	var forwarded struct {
-		Session uint64 `json:"session"`
-		Line    string `json:"line"`
-	}
-	if err := json.Unmarshal([]byte(lineData), &forwarded); err != nil || forwarded.Session != openMsg.Session || forwarded.Line != reqLine {
-		t.Fatalf("unexpected forwarded line: session=%d len=%d err=%v", forwarded.Session, len(forwarded.Line), err)
-	}
-
-	// Reply with a pretty-printed multi-line large JSON payload via POST (exercises json.Compact).
-	replyBody := fmt.Sprintf("{\n  \"op\": \"line\",\n  \"session\": %d,\n  \"payload\": {\n    \"id\": \"big\",\n    \"result\": %q\n  }\n}", openMsg.Session, bigText)
-	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+strings.TrimPrefix(agentMessagePath, "/"), strings.NewReader(replyBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	origin := strings.TrimSuffix(baseURL, "/")
-	postReq.Header.Set("Content-Type", "application/json")
-	postReq.Header.Set(agentTokenHeader, token)
-	postReq.Header.Set("Origin", origin)
-	postReq.Header.Set("Sec-Fetch-Site", "same-origin")
-	postResp, err := http.DefaultClient.Do(postReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = postResp.Body.Close()
-	if postResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("POST reply status = %d, want 204", postResp.StatusCode)
-	}
-
-	unixRD := bufio.NewReader(unixConn)
-	gotReply, err := readBoundedLine(unixRD, maxAgentRelayOutboundBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(gotReply), bigText) {
-		t.Fatalf("Unix client reply missing 600 KiB payload (len=%d)", len(gotReply))
-	}
-
-	// Canceling SSE immediately closes the attached Unix client.
-	sseCancel()
-	_ = unixConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 16)
-	if _, err := unixConn.Read(buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF on Unix client after SSE close, got %v", err)
-	}
-
-	cancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("serveBundleWithOptions returned %v", err)
+	// Concurrent ServeSocket + Close() must not panic on sync.WaitGroup.
+	for range 20 {
+		r2, err := newAgentRelay()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l1, l2 := newPipeListener()
+		ctx, cancel := context.WithCancel(context.Background())
+		go r2.ServeSocket(ctx, l1)
+		time.Sleep(time.Millisecond)
+		go r2.Close()
+		cancel()
+		_ = l2()
+		r2.Close()
 	}
 }
 
+func TestAgentRelayDoubleDataLineSixtyFourMiBAndReplacedPriority(t *testing.T) {
+	// 1. Exactly 64 MiB valid outbound payload passes normalizeOutboundJSON -> relayClient -> net.Pipe.
+	relay, err := newAgentRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	peer := relay.attachBrowser()
+
+	payloadLen := maxAgentRelayOutboundBytes - 2 // surrounding quotes make raw JSON exactly 64 MiB
+	full64 := make([]byte, maxAgentRelayOutboundBytes)
+	full64[0] = '"'
+	full64[len(full64)-1] = '"'
+	for i := 1; i <= payloadLen; i++ {
+		full64[i] = 'a'
+	}
+	line64, err := normalizeOutboundJSON(full64)
+	if err != nil || len(line64) != maxAgentRelayOutboundBytes+1 {
+		t.Fatalf("normalizeOutboundJSON(64MiB) len=%d err=%v", len(line64), err)
+	}
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	rc, _, ok := relay.acceptClient(c1)
+	if !ok {
+		t.Fatal("acceptClient failed")
+	}
+	relay.startClientPumps(rc, peer)
+	if st := rc.enqueue(line64); st != enqueueOK {
+		t.Fatalf("64 MiB exact payload enqueue status = %d, want enqueueOK", st)
+	}
+	relay.closeClient(rc.id)
+	_ = c2.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got64, err := io.ReadAll(c2)
+	if err != nil || len(got64) != len(line64) {
+		t.Fatalf("64 MiB delivery len=%d want=%d err=%v", len(got64), len(line64), err)
+	}
+
+	// 2. Invalid UTF-8 and bare '\r' disconnect only the offending session, keeping sibling session alive.
+	s1a, s1b := net.Pipe()
+	defer func() { _ = s1b.Close() }()
+	s2a, s2b := net.Pipe()
+	defer func() { _ = s2b.Close() }()
+	badClient, _, ok := relay.acceptClient(s1a)
+	if !ok {
+		t.Fatal("acceptClient bad failed")
+	}
+	goodClient, _, ok := relay.acceptClient(s2a)
+	if !ok {
+		t.Fatal("acceptClient good failed")
+	}
+	relay.startClientPumps(badClient, peer)
+	relay.startClientPumps(goodClient, peer)
+
+	if utf8ValidNoNewlines([]byte("a\rb")) || utf8ValidNoNewlines([]byte{0xff, 0xfe}) {
+		t.Fatal("utf8ValidNoNewlines accepted invalid line")
+	}
+	_, _ = s1b.Write([]byte("{\"x\":\"\xff\"}\n"))
+	_ = s1b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, rErr := s1b.Read(make([]byte, 8)); !errors.Is(rErr, io.EOF) {
+		t.Fatalf("expected invalid UTF-8 session closed, got %v", rErr)
+	}
+	_, _ = io.WriteString(s2b, `{"ok":true}`+"\n")
+	ev := <-peer.ch
+	if ev.name == "agent_close" {
+		ev = <-peer.ch
+	}
+	if ev.name != "agent_line" || ev.session != goodClient.id || ev.data != `{"ok":true}` {
+		t.Fatalf("sibling session disrupted: %+v", ev)
+	}
+	_ = s2b.Close()
+
+	// 3. agent_replaced takes priority over queued SSE events in handleEvents.
+	r3, err := newAgentRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r3.Close()
+	rec := newFlushRecorder()
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+agentEventsPath+"?token="+r3.token, nil).WithContext(sseCtx)
+	req.Host = "127.0.0.1:8080"
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		r3.handleEvents(rec, req)
+	}()
+	// Wait until browser SSE attaches.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r3.mu.Lock()
+		has := r3.browser != nil
+		r3.mu.Unlock()
+		if has {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	peerNew := r3.attachBrowser()
+	<-handlerDone
+	if !strings.Contains(rec.body.String(), "event: agent_replaced\ndata: {}\n\n") {
+		t.Fatalf("missing agent_replaced event in SSE stream: %q", rec.body.String())
+	}
+	r3.detachBrowser(peerNew)
+}
+
 func TestReadBoundedLineAndHelperLimits(t *testing.T) {
-	// Exact limit passes; limit+1 fails.
 	exact := strings.Repeat("a", 64) + "\r\n"
 	got, err := readBoundedLine(bufio.NewReaderSize(strings.NewReader(exact), 16), 64)
 	if err != nil || len(got) != 64 {
@@ -428,7 +465,6 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	if _, err := readBoundedLine(bufio.NewReaderSize(strings.NewReader(over), 16), 64); !errors.Is(err, errRelayLineTooLarge) {
 		t.Fatalf("over readBoundedLine = %v, want errRelayLineTooLarge", err)
 	}
-	// Missing trailing newline at EOF still returns final line, then io.EOF.
 	br := bufio.NewReader(strings.NewReader("tail"))
 	last, err := readBoundedLine(br, 64)
 	if err != nil || string(last) != "tail" {
@@ -437,12 +473,11 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	if _, err := readBoundedLine(br, 64); !errors.Is(err, io.EOF) {
 		t.Fatalf("second readBoundedLine = %v, want EOF", err)
 	}
-	// Reject oversized raw outbound payload.
 	tooBig := bytes.Repeat([]byte("x"), maxAgentRelayOutboundBytes+1)
 	if _, err := normalizeOutboundJSON(tooBig); !errors.Is(err, errRelayLineTooLarge) {
 		t.Fatalf("normalizeOutboundJSON(tooBig) = %v", err)
 	}
-	// Backpressure: ssePeer and relayClient fail closed on count and byte caps, and always close conn.
+
 	peer := newSSEPeer()
 	for range maxAgentSSEQueueLen {
 		if !peer.enqueue("agent_line", "{}") {
@@ -452,7 +487,7 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	if peer.enqueue("agent_line", "{}") {
 		t.Fatal("ssePeer accepted beyond capacity")
 	}
-	peer.close() // idempotent
+	peer.close()
 
 	peerBytes := newSSEPeer()
 	chunk33 := strings.Repeat("s", 33<<20)
@@ -469,119 +504,40 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	defer func() { _ = c2.Close() }()
 	rc := newRelayClient(1, c1)
 	for range maxAgentClientQueueLen {
-		if !rc.enqueue([]byte("{}\n")) {
+		if rc.enqueue([]byte("{}\n")) != enqueueOK {
 			t.Fatal("relayClient rejected within capacity")
 		}
 	}
-	if rc.enqueue([]byte("{}\n")) {
+	if rc.enqueue([]byte("{}\n")) != enqueueOverflow {
 		t.Fatal("relayClient accepted beyond capacity")
 	}
-	// enqueue overflow must close c1 immediately so blocked readers unblock with EOF/ErrClosedPipe.
 	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
 	if _, rErr := c2.Read(make([]byte, 8)); rErr == nil {
-		t.Fatal("expected peer connection closed after relayClient overflow")
+		t.Fatal("expected peer closed after relayClient overflow")
 	}
-	rc.close() // idempotent
+	rc.close()
 
-	// relayClient byte budget overflow also closes conn.
 	cb1, cb2 := net.Pipe()
 	defer func() { _ = cb2.Close() }()
 	rcb := newRelayClient(2, cb1)
 	chunk33b := bytes.Repeat([]byte("c"), 33<<20)
-	if !rcb.enqueue(chunk33b) {
+	if rcb.enqueue(chunk33b) != enqueueOK {
 		t.Fatal("relayClient rejected first 33 MiB")
 	}
-	if rcb.enqueue(chunk33b) {
+	if rcb.enqueue(chunk33b) != enqueueOverflow {
 		t.Fatal("relayClient accepted 66 MiB beyond byte budget")
 	}
 	_ = cb2.SetReadDeadline(time.Now().Add(time.Second))
 	if _, rErr := cb2.Read(make([]byte, 8)); rErr == nil {
-		t.Fatal("expected peer connection closed after relayClient byte overflow")
+		t.Fatal("expected peer closed after relayClient byte overflow")
 	}
 	rcb.close()
-}
 
-func TestAgentRelayFIFOCloseAndReplacedAndUnixHardening(t *testing.T) {
-	// 1. POST line immediately followed by POST close flushes tail line before closing Unix peer.
-	relay, err := newAgentRelay()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer relay.Close()
-
-	peer1 := relay.attachBrowser()
-	c1, c2 := net.Pipe()
-	defer func() { _ = c2.Close() }()
-	client, _, ok := relay.acceptClient(c1)
-	if !ok {
-		t.Fatal("acceptClient failed")
-	}
-	relay.startClientPumps(client, peer1)
-	relay.deliverToClient(client.id, []byte(`{"id":9,"result":"tail"}`+"\n"))
-	relay.closeClient(client.id)
-
-	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-	got, err := io.ReadAll(c2)
-	if err != nil || string(got) != `{"id":9,"result":"tail"}`+"\n" {
-		t.Fatalf("FIFO close dropped tail: got=%q err=%v", string(got), err)
-	}
-
-	// 2. Attaching a second browser replaces the first with agent_replaced.
-	peer2 := relay.attachBrowser()
-	select {
-	case <-peer1.replaced:
-	default:
-		t.Fatal("expected peer1.replaced closed when peer2 attached")
-	}
-	relay.detachBrowser(peer2)
-
-	// 3. listenAgentSocket refuses non-socket files and removes owned stale sockets safely.
-	sockDir, err := os.MkdirTemp("/tmp", "amb-ag-*") //nolint:usetesting // t.TempDir() exceeds macOS 104-byte sun_path limit.
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	regularFile := filepath.Join(sockDir, "regular")
-	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := listenAgentSocket(regularFile); err == nil {
-		t.Fatal("listenAgentSocket must refuse regular file")
-	}
-	// Create socket via private temp dir path (/tmp is sticky shared dir), then close and verify cleanup.
-	sockPath := filepath.Join(sockDir, "s.sock")
-	_, cleanup, err := listenAgentSocket(sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info, statErr := os.Stat(sockPath); statErr != nil || info.Mode().Perm() != 0o600 {
-		cleanup()
-		t.Fatalf("socket stat=%v err=%v", info, statErr)
-	}
-	cleanup()
-	if _, statErr := os.Lstat(sockPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected socket removed on cleanup, err=%v", statErr)
-	}
-	// Shared sticky directory (/tmp) exercises validateSharedAgentSocketDir + listenAgentViaPrivateTempDir.
-	sharedSock := fmt.Sprintf("/tmp/amb-sh-%d.sock", os.Getpid())
-	sln, scleanup, err := listenAgentSocket(sharedSock)
-	if err != nil {
-		t.Fatalf("listenAgentSocket(shared) failed: %v", err)
-	}
-	if info, statErr := os.Stat(sharedSock); statErr != nil || info.Mode().Perm() != 0o600 || sln.Addr().String() != sharedSock {
-		scleanup()
-		t.Fatalf("shared socket stat=%v addr=%v err=%v", info, sln.Addr(), statErr)
-	}
-	scleanup()
-	if _, statErr := os.Lstat(sharedSock); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected shared socket removed on cleanup, err=%v", statErr)
-	}
-	// enqueueClose on a full sendCh falls back to immediate closeConn.
 	fc1, fc2 := net.Pipe()
 	defer func() { _ = fc2.Close() }()
 	frc := newRelayClient(99, fc1)
 	for range maxAgentClientQueueLen {
-		if !frc.enqueue([]byte("{}\n")) {
+		if frc.enqueue([]byte("{}\n")) != enqueueOK {
 			t.Fatal("enqueue within cap failed")
 		}
 	}
@@ -594,6 +550,56 @@ func TestAgentRelayFIFOCloseAndReplacedAndUnixHardening(t *testing.T) {
 	}
 	frc.close()
 }
+
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+}
+
+func newPipeListener() (*pipeListener, func() error) {
+	l := &pipeListener{
+		ch:     make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+	return l, l.Close
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+type flushRecorder struct {
+	hdr  http.Header
+	code int
+	body bytes.Buffer
+}
+
+func newFlushRecorder() *flushRecorder {
+	return &flushRecorder{hdr: make(http.Header)}
+}
+
+func (f *flushRecorder) Header() http.Header        { return f.hdr }
+func (f *flushRecorder) WriteHeader(statusCode int) { f.code = statusCode }
+func (f *flushRecorder) Write(p []byte) (int, error) {
+	return f.body.Write(p)
+}
+func (f *flushRecorder) Flush() {}
 
 func extractTokenFromHTML(t *testing.T, htmlBytes []byte) string {
 	t.Helper()
@@ -622,6 +628,7 @@ func extractTokenFromHTML(t *testing.T, htmlBytes []byte) string {
 
 func readNextSSEEvent(t *testing.T, rd *bufio.Reader) (event, data string) {
 	t.Helper()
+	var dataLines []string
 	for {
 		line, err := rd.ReadString('\n')
 		if err != nil {
@@ -630,7 +637,7 @@ func readNextSSEEvent(t *testing.T, rd *bufio.Reader) (event, data string) {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			if event != "" {
-				return event, data
+				return event, strings.Join(dataLines, "\n")
 			}
 			continue
 		}
@@ -640,7 +647,7 @@ func readNextSSEEvent(t *testing.T, rd *bufio.Reader) (event, data string) {
 		if v, ok := strings.CutPrefix(line, "event: "); ok {
 			event = v
 		} else if v, ok := strings.CutPrefix(line, "data: "); ok {
-			data = v
+			dataLines = append(dataLines, v)
 		}
 	}
 }

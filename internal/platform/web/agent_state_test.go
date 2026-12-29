@@ -296,6 +296,24 @@ func TestWebAgentConnLimitsAndPartialIO(t *testing.T) {
 		t.Fatal("expected sendClose(13)")
 	}
 
+	// Split CRLF right at maxAgentOutboundBytes: Write(64 MiB + "\r") then Write("\n") succeeds.
+	c7b := newWebAgentConn(st, 130)
+	st.conns[130] = c7b
+	sent = nil
+	fullCR := make([]byte, maxAgentOutboundBytes+1)
+	for i := range maxAgentOutboundBytes {
+		fullCR[i] = 'z'
+	}
+	fullCR[maxAgentOutboundBytes] = '\r'
+	if n, err := c7b.Write(fullCR); err != nil || n != len(fullCR) || len(sent) != 0 {
+		t.Fatalf("split CR chunk Write = (%d, %v) sent=%d", n, err, len(sent))
+	}
+	if n, err := c7b.Write([]byte("\n")); err != nil || n != 1 || len(sent) != 1 || len(sent[0]) != maxAgentOutboundBytes {
+		t.Fatalf("split LF chunk Write = (%d, %v) sentLen=%d", n, err, len(sent))
+	}
+	_ = c7b.Close()
+	<-closed
+
 	// Multi-line batch Write exceeding maxAgentOutboundBytes in total but within per-line cap succeeds.
 	c8 := newWebAgentConn(st, 14)
 	st.conns[14] = c8

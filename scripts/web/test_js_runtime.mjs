@@ -5375,8 +5375,11 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   es1.emitEvent("agent_open", JSON.stringify({ session: 7 }));
   const openMsg = relayH.postedToWorker.find((m) => m.type === "agentOpen");
   assert.ok(openMsg);
-  es1.emitEvent("agent_line", JSON.stringify({ session: 7, line: '{"id":1,"method":"hello"}' }));
-  assert.ok(relayH.postedToWorker.some((m) => m.type === "agentLine" && m.connID === openMsg.connID));
+  es1.emitEvent("agent_line", '7\n{"id":1,"method":"hello"}');
+  assert.ok(relayH.postedToWorker.some((m) => m.type === "agentLine" && m.connID === openMsg.connID && m.line === '{"id":1,"method":"hello"}'));
+
+  // Invalid connID=0 worker message is ignored safely.
+  relayH.getWorker().onmessage({ data: { type: "agentSend", connID: 0, line: '{"id":1}' } });
 
   relayH.getWorker().onmessage({
     data: { type: "agentSend", connID: openMsg.connID, line: '{"id":1,"result":{"ok":true}}' },
@@ -5387,6 +5390,7 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   await flushMicrotasks(12);
   assert.equal(relayH.fetchCalls.length, 2);
   assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Token"], token);
+  assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Session"], "7");
   assert.equal(relayH.fetchCalls[0].opts.body, '{"op":"line","session":7,"payload":{"id":1,"result":{"ok":true}}}');
   assert.equal(JSON.parse(relayH.fetchCalls[1].opts.body).op, "close");
 
@@ -5415,6 +5419,107 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   relayH.ctrl.finalize(0, "");
   assert.equal(typeof relayH.win.__ambiAgent, "undefined");
 
+  // In-flight POST aborted by agent_replaced must NOT resurrect EventSource or start new fetch.
+  let repReject = null;
+  let repFetches = 0;
+  const repH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => new Promise((_resolve, reject) => {
+      repFetches += 1;
+      opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      repReject = () => reject(new Error("late"));
+    }),
+  });
+  const rEs = repH.sources[0];
+  rEs.readyState = 1;
+  rEs.onopen();
+  rEs.emitEvent("agent_open", JSON.stringify({ session: 11 }));
+  const rOpen = repH.postedToWorker.find((m) => m.type === "agentOpen");
+  repH.getWorker().onmessage({ data: { type: "agentSend", connID: rOpen.connID, line: '{"id":1,"result":1}' } });
+  rEs.emitEvent("agent_replaced", "{}");
+  if (repReject) repReject();
+  await flushMicrotasks(16);
+  assert.equal(repH.ctrl.getState().agentPhase, "replaced");
+  assert.equal(repH.sources.length, 1);
+  assert.equal(repFetches, 1);
+  repH.ctrl.finalize(0, "");
+
+  // In-flight POST that resolves late (after agent_replaced) must exit at the post-await epoch guard without failing/reconnecting.
+  let lateResolve = null;
+  let lateFetches = 0;
+  const lateH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: () => new Promise((resolve) => {
+      lateFetches += 1;
+      lateResolve = () => resolve({ ok: false, status: 500 });
+    }),
+  });
+  const lEs = lateH.sources[0];
+  lEs.readyState = 1;
+  lEs.onopen();
+  lEs.emitEvent("agent_open", JSON.stringify({ session: 14 }));
+  const lOpen = lateH.postedToWorker.find((m) => m.type === "agentOpen");
+  lateH.getWorker().onmessage({ data: { type: "agentSend", connID: lOpen.connID, line: '{"id":1,"result":1}' } });
+  lateH.getWorker().onmessage({ data: { type: "agentSend", connID: lOpen.connID, line: '{"id":2,"result":2}' } });
+  lEs.emitEvent("agent_replaced", "{}");
+  if (lateResolve) lateResolve();
+  await flushMicrotasks(16);
+  assert.equal(lateH.ctrl.getState().agentPhase, "replaced");
+  assert.equal(lateH.sources.length, 1);
+  assert.equal(lateFetches, 1);
+  lateH.ctrl.finalize(0, "");
+
+  // suspend -> resume with old-generation in-flight POST aborted must not disrupt new EventSource.
+  let srFetches = 0;
+  const srH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => new Promise((resolve, reject) => {
+      srFetches += 1;
+      if (srFetches === 1) {
+        opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        return;
+      }
+      resolve({ ok: true, status: 204 });
+    }),
+  });
+  const srEs1 = srH.sources[0];
+  srEs1.readyState = 1;
+  srEs1.onopen();
+  srEs1.emitEvent("agent_open", JSON.stringify({ session: 12 }));
+  const srOpen1 = srH.postedToWorker.find((m) => m.type === "agentOpen");
+  srH.getWorker().onmessage({ data: { type: "agentSend", connID: srOpen1.connID, line: '{"id":1,"result":1}' } });
+  srH.winTarget.emit("pagehide", { persisted: true });
+  srH.winTarget.emit("pageshow", { persisted: true });
+  const srEs2 = srH.sources[1];
+  srEs2.readyState = 1;
+  srEs2.onopen();
+  await flushMicrotasks(12);
+  assert.equal(srH.sources.length, 2);
+  assert.equal(srH.ctrl.getState().agentPhase, "open");
+  srH.ctrl.finalize(0, "");
+
+  // Host postQueue byte budget (65 MiB): 63 MiB fits, +3 MiB overflows and sends close.
+  const capPosts = [];
+  const capH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: async (_url, opts) => {
+      capPosts.push(JSON.parse(opts.body));
+      return { ok: true, status: 204 };
+    },
+  });
+  const cEs = capH.sources[0];
+  cEs.readyState = 1;
+  cEs.onopen();
+  cEs.emitEvent("agent_open", JSON.stringify({ session: 13 }));
+  const cOpen = capH.postedToWorker.find((m) => m.type === "agentOpen");
+  const big63 = `{"id":1,"r":"${"x".repeat(63 * 1024 * 1024)}"}`;
+  const big3 = `{"id":2,"r":"${"y".repeat(3 * 1024 * 1024)}"}`;
+  capH.getWorker().onmessage({ data: { type: "agentSend", connID: cOpen.connID, line: big63 } });
+  capH.getWorker().onmessage({ data: { type: "agentSend", connID: cOpen.connID, line: big3 } });
+  await flushMicrotasks(16);
+  assert.equal(capPosts.some((p) => p.op === "close" && p.session === 13), true);
+  capH.ctrl.finalize(0, "");
+
   // POST failure sends close to relay; close POST failure triggers reconnectRelay().
   let failStep = 0;
   const failH = makeAgentHarness({
@@ -5442,7 +5547,7 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   assert.equal(fEs1.closed, true);
   failH.ctrl.finalize(0, "");
 
-  // 5. Worker runtime: pre-handler buffering, drop-before-dispatch close, oversized/cap fail-closed, agentSend/agentClose.
+  // 5. Worker runtime: pre-handler buffering, drop-before-dispatch close, oversized/cap/byte-budget fail-closed, Go close cleanup.
   const workerPosted = [];
   const wAgentEvents = [];
   const rt = createWorkerRuntime({ post: (m) => workerPosted.push(m), globalObj: {} });
@@ -5460,6 +5565,14 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   assert.equal(rt.getState().agentQueueLen, 0);
   assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 2 });
 
+  // Per-session byte budget (16 MiB): two 9 MiB lines fail closed.
+  const nineM = "m".repeat(9 * 1024 * 1024);
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 5 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 5, line: nineM });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 5, line: nineM });
+  assert.equal(rt.getState().agentQueueLen, 0);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 5 });
+
   // Queue cap (256) before handler attaches drops queued conn 3 cleanly and posts agentClose.
   for (let i = 0; i < 256; i += 1) {
     rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
@@ -5467,6 +5580,12 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
   assert.equal(rt.getState().agentQueueLen, 0);
   assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
+
+  // Go-initiated host.agentClose clears queued entries for that conn.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 6 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 6, line: "{}" });
+  rt.host.agentClose(6);
+  assert.equal(rt.getState().agentQueueLen, 0);
 
   // With handler attached, fail-closed drops queued items AND delivers agentClose to Go.
   rt.host.setAgentHandler((msg) => wAgentEvents.push(msg));
@@ -5804,13 +5923,18 @@ async function main() {
     ["host:agent_ws_bfcache_suspend_reconnect", hostCov, hostSource, 'phase = "suspended";', "function suspend() {"],
     ["host:agent_relay_post_line", hostCov, hostSource, "const body = encodeAgentPostLine(session, msg.line);", "function handleWorkerMessage(msg) {"],
     ["host:agent_replaced_stops_reconnect", hostCov, hostSource, 'phase = "replaced";', "function connectRelay() {"],
-    ["host:agent_post_fail_closes_remote", hostCov, hostSource, "if (item.isClose) {\n              reconnectRelay();\n            } else {\n              failRemoteSession(item.session);\n            }\n          }\n        } catch {", "async function pumpPostQueue() {", "failRemoteSession(item.session);"],
-    ["host:agent_close_post_fail_reconnects", hostCov, hostSource, "if (item.isClose) {\n              reconnectRelay();\n            } else {\n              failRemoteSession(item.session);\n            }\n          }\n        } catch {", "async function pumpPostQueue() {", "reconnectRelay();"],
+    ["host:agent_post_fail_closes_remote", hostCov, hostSource, "failRemoteSession(item.session);", "function handlePostFailure(item) {"],
+    ["host:agent_close_post_fail_reconnects", hostCov, hostSource, "reconnectRelay();", "function handlePostFailure(item) {"],
+    ["host:agent_post_byte_cap", hostCov, hostSource, "bytes > MAX_AGENT_POST_QUEUE_BYTES - totalBytes", "function enqueuePost(session, body, isClose) {"],
+    ["host:agent_epoch_abort_guard_try", hostCov, hostSource, "const resp = await fetchImpl(url, opts);\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
+    ["host:agent_epoch_abort_guard_catch", hostCov, hostSource, "} catch {\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
+    ["host:agent_invalid_conn_id_ignore", hostCov, hostSource, "if (!Number.isSafeInteger(connID) || connID <= 0) return;", "function handleWorkerMessage(msg) {"],
     ["worker:agent_session_relay", workerCov, workerSource, "agentHandler(item.msg);", "function drainInbox() {"],
     ["worker:agent_drop_queued_close", workerCov, workerSource, "if (agentHandler === null && dropQueuedAgentSession(connID)) {", "function enqueueAgentMessage(data) {"],
-    ["worker:agent_line_limit_close", workerCov, workerSource, "if (data.type === \"agentLine\" && !isUTF8WithinLimit(data.line, MAX_AGENT_LINE_BYTES)) {", "function enqueueAgentMessage(data) {"],
-    ["worker:agent_queue_cap_close", workerCov, workerSource, "if (agentNormalCount >= MAX_AGENT_QUEUE_LEN) {", "function enqueueAgentMessage(data) {"],
-    ["worker:agent_fail_closed_notify_go", workerCov, workerSource, 'agentQueue.push({ msg: { type: "agentClose", connID }, isClose: true });', "function failClosedAgentSession(connID) {"],
+    ["worker:agent_line_limit_close", workerCov, workerSource, "if (typeof data.line !== \"string\" || data.line.length > MAX_AGENT_LINE_BYTES) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_queue_cap_close", workerCov, workerSource, "bytes > MAX_AGENT_SESSION_QUEUE_BYTES - sessBytes", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_fail_closed_notify_go", workerCov, workerSource, "pushAgentClose(connID);", "function failClosedAgentSession(connID) {"],
+    ["worker:agent_go_close_drops_queue", workerCov, workerSource, "dropQueuedAgentSession(connID);", "agentClose(connID) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

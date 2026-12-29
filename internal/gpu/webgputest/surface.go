@@ -16,8 +16,32 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapabilities {
 	d.record("SurfaceCapabilities", uint64(surface))
 	d.require(uint64(surface), "Surface")
-	return webgpu.SurfaceCapabilities{Formats: []webgpu.TextureFormat{webgpu.TextureFormatUndefined, webgpu.TextureFormatBGRA8Unorm}, AlphaModes: []webgpu.AlphaMode{webgpu.AlphaModeOpaque}}
+	colorSpaces := d.SurfaceColorSpaces
+	if len(colorSpaces) == 0 {
+		colorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	}
+	return webgpu.SurfaceCapabilities{
+		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatUndefined, webgpu.TextureFormatBGRA8Unorm},
+		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
+		ColorSpaces: colorSpaces,
+	}
 }
+
+func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, config webgpu.SurfaceConfiguration) error {
+	if d.ConfigureSurfaceColorHook != nil {
+		d.record("ConfigureSurfaceColor", uint64(surface))
+		if !d.DiscardCalls {
+			d.Calls[len(d.Calls)-1].Descriptor = config
+		}
+		if err := d.ConfigureSurfaceColorHook(surface, config); err != nil {
+			return err
+		}
+	}
+	d.ConfigureSurface(surface, config)
+	return d.fault
+}
+
+var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
 
 func (d *Device) idleSurface(surface webgpu.Surface, method string) *resource {
 	r := d.require(uint64(surface), "Surface")

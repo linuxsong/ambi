@@ -1,6 +1,10 @@
 package core
 
-import "time"
+import (
+	"time"
+
+	"github.com/linuxsong/ambi/internal/themecalc"
+)
 
 const (
 	defaultFontSize         float32 = 14
@@ -256,6 +260,120 @@ func makeDarkTheme() Theme {
 		EasingEnter:       easingPresets[easeOutPreset],
 		EasingExit:        easingPresets[easeInPreset],
 	}
+}
+
+func colorFromThemeCalc(col themecalc.RGBA) Color {
+	return ResolvedColor{R: col.R, G: col.G, B: col.B, A: col.A}.Color()
+}
+
+func rgbaToThemeCalc(col ResolvedColor) themecalc.RGBA {
+	return themecalc.RGBA{R: col.R, G: col.G, B: col.B, A: col.A}
+}
+
+func makeHighContrastTheme(dark bool) Theme {
+	pal := themecalc.HighContrastPalette(dark)
+	return Theme{
+		Background:        colorFromThemeCalc(pal.Background),
+		Surface:           colorFromThemeCalc(pal.Surface),
+		SurfaceHover:      colorFromThemeCalc(pal.SurfaceHover),
+		SurfaceActive:     colorFromThemeCalc(pal.SurfaceActive),
+		Border:            colorFromThemeCalc(pal.Border),
+		BorderStrong:      colorFromThemeCalc(pal.BorderStrong),
+		Text:              colorFromThemeCalc(pal.Text),
+		TextMuted:         colorFromThemeCalc(pal.TextMuted),
+		Accent:            colorFromThemeCalc(pal.Accent),
+		AccentFill:        colorFromThemeCalc(pal.AccentFill),
+		AccentHover:       colorFromThemeCalc(pal.AccentHover),
+		AccentActive:      colorFromThemeCalc(pal.AccentActive),
+		AccentText:        colorFromThemeCalc(pal.AccentText),
+		Danger:            colorFromThemeCalc(pal.Danger),
+		DangerFill:        colorFromThemeCalc(pal.DangerFill),
+		DangerHover:       colorFromThemeCalc(pal.DangerHover),
+		DangerActive:      colorFromThemeCalc(pal.DangerActive),
+		DangerText:        colorFromThemeCalc(pal.DangerText),
+		Success:           colorFromThemeCalc(pal.Success),
+		SuccessFill:       colorFromThemeCalc(pal.SuccessFill),
+		Warning:           colorFromThemeCalc(pal.Warning),
+		WarningFill:       colorFromThemeCalc(pal.WarningFill),
+		Focus:             colorFromThemeCalc(pal.Focus),
+		Selection:         colorFromThemeCalc(pal.Selection),
+		SelectionInactive: colorFromThemeCalc(pal.SelectionInactive),
+		Scrim:             colorFromThemeCalc(pal.Scrim),
+		Knob:              colorFromThemeCalc(pal.Knob),
+		HighContrast:      true,
+		Spacing:           defaultSpacing(),
+		FontSize:          defaultFontSize,
+		RadiusSmall:       defaultRadiusSmall,
+		Radius:            defaultRadius,
+		RadiusLarge:       defaultRadiusLarge,
+		RadiusExtraLarge:  defaultRadiusExtraLarge,
+		ControlHeight:     defaultControlHeight,
+		DurationFast:      defaultDurationFast,
+		DurationMedium:    defaultDurationMedium,
+		DurationSlow:      defaultDurationSlow,
+		EasingStandard:    easingPresets[easeOutPreset],
+		EasingEnter:       easingPresets[easeOutPreset],
+		EasingExit:        easingPresets[easeInPreset],
+	}
+}
+
+func applyAccentTokensToTheme(th *Theme, accent Color) {
+	ref := *th
+	inputs := themecalc.AccentInputs{
+		RawAccent: rgbaToThemeCalc(accent.Resolve(&ref)),
+		CoreCandidates: [4]themecalc.RGBA{
+			rgbaToThemeCalc(ref.SurfaceColor(Surface0).Resolve(&ref)),
+			rgbaToThemeCalc(ref.Background.Resolve(&ref)),
+			rgbaToThemeCalc(ref.SurfaceColor(Surface1).Resolve(&ref)),
+			rgbaToThemeCalc(ref.Surface.Resolve(&ref)),
+		},
+		ExtCandidates: [4]themecalc.RGBA{
+			rgbaToThemeCalc(ref.SurfaceColor(Surface2).Resolve(&ref)),
+			rgbaToThemeCalc(ref.SurfaceHover.Resolve(&ref)),
+			rgbaToThemeCalc(ref.SurfaceColor(Surface3).Resolve(&ref)),
+			rgbaToThemeCalc(ref.SurfaceActive.Resolve(&ref)),
+		},
+		Text:                      rgbaToThemeCalc(ref.Text.Resolve(&ref)),
+		Surface1:                  rgbaToThemeCalc(ref.SurfaceColor(Surface1).Resolve(&ref)),
+		Surface:                   rgbaToThemeCalc(ref.Surface.Resolve(&ref)),
+		FallbackSelection:         rgbaToThemeCalc(ref.Selection.Resolve(&ref)),
+		HasSelectionInactive:      ref.SelectionInactive != (Color{}),
+		FallbackSelectionInactive: rgbaToThemeCalc(ref.SelectionInactive.Resolve(&ref)),
+		HighContrast:              ref.HighContrast,
+	}
+	tokens, ok := themecalc.DeriveAccentTokens(inputs)
+	if !ok {
+		return
+	}
+	th.Accent = colorFromThemeCalc(tokens.Accent)
+	th.AccentFill = colorFromThemeCalc(tokens.AccentFill)
+	th.AccentHover = colorFromThemeCalc(tokens.AccentHover)
+	th.AccentActive = colorFromThemeCalc(tokens.AccentActive)
+	th.AccentText = colorFromThemeCalc(tokens.AccentText)
+	th.Focus = colorFromThemeCalc(tokens.Focus)
+	th.Selection = colorFromThemeCalc(tokens.Selection)
+	th.SelectionInactive = colorFromThemeCalc(tokens.SelectionInactive)
+}
+
+// ThemeForPreferences builds a built-in Theme adapted to p (light or dark base,
+// high-contrast / forced-colors palette overrides, and optional WCAG-calibrated
+// system accent tokens).
+func ThemeForPreferences(p SystemPreferences) *Theme {
+	p = normalizeSystemPreferences(p)
+	dark := p.Appearance == AppearanceDark
+	var th Theme
+	switch {
+	case p.HighContrast || p.ForcedColors:
+		th = makeHighContrastTheme(dark)
+	case dark:
+		th = makeDarkTheme()
+	default:
+		th = makeLightTheme()
+	}
+	if p.HasAccentColor {
+		applyAccentTokensToTheme(&th, p.AccentColor)
+	}
+	return &th
 }
 
 // lightThemeBase is an unexported immutable literal fallback used by Color.Resolve(nil)

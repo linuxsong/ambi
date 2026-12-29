@@ -5625,3 +5625,308 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 		}
 	})
 }
+
+type motionOverridePlatform struct {
+	sysEnvRichPlatform
+	forcedMode platform.MotionMode
+}
+
+func (p *motionOverridePlatform) MotionMode(forceReduction bool) platform.MotionMode {
+	if forceReduction {
+		return p.forcedMode
+	}
+	p.mu.Lock()
+	mode := p.snap.MotionMode
+	p.mu.Unlock()
+	return mode
+}
+
+func TestSystemPreferencesReducedMotionSyncsAnimAndTransitionMotionMode(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	t.Run("platform_prefs_three_state_and_overrides_drive_transitions_and_animated", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		plat := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{
+				MotionMode: platform.MotionFull,
+			},
+		}
+		app.attachPlatform(plat)
+
+		active := NewState(false)
+		boxRef := NewRef()
+		var moveAnim Animated[float32]
+		var colorAnim Animated[Color]
+		moveSettled := 0
+		colorSettled := 0
+		var gotMove float32
+		var gotColor Color
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                200,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				gotMove = moveAnim.Value(cx)
+				gotColor = colorAnim.Value(cx)
+				st := NewStyle().Width(60).Height(30).
+					Background(blue).ScaleEffect(1).
+					Transition(200 * time.Millisecond).Ease(Linear)
+				if active.Get(cx) {
+					st = st.Background(red).ScaleEffect(2)
+				}
+				return Div().Ref(boxRef).Style(st.Build())
+			}),
+		})
+		defer hc.Close()
+		hc.win.Run(func(*Cx) {
+			moveAnim.Set(0)
+			colorAnim.Set(blue)
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start both Movement (ScaleEffect + Animated[float32]) and AllMotion (Background + Animated[Color]) animations.
+		active.Set(true)
+		hc.win.Run(func(cx *Cx) {
+			moveAnim.AnimateTo(cx, 100, Timing{}.Duration(200*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) {
+				moveSettled++
+			})
+			colorAnim.AnimateTo(cx, red, Timing{}.Duration(200*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) {
+				colorSettled++
+			})
+		})
+		hc.Frame()
+		hc.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		box := resolveNodeByRef(hc, boxRef)
+		gotScale, _, _ := nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 1.25, 0.05) {
+			t.Fatalf("expected ScaleEffect mid-flight ~1.25 under MotionFull, got %v", gotScale)
+		}
+		if !approxFloat32(gotMove, 25, 3) || !approxFloat32(gotColor.r, 0.3, 0.05) {
+			t.Fatalf("expected Animated mid-flight under MotionFull: move=%v color=%+v", gotMove, gotColor)
+		}
+
+		// OS switches to MotionWithoutMovement: movement snaps immediately, colors keep interpolating.
+		plat.mu.Lock()
+		plat.snap.MotionMode = platform.MotionWithoutMovement
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		app.drainPost()
+		if !app.ReducedMotion() || app.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("platform MotionWithoutMovement did not sync app.motion.mode: rm=%v mode=%v", app.ReducedMotion(), app.motion.mode)
+		}
+		hc.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		gotScale, _, _ = nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 2.0, 1e-4) || !approxFloat32(gotMove, 100, 1e-3) || moveSettled != 1 {
+			t.Fatalf("MotionWithoutMovement must snap movement channels: scale=%v move=%v settled=%d",
+				gotScale, gotMove, moveSettled)
+		}
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.5, 0.06) || colorSettled != 0 {
+			t.Fatalf("MotionWithoutMovement must keep color transitions interpolating: bg=%+v colorSettled=%d",
+				box.cold.dynStyle.resolved.bg, colorSettled)
+		}
+
+		// OS switches to MotionInstant: color transitions and Animated[Color] also snap immediately.
+		plat.mu.Lock()
+		plat.snap.MotionMode = platform.MotionInstant
+		plat.mu.Unlock()
+		plat.firePrefsWatcher()
+		app.drainPost()
+		if !app.ReducedMotion() || app.motion.mode != platform.MotionInstant {
+			t.Fatalf("platform MotionInstant did not sync app.motion.mode: rm=%v mode=%v", app.ReducedMotion(), app.motion.mode)
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.9, 1e-3) || !approxFloat32(gotColor.r, 0.9, 1e-3) || colorSettled != 1 {
+			t.Fatalf("MotionInstant must snap color channels and settle once: bg=%+v color=%+v settled=%d",
+				box.cold.dynStyle.resolved.bg, gotColor, colorSettled)
+		}
+
+		// SetReducedMotionOverride(false) forces MotionFull even while OS reports MotionInstant.
+		app.SetReducedMotionOverride(false)
+		if app.ReducedMotion() || app.motion.mode != platform.MotionFull {
+			t.Fatalf("SetReducedMotionOverride(false) failed to force MotionFull: rm=%v mode=%v", app.ReducedMotion(), app.motion.mode)
+		}
+		active.Set(false)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		gotScale, _, _ = nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 1.5, 0.06) {
+			t.Fatalf("expected ScaleEffect mid-flight ~1.5 under override(false), got %v", gotScale)
+		}
+
+		// ClearReducedMotionOverride() restores OS MotionInstant and snaps the running transition.
+		app.ClearReducedMotionOverride()
+		if !app.ReducedMotion() || app.motion.mode != platform.MotionInstant {
+			t.Fatalf("ClearReducedMotionOverride did not restore OS MotionInstant: rm=%v mode=%v", app.ReducedMotion(), app.motion.mode)
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		gotScale, _, _ = nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 1.0, 1e-4) {
+			t.Fatalf("ClearReducedMotionOverride to MotionInstant must snap ScaleEffect to 1.0, got %v", gotScale)
+		}
+	})
+
+	t.Run("headless_SetSystemPreferences_and_attachPlatform_initial_motion_mode", func(t *testing.T) {
+		t.Parallel()
+		active := NewState(false)
+		boxRef := NewRef()
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			st := NewStyle().Width(60).Height(30).ScaleEffect(1).Transition(200 * time.Millisecond).Ease(Linear)
+			if active.Get(cx) {
+				st = st.ScaleEffect(2)
+			}
+			return Div().Ref(boxRef).Style(st.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		active.Set(true)
+		hc.Frame()
+		hc.Advance(100 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		box := resolveNodeByRef(hc, boxRef)
+		gotScale, _, _ := nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 1.5, 0.06) {
+			t.Fatalf("expected ScaleEffect ~1.5 before SetSystemPreferences(ReducedMotion:true), got %v", gotScale)
+		}
+
+		hc.SetSystemPreferences(corebridge.SystemPreferencesDTO{ReducedMotion: true})
+		if hc.app.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("SetSystemPreferences(ReducedMotion:true) mode = %v, want MotionWithoutMovement", hc.app.motion.mode)
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		gotScale, _, _ = nodeVisualEffect(box)
+		if !approxFloat32(gotScale, 2.0, 1e-4) {
+			t.Fatalf("SetSystemPreferences(ReducedMotion:true) must snap ScaleEffect to 2.0, got %v", gotScale)
+		}
+
+		hc.SetSystemPreferences(corebridge.SystemPreferencesDTO{ReducedMotion: false})
+		if hc.app.motion.mode != platform.MotionFull {
+			t.Fatalf("SetSystemPreferences(ReducedMotion:false) mode = %v, want MotionFull", hc.app.motion.mode)
+		}
+
+		// attachPlatform with initial MotionInstant and platform-native MotionMode(true) == MotionInstant.
+		winApp := NewApp()
+		defer winApp.closeApp()
+		winPlat := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+		}
+		winPlat.snap.MotionMode = platform.MotionInstant
+		winApp.attachPlatform(winPlat)
+		if winApp.motion.mode != platform.MotionInstant {
+			t.Fatalf("attachPlatform initial MotionInstant not synced: got %v", winApp.motion.mode)
+		}
+		winPlat.mu.Lock()
+		winPlat.snap.MotionMode = platform.MotionFull
+		winPlat.mu.Unlock()
+		winPlat.firePrefsWatcher()
+		winApp.drainPost()
+		if winApp.motion.mode != platform.MotionFull {
+			t.Fatalf("expected MotionFull after OS flip, got %v", winApp.motion.mode)
+		}
+		winApp.SetReducedMotionOverride(true)
+		if winApp.motion.mode != platform.MotionInstant {
+			t.Fatalf("SetReducedMotionOverride(true) on MotionInstant platform = %v, want MotionInstant", winApp.motion.mode)
+		}
+	})
+}
+
+func TestExternalDropUnder25DEffectAndScrollHitAndLocalPosition(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	green := testRGB(0.1, 0.8, 0.2)
+	ctrl := NewScrollController()
+	dropRef := NewRef()
+
+	var overLocals []Point
+	var leaveCount int
+	var dropLocal Point
+	var droppedText string
+
+	hc := newAnimManualHeadless(t, ScrollView(
+		ScrollViewSpec{
+			Controller: ctrl,
+			Child: Column(
+				Div().Style(NewStyle().Width(200).Height(80).Build()),
+				Div().Ref(dropRef).
+					Style(NewStyle().Width(80).Height(40).MarginLeft(60).
+						Background(blue).ScaleEffect(2).
+						DragOver(NewStyle().Background(green).Build()).Build()).
+					OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+						if ev.Leave {
+							leaveCount++
+							return DropNone
+						}
+						overLocals = append(overLocals, ev.LocalPosition)
+						return DropCopy
+					}).
+					OnExternalDrop(DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+						dropLocal = ev.LocalPosition
+						droppedText = ev.Data.Text
+						return true
+					}),
+				Div().Style(NewStyle().Width(200).Height(200).Build()),
+			),
+		},
+	).Style(NewStyle().Width(240).Height(160).Build()), true)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.win.Run(func(cx *Cx) {
+		ctrl.ScrollTo(cx, Point{X: 0, Y: 40}, ScrollOptions{})
+	})
+	hc.Frame()
+	assertVerifyClean(t, hc)
+
+	// Layout box is at X=[60,140], Y=[80,120]; after scrollY=40 visual center is (100, 60).
+	// Under 2x ScaleEffect around center (0.5, 0.5), visual rect is X=[20,180], Y=[20,100].
+	// Window point (30, 30) lies outside unscaled bounds [60..140, 40..80] (overhang) and maps to
+	// local = ((30-100)/2 + 40, (30-60)/2 + 20) = (5, 5).
+	op := hc.DragExternalAt(30, 30, uint16(DataFormatText), uint8(DropCopy), true)
+	if DropOperation(op) != DropCopy {
+		t.Fatalf("DragExternalAt in 2.5D overhang returned %v, want DropCopy", DropOperation(op))
+	}
+	if len(overLocals) != 1 || !approxFloat32(overLocals[0].X, 5, 0.05) || !approxFloat32(overLocals[0].Y, 5, 0.05) {
+		t.Fatalf("OnExternalDragOver 2.5D+scroll LocalPosition = %+v, want (5, 5)", overLocals)
+	}
+	dropNode := resolveNodeByRef(hc, dropRef)
+	if dropNode.flags&flagHasDragOver == 0 {
+		t.Fatalf("expected flagHasDragOver set on 2.5D drop target, flags=%#x", dropNode.flags)
+	}
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if !approxFloat32(dropNode.cold.dynStyle.resolved.bg.G, 0.8, 0.02) {
+		t.Fatalf("expected .DragOver green background applied, got %+v", dropNode.cold.dynStyle.resolved.bg)
+	}
+
+	dropOp := hc.DropExternalAt(30, 30, DataPackage{Text: "hello-25d", hasText: true}, uint8(DropCopy), true)
+	if DropOperation(dropOp) != DropCopy {
+		t.Fatalf("DropExternalAt in 2.5D overhang returned %v, want DropCopy", DropOperation(dropOp))
+	}
+	if droppedText != "hello-25d" || !approxFloat32(dropLocal.X, 5, 0.05) || !approxFloat32(dropLocal.Y, 5, 0.05) {
+		t.Fatalf("OnExternalDrop got text=%q local=%+v, want hello-25d (5, 5)", droppedText, dropLocal)
+	}
+	if leaveCount != 1 || dropNode.flags&flagHasDragOver != 0 {
+		t.Fatalf("post-drop leave/flag cleanup failed: leaveCount=%d flags=%#x", leaveCount, dropNode.flags)
+	}
+	hc.Frame()
+	assertVerifyClean(t, hc)
+	if !approxFloat32(dropNode.cold.dynStyle.resolved.bg.B, 0.9, 0.02) {
+		t.Fatalf("expected background restored to blue after drop leave, got %+v", dropNode.cold.dynStyle.resolved.bg)
+	}
+}

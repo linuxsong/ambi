@@ -1,6 +1,9 @@
 package corebridge
 
-import "image"
+import (
+	"image"
+	"time"
+)
 
 // Overflow encoding values for InspectStyle.OverflowX and InspectStyle.OverflowY.
 // This 3-value contract intentionally differs from the 4-value
@@ -398,4 +401,65 @@ type ActivationEventDTO struct {
 	Arguments         []string
 	WorkingDirectory  string
 	ActivationToken   string
+}
+
+// Appearance encoding values for SystemPreferencesDTO.Appearance.
+const (
+	AppearanceLight uint8 = 0
+	AppearanceDark  uint8 = 1
+)
+
+// HourCycle encoding values for LocaleDTO.HourCycle.
+const (
+	HourCycleDefault uint8 = 0
+	HourCycle12      uint8 = 1
+	HourCycle24      uint8 = 2
+)
+
+// NumberGroupingKind encoding values for NumberGroupingDTO.Kind.
+const (
+	NumberGroupingUnset    uint8 = 0
+	NumberGroupingDisabled uint8 = 1
+	NumberGroupingPattern  uint8 = 2
+)
+
+// SystemPreferencesDTO is a pure-value bridge mirror of core.SystemPreferences.
+type SystemPreferencesDTO struct {
+	Appearance          uint8
+	AccentRGBA          [4]float32
+	HasAccentColor      bool
+	ReducedMotion       bool
+	ReducedTransparency bool
+	HighContrast        bool
+	ForcedColors        bool
+	BoldText            bool
+	TextScale           float32
+	DoubleClickInterval time.Duration
+	DragThreshold       float32
+	CaretBlinkInterval  time.Duration
+	FullKeyboardAccess  bool
+	ScreenReaderActive  bool
+}
+
+// NumberGroupingDTO is a pure-value bridge mirror of platform.NumberGrouping.
+type NumberGroupingDTO struct {
+	Kind       uint8
+	Sizes      [8]uint8
+	Count      uint8
+	RepeatLast bool
+}
+
+// LocaleDTO is a lossless pure-value bridge mirror of core.Locale, including
+// its unexported regional pairing and OS digit-grouping metadata.
+type LocaleDTO struct {
+	Languages            []string
+	RegionalFormat       string
+	FirstWeekday         *time.Weekday
+	HourCycle            uint8
+	DecimalSeparator     string
+	GroupingSeparator    string
+	SourceRegionalFormat string
+	NumberFormatRegion   string
+	HasNumberSource      bool
+	NumberGrouping       NumberGroupingDTO
 }

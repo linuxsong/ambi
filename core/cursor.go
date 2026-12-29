@@ -303,7 +303,7 @@ func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden bool, ctxIn
 		desired &^= transientPointerStateFlags
 	}
 	if effDisabled {
-		desired &^= flagHasHover | flagHasActive
+		desired &^= disabledStrippedStateFlags
 		desired |= flagDisabled
 	}
 	return desired
@@ -338,6 +338,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	}
 	if activeFlags&flagHasDragging != 0 {
 		applyCursorAndDisplay(st.dragging, cursor, hasCursor, hasDisp, hidden)
+	}
+	if activeFlags&flagHasDragOver != 0 {
+		applyCursorAndDisplay(st.dragOver, cursor, hasCursor, hasDisp, hidden)
 	}
 }
 
@@ -405,6 +408,7 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 	applyChainCursorStateSlot(c, activeFlags, flagHasActive, stateSlotActive, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasDragOver, stateSlotDragOver, &cursor, &hasCursor, &hasDisp, &hidden)
 	return cursor, hasCursor, hasDisp, hidden
 }
 
@@ -690,19 +694,35 @@ func (w *Window) hasPendingWindowSideEffects() bool {
 	return w.cursor.dirty && (w.app == nil || w.app.frameTurnDepth == 0)
 }
 
+func (a *App) wakeWindowsWithPendingSideEffectsCollectUncatchable() any {
+	return a.wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(nil)
+}
+
+func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Window) any {
+	if a == nil || !a.canAcceptWindow() {
+		return nil
+	}
+	var uncatchable any
+	for _, win := range slices.Clone(a.windows) {
+		if !a.canAcceptWindow() {
+			break
+		}
+		if win == nil || win == skip || win.closed || (!win.hasPendingWindowSideEffects() && !win.hasPendingDeferredTimerWork()) {
+			continue
+		}
+		if r := callRecover(win.wakeIfPendingDeferredWork); isUncatchablePanic(r) {
+			uncatchable = mergePanic(uncatchable, r)
+		}
+	}
+	return uncatchable
+}
+
 func (a *App) wakeWindowsWithPendingSideEffectsSafe() {
-	a.wakeOtherWindowsWithPendingSideEffectsSafe(nil)
+	_ = a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
 }
 
 func (a *App) wakeOtherWindowsWithPendingSideEffectsSafe(skip *Window) {
-	if a == nil || !a.isAlive() {
-		return
-	}
-	for _, win := range a.windows {
-		if win != nil && win != skip && !win.closed && (win.hasPendingWindowSideEffects() || win.hasPendingDeferredTimerWork()) {
-			_ = callRecover(func() { win.wakeIfPendingDeferredWork() })
-		}
-	}
+	_ = a.wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip)
 }
 
 func wakeOnUnwindSafe(w *Window, app *App, includeFrameWork bool) {

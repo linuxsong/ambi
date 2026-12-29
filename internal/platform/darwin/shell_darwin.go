@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	nsDragOperationNone uint64 = 0
-	nsDragOperationCopy uint64 = 1
-	nsDragOperationLink uint64 = 2
-	nsDragOperationMove uint64 = 16
+	nsDragOperationNone    uint64 = 0
+	nsDragOperationCopy    uint64 = 1
+	nsDragOperationLink    uint64 = 2
+	nsDragOperationGeneric uint64 = 4
+	nsDragOperationMove    uint64 = 16
 )
 
 // OpenURL implements platform.Launcher by launching url via NSWorkspace.
@@ -164,31 +165,45 @@ func darwinDragOperationsToPlatform(mask uint64) platform.DragOperation {
 	if mask&nsDragOperationLink != 0 {
 		allowed |= platform.DragLink
 	}
+	if mask&nsDragOperationGeneric != 0 {
+		allowed |= platform.DragCopy | platform.DragMove | platform.DragLink
+	}
 	return allowed
 }
 
-func platformDragOperationToDarwin(op, allowed platform.DragOperation) uint64 {
-	if allowed != 0 {
-		op &= allowed
+func resolveDarwinDragOp(exact, rawMask uint64) uint64 {
+	if rawMask&exact != 0 {
+		return exact
 	}
+	if rawMask&nsDragOperationGeneric != 0 {
+		return nsDragOperationGeneric
+	}
+	return nsDragOperationNone
+}
+
+func platformDragOperationToDarwin(op, allowed platform.DragOperation, rawMask uint64) uint64 {
+	if allowed == 0 {
+		return nsDragOperationNone
+	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
-		return nsDragOperationCopy
+		return resolveDarwinDragOp(nsDragOperationCopy, rawMask)
 	case op&platform.DragLink != 0:
-		return nsDragOperationLink
+		return resolveDarwinDragOp(nsDragOperationLink, rawMask)
 	case op&platform.DragMove != 0:
-		return nsDragOperationMove
+		return resolveDarwinDragOp(nsDragOperationMove, rawMask)
 	default:
 		return nsDragOperationNone
 	}
 }
 
-func platformFileDragOperationToDarwin(op, allowed platform.DragOperation) uint64 {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+func platformFileDragOperationToDarwin(op, allowed platform.DragOperation, rawMask uint64) uint64 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return nsDragOperationNone
 	}
 	if op&platform.DragCopy != 0 {
-		return nsDragOperationCopy
+		return resolveDarwinDragOp(nsDragOperationCopy, rawMask)
 	}
 	return nsDragOperationNone
 }
@@ -248,20 +263,22 @@ func (w *window) draggingMove(sender objc.ID) uint64 {
 	withPool(func() {
 		pb := send(sender, "draggingPasteboard")
 		formats := draggingPasteboardFormats(pb)
-		allowed := darwinDragOperationsToPlatform(uint64(send(sender, "draggingSourceOperationMask")))
+		rawMask := uint64(send(sender, "draggingSourceOperationMask"))
+		allowed := darwinDragOperationsToPlatform(rawMask)
 		x, y := draggingViewLocation(w, sender)
 		w.extDragActive = true
 		op := eh.ExternalDrag(w, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragMove,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
+			Kind:       platform.ExternalDragMove,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
 		})
 		if formats&platform.ClipboardFiles != 0 && formats&(platform.ClipboardText|platform.ClipboardHTML|platform.ClipboardImage|platform.ClipboardURLs|platform.ClipboardCustom) == 0 {
-			opMask = platformFileDragOperationToDarwin(op, allowed)
+			opMask = platformFileDragOperationToDarwin(op, allowed, rawMask)
 		} else {
-			opMask = platformDragOperationToDarwin(op, allowed)
+			opMask = platformDragOperationToDarwin(op, allowed, rawMask)
 		}
 	})
 	return opMask
@@ -319,7 +336,8 @@ func (w *window) performDragOperation(sender objc.ID) bool {
 	withPool(func() {
 		pb := send(sender, "draggingPasteboard")
 		formats := draggingPasteboardFormats(pb)
-		allowed := darwinDragOperationsToPlatform(uint64(send(sender, "draggingSourceOperationMask")))
+		rawMask := uint64(send(sender, "draggingSourceOperationMask"))
+		allowed := darwinDragOperationsToPlatform(rawMask)
 		x, y := draggingViewLocation(w, sender)
 		data, err := readPasteboardDataWithOptions(pb, formats, true)
 		if err != nil {
@@ -327,18 +345,19 @@ func (w *window) performDragOperation(sender objc.ID) bool {
 			return
 		}
 		op := eh.ExternalDrag(w, platform.ExternalDragEvent{
-			Kind:    platform.ExternalDragDrop,
-			X:       x,
-			Y:       y,
-			Formats: formats,
-			Allowed: allowed,
-			Data:    data,
+			Kind:       platform.ExternalDragDrop,
+			X:          x,
+			Y:          y,
+			Formats:    formats,
+			Allowed:    allowed,
+			AllowedSet: true,
+			Data:       data,
 		})
-		hasNonFile := data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
+		hasNonFile := data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
 		if !hasNonFile && len(data.Files) > 0 {
-			accepted = platformFileDragOperationToDarwin(op, allowed) != nsDragOperationNone
+			accepted = platformFileDragOperationToDarwin(op, allowed, rawMask) != nsDragOperationNone
 		} else {
-			accepted = platformDragOperationToDarwin(op, allowed) != nsDragOperationNone
+			accepted = platformDragOperationToDarwin(op, allowed, rawMask) != nsDragOperationNone
 		}
 	})
 	return accepted

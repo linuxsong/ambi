@@ -970,6 +970,7 @@ type treeStore struct {
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode
 	verifyMotionEpoch        motionEpochState
+	verifyScale              float32
 	verifyScrollbarAutoHide  bool
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState
@@ -2059,6 +2060,8 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.win.timers.cancelInternalByOwner(n.id)
 		t.win.async.cancelByOwner(n.id)
 		t.win.app.cancelSystemOpsByOwner(t.win, n.id)
+		t.win.cancelFilePanelsByOwnerNode(n.id)
+		t.win.onNodeDeadExternalDragOut(n.id)
 	}
 	delete(t.sem.relationHosts, n.id)
 	if n.layoutID != invalidLayoutID {

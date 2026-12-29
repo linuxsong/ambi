@@ -31,6 +31,7 @@ type editableClickLayoutIdentity struct {
 	lang       langID
 	family     familyID
 	effXF      scrollbarAffine2D
+	env        textLayoutEnvSig
 }
 
 type editableClickRecord struct {
@@ -95,6 +96,10 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 	ec := target.editableCold()
 	scale := normalizeScale(t.presentedScale)
 	multi := ec.effectiveMultiLine()
+	env := ec.resolvedSig.env
+	if !ec.resolved && r.win != nil {
+		env = r.win.pipeline.textLayoutEnv(ec.textScaleFixed)
+	}
 	layout = editableClickLayoutIdentity{
 		scale:      scale,
 		multiLine:  multi,
@@ -106,6 +111,7 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		lang:       ec.lang,
 		family:     ec.family,
 		effXF:      nodeSameLayerAffine2D(t, target),
+		env:        env,
 	}
 	if multi {
 		if sc := target.scrollCold(); sc != nil {
@@ -142,7 +148,7 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 		}
 	} else if rawClicks <= 0 {
 		dt := now.Sub(prev.at)
-		if sameTarget && dt >= 0 && dt <= doubleClickMaxInterval && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
+		if sameTarget && dt >= 0 && dt <= r.win.doubleClickInterval() && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
 			clicks = prev.count + 1
 		}
 	}

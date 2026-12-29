@@ -138,8 +138,13 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 reserved for M1.4h-1 / M1.6c-2 flagHasDragOver (D4473); bits 29..31 free.
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 free.
 )
+
+// flagHasDragOver marks a node currently highlighted as an active drag-over
+// target (shared across M1.6c-2 external drop and future M1.4h-1 in-app drop;
+// sole declaration site, written exclusively via inputRouter.syncDragOverFlag).
+const flagHasDragOver nodeFlags = 1 << 28
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
 
@@ -247,6 +252,8 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	textScaleFixed bool
+	lastEnv        textLayoutEnvSig
 	rich           *richTextCold
 }
 

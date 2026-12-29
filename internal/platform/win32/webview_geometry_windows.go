@@ -117,10 +117,12 @@ func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 			return 0
 		}
 	})
+	unlistedHidden := false
 	for _, h := range w.webHosts {
 		if h.isMountedForLayout() && !slices.ContainsFunc(ordered, func(item placement) bool { return item.host == h }) {
 			call(procShowWindow, h.container, swHide)
 			h.applyPlacement(platform.HostSpec{}, webPlacement{})
+			unlistedHidden = true
 		}
 	}
 	// Update regions and bounds in this UI turn, then place HWNDs as a
@@ -157,6 +159,9 @@ func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 	for _, entry := range ordered {
 		entry.host.syncWebFocus()
 		entry.host.refreshSnapshot(entry.spec)
+	}
+	if changed || unlistedHidden {
+		w.notifyUIAWebHostsChanged()
 	}
 }
 

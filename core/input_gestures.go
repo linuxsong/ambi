@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-const defaultDragThresholdSq = 16.0
-
 type dragState uint8
 
 const (
@@ -175,22 +173,7 @@ func (r *inputRouter) postEventsLen() int {
 	return len(r.win.pipeline.lifecycle.postEvents)
 }
 
-func (r *inputRouter) findDragTarget(chain []NodeID) NodeID {
-	t := r.tree()
-	if t == nil {
-		return 0
-	}
-	for _, id := range slices.Backward(chain) {
-		n := t.arena.resolve(id)
-		if nodeCanReceiveDrag(t, n) {
-			return n.id
-		}
-	}
-	return 0
-}
-
-func (r *inputRouter) initPendingDrag(sess *pointerSession, chain []NodeID, pos Point) {
-	dragTarget := r.findDragTarget(chain)
+func (r *inputRouter) initPendingDragForTarget(sess *pointerSession, dragTarget NodeID, pos Point) {
 	if !dragTarget.Valid() {
 		return
 	}
@@ -262,6 +245,7 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if r.win == nil || r.win.closed {
 		return
 	}
+	r.clearExternalDragOutPendingForButton(id, typ, PointerButtonNone)
 	if r.isEditableDragPointer(id, typ) {
 		r.resetEditableInteraction()
 	}
@@ -284,7 +268,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
+		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)

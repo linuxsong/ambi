@@ -99,11 +99,35 @@ func (p *framePipeline) effectiveMotionEpoch() motionEpochState {
 	return motionEpochState{}
 }
 
+func normalizeMotionMode(mode platform.MotionMode) platform.MotionMode {
+	switch mode {
+	case platform.MotionWithoutMovement, platform.MotionInstant:
+		return mode
+	default:
+		return platform.MotionFull
+	}
+}
+
+func motionModeForReducedBool(reduced bool) platform.MotionMode {
+	if reduced {
+		return platform.MotionWithoutMovement
+	}
+	return platform.MotionFull
+}
+
 func (a *App) setMotionMode(mode platform.MotionMode) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.setMotionMode")
+	a.applyMotionMode(mode, true)
+}
+
+func (a *App) applyMotionMode(mode platform.MotionMode, wake bool) {
+	if a == nil {
+		return
+	}
+	mode = normalizeMotionMode(mode)
 	if a.motion.mode == mode {
 		return
 	}
@@ -126,7 +150,9 @@ func (a *App) setMotionMode(mode platform.MotionMode) {
 		}
 		w.advanceMatchingAnimSettles(mode)
 		w.syncDelayWakeTimer()
-		w.wakeIfNeedsNextFrame()
+		if wake {
+			w.wakeIfNeedsNextFrame()
+		}
 	}
 }
 

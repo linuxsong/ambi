@@ -2,13 +2,21 @@ package core
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"hash/maphash"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/text"
+)
+
+var (
+	errInvalidSelectionScope    = fmt.Errorf("core: invalid read-only text selection scope: %w", ErrInvalidInput)
+	errInvalidSelectionBoundary = fmt.Errorf("core: invalid read-only text selection boundary: %w", ErrInvalidInput)
 )
 
 const (
@@ -171,6 +179,7 @@ type readOnlyTextSelectionState struct {
 	strictMidHash uint64
 	hasGoalX      bool
 	goalXPx       float32
+	copyInFlight  bool
 	drag          readOnlySelectionDrag
 }
 
@@ -1687,4 +1696,691 @@ func nodeParticipatesInReadOnlySelection(t *treeStore, n *RenderNode) bool {
 		return false
 	}
 	return enclosingSelectionScopeRoot(t, n) != nil
+}
+
+// --- Soft-line geometry for semantic scroll reveal and keyboard navigation ---
+
+func textSoftLineIndexForOffset(para *text.Paragraph, offset int, affinity text.Affinity) int {
+	if para == nil || len(para.Lines) == 0 {
+		return -1
+	}
+	for i := range para.Lines {
+		line := &para.Lines[i]
+		if offset < line.Start {
+			return i
+		}
+		if offset < line.End {
+			return i
+		}
+		if offset == line.End && (affinity == text.AffinityBefore || i == len(para.Lines)-1) {
+			return i
+		}
+	}
+	return len(para.Lines) - 1
+}
+
+func (p *framePipeline) textOffsetLineRectInContentCoords(
+	n *RenderNode,
+	offset int,
+	affinity text.Affinity,
+	scale float32,
+) (Rect, bool) {
+	if p == nil || n == nil || n.kind != kindText || n.cold == nil || n.cold.text == nil {
+		return Rect{}, false
+	}
+	tc := n.cold.text
+	if tc.redacted {
+		return Rect{}, false
+	}
+	scale = normalizeScale(scale)
+	invScale := 1 / scale
+	p.ensureTextParagraphForBounds(n, scale)
+	contentX, contentY, availW := textContentBox(n)
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		lineH := fallbackEmptyTextLineHeight(p, n, tc, scale)
+		return Rect{X: contentX, Y: contentY, Width: 0, Height: lineH}, true
+	}
+	offset = max(0, min(offset, len(tc.content)))
+	li := textSoftLineIndexForOffset(tc.para, offset, affinity)
+	line := &tc.para.Lines[li]
+	originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	cx := line.CaretXAffinity(offset, affinity) * invScale
+	if lineH <= 0 {
+		lineH = fallbackEmptyTextLineHeight(p, n, tc, scale)
+	}
+	return Rect{X: originX + cx, Y: lineTop, Width: 0, Height: lineH}, true
+}
+
+func fallbackEmptyTextLineHeight(p *framePipeline, n *RenderNode, tc *textCold, scale float32) float32 {
+	if tc.lineHeight > 0 && isFinite(tc.lineHeight) && tc.fontSize > 0 && isFinite(tc.fontSize) {
+		return tc.fontSize * tc.lineHeight
+	}
+	if p != nil && p.fonts != nil {
+		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+		m := p.fonts.Metrics(tc.buildTextStyle(scale, rtl))
+		if m.LineHeight > 0 {
+			return m.LineHeight / normalizeScale(scale)
+		}
+	}
+	if n.bounds.Height > 0 {
+		return n.bounds.Height
+	}
+	if tc.fontSize > 0 && isFinite(tc.fontSize) {
+		return tc.fontSize
+	}
+	return defaultFontSize
+}
+
+// --- Keyboard L16 read-only selection navigation, Mod+A, and Mod+C ---
+
+func (w *Window) dispatchKeyL16ReadOnlySelection(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
+	return w.dispatchKeyL16ReadOnlySelectionForOS(t, focusedID, focusSeqBefore, ev, runtime.GOOS)
+}
+
+func (w *Window) dispatchKeyL16ReadOnlySelectionForOS(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, goos string) bool {
+	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
+		return false
+	}
+	focused := w.input.resolveLiveKeyTarget(focusedID)
+	scopeRoot := resolveSelectionScopeForFocus(t, focused)
+	if scopeRoot == nil {
+		return false
+	}
+	mod := modKeyForOS(goos)
+	word := wordModForOS(goos)
+
+	if ev.Modifiers == mod {
+		switch ev.Key {
+		case "a", "A":
+			if !ev.Repeat {
+				w.selectAllInScope(scopeRoot)
+			}
+			return true
+		case "c", "C":
+			if !w.textSel.active || w.textSel.scopeID != scopeRoot.id {
+				return false
+			}
+			if !ev.Repeat {
+				w.executeReadOnlyCopy()
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if ev.Modifiers&ModifierShift == 0 {
+		return false
+	}
+	return w.handleReadOnlySelectionExtendKey(scopeRoot, ev, mod, word, goos)
+}
+
+func (w *Window) selectAllInScope(scopeRoot *RenderNode) bool {
+	if w == nil || w.pipeline == nil || scopeRoot == nil {
+		return false
+	}
+	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	if len(parts) == 0 {
+		return false
+	}
+	first := parts[0]
+	last := parts[len(parts)-1]
+	anchor := makeReadOnlySelectionPoint(first, 0)
+	focus := makeReadOnlySelectionPoint(last, len(last.cold.text.content))
+	w.applyReadOnlySelectionEndpoints(scopeRoot, anchor, focus)
+	return true
+}
+
+func (w *Window) executeReadOnlyCopy() {
+	if w == nil || w.closed || w.app == nil || w.pipeline == nil || w.textSel.copyInFlight {
+		return
+	}
+	w.textSel.copyInFlight = true
+	defer func() {
+		w.textSel.copyInFlight = false
+	}()
+	res := w.pipeline.resolveIdleMainTextSelection()
+	if !res.active || res.plainText == "" {
+		return
+	}
+	pkg := TextPackage(res.plainText)
+	pkg.Sensitive = res.hasPrivate
+	if err := w.app.writeClipboardInternal(pkg); err != nil {
+		w.reportWindowError(err)
+	}
+}
+
+type roKeyMoveKind uint8
+
+const (
+	roKeyMoveNone roKeyMoveKind = iota
+	roKeyMoveCharLeft
+	roKeyMoveCharRight
+	roKeyMoveWordLeft
+	roKeyMoveWordRight
+	roKeyMoveLineStart
+	roKeyMoveLineEnd
+	roKeyMoveDocStart
+	roKeyMoveDocEnd
+	roKeyMoveLineUp
+	roKeyMoveLineDown
+)
+
+func classifyReadOnlyExtendKey(ev KeyEvent, mod, word Modifiers, goos string) roKeyMoveKind {
+	nonShift := ev.Modifiers &^ ModifierShift
+	switch nonShift {
+	case ModifierNone:
+		switch ev.Key {
+		case KeyLeft:
+			return roKeyMoveCharLeft
+		case KeyRight:
+			return roKeyMoveCharRight
+		case KeyUp:
+			return roKeyMoveLineUp
+		case KeyDown:
+			return roKeyMoveLineDown
+		case KeyHome:
+			return roKeyMoveLineStart
+		case KeyEnd:
+			return roKeyMoveLineEnd
+		default:
+			return roKeyMoveNone
+		}
+	case word:
+		switch ev.Key {
+		case KeyLeft:
+			return roKeyMoveWordLeft
+		case KeyRight:
+			return roKeyMoveWordRight
+		case KeyHome:
+			if word == mod {
+				return roKeyMoveDocStart
+			}
+		case KeyEnd:
+			if word == mod {
+				return roKeyMoveDocEnd
+			}
+		default:
+		}
+		return roKeyMoveNone
+	case mod:
+		switch ev.Key {
+		case KeyHome:
+			return roKeyMoveDocStart
+		case KeyEnd:
+			return roKeyMoveDocEnd
+		case KeyLeft:
+			if goos == "darwin" {
+				return roKeyMoveLineStart
+			}
+		case KeyRight:
+			if goos == "darwin" {
+				return roKeyMoveLineEnd
+			}
+		case KeyUp:
+			if goos == "darwin" {
+				return roKeyMoveDocStart
+			}
+		case KeyDown:
+			if goos == "darwin" {
+				return roKeyMoveDocEnd
+			}
+		default:
+		}
+		return roKeyMoveNone
+	default:
+		return roKeyMoveNone
+	}
+}
+
+func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyEvent, mod, word Modifiers, goos string) bool {
+	move := classifyReadOnlyExtendKey(ev, mod, word, goos)
+	if move == roKeyMoveNone {
+		return false
+	}
+	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	if len(parts) == 0 {
+		return true
+	}
+
+	var anchor readOnlySelectionPoint
+	var focusIdx int
+	var focusOff int
+	if w.textSel.active && w.textSel.scopeID == scopeRoot.id {
+		anchor = w.textSel.anchor
+		focusIdx = findParticipantIndex(parts, w.textSel.focus.nodeID)
+		focusOff = w.textSel.focus.offset
+	}
+	if !anchor.nodeID.Valid() || focusIdx < 0 {
+		anchor = makeReadOnlySelectionPoint(parts[0], 0)
+		focusIdx = 0
+		focusOff = 0
+	}
+
+	keepGoal := false
+	goalX := w.textSel.goalXPx
+	nextIdx, nextOff, aff := focusIdx, focusOff, text.AffinityStrong
+	switch move {
+	case roKeyMoveCharLeft:
+		nextIdx, nextOff = stepReadOnlyChar(parts, focusIdx, focusOff, -1)
+	case roKeyMoveCharRight:
+		nextIdx, nextOff = stepReadOnlyChar(parts, focusIdx, focusOff, 1)
+	case roKeyMoveWordLeft:
+		nextIdx, nextOff = stepReadOnlyWord(parts, focusIdx, focusOff, -1)
+	case roKeyMoveWordRight:
+		nextIdx, nextOff = stepReadOnlyWord(parts, focusIdx, focusOff, 1)
+	case roKeyMoveLineStart:
+		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, false)
+	case roKeyMoveLineEnd:
+		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, true)
+	case roKeyMoveDocStart:
+		nextIdx, nextOff = 0, 0
+	case roKeyMoveDocEnd:
+		nextIdx = len(parts) - 1
+		nextOff = len(parts[nextIdx].cold.text.content)
+	case roKeyMoveLineUp, roKeyMoveLineDown:
+		keepGoal = true
+		if !w.textSel.hasGoalX {
+			goalX = w.pipeline.readOnlyCaretContentX(parts[focusIdx], focusOff)
+		}
+		dir := 1
+		if move == roKeyMoveLineUp {
+			dir = -1
+		}
+		nextIdx, nextOff, aff = w.pipeline.stepReadOnlyVerticalLine(parts, focusIdx, focusOff, goalX, dir)
+	default:
+		return false
+	}
+
+	nextFocus := makeReadOnlySelectionPoint(parts[nextIdx], nextOff)
+	w.applyReadOnlySelectionEndpoints(scopeRoot, anchor, nextFocus)
+	if keepGoal {
+		w.textSel.hasGoalX = true
+		w.textSel.goalXPx = goalX
+	}
+	w.enqueueRevealTextSelectionFocusRect(nextFocus.nodeID, nextFocus.offset, aff)
+	return true
+}
+
+func stepReadOnlyChar(parts []*RenderNode, idx, off, dir int) (int, int) {
+	s := parts[idx].cold.text.content
+	off = max(0, min(off, len(s)))
+	if dir < 0 {
+		if off > 0 {
+			return idx, text.PrevGrapheme(s, off)
+		}
+		if idx > 0 {
+			prev := parts[idx-1].cold.text.content
+			return idx - 1, len(prev)
+		}
+		return idx, 0
+	}
+	if off < len(s) {
+		return idx, text.NextGrapheme(s, off)
+	}
+	if idx+1 < len(parts) {
+		return idx + 1, 0
+	}
+	return idx, len(s)
+}
+
+func stepReadOnlyWord(parts []*RenderNode, idx, off, dir int) (int, int) {
+	s := parts[idx].cold.text.content
+	off = max(0, min(off, len(s)))
+	if dir < 0 {
+		if off > 0 {
+			return idx, text.PrevWordStart(s, off)
+		}
+		if idx > 0 {
+			prev := parts[idx-1].cold.text.content
+			return idx - 1, text.PrevWordStart(prev, len(prev))
+		}
+		return idx, 0
+	}
+	if off < len(s) {
+		return idx, text.NextWordEnd(s, off)
+	}
+	if idx+1 < len(parts) {
+		next := parts[idx+1].cold.text.content
+		return idx + 1, text.NextWordEnd(next, 0)
+	}
+	return idx, len(s)
+}
+
+func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, end bool) (int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		if end {
+			return len(tc.content), text.AffinityBefore
+		}
+		return 0, text.AffinityStrong
+	}
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+	line := &tc.para.Lines[li]
+	if end {
+		return line.End, text.AffinityBefore
+	}
+	return line.Start, text.AffinityStrong
+}
+
+func (p *framePipeline) readOnlyCaretContentX(n *RenderNode, off int) float32 {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	contentX, contentY, availW := textContentBox(n)
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		return contentX
+	}
+	invScale := 1 / scale
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+	line := &tc.para.Lines[li]
+	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	return originX + line.CaretXAffinity(off, text.AffinityStrong)*invScale
+}
+
+func (p *framePipeline) readOnlyLineOffsetAtContentX(n *RenderNode, lineIdx int, goalContentX float32) (int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	if tc.para == nil || lineIdx < 0 || lineIdx >= len(tc.para.Lines) {
+		return 0, text.AffinityStrong
+	}
+	invScale := 1 / scale
+	contentX, contentY, availW := textContentBox(n)
+	line := &tc.para.Lines[lineIdx]
+	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	return line.IndexAtX((goalContentX - originX) * scale)
+}
+
+func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off int, goalX float32, dir int) (int, int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	cur := parts[idx]
+	p.ensureTextParagraphForBounds(cur, scale)
+	tc := cur.cold.text
+	if tc.para != nil && len(tc.para.Lines) > 0 {
+		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+		nextLine := li + dir
+		if nextLine >= 0 && nextLine < len(tc.para.Lines) {
+			nextOff, aff := p.readOnlyLineOffsetAtContentX(cur, nextLine, goalX)
+			return idx, nextOff, aff
+		}
+	}
+	nextIdx := idx + dir
+	if nextIdx < 0 {
+		return 0, 0, text.AffinityStrong
+	}
+	if nextIdx >= len(parts) {
+		last := parts[len(parts)-1]
+		return len(parts) - 1, len(last.cold.text.content), text.AffinityBefore
+	}
+	target := parts[nextIdx]
+	p.ensureTextParagraphForBounds(target, scale)
+	targetTC := target.cold.text
+	if targetTC.para == nil || len(targetTC.para.Lines) == 0 {
+		return nextIdx, 0, text.AffinityStrong
+	}
+	lineIdx := 0
+	if dir < 0 {
+		lineIdx = len(targetTC.para.Lines) - 1
+	}
+	nextOff, aff := p.readOnlyLineOffsetAtContentX(target, lineIdx, goalX)
+	return nextIdx, nextOff, aff
+}
+
+// --- Public snapshot builder and Cx / Ref programmatic APIs (D4663, D4665) ---
+
+func buildTextSelectionSnapshotFromResolved(t *treeStore, res *resolvedFrameTextSelection) (TextSelectionSnapshot, bool) {
+	if res == nil || !res.active {
+		return TextSelectionSnapshot{}, false
+	}
+	var semIDByNode map[NodeID]string
+	if t != nil {
+		if t.ids.dirty {
+			t.rebuildIDIndex()
+		}
+		semIDByNode = t.ids.semIDByNode
+	}
+	segs := make([]SelectedTextSegment, len(res.segments))
+	for i := range res.segments {
+		s := &res.segments[i]
+		segs[i] = SelectedTextSegment{
+			NodeID:           s.nodeID,
+			SemanticID:       semIDByNode[s.nodeID],
+			ParticipantIndex: s.participantIndex,
+			Start:            s.start,
+			End:              s.end,
+			Text:             s.text,
+			Full:             s.full,
+			Private:          s.private,
+		}
+	}
+	return TextSelectionSnapshot{
+		ScopeNodeID:     res.scopeID,
+		ScopeSemanticID: semIDByNode[res.scopeID],
+		Anchor: TextSelectionEndpoint{
+			NodeID:           res.anchor.nodeID,
+			SemanticID:       semIDByNode[res.anchor.nodeID],
+			ParticipantIndex: res.anchorPartIdx,
+			Offset:           res.anchor.offset,
+		},
+		Focus: TextSelectionEndpoint{
+			NodeID:           res.focus.nodeID,
+			SemanticID:       semIDByNode[res.focus.nodeID],
+			ParticipantIndex: res.focusPartIdx,
+			Offset:           res.focus.offset,
+		},
+		PlainText:  res.plainText,
+		Segments:   segs,
+		HasPrivate: res.hasPrivate,
+	}, true
+}
+
+func selectedTextFromSnapshot(snap TextSelectionSnapshot, ok bool, nodeID NodeID) string {
+	if !ok || !nodeID.Valid() {
+		return ""
+	}
+	for i := range snap.Segments {
+		if snap.Segments[i].NodeID == nodeID {
+			return snap.Segments[i].Text
+		}
+	}
+	if snap.ScopeNodeID == nodeID {
+		return snap.PlainText
+	}
+	return ""
+}
+
+func validateUTF8Boundary(s string, offset int) error {
+	if offset < 0 || offset > len(s) {
+		return fmt.Errorf("%w: offset %d out of range [0,%d]", errInvalidSelectionBoundary, offset, len(s))
+	}
+	if offset > 0 && offset < len(s) && !utf8.RuneStart(s[offset]) {
+		return fmt.Errorf("%w: offset %d is not a UTF-8 rune boundary", errInvalidSelectionBoundary, offset)
+	}
+	return nil
+}
+
+func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor, focus TextSelectionBoundary) {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	t := w.pipeline.tree
+	if !scopeNodeID.Valid() {
+		w.reportWindowError(fmt.Errorf("%w: zero NodeID", errInvalidSelectionScope))
+		return
+	}
+	scopeRoot := t.arena.resolve(scopeNodeID)
+	if !isValidSelectionScopeRoot(t, scopeRoot) {
+		w.reportWindowError(fmt.Errorf("%w: node %d", errInvalidSelectionScope, scopeNodeID))
+		return
+	}
+	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	aIdx := findParticipantIndex(parts, anchor.NodeID)
+	fIdx := findParticipantIndex(parts, focus.NodeID)
+	if aIdx < 0 || fIdx < 0 {
+		w.reportWindowError(fmt.Errorf("%w: endpoint not participating in scope %d", errInvalidSelectionBoundary, scopeNodeID))
+		return
+	}
+	aText := parts[aIdx].cold.text.content
+	fText := parts[fIdx].cold.text.content
+	if err := validateUTF8Boundary(aText, anchor.Offset); err != nil {
+		w.reportWindowError(err)
+		return
+	}
+	if err := validateUTF8Boundary(fText, focus.Offset); err != nil {
+		w.reportWindowError(err)
+		return
+	}
+	aSnap := snapToGraphemeBoundary(aText, anchor.Offset)
+	fSnap := snapToGraphemeBoundary(fText, focus.Offset)
+	if aIdx == fIdx && aSnap == fSnap {
+		w.clearTextSelection()
+		return
+	}
+	aPt := makeReadOnlySelectionPoint(parts[aIdx], aSnap)
+	fPt := makeReadOnlySelectionPoint(parts[fIdx], fSnap)
+	w.input.clearActiveReadOnlySelectionCapture()
+	w.applyReadOnlySelectionEndpoints(scopeRoot, aPt, fPt)
+}
+
+func (w *Window) selectAllTextProgrammatic(scopeNodeID NodeID) {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	t := w.pipeline.tree
+	if !scopeNodeID.Valid() {
+		w.reportWindowError(fmt.Errorf("%w: zero NodeID", errInvalidSelectionScope))
+		return
+	}
+	scopeRoot := t.arena.resolve(scopeNodeID)
+	if !isValidSelectionScopeRoot(t, scopeRoot) {
+		w.reportWindowError(fmt.Errorf("%w: node %d", errInvalidSelectionScope, scopeNodeID))
+		return
+	}
+	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	if len(parts) == 0 {
+		w.reportWindowError(fmt.Errorf("%w: scope %d has no selectable text", errInvalidSelectionScope, scopeNodeID))
+		return
+	}
+	w.input.clearActiveReadOnlySelectionCapture()
+	w.selectAllInScope(scopeRoot)
+}
+
+func lookupRefInWindow(w *Window, r *Ref) (NodeID, error) {
+	if r == nil {
+		return 0, fmt.Errorf("%w: nil Ref", errInvalidSelectionScope)
+	}
+	if w == nil || w.pipeline == nil || w.pipeline.tree == nil {
+		return 0, errors.New("core: window has no tree")
+	}
+	id := w.pipeline.tree.refs[r]
+	if !id.Valid() {
+		return 0, fmt.Errorf("%w: unbound Ref", errInvalidSelectionScope)
+	}
+	return id, nil
+}
+
+// TextSelectionSnapshot returns a cloned snapshot of the active read-only text
+// selection for cx's window, or (zero, false) when no selection is active.
+func (cx *Cx) TextSelectionSnapshot() (TextSelectionSnapshot, bool) {
+	if !checkFocusQueryAllowed(cx, "Cx.TextSelectionSnapshot") {
+		return TextSelectionSnapshot{}, false
+	}
+	if cx.win.pipeline == nil {
+		return TextSelectionSnapshot{}, false
+	}
+	res := cx.win.pipeline.resolveIdleMainTextSelection()
+	return buildTextSelectionSnapshotFromResolved(cx.win.pipeline.tree, res)
+}
+
+// SelectedText returns the projected selected text for nodeID (either a
+// participating text node's selected slice or the active scope root's full
+// PlainText), or "" when nodeID is not part of the active selection.
+func (cx *Cx) SelectedText(nodeID NodeID) string {
+	if !checkFocusQueryAllowed(cx, "Cx.SelectedText") || !nodeID.Valid() || cx.win.pipeline == nil {
+		return ""
+	}
+	res := cx.win.pipeline.resolveIdleMainTextSelection()
+	snap, ok := buildTextSelectionSnapshotFromResolved(cx.win.pipeline.tree, res)
+	return selectedTextFromSnapshot(snap, ok, nodeID)
+}
+
+// SelectAllText selects all participating text inside scopeNodeID.
+func (cx *Cx) SelectAllText(scopeNodeID NodeID) {
+	if w := resolveFocusWriteWindow(cx, "Cx.SelectAllText"); w != nil {
+		w.selectAllTextProgrammatic(scopeNodeID)
+	}
+}
+
+// ClearTextSelection clears the active read-only text selection on cx's window.
+func (cx *Cx) ClearTextSelection() {
+	if w := resolveFocusWriteWindow(cx, "Cx.ClearTextSelection"); w != nil {
+		w.clearTextSelection()
+	}
+}
+
+// SetReadOnlyTextSelection sets the active read-only text selection within
+// scopeNodeID using structured UTF-8 byte endpoints (D4663 #S3).
+func (cx *Cx) SetReadOnlyTextSelection(scopeNodeID NodeID, anchor, focus TextSelectionBoundary) {
+	if w := resolveFocusWriteWindow(cx, "Cx.SetReadOnlyTextSelection"); w != nil {
+		w.setReadOnlyTextSelectionProgrammatic(scopeNodeID, anchor, focus)
+	}
+}
+
+// SelectedText returns the projected selected text for the node bound to r.
+func (r *Ref) SelectedText(cx *Cx) string {
+	if !checkFocusQueryAllowed(cx, "Ref.SelectedText") || r == nil || cx.win.pipeline == nil || cx.win.pipeline.tree == nil {
+		return ""
+	}
+	id := cx.win.pipeline.tree.refs[r]
+	if !id.Valid() {
+		return ""
+	}
+	res := cx.win.pipeline.resolveIdleMainTextSelection()
+	snap, ok := buildTextSelectionSnapshotFromResolved(cx.win.pipeline.tree, res)
+	return selectedTextFromSnapshot(snap, ok, id)
+}
+
+// SelectAllText selects all participating text inside the scope bound to r.
+func (r *Ref) SelectAllText(cx *Cx) {
+	w := resolveFocusWriteWindow(cx, "Ref.SelectAllText")
+	if w == nil {
+		return
+	}
+	id, err := lookupRefInWindow(w, r)
+	if err != nil {
+		w.reportWindowError(err)
+		return
+	}
+	w.selectAllTextProgrammatic(id)
+}
+
+// ClearTextSelection clears the active read-only text selection ONLY if it
+// belongs to the scope bound to r; cross-scope calls are a no-op.
+func (r *Ref) ClearTextSelection(cx *Cx) {
+	w := resolveFocusWriteWindow(cx, "Ref.ClearTextSelection")
+	if w == nil || r == nil || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	id := w.pipeline.tree.refs[r]
+	if !id.Valid() || !w.textSel.active || w.textSel.scopeID != id {
+		return
+	}
+	w.clearTextSelection()
+}
+
+// SetReadOnlyTextSelection sets the active read-only text selection within the
+// scope bound to r using structured UTF-8 byte endpoints (D4663 #S3).
+func (r *Ref) SetReadOnlyTextSelection(cx *Cx, anchor, focus TextSelectionBoundary) {
+	w := resolveFocusWriteWindow(cx, "Ref.SetReadOnlyTextSelection")
+	if w == nil {
+		return
+	}
+	id, err := lookupRefInWindow(w, r)
+	if err != nil {
+		w.reportWindowError(err)
+		return
+	}
+	w.setReadOnlyTextSelectionProgrammatic(id, anchor, focus)
 }

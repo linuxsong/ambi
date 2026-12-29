@@ -215,6 +215,9 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
 		return
 	}
+	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
+		return
+	}
 	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) || r.dispatchRevoked() {
 		return
 	}
@@ -385,10 +388,15 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 		return
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
-		if w.input.resolveLiveKeyTarget(focusedID) == nil {
+		focused := w.input.resolveLiveKeyTarget(focusedID)
+		if focused == nil {
 			return
 		}
 		if !ev.Repeat {
+			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.textSel.active && w.textSel.scopeID == scope.id {
+				w.clearTextSelection()
+				return
+			}
 			w.requestBlur()
 		}
 		return

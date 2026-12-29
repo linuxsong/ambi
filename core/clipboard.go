@@ -966,8 +966,11 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if cb, ok := a.plat.(platform.Clipboard); ok {
 		return a.writeNativeRichClipboard(cb, prep)
 	}
-	// 3. Plain-text fallback platform: reject non-text formats, never write last.
+	// 3. Plain-text fallback platform: reject non-text formats and sensitive payloads, never write last.
 	if prep.formats != DataFormatText {
+		return ErrUnsupported
+	}
+	if prep.sensitive {
 		return ErrUnsupported
 	}
 	a.plat.WriteClipboard(prep.text)

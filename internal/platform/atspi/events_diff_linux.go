@@ -480,6 +480,13 @@ func emitAddedAndReattachedChildren(out *[]busSignal, busName string, pws, cws *
 				*out = append(*out, makeObjectEvent(formatNodePath(cws.winEpoch, nodeID), "ChildrenChanged", "add", int32(i), 0, dbus.MakeVariant(childRef)))
 			}
 		}
+	} else if pNode == nil {
+		for i, cid := range cNode.children {
+			if cws.nodes[cid] != nil && pws.nodes[cid] != nil {
+				childRef := objectRef{Name: busName, Path: formatNodePath(cws.winEpoch, cid)}
+				*out = append(*out, makeObjectEvent(formatNodePath(cws.winEpoch, nodeID), "ChildrenChanged", "add", int32(i), 0, dbus.MakeVariant(childRef)))
+			}
+		}
 	}
 	for _, cid := range cNode.children {
 		emitAddedAndReattachedChildren(out, busName, pws, cws, cid)

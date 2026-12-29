@@ -436,6 +436,107 @@ func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
 		t.Fatalf("reparent missing signals: remX=%v remDeadP=%v addY=%v parentM=%v parentG=%v", sawRemX, sawRemDeadP, sawAddY, sawParentM, sawParentG)
 	}
 
+	// Case 2b: Reparent existing node C into a newly created parent N (R -> P -> C
+	// becomes R -> N -> C, mixed [D(new), C(existing)] under N, and surviving P
+	// moving C into new sibling N). N must emit ChildrenChanged:add for existing C
+	// at its exact index without emitting Cache.AddAccessible(C), while new child D
+	// stays Cache.AddAccessible-only. Surviving P emits ChildrenChanged:remove(C);
+	// deleted P relies on R's ChildrenChanged:remove(P) + Cache.RemoveAccessible(P).
+	reparentIntoNewCases := []struct {
+		name         string
+		nChildren    []uint64
+		withNewChild bool
+		keepParentP  bool
+		wantCIndex   int32
+	}{
+		{name: "reattachedOnly", nChildren: []uint64{30}, wantCIndex: 0},
+		{name: "mixedNewAndReattached", nChildren: []uint64{40, 30}, withNewChild: true, wantCIndex: 1},
+		{name: "survivingParent", nChildren: []uint64{30}, keepParentP: true, wantCIndex: 0},
+	}
+	for _, tc := range reparentIntoNewCases {
+		prevNodes := map[uint64]*pubNode{
+			1:  {id: 1, children: []uint64{2}, role: RoleFrame},
+			2:  {id: 2, parentID: 1, children: []uint64{30}, role: RolePanel},
+			30: {id: 30, parentID: 2, role: RoleLabel},
+		}
+		rootChildren := []uint64{3}
+		if tc.keepParentP {
+			rootChildren = []uint64{2, 3}
+		}
+		curNodes := map[uint64]*pubNode{
+			1:  {id: 1, children: rootChildren, role: RoleFrame},
+			3:  {id: 3, parentID: 1, children: tc.nChildren, role: RolePanel},
+			30: {id: 30, parentID: 3, role: RoleLabel},
+		}
+		if tc.keepParentP {
+			curNodes[2] = &pubNode{id: 2, parentID: 1, children: nil, role: RolePanel}
+		}
+		if tc.withNewChild {
+			curNodes[40] = &pubNode{id: 40, parentID: 3, role: RoleLabel}
+		}
+		ps := &busSnapshot{connGen: 1, rootEpochs: []uint64{6}, windows: map[uint64]*winSnapshot{6: {winEpoch: 6, rootID: 1, nodes: prevNodes}}}
+		cs := &busSnapshot{connGen: 1, rootEpochs: []uint64{6}, windows: map[uint64]*winSnapshot{6: {winEpoch: 6, rootID: 1, nodes: curNodes}}}
+		rPath, pPath, nPath, cPath, dPath := formatNodePath(6, 1), formatNodePath(6, 2), formatNodePath(6, 3), formatNodePath(6, 30), formatNodePath(6, 40)
+		var sawRemCFromP, sawRemPFromR, sawCacheRemP, sawCacheAddN, sawCacheAddD, sawAddNOnR, sawAddCOnN, sawParentCToN bool
+		sigs := diffBusSnapshots(busName, ps, cs)
+		for _, s := range sigs {
+			switch s.kind {
+			case sigCacheRemove:
+				if s.cacheRef.Path == pPath {
+					if tc.keepParentP {
+						t.Fatalf("%s erroneously removed surviving parent P: %+v", tc.name, s)
+					}
+					sawCacheRemP = true
+				}
+				if s.cacheRef.Path == cPath {
+					t.Fatalf("%s erroneously removed reparented node C: %+v", tc.name, s)
+				}
+			case sigCacheAdd:
+				switch s.cacheItem.Node.Path {
+				case nPath:
+					sawCacheAddN = true
+				case dPath:
+					if !tc.withNewChild {
+						t.Fatalf("%s unexpected AddAccessible(D): %+v", tc.name, s)
+					}
+					sawCacheAddD = true
+				case cPath:
+					t.Fatalf("%s erroneously emitted AddAccessible(C): %+v", tc.name, s)
+				}
+			case sigEvent:
+				ref, _ := s.anyData.Value().(objectRef)
+				switch {
+				case s.member == "ChildrenChanged" && s.detail == "remove" && s.path == pPath && ref.Path == cPath:
+					sawRemCFromP = true
+				case s.member == "ChildrenChanged" && s.detail == "remove" && s.path == rPath && ref.Path == pPath:
+					sawRemPFromR = true
+				case s.member == "ChildrenChanged" && s.detail == "add" && s.path == rPath && ref.Path == nPath:
+					sawAddNOnR = true
+				case s.member == "ChildrenChanged" && s.detail == "add" && s.path == nPath && ref.Path == cPath:
+					if s.detail1 != tc.wantCIndex {
+						t.Fatalf("%s N ChildrenChanged:add(C) detail1 = %d, want %d", tc.name, s.detail1, tc.wantCIndex)
+					}
+					sawAddCOnN = true
+				case s.member == "ChildrenChanged" && s.detail == "add" && s.path == nPath && ref.Path == dPath:
+					t.Fatalf("%s unexpected ChildrenChanged:add for brand-new child D under new parent N: %+v", tc.name, s)
+				case s.member == "PropertyChange" && s.detail == "accessible-parent" && s.path == cPath && ref.Path == nPath:
+					sawParentCToN = true
+				}
+			}
+		}
+		if tc.keepParentP {
+			if !sawRemCFromP || sawRemPFromR || sawCacheRemP || !sawCacheAddN || !sawAddNOnR || !sawAddCOnN || !sawParentCToN {
+				t.Fatalf("%s missing/unexpected signals: remC=%v remP=%v cacheRemP=%v cacheAddN=%v addN=%v addC=%v parentC=%v sigs=%+v",
+					tc.name, sawRemCFromP, sawRemPFromR, sawCacheRemP, sawCacheAddN, sawAddNOnR, sawAddCOnN, sawParentCToN, sigs)
+			}
+			continue
+		}
+		if !sawRemPFromR || !sawCacheRemP || !sawCacheAddN || !sawAddNOnR || !sawAddCOnN || !sawParentCToN || (tc.withNewChild && !sawCacheAddD) {
+			t.Fatalf("%s missing signals: remP=%v cacheRemP=%v cacheAddN=%v cacheAddD=%v addN=%v addC=%v parentC=%v sigs=%+v",
+				tc.name, sawRemPFromR, sawCacheRemP, sawCacheAddN, sawCacheAddD, sawAddNOnR, sawAddCOnN, sawParentCToN, sigs)
+		}
+	}
+
 	// Case 3: Password TextChanged never leaks plaintext or delete count (always single bullet, detail2=1),
 	// detects same-length docHash replacement, and derives detail1 edit offset from selection metadata.
 	pwPath := formatNodePath(3, 9)

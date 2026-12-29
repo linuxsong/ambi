@@ -114,7 +114,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 			return
 		}
 		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
-			cfgErr = h.withInRender(func() error {
+			cfgErr = h.withGPUOp(func() error {
 				return wh.surface.Configure(wh.physWidth, wh.physHeight)
 			})
 			if cfgErr != nil {
@@ -131,7 +131,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		subID := wh.nextSubID
 		wh.surface.SetNextPresentation(pf)
 		wh.surface.SetNextFrame(subID)
-		renderErr = h.withInRender(func() error {
+		renderErr = h.withGPUOp(func() error {
 			return wh.surface.Render(sc, raster)
 		})
 		if renderErr == nil {
@@ -163,12 +163,14 @@ type realAppHost struct {
 	raster  *text.GlyphRasterizer
 	exec    inlineRenderExecutor
 
-	shuttingDown     bool
-	shutdownDone     bool
-	inRender         bool
-	terminatePending bool
-	fatalShown       bool
-	winOpenGen       uint64
+	shuttingDown      bool
+	shutdownDone      bool
+	terminatePending  bool
+	fatalShown        bool
+	gpuOpDepth        int
+	hostCallbackDepth int
+	openingWinDepth   int
+	winOpenGen        uint64
 
 	acceptingPosts atomic.Bool
 	postWakeQueued atomic.Bool
@@ -275,12 +277,20 @@ func (h *realAppHost) isStopping() bool {
 	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || platform.ActiveFFITripped()
 }
 
-func (h *realAppHost) withInRender(fn func() error) error {
-	h.inRender = true
+func (h *realAppHost) withGPUOp(fn func() error) error {
+	h.gpuOpDepth++
 	defer func() {
-		h.inRender = false
+		h.gpuOpDepth--
 	}()
 	return fn()
+}
+
+func (h *realAppHost) withGPUOpVoid(fn func()) {
+	h.gpuOpDepth++
+	defer func() {
+		h.gpuOpDepth--
+	}()
+	fn()
 }
 
 func (h *realAppHost) enqueueUIPump() {
@@ -378,19 +388,41 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 	h.app.Quit()
 }
 
+func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
+	if h != nil && h.openingWinDepth > 0 {
+		return true
+	}
+	for _, w := range a.windows {
+		if w != nil && w.host != nil && (w.host.state == realWinOpening || w.host.state == realWinClosing) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) hasAnyWindowInTx() bool {
+	for _, w := range a.windows {
+		if w != nil && w.host != nil && w.host.inFrameOrWorkTx {
+			return true
+		}
+	}
+	return false
+}
+
 // canRunSyncShutdownNow reports whether the UI thread is at a top-level
 // safepoint where synchronous window, GPU, rasterizer, and App teardown can run
-// without reentering active render/frame/lifecycle stacks (D4671).
+// without reentering active render/frame/lifecycle/callback/GPU stacks (D4671, D4674).
 func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
 		!h.shuttingDown &&
 		!h.shutdownDone &&
-		!h.inRender &&
+		h.gpuOpDepth == 0 &&
+		h.hostCallbackDepth == 0 &&
 		a.effectivePhase() == phaseIdle &&
 		!a.isVerifyReadOnly() &&
-		!a.hasAnyWindowProducingFrame() &&
-		a.closeBarrier.finalizingWinDepth == 0 &&
-		a.findDrainingUnmountWindow() == nil
+		!a.isEngineBusyForSideEffects() &&
+		!a.hasAnyWindowOpeningOrClosing(h) &&
+		!a.hasAnyWindowInTx()
 }
 
 func (h *realAppHost) onPlatformShutdownHook() {

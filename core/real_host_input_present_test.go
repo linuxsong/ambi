@@ -92,18 +92,39 @@ func TestRealWindowBusyKeyFallbackAndSystemKeyPassthrough(t *testing.T) {
 			t.Fatalf("after busy drain text = %q, want %q (single 'a', single AltGr '@', no 'b' fallback)", got, "z@a@")
 		}
 
-		// 4. Queue overflow: enqueuePendingInput returns false so Handler.Key returns false (never swallows text).
+		// 4. Queue overflow (M1.7a-P1-4 Option A): atomic overflow cancel contract.
+		//    - Overflowing Handler.Key returns false.
+		//    - Four desktop backends follow up with Handler.Text("q"); while queue.overflow
+		//      is sticky, Handler.Text is also dropped without leaking partial characters.
+		//    - Safe-exit drain records exactly 1 errPendingInputQueueOverflow diagnostic
+		//      and drops canceled queued keys.
+		//    - Subsequent normal input after drain resumes cleanly.
 		w.input.dispatchDepth = 1
 		for range maxPendingInputsCap {
-			if !w.input.enqueuePendingInput(pendingInput{kind: inputKindKey, key: KeyEvent{Key: "x"}}) {
+			if !w.input.enqueuePendingInput(pendingInput{kind: inputKindKey, key: KeyEvent{Key: "x", Text: "x"}}) {
 				t.Fatal("unexpected overflow before cap")
 			}
 		}
 		if fw.h.Key(platform.KeyEvent{Down: true, Key: "q", Text: "q", TextInputCandidate: true}) {
-			t.Fatal("overflowing Handler.Key must return false to avoid swallowing text")
+			t.Fatal("overflowing Handler.Key must return false")
 		}
+		// Simulate platform fallback Handler.Text("q") after Handler.Key returned false.
+		fw.h.Text("q")
 		w.input.dispatchDepth = 0
 		w.drainPendingInputsAtSafeExit()
+		if got := state.Text(nil); got != "z@a@" {
+			t.Fatalf("overflow leaked queued/fallback text: got %q, want %q", got, "z@a@")
+		}
+		assertPendingOverflowSingle(t, w.input.queue.diagnostics)
+
+		// After overflow drain completes, normal Key/Text delivery resumes cleanly.
+		if !fw.h.Key(platform.KeyEvent{Down: true, Key: "k", Text: "k", TextInputCandidate: true}) {
+			t.Fatal("post-overflow printable key must be consumed normally")
+		}
+		fw.h.Text("!")
+		if got := state.Text(nil); got != "z@a@k!" {
+			t.Fatalf("post-overflow recovery text = %q, want %q", got, "z@a@k!")
+		}
 		return nil
 	})
 	if err != nil {

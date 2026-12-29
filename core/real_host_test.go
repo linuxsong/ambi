@@ -892,7 +892,8 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 	})
 }
 
-// Anchor #3 (D4671): Terminate() normal safepoint vs Fail-Safe Defer to Safepoint across all 6 busy phases.
+// Anchor #3 (D4671 / D4674): Terminate() normal safepoint (setup) vs Fail-Safe Defer to Safepoint
+// across all engine, host callback, window opening/closing, GPU surface op, and tx busy phases.
 func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 	t.Run("NormalSafepointTerminateAndIdempotentShutdownHook", func(t *testing.T) {
 		plat := newFakeRealPlatform()
@@ -940,8 +941,8 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 		}
 	})
 
-	// All 6 D4671 busy phases (including inRender inside Configure and Render) must
-	// defer cleanly with zero destruction, then complete in onPlatformShutdownHook.
+	// All D4671 / D4674 busy phases must defer cleanly with zero destruction,
+	// then complete via the single canonical shutdownSync in onPlatformShutdownHook.
 	busyPhases := []string{
 		"inConfigure",
 		"inRender",
@@ -950,6 +951,17 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 		"finalizingWinDepth",
 		"phaseBuild",
 		"verifyReadOnly",
+		"windowRun",
+		"pointerOnClick",
+		"onCloseRequest",
+		"onClosed",
+		"realWinClosingOnActiveChange",
+		"newWindow",
+		"newSurface",
+		"surfaceClose",
+		"surfaceAbandon",
+		"onWindowAdded",
+		"inFrameOrWorkTx",
 	}
 	for _, phase := range busyPhases {
 		t.Run("BusyPhase_"+phase, func(t *testing.T) {
@@ -1123,6 +1135,201 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 						plat.getAppHandler().Terminate()
 						assertDeferredInPlace(a, gpuBE.surfaces[0])
 					})
+
+				case "windowRun":
+					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					w.Run(func(*Cx) {
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, gpuBE.surfaces[0])
+					})
+
+				case "pointerOnClick":
+					_, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div().
+						Style(NewStyle().Width(200).Height(120).Build()).
+						OnClick(func(*Cx) {
+							triggered = true
+							plat.getAppHandler().Terminate()
+							assertDeferredInPlace(a, gpuBE.surfaces[0])
+						}))
+					if err != nil {
+						return err
+					}
+					fw.h.Frame(platform.FrameInfo{})
+					fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
+					fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
+
+				case "onCloseRequest":
+					_, err := a.OpenWindow(WindowOptions{
+						Width:  200,
+						Height: 120,
+						OnCloseRequest: func(*Cx) bool {
+							triggered = true
+							plat.getAppHandler().Terminate()
+							assertDeferredInPlace(a, gpuBE.surfaces[0])
+							return false
+						},
+					}, Div())
+					if err != nil {
+						return err
+					}
+					if fw.h.CloseRequested() {
+						t.Fatal("OnCloseRequest returned false but CloseRequested returned true")
+					}
+
+				case "onClosed":
+					w, err := a.OpenWindow(WindowOptions{
+						Width:  200,
+						Height: 120,
+						OnClosed: func() {
+							triggered = true
+							plat.getAppHandler().Terminate()
+							assertDeferredInPlace(a, nil)
+						},
+					}, Div())
+					if err != nil {
+						return err
+					}
+					w.Close()
+					// D4674: handleClosed MUST NOT release GPU eagerly once terminatePending is set;
+					// GPU/raster/App teardown is owned solely by top-level onPlatformShutdownHook.
+					h := a.host.Load()
+					if gpuBE.closeCnt != 0 || h.raster == nil || !a.isAlive() || h.shutdownDone || !h.terminatePending {
+						t.Fatalf("onClosed Terminate triggered premature GPU/App teardown: gpuClose=%d raster=%v alive=%v shutdownDone=%v termPending=%v",
+							gpuBE.closeCnt, h.raster != nil, a.isAlive(), h.shutdownDone, h.terminatePending)
+					}
+
+				case "realWinClosingOnActiveChange":
+					w, err := a.OpenWindow(WindowOptions{
+						Width:  200,
+						Height: 120,
+						OnActiveChange: func(_ *Cx, active bool) {
+							if !active && !triggered {
+								triggered = true
+								plat.getAppHandler().Terminate()
+								assertDeferredInPlace(a, gpuBE.surfaces[0])
+							}
+						},
+					}, Div())
+					if err != nil {
+						return err
+					}
+					fw.h.FocusChanged(true)
+					w.Close()
+					if gpuBE.closeCnt != 0 || !a.isAlive() {
+						t.Fatalf("realWinClosing Terminate tore down GPU/App prematurely: gpuClose=%d alive=%v", gpuBE.closeCnt, a.isAlive())
+					}
+
+				case "newWindow":
+					plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+						fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, nil)
+						return fw, nil
+					}
+					if _, oerr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); !errors.Is(oerr, errWindowClosedDuringOpen) {
+						t.Fatalf("NewWindow Terminate err = %v, want errWindowClosedDuringOpen", oerr)
+					}
+					if gpuBE.closeCnt != 0 || !a.isAlive() {
+						t.Fatalf("NewWindow Terminate tore down GPU/App prematurely: gpuClose=%d alive=%v", gpuBE.closeCnt, a.isAlive())
+					}
+
+				case "newSurface":
+					gpuBE.configureSurf = func(*fakeRenderSurface) {
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, nil)
+					}
+					if _, oerr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); !errors.Is(oerr, errWindowClosedDuringOpen) {
+						t.Fatalf("newSurface Terminate err = %v, want errWindowClosedDuringOpen", oerr)
+					}
+					gpuBE.configureSurf = nil
+					if gpuBE.closeCnt != 0 || !a.isAlive() {
+						t.Fatalf("newSurface Terminate tore down GPU/App prematurely: gpuClose=%d alive=%v", gpuBE.closeCnt, a.isAlive())
+					}
+
+				case "surfaceClose":
+					a.SetQuitOnLastWindowClosed(false)
+					w1, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					_, err = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					surf2 := gpuBE.surfaces[1]
+					gpuBE.surfaces[0].onClose = func() {
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, surf2)
+					}
+					w1.Close()
+
+				case "surfaceAbandon":
+					a.SetQuitOnLastWindowClosed(false)
+					var winSeq int
+					plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+						winSeq++
+						fw = &fakeRealWindow{
+							plat:           plat,
+							opts:           opts,
+							h:              h,
+							width:          opts.Width,
+							height:         opts.Height,
+							scale:          1,
+							target:         platform.SurfaceTarget{Kind: platform.SurfaceXlib},
+							holdDestroyNil: winSeq == 1,
+						}
+						return fakeRealWindowExtended{fw}, nil
+					}
+					w1, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					_, err = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					surf2 := gpuBE.surfaces[1]
+					gpuBE.surfaces[0].onAbandon = func() {
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, surf2)
+					}
+					w1.Close()
+
+				case "onWindowAdded":
+					hook := &realTestAgentHook{
+						onAdded: func(any) {
+							if !triggered {
+								triggered = true
+								plat.getAppHandler().Terminate()
+								assertDeferredInPlace(a, gpuBE.surfaces[0])
+							}
+						},
+					}
+					if _, herr := corebridge.AppBridge(a).AttachAgentHook(hook); herr != nil {
+						return herr
+					}
+					if _, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); err != nil {
+						return err
+					}
+
+				case "inFrameOrWorkTx":
+					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					w.host.beginTx()
+					triggered = true
+					plat.getAppHandler().Terminate()
+					assertDeferredInPlace(a, gpuBE.surfaces[0])
+					w.host.endTx()
 				}
 				return nil
 			})
@@ -1140,8 +1347,14 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 				t.Fatalf("phase %s final gpu closeCnt = %d, want 1", phase, gpuBE.closeCnt)
 			}
 			for i, s := range gpuBE.surfaces {
-				if s.closeCnt != 1 {
-					t.Fatalf("phase %s surface[%d] closeCnt = %d, want 1", phase, i, s.closeCnt)
+				if phase == "surfaceAbandon" && i == 0 {
+					if s.abandonCnt != 1 || s.closeCnt != 0 {
+						t.Fatalf("phase %s surface[0] abandon=%d close=%d, want 1/0", phase, s.abandonCnt, s.closeCnt)
+					}
+					continue
+				}
+				if s.closeCnt != 1 || s.abandonCnt != 0 {
+					t.Fatalf("phase %s surface[%d] close=%d abandon=%d, want 1/0", phase, i, s.closeCnt, s.abandonCnt)
 				}
 			}
 			if app.fonts.sys != nil || app.isAlive() {

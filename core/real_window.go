@@ -72,14 +72,16 @@ func snapshotWindowPhysSize(pw platform.Window, width, height, scale float32) (i
 
 func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, error) {
 	a := h.app
+	h.openingWinDepth++
+	defer func() {
+		h.openingWinDepth--
+	}()
 	fonts, err := a.ensureFonts(true, "")
 	if err != nil {
 		return nil, err
 	}
 	if err := h.ensureGPU(fonts); err != nil {
-		if len(a.windows) == 0 {
-			h.releaseGPUAndRaster()
-		}
+		h.releaseGPUIfNoWindows()
 		return nil, err
 	}
 
@@ -176,7 +178,12 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 
 	target := pw.Target()
 	wh.targetKind = target.Kind
-	surf, err := h.gpu.newSurface(target)
+	var surf renderSurface
+	err = h.withGPUOp(func() error {
+		var serr error
+		surf, serr = h.gpu.newSurface(target)
+		return serr
+	})
 	if err != nil {
 		wh.abortOpening(pw, false)
 		return nil, err
@@ -273,11 +280,13 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 	if wh.surface != nil {
 		surf := wh.surface
 		wh.surface = nil
-		if releaseHold == nil && wh.targetKind == platform.SurfaceXlib {
-			surf.Abandon()
-		} else {
-			surf.Close()
-		}
+		wh.appHost.withGPUOpVoid(func() {
+			if releaseHold == nil && wh.targetKind == platform.SurfaceXlib {
+				surf.Abandon()
+			} else {
+				surf.Close()
+			}
+		})
 	}
 	if releaseHold != nil {
 		releaseHold()
@@ -318,6 +327,10 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	}
 	tok := pushActiveUIApp(wh.win.app)
 	defer popActiveUIApp(tok)
+	wh.appHost.hostCallbackDepth++
+	defer func() {
+		wh.appHost.hostCallbackDepth--
+	}()
 	cx := wh.win.windowEventCx()
 	return fn(cx)
 }
@@ -361,15 +374,19 @@ func (wh *realWindowHost) handleClosed() {
 		w.meta.onClosed = nil
 		tok := pushActiveUIApp(a)
 		func() {
-			defer popActiveUIApp(tok)
+			h.hostCallbackDepth++
+			defer func() {
+				h.hostCallbackDepth--
+				popActiveUIApp(tok)
+			}()
 			onClosed()
 		}()
 	}
 
 	// Zero-window GPU release & quit-on-last only after all reentrant callbacks,
-	// re-verifying len(a.windows) == 0 and winOpenGen == snapGen.
-	if !h.shuttingDown && !h.shutdownDone && !platform.ActiveFFITripped() &&
-		len(a.windows) == 0 && h.winOpenGen == snapGen {
+	// re-verifying len(a.windows) == 0, !h.isStopping() (incl. !h.terminatePending),
+	// and winOpenGen == snapGen (D4674).
+	if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
 		h.releaseGPUAndRaster()
 		if a.quitOnLast {
 			a.Quit()

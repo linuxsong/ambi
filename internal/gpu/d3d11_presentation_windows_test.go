@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu/d3d11native"
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/win32"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -233,6 +232,12 @@ func TestD3D11PresentationFeedbackEndToEnd(t *testing.T) {
 			}
 			glassMS = 0
 		}
+		if queueMS < 0 {
+			if queueMS < -1.0 {
+				t.Fatalf("invalid negative queue_ms %.3f for frame %d", queueMS, id)
+			}
+			queueMS = 0
+		}
 		validGlass = append(validGlass, glassMS)
 		validQueue = append(validQueue, queueMS)
 		if err := cw.Write([]string{
@@ -272,7 +277,8 @@ func TestD3D11PresentationFeedbackEndToEnd(t *testing.T) {
 		if err != nil || gv < 0 {
 			t.Fatalf("invalid glass_ms %q (err=%v)", row[3], err)
 		}
-		if _, err := strconv.ParseFloat(row[4], 64); err != nil {
+		qv, err := strconv.ParseFloat(row[4], 64)
+		if err != nil || qv < 0 {
 			t.Fatalf("invalid queue_ms %q (err=%v)", row[4], err)
 		}
 		parsedValid++
@@ -305,5 +311,5 @@ func TestD3D11PresentationFeedbackEndToEnd(t *testing.T) {
 		queueStat = "none"
 	}
 	t.Logf("D3D11 presentation calibration: presented=%d settled=%d valid=%d disjoint=%d no_feedback=%d dwmOK=%d vblankOK=%d glass={%s} queue={%s} dwm={%s} format=%v",
-		presented, len(gotSamples), validCount, disjointCount, noFeedbackRows, dwmOKCount, vbOKCount, glassStat, queueStat, dwmSummary, webgpu.TextureFormatBGRA8Unorm)
+		presented, len(gotSamples), validCount, disjointCount, noFeedbackRows, dwmOKCount, vbOKCount, glassStat, queueStat, dwmSummary, surf.Format())
 }

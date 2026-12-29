@@ -146,6 +146,37 @@ func TestPresentationBinderAtomicContract(t *testing.T) {
 	}
 }
 
+func TestPresentationBinderConcurrentCancelAndAcquire(t *testing.T) {
+	b := NewPresentationBinder(nil)
+	var revived atomic.Bool
+	for i := range 2000 {
+		id := uint64(i + 1)
+		b.PrepareAcquire(id)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if got := b.takePendingAndMarkAcquired(); got == id {
+				// If CancelAcquire already won, neither pending nor acquired may hold id.
+				_ = b.takeAcquired(id)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			b.CancelAcquire(id)
+			b.mu.Lock()
+			if b.pending == id || b.acquired == id {
+				revived.Store(true)
+			}
+			b.mu.Unlock()
+		}()
+		wg.Wait()
+		if revived.Load() {
+			t.Fatalf("cancelled submitID %d revived during pending->acquired handoff", id)
+		}
+	}
+}
+
 func TestPresentationFeedbackNilBinderFastPath(t *testing.T) {
 	f := newFeedbackRig()
 	dev, surf := openFeedbackTestSurface(t, f, nil)
@@ -193,35 +224,93 @@ func TestPresentationFeedbackDisjointUnsupportedAndDeviceLost(t *testing.T) {
 			t.Fatalf("Present 1 = %v", pst)
 		}
 
-		// Frame 2: GetFrameStatistics returns DISJOINT during Present; old frame 1
-		// drains as Disjoint, while newly enqueued frame 2 stays tracked and settles cleanly.
+		// Frame 2: keep statsHR=0 and PresentCount=0 during CurrentTexture(2) so
+		// frame 1 stays queued, then inject DISJOINT before Present(2) to verify
+		// old-frame drain and new-frame enqueue survival within the same Present.
 		f.mu.Lock()
-		f.statsHR = dxgiErrorFrameStatisticsDisjoint
+		f.statsHR = 0
+		f.stats = dxgiFrameStatistics{PresentCount: 0}
 		f.lastCount = 2
 		f.mu.Unlock()
 		binder.PrepareAcquire(2)
-		// CurrentTexture polls frame 1 -> DISJOINT.
 		if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
 			t.Fatalf("CurrentTexture 2 = %v", st)
 		}
-		if len(got) != 1 || got[0].SubmitID != 1 || !got[0].Disjoint || got[0].SyncQPC != 0 {
-			t.Fatalf("frame 1 disjoint = %+v", got)
+		if len(got) != 0 {
+			t.Fatalf("frame 1 settled unexpectedly before Present 2: %+v", got)
 		}
-		// Present 2 enqueues frame 2, then stats recover on PollPresentFeedback.
+		f.mu.Lock()
+		f.statsHR = dxgiErrorFrameStatisticsDisjoint
+		f.mu.Unlock()
 		if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
 			t.Fatalf("Present 2 = %v", pst)
+		}
+		if len(got) != 1 || got[0].SubmitID != 1 || !got[0].Disjoint || got[0].SyncQPC != 0 {
+			t.Fatalf("frame 1 disjoint during Present 2 = %+v", got)
 		}
 		if dev.Fault() != nil || dev.DeviceLost() {
 			t.Fatalf("DISJOINT poisoned device: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 		}
 		f.mu.Lock()
 		f.statsHR = 0
-		f.stats = dxgiFrameStatistics{PresentCount: 2, SyncQPCTime: 12345}
+		f.stats = dxgiFrameStatistics{PresentCount: 2, SyncRefreshCount: 1, SyncQPCTime: 12345}
 		f.qpcVal = 12400
 		f.mu.Unlock()
 		dev.PollPresentFeedback(surf)
 		if len(got) != 2 || got[1].SubmitID != 2 || got[1].Disjoint || got[1].SyncQPC != 12345 || got[1].QPCNow != 12400 {
 			t.Fatalf("frame 2 recovery = %+v", got)
+		}
+	})
+
+	t.Run("present_nine_samples_no_drop", func(t *testing.T) {
+		f := newFeedbackRig()
+		var got []RawPresentFeedback
+		binder := NewPresentationBinder(func(fb RawPresentFeedback) { got = append(got, fb) })
+		dev, surf := openFeedbackTestSurface(t, f, binder)
+		defer dev.Close()
+		defer dev.ReleaseSurface(surf)
+
+		// Fill all 8 tracker slots with future PresentCounts (1..8) while stats stay at 0.
+		f.stats = dxgiFrameStatistics{PresentCount: 0}
+		for i := range presentTrackerCap {
+			f.mu.Lock()
+			f.lastCount = uint32(i + 1)
+			f.mu.Unlock()
+			binder.PrepareAcquire(uint64(10 + i))
+			if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("fill CurrentTexture(%d) = %v", i, st)
+			}
+			if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("fill Present(%d) = %v", i, pst)
+			}
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected 0 premature settlements while filling 8 slots, got %+v", got)
+		}
+		// Present frame 9: keep CurrentTexture stats pending, then inject DISJOINT
+		// plus non-device-lost GetLastPresentCount failure inside Present so all 9
+		// samples must be emitted without dropping the 9th entry.
+		binder.PrepareAcquire(99)
+		if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("9th CurrentTexture = %v", st)
+		}
+		f.mu.Lock()
+		f.statsHR = dxgiErrorFrameStatisticsDisjoint
+		f.lastCountHR = hrEFail
+		f.mu.Unlock()
+		if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("9th Present = %v", pst)
+		}
+		if len(got) != presentTrackerCap+1 {
+			t.Fatalf("expected all %d Disjoint samples, got %d: %+v", presentTrackerCap+1, len(got), got)
+		}
+		for i, fb := range got {
+			if !fb.Disjoint || fb.SyncQPC != 0 {
+				t.Fatalf("sample %d expected Disjoint with zero SyncQPC, got %+v", i, fb)
+			}
+		}
+		if got[presentTrackerCap].SubmitID != 99 {
+			t.Fatalf("9th sample SubmitID = %d, want 99", got[presentTrackerCap].SubmitID)
 		}
 	})
 
@@ -433,6 +522,13 @@ func TestPresentationFeedbackLifecycleSkipOccludedAndResize(t *testing.T) {
 	if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOccluded {
 		t.Fatalf("expected Occluded, got %v", pst)
 	}
+	dev.mu.Lock()
+	s, _ := dev.lookupSurfaceLocked(surf)
+	occCount := s.tracker.count
+	dev.mu.Unlock()
+	if occCount != 0 {
+		t.Fatalf("Occluded Present enqueued %d entries, want 0", occCount)
+	}
 	f.onPresent = func(_ uintptr, syncInterval, flags uint32, _ *dxgiPresentParameters) uint32 {
 		if flags == dxgiPresentTest && syncInterval == 0 {
 			return 0
@@ -446,6 +542,12 @@ func TestPresentationFeedbackLifecycleSkipOccludedAndResize(t *testing.T) {
 	if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOutdated {
 		t.Fatalf("expected Outdated, got %v", pst)
 	}
+	dev.mu.Lock()
+	outCount := s.tracker.count
+	dev.mu.Unlock()
+	if outCount != 0 {
+		t.Fatalf("Outdated Present enqueued %d entries, want 0", outCount)
+	}
 	f.onPresent = nil
 	dev.ConfigureSurface(surf, defaultSurfaceCfg(160, 120))
 
@@ -457,7 +559,6 @@ func TestPresentationFeedbackLifecycleSkipOccludedAndResize(t *testing.T) {
 		t.Fatalf("Present before resize = %v", pst)
 	}
 	dev.mu.Lock()
-	s, _ := dev.lookupSurfaceLocked(surf)
 	genBefore := s.configGen
 	countBefore := s.tracker.count
 	dev.mu.Unlock()
@@ -473,20 +574,24 @@ func TestPresentationFeedbackLifecycleSkipOccludedAndResize(t *testing.T) {
 		t.Fatalf("ResizeBuffers did not advance configGen/clear tracker: gen %d->%d count=%d", genBefore, genAfter, countAfter)
 	}
 
-	// Reentrant UnconfigureSurface during off-lock GetFrameStatistics drops stale sample.
+	// Reentrant UnconfigureSurface during off-lock GetFrameStatistics drops stale sample
+	// and resets tracker.count to zero.
 	f.lastCount = 5
 	binder.PrepareAcquire(30)
 	_, _ = dev.CurrentTexture(surf)
 	_ = dev.Present(surf)
 	f.onStats = func(_ int, _ uintptr, out *dxgiFrameStatistics) uint32 {
 		dev.UnconfigureSurface(surf)
-		*out = dxgiFrameStatistics{PresentCount: 5, SyncQPCTime: 5000}
+		*out = dxgiFrameStatistics{PresentCount: 5, SyncRefreshCount: 1, SyncQPCTime: 5000}
 		return 0
 	}
 	dev.PollPresentFeedback(surf)
 	f.onStats = nil
-	if len(got) != 0 {
-		t.Fatalf("stale sample leaked across reentrant UnconfigureSurface: %+v", got)
+	dev.mu.Lock()
+	unconfCount := s.tracker.count
+	dev.mu.Unlock()
+	if len(got) != 0 || unconfCount != 0 {
+		t.Fatalf("stale sample/tracker across reentrant UnconfigureSurface: got=%+v count=%d", got, unconfCount)
 	}
 }
 
@@ -514,12 +619,78 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 			t.Fatalf("Present = %v", pst)
 		}
 		f.mu.Lock()
-		f.stats = dxgiFrameStatistics{PresentCount: 1, SyncQPCTime: 9000}
+		f.stats = dxgiFrameStatistics{PresentCount: 1, SyncRefreshCount: 1, SyncQPCTime: 9000}
 		f.qpcVal = 9100
 		f.mu.Unlock()
 		dev.PollPresentFeedback(surf)
 		if !reentered.Load() || len(got) != 1 || got[0].SubmitID != 55 {
 			t.Fatalf("expected single reentrant callback for frame 55, reentered=%v got=%+v", reentered.Load(), got)
+		}
+	})
+
+	t.Run("current_texture_callback_reenter_configure_and_close", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			action func(d *Device, s webgpu.Surface)
+			wantSt webgpu.SurfaceStatus
+		}{
+			{
+				name: "reenter_configure",
+				action: func(d *Device, s webgpu.Surface) {
+					d.ConfigureSurface(s, defaultSurfaceCfg(160, 120))
+				},
+				wantSt: webgpu.SurfaceStatusOutdated,
+			},
+			{
+				name: "reenter_close",
+				action: func(d *Device, _ webgpu.Surface) {
+					d.Close()
+				},
+				wantSt: webgpu.SurfaceStatusError,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFeedbackRig()
+				var dev *Device
+				var surf webgpu.Surface
+				var reentered atomic.Bool
+				binder := NewPresentationBinder(func(RawPresentFeedback) {
+					if reentered.CompareAndSwap(false, true) {
+						tc.action(dev, surf)
+					}
+				})
+				dev, surf = openFeedbackTestSurface(t, f, binder)
+				if tc.name == "reenter_configure" {
+					defer dev.Close()
+					defer dev.ReleaseSurface(surf)
+				}
+				f.lastCount = 1
+				binder.PrepareAcquire(71)
+				if _, st := dev.CurrentTexture(surf); st != webgpu.SurfaceStatusOptimal {
+					t.Fatalf("setup CurrentTexture = %v", st)
+				}
+				if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOptimal {
+					t.Fatalf("setup Present = %v", pst)
+				}
+				f.mu.Lock()
+				f.stats = dxgiFrameStatistics{PresentCount: 1, SyncRefreshCount: 1, SyncQPCTime: 7000}
+				f.qpcVal = 7100
+				f.mu.Unlock()
+				binder.PrepareAcquire(72)
+				tex, st := dev.CurrentTexture(surf)
+				if !reentered.Load() {
+					t.Fatal("expected CurrentTexture callback to fire and reenter")
+				}
+				if tex != 0 || st != tc.wantSt {
+					t.Fatalf("post-reentry CurrentTexture = (%d, %v), want (0, %v)", tex, st, tc.wantSt)
+				}
+				dev.mu.Lock()
+				rem := len(dev.handles)
+				dev.mu.Unlock()
+				if tc.name == "reenter_close" && rem != 0 {
+					t.Fatalf("expected 0 remaining handles after reentrant Close, got %d", rem)
+				}
+			})
 		}
 	})
 
@@ -532,7 +703,7 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 			return 0
 		}
 		f.onStats = func(_ int, _ uintptr, out *dxgiFrameStatistics) uint32 {
-			*out = dxgiFrameStatistics{PresentCount: counter, SyncQPCTime: 10000 + int64(counter)}
+			*out = dxgiFrameStatistics{PresentCount: counter, SyncRefreshCount: 1, SyncQPCTime: 10000 + int64(counter)}
 			return 0
 		}
 		var lastFB RawPresentFeedback
@@ -562,8 +733,26 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 		defer runtime.GOMAXPROCS(prevProcs)
 		var frameID uint64 = 10
 		var m0, m1 runtime.MemStats
-		var fbAllocs, presentAllocs, nilPresentAllocs uint64
-		var settled [presentTrackerCap]RawPresentFeedback
+		var fbAllocs, nonEmptyPollAllocs, presentAllocs, nilPresentAllocs uint64
+		var settled [presentTrackerCap + 1]RawPresentFeedback
+
+		// Non-empty PollPresentFeedback (settle + emit) across 50 frames must allocate 0.
+		dev.mu.Lock()
+		s, _ := dev.lookupSurfaceLocked(surf)
+		b := s.bundle
+		myGen := s.configGen
+		dev.mu.Unlock()
+		for range 50 {
+			frameID++
+			counter++
+			dev.mu.Lock()
+			s.tracker.enqueue(frameID, counter, 10000+int64(counter))
+			dev.mu.Unlock()
+			runtime.ReadMemStats(&m0)
+			dev.PollPresentFeedback(surf)
+			runtime.ReadMemStats(&m1)
+			nonEmptyPollAllocs += m1.Mallocs - m0.Mallocs
+		}
 
 		// Baseline: nil-binder Present across 50 frames (Stage 3A).
 		devNil, surfNil := openFeedbackTestSurface(t, newFeedbackRig(), nil)
@@ -585,16 +774,13 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 
 		// Direct Stage 3B post-present feedback path across 50 frames.
 		dev.mu.Lock()
-		s, _ := dev.lookupSurfaceLocked(surf)
-		b := s.bundle
-		myGen := s.configGen
 		s.dxgiInFlight = true
 		dev.mu.Unlock()
 		for range 50 {
 			frameID++
 			runtime.ReadMemStats(&m0)
 			dev.mu.Lock()
-			st, n := dev.collectPostPresentFeedbackLocked(s, b, myGen, frameID, &settled)
+			st, n := dev.collectPostPresentFeedbackLocked(s, b, myGen, frameID, settled[:])
 			dev.mu.Unlock()
 			binder.emit(settled[:n])
 			runtime.ReadMemStats(&m1)
@@ -623,6 +809,9 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 			}
 			presentAllocs += m1.Mallocs - m0.Mallocs
 		}
+		if testing.CoverMode() == "" && nonEmptyPollAllocs != 0 {
+			t.Fatalf("non-empty PollPresentFeedback (settle+emit) allocated %d times across 50 frames, want 0", nonEmptyPollAllocs)
+		}
 		if testing.CoverMode() == "" && fbAllocs != 0 {
 			t.Fatalf("Stage 3B feedback collect+emit allocated %d times across 50 frames, want 0", fbAllocs)
 		}
@@ -632,8 +821,8 @@ func TestPresentationFeedbackReentryZeroDeadlockAndZeroAllocs(t *testing.T) {
 		if lastFB.SubmitID == 0 {
 			t.Fatal("expected presentation feedback samples during zero-alloc loop")
 		}
-		t.Logf("feedback zero-alloc check: pollAllocs=%v fbAllocs=%d presentAllocs=%d nilPresentAllocs=%d (coverMode=%q)",
-			pollAllocs, fbAllocs, presentAllocs, nilPresentAllocs, testing.CoverMode())
+		t.Logf("feedback zero-alloc check: pollAllocs=%v nonEmptyPollAllocs=%d fbAllocs=%d presentAllocs=%d nilPresentAllocs=%d (coverMode=%q)",
+			pollAllocs, nonEmptyPollAllocs, fbAllocs, presentAllocs, nilPresentAllocs, testing.CoverMode())
 	})
 }
 

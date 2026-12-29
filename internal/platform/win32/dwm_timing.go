@@ -238,19 +238,18 @@ func (c *QPCClock) ensure() *qpcClockAnchor {
 	if a := c.anchor.Load(); a != nil {
 		return a
 	}
-	return c.recalibrate(true)
+	return c.recalibrate(nil, true)
 }
 
-func (c *QPCClock) recalibrate(keepExisting bool) *qpcClockAnchor {
+func (c *QPCClock) recalibrate(prev *qpcClockAnchor, keepExisting bool) *qpcClockAnchor {
 	if c.sampleQPC == nil || c.sampleFreq == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if keepExisting {
-		if a := c.anchor.Load(); a != nil {
-			return a
-		}
+	// Reuse any newer anchor published by a racing goroutine to avoid redundant sampling.
+	if cur := c.anchor.Load(); cur != nil && (keepExisting || cur != prev) {
+		return cur
 	}
 	freq, ok := c.sampleFreq()
 	if !ok || freq == 0 {
@@ -313,13 +312,13 @@ func (c *QPCClock) Convert(now time.Time, syncQPC, qpcNow int64) (time.Time, boo
 		return time.Time{}, false
 	}
 	if _, recal := anchorNeedsRecal(a, now, qpcNow); recal {
-		a = c.recalibrate(false)
+		a = c.recalibrate(a, false)
 		if a == nil || !validRawQPCDelta(syncQPC, qpcNow, a.freq) {
 			return time.Time{}, false
 		}
 		hostElapsed := now.Sub(a.host)
 		expectedDelta, ok := qpcTicksToDuration(qpcNow-a.qpc, a.freq)
-		if !ok || hostElapsed > qpcRejectSkew || hostElapsed < -qpcRejectSkew {
+		if !ok {
 			return time.Time{}, false
 		}
 		skew := expectedDelta - hostElapsed

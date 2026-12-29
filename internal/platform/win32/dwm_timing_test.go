@@ -364,6 +364,10 @@ func TestQPCTicksToDurationBoundaries(t *testing.T) {
 	if d, ok := qpcTicksToDuration(math.MinInt64, 500_000_000); ok || d != 0 {
 		t.Fatalf("negative duration overflow = (%v, %v), want false", d, ok)
 	}
+	// Hits ns > uint64(math.MaxInt64)+1 after mulDiv succeeds.
+	if d, ok := qpcTicksToDuration(math.MinInt64, 750_000_000); ok || d != 0 {
+		t.Fatalf("negative duration range overflow (750MHz) = (%v, %v), want false", d, ok)
+	}
 }
 
 func TestQPCClockAnchorRecalibrationAndFeedback(t *testing.T) {
@@ -429,27 +433,88 @@ func TestQPCClockAnchorRecalibrationAndFeedback(t *testing.T) {
 		t.Fatal("expected rejection for rawDelta < -10s")
 	}
 
-	// Skew > 500 ms triggers automatic recalibration and succeeds.
+	// Skew > 500 ms triggers automatic recalibration and succeeds within +-100us.
 	sampleTime = base.Add(2 * time.Second)
 	sampleQPC = qpc + 2*int64(freq) + 750*int64(freq/1000)
 	step = 0
 	callNum = 0
-	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.IsZero() {
-		t.Fatalf("recalibration after >500ms skew failed: (%v, %v)", got, ok)
+	wantSkew := sampleTime.Add(-time.Millisecond)
+	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.Sub(wantSkew).Abs() > 100*time.Microsecond {
+		t.Fatalf("recalibration after >500ms skew = (%v, %v), want within 100us of %v", got, ok, wantSkew)
 	}
 
-	// Anchor older than 1 hour refreshes automatically.
+	// Anchor older than 1 hour refreshes automatically and stays accurate within +-100us.
 	sampleTime = base.Add(2 * time.Hour)
 	sampleQPC = qpc + int64(2*time.Hour/time.Second)*int64(freq)
 	step = 0
 	callNum = 0
-	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.IsZero() {
-		t.Fatalf("recalibration after >1h age failed: (%v, %v)", got, ok)
+	wantAge := sampleTime.Add(-time.Millisecond)
+	if got, ok := clk.Convert(sampleTime, sampleQPC-int64(freq/1000), sampleQPC); !ok || got.Sub(wantAge).Abs() > 100*time.Microsecond {
+		t.Fatalf("recalibration after >1h age = (%v, %v), want within 100us of %v", got, ok, wantAge)
+	}
+
+	// Consistent historical pair (H0-2h, Q0-2h) must succeed even after recalibrating
+	// to the newer anchor (H0, Q0), without tripping hostElapsed > qpcRejectSkew.
+	histTime := base
+	histQPC := qpc
+	wantHist := histTime.Add(-time.Millisecond)
+	step = 0
+	callNum = 0
+	if got, ok := clk.Convert(histTime, histQPC-int64(freq/1000), histQPC); !ok || got.Sub(wantHist).Abs() > 100*time.Microsecond {
+		t.Fatalf("consistent historical pair = (%v, %v), want within 100us of %v", got, ok, wantHist)
 	}
 
 	// Sample staying >10s skewed even after recalibration is honestly rejected.
 	if _, ok := clk.Convert(sampleTime, sampleQPC-15*int64(freq), sampleQPC-15*int64(freq)); ok {
 		t.Fatal("expected rejection when |skew| > 10s persists after recalibration")
+	}
+
+	// Concurrent callers witnessing the same stale anchor recalibrate only once.
+	var freqCalls sync.WaitGroup
+	var calCount int
+	var calMu sync.Mutex
+	gate := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var firstOnce sync.Once
+	raceClk := NewQPCClock(
+		func() time.Time { return base },
+		func() (int64, bool) { return qpc, true },
+		func() (uint64, bool) {
+			calMu.Lock()
+			calCount++
+			n := calCount
+			calMu.Unlock()
+			if n == 2 {
+				firstOnce.Do(func() { close(firstEntered) })
+				<-gate
+			}
+			return freq, true
+		},
+	)
+	if _, ok := raceClk.Convert(base, qpc, qpc); !ok {
+		t.Fatal("raceClk initial Convert failed")
+	}
+	staleAnchor := raceClk.anchor.Load()
+	freqCalls.Add(4)
+	go func() {
+		defer freqCalls.Done()
+		raceClk.recalibrate(staleAnchor, false)
+	}()
+	<-firstEntered
+	for range 3 {
+		go func() {
+			defer freqCalls.Done()
+			raceClk.recalibrate(staleAnchor, false)
+		}()
+	}
+	time.Sleep(10 * time.Millisecond)
+	close(gate)
+	freqCalls.Wait()
+	calMu.Lock()
+	gotCal := calCount
+	calMu.Unlock()
+	if gotCal != 2 {
+		t.Fatalf("concurrent recalibrate invoked sampleFreq %d times (1 initial + 1 race), want 2", gotCal)
 	}
 
 	// ConvertPresentFeedback honestly leaves PresentedAt zero on Disjoint/zero timestamps.

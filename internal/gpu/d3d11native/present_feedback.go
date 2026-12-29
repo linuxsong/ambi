@@ -19,7 +19,6 @@ type RawPresentFeedback struct {
 type pendingPresentEntry struct {
 	submitID     uint64
 	presentCount uint32
-	configGen    uint64
 }
 
 // presentTracker correlates presented DXGI PresentCount values with pending UI
@@ -48,7 +47,7 @@ func (t *presentTracker) pop() pendingPresentEntry {
 	return e
 }
 
-func (t *presentTracker) enqueue(submitID uint64, presentCount uint32, configGen uint64, qpcNow int64) (evicted RawPresentFeedback, hasEvicted bool) {
+func (t *presentTracker) enqueue(submitID uint64, presentCount uint32, qpcNow int64) (evicted RawPresentFeedback, hasEvicted bool) {
 	if submitID == 0 {
 		return RawPresentFeedback{}, false
 	}
@@ -66,7 +65,6 @@ func (t *presentTracker) enqueue(submitID uint64, presentCount uint32, configGen
 	t.entries[idx] = pendingPresentEntry{
 		submitID:     submitID,
 		presentCount: presentCount,
-		configGen:    configGen,
 	}
 	t.count++
 	return evicted, hasEvicted
@@ -75,7 +73,9 @@ func (t *presentTracker) enqueue(submitID uint64, presentCount uint32, configGen
 // settleOK matches pending entries against a successful GetFrameStatistics
 // sample using wrap-safe 32-bit PresentCount arithmetic. Skipped frames emit
 // Disjoint feedback instead of borrowing a newer frame's SyncQPC timestamp.
-func (t *presentTracker) settleOK(statCount uint32, syncQPC, qpcNow int64, out *[presentTrackerCap]RawPresentFeedback) int {
+// A single GetFrameStatistics sample maps to at most one frame, so matching
+// diff == 0 breaks immediately and is the only path that advances lastSettled.
+func (t *presentTracker) settleOK(statCount, syncRefreshCount uint32, syncQPC, qpcNow int64, out []RawPresentFeedback) int {
 	if t.count == 0 {
 		return 0
 	}
@@ -100,7 +100,7 @@ func (t *presentTracker) settleOK(statCount uint32, syncQPC, qpcNow int64, out *
 			n++
 			continue
 		}
-		valid := syncQPC > 0 && qpcNow > 0
+		valid := syncRefreshCount > 0 && syncQPC > 0 && qpcNow > 0
 		sample := RawPresentFeedback{
 			SubmitID:     e.submitID,
 			PresentCount: e.presentCount,
@@ -114,13 +114,14 @@ func (t *presentTracker) settleOK(statCount uint32, syncQPC, qpcNow int64, out *
 		n++
 		t.hasSettled = true
 		t.lastSettled = statCount
+		break
 	}
 	return n
 }
 
 // drainDisjoint pops every pending entry as Disjoint feedback and clears the
 // duplicate-suppression cursor so subsequent valid frames settle cleanly.
-func (t *presentTracker) drainDisjoint(qpcNow int64, out *[presentTrackerCap]RawPresentFeedback) int {
+func (t *presentTracker) drainDisjoint(qpcNow int64, out []RawPresentFeedback) int {
 	n := 0
 	for t.count > 0 && n < len(out) {
 		e := t.pop()

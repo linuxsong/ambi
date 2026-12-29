@@ -3,7 +3,7 @@
 package d3d11native
 
 import (
-	"sync/atomic"
+	"sync"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -14,9 +14,11 @@ var _ platform.PresentationBinder = (*PresentationBinder)(nil)
 // D3D11 surface. It is a comparable pointer type suitable for storage in
 // platform.SurfaceTarget.Binder and delivers RawPresentFeedback samples only
 // after device locks and surface wait groups have been released.
+// Lock order: d.mu -> PresentationBinder.mu; onRaw is never called under mu.
 type PresentationBinder struct {
-	pending  atomic.Uint64
-	acquired atomic.Uint64
+	mu       sync.Mutex
+	pending  uint64
+	acquired uint64
 	onRaw    func(RawPresentFeedback)
 }
 
@@ -32,7 +34,9 @@ func (b *PresentationBinder) PrepareAcquire(submitID uint64) {
 	if b == nil {
 		return
 	}
-	b.pending.Store(submitID)
+	b.mu.Lock()
+	b.pending = submitID
+	b.mu.Unlock()
 }
 
 // CancelAcquire clears submitID from pending or acquired state without
@@ -41,18 +45,27 @@ func (b *PresentationBinder) CancelAcquire(submitID uint64) {
 	if b == nil || submitID == 0 {
 		return
 	}
-	b.pending.CompareAndSwap(submitID, 0)
-	b.acquired.CompareAndSwap(submitID, 0)
+	b.mu.Lock()
+	if b.pending == submitID {
+		b.pending = 0
+	}
+	if b.acquired == submitID {
+		b.acquired = 0
+	}
+	b.mu.Unlock()
 }
 
 func (b *PresentationBinder) takePendingAndMarkAcquired() uint64 {
 	if b == nil {
 		return 0
 	}
-	id := b.pending.Swap(0)
+	b.mu.Lock()
+	id := b.pending
+	b.pending = 0
 	if id != 0 {
-		b.acquired.Store(id)
+		b.acquired = id
 	}
+	b.mu.Unlock()
 	return id
 }
 
@@ -60,16 +73,24 @@ func (b *PresentationBinder) clearAcquired(submitID uint64) {
 	if b == nil || submitID == 0 {
 		return
 	}
-	b.acquired.CompareAndSwap(submitID, 0)
+	b.mu.Lock()
+	if b.acquired == submitID {
+		b.acquired = 0
+	}
+	b.mu.Unlock()
 }
 
 func (b *PresentationBinder) takeAcquired(submitID uint64) uint64 {
 	if b == nil || submitID == 0 {
 		return 0
 	}
-	if b.acquired.CompareAndSwap(submitID, 0) {
+	b.mu.Lock()
+	if b.acquired == submitID {
+		b.acquired = 0
+		b.mu.Unlock()
 		return submitID
 	}
+	b.mu.Unlock()
 	return 0
 }
 

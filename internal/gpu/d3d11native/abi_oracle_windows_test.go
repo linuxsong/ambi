@@ -280,6 +280,16 @@ func activeStructLayoutTable() map[string]oracleStructSnapshot {
 				"pScrollOffset":   int(unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset)),
 			},
 		},
+		"DXGI_FRAME_STATISTICS": {
+			Size: int(unsafe.Sizeof(dxgiFrameStatistics{})),
+			Offsets: map[string]int{
+				"PresentCount":        int(unsafe.Offsetof(dxgiFrameStatistics{}.PresentCount)),
+				"PresentRefreshCount": int(unsafe.Offsetof(dxgiFrameStatistics{}.PresentRefreshCount)),
+				"SyncRefreshCount":    int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncRefreshCount)),
+				"SyncQPCTime":         int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncQPCTime)),
+				"SyncGPUTime":         int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncGPUTime)),
+			},
+		},
 	}
 }
 
@@ -296,8 +306,8 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 	if snap.OracleStatus != "msvc_verified" && !(allowPending && snap.OracleStatus == "pending_msvc_ci") {
 		t.Fatalf("oracle_status = %q, want msvc_verified", snap.OracleStatus)
 	}
-	if got := len(activeCOMSlotTable); got != 58 {
-		t.Fatalf("activeCOMSlotTable has %d slots, Stage 3A whitelist requires exact 58", got)
+	if got := len(activeCOMSlotTable); got != 60 {
+		t.Fatalf("activeCOMSlotTable has %d slots, Stage 3B whitelist requires exact 60", got)
 	}
 	if got := len(activeCOMIIDTable); got != 11 {
 		t.Fatalf("activeCOMIIDTable has %d IIDs, Stage 3A whitelist requires exact 11", got)
@@ -322,8 +332,8 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 		}
 	}
 	structs := activeStructLayoutTable()
-	if len(structs) != 22 {
-		t.Fatalf("activeStructLayoutTable has %d structs, want 22", len(structs))
+	if len(structs) != 23 {
+		t.Fatalf("activeStructLayoutTable has %d structs, want 23", len(structs))
 	}
 	for name, got := range structs {
 		want, ok := snap.Structs[name]
@@ -351,6 +361,7 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 		"DXGI_MWA_NO_ALT_ENTER":                              uint64(dxgiMWANoAltEnter),
 		"DXGI_PRESENT_TEST":                                  uint64(dxgiPresentTest),
 		"DXGI_STATUS_OCCLUDED":                               uint64(dxgiStatusOccluded),
+		"DXGI_ERROR_FRAME_STATISTICS_DISJOINT":               uint64(dxgiErrorFrameStatisticsDisjoint),
 	}
 	for name, want := range wantConstants {
 		got, ok := snap.Constants[name]

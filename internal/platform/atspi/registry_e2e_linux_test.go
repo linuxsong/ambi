@@ -750,3 +750,318 @@ finishedTbl:
 		return mgr.state == mgrIdle
 	})
 }
+
+func TestRegistryE2ETextEditableText(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regOwner := startRealRegistryd(t, addr)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatal("python3 required when AMBI_REQUIRE_ATSPI_CONSTANTS=1")
+		}
+		t.Skip("python3 unavailable")
+	}
+	if err := exec.Command(py, "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi").Run(); err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("gi.repository.Atspi required when AMBI_REQUIRE_ATSPI_CONSTANTS=1: %v", err)
+		}
+		t.Skip("gi.repository.Atspi unavailable")
+	}
+
+	h := newTextTestHandler()
+	h.fields["tf"] = &textTestField{
+		text: "hello 你🌱z", anchor: 0, caret: 5, markStart: -1, focused: true, axTextTarget: true, returnOK: true,
+		lines: []platform.TextLine{makeSimpleLine("hello 你🌱z", 10, 50, 20, false)},
+	}
+	h.fields["ro"] = &textTestField{text: "locked", anchor: -1, caret: -1, markStart: -1, returnOK: true}
+	h.fields["pw"] = &textTestField{
+		text: "你🌱", anchor: 0, caret: 0, markStart: -1, secure: true, maskedLen: 2, axTextTarget: true, returnOK: true,
+		lines: []platform.TextLine{{ID: 1, Start: 0, End: 7, X: 10, Y: 130, Width: 40, Height: 20, Clusters: []int{3, 4}, ClusterX: []float32{10, 30}, ClusterWidth: []float32{20, 20}}},
+	}
+	h.focusedID = "tf"
+
+	root := &platform.AXNode{
+		ID: "win", Role: "window", Label: "TextE2E", W: 500, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "Caption", X: 10, Y: 10, W: 120, H: 20, Checked: -1},
+			{ID: "tf", Role: "textfield", Label: "Editor", X: 10, Y: 50, W: 300, H: 30, Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "ro", Role: "textfield", Label: "ReadOnly", ReadOnly: true, X: 10, Y: 90, W: 200, H: 30, Checked: -1, Actions: []string{"focus"}},
+			{ID: "pw", Role: "textfield", Label: "Password", Secure: true, X: 10, Y: 130, W: 200, H: 30, Checked: -1, Actions: []string{"focus", "set_value"}},
+			{ID: "dt", Role: "datefield", Label: "Date", Value: "2026-12-29", X: 10, Y: 170, W: 160, H: 30, Checked: -1, Actions: []string{"set_value"}},
+		},
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+	})
+	posted := make(chan func(), 128)
+	w := newWindowAdapter(mgr, h, 1, func(fn func()) { posted <- fn }, nil)
+	w.SetFocused(true)
+	w.SetRoot(root)
+
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1,
+	})
+	waitUntil(t, "text e2e active", func() bool {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				active, _, _ := mgr.windowTarget(w.winID)
+				return active
+			}
+		}
+	})
+	w.Update()
+
+	runPy := func(script string, extraArgs ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		args := append([]string{"-c", script, addr}, extraArgs...)
+		cmd := exec.CommandContext(ctx, py, args...)
+		cmd.Env = []string{
+			"AT_SPI_BUS_ADDRESS=" + addr,
+			"DBUS_SESSION_BUS_ADDRESS=" + addr,
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"HOME=" + t.TempDir(),
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		done := make(chan struct{})
+		var out []byte
+		var runErr error
+		go func() {
+			defer close(done)
+			out, runErr = cmd.Output()
+		}()
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-done:
+				if runErr != nil {
+					t.Fatalf("python text E2E failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+				}
+				return
+			}
+		}
+	}
+
+	prelude := `
+import json, os, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+os.environ["AT_SPI_BUS_ADDRESS"] = sys.argv[1]
+Atspi.init()
+desk = Atspi.get_desktop(0)
+app = None
+for i in range(desk.get_child_count()):
+    c = desk.get_child_at_index(i)
+    if c is not None and c.get_application() is not None and c.get_toolkit_name() == "ambi":
+        app = c
+        break
+assert app is not None, "ambi app missing"
+win = app.get_child_at_index(0)
+lbl_node = win.get_child_at_index(0)
+tf_node = win.get_child_at_index(1)
+ro_node = win.get_child_at_index(2)
+pw_node = win.get_child_at_index(3)
+dt_node = win.get_child_at_index(4)
+`
+
+	// Phase 1: Full Text + EditableText wire decoding via libatspi 2.62.
+	runPy(prelude + `
+lbl_t = lbl_node.get_text_iface()
+assert lbl_t is not None and lbl_node.get_editable_text_iface() is None
+assert Atspi.Text.get_text(lbl_t, 0, -1) == "Caption"
+assert Atspi.Text.get_caret_offset(lbl_t) == -1
+
+t = tf_node.get_text_iface()
+e = tf_node.get_editable_text_iface()
+assert t is not None and e is not None
+assert Atspi.Text.get_character_count(t) == 9
+assert Atspi.Text.get_caret_offset(t) == 5
+assert Atspi.Text.get_text(t, 0, -1) == "hello 你🌱z"
+assert chr(Atspi.Text.get_character_at_offset(t, 6)) == "你"
+assert chr(Atspi.Text.get_character_at_offset(t, 7)) == "🌱"
+
+expected_at = {
+    0: ("h", 0, 1),
+    1: ("hello ", 0, 6),
+    2: ("hello", 0, 5),
+    3: ("hello 你🌱z", 0, 9),
+    4: ("hello 你🌱z", 0, 9),
+    5: ("hello 你🌱z", 0, 9),
+    6: ("hello 你🌱z", 0, 9),
+}
+expected_before = {
+    0: (" ", 5, 6),
+    1: ("hello ", 0, 6),
+    2: ("hello", 0, 5),
+    3: ("", 0, 0),
+    4: ("", 0, 0),
+    5: ("", 0, 0),
+    6: ("", 0, 0),
+}
+expected_after = {
+    0: ("e", 1, 2),
+    1: ("你🌱z", 6, 9),
+    2: (" 你🌱z", 5, 9),
+    3: ("", 9, 9),
+    4: ("", 9, 9),
+    5: ("", 9, 9),
+    6: ("", 9, 9),
+}
+for bt in range(7):
+    br_b = Atspi.Text.get_text_before_offset(t, 6, bt)
+    assert (br_b.content, br_b.start_offset, br_b.end_offset) == expected_before[bt], (bt, br_b.content, br_b.start_offset, br_b.end_offset)
+    br_a = Atspi.Text.get_text_at_offset(t, 0, bt)
+    assert (br_a.content, br_a.start_offset, br_a.end_offset) == expected_at[bt], (bt, br_a.content, br_a.start_offset, br_a.end_offset)
+    br_f = Atspi.Text.get_text_after_offset(t, 0, bt)
+    assert (br_f.content, br_f.start_offset, br_f.end_offset) == expected_after[bt], (bt, br_f.content, br_f.start_offset, br_f.end_offset)
+expected_gran = {
+    0: ("h", 0, 1),
+    1: ("hello ", 0, 6),
+    2: ("hello 你🌱z", 0, 9),
+    3: ("hello 你🌱z", 0, 9),
+    4: ("hello 你🌱z", 0, 9),
+}
+for gran in range(5):
+    sr = Atspi.Text.get_string_at_offset(t, 0, gran)
+    assert (sr.content, sr.start_offset, sr.end_offset) == expected_gran[gran], (gran, sr.content, sr.start_offset, sr.end_offset)
+
+ext = Atspi.Text.get_character_extents(t, 0, Atspi.CoordType.WINDOW)
+assert ext.width == 10 and ext.height == 20, (ext.x, ext.y, ext.width, ext.height)
+rext = Atspi.Text.get_range_extents(t, 0, 2, Atspi.CoordType.WINDOW)
+assert rext.width == 20 and rext.height == 20, (rext.x, rext.y, rext.width, rext.height)
+assert Atspi.Text.get_offset_at_point(t, 15, 55, Atspi.CoordType.WINDOW) == 0
+
+assert Atspi.Text.get_n_selections(t) == 1
+sel = Atspi.Text.get_selection(t, 0)
+assert (sel.start_offset, sel.end_offset) == (0, 5), (sel.start_offset, sel.end_offset)
+assert Atspi.Text.set_caret_offset(t, 2) is True
+assert Atspi.Text.set_selection(t, 0, 4, 1) is True
+assert Atspi.Text.remove_selection(t, 0) is True
+assert Atspi.Text.add_selection(t, 0, 3) is True
+
+def_attrs = Atspi.Text.get_default_attributes(t)
+assert isinstance(def_attrs, dict) and len(def_attrs) == 0
+assert Atspi.Text.get_text_attribute_value(t, 0, "weight") == ""
+ar = Atspi.Text.get_attribute_run(t, 0, True)
+assert ar.start_offset == 0 and ar.end_offset == 9
+attrs, ast, aen = Atspi.Text.get_text_attributes(t, 0)
+assert (ast, aen) == (0, 9) and len(attrs) == 0
+
+# PyGObject on libatspi 2.62 crashes reading GArray<AtspiTextRange> returned by
+# Atspi.Text.get_bounded_ranges; call libatspi's C API directly to verify the
+# exact a(iisv) wire decoder in libatspi 2.62.
+import ctypes
+lib = ctypes.CDLL("libatspi.so.0")
+lib.atspi_text_get_bounded_ranges.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+lib.atspi_text_get_bounded_ranges.restype = ctypes.c_void_p
+py_capsule_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+py_capsule_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+py_capsule_ptr.restype = ctypes.c_void_p
+class GArray(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("len", ctypes.c_uint)]
+class TextRangeC(ctypes.Structure):
+    _fields_ = [("start", ctypes.c_int), ("end", ctypes.c_int), ("content", ctypes.c_char_p)]
+errp = ctypes.c_void_p(0)
+ga_ptr = lib.atspi_text_get_bounded_ranges(py_capsule_ptr(t.__gpointer__, None), 10, 50, 25, 20, int(Atspi.CoordType.WINDOW), int(Atspi.TextClipType.NONE), int(Atspi.TextClipType.NONE), ctypes.byref(errp))
+assert errp.value is None and ga_ptr is not None
+ga = ctypes.cast(ga_ptr, ctypes.POINTER(GArray)).contents
+assert ga.len == 1, ga.len
+tr0 = ctypes.cast(ga.data, ctypes.POINTER(TextRangeC))[0]
+assert (tr0.start, tr0.end, tr0.content.decode("utf-8")) == (0, 3, "hel"), (tr0.start, tr0.end, tr0.content)
+glib = ctypes.CDLL("libglib-2.0.so.0")
+glib.g_array_unref.argtypes = [ctypes.c_void_p]
+glib.g_array_unref(ga_ptr)
+assert Atspi.Text.scroll_substring_to(t, 0, 1, Atspi.ScrollType.ANYWHERE) is False
+assert Atspi.Text.scroll_substring_to_point(t, 0, 1, Atspi.CoordType.WINDOW, 0, 0) is False
+
+# EditableText: consecutive delete_text -> insert_text with multi-byte UTF-8 length checks.
+assert Atspi.EditableText.delete_text(e, 0, 5) is True
+assert Atspi.EditableText.insert_text(e, 0, "你🌱z", -1) is True
+assert Atspi.Text.get_text(t, 0, -1) == "你🌱z 你🌱z", Atspi.Text.get_text(t, 0, -1)
+assert Atspi.EditableText.insert_text(e, 0, "你🌱z", 2) is False
+assert Atspi.EditableText.insert_text(e, 0, "你🌱z", 3) is True
+assert Atspi.Text.get_text(t, 0, -1) == "你你🌱z 你🌱z", Atspi.Text.get_text(t, 0, -1)
+Atspi.EditableText.copy_text(e, 0, 2)
+assert Atspi.EditableText.cut_text(e, 0, 2) is False
+assert Atspi.EditableText.paste_text(e, 0) is False
+
+# Read-only retains EditableText and returns False.
+ro_e = ro_node.get_editable_text_iface()
+assert ro_e is not None
+assert Atspi.EditableText.set_text_contents(ro_e, "nope") is False
+
+# Unfocused datefield D4640 set_text_contents succeeds.
+dt_e = dt_node.get_editable_text_iface()
+dt_t = dt_node.get_text_iface()
+assert dt_e is not None and dt_t is not None
+assert Atspi.Text.get_text(dt_t, 0, -1) == "2026-12-29"
+assert Atspi.EditableText.set_text_contents(dt_e, "2027-01-01") is True
+
+# Unfocused password starts at 2 bullets and denies EditableText writes.
+pw_t = pw_node.get_text_iface()
+pw_e = pw_node.get_editable_text_iface()
+assert Atspi.Text.get_text(pw_t, 0, -1) == "••"
+assert Atspi.EditableText.set_text_contents(pw_e, "x") is False
+print(json.dumps({"ok": True}))
+`)
+
+	// Phase 2: Password MaskedLength refresh without SetRoot (!dirty Update).
+	h.mu.Lock()
+	h.fields["pw"].maskedLen = 3
+	h.mu.Unlock()
+	w.Update()
+	runPy(prelude + `
+pw_t = pw_node.get_text_iface()
+assert Atspi.Text.get_text(pw_t, 0, -1) == "•••", Atspi.Text.get_text(pw_t, 0, -1)
+assert Atspi.Text.get_character_count(pw_t) == 3
+print(json.dumps({"ok": True}))
+`)
+
+	// Phase 3: Composing focused field rejects set_text_contents; focused password set_selection maps raw UTF-8 bytes.
+	h.mu.Lock()
+	h.fields["tf"].markStart, h.fields["tf"].markEnd = 0, 1
+	h.mu.Unlock()
+	runPy(prelude + `
+assert Atspi.EditableText.set_text_contents(tf_node.get_editable_text_iface(), "blocked") is False
+print(json.dumps({"ok": True}))
+`)
+
+	h.mu.Lock()
+	h.fields["tf"].markStart, h.fields["tf"].markEnd = -1, -1
+	h.fields["tf"].focused = false
+	h.fields["pw"].focused = true
+	h.focusedID = "pw"
+	root.Children[1].Focused = false
+	root.Children[3].Focused = true
+	h.mu.Unlock()
+	w.SetRoot(root)
+	w.Update()
+	runPy(prelude + `
+pw_t = pw_node.get_text_iface()
+assert Atspi.Text.get_text(pw_t, 0, -1) == "••"
+assert Atspi.Text.set_selection(pw_t, 0, 0, 2) is True
+print(json.dumps({"ok": True}))
+`)
+	if h.fields["pw"].anchor != 0 || h.fields["pw"].caret != 7 {
+		t.Fatalf("E2E password selection mapped to (%d,%d), want (0,7)", h.fields["pw"].anchor, h.fields["pw"].caret)
+	}
+
+	w.Close()
+	waitUntil(t, "text e2e manager idle", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.state == mgrIdle
+	})
+}

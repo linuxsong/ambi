@@ -67,8 +67,8 @@ func TestWin32UIANativeStage1Metrics(t *testing.T) {
 		w.syncAccessibilityFocus()
 		w.accessibilityScaleChanged()
 		p.flushAccessibility()
-		if res := w.Announce("ignored", false); res != platform.AnnounceUnsupported {
-			t.Fatalf("Announce = %v, want AnnounceUnsupported", res)
+		if res := w.Announce("ignored", false); res != platform.AnnounceNoListener {
+			t.Fatalf("Announce = %v, want AnnounceNoListener", res)
 		}
 	})
 	w.hidden = true

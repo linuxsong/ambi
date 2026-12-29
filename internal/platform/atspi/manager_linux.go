@@ -216,10 +216,23 @@ func (m *busManager) enqueueAnnouncement(winID, policyGen, winEpoch uint64, mess
 }
 
 func (m *busManager) cancelWindowAnnouncements(winID uint64) {
+	if m == nil || winID == 0 {
+		return
+	}
 	m.pubMu.Lock()
-	sender := m.pubSender
+	cutoff := fallbackSlotBase + m.nextFallbackID.Load()
+	// Strip the canceled fallback slot from m.snapshot in place without pushing
+	// a snapshot to pubSender, keeping GetItems()/reconnect clean without
+	// preemptively publishing a dirty root.
+	if cur := m.snapshot.Load(); cur != nil && cur.connGen == m.pubConnGen {
+		if ep, ok := m.winEpochByWinID[winID]; ok {
+			if ws := cur.windows[ep]; ws != nil && ws.fallbackSlotID != 0 && ws.fallbackSlotID <= cutoff {
+				m.snapshot.Store(cloneSnapshotWithoutFallbackNode(cur, ep, ws.fallbackSlotID))
+			}
+		}
+	}
+	m.pubSender.cancelWindowAnnouncements(winID, cutoff)
 	m.pubMu.Unlock()
-	sender.cancelWindowAnnouncements(winID)
 }
 
 func defaultManagerBackoff(step int) time.Duration {
@@ -837,7 +850,11 @@ func (m *busManager) withdrawPublication(nextState PubState) {
 	m.policyGen++
 	m.pubState = nextState
 	m.pubConnGen = connGen
+	cutoff := fallbackSlotBase + m.nextFallbackID.Load()
 	for _, b := range m.allowedEpochs {
+		if m.pubSender != nil {
+			m.pubSender.cancelWindowAnnouncements(b.winID, cutoff)
+		}
 		retireQueues = append(retireQueues, b.queue)
 	}
 	clear(m.allowedEpochs)
@@ -913,9 +930,13 @@ func (m *busManager) syncActiveEpochsLocked(
 		clear(m.allowedEpochs)
 		clear(m.winEpochByWinID)
 	} else {
+		cutoff := fallbackSlotBase + m.nextFallbackID.Load()
 		for ep, b := range m.allowedEpochs {
 			if _, ok := liveIDs[b.winID]; ok {
 				continue
+			}
+			if m.pubSender != nil {
+				m.pubSender.cancelWindowAnnouncements(b.winID, cutoff)
 			}
 			*retireQueues = append(*retireQueues, b.queue)
 			delete(m.allowedEpochs, ep)

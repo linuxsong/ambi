@@ -16,7 +16,6 @@ type senderBatch struct {
 	readyPending  bool
 	hasSnap       bool
 	snap          *busSnapshot
-	snapRefs      []fallbackCancelRef
 	ordered       []busSignal
 	overflow      bool
 	overflowError string
@@ -36,17 +35,17 @@ type signalSender struct {
 	onWriteFail func(connGen uint64)
 	emitFn      func(path dbus.ObjectPath, name string, values ...any) error
 
-	mu             sync.Mutex
-	closed         bool
-	readyPending   bool
-	latestSnap     *busSnapshot
-	latestSnapRefs []fallbackCancelRef
-	hasLatestSnap  bool
-	ordered        []busSignal
-	cancelGen      map[uint64]uint64
-	overflow       bool
-	overflowReason string
-	overflowOnce   sync.Once
+	mu                   sync.Mutex
+	closed               bool
+	readyPending         bool
+	latestSnap           *busSnapshot
+	hasLatestSnap        bool
+	ordered              []busSignal
+	cancelGen            map[uint64]uint64
+	canceledFallbackUpTo map[uint64]uint64
+	overflow             bool
+	overflowReason       string
+	overflowOnce         sync.Once
 
 	wakeCh chan struct{}
 	done   chan struct{}
@@ -71,16 +70,17 @@ func newSignalSender(
 		emitFn = conn.Emit
 	}
 	s := &signalSender{
-		connGen:     connGen,
-		conn:        conn,
-		busName:     busName,
-		orderedCap:  orderedCap,
-		onOverflow:  onOverflow,
-		onWriteFail: onWriteFail,
-		emitFn:      emitFn,
-		cancelGen:   make(map[uint64]uint64),
-		wakeCh:      make(chan struct{}, 1),
-		done:        make(chan struct{}),
+		connGen:              connGen,
+		conn:                 conn,
+		busName:              busName,
+		orderedCap:           orderedCap,
+		onOverflow:           onOverflow,
+		onWriteFail:          onWriteFail,
+		emitFn:               emitFn,
+		cancelGen:            make(map[uint64]uint64),
+		canceledFallbackUpTo: make(map[uint64]uint64),
+		wakeCh:               make(chan struct{}, 1),
+		done:                 make(chan struct{}),
 	}
 	go s.run()
 	return s
@@ -109,26 +109,6 @@ func (s *signalSender) markReady() {
 	notifyWake(s.wakeCh)
 }
 
-func (s *signalSender) captureFallbackCancelRefsLocked(snap *busSnapshot) []fallbackCancelRef {
-	if snap == nil || len(snap.sortedEpochs) == 0 {
-		return nil
-	}
-	var refs []fallbackCancelRef
-	for _, ep := range snap.sortedEpochs {
-		ws := snap.windows[ep]
-		if ws == nil || ws.fallbackSlotID == 0 {
-			continue
-		}
-		refs = append(refs, fallbackCancelRef{
-			winID:     ws.winID,
-			winEpoch:  ws.winEpoch,
-			slotID:    ws.fallbackSlotID,
-			cancelGen: s.cancelGen[ws.winID],
-		})
-	}
-	return refs
-}
-
 func (s *signalSender) publishSnapshot(snap *busSnapshot) {
 	if s == nil {
 		return
@@ -139,7 +119,6 @@ func (s *signalSender) publishSnapshot(snap *busSnapshot) {
 		return
 	}
 	s.latestSnap = snap
-	s.latestSnapRefs = s.captureFallbackCancelRefsLocked(snap)
 	s.hasLatestSnap = true
 	s.mu.Unlock()
 	notifyWake(s.wakeCh)
@@ -158,28 +137,19 @@ func (s *signalSender) appendOrderedLocked(sig busSignal) (accepted, overflowed 
 		s.overflowReason = "ordered AT-SPI event queue overflow"
 		s.ordered = nil
 		s.latestSnap = nil
-		s.latestSnapRefs = nil
 		s.hasLatestSnap = false
 		return false, true, s.overflowReason
 	}
 	if s.hasLatestSnap {
 		s.ordered = append(s.ordered, busSignal{
-			kind:         sigSnapshotBarrier,
-			snap:         s.latestSnap,
-			fallbackRefs: s.latestSnapRefs,
+			kind: sigSnapshotBarrier,
+			snap: s.latestSnap,
 		})
 		s.latestSnap = nil
-		s.latestSnapRefs = nil
 		s.hasLatestSnap = false
 	}
-	switch sig.kind {
-	case sigAnnouncement:
-		if sig.winID != 0 {
-			sig.cancelGen = s.cancelGen[sig.winID]
-		}
-	case sigSnapshotBarrier:
-		sig.fallbackRefs = s.captureFallbackCancelRefsLocked(sig.snap)
-	case sigCacheReady, sigCacheAdd, sigCacheRemove, sigEvent:
+	if sig.kind == sigAnnouncement && sig.winID != 0 {
+		sig.cancelGen = s.cancelGen[sig.winID]
 	}
 	s.ordered = append(s.ordered, sig)
 	return true, false, ""
@@ -218,10 +188,11 @@ func (s *signalSender) enqueueOrdered(sig busSignal) (accepted, overflowed bool)
 	return accepted, overflowed
 }
 
-// cancelWindowAnnouncements advances winID's cancellation generation and drops
+// cancelWindowAnnouncements advances winID's direct-announcement generation,
+// raises winID's monotonic fallback slot cancellation watermark, and drops
 // queued direct Announcement signals belonging to winID. Snapshot barriers stay
 // queued so non-announcement tree changes are preserved after fallback stripping.
-func (s *signalSender) cancelWindowAnnouncements(winID uint64) {
+func (s *signalSender) cancelWindowAnnouncements(winID, fallbackCutoff uint64) {
 	if s == nil || winID == 0 {
 		return
 	}
@@ -231,6 +202,14 @@ func (s *signalSender) cancelWindowAnnouncements(winID uint64) {
 			s.cancelGen = make(map[uint64]uint64)
 		}
 		s.cancelGen[winID]++
+		if fallbackCutoff > 0 {
+			if s.canceledFallbackUpTo == nil {
+				s.canceledFallbackUpTo = make(map[uint64]uint64)
+			}
+			if fallbackCutoff > s.canceledFallbackUpTo[winID] {
+				s.canceledFallbackUpTo[winID] = fallbackCutoff
+			}
+		}
 		if len(s.ordered) > 0 {
 			dst := 0
 			for i := range s.ordered {
@@ -268,7 +247,6 @@ func (s *signalSender) beginClose() {
 	s.closed = true
 	s.ordered = nil
 	s.latestSnap = nil
-	s.latestSnapRefs = nil
 	s.hasLatestSnap = false
 	s.readyPending = false
 	s.mu.Unlock()
@@ -299,9 +277,7 @@ func (s *signalSender) takeBatch() (batch senderBatch, hasWork, closed bool) {
 	if s.hasLatestSnap {
 		batch.hasSnap = true
 		batch.snap = s.latestSnap
-		batch.snapRefs = s.latestSnapRefs
 		s.latestSnap = nil
-		s.latestSnapRefs = nil
 		s.hasLatestSnap = false
 	}
 	if len(s.ordered) > 0 {
@@ -353,7 +329,7 @@ func (s *signalSender) processBatch(batch senderBatch) bool {
 	for i := range batch.ordered {
 		sig := &batch.ordered[i]
 		if sig.kind == sigSnapshotBarrier {
-			if !s.emitSnapshotDiffFiltered(sig.snap, sig.fallbackRefs) {
+			if !s.emitSnapshotDiffFiltered(sig.snap) {
 				return false
 			}
 			continue
@@ -365,17 +341,44 @@ func (s *signalSender) processBatch(batch senderBatch) bool {
 			return false
 		}
 	}
-	if batch.hasSnap && !s.emitSnapshotDiffFiltered(batch.snap, batch.snapRefs) {
+	if batch.hasSnap && !s.emitSnapshotDiffFiltered(batch.snap) {
 		return false
 	}
 	return true
 }
 
-func (s *signalSender) emitSnapshotDiffFiltered(snap *busSnapshot, refs []fallbackCancelRef) bool {
-	for _, ref := range refs {
-		if s.isAnnouncementCanceled(ref.winID, ref.cancelGen) {
-			snap = cloneSnapshotWithoutFallbackNode(snap, ref.winEpoch, ref.slotID)
+func (s *signalSender) emitSnapshotDiffFiltered(snap *busSnapshot) bool {
+	if snap == nil || len(snap.sortedEpochs) == 0 {
+		return s.emitSnapshotDiff(snap)
+	}
+	hasFallback := false
+	for _, ep := range snap.sortedEpochs {
+		if ws := snap.windows[ep]; ws != nil && ws.fallbackSlotID != 0 {
+			hasFallback = true
+			break
 		}
+	}
+	if !hasFallback {
+		return s.emitSnapshotDiff(snap)
+	}
+	type stripTarget struct {
+		winEpoch uint64
+		slotID   uint64
+	}
+	var strip []stripTarget
+	s.mu.Lock()
+	for _, ep := range snap.sortedEpochs {
+		ws := snap.windows[ep]
+		if ws == nil || ws.fallbackSlotID == 0 {
+			continue
+		}
+		if ws.fallbackSlotID <= s.canceledFallbackUpTo[ws.winID] {
+			strip = append(strip, stripTarget{winEpoch: ep, slotID: ws.fallbackSlotID})
+		}
+	}
+	s.mu.Unlock()
+	for _, t := range strip {
+		snap = cloneSnapshotWithoutFallbackNode(snap, t.winEpoch, t.slotID)
 	}
 	return s.emitSnapshotDiff(snap)
 }

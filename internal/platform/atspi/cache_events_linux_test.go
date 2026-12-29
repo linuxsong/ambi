@@ -498,7 +498,7 @@ func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
 		}
 	}
 
-	// Plaintext to secure with EQUAL length (3 -> 3): MUST emit masked delete+insert (zero plaintext leak).
+	// Equal-length plaintext to secure (3 -> 3): MUST emit masked delete+insert (zero plaintext leak).
 	var eqSecureSigs []busSignal
 	emitTextChangedForNode(&eqSecureSigs, pwPath, &pubText{secure: false, text: "abc", runeCount: 3}, &pubText{secure: true, runeCount: 3})
 	if len(eqSecureSigs) != 2 || eqSecureSigs[0].detail != "delete" || eqSecureSigs[1].detail != "insert" {
@@ -507,6 +507,53 @@ func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
 	for _, s := range eqSecureSigs {
 		if s.detail2 != 1 || s.anyData.Value() != passwordBullet {
 			t.Fatalf("equal-length plaintext->secure leaked payload: %+v", s)
+		}
+	}
+	// Empty 0 -> 0 password transitions suppress spurious TextChanged and windowHasTextChange barriers.
+	var emptyPWSigs []busSignal
+	emitTextChangedForNode(&emptyPWSigs, pwPath, &pubText{secure: false, runeCount: 0}, &pubText{secure: true, runeCount: 0})
+	emitTextChangedForNode(&emptyPWSigs, pwPath, &pubText{secure: true, runeCount: 0}, &pubText{secure: false, runeCount: 0})
+	emitTextChangedForNode(&emptyPWSigs, pwPath, &pubText{secure: true, runeCount: 0}, &pubText{secure: true, runeCount: 0})
+	if len(emptyPWSigs) != 0 {
+		t.Fatalf("0->0 empty password transitions emitted spurious signals: %+v", emptyPWSigs)
+	}
+	if textContentDiffers(&pubText{secure: false, runeCount: 0}, &pubText{secure: true, runeCount: 0}) {
+		t.Fatal("textContentDiffers reported change for 0->0 empty password transition")
+	}
+	// Same-length password docHash replacement clamps offset to runeCount-1 when caret is at end or no selection exists.
+	h3a := keyedDocHash("abc")
+	h3b := keyedDocHash("xyz")
+	replaceCases := []struct {
+		name string
+		oldT *pubText
+		newT *pubText
+	}{
+		{
+			name: "noSelection",
+			oldT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3a},
+			newT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3b},
+		},
+		{
+			name: "oldCaretAtEnd",
+			oldT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3a, hasSelection: true, anchorRune: 3, caretRune: 3},
+			newT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3b},
+		},
+		{
+			name: "newCaretAtEnd",
+			oldT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3a},
+			newT: &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h3b, hasSelection: true, anchorRune: 3, caretRune: 3},
+		},
+	}
+	for _, tc := range replaceCases {
+		var sigs []busSignal
+		emitTextChangedForNode(&sigs, pwPath, tc.oldT, tc.newT)
+		if len(sigs) != 2 || sigs[0].detail != "delete" || sigs[1].detail != "insert" {
+			t.Fatalf("replace %s signals = %+v, want delete+insert", tc.name, sigs)
+		}
+		for _, s := range sigs {
+			if s.detail1 != 2 || s.detail2 != 1 || s.anyData.Value() != passwordBullet {
+				t.Fatalf("replace %s signal = %+v, want detail1=2 detail2=1 bullet", tc.name, s)
+			}
 		}
 	}
 	// Verify windowHasTextChange catches a surviving node losing ifaceText.

@@ -51,6 +51,9 @@ func buildFallbackStatusNode(slotID, rootID uint64, indexInParent int32, message
 }
 
 func (a *WindowAdapter) resetAnnouncements() {
+	if a.fallbackAnnounce.attached || a.fallbackAnnounce.slotID != 0 {
+		a.stateSeq++
+	}
 	a.announceQueue = nil
 	a.fallbackAnnounce.reset()
 	if a.mgr != nil {

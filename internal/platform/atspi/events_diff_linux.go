@@ -20,28 +20,20 @@ const (
 	sigSnapshotBarrier
 )
 
-type fallbackCancelRef struct {
-	winID     uint64
-	winEpoch  uint64
-	slotID    uint64
-	cancelGen uint64
-}
-
 type busSignal struct {
-	kind         signalKind
-	winID        uint64
-	cancelGen    uint64
-	fallbackRefs []fallbackCancelRef
-	path         dbus.ObjectPath
-	iface        string
-	member       string
-	cacheItem    cacheItem
-	cacheRef     objectRef
-	detail       string
-	detail1      int32
-	detail2      int32
-	anyData      dbus.Variant
-	snap         *busSnapshot
+	kind      signalKind
+	winID     uint64
+	cancelGen uint64
+	path      dbus.ObjectPath
+	iface     string
+	member    string
+	cacheItem cacheItem
+	cacheRef  objectRef
+	detail    string
+	detail1   int32
+	detail2   int32
+	anyData   dbus.Variant
+	snap      *busSnapshot
 }
 
 var (
@@ -665,6 +657,9 @@ func tableSelectionChanged(pt, ct *pubTable) bool {
 }
 
 func passwordTextChanged(oldT, newT *pubText) bool {
+	if oldT.runeCount == 0 && newT.runeCount == 0 {
+		return false
+	}
 	if oldT.secure != newT.secure {
 		return true
 	}
@@ -736,20 +731,21 @@ func passwordEditOffset(oldT, newT *pubText, kind string) int32 {
 		}
 		return int32(newT.runeCount)
 	}
+	limit := oldT.runeCount
+	if kind == "replace" && oldT.runeCount > 0 {
+		limit = oldT.runeCount - 1
+	}
 	if oldT.hasSelection {
-		return clampRuneOffset(min(oldT.anchorRune, oldT.caretRune), oldT.runeCount)
+		return clampRuneOffset(min(oldT.anchorRune, oldT.caretRune), limit)
 	}
 	if newT.hasSelection {
 		delta := newT.runeCount - oldT.runeCount
 		if delta > 0 && newT.caretRune >= delta {
-			return clampRuneOffset(newT.caretRune-delta, oldT.runeCount)
+			return clampRuneOffset(newT.caretRune-delta, limit)
 		}
-		return clampRuneOffset(min(newT.anchorRune, newT.caretRune), oldT.runeCount)
+		return clampRuneOffset(min(newT.anchorRune, newT.caretRune), limit)
 	}
-	if kind == "replace" {
-		return int32(newT.runeCount)
-	}
-	return int32(oldT.runeCount)
+	return int32(limit)
 }
 
 func emitTextChanges(out *[]busSignal, pairs []nodeDiffPair) {

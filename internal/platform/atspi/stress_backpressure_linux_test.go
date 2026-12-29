@@ -245,7 +245,7 @@ func TestSenderReadyCausalOrderTextSequenceAndCancel(t *testing.T) {
 	sSync.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "drop-w1", false))
 	sSync.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-w2", false))
 	sSync.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "drop-w1-b", false))
-	sSync.cancelWindowAnnouncements(1)
+	sSync.cancelWindowAnnouncements(1, fallbackSlotBase)
 	batch3, ok3, _ := sSync.takeBatch()
 	if !ok3 || !sSync.processBatch(batch3) {
 		t.Fatal("processBatch cancel failed")
@@ -642,7 +642,7 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 	s.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-w2", false))
 	s.publishOrderedSnapshot(makeSnap("W", "a", "stale-only"))
 	s.publishOrderedSnapshot(makeSnap("W", "ab", "stale-mixed"))
-	s.cancelWindowAnnouncements(1)
+	s.cancelWindowAnnouncements(1, slotID)
 	close(gate)
 	waitUntil(t, "mixed text change emitted", func() bool {
 		mu.Lock()
@@ -690,7 +690,7 @@ func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
 		t.Fatal("expected non-empty batch")
 	}
 	// Cancel win1 AFTER takeBatch popped the batch from sIF.ordered.
-	sIF.cancelWindowAnnouncements(1)
+	sIF.cancelWindowAnnouncements(1, slotID)
 	if !sIF.processBatch(batch) {
 		t.Fatal("processBatch failed")
 	}
@@ -934,7 +934,7 @@ func TestFallbackCancelRealPaths(t *testing.T) {
 	sFrozen := newSyncSender(&frozenLog)
 	sFrozen.publishSnapshot(makeSingleSnap("FrozenRename", "stale-freeze-fb"))
 	sFrozen.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-after-freeze", false))
-	sFrozen.cancelWindowAnnouncements(1)
+	sFrozen.cancelWindowAnnouncements(1, slotID)
 	b1, ok1, _ := sFrozen.takeBatch()
 	if !ok1 || !sFrozen.processBatch(b1) {
 		t.Fatalf("frozen batch failed: ok=%v", ok1)
@@ -947,15 +947,368 @@ func TestFallbackCancelRealPaths(t *testing.T) {
 	sBatch := newSyncSender(&batchSnapLog)
 	sBatch.publishSnapshot(makeSingleSnap("BatchSnapRename", "stale-batch-fb"))
 	b2, ok2, _ := sBatch.takeBatch()
-	if !ok2 || !b2.hasSnap || len(b2.snapRefs) != 1 {
-		t.Fatalf("expected batch.hasSnap with 1 fallback ref: ok=%v hasSnap=%v refs=%v", ok2, b2.hasSnap, b2.snapRefs)
+	if !ok2 || !b2.hasSnap {
+		t.Fatalf("expected batch.hasSnap: ok=%v hasSnap=%v", ok2, b2.hasSnap)
 	}
-	sBatch.cancelWindowAnnouncements(1)
+	sBatch.cancelWindowAnnouncements(1, slotID)
 	if !sBatch.processBatch(b2) {
 		t.Fatal("batch.snap processBatch failed")
 	}
 	if !reflectEqualStrings(batchSnapLog, []string{"name:BatchSnapRename"}) {
 		t.Fatalf("batch.snap cancel log = %v, want [name:BatchSnapRename]", batchSnapLog)
+	}
+}
+
+func TestFallbackCancelMonotonicWatermarkAndDeactivate(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regConn := dialPrivateBus(t, addr)
+	clientConn := dialPrivateBus(t, addr)
+	regSrv := &fakeSocketRegistry{}
+	if err := regConn.Export(regSrv, appRootPath, socketIface); err != nil {
+		t.Fatal(err)
+	}
+	regOwner := regConn.Names()[0]
+
+	var mu sync.Mutex
+	var log []string
+	var holdGate chan struct{}
+	var holdEntered chan struct{}
+	recordEmit := func(name string, values []any) {
+		switch name {
+		case eventObjectIface + ".Announcement":
+			if len(values) >= 4 {
+				v, _ := values[3].(dbus.Variant)
+				msg := fmt.Sprint(v.Value())
+				if msg == "hold" {
+					mu.Lock()
+					g := holdGate
+					e := holdEntered
+					mu.Unlock()
+					if e != nil {
+						select {
+						case e <- struct{}{}:
+						default:
+						}
+					}
+					if g != nil {
+						<-g
+					}
+					return
+				}
+				mu.Lock()
+				log = append(log, "ann:"+msg)
+				mu.Unlock()
+			}
+		case eventObjectIface + ".PropertyChange":
+			if len(values) >= 4 && values[0] == "accessible-name" {
+				v, _ := values[3].(dbus.Variant)
+				mu.Lock()
+				log = append(log, "name:"+fmt.Sprint(v.Value()))
+				mu.Unlock()
+			}
+		case cacheIface + ".AddAccessible":
+			if len(values) >= 1 {
+				if item, ok := values[0].(cacheItem); ok {
+					mu.Lock()
+					log = append(log, "add:"+string(item.Node.Path))
+					if item.Name != "" {
+						log = append(log, "addName:"+item.Name)
+					}
+					mu.Unlock()
+				}
+			}
+		case eventObjectIface + ".ChildrenChanged":
+			if len(values) >= 4 && values[0] == "add" {
+				if v, ok := values[3].(dbus.Variant); ok {
+					if ref, ok := v.Value().(objectRef); ok {
+						mu.Lock()
+						log = append(log, "childAdd:"+string(ref.Path))
+						mu.Unlock()
+					}
+				}
+			}
+		case cacheIface + ".RemoveAccessible":
+			if len(values) >= 1 {
+				if ref, ok := values[0].(objectRef); ok {
+					mu.Lock()
+					log = append(log, "rem:"+string(ref.Path))
+					mu.Unlock()
+				}
+			}
+		}
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+		wrapSenderEmit: func(_ uint64, orig func(dbus.ObjectPath, string, ...any) error) func(dbus.ObjectPath, string, ...any) error {
+			return func(path dbus.ObjectPath, name string, values ...any) error {
+				recordEmit(name, values)
+				return orig(path, name, values...)
+			}
+		},
+	})
+	posted := make(chan func(), 128)
+	post := func(fn func()) { posted <- fn }
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	clearLog := func() {
+		mu.Lock()
+		log = nil
+		mu.Unlock()
+	}
+	snapshotLog := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), log...)
+	}
+	holdSender := func(w *WindowAdapter) func() {
+		g := make(chan struct{})
+		e := make(chan struct{}, 1)
+		mu.Lock()
+		holdGate = g
+		holdEntered = e
+		mu.Unlock()
+		mgr.enqueueAnnouncement(w.winID, w.policyGen, w.winEpoch, "hold", false)
+		<-e
+		return func() { close(g) }
+	}
+	waitSenderIdle := func() {
+		waitUntil(t, "sender idle", func() bool {
+			mgr.pubMu.Lock()
+			s := mgr.pubSender
+			mgr.pubMu.Unlock()
+			if s == nil {
+				return true
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return !s.hasLatestSnap && len(s.ordered) == 0 && !s.readyPending
+		})
+	}
+	hasEntry := func(want string) func() bool {
+		return func() bool {
+			return slices.Contains(snapshotLog(), want)
+		}
+	}
+	cacheContainsPath := func(appBus string, target dbus.ObjectPath) bool {
+		var items []cacheItem
+		if err := clientConn.Object(appBus, cachePath).Call(cacheIface+".GetItems", 0).Store(&items); err != nil {
+			t.Fatalf("Cache.GetItems failed: %v", err)
+		}
+		for _, item := range items {
+			if item.Node.Path == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	w1Root := func(title string) *platform.AXNode {
+		return &platform.AXNode{ID: "w1", Role: "window", Label: title, W: 200, H: 120, Checked: -1}
+	}
+	w2Root := func(title string) *platform.AXNode {
+		return &platform.AXNode{ID: "w2", Role: "window", Label: title, W: 200, H: 120, Checked: -1}
+	}
+
+	w1 := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w1.Close()
+	w2 := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w2.Close()
+	w1.SetRoot(w1Root("W1"))
+	w2.SetRoot(w2Root("W2"))
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "w1 and w2 active", func() bool {
+		drainPosted()
+		a1, _, _ := mgr.windowTarget(w1.winID)
+		a2, _, _ := mgr.windowTarget(w2.winID)
+		return a1 && a2 && w1.Publishes() && w2.Publishes()
+	})
+	w1.Update()
+	w2.Update()
+	waitSenderIdle()
+	regSrv.mu.Lock()
+	appBus := regSrv.embeds[0].Name
+	regSrv.mu.Unlock()
+
+	// 1) Dirty ClearAnnouncements followed by cross-window maps.Copy: canceled slot
+	// must be stripped from m.snapshot immediately and never resurrected on w2 update,
+	// while a subsequent announcement with a higher monotonic slotID still emits.
+	clearLog()
+	release := holdSender(w1)
+	w1.Announce("stale-dirty-clear", false)
+	canceledSlot := w1.fallbackAnnounce.slotID
+	canceledPath := formatNodePath(w1.winEpoch, canceledSlot)
+	w1.SetRoot(w1Root("W1DirtyAfterClear"))
+	w1.ClearAnnouncements()
+	if cacheContainsPath(appBus, canceledPath) {
+		release()
+		t.Fatalf("canceled slot %s still present in Cache.GetItems after ClearAnnouncements", canceledPath)
+	}
+	w2.SetRoot(w2Root("W2AfterDirtyClear"))
+	w2.Update()
+	release()
+	waitUntil(t, "w2 update after dirty clear", hasEntry("name:W2AfterDirtyClear"))
+	waitSenderIdle()
+	got1 := snapshotLog()
+	for _, banned := range []string{"add:" + string(canceledPath), "childAdd:" + string(canceledPath), "addName:stale-dirty-clear", "name:stale-dirty-clear"} {
+		if slices.Contains(got1, banned) {
+			t.Fatalf("dirty ClearAnnouncements resurrected %s: %v", banned, got1)
+		}
+	}
+	if cacheContainsPath(appBus, canceledPath) {
+		t.Fatalf("canceled slot %s still present in Cache.GetItems after release", canceledPath)
+	}
+	clearLog()
+	w1.Update()
+	w1.Announce("fresh-after-clear", false)
+	freshSlot := w1.fallbackAnnounce.slotID
+	if freshSlot <= canceledSlot {
+		t.Fatalf("new slotID %d did not exceed canceledSlot %d", freshSlot, canceledSlot)
+	}
+	freshPath := formatNodePath(w1.winEpoch, freshSlot)
+	waitUntil(t, "fresh announcement after clear", hasEntry("addName:fresh-after-clear"))
+	if gotFresh := snapshotLog(); !slices.Contains(gotFresh, "add:"+string(freshPath)) {
+		t.Fatalf("fresh slot %s Cache.AddAccessible missing: %v", freshPath, gotFresh)
+	}
+	w1.ClearAnnouncements()
+	waitSenderIdle()
+
+	// 2) SetRoot(nil) followed by cross-window maps.Copy must never resurrect stale fallback.
+	clearLog()
+	release = holdSender(w1)
+	w1.Announce("stale-nil-root", false)
+	nilSlotPath := formatNodePath(w1.winEpoch, w1.fallbackAnnounce.slotID)
+	w1.SetRoot(nil)
+	w2.SetRoot(w2Root("W2AfterNilRoot"))
+	w2.Update()
+	release()
+	waitUntil(t, "w2 update after w1 SetRoot(nil)", hasEntry("name:W2AfterNilRoot"))
+	waitSenderIdle()
+	got2 := snapshotLog()
+	for _, banned := range []string{"add:" + string(nilSlotPath), "childAdd:" + string(nilSlotPath), "addName:stale-nil-root", "name:stale-nil-root"} {
+		if slices.Contains(got2, banned) {
+			t.Fatalf("SetRoot(nil) resurrected %s: %v", banned, got2)
+		}
+	}
+	w1.SetRoot(w1Root("W1Restored"))
+	w1.Update()
+	waitSenderIdle()
+
+	// 3a) Deactivation PubActive -> PubPending cancels queued fallback WITHOUT drainPosted().
+	clearLog()
+	release = holdSender(w1)
+	w1.Announce("drop-on-pending-fb", false)
+	pendingFBPath := formatNodePath(w1.winEpoch, w1.fallbackAnnounce.slotID)
+	w1RootPath := formatNodePath(w1.winEpoch, mgr.snapshot.Load().windows[w1.winEpoch].rootID)
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 0,
+	})
+	waitUntil(t, "manager entered PubPending (fallback)", func() bool {
+		mgr.pubMu.Lock()
+		st := mgr.pubState
+		mgr.pubMu.Unlock()
+		return st == PubPending
+	})
+	release()
+	waitUntil(t, "w1 removed on PubPending (fallback)", hasEntry("rem:"+string(w1RootPath)))
+	waitSenderIdle()
+	got3a := snapshotLog()
+	for _, banned := range []string{"add:" + string(pendingFBPath), "childAdd:" + string(pendingFBPath), "addName:drop-on-pending-fb", "name:drop-on-pending-fb"} {
+		if slices.Contains(got3a, banned) {
+			t.Fatalf("PubPending leaked fallback %s: %v", banned, got3a)
+		}
+	}
+	drainPosted()
+
+	// 3b) Deactivation PubActive -> PubPending cancels queued direct Announcement WITHOUT drainPosted().
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	waitUntil(t, "w1 and w2 reactivated with direct listener", func() bool {
+		drainPosted()
+		a1, _, _ := mgr.windowTarget(w1.winID)
+		a2, _, _ := mgr.windowTarget(w2.winID)
+		return a1 && a2 && w1.Publishes() && w2.Publishes() && mgr.hasAnnounceListener.Load()
+	})
+	w1.SetRoot(w1Root("W1Direct"))
+	w2.SetRoot(w2Root("W2Direct"))
+	w1.Update()
+	w2.Update()
+	waitSenderIdle()
+	clearLog()
+	release = holdSender(w1)
+	w1.Announce("drop-on-pending-direct", false)
+	w1DirectRootPath := formatNodePath(w1.winEpoch, mgr.snapshot.Load().windows[w1.winEpoch].rootID)
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 0,
+	})
+	waitUntil(t, "manager entered PubPending (direct)", func() bool {
+		mgr.pubMu.Lock()
+		st := mgr.pubState
+		mgr.pubMu.Unlock()
+		return st == PubPending
+	})
+	release()
+	waitUntil(t, "w1 removed on PubPending (direct)", hasEntry("rem:"+string(w1DirectRootPath)))
+	waitSenderIdle()
+	if got3b := snapshotLog(); slices.Contains(got3b, "ann:drop-on-pending-direct") {
+		t.Fatalf("PubPending leaked direct announcement: %v", got3b)
+	}
+	drainPosted()
+
+	// 4) Single-window removal via syncActiveEpochsLocked else branch cancels queued fallback WITHOUT drainPosted().
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "w1 and w2 reactivated without direct listener", func() bool {
+		drainPosted()
+		a1, _, _ := mgr.windowTarget(w1.winID)
+		a2, _, _ := mgr.windowTarget(w2.winID)
+		return a1 && a2 && w1.Publishes() && w2.Publishes() && !mgr.hasAnnounceListener.Load()
+	})
+	w1.SetRoot(w1Root("W1Stay"))
+	w2.SetRoot(w2Root("W2Leave"))
+	w1.Update()
+	w2.Update()
+	waitSenderIdle()
+	clearLog()
+	release = holdSender(w1)
+	w2.Announce("drop-on-window-remove", false)
+	w2SlotPath := formatNodePath(w2.winEpoch, w2.fallbackAnnounce.slotID)
+	w2LeaveRootPath := formatNodePath(w2.winEpoch, mgr.snapshot.Load().windows[w2.winEpoch].rootID)
+	mgr.mu.Lock()
+	mgr.pubMu.Lock()
+	delete(mgr.windows, w2.winID)
+	mgr.registrationVersion++
+	mgr.pubMu.Unlock()
+	mgr.mu.Unlock()
+	notifyWake(mgr.wakeCh)
+	waitUntil(t, "w2 removed while w1 stays active", func() bool {
+		a1, _, _ := mgr.windowTarget(w1.winID)
+		a2, _, _ := mgr.windowTarget(w2.winID)
+		return a1 && !a2
+	})
+	release()
+	waitUntil(t, "w2 RemoveAccessible emitted", hasEntry("rem:"+string(w2LeaveRootPath)))
+	waitSenderIdle()
+	got4 := snapshotLog()
+	for _, banned := range []string{"add:" + string(w2SlotPath), "childAdd:" + string(w2SlotPath), "addName:drop-on-window-remove", "name:drop-on-window-remove"} {
+		if slices.Contains(got4, banned) {
+			t.Fatalf("single-window removal leaked fallback %s: %v", banned, got4)
+		}
 	}
 }
 

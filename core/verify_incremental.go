@@ -1710,10 +1710,11 @@ func comparePinnedPrevProjection(
 		!rectBitsEqual(mp.srcPadBox, rp.srcPadBox) ||
 		!float32Equal(mp.srcMinX, rp.srcMinX) ||
 		!float32Equal(mp.srcMaxX, rp.srcMaxX) ||
-		!float32Equal(mp.scale, rp.scale) {
-		return mismatchf("%s pinnedRow prevProjection state mismatch: main=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v) ref=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v)",
-			path, mp.geom, mp.rowCB, mp.srcPadBox, mp.srcMinX, mp.srcMaxX, mp.scale,
-			rp.geom, rp.rowCB, rp.srcPadBox, rp.srcMinX, rp.srcMaxX, rp.scale)
+		!float32Equal(mp.scale, rp.scale) ||
+		!float32Equal(mp.summaryMargin, rp.summaryMargin) {
+		return mismatchf("%s pinnedRow prevProjection state mismatch: main=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v margin=%v) ref=(geom=%+v rowCB=%+v srcPad=%+v min=%v max=%v scale=%v margin=%v)",
+			path, mp.geom, mp.rowCB, mp.srcPadBox, mp.srcMinX, mp.srcMaxX, mp.scale, mp.summaryMargin,
+			rp.geom, rp.rowCB, rp.srcPadBox, rp.srcMinX, rp.srcMaxX, rp.scale, rp.summaryMargin)
 	}
 	if mp.ancestorLen() != rp.ancestorLen() {
 		return mismatchf("%s pinnedRow prevProjection ancestorLen main=%d ref=%d", path, mp.ancestorLen(), rp.ancestorLen())

@@ -1968,19 +1968,19 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		}
 	})
 
-	t.Run("CodexP1_2ExactDualEntrypointsAndFixedPoint", func(t *testing.T) {
+	t.Run("MillionPxFractionalScaleDualEntrypointsAndFixedPoint", func(t *testing.T) {
 		t.Parallel()
-		// Codex P1-2: s=float32(0.44916191697120667), lMin=5641082368, lMax=5641445376,
-		// rowMax=5641808384, padW=363088, target=[5641299456,5641321984], curX=5641672704.
+		// Fractional scale on a million-pixel wide row inside the D4670 safety domain:
+		// both computeScrollIntoNodeOffset and executeIntoViewCommand must reveal in one step and reach a fixed point.
 		const (
 			scale  = float32(0.44916191697120667)
-			lMin   = float32(5641082368)
-			lMax   = float32(5641445376)
-			rowMax = float32(5641808384)
-			padW   = float32(363088)
-			tMin   = float32(5641299456)
-			tMax   = float32(5641321984)
-			curX   = float32(5641672704)
+			lMin   = float32(1_000_000)
+			lMax   = float32(1_000_363)
+			rowMax = float32(1_500_000)
+			padW   = float32(400)
+			tMin   = float32(1_000_180)
+			tMax   = float32(1_000_220)
+			curX   = float32(1_400_000)
 		)
 		buildCase := func() (*treeStore, *framePipeline, *RenderNode, *RenderNode, *RenderNode) {
 			tree := newTreeStore(NewApp())
@@ -2040,11 +2040,11 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		rule1 := pinnedRevealRule{row: row1, sourceID: sv1.id, zone: pinnedZoneStart}
 		s1, e1 := evalPinnedRevealSpan(tree1, sv1, rule1, row1.bounds, row1.bounds, sv1.bounds, target1.bounds, scale, next1.X)
 		if s1 < 0 || e1 > padW {
-			t.Fatalf("Codex P1-2 computeScrollIntoNodeOffset failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", next1.X, s1, e1, padW)
+			t.Fatalf("computeScrollIntoNodeOffset failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", next1.X, s1, e1, padW)
 		}
 		fixed1 := computeScrollIntoNodeOffset(tree1, sv1, sc1, target1)
 		if fixed1.X != next1.X {
-			t.Fatalf("Codex P1-2 computeScrollIntoNodeOffset not fixed point: 1st=%v 2nd=%v", next1.X, fixed1.X)
+			t.Fatalf("computeScrollIntoNodeOffset not fixed point: 1st=%v 2nd=%v", next1.X, fixed1.X)
 		}
 
 		// Entrypoint 2: executeIntoViewCommand.
@@ -2056,14 +2056,14 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		rule2 := pinnedRevealRule{row: row2, sourceID: sv2.id, zone: pinnedZoneStart}
 		s2, e2 := evalPinnedRevealSpan(tree2, sv2, rule2, row2.bounds, row2.bounds, sv2.bounds, target2.bounds, scale, off2)
 		if s2 < 0 || e2 > padW {
-			t.Fatalf("Codex P1-2 executeIntoViewCommand failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", off2, s2, e2, padW)
+			t.Fatalf("executeIntoViewCommand failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", off2, s2, e2, padW)
 		}
 		if off2 != next1.X {
-			t.Fatalf("Codex P1-2 dual entrypoints disagreed: executeIntoView=%v computeScrollIntoNodeOffset=%v", off2, next1.X)
+			t.Fatalf("dual entrypoints disagreed: executeIntoView=%v computeScrollIntoNodeOffset=%v", off2, next1.X)
 		}
 		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1)
 		if sv2.scrollCold().offset.X != off2 {
-			t.Fatalf("Codex P1-2 executeIntoViewCommand not fixed point: 1st=%v 2nd=%v", off2, sv2.scrollCold().offset.X)
+			t.Fatalf("executeIntoViewCommand not fixed point: 1st=%v 2nd=%v", off2, sv2.scrollCold().offset.X)
 		}
 	})
 
@@ -2105,15 +2105,15 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 
 	t.Run("RightEdgeStickyRevealBisectAndFixedPoint", func(t *testing.T) {
 		t.Parallel()
-		// Mirror of Codex P1-2 on the right pinned zone: target lies right of safeRight
-		// and discrete quantization triggers bisectStickyRevealRight.
+		// Right pinned zone under fractional scale within the D4670 safety domain:
+		// target lies right of safeRight and discrete stepping triggers bisectStickyRevealRight.
 		const (
 			s      = float32(0.44916191697120667)
-			padW   = float32(363088)
-			rMin   = float32(5641082368)
-			rMax   = float32(5641445376)
-			rowMin = float32(5640719360)
-			curX   = float32(5640400000)
+			padW   = float32(400)
+			rowMin = float32(1_000_000)
+			rMin   = float32(1_499_637)
+			rMax   = float32(1_500_000)
+			curX   = float32(1_050_000)
 		)
 		tree := newTreeStore(NewApp())
 		tree.presentedScale = s
@@ -2146,7 +2146,7 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 			endW:        rMax - rMin,
 		}
 		rule := pinnedRevealRule{row: row, sourceID: src.id, zone: pinnedZoneEnd}
-		target := Rect{X: rMin + 120000, Y: 0, Width: 22528, Height: 40}
+		target := Rect{X: rMin + 120, Y: 0, Width: 40, Height: 40}
 
 		nextX := solveStickyAxisReveal(tree, src, sc, rule, target, src.bounds, s)
 		safeLeft, safeRight := pinnedRevealSafeBounds(pr.geom, src.bounds, pinnedZoneEnd)
@@ -2237,14 +2237,14 @@ func TestPinnedRowOverlayAnchorTracking(t *testing.T) {
 	}
 }
 
-// T12: Multi-DPI fractional scale quantization matrix, low scale s=0.001, Codex P0 huge coords
-// (unfused + FMA non-overlap & 5-path consistency), Codex P1-2 (s=2, offset=8388610), and multi-step backoff convergence.
+// T12: Multi-DPI fractional scale matrix, million-pixel wide tables under D4670 single-step
+// float64 arithmetic, exact safety-domain boundaries, fail-closed guards, and Paint/Canvas consumer safety.
 func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 	t.Parallel()
 
 	t.Run("MultiDPILiveMatrix", func(t *testing.T) {
 		t.Parallel()
-		scales := []float32{1.0, 1.25, 1.5, 1.75, 2.0, 3.0}
+		scales := []float32{1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0}
 		for _, scVal := range scales {
 			scrollRef := NewRef()
 			pinStyle := NewStyle().Width(77).Height(40).Background(ColorSurface).Build()
@@ -2276,8 +2276,11 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 				}
 				_, _, lMax, _ := m.geom.physicalLeft()
 				_, rMin, _, _ := m.geom.physicalRight()
-				if pinnedZonesPhysOverlap(lMax, rMin, scVal, m.nextXFL, m.nextXFR) {
-					t.Fatalf("scale=%v dx=%v: physical overlap detected nextXFL=%v nextXFR=%v", scVal, dx, m.nextXFL, m.nextXFR)
+				lPhys := float64(lMax)*float64(scVal) + float64(m.nextXFL)
+				rPhys := float64(rMin)*float64(scVal) + float64(m.nextXFR)
+				if lPhys > rPhys {
+					t.Fatalf("scale=%v dx=%v: physical overlap detected lPhys=%v rPhys=%v nextXF=(%v,%v)",
+						scVal, dx, lPhys, rPhys, m.nextXFL, m.nextXFR)
 				}
 			}
 			// Dynamic runtime DPI switch exercises markPinnedSemanticsDirtyForScroll -> markPinnedSubtreeSemanticsDirty.
@@ -2291,417 +2294,187 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("CodexP0HugeCoordsUnfusedAndFMAFivePathConsistency", func(t *testing.T) {
+	t.Run("FractionalDPIAndMillionPixelTableNoDriftNoSeam", func(t *testing.T) {
 		t.Parallel()
-		// Codex P0: s=1.1, left=[0, 500000000], right=[50500001792, 50700001280], vpW=700000064, offset=1000000000.
 		const (
-			s      = float32(1.1)
-			lMin   = float32(0)
-			lMax   = float32(500000000)
-			rMin   = float32(50500001792)
-			rMax   = float32(50700001280)
-			vpW    = float32(700000064)
-			offset = float32(1000000000)
+			totalW = float32(1_350_000) // <= 1<<21; at 3.0x => 4,050,000 <= 1<<22
+			vpW    = float32(400)
+			pinW   = float32(80)
 		)
+		scales := []float32{1.1, 1.25, 1.5, 1.75, 2.0, 3.0}
+		offsets := []float32{0, 123.5, 500_000, 1_000_000, 1_000_003, 1_234_567, totalW - vpW}
 		geom := pinnedRowGeom{
 			startEndIdx: 1,
 			endStartIdx: 2,
 			hasStart:    true,
 			hasEnd:      true,
-			startMinX:   lMin,
-			startMaxX:   lMax,
-			startW:      lMax - lMin,
-			endMinX:     rMin,
-			endMaxX:     rMax,
-			endW:        rMax - rMin,
-		}
-		rowCB := Rect{X: 0, Y: 0, Width: rMax, Height: 40}
-		srcPad := Rect{X: 0, Y: 0, Width: vpW, Height: 40}
-		snapX, _ := (&scrollCold{offset: Point{X: offset}}).snappedPhysicalShift(s)
-		baseXFX := -snapX
-		m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, snapX, s, baseXFX)
-		if !m.active {
-			t.Fatal("Codex P0 metrics unexpectedly inactive")
-		}
-		// Verify BOTH unfused AND FMA physical boundaries satisfy leftEdge <= rightEdge!
-		lUnf, lFma := pinnedPhysEdgePair(lMax, s, m.nextXFL)
-		rUnf, rFma := pinnedPhysEdgePair(rMin, s, m.nextXFR)
-		if lUnf > rUnf || lFma > rFma || max(lUnf, lFma) > min(rUnf, rFma) {
-			t.Fatalf("Codex P0 physical overlap: l=(%v,%v) r=(%v,%v) nextXF=(%v,%v)", lUnf, lFma, rUnf, rFma, m.nextXFL, m.nextXFR)
-		}
-		// Verify 5-path consistency on synthetic tree: WindowBounds, WindowClip, HitTest, Observer occluder, Summary.
-		tree := newTreeStore(NewApp())
-		tree.presentedScale = s
-		sv := tree.arena.alloc()
-		sv.kind = kindScrollView
-		sv.flags = flagMounted | flagScrollable | flagClips
-		sv.bounds = srcPad
-		sc := newScrollCold()
-		sc.axis = ScrollAxisHorizontal
-		sc.canScrollX = true
-		sc.min = Point{X: 0}
-		sc.max = Point{X: rMax - vpW}
-		sc.offset = Point{X: offset}
-		sv.ensureCold().scroll = sc
-
-		row := tree.arena.alloc()
-		row.kind = kindPinnedRow
-		row.flags = flagMounted
-		row.parentPtr = sv
-		row.bounds = rowCB
-		pr := row.ensurePinnedRowCold()
-		pr.sourceID = sv.id
-		pr.geom = geom
-
-		leftCh := tree.arena.alloc()
-		leftCh.kind = kindDiv
-		leftCh.flags = flagMounted
-		leftCh.parentPtr = row
-		leftCh.bounds = Rect{X: lMin, Y: 0, Width: lMax - lMin, Height: 40}
-		centerCh := tree.arena.alloc()
-		centerCh.kind = kindDiv
-		centerCh.flags = flagMounted
-		centerCh.parentPtr = row
-		centerCh.bounds = Rect{X: lMax, Y: 0, Width: rMin - lMax, Height: 40}
-		rightCh := tree.arena.alloc()
-		rightCh.kind = kindDiv
-		rightCh.flags = flagMounted
-		rightCh.parentPtr = row
-		rightCh.bounds = Rect{X: rMin, Y: 0, Width: rMax - rMin, Height: 40}
-		row.children = []*RenderNode{leftCh, centerCh, rightCh}
-		sv.children = []*RenderNode{row}
-
-		lb, okL := nodeWindowBounds(tree, leftCh)
-		rb, okR := nodeWindowBounds(tree, rightCh)
-		if !okL || !okR || lb.X+lb.Width > rb.X {
-			t.Fatalf("Codex P0 window bounds overlap: left=%+v right=%+v", lb, rb)
-		}
-		// Check Paint physical edges match direct window bounds!
-		wantLeftRight := (float32(lMax*s) + m.nextXFL) / s
-		wantRightLeft := (float32(rMin*s) + m.nextXFR) / s
-		if lb.X+lb.Width != wantLeftRight || rb.X != wantRightLeft {
-			t.Fatalf("Codex P0 window bounds drift from Paint: lbMax=%v want=%v; rbX=%v want=%v",
-				lb.X+lb.Width, wantLeftRight, rb.X, wantRightLeft)
-		}
-		// Check Observer occluders match exact physical edges.
-		var occ pinnedOccluderSet
-		addPinnedCenterOccluders(&occ, m)
-		if occ.len() != 2 || occ.at(0).x1 > occ.at(1).x0 {
-			t.Fatalf("Codex P0 observer occluders inconsistent: len=%d occ0=%+v occ1=%+v", occ.len(), occ.at(0), occ.at(1))
-		}
-	})
-
-	t.Run("LowScale0001AndCodexP1_2AndMultiStepBackoff", func(t *testing.T) {
-		t.Parallel()
-		// s = 0.001 no-epsilon physical bounds + static backoff.
-		geomLow := pinnedRowGeom{
-			hasStart:  true,
-			hasEnd:    true,
-			startMinX: 0,
-			startMaxX: 500,
-			startW:    500,
-			endMinX:   2000,
-			endMaxX:   2500,
-			endW:      500,
-		}
-		mLow := computePinnedRowMetricsFromState(geomLow, Rect{Width: 2500, Height: 40}, Rect{Width: 2500, Height: 40}, Rect{Width: 1200, Height: 40}, 0.6, 0.001, -0.6)
-		if !mLow.active || pinnedZonesPhysOverlap(500, 2000, 0.001, mLow.nextXFL, mLow.nextXFR) {
-			t.Fatalf("s=0.001 metrics invalid: %+v", mLow)
-		}
-
-		// Codex P1-2: s=2, offset=8388610.
-		const (
-			s2   = float32(2)
-			off2 = float32(8388610)
-		)
-		geomBig := pinnedRowGeom{
-			hasStart:  true,
-			hasEnd:    true,
-			startMinX: 0,
-			startMaxX: 100,
-			startW:    100,
-			endMinX:   16777200,
-			endMaxX:   16777300,
-			endW:      100,
-		}
-		rowBig := Rect{Width: 16777300, Height: 40}
-		padBig := Rect{Width: 400, Height: 40}
-		snap2, _ := (&scrollCold{offset: Point{X: off2}}).snappedPhysicalShift(s2)
-		mBig := computePinnedRowMetricsFromState(geomBig, rowBig, rowBig, padBig, snap2, s2, -snap2)
-		if !mBig.active || pinnedZonesPhysOverlap(100, 16777200, s2, mBig.nextXFL, mBig.nextXFR) {
-			t.Fatalf("s=2 offset=8388610 metrics invalid: %+v", mBig)
-		}
-
-		// Multi-step solveTwoSidedPinnedOffsets convergence when initial nextXFL/nextXFR heavily overlap.
-		sBack := float32(1.5)
-		prevXF := float32(-500)
-		gotL, gotR := solveTwoSidedPinnedOffsets(100, 120, sBack, prevXF, prevXF+80, prevXF-80)
-		if pinnedZonesPhysOverlap(100, 120, sBack, gotL, gotR) {
-			t.Fatalf("multi-step backoff still overlaps: gotL=%v gotR=%v", gotL, gotR)
-		}
-		if gotL < prevXF || gotR > prevXF {
-			t.Fatalf("multi-step backoff crossed prevXF=%v: gotL=%v gotR=%v", prevXF, gotL, gotR)
-		}
-		// Also exercise asymmetric backoff branches (leftSpan < rightSpan, and nextXFL == prevXFX with nextXFR < prevXFX).
-		gotL2, gotR2 := solveTwoSidedPinnedOffsets(100, 100.5, sBack, prevXF, prevXF, prevXF-20)
-		if pinnedZonesPhysOverlap(100, 100.5, sBack, gotL2, gotR2) {
-			t.Fatalf("asymmetric right backoff still overlaps: gotL=%v gotR=%v", gotL2, gotR2)
-		}
-		gotL3, gotR3 := solveTwoSidedPinnedOffsets(100, 100.5, sBack, prevXF, prevXF+20, prevXF)
-		if pinnedZonesPhysOverlap(100, 100.5, sBack, gotL3, gotR3) {
-			t.Fatalf("asymmetric left backoff still overlaps: gotL=%v gotR=%v", gotL3, gotR3)
-		}
-	})
-
-	t.Run("FractionalScale1_1LargeOffset1e8ExactSnapX", func(t *testing.T) {
-		t.Parallel()
-		const (
-			s      = float32(1.1)
-			offset = float32(1e8)
-			totalW = float32(2e8)
-		)
-		sc := &scrollCold{
-			axis:          ScrollAxisHorizontal,
-			canScrollX:    true,
-			offset:        Point{X: offset},
-			prevOffset:    Point{X: offset},
-			prevScale:     s,
-			hasPrevOffset: true,
-		}
-		snapX, _ := sc.snappedPhysicalShift(s)
-		// Prove the legacy (snapX / s) * s round-trip drifts by >2 physical px at Scale=1.1, offset=1e8.
-		legacyShiftX := sc.presentedScrollShift(s).X
-		if drift := math.Abs(float64(legacyShiftX)*float64(s) - float64(snapX)); drift < 2 {
-			t.Fatalf("test precondition failed: expected round-trip drift >= 2px, got %v", drift)
-		}
-
-		geomZero := pinnedRowGeom{
-			startEndIdx: 1,
-			endStartIdx: 2,
-			hasStart:    true,
-			hasEnd:      true,
 			startMinX:   0,
-			startMaxX:   80,
-			startW:      80,
-			endMinX:     totalW - 80,
+			startMaxX:   pinW,
+			startW:      pinW,
+			endMinX:     totalW - pinW,
 			endMaxX:     totalW,
-			endW:        80,
+			endW:        pinW,
 		}
 		rowCB := Rect{X: 0, Y: 0, Width: totalW, Height: 40}
-		srcPad := Rect{X: 0, Y: 0, Width: 400, Height: 40}
-		m := computePinnedRowMetricsFromState(geomZero, rowCB, rowCB, srcPad, snapX, s, -snapX)
-		if !m.active {
-			t.Fatal("expected active metrics at Scale=1.1 offset=1e8")
-		}
-		if m.nextXFL != 0 {
-			t.Fatalf("left pinned zone drifted from exact 0 physical transform: nextXFL=%v (snapX=%v)", m.nextXFL, snapX)
-		}
-		if pinnedZonesPhysOverlap(80, totalW-80, s, m.nextXFL, m.nextXFR) {
-			t.Fatalf("left/right zones overlapped at Scale=1.1 offset=1e8: nextXF=(%v,%v)", m.nextXFL, m.nextXFR)
+		srcPad := Rect{X: 0, Y: 0, Width: vpW, Height: 40}
+
+		for _, s := range scales {
+			for _, off := range offsets {
+				sc := &scrollCold{
+					axis:          ScrollAxisHorizontal,
+					canScrollX:    true,
+					min:           Point{X: 0},
+					max:           Point{X: totalW - vpW},
+					offset:        Point{X: off},
+					prevOffset:    Point{X: off},
+					prevScale:     s,
+					hasPrevOffset: true,
+				}
+				snapX, _ := sc.snappedPhysicalShift(s)
+				m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, snapX, s, -snapX)
+				if !m.active {
+					t.Fatalf("scale=%v off=%v: expected active metrics inside D4670 safety domain", s, off)
+				}
+				// Left pinned zone starts at 0 and srcPad.X==0 => exact 0 physical drift.
+				if m.nextXFL != 0 {
+					t.Fatalf("scale=%v off=%v: left pinned zone drifted nextXFL=%v (snapX=%v)", s, off, m.nextXFL, snapX)
+				}
+				// Exact float64 non-overlap and zero-seam check on both edges.
+				s64 := float64(s)
+				lPhys := float64(pinW)*s64 + float64(m.nextXFL)
+				rPhys := float64(totalW-pinW)*s64 + float64(m.nextXFR)
+				if lPhys > rPhys {
+					t.Fatalf("scale=%v off=%v: physical overlap lPhys=%v > rPhys=%v", s, off, lPhys, rPhys)
+				}
+				wantRightOut := float64(vpW) * s64
+				gotRightOut := float64(totalW)*s64 + float64(m.nextXFR)
+				if math.Abs(gotRightOut-wantRightOut) > 1 {
+					t.Fatalf("scale=%v off=%v: right outer edge seam got=%v want=%v", s, off, gotRightOut, wantRightOut)
+				}
+
+				// Verify 5-path consistency on synthetic tree at offset=1_000_000.
+				if off != 1_000_000 {
+					continue
+				}
+				tree := newTreeStore(NewApp())
+				tree.presentedScale = s
+				sv := tree.arena.alloc()
+				sv.kind = kindScrollView
+				sv.flags = flagMounted | flagScrollable | flagClips
+				sv.bounds = srcPad
+				sv.ensureCold().scroll = sc
+
+				row := tree.arena.alloc()
+				row.kind = kindPinnedRow
+				row.flags = flagMounted
+				row.parentPtr = sv
+				row.bounds = rowCB
+				pr := row.ensurePinnedRowCold()
+				pr.sourceID = sv.id
+				pr.geom = geom
+				pr.prevProjection = snapshotPinnedPrevProjection(tree, row, sv.id, geom, s)
+
+				leftCh := tree.arena.alloc()
+				leftCh.kind = kindDiv
+				leftCh.flags = flagMounted
+				leftCh.parentPtr = row
+				leftCh.bounds = Rect{X: 0, Y: 0, Width: pinW, Height: 40}
+				centerCh := tree.arena.alloc()
+				centerCh.kind = kindDiv
+				centerCh.flags = flagMounted
+				centerCh.parentPtr = row
+				centerCh.bounds = Rect{X: pinW, Y: 0, Width: totalW - 2*pinW, Height: 40}
+				rightCh := tree.arena.alloc()
+				rightCh.kind = kindDiv
+				rightCh.flags = flagMounted
+				rightCh.parentPtr = row
+				rightCh.bounds = Rect{X: totalW - pinW, Y: 0, Width: pinW, Height: 40}
+				row.children = []*RenderNode{leftCh, centerCh, rightCh}
+				sv.children = []*RenderNode{row}
+
+				mTree := computePinnedRowMetrics(tree, row, s)
+				if !mTree.active || mTree.nextXFL != 0 {
+					t.Fatalf("scale=%v computePinnedRowMetrics drifted: active=%v nextXFL=%v", s, mTree.active, mTree.nextXFL)
+				}
+				prevBase := prevPinnedBaseTransformX(tree, row, &pr.prevProjection)
+				mPrev := computePrevPinnedMetricsWithBaseX(tree, &pr.prevProjection, prevBase)
+				if !mPrev.active || mPrev.nextXFL != 0 || prevBase != -snapX {
+					t.Fatalf("scale=%v prev metrics drifted: active=%v prevBase=%v nextXFL=%v", s, mPrev.active, prevBase, mPrev.nextXFL)
+				}
+				revStart, revEnd := evalPinnedRevealSpan(tree, sv, pinnedRevealRule{sourceID: sv.id, row: row, zone: pinnedZoneStart},
+					rowCB, rowCB, srcPad, leftCh.bounds, s, off)
+				if revStart != 0 || math.Abs(float64(revEnd-pinW)) > 1e-3 {
+					t.Fatalf("scale=%v evalPinnedRevealSpan drifted: got=[%v,%v] want=[0,%v]", s, revStart, revEnd, pinW)
+				}
+
+				lb, okL := nodeWindowBounds(tree, leftCh)
+				rb, okR := nodeWindowBounds(tree, rightCh)
+				if !okL || !okR || lb.X+lb.Width > rb.X {
+					t.Fatalf("scale=%v window bounds overlap: left=%+v right=%+v", s, lb, rb)
+				}
+				wantLeftRight := float32((float64(pinW)*s64 + float64(m.nextXFL)) / s64)
+				wantRightLeft := float32((float64(totalW-pinW)*s64 + float64(m.nextXFR)) / s64)
+				if lb.X+lb.Width != wantLeftRight || rb.X != wantRightLeft {
+					t.Fatalf("scale=%v window bounds drift from float64 Paint edge: lbMax=%v want=%v; rbX=%v want=%v",
+						s, lb.X+lb.Width, wantLeftRight, rb.X, wantRightLeft)
+				}
+				var occ pinnedOccluderSet
+				addPinnedCenterOccluders(&occ, m)
+				if occ.len() != 2 || occ.at(0).x1 > occ.at(1).x0 {
+					t.Fatalf("scale=%v observer occluders inconsistent: len=%d occ0=%+v occ1=%+v", s, occ.len(), occ.at(0), occ.at(1))
+				}
+			}
 		}
 
-		// Non-zero srcPadBox.X and lMin: physical left edge lMin*s + nextXFL must align to srcPadBox.X*s.
-		geomOffset := geomZero
-		geomOffset.startMinX = 25
-		geomOffset.startMaxX = 105
-		srcPadOff := Rect{X: 10, Y: 0, Width: 400, Height: 40}
-		mOff := computePinnedRowMetricsFromState(geomOffset, rowCB, rowCB, srcPadOff, snapX, s, -snapX)
-		gotLeftPhys := float32(geomOffset.startMinX*s) + mOff.nextXFL
-		wantLeftPhys := float32(srcPadOff.X * s)
-		if diff := math.Abs(float64(gotLeftPhys) - float64(wantLeftPhys)); diff > 1e-4 {
-			t.Fatalf("non-zero lMin/srcPadBox.X physical left edge drifted: got=%v want=%v diff=%v", gotLeftPhys, wantLeftPhys, diff)
-		}
-
-		// Full synthetic tree path: computePinnedRowMetrics, computePrevPinnedMetricsWithBaseX, and evalPinnedRevealSpan.
-		tree := newTreeStore(NewApp())
-		tree.presentedScale = s
-		sv := tree.arena.alloc()
-		sv.kind = kindScrollView
-		sv.flags = flagMounted | flagScrollable | flagClips
-		sv.bounds = srcPad
-		sv.ensureCold().scroll = sc
-		row := tree.arena.alloc()
-		row.kind = kindPinnedRow
-		row.flags = flagMounted
-		row.parentPtr = sv
-		row.bounds = rowCB
-		pr := row.ensurePinnedRowCold()
-		pr.sourceID = sv.id
-		pr.geom = geomZero
-		pr.prevProjection = pinnedPrevProjection{
-			valid:     true,
-			sourceID:  sv.id,
-			geom:      geomZero,
-			rowCB:     rowCB,
-			srcPadBox: srcPad,
-			scale:     s,
-		}
-		pr.prevProjection.appendAncestor(sv.id)
-		leftCh := tree.arena.alloc()
-		leftCh.kind = kindDiv
-		leftCh.flags = flagMounted
-		leftCh.parentPtr = row
-		leftCh.bounds = Rect{X: 0, Y: 0, Width: 80, Height: 40}
-		centerCh := tree.arena.alloc()
-		centerCh.kind = kindDiv
-		centerCh.flags = flagMounted
-		centerCh.parentPtr = row
-		centerCh.bounds = Rect{X: 80, Y: 0, Width: totalW - 160, Height: 40}
-		rightCh := tree.arena.alloc()
-		rightCh.kind = kindDiv
-		rightCh.flags = flagMounted
-		rightCh.parentPtr = row
-		rightCh.bounds = Rect{X: totalW - 80, Y: 0, Width: 80, Height: 40}
-		row.children = []*RenderNode{leftCh, centerCh, rightCh}
-		sv.children = []*RenderNode{row}
-
-		mTree := computePinnedRowMetrics(tree, row, s)
-		if !mTree.active || mTree.nextXFL != 0 {
-			t.Fatalf("computePinnedRowMetrics drifted at Scale=1.1 offset=1e8: active=%v nextXFL=%v", mTree.active, mTree.nextXFL)
-		}
-		prevBase := prevPinnedBaseTransformX(tree, row, &pr.prevProjection)
-		mPrev := computePrevPinnedMetricsWithBaseX(tree, &pr.prevProjection, prevBase)
-		if !mPrev.active || mPrev.nextXFL != 0 || prevBase != -snapX {
-			t.Fatalf("prev pinned metrics drifted at Scale=1.1 offset=1e8: active=%v prevBase=%v nextXFL=%v", mPrev.active, prevBase, mPrev.nextXFL)
-		}
-		revStart, revEnd := evalPinnedRevealSpan(tree, sv, pinnedRevealRule{sourceID: sv.id, row: row, zone: pinnedZoneStart},
-			rowCB, rowCB, srcPad, Rect{X: 0, Y: 0, Width: 80, Height: 40}, s, offset)
-		if revStart != 0 || math.Abs(float64(revEnd-80)) > 1e-3 {
-			t.Fatalf("evalPinnedRevealSpan drifted at Scale=1.1 offset=1e8: got=[%v,%v] want=[0,80]", revStart, revEnd)
+		// Non-zero srcPadBox.X and lMin at Scale=1.1, offset=1_000_000 must align without round-trip drift.
+		const s11 = float32(1.1)
+		snap11, _ := (&scrollCold{offset: Point{X: 1_000_000}}).snappedPhysicalShift(s11)
+		geomOff := geom
+		geomOff.startMinX = 25
+		geomOff.startMaxX = 105
+		srcPadOff := Rect{X: 10, Y: 0, Width: vpW, Height: 40}
+		mOff := computePinnedRowMetricsFromState(geomOff, rowCB, rowCB, srcPadOff, snap11, s11, -snap11)
+		gotLeftPhys := float64(geomOff.startMinX)*float64(s11) + float64(mOff.nextXFL)
+		wantLeftPhys := float64(srcPadOff.X) * float64(s11)
+		if !mOff.active || math.Abs(gotLeftPhys-wantLeftPhys) > 1e-4 {
+			t.Fatalf("non-zero lMin/srcPadBox.X physical left edge drifted: active=%v got=%v want=%v", mOff.active, gotLeftPhys, wantLeftPhys)
 		}
 	})
 
-	t.Run("ExtremeScaleAndNonFiniteTerminationAndSafety", func(t *testing.T) {
+	t.Run("D4670SafetyDomainBoundsAndFailClosed", func(t *testing.T) {
 		t.Parallel()
 		nan32 := float32(math.NaN())
 		posInf32 := float32(math.Inf(1))
 		negInf32 := float32(math.Inf(-1))
-		nan64 := math.NaN()
-		posInf64 := math.Inf(1)
-		negInf64 := math.Inf(-1)
 
-		// 1. clampFiniteFloat32 covers NaN, +Inf, -Inf, and finite paths.
-		if got := clampFiniteFloat32(nan64, -7); got != -7 {
-			t.Fatalf("clampFiniteFloat32(NaN) = %v, want -7", got)
+		// 1. roundPinnedPhysTowardBase covers both rounding-back (positive & negative) and exact/inward passthrough.
+		const baseVal = float32(0)
+		// 1<<20 (1,048,576) has float32 ULP = 0.0625; +0.04 rounds up to 1,048,576.0625 > v and must step back to 1,048,576.
+		if got := roundPinnedPhysTowardBase(1_048_576.04, baseVal); got != 1_048_576 {
+			t.Fatalf("roundPinnedPhysTowardBase(+1048576.04, 0) = %v, want 1048576", got)
 		}
-		if got := clampFiniteFloat32(1e39, 0); got != math.MaxFloat32 {
-			t.Fatalf("clampFiniteFloat32(+1e39) = %v, want MaxFloat32", got)
+		if got := roundPinnedPhysTowardBase(-1_048_576.04, baseVal); got != -1_048_576 {
+			t.Fatalf("roundPinnedPhysTowardBase(-1048576.04, 0) = %v, want -1048576", got)
 		}
-		if got := clampFiniteFloat32(-1e39, 0); got != -math.MaxFloat32 {
-			t.Fatalf("clampFiniteFloat32(-1e39) = %v, want -MaxFloat32", got)
-		}
-		if got := clampFiniteFloat32(42.5, 0); got != 42.5 {
-			t.Fatalf("clampFiniteFloat32(42.5) = %v, want 42.5", got)
+		if got := roundPinnedPhysTowardBase(1_048_576.02, baseVal); got != 1_048_576 {
+			t.Fatalf("roundPinnedPhysTowardBase(+1048576.02, 0) = %v, want 1048576", got)
 		}
 
-		// 2. quantizePinnedLeft / quantizePinnedRight must never flip -Inf -> +MaxFloat32 or hang.
-		if got := quantizePinnedLeft(negInf32, 10); got != 0 {
-			t.Fatalf("quantizePinnedLeft(-Inf, 10) = %v, want 0", got)
+		// 2. clampTwoSidedPinnedPhys64 covers all 4 branches (fits, left<=half, right<=half, symmetric split).
+		if l, r := clampTwoSidedPinnedPhys64(30, 40, 100); l != 30 || r != 40 {
+			t.Fatalf("clampTwoSidedPinnedPhys64(fit) = (%v,%v), want (30,40)", l, r)
 		}
-		if got := quantizePinnedLeft(nan32, 10); got != 0 {
-			t.Fatalf("quantizePinnedLeft(NaN, 10) = %v, want 0", got)
+		if l, r := clampTwoSidedPinnedPhys64(20, 90, 100); l != 20 || r != 80 {
+			t.Fatalf("clampTwoSidedPinnedPhys64(left<=half) = (%v,%v), want (20,80)", l, r)
 		}
-		if got := quantizePinnedLeft(-50, nan64); got != -50 {
-			t.Fatalf("quantizePinnedLeft(-50, NaN) = %v, want -50", got)
+		if l, r := clampTwoSidedPinnedPhys64(90, 20, 100); l != 80 || r != 20 {
+			t.Fatalf("clampTwoSidedPinnedPhys64(right<=half) = (%v,%v), want (80,20)", l, r)
 		}
-		if got := quantizePinnedLeft(math.MaxFloat32, 1e38); got != math.MaxFloat32 {
-			t.Fatalf("quantizePinnedLeft(MaxFloat32, 1e38) = %v, want MaxFloat32", got)
-		}
-		if got := quantizePinnedLeft(0, posInf64); got != math.MaxFloat32 {
-			t.Fatalf("quantizePinnedLeft(0, +Inf) = %v, want MaxFloat32", got)
-		}
-		if got := quantizePinnedRight(posInf32, -10); got != 0 {
-			t.Fatalf("quantizePinnedRight(+Inf, -10) = %v, want 0", got)
-		}
-		if got := quantizePinnedRight(nan32, -10); got != 0 {
-			t.Fatalf("quantizePinnedRight(NaN, -10) = %v, want 0", got)
-		}
-		if got := quantizePinnedRight(50, nan64); got != 50 {
-			t.Fatalf("quantizePinnedRight(50, NaN) = %v, want 50", got)
-		}
-		if got := quantizePinnedRight(-math.MaxFloat32, -1e38); got != -math.MaxFloat32 {
-			t.Fatalf("quantizePinnedRight(-MaxFloat32, -1e38) = %v, want -MaxFloat32", got)
-		}
-		if got := quantizePinnedRight(0, negInf64); got != -math.MaxFloat32 {
-			t.Fatalf("quantizePinnedRight(0, -Inf) = %v, want -MaxFloat32", got)
+		if l, r := clampTwoSidedPinnedPhys64(80, 90, 100); l != 50 || r != 50 {
+			t.Fatalf("clampTwoSidedPinnedPhys64(both>half) = (%v,%v), want (50,50)", l, r)
 		}
 
-		// 3. Ordered float32 bit mapping + fail-closed overlap/bound predicates + <=32-step bit bisection.
-		orderedSamples := []float32{
-			-math.MaxFloat32, -1e8, -1, -math.SmallestNonzeroFloat32,
-			float32(math.Copysign(0, -1)), 0,
-			math.SmallestNonzeroFloat32, 1, 1e8, math.MaxFloat32,
-		}
-		var prevOrd uint32
-		for idx, v := range orderedSamples {
-			u := float32ToOrderedUint32(v)
-			if back := orderedUint32ToFloat32(u); back != v {
-				t.Fatalf("ordered float32 round-trip(%v) = %v", v, back)
-			}
-			if idx > 0 && u < prevOrd {
-				t.Fatalf("ordered float32 not monotonic at idx=%d (%v): %#x < %#x", idx, v, u, prevOrd)
-			}
-			prevOrd = u
-		}
-		if float32ToOrderedUint32(float32(math.Copysign(0, -1))) != float32ToOrderedUint32(0) {
-			t.Fatal("-0.0 and +0.0 must map to identical ordered uint32 key")
-		}
-
-		// Non-finite pairs must fail closed (return true) in all overlap/bound predicates.
-		if !pinnedZonesPhysOverlap(1e10, 2e10, 1e37, 0, 0) || !pinnedZonesPhysOverlap(nan32, 100, 1, 0, 0) {
-			t.Fatal("pinnedZonesPhysOverlap must fail closed (true) on non-finite edges")
-		}
-		if !pinnedLeftExceedsPhysBound(1e10, 2e10, 1e37, 0, 0) || !pinnedLeftExceedsPhysBound(nan32, 100, 1, 0, 0) {
-			t.Fatal("pinnedLeftExceedsPhysBound must fail closed (true) on non-finite edges")
-		}
-		if !pinnedRightBelowPhysBound(1e10, 0, 1e37, 0, 0) || !pinnedRightBelowPhysBound(nan32, 0, 1, 0, 0) {
-			t.Fatal("pinnedRightBelowPhysBound must fail closed (true) on non-finite edges")
-		}
-
-		// Wide row at scale=1.1 where cand exceeds bound by thousands of ULPs (>256 linear steps):
-		// bit-space bisection must converge exactly within <=32 steps to the maximal valid offset.
-		const wideScale = float32(1.1)
-		const wideBase = float32(-1e7)
-		leftGot := bisectPinnedLeftBound(1e7, 1e7+10, wideScale, wideBase, wideBase+10000)
-		if leftGot <= wideBase || !pinnedLeftWithinBound(1e7, 1e7+10, wideScale, wideBase, leftGot) {
-			t.Fatalf("bisectPinnedLeftBound(wide 1.1) invalid result: got=%v base=%v", leftGot, wideBase)
-		}
-		if nextUp := math.Nextafter32(leftGot, math.MaxFloat32); pinnedLeftWithinBound(1e7, 1e7+10, wideScale, wideBase, nextUp) {
-			t.Fatalf("bisectPinnedLeftBound(wide 1.1) not maximal: nextUp=%v also valid", nextUp)
-		}
-		rightGot := bisectPinnedRightBound(1e7+10, 1e7, wideScale, wideBase, wideBase-10000)
-		if rightGot >= wideBase || !pinnedRightWithinBound(1e7+10, 1e7, wideScale, wideBase, rightGot) {
-			t.Fatalf("bisectPinnedRightBound(wide 1.1) invalid result: got=%v base=%v", rightGot, wideBase)
-		}
-		if nextDown := math.Nextafter32(rightGot, -math.MaxFloat32); pinnedRightWithinBound(1e7+10, 1e7, wideScale, wideBase, nextDown) {
-			t.Fatalf("bisectPinnedRightBound(wide 1.1) not minimal: nextDown=%v also valid", nextDown)
-		}
-
-		// 4. solveTwoSidedPinnedOffsets terminates cleanly on NaN/±Inf/extreme scale and converges on wide rows.
-		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, nan32, 10, -10); l != 0 || r != 0 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(prevXFX=NaN) = (%v,%v), want (0,0)", l, r)
-		}
-		if l, r := solveTwoSidedPinnedOffsets(nan32, 200, 1, -10, 5, -20); l != -10 || r != -10 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(lMax=NaN) = (%v,%v), want (-10,-10)", l, r)
-		}
-		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1e-40, -10, 5, -20); l != -10 || r != -10 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(s=1e-40) = (%v,%v), want (-10,-10)", l, r)
-		}
-		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, 0, nan32, negInf32); l != 0 || r != 0 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(nextXFL=NaN,nextXFR=-Inf) = (%v,%v), want (0,0)", l, r)
-		}
-		if l, r := solveTwoSidedPinnedOffsets(200, 100, 1, 0, 50, -50); l != 0 || r != 0 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(lMax>rMin) = (%v,%v), want (0,0)", l, r)
-		}
-		if l, r := solveTwoSidedPinnedOffsets(100, 100, 1, 0, 1000, -1000); l != 0 || r != 0 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(zero-gap) = (%v,%v), want (0,0)", l, r)
-		}
-		wideL, wideR := solveTwoSidedPinnedOffsets(1e7, 1e7+100, wideScale, wideBase, wideBase+50000, wideBase-50000)
-		if wideL <= wideBase || wideR >= wideBase || !pinnedTwoSidedWithinBound(1e7, 1e7+100, wideScale, wideBase, wideL, wideR) {
-			t.Fatalf("solveTwoSidedPinnedOffsets(wide 1.1) failed to converge: L=%v R=%v base=%v", wideL, wideR, wideBase)
-		}
-
-		// 5. pinnedZonePhysicalBounds & computePinnedRowMetricsFromState under extreme scales & full-rect/outer-edge non-finite inputs.
+		// 3. Exact boundary valid cases (inclusive): scale=1e-3 / 1e3, logical=1<<21, phys=1<<22.
 		geom := pinnedRowGeom{
 			hasStart: true, hasEnd: true,
 			startMinX: 0, startMaxX: 80, startW: 80,
@@ -2709,21 +2482,29 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		}
 		rowCB := Rect{X: 0, Y: 0, Width: 600, Height: 40}
 		srcPad := Rect{X: 0, Y: 0, Width: 300, Height: 40}
-		if hi, lo := pinnedZonePhysicalBounds(geom, rowCB, 1e-40); hi != 0 || lo != 0 {
-			t.Fatalf("pinnedZonePhysicalBounds(1e-40) = (%v,%v), want (0,0)", hi, lo)
+
+		if m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, 0.1, pinnedSafeMinScale, -0.1); !m.active {
+			t.Fatalf("scale=pinnedSafeMinScale (%v) should be active", pinnedSafeMinScale)
 		}
-		if hi, lo := pinnedZonePhysicalBounds(geom, Rect{X: nan32, Width: 600, Height: 40}, 1); hi != 0 || lo != 0 {
-			t.Fatalf("pinnedZonePhysicalBounds(NaN rowCB) = (%v,%v), want (0,0)", hi, lo)
+		if m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, 100_000, pinnedSafeMaxScale, -100_000); !m.active {
+			t.Fatalf("scale=pinnedSafeMaxScale (%v) within phys domain should be active", pinnedSafeMaxScale)
 		}
-		hi37, lo37 := pinnedZonePhysicalBounds(geom, rowCB, 1e37)
-		if !isFinite(hi37) || !isFinite(lo37) || hi37 < 0 || lo37 > 0 {
-			t.Fatalf("pinnedZonePhysicalBounds(1e37) non-finite: (%v,%v)", hi37, lo37)
+		maxLog := pinnedSafeMaxLogicalCoord
+		maxLogRow := Rect{X: 0, Y: 0, Width: maxLog, Height: 40}
+		maxLogGeom := pinnedRowGeom{
+			hasStart: true, hasEnd: true,
+			startMinX: 0, startMaxX: 80, startW: 80,
+			endMinX: maxLog - 80, endMaxX: maxLog, endW: 80,
 		}
+		if m := computePinnedRowMetricsFromState(maxLogGeom, maxLogRow, maxLogRow, srcPad, pinnedSafeMaxPhysCoord, 2, -pinnedSafeMaxPhysCoord); !m.active {
+			t.Fatalf("exact logical=1<<21 & phys=1<<22 boundary should be active")
+		}
+
+		// 4. Out-of-domain and non-finite inputs fail closed (active == false).
+		overLog := pinnedSafeMaxLogicalCoord + 1
+		overPhys := pinnedSafeMaxPhysCoord + 1
 		rightOnlyGeom := pinnedRowGeom{hasEnd: true, endMinX: 520, endMaxX: 600, endW: 80}
-		leftInnerOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 2e38, startW: 2e38}
-		leftOuterOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: -2e38, startMaxX: 0, startW: 2e38}
-		rightOuterOverflowGeom := pinnedRowGeom{hasEnd: true, endMinX: 0, endMaxX: 2e38, endW: 2e38}
-		badMetricCases := []struct {
+		badCases := []struct {
 			name   string
 			geom   pinnedRowGeom
 			rowCB  Rect
@@ -2733,31 +2514,52 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			scale  float32
 			baseXF float32
 		}{
+			{"ScaleBelowMin", geom, rowCB, rowCB, srcPad, 0, math.Nextafter32(pinnedSafeMinScale, 0), 0},
+			{"ScaleAboveMax", geom, rowCB, rowCB, srcPad, 0, pinnedSafeMaxScale + 1, 0},
 			{"Scale1e-40", geom, rowCB, rowCB, srcPad, 0, 1e-40, 0},
-			{"Scale1e37LeftOverflow", geom, rowCB, rowCB, srcPad, 0, 1e37, 0},
-			{"Scale1e37RightOverflow", rightOnlyGeom, rowCB, rowCB, srcPad, 0, 1e37, 0},
+			{"Scale1e37", geom, rowCB, rowCB, srcPad, 0, 1e37, 0},
+			{"SnapXOverPhys", geom, rowCB, rowCB, srcPad, overPhys, 1, 0},
 			{"SnapXNaN", geom, rowCB, rowCB, srcPad, nan32, 1, 0},
+			{"BaseXFXOverPhys", geom, rowCB, rowCB, srcPad, 0, 1, -overPhys},
 			{"BaseXFXNegInf", geom, rowCB, rowCB, srcPad, 0, 1, negInf32},
+			{"NoPinnedZones", pinnedRowGeom{}, rowCB, rowCB, srcPad, 0, 1, 0},
+			{"RowCBOverLogical", geom, Rect{X: 0, Y: 0, Width: overLog, Height: 40}, rowCB, srcPad, 0, 1, 0},
 			{"RowCBXNaN", geom, Rect{X: nan32, Width: 600, Height: 40}, rowCB, srcPad, 0, 1, 0},
 			{"RowCBYInf", geom, Rect{X: 0, Y: posInf32, Width: 600, Height: 40}, rowCB, srcPad, 0, 1, 0},
-			{"RowCBHeightInf", geom, Rect{X: 0, Y: 0, Width: 600, Height: posInf32}, rowCB, srcPad, 0, 1, 0},
-			{"RowCBYPlusHInf", geom, Rect{X: 0, Y: math.MaxFloat32, Width: 600, Height: math.MaxFloat32}, rowCB, srcPad, 0, 1, 0},
-			{"RowPadBoxNaN", geom, rowCB, Rect{X: 0, Y: nan32, Width: 600, Height: 40}, srcPad, 0, 1, 0},
-			{"RowPadBoxHeightInf", geom, rowCB, Rect{X: 0, Y: 0, Width: 600, Height: posInf32}, srcPad, 0, 1, 0},
-			{"SrcPadBoxYInf", geom, rowCB, rowCB, Rect{X: 0, Y: posInf32, Width: 300, Height: 40}, 0, 1, 0},
-			{"SrcPadBoxHeightNaN", geom, rowCB, rowCB, Rect{X: 0, Y: 0, Width: 300, Height: nan32}, 0, 1, 0},
-			{"VisLeftOverflow", geom, rowCB, rowCB, srcPad, 1e5, 1e-35, 0},
-			{"LeftInnerOutputOverflow", leftInnerOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
-			{"LeftOuterOutputOverflow", leftOuterOverflowGeom, Rect{X: -3e38, Width: 3e38, Height: 40}, Rect{X: -3e38, Width: 3e38, Height: 40}, srcPad, 0, 0.5, -3e38},
-			{"RightOuterOutputOverflow", rightOuterOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
+			{"RowPadBoxOverLogical", geom, rowCB, Rect{X: 0, Y: overLog, Width: 600, Height: 40}, srcPad, 0, 1, 0},
+			{"SrcPadBoxOverLogical", geom, rowCB, rowCB, Rect{X: 0, Y: 0, Width: overLog, Height: 40}, 0, 1, 0},
+			{"LeftMinOverLogical", pinnedRowGeom{hasStart: true, startMinX: -overLog, startMaxX: 0}, rowCB, rowCB, srcPad, 0, 1, 0},
+			{"LeftMaxOverLogical", pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: overLog}, rowCB, rowCB, srcPad, 0, 1, 0},
+			{"RightMinOverLogical", pinnedRowGeom{hasEnd: true, endMinX: -overLog, endMaxX: 0}, rowCB, rowCB, srcPad, 0, 1, 0},
+			{"RightMaxOverLogical", pinnedRowGeom{hasEnd: true, endMinX: 0, endMaxX: overLog}, rowCB, rowCB, srcPad, 0, 1, 0},
+			{"InvertedLeftAfterRight", pinnedRowGeom{hasStart: true, hasEnd: true, startMinX: 0, startMaxX: 200, endMinX: 100, endMaxX: 300}, rowCB, rowCB, srcPad, 0, 1, 0},
+			// Computed nextXFL > 1<<22 (s=1000, base=4_000_000, lMove=1_000_000 => nextXFL=5_000_000)
+			{"NextXFLOverPhys", pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 100}, Rect{Width: 10_000, Height: 40}, Rect{Width: 10_000, Height: 40}, srcPad, 1_000_000, 1000, 4_000_000},
+			// Computed nextXFR < -(1<<22) (s=1000, base=-4_000_000, rMove=1_000_000 => nextXFR=-5_000_000)
+			{"NextXFROverPhys", pinnedRowGeom{hasEnd: true, endMinX: 9900, endMaxX: 10_000}, Rect{Width: 10_000, Height: 40}, Rect{Width: 10_000, Height: 40}, srcPad, 0, 1000, -4_000_000},
+			// Computed physical edges lPhysIn / lPhysOut / rPhysIn / rPhysOut > 1<<22 while inputs stay inside safety domain
+			{"LeftPhysInOverPhys", pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 5000}, Rect{Width: 10_000, Height: 40}, Rect{Width: 10_000, Height: 40}, srcPad, 0, 1000, 0},
+			{"LeftPhysOutOverPhys", pinnedRowGeom{hasStart: true, startMinX: -5000, startMaxX: 0}, Rect{X: -5000, Width: 10_000, Height: 40}, Rect{X: -5000, Width: 10_000, Height: 40}, srcPad, 0, 1000, 0},
+			{"RightPhysInOverPhys", pinnedRowGeom{hasEnd: true, endMinX: 5000, endMaxX: 6000}, Rect{Width: 10_000, Height: 40}, Rect{Width: 10_000, Height: 40}, srcPad, 0, 1000, 0},
+			{"RightPhysOutOverPhys", rightOnlyGeom, Rect{Width: 6000, Height: 40}, Rect{Width: 6000, Height: 40}, srcPad, 0, 1000, 4_000_000},
 		}
-		for _, tc := range badMetricCases {
+		for _, tc := range badCases {
 			if m := computePinnedRowMetricsFromState(tc.geom, tc.rowCB, tc.rowPad, tc.srcPad, tc.snapX, tc.scale, tc.baseXF); m.active {
-				t.Fatalf("%s: expected inactive metrics, got %+v", tc.name, m)
+				t.Fatalf("%s: expected fail-closed inactive metrics, got %+v", tc.name, m)
 			}
 		}
 
-		// 6. pinnedSummaryUnprojectMargin non-finite & extreme-scale guards.
+		// 5. pinnedMaxTravel & pinnedSummaryUnprojectMargin domain guards.
+		if dxL, dxR := pinnedMaxTravel(geom, rowCB, 1e-40); dxL != 0 || dxR != 0 {
+			t.Fatalf("pinnedMaxTravel(1e-40) = (%v,%v), want (0,0)", dxL, dxR)
+		}
+		if dxL, dxR := pinnedMaxTravel(geom, Rect{Width: overLog, Height: 40}, 1); dxL != 0 || dxR != 0 {
+			t.Fatalf("pinnedMaxTravel(overLog rowCB) = (%v,%v), want (0,0)", dxL, dxR)
+		}
+		if dxL, dxR := pinnedMaxTravel(geom, rowCB, 1.5); dxL != 440 || dxR != -440 {
+			t.Fatalf("pinnedMaxTravel(safe) = (%v,%v), want (440,-440)", dxL, dxR)
+		}
+
 		sumAnc := &RenderNode{kind: kindScrollView, flags: flagMounted | flagScrollable, bounds: Rect{X: nan32, Width: posInf32}}
 		sumAnc.ensureCold().scroll = &scrollCold{min: Point{X: negInf32}, max: Point{X: posInf32}}
 		sumRow := &RenderNode{kind: kindPinnedRow, flags: flagMounted, parentPtr: sumAnc}
@@ -2767,19 +2569,15 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		if got := pinnedSummaryUnprojectMargin(sumRow, Rect{X: nan32, Width: 600}, 1); !isFinite(got) || got < 0 {
 			t.Fatalf("pinnedSummaryUnprojectMargin(NaN/Inf inputs) = %v, want finite >= 0", got)
 		}
-		if got := pinnedSummaryUnprojectMargin(sumRow, Rect{X: 0, Width: 1000}, 1e37); !isFinite(got) || got < 0 {
-			t.Fatalf("pinnedSummaryUnprojectMargin(1e37 phys overflow) = %v, want finite >= 0", got)
-		}
 
-		// 7. pinnedTrackViewport non-finite input/scale/output guards + Paint/Canvas consumer assertions.
+		// 6. pinnedTrackViewport safety guards + Paint/Canvas consumer assertions.
 		vp := Rect{X: 100, Y: 0, Width: 200, Height: 40}
 		shiftedM := pinnedRowMetrics{active: true, scale: 1, baseXFX: -100, nextXFL: 0}
 		nonFiniteTrackVPs := []Rect{
-			{X: nan32, Y: 0, Width: 0, Height: 40},   // Empty()==true yet X=NaN must still return Rect{}
-			{X: nan32, Y: 0, Width: 200, Height: 40}, // X=NaN
+			{X: nan32, Y: 0, Width: 0, Height: 40},
+			{X: nan32, Y: 0, Width: 200, Height: 40},
 			{X: 0, Y: posInf32, Width: 200, Height: 40},
 			{X: 0, Y: 0, Width: 200, Height: posInf32},
-			{X: 0, Y: math.MaxFloat32, Width: 200, Height: math.MaxFloat32},
 		}
 		for idx, badVP := range nonFiniteTrackVPs {
 			if got := pinnedTrackViewport(shiftedM, pinnedZoneStart, badVP); got != (Rect{}) {
@@ -2789,11 +2587,20 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e-40, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); got != (Rect{}) {
 			t.Fatalf("pinnedTrackViewport(scale=1e-40) = %+v, want zero Rect{}", got)
 		}
-		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e20, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, Rect{X: 1e30, Width: 100, Height: 40}); got != (Rect{}) {
-			t.Fatalf("pinnedTrackViewport(overflow x0) = %+v, want zero Rect{}", got)
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: nan32, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(scale=NaN) = %+v, want zero Rect{}", got)
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: posInf32, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(scale=+Inf) = %+v, want zero Rect{}", got)
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1, baseXFX: -overPhys, nextXFL: 0}, pinnedZoneStart, vp); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(overPhys baseXFX) = %+v, want zero Rect{}", got)
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1, baseXFX: 0, nextXFL: overPhys}, pinnedZoneStart, vp); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(overPhys nextXFL) = %+v, want zero Rect{}", got)
 		}
 
-		// Consumer-level Paint & Canvas check: non-finite childViewport (Y=+Inf / X=NaN) degrades to
+		// Consumer-level Paint & Canvas check: non-finite childViewport degrades to
 		// uncropped Rect{} so valid pinned track children still paint and pass canvas check with 0 non-finite quads.
 		scrollRef := NewRef()
 		ctrl := NewScrollController()
@@ -3279,6 +3086,10 @@ func TestPinnedRowIncrementalOracleMatrix(t *testing.T) {
 		prB.prevProjection = savedPrevB
 		prB.prevProjection.scale += 0.5
 		expectErr("prev-state", comparePinnedPrevProjection("row", tA, tB, &prA.prevProjection, &prB.prevProjection, mainToRef), "prevProjection state mismatch")
+		// summaryMargin mismatch
+		prB.prevProjection = savedPrevB
+		prB.prevProjection.summaryMargin += 1
+		expectErr("prev-summary-margin", comparePinnedPrevProjection("row", tA, tB, &prA.prevProjection, &prB.prevProjection, mainToRef), "prevProjection state mismatch")
 		// ancestorLen mismatch
 		prB.prevProjection = savedPrevB
 		prB.prevProjection.appendAncestor(divB.id)
@@ -3419,6 +3230,55 @@ func TestPinnedRowIncrementalOracleMatrix(t *testing.T) {
 		}
 		tA.migratedPrevOps = nil
 		tB.migratedPrevOps = nil
+	})
+
+	t.Run("OuterNonSourceScrollMaxChangeUpdatesSummaryMargin", func(t *testing.T) {
+		t.Parallel()
+		innerRef := NewRef()
+		sibWidth := NewState[float32](200)
+		pinStyle := NewStyle().Width(80).Height(40).Background(ColorSurface).Build()
+		midStyle := NewStyle().Width(240).Height(40).Background(ColorBackground).Build()
+
+		root := Func(func(cx *Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisHorizontal,
+				Child: Row(
+					ScrollView(ScrollViewSpec{
+						Axis: ScrollAxisHorizontal,
+						Child: PinnedRow(
+							PinnedRowSpec{ScrollSource: innerRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+							Div().Style(pinStyle),
+							Div().Style(midStyle),
+							Div().Style(midStyle),
+							Div().Style(pinStyle),
+						).ID("inner-row").Style(NewStyle().Width(640).Height(40).Build()),
+					}).ID("inner-sv").Ref(innerRef).Style(NewStyle().Width(360).Height(80).Shrink(0).Build()),
+					Div().ID("outer-sib").Style(NewStyle().Width(sibWidth.Get(cx)).Height(80).Shrink(0).Build()),
+				),
+			}).ID("outer-sv").Style(NewStyle().Width(360).Height(100).Build())
+		})
+
+		hc := newPinnedHeadless(t, root, 360, 100, 1)
+		assertPinnedVerifyOK(t, hc, "outer-non-source-margin-init")
+		tree := hc.win.pipeline.tree
+		row := mustFindPinnedNode(t, tree, "inner-row")
+		pr := row.pinnedRowCold()
+		marginBefore := pr.prevProjection.summaryMargin
+		inkBefore := row.inkBounds
+
+		// Expanding the sibling inside the outer non-source ScrollView changes only outer sc.max.X;
+		// inner ScrollView and PinnedRow geometry stay identical, yet summaryMargin & inkBounds must refresh.
+		hc.Run(func(any) { sibWidth.Set(1_000_000) })
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "outer-non-source-margin-expanded")
+
+		marginAfter := pr.prevProjection.summaryMargin
+		if marginAfter <= marginBefore {
+			t.Fatalf("prevProjection.summaryMargin did not grow after outer scroll max change: before=%v after=%v", marginBefore, marginAfter)
+		}
+		if row.inkBounds.Width <= inkBefore.Width {
+			t.Fatalf("row.inkBounds did not expand with updated summaryMargin: before=%+v after=%+v", inkBefore, row.inkBounds)
+		}
 	})
 }
 
@@ -3611,11 +3471,10 @@ func TestPinnedRowNonFullWidthOrderPreservingTrajectory(t *testing.T) {
 				}
 				_, _, lMax, _ := m.geom.physicalLeft()
 				_, rMin, _, _ := m.geom.physicalRight()
-				lUnf, lFma := pinnedPhysEdgePair(lMax, scale, m.nextXFL)
-				rUnf, rFma := pinnedPhysEdgePair(rMin, scale, m.nextXFR)
-				if lUnf > rUnf || lFma > rFma || max(lUnf, lFma) > min(rUnf, rFma) {
-					t.Fatalf("scale=%v off=%v: pinned edges overlapped: L=(%v,%v) R=(%v,%v)",
-						scale, off, lUnf, lFma, rUnf, rFma)
+				lPhys := float64(lMax)*float64(scale) + float64(m.nextXFL)
+				rPhys := float64(rMin)*float64(scale) + float64(m.nextXFR)
+				if lPhys > rPhys {
+					t.Fatalf("scale=%v off=%v: pinned edges overlapped: L=%v R=%v", scale, off, lPhys, rPhys)
 				}
 				lb, _ := nodeWindowBounds(tree, leftNode)
 				rb, _ := nodeWindowBounds(tree, rightNode)
@@ -3916,7 +3775,7 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 		assertPinnedVerifyOK(t, hc, "deep-6-ancestors-scrolled")
 	})
 
-	t.Run("Scale2PrevOffset8388610FreezeBeforeDeadOuterSource", func(t *testing.T) {
+	t.Run("Scale2MillionPxFreezeBeforeDeadOuterSource", func(t *testing.T) {
 		t.Parallel()
 		outerRef := NewRef()
 		outerCtrl := NewScrollController()
@@ -3926,7 +3785,7 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 
 		pinStyle := NewStyle().Width(100).Height(40).Background(ColorSurface).Build()
 		childStyle := NewStyle().Width(20).Height(20).MarginLeft(12.5).Background(RGB(0x2266cc)).Build()
-		midStyle := NewStyle().Width(20000000).Height(40).Background(ColorBackground).Build()
+		midStyle := NewStyle().Width(1_500_000).Height(40).Background(ColorBackground).Build()
 		makeRow := func(withChild bool) Element {
 			var leftKid Element
 			if withChild {
@@ -3937,7 +3796,7 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 				Div().ID("f-l").Style(pinStyle).Child(leftKid),
 				Div().ID("f-m").Style(midStyle),
 				Div().ID("f-r").Style(pinStyle),
-			).ID("f-row").GlobalKey(gkRow).Style(NewStyle().Width(20000200).Height(40).Build())
+			).ID("f-row").GlobalKey(gkRow).Style(NewStyle().Width(1_500_200).Height(40).Build())
 		}
 
 		root := Func(func(cx *Cx) Element {
@@ -3971,22 +3830,22 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 
 		hc := newPinnedHeadless(t, root, 500, 160, 2)
 		tree := hc.win.pipeline.tree
-		hc.Run(func(any) { outerCtrl.ScrollToX(tree.baseCx(), 8388610, ScrollOptions{}) })
+		hc.Run(func(any) { outerCtrl.ScrollToX(tree.baseCx(), 1_000_000, ScrollOptions{}) })
 		hc.Frame()
-		assertPinnedVerifyOK(t, hc, "s2-8388610-scrolled")
+		assertPinnedVerifyOK(t, hc, "s2-1m-scrolled")
 
 		leftBefore, ok := nodeWindowBounds(tree, mustFindPinnedNode(t, tree, "f-l"))
 		if !ok || absFloat32(leftBefore.X) > 0.5 {
-			t.Fatalf("expected left pinned near X=0 at s=2 off=8388610, got (%+v, %v)", leftBefore, ok)
+			t.Fatalf("expected left pinned near X=0 at s=2 off=1_000_000, got (%+v, %v)", leftBefore, ok)
 		}
 		childBefore, okChild := nodeWindowBounds(tree, mustFindPinnedNode(t, tree, "f-l-child"))
 		if !okChild || childBefore.X != 12.5 {
-			t.Fatalf("expected f-l-child X=12.5 at s=2 off=8388610, got (%+v, %v)", childBefore, okChild)
+			t.Fatalf("expected f-l-child X=12.5 at s=2 off=1_000_000, got (%+v, %v)", childBefore, okChild)
 		}
 		rowBefore := mustFindPinnedNode(t, tree, "f-row")
 		freezeBefore := evalPrevPinnedFreeze(tree, rowBefore, rowBefore.pinnedRowCold())
 		if freezeBefore.dxStart == 0 {
-			t.Fatalf("expected non-zero prev pinned dxStart at off=8388610, got (%v, %v)", freezeBefore.dxStart, freezeBefore.dxEnd)
+			t.Fatalf("expected non-zero prev pinned dxStart at off=1_000_000, got (%v, %v)", freezeBefore.dxStart, freezeBefore.dxEnd)
 		}
 
 		var steadyPrev Rect
@@ -3996,10 +3855,10 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 				steadyPrev, steadySeen = nodePrevWindowBounds(tree, n)
 			}
 		}
-		hc.Run(func(any) { outerCtrl.ScrollToX(tree.baseCx(), 8388612, ScrollOptions{}) })
+		hc.Run(func(any) { outerCtrl.ScrollToX(tree.baseCx(), 1_000_002, ScrollOptions{}) })
 		hc.Frame()
 		tree.beforePaintNode = nil
-		assertPinnedVerifyOK(t, hc, "s2-8388612-steady-prev")
+		assertPinnedVerifyOK(t, hc, "s2-1m2-steady-prev")
 		if !steadySeen || steadyPrev != childBefore {
 			t.Fatalf("steady pre-commit nodePrevWindowBounds drifted: got=(%+v,%v) want=%+v", steadyPrev, steadySeen, childBefore)
 		}
@@ -4015,17 +3874,17 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 		hc.Run(func(any) { phase.Set(1) })
 		hc.Frame()
 		tree.beforePaintNode = nil
-		assertPinnedVerifyOK(t, hc, "s2-8388612-child-migrated")
+		assertPinnedVerifyOK(t, hc, "s2-1m2-child-migrated")
 		if !childMigSeen || childMigPrev != childBeforeMig {
 			t.Fatalf("migrated child pre-commit nodePrevWindowBounds drifted: got=(%+v,%v) want=%+v", childMigPrev, childMigSeen, childBeforeMig)
 		}
 
 		hc.Run(func(any) {
 			phase.Set(0)
-			outerCtrl.ScrollToX(tree.baseCx(), 8388610, ScrollOptions{})
+			outerCtrl.ScrollToX(tree.baseCx(), 1_000_000, ScrollOptions{})
 		})
 		hc.Frame()
-		assertPinnedVerifyOK(t, hc, "s2-8388610-restored")
+		assertPinnedVerifyOK(t, hc, "s2-1m-restored")
 		childBeforeDead, _ := nodeWindowBounds(tree, mustFindPinnedNode(t, tree, "f-l-child"))
 		var deadPrev Rect
 		var deadSeen bool
@@ -4037,7 +3896,7 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 		hc.Run(func(any) { phase.Set(2) })
 		hc.Frame()
 		tree.beforePaintNode = nil
-		assertPinnedVerifyOK(t, hc, "s2-8388610-dead-outer-migrated")
+		assertPinnedVerifyOK(t, hc, "s2-1m-dead-outer-migrated")
 		if !deadSeen || deadPrev != childBeforeDead {
 			t.Fatalf("dead-outer row migration pre-commit nodePrevWindowBounds drifted: got=(%+v,%v) want=%+v", deadPrev, deadSeen, childBeforeDead)
 		}

@@ -473,6 +473,7 @@ func (h *webHost) disposeNativeResources() (detachedWebRequests, uint64) {
 	if container != 0 {
 		call(procDestroyWindow, container)
 	}
+	h.w.notifyUIAWebHostsChanged()
 	return req, nextEpoch
 }
 

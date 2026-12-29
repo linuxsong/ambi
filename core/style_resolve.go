@@ -15,6 +15,7 @@ type inheritedStyleCtx struct {
 	lang                langID
 	family              familyID
 	hasExplicitFamily   bool
+	textScaleFixed      bool
 	interactionFlags    nodeFlags
 	hidden              bool
 	disabled            bool
@@ -431,12 +432,13 @@ func (p *framePipeline) markStaticStyleDirty(
 }
 
 // transientPointerStateFlags holds pointer-driven transient state bits stripped
-// when a node is hidden via ctx.hidden or ownHidden. Pre-positioned for M1.6c-2
-// to append flagHasDragOver cleanly. effDisabled strips only
-// flagHasHover | flagHasActive (D4470 #4).
+// when a node is hidden via ctx.hidden or ownHidden.
+// disabledStrippedStateFlags holds transient bits stripped when effDisabled is
+// true (flagHasDragging stays independent per D4470 #4; external drag clears it on commit).
 const (
-	transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging
-	interactionStateMask       = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging
+	transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging | flagHasDragOver
+	disabledStrippedStateFlags = flagHasHover | flagHasActive | flagHasDragOver
+	interactionStateMask       = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver
 )
 
 func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, effStyleHidden bool) nodeFlags {
@@ -448,7 +450,7 @@ func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, 
 		flags &^= transientPointerStateFlags
 	}
 	if effDisabled {
-		flags &^= flagHasHover | flagHasActive
+		flags &^= disabledStrippedStateFlags
 	}
 	return flags
 }
@@ -474,7 +476,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		desiredStateFlags &^= transientPointerStateFlags
 	}
 	if effDisabled {
-		desiredStateFlags &^= flagHasHover | flagHasActive
+		desiredStateFlags &^= disabledStrippedStateFlags
 		desiredStateFlags |= flagDisabled
 	}
 
@@ -683,12 +685,13 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 		return
 	}
 	// Apply interaction states across the chain in canonical specificity order:
-	// Hover < Focus < Active < Disabled < Dragging.
+	// Hover < Focus < Active < Disabled < Dragging < DragOver.
 	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
 	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
 	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
 	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
 	applyChainStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, dst)
+	applyChainStateSlot(c, activeFlags, flagHasDragOver, stateSlotDragOver, dst)
 }
 
 func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
@@ -706,6 +709,9 @@ func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolved
 	}
 	if activeFlags&flagHasDragging != 0 && st.dragging != nil {
 		dst.apply(st.dragging)
+	}
+	if activeFlags&flagHasDragOver != 0 && st.dragOver != nil {
+		dst.apply(st.dragOver)
 	}
 }
 
@@ -844,6 +850,9 @@ func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Col
 	if rs.set[1]&sFontFamily != 0 {
 		ctx.family = rs.fontFamily
 		ctx.hasExplicitFamily = rs.fontFamily != 0
+	}
+	if rs.set[1]&sTextScaleFixed != 0 {
+		ctx.textScaleFixed = rs.textScaleFixed
 	}
 	return ctx
 }
@@ -985,6 +994,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc.overflowWrap = ctx.overflowW
 	tc.lang = ctx.lang
 	tc.family = ctx.family
+	tc.textScaleFixed = ctx.textScaleFixed
 	tc.color = ctx.textColor.Resolve(ctx.theme)
 	tc.redacted = n.flags&flagRedacted != 0
 	if rs != nil && rs.set[0]&sUnderline != 0 {

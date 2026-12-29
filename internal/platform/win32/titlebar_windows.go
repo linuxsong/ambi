@@ -82,9 +82,9 @@ func (w *window) NativeControlBounds() (left, right platform.Rect) { return }
 func (w *window) PlaceControls(left, right platform.Rect)          {}
 func (w *window) BeginMove()                                       {} // HTCAPTION starts the native move.
 
-func (w *window) reportTitleBarMaximized() {
+func (w *window) reportTitleBarMaximized() bool {
 	if !w.overlay() || w.closed || w.geomPhase.suppressingCallbacks() {
-		return
+		return false
 	}
 	if maximized := w.Maximized(); maximized != w.titleBarMaximized {
 		w.titleBarMaximized = maximized
@@ -92,8 +92,10 @@ func (w *window) reportTitleBarMaximized() {
 			w.p.enterUI()
 			w.h.TitleBarChanged()
 			w.p.leaveUI()
+			return true
 		}
 	}
+	return false
 }
 
 // TitleBarGesture requests the system menu after the current pointer

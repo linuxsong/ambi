@@ -7,6 +7,7 @@ import (
 	"image/draw"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -214,17 +215,32 @@ func prepareDataPackage(pkg DataPackage) (preparedDataPackage, error) {
 	rawCustom := platform.CloneCustomMap(pkg.Custom)
 
 	var files []preparedFileSpec
-	totalPathBytes := 0
-	for _, h := range pkg.Files {
-		if isNilFileHandle(h) {
-			continue
+	if len(pkg.Files) > 0 {
+		var pathErr error
+		if rec := callRecover(func() {
+			totalPathBytes := 0
+			for _, h := range pkg.Files {
+				if isNilFileHandle(h) {
+					continue
+				}
+				p := h.Path()
+				if p != "" && strings.IndexByte(p, 0) >= 0 {
+					pathErr = fmt.Errorf("%w: file handle path contains NUL byte", ErrInvalidInput)
+					return
+				}
+				if len(p) > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-len(p) {
+					pathErr = fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
+					return
+				}
+				totalPathBytes += len(p)
+				files = append(files, preparedFileSpec{handle: h, path: p})
+			}
+		}); rec != nil {
+			return preparedDataPackage{}, fmt.Errorf("%w: file handle Path panicked: %v", ErrInvalidInput, rec)
 		}
-		p := h.Path()
-		if len(p) > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-len(p) {
-			return preparedDataPackage{}, fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
+		if pathErr != nil {
+			return preparedDataPackage{}, pathErr
 		}
-		totalPathBytes += len(p)
-		files = append(files, preparedFileSpec{handle: h, path: p})
 	}
 
 	hasText := pkg.hasText || pkg.Text != ""

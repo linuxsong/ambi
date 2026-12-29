@@ -131,7 +131,8 @@ const (
 type LayoutDirection uint8
 
 const (
-	// LayoutDirectionAutomatic inherits the enclosing direction.
+	// LayoutDirectionAutomatic inherits the enclosing direction; at the App root
+	// it follows the effective Locale's preferred language direction.
 	LayoutDirectionAutomatic LayoutDirection = iota
 	// LayoutDirectionLeftToRight places the start edge on the left.
 	LayoutDirectionLeftToRight

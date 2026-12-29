@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -1305,8 +1306,8 @@ func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
 	var order []string
 
 	err := p.Run(func() {
-		if p.LiveJSFuncs() != 4 {
-			t.Fatalf("LiveJSFuncs during Run = %d, want 4", p.LiveJSFuncs())
+		if p.LiveJSFuncs() != 5 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 5", p.LiveJSFuncs())
 		}
 		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
 			t.Fatal(err)
@@ -2471,6 +2472,128 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			t.Fatalf("%s allowed AXSetValue after guard/reentry: %v", scenario, h4.values)
 		}
 		mh4.release()
+	}
+}
+
+func TestWebFileDialogDoneOnce(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh.release()
+	scheduleReply := func(payload map[string]any) {
+		jsVal := js.ValueOf(payload)
+		var cb js.Func
+		cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			defer cb.Release()
+			mh.onFile.Invoke(jsVal)
+			return nil
+		})
+		js.Global().Get("Promise").Call("resolve").Call("then", cb)
+	}
+	var savedBytes []byte
+	mh.onFileWOpen = func(opID, reqID uint64) {
+		code := FileErrNone
+		if slices.Contains(mh.fileAborts, reqID) {
+			code = FileErrAborted
+		}
+		scheduleReply(map[string]any{"type": "fileWriteOpenResult", "opID": float64(opID), "errCode": float64(code)})
+	}
+	mh.onFileWChunk = func(opID, reqID uint64, data []byte) {
+		code := FileErrNone
+		if slices.Contains(mh.fileAborts, reqID) {
+			code = FileErrAborted
+		} else {
+			savedBytes = append(savedBytes, data...)
+		}
+		scheduleReply(map[string]any{"type": "fileWriteChunkResult", "opID": float64(opID), "errCode": float64(code)})
+	}
+	mh.onFileWClose = func(opID, reqID uint64) {
+		code := FileErrNone
+		if slices.Contains(mh.fileAborts, reqID) {
+			code = FileErrAborted
+		}
+		scheduleReply(map[string]any{"type": "fileWriteCommitResult", "opID": float64(opID), "errCode": float64(code)})
+	}
+	p := newWithHost(mh.obj)
+	var openCalls, saveCalls int
+	var savedHandle platform.FileHandle
+	var writeErr error
+	if err := p.Run(func() {
+		p.Post(func() {
+			p.OpenFileHandles(context.Background(), platform.OpenOptions{}, func(hs []platform.FileHandle, _ error) {
+				openCalls++
+				for _, fh := range hs {
+					_ = fh.Close()
+				}
+				var saveMsg map[string]any
+				p.SaveFileHandle(context.Background(), platform.SaveOptions{Name: "once.txt"}, func(fh platform.FileHandle, err error) {
+					saveCalls++
+					if err != nil || fh == nil {
+						writeErr = err
+						p.Quit()
+						return
+					}
+					savedHandle = fh
+					mh.onFile.Invoke(saveMsg)
+					p.Post(func() {
+						if len(mh.fileAborts) != 0 {
+							writeErr = errors.New("unexpected fileWriteAbort after duplicate fileDialogResult")
+							_ = savedHandle.Close()
+							p.Quit()
+							return
+						}
+						writer, err := savedHandle.OpenWrite()
+						if err == nil {
+							_, err = writer.Write([]byte("saved-once"))
+						}
+						if err == nil {
+							err = writer.Close()
+						}
+						if closeErr := savedHandle.Close(); err == nil {
+							err = closeErr
+						}
+						writeErr = err
+						p.Quit()
+					})
+				})
+				saveReq := mh.fileSaves[len(mh.fileSaves)-1]
+				saveMsg = map[string]any{
+					"type":     "fileDialogResult",
+					"reqID":    float64(saveReq),
+					"kind":     "save",
+					"errCode":  float64(FileErrNone),
+					"saveName": "once.txt",
+					"saveMIME": "text/plain",
+				}
+				mh.onFile.Invoke(saveMsg)
+				mh.onFile.Invoke(saveMsg)
+			})
+			openReq := mh.fileOpens[len(mh.fileOpens)-1]
+			openMsg := map[string]any{
+				"type":    "fileDialogResult",
+				"reqID":   float64(openReq),
+				"kind":    "open",
+				"errCode": float64(FileErrNone),
+				"files":   []any{},
+			}
+			mh.onFile.Invoke(openMsg)
+			mh.onFile.Invoke(openMsg)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if openCalls != 1 || saveCalls != 1 {
+		t.Fatalf("web file dialog doneOnce calls = (open=%d, save=%d), want (1, 1)", openCalls, saveCalls)
+	}
+	if len(mh.fileAborts) != 0 {
+		t.Fatalf("duplicate save fileDialogResult emitted fileWriteAbort: %v", mh.fileAborts)
+	}
+	if writeErr != nil {
+		t.Fatalf("write on first save handle after duplicate result failed: %v", writeErr)
+	}
+	if string(savedBytes) != "saved-once" {
+		t.Fatalf("savedBytes = %q, want %q", string(savedBytes), "saved-once")
 	}
 }
 

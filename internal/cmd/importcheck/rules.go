@@ -171,6 +171,16 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 	if isManagedLowLevelInternal(ip) {
 		c.forbidImports(p, isAnyPublicOrLegacyUI, "low-level internal packages must not import public packages")
 	}
+	if matchesTree(ip, modPrefix+"/internal/themecalc") {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/themecalc")
+			},
+			"themecalc uses the standard library only",
+		)
+	}
 	if matchesTree(ip, modPrefix+"/internal/localedata") {
 		c.onlyAllowedWithXTest(
 			p,
@@ -478,11 +488,20 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 			return matchesTree(imp, modPrefix+"/theme")
 		}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
 	}
-	if top == "theme" || top == "collections" {
-		selfBase := modPrefix + "/" + top
+	if top == "theme" {
+		selfBase := modPrefix + "/theme"
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				matchesTree(imp, modPrefix+"/core") ||
+				matchesTree(imp, selfBase) ||
+				imp == modPrefix+"/internal/themecalc"
+		}, "theme may only import stdlib, core, internal/themecalc and theme packages")
+	}
+	if top == "collections" {
+		selfBase := modPrefix + "/collections"
 		c.onlyAllowed(p, func(imp string) bool {
 			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, selfBase)
-		}, top+" may only import stdlib, core and "+top+" packages")
+		}, "collections may only import stdlib, core and collections packages")
 	}
 	if top == "netimage" {
 		c.checkNetimageRules(p)
@@ -532,6 +551,8 @@ func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
 	switch top {
 	case "calendar":
 		rule = "calendar may only import internal/cldr among ambi internals"
+	case "theme":
+		rule = "theme may only import internal/themecalc among ambi internals"
 	case "dev":
 		rule = "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals"
 	case "desktop":
@@ -1082,6 +1103,8 @@ func upperInternalAllowlist(top string) []string {
 	switch top {
 	case "calendar":
 		return []string{modPrefix + "/internal/cldr"}
+	case "theme":
+		return []string{modPrefix + "/internal/themecalc"}
 	case "dev":
 		return []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver", modPrefix + "/internal/swscreenshot"}
 	case "desktop":

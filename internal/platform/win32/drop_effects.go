@@ -24,9 +24,10 @@ func winDropEffectsToPlatform(mask uint32) platform.DragOperation {
 }
 
 func platformDragOperationToWinEffect(op, allowed platform.DragOperation) uint32 {
-	if allowed != 0 {
-		op &= allowed
+	if allowed == 0 {
+		return dropEffectNone
 	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
 		return dropEffectCopy
@@ -40,11 +41,45 @@ func platformDragOperationToWinEffect(op, allowed platform.DragOperation) uint32
 }
 
 func platformFileDragOperationToWinEffect(op, allowed platform.DragOperation) uint32 {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return dropEffectNone
 	}
 	if op&platform.DragCopy != 0 {
 		return dropEffectCopy
 	}
 	return dropEffectNone
+}
+
+func winDropHasNonFile(data platform.ClipboardData) bool {
+	return data.HasText || data.Text != "" || data.HTML != "" || len(data.ImageBytes) > 0 || len(data.URLs) > 0 || len(data.Custom) > 0 || len(data.Files) == 0
+}
+
+func winDropEffectForData(op, allowed platform.DragOperation, data platform.ClipboardData) uint32 {
+	if !winDropHasNonFile(data) && len(data.Files) > 0 {
+		return platformFileDragOperationToWinEffect(op, allowed)
+	}
+	return platformDragOperationToWinEffect(op, allowed)
+}
+
+func newWinDropMoveEvent(x, y float32, formats platform.ClipboardFormat, allowed platform.DragOperation) platform.ExternalDragEvent {
+	return platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragMove,
+		X:          x,
+		Y:          y,
+		Formats:    formats,
+		Allowed:    allowed,
+		AllowedSet: true,
+	}
+}
+
+func newWinDropEvent(x, y float32, formats platform.ClipboardFormat, allowed platform.DragOperation, data platform.ClipboardData) platform.ExternalDragEvent {
+	return platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          x,
+		Y:          y,
+		Formats:    formats,
+		Allowed:    allowed,
+		AllowedSet: true,
+		Data:       data,
+	}
 }

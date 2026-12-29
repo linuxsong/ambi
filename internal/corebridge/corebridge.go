@@ -14,8 +14,9 @@ import (
 // Extractor holds the stateless factory callbacks registered once by ambi/core.
 // It must never capture global runtime instances or mutable state.
 type Extractor struct {
-	AppBridge   func(app any) AppHandle
-	NewHeadless func(cfg HeadlessConfig) HeadlessHandle
+	AppBridge    func(app any) AppHandle
+	NewHeadless  func(cfg HeadlessConfig) HeadlessHandle
+	EncodeLocale func(locale any) LocaleDTO
 }
 
 var registered atomic.Pointer[Extractor]
@@ -23,7 +24,7 @@ var registered atomic.Pointer[Extractor]
 // Register installs the single stateless core runtime extractor.
 // It panics if e is missing any callback or if an extractor is already registered.
 func Register(e Extractor) {
-	if e.AppBridge == nil || e.NewHeadless == nil {
+	if e.AppBridge == nil || e.NewHeadless == nil || e.EncodeLocale == nil {
 		panic("corebridge: incomplete extractor registration")
 	}
 	copied := e
@@ -48,6 +49,13 @@ func AppBridge(app any) AppHandle {
 // core runtime extractor. It panics if Register has not been called yet.
 func NewHeadless(cfg HeadlessConfig) HeadlessHandle {
 	return loadExtractor().NewHeadless(cfg)
+}
+
+// EncodeLocale converts a core.Locale value into a lossless LocaleDTO using
+// the registered core runtime extractor. It panics if Register has not been
+// called yet.
+func EncodeLocale(locale any) LocaleDTO {
+	return loadExtractor().EncodeLocale(locale)
 }
 
 func loadExtractor() *Extractor {

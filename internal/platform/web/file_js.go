@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"math"
+	"sync"
 	"syscall/js"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -186,6 +187,11 @@ func (p *Platform) OpenFileHandles(ctx context.Context, opts platform.OpenOption
 	if done == nil || p == nil {
 		return
 	}
+	var doneOnce sync.Once
+	orig := done
+	done = func(handles []platform.FileHandle, err error) {
+		doneOnce.Do(func() { orig(handles, err) })
+	}
 	if !p.isRunning() {
 		p.enqueueFileNotRunning(ctx, fileDialogOpen, done, nil)
 		return
@@ -216,6 +222,11 @@ func (p *Platform) OpenFileHandles(ctx context.Context, opts platform.OpenOption
 func (p *Platform) SaveFileHandle(ctx context.Context, opts platform.SaveOptions, done func(handle platform.FileHandle, err error)) {
 	if done == nil || p == nil {
 		return
+	}
+	var doneOnce sync.Once
+	orig := done
+	done = func(handle platform.FileHandle, err error) {
+		doneOnce.Do(func() { orig(handle, err) })
 	}
 	if !p.isRunning() {
 		p.enqueueFileNotRunning(ctx, fileDialogSave, nil, done)

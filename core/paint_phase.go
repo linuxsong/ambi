@@ -1634,11 +1634,12 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 			}
 			sc.AddGlyphs(buf)
 		}
+		effFontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
 		if tc.underline != UnderlineNone && lineW > 0 {
-			paintTextUnderline(sc, originX, baseY, lineW, tc.fontSize, tc.underline, col)
+			paintTextUnderline(sc, originX, baseY, lineW, effFontSize, tc.underline, col)
 		}
 		if isPrivate {
-			textInk = accumulatePrivateLineInk(p.fonts, line, originX, contentY, baseY, lineW, invScale, tc.fontSize, tc.underline, textInk)
+			textInk = accumulatePrivateLineInk(p.fonts, line, originX, contentY, baseY, lineW, invScale, effFontSize, tc.underline, textInk)
 		}
 	}
 	if isPrivate && !textInk.Empty() {

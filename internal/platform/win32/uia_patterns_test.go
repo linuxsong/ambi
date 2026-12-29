@@ -1001,4 +1001,116 @@ func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
 		uiaSameDirectedIntent(uiaIntentSelect, uiaIntentRemoveSelection) || uiaSameDirectedIntent(0, uiaIntentSelect) {
 		t.Fatal("uiaSameDirectedIntent classification mismatch")
 	}
+
+	// Non-DataList sibling wrapper Multiselectable rolls up for table and listbox,
+	// matching uiaTree's attachSelectionAndTable logic (Stage 2B-1 P2 / F3).
+	sibRow := &platform.AXNode{ID: "sib-row", Role: "row", Actions: []string{"select"}, Checked: -1}
+	sibOpt := &platform.AXNode{ID: "sib-opt", Role: "option", Actions: []string{"select"}, Checked: -1}
+	sibRoot := &platform.AXNode{
+		ID: "win", Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "tbl", Role: "table", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "data", Role: "list", Checked: -1, Children: []*platform.AXNode{sibRow}},
+					{ID: "sib-wrap", Role: "group", Multiselectable: true, Checked: -1, Children: []*platform.AXNode{
+						{ID: "sib-row2", Role: "row", Checked: -1},
+					}},
+				},
+			},
+			{
+				ID: "lb", Role: "listbox", Checked: -1,
+				Children: []*platform.AXNode{
+					sibOpt,
+					{ID: "lb-sib", Role: "group", Multiselectable: true, Checked: -1},
+				},
+			},
+			{
+				ID: "wv", Role: "webview", Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "wv-fake-focus", Role: "button", Focused: true, Checked: -1},
+				},
+			},
+		},
+	}
+	if ctx := uiaPendingTargetContext(sibRoot, sibRow); !ctx.found || !ctx.hasContainer || !ctx.parentCtx.multiselectable {
+		t.Fatalf("table sibling wrapper multi ctx = %+v, want found/hasContainer/multi", ctx)
+	}
+	if ctx := uiaPendingTargetContext(sibRoot, sibOpt); !ctx.found || !ctx.hasContainer || !ctx.parentCtx.multiselectable {
+		t.Fatalf("listbox sibling wrapper multi ctx = %+v, want found/hasContainer/multi", ctx)
+	}
+	if ctx := uiaPendingTargetContext(sibRoot, sibRoot); !ctx.found || !ctx.targetIsFocus {
+		t.Fatalf("webview child stole focus in pending context: %+v", ctx)
+	}
+
+	// P1-1: uiaFindUniqueNodeByID and uiaResolvePendingSource prune webview children
+	// so hidden child IDs never collide with outer nodes or ActiveDescendantID.
+	outerBtn := &platform.AXNode{ID: "dup-btn", Role: "button", Label: "Outer", Actions: []string{"press"}, Checked: -1}
+	wvNode := &platform.AXNode{
+		ID: "wv-id", Role: "webview", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dup-btn", Role: "button", Label: "HiddenInner", Checked: -1},
+		},
+	}
+	wvCollideRoot := &platform.AXNode{
+		ID: "win", Role: "window", Focused: true, ActiveDescendantID: "dup-btn", Checked: -1,
+		Children: []*platform.AXNode{outerBtn, wvNode},
+	}
+	if got := uiaFindUniqueNodeByID(wvCollideRoot, "dup-btn"); got != outerBtn {
+		t.Fatalf("uiaFindUniqueNodeByID(dup-btn) = %v, want outerBtn", got)
+	}
+	if got := uiaFindUniqueNodeByID(wvCollideRoot, "wv-id"); got != wvNode {
+		t.Fatalf("uiaFindUniqueNodeByID(wv-id) = %v, want wvNode", got)
+	}
+	if got, ok := uiaResolvePendingSource("dup-btn", outerBtn, outerBtn, true, wvCollideRoot, false, nil); !ok || got != outerBtn {
+		t.Fatalf("uiaResolvePendingSource(dup-btn) = (%v, %v), want (outerBtn, true)", got, ok)
+	}
+	if ctx := uiaPendingTargetContext(wvCollideRoot, outerBtn); !ctx.found || !ctx.targetIsFocus {
+		t.Fatalf("ActiveDescendantID polluted by webview child: %+v", ctx)
+	}
+}
+
+func TestUIAPatternPlannerPrecedenceCombos(t *testing.T) {
+	// Verify L2 (E_INVALIDARG) > L3 (ELEMENTNOTENABLED) > L4 (INVALIDOPERATION).
+	disabledRO := uiaPatternState{role: "textfield", disabled: true, readOnly: true, derivedReadOnly: true, actions: uiaActSetValue}
+	if hr := uiaPlanSetValue(&disabledRO, "id", false, false); hr != uiaEInvalidArg {
+		t.Fatalf("invalid+disabled+ro hr=%#x, want E_INVALIDARG", hr)
+	}
+	if hr := uiaPlanSetValue(&disabledRO, "id", true, false); hr != hrUIAElementNotEnabled {
+		t.Fatalf("disabled+ro hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	disabledSec := uiaPatternState{role: "textfield", disabled: true, secure: true, actions: uiaActSetValue}
+	if hr := uiaPlanSetValue(&disabledSec, "id", true, true); hr != hrUIAElementNotEnabled {
+		t.Fatalf("disabled+secure hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	disabledRange := uiaPatternState{role: "progressbar", disabled: true, hasRange: true, minVal: 0, maxVal: 100, numVal: 50}
+	if _, _, hr := uiaPlanRangeSetValue(&disabledRange, "id", math.NaN(), false); hr != uiaEInvalidArg {
+		t.Fatalf("NaN+disabled+progressbar hr=%#x, want E_INVALIDARG", hr)
+	}
+	if _, _, hr := uiaPlanRangeSetValue(&disabledRange, "id", 200, false); hr != uiaEInvalidArg {
+		t.Fatalf("oob+disabled+progressbar hr=%#x, want E_INVALIDARG", hr)
+	}
+	if _, _, hr := uiaPlanRangeSetValue(&disabledRange, "id", 50, false); hr != hrUIAElementNotEnabled {
+		t.Fatalf("valid+disabled+progressbar hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	disabledRange.disabled = false
+	if _, _, hr := uiaPlanRangeSetValue(&disabledRange, "id", 50, true); hr != uiaEInvalidOperation {
+		t.Fatalf("progressbar hr=%#x, want INVALIDOPERATION", hr)
+	}
+	unselectedRadio := uiaPatternState{role: "radio", checked: 0}
+	if _, noop, hr := uiaPlanRemoveFromSelection(&unselectedRadio, "id"); hr != uiaEInvalidOperation || noop {
+		t.Fatalf("unselected radio RemoveFromSelection = (%v, %#x), want (false, INVALIDOPERATION)", noop, hr)
+	}
+	unselectedRadio.disabled = true
+	if _, _, hr := uiaPlanRemoveFromSelection(&unselectedRadio, "id"); hr != hrUIAElementNotEnabled {
+		t.Fatalf("disabled+unselected radio RemoveFromSelection hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	selectedDisabled := uiaPatternState{role: "option", selected: true, disabled: true}
+	if _, _, hr := uiaPlanSelect(&selectedDisabled, "id"); hr != hrUIAElementNotEnabled {
+		t.Fatalf("disabled+selected Select hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	expandedDisabled := uiaPatternState{role: "treeitem", hasExpanded: true, expanded: true, disabled: true}
+	if _, _, hr := uiaPlanExpandCollapse(&expandedDisabled, "id", true); hr != hrUIAElementNotEnabled {
+		t.Fatalf("disabled+already-expanded Expand hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
 }

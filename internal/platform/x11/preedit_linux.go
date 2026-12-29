@@ -77,7 +77,7 @@ func preeditCallbacks() {
 			}()
 			imTrace("cb start")
 			if w := icWindow(ic); w != nil {
-				w.setPreedit(nil, 0)
+				w.ximPreeditReset()
 			}
 			return ^uintptr(0) // -1: no length limit
 		})
@@ -92,7 +92,7 @@ func preeditCallbacks() {
 			}()
 			imTrace("cb done")
 			if w := icWindow(ic); w != nil {
-				w.setPreedit(nil, 0)
+				w.ximPreeditReset()
 			}
 		})
 		preeditDraw.callback = purego.NewCallback(func(ic, _ uintptr, data *ximPreeditDraw) {
@@ -214,7 +214,21 @@ func (w *window) setPreedit(text []rune, caret int) {
 	w.preeditDirty = true
 }
 
+func (w *window) ximPreeditIgnored() bool {
+	return w.resetPending || w.resetDraining
+}
+
+func (w *window) ximPreeditReset() {
+	if w.ximPreeditIgnored() {
+		return
+	}
+	w.setPreedit(nil, 0)
+}
+
 func (w *window) drawPreedit(d *ximPreeditDraw) {
+	if w.ximPreeditIgnored() {
+		return
+	}
 	if imTraceOn {
 		t := "<nil>"
 		if d.text != nil {
@@ -240,6 +254,9 @@ func (w *window) drawPreedit(d *ximPreeditDraw) {
 }
 
 func (w *window) movePreeditCaret(d *ximPreeditCaret) {
+	if w.ximPreeditIgnored() {
+		return
+	}
 	imTrace("cb caret position=%d direction=%d", d.position, d.direction)
 	pos := w.preeditCaret
 	switch d.direction {
@@ -283,6 +300,14 @@ func ximTextRunes(t *ximText) []rune {
 
 // clearPreedit drops the composition (context reset or gone).
 func (w *window) clearPreedit() { w.setPreedit(nil, 0) }
+
+// clearPreeditSilent drops local preedit state without marking preeditDirty
+// so deliverPreedit does not echo Preedit("") into a new or reset session.
+func (w *window) clearPreeditSilent() {
+	w.preedit = nil
+	w.preeditCaret = 0
+	w.preeditDirty = false
+}
 
 // deliverPreedit reports changed compositions to the handlers. It runs
 // from the event loop, outside Xlib calls. Late non-empty preedit draws

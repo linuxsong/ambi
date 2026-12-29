@@ -11,21 +11,33 @@ import (
 )
 
 type seatTextInput struct {
-	textInputProxy uintptr
-	textWindow     *window
-	field          string // accessibility / legacy semantic ID
-	fieldKey       uint64 // non-zero monotonic IME session key (D4672)
-	resetSeq       uint32 // last CompositionResetSeq within session
-	commits        uint32
-	enabledAt      uint32
-	waitForDone    bool
-	cause          uint32
-	sent           textInputSnapshot
-	batch          textInputBatch
+	textInputProxy   uintptr
+	textWindow       *window
+	field            string // accessibility / legacy semantic ID
+	fieldKey         uint64 // non-zero monotonic IME session key (D4672)
+	resetSeq         uint32 // last CompositionResetSeq within session
+	commits          uint32
+	enabledAt        uint32
+	waitForDone      bool
+	preeditActive    bool // tracks whether Handler currently displays non-empty preedit
+	cause            uint32
+	sent             textInputSnapshot
+	pendingSurround  surroundingText     // committed surrounding computed during waitForDone
+	commitSurroundTI *platform.TextInput // TextInput pointer matching pending/sent surrounding
+	batch            textInputBatch
 }
 
 func (s seatTextInput) session() platform.TextInputSession {
 	return platform.NewTextInputSession(s.fieldKey, s.field)
+}
+
+func (s *seatTextInput) clearLocalState() {
+	s.field, s.fieldKey, s.resetSeq = "", 0, 0
+	s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
+	s.pendingSurround, s.commitSurroundTI = surroundingText{}, nil
+	s.waitForDone = false
+	s.preeditActive = false
+	s.cause = imeChangeOther
 }
 
 type textInputSnapshot struct {
@@ -151,10 +163,7 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bo
 	// Clear internal state before protocol disable and synchronous Preedit
 	// dispatch so reentrant SetTextInput/Close never observes stale state or
 	// gets overwritten when Preedit returns.
-	s.field, s.fieldKey, s.resetSeq = "", 0, 0
-	s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
-	s.waitForDone = false
-	s.cause = imeChangeOther
+	s.clearLocalState()
 	if !prevSession.Active() {
 		return
 	}
@@ -246,6 +255,8 @@ func (s *inputSeat) syncTextInput() {
 	if enable {
 		s.enabledAt = s.commits
 	}
+	s.pendingSurround = surroundingText{}
+	s.commitSurroundTI = latest
 	s.field = latest.ID
 	s.fieldKey = latest.FieldKey
 	s.resetSeq = latest.CompositionResetSeq
@@ -350,26 +361,42 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	commitsBefore := s.commits
 	commitEv, isCommit := waylandIMECommitEvent(batch, s.sent.surround.valid)
 	if isCommit {
+		s.preeditActive = commitEv.HasNextPreedit && commitEv.NextPreedit.Text != ""
 		h.IMECommit(commitEv)
 	} else {
-		h.Preedit(waylandPreeditEvent(batch.preedit, batch.cursorBegin, batch.cursorEnd))
+		ev := waylandPreeditEvent(batch.preedit, batch.cursorBegin, batch.cursorEnd)
+		if ev.Text != "" || s.preeditActive {
+			s.preeditActive = ev.Text != ""
+			h.Preedit(ev)
+		}
 	}
 	if !current() || s.commits != commitsBefore {
 		return
 	}
-	next := textSnapshotWithFallback(w, w.textInput, s.sent.surround, isCommit)
+	fallback := waylandPreeditFallback(w.textInput, s.commitSurroundTI, s.pendingSurround, s.sent.surround)
+	next := textSnapshotWithFallback(w, w.textInput, fallback, isCommit)
 	if !current() || s.commits != commitsBefore {
 		return
 	}
-	if isCommit && next.surround != s.sent.surround {
-		s.cause = imeChangeInputMethod
+	if isCommit {
+		s.pendingSurround = next.surround
+		s.commitSurroundTI = w.textInput
+		if next.surround != s.sent.surround {
+			s.cause = imeChangeInputMethod
+		}
 	}
 	if !s.waitForDone && s.commits == commitsBefore && s.textInputProxy != 0 {
 		cause := s.cause
 		if !isCommit {
-			cause = waylandChangeCause(w.textInput, s.cause)
+			fallbackCause := s.cause
+			if w.textInput != s.commitSurroundTI {
+				fallbackCause = imeChangeOther
+			}
+			cause = waylandChangeCause(w.textInput, fallbackCause)
 		}
 		s.sendTextInput(next, false, cause)
+		s.pendingSurround = surroundingText{}
+		s.commitSurroundTI = w.textInput
 	}
 }
 

@@ -121,6 +121,27 @@ func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32,
 	return waylandSyncUpdate
 }
 
+// waylandPreeditFallback selects the committed surrounding fallback for a
+// pure-preedit zwp_text_input_v3::done event. While w.textInput still matches
+// the TextInput snapshot recorded at the last commit or sync (curTI ==
+// commitTI), pending (from a commit deferred under waitForDone) takes
+// precedence over sent so deferred committed text is neither lost nor rolled
+// back by stale curTI.Text. Once a newer SetTextInput arrives (curTI !=
+// commitTI), returning an invalid fallback lets waylandCommittedSurrounding
+// read the newer curTI.Text instead.
+func waylandPreeditFallback(
+	curTI, commitTI *platform.TextInput,
+	pending, sent surroundingText,
+) surroundingText {
+	if curTI != commitTI {
+		return surroundingText{}
+	}
+	if pending.valid {
+		return pending
+	}
+	return sent
+}
+
 // waylandCommittedSurrounding derives the committed surrounding text to report
 // to the compositor from Handler.TextState and the latest TextInput metadata.
 // Immediately after an atomic IMECommit that also started a follow-up preedit

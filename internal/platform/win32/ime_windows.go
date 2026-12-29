@@ -202,11 +202,18 @@ func (w *window) commitComposition() {
 	if !w.composing() {
 		return
 	}
+	gen := w.ime.generation
 	w.completeComposition()
 	if w.closed {
 		return
 	}
 	if pre := w.ime.preedit; pre != "" {
+		if !w.imeTargetCurrent(gen) {
+			if !w.closed && w.ime.generation == gen {
+				w.dropCompositionSilent()
+			}
+			return
+		}
 		w.ime.preedit, w.ime.preeditCaret = "", 0
 		if pre = sanitizeText(pre); pre != "" {
 			w.p.enterUI()
@@ -217,13 +224,13 @@ func (w *window) commitComposition() {
 			w.h.Preedit(platform.PreeditEvent{})
 			w.p.leaveUI()
 		}
-		if !w.closed {
+		if !w.closed && w.ime.generation == gen {
 			w.cancelComposition()
 			w.ime.stale = true
 		}
 		return
 	}
-	if w.ime.started {
+	if w.ime.generation == gen && w.ime.started {
 		w.cancelComposition()
 	}
 }
@@ -382,11 +389,17 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if field {
 		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	switch win32SessionResetKindFor(w.ime.field, w.ime.session(), w.ime.secure, w.ime.resetSeq, ti) {
+	prevSession := w.ime.session()
+	prevID := w.ime.id
+	switch win32SessionResetKindFor(w.ime.field, prevSession, w.ime.secure, w.ime.resetSeq, ti) {
 	case win32SessionChanged:
 		w.ime.generation++
 		gen := w.ime.generation
-		w.dropComposition()
+		if live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID); checked && !live {
+			w.dropCompositionSilent()
+		} else {
+			w.dropComposition()
+		}
 		if w.closed || w.ime.generation != gen {
 			return
 		}

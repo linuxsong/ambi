@@ -16,14 +16,15 @@ import (
 // composition; every NSTextInputClient answer is derived from
 // Handler.TextState when asked. Main-thread only.
 type imeState struct {
-	drawn    bool       // a ui text field is focused
-	id       string     // its accessibility ID
-	fieldKey uint64     // non-zero monotonic IME session key (D4672)
-	resetSeq uint32     // last CompositionResetSeq within session
-	seq      uint64     // monotonic transition generation guarding reentrant callbacks (P1-5)
-	secure   bool       // it is a password field (secureinput_darwin.go)
-	geom     [7]float32 // its rect and caret, to tell the input method when characters move
-	sel      [2]int     // its selection assistive technologies were told of, or got with focus
+	drawn      bool       // a ui text field is focused
+	id         string     // its accessibility ID
+	fieldKey   uint64     // non-zero monotonic IME session key (D4672)
+	resetSeq   uint32     // last CompositionResetSeq within session
+	drawnSeq   uint64     // monotonic setDrawn generation guarding discardInput reentrancy
+	sessionSeq uint64     // monotonic IME session generation guarding callback reentrancy
+	secure     bool       // it is a password field (secureinput_darwin.go)
+	geom       [7]float32 // its rect and caret, to tell the input method when characters move
+	sel        [2]int     // its selection assistive technologies were told of, or got with focus
 	// selecting is set while the pointer pressed in it still makes a
 	// selection; assistive technologies get sel meanwhile (axTextOf).
 	selecting bool
@@ -261,14 +262,14 @@ func (m imeState) session() platform.TextInputSession {
 }
 
 func (w *window) imeSeqCurrent(seq uint64) bool {
-	return w.live() && w.ime.drawn && w.ime.seq == seq
+	return w.live() && w.ime.drawn && w.ime.sessionSeq == seq
 }
 
 func (w *window) textState() (platform.TextState, bool) {
 	if !w.live() || !w.ime.drawn {
 		return platform.TextState{}, false
 	}
-	seq := w.ime.seq
+	seq := w.ime.sessionSeq
 	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live || !w.imeSeqCurrent(seq) {
 		return platform.TextState{}, false
 	}
@@ -374,6 +375,10 @@ func (w *window) imeInsertText(s string, replacement nsRange) {
 	}
 	w.ime.reported = true
 	if composing(st) {
+		if s == "" {
+			w.h.Preedit(platform.PreeditEvent{})
+			return
+		}
 		w.h.IMECommit(platform.IMECommitEvent{Text: s})
 		return
 	}
@@ -395,7 +400,7 @@ func (w *window) imeInsertText(s string, replacement nsRange) {
 // Reconversion overlays the replacement range just like a selection.
 // Only a later commit may replace the underlying text.
 func (w *window) imeSetMarkedText(s string, selected, replacement nsRange) {
-	seq := w.ime.seq
+	seq := w.ime.sessionSeq
 	st, ok := w.textState()
 	if !ok {
 		return
@@ -462,6 +467,10 @@ func (w *window) commitComposition() bool {
 	}
 	marked := st.Text[st.MarkStart:st.MarkEnd]
 	w.ime.reported = true
+	if marked == "" {
+		w.h.Preedit(platform.PreeditEvent{})
+		return true
+	}
 	w.h.IMECommit(platform.IMECommitEvent{Text: marked})
 	return true
 }
@@ -472,8 +481,8 @@ func (w *window) commitComposition() bool {
 // then, so without the commit the view would keep marked text that the
 // input method no longer has and swallow later keys.
 func (w *window) endComposition() {
-	seq := w.ime.seq
-	if w.commitComposition() && w.live() && w.ime.seq == seq {
+	seq := w.ime.sessionSeq
+	if w.commitComposition() && w.live() && w.ime.sessionSeq == seq {
 		w.discardInput()
 	}
 }
@@ -567,14 +576,17 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 // committed or dropped what it showed when it moved focus
 // (CommitsCompositionOnBlur), so nothing may land in the next field.
 func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
-	w.ime.seq++
-	seq := w.ime.seq
+	w.ime.drawnSeq++
+	drawnSeq := w.ime.drawnSeq
 	drawn := ti != nil
 	curSession := w.ime.session()
 	nextSession := platform.TextInputSessionOf(ti)
+	if drawn != w.ime.drawn || nextSession != curSession || (drawn && ti.CompositionResetSeq != w.ime.resetSeq) {
+		w.ime.sessionSeq++
+	}
 	if darwinSessionShouldDiscard(w.ime.drawn, curSession, w.ime.resetSeq, ti) {
 		w.discardInput()
-		if !w.live() || w.ime.seq != seq {
+		if !w.live() || w.ime.drawnSeq != drawnSeq {
 			return false, false
 		}
 	}

@@ -115,6 +115,69 @@ func TestX11AnonymousFieldKeyAndResetSeq(t *testing.T) {
 	}
 }
 
+func TestX11ResetWindowIgnoresXIMPreeditAndCrossSessionSilent(t *testing.T) {
+	raw := []byte("旧\x00")
+	draw := &ximPreeditDraw{
+		caret: 1,
+		text:  &ximText{length: 1, str: unsafe.Pointer(&raw[0])},
+	}
+
+	// 1. During resetPending, XIM drawPreedit followed by preeditDone (ximPreeditReset)
+	//    must be ignored so deliverPreedit emits 0 Preedit events (P1-5).
+	var w *window
+	p := &plat{scale: 1, x: &xlibAPI{
+		mbResetIC: func(uintptr) unsafe.Pointer {
+			// Synchronous XIM callbacks inside XmbResetIC must also be ignored.
+			w.drawPreedit(draw)
+			w.ximPreeditReset()
+			return nil
+		},
+		eventsQueued: func(uintptr, int32) int32 { return 1 },
+	}}
+	h := &commitRecorder{useKey: true, activeKey: 7}
+	w = &window{p: p, h: h, ic: 1, icFocused: true, focused: true}
+	p.order = []*window{w}
+	w.SetTextInput(&platform.TextInput{FieldKey: 7})
+	w.syncIM()
+	w.syncIM() // Clear resetDraining from initial enable.
+
+	w.SetTextInput(&platform.TextInput{FieldKey: 7, CompositionResetSeq: 1})
+	if !w.resetPending {
+		t.Fatal("CompositionResetSeq did not set resetPending")
+	}
+	w.drawPreedit(draw)
+	w.ximPreeditReset()
+	p.deliverPreedit()
+	if h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("resetPending leaked XIM preedit: preedits=%d rem=%q", h.preedits, string(w.preedit))
+	}
+
+	// 2. mbResetIC synchronous callbacks + resetDraining window also ignore XIM preedit callbacks.
+	w.syncIM()
+	if !w.resetDraining {
+		t.Fatal("syncIM with queued events did not enter resetDraining")
+	}
+	w.drawPreedit(draw)
+	w.ximPreeditReset()
+	p.deliverPreedit()
+	if h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("mbResetIC/resetDraining leaked XIM preedit: preedits=%d rem=%q", h.preedits, string(w.preedit))
+	}
+
+	// 3. Cross-session SetTextInput with TextInputSessionActive(prev)==false drops silently (P1-5).
+	w.syncIM() // Exit resetDraining.
+	w.preedit = []rune("拼")
+	w.preeditCaret = 1
+	w.preeditDirty = false
+	h.activeKey = 8 // Previous FieldKey 7 is already inactive in UI.
+	w.SetTextInput(&platform.TextInput{FieldKey: 8})
+	p.deliverPreedit()
+	if h.preedits != 0 || len(w.preedit) != 0 || w.textFieldKey != 8 {
+		t.Fatalf("inactive cross-session SetTextInput echoed Preedit: preedits=%d rem=%q key=%d",
+			h.preedits, string(w.preedit), w.textFieldKey)
+	}
+}
+
 func TestX11TrayPanelOcclusionWake(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

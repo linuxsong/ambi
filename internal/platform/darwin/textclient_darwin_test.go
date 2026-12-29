@@ -310,6 +310,15 @@ func TestDarwinPreeditEventSelectionRange(t *testing.T) {
 	}
 }
 
+type darwinZeroMarkHandler struct {
+	recorder
+	state platform.TextState
+}
+
+func (h *darwinZeroMarkHandler) TextState() (platform.TextState, bool) {
+	return h.state, true
+}
+
 func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
 	// Compile-time assertion for platform.CompositionController (D4672).
 	var ctrl platform.CompositionController = (*window)(nil)
@@ -346,7 +355,26 @@ func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
 		t.Fatalf("after plain text: doc=%q", doc.text)
 	}
 
-	// 5. Exported CommitComposition commits active composition atomically via IMECommit.
+	// 5. Empty insertText while composing cancels via PreeditEvent{} (not empty IMECommit, P2-1).
+	w.imeSetMarkedText("取消", nsRange{Location: 2}, noRange)
+	wantLog(t, rec, "preedit before empty insertText cancel", "preedit:取消@6")
+	w.imeInsertText("", noRange)
+	wantLog(t, rec, "empty insertText cancel uses Preedit", "preedit:@0")
+	if composing(doc.state()) {
+		t.Fatalf("after empty insertText cancel: state=%+v", doc.state())
+	}
+
+	// 6. Zero-length marked range in commitComposition cancels via PreeditEvent{} (P2-1).
+	zm := &darwinZeroMarkHandler{
+		state: platform.TextState{Text: "abc", SelStart: 1, SelEnd: 1, MarkStart: 1, MarkEnd: 1},
+	}
+	wZero := &window{ready: true, h: zm, ime: imeState{drawn: true, fieldKey: 2}}
+	if !wZero.commitComposition() {
+		t.Fatal("commitComposition with zero-length mark returned false")
+	}
+	wantLog(t, &zm.recorder, "zero-length commitComposition uses Preedit", "preedit:@0")
+
+	// 7. Exported CommitComposition commits active composition atomically via IMECommit.
 	w.imeSetMarkedText("拼", nsRange{Location: 1}, noRange)
 	wantLog(t, rec, "preedit before CommitComposition", "preedit:拼@3")
 	if err := loadRuntime(); err != nil {
@@ -613,5 +641,38 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		if toggled || applied || w.ime.fieldKey != 32 {
 			t.Errorf("reentrant setDrawn clobbered: toggled=%v applied=%v fieldKey=%d", toggled, applied, w.ime.fieldKey)
 		}
+
+		// 6. CommitComposition/endComposition still calls discardInput once when
+		//    IMECommit synchronously refreshes same-session TextInput metadata (P1-1).
+		discards = 0
+		activeICDiscard = func() { discards++ }
+		w = &window{ready: true, h: h, view: view}
+		h.activeKey = 40
+		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "词", preeditCaret: 3}
+		w.setDrawn(&platform.TextInput{FieldKey: 40, CaretX: 10, CaretY: 10, CaretH: 16})
+		h.takeLog()
+		h.onIMECommit = func(platform.IMECommitEvent) {
+			w.setDrawn(&platform.TextInput{FieldKey: 40, SelStart: 4, SelEnd: 4, CaretX: 30, CaretY: 10, CaretH: 16})
+		}
+		w.CommitComposition()
+		h.onIMECommit = nil
+		wantLog(t, &h.recorder, "same-session refresh during CommitComposition", "imecommit:词")
+		if discards != 1 {
+			t.Errorf("same-session setDrawn inside CommitComposition skipped discardInput: discards=%d, want 1", discards)
+		}
+
+		// 7. imeSetMarkedText still delivers Preedit when SelectText synchronously
+		//    refreshes same-session TextInput metadata (P1-1).
+		w = &window{ready: true, h: h, view: view}
+		h.activeKey = 50
+		h.doc = &fakeDoc{text: "abc", caret: 3}
+		w.setDrawn(&platform.TextInput{FieldKey: 50, CaretX: 10, CaretY: 10, CaretH: 16})
+		h.takeLog()
+		h.onSelectText = func() {
+			w.setDrawn(&platform.TextInput{FieldKey: 50, SelStart: 0, SelEnd: 1, CaretX: 20, CaretY: 10, CaretH: 16})
+		}
+		w.imeSetMarkedText("ni", nsRange{Location: 2}, nsRange{Location: 0, Length: 1})
+		h.onSelectText = nil
+		wantLog(t, &h.recorder, "same-session refresh during imeSetMarkedText delivers Preedit", "select:0-1", "preedit:ni@2")
 	})
 }

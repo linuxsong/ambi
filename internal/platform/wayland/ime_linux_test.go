@@ -659,6 +659,7 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 				w.closed = true
 			}
 		}
+		s.preeditActive = true
 		s.batch = textInputBatch{}
 		s.applyTextInput(s.commits)
 
@@ -832,6 +833,93 @@ func TestWaylandAnonymousFieldKeyAndD4672Semantics(t *testing.T) {
 	if len(h.events) != 0 {
 		t.Fatalf("late commit bypassed TextInputSessionHandler: %v", h.events)
 	}
+}
+
+func TestWaylandWaitForDoneSurroundingAndSilentEmptyDone(t *testing.T) {
+	newSeat := func() (*window, *inputSeat, *sessionIMEHandler, *[]string) {
+		var sentSurrounds []string
+		p := &Platform{
+			windows: make(map[uintptr]*window),
+			client: &client{
+				version: func(uintptr) uint32 { return 1 },
+				marshal: func(_ uintptr, op uint32, _ *wlInterface, _, _ uint32, args *uintptr) uintptr {
+					if op == 3 && args != nil {
+						sentSurrounds = append(sentSurrounds, nativeString(*args))
+					}
+					return 0
+				},
+			},
+		}
+		p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
+		h := &sessionIMEHandler{
+			imeRecorder: imeRecorder{doc: platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}},
+			activeKey:   77,
+		}
+		w := &window{p: p, surface: 42, handler: h, scale: 1}
+		p.windows[w.surface] = w
+		s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+		p.input.seats[1] = s
+		return w, s, h, &sentSurrounds
+	}
+
+	// (a) waitForDone defers IMECommit("X")+preedit("p"); matching pure preedit("pp")
+	//     must flush surrounding "oldX" rather than rolling back to stale "old" (P1-3).
+	t.Run("waitForDoneDeferredCommitThenPurePreedit", func(t *testing.T) {
+		w, s, _, surrounds := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 10, CaretH: 16})
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 20, CaretH: 16})
+		if s.commits != 2 {
+			t.Fatalf("commits = %d, want 2", s.commits)
+		}
+		*surrounds = nil
+		s.batch = textInputBatch{commit: "X", preedit: "p", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(1) // serial 1 < commits 2 => waitForDone=true
+		if !s.waitForDone || len(*surrounds) != 0 {
+			t.Fatalf("stale serial did not defer: waitForDone=%v surrounds=%v", s.waitForDone, *surrounds)
+		}
+		s.batch = textInputBatch{preedit: "pp", cursorBegin: 2, cursorEnd: 2}
+		s.applyTextInput(2) // matching serial => flushes deferred surrounding
+		if s.sent.surround.text != "oldX" || !slices.Equal(*surrounds, []string{"oldX"}) {
+			t.Fatalf("deferred commit surrounding lost: sent=%+v surrounds=%v", s.sent.surround, *surrounds)
+		}
+	})
+
+	// (b) Newer SetTextInput(Text: "oldNEW") arriving during waitForDone must win over
+	//     earlier deferred surrounding on the subsequent pure preedit batch (P1-3).
+	t.Run("waitForDoneNewSetTextInputThenPurePreedit", func(t *testing.T) {
+		w, s, _, surrounds := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 10, CaretH: 16})
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretX: 20, CaretH: 16})
+		*surrounds = nil
+		s.batch = textInputBatch{commit: "X", preedit: "p", cursorBegin: 1, cursorEnd: 1}
+		s.applyTextInput(1)
+		// Newer frame updates committed text while waitForDone defers syncTextInput.
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "oldNEW", SelStart: 6, SelEnd: 6, CaretX: 20, CaretH: 16})
+		if len(*surrounds) != 0 {
+			t.Fatalf("SetTextInput sent during waitForDone: surrounds=%v", *surrounds)
+		}
+		s.batch = textInputBatch{preedit: "pp", cursorBegin: 2, cursorEnd: 2}
+		s.applyTextInput(2)
+		if s.sent.surround.text != "oldNEW" || !slices.Equal(*surrounds, []string{"oldNEW"}) {
+			t.Fatalf("newer SetTextInput surrounding overwritten: sent=%+v surrounds=%v", s.sent.surround, *surrounds)
+		}
+	})
+
+	// (c) Same-session CompositionResetSeq followed by matching empty done must not
+	//     echo PreeditEvent{} back into Handler (P1-4).
+	t.Run("sameSessionResetThenEmptyDoneSilent", func(t *testing.T) {
+		w, s, h, _ := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretH: 16})
+		s.batch = textInputBatch{preedit: "拼", cursorBegin: 3, cursorEnd: 3}
+		s.applyTextInput(s.commits)
+		h.events = nil
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretH: 16, CompositionResetSeq: 1})
+		s.batch = textInputBatch{}
+		s.applyTextInput(s.commits)
+		if len(h.events) != 0 {
+			t.Fatalf("empty done after same-session reset echoed Preedit: events=%v", h.events)
+		}
+	})
 }
 
 type hideFocusIMEHandler struct {

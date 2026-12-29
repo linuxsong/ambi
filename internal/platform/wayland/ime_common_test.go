@@ -161,3 +161,20 @@ func TestWaylandCommittedSurrounding(t *testing.T) {
 		t.Fatalf("nil value with invalid fallback = %+v, want invalid", got)
 	}
 }
+
+func TestWaylandPreeditFallback(t *testing.T) {
+	ti1 := &platform.TextInput{FieldKey: 7, Text: "old"}
+	ti2 := &platform.TextInput{FieldKey: 7, Text: "oldNEW"}
+	pending := surroundingText{text: "oldX", cursor: 4, anchor: 4, valid: true}
+	sent := surroundingText{text: "old", cursor: 3, anchor: 3, valid: true}
+
+	if got := waylandPreeditFallback(ti1, ti1, pending, sent); got != pending {
+		t.Fatalf("same TI with valid pending: got %+v, want %+v", got, pending)
+	}
+	if got := waylandPreeditFallback(ti1, ti1, surroundingText{}, sent); got != sent {
+		t.Fatalf("same TI without pending: got %+v, want %+v", got, sent)
+	}
+	if got := waylandPreeditFallback(ti2, ti1, pending, sent); got.valid {
+		t.Fatalf("newer TI must invalidate stale fallback: got %+v", got)
+	}
+}

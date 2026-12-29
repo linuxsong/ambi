@@ -1060,28 +1060,34 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
+	prevSession := w.textSession()
+	prevID := w.textID
 	w.textActive = ti != nil
 	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
 	if ti != nil {
 		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	switch x11IMResetKindFor(w.textSession(), w.secure, w.textResetSeq, ti) {
+	switch x11IMResetKindFor(prevSession, w.secure, w.textResetSeq, ti) {
 	case x11IMResetSessionChanged:
 		// Drop a composition in progress so it cannot commit into the
-		// next field.
+		// next field. When the previous session is already reported inactive
+		// by TextInputSessionHandler/TextInputFocusHandler, drop silently to
+		// avoid echoing Preedit("") into the newly focused field.
 		imTrace("reset window=%d field=%q->%q key=%d->%d secure=%v resetSeq=%d->%d",
 			w.id, w.textID, id, w.textFieldKey, fieldKey, secure, w.textResetSeq, resetSeq)
 		w.resetPending = w.ic != 0
-		w.clearPreedit()
+		if live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID); checked && !live {
+			w.clearPreeditSilent()
+		} else {
+			w.clearPreedit()
+		}
 	case x11IMResetSameSession:
 		// Same-session CompositionResetSeq resets XIC silently without echoing
 		// Preedit("") back into Handler (P1-2).
 		imTrace("reset-same-session window=%d key=%d resetSeq=%d->%d",
 			w.id, fieldKey, w.textResetSeq, resetSeq)
 		w.resetPending = w.ic != 0
-		w.preedit = nil
-		w.preeditCaret = 0
-		w.preeditDirty = false
+		w.clearPreeditSilent()
 	case x11IMResetNone:
 	}
 	w.textID, w.textFieldKey, w.secure, w.textResetSeq = id, fieldKey, secure, resetSeq
@@ -1129,7 +1135,6 @@ func (w *window) syncIM() {
 		w.applyICFocus()
 	}
 	if w.resetPending {
-		w.resetPending = false
 		if w.ic != 0 {
 			p.imCall("reset", func() {
 				if s := p.x.mbResetIC(w.ic); s != nil {
@@ -1138,9 +1143,11 @@ func (w *window) syncIM() {
 			})
 			if p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 				w.resetDraining = true
+				w.resetPending = false
 				return
 			}
 		}
+		w.resetPending = false
 	}
 	if w.spotPending {
 		w.applySpot()

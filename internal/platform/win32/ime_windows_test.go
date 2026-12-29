@@ -23,12 +23,16 @@ type sessionResultHandler struct {
 	activeKey uint64
 	commits   []platform.IMECommitEvent
 	preedits  []platform.PreeditEvent
+	onCommit  func(platform.IMECommitEvent)
 	onPreedit func(platform.PreeditEvent)
 }
 
 func (h *sessionResultHandler) TextInputSessionActive(key uint64) bool { return h.activeKey == key }
 func (h *sessionResultHandler) IMECommit(ev platform.IMECommitEvent) {
 	h.commits = append(h.commits, ev)
+	if h.onCommit != nil {
+		h.onCommit(ev)
+	}
 }
 func (h *sessionResultHandler) Preedit(ev platform.PreeditEvent) {
 	h.preedits = append(h.preedits, ev)
@@ -132,5 +136,65 @@ func TestWin32SetTextInputResetSeqSilentAndReentrantGuard(t *testing.T) {
 	w.SetTextInput(&platform.TextInput{FieldKey: 55})
 	if !reentered || w.ime.fieldKey != 99 {
 		t.Fatalf("reentrant SetTextInput clobbered: reentered=%v fieldKey=%d", reentered, w.ime.fieldKey)
+	}
+}
+
+func TestWin32CommitCompositionFallbackAndSessionReset(t *testing.T) {
+	// 1. commitComposition fallback drops silently when TextInputSessionActive returns false (P1-2).
+	h := &sessionResultHandler{activeKey: 99}
+	w := &window{
+		h: h,
+		ime: imeState{
+			enabled:  true,
+			focused:  true,
+			field:    true,
+			fieldKey: 42,
+			preedit:  "拼",
+		},
+	}
+	w.commitComposition()
+	if len(h.commits) != 0 || len(h.preedits) != 0 || w.ime.preedit != "" {
+		t.Fatalf("inactive session leaked commitComposition fallback: commits=%+v preedits=%+v rem=%q",
+			h.commits, h.preedits, w.ime.preedit)
+	}
+
+	// 2. commitComposition fallback reentering SetTextInput(FieldKey: 2) must not mark stale (P1-2).
+	h2 := &sessionResultHandler{activeKey: 1}
+	w2 := &window{
+		h: h2,
+		ime: imeState{
+			enabled:  true,
+			focused:  true,
+			field:    true,
+			fieldKey: 1,
+			preedit:  "词",
+		},
+	}
+	h2.onCommit = func(platform.IMECommitEvent) {
+		h2.activeKey = 2
+		w2.SetTextInput(&platform.TextInput{FieldKey: 2})
+	}
+	w2.commitComposition()
+	if len(h2.commits) != 1 || h2.commits[0].Text != "词" || w2.ime.stale || w2.ime.fieldKey != 2 {
+		t.Fatalf("reentrant fallback commit clobbered new field: commits=%+v stale=%v fieldKey=%d",
+			h2.commits, w2.ime.stale, w2.ime.fieldKey)
+	}
+
+	// 3. Cross-session SetTextInput drops silently when previous session is already inactive (P1-5).
+	h3 := &sessionResultHandler{activeKey: 55}
+	w3 := &window{
+		h: h3,
+		ime: imeState{
+			enabled:  true,
+			focused:  true,
+			field:    true,
+			fieldKey: 42,
+			preedit:  "旧",
+		},
+	}
+	w3.SetTextInput(&platform.TextInput{FieldKey: 55})
+	if len(h3.preedits) != 0 || w3.ime.preedit != "" || w3.ime.fieldKey != 55 {
+		t.Fatalf("inactive cross-session SetTextInput echoed Preedit: preedits=%+v rem=%q fieldKey=%d",
+			h3.preedits, w3.ime.preedit, w3.ime.fieldKey)
 	}
 }

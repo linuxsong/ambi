@@ -320,10 +320,7 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 	if s.textWindow == w {
 		snap.prevTextSession = s.session()
 		snap.prevTextField = s.field
-		s.field, s.fieldKey, s.resetSeq = "", 0, 0
-		s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
-		s.waitForDone = false
-		s.cause = imeChangeOther
+		s.clearLocalState()
 		if mode == retireClose {
 			s.textWindow = nil
 		}

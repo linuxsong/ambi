@@ -294,6 +294,9 @@ func canReuseDynCursorStyle(n *RenderNode, desired nodeFlags) bool {
 }
 
 func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) nodeFlags {
+	if !n.hasInteractiveStates() {
+		return 0
+	}
 	desired := n.flags & interactionStateMask
 	if n.flags&flagInheritInteraction != 0 {
 		desired |= ctxInteractFlags
@@ -720,7 +723,7 @@ func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Win
 		if !a.canAcceptWindow() {
 			break
 		}
-		if win == nil || win == skip || win.closed || !win.hasPendingWindowSideEffects() {
+		if win == nil || win == skip || win.closed || (!win.hasPendingWindowSideEffects() && !win.hasPendingDeferredTimerWork()) {
 			continue
 		}
 		if r := callRecover(win.wakeIfPendingDeferredWork); isUncatchablePanic(r) {

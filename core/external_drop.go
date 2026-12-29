@@ -206,7 +206,7 @@ func (r *inputRouter) syncDragOverFlag(id NodeID) bool {
 	r.win.markCursorDirty()
 	if want {
 		needWake := r.markInteractionScopeOrStyleDirty(t, n, true, 0)
-		return needWake || (nodeEligibleForExternalDrop(t, n) && !n.hasStaticStyleOnly())
+		return needWake || (nodeEligibleForExternalDrop(t, n) && n.hasInteractiveStates())
 	}
 	return r.markInteractionScopeOrStyleDirty(t, n, false, flagHasDragOver)
 }
@@ -241,7 +241,9 @@ func (r *inputRouter) buildExternalDropEventForNode(
 	}
 	if bounds, valid := nodeLiveBounds(t, n); valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, pos); ok {
+			ev.LocalPosition = local
+		}
 	}
 	return ev
 }

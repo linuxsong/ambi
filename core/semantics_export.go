@@ -989,13 +989,13 @@ func redactSemanticTextSelection(s *semanticTextSelection) *semanticTextSelectio
 	}
 }
 
-func buildSemanticTextSelection(t *treeStore, resolved *resolvedFrameTextSelection) (sel *semanticTextSelection, selHash, nodeSig uint64) {
+func buildSemanticTextSelection(activeIDs *idIndex, resolved *resolvedFrameTextSelection) (sel *semanticTextSelection, selHash, nodeSig uint64) {
 	if resolved == nil || !resolved.active {
 		return nil, 0, 0
 	}
 	var semIDByNode map[NodeID]string
-	if t != nil {
-		semIDByNode = t.ids.semIDByNode
+	if activeIDs != nil {
+		semIDByNode = activeIDs.semIDByNode
 	}
 	segs := make([]SelectedTextSegment, len(resolved.segments))
 	for i := range resolved.segments {
@@ -1389,8 +1389,88 @@ func nodeSemExcludeDescendants(n *RenderNode) bool {
 	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.excludeDescendants
 }
 
-func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReason) {
-	if t == nil || n == nil || n.flags&flagDead != 0 {
+type semExportStage uint8
+
+const (
+	semStageNone semExportStage = iota
+	semStageSkipRevOnly
+	semStageSelectionOnly
+	semStageFull
+)
+
+type semCacheOp struct {
+	out     *semOut
+	deleted bool
+}
+
+type semExportScratch struct {
+	cacheOps      map[NodeID]semCacheOp
+	anonSelfDirty map[NodeID]struct{}
+	anonSubDirty  map[NodeID]struct{}
+	clearedNodes  []*RenderNode
+	clearedOvs    []*overlayCold
+}
+
+func (s *semExportScratch) reset() {
+	if s == nil {
+		return
+	}
+	clear(s.cacheOps)
+	clear(s.anonSelfDirty)
+	clear(s.anonSubDirty)
+	clear(s.clearedNodes)
+	s.clearedNodes = s.clearedNodes[:0]
+	clear(s.clearedOvs)
+	s.clearedOvs = s.clearedOvs[:0]
+}
+
+func (s *semExportScratch) recordAnonDirtyNode(t *treeStore, n *RenderNode) {
+	if s == nil || t == nil || n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		return
+	}
+	if s.anonSelfDirty == nil {
+		s.anonSelfDirty = make(map[NodeID]struct{}, 8)
+	}
+	s.anonSelfDirty[n.id] = struct{}{}
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.isOverlayHost() {
+			return
+		}
+		if p.dirty&subDirtySemantics != 0 {
+			return
+		}
+		if _, seen := s.anonSubDirty[p.id]; seen {
+			return
+		}
+		if s.anonSubDirty == nil {
+			s.anonSubDirty = make(map[NodeID]struct{}, 8)
+		}
+		s.anonSubDirty[p.id] = struct{}{}
+	}
+}
+
+type stagedSemExport struct {
+	stage            semExportStage
+	lastIDRev        uint64
+	nextAnon         map[NodeID]string
+	nextTree         *SemanticTree
+	nextAXRoot       *platform.AXNode
+	nextSemH         uint64
+	nextAXH          uint64
+	nextSelH         uint64
+	nextSelNodeSig   uint64
+	nextTreeNeedsRed bool
+	nextRev          uint64
+	nextViewW        float32
+	nextViewH        float32
+	wantAX           bool
+}
+
+func clearPrunedSemanticsDirty(b *semBuilder, n *RenderNode, reason semPruneReason) {
+	if b == nil || b.tree == nil || n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	if n.isOverlayHost() {
@@ -1402,33 +1482,30 @@ func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReaso
 			return
 		}
 		if ov != nil {
-			ov.ovDirty &^= ovDirtySemantics
+			b.recordClearedOverlay(ov)
 		}
-		n.dirty &^= dirtySemantics | subDirtySemantics
-		delete(t.sem.cache, n.id)
+		b.recordClearedNode(n)
+		b.deleteCache(n.id)
 		for _, ch := range n.children {
-			clearPrunedSemanticsDirty(t, ch, reason)
+			clearPrunedSemanticsDirty(b, ch, reason)
 		}
 		return
 	}
-	if n.dirty&(dirtySemantics|subDirtySemantics) == 0 && t.sem.cache[n.id] == nil && (reason != semPruneHidden || t.overlayHostCount == 0) {
+	if !b.nodeSelfDirty(n) && !b.nodeSubDirty(n) && b.lookupCache(n.id) == nil && (reason != semPruneHidden || b.tree.overlayHostCount == 0) {
 		return
 	}
-	n.dirty &^= dirtySemantics | subDirtySemantics
-	delete(t.sem.cache, n.id)
+	b.recordClearedNode(n)
+	b.deleteCache(n.id)
 	for _, ch := range n.children {
-		clearPrunedSemanticsDirty(t, ch, reason)
+		clearPrunedSemanticsDirty(b, ch, reason)
 	}
 }
 
-// resolveActiveDescendantID resolves ref against the single source of truth:
-// treeStore.refs + liveness + Track B treeStore.ids.semIDByNode, falling back
-// to the committed anonymous alias table t.sem.anonAXIDByNode (requires !t.ids.dirty).
-func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
-	if t == nil || ref == nil || len(t.refs) == 0 {
+func resolveActiveDescendantIDWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex, anon map[NodeID]string, ref *Ref) string {
+	if t == nil || ref == nil || len(refs) == 0 || ids == nil {
 		return ""
 	}
-	targetID := t.refs[ref]
+	targetID := refs[ref]
 	if !targetID.Valid() {
 		return ""
 	}
@@ -1436,10 +1513,10 @@ func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
 	if target == nil || target.flags&flagDead != 0 {
 		return ""
 	}
-	if id := t.ids.semIDByNode[target.id]; id != "" {
+	if id := ids.semIDByNode[target.id]; id != "" {
 		return id
 	}
-	return t.sem.anonAXIDByNode[target.id]
+	return anon[target.id]
 }
 
 func effectiveAXID(sn *semNode, anonMap map[NodeID]string) string {
@@ -1606,11 +1683,11 @@ func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole Sem
 // canExportSemNode checks whether n will be exported by exportNode using the
 // exact same layer-boundary, visibility, label-scope, and strict-ancestor
 // ExcludeDescendants rules (allowing n itself to set ExcludeDescendants(true)).
-func canExportSemNode(t *treeStore, n *RenderNode) bool {
-	if t == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+func canExportSemNodeWithIDs(t *treeStore, ids *idIndex, n *RenderNode) bool {
+	if t == nil || ids == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
 	}
-	if t.ids.pathByID[n.id] == "" {
+	if ids.pathByID[n.id] == "" {
 		return false
 	}
 	var chainBuf [16]*RenderNode
@@ -1644,7 +1721,7 @@ func canExportSemNode(t *treeStore, n *RenderNode) bool {
 		if advanceOpacityZero(node, anc.opacityZero) || anc.semHidden || nodeSemHidden(node) {
 			return false
 		}
-		semID := t.ids.semIDByNode[node.id]
+		semID := ids.semIDByNode[node.id]
 		expRole := exportSemanticRole(node)
 		exportSelf := nodeShouldExportToSem(node, semID, expRole, anc)
 		if i == 0 {
@@ -1683,13 +1760,17 @@ type anonRelationTarget struct {
 }
 
 func appendAnonTarget(t *treeStore, target *RenderNode, seen *map[NodeID]struct{}, dst *[]anonRelationTarget) {
-	if !canExportSemNode(t, target) {
+	appendAnonTargetWith(t, &t.ids, target, seen, dst)
+}
+
+func appendAnonTargetWith(t *treeStore, ids *idIndex, target *RenderNode, seen *map[NodeID]struct{}, dst *[]anonRelationTarget) {
+	if !canExportSemNodeWithIDs(t, ids, target) {
 		return
 	}
-	if t.ids.semIDByNode[target.id] != "" {
+	if ids.semIDByNode[target.id] != "" {
 		return
 	}
-	path := t.ids.pathByID[target.id]
+	path := ids.pathByID[target.id]
 	if *seen == nil {
 		*seen = make(map[NodeID]struct{})
 	}
@@ -1700,61 +1781,69 @@ func appendAnonTarget(t *treeStore, target *RenderNode, seen *map[NodeID]struct{
 	*dst = append(*dst, anonRelationTarget{id: target.id, path: path})
 }
 
-func collectAnonActiveDescTargets(t *treeStore) []anonRelationTarget {
-	if len(t.sem.relationHosts) == 0 || len(t.refs) == 0 {
+func hasResolvableRelations(t *treeStore, refs map[*Ref]NodeID, ids *idIndex) bool {
+	return len(t.sem.relationHosts) > 0 && len(refs) > 0 && ids != nil
+}
+
+func collectAnonActiveDescTargetsWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex) []anonRelationTarget {
+	if !hasResolvableRelations(t, refs, ids) {
 		return nil
 	}
 	var targets []anonRelationTarget
 	var seen map[NodeID]struct{}
 	for hostID := range t.sem.relationHosts {
 		host := t.arena.resolve(hostID)
-		if !canExportSemNode(t, host) || host.cold == nil || host.cold.semantics == nil {
+		if !canExportSemNodeWithIDs(t, ids, host) || host.cold == nil || host.cold.semantics == nil {
 			continue
 		}
 		ref := host.cold.semantics.spec.activeDescendant
 		if ref == nil {
 			continue
 		}
-		target := t.arena.resolve(t.refs[ref])
-		appendAnonTarget(t, target, &seen, &targets)
+		target := t.arena.resolve(refs[ref])
+		appendAnonTargetWith(t, ids, target, &seen, &targets)
 	}
 	return targets
 }
 
-func collectAnonFromRefList(t *treeStore, hostID NodeID, list *semRefList, pass1 map[NodeID]string, seen *map[NodeID]struct{}, dst *[]anonRelationTarget) {
+func collectAnonFromRefListWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex, hostID NodeID, list *semRefList, pass1 map[NodeID]string, seen *map[NodeID]struct{}, dst *[]anonRelationTarget) {
 	n := list.len()
 	for i := range n {
 		ref := list.at(i)
-		target := t.arena.resolve(t.refs[ref])
+		target := t.arena.resolve(refs[ref])
 		if target == nil || target.id == hostID {
 			continue
 		}
 		if _, reused := pass1[target.id]; reused {
 			continue
 		}
-		appendAnonTarget(t, target, seen, dst)
+		appendAnonTargetWith(t, ids, target, seen, dst)
 	}
 }
 
-func collectAnonRelationOnlyTargets(t *treeStore, pass1 map[NodeID]string) []anonRelationTarget {
-	if len(t.sem.relationHosts) == 0 || len(t.refs) == 0 {
+func collectAnonRelationOnlyTargetsWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex, pass1 map[NodeID]string) []anonRelationTarget {
+	if !hasResolvableRelations(t, refs, ids) {
 		return nil
 	}
 	var targets []anonRelationTarget
 	var seen map[NodeID]struct{}
 	for hostID := range t.sem.relationHosts {
 		host := t.arena.resolve(hostID)
-		if !canExportSemNode(t, host) || nodeIsSemRedacted(host) || host.cold == nil || host.cold.semantics == nil {
+		if !canExportSemNodeWithIDs(t, ids, host) || nodeIsSemRedacted(host) || host.cold == nil || host.cold.semantics == nil {
 			continue
 		}
 		sp := &host.cold.semantics.spec
-		collectAnonFromRefList(t, hostID, &sp.labelledBy, pass1, &seen, &targets)
-		collectAnonFromRefList(t, hostID, &sp.describedBy, pass1, &seen, &targets)
+		collectAnonFromRefListWith(t, refs, ids, hostID, &sp.labelledBy, pass1, &seen, &targets)
+		collectAnonFromRefListWith(t, refs, ids, hostID, &sp.describedBy, pass1, &seen, &targets)
 	}
 	return targets
 }
 
 func assignAnonAliases(t *treeStore, targets []anonRelationTarget, prefix string, taken map[string]struct{}, nextAnon map[NodeID]string) {
+	assignAnonAliasesWith(&t.ids, targets, prefix, taken, nextAnon)
+}
+
+func assignAnonAliasesWith(ids *idIndex, targets []anonRelationTarget, prefix string, taken map[string]struct{}, nextAnon map[NodeID]string) {
 	slices.SortFunc(targets, func(a, b anonRelationTarget) int {
 		if c := strings.Compare(a.path, b.path); c != 0 {
 			return c
@@ -1767,7 +1856,7 @@ func assignAnonAliases(t *treeStore, targets []anonRelationTarget, prefix string
 	}
 	for _, tg := range targets {
 		base := prefix + tg.path
-		_, inExplicit := t.ids.semNodeByID[base]
+		_, inExplicit := ids.semNodeByID[base]
 		_, inTaken := taken[base]
 		if !inExplicit && !inTaken {
 			taken[base] = struct{}{}
@@ -1776,7 +1865,7 @@ func assignAnonAliases(t *treeStore, targets []anonRelationTarget, prefix string
 		}
 		for n := 2; ; n++ {
 			cand := base + "#" + strconv.Itoa(n)
-			if _, ok := t.ids.semNodeByID[cand]; ok {
+			if _, ok := ids.semNodeByID[cand]; ok {
 				continue
 			}
 			if _, ok := taken[cand]; ok {
@@ -1792,27 +1881,29 @@ func assignAnonAliases(t *treeStore, targets []anonRelationTarget, prefix string
 	}
 }
 
-// computeAnonRelationAliasMap runs two deterministic passes: Pass 1 assigns
-// "__ambi_ad:" aliases for ActiveDescendant targets; Pass 2 assigns
-// "__ambi_rel:" aliases for relation-only LabelledBy/DescribedBy targets
-// (reusing Pass 1 aliases and skipping redacted hosts). Both passes avoid all
-// explicit semNodeByID keys so aliases are strictly disjoint from st.byID.
 func computeAnonRelationAliasMap(t *treeStore) map[NodeID]string {
-	adTargets := collectAnonActiveDescTargets(t)
+	if t == nil {
+		return nil
+	}
+	return computeAnonRelationAliasMapWith(t, t.refs, &t.ids)
+}
+
+func computeAnonRelationAliasMapWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex) map[NodeID]string {
+	adTargets := collectAnonActiveDescTargetsWith(t, refs, ids)
 	var taken map[string]struct{}
 	var nextAnon map[NodeID]string
 	if len(adTargets) > 0 {
 		taken = make(map[string]struct{}, len(adTargets))
 		nextAnon = make(map[NodeID]string, len(adTargets))
-		assignAnonAliases(t, adTargets, anonActiveDescPrefix, taken, nextAnon)
+		assignAnonAliasesWith(ids, adTargets, anonActiveDescPrefix, taken, nextAnon)
 	}
-	relTargets := collectAnonRelationOnlyTargets(t, nextAnon)
+	relTargets := collectAnonRelationOnlyTargetsWith(t, refs, ids, nextAnon)
 	if len(relTargets) > 0 {
 		if taken == nil {
 			taken = make(map[string]struct{}, len(relTargets))
 			nextAnon = make(map[NodeID]string, len(relTargets))
 		}
-		assignAnonAliases(t, relTargets, anonRelationPrefix, taken, nextAnon)
+		assignAnonAliasesWith(ids, relTargets, anonRelationPrefix, taken, nextAnon)
 	}
 	return nextAnon
 }
@@ -1852,9 +1943,13 @@ func extractDirectRelationText(n *RenderNode) (string, bool) {
 }
 
 func resolveRefListTargets(t *treeStore, hostID NodeID, list *semRefList, anonMap map[NodeID]string, dst *map[NodeID]resolvedRelTarget) {
+	resolveRefListTargetsWith(t, t.refs, &t.ids, hostID, list, anonMap, dst)
+}
+
+func resolveRefListTargetsWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex, hostID NodeID, list *semRefList, anonMap map[NodeID]string, dst *map[NodeID]resolvedRelTarget) {
 	n := list.len()
 	for i := range n {
-		targetID := t.refs[list.at(i)]
+		targetID := refs[list.at(i)]
 		if !targetID.Valid() || targetID == hostID {
 			continue
 		}
@@ -1862,10 +1957,10 @@ func resolveRefListTargets(t *treeStore, hostID NodeID, list *semRefList, anonMa
 			continue
 		}
 		target := t.arena.resolve(targetID)
-		if !canExportSemNode(t, target) {
+		if !canExportSemNodeWithIDs(t, ids, target) {
 			continue
 		}
-		axID := t.ids.semIDByNode[targetID]
+		axID := ids.semIDByNode[targetID]
 		if axID == "" {
 			axID = anonMap[targetID]
 		}
@@ -1880,22 +1975,22 @@ func resolveRefListTargets(t *treeStore, hostID NodeID, list *semRefList, anonMa
 	}
 }
 
-func resolveRelationTargets(t *treeStore, anonMap map[NodeID]string) map[NodeID]resolvedRelTarget {
-	if len(t.sem.relationHosts) == 0 || len(t.refs) == 0 {
+func resolveRelationTargetsWith(t *treeStore, refs map[*Ref]NodeID, ids *idIndex, anonMap map[NodeID]string) map[NodeID]resolvedRelTarget {
+	if !hasResolvableRelations(t, refs, ids) {
 		return nil
 	}
 	var targets map[NodeID]resolvedRelTarget
 	for hostID := range t.sem.relationHosts {
 		host := t.arena.resolve(hostID)
-		if !canExportSemNode(t, host) || nodeIsSemRedacted(host) || host.cold == nil || host.cold.semantics == nil {
+		if !canExportSemNodeWithIDs(t, ids, host) || nodeIsSemRedacted(host) || host.cold == nil || host.cold.semantics == nil {
 			continue
 		}
 		sp := &host.cold.semantics.spec
 		if !specHasExternalRelationRefs(sp) {
 			continue
 		}
-		resolveRefListTargets(t, hostID, &sp.labelledBy, anonMap, &targets)
-		resolveRefListTargets(t, hostID, &sp.describedBy, anonMap, &targets)
+		resolveRefListTargetsWith(t, refs, ids, hostID, &sp.labelledBy, anonMap, &targets)
+		resolveRefListTargetsWith(t, refs, ids, hostID, &sp.describedBy, anonMap, &targets)
 	}
 	return targets
 }
@@ -1911,7 +2006,7 @@ type resolvedHostRel struct {
 	derivedDescPriv  bool
 }
 
-func evalRefList(t *treeStore, hostID NodeID, list *semRefList, relTargets map[NodeID]resolvedRelTarget, buf []string) ([]string, string, bool) {
+func evalRefListWith(refs map[*Ref]NodeID, hostID NodeID, list *semRefList, relTargets map[NodeID]resolvedRelTarget, buf []string) ([]string, string, bool) {
 	ids := buf[:0]
 	var first string
 	hasText := false
@@ -1920,7 +2015,7 @@ func evalRefList(t *treeStore, hostID NodeID, list *semRefList, relTargets map[N
 	priv := false
 	n := list.len()
 	for i := range n {
-		targetID := t.refs[list.at(i)]
+		targetID := refs[list.at(i)]
 		if !targetID.Valid() || targetID == hostID {
 			continue
 		}
@@ -1956,6 +2051,13 @@ func evalRefList(t *treeStore, hostID NodeID, list *semRefList, relTargets map[N
 }
 
 func evalHostRelations(t *treeStore, host *RenderNode, spec *semanticsSpec, relTargets map[NodeID]resolvedRelTarget, out *resolvedHostRel) {
+	if t == nil {
+		return
+	}
+	evalHostRelationsWith(t.refs, host, spec, relTargets, out)
+}
+
+func evalHostRelationsWith(refs map[*Ref]NodeID, host *RenderNode, spec *semanticsSpec, relTargets map[NodeID]resolvedRelTarget, out *resolvedHostRel) {
 	if host == nil {
 		return
 	}
@@ -1970,26 +2072,26 @@ func evalHostRelations(t *treeStore, host *RenderNode, spec *semanticsSpec, relT
 	}
 	if !spec.labelledBy.empty() {
 		out.labelledByIDs, out.derivedLabel, out.derivedLabelPriv =
-			evalRefList(t, host.id, &spec.labelledBy, relTargets, out.labelBuf[:0])
+			evalRefListWith(refs, host.id, &spec.labelledBy, relTargets, out.labelBuf[:0])
 	}
 	if !spec.describedBy.empty() {
 		out.describedByIDs, out.derivedDesc, out.derivedDescPriv =
-			evalRefList(t, host.id, &spec.describedBy, relTargets, out.descBuf[:0])
+			evalRefListWith(refs, host.id, &spec.describedBy, relTargets, out.descBuf[:0])
 	}
 }
 
-func markAnonAXIDDiffDirty(t *treeStore, prevAnon, nextAnon map[NodeID]string) {
+func markAnonAXIDDiffDirty(scratch *semExportScratch, t *treeStore, prevAnon, nextAnon map[NodeID]string) {
 	for nid, nextID := range nextAnon {
 		if prevID, ok := prevAnon[nid]; !ok || prevID != nextID {
 			if n := t.arena.resolve(nid); n != nil {
-				t.markSemanticsDirtyOnly(n)
+				scratch.recordAnonDirtyNode(t, n)
 			}
 		}
 	}
 	for nid := range prevAnon {
 		if _, still := nextAnon[nid]; !still {
 			if n := t.arena.resolve(nid); n != nil {
-				t.markSemanticsDirtyOnly(n)
+				scratch.recordAnonDirtyNode(t, n)
 			}
 		}
 	}
@@ -1997,11 +2099,75 @@ func markAnonAXIDDiffDirty(t *treeStore, prevAnon, nextAnon map[NodeID]string) {
 
 type semBuilder struct {
 	tree           *treeStore
+	ids            *idIndex
+	refs           map[*Ref]NodeID
+	idScratch      *idIndexScratch
+	scratch        *semExportScratch
 	wantAX         bool
 	force          bool
 	anonAXIDByNode map[NodeID]string
 	relTargets     map[NodeID]resolvedRelTarget
 	buf            []byte
+}
+
+func (b *semBuilder) lookupCache(id NodeID) *semOut {
+	if b.scratch != nil && len(b.scratch.cacheOps) > 0 {
+		if op, ok := b.scratch.cacheOps[id]; ok {
+			if op.deleted {
+				return nil
+			}
+			return op.out
+		}
+	}
+	return b.tree.sem.cache[id]
+}
+
+func (b *semBuilder) putCache(id NodeID, out *semOut) {
+	if b.scratch.cacheOps == nil {
+		b.scratch.cacheOps = make(map[NodeID]semCacheOp, 16)
+	}
+	b.scratch.cacheOps[id] = semCacheOp{out: out}
+}
+
+func (b *semBuilder) deleteCache(id NodeID) {
+	if b.scratch.cacheOps == nil {
+		b.scratch.cacheOps = make(map[NodeID]semCacheOp, 8)
+	}
+	b.scratch.cacheOps[id] = semCacheOp{deleted: true}
+}
+
+func (b *semBuilder) nodeSelfDirty(n *RenderNode) bool {
+	if n.dirty&dirtySemantics != 0 || b.idScratch.hasNodeSelfDirty(n.id) {
+		return true
+	}
+	if b.scratch != nil && len(b.scratch.anonSelfDirty) > 0 {
+		_, ok := b.scratch.anonSelfDirty[n.id]
+		return ok
+	}
+	return false
+}
+
+func (b *semBuilder) nodeSubDirty(n *RenderNode) bool {
+	if n.dirty&subDirtySemantics != 0 || b.idScratch.hasNodeSubDirty(n.id) {
+		return true
+	}
+	if b.scratch != nil && len(b.scratch.anonSubDirty) > 0 {
+		_, ok := b.scratch.anonSubDirty[n.id]
+		return ok
+	}
+	return false
+}
+
+func (b *semBuilder) recordClearedNode(n *RenderNode) {
+	if n != nil {
+		b.scratch.clearedNodes = append(b.scratch.clearedNodes, n)
+	}
+}
+
+func (b *semBuilder) recordClearedOverlay(ov *overlayCold) {
+	if ov != nil {
+		b.scratch.clearedOvs = append(b.scratch.clearedOvs, ov)
+	}
 }
 
 func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
@@ -2010,7 +2176,7 @@ func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
 	}
 	ov := ovNode.overlayCold()
 	if ov == nil || ov.state != overlayActive || ovNode.flags&flagHidden != 0 {
-		clearPrunedSemanticsDirty(b.tree, ovNode, semPruneHidden)
+		clearPrunedSemanticsDirty(b, ovNode, semPruneHidden)
 		return
 	}
 	anc := overlaySemAncCtx(b.tree, ovNode)
@@ -2020,8 +2186,8 @@ func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
 			*dst = append(*dst, out.items...)
 		}
 	}
-	ov.ovDirty &^= ovDirtySemantics
-	ovNode.dirty &^= dirtySemantics | subDirtySemantics
+	b.recordClearedOverlay(ov)
+	b.recordClearedNode(ovNode)
 }
 
 func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
@@ -2029,19 +2195,20 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 		return nil
 	}
 	if n.flags&flagHidden != 0 {
-		clearPrunedSemanticsDirty(b.tree, n, semPruneHidden)
+		clearPrunedSemanticsDirty(b, n, semPruneHidden)
 		return nil
 	}
 	effOpacityZero := advanceOpacityZero(n, anc.opacityZero)
 	effSemHidden := anc.semHidden || nodeSemHidden(n)
 	if effOpacityZero || effSemHidden || anc.excludeDesc {
-		clearPrunedSemanticsDirty(b.tree, n, semPruneLocal)
+		clearPrunedSemanticsDirty(b, n, semPruneLocal)
 		return nil
 	}
 
-	cached := b.tree.sem.cache[n.id]
+	cached := b.lookupCache(n.id)
 	if !b.force &&
-		n.dirty&(dirtySemantics|subDirtySemantics) == 0 &&
+		!b.nodeSelfDirty(n) &&
+		!b.nodeSubDirty(n) &&
 		cached != nil &&
 		cached.anc == anc &&
 		(!b.wantAX || cached.hasAX) &&
@@ -2050,7 +2217,7 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 		return cached
 	}
 
-	semID := b.tree.ids.semIDByNode[n.id]
+	semID := b.ids.semIDByNode[n.id]
 	expRole := exportSemanticRole(n)
 	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
 	excludeDesc := nodeSemExcludeDescendants(n)
@@ -2062,7 +2229,7 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 	anyChildExternalRef := false
 	if excludeDesc {
 		for _, ch := range n.children {
-			clearPrunedSemanticsDirty(b.tree, ch, semPruneLocal)
+			clearPrunedSemanticsDirty(b, ch, semPruneLocal)
 		}
 	} else {
 		for _, ch := range n.children {
@@ -2089,11 +2256,8 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 		out = b.buildExportedOut(n, semID, expRole, anc, cached, childEntries, anyChildActiveDesc, anyChildExternalRef)
 	}
 
-	if b.tree.sem.cache == nil {
-		b.tree.sem.cache = make(map[NodeID]*semOut)
-	}
-	b.tree.sem.cache[n.id] = out
-	n.dirty &^= dirtySemantics | subDirtySemantics
+	b.putCache(n.id, out)
+	b.recordClearedNode(n)
 	return out
 }
 
@@ -2137,22 +2301,23 @@ func (b *semBuilder) buildExportedOut(
 
 	activeDescID := ""
 	if selfHasActiveDesc {
-		activeDescID = resolveActiveDescendantID(b.tree, spec.activeDescendant)
+		activeDescID = resolveActiveDescendantIDWith(b.tree, b.refs, b.ids, b.anonAXIDByNode, spec.activeDescendant)
 	}
 
 	hostRedacted := nodeIsSemRedacted(n)
 	hasExplicitLabel := spec != nil && spec.setMask&semSetLabel != 0
 	hasExplicitDesc := spec != nil && spec.setMask&semSetDescription != 0
 	var rel resolvedHostRel
-	evalHostRelations(b.tree, n, spec, b.relTargets, &rel)
+	evalHostRelationsWith(b.refs, n, spec, b.relTargets, &rel)
 
 	canReuseCached := !b.force &&
-		n.dirty&dirtySemantics == 0 &&
-		(n.dirty&subDirtySemantics == 0 || !nodeUsesCollectText(n, expRole)) &&
+		!b.nodeSelfDirty(n) &&
+		(!b.nodeSubDirty(n) || !nodeUsesCollectText(n, expRole)) &&
 		cached != nil &&
 		!cached.spliced &&
 		cached.anc == anc &&
 		len(cached.items) == 1 &&
+		cached.items[0].sem.id == semID &&
 		(!b.wantAX || (cached.hasAX && cached.items[0].ax != nil && cached.items[0].ax.ID == effectiveAXID(cached.items[0].sem, b.anonAXIDByNode))) &&
 		cached.items[0].sem.activeDescendantID == activeDescID &&
 		semNodeRelationsMatch(cached.items[0].sem, hostRedacted, hasExplicitLabel, hasExplicitDesc, &rel) &&
@@ -2823,54 +2988,117 @@ func (p *framePipeline) runSemanticsExportPhaseWithSelection(root *RenderNode, w
 	if t.ids.dirty {
 		t.rebuildIDIndex()
 	}
-	nextSel, nextSelHash, nextSelNodeSig := buildSemanticTextSelection(t, resolvedSel)
+	sc := &p.publishScratch
+	sc.semScratch.reset()
+	p.stageSemanticsExportPhaseWithSelection(root, width, height, forceAX, t.refs, &t.ids, nil, &sc.semScratch, resolvedSel)
+	p.commitSemanticsExport(&sc.stagedSem, &sc.semScratch)
+	sc.semScratch.reset()
+	sc.stagedSem = stagedSemExport{}
+}
+
+func (p *framePipeline) stageSemanticsExportPhase(
+	root *RenderNode,
+	width, height float32,
+	forceAX bool,
+	activeRefs map[*Ref]NodeID,
+	activeIDs *idIndex,
+	idScratch *idIndexScratch,
+	semScratch *semExportScratch,
+) {
+	p.stageSemanticsExportPhaseWithSelection(root, width, height, forceAX, activeRefs, activeIDs, idScratch, semScratch, nil)
+}
+
+func (p *framePipeline) stageSemanticsExportPhaseWithSelection(
+	root *RenderNode,
+	width, height float32,
+	forceAX bool,
+	activeRefs map[*Ref]NodeID,
+	activeIDs *idIndex,
+	idScratch *idIndexScratch,
+	semScratch *semExportScratch,
+	resolvedSel *resolvedFrameTextSelection,
+) {
+	if p == nil || p.tree == nil {
+		return
+	}
+	p.publishScratch.stagedSem = stagedSemExport{}
+	t := p.tree
+	if activeIDs == nil {
+		activeIDs = &t.ids
+	}
+	if semScratch == nil {
+		semScratch = &p.publishScratch.semScratch
+	}
+	semScratch.reset()
+
+	nextSel, nextSelHash, nextSelNodeSig := buildSemanticTextSelection(activeIDs, resolvedSel)
 	selectionDirty := nextSelHash != t.sem.lastSelHash || nextSelNodeSig != t.sem.lastSelNodeSig
 
-	idIndexChanged := t.ids.rev != t.sem.lastIDRev
+	idIndexChanged := activeIDs.rev != t.sem.lastIDRev
 	hasRelationWork := len(t.sem.relationHosts) > 0 || len(t.sem.anonAXIDByNode) > 0
 	wantAX := forceAX || t.sem.axEnabled
 	force := p.verifyOnly
 	viewChanged := t.sem.lastViewW != width || t.sem.lastViewH != height
-	rootDirty := root != nil && root.dirty&(dirtySemantics|subDirtySemantics) != 0
+	rootDirty := root != nil && (root.dirty&(dirtySemantics|subDirtySemantics) != 0 ||
+		idScratch.hasNodeSelfDirty(root.id) ||
+		idScratch.hasNodeSubDirty(root.id))
+	ovDirty := t.hasDirtyOverlaySemantics() || (idScratch != nil && len(idScratch.semDirtyOvs) > 0)
+	emptyRootNeedsExport := root == nil && (len(t.overlays) > 0 || (t.sem.tree != nil && t.sem.tree.root != nil && len(t.sem.tree.root.children) > 0))
 	treeDirty := force ||
 		t.sem.dirty ||
+		emptyRootNeedsExport ||
 		t.sem.tree == nil ||
 		viewChanged ||
 		rootDirty ||
-		t.hasDirtyOverlaySemantics() ||
+		ovDirty ||
 		(wantAX && t.sem.axRoot == nil) ||
 		(idIndexChanged && hasRelationWork)
 	if !treeDirty && !selectionDirty {
-		t.sem.lastIDRev = t.ids.rev
+		p.publishScratch.stagedSem = stagedSemExport{
+			stage:     semStageSkipRevOnly,
+			lastIDRev: activeIDs.rev,
+		}
 		return
 	}
 	if !treeDirty && selectionDirty {
-		t.sem.lastIDRev = t.ids.rev
+		nextRev := t.sem.rev
 		if nextSelHash != t.sem.lastSelHash {
-			t.sem.rev++
+			nextRev++
 		}
-		cloned := cloneSemanticTreeForSelection(t.sem.tree, t.sem.rev, t.sem.treeNeedsRed, nextSel)
-		t.sem.commitSemanticExport(cloned, t.sem.semHash, nextSelHash, nextSelNodeSig, t.sem.treeNeedsRed, width, height)
+		cloned := cloneSemanticTreeForSelection(t.sem.tree, nextRev, t.sem.treeNeedsRed, nextSel)
+		p.publishScratch.stagedSem = stagedSemExport{
+			stage:            semStageSelectionOnly,
+			lastIDRev:        activeIDs.rev,
+			nextTree:         cloned,
+			nextSelH:         nextSelHash,
+			nextSelNodeSig:   nextSelNodeSig,
+			nextTreeNeedsRed: t.sem.treeNeedsRed,
+			nextRev:          nextRev,
+			nextViewW:        width,
+			nextViewH:        height,
+		}
 		return
 	}
 
 	prevAnon := t.sem.anonAXIDByNode
 	var nextAnon map[NodeID]string
 	var relTargets map[NodeID]resolvedRelTarget
-	if hasRelationWork {
-		nextAnon = computeAnonRelationAliasMap(t)
+	if hasRelationWork && root != nil {
+		nextAnon = computeAnonRelationAliasMapWith(t, activeRefs, activeIDs)
 		if maps.Equal(prevAnon, nextAnon) {
 			nextAnon = prevAnon
 		} else {
-			markAnonAXIDDiffDirty(t, prevAnon, nextAnon)
+			markAnonAXIDDiffDirty(semScratch, t, prevAnon, nextAnon)
 		}
-		relTargets = resolveRelationTargets(t, nextAnon)
+		relTargets = resolveRelationTargetsWith(t, activeRefs, activeIDs, nextAnon)
 	}
-	t.sem.anonAXIDByNode = nextAnon
-	t.sem.lastIDRev = t.ids.rev
 
 	b := semBuilder{
 		tree:           t,
+		ids:            activeIDs,
+		refs:           activeRefs,
+		idScratch:      idScratch,
+		scratch:        semScratch,
 		wantAX:         wantAX,
 		force:          force,
 		anonAXIDByNode: nextAnon,
@@ -2901,8 +3129,8 @@ func (p *framePipeline) runSemanticsExportPhaseWithSelection(root *RenderNode, w
 	nextAXHash := b.computeAXHash(winSem, topEntries)
 
 	var byID map[string]*semNode
-	if len(t.ids.semNodeByID) > 0 {
-		byID = make(map[string]*semNode, len(t.ids.semNodeByID))
+	if root != nil && len(activeIDs.semNodeByID) > 0 {
+		byID = make(map[string]*semNode, len(activeIDs.semNodeByID))
 	}
 	treeNeedsRed := false
 	if byID != nil {
@@ -2911,26 +3139,102 @@ func (p *framePipeline) runSemanticsExportPhaseWithSelection(root *RenderNode, w
 		collectSemTreeNeedsRedaction(winSem, &treeNeedsRed)
 	}
 
+	nextRev := t.sem.rev
 	if t.sem.tree == nil || nextSemHash != t.sem.semHash || nextSelHash != t.sem.lastSelHash {
-		t.sem.rev++
+		nextRev++
 	}
 	nextTree := &SemanticTree{
 		root:           winSem,
-		rev:            t.sem.rev,
+		rev:            nextRev,
 		byID:           byID,
 		anonAXIDByNode: nextAnon,
 		textSelection:  nextSel,
 		needsRedaction: treeNeedsRed || semanticSelectionNeedsRedaction(nextSel),
 	}
-	t.sem.commitSemanticExport(nextTree, nextSemHash, nextSelHash, nextSelNodeSig, treeNeedsRed, width, height)
+	var nextAXRoot *platform.AXNode
+	var nextAXH uint64
 	if wantAX {
-		t.sem.axRoot = buildAXNodeFromSem(winSem, nextAnon, topEntries)
-		t.sem.axHash = nextAXHash
-	} else {
-		t.sem.axRoot = nil
-		t.sem.axHash = 0
+		nextAXRoot = buildAXNodeFromSem(winSem, nextAnon, topEntries)
+		nextAXH = nextAXHash
 	}
-	t.sem.dirty = false
+	p.publishScratch.stagedSem = stagedSemExport{
+		stage:            semStageFull,
+		lastIDRev:        activeIDs.rev,
+		nextAnon:         nextAnon,
+		nextTree:         nextTree,
+		nextAXRoot:       nextAXRoot,
+		nextSemH:         nextSemHash,
+		nextAXH:          nextAXH,
+		nextSelH:         nextSelHash,
+		nextSelNodeSig:   nextSelNodeSig,
+		nextTreeNeedsRed: treeNeedsRed,
+		nextRev:          nextRev,
+		nextViewW:        width,
+		nextViewH:        height,
+		wantAX:           wantAX,
+	}
+}
+
+func applySemExportScratch(t *treeStore, scratch *semExportScratch) {
+	if scratch == nil {
+		return
+	}
+	if len(scratch.cacheOps) > 0 {
+		if t.sem.cache == nil {
+			t.sem.cache = make(map[NodeID]*semOut, len(scratch.cacheOps))
+		}
+		for id, op := range scratch.cacheOps {
+			if op.deleted {
+				delete(t.sem.cache, id)
+			} else {
+				t.sem.cache[id] = op.out
+			}
+		}
+	}
+	for _, n := range scratch.clearedNodes {
+		if n != nil {
+			n.dirty &^= dirtySemantics | subDirtySemantics
+		}
+	}
+	for _, ov := range scratch.clearedOvs {
+		if ov != nil {
+			ov.ovDirty &^= ovDirtySemantics
+		}
+	}
+}
+
+// commitSemanticsExport atomically commits staged semantics after PONR using
+// an explicit three-arm write set.
+func (p *framePipeline) commitSemanticsExport(staged *stagedSemExport, scratch *semExportScratch) {
+	if p == nil || p.tree == nil || staged == nil {
+		return
+	}
+	t := p.tree
+	switch staged.stage {
+	case semStageNone:
+		return
+	case semStageSkipRevOnly:
+		t.sem.lastIDRev = staged.lastIDRev
+		return
+	case semStageSelectionOnly:
+		t.sem.lastIDRev = staged.lastIDRev
+		t.sem.rev = staged.nextRev
+		t.sem.commitSemanticExport(staged.nextTree, t.sem.semHash, staged.nextSelH, staged.nextSelNodeSig, staged.nextTreeNeedsRed, staged.nextViewW, staged.nextViewH)
+		return
+	case semStageFull:
+		applySemExportScratch(t, scratch)
+		t.sem.anonAXIDByNode = staged.nextAnon
+		t.sem.lastIDRev = staged.lastIDRev
+		t.sem.axHash = staged.nextAXH
+		t.sem.rev = staged.nextRev
+		t.sem.commitSemanticExport(staged.nextTree, staged.nextSemH, staged.nextSelH, staged.nextSelNodeSig, staged.nextTreeNeedsRed, staged.nextViewW, staged.nextViewH)
+		if staged.wantAX {
+			t.sem.axRoot = staged.nextAXRoot
+		} else {
+			t.sem.axRoot = nil
+		}
+		t.sem.dirty = false
+	}
 }
 
 func collectSemTreeNeedsRedaction(n *semNode, needsRed *bool) {

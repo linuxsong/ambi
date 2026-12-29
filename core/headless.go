@@ -109,6 +109,7 @@ func (w *Window) hide() {
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
+	w.cancelAnimDelayWake()
 	w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
@@ -136,6 +137,10 @@ func (w *Window) show() {
 	}
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.isLiveAnimTree() {
+		w.pipeline.tree.flushDueDelayWakes(w.currentNow(), false)
+	}
+	w.syncDelayWakeTimer()
 	w.resumeScrollbars()
 	w.wakeIfNeedsNextFrame()
 }
@@ -1441,7 +1446,7 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
+	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueOrPendingTimerWork()
 }
 
 func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimitMask, framesLeft *int) (aborted bool) {
@@ -1451,7 +1456,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		if !win.drainAppWork() {
 			return false
 		}
-		win.timers.discardDueByMask(limitNow, mask)
+		win.discardDueByMask(limitNow, mask)
 		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
 			return false
 		}
@@ -1463,7 +1468,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		var zero timerBudgets
 		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
-			win.timers.discardDueByMask(limitNow, mask)
+			win.discardDueByMask(limitNow, mask)
 		}
 	}
 }
@@ -1672,7 +1677,7 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 	}
 	target := pipe.now.Add(d)
 	remaining := defaultAdvanceTimerBudgets()
-	if hc.hasPendingWorkIgnoringTimers() {
+	if hc.hasPendingWorkIgnoringTimers() || win.hasPendingDeferredTimerWork() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
 		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
 			return
@@ -1688,7 +1693,11 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 			stepAt = pipe.now
 		}
 		pipe.now = stepAt
-		if hitMask := win.drainDueTimers(stepAt, &remaining); hitMask != 0 {
+		hitMask := win.drainPendingDeferredTimerWork(stepAt, &remaining)
+		if hitMask == 0 && !hc.isClosed() && win.app.isAlive() && win.hasDueTimersNow() {
+			hitMask = win.drainDueTimers(stepAt, &remaining)
+		}
+		if hitMask != 0 {
 			if !hc.isClosed() {
 				framesLeft := maxHeadlessSettleFrames
 				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)

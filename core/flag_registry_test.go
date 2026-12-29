@@ -161,10 +161,18 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 				ControlSizeInherit, ControlSizeCompact, ControlSizeRegular, ControlSizeLarge)
 		}
 		if internalTimerScrollbar != 0 || internalTimerMotion != 1 || internalTimerEdgeScroll != 2 ||
-			internalTimerCaretBlink != 3 || internalTimerTextSelect != 4 {
-			t.Fatalf("internalTimerKind enum drift: %d %d %d %d %d",
+			internalTimerCaretBlink != 3 || internalTimerTextSelect != 4 || internalTimerAnimSettle != 5 {
+			t.Fatalf("internalTimerKind enum drift: %d %d %d %d %d %d",
 				internalTimerScrollbar, internalTimerMotion, internalTimerEdgeScroll,
-				internalTimerCaretBlink, internalTimerTextSelect)
+				internalTimerCaretBlink, internalTimerTextSelect, internalTimerAnimSettle)
+		}
+		if internalTimerMetaColorNonLoop != 1<<0 || internalTimerMetaAnimDelayWake != 1<<1 {
+			t.Fatalf("internalTimerMeta drift: color=%#x delay=%#x", internalTimerMetaColorNonLoop, internalTimerMetaAnimDelayWake)
+		}
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			if got := unsafe.Sizeof(internalTimerEntry{}); got != 72 {
+				t.Fatalf("sizeof(internalTimerEntry) = %d, want 72", got)
+			}
 		}
 		if timerLimitUser != 1<<0 || timerLimitInternal != 1<<1 || timerLimitUser&timerLimitInternal != 0 {
 			t.Fatalf("timerLimitMask drift: user=%#x internal=%#x", timerLimitUser, timerLimitInternal)
@@ -215,6 +223,9 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 
 	t.Run("nodeFlags, subtreeFlags, and divFlag cross-line bit registry", func(t *testing.T) {
 		t.Parallel()
+		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
+			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
+		}
 		nodeEntries := []struct {
 			name string
 			bit  nodeFlags
@@ -240,7 +251,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagStyleHidden", flagStyleHidden, 1 << 17},
 			{"flagCollapsed", flagCollapsed, 1 << 18},
 			{"flagHasDragging", flagHasDragging, 1 << 19},
-			// bit 20 reserved for M1.4f flagStylePresented.
+			{"flagStylePresented", flagStylePresented, 1 << 20},
 			{"flagIgnorePointer", flagIgnorePointer, 1 << 21},
 			{"flagRovingActive", flagRovingActive, 1 << 22},
 			{"flagInteractionScope", flagInteractionScope, 1 << 23},
@@ -253,9 +264,6 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagSelectionScope", flagSelectionScope, 1 << 30},
 			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
 		}
-		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
-			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
-		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
 			if e.bit != e.want {
@@ -266,9 +274,12 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			nodeUnion |= e.bit
 		}
-		const reservedNodeBits nodeFlags = 1 << 20
+		const reservedNodeBits nodeFlags = 0
 		if nodeUnion&reservedNodeBits != 0 {
 			t.Fatalf("nodeFlags union (%#x) overlaps reserved bits (%#x)", nodeUnion, reservedNodeBits)
+		}
+		if nodeUnion != ^nodeFlags(0) {
+			t.Fatalf("nodeFlags union = %#x, want all 32 bits assigned (%#x)", nodeUnion, ^nodeFlags(0))
 		}
 		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
 			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)

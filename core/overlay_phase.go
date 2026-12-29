@@ -22,30 +22,33 @@ type overlayMatchSig struct {
 }
 
 type overlayCold struct {
-	state                 overlayState
-	ovDirty               overlayDirtyFlags
-	pendingInhMask        inheritedDirtyMask
-	spec                  overlaySnapshot
-	inheritedCtx          inheritedStyleCtx
-	hasInheritedCtx       bool
-	placed                PlacedOverlay
-	flippedHorizontal     bool
-	flippedVertical       bool
-	lastMatchSig          overlayMatchSig
-	layoutErr             error
-	pendingParentMigrated bool
-	anchorHostOverlay     NodeID
-	openSeq               uint64
-	ownerModalID          NodeID
-	modalRank             uint8
-	faultBoundaryID       NodeID
-	faultCloseID          NodeID
-	faultActive           bool
-	faultDismiss          faultDismissPhase
-	lastAnchorDir         LayoutDirection
-	lastInheritBesideFlip bool
-	hiddenDismiss         hiddenDismissPhase
-	hiddenDismissKey      overlayPriorityKey
+	state                          overlayState
+	ovDirty                        overlayDirtyFlags
+	pendingInhMask                 inheritedDirtyMask
+	spec                           overlaySnapshot
+	inheritedCtx                   inheritedStyleCtx
+	hasInheritedCtx                bool
+	hasPresentedInheritedTextColor bool
+	presentedInheritedTextColor    Color
+	presentedTheme                 *Theme
+	placed                         PlacedOverlay
+	flippedHorizontal              bool
+	flippedVertical                bool
+	lastMatchSig                   overlayMatchSig
+	layoutErr                      error
+	pendingParentMigrated          bool
+	anchorHostOverlay              NodeID
+	openSeq                        uint64
+	ownerModalID                   NodeID
+	modalRank                      uint8
+	faultBoundaryID                NodeID
+	faultCloseID                   NodeID
+	faultActive                    bool
+	faultDismiss                   faultDismissPhase
+	lastAnchorDir                  LayoutDirection
+	lastInheritBesideFlip          bool
+	hiddenDismiss                  hiddenDismissPhase
+	hiddenDismissKey               overlayPriorityKey
 	// Main-tree-only interaction and observation fields (excluded from Oracle comparison,
 	// except dismissTicket which is value-cloned into the Oracle reference tree for deterministic transitions).
 	dismissTicket       *overlayDismissTicket
@@ -359,6 +362,8 @@ type presentRestartState struct {
 	vpChangedEver            bool
 	overlayOrderPublished    bool
 	skipPaint                bool
+	publishStage             framePublishStage
+	emptyRootStaged          bool
 	width                    float32
 	height                   float32
 	scale                    float32
@@ -572,56 +577,121 @@ type overlayRunCtx struct {
 	res             overlayPhaseResult
 }
 
-func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestartState) {
-	if st == nil {
-		return
-	}
-	if st.needLiveRefCommit {
-		p.tree.commitLiveRefs(root)
-	} else if st.phase1RefsPending {
-		p.tree.commitRefs(st.phase1Refs)
-	}
-	st.needLiveRefCommit = false
-	st.phase1RefsPending = false
-	st.phase1Refs = nil
-}
-
-func (p *framePipeline) commitFinalFrameTextHosts(root *RenderNode, st *presentRestartState) {
-	if st == nil {
-		return
-	}
-	if st.needLiveTextCommit {
-		p.tree.commitLiveTextFieldHosts(root)
-	} else if st.phase1TextPending {
-		p.tree.commitTextFieldHosts(st.phase1TextStates)
-	}
-	st.needLiveTextCommit = false
-	st.phase1TextPending = false
-	st.phase1TextStates = nil
-}
-
-func (p *framePipeline) commitFinalFrameScrollControllers(root *RenderNode, st *presentRestartState) {
-	if st == nil {
-		return
-	}
-	if st.needLiveScrollCtrlCommit {
-		p.tree.commitLiveScrollControllers(root)
-	} else if st.phase1ScrollPending {
-		p.tree.commitScrollControllers(st.phase1ScrollControllers)
-	}
-	st.needLiveScrollCtrlCommit = false
-	st.phase1ScrollPending = false
-	st.phase1ScrollControllers = nil
-}
-
 func clearPendingFaultDismissIfInactive(ovNode *RenderNode) {
 	if ov := ovNode.overlayCold(); ov != nil && !ov.faultActive && ov.faultDismiss.isPendingOrRetrying() {
 		ov.faultDismiss = faultDismissIdle
 	}
 }
 
-func (p *framePipeline) finishPresentStages(finalRoot *RenderNode, st *presentRestartState) {
-	p.commitFinalFrameState(finalRoot, st)
+func (p *framePipeline) stageFinalFrameBindings(root *RenderNode, st *presentRestartState) {
+	if p == nil || p.tree == nil || st == nil {
+		return
+	}
+	t := p.tree
+	sc := &p.publishScratch
+
+	// 1. Refs (conditional staging).
+	if root == nil || st.needLiveRefCommit || st.phase1RefsPending || p.pendingBindingsSync {
+		sc.refsReady = true
+		clear(sc.stagedRefs)
+		if root == nil || st.needLiveRefCommit || p.pendingBindingsSync || len(t.overlays) > 0 {
+			collectLiveRefsInto(root, &sc.stagedRefs)
+		} else if len(st.phase1Refs) > 0 {
+			if sc.stagedRefs == nil {
+				sc.stagedRefs = make(map[*Ref]NodeID, len(st.phase1Refs))
+			}
+			maps.Copy(sc.stagedRefs, st.phase1Refs)
+		}
+		sc.refsChanged = !maps.Equal(t.refs, sc.stagedRefs)
+	} else {
+		sc.refsReady = false
+		sc.refsChanged = false
+	}
+
+	// 2. TextFieldHosts (conditional staging + pre-PONR ownership validation + zero external writes).
+	if root == nil || st.needLiveTextCommit || st.phase1TextPending || p.pendingBindingsSync {
+		sc.textReady = true
+		clear(sc.stagedTextStates)
+		if root == nil || st.needLiveTextCommit || p.pendingBindingsSync || len(t.overlays) > 0 {
+			collectLiveTextFieldHostsInto(root, &sc.stagedTextStates)
+		} else if len(st.phase1TextStates) > 0 {
+			if sc.stagedTextStates == nil {
+				sc.stagedTextStates = make(map[*TextFieldState]NodeID, len(st.phase1TextStates))
+			}
+			maps.Copy(sc.stagedTextStates, st.phase1TextStates)
+		}
+		t.validateTextFieldHostAppOwnership(sc.stagedTextStates)
+		sc.textChanged = t.stageTextFieldHosts(sc.stagedTextStates, &sc.nextTextHosts)
+	} else {
+		sc.textReady = false
+		sc.textChanged = false
+	}
+
+	// 3. ScrollControllers (conditional staging).
+	if root == nil || st.needLiveScrollCtrlCommit || st.phase1ScrollPending || p.pendingBindingsSync {
+		sc.scrollReady = true
+		clear(sc.stagedScrollCtrls)
+		if root == nil || st.needLiveScrollCtrlCommit || p.pendingBindingsSync || len(t.overlays) > 0 {
+			collectLiveScrollControllersInto(root, &sc.stagedScrollCtrls)
+		} else if len(st.phase1ScrollControllers) > 0 {
+			if sc.stagedScrollCtrls == nil {
+				sc.stagedScrollCtrls = make(map[*ScrollController]NodeID, len(st.phase1ScrollControllers))
+			}
+			maps.Copy(sc.stagedScrollCtrls, st.phase1ScrollControllers)
+		}
+		sc.scrollChanged = !maps.Equal(t.scrollControllers, sc.stagedScrollCtrls)
+	} else {
+		sc.scrollReady = false
+		sc.scrollChanged = false
+	}
+}
+
+func (p *framePipeline) commitStagedFinalFrameState(_ *RenderNode, st *presentRestartState) {
+	if p == nil || p.tree == nil || st == nil {
+		return
+	}
+	t := p.tree
+	sc := &p.publishScratch
+	if sc.refsReady {
+		if sc.refsChanged {
+			t.commitStagedRefs(&sc.stagedRefs)
+		}
+		st.needLiveRefCommit = false
+		st.phase1RefsPending = false
+		st.phase1Refs = nil
+	}
+	if sc.textReady {
+		if sc.textChanged {
+			t.commitStagedTextFieldHosts(&sc.stagedTextStates, &sc.nextTextHosts)
+		}
+		st.needLiveTextCommit = false
+		st.phase1TextPending = false
+		st.phase1TextStates = nil
+	}
+	if sc.scrollReady {
+		if sc.scrollChanged {
+			t.commitStagedScrollControllers(&sc.stagedScrollCtrls)
+		}
+		st.needLiveScrollCtrlCommit = false
+		st.phase1ScrollPending = false
+		st.phase1ScrollControllers = nil
+	}
+	p.pendingBindingsSync = false
+	for _, bnID := range st.recoveredFaultBoundaries {
+		bn := t.arena.resolve(bnID)
+		if bn == nil || bn.flags&flagDead != 0 {
+			continue
+		}
+		if b := bn.boundaryCold(); b != nil && !b.failed {
+			b.faultModal = nil
+		}
+	}
+	for _, ovID := range st.retriedFaultOverlays {
+		clearPendingFaultDismissIfInactive(t.arena.resolve(ovID))
+	}
+	for _, ovID := range t.overlays {
+		clearPendingFaultDismissIfInactive(t.arena.resolve(ovID))
+	}
 	if !p.verifyOnly && p.win != nil {
 		p.processRemainingScrollCommands(st)
 		p.resolveFinalScrollFocusSuppression(st)
@@ -630,62 +700,42 @@ func (p *framePipeline) finishPresentStages(finalRoot *RenderNode, st *presentRe
 	}
 }
 
-func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentRestartState) {
-	p.commitFinalFrameRefs(root, st)
-	p.commitFinalFrameTextHosts(root, st)
-	p.commitFinalFrameScrollControllers(root, st)
-	if p == nil || p.tree == nil {
-		return
-	}
-	if st != nil {
-		for _, bnID := range st.recoveredFaultBoundaries {
-			bn := p.tree.arena.resolve(bnID)
-			if bn == nil || bn.flags&flagDead != 0 {
-				continue
-			}
-			if b := bn.boundaryCold(); b != nil && !b.failed {
-				b.faultModal = nil
-			}
+// runPresentStagesWithRestart is a thin wrapper over the shared staged + PONR
+// commit core used by Oracle verification and white-box tests.
+func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
+	normalReturn := false
+	defer func() {
+		if !normalReturn {
+			p.unwindPresentFailure(st)
 		}
-		for _, ovID := range st.retriedFaultOverlays {
-			clearPendingFaultDismissIfInactive(p.tree.arena.resolve(ovID))
-		}
-	}
-	for _, ovID := range p.tree.overlays {
-		clearPendingFaultDismissIfInactive(p.tree.arena.resolve(ovID))
-	}
+	}()
+	p.beginStyleAnimTx()
+	p.beginOverlayPublishTx()
+	root := p.runPresentStagesStaged(st)
+	p.stageFinalFrameBindings(root, st)
+	p.commitFramePublish(root, st, false)
+	normalReturn = true
+	return root
 }
 
-func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
+func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderNode {
 	p.tree.presentedScale = normalizeScale(st.scale)
 	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
 	for {
 		st.attemptGen++
 		clear(st.attemptScopeCache)
+		st.publishStage = publishStageNone
+		st.emptyRootStaged = false
 		root := p.tree.rootNode()
 		if root == nil {
-			p.clearEmptyCanvasState()
-			p.tree.clearOverlays()
-			p.tree.sem.dirty = true
-			p.tree.selTopoGen++
+			st.emptyRootStaged = true
 			in, _, _ := p.currentStage1TextSelectionInput()
 			st.willFocusEditable = false
 			st.resolvedTextSel = resolveEmptyFrameTextSelection(in)
-			if st.skipPaint {
-				if p.tree.canTrackAnim() {
-					p.tree.anim.reset()
-				}
-				p.tree.nodeErrors = p.tree.nodeErrors[:0]
-				p.render.visualStale = true
-				p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
-			} else {
-				p.clearEmptyFrame(st.baseTheme, st.width, st.height, st.scale)
-				if !p.verifyOnly {
-					p.lastPaintedSelSig = 0
-				}
+			if !st.skipPaint && p.stageEmptyFrameClear(st.baseTheme, st.width, st.height, st.scale) {
+				st.publishStage = publishStageEmptyClearStaged
 			}
-			p.finishPresentStages(nil, st)
 			return nil
 		}
 		if st.vpChanged {
@@ -775,16 +825,11 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			p.render.visualStale = true
 		}
 		if st.skipPaint {
-			p.render.visualStale = true
-			finalRoot := p.tree.rootNode()
-			p.finishPresentStages(finalRoot, st)
-			return finalRoot
+			return p.tree.rootNode()
 		}
 		p.layoutResetInPaint = false
 		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
-			finalRoot := p.tree.rootNode()
-			p.finishPresentStages(finalRoot, st)
-			return finalRoot
+			return p.tree.rootNode()
 		}
 		p.rollbackEditableCaretRevealRound(st)
 		st.mainRecovered = true
@@ -1053,7 +1098,7 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 	}
 
 	if p.shouldTrackPhase() {
-		p.tree.app.withPhase(phaseBuild, runBody)
+		p.tree.app.withBuildPhase(p.tree, runBody)
 	} else {
 		runBody()
 	}
@@ -1557,10 +1602,19 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		el := ov.spec.content(bodyCx)
 		parentMigrated := ov.pendingParentMigrated
 		ov.pendingParentMigrated = false
-		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath)
+		ovPrevText := ColorText
+		if ov.hasPresentedInheritedTextColor {
+			ovPrevText = ov.presentedInheritedTextColor
+		}
+		ovPrevTheme := ov.presentedTheme
+		if ov.state != overlayActive || ovPrevTheme == nil {
+			ovPrevTheme = nodePresentedTheme(t, ovNode)
+		}
+		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath, ovPrevText, ovPrevTheme)
 		sub.commitRecord()
-		if t.canTrackAnim() {
+		if !p.overlayTx.deferOverlayAnimReconcile(ovNode.id, rec.stillMoving, rec.delayWakeAt) && t.canRecordAnimState() {
 			t.anim.setReconcileMoving(ovNode.id, rec.stillMoving)
+			t.anim.setDelayWake(ovNode.id, delaySlotReconcile, rec.delayWakeAt)
 		}
 		committed = true
 	}()
@@ -2117,6 +2171,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		tx.deactivatedOverlays = append(tx.deactivatedOverlays, ovNode.id)
 	}
 	ov.state = state
+	ov.presentedTheme = nil
 	ov.ovDirty = 0
 	ov.pendingInhMask = 0
 	ov.placed = PlacedOverlay{}
@@ -2157,7 +2212,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 	if !keepBuildDeps && ovNode.cold != nil && ovNode.cold.buildSub != nil {
 		ovNode.cold.buildSub.clearDeps()
 	}
-	if p.tree.canTrackAnim() {
+	if !p.overlayTx.deferOverlayAnimClear(ovNode.id) && p.tree.canRecordAnimState() {
 		p.tree.anim.clearNode(ovNode.id)
 	}
 	if len(ovNode.children) > 0 {
@@ -2600,6 +2655,9 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 			if ov == nil {
 				return
 			}
+			if ov.state != overlayActive {
+				p.styleTx.recordOverlayTextHost(n)
+			}
 			ov.state = overlayActive
 			ov.hasDiagSig = false
 			ov.lastDiagSig = overlayDiagSig{}
@@ -2690,6 +2748,7 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	if !forceAll && !hadSelfDirty && !hadSubDirty && effMask == 0 && ov.hasInheritedCtx {
 		return
 	}
+	p.styleTx.recordOverlayTextHost(n)
 	prevFlags := n.flags
 	childCtx := parentCtx
 	childCtx.interactionFlags = 0
@@ -3365,8 +3424,11 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 		children = overlayContentChildren(ovNode)
 	}
 	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, ovNode)
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
 	var panicVal any

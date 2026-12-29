@@ -497,11 +497,14 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 				imp == modPrefix+"/internal/themecalc"
 		}, "theme may only import stdlib, core, internal/themecalc and theme packages")
 	}
-	if top == "netimage" || top == "collections" {
-		selfBase := modPrefix + "/" + top
+	if top == "collections" {
+		selfBase := modPrefix + "/collections"
 		c.onlyAllowed(p, func(imp string) bool {
 			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, selfBase)
-		}, top+" may only import stdlib, core and "+top+" packages")
+		}, "collections may only import stdlib, core and collections packages")
+	}
+	if top == "netimage" {
+		c.checkNetimageRules(p)
 	}
 	if slices.Contains(layer3Pkgs, top) {
 		c.forbidImports(p, func(imp string) bool {
@@ -516,6 +519,30 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 
 	c.checkUpperPublicInternalImports(p, top)
 	c.checkNonCoreTestsD2Q5(p, isPrivateSubpackage(ip, top))
+}
+
+func isNetimageProdAllowed(imp string) bool {
+	return isStdlib(imp) ||
+		matchesTree(imp, modPrefix+"/core") ||
+		matchesTree(imp, modPrefix+"/netimage") ||
+		imp == "golang.org/x/image/webp" ||
+		imp == "golang.org/x/image/bmp" ||
+		imp == "golang.org/x/image/tiff"
+}
+
+func (c *ruleChecker) checkNetimageRules(p *pkgInfo) {
+	c.onlyAllowed(p, isNetimageProdAllowed,
+		"netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)")
+	for _, imp := range p.TestImports {
+		if !isNetimageProdAllowed(imp) && imp != modPrefix+"/internal/testexcl" {
+			c.add("netimage internal tests may only import stdlib, core, netimage, x/image/(webp|bmp|tiff) and internal/testexcl", p.ImportPath, imp)
+		}
+	}
+	for _, imp := range p.XTestImports {
+		if !isNetimageProdAllowed(imp) && !matchesTree(imp, modPrefix+"/dev") && imp != modPrefix+"/internal/testexcl" {
+			c.add("netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl", p.ImportPath, imp)
+		}
+	}
 }
 
 func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {

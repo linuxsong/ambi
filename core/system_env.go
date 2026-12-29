@@ -112,13 +112,15 @@ func constSystemPreferenceSources(app *App) SystemPreferenceSources {
 }
 
 type appSystemEnv struct {
-	sysPrefs         SystemPreferences
-	startupTextScale float32
-	motionPref       overrideMode
-	fkaPref          overrideMode
-	textScaleMin     float32
-	textScaleMax     float32
-	customTheme      bool
+	sysPrefs            SystemPreferences
+	sysMotionMode       platform.MotionMode
+	sysForcedMotionMode platform.MotionMode
+	startupTextScale    float32
+	motionPref          overrideMode
+	fkaPref             overrideMode
+	textScaleMin        float32
+	textScaleMax        float32
+	customTheme         bool
 
 	prefSources appPrefSources
 
@@ -341,6 +343,7 @@ func (a *App) clearPlatformBindingState(s *appSystemEnv) {
 	s.installedServices = 0
 	s.attachEpoch++
 	s.startupTextScale = defaultTextScale
+	s.sysForcedMotionMode = 0
 	a.actBindGen.Add(1)
 	a.clipboard.clearLast()
 	a.clipboard.watcherAttached = false
@@ -438,6 +441,13 @@ func (a *App) syncAttachTextLayoutInvalidation(env *appSystemEnv, prevLayoutScal
 	}
 }
 
+func (a *App) syncAttachMotionMode(env *appSystemEnv) {
+	if !a.isAlive() {
+		return
+	}
+	a.applyMotionMode(desiredMotionModeFromEnv(env), false)
+}
+
 func (a *App) finishSystemOutboxOnUnwindCollectPanic(env *appSystemEnv) any {
 	if !a.canAcceptWindow() {
 		return nil
@@ -477,8 +487,11 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 		invalPanic := callRecover(func() {
 			a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
 		})
+		motionPanic := callRecover(func() {
+			a.syncAttachMotionMode(env)
+		})
 		cleanupPanic := a.finishSystemOutboxOnUnwindCollectPanic(env)
-		if finalPanic := mergePanic(mergePanic(orig, invalPanic), cleanupPanic); finalPanic != nil {
+		if finalPanic := mergePanic(mergePanic(mergePanic(orig, invalPanic), motionPanic), cleanupPanic); finalPanic != nil {
 			panic(finalPanic)
 		}
 	}()
@@ -512,6 +525,7 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 		a.recordAppError(fmt.Errorf("core: platform rebind loop exceeded %d steps", maxAttachPlatformRebinds))
 	}
 	a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
+	a.syncAttachMotionMode(env)
 	if a.canAcceptWindow() {
 		a.wakeVisibleLiveWindows()
 	}
@@ -569,7 +583,11 @@ func (a *App) attachPlatformOnce(
 	if a.isAttachAborted(s, p) {
 		return
 	}
-	nextPrefs := readPlatformPreferences(p)
+	nextPrefs, nextMotionMode := readPlatformPreferencesAndMotion(p)
+	if a.isAttachAborted(s, p) {
+		return
+	}
+	nextForcedMode := readPlatformForcedMotionMode(p)
 	if a.isAttachAborted(s, p) {
 		return
 	}
@@ -586,12 +604,15 @@ func (a *App) attachPlatformOnce(
 	prevEffLangs := a.effectiveLocale().Languages
 	s.startupTextScale = nextBaseline
 	s.sysPrefs = nextPrefs
+	s.sysMotionMode = nextMotionMode
+	s.sysForcedMotionMode = nextForcedMode
 	s.prefsSeeded = true
 	s.sysLocale = normalizeLocale(nextLocale)
 	s.localeSeeded = true
 
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(s)
+		a.applyMotionMode(desiredMotionModeFromEnv(s), false)
 		if !s.customTheme {
 			a.syncDefaultThemeInBatch(nextPrefs)
 		}

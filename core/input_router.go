@@ -515,7 +515,7 @@ func (r *inputRouter) syncInteractionFlags(id NodeID) bool {
 func (r *inputRouter) markInteractionScopeOrStyleDirty(t *treeStore, n *RenderNode, added bool, clearedMask nodeFlags) bool {
 	isScope := n.flags&flagInteractionScope != 0
 	needWake := false
-	if added && nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
+	if added && nodeEligibleForPointer(t, n) && n.hasInteractiveStates() {
 		t.markDirty(n, dirtyStyle)
 	}
 	if clearedMask != 0 && n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&clearedMask != 0 {
@@ -2553,7 +2553,11 @@ func (r *inputRouter) invokeNodePointer(t *treeStore, n *RenderNode, ev PointerE
 	ev.Target = n.id
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, ev.Position); ok {
+			ev.LocalPosition = local
+		} else {
+			ev.LocalPosition = Point{}
+		}
 	} else {
 		ev.TargetSize = Size{}
 		ev.LocalPosition = Point{}
@@ -3473,12 +3477,24 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 	if !ok {
 		return false
 	}
+	hitPt := ev.Position
+	if geom.localLogical {
+		var okMap bool
+		hitPt, okMap = windowToNodeHitPoint(t, n, ev.Position)
+		if !okMap {
+			return false
+		}
+	}
 	sc := n.scrollCold()
-	inThumb := pointInScrollbarThumbBand(target.axis, geom.winHitRect, geom.winThumbRect, ev.Position)
+	inThumb := pointInScrollbarThumbBand(target.axis, geom.winHitRect, geom.winThumbRect, hitPt)
 	if inThumb {
-		ptrAxis, startOff := ev.Position.Y, sc.offset.Y
+		startLocal, okStart := windowToNodeHitPoint(t, n, ev.Position)
+		if !okStart {
+			return false
+		}
+		ptrAxis, startOff := startLocal.Y, sc.offset.Y
 		if target.axis == scrollbarHorizontal {
-			ptrAxis, startOff = ev.Position.X, sc.offset.X
+			ptrAxis, startOff = startLocal.X, sc.offset.X
 		}
 		r.win.scroll.drag = scrollbarDragState{
 			mode:             scrollbarDragThumb,
@@ -3500,14 +3516,14 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 		next := sc.offset
 		if target.axis == scrollbarHorizontal {
 			pageStep := max(float32(1), sc.viewport.Width*keyScrollPageRatio)
-			if ev.Position.X < geom.winThumbRect.X {
+			if hitPt.X < geom.winThumbRect.X {
 				next.X = clampScrollAxis(sc.offset.X-pageStep, sc.min.X, sc.max.X)
 			} else {
 				next.X = clampScrollAxis(sc.offset.X+pageStep, sc.min.X, sc.max.X)
 			}
 		} else {
 			pageStep := max(float32(1), sc.viewport.Height*keyScrollPageRatio)
-			if ev.Position.Y < geom.winThumbRect.Y {
+			if hitPt.Y < geom.winThumbRect.Y {
 				next.Y = clampScrollAxis(sc.offset.Y-pageStep, sc.min.Y, sc.max.Y)
 			} else {
 				next.Y = clampScrollAxis(sc.offset.Y+pageStep, sc.min.Y, sc.max.Y)
@@ -3537,13 +3553,18 @@ func (r *inputRouter) handleScrollbarDragMove(ev PointerEvent) {
 		r.cancelActiveScrollbarDrag(t)
 		return
 	}
+	curLocal, ok := windowToNodeHitPoint(t, n, ev.Position)
+	if !ok {
+		r.cancelActiveScrollbarDrag(t)
+		return
+	}
 	sc := n.scrollCold()
 	next := sc.offset
 	if drag.target.axis == scrollbarHorizontal {
-		deltaPx := ev.Position.X - drag.startPointerAxis
+		deltaPx := curLocal.X - drag.startPointerAxis
 		next.X = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.X-sc.min.X)/geom.trackSpan, sc.min.X, sc.max.X)
 	} else {
-		deltaPx := ev.Position.Y - drag.startPointerAxis
+		deltaPx := curLocal.Y - drag.startPointerAxis
 		next.Y = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.Y-sc.min.Y)/geom.trackSpan, sc.min.Y, sc.max.Y)
 	}
 	r.commitDirectScrollOffset(t, n, sc, next)

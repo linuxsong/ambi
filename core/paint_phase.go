@@ -64,12 +64,14 @@ type framePipeline struct {
 	pendingCheckPanic       *pendingCheckPanic
 	pendingCanvasSubLog     []*nodeSubscriber
 	pendingCanvasAnimLog    []NodeID
+	pendingCanvasDelayLog   []canvasDelayEntry
 	pendingDrawnCanvasLog   []NodeID
 	drawnCanvasIDs          map[NodeID]struct{}
 	nextDrawnCanvasIDs      map[NodeID]struct{}
 	pendingCanvasRecordings []pendingCanvasRec
 	committedCanvasTape     map[string]*canvasSceneRecording
 	verifyCanvasAnimIDs     map[NodeID]struct{}
+	verifyCanvasDelayWakes  map[NodeID]time.Time
 	canvasPaintTxActive     bool
 	counters                corebridge.FrameCounters
 	paintRC                 paintReadCtx
@@ -90,10 +92,16 @@ type framePipeline struct {
 	lastScale               float32
 	lastPaintedSelSig       uint64
 	selScopeCache           selScopeCacheEntry
+	paintPhys               physEffectState
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
+	pendingBindingsSync     bool
 	frameRecoveryRounds     uint8
+	publishScratch          framePublishScratch
+	styleTx                 styleFrameTx
+	overlayTx               overlayPublishTx
+	beforePublishStepHook   func(int)
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -162,7 +170,10 @@ func (p *framePipeline) needsAnimationFrame() bool {
 }
 
 func (p *framePipeline) prepareAnimationConsumersForFrame() {
-	if p.verifyOnly || !p.tree.canTrackAnim() || !p.tree.anim.hasAnyConsumers() {
+	if !p.verifyOnly {
+		p.tree.flushDueDelayWakes(p.now, true)
+	}
+	if p.verifyOnly || !p.tree.isLiveAnimTree() || !p.tree.anim.hasAnyConsumers() {
 		return
 	}
 	if !p.hasCommittedFrame || !p.now.Equal(p.lastFrameNow) {
@@ -262,6 +273,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushStaleCanvasImagesAfterOracle()
 		}()
 	}
+	p.prepareAnimationConsumersForFrame()
 	var preTree *treeStore
 	var oracle *frameOracleRun
 	verify := p.shouldVerifyIncremental()
@@ -271,8 +283,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	p.prepareAnimationConsumersForFrame()
-	presentCommitted := false
+	normalReturn := false
 	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
@@ -287,12 +298,14 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseDir:       dir,
 	}
 	defer func() {
-		if !presentCommitted {
-			p.cleanupFrameUnwind(&presentSt)
+		if !normalReturn {
+			p.unwindPresentFailure(&presentSt)
 		} else if !hiddenDismissEnqueued {
 			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
+	p.beginStyleAnimTx()
+	p.beginOverlayPublishTx()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -324,12 +337,21 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.phase1Ran = true
 		presentSt.hadPhase1 = true
 	}
-	root = p.runPresentStagesWithRestart(&presentSt)
-	presentCommitted = true
-	if p.tree.ids.dirty {
-		p.tree.rebuildIDIndex()
+	root = p.runPresentStagesStaged(&presentSt)
+	p.beforePublishStep(1)
+	p.stageFinalFrameBindings(root, &presentSt)
+	activeIDs := p.tree.stageIDIndexRebuild(&p.publishScratch.idScratch)
+	p.beforePublishStep(2)
+	activeRefs := p.tree.refs
+	if p.publishScratch.refsReady {
+		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.runSemanticsExportPhaseWithSelection(root, width, height, false, presentSt.resolvedTextSel)
+	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
+	p.beforePublishStep(3)
+	p.beforePublishStep(4)
+	// --- PONR ---
+	p.commitFramePublish(root, &presentSt, true)
+	normalReturn = true
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {
@@ -339,8 +361,15 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
-		if p.tree.canTrackAnim() {
+		if p.win != nil {
+			p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
+		}
+		p.flushPostFrameReconcileDirty()
+		if p.tree.isLiveAnimTree() {
 			p.tree.reconcileAnimatingState(root)
+			if p.win != nil {
+				p.win.syncDelayWakeTimer()
+			}
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
@@ -349,7 +378,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly && p.win != nil {
 		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
 		p.win.input.retireOnCommit(root)
-		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true
@@ -394,13 +422,39 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	completed = true
 }
 
-func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
-	p.clearEmptyCanvasState()
-	if p.tree.canTrackAnim() {
-		p.tree.anim.reset()
+func viewportPhysPixels(dim, scale float32) int {
+	v := math.Round(float64(dim) * float64(scale))
+	if math.IsNaN(v) || v <= 0 {
+		return 0
 	}
-	p.tree.nodeErrors = p.tree.nodeErrors[:0]
-	p.tree.clearOverlays()
+	const maxPhysDim = float64(math.MaxInt32)
+	if v >= maxPhysDim {
+		return math.MaxInt32
+	}
+	return int(v)
+}
+
+func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
+	clearColor := toSceneColor(th.Background.Resolve(th))
+	needClear := p.render.hasPresented ||
+		p.render.visualStale ||
+		width != p.lastWidth ||
+		height != p.lastHeight ||
+		scale != p.lastScale ||
+		p.render.presentedScene().Clear != clearColor
+	if !needClear {
+		return false
+	}
+	physW := viewportPhysPixels(width, scale)
+	physH := viewportPhysPixels(height, scale)
+	sc := p.render.workBuffer()
+	sc.Reset(physW, physH, clearColor)
+	p.render.workScrollbarSnap().reset()
+	sc.SetTransform(scene.Transform{Scale: scale})
+	return true
+}
+
+func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale float32) {
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||
@@ -411,12 +465,6 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	if !needClear {
 		return
 	}
-	physW := int(math.Round(float64(width) * float64(scale)))
-	physH := int(math.Round(float64(height) * float64(scale)))
-	sc := p.render.workBuffer()
-	sc.Reset(physW, physH, clearColor)
-	p.render.workScrollbarSnap().reset()
-	sc.SetTransform(scene.Transform{Scale: scale})
 	p.render.swap()
 	if !p.verifyOnly {
 		p.scrollbar.lastPaintNow = p.now
@@ -430,10 +478,23 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
 }
 
+func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	p.clearEmptyCanvasState()
+	if p.tree.canRecordAnimState() {
+		p.tree.anim.reset()
+	}
+	p.tree.nodeErrors = p.tree.nodeErrors[:0]
+	p.tree.clearOverlays()
+	if p.stageEmptyFrameClear(th, width, height, scale) {
+		p.publishEmptyFrameClear(th, width, height, scale)
+	}
+}
+
 type paintCanvasTxMark struct {
 	subLogLen             int
 	imageLogLen           int
 	animLogLen            int
+	delayLogLen           int
 	drawnLogLen           int
 	recLogLen             int
 	sbCommitLogLen        int
@@ -446,6 +507,8 @@ type paintCanvasTxMark struct {
 	sbPaintSeq            uint32
 	sbUnionHit            Rect
 	sbScrollShiftStackLen int
+	sbCurXF               scrollbarAffine2D
+	sbEffectDepth         int
 	sbRecordSnap          bool
 }
 
@@ -453,6 +516,7 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	clear(p.pendingCanvasSubLog)
 	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
 	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 	p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:0]
 	clear(p.pendingCanvasRecordings)
 	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
@@ -460,6 +524,8 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	p.scrollbar.commitLog = p.scrollbar.commitLog[:0]
 	p.scrollbar.animLog = p.scrollbar.animLog[:0]
 	p.scrollbar.trackedLog = p.scrollbar.trackedLog[:0]
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
 	p.scrollbar.recordSnap = false
@@ -478,6 +544,7 @@ func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
 		subLogLen:             len(p.pendingCanvasSubLog),
 		imageLogLen:           p.canvasImages.mark(),
 		animLogLen:            len(p.pendingCanvasAnimLog),
+		delayLogLen:           len(p.pendingCanvasDelayLog),
 		drawnLogLen:           len(p.pendingDrawnCanvasLog),
 		recLogLen:             len(p.pendingCanvasRecordings),
 		sbCommitLogLen:        len(p.scrollbar.commitLog),
@@ -490,6 +557,8 @@ func (p *framePipeline) markCanvasPaintTx() paintCanvasTxMark {
 		sbPaintSeq:            snap.paintSeq,
 		sbUnionHit:            snap.unionHit,
 		sbScrollShiftStackLen: len(p.scrollbar.scrollShiftStack),
+		sbCurXF:               p.scrollbar.curXF,
+		sbEffectDepth:         p.scrollbar.effectDepth,
 		sbRecordSnap:          p.scrollbar.recordSnap,
 	}
 }
@@ -509,6 +578,9 @@ func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
 	}
 	if m.animLogLen < len(p.pendingCanvasAnimLog) {
 		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:m.animLogLen]
+	}
+	if m.delayLogLen < len(p.pendingCanvasDelayLog) {
+		p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:m.delayLogLen]
 	}
 	if m.drawnLogLen < len(p.pendingDrawnCanvasLog) {
 		p.pendingDrawnCanvasLog = p.pendingDrawnCanvasLog[:m.drawnLogLen]
@@ -541,15 +613,10 @@ func (p *framePipeline) rollbackCanvasPaintTx() {
 	}
 }
 
-func (p *framePipeline) commitCanvasPaintTx() {
-	p.commitScrollbarPaintTx()
-	if p.verifyOnly {
-		if len(p.pendingCanvasAnimLog) == 0 {
-			if len(p.verifyCanvasAnimIDs) > 0 {
-				clear(p.verifyCanvasAnimIDs)
-			}
-			return
-		}
+func (p *framePipeline) commitVerifyCanvasPaintTx() {
+	if len(p.pendingCanvasAnimLog) == 0 {
+		clear(p.verifyCanvasAnimIDs)
+	} else {
 		if p.verifyCanvasAnimIDs == nil {
 			p.verifyCanvasAnimIDs = make(map[NodeID]struct{}, len(p.pendingCanvasAnimLog))
 		} else {
@@ -558,7 +625,30 @@ func (p *framePipeline) commitCanvasPaintTx() {
 		for _, id := range p.pendingCanvasAnimLog {
 			p.verifyCanvasAnimIDs[id] = struct{}{}
 		}
-		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	}
+	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+
+	if len(p.pendingCanvasDelayLog) == 0 {
+		clear(p.verifyCanvasDelayWakes)
+	} else {
+		if p.verifyCanvasDelayWakes == nil {
+			p.verifyCanvasDelayWakes = make(map[NodeID]time.Time, len(p.pendingCanvasDelayLog))
+		} else {
+			clear(p.verifyCanvasDelayWakes)
+		}
+		for _, e := range p.pendingCanvasDelayLog {
+			if e.id != 0 && !e.at.IsZero() {
+				p.verifyCanvasDelayWakes[e.id] = minNonZeroTime(p.verifyCanvasDelayWakes[e.id], e.at)
+			}
+		}
+	}
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
+}
+
+func (p *framePipeline) commitCanvasPaintTx() {
+	p.commitScrollbarPaintTx()
+	if p.verifyOnly {
+		p.commitVerifyCanvasPaintTx()
 		return
 	}
 	for _, sub := range p.pendingCanvasSubLog {
@@ -570,10 +660,12 @@ func (p *framePipeline) commitCanvasPaintTx() {
 	p.pendingCanvasSubLog = p.pendingCanvasSubLog[:0]
 
 	p.canvasImages.commit(p.win)
-	if p.tree != nil && p.tree.canTrackAnim() {
+	if p.tree != nil && p.tree.isLiveAnimTree() {
 		p.tree.anim.replaceCanvasMoving(p.pendingCanvasAnimLog)
+		p.tree.anim.replaceCanvasDelayWakes(p.pendingCanvasDelayLog)
 	}
 	p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+	p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 	p.commitDrawnCanvasSubs()
 
 	if p.verifyIncremental {
@@ -637,7 +729,9 @@ func (p *framePipeline) clearEmptyCanvasState() {
 	p.pendingCheckPanic = nil
 	if p.verifyOnly {
 		clear(p.verifyCanvasAnimIDs)
+		clear(p.verifyCanvasDelayWakes)
 		p.pendingCanvasAnimLog = p.pendingCanvasAnimLog[:0]
+		p.pendingCanvasDelayLog = p.pendingCanvasDelayLog[:0]
 		return
 	}
 	p.rollbackCanvasPaintTx()
@@ -647,8 +741,9 @@ func (p *framePipeline) clearEmptyCanvasState() {
 				n.cold.canvas.sub.clearDeps()
 			}
 		}
-		if p.tree.canTrackAnim() {
+		if p.tree.isLiveAnimTree() {
 			p.tree.anim.replaceCanvasMoving(nil)
+			p.tree.anim.replaceCanvasDelayWakes(nil)
 		}
 	}
 	clear(p.drawnCanvasIDs)
@@ -706,8 +801,9 @@ func (p *framePipeline) runCanvasCheckOnlyPreScan(root *RenderNode, viewport Rec
 }
 
 func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect, scale float32) bool {
+	initPhys := newPhysEffectState(viewport, scale)
 	if root != nil && root.dirty&subDirtyCanvasCheck != 0 {
-		if p.walkCanvasCheckSubtree(root, 1, viewport, scale) {
+		if p.walkCanvasCheckSubtree(root, 1, viewport, scale, initPhys) {
 			return true
 		}
 	}
@@ -721,7 +817,7 @@ func (p *framePipeline) resolveCanvasCheckSubsTx(root *RenderNode, viewport Rect
 			continue
 		}
 		for _, ch := range ovNode.children {
-			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale) {
+			if p.walkCanvasCheckSubtree(ch, 1, viewport, scale, initPhys) {
 				return true
 			}
 		}
@@ -761,13 +857,13 @@ func (p *framePipeline) childViewportForCanvasCheck(n *RenderNode, viewport Rect
 	return childViewport, false
 }
 
-func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32) bool {
+func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity float32, viewport Rect, scale float32, phys physEffectState) bool {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() || n.dirty&subDirtyCanvasCheck == 0 {
 		return false
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale) {
+			if p.walkCanvasCheckSubtree(ch, parentOpacity, viewport, scale, phys) {
 				return true
 			}
 		}
@@ -780,18 +876,31 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
 		return false
 	}
+	localViewport := viewport
+	es, er, effActive := nodeVisualEffect(n)
+	nextPhys, _, ok := phys.stepNode(n, p.paintWantScaleLayer(n))
+	if !ok || (effActive && n.inkBounds.Empty()) {
+		return false
+	}
+	if effActive {
+		localViewport = unmapRectByEffect(n, es, er, viewport)
+	}
 	if n.kind == kindCanvas {
 		return p.checkSingleCanvasSub(n)
 	}
 	if len(n.children) == 0 {
 		return false
 	}
-	childViewport, skipChildren := p.childViewportForCanvasCheck(n, viewport, scale)
+	childViewport, skipChildren := p.childViewportForCanvasCheck(n, localViewport, scale)
 	if skipChildren {
 		return false
 	}
+	childPhys, ok := nextPhys.stepScroll(n)
+	if !ok {
+		return false
+	}
 	for _, ch := range n.children {
-		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
+		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, childPhys) {
 			return true
 		}
 	}
@@ -880,8 +989,8 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 			return false
 		}
 	}
-	physW := int(math.Round(float64(width) * float64(scale)))
-	physH := int(math.Round(float64(height) * float64(scale)))
+	physW := viewportPhysPixels(width, scale)
+	physH := viewportPhysPixels(height, scale)
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)
@@ -924,8 +1033,11 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
 	}
 	p.scrollbar.recordSnap = activeModalNode(p.tree) == nil
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
 	scrimHostID := topScrimHostID(p.tree)
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(p.tree)
@@ -945,13 +1057,15 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	if escapeCloseBtn != nil {
 		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
 	}
+	if tx != nil {
+		tx.publishStage = publishStagePaintStaged
+		swapped = true
+		return false
+	}
 	p.render.swap()
 	if !p.verifyOnly {
 		p.scrollbar.lastPaintNow = p.now
 		p.scrollbar.hasLastPaintNow = true
-		if tx != nil && tx.resolvedTextSel != nil {
-			p.lastPaintedSelSig = tx.resolvedTextSel.paintSig
-		}
 	}
 	p.commitCanvasPaintTx()
 	p.render.hasPresented = true
@@ -998,8 +1112,11 @@ func (p *framePipeline) paintFaultEscapeCloseChromeTx(
 		escTheme = baseTheme
 	}
 	p.scrollbar.recordSnap = !nodeBlockedByOverlay(p.tree, escapeModal)
+	p.scrollbar.curXF = identityScrollbarAffine2D()
+	p.scrollbar.effectDepth = 0
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:0]
 	p.scrollbar.clipStack = p.scrollbar.clipStack[:0]
+	p.paintPhys = newPhysEffectState(viewport, scale)
 	m := sc.Mark()
 	txMark := p.markCanvasPaintTx()
 	done := false
@@ -1052,17 +1169,53 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.paintTextLinkFocusRings(sc, n, nodeTheme)
 		return
 	}
+	es, er, effActive := nodeVisualEffect(n)
+	prevPhys := p.paintPhys
+	nextPhys, usedLayer, okPhys := prevPhys.stepNode(n, p.paintWantScaleLayer(n))
+	if !okPhys || (effActive && n.inkBounds.Empty()) {
+		return
+	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
+	needEffectLayer := usedLayer
+	var prevXF, staticXF scene.Transform
+	useStaticScale := effActive && !usedLayer
+	if useStaticScale {
+		prevXF = sc.Transform()
+		staticXF = prevXF.ScaleAbout(es, toScenePoint(effectOriginPoint(n)))
+	}
+	prevCurXF := p.scrollbar.curXF
+	prevEffectDepth := p.scrollbar.effectDepth
+	if effActive {
+		p.scrollbar.curXF = prevCurXF.concatEffect(effectOriginPoint(n), es, er)
+		p.scrollbar.effectDepth = prevEffectDepth + 1
+	}
 	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
 	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
 	if enteredPrivate {
 		sc.BeginPrivate()
 	}
+	localViewport := viewport
+	if effActive {
+		localViewport = unmapRectByEffect(n, es, er, viewport)
+	}
 	pushedLayer := false
-	if n.opacity < 1 {
+	if needEffectLayer {
+		sc.PushLayer(scene.Layer{
+			Opacity:  n.opacity,
+			Scale:    es,
+			Rotation: er,
+			Origin:   toScenePoint(effectOriginPoint(n)),
+		})
+		pushedLayer = true
+	} else if n.opacity < 1 {
 		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
 		// around drawn ink including overflowing shadows and clipped content.
 		sc.PushLayer(scene.Layer{Opacity: n.opacity, Scale: 1})
 		pushedLayer = true
+	}
+	if useStaticScale {
+		sc.SetTransform(staticXF)
 	}
 	if p.tree.beforePaintNode != nil {
 		p.tree.beforePaintNode(sc, n)
@@ -1076,13 +1229,13 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	}
 	p.recordVisualNodeOccluder(n, radii)
 	if n.kind == kindCanvas {
-		p.paintCanvasNode(sc, n, nodeTheme, viewport, scale)
+		p.paintCanvasNode(sc, n, nodeTheme, localViewport, scale)
 		if isPrivate && canvasWouldPaint(n) {
 			sc.AddPrivateMask(toSceneRect(n.bounds))
 		}
 	}
 	pushedClip := false
-	childViewport := viewport
+	childViewport := localViewport
 	skipChildren := false
 	if n.flags&flagClips != 0 {
 		inner := paddingBoxRect(n.bounds, borderW)
@@ -1096,8 +1249,8 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.pushPresentedClipForNode(n, borderW, radii)
 		pushedClip = true
 		visInner := inner
-		if !viewport.Empty() {
-			visInner = inner.Intersect(viewport)
+		if !localViewport.Empty() {
+			visInner = inner.Intersect(localViewport)
 		}
 		if visInner.Empty() {
 			skipChildren = true
@@ -1140,11 +1293,18 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 			sc.AddPrivateRoundedMask(ringBounds, ringRadii)
 		}
 	}
+	if useStaticScale {
+		sc.SetTransform(prevXF)
+	}
 	if pushedLayer {
 		sc.PopLayer()
 	}
 	if enteredPrivate {
 		sc.EndPrivate()
+	}
+	if effActive {
+		p.scrollbar.curXF = prevCurXF
+		p.scrollbar.effectDepth = prevEffectDepth
 	}
 }
 
@@ -1159,18 +1319,30 @@ func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, node
 		}
 		return
 	}
+	prevPhys := p.paintPhys
+	nextPhys, ok := prevPhys.stepScroll(n)
+	if !ok {
+		return
+	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
 	prevShiftLen := len(p.scrollbar.scrollShiftStack)
-	p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
-	defer p.restoreScrollShiftLen(prevShiftLen)
+	prevCurXF := p.scrollbar.curXF
+	sh := scCold.presentedScrollShift(scale)
+	p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, sh)
+	p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
+	defer p.restoreScrollbarScrollState(prevShiftLen, prevCurXF)
 	snapX, snapY := scCold.snappedPhysicalShift(scale)
-	prevXF := sc.Transform()
 	if snapX != 0 || snapY != 0 {
-		nextXF := prevXF
-		nextXF.X -= snapX
-		nextXF.Y -= snapY
+		normScale := normalizeScale(scale)
+		inv := 1 / normScale
+		prevXF := sc.Transform()
+		nextXF, ok := stepSceneScrollTransform(prevXF, snapX, snapY, normScale)
+		if !ok {
+			return
+		}
 		sc.SetTransform(nextXF)
 		defer sc.SetTransform(prevXF)
-		inv := 1 / normalizeScale(scale)
 		childViewport = Rect{
 			X:      childViewport.X + snapX*inv - inv,
 			Y:      childViewport.Y + snapY*inv - inv,
@@ -1325,7 +1497,7 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	}()
 	if pushClip {
 		sc.PushClip(toSceneRect(clipRect))
-		p.pushPresentedRectClip(shiftLocalRectByAncestors(clipRect, p.scrollbar.scrollShiftStack))
+		p.pushPresentedRectClip(clipRect)
 	}
 	p.paintBoundaryChildrenTx(sc, n, th, parentOpacity, clip, scale, tx, false)
 	if pushClip {
@@ -1489,7 +1661,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 			if sc := cur.scrollCold(); sc != nil {
 				sc.invalidateContentCache()
 			}
-			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeChildClip(cur, cur.clipRect))
+			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeEffectiveChildClip(cur, cur.clipRect))
 		}
 		p.aggregateNodeSummary(ov, nodeEffectiveTheme(ov, appTheme), ov.clipRect)
 	}

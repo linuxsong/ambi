@@ -5,6 +5,7 @@ package win32
 import (
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -1025,26 +1026,22 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 	p.flushAccessibility()
 
-	// Pure focus switch ed -> srch must NOT re-query unrelated field cb-ed.
+	// 9. Local invalidation (Invalidate and window blur/focus) targets only the
+	// affected text field without querying unrelated unfocused cb-ed, and blur
+	// flips GetCaretRange().isActive to 0.
 	h.unfocCalls = nil
 	h.textCalls = nil
-	h.focusID = "srch"
-	h.textByID["srch"] = platform.AccessibleText{
-		ID: "srch", Text: "FindMe", Anchor: 0, Caret: 2,
-		Lines: []platform.TextLine{makeStage3BPlainLine("FindMe", 10, 70, 60, 20, false)},
-	}
-	w.SetAccessibility(makeStage3BRoot("srch", true))
+	b.Invalidate()
 	p.flushAccessibility()
-	for _, id := range h.unfocCalls {
-		if id == "cb-ed" {
-			t.Fatalf("pure focus switch ed->srch unexpectedly queried unrelated cb-ed: %v", h.unfocCalls)
-		}
+	if !slices.Contains(h.textCalls, "ed") {
+		t.Fatalf("Invalidate did not query focused ed: textCalls=%v", h.textCalls)
 	}
-	h.focusID = "ed"
-	w.SetAccessibility(makeStage3BRoot("ed", true))
-	p.flushAccessibility()
+	if slices.Contains(h.unfocCalls, "cb-ed") {
+		t.Fatalf("Invalidate unexpectedly queried unrelated cb-ed: unfocCalls=%v", h.unfocCalls)
+	}
 
-	// 9. syncUIAFocusState on blur marks text dirty and switches active text field to unfocused.
+	h.unfocCalls = nil
+	h.textCalls = nil
 	w.ime.focused = false
 	w.ax.focusChanged = true
 	w.syncUIAFocusState()
@@ -1052,16 +1049,37 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatal("blur syncUIAFocusState did not mark text dirty")
 	}
 	p.flushAccessibility()
+	if !slices.Contains(h.unfocCalls, "ed") {
+		t.Fatalf("blur did not re-query ed via UnfocusedTextLines: unfocCalls=%v", h.unfocCalls)
+	}
+	if slices.Contains(h.unfocCalls, "cb-ed") {
+		t.Fatalf("blur unexpectedly queried unrelated cb-ed: unfocCalls=%v", h.unfocCalls)
+	}
 	var afterBlurActive int32
 	var afterBlurR uintptr
 	if hr := edTextObj.call(uiaProvTextGetCaretRange, uintptr(unsafe.Pointer(&afterBlurActive)), uintptr(unsafe.Pointer(&afterBlurR))); hr != 0 || afterBlurActive != 0 {
 		t.Fatalf("after blur GetCaretRange hr=%#x active=%d, want S_OK/0", hr, afterBlurActive)
 	}
 	uiaRangeReleaseBase(afterBlurR)
+
+	h.unfocCalls = nil
+	h.textCalls = nil
 	w.ime.focused = true
 	w.ax.focusChanged = true
 	w.syncUIAFocusState()
 	p.flushAccessibility()
+	if !slices.Contains(h.textCalls, "ed") {
+		t.Fatalf("refocus did not re-query ed via TextLines: textCalls=%v", h.textCalls)
+	}
+	if slices.Contains(h.unfocCalls, "cb-ed") {
+		t.Fatalf("refocus unexpectedly queried unrelated cb-ed: unfocCalls=%v", h.unfocCalls)
+	}
+	var afterFocusActive int32
+	var afterFocusR uintptr
+	if hr := edTextObj.call(uiaProvTextGetCaretRange, uintptr(unsafe.Pointer(&afterFocusActive)), uintptr(unsafe.Pointer(&afterFocusR))); hr != 0 || afterFocusActive == 0 {
+		t.Fatalf("after refocus GetCaretRange hr=%#x active=%d, want S_OK/1", hr, afterFocusActive)
+	}
+	uiaRangeReleaseBase(afterFocusR)
 
 	// 10. Secure false -> true transition immediately clears plaintext inside applyStagedRoot.
 	w.SetAccessibility(makeStage3BRoot("ed", false))
@@ -1612,5 +1630,374 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 	defer uiaRangeReleaseBase(ntDoc)
 	if hr := comObject(ntDoc).call(uiaProvRangeSelect); hr != uiaEInvalidOperation {
 		t.Fatalf("Select(no AXTextTargetHandler) hr=%#x, want UIA_E_INVALIDOPERATION", hr)
+	}
+}
+
+type stage3BNoUnfocHandler struct {
+	recorder
+	textByID map[string]platform.AccessibleText
+	focusID  string
+	docText  string
+}
+
+func (h *stage3BNoUnfocHandler) TextLines(id string) (platform.AccessibleText, bool) {
+	at, ok := h.textByID[id]
+	return at, ok
+}
+
+func (h *stage3BNoUnfocHandler) AXTextTarget(id string) bool {
+	return id == h.focusID
+}
+
+func (h *stage3BNoUnfocHandler) TextInputFocused(id string) bool {
+	return id == h.focusID
+}
+
+func (h *stage3BNoUnfocHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{Text: h.docText, MarkStart: -1, MarkEnd: -1}, true
+}
+
+func (h *stage3BNoUnfocHandler) SelectText(int, int) {}
+
+func TestWin32UIAStage3BR2Regressions(t *testing.T) {
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	prevListen := uiaClientsListening
+	uiaClientsListening = func() bool { return true }
+	t.Cleanup(func() { uiaClientsListening = prevListen })
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	h := newStage3BTextHandler()
+	h.unfocusedByID["pw"] = platform.UnfocusedText{MaskedLength: 6}
+	srcV1 := &platform.TextLineSource{
+		Count: 1,
+		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 70, 60, 20, false) },
+	}
+	srcV2 := &platform.TextLineSource{
+		Count: 1,
+		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 90, 60, 20, false) },
+	}
+	h.unfocusedByID["plain"] = platform.UnfocusedText{Text: "Static", Source: srcV1}
+	h.textByID["foc-pw"] = platform.AccessibleText{
+		ID: "foc-pw", Text: "secret", Anchor: 0, Caret: 2,
+		Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 110, 60, 20, false)},
+	}
+	h.textByID["replan-ed"] = platform.AccessibleText{
+		ID: "replan-ed", Text: "aX中!", Anchor: 0, Caret: 1,
+		Lines: []platform.TextLine{makeStage3BPlainLine("aX中!", 10, 150, 40, 20, false)},
+	}
+	h.docText = "aX中!"
+
+	p, w, stop := newUIATestWindow(t, platform.WindowOptions{
+		Title: "Stage3B R2", Width: 640, Height: 480,
+	}, h)
+	installSkipDisconnectAllGuard(t, p)
+	defer func() {
+		stop()
+		uiaDrainPools(t)
+		uiaAssertPoolsEmpty(t)
+	}()
+
+	w.hidden = false
+	w.ime.focused = true
+	w.syncAccessibilityFocus()
+
+	buildRoot := func(focusID string, replanDisabled bool) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 640, H: 480, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "btn", Role: "button", Label: "Btn", Actions: []string{"press", "focus"}, Focused: focusID == "btn", X: 10, Y: 10, W: 80, H: 24, Checked: -1},
+				{ID: "pw", Role: "textfield", Label: "UnfocPW", Secure: true, Value: "ignored", Actions: []string{"set_value", "focus"}, Focused: focusID == "pw", X: 10, Y: 40, W: 200, H: 24, Checked: -1},
+				{ID: "plain", Role: "textfield", Label: "UnfocPlain", Value: "Static", Actions: []string{"set_value", "focus"}, Focused: focusID == "plain", X: 10, Y: 70, W: 200, H: 45, Checked: -1},
+				{ID: "foc-pw", Role: "textfield", Label: "FocPW", Secure: true, Value: "ignored", Actions: []string{"set_value", "focus"}, Focused: focusID == "foc-pw", X: 10, Y: 110, W: 200, H: 24, Checked: -1},
+				{ID: "replan-ed", Role: "textfield", Label: "Replan", Value: "aX中!", Disabled: replanDisabled, Actions: []string{"set_value", "focus"}, Focused: focusID == "replan-ed", X: 10, Y: 150, W: 200, H: 24, Checked: -1},
+			},
+		}
+	}
+	w.SetAccessibility(buildRoot("btn", false))
+	if err := triggerRealWMGetObject(w.hwnd); err != nil {
+		t.Fatalf("WM_GETOBJECT: %v", err)
+	}
+	p.flushAccessibility()
+	b := w.ax.adapter.(*uiaBridge)
+
+	docTextOf := func(br *uiaBridge, id string) string {
+		t.Helper()
+		base, err := br.ensureCOM(br.tree.nodes[uiaNodeKey{id: id}])
+		if err != nil {
+			t.Fatalf("ensureCOM(%s): %v", id, err)
+		}
+		var r uintptr
+		if hr := uiaSlotCOM(base, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&r))); hr != 0 || r == 0 {
+			t.Fatalf("%s DocumentRange hr=%#x", id, hr)
+		}
+		defer uiaRangeReleaseBase(r)
+		return stage3BGetRangeText(t, r, -1)
+	}
+	hasEvent := func(br *uiaBridge, id string, evID int32) bool {
+		for _, ev := range br.eventQueue {
+			if ev.eventID == evID && ev.sender != nil && ev.sender.key.id == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1a. Unfocused Secure MaskedLength 6 -> 9 -> 0 on SetAccessibility must re-query and emit 20015.
+	if got := docTextOf(b, "pw"); got != strings.Repeat(uiaPasswordBullet, 6) {
+		t.Fatalf("initial unfocused pw = %q, want 6 bullets", got)
+	}
+	for _, wantLen := range []int{9, 0} {
+		h.unfocusedByID["pw"] = platform.UnfocusedText{MaskedLength: wantLen}
+		h.unfocCalls = nil
+		b.eventQueue = nil
+		w.SetAccessibility(buildRoot("btn", false))
+		w.syncAccessKitStagedState()
+		b.Update()
+		if !slices.Contains(h.unfocCalls, "pw") {
+			t.Fatalf("MaskedLength->%d did not query UnfocusedTextLines(pw): %v", wantLen, h.unfocCalls)
+		}
+		if !hasEvent(b, "pw", uiaEventIDTextChanged) {
+			t.Fatalf("MaskedLength->%d did not emit TextChanged(20015): %+v", wantLen, b.eventQueue)
+		}
+		if got := docTextOf(b, "pw"); got != strings.Repeat(uiaPasswordBullet, wantLen) {
+			t.Fatalf("MaskedLength->%d GetText = %q, want %d bullets", wantLen, got, wantLen)
+		}
+		w.flushUIAEvents(b)
+	}
+
+	// 1b. Unfocused plain field with unchanged AXNode.Value/bounds and changed line geometry Source.
+	h.unfocusedByID["plain"] = platform.UnfocusedText{Text: "Static", Source: srcV2}
+	h.unfocCalls = nil
+	w.SetAccessibility(buildRoot("btn", false))
+	p.flushAccessibility()
+	if !slices.Contains(h.unfocCalls, "plain") {
+		t.Fatalf("line-geom change did not query UnfocusedTextLines(plain): %v", h.unfocCalls)
+	}
+	plainBase, err := b.ensureCOM(b.tree.nodes[uiaNodeKey{id: "plain"}])
+	if err != nil {
+		t.Fatalf("ensureCOM(plain): %v", err)
+	}
+	var plainDoc, plainRectsSA uintptr
+	if hr := uiaSlotCOM(plainBase, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&plainDoc))); hr != 0 || plainDoc == 0 {
+		t.Fatalf("plain DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(plainDoc)
+	if hr := comObject(plainDoc).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&plainRectsSA))); hr != 0 || plainRectsSA == 0 {
+		t.Fatalf("plain GetBoundingRectangles hr=%#x", hr)
+	}
+	var origin point
+	call(procClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&origin)))
+	if vals, ok := readR8SafeArray(plainRectsSA, true); !ok || len(vals) != 4 || vals[1] != float64(origin.y)+90 {
+		t.Fatalf("plain updated rect = %v (ok=%v), want top=%d", vals, ok, origin.y+90)
+	}
+
+	// 1c. Focused Secure field updated via SetAccessibility without Invalidate().
+	h.focusID = "foc-pw"
+	w.SetAccessibility(buildRoot("foc-pw", false))
+	p.flushAccessibility()
+	if got := docTextOf(b, "foc-pw"); got != strings.Repeat(uiaPasswordBullet, 6) {
+		t.Fatalf("initial focused pw = %q, want 6 bullets", got)
+	}
+	h.textCalls = nil
+	h.textByID["foc-pw"] = platform.AccessibleText{
+		ID: "foc-pw", Text: "longer-pw", Anchor: 0, Caret: 3,
+		Lines: []platform.TextLine{makeStage3BPlainLine("longer-pw", 10, 110, 90, 20, false)},
+	}
+	w.SetAccessibility(buildRoot("foc-pw", false))
+	p.flushAccessibility()
+	if !slices.Contains(h.textCalls, "foc-pw") {
+		t.Fatalf("SetAccessibility without Invalidate did not query focused foc-pw: %v", h.textCalls)
+	}
+	if got := docTextOf(b, "foc-pw"); got != strings.Repeat(uiaPasswordBullet, 9) {
+		t.Fatalf("updated focused pw = %q, want 9 bullets", got)
+	}
+
+	// 2. selectRange() reentrancy: real PlanSelect replan with doc replacement + uiBusy check,
+	// then L3 (ELEMENTNOTENABLED) beating composing (INVALIDOPERATION).
+	h.focusID = "replan-ed"
+	w.SetAccessibility(buildRoot("replan-ed", false))
+	p.flushAccessibility()
+	replanBase, err := b.ensureCOM(b.tree.nodes[uiaNodeKey{id: "replan-ed"}])
+	if err != nil {
+		t.Fatalf("ensureCOM(replan-ed): %v", err)
+	}
+	var replanR uintptr
+	if hr := uiaSlotCOM(replanBase, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&replanR))); hr != 0 || replanR == 0 {
+		t.Fatalf("replan-ed DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(replanR)
+	var moved int32
+	if hr := comObject(replanR).call(uiaProvRangeMoveEndUnit, uintptr(uiaTextEndpointStart), uintptr(uiaTextUnitCharacter), 1, uintptr(unsafe.Pointer(&moved))); hr != 0 || moved != 1 {
+		t.Fatalf("replan move start hr=%#x moved=%d", hr, moved)
+	}
+	if hr := comObject(replanR).call(uiaProvRangeMoveEndUnit, uintptr(uiaTextEndpointEnd), uintptr(uiaTextUnitCharacter), ^uintptr(0), uintptr(unsafe.Pointer(&moved))); hr != 0 || moved != -1 {
+		t.Fatalf("replan move end hr=%#x moved=%d", hr, moved)
+	}
+
+	replanRID := b.tree.nodes[uiaNodeKey{id: "replan-ed"}].runtimeID
+	h.selectCalls = nil
+	h.textCalls = nil
+	replanFired := false
+	busyInCallback := false
+	h.onTextState = func() {
+		if replanFired {
+			return
+		}
+		replanFired = true
+		busyInCallback = p.uiBusy > 0
+		// Verify flushAccessibility cannot reenter while uiBusy > 0.
+		b.markFocusedTextDirty()
+		w.ax.updateNeeded = true
+		p.flushAccessibility()
+		if len(h.textCalls) != 0 {
+			t.Errorf("flushAccessibility reentered during TextState callback: %v", h.textCalls)
+		}
+		// Replace "aX中!" (UTF-16 [1,3] = bytes [1,5]) with "aé中!" (UTF-16 [1,3] = bytes [1,6])
+		// so the pre-callback plan's docHash and byte range are both stale.
+		h.docText = "aé中!"
+		newAt := platform.AccessibleText{
+			ID: "replan-ed", Text: "aé中!", Anchor: 0, Caret: 1,
+			Lines: []platform.TextLine{makeStage3BPlainLine("aé中!", 10, 150, 40, 20, false)},
+		}
+		h.textByID["replan-ed"] = newAt
+		b.text.store.SyncFocused(replanRID, newAt, b.textFieldMeta(b.tree.nodes[uiaNodeKey{id: "replan-ed"}]))
+		b.markFocusedTextDirty()
+	}
+	if hr := comObject(replanR).call(uiaProvRangeSelect); hr != 0 {
+		h.onTextState = nil
+		t.Fatalf("Select(replan doc replacement) hr=%#x", hr)
+	}
+	h.onTextState = nil
+	if !replanFired || !busyInCallback || p.uiBusy != 0 {
+		t.Fatalf("replan uiBusy invariant failed: fired=%v busyInCb=%v uiBusyAfter=%d", replanFired, busyInCallback, p.uiBusy)
+	}
+	p.runPosted()
+	if len(h.selectCalls) != 1 || h.selectCalls[0] != [2]int{1, 6} {
+		t.Fatalf("replan SelectText = %v, want [[1 6]] (new multibyte doc)", h.selectCalls)
+	}
+
+	// Reentrant disable + composing must return L3 UIA_E_ELEMENTNOTENABLED before L4 composing.
+	h.selectCalls = nil
+	disFired := false
+	h.onTextState = func() {
+		if disFired {
+			return
+		}
+		disFired = true
+		h.composing = true
+		disRoot := buildRoot("replan-ed", true)
+		b.setRootWithSeq(disRoot, b.stagedSeq+1)
+		b.applyStagedRoot(false, false)
+	}
+	if hr := comObject(replanR).call(uiaProvRangeSelect); hr != hrUIAElementNotEnabled {
+		h.onTextState = nil
+		h.composing = false
+		t.Fatalf("Select(reentrant disable+composing) hr=%#x, want ELEMENTNOTENABLED", hr)
+	}
+	h.onTextState = nil
+	h.composing = false
+	if !disFired || p.uiBusy != 0 {
+		t.Fatalf("disable+composing fired=%v uiBusyAfter=%d", disFired, p.uiBusy)
+	}
+	p.runPosted()
+	if len(h.selectCalls) != 0 {
+		t.Fatalf("disable+composing unexpectedly invoked SelectText: %v", h.selectCalls)
+	}
+
+	// 3. Secondary window without UnfocusedTextLinesHandler:
+	//    - Secure transition preserves pendingDelta (20015 + 20014) without dropping events;
+	//    - ValueText static fallback takes precedence over Value and emits 20015 on change;
+	//    - SupportedTextSelection returns ELEMENTNOTAVAILABLE when handle is retired.
+	secH := &stage3BNoUnfocHandler{
+		textByID: map[string]platform.AccessibleText{
+			"sec-ed": {
+				ID: "sec-ed", Text: "secret", Anchor: 0, Caret: 5,
+				Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 10, 60, 20, false)},
+			},
+		},
+		focusID: "sec-ed",
+		docText: "secret",
+	}
+	wSecRaw, err := p.NewWindow(platform.WindowOptions{Title: "Stage3B SecR2", Width: 320, Height: 240, Hidden: true}, secH)
+	if err != nil {
+		t.Fatalf("NewWindow(wSec): %v", err)
+	}
+	wSec := wSecRaw.(*window)
+	defer func() {
+		if !wSec.closed {
+			wSec.Close()
+		}
+		p.flushPendingDestroys()
+	}()
+	wSec.ime.focused = true
+	wSec.syncAccessibilityFocus()
+	buildSecRoot := func(sec bool, focusID, valueText string) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "s-win", Role: "window", W: 320, H: 240, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "s-btn", Role: "button", Label: "Btn", Actions: []string{"press", "focus"}, Focused: focusID == "s-btn", X: 10, Y: 50, W: 80, H: 24, Checked: -1},
+				{ID: "sec-ed", Role: "textfield", Label: "SecEd", Secure: sec, Value: "secret", Actions: []string{"set_value", "focus"}, Focused: focusID == "sec-ed", X: 10, Y: 10, W: 140, H: 24, Checked: -1},
+				{ID: "cb-vt", Role: "combobox", Label: "Date", Editable: true, Value: "2026-12-29", ValueText: valueText, Actions: []string{"set_value", "focus"}, Focused: focusID == "cb-vt", X: 10, Y: 90, W: 160, H: 24, Checked: -1},
+			},
+		}
+	}
+	wSec.SetAccessibility(buildSecRoot(false, "sec-ed", "2026年12月29日"))
+	if err := triggerRealWMGetObject(wSec.hwnd); err != nil {
+		t.Fatalf("wSec WM_GETOBJECT: %v", err)
+	}
+	p.flushAccessibility()
+	bSec := wSec.ax.adapter.(*uiaBridge)
+
+	// 3a. ValueText static fallback precedence and update event.
+	if got := docTextOf(bSec, "cb-vt"); got != "2026年12月29日" {
+		t.Fatalf("cb-vt ValueText fallback = %q, want 2026年12月29日", got)
+	}
+	bSec.eventQueue = nil
+	wSec.SetAccessibility(buildSecRoot(false, "sec-ed", "2026年12月30日"))
+	wSec.syncAccessKitStagedState()
+	bSec.Update()
+	if got := docTextOf(bSec, "cb-vt"); got != "2026年12月30日" {
+		t.Fatalf("cb-vt updated ValueText = %q, want 2026年12月30日", got)
+	}
+	if !hasEvent(bSec, "cb-vt", uiaEventIDTextChanged) {
+		t.Fatalf("cb-vt ValueText change did not emit TextChanged(20015): %+v", bSec.eventQueue)
+	}
+	wSec.flushUIAEvents(bSec)
+
+	// 3b. Enriched non-Secure field with selection -> Secure:true without UnfocusedTextLinesHandler.
+	secH.focusID = "s-btn"
+	bSec.eventQueue = nil
+	wSec.SetAccessibility(buildSecRoot(true, "s-btn", "2026年12月30日"))
+	wSec.syncAccessKitStagedState()
+	bSec.Update()
+	secRec := bSec.tree.nodes[uiaNodeKey{id: "sec-ed"}]
+	if st, ok := bSec.text.store.Field(secRec.runtimeID); !ok || !st.snap.secure || st.snap.text != "" {
+		t.Fatalf("sec-ed Secure transition leaked plaintext: ok=%v snap=%+v", ok, st.snap)
+	}
+	if !hasEvent(bSec, "sec-ed", uiaEventIDTextChanged) {
+		t.Fatalf("Secure transition dropped TextChanged(20015): %+v", bSec.eventQueue)
+	}
+	if !hasEvent(bSec, "sec-ed", uiaEventIDTextSelectionChanged) {
+		t.Fatalf("Secure transition dropped TextSelectionChanged(20014): %+v", bSec.eventQueue)
+	}
+	if pd := bSec.text.handles[secRec.runtimeID].pendingDelta; pd != (uiaTextSyncDelta{}) {
+		t.Fatalf("Secure transition did not clear pendingDelta: %+v", pd)
+	}
+	wSec.flushUIAEvents(bSec)
+
+	// 3c. SupportedTextSelection returns ELEMENTNOTAVAILABLE when handle is retired while rec is live.
+	vtRec := bSec.tree.nodes[uiaNodeKey{id: "cb-vt"}]
+	vtBase, err := bSec.ensureCOM(vtRec)
+	if err != nil {
+		t.Fatalf("ensureCOM(cb-vt): %v", err)
+	}
+	bSec.retireTextField(vtRec.runtimeID)
+	var supSel int32 = 9
+	if hr := uiaSlotCOM(vtBase, uiaSlotTextProvider2).call(uiaProvTextSupportedSel, uintptr(unsafe.Pointer(&supSel))); hr != hrUIAElementNotAvailable || supSel != 0 {
+		t.Fatalf("SupportedTextSelection(retired handle) hr=%#x val=%d, want ELEMENTNOTAVAILABLE/0", hr, supSel)
 	}
 }

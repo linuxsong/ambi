@@ -33,13 +33,12 @@ type uiaTextBridgeState struct {
 // *window. Retiring the field or closing the window clears bridge in place so
 // stale ranges fail with UIA_E_ELEMENTNOTAVAILABLE without pinning closed windows.
 type uiaTextFieldHandle struct {
-	bridge        *uiaBridge
-	key           uiaNodeKey
-	fieldRID      int32
-	richReady     bool
-	hasUnfocused  bool
-	lastMeta      uiaTextFieldMeta
-	lastStaticVal string
+	bridge       *uiaBridge
+	key          uiaNodeKey
+	fieldRID     int32
+	richReady    bool
+	hasUnfocused bool
+	pendingDelta uiaTextSyncDelta
 }
 
 func (h *uiaTextFieldHandle) resolve() (*uiaBridge, *uiaNodeRecord, bool) {
@@ -104,18 +103,15 @@ func (b *uiaBridge) currentTextFocusRID() int32 {
 	return ft.runtimeID
 }
 
-func (b *uiaBridge) retireTextField(rid int32) bool {
-	removed := false
+func (b *uiaBridge) retireTextField(rid int32) {
 	if h := b.text.handles[rid]; h != nil {
 		h.bridge = nil
 		delete(b.text.handles, rid)
-		removed = true
 	}
 	b.text.store.Remove(rid)
 	if b.text.lastFocusRID == rid {
 		b.text.lastFocusRID = -1
 	}
-	return removed
 }
 
 func (b *uiaBridge) clearTextFields() {
@@ -133,14 +129,13 @@ func (b *uiaBridge) clearTextFields() {
 
 // syncTextFieldsOnTreeApply runs synchronously inside applyStagedRoot so
 // WM_GETOBJECT never invokes user TextLines callbacks. New text fields get a
-// pure-memory safe baseline (AXNode.Value or empty masked snapshot for Secure).
-// Pure focus switches mark only focused text dirty so unrelated fields are skipped.
+// pure-memory safe baseline (effectiveValue or empty masked snapshot for Secure).
+// Any tree publish with live text fields marks full text dirty so dynamic
+// unfocused/Secure updates are never missed; unchanged unfocused fields are
+// still skipped cheaply via uiaCanSkipUnfocusedSync.
 func (b *uiaBridge) syncTextFieldsOnTreeApply(retired []*uiaNodeRecord) {
-	needsFull := false
 	for _, rec := range retired {
-		if b.retireTextField(rec.runtimeID) {
-			needsFull = true
-		}
+		b.retireTextField(rec.runtimeID)
 	}
 	if b.tree.root == nil || !b.tree.hasContent {
 		b.text.dirty = 0
@@ -153,56 +148,42 @@ func (b *uiaBridge) syncTextFieldsOnTreeApply(retired []*uiaNodeRecord) {
 		}
 		rid := rec.runtimeID
 		meta := b.textFieldMeta(rec)
-		fallback := ""
-		if !meta.Secure {
-			fallback = rec.pat.value
-		}
+		fallback := rec.pat.effectiveValue()
 		if h := b.text.handles[rid]; h != nil && h.key == rec.key {
-			if b.refreshExistingTextFieldBaseline(rid, h, fallback, meta) {
-				needsFull = true
-			}
+			b.refreshExistingTextFieldBaseline(rid, h, fallback, meta)
 			continue
 		}
 		if b.text.handles == nil {
 			b.text.handles = make(map[int32]*uiaTextFieldHandle)
 		}
 		b.text.handles[rid] = &uiaTextFieldHandle{
-			bridge:        b,
-			key:           rec.key,
-			fieldRID:      rid,
-			lastMeta:      meta,
-			lastStaticVal: fallback,
+			bridge:   b,
+			key:      rec.key,
+			fieldRID: rid,
 		}
 		b.text.store.SyncStatic(rid, fallback, meta)
-		needsFull = true
 	}
 	if len(b.text.handles) == 0 {
 		b.text.dirty = 0
 		b.text.lastFocusRID = -1
 		return
 	}
-	if needsFull {
-		b.markFullTextDirty()
-		return
-	}
-	if b.currentTextFocusRID() != b.text.lastFocusRID {
-		b.markFocusedTextDirty()
-	}
+	b.markFullTextDirty()
 }
 
-func (b *uiaBridge) refreshExistingTextFieldBaseline(rid int32, h *uiaTextFieldHandle, fallback string, meta uiaTextFieldMeta) bool {
-	changed := !h.richReady || h.lastMeta != meta || h.lastStaticVal != fallback
+func (b *uiaBridge) refreshExistingTextFieldBaseline(rid int32, h *uiaTextFieldHandle, fallback string, meta uiaTextFieldMeta) {
 	if st, ok := b.text.store.Field(rid); ok && st.snap.secure != meta.Secure {
-		// Drop any previous plaintext immediately on Secure transitions.
-		b.text.store.SyncStatic(rid, fallback, meta)
+		// Drop any previous plaintext immediately on Secure transitions while
+		// retaining its delta for the next safe-point event flush.
+		delta := b.text.store.SyncStatic(rid, fallback, meta)
 		h.hasUnfocused = false
-		changed = true
-	} else if h.lastMeta.Geom != meta.Geom {
-		b.text.store.SyncGeom(rid, meta.Geom)
+		if h.richReady {
+			h.pendingDelta.TextChanged = h.pendingDelta.TextChanged || delta.TextChanged
+			h.pendingDelta.SelectionChanged = h.pendingDelta.SelectionChanged || delta.SelectionChanged
+		}
+		return
 	}
-	h.lastMeta = meta
-	h.lastStaticVal = fallback
-	return changed
+	b.text.store.SyncGeom(rid, meta.Geom)
 }
 
 type uiaTextSyncGuard struct {
@@ -360,9 +341,7 @@ func (b *uiaBridge) queryTextCandidate(rec *uiaNodeRecord, curFocusRID int32, g 
 		}
 	}
 	cand.kind = uiaTextCandStatic
-	if !meta.Secure {
-		cand.fallback = rec.pat.value
-	}
+	cand.fallback = rec.pat.effectiveValue()
 	return cand, true
 }
 
@@ -419,6 +398,9 @@ func (b *uiaBridge) commitTextCandidate(c *uiaTextSyncCandidate) {
 		delta = b.text.store.SyncStatic(rid, c.fallback, c.meta)
 		c.handle.hasUnfocused = false
 	}
+	delta.TextChanged = delta.TextChanged || c.handle.pendingDelta.TextChanged
+	delta.SelectionChanged = delta.SelectionChanged || c.handle.pendingDelta.SelectionChanged
+	c.handle.pendingDelta = uiaTextSyncDelta{}
 	if !c.handle.richReady {
 		// Suppress baseline -> first rich snapshot transitions to avoid false edit events.
 		c.handle.richReady = true
@@ -628,7 +610,7 @@ func (n *uiaBridgeNode) textGetDocumentRange(out *uintptr) uint32 {
 }
 
 func (n *uiaBridgeNode) textSupportedTextSelection(out *int32) uint32 {
-	b, rec, ok := n.liveReady()
+	b, rec, _, ok := n.liveTextHandle()
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
@@ -988,12 +970,19 @@ func (b *uiaBridge) syncSelectPrecheck(rec *uiaNodeRecord) uint32 {
 	return 0
 }
 
+func (b *uiaBridge) planSelectLive(rec *uiaNodeRecord, state uiaTextRangeState) (uiaTextSelectPlan, uint32) {
+	if rec.pat.disabled {
+		return uiaTextSelectPlan{}, hrUIAElementNotEnabled
+	}
+	return b.text.store.PlanSelect(state)
+}
+
 func (r *uiaTextRangeObj) selectRange() uint32 {
 	b, rec, h, ok := r.resolve()
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	plan, hr := b.text.store.PlanSelect(r.state)
+	plan, hr := b.planSelectLive(rec, r.state)
 	if failed(hr) {
 		return hr
 	}
@@ -1012,17 +1001,17 @@ func (r *uiaTextRangeObj) selectRange() uint32 {
 		if !ok || b.state != uiaBridgeActive {
 			return hrUIAElementNotAvailable
 		}
-		if composing {
-			return uiaEInvalidOperation
-		}
 		if b.appliedSeq != startSeq || b.text.epoch != startTextEp || b.text.focusEpoch != startFocusEp || b.effectiveFocused() != startFocused {
-			plan, hr = b.text.store.PlanSelect(r.state)
+			plan, hr = b.planSelectLive(rec, r.state)
 			if failed(hr) {
 				return hr
 			}
 			if preHR := b.syncSelectPrecheck(rec); failed(preHR) {
 				return preHR
 			}
+		}
+		if composing {
+			return uiaEInvalidOperation
 		}
 	}
 	if w.closed || b.state != uiaBridgeActive {

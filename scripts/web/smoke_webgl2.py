@@ -179,6 +179,153 @@ onmessage = (ev) => {
 """
 
 
+UNPACK_PROBE_HTML = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><link rel="icon" href="data:,"><title>UNPACK_ROW_LENGTH Probe</title></head>
+<body>
+<canvas id="c" width="16" height="16"></canvas>
+<script type="module">
+import { createGPUExecutor } from "/gpu_executor.mjs";
+
+function makeCmdWriter(mem, off) {
+  let pos = off;
+  const dv = () => new DataView(mem.buffer);
+  const enc = new TextEncoder();
+  return {
+    reset() { pos = off; },
+    len() { return pos - off; },
+    u8(v) { dv().setUint8(pos, v); pos += 1; },
+    u32(v) { dv().setUint32(pos, v, true); pos += 4; },
+    u64(v) { dv().setUint32(pos, v >>> 0, true); dv().setUint32(pos + 4, Math.floor(v / 4294967296), true); pos += 8; },
+    str(s) {
+      const b = enc.encode(s);
+      this.u32(b.length);
+      new Uint8Array(mem.buffer, pos, b.length).set(b);
+      pos += b.length;
+    },
+  };
+}
+
+async function run() {
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  const canvas = document.getElementById("c");
+  const texLog = [];
+  const storeLog = [];
+  const origTexSub = WebGL2RenderingContext.prototype.texSubImage2D;
+  const origStore = WebGL2RenderingContext.prototype.pixelStorei;
+  WebGL2RenderingContext.prototype.texSubImage2D = function(...args) {
+    const src = args[args.length - 1];
+    texLog.push({ sameMem: src && src.buffer === mem.buffer, byteLen: src ? src.byteLength : -1 });
+    return origTexSub.apply(this, args);
+  };
+  WebGL2RenderingContext.prototype.pixelStorei = function(p, v) {
+    if (p === this.UNPACK_ROW_LENGTH) storeLog.push(v);
+    return origStore.call(this, p, v);
+  };
+
+  let resolveMap = null;
+  let rejectMap = null;
+  const exec = createGPUExecutor({
+    canvases: new Map([[1, canvas]]),
+    getWasmMemory: () => mem,
+    forceWebGL2: true,
+    preserveDrawingBuffer: true,
+  });
+  let mapBytes = null;
+  const bpr = 64; // 16 px stride > 4 px tight row (16 B)
+  const tightRow = 16;
+  const total = 3 * bpr + tightRow; // tight last row (no trailing padding)
+  try {
+    await new Promise((resolve, reject) => {
+      exec.open(1, {
+        onSubmitDone() {},
+        onAsyncResult(id, ok, payload) {
+          if (id === 1) {
+            if (ok) resolve();
+            else reject(new Error(JSON.stringify(payload)));
+          }
+        },
+        onDeviceEvent(kind, msg) {
+          if (rejectMap) rejectMap(new Error(`device event ${kind}: ${msg}`));
+        },
+        onMapDone(id, copy, errMsg) {
+          if (id !== 2) return;
+          if (errMsg) {
+            if (rejectMap) rejectMap(new Error("mapRead: " + errMsg));
+          } else if (resolveMap) {
+            resolveMap(copy);
+          }
+        },
+      });
+    });
+
+    const cmd = makeCmdWriter(mem, 0);
+    // tex=10 (4x4 RGBA8 CopySrc|CopyDst|TextureBinding|RenderAttachment=0x17), readback buf=20 (64 B MapRead|CopyDst=0x09)
+    cmd.u8(2); cmd.u64(10); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("strided");
+    cmd.u8(1); cmd.u64(20); cmd.u64(64); cmd.u64(0x09); cmd.str("rb");
+    let err = exec.flush(0, cmd.len(), 0, 0);
+    if (err) throw new Error("create resources: " + err);
+
+    const stagingOff = 4096;
+    const metaOff = 8192;
+    const src = new Uint8Array(mem.buffer, stagingOff, total);
+    src.fill(0xcd);
+    const want = new Uint8Array(64);
+    for (let r = 0; r < 4; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        const s = r * bpr + c * 4;
+        const d = (r * 4 + c) * 4;
+        const px = [r * 60 + c * 7, 25 + r * 30, 200 - c * 40, 255];
+        src.set(px, s);
+        want.set(px, d);
+      }
+    }
+    const mdv = new DataView(mem.buffer, metaOff, 40);
+    mdv.setUint32(0, 0, true); mdv.setUint32(4, 0, true); mdv.setUint32(8, 0, true);
+    mdv.setUint32(12, bpr, true); mdv.setUint32(16, 4, true);
+    mdv.setUint32(20, 4, true); mdv.setUint32(24, 4, true); mdv.setUint32(28, 1, true);
+    mdv.setUint32(32, 0, true); mdv.setUint32(36, 0, true);
+
+    err = exec.writeDirect(1, 10, 0, stagingOff, total, metaOff, 40);
+    if (err) throw new Error("writeDirect: " + err);
+
+    cmd.reset();
+    cmd.u8(10); cmd.u64(30);
+    cmd.u8(25); cmd.u64(30); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0);
+    cmd.u64(20); cmd.u64(0); cmd.u32(tightRow); cmd.u32(4); cmd.u32(4); cmd.u32(4); cmd.u32(1);
+    cmd.u8(33); cmd.u64(31); cmd.u64(30);
+    cmd.u8(34); cmd.u64(31); cmd.u64(1);
+    err = exec.flush(0, cmd.len(), stagingOff, 0);
+    if (err) throw new Error("copyToBuffer: " + err);
+
+    mapBytes = await new Promise((resolve, reject) => {
+      resolveMap = resolve;
+      rejectMap = reject;
+      exec.mapRead(2, 20, 0, 64);
+    });
+    const got = new Uint8Array(mapBytes);
+    if (got.length !== want.length) throw new Error(`readback length ${got.length} != ${want.length}`);
+    for (let i = 0; i < want.length; i += 1) {
+      if (got[i] !== want[i]) {
+        throw new Error(`pixel byte mismatch at ${i}: got ${got[i]} want ${want[i]}`);
+      }
+    }
+    exec.dispose();
+  } finally {
+    WebGL2RenderingContext.prototype.texSubImage2D = origTexSub;
+    WebGL2RenderingContext.prototype.pixelStorei = origStore;
+  }
+  return { texLog, storeLog, total, bytesMatched: mapBytes.byteLength };
+}
+
+window.__probeDone = false;
+run().then((res) => { window.__probeResult = { ok: true, ...res }; window.__probeDone = true; })
+  .catch((err) => { window.__probeResult = { ok: false, err: String(err && err.stack || err) }; window.__probeDone = true; });
+</script>
+</body>
+</html>
+"""
+
 def find_wasm_exec() -> Path:
     goroot = subprocess.check_output(["go", "env", "GOROOT"], text=True).strip()
     p = Path(goroot) / "lib" / "wasm" / "wasm_exec.js"
@@ -1156,6 +1303,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def run_unpack_row_length_probe(browser, probe_url: str, label: str) -> dict:
+    ctx = browser.new_context(viewport={"width": 64, "height": 64})
+    page = ctx.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    try:
+        page.goto(probe_url, wait_until="load", timeout=15000)
+        page.wait_for_function("() => window.__probeDone === true", timeout=15000)
+        res = page.evaluate("() => window.__probeResult")
+    finally:
+        ctx.close()
+    if errors:
+        raise AssertionError(f"[{label}] unpack_probe page errors: {errors}")
+    if not res or not res.get("ok"):
+        raise AssertionError(f"[{label}] unpack_probe failed: {res}")
+    tex_log = res["texLog"]
+    store_log = res["storeLog"]
+    if len(tex_log) != 1 or not tex_log[0]["sameMem"] or tex_log[0]["byteLen"] != res["total"]:
+        raise AssertionError(f"[{label}] unpack_probe expected zero-copy texSubImage2D from wasm memory, got {tex_log}")
+    if store_log != [16, 0]:
+        raise AssertionError(f"[{label}] unpack_probe expected UNPACK_ROW_LENGTH [16, 0], got {store_log}")
+    if res["bytesMatched"] != 64:
+        raise AssertionError(f"[{label}] unpack_probe bytesMatched={res['bytesMatched']}, want 64")
+    return res
+
+
 def _run_webgl2_smoke_worker(task: tuple[str, str, str, str, str, str]) -> dict:
     name, url, def_url, hw_name, hw_angle, worker_tmp_str = task
     worker_tmp = Path(worker_tmp_str)
@@ -1224,6 +1397,7 @@ def _run_webgl2_smoke_worker(task: tuple[str, str, str, str, str, str]) -> dict:
                             f"{url}?backend=webgl2&preserve=1&dump=1&probeAttrs=1",
                             capture_canvas=True,
                         )
+                        probe = run_unpack_row_length_probe(browser, f"{url}unpack_probe.html", name)
                     finally:
                         browser.close()
                     elapsed = time.monotonic() - t0
@@ -1265,6 +1439,7 @@ def _run_webgl2_smoke_worker(task: tuple[str, str, str, str, str, str]) -> dict:
                         "atlas_vs_sw_rmse": round(atlas_rmse, 4),
                         "atlas_vs_sw_max": atlas_max,
                         "canvas_screenshot": "PASS",
+                        "unpack_row_length_zero_copy": probe["storeLog"],
                     }
                     print(f"[{name}] PASS {json.dumps(entry)}", flush=True)
                     if name == hw_name:
@@ -1289,6 +1464,7 @@ def main() -> int:
 
         routes = {
             "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
+            "/unpack_probe.html": ("text/html; charset=utf-8", UNPACK_PROBE_HTML.encode("utf-8")),
             "/worker.mjs": ("text/javascript; charset=utf-8", WORKER_MJS.encode("utf-8")),
             "/gpu_executor.mjs": ("text/javascript; charset=utf-8", EXECUTOR_JS.read_bytes()),
             "/webgl2_executor.mjs": ("text/javascript; charset=utf-8", WEBGL2_EXECUTOR_JS.read_bytes()),

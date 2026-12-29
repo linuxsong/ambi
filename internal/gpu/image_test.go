@@ -145,7 +145,7 @@ func TestImageCacheHits(t *testing.T) {
 	if _, err := c.RenderImage(imageScene(at(0, 99, nil)), nil); err == nil {
 		t.Error("uncached key without pixels: no error")
 	}
-	if _, err := c.RenderImage(imageScene(at(0, 98, image.NewRGBA(image.Rect(0, 0, maxImageSize+1, 1)))), nil); err == nil {
+	if _, err := c.RenderImage(imageScene(at(0, 98, image.NewRGBA(image.Rect(0, 0, maxSourceImageDim+1, 1)))), nil); err == nil {
 		t.Error("oversized image: no error")
 	}
 	img = render(t, c, imageScene(at(0, 1, nil)), nil)

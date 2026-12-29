@@ -47,39 +47,39 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 		}
 	}
 
-	t.Run("image_8192_passes_and_8193_fails_as_scene_content_without_poisoning_surface", func(t *testing.T) {
+	t.Run("image_max_source_dim_passes_and_over_limit_fails_as_scene_content_without_poisoning_surface", func(t *testing.T) {
 		c, d := recordingContext(t)
 		s := recordingSurface(t, c, 64, 64)
 
-		at8192 := imageScene(scene.Image{
+		atMax := imageScene(scene.Image{
 			Bounds:  scene.Rect{W: 32, H: 16},
-			Src:     image.NewRGBA(image.Rect(0, 0, maxImageSize, 1)),
-			Key:     8192,
+			Src:     image.NewRGBA(image.Rect(0, 0, maxSourceImageDim, 1)),
+			Key:     maxSourceImageDim,
 			Opacity: 1,
 		})
-		if err := s.Render(at8192, nil); err != nil {
-			t.Fatalf("8192 image Render failed: %v", err)
+		if err := s.Render(atMax, nil); err != nil {
+			t.Fatalf("%d image Render failed: %v", maxSourceImageDim, err)
 		}
 
-		wide8193 := imageScene(scene.Image{
+		wideOver := imageScene(scene.Image{
 			Bounds:  scene.Rect{W: 32, H: 16},
-			Src:     image.NewRGBA(image.Rect(0, 0, maxImageSize+1, 1)),
-			Key:     8193,
+			Src:     image.NewRGBA(image.Rect(0, 0, maxSourceImageDim+1, 1)),
+			Key:     maxSourceImageDim + 1,
 			Opacity: 1,
 		})
-		assertHealthyContentErr(t, s.Render(wide8193, nil), "surface_wide_8193")
+		assertHealthyContentErr(t, s.Render(wideOver, nil), "surface_wide_over_max_source_dim")
 		assertHealthyContentErr(t, func() error {
-			_, err := c.RenderImage(wide8193, nil)
+			_, err := c.RenderImage(wideOver, nil)
 			return err
-		}(), "offscreen_wide_8193")
+		}(), "offscreen_wide_over_max_source_dim")
 
-		tall8193 := imageScene(scene.Image{
+		tallOver := imageScene(scene.Image{
 			Bounds:  scene.Rect{W: 16, H: 32},
-			Src:     image.NewRGBA(image.Rect(0, 0, 1, maxImageSize+1)),
-			Key:     8194,
+			Src:     image.NewRGBA(image.Rect(0, 0, 1, maxSourceImageDim+1)),
+			Key:     maxSourceImageDim + 2,
 			Opacity: 1,
 		})
-		assertHealthyContentErr(t, s.Render(tall8193, nil), "surface_tall_8193")
+		assertHealthyContentErr(t, s.Render(tallOver, nil), "surface_tall_over_max_source_dim")
 
 		if d.DeviceLost() || c.DeviceError() != nil {
 			t.Fatalf("healthy content error corrupted device state: lost=%v fault=%v", d.DeviceLost(), c.DeviceError())
@@ -132,9 +132,9 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 	})
 
 	t.Run("real_device_fault_and_loss_override_scene_content_classification", func(t *testing.T) {
-		wide8193 := imageScene(scene.Image{
+		wideOver := imageScene(scene.Image{
 			Bounds:  scene.Rect{W: 32, H: 16},
-			Src:     image.NewRGBA(image.Rect(0, 0, maxImageSize+1, 1)),
+			Src:     image.NewRGBA(image.Rect(0, 0, maxSourceImageDim+1, 1)),
 			Key:     9001,
 			Opacity: 1,
 		})
@@ -143,11 +143,11 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 			c, d := recordingContext(t)
 			s := recordingSurface(t, c, 64, 64)
 			d.LoseDevice()
-			err := s.Render(wide8193, nil)
+			err := s.Render(wideOver, nil)
 			if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDeviceLost {
 				t.Fatalf("StageOf(err) = (%v, %v), want StageDeviceLost (err=%v)", st, ok, err)
 			}
-			_, offErr := c.RenderImage(wide8193, nil)
+			_, offErr := c.RenderImage(wideOver, nil)
 			if st, ok := webgpu.StageOf(offErr); !ok || st != webgpu.StageDeviceLost {
 				t.Fatalf("offscreen under DeviceLost StageOf = (%v, %v), want StageDeviceLost (err=%v)", st, ok, offErr)
 			}
@@ -167,11 +167,11 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 			c, d := recordingContext(t)
 			s := recordingSurface(t, c, 64, 64)
 			d.InjectFault(errors.New("hardware fault"))
-			err := s.Render(wide8193, nil)
+			err := s.Render(wideOver, nil)
 			if st, ok := webgpu.StageOf(err); !ok || (st != webgpu.StageDevice && st != webgpu.StageDeviceLost) {
 				t.Fatalf("StageOf(err) = (%v, %v), want device fault stage (err=%v)", st, ok, err)
 			}
-			_, offErr := c.RenderImage(wide8193, nil)
+			_, offErr := c.RenderImage(wideOver, nil)
 			if st, ok := webgpu.StageOf(offErr); !ok || (st != webgpu.StageDevice && st != webgpu.StageDeviceLost) {
 				t.Fatalf("offscreen under Fault StageOf = (%v, %v), want device fault stage (err=%v)", st, ok, offErr)
 			}
@@ -197,7 +197,7 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 			lostDev.faultCalls.Store(0)
 			lostDev.lostCalls.Store(0)
 			initLostFrame := cLost.cache.frame
-			_, offLostErr := cLost.RenderImage(wide8193, nil)
+			_, offLostErr := cLost.RenderImage(wideOver, nil)
 			if cLost.cache.frame <= initLostFrame {
 				t.Fatalf("mid-prepare lost did not enter prepare(): frame stayed %d", cLost.cache.frame)
 			}
@@ -213,7 +213,7 @@ func TestSceneContentErrorsStayOutOfSurfaceAndDeviceRecovery(t *testing.T) {
 			defer cFault.Close()
 			faultDev.faultCalls.Store(0)
 			initFaultFrame := cFault.cache.frame
-			_, offFaultErr := cFault.RenderImage(wide8193, nil)
+			_, offFaultErr := cFault.RenderImage(wideOver, nil)
 			if cFault.cache.frame <= initFaultFrame {
 				t.Fatalf("mid-prepare fault did not enter prepare(): frame stayed %d", cFault.cache.frame)
 			}

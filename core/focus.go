@@ -110,12 +110,18 @@ func isFullKeyboardAccessEnabled(t *treeStore) bool {
 	return t.app == nil || t.app.effectiveFullKeyboardAccess()
 }
 
+func isNodeSemanticallyEditable(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.editable
+}
+
 func isNodeFKAExempt(n *RenderNode) bool {
 	if n.kind == kindEditableText {
 		return true
 	}
 	switch exportSemanticRole(n) {
-	case RoleTextField, RoleSearchBox, RoleComboBox, RoleSpinButton,
+	case RoleComboBox:
+		return isNodeSemanticallyEditable(n)
+	case RoleTextField, RoleSearchBox, RoleSpinButton,
 		RoleDateField, RoleTimeField, RoleDateRangeField, RoleWebView,
 		RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid,
 		RoleListItem, RoleRow, RoleOption, RoleTreeItem, RoleGridCell, RoleCell:

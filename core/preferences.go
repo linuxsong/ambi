@@ -382,7 +382,16 @@ func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
 	env.prefsSeeded = true
 
 	normalReturn := false
-	defer a.finishSystemOutboxOnUnwind(env, &normalReturn)
+	defer func() {
+		if normalReturn {
+			return
+		}
+		orig := recover()
+		cleanupPanic := a.finishSystemOutboxOnUnwindCollectPanic(env)
+		if finalPanic := mergePanic(orig, cleanupPanic); finalPanic != nil {
+			panic(finalPanic)
+		}
+	}()
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
 		if !env.customTheme {
@@ -395,9 +404,13 @@ func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
 			env.prefNotifyDirty = true
 		}
 	})
+	if a.canAcceptWindow() {
+		a.wakeVisibleLiveWindows()
+	}
 	normalReturn = true
-	a.wakeVisibleLiveWindows()
-	a.flushOrScheduleSystemOutboxes()
+	if a.canAcceptWindow() {
+		a.flushOrScheduleSystemOutboxes()
+	}
 }
 
 // SystemPreferences returns the latest normalized host system preferences.

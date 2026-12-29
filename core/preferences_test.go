@@ -435,9 +435,10 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 			t.Fatal("default FullKeyboardAccess must be true")
 		}
 
-		// Verify all 14+6 exempt roles, 11 blocked roles, and 5 non-collection vs 6 collection containers.
+		// Verify all 13+6 unconditional exempt roles, editable vs non-editable RoleComboBox (ADR-086:166),
+		// 11 blocked roles, and 5 non-collection vs 6 collection containers.
 		exemptRoles := []SemanticRole{
-			RoleTextField, RoleSearchBox, RoleComboBox, RoleSpinButton,
+			RoleTextField, RoleSearchBox, RoleSpinButton,
 			RoleDateField, RoleTimeField, RoleDateRangeField, RoleWebView,
 			RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid,
 			RoleListItem, RoleRow, RoleOption, RoleTreeItem, RoleGridCell, RoleCell,
@@ -467,6 +468,31 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 			exemptRefs = append(exemptRefs, ref)
 			children = append(children, withRole(role, Div().Key(fmt.Sprintf("ex-%d", i)).Ref(ref).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())))
 		}
+		// RoleComboBox is exempt only when semantically Editable(true); default/Editable(false) stay blocked
+		// even inside collection containers (RoleList/RoleTable).
+		comboEditRef := NewRef()
+		exemptRefs = append(exemptRefs, comboEditRef)
+		children = append(children, WithSemantics(NewSemantics().Role(RoleComboBox).Editable(true).Build(),
+			Div().Key("combo-edit").Ref(comboEditRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())))
+		comboDefaultRef := NewRef()
+		comboNonEditRef := NewRef()
+		comboInListRef := NewRef()
+		comboInTableRef := NewRef()
+		blockedRefs = append(blockedRefs, comboDefaultRef, comboNonEditRef, comboInListRef, comboInTableRef)
+		children = append(children,
+			WithSemantics(NewSemantics().Role(RoleComboBox).Build(),
+				Div().Key("combo-def").Ref(comboDefaultRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())),
+			WithSemantics(NewSemantics().Role(RoleComboBox).Editable(false).Build(),
+				Div().Key("combo-ro").Ref(comboNonEditRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())),
+			withRole(RoleList, Div(
+				WithSemantics(NewSemantics().Role(RoleComboBox).Build(),
+					Div().Key("combo-list").Ref(comboInListRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())),
+			)),
+			withRole(RoleTable, Div(
+				WithSemantics(NewSemantics().Role(RoleComboBox).Editable(false).Build(),
+					Div().Key("combo-table").Ref(comboInTableRef).Focusable(true).Style(NewStyle().Width(10).Height(10).Build())),
+			)),
+		)
 		for i, role := range blockedRoles {
 			ref := NewRef()
 			blockedRefs = append(blockedRefs, ref)
@@ -551,6 +577,33 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 		app.ClearFullKeyboardAccessOverride()
 		if !slices.Equal(hc.FocusOrder(), allOrder) {
 			t.Fatal("ClearFullKeyboardAccessOverride did not restore full FocusOrder")
+		}
+
+		// Tab traversal under FKA=false visits Editable(true) RoleComboBox and skips default/Editable(false) RoleComboBox.
+		appCombo := NewApp()
+		defer appCombo.closeApp()
+		appCombo.SetFullKeyboardAccessOverride(false)
+		cStart, cDefault, cEdit, cReadOnly, cEnd := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hcCombo := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appCombo,
+			Width:  320,
+			Height: 60,
+			Root: Row(
+				withRole(RoleTextField, Div().Ref(cStart).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())),
+				WithSemantics(NewSemantics().Role(RoleComboBox).Build(), Div().Ref(cDefault).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())),
+				WithSemantics(NewSemantics().Role(RoleComboBox).Editable(true).Build(), Div().Ref(cEdit).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())),
+				WithSemantics(NewSemantics().Role(RoleComboBox).Editable(false).Build(), Div().Ref(cReadOnly).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())),
+				withRole(RoleTextField, Div().Ref(cEnd).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())),
+			).Style(NewStyle().Width(320).Height(60).Build()),
+		})
+		defer hcCombo.Close()
+		hcCombo.Frame()
+		for _, want := range []NodeID{cStart.NodeID(), cEdit.NodeID(), cEnd.NodeID()} {
+			hcCombo.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+			hcCombo.Settle()
+			if hcCombo.FocusedNode() != uint64(want) {
+				t.Fatalf("RoleComboBox FKA=false Tab focused %d, want %d", hcCombo.FocusedNode(), want)
+			}
 		}
 	})
 

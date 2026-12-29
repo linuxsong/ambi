@@ -505,7 +505,7 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		}
 	})
 
-	t.Run("probe_panic_rollback_and_stale_or_worker_callback_filtering", func(t *testing.T) {
+	t.Run("probe_panic_cleanup_and_stale_or_worker_callback_filtering", func(t *testing.T) {
 		app := NewApp()
 		defer app.closeApp()
 		good := &sysEnvRichPlatform{snap: platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1.0}}
@@ -516,7 +516,7 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		var badDeferredCb func()
 		bad.onWatchPrefs = func(fn func()) {
 			badDeferredCb = fn
-			fn() // queued via postExternal with bad's pre-rollback epoch
+			fn() // queued via postExternal with bad's pre-cleanup epoch
 		}
 		bad.onProbePrefs = func() {
 			panic("probe-boom")
@@ -528,11 +528,11 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 			t.Fatalf("probe panic = %v, want probe-boom", rec)
 		}
 		env := app.sysEnv.Load()
-		if env.attachingDepth != 0 || !env.watchersInstalled || app.plat != good || bad.detachPrefs == 0 || good.watchPrefsCalls != 2 {
-			t.Fatalf("atomic rollback failed: depth=%d installed=%v platMatch=%v badDetach=%d goodWatchCalls=%d",
-				env.attachingDepth, env.watchersInstalled, app.plat == good, bad.detachPrefs, good.watchPrefsCalls)
+		if env.attaching || env.installedWatchers != 0 || app.plat != nil || bad.detachPrefs != 1 || bad.detachApp != 0 || bad.detachLoc != 1 {
+			t.Fatalf("unidirectional probe panic cleanup failed: attaching=%v watchers=%v plat=%p badDetach=%d/%d/%d",
+				env.attaching, env.installedWatchers, app.plat, bad.detachPrefs, bad.detachApp, bad.detachLoc)
 		}
-		// Deferred callback from bad (stale platform/epoch) and staleGoodCb (pre-rollback epoch) must be ignored.
+		// Deferred callback from bad (stale platform/epoch) and staleGoodCb (detached old platform) must be ignored.
 		bad.onProbePrefs = nil
 		good.mu.Lock()
 		good.snap.Dark = true
@@ -546,11 +546,15 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		if app.SystemPreferences().Appearance != AppearanceLight {
 			t.Fatalf("stale callback mutated preferences: %+v", app.SystemPreferences())
 		}
-		// Freshly reinstalled good watcher must still update preferences.
+		// Reattaching good cleanly resumes live watcher updates.
+		app.attachPlatform(good)
+		good.mu.Lock()
+		good.snap.Dark = false
+		good.mu.Unlock()
 		good.firePrefsWatcher()
 		app.drainExternalPosts()
-		if app.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("restored good watcher did not update preferences: %+v", app.SystemPreferences())
+		if app.SystemPreferences().Appearance != AppearanceLight {
+			t.Fatalf("reattached good watcher did not update preferences: %+v", app.SystemPreferences())
 		}
 
 		// Reattach active platform and fire callback from a worker goroutine under -race.
@@ -600,8 +604,8 @@ func TestSystemEnvAttachTransactionRebindCallbackAndCloseFreeze(t *testing.T) {
 		if rec != "prefs-close-boom" {
 			t.Fatalf("Close panic = %v, want prefs-close-boom", rec)
 		}
-		if platPanic.detachPrefs != 1 || platPanic.detachApp != 1 || platPanic.detachLoc != 1 {
-			t.Fatalf("expected all 3 watchers independently detached: prefs=%d app=%d loc=%d",
+		if platPanic.detachPrefs != 1 || platPanic.detachApp != 0 || platPanic.detachLoc != 1 {
+			t.Fatalf("expected installed watchers independently detached without unused WatchAppearance: prefs=%d app=%d loc=%d",
 				platPanic.detachPrefs, platPanic.detachApp, platPanic.detachLoc)
 		}
 
@@ -925,9 +929,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		}
 	})
 
-	t.Run("U_P1_2_R_P1_2_startup_scale_abort_panic_invalidation_6_service_detach_and_rollback", func(t *testing.T) {
-		// 1. Cap-16 rebind abort atomically restores pStart (a.plat == pStart, zero leaked services,
-		// startupTextScale == 2.0, layoutTextScale == 1.0, unchanged geometry, and passing Oracle).
+	t.Run("U_P1_2_R_P1_2_startup_scale_abort_panic_invalidation_6_service_detach_and_cleanup", func(t *testing.T) {
+		// 1. Cap-16 rebind abort unidirectionally tears down to clean unbound state (a.plat == nil,
+		// zero leaked services, startupTextScale == 1.0, layoutTextScale == 2.0, invalidated geometry, passing Oracle).
 		appCap := NewApp()
 		defer appCap.closeApp()
 		unsubCap := appCap.OnClipboardChange(func(DataFormat) {})
@@ -955,42 +959,45 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			appCap.attachPlatform(loopPlat)
 		}
 		appCap.attachPlatform(loopPlat)
-		if appCap.plat != pStart {
-			t.Fatalf("cap-16 abort did not restore pStart: got %p, want %p", appCap.plat, pStart)
+		if appCap.plat != nil {
+			t.Fatalf("cap-16 abort did not clear a.plat: got %p, want nil", appCap.plat)
 		}
-		if got := appCap.startupTextScaleFactor(); got != 2.0 {
-			t.Fatalf("cap-16 abort corrupted startupTextScaleFactor = %v, want 2.0", got)
+		if got := appCap.startupTextScaleFactor(); got != 1.0 {
+			t.Fatalf("cap-16 abort startupTextScaleFactor = %v, want 1.0", got)
 		}
-		if got := appCap.layoutTextScale(); got != 1.0 {
-			t.Fatalf("cap-16 abort corrupted layoutTextScale = %v, want 1.0", got)
+		if got := appCap.layoutTextScale(); got != 2.0 {
+			t.Fatalf("cap-16 abort layoutTextScale = %v, want 2.0", got)
 		}
 		wantLoopDetaches := maxAttachPlatformRebinds + 1
 		if loopPlat.lastAsyncNonNil || loopPlat.lastActNonNil ||
 			loopPlat.detachAsync != wantLoopDetaches || loopPlat.detachClip != wantLoopDetaches ||
-			loopPlat.detachAct != wantLoopDetaches || loopPlat.detachPrefs != wantLoopDetaches {
-			t.Fatalf("cap-16 abort leaked loopPlat services: asyncNonNil=%v actNonNil=%v detach=%d/%d/%d/%d want %d",
+			loopPlat.detachAct != wantLoopDetaches || loopPlat.detachPrefs != wantLoopDetaches ||
+			loopPlat.detachApp != 0 || loopPlat.detachLoc != 0 {
+			t.Fatalf("cap-16 abort leaked or over-detached loopPlat services: asyncNonNil=%v actNonNil=%v detach=%d/%d/%d/%d/%d/%d want %d",
 				loopPlat.lastAsyncNonNil, loopPlat.lastActNonNil,
-				loopPlat.detachAsync, loopPlat.detachClip, loopPlat.detachAct, loopPlat.detachPrefs, wantLoopDetaches)
+				loopPlat.detachAsync, loopPlat.detachClip, loopPlat.detachAct,
+				loopPlat.detachPrefs, loopPlat.detachApp, loopPlat.detachLoc, wantLoopDetaches)
 		}
 		hcCap.Frame()
 		if err := hcCap.VerifyIncremental(); err != nil {
 			t.Fatalf("cap-16 abort VerifyIncremental: %v", err)
 		}
 		hAfter := findNodeByID(hcCap.win.pipeline.tree.rootNode(), "cap-txt").bounds.Height
-		if hAfter != hBefore {
-			t.Fatalf("cap-16 abort altered preserved pStart layout geometry: before=%v after=%v", hBefore, hAfter)
+		if !(hAfter > hBefore*1.5) {
+			t.Fatalf("cap-16 abort did not invalidate reset startupTextScale layout: before=%v after=%v", hBefore, hAfter)
 		}
+		// Detached pStart watcher must be ignored.
 		pStart.mu.Lock()
 		pStart.snap.Dark = true
 		pStart.mu.Unlock()
 		pStart.firePrefsWatcher()
 		appCap.drainPost()
-		if appCap.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("restored pStart watcher after cap-16 abort did not fire: %+v", appCap.SystemPreferences())
+		if appCap.SystemPreferences().Appearance != AppearanceLight {
+			t.Fatalf("detached pStart watcher mutated preferences after cap-16 abort: %+v", appCap.SystemPreferences())
 		}
 
-		// 2. Probe-panic atomic rollback with TextScale=2, StartupTextScaleFactor=2 preserves P1 ownership,
-		// startup baseline, layoutTextScale, geometry, and P1 watcher callbacks.
+		// 2. Probe-panic unidirectional cleanup with TextScale=2, StartupTextScaleFactor=2 resets to clean unbound state,
+		// invalidates text layout, wakes live window on unwind, passes Oracle, and ignores stale P1 callbacks.
 		appProbe := NewApp()
 		defer appProbe.closeApp()
 		hcProbe := newTestHeadless(t, corebridge.HeadlessConfig{
@@ -1007,6 +1014,8 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		}
 		appProbe.attachPlatform(p1)
 		hcProbe.Frame()
+		probeWakes := 0
+		hcProbe.win.setOnNeedsFrame(func() { probeWakes++ })
 		hProbeBefore := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
 		badProbe := &sysEnvRichPlatform{
 			snap: platform.SystemPreferencesSnapshot{TextScale: 2.0},
@@ -1020,74 +1029,40 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if pv != "startup-probe-boom" {
 			t.Fatalf("panic = %v, want startup-probe-boom", pv)
 		}
-		if appProbe.plat != p1 {
-			t.Fatalf("probe panic did not restore old platform P1: got %p, want %p", appProbe.plat, p1)
+		if appProbe.plat != nil {
+			t.Fatalf("probe panic did not leave clean unbound state: got %p, want nil", appProbe.plat)
 		}
-		if got := appProbe.startupTextScaleFactor(); got != 2.0 {
-			t.Fatalf("probe panic corrupted startupTextScaleFactor = %v, want 2.0", got)
+		if got := appProbe.startupTextScaleFactor(); got != 1.0 {
+			t.Fatalf("probe panic startupTextScaleFactor = %v, want 1.0", got)
 		}
-		if got := appProbe.layoutTextScale(); got != 1.0 {
-			t.Fatalf("probe panic corrupted layoutTextScale = %v, want 1.0", got)
+		if got := appProbe.layoutTextScale(); got != 2.0 {
+			t.Fatalf("probe panic layoutTextScale = %v, want 2.0", got)
 		}
-		if badProbe.detachPrefs != 1 || badProbe.detachApp != 1 || badProbe.detachLoc != 1 {
-			t.Fatalf("badProbe watchers not detached on rollback: %d/%d/%d", badProbe.detachPrefs, badProbe.detachApp, badProbe.detachLoc)
+		if badProbe.detachPrefs != 1 || badProbe.detachApp != 0 || badProbe.detachLoc != 1 {
+			t.Fatalf("badProbe watchers detach mismatch: %d/%d/%d, want 1/0/1", badProbe.detachPrefs, badProbe.detachApp, badProbe.detachLoc)
+		}
+		if probeWakes == 0 {
+			t.Fatal("probe panic unwind did not wake visible window after startupTextScale invalidation")
 		}
 		hcProbe.Frame()
 		if err := hcProbe.VerifyIncremental(); err != nil {
 			t.Fatalf("probe-panic recovery VerifyIncremental: %v", err)
 		}
 		hProbeAfter := findNodeByID(hcProbe.win.pipeline.tree.rootNode(), "probe-txt").bounds.Height
-		if hProbeAfter != hProbeBefore {
-			t.Fatalf("probe-panic rollback changed text geometry: before=%v after=%v", hProbeBefore, hProbeAfter)
+		if !(hProbeAfter > hProbeBefore*1.5) {
+			t.Fatalf("probe-panic cleanup did not invalidate text geometry: before=%v after=%v", hProbeBefore, hProbeAfter)
 		}
 		p1.mu.Lock()
 		p1.snap.Dark = true
 		p1.mu.Unlock()
 		p1.firePrefsWatcher()
 		appProbe.drainPost()
-		if appProbe.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("restored P1 prefs watcher did not update preferences: %+v", appProbe.SystemPreferences())
+		if appProbe.SystemPreferences().Appearance != AppearanceLight {
+			t.Fatalf("detached P1 prefs watcher mutated preferences after probe panic: %+v", appProbe.SystemPreferences())
 		}
 
-		// 2b. Service-panic rollback + restore-side failure branches preserve original panic and clean watchers.
-		appRestore := NewApp()
-		defer appRestore.closeApp()
-		appRestore.ensureSysOps().identity = AppIdentity{ID: "com.ambi.rb", Name: "RB", Version: "1.0"}
-		oldWatchFail := &sysEnvFullDetachPlatform{}
-		oldWatchFail.snap = platform.SystemPreferencesSnapshot{Dark: true}
-		appRestore.attachPlatform(oldWatchFail)
-		oldWatchFail.onWatchPrefs = func(func()) {
-			panic("restore-watch-boom")
-		}
-		svcFail := &sysEnvFullDetachPlatform{
-			onSetIdentity: func(platform.AppIdentity) {
-				panic("svc-identity-boom")
-			},
-		}
-		pv = expectPanic(t, "service panic with restore watcher panic preserves orig", func() {
-			appRestore.attachPlatform(svcFail)
-		})
-		if pv != "svc-identity-boom" {
-			t.Fatalf("panic = %v, want svc-identity-boom", pv)
-		}
-		if appRestore.plat != oldWatchFail || appRestore.sysEnv.Load().watchersInstalled {
-			t.Fatalf("restore watcher failure did not detach old watchers: plat=%p installed=%v",
-				appRestore.plat, appRestore.sysEnv.Load().watchersInstalled)
-		}
-		// Now oldWatchFail has watchersInstalled=false (oldHadSysWatcher=false) -> hits !snap.oldHadSysWatcher branch.
-		oldWatchFail.onWatchPrefs = nil
-		pv = expectPanic(t, "probe panic restoring old plat without prior watchers", func() {
-			appRestore.attachPlatform(badProbe)
-		})
-		if pv != "startup-probe-boom" {
-			t.Fatalf("panic = %v, want startup-probe-boom", pv)
-		}
-		if appRestore.plat != oldWatchFail {
-			t.Fatalf("expected oldWatchFail restored, got %p", appRestore.plat)
-		}
-
-		// 3. detachOldPlatform runs all 6 services unconditionally even when WatchSystemPreferences(nil) and Clipboard panic,
-		// leaves the unmounted new platform untouched, and atomically restores oldFull.
+		// 3. detachOldPlatform detaches all installed services/watchers unconditionally even when WatchSystemPreferences(nil)
+		// and Clipboard panic, leaves the unmounted new platform untouched, and leaves clean a.plat == nil.
 		appDet := NewApp()
 		defer appDet.closeApp()
 		oldFull := &sysEnvFullDetachPlatform{
@@ -1099,53 +1074,43 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		appDet.attachPlatform(oldFull)
 		unmountedNext := &sysEnvFullDetachPlatform{}
 		unmountedNext.snap = platform.SystemPreferencesSnapshot{Dark: true}
-		pv = expectPanic(t, "detachOldPlatform 6-service panic", func() {
+		pv = expectPanic(t, "detachOldPlatform installed services panic", func() {
 			appDet.attachPlatform(unmountedNext)
 		})
 		if pv != "old-prefs-boom" {
 			t.Fatalf("detachOldPlatform panic = %v, want old-prefs-boom", pv)
 		}
-		if oldFull.detachPrefs != 1 || oldFull.detachApp != 1 || oldFull.detachLoc != 1 ||
+		if oldFull.detachPrefs != 1 || oldFull.detachApp != 0 || oldFull.detachLoc != 1 ||
 			oldFull.detachClip != 1 || oldFull.detachAsync != 1 || oldFull.detachAct != 1 {
-			t.Fatalf("detachOldPlatform did not detach all 6 services once: prefs=%d app=%d loc=%d clip=%d async=%d act=%d",
+			t.Fatalf("detachOldPlatform did not detach installed sinks once: prefs=%d app=%d loc=%d clip=%d async=%d act=%d",
 				oldFull.detachPrefs, oldFull.detachApp, oldFull.detachLoc,
 				oldFull.detachClip, oldFull.detachAsync, oldFull.detachAct)
 		}
-		if appDet.plat != oldFull || appDet.startupTextScaleFactor() != 2.0 || appDet.layoutTextScale() != 1.0 {
-			t.Fatalf("detachOldPlatform panic did not restore oldFull: plat=%p scale=%v layout=%v",
+		if appDet.plat != nil || appDet.startupTextScaleFactor() != 1.0 || appDet.layoutTextScale() != 2.0 {
+			t.Fatalf("detachOldPlatform panic did not clear binding state: plat=%p scale=%v layout=%v",
 				appDet.plat, appDet.startupTextScaleFactor(), appDet.layoutTextScale())
 		}
 		if unmountedNext.asyncCalls != 0 || unmountedNext.actCalls != 0 || unmountedNext.watchPrefsCalls != 0 || unmountedNext.detachPrefs != 0 {
 			t.Fatalf("unmounted new platform was touched during detachOldPlatform panic: async=%d act=%d watch=%d detach=%d",
 				unmountedNext.asyncCalls, unmountedNext.actCalls, unmountedNext.watchPrefsCalls, unmountedNext.detachPrefs)
 		}
-		oldFull.panicOnClose = [3]any{}
-		oldFull.panicOnClip = nil
-		oldFull.mu.Lock()
-		oldFull.snap.Dark = true
-		oldFull.mu.Unlock()
-		oldFull.firePrefsWatcher()
-		appDet.drainPost()
-		if appDet.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("restored oldFull watcher after detachOldPlatform panic did not fire: %+v", appDet.SystemPreferences())
-		}
 
-		// 4. rollbackSystemWatchersIfUncommitted preserves original probe panic when rollback detach also panics,
-		// AND propagates abort-triggered rollback watcher panic while clearing pendingRebind.
+		// 4. Uncommitted cleanup preserves original probe panic when detach also panics,
+		// AND propagates abort-triggered detach panic while clearing pendingRebind.
 		appRb := NewApp()
 		defer appRb.closeApp()
 		bothPanic := &sysEnvRichPlatform{
 			panicOnClose: [3]any{"rb-detach-boom", nil, nil},
 			onProbePrefs: func() { panic("rb-orig-boom") },
 		}
-		pv = expectPanic(t, "rollback preserves original panic", func() {
+		pv = expectPanic(t, "cleanup preserves original panic", func() {
 			appRb.attachPlatform(bothPanic)
 		})
 		if pv != "rb-orig-boom" {
-			t.Fatalf("rollback panic = %v, want rb-orig-boom", pv)
+			t.Fatalf("cleanup panic = %v, want rb-orig-boom", pv)
 		}
-		if bothPanic.detachPrefs != 1 || bothPanic.detachApp != 1 || bothPanic.detachLoc != 1 {
-			t.Fatalf("rollback did not detach all 3 system watchers: %d/%d/%d",
+		if bothPanic.detachPrefs != 1 || bothPanic.detachApp != 0 || bothPanic.detachLoc != 1 {
+			t.Fatalf("cleanup did not detach installed watchers cleanly: %d/%d/%d, want 1/0/1",
 				bothPanic.detachPrefs, bothPanic.detachApp, bothPanic.detachLoc)
 		}
 
@@ -1156,18 +1121,18 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		abortDetachPanic.onWatchPrefs = func(func()) {
 			appRb.attachPlatform(nextTarget)
 		}
-		pv = expectPanic(t, "abort-triggered rollback detach panic propagates", func() {
+		pv = expectPanic(t, "abort-triggered detach panic propagates", func() {
 			appRb.attachPlatform(abortDetachPanic)
 		})
 		if pv != "abort-rollback-boom" {
-			t.Fatalf("abort rollback panic = %v, want abort-rollback-boom", pv)
+			t.Fatalf("abort detach panic = %v, want abort-rollback-boom", pv)
 		}
-		if env := appRb.sysEnv.Load(); env.pendingRebind || env.pendingRebindPlat != nil || env.watchersInstalled {
-			t.Fatalf("abort rollback panic left stale state: pending=%v installed=%v", env.pendingRebind, env.watchersInstalled)
+		if env := appRb.sysEnv.Load(); env.pendingRebind || env.pendingRebindPlat != nil || env.installedWatchers != 0 || appRb.plat != nil {
+			t.Fatalf("abort detach panic left stale state: pending=%v watchers=%v plat=%p", env.pendingRebind, env.installedWatchers, appRb.plat)
 		}
 		appRb.attachPlatform(nextTarget)
 		if appRb.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("subsequent attachPlatform after rollback panic failed: %+v", appRb.SystemPreferences())
+			t.Fatalf("subsequent attachPlatform after detach panic failed: %+v", appRb.SystemPreferences())
 		}
 	})
 
@@ -1259,8 +1224,8 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 					p1.onProbeLoc = trigger
 				}
 				app.attachPlatform(p1)
-				if p1.detachPrefs != 1 || p1.detachApp != 1 || p1.detachLoc != 1 {
-					t.Fatalf("%s/%s: uncommitted p1 watchers not detached cleanly: %d/%d/%d",
+				if p1.detachPrefs != 1 || p1.detachApp != 0 || p1.detachLoc != 1 {
+					t.Fatalf("%s/%s: uncommitted p1 watchers detach mismatch: %d/%d/%d, want 1/0/1",
 						mode, stage, p1.detachPrefs, p1.detachApp, p1.detachLoc)
 				}
 				switch stage {
@@ -1279,15 +1244,16 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 							stage, app.plat, app.SystemPreferences(), app.SystemLocale())
 					}
 					app.closeApp()
-				} else if app.canAcceptWindow() {
-					t.Fatalf("close/%s app remained open", stage)
+				} else if app.canAcceptWindow() || app.plat != nil {
+					t.Fatalf("close/%s app remained open or plat non-nil: alive=%v plat=%p", stage, app.canAcceptWindow(), app.plat)
 				}
 			}
 		}
 	})
 
-	t.Run("R3_P1_1_tx_snapshot_reenter_panic_and_restore_half_service_cleanup", func(t *testing.T) {
-		// 1. p1 reenters p2 and then panics: p1 detached completely, pending p2 discarded, oldPlat restored.
+	t.Run("R3_PlanA_unidirectional_cleanup_sinks_cap_closing_and_unwind", func(t *testing.T) {
+		// 1. Preserved R3_P1_1 case 1: p1 reenters p2 and then panics -> p1 detached by exact installed sinks,
+		// pending p2 discarded, clean unbound a.plat == nil.
 		app1 := NewApp()
 		defer app1.closeApp()
 		old1 := &sysEnvFullDetachPlatform{}
@@ -1308,13 +1274,13 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if pv != "p1-reenter-then-boom" {
 			t.Fatalf("panic = %v, want p1-reenter-then-boom", pv)
 		}
-		if app1.plat != old1 || app1.startupTextScaleFactor() != 2.0 || app1.layoutTextScale() != 1.0 {
-			t.Fatalf("old1 not restored after p1 reenter+panic: plat=%p scale=%v layout=%v",
+		if app1.plat != nil || app1.startupTextScaleFactor() != 1.0 || app1.layoutTextScale() != 2.0 {
+			t.Fatalf("p1 reenter+panic did not clear state: plat=%p scale=%v layout=%v",
 				app1.plat, app1.startupTextScaleFactor(), app1.layoutTextScale())
 		}
 		if p1Boom.lastAsyncNonNil || p1Boom.lastActNonNil || p1Boom.detachAsync != 1 || p1Boom.detachAct != 1 ||
-			p1Boom.detachPrefs != 1 || p1Boom.detachApp != 1 || p1Boom.detachLoc != 1 {
-			t.Fatalf("p1Boom not fully detached: asyncNonNil=%v actNonNil=%v detach=%d/%d/%d/%d/%d",
+			p1Boom.detachPrefs != 1 || p1Boom.detachApp != 0 || p1Boom.detachLoc != 0 {
+			t.Fatalf("p1Boom exact sink detach mismatch: asyncNonNil=%v actNonNil=%v detach=%d/%d/%d/%d/%d",
 				p1Boom.lastAsyncNonNil, p1Boom.lastActNonNil, p1Boom.detachAsync, p1Boom.detachAct,
 				p1Boom.detachPrefs, p1Boom.detachApp, p1Boom.detachLoc)
 		}
@@ -1323,48 +1289,7 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 				p2Never.asyncCalls, p2Never.watchPrefsCalls, app1.sysEnv.Load().pendingRebind)
 		}
 
-		// 2. p1 reenters p2, then p2 panics: rolls back to committed old2 (never uncommitted p1).
-		app2 := NewApp()
-		defer app2.closeApp()
-		old2 := &sysEnvFullDetachPlatform{}
-		old2.snap = platform.SystemPreferencesSnapshot{Dark: false, TextScale: 2.0}
-		old2.startupScale = 2.0
-		app2.attachPlatform(old2)
-
-		p2Panic := &sysEnvFullDetachPlatform{}
-		p2Panic.onProbePrefs = func() {
-			panic("p2-probe-boom")
-		}
-		p1Reenter := &sysEnvFullDetachPlatform{}
-		p1Reenter.onWatchPrefs = func(func()) {
-			app2.attachPlatform(p2Panic)
-		}
-		pv = expectPanic(t, "p1 reenter p2 then p2 panic", func() {
-			app2.attachPlatform(p1Reenter)
-		})
-		if pv != "p2-probe-boom" {
-			t.Fatalf("panic = %v, want p2-probe-boom", pv)
-		}
-		if app2.plat != old2 || app2.startupTextScaleFactor() != 2.0 || app2.layoutTextScale() != 1.0 {
-			t.Fatalf("p2 panic rolled back to wrong platform: got %p (p1=%p old2=%p) scale=%v",
-				app2.plat, p1Reenter, old2, app2.startupTextScaleFactor())
-		}
-		if p1Reenter.lastAsyncNonNil || p1Reenter.lastActNonNil || p1Reenter.detachAsync != 1 || p1Reenter.detachAct != 1 ||
-			p1Reenter.detachPrefs != 1 || p2Panic.lastAsyncNonNil || p2Panic.lastActNonNil || p2Panic.detachAsync != 1 || p2Panic.detachPrefs != 1 {
-			t.Fatalf("uncommitted p1/p2 leaked services: p1=%v/%v/%d/%d/%d p2=%v/%v/%d/%d",
-				p1Reenter.lastAsyncNonNil, p1Reenter.lastActNonNil, p1Reenter.detachAsync, p1Reenter.detachAct, p1Reenter.detachPrefs,
-				p2Panic.lastAsyncNonNil, p2Panic.lastActNonNil, p2Panic.detachAsync, p2Panic.detachPrefs)
-		}
-		old2.mu.Lock()
-		old2.snap.Dark = true
-		old2.mu.Unlock()
-		old2.firePrefsWatcher()
-		app2.drainPost()
-		if app2.SystemPreferences().Appearance != AppearanceDark {
-			t.Fatalf("restored old2 watcher inactive after p2 panic: %+v", app2.SystemPreferences())
-		}
-
-		// 3a. p2 detach hook reenters p3 during panic unwind -> pending p3 cleared, old3 restored.
+		// 2. Preserved R3_P1_1 case 3a: p2 detach hook reenters p3 during panic unwind -> pending p3 cleared, a.plat == nil.
 		app3 := NewApp()
 		defer app3.closeApp()
 		old3 := &sysEnvFullDetachPlatform{}
@@ -1385,12 +1310,12 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if pv != "p2-detach-hook-boom" {
 			t.Fatalf("panic = %v, want p2-detach-hook-boom", pv)
 		}
-		if app3.plat != old3 || p3Panic.asyncCalls != 0 || app3.sysEnv.Load().pendingRebind {
-			t.Fatalf("panic detach-hook reenter consulted p3: plat=%p p3Async=%d pending=%v",
+		if app3.plat != nil || p3Panic.asyncCalls != 0 || app3.sysEnv.Load().pendingRebind {
+			t.Fatalf("panic detach-hook reenter left dirty state: plat=%p p3Async=%d pending=%v",
 				app3.plat, p3Panic.asyncCalls, app3.sysEnv.Load().pendingRebind)
 		}
 
-		// 3b. Non-panic abort detach hook reenters p3 -> latest-wins switches to p3 and skips p2.
+		// 3. Preserved R3_P1_1 case 3b: non-panic abort detach hook reenters p3 -> latest-wins switches to p3 and skips p2.
 		p2Skipped := &sysEnvFullDetachPlatform{}
 		p3Win := &sysEnvFullDetachPlatform{}
 		p3Win.snap = platform.SystemPreferencesSnapshot{Dark: true}
@@ -1406,69 +1331,13 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			t.Fatalf("non-panic detach-hook reenter did not commit p3: plat=%p p2Async=%d prefs=%+v",
 				app3.plat, p2Skipped.asyncCalls, app3.SystemPreferences())
 		}
-
-		// 4. Restoring oldPlat panics mid-SetClipboardWriteHandler / mid-SetIdentity -> cleans partial handlers,
-		// advances actBindGen, clears clipboard watcherAttached, sets a.plat=nil, and preserves original panic.
-		app4 := NewApp()
-		defer app4.closeApp()
-		app4.ensureSysOps().identity = AppIdentity{ID: "com.ambi.r3", Name: "R3", Version: "1.0"}
-		unsub4 := app4.OnClipboardChange(func(DataFormat) {})
-		defer unsub4()
-		old4 := &sysEnvFullDetachPlatform{}
-		old4.snap = platform.SystemPreferencesSnapshot{Dark: false, TextScale: 2.0}
-		old4.startupScale = 2.0
-		app4.attachPlatform(old4)
-		old4.onSetAsync = func(func(platform.ClipboardWriteResult)) {
-			panic("restore-async-boom")
-		}
-		bad4 := &sysEnvFullDetachPlatform{}
-		bad4.onProbePrefs = func() {
-			panic("bad4-probe-boom")
-		}
-		genBefore := app4.actBindGen.Load()
-		detachAsyncBefore := old4.detachAsync
-		detachClipBefore := old4.detachClip
-		detachActBefore := old4.detachAct
-		pv = expectPanic(t, "restore oldPlat SetClipboardWriteHandler panic", func() {
-			app4.attachPlatform(bad4)
-		})
-		if pv != "bad4-probe-boom" {
-			t.Fatalf("panic = %v, want bad4-probe-boom", pv)
-		}
-		if app4.plat != nil || old4.lastAsyncNonNil || app4.actBindGen.Load() <= genBefore ||
-			app4.clipboard.watcherAttached || app4.startupTextScaleFactor() != 1.0 {
-			t.Fatalf("restore SetClipboardWriteHandler panic left dirty state: plat=%p asyncNonNil=%v gen=%d/%d clipAtt=%v scale=%v",
-				app4.plat, old4.lastAsyncNonNil, app4.actBindGen.Load(), genBefore, app4.clipboard.watcherAttached, app4.startupTextScaleFactor())
-		}
-		// detachOldPlatform detaches old4 once (+1 each); restore cleanup must only add +1 to AsyncClipboard.
-		if old4.detachAsync != detachAsyncBefore+2 || old4.detachClip != detachClipBefore+1 || old4.detachAct != detachActBefore+1 {
-			t.Fatalf("restore SetClipboardWriteHandler panic detach counts = async:%d/%d clip:%d/%d act:%d/%d, want +2/+1/+1",
-				old4.detachAsync, detachAsyncBefore, old4.detachClip, detachClipBefore, old4.detachAct, detachActBefore)
+		// Verify R-P1-2: p1DetachWin aborted inside WatchSystemPreferences never touched WatchAppearance/WatchLocale.
+		if p1DetachWin.detachPrefs != 1 || p1DetachWin.detachApp != 0 || p1DetachWin.detachLoc != 0 {
+			t.Fatalf("p1DetachWin over-detached uninstalled watchers: prefs=%d app=%d loc=%d",
+				p1DetachWin.detachPrefs, p1DetachWin.detachApp, p1DetachWin.detachLoc)
 		}
 
-		// 4b. Restoring oldPlat panics in SetIdentity after AsyncClipboard + WatchClipboard attached -> cleans both.
-		old4.onSetAsync = nil
-		app4.attachPlatform(old4)
-		old4.onSetIdentity = func(platform.AppIdentity) {
-			panic("restore-id-boom")
-		}
-		detachClipBefore = old4.detachClip
-		detachAsyncBefore = old4.detachAsync
-		detachActBefore = old4.detachAct
-		pv = expectPanic(t, "restore oldPlat SetIdentity panic", func() {
-			app4.attachPlatform(bad4)
-		})
-		if pv != "bad4-probe-boom" {
-			t.Fatalf("panic = %v, want bad4-probe-boom", pv)
-		}
-		if app4.plat != nil || old4.lastAsyncNonNil || app4.clipboard.watcherAttached ||
-			old4.detachAsync != detachAsyncBefore+2 || old4.detachClip != detachClipBefore+2 || old4.detachAct != detachActBefore+1 {
-			t.Fatalf("restore SetIdentity panic failed to clean async+clip watcher only: plat=%p asyncNonNil=%v clipAtt=%v detach=%d/%d %d/%d %d/%d",
-				app4.plat, old4.lastAsyncNonNil, app4.clipboard.watcherAttached,
-				old4.detachAsync, detachAsyncBefore, old4.detachClip, detachClipBefore, old4.detachAct, detachActBefore)
-		}
-
-		// 5. Identity-only platform aborting in SetIdentity (installed mask == 0) cleans cleanly without panic.
+		// 4. Preserved R3_P1_1 case 5: identity-only platform aborting in SetIdentity (installed mask == 0) switches cleanly.
 		app5 := NewApp()
 		defer app5.closeApp()
 		app5.ensureSysOps().identity = AppIdentity{ID: "com.ambi.idonly", Name: "IDOnly", Version: "1.0"}
@@ -1483,27 +1352,148 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			t.Fatalf("identity-only abort did not switch to pTarget5: plat=%p prefs=%+v", app5.plat, app5.SystemPreferences())
 		}
 
-		// 6. Restoring oldPlat closes app inside installSystemWatchers -> exits cleanly without double-detach.
-		app6 := NewApp()
-		old6 := &sysEnvFullDetachPlatform{}
-		old6.snap = platform.SystemPreferencesSnapshot{Dark: false}
-		app6.attachPlatform(old6)
-		old6.onWatchPrefs = func(func()) {
-			app6.closeApp()
+		// 5. R-P2-1: reentrant attachPlatform(nil) during detachOldPlatform (while a.plat == nil && env.attaching)
+		// must NOT hit cold fast-path no-op and must cancel mounting pNext.
+		appNilReenter := NewApp()
+		defer appNilReenter.closeApp()
+		oldNil := &sysEnvFullDetachPlatform{}
+		oldNil.snap = platform.SystemPreferencesSnapshot{Dark: false}
+		appNilReenter.attachPlatform(oldNil)
+		oldNil.onDetachAsync = func() {
+			appNilReenter.attachPlatform(nil)
 		}
-		bad6 := &sysEnvFullDetachPlatform{}
-		bad6.onProbePrefs = func() {
-			panic("bad6-probe-boom")
+		pBlocked := &sysEnvFullDetachPlatform{}
+		pBlocked.snap = platform.SystemPreferencesSnapshot{Dark: true}
+		appNilReenter.attachPlatform(pBlocked)
+		if appNilReenter.plat != nil || pBlocked.asyncCalls != 0 || pBlocked.watchPrefsCalls != 0 {
+			t.Fatalf("reentrant attachPlatform(nil) during detachOldPlatform was dropped: plat=%p async=%d watch=%d",
+				appNilReenter.plat, pBlocked.asyncCalls, pBlocked.watchPrefsCalls)
 		}
-		pv = expectPanic(t, "restore oldPlat closeApp in WatchSystemPreferences", func() {
-			app6.attachPlatform(bad6)
+
+		// 6. N-P1-1: WatchClipboard triggers closeApp() then panics (bypassing ensureClipboardWatcherAttached self-detach)
+		// -> inFlightHook cleans WatchClipboard(nil) and clears a.plat == nil with zero leak.
+		appClipPanic := NewApp()
+		unsubClipPanic := appClipPanic.OnClipboardChange(func(DataFormat) {})
+		defer unsubClipPanic()
+		pClipPanic := &sysEnvFullDetachPlatform{
+			onWatchClip: func(func()) {
+				appClipPanic.closeApp()
+				panic("watch-clip-after-close-boom")
+			},
+		}
+		pv = expectPanic(t, "WatchClipboard closeApp then panic", func() {
+			appClipPanic.attachPlatform(pClipPanic)
 		})
-		if pv != "bad6-probe-boom" {
-			t.Fatalf("panic = %v, want bad6-probe-boom", pv)
+		if pv != "watch-clip-after-close-boom" {
+			t.Fatalf("panic = %v, want watch-clip-after-close-boom", pv)
 		}
-		if app6.canAcceptWindow() || old6.prefsWatcher != nil {
-			t.Fatalf("restore closeApp left app open or watcher live: alive=%v watcher=%v",
-				app6.canAcceptWindow(), old6.prefsWatcher != nil)
+		if appClipPanic.plat != nil || pClipPanic.detachClip < 2 {
+			t.Fatalf("WatchClipboard closeApp+panic leaked watcher or plat: plat=%p detachClip=%d",
+				appClipPanic.plat, pClipPanic.detachClip)
+		}
+
+		// 7. N-P1-2: 17th committed platform triggers rebind from Batch Effect -> hits cap-16 breaker with a.plat != nil:
+		// (a) normal detach cleans a.plat == nil and records cap error; (b) detach panic propagates without swallowing.
+		runCommittedCap16 := func(detachPanic any) (*App, *sysEnvFullDetachPlatform, []error) {
+			appCapCommit := NewApp()
+			appCapCommit.postHook = appCapCommit.drainPost
+			var errs []error
+			appCapCommit.OnError(func(err error) { errs = append(errs, err) })
+			plats := make([]*sysEnvFullDetachPlatform, maxAttachPlatformRebinds+2)
+			for i := range plats {
+				plats[i] = &sysEnvFullDetachPlatform{}
+				plats[i].snap = platform.SystemPreferencesSnapshot{Dark: i%2 == 0}
+			}
+			if detachPanic != nil {
+				plats[maxAttachPlatformRebinds].panicOnClose = [3]any{detachPanic, nil, nil}
+			}
+			armed := false
+			step := 0
+			eff := Effect(&Cx{app: appCapCommit, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+				_ = appCapCommit.PreferenceSources().Appearance.Get(cx)
+				if armed && step < len(plats)-1 {
+					step++
+					appCapCommit.attachPlatform(plats[step])
+				}
+				return nil
+			})
+			t.Cleanup(eff.Dispose)
+			appCapCommit.drainPost()
+			armed = true
+			if detachPanic != nil {
+				got := expectPanic(t, "cap-16 committed detach panic", func() {
+					appCapCommit.attachPlatform(plats[0])
+				})
+				if got != detachPanic {
+					t.Fatalf("cap-16 detach panic = %v, want %v", got, detachPanic)
+				}
+			} else {
+				appCapCommit.attachPlatform(plats[0])
+			}
+			return appCapCommit, plats[maxAttachPlatformRebinds], errs
+		}
+
+		appCapOK, lastOK, errsOK := runCommittedCap16(nil)
+		defer appCapOK.closeApp()
+		if appCapOK.plat != nil || appCapOK.sysEnv.Load().installedWatchers != 0 || lastOK.detachPrefs != 1 || lastOK.detachApp != 0 || len(errsOK) != 1 {
+			t.Fatalf("committed cap-16 normal detach mismatch: plat=%p watchers=%v detach=%d/%d errs=%v",
+				appCapOK.plat, appCapOK.sysEnv.Load().installedWatchers, lastOK.detachPrefs, lastOK.detachApp, errsOK)
+		}
+		appCapBoom, lastBoom, errsBoom := runCommittedCap16("cap-detach-boom")
+		defer appCapBoom.closeApp()
+		if appCapBoom.plat != nil || appCapBoom.sysEnv.Load().attaching || lastBoom.detachPrefs != 1 || len(errsBoom) != 0 {
+			t.Fatalf("committed cap-16 panic detach mismatch: plat=%p attaching=%v detach=%d errs=%v",
+				appCapBoom.plat, appCapBoom.sysEnv.Load().attaching, lastBoom.detachPrefs, errsBoom)
+		}
+
+		// 8. plan-v3 (a): deferred appClosing (finalizingWinDepth > 0) during attachPlatformOnce ->
+		// a.isAlive() branch immediately detaches exact installed sinks and clears a.plat == nil,
+		// so subsequent drainPendingCloseAppAfterFinalize runs finishCloseApp with zero double-detach.
+		appClosingTest := NewApp()
+		unsubClosing := appClosingTest.OnClipboardChange(func(DataFormat) {})
+		defer unsubClosing()
+		pClosing := &sysEnvFullDetachPlatform{}
+		pClosing.onWatchPrefs = func(func()) {
+			appClosingTest.closeApp()
+		}
+		appClosingTest.closeBarrier.finalizingWinDepth = 1
+		appClosingTest.attachPlatform(pClosing)
+		if appClosingTest.plat != nil || !appClosingTest.isAlive() || appClosingTest.canAcceptWindow() ||
+			pClosing.detachAsync != 1 || pClosing.detachClip != 1 || pClosing.detachAct != 1 ||
+			pClosing.detachPrefs != 1 || pClosing.detachApp != 0 || pClosing.detachLoc != 0 {
+			t.Fatalf("deferred appClosing detach mismatch: plat=%p alive=%v accept=%v detach=%d/%d/%d/%d/%d/%d",
+				appClosingTest.plat, appClosingTest.isAlive(), appClosingTest.canAcceptWindow(),
+				pClosing.detachAsync, pClosing.detachClip, pClosing.detachAct,
+				pClosing.detachPrefs, pClosing.detachApp, pClosing.detachLoc)
+		}
+		appClosingTest.closeBarrier.finalizingWinDepth = 0
+		if p := appClosingTest.drainPendingCloseAppAfterFinalize(); p != nil {
+			t.Fatalf("drainPendingCloseAppAfterFinalize unexpected panic: %v", p)
+		}
+		if appClosingTest.isAlive() || pClosing.detachAsync != 1 || pClosing.detachClip != 1 ||
+			pClosing.detachAct != 1 || pClosing.detachPrefs != 1 || pClosing.detachApp != 0 || pClosing.detachLoc != 0 {
+			t.Fatalf("finishCloseApp double-detached after appClosing cleanup: alive=%v detach=%d/%d/%d/%d/%d/%d",
+				appClosingTest.isAlive(), pClosing.detachAsync, pClosing.detachClip, pClosing.detachAct,
+				pClosing.detachPrefs, pClosing.detachApp, pClosing.detachLoc)
+		}
+
+		// 9. plan-v3 (b): sysEnvBasicPlatform WatchAppearance triggers closeApp() then panics ->
+		// inFlightHook detaches attachSvcWatchAppear with zero leak.
+		appBasicPanic := NewApp()
+		pBasicPanic := &sysEnvBasicPlatform{}
+		pBasicPanic.onWatchApp = func(func()) {
+			appBasicPanic.closeApp()
+			panic("basic-watch-appear-boom")
+		}
+		pv = expectPanic(t, "basic WatchAppearance closeApp then panic", func() {
+			appBasicPanic.attachPlatform(pBasicPanic)
+		})
+		if pv != "basic-watch-appear-boom" {
+			t.Fatalf("panic = %v, want basic-watch-appear-boom", pv)
+		}
+		if appBasicPanic.plat != nil || pBasicPanic.appWatcher != nil || pBasicPanic.detachCalls < 2 {
+			t.Fatalf("basic WatchAppearance closeApp+panic leaked: plat=%p watcher=%v detach=%d",
+				appBasicPanic.plat, pBasicPanic.appWatcher != nil, pBasicPanic.detachCalls)
 		}
 	})
 
@@ -1515,9 +1505,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			appPref.closeApp()
 		}
 		appPref.attachPlatform(pPref)
-		if pPref.prefsWatcher != nil || pPref.detachPrefs < 2 || pPref.watchLocCalls != 0 {
-			t.Fatalf("WatchSystemPreferences closeApp leak: watcher=%v detach=%d watchLoc=%d",
-				pPref.prefsWatcher != nil, pPref.detachPrefs, pPref.watchLocCalls)
+		if appPref.plat != nil || pPref.prefsWatcher != nil || pPref.detachPrefs < 2 || pPref.detachApp != 0 || pPref.watchLocCalls != 0 {
+			t.Fatalf("WatchSystemPreferences closeApp leak: plat=%p watcher=%v detach=%d/%d watchLoc=%d",
+				appPref.plat, pPref.prefsWatcher != nil, pPref.detachPrefs, pPref.detachApp, pPref.watchLocCalls)
 		}
 
 		// 2. Basic Platform.WatchAppearance triggers closeApp -> symmetric nil detach.
@@ -1527,21 +1517,21 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			appBasic.closeApp()
 		}
 		appBasic.attachPlatform(pBasic)
-		if pBasic.appWatcher != nil || pBasic.detachCalls < 2 {
-			t.Fatalf("WatchAppearance closeApp leak: watcher=%v detach=%d",
-				pBasic.appWatcher != nil, pBasic.detachCalls)
+		if appBasic.plat != nil || pBasic.appWatcher != nil || pBasic.detachCalls < 2 {
+			t.Fatalf("WatchAppearance closeApp leak: plat=%p watcher=%v detach=%d",
+				appBasic.plat, pBasic.appWatcher != nil, pBasic.detachCalls)
 		}
 
-		// 3. LocaleWatcher.WatchLocale triggers closeApp -> symmetric nil detach.
+		// 3. LocaleWatcher.WatchLocale triggers closeApp -> symmetric nil detach without double-detaching prefs.
 		appLoc := NewApp()
 		pLoc := &sysEnvRichPlatform{}
 		pLoc.onWatchLoc = func(func()) {
 			appLoc.closeApp()
 		}
 		appLoc.attachPlatform(pLoc)
-		if pLoc.localeWatcher != nil || pLoc.detachLoc < 2 {
-			t.Fatalf("WatchLocale closeApp leak: watcher=%v detach=%d",
-				pLoc.localeWatcher != nil, pLoc.detachLoc)
+		if appLoc.plat != nil || pLoc.localeWatcher != nil || pLoc.detachLoc < 2 || pLoc.detachPrefs != 1 || pLoc.detachApp != 0 {
+			t.Fatalf("WatchLocale closeApp leak: plat=%p watcher=%v detach=%d/%d/%d",
+				appLoc.plat, pLoc.localeWatcher != nil, pLoc.detachPrefs, pLoc.detachApp, pLoc.detachLoc)
 		}
 	})
 }
@@ -1736,6 +1726,81 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 			t.Fatalf("locale OnError re-dirty did not latch cleanly: locCalls=%d errs=%d dirty=%v",
 				locReDirtyCalls, locReDirtyErrs, appLocReDirty.sysEnv.Load().localeNotifyDirty)
 		}
+
+		// Plan-A N-P1-2: OnError re-dirties tripped stream, dirties independent stream, then panics ->
+		// defer clears tripped stream dirty flag while preserving and scheduling independent stream delivery.
+		appPanicTripPref := NewApp()
+		defer appPanicTripPref.closeApp()
+		prefTripCalls := 0
+		locSurviveCalls := 0
+		appPanicTripPref.OnError(func(error) {
+			flipped := appPanicTripPref.SystemPreferences()
+			if flipped.Appearance == AppearanceLight {
+				flipped.Appearance = AppearanceDark
+			} else {
+				flipped.Appearance = AppearanceLight
+			}
+			appPanicTripPref.applySystemPreferences(flipped, true)
+			appPanicTripPref.applySystemLocale(Locale{Languages: []string{"it-IT"}, RegionalFormat: "it-IT"})
+			panic("pref-onerror-trip-boom")
+		})
+		appPanicTripPref.OnSystemPreferencesChange(func(p SystemPreferences) {
+			prefTripCalls++
+			next := p
+			if next.Appearance == AppearanceLight {
+				next.Appearance = AppearanceDark
+			} else {
+				next.Appearance = AppearanceLight
+			}
+			appPanicTripPref.applySystemPreferences(next, true)
+		})
+		appPanicTripPref.OnSystemLocaleChange(func(Locale) { locSurviveCalls++ })
+		startTrip := defaultSystemPreferences()
+		startTrip.Appearance = AppearanceDark
+		pvTrip := expectPanic(t, "pref OnError re-dirty then panic", func() {
+			appPanicTripPref.applySystemPreferences(startTrip, true)
+		})
+		if pvTrip != "pref-onerror-trip-boom" {
+			t.Fatalf("panic = %v, want pref-onerror-trip-boom", pvTrip)
+		}
+		if appPanicTripPref.sysEnv.Load().prefNotifyDirty {
+			t.Fatal("tripped prefNotifyDirty remained true after OnError panic unwind")
+		}
+		appPanicTripPref.drainPost()
+		if prefTripCalls != maxSystemOutboxDrainSteps || locSurviveCalls != 1 {
+			t.Fatalf("post-unwind independent locale delivery mismatch: pref=%d loc=%d", prefTripCalls, locSurviveCalls)
+		}
+
+		// Symmetric locale OnError re-dirty then panic.
+		appPanicTripLoc := NewApp()
+		defer appPanicTripLoc.closeApp()
+		locTripCalls := 0
+		appPanicTripLoc.OnError(func(error) {
+			if appPanicTripLoc.SystemLocale().RegionalFormat == "fr-FR" {
+				appPanicTripLoc.applySystemLocale(Locale{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"})
+			} else {
+				appPanicTripLoc.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+			}
+			panic("locale-onerror-trip-boom")
+		})
+		appPanicTripLoc.OnSystemLocaleChange(func(l Locale) {
+			locTripCalls++
+			if l.RegionalFormat == "fr-FR" {
+				appPanicTripLoc.applySystemLocale(Locale{Languages: []string{"de-DE"}, RegionalFormat: "de-DE"})
+			} else {
+				appPanicTripLoc.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+			}
+		})
+		pvTripLoc := expectPanic(t, "locale OnError re-dirty then panic", func() {
+			appPanicTripLoc.applySystemLocale(Locale{Languages: []string{"fr-FR"}, RegionalFormat: "fr-FR"})
+		})
+		if pvTripLoc != "locale-onerror-trip-boom" {
+			t.Fatalf("panic = %v, want locale-onerror-trip-boom", pvTripLoc)
+		}
+		if locTripCalls != maxSystemOutboxDrainSteps || appPanicTripLoc.sysEnv.Load().localeNotifyDirty {
+			t.Fatalf("tripped localeNotifyDirty remained dirty after OnError panic: calls=%d dirty=%v",
+				locTripCalls, appPanicTripLoc.sysEnv.Load().localeNotifyDirty)
+		}
 	})
 
 	t.Run("schedulePost_runaway_breaker_clears_outboxPostScheduled", func(t *testing.T) {
@@ -1864,6 +1929,251 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		}
 		if sideEffectWakes == 0 {
 			t.Fatal("drainSystemOutboxes unwind did not wake window with pending side effects")
+		}
+
+		// Plan-A N-P2-1/N-P2-2/R-P2-2: Unwind wake behavior, wakeVisibleLiveWindows panic preserving outbox,
+		// multi-window uncatchable aggregation, in-flight uncatchable precedence, hidden/closed skip, and applySystemLocale unwind.
+		// (a) Text dirty with notify=false wakes visible window on unwind while hidden window and pure Div are skipped.
+		appTextWake := NewApp()
+		defer appTextWake.closeApp()
+		appTextWake.postHook = appTextWake.drainPost
+		hcVisText := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appTextWake,
+			Width:  160,
+			Height: 80,
+			Root:   Text("Scale text").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcVisText.Close()
+		hcHidText := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appTextWake,
+			Width:  160,
+			Height: 80,
+			Root:   Text("Hidden text").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcHidText.Close()
+		hcVisText.Frame()
+		hcHidText.Frame()
+		hcHidText.win.hidden = true
+		visWakes, hidWakes := 0, 0
+		hcVisText.win.setOnNeedsFrame(func() { visWakes++ })
+		hcHidText.win.setOnNeedsFrame(func() { hidWakes++ })
+		boomOnce := true
+		effText := Effect(&Cx{app: appTextWake, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if appTextWake.PreferenceSources().TextScale.Get(cx) > 1.5 && boomOnce {
+				boomOnce = false
+				panic("text-scale-unwind-boom")
+			}
+			return nil
+		})
+		defer effText.Dispose()
+		appTextWake.drainPost()
+		scaled := defaultSystemPreferences()
+		scaled.TextScale = 2.0
+		pvScaled := expectPanic(t, "applySystemPreferences notify=false unwind wake", func() {
+			appTextWake.applySystemPreferences(scaled, false)
+		})
+		if pvScaled != "text-scale-unwind-boom" {
+			t.Fatalf("panic = %v, want text-scale-unwind-boom", pvScaled)
+		}
+		if visWakes == 0 || hidWakes != 0 {
+			t.Fatalf("unwind wake mismatch: vis=%d (>0) hid=%d (0)", visWakes, hidWakes)
+		}
+
+		// Pure Div (no text invalidation, no reactive read): unwind wakes 0 times.
+		appDiv := NewApp()
+		defer appDiv.closeApp()
+		appDiv.postHook = appDiv.drainPost
+		hcDiv := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appDiv,
+			Width:  100,
+			Height: 60,
+			Root:   Div().Style(NewStyle().Width(100).Height(60).Build()),
+		})
+		defer hcDiv.Close()
+		hcDiv.Frame()
+		divWakes := 0
+		hcDiv.win.setOnNeedsFrame(func() { divWakes++ })
+		divBoom := true
+		effDiv := Effect(&Cx{app: appDiv, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if appDiv.PreferenceSources().TextScale.Get(cx) > 1.5 && divBoom {
+				divBoom = false
+				panic("div-unwind-boom")
+			}
+			return nil
+		})
+		defer effDiv.Dispose()
+		appDiv.drainPost()
+		expectPanic(t, "pure Div unwind 0 wakes", func() {
+			appDiv.applySystemPreferences(scaled, false)
+		})
+		if divWakes != 0 {
+			t.Fatalf("pure Div got %d unexpected wakes on unwind", divWakes)
+		}
+
+		// (b) wakeVisibleLiveWindows() panicking in applySystemPreferences and applySystemLocale preserves dirty outbox.
+		appWakePref := NewApp()
+		defer appWakePref.closeApp()
+		hcWP := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appWakePref,
+			Width:  120,
+			Height: 60,
+			Root:   Text("WakePref").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcWP.Close()
+		hcWP.Frame()
+		wakePrefDelivered := 0
+		appWakePref.OnSystemPreferencesChange(func(SystemPreferences) { wakePrefDelivered++ })
+		wpArmed := true
+		hcWP.win.setOnNeedsFrame(func() {
+			if wpArmed {
+				wpArmed = false
+				panic("pref-wake-boom")
+			}
+		})
+		pvWP := expectPanic(t, "applySystemPreferences wakeVisibleLiveWindows panic preserves outbox", func() {
+			appWakePref.applySystemPreferences(scaled, true)
+		})
+		if pvWP != "pref-wake-boom" {
+			t.Fatalf("panic = %v, want pref-wake-boom", pvWP)
+		}
+		appWakePref.drainPost()
+		if wakePrefDelivered != 1 {
+			t.Fatalf("dirty pref outbox dropped when wakeVisibleLiveWindows panicked: delivered=%d", wakePrefDelivered)
+		}
+
+		appWakeLoc := NewApp()
+		defer appWakeLoc.closeApp()
+		hcWL := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appWakeLoc,
+			Width:  120,
+			Height: 60,
+			Root:   Text("WakeLoc").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcWL.Close()
+		hcWL.Frame()
+		wakeLocDelivered := 0
+		appWakeLoc.OnSystemLocaleChange(func(Locale) { wakeLocDelivered++ })
+		wlArmed := true
+		hcWL.win.setOnNeedsFrame(func() {
+			if wlArmed {
+				wlArmed = false
+				panic("loc-wake-boom")
+			}
+		})
+		pvWL := expectPanic(t, "applySystemLocale wakeVisibleLiveWindows panic preserves outbox", func() {
+			appWakeLoc.applySystemLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
+		})
+		if pvWL != "loc-wake-boom" {
+			t.Fatalf("panic = %v, want loc-wake-boom", pvWL)
+		}
+		appWakeLoc.drainPost()
+		if wakeLocDelivered != 1 {
+			t.Fatalf("dirty locale outbox dropped when wakeVisibleLiveWindows panicked: delivered=%d", wakeLocDelivered)
+		}
+
+		// (c) Dual visible windows uncatchable aggregation visits BOTH windows and preserves first uncatchable,
+		// AND in-flight uncatchable A is never overwritten by wake uncatchable B.
+		appUnc := NewApp()
+		defer appUnc.closeApp()
+		appUnc.postHook = appUnc.drainPost
+		hcU1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appUnc,
+			Width:  120,
+			Height: 60,
+			Root:   Text("U1").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcU1.Close()
+		hcU2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appUnc,
+			Width:  120,
+			Height: 60,
+			Root:   Text("U2").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcU2.Close()
+		hcU1.Frame()
+		hcU2.Frame()
+		u1Called, u2Called := 0, 0
+		errU1 := lifecyclePhaseError{op: "wake-u1", phase: "test"}
+		errU2 := lifecyclePhaseError{op: "wake-u2", phase: "test"}
+		errInFlight := lifecyclePhaseError{op: "in-flight", phase: "test"}
+		hcU1.win.setOnNeedsFrame(func() {
+			u1Called++
+			panic(errU1)
+		})
+		hcU2.win.setOnNeedsFrame(func() {
+			u2Called++
+			panic(errU2)
+		})
+		// First case: catchable Effect panic triggers unwind -> both windows visited, uncatchable errU1 upgrades catchable panic.
+		uncMode := 1
+		effUnc := Effect(&Cx{app: appUnc, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			ts := appUnc.PreferenceSources().TextScale.Get(cx)
+			if uncMode == 1 && ts == 2.0 {
+				uncMode = 2
+				panic("catchable-effect-boom")
+			}
+			if uncMode == 2 && ts == 2.5 {
+				uncMode = 0
+				panic(errInFlight)
+			}
+			return nil
+		})
+		defer effUnc.Dispose()
+		appUnc.drainPost()
+		pvU := expectPanic(t, "dual window uncatchable aggregation", func() {
+			appUnc.applySystemPreferences(scaled, false)
+		})
+		if pvU != errU1 || u1Called != 1 || u2Called != 1 {
+			t.Fatalf("dual window uncatchable aggregation mismatch: pv=%#v u1=%d u2=%d", pvU, u1Called, u2Called)
+		}
+		// Second case: in-flight uncatchable A must NOT be overwritten by wake uncatchable B.
+		u1Called, u2Called = 0, 0
+		scaled25 := defaultSystemPreferences()
+		scaled25.TextScale = 2.5
+		pvInFlight := expectPanic(t, "in-flight uncatchable preserved over wake uncatchable", func() {
+			appUnc.applySystemPreferences(scaled25, false)
+		})
+		if pvInFlight != errInFlight || u1Called != 1 || u2Called != 1 {
+			t.Fatalf("in-flight uncatchable overwritten: pv=%#v u1=%d u2=%d", pvInFlight, u1Called, u2Called)
+		}
+
+		// (d) First window wake closing App breaks loop before waking second window.
+		appBreak := NewApp()
+		appBreak.postHook = appBreak.drainPost
+		hcB1 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appBreak,
+			Width:  120,
+			Height: 60,
+			Root:   Text("B1").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcB1.Close()
+		hcB2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appBreak,
+			Width:  120,
+			Height: 60,
+			Root:   Text("B2").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hcB2.Close()
+		hcB1.Frame()
+		hcB2.Frame()
+		b2Wakes := 0
+		hcB1.win.setOnNeedsFrame(func() { appBreak.closeApp() })
+		hcB2.win.setOnNeedsFrame(func() { b2Wakes++ })
+		breakArmed := true
+		effBreak := Effect(&Cx{app: appBreak, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
+			if appBreak.PreferenceSources().TextScale.Get(cx) > 1.5 && breakArmed {
+				breakArmed = false
+				panic("break-on-close-boom")
+			}
+			return nil
+		})
+		defer effBreak.Dispose()
+		appBreak.drainPost()
+		pvBreak := expectPanic(t, "wake loop breaks on closeApp", func() {
+			appBreak.applySystemPreferences(scaled, false)
+		})
+		if pvBreak != "break-on-close-boom" || b2Wakes != 0 {
+			t.Fatalf("wake loop did not break after closeApp: pv=%v b2Wakes=%d", pvBreak, b2Wakes)
 		}
 	})
 

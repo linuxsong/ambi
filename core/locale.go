@@ -492,7 +492,16 @@ func (a *App) applySystemLocale(next Locale) {
 		return
 	}
 	normalReturn := false
-	defer a.finishSystemOutboxOnUnwind(env, &normalReturn)
+	defer func() {
+		if normalReturn {
+			return
+		}
+		orig := recover()
+		cleanupPanic := a.finishSystemOutboxOnUnwindCollectPanic(env)
+		if finalPanic := mergePanic(orig, cleanupPanic); finalPanic != nil {
+			panic(finalPanic)
+		}
+	}()
 	a.Batch(func() {
 		if effChanged {
 			a.syncEffectiveLocaleAndFontsInBatch(env, prevEff.Languages)
@@ -501,11 +510,13 @@ func (a *App) applySystemLocale(next Locale) {
 			env.localeNotifyDirty = true
 		}
 	})
-	normalReturn = true
-	if effChanged {
+	if effChanged && a.canAcceptWindow() {
 		a.wakeVisibleLiveWindows()
 	}
-	a.flushOrScheduleSystemOutboxes()
+	normalReturn = true
+	if a.canAcceptWindow() {
+		a.flushOrScheduleSystemOutboxes()
+	}
 }
 
 func (a *App) ensureHeadlessSystemLocaleSeeded() {

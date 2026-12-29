@@ -1362,7 +1362,7 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRelationSet takes no arguments")
 		}
-		return []any{[]relationEntry{}}, nil
+		return []any{buildRelationSet(busName, win, node)}, nil
 	case "GetRole":
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRole takes no arguments")
@@ -1411,6 +1411,45 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 	default:
 		return nil, makeDBusError(errUnknownMethod, method)
 	}
+}
+
+func buildRelationSet(busName string, win *winSnapshot, node *pubNode) []relationEntry {
+	if node == nil || win == nil || node.relations == nil {
+		return []relationEntry{}
+	}
+	rel := node.relations
+	var out []relationEntry
+	appendRelationEntry(&out, busName, win, RelationLabelFor, rel.labelFor)
+	appendRelationEntry(&out, busName, win, RelationLabelledBy, rel.labelledBy)
+	appendRelationEntry(&out, busName, win, RelationDescriptionFor, rel.descriptionFor)
+	appendRelationEntry(&out, busName, win, RelationDescribedBy, rel.describedBy)
+	if len(out) == 0 {
+		return []relationEntry{}
+	}
+	return out
+}
+
+func appendRelationEntry(out *[]relationEntry, busName string, win *winSnapshot, kind Relation, targetIDs []uint64) {
+	if len(targetIDs) == 0 {
+		return
+	}
+	refs := make([]objectRef, 0, len(targetIDs))
+	for _, tid := range targetIDs {
+		if win.nodes[tid] == nil {
+			continue
+		}
+		refs = append(refs, objectRef{
+			Name: busName,
+			Path: formatNodePath(win.winEpoch, tid),
+		})
+	}
+	if len(refs) == 0 {
+		return
+	}
+	*out = append(*out, relationEntry{
+		Relation: uint32(kind),
+		Targets:  refs,
+	})
 }
 
 func handleGetChildAtIndex(snap *busSnapshot, win *winSnapshot, node *pubNode, busName string, body []any) ([]any, error) {

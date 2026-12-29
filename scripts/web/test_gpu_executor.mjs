@@ -267,6 +267,7 @@ function makeMockGL2(opts = {}) {
     vaos: new Set(),
   };
   let nextID = 1;
+  let unpackRowLength = 0;
   let lost = Boolean(opts.initiallyLost);
   let loseOnBufferSubData = Boolean(opts.loseOnBufferSubData);
   let loseOnTexSubImage = Boolean(opts.loseOnTexSubImage);
@@ -357,6 +358,7 @@ function makeMockGL2(opts = {}) {
     RENDERER: 0x1f01,
     VERSION: 0x1f02,
     UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_ROW_LENGTH: 0x0cf2,
     PACK_ALIGNMENT: 0x0d05,
 
     isContextLost: () => lost,
@@ -453,19 +455,24 @@ function makeMockGL2(opts = {}) {
     texParameteri() {},
     pixelStorei(p, v) {
       if (p === gl.UNPACK_ALIGNMENT) maybeThrowOnce("pixelStoreUnpack");
+      if (p === gl.UNPACK_ROW_LENGTH) {
+        maybeThrowOnce("pixelStoreUnpackRowLength");
+        unpackRowLength = v;
+      }
       if (p === gl.PACK_ALIGNMENT) maybeThrowOnce("pixelStorePack");
       stats.pixelStoreCalls.push([p, v]);
     },
     texSubImage2D(t, lvl, ox, oy, w, h, fmt, type, src) {
       stats.texSubImageCalls += 1;
       const tx = currentTex();
-      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null });
+      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteLen: src.byteLength });
       const u8 = src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
       const bpp = fmt === gl.RED ? 1 : (type === gl.FLOAT ? 16 : 4);
+      const rowStride = unpackRowLength > 0 ? unpackRowLength * bpp : w * bpp;
       for (let r = 0; r < h; r += 1) {
         for (let c = 0; c < w; c += 1) {
           const d = ((oy + r) * tx.w + (ox + c)) * 4;
-          const s = (r * w + c) * bpp;
+          const s = r * rowStride + c * bpp;
           tx.pixels[d] = u8[s];
           tx.pixels[d + 1] = bpp >= 4 ? u8[s + 1] : 0;
           tx.pixels[d + 2] = bpp >= 4 ? u8[s + 2] : 0;
@@ -757,6 +764,7 @@ function makeMockGL2(opts = {}) {
     setProgramFail(prog, v) { programFail.set(prog, Boolean(v)); },
     throwOnce(name, msg = `${name} boom`, count = 1) { throwOnceMap.set(name, { msg, remaining: count }); },
     getActiveUnit: () => curActiveUnit,
+    findTexture: (id) => Array.from(live.textures).find((tx) => tx.id === id),
     liveCounts: () => ({
       buffers: live.buffers.size,
       textures: live.textures.size,
@@ -2532,6 +2540,100 @@ async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
     assert.equal(e.writeDirect(1, 30, 0, stagingOff, 16, metaOff, 40), "");
     assert.equal(m.stats.activeTextureLog[0], 0);
     assert.equal(m.stats.texSubImageLog[0].unit, 0);
+    // Now test WebGL2 UNPACK_ROW_LENGTH zero-copy strided uploads (RGBA8, RGBA32F),
+    // non-multiple fallback, reset-to-0 after upload, and error-sentinel self-healing.
+    const writeMeta = (off, x, y, z, w, h, d, lOff, bpr, rpi) => {
+      const dv = new DataView(mem.buffer);
+      dv.setUint32(off + 0, x, true);
+      dv.setUint32(off + 4, y, true);
+      dv.setUint32(off + 8, z, true);
+      dv.setUint32(off + 12, bpr, true);
+      dv.setUint32(off + 16, rpi, true);
+      dv.setUint32(off + 20, w, true);
+      dv.setUint32(off + 24, h, true);
+      dv.setUint32(off + 28, d, true);
+      writeU64(dv, off + 32, lOff);
+    };
+    const findTex = (id) => m.findTexture(id);
+    cmd.reset();
+    cmd.u8(2); cmd.u64(140); cmd.u32(2); cmd.u64(0x17); cmd.u32(5); cmd.u32(3); cmd.u32(1); cmd.str("rgba8_strided");
+    cmd.u8(2); cmd.u64(141); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rgba32f_strided");
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+
+    // 1) RGBA8 horizontal tile: bpr=64 (16 px) > tightRow=20 (5 px), tight last row (no trailing padding).
+    const srcU8 = new Uint8Array(mem.buffer, stagingOff, 2 * 64 + 5 * 4);
+    srcU8.fill(0xee);
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 5; c += 1) {
+        const p = r * 64 + c * 4;
+        srcU8[p + 0] = r * 50 + c;
+        srcU8[p + 1] = 100 + c;
+        srcU8[p + 2] = 200 + r;
+        srcU8[p + 3] = 255;
+      }
+    }
+    writeMeta(metaOff, 0, 0, 0, 5, 3, 1, 0, 64, 3);
+    m.stats.texSubImageLog.length = 0;
+    m.stats.pixelStoreCalls.length = 0;
+    assert.equal(e.writeDirect(1, 140, 0, stagingOff, srcU8.byteLength, metaOff, 40), "");
+    assert.equal(m.stats.texSubImageLog[0].buffer, mem.buffer, "RGBA8 strided upload must be zero-copy (no uploadScratch)");
+    assert.equal(m.stats.texSubImageLog[0].unpackRowLength, 16);
+    assert.equal(m.stats.texSubImageLog[0].byteLen, srcU8.byteLength);
+    assert.deepEqual(m.stats.pixelStoreCalls.slice(-2), [[m.gl.UNPACK_ROW_LENGTH, 16], [m.gl.UNPACK_ROW_LENGTH, 0]]);
+    const rgbaTex = findTex(m.stats.texSubImageLog[0].id);
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 5; c += 1) {
+        const d = (r * 5 + c) * 4;
+        assert.deepEqual(Array.from(rgbaTex.pixels.subarray(d, d + 4)), [r * 50 + c, 100 + c, 200 + r, 255]);
+      }
+    }
+
+    // 2) RGBA32F aligned strided upload: bpr=64 (4 px) > tightRow=32 (2 px).
+    const f32Data = new Float32Array(mem.buffer, stagingOff, (64 + 32) / 4);
+    f32Data.fill(0);
+    f32Data[0] = 1; f32Data[4] = 2;
+    f32Data[16] = 3; f32Data[20] = 4;
+    writeMeta(metaOff, 0, 0, 0, 2, 2, 1, 0, 64, 2);
+    m.stats.texSubImageLog.length = 0;
+    m.stats.pixelStoreCalls.length = 0;
+    assert.equal(e.writeDirect(1, 141, 0, stagingOff, 96, metaOff, 40), "");
+    assert.equal(m.stats.texSubImageLog[0].buffer, mem.buffer, "RGBA32F aligned strided upload must be zero-copy");
+    assert.equal(m.stats.texSubImageLog[0].unpackRowLength, 4);
+    assert.deepEqual(m.stats.pixelStoreCalls.slice(-2), [[m.gl.UNPACK_ROW_LENGTH, 4], [m.gl.UNPACK_ROW_LENGTH, 0]]);
+
+    // 3) Unaligned bpr (22 not divisible by bpp=4) falls back to scratch with UNPACK_ROW_LENGTH=0.
+    const oddU8 = new Uint8Array(mem.buffer, stagingOff, 2 * 22 + 20);
+    oddU8.fill(0x77);
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 5; c += 1) {
+        const p = r * 22 + c * 4;
+        oddU8[p + 0] = r + 10;
+        oddU8[p + 1] = c + 20;
+        oddU8[p + 2] = 30;
+        oddU8[p + 3] = 255;
+      }
+    }
+    writeMeta(metaOff, 0, 0, 0, 5, 3, 1, 0, 22, 3);
+    m.stats.texSubImageLog.length = 0;
+    assert.equal(e.writeDirect(1, 140, 0, stagingOff, oddU8.byteLength, metaOff, 40), "");
+    assert.notEqual(m.stats.texSubImageLog[0].buffer, mem.buffer, "unaligned bpr must fall back to uploadScratch");
+    assert.equal(m.stats.texSubImageLog[0].unpackRowLength, 0);
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 5; c += 1) {
+        const d = (r * 5 + c) * 4;
+        assert.deepEqual(Array.from(rgbaTex.pixels.subarray(d, d + 4)), [r + 10, c + 20, 30, 255]);
+      }
+    }
+
+    // 4) setUnpackRowLength exception sentinel self-heals on next upload (count=2 leaves sentinel -1 after finally).
+    writeMeta(metaOff, 0, 0, 0, 5, 3, 1, 0, 64, 3);
+    m.throwOnce("pixelStoreUnpackRowLength", "rowLength sentinel", 2);
+    assert.match(e.writeDirect(1, 140, 0, stagingOff, srcU8.byteLength, metaOff, 40), /rowLength sentinel/);
+    m.stats.pixelStoreCalls.length = 0;
+    writeMeta(metaOff, 0, 0, 0, 5, 3, 1, 0, 20, 3);
+    assert.equal(e.writeDirect(1, 140, 0, stagingOff, 5 * 3 * 4, metaOff, 40), "");
+    assert.ok(m.stats.pixelStoreCalls.some(([p, v]) => p === m.gl.UNPACK_ROW_LENGTH && v === 0), "sentinel must restore UNPACK_ROW_LENGTH=0");
+
     e.dispose();
     assertAllGLObjectsFreed(m, "p1_3_active_tex_sentinel");
   }
@@ -3255,6 +3357,11 @@ async function main() {
     gl2_set_attrib_ptr_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_ptr_sentinel", "glState.attribPtr[loc] = undefined;", "function setVertexAttribPointer(loc, glBuf, stride, offset) {"),
     gl2_set_attrib_div_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_div_sentinel", "glState.divisorSetMask &= ~bit;", "function setVertexAttribDivisor1(loc) {"),
     gl2_set_unpack_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_unpack_sentinel", "glState.unpackAlign = -1;", "function setUnpackAlignment(align) {"),
+    gl2_set_unpack_row_length_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_unpack_row_length_sentinel", "glState.unpackRowLength = -1;", "function setUnpackRowLength(rowLength) {"),
+    gl2_upload_rgba8_row_length: assertHit(gl2Cov, gl2Src, "gl2:upload_rgba8_row_length", "rowLength = effBpr / spec.bpp;\n      uploadView = data.subarray(lOff, lOff + needBytes);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_upload_rgba32f_row_length: assertHit(gl2Cov, gl2Src, "gl2:upload_rgba32f_row_length", "rowLength = effBpr / spec.bpp;\n        uploadView = new Float32Array(data.buffer, absOff, needBytes / 4);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_upload_unaligned_scratch: assertHit(gl2Cov, gl2Src, "gl2:upload_unaligned_scratch", "const dst = new Uint8Array(ensureUploadScratch(tightTotal), 0, tightTotal);\n      for (let row = 0; row < h; row += 1) {\n        const s = lOff + row * effBpr;", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_upload_row_length_reset: assertHit(gl2Cov, gl2Src, "gl2:upload_row_length_reset", "if (rowLength > 0 || glState.unpackRowLength !== 0) {\n        safeCall(() => setUnpackRowLength(0));\n      }", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
     gl2_set_pack_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_pack_sentinel", "glState.packAlign = -1;", "function setPackAlignment(align) {"),
     gl2_ensure_scratch_invalidate: assertHit(gl2Cov, gl2Src, "gl2:ensure_scratch_invalidate", "invalidateUBOSlotsForBuffer(slot.glBuf);", "function ensureScratchUBO(bindingPoint, byteLen) {"),
     gl2_close_pending_programs: assertHit(gl2Cov, gl2Src, "gl2:close_pending_programs", "for (const host of pendingPrograms) seen.add(host);", "function closeFence() {"),

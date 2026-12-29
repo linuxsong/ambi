@@ -27,10 +27,11 @@ const pinnedVersion uint32 = 0x1d000101
 // package uses bound exactly once. A Library is never unloaded: native
 // callbacks and handles may outlive any Go owner.
 type Library struct {
-	path    string
-	handle  uintptr
-	version uint32
-	fn      procs
+	path            string
+	handle          uintptr
+	version         uint32
+	fn              procs
+	deviceGetLimits func(uintptr, *wgpuLimits) uint32
 }
 
 // Path returns the file the library was loaded from.
@@ -196,6 +197,12 @@ func loadPath(path string) (*Library, error) {
 		closeLibrary(handle)
 		return nil, err
 	}
+	limitsSym, err := librarySymbol(handle, "wgpuDeviceGetLimits")
+	if err != nil {
+		closeLibrary(handle)
+		return nil, fmt.Errorf("missing symbol wgpuDeviceGetLimits: %w", err)
+	}
+	purego.RegisterFunc(&lib.deviceGetLimits, limitsSym)
 	if libraries.byPath == nil {
 		libraries.byPath = map[string]*Library{}
 	}

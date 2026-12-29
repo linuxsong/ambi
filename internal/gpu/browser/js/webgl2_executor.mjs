@@ -395,6 +395,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       divisorSetMask: 0,
       enabledAttribMask: 0,
       unpackAlign: 4,
+      unpackRowLength: 0,
       packAlign: 4,
       hasUnflushedCommands: false,
     };
@@ -689,6 +690,17 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       glState.unpackAlign = align;
     } catch (err) {
       glState.unpackAlign = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackRowLength(rowLength) {
+    if (glState.unpackRowLength === rowLength) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowLength);
+      glState.unpackRowLength = rowLength;
+    } catch (err) {
+      glState.unpackRowLength = -1;
       throw err;
     }
   }
@@ -1485,6 +1497,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const tightRow = w * spec.bpp;
     const tightTotal = tightRow * h;
     let uploadView;
+    let rowLength = 0;
 
     if (tex.format === FORMAT_BGRA8UNORM) {
       const dst = new Uint8Array(ensureUploadScratch(tightTotal), 0, tightTotal);
@@ -1496,6 +1509,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       const absOff = data.byteOffset + lOff;
       if (effBpr === tightRow && (absOff & 3) === 0) {
         uploadView = new Float32Array(data.buffer, absOff, tightTotal / 4);
+      } else if (effBpr % spec.bpp === 0 && (absOff & 3) === 0) {
+        rowLength = effBpr / spec.bpp;
+        uploadView = new Float32Array(data.buffer, absOff, needBytes / 4);
       } else {
         const scratch = ensureUploadScratch(tightTotal);
         const dstBytes = new Uint8Array(scratch, 0, tightTotal);
@@ -1507,6 +1523,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       }
     } else if (effBpr === tightRow) {
       uploadView = data.subarray(lOff, lOff + tightTotal);
+    } else if (effBpr % spec.bpp === 0) {
+      rowLength = effBpr / spec.bpp;
+      uploadView = data.subarray(lOff, lOff + needBytes);
     } else {
       const dst = new Uint8Array(ensureUploadScratch(tightTotal), 0, tightTotal);
       for (let row = 0; row < h; row += 1) {
@@ -1521,9 +1540,13 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       setActiveTexture(unit);
       bindTexture2D(unit, tex.glTex);
       setUnpackAlignment(1);
+      setUnpackRowLength(rowLength);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, ox, oy, w, h, spec.format, spec.type, uploadView);
       glState.hasUnflushedCommands = true;
     } finally {
+      if (rowLength > 0 || glState.unpackRowLength !== 0) {
+        safeCall(() => setUnpackRowLength(0));
+      }
       safeCall(() => bindTexture2D(unit, null));
     }
     drainGLErrorsIfScoped();

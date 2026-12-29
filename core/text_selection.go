@@ -173,12 +173,35 @@ type readOnlyTextSelectionState struct {
 	scopeID       NodeID
 	anchor        readOnlySelectionPoint
 	focus         readOnlySelectionPoint
+	focusAffinity text.Affinity
 	strictMidIDs  []NodeID
 	strictMidHash uint64
 	hasGoalX      bool
 	goalXPx       float32
 	copyInFlight  bool
 	drag          readOnlySelectionDrag
+}
+
+func (s *readOnlyTextSelectionState) resetActive() {
+	s.active = false
+	s.scopeID = 0
+	s.anchor = readOnlySelectionPoint{}
+	s.focus = readOnlySelectionPoint{}
+	s.focusAffinity = text.AffinityStrong
+	s.strictMidIDs = nil
+	s.strictMidHash = 0
+	s.hasGoalX = false
+	s.goalXPx = 0
+}
+
+func (w *Window) hasActiveSelectionOrDragForScope(scopeID NodeID) bool {
+	if w == nil || !scopeID.Valid() {
+		return false
+	}
+	if w.textSel.active && w.textSel.scopeID == scopeID {
+		return true
+	}
+	return w.textSel.drag.active && !w.textSel.drag.stale && w.textSel.drag.scopeID == scopeID
 }
 
 type pendingReadOnlyLink struct {
@@ -409,7 +432,7 @@ func enclosingSelectionScopeRoot(t *treeStore, n *RenderNode) *RenderNode {
 		if cur.flags&flagSelectionExcluded != 0 {
 			break
 		}
-		if cur != textNode && (cur.kind == kindEditableText || cur.kind == kindCanvas || nodeHasSelectionBlockingInteraction(cur)) {
+		if cur.kind == kindEditableText || cur.kind == kindCanvas || nodeHasSelectionBlockingInteraction(cur) {
 			break
 		}
 	}
@@ -703,7 +726,11 @@ func (p *framePipeline) predictWillFocusEditable(root *RenderNode, st *presentRe
 		plan := computeFocusSettlementPlan(p.tree, root, &p.tree.verifyFocusInput, workStack, resolveRef, nil)
 		nextFocus = plan.nextFocus
 	} else {
-		if p.win == nil || p.win.closed || !p.win.textSel.active {
+		if p.win == nil || p.win.closed {
+			return false
+		}
+		hasLiveDrag := p.win.textSel.drag.active && !p.win.textSel.drag.stale
+		if !p.win.textSel.active && !hasLiveDrag {
 			return false
 		}
 		nextFocus = p.predictSettledFocus(root, st)
@@ -742,6 +769,28 @@ func (p *framePipeline) resolveIdleMainTextSelection() *resolvedFrameTextSelecti
 	}
 	in, committedFocus, winActive := p.currentStage1TextSelectionInput()
 	return p.resolveFrameTextSelection(in, false, committedFocus, winActive, nil)
+}
+
+func selectionRangeHasSourceBytes(parts []*RenderNode, aIdx, aOff, fIdx, fOff int) bool {
+	if aIdx < 0 || fIdx < 0 || aIdx >= len(parts) || fIdx >= len(parts) {
+		return false
+	}
+	if aIdx == fIdx {
+		return aOff != fOff
+	}
+	loIdx, loOff, hiIdx, hiOff := aIdx, aOff, fIdx, fOff
+	if aIdx > fIdx {
+		loIdx, loOff, hiIdx, hiOff = fIdx, fOff, aIdx, aOff
+	}
+	if loOff < len(parts[loIdx].cold.text.content) {
+		return true
+	}
+	for i := loIdx + 1; i < hiIdx; i++ {
+		if len(parts[i].cold.text.content) > 0 {
+			return true
+		}
+	}
+	return hiOff > 0
 }
 
 func findParticipantIndex(parts []*RenderNode, id NodeID) int {
@@ -1021,14 +1070,7 @@ func (w *Window) clearTextSelection() {
 	}
 	hadActive := w.textSel.active
 	hadDrag := w.textSel.drag.active
-	w.textSel.active = false
-	w.textSel.scopeID = 0
-	w.textSel.anchor = readOnlySelectionPoint{}
-	w.textSel.focus = readOnlySelectionPoint{}
-	w.textSel.strictMidIDs = nil
-	w.textSel.strictMidHash = 0
-	w.textSel.hasGoalX = false
-	w.textSel.goalXPx = 0
+	w.textSel.resetActive()
 	if hadDrag {
 		w.textSel.drag.stale = true
 	}
@@ -1040,22 +1082,20 @@ func (w *Window) clearTextSelection() {
 	}
 }
 
-func (w *Window) commitTextSelectionAfterOracle(resolved *resolvedFrameTextSelection) {
+func (w *Window) commitTextSelectionAfterOracle(resolved *resolvedFrameTextSelection, willFocusEditable bool) {
 	if w == nil || resolved == nil {
 		return
 	}
 	if resolved.clearedFromPrior {
-		w.textSel.active = false
-		w.textSel.scopeID = 0
-		w.textSel.anchor = readOnlySelectionPoint{}
-		w.textSel.focus = readOnlySelectionPoint{}
-		w.textSel.strictMidIDs = nil
-		w.textSel.strictMidHash = 0
-		w.textSel.hasGoalX = false
-		w.textSel.goalXPx = 0
+		w.textSel.resetActive()
 		if w.textSel.drag.active {
 			w.textSel.drag.stale = true
 		}
+		w.input.clearActiveReadOnlySelectionCapture()
+		return
+	}
+	if willFocusEditable && w.textSel.drag.active && !w.textSel.drag.stale {
+		w.textSel.drag.stale = true
 		w.input.clearActiveReadOnlySelectionCapture()
 		return
 	}
@@ -1173,7 +1213,7 @@ func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor
 	}
 	aSnap := snapToGraphemeBoundary(aText, anchor.Offset)
 	fSnap := snapToGraphemeBoundary(fText, focus.Offset)
-	if aIdx == fIdx && aSnap == fSnap {
+	if !selectionRangeHasSourceBytes(parts, aIdx, aSnap, fIdx, fSnap) {
 		w.clearTextSelection()
 		return
 	}

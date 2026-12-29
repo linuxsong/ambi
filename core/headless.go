@@ -797,6 +797,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
 			win.focus = focusState{}
+			win.textSel = readOnlyTextSelectionState{}
 			if win.fonts != nil {
 				merged = mergePanic(merged, callRecover(func() {
 					win.fonts.Close()

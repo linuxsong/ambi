@@ -393,7 +393,7 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 			return
 		}
 		if !ev.Repeat {
-			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.textSel.active && w.textSel.scopeID == scope.id {
+			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.hasActiveSelectionOrDragForScope(scope.id) {
 				w.clearTextSelection()
 				return
 			}

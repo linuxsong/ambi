@@ -501,34 +501,40 @@ func sortOverlayIDsByPriority(tree *treeStore, ids []NodeID) {
 	}
 }
 
+func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSnapshot) {
+	if w == nil || tree == nil || dst == nil || (w.focus.nodeID == 0 && !tree.activeModalID.Valid()) {
+		return
+	}
+	dst.prevActiveModalID = tree.activeModalID
+	dst.tabAnchorInsertIdx = -1
+	if w.focus.nodeID != 0 {
+		focused := tree.arena.resolve(w.focus.nodeID)
+		dst.tabAnchor = w.focus.nodeID
+		if owner := rovingTabOwner(focused); owner != nil {
+			if stop := rovingStop(tree, owner); stop != nil {
+				dst.tabAnchor = stop.id
+			}
+		}
+		var matchedIdx int
+		dst.tabOrder, matchedIdx, dst.tabAnchorInsertIdx = collectAllTabStopsWithCursor(tree, tree.rootNode(), dst.tabAnchor, dst.tabOrder[:0])
+		if matchedIdx >= 0 {
+			dst.tabAnchorInsertIdx = -1
+		}
+		dst.rovingScopes = capturePreFrameRovingScopes(tree, focused, dst.rovingScopes[:0])
+		var ovBuf [maxActiveOverlays]NodeID
+		dst.prevFocusOverlays = append(dst.prevFocusOverlays[:0], walkOverlayAncestors(tree, focused, &ovBuf)...)
+		if len(dst.prevFocusOverlays) > 2 {
+			sortOverlayIDsByPriority(tree, dst.prevFocusOverlays[1:])
+		}
+	}
+	dst.hasSnapshot = true
+}
+
 func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 	if w == nil || tree == nil || (w.focus.nodeID == 0 && !tree.activeModalID.Valid()) || w.focus.snap.hasSnapshot {
 		return
 	}
-	s := &w.focus.snap
-	s.prevActiveModalID = tree.activeModalID
-	s.tabAnchorInsertIdx = -1
-	if w.focus.nodeID != 0 {
-		focused := tree.arena.resolve(w.focus.nodeID)
-		s.tabAnchor = w.focus.nodeID
-		if owner := rovingTabOwner(focused); owner != nil {
-			if stop := rovingStop(tree, owner); stop != nil {
-				s.tabAnchor = stop.id
-			}
-		}
-		var matchedIdx int
-		s.tabOrder, matchedIdx, s.tabAnchorInsertIdx = collectAllTabStopsWithCursor(tree, tree.rootNode(), s.tabAnchor, s.tabOrder[:0])
-		if matchedIdx >= 0 {
-			s.tabAnchorInsertIdx = -1
-		}
-		s.rovingScopes = capturePreFrameRovingScopes(tree, focused, s.rovingScopes[:0])
-		var ovBuf [maxActiveOverlays]NodeID
-		s.prevFocusOverlays = append(s.prevFocusOverlays[:0], walkOverlayAncestors(tree, focused, &ovBuf)...)
-		if len(s.prevFocusOverlays) > 2 {
-			sortOverlayIDsByPriority(tree, s.prevFocusOverlays[1:])
-		}
-	}
-	s.hasSnapshot = true
+	fillPreFrameFocusSnapshot(w, tree, &w.focus.snap)
 }
 
 func (w *Window) releasePreFrameFocusSnapshot() {

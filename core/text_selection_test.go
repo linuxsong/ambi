@@ -315,7 +315,9 @@ func TestReadOnlySelectionScopeCompositionAndOverlay(t *testing.T) {
 		t.Fatalf("multi-child transparent host union window rect = %+v, want %+v", gotWin, wantBodyWin)
 	}
 
-	// Programmatically focus transparent host (focusVisible=true) and verify both ring Quad and private mask exist.
+	// Programmatically focus transparent host (focusVisible=true) and verify:
+	// 1. unredacted scene contains the focus ring quad;
+	// 2. redacted scene removes all unmasked focus ring quads and replaces with opaque black redaction mask quads.
 	hcTrans.Focus(uint64(hostNode.id))
 	hcTrans.Settle()
 	sc := hcTrans.win.pipeline.render.presentedScene()
@@ -332,6 +334,18 @@ func TestReadOnlySelectionScopeCompositionAndOverlay(t *testing.T) {
 	}
 	if !foundRing {
 		t.Fatal("expected transparent host focus ring quad in presented scene")
+	}
+	foundRedactedMask := false
+	for _, q := range red.Quads {
+		if q.BorderWidth == focusRingWidth {
+			t.Fatalf("redacted scene leaked unmasked focus ring quad: %+v", q)
+		}
+		if q.Fill == (scene.Color{R: 0, G: 0, B: 0, A: 1}) && q.Bounds.W >= bodyNode.bounds.Width {
+			foundRedactedMask = true
+		}
+	}
+	if !foundRedactedMask {
+		t.Fatalf("redacted scene missing opaque black mask covering private transparent host: %+v", red.Quads)
 	}
 }
 
@@ -1002,10 +1016,11 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 		t.Fatal("verify=false runFrameWithTimerBudget failed to commit cleared selection")
 	}
 
-	// Broken candidate must be detected as a mismatch by compareResolvedTextSelection and compareSemanticExports.
+	// Broken candidate must be detected as a mismatch by compareResolvedTextSelection and compareSemanticExportsWithIdle.
 	hcBroken := newROSelHC(SelectionScope(Column(Text("Check").ID("bk_t")).ID("bk_s")), 240, 120, 1, true)
 	defer hcBroken.Close()
 	bkS := roLookupNode(t, hcBroken, "bk_s")
+	bkT := roLookupNode(t, hcBroken, "bk_t")
 	hcBroken.Run(func(any) {
 		(&Cx{app: hcBroken.win.app, win: hcBroken.win}).SelectAllText(bkS.id)
 	})
@@ -1013,9 +1028,35 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 	good := hcBroken.win.pipeline.resolveIdleMainTextSelection()
 	bad := *good
 	bad.plainText = "CORRUPTED"
-	idMap := map[NodeID]NodeID{bkS.id: bkS.id, roLookupNode(t, hcBroken, "bk_t").id: roLookupNode(t, hcBroken, "bk_t").id}
+	idMap := map[NodeID]NodeID{bkS.id: bkS.id, bkT.id: bkT.id}
 	if err := compareResolvedTextSelection(good, &bad, idMap); err == nil {
-		t.Fatal("compareResolvedTextSelection failed to detect corrupted candidate")
+		t.Fatal("compareResolvedTextSelection failed to detect corrupted plainText candidate")
+	}
+	badEvolved := *good
+	badEvolved.evolvedBaseline = !good.evolvedBaseline
+	if err := compareResolvedTextSelection(good, &badEvolved, idMap); err == nil {
+		t.Fatal("compareResolvedTextSelection failed to detect evolvedBaseline mismatch")
+	}
+	// Verify compareSemanticExportsWithIdle rejects a tampered semantic text selection snapshot.
+	refPipe := &framePipeline{tree: clonePreFrameTree(hcBroken.win.pipeline.tree)}
+	refPipe.tree.sem = hcBroken.win.pipeline.tree.sem
+	tamperedSel := *hcBroken.win.pipeline.tree.sem.tree.textSelection
+	tamperedSel.plainText = "TAMPERED_SEM_SEL"
+	refPipe.tree.sem.tree = cloneSemanticTreeForSelection(hcBroken.win.pipeline.tree.sem.tree, hcBroken.win.pipeline.tree.sem.rev, hcBroken.win.pipeline.tree.sem.tree.needsRedaction, &tamperedSel)
+	fullMap := make(map[NodeID]NodeID)
+	var collectIDs func(*RenderNode)
+	collectIDs = func(n *RenderNode) {
+		if n == nil {
+			return
+		}
+		fullMap[n.id] = n.id
+		for _, ch := range n.children {
+			collectIDs(ch)
+		}
+	}
+	collectIDs(hcBroken.win.pipeline.tree.rootNode())
+	if err := compareSemanticExportsWithIdle(hcBroken.win.pipeline, refPipe, fullMap, false); err == nil {
+		t.Fatal("compareSemanticExportsWithIdle failed to detect tampered semantic textSelection")
 	}
 }
 
@@ -1336,6 +1377,7 @@ func TestReadOnlySelectionEveryCaptureExitMultiPointerAndPanicRetention(t *testi
 				Position:              &Point{X: 200, Y: 10},
 				DismissOnOutsideClick: true,
 				ConsumeOutsideClick:   true,
+				OnDismiss:             func(*Cx) { showConsumeOv.Set(false) },
 				Content: func(*Cx) Element {
 					return Div(Text("Pop")).Style(NewStyle().Width(60).Height(30).Build())
 				},
@@ -1369,10 +1411,16 @@ func TestReadOnlySelectionEveryCaptureExitMultiPointerAndPanicRetention(t *testi
 		t.Fatal("captureClearUp failed to clear read-only capture")
 	}
 
-	// Reason 2: captureClearConsumedOutsideUp.
+	// Reason 2: captureClearConsumedOutsideUp via genuine consumedOutsideButtons -> handleConsumedOutsideUp.
 	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
 	showConsumeOv.Set(true)
 	hc.Settle()
+	// Re-pressing Primary outside the ConsumeOutsideClick overlay records Primary in consumedOutsideButtons
+	// while keeping the active read-only capture alive, so releasing Primary routes through handleConsumedOutsideUp.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	if sess := roFindMouseSession(hc); sess == nil || !sess.secondary.consumedOutsideButtons.Has(PointerButtonPrimary) || !hasROCapture() {
+		t.Fatalf("expected consumedOutsideButtons=Primary with live RO capture before Up: sess=%+v hasRO=%v", sess, hasROCapture())
+	}
 	roSendMouseUp(hc, ptTxt)
 	if hasROCapture() {
 		t.Fatal("captureClearConsumedOutsideUp failed to clear read-only capture")
@@ -1439,15 +1487,17 @@ func TestReadOnlySelectionEveryCaptureExitMultiPointerAndPanicRetention(t *testi
 		t.Fatal("captureClearFlushAbort failed to clear read-only capture")
 	}
 
-	// Reason 8: captureClearMovePanic clears read-only capture ONLY, preserving explicit capture!
+	// Reason 8: abortDragOnMovePanic -> captureClearMovePanic clears read-only capture ONLY, preserving explicit capture!
 	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
-	if sess := roFindMouseSession(hc); sess != nil {
-		hc.win.input.clearSessionCapture(sess, captureClearMovePanic)
+	roSendMouseMove(hc, Point{X: 330, Y: 210}, PointerButtonsPrimary)
+	if Cursor(hc.Cursor()) != CursorText {
+		t.Fatalf("expected CursorText during RO drag before move panic, got %v", Cursor(hc.Cursor()))
 	}
-	if hasROCapture() {
-		t.Fatal("captureClearMovePanic failed to clear read-only capture")
+	hc.win.input.abortDragOnMovePanic(MousePointerID, PointerMouse)
+	if hasROCapture() || !hc.win.cursor.dirty {
+		t.Fatalf("abortDragOnMovePanic failed to clear RO capture and dirty cursor: hasRO=%v dirty=%v", hasROCapture(), hc.win.cursor.dirty)
 	}
-	roSendMouseUp(hc, ptTxt)
+	roSendMouseUp(hc, Point{X: 330, Y: 210})
 	// Explicit capture must survive move panic!
 	expBox := roLookupNode(t, hc, "exp_box")
 	ptExp := roCenter(expBox)
@@ -2622,6 +2672,10 @@ func TestReadOnlySelectionInlineCapSlowPathsAndBiDiExtents(t *testing.T) {
 		)
 	})
 	hcBiDi.Settle()
+	bidiSnap, bidiOK := roSemTree(hcBiDi).TextSelection()
+	if !bidiOK || bidiSnap.Anchor.Offset != startIdx || bidiSnap.Focus.Offset != endIdx || bidiSnap.PlainText != bidi[startIdx:endIdx] {
+		t.Fatalf("BiDi TextSelectionSnapshot mismatch: snap=%+v ok=%v", bidiSnap, bidiOK)
+	}
 	rects := textSelectionLineRectsInContentCoords(bidiNode, startIdx, endIdx, 1, nil)
 	if len(rects) < 9 {
 		t.Fatalf("expected >= 9 visual BiDi fragments to exercise AppendRangeExtents growth, got %d", len(rects))
@@ -2630,5 +2684,503 @@ func TestReadOnlySelectionInlineCapSlowPathsAndBiDiExtents(t *testing.T) {
 		if r.Width <= 0 || r.Height <= 0 || math.IsNaN(float64(r.X)) || math.IsNaN(float64(r.Width)) {
 			t.Fatalf("BiDi fragment %d has invalid geometry: %+v", i, r)
 		}
+		if i > 0 && rects[i-1].X+rects[i-1].Width > r.X+0.01 {
+			t.Fatalf("BiDi fragments %d and %d out of order or overlapping: prev=%+v cur=%+v", i-1, i, rects[i-1], r)
+		}
 	}
+}
+
+// R1 Regressions: targeted end-to-end and branch-level regressions for P1-1 through P1-9.
+func TestReadOnlySelectionR1Regressions(t *testing.T) {
+	t.Run("P1_1_OraclePreFrameFocusSnapshotEditableRecovery", func(t *testing.T) {
+		showF := NewState(true)
+		edState := NewTextFieldState("editable neighbor")
+		var scopeRef Ref
+		hc := newROSelHC(Func(func(cx *Cx) Element {
+			return Column(
+				SelectionScope(Column(
+					Text("Selected text before focus recovery").ID("r1_p1_txt").Style(NewStyle().Height(22).Build()),
+				).ID("r1_p1_scope").Ref(&scopeRef)),
+				Div(Text("B")).ID("r1_p1_b").Focusable(true).Style(NewStyle().Height(22).Build()),
+				When(showF.Get(cx), Div(Text("F")).ID("r1_p1_f").Focusable(true).Style(NewStyle().Height(22).Build())),
+				EditableText(EditableTextSpec{State: edState}).ID("r1_p1_e").Style(NewStyle().Width(160).Height(26).Build()),
+			)
+		}), 300, 200, 1, true)
+		defer hc.Close()
+
+		fNode := roLookupNode(t, hc, "r1_p1_f")
+		eNode := roLookupNode(t, hc, "r1_p1_e")
+		hc.Focus(uint64(fNode.id))
+		hc.Settle()
+		hc.Run(func(any) {
+			scopeRef.SelectAllText(&Cx{app: hc.win.app, win: hc.win})
+		})
+		hc.Settle()
+		if !hc.win.textSel.active {
+			t.Fatal("expected active selection before removing F")
+		}
+		// Remove F so lost-focus sequential neighbor recovery lands on EditableText E.
+		// Main and reference Oracle must BOTH predict EditableText focus via pre-frame snapshot
+		// and clear selection on the very same Frame() with zero Oracle divergence.
+		showF.Set(false)
+		hc.Frame()
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("same-frame Oracle mismatch after lost-focus recovery to EditableText: %v", err)
+		}
+		if hc.win.textSel.active {
+			t.Fatal("selection must be cleared in the same frame when lost-focus recovery lands on EditableText E")
+		}
+		if hc.FocusedNode() != uint64(eNode.id) {
+			t.Fatalf("lost-focus recovery focused %d, want EditableText E (%d)", hc.FocusedNode(), eNode.id)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("settled Oracle mismatch after lost-focus recovery to EditableText: %v", err)
+		}
+	})
+
+	t.Run("P1_2_TextNodeOwnBlockingInteraction", func(t *testing.T) {
+		hc := newROSelHC(
+			SelectionScope(Column(
+				Text("Selectable normal text").ID("r1_p2_norm").Style(NewStyle().Width(180).Height(24).Build()),
+				WithSemantics(NewSemantics().Role(RoleButton).Build(),
+					Text("Semantic button text").ID("r1_p2_btn").Style(NewStyle().Width(180).Height(24).Build()),
+				),
+			).ID("r1_p2_scope")),
+			260, 120, 1, true,
+		)
+		defer hc.Close()
+
+		tr := hc.win.pipeline.tree
+		normNode := roLookupNode(t, hc, "r1_p2_norm")
+		btnNode := roLookupNode(t, hc, "r1_p2_btn")
+		scopeNode := roLookupNode(t, hc, "r1_p2_scope")
+
+		if got := enclosingSelectionScopeRoot(tr, normNode); got == nil || got.id != scopeNode.id {
+			t.Fatalf("normal text enclosing scope = %v, want %d", got, scopeNode.id)
+		}
+		if got := enclosingSelectionScopeRoot(tr, btnNode); got != nil {
+			t.Fatalf("RoleButton text must NOT resolve enclosingSelectionScopeRoot: got %+v", got)
+		}
+		// Hovering RoleButton text must NOT show CursorText, and clicking it must NOT install RO capture.
+		ptBtn := Point{X: btnNode.bounds.X + 10, Y: btnNode.bounds.Y + 10}
+		roSendMouseMove(hc, ptBtn, PointerButtonsNone)
+		hc.Settle()
+		if Cursor(hc.Cursor()) == CursorText {
+			t.Fatal("hovering RoleButton text inside SelectionScope must not show CursorText")
+		}
+		roSendMouseDown(hc, ptBtn, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isReadOnlySelection() {
+			t.Fatal("clicking RoleButton text inside SelectionScope must not install read-only capture")
+		}
+		roSendMouseUp(hc, ptBtn)
+		hc.Settle()
+	})
+
+	t.Run("P1_3_CrossNodeEmptySlicePreservesLiveDrag", func(t *testing.T) {
+		hc := newROSelHC(
+			SelectionScope(Column(
+				Text("abc").ID("r1_p3_a").Style(NewStyle().Width(120).Height(24).Build()),
+				Text("").ID("r1_p3_empty").Style(NewStyle().Width(120).Height(12).Build()),
+				Text("def").ID("r1_p3_b").Style(NewStyle().Width(120).Height(24).Build()),
+			).ID("r1_p3_scope")),
+			220, 120, 1, true,
+		)
+		defer hc.Close()
+
+		scopeNode := roLookupNode(t, hc, "r1_p3_scope")
+		pA := roLookupNode(t, hc, "r1_p3_a")
+		pB := roLookupNode(t, hc, "r1_p3_b")
+
+		// Start live drag on pA.
+		ptEndA := Point{X: pA.bounds.X + pA.bounds.Width - 2, Y: pA.bounds.Y + 10}
+		roSendMouseDown(hc, ptEndA, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess == nil || !sess.capture.isReadOnlySelection() || !hc.win.textSel.drag.active {
+			t.Fatal("expected active RO capture & drag on Down")
+		}
+		// Apply cross-node zero-byte slice [pA@len(3) -> pB@0] while dragging, then run Frame().
+		// Must NOT set active=true and must NOT kill the live drag capture!
+		hc.win.applyReadOnlySelectionEndpoints(scopeNode,
+			makeReadOnlySelectionPoint(pA, len("abc")),
+			makeReadOnlySelectionPoint(pB, 0),
+		)
+		if hc.win.textSel.active {
+			t.Fatal("cross-node zero-byte slice [pA@len, pB@0] must not set textSel.active=true")
+		}
+		hc.Frame()
+		sess := roFindMouseSession(hc)
+		if sess == nil || !sess.capture.isReadOnlySelection() || !hc.win.textSel.drag.active {
+			t.Fatalf("intermediate Frame() with cross-node zero-byte slice killed live drag: sess=%+v drag=%+v", sess, hc.win.textSel.drag)
+		}
+		// Continuing drag into pB produces a valid selection cleanly.
+		hc.win.applyReadOnlySelectionEndpoints(scopeNode,
+			makeReadOnlySelectionPoint(pA, len("abc")),
+			makeReadOnlySelectionPoint(pB, 2),
+		)
+		hc.Frame()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "de" {
+			t.Fatalf("drag continuation after zero-byte slice = %q (ok=%v), want 'de'", snap.PlainText, ok)
+		}
+		roSendMouseUp(hc, ptEndA)
+
+		// Programmatic API with cross-node zero-byte slice [pA@len, pB@0] clears selection cleanly.
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scopeNode.id,
+				TextSelectionBoundary{NodeID: pA.id, Offset: len("abc")},
+				TextSelectionBoundary{NodeID: pB.id, Offset: 0},
+			)
+		})
+		hc.Settle()
+		if hc.win.textSel.active {
+			t.Fatal("programmatic cross-node zero-byte slice must clear selection")
+		}
+	})
+
+	t.Run("P1_4_HardNewlineEndAndSoftWrapFocusAffinity", func(t *testing.T) {
+		hc := newROSelHC(
+			SelectionScope(Column(
+				Text("line1\nline2\nline3").ID("r1_p4_hard").Style(NewStyle().Width(220).Build()),
+				Text("alpha beta gamma delta epsilon zeta").ID("r1_p4_soft").Style(NewStyle().Width(90).Build()),
+			).ID("r1_p4_scope")),
+			260, 220, 1, true,
+		)
+		defer hc.Close()
+
+		scopeNode := roLookupNode(t, hc, "r1_p4_scope")
+		hardNode := roLookupNode(t, hc, "r1_p4_hard")
+		softNode := roLookupNode(t, hc, "r1_p4_soft")
+		tr := hc.win.pipeline.tree
+
+		// 1. Hard newline end offset (5 == len("line1")) with AffinityStrong stays on line 0, NOT line 1!
+		hc.win.pipeline.ensureTextParagraphForBounds(hardNode, 1)
+		if len(hardNode.cold.text.para.Lines) < 3 {
+			t.Fatalf("expected >=3 lines for hard-newline text, got %d", len(hardNode.cold.text.para.Lines))
+		}
+		if li := textSoftLineIndexForOffset(hardNode.cold.text.para, len("line1"), text.AffinityStrong); li != 0 {
+			t.Fatalf("hard-newline end offset mapped to line %d with AffinityStrong, want 0", li)
+		}
+		// Shift+Home from offset 5 (end of "line1") must go to line 0 start (0), not line 1 start (6).
+		if edge, _ := hc.win.pipeline.readOnlyLineEdge(hardNode, len("line1"), text.AffinityStrong, false); edge != 0 {
+			t.Fatalf("readOnlyLineEdge(start) at hard-newline end = %d, want 0", edge)
+		}
+
+		// 2. Soft-wrap boundary: Shift+End reaches soft line 0 end with AffinityBefore;
+		// immediate Shift+Home must return to soft line 0 start (0), NOT soft line 1 start!
+		hc.win.pipeline.ensureTextParagraphForBounds(softNode, 1)
+		if len(softNode.cold.text.para.Lines) < 2 {
+			t.Fatalf("expected >=2 soft-wrapped lines for narrow text, got %d", len(softNode.cold.text.para.Lines))
+		}
+		softLine0End := softNode.cold.text.para.Lines[0].End
+		hc.Focus(uint64(scopeNode.id))
+		hc.Settle()
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scopeNode.id,
+				TextSelectionBoundary{NodeID: softNode.id, Offset: 0},
+				TextSelectionBoundary{NodeID: softNode.id, Offset: 1},
+			)
+		})
+		hc.Settle()
+
+		dispatchOS := func(ev KeyEvent) {
+			hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+			defer hc.win.input.leaveInputDispatch()
+			if !hc.win.dispatchKeyL16ReadOnlySelectionForOS(tr, scopeNode.id, hc.win.focus.pendingSeq, ev, "linux") {
+				t.Fatalf("expected L16 to handle %+v", ev)
+			}
+		}
+		// Shift+End -> softLine0End with AffinityBefore.
+		dispatchOS(KeyEvent{Key: KeyEnd, Modifiers: ModifierShift})
+		if hc.win.textSel.focus.offset != softLine0End || hc.win.textSel.focusAffinity != text.AffinityBefore {
+			t.Fatalf("after Shift+End: off=%d(want %d) aff=%v(want AffinityBefore)",
+				hc.win.textSel.focus.offset, softLine0End, hc.win.textSel.focusAffinity)
+		}
+		// Shift+Down from soft line 0 end (with AffinityBefore) must land on soft line 1, NOT skip to line 2!
+		dispatchOS(KeyEvent{Key: KeyDown, Modifiers: ModifierShift})
+		line1 := softNode.cold.text.para.Lines[1]
+		if hc.win.textSel.focus.offset < line1.Start || hc.win.textSel.focus.offset > line1.End {
+			t.Fatalf("Shift+Down from soft line 0 end landed at %d, outside line 1 [%d,%d]",
+				hc.win.textSel.focus.offset, line1.Start, line1.End)
+		}
+		// Go back to line 0 end via Shift+Up then verify Shift+Home returns to line 0 start (0).
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scopeNode.id,
+				TextSelectionBoundary{NodeID: softNode.id, Offset: 2},
+				TextSelectionBoundary{NodeID: softNode.id, Offset: 3},
+			)
+		})
+		hc.Settle()
+		dispatchOS(KeyEvent{Key: KeyEnd, Modifiers: ModifierShift})
+		dispatchOS(KeyEvent{Key: KeyHome, Modifiers: ModifierShift})
+		if hc.win.textSel.focus.offset != 0 {
+			t.Fatalf("Shift+Home after Shift+End at soft-wrap boundary landed at %d, want 0 (soft line 0 start)",
+				hc.win.textSel.focus.offset)
+		}
+	})
+
+	t.Run("P1_5_PureStyleAndPaintBindingsSelTopoGenInvalidation", func(t *testing.T) {
+		opSig := NewState(float32(0))
+		hc := newROSelHC(
+			SelectionScope(Column(
+				Text("AlwaysVisible").ID("r1_p5_a").Style(NewStyle().Width(160).Height(22).Build()),
+				Text("PaintOpacityB").ID("r1_p5_b").Style(NewStyle().Width(160).Height(22).Build()).
+					Paint(PaintBindings{Opacity: opSig}),
+			).ID("r1_p5_scope")),
+			220, 100, 1, true,
+		)
+		defer hc.Close()
+
+		scopeNode := roLookupNode(t, hc, "r1_p5_scope")
+		// Prime selScopeCache while PaintOpacityB has opacity == 0 (only 1 participant).
+		if parts := hc.win.pipeline.cachedScopeParticipants(scopeNode, nil); len(parts) != 1 {
+			t.Fatalf("initial cached participants with opacity=0: got %d, want 1", len(parts))
+		}
+		rendersBefore := hc.Counters().Renders
+		topoBefore := hc.win.pipeline.tree.selTopoGen
+
+		// Pure PaintBindings Opacity 0 -> 1 (ZERO Phase 1 rebuilds!).
+		opSig.Set(1)
+		hc.Settle()
+		if hc.Counters().Renders != rendersBefore {
+			t.Fatalf("expected 0 Phase 1 rebuilds on PaintBindings opacity change, got %d -> %d", rendersBefore, hc.Counters().Renders)
+		}
+		if hc.win.pipeline.tree.selTopoGen <= topoBefore {
+			t.Fatalf("PaintBindings opacity crossing 0->1 did not bump selTopoGen: %d -> %d", topoBefore, hc.win.pipeline.tree.selTopoGen)
+		}
+		if parts := hc.win.pipeline.cachedScopeParticipants(scopeNode, nil); len(parts) != 2 {
+			t.Fatalf("cached participants after opacity 0->1 = %d, want 2", len(parts))
+		}
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(scopeNode.id)
+		})
+		hc.Settle()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "AlwaysVisible\nPaintOpacityB" {
+			t.Fatalf("SelectAllText after opacity 0->1 = %q (ok=%v)", snap.PlainText, ok)
+		}
+
+		// Cross back 1 -> 0: selTopoGen bumps again and selection shrinks/clears cleanly.
+		topoBefore2 := hc.win.pipeline.tree.selTopoGen
+		opSig.Set(0)
+		hc.Settle()
+		if hc.win.pipeline.tree.selTopoGen <= topoBefore2 {
+			t.Fatalf("PaintBindings opacity crossing 1->0 did not bump selTopoGen")
+		}
+		if parts := hc.win.pipeline.cachedScopeParticipants(scopeNode, nil); len(parts) != 1 {
+			t.Fatalf("cached participants after opacity 1->0 = %d, want 1", len(parts))
+		}
+		if hc.win.textSel.active {
+			t.Fatal("selection anchored on newly opacity-0 participant must clear")
+		}
+	})
+
+	t.Run("P1_6_OracleUnmappableSameHashAndMonotonicRev", func(t *testing.T) {
+		// 1. Direct unit check on compareSemRevBaseline monotonicity and preSelUnmappable same-hash tolerance.
+		msRegress := &semExportState{rev: 4, semHash: 100, lastSelHash: 200}
+		rsSame := &semExportState{rev: 4, semHash: 100, lastSelHash: 200}
+		pre := verifyPreSemBaseline{
+			hasBaseline:   true,
+			preSemRev:     5,
+			preSemHash:    100,
+			preSelHash:    200,
+			preSelState:   preSelKnown,
+			refPreSelHash: 200,
+		}
+		if err := compareSemRevBaseline(msRegress, rsSame, pre, false); err == nil {
+			t.Fatal("compareSemRevBaseline failed to reject ms.rev < pre.preSemRev")
+		}
+		// Unmappable pre-frame selection re-selected with identical content hash must NOT fail.
+		msSameHash := &semExportState{rev: 5, semHash: 100, lastSelHash: 200}
+		preUnmap := verifyPreSemBaseline{
+			hasBaseline:   true,
+			preSemRev:     5,
+			preSemHash:    100,
+			preSelHash:    200,
+			preSelState:   preSelUnmappable,
+			refPreSelHash: 200,
+		}
+		if err := compareSemRevBaseline(msSameHash, rsSame, preUnmap, false); err != nil {
+			t.Fatalf("compareSemRevBaseline falsely rejected unmappable same-hash reselection: %v", err)
+		}
+		// Unmappable pre-frame selection where selection DID change must require ms.rev > pre.preSemRev.
+		msChangedNoRev := &semExportState{rev: 5, semHash: 100, lastSelHash: 0}
+		rsChanged := &semExportState{rev: 5, semHash: 100, lastSelHash: 0}
+		if err := compareSemRevBaseline(msChangedNoRev, rsChanged, preUnmap, false); err == nil {
+			t.Fatal("compareSemRevBaseline failed to reject unmappable changed selection without rev advance")
+		}
+
+		// 2. End-to-end skipPaint unmount + remount + re-select identical text with VerifyIncremental=true.
+		gen := NewState(0)
+		hc := newROSelHC(Func(func(cx *Cx) Element {
+			g := gen.Get(cx)
+			return Div(
+				SelectionScope(Column(
+					Text("Identical").ID("r1_p6_t"),
+				).ID("r1_p6_s").Key(fmt.Sprintf("k%d", g))),
+			)
+		}), 240, 100, 1, true)
+		defer hc.Close()
+
+		s0 := roLookupNode(t, hc, "r1_p6_s")
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(s0.id)
+		})
+		hc.Settle()
+
+		// Hide window (skipPaint), swap key (unmount old scope & mount new scope with new NodeIDs),
+		// re-select identical text, then show and paint -> preSelUnmappable with identical selHash!
+		hc.win.hide()
+		gen.Set(1)
+		hc.Frame()
+		s1 := roLookupNode(t, hc, "r1_p6_s")
+		hc.win.selectAllTextProgrammatic(s1.id)
+		hc.win.show()
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("skipPaint remount + identical reselect triggered Oracle mismatch: %v", err)
+		}
+	})
+
+	t.Run("P1_7_SecondaryChordNoClickKeyPollutionAndLinkPromotionCleanup", func(t *testing.T) {
+		var outerDowns, outerCancels int
+		hc := newROSelHC(
+			Div(
+				SelectionScope(Column(
+					Rich(Span("ChordLink").Link(func(*Cx) {})).ID("r1_p7_link").Style(NewStyle().Height(24).Build()),
+					Text("ChordBody").ID("r1_p7_body").Style(NewStyle().Height(24).Build()),
+				).ID("r1_p7_scope")),
+			).ID("r1_p7_outer").OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				switch ev.Phase {
+				case PointerDown:
+					outerDowns++
+				case PointerCancel:
+					outerCancels++
+				}
+				return false
+			}),
+			260, 120, 1, true,
+		)
+		defer hc.Close()
+
+		// 1. Chord press (Secondary already held when Primary goes down) must NOT probe RO selection or pollute clickKey.
+		bodyNode := roLookupNode(t, hc, "r1_p7_body")
+		ptBody := Point{X: bodyNode.bounds.X + 10, Y: bodyNode.bounds.Y + 10}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsSecondary, Position: ptBody,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary | PointerButtonsPrimary, Position: ptBody,
+		})
+		if hc.win.input.lastClick.targetID == roLookupNode(t, hc, "r1_p7_scope").id {
+			t.Fatal("chorded Primary press while Secondary held polluted lastClick with RO scope clickKey")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptBody,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsNone, Position: ptBody,
+		})
+
+		// 2. Link promotion cleans up ALL pressed buttons' downNotified AND clears secondary.pending.
+		hc.win.input.contextMenuPolicy = contextMenuOnUp
+		linkNode := roLookupNode(t, hc, "r1_p7_link")
+		ptLink := Point{X: linkNode.bounds.X + 10, Y: linkNode.bounds.Y + 10}
+		outerDowns, outerCancels = 0, 0
+		roSendMouseDown(hc, ptLink, ModifierNone, 1) // Primary down -> pendingReadOnlyLink
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptLink,
+		}) // Secondary chord down -> secondary.pending + secondary downNotified
+		if sess := roFindMouseSession(hc); sess == nil || !sess.secondary.hasForButton(PointerButtonSecondary) {
+			t.Fatal("expected pending secondary context menu before link promotion")
+		}
+		// Drag >= 4px to trigger promotePendingReadOnlyLink.
+		roSendMouseMove(hc, Point{X: ptLink.X + 12, Y: ptLink.Y}, PointerButtonsPrimary|PointerButtonsSecondary)
+		if outerDowns != 2 || outerCancels != 2 {
+			t.Fatalf("promotePendingReadOnlyLink failed to cancel all pressed buttons' downNotified: downs=%d cancels=%d", outerDowns, outerCancels)
+		}
+		if sess := roFindMouseSession(hc); sess == nil || sess.secondary.hasForButton(PointerButtonSecondary) {
+			t.Fatal("promotePendingReadOnlyLink failed to clear secondary.pending")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary, Position: Point{X: ptLink.X + 12, Y: ptLink.Y},
+		})
+		roSendMouseUp(hc, Point{X: ptLink.X + 12, Y: ptLink.Y})
+	})
+
+	t.Run("P1_9_ZeroWidthLiveDragEscapeAndEditableMutex", func(t *testing.T) {
+		edState := NewTextFieldState("editor")
+		hc := newROSelHC(
+			Column(
+				SelectionScope(Column(
+					Text("Zero width live drag target").ID("r1_p9_txt").Style(NewStyle().Width(200).Height(24).Build()),
+				).ID("r1_p9_scope")),
+				Div(Text("OtherBtn")).ID("r1_p9_btn").Focusable(true).Style(NewStyle().Height(24).Build()),
+				EditableText(EditableTextSpec{State: edState}).ID("r1_p9_ed").Style(NewStyle().Width(160).Height(26).Build()),
+			),
+			280, 160, 1, true,
+		)
+		defer hc.Close()
+
+		scopeNode := roLookupNode(t, hc, "r1_p9_scope")
+		txtNode := roLookupNode(t, hc, "r1_p9_txt")
+		btnNode := roLookupNode(t, hc, "r1_p9_btn")
+		edNode := roLookupNode(t, hc, "r1_p9_ed")
+		pt := Point{X: txtNode.bounds.X + 12, Y: txtNode.bounds.Y + 10}
+
+		hasROCap := func() bool {
+			sess := roFindMouseSession(hc)
+			return sess != nil && sess.capture.isReadOnlySelection()
+		}
+
+		// (a) Zero-width press (no Move -> textSel.active==false, drag.active==true, RO capture active):
+		// Escape #1 cancels live drag & RO capture while KEEPING focus on scope; Escape #2 blurs scope.
+		roSendMouseDown(hc, pt, ModifierNone, 1)
+		hc.Settle() // settle pointer focus onto scope while mouse button remains held with zero-width selection
+		if hc.win.textSel.active || !hc.win.textSel.drag.active || !hasROCap() || hc.FocusedNode() != uint64(scopeNode.id) {
+			t.Fatalf("unexpected zero-width live drag setup: active=%v drag=%v cap=%v focus=%d",
+				hc.win.textSel.active, hc.win.textSel.drag.active, hasROCap(), hc.FocusedNode())
+		}
+		roSendKey(hc, KeyEscape, ModifierNone, false)
+		hc.Settle()
+		if hc.win.textSel.drag.active || hasROCap() {
+			t.Fatalf("Escape #1 on zero-width live drag failed to cancel drag/capture: drag=%v cap=%v", hc.win.textSel.drag.active, hasROCap())
+		}
+		if hc.FocusedNode() != uint64(scopeNode.id) {
+			t.Fatalf("Escape #1 on zero-width live drag erroneously blurred scope: focus=%d want %d", hc.FocusedNode(), scopeNode.id)
+		}
+		roSendKey(hc, KeyEscape, ModifierNone, false)
+		hc.Settle()
+		if hc.FocusedNode() != 0 {
+			t.Fatalf("Escape #2 failed to blur scope: focus=%d", hc.FocusedNode())
+		}
+		roSendMouseUp(hc, pt)
+
+		// (b) Zero-width live drag survives focus settlement onto non-editable button,
+		// and is cancelled immediately on Frame() when focus settles onto EditableText!
+		roSendMouseDown(hc, pt, ModifierNone, 1)
+		hc.Settle()
+		hc.Focus(uint64(btnNode.id))
+		hc.Frame()
+		if !hc.win.textSel.drag.active || !hasROCap() {
+			t.Fatalf("focusing non-editable button must preserve zero-width live drag: drag=%v cap=%v", hc.win.textSel.drag.active, hasROCap())
+		}
+		hc.Focus(uint64(edNode.id))
+		hc.Frame()
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("same-frame Oracle mismatch after zero-width drag editable mutex: %v", err)
+		}
+		if hc.win.textSel.drag.active || hasROCap() {
+			t.Fatalf("focusing EditableText must cancel zero-width live drag and capture in same frame: drag=%v cap=%v",
+				hc.win.textSel.drag.active, hasROCap())
+		}
+		roSendMouseUp(hc, pt)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("settled Oracle mismatch after zero-width drag editable mutex: %v", err)
+		}
+	})
 }

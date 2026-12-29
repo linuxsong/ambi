@@ -1341,7 +1341,6 @@ func (s *semExportState) reset() {
 	s.lastSelNodeSig = 0
 	s.treeNeedsRed = false
 	s.publishSeq = 0
-	s.lastViewH = 0
 	clear(s.relationHosts)
 	s.relationHosts = nil
 	s.anonAXIDByNode = nil

@@ -72,6 +72,10 @@ func compareParticipantOrder(parts []*RenderNode, aID NodeID, aOff int, bID Node
 }
 
 func (w *Window) applyReadOnlySelectionEndpoints(scopeRoot *RenderNode, anchor, focus readOnlySelectionPoint) {
+	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, focus, text.AffinityStrong)
+}
+
+func (w *Window) applyReadOnlySelectionEndpointsWithAffinity(scopeRoot *RenderNode, anchor, focus readOnlySelectionPoint, aff text.Affinity) {
 	if w == nil || w.pipeline == nil || w.pipeline.tree == nil || scopeRoot == nil {
 		return
 	}
@@ -82,15 +86,8 @@ func (w *Window) applyReadOnlySelectionEndpoints(scopeRoot *RenderNode, anchor, 
 		w.clearTextSelection()
 		return
 	}
-	if aIdx == fIdx && anchor.offset == focus.offset {
-		w.textSel.active = false
-		w.textSel.scopeID = 0
-		w.textSel.anchor = readOnlySelectionPoint{}
-		w.textSel.focus = readOnlySelectionPoint{}
-		w.textSel.strictMidIDs = nil
-		w.textSel.strictMidHash = 0
-		w.textSel.hasGoalX = false
-		w.textSel.goalXPx = 0
+	if !selectionRangeHasSourceBytes(parts, aIdx, anchor.offset, fIdx, focus.offset) {
+		w.textSel.resetActive()
 		w.pipeline.render.visualStale = true
 		w.wakeIfNeedsNextFrame()
 		return
@@ -101,6 +98,7 @@ func (w *Window) applyReadOnlySelectionEndpoints(scopeRoot *RenderNode, anchor, 
 	w.textSel.scopeID = scopeRoot.id
 	w.textSel.anchor = anchor
 	w.textSel.focus = focus
+	w.textSel.focusAffinity = aff
 	w.textSel.strictMidIDs = midIDs
 	w.textSel.strictMidHash = midHash
 	w.textSel.hasGoalX = false
@@ -135,7 +133,7 @@ func (w *Window) updateReadOnlySelectionDragAt(winPos Point) {
 	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
 	if d.unit == roSelectChar {
 		focus := makeReadOnlySelectionPoint(hit.node, hit.offset)
-		w.applyReadOnlySelectionEndpoints(scopeRoot, d.anchorUnitStart, focus)
+		w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, d.anchorUnitStart, focus, hit.affinity)
 		return
 	}
 	uStart, uEnd := selectionUnitBounds(hit.node, hit.offset, d.unit)
@@ -258,11 +256,15 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 	ro readOnlyDownProbe,
 	seqBefore uint64,
 ) {
-	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
-	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
+	// Only one pointer owns window-level read-only selection drag at a time.
+	// A rejected second primary pointer cancels its own downNotified obligations
+	// without redirecting focus away from the active drag's scope.
 	if r.win.textSel.drag.active {
+		r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
 		return
 	}
+	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
 	if sess.drag.state == dragPending {
 		sess.drag = pointerDrag{}
 	}
@@ -313,7 +315,7 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 		drag.anchorUnitEnd = r.win.textSel.anchor
 		r.win.textSel.drag = drag
 		focus := makeReadOnlySelectionPoint(hit.node, hit.offset)
-		r.win.applyReadOnlySelectionEndpoints(ro.scopeNode, drag.anchorUnitStart, focus)
+		r.win.applyReadOnlySelectionEndpointsWithAffinity(ro.scopeNode, drag.anchorUnitStart, focus, hit.affinity)
 		return
 	}
 	uStart, uEnd := selectionUnitBounds(hit.node, hit.offset, unit)
@@ -354,8 +356,11 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 		if oldTarget.Valid() {
 			r.syncInteractionFlags(oldTarget)
 		}
-		r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, pl.owningBtn, ev.Position)
 	}
+	for b := range sess.presses {
+		r.cancelDownNotifiedForReadOnlyCapture(sess, b, PointerButtonPrimary+PointerButton(b), ev.Position)
+	}
+	sess.secondary.clearAllPending()
 	if sess.drag.state == dragPending {
 		sess.drag = pointerDrag{}
 	}
@@ -596,15 +601,18 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	var anchor readOnlySelectionPoint
 	var focusIdx int
 	var focusOff int
+	focusAff := text.AffinityStrong
 	if w.textSel.active && w.textSel.scopeID == scopeRoot.id {
 		anchor = w.textSel.anchor
 		focusIdx = findParticipantIndex(parts, w.textSel.focus.nodeID)
 		focusOff = w.textSel.focus.offset
+		focusAff = w.textSel.focusAffinity
 	}
 	if !anchor.nodeID.Valid() || focusIdx < 0 {
 		anchor = makeReadOnlySelectionPoint(parts[0], 0)
 		focusIdx = 0
 		focusOff = 0
+		focusAff = text.AffinityStrong
 	}
 
 	keepGoal := false
@@ -621,30 +629,31 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	case roKeyMoveWordRight:
 		nextIdx, nextOff = stepReadOnlyWord(parts, focusIdx, focusOff, 1)
 	case roKeyMoveLineStart:
-		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, false)
+		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, focusAff, false)
 	case roKeyMoveLineEnd:
-		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, true)
+		nextOff, aff = w.pipeline.readOnlyLineEdge(parts[focusIdx], focusOff, focusAff, true)
 	case roKeyMoveDocStart:
 		nextIdx, nextOff = 0, 0
 	case roKeyMoveDocEnd:
 		nextIdx = len(parts) - 1
 		nextOff = len(parts[nextIdx].cold.text.content)
+		aff = text.AffinityBefore
 	case roKeyMoveLineUp, roKeyMoveLineDown:
 		keepGoal = true
 		if !w.textSel.hasGoalX {
-			goalX = w.pipeline.readOnlyCaretContentX(parts[focusIdx], focusOff)
+			goalX = w.pipeline.readOnlyCaretContentX(parts[focusIdx], focusOff, focusAff)
 		}
 		dir := 1
 		if move == roKeyMoveLineUp {
 			dir = -1
 		}
-		nextIdx, nextOff, aff = w.pipeline.stepReadOnlyVerticalLine(parts, focusIdx, focusOff, goalX, dir)
+		nextIdx, nextOff, aff = w.pipeline.stepReadOnlyVerticalLine(parts, focusIdx, focusOff, focusAff, goalX, dir)
 	default:
 		return false
 	}
 
 	nextFocus := makeReadOnlySelectionPoint(parts[nextIdx], nextOff)
-	w.applyReadOnlySelectionEndpoints(scopeRoot, anchor, nextFocus)
+	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, nextFocus, aff)
 	if keepGoal {
 		w.textSel.hasGoalX = true
 		w.textSel.goalXPx = goalX

@@ -646,7 +646,6 @@ type verifyPreSemBaseline struct {
 	preSemHash    uint64
 	preSelHash    uint64
 	preSelState   preFrameSelState
-	refPreSemSel  *semanticTextSelection
 	refPreSelHash uint64
 }
 
@@ -668,42 +667,25 @@ func mapNodeIDSlice(ids []NodeID, idMap map[NodeID]NodeID) []NodeID {
 	return out
 }
 
-func mapSemanticSelectionForRef(src *semanticTextSelection, idMap map[NodeID]NodeID) (*semanticTextSelection, bool) {
+func canMapSemanticSelectionToRef(src *semanticTextSelection, idMap map[NodeID]NodeID) bool {
 	if src == nil {
-		return nil, true
+		return true
 	}
-	scopeID, okScope := idMap[src.scopeNodeID]
-	anchorID, okA := idMap[src.anchor.NodeID]
-	focusID, okF := idMap[src.focus.NodeID]
-	if !okScope || !okA || !okF {
-		return nil, false
+	if _, ok := idMap[src.scopeNodeID]; !ok {
+		return false
 	}
-	segs := make([]SelectedTextSegment, len(src.segments))
+	if _, ok := idMap[src.anchor.NodeID]; !ok {
+		return false
+	}
+	if _, ok := idMap[src.focus.NodeID]; !ok {
+		return false
+	}
 	for i := range src.segments {
-		seg := src.segments[i]
-		rid, ok := idMap[seg.NodeID]
-		if !ok {
-			return nil, false
+		if _, ok := idMap[src.segments[i].NodeID]; !ok {
+			return false
 		}
-		seg.NodeID = rid
-		segs[i] = seg
 	}
-	anchor := src.anchor
-	anchor.NodeID = anchorID
-	focus := src.focus
-	focus.NodeID = focusID
-	return &semanticTextSelection{
-		scopeNodeID:     scopeID,
-		scopeSemanticID: src.scopeSemanticID,
-		anchor:          anchor,
-		anchorPrivate:   src.anchorPrivate,
-		focus:           focus,
-		focusPrivate:    src.focusPrivate,
-		plainText:       src.plainText,
-		segments:        segs,
-		hasPrivate:      src.hasPrivate,
-		redacted:        src.redacted,
-	}, true
+	return true
 }
 
 func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap map[NodeID]NodeID) {
@@ -746,17 +728,23 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 				stack[i] = e
 			}
 		}
-		snap := preFrameFocusSnapshot{
-			hasSnapshot:        w.focus.snap.hasSnapshot,
-			tabOrder:           mapNodeIDSlice(w.focus.snap.tabOrder, idMap),
-			prevFocusOverlays:  mapNodeIDSlice(w.focus.snap.prevFocusOverlays, idMap),
-			tabAnchor:          mapOptionalNodeID(w.focus.snap.tabAnchor, idMap),
-			tabAnchorInsertIdx: w.focus.snap.tabAnchorInsertIdx,
-			prevActiveModalID:  mapOptionalNodeID(w.focus.snap.prevActiveModalID, idMap),
+		srcSnap := &w.focus.snap
+		var tmpSnap preFrameFocusSnapshot
+		if !srcSnap.hasSnapshot {
+			fillPreFrameFocusSnapshot(w, mainTree, &tmpSnap)
+			srcSnap = &tmpSnap
 		}
-		if len(w.focus.snap.rovingScopes) > 0 {
-			snap.rovingScopes = make([]prevRovingScope, len(w.focus.snap.rovingScopes))
-			for i, rs := range w.focus.snap.rovingScopes {
+		snap := preFrameFocusSnapshot{
+			hasSnapshot:        srcSnap.hasSnapshot,
+			tabOrder:           mapNodeIDSlice(srcSnap.tabOrder, idMap),
+			prevFocusOverlays:  mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
+			tabAnchor:          mapOptionalNodeID(srcSnap.tabAnchor, idMap),
+			tabAnchorInsertIdx: srcSnap.tabAnchorInsertIdx,
+			prevActiveModalID:  mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+		}
+		if len(srcSnap.rovingScopes) > 0 {
+			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))
+			for i, rs := range srcSnap.rovingScopes {
 				snap.rovingScopes[i] = prevRovingScope{
 					groupID:       mapOptionalNodeID(rs.groupID, idMap),
 					items:         mapNodeIDSlice(rs.items, idMap),
@@ -783,9 +771,8 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 		}
 		if mainTree.sem.tree.textSelection == nil {
 			base.preSelState = preSelAbsent
-		} else if mapped, ok := mapSemanticSelectionForRef(mainTree.sem.tree.textSelection, idMap); ok {
+		} else if canMapSemanticSelectionToRef(mainTree.sem.tree.textSelection, idMap) {
 			base.preSelState = preSelKnown
-			base.refPreSemSel = mapped
 			base.refPreSelHash = mainTree.sem.lastSelHash
 		} else {
 			base.preSelState = preSelUnmappable
@@ -1581,12 +1568,13 @@ func compareResolvedTextSelection(mainSel, refSel *resolvedFrameTextSelection, m
 	if mainSel.plainText != refSel.plainText ||
 		mainSel.hasPrivate != refSel.hasPrivate ||
 		mainSel.paintActive != refSel.paintActive ||
+		mainSel.evolvedBaseline != refSel.evolvedBaseline ||
 		mainSel.strictMidHash != refSel.strictMidHash ||
 		len(mainSel.strictMidIDs) != len(refSel.strictMidIDs) ||
 		len(mainSel.segments) != len(refSel.segments) {
-		return mismatchf("resolved text selection summary mismatch: main=(plain=%q priv=%v active=%v segs=%d) ref=(plain=%q priv=%v active=%v segs=%d)",
-			mainSel.plainText, mainSel.hasPrivate, mainSel.paintActive, len(mainSel.segments),
-			refSel.plainText, refSel.hasPrivate, refSel.paintActive, len(refSel.segments))
+		return mismatchf("resolved text selection summary mismatch: main=(plain=%q priv=%v active=%v evolved=%v segs=%d) ref=(plain=%q priv=%v active=%v evolved=%v segs=%d)",
+			mainSel.plainText, mainSel.hasPrivate, mainSel.paintActive, mainSel.evolvedBaseline, len(mainSel.segments),
+			refSel.plainText, refSel.hasPrivate, refSel.paintActive, refSel.evolvedBaseline, len(refSel.segments))
 	}
 	for i, mid := range mainSel.strictMidIDs {
 		if mainToRef[mid] != refSel.strictMidIDs[i] {
@@ -3406,7 +3394,9 @@ func compareSemRevBaseline(ms, rs *semExportState, pre verifyPreSemBaseline, idl
 	if !pre.hasBaseline {
 		return nil
 	}
-	mainRevAdvanced := ms.rev != pre.preSemRev
+	if ms.rev < pre.preSemRev {
+		return mismatchf("semRev regressed: mainRev=%d preRev=%d", ms.rev, pre.preSemRev)
+	}
 	treeChanged := rs.semHash != pre.preSemHash
 	mainSelChanged := ms.lastSelHash != pre.preSelHash
 	refSelChanged := rs.lastSelHash != pre.refPreSelHash
@@ -3418,12 +3408,12 @@ func compareSemRevBaseline(ms, rs *semExportState, pre verifyPreSemBaseline, idl
 		return nil
 	}
 	if pre.preSelState == preSelUnmappable {
-		if pre.preSelHash == 0 || !mainSelChanged || !refSelChanged {
-			return mismatchf("unmappable pre-frame selection mismatch: preSelHash=0x%x mainSelChanged=%v refSelChanged=%v",
-				pre.preSelHash, mainSelChanged, refSelChanged)
+		if pre.preSelHash == 0 {
+			return mismatchf("unmappable pre-frame selection has zero preSelHash")
 		}
-		if !mainRevAdvanced {
-			return mismatchf("unmappable pre-frame selection did not advance semRev: rev=%d", ms.rev)
+		if (treeChanged || mainSelChanged) && ms.rev <= pre.preSemRev {
+			return mismatchf("unmappable pre-frame selection did not advance semRev: mainRev=%d preRev=%d (treeChanged=%v mainSelChanged=%v)",
+				ms.rev, pre.preSemRev, treeChanged, mainSelChanged)
 		}
 		return nil
 	}
@@ -3431,9 +3421,12 @@ func compareSemRevBaseline(ms, rs *semExportState, pre verifyPreSemBaseline, idl
 		return mismatchf("selection change mismatch: mainSelChanged=%v refSelChanged=%v", mainSelChanged, refSelChanged)
 	}
 	wantAdvance := treeChanged || refSelChanged
-	if mainRevAdvanced != wantAdvance {
-		return mismatchf("semRev advance mismatch: mainRevAdvanced=%v want=%v (treeChanged=%v refSelChanged=%v)",
-			mainRevAdvanced, wantAdvance, treeChanged, refSelChanged)
+	if wantAdvance && ms.rev <= pre.preSemRev {
+		return mismatchf("semRev did not advance: mainRev=%d preRev=%d (treeChanged=%v refSelChanged=%v)",
+			ms.rev, pre.preSemRev, treeChanged, refSelChanged)
+	}
+	if !wantAdvance && ms.rev != pre.preSemRev {
+		return mismatchf("semRev unexpectedly advanced: mainRev=%d preRev=%d", ms.rev, pre.preSemRev)
 	}
 	return nil
 }

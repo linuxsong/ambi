@@ -104,6 +104,17 @@ func (p *framePipeline) resolveStyleSafe(root *RenderNode, baseTheme *Theme, bas
 	return nil
 }
 
+const selEligibilityFlags = flagHidden | flagStyleHidden | flagDisabled | flagRedacted
+
+func (t *treeStore) bumpSelTopoGenIfEligibilityChanged(prevFlags, nextFlags nodeFlags, prevOpacity, nextOpacity float32) {
+	if t == nil {
+		return
+	}
+	if prevFlags&selEligibilityFlags != nextFlags&selEligibilityFlags || (prevOpacity <= 0) != (nextOpacity <= 0) {
+		t.selTopoGen++
+	}
+}
+
 func (p *framePipeline) applyFallbackAndRedaction(n *RenderNode, ctx inheritedStyleCtx) (inheritedStyleCtx, inheritedDirtyMask) {
 	b := n.boundaryCold()
 	effInFallback := ctx.inErrorFallback || (b != nil && b.failed)
@@ -296,6 +307,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
 	}
+	p.tree.bumpSelTopoGenIfEligibilityChanged(prevFlags, n.flags, 1, 1)
 	if styleHiddenChanged {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if n.flags != prevFlags {
@@ -381,6 +393,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 		nextCtx.interactionFlags = nextScopeFlags
 	}
 
+	p.tree.bumpSelTopoGenIfEligibilityChanged(prevFlags, n.flags, prevOpacity, n.opacity)
 	p.markStaticStyleDirty(n, rs, prevFlags, prevOpacity, prevDir, effMask, nextCtx.layoutDir)
 	switch n.kind {
 	case kindText:
@@ -592,6 +605,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		nextCtx.interactionFlags = nextScopeFlags
 	}
 
+	p.tree.bumpSelTopoGenIfEligibilityChanged(prevFlags, n.flags, prevOpacity, n.opacity)
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
 	switch n.kind {
 	case kindText:

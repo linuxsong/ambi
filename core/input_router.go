@@ -1531,7 +1531,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	rawClicks := ev.Clicks
 	clickTarget := r.findClickTarget(chain)
 	var ro readOnlyDownProbe
-	if ev.Button == PointerButtonPrimary && !r.isContextMenuTrigger(ev) {
+	if ev.Primary && ev.Button == PointerButtonPrimary && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) {
 		ro = r.probeReadOnlySelectionDown(chain)
 	}
 	clickKey := clickTarget

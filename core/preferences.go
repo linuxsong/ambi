@@ -155,7 +155,7 @@ func snapshotToPreferences(snap platform.SystemPreferencesSnapshot) SystemPrefer
 		Appearance:          appearance,
 		AccentColor:         accent,
 		HasAccentColor:      snap.HasAccent,
-		ReducedMotion:       snap.MotionMode != platform.MotionFull,
+		ReducedMotion:       normalizeMotionMode(snap.MotionMode) != platform.MotionFull,
 		ReducedTransparency: snap.ReducedTransparency,
 		HighContrast:        snap.HighContrast,
 		ForcedColors:        snap.ForcedColors,
@@ -178,20 +178,37 @@ func readStartupTextScaleFactor(plat platform.Platform) float32 {
 	return defaultTextScale
 }
 
-func readPlatformPreferences(plat platform.Platform) SystemPreferences {
+func readPlatformPreferencesAndMotion(plat platform.Platform) (SystemPreferences, platform.MotionMode) {
 	if plat == nil {
-		return defaultSystemPreferences()
+		return defaultSystemPreferences(), platform.MotionFull
 	}
 	if src, ok := plat.(platform.SystemPreferencesSource); ok {
-		return snapshotToPreferences(src.SystemPreferences())
+		snap := src.SystemPreferences()
+		return snapshotToPreferences(snap), normalizeMotionMode(snap.MotionMode)
 	}
 	prefs := defaultSystemPreferences()
 	if plat.DarkAppearance() {
 		prefs.Appearance = AppearanceDark
 	}
-	prefs.ReducedMotion = plat.MotionMode(false) != platform.MotionFull
+	mode := normalizeMotionMode(plat.MotionMode(false))
+	prefs.ReducedMotion = mode != platform.MotionFull
 	prefs.DoubleClickInterval = plat.DoubleClickInterval()
-	return normalizeSystemPreferences(prefs)
+	return normalizeSystemPreferences(prefs), mode
+}
+
+func readPlatformForcedMotionMode(plat platform.Platform) platform.MotionMode {
+	if plat == nil {
+		return 0
+	}
+	if mode := normalizeMotionMode(plat.MotionMode(true)); mode != platform.MotionFull {
+		return mode
+	}
+	return platform.MotionWithoutMovement
+}
+
+func readPlatformPreferences(plat platform.Platform) SystemPreferences {
+	prefs, _ := readPlatformPreferencesAndMotion(plat)
+	return prefs
 }
 
 func effectiveAccentColor(prefs SystemPreferences) Color {
@@ -227,6 +244,23 @@ func (a *App) effectiveReducedMotion() bool {
 		return false
 	default:
 		return env.sysPrefs.ReducedMotion
+	}
+}
+
+func desiredMotionModeFromEnv(env *appSystemEnv) platform.MotionMode {
+	if env == nil {
+		return platform.MotionFull
+	}
+	switch env.motionPref {
+	case overrideForceFalse:
+		return platform.MotionFull
+	case overrideForceTrue:
+		if mode := normalizeMotionMode(env.sysForcedMotionMode); mode != platform.MotionFull {
+			return mode
+		}
+		return platform.MotionWithoutMovement
+	default:
+		return normalizeMotionMode(env.sysMotionMode)
 	}
 }
 
@@ -354,14 +388,28 @@ func (a *App) syncDefaultThemeInBatch(prefs SystemPreferences) {
 }
 
 func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
-	nextPrefs := readPlatformPreferences(p)
+	nextPrefs, nextMode := readPlatformPreferencesAndMotion(p)
 	if !a.isCurrentPlatformToken(p, epoch) {
 		return
 	}
-	a.applySystemPreferences(nextPrefs, true)
+	nextForcedMode := readPlatformForcedMotionMode(p)
+	if !a.isCurrentPlatformToken(p, epoch) {
+		return
+	}
+	a.applySystemPreferencesWithMotion(nextPrefs, nextMode, nextForcedMode, true, true)
 }
 
 func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
+	a.applySystemPreferencesWithMotion(next, motionModeForReducedBool(next.ReducedMotion), 0, false, notify)
+}
+
+func (a *App) applySystemPreferencesWithMotion(
+	next SystemPreferences,
+	nextMotionMode platform.MotionMode,
+	nextForcedMode platform.MotionMode,
+	updateForcedMode bool,
+	notify bool,
+) {
 	if a == nil {
 		return
 	}
@@ -374,11 +422,16 @@ func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
 		return
 	}
 	next = normalizeSystemPreferences(next)
+	nextMotionMode = normalizeMotionMode(nextMotionMode)
 	prevPrefs := env.sysPrefs
 	prevLayoutScale := a.layoutTextScale()
 	prevBold := env.sysPrefs.BoldText
 
 	env.sysPrefs = next
+	env.sysMotionMode = nextMotionMode
+	if updateForcedMode {
+		env.sysForcedMotionMode = normalizeMotionMode(nextForcedMode)
+	}
 	env.prefsSeeded = true
 
 	normalReturn := false
@@ -394,6 +447,7 @@ func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
 	}()
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
+		a.applyMotionMode(desiredMotionModeFromEnv(env), false)
 		if !env.customTheme {
 			a.syncDefaultThemeInBatch(next)
 		}
@@ -502,12 +556,15 @@ func (a *App) SetReducedMotionOverride(reduced bool) {
 		return
 	}
 	prevEff := a.effectiveReducedMotion()
+	prevMotion := a.motion.mode
 	env.motionPref = nextMode
-	if a.effectiveReducedMotion() == prevEff {
+	nextMotion := desiredMotionModeFromEnv(env)
+	if a.effectiveReducedMotion() == prevEff && nextMotion == prevMotion {
 		return
 	}
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
+		a.applyMotionMode(nextMotion, false)
 	})
 	a.wakeVisibleLiveWindows()
 }
@@ -527,12 +584,15 @@ func (a *App) ClearReducedMotionOverride() {
 		return
 	}
 	prevEff := a.effectiveReducedMotion()
+	prevMotion := a.motion.mode
 	env.motionPref = overrideFollowSystem
-	if a.effectiveReducedMotion() == prevEff {
+	nextMotion := desiredMotionModeFromEnv(env)
+	if a.effectiveReducedMotion() == prevEff && nextMotion == prevMotion {
 		return
 	}
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
+		a.applyMotionMode(nextMotion, false)
 	})
 	a.wakeVisibleLiveWindows()
 }

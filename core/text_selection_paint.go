@@ -99,10 +99,11 @@ func textSelectionLineRectsInContentCoords(n *RenderNode, sa, sb int, scale floa
 }
 
 type textLineHitResult struct {
-	node     *RenderNode
-	offset   int
-	affinity text.Affinity
-	found    bool
+	node        *RenderNode
+	offset      int
+	affinity    text.Affinity
+	softLineEnd bool
+	found       bool
 }
 
 func hitTestTextNodeLines(
@@ -111,9 +112,9 @@ func hitTestTextNodeLines(
 	contentPt Point,
 	visContentBox Rect,
 	scale float32,
-) (offset int, affinity text.Affinity, dy, dx float32, ok bool) {
+) (offset int, affinity text.Affinity, softLineEnd bool, dy, dx float32, ok bool) {
 	if n == nil || n.cold == nil || n.cold.text == nil || n.cold.text.redacted {
-		return 0, text.AffinityStrong, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, false
 	}
 	tc := n.cold.text
 	if tc.para == nil {
@@ -121,7 +122,7 @@ func hitTestTextNodeLines(
 	}
 	para := tc.para
 	if para == nil {
-		return 0, text.AffinityStrong, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, false
 	}
 	scale = normalizeScale(scale)
 	invScale := 1 / scale
@@ -129,7 +130,7 @@ func hitTestTextNodeLines(
 	if len(para.Lines) == 0 {
 		dy = axisDist(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height)
 		dx = axisDist(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width)
-		return 0, text.AffinityStrong, dy, dx, true
+		return 0, text.AffinityStrong, false, dy, dx, true
 	}
 	bestDY := float32(math.Inf(1))
 	bestDX := float32(math.Inf(1))
@@ -153,27 +154,34 @@ func hitTestTextNodeLines(
 		}
 	}
 	if bestLineIdx < 0 {
-		return 0, text.AffinityStrong, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, false
 	}
 	line := &para.Lines[bestLineIdx]
 	lineLocalPhysX := (contentPt.X - bestOriginX) * scale
 	off, aff := line.IndexAtX(lineLocalPhysX)
-	aff = normalizeSoftWrapLineEndAffinity(para, bestLineIdx, off, aff)
-	return off, aff, bestDY, bestDX, true
+	aff, softLineEnd = normalizeSoftWrapLineEnd(para, bestLineIdx, off, aff)
+	return off, aff, softLineEnd, bestDY, bestDX, true
 }
 
-// normalizeSoftWrapLineEndAffinity converts AffinityStrong at the trailing edge
-// of a soft-wrapped line (where nextLine.Start == line.End) to AffinityBefore
-// so subsequent line-index lookups remain on lineIdx instead of jumping to lineIdx+1.
-func normalizeSoftWrapLineEndAffinity(para *text.Paragraph, lineIdx, off int, aff text.Affinity) text.Affinity {
+// normalizeSoftWrapLineEnd classifies whether (lineIdx, off, aff) lands at a
+// soft-wrapped line end (nextLine.Start == line.End). When the final grapheme
+// follows the paragraph direction (Before and Strong share the same X), Strong
+// is normalized to Before. When a mixed-BiDi final grapheme opposes paragraph
+// direction (Before X != Strong X), Strong is preserved so CaretXAffinity stays
+// at the clicked outer edge while softLineEnd=true keeps ownership on lineIdx.
+func normalizeSoftWrapLineEnd(para *text.Paragraph, lineIdx, off int, aff text.Affinity) (text.Affinity, bool) {
 	if para == nil || lineIdx < 0 || lineIdx+1 >= len(para.Lines) {
-		return aff
+		return aff, false
 	}
 	line := &para.Lines[lineIdx]
-	if off == line.End && para.Lines[lineIdx+1].Start == line.End && aff == text.AffinityStrong {
-		return text.AffinityBefore
+	if off != line.End || para.Lines[lineIdx+1].Start != line.End {
+		return aff, false
 	}
-	return aff
+	if aff == text.AffinityStrong &&
+		line.CaretXAffinity(line.End, text.AffinityBefore) == line.CaretXAffinity(line.End, text.AffinityStrong) {
+		return text.AffinityBefore, true
+	}
+	return aff, true
 }
 
 func axisDist(v, lo, hi float32) float32 {
@@ -209,8 +217,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 			continue
 		}
 		visContent := shiftRect(visWin, shift.X, shift.Y)
-		if off, aff, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
-			return textLineHitResult{node: part, offset: off, affinity: aff, found: true}
+		if off, aff, softEnd, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
+			return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
 		}
 	}
 
@@ -226,14 +234,14 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		shift := nodeScrollShiftFromAncestors(t, part, scale)
 		contentPt := winPos.Add(shift)
 		visContent := shiftRect(visWin, shift.X, shift.Y)
-		off, aff, dy, dx, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
+		off, aff, softEnd, dy, dx, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
 		if !ok {
 			continue
 		}
 		if !best.found || dy < bestDY || (dy == bestDY && dx < bestDX) {
 			bestDY = dy
 			bestDX = dx
-			best = textLineHitResult{node: part, offset: off, affinity: aff, found: true}
+			best = textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
 		}
 	}
 	return best
@@ -241,7 +249,7 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 
 // --- Soft-line geometry for semantic scroll reveal and keyboard navigation ---
 
-func textSoftLineIndexForOffset(para *text.Paragraph, offset int, affinity text.Affinity) int {
+func textSoftLineIndexForOffset(para *text.Paragraph, offset int, affinity text.Affinity, softLineEnd bool) int {
 	if para == nil || len(para.Lines) == 0 {
 		return -1
 	}
@@ -252,7 +260,7 @@ func textSoftLineIndexForOffset(para *text.Paragraph, offset int, affinity text.
 		}
 		if offset == line.End {
 			isHardBreakEnd := i+1 < len(para.Lines) && para.Lines[i+1].Start > line.End
-			if isHardBreakEnd || affinity == text.AffinityBefore || i == len(para.Lines)-1 {
+			if isHardBreakEnd || affinity == text.AffinityBefore || softLineEnd || i == len(para.Lines)-1 {
 				return i
 			}
 		}
@@ -264,6 +272,7 @@ func (p *framePipeline) textOffsetLineRectInContentCoords(
 	n *RenderNode,
 	offset int,
 	affinity text.Affinity,
+	softLineEnd bool,
 	scale float32,
 ) (Rect, bool) {
 	if p == nil || n == nil || n.kind != kindText || n.cold == nil || n.cold.text == nil {
@@ -282,7 +291,7 @@ func (p *framePipeline) textOffsetLineRectInContentCoords(
 		return Rect{X: contentX, Y: contentY, Width: 0, Height: lineH}, true
 	}
 	offset = max(0, min(offset, len(tc.content)))
-	li := textSoftLineIndexForOffset(tc.para, offset, affinity)
+	li := textSoftLineIndexForOffset(tc.para, offset, affinity, softLineEnd)
 	line := &tc.para.Lines[li]
 	originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	cx := line.CaretXAffinity(offset, affinity) * invScale
@@ -313,25 +322,29 @@ func fallbackEmptyTextLineHeight(p *framePipeline, n *RenderNode, tc *textCold, 
 	return defaultFontSize
 }
 
-func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affinity, end bool) (int, text.Affinity) {
+func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affinity, softLineEnd, end bool) (int, text.Affinity, bool) {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
 	if tc.para == nil || len(tc.para.Lines) == 0 {
 		if end {
-			return len(tc.content), text.AffinityBefore
+			return len(tc.content), text.AffinityBefore, false
 		}
-		return 0, text.AffinityStrong
+		return 0, text.AffinityStrong, false
 	}
-	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff)
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
 	line := &tc.para.Lines[li]
 	if end {
-		return line.End, text.AffinityBefore
+		if li+1 < len(tc.para.Lines) && tc.para.Lines[li+1].Start == line.End {
+			endAff, softEnd := normalizeSoftWrapLineEnd(tc.para, li, line.End, text.AffinityStrong)
+			return line.End, endAff, softEnd
+		}
+		return line.End, text.AffinityBefore, false
 	}
-	return line.Start, text.AffinityStrong
+	return line.Start, text.AffinityStrong, false
 }
 
-func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Affinity) float32 {
+func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Affinity, softLineEnd bool) float32 {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
@@ -341,18 +354,18 @@ func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Af
 		return contentX - shiftX
 	}
 	invScale := 1 / scale
-	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff)
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
 	line := &tc.para.Lines[li]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	return originX + line.CaretXAffinity(off, aff)*invScale - shiftX
 }
 
-func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, goalWinX float32) (int, text.Affinity) {
+func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, goalWinX float32) (int, text.Affinity, bool) {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
 	if tc.para == nil || lineIdx < 0 || lineIdx >= len(tc.para.Lines) {
-		return 0, text.AffinityStrong
+		return 0, text.AffinityStrong, false
 	}
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
@@ -360,39 +373,47 @@ func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, 
 	line := &tc.para.Lines[lineIdx]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	off, aff := line.IndexAtX((goalContentX - originX) * scale)
-	return off, normalizeSoftWrapLineEndAffinity(tc.para, lineIdx, off, aff)
+	aff, softEnd := normalizeSoftWrapLineEnd(tc.para, lineIdx, off, aff)
+	return off, aff, softEnd
 }
 
-func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off int, aff text.Affinity, goalWinX float32, dir int) (int, int, text.Affinity) {
+func (p *framePipeline) stepReadOnlyVerticalLine(
+	parts []*RenderNode,
+	idx, off int,
+	aff text.Affinity,
+	softLineEnd bool,
+	goalWinX float32,
+	dir int,
+) (int, int, text.Affinity, bool) {
 	scale := normalizeScale(p.tree.presentedScale)
 	cur := parts[idx]
 	p.ensureTextParagraphForBounds(cur, scale)
 	tc := cur.cold.text
 	if tc.para != nil && len(tc.para.Lines) > 0 {
-		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff)
+		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
 		nextLine := li + dir
 		if nextLine >= 0 && nextLine < len(tc.para.Lines) {
-			nextOff, nextAff := p.readOnlyLineOffsetAtWindowX(cur, nextLine, goalWinX)
-			return idx, nextOff, nextAff
+			nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtWindowX(cur, nextLine, goalWinX)
+			return idx, nextOff, nextAff, nextSoftEnd
 		}
 	}
 	nextIdx := nextNonEmptySelectionParticipant(parts, idx, dir)
 	if nextIdx < 0 {
 		if dir < 0 {
-			return idx, 0, text.AffinityStrong
+			return idx, 0, text.AffinityStrong, false
 		}
-		return idx, len(tc.content), text.AffinityBefore
+		return idx, len(tc.content), text.AffinityBefore, false
 	}
 	target := parts[nextIdx]
 	p.ensureTextParagraphForBounds(target, scale)
 	targetTC := target.cold.text
 	if targetTC.para == nil || len(targetTC.para.Lines) == 0 {
-		return nextIdx, 0, text.AffinityStrong
+		return nextIdx, 0, text.AffinityStrong, false
 	}
 	lineIdx := 0
 	if dir < 0 {
 		lineIdx = len(targetTC.para.Lines) - 1
 	}
-	nextOff, nextAff := p.readOnlyLineOffsetAtWindowX(target, lineIdx, goalWinX)
-	return nextIdx, nextOff, nextAff
+	nextOff, nextAff, nextSoftEnd := p.readOnlyLineOffsetAtWindowX(target, lineIdx, goalWinX)
+	return nextIdx, nextOff, nextAff, nextSoftEnd
 }

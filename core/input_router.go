@@ -419,8 +419,8 @@ func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(sess *pointerSession,
 	}
 	clear(press.downNotified)
 	press.downNotified = press.downNotified[:0]
-	for _, ob := range cancels {
-		r.enqueueCancelObligation(ob)
+	for i := range cancels {
+		r.enqueueCancelObligation(cancels[i])
 	}
 }
 
@@ -1691,15 +1691,22 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	sess := &r.pointers[sessIdx]
 	isReadOnly := sess.capture.isReadOnlySelection()
 	capTarget := sess.capture.targetID
+	priorDown := sess.downButtons
 	sess.downButtons |= mask
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	r.clearEditableClickRecord()
 	if isReadOnly {
-		// Secondary/chorded presses absorbed under read-only capture never deliver
-		// PointerDown to underlying nodes, so suppress their matching PointerUp even
-		// if the primary capture ends first.
-		sess.secondary.suppressedUpButtons |= mask
+		if ev.Button == sess.capture.owningBtn {
+			sess.secondary.suppressedUpButtons &^= mask
+			return
+		}
+		if priorDown&mask == 0 {
+			// Secondary/chorded presses absorbed under read-only capture never deliver
+			// PointerDown to underlying nodes, so suppress their matching PointerUp even
+			// if the primary capture ends first.
+			sess.secondary.suppressedUpButtons |= mask
+		}
 		return
 	}
 	sess.secondary.suppressedUpButtons &^= mask
@@ -2011,8 +2018,8 @@ func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons,
 			removed := r.removeSessionAt(sessIdx)
 			touchLeaves, _ = r.collectLeaves(nil, nil, removed.id, removed.typ, removed.primary, 0, ev.Position, removed.implicitChain)
 		}
-		for _, ob := range touchLeaves {
-			r.enqueueLeaveObligation(ob)
+		for i := range touchLeaves {
+			r.enqueueLeaveObligation(touchLeaves[i])
 		}
 		r.afterNonTouchUp(ev)
 		return
@@ -3048,8 +3055,8 @@ func (r *inputRouter) enqueueTouchLeaves(removed pointerSession, pos Point, butt
 }
 
 func (r *inputRouter) enqueueRetireObligations(cancels []cancelObligation, dragCancels []dragCancelObligation, losts []lostObligation, leaves []leaveObligation) {
-	for _, ob := range cancels {
-		r.enqueueCancelObligation(ob)
+	for i := range cancels {
+		r.enqueueCancelObligation(cancels[i])
 	}
 	for i := range dragCancels {
 		r.enqueueDragCancelObligation(dragCancels[i])

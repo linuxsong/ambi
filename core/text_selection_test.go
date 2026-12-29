@@ -2212,12 +2212,12 @@ func TestReadOnlySelectionKeyboardL16L5EscapeAndLineBoxReveal(t *testing.T) {
 	longTxt := roLookupNode(t, hcScroll, "long_100_txt")
 
 	// Empty text line-box fallback produces finite positive height (both with normal empty paragraph and nil/0-line fallback).
-	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, 2.0); !ok || r.Height <= 0 {
+	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, false, 2.0); !ok || r.Height <= 0 {
 		t.Fatalf("empty text soft-line fallback failed: rect=%+v ok=%v", r, ok)
 	}
 	origPara := emptyLineTxt.cold.text.para
 	emptyLineTxt.cold.text.para = &text.Paragraph{} // 0-line paragraph exercises fallbackEmptyTextLineHeight directly
-	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, 2.0); !ok || r.Height <= 0 {
+	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, false, 2.0); !ok || r.Height <= 0 {
 		t.Fatalf("0-line paragraph fallbackEmptyTextLineHeight failed: rect=%+v ok=%v", r, ok)
 	}
 	emptyLineTxt.cold.text.para = origPara
@@ -2248,7 +2248,7 @@ func TestReadOnlySelectionKeyboardL16L5EscapeAndLineBoxReveal(t *testing.T) {
 	}
 	func() {
 		defer func() { _ = recover() }()
-		hcScroll.win.enqueueRevealTextSelectionFocusRect(longTxt.id, len(longTxt.cold.text.content), text.AffinityBefore)
+		hcScroll.win.enqueueRevealTextSelectionFocusRect(longTxt.id, len(longTxt.cold.text.content), text.AffinityBefore, false)
 		hcScroll.Frame()
 	}()
 	hcScroll.win.pipeline.tree.beforePaintNode = nil
@@ -2856,11 +2856,11 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 		if len(hardNode.cold.text.para.Lines) < 3 {
 			t.Fatalf("expected >=3 lines for hard-newline text, got %d", len(hardNode.cold.text.para.Lines))
 		}
-		if li := textSoftLineIndexForOffset(hardNode.cold.text.para, len("line1"), text.AffinityStrong); li != 0 {
+		if li := textSoftLineIndexForOffset(hardNode.cold.text.para, len("line1"), text.AffinityStrong, false); li != 0 {
 			t.Fatalf("hard-newline end offset mapped to line %d with AffinityStrong, want 0", li)
 		}
 		// Shift+Home from offset 5 (end of "line1") must go to line 0 start (0), not line 1 start (6).
-		if edge, _ := hc.win.pipeline.readOnlyLineEdge(hardNode, len("line1"), text.AffinityStrong, false); edge != 0 {
+		if edge, _, _ := hc.win.pipeline.readOnlyLineEdge(hardNode, len("line1"), text.AffinityStrong, false, false); edge != 0 {
 			t.Fatalf("readOnlyLineEdge(start) at hard-newline end = %d, want 0", edge)
 		}
 
@@ -3381,6 +3381,66 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		if parts := hcMod.win.pipeline.cachedScopeParticipants(mScope, nil); len(parts) != 1 {
 			t.Fatalf("expected 1 participant restored after modal close, got %d", len(parts))
 		}
+
+		// Path D (R3 P2-1/P2-2): Direct selScopeCache boundary isolation without bumping selTopoGen first,
+		// plus isolated tree.clearOverlays() / tree.removeOverlayID() selTopoGen bumps and Close() drain.
+		hcIso := newROSelHC(
+			Div(
+				SelectionScope(Column(Text("IsoText").ID("r3_iso_t")).ID("r3_iso_scope")),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return Div(Text("IsoOv")).Style(NewStyle().Width(60).Height(20).Build())
+					},
+				}),
+			),
+			200, 100, 1, true,
+		)
+		isoPipe := hcIso.win.pipeline
+		isoTree := isoPipe.tree
+		isoScope := roLookupNode(t, hcIso, "r3_iso_scope")
+		if parts := isoPipe.cachedScopeParticipants(isoScope, nil); len(parts) != 1 {
+			t.Fatalf("expected 1 participant in isoScope, got %d", len(parts))
+		}
+		if isoPipe.selScopeCache.scopeID != isoScope.id || len(isoPipe.selScopeCache.participants) != 1 {
+			t.Fatal("expected selScopeCache populated before pendingFree drain")
+		}
+		// Enqueue a synthetic pendingFree node WITHOUT bumping selTopoGen -> drainArenaPendingFree must clear selScopeCache.
+		topoBeforeDrain := isoTree.selTopoGen
+		tempNode := isoTree.arena.alloc()
+		isoTree.arena.markDead(tempNode)
+		isoPipe.drainArenaPendingFree()
+		if isoTree.selTopoGen != topoBeforeDrain {
+			t.Fatalf("unexpected selTopoGen change during isolated drain: %d -> %d", topoBeforeDrain, isoTree.selTopoGen)
+		}
+		if isoPipe.selScopeCache.scopeID != 0 || len(isoPipe.selScopeCache.participants) != 0 {
+			t.Fatalf("drainArenaPendingFree failed to invalidate selScopeCache: %+v", isoPipe.selScopeCache)
+		}
+		// Isolated tree.removeOverlayID and tree.clearOverlays selTopoGen bumps.
+		if len(isoTree.overlays) == 0 {
+			t.Fatal("expected active overlay for removeOverlayID/clearOverlays isolation test")
+		}
+		ovID := isoTree.overlays[0]
+		topoBeforeRm := isoTree.selTopoGen
+		isoTree.removeOverlayID(ovID)
+		if isoTree.selTopoGen != topoBeforeRm+1 {
+			t.Fatalf("removeOverlayID did not bump selTopoGen: %d -> %d", topoBeforeRm, isoTree.selTopoGen)
+		}
+		isoTree.overlays = append(isoTree.overlays, ovID)
+		topoBeforeClr := isoTree.selTopoGen
+		isoTree.clearOverlays()
+		if isoTree.selTopoGen != topoBeforeClr+1 {
+			t.Fatalf("clearOverlays did not bump selTopoGen: %d -> %d", topoBeforeClr, isoTree.selTopoGen)
+		}
+		// Re-warm selScopeCache, then Close() must clear it via pipe.drainArenaPendingFree().
+		_ = isoPipe.cachedScopeParticipants(isoScope, nil)
+		if isoPipe.selScopeCache.scopeID == 0 {
+			t.Fatal("expected selScopeCache warm before Close")
+		}
+		hcIso.Close()
+		if isoPipe.selScopeCache.scopeID != 0 || len(isoPipe.selScopeCache.participants) != 0 {
+			t.Fatalf("headless Close did not clear selScopeCache: %+v", isoPipe.selScopeCache)
+		}
 	})
 
 	t.Run("P1_1_SuppressedUpButtonsNoOrphanPointerUpLeak", func(t *testing.T) {
@@ -3475,6 +3535,109 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		if outerCancels != 2 || outerUps != 0 {
 			t.Fatalf("rejected 2nd pointer leaked orphan PointerUp: cancels=%d ups=%d", outerCancels, outerUps)
 		}
+
+		// Case 5 (R3 P1-1): Duplicate PointerDown(Primary) under active RO capture (mouse + touch) must NOT
+		// mark owningBtn suppressed or deadlock capture/drag on matching PointerUp(Primary).
+		outerUps = 0
+		roSendMouseDown(hc, ptBody, ModifierNone, 1)
+		roSendMouseDown(hc, ptBody, ModifierNone, 1) // duplicate owningBtn down
+		roSendMouseUp(hc, ptBody)
+		if sess := roFindMouseSession(hc); sess != nil && (sess.capture.isActive() || sess.downButtons != 0 || sess.secondary.suppressedUpButtons != 0) {
+			t.Fatalf("duplicate mouse Primary down deadlocked RO capture: cap=%v down=%v supp=%v",
+				sess.capture.isActive(), sess.downButtons, sess.secondary.suppressedUpButtons)
+		}
+		if hc.win.hasLiveReadOnlySelectionDrag() || outerUps != 0 {
+			t.Fatalf("duplicate mouse Primary down left drag=%v outerUps=%d", hc.win.hasLiveReadOnlySelectionDrag(), outerUps)
+		}
+		// Touch duplicate Primary down -> up clears capture, drag, and touch session cleanly.
+		outerUps = 0
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerTouch, PointerID: 305, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptBody,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerTouch, PointerID: 305, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptBody,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerTouch, PointerID: 305, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsNone, Position: ptBody,
+		})
+		if hc.win.hasLiveReadOnlySelectionDrag() || outerUps != 0 || hc.win.input.findSessionIdx(305, PointerTouch) >= 0 {
+			t.Fatalf("duplicate touch Primary down deadlocked capture: drag=%v outerUps=%d sessIdx=%d",
+				hc.win.hasLiveReadOnlySelectionDrag(), outerUps, hc.win.input.findSessionIdx(305, PointerTouch))
+		}
+
+		// Case 6 (R3 P1-1 priorDown guard): Non-owning button already in priorDown (not suppressed) receives
+		// duplicate down under active RO capture -> must NOT newly mark suppressedUpButtons.
+		outerUps = 0
+		roSendMouseDown(hc, ptBody, ModifierNone, 1)
+		sess := roFindMouseSession(hc)
+		if sess == nil || !sess.capture.isReadOnlySelection() {
+			t.Fatal("expected active RO capture for Case 6")
+		}
+		// Simulate a non-owning button already down before RO capture (e.g. hidden via consumedOutsideButtons)
+		// without suppressedUpButtons set, then deliver duplicate Secondary PointerDown under RO capture.
+		sess.downButtons |= PointerButtonsSecondary
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptBody,
+		})
+		if sess.secondary.suppressedUpButtons.Has(PointerButtonSecondary) {
+			t.Fatal("priorDown non-owning Secondary was wrongly marked suppressedUpButtons")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptBody,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsNone, Position: ptBody,
+		})
+		if outerUps != 1 {
+			t.Fatalf("priorDown non-owning Secondary up should deliver once to outer, got outerUps=%d", outerUps)
+		}
+
+		// Case 7 (R3 P2-3): captureClearMovePanic teardown suppresses matching PointerUp with 0 leak.
+		outerUps = 0
+		roSendMouseDown(hc, ptBody, ModifierNone, 1)
+		hc.win.input.abortDragOnMovePanic(MousePointerID, PointerMouse)
+		roSendMouseUp(hc, ptBody)
+		if sess := roFindMouseSession(hc); sess != nil && (sess.downButtons != 0 || sess.secondary.suppressedUpButtons != 0) {
+			t.Fatalf("MovePanic teardown left dirty button state: down=%v supp=%v", sess.downButtons, sess.secondary.suppressedUpButtons)
+		}
+		if outerUps != 0 {
+			t.Fatalf("MovePanic teardown leaked %d orphan PointerUp(s)", outerUps)
+		}
+
+		// Case 8 (R3 P2-3): captureClearRetireCommit (scope unmounted mid-drag) suppresses matching PointerUp with 0 leak.
+		showRetireScope := NewState(true)
+		var retireOuterUps int
+		hcRet := newROSelHC(Func(func(cx *Cx) Element {
+			var child Element
+			if showRetireScope.Get(cx) {
+				child = SelectionScope(Column(Text("RetireBody").ID("r3_ret_body").Style(NewStyle().Height(24).Build())).ID("r3_ret_scope"))
+			}
+			return Div(child).ID("r3_ret_outer").Style(NewStyle().Width(200).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerUp {
+					retireOuterUps++
+				}
+				return false
+			})
+		}), 220, 100, 1, true)
+		defer hcRet.Close()
+		retBody := roLookupNode(t, hcRet, "r3_ret_body")
+		ptRet := Point{X: retBody.bounds.X + 8, Y: retBody.bounds.Y + 8}
+		roSendMouseDown(hcRet, ptRet, ModifierNone, 1)
+		showRetireScope.Set(false)
+		hcRet.Settle()
+		roSendMouseUp(hcRet, ptRet)
+		if sess := roFindMouseSession(hcRet); sess != nil && (sess.downButtons != 0 || sess.secondary.suppressedUpButtons != 0) {
+			t.Fatalf("RetireCommit teardown left dirty button state: down=%v supp=%v", sess.downButtons, sess.secondary.suppressedUpButtons)
+		}
+		if retireOuterUps != 0 {
+			t.Fatalf("RetireCommit teardown leaked %d orphan PointerUp(s)", retireOuterUps)
+		}
 	})
 
 	t.Run("P1_2_LeadingAndMiddleEmptyTextKeyboardExtend", func(t *testing.T) {
@@ -3558,7 +3721,7 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 			t.Fatal("Shift+Up clamped to t1@0 (anchor) must collapse cleanly without entering leading empty node")
 		}
 
-		// All-empty scope must gracefully no-op without panic.
+		// All-empty scope must gracefully no-op without panic (both Shift+Right and Mod+A selectAllInScope).
 		hcAllEmpty := newROSelHC(SelectionScope(Column(Text(""), Text("")).ID("r2_p2_all_empty")), 200, 80, 1, true)
 		defer hcAllEmpty.Close()
 		allEmptyScope := roLookupNode(t, hcAllEmpty, "r2_p2_all_empty")
@@ -3568,6 +3731,74 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		hcAllEmpty.Settle()
 		if hcAllEmpty.win.textSel.active {
 			t.Fatal("all-empty scope must not activate selection")
+		}
+		hcAllEmpty.win.selectAllInScope(allEmptyScope)
+		if hcAllEmpty.win.textSel.active {
+			t.Fatal("selectAllInScope on all-empty scope must leave selection inactive")
+		}
+
+		// R3 P1-2: Leading & trailing empty text nodes [Text(""), Text("Alpha\nBeta"), Text("")]:
+		// Mod+A, DocEnd + Shift+Home/Shift+Up, and DocStart + Shift+End must all land on non-empty node.
+		hcPad := newROSelHC(
+			SelectionScope(Column(
+				Text("").ID("r3_pad_e0"),
+				Text("Alpha\nBeta").ID("r3_pad_mid"),
+				Text("").ID("r3_pad_e2"),
+			).ID("r3_pad_scope")),
+			240, 140, 1, true,
+		)
+		defer hcPad.Close()
+		padScope := roLookupNode(t, hcPad, "r3_pad_scope")
+		padMid := roLookupNode(t, hcPad, "r3_pad_mid")
+		hcPad.Focus(uint64(padScope.id))
+		hcPad.Settle()
+		dispatchPadOS := func(ev KeyEvent) {
+			hcPad.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+			defer hcPad.win.input.leaveInputDispatch()
+			if !hcPad.win.dispatchKeyL16ReadOnlySelectionForOS(
+				hcPad.win.pipeline.tree, padScope.id, hcPad.win.focus.pendingSeq, ev, "linux",
+			) {
+				t.Fatalf("expected L16 to handle %+v on padded scope", ev)
+			}
+		}
+		// Mod+A selects mid@0..len("Alpha\nBeta") directly without parking on leading/trailing empty nodes.
+		dispatchPadOS(KeyEvent{Key: "a", Modifiers: ModifierControl})
+		if hcPad.win.textSel.anchor.nodeID != padMid.id || hcPad.win.textSel.anchor.offset != 0 ||
+			hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset != len("Alpha\nBeta") {
+			t.Fatalf("Mod+A on padded scope parked on empty node: anchor=%+v focus=%+v want mid=%d",
+				hcPad.win.textSel.anchor, hcPad.win.textSel.focus, padMid.id)
+		}
+		// DocEnd parks at padMid end (not trailing empty e2); immediate Shift+Home moves to "Beta" start (6).
+		hcPad.win.clearTextSelection()
+		dispatchPadOS(KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift})
+		if hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset != len("Alpha\nBeta") {
+			t.Fatalf("DocEnd parked on empty node: focus=%+v want mid@%d", hcPad.win.textSel.focus, len("Alpha\nBeta"))
+		}
+		dispatchPadOS(KeyEvent{Key: KeyHome, Modifiers: ModifierShift})
+		if hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset != len("Alpha\n") {
+			t.Fatalf("Shift+Home after DocEnd = %+v, want mid@%d", hcPad.win.textSel.focus, len("Alpha\n"))
+		}
+		// DocEnd then Shift+Up lands on line 0 ("Alpha") of padMid.
+		dispatchPadOS(KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift})
+		dispatchPadOS(KeyEvent{Key: KeyUp, Modifiers: ModifierShift})
+		if hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset > len("Alpha") {
+			t.Fatalf("Shift+Up after DocEnd = %+v, want inside line 0 of mid", hcPad.win.textSel.focus)
+		}
+		// DocStart from non-zero anchor parks at padMid@0 (not leading empty e0); Shift+End reaches "Alpha" end.
+		hcPad.Run(func(any) {
+			(&Cx{app: hcPad.win.app, win: hcPad.win}).SetReadOnlyTextSelection(padScope.id,
+				TextSelectionBoundary{NodeID: padMid.id, Offset: len("Alpha\nBeta")},
+				TextSelectionBoundary{NodeID: padMid.id, Offset: len("Alpha\n")},
+			)
+		})
+		hcPad.Settle()
+		dispatchPadOS(KeyEvent{Key: KeyHome, Modifiers: ModifierControl | ModifierShift})
+		if hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset != 0 {
+			t.Fatalf("DocStart parked on empty node: focus=%+v want mid@0", hcPad.win.textSel.focus)
+		}
+		dispatchPadOS(KeyEvent{Key: KeyEnd, Modifiers: ModifierShift})
+		if hcPad.win.textSel.focus.nodeID != padMid.id || hcPad.win.textSel.focus.offset != len("Alpha") {
+			t.Fatalf("Shift+End after DocStart = %+v, want mid@%d", hcPad.win.textSel.focus, len("Alpha"))
 		}
 	})
 
@@ -3649,19 +3880,98 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		// Click far right edge of soft-wrapped line 0 -> hitTestScopeParticipants normalizes Strong->Before.
 		rightEdgeWin := Point{X: originX + line0.Width + 40, Y: lineTop + lineH*0.5}
 		hit := hc.win.pipeline.hitTestScopeParticipants(scope, rightEdgeWin)
-		if !hit.found || hit.offset != line0.End || hit.affinity != text.AffinityBefore {
-			t.Fatalf("soft-wrap right-edge hit = (found=%v off=%d want %d aff=%v want AffinityBefore)",
-				hit.found, hit.offset, line0.End, hit.affinity)
+		if !hit.found || hit.offset != line0.End || hit.affinity != text.AffinityBefore || !hit.softLineEnd {
+			t.Fatalf("soft-wrap right-edge hit = (found=%v off=%d want %d aff=%v want AffinityBefore softEnd=%v)",
+				hit.found, hit.offset, line0.End, hit.affinity, hit.softLineEnd)
 		}
 		// readOnlyLineOffsetAtWindowX at far right edge of line 0 also normalizes Strong->Before.
-		offAtX, affAtX := hc.win.pipeline.readOnlyLineOffsetAtWindowX(soft, 0, originX+line0.Width+40)
-		if offAtX != line0.End || affAtX != text.AffinityBefore {
-			t.Fatalf("readOnlyLineOffsetAtWindowX right edge = (%d, %v), want (%d, AffinityBefore)",
-				offAtX, affAtX, line0.End)
+		offAtX, affAtX, softEndAtX := hc.win.pipeline.readOnlyLineOffsetAtWindowX(soft, 0, originX+line0.Width+40)
+		if offAtX != line0.End || affAtX != text.AffinityBefore || !softEndAtX {
+			t.Fatalf("readOnlyLineOffsetAtWindowX right edge = (%d, %v, %v), want (%d, AffinityBefore, true)",
+				offAtX, affAtX, softEndAtX, line0.End)
 		}
 		// Subsequent Shift+Home from that normalized line-0-end point stays on line 0 (returns to 0, NOT line 1 start).
-		if edge, _ := hc.win.pipeline.readOnlyLineEdge(soft, hit.offset, hit.affinity, false); edge != 0 {
+		if edge, _, _ := hc.win.pipeline.readOnlyLineEdge(soft, hit.offset, hit.affinity, hit.softLineEnd, false); edge != 0 {
 			t.Fatalf("readOnlyLineEdge(start) after right-edge hit = %d, want 0", edge)
+		}
+
+		// R3 P1-3: Mixed-BiDi soft wrap where line 0 ends with an RTL word inside an LTR paragraph.
+		// Before X != Strong X at line0.End: normalizeSoftWrapLineEnd preserves Strong + softLineEnd=true
+		// so CaretXAffinity stays on the clicked outer right edge while keeping line 0 ownership and full bytes.
+		bidiText := "abשלוםשלוםשלום"
+		hcBidi := newROSelHC(
+			SelectionScope(Column(
+				Text(bidiText).ID("r3_bidi_soft").Style(NewStyle().Width(55).OverflowWrap(OverflowWrapBreakWord).Build()),
+			).ID("r3_bidi_scope")),
+			200, 160, 1, true,
+		)
+		defer hcBidi.Close()
+		bidiScope := roLookupNode(t, hcBidi, "r3_bidi_scope")
+		bidiSoft := roLookupNode(t, hcBidi, "r3_bidi_soft")
+		hcBidi.win.pipeline.ensureTextParagraphForBounds(bidiSoft, 1)
+		bidiPara := bidiSoft.cold.text.para
+		if bidiPara == nil || len(bidiPara.Lines) < 2 {
+			t.Fatalf("expected >=2 soft-wrapped lines for mixed-BiDi text, got %v", bidiPara)
+		}
+		bLine0 := &bidiPara.Lines[0]
+		bLine1 := &bidiPara.Lines[1]
+		if bLine1.Start != bLine0.End {
+			t.Fatalf("expected soft wrap at line 0 end (%d), got line 1 start (%d)", bLine0.End, bLine1.Start)
+		}
+		strongX := bLine0.CaretXAffinity(bLine0.End, text.AffinityStrong)
+		beforeX := bLine0.CaretXAffinity(bLine0.End, text.AffinityBefore)
+		if strongX == beforeX {
+			t.Fatalf("mixed-BiDi precondition failed: line0=%q strongX=%v == beforeX=%v",
+				bidiText[bLine0.Start:bLine0.End], strongX, beforeX)
+		}
+		bContentX, bContentY, bAvailW := textContentBox(bidiSoft)
+		bOriginX, bLineTop, bLineH, _ := richLineMetrics(bidiSoft.cold.text, bLine0, bContentX, bContentY, bAvailW, 1)
+		bRightEdge := Point{X: bOriginX + bLine0.Width + 40, Y: bLineTop + bLineH*0.5}
+		bHit := hcBidi.win.pipeline.hitTestScopeParticipants(bidiScope, bRightEdge)
+		if !bHit.found || bHit.offset != bLine0.End || bHit.affinity != text.AffinityStrong || !bHit.softLineEnd {
+			t.Fatalf("mixed-BiDi right-edge hit = (%+v), want off=%d aff=Strong softLineEnd=true", bHit, bLine0.End)
+		}
+		if li := textSoftLineIndexForOffset(bidiPara, bHit.offset, bHit.affinity, bHit.softLineEnd); li != 0 {
+			t.Fatalf("mixed-BiDi softLineEnd mapped to line %d, want 0", li)
+		}
+		// readOnlyCaretWindowX stays at outer right edge (strongX), NOT inner edge (beforeX).
+		wantWinX := bOriginX + strongX
+		if gotWinX := hcBidi.win.pipeline.readOnlyCaretWindowX(bidiSoft, bHit.offset, bHit.affinity, bHit.softLineEnd); math.Abs(float64(gotWinX-wantWinX)) > 0.5 {
+			t.Fatalf("mixed-BiDi readOnlyCaretWindowX = %v, want outer edge %v (beforeX=%v)", gotWinX, wantWinX, bOriginX+beforeX)
+		}
+		// textOffsetLineRectInContentCoords reveals line 0 (not line 1) at outer edge X.
+		if revealR, ok := hcBidi.win.pipeline.textOffsetLineRectInContentCoords(bidiSoft, bHit.offset, bHit.affinity, bHit.softLineEnd, 1); !ok || math.Abs(float64(revealR.Y-bLineTop)) > 0.5 || math.Abs(float64(revealR.X-wantWinX)) > 0.5 {
+			t.Fatalf("mixed-BiDi reveal rect = %+v (ok=%v), want X=%v Y=%v", revealR, ok, wantWinX, bLineTop)
+		}
+		// Drag from start of line 0 to outer right edge -> full trailing RTL word selected + Shift+Down tracks outer column into line 1.
+		hcBidi.Focus(uint64(bidiScope.id))
+		hcBidi.Settle()
+		roSendMouseDown(hcBidi, Point{X: bOriginX + 1, Y: bLineTop + bLineH*0.5}, ModifierNone, 1)
+		roSendMouseMove(hcBidi, bRightEdge, PointerButtonsPrimary)
+		roSendMouseUp(hcBidi, bRightEdge)
+		hcBidi.Settle()
+		if snap, ok := roSemTree(hcBidi).TextSelection(); !ok || snap.PlainText != bidiText[bLine0.Start:bLine0.End] {
+			t.Fatalf("mixed-BiDi drag selection = %q (ok=%v), want full line 0 %q", snap.PlainText, ok, bidiText[bLine0.Start:bLine0.End])
+		}
+		if !hcBidi.win.textSel.focusSoftLineEnd || hcBidi.win.textSel.focusAffinity != text.AffinityStrong {
+			t.Fatalf("mixed-BiDi drag state: aff=%v softEnd=%v, want Strong/true",
+				hcBidi.win.textSel.focusAffinity, hcBidi.win.textSel.focusSoftLineEnd)
+		}
+		roSendKey(hcBidi, KeyDown, ModifierShift, false)
+		hcBidi.Settle()
+		wantLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtWindowX(bidiSoft, 1, wantWinX)
+		innerLine1Off, _, _ := hcBidi.win.pipeline.readOnlyLineOffsetAtWindowX(bidiSoft, 1, bOriginX+beforeX)
+		if wantLine1Off == innerLine1Off {
+			t.Fatalf("mixed-BiDi Shift+Down column discrimination failed: outer=%d == inner=%d", wantLine1Off, innerLine1Off)
+		}
+		if hcBidi.win.textSel.focus.offset != wantLine1Off {
+			t.Fatalf("mixed-BiDi Shift+Down from outer right edge landed at %d, want outer-column offset %d (inner=%d)",
+				hcBidi.win.textSel.focus.offset, wantLine1Off, innerLine1Off)
+		}
+		// readOnlyLineEdge(end=true) on mixed-BiDi line 0 preserves AffinityStrong + softLineEnd=true.
+		if endOff, endAff, endSoft := hcBidi.win.pipeline.readOnlyLineEdge(bidiSoft, 0, text.AffinityStrong, false, true); endOff != bLine0.End || endAff != text.AffinityStrong || !endSoft {
+			t.Fatalf("mixed-BiDi readOnlyLineEdge(end) = (%d, %v, %v), want (%d, Strong, true)",
+				endOff, endAff, endSoft, bLine0.End)
 		}
 	})
 
@@ -3709,7 +4019,8 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		}
 		roSendMouseUp(hc, Point{X: t1.bounds.X + 6, Y: t1.bounds.Y + 8})
 
-		// P2-3: Vertical navigation goalX subtracts horizontal ScrollView shift when crossing scrolled containers.
+		// P2-3: Vertical navigation goalX subtracts horizontal ScrollView shift when crossing scrolled containers,
+		// verified both via projection helpers and end-to-end Shift+Down / Shift+Up across h-scroll + soft-wrap.
 		hCtrl := NewScrollController()
 		hcH := newROSelHC(
 			SelectionScope(Column(
@@ -3718,20 +4029,52 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 					Controller: hCtrl,
 					Child:      Text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").ID("r2_h_top").Style(NewStyle().Width(360).Height(22).Build()),
 				}).Style(NewStyle().Width(120).Height(28).Build()),
-				Text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").ID("r2_h_bot").Style(NewStyle().Width(360).Height(22).Build()),
+				Text("alpha beta gamma delta epsilon zeta eta theta").ID("r2_h_bot").Style(NewStyle().Width(120).Build()),
 			).ID("r2_h_scope")),
-			260, 100, 1, true,
+			260, 140, 1, true,
 		)
 		defer hcH.Close()
 		hCtrl.ScrollTo(&Cx{app: hcH.win.app, win: hcH.win}, Point{X: 80}, ScrollOptions{})
 		hcH.Settle()
+		hScope := roLookupNode(t, hcH, "r2_h_scope")
 		topNode := roLookupNode(t, hcH, "r2_h_top")
 		botNode := roLookupNode(t, hcH, "r2_h_bot")
-		// Caret at offset 15 inside h-scrolled topNode should map to a smaller window X than unscrolled content X.
-		winX := hcH.win.pipeline.readOnlyCaretWindowX(topNode, 15, text.AffinityStrong)
-		botOff, _ := hcH.win.pipeline.readOnlyLineOffsetAtWindowX(botNode, 0, winX)
+		hcH.win.pipeline.ensureTextParagraphForBounds(botNode, 1)
+		if len(botNode.cold.text.para.Lines) < 2 {
+			t.Fatalf("expected >=2 soft-wrapped lines in r2_h_bot, got %d", len(botNode.cold.text.para.Lines))
+		}
+		// Caret at offset 15 inside h-scrolled topNode maps to a smaller window X than unscrolled content X.
+		winX := hcH.win.pipeline.readOnlyCaretWindowX(topNode, 15, text.AffinityStrong, false)
+		botOff, _, _ := hcH.win.pipeline.readOnlyLineOffsetAtWindowX(botNode, 0, winX)
 		if botOff >= 15 {
 			t.Fatalf("P2-3: vertical goalX did not subtract horizontal scroll shift: winX=%v botOff=%d (want < 15)", winX, botOff)
+		}
+		// End-to-end keyboard Shift+Down across h-scrolled topNode into soft-wrapped botNode line 0 -> line 1 -> Shift+Up back to topNode.
+		hcH.Focus(uint64(hScope.id))
+		hcH.Settle()
+		hcH.Run(func(any) {
+			(&Cx{app: hcH.win.app, win: hcH.win}).SetReadOnlyTextSelection(hScope.id,
+				TextSelectionBoundary{NodeID: topNode.id, Offset: 10},
+				TextSelectionBoundary{NodeID: topNode.id, Offset: 15},
+			)
+		})
+		hcH.Settle()
+		roSendKey(hcH, KeyDown, ModifierShift, false) // topNode@15 (h-scrolled) -> botNode line 0 at visual winX
+		hcH.Settle()
+		if hcH.win.textSel.focus.nodeID != botNode.id || hcH.win.textSel.focus.offset != botOff {
+			t.Fatalf("P2-3 e2e Shift+Down across h-scroll: focus=%+v, want botNode@%d", hcH.win.textSel.focus, botOff)
+		}
+		roSendKey(hcH, KeyDown, ModifierShift, false) // botNode line 0 -> soft-wrapped line 1 preserving goalXPx
+		hcH.Settle()
+		bLine1 := botNode.cold.text.para.Lines[1]
+		if hcH.win.textSel.focus.nodeID != botNode.id || hcH.win.textSel.focus.offset < bLine1.Start || hcH.win.textSel.focus.offset > bLine1.End {
+			t.Fatalf("P2-3 e2e Shift+Down into soft-wrap line 1: focus=%+v, want in [%d,%d]", hcH.win.textSel.focus, bLine1.Start, bLine1.End)
+		}
+		roSendKey(hcH, KeyUp, ModifierShift, false) // back to botNode line 0
+		roSendKey(hcH, KeyUp, ModifierShift, false) // back into h-scrolled topNode near offset 15 (not unscrolled column!)
+		hcH.Settle()
+		if hcH.win.textSel.focus.nodeID != topNode.id || hcH.win.textSel.focus.offset < 13 || hcH.win.textSel.focus.offset > 17 {
+			t.Fatalf("P2-3 e2e Shift+Up back to h-scrolled topNode: focus=%+v, want near offset 15", hcH.win.textSel.focus)
 		}
 
 		// P2-4: Transparent host union bounds / window rect ignore Opacity(0) descendants.

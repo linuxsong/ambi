@@ -931,7 +931,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	tree.commitScrollControllers(nil)
 	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
-	tree.arena.drainPendingFree(nil)
+	pipe.drainArenaPendingFree()
 	tree.rootSub.clearDeps()
 	tree.root = 0
 	tree.presentedScale = 0

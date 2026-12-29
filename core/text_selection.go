@@ -169,17 +169,18 @@ func (d readOnlySelectionDrag) ownedBy(id PointerID, typ PointerType, gen uint64
 }
 
 type readOnlyTextSelectionState struct {
-	active        bool
-	scopeID       NodeID
-	anchor        readOnlySelectionPoint
-	focus         readOnlySelectionPoint
-	focusAffinity text.Affinity
-	strictMidIDs  []NodeID
-	strictMidHash uint64
-	hasGoalX      bool
-	goalXPx       float32
-	copyInFlight  bool
-	drag          readOnlySelectionDrag
+	active           bool
+	scopeID          NodeID
+	anchor           readOnlySelectionPoint
+	focus            readOnlySelectionPoint
+	focusAffinity    text.Affinity
+	focusSoftLineEnd bool
+	strictMidIDs     []NodeID
+	strictMidHash    uint64
+	hasGoalX         bool
+	goalXPx          float32
+	copyInFlight     bool
+	drag             readOnlySelectionDrag
 }
 
 func (s *readOnlyTextSelectionState) resetActive() {
@@ -188,6 +189,7 @@ func (s *readOnlyTextSelectionState) resetActive() {
 	s.anchor = readOnlySelectionPoint{}
 	s.focus = readOnlySelectionPoint{}
 	s.focusAffinity = text.AffinityStrong
+	s.focusSoftLineEnd = false
 	s.strictMidIDs = nil
 	s.strictMidHash = 0
 	s.hasGoalX = false

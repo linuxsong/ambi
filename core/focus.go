@@ -473,10 +473,6 @@ func collectAllTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, 
 	return stops
 }
 
-func collectAllTabStopsWithCursor(t *treeStore, root *RenderNode, cursorID NodeID, dst []NodeID) (stops []NodeID, matchedIdx, insertIdx int) {
-	return collectAllTabStopsWithCursorLookup(t, root, cursorID, dst, nil)
-}
-
 func collectAllTabStopsWithCursorLookup(t *treeStore, root *RenderNode, cursorID NodeID, dst []NodeID, resolveRef func(*Ref) NodeID) (stops []NodeID, matchedIdx, insertIdx int) {
 	if t == nil {
 		return dst, -1, -1

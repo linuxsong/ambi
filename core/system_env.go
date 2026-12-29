@@ -441,6 +441,13 @@ func (a *App) syncAttachTextLayoutInvalidation(env *appSystemEnv, prevLayoutScal
 	}
 }
 
+func (a *App) syncAttachMotionMode(env *appSystemEnv) {
+	if !a.isAlive() {
+		return
+	}
+	a.applyMotionMode(desiredMotionModeFromEnv(env), false)
+}
+
 func (a *App) finishSystemOutboxOnUnwindCollectPanic(env *appSystemEnv) any {
 	if !a.canAcceptWindow() {
 		return nil
@@ -480,8 +487,11 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 		invalPanic := callRecover(func() {
 			a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
 		})
+		motionPanic := callRecover(func() {
+			a.syncAttachMotionMode(env)
+		})
 		cleanupPanic := a.finishSystemOutboxOnUnwindCollectPanic(env)
-		if finalPanic := mergePanic(mergePanic(orig, invalPanic), cleanupPanic); finalPanic != nil {
+		if finalPanic := mergePanic(mergePanic(mergePanic(orig, invalPanic), motionPanic), cleanupPanic); finalPanic != nil {
 			panic(finalPanic)
 		}
 	}()
@@ -515,6 +525,7 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 		a.recordAppError(fmt.Errorf("core: platform rebind loop exceeded %d steps", maxAttachPlatformRebinds))
 	}
 	a.syncAttachTextLayoutInvalidation(env, &prevLayoutScale, &prevBold)
+	a.syncAttachMotionMode(env)
 	if a.canAcceptWindow() {
 		a.wakeVisibleLiveWindows()
 	}

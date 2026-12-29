@@ -6001,6 +6001,7 @@ func TestAttachPlatformForcedMotionModeTxIsolation(t *testing.T) {
 		defer app.closeApp()
 		app.SetReducedMotionOverride(true)
 
+		p2PreCommitChecked := false
 		p2 := &motionOverridePlatform{
 			forcedMode: platform.MotionInstant,
 		}
@@ -6008,9 +6009,21 @@ func TestAttachPlatformForcedMotionModeTxIsolation(t *testing.T) {
 			Dark:       false,
 			MotionMode: platform.MotionFull,
 		}
+		p2.onWatchPrefs = func(func()) {
+			p2PreCommitChecked = true
+			if sp := app.storedSystemPreferences(); sp.Appearance != AppearanceLight || sp.ReducedMotion {
+				t.Fatalf("p1 prefs committed before p2 attach: %+v", sp)
+			}
+			if app.motion.mode != platform.MotionWithoutMovement {
+				t.Fatalf("p1 motion mode leaked before p2 commit: got %v, want MotionWithoutMovement", app.motion.mode)
+			}
+			if app.sysEnv.Load().sysForcedMotionMode != 0 {
+				t.Fatalf("p1 sysForcedMotionMode leaked before p2 commit: got %v, want 0", app.sysEnv.Load().sysForcedMotionMode)
+			}
+		}
 
 		p1 := &motionOverridePlatform{
-			forcedMode: platform.MotionWithoutMovement,
+			forcedMode: platform.MotionInstant,
 		}
 		p1.snap = platform.SystemPreferencesSnapshot{
 			Dark:       true,
@@ -6022,6 +6035,9 @@ func TestAttachPlatformForcedMotionModeTxIsolation(t *testing.T) {
 		}
 
 		app.attachPlatform(p1)
+		if !p2PreCommitChecked {
+			t.Fatal("expected p2 pre-commit WatchSystemPreferences hook to run")
+		}
 		if app.plat != p2 {
 			t.Fatalf("expected reentrant p2 attached, got %T", app.plat)
 		}
@@ -6036,15 +6052,98 @@ func TestAttachPlatformForcedMotionModeTxIsolation(t *testing.T) {
 				app.motion.mode, app.sysEnv.Load().sysForcedMotionMode)
 		}
 
-		// Detaching platform clears sysForcedMotionMode so subsequent overrides fall back cleanly.
+		// Detaching platform clears sysForcedMotionMode and immediately converges app.motion.mode
+		// back to MotionWithoutMovement without requiring another override toggle.
 		app.attachPlatform(nil)
 		if app.sysEnv.Load().sysForcedMotionMode != 0 {
 			t.Fatalf("attachPlatform(nil) must clear sysForcedMotionMode, got %v", app.sysEnv.Load().sysForcedMotionMode)
 		}
-		app.SetReducedMotionOverride(false)
-		app.SetReducedMotionOverride(true)
 		if app.motion.mode != platform.MotionWithoutMovement {
-			t.Fatalf("detached SetReducedMotionOverride(true) = %v, want MotionWithoutMovement", app.motion.mode)
+			t.Fatalf("attachPlatform(nil) must immediately converge app.motion.mode to MotionWithoutMovement, got %v", app.motion.mode)
+		}
+	})
+
+	t.Run("non_commit_exits_converge_motion_mode_from_stale_instant", func(t *testing.T) {
+		t.Parallel()
+
+		newInstantAttachedApp := func() *App {
+			app := NewApp()
+			app.SetReducedMotionOverride(true)
+			pWin := &motionOverridePlatform{forcedMode: platform.MotionInstant}
+			pWin.snap = platform.SystemPreferencesSnapshot{MotionMode: platform.MotionFull}
+			app.attachPlatform(pWin)
+			if app.motion.mode != platform.MotionInstant {
+				t.Fatalf("precondition failed: expected MotionInstant after pWin attach, got %v", app.motion.mode)
+			}
+			return app
+		}
+
+		// 1. attachPlatform(nil) non-commit exit.
+		appNil := newInstantAttachedApp()
+		defer appNil.closeApp()
+		appNil.attachPlatform(nil)
+		if appNil.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("attachPlatform(nil) left stale app.motion.mode=%v, want MotionWithoutMovement", appNil.motion.mode)
+		}
+
+		// 2. Rebind panic unwind defer exit.
+		appPanic := newInstantAttachedApp()
+		defer appPanic.closeApp()
+		pBad := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+			onForcedMotion: func() {
+				panic("rebind-forced-boom")
+			},
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r == "rebind-forced-boom" {
+					panicked = true
+				} else if r != nil {
+					panic(r)
+				}
+			}()
+			appPanic.attachPlatform(pBad)
+		}()
+		if !panicked {
+			t.Fatal("expected rebind panic to propagate")
+		}
+		if appPanic.plat != nil || appPanic.sysEnv.Load().sysForcedMotionMode != 0 {
+			t.Fatalf("rebind panic failed to clear platform binding: plat=%v cached=%v",
+				appPanic.plat, appPanic.sysEnv.Load().sysForcedMotionMode)
+		}
+		if appPanic.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("rebind panic unwind left stale app.motion.mode=%v, want MotionWithoutMovement", appPanic.motion.mode)
+		}
+
+		// 3. cap-16 rebind loop abort normal exit.
+		appCap := newInstantAttachedApp()
+		defer appCap.closeApp()
+		var appErrs []error
+		appCap.OnError(func(err error) { appErrs = append(appErrs, err) })
+		rebindCount := 0
+		var makeLoopPlat func() *motionOverridePlatform
+		makeLoopPlat = func() *motionOverridePlatform {
+			lp := &motionOverridePlatform{forcedMode: platform.MotionInstant}
+			lp.onProbePrefs = func() {
+				rebindCount++
+				if rebindCount <= maxAttachPlatformRebinds+2 {
+					appCap.attachPlatform(makeLoopPlat())
+				}
+			}
+			return lp
+		}
+		appCap.attachPlatform(makeLoopPlat())
+		if appCap.plat != nil || appCap.sysEnv.Load().sysForcedMotionMode != 0 {
+			t.Fatalf("cap-16 abort failed to clear platform binding: plat=%v cached=%v",
+				appCap.plat, appCap.sysEnv.Load().sysForcedMotionMode)
+		}
+		if len(appErrs) == 0 {
+			t.Fatal("expected cap-16 abort to record app error")
+		}
+		if appCap.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("cap-16 abort left stale app.motion.mode=%v, want MotionWithoutMovement", appCap.motion.mode)
 		}
 	})
 

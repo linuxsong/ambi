@@ -4,6 +4,7 @@
 import importlib.util
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
 
@@ -95,6 +96,8 @@ class TestAtspiScripts(unittest.TestCase):
         cls.FakeGLibError = _install_gi_stubs()
         cls.wpe = _load_module("wpe_atspi_test", "wpe-atspi-test.py")
         cls.tree = _load_module("atspi_tree_test", "atspi-tree-test.py")
+        cls.bench = _load_module("atspi_bench", "atspi-bench.py")
+        cls.orca = _load_module("orca_accept", "orca-accept.py")
 
     def test_wpe_large_output_premature_exit_and_timeout_terminate(self):
         # 1. Fast chatty exit (>256 KiB + invalid UTF-8) raises RuntimeError without deadlock.
@@ -124,11 +127,12 @@ class TestAtspiScripts(unittest.TestCase):
             "sys.stdout.buffer.flush();"
             "time.sleep(30);"
         )
+        # Allow headroom under concurrent load for Python startup + 300 KiB flush before timeout.
         ok, _res, tail = self.wpe.run_fixture_with_log(
             [sys.executable, "-c", hang_code],
             env=None,
             poll_fn=lambda: (False, None),
-            timeout=0.4,
+            timeout=2.0,
             poll_interval=0.05,
             log_tail_bytes=65536,
         )
@@ -261,6 +265,149 @@ class TestAtspiScripts(unittest.TestCase):
 
         with self.assertRaises(err_cls):
             self.tree._check_withdrawn(self._make_registry(handler_denied, enabled=True), 99, (":1.app", "/old"))
+
+    def test_env_sanitization_and_explicit_modes(self):
+        polluted = {
+            "PATH": "/usr/bin",
+            "DISPLAY": ":99",
+            "AMBI_A11Y": "0",
+            "AMBI_ACCESSKIT": "0",
+            "AMBI_ATSPI_NATIVE": "1",
+            "AT_SPI_BUS_ADDRESS": "unix:path=/tmp/stale",
+            "AMBI_AGENT": "unix:/tmp/stale.sock",
+        }
+        # atspi-tree-test.py
+        default_env = self.tree.build_gallery_env(polluted, "/lib/ak.so", backend="wayland")
+        for key in ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "AT_SPI_BUS_ADDRESS"):
+            self.assertNotIn(key, default_env)
+        self.assertEqual(default_env["AMBI_AGENT"], "stdio")
+        a11y_off_env = self.tree.build_gallery_env(polluted, "/lib/ak.so", disable_a11y=True)
+        self.assertEqual(a11y_off_env["AMBI_A11Y"], "0")
+        self.assertNotIn("AMBI_ACCESSKIT", a11y_off_env)
+        compat_env = self.tree.build_gallery_env(polluted, "/lib/ak.so", disable_accesskit=True, native_atspi=True)
+        self.assertEqual(compat_env["AMBI_ACCESSKIT"], "0")
+        self.assertEqual(compat_env["AMBI_ATSPI_NATIVE"], "1")
+        self.assertNotIn("AMBI_A11Y", compat_env)
+
+        # atspi-bench.py
+        orig_env = dict(self.bench.os.environ)
+        try:
+            self.bench.os.environ.clear()
+            self.bench.os.environ.update(polluted)
+            args = types.SimpleNamespace(
+                scenario="D",
+                library=pathlib.Path("/lib/ak.so"),
+                output=pathlib.Path("/tmp/out"),
+                disable_a11y=False,
+                native_atspi=False,
+            )
+            env = self.bench.variant_env(args, "candidate")
+            for key in ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "AMBI_AGENT", "AT_SPI_BUS_ADDRESS"):
+                self.assertNotIn(key, env)
+            args.disable_a11y = True
+            self.assertEqual(self.bench.variant_env(args, "candidate")["AMBI_A11Y"], "0")
+            args.disable_a11y = False
+            args.native_atspi = True
+            self.assertEqual(self.bench.variant_env(args, "candidate")["AMBI_ATSPI_NATIVE"], "1")
+        finally:
+            self.bench.os.environ.clear()
+            self.bench.os.environ.update(orig_env)
+
+        # wpe-atspi-test.py
+        wpe_default = self.wpe.build_fixture_env(polluted, "x11", "/lib/ak.so")
+        for key in ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "AT_SPI_BUS_ADDRESS", "AMBI_AGENT"):
+            self.assertNotIn(key, wpe_default)
+        self.assertEqual(self.wpe.build_fixture_env(polluted, "x11", "/lib/ak.so", disable_a11y=True)["AMBI_A11Y"], "0")
+        self.assertEqual(self.wpe.build_fixture_env(polluted, "x11", "/lib/ak.so", native_atspi=True)["AMBI_ATSPI_NATIVE"], "1")
+
+        # orca-accept.py
+        with tempfile.TemporaryDirectory() as tmp:
+            ak = pathlib.Path(tmp) / "libaccesskit.so"
+            ak.write_bytes(b"")
+            orca_default = self.orca.build_gallery_env(polluted, tmp, "wayland", "/tmp/g.sock", atspi_addr="unix:path=/tmp/a")
+            for key in ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "DISPLAY"):
+                self.assertNotIn(key, orca_default)
+            self.assertEqual(orca_default["AT_SPI_BUS_ADDRESS"], "unix:path=/tmp/a")
+            self.assertEqual(orca_default["AMBI_ACCESSKIT_LIB"], str(ak))
+            orca_off = self.orca.build_gallery_env(polluted, tmp, "x11", "/tmp/g.sock", extra_env={"AMBI_A11Y": "0"})
+            self.assertEqual(orca_off["AMBI_A11Y"], "0")
+            self.assertNotIn("AMBI_ACCESSKIT", orca_off)
+
+    def test_wpe_pid_ownership_and_version_checks(self):
+        err_cls = self.FakeGLibError
+        dbus = self.wpe.DBUS
+
+        def bus_handler(_dest, _path, _iface, method, args):
+            if method == "GetConnectionUnixProcessID":
+                name = args.value[0]
+                if name == ":1.live":
+                    return (100,)
+                if name == ":1.gone":
+                    raise err_cls(dbus + ".Error.NameHasNoOwner")
+                raise err_cls(dbus + ".Error.AccessDenied")
+            raise AssertionError(method)
+
+        bus = FakeBus(bus_handler)
+        self.assertEqual(self.wpe.connection_pid(bus, ":1.live"), 100)
+        self.assertIsNone(self.wpe.connection_pid(bus, ":1.gone"))
+        with self.assertRaises(err_cls):
+            self.wpe.connection_pid(bus, ":1.bad")
+
+        # Fake /proc tree with spaces and parentheses in comm.
+        with tempfile.TemporaryDirectory() as proc_root:
+            for pid, comm, ppid in (
+                (100, "ambi (test) main", 1),
+                (101, "WPEWebProcess", 100),
+                (102, "sub helper", 101),
+                (999, "stale fixture", 1),
+            ):
+                pdir = pathlib.Path(proc_root) / str(pid)
+                pdir.mkdir()
+                (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} 0 0 0 0\n", encoding="utf-8")
+            self.assertEqual(self.wpe.read_process_tree_pids(100, proc_root=proc_root), {100, 101, 102})
+
+        ambi_nodes = [
+            (0, ":1.main", 100, "frame", "WebView Stage 3 Linux test"),
+            (1, ":1.main", 100, "push button", "Ambi Host Button"),
+            (1, ":1.main", 100, "label", "loaded:1 err:0"),
+        ]
+        wpe_nodes = [
+            (2, ":1.web", 101, "heading", "Ambi WPE Accessibility Heading"),
+            (2, ":1.web", 102, "push button", "Ambi Web DOM Button"),
+        ]
+        stale_nodes = [
+            (0, ":1.stale", 999, role, name)
+            for _, _, _, role, name in ambi_nodes + wpe_nodes
+        ]
+        allowed = {100, 101, 102}
+        # Stale process nodes must never produce a false pass.
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(stale_nodes, 100, allowed)
+        self.assertFalse(done)
+        self.assertEqual(flags, (False,) * 5)
+        # Main process + descendant WPE process pass.
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(ambi_nodes + wpe_nodes, 100, allowed)
+        self.assertTrue(done)
+        self.assertEqual(flags, (True,) * 5)
+        # WPE nodes owned by an unrelated process fail.
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(ambi_nodes + stale_nodes[3:], 100, allowed)
+        self.assertFalse(done)
+        self.assertEqual(flags, (True, True, True, False, False))
+        # disable_a11y=True passes only when ambi nodes are absent and WPE nodes belong to the process tree.
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(wpe_nodes, 100, allowed, disable_a11y=True)
+        self.assertTrue(done)
+        self.assertEqual(flags, (False, False, False, True, True))
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(ambi_nodes + wpe_nodes, 100, allowed, disable_a11y=True)
+        self.assertFalse(done)
+        self.assertEqual(flags, (True,) * 5)
+
+        # at-spi2-core version checks.
+        self.assertEqual(self.wpe.parse_atspi_version("2.52.0-1ubuntu1"), (2, 52, 0))
+        self.assertEqual(self.wpe.parse_atspi_version("2.62"), (2, 62, 0))
+        self.assertIsNone(self.wpe.parse_atspi_version("unknown"))
+        self.assertTrue(self.wpe.check_atspi_version((2, 52, 0))[0])
+        self.assertTrue(self.wpe.check_atspi_version((2, 62, 1))[0])
+        self.assertFalse(self.wpe.check_atspi_version((2, 51, 9))[0])
+        self.assertFalse(self.wpe.check_atspi_version(None)[0])
 
 
 if __name__ == "__main__":

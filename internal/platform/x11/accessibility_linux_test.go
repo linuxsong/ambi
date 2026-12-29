@@ -191,3 +191,51 @@ func TestX11AccessibilityBoundsAdapter(t *testing.T) {
 		})
 	})
 }
+
+func TestX11AccessibilityEnvPrecedence(t *testing.T) {
+	missingLib := filepath.Join(t.TempDir(), "missing.so")
+	cases := []struct {
+		name      string
+		a11y      string
+		accessKit string
+		native    string
+		wantNil   bool
+	}{
+		{name: "a11y_0_alone", a11y: "0", wantNil: true},
+		{name: "a11y_0_overrides_native_1", a11y: "0", native: "1", wantNil: true},
+		{name: "a11y_0_overrides_accesskit_1", a11y: "0", accessKit: "1", wantNil: true},
+		{name: "a11y_0_overrides_native_and_accesskit_1", a11y: "0", accessKit: "1", native: "1", wantNil: true},
+		{name: "accesskit_0_compat_overrides_native_1", accessKit: "0", native: "1", wantNil: true},
+		{name: "a11y_1_keeps_accesskit_0_compat", a11y: "1", accessKit: "0", native: "1", wantNil: true},
+		{name: "a11y_1_allows_native_1", a11y: "1", native: "1", wantNil: false},
+		{name: "default_missing_lib_does_not_flip_to_native", wantNil: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_A11Y", tc.a11y)
+			t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+			t.Setenv("AMBI_ATSPI_NATIVE", tc.native)
+			t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+			w := &window{p: &plat{scale: 1}, h: &recorder{}}
+			w.initAccessibility()
+			if tc.wantNil {
+				if w.accessibility != nil || w.PublishesAccessibility() {
+					t.Fatalf("got adapter=%v publishes=%v, want nil/false", w.accessibility, w.PublishesAccessibility())
+				}
+				w.SetAccessibility(&platform.AXNode{Role: "window"})
+				if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
+					t.Fatalf("Announce = %v, want AnnounceUnsupported", got)
+				}
+				return
+			}
+			if w.accessibility == nil || w.accessibility.adapter == nil {
+				t.Fatal("expected *atspi.WindowAdapter, got nil")
+			}
+			if _, ok := w.accessibility.adapter.(*atspi.WindowAdapter); !ok {
+				t.Fatalf("adapter type = %T, want *atspi.WindowAdapter", w.accessibility.adapter)
+			}
+			w.accessibility.adapter.Close()
+			w.accessibility = nil
+		})
+	}
+}

@@ -172,6 +172,7 @@ func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window
 
 func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions, parent *window, panel *trayPanel, h platform.Handler) (*window, error) {
 	viewClass := clsView
+	axDisabled := accessibilityDisabled()
 	accessKitLibrary := loadWindowAccessKit()
 	if accessKitLibrary != nil {
 		viewClass = clsAccessKitView
@@ -189,6 +190,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		resizable: opts.Resizable, kind: opts.Kind, modality: opts.Modal,
 		nativeSheet: isNativeSheetOptions(parent, opts.Kind, opts.Modal),
 		normalWidth: rect.Size.W, normalHeight: rect.Size.H,
+		ax: axState{disabled: axDisabled},
 	}
 	w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
 	viewWindows[view] = w
@@ -1416,7 +1418,7 @@ func (w *window) deliverFrame(info platform.FrameInfo) bool {
 		if kit.adapter.Invalidate() || kit.updateNeeded {
 			w.scheduleAccessKitUpdate()
 		}
-	} else if w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
+	} else if !w.ax.disabled && w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
 		w.scheduleAXFlush()
 	}
 	w.scheduleFrame()

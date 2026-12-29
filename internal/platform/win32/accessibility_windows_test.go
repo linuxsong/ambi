@@ -880,3 +880,44 @@ func TestAccessibilityAnnounceUiaGatingAndSafePoint(t *testing.T) {
 		t.Fatalf("hidden step 2 skipped normal root update: roots=%+v", bridge.roots)
 	}
 }
+
+func TestAccessibilityEnvPrecedence(t *testing.T) {
+	origListening := uiaClientsListening
+	defer func() { uiaClientsListening = origListening }()
+	uiaClientsListening = func() bool { return true }
+
+	missingLib := t.TempDir() + `\missing-accesskit.dll`
+	cases := []struct {
+		name      string
+		a11y      string
+		accessKit string
+		uia       string
+	}{
+		{name: "a11y_0_alone", a11y: "0"},
+		{name: "a11y_0_overrides_uia_1", a11y: "0", uia: "1"},
+		{name: "a11y_0_overrides_accesskit_1", a11y: "0", accessKit: "1"},
+		{name: "a11y_0_overrides_uia_and_accesskit_1", a11y: "0", accessKit: "1", uia: "1"},
+		{name: "accesskit_0_compat_overrides_uia_1", accessKit: "0", uia: "1"},
+		{name: "a11y_1_keeps_accesskit_0_compat", a11y: "1", accessKit: "0", uia: "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_A11Y", tc.a11y)
+			t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+			t.Setenv("AMBI_WIN32_UIA", tc.uia)
+			t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+			if lib := loadWindowAccessKit(); lib != nil {
+				t.Fatalf("loadWindowAccessKit() = %v, want nil", lib)
+			}
+			w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+			w.initAccessibility()
+			if w.ax != nil || w.PublishesAccessibility() {
+				t.Fatalf("initAccessibility created ax=%v publishes=%v, want nil/false", w.ax, w.PublishesAccessibility())
+			}
+			w.SetAccessibility(&platform.AXNode{Role: "window"})
+			if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
+				t.Fatalf("Announce = %v, want AnnounceUnsupported", got)
+			}
+		})
+	}
+}

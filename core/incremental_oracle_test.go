@@ -414,39 +414,6 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				},
 			},
 			{
-				name: "tamper_overlay_fault_boundary_id",
-				root: ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal: true,
-							Content: func(*Cx) Element {
-								panic("boom-topo-b")
-							},
-						})
-					},
-					func(error, func()) Element {
-						return Div().Focusable(true).Style(plainStyle)
-					},
-				),
-				wantSub: "overlayCold faultBoundaryID",
-				mutate: func(t *testing.T, hc *headlessCore) {
-					t.Helper()
-					tree := hc.win.pipeline.tree
-					mutated := false
-					for _, id := range tree.overlays {
-						ov := tree.arena.resolve(id).overlayCold()
-						if ov != nil && ov.faultBoundaryID.Valid() {
-							ov.faultBoundaryID = 0
-							mutated = true
-							break
-						}
-					}
-					if !mutated {
-						t.Fatal("expected synthetic fault modal with non-zero faultBoundaryID")
-					}
-				},
-			},
-			{
 				name: "tamper_overlay_fault_close_id",
 				root: Overlay(OverlaySpec{
 					Modal: true,
@@ -491,32 +458,6 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 					ov.faultActive = true
 				},
 			},
-			{
-				name: "tamper_boundary_fault_modal_rebuilds_spec",
-				root: ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(*Cx) Element {
-								panic("boom-fm")
-							},
-						})
-					},
-					func(error, func()) Element {
-						return Div().Focusable(true).Style(plainStyle)
-					},
-				),
-				wantSub: "overlayCold spec mismatch",
-				mutate: func(t *testing.T, hc *headlessCore) {
-					t.Helper()
-					bn := hc.win.pipeline.tree.rootNode()
-					if bn == nil || bn.boundaryCold() == nil || bn.boundaryCold().faultModal == nil {
-						t.Fatal("expected root ErrorBoundary with non-nil faultModal")
-					}
-					bn.boundaryCold().faultModal.scrim = false
-				},
-			},
 		}
 
 		for _, tc := range cases {
@@ -537,20 +478,11 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 			})
 		}
 
-		// Direct comparator coverage for faultDismiss, faultModal presence/fields, and compareMappedNodeID liveness/mapping guards.
-		t.Run("direct_fault_modal_and_mapped_id_comparators", func(t *testing.T) {
+		// Direct comparator coverage for faultDismiss and compareMappedNodeID liveness/mapping guards.
+		t.Run("direct_fault_dismiss_and_mapped_id_comparators", func(t *testing.T) {
 			t.Parallel()
 			mt := newTreeStore(NewApp())
 			rt := newTreeStore(NewApp())
-			mn := mt.arena.alloc()
-			rn := rt.arena.alloc()
-			mn.kind, rn.kind = kindErrorBoundary, kindErrorBoundary
-			mn.ensureCold().boundary = &errorBoundaryCold{failed: true, faultModal: &faultModalState{scrim: true, dismissPhase: faultDismissIdle}}
-			rn.ensureCold().boundary = &errorBoundaryCold{failed: true, faultModal: nil}
-			mustOracleMismatch(t, "faultModal presence", compareNodeBoundary("eb@0", mn, rn), "errorBoundary faultModal presence")
-
-			rn.cold.boundary.faultModal = &faultModalState{scrim: true, dismissPhase: faultDismissForced}
-			mustOracleMismatch(t, "faultModal field", compareNodeBoundary("eb@0", mn, rn), "errorBoundary faultModal mismatch")
 
 			ovM := mt.arena.alloc()
 			ovR := rt.arena.alloc()

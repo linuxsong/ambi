@@ -5307,6 +5307,10 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   const req1 = JSON.parse(lines[0].line);
   const req2 = JSON.parse(lines[1].line);
   const req3 = JSON.parse(lines[2].line);
+  assert.equal(typeof req1.id, "number");
+  assert.equal(Number.isSafeInteger(req1.id), true);
+  assert.equal(typeof req2.id, "number");
+  assert.equal(typeof req3.id, "number");
   const connID = lines[0].connID;
 
   // Respond out-of-order: req2 error first, then req1 success with re-entrant call inside .then().
@@ -5341,6 +5345,22 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   await assert.rejects(() => pendOnTeardown, (err) => err && err.code === "closed");
   assert.equal(typeof localH.win.__ambiAgent, "undefined");
 
+  // Re-entrant toJSON() filling pendingCalls past cap is rejected on post-stringify re-check.
+  const reentH = makeAgentHarness({ agentBridge: true });
+  const rApi = reentH.win.__ambiAgent;
+  const rFillers = [];
+  const tricky = {
+    toJSON() {
+      for (let i = 0; i < 256; i += 1) {
+        rFillers.push(rApi.wait());
+      }
+      return { ok: true };
+    },
+  };
+  await assert.rejects(() => rApi.observe(tricky), (err) => err && err.code === "too_many_requests");
+  reentH.ctrl.finalize(0, "");
+  await Promise.all(rFillers.map((fp) => fp.catch((e) => assert.equal(e.code, "closed"))));
+
   // 4. SSE + POST relay end-to-end + BFCache suspend/resume reconnect + ordered POST queue.
   const relayH = makeAgentHarness({
     getElementById: validRelayDoc.getElementById,
@@ -5355,11 +5375,11 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   es1.emitEvent("agent_open", JSON.stringify({ session: 7 }));
   const openMsg = relayH.postedToWorker.find((m) => m.type === "agentOpen");
   assert.ok(openMsg);
-  es1.emitEvent("agent_line", JSON.stringify({ session: 7, line: '{"id":"1","method":"hello"}' }));
+  es1.emitEvent("agent_line", JSON.stringify({ session: 7, line: '{"id":1,"method":"hello"}' }));
   assert.ok(relayH.postedToWorker.some((m) => m.type === "agentLine" && m.connID === openMsg.connID));
 
   relayH.getWorker().onmessage({
-    data: { type: "agentSend", connID: openMsg.connID, line: '{"id":"1","result":{"ok":true}}' },
+    data: { type: "agentSend", connID: openMsg.connID, line: '{"id":1,"result":{"ok":true}}' },
   });
   relayH.getWorker().onmessage({
     data: { type: "agentClose", connID: openMsg.connID },
@@ -5367,7 +5387,7 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   await flushMicrotasks(12);
   assert.equal(relayH.fetchCalls.length, 2);
   assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Token"], token);
-  assert.equal(relayH.fetchCalls[0].opts.body, '{"op":"line","session":7,"payload":{"id":"1","result":{"ok":true}}}');
+  assert.equal(relayH.fetchCalls[0].opts.body, '{"op":"line","session":7,"payload":{"id":1,"result":{"ok":true}}}');
   assert.equal(JSON.parse(relayH.fetchCalls[1].opts.body).op, "close");
 
   // BFCache suspend closes EventSource; pageshow reconnects cleanly.
@@ -5378,12 +5398,49 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   assert.equal(relayH.ctrl.getState().agentRemoteSessions, 0);
   relayH.winTarget.emit("pageshow", { persisted: true });
   assert.equal(relayH.sources.length, 2);
-  relayH.sources[1].readyState = 1;
-  relayH.sources[1].onopen();
+  const es2 = relayH.sources[1];
+  es2.readyState = 1;
+  es2.onopen();
   assert.equal(relayH.ctrl.getState().agentPhase, "open");
+  // onerror while retrying updates phase back to connecting.
+  es2.readyState = 0;
+  es2.onerror();
+  assert.equal(relayH.ctrl.getState().agentPhase, "connecting");
+  es2.readyState = 1;
+  es2.onopen();
+  // agent_replaced stops reconnection permanently.
+  es2.emitEvent("agent_replaced", "{}");
+  assert.equal(es2.closed, true);
+  assert.equal(relayH.ctrl.getState().agentPhase, "replaced");
   relayH.ctrl.finalize(0, "");
-  assert.equal(relayH.sources[1].closed, true);
   assert.equal(typeof relayH.win.__ambiAgent, "undefined");
+
+  // POST failure sends close to relay; close POST failure triggers reconnectRelay().
+  let failStep = 0;
+  const failH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: async (_url, opts) => {
+      failStep += 1;
+      const body = JSON.parse(opts.body);
+      if (failStep === 1) {
+        assert.equal(body.op, "line");
+        return { ok: false, status: 413 };
+      }
+      assert.equal(body.op, "close");
+      return { ok: false, status: 500 };
+    },
+  });
+  const fEs1 = failH.sources[0];
+  fEs1.readyState = 1;
+  fEs1.onopen();
+  fEs1.emitEvent("agent_open", JSON.stringify({ session: 9 }));
+  const fOpen = failH.postedToWorker.find((m) => m.type === "agentOpen");
+  failH.getWorker().onmessage({ data: { type: "agentSend", connID: fOpen.connID, line: '{"id":1,"result":1}' } });
+  failH.getWorker().onmessage({ data: { type: "agentSend", connID: fOpen.connID, line: '{"id":2,"result":2}' } });
+  await flushMicrotasks(20);
+  assert.equal(failH.sources.length, 2);
+  assert.equal(fEs1.closed, true);
+  failH.ctrl.finalize(0, "");
 
   // 5. Worker runtime: pre-handler buffering, drop-before-dispatch close, oversized/cap fail-closed, agentSend/agentClose.
   const workerPosted = [];
@@ -5397,26 +5454,32 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   rt.enqueueStructuredMessage({ type: "agentClose", connID: 1 });
   assert.equal(rt.getState().agentQueueLen, 0);
 
-  // Oversized inbound line fails closed with agentClose.
+  // Oversized inbound line before handler attaches drops queued conn 2 and posts agentClose.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 2 });
   rt.enqueueStructuredMessage({ type: "agentLine", connID: 2, line: "a".repeat(16 * 1024 * 1024 + 1) });
+  assert.equal(rt.getState().agentQueueLen, 0);
   assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 2 });
 
-  // Queue cap (256) fails closed on 257th message.
+  // Queue cap (256) before handler attaches drops queued conn 3 cleanly and posts agentClose.
   for (let i = 0; i < 256; i += 1) {
     rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
   }
   rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
+  assert.equal(rt.getState().agentQueueLen, 0);
   assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
 
-  // Attach handler -> drains buffered messages in FIFO order.
+  // With handler attached, fail-closed drops queued items AND delivers agentClose to Go.
   rt.host.setAgentHandler((msg) => wAgentEvents.push(msg));
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 4 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 4, line: "b".repeat(16 * 1024 * 1024 + 1) });
   await flushMicrotasks(8);
-  assert.equal(wAgentEvents.length, 256);
-  assert.equal(rt.host.agentSend(3, '{"ok":true}'), true);
-  assert.deepEqual(workerPosted.at(-1), { type: "agentSend", connID: 3, line: '{"ok":true}' });
-  assert.equal(rt.host.agentSend(3, "x".repeat(64 * 1024 * 1024 + 1)), false);
-  rt.host.agentClose(3);
-  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
+  assert.deepEqual(wAgentEvents, [{ type: "agentClose", connID: 4 }]);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 4 });
+  assert.equal(rt.host.agentSend(4, '{"ok":true}'), true);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentSend", connID: 4, line: '{"ok":true}' });
+  assert.equal(rt.host.agentSend(4, "x".repeat(64 * 1024 * 1024 + 1)), false);
+  rt.host.agentClose(4);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 4 });
   rt.host.dispose();
 }
 
@@ -5735,14 +5798,19 @@ async function main() {
     ["host:agent_resolve_malformed_json", hostCov, hostSource, "// Ignore malformed bundle metadata and keep the Agent bridge disabled.", "export function resolveBundleAgentConfig(doc, env = {}) {"],
     ["host:agent_bridge_call_resolve", hostCov, hostSource, "entry.resolve(msg.result);", "function handleLocalResponse(line) {"],
     ["host:agent_bridge_error_reject", hostCov, hostSource, "entry.reject(makeAgentError(msg.error.code, msg.error.message));", "function handleLocalResponse(line) {"],
-    ["host:agent_bridge_inflight_cap", hostCov, hostSource, 'return Promise.reject(makeAgentError("too_many_requests", "too many pending agent calls"));', "function request(method, params) {"],
+    ["host:agent_bridge_inflight_cap", hostCov, hostSource, "if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {\n      return Promise.reject(makeAgentError(\"too_many_requests\", \"too many pending agent calls\"));\n    }\n    nextReqID += 1;", "function request(method, params) {", "too_many_requests"],
+    ["host:agent_bridge_tojson_recheck_cap", hostCov, hostSource, "if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {\n      return Promise.reject(makeAgentError(\"too_many_requests\", \"too many pending agent calls\"));\n    }\n    if (!isAgentUTF8WithinLimit(line, MAX_AGENT_LINE_BYTES))", "function request(method, params) {", "too_many_requests"],
     ["host:agent_bridge_teardown_reject", hostCov, hostSource, "delete win.__ambiAgent;", "function dispose() {"],
     ["host:agent_ws_bfcache_suspend_reconnect", hostCov, hostSource, 'phase = "suspended";', "function suspend() {"],
     ["host:agent_relay_post_line", hostCov, hostSource, "const body = encodeAgentPostLine(session, msg.line);", "function handleWorkerMessage(msg) {"],
+    ["host:agent_replaced_stops_reconnect", hostCov, hostSource, 'phase = "replaced";', "function connectRelay() {"],
+    ["host:agent_post_fail_closes_remote", hostCov, hostSource, "if (item.isClose) {\n              reconnectRelay();\n            } else {\n              failRemoteSession(item.session);\n            }\n          }\n        } catch {", "async function pumpPostQueue() {", "failRemoteSession(item.session);"],
+    ["host:agent_close_post_fail_reconnects", hostCov, hostSource, "if (item.isClose) {\n              reconnectRelay();\n            } else {\n              failRemoteSession(item.session);\n            }\n          }\n        } catch {", "async function pumpPostQueue() {", "reconnectRelay();"],
     ["worker:agent_session_relay", workerCov, workerSource, "agentHandler(item.msg);", "function drainInbox() {"],
     ["worker:agent_drop_queued_close", workerCov, workerSource, "if (agentHandler === null && dropQueuedAgentSession(connID)) {", "function enqueueAgentMessage(data) {"],
     ["worker:agent_line_limit_close", workerCov, workerSource, "if (data.type === \"agentLine\" && !isUTF8WithinLimit(data.line, MAX_AGENT_LINE_BYTES)) {", "function enqueueAgentMessage(data) {"],
     ["worker:agent_queue_cap_close", workerCov, workerSource, "if (agentNormalCount >= MAX_AGENT_QUEUE_LEN) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_fail_closed_notify_go", workerCov, workerSource, 'agentQueue.push({ msg: { type: "agentClose", connID }, isClose: true });', "function failClosedAgentSession(connID) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

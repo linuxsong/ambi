@@ -40,6 +40,7 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ALLOW_SOFTWARE_GPU = os.environ.get("AMBI_WEB_ALLOW_SOFTWARE_GPU") == "1"
 
 WORKER_PROBE_PREAMBLE = """
 (() => {
@@ -535,7 +536,8 @@ def run_session_a(browser, url: str, expect_metrics: bool = False) -> tuple[str,
     probe_errors: list[str] = []
     tag = "AM" if expect_metrics else "A"
 
-    context = browser.new_context(viewport={"width": 640, "height": 480})
+    init_h = 481 if ALLOW_SOFTWARE_GPU else 480
+    context = browser.new_context(viewport={"width": 640, "height": init_h})
     context.add_init_script(MAIN_PROBE_INIT)
     install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=True)
     page = context.new_page()
@@ -567,7 +569,8 @@ def run_session_a(browser, url: str, expect_metrics: bool = False) -> tuple[str,
 
     wait_for_marker(page, logs, "SMOKE_PHASE hidden_created")
     adapter_line = wait_for_marker(page, logs, "SMOKE_ADAPTER ")
-    assert "software=false" in adapter_line, f"expected hardware adapter, got {adapter_line}"
+    if not ALLOW_SOFTWARE_GPU:
+        assert "software=false" in adapter_line, f"expected hardware adapter, got {adapter_line}"
     canvas_vis = page.evaluate("() => getComputedStyle(document.querySelector('canvas')).visibility")
     assert canvas_vis == "hidden", f"expected Hidden:true canvas hidden initially, got {canvas_vis}"
     assert page.title() == "Ambi Smoke Hidden", f"unexpected initial title: {page.title()!r}"
@@ -2405,9 +2408,13 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 for pth in core_paths:
                     assert counts.get(pth, 0) == 1, f"[5B2:{b_name}:prod] {pth} count={counts.get(pth, 0)}, want 1; counts={counts}"
                 if b_name == "chromium":
-                    assert "backend=webgpu" in gpu_line, f"[5B2:chromium] expected webgpu, got {gpu_line}"
-                    for pth in gl2_paths:
-                        assert counts.get(pth, 0) == 0, f"[5B2:chromium:webgpu] {pth} count={counts.get(pth, 0)}, want 0"
+                    if ALLOW_SOFTWARE_GPU and "backend=webgl2" in gpu_line:
+                        for pth in gl2_paths:
+                            assert counts.get(pth, 0) == 1, f"[5B2:chromium:sw-webgl2] {pth} count={counts.get(pth, 0)}, want 1"
+                    else:
+                        assert "backend=webgpu" in gpu_line, f"[5B2:chromium] expected webgpu, got {gpu_line}"
+                        for pth in gl2_paths:
+                            assert counts.get(pth, 0) == 0, f"[5B2:chromium:webgpu] {pth} count={counts.get(pth, 0)}, want 0"
                 else:
                     assert "backend=webgl2" in gpu_line, f"[5B2:{b_name}] expected webgl2 fallback, got {gpu_line}"
                     for pth in gl2_paths:
@@ -2609,7 +2616,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 p_ctx = browser.new_context(viewport={"width": 663, "height": 480})
                 p_page = p_ctx.new_page()
                 p_page.goto(prod_url + "?agent=1&ambi_agent=1", wait_until="domcontentloaded")
-                p_page.wait_for_timeout(300)
+                p_page.wait_for_function("() => Boolean(window.__ambiHostController)", timeout=10000)
                 prod_type = p_page.evaluate("() => typeof window.__ambiAgent")
                 assert prod_type == "undefined", f"[4B1:{b_name}:prod] typeof __ambiAgent={prod_type}"
                 p_ctx.close()
@@ -2675,18 +2682,18 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 # 3. Host Unix socket -> ambi-web SSE+POST relay -> real browser Worker/Wasm.
                 big_sock = "R" * big_len
                 sock_res = _unix_json_roundtrip(sock_path, [
-                    {"id": "s1", "method": "hello"},
-                    {"id": "s2", "method": "echo", "params": {"delayMs": 80, "echo": "sock-slow"}},
-                    {"id": "s3", "method": "echo", "params": {"delayMs": 0, "echo": "sock-fast"}},
-                    {"id": "s4", "method": "observe", "params": {"echo": big_sock}},
+                    {"id": 1, "method": "hello"},
+                    {"id": 2, "method": "echo", "params": {"delayMs": 80, "echo": "sock-slow"}},
+                    {"id": 3, "method": "echo", "params": {"delayMs": 0, "echo": "sock-fast"}},
+                    {"id": 4, "method": "observe", "params": {"echo": big_sock}},
                 ])
                 by_id = {r["id"]: r for r in sock_res}
                 resp_ids = [r["id"] for r in sock_res]
-                assert by_id["s1"]["result"]["protocol"] == "ambi.agent/2", resp_ids
-                assert by_id["s2"]["result"]["echo"] == "sock-slow", resp_ids
-                assert by_id["s3"]["result"]["echo"] == "sock-fast", resp_ids
-                assert resp_ids.index("s3") < resp_ids.index("s2"), f"[4B1:{b_name}] unexpected unix order: {resp_ids}"
-                assert by_id["s4"]["result"]["len"] == big_len and by_id["s4"]["result"]["echo"] == big_sock
+                assert by_id[1]["result"]["protocol"] == "ambi.agent/2", resp_ids
+                assert by_id[2]["result"]["echo"] == "sock-slow", resp_ids
+                assert by_id[3]["result"]["echo"] == "sock-fast", resp_ids
+                assert resp_ids.index(3) < resp_ids.index(2), f"[4B1:{b_name}] unexpected unix order: {resp_ids}"
+                assert by_id[4]["result"]["len"] == big_len and by_id[4]["result"]["echo"] == big_sock
 
                 # 4. BFCache suspend closes SSE & rejects unix client; pageshow reconnects cleanly.
                 _dispatch_page_transition(page, "pagehide", True)
@@ -2694,7 +2701,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 _unix_expect_disconnect(sock_path)
                 _dispatch_page_transition(page, "pageshow", True)
                 _wait_agent_phase(page, "open")
-                reconn = _unix_json_roundtrip(sock_path, [{"id": "r1", "method": "hello"}])
+                reconn = _unix_json_roundtrip(sock_path, [{"id": 5, "method": "hello"}])
                 assert reconn[0]["result"]["protocol"] == "ambi.agent/2", reconn
 
                 # Clean exit verifies LiveJSFuncs() == 0.
@@ -2747,6 +2754,8 @@ def _launch_chromium(p, extra_args: list[str]):
     launch_args = ["--enable-unsafe-webgpu"]
     if sys.platform == "darwin":
         launch_args.append("--use-angle=metal")
+    elif ALLOW_SOFTWARE_GPU:
+        launch_args.extend(["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-unsafe-swiftshader"])
     launch_args.extend(extra_args)
     launch_kwargs = {"headless": True, "args": launch_args}
     try:

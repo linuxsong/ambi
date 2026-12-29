@@ -32,7 +32,9 @@ const (
 	maxAgentRelayOutboundBytes = 64 << 20
 	maxAgentPostBodyBytes      = maxAgentRelayOutboundBytes + (1 << 20)
 	maxAgentSSEQueueLen        = 256
+	maxAgentSSEQueueBytes      = 64 << 20
 	maxAgentClientQueueLen     = 128
+	maxAgentClientQueueBytes   = 64 << 20
 
 	agentSSEHeartbeatInterval = 15 * time.Second
 )
@@ -54,27 +56,36 @@ type sseEvent struct {
 }
 
 type ssePeer struct {
-	mu     sync.Mutex
-	closed bool
-	ch     chan sseEvent
-	done   chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	queuedBytes int
+	ch          chan sseEvent
+	done        chan struct{}
+	replaced    chan struct{}
 }
 
 func newSSEPeer() *ssePeer {
 	return &ssePeer{
-		ch:   make(chan sseEvent, maxAgentSSEQueueLen),
-		done: make(chan struct{}),
+		ch:       make(chan sseEvent, maxAgentSSEQueueLen),
+		done:     make(chan struct{}),
+		replaced: make(chan struct{}),
 	}
 }
 
 func (p *ssePeer) enqueue(name, data string) bool {
+	size := len(data)
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || size > maxAgentSSEQueueBytes-p.queuedBytes {
+		if !p.closed {
+			p.closed = true
+			close(p.done)
+		}
 		p.mu.Unlock()
 		return false
 	}
 	select {
 	case p.ch <- sseEvent{name: name, data: data}:
+		p.queuedBytes += size
 		p.mu.Unlock()
 		return true
 	default:
@@ -83,6 +94,27 @@ func (p *ssePeer) enqueue(name, data string) bool {
 		p.mu.Unlock()
 		return false
 	}
+}
+
+func (p *ssePeer) markDequeued(size int) {
+	p.mu.Lock()
+	p.queuedBytes -= size
+	if p.queuedBytes < 0 {
+		p.queuedBytes = 0
+	}
+	p.mu.Unlock()
+}
+
+func (p *ssePeer) replace() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	close(p.replaced)
+	close(p.done)
+	p.mu.Unlock()
 }
 
 func (p *ssePeer) close() {
@@ -97,13 +129,16 @@ func (p *ssePeer) close() {
 }
 
 type relayClient struct {
-	id   uint64
-	conn net.Conn
+	id        uint64
+	conn      net.Conn
+	closeOnce sync.Once
 
-	mu     sync.Mutex
-	closed bool
-	sendCh chan []byte
-	done   chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	closing     bool
+	queuedBytes int
+	sendCh      chan []byte
+	done        chan struct{}
 }
 
 func newRelayClient(id uint64, conn net.Conn) *relayClient {
@@ -115,34 +150,79 @@ func newRelayClient(id uint64, conn net.Conn) *relayClient {
 	}
 }
 
+func (c *relayClient) closeConn() {
+	c.closeOnce.Do(func() {
+		_ = c.conn.Close()
+	})
+}
+
 func (c *relayClient) enqueue(line []byte) bool {
+	size := len(line)
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.closing {
 		c.mu.Unlock()
+		return false
+	}
+	if size > maxAgentClientQueueBytes-c.queuedBytes {
+		c.closed = true
+		close(c.done)
+		c.mu.Unlock()
+		c.closeConn()
 		return false
 	}
 	select {
 	case c.sendCh <- line:
+		c.queuedBytes += size
 		c.mu.Unlock()
 		return true
 	default:
 		c.closed = true
 		close(c.done)
 		c.mu.Unlock()
+		c.closeConn()
 		return false
 	}
 }
 
+// enqueueClose queues a FIFO nil sentinel so previously accepted 204 responses
+// flush to the Unix peer before closing conn. Returns false if it had to force-close.
+func (c *relayClient) enqueueClose() bool {
+	c.mu.Lock()
+	if c.closed || c.closing {
+		c.mu.Unlock()
+		return true
+	}
+	select {
+	case c.sendCh <- nil:
+		c.closing = true
+		c.mu.Unlock()
+		return true
+	default:
+		c.closed = true
+		close(c.done)
+		c.mu.Unlock()
+		c.closeConn()
+		return false
+	}
+}
+
+func (c *relayClient) markDequeued(size int) {
+	c.mu.Lock()
+	c.queuedBytes -= size
+	if c.queuedBytes < 0 {
+		c.queuedBytes = 0
+	}
+	c.mu.Unlock()
+}
+
 func (c *relayClient) close() {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
+	if !c.closed {
+		c.closed = true
+		close(c.done)
 	}
-	c.closed = true
-	close(c.done)
 	c.mu.Unlock()
-	_ = c.conn.Close()
+	c.closeConn()
 }
 
 type agentRelay struct {
@@ -193,7 +273,7 @@ func (r *agentRelay) attachBrowser() *ssePeer {
 	r.mu.Unlock()
 
 	if oldBrowser != nil {
-		oldBrowser.close()
+		oldBrowser.replace()
 	}
 	for _, c := range oldClients {
 		c.close()
@@ -275,9 +355,12 @@ func (r *agentRelay) deliverToClient(id uint64, line []byte) {
 func (r *agentRelay) closeClient(id uint64) {
 	r.mu.Lock()
 	c := r.clients[id]
+	if c != nil {
+		delete(r.clients, id)
+	}
 	r.mu.Unlock()
 	if c != nil {
-		r.detachClient(id, c, false)
+		_ = c.enqueueClose()
 	}
 }
 
@@ -353,12 +436,17 @@ func (r *agentRelay) ServeSocket(ctx context.Context, ln net.Listener) {
 
 func (r *agentRelay) startClientPumps(c *relayClient, peer *ssePeer) {
 	r.wg.Go(func() {
+		defer c.close()
 		defer r.detachClient(c.id, c, true)
 		for {
 			select {
 			case <-c.done:
 				return
 			case line := <-c.sendCh:
+				if line == nil {
+					return
+				}
+				c.markDequeued(len(line))
 				if _, err := c.conn.Write(line); err != nil {
 					return
 				}
@@ -439,12 +527,16 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func isSameOriginHeader(origin, reqHost string) bool {
+func isSameOriginHeader(origin, reqHost string, wantTLS bool) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	wantScheme := "http"
+	if wantTLS {
+		wantScheme = "https"
+	}
+	if u.Scheme != wantScheme {
 		return false
 	}
 	return strings.EqualFold(u.Host, reqHost)
@@ -467,7 +559,7 @@ func validateSSEAuth(r *http.Request, token string) int {
 	if !checkAgentToken(r.URL.Query().Get("token"), token) {
 		return http.StatusForbidden
 	}
-	if origin := r.Header.Get("Origin"); origin != "" && !isSameOriginHeader(origin, r.Host) {
+	if origin := r.Header.Get("Origin"); origin != "" && !isSameOriginHeader(origin, r.Host, r.TLS != nil) {
 		return http.StatusForbidden
 	}
 	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
@@ -491,7 +583,7 @@ func validateMessageAuth(r *http.Request, token string) int {
 		return http.StatusForbidden
 	}
 	origin := r.Header.Get("Origin")
-	if origin == "" || !isSameOriginHeader(origin, r.Host) {
+	if origin == "" || !isSameOriginHeader(origin, r.Host, r.TLS != nil) {
 		return http.StatusForbidden
 	}
 	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
@@ -534,9 +626,20 @@ func (r *agentRelay) handleEvents(w http.ResponseWriter, req *http.Request) {
 		select {
 		case <-req.Context().Done():
 			return
+		case <-peer.replaced:
+			_, _ = io.WriteString(w, "event: agent_replaced\ndata: {}\n\n")
+			flusher.Flush()
+			return
 		case <-peer.done:
+			select {
+			case <-peer.replaced:
+				_, _ = io.WriteString(w, "event: agent_replaced\ndata: {}\n\n")
+				flusher.Flush()
+			default:
+			}
 			return
 		case ev := <-peer.ch:
+			peer.markDequeued(len(ev.data))
 			if _, err := io.WriteString(w, "event: "+ev.name+"\ndata: "+ev.data+"\n\n"); err != nil {
 				return
 			}
@@ -600,6 +703,9 @@ func (r *agentRelay) handleMessage(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if msg.Session != 0 {
+			r.closeClient(msg.Session)
+		}
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}
@@ -611,6 +717,7 @@ func (r *agentRelay) handleMessage(w http.ResponseWriter, req *http.Request) {
 	case "line":
 		line, err := normalizeOutboundJSON(msg.Payload)
 		if err != nil {
+			r.closeClient(msg.Session)
 			status := http.StatusBadRequest
 			if errors.Is(err, errRelayLineTooLarge) {
 				status = http.StatusRequestEntityTooLarge
@@ -622,6 +729,7 @@ func (r *agentRelay) handleMessage(w http.ResponseWriter, req *http.Request) {
 	case "close":
 		r.closeClient(msg.Session)
 	default:
+		r.closeClient(msg.Session)
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}

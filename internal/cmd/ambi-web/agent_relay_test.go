@@ -167,8 +167,14 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 	if !isLoopbackHost("[::1]") {
 		t.Fatal("expected bracketed [::1] loopback to be accepted")
 	}
-	if isSameOriginHeader("ftp://127.0.0.1:8080", "127.0.0.1:8080") || isSameOriginHeader("http://127.0.0.1:8080/path", "127.0.0.1:8080") {
-		t.Fatal("expected invalid origins to be rejected")
+	if isSameOriginHeader("ftp://127.0.0.1:8080", "127.0.0.1:8080", false) ||
+		isSameOriginHeader("https://127.0.0.1:8080", "127.0.0.1:8080", false) ||
+		isSameOriginHeader("http://127.0.0.1:8080", "127.0.0.1:8080", true) ||
+		isSameOriginHeader("http://127.0.0.1:8080/path", "127.0.0.1:8080", false) {
+		t.Fatal("expected invalid or mismatched-scheme origins to be rejected")
+	}
+	if !isSameOriginHeader("https://127.0.0.1:8080", "127.0.0.1:8080", true) {
+		t.Fatal("expected matching https origin to be accepted")
 	}
 
 	// POST validation edge errors (400 / 413).
@@ -203,6 +209,47 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 	if code := postBody(`{"op":"close","session":1}`); code != http.StatusNoContent {
 		t.Fatalf("close missing session status = %d, want 204", code)
 	}
+	// Invalid POST targeting an active session closes that session fail-closed.
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	peer := relay.attachBrowser()
+	client, _, ok := relay.acceptClient(c1)
+	if !ok {
+		t.Fatal("acceptClient failed")
+	}
+	if code := postBody(fmt.Sprintf(`{"op":"line","session":%d}`, client.id)); code != http.StatusBadRequest {
+		t.Fatalf("empty payload status = %d, want 400", code)
+	}
+	// Confirm client was removed from relay and received close sentinel.
+	select {
+	case sentinel := <-client.sendCh:
+		if sentinel != nil {
+			t.Fatalf("expected nil close sentinel, got %q", sentinel)
+		}
+	default:
+		t.Fatal("expected close sentinel after 400 on active session")
+	}
+	client.close()
+	// Unknown op on active session also closes it fail-closed.
+	c3, c4 := net.Pipe()
+	defer func() { _ = c4.Close() }()
+	client2, _, ok := relay.acceptClient(c3)
+	if !ok {
+		t.Fatal("acceptClient 2 failed")
+	}
+	if code := postBody(fmt.Sprintf(`{"op":"bogus","session":%d}`, client2.id)); code != http.StatusBadRequest {
+		t.Fatalf("bogus op status = %d, want 400", code)
+	}
+	select {
+	case sentinel := <-client2.sendCh:
+		if sentinel != nil {
+			t.Fatalf("expected nil close sentinel, got %q", sentinel)
+		}
+	default:
+		t.Fatal("expected close sentinel after bogus op on active session")
+	}
+	client2.close()
+	relay.detachBrowser(peer)
 }
 
 func TestAgentRelayEndToEndSSEPostAndUnixSocket(t *testing.T) {
@@ -395,7 +442,7 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	if _, err := normalizeOutboundJSON(tooBig); !errors.Is(err, errRelayLineTooLarge) {
 		t.Fatalf("normalizeOutboundJSON(tooBig) = %v", err)
 	}
-	// Backpressure: ssePeer and relayClient fail closed when queues fill.
+	// Backpressure: ssePeer and relayClient fail closed on count and byte caps, and always close conn.
 	peer := newSSEPeer()
 	for range maxAgentSSEQueueLen {
 		if !peer.enqueue("agent_line", "{}") {
@@ -406,6 +453,17 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 		t.Fatal("ssePeer accepted beyond capacity")
 	}
 	peer.close() // idempotent
+
+	peerBytes := newSSEPeer()
+	chunk33 := strings.Repeat("s", 33<<20)
+	if !peerBytes.enqueue("agent_line", chunk33) {
+		t.Fatal("ssePeer rejected first 33 MiB")
+	}
+	if peerBytes.enqueue("agent_line", chunk33) {
+		t.Fatal("ssePeer accepted 66 MiB beyond byte budget")
+	}
+	peerBytes.replace()
+	peerBytes.close()
 
 	c1, c2 := net.Pipe()
 	defer func() { _ = c2.Close() }()
@@ -418,7 +476,123 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	if rc.enqueue([]byte("{}\n")) {
 		t.Fatal("relayClient accepted beyond capacity")
 	}
+	// enqueue overflow must close c1 immediately so blocked readers unblock with EOF/ErrClosedPipe.
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, rErr := c2.Read(make([]byte, 8)); rErr == nil {
+		t.Fatal("expected peer connection closed after relayClient overflow")
+	}
 	rc.close() // idempotent
+
+	// relayClient byte budget overflow also closes conn.
+	cb1, cb2 := net.Pipe()
+	defer func() { _ = cb2.Close() }()
+	rcb := newRelayClient(2, cb1)
+	chunk33b := bytes.Repeat([]byte("c"), 33<<20)
+	if !rcb.enqueue(chunk33b) {
+		t.Fatal("relayClient rejected first 33 MiB")
+	}
+	if rcb.enqueue(chunk33b) {
+		t.Fatal("relayClient accepted 66 MiB beyond byte budget")
+	}
+	_ = cb2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, rErr := cb2.Read(make([]byte, 8)); rErr == nil {
+		t.Fatal("expected peer connection closed after relayClient byte overflow")
+	}
+	rcb.close()
+}
+
+func TestAgentRelayFIFOCloseAndReplacedAndUnixHardening(t *testing.T) {
+	// 1. POST line immediately followed by POST close flushes tail line before closing Unix peer.
+	relay, err := newAgentRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	peer1 := relay.attachBrowser()
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	client, _, ok := relay.acceptClient(c1)
+	if !ok {
+		t.Fatal("acceptClient failed")
+	}
+	relay.startClientPumps(client, peer1)
+	relay.deliverToClient(client.id, []byte(`{"id":9,"result":"tail"}`+"\n"))
+	relay.closeClient(client.id)
+
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(c2)
+	if err != nil || string(got) != `{"id":9,"result":"tail"}`+"\n" {
+		t.Fatalf("FIFO close dropped tail: got=%q err=%v", string(got), err)
+	}
+
+	// 2. Attaching a second browser replaces the first with agent_replaced.
+	peer2 := relay.attachBrowser()
+	select {
+	case <-peer1.replaced:
+	default:
+		t.Fatal("expected peer1.replaced closed when peer2 attached")
+	}
+	relay.detachBrowser(peer2)
+
+	// 3. listenAgentSocket refuses non-socket files and removes owned stale sockets safely.
+	sockDir, err := os.MkdirTemp("/tmp", "amb-ag-*") //nolint:usetesting // t.TempDir() exceeds macOS 104-byte sun_path limit.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	regularFile := filepath.Join(sockDir, "regular")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := listenAgentSocket(regularFile); err == nil {
+		t.Fatal("listenAgentSocket must refuse regular file")
+	}
+	// Create socket via private temp dir path (/tmp is sticky shared dir), then close and verify cleanup.
+	sockPath := filepath.Join(sockDir, "s.sock")
+	_, cleanup, err := listenAgentSocket(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, statErr := os.Stat(sockPath); statErr != nil || info.Mode().Perm() != 0o600 {
+		cleanup()
+		t.Fatalf("socket stat=%v err=%v", info, statErr)
+	}
+	cleanup()
+	if _, statErr := os.Lstat(sockPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected socket removed on cleanup, err=%v", statErr)
+	}
+	// Shared sticky directory (/tmp) exercises validateSharedAgentSocketDir + listenAgentViaPrivateTempDir.
+	sharedSock := fmt.Sprintf("/tmp/amb-sh-%d.sock", os.Getpid())
+	sln, scleanup, err := listenAgentSocket(sharedSock)
+	if err != nil {
+		t.Fatalf("listenAgentSocket(shared) failed: %v", err)
+	}
+	if info, statErr := os.Stat(sharedSock); statErr != nil || info.Mode().Perm() != 0o600 || sln.Addr().String() != sharedSock {
+		scleanup()
+		t.Fatalf("shared socket stat=%v addr=%v err=%v", info, sln.Addr(), statErr)
+	}
+	scleanup()
+	if _, statErr := os.Lstat(sharedSock); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected shared socket removed on cleanup, err=%v", statErr)
+	}
+	// enqueueClose on a full sendCh falls back to immediate closeConn.
+	fc1, fc2 := net.Pipe()
+	defer func() { _ = fc2.Close() }()
+	frc := newRelayClient(99, fc1)
+	for range maxAgentClientQueueLen {
+		if !frc.enqueue([]byte("{}\n")) {
+			t.Fatal("enqueue within cap failed")
+		}
+	}
+	if frc.enqueueClose() {
+		t.Fatal("enqueueClose on full queue must return false")
+	}
+	_ = fc2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, rErr := fc2.Read(make([]byte, 8)); rErr == nil {
+		t.Fatal("expected peer closed on full enqueueClose")
+	}
+	frc.close()
 }
 
 func extractTokenFromHTML(t *testing.T, htmlBytes []byte) string {

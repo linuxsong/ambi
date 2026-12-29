@@ -82,13 +82,16 @@ jobs:
         if: steps.filter.outputs.run == 'true'
         with:
           python-version: '3.12'
-      - name: Install Playwright browsers (chromium, firefox, webkit)
+      - name: Install Playwright browsers (chromium, firefox, webkit) and software Vulkan
         if: steps.filter.outputs.run == 'true'
         run: |
-          python3 -m pip install --upgrade playwright
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          python3 -m pip install playwright==1.60.0
           python3 -m playwright install --with-deps chromium firefox webkit
       - name: Run Playwright cross-browser smoke matrix
         if: steps.filter.outputs.run == 'true'
         env:
           AMBI_WEB_BROWSERS: chromium,firefox,webkit
+          AMBI_WEB_ALLOW_SOFTWARE_GPU: '1'
         run: bash scripts/web/ci_web_gate.sh playwright

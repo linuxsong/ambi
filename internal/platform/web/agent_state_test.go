@@ -29,6 +29,7 @@ func TestWebAgentStateSessionCapAndEcho(t *testing.T) {
 		},
 	}
 	st.setHandler(func(c io.ReadWriteCloser) {
+		defer func() { _ = c.Close() }()
 		ready <- c
 		buf := make([]byte, 1024)
 		for {
@@ -54,7 +55,14 @@ func TestWebAgentStateSessionCapAndEcho(t *testing.T) {
 		}
 	}
 	if st.openConn(1) {
-		t.Fatal("duplicate openConn(1) must fail")
+		t.Fatal("duplicate openConn(1) must return false")
+	}
+	// Duplicate openConn reclaims the old slot so Go and JS converge on closed.
+	if st.activeConns() != maxAgentSessions-1 {
+		t.Fatalf("activeConns after duplicate openConn(1) = %d, want %d", st.activeConns(), maxAgentSessions-1)
+	}
+	if !st.openConn(1) {
+		t.Fatal("re-opening reclaimed id 1 failed")
 	}
 	if st.openConn(maxAgentSessions + 1) {
 		t.Fatal("openConn beyond maxAgentSessions must fail")
@@ -63,8 +71,8 @@ func TestWebAgentStateSessionCapAndEcho(t *testing.T) {
 		t.Fatalf("activeConns = %d, want %d", st.activeConns(), maxAgentSessions)
 	}
 
-	// Drain opened connections and push fragmented + CRLF + empty lines.
-	for range maxAgentSessions {
+	// Drain opened connections (4 initial + 1 reopened id 1) and push fragmented + CRLF + empty lines.
+	for range maxAgentSessions + 1 {
 		<-ready
 	}
 	if !st.pushLine(1, []byte("")) {
@@ -215,6 +223,34 @@ func TestWebAgentConnLimitsAndPartialIO(t *testing.T) {
 		t.Fatal("expected sendClose(9)")
 	}
 
+	// Inbound total byte budget (2 x 9 MiB > 16 MiB fails closed; reading frees budget).
+	c3b := newWebAgentConn(st, 90)
+	st.conns[90] = c3b
+	nineMB := bytes.Repeat([]byte("m"), 9<<20)
+	if !c3b.pushInbound(nineMB) {
+		t.Fatal("first 9 MiB inbound line should succeed")
+	}
+	if c3b.pushInbound(nineMB) {
+		t.Fatal("cumulative 18 MiB inbound bytes must fail closed")
+	}
+	if <-closed != 90 {
+		t.Fatal("expected sendClose(90)")
+	}
+	c3c := newWebAgentConn(st, 91)
+	st.conns[91] = c3c
+	if !c3c.pushInbound(nineMB) {
+		t.Fatal("pushInbound 9 MiB failed")
+	}
+	drainBuf := make([]byte, (9<<20)+1)
+	if _, err := io.ReadFull(c3c, drainBuf); err != nil {
+		t.Fatalf("ReadFull 9 MiB failed: %v", err)
+	}
+	if !c3c.pushInbound(nineMB) {
+		t.Fatal("pushInbound after Read should reuse freed byte budget")
+	}
+	_ = c3c.Close()
+	<-closed
+
 	// sendLine failure fails closed.
 	failSend = true
 	c4 := newWebAgentConn(st, 10)
@@ -258,5 +294,79 @@ func TestWebAgentConnLimitsAndPartialIO(t *testing.T) {
 	}
 	if <-closed != 13 {
 		t.Fatal("expected sendClose(13)")
+	}
+
+	// Multi-line batch Write exceeding maxAgentOutboundBytes in total but within per-line cap succeeds.
+	c8 := newWebAgentConn(st, 14)
+	st.conns[14] = c8
+	sent = nil
+	halfLine := bytes.Repeat([]byte("a"), (33 << 20))
+	batch := make([]byte, 0, len(halfLine)*2+2)
+	batch = append(batch, halfLine...)
+	batch = append(batch, '\n')
+	batch = append(batch, halfLine...)
+	batch = append(batch, '\n')
+	if n, err := c8.Write(batch); err != nil || n != len(batch) || len(sent) != 2 {
+		t.Fatalf("multi-line batch Write = (%d, %v) sent=%d, want 2 lines", n, err, len(sent))
+	}
+	_ = c8.Close()
+	<-closed
+}
+
+func TestWebAgentAsyncOwnershipAndPanicClose(t *testing.T) {
+	closed := make(chan uint64, 4)
+	sent := make(chan string, 2)
+	returned := make(chan struct{})
+	st := &webAgentState{
+		sendLine: func(_ uint64, line string) bool {
+			sent <- line
+			return true
+		},
+		sendClose: func(id uint64) { closed <- id },
+	}
+	// Non-blocking handler returns immediately while spawning reader/writer (like agentserver.Server.Serve).
+	st.setHandler(func(conn io.ReadWriteCloser) {
+		go func() {
+			defer func() { _ = conn.Close() }()
+			buf := make([]byte, 128)
+			n, err := conn.Read(buf)
+			if err == nil && n > 0 {
+				_, _ = conn.Write(buf[:n])
+			}
+		}()
+		close(returned)
+	})
+	if !st.openConn(1) {
+		t.Fatal("openConn(1) failed")
+	}
+	<-returned
+	if st.activeConns() != 1 {
+		t.Fatalf("conn closed prematurely when async handler returned: active=%d", st.activeConns())
+	}
+	if !st.pushLine(1, []byte(`{"id":1}`)) {
+		t.Fatal("pushLine after async handler return failed")
+	}
+	if got := <-sent; got != `{"id":1}` {
+		t.Fatalf("got %q, want {\"id\":1}", got)
+	}
+	if <-closed != 1 {
+		t.Fatal("expected sendClose(1) when async goroutine exited")
+	}
+
+	// Panic inside runAgentSessionHandler still closes conn before re-panicking.
+	panicConn := newWebAgentConn(st, 2)
+	st.conns = map[uint64]*webAgentConn{2: panicConn}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic to propagate")
+			}
+		}()
+		runAgentSessionHandler(panicConn, func(io.ReadWriteCloser) {
+			panic("handler boom")
+		})
+	}()
+	if <-closed != 2 {
+		t.Fatal("expected sendClose(2) on handler panic")
 	}
 }

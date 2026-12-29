@@ -1167,11 +1167,11 @@ export function createWorkerRuntime(deps = {}) {
       return;
     }
     if (data.type === "agentLine" && !isUTF8WithinLimit(data.line, MAX_AGENT_LINE_BYTES)) {
-      post({ type: "agentClose", connID });
+      failClosedAgentSession(connID);
       return;
     }
     if (agentNormalCount >= MAX_AGENT_QUEUE_LEN) {
-      post({ type: "agentClose", connID });
+      failClosedAgentSession(connID);
       return;
     }
     const msg = data.type === "agentLine"
@@ -1180,6 +1180,15 @@ export function createWorkerRuntime(deps = {}) {
     agentQueue.push({ msg, isClose: false });
     agentNormalCount += 1;
     scheduleDrain();
+  }
+
+  function failClosedAgentSession(connID) {
+    dropQueuedAgentSession(connID);
+    if (agentHandler !== null) {
+      agentQueue.push({ msg: { type: "agentClose", connID }, isClose: true });
+      scheduleDrain();
+    }
+    post({ type: "agentClose", connID });
   }
 
   function handleInboundFileDialogResult(data) {

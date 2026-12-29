@@ -13,13 +13,45 @@ func (p *Platform) initAgentBridge() {
 }
 
 // SetAgentSessionHandler installs the handler invoked in a dedicated goroutine
-// for each JSON-Lines Agent session opened by the main thread. A nil handler
-// rejects new sessions fail-closed.
+// for each JSON-Lines Agent session opened by the main thread. Ownership of
+// conn transfers to fn, which must close conn when done (e.g. synchronously via
+// defer conn.Close(), or asynchronously via agentserver.Server.Serve); the
+// platform closes conn only if fn panics. A nil handler rejects new sessions
+// fail-closed.
 func (p *Platform) SetAgentSessionHandler(fn func(io.ReadWriteCloser)) {
 	if p == nil {
 		return
 	}
 	p.agent.setHandler(fn)
+	if fn != nil {
+		p.bindAgentHandlerIfRunning()
+	}
+}
+
+func (p *Platform) hasAgentHandler() bool {
+	p.agent.mu.Lock()
+	ok := p.agent.handler != nil
+	p.agent.mu.Unlock()
+	return ok
+}
+
+func (p *Platform) bindAgentHandlerIfRunning() {
+	if p.state.Load() != platRunning || p.quitRequested.Load() {
+		return
+	}
+	if !p.agentHandlerBound.CompareAndSwap(false, true) {
+		return
+	}
+	p.mu.Lock()
+	var fn js.Func
+	hasFn := len(p.jsFuncs) > 4
+	if hasFn {
+		fn = p.jsFuncs[4]
+	}
+	p.mu.Unlock()
+	if hasFn {
+		p.callHostSafe("setAgentHandler", fn)
+	}
 }
 
 func (p *Platform) sendAgentLine(connID uint64, line string) bool {
@@ -62,9 +94,7 @@ func (p *Platform) handleJSAgent(args []js.Value) any {
 			p.sendAgentClose(connID)
 			return nil
 		}
-		if !p.agent.pushLine(connID, []byte(lineVal.String())) {
-			p.sendAgentClose(connID)
-		}
+		_ = p.agent.pushLine(connID, []byte(lineVal.String()))
 	case "agentClose":
 		p.agent.handleClose(connID)
 	default:

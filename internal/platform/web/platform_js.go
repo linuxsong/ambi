@@ -93,12 +93,13 @@ type Platform struct {
 	latestGeom geomState
 
 	// Preferences, locale, clipboard, file dialogs, agent sessions, and application handler.
-	prefs      webPrefsState
-	locale     webLocaleState
-	clip       webClipboardState
-	files      webFileState
-	agent      webAgentState
-	appHandler platform.AppHandler
+	prefs             webPrefsState
+	locale            webLocaleState
+	clip              webClipboardState
+	files             webFileState
+	agent             webAgentState
+	agentHandlerBound atomic.Bool
+	appHandler        platform.AppHandler
 }
 
 var (
@@ -214,7 +215,9 @@ func (p *Platform) Run(ready func()) error {
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
-	p.callHostSafe("setAgentHandler", p.jsFuncs[4])
+	if p.hasAgentHandler() {
+		p.bindAgentHandlerIfRunning()
+	}
 	p.host.Call("attach", p.jsFuncs[0], p.jsFuncs[1])
 
 	if !p.fatalShown.Load() && !p.quitRequested.Load() && ready != nil {

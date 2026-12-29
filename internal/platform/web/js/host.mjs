@@ -252,13 +252,23 @@ function createAgentBridge(deps) {
       return Promise.reject(makeAgentError("too_many_requests", "too many pending agent calls"));
     }
     nextReqID += 1;
-    const id = String(nextReqID);
+    const id = nextReqID;
     const reqObj = params === undefined ? { id, method } : { id, method, params };
     let line;
     try {
       line = JSON.stringify(reqObj);
     } catch (err) {
       return Promise.reject(makeAgentError("bad_request", err && err.message ? err.message : "invalid params"));
+    }
+    // Re-check after stringify in case a custom toJSON re-entered request() or tore down the bridge.
+    if (!enabled || disposed) {
+      return Promise.reject(makeAgentError("closed", "agent bridge closed"));
+    }
+    if (suspended) {
+      return Promise.reject(makeAgentError("unavailable", "agent bridge suspended"));
+    }
+    if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {
+      return Promise.reject(makeAgentError("too_many_requests", "too many pending agent calls"));
     }
     if (!isAgentUTF8WithinLimit(line, MAX_AGENT_LINE_BYTES)) {
       return Promise.reject(makeAgentError("bad_request", "agent request exceeds limit"));
@@ -295,10 +305,37 @@ function createAgentBridge(deps) {
     }
   }
 
+  function removeQueuedPostsForSession(session) {
+    let writeIdx = 0;
+    for (let i = 0; i < postQueue.length; i += 1) {
+      const item = postQueue[i];
+      if (item.session === session) {
+        if (!item.isClose) normalPostCount -= 1;
+        continue;
+      }
+      postQueue[writeIdx] = item;
+      writeIdx += 1;
+    }
+    postQueue.length = writeIdx;
+  }
+
+  function failRemoteSession(session) {
+    dropRemoteBySession(session, true);
+    enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+  }
+
+  function reconnectRelay() {
+    if (!relay || disposed || suspended) return;
+    closeEventSource();
+    abortPendingPosts();
+    closeAllRemoteSessions(true);
+    connectRelay();
+  }
+
   function enqueuePost(session, body, isClose) {
     if (!relay || disposed || suspended || typeof fetchImpl !== "function") return;
     if (!isClose && normalPostCount >= MAX_AGENT_POST_QUEUE) {
-      dropRemoteBySession(session, true);
+      failRemoteSession(session);
       return;
     }
     postQueue.push({ session, body, isClose });
@@ -329,11 +366,19 @@ function createAgentBridge(deps) {
           if (ctrl) opts.signal = ctrl.signal;
           const resp = await fetchImpl(url, opts);
           if (!resp || resp.ok === false) {
-            dropRemoteBySession(item.session, true);
+            if (item.isClose) {
+              reconnectRelay();
+            } else {
+              failRemoteSession(item.session);
+            }
           }
         } catch {
           if (!disposed && !suspended) {
-            dropRemoteBySession(item.session, true);
+            if (item.isClose) {
+              reconnectRelay();
+            } else {
+              failRemoteSession(item.session);
+            }
           }
         } finally {
           if (postAbortCtrl === ctrl) postAbortCtrl = null;
@@ -348,6 +393,7 @@ function createAgentBridge(deps) {
   }
 
   function dropRemoteBySession(session, notifyWorker) {
+    removeQueuedPostsForSession(session);
     const connID = remoteSessions.get(session);
     if (connID === undefined) return;
     remoteSessions.delete(session);
@@ -382,8 +428,7 @@ function createAgentBridge(deps) {
     const connID = remoteSessions.get(session);
     if (connID === undefined) return;
     if (!isAgentUTF8WithinLimit(parsed.line, MAX_AGENT_LINE_BYTES)) {
-      dropRemoteBySession(session, true);
-      enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+      failRemoteSession(session);
       return;
     }
     postToWorker({ type: "agentLine", connID, line: parsed.line });
@@ -421,8 +466,19 @@ function createAgentBridge(deps) {
       if (es.readyState === 2) {
         eventSource = null;
         if (!disposed && !suspended) phase = "closed";
+      } else if (!disposed && !suspended) {
+        phase = "connecting";
       }
     };
+    es.addEventListener("agent_replaced", () => {
+      if (eventSource !== es) return;
+      closeEventSource();
+      abortPendingPosts();
+      closeAllRemoteSessions(true);
+      if (!disposed && !suspended) {
+        phase = "replaced";
+      }
+    });
     for (const kind of ["agent_open", "agent_line", "agent_close"]) {
       es.addEventListener(kind, (ev) => {
         if (eventSource !== es) return;
@@ -439,8 +495,8 @@ function createAgentBridge(deps) {
       closeLocalBridge("failed", "malformed agent response");
       return;
     }
-    const id = msg && msg.id !== undefined ? String(msg.id) : "";
-    const entry = pendingCalls.get(id);
+    const id = msg && typeof msg.id === "number" && Number.isSafeInteger(msg.id) && msg.id > 0 ? msg.id : 0;
+    const entry = id > 0 ? pendingCalls.get(id) : undefined;
     if (!entry) return;
     // Delete before settling so re-entrant calls inside .then/.catch see accurate capacity.
     pendingCalls.delete(id);
@@ -462,14 +518,12 @@ function createAgentBridge(deps) {
       const session = connToRemote.get(connID);
       if (session === undefined) return;
       if (!isAgentUTF8WithinLimit(msg.line, MAX_AGENT_OUTBOUND_BYTES)) {
-        dropRemoteBySession(session, true);
-        enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+        failRemoteSession(session);
         return;
       }
       const body = encodeAgentPostLine(session, msg.line);
       if (!body) {
-        dropRemoteBySession(session, true);
-        enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+        failRemoteSession(session);
         return;
       }
       enqueuePost(session, body, false);

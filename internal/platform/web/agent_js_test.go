@@ -80,7 +80,8 @@ func TestPlatformAgentBridgeWasm(t *testing.T) {
 
 	p := newWithHost(mah.obj)
 	eofSeen := make(chan struct{}, 2)
-	p.SetAgentSessionHandler(func(conn io.ReadWriteCloser) {
+	agentHandler := func(conn io.ReadWriteCloser) {
+		defer func() { _ = conn.Close() }()
 		scanner := bufio.NewScanner(conn)
 		scanner.Buffer(make([]byte, 1024), maxAgentLineBytes+1)
 		for scanner.Scan() {
@@ -90,9 +91,14 @@ func TestPlatformAgentBridgeWasm(t *testing.T) {
 			}
 		}
 		eofSeen <- struct{}{}
-	})
+	}
 
 	err := p.Run(func() {
+		// Late registration during ready() must still bind setAgentHandler.
+		p.SetAgentSessionHandler(agentHandler)
+		if mah.onAgent.Type() != js.TypeFunction {
+			t.Fatal("expected setAgentHandler to be bound when handler installed during Run")
+		}
 		if p.LiveJSFuncs() != 5 {
 			t.Fatalf("LiveJSFuncs during Run = %d, want 5", p.LiveJSFuncs())
 		}
@@ -128,9 +134,15 @@ func TestPlatformAgentBridgeWasm(t *testing.T) {
 			t.Fatalf("expected agentClose(1), got %v", mah.closedIDs)
 		}
 
-		// Open conn 2 and keep its reader blocked so teardown unblocks it with io.EOF.
+		// Open conn 2, then duplicate open reclaims conn 2 and sends agentClose(2).
 		mah.onAgent.Invoke(jsAgentMsg("agentOpen", 2, ""))
-		// Duplicate conn 2 fails closed with agentClose(2).
+		mah.onAgent.Invoke(jsAgentMsg("agentOpen", 2, ""))
+		select {
+		case <-eofSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for duplicate conn 2 EOF")
+		}
+		// Reopen conn 2 and keep its reader blocked so teardown unblocks it with io.EOF.
 		mah.onAgent.Invoke(jsAgentMsg("agentOpen", 2, ""))
 
 		// Explicit agentClose from JS closes conn 3 cleanly.

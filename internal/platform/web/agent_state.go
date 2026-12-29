@@ -15,6 +15,8 @@ const (
 	// maxAgentLineBytes caps one inbound JSON line (excluding trailing newline),
 	// matching agentserver's scanner limit.
 	maxAgentLineBytes = 16 << 20
+	// maxAgentInboundBytes caps total queued unread inbound bytes per session.
+	maxAgentInboundBytes = 16 << 20
 	// maxAgentOutboundBytes caps one outbound JSON line (excluding trailing newline),
 	// matching agentserver's response budget.
 	maxAgentOutboundBytes = 64 << 20
@@ -51,39 +53,58 @@ func (s *webAgentState) setHandler(fn func(io.ReadWriteCloser)) {
 	s.mu.Unlock()
 }
 
+func runAgentSessionHandler(c *webAgentConn, fn func(io.ReadWriteCloser)) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = c.Close()
+			panic(r)
+		}
+	}()
+	fn(c)
+}
+
 func (s *webAgentState) openConn(id uint64) bool {
 	if id == 0 {
 		return false
 	}
+	var stale *webAgentConn
 	s.mu.Lock()
-	if s.closed || s.handler == nil || len(s.conns) >= maxAgentSessions {
+	if s.closed || s.handler == nil {
+		s.mu.Unlock()
+		return false
+	}
+	if existing := s.conns[id]; existing != nil {
+		// Reclaim the duplicate slot so Go and JS converge on closed state.
+		delete(s.conns, id)
+		stale = existing
+		s.mu.Unlock()
+		stale.closeLocal()
+		return false
+	}
+	if len(s.conns) >= maxAgentSessions {
 		s.mu.Unlock()
 		return false
 	}
 	if s.conns == nil {
 		s.conns = make(map[uint64]*webAgentConn, maxAgentSessions)
 	}
-	if _, exists := s.conns[id]; exists {
-		s.mu.Unlock()
-		return false
-	}
 	c := newWebAgentConn(s, id)
 	s.conns[id] = c
 	fn := s.handler
 	s.mu.Unlock()
 
-	// Run the session handler outside s.mu on its own goroutine so blocking reads
-	// or re-entrant Close calls never deadlock the Worker callback thread.
-	go func() {
-		defer func() { _ = c.Close() }()
-		fn(c)
-	}()
+	// Ownership transfers to fn (matching agentserver.Server.Serve, which returns
+	// after spawning reader/writer goroutines). Only close on panic.
+	go runAgentSessionHandler(c, fn)
 	return true
 }
 
 func (s *webAgentState) pushLine(id uint64, raw []byte) bool {
 	c := s.lookupConn(id)
 	if c == nil {
+		if s.sendClose != nil {
+			s.sendClose(id)
+		}
 		return false
 	}
 	return c.pushInbound(raw)
@@ -152,6 +173,7 @@ type webAgentConn struct {
 	cond    *sync.Cond
 	state   agentConnState
 	inLines [][]byte
+	inBytes int
 	inOff   int
 	outBuf  []byte
 }
@@ -197,13 +219,15 @@ func (c *webAgentConn) pushInbound(raw []byte) bool {
 	if len(line) == 0 {
 		return true
 	}
+	payloadBytes := len(line) - 1
 	c.mu.Lock()
-	if c.state != agentConnOpen || len(c.inLines) >= maxAgentInboundLines {
+	if c.state != agentConnOpen || len(c.inLines) >= maxAgentInboundLines || payloadBytes > maxAgentInboundBytes-c.inBytes {
 		c.mu.Unlock()
 		_ = c.Close()
 		return false
 	}
 	c.inLines = append(c.inLines, line)
+	c.inBytes += payloadBytes
 	c.cond.Signal()
 	c.mu.Unlock()
 	return true
@@ -225,10 +249,15 @@ func (c *webAgentConn) Read(p []byte) (int, error) {
 	n := copy(p, cur[c.inOff:])
 	c.inOff += n
 	if c.inOff >= len(cur) {
+		c.inBytes -= len(cur) - 1
+		if c.inBytes < 0 {
+			c.inBytes = 0
+		}
 		c.inLines[0] = nil
 		c.inLines = c.inLines[1:]
 		if len(c.inLines) == 0 {
 			c.inLines = nil
+			c.inBytes = 0
 		}
 		c.inOff = 0
 	}
@@ -241,35 +270,38 @@ func (c *webAgentConn) drainOutboundLines(p []byte) ([]string, error) {
 	if c.state != agentConnOpen {
 		return nil, errAgentClosed
 	}
-	if len(p) > maxAgentOutboundBytes+2 || len(c.outBuf) > maxAgentOutboundBytes+2-len(p) {
-		return nil, errAgentLineTooLarge
-	}
-	c.outBuf = append(c.outBuf, p...)
 	var lines []string
-	for {
-		idx := bytes.IndexByte(c.outBuf, '\n')
+	rem := p
+	for len(rem) > 0 {
+		idx := bytes.IndexByte(rem, '\n')
 		if idx < 0 {
+			if len(rem) > maxAgentOutboundBytes+1 || len(c.outBuf) > maxAgentOutboundBytes+1-len(rem) {
+				return nil, errAgentLineTooLarge
+			}
+			c.outBuf = append(c.outBuf, rem...)
+			if len(c.outBuf) > maxAgentOutboundBytes {
+				return nil, errAgentLineTooLarge
+			}
 			break
 		}
-		raw := c.outBuf[:idx]
-		if bytes.HasSuffix(raw, []byte("\r")) {
-			raw = raw[:len(raw)-1]
+		seg := rem[:idx]
+		rem = rem[idx+1:]
+		if len(seg) > maxAgentOutboundBytes+1 || len(c.outBuf) > maxAgentOutboundBytes+1-len(seg) {
+			return nil, errAgentLineTooLarge
 		}
+		raw := seg
+		if len(c.outBuf) > 0 {
+			c.outBuf = append(c.outBuf, seg...)
+			raw = c.outBuf
+			c.outBuf = nil
+		}
+		raw = bytes.TrimSuffix(raw, []byte("\r"))
 		if len(raw) > maxAgentOutboundBytes {
 			return nil, errAgentLineTooLarge
 		}
 		if len(raw) > 0 {
 			lines = append(lines, string(raw))
 		}
-		rest := len(c.outBuf) - (idx + 1)
-		copy(c.outBuf, c.outBuf[idx+1:])
-		c.outBuf = c.outBuf[:rest]
-	}
-	if len(c.outBuf) > maxAgentOutboundBytes {
-		return nil, errAgentLineTooLarge
-	}
-	if len(c.outBuf) == 0 {
-		c.outBuf = nil
 	}
 	return lines, nil
 }
@@ -307,6 +339,7 @@ func (c *webAgentConn) closeLocal() bool {
 	}
 	c.state = agentConnClosed
 	c.inLines = nil
+	c.inBytes = 0
 	c.inOff = 0
 	c.outBuf = nil
 	c.cond.Broadcast()

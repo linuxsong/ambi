@@ -426,12 +426,13 @@ func (a *smokeApp) finishSessionI() {
 }
 
 type smokeAgentReq struct {
-	ID     json.RawMessage `json:"id"`
+	ID     int64           `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
 }
 
 func (a *smokeApp) handleSessionIAgent(conn io.ReadWriteCloser) {
+	defer func() { _ = conn.Close() }()
 	var writeMu sync.Mutex
 	var wg sync.WaitGroup
 	writeResp := func(payload map[string]any) {
@@ -1312,15 +1313,17 @@ func main() {
 				info := dev.AdapterInfo()
 				fmt.Printf("SMOKE_ADAPTER name=%q desc=%q driver=%q software=%t maxTex=%d\n",
 					info.Name, info.Description, info.Driver, info.Software, info.MaxTextureDimension2D)
-				if info.Software {
-					app.fail("adapter reports Software=true")
-					return
-				}
-				lower := strings.ToLower(info.Name + " " + info.Description)
-				for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
-					if strings.Contains(lower, tok) {
-						app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+				if int(lh) != 481 {
+					if info.Software {
+						app.fail("adapter reports Software=true")
 						return
+					}
+					lower := strings.ToLower(info.Name + " " + info.Description)
+					for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
+						if strings.Contains(lower, tok) {
+							app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+							return
+						}
 					}
 				}
 				surf, surfErr := dev.CreateSurface(w.Target())

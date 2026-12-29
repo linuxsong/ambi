@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"image/png"
 	"path/filepath"
 	"slices"
@@ -531,6 +532,24 @@ func buildDropPathHandles(paths []string) ([]FileHandle, []string, bool) {
 	return out, cleaned, true
 }
 
+func decodeDropImage(filtered platform.ClipboardData) image.Image {
+	if len(filtered.ImageBytes) > 0 {
+		if img, err := decodeClipboardImage(filtered.ImageBytes, filtered.ImageType); err == nil {
+			return img
+		}
+		return nil
+	}
+	if filtered.Image == nil {
+		return nil
+	}
+	if rawImg := filtered.Image.Image(); rawImg != nil {
+		if img, err := validateAndClonePackageImage(rawImg); err == nil {
+			return img
+		}
+	}
+	return nil
+}
+
 func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) DataPackage {
 	var pkg DataPackage
 	pkg.Sensitive = filtered.Sensitive
@@ -548,15 +567,7 @@ func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) Da
 		pkg.Custom = cloneNonEmptyCustomMap(filtered.Custom)
 	}
 	if accept&DataFormatImage != 0 {
-		if len(filtered.ImageBytes) > 0 {
-			if img, err := decodeClipboardImage(filtered.ImageBytes, filtered.ImageType); err == nil {
-				pkg.Image = img
-			}
-		} else if filtered.Image != nil && filtered.Image.Image() != nil {
-			if img, err := validateAndClonePackageImage(filtered.Image.Image()); err == nil {
-				pkg.Image = img
-			}
-		}
+		pkg.Image = decodeDropImage(filtered)
 	}
 	return pkg
 }

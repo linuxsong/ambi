@@ -272,10 +272,19 @@ func validateInboundFilePath(p string, requireAbs bool) (string, bool) {
 
 func validateInboundStreamHandles(handles []FileHandle) ([]FileHandle, error) {
 	unique := dedupFileHandles(handles)
-	for _, h := range unique {
-		if p := h.Path(); p != "" && strings.IndexByte(p, 0) >= 0 {
-			return nil, fmt.Errorf("%w: file handle path contains NUL byte", ErrInvalidInput)
+	var valErr error
+	if rec := callRecover(func() {
+		for _, h := range unique {
+			if p := h.Path(); p != "" && strings.IndexByte(p, 0) >= 0 {
+				valErr = fmt.Errorf("%w: file handle path contains NUL byte", ErrInvalidInput)
+				return
+			}
 		}
+	}); rec != nil {
+		return nil, fmt.Errorf("%w: file handle Path panicked: %v", ErrInvalidInput, rec)
+	}
+	if valErr != nil {
+		return nil, valErr
 	}
 	return unique, nil
 }

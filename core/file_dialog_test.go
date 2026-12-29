@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1787,4 +1788,97 @@ func TestFileDialogLateCallbackAfterWindowCloseDoesNotWakeClosedWindows(t *testi
 		t.Fatalf("late file dialog callback woke closed windows: parent=%d owner=%d, want 0, 0",
 			parentWakes.Load(), ownerWakes.Load())
 	}
+}
+
+func TestFileDialogStreamHandlePathPanicReleasesAndDeliversErr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delivers_err_and_closes_all_handles", func(t *testing.T) {
+		t.Parallel()
+		var capturedDone func([]platform.FileHandle, error)
+		plat := &fdStreamMockPlatform{
+			onStreamOpen: func(_ context.Context, _ platform.OpenOptions, done func([]platform.FileHandle, error)) {
+				capturedDone = done
+			},
+		}
+		app := NewApp()
+		app.plat = plat
+		defer app.closeApp()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		defer hc.Close()
+		hc.Frame()
+
+		var doneCalls int
+		var gotFiles []FileHandle
+		var gotErr error
+		app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func(files []FileHandle, err error) {
+			doneCalls++
+			gotFiles = files
+			gotErr = err
+		})
+		if capturedDone == nil {
+			t.Fatal("expected OpenFileHandles started")
+		}
+		panicFile := &fdSpyFile{
+			name: "boom.txt",
+			onPath: func() {
+				panic("fd-path-boom")
+			},
+		}
+		peerFile := &fdSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+		capturedDone([]platform.FileHandle{panicFile, peerFile}, nil)
+		hc.Settle()
+
+		if doneCalls != 1 || gotFiles != nil || !errors.Is(gotErr, ErrInvalidInput) || !strings.Contains(gotErr.Error(), "fd-path-boom") {
+			t.Fatalf("done callback = (calls=%d files=%v err=%v), want 1, nil, ErrInvalidInput(fd-path-boom)",
+				doneCalls, gotFiles, gotErr)
+		}
+		if panicFile.closeCalls.Load() != 1 || peerFile.closeCalls.Load() != 1 {
+			t.Fatalf("handles not closed on Path() panic: panic=%d peer=%d, want 1, 1",
+				panicFile.closeCalls.Load(), peerFile.closeCalls.Load())
+		}
+		if hc.win.isBlockedByModalFilePanel() {
+			t.Fatal("modal file panel lock must be released after Path() panic")
+		}
+	})
+
+	t.Run("app_close_inside_path_panic_stays_silent_d4474", func(t *testing.T) {
+		t.Parallel()
+		var capturedDone func([]platform.FileHandle, error)
+		plat := &fdStreamMockPlatform{
+			onStreamOpen: func(_ context.Context, _ platform.OpenOptions, done func([]platform.FileHandle, error)) {
+				capturedDone = done
+			},
+		}
+		app := NewApp()
+		app.plat = plat
+		defer app.closeApp()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		hc.Frame()
+
+		var doneCalls int
+		app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func(_ []FileHandle, _ error) {
+			doneCalls++
+		})
+		panicFile := &fdSpyFile{
+			name: "close-boom.txt",
+			onPath: func() {
+				app.closeApp()
+				panic("fd-path-close-boom")
+			},
+		}
+		peerFile := &fdSpyFile{name: "peer2.txt", path: "/tmp/peer2.txt"}
+		capturedDone([]platform.FileHandle{panicFile, peerFile}, nil)
+		hc.Settle()
+
+		if doneCalls != 0 {
+			t.Fatalf("doneCalls after app.closeApp inside Path() panic = %d, want 0 (D4474 #2)", doneCalls)
+		}
+		if panicFile.closeCalls.Load() != 1 || peerFile.closeCalls.Load() != 1 {
+			t.Fatalf("handles not closed after app.closeApp + Path() panic: panic=%d peer=%d, want 1, 1",
+				panicFile.closeCalls.Load(), peerFile.closeCalls.Load())
+		}
+	})
 }

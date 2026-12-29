@@ -317,3 +317,39 @@ func TestDataPackageValidationBoundaries(t *testing.T) {
 		t.Fatalf("cloneNonEmptyCustomMap = %+v", cloned)
 	}
 }
+
+func TestPrepareDataPackageIsolatesFileHandlePathPanic(t *testing.T) {
+	t.Parallel()
+	panicSpy := &extSpyFile{
+		name: "boom.txt",
+		onPath: func(int32) string {
+			panic("prep-path-boom")
+		},
+	}
+	if _, err := prepareDataPackage(FilesPackage(panicSpy)); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "prep-path-boom") {
+		t.Fatalf("prepareDataPackage Path() panic err = %v, want ErrInvalidInput(prep-path-boom)", err)
+	}
+
+	// End-to-end outbound headless trigger: returns ErrInvalidInput and closes all owned handles.
+	peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+	dragPanicSpy := &extSpyFile{
+		name: "drag-boom.txt",
+		onPath: func(int32) string {
+			panic("drag-prep-boom")
+		},
+	}
+	root := Div().ID("src").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+			return DataPackage{Files: []FileHandle{peerSpy, dragPanicSpy}}, DropCopy
+		}, nil)
+	hc, _, _ := newExtDragOutTestHC(t, nil, root)
+	id, _ := hc.win.pipeline.tree.lookupByID("src")
+	if _, _, err := hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy)); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "drag-prep-boom") {
+		t.Fatalf("TriggerExternalDragNode Path() panic err = %v, want ErrInvalidInput(drag-prep-boom)", err)
+	}
+	if peerSpy.closeCalls.Load() != 1 || dragPanicSpy.closeCalls.Load() != 1 {
+		t.Fatalf("owned handles not closed after Path() panic: peer=%d panic=%d, want 1, 1",
+			peerSpy.closeCalls.Load(), dragPanicSpy.closeCalls.Load())
+	}
+}

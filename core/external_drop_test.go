@@ -2559,3 +2559,84 @@ func TestExternalDropStreamPathReentryAbortsBeforeConsuming(t *testing.T) {
 			reenterSpy.closeCalls.Load(), peerSpy.closeCalls.Load(), hc.win.input.extDrag.active)
 	}
 }
+
+type countingPendingImage struct {
+	readyPendingImage
+	imageCalls atomic.Int32
+}
+
+func (c *countingPendingImage) Image() image.Image {
+	c.imageCalls.Add(1)
+	return c.readyPendingImage.Image()
+}
+
+func TestExternalDropPendingImageGetterCalledOnce(t *testing.T) {
+	t.Parallel()
+	var drops int
+	var gotEv ExternalDropEvent
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatText|DataFormatImage, func(_ *Cx, ev ExternalDropEvent) bool {
+			drops++
+			gotEv = ev
+			return true
+		})
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Valid PendingImage: Image() getter must be called strictly once.
+	validImg := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	validImg.SetRGBA(0, 0, color.RGBA{B: 255, A: 255})
+	cntValid := &countingPendingImage{}
+	cntValid.img = validImg
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data:       platform.ClipboardData{Image: cntValid},
+	})
+	if op != platform.DragCopy || drops != 1 || gotEv.Data.Image == nil {
+		t.Fatalf("valid countingPendingImage drop: op=%v drops=%d img=%v", op, drops, gotEv.Data.Image)
+	}
+	if calls := cntValid.imageCalls.Load(); calls != 1 {
+		t.Fatalf("valid PendingImage.Image() calls = %d, want 1", calls)
+	}
+
+	// 2. Nil-returning PendingImage alongside Text: Image() getter still called strictly once.
+	cntNil := &countingPendingImage{}
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "fallback",
+			HasText: true,
+			Image:   cntNil,
+		},
+	})
+	if op != platform.DragCopy || drops != 2 || gotEv.Data.Text != "fallback" || gotEv.Data.Image != nil {
+		t.Fatalf("nil countingPendingImage + Text: op=%v drops=%d text=%q img=%v", op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+	if calls := cntNil.imageCalls.Load(); calls != 1 {
+		t.Fatalf("nil PendingImage.Image() calls = %d, want 1", calls)
+	}
+
+	// 3. Text-only drop on Text|Image target exercises no-image path cleanly.
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data:       platform.ClipboardData{Text: "text-only", HasText: true},
+	})
+	if op != platform.DragCopy || drops != 3 || gotEv.Data.Text != "text-only" || gotEv.Data.Image != nil {
+		t.Fatalf("text-only on Text|Image target: op=%v drops=%d text=%q img=%v", op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+}

@@ -435,3 +435,10 @@ func (e *SpinnerElement) Element() core.Element {
 	})
 	return applyShellIdentity(el, p.common.ident)
 }
+
+func spinnerInheritTextColor(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	return core.Canvas(func(pt *core.Painter) {
+		paintSpinner(pt, pt.TextColor().Color())
+	}).Style(st)
+}

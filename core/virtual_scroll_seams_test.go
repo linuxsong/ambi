@@ -445,6 +445,38 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 		hcA.app.phase = prev
 	}
 
+	// P0-2: CustomState.UpdateWith must guard expired Cx (phaseIdle no-op, phaseBuild no-panic)
+	// and panic cross-app when invoked from another App's Batch with appA's rowCx.
+	cs := NewCustomState([]int{1}, func(a, b []int) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	for _, ph := range []framePhase{phaseIdle, phaseBuild} {
+		prev := hcA.app.phase
+		hcA.app.phase = ph
+		ran := false
+		assertNoPanic(t, "expired-CustomState.UpdateWith", func() {
+			cs.UpdateWith(expiredCx, func(cur []int) []int {
+				ran = true
+				return append(cur, 2)
+			})
+		})
+		if ran {
+			t.Fatalf("phase=%v: expired CustomState.UpdateWith must not invoke fn", ph)
+		}
+		if got := cs.Peek(); len(got) != 1 || got[0] != 1 {
+			t.Fatalf("phase=%v: expired CustomState.UpdateWith mutated value to %v", ph, got)
+		}
+		hcA.app.phase = prev
+	}
+	appB.Batch(func() {
+		assertCrossAppPanic(t, "expired-crossApp:CustomState.UpdateWith", func() {
+			cs.UpdateWith(expiredCx, func(cur []int) []int { return cur })
+		})
+		assertCrossAppPanic(t, "live-crossApp:CustomState.UpdateWith", func() {
+			cs.UpdateWith(liveCx, func(cur []int) []int { return cur })
+		})
+	})
+
 	// Non-expired Cx with scope == nil must preserve the original panic.
 	nonExp := *hcA.win.pipeline.tree.baseCx()
 	nonExp.scope = nil

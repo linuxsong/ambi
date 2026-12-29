@@ -81,6 +81,7 @@ type virtualContainerTx struct {
 	emittedGlobalKeys map[GlobalKey]struct{}
 	acquiredRowSubs   []*nodeSubscriber
 	nextRows          []virtualRowEntry
+	pendingOnError    []pendingBoundaryError
 	contentChanged    bool
 	placedAnyRow      bool
 }
@@ -815,6 +816,9 @@ func (p *framePipeline) runPostLayoutStepBLevels(
 	passContainers := 0
 	for len(sc.workContainers) > 0 || len(sc.auditOnlyContainers) > 0 {
 		if depth >= maxVirtualScrollNestDepth {
+			if requireFullHandleAudit && p.auditAndCommitTruncatedContainers(st, s, domainOverlayID, sc.workContainers, sc.auditOnlyContainers) {
+				return false, true
+			}
 			p.handleDepthBudgetExceeded(sc.workContainers)
 			break
 		}
@@ -827,7 +831,19 @@ func (p *framePipeline) runPostLayoutStepBLevels(
 		if progressed {
 			stepProgressed = true
 		}
-		if stop || len(overflow) > 0 {
+		if stop {
+			break
+		}
+		if len(overflow) > 0 {
+			for _, retryHost := range sc.retryLevelContainers {
+				p.tree.markDirty(retryHost, dirtyPostLayout)
+			}
+			for _, nextHost := range sc.pendingNextLevel {
+				p.tree.markDirty(nextHost, dirtyPostLayout)
+			}
+			if requireFullHandleAudit && p.auditAndCommitTruncatedContainers(st, s, domainOverlayID, batch, sc.pendingNextLevel) {
+				return false, true
+			}
 			break
 		}
 		if len(sc.retryLevelContainers) > 0 {
@@ -923,7 +939,10 @@ func (p *framePipeline) executeVirtualScrollLevel(
 	}
 
 	if nonShortCount > 0 && st != nil && st.frameStage2Count+nonShortCount > maxVirtualScrollTotalStage2PerFrame {
-		p.handleStage2BudgetExceeded(sc.levelPlans, requireFullHandleAudit)
+		if p.handleStage2BudgetExceeded(st, s, domainOverlayID, requireFullHandleAudit, sc.levelPlans, batch, overflow, auditOnly) {
+			sc.clearLevelPlans()
+			return false, true, true
+		}
 		sc.clearLevelPlans()
 		return false, true, false
 	}
@@ -936,9 +955,9 @@ func (p *framePipeline) executeVirtualScrollLevel(
 	sc.handleUndo.begin(dm)
 	p.applyPhaseBHandleBarrier(dm)
 
-	failingIdx, phaseBCaught := p.runVirtualScrollLevelPhaseB(st, dm, sc.levelPlans, sc.levelTxs)
+	failingIdx, failingHost, phaseBCaught := p.runVirtualScrollLevelPhaseB(st, dm, requireFullHandleAudit, sc.levelPlans, sc.levelTxs)
 	if phaseBCaught != nil {
-		p.rollbackVirtualScrollLevelTx(st, s, dm, sc.levelPlans, sc.levelTxs, failingIdx, phaseBCaught)
+		p.rollbackVirtualScrollLevelTx(st, s, dm, sc.levelPlans, sc.levelTxs, failingIdx, failingHost, phaseBCaught)
 		sc.clearLevelPlans()
 		return false, true, true
 	}
@@ -972,11 +991,22 @@ func countNonShortCircuitPlans(plans []virtualContainerPlan) int {
 	return count
 }
 
-func (p *framePipeline) handleStage2BudgetExceeded(plans []virtualContainerPlan, requireFullHandleAudit bool) {
+func (p *framePipeline) handleStage2BudgetExceeded(
+	st *presentRestartState,
+	s *overlayScratch,
+	domainOverlayID NodeID,
+	requireFullHandleAudit bool,
+	plans []virtualContainerPlan,
+	batch []*RenderNode,
+	overflow []*RenderNode,
+	auditOnly []*RenderNode,
+) (needMainRestart bool) {
 	sc := &p.postLayoutScratch
 	rollbackVirtualScrollStage1(plans)
-	if requireFullHandleAudit && sc.domainHandlesReady {
-		commitBarrierSeenDeterministic(sc.domainHandles, sc)
+	if requireFullHandleAudit {
+		if p.auditAndCommitTruncatedContainers(st, s, domainOverlayID, auditOnly, batch, overflow, sc.pendingNextLevel) {
+			return true
+		}
 	}
 	for i := range plans {
 		if plans[i].shortCircuit {
@@ -992,7 +1022,63 @@ func (p *framePipeline) handleStage2BudgetExceeded(plans []virtualContainerPlan,
 		// Preserve dirtyPostLayout and ancestor subDirtyPostLayout for next-frame convergence.
 		p.tree.markDirty(plans[i].node, dirtyPostLayout)
 	}
+	for _, ovHost := range overflow {
+		if vc := ovHost.virtualCold(); vc != nil {
+			next := vc.diagSig
+			next.nestBudgetExceeded = true
+			p.queueVirtualDiagChanges(vc, next)
+		}
+		p.tree.markDirty(ovHost, dirtyPostLayout)
+	}
+	for _, nextHost := range sc.pendingNextLevel {
+		p.tree.markDirty(nextHost, dirtyPostLayout)
+	}
 	p.flushPendingPostLayoutDiagnostics()
+	return false
+}
+
+func (p *framePipeline) auditAndCommitTruncatedContainers(
+	st *presentRestartState,
+	s *overlayScratch,
+	domainOverlayID NodeID,
+	hostGroups ...[]*RenderNode,
+) (needMainRestart bool) {
+	sc := &p.postLayoutScratch
+	p.ensureDomainHandles(st, s, domainOverlayID, true)
+	if sc.barrierExcludeIDs != nil {
+		clear(sc.barrierExcludeIDs)
+	}
+	p.ensureBarrierSeenMaps()
+	dm := sc.domainHandles
+	maps.Copy(sc.levelSeenGlobalKeys, dm.frameGKs)
+
+	var failingHost *RenderNode
+	var caught any
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				caught = r
+			}
+		}()
+		for _, hosts := range hostGroups {
+			for _, host := range hosts {
+				if host == nil || host.flags&flagDead != 0 {
+					continue
+				}
+				failingHost = host
+				p.auditContainerMountedRowsReadOnly(host, true, &failingHost)
+			}
+		}
+	}()
+	if caught != nil {
+		if isUncatchablePanic(caught) {
+			panic(caught)
+		}
+		p.recoverPostLayoutPanic(failingHost, caught, s, st)
+		return true
+	}
+	commitBarrierSeenDeterministic(dm, sc)
+	return false
 }
 
 func commitBarrierSeenDeterministic(dm domainHandleMaps, sc *postLayoutScratch) {
@@ -1059,6 +1145,7 @@ func (p *framePipeline) runVirtualScrollLevelPhaseA(
 		failingHost = n
 		p.planVirtualScrollContainer(n, scale, &sc.levelPlans[i])
 	}
+	p.releasePhaseAROVRC()
 
 	if !requireFullHandleAudit && len(auditOnly) == 0 && len(overflow) == 0 && countNonShortCircuitPlans(sc.levelPlans) == 0 {
 		return nil, nil
@@ -1570,22 +1657,43 @@ func (p *framePipeline) assignRowKeysAndMatchOld(
 		}
 		return
 	}
-	sc := &p.postLayoutScratch
 	if vc.itemKey == nil {
-		for i, idx := range indices {
-			item := virtualRowPlanItem{index: idx, rowKind: vRowInt, oldPos: -1}
-			if oldPos := vc.findMountedRowByIndex(idx); oldPos >= 0 && vc.mountedRows[oldPos].rowKind == vRowInt {
-				item.oldPos = oldPos
-				item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
-				item.oldSub = vc.mountedRows[oldPos].rowSub
-				matchedOld[oldPos] = true
-			}
-			items[i] = item
-		}
+		p.assignRowIntKeys(vc, indices, items, matchedOld)
 		return
 	}
+	sc := &p.postLayoutScratch
+	prepareRowKeyScratch(sc, vc, len(indices))
+	if !vc.specDirty && !proj.needIndexRebuild && !vc.diagSig.duplicateItemKey && len(vc.mountedRows) > 0 {
+		if p.assignRowKeysSteadyWindow(sc, vc, proj, indices, items, matchedOld) {
+			return
+		}
+		clear(matchedOld)
+		clear(sc.scratchKeyIdx)
+	}
+	p.assignRowKeysFull(sc, vc, proj, indices, items, matchedOld)
+}
+
+func (p *framePipeline) assignRowIntKeys(
+	vc *virtualScrollCold,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) {
+	for i, idx := range indices {
+		item := virtualRowPlanItem{index: idx, rowKind: vRowInt, oldPos: -1}
+		if oldPos := vc.findMountedRowByIndex(idx); oldPos >= 0 && vc.mountedRows[oldPos].rowKind == vRowInt {
+			item.oldPos = oldPos
+			item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+			item.oldSub = vc.mountedRows[oldPos].rowSub
+			matchedOld[oldPos] = true
+		}
+		items[i] = item
+	}
+}
+
+func prepareRowKeyScratch(sc *postLayoutScratch, vc *virtualScrollCold, n int) {
 	if sc.scratchKeyIdx == nil {
-		sc.scratchKeyIdx = make(map[string]int, len(indices))
+		sc.scratchKeyIdx = make(map[string]int, n)
 	} else {
 		clear(sc.scratchKeyIdx)
 	}
@@ -1601,6 +1709,71 @@ func (p *framePipeline) assignRowKeysAndMatchOld(
 			}
 		}
 	}
+}
+
+func (p *framePipeline) assignRowKeysSteadyWindow(
+	sc *postLayoutScratch,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) bool {
+	for i, idx := range indices {
+		oldPos := vc.findMountedRowByIndex(idx)
+		if oldPos < 0 {
+			items[i] = virtualRowPlanItem{index: idx, oldPos: -1}
+			continue
+		}
+		old := vc.mountedRows[oldPos]
+		if old.rowKind != vRowKey {
+			return false
+		}
+		sc.scratchKeyIdx[old.rowKey] = i
+		items[i] = virtualRowPlanItem{
+			index:   idx,
+			rowKind: old.rowKind,
+			rowKey:  old.rowKey,
+			oldPos:  oldPos,
+			oldNode: p.tree.arena.resolve(old.nodeID),
+			oldSub:  old.rowSub,
+		}
+		matchedOld[oldPos] = true
+	}
+	for i, idx := range indices {
+		if items[i].oldPos >= 0 {
+			continue
+		}
+		key := vc.itemKey(idx)
+		if prevIdx, dup := sc.scratchKeyIdx[key]; dup {
+			if prevIdx > i {
+				return false
+			}
+			proj.nextDiagSig.duplicateItemKey = true
+			items[i] = virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}
+			continue
+		}
+		sc.scratchKeyIdx[key] = i
+		item := virtualRowPlanItem{index: idx, rowKind: vRowKey, rowKey: key, oldPos: -1}
+		if oldPos, ok := sc.oldKeyPos[key]; ok && !matchedOld[oldPos] {
+			item.oldPos = oldPos
+			item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+			item.oldSub = vc.mountedRows[oldPos].rowSub
+			matchedOld[oldPos] = true
+		}
+		items[i] = item
+	}
+	return true
+}
+
+func (p *framePipeline) assignRowKeysFull(
+	sc *postLayoutScratch,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) {
 	for i, idx := range indices {
 		key := vc.itemKey(idx)
 		if _, dup := sc.scratchKeyIdx[key]; dup {
@@ -1834,8 +2007,8 @@ func (p *framePipeline) importLiveSameDomainHandles(domainOverlayID NodeID, dm d
 func isLiveInDomain(n *RenderNode, domainOverlayID NodeID) bool {
 	return n != nil &&
 		n.flags&flagDead == 0 &&
-		!nodeInInactiveOverlay(n) &&
-		enclosingOverlayID(n) == domainOverlayID
+		!nodeInInactiveOverlay(n.parentPtr) &&
+		nodeDomainOverlayID(n) == domainOverlayID
 }
 
 func (p *framePipeline) buildBarrierExcludeIDs(plans []virtualContainerPlan) {
@@ -1863,10 +2036,13 @@ func (p *framePipeline) buildBarrierExcludeIDs(plans []virtualContainerPlan) {
 }
 
 func collectSubtreeIDsPenetratingVirtual(n *RenderNode, dst map[NodeID]struct{}) {
-	if isStoppedLayerNode(n) {
+	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	dst[n.id] = struct{}{}
+	if n.isOverlayHost() {
+		return
+	}
 	for _, ch := range n.children {
 		collectSubtreeIDsPenetratingVirtual(ch, dst)
 	}
@@ -1929,12 +2105,12 @@ func (p *framePipeline) auditPhaseAHandles(
 
 	for _, host := range auditOnly {
 		*failingHost = host
-		p.auditContainerMountedRowsReadOnly(host, true)
+		p.auditContainerMountedRowsReadOnly(host, true, failingHost)
 	}
 	if requireFullHandleAudit {
 		for _, host := range overflow {
 			*failingHost = host
-			p.auditContainerMountedRowsReadOnly(host, true)
+			p.auditContainerMountedRowsReadOnly(host, true, failingHost)
 		}
 	}
 	for i := range plans {
@@ -1942,14 +2118,14 @@ func (p *framePipeline) auditPhaseAHandles(
 		*failingHost = plan.node
 		if plan.shortCircuit {
 			if requireFullHandleAudit {
-				p.auditContainerMountedRowsReadOnly(plan.node, false)
+				p.auditContainerMountedRowsReadOnly(plan.node, false, failingHost)
 			}
 			continue
 		}
 		for j := range plan.items {
 			item := &plan.items[j]
 			if item.action == vBuildReuse {
-				p.auditSubtreeHandlesReadOnly(item.oldNode, false)
+				p.auditSubtreeHandlesReadOnly(item.oldNode, false, failingHost)
 			}
 		}
 	}
@@ -1974,18 +2150,18 @@ func (p *framePipeline) auditPhaseAHandles(
 	}
 }
 
-func (p *framePipeline) auditContainerMountedRowsReadOnly(host *RenderNode, penetrateNestedVirtual bool) {
+func (p *framePipeline) auditContainerMountedRowsReadOnly(host *RenderNode, penetrateNestedVirtual bool, failingHost **RenderNode) {
 	vc := host.virtualCold()
 	if vc == nil {
 		return
 	}
 	for i := range vc.mountedRows {
 		rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-		p.auditSubtreeHandlesReadOnly(rowNode, penetrateNestedVirtual)
+		p.auditSubtreeHandlesReadOnly(rowNode, penetrateNestedVirtual, failingHost)
 	}
 }
 
-func (p *framePipeline) auditSubtreeHandlesReadOnly(n *RenderNode, penetrateNestedVirtual bool) {
+func (p *framePipeline) auditSubtreeHandlesReadOnly(n *RenderNode, penetrateNestedVirtual bool, failingHost **RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
@@ -1993,11 +2169,25 @@ func (p *framePipeline) auditSubtreeHandlesReadOnly(n *RenderNode, penetrateNest
 	if n.isOverlayHost() {
 		return
 	}
-	if !penetrateNestedVirtual && n.kind == kindVirtualScroll {
+	if n.kind == kindVirtualScroll {
+		if !penetrateNestedVirtual {
+			return
+		}
+		var prevHost *RenderNode
+		if failingHost != nil {
+			prevHost = *failingHost
+			*failingHost = n
+		}
+		for _, ch := range n.children {
+			p.auditSubtreeHandlesReadOnly(ch, penetrateNestedVirtual, failingHost)
+		}
+		if failingHost != nil {
+			*failingHost = prevHost
+		}
 		return
 	}
 	for _, ch := range n.children {
-		p.auditSubtreeHandlesReadOnly(ch, penetrateNestedVirtual)
+		p.auditSubtreeHandlesReadOnly(ch, penetrateNestedVirtual, failingHost)
 	}
 }
 
@@ -2197,9 +2387,10 @@ func (p *framePipeline) applyPhaseBHandleBarrier(dm domainHandleMaps) {
 func (p *framePipeline) runVirtualScrollLevelPhaseB(
 	st *presentRestartState,
 	dm domainHandleMaps,
+	requireFullHandleAudit bool,
 	plans []virtualContainerPlan,
 	txs []virtualContainerTx,
-) (failingIdx int, caught any) {
+) (failingIdx int, failingHost *RenderNode, caught any) {
 	sc := &p.postLayoutScratch
 	defer func() {
 		if r := recover(); r != nil {
@@ -2209,19 +2400,27 @@ func (p *framePipeline) runVirtualScrollLevelPhaseB(
 	domainBaseCx := p.buildPostLayoutBaseCx()
 	for i := range plans {
 		plan := &plans[i]
+		failingIdx = i
+		failingHost = plan.node
 		if plan.shortCircuit {
+			if requireFullHandleAudit && plan.vc != nil {
+				for j := range plan.vc.mountedRows {
+					rowNode := p.tree.arena.resolve(plan.vc.mountedRows[j].nodeID)
+					p.registerSurvivingNestedVirtualScrollsInSubtree(dm, rowNode, true, &failingHost)
+				}
+			}
 			continue
 		}
-		failingIdx = i
 		tx := &txs[i]
 		tx.started = true
 		if !plan.emptyOrInvalid {
 			p.runVirtualScrollStage2Container(st, dm, domainBaseCx, plan, tx)
-			p.reconcileSurvivingNestedHandlesInTx(dm, plan, tx)
+			p.reconcileSurvivingNestedHandlesInTx(dm, plan, tx, &failingHost)
 		}
 	}
+	failingHost = nil
 	p.verifyAndClearCheckOnlyReusedInTx(plans, &sc.retryLevelContainers, &failingIdx)
-	return -1, nil
+	return -1, nil, nil
 }
 
 func (p *framePipeline) runVirtualScrollStage2Container(
@@ -2246,7 +2445,11 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 	localSt.oracle = p.oracle
 	localSt.cascadeDepth = p.frameRecoveryRounds
 	if p.shouldTrackPhase() {
-		localSt.onBoundaryError = p.enqueueBoundaryError
+		localSt.onBoundaryError = func(fn func(error), err error) {
+			if fn != nil {
+				tx.pendingOnError = append(tx.pendingOnError, pendingBoundaryError{fn: fn, err: err})
+			}
+		}
 	}
 	localSt.seenGlobalKeys = sc.levelSeenGlobalKeys
 	localSt.seenRefs = dm.frameRefs
@@ -2381,13 +2584,19 @@ func (p *framePipeline) styleLayoutPlaceVirtualRowInTx(
 		vc.placed.scale != proj.placed.scale ||
 		vc.placed.layoutDir != proj.placed.layoutDir ||
 		vc.placed.rowCross != proj.placed.rowCross
+	originChanged := !vc.hasPlacedWindow ||
+		vc.placed.origin != proj.placed.origin ||
+		vc.placed.padMainStart != proj.placed.padMainStart
 	needLayout := item.action != vBuildReuse ||
 		needStyle ||
 		placedChanged ||
+		originChanged ||
 		rowNode.dirty&(dirtyLayout|subDirtyLayout) != 0 ||
 		(visRoot != nil && visRoot.flags&flagStyleHidden == 0 && (visRoot.layoutID == invalidLayoutID ||
 			visRoot.bounds.Width != item.rowW ||
 			visRoot.bounds.Height != item.rowH ||
+			rowNode.bounds.X != item.rowX ||
+			rowNode.bounds.Y != item.rowY ||
 			p.tree.layout.HasPendingInSubtree(visRoot.layoutID)))
 	if needLayout {
 		rowLID := p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
@@ -2407,9 +2616,6 @@ func (p *framePipeline) styleLayoutPlaceVirtualRowInTx(
 		tx.contentChanged = true
 	}
 
-	originChanged := !vc.hasPlacedWindow ||
-		vc.placed.origin != proj.placed.origin ||
-		vc.placed.padMainStart != proj.placed.padMainStart
 	needPlace := needLayout || originChanged || rowNode.bounds.X != item.rowX || rowNode.bounds.Y != item.rowY
 	if needPlace {
 		p.placeNode(rowNode, item.rowX, item.rowY, proj.placed.scale, false)
@@ -2445,6 +2651,7 @@ func (p *framePipeline) reconcileSurvivingNestedHandlesInTx(
 	dm domainHandleMaps,
 	plan *virtualContainerPlan,
 	tx *virtualContainerTx,
+	failingHost **RenderNode,
 ) {
 	for i := range plan.items {
 		item := &plan.items[i]
@@ -2458,11 +2665,16 @@ func (p *framePipeline) reconcileSurvivingNestedHandlesInTx(
 		if rowNode == nil || rowNode.flags&flagDead != 0 {
 			continue
 		}
-		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, rowNode, item.action == vBuildReuse)
+		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, rowNode, item.action == vBuildReuse, failingHost)
 	}
 }
 
-func (p *framePipeline) registerSurvivingNestedVirtualScrollsInSubtree(dm domainHandleMaps, n *RenderNode, onlyCleanNested bool) {
+func (p *framePipeline) registerSurvivingNestedVirtualScrollsInSubtree(
+	dm domainHandleMaps,
+	n *RenderNode,
+	onlyCleanNested bool,
+	failingHost **RenderNode,
+) {
 	if isStoppedLayerNode(n) {
 		return
 	}
@@ -2474,18 +2686,26 @@ func (p *framePipeline) registerSurvivingNestedVirtualScrollsInSubtree(dm domain
 		if vc == nil {
 			return
 		}
+		var prevHost *RenderNode
+		if failingHost != nil {
+			prevHost = *failingHost
+			*failingHost = n
+		}
 		for i := range vc.mountedRows {
 			rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-			p.registerNestedLiveRowHandlesInTx(dm, rowNode)
+			p.registerNestedLiveRowHandlesInTx(dm, rowNode, failingHost)
+		}
+		if failingHost != nil {
+			*failingHost = prevHost
 		}
 		return
 	}
 	for _, ch := range n.children {
-		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, ch, onlyCleanNested)
+		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, ch, onlyCleanNested, failingHost)
 	}
 }
 
-func (p *framePipeline) registerNestedLiveRowHandlesInTx(dm domainHandleMaps, n *RenderNode) {
+func (p *framePipeline) registerNestedLiveRowHandlesInTx(dm domainHandleMaps, n *RenderNode, failingHost **RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
@@ -2538,8 +2758,22 @@ func (p *framePipeline) registerNestedLiveRowHandlesInTx(dm domainHandleMaps, n 
 	if n.isOverlayHost() {
 		return
 	}
+	if n.kind == kindVirtualScroll {
+		var prevHost *RenderNode
+		if failingHost != nil {
+			prevHost = *failingHost
+			*failingHost = n
+		}
+		for _, ch := range n.children {
+			p.registerNestedLiveRowHandlesInTx(dm, ch, failingHost)
+		}
+		if failingHost != nil {
+			*failingHost = prevHost
+		}
+		return
+	}
 	for _, ch := range n.children {
-		p.registerNestedLiveRowHandlesInTx(dm, ch)
+		p.registerNestedLiveRowHandlesInTx(dm, ch, failingHost)
 	}
 }
 
@@ -2615,6 +2849,7 @@ func (p *framePipeline) finalizeVirtualScrollLevel(
 			next.nestBudgetExceeded = true
 			p.queueVirtualDiagChanges(vc, next)
 		}
+		p.tree.markDirty(ovHost, dirtyPostLayout)
 	}
 	return progressed
 }
@@ -2656,11 +2891,24 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 	}
 
 	// 2. Unmount leaving rows and detached nodes from Stage 2.
-	unmountedAny := p.unmountLeavingVirtualRows(st, vc, plan.leavingRows)
+	unmountedAny := false
 	if tx.localSt != nil {
+		for i := range plan.leavingRows {
+			recycleVirtualRowSub(t, vc, plan.leavingRows[i].rowSub)
+			if n := t.arena.resolve(plan.leavingRows[i].nodeID); n != nil && n.flags&flagDead == 0 {
+				tx.localSt.detachedRoots = append(tx.localSt.detachedRoots, n)
+			}
+		}
 		if p.finalizeVirtualStage2LocalState(st, s, dm, tx.localSt) {
 			unmountedAny = true
 		}
+	} else {
+		unmountedAny = p.unmountLeavingVirtualRows(st, vc, plan.leavingRows)
+	}
+	if len(tx.pendingOnError) > 0 {
+		p.lifecycle.pendingOnError = append(p.lifecycle.pendingOnError, tx.pendingOnError...)
+		clear(tx.pendingOnError)
+		tx.pendingOnError = nil
 	}
 
 	// 3. Hand off owned projectedExtents (or clear on empty/invalid/fixed) and update sync fields.
@@ -2771,20 +3019,14 @@ func (p *framePipeline) finalizeVirtualStage2LocalState(
 ) bool {
 	t := p.tree
 	unmounted := false
-	if len(localSt.detachedRoots) > 0 {
-		var inactive []*RenderNode
-		for _, r := range localSt.detachedRoots {
-			if r != nil && r.flags&flagDead == 0 {
-				if _, active := localSt.activeNodes[r.id]; !active {
-					inactive = append(inactive, r)
-				}
+	t.finalizeDetached(localSt)
+	if st != nil && len(st.builtOverlays) > 0 {
+		for _, u := range localSt.pendingUnmount {
+			if u != nil && u.isOverlayHost() {
+				delete(st.builtOverlays, u.id)
 			}
 		}
-		if len(inactive) > 0 {
-			st.purgeBuiltOverlaysInSubtree(inactive)
-		}
 	}
-	t.finalizeDetached(localSt)
 	st.importPhase1FaultTracking(localSt)
 	if len(localSt.pendingUnmount) > 0 {
 		unmounted = true
@@ -3080,30 +3322,38 @@ func (p *framePipeline) rollbackVirtualScrollLevelTx(
 	plans []virtualContainerPlan,
 	txs []virtualContainerTx,
 	failingIdx int,
+	failingHost *RenderNode,
 	caught any,
 ) {
 	sc := &p.postLayoutScratch
 	uncatchable := isUncatchablePanic(caught)
 
+	nestedBoundaryRolledBack := false
+	if !uncatchable && failingIdx >= 0 && failingIdx < len(plans) && txs[failingIdx].started &&
+		failingHost != nil && failingHost != plans[failingIdx].node {
+		err := recoveredToError(caught)
+		if bn, _ := p.findEnclosingBoundary(failingHost.parentPtr, plans[failingIdx].node, err); bn != nil {
+			nestedBoundaryRolledBack = true
+		}
+	}
+
 	// 1. Replay domain handle undo log in reverse order.
 	sc.handleUndo.replay(p.tree)
 
-	// 2. Abort Stage 1 builds on untouched sibling containers C_{j+1}..C_{k-1}.
-	for i := failingIdx + 1; i < len(plans); i++ {
+	// 2. Roll back every container whose Stage 2 started (including siblings after
+	// failingIdx on Gate B panic) and abort Stage 1 builds on untouched containers.
+	for i := range plans {
+		if txs[i].started {
+			writeTombstones := i == failingIdx && !uncatchable && !nestedBoundaryRolledBack
+			p.rollbackVirtualScrollStage2Container(st, s, dm, &plans[i], &txs[i], writeTombstones)
+			continue
+		}
 		for j := range plans[i].items {
 			if sub := plans[i].items[j].newSub; sub != nil {
 				sub.abortRecord()
 				plans[i].items[j].newSub = nil
 			}
 		}
-	}
-
-	// 3. Roll back touched and failing containers C_0..C_j.
-	for i := 0; i <= failingIdx && i < len(plans); i++ {
-		if !txs[i].started {
-			continue
-		}
-		p.rollbackVirtualScrollStage2Container(st, s, dm, &plans[i], &txs[i], i == failingIdx && !uncatchable)
 	}
 
 	// 4. Sweep any dead owners left in authoritative/domain tables by handleUndo replay.
@@ -3122,8 +3372,10 @@ func (p *framePipeline) rollbackVirtualScrollLevelTx(
 		p.tree.pruneDeadScrollControllers()
 		panic(caught)
 	}
-	var failingHost *RenderNode
-	if failingIdx >= 0 && failingIdx < len(plans) {
+	if nestedBoundaryRolledBack {
+		return
+	}
+	if (failingHost == nil || failingHost.flags&flagDead != 0) && failingIdx >= 0 && failingIdx < len(plans) {
 		failingHost = plans[failingIdx].node
 	}
 	p.recoverPostLayoutPanic(failingHost, caught, s, st)
@@ -3142,6 +3394,10 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	vc := plan.vc
 	sc := &p.postLayoutScratch
 
+	if len(tx.pendingOnError) > 0 {
+		clear(tx.pendingOnError)
+		tx.pendingOnError = nil
+	}
 	for _, sub := range tx.acquiredRowSubs {
 		if sub != nil {
 			sub.abortRecord()

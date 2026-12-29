@@ -338,6 +338,12 @@ func (cx *Cx) readWindowEdgeInset(
 	}
 	// 3. Oracle read-only snapshot.
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		if cx.readTarget != nil && cx.readTarget.verifyShadow && cx.tree.verifySourceTree != nil && cx.tree.verifySourceTree.win != nil && cx.tree.verifySourceTree.win.env != nil {
+			if envKeyID != 0 {
+				cx.recordDefaultEnvDep(envKeyID)
+			}
+			cx.recordRead(&pickState(cx.tree.verifySourceTree.win.env).src)
+		}
 		return pickVerify(cx.tree.verifyInsets)
 	}
 	// 4. Windowless Cx (no explicit scope): zero with zero defaultEnvDeps writes.

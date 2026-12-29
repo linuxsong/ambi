@@ -3172,10 +3172,25 @@ func (r *inputRouter) handleScrollbarDragMove(ev PointerEvent) {
 	next := sc.offset
 	if drag.target.axis == scrollbarHorizontal {
 		deltaPx := ev.Position.X - drag.startPointerAxis
-		next.X = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.X-sc.min.X)/geom.trackSpan, sc.min.X, sc.max.X)
+		nextX := float64(drag.startOffset) + float64(deltaPx)*(float64(sc.max.X)-float64(sc.min.X))/float64(geom.trackSpan)
+		next.X = clampScrollAxis64(nextX, sc.min.X, sc.max.X)
 	} else {
 		deltaPx := ev.Position.Y - drag.startPointerAxis
-		next.Y = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.Y-sc.min.Y)/geom.trackSpan, sc.min.Y, sc.max.Y)
+		nextY := float64(drag.startOffset) + float64(deltaPx)*(float64(sc.max.Y)-float64(sc.min.Y))/float64(geom.trackSpan)
+		next.Y = clampScrollAxis64(nextY, sc.min.Y, sc.max.Y)
 	}
 	r.commitDirectScrollOffset(t, n, sc, next)
+}
+
+func clampScrollAxis64(v float64, lo, hi float32) float32 {
+	if math.IsNaN(v) {
+		return lo
+	}
+	if v < float64(lo) {
+		return lo
+	}
+	if v > float64(hi) {
+		return hi
+	}
+	return clampScrollAxis(float32(v), lo, hi)
 }

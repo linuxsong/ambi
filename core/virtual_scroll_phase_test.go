@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -144,15 +145,80 @@ func TestVirtualScrollPhase3bFixedVariableSubRowAndDataVersion(t *testing.T) {
 
 func TestVirtualScrollPhase3bHandleIsolationAuditAndRollback(t *testing.T) {
 	// 1. Shell vs clean VirtualScroll live row GlobalKey collision & shell ErrorBoundary rollback (Neon P0-1).
+	// 1a. Phase 1 rollback of Shell's GlobalKey keeps {vsID, gk} isolated during Phase 1 (never stolen/clobbered)
+	//     and propagates the same-frame rollback tombstone (tombstone_blocks_right) into Phase 3b matching Oracle.
+	{
+		gkP1 := NewGlobalKey()
+		emitP1 := NewState(false)
+		hcP1 := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Div(
+				ErrorBoundary(
+					func(cx *Cx) Element {
+						if emitP1.Get(cx) {
+							return Div(
+								Div().GlobalKey(gkP1).ID("p1-shell-dup"),
+								Func(func(*Cx) Element { panic("p1-shell-boom") }),
+							)
+						}
+						return Div().ID("p1-shell-ok")
+					},
+					func(_ error, _ func()) Element { return Text("p1-shell-fb").ID("p1-shell-fb") },
+				),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 30,
+					BuildItem: func(_ *VirtualScrollContext, index int) Element {
+						if index == 0 {
+							return Div().GlobalKey(gkP1).ID("p1-vs-gk")
+						}
+						return Div().ID("p1-vs-row")
+					},
+				}).ID("p1-vs").Style(vsBoxStyle(200, 60)),
+			).Style(vsBoxStyle(200, 100)),
+			Width:                200,
+			Height:               100,
+			VerifyIncrementalSet: true,
+			VerifyIncremental:    false,
+		})
+		vsP1 := findFirstVirtualScrollNode(hcP1.liveTree().rootNode())
+		row0P1 := vsP1.virtualCold().mountedRows[0].nodeID
+		sgkP1 := scopedGlobalKey{hostID: vsP1.id, key: gkP1}
+		emitP1.Set(true)
+		p1 := hcP1.win.pipeline.tree.runRootPhase1(
+			hcP1.win.pipeline.rootEl,
+			hcP1.win.pipeline.tree.baseCx(),
+			false,
+			hcP1.win.pipeline.enqueueBoundaryError,
+		)
+		if p1.seenGlobalKeys[gkP1] != 0 {
+			t.Fatalf("expected Phase 1 rollback tombstone 0 for gkP1, got %d", p1.seenGlobalKeys[gkP1])
+		}
+		if got := hcP1.liveTree().globalKeys[sgkP1]; got != row0P1 {
+			t.Fatalf("Phase 1 shell rollback clobbered {vsID, gk}: got=%d want=%d", got, row0P1)
+		}
+		if _, leaked := hcP1.liveTree().globalKeys[scopedGlobalKey{hostID: 0, key: gkP1}]; leaked {
+			t.Fatal("Phase 1 shell rollback leaked {0, gk}")
+		}
+		if n := hcP1.liveTree().arena.resolve(row0P1); n == nil || n.flags&flagDead != 0 {
+			t.Fatalf("Phase 1 shell rollback killed clean VS live row %d", row0P1)
+		}
+		hcP1.Close()
+	}
+
 	gkShared := NewGlobalKey()
 	emitInShell := NewState(false)
 	var shellCaught error
+	var vsRollbackCaught error
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
 		Root: Div(
 			ErrorBoundary(
 				func(cx *Cx) Element {
 					if emitInShell.Get(cx) {
-						return Div().GlobalKey(gkShared).ID("shell-dup")
+						return Div(
+							Div().GlobalKey(gkShared).ID("shell-dup"),
+							Func(func(*Cx) Element { panic("shell-phase1-boom") }),
+						)
 					}
 					return Div().ID("shell-ok")
 				},
@@ -160,22 +226,29 @@ func TestVirtualScrollPhase3bHandleIsolationAuditAndRollback(t *testing.T) {
 					return Text("shell-fb").ID("shell-fb")
 				},
 			).OnError(func(err error) { shellCaught = err }),
-			VirtualScroll(VirtualScrollSpec{
-				Axis:       ScrollAxisVertical,
-				ItemCount:  3,
-				ItemExtent: 30,
-				BuildItem: func(_ *VirtualScrollContext, index int) Element {
-					if index == 0 {
-						return Div().GlobalKey(gkShared).ID("vs-gk")
-					}
-					return Div().ID("vs-row")
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  3,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().GlobalKey(gkShared).ID("vs-gk")
+							}
+							return Div().ID("vs-row")
+						},
+					}).ID("vs-clean").Style(vsBoxStyle(200, 90))
 				},
-			}).ID("vs-clean").Style(vsBoxStyle(200, 90)),
+				func(_ error, _ func()) Element {
+					return Text("vs-fb").ID("vs-fb")
+				},
+			).OnError(func(err error) { vsRollbackCaught = err }),
 		).Style(vsBoxStyle(200, 120)),
 		Width:                200,
 		Height:               120,
 		VerifyIncrementalSet: true,
-		VerifyIncremental:    false,
+		VerifyIncremental:    true,
 	})
 	defer hc.Close()
 
@@ -185,8 +258,77 @@ func TestVirtualScrollPhase3bHandleIsolationAuditAndRollback(t *testing.T) {
 	if hc.liveTree().globalKeys[sgkVS] != row0ID {
 		t.Fatalf("expected clean VS globalKey under hostID=%d", vsClean.id)
 	}
-	_ = shellCaught
-	_ = emitInShell
+	// Full frame with VerifyIncremental=true: Shell emits gkShared then panics in Phase 1 ->
+	// Shell catches shell-phase1-boom, Phase 1 tombstone blocks VS in Phase 3b (matching Oracle).
+	hc.Run(func(any) { emitInShell.Set(true) })
+	if shellCaught == nil || !strings.Contains(shellCaught.Error(), "shell-phase1-boom") {
+		t.Fatalf("expected shell ErrorBoundary to catch shell-phase1-boom, got %v", shellCaught)
+	}
+	if !errors.Is(vsRollbackCaught, errDuplicateGlobalKey) {
+		t.Fatalf("expected Phase 1 rollback tombstone errDuplicateGlobalKey on VS, got vsErr=%v", vsRollbackCaught)
+	}
+	if _, err := hc.Inspect("shell-fb"); err != nil {
+		t.Fatalf("expected shell-fb fallback rendered: %v", err)
+	}
+	if _, err := hc.Inspect("vs-fb"); err != nil {
+		t.Fatalf("expected vs-fb fallback rendered: %v", err)
+	}
+
+	// 1b. Shell emits the same Ref as clean VS live row then panics in Phase 1 ->
+	//     Ref is rolled back without tombstone, preserving clean VS live row and Ref with zero vsErr.
+	refShared := NewRef()
+	emitRefInShell := NewState(false)
+	var refShellCaught error
+	var refVSCaught error
+	hcRef := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Div(
+			ErrorBoundary(
+				func(cx *Cx) Element {
+					if emitRefInShell.Get(cx) {
+						return Div(
+							Div().Ref(refShared).ID("shell-ref-dup"),
+							Func(func(*Cx) Element { panic("shell-ref-boom") }),
+						)
+					}
+					return Div().ID("shell-ref-ok")
+				},
+				func(_ error, _ func()) Element { return Text("shell-ref-fb").ID("shell-ref-fb") },
+			).OnError(func(err error) { refShellCaught = err }),
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().Ref(refShared).ID("vs-ref-row")
+							}
+							return Div().ID("vs-ref-other")
+						},
+					}).ID("vs-ref-clean").Style(vsBoxStyle(200, 60))
+				},
+				func(_ error, _ func()) Element { return Text("vs-ref-fb").ID("vs-ref-fb") },
+			).OnError(func(err error) { refVSCaught = err }),
+		).Style(vsBoxStyle(200, 100)),
+		Width:                200,
+		Height:               100,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    true,
+	})
+	defer hcRef.Close()
+	vsRefNode := findFirstVirtualScrollNode(hcRef.liveTree().rootNode())
+	refRow0ID := vsRefNode.virtualCold().mountedRows[0].nodeID
+	hcRef.Run(func(any) { emitRefInShell.Set(true) })
+	if refShellCaught == nil || !strings.Contains(refShellCaught.Error(), "shell-ref-boom") {
+		t.Fatalf("expected shell-ref-boom, got %v", refShellCaught)
+	}
+	if refVSCaught != nil {
+		t.Fatalf("expected clean VS untouched after shell Ref rollback, got %v", refVSCaught)
+	}
+	if refShared.NodeID() != refRow0ID {
+		t.Fatalf("shell Ref rollback corrupted live VS Ref: got=%d want=%d", refShared.NodeID(), refRow0ID)
+	}
 
 	// Shell emits the same GlobalKey as clean VS live row: Phase 3b full audit detects collision!
 	var vsCaught error
@@ -414,27 +556,30 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 	parentTick := NewState(0)
 	dirtyLast := NewState(0)
 	lastBuilt := 0
+	sibChildren := make([]Element, 258)
+	sibChildren[0] = Func(func(cx *Cx) Element {
+		_ = parentTick.Get(cx)
+		return Div().ID("shell-tick-257")
+	})
+	for i := range 257 {
+		idx := i
+		sibChildren[i+1] = VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  1,
+			ItemExtent: 10,
+			BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+				if idx == 256 {
+					_ = dirtyLast.Get(vc)
+					if !IsVerifyReadOnly(vc) {
+						lastBuilt++
+					}
+				}
+				return Div()
+			},
+		}).Style(vsBoxStyle(100, 10))
+	}
 	hc257 := newHeadlessCore(corebridge.HeadlessConfig{
-		Root: Func(func(cx *Cx) Element {
-			_ = parentTick.Get(cx)
-			children := make([]Element, 257)
-			for i := range 257 {
-				idx := i
-				children[i] = VirtualScroll(VirtualScrollSpec{
-					Axis:       ScrollAxisVertical,
-					ItemCount:  1,
-					ItemExtent: 10,
-					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-						if idx == 256 {
-							_ = dirtyLast.Get(vc)
-							lastBuilt++
-						}
-						return Div()
-					},
-				}).Style(vsBoxStyle(100, 10))
-			}
-			return Div(children...).Style(vsBoxStyle(100, 2600))
-		}),
+		Root:                 Div(sibChildren...).Style(vsBoxStyle(100, 2600)),
 		Width:                100,
 		Height:               2600,
 		VerifyIncrementalSet: true,
@@ -447,11 +592,16 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 		t.Fatal("257th container did not converge in 2 frames")
 	}
 	before := lastBuilt
-	// Now only #256 is dirty (other 256 clean); even without parent rebuild, #256 converges in 1 frame.
-	hc257.Run(func(any) { dirtyLast.Set(1) })
-	hc257.Frame()
+	// Trigger phase1Ran (parentTick) + #256 dirty while #0..#255 stay clean (auditOnlyContainers):
+	// #256 must converge in the single frame with 0 starvation.
+	hc257.Run(func(any) {
+		hc257.App().(*App).Batch(func() {
+			parentTick.Set(1)
+			dirtyLast.Set(1)
+		})
+	})
 	if lastBuilt != before+1 {
-		t.Fatalf("dirty 257th container starved: built %d->%d", before, lastBuilt)
+		t.Fatalf("dirty 257th container starved under phase1Ran full audit: built %d->%d", before, lastBuilt)
 	}
 
 	// 2. Out-of-tx diagnostic flush: OnError panic must NOT corrupt already-committed window snapshot (Codex P1-2).
@@ -691,11 +841,22 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 	// C0 converges with nested VirtualScroll N0; sibling C1 triggers Gate B retry via check-only Computed;
 	// N0 must still be expanded in the same frame!
 	src := NewState(0)
+	roSeen := 0
+	writableRetryHit := false
 	derived := NewComputed(func(cx ReadContext) int {
-		return src.Get(cx) * 2
+		v := src.Get(cx)
+		if v > 0 {
+			if IsVerifyReadOnly(cx) && !writableRetryHit {
+				roSeen++
+				return 0 // Phase A read-only check passes -> vBuildReuse + clearCheckOnlyInPhaseB
+			}
+			writableRetryHit = true
+		}
+		return v * 2
 	})
 	n0Tick := NewState(0)
 	n0Built := 0
+	c1Built := 0
 	hcRetry := newHeadlessCore(corebridge.HeadlessConfig{
 		Root: Div(
 			VirtualScroll(VirtualScrollSpec{
@@ -709,7 +870,9 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 						ItemExtent: 20,
 						BuildItem: func(vc *VirtualScrollContext, _ int) Element {
 							_ = n0Tick.Get(vc)
-							n0Built++
+							if !IsVerifyReadOnly(vc) {
+								n0Built++
+							}
 							return Div().ID("n0-row")
 						},
 					}).Style(vsBoxStyle(180, 40))
@@ -721,6 +884,9 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 				ItemExtent: 40,
 				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
 					_ = derived.Get(vc)
+					if !IsVerifyReadOnly(vc) {
+						c1Built++
+					}
 					return Div().ID("c1-row")
 				},
 			}).Style(vsBoxStyle(200, 40)),
@@ -728,17 +894,23 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 		Width:                200,
 		Height:               80,
 		VerifyIncrementalSet: true,
-		VerifyIncremental:    false,
+		VerifyIncremental:    true,
 	})
 	defer hcRetry.Close()
 	n0Before := n0Built
+	c1Before := c1Built
 	hcRetry.Run(func(any) {
 		hcRetry.App().(*App).Batch(func() {
 			n0Tick.Set(1)
 			src.Set(1)
 		})
 	})
-	hcRetry.Frame()
+	if roSeen == 0 || !writableRetryHit {
+		t.Fatalf("expected genuine Gate B retry (roSeen=%d, writableRetryHit=%v)", roSeen, writableRetryHit)
+	}
+	if c1Built != c1Before+1 {
+		t.Fatalf("C1 did not rebuild after Gate B retry: %d -> %d", c1Before, c1Built)
+	}
 	if n0Built != n0Before+1 {
 		t.Fatalf("pendingNextLevel lost nested N0 during sibling Gate B retry: n0Built %d -> %d", n0Before, n0Built)
 	}

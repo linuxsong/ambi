@@ -633,6 +633,9 @@ func (s *CustomState[T]) UpdateWith(cx *Cx, fn func(cur T) T) {
 	if s == nil {
 		return
 	}
+	if cx.guardExpired("CustomState.UpdateWith") {
+		return
+	}
 	var cxApp *App
 	var pipe *framePipeline
 	if cx != nil {

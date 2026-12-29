@@ -2091,13 +2091,57 @@ func (p *framePipeline) hasLiveSettlementSlot(slotIdx int) bool {
 	return !p.verifyOnly && p.win != nil && slotIdx >= 0
 }
 
-func scrollEffectiveMetrics(n *RenderNode, sc *scrollCold, projMap map[NodeID]*virtualProjectedMetrics) (baseOffset, minOff, maxOff Point, hasProj bool) {
+func scrollEffectiveMetrics(
+	n *RenderNode,
+	sc *scrollCold,
+	projMap map[NodeID]*virtualProjectedMetrics,
+	applied map[NodeID]struct{},
+) (baseOffset, minOff, maxOff Point, hasProj bool) {
 	if projMap != nil && n != nil {
 		if proj := projMap[n.id]; proj != nil {
-			return proj.projOffset, proj.min, proj.max, true
+			base := proj.projOffset
+			if applied != nil {
+				if _, ok := applied[n.id]; ok {
+					base = sc.offset
+				}
+			}
+			return base, proj.min, proj.max, true
 		}
 	}
 	return sc.offset, sc.min, sc.max, false
+}
+
+func recomputeVirtualScrollToIndexPos(
+	n *RenderNode,
+	sc *scrollCold,
+	proj *virtualProjectedMetrics,
+	baseOffset Point,
+	index int,
+) (Point, bool) {
+	vc := n.virtualCold()
+	if vc == nil || proj == nil {
+		return Point{}, false
+	}
+	logicalOff := logicalScrollOffset(baseOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	targetLogical, _, ok := computeVirtualScrollToIndexOffset64(
+		vc,
+		proj.extentsPtr,
+		logicalOff,
+		proj.maxLogical,
+		proj.vpMain,
+		proj.placed.padMainStart,
+		proj.originMain,
+		proj.rtlHoriz,
+		index,
+	)
+	if !ok {
+		return Point{}, false
+	}
+	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	if !ok {
+		return Point{}, false
+	}
+	return clampScrollPoint(phys, proj.min, proj.max), true
 }
 
 func (p *framePipeline) commitScrollCommandMutation(
@@ -2164,7 +2208,11 @@ func (p *framePipeline) executeControllerCommand(
 		return false
 	}
 	prevLive := sc.offset
-	baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(n, sc, projMap)
+	alreadyApplied := false
+	if applied != nil {
+		_, alreadyApplied = applied[n.id]
+	}
+	baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(n, sc, projMap, applied)
 	if hasProj && applied != nil {
 		applied[n.id] = struct{}{}
 	}
@@ -2184,9 +2232,14 @@ func (p *framePipeline) executeControllerCommand(
 	case scrollCmdToBottom:
 		next = Point{X: baseOffset.X, Y: maxOff.Y}
 	case scrollCmdToNode:
-		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom, baseOffset, minOff, maxOff, projMap)
+		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom, baseOffset, minOff, maxOff, projMap, applied)
 	case scrollCmdToIndex:
 		next = entry.toIndexPos
+		if alreadyApplied && hasProj {
+			if recomputed, ok := recomputeVirtualScrollToIndexPos(n, sc, projMap[n.id], baseOffset, cmd.index); ok {
+				next = recomputed
+			}
+		}
 		if entry.toIndexZero {
 			nextPin = cmd.index
 		}
@@ -2241,7 +2294,7 @@ func (p *framePipeline) executeIntoViewCommand(
 		borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
 		padBox := paddingBoxRect(cur.bounds, borderW)
 		prevLive := sc.offset
-		baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(cur, sc, projMap)
+		baseOffset, minOff, maxOff, hasProj := scrollEffectiveMetrics(cur, sc, projMap, applied)
 		if hasProj && applied != nil {
 			applied[cur.id] = struct{}{}
 		}
@@ -2293,6 +2346,7 @@ func computeScrollIntoNodeOffset(
 	minOff Point,
 	maxOff Point,
 	projMap map[NodeID]*virtualProjectedMetrics,
+	applied map[NodeID]struct{},
 ) Point {
 	scale := normalizeScale(tree.presentedScale)
 	rs, _ := container.effectiveResolvedStyle()
@@ -2304,7 +2358,7 @@ func computeScrollIntoNodeOffset(
 	for cur := target.parentPtr; cur != nil && cur != container && !cur.isOverlayHost(); cur = cur.parentPtr {
 		if cur.flags&flagScrollable != 0 {
 			if csc := cur.scrollCold(); csc != nil {
-				curBase, _, _, _ := scrollEffectiveMetrics(cur, csc, projMap)
+				curBase, _, _, _ := scrollEffectiveMetrics(cur, csc, projMap, applied)
 				sh := snappedScrollShift(curBase, scale)
 				targetRect.X -= sh.X
 				targetRect.Y -= sh.Y

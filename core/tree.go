@@ -98,6 +98,7 @@ func (s *nodeSubscriber) beginRecord() *readRecorder {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.verifyShadow = s.tree != nil && s.tree.arena.isVerifyArena && s.kind == subVirtualRow
 	s.recording = true
 	return &s.nextReads
 }
@@ -128,17 +129,20 @@ func (s *nodeSubscriber) commitRecord() {
 		if s.nextReads.index != nil {
 			clear(s.nextReads.index)
 		}
+		s.nextReads.verifyShadow = false
 		s.state = computedClean
 		return
 	}
-	for _, oldRec := range old {
-		if !containsDep(next, oldRec.dep) {
-			oldRec.dep.depUnsubscribe(s)
+	if s.tree == nil || !s.tree.arena.isVerifyArena {
+		for _, oldRec := range old {
+			if !containsDep(next, oldRec.dep) {
+				oldRec.dep.depUnsubscribe(s)
+			}
 		}
-	}
-	for _, newRec := range next {
-		if !containsDep(old, newRec.dep) {
-			newRec.dep.depSubscribe(s)
+		for _, newRec := range next {
+			if !containsDep(old, newRec.dep) {
+				newRec.dep.depSubscribe(s)
+			}
 		}
 	}
 	clear(old)
@@ -147,6 +151,7 @@ func (s *nodeSubscriber) commitRecord() {
 	if s.nextReads.index != nil {
 		clear(s.nextReads.index)
 	}
+	s.nextReads.verifyShadow = false
 	s.state = computedClean
 }
 
@@ -169,7 +174,9 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 			}
 		}
 		if !updated {
-			newRec.dep.depSubscribe(s)
+			if s.tree == nil || !s.tree.arena.isVerifyArena {
+				newRec.dep.depSubscribe(s)
+			}
 			s.deps = append(s.deps, newRec)
 		}
 	}
@@ -180,6 +187,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.verifyShadow = false
 	s.state = computedClean
 }
 
@@ -195,11 +203,14 @@ func (s *nodeSubscriber) abortRecord() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.verifyShadow = false
 }
 
 func (s *nodeSubscriber) clearDeps() {
-	for _, rec := range s.deps {
-		rec.dep.depUnsubscribe(s)
+	if s.tree == nil || !s.tree.arena.isVerifyArena {
+		for _, rec := range s.deps {
+			rec.dep.depUnsubscribe(s)
+		}
 	}
 	clear(s.deps)
 	s.deps = nil
@@ -208,6 +219,7 @@ func (s *nodeSubscriber) clearDeps() {
 	s.nextReads.index = nil
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.verifyShadow = false
 	s.recording = false
 	s.state = computedDirty
 }

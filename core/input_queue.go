@@ -570,18 +570,25 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 }
 
 func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	return resolveOverlayLogicalWorkScoped(t, n, false)
+}
+
+func resolveOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBoundary bool) bool {
 	if n == nil || n.flags&flagDead != 0 {
 		return false
 	}
+	if n.kind == kindErrorBoundary {
+		underBoundary = true
+	}
 	if n.isOverlayHost() {
-		return resolveSingleOverlayLogicalWork(t, n)
+		return resolveSingleOverlayLogicalWorkScoped(t, n, underBoundary)
 	}
 	anyChildHasOverlayDirty := false
 	for _, ch := range n.children {
 		if ch == nil || ch.dirty&subDirtyOverlay == 0 {
 			continue
 		}
-		if resolveOverlayLogicalWork(t, ch) {
+		if resolveOverlayLogicalWorkScoped(t, ch, underBoundary) {
 			return true
 		}
 		if ch.dirty&subDirtyOverlay != 0 {
@@ -594,7 +601,26 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 	return false
 }
 
+func overlayHasUnverifiedCheckWork(n *RenderNode, ov *overlayCold) bool {
+	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state != computedClean {
+		return true
+	}
+	if ov.ovDirty&(ovDirtySubReconcile|ovDirtyPostLayout) != 0 {
+		return true
+	}
+	for _, ch := range overlayContentChildren(n) {
+		if ch != nil && ch.dirty&(dirtyReconcile|subDirtyReconcile|dirtyPostLayout|subDirtyPostLayout) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	return resolveSingleOverlayLogicalWorkScoped(t, n, false)
+}
+
+func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBoundary bool) bool {
 	ov := n.overlayCold()
 	if ov == nil {
 		n.dirty &^= subDirtyOverlay
@@ -620,6 +646,9 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 	if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtyLayout|ovDirtySummary) != 0 {
 		return true
 	}
+	if underBoundary && overlayHasUnverifiedCheckWork(n, ov) {
+		return true
+	}
 	if nodeBuildSubNeedsRun(n, t.app) {
 		return true
 	}
@@ -635,7 +664,7 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 			return true
 		}
 		if ch.dirty&subDirtyOverlay != 0 {
-			if resolveOverlayLogicalWork(t, ch) {
+			if resolveOverlayLogicalWorkScoped(t, ch, underBoundary) {
 				return true
 			}
 			childHasOverlayDirty = childHasOverlayDirty || ch.dirty&subDirtyOverlay != 0

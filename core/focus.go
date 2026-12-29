@@ -1040,6 +1040,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 			if oldNode.kind == kindTextLink {
 				markTextLinkVisualDirty(tree, oldNode, true)
 			}
+		} else if startFocus != 0 && curFocus != startFocus {
+			markDeadFocusVirtualScrollAncestorsDirty(tree, startFocus)
 		}
 		if newNode := tree.arena.resolve(curFocus); newNode != nil {
 			newNode.flags |= flagHasFocus
@@ -1079,6 +1081,23 @@ func (w *Window) bumpActiveEditPasteEpoch() {
 	}
 	w.focus.nextPasteEpoch++
 	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+}
+
+func markDeadFocusVirtualScrollAncestorsDirty(tree *treeStore, deadFocusID NodeID) {
+	deadOld := tree.arena.resolveRaw(deadFocusID)
+	if deadOld == nil {
+		return
+	}
+	for cur := deadOld.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.flags&flagDead == 0 && cur.kind == kindVirtualScroll {
+			if vc := cur.virtualCold(); vc != nil && vc.pinnedFocusIdx >= 0 {
+				tree.markDirty(cur, dirtyPostLayout)
+			}
+		}
+		if cur.isOverlayHost() {
+			break
+		}
+	}
 }
 
 func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {

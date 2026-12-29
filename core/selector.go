@@ -540,14 +540,20 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 	}
 	checkNotDisposing(s.sel.core.ownerApp, "Selector.Is")
 	if expired && vrc == nil {
-		vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
-		defer vrc.releaseUnboundGuard()
+		if reused := resolveExpiredReadOnlyVRC(app, s.sel.core.ownerApp, s.sel.core.deps, "Selector.Is"); reused != nil {
+			vrc = reused
+		} else {
+			vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
+			defer vrc.releaseUnboundGuard()
+		}
 	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
 		checkNotDisposing(nodeApp, "Selector.Is")
 		vrc.observeUnboundApp(nodeApp, "Selector.Is")
-		return s.isReadOnlyKey(vrc, key)
+		match := s.isReadOnlyKey(vrc, key)
+		s.recordVerifyShadowBucket(rc, vrc, key)
+		return match
 	}
 	checkWritableComputedContext(rc, "Selector.Is")
 	cc, isCC := rc.(*computedContext)
@@ -594,6 +600,22 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		}
 	}
 	return match
+}
+
+func (s *Selector[K]) recordVerifyShadowBucket(rc ReadContext, vrc *verifyReadContext, key K) {
+	rec := verifyShadowRecorder(rc)
+	if rec == nil {
+		return
+	}
+	norm, isNaN, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return
+	}
+	if bucket := s.lookupBucketNormalized(norm, isNaN); bucket != nil {
+		rec.recordWithVersion(bucket, bucket.depPeekVersionReadOnly(vrc))
+		return
+	}
+	rec.recordWithVersion(&s.sel.core, s.sel.core.version)
 }
 
 func (s *Selector[K]) isUntracked(key K) bool {

@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -599,27 +600,30 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 		dirtyLast := NewState(0)
 		parentTick := NewState(0)
 		lastBuilds := 0
+		sibs := make([]Element, sibCount+1)
+		sibs[0] = Func(func(cx *Cx) Element {
+			_ = parentTick.Get(cx)
+			return Div().ID("budget-shell-tick")
+		})
+		for i := range sibCount {
+			idx := i
+			sibs[i+1] = VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 20,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					if idx == sibCount-1 {
+						_ = dirtyLast.Get(vc)
+						if !IsVerifyReadOnly(vc) {
+							lastBuilds++
+						}
+					}
+					return Div()
+				},
+			}).Style(vsBoxStyle(40, 20))
+		}
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Root: Func(func(cx *Cx) Element {
-				_ = parentTick.Get(cx)
-				children := make([]Element, sibCount)
-				for i := range sibCount {
-					idx := i
-					children[i] = VirtualScroll(VirtualScrollSpec{
-						Axis:       ScrollAxisVertical,
-						ItemCount:  1,
-						ItemExtent: 20,
-						BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-							if idx == sibCount-1 {
-								_ = dirtyLast.Get(vc)
-								lastBuilds++
-							}
-							return Div()
-						},
-					}).Style(vsBoxStyle(40, 20))
-				}
-				return Column(children...)
-			}),
+			Root:                 Column(sibs...),
 			Width:                100,
 			Height:               200,
 			VerifyIncremental:    false,
@@ -645,10 +649,15 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 			t.Fatalf("expected errVirtualScrollNestBudgetExceeded on 257 all-dirty siblings, got %v", errs)
 		}
 
-		// Now mark only #256 dirty while #0..#255 stay clean: converges in 1 frame with 0 starvation.
+		// Now trigger phase1Ran (parentTick) + #256 dirty while #0..#255 stay clean (auditOnlyContainers):
+		// converges in 1 frame with 0 starvation.
 		beforeLast := lastBuilds
-		hc.Run(func(any) { dirtyLast.Set(1) })
-		hc.Frame()
+		hc.Run(func(any) {
+			hc.App().(*App).Batch(func() {
+				parentTick.Set(1)
+				dirtyLast.Set(1)
+			})
+		})
 		if lastBuilds != beforeLast+1 {
 			t.Fatalf("257th dirty sibling with 256 clean siblings did not converge immediately: %d -> %d", beforeLast, lastBuilds)
 		}
@@ -788,8 +797,18 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 	t.Run("pending_next_level_survives_gate_b_retry", func(t *testing.T) {
 		nestedState := NewState(0)
 		c1Base := NewState(0)
+		c1ROSeen := 0
+		c1WritableHit := false
 		c1Comp := NewComputed(func(rc ReadContext) int {
-			return c1Base.Get(rc)
+			v := c1Base.Get(rc)
+			if v > 0 {
+				if IsVerifyReadOnly(rc) && !c1WritableHit {
+					c1ROSeen++
+					return 0 // Pass Phase A read-only check so Gate B runs and triggers retry
+				}
+				c1WritableHit = true
+			}
+			return v
 		})
 		nestedBuilds := 0
 		c1Reads := 0
@@ -806,7 +825,9 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 							ItemExtent: 20,
 							BuildItem: func(vc *VirtualScrollContext, _ int) Element {
 								_ = nestedState.Get(vc)
-								nestedBuilds++
+								if !IsVerifyReadOnly(vc) {
+									nestedBuilds++
+								}
 								return Div().ID("n0")
 							},
 						}).Style(vsBoxStyle(80, 20))
@@ -817,7 +838,9 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 					ItemCount:  1,
 					ItemExtent: 40,
 					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-						c1Reads++
+						if !IsVerifyReadOnly(vc) {
+							c1Reads++
+						}
 						_ = c1Comp.Get(vc)
 						return Div().ID("c1row")
 					},
@@ -825,23 +848,28 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 			),
 			Width:                120,
 			Height:               120,
-			VerifyIncremental:    false,
+			VerifyIncremental:    true,
 			VerifyIncrementalSet: true,
 		})
 		defer hc.Close()
 
 		beforeNested := nestedBuilds
+		beforeC1 := c1Reads
 		// Mark C0's nested N0 dirty and mutate c1Base inside same batch so both run in same level.
 		hc.Run(func(any) {
-			nestedState.Set(1)
-			c1Base.Set(1)
+			hc.App().(*App).Batch(func() {
+				nestedState.Set(1)
+				c1Base.Set(1)
+			})
 		})
-		hc.Frame()
+		if c1ROSeen == 0 || !c1WritableHit {
+			t.Fatalf("expected Gate B retry path hit (c1ROSeen=%d, c1WritableHit=%v)", c1ROSeen, c1WritableHit)
+		}
 		if nestedBuilds != beforeNested+1 {
 			t.Fatalf("nested N0 did not expand alongside C1 update: %d -> %d", beforeNested, nestedBuilds)
 		}
-		if c1Reads < 2 {
-			t.Fatalf("expected C1 computed update to rebuild C1: reads=%d", c1Reads)
+		if c1Reads != beforeC1+1 {
+			t.Fatalf("expected C1 computed update to rebuild C1 on Gate B retry: %d -> %d", beforeC1, c1Reads)
 		}
 	})
 }
@@ -1099,7 +1127,7 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 			),
 			Width:                160,
 			Height:               160,
-			VerifyIncremental:    false,
+			VerifyIncremental:    true,
 			VerifyIncrementalSet: true,
 		})
 		defer hc.Close()
@@ -1108,15 +1136,25 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 		if _, ok := hc.liveTree().globalKeys[scopedGlobalKey{hostID: vsNode.id, key: gk}]; !ok {
 			t.Fatal("expected GlobalKey registered under VirtualScroll hostID")
 		}
-		// Shell attempts to emit same GlobalKey -> Phase 1 full audit detects collision in VS.
+		// Shell emits same GlobalKey -> Shell succeeds in Phase 1, Phase 3b full audit catches collision on VS.
 		hc.Run(func(any) { shellSteal.Set(true) })
-		hc.Frame()
-		if len(vsErrs) == 0 && len(shellErrs) == 0 {
-			t.Fatal("expected GlobalKey collision between shell and clean VirtualScroll row")
+		if len(shellErrs) != 0 {
+			t.Fatalf("expected shell unaffected when VS collides in Phase 3b, got shellErrs=%v", shellErrs)
+		}
+		if len(vsErrs) != 1 || !errors.Is(vsErrs[0], errDuplicateGlobalKey) {
+			t.Fatalf("expected exactly 1 errDuplicateGlobalKey on VS boundary, got vsErrs=%v", vsErrs)
+		}
+		if _, err := hc.Inspect("shell-thief"); err != nil {
+			t.Fatalf("expected shell-thief live: %v", err)
+		}
+		if _, err := hc.Inspect("vs-fb"); err != nil {
+			t.Fatalf("expected vs-fb fallback rendered: %v", err)
 		}
 		// Restore shell to clean state -> VirtualScroll recovers cleanly.
 		hc.Run(func(any) { shellSteal.Set(false) })
-		hc.Frame()
+		if _, err := hc.Inspect("shell-ok"); err != nil {
+			t.Fatalf("expected shell-ok restored: %v", err)
+		}
 	})
 
 	// 3. Non-full-audit scroll frame: untouched clean VS holds 4 handles (Ref, TextFieldState, ScrollController, OverflowState),
@@ -1357,12 +1395,19 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 		// Gate B check-only panic triggers whole-level rollback and ErrorBoundary recovery.
 		gateBase := NewState(0)
 		panicInComp := false
+		gateROSeen := 0
+		gateTripped := false
 		gateComp := NewComputed(func(rc ReadContext) int {
 			v := gateBase.Get(rc)
 			if panicInComp && v > 0 {
+				if IsVerifyReadOnly(rc) && !gateTripped {
+					gateROSeen++
+					return 0 // Pass Phase A read-only check so panic happens inside writable Gate B
+				}
+				gateTripped = true
 				panic("gate B computed boom")
 			}
-			return v
+			return 0
 		})
 		var gateErrs []error
 		hcGate := newHeadlessCore(corebridge.HeadlessConfig{
@@ -1384,15 +1429,17 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 			).OnError(func(err error) { gateErrs = append(gateErrs, err) }),
 			Width:                120,
 			Height:               80,
-			VerifyIncremental:    false,
+			VerifyIncremental:    true,
 			VerifyIncrementalSet: true,
 		})
 		defer hcGate.Close()
 		panicInComp = true
 		hcGate.Run(func(any) { gateBase.Set(1) })
-		hcGate.Frame()
-		if len(gateErrs) == 0 {
-			t.Fatal("expected Gate B computed panic caught by ErrorBoundary")
+		if gateROSeen == 0 || !gateTripped {
+			t.Fatalf("expected genuine Gate B panic (gateROSeen=%d, gateTripped=%v)", gateROSeen, gateTripped)
+		}
+		if len(gateErrs) != 1 || !strings.Contains(gateErrs[0].Error(), "gate B computed boom") {
+			t.Fatalf("expected single Gate B computed panic caught by ErrorBoundary, got %v", gateErrs)
 		}
 		if _, err := hcGate.Inspect("gate-fb"); err != nil {
 			t.Fatalf("expected gate-fb fallback rendered: %v", err)
@@ -1774,6 +1821,69 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 		}
 		if _, err := hc.Inspect("ov-comp-fb"); err != nil {
 			t.Fatalf("expected ov-comp-fb rendered: %v", err)
+		}
+
+		// (c) 257 siblings inside an Overlay converge in 2 frames, emit nestBudgetExceeded,
+		// and subsequent single dirty #256 converges in 1 frame without starvation.
+		const ovSibCount = 257
+		ovDirtyLast := NewState(0)
+		ovLastBuilds := 0
+		ovSibs := make([]Element, ovSibCount)
+		for i := range ovSibCount {
+			idx := i
+			ovSibs[i] = VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 10,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					if idx == ovSibCount-1 {
+						_ = ovDirtyLast.Get(vc)
+						if !IsVerifyReadOnly(vc) {
+							ovLastBuilds++
+						}
+					}
+					return Div()
+				},
+			}).Style(vsBoxStyle(60, 10))
+		}
+		hcOv257 := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Div().Style(vsBoxStyle(40, 20)),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 0, Y: 0},
+					Content: func(*Cx) Element {
+						return Column(ovSibs...).Style(vsBoxStyle(80, 2600))
+					},
+				}),
+			),
+			Width:                120,
+			Height:               200,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hcOv257.Close()
+		if ovLastBuilds != 0 {
+			t.Fatalf("expected Overlay #256 deferred past frame 1 budget, got builds=%d", ovLastBuilds)
+		}
+		if !hcOv257.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatal("expected Overlay 257-sibling overflow to keep hasUnsettledFrameWork() == true")
+		}
+		hcOv257.Frame()
+		if ovLastBuilds != 1 {
+			t.Fatalf("expected Overlay #256 converged on frame 2, got builds=%d", ovLastBuilds)
+		}
+		foundOvBudget := false
+		for _, err := range hcOv257.Errors() {
+			if errors.Is(err, errVirtualScrollNestBudgetExceeded) {
+				foundOvBudget = true
+			}
+		}
+		if !foundOvBudget {
+			t.Fatalf("expected errVirtualScrollNestBudgetExceeded for Overlay 257 siblings, got %v", hcOv257.Errors())
+		}
+		hcOv257.Run(func(any) { ovDirtyLast.Set(1) })
+		if ovLastBuilds != 2 {
+			t.Fatalf("expected single dirty Overlay #256 to converge in 1 frame, got builds=%d", ovLastBuilds)
 		}
 	})
 
@@ -2199,17 +2309,48 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"virtualDiagSig.rowBudgetExceeded":         clsDiagDedupe,
 		"virtualDiagSig.duplicateItemKey":          clsDiagDedupe,
 		"virtualDiagSig.nestBudgetExceeded":        clsDiagDedupe,
+
+		// inheritedStyleCtx fields (nested inside virtualScrollCold.inheritedCtx)
+		"inheritedStyleCtx.theme":               clsCompared,
+		"inheritedStyleCtx.layoutDir":           clsCompared,
+		"inheritedStyleCtx.textColor":           clsCompared,
+		"inheritedStyleCtx.fontSize":            clsCompared,
+		"inheritedStyleCtx.hasExplicitFontSize": clsCompared,
+		"inheritedStyleCtx.lineHeight":          clsCompared,
+		"inheritedStyleCtx.weight":              clsCompared,
+		"inheritedStyleCtx.textAlign":           clsCompared,
+		"inheritedStyleCtx.maxLines":            clsCompared,
+		"inheritedStyleCtx.truncate":            clsCompared,
+		"inheritedStyleCtx.overflowW":           clsCompared,
+		"inheritedStyleCtx.lang":                clsCompared,
+		"inheritedStyleCtx.family":              clsCompared,
+		"inheritedStyleCtx.hasExplicitFamily":   clsCompared,
+		"inheritedStyleCtx.hidden":              clsCompared,
+		"inheritedStyleCtx.disabled":            clsCompared,
+		"inheritedStyleCtx.private":             clsCompared,
+		"inheritedStyleCtx.inErrorFallback":     clsCompared,
+
+		// nodeCold virtual-scroll fields
+		"nodeCold.virtual":        clsCompared,
+		"nodeCold.virtualRowKind": clsCompared,
+		"nodeCold.virtualRowIdx":  clsCompared,
+		"nodeCold.virtualRowKey":  clsCompared,
 	}
 
-	seen := make(map[string]bool, len(registry))
-	structs := []reflect.Type{
-		reflect.TypeFor[virtualScrollCold](),
-		reflect.TypeFor[blockedExtentIndex](),
-		reflect.TypeFor[virtualRowEntry](),
-		reflect.TypeFor[virtualScrollPlacedSnapshot](),
-		reflect.TypeFor[virtualDiagSig](),
+	leafValueTypes := map[reflect.Type]bool{
+		reflect.TypeFor[Rect]():  true,
+		reflect.TypeFor[Size]():  true,
+		reflect.TypeFor[Point](): true,
+		reflect.TypeFor[Color](): true,
 	}
-	for _, st := range structs {
+	seen := make(map[string]bool, len(registry))
+	visitedTypes := make(map[reflect.Type]bool)
+	var walkStruct func(st reflect.Type)
+	walkStruct = func(st reflect.Type) {
+		if st == nil || st.Kind() != reflect.Struct || leafValueTypes[st] || visitedTypes[st] {
+			return
+		}
+		visitedTypes[st] = true
 		for f := range st.Fields() {
 			key := st.Name() + "." + f.Name
 			cls, ok := registry[key]
@@ -2221,11 +2362,161 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 				t.Errorf("invalid classification %q for field %s", cls, key)
 			}
 			seen[key] = true
+			ft := f.Type
+			for ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				walkStruct(ft)
+			}
 		}
+	}
+	walkStruct(reflect.TypeFor[virtualScrollCold]())
+	nodeColdType := reflect.TypeFor[nodeCold]()
+	for f := range nodeColdType.Fields() {
+		if !strings.HasPrefix(f.Name, "virtual") {
+			continue
+		}
+		key := nodeColdType.Name() + "." + f.Name
+		cls, ok := registry[key]
+		if !ok {
+			t.Errorf("unclassified nodeCold virtual field: %s (type %s)", key, f.Type)
+			continue
+		}
+		if cls != clsCompared {
+			t.Errorf("nodeCold virtual field %s has classification %q, want %q", key, cls, clsCompared)
+		}
+		seen[key] = true
 	}
 	for key := range registry {
 		if !seen[key] {
 			t.Errorf("stale VirtualScroll Oracle field registry entry: %s", key)
 		}
 	}
+
+	// Negative tampering test: mutating compared fields on virtualScrollCold / inheritedStyleCtx /
+	// virtualScrollPlacedSnapshot / blockedExtentIndex / nodeCold must be caught by Oracle comparison.
+	t.Run("negative_field_tampering_detected", func(t *testing.T) {
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:         ScrollAxisVertical,
+				ItemCount:    4,
+				ItemExtentAt: func(i int) float32 { return float32(20 + i*2) },
+				ItemKey:      func(i int) string { return "k-" + strconv.Itoa(i) },
+				BuildItem:    func(_ *VirtualScrollContext, i int) Element { return Div().ID("tamper-" + strconv.Itoa(i)) },
+			}).Style(vsBoxStyle(100, 60)),
+			Width:                100,
+			Height:               60,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		mainTree := hc.liveTree()
+		refTree := clonePreFrameTree(mainTree)
+		mainVS := findFirstVirtualScrollNode(mainTree.rootNode())
+		refVS := findFirstVirtualScrollNode(refTree.rootNode())
+		mainToRef := refTree.verifyMainToRef
+		// Clone clean rowSubs so baseline comparison passes.
+		for i := range refVS.virtualCold().mountedRows {
+			refVS.virtualCold().mountedRows[i].rowSub.state = computedClean
+		}
+		if err := compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef); err != nil {
+			t.Fatalf("expected clean baseline comparison to pass, got %v", err)
+		}
+		cases := []struct {
+			name   string
+			mutate func() (restore func())
+			check  func() error
+		}{
+			{
+				name: "windowStart",
+				mutate: func() func() {
+					orig := refVS.virtualCold().windowStart
+					refVS.virtualCold().windowStart = orig + 1
+					return func() { refVS.virtualCold().windowStart = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "pinnedFocusIdx",
+				mutate: func() func() {
+					orig := refVS.virtualCold().pinnedFocusIdx
+					refVS.virtualCold().pinnedFocusIdx = 1
+					return func() { refVS.virtualCold().pinnedFocusIdx = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "inheritedCtx.fontSize",
+				mutate: func() func() {
+					orig := refVS.virtualCold().inheritedCtx.fontSize
+					refVS.virtualCold().inheritedCtx.fontSize = orig + 1
+					return func() { refVS.virtualCold().inheritedCtx.fontSize = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "placed.origin.X",
+				mutate: func() func() {
+					orig := refVS.virtualCold().placed.origin.X
+					refVS.virtualCold().placed.origin.X = orig + 0.5
+					return func() { refVS.virtualCold().placed.origin.X = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "extents.extents[0]",
+				mutate: func() func() {
+					orig := refVS.virtualCold().extents.extents[0]
+					refVS.virtualCold().extents.extents[0] = orig + 1
+					return func() { refVS.virtualCold().extents.extents[0] = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "nodeCold.virtualRowKind",
+				mutate: func() func() {
+					rRow := refVS.children[0]
+					orig := rRow.cold.virtualRowKind
+					rRow.cold.virtualRowKind = vRowInt
+					return func() { rRow.cold.virtualRowKind = orig }
+				},
+				check: func() error {
+					return compareNodeIdentityAndScopes("vs/row0", mainVS.children[0], refVS.children[0], mainTree, refTree, map[*Ref]NodeID{})
+				},
+			},
+			{
+				name: "nodeCold.virtualRowIdx",
+				mutate: func() func() {
+					rRow := refVS.children[0]
+					orig := rRow.cold.virtualRowIdx
+					rRow.cold.virtualRowIdx = orig + 1
+					return func() { rRow.cold.virtualRowIdx = orig }
+				},
+				check: func() error {
+					return compareNodeIdentityAndScopes("vs/row0", mainVS.children[0], refVS.children[0], mainTree, refTree, map[*Ref]NodeID{})
+				},
+			},
+			{
+				name: "nodeCold.virtualRowKey",
+				mutate: func() func() {
+					rRow := refVS.children[0]
+					orig := rRow.cold.virtualRowKey
+					rRow.cold.virtualRowKey = "tampered"
+					return func() { rRow.cold.virtualRowKey = orig }
+				},
+				check: func() error {
+					return compareNodeIdentityAndScopes("vs/row0", mainVS.children[0], refVS.children[0], mainTree, refTree, map[*Ref]NodeID{})
+				},
+			},
+		}
+		for _, tc := range cases {
+			restore := tc.mutate()
+			err := tc.check()
+			restore()
+			if err == nil {
+				t.Errorf("Oracle failed to detect tampering of %s", tc.name)
+			}
+		}
+	})
 }

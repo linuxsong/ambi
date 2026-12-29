@@ -715,14 +715,22 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	}
 	checkNotDisposing(t.ownerApp, "ReadTracker.Version")
 	if expired && vrc == nil {
-		vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
-		defer vrc.releaseUnboundGuard()
+		if reused := resolveExpiredReadOnlyVRC(app, t.ownerApp, t.deps, "ReadTracker.Version"); reused != nil {
+			vrc = reused
+		} else {
+			vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
+			defer vrc.releaseUnboundGuard()
+		}
 	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(t.ownerApp, t.deps, app, "ReadTracker.Version")
 		checkNotDisposing(nodeApp, "ReadTracker.Version")
 		vrc.observeUnboundApp(nodeApp, "ReadTracker.Version")
-		return t.depPeekVersionReadOnly(vrc)
+		ver := t.depPeekVersionReadOnly(vrc)
+		if rec := verifyShadowRecorder(rc); rec != nil {
+			rec.recordWithVersion(t, ver)
+		}
+		return ver
 	}
 	checkWritableComputedContext(rc, "ReadTracker.Version")
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {

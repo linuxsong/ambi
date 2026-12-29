@@ -2046,7 +2046,7 @@ func compareNodeVirtualScroll(path string, mn, rn *RenderNode, mainToRef map[Nod
 	if err := compareVirtualScrollStateAndPlacement(path, mv, rv); err != nil {
 		return err
 	}
-	return compareVirtualMountedRows(path, mn.id, rn.id, mv.mountedRows, rv.mountedRows, mainToRef)
+	return compareVirtualMountedRows(path, mn, rn, mv.mountedRows, rv.mountedRows, mainToRef)
 }
 
 func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) error {
@@ -2157,7 +2157,7 @@ func inheritedStyleCtxEqual(a, b inheritedStyleCtx) bool {
 
 func compareVirtualMountedRows(
 	path string,
-	mainHostID, refHostID NodeID,
+	mainHost, refHost *RenderNode,
 	mRows, rRows []virtualRowEntry,
 	mainToRef map[NodeID]NodeID,
 ) error {
@@ -2175,19 +2175,56 @@ func compareVirtualMountedRows(
 			return mismatchf("%s mountedRows[%d].nodeID main=%d(mapped=%d) ref=%d",
 				path, i, mr.nodeID, mappedID, rr.nodeID)
 		}
-		if err := compareNormalizedRowSub(path, i, mr.rowSub, rr.rowSub, mainHostID, refHostID); err != nil {
+		if err := compareNormalizedRowSub(path, i, mr.rowSub, rr.rowSub, mainHost, refHost, mainToRef); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func compareNormalizedRowSub(path string, idx int, mSub, rSub *nodeSubscriber, mainHostID, refHostID NodeID) error {
+type normalizedRowDepKind uint8
+
+const (
+	normDepShared normalizedRowDepKind = iota
+	normDepTheme
+	normDepLayoutDir
+	normDepDefaultEnv
+	normDepEnvScope
+	normDepThemeScope
+)
+
+type normalizedRowDepKey struct {
+	kind   normalizedRowDepKind
+	dep    depNode
+	nodeID NodeID
+	keyID  uint32
+}
+
+type normalizedRowDepVal struct {
+	version uint64
+	fresh   bool
+	perTree bool
+}
+
+func compareNormalizedRowSub(
+	path string,
+	idx int,
+	mSub, rSub *nodeSubscriber,
+	mainHost, refHost *RenderNode,
+	mainToRef map[NodeID]NodeID,
+) error {
 	if (mSub == nil) != (rSub == nil) {
 		return mismatchf("%s mountedRows[%d].rowSub presence main=%v ref=%v", path, idx, mSub != nil, rSub != nil)
 	}
 	if mSub == nil {
 		return nil
+	}
+	var mainHostID, refHostID NodeID
+	if mainHost != nil {
+		mainHostID = mainHost.id
+	}
+	if refHost != nil {
+		refHostID = refHost.id
 	}
 	if mSub.kind != subVirtualRow || rSub.kind != subVirtualRow {
 		return mismatchf("%s mountedRows[%d].rowSub kind main=%v ref=%v", path, idx, mSub.kind, rSub.kind)
@@ -2202,7 +2239,86 @@ func compareNormalizedRowSub(path string, idx int, mSub, rSub *nodeSubscriber, m
 	if mSub.state != rSub.state {
 		return mismatchf("%s mountedRows[%d].rowSub state main=%v ref=%v", path, idx, mSub.state, rSub.state)
 	}
+	if len(mSub.deps) != len(rSub.deps) {
+		return mismatchf("%s mountedRows[%d].rowSub deps len main=%d ref=%d", path, idx, len(mSub.deps), len(rSub.deps))
+	}
+	if len(mSub.deps) == 0 {
+		return nil
+	}
+	mDeps := buildNormalizedRowDeps(mSub, mainHost, mainToRef)
+	rDeps := buildNormalizedRowDeps(rSub, refHost, nil)
+	if len(mDeps) != len(rDeps) {
+		return mismatchf("%s mountedRows[%d].rowSub normalized deps len main=%d ref=%d", path, idx, len(mDeps), len(rDeps))
+	}
+	for k, mv := range mDeps {
+		rv, ok := rDeps[k]
+		if !ok {
+			return mismatchf("%s mountedRows[%d].rowSub dep missing in ref: kind=%d node=%d key=%d", path, idx, k.kind, k.nodeID, k.keyID)
+		}
+		if mv != rv {
+			return mismatchf("%s mountedRows[%d].rowSub dep version mismatch (kind=%d): main=%+v ref=%+v", path, idx, k.kind, mv, rv)
+		}
+	}
 	return nil
+}
+
+type perTreeDepEntry struct {
+	key    normalizedRowDepKey
+	curVer uint64
+}
+
+func collectPerTreeRowDeps(t *treeStore, host *RenderNode, idMap map[NodeID]NodeID) map[depNode]perTreeDepEntry {
+	out := make(map[depNode]perTreeDepEntry, 4)
+	if t != nil {
+		if t.themeDep != nil {
+			out[t.themeDep] = perTreeDepEntry{key: normalizedRowDepKey{kind: normDepTheme}, curVer: t.themeDep.version}
+		}
+		if t.layoutDirDep != nil {
+			out[t.layoutDirDep] = perTreeDepEntry{key: normalizedRowDepKey{kind: normDepLayoutDir}, curVer: t.layoutDirDep.version}
+		}
+		for keyID, dep := range t.defaultEnvDeps {
+			if dep != nil {
+				out[dep] = perTreeDepEntry{key: normalizedRowDepKey{kind: normDepDefaultEnv, keyID: keyID}, curVer: dep.version}
+			}
+		}
+	}
+	for cur := host; cur != nil; cur = cur.parentPtr {
+		if cur.cold == nil {
+			continue
+		}
+		nid := cur.id
+		if idMap != nil {
+			nid = idMap[cur.id]
+		}
+		if cur.cold.theme != nil && cur.cold.theme.dep != nil {
+			out[cur.cold.theme.dep] = perTreeDepEntry{
+				key:    normalizedRowDepKey{kind: normDepThemeScope, nodeID: nid},
+				curVer: cur.cold.theme.dep.version,
+			}
+		}
+		for _, entry := range cur.cold.envScopes {
+			if entry.scope != nil && entry.scope.dep != nil {
+				out[entry.scope.dep] = perTreeDepEntry{
+					key:    normalizedRowDepKey{kind: normDepEnvScope, nodeID: nid, keyID: entry.scope.keyID},
+					curVer: entry.scope.dep.version,
+				}
+			}
+		}
+	}
+	return out
+}
+
+func buildNormalizedRowDeps(sub *nodeSubscriber, host *RenderNode, idMap map[NodeID]NodeID) map[normalizedRowDepKey]normalizedRowDepVal {
+	perTree := collectPerTreeRowDeps(sub.tree, host, idMap)
+	out := make(map[normalizedRowDepKey]normalizedRowDepVal, len(sub.deps))
+	for _, rec := range sub.deps {
+		if pt, ok := perTree[rec.dep]; ok {
+			out[pt.key] = normalizedRowDepVal{fresh: rec.version == pt.curVer, perTree: true}
+			continue
+		}
+		out[normalizedRowDepKey{kind: normDepShared, dep: rec.dep}] = normalizedRowDepVal{version: rec.version}
+	}
+	return out
 }
 
 func compareScrollbarAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {

@@ -898,9 +898,9 @@ func computeVariableVirtualWindow(
 		remBudget := float64(vpMain) - max(0.0, -viewStart)
 		vis = dstIndices[:0]
 		vis = append(vis, first)
-		acc := firstRem
+		remBudget -= firstRem
 		cur := first
-		for acc < remBudget {
+		for remBudget > 0 {
 			next := idx.nextPositiveFrom(cur + 1)
 			if next >= idx.len() {
 				break
@@ -910,7 +910,7 @@ func computeVariableVirtualWindow(
 				break
 			}
 			vis = append(vis, next)
-			acc += float64(idx.itemExtent(next))
+			remBudget -= float64(idx.itemExtent(next))
 			cur = next
 		}
 	}
@@ -1013,8 +1013,65 @@ func computeVirtualWindow(
 	} else {
 		computeFixedVirtualWindow(&res, count, float64(sanitizeExtent(vc.itemExtent)), viewStart, total, vpMain, bottomRowBudget, atBottom, overscan)
 	}
+	filterFiniteVirtualWindow(&res, vc, idx, originMain, rtlHoriz)
 	evaluatePinnedTarget(&res, vc, idx, viewStart, vpMain, originMain, rtlHoriz, pinnedTargetIdx)
 	return res
+}
+
+func filterFiniteVirtualWindow(
+	res *virtualWindowResult,
+	vc *virtualScrollCold,
+	idx *blockedExtentIndex,
+	originMain float32,
+	rtlHoriz bool,
+) {
+	if !res.hasWindow {
+		return
+	}
+	if len(res.indices) > 0 {
+		out := res.indices[:0]
+		for _, rowIdx := range res.indices {
+			if isFiniteRowPlacement(originMain, itemOffset64(vc, idx, rowIdx), canonicalExtent(vc, idx, rowIdx), rtlHoriz) {
+				out = append(out, rowIdx)
+			}
+		}
+		if len(out) == 0 {
+			res.hasWindow = false
+			res.indices = out
+			res.winStart, res.winEnd, res.rawStart, res.rawEnd = 0, 0, 0, 0
+			res.sparse = false
+			return
+		}
+		res.indices = out
+		res.winStart = out[0]
+		res.winEnd = out[len(out)-1]
+		res.rawStart = max(res.rawStart, res.winStart)
+		res.rawEnd = min(res.rawEnd, res.winEnd)
+		if res.rawStart > res.rawEnd {
+			res.rawStart = res.winStart
+			res.rawEnd = res.winEnd
+		}
+		res.sparse = (res.winEnd - res.winStart + 1) != len(out)
+		return
+	}
+	ext := canonicalExtent(vc, nil, res.winStart)
+	for res.winStart <= res.winEnd && !isFiniteRowPlacement(originMain, itemOffset64(vc, nil, res.winStart), ext, rtlHoriz) {
+		res.winStart++
+	}
+	for res.winEnd >= res.winStart && !isFiniteRowPlacement(originMain, itemOffset64(vc, nil, res.winEnd), ext, rtlHoriz) {
+		res.winEnd--
+	}
+	if res.winStart > res.winEnd {
+		res.hasWindow = false
+		res.winStart, res.winEnd, res.rawStart, res.rawEnd = 0, 0, 0, 0
+		return
+	}
+	res.rawStart = max(res.rawStart, res.winStart)
+	res.rawEnd = min(res.rawEnd, res.winEnd)
+	if res.rawStart > res.rawEnd {
+		res.rawStart = res.winStart
+		res.rawEnd = res.winEnd
+	}
 }
 
 // computeVirtualScrollToIndexOffset64 computes the minimal logical scroll offset
@@ -1059,7 +1116,39 @@ func computeVirtualScrollToIndexOffset64(
 	if math.IsNaN(target) || math.IsInf(target, 0) || target > math.MaxFloat32 {
 		return 0, false, false
 	}
+	if isZeroExtent {
+		target = nudgeZeroExtentTargetIntoViewport32(target, pos, maxLogical, vpMain, padMainStart)
+	}
 	return target, isZeroExtent, true
+}
+
+func nudgeZeroExtentTargetIntoViewport32(target, pos, maxLogical float64, vpMain, padMainStart float32) float64 {
+	t32 := float32(target)
+	if !isFiniteFloat32(t32) {
+		return target
+	}
+	rel := pos - (float64(t32) - float64(padMainStart))
+	if rel >= 0 && rel <= float64(vpMain) {
+		return target
+	}
+	var cand float32
+	if rel < 0 {
+		cand = math.Nextafter32(t32, float32(math.Inf(-1)))
+	} else {
+		cand = math.Nextafter32(t32, float32(math.Inf(1)))
+	}
+	if !isFiniteFloat32(cand) {
+		return target
+	}
+	c64 := float64(cand)
+	if c64 < 0 || c64 > maxLogical {
+		return target
+	}
+	candRel := pos - (c64 - float64(padMainStart))
+	if candRel >= 0 && candRel <= float64(vpMain) {
+		return c64
+	}
+	return target
 }
 
 func computePositiveExtentRevealLogical(pos, ext, viewStart, viewEnd, vpMain, padMainStart, logicalOffset float64) float64 {

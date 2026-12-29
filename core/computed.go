@@ -577,14 +577,22 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 	}
 	checkNotDisposing(c.core.ownerApp, "Computed.Get")
 	if expired && vrc == nil {
-		vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
-		defer vrc.releaseUnboundGuard()
+		if reused := resolveExpiredReadOnlyVRC(app, c.core.ownerApp, c.core.deps, "Computed.Get"); reused != nil {
+			vrc = reused
+		} else {
+			vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
+			defer vrc.releaseUnboundGuard()
+		}
 	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
 		checkNotDisposing(nodeApp, "Computed.Get")
 		vrc.observeUnboundApp(nodeApp, "Computed.Get")
-		return c.getReadOnly(vrc)
+		val := c.getReadOnly(vrc)
+		if rec := verifyShadowRecorder(rc); rec != nil {
+			rec.recordWithVersion(&c.core, c.core.depPeekVersionReadOnly(vrc))
+		}
+		return val
 	}
 	checkWritableComputedContext(rc, "Computed.Get")
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {

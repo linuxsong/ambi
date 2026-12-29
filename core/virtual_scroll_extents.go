@@ -285,10 +285,15 @@ func (b *blockedExtentIndex) firstPositiveAtWithRemain(y float64) (int, float64)
 		}
 	}
 	next := b.nextPositiveFrom(end)
-	if next >= count {
-		return count, 0
+	for next < count {
+		ext := float64(b.extents[next])
+		if rem < ext {
+			return next, ext - rem
+		}
+		rem -= ext
+		next = b.nextPositiveFrom(next + 1)
 	}
-	return next, float64(b.extents[next])
+	return count, 0
 }
 
 func (b *blockedExtentIndex) firstPositiveAt(y float64) int {
@@ -303,15 +308,15 @@ func (b *blockedExtentIndex) tailWindowFromEnd(budget float64, maxRows int, dst 
 	if budget <= 0 || maxRows <= 0 || len(b.extents) == 0 {
 		return out, false
 	}
-	var acc float64
+	remBudget := budget
 	cur := b.prevPositiveFrom(len(b.extents) - 1)
-	for cur >= 0 && acc < budget {
+	for cur >= 0 && remBudget > 0 {
 		if len(out) >= maxRows {
 			slices.Reverse(out)
 			return out, true
 		}
 		out = append(out, cur)
-		acc += float64(b.extents[cur])
+		remBudget -= float64(b.extents[cur])
 		cur = b.prevPositiveFrom(cur - 1)
 	}
 	slices.Reverse(out)

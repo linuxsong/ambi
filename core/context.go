@@ -1271,7 +1271,10 @@ func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
 }
 
 func (cx *Cx) recordRead(dep depNode) {
-	if cx == nil || cx.isExpired() || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	cx.readTarget.record(dep)
@@ -1290,7 +1293,10 @@ func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
 }
 
 func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
-	if cx == nil || cx.isExpired() || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	dep := cx.defaultEnvDeps[keyID]
@@ -1624,7 +1630,7 @@ func (v *verifyReadContext) attachUnboundGuard(target *App) {
 	v.guardApp = target
 	v.activeAppTok = pushActiveUIApp(target)
 	target.computedDepth++
-	if target.verifyCtx != v {
+	if target.verifyCtx == nil {
 		v.prevVRC = target.verifyCtx
 		target.verifyCtx = v
 		v.pushedVerify = true
@@ -1653,6 +1659,7 @@ func (v *verifyReadContext) releaseUnboundGuard() {
 	if target.computedDepth > 0 {
 		target.computedDepth--
 	}
+	target.flushPendingImageUpdatesIfWritable()
 }
 
 func (v *verifyReadContext) observeUnboundApp(target *App, op string) {
@@ -1663,10 +1670,40 @@ func (v *verifyReadContext) observeUnboundApp(target *App, op string) {
 	checkNotDisposing(target, op)
 	if v.app == nil {
 		v.app = target
+		if active := target.verifyCtx; active != nil && active != v {
+			v.adoptActiveVerifyCtx(active)
+		}
 		v.attachUnboundGuard(target)
 		return
 	}
 	checkOwnerMatch(target, v.app, op)
+}
+
+func (v *verifyReadContext) adoptActiveVerifyCtx(active *verifyReadContext) {
+	if v.env == nil {
+		v.env = active.env
+	}
+	if v.now.IsZero() {
+		v.now = active.now
+	}
+	if v.propsOverrides == nil {
+		v.propsOverrides = active.propsOverrides
+	}
+	if len(active.checks) == 0 {
+		return
+	}
+	if v.checks == nil {
+		v.checks = make(map[depNode]any, len(active.checks))
+	}
+	for dep, cached := range active.checks {
+		if cur, exists := v.checks[dep]; exists {
+			if cur == verifyInProgressSentinel && cached == verifyInProgressSentinel {
+				panic("core: cycle detected in Computed evaluation")
+			}
+			continue
+		}
+		v.checks[dep] = cached
+	}
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}
@@ -1694,10 +1731,11 @@ func (v *verifyReadContext) stillMoving() {}
 
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
-	reads       []depRecord
-	index       map[depNode]int
-	readScope   bool
-	stillMoving bool
+	reads        []depRecord
+	index        map[depNode]int
+	readScope    bool
+	stillMoving  bool
+	verifyShadow bool
 }
 
 type depRecord struct {
@@ -1711,12 +1749,19 @@ func (r *readRecorder) record(dep depNode) {
 	if dep == nil {
 		return
 	}
+	r.recordWithVersion(dep, dep.depVersion())
+}
+
+func (r *readRecorder) recordWithVersion(dep depNode, version uint64) {
+	if dep == nil {
+		return
+	}
 	if r.index != nil {
 		if _, ok := r.index[dep]; ok {
 			return
 		}
 		r.index[dep] = len(r.reads)
-		r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+		r.reads = append(r.reads, depRecord{dep: dep, version: version})
 		return
 	}
 	for i := range r.reads {
@@ -1731,7 +1776,30 @@ func (r *readRecorder) record(dep depNode) {
 		}
 		r.index[dep] = len(r.reads)
 	}
-	r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+	r.reads = append(r.reads, depRecord{dep: dep, version: version})
+}
+
+func verifyShadowRecorder(rc ReadContext) *readRecorder {
+	var cx *Cx
+	switch ctx := rc.(type) {
+	case *Cx:
+		cx = ctx
+	case *VirtualScrollContext:
+		if ctx != nil && ctx.live() {
+			cx = ctx.cx
+		}
+	}
+	if cx == nil || cx.isExpired() || cx.readTarget == nil || !cx.readTarget.verifyShadow {
+		return nil
+	}
+	return cx.readTarget
+}
+
+func resolveExpiredReadOnlyVRC(app, ownerApp *App, deps []depRecord, op string) *verifyReadContext {
+	if nodeApp := checkGraphOwner(ownerApp, deps, app, op); nodeApp != nil && nodeApp.isVerifyReadOnly() {
+		return nodeApp.verifyCtxForReadOnly()
+	}
+	return nil
 }
 
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
@@ -1932,6 +2000,9 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 	if vrc != nil {
 		resolved := checkGraphOwner(owner, nil, app, op)
 		vrc.observeUnboundApp(resolved, op)
+		if rec := verifyShadowRecorder(rc); rec != nil {
+			rec.recordWithVersion(dep, dep.depPeekVersionReadOnly(vrc))
+		}
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -1980,10 +2051,16 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return nil, nil, false, true, false
 		}
 		if ctx.isExpired() {
-			return ctx.effectiveApp(), nil, false, false, true
+			effApp := ctx.effectiveApp()
+			if effApp != nil && effApp.isVerifyReadOnly() {
+				vrc := effApp.verifyCtxForReadOnly()
+				return effApp, vrc, false, false, true
+			}
+			return effApp, nil, false, false, true
 		}
 		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false, false
+			vrc := ctx.app.verifyCtxForReadOnly()
+			return ctx.app, vrc, false, false, false
 		}
 		return ctx.app, nil, true, false, false
 	case *VirtualScrollContext:
@@ -1991,10 +2068,15 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return nil, nil, false, true, false
 		}
 		if !ctx.live() {
+			if ctx.app != nil && ctx.app.isVerifyReadOnly() {
+				vrc := ctx.app.verifyCtxForReadOnly()
+				return ctx.app, vrc, false, false, true
+			}
 			return ctx.app, nil, false, false, true
 		}
 		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false, false
+			vrc := ctx.app.verifyCtxForReadOnly()
+			return ctx.app, vrc, false, false, false
 		}
 		return ctx.app, nil, true, false, false
 	case *paintReadCtx:

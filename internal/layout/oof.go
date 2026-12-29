@@ -571,6 +571,9 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		},
 	}
 	t.setUnroundedLayout(candidate.node, l)
+	if childStyle.Display == DisplayNone {
+		physBorder = Rect[int32]{}
+	}
 	t.setPhysBorder(candidate.node, physBorder)
 	return l
 }

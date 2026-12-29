@@ -116,6 +116,9 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 		border:                 border,
 		margin:                 margin,
 	})
+	if style.Display == DisplayNone {
+		physBorder = Rect[int32]{}
+	}
 	t.setPhysBorder(root, physBorder)
 }
 
@@ -173,8 +176,10 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY float32, cum
 		newPhys := PhysRect{
 			X0: roundPhysCoord(nodeX64, scale64),
 			Y0: roundPhysCoord(nodeY64, scale64),
-			X1: roundPhysCoord(nodeX64+float64(n.unrounded.size.Width), scale64),
-			Y1: roundPhysCoord(nodeY64+float64(n.unrounded.size.Height), scale64),
+			// Match the solver's float32(loc+size) for sibling end edges while
+			// preserving float64 cumulative origins across tree depth.
+			X1: roundPhysCoord(cumulativeX64+float64(n.unrounded.location.X+n.unrounded.size.Width), scale64),
+			Y1: roundPhysCoord(cumulativeY64+float64(n.unrounded.location.Y+n.unrounded.size.Height), scale64),
 		}
 		t.physRects[id] = newPhys
 		n.roundOrigin = origin

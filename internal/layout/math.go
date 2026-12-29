@@ -477,7 +477,10 @@ func resolveRectOrZero(r Rect[Dimension], ctx optF32) Rect[float32] {
 // width so callers never suffer float32 round-trip truncation at non-power-of-two
 // scales.
 func quantizeBorderWidth(w, scale float32) (float32, int32) {
-	if w <= 0 {
+	if !(w > 0) {
+		if math.IsNaN(float64(w)) {
+			return 0, 0
+		}
 		return w, 0
 	}
 	s := float64(scale)
@@ -516,6 +519,9 @@ func resolveBorder(r Rect[Dimension], ctx optF32, scale float32) (Rect[float32],
 // nearest integer physical pixel, rounding halves toward +inf to match roundf.
 func roundPhysCoord(v, scale float64) int32 {
 	r := math.Floor(v*scale + 0.5)
+	if math.IsNaN(r) {
+		return 0
+	}
 	if r < math.MinInt32 {
 		return math.MinInt32
 	}

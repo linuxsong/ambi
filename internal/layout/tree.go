@@ -110,6 +110,11 @@ type Options struct {
 	RoundingOrigin Point[float32]
 }
 
+type physBorderUndoEntry struct {
+	id   NodeID
+	prev Rect[int32]
+}
+
 // PhysRect holds a node's snapped viewport-relative border-box edges in
 // integer physical pixels.
 type PhysRect struct {
@@ -367,6 +372,9 @@ type Tree struct {
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
 	physBorders []Rect[int32]
+	// physBorderUndo records modified physBorders entries for the current
+	// Compute so a panic rolls them back in O(dirty) without copying the table.
+	physBorderUndo []physBorderUndoEntry
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -444,6 +452,7 @@ func (t *Tree) Reset() {
 	t.activeRoundingScale = 0
 	t.physRects = t.physRects[:0]
 	t.physBorders = t.physBorders[:0]
+	t.physBorderUndo = t.physBorderUndo[:0]
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -599,6 +608,14 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	t.clearNodeErr(id, false, false, true)
 	t.markPending(id)
 	t.markChanged(id)
+	// Reparenting across roots may cross RoundingScale boundaries (Q5=A), so
+	// drop cached answers computed under the source root before detaching.
+	newTop := t.topRoot(id)
+	for _, c := range children {
+		if t.topRoot(c) != newTop {
+			t.clearSubtreeCaches(c)
+		}
+	}
 	for _, c := range n.children {
 		t.clearParent(c)
 	}
@@ -1069,6 +1086,12 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale < 0 {
 		return errors.New("layout: RoundingScale must be finite and non-negative")
 	}
+	if opts.RoundingScale > 0 && math.IsInf(float64(float32(1.0/scale)), 0) {
+		return errors.New("layout: RoundingScale is too small to invert in float32")
+	}
+	if !isFinite(opts.RoundingOrigin.X) || !isFinite(opts.RoundingOrigin.Y) {
+		return errors.New("layout: RoundingOrigin must be finite")
+	}
 	if t.hasNodeErrUnderRoot(root) {
 		return t.subtreeErr(root)
 	}
@@ -1081,6 +1104,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	}
 
 	t.activeRoundingScale = opts.RoundingScale
+	t.physBorderUndo = t.physBorderUndo[:0]
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
@@ -1092,8 +1116,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.roundAll = false
 		t.activeRoundingScale = 0
 		if completed {
+			t.physBorderUndo = t.physBorderUndo[:0]
 			return
 		}
+		for _, u := range slices.Backward(t.physBorderUndo) {
+			if int(u.id) < len(t.physBorders) {
+				t.physBorders[u.id] = u.prev
+			}
+		}
+		t.physBorderUndo = t.physBorderUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1239,6 +1270,13 @@ func (t *Tree) setPhysBorder(id NodeID, border Rect[int32]) {
 	}
 	if int(id) >= len(t.physBorders) {
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+	}
+	prev := t.physBorders[id]
+	if prev == border {
+		return
+	}
+	if !t.checkActive() {
+		t.physBorderUndo = append(t.physBorderUndo, physBorderUndoEntry{id: id, prev: prev})
 	}
 	t.physBorders[id] = border
 }

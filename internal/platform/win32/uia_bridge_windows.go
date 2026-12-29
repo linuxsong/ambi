@@ -77,9 +77,13 @@ func (p *plat) anyWindowInFrame() bool {
 	return false
 }
 
+func (w *window) axInactive() bool {
+	return w == nil || w.closed || w.ax == nil
+}
+
 func (p *plat) hasPendingUIAEvents() bool {
 	for _, w := range p.order {
-		if w == nil || w.closed || w.ax == nil {
+		if w.axInactive() {
 			continue
 		}
 		if b, ok := w.ax.adapter.(*uiaBridge); ok && b.hasEvents() {
@@ -580,7 +584,7 @@ func (b *uiaBridge) activeRootSource() *platform.AXNode {
 }
 
 func (w *window) notifyUIAWebHostsChanged() {
-	if w == nil || w.closed || w.ax == nil {
+	if w.axInactive() {
 		return
 	}
 	b, ok := w.ax.adapter.(*uiaBridge)
@@ -592,13 +596,22 @@ func (w *window) notifyUIAWebHostsChanged() {
 		return
 	}
 	rootSrc := b.activeRootSource()
-	if !uiaTreeHasWebView(rootSrc) {
-		return
-	}
 	if !uiaWebViewNeedsResync(rootSrc, b.tree.nodes, b.liveWebHostIDSet()) {
 		return
 	}
 	b.setRootWithSeq(rootSrc, b.stagedSeq)
+	w.scheduleAccessibilityFlush()
+}
+
+func (w *window) syncUIAFocusState() {
+	if w.axInactive() {
+		return
+	}
+	b, ok := w.ax.adapter.(*uiaBridge)
+	if !ok || !b.Publishes() {
+		return
+	}
+	b.focusDirty = true
 	w.scheduleAccessibilityFlush()
 }
 
@@ -647,17 +660,22 @@ func (b *uiaBridge) Update() {
 	if b.state == uiaBridgeActive && !promoted && b.winState.dirty {
 		b.flushWindowStateEvents()
 	}
-	if b.state == uiaBridgeActive && b.effectiveFocused() {
-		target := b.tree.focusTarget()
-		if target != nil && target.runtimeID != b.lastNotifiedFocusRID {
+	if b.state == uiaBridgeActive {
+		if b.effectiveFocused() {
+			target := b.tree.focusTarget()
+			if target != nil && target.runtimeID != b.lastNotifiedFocusRID {
+				b.dropQueuedFocusEvents()
+				b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
+					kind:            uiaEventAutomation,
+					eventID:         uiaEventIDFocusChanged,
+					sender:          target,
+					senderRuntimeID: target.runtimeID,
+				})
+				b.lastNotifiedFocusRID = target.runtimeID
+			}
+		} else {
+			b.lastNotifiedFocusRID = -1
 			b.dropQueuedFocusEvents()
-			b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
-				kind:            uiaEventAutomation,
-				eventID:         uiaEventIDFocusChanged,
-				sender:          target,
-				senderRuntimeID: target.runtimeID,
-			})
-			b.lastNotifiedFocusRID = target.runtimeID
 		}
 	}
 	b.focusDirty = false
@@ -766,7 +784,11 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 			continue
 		}
 		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
-			if !b.effectiveFocused() || ev.sender != b.tree.focusTarget() {
+			if !b.effectiveFocused() {
+				b.lastNotifiedFocusRID = -1
+				continue
+			}
+			if ev.sender != b.tree.focusTarget() {
 				continue
 			}
 		}

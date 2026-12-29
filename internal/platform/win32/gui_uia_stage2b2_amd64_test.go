@@ -192,15 +192,17 @@ func TestWin32UIANativeStage2B2RealWebView2EmbeddingDedupE2E(t *testing.T) {
 			})
 			<-done
 		}
-		waitFlushed := func() {
-			_ = waitHostCond("wmAmbiAX flush", func() bool {
+		waitFlushed := func() error {
+			return waitHostCond("wmAmbiAX flush", func() bool {
 				b := mainWin.ax.adapter.(*uiaBridge)
 				return !b.Pending() && !mainWin.ax.rootChanged && !mainWin.ax.updateNeeded && !p.axFlushPosted
 			})
 		}
 		switch tag {
 		case "FLUSH_LIVE":
-			waitFlushed()
+			if err := waitFlushed(); err != nil {
+				reply = "ERR:" + err.Error() + "\n"
+			}
 		case "TEST_FOCUS":
 			postSync(func() {
 				h := mainWin.webHosts["wv"]
@@ -226,12 +228,16 @@ func TestWin32UIANativeStage2B2RealWebView2EmbeddingDedupE2E(t *testing.T) {
 				s.Mode = platform.HostHidden
 				mainWin.SyncHosts([]platform.HostSpec{s})
 			})
-			waitFlushed()
+			if err := waitFlushed(); err != nil {
+				reply = "ERR:" + err.Error() + "\n"
+			}
 		case "SHOW":
 			postSync(func() {
 				mainWin.SyncHosts([]platform.HostSpec{liveSpec})
 			})
-			waitFlushed()
+			if err := waitFlushed(); err != nil {
+				reply = "ERR:" + err.Error() + "\n"
+			}
 		case "SNAPSHOT":
 			snapSpec := liveSpec
 			snapSpec.Mode = platform.HostSnapshot
@@ -250,7 +256,9 @@ func TestWin32UIANativeStage2B2RealWebView2EmbeddingDedupE2E(t *testing.T) {
 						end(true)
 					}
 				})
-				waitFlushed()
+				if err := waitFlushed(); err != nil {
+					reply = "ERR:" + err.Error() + "\n"
+				}
 			}
 		case "CLOSE_HOST":
 			postSync(func() {
@@ -258,7 +266,11 @@ func TestWin32UIANativeStage2B2RealWebView2EmbeddingDedupE2E(t *testing.T) {
 					reply = "ERR:" + err.Error() + "\n"
 				}
 			})
-			waitFlushed()
+			if reply == "OK\n" {
+				if err := waitFlushed(); err != nil {
+					reply = "ERR:" + err.Error() + "\n"
+				}
+			}
 		case "RESTART_HOST":
 			postSync(func() {
 				mainWin.SyncHosts([]platform.HostSpec{liveSpec})
@@ -276,8 +288,9 @@ func TestWin32UIANativeStage2B2RealWebView2EmbeddingDedupE2E(t *testing.T) {
 				return false
 			}); err != nil {
 				reply = "ERR:" + err.Error() + "\n"
+			} else if err := waitFlushed(); err != nil {
+				reply = "ERR:" + err.Error() + "\n"
 			} else {
-				waitFlushed()
 				reply = fmt.Sprintf("OK:%d\n", newC)
 			}
 		}

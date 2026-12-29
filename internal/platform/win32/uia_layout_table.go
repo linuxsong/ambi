@@ -274,32 +274,38 @@ type uiaWebHostSnapshot struct {
 }
 
 // uiaPointInRoundedRect reports whether physical pixel (px, py) lies inside
-// half-open rect r with corner radius clamped like Win32 CreateRoundRectRgn.
+// half-open rect r with corner diameter clamped like Win32 CreateRoundRectRgn.
+// Doubled integer coordinates match odd-diameter half-pixel centers exactly.
 func uiaPointInRoundedRect(r rect, radius, px, py int32) bool {
 	if r.empty() || px < r.left || px >= r.right || py < r.top || py >= r.bottom {
 		return false
 	}
-	rad := min(radius, r.width()/2, r.height()/2)
-	if rad <= 0 {
+	w := int64(r.right) - int64(r.left)
+	h := int64(r.bottom) - int64(r.top)
+	diam := min(int64(radius)*2, w, h)
+	if diam <= 0 {
 		return true
 	}
-	var cx, cy int32
+	left2, right2 := int64(r.left)*2, int64(r.right)*2
+	top2, bottom2 := int64(r.top)*2, int64(r.bottom)*2
+	px2, py2 := int64(px)*2+1, int64(py)*2+1
+	var cx2, cy2 int64
 	switch {
-	case px < r.left+rad && py < r.top+rad:
-		cx, cy = r.left+rad, r.top+rad
-	case px >= r.right-rad && py < r.top+rad:
-		cx, cy = r.right-rad, r.top+rad
-	case px < r.left+rad && py >= r.bottom-rad:
-		cx, cy = r.left+rad, r.bottom-rad
-	case px >= r.right-rad && py >= r.bottom-rad:
-		cx, cy = r.right-rad, r.bottom-rad
+	case px2 < left2+diam && py2 < top2+diam:
+		cx2, cy2 = left2+diam, top2+diam
+	case px2 > right2-diam && py2 < top2+diam:
+		cx2, cy2 = right2-diam, top2+diam
+	case px2 < left2+diam && py2 > bottom2-diam:
+		cx2, cy2 = left2+diam, bottom2-diam
+	case px2 > right2-diam && py2 > bottom2-diam:
+		cx2, cy2 = right2-diam, bottom2-diam
 	default:
 		return true
 	}
-	dx := (float64(px) + 0.5) - float64(cx)
-	dy := (float64(py) + 0.5) - float64(cy)
-	rf := float64(rad)
-	return dx*dx+dy*dy <= rf*rf
+	dx2 := float64(px2 - cx2)
+	dy2 := float64(py2 - cy2)
+	df := float64(diam)
+	return dx2*dx2+dy2*dy2 <= df*df
 }
 
 // uiaPointCoveredByWebHost reports whether client physical pixel (px, py) hits

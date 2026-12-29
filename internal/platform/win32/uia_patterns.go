@@ -600,6 +600,9 @@ func uiaFindUniqueNodeByID(root *platform.AXNode, id string) *platform.AXNode {
 				match = n
 			}
 		}
+		if n.Role == "webview" {
+			return
+		}
 		for _, c := range n.Children {
 			walk(c, depth+1)
 		}

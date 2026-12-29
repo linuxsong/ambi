@@ -1085,9 +1085,6 @@ func TestUIAWebViewRulesAndResync(t *testing.T) {
 	}
 	root := makeRoot(true)
 	tree := newUIATree()
-	if !uiaTreeHasWebView(root) || uiaTreeHasWebView(nil) || uiaTreeHasWebView(&platform.AXNode{ID: "win", Role: "window"}) {
-		t.Fatal("uiaTreeHasWebView mismatch")
-	}
 
 	// Start with no live host: wv1 is a leaf Pane and outer "btn" remains unique.
 	tree.applyWithWebHosts(root, 600, 400, nil, false, true)

@@ -209,6 +209,7 @@ func (w *window) borrowWebFocusForMenu() {
 		// Another menu started before async MoveFocus finished restoring
 		// WebView focus; stay borrowed so GotFocus keeps focus off WebView2.
 		w.webMenuFocus = menuWebFocusBorrowed
+		w.syncUIAFocusState()
 	}
 	w.releaseWebCaptureForMenu()
 	if w.closed {
@@ -219,6 +220,7 @@ func (w *window) borrowWebFocusForMenu() {
 		return
 	}
 	w.webMenuFocus = menuWebFocusBorrowed
+	w.syncUIAFocusState()
 	call(procWebSetFocus, w.hwnd)
 	if w.closed {
 		w.webMenuFocus = menuWebFocusIdle
@@ -226,6 +228,7 @@ func (w *window) borrowWebFocusForMenu() {
 }
 
 func (w *window) finishWebMenuFocus() {
+	defer w.syncUIAFocusState()
 	for _, h := range w.webHosts {
 		h.webAltTap = false
 	}
@@ -285,6 +288,7 @@ func (h *webHost) gotWebFocus() {
 	}
 	if h.w.webMenuFocus == menuWebFocusRestoring && h.w.webFocused == h {
 		h.w.webMenuFocus = menuWebFocusIdle
+		h.w.syncUIAFocusState()
 		return
 	}
 	if !h.placement.interactive || h.w.webFocused == h {
@@ -297,6 +301,7 @@ func (h *webHost) gotWebFocus() {
 		old.clearWebFocus(0)
 	}
 	h.w.webFocused = h
+	h.w.syncUIAFocusState()
 	h.w.p.Post(func() {
 		if h.live() && h.session.eventAction(webEventFallbackOnInactive) == webEventDeliver && h.w.webFocused == h {
 			h.w.focusChanged(true)
@@ -329,6 +334,7 @@ func (h *webHost) clearWebFocus(delta int) {
 			h.w.webMenuFocus = menuWebFocusIdle
 		}
 		h.w.webFocused = nil
+		h.w.syncUIAFocusState()
 		h.webAltTap = false
 		h.postFocusOut(delta)
 		if restoring {

@@ -499,6 +499,25 @@ func TestUIAWebHostCutoutHitTesting(t *testing.T) {
 	if !uiaPointInRoundedRect(rect{left: 0, top: 0, right: 20, bottom: 20}, 99, 10, 10) {
 		t.Fatal("clamped rounded circle should include center (10,10)")
 	}
+	// Odd-diameter 15x15 hole (diameter=15, half-pixel center at 7.5,7.5).
+	odd := rect{left: 0, top: 0, right: 15, bottom: 15}
+	for _, tc := range []struct {
+		name string
+		x, y int32
+		want bool
+	}{
+		{"odd-corner-out", 0, 0, false},
+		{"odd-near-arc-out", 1, 2, false},
+		{"odd-left-mid-in", 0, 7, true},
+		{"odd-top-mid-in", 7, 0, true},
+		{"odd-right-mid-in", 14, 7, true},
+		{"odd-bottom-mid-in", 7, 14, true},
+		{"odd-center-in", 7, 7, true},
+	} {
+		if got := uiaPointInRoundedRect(odd, 10, tc.x, tc.y); got != tc.want {
+			t.Errorf("%s (%d,%d) = %v, want %v", tc.name, tc.x, tc.y, got, tc.want)
+		}
+	}
 
 	hidden := uiaWebHostSnapshot{id: "h", visible: false, boundsPx: rect{0, 0, 300, 300}}
 	empty := uiaWebHostSnapshot{id: "e", visible: true}

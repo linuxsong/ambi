@@ -1042,6 +1042,32 @@ func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
 	if ctx := uiaPendingTargetContext(sibRoot, sibRoot); !ctx.found || !ctx.targetIsFocus {
 		t.Fatalf("webview child stole focus in pending context: %+v", ctx)
 	}
+
+	// P1-1: uiaFindUniqueNodeByID and uiaResolvePendingSource prune webview children
+	// so hidden child IDs never collide with outer nodes or ActiveDescendantID.
+	outerBtn := &platform.AXNode{ID: "dup-btn", Role: "button", Label: "Outer", Actions: []string{"press"}, Checked: -1}
+	wvNode := &platform.AXNode{
+		ID: "wv-id", Role: "webview", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dup-btn", Role: "button", Label: "HiddenInner", Checked: -1},
+		},
+	}
+	wvCollideRoot := &platform.AXNode{
+		ID: "win", Role: "window", Focused: true, ActiveDescendantID: "dup-btn", Checked: -1,
+		Children: []*platform.AXNode{outerBtn, wvNode},
+	}
+	if got := uiaFindUniqueNodeByID(wvCollideRoot, "dup-btn"); got != outerBtn {
+		t.Fatalf("uiaFindUniqueNodeByID(dup-btn) = %v, want outerBtn", got)
+	}
+	if got := uiaFindUniqueNodeByID(wvCollideRoot, "wv-id"); got != wvNode {
+		t.Fatalf("uiaFindUniqueNodeByID(wv-id) = %v, want wvNode", got)
+	}
+	if got, ok := uiaResolvePendingSource("dup-btn", outerBtn, outerBtn, true, wvCollideRoot, false, nil); !ok || got != outerBtn {
+		t.Fatalf("uiaResolvePendingSource(dup-btn) = (%v, %v), want (outerBtn, true)", got, ok)
+	}
+	if ctx := uiaPendingTargetContext(wvCollideRoot, outerBtn); !ctx.found || !ctx.targetIsFocus {
+		t.Fatalf("ActiveDescendantID polluted by webview child: %+v", ctx)
+	}
 }
 
 func TestUIAPatternPlannerPrecedenceCombos(t *testing.T) {

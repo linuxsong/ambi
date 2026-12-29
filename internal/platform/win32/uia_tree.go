@@ -1677,32 +1677,6 @@ func (t *uiaTree) clearSubtree() (retired []*uiaNodeRecord, events []uiaQueuedEv
 	return retired, events
 }
 
-// uiaTreeHasWebView reports whether root contains any reachable webview node
-// without descending into webview children.
-func uiaTreeHasWebView(root *platform.AXNode) bool {
-	if root == nil {
-		return false
-	}
-	seen := make(map[*platform.AXNode]bool)
-	var walk func(n *platform.AXNode, depth int) bool
-	walk = func(n *platform.AXNode, depth int) bool {
-		if uiaSkipNodeWalk(n, depth, seen) {
-			return false
-		}
-		seen[n] = true
-		if n.Role == "webview" {
-			return true
-		}
-		for _, c := range n.Children {
-			if walk(c, depth+1) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(root, 0)
-}
-
 func uiaHasLiveRecordForSource(nodes map[uiaNodeKey]*uiaNodeRecord, src *platform.AXNode) bool {
 	for _, rec := range nodes {
 		if rec != nil && !rec.retired && rec.source == src {

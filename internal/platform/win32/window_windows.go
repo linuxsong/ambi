@@ -1457,6 +1457,7 @@ func (w *window) Activate() {
 			restorePhase()
 			return
 		}
+		w.notifyUIAWebHostsChanged()
 	}
 	if call(procIsIconic, w.hwnd) != 0 {
 		call(procShowWindow, w.hwnd, swRestore)
@@ -1534,6 +1535,7 @@ func (w *window) Hide() {
 	}
 	w.hidden = true
 	w.clearAccessibilityAnnouncements()
+	w.notifyUIAWebHostsChanged()
 	if initializing && w.geomPhase == win32PhaseInitializing {
 		w.geomPhase = win32PhaseIdle
 	}

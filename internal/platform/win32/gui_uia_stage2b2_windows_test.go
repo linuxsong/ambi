@@ -278,6 +278,7 @@ func TestWin32UIANativeStage2B2FullFailureHRESULTMatrixDirectCOM(t *testing.T) {
 	// L0: E_POINTER on QueryInterface and slot methods with null out pointers.
 	var dummyPtr uintptr
 	var dummyI32 int32
+	assertHR("QI(this=0)", uint32(uiaNodeQI(0, 0, uintptr(unsafe.Pointer(&iidIUnknown)), uintptr(unsafe.Pointer(&dummyPtr)))), uiaEPointer)
 	assertHR("QI(nil,out)", uiaSlotCOM(rootBase, uiaSlotSimple).call(0, 0, uintptr(unsafe.Pointer(&dummyPtr))), uiaEPointer)
 	assertHR("QI(iid,nil)", uiaSlotCOM(rootBase, uiaSlotSimple).call(0, uintptr(unsafe.Pointer(&iidIUnknown)), 0), uiaEPointer)
 	assertHR("QI(placeholder10)", uiaSlotCOM(rootBase, uiaSlotSimple).call(0, uintptr(unsafe.Pointer(&iidUIAScrollProvider)), uintptr(unsafe.Pointer(&dummyPtr))), uiaENoInterface)
@@ -318,11 +319,19 @@ func TestWin32UIANativeStage2B2FullFailureHRESULTMatrixDirectCOM(t *testing.T) {
 	valRO := ensure("val-ro")
 	valSec := ensure("val-sec")
 	valCBRO := ensure("val-cb-ro")
-	huge := make([]uint16, uiaDefaultMaxLPCWSTRUnits+1)
+	huge := make([]uint16, uiaDefaultMaxLPCWSTRUnits)
 	for i := range huge {
 		huge[i] = 'a'
 	}
 	assertHR("Value.SetValue(overMax)", uiaSlotCOM(valDisRO, uiaSlotValue).call(3, uintptr(unsafe.Pointer(&huge[0]))), uiaEInvalidArg)
+	// Exactly maxUnits with NUL at the last unit succeeds with full payload.
+	huge[uiaDefaultMaxLPCWSTRUnits-1] = 0
+	assertHR("Value.SetValue(exactMax)", uiaSlotCOM(valOK, uiaSlotValue).call(3, uintptr(unsafe.Pointer(&huge[0]))), 0)
+	p.runPosted()
+	if got := len(vh.setCalls); got != 1 || len(vh.setCalls[0]) != len("val-ok=")+uiaDefaultMaxLPCWSTRUnits-1 {
+		t.Fatalf("exactMax SetValue call len mismatch: calls=%d payloadLen=%d", got, len(vh.setCalls[0]))
+	}
+	vh.setCalls = nil
 	runtime.KeepAlive(huge)
 
 	// F4: NULL LPCWSTR normalizes to "" and succeeds on writable field.
@@ -372,7 +381,8 @@ func TestWin32UIANativeStage2B2FullFailureHRESULTMatrixDirectCOM(t *testing.T) {
 	assertHR("Range.SetValue(NaN)", uiaCallRangeSetFloatDirect(rngDis, math.NaN()), uiaEInvalidArg)
 	assertHR("Range.SetValue(+Inf)", uiaCallRangeSetFloatDirect(rngDis, math.Inf(1)), uiaEInvalidArg)
 	assertHR("Range.SetValue(-Inf)", uiaCallRangeSetFloatDirect(rngDis, math.Inf(-1)), uiaEInvalidArg)
-	assertHR("Range.SetValue(OOB)", uiaCallRangeSetFloatDirect(rngDis, 101), uiaEInvalidArg)
+	assertHR("Range.SetValue(OOB high)", uiaCallRangeSetFloatDirect(rngDis, 101), uiaEInvalidArg)
+	assertHR("Range.SetValue(OOB low)", uiaCallRangeSetFloatDirect(rngDis, -1), uiaEInvalidArg)
 	assertHR("Range.SetValue(dis)", uiaCallRangeSetFloatDirect(rngDis, 50), hrUIAElementNotEnabled)
 	assertHR("Range.SetValue(progressbar)", uiaCallRangeSetFloatDirect(rngPB, 50), uiaEInvalidOperation)
 	assertHR("Range.GetVal(nil)", uiaSlotCOM(rngOK, uiaSlotRangeValue).call(4, 0), uiaEPointer)
@@ -423,10 +433,22 @@ func TestWin32UIANativeStage2B2FullFailureHRESULTMatrixDirectCOM(t *testing.T) {
 	c00Base := ensure("c00")
 	assertHR("Grid.GetItem(-1,0)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, ^uintptr(0), 0, uintptr(unsafe.Pointer(&dummyPtr))), uiaEInvalidArg)
 	assertHR("Grid.GetItem(3,0)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, 3, 0, uintptr(unsafe.Pointer(&dummyPtr))), uiaEInvalidArg)
+	assertHR("Grid.GetItem(0,-1)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, 0, ^uintptr(0), uintptr(unsafe.Pointer(&dummyPtr))), uiaEInvalidArg)
+	assertHR("Grid.GetItem(0,2)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, 0, 2, uintptr(unsafe.Pointer(&dummyPtr))), uiaEInvalidArg)
 	assertHR("Grid.GetItem(2,1 unrealized)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, 2, 1, uintptr(unsafe.Pointer(&dummyPtr))), hrUIAElementNotAvailable)
 	assertHR("Grid.GetItem(nil)", uiaSlotCOM(tblBase, uiaSlotGrid).call(3, 0, 0, 0), uiaEPointer)
 	assertHR("Grid.RowCount(nil)", uiaSlotCOM(tblBase, uiaSlotGrid).call(4, 0), uiaEPointer)
 	assertHR("Grid.ColCount(nil)", uiaSlotCOM(tblBase, uiaSlotGrid).call(5, 0), uiaEPointer)
+	// Selection, Table, and TableItem L0 E_POINTER checks.
+	lbBase := ensure("lb-single")
+	assertHR("Sel.GetSelection(nil)", uiaSlotCOM(lbBase, uiaSlotSelection).call(3, 0), uiaEPointer)
+	assertHR("Sel.CanMulti(nil)", uiaSlotCOM(lbBase, uiaSlotSelection).call(4, 0), uiaEPointer)
+	assertHR("Sel.IsRequired(nil)", uiaSlotCOM(lbBase, uiaSlotSelection).call(5, 0), uiaEPointer)
+	assertHR("Table.RowHeaders(nil)", uiaSlotCOM(tblBase, uiaSlotTable).call(3, 0), uiaEPointer)
+	assertHR("Table.ColHeaders(nil)", uiaSlotCOM(tblBase, uiaSlotTable).call(4, 0), uiaEPointer)
+	assertHR("Table.Major(nil)", uiaSlotCOM(tblBase, uiaSlotTable).call(5, 0), uiaEPointer)
+	assertHR("TableItem.RowHdrItems(nil)", uiaSlotCOM(c00Base, uiaSlotTableItem).call(3, 0), uiaEPointer)
+	assertHR("TableItem.ColHdrItems(nil)", uiaSlotCOM(c00Base, uiaSlotTableItem).call(4, 0), uiaEPointer)
 	assertHR("GridItem.Row(nil)", uiaSlotCOM(c00Base, uiaSlotGridItem).call(3, 0), uiaEPointer)
 	assertHR("GridItem.Col(nil)", uiaSlotCOM(c00Base, uiaSlotGridItem).call(4, 0), uiaEPointer)
 	assertHR("GridItem.RowSpan(nil)", uiaSlotCOM(c00Base, uiaSlotGridItem).call(5, 0), uiaEPointer)
@@ -752,11 +774,7 @@ func runStage2B2MatrixClient(t *testing.T, raw string) {
 	if disROPat == 0 {
 		t.Fatal("missing Value on val-dis-ro")
 	}
-	if hr := disROPat.call(3, bstr); hr == 0 {
-		t.Fatal("Value.SetValue(val-dis-ro) unexpectedly succeeded")
-	} else {
-		t.Logf("CUIAutomation8 Value.SetValue(val-dis-ro) hr=%#x (client IsReadOnly check)", hr)
-	}
+	assertHR("Value.SetValue(val-dis-ro client IsReadOnly)", disROPat.call(3, bstr), uiaEInvalidOperation)
 	disROPat.release()
 
 	// RangeValue.SetValue
@@ -797,11 +815,9 @@ func runStage2B2MatrixClient(t *testing.T, raw string) {
 	var idle int32
 	assertHR("Win.WaitIdle(-1)", winPat.call(uiaClientWinWaitIdle, ^uintptr(0), uintptr(unsafe.Pointer(&idle))), uiaEInvalidArg)
 	assertHR("Win.SetVis(1 hidden)", winPat.call(uiaClientWinSetVis, 1), uiaEInvalidOperation)
-	if hr := winPat.call(uiaClientWinSetVis, 99); hr == 0 {
-		t.Fatal("Win.SetVis(99) unexpectedly succeeded")
-	} else {
-		t.Logf("CUIAutomation8 SetWindowVisualState(99) hr=%#x", hr)
-	}
+	// CUIAutomation8 client proxy rejects invalid WindowVisualState enum values
+	// with E_UNEXPECTED (0x8000ffff); DirectCOM asserts server E_INVALIDARG (0x80070057).
+	assertHR("Win.SetVis(99)", winPat.call(uiaClientWinSetVis, 99), uiaEUnexpected)
 	winPat.release()
 }
 
@@ -1047,25 +1063,76 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 		case "CHECK_FOCUS_MUTEX":
 			postSync(func() {
 				b := mainWin.ax.adapter.(*uiaBridge)
-				// Simulate webFocused and menuWebFocusBorrowed/Restoring while b.focused is still true.
+				btnRec := b.tree.nodes[uiaNodeKey{id: "btn"}]
+				btnBN := &uiaBridgeNode{bridge: b, rec: btnRec}
+				rootBN := &uiaBridgeNode{bridge: b, rec: b.tree.root}
+
+				// P1-2 (1): WM_SETFOCUS + Update while webFocused != nil suppresses
+				// FocusChanged and resets lastNotifiedFocusRID = -1; clearWebFocus(0)
+				// re-emits FocusChanged without manual field resets.
 				b.SetFocused(true)
+				b.lastNotifiedFocusRID = btnRec.runtimeID
 				mainWin.webFocused = h1
 				if b.effectiveFocused() {
 					reply = "ERR:effectiveFocused true while webFocused != nil\n"
 					return
 				}
 				var foc uintptr
-				rootBN := &uiaBridgeNode{bridge: b, rec: b.tree.root}
 				if hr := rootBN.getFocus(&foc); hr != 0 || foc != 0 {
 					reply = fmt.Sprintf("ERR:getFocus webFocused=(%#x,%#x)\n", hr, foc)
 					return
 				}
 				b.Update()
+				if b.lastNotifiedFocusRID != -1 {
+					reply = fmt.Sprintf("ERR:Update(!effectiveFocused) kept lastNotifiedFocusRID=%d\n", b.lastNotifiedFocusRID)
+					return
+				}
 				for _, ev := range b.eventQueue {
 					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
 						reply = "ERR:FocusChanged queued while webFocused != nil\n"
 						return
 					}
+				}
+				// Fragment::SetFocus must NOT short-circuit as idempotent while webFocused != nil.
+				savedH := mainWin.h
+				mainWin.h = nil
+				if hr := btnBN.fragmentSetFocus(); hr != uiaEInvalidOperation {
+					mainWin.h = savedH
+					reply = fmt.Sprintf("ERR:SetFocus while webFocused hr=%#x, want INVALIDOPERATION\n", hr)
+					return
+				}
+				mainWin.h = savedH
+
+				// clearWebFocus triggers syncUIAFocusState -> Update re-emits FocusChanged(btn).
+				h1.clearWebFocus(0)
+				b.Update()
+				sawFocus := false
+				for _, ev := range b.eventQueue {
+					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged && ev.sender == btnRec {
+						sawFocus = true
+					}
+				}
+				if !sawFocus {
+					reply = "ERR:clearWebFocus did not re-emit FocusChanged(btn)\n"
+					return
+				}
+
+				// P1-2 (2): flushUIAEvents suppresses queued FocusChanged under webFocused
+				// and resets lastNotifiedFocusRID = -1 so recovery re-emits.
+				// Temporarily drop uiBusy inside this test hook because flushUIAEvents
+				// enforces uiBusy == 0 at the top-level wmAmbiAX safe point.
+				mainWin.webFocused = h1
+				savedBusy := p.uiBusy
+				p.uiBusy = 0
+				blocked := mainWin.flushUIAEvents(b)
+				p.uiBusy = savedBusy
+				if blocked {
+					reply = "ERR:flushUIAEvents unexpectedly blocked\n"
+					return
+				}
+				if b.lastNotifiedFocusRID != -1 {
+					reply = fmt.Sprintf("ERR:flushUIAEvents suppression kept lastNotifiedFocusRID=%d\n", b.lastNotifiedFocusRID)
+					return
 				}
 				mainWin.webFocused = nil
 				mainWin.webMenuFocus = menuWebFocusBorrowed
@@ -1083,12 +1150,20 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 					reply = "ERR:effectiveFocused false after focus return\n"
 					return
 				}
-				b.lastNotifiedFocusRID = -1
 				b.SetFocused(true)
 				b.Update()
+				sawFocus = false
+				for _, ev := range b.eventQueue {
+					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged && ev.sender == btnRec {
+						sawFocus = true
+					}
+				}
+				if !sawFocus {
+					reply = "ERR:recovery after flushUIAEvents suppression did not re-emit FocusChanged\n"
+					return
+				}
 				// Exercise HasKeyboardFocus via propertyValue when webFocused is active vs idle.
 				var v uiaVariant
-				btnBN := &uiaBridgeNode{bridge: b, rec: b.tree.nodes[uiaNodeKey{id: "btn"}]}
 				if hr := btnBN.propertyValue(uiaPropHasKeyboardFocus, &v); hr != 0 || int16(uint16(v.data[0])) == 0 {
 					reply = fmt.Sprintf("ERR:expected HasKeyboardFocus=true when idle, hr=%#x val=%d\n", hr, v.data[0])
 					return
@@ -1099,6 +1174,34 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 					return
 				}
 				mainWin.webFocused = nil
+			})
+		case "HIDE_WIN_P13":
+			postSync(func() {
+				mainWin.Hide()
+			})
+			if errMsg := waitFlushed(); errMsg != "" {
+				reply = errMsg
+				break
+			}
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] == nil || b.tree.nodes[uiaNodeKey{id: "wv2"}] == nil {
+					reply = "ERR:hidden mainWin did not fall back wv1/wv2 to Pane\n"
+				}
+			})
+		case "ACTIVATE_WIN_P13":
+			postSync(func() {
+				mainWin.Activate()
+			})
+			if errMsg := waitFlushed(); errMsg != "" {
+				reply = errMsg
+				break
+			}
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] != nil || b.tree.nodes[uiaNodeKey{id: "wv2"}] != nil {
+					reply = "ERR:Activate did not omit live wv1/wv2\n"
+				}
 			})
 		case "HIDE_CHILD1":
 			postSync(func() {
@@ -1122,6 +1225,11 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 				delete(mainWin.webHosts, "wv1")
 				mainWin.webOrder = []uintptr{child2}
 				call(procDestroyWindow, oldC1)
+				// Verify IsWindow guard rejects a stale non-zero container with visible=true.
+				if webHostLiveVisibleForUIA(&webHost{container: oldC1, session: webSession{phase: webPhaseReady}, placement: webPlacement{container: rect{0, 0, 10, 10}, visible: true}}) {
+					reply = "ERR:webHostLiveVisibleForUIA accepted destroyed HWND\n"
+					return
+				}
 				child1 = 0
 				mainWin.notifyUIAWebHostsChanged()
 			})
@@ -1283,8 +1391,34 @@ func runStage2B2ChildHWNDClient(t *testing.T, raw string) {
 		t.Fatalf("dual live children mismatch: c1=%d c2=%d nodes=%+v",
 			stage2B2CountHWND(rawNodes, fix.Child1), stage2B2CountHWND(rawNodes, fix.Child2), rawNodes)
 	}
+	idx1, idx2 := -1, -1
+	for i, n := range rawNodes {
+		if n.NativeHWND == int32(fix.Child1) {
+			idx1 = i
+		}
+		if n.NativeHWND == int32(fix.Child2) {
+			idx2 = i
+		}
+	}
+	if idx1 < 0 || idx2 < 0 || idx2 >= idx1 {
+		t.Fatalf("dual child HWND Z-order mismatch: child2 idx=%d, child1 idx=%d (child2 placed on top)", idx2, idx1)
+	}
 
 	syncHost("CHECK_FOCUS_MUTEX")
+
+	// P1-3: Hide() falls back to Pane while placement.visible stays true; Activate() re-omits.
+	syncHost("HIDE_WIN_P13")
+	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
+	if !stage2B2HasAutoID(rawNodes, "wv1") || !stage2B2HasAutoID(rawNodes, "wv2") {
+		t.Fatalf("Hide() did not restore fallback Panes: %+v", rawNodes)
+	}
+	syncHost("ACTIVATE_WIN_P13")
+	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
+	if stage2B2HasAutoID(rawNodes, "wv1") || stage2B2HasAutoID(rawNodes, "wv2") ||
+		stage2B2CountHWND(rawNodes, fix.Child1) != 1 || stage2B2CountHWND(rawNodes, fix.Child2) != 1 {
+		t.Fatalf("Activate() left duplicate fallback Panes: c1=%d c2=%d nodes=%+v",
+			stage2B2CountHWND(rawNodes, fix.Child1), stage2B2CountHWND(rawNodes, fix.Child2), rawNodes)
+	}
 
 	syncHost("HIDE_CHILD1")
 	rawNodes = stage2B2WalkWithWalker(rawWalker, root)

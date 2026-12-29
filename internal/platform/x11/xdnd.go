@@ -128,9 +128,10 @@ func xdndActionToAtom(a *xdndAtoms, op platform.DragOperation) uint64 {
 }
 
 func xdndConstrainOperation(op, allowed platform.DragOperation) platform.DragOperation {
-	if allowed != 0 {
-		op &= allowed
+	if allowed == 0 {
+		return platform.DragNone
 	}
+	op &= allowed
 	switch {
 	case op&platform.DragCopy != 0:
 		return platform.DragCopy
@@ -144,7 +145,7 @@ func xdndConstrainOperation(op, allowed platform.DragOperation) platform.DragOpe
 }
 
 func xdndConstrainFileOperation(op, allowed platform.DragOperation) platform.DragOperation {
-	if allowed != 0 && allowed&platform.DragCopy == 0 {
+	if allowed == 0 || allowed&platform.DragCopy == 0 {
 		return platform.DragNone
 	}
 	if op&platform.DragCopy != 0 {
@@ -307,11 +308,12 @@ func (st *xdndDragState) handleMessage(w platform.Window, h platform.ExternalDra
 		op := platform.DragNone
 		if h != nil {
 			rawOp := h.ExternalDrag(w, platform.ExternalDragEvent{
-				Kind:    platform.ExternalDragMove,
-				X:       x,
-				Y:       y,
-				Formats: st.formats,
-				Allowed: allowed,
+				Kind:       platform.ExternalDragMove,
+				X:          x,
+				Y:          y,
+				Formats:    st.formats,
+				Allowed:    allowed,
+				AllowedSet: true,
 			})
 			isPureFile := st.formats&platform.ClipboardFiles != 0 && st.formats&(platform.ClipboardText|platform.ClipboardHTML|platform.ClipboardImage|platform.ClipboardCustom) == 0
 			if isPureFile {
@@ -374,17 +376,18 @@ func (st *xdndDragState) handleMessage(w platform.Window, h platform.ExternalDra
 				formats &^= platform.ClipboardURLs
 			}
 		}
-		hasNonFile := dropData.Text != "" || dropData.HTML != "" || len(dropData.ImageBytes) > 0 || len(dropData.Custom) > 0 || len(dropData.URLs) > 0 || len(dropData.Files) == 0
+		hasNonFile := dropData.HasText || dropData.Text != "" || dropData.HTML != "" || len(dropData.ImageBytes) > 0 || len(dropData.Custom) > 0 || len(dropData.URLs) > 0 || len(dropData.Files) == 0
 		pureFileDrop := !hasNonFile && isFileDrop
 		op := platform.DragNone
 		if h != nil {
 			rawOp := h.ExternalDrag(w, platform.ExternalDragEvent{
-				Kind:    platform.ExternalDragDrop,
-				X:       x,
-				Y:       y,
-				Formats: formats,
-				Allowed: allowed,
-				Data:    dropData,
+				Kind:       platform.ExternalDragDrop,
+				X:          x,
+				Y:          y,
+				Formats:    formats,
+				Allowed:    allowed,
+				AllowedSet: true,
+				Data:       dropData,
 			})
 			if pureFileDrop {
 				op = xdndConstrainFileOperation(rawOp, allowed)

@@ -38,7 +38,8 @@ func (h *Headless) Press(key core.KeyName, mods ...core.Modifiers) {
 
 // FocusOrder returns a read-only snapshot copy of the current DFS Tab focus
 // order without running a frame. Dead, hidden, and disabled subtrees are
-// skipped.
+// skipped, and when FullKeyboardAccess is disabled only Tab-eligible controls
+// are included.
 func (h *Headless) FocusOrder() []core.NodeID {
 	if h.isNil() {
 		return nil

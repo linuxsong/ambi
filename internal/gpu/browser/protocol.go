@@ -24,6 +24,16 @@ const (
 	// originX/Y/Z (12 B) + bytesPerRow (4 B) + rowsPerImage (4 B) +
 	// width/height/depth (12 B) + layoutOffset (8 B) = 40 B.
 	writeTextureMetaSize = 40
+
+	// syncSurfaceConfigSize is the fixed little-endian byte size of
+	// syncOpConfigureSurface arguments: handle (8 B) + format (4 B) +
+	// alphaMode (4 B) + usage (8 B) + width (4 B) + height (4 B) +
+	// colorSpace (4 B) = 36 B.
+	syncSurfaceConfigSize = 36
+
+	// Non-fatal status codes returned in syncOutBuf[0:4] by syncOpConfigureSurface.
+	syncSurfaceConfigRejected       uint32 = 1
+	syncSurfaceConfigRecoveryFailed uint32 = 2
 )
 
 // Async command stream opcodes encoded into cmdBuf (all little-endian).
@@ -464,14 +474,43 @@ func encodeSyncTwoU64(dst *[16]byte, a, b uint64) int {
 	return 16
 }
 
-func encodeSyncConfigureSurface(dst *[32]byte, handle webgpu.Surface, cfg webgpu.SurfaceConfiguration) int {
+func encodeSyncConfigureSurface(dst *[syncSurfaceConfigSize]byte, handle webgpu.Surface, cfg webgpu.SurfaceConfiguration) int {
 	binary.LittleEndian.PutUint64(dst[0:8], uint64(handle))
 	binary.LittleEndian.PutUint32(dst[8:12], uint32(cfg.Format))
 	binary.LittleEndian.PutUint32(dst[12:16], uint32(cfg.AlphaMode))
 	binary.LittleEndian.PutUint64(dst[16:24], uint64(cfg.Usage))
 	binary.LittleEndian.PutUint32(dst[24:28], cfg.Width)
 	binary.LittleEndian.PutUint32(dst[28:32], cfg.Height)
-	return 32
+	binary.LittleEndian.PutUint32(dst[32:36], uint32(cfg.ColorSpace))
+	return syncSurfaceConfigSize
+}
+
+func decodeSyncConfigureResult(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) < 4 {
+		return errShortSyncResponse
+	}
+	status := binary.LittleEndian.Uint32(raw[0:4])
+	reason := string(raw[4:])
+	switch status {
+	case syncSurfaceConfigRejected:
+		if reason == "" {
+			return webgpu.ErrSurfaceConfigRejected
+		}
+		return fmt.Errorf("%w: %s", webgpu.ErrSurfaceConfigRejected, reason)
+	case syncSurfaceConfigRecoveryFailed:
+		if reason == "" {
+			return webgpu.ErrSurfaceConfigRecoveryFailed
+		}
+		return fmt.Errorf("%w: %s", webgpu.ErrSurfaceConfigRecoveryFailed, reason)
+	default:
+		if reason == "" {
+			return fmt.Errorf("gpu/browser: unknown configure status %d", status)
+		}
+		return fmt.Errorf("gpu/browser: unknown configure status %d: %s", status, reason)
+	}
 }
 
 func decodeSyncStatus(raw []byte) (webgpu.SurfaceStatus, error) {
@@ -507,7 +546,27 @@ func decodeSurfaceCapabilities(raw []byte) (webgpu.SurfaceCapabilities, error) {
 		alphas[i] = webgpu.AlphaMode(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 		pos += 4
 	}
-	return webgpu.SurfaceCapabilities{Formats: fmts, AlphaModes: alphas}, nil
+	var colorSpaces []webgpu.SurfaceColorSpace
+	if pos == uint64(len(raw)) {
+		colorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	} else {
+		rem = uint64(len(raw)) - pos
+		if rem < 4 {
+			return webgpu.SurfaceCapabilities{}, errShortSyncResponse
+		}
+		csCount := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		pos += 4
+		rem = uint64(len(raw)) - pos
+		if uint64(csCount) > rem/4 {
+			return webgpu.SurfaceCapabilities{}, errShortSyncResponse
+		}
+		colorSpaces = make([]webgpu.SurfaceColorSpace, csCount)
+		for i := range csCount {
+			colorSpaces[i] = webgpu.SurfaceColorSpace(binary.LittleEndian.Uint32(raw[pos : pos+4]))
+			pos += 4
+		}
+	}
+	return webgpu.SurfaceCapabilities{Formats: fmts, AlphaModes: alphas, ColorSpaces: colorSpaces}, nil
 }
 
 func decodeSyncErrResult(code int32, out []byte) (int, error) {

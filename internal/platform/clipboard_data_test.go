@@ -140,9 +140,46 @@ func TestClipboardCustomFormatCount(t *testing.T) {
 		}
 		delete(d.Custom, "x-extra")
 	}
-	d.Custom["bad key"] = nil
+	d.Custom["bad key"] = []byte{1}
 	if err := ValidateReadableClipboardData(d); !errors.Is(err, ErrDataTooLarge) {
 		t.Errorf("format overflow with invalid key: %v", err)
+	}
+	delete(d.Custom, "bad key")
+
+	// Zero-byte custom entries (even with reserved/invalid keys or >64 entries)
+	// are ignored on read validation, while write-side strictly rejects them.
+	d.Custom["bad key"] = nil
+	d.Custom["text/plain"] = []byte{}
+	if err := ValidateReadableClipboardData(d); err != nil {
+		t.Fatalf("ValidateReadableClipboardData with 0-byte invalid/reserved keys = %v, want nil", err)
+	}
+	if err := ValidateClipboardData(d); err == nil {
+		t.Fatal("ValidateClipboardData accepted 0-byte custom entries")
+	}
+
+	manyEmpty := ClipboardData{
+		Text:    "keep-text",
+		HasText: true,
+		Custom:  make(map[string][]byte, MaxCustomFormatsPerPackage+8),
+	}
+	for i := range MaxCustomFormatsPerPackage + 6 {
+		manyEmpty.Custom["application/x-empty-"+strconv.Itoa(i)] = nil
+	}
+	manyEmpty.Custom["text/plain"] = []byte{}
+	manyEmpty.Custom["bad key"] = nil
+	if err := ValidateReadableClipboardData(manyEmpty); err != nil {
+		t.Fatalf("ValidateReadableClipboardData(>64 0-byte custom) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(manyEmpty, ClipboardText|ClipboardCustom); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(>64 0-byte custom) = %v, want nil", err)
+	}
+	if err := ValidateClipboardData(manyEmpty); err == nil {
+		t.Fatal("ValidateClipboardData(>64 0-byte custom) unexpectedly succeeded")
+	}
+	if err := ValidateClipboardData(ClipboardData{
+		Custom: map[string][]byte{"text/plain": {1}},
+	}); err == nil {
+		t.Fatal("ValidateClipboardData(reserved non-empty custom key) unexpectedly succeeded")
 	}
 }
 
@@ -394,5 +431,104 @@ func TestClipboardDataHasTextEmptyRoundTrip(t *testing.T) {
 	filteredImplicit := FilterClipboardData(nonEmptyImplicit, ClipboardText)
 	if !filteredImplicit.HasText || filteredImplicit.Text != "hello" {
 		t.Fatalf("FilterClipboardData(non-empty, ClipboardText) = %+v, want HasText=true Text=hello", filteredImplicit)
+	}
+}
+
+func TestValidateReadableClipboardDataForFormatsNoCloneAndImageLimit(t *testing.T) {
+	oversizedImage := make([]byte, MaxClipboardImageBytes+1)
+	oversizedText := strings.Repeat("t", MaxDataPackageBytes+1)
+	data := ClipboardData{
+		Text:       oversizedText,
+		HTML:       "<b>ok</b>",
+		ImageBytes: oversizedImage,
+		ImageType:  "image/png",
+		URLs:       []string{strings.Repeat("u", MaxDataPackageBytes+1)},
+		Files:      []string{strings.Repeat("f", MaxDataPackageBytes+1)},
+		Custom: map[string][]byte{
+			"bad key":           {1},
+			"application/x-nil": {},
+		},
+	}
+
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardHTML); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(HTML) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardImage); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Image oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardData(ClipboardData{ImageBytes: oversizedImage}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardData(Image oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(ClipboardData{ImageBytes: make([]byte, MaxClipboardImageBytes)}, ClipboardImage); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Image exact cap) = %v, want nil", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardText); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Text oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardURLs); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(URLs oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardFiles); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(Files oversized) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateReadableClipboardDataForFormats(data, ClipboardCustom); err == nil {
+		t.Fatal("ValidateReadableClipboardDataForFormats(Custom bad key) = nil, want error")
+	}
+	if err := ValidateReadableClipboardDataForFormats(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}},
+	}, ClipboardCustom); err != nil {
+		t.Fatalf("ValidateReadableClipboardDataForFormats(empty custom) = %v, want nil", err)
+	}
+	sample := ClipboardData{
+		Text:       "hello",
+		HTML:       "<p>x</p>",
+		ImageBytes: []byte{1, 2, 3},
+		URLs:       []string{"https://example.com"},
+		Files:      []string{"/tmp/a"},
+		Custom:     map[string][]byte{"application/x-ok": {1, 2}},
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := ValidateReadableClipboardDataForFormats(sample, allClipboardFormats); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ValidateReadableClipboardDataForFormats allocated %v allocs/op, want 0", allocs)
+	}
+}
+
+func TestFilterClipboardDataDropsEmptyCustomAndPreservesHasText(t *testing.T) {
+	src := ClipboardData{
+		Text:    "",
+		HasText: true,
+		Custom: map[string][]byte{
+			"application/x-empty": {},
+			"application/x-nil":   nil,
+			"application/x-keep":  {0x41, 0x42},
+		},
+	}
+	out := FilterClipboardData(src, ClipboardText|ClipboardCustom)
+	if !out.HasText || out.Text != "" {
+		t.Fatalf("FilterClipboardData lost HasText: %+v", out)
+	}
+	if len(out.Custom) != 1 || !bytes.Equal(out.Custom["application/x-keep"], []byte{0x41, 0x42}) {
+		t.Fatalf("FilterClipboardData custom = %v, want only application/x-keep", out.Custom)
+	}
+	onlyEmpty := FilterClipboardData(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}},
+	}, ClipboardCustom)
+	if onlyEmpty.Custom != nil {
+		t.Fatalf("FilterClipboardData(only empty custom) = %v, want nil", onlyEmpty.Custom)
+	}
+	if got := ClipboardDataFormats(ClipboardData{
+		Text:   "hello",
+		Custom: map[string][]byte{"application/x-empty": {}, "application/x-nil": nil},
+	}); got != ClipboardText {
+		t.Fatalf("ClipboardDataFormats(0-byte custom + text) = %v, want ClipboardText", got)
+	}
+	if got := ClipboardDataFormats(ClipboardData{
+		Custom: map[string][]byte{"application/x-empty": {}, "application/x-keep": {1}},
+	}); got != ClipboardCustom {
+		t.Fatalf("ClipboardDataFormats(mixed custom) = %v, want ClipboardCustom", got)
 	}
 }

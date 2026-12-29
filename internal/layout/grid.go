@@ -22,11 +22,11 @@ type gridContainerConstants struct {
 	innerNodeSize      Size[optF32]
 }
 
-func computeGridContainerConstants(style *Style, inputs layoutInput) gridContainerConstants {
+func computeGridContainerConstants(style *Style, inputs layoutInput, scale float32) gridContainerConstants {
 	direction := style.Direction
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width)
-	border := resolveRectOrZero(style.Border, inputs.parentSize.Width)
+	border, _ := resolveBorder(style.Border, inputs.parentSize.Width, scale)
 	paddingBorder := rectAdd(padding, border)
 	paddingBorderSize := sumAxes(paddingBorder)
 	var boxSizingAdjustment Size[float32]
@@ -111,7 +111,7 @@ func computeGridContainerConstants(style *Style, inputs layoutInput) gridContain
 
 func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	style := &t.nodes[node].style
-	c := computeGridContainerConstants(style, inputs)
+	c := computeGridContainerConstants(style, inputs, t.activeRoundingScale)
 
 	if inputs.runMode == runModeComputeSize {
 		if c.outerNodeSize.Width.isSome() && c.outerNodeSize.Height.isSome() {
@@ -492,6 +492,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		cs := &t.nodes[child].style
 		if cs.Display == DisplayNone {
 			t.setUnroundedLayout(child, layoutWithOrder(order))
+			t.setPhysBorder(child, Rect[int32]{})
 			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize)
 			order++
 			continue

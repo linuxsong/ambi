@@ -451,7 +451,11 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 	if len(formats) == 0 || len(alphaModes) == 0 {
 		return webgpu.SurfaceCapabilities{}
 	}
-	return webgpu.SurfaceCapabilities{Formats: formats, AlphaModes: alphaModes}
+	return webgpu.SurfaceCapabilities{
+		Formats:     formats,
+		AlphaModes:  alphaModes,
+		ColorSpaces: []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB},
+	}
 }
 
 func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (uint32, bool) {
@@ -469,6 +473,10 @@ func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (u
 	}
 	if cfg.AlphaMode != webgpu.AlphaModeOpaque && cfg.AlphaMode != webgpu.AlphaModeAuto {
 		d.failValidation("ConfigureSurface unsupported alpha mode %d", cfg.AlphaMode)
+		return 0, false
+	}
+	if cfg.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
+		d.failValidation("ConfigureSurface unsupported color space %v", cfg.ColorSpace)
 		return 0, false
 	}
 	vkFmt, _, ok := toVKTextureFormat(cfg.Format)

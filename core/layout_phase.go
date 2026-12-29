@@ -649,7 +649,7 @@ func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale flo
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
 	placedPx := editableWrapWidthPx(contentRect.Width, scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
 
 	var textHeightPx float32
 	if blocks != nil {

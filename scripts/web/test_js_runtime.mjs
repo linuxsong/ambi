@@ -1101,7 +1101,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 29);
+  assert.equal(Object.keys(rt2.host).length, 32);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -5194,6 +5194,740 @@ async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
   );
 }
 
+async function testAgentBridge4B1(hostMod, workerMod) {
+  const { createHostController, resolveBundleAgentConfig } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. Default disabled; query parameters cannot enable; malformed JSON stays disabled.
+  const token = "a".repeat(64);
+  const badDoc = { getElementById: () => ({ textContent: "{not-json" }) };
+  assert.deepEqual(resolveBundleAgentConfig(badDoc, {}), { enabled: false, relay: null });
+  assert.deepEqual(resolveBundleAgentConfig(null, { agentBridge: false }), { enabled: false, relay: null });
+  const badRelayDoc = {
+    getElementById: () => ({
+      textContent: JSON.stringify({ agent: { events: "/evil", message: "/__ambi/agent/message", token } }),
+    }),
+  };
+  assert.deepEqual(resolveBundleAgentConfig(badRelayDoc, {}), { enabled: false, relay: null });
+  const validRelayDoc = {
+    getElementById: () => ({
+      textContent: JSON.stringify({
+        agent: { events: "/__ambi/agent/events", message: "/__ambi/agent/message", token },
+      }),
+    }),
+  };
+  assert.equal(resolveBundleAgentConfig(validRelayDoc, {}).enabled, true);
+
+  function makeAgentHarness(envExtra = {}) {
+    const winTarget = makeFakeTarget();
+    const docTarget = makeFakeTarget();
+    const canvas = makeFakeElement("canvas");
+    const body = makeFakeElement("body");
+    const postedToWorker = [];
+    let workerRef = null;
+    const sources = [];
+    const fetchCalls = [];
+    const win = {
+      location: { href: "http://127.0.0.1:4123/", search: "?agent=1&ambi_agent=1" },
+      devicePixelRatio: 1,
+      innerWidth: 640,
+      innerHeight: 480,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+    };
+    const doc = {
+      baseURI: "http://127.0.0.1:4123/",
+      visibilityState: "visible",
+      body,
+      activeElement: canvas,
+      hasFocus: () => true,
+      createElement: (tag) => makeFakeElement(tag),
+      getElementById: envExtra.getElementById ?? (() => null),
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+    };
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      baseURL: "http://127.0.0.1:4123/",
+      createWorker: () => {
+        workerRef = {
+          onmessage: null,
+          onerror: null,
+          postMessage(msg) { postedToWorker.push(msg); },
+          terminate() {},
+        };
+        return workerRef;
+      },
+      createResizeObserver: () => ({ observe() {}, disconnect() {} }),
+      createEventSource: (url) => {
+        const esTarget = makeFakeTarget();
+        const es = {
+          url,
+          readyState: 0,
+          onopen: null,
+          onerror: null,
+          closed: false,
+          addEventListener: esTarget.addEventListener.bind(esTarget),
+          emitEvent(type, data) { esTarget.emit(type, { data }); },
+          close() { es.closed = true; es.readyState = 2; },
+        };
+        sources.push(es);
+        return es;
+      },
+      fetch: envExtra.fetch ?? (async (url, opts) => {
+        fetchCalls.push({ url, opts });
+        return { ok: true, status: 204 };
+      }),
+      WebAssembly: {},
+      ...envExtra,
+    });
+    ctrl.start();
+    return { ctrl, win, winTarget, canvas, postedToWorker, getWorker: () => workerRef, sources, fetchCalls };
+  }
+
+  // 2. Disabled by default even with ?agent=1&ambi_agent=1 query parameters.
+  const disabledH = makeAgentHarness();
+  assert.equal(typeof disabledH.win.__ambiAgent, "undefined");
+  assert.equal(disabledH.sources.length, 0);
+  assert.equal(disabledH.ctrl.getState().agentEnabled, false);
+  disabledH.ctrl.finalize(0, "");
+
+  // 3. Enabled local bridge: frozen API, concurrent out-of-order match, error .code, re-entrant call, cap 256, teardown.
+  const localH = makeAgentHarness({ agentBridge: true });
+  const api = localH.win.__ambiAgent;
+  assert.ok(api && Object.isFrozen(api));
+
+  const p1 = api.hello({ seq: 1 });
+  const p2 = api.call("error", { seq: 2 });
+  const p3 = api.request("windows");
+  const lines = localH.postedToWorker.filter((m) => m.type === "agentLine");
+  assert.equal(lines.length, 3);
+  const req1 = JSON.parse(lines[0].line);
+  const req2 = JSON.parse(lines[1].line);
+  const req3 = JSON.parse(lines[2].line);
+  assert.equal(typeof req1.id, "number");
+  assert.equal(Number.isSafeInteger(req1.id), true);
+  assert.equal(typeof req2.id, "number");
+  assert.equal(typeof req3.id, "number");
+  const connID = lines[0].connID;
+
+  // Respond out-of-order: req2 error first, then req1 success with re-entrant call inside .then().
+  localH.getWorker().onmessage({
+    data: { type: "agentSend", connID, line: JSON.stringify({ id: req2.id, error: { code: "bad_request", message: "boom" } }) },
+  });
+  await assert.rejects(() => p2, (err) => err && err.code === "bad_request" && err.message === "boom");
+
+  let reentrantPromise = null;
+  const p1Done = p1.then((res) => {
+    reentrantPromise = api.observe();
+    return res;
+  });
+  localH.getWorker().onmessage({
+    data: { type: "agentSend", connID, line: JSON.stringify({ id: req1.id, result: { protocol: "ambi.agent/2" } }) },
+  });
+  assert.deepEqual(await p1Done, { protocol: "ambi.agent/2" });
+  assert.ok(reentrantPromise);
+
+  // Fill remaining slots to test MAX_AGENT_PENDING_CALLS === 256 (p3 + reentrantPromise = 2 pending).
+  const fillers = [];
+  for (let i = 0; i < 254; i += 1) fillers.push(api.wait());
+  await assert.rejects(() => api.act(), (err) => err && err.code === "too_many_requests");
+  api.close();
+  await assert.rejects(() => p3, (err) => err && err.code === "closed");
+  await assert.rejects(() => reentrantPromise, (err) => err && err.code === "closed");
+  await Promise.all(fillers.map((fp) => fp.catch((e) => assert.equal(e.code, "closed"))));
+
+  // Teardown rejects pending call and deletes win.__ambiAgent.
+  const pendOnTeardown = api.screenshot();
+  localH.ctrl.finalize(0, "");
+  await assert.rejects(() => pendOnTeardown, (err) => err && err.code === "closed");
+  assert.equal(typeof localH.win.__ambiAgent, "undefined");
+
+  // Re-entrant toJSON() filling pendingCalls past cap is rejected on post-stringify re-check.
+  const reentH = makeAgentHarness({ agentBridge: true });
+  const rApi = reentH.win.__ambiAgent;
+  const rFillers = [];
+  const tricky = {
+    toJSON() {
+      for (let i = 0; i < 256; i += 1) {
+        rFillers.push(rApi.wait());
+      }
+      return { ok: true };
+    },
+  };
+  await assert.rejects(() => rApi.observe(tricky), (err) => err && err.code === "too_many_requests");
+  reentH.ctrl.finalize(0, "");
+  await Promise.all(rFillers.map((fp) => fp.catch((e) => assert.equal(e.code, "closed"))));
+
+  // 4. SSE + POST relay end-to-end + BFCache suspend/resume reconnect + ordered POST queue.
+  const relayH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+  });
+  assert.equal(relayH.sources.length, 1);
+  const es1 = relayH.sources[0];
+  assert.ok(es1.url.includes(`/__ambi/agent/events?token=${token}`));
+  es1.readyState = 1;
+  es1.onopen();
+  assert.equal(relayH.ctrl.getState().agentPhase, "open");
+
+  es1.emitEvent("agent_open", JSON.stringify({ session: 7 }));
+  const openMsg = relayH.postedToWorker.find((m) => m.type === "agentOpen");
+  assert.ok(openMsg);
+  es1.emitEvent("agent_line", '7\n{"id":1,"method":"hello"}');
+  assert.ok(relayH.postedToWorker.some((m) => m.type === "agentLine" && m.connID === openMsg.connID && m.line === '{"id":1,"method":"hello"}'));
+
+  // Invalid connID=0 worker message is ignored safely.
+  relayH.getWorker().onmessage({ data: { type: "agentSend", connID: 0, line: '{"id":1}' } });
+
+  relayH.getWorker().onmessage({
+    data: { type: "agentSend", connID: openMsg.connID, line: '{"id":1,"result":{"ok":true}}' },
+  });
+  relayH.getWorker().onmessage({
+    data: { type: "agentClose", connID: openMsg.connID },
+  });
+  await flushMicrotasks(12);
+  assert.equal(relayH.fetchCalls.length, 2);
+  assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Token"], token);
+  assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Session"], "7");
+  assert.equal(relayH.fetchCalls[0].opts.body, '{"op":"line","session":7,"payload":{"id":1,"result":{"ok":true}}}');
+  assert.equal(JSON.parse(relayH.fetchCalls[1].opts.body).op, "close");
+
+  // BFCache suspend closes EventSource; pageshow reconnects cleanly.
+  es1.emitEvent("agent_open", JSON.stringify({ session: 8 }));
+  relayH.winTarget.emit("pagehide", { persisted: true });
+  assert.equal(es1.closed, true);
+  assert.equal(relayH.ctrl.getState().agentPhase, "suspended");
+  assert.equal(relayH.ctrl.getState().agentRemoteSessions, 0);
+  relayH.winTarget.emit("pageshow", { persisted: true });
+  assert.equal(relayH.sources.length, 2);
+  const es2 = relayH.sources[1];
+  es2.readyState = 1;
+  es2.onopen();
+  assert.equal(relayH.ctrl.getState().agentPhase, "open");
+  // onerror while retrying updates phase back to connecting.
+  es2.readyState = 0;
+  es2.onerror();
+  assert.equal(relayH.ctrl.getState().agentPhase, "connecting");
+  es2.readyState = 1;
+  es2.onopen();
+  // agent_replaced stops reconnection permanently.
+  es2.emitEvent("agent_replaced", "{}");
+  assert.equal(es2.closed, true);
+  assert.equal(relayH.ctrl.getState().agentPhase, "replaced");
+  relayH.ctrl.finalize(0, "");
+  assert.equal(typeof relayH.win.__ambiAgent, "undefined");
+
+  // In-flight POST aborted by agent_replaced must NOT resurrect EventSource or start new fetch.
+  let repReject = null;
+  let repFetches = 0;
+  const repH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => new Promise((_resolve, reject) => {
+      repFetches += 1;
+      opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      repReject = () => reject(new Error("late"));
+    }),
+  });
+  const rEs = repH.sources[0];
+  rEs.readyState = 1;
+  rEs.onopen();
+  rEs.emitEvent("agent_open", JSON.stringify({ session: 11 }));
+  const rOpen = repH.postedToWorker.find((m) => m.type === "agentOpen");
+  repH.getWorker().onmessage({ data: { type: "agentSend", connID: rOpen.connID, line: '{"id":1,"result":1}' } });
+  rEs.emitEvent("agent_replaced", "{}");
+  if (repReject) repReject();
+  await flushMicrotasks(16);
+  assert.equal(repH.ctrl.getState().agentPhase, "replaced");
+  assert.equal(repH.sources.length, 1);
+  assert.equal(repFetches, 1);
+  repH.ctrl.finalize(0, "");
+
+  // In-flight POST that resolves late (after agent_replaced) must exit at the post-await epoch guard without failing/reconnecting.
+  let lateResolve = null;
+  let lateFetches = 0;
+  const lateH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: () => new Promise((resolve) => {
+      lateFetches += 1;
+      lateResolve = () => resolve({ ok: false, status: 500 });
+    }),
+  });
+  const lEs = lateH.sources[0];
+  lEs.readyState = 1;
+  lEs.onopen();
+  lEs.emitEvent("agent_open", JSON.stringify({ session: 14 }));
+  const lOpen = lateH.postedToWorker.find((m) => m.type === "agentOpen");
+  lateH.getWorker().onmessage({ data: { type: "agentSend", connID: lOpen.connID, line: '{"id":1,"result":1}' } });
+  lateH.getWorker().onmessage({ data: { type: "agentSend", connID: lOpen.connID, line: '{"id":2,"result":2}' } });
+  lEs.emitEvent("agent_replaced", "{}");
+  if (lateResolve) lateResolve();
+  await flushMicrotasks(16);
+  assert.equal(lateH.ctrl.getState().agentPhase, "replaced");
+  assert.equal(lateH.sources.length, 1);
+  assert.equal(lateFetches, 1);
+  lateH.ctrl.finalize(0, "");
+
+  // suspend -> resume with old-generation in-flight POST aborted must not disrupt new EventSource.
+  let srFetches = 0;
+  const srH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => new Promise((resolve, reject) => {
+      srFetches += 1;
+      if (srFetches === 1) {
+        opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        return;
+      }
+      resolve({ ok: true, status: 204 });
+    }),
+  });
+  const srEs1 = srH.sources[0];
+  srEs1.readyState = 1;
+  srEs1.onopen();
+  srEs1.emitEvent("agent_open", JSON.stringify({ session: 12 }));
+  const srOpen1 = srH.postedToWorker.find((m) => m.type === "agentOpen");
+  srH.getWorker().onmessage({ data: { type: "agentSend", connID: srOpen1.connID, line: '{"id":1,"result":1}' } });
+  srH.winTarget.emit("pagehide", { persisted: true });
+  srH.winTarget.emit("pageshow", { persisted: true });
+  const srEs2 = srH.sources[1];
+  srEs2.readyState = 1;
+  srEs2.onopen();
+  await flushMicrotasks(12);
+  assert.equal(srH.sources.length, 2);
+  assert.equal(srH.ctrl.getState().agentPhase, "open");
+  srH.ctrl.finalize(0, "");
+
+  // Host postQueue byte budget (65 MiB): 63 MiB fits, +3 MiB overflows and sends close.
+  const capPosts = [];
+  const capH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: async (_url, opts) => {
+      capPosts.push(JSON.parse(opts.body));
+      return { ok: true, status: 204 };
+    },
+  });
+  const cEs = capH.sources[0];
+  cEs.readyState = 1;
+  cEs.onopen();
+  cEs.emitEvent("agent_open", JSON.stringify({ session: 13 }));
+  const cOpen = capH.postedToWorker.find((m) => m.type === "agentOpen");
+  const big63 = `{"id":1,"r":"${"x".repeat(63 * 1024 * 1024)}"}`;
+  const big3 = `{"id":2,"r":"${"y".repeat(3 * 1024 * 1024)}"}`;
+  capH.getWorker().onmessage({ data: { type: "agentSend", connID: cOpen.connID, line: big63 } });
+  capH.getWorker().onmessage({ data: { type: "agentSend", connID: cOpen.connID, line: big3 } });
+  await flushMicrotasks(16);
+  assert.equal(capPosts.some((p) => p.op === "close" && p.session === 13), true);
+  capH.ctrl.finalize(0, "");
+
+  // P1-3: abortPendingPosts() must reset inFlightPostBytes so suspend/resume does not permanently leak budget.
+  let infStep = 0;
+  let infReject1 = null;
+  const infPosts = [];
+  const infH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => {
+      infStep += 1;
+      const parsed = JSON.parse(opts.body);
+      infPosts.push(parsed);
+      if (infStep === 1) {
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          infReject1 = () => reject(new Error("late"));
+        });
+      }
+      return Promise.resolve({ ok: true, status: 204 });
+    },
+  });
+  const infEs1 = infH.sources[0];
+  infEs1.readyState = 1;
+  infEs1.onopen();
+  infEs1.emitEvent("agent_open", JSON.stringify({ session: 20 }));
+  const infOpen1 = infH.postedToWorker.find((m) => m.type === "agentOpen");
+  const big60 = `{"id":1,"r":"${"a".repeat(60 * 1024 * 1024)}"}`;
+  infH.getWorker().onmessage({ data: { type: "agentSend", connID: infOpen1.connID, line: big60 } });
+  infH.winTarget.emit("pagehide", { persisted: true });
+  infH.winTarget.emit("pageshow", { persisted: true });
+  if (infReject1) infReject1();
+  const infEs2 = infH.sources[1];
+  infEs2.readyState = 1;
+  infEs2.onopen();
+  infEs2.emitEvent("agent_open", JSON.stringify({ session: 21 }));
+  const infOpen2 = infH.postedToWorker.find((m) => m.type === "agentOpen" && m.connID !== infOpen1.connID);
+  const big10 = `{"id":2,"r":"${"b".repeat(10 * 1024 * 1024)}"}`;
+  infH.getWorker().onmessage({ data: { type: "agentSend", connID: infOpen2.connID, line: big10 } });
+  await flushMicrotasks(16);
+  assert.equal(infPosts.length, 2);
+  assert.equal(infPosts[1].op, "line");
+  assert.equal(infPosts[1].session, 21);
+  infH.ctrl.finalize(0, "");
+
+  // P1-3 (no AbortController): stale epoch finally must not clear active generation's inFlightPostBytes.
+  const origAC = globalThis.AbortController;
+  let noAcStep = 0;
+  let noAcResolve1 = null;
+  const noAcPosts = [];
+  const noAcH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => {
+      noAcStep += 1;
+      noAcPosts.push(JSON.parse(opts.body));
+      if (noAcStep === 1) {
+        return new Promise((resolve) => { noAcResolve1 = () => resolve({ ok: true, status: 204 }); });
+      }
+      if (noAcStep === 2) {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ ok: true, status: 204 });
+    },
+  });
+  globalThis.AbortController = undefined;
+  try {
+    const naEs1 = noAcH.sources[0];
+    naEs1.readyState = 1;
+    naEs1.onopen();
+    naEs1.emitEvent("agent_open", JSON.stringify({ session: 22 }));
+    const naOpen1 = noAcH.postedToWorker.find((m) => m.type === "agentOpen");
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen1.connID, line: '{"id":1,"r":"old"}' } });
+    noAcH.winTarget.emit("pagehide", { persisted: true });
+    noAcH.winTarget.emit("pageshow", { persisted: true });
+    const naEs2 = noAcH.sources[1];
+    naEs2.readyState = 1;
+    naEs2.onopen();
+    naEs2.emitEvent("agent_open", JSON.stringify({ session: 23 }));
+    const naOpen2 = noAcH.postedToWorker.find((m) => m.type === "agentOpen" && m.connID !== naOpen1.connID);
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen2.connID, line: big10 } });
+    // Now settle stale epoch-1 fetch; epoch-2 inFlightPostBytes (10 MiB) must stay intact.
+    if (noAcResolve1) noAcResolve1();
+    await flushMicrotasks(12);
+    const big56 = `{"id":3,"r":"${"c".repeat(56 * 1024 * 1024)}"}`;
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen2.connID, line: big56 } });
+    await flushMicrotasks(12);
+    // 10 MiB in-flight + 56 MiB > 65 MiB -> close queued instead of accepting 56 MiB.
+    assert.equal(noAcH.postedToWorker.some((m) => m.type === "agentClose" && m.connID === naOpen2.connID), true);
+    noAcH.ctrl.finalize(0, "");
+  } finally {
+    globalThis.AbortController = origAC;
+  }
+
+  // P2-5: exceeding MAX_AGENT_CLOSE_POSTS (64) queued closes triggers reconnectRelay() instead of dropping silently.
+  const ccH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: () => new Promise(() => {}),
+  });
+  const ccEs1 = ccH.sources[0];
+  ccEs1.readyState = 1;
+  ccEs1.onopen();
+  // Hold fetch in-flight with session 100 close, queue 64 more unique closes (sessions 101..164), then 165 triggers reconnect.
+  for (let s = 100; s <= 164; s += 1) {
+    ccEs1.emitEvent("agent_open", JSON.stringify({ session: s }));
+    const op = ccH.postedToWorker.findLast((m) => m.type === "agentOpen");
+    ccH.getWorker().onmessage({ data: { type: "agentClose", connID: op.connID } });
+  }
+  assert.equal(ccH.sources.length, 1);
+  ccEs1.emitEvent("agent_open", JSON.stringify({ session: 165 }));
+  const op165 = ccH.postedToWorker.findLast((m) => m.type === "agentOpen");
+  ccH.getWorker().onmessage({ data: { type: "agentClose", connID: op165.connID } });
+  assert.equal(ccH.sources.length, 2);
+  assert.equal(ccEs1.closed, true);
+  ccH.ctrl.finalize(0, "");
+
+  // POST failure sends close to relay; close POST failure triggers reconnectRelay().
+  let failStep = 0;
+  const failH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: async (_url, opts) => {
+      failStep += 1;
+      const body = JSON.parse(opts.body);
+      if (failStep === 1) {
+        assert.equal(body.op, "line");
+        return { ok: false, status: 413 };
+      }
+      assert.equal(body.op, "close");
+      return { ok: false, status: 500 };
+    },
+  });
+  const fEs1 = failH.sources[0];
+  fEs1.readyState = 1;
+  fEs1.onopen();
+  fEs1.emitEvent("agent_open", JSON.stringify({ session: 9 }));
+  const fOpen = failH.postedToWorker.find((m) => m.type === "agentOpen");
+  failH.getWorker().onmessage({ data: { type: "agentSend", connID: fOpen.connID, line: '{"id":1,"result":1}' } });
+  failH.getWorker().onmessage({ data: { type: "agentSend", connID: fOpen.connID, line: '{"id":2,"result":2}' } });
+  await flushMicrotasks(20);
+  assert.equal(failH.sources.length, 2);
+  assert.equal(fEs1.closed, true);
+  failH.ctrl.finalize(0, "");
+
+  // 5. Worker runtime: pre-handler buffering, drop-before-dispatch close, oversized/cap/byte-budget fail-closed, Go close cleanup.
+  const workerPosted = [];
+  const wAgentEvents = [];
+  const rt = createWorkerRuntime({ post: (m) => workerPosted.push(m), globalObj: {} });
+  rt.host.attach(() => {}, () => {});
+
+  // Queue open+line+close for conn 1 before handler attaches -> dropped cleanly.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 1 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 1, line: "{}" });
+  rt.enqueueStructuredMessage({ type: "agentClose", connID: 1 });
+  assert.equal(rt.getState().agentQueueLen, 0);
+
+  // Oversized inbound line before handler attaches drops queued conn 2 and posts agentClose.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 2 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 2, line: "a".repeat(16 * 1024 * 1024 + 1) });
+  assert.equal(rt.getState().agentQueueLen, 0);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 2 });
+
+  // Per-session byte budget (16 MiB): two 9 MiB lines fail closed.
+  const nineM = "m".repeat(9 * 1024 * 1024);
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 5 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 5, line: nineM });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 5, line: nineM });
+  assert.equal(rt.getState().agentQueueLen, 0);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 5 });
+
+  // Queue cap (256) before handler attaches drops queued conn 3 cleanly and posts agentClose.
+  for (let i = 0; i < 256; i += 1) {
+    rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
+  }
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
+  assert.equal(rt.getState().agentQueueLen, 0);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
+
+  // Go-initiated host.agentClose clears queued entries for that conn.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 6 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 6, line: "{}" });
+  rt.host.agentClose(6);
+  assert.equal(rt.getState().agentQueueLen, 0);
+
+  // With handler attached, fail-closed drops queued items AND delivers agentClose to Go.
+  rt.host.setAgentHandler((msg) => wAgentEvents.push(msg));
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 4 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 4, line: "b".repeat(16 * 1024 * 1024 + 1) });
+  await flushMicrotasks(8);
+  assert.deepEqual(wAgentEvents, [{ type: "agentClose", connID: 4 }]);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 4 });
+  assert.equal(rt.host.agentSend(4, '{"ok":true}'), true);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentSend", connID: 4, line: '{"ok":true}' });
+  assert.equal(rt.host.agentSend(4, "x".repeat(64 * 1024 * 1024 + 1)), false);
+  rt.host.agentClose(4);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 4 });
+  rt.host.dispose();
+}
+
+async function testResizeObserverDevicePixelContentBox(hostMod) {
+  const { createHostController } = hostMod;
+  const makeFixture = ({ throwOnBoxOption = false } = {}) => {
+    const mqlMap = new Map();
+    const getMql = (q) => {
+      if (!mqlMap.has(q)) {
+        const listeners = new Map();
+        mqlMap.set(q, {
+          matches: false,
+          addEventListener(type, fn, opts) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push({ fn, once: Boolean(opts?.once) });
+          },
+          removeEventListener() {},
+          emit(type) {
+            const list = listeners.get(type) ?? [];
+            listeners.set(type, list.filter((x) => !x.once));
+            for (const x of list) x.fn({});
+          },
+        });
+      }
+      return mqlMap.get(q);
+    };
+    const canvas = {
+      style: {},
+      _rect: { left: 0.4, top: 0, width: 300.4, height: 200.4 },
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener() {},
+      getBoundingClientRect() { return this._rect; },
+      transferControlToOffscreen() { return { id: "offscreen" }; },
+      focus() {},
+    };
+    const body = { appendChild() {}, removeChild() {} };
+    const doc = {
+      visibilityState: "visible",
+      body,
+      activeElement: canvas,
+      hasFocus: () => true,
+      createElement: () => ({ style: {}, setAttribute() {}, appendChild() {}, focus() {} }),
+      addEventListener() {},
+      querySelector: () => null,
+    };
+    const win = {
+      innerWidth: 300,
+      innerHeight: 200,
+      devicePixelRatio: 1.25,
+      matchMedia: getMql,
+      addEventListener() {},
+    };
+    const observeCalls = [];
+    const posted = [];
+    let resizeCB = null;
+    let disconnected = false;
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      isMac: false,
+      createResizeObserver: (cb) => {
+        resizeCB = cb;
+        return {
+          observe(target, opts) {
+            observeCalls.push({ target, opts });
+            if (throwOnBoxOption && opts && opts.box === "device-pixel-content-box") {
+              throw new TypeError("unsupported box option");
+            }
+          },
+          disconnect() { disconnected = true; },
+        };
+      },
+      createWorker: () => ({
+        onmessage: null,
+        onerror: null,
+        postMessage(data) { posted.push(data); },
+        terminate() {},
+      }),
+    });
+    ctrl.start();
+    const decodeLastResize = () => {
+      const dv = new DataView(posted.at(-1));
+      return {
+        type: dv.getUint8(0),
+        width: dv.getFloat32(1, true),
+        height: dv.getFloat32(5, true),
+        scale: dv.getFloat32(9, true),
+        physWidth: dv.getUint32(13, true),
+        physHeight: dv.getUint32(17, true),
+      };
+    };
+    return { ctrl, win, canvas, getMql, observeCalls, posted, getResizeCB: () => resizeCB, isDisconnected: () => disconnected, decodeLastResize };
+  };
+
+  // 1. Authoritative devicePixelContentBoxSize with +-1 px subpixel offset.
+  const fx = makeFixture();
+  assert.equal(fx.canvas.style.writingMode, "horizontal-tb");
+  assert.equal(fx.observeCalls.length, 1);
+  assert.deepEqual(fx.observeCalls[0].opts, { box: "device-pixel-content-box" });
+  // Initial Math.round(Math.fround(300.4) * 1.25) = 375, Math.round(Math.fround(200.4) * 1.25) = 250.
+  assert.equal(fx.posted[0].state.physWidth, 375);
+  assert.equal(fx.posted[0].state.physHeight, 250);
+
+  // Ignore entry targeting another element; keep last matching entry.
+  fx.getResizeCB()([
+    { target: { other: true }, devicePixelContentBoxSize: [{ inlineSize: 999, blockSize: 888 }] },
+  ]);
+  assert.equal(fx.posted.length, 1);
+
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 374, blockSize: 249 }] },
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 376, blockSize: 251 }] },
+    { target: { other: true }, devicePixelContentBoxSize: [{ inlineSize: 777, blockSize: 666 }] },
+  ]);
+  assert.equal(fx.posted.length, 2);
+  assert.deepEqual(fx.decodeLastResize(), {
+    type: 1,
+    width: Math.fround(300.4),
+    height: Math.fround(200.4),
+    scale: 1.25,
+    physWidth: 376,
+    physHeight: 251,
+  });
+
+  // Same CSS size and DPR, shifting subpixel offset back by -1 px reports again.
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 375, blockSize: 250 }] },
+  ]);
+  assert.equal(fx.posted.length, 3);
+  assert.equal(fx.decodeLastResize().physWidth, 375);
+  assert.equal(fx.decodeLastResize().physHeight, 250);
+
+  // Invalid devicePixelContentBoxSize clears cached box and falls back safely.
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 376, blockSize: 251 }] },
+  ]);
+  assert.equal(fx.posted.length, 4);
+  assert.equal(fx.decodeLastResize().physWidth, 376);
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 0, blockSize: NaN }] },
+  ]);
+  assert.equal(fx.posted.length, 5);
+  assert.equal(fx.decodeLastResize().physWidth, 375);
+  assert.equal(fx.decodeLastResize().physHeight, 250);
+
+  // Zero canvas rect with valid entry clears cached box cleanly.
+  fx.canvas._rect = { left: 0, top: 0, width: 0, height: 0 };
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 100, blockSize: 100 }] },
+  ]);
+  assert.equal(fx.posted.length, 5);
+
+  // DPR change arriving before ResizeObserver must not reuse a stale box.
+  fx.canvas._rect = { left: 0, top: 0, width: 300, height: 200 };
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 374, blockSize: 249 }] },
+  ]);
+  assert.equal(fx.posted.length, 6);
+  assert.equal(fx.decodeLastResize().physWidth, 374);
+  fx.win.devicePixelRatio = 2;
+  fx.getMql("(resolution: 1.25dppx)").emit("change");
+  assert.equal(fx.posted.length, 7);
+  assert.equal(fx.decodeLastResize().scale, 2);
+  assert.equal(fx.decodeLastResize().physWidth, 600);
+  assert.equal(fx.decodeLastResize().physHeight, 400);
+
+  // ResizeObserver arriving before watchDPR must preserve the authoritative +-1 px box
+  // and must not regress to Math.round(css*dpr) or emit a duplicate resize packet.
+  fx.win.devicePixelRatio = 1.5;
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 451, blockSize: 299 }] },
+  ]);
+  assert.equal(fx.posted.length, 8);
+  assert.deepEqual(fx.decodeLastResize(), {
+    type: 1,
+    width: 300,
+    height: 200,
+    scale: 1.5,
+    physWidth: 451,
+    physHeight: 299,
+  });
+  fx.getMql("(resolution: 2dppx)").emit("change");
+  assert.equal(fx.posted.length, 8);
+  assert.equal(fx.decodeLastResize().physWidth, 451);
+  assert.equal(fx.decodeLastResize().physHeight, 299);
+
+  // Teardown disconnects observer and late callbacks exit before touching DOM or posting.
+  fx.ctrl.finalize(0, "");
+  assert.equal(fx.isDisconnected(), true);
+  let rectReadsAfterFinalize = 0;
+  fx.canvas.getBoundingClientRect = () => {
+    rectReadsAfterFinalize += 1;
+    return fx.canvas._rect;
+  };
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 601, blockSize: 400 }] },
+  ]);
+  assert.equal(rectReadsAfterFinalize, 0);
+  assert.equal(fx.posted.length, 8);
+
+  // 2. Old browser throwing on { box: "device-pixel-content-box" } falls back to observe(canvas).
+  const fb = makeFixture({ throwOnBoxOption: true });
+  assert.equal(fb.observeCalls.length, 2);
+  assert.deepEqual(fb.observeCalls[0].opts, { box: "device-pixel-content-box" });
+  assert.equal(fb.observeCalls[1].opts, undefined);
+  fb.canvas._rect = { left: 0, top: 0, width: 400, height: 300 };
+  fb.getResizeCB()([{ target: fb.canvas }]);
+  assert.equal(fb.posted.length, 2);
+  assert.equal(fb.decodeLastResize().physWidth, 500);
+  assert.equal(fb.decodeLastResize().physHeight, 375);
+  fb.ctrl.finalize(0, "");
+  assert.equal(fb.isDisconnected(), true);
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -5217,6 +5951,7 @@ async function main() {
   const workerMod = await import(workerURL);
   testKeyboardSharedVectors(hostMod);
   await testHostModule(hostMod);
+  await testResizeObserverDevicePixelContentBox(hostMod);
   await testTextBridgeDualPaths(hostMod);
   await testWorkerModule(workerMod);
   await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
@@ -5225,6 +5960,7 @@ async function main() {
   await testTextBridgeAriaIsolation4A2(hostMod);
   await testHostRelationProjection(hostMod);
   await testWebCacheAndParallelBoot5B2(hostMod, workerMod);
+  await testAgentBridge4B1(hostMod, workerMod);
 
   if (useExternalV8Cov) {
     testRealTimerSubprocess();
@@ -5502,6 +6238,43 @@ async function main() {
     ["host:fsa_writer_cap_data_too_large", hostCov, hostSource, "finishNativeDialog(rec, FILE_ERR_DATA_TOO_LARGE);", "async function saveViaFSA(rec, suggestedName) {"],
     ["host:relayBar_synthetic_escape_no_code", hostCov, hostSource, "return isEscapeKey(ev) ? \"Escape\" : \"\";", "function relayEscapeKey(ev) {", '"Escape"'],
     ["host:relayBar_retry_click_throw_restore_focus", hostCov, hostSource, "replyFileDialog(rec.reqID, \"open\", FILE_ERR_UNAVAILABLE);\n      restoreFocusIfOnBody();", "function openInputElement(rec, fromUserGesture) {", "restoreFocusIfOnBody();"],
+
+    // Wave 4-4B checks (ADR-084 Stage 4B-1, D2933 / D3612 precise coverage).
+    ["host:agent_disabled_default", hostCov, hostSource, "return Object.freeze({ enabled: false, relay: null });", "export function resolveBundleAgentConfig(doc, env = {}) {"],
+    ["host:agent_resolve_malformed_json", hostCov, hostSource, "// Ignore malformed bundle metadata and keep the Agent bridge disabled.", "export function resolveBundleAgentConfig(doc, env = {}) {"],
+    ["host:agent_bridge_call_resolve", hostCov, hostSource, "entry.resolve(msg.result);", "function handleLocalResponse(line) {"],
+    ["host:agent_bridge_error_reject", hostCov, hostSource, "entry.reject(makeAgentError(msg.error.code, msg.error.message));", "function handleLocalResponse(line) {"],
+    ["host:agent_bridge_inflight_cap", hostCov, hostSource, "if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {\n      return Promise.reject(makeAgentError(\"too_many_requests\", \"too many pending agent calls\"));\n    }\n    nextReqID += 1;", "function request(method, params) {", "too_many_requests"],
+    ["host:agent_bridge_tojson_recheck_cap", hostCov, hostSource, "if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {\n      return Promise.reject(makeAgentError(\"too_many_requests\", \"too many pending agent calls\"));\n    }\n    if (!isAgentUTF8WithinLimit(line, MAX_AGENT_LINE_BYTES))", "function request(method, params) {", "too_many_requests"],
+    ["host:agent_bridge_teardown_reject", hostCov, hostSource, "delete win.__ambiAgent;", "function dispose() {"],
+    ["host:agent_ws_bfcache_suspend_reconnect", hostCov, hostSource, 'phase = "suspended";', "function suspend() {"],
+    ["host:agent_relay_post_line", hostCov, hostSource, "const body = encodeAgentPostLine(session, msg.line);", "function handleWorkerMessage(msg) {"],
+    ["host:agent_replaced_stops_reconnect", hostCov, hostSource, 'phase = "replaced";', "function connectRelay() {"],
+    ["host:agent_post_fail_closes_remote", hostCov, hostSource, "failRemoteSession(item.session);", "function handlePostFailure(item) {"],
+    ["host:agent_close_post_fail_reconnects", hostCov, hostSource, "reconnectRelay();", "function handlePostFailure(item) {"],
+    ["host:agent_post_byte_cap", hostCov, hostSource, "bytes > MAX_AGENT_POST_QUEUE_BYTES - totalBytes", "function enqueuePost(session, body, isClose) {"],
+    ["host:agent_epoch_abort_guard_try", hostCov, hostSource, "const resp = await fetchImpl(url, opts);\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
+    ["host:agent_epoch_abort_guard_catch", hostCov, hostSource, "} catch {\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
+    ["host:agent_abort_resets_inflight_bytes", hostCov, hostSource, "postQueueBytes = 0;\n    inFlightPostBytes = 0;", "function abortPendingPosts() {"],
+    ["host:agent_close_cap_reconnects", hostCov, hostSource, "if (queuedCloseSessions.size >= MAX_AGENT_CLOSE_POSTS) {\n        reconnectRelay();\n        return;\n      }", "function enqueuePost(session, body, isClose) {", "reconnectRelay();"],
+    ["host:agent_finally_epoch_guard", hostCov, hostSource, "if (postAbortCtrl === ctrl && (ctrl !== null || epoch === relayEpoch)) {\n            postAbortCtrl = null;\n            inFlightPostBytes = 0;\n          }", "async function pumpPostQueue() {", "inFlightPostBytes = 0;"],
+    ["host:agent_invalid_conn_id_ignore", hostCov, hostSource, "if (!Number.isSafeInteger(connID) || connID <= 0) return;", "function handleWorkerMessage(msg) {"],
+    ["worker:agent_session_relay", workerCov, workerSource, "agentHandler(item.msg);", "function drainInbox() {"],
+    ["worker:agent_drop_queued_close", workerCov, workerSource, "if (agentHandler === null && dropQueuedAgentSession(connID)) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_line_limit_close", workerCov, workerSource, "if (typeof data.line !== \"string\" || data.line.length > MAX_AGENT_LINE_BYTES) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_queue_cap_close", workerCov, workerSource, "bytes > MAX_AGENT_SESSION_QUEUE_BYTES - sessBytes", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_fail_closed_notify_go", workerCov, workerSource, "pushAgentClose(connID);", "function failClosedAgentSession(connID) {"],
+    ["worker:agent_go_close_drops_queue", workerCov, workerSource, "dropQueuedAgentSession(connID);", "agentClose(connID) {"],
+
+    // Wave 5 W5-3 checks (ADR-137 Stage 1B-1, ResizeObserver device-pixel-content-box).
+    ["host:ro_extract_miss_target", hostCov, hostSource, "if (!matched) {\n    return { found: false, box: null };\n  }", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_extract_invalid_size", hostCov, hostSource, "return { found: true, box: null };", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_extract_valid_box", hostCov, hostSource, "physWidth: clamp(Math.round(inlineSize), MIN_PHYSICAL, MAX_PHYSICAL),", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_sample_uses_box", hostCov, hostSource, "physWidth: lastDevicePixelBox.physWidth,", "function sampleCanvasGeometry() {"],
+    ["host:ro_update_zero_geom_clear", hostCov, hostSource, "if (geom === null) {\n      lastDevicePixelBox = null;\n      return;\n    }", "function updateDevicePixelBoxFromEntries(entries) {"],
+    ["host:ro_observe_fallback_catch", hostCov, hostSource, "lastDevicePixelBox = null;\n      observer.observe(target);", "function observeCanvasDevicePixelBox(observer, target) {"],
+    ["host:ro_watchdpr_clear_stale", hostCov, hostSource, "if (lastDevicePixelBox !== null && lastDevicePixelBox.dpr !== nextDpr) {\n            lastDevicePixelBox = null;\n          }", "function watchDPR(signal) {"],
+    ["host:ro_cb_stopped_return", hostCov, hostSource, "if (finalized || fatalShown) return;\n        updateDevicePixelBoxFromEntries(entries);", "function bindInputs() {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

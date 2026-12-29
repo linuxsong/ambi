@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,7 +21,11 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-const ffiFailFastChildEnv = "AMBI_DARWIN_FFI_FAILFAST_CHILD"
+const (
+	ffiFailFastChildEnv    = "AMBI_DARWIN_FFI_FAILFAST_CHILD"
+	ffiFailFastArmedFD     = 3
+	ffiFailFastArmedSignal = "armed\n"
+)
 
 type ffiFailFastHandler struct {
 	platform.Handler
@@ -102,6 +107,11 @@ func runFFIFailFastChild(scenario string) int {
 				p.Quit()
 			case "watchdog":
 				p.Post(func() {
+					// Signal readiness after cold start and window creation so the parent
+					// separates startup jitter from the 100ms watchdog contract. Signal
+					// before windowShouldClose so OS preemption after arming the watchdog
+					// cannot race ahead of the pipe write and look like an early exit.
+					signalFFIFailFastArmed()
 					send(w.delegate, "windowShouldClose:", w.nsWindow)
 					// Block main thread to simulate an uninterruptible native modal loop
 					// so the default 100ms watchdog triggers os.Exit(2).
@@ -127,12 +137,24 @@ func runFFIFailFastChild(scenario string) int {
 	return 0
 }
 
-func spawnFFIFailFastChild(t *testing.T, scenario string, timeout time.Duration) (stderr string, exitCode int, err error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+func signalFFIFailFastArmed() {
+	f := os.NewFile(ffiFailFastArmedFD, "ffi-failfast-armed")
+	if f == nil {
+		fmt.Fprintln(os.Stderr, "child failed to open armed pipe fd 3")
+		os.Exit(15)
+	}
+	if _, err := f.WriteString(ffiFailFastArmedSignal); err != nil {
+		_ = f.Close()
+		fmt.Fprintf(os.Stderr, "child failed to write armed signal: %v\n", err)
+		os.Exit(16)
+	}
+	if err := f.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "child failed to close armed pipe: %v\n", err)
+		os.Exit(17)
+	}
+}
 
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+func configureFFIFailFastCmd(cmd *exec.Cmd, scenario string, stdout, stderr *bytes.Buffer) {
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "AMBI_GUI_TESTS=") || strings.HasPrefix(entry, ffiFailFastChildEnv+"=") {
@@ -142,21 +164,162 @@ func spawnFFIFailFastChild(t *testing.T, scenario string, timeout time.Duration)
 	}
 	env = append(env, ffiFailFastChildEnv+"="+scenario)
 	cmd.Env = env
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+}
+
+func childExitCode(err error) (int, error) {
+	if err == nil {
+		return 0, nil
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, err
+}
+
+func spawnFFIFailFastChild(t *testing.T, scenario string, timeout time.Duration) (stderr string, exitCode int, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
 	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+	configureFFIFailFastCmd(cmd, scenario, &outBuf, &errBuf)
 	err = cmd.Run()
 	if ctx.Err() != nil {
 		return errBuf.String(), -1, fmt.Errorf("child %s timed out after %v: %w", scenario, timeout, ctx.Err())
 	}
-	if err != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-			return errBuf.String(), exitErr.ExitCode(), nil
+	code, exitErr := childExitCode(err)
+	return errBuf.String(), code, exitErr
+}
+
+type armedSignalResult struct {
+	data string
+	err  error
+}
+
+func readArmedSignal(r *os.File) armedSignalResult {
+	var buf [32]byte
+	n := 0
+	for n < len(buf) {
+		k, err := r.Read(buf[n:])
+		n += k
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = nil
+			}
+			return armedSignalResult{data: string(buf[:n]), err: err}
 		}
-		return errBuf.String(), -1, err
+		if bytes.IndexByte(buf[:n], '\n') >= 0 {
+			break
+		}
 	}
-	return errBuf.String(), 0, nil
+	return armedSignalResult{data: string(buf[:n])}
+}
+
+func killAndWaitChild(cmd *exec.Cmd, waitCh <-chan error) error {
+	if cmd.Process != nil {
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return fmt.Errorf("kill child: %w", errors.Join(err, <-waitCh))
+		}
+	}
+	return <-waitCh
+}
+
+func waitChildWithTimeout(cmd *exec.Cmd, waitCh <-chan error, timeout time.Duration) (timedOut bool, err error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err = <-waitCh:
+		return false, err
+	case <-timer.C:
+		return true, killAndWaitChild(cmd, waitCh)
+	}
+}
+
+func spawnFFIFailFastWatchdogChild(t *testing.T, startupTimeout, watchdogTimeout time.Duration) (stderr string, exitCode int, startupElapsed, watchdogElapsed time.Duration, err error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		return "", -1, 0, 0, fmt.Errorf("create armed pipe: %w", err)
+	}
+	readClosed := false
+	closeRead := func() {
+		if !readClosed {
+			readClosed = true
+			_ = r.Close()
+		}
+	}
+	defer closeRead()
+
+	var outBuf, errBuf bytes.Buffer
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	configureFFIFailFastCmd(cmd, "watchdog", &outBuf, &errBuf)
+	cmd.ExtraFiles = []*os.File{w}
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		_ = w.Close()
+		return "", -1, 0, 0, fmt.Errorf("start watchdog child: %w", err)
+	}
+	// Close the parent's copy of the write end immediately so an early child exit
+	// delivers EOF on r instead of waiting until startupTimeout expires.
+	_ = w.Close()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	armedCh := make(chan armedSignalResult, 1)
+	go func() {
+		armedCh <- readArmedSignal(r)
+	}()
+
+	startupTimer := time.NewTimer(startupTimeout)
+	var armed armedSignalResult
+	select {
+	case armed = <-armedCh:
+		startupTimer.Stop()
+	case <-startupTimer.C:
+		startupElapsed = time.Since(start)
+		_ = killAndWaitChild(cmd, waitCh)
+		closeRead()
+		<-armedCh
+		return errBuf.String(), -1, startupElapsed, 0, fmt.Errorf("child watchdog startup timed out after %v before armed signal", startupTimeout)
+	}
+	closeRead()
+	startupElapsed = time.Since(start)
+
+	if armed.err != nil || armed.data != ffiFailFastArmedSignal {
+		timedOut, waitErr := waitChildWithTimeout(cmd, waitCh, watchdogTimeout)
+		code, exitErr := childExitCode(waitErr)
+		if timedOut {
+			if armed.err != nil {
+				return errBuf.String(), -1, startupElapsed, 0, fmt.Errorf("child watchdog armed pipe read failed (got=%q) and timed out after %v: %w", armed.data, watchdogTimeout, armed.err)
+			}
+			return errBuf.String(), -1, startupElapsed, 0, fmt.Errorf("child watchdog closed armed pipe invalidly (got=%q) and timed out after %v", armed.data, watchdogTimeout)
+		}
+		if exitErr != nil {
+			if armed.err != nil {
+				return errBuf.String(), -1, startupElapsed, 0, fmt.Errorf("child watchdog exited before armed signal (got=%q): %w", armed.data, errors.Join(armed.err, exitErr))
+			}
+			return errBuf.String(), -1, startupElapsed, 0, fmt.Errorf("child watchdog exited before armed signal (got=%q): %w", armed.data, exitErr)
+		}
+		if armed.err != nil {
+			return errBuf.String(), code, startupElapsed, 0, fmt.Errorf("child watchdog exited before armed signal with code %d (got=%q): %w", code, armed.data, armed.err)
+		}
+		return errBuf.String(), code, startupElapsed, 0, fmt.Errorf("child watchdog exited before armed signal with code %d (got=%q)", code, armed.data)
+	}
+
+	armedAt := time.Now()
+	timedOut, waitErr := waitChildWithTimeout(cmd, waitCh, watchdogTimeout)
+	watchdogElapsed = time.Since(armedAt)
+	if timedOut {
+		return errBuf.String(), -1, startupElapsed, watchdogElapsed, fmt.Errorf("child watchdog did not exit within %v after armed signal", watchdogTimeout)
+	}
+	code, exitErr := childExitCode(waitErr)
+	return errBuf.String(), code, startupElapsed, watchdogElapsed, exitErr
 }
 
 func TestFFIFailFastDarwinSubprocess(t *testing.T) {
@@ -219,14 +382,13 @@ func TestFFIFailFastDarwinSubprocess(t *testing.T) {
 	})
 
 	t.Run("WatchdogExitsWithCode2OnBlockedLoop", func(t *testing.T) {
-		start := time.Now()
-		stderr, code, err := spawnFFIFailFastChild(t, "watchdog", time.Second)
-		elapsed := time.Since(start)
+		stderr, code, startupElapsed, watchdogElapsed, err := spawnFFIFailFastWatchdogChild(t, 5*time.Second, 2*time.Second)
+		t.Logf("watchdog child timings: startup=%v post_armed=%v", startupElapsed, watchdogElapsed)
 		if err != nil {
-			t.Fatalf("spawn watchdog child (%v): %v\nstderr:\n%s", elapsed, err, stderr)
+			t.Fatalf("spawn watchdog child (startup=%v post_armed=%v): %v\nstderr:\n%s", startupElapsed, watchdogElapsed, err, stderr)
 		}
 		if code != 2 {
-			t.Fatalf("exit code = %d, want 2 (elapsed %v)\nstderr:\n%s", code, elapsed, stderr)
+			t.Fatalf("exit code = %d, want 2 (startup=%v post_armed=%v)\nstderr:\n%s", code, startupElapsed, watchdogElapsed, stderr)
 		}
 		for _, want := range []string{"darwin-watchdog-boom", "CloseRequested"} {
 			if !strings.Contains(stderr, want) {

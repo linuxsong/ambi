@@ -13,7 +13,7 @@ import (
 )
 
 type actTestPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	mu              sync.Mutex
 	handler         func(platform.ActivationPayload)
 	setNilCalls     int

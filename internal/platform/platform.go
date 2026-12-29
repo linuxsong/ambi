@@ -65,12 +65,14 @@ type Platform interface {
 	WriteClipboard(text string)
 	// OpenFiles shows a native open panel; done runs on the UI thread with
 	// nil paths when the user cancels. Canceling ctx closes the panel if
-	// supported and reports ErrCanceled.
+	// supported and reports ErrCanceled. Native backends must guard done
+	// with a per-request sync.Once so duplicate native triggers are silently suppressed.
 	OpenFiles(ctx context.Context, opts OpenOptions, done func(paths []string, err error))
 	// SaveFile shows a native save panel, which confirms replacing an
 	// existing file; done runs on the UI thread with the chosen path, ""
 	// when the user cancels. It creates no file. Canceling ctx closes the
-	// panel if supported and reports ErrCanceled.
+	// panel if supported and reports ErrCanceled. Native backends must guard done
+	// with a per-request sync.Once so duplicate native triggers are silently suppressed.
 	SaveFile(ctx context.Context, opts SaveOptions, done func(path string, err error))
 	// SetMenus installs native menu bars on macOS and Windows and reports item
 	// activation through onSelect. Platforms without a menu bar ignore it.
@@ -1932,17 +1934,45 @@ const (
 
 // ExternalDragEvent describes an OS drag hovering over, leaving, or dropping onto a window.
 type ExternalDragEvent struct {
-	Kind    ExternalDragKind
-	X, Y    float32
-	Formats ClipboardFormat
-	Allowed DragOperation
-	Data    ClipboardData // populated on ExternalDragDrop only
+	Kind        ExternalDragKind
+	X, Y        float32
+	Formats     ClipboardFormat
+	Allowed     DragOperation
+	AllowedSet  bool          // true when platform explicitly supplied Allowed (e.g. Wayland v3 source_actions(0) => DragNone; D4661)
+	ConfirmedOp DragOperation // optional single action confirmed by the OS protocol on Drop (e.g. Wayland wl_data_offer.action); narrows core finalOp without polluting Allowed
+	Data        ClipboardData // populated on ExternalDragDrop only
+	FileHandles []FileHandle  // streaming handles on ExternalDragDrop when available (D4470)
 }
 
 // ExternalDragHandler is optionally implemented by Handler to receive external
 // drag-and-drop events from the host OS.
 type ExternalDragHandler interface {
 	ExternalDrag(w Window, e ExternalDragEvent) DragOperation
+}
+
+// ExternalDragSource is optionally implemented by platforms that can start
+// outbound OS drag-and-drop sessions (ADR-083 stage 3, D4472, D4474, D4661).
+//
+// Ownership and lifecycle contract:
+//   - Returning a non-nil error means the session did not start and done will
+//     not run; the caller retains and immediately releases d's resources.
+//   - Returning nil hands off an active OS drag session and guarantees done
+//     runs at most once while the app remains alive, delivering the chosen
+//     operation on the UI thread.
+//   - Canceling ctx is a best-effort cancellation request where supported by
+//     the OS (macOS AppKit has no programmatic cancel API; Win32 cancels at
+//     the next QueryContinueDrag poll; X11/Wayland cancel pre-drop and await
+//     post-drop transfers). During window close while the app is still alive,
+//     the backend MUST still invoke done(DragNone) once all native callbacks
+//     and background writers have stopped reading d, so core can safely
+//     release Framework-Owned file handles and PendingImage. During normal app
+//     shutdown, core cancels ctx and forcibly releases Framework-Owned
+//     resources as a D4474 safety fallback without waiting indefinitely for
+//     done; any late done arrival is safely ignored.
+//   - Modal-loop backends (e.g. Win32 DoDragDrop) must launch from a top-level
+//     posted turn and hold DeferredDestroy on w while the drag loop runs.
+type ExternalDragSource interface {
+	StartExternalDrag(ctx context.Context, w Window, d ClipboardData, allowed DragOperation, done func(chosen DragOperation)) error
 }
 
 // TrayPanelAsyncResize is optionally implemented by a TrayPanel whose display

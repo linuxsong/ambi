@@ -303,13 +303,19 @@ type uiaBridge struct {
 	lastNotifiedFocusRID int32
 	scale                float64
 
-	tree       uiaTree
-	winState   uiaWindowSyncState
-	stagedRoot *platform.AXNode
-	stagedSeq  uint64
-	appliedSeq uint64
-	rootDirty  bool
-	eventQueue []uiaQueuedEvent
+	tree             uiaTree
+	textStore        uiaTextStore
+	textHandles      map[int32]*uiaTextFieldHandle
+	textDirty        uiaTextDirtyFlags
+	lastTextFocusRID int32
+	textEpoch        uint64
+	focusEpoch       uint64
+	winState         uiaWindowSyncState
+	stagedRoot       *platform.AXNode
+	stagedSeq        uint64
+	appliedSeq       uint64
+	rootDirty        bool
+	eventQueue       []uiaQueuedEvent
 }
 
 var _ accessKitBridge = (*uiaBridge)(nil)
@@ -326,8 +332,10 @@ func newUIABridge(w *window) *uiaBridge {
 		refuseNonClient:      w.overlay(),
 		focused:              w.axFocused(),
 		lastNotifiedFocusRID: -1,
+		lastTextFocusRID:     -1,
 		scale:                normalizeUIAScale(float64(w.scale())),
 		tree:                 tree,
+		textStore:            newUIATextStore(),
 	}
 }
 
@@ -377,7 +385,7 @@ func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgePlaceholder {
 		return b.rootDirty && b.stagedRoot != nil
 	}
-	return b.rootDirty || b.focusDirty || b.winState.dirty
+	return b.rootDirty || b.focusDirty || b.winState.dirty || b.textDirty != 0
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
@@ -394,7 +402,11 @@ func (b *uiaBridge) setRootWithSeq(root *platform.AXNode, seq uint64) {
 }
 
 func (b *uiaBridge) Invalidate() bool {
-	return false
+	if !b.Publishes() {
+		return false
+	}
+	b.markFocusedTextDirty()
+	return true
 }
 
 func (b *uiaBridge) SetScale(scale float64) {
@@ -409,10 +421,14 @@ func (b *uiaBridge) SetFocused(focused bool) {
 		return
 	}
 	b.focused = focused
+	b.focusEpoch++
 	if !focused {
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
+		if b.Publishes() {
+			b.markFocusedTextDirty()
+		}
 		return
 	}
 	b.focusDirty = true
@@ -630,12 +646,15 @@ func (w *window) syncUIAFocusState() {
 	if !ok || !b.Publishes() {
 		return
 	}
+	b.focusEpoch++
 	if !b.effectiveFocused() {
 		// Mirror SetFocused(false) synchronously so leave+return within one UI
 		// turn (without an intervening Update) still re-emits FocusChanged.
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
+		b.markFocusedTextDirty()
+		w.scheduleAccessibilityFlush()
 		return
 	}
 	b.focusDirty = true
@@ -652,6 +671,7 @@ func (b *uiaBridge) applyStagedRoot(promoteInvalidate, suppressEvents bool) {
 	for _, rec := range retired {
 		b.retireNodeCOM(rec)
 	}
+	b.syncTextFieldsOnTreeApply(retired)
 	if len(events) > 0 {
 		b.eventQueue = append(b.eventQueue, events...)
 	}
@@ -663,15 +683,18 @@ func (b *uiaBridge) Update() {
 	if b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive {
 		return
 	}
-	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && b.winState.dirty) {
+	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && (b.winState.dirty || b.textDirty != 0)) {
 		return
 	}
+	startFocusEpoch := b.focusEpoch
 	promoted := false
 	if b.rootDirty {
 		if b.state == uiaBridgePlaceholder {
 			if b.stagedRoot == nil {
 				b.rootDirty = false
-				b.focusDirty = false
+				if b.focusEpoch == startFocusEpoch {
+					b.focusDirty = false
+				}
 				return
 			}
 			promoteInvalidate := b.exposedPlaceholder
@@ -704,8 +727,13 @@ func (b *uiaBridge) Update() {
 			b.lastNotifiedFocusRID = -1
 			b.dropQueuedFocusEvents()
 		}
+		if b.textDirty != 0 || b.currentTextFocusRID() != b.lastTextFocusRID {
+			b.syncTextFields()
+		}
 	}
-	b.focusDirty = false
+	if b.focusEpoch == startFocusEpoch {
+		b.focusDirty = false
+	}
 }
 
 func (b *uiaBridge) popEvent() uiaQueuedEvent {
@@ -920,6 +948,9 @@ func (b *uiaBridge) Close() {
 	b.state = uiaBridgeClosed
 	b.exposedPlaceholder = false
 	b.focusDirty = false
+	b.focusEpoch++
+	b.textEpoch++
+	b.clearTextFields()
 	b.winState = uiaWindowSyncState{}
 	b.lastNotifiedFocusRID = -1
 	b.stagedRoot = nil
@@ -1965,8 +1996,3 @@ func (n *uiaBridgeNode) windowIsTopmost(out *int32) uint32 {
 	*out = boolToCOM(b.w.hwnd != 0 && call(procGetWindowLongPtrW, b.w.hwnd, gwlExStyle)&wsExTopmost != 0)
 	return 0
 }
-func (*uiaBridgeNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {
-	return uiaENotImpl
-}
-func (*uiaBridgeNode) textGetDocumentRange(*uintptr) uint32      { return uiaENotImpl }
-func (*uiaBridgeNode) textGetCaretRange(*int32, *uintptr) uint32 { return uiaENotImpl }

@@ -58,13 +58,11 @@ func stage3BCallProviderRangeFromPoint(textObj comObject, x, y float64, out *uin
 	return hr
 }
 
-func readR8SafeArray(sa uintptr, destroy bool) ([]float64, bool) {
+func readR8SafeArray(sa uintptr) ([]float64, bool) {
 	if sa == 0 {
 		return nil, false
 	}
-	if destroy {
-		defer call(procUiaSafeArrayDestroy, sa)
-	}
+	defer call(procUiaSafeArrayDestroy, sa)
 	if findProcs([]*windows.LazyProc{procTestSafeArrayGetLBound, procTestSafeArrayGetUBound, procUiaSafeArrayAccessData, procUiaSafeArrayUnaccessData}) != nil {
 		return nil, false
 	}
@@ -87,13 +85,11 @@ func readR8SafeArray(sa uintptr, destroy bool) ([]float64, bool) {
 	return out, true
 }
 
-func readUnknownSafeArray(sa uintptr, destroy bool) ([]uintptr, bool) {
+func readUnknownSafeArray(sa uintptr) ([]uintptr, bool) {
 	if sa == 0 {
 		return nil, false
 	}
-	if destroy {
-		defer call(procUiaSafeArrayDestroy, sa)
-	}
+	defer call(procUiaSafeArrayDestroy, sa)
 	if findProcs([]*windows.LazyProc{procTestSafeArrayGetLBound, procTestSafeArrayGetUBound, procUiaSafeArrayAccessData, procUiaSafeArrayUnaccessData}) != nil {
 		return nil, false
 	}
@@ -122,12 +118,12 @@ func readUnknownSafeArray(sa uintptr, destroy bool) ([]uintptr, bool) {
 	return out, true
 }
 
-func stage3BGetRangeText(t *testing.T, r uintptr, maxLen int32) string {
+func stage3BGetRangeText(t *testing.T, r uintptr) string {
 	t.Helper()
 	var bstr uintptr
-	hr := comObject(r).call(uiaProvRangeGetText, uintptr(uint32(maxLen)), uintptr(unsafe.Pointer(&bstr)))
+	hr := comObject(r).call(uiaProvRangeGetText, uintptr(^uint32(0)), uintptr(unsafe.Pointer(&bstr)))
 	if hr != 0 || bstr == 0 {
-		t.Fatalf("GetText(%d) failed: hr=%#x bstr=%#x", maxLen, hr, bstr)
+		t.Fatalf("GetText(-1) failed: hr=%#x bstr=%#x", hr, bstr)
 	}
 	defer call(procUiaSysFreeString, bstr)
 	return readBSTR(bstr)
@@ -229,12 +225,12 @@ func (h *stage3BTextHandler) SelectText(start, end int) {
 	}
 }
 
-func makeStage3BPlainLine(text string, x, y, w, h float32, rtl bool) platform.TextLine {
+func makeStage3BPlainLine(text string, x, y, w, h float32) platform.TextLine {
 	clusters := make([]int, 0, len(text))
 	cx := make([]float32, 0, len(text))
 	cw := make([]float32, 0, len(text))
 	pos := 0
-	var curX float32 = x
+	curX := x
 	for _, r := range text {
 		sz := len(string(r))
 		clusters = append(clusters, sz)
@@ -251,20 +247,19 @@ func makeStage3BPlainLine(text string, x, y, w, h float32, rtl bool) platform.Te
 		Y:            y,
 		Width:        w,
 		Height:       h,
-		RightToLeft:  rtl,
 		Clusters:     clusters,
 		ClusterX:     cx,
 		ClusterWidth: cw,
 	}
 }
 
-func makeStage3BRoot(focusID string, sec bool) *platform.AXNode {
+func makeStage3BRoot(sec bool) *platform.AXNode {
 	return &platform.AXNode{
 		ID: "win", Role: "window", Label: "Stage3B", W: 640, H: 480, Checked: -1,
 		Children: []*platform.AXNode{
 			{
 				ID: "ed", Role: "textfield", Label: "Editor", Value: "Hello World",
-				Actions: []string{"set_value", "focus"}, Focused: focusID == "ed",
+				Actions: []string{"set_value", "focus"}, Focused: true,
 				X: 10, Y: 20, W: 200, H: 40, Checked: -1,
 				Children: []*platform.AXNode{
 					{ID: "ed-child", Role: "statictext", Label: "Child", X: 10, Y: 20, W: 40, H: 20, Checked: -1},
@@ -272,13 +267,13 @@ func makeStage3BRoot(focusID string, sec bool) *platform.AXNode {
 			},
 			{
 				ID: "srch", Role: "searchbox", Label: "Search", Value: "FindMe",
-				Actions: []string{"set_value", "focus"}, Focused: focusID == "srch",
-				X: 10, Y: 70, W: 200, H: 30, Checked: -1,
+				Actions: []string{"set_value", "focus"},
+				X:       10, Y: 70, W: 200, H: 30, Checked: -1,
 			},
 			{
 				ID: "cb-ed", Role: "combobox", Label: "EditCombo", Editable: true, Value: "Opt1",
-				Actions: []string{"set_value", "focus"}, Focused: focusID == "cb-ed",
-				X: 10, Y: 110, W: 200, H: 30, Checked: -1,
+				Actions: []string{"set_value", "focus"},
+				X:       10, Y: 110, W: 200, H: 30, Checked: -1,
 			},
 			{
 				ID: "cb-ro", Role: "combobox", Label: "ReadOnlyCombo", Value: "Static",
@@ -286,8 +281,8 @@ func makeStage3BRoot(focusID string, sec bool) *platform.AXNode {
 			},
 			{
 				ID: "pw", Role: "textfield", Label: "Pass", Secure: sec, Value: "secret",
-				Actions: []string{"set_value", "focus"}, Focused: focusID == "pw",
-				X: 10, Y: 190, W: 200, H: 30, Checked: -1,
+				Actions: []string{"set_value", "focus"},
+				X:       10, Y: 190, W: 200, H: 30, Checked: -1,
 			},
 			{
 				ID: "dis-ed", Role: "textfield", Label: "DisabledEdit", Disabled: true, Value: "No",
@@ -295,8 +290,8 @@ func makeStage3BRoot(focusID string, sec bool) *platform.AXNode {
 			},
 			{
 				ID: "empty", Role: "textfield", Label: "Empty", Value: "",
-				Actions: []string{"set_value", "focus"}, Focused: focusID == "empty",
-				X: 10, Y: 270, W: 200, H: 30, Checked: -1,
+				Actions: []string{"set_value", "focus"},
+				X:       10, Y: 270, W: 200, H: 30, Checked: -1,
 			},
 			{
 				ID: "btn", Role: "button", Label: "Btn", Actions: []string{"press"},
@@ -325,13 +320,13 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		Text:   "Hello World",
 		Anchor: 0,
 		Caret:  5,
-		Lines:  []platform.TextLine{makeStage3BPlainLine("Hello World", 10, 20, 110, 20, false)},
+		Lines:  []platform.TextLine{makeStage3BPlainLine("Hello World", 10, 20, 110, 20)},
 	}
 	h.unfocusedByID["ed"] = platform.UnfocusedText{
 		Text: "Hello World",
 		Source: &platform.TextLineSource{
 			Count: 1,
-			At:    func(int) platform.TextLine { return makeStage3BPlainLine("Hello World", 10, 20, 110, 20, false) },
+			At:    func(int) platform.TextLine { return makeStage3BPlainLine("Hello World", 10, 20, 110, 20) },
 		},
 	}
 	h.unfocusedByID["srch"] = platform.UnfocusedText{Text: "FindMe"}
@@ -342,7 +337,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		Text:   "secret",
 		Anchor: 1,
 		Caret:  4,
-		Lines:  []platform.TextLine{makeStage3BPlainLine("secret", 10, 190, 60, 20, false)},
+		Lines:  []platform.TextLine{makeStage3BPlainLine("secret", 10, 190, 60, 20)},
 	}
 	h.unfocusedByID["empty"] = platform.UnfocusedText{Text: ""}
 	h.useUncompLay = true
@@ -369,7 +364,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	// Activate via real WM_GETOBJECT with staged root (two-phase baseline).
 	w.ime.focused = true
 	w.syncAccessibilityFocus()
-	w.SetAccessibility(makeStage3BRoot("ed", true))
+	w.SetAccessibility(makeStage3BRoot(true))
 	if err := triggerRealWMGetObject(w.hwnd); err != nil {
 		t.Fatalf("triggerRealWMGetObject: %v", err)
 	}
@@ -463,7 +458,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("DocumentRange hr=%#x docR=%#x", hr, docR)
 	}
 	defer uiaRangeReleaseBase(docR)
-	if got := stage3BGetRangeText(t, docR, -1); got != "Hello World" {
+	if got := stage3BGetRangeText(t, docR); got != "Hello World" {
 		t.Fatalf("DocumentRange.GetText = %q, want Hello World", got)
 	}
 	if hr := edTextObj.call(uiaProvTextGetCaretRange, uintptr(unsafe.Pointer(&isActive)), uintptr(unsafe.Pointer(&caretR))); hr != 0 || isActive == 0 || caretR == 0 {
@@ -475,11 +470,11 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	if hr := edTextObj.call(uiaProvTextGetSelection, uintptr(unsafe.Pointer(&selSA))); hr != 0 || selSA == 0 {
 		t.Fatalf("GetSelection hr=%#x sa=%#x", hr, selSA)
 	}
-	selItems, ok := readUnknownSafeArray(selSA, true)
+	selItems, ok := readUnknownSafeArray(selSA)
 	if !ok || len(selItems) != 1 {
 		t.Fatalf("GetSelection items = %d (ok=%v), want 1", len(selItems), ok)
 	}
-	if got := stage3BGetRangeText(t, selItems[0], -1); got != "Hello" {
+	if got := stage3BGetRangeText(t, selItems[0]); got != "Hello" {
 		uiaRangeReleaseBase(selItems[0])
 		t.Fatalf("GetSelection[0].GetText = %q, want Hello", got)
 	}
@@ -488,7 +483,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	if hr := edTextObj.call(uiaProvTextGetVisibleRanges, uintptr(unsafe.Pointer(&visSA))); hr != 0 || visSA == 0 {
 		t.Fatalf("GetVisibleRanges hr=%#x sa=%#x", hr, visSA)
 	}
-	visItems, ok := readUnknownSafeArray(visSA, true)
+	visItems, ok := readUnknownSafeArray(visSA)
 	if !ok || len(visItems) != 1 {
 		t.Fatalf("GetVisibleRanges items = %d (ok=%v), want 1", len(visItems), ok)
 	}
@@ -575,7 +570,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 			uiaRangeReleaseBase(pr)
 			t.Fatalf("RangeFromPoint(%s) Expand(Char) hr=%#x", tc.name, hr)
 		}
-		if got := stage3BGetRangeText(t, pr, -1); got != tc.wantCh {
+		if got := stage3BGetRangeText(t, pr); got != tc.wantCh {
 			uiaRangeReleaseBase(pr)
 			t.Fatalf("RangeFromPoint(%s)->Char = %q, want %q", tc.name, got, tc.wantCh)
 		}
@@ -618,7 +613,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		w.hidden = false
 		t.Fatalf("hidden GetVisibleRanges hr=%#x sa=%#x", hr, hidVis)
 	}
-	if items, ok := readUnknownSafeArray(hidVis, true); !ok || len(items) != 0 {
+	if items, ok := readUnknownSafeArray(hidVis); !ok || len(items) != 0 {
 		w.hidden = false
 		t.Fatalf("hidden GetVisibleRanges = %d (ok=%v), want empty SAFEARRAY", len(items), ok)
 	}
@@ -628,7 +623,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		w.hidden = false
 		t.Fatalf("hidden GetBoundingRectangles hr=%#x sa=%#x", hr, hidRects)
 	}
-	if vals, ok := readR8SafeArray(hidRects, true); !ok || len(vals) != 0 {
+	if vals, ok := readR8SafeArray(hidRects); !ok || len(vals) != 0 {
 		w.hidden = false
 		t.Fatalf("hidden GetBoundingRectangles = %v (ok=%v), want empty SAFEARRAY", vals, ok)
 	}
@@ -640,7 +635,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		w.minimized = false
 		t.Fatalf("minimized GetBoundingRectangles hr=%#x sa=%#x", hr, minRects)
 	}
-	if vals, ok := readR8SafeArray(minRects, true); !ok || len(vals) != 0 {
+	if vals, ok := readR8SafeArray(minRects); !ok || len(vals) != 0 {
 		w.minimized = false
 		t.Fatalf("minimized GetBoundingRectangles = %v (ok=%v), want empty SAFEARRAY", vals, ok)
 	}
@@ -694,7 +689,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("FindText(world, ic) hr=%#x r=%#x", hr, foundR)
 	}
 	call(procUiaSysFreeString, bNeedle)
-	if got := stage3BGetRangeText(t, foundR, -1); got != "World" {
+	if got := stage3BGetRangeText(t, foundR); got != "World" {
 		uiaRangeReleaseBase(foundR)
 		t.Fatalf("FindText match = %q, want World", got)
 	}
@@ -744,7 +739,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	if hr := comObject(docR).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&rectsSA))); hr != 0 || rectsSA == 0 {
 		t.Fatalf("GetBoundingRectangles hr=%#x", hr)
 	}
-	rVals, ok := readR8SafeArray(rectsSA, true)
+	rVals, ok := readR8SafeArray(rectsSA)
 	if !ok || len(rVals) != 4 || rVals[0] != float64(origin.x)+10 || rVals[1] != float64(origin.y)+20 || rVals[2] != 110 || rVals[3] != 20 {
 		t.Fatalf("GetBoundingRectangles = %v (ok=%v), origin=(%d,%d)", rVals, ok, origin.x, origin.y)
 	}
@@ -761,7 +756,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	if hr := comObject(docR).call(uiaProvRangeGetChildren, uintptr(unsafe.Pointer(&chSA))); hr != 0 || chSA == 0 {
 		t.Fatalf("GetChildren hr=%#x sa=%#x", hr, chSA)
 	}
-	chItems, ok := readUnknownSafeArray(chSA, true)
+	chItems, ok := readUnknownSafeArray(chSA)
 	if !ok || len(chItems) != 0 {
 		t.Fatalf("GetChildren len=%d ok=%v, want 0", len(chItems), ok)
 	}
@@ -841,7 +836,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("pw DocumentRange hr=%#x", hr)
 	}
 	defer uiaRangeReleaseBase(pwDoc)
-	if got := stage3BGetRangeText(t, pwDoc, -1); got != strings.Repeat(uiaPasswordBullet, 6) {
+	if got := stage3BGetRangeText(t, pwDoc); got != strings.Repeat(uiaPasswordBullet, 6) {
 		t.Fatalf("password GetText = %q, want 6 bullets", got)
 	}
 	bPlain := uiaAllocBSTR("secret")
@@ -879,12 +874,12 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		h.docText = cur
 		h.textByID["ed"] = platform.AccessibleText{
 			ID: "ed", Text: cur, Anchor: 0, Caret: 0,
-			Lines: []platform.TextLine{makeStage3BPlainLine(cur, 10, 20, float32(len(cur)*10), 20, false)},
+			Lines: []platform.TextLine{makeStage3BPlainLine(cur, 10, 20, float32(len(cur)*10), 20)},
 		}
 		b.Invalidate()
 		p.flushAccessibility()
 		// Read-only GetText must persist remapped rev so the range never falls behind the ring.
-		if got := stage3BGetRangeText(t, persistR, -1); got != "ello" {
+		if got := stage3BGetRangeText(t, persistR); got != "ello" {
 			t.Fatalf("edit %d: remapped GetText = %q, want ello", i+1, got)
 		}
 	}
@@ -906,7 +901,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 			t.Fatalf("%s DocumentRange hr=%#x", label, hr)
 		}
 		defer uiaRangeReleaseBase(fbDoc)
-		if got := stage3BGetRangeText(t, fbDoc, -1); got != "FallbackEdit" {
+		if got := stage3BGetRangeText(t, fbDoc); got != "FallbackEdit" {
 			t.Fatalf("%s fallback GetText = %q, want FallbackEdit", label, got)
 		}
 	}
@@ -926,14 +921,14 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 			t.Fatalf("getEdDocText DocumentRange hr=%#x r=%#x", hr, r)
 		}
 		defer uiaRangeReleaseBase(r)
-		return stage3BGetRangeText(t, r, -1)
+		return stage3BGetRangeText(t, r)
 	}
 	oldText := getEdDocText()
 	newText := "CAS-Committed"
 	h.docText = newText
 	h.textByID["ed"] = platform.AccessibleText{
 		ID: "ed", Text: newText, Anchor: 0, Caret: 3,
-		Lines: []platform.TextLine{makeStage3BPlainLine(newText, 10, 20, float32(len(newText)*10), 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine(newText, 10, 20, float32(len(newText)*10), 20)},
 	}
 	b.eventQueue = nil
 	reentered := false
@@ -975,13 +970,13 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	h.docText = rcText
 	h.textByID["ed"] = platform.AccessibleText{
 		ID: "ed", Text: rcText, Anchor: 0, Caret: 3,
-		Lines: []platform.TextLine{makeStage3BPlainLine(rcText, 10, 20, float32(len(rcText)*10), 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine(rcText, 10, 20, float32(len(rcText)*10), 20)},
 	}
 	rcTriggered := false
 	h.onTextLines = func(string) {
 		if !rcTriggered {
 			rcTriggered = true
-			w.SetAccessibility(makeStage3BRoot("ed", true))
+			w.SetAccessibility(makeStage3BRoot(true))
 		}
 	}
 	b.eventQueue = nil
@@ -1005,7 +1000,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	h.docText = fcText
 	h.textByID["ed"] = platform.AccessibleText{
 		ID: "ed", Text: fcText, Anchor: 0, Caret: 3,
-		Lines: []platform.TextLine{makeStage3BPlainLine(fcText, 10, 20, float32(len(fcText)*10), 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine(fcText, 10, 20, float32(len(fcText)*10), 20)},
 	}
 	fcTriggered := false
 	h.onTextLines = func(string) {
@@ -1082,10 +1077,10 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	uiaRangeReleaseBase(afterFocusR)
 
 	// 10. Secure false -> true transition immediately clears plaintext inside applyStagedRoot.
-	w.SetAccessibility(makeStage3BRoot("ed", false))
+	w.SetAccessibility(makeStage3BRoot(false))
 	p.flushAccessibility()
-	w.SetAccessibility(makeStage3BRoot("ed", true))
-	b.setRootWithSeq(makeStage3BRoot("ed", true), b.stagedSeq+1)
+	w.SetAccessibility(makeStage3BRoot(true))
+	b.setRootWithSeq(makeStage3BRoot(true), b.stagedSeq+1)
 	b.applyStagedRoot(false, false)
 	if st, ok := b.text.store.Field(b.tree.nodes[uiaNodeKey{id: "pw"}].runtimeID); !ok || !st.snap.secure || st.snap.text != "" {
 		t.Fatalf("Secure transition leaked plaintext: ok=%v snap=%+v", ok, st.snap)
@@ -1363,11 +1358,11 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 	h.docText = pwText
 	h.textByID["pw"] = platform.AccessibleText{
 		ID: "pw", Text: pwText, Anchor: 0, Caret: 1,
-		Lines: []platform.TextLine{makeStage3BPlainLine(pwText, 10, 20, 40, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine(pwText, 10, 20, 40, 20)},
 	}
 	h.textByID["sc-ed"] = platform.AccessibleText{
 		ID: "sc-ed", Text: "ScrollMe0123", Anchor: 0, Caret: 0,
-		Lines: []platform.TextLine{makeStage3BPlainLine("ScrollMe0123", 40, 55, 120, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("ScrollMe0123", 40, 55, 120, 20)},
 	}
 
 	p, w, stop := newUIATestWindow(t, platform.WindowOptions{
@@ -1534,7 +1529,7 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 	if hr := comObject(scDoc).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&scRectsSA))); hr != 0 || scRectsSA == 0 {
 		t.Fatalf("sc-ed GetBoundingRectangles hr=%#x", hr)
 	}
-	scVals, ok := readR8SafeArray(scRectsSA, true)
+	scVals, ok := readR8SafeArray(scRectsSA)
 	// Line starts at content (40,55) width 120, height 20; shift (-20,-15) -> client (20,40,120,20),
 	// clipped to scrollarea client rect (20,40,100,30) -> (20,40,100,20).
 	if !ok || len(scVals) != 4 || scVals[0] != float64(origin.x)+20 || scVals[1] != float64(origin.y)+40 || scVals[2] != 100 || scVals[3] != 20 {
@@ -1549,7 +1544,7 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 		uiaRangeReleaseBase(scPtR)
 		t.Fatalf("sc-ed Expand(Char) hr=%#x", hr)
 	}
-	if got := stage3BGetRangeText(t, scPtR, -1); got != "r" {
+	if got := stage3BGetRangeText(t, scPtR); got != "r" {
 		uiaRangeReleaseBase(scPtR)
 		t.Fatalf("sc-ed RangeFromPoint->Char = %q, want r", got)
 	}
@@ -1561,7 +1556,7 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 	if hr := comObject(scDoc).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&scRectsSA))); hr != 0 || scRectsSA == 0 {
 		t.Fatalf("sc-ed shifted GetBoundingRectangles hr=%#x", hr)
 	}
-	scVals, ok = readR8SafeArray(scRectsSA, true)
+	scVals, ok = readR8SafeArray(scRectsSA)
 	// Scrollarea client rect stays (20,40,100,30); shift (-10,-15) -> line client x=30..150, clipped to 30..120 (w=90).
 	if !ok || len(scVals) != 4 || scVals[0] != float64(origin.x)+30 || scVals[1] != float64(origin.y)+40 || scVals[2] != 90 || scVals[3] != 20 {
 		t.Fatalf("sc-ed shifted clipped rects = %v (ok=%v), origin=(%d,%d)", scVals, ok, origin.x, origin.y)
@@ -1592,7 +1587,7 @@ func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
 	noTH := &stage3BNoTargetHandler{
 		text: platform.AccessibleText{
 			ID: "nt-ed", Text: "NoTarget", Anchor: 0, Caret: 2,
-			Lines: []platform.TextLine{makeStage3BPlainLine("NoTarget", 10, 10, 80, 20, false)},
+			Lines: []platform.TextLine{makeStage3BPlainLine("NoTarget", 10, 10, 80, 20)},
 		},
 	}
 	wNTraw, err := p.NewWindow(platform.WindowOptions{Title: "Stage3B NoTarget", Width: 300, Height: 200, Hidden: true}, noTH)
@@ -1674,20 +1669,20 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 	h.unfocusedByID["pw"] = platform.UnfocusedText{MaskedLength: 6}
 	srcV1 := &platform.TextLineSource{
 		Count: 1,
-		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 70, 60, 20, false) },
+		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 70, 60, 20) },
 	}
 	srcV2 := &platform.TextLineSource{
 		Count: 1,
-		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 90, 60, 20, false) },
+		At:    func(int) platform.TextLine { return makeStage3BPlainLine("Static", 10, 90, 60, 20) },
 	}
 	h.unfocusedByID["plain"] = platform.UnfocusedText{Text: "Static", Source: srcV1}
 	h.textByID["foc-pw"] = platform.AccessibleText{
 		ID: "foc-pw", Text: "secret", Anchor: 0, Caret: 2,
-		Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 110, 60, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 110, 60, 20)},
 	}
 	h.textByID["replan-ed"] = platform.AccessibleText{
 		ID: "replan-ed", Text: "aX中!", Anchor: 0, Caret: 1,
-		Lines: []platform.TextLine{makeStage3BPlainLine("aX中!", 10, 150, 40, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("aX中!", 10, 150, 40, 20)},
 	}
 	h.docText = "aX中!"
 
@@ -1735,7 +1730,7 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 			t.Fatalf("%s DocumentRange hr=%#x", id, hr)
 		}
 		defer uiaRangeReleaseBase(r)
-		return stage3BGetRangeText(t, r, -1)
+		return stage3BGetRangeText(t, r)
 	}
 	hasEvent := func(br *uiaBridge, id string, evID int32) bool {
 		for _, ev := range br.eventQueue {
@@ -1791,7 +1786,7 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 	}
 	var origin point
 	call(procClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&origin)))
-	if vals, ok := readR8SafeArray(plainRectsSA, true); !ok || len(vals) != 4 || vals[1] != float64(origin.y)+90 {
+	if vals, ok := readR8SafeArray(plainRectsSA); !ok || len(vals) != 4 || vals[1] != float64(origin.y)+90 {
 		t.Fatalf("plain updated rect = %v (ok=%v), want top=%d", vals, ok, origin.y+90)
 	}
 
@@ -1805,7 +1800,7 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 	h.textCalls = nil
 	h.textByID["foc-pw"] = platform.AccessibleText{
 		ID: "foc-pw", Text: "longer-pw", Anchor: 0, Caret: 3,
-		Lines: []platform.TextLine{makeStage3BPlainLine("longer-pw", 10, 110, 90, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("longer-pw", 10, 110, 90, 20)},
 	}
 	w.SetAccessibility(buildRoot("foc-pw", false))
 	p.flushAccessibility()
@@ -1861,7 +1856,7 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 		h.docText = "aé中!"
 		newAt := platform.AccessibleText{
 			ID: "replan-ed", Text: "aé中!", Anchor: 0, Caret: 1,
-			Lines: []platform.TextLine{makeStage3BPlainLine("aé中!", 10, 150, 40, 20, false)},
+			Lines: []platform.TextLine{makeStage3BPlainLine("aé中!", 10, 150, 40, 20)},
 		}
 		h.textByID["replan-ed"] = newAt
 		b.text.store.SyncFocused(replanRID, newAt, b.textFieldMeta(b.tree.nodes[uiaNodeKey{id: "replan-ed"}]))
@@ -1916,7 +1911,7 @@ func TestWin32UIAStage3BR2Regressions(t *testing.T) {
 		textByID: map[string]platform.AccessibleText{
 			"sec-ed": {
 				ID: "sec-ed", Text: "secret", Anchor: 0, Caret: 5,
-				Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 10, 60, 20, false)},
+				Lines: []platform.TextLine{makeStage3BPlainLine("secret", 10, 10, 60, 20)},
 			},
 		},
 		focusID: "sec-ed",

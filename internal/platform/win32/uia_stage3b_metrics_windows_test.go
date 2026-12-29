@@ -35,7 +35,7 @@ func TestWin32UIANativeStage3BMetrics(t *testing.T) {
 	h.docText = "Metrics text"
 	h.textByID["ed"] = platform.AccessibleText{
 		ID: "ed", Text: "Metrics text", Anchor: 0, Caret: 7,
-		Lines: []platform.TextLine{makeStage3BPlainLine("Metrics text", 10, 10, 120, 20, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("Metrics text", 10, 10, 120, 20)},
 	}
 	h.unfocusedByID["ed"] = platform.UnfocusedText{Text: "Metrics text"}
 
@@ -45,7 +45,7 @@ func TestWin32UIANativeStage3BMetrics(t *testing.T) {
 	installSkipDisconnectAllGuard(t, p)
 	defer stop()
 
-	root := makeStage3BRoot("ed", true)
+	root := makeStage3BRoot(true)
 	b := w.ax.adapter.(*uiaBridge)
 
 	// Unactivated text window: zero allocs, zero text handler calls, zero COM pools.

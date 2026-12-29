@@ -38,9 +38,6 @@ const (
 	uiaVtblTPSupSel     = 8
 	uiaVtblTP2FromAnnot = 9
 	uiaVtblTP2Caret     = 10
-
-	uiaVtblTRArrLen  = 3
-	uiaVtblTRArrElem = 4
 )
 
 var (
@@ -219,7 +216,7 @@ func makeStage3BHostHandler(text string) *stage3BTextHandler {
 	h.docText = text
 	h.textByID["ed"] = platform.AccessibleText{
 		ID: "ed", Text: text, Anchor: 0, Caret: 5,
-		Lines: []platform.TextLine{makeStage3BPlainLine(text, 20, 20, float32(len(text)*10), 24, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine(text, 20, 20, float32(len(text)*10), 24)},
 	}
 	h.unfocusedByID["ed"] = platform.UnfocusedText{Text: text}
 	h.unfocusedByID["srch"] = platform.UnfocusedText{Text: "Query"}
@@ -227,7 +224,7 @@ func makeStage3BHostHandler(text string) *stage3BTextHandler {
 	h.unfocusedByID["pw"] = platform.UnfocusedText{MaskedLength: 7}
 	h.textByID["pw"] = platform.AccessibleText{
 		ID: "pw", Text: "hunter2", Anchor: 1, Caret: 4,
-		Lines: []platform.TextLine{makeStage3BPlainLine("hunter2", 20, 190, 70, 24, false)},
+		Lines: []platform.TextLine{makeStage3BPlainLine("hunter2", 20, 190, 70, 24)},
 	}
 	h.unfocusedByID["empty"] = platform.UnfocusedText{Text: ""}
 	return h
@@ -352,7 +349,7 @@ func TestWin32UIANativeStage3BMTAE2E(t *testing.T) {
 				h.docText = "Hello Brave World"
 				h.textByID["ed"] = platform.AccessibleText{
 					ID: "ed", Text: "Hello Brave World", Anchor: 0, Caret: 11,
-					Lines: []platform.TextLine{makeStage3BPlainLine("Hello Brave World", 20, 20, 170, 24, false)},
+					Lines: []platform.TextLine{makeStage3BPlainLine("Hello Brave World", 20, 20, 170, 24)},
 				}
 				h.focusID = "ed"
 				w.SetAccessibility(makeStage3BHostTree("ed", "Hello Brave World"))
@@ -361,7 +358,7 @@ func TestWin32UIANativeStage3BMTAE2E(t *testing.T) {
 			case line == "CMD:SEL_ONLY":
 				h.textByID["ed"] = platform.AccessibleText{
 					ID: "ed", Text: "Hello Brave World", Anchor: 6, Caret: 11,
-					Lines: []platform.TextLine{makeStage3BPlainLine("Hello Brave World", 20, 20, 170, 24, false)},
+					Lines: []platform.TextLine{makeStage3BPlainLine("Hello Brave World", 20, 20, 170, 24)},
 				}
 				if b, ok := w.ax.adapter.(*uiaBridge); ok {
 					b.Invalidate()
@@ -437,11 +434,17 @@ func runWin32UIANativeStage3BClient(t *testing.T, raw string) {
 		t.Fatalf("newStage2AHandler: %v", err)
 	}
 	defer autoH.release()
+	var registeredEvents []int32
+	defer func() {
+		for _, eid := range registeredEvents {
+			client.auto.call(uiaVtblAutoRemEvent, uintptr(uint32(eid)), uintptr(root), uintptr(autoH))
+		}
+	}()
 	for _, eid := range []int32{uiaEventIDTextChanged, uiaEventIDTextSelectionChanged} {
 		if hr := client.auto.call(uiaVtblAutoAddEvent, uintptr(uint32(eid)), uintptr(root), uiaTreeScopeSubtree, 0, uintptr(autoH)); failed(hr) {
 			t.Fatalf("AddAutomationEventHandler(%d) hr=%#x", eid, hr)
 		}
-		defer client.auto.call(uiaVtblAutoRemEvent, uintptr(uint32(eid)), uintptr(root), uintptr(autoH))
+		registeredEvents = append(registeredEvents, eid)
 	}
 
 	ed := stage3BFindByAutoID(walker, root, "ed")
@@ -452,11 +455,24 @@ func runWin32UIANativeStage3BClient(t *testing.T, raw string) {
 	pw := stage3BFindByAutoID(walker, root, "pw")
 	emp := stage3BFindByAutoID(walker, root, "empty")
 	ed2 := stage3BFindByAutoID(walker, root2, "ed2")
-	for name, el := range map[string]comObject{"ed": ed, "ed-child": edChild, "srch": srch, "cb-ed": cbEd, "cb-ro": cbRO, "pw": pw, "empty": emp, "ed2": ed2} {
-		if el == 0 {
-			t.Fatalf("missing element %s", name)
+	foundElems := []struct {
+		name string
+		el   comObject
+	}{
+		{"ed", ed}, {"ed-child", edChild}, {"srch", srch}, {"cb-ed", cbEd},
+		{"cb-ro", cbRO}, {"pw", pw}, {"empty", emp}, {"ed2", ed2},
+	}
+	defer func() {
+		for _, item := range foundElems {
+			if item.el != 0 {
+				item.el.release()
+			}
 		}
-		defer el.release()
+	}()
+	for _, item := range foundElems {
+		if item.el == 0 {
+			t.Fatalf("missing element %s", item.name)
+		}
 	}
 
 	tpEd := uiaPattern(ed, uiaPatternText2Client, &iidUIATextPattern2Client)
@@ -633,7 +649,7 @@ func runWin32UIANativeStage3BClient(t *testing.T, raw string) {
 	if hr := comObject(docR).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&rectsSA))); failed(hr) || rectsSA == 0 {
 		t.Fatalf("GetBoundingRectangles(150%%) hr=%#x", hr)
 	}
-	rVals, ok := readR8SafeArray(rectsSA, true)
+	rVals, ok := readR8SafeArray(rectsSA)
 	if !ok || len(rVals) != 4 ||
 		math.Abs(rVals[0]-(float64(ox)+30)) > 1 || math.Abs(rVals[1]-(float64(oy)+30)) > 1 ||
 		math.Abs(rVals[2]-255) > 1 || math.Abs(rVals[3]-36) > 1 {

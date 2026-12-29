@@ -311,4 +311,107 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
+
+	t.Run("loading_strips_caller_hover_and_active_styles_preserving_layout_and_paint", func(t *testing.T) {
+		t.Parallel()
+		hoverColor := core.RGB(0x11aa44)
+		activeColor := core.RGB(0xaa2244)
+		customStyle := core.NewStyle().
+			MinWidth(132).
+			HoverFunc(func(s *core.StyleBuilder) { s.Background(hoverColor) }).
+			ActiveFunc(func(s *core.StyleBuilder) { s.Background(activeColor) }).
+			Build()
+
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.Button("LoadingStyled").ID("btn-load-style").Loading(true).
+					Style(customStyle).Element(),
+				widgets.Button("LoadingPainted").ID("btn-load-paint").Loading(true).
+					Paint(core.PaintBindings{}).Style(customStyle).Element(),
+				// Control button (Loading=false) verifies custom Hover/Active triggers under identical pointer sequence.
+				widgets.Button("NormalStyled").ID("btn-norm-style").
+					Style(customStyle).Element(),
+			),
+			dev.WithSize(260, 180),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		wantHover := hoverColor.Resolve(core.LightTheme())
+		wantActive := activeColor.Resolve(core.LightTheme())
+
+		// Control check: non-loading button applies caller Hover and Active styles.
+		normInfo, err := dev.Inspect(h, "btn-norm-style")
+		if err != nil {
+			t.Fatalf("Inspect(btn-norm-style): %v", err)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Position: normInfo.Bounds.Center(),
+		})
+		h.Frame()
+		if got, _ := dev.Inspect(h, "btn-norm-style"); got.Style.Background != wantHover {
+			t.Fatalf("control non-loading button hover bg = %+v, want %+v", got.Style.Background, wantHover)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: normInfo.Bounds.Center(),
+		})
+		h.Frame()
+		if got, _ := dev.Inspect(h, "btn-norm-style"); got.Style.Background != wantActive {
+			t.Fatalf("control non-loading button active bg = %+v, want %+v", got.Style.Background, wantActive)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Button:   core.PointerButtonPrimary,
+			Position: normInfo.Bounds.Center(),
+		})
+		h.Frame()
+
+		// Loading buttons retain non-interactive MinWidth(132) while stripping caller Hover & Active styles.
+		for _, id := range []string{"btn-load-style", "btn-load-paint"} {
+			baseInfo, err := dev.Inspect(h, id)
+			if err != nil {
+				t.Fatalf("Inspect(%s): %v", id, err)
+			}
+			if baseInfo.Bounds.Width < 132 {
+				t.Fatalf("%s lost non-interactive MinWidth(132): width=%v", id, baseInfo.Bounds.Width)
+			}
+			baseBg := baseInfo.Style.Background
+
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+				Position: baseInfo.Bounds.Center(),
+			})
+			h.Frame()
+			hoverInfo, _ := dev.Inspect(h, id)
+			if hoverInfo.Style.Background == wantHover || hoverInfo.Style.Background != baseBg {
+				t.Fatalf("%s leaked caller Hover style during Loading: got=%+v base=%+v", id, hoverInfo.Style.Background, baseBg)
+			}
+
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+				Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+				Position: baseInfo.Bounds.Center(),
+			})
+			h.Frame()
+			activeInfo, _ := dev.Inspect(h, id)
+			if activeInfo.Style.Background == wantActive || activeInfo.Style.Background != baseBg {
+				t.Fatalf("%s leaked caller Active style during Loading: got=%+v base=%+v", id, activeInfo.Style.Background, baseBg)
+			}
+
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+				Button:   core.PointerButtonPrimary,
+				Position: baseInfo.Bounds.Center(),
+			})
+			h.Frame()
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

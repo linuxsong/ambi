@@ -120,6 +120,29 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			t.Fatal("bRef must bind to badge root")
 		}
 
+		// Verify all 5 BadgeTone variants + out-of-range fallback resolve to exact LightTheme token backgrounds.
+		th := core.LightTheme()
+		for _, tc := range []struct {
+			id     string
+			wantBg core.Color
+		}{
+			{"dot-anon", core.ColorDangerFill},
+			{"dot-named", core.ColorAccentFill},
+			{"dot-empty-lbl", core.ColorDangerFill},
+			{"cnt-zero", core.ColorSuccessFill},
+			{"cnt-default-max", core.ColorWarningFill},
+			{"cnt-custom-overflow", core.ColorSurfaceActive},
+		} {
+			info, err := dev.Inspect(h, tc.id)
+			if err != nil {
+				t.Fatalf("Inspect(%s): %v", tc.id, err)
+			}
+			want := tc.wantBg.Resolve(th)
+			if info.Style.Background != want {
+				t.Fatalf("%s background = %+v, want %+v", tc.id, info.Style.Background, want)
+			}
+		}
+
 		// Anonymous BadgeText("New") splices to a single RoleText("New").
 		foundAnonNew := false
 		for node := range st.Root().Descendants() {
@@ -147,6 +170,7 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 		mounts, unmounts, clicks := 0, 0, 0
 		bdRef := core.NewRef()
 		bdGK := core.NewGlobalKey()
+		shellBadgeGK := core.NewGlobalKey()
 
 		h := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
@@ -168,11 +192,15 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 						Ref(bdRef).Private().ScopeID("bd").Key("bdk").GlobalKey(bdGK).
 						Paint(core.PaintBindings{}).Style(core.NewStyle().Margin(20).Build()).
 						Element(),
+					widgets.Badged(
+						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
+						widgets.BadgeCount(5).ID("shell-b").ScopeID("bsh").Key("bk").GlobalKey(shellBadgeGK).Label("5"),
+					).ID("badged-shell").ScopeID("bwrap").Element(),
 					widgets.Badged(core.Div().Style(core.NewStyle().Width(20).Height(20).Build()), nil).
 						Placement(widgets.BadgePlacement(99)).Offset(float32(math.NaN()), float32(math.Inf(1))).Element(),
-				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(200).Build())
+				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(240).Build())
 			}),
-			dev.WithSize(240, 200),
+			dev.WithSize(240, 240),
 			dev.WithVerifyIncremental(true),
 		)
 		defer h.Close()
@@ -236,7 +264,7 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			t.Fatalf("BadgeBottomStart LTR mismatch: botStart=%+v topStart=%+v", botStartLTR.Bounds, topStartLTR.Bounds)
 		}
 
-		// Offset shifts badge deterministically.
+		// Offset shifts badge deterministically, and non-finite Offset(NaN, +Inf) normalizes to (0, 0).
 		placement.Set(widgets.BadgeTopEnd)
 		dx.Set(3)
 		dy.Set(5)
@@ -244,6 +272,24 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 		shifted, _ := dev.InspectPath(h, "bd/attached-badge")
 		if shifted.Bounds.X != topEndLTR.X+3 || shifted.Bounds.Y != topEndLTR.Y+5 {
 			t.Fatalf("Offset(3,5) mismatch: got %+v want X=%v Y=%v", shifted.Bounds, topEndLTR.X+3, topEndLTR.Y+5)
+		}
+		dx.Set(float32(math.NaN()))
+		dy.Set(float32(math.Inf(1)))
+		h.Frame()
+		nonFinite, err := dev.InspectPath(h, "bd/attached-badge")
+		if err != nil {
+			t.Fatalf("InspectPath(bd/attached-badge) after non-finite offset: %v", err)
+		}
+		if nonFinite.Bounds != topEndLTR {
+			t.Fatalf("Offset(NaN,+Inf) bounds = %+v, want normalized (0,0) bounds %+v", nonFinite.Bounds, topEndLTR)
+		}
+
+		// Attached Badge preserves ScopeID / Key / GlobalKey via applyShellIdentity.
+		if _, err := dev.InspectPath(h, "bwrap/bsh/shell-b"); err != nil {
+			t.Fatalf("InspectPath(bwrap/bsh/shell-b): %v", err)
+		}
+		if shSem, ok := h.SemanticTree().Find("bwrap/bsh/shell-b"); !ok || shSem.Role() != core.RoleText || shSem.Label() != "5" {
+			t.Fatalf("attached badge shell identity sem mismatch: ok=%v role=%q label=%q", ok, shSem.Role(), shSem.Label())
 		}
 
 		// RTL mirrors TopEnd to the left (physical start) side of the target.

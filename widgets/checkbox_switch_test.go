@@ -144,7 +144,9 @@ func TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter(t *testing.T) {
 			t.Fatalf("disabled Checkbox mismatch: disabled=%v focusable=%v", disInfo.Disabled, disInfo.Focusable)
 		}
 		events = nil
-		_ = h.Click("cb-dis")
+		if err := h.Click("cb-dis"); err != nil {
+			t.Fatalf("Click(cb-dis): %v", err)
+		}
 		if len(events) != 0 {
 			t.Fatalf("disabled Checkbox fired: %v", events)
 		}
@@ -172,7 +174,9 @@ func TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter(t *testing.T) {
 			t.Fatal("ReadOnly Checkbox box unexpectedly applied hover PartStyle (PartSkipHoverActive failed)")
 		}
 		events = nil
-		_ = h.Click("cb-ro")
+		if err := h.Click("cb-ro"); err != nil {
+			t.Fatalf("Click(cb-ro): %v", err)
+		}
 		h.Focus(roInfo.NodeID)
 		h.Frame()
 		h.Press(core.KeySpace)
@@ -336,8 +340,12 @@ func TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter(t *testing.T) {
 		if !roInfo.Focusable || roInfo.Style.Cursor != core.CursorDefault {
 			t.Fatalf("ReadOnly Switch mismatch: focusable=%v cursor=%v", roInfo.Focusable, roInfo.Style.Cursor)
 		}
-		_ = h.Click("sw-ro")
-		_ = h.Click("sw-dis")
+		if err := h.Click("sw-ro"); err != nil {
+			t.Fatalf("Click(sw-ro): %v", err)
+		}
+		if err := h.Click("sw-dis"); err != nil {
+			t.Fatalf("Click(sw-dis): %v", err)
+		}
 		if h.PerformAction("sw-ro", "toggle", "") {
 			t.Fatal("ReadOnly Switch accepted semantic toggle")
 		}
@@ -345,6 +353,52 @@ func TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter(t *testing.T) {
 			t.Fatalf("ReadOnly/Disabled Switch leaked events: %v", events)
 		}
 
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("wrap_clears_inherited_ancestor_max_lines_and_honors_explicit_limit", func(t *testing.T) {
+		t.Parallel()
+		longText := "A long multi-word toggle label that must wrap across multiple lines in a narrow container"
+		h := dev.NewHeadless(
+			core.Div(
+				widgets.Checkbox(false).ID("cb-wrap-clear").ScopeID("cbwc").Text(longText).Wrap().Element(),
+				widgets.Checkbox(false).ID("cb-wrap-cap2").ScopeID("cbw2").Text(longText).Wrap(2).Element(),
+				widgets.Checkbox(false).ID("cb-nowrap").ScopeID("cbnw").Text(longText).Element(),
+				widgets.Switch(false).ID("sw-wrap-clear").ScopeID("swwc").Text(longText).Wrap().Element(),
+				widgets.Switch(false).ID("sw-wrap-cap2").ScopeID("sww2").Text(longText).Wrap(2).Element(),
+			).Style(core.NewStyle().Column().Width(110).MaxLines(1).Build()),
+			dev.WithSize(160, 420),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		for _, path := range []string{"cbwc/~text[0]", "swwc/~text[0]"} {
+			info, err := dev.InspectPath(h, path)
+			if err != nil {
+				t.Fatalf("InspectPath(%s): %v", path, err)
+			}
+			if info.Text == nil || info.Text.Lines < 2 || info.Text.Truncated {
+				t.Fatalf("%s with .Wrap() under ancestor MaxLines(1) got %+v, want Lines>=2 && !Truncated", path, info.Text)
+			}
+		}
+		for _, path := range []string{"cbw2/~text[0]", "sww2/~text[0]"} {
+			info, err := dev.InspectPath(h, path)
+			if err != nil {
+				t.Fatalf("InspectPath(%s): %v", path, err)
+			}
+			if info.Text == nil || info.Text.Lines != 2 || !info.Text.Truncated {
+				t.Fatalf("%s with .Wrap(2) got %+v, want Lines==2 && Truncated", path, info.Text)
+			}
+		}
+		nowrapInfo, err := dev.InspectPath(h, "cbnw/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(cbnw/~text[0]): %v", err)
+		}
+		if nowrapInfo.Text == nil || nowrapInfo.Text.Lines != 1 || !nowrapInfo.Text.Truncated {
+			t.Fatalf("control non-wrapping Checkbox got %+v, want Lines==1 && Truncated", nowrapInfo.Text)
+		}
 		if err := h.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}

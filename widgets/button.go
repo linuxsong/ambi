@@ -434,7 +434,22 @@ func (e *ButtonElement) Element() core.Element {
 		if hasActionCall(p.action) {
 			d.Action(p.action)
 		}
-		applyRootVisual(d, buildButtonStyle(th, m, &p), p.common)
+		defStyle := buildButtonStyle(th, m, &p)
+		if p.loading && len(p.common.styles) > 0 {
+			userStyle := core.NewStyle().Apply(p.common.styles...).Build()
+			stripped := core.PreparePartStyle(
+				core.PartStyle{Base: defStyle},
+				core.PartStyle{Base: userStyle},
+				core.PartSkipHoverActive,
+			)
+			d.Style(stripped)
+			if p.common.hasPaint {
+				d.Paint(p.common.paint)
+			}
+			applyRootIdentity(d, p.common.ident)
+		} else {
+			applyRootVisual(d, defStyle, p.common)
+		}
 		return core.WithSemantics(buildButtonSemantics(cx, &p), d)
 	})
 	return applyShellIdentity(el, p.common.ident)

@@ -57,6 +57,7 @@ func TestCardFocusRoleButtonElevationAndGroupBox(t *testing.T) {
 			// 7. GroupBox (Filled + Label("") must NOT fall back to title; out-of-range variant normalizes).
 			widgets.GroupBox("SuppressedTitle", core.Text("FilledBody")).
 				ID("gb-filled").
+				ScopeID("gbf").
 				Variant(widgets.GroupBoxFilled).
 				Label("").Element(),
 			widgets.GroupBox("FallbackVariant", core.Text("FB")).
@@ -144,7 +145,9 @@ func TestCardFocusRoleButtonElevationAndGroupBox(t *testing.T) {
 	if !ok || !disSem.Disabled() || disSem.Role() != core.RoleButton {
 		t.Fatalf("card-dis mismatch: ok=%v disabled=%v role=%q", ok, disSem.Disabled(), disSem.Role())
 	}
-	_ = h.Click("card-dis")
+	if err := h.Click("card-dis"); err != nil {
+		t.Fatalf("Click(card-dis): %v", err)
+	}
 	if clickHits != 1 {
 		t.Fatalf("disabled Card fired click: clickHits=%d, want 1", clickHits)
 	}
@@ -185,10 +188,28 @@ func TestCardFocusRoleButtonElevationAndGroupBox(t *testing.T) {
 			titleCount, descCount, trailFound, footerFound)
 	}
 
-	// 7. GroupBox with explicit Label("") does NOT fall back to title.
-	gbFilled, ok := st.Find("gb-filled")
+	// 7. GroupBox with explicit Label("") does NOT fall back to title;
+	// verify GroupBoxFilled body gets ColorSurface background while GroupBoxOutline body stays transparent.
+	gbFilled, ok := st.Find("gbf/gb-filled")
 	if !ok || gbFilled.Role() != core.RoleGroup || gbFilled.Label() != "" {
 		t.Fatalf("gb-filled with Label(\"\") fell back to title: ok=%v role=%q label=%q", ok, gbFilled.Role(), gbFilled.Label())
+	}
+	outlineBody, err := dev.InspectPath(h, "gs/~div[2]")
+	if err != nil {
+		t.Fatalf("InspectPath(gs/~div[2] outline body): %v", err)
+	}
+	if outlineBody.Style.BorderWidths[0] != 1 || outlineBody.Style.Background.A != 0 {
+		t.Fatalf("GroupBoxOutline body mismatch: border=%v bg=%+v, want border=1 transparent bg",
+			outlineBody.Style.BorderWidths, outlineBody.Style.Background)
+	}
+	filledBody, err := dev.InspectPath(h, "gbf/~div[2]")
+	if err != nil {
+		t.Fatalf("InspectPath(gbf/~div[2] filled body): %v", err)
+	}
+	wantSurface := core.ColorSurface.Resolve(core.LightTheme())
+	if filledBody.Style.BorderWidths[0] != 1 || filledBody.Style.Background != wantSurface {
+		t.Fatalf("GroupBoxFilled body mismatch: border=%v bg=%+v, want border=1 bg=%+v",
+			filledBody.Style.BorderWidths, filledBody.Style.Background, wantSurface)
 	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)

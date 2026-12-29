@@ -1,64 +1,18 @@
 package widgets
 
 import (
-	"fmt"
-	"math"
 	"slices"
 
 	"github.com/linuxsong/ambi/core"
 )
 
-type radioGroupBinding interface {
-	equalRadioBinding(other radioGroupBinding) bool
-}
-
 var (
-	radioGroupEnvKey = core.NewCustomEnvironmentKey[radioGroupBinding](
-		nil,
-		func(a, b radioGroupBinding) bool {
-			return a != nil && b != nil && a.equalRadioBinding(b)
-		},
-	)
+	// radioGroupEnvKey uses core.NewEnvironmentKey's 5-tier safe equality:
+	// reflexive on (nil, nil), handles NaN-bearing floats/complex/composite structs
+	// without invoking user GoString() hooks or panicking, and stays Oracle-clean.
+	radioGroupEnvKey      = core.NewEnvironmentKey[any](nil)
 	radioContentWrapStyle = core.NewStyle().Shrink(1).MinWidth(0).Build()
 )
-
-func float64EqualNaN(a, b float64) bool {
-	return a == b || (math.IsNaN(a) && math.IsNaN(b))
-}
-
-func isSelfEqual[T comparable](v T) bool {
-	u := v
-	return v == u
-}
-
-func radioSelectedEqual[T comparable](a, b T) bool {
-	if a == b {
-		return true
-	}
-	// Values entering radioGroupEnvKey are already verified comparable by RadioGroup.Build;
-	// only NaN-bearing values can fail self-equality.
-	if isSelfEqual(a) || isSelfEqual(b) {
-		return false
-	}
-	switch va := any(a).(type) {
-	case float32:
-		vb, ok := any(b).(float32)
-		return ok && math.IsNaN(float64(va)) && math.IsNaN(float64(vb))
-	case float64:
-		vb, ok := any(b).(float64)
-		return ok && math.IsNaN(va) && math.IsNaN(vb)
-	case complex64:
-		vb, ok := any(b).(complex64)
-		return ok && float64EqualNaN(float64(real(va)), float64(real(vb))) &&
-			float64EqualNaN(float64(imag(va)), float64(imag(vb)))
-	case complex128:
-		vb, ok := any(b).(complex128)
-		return ok && float64EqualNaN(real(va), real(vb)) &&
-			float64EqualNaN(imag(va), imag(vb))
-	default:
-		return fmt.Sprintf("%#v", a) == fmt.Sprintf("%#v", b)
-	}
-}
 
 type typedRadioBinding[T comparable] struct {
 	comp        *radioGroupComp[T]
@@ -68,18 +22,6 @@ type typedRadioBinding[T comparable] struct {
 	disabled    bool
 	readOnly    bool
 	invalid     bool
-}
-
-func (a typedRadioBinding[T]) equalRadioBinding(other radioGroupBinding) bool {
-	b, ok := other.(typedRadioBinding[T])
-	return ok &&
-		a.comp == b.comp &&
-		a.hasOnSelect == b.hasOnSelect &&
-		a.action == b.action &&
-		a.disabled == b.disabled &&
-		a.readOnly == b.readOnly &&
-		a.invalid == b.invalid &&
-		radioSelectedEqual(a.selected, b.selected)
 }
 
 type radioGroupProps[T comparable] struct {
@@ -148,7 +90,7 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 		readOnly:    p.readOnly,
 		invalid:     p.invalid,
 	}
-	return core.WithEnvironment[radioGroupBinding](radioGroupEnvKey, binding, roving)
+	return core.WithEnvironment[any](radioGroupEnvKey, binding, roving)
 }
 
 // RadioGroupElement configures a roving-focus group of mutually exclusive Radio[T] options.

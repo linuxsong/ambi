@@ -21,11 +21,7 @@ func buildToggleLabelText(text string, wrap bool, wrapLines int) core.Element {
 	if !wrap {
 		return core.Text(text).Style(btnTextTruncateStyle)
 	}
-	sb := core.NewStyle().Shrink(1).MinWidth(0)
-	if wrapLines > 0 {
-		sb.MaxLines(wrapLines)
-	}
-	return core.Text(text).Style(sb.Build())
+	return core.Text(text).Style(core.NewStyle().Shrink(1).MinWidth(0).MaxLines(wrapLines).Build())
 }
 
 // CheckboxElement configures a controlled two- or three-state checkbox.

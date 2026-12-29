@@ -497,7 +497,10 @@ func (e *BadgedElement) Element() core.Element {
 	el := core.Func(func(cx *core.Cx) core.Element {
 		var attached core.Element
 		if p.hasBadge {
-			attached = buildBadgeElement(cx, &p.badge, true, p.placement, p.offsetX, p.offsetY)
+			attached = applyShellIdentity(
+				buildBadgeElement(cx, &p.badge, true, p.placement, p.offsetX, p.offsetY),
+				p.badge.common.ident,
+			)
 		}
 		d := core.Div(p.target, attached)
 		return applyRootVisual(d, badgedRootBaseStyle, p.common)

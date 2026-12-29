@@ -23,9 +23,13 @@ func (c *radioChildCounter) Build(cx *core.Cx) core.Element {
 	return widgets.Radio("b").ID("rad-b").Text("Option B").Element()
 }
 
-type nanStruct struct {
+type panicGoStringNaN struct {
 	Tag int
 	N   float64
+}
+
+func (panicGoStringNaN) GoString() string {
+	panic("GoString must not be called during RadioGroup environment equality")
 }
 
 func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
@@ -159,6 +163,26 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 			t.Fatalf("ActivateOnMove ArrowDown events = %v, want [gen2:c act1:c]", events)
 		}
 
+		// ArrowDown from "c" skips Disabled "d" and lands on & activates "e".
+		events = nil
+		h.Press(core.KeyDown)
+		radEInfo, _ := dev.InspectPath(h, "rgs/rad-e")
+		if h.FocusedNode() != radEInfo.NodeID {
+			t.Fatalf("ArrowDown past disabled rad-d focused %d, want rad-e %d", h.FocusedNode(), radEInfo.NodeID)
+		}
+		if !slices.Equal(events, []string{"gen2:e", "act1:e"}) {
+			t.Fatalf("ArrowDown skipping disabled events = %v, want [gen2:e act1:e]", events)
+		}
+
+		// KeySpace activates an unselected focused Radio ("b").
+		events = nil
+		h.Focus(radBInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeySpace)
+		if !slices.Equal(events, []string{"gen2:b", "act1:b"}) {
+			t.Fatalf("KeySpace on unselected rad-b events = %v, want [gen2:b act1:b]", events)
+		}
+
 		// Flip each remaining equalBinding field one by one (hasOnSelect, action, disabled, readOnly, invalid) + Oracle.
 		hasOnSelect.Set(false)
 		h.Frame()
@@ -181,9 +205,15 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 		grpReadOnly.Set(true)
 		h.Frame()
 		events = nil
-		_ = h.ClickPath("rgs/rad-b")
+		if err := h.ClickPath("rgs/rad-b"); err != nil {
+			t.Fatalf("ClickPath(rgs/rad-b) in ReadOnly: %v", err)
+		}
+		h.Focus(radBInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeySpace)
+		h.Press(core.KeyDown)
 		if h.PerformAction("rgs/rad-b", "toggle", "") || len(events) != 0 {
-			t.Fatalf("ReadOnly RadioGroup leaked activation: events=%v", events)
+			t.Fatalf("ReadOnly RadioGroup leaked click/Space/Arrow/semantic activation: events=%v", events)
 		}
 
 		grpReadOnly.Set(false)
@@ -300,15 +330,24 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 	t.Run("nan_values_zero_selected_action_with_nan_and_error_sentinels", func(t *testing.T) {
 		t.Parallel()
 
-		// 1. float64(NaN), float32(NaN), complex64(NaN), complex128(NaN), struct{Tag int; N float64}{NaN} + Action.With(NaN):
-		// IEEE-754 == yields 0 selected radios AND radioSelectedEqual yields 0 Oracle mismatch!
+		// 1. float64(NaN), float32(NaN), complex64(NaN), complex128(NaN), panicGoStringNaN + Action.With(NaN):
+		// IEEE-754 == yields 0 selected radios, core.NewEnvironmentKey[any] yields 0 GoString panics and 0 Oracle mismatch,
+		// and clicking/activating dispatches Action.With(NaN) with real NaN payloads.
 		actF64 := core.NewActionOf[float64]("radio.f64", core.Interact)
-		actStruct := core.NewActionOf[nanStruct]("radio.struct", core.Interact)
+		actStruct := core.NewActionOf[panicGoStringNaN]("radio.struct", core.Interact)
+		var gotF64 []float64
+		var gotStruct []panicGoStringNaN
 		app := core.NewApp()
-		app.On(actF64.Handle(func(*core.Cx, float64) error { return nil }))
-		app.On(actStruct.Handle(func(*core.Cx, nanStruct) error { return nil }))
+		app.On(actF64.Handle(func(_ *core.Cx, v float64) error {
+			gotF64 = append(gotF64, v)
+			return nil
+		}))
+		app.On(actStruct.Handle(func(_ *core.Cx, v panicGoStringNaN) error {
+			gotStruct = append(gotStruct, v)
+			return nil
+		}))
 
-		selStruct := core.NewState(nanStruct{Tag: 1, N: math.NaN()})
+		selStruct := core.NewState(panicGoStringNaN{Tag: 1, N: math.NaN()})
 		selF32 := core.NewState(float32(math.NaN()))
 		selC64 := core.NewState(complex64(complex(float32(1), float32(math.NaN()))))
 		selC128 := core.NewState(cmplx.NaN())
@@ -326,7 +365,7 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 						widgets.Radio(1.0).ID("f64-one").Text("One").Element(),
 					).Action(actF64).Element(),
 					widgets.RadioGroup(selStruct.Get(cx),
-						widgets.Radio(nanStruct{Tag: 1, N: math.NaN()}).ID("st-nan").Text("StructNaN").Element(),
+						widgets.Radio(panicGoStringNaN{Tag: 1, N: math.NaN()}).ID("st-nan").Text("StructNaN").Element(),
 					).Action(actStruct).Element(),
 					widgets.RadioGroup(selF32.Get(cx),
 						widgets.Radio(float32(math.NaN())).ID("f32-nan").Text("F32NaN").Element(),
@@ -347,13 +386,34 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 				t.Fatalf("NaN radio %s unexpectedly checked: %v", id, sn.Checked())
 			}
 		}
-		// Trigger another frame + change struct NaN Tag (exercises radioSelectedEqual NaN branches).
+		// Actively trigger Action.With(NaN) via click + keyboard Space and verify NaN payloads arrive.
+		if err := hNaN.Click("f64-nan"); err != nil {
+			t.Fatalf("Click(f64-nan): %v", err)
+		}
+		if err := hNaN.Click("st-nan"); err != nil {
+			t.Fatalf("Click(st-nan): %v", err)
+		}
+		f64Info, err := dev.Inspect(hNaN, "f64-nan")
+		if err != nil {
+			t.Fatalf("Inspect(f64-nan): %v", err)
+		}
+		hNaN.Focus(f64Info.NodeID)
+		hNaN.Frame()
+		hNaN.Press(core.KeySpace)
+		if len(gotF64) != 2 || !math.IsNaN(gotF64[0]) || !math.IsNaN(gotF64[1]) {
+			t.Fatalf("actF64 payloads = %v, want 2 NaN invocations", gotF64)
+		}
+		if len(gotStruct) != 1 || gotStruct[0].Tag != 1 || !math.IsNaN(gotStruct[0].N) {
+			t.Fatalf("actStruct payloads = %+v, want [{Tag:1 N:NaN}]", gotStruct)
+		}
+
+		// Trigger another frame + change panicGoStringNaN Tag (0 GoString panics, 0 Oracle mismatch).
 		tick.Set(1)
 		hNaN.Frame()
 		if err := hNaN.VerifyIncremental(); err != nil {
 			t.Fatalf("NaN VerifyIncremental frame 1: %v", err)
 		}
-		selStruct.Set(nanStruct{Tag: 2, N: math.NaN()})
+		selStruct.Set(panicGoStringNaN{Tag: 2, N: math.NaN()})
 		selF32.Set(2.0)
 		selC64.Set(complex(float32(2), float32(math.NaN())))
 		selC128.Set(complex(2, math.NaN()))
@@ -400,23 +460,63 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 			widgets.ErrRadioUncomparableValue,
 		)
 
-		// Exercise radioGroupEnvKey equal when switching between RadioGroup[string] and RadioGroup[int] in same slot.
-		useInt := core.NewState(false)
+		// Exercise radioGroupEnvKey across none -> string -> int -> none transitions under Oracle.
+		swapStage := core.NewState(0)
 		hSwap := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
-				if useInt.Get(cx) {
+				switch swapStage.Get(cx) {
+				case 1:
+					return widgets.RadioGroup("a", widgets.Radio("a").Text("A").Element()).Element()
+				case 2:
 					return widgets.RadioGroup(1, widgets.Radio(1).Text("1").Element()).Element()
+				default:
+					return core.Text("no-group")
 				}
-				return widgets.RadioGroup("a", widgets.Radio("a").Text("A").Element()).Element()
 			}),
 			dev.WithSize(160, 80),
 			dev.WithVerifyIncremental(true),
 		)
 		defer hSwap.Close()
-		useInt.Set(true)
-		hSwap.Frame()
-		if err := hSwap.VerifyIncremental(); err != nil {
-			t.Fatalf("group type swap VerifyIncremental: %v", err)
+		for _, stage := range []int{1, 2, 0} {
+			swapStage.Set(stage)
+			hSwap.Frame()
+			if err := hSwap.VerifyIncremental(); err != nil {
+				t.Fatalf("group swap stage %d VerifyIncremental: %v", stage, err)
+			}
+		}
+	})
+
+	t.Run("radio_wrap_clears_inherited_ancestor_max_lines", func(t *testing.T) {
+		t.Parallel()
+		longText := "A long multi-word radio option label that must wrap across multiple lines cleanly"
+		h := dev.NewHeadless(
+			core.Div(
+				widgets.RadioGroup("a",
+					widgets.Radio("a").ID("rad-wrap-clear").ScopeID("rwc").Text(longText).Wrap().Element(),
+					widgets.Radio("b").ID("rad-wrap-cap2").ScopeID("rw2").Text(longText).Wrap(2).Element(),
+				).Element(),
+			).Style(core.NewStyle().Column().Width(110).MaxLines(1).Build()),
+			dev.WithSize(160, 260),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		clearInfo, err := dev.InspectPath(h, "rwc/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rwc/~text[0]): %v", err)
+		}
+		if clearInfo.Text == nil || clearInfo.Text.Lines < 2 || clearInfo.Text.Truncated {
+			t.Fatalf("Radio.Wrap() under ancestor MaxLines(1) got %+v, want Lines>=2 && !Truncated", clearInfo.Text)
+		}
+		capInfo, err := dev.InspectPath(h, "rw2/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rw2/~text[0]): %v", err)
+		}
+		if capInfo.Text == nil || capInfo.Text.Lines != 2 || !capInfo.Text.Truncated {
+			t.Fatalf("Radio.Wrap(2) got %+v, want Lines==2 && Truncated", capInfo.Text)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
 }

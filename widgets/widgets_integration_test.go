@@ -18,9 +18,15 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 		Loading:       "BusyNow",
 		CountOverflow: func(limit int) string { return fmt.Sprintf("%d+items", limit) },
 	})
+	customCBColor := core.RGB(0x118844)
+	customRadColor := core.RGB(0x8833aa)
+	csOpts := theme.DefaultComponentStyles().Options()
+	csOpts.CheckboxBox.Checked = core.NewStyle().Background(customCBColor).Build()
+	csOpts.RadioCircle.Checked = core.NewStyle().Background(customRadColor).Build()
+	customCS := core.NewComponentStyles(csOpts)
 
 	h := dev.NewHeadless(
-		core.WithComponentStyles(theme.DefaultComponentStyles(),
+		core.WithComponentStyles(customCS,
 			widgets.WithStrings(overflowStrings,
 				core.Column(
 					// 3 density tiers: Compact (24 / 12), Regular (30 / 14), Large (38 / 16).
@@ -43,9 +49,9 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 						),
 					),
 					// TextRole shorthand overrides control FontSize, and CSS MinHeight overrides control MinHeight.
-					widgets.Button("BigTitle").ID("btn-textrole").
+					widgets.Button("BigTitle").ID("btn-textrole").ScopeID("tr").
 						Style(core.NewStyle().TextRole(core.TextRoleTitle).MinHeight(52).Build()).Element(),
-					// ComponentStyles CheckboxBox + RadioCircle integration.
+					// ComponentStyles CheckboxBox + RadioCircle custom override integration.
 					widgets.Checkbox(true).ID("cb-themed").ScopeID("cbt").Text("Themed CB").Element(),
 					widgets.RadioGroup("x",
 						widgets.Radio("x").ID("rad-themed").ScopeID("radt").Text("Themed Radio").Element(),
@@ -53,7 +59,7 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 					// Badged(Button, BadgeCount) end-to-end with Strings.CountOverflow.
 					widgets.Badged(
 						widgets.Button("Inbox").ID("btn-inbox").Label("Inbox, 99+ unread").Element(),
-						widgets.BadgeCount(120).ID("inbox-badge").Label("120 unread"),
+						widgets.BadgeCount(120).ID("inbox-badge").ScopeID("ovb").Label("120 unread"),
 					).ID("badged-btn").Element(),
 				),
 			),
@@ -95,15 +101,15 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 	}
 
 	// TextRole shorthand overrides button's default 14px FontSize -> Title is 18px (14+4).
-	trInfo, err := dev.Inspect(h, "btn-textrole")
+	trText, err := dev.InspectPath(h, "tr/~text[0]")
 	if err != nil {
-		t.Fatalf("Inspect(btn-textrole): %v", err)
+		t.Fatalf("InspectPath(tr/~text[0]): %v", err)
 	}
-	if trInfo.Bounds.Height != 52 {
-		t.Fatalf("CSS MinHeight override failed: height=%v, want 52", trInfo.Bounds.Height)
+	if trText.Text == nil || trText.Text.FontSize != 18 {
+		t.Fatalf("TextRoleTitle FontSize = %+v, want 18", trText.Text)
 	}
 
-	// ComponentStyles applied to CheckboxBox and RadioCircle.
+	// Custom ComponentStyles overrides distinguish CheckboxBox and RadioCircle from default ColorAccentFill.
 	cbBox, err := dev.InspectPath(h, "cbt/~div[0]")
 	if err != nil {
 		t.Fatalf("InspectPath(cbt/~div[0]): %v", err)
@@ -112,18 +118,33 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectPath(radt/~div[0]): %v", err)
 	}
-	wantAccent := core.ColorAccentFill.Resolve(core.LightTheme())
-	if cbBox.Style.Background != wantAccent || radCircle.Style.Background != wantAccent {
-		t.Fatalf("ComponentStyles checked fill mismatch: cb=%+v rad=%+v want=%+v",
-			cbBox.Style.Background, radCircle.Style.Background, wantAccent)
+	th := core.LightTheme()
+	defaultAccent := core.ColorAccentFill.Resolve(th)
+	wantCB := customCBColor.Resolve(th)
+	wantRad := customRadColor.Resolve(th)
+	if cbBox.Style.Background != wantCB || cbBox.Style.Background == defaultAccent {
+		t.Fatalf("ComponentStyles CheckboxBox override mismatch: got=%+v want=%+v (default=%+v)",
+			cbBox.Style.Background, wantCB, defaultAccent)
+	}
+	if radCircle.Style.Background != wantRad || radCircle.Style.Background == defaultAccent {
+		t.Fatalf("ComponentStyles RadioCircle override mismatch: got=%+v want=%+v (default=%+v)",
+			radCircle.Style.Background, wantRad, defaultAccent)
 	}
 
-	// Badged(Button, BadgeCount) end-to-end.
+	// Badged(Button, BadgeCount) end-to-end renders custom Strings.CountOverflow ("99+items")
+	// while keeping explicit accessible label ("120 unread").
 	if bSem, ok := h.SemanticTree().Find("btn-inbox"); !ok || bSem.Role() != core.RoleButton {
 		t.Fatalf("btn-inbox sem mismatch: ok=%v role=%q", ok, bSem.Role())
 	}
-	if badgeSem, ok := h.SemanticTree().Find("inbox-badge"); !ok || badgeSem.Role() != core.RoleText || badgeSem.Label() != "120 unread" {
+	if badgeSem, ok := h.SemanticTree().Find("ovb/inbox-badge"); !ok || badgeSem.Role() != core.RoleText || badgeSem.Label() != "120 unread" {
 		t.Fatalf("inbox-badge sem mismatch: ok=%v role=%q label=%q", ok, badgeSem.Role(), badgeSem.Label())
+	}
+	ovText, err := dev.InspectPath(h, "ovb/~text[0]")
+	if err != nil {
+		t.Fatalf("InspectPath(ovb/~text[0]): %v", err)
+	}
+	if ovText.Text == nil || ovText.Text.Content != "99+items" {
+		t.Fatalf("inbox-badge rendered overflow text = %+v, want %q", ovText.Text, "99+items")
 	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)

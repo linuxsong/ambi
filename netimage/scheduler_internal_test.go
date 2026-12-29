@@ -274,10 +274,14 @@ func TestDecodeQueueEncodedByteBackpressure(t *testing.T) {
 	netSched := newSlotScheduler(4, 4)
 	decodeSched := newSlotScheduler(1, 0)
 
-	// 1. Nil-safe ReleaseOnce and exact single release across repeated calls.
+	// 1. Nil-safe ReleaseOnce, nil-ctx waitBackpressure, and exact single release across repeated calls.
 	var nilLease *netLease
 	nilLease.ReleaseOnce()
 	(&netLease{}).ReleaseOnce()
+	//nolint:staticcheck // intentionally verifying nil ctx normalization in waitBackpressure
+	if err := decodeSched.waitBackpressure(nil); err != nil {
+		t.Fatalf("waitBackpressure(nil) err = %v", err)
+	}
 
 	lease0, err := acquireNetWithBackpressure(ctx, "https://a.example", netSched, decodeSched)
 	if err != nil {
@@ -336,6 +340,13 @@ func TestDecodeQueueEncodedByteBackpressure(t *testing.T) {
 	})
 	if decodeSched.allowNewFetch() {
 		t.Fatal("96 MiB must engage backpressure")
+	}
+
+	// Pre-canceled context returns ctx.Err() immediately under backpressure.
+	preCanceled, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if err := decodeSched.waitBackpressure(preCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitBackpressure(preCanceled) err = %v, want context.Canceled", err)
 	}
 
 	// Add a 1-byte waiter so canceling wHigh drops 96 MiB -> 64 MiB (still >= 64 MiB: must NOT wake bpWaiter!).
@@ -414,7 +425,14 @@ func TestDecodeQueueEncodedByteBackpressure(t *testing.T) {
 	}
 	decodeSched.release("")
 
-	// 4. Verify acquireNetWithBackpressure releases net slot and returns ErrClosed if decodeSched closes after net acquire.
+	// 4. Verify acquireNetWithBackpressure propagates netSched.acquire errors and releases net slot if decodeSched closes after net acquire.
+	nsClosed := newSlotScheduler(1, 1)
+	dsOpen := newSlotScheduler(1, 0)
+	nsClosed.closeAll()
+	if _, err := acquireNetWithBackpressure(ctx, "https://closed.example", nsClosed, dsOpen); !errors.Is(err, ErrClosed) {
+		t.Fatalf("acquireNetWithBackpressure with closed netSched err = %v, want ErrClosed", err)
+	}
+
 	ns2 := newSlotScheduler(1, 1)
 	ds2 := newSlotScheduler(1, 0)
 	if err := ds2.acquire(ctx, ""); err != nil {

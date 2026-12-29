@@ -264,6 +264,7 @@ func (s *slotScheduler) finishCanceledWaiter(ctx context.Context, w *slotWaiter)
 		if s.canAcceptNewFetchLocked() {
 			s.wakeBackpressureLocked()
 		}
+	case waiterCanceled, waiterClosed:
 	}
 	return s.cancelErrLocked(ctx)
 }

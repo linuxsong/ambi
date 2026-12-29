@@ -183,7 +183,8 @@ func canonicalizeURL(rawURL string) (*url.URL, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return norm, norm.String(), nil
+	normStr := norm.String()
+	return norm, normStr, nil
 }
 
 // validateRawAuthority inspects the raw authority segment before url.Parse so
@@ -277,14 +278,14 @@ func splitCanonicalHostPort(hostport string) (host, rawPort string, isBracketed,
 	if strings.ContainsAny(hostport, "[]") {
 		return "", "", false, false
 	}
-	colon := strings.IndexByte(hostport, ':')
-	if colon < 0 {
+	before, after, found := strings.Cut(hostport, ":")
+	if !found {
 		return hostport, "", false, true
 	}
-	if strings.IndexByte(hostport[colon+1:], ':') >= 0 {
+	if strings.Contains(after, ":") {
 		return "", "", false, false
 	}
-	return hostport[:colon], hostport[colon+1:], false, true
+	return before, after, false, true
 }
 
 func normalizeCanonicalHost(rawHost string, isBracketed bool) (string, bool) {

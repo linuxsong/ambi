@@ -65,8 +65,8 @@ func validateURLHostPolicy(u *url.URL, policy HostPolicy) error {
 		return nil
 	}
 	lastLabel := host
-	if dot := strings.LastIndexByte(host, '.'); dot >= 0 {
-		lastLabel = host[dot+1:]
+	if _, after, ok := strings.CutLast(host, "."); ok {
+		lastLabel = after
 	}
 	if isNumericOrHexIPv4Label(lastLabel) {
 		return ErrHostBlocked

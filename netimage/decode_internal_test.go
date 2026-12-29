@@ -69,7 +69,7 @@ func (b *syntheticPNGBuilder) writeChunk(typ string, payload []byte) {
 	b.buf.Write(crcBuf[:])
 }
 
-func makeSyntheticPNGHeader(w, h uint32, bitDepth, colorType, interlace byte, trns []byte, includeIDAT bool) []byte {
+func makeSyntheticPNGHeader(w, h uint32, bitDepth, colorType, interlace byte, trns []byte) []byte {
 	var b syntheticPNGBuilder
 	b.buf.WriteString("\x89PNG\r\n\x1a\n")
 	var ihdr [13]byte
@@ -82,10 +82,8 @@ func makeSyntheticPNGHeader(w, h uint32, bitDepth, colorType, interlace byte, tr
 	if trns != nil {
 		b.writeChunk("tRNS", trns)
 	}
-	if includeIDAT {
-		b.writeChunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})
-		b.writeChunk("IEND", nil)
-	}
+	b.writeChunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})
+	b.writeChunk("IEND", nil)
 	return b.buf.Bytes()
 }
 
@@ -380,7 +378,8 @@ func TestParseTIFFFirstIFDBudgetInfoAndBombs(t *testing.T) {
 	}
 
 	// 2. Baseline TIFF omitting RowsPerStrip falls back to single strip (blockHeight == height).
-	omittedRPS := buildSyntheticTIFF(true, []tiffIFDEntry{
+	// Exercise big-endian (MM) TIFF header here as well.
+	omittedRPS := buildSyntheticTIFF(false, []tiffIFDEntry{
 		{tag: tiffTagImageWidth, dt: 4, count: 1, val: 128},
 		{tag: tiffTagImageLength, dt: 4, count: 1, val: 96},
 		{tag: tiffTagBitsPerSample, dt: 3, count: 1, val: 8},
@@ -506,18 +505,18 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 
 	// Codex P2-3: 16-bit Gray16 5000x4000 (enc = 32 MiB):
 	// without tRNS -> ~146.45 MiB (allowed); with 2B tRNS -> ~260.89 MiB (rejected).
-	grayNoTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, nil, true))
+	grayNoTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, nil))
 	grayCfg := image.Config{Width: 5000, Height: 4000, ColorModel: color.Gray16Model}
 	if err := checkDecodeWorksetBudget("png", grayCfg, grayNoTRNS); err != nil {
 		t.Fatalf("Gray16 5000x4000 without tRNS err = %v, want nil", err)
 	}
-	grayWithTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, []byte{0x00, 0x00}, true))
+	grayWithTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, []byte{0x00, 0x00}))
 	if err := checkDecodeWorksetBudget("png", grayCfg, grayWithTRNS); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("Gray16 5000x4000 with 2B tRNS err = %v, want ErrImageTooLarge", err)
 	}
 
 	// Bad tRNS length (3 bytes) must not trigger ErrImageTooLarge; png.Decode reports png.FormatError.
-	badTRNS := makeSyntheticPNGHeader(2, 2, 16, 0, 0, []byte{0x00, 0x01, 0x02}, true)
+	badTRNS := makeSyntheticPNGHeader(2, 2, 16, 0, 0, []byte{0x00, 0x01, 0x02})
 	if pngGray16HasValidTRNS(badTRNS) {
 		t.Fatal("pngGray16HasValidTRNS returned true for 3-byte tRNS")
 	}
@@ -527,11 +526,11 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	}
 
 	// Truncated 24B PNG and invalid interlace=2 PNG return native errors (not ErrImageTooLarge).
-	truncPNG := makeSyntheticPNGHeader(2, 2, 8, 6, 0, nil, true)[:24]
+	truncPNG := makeSyntheticPNGHeader(2, 2, 8, 6, 0, nil)[:24]
 	if _, err := decodeImageBytes(t.Context(), truncPNG, false); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated 24B PNG err = %v, want io.ErrUnexpectedEOF", err)
 	}
-	badInterlacePNG := makeSyntheticPNGHeader(2, 2, 8, 6, 2, nil, true)
+	badInterlacePNG := makeSyntheticPNGHeader(2, 2, 8, 6, 2, nil)
 	if _, err := decodeImageBytes(t.Context(), badInterlacePNG, false); !errors.As(err, &pngFmtErr) {
 		t.Fatalf("interlace=2 PNG err = %v, want png.FormatError", err)
 	}
@@ -548,7 +547,7 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 		{8192, 2387, true},
 	}
 	for _, tc := range adam7Cases {
-		raw := with32MiBCap(makeSyntheticPNGHeader(tc.w, tc.h, 16, 6, 1, nil, true))
+		raw := with32MiBCap(makeSyntheticPNGHeader(tc.w, tc.h, 16, 6, 1, nil))
 		cfg := image.Config{Width: int(tc.w), Height: int(tc.h), ColorModel: color.NRGBA64Model}
 		err := checkDecodeWorksetBudget("png", cfg, raw)
 		if tc.wantErr && !errors.Is(err, ErrImageTooLarge) {
@@ -561,11 +560,11 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 
 	// 16-bit non-interlaced RGBA64 PNG boundaries with 32 MiB encoded capacity:
 	// 3673x5328 -> 268,402,688 B (allowed); 3673x5329 -> 268,443,648 B (rejected).
-	nonInterlacedOK := with32MiBCap(makeSyntheticPNGHeader(3673, 5328, 16, 2, 0, nil, true))
+	nonInterlacedOK := with32MiBCap(makeSyntheticPNGHeader(3673, 5328, 16, 2, 0, nil))
 	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5328, ColorModel: color.RGBA64Model}, nonInterlacedOK); err != nil {
 		t.Fatalf("RGBA64 3673x5328 err = %v, want nil", err)
 	}
-	nonInterlacedOver := with32MiBCap(makeSyntheticPNGHeader(3673, 5329, 16, 2, 0, nil, true))
+	nonInterlacedOver := with32MiBCap(makeSyntheticPNGHeader(3673, 5329, 16, 2, 0, nil))
 	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5329, ColorModel: color.RGBA64Model}, nonInterlacedOver); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("RGBA64 3673x5329 err = %v, want ErrImageTooLarge", err)
 	}

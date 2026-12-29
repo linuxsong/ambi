@@ -52,7 +52,13 @@ func parseEXIFOrientation(payload []byte) int {
 	if len(payload) < 14 || string(payload[:6]) != "Exif\x00\x00" {
 		return 0
 	}
-	tiffData := payload[6:]
+	return parseEXIFTIFF(payload[6:])
+}
+
+func parseEXIFTIFF(tiffData []byte) int {
+	if len(tiffData) < 10 {
+		return 0
+	}
 	var bo binary.ByteOrder
 	switch string(tiffData[:4]) {
 	case "II\x2a\x00":
@@ -62,31 +68,46 @@ func parseEXIFOrientation(payload []byte) int {
 	default:
 		return 0
 	}
-	ifdOff := int(bo.Uint32(tiffData[4:8]))
-	if ifdOff < 8 || ifdOff+2 > len(tiffData) {
+	ifdOff := int64(bo.Uint32(tiffData[4:8]))
+	if ifdOff < 8 || ifdOff+2 > int64(len(tiffData)) {
+		return 0
+	}
+	return parseEXIFIFD(bo, tiffData, int(ifdOff))
+}
+
+func parseEXIFIFD(bo binary.ByteOrder, tiffData []byte, ifdOff int) int {
+	if ifdOff < 0 || ifdOff+2 > len(tiffData) {
 		return 0
 	}
 	numEntries := int(bo.Uint16(tiffData[ifdOff : ifdOff+2]))
-	entriesStart := ifdOff + 2
-	for idx := range numEntries {
-		off := entriesStart + idx*12
-		if off+12 > len(tiffData) {
+	entries := tiffData[ifdOff+2:]
+	for range numEntries {
+		if len(entries) < 12 {
 			return 0
 		}
-		tag := bo.Uint16(tiffData[off : off+2])
-		if tag != 0x0112 {
-			continue
+		if orient := parseEXIFOrientationEntry(bo, entries); orient != 0 {
+			return orient
 		}
-		dt := bo.Uint16(tiffData[off+2 : off+4])
-		count := bo.Uint32(tiffData[off+4 : off+8])
-		if dt != 3 || count < 1 {
-			return 0
-		}
-		val := int(bo.Uint16(tiffData[off+8 : off+10]))
-		if val >= 1 && val <= 8 {
-			return val
-		}
+		entries = entries[12:]
+	}
+	return 0
+}
+
+func parseEXIFOrientationEntry(bo binary.ByteOrder, entry []byte) int {
+	if len(entry) < 12 {
 		return 0
+	}
+	if bo.Uint16(entry[:2]) != 0x0112 {
+		return 0
+	}
+	dt := bo.Uint16(entry[2:4])
+	count := bo.Uint32(entry[4:8])
+	if dt != 3 || count < 1 {
+		return 0
+	}
+	val := int(bo.Uint16(entry[8:10]))
+	if val >= 1 && val <= 8 {
+		return val
 	}
 	return 0
 }

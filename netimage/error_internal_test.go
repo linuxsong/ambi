@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -23,15 +24,15 @@ func (e fakeTimeoutNetErr) Timeout() bool   { return e.timeout }
 func (e fakeTimeoutNetErr) Temporary() bool { return false }
 
 func TestHTTPErrorNoUntrustedReasonPhrase(t *testing.T) {
-	if got := formatHTTPStatus(403); got != "403 Forbidden" {
+	if got := formatHTTPStatus(http.StatusForbidden); got != "403 Forbidden" {
 		t.Fatalf("formatHTTPStatus(403) = %q, want 403 Forbidden", got)
 	}
 	if got := formatHTTPStatus(599); got != "599" {
 		t.Fatalf("formatHTTPStatus(599) = %q, want 599", got)
 	}
 
-	he := newHTTPError(404)
-	if he.StatusCode != 404 || he.Status != "404 Not Found" {
+	he := newHTTPError(http.StatusNotFound)
+	if he.StatusCode != http.StatusNotFound || he.Status != "404 Not Found" {
 		t.Fatalf("newHTTPError(404) = %+v", he)
 	}
 	if got := he.Error(); got != "netimage: http status 404 Not Found" {
@@ -39,7 +40,7 @@ func TestHTTPErrorNoUntrustedReasonPhrase(t *testing.T) {
 	}
 
 	// Forged malicious Status string must never leak from Error().
-	forged := &HTTPError{StatusCode: 403, Status: "403 LEAKED_TOKEN=secret"}
+	forged := &HTTPError{StatusCode: http.StatusForbidden, Status: "403 LEAKED_TOKEN=secret"}
 	if got := forged.Error(); got != "netimage: http status 403 Forbidden" || strings.Contains(got, "LEAKED_TOKEN") {
 		t.Fatalf("forged.Error() = %q, want sanitized status", got)
 	}
@@ -93,7 +94,7 @@ func TestSanitizeURLStringAndErrorRecursive(t *testing.T) {
 
 	// Clean error returns unmodified.
 	alreadyClean := &url.Error{Op: "Get", URL: "https://cdn.example.com", Err: errors.New("eof")}
-	if got := sanitizeError(alreadyClean); got != alreadyClean {
+	if got := sanitizeError(alreadyClean); any(got) != any(alreadyClean) {
 		t.Fatalf("already clean error was unnecessarily cloned")
 	}
 }

@@ -673,7 +673,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
 		presentSt.phase1TextStates = st.seenTextStates

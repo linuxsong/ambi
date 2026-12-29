@@ -97,6 +97,7 @@ type framePipeline struct {
 	verifyOnly              bool
 	producingFrame          bool
 	layoutResetInPaint      bool
+	overlayUnmountedInPaint bool
 	pendingBindingsSync     bool
 	frameRecoveryRounds     uint8
 	publishScratch          framePublishScratch
@@ -318,7 +319,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
 		presentSt.phase1TextStates = st.seenTextStates
@@ -977,6 +977,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		return false
 	}
 	p.layoutResetInPaint = false
+	p.overlayUnmountedInPaint = false
 	p.pendingCheckPanic = nil
 	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
 	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
@@ -1507,6 +1508,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
+	if hadOverlay {
+		p.overlayUnmountedInPaint = true
+	}
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
 	}
@@ -1518,7 +1522,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx); styleErr != nil {
 		return styleErr
 	}
-	if hadOverlay || subtreeContainsOverlay(n) {
+	if hadOverlay || p.overlayUnmountedInPaint || subtreeContainsOverlay(n) {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true

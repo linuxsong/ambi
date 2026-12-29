@@ -2775,7 +2775,6 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 					mainBaseCx.now = wbNow
 					stMain := wbPipe.tree.runRootPhase1WithOracle(wbPipe.rootEl, mainBaseCx, false, wbPipe.enqueueBoundaryError, wbPipe.oracle, false)
 					mainPresentSt.importPhase1Tombstones(stMain.seenGlobalKeys)
-					mainPresentSt.importPhase1FaultTracking(stMain)
 					mainPresentSt.phase1Refs = stMain.seenRefs
 					mainPresentSt.phase1RefsPending = true
 					mainPresentSt.phase1TextStates = stMain.seenTextStates
@@ -2850,7 +2849,6 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 						trackOracle:             true,
 					}
 					refPresentSt.importPhase1Tombstones(stRef.seenGlobalKeys)
-					refPresentSt.importPhase1FaultTracking(stRef)
 					refRoot := refPipe.runPresentStagesWithRestart(&refPresentSt)
 					if preTree.ids.dirty {
 						preTree.rebuildIDIndex()
@@ -3048,6 +3046,98 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 		assertNoVerifyErr(t, hc)
 
 		// Next normal frame keeps Oracle parity.
+		tick.Set(1)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("nested_eb_phase4a_cascade_unmounts_inner_modal_and_orphan_sibling_popover", func(t *testing.T) {
+		t.Parallel()
+		crashPaint := NewState(false)
+		tick := NewState(0)
+		anchorRef := NewRef()
+
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				_ = tick.Get(cx)
+				return Column(
+					ErrorBoundary(
+						func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return Column(
+										Canvas(func(p *Painter) {
+											if crashPaint.Get(p) {
+												panic("nested-eb-inner-canvas-paint-boom")
+											}
+										}).Style(NewStyle().Width(40).Height(20).Build()),
+										Overlay(OverlaySpec{
+											Modal: true,
+											Scrim: true,
+											Content: func(*Cx) Element {
+												return Div().Ref(anchorRef).ID("cascade-m1-body").Style(plain)
+											},
+										}),
+									)
+								},
+								func(error, func()) Element {
+									panic("nested-eb-inner-fallback-boom")
+								},
+							)
+						},
+						func(error, func()) Element {
+							return Div().ID("nested-cascade-outer-fb").Style(plain)
+						},
+					),
+					Overlay(OverlaySpec{
+						AnchorRef: anchorRef,
+						Placement: OverlayBelow,
+						Content: func(*Cx) Element {
+							return Div().ID("cascade-sib-pop").Style(NewStyle().Width(60).Height(24).Build())
+						},
+					}),
+				)
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+
+		tree := hc.win.pipeline.tree
+		if !hc.ModalActive() || len(tree.overlays) != 2 {
+			t.Fatalf("expected M1 and anchored sibling popover active before crash: active=%v overlays=%d",
+				hc.ModalActive(), len(tree.overlays))
+		}
+		if _, err := hc.Inspect("cascade-sib-pop"); err != nil {
+			t.Fatalf("expected cascade-sib-pop active before crash: %v", err)
+		}
+
+		// Frame 2: inner Canvas panics in Phase 4a -> EB_inner sets overlayUnmountedInPaint=true and unmounts M1,
+		// then EB_inner fallback panics -> EB_outer takes over with hadOverlay==false && overlayUnmountedInPaint==true
+		// and restarts overlay topology so orphaned sibling popover P closes cleanly without dangling NodeIDs.
+		crashPaint.Set(true)
+		hc.Frame()
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("crash frame VerifyIncremental failed: %v", err)
+		}
+		if hc.ModalActive() || tree.activeModalID != 0 || len(tree.overlays) != 0 {
+			t.Fatalf("nested Phase 4a cascade must unmount M1 and close orphaned sibling popover: active=%v activeModalID=%d overlays=%d",
+				hc.ModalActive(), tree.activeModalID, len(tree.overlays))
+		}
+		if _, err := hc.Inspect("cascade-sib-pop"); err == nil {
+			t.Fatal("orphaned sibling popover must be closed after nested Phase 4a cascade unmounts M1")
+		}
+		fbInfo, err := hc.Inspect("nested-cascade-outer-fb")
+		if err != nil {
+			t.Fatalf("expected nested-cascade-outer-fb rendered in place: %v", err)
+		}
+		if enclosingOverlay(tree.arena.resolve(NodeID(fbInfo.NodeID))) != nil {
+			t.Fatal("nested-cascade-outer-fb must render in main flow, not inside an overlay")
+		}
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+
+		// Next normal frame keeps full Oracle parity with zero dangling NodeIDs.
 		tick.Set(1)
 		hc.Frame()
 		assertNoVerifyErr(t, hc)
@@ -3617,7 +3707,7 @@ func TestTopologyARetainedFaultSeams(t *testing.T) {
 				m1Det.id, tDet.activeModalID, m2Det.overlayCold().isIndependentModal(), m2Det.overlayCold().ownerModalID)
 		}
 
-		// 2. Topology A under runSyncFrame imports purgedRefHosts cleanly (hits core/paint_phase.go importPhase1FaultTracking).
+		// 2. Topology A under runSyncFrame imports Phase 3c localSt purgedRefHosts cleanly.
 		syncRef := NewRef()
 		syncCrash := NewState(false)
 		syncSibPt := Point{X: 16, Y: 16}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 const maxEffectFlushDepth = 32
@@ -345,10 +347,65 @@ type App struct {
 	fileDialogStub         *headlessFileDialogStub
 	extDragOuts            []*externalDragOutSession
 	extDragOutStarting     bool
+	fonts                  appFontState
 	sysOps                 atomic.Pointer[appSystemOps]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
+	quitOnLast             bool
+}
+
+type appFontState struct {
+	sys    *text.FontSystem
+	system bool
+	locale string
+}
+
+var errMixedFontMode = errors.New("core: cannot attach an embedded-font headless window to a system-font real-window App")
+
+func (a *App) ensureFonts(system bool, locale string) (*text.FontSystem, error) {
+	if a == nil {
+		var opts text.Options
+		opts.System = system
+		if locale != "" {
+			opts.Languages = []string{locale}
+		}
+		return text.NewFontSystem(opts)
+	}
+	if a.fonts.sys != nil {
+		if a.fonts.system != system {
+			return nil, errMixedFontMode
+		}
+		if locale != "" && a.fonts.locale == "" {
+			a.fonts.locale = locale
+			a.fonts.sys.SetLanguages([]string{locale})
+		}
+		return a.fonts.sys, nil
+	}
+	var opts text.Options
+	opts.System = system
+	if locale != "" {
+		opts.Languages = []string{locale}
+	}
+	fs, err := text.NewFontSystem(opts)
+	if err != nil {
+		return nil, err
+	}
+	a.fonts = appFontState{
+		sys:    fs,
+		system: system,
+		locale: locale,
+	}
+	return fs, nil
+}
+
+func (a *App) closeFontsCollectPanic() any {
+	if a == nil || a.fonts.sys == nil {
+		return nil
+	}
+	fs := a.fonts.sys
+	a.fonts = appFontState{}
+	return callRecover(fs.Close)
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -480,6 +537,7 @@ func newApp() *App {
 		closedCh:    make(chan struct{}),
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
+		quitOnLast:  true,
 	}
 	a.controlSizeDep.ownerApp = a
 	a.componentStylesDep.ownerApp = a
@@ -575,6 +633,9 @@ func (a *App) SetTheme(t *Theme) {
 			w.onAppThemeChanged()
 		}
 	})
+	for _, w := range slices.Clone(a.windows) {
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 // setScrollbarAutoHide updates the application-wide scrollbar auto-hide policy
@@ -646,6 +707,9 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 			w.onAppLayoutDirectionChanged()
 		}
 	})
+	for _, w := range slices.Clone(a.windows) {
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 func effectiveAppControlSize(size ControlSize) ControlSize {

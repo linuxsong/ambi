@@ -102,7 +102,15 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 		tree.layout = layout.NewTree()
 	}
 	if fonts == nil {
-		fs, err := text.NewFontSystem(text.Options{System: false})
+		var (
+			fs  *text.FontSystem
+			err error
+		)
+		if tree.app != nil {
+			fs, err = tree.app.ensureFonts(false, "")
+		} else {
+			fs, err = text.NewFontSystem(text.Options{System: false})
+		}
 		if err != nil {
 			panic(err)
 		}

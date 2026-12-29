@@ -250,7 +250,7 @@ func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (p
 func (r *inputRouter) isExternalDragOutStartLive(srcID NodeID) bool {
 	w := r.win
 	a := w.app
-	if !a.canAcceptWindow() || !w.isVisibleActive() || r.dispatchRevoked() {
+	if !a.canAcceptWindow() || !w.canAcceptPointerOrWheelInput() || r.dispatchRevoked() {
 		return false
 	}
 	t := r.tree()

@@ -578,8 +578,8 @@ func implicitCursorForNode(kind nodeKind) (Cursor, bool) {
 }
 
 func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
-	// L0: closed / hidden / inactive windows always settle immediately to CursorDefault.
-	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.pipeline.tree == nil {
+	// L0: closed / hidden / non-pointer-eligible windows settle immediately to CursorDefault.
+	if w == nil || !w.canAcceptPointerOrWheelInput() || w.pipeline.tree == nil {
 		return CursorDefault, true
 	}
 	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {

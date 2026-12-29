@@ -157,7 +157,9 @@ func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
 	})
 	a.postMu.Unlock()
 	a.signalExtWake()
-	w.wakeOnNeedsFrame()
+	if w.headless {
+		w.wakeOnNeedsFrame()
+	}
 	return true
 }
 
@@ -178,7 +180,9 @@ func (a *App) postExternalCxForWindow(w *Window, slot *componentSlot, ownerNodeI
 	})
 	a.postMu.Unlock()
 	a.signalExtWake()
-	w.wakeOnNeedsFrame()
+	if w.headless {
+		w.wakeOnNeedsFrame()
+	}
 	return true
 }
 
@@ -797,7 +801,8 @@ func (a *App) finishCloseApp(firstPanic any) {
 	for _, entry := range hooks {
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
-	if finalPanic := mergePanic(mergePanic(firstPanic, dropPanic), hookPanic); finalPanic != nil {
+	fontPanic := a.closeFontsCollectPanic()
+	if finalPanic := mergePanic(mergePanic(mergePanic(firstPanic, dropPanic), hookPanic), fontPanic); finalPanic != nil {
 		panic(finalPanic)
 	}
 }

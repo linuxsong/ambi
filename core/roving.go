@@ -488,10 +488,11 @@ func (w *Window) runPendingRovingActivate(groupID, targetID NodeID, expectedSeq,
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
 	r := &w.input
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindKey, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	epoch := r.nextActionEpoch()
 	prevEpoch := r.pushActionEpoch(epoch)

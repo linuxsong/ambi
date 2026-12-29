@@ -467,6 +467,14 @@ func (t *Tree) buildGridItemFeedForward(
 	hasDefMargY := result.margin.Top.isSome() && result.margin.Bottom.isSome()
 	stretchedX := hasDefMargX && result.horizontal.keyword() == AlignItemsStretch && style.Size.Width.IsAuto()
 	stretchedY := hasDefMargY && result.vertical.keyword() == AlignItemsStretch && style.Size.Height.IsAuto()
+	if it.aspectRatio.isSome() {
+		if !style.Size.Height.IsAuto() {
+			stretchedX = false
+		}
+		if !style.Size.Width.IsAuto() || stretchedX {
+			stretchedY = false
+		}
+	}
 
 	knownXFromSelf := !style.Size.Width.IsAuto() && !unkPrefX
 	knownYFromSelf := !style.Size.Height.IsAuto() && !unkPrefY
@@ -475,20 +483,29 @@ func (t *Tree) buildGridItemFeedForward(
 
 	pollutedX, pollutedY := false, false
 	if it.aspectRatio.isSome() {
-		if style.Size.Width.IsAuto() && !stretchedX {
-			if (!style.Size.Height.IsAuto() && unkPrefY) || (style.Size.Height.IsAuto() && stretchedY && (!areaFixedY || unkMarginY)) {
-				pollutedX = true
-			}
+		bothAuto := style.Size.Width.IsAuto() && style.Size.Height.IsAuto()
+		if style.Size.Width.IsAuto() && !stretchedX && ((!style.Size.Height.IsAuto() && unkPrefY) || (style.Size.Height.IsAuto() && stretchedY && (!areaFixedY || unkMarginY))) {
+			pollutedX = true
 		}
-		if style.Size.Height.IsAuto() && !stretchedY {
-			if (!style.Size.Width.IsAuto() && unkPrefX) || (style.Size.Width.IsAuto() && stretchedX && (!areaFixedX || unkMarginX)) {
-				pollutedY = true
-			}
+		if style.Size.Height.IsAuto() && !stretchedY && ((!style.Size.Width.IsAuto() && unkPrefX) || (style.Size.Width.IsAuto() && stretchedX && (!areaFixedX || unkMarginX))) {
+			pollutedY = true
+		}
+		if style.MinSize.Width.IsAuto() && !style.MinSize.Height.IsAuto() && unkMinY {
+			pollutedX = true
+		}
+		if style.MinSize.Height.IsAuto() && !style.MinSize.Width.IsAuto() && unkMinX {
+			pollutedY = true
 		}
 		if style.MaxSize.Width.IsAuto() && !style.MaxSize.Height.IsAuto() && unkMaxY {
 			pollutedX = true
 		}
 		if style.MaxSize.Height.IsAuto() && !style.MaxSize.Width.IsAuto() && unkMaxX {
+			pollutedY = true
+		}
+		if bothAuto && !areaFixedY {
+			pollutedX = true
+		}
+		if bothAuto && !areaFixedX {
 			pollutedY = true
 		}
 	}

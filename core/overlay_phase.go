@@ -1244,7 +1244,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		tx.markBuiltOverlay(ovNode.id)
 	} else {
 		// Verify clean reused overlay descendants against frameGKs/frameRefs/frameOverflowStates for cross-domain collisions.
-		if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx) {
+		if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx, p.tree.layoutBuilderCount > 0) {
 			return ovStepRejectedOrInactive
 		}
 		if len(overlayContentChildren(ovNode)) == 0 && !ov.faultBoundaryID.Valid() {
@@ -1289,9 +1289,11 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	} else {
 		ov.ovDirty &^= ovDirtyLayoutGroup
 	}
-	if needBuild && p.tree.layoutBuilderCount > 0 {
-		if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx) {
-			return ovStepRejectedOrInactive
+	if p.tree.layoutBuilderCount > 0 {
+		if _, verified := s.cleanVerified[ovNode.id]; !verified {
+			if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx, false) {
+				return ovStepRejectedOrInactive
+			}
 		}
 	}
 
@@ -1320,19 +1322,25 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	return ovStepProgressed
 }
 
-func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState) (needRestart bool) {
+func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState, skipPendingLB bool) (needRestart bool) {
 	if _, dup := s.cleanVerified[ovNode.id]; dup {
 		return false
 	}
-	caught := p.scanOverlayDescendantsConflictsSafe(ovNode, s)
+	caught, conflictNode, skippedPending := p.scanOverlayDescendantsConflictsSafe(ovNode, s, skipPendingLB)
 	if caught == nil {
-		s.cleanVerified[ovNode.id] = struct{}{}
+		if !skippedPending {
+			s.cleanVerified[ovNode.id] = struct{}{}
+		}
 		return false
 	}
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	p.recoverBoundaryCascadeTx(ovNode.parentPtr, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
+	start := ovNode.parentPtr
+	if conflictNode != nil {
+		start = conflictNode.parentPtr
+	}
+	p.recoverBoundaryCascadeTx(start, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
 	ctx.res.mainRecovered = true
 	ctx.res.needMainRestart = true
 	return true
@@ -1409,7 +1417,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		parentMigrated := ov.pendingParentMigrated
 		ov.pendingParentMigrated = false
 		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath)
-		t.verifyRetainedChildLBs(localSt, false)
+		t.verifyRetainedChildLBs(localSt)
 		sub.commitRecord()
 		if t.canTrackAnim() {
 			t.anim.setReconcileMoving(ovNode.id, rec.stillMoving)
@@ -1605,9 +1613,16 @@ func (p *framePipeline) purgeSubtreeFromOverlayMaps(roots []*RenderNode, s *over
 }
 
 func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch, queueOverlays bool) {
+	var skipped bool
+	var conflict *RenderNode
+	p.scanLayerForOverlaySeedWithSkip(n, s, queueOverlays, false, &skipped, &conflict)
+}
+
+func (p *framePipeline) scanLayerForOverlaySeedWithSkip(n *RenderNode, s *overlayScratch, queueOverlays, skipPendingLB bool, skipped *bool, conflict **RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	*conflict = n
 	if gk := n.globalKey(); gk.Valid() {
 		if prev, dup := s.frameGKs[gk]; dup && prev != n.id {
 			panic(errDuplicateGlobalKey)
@@ -1658,25 +1673,29 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 		}
 		return
 	}
+	if skipPendingLB && n.isLayoutBuilder() && len(n.children) > 0 && p.tree.retainedLBHasPendingRebuild(p.oracle, n) {
+		*skipped = true
+		return
+	}
 	for _, ch := range n.children {
-		p.scanLayerForOverlaySeed(ch, s, queueOverlays)
+		p.scanLayerForOverlaySeedWithSkip(ch, s, queueOverlays, skipPendingLB, skipped, conflict)
 	}
 }
 
-func (p *framePipeline) scanOverlayDescendantsConflicts(ovNode *RenderNode, s *overlayScratch) {
+func (p *framePipeline) scanOverlayDescendantsConflicts(ovNode *RenderNode, s *overlayScratch, skipPendingLB bool, skipped *bool, conflict **RenderNode) {
 	for _, ch := range overlayContentChildren(ovNode) {
-		p.scanLayerForOverlaySeed(ch, s, false)
+		p.scanLayerForOverlaySeedWithSkip(ch, s, false, skipPendingLB, skipped, conflict)
 	}
 }
 
-func (p *framePipeline) scanOverlayDescendantsConflictsSafe(ovNode *RenderNode, s *overlayScratch) (caught any) {
+func (p *framePipeline) scanOverlayDescendantsConflictsSafe(ovNode *RenderNode, s *overlayScratch, skipPendingLB bool) (caught any, conflict *RenderNode, skipped bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			caught = r
 		}
 	}()
-	p.scanOverlayDescendantsConflicts(ovNode, s)
-	return nil
+	p.scanOverlayDescendantsConflicts(ovNode, s, skipPendingLB, &skipped, &conflict)
+	return nil, nil, skipped
 }
 
 func (p *framePipeline) discoverDirectNestedOverlays(n *RenderNode, s *overlayScratch) {
@@ -2990,10 +3009,7 @@ func clearOverlaySubtreeLayoutDirty(n *RenderNode) {
 	if isOverlaySubtreeBoundary(n) {
 		return
 	}
-	n.dirty &^= dirtyLayout | subDirtyLayout | subDirtyPostLayout
-	if !n.isLayoutBuilder() || (n.flags&flagCollapsed == 0 && !nodeInPausedFallback(n)) {
-		n.dirty &^= dirtyPostLayout
-	}
+	n.dirty &^= dirtyLayout | subDirtyLayout | dirtyPostLayout | subDirtyPostLayout
 	for _, ch := range n.children {
 		clearOverlaySubtreeLayoutDirty(ch)
 	}

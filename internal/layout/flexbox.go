@@ -2256,6 +2256,33 @@ func flexAxisPercentUnknowns(style *Style, axis absoluteAxis, innerFF feedForwar
 	return unknownPB, unknownMargin, unknownPref, unknownMin, unknownMax
 }
 
+func flexItemAspectPolluted(style *Style, dir FlexDirection, aspectRatio optF32, innerFF feedForwardCtx) (pollutedMain, pollutedCross bool) {
+	if aspectRatio.isNone() {
+		return false, false
+	}
+	_, _, unkPrefMain, unkMinMain, unkMaxMain := flexAxisPercentUnknowns(style, dir.mainAxis(), innerFF)
+	_, _, unkPrefCross, unkMinCross, unkMaxCross := flexAxisPercentUnknowns(style, dir.crossAxis(), innerFF)
+	if style.Size.main(dir).IsAuto() && !style.Size.cross(dir).IsAuto() && unkPrefCross {
+		pollutedMain = true
+	}
+	if style.Size.cross(dir).IsAuto() && !style.Size.main(dir).IsAuto() && unkPrefMain {
+		pollutedCross = true
+	}
+	if style.MinSize.main(dir).IsAuto() && !style.MinSize.cross(dir).IsAuto() && unkMinCross {
+		pollutedMain = true
+	}
+	if style.MinSize.cross(dir).IsAuto() && !style.MinSize.main(dir).IsAuto() && unkMinMain {
+		pollutedCross = true
+	}
+	if style.MaxSize.main(dir).IsAuto() && !style.MaxSize.cross(dir).IsAuto() && unkMaxCross {
+		pollutedMain = true
+	}
+	if style.MaxSize.cross(dir).IsAuto() && !style.MaxSize.main(dir).IsAuto() && unkMaxMain {
+		pollutedCross = true
+	}
+	return pollutedMain, pollutedCross
+}
+
 func flexItemMainDependsOnContent(child *flexItem, style *Style, line *flexLine, constants *algoConstants, mainFF feedForwardAxis, multiWrap bool) bool {
 	dir := constants.dir
 	mainAxis := dir.mainAxis()
@@ -2269,6 +2296,10 @@ func flexItemMainDependsOnContent(child *flexItem, style *Style, line *flexLine,
 		}
 	}
 	if unknownPB || unknownMargin || unknownPref || unknownMin || unknownMax || unknownFlexBasis {
+		return true
+	}
+	pollutedMain, _ := flexItemAspectPolluted(style, dir, child.aspectRatio, constants.innerFeedForward)
+	if pollutedMain {
 		return true
 	}
 	if child.hypRaisedByAutoMin || child.autoMinUsedInClamp || (child.hasAutoMin && child.lineShrinking && child.flexShrink > 0) {
@@ -2329,22 +2360,7 @@ func (t *Tree) buildFlexItemFeedForward(constants *algoConstants, line *flexLine
 	unkPBCross, unkMarginCross, unkPrefCross, unkMinCross, unkMaxCross := flexAxisPercentUnknowns(style, crossAxis, innerFF)
 	unkFlexBasis := axisDimUnknown(style.FlexBasis, mainFF.basisKnown, unkPBMain, style.BoxSizing)
 
-	aspectPollutedMain := false
-	aspectPollutedCross := false
-	if item.aspectRatio.isSome() {
-		if style.Size.main(dir).IsAuto() && !style.Size.cross(dir).IsAuto() && unkPrefCross {
-			aspectPollutedMain = true
-		}
-		if style.Size.cross(dir).IsAuto() && !style.Size.main(dir).IsAuto() && unkPrefMain {
-			aspectPollutedCross = true
-		}
-		if style.MinSize.cross(dir).IsAuto() && !style.MinSize.main(dir).IsAuto() && unkMinMain {
-			aspectPollutedCross = true
-		}
-		if style.MaxSize.cross(dir).IsAuto() && !style.MaxSize.main(dir).IsAuto() && unkMaxMain {
-			aspectPollutedCross = true
-		}
-	}
+	aspectPollutedMain, aspectPollutedCross := flexItemAspectPolluted(style, dir, item.aspectRatio, innerFF)
 
 	pbMain := mainAxisSum(rectAdd(item.padding, item.border), dir)
 	pbCross := crossAxisSum(rectAdd(item.padding, item.border), dir)

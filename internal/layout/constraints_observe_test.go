@@ -968,10 +968,19 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 		tree.SetStyle(root, mkStyle(func(st *Style) {
 			st.Size = Size[Dimension]{Width: Length(260), Height: Length(140)}
 		}))
-		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(260), Height: Definite(140)})
+		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(180)})
 		assertObs(t, "context 260", tree.ObservedConstraints(innerObs), 260, 260, 140, 140, true)
-		if tree.nodes[mid].cache.validEntries == (1<<9)-1 {
-			t.Fatalf("expected context switch to clear pre-existing 9-slot measure entries")
+		if tree.nodes[mid].cache.validEntries != 0 {
+			t.Fatalf("expected context switch to clear all 9 measure cache slots, got validEntries=%b", tree.nodes[mid].cache.validEntries)
+		}
+		if tree.nodes[mid].evictedGen != tree.nodes[root].cacheGen {
+			t.Fatalf("expected context switch to mark mid evictedGen=%d == root.cacheGen=%d",
+				tree.nodes[mid].evictedGen, tree.nodes[root].cacheGen)
+		}
+		finalEntry := tree.nodes[mid].cache.finalLayoutEntry
+		if !finalEntry.ok || finalEntry.size != (Size[float32]{Width: 260, Height: 140}) ||
+			finalEntry.input.knownDimensions != (Size[optF32]{Width: some(260), Height: some(140)}) {
+			t.Fatalf("unexpected mid finalLayoutEntry after context switch: %+v", finalEntry)
 		}
 
 		fresh := NewTree()
@@ -992,7 +1001,7 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 		fresh.SetChildren(freshMid, freshObs)
 		fresh.SetChildren(freshRoot, freshMid)
 		fresh.ObserveConstraints(freshObs, true)
-		mustComputeObs(t, fresh, freshRoot, Size[AvailableSpace]{Width: Definite(260), Height: Definite(140)})
+		mustComputeObs(t, fresh, freshRoot, Size[AvailableSpace]{Width: Definite(400), Height: Definite(180)})
 		if tree.ObservedConstraints(innerObs) != fresh.ObservedConstraints(freshObs) {
 			t.Fatalf("incremental vs fresh mismatch: inc=%+v fresh=%+v",
 				tree.ObservedConstraints(innerObs), fresh.ObservedConstraints(freshObs))
@@ -1288,4 +1297,687 @@ func TestLayoutObserveConstraintsDirectAndNestedCollapse(t *testing.T) {
 	assertObs(t, "kept expanded", tree.ObservedConstraints(kept), 90, 90, 40, 40, true)
 	assertObs(t, "direct expanded", tree.ObservedConstraints(directCollapsed), 80, 80, 40, 40, true)
 	assertObs(t, "nested expanded", tree.ObservedConstraints(nestedObserved), 60, 60, 30, 30, true)
+}
+
+func innerContentSize(layout Layout) Size[float32] {
+	insetW := layout.Padding.Left + layout.Padding.Right + layout.Border.Left + layout.Border.Right + layout.Scrollbar.Width
+	insetH := layout.Padding.Top + layout.Padding.Bottom + layout.Border.Top + layout.Border.Bottom + layout.Scrollbar.Height
+	return Size[float32]{
+		Width:  f32Max(layout.Size.Width-insetW, 0),
+		Height: f32Max(layout.Size.Height-insetH, 0),
+	}
+}
+
+func assertZeroToOneFixedPoint(
+	t *testing.T,
+	name string,
+	tree *Tree,
+	root NodeID,
+	obsID NodeID,
+	avail Size[AvailableSpace],
+	probes []Leaf,
+) (ObservedConstraints, Size[float32]) {
+	t.Helper()
+	tree.SetChildren(obsID)
+	mustComputeObs(t, tree, root, avail)
+	obs0 := tree.ObservedConstraints(obsID)
+	if !obs0.Active {
+		t.Fatalf("%s: expected active constraints at 0 children, got %+v", name, obs0)
+	}
+	if obs0.MinWidth < 0 || obs0.MinHeight < 0 || obs0.MaxWidth < obs0.MinWidth || obs0.MaxHeight < obs0.MinHeight {
+		t.Fatalf("%s: invalid bounds at 0 children: %+v", name, obs0)
+	}
+	layout0 := tree.Layout(obsID)
+	inner0 := innerContentSize(layout0)
+	if inner0.Width+1e-3 < obs0.MinWidth || inner0.Height+1e-3 < obs0.MinHeight {
+		t.Fatalf("%s: 0-child inner size %+v violates min bounds %+v", name, inner0, obs0)
+	}
+	tightX := obs0.MinWidth == obs0.MaxWidth
+	tightY := obs0.MinHeight == obs0.MaxHeight
+	if tightX && !approxEqF32(inner0.Width, obs0.MinWidth, 1e-2) {
+		t.Fatalf("%s: 0-child inner width %v != tight %v (obs=%+v)", name, inner0.Width, obs0.MinWidth, obs0)
+	}
+	if tightY && !approxEqF32(inner0.Height, obs0.MinHeight, 1e-2) {
+		t.Fatalf("%s: 0-child inner height %v != tight %v (obs=%+v)", name, inner0.Height, obs0.MinHeight, obs0)
+	}
+
+	child := tree.NewLeaf(DefaultStyle(), probes[0])
+	tree.SetChildren(obsID, child)
+	for probeIdx, probe := range probes {
+		tree.SetLeaf(child, probe)
+		tree.MarkDirty(child)
+		mustComputeObs(t, tree, root, avail)
+		obs1 := tree.ObservedConstraints(obsID)
+		if !obs1.Active {
+			t.Fatalf("%s probe %d: expected active constraints at 1 child", name, probeIdx)
+		}
+		layout1 := tree.Layout(obsID)
+		inner1 := innerContentSize(layout1)
+		if inner1.Width+1e-3 < obs0.MinWidth || inner1.Height+1e-3 < obs0.MinHeight {
+			t.Fatalf("%s probe %d: 1-child inner size %+v violates 0-child min bounds %+v", name, probeIdx, inner1, obs0)
+		}
+		if tightX {
+			if !f32BitEq(layout1.Size.Width, layout0.Size.Width) {
+				t.Fatalf("%s probe %d: Tight X violated 0->1: size0=%+v size1=%+v obs0=%+v obs1=%+v",
+					name, probeIdx, layout0.Size, layout1.Size, obs0, obs1)
+			}
+			if obs1.MinWidth != obs0.MinWidth || obs1.MaxWidth != obs0.MaxWidth {
+				t.Fatalf("%s probe %d: Tight X obs drifted 0->1: obs0=%+v obs1=%+v", name, probeIdx, obs0, obs1)
+			}
+		}
+		if tightY {
+			if !f32BitEq(layout1.Size.Height, layout0.Size.Height) {
+				t.Fatalf("%s probe %d: Tight Y violated 0->1: size0=%+v size1=%+v obs0=%+v obs1=%+v",
+					name, probeIdx, layout0.Size, layout1.Size, obs0, obs1)
+			}
+			if obs1.MinHeight != obs0.MinHeight || obs1.MaxHeight != obs0.MaxHeight {
+				t.Fatalf("%s probe %d: Tight Y obs drifted 0->1: obs0=%+v obs1=%+v", name, probeIdx, obs0, obs1)
+			}
+		}
+	}
+	return obs0, layout0.Size
+}
+
+func TestObservedConstraintsGridAspectRatioPrecedenceAndPollution(t *testing.T) {
+	defaultProbes := []Leaf{
+		fixedLeaf{w: 0, h: 0},
+		fixedLeaf{w: 80, h: 60},
+		fixedLeaf{w: 320, h: 240},
+		wrappingLeaf{minW: 40, maxW: 360, baseH: 30},
+	}
+
+	t.Run("Y shadowed by X both-auto stretch in auto col fixed row", func(t *testing.T) {
+		tree := NewTree()
+		grid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(120)))
+		}))
+		item := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.JustifySelf = AlignSelfStretch
+			st.AlignSelf = AlignSelfStretch
+		}))
+		tree.SetChildren(grid, item)
+		tree.ObserveConstraints(item, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "grid-y-shadowed-both-auto", tree, grid, item,
+			Size[AvailableSpace]{Width: MaxContent(), Height: Definite(200)}, defaultProbes)
+		if obs.MinHeight == obs.MaxHeight {
+			t.Fatalf("expected Y to degrade when shadowed by X stretch in auto col, got %+v", obs)
+		}
+	})
+
+	t.Run("Y shadowed by X percent width in auto col fixed row", func(t *testing.T) {
+		tree := NewTree()
+		grid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(120)))
+		}))
+		item := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+			st.AlignSelf = AlignSelfStretch
+		}))
+		tree.SetChildren(grid, item)
+		tree.ObserveConstraints(item, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "grid-y-shadowed-pct-w", tree, grid, item,
+			Size[AvailableSpace]{Width: MaxContent(), Height: Definite(200)}, defaultProbes)
+		if obs.MinHeight == obs.MaxHeight {
+			t.Fatalf("expected Y to degrade when shadowed by unknown percent width, got %+v", obs)
+		}
+	})
+
+	t.Run("X shadowed by Y percent height in fixed col auto row", func(t *testing.T) {
+		tree := NewTree()
+		grid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(200)))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		}))
+		item := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+			st.JustifySelf = AlignSelfStretch
+		}))
+		tree.SetChildren(grid, item)
+		tree.ObserveConstraints(item, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "grid-x-shadowed-pct-h", tree, grid, item,
+			Size[AvailableSpace]{Width: Definite(300), Height: MaxContent()}, defaultProbes)
+		if obs.MinWidth == obs.MaxWidth {
+			t.Fatalf("expected X to degrade when shadowed by unknown percent height, got %+v", obs)
+		}
+	})
+
+	t.Run("MinSize AR pollution Y to X in fixed col auto row", func(t *testing.T) {
+		tree := NewTree()
+		grid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(100)))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		}))
+		item := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Length(100), Height: Auto()}
+			st.MinSize = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+		}))
+		tree.SetChildren(grid, item)
+		tree.ObserveConstraints(item, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "grid-min-ar-y-to-x", tree, grid, item,
+			Size[AvailableSpace]{Width: Definite(300), Height: MaxContent()}, defaultProbes)
+		if obs.MinWidth == obs.MaxWidth {
+			t.Fatalf("expected X to degrade under unknown MinHeight AR transfer, got %+v", obs)
+		}
+	})
+
+	t.Run("MinSize AR pollution X to Y in auto col fixed row", func(t *testing.T) {
+		tree := NewTree()
+		grid := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(100)))
+		}))
+		item := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Auto(), Height: Length(100)}
+			st.MinSize = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+		}))
+		tree.SetChildren(grid, item)
+		tree.ObserveConstraints(item, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "grid-min-ar-x-to-y", tree, grid, item,
+			Size[AvailableSpace]{Width: MaxContent(), Height: Definite(200)}, defaultProbes)
+		if obs.MinHeight == obs.MaxHeight {
+			t.Fatalf("expected Y to degrade under unknown MinWidth AR transfer, got %+v", obs)
+		}
+	})
+
+	t.Run("bothAuto with indefinite other track pollutes X and Y", func(t *testing.T) {
+		treeX := NewTree()
+		gridX := treeX.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(200)))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		}))
+		itemX := treeX.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.JustifySelf = AlignSelfStart
+			st.AlignSelf = AlignSelfStart
+		}))
+		treeX.SetChildren(gridX, itemX)
+		treeX.ObserveConstraints(itemX, true)
+		obsX, _ := assertZeroToOneFixedPoint(t, "grid-both-auto-indef-y", treeX, gridX, itemX,
+			Size[AvailableSpace]{Width: Definite(300), Height: MaxContent()}, defaultProbes)
+		if !math.IsInf(float64(obsX.MaxWidth), 1) {
+			t.Fatalf("expected bothAuto with indefinite row to leave MaxWidth unbounded, got %+v", obsX)
+		}
+
+		treeY := NewTree()
+		gridY := treeY.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+			st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(100)))
+		}))
+		itemY := treeY.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.JustifySelf = AlignSelfStart
+			st.AlignSelf = AlignSelfStart
+		}))
+		treeY.SetChildren(gridY, itemY)
+		treeY.ObserveConstraints(itemY, true)
+		obsY, _ := assertZeroToOneFixedPoint(t, "grid-both-auto-indef-x", treeY, gridY, itemY,
+			Size[AvailableSpace]{Width: MaxContent(), Height: Definite(200)}, defaultProbes)
+		if !math.IsInf(float64(obsY.MaxHeight), 1) {
+			t.Fatalf("expected bothAuto with indefinite col to leave MaxHeight unbounded, got %+v", obsY)
+		}
+	})
+}
+
+func TestObservedConstraintsContainerLeafClampingAndParentTight(t *testing.T) {
+	inf := float32(math.Inf(1))
+	probes := []Leaf{
+		fixedLeaf{w: 0, h: 0},
+		fixedLeaf{w: 40, h: 30},
+		fixedLeaf{w: 300, h: 300},
+	}
+
+	t.Run("flex row stretched AspectRatio MaxWidth across DisplayGrid FlexRow FlexColumn", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			display   Display
+			direction FlexDirection
+			wantMinH  float32
+			wantMaxH  float32
+			want1H    float32
+		}{
+			{"DisplayGrid", DisplayGrid, FlexDirectionRow, 0, inf, 50},
+			{"FlexRow", DisplayFlex, FlexDirectionRow, 0, inf, 50},
+			{"FlexColumn", DisplayFlex, FlexDirectionColumn, 200, 200, 200},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewTree()
+				parent := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayFlex
+					st.FlexDirection = FlexDirectionRow
+					st.Size = Size[Dimension]{Width: Length(400), Height: Length(200)}
+				}))
+				item := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = tc.display
+					st.FlexDirection = tc.direction
+					st.FlexGrow = 1
+					st.FlexBasis = Length(0)
+					st.AspectRatio = 2.0
+					st.MaxSize = Size[Dimension]{Width: Length(100), Height: Auto()}
+					st.AlignSelf = AlignSelfStretch
+				}))
+				tree.SetChildren(parent, item)
+				tree.ObserveConstraints(item, true)
+				avail := Size[AvailableSpace]{Width: Definite(400), Height: Definite(200)}
+				obs, size0 := assertZeroToOneFixedPoint(t, tc.name, tree, parent, item, avail, probes)
+				assertObs(t, tc.name, obs, 100, 100, tc.wantMinH, tc.wantMaxH, true)
+				if !approxEqF32(size0.Width, 100, 1e-3) || !approxEqF32(size0.Height, 200, 1e-3) {
+					t.Fatalf("%s: 0-child size=%+v want (100, 200)", tc.name, size0)
+				}
+				size1 := tree.Layout(item).Size
+				if !approxEqF32(size1.Width, 100, 1e-3) || !approxEqF32(size1.Height, tc.want1H, 1e-3) {
+					t.Fatalf("%s: 1-child size=%+v want (100, %v)", tc.name, size1, tc.want1H)
+				}
+			})
+		}
+	})
+
+	t.Run("inherent mode leafMax clears AR-transferred auto axis in both directions", func(t *testing.T) {
+		treeY := NewTree()
+		rootY := treeY.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Auto(), Height: Length(200)}
+			st.MaxSize = Size[Dimension]{Width: Length(100), Height: Auto()}
+		}))
+		treeY.ObserveConstraints(rootY, true)
+		obsY, _ := assertZeroToOneFixedPoint(t, "inherent-ar-max-x-to-y", treeY, rootY, rootY,
+			Size[AvailableSpace]{Width: Definite(400), Height: Definite(400)}, probes)
+		if obsY.MinHeight == obsY.MaxHeight {
+			t.Fatalf("expected Y to degrade when leaf ignores AR-transferred MaxHeight, got %+v", obsY)
+		}
+
+		treeX := NewTree()
+		rootX := treeX.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 2.0
+			st.Size = Size[Dimension]{Width: Length(200), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Auto(), Height: Length(50)}
+		}))
+		treeX.ObserveConstraints(rootX, true)
+		obsX, _ := assertZeroToOneFixedPoint(t, "inherent-ar-max-y-to-x", treeX, rootX, rootX,
+			Size[AvailableSpace]{Width: Definite(400), Height: Definite(400)}, probes)
+		if obsX.MinWidth == obsX.MaxWidth {
+			t.Fatalf("expected X to degrade when leaf ignores AR-transferred MaxWidth, got %+v", obsX)
+		}
+	})
+
+	t.Run("grid parent tight flex column with AR MinWidth does not leak into minMaxLocked Branch2 or Branch3", func(t *testing.T) {
+		variants := []struct {
+			name   string
+			height Dimension
+			maxH   Dimension
+		}{
+			{"branch3-lo", Auto(), Auto()},
+			{"minMaxLocked-bypass", Auto(), Length(100)},
+			{"branch2-bypass", Length(100), Auto()},
+		}
+		for _, tc := range variants {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewTree()
+				grid := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayGrid
+					st.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(200)))
+					st.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(100)))
+				}))
+				item := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayFlex
+					st.FlexDirection = FlexDirectionColumn
+					st.AspectRatio = 2.0
+					st.Size = Size[Dimension]{Width: Auto(), Height: tc.height}
+					st.MinSize = Size[Dimension]{Width: Length(250), Height: Auto()}
+					st.MaxSize = Size[Dimension]{Width: Auto(), Height: tc.maxH}
+					st.JustifySelf = AlignSelfStretch
+					st.AlignSelf = AlignSelfStretch
+				}))
+				tree.SetChildren(grid, item)
+				tree.ObserveConstraints(item, true)
+				obs, _ := assertZeroToOneFixedPoint(t, tc.name, tree, grid, item,
+					Size[AvailableSpace]{Width: Definite(300), Height: Definite(200)}, probes)
+				if obs.MinHeight == obs.MaxHeight || obs.MinHeight > 100 {
+					t.Fatalf("%s: expected loose Y with MinHeight <= 100, got %+v", tc.name, obs)
+				}
+			})
+		}
+	})
+
+	t.Run("Branch 3 lifts finite hi when safeMin or ratioHeightCap exceeds hi", func(t *testing.T) {
+		treeSafeMin := NewTree()
+		parent := treeSafeMin.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayFlex
+			st.FlexDirection = FlexDirectionRow
+			st.Size = Size[Dimension]{Width: Auto(), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Length(200), Height: Length(80)}
+		}))
+		child := treeSafeMin.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayFlex
+			st.FlexDirection = FlexDirectionColumn
+			st.AspectRatio = 2.0
+			st.MinSize = Size[Dimension]{Width: Length(240), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Length(240), Height: Length(100)}
+			st.AlignSelf = AlignSelfStretch
+		}))
+		treeSafeMin.SetChildren(parent, child)
+		treeSafeMin.ObserveConstraints(child, true)
+		obsMin, _ := assertZeroToOneFixedPoint(t, "branch3-safeMin-gt-hi", treeSafeMin, parent, child,
+			Size[AvailableSpace]{Width: Definite(300), Height: Definite(80)}, probes)
+		if !math.IsInf(float64(obsMin.MaxHeight), 1) {
+			t.Fatalf("expected AR-transferred safeMin (120) > hi (80) to lift MaxHeight to +Inf, got %+v", obsMin)
+		}
+
+		treeRatio := NewTree()
+		rootRatio := treeRatio.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.AspectRatio = 1.0
+			st.Size = Size[Dimension]{Width: Length(200), Height: Auto()}
+			st.MaxSize = Size[Dimension]{Width: Auto(), Height: Length(100)}
+		}))
+		treeRatio.ObserveConstraints(rootRatio, true)
+		obsRatio, size0 := assertZeroToOneFixedPoint(t, "branch3-ratioHeight-gt-hi", treeRatio, rootRatio, rootRatio,
+			Size[AvailableSpace]{Width: Definite(400), Height: Definite(400)}, probes)
+		if !math.IsInf(float64(obsRatio.MaxHeight), 1) {
+			t.Fatalf("expected ratioHeightCap (200) > MaxHeight (100) to lift MaxHeight to +Inf, got %+v", obsRatio)
+		}
+		if !approxEqF32(size0.Height, 200, 1e-3) {
+			t.Fatalf("expected 0-child leaf ratioHeight=200, got %+v", size0)
+		}
+	})
+}
+
+func TestObservedConstraintsRootFeedForwardBasisKnown(t *testing.T) {
+	inf := float32(math.Inf(1))
+
+	if got := rootAxisFeedForward(MaxContent()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+		t.Fatalf("rootAxisFeedForward(MaxContent) = %+v, want basisKnown=false loose +Inf", got)
+	}
+	if got := rootAxisFeedForward(MinContent()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+		t.Fatalf("rootAxisFeedForward(MinContent) = %+v, want basisKnown=false loose +Inf", got)
+	}
+	if got := rootAxisFeedForward(Definite(0)); !got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+		t.Fatalf("rootAxisFeedForward(Definite(0)) = %+v, want basisKnown=true loose +Inf", got)
+	}
+	if got := rootAxisFeedForward(Definite(300)); !got.basisKnown || got.tight || got.max != 300 {
+		t.Fatalf("rootAxisFeedForward(Definite(300)) = %+v, want basisKnown=true loose max=300", got)
+	}
+
+	probes := []Leaf{
+		fixedLeaf{w: 0, h: 0},
+		fixedLeaf{w: 90, h: 50},
+		fixedLeaf{w: 240, h: 160},
+	}
+	for _, tc := range []struct {
+		name  string
+		avail Size[AvailableSpace]
+	}{
+		{"MaxContent", Size[AvailableSpace]{Width: MaxContent(), Height: MaxContent()}},
+		{"MinContent", Size[AvailableSpace]{Width: MinContent(), Height: MinContent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewNode(mkStyle(func(st *Style) {
+				st.Display = DisplayGrid
+				st.AspectRatio = 2.0
+				st.Size = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+				st.MaxSize = Size[Dimension]{Width: Percent(0.8), Height: Percent(0.8)}
+				st.Padding = Rect[Dimension]{Left: Percent(0.1), Right: Length(10), Top: Length(5), Bottom: Length(5)}
+			}))
+			tree.ObserveConstraints(root, true)
+			obs, _ := assertZeroToOneFixedPoint(t, tc.name, tree, root, root, tc.avail, probes)
+			assertObs(t, tc.name, obs, 0, inf, 0, inf, true)
+		})
+	}
+}
+
+func TestObservedConstraintsFlexAspectRatioBilateralPollution(t *testing.T) {
+	probes := []Leaf{
+		fixedLeaf{w: 0, h: 0},
+		fixedLeaf{w: 60, h: 40},
+		fixedLeaf{w: 240, h: 180},
+	}
+
+	t.Run("cross to main Size MinSize MaxSize unknown percent pollution", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Style)
+		}{
+			{
+				name: "Size cross->main",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+				},
+			},
+			{
+				name: "MinSize cross->main",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Length(80), Height: Auto()}
+					st.MinSize = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+				},
+			},
+			{
+				name: "MaxSize cross->main",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Length(80), Height: Auto()}
+					st.MaxSize = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewTree()
+				row := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayFlex
+					st.FlexDirection = FlexDirectionRow
+					st.Size = Size[Dimension]{Width: Length(400), Height: Auto()}
+				}))
+				item := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayGrid
+					st.AspectRatio = 2.0
+					st.FlexGrow = 0
+					st.FlexShrink = 0
+					tc.mutate(st)
+				}))
+				tree.SetChildren(row, item)
+				tree.ObserveConstraints(item, true)
+				obs, _ := assertZeroToOneFixedPoint(t, tc.name, tree, row, item,
+					Size[AvailableSpace]{Width: Definite(400), Height: MaxContent()}, probes)
+				if obs.MinWidth == obs.MaxWidth {
+					t.Fatalf("%s: expected main axis (X) to degrade, got %+v", tc.name, obs)
+				}
+			})
+		}
+	})
+
+	t.Run("main to cross Size MinSize MaxSize unknown percent pollution", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Style)
+		}{
+			{
+				name: "Size main->cross",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+				},
+			},
+			{
+				name: "MinSize main->cross",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Auto(), Height: Length(80)}
+					st.MinSize = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+				},
+			},
+			{
+				name: "MaxSize main->cross",
+				mutate: func(st *Style) {
+					st.Size = Size[Dimension]{Width: Auto(), Height: Length(80)}
+					st.MaxSize = Size[Dimension]{Width: Percent(0.5), Height: Auto()}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewTree()
+				row := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayFlex
+					st.FlexDirection = FlexDirectionRow
+					st.Size = Size[Dimension]{Width: Auto(), Height: Length(200)}
+				}))
+				item := tree.NewNode(mkStyle(func(st *Style) {
+					st.Display = DisplayGrid
+					st.AspectRatio = 2.0
+					st.AlignSelf = AlignSelfStart
+					tc.mutate(st)
+				}))
+				tree.SetChildren(row, item)
+				tree.ObserveConstraints(item, true)
+				obs, _ := assertZeroToOneFixedPoint(t, tc.name, tree, row, item,
+					Size[AvailableSpace]{Width: MaxContent(), Height: Definite(200)}, probes)
+				if obs.MinHeight == obs.MaxHeight {
+					t.Fatalf("%s: expected cross axis (Y) to degrade, got %+v", tc.name, obs)
+				}
+			})
+		}
+	})
+
+	t.Run("sibling cross-to-main MinSize AR pollution degrades flexible observed sibling", func(t *testing.T) {
+		tree := NewTree()
+		row := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayFlex
+			st.FlexDirection = FlexDirectionRow
+			st.Size = Size[Dimension]{Width: Length(400), Height: Auto()}
+		}))
+		pollutedSibling := tree.NewLeaf(mkStyle(func(st *Style) {
+			st.AspectRatio = 2.0
+			st.FlexGrow = 0
+			st.FlexShrink = 0
+			st.Size = Size[Dimension]{Width: Length(80), Height: Auto()}
+			st.MinSize = Size[Dimension]{Width: Auto(), Height: Percent(0.5)}
+		}), fixedLeaf{w: 80, h: 40})
+		observedSibling := tree.NewNode(mkStyle(func(st *Style) {
+			st.Display = DisplayGrid
+			st.FlexGrow = 1
+			st.FlexShrink = 1
+			st.FlexBasis = Length(0)
+		}))
+		tree.SetChildren(row, pollutedSibling, observedSibling)
+		tree.ObserveConstraints(observedSibling, true)
+		obs, _ := assertZeroToOneFixedPoint(t, "flex-sibling-ar-min-pollution", tree, row, observedSibling,
+			Size[AvailableSpace]{Width: Definite(400), Height: MaxContent()}, probes)
+		if obs.MinWidth == obs.MaxWidth {
+			t.Fatalf("expected flexible sibling main axis to degrade under AR-polluted peer, got %+v", obs)
+		}
+	})
+}
+
+func TestObservedConstraintsZeroToOneChildRandomFixedPoint(t *testing.T) {
+	const numTrees = 4000
+	rng := rand.New(rand.NewPCG(0x0101feed, 0x20261229))
+
+	tightXCount, tightYCount := 0, 0
+	for iter := range numTrees {
+		spec := buildRandomMixedTreeSpec(rng)
+		if iter%4 == 0 {
+			spec.rootAvail.Width = MinContent()
+		}
+		if iter%5 == 0 {
+			spec.rootAvail.Height = MinContent()
+		}
+		if iter%3 == 0 && len(spec.styles) > 0 {
+			spec.styles[0].Size.Width = genRandomDim(rng, true, 260)
+			spec.styles[0].Size.Height = genRandomDim(rng, true, 200)
+		}
+		tree, rootID, obsID, obsChildID := instantiateTree(&spec, nil)
+		tree.SetChildren(obsID)
+		if err := tree.Compute(rootID, spec.rootAvail, Options{}); err != nil {
+			t.Fatalf("tree %d: 0-child Compute failed: %v", iter, err)
+		}
+		obs0 := tree.ObservedConstraints(obsID)
+		if !obs0.Active {
+			if tree.Collapsed(obsID) {
+				continue
+			}
+			t.Fatalf("tree %d: non-collapsed observed node inactive at 0 children", iter)
+		}
+		if obs0.MinWidth < 0 || obs0.MinHeight < 0 || obs0.MaxWidth < obs0.MinWidth || obs0.MaxHeight < obs0.MinHeight {
+			t.Fatalf("tree %d: invalid 0-child bounds %+v", iter, obs0)
+		}
+		tightX := obs0.MinWidth == obs0.MaxWidth
+		tightY := obs0.MinHeight == obs0.MaxHeight
+		if tightX {
+			tightXCount++
+		}
+		if tightY {
+			tightYCount++
+		}
+		if !tightX && !tightY {
+			continue
+		}
+		layout0 := tree.Layout(obsID)
+
+		probeW := func(frac float32) float32 {
+			if tightX {
+				return obs0.MinWidth * frac
+			}
+			if !math.IsInf(float64(obs0.MaxWidth), 1) {
+				return obs0.MinWidth + (obs0.MaxWidth-obs0.MinWidth)*frac
+			}
+			return obs0.MinWidth + 30*frac
+		}
+		probeH := func(frac float32) float32 {
+			if tightY {
+				return obs0.MinHeight * frac
+			}
+			if !math.IsInf(float64(obs0.MaxHeight), 1) {
+				return obs0.MinHeight + (obs0.MaxHeight-obs0.MinHeight)*frac
+			}
+			return obs0.MinHeight + 25*frac
+		}
+		probes := []Leaf{
+			fixedLeaf{w: 0, h: 0},
+			fixedLeaf{w: probeW(0.5), h: probeH(0.5)},
+			fixedLeaf{w: probeW(1.0), h: probeH(1.0)},
+			wrappingLeaf{minW: probeW(0.35), maxW: probeW(1.0) + 300, baseH: probeH(0.1)},
+		}
+		tree.SetChildren(obsID, obsChildID)
+		for probeIdx, probe := range probes {
+			tree.SetLeaf(obsChildID, probe)
+			tree.MarkDirty(obsChildID)
+			if err := tree.Compute(rootID, spec.rootAvail, Options{}); err != nil {
+				t.Fatalf("tree %d probe %d: 1-child Compute failed: %v", iter, probeIdx, err)
+			}
+			layout1 := tree.Layout(obsID)
+			obs1 := tree.ObservedConstraints(obsID)
+			if tightX && !approxEqF32(layout1.Size.Width, layout0.Size.Width, 1.5) {
+				t.Fatalf("tree %d probe %d: Tight X 0->1 violated! size0=%+v size1=%+v obs0=%+v obs1=%+v avail=%+v styles=%+v",
+					iter, probeIdx, layout0.Size, layout1.Size, obs0, obs1, spec.rootAvail, spec.styles)
+			}
+			if tightY && !approxEqF32(layout1.Size.Height, layout0.Size.Height, 1.5) {
+				t.Fatalf("tree %d probe %d: Tight Y 0->1 violated! size0=%+v size1=%+v obs0=%+v obs1=%+v avail=%+v styles=%+v",
+					iter, probeIdx, layout0.Size, layout1.Size, obs0, obs1, spec.rootAvail, spec.styles)
+			}
+		}
+	}
+	if tightXCount < 400 || tightYCount < 400 {
+		t.Fatalf("insufficient 0->1 tight coverage: tightX=%d tightY=%d", tightXCount, tightYCount)
+	}
 }

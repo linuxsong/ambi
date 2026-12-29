@@ -362,14 +362,15 @@ func looseFFAxis(lo, hi float32, basisKnown, unboundedScroll bool) feedForwardAx
 }
 
 func rootAxisFeedForward(av AvailableSpace) feedForwardAxis {
-	if av.IsDefinite() {
+	basisKnown := av.IsDefinite()
+	if basisKnown {
 		hi := sanitizeFFNonNeg(av.Value)
 		if hi <= 0 {
-			return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: true}
+			return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: basisKnown}
 		}
-		return feedForwardAxis{min: 0, max: hi, tight: false, basisKnown: true}
+		return feedForwardAxis{min: 0, max: hi, tight: false, basisKnown: basisKnown}
 	}
-	return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: true}
+	return feedForwardAxis{min: 0, max: posInf32, tight: false, basisKnown: basisKnown}
 }
 
 func hasPercentEdgesX(style *Style) bool {
@@ -421,18 +422,21 @@ func resolveKnownSizePair(s Size[Dimension], parentSize Size[optF32], unknownX, 
 }
 
 type selfAxisFFInput struct {
-	parent         feedForwardAxis
-	definitePB     float32
-	safePreferred  optF32
-	safeMin        optF32
-	safeMax        optF32
-	unknownPB      bool
-	unknownPref    bool
-	unknownMin     bool
-	unknownMax     bool
-	aspectPolluted bool
-	inherentMode   bool
-	ratioHeightCap optF32
+	parent               feedForwardAxis
+	definitePB           float32
+	safePreferred        optF32
+	safeMin              optF32
+	safeMax              optF32
+	leafMin              optF32
+	leafMax              optF32
+	unknownPB            bool
+	unknownPref          bool
+	unknownMin           bool
+	unknownMax           bool
+	aspectPolluted       bool
+	inherentMode         bool
+	containerClampsKnown bool
+	ratioHeightCap       optF32
 }
 
 func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
@@ -443,44 +447,59 @@ func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
 		return in.ratioHeightCap.isSome() && float32(in.ratioHeightCap) > cand
 	}
 
-	// minMaxLocked: max <= max(safeMin, definitePB) forces Tight even when preferred is unknown.
-	if !in.unknownPB && !in.unknownMin && !in.unknownMax && in.safeMax.isSome() {
-		locked := f32Max(in.safeMin.unwrapOr(0), in.definitePB)
-		if float32(in.safeMax) <= locked && !polluted(locked) {
-			return tightFFAxis(locked, in.parent.basisKnown)
+	// Branch 1: inherit parent Tight.
+	if in.parent.tight {
+		if !in.unknownPB && !in.unknownMin && !in.unknownMax {
+			base := f32Max(in.parent.min, in.definitePB)
+			leafVal := f32Max(maybeClampF(in.parent.min, in.leafMin, in.leafMax), in.definitePB)
+			containerVal := base
+			if in.containerClampsKnown {
+				containerVal = f32Max(maybeClampF(in.parent.min, in.safeMin, in.safeMax), in.definitePB)
+			}
+			if leafVal == base && containerVal == base && !polluted(base) {
+				return tightFFAxis(base, in.parent.basisKnown)
+			}
 		}
+		var lo float32
+		if !in.unknownPB {
+			lo = in.definitePB
+		}
+		return looseFFAxis(lo, posInf32, in.parent.basisKnown, in.parent.unboundedScroll)
 	}
 
-	// Branch 1: inherit parent Tight.
-	if in.parent.tight && !in.unknownPB && !in.unknownMin && !in.unknownMax {
-		v := f32Max(maybeClampF(in.parent.min, in.safeMin, in.safeMax), in.definitePB)
-		if !polluted(v) {
-			return tightFFAxis(v, in.parent.basisKnown)
+	// minMaxLocked: max <= max(safeMin, definitePB) forces Tight even when preferred is unknown.
+	if in.inherentMode && !in.unknownPB && !in.unknownMin && !in.unknownMax && in.safeMax.isSome() && in.leafMax.isSome() {
+		locked := f32Max(in.safeMin.unwrapOr(0), in.definitePB)
+		if float32(in.safeMax) <= locked && float32(in.leafMax) <= locked && !polluted(locked) {
+			return tightFFAxis(locked, in.parent.basisKnown)
 		}
 	}
 
 	// Branch 2: self Tight from own definite preferred size.
 	if in.inherentMode && !in.unknownPB && !in.unknownPref && !in.unknownMin && !in.unknownMax && in.safePreferred.isSome() {
-		v := f32Max(maybeClampF(float32(in.safePreferred), in.safeMin, in.safeMax), in.definitePB)
-		if !polluted(v) {
-			return tightFFAxis(v, in.parent.basisKnown)
+		containerVal := f32Max(maybeClampF(float32(in.safePreferred), in.safeMin, in.safeMax), in.definitePB)
+		leafVal := f32Max(maybeClampF(float32(in.safePreferred), in.leafMin, in.leafMax), in.definitePB)
+		if leafVal == containerVal && !polluted(containerVal) {
+			return tightFFAxis(containerVal, in.parent.basisKnown)
 		}
 	}
 
 	// Branch 3: Loose / Unbounded preserving independent resolvable absolute Min / Max.
-	var lo float32
+	lo := in.parent.min
 	if !in.unknownPB {
 		lo = f32Max(lo, in.definitePB)
 	}
-	if !in.unknownMin && in.safeMin.isSome() {
-		lo = f32Max(lo, float32(in.safeMin))
+	if !in.unknownMin && in.leafMin.isSome() {
+		lo = f32Max(lo, float32(in.leafMin))
 	}
 	hi := in.parent.max
-	if in.parent.tight || in.unknownPB || in.unknownMin || in.aspectPolluted {
+	if in.unknownPB || in.unknownMin || in.aspectPolluted {
 		hi = posInf32
+	} else if !in.unknownMax && in.leafMax.isSome() {
+		hi = f32Min(hi, float32(in.leafMax))
 	}
-	if !in.unknownMax && in.safeMax.isSome() && !in.unknownMin && !in.unknownPB && !in.aspectPolluted {
-		hi = f32Min(hi, float32(in.safeMax))
+	if isFinite(hi) && (polluted(hi) || (!in.unknownMin && in.safeMin.isSome() && float32(in.safeMin) > hi)) {
+		hi = posInf32
 	}
 	return looseFFAxis(lo, hi, in.parent.basisKnown, in.parent.unboundedScroll)
 }
@@ -562,19 +581,36 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 		safePref.Height = none
 	}
 
+	leafMin, leafMax := sizeNone, sizeNone
+	if inherent {
+		leafMin = safeMin
+		leafMax = safeMax
+		if aspectRatio.isSome() && style.MaxSize.Width.IsAuto() {
+			leafMax.Width = none
+		}
+		if aspectRatio.isSome() && style.MaxSize.Height.IsAuto() {
+			leafMax.Height = none
+		}
+	}
+	containerClampsKnownX := style.Display == DisplayGrid || style.FlexDirection.isColumn()
+	containerClampsKnownY := style.Display == DisplayGrid || style.FlexDirection.isRow()
+
 	outX := refineSingleSelfAxis(selfAxisFFInput{
-		parent:         incoming.x,
-		definitePB:     pbSum.Width,
-		safePreferred:  safePref.Width,
-		safeMin:        safeMin.Width,
-		safeMax:        safeMax.Width,
-		unknownPB:      unknownPBX,
-		unknownPref:    unkPrefX,
-		unknownMin:     unkMinX,
-		unknownMax:     unkMaxX,
-		aspectPolluted: aspectPollutedX,
-		inherentMode:   inherent,
-		ratioHeightCap: none,
+		parent:               incoming.x,
+		definitePB:           pbSum.Width,
+		safePreferred:        safePref.Width,
+		safeMin:              safeMin.Width,
+		safeMax:              safeMax.Width,
+		leafMin:              leafMin.Width,
+		leafMax:              leafMax.Width,
+		unknownPB:            unknownPBX,
+		unknownPref:          unkPrefX,
+		unknownMin:           unkMinX,
+		unknownMax:           unkMaxX,
+		aspectPolluted:       aspectPollutedX,
+		inherentMode:         inherent,
+		containerClampsKnown: containerClampsKnownX,
+		ratioHeightCap:       none,
 	})
 
 	ratioHeightCap := none
@@ -587,18 +623,21 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 	}
 
 	outY := refineSingleSelfAxis(selfAxisFFInput{
-		parent:         incoming.y,
-		definitePB:     pbSum.Height,
-		safePreferred:  safePref.Height,
-		safeMin:        safeMin.Height,
-		safeMax:        safeMax.Height,
-		unknownPB:      unknownPBY,
-		unknownPref:    unkPrefY,
-		unknownMin:     unkMinY,
-		unknownMax:     unkMaxY,
-		aspectPolluted: aspectPollutedY,
-		inherentMode:   inherent,
-		ratioHeightCap: ratioHeightCap,
+		parent:               incoming.y,
+		definitePB:           pbSum.Height,
+		safePreferred:        safePref.Height,
+		safeMin:              safeMin.Height,
+		safeMax:              safeMax.Height,
+		leafMin:              leafMin.Height,
+		leafMax:              leafMax.Height,
+		unknownPB:            unknownPBY,
+		unknownPref:          unkPrefY,
+		unknownMin:           unkMinY,
+		unknownMax:           unkMaxY,
+		aspectPolluted:       aspectPollutedY,
+		inherentMode:         inherent,
+		containerClampsKnown: containerClampsKnownY,
+		ratioHeightCap:       ratioHeightCap,
 	})
 
 	return newFeedForwardCtx(outX, outY)

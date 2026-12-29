@@ -725,6 +725,7 @@ type treeStore struct {
 	verifyWindowActive       bool
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
+	verifyRefToMain          map[NodeID]NodeID
 	verifyFocusVisible       bool
 	verifyInsets             WindowInsets
 	verifyScrollbarAutoHide  bool

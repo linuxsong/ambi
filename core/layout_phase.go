@@ -728,10 +728,7 @@ func clearLayoutDirty(n *RenderNode) {
 	if n.skipMainLayer() {
 		return
 	}
-	n.dirty &^= dirtyLayout | subDirtyLayout | subDirtyPostLayout
-	if !n.isLayoutBuilder() || (n.flags&flagCollapsed == 0 && !nodeInPausedFallback(n)) {
-		n.dirty &^= dirtyPostLayout
-	}
+	n.dirty &^= dirtyLayout | subDirtyLayout | dirtyPostLayout | subDirtyPostLayout
 	for _, ch := range n.children {
 		clearLayoutDirty(ch)
 	}

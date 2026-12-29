@@ -153,6 +153,11 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	if len(p.lbStyleSkip) > 0 {
+		if _, skip := p.lbStyleSkip[n.id]; skip {
+			return
+		}
+	}
 	if n.isOverlayHost() {
 		p.resolveOverlayHostStyle(n, parentCtx, inhMask, forceAll)
 		return

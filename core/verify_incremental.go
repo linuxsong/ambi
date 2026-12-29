@@ -50,8 +50,9 @@ type oracleCompQueue struct {
 }
 
 type oracleLBKey struct {
-	gk   GlobalKey
-	path string
+	hostID NodeID
+	gk     GlobalKey
+	path   string
 }
 
 type oracleBoolQueue struct {
@@ -72,6 +73,7 @@ type verifyBuildTape struct {
 	canvasByPath       map[string]*oracleCanvasQueue
 	lbSubNeedsRunLog   map[oracleLBKey]*oracleBoolQueue
 	lbSubReconcileLog  map[oracleLBKey]*oracleBoolQueue
+	lbVerifyPending    map[oracleLBKey]struct{}
 	lbReconciledCount  map[oracleLBKey]int
 	unfrozenBlockedLB  map[oracleLBKey]uint8
 	canvasDidPaint     bool
@@ -85,6 +87,7 @@ type frameOracleRun struct {
 	committedCanvas        map[string]*canvasSceneRecording
 	committedUsed          map[string]struct{}
 	mainCanvasImages       *canvasImageTracker
+	preFrameMainToRef      map[NodeID]NodeID
 }
 
 func (o *frameOracleRun) deliveredImageVer(img *ImageData) (uint64, bool) {
@@ -213,11 +216,11 @@ func (t *verifyBuildTape) consumeCanvas(path string) (*canvasSceneRecording, boo
 	return rec, true
 }
 
-func makeOracleLBKey(gk GlobalKey, path string) oracleLBKey {
+func makeOracleLBKey(hostID NodeID, gk GlobalKey, path string) oracleLBKey {
 	if gk.Valid() {
-		return oracleLBKey{gk: gk}
+		return oracleLBKey{hostID: hostID, gk: gk}
 	}
-	return oracleLBKey{path: path}
+	return oracleLBKey{hostID: hostID, path: path}
 }
 
 func recordOracleBool(m *map[oracleLBKey]*oracleBoolQueue, key oracleLBKey, v bool) {
@@ -256,53 +259,76 @@ func cloneOracleBoolMap(src map[oracleLBKey]*oracleBoolQueue) map[oracleLBKey]*o
 	return dst
 }
 
-func (t *verifyBuildTape) recordLBSubNeedsRun(gk GlobalKey, path string, needs bool) {
+func (t *verifyBuildTape) recordLBSubNeedsRun(key oracleLBKey, needs bool) {
 	if t == nil || t.replayOnly {
 		return
 	}
-	recordOracleBool(&t.lbSubNeedsRunLog, makeOracleLBKey(gk, path), needs)
+	recordOracleBool(&t.lbSubNeedsRunLog, key, needs)
 }
 
-func (t *verifyBuildTape) consumeLBSubNeedsRun(gk GlobalKey, path string) bool {
+func (t *verifyBuildTape) consumeLBSubNeedsRun(key oracleLBKey) bool {
 	if t == nil {
 		return false
 	}
-	return consumeOracleBool(t.lbSubNeedsRunLog, makeOracleLBKey(gk, path))
+	return consumeOracleBool(t.lbSubNeedsRunLog, key)
 }
 
-func (t *verifyBuildTape) recordLBSubReconcile(gk GlobalKey, path string, dirty bool) {
+func (t *verifyBuildTape) recordLBSubReconcile(key oracleLBKey, dirty bool) {
 	if t == nil || t.replayOnly {
 		return
 	}
-	recordOracleBool(&t.lbSubReconcileLog, makeOracleLBKey(gk, path), dirty)
+	recordOracleBool(&t.lbSubReconcileLog, key, dirty)
 }
 
-func (t *verifyBuildTape) consumeLBSubReconcile(gk GlobalKey, path string) bool {
+func (t *verifyBuildTape) consumeLBSubReconcile(key oracleLBKey) bool {
 	if t == nil {
 		return false
 	}
-	return consumeOracleBool(t.lbSubReconcileLog, makeOracleLBKey(gk, path))
+	return consumeOracleBool(t.lbSubReconcileLog, key)
 }
 
-func (t *verifyBuildTape) recordLBReconciled(gk GlobalKey, path string, wasBlocked bool) {
+func (t *verifyBuildTape) recordLBVerifyPending(key oracleLBKey) {
 	if t == nil || t.replayOnly {
 		return
 	}
-	key := makeOracleLBKey(gk, path)
+	if t.lbVerifyPending == nil {
+		t.lbVerifyPending = make(map[oracleLBKey]struct{})
+	}
+	t.lbVerifyPending[key] = struct{}{}
+}
+
+func (t *verifyBuildTape) isLBVerifyPending(key oracleLBKey) bool {
+	if t == nil || len(t.lbVerifyPending) == 0 {
+		return false
+	}
+	_, ok := t.lbVerifyPending[key]
+	return ok
+}
+
+func (t *verifyBuildTape) clearLBVerifyPending(key oracleLBKey) {
+	if t == nil || len(t.lbVerifyPending) == 0 {
+		return
+	}
+	delete(t.lbVerifyPending, key)
+}
+
+func (t *verifyBuildTape) recordLBReconciled(key oracleLBKey, wasBlocked bool) {
+	if t == nil || t.replayOnly {
+		return
+	}
 	if t.lbReconciledCount == nil {
 		t.lbReconciledCount = make(map[oracleLBKey]int)
 	}
 	t.lbReconciledCount[key]++
 	if wasBlocked {
-		t.recordUnfrozenBlockedLBBit(gk, path, lbUnfreezeReconciled)
+		t.recordUnfrozenBlockedLBBit(key, lbUnfreezeReconciled)
 	}
 }
 
-func (t *verifyBuildTape) consumeLBReconciled(gk GlobalKey, path string) bool {
+func (t *verifyBuildTape) consumeLBReconciled(key oracleLBKey) bool {
 	if t == nil || len(t.lbReconciledCount) == 0 {
 		return false
 	}
-	key := makeOracleLBKey(gk, path)
 	rem := t.lbReconciledCount[key]
 	if rem <= 0 {
 		return false
@@ -312,25 +338,24 @@ func (t *verifyBuildTape) consumeLBReconciled(gk GlobalKey, path string) bool {
 	} else {
 		t.lbReconciledCount[key] = rem - 1
 	}
-	t.consumeUnfrozenBlockedLBBit(gk, path, lbUnfreezeReconciled)
+	t.consumeUnfrozenBlockedLBBit(key, lbUnfreezeReconciled)
 	return true
 }
 
-func (t *verifyBuildTape) recordUnfrozenBlockedLBBit(gk GlobalKey, path string, bit uint8) {
+func (t *verifyBuildTape) recordUnfrozenBlockedLBBit(key oracleLBKey, bit uint8) {
 	if t == nil || t.replayOnly || bit == 0 {
 		return
 	}
 	if t.unfrozenBlockedLB == nil {
 		t.unfrozenBlockedLB = make(map[oracleLBKey]uint8)
 	}
-	t.unfrozenBlockedLB[makeOracleLBKey(gk, path)] |= bit
+	t.unfrozenBlockedLB[key] |= bit
 }
 
-func (t *verifyBuildTape) consumeUnfrozenBlockedLBBit(gk GlobalKey, path string, bit uint8) bool {
+func (t *verifyBuildTape) consumeUnfrozenBlockedLBBit(key oracleLBKey, bit uint8) bool {
 	if t == nil || len(t.unfrozenBlockedLB) == 0 || bit == 0 {
 		return false
 	}
-	key := makeOracleLBKey(gk, path)
 	bits := t.unfrozenBlockedLB[key]
 	if bits&bit == 0 {
 		return false
@@ -355,6 +380,7 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 		forcedResetsByGK:   maps.Clone(t.forcedResetsByGK),
 		lbSubNeedsRunLog:   cloneOracleBoolMap(t.lbSubNeedsRunLog),
 		lbSubReconcileLog:  cloneOracleBoolMap(t.lbSubReconcileLog),
+		lbVerifyPending:    maps.Clone(t.lbVerifyPending),
 		lbReconciledCount:  maps.Clone(t.lbReconciledCount),
 		unfrozenBlockedLB:  maps.Clone(t.unfrozenBlockedLB),
 	}
@@ -931,6 +957,11 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	}
 	refTree.root = refRoot.id
 	refTree.verifyMainToRef = idMap
+	revMap := make(map[NodeID]NodeID, len(idMap))
+	for mainID, refID := range idMap {
+		revMap[refID] = mainID
+	}
+	refTree.verifyRefToMain = revMap
 	if mainTree.win != nil {
 		if h := mainTree.win.scroll.hover; h.target.nodeID.Valid() {
 			if rid, ok := idMap[h.target.nodeID]; ok {
@@ -1263,6 +1294,14 @@ func cloneRetainedLBDescendantCold(sc, dc *nodeCold) {
 			hasVis:       sc.observer.hasVis,
 			visValid:     sc.observer.visValid,
 		}
+	}
+	if sc.editable != nil && dc.editable != nil {
+		dc.editable.spec = sc.editable.spec
+		dc.editable.preferredX = sc.editable.preferredX
+	}
+	if sc.textLink != nil && dc.textLink != nil {
+		dc.textLink.label = sc.textLink.label
+		dc.textLink.href = sc.textLink.href
 	}
 }
 
@@ -2545,9 +2584,6 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 	mask := framePhaseDirtyMask
 	if skipPaint {
 		mask &^= dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics | subDirtyCanvasCheck
-	}
-	if mn.isLayoutBuilder() && (mn.flags&flagCollapsed != 0 || nodeInPausedFallback(mn)) {
-		mask &^= dirtyPostLayout
 	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)

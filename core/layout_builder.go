@@ -508,12 +508,12 @@ func (t *treeStore) reconcileLayoutBuilder(st *phase1State, elem *LayoutBuilderE
 			lb.needsBuild = true
 			st.lbReconciled = append(st.lbReconciled, node.id)
 			if st.oracle != nil && st.oracle.tape != nil {
-				st.oracle.tape.recordLBReconciled(node.globalKey(), rc.nodePath, lb.lastFrameBlocked != lbDiagNone)
+				st.oracle.tape.recordLBReconciled(t.makeNodeOracleLBKey(st.oracle, node, rc.nodePath), lb.lastFrameBlocked != lbDiagNone)
 			}
 			t.markDirty(node, dirtyPostLayout)
 		}
 	} else {
-		reconciled := st.oracle != nil && st.oracle.tape != nil && st.oracle.tape.consumeLBReconciled(node.globalKey(), rc.nodePath)
+		reconciled := st.oracle != nil && st.oracle.tape != nil && st.oracle.tape.consumeLBReconciled(t.makeNodeOracleLBKey(st.oracle, node, rc.nodePath))
 		if reconciled || migrated || rc.parentMigrated || (hadPrevFn != (elem.build != nil)) {
 			lb.needsBuild = true
 			st.lbReconciled = append(st.lbReconciled, node.id)
@@ -534,13 +534,22 @@ func (p *framePipeline) syncLayoutBuilderStyleCtx(n *RenderNode, childCtx inheri
 	wasHidden := wasReady && lb.childStyleCtx.hidden
 	lb.childStyleCtx = childCtx
 	lb.hasChildStyleCtx = true
-	if !wasReady || (wasHidden && !childCtx.hidden) {
+	if (!wasReady && !lb.hasBuilt) || (wasHidden && !childCtx.hidden) {
+		lb.needsBuild = true
 		p.tree.markDirty(n, dirtyPostLayout)
 	}
 }
 
 func isNilDeadOrOverlayHost(n *RenderNode) bool {
 	return n == nil || n.flags&flagDead != 0 || n.isOverlayHost()
+}
+
+func lbHasPath1LogicalWork(t *treeStore, n *RenderNode, lb *layoutBuilderCold) bool {
+	subNeeds := nodeBuildSubNeedsRunSafe(n, t.app)
+	if lb.lastFrameBlocked != lbDiagNone {
+		return subNeeds || lb.needsBuild || lb.pendingParentMigrated
+	}
+	return n.dirty&dirtyPostLayout != 0 || lb.needsBuild || !lb.hasBuilt || lb.pendingParentMigrated || subNeeds
 }
 
 func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode, allowPath1 bool) bool {
@@ -553,11 +562,8 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode, allowPath1 bool) 
 		if lb == nil || (lb.buildFn == nil && len(n.children) > 0) {
 			return true
 		}
-		if effectiveAllow {
-			subNeeds := nodeBuildSubNeedsRunSafe(n, t.app)
-			if n.dirty&dirtyPostLayout != 0 || lb.needsBuild || (!lb.hasBuilt && lb.lastFrameBlocked == lbDiagNone) || lb.pendingParentMigrated || subNeeds {
-				return true
-			}
+		if effectiveAllow && lbHasPath1LogicalWork(t, n, lb) {
+			return true
 		}
 		if lb.subReconcileDirty {
 			if resolveLBSubReconcileDirty(t, n) {
@@ -719,6 +725,10 @@ func (p *framePipeline) reportLBScopeLimitDiagnostic(scope lbScopeSpec) {
 	}
 }
 
+func isNestedFailedFallbackBoundary(n *RenderNode, scope lbScopeSpec) bool {
+	return scope.kind == lbScopeFallback && n != scope.root && isFailedErrorBoundary(n)
+}
+
 func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, tx *presentRestartState) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
@@ -726,7 +736,7 @@ func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, t
 	if n != scope.root && n.isOverlayHost() {
 		return
 	}
-	if scope.kind == lbScopeFallback && n != scope.root && isFailedErrorBoundary(n) {
+	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
 	if n.flags&(flagStyleHidden|flagCollapsed) != 0 || isPausedFallbackBoundary(n) {
@@ -798,20 +808,61 @@ func (p *framePipeline) tryUnpauseFallbackBoundary(bn *RenderNode) {
 	bn.boundaryCold().fallbackLayoutPaused = false
 }
 
+func enclosingDeferredReconcileHostNode(n *RenderNode) *RenderNode {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() || cur.isLayoutBuilder() {
+			return cur
+		}
+	}
+	return nil
+}
+
+func (t *treeStore) oracleLBHostKey(oracle *frameOracleRun, n *RenderNode) (NodeID, string) {
+	host := enclosingDeferredReconcileHostNode(n.parentPtr)
+	if host == nil {
+		return 0, ""
+	}
+	if t != nil && t.arena.isVerifyArena {
+		if mainID, ok := t.verifyRefToMain[host.id]; ok {
+			return mainID, ""
+		}
+		return ^NodeID(0), canonicalPathOfNode(host)
+	}
+	if oracle != nil && oracle.preFrameMainToRef[host.id].Valid() {
+		return host.id, ""
+	}
+	return ^NodeID(0), canonicalPathOfNode(host)
+}
+
+func (t *treeStore) makeNodeOracleLBKey(oracle *frameOracleRun, n *RenderNode, knownPath string) oracleLBKey {
+	gk := n.globalKey()
+	hostID, hostPath := t.oracleLBHostKey(oracle, n)
+	if gk.Valid() {
+		if hostPath != "" {
+			return oracleLBKey{hostID: hostID, gk: gk, path: hostPath}
+		}
+		return makeOracleLBKey(hostID, gk, "")
+	}
+	path := knownPath
+	if path == "" {
+		path = canonicalPathOfNode(n)
+	}
+	return makeOracleLBKey(hostID, gk, path)
+}
+
 func (p *framePipeline) lbSubNeedsRun(n *RenderNode) bool {
 	if p.oracle == nil || p.oracle.tape == nil {
 		return nodeBuildSubNeedsRunSafe(n, p.tree.app)
 	}
-	gk := n.globalKey()
-	var path string
-	if !gk.Valid() {
-		path = canonicalPathOfNode(n)
-	}
+	key := p.tree.makeNodeOracleLBKey(p.oracle, n, "")
 	if p.verifyOnly {
-		return p.oracle.tape.consumeLBSubNeedsRun(gk, path)
+		return p.oracle.tape.consumeLBSubNeedsRun(key)
 	}
 	needs := nodeBuildSubNeedsRunSafe(n, p.tree.app)
-	p.oracle.tape.recordLBSubNeedsRun(gk, path, needs)
+	p.oracle.tape.recordLBSubNeedsRun(key, needs)
+	if needs {
+		p.oracle.tape.recordLBVerifyPending(key)
+	}
 	return needs
 }
 
@@ -822,22 +873,19 @@ func (p *framePipeline) lbHasSubReconcileDirty(n *RenderNode, lb *layoutBuilderC
 	if p.oracle == nil || p.oracle.tape == nil {
 		return lb.subReconcileDirty
 	}
-	gk := n.globalKey()
-	var path string
-	if !gk.Valid() {
-		path = canonicalPathOfNode(n)
-	}
+	key := p.tree.makeNodeOracleLBKey(p.oracle, n, "")
 	if p.verifyOnly {
-		dirty := p.oracle.tape.consumeLBSubReconcile(gk, path)
+		dirty := p.oracle.tape.consumeLBSubReconcile(key)
 		if checkBlockedUnfreeze {
-			dirty = dirty || p.oracle.tape.consumeUnfrozenBlockedLBBit(gk, path, lbUnfreezeSubReconcile)
+			unfrozen := p.oracle.tape.consumeUnfrozenBlockedLBBit(key, lbUnfreezeSubReconcile)
+			dirty = dirty || unfrozen
 		}
 		return dirty
 	}
 	dirty := lb.subReconcileDirty
-	p.oracle.tape.recordLBSubReconcile(gk, path, dirty)
+	p.oracle.tape.recordLBSubReconcile(key, dirty)
 	if checkBlockedUnfreeze && dirty {
-		p.oracle.tape.recordUnfrozenBlockedLBBit(gk, path, lbUnfreezeSubReconcile)
+		p.oracle.tape.recordUnfrozenBlockedLBBit(key, lbUnfreezeSubReconcile)
 	}
 	return dirty
 }
@@ -881,7 +929,25 @@ func (p *framePipeline) lbNeedsPath1(n *RenderNode, lb *layoutBuilderCold, nextC
 	return n.dirty&dirtyPostLayout != 0 || lb.needsBuild || lb.pendingParentMigrated || subNeeds || !lb.hasBuilt || lb.lastConstraints != nextC
 }
 
-func (t *treeStore) verifyRetainedChildLBs(st *phase1State, skipPendingRebuild bool) {
+func (t *treeStore) retainedLBHasPendingRebuild(oracle *frameOracleRun, lbNode *RenderNode) bool {
+	if lb := lbNode.layoutBuilderCold(); lb != nil && (lb.needsBuild || lbNode.dirty&dirtyPostLayout != 0) {
+		return true
+	}
+	if oracle != nil && oracle.tape != nil {
+		key := t.makeNodeOracleLBKey(oracle, lbNode, "")
+		if t.arena.isVerifyArena {
+			return oracle.tape.isLBVerifyPending(key)
+		}
+		pending := nodeBuildSubNeedsRunSafe(lbNode, t.app)
+		if pending {
+			oracle.tape.recordLBVerifyPending(key)
+		}
+		return pending
+	}
+	return nodeBuildSubNeedsRunSafe(lbNode, t.app)
+}
+
+func (t *treeStore) verifyRetainedChildLBs(st *phase1State) {
 	if st == nil || len(st.retainedChildLBs) == 0 {
 		return
 	}
@@ -889,10 +955,8 @@ func (t *treeStore) verifyRetainedChildLBs(st *phase1State, skipPendingRebuild b
 		if lbNode == nil || lbNode.flags&flagDead != 0 || len(lbNode.children) == 0 {
 			continue
 		}
-		if skipPendingRebuild {
-			if lb := lbNode.layoutBuilderCold(); lb != nil && (lb.needsBuild || lbNode.dirty&dirtyPostLayout != 0 || nodeBuildSubNeedsRunSafe(lbNode, t.app)) {
-				continue
-			}
+		if t.retainedLBHasPendingRebuild(st.oracle, lbNode) {
+			continue
 		}
 		t.verifyRetainedLBDescendants(st, lbNode.children)
 	}
@@ -934,6 +998,9 @@ func (t *treeStore) verifyRetainedLBNode(st *phase1State, n *RenderNode) {
 			panic(errDuplicateScrollController)
 		}
 		st.recordSeenScrollController(c, n.id)
+	}
+	if n.isLayoutBuilder() && len(n.children) > 0 && t.retainedLBHasPendingRebuild(st.oracle, n) {
+		return
 	}
 	for _, ch := range n.children {
 		t.verifyRetainedLBNode(st, ch)
@@ -1040,26 +1107,28 @@ func (p *framePipeline) writeBackVerifiedGlobalKeys(localSt *phase1State, s *lbF
 		if id == 0 {
 			p.recordOverlayTombstone(gk, ovS, tx)
 			if s != nil {
-				if s.extGKs == nil {
-					s.extGKs = make(map[GlobalKey]NodeID)
-				}
-				s.extGKs[gk] = 0
+				s.setExtGK(gk, 0)
 			}
 			continue
 		}
-		if !isLocalOwnershipLive(localSt, id) {
+		n := p.tree.arena.resolve(id)
+		if !isLocalOwnershipLive(localSt, id) || n == nil || n.flags&flagDead != 0 {
 			continue
 		}
 		if s != nil {
-			if s.extGKs == nil {
-				s.extGKs = make(map[GlobalKey]NodeID)
-			}
-			s.extGKs[gk] = id
+			s.setExtGK(gk, id)
 		}
 		if ovS != nil {
 			ovS.frameGKs[gk] = id
 		}
 	}
+}
+
+func (s *lbFrameScratch) setExtGK(gk GlobalKey, id NodeID) {
+	if s.extGKs == nil {
+		s.extGKs = make(map[GlobalKey]NodeID)
+	}
+	s.extGKs[gk] = id
 }
 
 func (p *framePipeline) writeBackVerifiedHandles(localSt *phase1State, s *lbFrameScratch, ovS *overlayScratch) {
@@ -1140,7 +1209,6 @@ type lbScopeSpec struct {
 	kind       lbScopeKind
 	scopeID    NodeID
 	root       *RenderNode
-	stopAt     *RenderNode
 	ovScratch  *overlayScratch
 	ovCtx      overlayRunCtx
 	seedMode   boundarySeedMode
@@ -1148,6 +1216,7 @@ type lbScopeSpec struct {
 }
 
 type lbWaveResult struct {
+	ranWave         bool
 	mutatedLayout   bool
 	recoveredRetry  bool
 	needMainRestart bool
@@ -1157,6 +1226,7 @@ type lbWaveResult struct {
 type lbComputeOutcome struct {
 	recovered       bool
 	didReset        bool
+	hitLayoutPanic  bool
 	compErr         error
 	fbLID           layout.NodeID
 	computedVisible bool
@@ -1213,7 +1283,7 @@ func (p *framePipeline) collectLBWaveNode(n *RenderNode, depth int, allowPath1 b
 	if isNilDeadOrOverlayHost(n) {
 		return
 	}
-	if scope.kind == lbScopeFallback && n != scope.root && isFailedErrorBoundary(n) {
+	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
 	effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
@@ -1274,17 +1344,26 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, nextDepth int, effectiveAl
 	return p.tryQueueLBPath2(n, lb, nextDepth, effectiveAllow, s)
 }
 
+func clearBlockedLBStaleTriggers(n *RenderNode, lb *layoutBuilderCold) {
+	n.dirty &^= dirtyPostLayout
+	lb.needsBuild = false
+	lb.pendingParentMigrated = false
+	if n.cold != nil && n.cold.buildSub != nil {
+		n.cold.buildSub.state = computedClean
+	}
+}
+
 func (p *framePipeline) blockLBPath1IfLimited(n *RenderNode, lb *layoutBuilderCold, nextC BoxConstraints, nextDepth int, scope lbScopeSpec, tx *presentRestartState) bool {
 	if nextDepth > maxLayoutBuilderNestingDepth {
 		tx.setLBBlocked(n.id, lbBlockedRecord{code: lbDiagMaxDepth, constraints: nextC})
 		p.reportLBNodeDiagnostic(lb, lbDiagMaxDepth, errLayoutBuilderMaxDepthExceeded)
-		n.dirty &^= dirtyPostLayout
+		clearBlockedLBStaleTriggers(n, lb)
 		return true
 	}
 	if tx.lbNodeRoundCount(n.id) >= maxLayoutBuilderNodeRounds {
 		tx.setLBBlocked(n.id, lbBlockedRecord{code: lbDiagCycle, constraints: nextC})
 		p.reportLBNodeDiagnostic(lb, lbDiagCycle, errLayoutBuilderCycle)
-		n.dirty &^= dirtyPostLayout
+		clearBlockedLBStaleTriggers(n, lb)
 		return true
 	}
 	if tx.lbScopeIterCount(scope.scopeID) >= maxLayoutBuilderScopeIters {
@@ -1293,7 +1372,7 @@ func (p *framePipeline) blockLBPath1IfLimited(n *RenderNode, lb *layoutBuilderCo
 			p.tree.anim.setReconcileMoving(n.id, false)
 		}
 		p.reportLBScopeLimitDiagnostic(scope)
-		n.dirty &^= dirtyPostLayout
+		clearBlockedLBStaleTriggers(n, lb)
 		return true
 	}
 	return false
@@ -1410,6 +1489,13 @@ func (p *framePipeline) collectExternalScopeOwnership(scope lbScopeSpec, s *lbFr
 	}
 	includeActiveOverlays := scope.seedMode == seedAllActiveOverlays
 	p.walkExternalOwnership(p.tree.rootNode(), s, includeActiveOverlays)
+	if !includeActiveOverlays {
+		for hostOv := enclosingOverlay(scope.root); hostOv != nil; hostOv = enclosingOverlay(hostOv.parentPtr) {
+			for _, ch := range overlayContentChildren(hostOv) {
+				p.walkExternalOwnership(ch, s, false)
+			}
+		}
+	}
 }
 
 func (p *framePipeline) walkExternalOwnership(n *RenderNode, s *lbFrameScratch, includeActiveOverlays bool) {
@@ -1483,18 +1569,7 @@ func (p *framePipeline) checkSingleNodeOwnershipConflict(n *RenderNode, s *lbFra
 	return nil
 }
 
-func (p *framePipeline) verifyMainDomainLBConflicts(root *RenderNode, tx *presentRestartState) (recovered bool) {
-	s := &p.lbScratch
-	s.resetWave()
-	defer s.resetWave()
-	if tx != nil {
-		for gk := range tx.tombstoneGKs {
-			if s.extGKs == nil {
-				s.extGKs = make(map[GlobalKey]NodeID)
-			}
-			s.extGKs[gk] = 0
-		}
-	}
+func (p *framePipeline) findFirstOwnershipConflict(roots []*RenderNode, s *lbFrameScratch) (*RenderNode, error) {
 	var badNode *RenderNode
 	var badErr error
 	var walk func(n *RenderNode)
@@ -1514,7 +1589,22 @@ func (p *framePipeline) verifyMainDomainLBConflicts(root *RenderNode, tx *presen
 			walk(ch)
 		}
 	}
-	walk(root)
+	for _, r := range roots {
+		walk(r)
+	}
+	return badNode, badErr
+}
+
+func (p *framePipeline) verifyMainDomainLBConflicts(root *RenderNode, tx *presentRestartState) (recovered bool) {
+	s := &p.lbScratch
+	s.resetWave()
+	defer s.resetWave()
+	if tx != nil {
+		for gk := range tx.tombstoneGKs {
+			s.setExtGK(gk, 0)
+		}
+	}
+	badNode, badErr := p.findFirstOwnershipConflict([]*RenderNode{root}, s)
 	if badErr == nil {
 		return false
 	}
@@ -1621,6 +1711,7 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 		p.stageSubtreeUnmount(oldChildren)
 	}
 	lbNode.children = nil
+	clearSubDirtyStyleUpward(lbNode)
 	if p.tree.canTrackAnim() {
 		p.tree.anim.setReconcileMoving(lbNode.id, false)
 	}
@@ -1791,7 +1882,12 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, s
 
 	sub := lbNode.cold.buildSub
 	rec := sub.beginRecord()
-	committed := false
+	subCommitted := false
+	defer func() {
+		if !subCommitted {
+			sub.abortRecord()
+		}
+	}()
 	var caught any
 	var lbPath string
 	if localSt.oracle != nil {
@@ -1800,9 +1896,6 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, s
 	parentMigrated := lb.pendingParentMigrated
 	runBuild := func() {
 		defer func() {
-			if !committed {
-				sub.abortRecord()
-			}
 			if r := recover(); r != nil {
 				caught = r
 			}
@@ -1815,8 +1908,7 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, s
 			el = lb.buildFn(bodyCx, item.constraints)
 		}
 		t.replaceSingleChild(localSt, lbNode, bodyCx, el, parentMigrated, lbPath)
-		t.verifyRetainedChildLBs(localSt, false)
-		committed = true
+		t.verifyRetainedChildLBs(localSt)
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
 		t.app.withPhase(phaseBuild, runBuild)
@@ -1840,13 +1932,17 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, s
 	if parentMigrated {
 		inhMask = inhAll
 	}
-	if styleErr := p.resolveLBChildrenWithInnerRecovery(lbNode, childStyleCtx, inhMask, baseTheme, baseDir, scope, tx); styleErr != nil {
-		sub.abortRecord()
+	pendingInner, styleErr := p.resolveLBChildrenStylePreCommit(lbNode, childStyleCtx, inhMask)
+	if styleErr != nil {
 		p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, s, tx)
 		recRetry, restart, fErr := p.routeLBFailure(lbNode, styleErr, scope, tx)
 		return false, recRetry, restart, fErr
 	}
 	sub.commitRecord()
+	subCommitted = true
+	if p.verifyOnly && p.oracle != nil && p.oracle.tape != nil {
+		p.oracle.tape.clearLBVerifyPending(t.makeNodeOracleLBKey(p.oracle, lbNode, ""))
+	}
 	if t.canTrackAnim() {
 		t.anim.setReconcileMoving(lbNode.id, rec.stillMoving)
 	}
@@ -1867,6 +1963,13 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, s
 	t.ids.dirty = true
 	t.markDirty(lbNode, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	lbNode.dirty &^= dirtyPostLayout | dirtyReconcile | subDirtyReconcile
+	if len(pendingInner) > 0 {
+		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, scope, s, tx, pendingInner); postErr != nil {
+			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx)
+			return false, recRetry, restart, fErr
+		}
+	}
+	clearSubDirtyStyleUpward(lbNode)
 	return true, false, false, nil
 }
 
@@ -1909,7 +2012,7 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, s 
 		bodyCx.scope = nil
 		bodyCx.readTarget = nil
 		t.reconcileExistingSubtree(localSt, lbNode, bodyCx, lbPath)
-		t.verifyRetainedChildLBs(localSt, false)
+		t.verifyRetainedChildLBs(localSt)
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
 		t.app.withPhase(phaseBuild, runPath2)
@@ -1929,7 +2032,8 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, s 
 	if !lb.hasChildStyleCtx {
 		childStyleCtx = baseInheritedStyleCtx(baseTheme, baseDir)
 	}
-	if styleErr := p.resolveLBChildrenWithInnerRecovery(lbNode, childStyleCtx, 0, baseTheme, baseDir, scope, tx); styleErr != nil {
+	pendingInner, styleErr := p.resolveLBChildrenStylePreCommit(lbNode, childStyleCtx, 0)
+	if styleErr != nil {
 		p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, s, tx)
 		recRetry, restart, fErr := p.routeLBFailure(lbNode, styleErr, scope, tx)
 		return false, recRetry, restart, fErr
@@ -1949,7 +2053,38 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, s 
 		t.markDirty(lbNode, dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	lbNode.dirty &^= dirtyReconcile | subDirtyReconcile
+	if len(pendingInner) > 0 {
+		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, scope, s, tx, pendingInner); postErr != nil {
+			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx)
+			return false, recRetry, restart, fErr
+		}
+	}
+	clearSubDirtyStyleUpward(lbNode)
 	return item.allowPath1 || lbNode.dirty&subDirtyPostLayout != 0, false, false, nil
+}
+
+func nodeChildrenHaveStyleDirty(n *RenderNode) bool {
+	for _, ch := range n.children {
+		if ch != nil && ch.flags&flagDead == 0 && (ch.dirty&(dirtyStyle|subDirtyStyle) != 0 || ch.inhDirtyMask() != 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func clearSubDirtyStyleUpward(n *RenderNode) {
+	for cur := n; cur != nil && cur.flags&flagDead == 0; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			if ov := cur.overlayCold(); ov != nil && !nodeChildrenHaveStyleDirty(cur) {
+				ov.ovDirty &^= ovDirtyStyle
+			}
+			return
+		}
+		if cur.dirty&subDirtyStyle == 0 || nodeChildrenHaveStyleDirty(cur) {
+			return
+		}
+		cur.dirty &^= subDirtyStyle
+	}
 }
 
 func (p *framePipeline) unmountNilLBChildren(item lbWaveItem, scope lbScopeSpec, s *lbFrameScratch, tx *presentRestartState) bool {
@@ -2011,43 +2146,157 @@ func (p *framePipeline) lbScopeBaseThemeDir(scope lbScopeSpec, tx *presentRestar
 	return baseTheme, baseDir
 }
 
-func (p *framePipeline) resolveLBChildrenWithInnerRecovery(
+type pendingLBStyleRecovery struct {
+	bn  *RenderNode
+	err error
+}
+
+func (p *framePipeline) resolveLBChildrenStylePreCommit(
 	lbNode *RenderNode,
 	childStyleCtx inheritedStyleCtx,
 	inhMask inheritedDirtyMask,
+) ([]pendingLBStyleRecovery, error) {
+	var pending []pendingLBStyleRecovery
+	defer func() {
+		if len(p.lbStyleSkip) > 0 {
+			clear(p.lbStyleSkip)
+		}
+	}()
+	for {
+		pep := p.resolveLBChildrenStyleSafe(lbNode.children, childStyleCtx, inhMask)
+		if pep == nil {
+			return pending, nil
+		}
+		curNode := p.tree.arena.resolve(pep.nodeID)
+		innerBN, routedErr := p.findEnclosingBoundary(curNode, lbNode, pep.err)
+		if innerBN == nil {
+			return nil, routedErr
+		}
+		if p.lbStyleSkip == nil {
+			p.lbStyleSkip = make(map[NodeID]struct{})
+		}
+		p.lbStyleSkip[innerBN.id] = struct{}{}
+		pending = append(pending, pendingLBStyleRecovery{bn: innerBN, err: routedErr})
+	}
+}
+
+func (p *framePipeline) recoverLBInnerBoundaryChain(
+	lbNode *RenderNode,
+	startBN *RenderNode,
+	startErr error,
 	baseTheme *Theme,
 	baseDir LayoutDirection,
 	scope lbScopeSpec,
 	tx *presentRestartState,
+	capCtx faultModalCaptureCtx,
+) (*RenderNode, error) {
+	curBN := startBN
+	curErr := startErr
+	for {
+		if curBN == nil {
+			return nil, curErr
+		}
+		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+			return nil, p.collectFailedAncestors(curBN.parentPtr, lbNode, curErr)
+		}
+		p.frameRecoveryRounds++
+		fbErr := p.recoverBoundaryTx(curBN, curErr, baseTheme, baseDir, scope.seedMode, scope.ovScratch, tx, capCtx)
+		if fbErr == nil {
+			return curBN, nil
+		}
+		curBN, curErr = p.findEnclosingBoundary(curBN.parentPtr, lbNode, fbErr)
+	}
+}
+
+func recordOverlayScratchRecoveredNode(ovS *overlayScratch, n *RenderNode) {
+	if gk := n.globalKey(); gk.Valid() {
+		ovS.frameGKs[gk] = n.id
+	}
+	if r := nodeRef(n); r != nil {
+		ovS.frameRefs[r] = n.id
+		ovS.ovPendingRefs[r] = n.id
+	}
+	if os := nodeOverflowState(n); os != nil {
+		ovS.frameOverflowStates[os] = n.id
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		ovS.seenTextStates[ts] = n.id
+	}
+	if c := nodeScrollController(n); c != nil {
+		ovS.frameScrollControllers[c] = n.id
+		ovS.ovPendingScrollControllers[c] = n.id
+	}
+}
+
+func (p *framePipeline) refreshRecoveredLBSubtreeOwnership(roots []*RenderNode, s *lbFrameScratch, ovS *overlayScratch, tx *presentRestartState) {
+	if s != nil && tx != nil {
+		for gk := range tx.tombstoneGKs {
+			s.setExtGK(gk, 0)
+		}
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if s != nil {
+			recordExtNodeOwnership(s, n)
+		}
+		if ovS != nil {
+			recordOverlayScratchRecoveredNode(ovS, n)
+		}
+		if n.isOverlayHost() {
+			return
+		}
+		for _, ch := range n.children {
+			if ch != nil && ch.flags&flagDead == 0 {
+				walk(ch)
+			}
+		}
+	}
+	for _, r := range roots {
+		if r != nil && r.flags&flagDead == 0 {
+			walk(r)
+		}
+	}
+}
+
+func (p *framePipeline) resolveLBChildrenPostCommitRecovery(
+	lbNode *RenderNode,
+	childStyleCtx inheritedStyleCtx,
+	baseTheme *Theme,
+	baseDir LayoutDirection,
+	scope lbScopeSpec,
+	s *lbFrameScratch,
+	tx *presentRestartState,
+	pending []pendingLBStyleRecovery,
 ) error {
 	var capCtx faultModalCaptureCtx
 	if scope.kind == lbScopeOverlay {
 		capCtx = faultModalCaptureCtx{scratch: scope.ovScratch, failingOverlay: scope.root}
 	}
+	for _, pr := range pending {
+		if pr.bn == nil || pr.bn.flags&flagDead != 0 || isFailedErrorBoundary(pr.bn) {
+			continue
+		}
+		recoveredBN, escapeErr := p.recoverLBInnerBoundaryChain(lbNode, pr.bn, pr.err, baseTheme, baseDir, scope, tx, capCtx)
+		if escapeErr != nil {
+			return escapeErr
+		}
+		p.refreshRecoveredLBSubtreeOwnership(recoveredBN.children, s, scope.ovScratch, tx)
+	}
 	for {
-		pep := p.resolveLBChildrenStyleSafe(lbNode.children, childStyleCtx, inhMask)
+		pep := p.resolveLBChildrenStyleSafe(lbNode.children, childStyleCtx, 0)
 		if pep == nil {
 			return nil
 		}
 		curNode := p.tree.arena.resolve(pep.nodeID)
-		curErr := pep.err
-		for {
-			innerBN, routedErr := p.findEnclosingBoundary(curNode, lbNode, curErr)
-			if innerBN == nil {
-				return routedErr
-			}
-			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-				return p.collectFailedAncestors(innerBN.parentPtr, lbNode, routedErr)
-			}
-			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, baseTheme, baseDir, scope.seedMode, scope.ovScratch, tx, capCtx); fbErr != nil {
-				curNode = innerBN.parentPtr
-				curErr = fbErr
-				continue
-			}
-			break
+		innerBN, routedErr := p.findEnclosingBoundary(curNode, lbNode, pep.err)
+		if innerBN == nil {
+			return routedErr
 		}
-		inhMask = 0
+		recoveredBN, escapeErr := p.recoverLBInnerBoundaryChain(lbNode, innerBN, routedErr, baseTheme, baseDir, scope, tx, capCtx)
+		if escapeErr != nil {
+			return escapeErr
+		}
+		p.refreshRecoveredLBSubtreeOwnership(recoveredBN.children, s, scope.ovScratch, tx)
 	}
 }
 
@@ -2061,7 +2310,10 @@ func (p *framePipeline) settleLayoutBuildersInScope(scope lbScopeSpec, tx *prese
 	}
 	p.collectExternalScopeOwnership(scope, s, tx)
 
-	var res lbWaveResult
+	res := lbWaveResult{ranWave: true}
+	if scope.ovScratch != nil && scope.root != nil {
+		delete(scope.ovScratch.cleanVerified, scope.root.id)
+	}
 	for _, item := range s.wave {
 		if item.node.flags&flagDead != 0 {
 			continue
@@ -2111,13 +2363,26 @@ func recordLBStepResult(mutated, recoveredRetry, needMainRestart bool, fatalErr 
 	return false
 }
 
+func (p *framePipeline) findFallbackLBConflict(scope lbScopeSpec, tx *presentRestartState) (*RenderNode, error) {
+	s := &p.lbScratch
+	s.resetWave()
+	defer s.resetWave()
+	if s.waveSet == nil {
+		s.waveSet = make(map[NodeID]struct{})
+	}
+	s.waveSet[scope.root.id] = struct{}{}
+	p.collectExternalScopeOwnership(scope, s, tx)
+	return p.findFirstOwnershipConflict(scope.root.children, s)
+}
+
 func (p *framePipeline) runLayoutBuilderScopeLoop(
 	scope lbScopeSpec,
 	tx *presentRestartState,
 	computeFn func() lbComputeOutcome,
 ) (res lbLoopResult) {
+	settled := false
 	defer func() {
-		if !res.needMainRestart || res.fatalErr != nil {
+		if settled {
 			if scope.kind == lbScopeMain {
 				scope.root = p.tree.rootNode()
 			}
@@ -2134,6 +2399,10 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 		}
 		res.fbLID = out.fbLID
 		res.compErr = out.compErr
+		if out.hitLayoutPanic {
+			res.needMainRestart = true
+			return res
+		}
 		if out.computedVisible {
 			res.anyComputed = true
 		}
@@ -2170,6 +2439,19 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 			tx.incLBScopeIter(scope.scopeID)
 			continue
 		}
+		if scope.kind == lbScopeFallback {
+			if badNode, badErr := p.findFallbackLBConflict(scope, tx); badErr != nil {
+				recRetry, _, fErr := p.routeLBFailureFallback(badNode, badErr, scope, tx)
+				if fErr != nil {
+					res.fatalErr = fErr
+					return res
+				}
+				if recRetry {
+					continue
+				}
+			}
+		}
+		settled = true
 		return res
 	}
 }
@@ -2246,7 +2528,6 @@ func (p *framePipeline) computeFallbackLayoutWithBuilders(
 		kind:       lbScopeFallback,
 		scopeID:    bn.id,
 		root:       bn,
-		stopAt:     bn,
 		seedMode:   seedMode,
 		limitEpoch: &bn.boundaryCold().lbLimitEpoch,
 	}
@@ -2381,7 +2662,6 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 		kind:       lbScopeOverlay,
 		scopeID:    ovNode.id,
 		root:       ovNode,
-		stopAt:     ovNode,
 		ovScratch:  s,
 		ovCtx:      ctx,
 		seedMode:   seedMainOnly,
@@ -2389,7 +2669,6 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 	}
 	var lastVisRoot *RenderNode
 	var lastRawStyle layout.Style
-	var hitLayoutPanic bool
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
 		visRoot := firstLayoutVisualChildNode(ovNode)
 		lastVisRoot = visRoot
@@ -2400,10 +2679,9 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 		lastRawStyle = rawStyle
 		rootLID, pep, compErr := p.computeOverlayLayoutSafe(visRoot, matchMinW, ctx.width, ctx.height, ctx.scale)
 		if pep != nil {
-			hitLayoutPanic = true
 			p.resetLayoutTreeForRecovery()
 			p.recoverBoundaryCascadeTx(p.tree.arena.resolve(pep.nodeID), pep.err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
-			return lbComputeOutcome{fbLID: invalidLayoutID}
+			return lbComputeOutcome{fbLID: invalidLayoutID, hitLayoutPanic: true}
 		}
 		return lbComputeOutcome{
 			fbLID:           rootLID,
@@ -2411,7 +2689,7 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 			computedVisible: rootLID != invalidLayoutID,
 		}
 	})
-	if hitLayoutPanic || res.needMainRestart {
+	if res.needMainRestart {
 		return overlayLayoutResult{needMainRestart: true}
 	}
 	if res.anyComputed {

@@ -633,7 +633,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	verify := p.shouldVerifyIncremental()
 	if verify {
 		preTree = clonePreFrameTree(p.tree)
-		oracle = &frameOracleRun{tape: newVerifyBuildTape()}
+		oracle = &frameOracleRun{tape: newVerifyBuildTape(), preFrameMainToRef: preTree.verifyMainToRef}
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}

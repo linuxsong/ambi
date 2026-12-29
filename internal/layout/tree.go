@@ -1461,6 +1461,10 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		prev, hasPrev := t.observedFeedForward[id]
 		if !hasPrev || prev != t.curFeedForward {
 			ffChanged = true
+			if n.cache.validEntries != 0 && n.hasParent {
+				n.evictedGen = t.nodes[n.parent].cacheGen
+			}
+			t.clearCache(id)
 			if t.observedFeedForward == nil {
 				t.observedFeedForward = make(map[NodeID]feedForwardCtx)
 			}

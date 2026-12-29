@@ -56,6 +56,7 @@ type framePipeline struct {
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
 	lbScratch               lbFrameScratch
+	lbStyleSkip             map[NodeID]struct{}
 	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
 	render                  renderBridge
@@ -263,7 +264,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	verify := p.shouldVerifyIncremental()
 	if verify {
 		preTree = clonePreFrameTree(p.tree)
-		oracle = &frameOracleRun{tape: newVerifyBuildTape()}
+		oracle = &frameOracleRun{tape: newVerifyBuildTape(), preFrameMainToRef: preTree.verifyMainToRef}
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}

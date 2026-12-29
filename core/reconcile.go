@@ -349,7 +349,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		runBody()
 	}
 	if len(st.retainedChildLBs) > 0 {
-		t.verifyRetainedChildLBs(st, true)
+		t.verifyRetainedChildLBs(st)
 	}
 	t.finalizeDetached(st)
 	if commitRefsNow {

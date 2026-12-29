@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1093,6 +1094,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 	t.Run("nesting depth 8 passes and depth 9 blocks, freezes, and unfreezes when lifted", func(t *testing.T) {
 		builtAt := make([]int, 9)
 		liftDepth9 := NewState(false)
+		sibWidth := NewState(float32(20))
 		gk9 := NewGlobalKey()
 		d9Builds := 0
 
@@ -1127,7 +1129,12 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 					makeNode9(),
 				).Style(NewStyle().Width(200).Height(100).Build())
 			}
-			return buildNested(1)
+			return Column(
+				buildNested(1),
+				Func(func(cx *Cx) Element {
+					return Div().ID("d9-sib").Style(NewStyle().Width(sibWidth.Get(cx)).Height(10).Build())
+				}),
+			).Style(NewStyle().Width(200).Height(100).Build())
 		})
 
 		hc := newLBHeadless(t, root, 200, 100, true)
@@ -1146,11 +1153,22 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if d9Node.layoutBuilderCold().lastFrameBlocked != lbDiagMaxDepth {
 			t.Fatalf("d9 lastFrameBlocked = %v, want lbDiagMaxDepth", d9Node.layoutBuilderCold().lastFrameBlocked)
 		}
+		if hc.win.hasLogicalWorkForDiscreteFlush() {
+			t.Fatal("frozen depth 9 LB must not report pending logical work for discrete flush")
+		}
 
-		// Unchanged frame stays frozen with zero duplicate error.
+		// Mutate an unrelated sibling width so runLayoutPhaseTx genuinely enters Phase 3b.
+		layoutsBefore := hc.win.pipeline.counters.Layouts
+		hc.Run(func(any) { sibWidth.Set(45) })
 		hc.Frame()
+		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
+			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
+		}
 		if d9Builds != 0 || countMatchingErrors(hc.Errors(), errLayoutBuilderMaxDepthExceeded) != 1 {
 			t.Fatalf("frozen depth 9 should not rebuild or re-report: builds=%d errs=%v", d9Builds, hc.Errors())
+		}
+		if hc.win.hasLogicalWorkForDiscreteFlush() {
+			t.Fatal("frozen depth 9 LB must still report false for hasLogicalWorkForDiscreteFlush after sibling resize")
 		}
 
 		// Lift depth 9 up to depth 1 -> unfreezes and builds!
@@ -1198,6 +1216,9 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if lbBNode.layoutBuilderCold().lastFrameBlocked != lbDiagCycle {
 			t.Fatalf("cycle-b lastFrameBlocked = %v, want lbDiagCycle", lbBNode.layoutBuilderCold().lastFrameBlocked)
 		}
+		if hc.win.hasLogicalWorkForDiscreteFlush() {
+			t.Fatal("frozen cycle-b LB must not report pending logical work for discrete flush")
+		}
 
 		// Next frame unchanged -> stays frozen (inheritedFreeze), 0 new builds, 0 duplicate errors.
 		errsBefore := countMatchingErrors(hc.Errors(), errLayoutBuilderCycle)
@@ -1224,7 +1245,13 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		c4Built := 0
 		c4State := NewState(0)
 		c4Width := NewState(float32(60))
-		root := buildWave17ScopeRoot(&c4Built, c4State, c4Width)
+		sibWidth := NewState(float32(20))
+		root := Column(
+			buildWave17ScopeRoot(&c4Built, c4State, c4Width),
+			Func(func(cx *Cx) Element {
+				return Div().ID("wave17-sib").Style(NewStyle().Width(sibWidth.Get(cx)).Height(10).Build())
+			}),
+		).Style(NewStyle().Width(420).Height(100).Build())
 
 		hc := newLBHeadless(t, root, 420, 100, true)
 		if c4Built != 0 {
@@ -1243,11 +1270,22 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if len(c4Node.children) != 0 {
 			t.Fatalf("wave-17 pre-check mutated children: len=%d", len(c4Node.children))
 		}
+		if hc.win.hasLogicalWorkForDiscreteFlush() {
+			t.Fatal("frozen wave17-c4 LB must not report pending logical work for discrete flush")
+		}
 
-		// Next unchanged frame stays frozen with zero duplicate errors.
+		// Mutate an unrelated sibling width so runLayoutPhaseTx genuinely enters Phase 3b.
+		layoutsBefore := hc.win.pipeline.counters.Layouts
+		hc.Run(func(any) { sibWidth.Set(55) })
 		hc.Frame()
+		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
+			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
+		}
 		if c4Built != 0 || countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit) != 1 {
 			t.Fatalf("frozen wave17-c4 should stay frozen: built=%d errs=%v", c4Built, hc.Errors())
+		}
+		if hc.win.hasLogicalWorkForDiscreteFlush() {
+			t.Fatal("frozen wave17-c4 LB must still report false for hasLogicalWorkForDiscreteFlush after sibling resize")
 		}
 
 		// Constraint change (via parent c4Width update) unfreezes C4 cleanly!
@@ -1691,6 +1729,831 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				t.Fatalf("rolled-back LB GlobalKey leaked into tree.globalKeys: %+v", sgk)
 			}
 		}
+	})
+
+	t.Run("P0-1 split commit boundary: GlobalKey migration, same-wave LB2, Overlay, atomic outer rollback, uncatchable StyleFunc", func(t *testing.T) {
+		assertNoDeadLiveNodes := func(t *testing.T, root *RenderNode) {
+			t.Helper()
+			var walk func(n *RenderNode)
+			walk = func(n *RenderNode) {
+				if n == nil {
+					return
+				}
+				if n.flags&flagDead != 0 {
+					t.Fatalf("found dead node %d (%s) reachable in live tree", n.id, kindTagName(n.kind))
+				}
+				for _, ch := range n.children {
+					walk(ch)
+				}
+			}
+			walk(root)
+		}
+
+		// (a) GlobalKey migrated from LB Frame 1 child into innerBN fallback & surviving sibling.
+		t.Run("a_globalkey_migration_into_inner_fallback", func(t *testing.T) {
+			kMig := NewGlobalKey()
+			kSib := NewGlobalKey()
+			kBody := NewGlobalKey()
+			step := NewState(0)
+			var innerErr error
+
+			root := LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+				if step.Get(cx) == 0 {
+					return Row(
+						Div().GlobalKey(kMig).ID("mig-old").Style(NewStyle().Width(20).Height(20).Build()),
+						Div().GlobalKey(kSib).ID("sib-old").Style(NewStyle().Width(20).Height(20).Build()),
+						Div().GlobalKey(kBody).ID("body-old").Style(NewStyle().Width(20).Height(20).Build()),
+					).Style(NewStyle().Width(120).Height(30).Build())
+				}
+				return Row(
+					Div().GlobalKey(kSib).ID("sib-keep").Style(NewStyle().Width(20).Height(20).Build()),
+					ErrorBoundary(func(*Cx) Element {
+						return Div().GlobalKey(kBody).ID("body-boom").Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+							Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("inner-style-boom-a")
+							},
+						})
+					}, func(err error, _ func()) Element {
+						innerErr = err
+						return Row(
+							Div().GlobalKey(kMig).ID("mig-fb").Style(NewStyle().Width(20).Height(20).Build()),
+							Div().GlobalKey(kBody).ID("body-fb").Style(NewStyle().Width(20).Height(20).Build()),
+						).Style(NewStyle().Width(60).Height(20).Build())
+					}),
+				).Style(NewStyle().Width(120).Height(30).Build())
+			}).ID("p0-a-lb").Style(NewStyle().Width(120).Height(30).Build())
+
+			hc := newLBHeadless(t, root, 160, 60, true)
+			tree := hc.win.pipeline.tree
+			lbNode := findNodeByID(tree.rootNode(), "p0-a-lb")
+			sibOld := findNodeByID(tree.rootNode(), "sib-old")
+			if sibOld == nil {
+				t.Fatal("missing Frame 1 sib-old")
+			}
+			sibOldID := sibOld.id
+
+			hc.Run(func(any) { step.Set(1) })
+			hc.Frame()
+
+			if innerErr == nil {
+				t.Fatal("expected inner ErrorBoundary to catch inner-style-boom-a")
+			}
+			assertNoDeadLiveNodes(t, tree.rootNode())
+			sibKeep := findNodeByID(tree.rootNode(), "sib-keep")
+			migFB := findNodeByID(tree.rootNode(), "mig-fb")
+			bodyFB := findNodeByID(tree.rootNode(), "body-fb")
+			if sibKeep == nil || sibKeep.id != sibOldID || sibKeep.flags&flagDead != 0 {
+				t.Fatalf("expected surviving migrated sibling alive with same id %d, got %+v", sibOldID, sibKeep)
+			}
+			if migFB == nil || migFB.flags&flagDead != 0 || tree.arena.resolve(migFB.id) == nil {
+				t.Fatalf("expected mig-fb alive and !flagDead, got %+v", migFB)
+			}
+			if bodyFB == nil || bodyFB.flags&flagDead != 0 || tree.arena.resolve(bodyFB.id) == nil {
+				t.Fatalf("expected body-fb alive and !flagDead, got %+v", bodyFB)
+			}
+			if tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kSib}] != sibKeep.id {
+				t.Fatalf("t.globalKeys[kSib] = %v, want %v", tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kSib}], sibKeep.id)
+			}
+			if tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kMig}] != migFB.id {
+				t.Fatalf("t.globalKeys[kMig] = %v, want %v", tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kMig}], migFB.id)
+			}
+			if tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kBody}] != bodyFB.id {
+				t.Fatalf("t.globalKeys[kBody] = %v, want %v", tree.globalKeys[scopedGlobalKey{hostID: lbNode.id, key: kBody}], bodyFB.id)
+			}
+		})
+
+		// (b) K_dead in failing body + K_fb/Ref/ScrollController in fallback with sibling LB2 in the same wave.
+		t.Run("b_kdead_reuse_and_fallback_handles_visible_to_same_wave_sibling_lb2", func(t *testing.T) {
+			kDead := NewGlobalKey()
+			kFB := NewGlobalKey()
+			refFB := NewRef()
+			scFB := NewScrollController()
+			mode := NewState(0) // 0=ok, 1=LB1 fails & LB2 reuses kDead, 2=LB2 collides kFB, 3=LB2 collides refFB, 4=LB2 collides scFB
+			var lb2Err error
+
+			root := Row(
+				LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					m := mode.Get(cx)
+					return ErrorBoundary(func(*Cx) Element {
+						pb := PaintBindings{}
+						if m >= 1 {
+							pb.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("inner-style-boom-b")
+							}
+						}
+						return Div().GlobalKey(kDead).ID("lb1-dead-body").Style(NewStyle().Width(20).Height(20).Build()).Paint(pb)
+					}, func(_ error, _ func()) Element {
+						return Row(
+							Div().GlobalKey(kFB).Ref(refFB).ID("lb1-fb-node").Style(NewStyle().Width(20).Height(20).Build()),
+							ScrollView(ScrollViewSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: scFB,
+								Child:      Div().Style(NewStyle().Width(20).Height(80).Build()),
+							}).ID("lb1-fb-scroll").Style(NewStyle().Width(20).Height(20).Build()),
+						).Style(NewStyle().Width(50).Height(20).Build())
+					})
+				}).ID("p0-b-lb1").Style(NewStyle().Width(60).Height(30).Build()),
+				ErrorBoundary(func(cx *Cx) Element {
+					_ = mode.Get(cx)
+					return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+						switch mode.Get(cx) {
+						case 1:
+							return Div().GlobalKey(kDead).ID("lb2-reused-kdead").Style(NewStyle().Width(20).Height(20).Build())
+						case 2:
+							return Div().GlobalKey(kFB).ID("lb2-dup-kfb").Style(NewStyle().Width(20).Height(20).Build())
+						case 3:
+							return Div().Ref(refFB).ID("lb2-dup-ref").Style(NewStyle().Width(20).Height(20).Build())
+						case 4:
+							return ScrollView(ScrollViewSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: scFB,
+								Child:      Div().Style(NewStyle().Width(20).Height(60).Build()),
+							}).ID("lb2-dup-sc").Style(NewStyle().Width(20).Height(20).Build())
+						default:
+							return Div().ID("lb2-idle").Style(NewStyle().Width(20).Height(20).Build())
+						}
+					}).ID("p0-b-lb2").Style(NewStyle().Width(60).Height(30).Build())
+				}, func(err error, _ func()) Element {
+					lb2Err = err
+					return Div().ID("lb2-fb").Style(NewStyle().Width(20).Height(20).Build())
+				}),
+			).Style(NewStyle().Width(160).Height(40).Build())
+
+			hc := newLBHeadless(t, root, 160, 40, true)
+			tree := hc.win.pipeline.tree
+
+			// Mode 1: LB1's innerBN recovers in wave, freeing kDead for same-wave sibling LB2 while exporting kFB/refFB/scFB.
+			hc.Run(func(any) { mode.Set(1) })
+			hc.Frame()
+			if lb2Err != nil {
+				t.Fatalf("LB2 should cleanly reuse kDead in same wave, got err=%v", lb2Err)
+			}
+			assertNoDeadLiveNodes(t, tree.rootNode())
+			lb1Node := findNodeByID(tree.rootNode(), "p0-b-lb1")
+			lb2Node := findNodeByID(tree.rootNode(), "p0-b-lb2")
+			reused := findNodeByID(tree.rootNode(), "lb2-reused-kdead")
+			fbNode := findNodeByID(tree.rootNode(), "lb1-fb-node")
+			fbScroll := findNodeByID(tree.rootNode(), "lb1-fb-scroll")
+			if reused == nil || fbNode == nil || fbScroll == nil {
+				t.Fatalf("missing expected live nodes: reused=%v fbNode=%v fbScroll=%v", reused, fbNode, fbScroll)
+			}
+			if tree.globalKeys[scopedGlobalKey{hostID: lb2Node.id, key: kDead}] != reused.id {
+				t.Fatal("LB2 kDead not registered in tree.globalKeys")
+			}
+			if _, stale := tree.globalKeys[scopedGlobalKey{hostID: lb1Node.id, key: kDead}]; stale {
+				t.Fatal("LB1 dead kDead leaked in tree.globalKeys")
+			}
+			if tree.globalKeys[scopedGlobalKey{hostID: lb1Node.id, key: kFB}] != fbNode.id ||
+				refFB.NodeID() != fbNode.id || tree.scrollControllers[scFB] != fbScroll.id {
+				t.Fatalf("LB1 fallback handles not bound: gk=%v ref=%v sc=%v",
+					tree.globalKeys[scopedGlobalKey{hostID: lb1Node.id, key: kFB}], refFB.NodeID(), tree.scrollControllers[scFB])
+			}
+
+			// Mode 2, 3, 4: LB2 colliding with LB1 fallback's kFB / refFB / scFB in the same wave must fail.
+			for _, tc := range []struct {
+				modeVal int
+				wantErr error
+			}{
+				{2, errDuplicateGlobalKey},
+				{3, errDuplicateRef},
+				{4, errDuplicateScrollController},
+			} {
+				kDeadCase := NewGlobalKey()
+				kFBCase := NewGlobalKey()
+				refFBCase := NewRef()
+				scFBCase := NewScrollController()
+				caseMode := NewState(0)
+				var caseErr error
+				caseRoot := Row(
+					LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+						m := caseMode.Get(cx)
+						return ErrorBoundary(func(*Cx) Element {
+							pb := PaintBindings{}
+							if m >= 1 {
+								pb.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
+									panic("inner-style-boom-b-case")
+								}
+							}
+							return Div().GlobalKey(kDeadCase).Style(NewStyle().Width(20).Height(20).Build()).Paint(pb)
+						}, func(_ error, _ func()) Element {
+							return Row(
+								Div().GlobalKey(kFBCase).Ref(refFBCase).Style(NewStyle().Width(20).Height(20).Build()),
+								ScrollView(ScrollViewSpec{
+									Axis:       ScrollAxisVertical,
+									Controller: scFBCase,
+									Child:      Div().Style(NewStyle().Width(20).Height(80).Build()),
+								}).Style(NewStyle().Width(20).Height(20).Build()),
+							).Style(NewStyle().Width(50).Height(20).Build())
+						})
+					}).Style(NewStyle().Width(60).Height(30).Build()),
+					ErrorBoundary(func(*Cx) Element {
+						return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+							switch caseMode.Get(cx) {
+							case 2:
+								return Div().GlobalKey(kFBCase).Style(NewStyle().Width(20).Height(20).Build())
+							case 3:
+								return Div().Ref(refFBCase).Style(NewStyle().Width(20).Height(20).Build())
+							case 4:
+								return ScrollView(ScrollViewSpec{
+									Axis:       ScrollAxisVertical,
+									Controller: scFBCase,
+									Child:      Div().Style(NewStyle().Width(20).Height(60).Build()),
+								}).Style(NewStyle().Width(20).Height(20).Build())
+							default:
+								return Div().Style(NewStyle().Width(20).Height(20).Build())
+							}
+						}).Style(NewStyle().Width(60).Height(30).Build())
+					}, func(err error, _ func()) Element {
+						caseErr = err
+						return Div().Style(NewStyle().Width(20).Height(20).Build())
+					}),
+				).Style(NewStyle().Width(160).Height(40).Build())
+
+				hcCase := newLBHeadless(t, caseRoot, 160, 40, true)
+				hcCase.Run(func(any) { caseMode.Set(tc.modeVal) })
+				hcCase.Frame()
+				if !errors.Is(caseErr, tc.wantErr) {
+					t.Fatalf("mode %d: caseErr = %v, want %v", tc.modeVal, caseErr, tc.wantErr)
+				}
+				assertNoDeadLiveNodes(t, hcCase.win.pipeline.tree.rootNode())
+			}
+		})
+
+		// (c) Same inside an Overlay: zero Overlay double-error, GlobalKey migration, same-wave LB2 reuse & fallback handles.
+		t.Run("c_same_inside_overlay_zero_double_error", func(t *testing.T) {
+			anchorRef := NewRef()
+			kMig := NewGlobalKey()
+			kDead := NewGlobalKey()
+			kFB := NewGlobalKey()
+			refFB := NewRef()
+			scFB := NewScrollController()
+			step := NewState(0)
+			innerCalls := 0
+			var outerOvErr error
+
+			root := ErrorBoundary(func(*Cx) Element {
+				return Column(
+					Div().Ref(anchorRef).ID("p0-c-anchor").Style(NewStyle().Width(60).Height(20).Build()),
+					Overlay(OverlaySpec{
+						AnchorRef: anchorRef,
+						Placement: OverlayBelow,
+						Content: func(*Cx) Element {
+							return Row(
+								LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+									if step.Get(cx) == 0 {
+										return Div().GlobalKey(kMig).ID("ov-mig-old").Style(NewStyle().Width(20).Height(20).Build())
+									}
+									return ErrorBoundary(func(*Cx) Element {
+										return Div().GlobalKey(kDead).ID("ov-dead-body").Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+											Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+												panic("ov-inner-style-boom")
+											},
+										})
+									}, func(_ error, _ func()) Element {
+										if !IsVerifyReadOnly(cx) {
+											innerCalls++
+										}
+										return Row(
+											Div().GlobalKey(kMig).ID("ov-mig-fb").Style(NewStyle().Width(20).Height(20).Build()),
+											Div().GlobalKey(kFB).Ref(refFB).ID("ov-fb-node").Style(NewStyle().Width(20).Height(20).Build()),
+											ScrollView(ScrollViewSpec{
+												Axis:       ScrollAxisVertical,
+												Controller: scFB,
+												Child:      Div().Style(NewStyle().Width(20).Height(80).Build()),
+											}).ID("ov-fb-scroll").Style(NewStyle().Width(20).Height(20).Build()),
+										).Style(NewStyle().Width(70).Height(20).Build())
+									})
+								}).ID("p0-c-lb1").Style(NewStyle().Width(80).Height(30).Build()),
+								LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+									if step.Get(cx) == 0 {
+										return Div().ID("ov-lb2-idle").Style(NewStyle().Width(20).Height(20).Build())
+									}
+									return Div().GlobalKey(kDead).ID("ov-lb2-reused-kdead").Style(NewStyle().Width(20).Height(20).Build())
+								}).ID("p0-c-lb2").Style(NewStyle().Width(40).Height(30).Build()),
+							).Style(NewStyle().Width(140).Height(40).Build())
+						},
+					}),
+				).Style(NewStyle().Width(240).Height(160).Build())
+			}, func(err error, _ func()) Element {
+				outerOvErr = err
+				return Div().ID("ov-outer-fb").Style(NewStyle().Width(40).Height(20).Build())
+			})
+
+			hc := newLBHeadless(t, root, 240, 160, true)
+			hc.Run(func(any) { step.Set(1) })
+			hc.Frame()
+
+			if outerOvErr != nil {
+				t.Fatalf("unexpected outer overlay error (double-error): %v", outerOvErr)
+			}
+			if innerCalls != 1 {
+				t.Fatalf("overlay inner fallback calls = %d, want 1", innerCalls)
+			}
+			tree := hc.win.pipeline.tree
+			assertNoDeadLiveNodes(t, tree.rootNode())
+			if _, err := hc.Inspect("ov-mig-fb"); err != nil {
+				t.Fatalf("missing ov-mig-fb: %v", err)
+			}
+			if _, err := hc.Inspect("ov-lb2-reused-kdead"); err != nil {
+				t.Fatalf("missing ov-lb2-reused-kdead: %v", err)
+			}
+			fbNode := findNodeByID(tree.rootNode(), "ov-fb-node")
+			fbScroll := findNodeByID(tree.rootNode(), "ov-fb-scroll")
+			if fbNode == nil || refFB.NodeID() != fbNode.id || fbScroll == nil || tree.scrollControllers[scFB] != fbScroll.id {
+				t.Fatalf("overlay fallback handles corrupted: ref=%v sc=%v", refFB.NodeID(), tree.scrollControllers[scFB])
+			}
+		})
+
+		// (d) innerBN style panic followed by outer sibling style panic rollback + chained post-commit recovery.
+		t.Run("d_inner_skip_then_outer_sibling_panic_atomic_rollback", func(t *testing.T) {
+			trigger := NewState(false)
+			innerOnErrorCalls := 0
+			innerFallbackCalls := 0
+			var outerErr error
+			lbGK := NewGlobalKey()
+			lbRef := NewRef()
+			lbSC := NewScrollController()
+
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					boom := trigger.Get(cx)
+					if !boom {
+						return Div().ID("d-ok").Style(NewStyle().Width(40).Height(20).Build())
+					}
+					return Row(
+						ErrorBoundary(func(*Cx) Element {
+							return Div().GlobalKey(lbGK).Ref(lbRef).Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+									panic("inner-should-not-recover")
+								},
+							})
+						}, func(_ error, _ func()) Element {
+							innerFallbackCalls++
+							return Div().ID("d-inner-fb-should-not-run").Style(NewStyle().Width(20).Height(20).Build())
+						}).OnError(func(error) {
+							innerOnErrorCalls++
+						}),
+						ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: lbSC,
+							Child:      Div().Style(NewStyle().Width(20).Height(60).Build()),
+						}).Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+							Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("outer-sibling-style-boom")
+							},
+						}),
+					).Style(NewStyle().Width(80).Height(30).Build())
+				}).Style(NewStyle().Width(100).Height(40).Build())
+			}, func(err error, _ func()) Element {
+				outerErr = err
+				return Div().ID("d-outer-fb").Style(NewStyle().Width(40).Height(20).Build())
+			})
+
+			hc := newLBHeadless(t, root, 140, 60, true)
+			hc.Run(func(any) { trigger.Set(true) })
+			hc.Frame()
+
+			if outerErr == nil {
+				t.Fatal("expected outer ErrorBoundary to catch outer-sibling-style-boom")
+			}
+			if innerOnErrorCalls != 0 || innerFallbackCalls != 0 {
+				t.Fatalf("inner ErrorBoundary leaked recovery before outer rollback: onError=%d fb=%d", innerOnErrorCalls, innerFallbackCalls)
+			}
+			tree := hc.win.pipeline.tree
+			assertNoDeadLiveNodes(t, tree.rootNode())
+			if lbRef.NodeID().Valid() || tree.scrollControllers[lbSC].Valid() {
+				t.Fatalf("rolled-back LB handles leaked: ref=%v sc=%v", lbRef.NodeID(), tree.scrollControllers[lbSC])
+			}
+			for sgk := range tree.globalKeys {
+				if sgk.key == lbGK {
+					t.Fatalf("rolled-back LB GlobalKey leaked: %+v", sgk)
+				}
+			}
+		})
+
+		// (d2) Chained inner recovery: pending [innerBN, midBN] where innerBN fallback fails -> escalates to midBN
+		// without double-recovering midBN, plus post-commit fallback StyleFunc panic caught by enclosing inner boundary.
+		t.Run("d2_chained_inner_recovery_and_fallback_style_panic", func(t *testing.T) {
+			step := NewState(0)
+			midRecoveries := 0
+			topInnerRecoveries := 0
+
+			root := LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+				m := step.Get(cx)
+				if m == 0 {
+					return Div().ID("d2-idle").Style(NewStyle().Width(40).Height(20).Build())
+				}
+				return ErrorBoundary(func(*Cx) Element {
+					return ErrorBoundary(func(*Cx) Element {
+						return Row(
+							ErrorBoundary(func(*Cx) Element {
+								return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+									Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+										panic("leaf-inner-style-boom")
+									},
+								})
+							}, func(_ error, _ func()) Element {
+								panic("leaf-inner-fb-build-boom")
+							}),
+							Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+									panic("mid-sibling-style-boom")
+								},
+							}),
+						).Style(NewStyle().Width(60).Height(20).Build())
+					}, func(_ error, _ func()) Element {
+						if !IsVerifyReadOnly(cx) {
+							midRecoveries++
+						}
+						pb := PaintBindings{}
+						if m == 2 {
+							pb.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("mid-fb-style-boom")
+							}
+						}
+						return Div().ID("d2-mid-fb").Style(NewStyle().Width(30).Height(20).Build()).Paint(pb)
+					})
+				}, func(_ error, _ func()) Element {
+					if !IsVerifyReadOnly(cx) {
+						topInnerRecoveries++
+					}
+					return Div().ID("d2-top-fb").Style(NewStyle().Width(30).Height(20).Build())
+				})
+			}).Style(NewStyle().Width(100).Height(40).Build())
+
+			hc := newLBHeadless(t, root, 120, 60, true)
+			hc.Run(func(any) { step.Set(1) })
+			hc.Frame()
+			if midRecoveries != 1 || topInnerRecoveries != 0 {
+				t.Fatalf("expected midBN recovered exactly once without double recovery: mid=%d top=%d", midRecoveries, topInnerRecoveries)
+			}
+			if _, err := hc.Inspect("d2-mid-fb"); err != nil {
+				t.Fatalf("missing d2-mid-fb: %v", err)
+			}
+
+			hc.Run(func(any) { step.Set(2) })
+			hc.Frame()
+			if topInnerRecoveries != 1 {
+				t.Fatalf("expected post-commit fallback StyleFunc panic caught by top inner boundary: top=%d", topInnerRecoveries)
+			}
+			if _, err := hc.Inspect("d2-top-fb"); err != nil {
+				t.Fatalf("missing d2-top-fb: %v", err)
+			}
+		})
+
+		// (e) Uncatchable lifecyclePhaseError inside StyleFunc aborts buildSub recorder cleanly.
+		t.Run("e_uncatchable_lifecycle_phase_error_aborts_buildsub_recorder", func(t *testing.T) {
+			trigger := NewState(false)
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					doBoom := trigger.Get(cx)
+					pb := PaintBindings{}
+					if doBoom {
+						pb.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
+							panic(lifecyclePhaseError{op: "state.Set", phase: "style"})
+						}
+					}
+					return Div().ID("e-child").Style(NewStyle().Width(30).Height(20).Build()).Paint(pb)
+				}).ID("p0-e-lb").Style(NewStyle().Width(80).Height(30).Build())
+			}, func(_ error, _ func()) Element {
+				return Div().ID("e-fb").Style(NewStyle().Width(20).Height(20).Build())
+			})
+
+			hc := newLBHeadless(t, root, 120, 60, false)
+			lbNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "p0-e-lb")
+			if lbNode == nil {
+				t.Fatal("missing p0-e-lb")
+			}
+
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				hc.Run(func(any) { trigger.Set(true) })
+				hc.Frame()
+			}()
+			if _, ok := caught.(lifecyclePhaseError); !ok {
+				t.Fatalf("expected uncatchable lifecyclePhaseError panic, got %T (%v)", caught, caught)
+			}
+			sub := lbNode.cold.buildSub
+			if sub.recording {
+				t.Fatal("buildSub recorder left dangling (recording=true) after uncatchable StyleFunc panic")
+			}
+			if len(sub.nextReads.reads) != 0 {
+				t.Fatalf("buildSub nextReads not cleared on abort: len=%d", len(sub.nextReads.reads))
+			}
+		})
+
+		// (f) Path 2 (buildPath2ScopeLB) inner style panic split commit boundary.
+		t.Run("f_path2_inner_style_recovery_and_outer_rollback", func(t *testing.T) {
+			innerStep := NewState(0) // 0=ok, 1=inner style panic, 2=inner+outer sibling style panic
+			innerFBCalls := 0
+			var outerErr error
+			kP2 := NewGlobalKey()
+
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+					return Func(func(cx *Cx) Element {
+						m := innerStep.Get(cx)
+						if m == 0 {
+							return Div().GlobalKey(kP2).ID("p2-old").Style(NewStyle().Width(30).Height(20).Build())
+						}
+						outerPB := PaintBindings{}
+						if m == 2 {
+							outerPB.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("p2-outer-style-boom")
+							}
+						}
+						return Row(
+							ErrorBoundary(func(*Cx) Element {
+								return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+									Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+										panic("p2-inner-style-boom")
+									},
+								})
+							}, func(_ error, _ func()) Element {
+								if !IsVerifyReadOnly(cx) {
+									innerFBCalls++
+								}
+								return Div().GlobalKey(kP2).ID("p2-inner-fb").Style(NewStyle().Width(20).Height(20).Build())
+							}),
+							Div().ID("p2-sib").Style(NewStyle().Width(20).Height(20).Build()).Paint(outerPB),
+						).Style(NewStyle().Width(60).Height(20).Build())
+					})
+				}).ID("p0-f-lb").Style(NewStyle().Width(80).Height(30).Build())
+			}, func(err error, _ func()) Element {
+				outerErr = err
+				return Div().ID("p2-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+			})
+
+			hc := newLBHeadless(t, root, 120, 60, true)
+			hc.Run(func(any) { innerStep.Set(1) })
+			hc.Frame()
+			if outerErr != nil || innerFBCalls != 1 {
+				t.Fatalf("Path 2 inner recovery failed: outerErr=%v innerFBCalls=%d", outerErr, innerFBCalls)
+			}
+			assertNoDeadLiveNodes(t, hc.win.pipeline.tree.rootNode())
+			if _, err := hc.Inspect("p2-inner-fb"); err != nil {
+				t.Fatalf("missing p2-inner-fb: %v", err)
+			}
+
+			innerFBCalls = 0
+			hc.Run(func(any) { innerStep.Set(0) })
+			hc.Frame()
+			hc.Run(func(any) { innerStep.Set(2) })
+			hc.Frame()
+			if outerErr == nil {
+				t.Fatal("expected Path 2 outer style panic caught by outer ErrorBoundary")
+			}
+			if innerFBCalls != 0 {
+				t.Fatalf("Path 2 inner fallback should not run before outer rollback: calls=%d", innerFBCalls)
+			}
+			assertNoDeadLiveNodes(t, hc.win.pipeline.tree.rootNode())
+		})
+
+		// (g) Post-commit inner fallback builder panic escalates past lbNode (Path 1).
+		t.Run("g_post_commit_inner_fallback_builder_panic_escalates", func(t *testing.T) {
+			var outerErr error
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+					return ErrorBoundary(func(*Cx) Element {
+						return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+							Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+								panic("g-inner-style-boom")
+							},
+						})
+					}, func(_ error, _ func()) Element {
+						panic("g-fallback-builder-boom")
+					})
+				}).Style(NewStyle().Width(60).Height(30).Build())
+			}, func(err error, _ func()) Element {
+				outerErr = err
+				return Div().ID("g-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+			})
+			hc := newLBHeadless(t, root, 100, 60, true)
+			if outerErr == nil {
+				t.Fatal("expected fallback builder panic to escalate to outer ErrorBoundary")
+			}
+			if _, err := hc.Inspect("g-outer-fb"); err != nil {
+				t.Fatalf("missing g-outer-fb: %v", err)
+			}
+		})
+
+		// (h) Post-commit fallback style panic: (1) caught by nested boundary inside fallback,
+		// (2) escaping when no inner boundary wraps it, and (3) nested fallback builder panic escaping.
+		t.Run("h_post_commit_fallback_style_panic_caught_and_escalated", func(t *testing.T) {
+			for _, mode := range []string{"nested_caught", "escape_no_boundary", "escape_nested_fb_panic"} {
+				t.Run(mode, func(t *testing.T) {
+					var outerErr error
+					root := ErrorBoundary(func(*Cx) Element {
+						return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+							return ErrorBoundary(func(*Cx) Element {
+								return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+									Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+										panic("h-inner-style-boom")
+									},
+								})
+							}, func(_ error, _ func()) Element {
+								switch mode {
+								case "nested_caught":
+									return ErrorBoundary(func(*Cx) Element {
+										return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+											Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+												panic("h-nested-fb-style-boom")
+											},
+										})
+									}, func(_ error, _ func()) Element {
+										return Div().ID("h-nested-fb-ok").Style(NewStyle().Width(20).Height(20).Build())
+									})
+								case "escape_no_boundary":
+									return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+										Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+											panic("h-unwrapped-fb-style-boom")
+										},
+									})
+								default:
+									return ErrorBoundary(func(*Cx) Element {
+										return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+											Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+												panic("h-nested-fb-style-boom-2")
+											},
+										})
+									}, func(_ error, _ func()) Element {
+										panic("h-nested-fb-builder-boom")
+									})
+								}
+							})
+						}).Style(NewStyle().Width(60).Height(30).Build())
+					}, func(err error, _ func()) Element {
+						outerErr = err
+						return Div().ID("h-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+					})
+					if mode == "escape_nested_fb_panic" {
+						var caught any
+						func() {
+							defer func() { caught = recover() }()
+							_ = newLBHeadless(t, root, 100, 60, false)
+						}()
+						if caught == nil {
+							t.Fatal("expected fail-fast panic at maxErrorRecoveryRounds cap on 3rd recovery layer")
+						}
+						msg := fmt.Sprint(caught)
+						for _, want := range []string{"h-nested-fb-builder-boom", "h-nested-fb-style-boom-2", "h-inner-style-boom"} {
+							if !strings.Contains(msg, want) {
+								t.Fatalf("panic = %q, want substring %q", msg, want)
+							}
+						}
+						if outerErr != nil {
+							t.Fatalf("outer boundary should not run past maxErrorRecoveryRounds: outerErr=%v", outerErr)
+						}
+						return
+					}
+					hc := newLBHeadless(t, root, 100, 60, true)
+					if mode == "nested_caught" {
+						if outerErr != nil {
+							t.Fatalf("unexpected outerErr: %v", outerErr)
+						}
+						if _, err := hc.Inspect("h-nested-fb-ok"); err != nil {
+							t.Fatalf("missing h-nested-fb-ok: %v", err)
+						}
+					} else {
+						if outerErr == nil {
+							t.Fatalf("expected outerErr for mode=%s", mode)
+						}
+						if _, err := hc.Inspect("h-outer-fb"); err != nil {
+							t.Fatalf("missing h-outer-fb: %v", err)
+						}
+					}
+				})
+			}
+		})
+
+		// (i) Path 2 sub-reconcile post-commit fallback builder panic escalates past lbNode.
+		t.Run("i_path2_post_commit_escalation", func(t *testing.T) {
+			step := NewState(0)
+			var outerErr error
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+					return Func(func(cx *Cx) Element {
+						if step.Get(cx) == 0 {
+							return Div().ID("i-ok").Style(NewStyle().Width(20).Height(20).Build())
+						}
+						return ErrorBoundary(func(*Cx) Element {
+							return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+									panic("i-p2-style-boom")
+								},
+							})
+						}, func(_ error, _ func()) Element {
+							panic("i-p2-fb-boom")
+						})
+					})
+				}).Style(NewStyle().Width(60).Height(30).Build())
+			}, func(err error, _ func()) Element {
+				outerErr = err
+				return Div().ID("i-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+			})
+			hc := newLBHeadless(t, root, 100, 60, true)
+			hc.Run(func(any) { step.Set(1) })
+			hc.Frame()
+			if outerErr == nil {
+				t.Fatal("expected Path 2 post-commit escalation to outer ErrorBoundary")
+			}
+			if _, err := hc.Inspect("i-outer-fb"); err != nil {
+				t.Fatalf("missing i-outer-fb: %v", err)
+			}
+		})
+
+		// (j) Post-commit inner recovery chain exceeding maxErrorRecoveryRounds cap.
+		t.Run("j_post_commit_recovery_cap", func(t *testing.T) {
+			trigger := NewState(false)
+			var outerErr error
+			root := ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					if !trigger.Get(cx) {
+						return Div().Style(NewStyle().Width(20).Height(20).Build())
+					}
+					var mkChain func(depth int) Element
+					mkChain = func(depth int) Element {
+						if depth == 0 {
+							return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+									panic("j-cap-style-boom")
+								},
+							})
+						}
+						return ErrorBoundary(func(*Cx) Element {
+							return mkChain(depth - 1)
+						}, func(_ error, _ func()) Element {
+							panic("j-cap-fb-boom")
+						})
+					}
+					return mkChain(maxErrorRecoveryRounds + 2)
+				}).Style(NewStyle().Width(60).Height(30).Build())
+			}, func(err error, _ func()) Element {
+				outerErr = err
+				return Div().ID("j-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+			})
+			hc := newLBHeadless(t, root, 100, 60, false)
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				hc.Run(func(any) { trigger.Set(true) })
+			}()
+			if caught == nil && outerErr == nil {
+				t.Fatal("expected recovery cap error or panic")
+			}
+		})
+
+		// (k) Overlay LB post-commit fallback with OverflowRow, EditableText, and nested Overlay.
+		t.Run("k_overlay_fallback_ownership_overflow_editable_nested_overlay", func(t *testing.T) {
+			anchorRef := NewRef()
+			nestedAnchor := NewRef()
+			ovState := NewOverflowState()
+			tfState := NewTextFieldState("fb-note")
+
+			root := Column(
+				Div().Ref(anchorRef).ID("k-anchor").Style(NewStyle().Width(40).Height(20).Build()),
+				Overlay(OverlaySpec{
+					AnchorRef: anchorRef,
+					Placement: OverlayBelow,
+					Content: func(*Cx) Element {
+						return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+							return ErrorBoundary(func(*Cx) Element {
+								return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+									Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+										panic("k-ov-style-boom")
+									},
+								})
+							}, func(_ error, _ func()) Element {
+								return Column(
+									OverflowRow(OverflowRowSpec{
+										State: ovState,
+										Items: []OverflowItemSpec{{Pinned: true, Child: Div().Style(NewStyle().Width(30).Height(16).Build())}},
+									}).Style(NewStyle().Width(80).Height(20).Build()),
+									EditableText(EditableTextSpec{State: tfState}).Style(NewStyle().Width(80).Height(20).Build()),
+									Div().Ref(nestedAnchor).Style(NewStyle().Width(20).Height(12).Build()),
+									Overlay(OverlaySpec{
+										AnchorRef: nestedAnchor,
+										Placement: OverlayBelow,
+										Content: func(*Cx) Element {
+											return Div().ID("k-nested-ov").Style(NewStyle().Width(20).Height(12).Build())
+										},
+									}),
+								).Style(NewStyle().Width(100).Height(70).Build())
+							})
+						}).Style(NewStyle().Width(110).Height(80).Build())
+					},
+				}),
+			).Style(NewStyle().Width(200).Height(160).Build())
+
+			hc := newLBHeadless(t, root, 200, 160, true)
+			if errs := hc.Errors(); len(errs) != 0 {
+				t.Fatalf("overlay post-commit fallback with OverflowRow+EditableText+nested Overlay failed: %v", errs)
+			}
+			if _, err := hc.Inspect("k-nested-ov"); err != nil {
+				t.Fatalf("missing k-nested-ov: %v", err)
+			}
+		})
 	})
 
 	t.Run("ScrollView state preserved, focused unmount PreChangeSnapshot, and FrameClock continuation", func(t *testing.T) {

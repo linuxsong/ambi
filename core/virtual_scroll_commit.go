@@ -1311,12 +1311,12 @@ func localStHasPrivateUnderOverlay(ovNode *RenderNode, localSt *phase1State) boo
 	}
 	for _, u := range localSt.claimedOrder {
 		if u != nil && u != ovNode && u.flags&flagDead == 0 && !u.isOverlayHost() &&
-			u.flags&(flagOwnPrivate|flagPrivate) != 0 && isDescendantOrSelf(u, ovNode) {
+			u.flags&(flagOwnPrivate|flagPrivate) != 0 && enclosingOverlay(u) == ovNode {
 			return true
 		}
 	}
 	for _, r := range localSt.detachedRoots {
-		if r != nil && r != ovNode && isDescendantOrSelf(r, ovNode) && subtreeListHasPrivate([]*RenderNode{r}) {
+		if r != nil && r != ovNode && enclosingOverlay(r) == ovNode && subtreeListHasPrivate([]*RenderNode{r}) {
 			return true
 		}
 	}

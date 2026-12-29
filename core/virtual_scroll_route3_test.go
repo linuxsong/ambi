@@ -2561,9 +2561,11 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 			t.Fatalf("Case B post-settle VerifyIncremental failed: %v", err)
 		}
 
-		// Case C: Row 0 rebuilds in Phase B (in-row EB catches panic -> populates localSt.purgedHostRemaps + claimed/detached
-		// private nodes under modal overlay), then row 1 escapes Phase B -> exercises localStHasPrivateUnderOverlay & mergePurgedHostRemapsIntoMeta!
+		// Case C (R5 P2-5 hardened): Enclosing surviving Modal Overlay wraps VirtualScroll; row 0 trips an in-row
+		// style panic (exercising recoverSingleRowBoundaryInTx -> localSt.purgedHostRemaps & localSt.purgedRefHosts
+		// end-to-end), then row 1 escapes Phase B -> outer-eb outside modal preserves private=true & VerifyIncremental!
 		sharedRefC := NewRef()
+		row0DeadRefC := NewRef()
 		row0TripC := NewState(false)
 		escapeC := NewState(false)
 		var outerErrC error
@@ -2571,40 +2573,47 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		hcC := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: ErrorBoundary(
 				func(*Cx) Element {
-					return VirtualScroll(VirtualScrollSpec{
-						Axis:       ScrollAxisVertical,
-						ItemCount:  2,
-						ItemExtent: 30,
-						BuildItem: func(vc *VirtualScrollContext, idx int) Element {
-							if idx == 0 {
-								trip := row0TripC.Get(vc)
-								return Column(
-									Div().Ref(sharedRefC),
-									ErrorBoundary(
-										func(*Cx) Element {
-											if trip {
-												panic("row0-in-row-eb-trip")
-											}
-											return ErrorBoundary(
-												func(*Cx) Element { return Div().ID("p1-1c-deep-eb-child") },
-												func(_ error, _ func()) Element { return Div() },
-											).ID("p1-1c-deep-eb")
-										},
-										func(_ error, _ func()) Element { return Div().ID("p1-1c-row0-fb") },
-									).ID("p1-1c-row0-eb"),
-									Overlay(OverlaySpec{
-										Modal:   true,
-										Scrim:   true,
-										Content: func(*Cx) Element { return Div().ID("p1-1c-ov-body").Private() },
-									}),
-								)
-							}
-							if escapeC.Get(vc) {
-								return Div().Ref(sharedRefC)
-							}
-							return Div().ID("p1-1c-row1-ok")
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Scrim: true,
+						Content: func(*Cx) Element {
+							return VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  2,
+								ItemExtent: 30,
+								BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+									if idx == 0 {
+										trip := row0TripC.Get(vc)
+										return Column(
+											Div().Ref(sharedRefC),
+											ErrorBoundary(
+												func(*Cx) Element {
+													el := Div().ID("p1-1c-style-trigger").Ref(row0DeadRefC).Private()
+													if trip {
+														el = el.Paint(PaintBindings{
+															Style: func(FrameClock, *PaintStyleBuilder) { panic("row0-style-in-row-eb-trip") },
+														})
+													}
+													return Column(
+														el,
+														ErrorBoundary(
+															func(*Cx) Element { return Div().ID("p1-1c-deep-eb-child") },
+															func(_ error, _ func()) Element { return Div() },
+														).ID("p1-1c-deep-eb"),
+													)
+												},
+												func(_ error, _ func()) Element { return Div().ID("p1-1c-row0-fb") },
+											).ID("p1-1c-row0-eb"),
+										)
+									}
+									if escapeC.Get(vc) {
+										return Div().Ref(sharedRefC)
+									}
+									return Div().ID("p1-1c-row1-ok")
+								},
+							}).Style(vsBoxStyle(120, 60))
 						},
-					}).Style(vsBoxStyle(120, 60))
+					})
 				},
 				func(_ error, _ func()) Element { return Div().ID("p1-1c-outer-fb") },
 			).ID("p1-1c-outer-eb").OnError(func(err error) { outerErrC = err }),
@@ -2629,8 +2638,8 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("lookup p1-1c-outer-eb: %v", err)
 		}
-		if fmC := trC.arena.resolve(outerIDC).boundaryCold().faultModal; fmC == nil || !fmC.private {
-			t.Fatalf("Case C expected faultModal(private=true), got %+v", fmC)
+		if fmC := trC.arena.resolve(outerIDC).boundaryCold().faultModal; fmC == nil || !fmC.scrim || !fmC.private {
+			t.Fatalf("Case C expected faultModal(scrim=true, private=true), got %+v", fmC)
 		}
 		if err := hcC.win.pipeline.lastVerifyErr; err != nil {
 			t.Fatalf("Case C escape-frame VerifyIncremental failed: %v", err)
@@ -2643,18 +2652,27 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 			t.Fatalf("Case C post-settle VerifyIncremental failed: %v", err)
 		}
 
-		// Directly exercise localStHasPrivateUnderOverlay claimed/detached branches & nil guard.
+		// Directly exercise localStHasPrivateUnderOverlay claimed/detached branches, nil guard,
+		// AND nested child overlay non-penetration (enclosingOverlay(u) == ovNode isomorphism).
 		if localStHasPrivateUnderOverlay(nil, nil) {
 			t.Fatal("localStHasPrivateUnderOverlay(nil, nil) must be false")
 		}
 		ovStub := &RenderNode{id: 1, kind: kindOverlay}
+		ovNestedChild := &RenderNode{id: 4, kind: kindOverlay, parentPtr: ovStub}
 		privClaimed := &RenderNode{id: 2, kind: kindDiv, parentPtr: ovStub, flags: flagOwnPrivate}
 		if !localStHasPrivateUnderOverlay(ovStub, &phase1State{claimedOrder: []*RenderNode{privClaimed}}) {
-			t.Fatal("expected claimed private descendant under overlay to return true")
+			t.Fatal("expected claimed private descendant directly under overlay to return true")
+		}
+		privUnderNestedOv := &RenderNode{id: 5, kind: kindDiv, parentPtr: ovNestedChild, flags: flagOwnPrivate}
+		if localStHasPrivateUnderOverlay(ovStub, &phase1State{claimedOrder: []*RenderNode{privUnderNestedOv}}) {
+			t.Fatal("claimed private node inside nested child overlay MUST NOT leak to outer overlay")
 		}
 		privDetached := &RenderNode{id: 3, kind: kindDiv, parentPtr: ovStub, flags: flagPrivate}
 		if !localStHasPrivateUnderOverlay(ovStub, &phase1State{detachedRoots: []*RenderNode{privDetached}}) {
-			t.Fatal("expected detached private descendant under overlay to return true")
+			t.Fatal("expected detached private descendant directly under overlay to return true")
+		}
+		if localStHasPrivateUnderOverlay(ovStub, &phase1State{detachedRoots: []*RenderNode{privUnderNestedOv}}) {
+			t.Fatal("detached private node inside nested child overlay MUST NOT leak to outer overlay")
 		}
 		if localStHasPrivateUnderOverlay(ovStub, &phase1State{}) {
 			t.Fatal("expected empty localSt to return false")
@@ -3031,8 +3049,39 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 			t.Fatalf("expected capturedSub recycled into vc.freeRowSubs, got len=%d", len(vc.freeRowSubs))
 		}
 
-		// Frame 3: re-grow to 1 row and panic inside BuildItem after reading dep.
-		// item.newSub MUST be assigned before invokeVirtualBuildItem so rollback aborts recording on capturedSub!
+		// Direct pre-teardown check (R5 P2-2 anti-false-green): run Stage 1 plan + panic + rollbackSingleVirtualScrollStage1
+		// directly while the VirtualScroll container is still live (zero teardownOnDead assistance) and verify
+		// capturedSub was immediately aborted and cleared!
+		vsNode := tr.arena.resolve(vsID)
+		savedCount := vc.itemCount
+		savedBuild := vc.buildItem
+		vc.itemCount = 1
+		vc.buildItem = func(vctx *VirtualScrollContext, _ int) Element {
+			_ = dep.Get(vctx)
+			panic("direct-stage1-boom")
+		}
+		var directPlan virtualContainerPlan
+		hc.win.pipeline.planVirtualScrollContainer(vsNode, 1, &directPlan)
+		var directCaught any
+		func() {
+			defer func() { directCaught = recover() }()
+			hc.win.pipeline.planVirtualScrollStage1(hc.win.pipeline.buildPostLayoutBaseCx(), &directPlan)
+		}()
+		if directCaught == nil {
+			t.Fatal("expected direct Stage 1 BuildItem panic")
+		}
+		if len(directPlan.items) != 1 || directPlan.items[0].newSub != capturedSub {
+			t.Fatalf("expected item.newSub assigned to pooled capturedSub BEFORE BuildItem panic, got %+v", directPlan.items)
+		}
+		rollbackSingleVirtualScrollStage1(&directPlan)
+		vc.itemCount = savedCount
+		vc.buildItem = savedBuild
+		if directPlan.items[0].newSub != nil || capturedSub.recording || len(capturedSub.nextReads.reads) != 0 || len(capturedSub.deps) != 0 {
+			t.Fatalf("rollbackSingleVirtualScrollStage1 failed to abort pooled newSub prior to teardown: newSub=%v recording=%v nextReads=%d deps=%d",
+				directPlan.items[0].newSub, capturedSub.recording, len(capturedSub.nextReads.reads), len(capturedSub.deps))
+		}
+
+		// Frame 3: re-grow to 1 row and panic inside BuildItem after reading dep (end-to-end verification).
 		hc.Run(func(any) {
 			hc.app.Batch(func() {
 				count.Set(1)
@@ -3045,6 +3094,639 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		if capturedSub.recording || len(capturedSub.nextReads.reads) != 0 {
 			t.Fatalf("pooled subscriber leaked active recording after Stage 1 BuildItem panic: recording=%v nextReads=%d",
 				capturedSub.recording, len(capturedSub.nextReads.reads))
+		}
+	})
+}
+
+func TestVirtualScrollR5FinalClosureP1AndP2(t *testing.T) {
+	t.Run("p1_1_surviving_outer_overlay_not_added_to_dead_overlay_ids", func(t *testing.T) {
+		// Surviving outer Overlay O hosts:
+		//  - Sibling BN_sib (purges rSib on failure -> st.purgedRefHosts[rSib] = {hostOverlayID: O, hostBoundaryID: BN_sib})
+		//  - Sibling BN_catch -> VirtualScroll (row 0 in-row EB purges rRow0 under O; row 1 escapes to BN_catch)
+		// mergePurgedHostMapsIntoMeta MUST NOT add surviving O to meta.deadOverlayIDs, so BN_catch MUST NOT hijack
+		// BN_sib's tombstone or steal ownership of M2 (triggered by rSib)!
+		rSib := NewRef()
+		rRow0 := NewRef()
+		sharedRef := NewRef()
+		sibTrip := NewState(false)
+		row0Trip := NewState(false)
+		vsEscape := NewState(false)
+		var catchErr error
+		var retrySib, retryCatch func()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return Column(
+							ErrorBoundary(
+								func(cx *Cx) Element {
+									if sibTrip.Get(cx) {
+										panic("bn-sib-trip")
+									}
+									return Div().ID("r5-sib-anchor").Ref(rSib)
+								},
+								func(_ error, retry func()) Element {
+									if retrySib == nil {
+										retrySib = retry
+									}
+									return Div().ID("r5-bn-sib-fb")
+								},
+							).ID("r5-bn-sib"),
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 24,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											if idx == 0 {
+												trip := row0Trip.Get(vc)
+												return Column(
+													Div().Ref(sharedRef),
+													ErrorBoundary(
+														func(*Cx) Element {
+															el := Div().ID("r5-row0-inner").Ref(rRow0)
+															if trip {
+																el = el.Paint(PaintBindings{
+																	Style: func(FrameClock, *PaintStyleBuilder) { panic("r5-row0-style-boom") },
+																})
+															}
+															return el
+														},
+														func(_ error, _ func()) Element { return Div().ID("r5-row0-fb") },
+													).ID("r5-row0-eb"),
+												)
+											}
+											if vsEscape.Get(vc) {
+												return Div().Ref(sharedRef)
+											}
+											return Div().ID("r5-row1-ok")
+										},
+									}).ID("r5-p1-1-vs").Style(vsBoxStyle(100, 50))
+								},
+								func(_ error, retry func()) Element {
+									if retryCatch == nil {
+										retryCatch = retry
+									}
+									return Div().ID("r5-bn-catch-fb")
+								},
+							).ID("r5-bn-catch").OnError(func(err error) { catchErr = err }),
+						).Style(vsBoxStyle(110, 70))
+					},
+				}),
+				Overlay(OverlaySpec{
+					Modal:      true,
+					Scrim:      true,
+					TriggerRef: rSib,
+					Position:   &Point{X: 10, Y: 10},
+					Content:    func(*Cx) Element { return Div().ID("r5-m2-body") },
+				}),
+			),
+			Width:                140,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		bnSibID, err := tr.lookupByID("r5-bn-sib")
+		if err != nil {
+			t.Fatalf("lookup r5-bn-sib: %v", err)
+		}
+		outerOvID := enclosingOverlayID(tr.arena.resolve(bnSibID))
+		if !outerOvID.Valid() {
+			t.Fatal("expected valid enclosing outer overlay ID for r5-bn-sib")
+		}
+		bnCatchID, err := tr.lookupByID("r5-bn-catch")
+		if err != nil {
+			t.Fatalf("lookup r5-bn-catch: %v", err)
+		}
+		row0EBID, err := tr.lookupByID("r5-row0-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-row0-eb: %v", err)
+		}
+
+		// Unit-level SSOT check on mergePurgedHostMapsIntoMeta: surviving outerOvID MUST NOT enter deadOverlayIDs!
+		var meta purgedFaultMeta
+		mergePurgedHostMapsIntoMeta(
+			map[*Ref]purgedRefHost{rRow0: {hostOverlayID: outerOvID, hostBoundaryID: row0EBID}},
+			map[NodeID]purgedRefHost{NodeID(1234): {hostOverlayID: outerOvID, hostBoundaryID: row0EBID}},
+			&meta,
+		)
+		if len(meta.deadOverlayIDs) != 0 {
+			t.Fatalf("mergePurgedHostMapsIntoMeta MUST NOT add surviving hostOverlayID to deadOverlayIDs, got %v", meta.deadOverlayIDs)
+		}
+		if len(meta.deadBoundaryIDs) != 1 || meta.deadBoundaryIDs[0] != row0EBID {
+			t.Fatalf("mergePurgedHostMapsIntoMeta deadBoundaryIDs = %v, want [%d]", meta.deadBoundaryIDs, row0EBID)
+		}
+
+		// Simulate recoverBoundaryTx(bnCatch) with pre-existing st.purgedRefHosts[rSib] owned by BN_sib under surviving O:
+		// remapPurgedHosts MUST NOT hijack rSib's hostBoundaryID to bnCatchID!
+		stCheck := &presentRestartState{
+			purgedRefHosts: map[*Ref]purgedRefHost{
+				rSib:  {hostOverlayID: outerOvID, hostBoundaryID: bnSibID},
+				rRow0: {hostOverlayID: outerOvID, hostBoundaryID: row0EBID},
+			},
+			purgedNodeHosts: map[NodeID]purgedRefHost{
+				NodeID(555): {hostOverlayID: outerOvID, hostBoundaryID: bnSibID},
+			},
+		}
+		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, outerOvID, bnCatchID, stCheck.purgedRefHosts, stCheck.purgedNodeHosts)
+		if got := stCheck.purgedRefHosts[rSib]; got.hostBoundaryID != bnSibID || got.hostOverlayID != outerOvID {
+			t.Fatalf("sibling rSib tombstone was hijacked by BN_catch: got %+v, want {ov:%d bn:%d}", got, outerOvID, bnSibID)
+		}
+		if got := stCheck.purgedNodeHosts[NodeID(555)]; got.hostBoundaryID != bnSibID || got.hostOverlayID != outerOvID {
+			t.Fatalf("sibling node tombstone was hijacked by BN_catch: got %+v, want {ov:%d bn:%d}", got, outerOvID, bnSibID)
+		}
+		if got := stCheck.purgedRefHosts[rRow0]; got.hostBoundaryID != bnCatchID {
+			t.Fatalf("expected dead row0EB tombstone remapped to bnCatchID=%d, got %+v", bnCatchID, got)
+		}
+
+		// End-to-end: same frame BN_sib fails (purging rSib) AND BN_catch's VirtualScroll row 0 recovers then row 1 escapes!
+		hc.Run(func(any) {
+			hc.app.Batch(func() {
+				sibTrip.Set(true)
+				row0Trip.Set(true)
+				vsEscape.Set(true)
+			})
+		})
+		if !errors.Is(catchErr, errDuplicateRef) {
+			t.Fatalf("expected BN_catch to catch errDuplicateRef escape, got %v", catchErr)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("escape-frame VerifyIncremental failed: %v", err)
+		}
+		// Outer overlay O MUST remain live and M2 MUST NOT be hijacked into BN_catch's faultModal.
+		if ovNode := tr.arena.resolve(outerOvID); ovNode == nil || ovNode.flags&flagDead != 0 {
+			t.Fatal("surviving outer overlay O must remain live")
+		}
+		if fmCatch := tr.arena.resolve(bnCatchID).boundaryCold().faultModal; fmCatch != nil {
+			t.Fatalf("BN_catch MUST NOT hijack M2 (owned by BN_sib via rSib), got faultModal=%+v", fmCatch)
+		}
+		// M2 stays independently alive (managed by its own modal lifecycle, not stolen by BN_catch).
+		if _, err := tr.lookupByID("r5-m2-body"); err != nil {
+			t.Fatalf("expected M2 modal body still live and un-hijacked: %v", err)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-settle VerifyIncremental failed: %v", err)
+		}
+
+		// Also exercise reconcileOverlayContent escape explicitly adding dying ovNode.id to meta.deadOverlayIDs.
+		ovContentBoom := NewState(false)
+		var ovOuterErr error
+		hcOv := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Scrim: true,
+						Content: func(cx *Cx) Element {
+							if ovContentBoom.Get(cx) {
+								panic("r5-ov-content-escape")
+							}
+							return Div().ID("r5-ov-content-ok")
+						},
+					})
+				},
+				func(_ error, _ func()) Element { return Div().ID("r5-ov-outer-fb") },
+			).OnError(func(err error) { ovOuterErr = err }),
+			Width:                100,
+			Height:               60,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcOv.Close()
+		hcOv.Run(func(any) { ovContentBoom.Set(true) })
+		if ovOuterErr == nil || !strings.Contains(ovOuterErr.Error(), "r5-ov-content-escape") {
+			t.Fatalf("expected reconcileOverlayContent escape, got %v", ovOuterErr)
+		}
+	})
+
+	t.Run("p1_2_cascade_preserves_failing_overlay_and_private_across_inner_eb", func(t *testing.T) {
+		// Subcase A: First-frame modal overlay -> bnInner (fallback panics) -> VirtualScroll (Private row 0 + row 1 escape).
+		// bnInner is INSIDE failingOverlay, so cascade to bnOuter MUST preserve failingOverlay & failingPrivate!
+		sharedA := NewRef()
+		var outerErrA error
+		hcA := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Scrim: true,
+						Content: func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 24,
+										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+											if idx == 0 {
+												return Div().ID("r5-p1-2a-priv").Private().Ref(sharedA)
+											}
+											return Div().ID("r5-p1-2a-dup").Ref(sharedA)
+										},
+									}).Style(vsBoxStyle(90, 50))
+								},
+								func(_ error, _ func()) Element { panic("r5-p1-2a-inner-fb-boom") },
+							).ID("r5-p1-2a-inner-eb")
+						},
+					})
+				},
+				func(_ error, _ func()) Element { return Div().ID("r5-p1-2a-outer-fb") },
+			).ID("r5-p1-2a-outer-eb").OnError(func(err error) { outerErrA = err }),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcA.Close()
+
+		if outerErrA == nil {
+			t.Fatal("Subcase A expected cascaded error on bnOuter")
+		}
+		trA := hcA.liveTree()
+		outerIDA, err := trA.lookupByID("r5-p1-2a-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-p1-2a-outer-eb: %v", err)
+		}
+		fmA := trA.arena.resolve(outerIDA).boundaryCold().faultModal
+		if fmA == nil || !fmA.scrim || !fmA.private {
+			t.Fatalf("Subcase A bnOuter MUST preserve first-frame modal FaultModal(scrim=true, private=true) across bnInner cascade, got %+v", fmA)
+		}
+		if !hcA.ModalActive() {
+			t.Fatal("Subcase A expected synthesized fault modal active")
+		}
+		hcA.Frame()
+		if err := hcA.VerifyIncremental(); err != nil {
+			t.Fatalf("Subcase A VerifyIncremental failed: %v", err)
+		}
+
+		// Subcase B: Already-active modal overlay -> bnInner (fallback panics) -> VirtualScroll with .Private() row;
+		// Frame 2 triggers Phase B escape -> rolls back .Private() row before cascade -> bnOuter MUST preserve private=true!
+		sharedB := NewRef()
+		escapeB := NewState(false)
+		var outerErrB error
+		hcB := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Scrim: true,
+						Content: func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 24,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											if idx == 0 {
+												return Div().ID("r5-p1-2b-priv").Private().Ref(sharedB)
+											}
+											if escapeB.Get(vc) {
+												return Div().ID("r5-p1-2b-dup").Ref(sharedB)
+											}
+											return Div().ID("r5-p1-2b-ok")
+										},
+									}).Style(vsBoxStyle(90, 50))
+								},
+								func(_ error, _ func()) Element { panic("r5-p1-2b-inner-fb-boom") },
+							).ID("r5-p1-2b-inner-eb")
+						},
+					})
+				},
+				func(_ error, _ func()) Element { return Div().ID("r5-p1-2b-outer-fb") },
+			).ID("r5-p1-2b-outer-eb").OnError(func(err error) { outerErrB = err }),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcB.Close()
+
+		hcB.Run(func(any) { escapeB.Set(true) })
+		if outerErrB == nil {
+			t.Fatal("Subcase B expected cascaded error on bnOuter")
+		}
+		trB := hcB.liveTree()
+		outerIDB, err := trB.lookupByID("r5-p1-2b-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-p1-2b-outer-eb: %v", err)
+		}
+		fmB := trB.arena.resolve(outerIDB).boundaryCold().faultModal
+		if fmB == nil || !fmB.scrim || !fmB.private {
+			t.Fatalf("Subcase B bnOuter MUST preserve active modal private=true after rolled-back VS rows + bnInner cascade, got %+v", fmB)
+		}
+		if err := hcB.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("Subcase B escape-frame VerifyIncremental failed: %v", err)
+		}
+		if !hcB.ModalActive() {
+			t.Fatal("Subcase B expected synthesized fault modal active")
+		}
+		hcB.Frame()
+		if err := hcB.VerifyIncremental(); err != nil {
+			t.Fatalf("Subcase B post-settle VerifyIncremental failed: %v", err)
+		}
+
+		// Subcase C: Cascade AFTER crossing failingOverlay (bnMid encloses modal and its fallback panics -> bnGrand catches).
+		// Exercises the else branch (isDescendantOrSelf(failingOverlay, bnMid) == true) resetting capCtx while migrating via bnMid.
+		sharedC := NewRef()
+		var grandErr error
+		hcC := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return ErrorBoundary(
+						func(*Cx) Element {
+							return Overlay(OverlaySpec{
+								Modal: true,
+								Scrim: true,
+								Content: func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 24,
+										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+											if idx == 0 {
+												return Div().Private().Ref(sharedC)
+											}
+											return Div().Ref(sharedC)
+										},
+									}).Style(vsBoxStyle(90, 50))
+								},
+							})
+						},
+						func(_ error, _ func()) Element { panic("r5-p1-2c-mid-fb-boom") },
+					)
+				},
+				func(_ error, _ func()) Element { return Div().ID("r5-p1-2c-grand-fb") },
+			).ID("r5-p1-2c-grand-eb").OnError(func(err error) { grandErr = err }),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcC.Close()
+		if grandErr == nil {
+			t.Fatal("Subcase C expected cascaded error on bnGrand")
+		}
+		trC := hcC.liveTree()
+		grandID, _ := trC.lookupByID("r5-p1-2c-grand-eb")
+		fmC := trC.arena.resolve(grandID).boundaryCold().faultModal
+		if fmC == nil || !fmC.scrim || !fmC.private {
+			t.Fatalf("Subcase C bnGrand expected migrated FaultModal(scrim=true, private=true), got %+v", fmC)
+		}
+		hcC.Frame()
+		if err := hcC.VerifyIncremental(); err != nil {
+			t.Fatalf("Subcase C VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("p2_prior_recovered_cross_tx_e2e_production_seeding", func(t *testing.T) {
+		// 100% end-to-end production seeding (zero manual localSt.priorRecoveredFaultBoundaries writes!):
+		// Root Column (height=100):
+		//   - Child 0: VS_outer (FlexGrow(1) -> height 80 initially, shrinks to 60 after Child 1 restarts)
+		//       Row 0: outer-eb -> Column(VS_inner(inner-eb with modal), Func(panics when VS_outer viewport height < 70))
+		//   - Child 1: ErrorBoundary (height 20 normal, height 40 fallback) -> VS_trigger (escapes in Frame 3)
+		// Frame 3 Batch(retryInner, triggerEscape):
+		//   - Pass 1: VS_outer is clean (vp=80) -> descends into VS_inner (Tx 1) which recovers inner-eb and commits
+		//     inner-eb.id into presentRestartState.recoveredFaultBoundaries (while inner-eb.b.faultModal stays non-nil!).
+		//     Then sibling VS_trigger escapes -> Child 1 EB switches to height-40 fallback -> triggers needMainRestart!
+		//   - Pass 2 (same frame, same presentRestartState): main relayout shrinks VS_outer vp 80->60 -> VS_outer (Tx 2)
+		//     runs a fresh localSt seeded via production priorRecoveredFaultBoundaries -> Row 0 panics inside callInBoundary!
+		//     captureFaultModalFromPhase1 sees inner-eb's un-cleared faultModal, recognizes inner-eb as already recovered
+		//     via production-seeded priorRecoveredFaultBoundaries, and MUST NOT migrate stale faultModal onto outer-eb!
+		innerShowModal := NewState(true)
+		innerBoom := NewState(false)
+		triggerEscape := NewState(false)
+		dupRef := NewRef()
+		var retryInner func()
+		var outerErr error
+		innerRecoveredBuilds := 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 50,
+					BuildItem: func(vcOuter *VirtualScrollContext, _ int) Element {
+						shrunk := vcOuter.Viewport().Height < 70
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Column(
+									VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  1,
+										ItemExtent: 30,
+										BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+											return ErrorBoundary(
+												func(cx *Cx) Element {
+													if innerBoom.Get(cx) {
+														return Func(func(*Cx) Element { panic("r5-cross-inner-boom") })
+													}
+													if innerShowModal.Get(cx) {
+														return Overlay(OverlaySpec{
+															Modal:   true,
+															Scrim:   true,
+															Content: func(*Cx) Element { return Div().ID("r5-cross-inner-modal") },
+														})
+													}
+													innerRecoveredBuilds++
+													return Div().ID("r5-cross-inner-recovered").Style(vsBoxStyle(80, 30))
+												},
+												func(_ error, retry func()) Element {
+													if retryInner == nil {
+														retryInner = retry
+													}
+													return Div().ID("r5-cross-inner-fb")
+												},
+											).ID("r5-cross-inner-eb")
+										},
+									}).ID("r5-cross-vs-inner").Style(vsBoxStyle(90, 30)),
+									Func(func(*Cx) Element {
+										if shrunk {
+											panic("r5-cross-outer-pass2-call-in-boundary")
+										}
+										return Div().ID("r5-cross-sib-ok")
+									}),
+								)
+							},
+							func(_ error, _ func()) Element { return Div().ID("r5-cross-outer-fb") },
+						).ID("r5-cross-outer-eb").OnError(func(err error) { outerErr = err })
+					},
+				}).ID("r5-cross-vs-outer").Style(NewStyle().Width(110).Grow(1).Build()),
+				ErrorBoundary(
+					func(*Cx) Element {
+						return VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  2,
+							ItemExtent: 10,
+							BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+								if idx == 0 {
+									return Div().Ref(dupRef)
+								}
+								if triggerEscape.Get(vc) {
+									return Div().Ref(dupRef)
+								}
+								return Div().ID("r5-cross-trig-ok")
+							},
+						}).Style(vsBoxStyle(110, 20))
+					},
+					func(_ error, _ func()) Element { return Div().ID("r5-cross-trig-fb").Style(vsBoxStyle(110, 40)) },
+				).ID("r5-cross-trig-eb"),
+			).Style(vsBoxStyle(110, 100)),
+			Width:                140,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Frame 2: trip inner-eb while modal active -> captures faultModal.
+		hc.Run(func(any) { innerBoom.Set(true) })
+		if retryInner == nil {
+			t.Fatal("expected retryInner captured")
+		}
+		tr := hc.liveTree()
+		innerID, err := tr.lookupByID("r5-cross-inner-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-cross-inner-eb: %v", err)
+		}
+		if fm := tr.arena.resolve(innerID).boundaryCold().faultModal; fm == nil {
+			t.Fatal("expected inner-eb to hold faultModal before retry")
+		}
+
+		// Frame 3: Pass 1 recovers inner-eb in VS_inner (Tx 1), sibling VS_trigger escapes & shrinks VS_outer,
+		// Pass 2 runs VS_outer (Tx 2) with production-seeded priorRecoveredFaultBoundaries -> callInBoundary panic!
+		hc.Run(func(any) {
+			hc.app.Batch(func() {
+				innerShowModal.Set(false)
+				innerBoom.Set(false)
+				retryInner()
+				triggerEscape.Set(true)
+			})
+		})
+		if innerRecoveredBuilds == 0 {
+			t.Fatal("expected inner-eb to rebuild its recovered body in Pass 1 (Tx 1)")
+		}
+		if outerErr == nil || !strings.Contains(outerErr.Error(), "r5-cross-outer-pass2-call-in-boundary") {
+			t.Fatalf("expected outer-eb to catch Pass 2 callInBoundary panic, got %v", outerErr)
+		}
+		outerID, err := tr.lookupByID("r5-cross-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-cross-outer-eb: %v", err)
+		}
+		if fm := tr.arena.resolve(outerID).boundaryCold().faultModal; fm != nil {
+			t.Fatalf("Pass 2 callInBoundary MUST NOT inherit stale faultModal from Pass 1 recovered inner-eb, got %+v", fm)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("escape-frame VerifyIncremental failed: %v", err)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-settle VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("p2_dual_modal_presample_priority_order_matches_oracle", func(t *testing.T) {
+		// Two active modal overlays inside escaping VirtualScroll rows with distinct (openSeq, declIdx, scrim, private, dismissOnEscape):
+		//  - Row 0 Modal A (opened Frame 1 -> lower openSeq & declIdx): Scrim=true, DismissOnEscape=true, Private=false
+		//  - Row 1 Modal B (opened Frame 2 -> higher openSeq & declIdx): Scrim=false, DismissOnEscape=false, Private=true
+		// Frame 3: Row 2 escapes Phase B via errDuplicateRef -> outer-eb MUST pick higher-priority Modal B's primary
+		// policy (dismissOnEscape=false) while merging scrim=true (from A) and private=true (from B), matching Oracle!
+		showModalB := NewState(false)
+		escapeNow := NewState(false)
+		sharedRef := NewRef()
+		var outerErr error
+		dismissA := func(*Cx) {}
+		dismissB := func(*Cx) {}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  3,
+						ItemExtent: 20,
+						BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+							switch idx {
+							case 0:
+								return Column(
+									Div().Ref(sharedRef),
+									Overlay(OverlaySpec{
+										Modal:           true,
+										Scrim:           true,
+										DismissOnEscape: true,
+										OnDismiss:       dismissA,
+										Content:         func(*Cx) Element { return Div().ID("r5-dual-modal-a") },
+									}),
+								)
+							case 1:
+								if showModalB.Get(vc) {
+									return Overlay(OverlaySpec{
+										Modal:           true,
+										Scrim:           false,
+										DismissOnEscape: false,
+										OnDismiss:       dismissB,
+										Content:         func(*Cx) Element { return Div().ID("r5-dual-modal-b").Private() },
+									})
+								}
+								return Div().ID("r5-dual-row1-idle")
+							default:
+								if escapeNow.Get(vc) {
+									return Div().Ref(sharedRef)
+								}
+								return Div().ID("r5-dual-row2-ok")
+							}
+						},
+					}).Style(vsBoxStyle(120, 60))
+				},
+				func(_ error, _ func()) Element { return Div().ID("r5-dual-outer-fb") },
+			).ID("r5-dual-outer-eb").OnError(func(err error) { outerErr = err }),
+			Width:                140,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Frame 2: open Modal B so it gets strictly higher openSeq & declIdx than Modal A.
+		hc.Run(func(any) { showModalB.Set(true) })
+		if _, err := hc.liveTree().lookupByID("r5-dual-modal-b"); err != nil {
+			t.Fatalf("expected Modal B mounted on Frame 2: %v", err)
+		}
+
+		// Frame 3: escape VS Phase B -> pre-samples BOTH Modal A and Modal B via overlayPriorityKey!
+		hc.Run(func(any) { escapeNow.Set(true) })
+		if !errors.Is(outerErr, errDuplicateRef) {
+			t.Fatalf("expected errDuplicateRef escape, got %v", outerErr)
+		}
+		tr := hc.liveTree()
+		outerID, err := tr.lookupByID("r5-dual-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r5-dual-outer-eb: %v", err)
+		}
+		fm := tr.arena.resolve(outerID).boundaryCold().faultModal
+		if fm == nil {
+			t.Fatal("expected non-nil faultModal on outer-eb")
+		}
+		if fm.dismissOnEscape {
+			t.Fatalf("expected higher-priority Modal B selected (dismissOnEscape=false), got %+v", fm)
+		}
+		if !fm.scrim || !fm.private {
+			t.Fatalf("expected merged scrim=true (Modal A) and private=true (Modal B), got %+v", fm)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("escape-frame VerifyIncremental failed: %v", err)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-settle VerifyIncremental failed: %v", err)
 		}
 	})
 }

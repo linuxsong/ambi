@@ -1627,6 +1627,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		collectPurgedFaultMeta(localSt.detachedRoots, ovNode.id, localSt.activeNodes, &meta)
 		mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
 		mergePurgedHostRemapsIntoMeta(localSt.purgedHostRemaps, &meta)
+		meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, ovNode.id)
 		p.rollbackOverlayBuild(localSt, ovNode, oldChildren, s, tx)
 		p.recoverBoundaryCascadeTx(ovNode.parentPtr, err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{
 			scratch:         s,
@@ -2903,7 +2904,12 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 		}
 		p.frameRecoveryRounds++
 		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMainOnly, s, tx, capCtx); fbErr != nil {
-			capCtx = faultModalCaptureCtx{scratch: capCtx.scratch}
+			nextCapCtx := faultModalCaptureCtx{scratch: capCtx.scratch}
+			if capCtx.failingOverlay != nil && !isDescendantOrSelf(capCtx.failingOverlay, bn) {
+				nextCapCtx.failingOverlay = capCtx.failingOverlay
+				nextCapCtx.failingPrivate = capCtx.failingPrivate
+			}
+			capCtx = nextCapCtx
 			curNode = bn.parentPtr
 			curErr = fbErr
 			continue

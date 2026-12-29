@@ -750,14 +750,12 @@ func mergePurgedHostMapsIntoMeta(
 			dst.refs = append(dst.refs, r)
 		}
 		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, h.hostBoundaryID)
-		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, h.hostOverlayID)
 	}
 	for id, h := range nodesMap {
 		if id.Valid() {
 			dst.nodeIDs = append(dst.nodeIDs, id)
 		}
 		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, h.hostBoundaryID)
-		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, h.hostOverlayID)
 	}
 }
 

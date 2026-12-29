@@ -1169,6 +1169,11 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.computeRootLayout(root, available)
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
+		for _, u := range t.physBorderUndo {
+			if t.valid(u.id) && int(u.id) < len(t.physBorders) && t.physBorders[u.id] != u.prev {
+				t.markChanged(u.id)
+			}
+		}
 	} else {
 		t.markSubtreeUnrounded(root, all)
 	}
@@ -1183,15 +1188,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 // Generation reports how many Computes have completed.
 func (t *Tree) Generation() uint64 { return t.generation }
 
-// ChangedSince reports whether the Layout of id or of a node in its subtree,
-// or the subtree's structure, may differ from right after the Compute that
-// completed generation gen. It may report a change that did not happen, never
-// the reverse. Unknown nodes report true.
+// ChangedSince reports whether the Layout, PhysicalRect, or PhysicalBorder of
+// id or of a node in its subtree, or the subtree's structure, may differ from
+// right after the Compute that completed generation gen. It may report a
+// change that did not happen, never the reverse. Unknown nodes report true.
 //
-// Rounding compares each layout it recomputes with the previous one, so the
-// report is exact for rounded Computes. Unrounded layouts are not tracked:
-// any node whose latest layout is unrounded reports true until a rounded
-// Compute completes for it.
+// Rounding compares each layout, PhysicalRect, and PhysicalBorder it
+// recomputes with the previous one, so the report is exact for rounded
+// Computes. Unrounded layouts are not tracked: any node whose latest layout is
+// unrounded reports true until a rounded Compute completes for it.
 func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
 	if !t.valid(id) || gen > t.generation {
 		return true

@@ -933,3 +933,87 @@ func TestPhysRootsDisplayNoneAbsoluteAndToolbarOverflow(t *testing.T) {
 		}
 	})
 }
+
+func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
+	t.Run("absolute_root_display_none_to_flex", func(t *testing.T) {
+		tree := NewTree()
+		s := DefaultStyle()
+		s.Position = PositionAbsolute
+		s.Display = DisplayNone
+		s.Size = lengthSize(40, 20)
+		s.Border = edges(Length(1))
+		root := tree.NewNode(s)
+
+		opts := Options{RoundingScale: 1}
+		avail := definiteAvailable(100, 100)
+		mustCompute(t, tree, root, avail, opts)
+		gen1 := tree.Generation()
+		if got, ok := tree.PhysicalBorder(root); !ok || got != (Rect[int32]{}) {
+			t.Fatalf("DisplayNone abs root PhysicalBorder=(%+v, %v), want zero", got, ok)
+		}
+		beforeFinal := tree.nodes[root].final
+		beforeRect, _ := tree.PhysicalRect(root)
+
+		s.Display = DisplayFlex
+		tree.SetStyle(root, s)
+		mustCompute(t, tree, root, avail, opts)
+
+		want := Rect[int32]{Left: 1, Right: 1, Top: 1, Bottom: 1}
+		if got, ok := tree.PhysicalBorder(root); !ok || got != want {
+			t.Fatalf("DisplayFlex abs root PhysicalBorder=(%+v, %v), want %+v", got, ok, want)
+		}
+		if !nodeLayoutBitEq(tree.nodes[root].final, beforeFinal) {
+			t.Fatalf("expected identical rounded Layout on abs root border-only reveal (test precondition)")
+		}
+		if afterRect, _ := tree.PhysicalRect(root); afterRect != beforeRect {
+			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)
+		}
+		if !tree.ChangedSince(root, gen1) {
+			t.Fatal("ChangedSince(root, gen1) = false after PhysicalBorder changed 0 -> 1")
+		}
+	})
+
+	t.Run("large_viewport_origin_border_box_change", func(t *testing.T) {
+		tree := NewTree()
+		nodeStyle := DefaultStyle()
+		nodeStyle.BoxSizing = BorderBox
+		nodeStyle.Size = lengthSize(40, 20)
+		nodeStyle.Border = Rect[Dimension]{Left: Length(1), Right: Length(0), Top: Length(0), Bottom: Length(0)}
+		nodeID := tree.NewNode(nodeStyle)
+		root := tree.NewNode(DefaultStyle(), nodeID)
+
+		// At origin 40_000_000, float32 ULP is 4.0, so roundInto sees no change
+		// in final.Border.Left when Border.Left changes from 1 to 2.
+		opts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}}
+		avail := definiteAvailable(100, 100)
+		mustCompute(t, tree, root, avail, opts)
+		gen1 := tree.Generation()
+		beforeFinal := tree.nodes[nodeID].final
+		beforeRect, _ := tree.PhysicalRect(nodeID)
+		beforeBorder, ok := tree.PhysicalBorder(nodeID)
+		if !ok || beforeBorder.Left != 1 {
+			t.Fatalf("initial PhysicalBorder=(%+v, %v), want Left=1", beforeBorder, ok)
+		}
+
+		nodeStyle.Border.Left = Length(2)
+		tree.SetStyle(nodeID, nodeStyle)
+		mustCompute(t, tree, root, avail, opts)
+
+		afterBorder, ok := tree.PhysicalBorder(nodeID)
+		if !ok || afterBorder.Left != 2 {
+			t.Fatalf("updated PhysicalBorder=(%+v, %v), want Left=2", afterBorder, ok)
+		}
+		if !nodeLayoutBitEq(tree.nodes[nodeID].final, beforeFinal) {
+			t.Fatalf("expected float32 roundInto to absorb 1->2 border change at origin 40_000_000 (test precondition)")
+		}
+		if afterRect, _ := tree.PhysicalRect(nodeID); afterRect != beforeRect {
+			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)
+		}
+		if !tree.ChangedSince(nodeID, gen1) {
+			t.Fatal("ChangedSince(nodeID, gen1) = false after PhysicalBorder.Left changed 1 -> 2")
+		}
+		if !tree.ChangedSince(root, gen1) {
+			t.Fatal("ChangedSince(root, gen1) = false after descendant PhysicalBorder.Left changed 1 -> 2")
+		}
+	})
+}

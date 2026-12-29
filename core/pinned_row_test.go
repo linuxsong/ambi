@@ -216,7 +216,7 @@ func TestPinnedRowFourDirectionsWithBorderPadding(t *testing.T) {
 			hc.Frame()
 			assertPinnedVerifyOK(t, hc, tc.name+"-scrolled")
 
-			padBox := nodePaddingBox(sv)
+			padBox := nodePaddingBox(tree, sv)
 			startCol := mustFindPinnedNode(t, tree, "start-col")
 			endCol := mustFindPinnedNode(t, tree, "end-col")
 			sb, _ := nodeWindowBounds(tree, startCol)
@@ -2751,6 +2751,163 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 					t.Fatalf("paintPinnedRowTx leaked non-finite quad[%d]=%+v under badVP=%+v", qi, q.Bounds, badVP)
 				}
 			}
+		}
+	})
+
+	t.Run("Scale150QuantizedBorderAndPaddingSeamAlignment", func(t *testing.T) {
+		t.Parallel()
+		// ADR-137 Stage 2A-1 (Q5=A) quantizes 1px border at Scale=1.5 to 1 phys px (0.6667 logical px).
+		// Both single-sided and two-sided PinnedRows with 1px border + even/odd padding inside a
+		// 1px-bordered ScrollView must stay active (no silent degradation), align flush with laid-out
+		// children, pass ScrollIntoView and dynamic DPI switches, and satisfy incremental Oracle.
+		const scale = float32(1.5)
+		wantQuantBorder := float32(1.0) / scale
+
+		type modeCase struct {
+			name       string
+			startCount int
+			endCount   int
+		}
+		modes := []modeCase{
+			{name: "StartOnly", startCount: 1, endCount: 0},
+			{name: "EndOnly", startCount: 0, endCount: 1},
+			{name: "BothSides", startCount: 1, endCount: 1},
+		}
+		paddings := []float32{0, 4, 5, 7, 8}
+
+		pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+		midStyle := NewStyle().Width(200).Height(40).Shrink(0).Background(ColorBackground).Build()
+		svStyle := NewStyle().Width(360).Height(100).Border(1, ColorBorder).Build()
+
+		for _, mc := range modes {
+			for _, pad := range paddings {
+				scrollRef := NewRef()
+				ctrl := NewScrollController()
+				rowSB := NewStyle().Width(540).Height(60).Border(1, ColorBorder)
+				if pad > 0 {
+					rowSB = rowSB.Padding(pad)
+				}
+				// Make children fill the row's exact inner content width so both start and end
+				// pinned edges sit flush against rowCB boundaries.
+				midFill := NewStyle().Height(40).Grow(1).Background(ColorBackground).Build()
+				root := ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: ctrl,
+					Child: PinnedRow(
+						PinnedRowSpec{
+							ScrollSource: scrollRef,
+							StartCount:   mc.startCount,
+							EndCount:     mc.endCount,
+							PinSurface:   ColorSurface,
+							PinShadow:    true,
+						},
+						Div().ID("q-start").Style(pinStyle),
+						Div().ID("q-mid0").Style(midStyle),
+						Div().ID("q-mid1").Style(midFill),
+						Div().ID("q-end").Style(pinStyle),
+					).ID("q-row").Style(rowSB.Build()),
+				}).ID("q-sv").Ref(scrollRef).Style(svStyle)
+
+				hc := newPinnedHeadless(t, root, 360, 100, scale)
+				assertPinnedVerifyOK(t, hc, "scale150-quant-border-init")
+				tree := hc.win.pipeline.tree
+				sv := mustFindPinnedNode(t, tree, "q-sv")
+				row := mustFindPinnedNode(t, tree, "q-row")
+				startNode := mustFindPinnedNode(t, tree, "q-start")
+				endNode := mustFindPinnedNode(t, tree, "q-end")
+
+				if !isPinnedRowActive(row) {
+					t.Fatalf("mode=%s pad=%v: PinnedRow silently degraded at Scale=1.5 with 1px border (rowCB=%+v srcPad=%+v geom=%+v)",
+						mc.name, pad, rowContentBox(tree, row), nodePaddingBox(tree, sv), computePinnedRowGeom(row, mc.startCount, mc.endCount, dirRow))
+				}
+				srcPad := nodePaddingBox(tree, sv)
+				rowCB := rowContentBox(tree, row)
+				// Quantized ScrollView left border is 1/1.5 (0.6667), matching row.bounds.X flush (never raw 1.0).
+				if absFloat32(srcPad.X-wantQuantBorder) > 1e-4 || srcPad.X != row.bounds.X {
+					t.Fatalf("mode=%s pad=%v: srcPad.X=%v row.bounds.X=%v, want quantized border %v",
+						mc.name, pad, srcPad.X, row.bounds.X, wantQuantBorder)
+				}
+				// Start/End children must align flush with rowCB (no gap or out-of-bounds mismatch).
+				if mc.startCount > 0 && startNode.bounds.X != rowCB.X {
+					t.Fatalf("mode=%s pad=%v: start child X=%v != rowCB.X=%v", mc.name, pad, startNode.bounds.X, rowCB.X)
+				}
+				if mc.endCount > 0 {
+					endRight := endNode.bounds.X + endNode.bounds.Width
+					cbRight := rowCB.X + rowCB.Width
+					if endRight != cbRight {
+						t.Fatalf("mode=%s pad=%v: end child right=%v != rowCB right=%v", mc.name, pad, endRight, cbRight)
+					}
+				}
+
+				// Scroll mid-way so pinned zones actively stick, verify window edges sit flush with srcPadBox.
+				hc.Run(func(any) { ctrl.ScrollToX(tree.baseCx(), 90, ScrollOptions{}) })
+				hc.Frame()
+				assertPinnedVerifyOK(t, hc, "scale150-quant-border-scrolled")
+				if mc.startCount > 0 {
+					lb, ok := nodeWindowBounds(tree, startNode)
+					if !ok || absFloat32(lb.X-srcPad.X) > 1e-4 {
+						t.Fatalf("mode=%s pad=%v: stuck start left edge=%v drifted from srcPad.X=%v (ok=%v)",
+							mc.name, pad, lb.X, srcPad.X, ok)
+					}
+				}
+				if mc.endCount > 0 {
+					rb, ok := nodeWindowBounds(tree, endNode)
+					wantRight := srcPad.X + srcPad.Width
+					if !ok || absFloat32((rb.X+rb.Width)-wantRight) > 1e-4 {
+						t.Fatalf("mode=%s pad=%v: stuck end right edge=%v drifted from srcPad right=%v (ok=%v)",
+							mc.name, pad, rb.X+rb.Width, wantRight, ok)
+					}
+				}
+
+				// ScrollIntoView fixed-point consistency with quantized ScrollView border.
+				midNode := mustFindPinnedNode(t, tree, "q-mid0")
+				sc := sv.scrollCold()
+				rev1 := computeScrollIntoNodeOffset(tree, sv, sc, midNode)
+				sc.offset = rev1
+				rev2 := computeScrollIntoNodeOffset(tree, sv, sc, midNode)
+				if rev2.X != rev1.X {
+					t.Fatalf("mode=%s pad=%v: ScrollIntoView not fixed point: 1st=%v 2nd=%v", mc.name, pad, rev1.X, rev2.X)
+				}
+			}
+		}
+
+		// Dynamic DPI transition 1.0 -> 1.5 with 1px border + 5px padding must stay active and Oracle-clean.
+		dynRef := NewRef()
+		dynRoot := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisHorizontal,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: dynRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("dyn-l").Style(pinStyle),
+				Div().Style(midStyle),
+				Div().Style(NewStyle().Height(40).Grow(1).Build()),
+				Div().ID("dyn-r").Style(pinStyle),
+			).ID("dyn-row").Style(NewStyle().Width(540).Height(60).Border(1, ColorBorder).Padding(5).Build()),
+		}).ID("dyn-sv").Ref(dynRef).Style(svStyle)
+		hcDyn := newPinnedHeadless(t, dynRoot, 360, 100, 1.0)
+		assertPinnedVerifyOK(t, hcDyn, "scale100-before-150")
+		hcDyn.Resize(360, 100, scale)
+		hcDyn.Frame()
+		assertPinnedVerifyOK(t, hcDyn, "scale150-after-resize")
+		dynTree := hcDyn.win.pipeline.tree
+		dynRow := mustFindPinnedNode(t, dynTree, "dyn-row")
+		if !isPinnedRowActive(dynRow) {
+			t.Fatal("PinnedRow deactivated after dynamic 1.0 -> 1.5 resize with 1px border + 5px padding")
+		}
+		// Exercise layout-backed non-phys fallback (out-of-domain bounds on bordered+padded node)
+		// and nil-tree / invalidLayoutID style fallback in nodeLayoutInsetBox.
+		savedBounds := dynRow.bounds
+		dynRow.bounds = Rect{X: 0, Y: 0, Width: pinnedSafeMaxLogicalCoord + 20, Height: 60}
+		fbPad := nodePaddingBox(dynTree, dynRow)
+		fbCB := rowContentBox(dynTree, dynRow)
+		if !(fbPad.X > 0 && fbCB.X > fbPad.X) {
+			t.Fatalf("out-of-domain layout fallback inset invalid: pad=%+v cb=%+v", fbPad, fbCB)
+		}
+		dynRow.bounds = savedBounds
+		if stylePad := nodePaddingBox(nil, dynRow); stylePad.X != dynRow.bounds.X+1 {
+			t.Fatalf("nil-tree fallback nodePaddingBox.X = %v, want %v", stylePad.X, dynRow.bounds.X+1)
+		}
+		if styleCB := rowContentBox(nil, dynRow); styleCB.X != dynRow.bounds.X+6 {
+			t.Fatalf("nil-tree fallback rowContentBox.X = %v, want %v", styleCB.X, dynRow.bounds.X+6)
 		}
 	})
 }

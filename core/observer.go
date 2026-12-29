@@ -874,8 +874,8 @@ func computeNodeVisibility(t *treeStore, n *RenderNode, viewport Rect, opts Visi
 	return result
 }
 
-func observerPaddingBoxInWindow(a *RenderNode, shift Point, hasPinnedX bool, pinnedXF, innerShiftX, scale float32) Rect {
-	pb := nodePaddingBox(a)
+func observerPaddingBoxInWindow(t *treeStore, a *RenderNode, shift Point, hasPinnedX bool, pinnedXF, innerShiftX, scale float32) Rect {
+	pb := nodePaddingBox(t, a)
 	if pb.Empty() {
 		return Rect{}
 	}
@@ -980,7 +980,7 @@ func computeNodeVisibilityFromAncestors(
 			return VisibilityInfo{}
 		}
 		if a.flags&flagScrollable != 0 {
-			vp := observerPaddingBoxInWindow(a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
+			vp := observerPaddingBoxInWindow(t, a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
 			if vp.Empty() {
 				return VisibilityInfo{}
 			}
@@ -1000,7 +1000,7 @@ func computeNodeVisibilityFromAncestors(
 			continue
 		}
 		if a.flags&flagClips != 0 {
-			scRect := observerPaddingBoxInWindow(a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
+			scRect := observerPaddingBoxInWindow(t, a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
 			if scRect.Empty() {
 				return VisibilityInfo{}
 			}

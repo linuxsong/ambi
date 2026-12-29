@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -515,8 +516,8 @@ func (pp *pinnedPrevProjection) matchesCurrent(tree *treeStore, row *RenderNode,
 	if sc == nil {
 		return false
 	}
-	rowCB := rowContentBox(row)
-	if pp.rowCB != rowCB || pp.srcPadBox != nodePaddingBox(src) || pp.srcMinX != sc.min.X || pp.srcMaxX != sc.max.X {
+	rowCB := rowContentBox(tree, row)
+	if pp.rowCB != rowCB || pp.srcPadBox != nodePaddingBox(tree, src) || pp.srcMinX != sc.min.X || pp.srcMaxX != sc.max.X {
 		return false
 	}
 	if pp.summaryMargin != pinnedSummaryUnprojectMargin(row, rowCB, scale) {
@@ -785,7 +786,7 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 	if geom.overflowedCounts || (!geom.hasStart && !geom.hasEnd) {
 		return 0, pinnedRowGeom{}
 	}
-	if !isSafePinnedLogicalBox(nodePaddingBox(row)) || !pinnedGeomFitsStrictBounds(geom, rowContentBox(row), nodePaddingBox(src)) {
+	if !isSafePinnedLogicalBox(nodePaddingBox(p.tree, row)) || !pinnedGeomFitsStrictBounds(geom, rowContentBox(p.tree, row), nodePaddingBox(p.tree, src)) {
 		return 0, pinnedRowGeom{}
 	}
 	return src.id, geom
@@ -907,18 +908,69 @@ func pinnedGeomFitsStrictBounds(geom pinnedRowGeom, rowCB, srcPadBox Rect) bool 
 	return true
 }
 
-func nodePaddingBox(n *RenderNode) Rect {
-	rs, _ := n.effectiveResolvedStyle()
-	border := resolvedBorderWidths(rs, n.effectiveLayoutDir())
-	return paddingBoxRect(n.bounds, border)
+func nodePaddingBox(tree *treeStore, n *RenderNode) Rect {
+	return nodeLayoutInsetBox(tree, n, false)
 }
 
-func rowContentBox(row *RenderNode) Rect {
-	rs, _ := row.effectiveResolvedStyle()
-	dir := row.effectiveLayoutDir()
+func rowContentBox(tree *treeStore, row *RenderNode) Rect {
+	return nodeLayoutInsetBox(tree, row, true)
+}
+
+// nodeLayoutInsetBox computes n's padding box (includePadding=false) or content
+// box (includePadding=true) aligned with ADR-137 Q5=A quantized physical borders
+// and rounded layout padding, falling back to style values for synthetic nodes
+// without a layout handle.
+func nodeLayoutInsetBox(tree *treeStore, n *RenderNode, includePadding bool) Rect {
+	if tree != nil && tree.layout != nil && n.layoutID != invalidLayoutID {
+		l := tree.layout.Layout(n.layoutID)
+		if pb, ok := tree.layout.PhysicalBorder(n.layoutID); ok {
+			if pb == (layout.Rect[int32]{}) && (!includePadding || l.Padding == (layout.Rect[float32]{})) {
+				return n.bounds
+			}
+			s := normalizeScale(tree.presentedScale)
+			if isSafePinnedScale(s) && isSafePinnedLogicalBox(n.bounds) {
+				return physInsetBox(n.bounds, pb, l.Padding, includePadding, s)
+			}
+		}
+		border := [4]float32{l.Border.Top, l.Border.Right, l.Border.Bottom, l.Border.Left}
+		if !includePadding {
+			return paddingBoxRect(n.bounds, border)
+		}
+		pad := [4]float32{l.Padding.Top, l.Padding.Right, l.Padding.Bottom, l.Padding.Left}
+		return contentBoxRect(n.bounds, border, pad)
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
 	border := resolvedBorderWidths(rs, dir)
-	pad := resolvedPadding(rs, dir)
-	return contentBoxRect(row.bounds, border, pad)
+	if !includePadding {
+		return paddingBoxRect(n.bounds, border)
+	}
+	return contentBoxRect(n.bounds, border, resolvedPadding(rs, dir))
+}
+
+func physInsetBox(bounds Rect, pb layout.Rect[int32], lPad layout.Rect[float32], includePadding bool, s float32) Rect {
+	s64 := float64(s)
+	var pPadL, pPadR, pPadT, pPadB float64
+	if includePadding {
+		pPadL = math.Round(float64(lPad.Left) * s64)
+		pPadR = math.Round(float64(lPad.Right) * s64)
+		pPadT = math.Round(float64(lPad.Top) * s64)
+		pPadB = math.Round(float64(lPad.Bottom) * s64)
+	}
+	pX0 := math.Round(float64(bounds.X) * s64)
+	pX1 := math.Round((float64(bounds.X) + float64(bounds.Width)) * s64)
+	pY0 := math.Round(float64(bounds.Y) * s64)
+	pY1 := math.Round((float64(bounds.Y) + float64(bounds.Height)) * s64)
+	x0 := float32(pX0+float64(pb.Left)+pPadL) / s
+	x1 := float32(pX1-float64(pb.Right)-pPadR) / s
+	y0 := float32(pY0+float64(pb.Top)+pPadT) / s
+	y1 := float32(pY1-float64(pb.Bottom)-pPadB) / s
+	return Rect{
+		X:      x0,
+		Y:      y0,
+		Width:  max(0, x1-x0),
+		Height: max(0, y1-y0),
+	}
 }
 
 func (p *framePipeline) syncSinglePinnedRow(row *RenderNode, finalSourceID NodeID, finalGeom pinnedRowGeom, scale float32) {
@@ -949,13 +1001,13 @@ func snapshotPinnedPrevProjection(tree *treeStore, row *RenderNode, sourceID Nod
 	if sc == nil {
 		return pinnedPrevProjection{valid: true}
 	}
-	rowCB := rowContentBox(row)
+	rowCB := rowContentBox(tree, row)
 	pp := pinnedPrevProjection{
 		valid:         true,
 		sourceID:      sourceID,
 		geom:          geom,
 		rowCB:         rowCB,
-		srcPadBox:     nodePaddingBox(src),
+		srcPadBox:     nodePaddingBox(tree, src),
 		srcMinX:       sc.min.X,
 		srcMaxX:       sc.max.X,
 		scale:         scale,
@@ -1149,8 +1201,8 @@ func (p *framePipeline) aggregatePinnedRowSummary(n *RenderNode, nodeTheme *Them
 	if p.tree != nil {
 		scale = normalizeScale(p.tree.presentedScale)
 	}
-	rowCB := rowContentBox(n)
-	rowPadBox := nodePaddingBox(n)
+	rowCB := rowContentBox(p.tree, n)
+	rowPadBox := nodePaddingBox(p.tree, n)
 	maxLeftDx, maxRightDx := pinnedMaxTravel(geom, rowCB, scale)
 	margin := pinnedSummaryUnprojectMargin(n, rowCB, scale)
 	clips := n.flags&flagClips != 0
@@ -1600,7 +1652,7 @@ func computePinnedRowMetricsWithBaseX(tree *treeStore, row *RenderNode, scale, b
 	}
 	s := normalizeScale(scale)
 	snapX, _ := sc.snappedPhysicalShift(s)
-	return computePinnedRowMetricsFromState(pr.geom, rowContentBox(row), nodePaddingBox(row), nodePaddingBox(src), snapX, s, baseXFX)
+	return computePinnedRowMetricsFromState(pr.geom, rowContentBox(tree, row), nodePaddingBox(tree, row), nodePaddingBox(tree, src), snapX, s, baseXFX)
 }
 
 func computePinnedRowMetrics(tree *treeStore, row *RenderNode, scale float32) pinnedRowMetrics {
@@ -2582,8 +2634,8 @@ func solveStickyAxisReveal(
 		return curX
 	}
 	geom := rule.row.pinnedRowCold().geom
-	rowCB := rowContentBox(rule.row)
-	rowPadBox := nodePaddingBox(rule.row)
+	rowCB := rowContentBox(tree, rule.row)
+	rowPadBox := nodePaddingBox(tree, rule.row)
 	safeLeft, safeRight := pinnedRevealSafeBounds(geom, srcPadBox, rule.zone)
 
 	curStart, curEnd := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, curX)

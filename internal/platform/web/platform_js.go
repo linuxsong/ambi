@@ -92,11 +92,12 @@ type Platform struct {
 	winCreated bool
 	latestGeom geomState
 
-	// Preferences, locale, clipboard, file dialogs, and application handler.
+	// Preferences, locale, clipboard, file dialogs, agent sessions, and application handler.
 	prefs      webPrefsState
 	locale     webLocaleState
 	clip       webClipboardState
 	files      webFileState
+	agent      webAgentState
 	appHandler platform.AppHandler
 }
 
@@ -137,6 +138,7 @@ func newWithHost(host js.Value) *Platform {
 		clip:  newWebClipboardState(),
 	}
 	p.initFileBridge()
+	p.initAgentBridge()
 	return p
 }
 
@@ -212,6 +214,7 @@ func (p *Platform) Run(ready func()) error {
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
+	p.callHostSafe("setAgentHandler", p.jsFuncs[4])
 	p.host.Call("attach", p.jsFuncs[0], p.jsFuncs[1])
 
 	if !p.fatalShown.Load() && !p.quitRequested.Load() && ready != nil {
@@ -229,6 +232,7 @@ func (p *Platform) Run(ready func()) error {
 
 func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
 	p.state.Store(platClosing)
+	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 
 	if w := p.win; w != nil && !w.closed {
@@ -296,7 +300,10 @@ func (p *Platform) installJSFuncs() {
 	onFile := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSFile(args)
 	})
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile}
+	onAgent := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSAgent(args)
+	})
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent}
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
 

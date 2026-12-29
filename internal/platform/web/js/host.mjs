@@ -118,6 +118,449 @@ const MAX_FALLBACK_QUOTA_BYTES = 128 * 1024 * 1024;
 const MAX_PENDING_DOWNLOAD_SLOTS = 16;
 const MAX_FILE_HANDLES = 64;
 const MAX_FILE_NAME_BYTES = 255;
+
+const MAX_AGENT_PENDING_CALLS = 256;
+const MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_AGENT_OUTBOUND_BYTES = 64 * 1024 * 1024;
+const MAX_AGENT_POST_QUEUE = 256;
+const AGENT_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+const AGENT_PATH_RE = /^\/__ambi\/agent\/[A-Za-z0-9_-]+$/;
+const agentUTF8Encoder = new TextEncoder();
+
+function isAgentUTF8WithinLimit(str, limit) {
+  if (typeof str !== "string" || str.length > limit) return false;
+  if (str.length * 3 <= limit) return true;
+  return agentUTF8Encoder.encode(str).byteLength <= limit;
+}
+
+function makeAgentError(code, message) {
+  const err = new Error(String(message || code || "agent error"));
+  err.code = String(code || "failed");
+  return err;
+}
+
+function normalizeAgentRelayConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const events = raw.events;
+  const message = raw.message;
+  const token = raw.token;
+  if (typeof events !== "string" || !AGENT_PATH_RE.test(events)) return null;
+  if (typeof message !== "string" || !AGENT_PATH_RE.test(message)) return null;
+  if (typeof token !== "string" || !AGENT_TOKEN_RE.test(token)) return null;
+  return Object.freeze({ events, message, token });
+}
+
+export function resolveBundleAgentConfig(doc, env = {}) {
+  if (env && env.agentBridge === false) {
+    return Object.freeze({ enabled: false, relay: null });
+  }
+  let relay = normalizeAgentRelayConfig(env && env.agentRelay);
+  if (!relay && doc && typeof doc.getElementById === "function") {
+    const el = doc.getElementById("ambi-bundle-assets");
+    const raw = el && typeof el.textContent === "string" ? el.textContent : "";
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          relay = normalizeAgentRelayConfig(parsed.agent);
+        }
+      } catch {
+        // Ignore malformed bundle metadata and keep the Agent bridge disabled.
+      }
+    }
+  }
+  const enabled = Boolean(relay) || Boolean(env && env.agentBridge === true);
+  return Object.freeze({ enabled, relay });
+}
+
+function encodeAgentPostLine(session, line) {
+  if (typeof line !== "string" || line.length === 0) return null;
+  if ((line[0] === "{" || line[0] === "[") && !line.includes("\n") && !line.includes("\r")) {
+    return `{"op":"line","session":${session},"payload":${line}}`;
+  }
+  try {
+    return JSON.stringify({ op: "line", session, payload: JSON.parse(line) });
+  } catch {
+    return null;
+  }
+}
+
+function createAgentBridge(deps) {
+  const { win, config, baseURL, fetchImpl, createEventSource, postToWorker } = deps;
+  const enabled = Boolean(config && config.enabled);
+  const relay = config ? config.relay : null;
+
+  let disposed = false;
+  let suspended = false;
+  let bridgeConnID = 0;
+  let nextConnID = 0;
+  let nextReqID = 0;
+  let phase = enabled ? (relay ? "idle" : "local") : "disabled";
+  let eventSource = null;
+  let postAbortCtrl = null;
+  let postPumping = false;
+  let normalPostCount = 0;
+  let api = null;
+
+  const pendingCalls = new Map();
+  const remoteSessions = new Map();
+  const connToRemote = new Map();
+  const postQueue = [];
+
+  function allocConnID() {
+    nextConnID += 1;
+    return nextConnID;
+  }
+
+  function rejectAllPending(code, message) {
+    if (pendingCalls.size === 0) return;
+    const entries = Array.from(pendingCalls.values());
+    pendingCalls.clear();
+    const err = makeAgentError(code, message);
+    for (let i = 0; i < entries.length; i += 1) {
+      entries[i].reject(err);
+    }
+  }
+
+  function closeLocalBridge(code, message) {
+    if (bridgeConnID !== 0) {
+      const oldID = bridgeConnID;
+      bridgeConnID = 0;
+      postToWorker({ type: "agentClose", connID: oldID });
+    }
+    rejectAllPending(code, message);
+  }
+
+  function ensureBridgeOpen() {
+    if (bridgeConnID !== 0) return bridgeConnID;
+    bridgeConnID = allocConnID();
+    postToWorker({ type: "agentOpen", connID: bridgeConnID });
+    return bridgeConnID;
+  }
+
+  function request(method, params) {
+    if (!enabled || disposed) {
+      return Promise.reject(makeAgentError("closed", "agent bridge closed"));
+    }
+    if (suspended) {
+      return Promise.reject(makeAgentError("unavailable", "agent bridge suspended"));
+    }
+    if (typeof method !== "string" || method === "") {
+      return Promise.reject(makeAgentError("bad_request", "agent method must be a non-empty string"));
+    }
+    if (pendingCalls.size >= MAX_AGENT_PENDING_CALLS) {
+      return Promise.reject(makeAgentError("too_many_requests", "too many pending agent calls"));
+    }
+    nextReqID += 1;
+    const id = String(nextReqID);
+    const reqObj = params === undefined ? { id, method } : { id, method, params };
+    let line;
+    try {
+      line = JSON.stringify(reqObj);
+    } catch (err) {
+      return Promise.reject(makeAgentError("bad_request", err && err.message ? err.message : "invalid params"));
+    }
+    if (!isAgentUTF8WithinLimit(line, MAX_AGENT_LINE_BYTES)) {
+      return Promise.reject(makeAgentError("bad_request", "agent request exceeds limit"));
+    }
+    const connID = ensureBridgeOpen();
+    return new Promise((resolve, reject) => {
+      pendingCalls.set(id, { resolve, reject });
+      postToWorker({ type: "agentLine", connID, line });
+    });
+  }
+
+  function closeAllRemoteSessions(notifyWorker) {
+    if (remoteSessions.size === 0) return;
+    const ids = Array.from(remoteSessions.values());
+    remoteSessions.clear();
+    connToRemote.clear();
+    if (!notifyWorker) return;
+    for (let i = 0; i < ids.length; i += 1) {
+      postToWorker({ type: "agentClose", connID: ids[i] });
+    }
+  }
+
+  function abortPendingPosts() {
+    postQueue.length = 0;
+    normalPostCount = 0;
+    if (postAbortCtrl) {
+      const ctrl = postAbortCtrl;
+      postAbortCtrl = null;
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore abort errors during suspend/dispose.
+      }
+    }
+  }
+
+  function enqueuePost(session, body, isClose) {
+    if (!relay || disposed || suspended || typeof fetchImpl !== "function") return;
+    if (!isClose && normalPostCount >= MAX_AGENT_POST_QUEUE) {
+      dropRemoteBySession(session, true);
+      return;
+    }
+    postQueue.push({ session, body, isClose });
+    if (!isClose) normalPostCount += 1;
+    if (!postPumping) pumpPostQueue();
+  }
+
+  async function pumpPostQueue() {
+    if (postPumping) return;
+    postPumping = true;
+    try {
+      while (postQueue.length > 0 && !disposed && !suspended && relay) {
+        const item = postQueue.shift();
+        if (!item.isClose) normalPostCount -= 1;
+        const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+        postAbortCtrl = ctrl;
+        try {
+          const url = new URL(relay.message, baseURL).href;
+          const opts = {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Ambi-Agent-Token": relay.token,
+            },
+            body: item.body,
+            credentials: "same-origin",
+          };
+          if (ctrl) opts.signal = ctrl.signal;
+          const resp = await fetchImpl(url, opts);
+          if (!resp || resp.ok === false) {
+            dropRemoteBySession(item.session, true);
+          }
+        } catch {
+          if (!disposed && !suspended) {
+            dropRemoteBySession(item.session, true);
+          }
+        } finally {
+          if (postAbortCtrl === ctrl) postAbortCtrl = null;
+        }
+      }
+    } finally {
+      postPumping = false;
+      if (postQueue.length > 0 && !disposed && !suspended && relay) {
+        pumpPostQueue();
+      }
+    }
+  }
+
+  function dropRemoteBySession(session, notifyWorker) {
+    const connID = remoteSessions.get(session);
+    if (connID === undefined) return;
+    remoteSessions.delete(session);
+    connToRemote.delete(connID);
+    if (notifyWorker) {
+      postToWorker({ type: "agentClose", connID });
+    }
+  }
+
+  function handleRemoteEvent(kind, rawData) {
+    if (disposed || suspended || typeof rawData !== "string") return;
+    let parsed;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    const session = parsed && parsed.session;
+    if (!Number.isSafeInteger(session) || session <= 0) return;
+    if (kind === "agent_open") {
+      dropRemoteBySession(session, true);
+      const connID = allocConnID();
+      remoteSessions.set(session, connID);
+      connToRemote.set(connID, session);
+      postToWorker({ type: "agentOpen", connID });
+      return;
+    }
+    if (kind === "agent_close") {
+      dropRemoteBySession(session, true);
+      return;
+    }
+    const connID = remoteSessions.get(session);
+    if (connID === undefined) return;
+    if (!isAgentUTF8WithinLimit(parsed.line, MAX_AGENT_LINE_BYTES)) {
+      dropRemoteBySession(session, true);
+      enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+      return;
+    }
+    postToWorker({ type: "agentLine", connID, line: parsed.line });
+  }
+
+  function closeEventSource() {
+    if (!eventSource) return;
+    const es = eventSource;
+    eventSource = null;
+    es.onopen = null;
+    es.onerror = null;
+    try {
+      es.close();
+    } catch {
+      // Ignore EventSource close errors.
+    }
+  }
+
+  function connectRelay() {
+    if (!relay || disposed || suspended || eventSource || typeof createEventSource !== "function") return;
+    const url = new URL(relay.events, baseURL);
+    url.searchParams.set("token", relay.token);
+    const es = createEventSource(url.href);
+    eventSource = es;
+    phase = "connecting";
+    es.onopen = () => {
+      if (eventSource === es && !disposed && !suspended) {
+        phase = "open";
+      }
+    };
+    es.onerror = () => {
+      if (eventSource !== es) return;
+      closeAllRemoteSessions(true);
+      abortPendingPosts();
+      if (es.readyState === 2) {
+        eventSource = null;
+        if (!disposed && !suspended) phase = "closed";
+      }
+    };
+    for (const kind of ["agent_open", "agent_line", "agent_close"]) {
+      es.addEventListener(kind, (ev) => {
+        if (eventSource !== es) return;
+        handleRemoteEvent(kind, ev ? ev.data : "");
+      });
+    }
+  }
+
+  function handleLocalResponse(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      closeLocalBridge("failed", "malformed agent response");
+      return;
+    }
+    const id = msg && msg.id !== undefined ? String(msg.id) : "";
+    const entry = pendingCalls.get(id);
+    if (!entry) return;
+    // Delete before settling so re-entrant calls inside .then/.catch see accurate capacity.
+    pendingCalls.delete(id);
+    if (msg.error && typeof msg.error === "object") {
+      entry.reject(makeAgentError(msg.error.code, msg.error.message));
+      return;
+    }
+    entry.resolve(msg.result);
+  }
+
+  function handleWorkerMessage(msg) {
+    if (!enabled || disposed) return;
+    const connID = msg.connID;
+    if (msg.type === "agentSend") {
+      if (connID === bridgeConnID) {
+        handleLocalResponse(msg.line);
+        return;
+      }
+      const session = connToRemote.get(connID);
+      if (session === undefined) return;
+      if (!isAgentUTF8WithinLimit(msg.line, MAX_AGENT_OUTBOUND_BYTES)) {
+        dropRemoteBySession(session, true);
+        enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+        return;
+      }
+      const body = encodeAgentPostLine(session, msg.line);
+      if (!body) {
+        dropRemoteBySession(session, true);
+        enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+        return;
+      }
+      enqueuePost(session, body, false);
+      return;
+    }
+    if (msg.type === "agentClose") {
+      if (connID === bridgeConnID) {
+        bridgeConnID = 0;
+        rejectAllPending("closed", "agent session closed");
+        return;
+      }
+      const session = connToRemote.get(connID);
+      if (session === undefined) return;
+      remoteSessions.delete(session);
+      connToRemote.delete(connID);
+      enqueuePost(session, JSON.stringify({ op: "close", session }), true);
+    }
+  }
+
+  function start() {
+    if (!enabled || disposed) return;
+    api = Object.freeze({
+      call: request,
+      request,
+      close() {
+        closeLocalBridge("closed", "agent session closed");
+      },
+      hello: (params) => request("hello", params),
+      windows: (params) => request("windows", params),
+      observe: (params) => request("observe", params),
+      act: (params) => request("act", params),
+      invoke: (params) => request("invoke", params),
+      wait: (params) => request("wait", params),
+      screenshot: (params) => request("screenshot", params),
+    });
+    if (win) {
+      win.__ambiAgent = api;
+    }
+    if (relay) {
+      connectRelay();
+    }
+  }
+
+  function suspend() {
+    if (!enabled || disposed || suspended) return;
+    suspended = true;
+    closeEventSource();
+    abortPendingPosts();
+    closeAllRemoteSessions(true);
+    closeLocalBridge("unavailable", "agent bridge suspended");
+    phase = "suspended";
+  }
+
+  function resume() {
+    if (!enabled || disposed || !suspended) return;
+    suspended = false;
+    phase = relay ? "idle" : "local";
+    if (relay) {
+      connectRelay();
+    }
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    closeEventSource();
+    abortPendingPosts();
+    closeAllRemoteSessions(true);
+    closeLocalBridge("closed", "agent bridge closed");
+    phase = "closed";
+    if (win && api && win.__ambiAgent === api) {
+      delete win.__ambiAgent;
+    }
+  }
+
+  return {
+    start,
+    handleWorkerMessage,
+    suspend,
+    resume,
+    dispose,
+    getState() {
+      return {
+        enabled,
+        phase,
+        pendingCalls: pendingCalls.size,
+        remoteSessions: remoteSessions.size,
+      };
+    },
+  };
+}
 const OBJECT_URL_REVOKE_DELAY_MS = 10000;
 const MIN_FSA_SUFFIX_LEN = 2;
 const MAX_FSA_SUFFIX_LEN = 16;
@@ -2975,6 +3418,10 @@ export function createHostController(env = {}) {
   const createResizeObserver =
     env.createResizeObserver ??
     (typeof ResizeObserver !== "undefined" ? (cb) => new ResizeObserver(cb) : null);
+  const createEventSource =
+    typeof env.createEventSource === "function"
+      ? env.createEventSource
+      : (typeof EventSource !== "undefined" ? (url) => new EventSource(url) : null);
   const onTerminated = typeof env.onTerminated === "function" ? env.onTerminated : null;
 
   let fatalShown = false;
@@ -3042,6 +3489,7 @@ export function createHostController(env = {}) {
   let textBridge = null;
   let ariaBridge = null;
   let focusArbiter = null;
+  let agentBridge = null;
 
   function queryMedia(query) {
     if (!win || typeof win.matchMedia !== "function") return null;
@@ -4114,6 +4562,7 @@ export function createHostController(env = {}) {
     clipActiveCount = 0;
     clipActiveBytes = 0;
     releaseAllFileResourcesSync();
+    agentBridge?.dispose();
     detachInputs();
     if (worker) {
       const w = worker;
@@ -4135,6 +4584,7 @@ export function createHostController(env = {}) {
     if (fatalShown) return;
     fatalShown = true;
     releaseAllFileResourcesSync();
+    agentBridge?.dispose();
     detachInputs();
     if (canvas) {
       canvas.style.visibility = "hidden";
@@ -5141,6 +5591,7 @@ export function createHostController(env = {}) {
           if (relayBar) {
             dismissRelayBar(FILE_ERR_ABORTED, false);
           }
+          agentBridge?.suspend();
         }
         const phase = persisted ? LIFECYCLE_SUSPEND : LIFECYCLE_UNLOAD;
         sendControl(encodePageLifecycle(phase, false));
@@ -5148,6 +5599,7 @@ export function createHostController(env = {}) {
           // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
           pageUnloading = true;
           ariaBridge?.destroy(false);
+          agentBridge?.dispose();
           releaseAllFileResourcesSync();
         }
       },
@@ -5162,6 +5614,7 @@ export function createHostController(env = {}) {
         const visible = Boolean(doc && doc.visibilityState === "visible");
         ariaBridge?.applyVisible(canvasVisible);
         ariaBridge?.syncLayerGeom();
+        agentBridge?.resume();
         sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
         syncFocusState(undefined, true);
       },
@@ -5394,6 +5847,10 @@ export function createHostController(env = {}) {
       case "fileWriteAbort":
         if (!isFileHostStopped()) abortWriterRecord(hostWriters.get(msg.reqID));
         break;
+      case "agentSend":
+      case "agentClose":
+        agentBridge?.handleWorkerMessage(msg);
+        break;
       case "showFatal":
         mountFatal(msg.title, msg.message);
         break;
@@ -5547,6 +6004,23 @@ export function createHostController(env = {}) {
     startWasmBootstrap(worker, appWasmURL, canPrecompile);
     if (finalized || fatalShown) return;
 
+    const agentConfig = resolveBundleAgentConfig(doc, env);
+    if (agentConfig.enabled) {
+      agentBridge = createAgentBridge({
+        win,
+        config: agentConfig,
+        baseURL,
+        fetchImpl,
+        createEventSource,
+        postToWorker: (msg) => {
+          if (worker && !finalized && !fatalShown) {
+            worker.postMessage(msg);
+          }
+        },
+      });
+      agentBridge.start();
+    }
+
     bindInputs();
   }
 
@@ -5676,6 +6150,10 @@ export function createHostController(env = {}) {
         ariaNodeCount: ariaBridge ? ariaBridge.getNodeCount() : 0,
         hasSentinel: Boolean(ariaBridge?.hasSentinel()),
         announceTimersCount: ariaBridge ? ariaBridge.getAnnounceTimersCount() : 0,
+        agentEnabled: Boolean(agentBridge?.getState().enabled),
+        agentPhase: agentBridge ? agentBridge.getState().phase : "disabled",
+        agentPendingCalls: agentBridge ? agentBridge.getState().pendingCalls : 0,
+        agentRemoteSessions: agentBridge ? agentBridge.getState().remoteSessions : 0,
       };
     },
   };

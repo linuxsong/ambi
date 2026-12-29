@@ -1101,7 +1101,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 29);
+  assert.equal(Object.keys(rt2.host).length, 32);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -5194,6 +5194,232 @@ async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
   );
 }
 
+async function testAgentBridge4B1(hostMod, workerMod) {
+  const { createHostController, resolveBundleAgentConfig } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. Default disabled; query parameters cannot enable; malformed JSON stays disabled.
+  const token = "a".repeat(64);
+  const badDoc = { getElementById: () => ({ textContent: "{not-json" }) };
+  assert.deepEqual(resolveBundleAgentConfig(badDoc, {}), { enabled: false, relay: null });
+  assert.deepEqual(resolveBundleAgentConfig(null, { agentBridge: false }), { enabled: false, relay: null });
+  const badRelayDoc = {
+    getElementById: () => ({
+      textContent: JSON.stringify({ agent: { events: "/evil", message: "/__ambi/agent/message", token } }),
+    }),
+  };
+  assert.deepEqual(resolveBundleAgentConfig(badRelayDoc, {}), { enabled: false, relay: null });
+  const validRelayDoc = {
+    getElementById: () => ({
+      textContent: JSON.stringify({
+        agent: { events: "/__ambi/agent/events", message: "/__ambi/agent/message", token },
+      }),
+    }),
+  };
+  assert.equal(resolveBundleAgentConfig(validRelayDoc, {}).enabled, true);
+
+  function makeAgentHarness(envExtra = {}) {
+    const winTarget = makeFakeTarget();
+    const docTarget = makeFakeTarget();
+    const canvas = makeFakeElement("canvas");
+    const body = makeFakeElement("body");
+    const postedToWorker = [];
+    let workerRef = null;
+    const sources = [];
+    const fetchCalls = [];
+    const win = {
+      location: { href: "http://127.0.0.1:4123/", search: "?agent=1&ambi_agent=1" },
+      devicePixelRatio: 1,
+      innerWidth: 640,
+      innerHeight: 480,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+    };
+    const doc = {
+      baseURI: "http://127.0.0.1:4123/",
+      visibilityState: "visible",
+      body,
+      activeElement: canvas,
+      hasFocus: () => true,
+      createElement: (tag) => makeFakeElement(tag),
+      getElementById: envExtra.getElementById ?? (() => null),
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+    };
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      baseURL: "http://127.0.0.1:4123/",
+      createWorker: () => {
+        workerRef = {
+          onmessage: null,
+          onerror: null,
+          postMessage(msg) { postedToWorker.push(msg); },
+          terminate() {},
+        };
+        return workerRef;
+      },
+      createResizeObserver: () => ({ observe() {}, disconnect() {} }),
+      createEventSource: (url) => {
+        const esTarget = makeFakeTarget();
+        const es = {
+          url,
+          readyState: 0,
+          onopen: null,
+          onerror: null,
+          closed: false,
+          addEventListener: esTarget.addEventListener.bind(esTarget),
+          emitEvent(type, data) { esTarget.emit(type, { data }); },
+          close() { es.closed = true; es.readyState = 2; },
+        };
+        sources.push(es);
+        return es;
+      },
+      fetch: envExtra.fetch ?? (async (url, opts) => {
+        fetchCalls.push({ url, opts });
+        return { ok: true, status: 204 };
+      }),
+      WebAssembly: {},
+      ...envExtra,
+    });
+    ctrl.start();
+    return { ctrl, win, winTarget, canvas, postedToWorker, getWorker: () => workerRef, sources, fetchCalls };
+  }
+
+  // 2. Disabled by default even with ?agent=1&ambi_agent=1 query parameters.
+  const disabledH = makeAgentHarness();
+  assert.equal(typeof disabledH.win.__ambiAgent, "undefined");
+  assert.equal(disabledH.sources.length, 0);
+  assert.equal(disabledH.ctrl.getState().agentEnabled, false);
+  disabledH.ctrl.finalize(0, "");
+
+  // 3. Enabled local bridge: frozen API, concurrent out-of-order match, error .code, re-entrant call, cap 256, teardown.
+  const localH = makeAgentHarness({ agentBridge: true });
+  const api = localH.win.__ambiAgent;
+  assert.ok(api && Object.isFrozen(api));
+
+  const p1 = api.hello({ seq: 1 });
+  const p2 = api.call("error", { seq: 2 });
+  const p3 = api.request("windows");
+  const lines = localH.postedToWorker.filter((m) => m.type === "agentLine");
+  assert.equal(lines.length, 3);
+  const req1 = JSON.parse(lines[0].line);
+  const req2 = JSON.parse(lines[1].line);
+  const req3 = JSON.parse(lines[2].line);
+  const connID = lines[0].connID;
+
+  // Respond out-of-order: req2 error first, then req1 success with re-entrant call inside .then().
+  localH.getWorker().onmessage({
+    data: { type: "agentSend", connID, line: JSON.stringify({ id: req2.id, error: { code: "bad_request", message: "boom" } }) },
+  });
+  await assert.rejects(() => p2, (err) => err && err.code === "bad_request" && err.message === "boom");
+
+  let reentrantPromise = null;
+  const p1Done = p1.then((res) => {
+    reentrantPromise = api.observe();
+    return res;
+  });
+  localH.getWorker().onmessage({
+    data: { type: "agentSend", connID, line: JSON.stringify({ id: req1.id, result: { protocol: "ambi.agent/2" } }) },
+  });
+  assert.deepEqual(await p1Done, { protocol: "ambi.agent/2" });
+  assert.ok(reentrantPromise);
+
+  // Fill remaining slots to test MAX_AGENT_PENDING_CALLS === 256 (p3 + reentrantPromise = 2 pending).
+  const fillers = [];
+  for (let i = 0; i < 254; i += 1) fillers.push(api.wait());
+  await assert.rejects(() => api.act(), (err) => err && err.code === "too_many_requests");
+  api.close();
+  await assert.rejects(() => p3, (err) => err && err.code === "closed");
+  await assert.rejects(() => reentrantPromise, (err) => err && err.code === "closed");
+  await Promise.all(fillers.map((fp) => fp.catch((e) => assert.equal(e.code, "closed"))));
+
+  // Teardown rejects pending call and deletes win.__ambiAgent.
+  const pendOnTeardown = api.screenshot();
+  localH.ctrl.finalize(0, "");
+  await assert.rejects(() => pendOnTeardown, (err) => err && err.code === "closed");
+  assert.equal(typeof localH.win.__ambiAgent, "undefined");
+
+  // 4. SSE + POST relay end-to-end + BFCache suspend/resume reconnect + ordered POST queue.
+  const relayH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+  });
+  assert.equal(relayH.sources.length, 1);
+  const es1 = relayH.sources[0];
+  assert.ok(es1.url.includes(`/__ambi/agent/events?token=${token}`));
+  es1.readyState = 1;
+  es1.onopen();
+  assert.equal(relayH.ctrl.getState().agentPhase, "open");
+
+  es1.emitEvent("agent_open", JSON.stringify({ session: 7 }));
+  const openMsg = relayH.postedToWorker.find((m) => m.type === "agentOpen");
+  assert.ok(openMsg);
+  es1.emitEvent("agent_line", JSON.stringify({ session: 7, line: '{"id":"1","method":"hello"}' }));
+  assert.ok(relayH.postedToWorker.some((m) => m.type === "agentLine" && m.connID === openMsg.connID));
+
+  relayH.getWorker().onmessage({
+    data: { type: "agentSend", connID: openMsg.connID, line: '{"id":"1","result":{"ok":true}}' },
+  });
+  relayH.getWorker().onmessage({
+    data: { type: "agentClose", connID: openMsg.connID },
+  });
+  await flushMicrotasks(12);
+  assert.equal(relayH.fetchCalls.length, 2);
+  assert.equal(relayH.fetchCalls[0].opts.headers["X-Ambi-Agent-Token"], token);
+  assert.equal(relayH.fetchCalls[0].opts.body, '{"op":"line","session":7,"payload":{"id":"1","result":{"ok":true}}}');
+  assert.equal(JSON.parse(relayH.fetchCalls[1].opts.body).op, "close");
+
+  // BFCache suspend closes EventSource; pageshow reconnects cleanly.
+  es1.emitEvent("agent_open", JSON.stringify({ session: 8 }));
+  relayH.winTarget.emit("pagehide", { persisted: true });
+  assert.equal(es1.closed, true);
+  assert.equal(relayH.ctrl.getState().agentPhase, "suspended");
+  assert.equal(relayH.ctrl.getState().agentRemoteSessions, 0);
+  relayH.winTarget.emit("pageshow", { persisted: true });
+  assert.equal(relayH.sources.length, 2);
+  relayH.sources[1].readyState = 1;
+  relayH.sources[1].onopen();
+  assert.equal(relayH.ctrl.getState().agentPhase, "open");
+  relayH.ctrl.finalize(0, "");
+  assert.equal(relayH.sources[1].closed, true);
+  assert.equal(typeof relayH.win.__ambiAgent, "undefined");
+
+  // 5. Worker runtime: pre-handler buffering, drop-before-dispatch close, oversized/cap fail-closed, agentSend/agentClose.
+  const workerPosted = [];
+  const wAgentEvents = [];
+  const rt = createWorkerRuntime({ post: (m) => workerPosted.push(m), globalObj: {} });
+  rt.host.attach(() => {}, () => {});
+
+  // Queue open+line+close for conn 1 before handler attaches -> dropped cleanly.
+  rt.enqueueStructuredMessage({ type: "agentOpen", connID: 1 });
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 1, line: "{}" });
+  rt.enqueueStructuredMessage({ type: "agentClose", connID: 1 });
+  assert.equal(rt.getState().agentQueueLen, 0);
+
+  // Oversized inbound line fails closed with agentClose.
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 2, line: "a".repeat(16 * 1024 * 1024 + 1) });
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 2 });
+
+  // Queue cap (256) fails closed on 257th message.
+  for (let i = 0; i < 256; i += 1) {
+    rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
+  }
+  rt.enqueueStructuredMessage({ type: "agentLine", connID: 3, line: "{}" });
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
+
+  // Attach handler -> drains buffered messages in FIFO order.
+  rt.host.setAgentHandler((msg) => wAgentEvents.push(msg));
+  await flushMicrotasks(8);
+  assert.equal(wAgentEvents.length, 256);
+  assert.equal(rt.host.agentSend(3, '{"ok":true}'), true);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentSend", connID: 3, line: '{"ok":true}' });
+  assert.equal(rt.host.agentSend(3, "x".repeat(64 * 1024 * 1024 + 1)), false);
+  rt.host.agentClose(3);
+  assert.deepEqual(workerPosted.at(-1), { type: "agentClose", connID: 3 });
+  rt.host.dispose();
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -5225,6 +5451,7 @@ async function main() {
   await testTextBridgeAriaIsolation4A2(hostMod);
   await testHostRelationProjection(hostMod);
   await testWebCacheAndParallelBoot5B2(hostMod, workerMod);
+  await testAgentBridge4B1(hostMod, workerMod);
 
   if (useExternalV8Cov) {
     testRealTimerSubprocess();
@@ -5502,6 +5729,20 @@ async function main() {
     ["host:fsa_writer_cap_data_too_large", hostCov, hostSource, "finishNativeDialog(rec, FILE_ERR_DATA_TOO_LARGE);", "async function saveViaFSA(rec, suggestedName) {"],
     ["host:relayBar_synthetic_escape_no_code", hostCov, hostSource, "return isEscapeKey(ev) ? \"Escape\" : \"\";", "function relayEscapeKey(ev) {", '"Escape"'],
     ["host:relayBar_retry_click_throw_restore_focus", hostCov, hostSource, "replyFileDialog(rec.reqID, \"open\", FILE_ERR_UNAVAILABLE);\n      restoreFocusIfOnBody();", "function openInputElement(rec, fromUserGesture) {", "restoreFocusIfOnBody();"],
+
+    // Wave 4-4B checks (ADR-084 Stage 4B-1, D2933 / D3612 precise coverage).
+    ["host:agent_disabled_default", hostCov, hostSource, "return Object.freeze({ enabled: false, relay: null });", "export function resolveBundleAgentConfig(doc, env = {}) {"],
+    ["host:agent_resolve_malformed_json", hostCov, hostSource, "// Ignore malformed bundle metadata and keep the Agent bridge disabled.", "export function resolveBundleAgentConfig(doc, env = {}) {"],
+    ["host:agent_bridge_call_resolve", hostCov, hostSource, "entry.resolve(msg.result);", "function handleLocalResponse(line) {"],
+    ["host:agent_bridge_error_reject", hostCov, hostSource, "entry.reject(makeAgentError(msg.error.code, msg.error.message));", "function handleLocalResponse(line) {"],
+    ["host:agent_bridge_inflight_cap", hostCov, hostSource, 'return Promise.reject(makeAgentError("too_many_requests", "too many pending agent calls"));', "function request(method, params) {"],
+    ["host:agent_bridge_teardown_reject", hostCov, hostSource, "delete win.__ambiAgent;", "function dispose() {"],
+    ["host:agent_ws_bfcache_suspend_reconnect", hostCov, hostSource, 'phase = "suspended";', "function suspend() {"],
+    ["host:agent_relay_post_line", hostCov, hostSource, "const body = encodeAgentPostLine(session, msg.line);", "function handleWorkerMessage(msg) {"],
+    ["worker:agent_session_relay", workerCov, workerSource, "agentHandler(item.msg);", "function drainInbox() {"],
+    ["worker:agent_drop_queued_close", workerCov, workerSource, "if (agentHandler === null && dropQueuedAgentSession(connID)) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_line_limit_close", workerCov, workerSource, "if (data.type === \"agentLine\" && !isUTF8WithinLimit(data.line, MAX_AGENT_LINE_BYTES)) {", "function enqueueAgentMessage(data) {"],
+    ["worker:agent_queue_cap_close", workerCov, workerSource, "if (agentNormalCount >= MAX_AGENT_QUEUE_LEN) {", "function enqueueAgentMessage(data) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

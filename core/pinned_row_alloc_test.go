@@ -367,4 +367,220 @@ func TestPinnedRowSteadyScrollZeroAllocs(t *testing.T) {
 				beforeRenders, pipe.counters.Renders, beforeLayouts, pipe.counters.Layouts, beforeSync, pipe.pinnedRowSyncCalls)
 		}
 	})
+
+	t.Run("SixNonZeroScrollAncestorsZeroAllocs", func(t *testing.T) {
+		const depth = 6
+		innerRef := NewRef()
+		ctrls := make([]*ScrollController, depth)
+		for idx := range ctrls {
+			ctrls[idx] = NewScrollController()
+		}
+		pinStyle := NewStyle().Width(60).Height(40).Background(ColorSurface).Build()
+		centerStyle := NewStyle().Width(200).Height(40).Background(ColorBackground).Build()
+		rowStyle := NewStyle().Width(920).Height(40).Build()
+
+		var elem Element = PinnedRow(
+			PinnedRowSpec{
+				ScrollSource: innerRef,
+				StartCount:   1,
+				EndCount:     1,
+				PinSurface:   ColorSurface,
+				PinShadow:    true,
+			},
+			Div().Style(pinStyle),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(pinStyle),
+		).ID("deep6-row").Style(rowStyle)
+
+		// Nest 6 horizontal ScrollViews with decreasing widths so all 6 have non-zero offset.X.
+		widths := [depth]float32{400, 480, 560, 640, 720, 800}
+		for idx := range depth {
+			sv := ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisHorizontal,
+				Controller: ctrls[idx],
+				Child:      elem,
+			}).Style(NewStyle().Width(widths[idx]).Height(120).Build())
+			if idx == 0 {
+				sv = sv.Ref(innerRef)
+			}
+			elem = sv
+		}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 elem,
+			Width:                800,
+			Height:               120,
+			Scale:                1.5,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		pipe := hc.win.pipeline
+		tree := pipe.tree
+		hc.Run(func(any) {
+			for idx, ctrl := range ctrls {
+				ctrl.ScrollToX(tree.baseCx(), float32(20*(idx+1)), ScrollOptions{})
+			}
+		})
+		hc.Frame()
+		hc.Run(func(any) { ctrls[0].ScrollToX(tree.baseCx(), 160, ScrollOptions{}) })
+		hc.Frame()
+		hc.Run(func(any) { ctrls[0].ScrollToX(tree.baseCx(), 140, ScrollOptions{}) })
+		hc.Frame()
+
+		rowNode := findNodeByID(tree.rootNode(), "deep6-row")
+		if rowNode == nil || !isPinnedRowActive(rowNode) {
+			t.Fatal("expected active deep6-row inside 6 nested horizontal ScrollViews")
+		}
+		if xf := pinnedRowBaseTransformX(tree, rowNode, 1.5); xf == 0 {
+			t.Fatal("expected non-zero baseTransformX across 6 non-zero scroll ancestors")
+		}
+
+		baseAllocs := testing.AllocsPerRun(50, func() {
+			_ = pinnedRowBaseTransformX(tree, rowNode, 1.5)
+		})
+		if baseAllocs != 0 {
+			t.Fatalf("pinnedRowBaseTransformX(6 scroll ancestors) allocated %v allocs/op, want 0", baseAllocs)
+		}
+
+		baseTheme := hc.app.Theme()
+		baseDir := tree.effectiveLayoutDir()
+		var step float32 = 20
+		frameAllocs := testing.AllocsPerRun(50, func() {
+			prevPaints := pipe.counters.Paints
+			hc.SendWheel(corebridge.WheelInput{PositionX: 200, PositionY: 20, DeltaX: step})
+			step = -step
+			st := presentRestartState{
+				width:     pipe.viewWidth,
+				height:    pipe.viewHeight,
+				scale:     1.5,
+				baseTheme: baseTheme,
+				baseDir:   baseDir,
+			}
+			pipe.runPresentStagesWithRestart(&st)
+			pipe.commitDirtyScrollPrev()
+			pipe.commitDirtyPinnedPrev()
+			if pipe.counters.Paints != prevPaints+1 {
+				t.Fatalf("SixNonZeroScrollAncestors Paints = %d, want %d", pipe.counters.Paints, prevPaints+1)
+			}
+		})
+		if frameAllocs != 0 {
+			t.Fatalf("SixNonZeroScrollAncestors steady scroll allocated %v allocs/op, want 0", frameAllocs)
+		}
+	})
+
+	t.Run("TwentyAncestorLayersInheritedSurfaceZeroAllocs", func(t *testing.T) {
+		scrollRef := NewRef()
+		transPin := NewStyle().Width(80).Height(40).Build()
+		centerStyle := NewStyle().Width(200).Height(40).Background(ColorBackground).Build()
+		rowStyle := NewStyle().Width(960).Height(40).Build()
+		wrapStyle := NewStyle().Width(960).Height(40).Build()
+		tintWrapStyle := NewStyle().Width(960).Height(40).Background(RGBA(0x305070, 0.4)).Build()
+		opaqueWrapStyle := NewStyle().Width(960).Height(40).Background(RGB(0x202830)).Build()
+
+		// Translucent PinSurface + transparent pinned children force resolvePinnedInheritedSurface
+		// on every backdrop paint across >16 ancestor layers.
+		var elem Element = PinnedRow(
+			PinnedRowSpec{
+				ScrollSource: scrollRef,
+				StartCount:   1,
+				EndCount:     1,
+				PinSurface:   RGBA(0x102030, 0.5),
+				PinShadow:    true,
+			},
+			Div().Style(transPin),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(centerStyle),
+			Div().Style(transPin),
+		).ID("deep20-surface-row").Style(rowStyle)
+
+		for depth := range 20 {
+			st := wrapStyle
+			switch depth {
+			case 5:
+				st = tintWrapStyle
+			case 15:
+				st = opaqueWrapStyle
+			}
+			elem = Div().Style(st).Child(elem)
+		}
+		root := ScrollView(ScrollViewSpec{
+			Axis:  ScrollAxisHorizontal,
+			Child: elem,
+		}).Ref(scrollRef).Style(NewStyle().Width(400).Height(120).Build())
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 root,
+			Width:                400,
+			Height:               120,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		hc.SendWheel(corebridge.WheelInput{PositionX: 200, PositionY: 20, DeltaX: 200})
+		hc.Frame()
+		hc.SendWheel(corebridge.WheelInput{PositionX: 200, PositionY: 20, DeltaX: 20})
+		hc.Frame()
+		hc.SendWheel(corebridge.WheelInput{PositionX: 200, PositionY: 20, DeltaX: -20})
+		hc.Frame()
+
+		pipe := hc.win.pipeline
+		tree := pipe.tree
+		rowNode := findNodeByID(tree.rootNode(), "deep20-surface-row")
+		if rowNode == nil || !isPinnedRowActive(rowNode) {
+			t.Fatal("expected active deep20-surface-row inside 20 ancestor layers")
+		}
+		baseTheme := hc.app.Theme()
+		surfAllocs := testing.AllocsPerRun(50, func() {
+			c := resolvePinnedInheritedSurface(rowNode, baseTheme)
+			if c.A != 1 {
+				t.Fatalf("inherited surface alpha = %v, want 1", c.A)
+			}
+			bc := resolvePinnedBackdropColor(rowNode, baseTheme, baseTheme)
+			if bc.A != 1 {
+				t.Fatalf("backdrop color alpha = %v, want 1", bc.A)
+			}
+		})
+		if surfAllocs != 0 {
+			t.Fatalf("resolvePinnedInheritedSurface(20 layers) allocated %v allocs/op, want 0", surfAllocs)
+		}
+
+		svNode := tree.arena.resolve(scrollRef.NodeID())
+		svCold := svNode.scrollCold()
+		baseDir := tree.effectiveLayoutDir()
+		var step float32 = 20
+		frameAllocs := testing.AllocsPerRun(50, func() {
+			prevPaints := pipe.counters.Paints
+			svCold.offset.X += step
+			step = -step
+			pipe.markScrollPrevDirty(svNode)
+			tree.markDirty(svNode, dirtyPaint)
+			st := presentRestartState{
+				width:     pipe.viewWidth,
+				height:    pipe.viewHeight,
+				scale:     1,
+				baseTheme: baseTheme,
+				baseDir:   baseDir,
+			}
+			pipe.runPresentStagesWithRestart(&st)
+			pipe.commitDirtyScrollPrev()
+			pipe.commitDirtyPinnedPrev()
+			if pipe.counters.Paints != prevPaints+1 {
+				t.Fatalf("TwentyAncestorLayersInheritedSurface Paints = %d, want %d", pipe.counters.Paints, prevPaints+1)
+			}
+		})
+		if frameAllocs != 0 {
+			t.Fatalf("TwentyAncestorLayersInheritedSurface steady scroll allocated %v allocs/op, want 0", frameAllocs)
+		}
+	})
 }

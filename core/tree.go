@@ -1644,6 +1644,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 	}
 	delete(t.sem.relationHosts, n.id)
+	delete(t.migratedPrevOps, n.id)
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {
 			t.layout.Remove(n.layoutID)

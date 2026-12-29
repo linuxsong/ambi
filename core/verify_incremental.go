@@ -1353,6 +1353,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := comparePinnedRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
 		return err
 	}
+	if err := compareMigratedPrevOps(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	if err := compareTextLinkCount(mainTree, refTree, mv); err != nil {
 		return err
 	}
@@ -1609,6 +1612,46 @@ func comparePinnedRowIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainTo
 	}
 	if len(mainMapped) != liveCount {
 		return mismatchf("pinnedRowIDs live completeness mismatch: tracked=%d liveTree=%d", len(mainMapped), liveCount)
+	}
+	return nil
+}
+
+func migratedPrevOpsEqual(a, b []migratedPrevOp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].isPinned != b[i].isPinned ||
+			!float32Equal(a[i].shiftX, b[i].shiftX) ||
+			!float32Equal(a[i].shiftY, b[i].shiftY) ||
+			!float32Equal(a[i].nextXF, b[i].nextXF) ||
+			!float32Equal(a[i].scale, b[i].scale) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareMigratedPrevOps(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if len(mainTree.migratedPrevOps) != len(refTree.migratedPrevOps) {
+		return mismatchf("migratedPrevOps len main=%d ref=%d", len(mainTree.migratedPrevOps), len(refTree.migratedPrevOps))
+	}
+	for mid, mOps := range mainTree.migratedPrevOps {
+		mn := mainTree.arena.resolve(mid)
+		if mn == nil || mn.flags&flagDead != 0 {
+			return mismatchf("migratedPrevOps main=%d invalid live node", mid)
+		}
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("migratedPrevOps main=%d not present in live tree", mid)
+		}
+		rOps, ok := refTree.migratedPrevOps[rid]
+		if !ok {
+			return mismatchf("migratedPrevOps main=%d mapped=%d missing in refTree", mid, rid)
+		}
+		if !migratedPrevOpsEqual(mOps, rOps) {
+			return mismatchf("migratedPrevOps main=%d mapped=%d mismatch: main=%+v ref=%+v", mid, rid, mOps, rOps)
+		}
 	}
 	return nil
 }
@@ -2122,6 +2165,10 @@ func comparePinnedRowChannelProbes(mainTree, refTree *treeStore, row *RenderNode
 }
 
 func comparePinnedRowHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	var seen map[NodeID]struct{}
+	if len(mainTree.pinnedRowIDs) > 0 {
+		seen = make(map[NodeID]struct{})
+	}
 	for _, mid := range mainTree.pinnedRowIDs {
 		row := mainTree.arena.resolve(mid)
 		if isPinnedWalkSkipped(row) {
@@ -2134,7 +2181,7 @@ func comparePinnedRowHitProjections(mainTree, refTree *treeStore, mainToRef map[
 		if err := compareNodeWindowProjections("pinnedRow", mainTree, refTree, row, refRow); err != nil {
 			return err
 		}
-		if err := comparePinnedRowChildrenProjections(mainTree, refTree, row, mainToRef); err != nil {
+		if err := comparePinnedRowDescendantProjections(mainTree, refTree, row, mainToRef, seen); err != nil {
 			return err
 		}
 		if err := comparePinnedRowChannelProbes(mainTree, refTree, row, mainToRef); err != nil {
@@ -2144,11 +2191,20 @@ func comparePinnedRowHitProjections(mainTree, refTree *treeStore, mainToRef map[
 	return nil
 }
 
-func comparePinnedRowChildrenProjections(mainTree, refTree *treeStore, row *RenderNode, mainToRef map[NodeID]NodeID) error {
-	for _, ch := range row.children {
+func comparePinnedRowDescendantProjections(
+	mainTree, refTree *treeStore,
+	parent *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	seen map[NodeID]struct{},
+) error {
+	for _, ch := range parent.children {
 		if isPinnedWalkSkipped(ch) {
 			continue
 		}
+		if _, done := seen[ch.id]; done {
+			continue
+		}
+		seen[ch.id] = struct{}{}
 		refCh := refTree.arena.resolve(mainToRef[ch.id])
 		if refCh == nil {
 			return mismatchf("pinnedRow child main=%d missing in refTree", ch.id)
@@ -2156,11 +2212,12 @@ func comparePinnedRowChildrenProjections(mainTree, refTree *treeStore, row *Rend
 		if err := compareNodeWindowProjections("pinnedRow child", mainTree, refTree, ch, refCh); err != nil {
 			return err
 		}
-		vis := nodeWindowVisibleRect(mainTree, ch)
-		if vis.Empty() {
-			continue
+		if vis := nodeWindowVisibleRect(mainTree, ch); !vis.Empty() {
+			if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "pinnedRow child"); err != nil {
+				return err
+			}
 		}
-		if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "pinnedRow child"); err != nil {
+		if err := comparePinnedRowDescendantProjections(mainTree, refTree, ch, mainToRef, seen); err != nil {
 			return err
 		}
 	}

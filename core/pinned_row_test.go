@@ -534,6 +534,79 @@ func TestPinnedRowDegenerationMatrix(t *testing.T) {
 				t.Fatalf("%s: non-finite input must fail pinnedGeomFitsStrictBounds", tc.name)
 			}
 		}
+
+		// P2-2: accumulatePinnedZoneSpan must propagate NaN/non-finite bounds from
+		// 2nd+ concrete children (including inside transparent hosts) instead of
+		// letting float min/max comparisons silently swallow NaN.
+		makeConcrete := func(x, w float32) *RenderNode {
+			return &RenderNode{kind: kindDiv, flags: flagMounted, bounds: Rect{X: x, Width: w, Height: 40}}
+		}
+		makeHost := func(kids ...*RenderNode) *RenderNode {
+			return &RenderNode{kind: kindFunc, flags: flagMounted, children: kids}
+		}
+		spanNaNCases := []struct {
+			name       string
+			startCount int
+			endCount   int
+			children   []*RenderNode
+			checkEnd   bool
+		}{
+			{
+				name:       "SecondStartChildXNaN",
+				startCount: 2,
+				children:   []*RenderNode{makeConcrete(10, 50), makeConcrete(nan32, 40), makeConcrete(100, 200)},
+			},
+			{
+				name:       "SecondStartChildWidthNaN",
+				startCount: 2,
+				children:   []*RenderNode{makeConcrete(10, 50), makeConcrete(60, nan32), makeConcrete(100, 200)},
+			},
+			{
+				name:       "SecondStartChildWidthNegInf",
+				startCount: 2,
+				children:   []*RenderNode{makeConcrete(10, 50), makeConcrete(60, negInf), makeConcrete(100, 200)},
+			},
+			{
+				name:       "SecondStartChildOverflowInf",
+				startCount: 2,
+				children:   []*RenderNode{makeConcrete(10, 50), makeConcrete(math.MaxFloat32, math.MaxFloat32), makeConcrete(100, 200)},
+			},
+			{
+				name:       "SecondStartChildInTransparentHostNaN",
+				startCount: 2,
+				children: []*RenderNode{
+					makeConcrete(10, 50),
+					makeHost(makeConcrete(60, 40), makeConcrete(100, nan32)),
+					makeConcrete(140, 200),
+				},
+			},
+			{
+				name:       "FirstStartChildNaNFollowedByFinite",
+				startCount: 2,
+				children:   []*RenderNode{makeConcrete(nan32, 40), makeConcrete(60, 50), makeConcrete(110, 200)},
+			},
+			{
+				name:     "SecondEndChildWidthNaN",
+				endCount: 2,
+				children: []*RenderNode{makeConcrete(10, 200), makeConcrete(210, 50), makeConcrete(260, nan32)},
+				checkEnd: true,
+			},
+		}
+		for _, tc := range spanNaNCases {
+			row := &RenderNode{kind: kindPinnedRow, flags: flagMounted, children: tc.children}
+			geom := computePinnedRowGeom(row, tc.startCount, tc.endCount, dirRow)
+			if tc.checkEnd {
+				if !geom.hasEnd || !math.IsNaN(float64(geom.endMinX)) || !math.IsNaN(float64(geom.endMaxX)) || !math.IsNaN(float64(geom.endW)) {
+					t.Fatalf("%s: expected propagated NaN end span, got %+v", tc.name, geom)
+				}
+			} else if !geom.hasStart || !math.IsNaN(float64(geom.startMinX)) || !math.IsNaN(float64(geom.startMaxX)) || !math.IsNaN(float64(geom.startW)) {
+				t.Fatalf("%s: expected propagated NaN start span, got %+v", tc.name, geom)
+			}
+			if pinnedGeomFitsStrictBounds(geom, rowCB, srcPad) {
+				t.Fatalf("%s: NaN child span must fail closed in pinnedGeomFitsStrictBounds", tc.name)
+			}
+		}
+
 		// Also test live out-of-bounds child via negative margin degenerates row.
 		scrollRef := NewRef()
 		oobRoot := ScrollView(ScrollViewSpec{
@@ -1464,6 +1537,78 @@ func TestPinnedRowPinSurfaceBackdropAndShadow(t *testing.T) {
 		}
 	})
 
+	t.Run("BareStaticPinnedRowThemeSwitch", func(t *testing.T) {
+		t.Parallel()
+		scrollRef := NewRef()
+		transPin := NewStyle().Width(80).Height(40).Build()
+		midStyle := NewStyle().Width(200).Height(40).Background(RGB(0xdddddd)).Build()
+
+		// Bare PinnedRow with NO outer .Style(...) stays on single-spec pinnedRowSpec
+		// so hasStaticStyleOnly() == true and theme switch hits resolveStaticNodeStyle.
+		root := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisHorizontal,
+			Child: Div().Style(NewStyle().Width(760).Height(40).Build()).Child(
+				PinnedRow(
+					PinnedRowSpec{
+						ScrollSource: scrollRef,
+						StartCount:   1,
+						EndCount:     1,
+						PinSurface:   ColorSurface,
+						PinShadow:    false,
+					},
+					Div().Style(transPin),
+					Div().Style(midStyle),
+					Div().Style(midStyle),
+					Div().Style(midStyle),
+					Div().Style(transPin),
+				).ID("bare-static-row"),
+			),
+		}).Ref(scrollRef).Style(NewStyle().Width(400).Height(80).Build())
+
+		hc := newPinnedHeadless(t, root, 400, 80, 1)
+		hc.SendWheel(corebridge.WheelInput{PositionX: 200, PositionY: 20, DeltaX: 160})
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "bare-static-init")
+
+		bareRow := mustFindPinnedNode(t, hc.win.pipeline.tree, "bare-static-row")
+		if !bareRow.hasStaticStyleOnly() {
+			t.Fatal("bare PinnedRow without .Style(...) must satisfy hasStaticStyleOnly()")
+		}
+		if !isPinnedRowActive(bareRow) {
+			t.Fatal("bare static PinnedRow must be active")
+		}
+		hasBackdropQuad := func(sc *scene.Scene, want ResolvedColor) bool {
+			for _, q := range sc.Quads {
+				if q.Bounds.W == 80 && q.Bounds.H == 40 &&
+					q.Fill.R == want.R && q.Fill.G == want.G && q.Fill.B == want.B && q.Fill.A == 1 {
+					return true
+				}
+			}
+			return false
+		}
+		lightSurf := ColorSurface.Resolve(LightTheme())
+		darkSurf := ColorSurface.Resolve(DarkTheme())
+		if !hasBackdropQuad(hc.win.pipeline.render.presentedScene(), lightSurf) {
+			t.Fatalf("bare static PinnedRow expected LightTheme Surface=%+v backdrop", lightSurf)
+		}
+
+		beforePaints := hc.win.pipeline.counters.Paints
+		hc.Run(func(any) {
+			hc.app.SetTheme(DarkTheme())
+		})
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "bare-static-theme-dark")
+
+		if hc.win.pipeline.counters.Paints <= beforePaints {
+			t.Fatalf("theme switch on bare static PinnedRow did not dirtyPaint: paints=%d->%d",
+				beforePaints, hc.win.pipeline.counters.Paints)
+		}
+		sc := hc.win.pipeline.render.presentedScene()
+		if !hasBackdropQuad(sc, darkSurf) || hasBackdropQuad(sc, lightSurf) {
+			t.Fatalf("bare static PinnedRow theme switch failed: want dark=%+v without light=%+v", darkSurf, lightSurf)
+		}
+	})
+
 	t.Run("PrivateRedactionMasksCoverBackdropAndAllPinShadowQuads", func(t *testing.T) {
 		t.Parallel()
 		scrollRef := NewRef()
@@ -2172,9 +2317,9 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		}
 		rowCB := Rect{X: 0, Y: 0, Width: rMax, Height: 40}
 		srcPad := Rect{X: 0, Y: 0, Width: vpW, Height: 40}
-		shiftX := (&scrollCold{offset: Point{X: offset}}).presentedScrollShift(s).X
-		baseXFX := -float32(shiftX * s)
-		m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, shiftX, s, baseXFX)
+		snapX, _ := (&scrollCold{offset: Point{X: offset}}).snappedPhysicalShift(s)
+		baseXFX := -snapX
+		m := computePinnedRowMetricsFromState(geom, rowCB, rowCB, srcPad, snapX, s, baseXFX)
 		if !m.active {
 			t.Fatal("Codex P0 metrics unexpectedly inactive")
 		}
@@ -2259,7 +2404,7 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			endMaxX:   2500,
 			endW:      500,
 		}
-		mLow := computePinnedRowMetricsFromState(geomLow, Rect{Width: 2500, Height: 40}, Rect{Width: 2500, Height: 40}, Rect{Width: 1200, Height: 40}, 600, 0.001, -0.6)
+		mLow := computePinnedRowMetricsFromState(geomLow, Rect{Width: 2500, Height: 40}, Rect{Width: 2500, Height: 40}, Rect{Width: 1200, Height: 40}, 0.6, 0.001, -0.6)
 		if !mLow.active || pinnedZonesPhysOverlap(500, 2000, 0.001, mLow.nextXFL, mLow.nextXFR) {
 			t.Fatalf("s=0.001 metrics invalid: %+v", mLow)
 		}
@@ -2281,8 +2426,8 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		}
 		rowBig := Rect{Width: 16777300, Height: 40}
 		padBig := Rect{Width: 400, Height: 40}
-		sh2 := (&scrollCold{offset: Point{X: off2}}).presentedScrollShift(s2).X
-		mBig := computePinnedRowMetricsFromState(geomBig, rowBig, rowBig, padBig, sh2, s2, -float32(sh2*s2))
+		snap2, _ := (&scrollCold{offset: Point{X: off2}}).snappedPhysicalShift(s2)
+		mBig := computePinnedRowMetricsFromState(geomBig, rowBig, rowBig, padBig, snap2, s2, -snap2)
 		if !mBig.active || pinnedZonesPhysOverlap(100, 16777200, s2, mBig.nextXFL, mBig.nextXFR) {
 			t.Fatalf("s=2 offset=8388610 metrics invalid: %+v", mBig)
 		}
@@ -2305,6 +2450,238 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		gotL3, gotR3 := solveTwoSidedPinnedOffsets(100, 100.5, sBack, prevXF, prevXF+20, prevXF)
 		if pinnedZonesPhysOverlap(100, 100.5, sBack, gotL3, gotR3) {
 			t.Fatalf("asymmetric left backoff still overlaps: gotL=%v gotR=%v", gotL3, gotR3)
+		}
+	})
+
+	t.Run("FractionalScale1_1LargeOffset1e8ExactSnapX", func(t *testing.T) {
+		t.Parallel()
+		const (
+			s      = float32(1.1)
+			offset = float32(1e8)
+			totalW = float32(2e8)
+		)
+		sc := &scrollCold{
+			axis:          ScrollAxisHorizontal,
+			canScrollX:    true,
+			offset:        Point{X: offset},
+			prevOffset:    Point{X: offset},
+			prevScale:     s,
+			hasPrevOffset: true,
+		}
+		snapX, _ := sc.snappedPhysicalShift(s)
+		// Prove the legacy (snapX / s) * s round-trip drifts by >2 physical px at Scale=1.1, offset=1e8.
+		legacyShiftX := sc.presentedScrollShift(s).X
+		if drift := math.Abs(float64(legacyShiftX)*float64(s) - float64(snapX)); drift < 2 {
+			t.Fatalf("test precondition failed: expected round-trip drift >= 2px, got %v", drift)
+		}
+
+		geomZero := pinnedRowGeom{
+			startEndIdx: 1,
+			endStartIdx: 2,
+			hasStart:    true,
+			hasEnd:      true,
+			startMinX:   0,
+			startMaxX:   80,
+			startW:      80,
+			endMinX:     totalW - 80,
+			endMaxX:     totalW,
+			endW:        80,
+		}
+		rowCB := Rect{X: 0, Y: 0, Width: totalW, Height: 40}
+		srcPad := Rect{X: 0, Y: 0, Width: 400, Height: 40}
+		m := computePinnedRowMetricsFromState(geomZero, rowCB, rowCB, srcPad, snapX, s, -snapX)
+		if !m.active {
+			t.Fatal("expected active metrics at Scale=1.1 offset=1e8")
+		}
+		if m.nextXFL != 0 {
+			t.Fatalf("left pinned zone drifted from exact 0 physical transform: nextXFL=%v (snapX=%v)", m.nextXFL, snapX)
+		}
+		if pinnedZonesPhysOverlap(80, totalW-80, s, m.nextXFL, m.nextXFR) {
+			t.Fatalf("left/right zones overlapped at Scale=1.1 offset=1e8: nextXF=(%v,%v)", m.nextXFL, m.nextXFR)
+		}
+
+		// Non-zero srcPadBox.X and lMin: physical left edge lMin*s + nextXFL must align to srcPadBox.X*s.
+		geomOffset := geomZero
+		geomOffset.startMinX = 25
+		geomOffset.startMaxX = 105
+		srcPadOff := Rect{X: 10, Y: 0, Width: 400, Height: 40}
+		mOff := computePinnedRowMetricsFromState(geomOffset, rowCB, rowCB, srcPadOff, snapX, s, -snapX)
+		gotLeftPhys := float32(geomOffset.startMinX*s) + mOff.nextXFL
+		wantLeftPhys := float32(srcPadOff.X * s)
+		if diff := math.Abs(float64(gotLeftPhys) - float64(wantLeftPhys)); diff > 1e-4 {
+			t.Fatalf("non-zero lMin/srcPadBox.X physical left edge drifted: got=%v want=%v diff=%v", gotLeftPhys, wantLeftPhys, diff)
+		}
+
+		// Full synthetic tree path: computePinnedRowMetrics, computePrevPinnedMetricsWithBaseX, and evalPinnedRevealSpan.
+		tree := newTreeStore(NewApp())
+		tree.presentedScale = s
+		sv := tree.arena.alloc()
+		sv.kind = kindScrollView
+		sv.flags = flagMounted | flagScrollable | flagClips
+		sv.bounds = srcPad
+		sv.ensureCold().scroll = sc
+		row := tree.arena.alloc()
+		row.kind = kindPinnedRow
+		row.flags = flagMounted
+		row.parentPtr = sv
+		row.bounds = rowCB
+		pr := row.ensurePinnedRowCold()
+		pr.sourceID = sv.id
+		pr.geom = geomZero
+		pr.prevProjection = pinnedPrevProjection{
+			valid:     true,
+			sourceID:  sv.id,
+			geom:      geomZero,
+			rowCB:     rowCB,
+			srcPadBox: srcPad,
+			scale:     s,
+		}
+		pr.prevProjection.appendAncestor(sv.id)
+		leftCh := tree.arena.alloc()
+		leftCh.kind = kindDiv
+		leftCh.flags = flagMounted
+		leftCh.parentPtr = row
+		leftCh.bounds = Rect{X: 0, Y: 0, Width: 80, Height: 40}
+		centerCh := tree.arena.alloc()
+		centerCh.kind = kindDiv
+		centerCh.flags = flagMounted
+		centerCh.parentPtr = row
+		centerCh.bounds = Rect{X: 80, Y: 0, Width: totalW - 160, Height: 40}
+		rightCh := tree.arena.alloc()
+		rightCh.kind = kindDiv
+		rightCh.flags = flagMounted
+		rightCh.parentPtr = row
+		rightCh.bounds = Rect{X: totalW - 80, Y: 0, Width: 80, Height: 40}
+		row.children = []*RenderNode{leftCh, centerCh, rightCh}
+		sv.children = []*RenderNode{row}
+
+		mTree := computePinnedRowMetrics(tree, row, s)
+		if !mTree.active || mTree.nextXFL != 0 {
+			t.Fatalf("computePinnedRowMetrics drifted at Scale=1.1 offset=1e8: active=%v nextXFL=%v", mTree.active, mTree.nextXFL)
+		}
+		prevBase := prevPinnedBaseTransformX(tree, row, &pr.prevProjection)
+		mPrev := computePrevPinnedMetricsWithBaseX(tree, &pr.prevProjection, prevBase)
+		if !mPrev.active || mPrev.nextXFL != 0 || prevBase != -snapX {
+			t.Fatalf("prev pinned metrics drifted at Scale=1.1 offset=1e8: active=%v prevBase=%v nextXFL=%v", mPrev.active, prevBase, mPrev.nextXFL)
+		}
+		revStart, revEnd := evalPinnedRevealSpan(tree, sv, pinnedRevealRule{sourceID: sv.id, row: row, zone: pinnedZoneStart},
+			rowCB, rowCB, srcPad, Rect{X: 0, Y: 0, Width: 80, Height: 40}, s, offset)
+		if revStart != 0 || math.Abs(float64(revEnd-80)) > 1e-3 {
+			t.Fatalf("evalPinnedRevealSpan drifted at Scale=1.1 offset=1e8: got=[%v,%v] want=[0,80]", revStart, revEnd)
+		}
+	})
+}
+
+// TestPinnedRowDeepRecursionBaseTransformAndInheritedSurface verifies arbitrary-depth
+// stack recursion for pinnedRowBaseTransformXWithOverride (>4 scroll ancestors) and
+// resolvePinnedInheritedSurface (>16 ancestors), including overlayHost boundaries.
+func TestPinnedRowDeepRecursionBaseTransformAndInheritedSurface(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SixNonZeroHorizontalScrollAncestors", func(t *testing.T) {
+		t.Parallel()
+		const s = float32(1.5)
+		tree := newTreeStore(NewApp())
+		tree.presentedScale = s
+
+		// Place an outer scroll above an overlayHost to ensure recursion stops at overlayHost.
+		aboveOv := tree.arena.alloc()
+		aboveOv.kind = kindScrollView
+		aboveOv.flags = flagMounted | flagScrollable
+		aboveOv.ensureCold().scroll = &scrollCold{offset: Point{X: 999}}
+
+		ovHost := tree.arena.alloc()
+		ovHost.kind = kindOverlay
+		ovHost.flags = flagMounted
+		ovHost.parentPtr = aboveOv
+
+		// Build 6 non-zero horizontal scroll ancestors + 1 zero-offset scroll + 1 plain wrapper.
+		offsets := []float32{11, 23, 0, 37, 41, 53, 67}
+		parent := ovHost
+		var wantXF float32
+		var overrideNode *RenderNode
+		for idx, off := range offsets {
+			sv := tree.arena.alloc()
+			sv.kind = kindScrollView
+			sv.flags = flagMounted | flagScrollable
+			sv.parentPtr = parent
+			sv.ensureCold().scroll = &scrollCold{offset: Point{X: off}}
+			if off != 0 {
+				wantXF -= float32(math.Round(float64(off) * float64(s)))
+			}
+			if idx == 4 {
+				overrideNode = sv
+				wrap := tree.arena.alloc()
+				wrap.kind = kindDiv
+				wrap.flags = flagMounted
+				wrap.parentPtr = sv
+				parent = wrap
+				continue
+			}
+			parent = sv
+		}
+
+		row := tree.arena.alloc()
+		row.kind = kindPinnedRow
+		row.flags = flagMounted
+		row.parentPtr = parent
+
+		if got := pinnedRowBaseTransformX(tree, row, s); got != wantXF {
+			t.Fatalf("6 non-zero scroll ancestors baseTransformX = %v, want %v", got, wantXF)
+		}
+		wantOverride := wantXF + float32(math.Round(float64(41)*float64(s))) - float32(math.Round(float64(100)*float64(s)))
+		if got := pinnedRowBaseTransformXWithOverride(tree, row, s, overrideNode.id, 100); got != wantOverride {
+			t.Fatalf("6 non-zero scroll ancestors override baseTransformX = %v, want %v", got, wantOverride)
+		}
+	})
+
+	t.Run("TwentyAncestorLayersInheritedSurface", func(t *testing.T) {
+		t.Parallel()
+		tree := newTreeStore(NewApp())
+		light := LightTheme()
+		dark := DarkTheme()
+
+		// Above overlayHost: red background that must NOT leak across overlay boundary.
+		aboveOv := tree.arena.alloc()
+		aboveOv.kind = kindDiv
+		aboveOv.flags = flagMounted
+		aboveOv.declaredStyle = NewStyle().Background(RGB(0xff0000)).Build()
+
+		ovHost := tree.arena.alloc()
+		ovHost.kind = kindOverlay
+		ovHost.flags = flagMounted
+		ovHost.parentPtr = aboveOv
+
+		// 20 layers (> old ancBuf[16] cap): layer 3 sets opaque dark surface via themeOverride,
+		// layer 17 overlays translucent blue, all others transparent or nil style.
+		translucentBlue := RGBA(0x204080, 0.5)
+		parent := ovHost
+		for depth := range 20 {
+			n := tree.arena.alloc()
+			n.kind = kindDiv
+			n.flags = flagMounted
+			n.parentPtr = parent
+			switch depth {
+			case 3:
+				n.ensureCold().theme = &themeScopeCold{override: dark}
+				n.declaredStyle = NewStyle().Background(ColorSurface).Build()
+			case 17:
+				n.declaredStyle = NewStyle().Background(translucentBlue).Build()
+			case 19:
+				n.kind = kindPinnedRow
+			}
+			parent = n
+		}
+
+		got := resolvePinnedInheritedSurface(parent, light)
+		wantBase := ColorSurface.Resolve(dark)
+		want := blendColorOver(translucentBlue.Resolve(dark), wantBase)
+		want.A = 1
+		if math.Abs(float64(got.R-want.R)) > 1e-5 ||
+			math.Abs(float64(got.G-want.G)) > 1e-5 ||
+			math.Abs(float64(got.B-want.B)) > 1e-5 ||
+			got.A != 1 {
+			t.Fatalf("20-layer resolvePinnedInheritedSurface = %+v, want %+v", got, want)
 		}
 	})
 }
@@ -2409,7 +2786,13 @@ func TestPinnedRowIncrementalOracleMatrix(t *testing.T) {
 							PinSurface:   ColorSurface,
 							PinShadow:    m%2 == 0,
 						},
-						Div().ID("l").Style(pinStyle),
+						Div().ID("l").Style(pinStyle).Child(
+							Func(func(*Cx) Element {
+								return Div().ID("l-deep-wrap").Style(NewStyle().Width(40).Height(24).Build()).Child(
+									Div().ID("l-deep-leaf").Style(NewStyle().Width(20).Height(16).Background(RGB(0x2266aa)).Build()),
+								)
+							}),
+						),
 						Div().ID("c0").Style(midStyle),
 						Div().ID("c1").Style(midStyle),
 						Div().ID("r").Style(pinStyle),
@@ -2451,7 +2834,13 @@ func TestPinnedRowIncrementalOracleMatrix(t *testing.T) {
 							PinSurface:   ColorSurface,
 							PinShadow:    true,
 						},
-						Div().ID("l").Style(pinStyle),
+						Div().ID("l").Style(pinStyle).Child(
+							Func(func(*Cx) Element {
+								return Div().ID("l-deep-wrap").Style(NewStyle().Width(40).Height(24).Build()).Child(
+									Div().ID("l-deep-leaf").Style(NewStyle().Width(20).Height(16).Background(RGB(0x2266aa)).Build()),
+								)
+							}),
+						),
 						Div().ID("c0").Style(midStyle),
 						Div().ID("c1").Style(midStyle),
 						Div().ID("r").Style(pinStyle),
@@ -2663,6 +3052,89 @@ func TestPinnedRowIncrementalOracleMatrix(t *testing.T) {
 		divB.flags |= flagHidden
 		expectErr("hit-child-center", compareHitPoint(tA, tB, nodeWindowVisibleRect(tA, divA).Center(), mainToRef, "pinnedRow child"), "hitTestTree")
 		divB.flags &^= flagHidden
+
+		// 4. Deep descendant recursion inside active PinnedRow (through transparent Func host)
+		leafA := mustFindPinnedNode(t, tA, "l-deep-leaf")
+		leafB := mustFindPinnedNode(t, tB, "l-deep-leaf")
+		delete(mainToRef, leafA.id)
+		expectErr("deep-missing-ref", comparePinnedRowHitProjections(tA, tB, mainToRef), "pinnedRow child main=")
+		mainToRef[leafA.id] = leafB.id
+
+		origLeafBBounds := leafB.bounds
+		leafB.bounds.X += 3
+		expectErr("deep-bounds", comparePinnedRowHitProjections(tA, tB, mainToRef), "nodeWindowBounds mismatch")
+		leafB.bounds = origLeafBBounds
+
+		origLeafBPrev := leafB.prevBounds
+		leafB.prevBounds.X += 4
+		expectErr("deep-prev-bounds", comparePinnedRowHitProjections(tA, tB, mainToRef), "nodePrevWindowBounds mismatch")
+		leafB.prevBounds = origLeafBPrev
+
+		origLeafBHit := leafB.hitExtent
+		leafB.hitExtent = Rect{}
+		expectErr("deep-hit-mismatch", comparePinnedRowHitProjections(tA, tB, mainToRef), "pinnedRow child hitTestTree")
+		leafB.hitExtent = origLeafBHit
+
+		// Duplicate pinnedRowIDs entry exercises seen-map dedup cleanly when descendant already visited.
+		tA.pinnedRowIDs = []NodeID{rowA.id, rowA.id}
+		if err := comparePinnedRowHitProjections(tA, tB, mainToRef); err != nil {
+			t.Fatalf("dedup comparePinnedRowHitProjections failed: %v", err)
+		}
+		tA.pinnedRowIDs = origMainIDs
+
+		// 5. compareMigratedPrevOps branches (empty, matching sentinel/ops, len, dead, unmapped, missing-ref, op fields)
+		tA.migratedPrevOps = nil
+		tB.migratedPrevOps = nil
+		if err := compareMigratedPrevOps(tA, tB, mainToRef); err != nil {
+			t.Fatalf("clean empty compareMigratedPrevOps failed: %v", err)
+		}
+		sampleOp := migratedPrevOp{shiftX: -90, shiftY: -12, nextXF: 18, scale: 1.5, isPinned: true}
+		tA.migratedPrevOps = map[NodeID][]migratedPrevOp{
+			divA.id:  {sampleOp},
+			leafA.id: {},
+		}
+		tB.migratedPrevOps = map[NodeID][]migratedPrevOp{
+			divB.id:  {sampleOp},
+			leafB.id: {},
+		}
+		if err := compareMigratedPrevOps(tA, tB, mainToRef); err != nil {
+			t.Fatalf("matching compareMigratedPrevOps failed: %v", err)
+		}
+		// len mismatch
+		delete(tB.migratedPrevOps, leafB.id)
+		expectErr("mig-len", compareMigratedPrevOps(tA, tB, mainToRef), "migratedPrevOps len")
+		tB.migratedPrevOps[leafB.id] = []migratedPrevOp{}
+		// dead main node
+		divA.flags |= flagDead
+		expectErr("mig-dead", compareMigratedPrevOps(tA, tB, mainToRef), "invalid live node")
+		divA.flags &^= flagDead
+		// unmapped main node
+		delete(mainToRef, divA.id)
+		expectErr("mig-unmapped", compareMigratedPrevOps(tA, tB, mainToRef), "not present in live tree")
+		mainToRef[divA.id] = divB.id
+		// mapped ref key missing in refTree
+		delete(tB.migratedPrevOps, divB.id)
+		tB.migratedPrevOps[rowB.id] = []migratedPrevOp{sampleOp}
+		expectErr("mig-missing-ref", compareMigratedPrevOps(tA, tB, mainToRef), "missing in refTree")
+		delete(tB.migratedPrevOps, rowB.id)
+		// op slice len mismatch
+		tB.migratedPrevOps[divB.id] = nil
+		expectErr("mig-op-len", compareMigratedPrevOps(tA, tB, mainToRef), "migratedPrevOps main=")
+		// each field mismatch in migratedPrevOp
+		for name, mut := range map[string]func(*migratedPrevOp){
+			"isPinned": func(op *migratedPrevOp) { op.isPinned = false },
+			"shiftX":   func(op *migratedPrevOp) { op.shiftX += 1 },
+			"shiftY":   func(op *migratedPrevOp) { op.shiftY += 1 },
+			"nextXF":   func(op *migratedPrevOp) { op.nextXF += 1 },
+			"scale":    func(op *migratedPrevOp) { op.scale += 0.5 },
+		} {
+			bad := sampleOp
+			mut(&bad)
+			tB.migratedPrevOps[divB.id] = []migratedPrevOp{bad}
+			expectErr("mig-field-"+name, compareMigratedPrevOps(tA, tB, mainToRef), "migratedPrevOps main=")
+		}
+		tA.migratedPrevOps = nil
+		tB.migratedPrevOps = nil
 	})
 }
 
@@ -3757,6 +4229,140 @@ func TestPinnedRowPrevBoundsMigrationUnwindAndOverflow(t *testing.T) {
 		if len(pipe.dirtyPinnedPrev) != 0 || row.pinnedRowCold().inDirtyPrev || len(tree.migratedPrevOps) != 0 {
 			t.Fatalf("clearPinnedFrameStateOnClose did not clear state: dirty=%d inDirty=%v ops=%d",
 				len(pipe.dirtyPinnedPrev), row.pinnedRowCold().inDirtyPrev, len(tree.migratedPrevOps))
+		}
+	})
+
+	t.Run("SameFrameParentAndChildIndependentMigrationChain", func(t *testing.T) {
+		t.Parallel()
+		srcRef := NewRef()
+		destScrollRef := NewRef()
+		srcCtrl := NewScrollController()
+		destCtrl := NewScrollController()
+		gkParent := NewGlobalKey()
+		gkChild := NewGlobalKey()
+		gkWrap := NewGlobalKey()
+		gkWrapChild := NewGlobalKey()
+		migrated := NewState(false)
+
+		pinStyle := NewStyle().Width(80).Height(40).Background(ColorSurface).Build()
+		midStyle := NewStyle().Width(180).Height(40).Background(ColorBackground).Build()
+
+		// Two independent same-frame parent+child migration pairs:
+		// 1) parent PinnedRow (gkParent) + its pinned left child (gkChild): parent migrates first,
+		//    then capturePinnedRowReorderedPrevOps chains child onto t.migratedPrevOps[parent.id].
+		// 2) parent wrapper Div inside pinned left zone (gkWrap) + its inner child (gkWrapChild):
+		//    parent migrates to destA first, then child independently migrates to destB and walks
+		//    through parent hitting t.migratedPrevOps[cur.id] directly inside captureMigratedPrevOps.
+		root := Func(func(cx *Cx) Element {
+			mig := migrated.Get(cx)
+			childLeaf := Div().ID("mig-ch-leaf").GlobalKey(gkChild).Style(pinStyle)
+			wrapLeaf := Div().ID("mig-wrap-leaf").GlobalKey(gkWrapChild).Style(NewStyle().Width(30).Height(20).Build())
+			if !mig {
+				wrapParent := Div().ID("mig-wrap-parent").GlobalKey(gkWrap).Style(pinStyle).Child(wrapLeaf)
+				parentRow := PinnedRow(
+					PinnedRowSpec{ScrollSource: srcRef, StartCount: 2, EndCount: 1, PinSurface: ColorSurface},
+					childLeaf,
+					wrapParent,
+					Div().ID("cm0").Style(midStyle),
+					Div().ID("cm1").Style(midStyle),
+					Div().ID("cr").Style(pinStyle),
+				).ID("mig-parent-row").GlobalKey(gkParent).Style(NewStyle().Width(600).Height(40).Build())
+				return Column(
+					Div().ID("dest-parent").Style(NewStyle().Width(360).Height(50).Build()),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: destCtrl,
+						Child:      Div().ID("dest-child-slot").Style(NewStyle().Width(600).Height(50).Build()),
+					}).ID("dest-sv").Ref(destScrollRef).Style(NewStyle().Width(360).Height(50).Build()),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: srcCtrl,
+						Child:      parentRow,
+					}).ID("src-sv").Ref(srcRef).Style(NewStyle().Width(360).Height(60).Build()),
+				).Style(NewStyle().Width(360).Height(180).Build())
+			}
+
+			// Migration frame: dest-parent appears BEFORE dest-sv so parent migrations run first.
+			migratedParentRow := PinnedRow(
+				PinnedRowSpec{ScrollSource: srcRef, StartCount: 2, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("ph-0").Style(pinStyle),
+				Div().ID("ph-1").Style(pinStyle),
+				Div().ID("cm0").Style(midStyle),
+				Div().ID("cm1").Style(midStyle),
+				Div().ID("cr").Style(pinStyle),
+			).ID("mig-parent-row").GlobalKey(gkParent).Style(NewStyle().Width(600).Height(40).Build())
+			migratedWrapParent := Div().ID("mig-wrap-parent").GlobalKey(gkWrap).Style(pinStyle)
+			return Column(
+				Row(migratedParentRow, migratedWrapParent).ID("dest-parent").Style(NewStyle().Width(360).Height(50).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: destCtrl,
+					Child:      Row(childLeaf, wrapLeaf).ID("dest-child-slot").Style(NewStyle().Width(600).Height(50).Build()),
+				}).ID("dest-sv").Ref(destScrollRef).Style(NewStyle().Width(360).Height(50).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: srcCtrl,
+					Child:      Div().ID("src-empty").Style(NewStyle().Width(600).Height(40).Build()),
+				}).ID("src-sv").Ref(srcRef).Style(NewStyle().Width(360).Height(60).Build()),
+			).Style(NewStyle().Width(360).Height(180).Build())
+		})
+
+		hc := newPinnedHeadless(t, root, 360, 180, 1.5)
+		tree := hc.win.pipeline.tree
+		hc.Run(func(any) {
+			srcCtrl.ScrollToX(tree.baseCx(), 110, ScrollOptions{})
+			destCtrl.ScrollToX(tree.baseCx(), 45, ScrollOptions{})
+		})
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "chain-mig-init")
+
+		parentRowNode := mustFindPinnedNode(t, tree, "mig-parent-row")
+		childLeafNode := mustFindPinnedNode(t, tree, "mig-ch-leaf")
+		wrapParentNode := mustFindPinnedNode(t, tree, "mig-wrap-parent")
+		wrapLeafNode := mustFindPinnedNode(t, tree, "mig-wrap-leaf")
+
+		wantParentPrev, okP := nodeWindowBounds(tree, parentRowNode)
+		wantChildPrev, okC := nodeWindowBounds(tree, childLeafNode)
+		wantWrapPrev, okW := nodeWindowBounds(tree, wrapParentNode)
+		wantWrapLeafPrev, okWL := nodeWindowBounds(tree, wrapLeafNode)
+		if !okP || !okC || !okW || !okWL {
+			t.Fatalf("missing initial window bounds: p=%v c=%v w=%v wl=%v", okP, okC, okW, okWL)
+		}
+
+		var gotParentPrev, gotChildPrev, gotWrapPrev, gotWrapLeafPrev Rect
+		var gotChildOpsLen, gotWrapLeafOpsLen int
+		checked := false
+		tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if checked || n != childLeafNode {
+				return
+			}
+			checked = true
+			gotParentPrev, _ = nodePrevWindowBounds(tree, parentRowNode)
+			gotChildPrev, _ = nodePrevWindowBounds(tree, childLeafNode)
+			gotWrapPrev, _ = nodePrevWindowBounds(tree, wrapParentNode)
+			gotWrapLeafPrev, _ = nodePrevWindowBounds(tree, wrapLeafNode)
+			gotChildOpsLen = len(tree.migratedPrevOps[childLeafNode.id])
+			gotWrapLeafOpsLen = len(tree.migratedPrevOps[wrapLeafNode.id])
+		}
+
+		hc.Run(func(any) { migrated.Set(true) })
+		hc.Frame()
+		tree.beforePaintNode = nil
+		assertPinnedVerifyOK(t, hc, "chain-mig-frame")
+
+		if !checked {
+			t.Fatal("expected migration frame beforePaintNode check to run")
+		}
+		if gotChildOpsLen < 2 || gotWrapLeafOpsLen < 2 {
+			t.Fatalf("expected chained migratedPrevOps (>=2 ops) for both migrated children, got child=%d wrapLeaf=%d",
+				gotChildOpsLen, gotWrapLeafOpsLen)
+		}
+		if !rectBitsEqual(gotParentPrev, wantParentPrev) ||
+			!rectBitsEqual(gotChildPrev, wantChildPrev) ||
+			!rectBitsEqual(gotWrapPrev, wantWrapPrev) ||
+			!rectBitsEqual(gotWrapLeafPrev, wantWrapLeafPrev) {
+			t.Fatalf("chained migration prevWindowBounds mismatch:\n  parent=%+v want %+v\n  child=%+v want %+v\n  wrap=%+v want %+v\n  wrapLeaf=%+v want %+v",
+				gotParentPrev, wantParentPrev, gotChildPrev, wantChildPrev, gotWrapPrev, wantWrapPrev, gotWrapLeafPrev, wantWrapLeafPrev)
 		}
 	})
 }

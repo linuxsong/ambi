@@ -844,7 +844,14 @@ func accumulatePinnedZoneSpan(n *RenderNode, has *bool, minX, maxX *float32) {
 		return
 	}
 	x0 := n.bounds.X
-	x1 := n.bounds.X + max(0, n.bounds.Width)
+	x1 := x0 + max(0, n.bounds.Width)
+	if !isFinite(x0) || !isFinite(n.bounds.Width) || !isFinite(x1) {
+		*has = true
+		nan := float32(math.NaN())
+		*minX = nan
+		*maxX = nan
+		return
+	}
 	if !*has {
 		*has = true
 		*minX = x0
@@ -1494,7 +1501,7 @@ func projectRectToScrollLocalX(r Rect, nextXF, outerBaseXFX, scale float32) Rect
 func computePinnedRowMetricsFromState(
 	geom pinnedRowGeom,
 	rowCB, rowPadBox, srcPadBox Rect,
-	shiftX, scale, baseXFX float32,
+	snapX, scale, baseXFX float32,
 ) pinnedRowMetrics {
 	s := normalizeScale(scale)
 	hasLeft, lMin, lMax, _ := geom.physicalLeft()
@@ -1511,14 +1518,14 @@ func computePinnedRowMetricsFromState(
 		leftUpper = min(rowMaxX, rMin)
 		rightLower = max(rowMinX, lMax)
 	}
-	visLeft64 := float64(srcPadBox.X) + float64(shiftX)
+	visLeft64 := float64(srcPadBox.X) + float64(snapX)/float64(s)
 	visRight64 := visLeft64 + float64(srcPadBox.Width)
 	visLeft := float32(visLeft64)
 	visRight := float32(visRight64)
 
 	nextXFL := baseXFX
 	if hasLeft {
-		rawPhys := min(max((visLeft64-float64(lMin))*float64(s), 0), float64(physHiLeft))
+		rawPhys := min(max((float64(srcPadBox.X)-float64(lMin))*float64(s)+float64(snapX), 0), float64(physHiLeft))
 		nextXFL = quantizePinnedLeft(baseXFX, rawPhys)
 		for nextXFL > baseXFX && (pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, nextXFL) || lMax+(nextXFL-baseXFX)/s > leftUpper) {
 			nextXFL = backoffPinnedLeft(lMax, s, baseXFX, nextXFL)
@@ -1526,7 +1533,7 @@ func computePinnedRowMetricsFromState(
 	}
 	nextXFR := baseXFX
 	if hasRight {
-		rawPhys := max(min((visRight64-float64(rMax))*float64(s), 0), float64(physLoRight))
+		rawPhys := max(min((float64(srcPadBox.X)+float64(srcPadBox.Width)-float64(rMax))*float64(s)+float64(snapX), 0), float64(physLoRight))
 		nextXFR = quantizePinnedRight(baseXFX, rawPhys)
 		for nextXFR < baseXFX && (pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, nextXFR) || rMin+(nextXFR-baseXFX)/s < rightLower) {
 			nextXFR = backoffPinnedRight(rMin, s, baseXFX, nextXFR)
@@ -1573,11 +1580,6 @@ func computePinnedRowMetricsFromState(
 	}
 }
 
-type pinnedBaseAncEntry struct {
-	node  *RenderNode
-	child *RenderNode
-}
-
 // pinnedRowBaseTransformX replays same-layer ancestor scroll and outer
 // PinnedRow scene transforms top-down, matching Paint's sc.Transform().X bit-for-bit.
 func pinnedRowBaseTransformX(tree *treeStore, row *RenderNode, scale float32) float32 {
@@ -1588,40 +1590,30 @@ func pinnedRowBaseTransformXWithOverride(tree *treeStore, row *RenderNode, scale
 	if tree == nil || row == nil {
 		return 0
 	}
-	s := normalizeScale(scale)
-	var inline [4]pinnedBaseAncEntry
-	ancs := inline[:0]
-	for child, anc := row, row.parentPtr; anc != nil; child, anc = anc, anc.parentPtr {
-		if anc.isOverlayHost() {
-			break
-		}
-		if anc.flags&flagScrollable != 0 {
-			if sc := anc.scrollCold(); sc != nil {
-				snapX := pinnedScrollSnapX(anc, sc, s, overrideSrcID, overrideOffsetX)
-				if snapX != 0 {
-					ancs = append(ancs, pinnedBaseAncEntry{node: anc, child: child})
-				}
-			}
-			continue
-		}
-		if isPinnedRowActive(anc) {
-			ancs = append(ancs, pinnedBaseAncEntry{node: anc, child: child})
-		}
+	return pinnedRowAncTransformX(tree, row.parentPtr, row, normalizeScale(scale), overrideSrcID, overrideOffsetX)
+}
+
+func pinnedRowAncTransformX(tree *treeStore, anc, child *RenderNode, s float32, overrideSrcID NodeID, overrideOffsetX float32) float32 {
+	if anc == nil || anc.isOverlayHost() {
+		return 0
 	}
-	var xfX float32
-	for _, entry := range slices.Backward(ancs) {
-		if entry.node.flags&flagScrollable != 0 {
-			xfX -= pinnedScrollSnapX(entry.node, entry.node.scrollCold(), s, overrideSrcID, overrideOffsetX)
-			continue
+	xfX := pinnedRowAncTransformX(tree, anc.parentPtr, anc, s, overrideSrcID, overrideOffsetX)
+	if anc.flags&flagScrollable != 0 {
+		if snapX := pinnedScrollSnapX(anc, anc.scrollCold(), s, overrideSrcID, overrideOffsetX); snapX != 0 {
+			return xfX - snapX
 		}
-		zone := pinnedChildZone(entry.node, entry.child)
-		if zone == pinnedZoneCenter {
-			continue
-		}
-		outerM := computePinnedRowMetricsWithBaseX(tree, entry.node, s, xfX)
-		if outerM.active {
-			xfX = outerM.zoneNextXF(zone)
-		}
+		return xfX
+	}
+	if !isPinnedRowActive(anc) {
+		return xfX
+	}
+	zone := pinnedChildZone(anc, child)
+	if zone == pinnedZoneCenter {
+		return xfX
+	}
+	outerM := computePinnedRowMetricsWithBaseX(tree, anc, s, xfX)
+	if outerM.active {
+		return outerM.zoneNextXF(zone)
 	}
 	return xfX
 }
@@ -1651,8 +1643,8 @@ func computePinnedRowMetricsWithBaseX(tree *treeStore, row *RenderNode, scale, b
 		return pinnedRowMetrics{}
 	}
 	s := normalizeScale(scale)
-	shiftX := sc.presentedScrollShift(s).X
-	return computePinnedRowMetricsFromState(pr.geom, rowContentBox(row), nodePaddingBox(row), nodePaddingBox(src), shiftX, s, baseXFX)
+	snapX, _ := sc.snappedPhysicalShift(s)
+	return computePinnedRowMetricsFromState(pr.geom, rowContentBox(row), nodePaddingBox(row), nodePaddingBox(src), snapX, s, baseXFX)
 }
 
 func computePinnedRowMetrics(tree *treeStore, row *RenderNode, scale float32) pinnedRowMetrics {
@@ -1724,8 +1716,7 @@ func prevPinnedBaseTransformX(tree *treeStore, row *RenderNode, pp *pinnedPrevPr
 			continue
 		}
 		if sc := anc.scrollCold(); sc != nil && sc.hasPrevOffset {
-			ancScale := normalizeScale(sc.prevScale)
-			xfX -= float32(math.Round(float64(sc.prevOffset.X) * float64(ancScale)))
+			xfX -= sc.snappedPrevPhysicalShiftX()
 		}
 	}
 	return xfX
@@ -1743,8 +1734,8 @@ func computePrevPinnedMetricsWithBaseX(tree *treeStore, pp *pinnedPrevProjection
 	if sc == nil || !sc.hasPrevOffset {
 		return pinnedRowMetrics{}
 	}
-	prevShiftX := sc.presentedPrevScrollShift().X
-	return computePinnedRowMetricsFromState(pp.geom, pp.rowCB, pp.rowCB, pp.srcPadBox, prevShiftX, pp.scale, baseXFX)
+	prevSnapX := sc.snappedPrevPhysicalShiftX()
+	return computePinnedRowMetricsFromState(pp.geom, pp.rowCB, pp.rowCB, pp.srcPadBox, prevSnapX, pp.scale, baseXFX)
 }
 
 func pinnedChildZoneForPrev(row *RenderNode, geom pinnedRowGeom, child *RenderNode) pinnedRowZone {
@@ -2098,34 +2089,7 @@ func resolvePinnedBackdropColor(row *RenderNode, rowTheme, layerTheme *Theme) Re
 }
 
 func resolvePinnedInheritedSurface(row *RenderNode, layerTheme *Theme) ResolvedColor {
-	var ancBuf [16]*RenderNode
-	ancs := ancBuf[:0]
-	for cur := row; cur != nil; cur = cur.parentPtr {
-		if cur.isOverlayHost() {
-			break
-		}
-		ancs = append(ancs, cur)
-	}
-	acc := layerTheme.Background.Resolve(layerTheme)
-	curTheme := layerTheme
-	for _, a := range slices.Backward(ancs) {
-		if ov := a.themeOverride(); ov != nil {
-			curTheme = ov
-		}
-		rs, _ := a.effectiveResolvedStyle()
-		if rs == nil {
-			continue
-		}
-		elev := resolveElevation(rs, curTheme)
-		if elev.bg.A <= 0 {
-			continue
-		}
-		if elev.bg.A >= 1 || acc.A <= 0 {
-			acc = elev.bg
-		} else {
-			acc = blendColorOver(elev.bg, acc)
-		}
-	}
+	acc, _ := resolvePinnedInheritedSurfaceWalk(row, layerTheme)
 	if acc.A < 1 {
 		acc = blendColorOver(acc, elevationBaseSurface(layerTheme))
 	}
@@ -2134,6 +2098,28 @@ func resolvePinnedInheritedSurface(row *RenderNode, layerTheme *Theme) ResolvedC
 	}
 	acc.A = 1
 	return acc
+}
+
+func resolvePinnedInheritedSurfaceWalk(node *RenderNode, layerTheme *Theme) (ResolvedColor, *Theme) {
+	if node == nil || node.isOverlayHost() {
+		return layerTheme.Background.Resolve(layerTheme), layerTheme
+	}
+	acc, curTheme := resolvePinnedInheritedSurfaceWalk(node.parentPtr, layerTheme)
+	if ov := node.themeOverride(); ov != nil {
+		curTheme = ov
+	}
+	rs, _ := node.effectiveResolvedStyle()
+	if rs == nil {
+		return acc, curTheme
+	}
+	elev := resolveElevation(rs, curTheme)
+	if elev.bg.A <= 0 {
+		return acc, curTheme
+	}
+	if elev.bg.A >= 1 || acc.A <= 0 {
+		return elev.bg, curTheme
+	}
+	return blendColorOver(elev.bg, acc), curTheme
 }
 
 func findSingleVisibleConcreteBox(n *RenderNode, th *Theme, count *int, found **RenderNode, foundTheme **Theme) {
@@ -2536,15 +2522,14 @@ func evalPinnedRevealSpan(
 ) (screenStart, screenEnd float32) {
 	s := normalizeScale(scale)
 	snapX := float32(math.Round(float64(offsetX) * float64(s)))
-	shiftX := snapX / s
 	if rule.zone == pinnedZoneCenter {
-		s0 := targetRect.X - shiftX
+		s0 := targetRect.X - snapX/s
 		return s0, s0 + targetRect.Width
 	}
 	baseXFX := pinnedRowBaseTransformXWithOverride(tree, rule.row, s, src.id, offsetX)
-	m := computePinnedRowMetricsFromState(rule.row.pinnedRowCold().geom, rowCB, rowPadBox, srcPadBox, shiftX, s, baseXFX)
+	m := computePinnedRowMetricsFromState(rule.row.pinnedRowCold().geom, rowCB, rowPadBox, srcPadBox, snapX, s, baseXFX)
 	if !m.active || m.zoneNextXF(rule.zone) == m.baseXFX {
-		s0 := targetRect.X - shiftX
+		s0 := targetRect.X - snapX/s
 		return s0, s0 + targetRect.Width
 	}
 	outerBaseXFX := pinnedRowBaseTransformX(tree, src, s)

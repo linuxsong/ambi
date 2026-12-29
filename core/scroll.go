@@ -560,6 +560,14 @@ func (sc *scrollCold) snappedPhysicalShift(scale float32) (float32, float32) {
 	return sx, sy
 }
 
+func (sc *scrollCold) snappedPrevPhysicalShiftX() float32 {
+	if sc == nil || !sc.hasPrevOffset {
+		return 0
+	}
+	s := normalizeScale(sc.prevScale)
+	return float32(math.Round(float64(sc.prevOffset.X) * float64(s)))
+}
+
 func (n *RenderNode) scrollCold() *scrollCold {
 	if n == nil || n.cold == nil {
 		return nil

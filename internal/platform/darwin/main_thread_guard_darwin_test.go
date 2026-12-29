@@ -766,7 +766,7 @@ func (g *mainGuard) walk(node ast.Node, mode entryMode, locals map[*types.Var][]
 			// Scan nested FuncLits independently at modeNone so nested main-thread
 			// entries (e.g. inside OpenFiles callbacks or go foo(func(){ onMain(...) }))
 			// are never skipped.
-			g.enterLit(x, modeNone, locals, syncMeta{}, nil)
+			g.enterLit(x, modeNone, locals, meta, nil)
 			return false
 		case *ast.DeferStmt:
 			g.walkCall(x.Call, mode, locals, meta, chain)
@@ -857,7 +857,7 @@ func (g *mainGuard) walkCall(call *ast.CallExpr, mode entryMode, locals map[*typ
 	}
 	if mode == modeNone {
 		if lit, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
-			g.enterLit(lit, modeNone, locals, syncMeta{}, nil)
+			g.enterLit(lit, modeNone, locals, meta, nil)
 		}
 		return
 	}
@@ -876,6 +876,15 @@ func (g *mainGuard) enterLit(lit *ast.FuncLit, mode entryMode, locals map[*types
 	litMeta := g.collectTopLevelDrained(lit.Body)
 	if mode == modeSyncPost {
 		litMeta = mergeSyncMeta(parentMeta, litMeta)
+	} else if len(parentMeta.guiVars) > 0 {
+		// Always inherit parent guiVars across closures while keeping drained
+		// scoped strictly to the owning block unless mode == modeSyncPost.
+		guiVars := maps.Clone(litMeta.guiVars)
+		if guiVars == nil {
+			guiVars = map[*types.Var]bool{}
+		}
+		maps.Copy(guiVars, parentMeta.guiVars)
+		litMeta.guiVars = guiVars
 	}
 	g.walk(lit.Body, mode, g.collectLocalFns(lit.Body, locals), litMeta, chain)
 }
@@ -1014,7 +1023,7 @@ func (g *mainGuard) isLocalAtomicBoolAddr(expr ast.Expr) bool {
 func (g *mainGuard) enqueueMayHitMain(expr ast.Expr, locals map[*types.Var][]localFn, meta syncMeta, seen map[*ast.BlockStmt]bool) bool {
 	switch x := unwrapParens(expr).(type) {
 	case *ast.FuncLit:
-		return g.enqueueBodyHitsMain(x.Body, meta, seen)
+		return g.enqueueBodyHitsMain(x.Body, locals, meta, seen)
 	case *ast.SelectorExpr:
 		var fn *types.Func
 		var recv types.Type
@@ -1028,26 +1037,26 @@ func (g *mainGuard) enqueueMayHitMain(expr ast.Expr, locals map[*types.Var][]loc
 			return true
 		}
 		if decl := g.funcDecls[fn]; decl != nil {
-			return g.enqueueBodyHitsMain(decl.Body, syncMeta{}, seen)
+			return g.enqueueBodyHitsMain(decl.Body, nil, syncMeta{}, seen)
 		}
 		return false
 	case *ast.Ident:
 		if fn, ok := g.info.Uses[x].(*types.Func); ok {
 			if decl := g.funcDecls[fn]; decl != nil {
-				return g.enqueueBodyHitsMain(decl.Body, syncMeta{}, seen)
+				return g.enqueueBodyHitsMain(decl.Body, nil, syncMeta{}, seen)
 			}
 			return false
 		}
 		if v := g.varObj(x); v != nil {
 			for _, lf := range locals[v] {
-				if lf.lit != nil && g.enqueueBodyHitsMain(lf.lit.Body, meta, seen) {
+				if lf.lit != nil && g.enqueueBodyHitsMain(lf.lit.Body, locals, meta, seen) {
 					return true
 				}
 				if g.isMainPostFunc(lf.fn, lf.recvType) {
 					return true
 				}
 				if lf.fn != nil {
-					if decl := g.funcDecls[lf.fn]; decl != nil && g.enqueueBodyHitsMain(decl.Body, syncMeta{}, seen) {
+					if decl := g.funcDecls[lf.fn]; decl != nil && g.enqueueBodyHitsMain(decl.Body, nil, syncMeta{}, seen) {
 						return true
 					}
 				}
@@ -1061,11 +1070,12 @@ func (g *mainGuard) isMainPostFunc(fn *types.Func, recv types.Type) bool {
 	return fn != nil && (fn == g.syms.postMethod || g.isPlatformMethod(recv, fn, "Post"))
 }
 
-func (g *mainGuard) enqueueBodyHitsMain(body *ast.BlockStmt, parentMeta syncMeta, seen map[*ast.BlockStmt]bool) bool {
+func (g *mainGuard) enqueueBodyHitsMain(body *ast.BlockStmt, locals map[*types.Var][]localFn, parentMeta syncMeta, seen map[*ast.BlockStmt]bool) bool {
 	if body == nil || seen[body] {
 		return false
 	}
 	seen[body] = true
+	bodyLocals := g.collectLocalFns(body, locals)
 	meta := mergeSyncMeta(parentMeta, g.collectTopLevelDrained(body))
 	hit := false
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -1081,6 +1091,10 @@ func (g *mainGuard) enqueueBodyHitsMain(body *ast.BlockStmt, parentMeta syncMeta
 		case *ast.CallExpr:
 			spec, ok := g.matchEntry(x)
 			if !ok {
+				if g.enqueueMayHitMain(x.Fun, bodyLocals, meta, seen) {
+					hit = true
+					return false
+				}
 				return true
 			}
 			if !spec.isPost {
@@ -1107,7 +1121,7 @@ func (g *mainGuard) isSyncPostEligible(mode entryMode, recv ast.Expr, meta syncM
 		return false
 	}
 	v := g.varObj(unwrapParens(recv))
-	return g.isLocalVar(v) && v != g.syms.guiVar && !meta.guiVars[v] && meta.drained[v]
+	return g.isLocalVar(v) && !g.isGUIVar(v) && !meta.guiVars[v] && meta.drained[v]
 }
 
 func (g *mainGuard) detachedCallbackArg(call *ast.CallExpr) (int, bool) {
@@ -1558,10 +1572,19 @@ func mustQueueVal(t *testing.T) func() {
 }
 
 func TestTopLevelIIFEAndChannelSend(t *testing.T) {
-	func() { onMain(t, func() { t.Fatal("toplevel-iife-bad") }) }() // want: guarded tb-abort
-	defer func() { onMain(t, func() { t.Fatal("toplevel-defer-bad") }) }() // want: guarded tb-abort
+	func() {
+		t.Fatal("toplevel-iife-outer-ok")
+		onMain(t, func() { t.Fatal("toplevel-iife-bad") }) // want: guarded tb-abort
+	}()
+	defer func() {
+		t.Fatal("toplevel-defer-outer-ok")
+		onMain(t, func() { t.Fatal("toplevel-defer-bad") }) // want: guarded tb-abort
+	}()
 	ch := make(chan func(), 1)
-	ch <- func() { onMain(t, func() { t.Fatal("plain-chan-bad") }) } // want: guarded tb-abort
+	ch <- func() {
+		t.Fatal("plain-chan-outer-ok")
+		onMain(t, func() { t.Fatal("plain-chan-bad") }) // want: guarded tb-abort
+	}
 	nonGUIMainQueue <- func() {
 		a := &app{}
 		a.Post(func() { mainFail("bare-queue-nested-post") }) // want: bare mainfail
@@ -1643,6 +1666,8 @@ import (
 type enqMethodHelper struct{}
 func (enqMethodHelper) send(w func()) { gui.Post(w) }
 
+func routeMain(w func()) { gui.Post(w) }
+
 func TestModes(t *testing.T, p platform.Platform) {
 	var dead atomic.Bool
 	var timeoutDead atomic.Bool
@@ -1682,6 +1707,13 @@ func TestModes(t *testing.T, p platform.Platform) {
 	var enq enqMethodHelper
 	dispatchMain(t, &dead, enq.send, 0, false, "iso-method-helper", func() {
 		t.Fatal("iso-method-helper-bad") // want: guarded tb-abort
+	})
+	dispatchMain(t, &dead, func(w func()) { routeMain(w) }, 0, false, "iso-route-helper", func() {
+		t.Fatal("iso-route-helper-bad") // want: guarded tb-abort
+	})
+	send := func(w func()) { gui.Post(w) }
+	dispatchMain(t, &dead, func(w func()) { send(w) }, 0, false, "iso-local-send", func() {
+		t.Fatal("iso-local-send-bad") // want: guarded tb-abort
 	})
 	dispatchMain(t, &mainPumpDead, func(func()) {}, 0, false, "live", func() {
 		mainFail("ok")
@@ -1726,6 +1758,15 @@ func TestModes(t *testing.T, p platform.Platform) {
 	alias := gui
 	alias.Post(func() { t.Fatal("alias-gui-bad") }) // want: bare tb-abort
 	alias.drainPosted()
+	t.Run("gui-alias-sub", func(t *testing.T) {
+		alias.Post(func() { t.Fatal("sub-alias-gui-bad") }) // want: bare tb-abort
+		onMain(t, func() {})
+		alias.drainPosted()
+	})
+	func() {
+		alias.Post(func() { t.Fatal("iife-alias-gui-bad") }) // want: bare tb-abort
+		alias.drainPosted()
+	}()
 
 	var varAlias = gui
 	varAlias.Post(func() { t.Fatal("var-alias-gui-bad") }) // want: bare tb-abort

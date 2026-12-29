@@ -254,8 +254,7 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 
 func (p *framePipeline) recordZeroOpacityChildrenOccluders(n *RenderNode, borderW, radii [4]float32, scale float32) {
 	prevPhys := p.paintPhys
-	childPhys := prevPhys.stepClip(n)
-	childPhys, okScroll := childPhys.stepScroll(n)
+	childPhys, okScroll := prevPhys.stepScroll(n)
 	if !okScroll {
 		return
 	}

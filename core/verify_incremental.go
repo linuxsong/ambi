@@ -1424,8 +1424,7 @@ func delayWakeRecEqual(a, b delayWakeRec) bool {
 	return a.reconcileAt.Equal(b.reconcileAt) &&
 		a.paintAt.Equal(b.paintAt) &&
 		a.canvasAt.Equal(b.canvasAt) &&
-		a.transitionAt.Equal(b.transitionAt) &&
-		a.scaleCooldownAt.Equal(b.scaleCooldownAt)
+		a.transitionAt.Equal(b.transitionAt)
 }
 
 func cloneNodeIDSet(src map[NodeID]struct{}, idMap map[NodeID]NodeID) map[NodeID]struct{} {
@@ -2753,7 +2752,7 @@ func comparePresentedStyleState(mainP, refP *presentedStyleState, mainToRef map[
 }
 
 func animChannelEqual(a, b animChannel) bool {
-	return a.active == b.active &&
+	return a.phase == b.phase &&
 		a.dims == b.dims &&
 		a.dur == b.dur &&
 		a.ease == b.ease &&
@@ -2780,7 +2779,6 @@ func compareNodeAnimCold(path string, mn, rn *RenderNode) error {
 	}
 	if ma.styleAllMotionVer != ra.styleAllMotionVer ||
 		ma.styleMovementVer != ra.styleMovementVer ||
-		!ma.scaleCooldownEnd.Equal(ra.scaleCooldownEnd) ||
 		ma.hasTarget != ra.hasTarget ||
 		ma.targetHasRawText != ra.targetHasRawText ||
 		ma.targetRawText != ra.targetRawText ||

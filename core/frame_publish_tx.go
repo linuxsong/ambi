@@ -227,7 +227,6 @@ type animTxEntry struct {
 	nextAnim    nodeAnimCold
 	moving      bool
 	delayAt     time.Time
-	cooldownEnd time.Time
 	clearAnim   bool
 }
 

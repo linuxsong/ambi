@@ -525,7 +525,7 @@ func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) 
 	pt := winPt
 	for i, cur := range slices.Backward(chain) {
 		var ok bool
-		phys, _, ok = phys.stepNode(cur, nodeHasPresentedScaleLayer(cur))
+		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
 		if !ok {
 			return Point{}, false
 		}
@@ -546,7 +546,6 @@ func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) 
 			}
 		}
 		if i > 0 {
-			phys = phys.stepClip(cur)
 			phys, ok = phys.stepScroll(cur)
 			if !ok {
 				return Point{}, false
@@ -789,7 +788,6 @@ func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func
 		if i == 0 {
 			continue
 		}
-		phys = phys.stepClip(cur)
 		phys, ok = phys.stepScroll(cur)
 		if !ok {
 			return Rect{}, false
@@ -826,7 +824,7 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32, want
 }
 
 func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
-	return computeScrollbarGeometryWith(n, rs, scale, active, nodeHasPresentedScaleLayer)
+	return computeScrollbarGeometryWith(n, rs, scale, active, nodeHasLiveMovingScale)
 }
 
 func computeScrollbarGeometryWith(

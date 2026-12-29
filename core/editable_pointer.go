@@ -581,7 +581,7 @@ func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClip
 	}
 	var chainBuf [nodeChainStackCap]*RenderNode
 	if chain, has25D := appendSameLayerChain(chainBuf[:0], n); has25D {
-		clip, okClip := computeNodeLocalClip25D(chain, normalizeScale(t.presentedScale), nodeHasPresentedScaleLayer)
+		clip, okClip := computeNodeLocalClip25D(chain, normalizeScale(t.presentedScale), nodeHasLiveMovingScale)
 		if !okClip {
 			return Rect{}, false, false, false
 		}

@@ -104,16 +104,16 @@ func TestDelaySyncAll5HooksDE1BAndWindowHideShow(t *testing.T) {
 			t.Fatalf("during delay expected initial values (0, 0), got (%v, %v)", recVal, cvsVal)
 		}
 
-		// Trigger transition + scaleCooldown delay slots.
+		// Trigger transition delay slot.
 		transTrigger.Set(true)
 		scaleTrigger.Set(true)
 		hc.Frame()
 		assertVerifyClean(t, hc)
 		if hc.Animating() {
-			t.Fatal("all 5 slots still in delay must report Animating() == false")
+			t.Fatal("all 4 slots still in delay must report Animating() == false")
 		}
 		if !hasDedicatedDelayTimer(hc.win) {
-			t.Fatal("expected dedicated AnimDelayWake timer armed for all 5 slots")
+			t.Fatal("expected dedicated AnimDelayWake timer armed for all 4 slots")
 		}
 
 		// Advance past reconcile delay (60ms) into active interpolation (t=110ms): recVal ~ 50.
@@ -129,24 +129,17 @@ func TestDelaySyncAll5HooksDE1BAndWindowHideShow(t *testing.T) {
 			t.Fatalf("cvsVal at t=110ms = %v, want mid-interpolation", cvsVal)
 		}
 
-		// Advance to settle transitions (t=260ms): scale cooldown (160ms) is still in delaySlotScaleCooldown!
+		// Advance to settle transitions (t=260ms): no scale cooldown timer remains; all slots are cleared.
 		hc.Advance(150 * time.Millisecond)
 		assertVerifyClean(t, hc)
 		if hc.Animating() {
-			t.Fatal("during scale cooldown only (no moving channels), Animating() must be false")
+			t.Fatal("once all transitions settle, Animating() must be false")
 		}
-		if !hasDedicatedDelayTimer(hc.win) {
-			t.Fatal("expected dedicated delay timer armed for delaySlotScaleCooldown")
+		if hasDedicatedDelayTimer(hc.win) {
+			t.Fatal("expected dedicated delay timer cleared immediately once all transitions settle")
 		}
 		if settledCount != 1 {
 			t.Fatalf("OnSettled count = %d, want 1", settledCount)
-		}
-
-		// Advance past scale cooldown (160ms) -> all delay wakes cleared.
-		hc.Advance(200 * time.Millisecond)
-		assertVerifyClean(t, hc)
-		if hasDedicatedDelayTimer(hc.win) {
-			t.Fatal("expected dedicated delay timer cleared after all slots expired")
 		}
 	})
 

@@ -78,7 +78,7 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *R
 	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
 		return nil
 	}
-	nextPhys, _, ok := phys.stepNode(n, nodeHasPresentedScaleLayer(n))
+	nextPhys, _, ok := phys.stepNode(n, nodeHasLiveMovingScale(n))
 	if !ok {
 		return nil
 	}
@@ -89,8 +89,7 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *R
 		}
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
-		childPhys := nextPhys.stepClip(n)
-		childPhys, ok = childPhys.stepScroll(n)
+		childPhys, ok := nextPhys.stepScroll(n)
 		if ok {
 			childPt := pt
 			if n.flags&flagScrollable != 0 {

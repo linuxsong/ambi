@@ -165,7 +165,7 @@ func (a *Animated[T]) evalKeyframesAt(now time.Time, th *Theme) (val T, vel vec4
 	if a.loop {
 		elapsed = now.Sub(a.ch.start) % a.totalDur
 	} else {
-		if !a.ch.active || !now.Before(a.ch.end) {
+		if a.ch.phase == animSettled || !now.Before(a.ch.end) {
 			return a.targetRaw, vec4{}, animSettled, time.Time{}
 		}
 		elapsed = now.Sub(a.ch.start)
@@ -203,7 +203,7 @@ func (a *Animated[T]) evalAt(now time.Time, mode platform.MotionMode, epoch moti
 	if a.loop || len(a.keysRaw) >= 2 {
 		return a.evalKeyframesAt(now, th)
 	}
-	if !a.ch.active {
+	if a.ch.phase == animSettled {
 		return a.targetRaw, vec4{}, animSettled, time.Time{}
 	}
 	ch := a.ch
@@ -519,7 +519,7 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 
 	// Sole same-target fast path: preserve zero-value Animated[Color] hit and
 	// never resurrect a channel settled across a motion-epoch bump.
-	keyframesInFlight := len(a.keysRaw) >= 2 && a.ch.active && now.Before(a.ch.end) && a.startEpoch == curEpoch && motionModeAllowsAxis(mode, axis)
+	keyframesInFlight := len(a.keysRaw) >= 2 && a.ch.phase != animSettled && now.Before(a.ch.end) && a.startEpoch == curEpoch && motionModeAllowsAxis(mode, axis)
 	if !a.loop && !a.suppressedLoop && !keyframesInFlight && a.targetRaw == target {
 		a.axis = axis
 		if a.startEpoch != curEpoch || len(a.keysRaw) > 0 {
@@ -618,12 +618,16 @@ func (a *Animated[T]) Keyframes(cx *Cx, t Timing, values ...T) *Animated[T] {
 	a.totalDur = dur
 	startAt := now.Add(delay)
 	endAt := startAt.Add(dur)
+	initPhase := animMoving
+	if delay > 0 {
+		initPhase = animDelayed
+	}
 	a.ch = animChannel{
-		start:  startAt,
-		end:    endAt,
-		dur:    dur,
-		ease:   normEase,
-		active: true,
+		start: startAt,
+		end:   endAt,
+		dur:   dur,
+		ease:  normEase,
+		phase: initPhase,
 	}
 	a.armSettlePending(cx, endAt, false, isColor)
 	a.notifyDeclarativeChanged(app)
@@ -733,7 +737,7 @@ func (a *Animated[T]) matchesRunningLoop(curEpoch uint64, ease Easing, delay tim
 func (a *Animated[T]) matchesStationaryLoop(curEpoch uint64, first T, suppressed bool) bool {
 	return !a.loop && a.suppressedLoop == suppressed && a.axis == motionAxisMovement &&
 		a.startEpoch == curEpoch && a.targetRaw == first && len(a.keysRaw) == 0 &&
-		!a.ch.active && a.settle == settleNone
+		a.ch.phase == animSettled && a.settle == settleNone
 }
 
 // OnSettled registers or replaces the completion callback for the most recent

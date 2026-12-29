@@ -6,30 +6,22 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-const scaleLayerCooldown = 160 * time.Millisecond
-
-// paintScaleCooldownEnd returns the active scale-layer cooldown deadline for n.
-func (p *framePipeline) paintScaleCooldownEnd(n *RenderNode) time.Time {
-	if n == nil {
-		return time.Time{}
-	}
-	if p != nil && p.styleTx.active {
-		if idx, ok := p.styleTx.animIndex[n.id]; ok {
-			e := &p.styleTx.animEntries[idx]
-			if e.clearAnim || !e.hasNextAnim {
-				return time.Time{}
-			}
-			return e.nextAnim.scaleCooldownEnd
-		}
-	}
-	if n.cold != nil && n.cold.anim != nil {
-		return n.cold.anim.scaleCooldownEnd
-	}
-	return time.Time{}
+// nodeHasLiveMovingScale reports whether n's committed scale transition channel
+// is actively moving on the presented frame (sole SSOT for HitTest/Unmap/Scrollbar/Editable).
+func nodeHasLiveMovingScale(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChScale].phase == animMoving
 }
 
+// paintWantScaleLayer reports whether n wants a moving-scale composite layer
+// during the current frame (reading staged styleTx state before PONR commit).
 func (p *framePipeline) paintWantScaleLayer(n *RenderNode) bool {
-	return p.paintScaleCooldownEnd(n).After(p.now)
+	if n != nil && p != nil && p.styleTx.active {
+		if idx, ok := p.styleTx.animIndex[n.id]; ok {
+			e := &p.styleTx.animEntries[idx]
+			return !e.clearAnim && e.hasNextAnim && e.nextAnim.channels[animChScale].phase == animMoving
+		}
+	}
+	return nodeHasLiveMovingScale(n)
 }
 
 // --- 6-Channel Style Transition Engine ---
@@ -139,27 +131,27 @@ func stepStyleTransitionChannel(
 	allowed := motionModeAllowsAxis(mode, axis)
 	toVec := channelTargetVec(nextTargets, k)
 
-	if ch.active && (!verMatch || !allowed) {
+	if ch.phase != animSettled && (!verMatch || !allowed) {
 		snappedFrom := ch.to
 		*ch = animChannel{}
 		if !allowed || dur <= 0 || snappedFrom == toVec {
 			return vec4{}, animSettled, time.Time{}
 		}
 		ch.startTo(snappedFrom, toVec, vec4{}, dims, now, dur, delay, ease)
-	} else if ch.active && ch.to != toVec {
+	} else if ch.phase != animSettled && ch.to != toVec {
 		if dur <= 0 || !allowed {
 			*ch = animChannel{}
 		} else {
 			curVal, curVel, _ := ch.sample(now)
 			ch.startTo(curVal, toVec, curVel, dims, now, dur, delay, ease)
 		}
-	} else if !ch.active && hasOld && dur > 0 && allowed {
+	} else if ch.phase == animSettled && hasOld && dur > 0 && allowed {
 		fromVec := channelTargetVec(oldTargets, k)
 		if fromVec != toVec {
 			ch.startTo(fromVec, toVec, vec4{}, dims, now, dur, delay, ease)
 		}
 	}
-	if !ch.active {
+	if ch.phase == animSettled {
 		return vec4{}, animSettled, time.Time{}
 	}
 	val, _, ph := ch.sample(now)
@@ -167,6 +159,7 @@ func stepStyleTransitionChannel(
 		*ch = animChannel{}
 		return vec4{}, animSettled, time.Time{}
 	}
+	ch.phase = ph
 	return val, ph, ch.start
 }
 
@@ -281,9 +274,6 @@ func (p *framePipeline) applyStyleTransitions(
 		anyActive = true
 		if ph == animMoving {
 			anyMoving = true
-			if k == animChScale {
-				nextAnim.scaleCooldownEnd = now.Add(scaleLayerCooldown)
-			}
 		} else {
 			earliestDelay = minNonZeroTime(earliestDelay, startAt)
 		}
@@ -294,15 +284,11 @@ func (p *framePipeline) applyStyleTransitions(
 
 	nextAnim.styleAllMotionVer = epoch.allMotionVersion
 	nextAnim.styleMovementVer = epoch.movementVersion
-	if !nextAnim.channels[animChScale].active && !nextAnim.channels[animChRotation].active {
+	if nextAnim.channels[animChScale].phase == animSettled && nextAnim.channels[animChRotation].phase == animSettled {
 		dyn.hasEffOverride = false
 	}
 
-	cooldownActive := nextAnim.scaleCooldownEnd.After(now)
-	if !cooldownActive {
-		nextAnim.scaleCooldownEnd = time.Time{}
-	}
-	if !anyActive && !cooldownActive {
+	if !anyActive {
 		if prevAnim != nil || tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
@@ -317,7 +303,6 @@ func (p *framePipeline) applyStyleTransitions(
 			nextAnim:    nextAnim,
 			moving:      anyMoving,
 			delayAt:     earliestDelay,
-			cooldownEnd: nextAnim.scaleCooldownEnd,
 		}
 	}
 	return effChanged, textTransColor, hasTextTrans

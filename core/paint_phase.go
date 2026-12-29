@@ -407,6 +407,18 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	completed = true
 }
 
+func viewportPhysPixels(dim, scale float32) int {
+	v := math.Round(float64(dim) * float64(scale))
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	const maxPhysDim = float64(math.MaxInt32)
+	if v >= maxPhysDim {
+		return math.MaxInt32
+	}
+	return int(v)
+}
+
 func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
@@ -418,8 +430,8 @@ func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale flo
 	if !needClear {
 		return false
 	}
-	physW := int(math.Round(float64(width) * float64(scale)))
-	physH := int(math.Round(float64(height) * float64(scale)))
+	physW := viewportPhysPixels(width, scale)
+	physH := viewportPhysPixels(height, scale)
 	sc := p.render.workBuffer()
 	sc.Reset(physW, physH, clearColor)
 	p.render.workScrollbarSnap().reset()
@@ -868,8 +880,7 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if skipChildren {
 		return false
 	}
-	childPhys := nextPhys.stepClip(n)
-	childPhys, ok = childPhys.stepScroll(n)
+	childPhys, ok := nextPhys.stepScroll(n)
 	if !ok {
 		return false
 	}
@@ -963,8 +974,8 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 			return false
 		}
 	}
-	physW := int(math.Round(float64(width) * float64(scale)))
-	physH := int(math.Round(float64(height) * float64(scale)))
+	physW := viewportPhysPixels(width, scale)
+	physH := viewportPhysPixels(height, scale)
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)
@@ -1221,7 +1232,6 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		}
 		p.pushPresentedClipForNode(n, borderW, radii)
 		pushedClip = true
-		p.paintPhys = nextPhys.stepClip(n)
 		visInner := inner
 		if !localViewport.Empty() {
 			visInner = inner.Intersect(localViewport)

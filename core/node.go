@@ -2,7 +2,6 @@ package core
 
 import (
 	"reflect"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/text"
@@ -181,7 +180,6 @@ type nodeAnimCold struct {
 	channels          [animChannelCount]animChannel
 	styleAllMotionVer uint64
 	styleMovementVer  uint64
-	scaleCooldownEnd  time.Time
 	targetResolved    resolvedStyle
 	targetRawText     Color
 	targetOpacity     float32

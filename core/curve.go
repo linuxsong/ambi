@@ -21,17 +21,17 @@ type vec4 [4]float32
 const maxSpringSettleNS = float64(uint64(1)<<63 - 1024)
 
 // animChannel stores one active or settled interpolation channel (up to 4 dims).
-// Invariant: ch.active implies ch.dur > 0.
+// Invariant: ch.phase != animSettled implies ch.dur > 0.
 type animChannel struct {
-	from   vec4
-	to     vec4
-	v0     vec4
-	start  time.Time
-	end    time.Time
-	dur    time.Duration
-	ease   Easing
-	dims   uint8
-	active bool
+	from  vec4
+	to    vec4
+	v0    vec4
+	start time.Time
+	end   time.Time
+	dur   time.Duration
+	ease  Easing
+	dims  uint8
+	phase animPhase
 }
 
 func (e Easing) specVal() easingSpec {
@@ -241,22 +241,26 @@ func (ch *animChannel) startTo(from, to, curVel vec4, dims uint8, now time.Time,
 		}
 		endAt = startAt.Add(settleDur)
 	}
+	initPhase := animMoving
+	if delay > 0 {
+		initPhase = animDelayed
+	}
 	*ch = animChannel{
-		from:   from,
-		to:     to,
-		v0:     curVel,
-		start:  startAt,
-		end:    endAt,
-		dur:    dur,
-		ease:   ease,
-		dims:   dims,
-		active: true,
+		from:  from,
+		to:    to,
+		v0:    curVel,
+		start: startAt,
+		end:   endAt,
+		dur:   dur,
+		ease:  ease,
+		dims:  dims,
+		phase: initPhase,
 	}
 	return true
 }
 
 func (ch *animChannel) sample(now time.Time) (val, vel vec4, phase animPhase) {
-	if !ch.active || ch.dur <= 0 || !now.Before(ch.end) {
+	if ch.phase == animSettled || ch.dur <= 0 || !now.Before(ch.end) {
 		return ch.to, vec4{}, animSettled
 	}
 	if now.Before(ch.start) {

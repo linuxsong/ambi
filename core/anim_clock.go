@@ -9,15 +9,13 @@ const (
 	delaySlotPaint
 	delaySlotCanvas
 	delaySlotTransition
-	delaySlotScaleCooldown
 )
 
 type delayWakeRec struct {
-	reconcileAt     time.Time
-	paintAt         time.Time
-	canvasAt        time.Time
-	transitionAt    time.Time
-	scaleCooldownAt time.Time
+	reconcileAt  time.Time
+	paintAt      time.Time
+	canvasAt     time.Time
+	transitionAt time.Time
 }
 
 func minNonZeroTime(a, b time.Time) time.Time {
@@ -33,12 +31,11 @@ func minNonZeroTime(a, b time.Time) time.Time {
 func (r delayWakeRec) earliest() time.Time {
 	t := minNonZeroTime(r.reconcileAt, r.paintAt)
 	t = minNonZeroTime(t, r.canvasAt)
-	t = minNonZeroTime(t, r.transitionAt)
-	return minNonZeroTime(t, r.scaleCooldownAt)
+	return minNonZeroTime(t, r.transitionAt)
 }
 
 // animClockState tracks active FrameClock consumers (via stillMoving) and delay
-// wake deadlines across 5 orthogonal slots for one treeStore.
+// wake deadlines across 4 orthogonal slots for one treeStore.
 // All fields are UI-thread exclusive and never mutated under VerifyReadOnly or verify arenas.
 type animClockState struct {
 	reconcileIDs  map[NodeID]struct{}
@@ -251,8 +248,6 @@ func (a *animClockState) setDelayWake(id NodeID, slot delayWakeSlot, at time.Tim
 		rec.canvasAt = at
 	case delaySlotTransition:
 		rec.transitionAt = at
-	case delaySlotScaleCooldown:
-		rec.scaleCooldownAt = at
 	default:
 		return
 	}
@@ -380,9 +375,6 @@ func (t *treeStore) markDelayWakeRecDirty(n *RenderNode, rec delayWakeRec) {
 	if !rec.transitionAt.IsZero() {
 		t.markDirty(n, dirtyStyle)
 	}
-	if !rec.scaleCooldownAt.IsZero() {
-		t.markDirty(n, dirtyStyle|dirtyPaint)
-	}
 }
 
 // earliestVisibleDelayWake returns the earliest delay wake time across all
@@ -483,11 +475,6 @@ func (t *treeStore) flushDueNodeDelayWake(n *RenderNode, rec delayWakeRec, now t
 	if !rec.transitionAt.IsZero() && !rec.transitionAt.After(now) {
 		rec.transitionAt = time.Time{}
 		t.markDirty(n, dirtyStyle)
-		fired = true
-	}
-	if !rec.scaleCooldownAt.IsZero() && !rec.scaleCooldownAt.After(now) {
-		rec.scaleCooldownAt = time.Time{}
-		t.markDirty(n, dirtyStyle|dirtyPaint)
 		fired = true
 	}
 	return rec, fired

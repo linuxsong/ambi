@@ -50,28 +50,29 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		}
 
 		// 2. compareNodeAnimCold mismatch branches.
-		na := &nodeAnimCold{scaleCooldownEnd: t0}
-		nb := &nodeAnimCold{scaleCooldownEnd: t0.Add(time.Second)}
+		na := &nodeAnimCold{}
+		nb := &nodeAnimCold{}
 		rnA := &RenderNode{cold: &nodeCold{anim: na}}
 		rnB := &RenderNode{cold: &nodeCold{anim: nb}}
 		rnEmpty := &RenderNode{}
 		if compareNodeAnimCold("/n", rnA, rnEmpty) == nil {
 			t.Fatal("expected nodeAnimCold presence mismatch")
 		}
-		if compareNodeAnimCold("/n", rnA, rnB) == nil {
-			t.Fatal("expected scaleCooldownEnd mismatch")
-		}
-		nb.scaleCooldownEnd = t0
 		na.styleAllMotionVer = 2
 		if compareNodeAnimCold("/n", rnA, rnB) == nil {
 			t.Fatal("expected styleAllMotionVer mismatch")
 		}
 		na.styleAllMotionVer = 0
-		na.channels[animChScale] = animChannel{active: true, dims: 1, dur: time.Second, start: t0}
+		na.channels[animChScale] = animChannel{phase: animMoving, dims: 1, dur: time.Second, start: t0}
 		if compareNodeAnimCold("/n", rnA, rnB) == nil {
 			t.Fatal("expected channel mismatch")
 		}
+		nb.channels[animChScale] = animChannel{phase: animDelayed, dims: 1, dur: time.Second, start: t0}
+		if compareNodeAnimCold("/n", rnA, rnB) == nil {
+			t.Fatal("expected animPhase mismatch (animMoving vs animDelayed)")
+		}
 		na.channels[animChScale] = animChannel{}
+		nb.channels[animChScale] = animChannel{}
 		na.hasTarget = true
 		if compareNodeAnimCold("/n", rnA, rnB) == nil {
 			t.Fatal("expected hasTarget mismatch")
@@ -128,7 +129,7 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
 			t.Fatal("expected delayWakes mismatch")
 		}
-		ar.delayWakes = map[NodeID]delayWakeRec{10: {transitionAt: t0}, 20: {scaleCooldownAt: t0}}
+		ar.delayWakes = map[NodeID]delayWakeRec{10: {transitionAt: t0}, 20: {paintAt: t0}}
 		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
 			t.Fatal("expected delayWakes non-canvas count mismatch")
 		}

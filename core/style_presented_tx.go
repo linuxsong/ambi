@@ -38,7 +38,7 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 	prevEffScale float32,
 	prevEffRot float32,
 	prevEffActive bool,
-	prevHadScaleLayer bool,
+	prevMovingScale bool,
 	prevFlags nodeFlags,
 	prevOpacity float32,
 	prevDir LayoutDirection,
@@ -53,7 +53,7 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 			p.styleScratch = resolvedStyle{}
 		}
 		prevEffScale, prevEffRot, prevEffActive = prevVisualEffectFromEntry(n, entry)
-		prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && !n.cold.anim.scaleCooldownEnd.IsZero()
+		prevMovingScale = nodeHasLiveMovingScale(n)
 		prevFlags = (n.flags &^ styleRollbackHotFlags) | entry.prevHotFlags
 		updateFlag(&prevFlags, flagHidden, prevFlags&(flagStyleHidden|flagCollapsed) != 0)
 		prevOpacity = entry.prevOpacity
@@ -69,7 +69,7 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 		p.styleScratch = resolvedStyle{}
 	}
 	prevEffScale, prevEffRot, prevEffActive = nodeVisualEffect(n)
-	prevHadScaleLayer = n.cold != nil && n.cold.anim != nil && !n.cold.anim.scaleCooldownEnd.IsZero()
+	prevMovingScale = nodeHasLiveMovingScale(n)
 	prevFlags = n.flags
 	prevOpacity = n.opacity
 	prevDir = n.effectiveLayoutDir()
@@ -215,14 +215,14 @@ func declaredNodeRawTextColor(p *RenderNode) (Color, bool) {
 }
 
 func nodeHasActiveTextTransition(n *RenderNode) bool {
-	return n != nil && n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].active
+	return n != nil && n.cold != nil && n.cold.anim != nil && n.cold.anim.channels[animChText].phase != animSettled
 }
 
 func nodeEffectiveTextTransitionActive(t *treeStore, n *RenderNode) bool {
 	if n != nil && t != nil && t.styleTx != nil && t.styleTx.active {
 		if idx, ok := t.styleTx.animIndex[n.id]; ok {
 			e := &t.styleTx.animEntries[idx]
-			return !e.clearAnim && e.hasNextAnim && e.nextAnim.channels[animChText].active
+			return !e.clearAnim && e.hasNextAnim && e.nextAnim.channels[animChText].phase != animSettled
 		}
 	}
 	return nodeHasActiveTextTransition(n)
@@ -363,8 +363,7 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 			if !animChanged && t.canRecordAnimState() {
 				rec := t.anim.delayWakes[n.id]
 				animChanged = t.anim.hasTransition(n.id) != e.moving ||
-					!rec.transitionAt.Equal(e.delayAt) ||
-					!rec.scaleCooldownAt.Equal(e.cooldownEnd)
+					!rec.transitionAt.Equal(e.delayAt)
 			}
 			if animChanged {
 				t.markDirty(n, dirtyStyle)
@@ -478,7 +477,6 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 			if t.canRecordAnimState() {
 				t.anim.setTransitionMoving(id, false)
 				t.anim.setDelayWake(id, delaySlotTransition, time.Time{})
-				t.anim.setDelayWake(id, delaySlotScaleCooldown, time.Time{})
 			}
 			continue
 		}
@@ -492,7 +490,6 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		if t.canRecordAnimState() {
 			t.anim.setTransitionMoving(id, e.moving)
 			t.anim.setDelayWake(id, delaySlotTransition, e.delayAt)
-			t.anim.setDelayWake(id, delaySlotScaleCooldown, e.cooldownEnd)
 		}
 	}
 	if t.canRecordAnimState() {
@@ -540,7 +537,6 @@ func (p *framePipeline) clearNodeStyleTransitionClock(id NodeID) {
 	if p != nil && p.tree != nil && p.tree.canRecordAnimState() {
 		p.tree.anim.setTransitionMoving(id, false)
 		p.tree.anim.setDelayWake(id, delaySlotTransition, time.Time{})
-		p.tree.anim.setDelayWake(id, delaySlotScaleCooldown, time.Time{})
 	}
 }
 

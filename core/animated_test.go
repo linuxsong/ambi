@@ -516,9 +516,9 @@ func TestAnimatedADR033MatrixAndAsyncSettleAdvance(t *testing.T) {
 			af.AnimateTo(cx, 50, Timing{}.Ease(Linear).Duration(200*time.Millisecond)).OnSettled(func(*Cx) { settled++ })
 		})
 		hc.Advance(50 * time.Millisecond)
-		if gotF != 50 || animF || settled != 1 || af.ch.active {
-			t.Fatalf("cross-epoch same-target AnimateTo resurrected old anim: gotF=%v animF=%v settled=%d active=%v",
-				gotF, animF, settled, af.ch.active)
+		if gotF != 50 || animF || settled != 1 || af.ch.phase != animSettled {
+			t.Fatalf("cross-epoch same-target AnimateTo resurrected old anim: gotF=%v animF=%v settled=%d phase=%v",
+				gotF, animF, settled, af.ch.phase)
 		}
 
 		// Redeclaring Loop with identical params after returning to MotionFull restarts cleanly!

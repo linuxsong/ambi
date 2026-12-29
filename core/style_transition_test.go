@@ -1434,28 +1434,25 @@ func TestStyle25DTransitionDirtyAndDynamicScaleCooldown(t *testing.T) {
 		hc.Advance(100 * time.Millisecond)
 		assertVerifyClean(t, hc)
 
-		// At t=100ms, start rotation transition; scale must finish at t=200ms.
+		// At t=100ms, start rotation transition; scale finishes at t=200ms (+2ns float32 rounding).
 		rotVal.Set(1.0)
 		hc.Frame()
-		hc.Advance(100 * time.Millisecond)
+		hc.Advance(101 * time.Millisecond)
 		assertVerifyClean(t, hc)
 
 		gotS, gotR, _ := nodeVisualEffect(box)
 		if !approxFloat32(gotS, 2.0, 0.05) || !approxFloat32(gotR, 0.5, 0.06) {
-			t.Fatalf("at t=200ms: scale=%v rot=%v, want ~2.0 and ~0.5", gotS, gotR)
+			t.Fatalf("at t=201ms: scale=%v rot=%v, want ~2.0 and ~0.5", gotS, gotR)
 		}
-		if !pipe.paintScaleCooldownEnd(box).After(pipe.now) {
-			t.Fatal("expected scale cooldown to remain active immediately after scale settles")
+		if pipe.paintWantScaleLayer(box) {
+			t.Fatal("expected scale layer mode to clear immediately once scale settles (no 160ms cooldown)")
 		}
 
-		// Advance past rotation + 160ms cooldown: paintSub short-circuit must not mask cooldown expiry.
+		// Advance past rotation settle: cold.anim must be cleared once all channels settle.
 		hc.Advance(200 * time.Millisecond)
 		assertVerifyClean(t, hc)
-		if pipe.paintScaleCooldownEnd(box).After(pipe.now) {
-			t.Fatal("expected scale cooldown to expire after 160ms")
-		}
 		if box.cold.anim != nil {
-			t.Fatal("expected cold.anim to be cleared once all channels and cooldown expire")
+			t.Fatal("expected cold.anim to be cleared once all channels settle")
 		}
 
 		// Retire to pure static mid-transition: styleTx must clear cold.anim.
@@ -2295,7 +2292,7 @@ func TestStyleTransitionSameFramePhase2RestartPreservesScaleTransition(t *testin
 			t.Fatalf("post-restart frame 0 must preserve transition start 1.0, got hasEff=%v scale=%v",
 				parent.cold.dynStyle.hasEffOverride, parent.cold.dynStyle.effScale)
 		}
-		if parent.cold.anim == nil || !parent.cold.anim.channels[animChScale].active {
+		if parent.cold.anim == nil || parent.cold.anim.channels[animChScale].phase == animSettled {
 			t.Fatal("post-restart parent must keep active scale transition channel")
 		}
 
@@ -2562,7 +2559,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 		hc.Advance(100 * time.Millisecond)
 		assertVerifyClean(t, hc)
 		parent := resolveNodeByRef(hc, parentRef)
-		if parent.cold == nil || parent.cold.anim == nil || !parent.cold.anim.channels[animChText].active {
+		if parent.cold == nil || parent.cold.anim == nil || parent.cold.anim.channels[animChText].phase == animSettled {
 			t.Fatal("expected active animChText on parent before settle frame")
 		}
 
@@ -2669,7 +2666,7 @@ func TestStyleTransitionOnThemeScopeNodeUsesOwnPresentedTheme(t *testing.T) {
 		hc.Frame()
 		assertVerifyClean(t, hc)
 		host := resolveNodeByRef(hc, hostRef)
-		if host.cold != nil && host.cold.anim != nil && host.cold.anim.channels[animChBg].active {
+		if host.cold != nil && host.cold.anim != nil && host.cold.anim.channels[animChBg].phase != animSettled {
 			t.Fatal("padding-only change on WithTheme host spuriously triggered bg transition from parent LightTheme")
 		}
 
@@ -2768,7 +2765,7 @@ func TestGlobalKeyContainerMigrationAcrossWithThemePreservesDescendantTransition
 	hc.Advance(50 * time.Millisecond)
 	assertVerifyClean(t, hc)
 	if desc.cold == nil || desc.cold.anim == nil ||
-		!desc.cold.anim.channels[animChBg].active || !desc.cold.anim.channels[animChText].active {
+		desc.cold.anim.channels[animChBg].phase == animSettled || desc.cold.anim.channels[animChText].phase == animSettled {
 		t.Fatalf("expected active bg and text transitions on migrated descendant, got anim=%+v", desc.cold.anim)
 	}
 	wantBgR := (darkElevBg.R + lightElevBg.R) * 0.5
@@ -2982,7 +2979,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 		if itemNode.flags&flagHidden != 0 {
 			t.Fatal("expected item unfolded on wide visible frame")
 		}
-		if itemNode.cold == nil || itemNode.cold.anim == nil || !itemNode.cold.anim.channels[animChBg].active {
+		if itemNode.cold == nil || itemNode.cold.anim == nil || itemNode.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatalf("expected bg transition to stay active mid-flight after skipPaint collapse + wide unfold, got anim=%+v", itemNode.cold.anim)
 		}
 		got := itemNode.cold.dynStyle.resolved.bg
@@ -3079,7 +3076,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 		subPipe.tree.markDirty(subPipe.tree.rootNode(), dirtyLayout)
 		subHC.Frame()
 		assertVerifyClean(t, subHC)
-		if itemNode.cold == nil || itemNode.cold.anim == nil || !itemNode.cold.anim.channels[animChBg].active {
+		if itemNode.cold == nil || itemNode.cold.anim == nil || itemNode.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatalf("expected transition still active mid-flight after consecutive narrow skipPaint + unfold, got anim=%+v", itemNode.cold.anim)
 		}
 		got := itemNode.cold.dynStyle.resolved.bg
@@ -3435,7 +3432,7 @@ func TestStyleTransitionMotionEpochRoundTripNoResurrect(t *testing.T) {
 		hc.Advance(80 * time.Millisecond)
 		assertVerifyClean(t, hc)
 		box := resolveNodeByRef(hc, boxRef)
-		if box.cold == nil || box.cold.anim == nil || !box.cold.anim.channels[animChScale].active || !box.cold.anim.channels[animChBg].active {
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.channels[animChScale].phase == animSettled || box.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatalf("expected active scale and bg transitions before epoch jump: %+v", box.cold.anim)
 		}
 
@@ -3443,14 +3440,14 @@ func TestStyleTransitionMotionEpochRoundTripNoResurrect(t *testing.T) {
 		hc.app.setMotionMode(platform.MotionFull)
 		hc.Frame()
 		assertVerifyClean(t, hc)
-		if box.cold.anim != nil && box.cold.anim.channels[animChScale].active {
+		if box.cold.anim != nil && box.cold.anim.channels[animChScale].phase != animSettled {
 			t.Fatal("scale channel must snap without resurrecting after WithoutMovement -> Full with unchanged target")
 		}
 		gotScale, _, _ := nodeVisualEffect(box)
 		if !approxFloat32(gotScale, 2.0, 0.01) {
 			t.Fatalf("snapped scale = %v, want 2.0", gotScale)
 		}
-		if box.cold.anim == nil || !box.cold.anim.channels[animChBg].active {
+		if box.cold.anim == nil || box.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatal("bg channel must keep animating across WithoutMovement -> Full")
 		}
 
@@ -3503,7 +3500,7 @@ func TestStyleTransitionMotionEpochRoundTripNoResurrect(t *testing.T) {
 		hc.app.setMotionMode(platform.MotionFull)
 		hc.Frame()
 		assertVerifyClean(t, hc)
-		if box.cold.anim != nil && (box.cold.anim.channels[animChBg].active || box.cold.anim.channels[animChScale].active) {
+		if box.cold.anim != nil && (box.cold.anim.channels[animChBg].phase != animSettled || box.cold.anim.channels[animChScale].phase != animSettled) {
 			t.Fatalf("channels must snap without resurrecting after Instant -> Full: %+v", box.cold.anim)
 		}
 		if !approxFloat32(box.cold.dynStyle.resolved.bg.R, 0.9, 0.02) {
@@ -3699,7 +3696,7 @@ func TestCrossWithThemeMigrationAfterSkipPaintRollbackAndOverlay(t *testing.T) {
 			assertVerifyClean(t, hc)
 
 			desc := resolveNodeByRef(hc, descRef)
-			if desc.cold == nil || desc.cold.anim == nil || !desc.cold.anim.channels[animChBg].active {
+			if desc.cold == nil || desc.cold.anim == nil || desc.cold.anim.channels[animChBg].phase == animSettled {
 				t.Fatalf("expected active bg transition on descendant after deferred cross-theme migration, got anim=%+v", desc.cold.anim)
 			}
 			got := desc.cold.dynStyle.resolved.bg
@@ -3759,10 +3756,10 @@ func TestCrossWithThemeMigrationAfterSkipPaintRollbackAndOverlay(t *testing.T) {
 
 		direct := resolveNodeByRef(hc, directRef)
 		memo := resolveNodeByRef(hc, memoRef)
-		if direct.cold == nil || direct.cold.anim == nil || !direct.cold.anim.channels[animChBg].active {
+		if direct.cold == nil || direct.cold.anim == nil || direct.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatalf("expected active bg transition on rebuilt overlay child, got anim=%+v", direct.cold.anim)
 		}
-		if memo.cold == nil || memo.cold.anim == nil || !memo.cold.anim.channels[animChBg].active {
+		if memo.cold == nil || memo.cold.anim == nil || memo.cold.anim.channels[animChBg].phase == animSettled {
 			t.Fatalf("expected active bg transition on memoized overlay descendant, got anim=%+v", memo.cold.anim)
 		}
 		gotDirect := direct.cold.dynStyle.resolved.bg
@@ -4264,55 +4261,161 @@ func TestSyncNodeStyleStaticToDynamicStateSlotPreservesPrevMapBaseline(t *testin
 	}
 }
 
-func TestScaleLayerCooldownNaturalExpiryDirtyStyleMarksDirtyPaint(t *testing.T) {
+func TestScaleLayerModePhaseTransitionsMarkDirtyPaintWhenEffUnchanged(t *testing.T) {
 	t.Parallel()
-	scaled := NewState(false)
-	boxRef := NewRef()
 
-	hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
-		sc := float32(1.0)
-		if scaled.Get(cx) {
-			sc = 1.5
+	t.Run("easeOut_tail_rounding_settle_demotes_layer_without_effChanged", func(t *testing.T) {
+		t.Parallel()
+		scaled := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sc := float32(1.5)
+			if scaled.Get(cx) {
+				sc = 2.0
+			}
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(60).Height(40).Background(testRGB(0.2, 0.5, 0.8)).
+					ScaleEffect(sc).Transition(100 * time.Millisecond).Ease(EaseOut).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		scaled.Set(true)
+		hc.Frame()
+		// Advance to 99.9ms: EaseOut cubic tail rounds float32 scale to exact target 2.0 while still animMoving.
+		hc.Advance(99900 * time.Microsecond)
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		gotScale, _, _ := nodeVisualEffect(box)
+		if gotScale != 2.0 {
+			t.Fatalf("precondition failed: expected EaseOut tail rounded to exact 2.0, got %v", gotScale)
 		}
-		return Div().Ref(boxRef).Style(
-			NewStyle().Width(60).Height(40).Background(testRGB(0.2, 0.5, 0.8)).
-				ScaleEffect(sc).Transition(100 * time.Millisecond).Ease(Linear).Build(),
-		)
-	}), true)
-	hc.Settle()
-	assertVerifyClean(t, hc)
+		if !nodeHasLiveMovingScale(box) {
+			t.Fatal("precondition failed: expected animMoving before settle")
+		}
+		sc := hc.pipeline().render.presentedScene()
+		if len(sc.Layers) != 1 || sc.Layers[0].Scale != 2.0 {
+			t.Fatalf("precondition failed: expected moving scale PushLayer(2.0), got %+v", sc.Layers)
+		}
 
-	scaled.Set(true)
-	hc.Frame()
-	hc.Advance(100 * time.Millisecond)
-	assertVerifyClean(t, hc)
+		// Settle frame: effScale remains 2.0 (effChanged==false), yet animMoving->animSettled must mark dirtyPaint & demote layer.
+		paintsBefore := hc.Counters().Paints
+		hc.Advance(1 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore+1 {
+			t.Fatalf("EaseOut tail settle with effChanged==false must repaint: paints %d -> %d",
+				paintsBefore, hc.Counters().Paints)
+		}
+		if nodeHasLiveMovingScale(box) || box.cold.anim != nil {
+			t.Fatalf("expected settled anim cleared, got anim=%+v", box.cold.anim)
+		}
+		sc = hc.pipeline().render.presentedScene()
+		if len(sc.Layers) != 0 {
+			t.Fatalf("settled static scale must demote back to SetTransform (0 layers), got %+v", sc.Layers)
+		}
+	})
 
-	box := resolveNodeByRef(hc, boxRef)
-	if box.cold == nil || box.cold.anim == nil || box.cold.anim.scaleCooldownEnd.IsZero() {
-		t.Fatal("expected active scale layer cooldown immediately after scale transition finishes")
-	}
-	cooldownEnd := box.cold.anim.scaleCooldownEnd
-	pipe := hc.pipeline()
-	pipe.now = cooldownEnd.Add(time.Millisecond)
-	box.dirty = 0
-	pipe.tree.markDirty(box, dirtyStyle)
-	if box.dirty&dirtyPaint != 0 {
-		t.Fatal("precondition failed: expected only dirtyStyle before Phase 2")
-	}
+	t.Run("delay_to_moving_promotes_layer_without_effChanged", func(t *testing.T) {
+		t.Parallel()
+		scaled := NewState(false)
+		boxRef := NewRef()
 
-	paintsBefore := hc.Counters().Paints
-	hc.Frame()
-	assertVerifyClean(t, hc)
-	if hc.Counters().Paints != paintsBefore+1 {
-		t.Fatalf("scale cooldown natural expiry with dirtyStyle-only must mark dirtyPaint and repaint: paints %d -> %d",
-			paintsBefore, hc.Counters().Paints)
-	}
-	if box.cold.anim != nil {
-		t.Fatalf("expected anim cleared after cooldown expiry, got %+v", box.cold.anim)
-	}
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sc := float32(1.5)
+			if scaled.Get(cx) {
+				sc = 2.0
+			}
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(60).Height(40).Background(testRGB(0.2, 0.5, 0.8)).
+					ScaleEffect(sc).Transition(100 * time.Millisecond).Delay(50 * time.Millisecond).Ease(Linear).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		scaled.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.channels[animChScale].phase != animDelayed {
+			t.Fatalf("expected animDelayed during delay window, got %+v", box.cold.anim)
+		}
+		if nodeHasLiveMovingScale(box) {
+			t.Fatal("delayed scale channel must not report nodeHasLiveMovingScale")
+		}
+		if sc := hc.pipeline().render.presentedScene(); len(sc.Layers) != 0 {
+			t.Fatalf("delayed static scale must keep 0 layers, got %+v", sc.Layers)
+		}
+
+		// Advance exact 50ms delay: now == start, sampled value is still 1.5 (effChanged==false),
+		// yet animDelayed->animMoving must mark dirtyPaint & promote to PushLayer(1.5).
+		paintsBefore := hc.Counters().Paints
+		hc.Advance(50 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore+1 {
+			t.Fatalf("Delay->Moving frame with effChanged==false must repaint: paints %d -> %d",
+				paintsBefore, hc.Counters().Paints)
+		}
+		if !nodeHasLiveMovingScale(box) {
+			t.Fatal("expected nodeHasLiveMovingScale == true at Delay->Moving boundary")
+		}
+		sc := hc.pipeline().render.presentedScene()
+		if len(sc.Layers) != 1 || sc.Layers[0].Scale != 1.5 {
+			t.Fatalf("Delay->Moving frame must promote to PushLayer(1.5), got %+v", sc.Layers)
+		}
+	})
+
+	t.Run("reduce_motion_toggle_demotes_layer_without_effChanged", func(t *testing.T) {
+		t.Parallel()
+		scaled := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			sc := float32(1.5)
+			if scaled.Get(cx) {
+				sc = 2.0
+			}
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(60).Height(40).Background(testRGB(0.2, 0.5, 0.8)).
+					ScaleEffect(sc).Transition(100 * time.Millisecond).Ease(EaseOut).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		scaled.Set(true)
+		hc.Frame()
+		hc.Advance(99900 * time.Microsecond)
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		gotScale, _, _ := nodeVisualEffect(box)
+		if gotScale != 2.0 || !nodeHasLiveMovingScale(box) {
+			t.Fatalf("precondition failed: scale=%v moving=%v", gotScale, nodeHasLiveMovingScale(box))
+		}
+
+		paintsBefore := hc.Counters().Paints
+		hc.app.setMotionMode(platform.MotionWithoutMovement)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if hc.Counters().Paints != paintsBefore+1 {
+			t.Fatalf("ReduceMotion toggle with effChanged==false must repaint: paints %d -> %d",
+				paintsBefore, hc.Counters().Paints)
+		}
+		if nodeHasLiveMovingScale(box) || box.cold.anim != nil {
+			t.Fatalf("expected anim cleared under MotionWithoutMovement, got %+v", box.cold.anim)
+		}
+		if sc := hc.pipeline().render.presentedScene(); len(sc.Layers) != 0 {
+			t.Fatalf("ReduceMotion toggle must demote back to SetTransform (0 layers), got %+v", sc.Layers)
+		}
+	})
 }
 
-func TestSkipPaintUnchangedNextAnimDelayOrCooldownChangeMarksDirtyStyle(t *testing.T) {
+func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 	t.Parallel()
 	red := testRGB(0.9, 0.1, 0.1)
 	blue := testRGB(0.1, 0.2, 0.9)
@@ -4393,59 +4496,6 @@ func TestSkipPaintUnchangedNextAnimDelayOrCooldownChangeMarksDirtyStyle(t *testi
 			t.Fatalf("expected transitionAt cleared after delayed bg started, got %v",
 				hc.liveTree().anim.delayWakes[box.id].transitionAt)
 		}
-	})
-
-	t.Run("cooldownEnd_changed_while_nextAnim_equal", func(t *testing.T) {
-		t.Parallel()
-		scaled := NewState(false)
-		boxRef := NewRef()
-
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
-			sc := float32(1)
-			if scaled.Get(cx) {
-				sc = 1.5
-			}
-			return Column(
-				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
-				Div().Ref(boxRef).Style(
-					NewStyle().Width(60).Height(30).Background(blue).
-						ScaleEffect(sc).Transition(100*time.Millisecond).Ease(Linear).Build(),
-				),
-			)
-		}), true)
-		hc.Settle()
-		scaled.Set(true)
-		hc.Frame()
-		hc.Advance(100 * time.Millisecond) // settled into 160ms scaleCooldownEnd
-		assertVerifyClean(t, hc)
-
-		box := resolveNodeByRef(hc, boxRef)
-		if box.cold == nil || box.cold.anim == nil || box.cold.anim.scaleCooldownEnd.IsZero() {
-			t.Fatal("expected active scaleCooldownEnd")
-		}
-		// Desync recorded scaleCooldownAt so skipPaint must detect !rec.scaleCooldownAt.Equal(e.cooldownEnd)
-		// while *n.cold.anim == e.nextAnim, hasTransition == false == e.moving, and transitionAt == zero == e.delayAt.
-		hc.liveTree().anim.setDelayWake(box.id, delaySlotScaleCooldown, time.Time{})
-		pipe := hc.pipeline()
-		pipe.now = pipe.now.Add(10 * time.Millisecond)
-		pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
-		pipe.tree.markDirty(box, dirtyStyle)
-		pipe.verifyOnly = true
-		hc.SendPointer(corebridge.PointerInput{
-			Phase:     corebridge.PointerPhaseDown,
-			Type:      corebridge.PointerTypeMouse,
-			Primary:   true,
-			Button:    uint8(PointerButtonPrimary),
-			PointerID: int(MousePointerID),
-			PositionX: 10,
-			PositionY: 10,
-		})
-		pipe.verifyOnly = false
-		if box.dirty&dirtyStyle == 0 {
-			t.Fatal("expected skipPaint to mark dirtyStyle when cooldownEnd differed from recorded scaleCooldownAt")
-		}
-		hc.Frame()
-		assertVerifyClean(t, hc)
 	})
 }
 

@@ -471,7 +471,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	entry := p.styleTx.ensureDynEntry(n)
 	dyn = n.ensureDynStyle()
 
-	hadResolved, oldHasRaw, oldRaw, prevEffScale, prevEffRot, prevEffActive, prevHadScaleLayer, prevFlags, prevOpacity, prevDir := p.resolveDynamicPrevBaseline(n, dyn, entry)
+	hadResolved, oldHasRaw, oldRaw, prevEffScale, prevEffRot, prevEffActive, prevMovingScale, prevFlags, prevOpacity, prevDir := p.resolveDynamicPrevBaseline(n, dyn, entry)
 	prevHadTextAnim := nodeHasActiveTextTransition(n)
 
 	// Fold declared core and active interaction states in place to avoid allocations.
@@ -562,8 +562,8 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	nextEffScale, nextEffRot, nextEffActive := nodeVisualEffect(n)
 	effChanged := prevEffActive != nextEffActive || (nextEffActive && (prevEffScale != nextEffScale || prevEffRot != nextEffRot))
-	nextHasScaleLayer := p.paintScaleCooldownEnd(n).After(p.now)
-	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevHadScaleLayer != nextHasScaleLayer)
+	nextMovingScale := p.paintWantScaleLayer(n)
+	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevMovingScale != nextMovingScale)
 	switch n.kind {
 	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)

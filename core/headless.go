@@ -2348,4 +2348,122 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
+func (hc *headlessCore) SendPreedit(preeditText string, caret int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPreedit(preeditText, caret)
+}
+
+func (hc *headlessCore) SendPreeditWithClauses(preeditText string, selStart, selEnd int, clauses []corebridge.IMEClauseDTO) {
+	if hc.isClosed() {
+		return
+	}
+	var converted []imeClause
+	if len(clauses) > 0 {
+		converted = make([]imeClause, len(clauses))
+		for i, cl := range clauses {
+			converted[i] = imeClause{
+				start: cl.Start,
+				end:   cl.End,
+				style: mapBridgeIMEClauseStyle(cl.Style),
+			}
+		}
+	}
+	hc.win.sendPreeditWithClauses(preeditText, selStart, selEnd, converted)
+}
+
+func (hc *headlessCore) ReplaceText(start, end int, replacement string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendReplaceText(start, end, replacement)
+}
+
+func (hc *headlessCore) SelectText(start, end int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendSelectText(start, end)
+}
+
+func (hc *headlessCore) SetCommitCompositionOnBlur(commit bool) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setCommitCompositionOnBlur(commit)
+}
+
+func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInputDTO), onCommit func()) {
+	if hc.isClosed() {
+		return
+	}
+	if onSet == nil && onCommit == nil {
+		hc.win.setIMECaptureHook(nil)
+		return
+	}
+	if onCommit != nil {
+		hc.win.setIMECaptureHook(&bridgeIMECommitSink{
+			bridgeIMESink: bridgeIMESink{onSet: onSet},
+			onCommit:      onCommit,
+		})
+		return
+	}
+	hc.win.setIMECaptureHook(&bridgeIMESink{onSet: onSet})
+}
+
+func (hc *headlessCore) IMEState() (corebridge.IMEStateDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
+	}
+	return hc.win.imeStateDTO()
+}
+
+func (hc *headlessCore) QueryTextInputFocused(id string) bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.imeTextInputFocused(id)
+}
+
+func (hc *headlessCore) QueryTextRect(start, end int) (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	x, y, w, h, ok := hc.win.imeTextRect(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: x, Y: y, Width: w, Height: h}, true
+}
+
+func (hc *headlessCore) QueryTextRectRange(start, end int) (corebridge.IMERectDTO, int, int, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	box, first, last, ok := hc.win.imeTextRectRange(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	return corebridge.IMERectDTO{X: box.X, Y: box.Y, Width: box.W, Height: box.H}, first, last, true
+}
+
+func (hc *headlessCore) QueryTextIndexAt(x, y float32) int {
+	if hc.isClosed() {
+		return -1
+	}
+	return hc.win.imeTextIndexAt(x, y)
+}
+
+func (hc *headlessCore) IMEAnchorRect() (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	r, ok := hc.win.imeAnchorRect()
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}, true
+}
+
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

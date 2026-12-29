@@ -91,6 +91,7 @@ type HeadlessHandle interface {
 	Actions() []AgentActionInfo
 	PerformAction(id, action, value string) bool
 	HeadlessAsyncBridge
+	HeadlessIMEBridge
 }
 
 // HeadlessAsyncBridge exposes the 12 approved headless stubs for outbound shell,

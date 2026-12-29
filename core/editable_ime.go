@@ -5,6 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -2020,4 +2021,105 @@ func (w *Window) imeTextIndexAt(x, y float32) int {
 	lineOffPx := alignedLineOffsetX(availW, l.Width*invScale, ec.textAlign, l.RightToLeft) * ql.scale
 	idx, _ := l.IndexAtX((x-winContentRect.X)*ql.scale - lineOffPx)
 	return paraStart + idx
+}
+
+type bridgeIMESink struct {
+	onSet func(*corebridge.IMETextInputDTO)
+}
+
+func (s *bridgeIMESink) SetTextInput(ti *platform.TextInput) {
+	if s.onSet == nil {
+		return
+	}
+	if ti == nil {
+		s.onSet(nil)
+		return
+	}
+	dto := corebridge.IMETextInputDTO{
+		ID:         ti.ID,
+		X:          ti.X,
+		Y:          ti.Y,
+		W:          ti.W,
+		H:          ti.H,
+		Text:       ti.Text,
+		CaretX:     ti.CaretX,
+		CaretY:     ti.CaretY,
+		CaretH:     ti.CaretH,
+		Multiline:  ti.Multiline,
+		Secure:     ti.Secure,
+		SelStart:   ti.SelStart,
+		SelEnd:     ti.SelEnd,
+		Selecting:  ti.Selecting,
+		AppChanges: ti.AppChanges,
+	}
+	s.onSet(&dto)
+}
+
+func (*bridgeIMESink) CommitsCompositionOnBlur() bool { return true }
+
+type bridgeIMECommitSink struct {
+	bridgeIMESink
+	onCommit func()
+}
+
+func (s *bridgeIMECommitSink) CommitComposition() {
+	if s.onCommit != nil {
+		s.onCommit()
+	}
+}
+
+func mapBridgeIMEClauseStyle(v uint8) imeClauseStyle {
+	switch v {
+	case corebridge.IMEClauseConverted:
+		return imeClauseConverted
+	case corebridge.IMEClauseSelected:
+		return imeClauseSelected
+	default:
+		return imeClauseRaw
+	}
+}
+
+func (w *Window) imeStateDTO() (corebridge.IMEStateDTO, bool) {
+	empty := corebridge.IMEStateDTO{MarkStart: -1, MarkEnd: -1}
+	t, fn := w.liveIMEQueryNode()
+	if fn == nil {
+		return empty, false
+	}
+	fieldID := imeFieldID(t, fn)
+	if editableIsSecure(fn) {
+		return corebridge.IMEStateDTO{
+			Redacted:  true,
+			FieldID:   fieldID,
+			MarkStart: -1,
+			MarkEnd:   -1,
+		}, true
+	}
+	st, ok := w.imeTextState()
+	if !ok {
+		return empty, false
+	}
+	dto := corebridge.IMEStateDTO{
+		FieldID:           fieldID,
+		DocumentText:      st.Text,
+		SelectionStart:    st.SelStart,
+		SelectionEnd:      st.SelEnd,
+		MarkStart:         st.MarkStart,
+		MarkEnd:           st.MarkEnd,
+		SelectionReversed: st.SelectionReversed,
+	}
+	if comp := w.activeIMEForNode(t, fn); comp != nil {
+		dto.Active = true
+		dto.Preedit = comp.text
+		if cls := comp.clauses(); len(cls) > 0 {
+			dto.Clauses = make([]corebridge.IMEClauseDTO, len(cls))
+			for i, cl := range cls {
+				dto.Clauses[i] = corebridge.IMEClauseDTO{
+					Start: cl.start,
+					End:   cl.end,
+					Style: uint8(cl.style),
+				}
+			}
+		}
+	}
+	return dto, true
 }

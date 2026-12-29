@@ -1105,9 +1105,21 @@ func ulp32(v float32) float32 {
 	return next - v
 }
 
+func maxFiniteAbs(cur, v float32) float32 {
+	a := absFloat32(v)
+	if !isFinite(a) {
+		return cur
+	}
+	return max(cur, a)
+}
+
 func pinnedSummaryUnprojectMargin(row *RenderNode, rowCB Rect, scale float32) float32 {
 	s := normalizeScale(scale)
-	maxCoord := max(absFloat32(rowCB.X), absFloat32(rowCB.X+rowCB.Width))
+	if !isValidPinnedScale(s) {
+		return 0
+	}
+	maxCoord := maxFiniteAbs(0, rowCB.X)
+	maxCoord = maxFiniteAbs(maxCoord, rowCB.X+rowCB.Width)
 	for anc := row.parentPtr; anc != nil; anc = anc.parentPtr {
 		if anc.isOverlayHost() {
 			break
@@ -1115,13 +1127,15 @@ func pinnedSummaryUnprojectMargin(row *RenderNode, rowCB Rect, scale float32) fl
 		if anc.flags&flagScrollable == 0 {
 			continue
 		}
-		maxCoord = max(maxCoord, absFloat32(anc.bounds.X), absFloat32(anc.bounds.X+anc.bounds.Width))
+		maxCoord = maxFiniteAbs(maxCoord, anc.bounds.X)
+		maxCoord = maxFiniteAbs(maxCoord, anc.bounds.X+anc.bounds.Width)
 		if sc := anc.scrollCold(); sc != nil {
-			maxCoord = max(maxCoord, absFloat32(sc.min.X), absFloat32(sc.max.X))
+			maxCoord = maxFiniteAbs(maxCoord, sc.min.X)
+			maxCoord = maxFiniteAbs(maxCoord, sc.max.X)
 		}
 	}
 	physCoord := maxCoord * s
-	if math.IsInf(float64(physCoord), 0) {
+	if !isFinite(physCoord) {
 		physCoord = math.MaxFloat32 / 8
 	}
 	return max(8*ulp32(maxCoord), 8*ulp32(physCoord)/s)
@@ -1276,28 +1290,63 @@ func isStrictAncestorOf(anc, desc *RenderNode) bool {
 	return false
 }
 
+func allFinite4(a, b, c, d float32) bool {
+	return isFinite(a) && isFinite(b) && isFinite(c) && isFinite(d)
+}
+
+func isFiniteBox(r Rect) bool {
+	return isFiniteRect(r) && isFinite(r.X+r.Width) && isFinite(r.Y+r.Height)
+}
+
+func float32ToOrderedUint32(f float32) uint32 {
+	if f == 0 {
+		f = 0
+	}
+	u := math.Float32bits(f)
+	if u&(1<<31) != 0 {
+		return ^u
+	}
+	return u | (1 << 31)
+}
+
+func orderedUint32ToFloat32(u uint32) float32 {
+	if u&(1<<31) != 0 {
+		return math.Float32frombits(u &^ (1 << 31))
+	}
+	return math.Float32frombits(^u)
+}
+
 // pinnedPhysEdgePair returns both unfused fl(fl(x*s)+tx) and fused FMA(x,s,tx).
 func pinnedPhysEdgePair(x, s, tx float32) (unfused, fused float32) {
 	return float32(x*s) + tx, float32(math.FMA(float64(x), float64(s), float64(tx)))
 }
 
 // pinnedZonesPhysOverlap reports overlap under EITHER unfused fl(fl(x*s)+tx)
-// OR fused FMA(x,s,tx).
+// OR fused FMA(x,s,tx). Non-finite physical edges fail closed (true).
 func pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR float32) bool {
 	lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
 	rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
+	if !allFinite4(lUnf, lFma, rUnf, rFma) {
+		return true
+	}
 	return lUnf > rUnf || lFma > rFma
 }
 
 func pinnedLeftExceedsPhysBound(lMax, leftUpper, s, prevXFX, nextXFL float32) bool {
 	lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
 	bUnf, bFma := pinnedPhysEdgePair(leftUpper, s, prevXFX)
+	if !allFinite4(lUnf, lFma, bUnf, bFma) {
+		return true
+	}
 	return lUnf > bUnf || lFma > bFma
 }
 
 func pinnedRightBelowPhysBound(rMin, rightLower, s, prevXFX, nextXFR float32) bool {
 	rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
 	bUnf, bFma := pinnedPhysEdgePair(rightLower, s, prevXFX)
+	if !allFinite4(rUnf, rFma, bUnf, bFma) {
+		return true
+	}
 	return rUnf < bUnf || rFma < bFma
 }
 
@@ -1329,72 +1378,67 @@ func quantizePinnedRight(prevXFX float32, rawPhys float64) float32 {
 	return cand
 }
 
-// backoffPinnedLeft strictly reduces max(unfused, FMA) of the left zone's right
-// edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
-func backoffPinnedLeft(x, s, prevXFX, nextXFL float32) float32 {
-	if !isFinite(prevXFX) {
-		return 0
-	}
-	if !isFinite(x) || !isValidPinnedScale(s) || !isFinite(nextXFL) || nextXFL <= prevXFX {
-		return prevXFX
-	}
-	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFL)
-	curEdge := max(curUnf, curFma)
-	if !isFinite(curEdge) {
-		return prevXFX
-	}
-	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(-1)))
-	delta := max(float64(curEdge)-float64(targetEdge), float64(ulp32(nextXFL)))
-	step1 := math.Nextafter32(nextXFL, prevXFX)
-	step2 := float32(float64(nextXFL) - delta)
-	cand := max(min(step1, step2), prevXFX)
-	for steps := 0; steps < 256 && cand > prevXFX; steps++ {
-		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
-		if max(nUnf, nFma) < curEdge {
-			return cand
-		}
-		delta = max(delta*2, float64(ulp32(cand)))
-		nextCand := float32(float64(nextXFL) - delta)
-		if nextCand >= cand {
-			nextCand = math.Nextafter32(cand, prevXFX)
-		}
-		cand = max(nextCand, prevXFX)
-	}
-	return prevXFX
+func pinnedLeftWithinBound(lMax, leftUpper, s, baseXFX, tx float32) bool {
+	dx := (tx - baseXFX) / s
+	return isFinite(dx) &&
+		!pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, tx) &&
+		lMax+dx <= leftUpper &&
+		(float64(tx)-float64(baseXFX))/float64(s) <= float64(leftUpper)-float64(lMax)
 }
 
-// backoffPinnedRight strictly increases min(unfused, FMA) of the right zone's
-// left edge by at least 1 physical-edge ULP toward prevXFX (clamped at prevXFX).
-func backoffPinnedRight(x, s, prevXFX, nextXFR float32) float32 {
-	if !isFinite(prevXFX) {
-		return 0
+func pinnedRightWithinBound(rMin, rightLower, s, baseXFX, tx float32) bool {
+	dx := (tx - baseXFX) / s
+	return isFinite(dx) &&
+		!pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, tx) &&
+		rMin+dx >= rightLower &&
+		(float64(tx)-float64(baseXFX))/float64(s) >= float64(rightLower)-float64(rMin)
+}
+
+// bisectPinnedLeftBound binary-searches ordered IEEE-754 float32 bit space over
+// [baseXFX, cand] (<= 32 steps) for the largest valid nextXFL.
+func bisectPinnedLeftBound(lMax, leftUpper, s, baseXFX, cand float32) float32 {
+	if cand <= baseXFX || pinnedLeftWithinBound(lMax, leftUpper, s, baseXFX, cand) {
+		return cand
 	}
-	if !isFinite(x) || !isValidPinnedScale(s) || !isFinite(nextXFR) || nextXFR >= prevXFX {
-		return prevXFX
-	}
-	curUnf, curFma := pinnedPhysEdgePair(x, s, nextXFR)
-	curEdge := min(curUnf, curFma)
-	if !isFinite(curEdge) {
-		return prevXFX
-	}
-	targetEdge := math.Nextafter32(curEdge, float32(math.Inf(1)))
-	delta := max(float64(targetEdge)-float64(curEdge), float64(ulp32(nextXFR)))
-	step1 := math.Nextafter32(nextXFR, prevXFX)
-	step2 := float32(float64(nextXFR) + delta)
-	cand := min(max(step1, step2), prevXFX)
-	for steps := 0; steps < 256 && cand < prevXFX; steps++ {
-		nUnf, nFma := pinnedPhysEdgePair(x, s, cand)
-		if min(nUnf, nFma) > curEdge {
-			return cand
+	lo := float32ToOrderedUint32(baseXFX)
+	hi := float32ToOrderedUint32(cand)
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if pinnedLeftWithinBound(lMax, leftUpper, s, baseXFX, orderedUint32ToFloat32(mid)) {
+			lo = mid
+		} else {
+			hi = mid
 		}
-		delta = max(delta*2, float64(ulp32(cand)))
-		nextCand := float32(float64(nextXFR) + delta)
-		if nextCand <= cand {
-			nextCand = math.Nextafter32(cand, prevXFX)
-		}
-		cand = min(nextCand, prevXFX)
 	}
-	return prevXFX
+	return orderedUint32ToFloat32(lo)
+}
+
+// bisectPinnedRightBound binary-searches ordered IEEE-754 float32 bit space over
+// [cand, baseXFX] (<= 32 steps) for the smallest valid nextXFR.
+func bisectPinnedRightBound(rMin, rightLower, s, baseXFX, cand float32) float32 {
+	if cand >= baseXFX || pinnedRightWithinBound(rMin, rightLower, s, baseXFX, cand) {
+		return cand
+	}
+	lo := float32ToOrderedUint32(cand)
+	hi := float32ToOrderedUint32(baseXFX)
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if pinnedRightWithinBound(rMin, rightLower, s, baseXFX, orderedUint32ToFloat32(mid)) {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return orderedUint32ToFloat32(hi)
+}
+
+func pinnedTwoSidedWithinBound(lMax, rMin, s, prevXFX, txL, txR float32) bool {
+	dxL := (txL - prevXFX) / s
+	dxR := (txR - prevXFX) / s
+	return isFinite(dxL) && isFinite(dxR) &&
+		!pinnedZonesPhysOverlap(lMax, rMin, s, txL, txR) &&
+		lMax+dxL <= rMin+dxR &&
+		(float64(txL)-float64(txR))/float64(s) <= float64(rMin)-float64(lMax)
 }
 
 func solveTwoSidedPinnedOffsets(lMax, rMin, s, prevXFX, nextXFL, nextXFR float32) (float32, float32) {
@@ -1410,26 +1454,28 @@ func solveTwoSidedPinnedOffsets(lMax, rMin, s, prevXFX, nextXFL, nextXFR float32
 	if !isFinite(nextXFR) || nextXFR > prevXFX {
 		nextXFR = prevXFX
 	}
-	for range 256 {
-		dxL := (nextXFL - prevXFX) / s
-		dxR := (nextXFR - prevXFX) / s
-		if isFinite(dxL) && isFinite(dxR) && !pinnedZonesPhysOverlap(lMax, rMin, s, nextXFL, nextXFR) && lMax+dxL <= rMin+dxR {
-			return nextXFL, nextXFR
-		}
-		leftSpan := float64(nextXFL) - float64(prevXFX)
-		rightSpan := float64(prevXFX) - float64(nextXFR)
-		if leftSpan <= 0 && rightSpan <= 0 {
-			return prevXFX, prevXFX
-		}
-		if leftSpan >= rightSpan && nextXFL > prevXFX {
-			nextXFL = backoffPinnedLeft(lMax, s, prevXFX, nextXFL)
-		} else if nextXFR < prevXFX {
-			nextXFR = backoffPinnedRight(rMin, s, prevXFX, nextXFR)
+	if pinnedTwoSidedWithinBound(lMax, rMin, s, prevXFX, nextXFL, nextXFR) {
+		return nextXFL, nextXFR
+	}
+	if !pinnedTwoSidedWithinBound(lMax, rMin, s, prevXFX, prevXFX, prevXFX) {
+		return prevXFX, prevXFX
+	}
+	uBase := float32ToOrderedUint32(prevXFX)
+	dL := float32ToOrderedUint32(nextXFL) - uBase
+	dR := uBase - float32ToOrderedUint32(nextXFR)
+	lo := uint32(0)
+	hi := max(dL, dR)
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		txL := orderedUint32ToFloat32(uBase + min(dL, mid))
+		txR := orderedUint32ToFloat32(uBase - min(dR, mid))
+		if pinnedTwoSidedWithinBound(lMax, rMin, s, prevXFX, txL, txR) {
+			lo = mid
 		} else {
-			nextXFL = backoffPinnedLeft(lMax, s, prevXFX, nextXFL)
+			hi = mid
 		}
 	}
-	return prevXFX, prevXFX
+	return orderedUint32ToFloat32(uBase + min(dL, lo)), orderedUint32ToFloat32(uBase - min(dR, lo))
 }
 
 // pinnedRowMetrics is the single stack-allocated coordinate authority shared by
@@ -1554,11 +1600,11 @@ func computePinnedRowMetricsFromState(
 	if !hasLeft && !hasRight {
 		return pinnedRowMetrics{}
 	}
-	rowMinX := rowCB.X
-	rowMaxX := rowCB.X + rowCB.Width
-	if !isFinite(rowMinX) || !isFinite(rowMaxX) || !isFinite(srcPadBox.X) || !isFinite(srcPadBox.Width) {
+	if !isFiniteBox(rowCB) || !isFiniteBox(rowPadBox) || !isFiniteBox(srcPadBox) {
 		return pinnedRowMetrics{}
 	}
+	rowMinX := rowCB.X
+	rowMaxX := rowCB.X + rowCB.Width
 	leftUpper := rowMaxX
 	rightLower := rowMinX
 	if hasLeft && hasRight {
@@ -1583,18 +1629,12 @@ func computePinnedRowMetricsFromState(
 	nextXFL := baseXFX
 	if hasLeft {
 		rawPhys := min(max((float64(srcPadBox.X)-float64(lMin))*float64(s)+float64(snapX), 0), float64(physHiLeft))
-		nextXFL = quantizePinnedLeft(baseXFX, rawPhys)
-		for steps := 0; steps < 256 && nextXFL > baseXFX && (pinnedLeftExceedsPhysBound(lMax, leftUpper, s, baseXFX, nextXFL) || lMax+(nextXFL-baseXFX)/s > leftUpper); steps++ {
-			nextXFL = backoffPinnedLeft(lMax, s, baseXFX, nextXFL)
-		}
+		nextXFL = bisectPinnedLeftBound(lMax, leftUpper, s, baseXFX, quantizePinnedLeft(baseXFX, rawPhys))
 	}
 	nextXFR := baseXFX
 	if hasRight {
 		rawPhys := max(min((float64(srcPadBox.X)+float64(srcPadBox.Width)-float64(rMax))*float64(s)+float64(snapX), 0), float64(physLoRight))
-		nextXFR = quantizePinnedRight(baseXFX, rawPhys)
-		for steps := 0; steps < 256 && nextXFR < baseXFX && (pinnedRightBelowPhysBound(rMin, rightLower, s, baseXFX, nextXFR) || rMin+(nextXFR-baseXFX)/s < rightLower); steps++ {
-			nextXFR = backoffPinnedRight(rMin, s, baseXFX, nextXFR)
-		}
+		nextXFR = bisectPinnedRightBound(rMin, rightLower, s, baseXFX, quantizePinnedRight(baseXFX, rawPhys))
 	}
 	if hasLeft && hasRight {
 		nextXFL, nextXFR = solveTwoSidedPinnedOffsets(lMax, rMin, s, baseXFX, nextXFL, nextXFR)
@@ -1605,16 +1645,23 @@ func computePinnedRowMetricsFromState(
 	var leftInner, rightInner float32
 	if hasLeft {
 		lUnf, lFma := pinnedPhysEdgePair(lMax, s, nextXFL)
+		lOutUnf, lOutFma := pinnedPhysEdgePair(lMin, s, nextXFL)
 		leftInner = (max(lUnf, lFma) - baseXFX) / s
+		leftOuter := (min(lOutUnf, lOutFma) - baseXFX) / s
+		if !allFinite4(lUnf, lFma, lOutUnf, lOutFma) || !isFinite(leftInner) || !isFinite(leftOuter) {
+			return pinnedRowMetrics{}
+		}
 		centerClipLeft = max(centerClipLeft, leftInner)
 	}
 	if hasRight {
 		rUnf, rFma := pinnedPhysEdgePair(rMin, s, nextXFR)
+		rOutUnf, rOutFma := pinnedPhysEdgePair(rMax, s, nextXFR)
 		rightInner = (min(rUnf, rFma) - baseXFX) / s
+		rightOuter := (max(rOutUnf, rOutFma) - baseXFX) / s
+		if !allFinite4(rUnf, rFma, rOutUnf, rOutFma) || !isFinite(rightInner) || !isFinite(rightOuter) {
+			return pinnedRowMetrics{}
+		}
 		centerClipRight = min(centerClipRight, rightInner)
-	}
-	if !isFinite(nextXFL) || !isFinite(nextXFR) || !isFinite(centerClipLeft) || !isFinite(centerClipRight) {
-		return pinnedRowMetrics{}
 	}
 	showLeftEdge := hasLeft && nextXFL > baseXFX && centerClipRight > centerClipLeft && leftInner >= visLeft && leftInner <= visRight
 	showRightEdge := hasRight && nextXFR < baseXFX && centerClipRight > centerClipLeft && rightInner >= visLeft && rightInner <= visRight
@@ -2092,7 +2139,14 @@ func pinnedCenterViewport(m pinnedRowMetrics, childViewport Rect) (Rect, bool) {
 	return inter, true
 }
 
+// pinnedTrackViewport unprojects childViewport into a pinned zone's layout space.
+// Any non-finite input, invalid scale, or overflowed output degrades conservatively
+// to Rect{} (uncropped culling sentinel in Paint/Canvas) so valid track children
+// are never spuriously culled and non-finite coordinates never propagate.
 func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport Rect) Rect {
+	if !isFiniteBox(childViewport) {
+		return Rect{}
+	}
 	if childViewport.Empty() || m.zoneNextXF(zone) == m.baseXFX {
 		return childViewport
 	}
@@ -2102,15 +2156,16 @@ func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport R
 	inv := 1 / m.scale
 	x0 := m.unprojectZonePtX(zone, childViewport.X) - inv
 	x1 := m.unprojectZonePtX(zone, childViewport.X+childViewport.Width) + inv
-	if !isFinite(x0) || !isFinite(x1) || !isFinite(x1-x0) {
-		return Rect{}
-	}
-	return Rect{
+	out := Rect{
 		X:      x0,
 		Y:      childViewport.Y,
 		Width:  max(0, x1-x0),
 		Height: childViewport.Height,
 	}
+	if !isFiniteBox(out) {
+		return Rect{}
+	}
+	return out
 }
 
 func resolvePinnedLayerTheme(tree *treeStore, row *RenderNode, fallback *Theme) *Theme {

@@ -2626,33 +2626,58 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			t.Fatalf("quantizePinnedRight(0, -Inf) = %v, want -MaxFloat32", got)
 		}
 
-		// 3. backoffPinnedLeft / backoffPinnedRight non-finite and overflow-edge guards.
-		if got := backoffPinnedLeft(10, 1, nan32, 20); got != 0 {
-			t.Fatalf("backoffPinnedLeft(prevXFX=NaN) = %v, want 0", got)
+		// 3. Ordered float32 bit mapping + fail-closed overlap/bound predicates + <=32-step bit bisection.
+		orderedSamples := []float32{
+			-math.MaxFloat32, -1e8, -1, -math.SmallestNonzeroFloat32,
+			float32(math.Copysign(0, -1)), 0,
+			math.SmallestNonzeroFloat32, 1, 1e8, math.MaxFloat32,
 		}
-		if got := backoffPinnedLeft(nan32, 1, 5, 20); got != 5 {
-			t.Fatalf("backoffPinnedLeft(x=NaN) = %v, want 5", got)
+		var prevOrd uint32
+		for idx, v := range orderedSamples {
+			u := float32ToOrderedUint32(v)
+			if back := orderedUint32ToFloat32(u); back != v {
+				t.Fatalf("ordered float32 round-trip(%v) = %v", v, back)
+			}
+			if idx > 0 && u < prevOrd {
+				t.Fatalf("ordered float32 not monotonic at idx=%d (%v): %#x < %#x", idx, v, u, prevOrd)
+			}
+			prevOrd = u
 		}
-		if got := backoffPinnedLeft(10, 1e-40, 5, 20); got != 5 {
-			t.Fatalf("backoffPinnedLeft(s=1e-40) = %v, want 5", got)
-		}
-		if got := backoffPinnedLeft(1e10, 1e37, 5, 20); got != 5 {
-			t.Fatalf("backoffPinnedLeft(curEdge=+Inf) = %v, want 5", got)
-		}
-		if got := backoffPinnedRight(10, 1, nan32, -20); got != 0 {
-			t.Fatalf("backoffPinnedRight(prevXFX=NaN) = %v, want 0", got)
-		}
-		if got := backoffPinnedRight(nan32, 1, -5, -20); got != -5 {
-			t.Fatalf("backoffPinnedRight(x=NaN) = %v, want -5", got)
-		}
-		if got := backoffPinnedRight(10, 1e-40, -5, -20); got != -5 {
-			t.Fatalf("backoffPinnedRight(s=1e-40) = %v, want -5", got)
-		}
-		if got := backoffPinnedRight(-1e10, 1e37, -5, -20); got != -5 {
-			t.Fatalf("backoffPinnedRight(curEdge=-Inf) = %v, want -5", got)
+		if float32ToOrderedUint32(float32(math.Copysign(0, -1))) != float32ToOrderedUint32(0) {
+			t.Fatal("-0.0 and +0.0 must map to identical ordered uint32 key")
 		}
 
-		// 4. solveTwoSidedPinnedOffsets terminates cleanly on NaN/±Inf/extreme scale and step cap.
+		// Non-finite pairs must fail closed (return true) in all overlap/bound predicates.
+		if !pinnedZonesPhysOverlap(1e10, 2e10, 1e37, 0, 0) || !pinnedZonesPhysOverlap(nan32, 100, 1, 0, 0) {
+			t.Fatal("pinnedZonesPhysOverlap must fail closed (true) on non-finite edges")
+		}
+		if !pinnedLeftExceedsPhysBound(1e10, 2e10, 1e37, 0, 0) || !pinnedLeftExceedsPhysBound(nan32, 100, 1, 0, 0) {
+			t.Fatal("pinnedLeftExceedsPhysBound must fail closed (true) on non-finite edges")
+		}
+		if !pinnedRightBelowPhysBound(1e10, 0, 1e37, 0, 0) || !pinnedRightBelowPhysBound(nan32, 0, 1, 0, 0) {
+			t.Fatal("pinnedRightBelowPhysBound must fail closed (true) on non-finite edges")
+		}
+
+		// Wide row at scale=1.1 where cand exceeds bound by thousands of ULPs (>256 linear steps):
+		// bit-space bisection must converge exactly within <=32 steps to the maximal valid offset.
+		const wideScale = float32(1.1)
+		const wideBase = float32(-1e7)
+		leftGot := bisectPinnedLeftBound(1e7, 1e7+10, wideScale, wideBase, wideBase+10000)
+		if leftGot <= wideBase || !pinnedLeftWithinBound(1e7, 1e7+10, wideScale, wideBase, leftGot) {
+			t.Fatalf("bisectPinnedLeftBound(wide 1.1) invalid result: got=%v base=%v", leftGot, wideBase)
+		}
+		if nextUp := math.Nextafter32(leftGot, math.MaxFloat32); pinnedLeftWithinBound(1e7, 1e7+10, wideScale, wideBase, nextUp) {
+			t.Fatalf("bisectPinnedLeftBound(wide 1.1) not maximal: nextUp=%v also valid", nextUp)
+		}
+		rightGot := bisectPinnedRightBound(1e7+10, 1e7, wideScale, wideBase, wideBase-10000)
+		if rightGot >= wideBase || !pinnedRightWithinBound(1e7+10, 1e7, wideScale, wideBase, rightGot) {
+			t.Fatalf("bisectPinnedRightBound(wide 1.1) invalid result: got=%v base=%v", rightGot, wideBase)
+		}
+		if nextDown := math.Nextafter32(rightGot, -math.MaxFloat32); pinnedRightWithinBound(1e7+10, 1e7, wideScale, wideBase, nextDown) {
+			t.Fatalf("bisectPinnedRightBound(wide 1.1) not minimal: nextDown=%v also valid", nextDown)
+		}
+
+		// 4. solveTwoSidedPinnedOffsets terminates cleanly on NaN/±Inf/extreme scale and converges on wide rows.
 		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, nan32, 10, -10); l != 0 || r != 0 {
 			t.Fatalf("solveTwoSidedPinnedOffsets(prevXFX=NaN) = (%v,%v), want (0,0)", l, r)
 		}
@@ -2665,12 +2690,18 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		if l, r := solveTwoSidedPinnedOffsets(100, 200, 1, 0, nan32, negInf32); l != 0 || r != 0 {
 			t.Fatalf("solveTwoSidedPinnedOffsets(nextXFL=NaN,nextXFR=-Inf) = (%v,%v), want (0,0)", l, r)
 		}
-		// Exceeding 256 backoff steps falls back to (prevXFX, prevXFX) instead of spinning.
+		if l, r := solveTwoSidedPinnedOffsets(200, 100, 1, 0, 50, -50); l != 0 || r != 0 {
+			t.Fatalf("solveTwoSidedPinnedOffsets(lMax>rMin) = (%v,%v), want (0,0)", l, r)
+		}
 		if l, r := solveTwoSidedPinnedOffsets(100, 100, 1, 0, 1000, -1000); l != 0 || r != 0 {
-			t.Fatalf("solveTwoSidedPinnedOffsets(step-cap) = (%v,%v), want (0,0)", l, r)
+			t.Fatalf("solveTwoSidedPinnedOffsets(zero-gap) = (%v,%v), want (0,0)", l, r)
+		}
+		wideL, wideR := solveTwoSidedPinnedOffsets(1e7, 1e7+100, wideScale, wideBase, wideBase+50000, wideBase-50000)
+		if wideL <= wideBase || wideR >= wideBase || !pinnedTwoSidedWithinBound(1e7, 1e7+100, wideScale, wideBase, wideL, wideR) {
+			t.Fatalf("solveTwoSidedPinnedOffsets(wide 1.1) failed to converge: L=%v R=%v base=%v", wideL, wideR, wideBase)
 		}
 
-		// 5. pinnedZonePhysicalBounds & computePinnedRowMetricsFromState under extreme scales & non-finite inputs.
+		// 5. pinnedZonePhysicalBounds & computePinnedRowMetricsFromState under extreme scales & full-rect/outer-edge non-finite inputs.
 		geom := pinnedRowGeom{
 			hasStart: true, hasEnd: true,
 			startMinX: 0, startMaxX: 80, startW: 80,
@@ -2689,38 +2720,138 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			t.Fatalf("pinnedZonePhysicalBounds(1e37) non-finite: (%v,%v)", hi37, lo37)
 		}
 		rightOnlyGeom := pinnedRowGeom{hasEnd: true, endMinX: 520, endMaxX: 600, endW: 80}
-		leftOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 2e38, startW: 2e38}
+		leftInnerOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 2e38, startW: 2e38}
+		leftOuterOverflowGeom := pinnedRowGeom{hasStart: true, startMinX: -2e38, startMaxX: 0, startW: 2e38}
+		rightOuterOverflowGeom := pinnedRowGeom{hasEnd: true, endMinX: 0, endMaxX: 2e38, endW: 2e38}
 		badMetricCases := []struct {
 			name   string
 			geom   pinnedRowGeom
 			rowCB  Rect
+			rowPad Rect
 			srcPad Rect
 			snapX  float32
 			scale  float32
 			baseXF float32
 		}{
-			{"Scale1e-40", geom, rowCB, srcPad, 0, 1e-40, 0},
-			{"Scale1e37LeftOverflow", geom, rowCB, srcPad, 0, 1e37, 0},
-			{"Scale1e37RightOverflow", rightOnlyGeom, rowCB, srcPad, 0, 1e37, 0},
-			{"SnapXNaN", geom, rowCB, srcPad, nan32, 1, 0},
-			{"BaseXFXNegInf", geom, rowCB, srcPad, 0, 1, negInf32},
-			{"RowCBNaN", geom, Rect{X: nan32, Width: 600}, srcPad, 0, 1, 0},
-			{"VisLeftOverflow", geom, rowCB, srcPad, 1e5, 1e-35, 0},
-			{"LeftInnerOutputOverflow", leftOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
+			{"Scale1e-40", geom, rowCB, rowCB, srcPad, 0, 1e-40, 0},
+			{"Scale1e37LeftOverflow", geom, rowCB, rowCB, srcPad, 0, 1e37, 0},
+			{"Scale1e37RightOverflow", rightOnlyGeom, rowCB, rowCB, srcPad, 0, 1e37, 0},
+			{"SnapXNaN", geom, rowCB, rowCB, srcPad, nan32, 1, 0},
+			{"BaseXFXNegInf", geom, rowCB, rowCB, srcPad, 0, 1, negInf32},
+			{"RowCBXNaN", geom, Rect{X: nan32, Width: 600, Height: 40}, rowCB, srcPad, 0, 1, 0},
+			{"RowCBYInf", geom, Rect{X: 0, Y: posInf32, Width: 600, Height: 40}, rowCB, srcPad, 0, 1, 0},
+			{"RowCBHeightInf", geom, Rect{X: 0, Y: 0, Width: 600, Height: posInf32}, rowCB, srcPad, 0, 1, 0},
+			{"RowCBYPlusHInf", geom, Rect{X: 0, Y: math.MaxFloat32, Width: 600, Height: math.MaxFloat32}, rowCB, srcPad, 0, 1, 0},
+			{"RowPadBoxNaN", geom, rowCB, Rect{X: 0, Y: nan32, Width: 600, Height: 40}, srcPad, 0, 1, 0},
+			{"RowPadBoxHeightInf", geom, rowCB, Rect{X: 0, Y: 0, Width: 600, Height: posInf32}, srcPad, 0, 1, 0},
+			{"SrcPadBoxYInf", geom, rowCB, rowCB, Rect{X: 0, Y: posInf32, Width: 300, Height: 40}, 0, 1, 0},
+			{"SrcPadBoxHeightNaN", geom, rowCB, rowCB, Rect{X: 0, Y: 0, Width: 300, Height: nan32}, 0, 1, 0},
+			{"VisLeftOverflow", geom, rowCB, rowCB, srcPad, 1e5, 1e-35, 0},
+			{"LeftInnerOutputOverflow", leftInnerOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
+			{"LeftOuterOutputOverflow", leftOuterOverflowGeom, Rect{X: -3e38, Width: 3e38, Height: 40}, Rect{X: -3e38, Width: 3e38, Height: 40}, srcPad, 0, 0.5, -3e38},
+			{"RightOuterOutputOverflow", rightOuterOverflowGeom, Rect{X: 0, Width: 3e38, Height: 40}, Rect{X: 0, Width: 3e38, Height: 40}, srcPad, 0, 0.5, 3e38},
 		}
 		for _, tc := range badMetricCases {
-			if m := computePinnedRowMetricsFromState(tc.geom, tc.rowCB, tc.rowCB, tc.srcPad, tc.snapX, tc.scale, tc.baseXF); m.active {
+			if m := computePinnedRowMetricsFromState(tc.geom, tc.rowCB, tc.rowPad, tc.srcPad, tc.snapX, tc.scale, tc.baseXF); m.active {
 				t.Fatalf("%s: expected inactive metrics, got %+v", tc.name, m)
 			}
 		}
 
-		// 6. pinnedTrackViewport rejects extreme/invalid scale and overflowed unprojection.
-		vp := Rect{X: 100, Y: 0, Width: 200, Height: 40}
-		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e-40, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); !got.Empty() {
-			t.Fatalf("pinnedTrackViewport(scale=1e-40) = %+v, want empty", got)
+		// 6. pinnedSummaryUnprojectMargin non-finite & extreme-scale guards.
+		sumAnc := &RenderNode{kind: kindScrollView, flags: flagMounted | flagScrollable, bounds: Rect{X: nan32, Width: posInf32}}
+		sumAnc.ensureCold().scroll = &scrollCold{min: Point{X: negInf32}, max: Point{X: posInf32}}
+		sumRow := &RenderNode{kind: kindPinnedRow, flags: flagMounted, parentPtr: sumAnc}
+		if got := pinnedSummaryUnprojectMargin(sumRow, rowCB, 1e-40); got != 0 {
+			t.Fatalf("pinnedSummaryUnprojectMargin(1e-40) = %v, want 0", got)
 		}
-		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e20, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, Rect{X: 1e30, Width: 100, Height: 40}); !got.Empty() {
-			t.Fatalf("pinnedTrackViewport(overflow x0) = %+v, want empty", got)
+		if got := pinnedSummaryUnprojectMargin(sumRow, Rect{X: nan32, Width: 600}, 1); !isFinite(got) || got < 0 {
+			t.Fatalf("pinnedSummaryUnprojectMargin(NaN/Inf inputs) = %v, want finite >= 0", got)
+		}
+		if got := pinnedSummaryUnprojectMargin(sumRow, Rect{X: 0, Width: 1000}, 1e37); !isFinite(got) || got < 0 {
+			t.Fatalf("pinnedSummaryUnprojectMargin(1e37 phys overflow) = %v, want finite >= 0", got)
+		}
+
+		// 7. pinnedTrackViewport non-finite input/scale/output guards + Paint/Canvas consumer assertions.
+		vp := Rect{X: 100, Y: 0, Width: 200, Height: 40}
+		shiftedM := pinnedRowMetrics{active: true, scale: 1, baseXFX: -100, nextXFL: 0}
+		nonFiniteTrackVPs := []Rect{
+			{X: nan32, Y: 0, Width: 0, Height: 40},   // Empty()==true yet X=NaN must still return Rect{}
+			{X: nan32, Y: 0, Width: 200, Height: 40}, // X=NaN
+			{X: 0, Y: posInf32, Width: 200, Height: 40},
+			{X: 0, Y: 0, Width: 200, Height: posInf32},
+			{X: 0, Y: math.MaxFloat32, Width: 200, Height: math.MaxFloat32},
+		}
+		for idx, badVP := range nonFiniteTrackVPs {
+			if got := pinnedTrackViewport(shiftedM, pinnedZoneStart, badVP); got != (Rect{}) {
+				t.Fatalf("pinnedTrackViewport(badVP[%d]=%+v) = %+v, want zero Rect{}", idx, badVP, got)
+			}
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e-40, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, vp); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(scale=1e-40) = %+v, want zero Rect{}", got)
+		}
+		if got := pinnedTrackViewport(pinnedRowMetrics{active: true, scale: 1e20, baseXFX: -10, nextXFL: 0}, pinnedZoneStart, Rect{X: 1e30, Width: 100, Height: 40}); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(overflow x0) = %+v, want zero Rect{}", got)
+		}
+
+		// Consumer-level Paint & Canvas check: non-finite childViewport (Y=+Inf / X=NaN) degrades to
+		// uncropped Rect{} so valid pinned track children still paint and pass canvas check with 0 non-finite quads.
+		scrollRef := NewRef()
+		ctrl := NewScrollController()
+		cvTick := NewState(0)
+		cvComp := NewComputed(func(rc ReadContext) int { return cvTick.Get(rc) })
+		canvasPainted := 0
+		pinBg := NewStyle().Width(80).Height(40).Background(RGB(0x224466)).Build()
+		midBg := NewStyle().Width(200).Height(40).Background(RGB(0xdddddd)).Build()
+		consumerRoot := ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: ctrl,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Canvas(func(p *Painter) {
+					_ = cvComp.Get(p)
+					canvasPainted++
+					p.FillRect(0, 0, 60, 20, RGB(0x3388ee))
+				}).ID("pin-cv").Style(NewStyle().Width(80).Height(40).Build()),
+				Div().Style(midBg),
+				Div().Style(midBg),
+				Div().Style(pinBg),
+			).ID("consumer-row").Style(NewStyle().Width(560).Height(40).Build()),
+		}).Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Build())
+
+		hc := newPinnedHeadless(t, consumerRoot, 320, 80, 1)
+		tree := hc.win.pipeline.tree
+		pipe := hc.win.pipeline
+		hc.Run(func(any) { ctrl.ScrollToX(tree.baseCx(), 120, ScrollOptions{}) })
+		hc.Frame()
+		rowNode := mustFindPinnedNode(t, tree, "consumer-row")
+		for idx, badVP := range []Rect{
+			{X: 0, Y: posInf32, Width: 320, Height: 40},
+			{X: nan32, Y: 0, Width: 320, Height: 40},
+		} {
+			cvTick.Set(idx + 1)
+			if !pipe.walkPinnedRowCanvasCheck(rowNode, 1, badVP, 1) {
+				t.Fatalf("walkPinnedRowCanvasCheck spuriously culled pinned Canvas under badVP=%+v", badVP)
+			}
+			sc := &scene.Scene{}
+			sc.Reset(320, 80, scene.Color{})
+			sc.SetTransform(scene.Transform{Scale: 1})
+			sc.PushClip(scene.Rect{W: 320, H: 80})
+			sc.SetTransform(scene.Transform{Scale: 1, X: -120})
+			var tx presentRestartState
+			beforeCV := canvasPainted
+			pipe.paintPinnedRowTx(sc, rowNode, hc.app.Theme(), 1, badVP, 1, &tx, false)
+			if canvasPainted <= beforeCV {
+				t.Fatalf("paintPinnedRowTx spuriously culled pinned Canvas under badVP=%+v", badVP)
+			}
+			if len(sc.Quads) == 0 {
+				t.Fatalf("paintPinnedRowTx produced 0 quads under badVP=%+v", badVP)
+			}
+			for qi, q := range sc.Quads {
+				b := Rect{X: q.Bounds.X, Y: q.Bounds.Y, Width: q.Bounds.W, Height: q.Bounds.H}
+				if !isFiniteBox(b) {
+					t.Fatalf("paintPinnedRowTx leaked non-finite quad[%d]=%+v under badVP=%+v", qi, q.Bounds, badVP)
+				}
+			}
 		}
 	})
 }

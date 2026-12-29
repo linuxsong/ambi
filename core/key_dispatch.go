@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
-	"unsafe"
 )
 
 var (
@@ -20,12 +18,6 @@ func (r *inputRouter) inActiveDispatchRevoked() bool {
 
 func (r *inputRouter) withNodeEventCx(t *treeStore, n *RenderNode, fn func(*Cx)) {
 	cx, depth := r.pushEventCx(t, n, r.eventNow())
-	defer r.popEventCx(depth)
-	fn(cx)
-}
-
-func (r *inputRouter) withNodeEventCxKeepActionScope(t *treeStore, n *RenderNode, fn func(*Cx)) {
-	cx, depth := r.pushEventCxKeepActionScope(t, n, r.eventNow())
 	defer r.popEventCx(depth)
 	fn(cx)
 }
@@ -163,9 +155,9 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
 		return
 	}
-	r.win.dispatchVoidActionWithSingleReport(func() error {
-		return r.win.dispatchDirect(targetID, call)
-	})
+	if err := r.win.dispatchDirect(targetID, call); err != nil {
+		r.win.reportActionError(err)
+	}
 }
 
 func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {
@@ -350,15 +342,10 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 			return false
 		}
 		fromID := w.keyActionOriginID()
-		handled := false
-		w.dispatchVoidActionWithSingleReport(func() error {
-			var err error
-			handled, err = w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
-			if !handled {
-				return nil
-			}
-			return err
-		})
+		handled, err := w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
+		if handled && err != nil {
+			w.reportActionError(err)
+		}
 		if handled {
 			return true
 		}
@@ -634,7 +621,7 @@ func (w *Window) dispatchNodeChainOnly(from *RenderNode, call ActionCall, stopAt
 			return false, nil
 		}
 		if h, found := matchNodeActionHandler(cur, callMeta); found {
-			r.withNodeEventCxKeepActionScope(t, cur, func(cx *Cx) {
+			r.withNodeEventCx(t, cur, func(cx *Cx) {
 				err = h.run(cx, arg)
 			})
 			return true, err
@@ -664,7 +651,7 @@ func (w *Window) dispatchAppActionHandler(call ActionCall) (handled bool, err er
 		layoutDir: w.pipeline.tree.effectiveLayoutDir(),
 		now:       w.input.eventNow(),
 	}
-	tok := pushActiveUIAppKeepActionScope(w.app)
+	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
 	return true, h.run(cx, call.actionArg())
 }
@@ -746,426 +733,24 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 	return false, ErrNoHandler{Action: meta.name}
 }
 
-func makeAddressableValue(v reflect.Value) reflect.Value {
-	if !v.IsValid() || v.CanAddr() {
-		return v
-	}
-	if v.CanInterface() {
-		cp := reflect.New(v.Type()).Elem()
-		cp.Set(v)
-		return cp
-	}
-	return v
-}
-
-func unwrapInterfaceValueForEq(v reflect.Value) reflect.Value {
-	if !v.CanInterface() && v.CanAddr() {
-		v = reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
-	}
-	return makeAddressableValue(v.Elem())
-}
-
-func errorValuesEqual(a, b reflect.Value) bool {
-	if a.Kind() != b.Kind() {
-		return false
-	}
-	if a.IsValid() && a.Type() != b.Type() {
-		return false
-	}
-	switch a.Kind() {
-	case reflect.Bool:
-		return a.Bool() == b.Bool()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return a.Int() == b.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return a.Uint() == b.Uint()
-	case reflect.Float32, reflect.Float64:
-		return float64Equal(a.Float(), b.Float())
-	case reflect.Complex64, reflect.Complex128:
-		return complex128Equal(a.Complex(), b.Complex())
-	case reflect.String:
-		return a.String() == b.String()
-	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.UnsafePointer:
-		return a.Pointer() == b.Pointer()
-	case reflect.Slice:
-		return a.IsNil() == b.IsNil() && a.Len() == b.Len() && a.Cap() == b.Cap() && a.Pointer() == b.Pointer()
-	case reflect.Func:
-		if a.IsNil() || b.IsNil() {
-			return a.IsNil() && b.IsNil()
-		}
-		if a.CanAddr() && b.CanAddr() && a.Type().Size() == unsafe.Sizeof(uintptr(0)) {
-			return *(*uintptr)(a.Addr().UnsafePointer()) == *(*uintptr)(b.Addr().UnsafePointer())
-		}
-		return false
-	case reflect.Interface:
-		if a.IsNil() || b.IsNil() {
-			return a.IsNil() && b.IsNil()
-		}
-		return errorValuesEqual(unwrapInterfaceValueForEq(a), unwrapInterfaceValueForEq(b))
-	case reflect.Array:
-		for i := range a.Len() {
-			if !errorValuesEqual(a.Index(i), b.Index(i)) {
-				return false
-			}
-		}
-		return true
-	case reflect.Struct:
-		for i := range a.NumField() {
-			if !errorValuesEqual(a.Field(i), b.Field(i)) {
-				return false
-			}
-		}
-		return true
-	default:
-		return !a.IsValid()
-	}
-}
-
-// errMatchesRecorded reports whether err matches any error already recorded in
-// the active lexical action-report slice. Fast-paths simple float-free and
-// interface-free comparable types with direct interface equality; falls back
-// to shallow value identity via errorValuesEqual so NaN floats, closures, and
-// uncomparable shallow containers match reflexively without panicking.
-func errMatchesRecorded(err error, recorded []error) bool {
-	vErr := reflect.ValueOf(err)
-	errType := vErr.Type()
-	fastEq := vErr.Comparable() && !typeContainsFloat(errType) && !typeContainsInterface(errType)
-	if !fastEq {
-		vErr = makeAddressableValue(vErr)
-	}
-	for _, rec := range recorded {
-		if fastEq {
-			if any(err) == any(rec) {
-				return true
-			}
-			continue
-		}
-		if reflect.TypeOf(rec) == errType && errorValuesEqual(vErr, makeAddressableValue(reflect.ValueOf(rec))) {
-			return true
-		}
-	}
-	return false
-}
-
-// isNodeInvalidInput checks a single node's direct shallow match against
-// ErrInvalidInput. Uses any(...) == any(...) to avoid errorlint while safely
-// handling uncomparable error types.
-func isNodeInvalidInput(err error) bool {
-	if any(err) == any(ErrInvalidInput) {
-		return true
-	}
-	iser, ok := err.(interface{ Is(error) bool })
-	return ok && iser.Is(ErrInvalidInput)
-}
-
-// singleChainIsInvalidInput iteratively inspects a single-wrapper chain from
-// head down to its leaf or multi-error terminal, checking each wrapper and
-// the terminal node itself via isNodeInvalidInput and stopping at any
-// multi-error node without descending into its children.
-func singleChainIsInvalidInput(head error) bool {
-	for cur := head; cur != nil; {
-		if isNodeInvalidInput(cur) {
-			return true
-		}
-		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
-			return false
-		}
-		u, ok := cur.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		cur = u.Unwrap()
-	}
-	return false
-}
-
-func singleChainPrefixIsInvalidInput(head error, steps int) bool {
-	cur := head
-	for range steps {
-		if isNodeInvalidInput(cur) {
-			return true
-		}
-		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			cur = u.Unwrap()
-		}
-	}
-	return false
-}
-
-// unwrapSingleErrorChain iteratively descends arbitrary-depth single-wrapper
-// chains in two stack-safe passes:
-//
-//	Pass 1 checks whether any node in the chain matches an already-reported error
-//	in recorded and whether the chain reaches a multi-error node (Unwrap() []error).
-//	Any multi-error node or wrapper ancestor above a multi-error descendant NEVER
-//	invokes Is(ErrInvalidInput) before descending so sibling business errors are
-//	preserved.
-//	Pass 2 runs ONLY when the chain has no multi-error descendant, delegating to
-//	singleChainIsInvalidInput(err).
-type unwrappedErrChain struct {
-	terminal          error
-	suppressed        bool
-	suppressedInvalid bool
-	invalid           bool
-}
-
-func unwrapSingleErrorChain(err error, recorded []error) unwrappedErrChain {
-	cur := err
-	var terminal error
-	hasMultiDescendant := false
-	for steps := 0; ; steps++ {
-		if len(recorded) > 0 && errMatchesRecorded(cur, recorded) {
-			supInv := errors.Is(cur, ErrInvalidInput)
-			invalid := false
-			if !supInv && steps > 0 {
-				invalid = singleChainPrefixIsInvalidInput(err, steps)
-			}
-			return unwrappedErrChain{
-				suppressed:        true,
-				suppressedInvalid: supInv,
-				invalid:           invalid,
-			}
-		}
-		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
-			hasMultiDescendant = true
-			terminal = cur
-			break
-		}
-		u, ok := cur.(interface{ Unwrap() error })
-		if !ok {
-			terminal = cur
-			break
-		}
-		inner := u.Unwrap()
-		if inner == nil {
-			terminal = cur
-			break
-		}
-		cur = inner
-	}
-	if hasMultiDescendant {
-		return unwrappedErrChain{terminal: terminal}
-	}
-	if singleChainIsInvalidInput(err) {
-		return unwrappedErrChain{invalid: true}
-	}
-	return unwrappedErrChain{terminal: terminal}
-}
-
-type errFilterFrame struct {
-	node                 error
-	parentIdx            int
-	hasSuppressedInvalid bool
-}
-
-type errFilterTask struct {
-	err       error
-	parentIdx int
-}
-
-func markSuppressedInvalidAncestors(frames []errFilterFrame, parentIdx int) {
-	for idx := parentIdx; idx >= 0 && !frames[idx].hasSuppressedInvalid; idx = frames[idx].parentIdx {
-		frames[idx].hasSuppressedInvalid = true
-	}
-}
-
-// filterActionErrorForReport iteratively walks root with an explicit stack
-// (no depth cutoff), stripping already-reported branches and ErrInvalidInput
-// wrappers/leaves while preserving unaffected business errors. Non-empty
-// multi-error frames and their single-wrapper ancestors classify ErrInvalidInput
-// whenever their own subtree contains no suppressed ErrInvalidInput branch,
-// avoiding both false negatives under pruned==true and double-counting on custom
-// recursive-Is multi-error wrappers.
-// Mathematical postcondition: reportable == nil || !errors.Is(reportable, ErrInvalidInput).
-func filterActionErrorForReport(root error, recorded []error) (hasInvalid, pruned bool, reportable error) {
-	work := []errFilterTask{{err: root, parentIdx: -1}}
-	var frames []errFilterFrame
-	var kept []error
-
-	for len(work) > 0 {
-		task := work[len(work)-1]
-		work = work[:len(work)-1]
-		un := unwrapSingleErrorChain(task.err, recorded)
-		if un.suppressed {
-			pruned = true
-			if un.invalid {
-				hasInvalid = true
-			}
-			if task.parentIdx >= 0 && un.suppressedInvalid {
-				markSuppressedInvalidAncestors(frames, task.parentIdx)
-			}
-			continue
-		}
-		if un.invalid {
-			hasInvalid = true
-			pruned = true
-			continue
-		}
-		multi, isMulti := un.terminal.(interface{ Unwrap() []error })
-		if !isMulti {
-			kept = append(kept, task.err)
-			continue
-		}
-		children := multi.Unwrap()
-		frameIdx := len(frames)
-		hasNonNil := false
-		for _, child := range slices.Backward(children) {
-			if child != nil {
-				hasNonNil = true
-				work = append(work, errFilterTask{err: child, parentIdx: frameIdx})
-			}
-		}
-		if !hasNonNil {
-			if singleChainIsInvalidInput(task.err) {
-				hasInvalid = true
-				pruned = true
-				continue
-			}
-			kept = append(kept, task.err)
-			continue
-		}
-		frames = append(frames, errFilterFrame{
-			node:      task.err,
-			parentIdx: task.parentIdx,
-		})
-	}
-
-	for i := range frames {
-		if !frames[i].hasSuppressedInvalid && singleChainIsInvalidInput(frames[i].node) {
-			hasInvalid = true
-			pruned = true
-			break
-		}
-	}
-
-	if len(kept) == 0 {
-		return hasInvalid, pruned, nil
-	}
-	if !pruned {
-		return false, false, root
-	}
-	if len(kept) == 1 {
-		return hasInvalid, true, kept[0]
-	}
-	return hasInvalid, true, errors.Join(kept...)
-}
-
-// reportDispatchClassifiedError routes a non-nil dispatch error through D033
-// classification: live window bound to the same live writable App ->
-// reportWindowError; closed/windowless/mismatched-window with live writable
-// App -> recordAppError. Returns true iff the error was actually recorded,
-// guaranteeing callers append to reportedErrs ONLY when reported.
-func reportDispatchClassifiedError(w *Window, app *App, err error) bool {
-	if w != nil && !w.closed && w.app != nil && w.app == app && w.app.isAlive() && !w.app.isVerifyReadOnly() {
-		w.reportWindowError(err)
-		return true
-	}
-	if app != nil && app.isAlive() && !app.isVerifyReadOnly() {
-		app.recordAppError(err)
-		return true
-	}
-	return false
-}
-
-func (a *App) reportedErrMark() int {
-	if a.actions == nil {
-		return 0
-	}
-	return len(a.actions.reportedErrs)
-}
-
-func (a *App) reportedErrsSince(start int) []error {
-	if a.actions == nil || start >= len(a.actions.reportedErrs) {
-		return nil
-	}
-	return a.actions.reportedErrs[start:]
-}
-
-func (a *App) recordActionReportedErr(err error) {
-	if !a.isAlive() {
+func (w *Window) reportActionError(err error) {
+	if w == nil || err == nil {
 		return
 	}
-	r := a.ensureActions()
-	r.reportedErrs = append(r.reportedErrs, err)
-}
-
-func (a *App) truncateActionReportedErrs(mark int) {
-	if a.actions != nil && mark < len(a.actions.reportedErrs) {
-		r := a.actions
-		clear(r.reportedErrs[mark:])
-		r.reportedErrs = r.reportedErrs[:mark]
+	if !w.closed {
+		w.reportWindowError(err)
+		return
 	}
-}
-
-func (a *App) leaveActionReportDepth(startReported int) {
-	a.actionReportDepth--
-	if a.actionReportDepth == 0 {
-		a.truncateActionReportedErrs(startReported)
+	if w.app != nil {
+		w.app.recordAppError(err)
 	}
-}
-
-func (w *Window) dispatchVoidActionWithSingleReport(run func() error) {
-	app := w.app
-	prevDepth := app.actionReportDepth
-	mark := app.reportedErrMark()
-	app.actionReportDepth = 0
-	defer func() {
-		app.truncateActionReportedErrs(mark)
-		app.actionReportDepth = prevDepth
-	}()
-	_ = w.dispatchActionWithSingleReport(run)
-}
-
-// dispatchActionWithSingleReport executes run inside the App's single UI-thread
-// lexical error-dedup stack. All 3 callers (Cx.Dispatch, activateNodeCore,
-// dispatchKeyL4Bindings) guarantee w.app != nil before entering. Always returns
-// err unmodified.
-func (w *Window) dispatchActionWithSingleReport(run func() error) error {
-	app := w.app
-	prevDepth := app.actionReportDepth
-	app.actionReportDepth = prevDepth + 1
-	startReported := app.reportedErrMark()
-	defer app.leaveActionReportDepth(startReported)
-	err := run()
-	if err == nil {
-		return nil
-	}
-	hasInvalid, pruned, reportErr := filterActionErrorForReport(err, app.reportedErrsSince(startReported))
-	if reportErr == nil {
-		if hasInvalid && reportDispatchClassifiedError(w, app, ErrInvalidInput) && prevDepth > 0 {
-			app.recordActionReportedErr(err)
-		}
-		return err
-	}
-	if hasInvalid {
-		// Record 1 ErrInvalidInput ledger entry without triggering OnError, then
-		// pass the purified reportErr so reportWindowError/recordAppError never
-		// swallows persistErr.
-		_ = reportDispatchClassifiedError(w, app, ErrInvalidInput)
-	}
-	if reportDispatchClassifiedError(w, app, reportErr) && prevDepth > 0 {
-		app.recordActionReportedErr(err)
-		if pruned {
-			app.recordActionReportedErr(reportErr)
-		}
-	}
-	return err
-}
-
-// reportDispatchPreReject routes pre-rejected Cx.Dispatch errors through
-// reportDispatchClassifiedError and records err in the caller App's active
-// lexical dedup slice ONLY when actually reported inside an active dispatch stack.
-func reportDispatchPreReject(w *Window, app *App, err error) error {
-	if reportDispatchClassifiedError(w, app, err) && app != nil && app.actionReportDepth > 0 {
-		app.recordActionReportedErr(err)
-	}
-	return err
 }
 
 // Dispatch invokes call directly starting from cx's live bound node (falling
 // back to the window's active key-action origin when cx has no live eligible
 // node) up through ancestors and then the App handler, without modal truncation
-// (D033). Non-nil errors are reported once per App lexical dispatch stack.
+// (D033). Dispatch returns any error synchronously to the caller and does not
+// report it to App.OnError or Headless.Errors() (D4666).
 func (cx *Cx) Dispatch(call ActionCall) error {
 	if cx == nil {
 		return errInvalidActionCall
@@ -1180,19 +765,17 @@ func (cx *Cx) Dispatch(call ActionCall) error {
 	}
 	checkWindowStateWriteAllowed(app, pipe, "Cx.Dispatch")
 	if _, ok := validActionCallMeta(call); !ok {
-		return reportDispatchPreReject(cx.win, app, errInvalidActionCall)
+		return errInvalidActionCall
 	}
 	w := cx.win
 	if w == nil || w.closed || !w.actionDispatchReady() || w.input.inActiveDispatchRevoked() {
-		return reportDispatchPreReject(w, app, context.Canceled)
+		return context.Canceled
 	}
-	return w.dispatchActionWithSingleReport(func() error {
-		originID := cx.nodeID
-		if !originID.Valid() || !nodeEligibleForActionHandler(w.pipeline.tree.arena.resolve(originID)) {
-			originID = w.keyActionOriginID()
-		}
-		return w.dispatchDirect(originID, call)
-	})
+	originID := cx.nodeID
+	if !originID.Valid() || !nodeEligibleForActionHandler(w.pipeline.tree.arena.resolve(originID)) {
+		originID = w.keyActionOriginID()
+	}
+	return w.dispatchDirect(originID, call)
 }
 
 // Activate programmatically activates the live node bound to r in cx's window

@@ -344,7 +344,6 @@ type App struct {
 	sysOps                 atomic.Pointer[appSystemOps]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
-	actionReportDepth      uint32
 	exclusivePhase         atomic.Uint32
 }
 
@@ -860,19 +859,11 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 }
 
 func (a *App) beginBatch() activeUIAppToken {
-	return a.beginBatchWithActionScope(true)
-}
-
-func (a *App) beginBatchKeepActionScope() activeUIAppToken {
-	return a.beginBatchWithActionScope(false)
-}
-
-func (a *App) beginBatchWithActionScope(resetActionScope bool) activeUIAppToken {
 	if a == nil {
 		return activeUIAppToken{}
 	}
 	a.checkUIThread("App.Batch")
-	tok := pushActiveUIAppWithActionScope(a, resetActionScope)
+	tok := pushActiveUIApp(a)
 	a.batchDepth++
 	return tok
 }
@@ -899,7 +890,7 @@ func (a *App) Batch(fn func()) {
 		fn()
 		return
 	}
-	tok := a.beginBatchKeepActionScope()
+	tok := a.beginBatch()
 	completed := false
 	defer func() {
 		a.endBatch(completed, tok)
@@ -1673,7 +1664,7 @@ func (c *computedContext) attachGuard(target *App) {
 }
 
 func (c *computedContext) popActiveApp() {
-	if c == nil || (!c.activeAppTok.pushed && c.activeAppTok.actionScopeApp == nil) {
+	if c == nil || !c.activeAppTok.pushed {
 		return
 	}
 	tok := c.activeAppTok

@@ -134,11 +134,10 @@ func actionHandlersMetaEqual(a, b []ActionHandler) bool {
 }
 
 type actionRegistry struct {
-	active       map[string]*actionMeta
-	registered   map[string]*actionMeta
-	bindings     map[string]*actionMeta
-	nextSeq      uint64
-	reportedErrs []error
+	active     map[string]*actionMeta
+	registered map[string]*actionMeta
+	bindings   map[string]*actionMeta
+	nextSeq    uint64
 }
 
 func (a *App) ensureActions() *actionRegistry {

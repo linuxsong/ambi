@@ -627,15 +627,10 @@ type activeUIAppEntry struct {
 }
 
 type activeUIAppToken struct {
-	prevApp                  *App
-	actionScopeApp           *App
-	gid                      uint64
-	prevDepth                int
-	actionReportMark         int
-	prevAppActionReportMark  int
-	prevActionReportDepth    uint32
-	prevAppActionReportDepth uint32
-	pushed                   bool
+	gid       uint64
+	prevApp   *App
+	prevDepth int
+	pushed    bool
 }
 
 type activeUIAppsState struct {
@@ -647,35 +642,14 @@ type activeUIAppsState struct {
 var activeUIApps activeUIAppsState
 
 func pushActiveUIApp(a *App) activeUIAppToken {
-	return pushActiveUIAppWithActionScope(a, true)
-}
-
-func pushActiveUIAppKeepActionScope(a *App) activeUIAppToken {
-	return pushActiveUIAppWithActionScope(a, false)
-}
-
-func pushActiveUIAppWithActionScope(a *App, resetActionScope bool) activeUIAppToken {
 	if a == nil {
 		return activeUIAppToken{}
 	}
-	var tok activeUIAppToken
-	if gid := a.uiGID.Load(); gid != 0 {
-		tok = pushActiveUIAppForGID(gid, a)
+	gid := a.uiGID.Load()
+	if gid == 0 {
+		return activeUIAppToken{}
 	}
-	if resetActionScope {
-		if a.actionReportDepth > 0 {
-			tok.actionScopeApp = a
-			tok.prevActionReportDepth = a.actionReportDepth
-			tok.actionReportMark = a.reportedErrMark()
-			a.actionReportDepth = 0
-		}
-		if tok.pushed && tok.prevApp != nil && tok.prevApp != a && tok.prevApp.actionReportDepth > 0 {
-			tok.prevAppActionReportDepth = tok.prevApp.actionReportDepth
-			tok.prevAppActionReportMark = tok.prevApp.reportedErrMark()
-			tok.prevApp.actionReportDepth = 0
-		}
-	}
-	return tok
+	return pushActiveUIAppForGID(gid, a)
 }
 
 func pushActiveUIAppForGID(gid uint64, a *App) activeUIAppToken {
@@ -736,14 +710,6 @@ func pushActiveUIAppForGID(gid uint64, a *App) activeUIAppToken {
 }
 
 func popActiveUIApp(tok activeUIAppToken) {
-	if tok.prevAppActionReportDepth > 0 {
-		tok.prevApp.truncateActionReportedErrs(tok.prevAppActionReportMark)
-		tok.prevApp.actionReportDepth = tok.prevAppActionReportDepth
-	}
-	if a := tok.actionScopeApp; a != nil {
-		a.truncateActionReportedErrs(tok.actionReportMark)
-		a.actionReportDepth = tok.prevActionReportDepth
-	}
 	if !tok.pushed {
 		return
 	}

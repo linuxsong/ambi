@@ -529,7 +529,7 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 	if fn == nil {
 		return
 	}
-	tok := pushActiveUIAppKeepActionScope(s.ownerApp)
+	tok := pushActiveUIApp(s.ownerApp)
 	defer popActiveUIApp(tok)
 	buf := &TextEditBuffer{
 		state: s,

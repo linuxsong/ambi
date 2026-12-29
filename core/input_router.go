@@ -676,17 +676,9 @@ func freezeOfflineNodeCx(tree *treeStore, n *RenderNode, now time.Time, bounds R
 }
 
 func (r *inputRouter) pushEventCx(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
-	return r.pushEventCxWithActionScope(tree, n, now, true)
-}
-
-func (r *inputRouter) pushEventCxKeepActionScope(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
-	return r.pushEventCxWithActionScope(tree, n, now, false)
-}
-
-func (r *inputRouter) pushEventCxWithActionScope(tree *treeStore, n *RenderNode, now time.Time, resetActionScope bool) (*Cx, int) {
 	depth := r.eventCxDepth
 	r.eventCxDepth++
-	tok := pushActiveUIAppWithActionScope(treeApp(tree), resetActionScope)
+	tok := pushActiveUIApp(treeApp(tree))
 	if depth < len(r.eventCxStack) {
 		r.eventActiveAppStack[depth] = tok
 		cx := &r.eventCxStack[depth]

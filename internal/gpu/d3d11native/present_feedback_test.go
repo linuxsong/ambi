@@ -90,6 +90,32 @@ func TestPresentTrackerDuplicateCountAndSkipThenExact(t *testing.T) {
 	if n := tr.settleOK(2, 1, 800, 850, out[:]); n != 1 || out[0].Disjoint || out[0].SubmitID != 402 || out[0].SyncQPC != 800 {
 		t.Fatalf("subsequent exact frame 402 = (n:%d %+v), want valid SyncQPC=800", n, out[0])
 	}
+
+	// Invalid diff == 0 samples (e.g. SyncRefreshCount == 0) emit Disjoint and
+	// must not advance lastSettled, so later entries at the same PresentCount
+	// continue draining (whether subsequent samples stay invalid or recover).
+	tr.reset()
+	tr.enqueue(501, 4, 900)
+	if n := tr.settleOK(4, 0, 910, 920, out[:]); n != 1 || !out[0].Disjoint || out[0].SyncQPC != 0 || out[0].SubmitID != 501 {
+		t.Fatalf("invalid frame 501 = (n:%d %+v), want Disjoint 501", n, out[0])
+	}
+	if tr.hasSettled {
+		t.Fatal("invalid diff==0 sample must not advance hasSettled/lastSettled")
+	}
+	tr.enqueue(502, 4, 930)
+	if n := tr.settleOK(4, 0, 940, 950, out[:]); n != 1 || !out[0].Disjoint || out[0].SyncQPC != 0 || out[0].SubmitID != 502 {
+		t.Fatalf("subsequent invalid frame 502 = (n:%d %+v), want Disjoint 502", n, out[0])
+	}
+	if tr.hasSettled || tr.count != 0 {
+		t.Fatalf("expected unset cursor and empty ring after invalid drain, got hasSettled=%v count=%d", tr.hasSettled, tr.count)
+	}
+	tr.enqueue(503, 4, 960)
+	if n := tr.settleOK(4, 1, 970, 980, out[:]); n != 1 || out[0].Disjoint || out[0].SyncQPC != 970 || out[0].SubmitID != 503 {
+		t.Fatalf("recovered valid frame 503 = (n:%d %+v), want valid SyncQPC=970", n, out[0])
+	}
+	if !tr.hasSettled || tr.lastSettled != 4 {
+		t.Fatalf("valid match did not advance cursor: hasSettled=%v lastSettled=%d", tr.hasSettled, tr.lastSettled)
+	}
 }
 
 func TestPresentTrackerZeroTimestampsEvictionAndDrain(t *testing.T) {

@@ -74,7 +74,9 @@ func (t *presentTracker) enqueue(submitID uint64, presentCount uint32, qpcNow in
 // sample using wrap-safe 32-bit PresentCount arithmetic. Skipped frames emit
 // Disjoint feedback instead of borrowing a newer frame's SyncQPC timestamp.
 // A single GetFrameStatistics sample maps to at most one frame, so matching
-// diff == 0 breaks immediately and is the only path that advances lastSettled.
+// diff == 0 breaks immediately. Only a valid matched sample advances
+// lastSettled so repeated invalid samples at the same PresentCount still drain
+// pending entries as Disjoint instead of pinning them in the ring.
 func (t *presentTracker) settleOK(statCount, syncRefreshCount uint32, syncQPC, qpcNow int64, out []RawPresentFeedback) int {
 	if t.count == 0 {
 		return 0
@@ -109,11 +111,11 @@ func (t *presentTracker) settleOK(statCount, syncRefreshCount uint32, syncQPC, q
 		}
 		if valid {
 			sample.SyncQPC = syncQPC
+			t.hasSettled = true
+			t.lastSettled = statCount
 		}
 		out[n] = sample
 		n++
-		t.hasSettled = true
-		t.lastSettled = statCount
 		break
 	}
 	return n

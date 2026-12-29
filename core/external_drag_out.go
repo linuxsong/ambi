@@ -654,8 +654,8 @@ func (hc *headlessCore) TriggerExternalDragNode(nodeID uint64, chosen uint8) (an
 		return DataPackage{}, 0, ErrCanceled
 	}
 	allowed &= allDropOperations
-	if allowed == DropNone {
-		return DataPackage{}, 0, fmt.Errorf("%w: ExternalDraggable returned empty allowed operations", ErrInvalidInput)
+	if allowed == DropNone || pkg.IsEmpty() {
+		return DataPackage{}, 0, nil
 	}
 	prep, err := prepareDataPackage(pkg)
 	if !w.isHeadlessExternalDragOutStartLive(srcID, hideGenBefore, commitGenBefore) {

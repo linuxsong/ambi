@@ -30,6 +30,7 @@ const (
 	maxFileNameBytes  = 255
 	minFSASuffixLen   = 2
 	maxFSASuffixLen   = 16
+	maxSettledDialogs = 4096
 )
 
 var errFileIO = errors.New("platform/web: file I/O failed")
@@ -360,6 +361,8 @@ type webFileState struct {
 	mu             sync.Mutex
 	dialogResults  []webFileDialogResult
 	settledDialogs map[fileDialogKey]struct{}
+	settledRing    []fileDialogKey
+	settledHead    int
 	handles        map[uint64]*webFileHandle
 	nextHandleID   uint64
 	ioOps          map[uint64]chan fileIOResult
@@ -436,10 +439,28 @@ func (s *webFileState) isDialogDuplicateLocked(reqID uint64, kind fileDialogKind
 }
 
 func (s *webFileState) markDialogSettledLocked(reqID uint64, kind fileDialogKind) {
+	key := fileDialogKey{reqID: reqID, kind: kind}
+	if _, exists := s.settledDialogs[key]; exists {
+		return
+	}
 	if s.settledDialogs == nil {
 		s.settledDialogs = make(map[fileDialogKey]struct{})
 	}
-	s.settledDialogs[fileDialogKey{reqID: reqID, kind: kind}] = struct{}{}
+	if len(s.settledRing) < maxSettledDialogs {
+		s.settledRing = append(s.settledRing, key)
+	} else {
+		evicted := s.settledRing[s.settledHead]
+		delete(s.settledDialogs, evicted)
+		s.settledRing[s.settledHead] = key
+		s.settledHead = (s.settledHead + 1) % maxSettledDialogs
+	}
+	s.settledDialogs[key] = struct{}{}
+}
+
+func (s *webFileState) clearSettledDialogsLocked() {
+	s.settledDialogs = nil
+	s.settledRing = nil
+	s.settledHead = 0
 }
 
 func (s *webFileState) markDialogSettled(reqID uint64, kind fileDialogKind) {
@@ -829,7 +850,7 @@ func (s *webFileState) drainForTeardown() (deliveries []filePendingDelivery, rem
 	s.mu.Lock()
 	remoteResults = s.dialogResults
 	s.dialogResults = nil
-	s.settledDialogs = nil
+	s.clearSettledDialogsLocked()
 	for _, h := range s.handles {
 		openHandles = append(openHandles, h)
 	}
@@ -842,7 +863,7 @@ func (s *webFileState) releaseTeardownRemoteDialogs(remoteResults []webFileDialo
 		s.releaseRemoteDialogFiles(res)
 	}
 	s.mu.Lock()
-	s.settledDialogs = nil
+	s.clearSettledDialogsLocked()
 	s.mu.Unlock()
 }
 

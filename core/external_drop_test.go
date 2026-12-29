@@ -2288,3 +2288,274 @@ func TestExternalDragMidFrameHandlerSwapBusyLeaveAndFlushAbortCallOldHandler(t *
 		})
 	}
 }
+
+func TestExternalDropConfirmedOpBubblesAndRechecksMatchAllowed(t *testing.T) {
+	t.Parallel()
+	t.Run("bubbles_past_inner_files_target_to_outer_text", func(t *testing.T) {
+		t.Parallel()
+		var outerDrops, innerDrops int
+		var gotOuter ExternalDropEvent
+		root := Div().ID("outer").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+				return DropMove
+			}).
+			OnExternalDrop(DataFormatText, func(_ *Cx, ev ExternalDropEvent) bool {
+				outerDrops++
+				gotOuter = ev
+				return true
+			}).
+			Children(
+				Column(
+					Div().Style(NewStyle().Width(100).Height(50).Build()),
+					Div().ID("inner").
+						Style(NewStyle().Width(100).Height(50).Build()).
+						OnExternalDrop(DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+							innerDrops++
+							_ = ev.Data.Close()
+							return true
+						}),
+				),
+			)
+		hc, _, _ := newExtTestHeadless(t, root)
+
+		// Hover outer exposed area so outer negotiates DropMove.
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
+			t.Fatalf("hover outer op = %v, want DropMove", DropOperation(op))
+		}
+		spyFile := &extSpyFile{name: "ignored.txt"}
+		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:        platform.ExternalDragDrop,
+			X:           20,
+			Y:           70,
+			Formats:     platform.ClipboardText | platform.ClipboardFiles,
+			Allowed:     platform.DragCopy | platform.DragMove,
+			AllowedSet:  true,
+			ConfirmedOp: platform.DragMove,
+			Data:        platform.ClipboardData{Text: "bubbled", HasText: true},
+			FileHandles: []platform.FileHandle{spyFile},
+		})
+		if op != platform.DragMove || innerDrops != 0 || outerDrops != 1 {
+			t.Fatalf("bubbled drop: op=%v innerDrops=%d outerDrops=%d, want DragMove, 0, 1", op, innerDrops, outerDrops)
+		}
+		if gotOuter.Data.Text != "bubbled" || len(gotOuter.Data.Files) != 0 || gotOuter.Allowed != (DropCopy|DropMove) || gotOuter.Operation != DropMove {
+			t.Fatalf("outer event = %+v, want Text=bubbled Files=0 Allowed=Copy|Move Op=Move", gotOuter)
+		}
+		if spyFile.closeCalls.Load() != 1 {
+			t.Fatalf("unaccepted file closeCalls = %d, want 1", spyFile.closeCalls.Load())
+		}
+	})
+
+	t.Run("leave_recheck_uses_match_allowed", func(t *testing.T) {
+		t.Parallel()
+		var hc *headlessCore
+		var zoneALeaves, zoneBDrops int
+		root := Column(
+			Div().ID("zoneA").
+				Style(NewStyle().Width(100).Height(50).Build()).
+				OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+					if ev.Leave {
+						zoneALeaves++
+						if idB, _ := hc.win.pipeline.tree.lookupByID("zoneB"); idB.Valid() {
+							if nB := hc.win.pipeline.tree.arena.resolve(idB); nB != nil && nB.cold != nil && nB.cold.interact != nil && nB.cold.interact.extDnd != nil {
+								nB.cold.interact.extDnd.accept = DataFormatFiles
+							}
+						}
+						return DropNone
+					}
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true }),
+			Div().ID("zoneB").
+				Style(NewStyle().Width(100).Height(50).Build()).
+				OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool {
+					zoneBDrops++
+					return true
+				}),
+		)
+		hc, _, _ = newExtTestHeadless(t, root)
+
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropCopy {
+			t.Fatalf("hover zoneA op = %v, want DropCopy", DropOperation(op))
+		}
+		spyFile := &extSpyFile{name: "recheck.txt"}
+		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:        platform.ExternalDragDrop,
+			X:           20,
+			Y:           70,
+			Formats:     platform.ClipboardText | platform.ClipboardFiles,
+			Allowed:     platform.DragCopy | platform.DragMove,
+			AllowedSet:  true,
+			ConfirmedOp: platform.DragMove,
+			Data:        platform.ClipboardData{Text: "recheck", HasText: true},
+			FileHandles: []platform.FileHandle{spyFile},
+		})
+		if op != platform.DragNone || zoneALeaves != 1 || zoneBDrops != 0 || spyFile.closeCalls.Load() != 1 {
+			t.Fatalf("leave recheck with matchAllowed: op=%v leaves=%d dropsB=%d closed=%d, want DragNone, 1, 0, 1",
+				op, zoneALeaves, zoneBDrops, spyFile.closeCalls.Load())
+		}
+	})
+}
+
+func TestExternalDropMalformedImagePartialTolerance(t *testing.T) {
+	t.Parallel()
+	var drops, leaves int
+	var gotEv ExternalDropEvent
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDragOver(func(_ *Cx, ev ExternalDropEvent) DropOperation {
+			if ev.Leave {
+				leaves++
+				return DropNone
+			}
+			return DropCopy
+		}).
+		OnExternalDrop(DataFormatText|DataFormatImage, func(_ *Cx, ev ExternalDropEvent) bool {
+			drops++
+			gotEv = ev
+			return true
+		})
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Malformed ImageBytes alongside valid Text drops the broken image and delivers Text.
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:       "keep-text",
+			HasText:    true,
+			ImageBytes: []byte("not-a-valid-png"),
+			ImageType:  "image/png",
+		},
+	})
+	if op != platform.DragCopy || drops != 1 || gotEv.Data.Text != "keep-text" || gotEv.Data.Image != nil || gotEv.Formats != DataFormatText {
+		t.Fatalf("malformed ImageBytes + Text: op=%v drops=%d text=%q img=%v formats=%v",
+			op, drops, gotEv.Data.Text, gotEv.Data.Image, gotEv.Formats)
+	}
+
+	// 2. Malformed ImageBytes alone leaves an empty package -> returns DragNone and retires hover.
+	if hop := hc.DragExternalAt(20, 20, uint16(DataFormatImage), uint8(DropCopy), true); DropOperation(hop) != DropCopy {
+		t.Fatalf("hover before malformed-only image op = %v, want DropCopy", DropOperation(hop))
+	}
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			ImageBytes: []byte("not-a-valid-png"),
+			ImageType:  "image/png",
+		},
+	})
+	if op != platform.DragNone || drops != 1 || leaves != 1 || hc.win.input.extDrag.active {
+		t.Fatalf("malformed ImageBytes only: op=%v drops=%d leaves=%d active=%v, want DragNone, 1, 1, false",
+			op, drops, leaves, hc.win.input.extDrag.active)
+	}
+
+	// 3. Malformed PendingImage alongside valid Text drops the image and delivers Text.
+	emptyImg := image.NewRGBA(image.Rect(0, 0, 0, 0))
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "keep-text-pending",
+			HasText: true,
+			Image:   &readyPendingImage{img: emptyImg},
+		},
+	})
+	if op != platform.DragCopy || drops != 2 || gotEv.Data.Text != "keep-text-pending" || gotEv.Data.Image != nil {
+		t.Fatalf("malformed PendingImage + Text: op=%v drops=%d text=%q img=%v",
+			op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+
+	// 4. Valid PendingImage alongside Text delivers both representations.
+	validImg := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	validImg.SetRGBA(0, 0, color.RGBA{G: 255, A: 255})
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "both-ok",
+			HasText: true,
+			Image:   &readyPendingImage{img: validImg},
+		},
+	})
+	if op != platform.DragCopy || drops != 3 || gotEv.Data.Text != "both-ok" || gotEv.Data.Image == nil || gotEv.Data.Image.Bounds().Size() != image.Pt(2, 2) {
+		t.Fatalf("valid PendingImage + Text: op=%v drops=%d text=%q img=%v",
+			op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+
+	// 5. Malformed PendingImage alone returns DragNone.
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data:       platform.ClipboardData{Image: &readyPendingImage{img: emptyImg}},
+	})
+	if op != platform.DragNone || drops != 3 {
+		t.Fatalf("malformed PendingImage only: op=%v drops=%d, want DragNone, 3", op, drops)
+	}
+}
+
+func TestExternalDropStreamPathReentryAbortsBeforeConsuming(t *testing.T) {
+	t.Parallel()
+	var hc *headlessCore
+	var drops int
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+			return DropCopy
+		}).
+		OnExternalDrop(DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+			drops++
+			_ = ev.Data.Close()
+			return true
+		})
+	hc, _, _ = newExtTestHeadless(t, root)
+
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatFiles), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
+	}
+	reenterSpy := &extSpyFile{
+		name: "reenter.txt",
+		onPath: func(int32) string {
+			hc.win.hide()
+			return "/tmp/reenter.txt"
+		},
+	}
+	peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:        platform.ExternalDragDrop,
+		X:           20,
+		Y:           20,
+		Formats:     platform.ClipboardFiles,
+		Allowed:     platform.DragCopy,
+		AllowedSet:  true,
+		Data:        platform.ClipboardData{Files: []string{"/tmp/local-path.txt"}},
+		FileHandles: []platform.FileHandle{reenterSpy, peerSpy},
+	})
+	if op != platform.DragNone || drops != 0 {
+		t.Fatalf("reentrant Path() hide drop: op=%v drops=%d, want DragNone, 0", op, drops)
+	}
+	if reenterSpy.closeCalls.Load() != 1 || peerSpy.closeCalls.Load() != 1 || hc.win.input.extDrag.active {
+		t.Fatalf("reentrant Path() cleanup: reenter=%d peer=%d active=%v, want 1, 1, false",
+			reenterSpy.closeCalls.Load(), peerSpy.closeCalls.Load(), hc.win.input.extDrag.active)
+	}
+}

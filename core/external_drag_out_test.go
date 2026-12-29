@@ -1328,3 +1328,64 @@ func TestExternalDraggableDoneOnNeedsFramePanicStillClosesFilesAndCallsOnEnd(t *
 			spyFile.closeCalls.Load(), endCalls, gotOp, hc.app.hasActiveExternalDragOut())
 	}
 }
+
+func TestExternalDraggableHeadlessSilentCancelOnDropNoneOrEmptyPackage(t *testing.T) {
+	t.Parallel()
+	var payload DataPackage
+	var allowedRet DropOperation
+	var endCalls int
+	root := Div().ID("src").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
+			return payload, allowedRet
+		}, func(_ *Cx, _ DropOperation) {
+			endCalls++
+		})
+	hc, _, _ := newExtDragOutTestHC(t, nil, root)
+	id, _ := hc.win.pipeline.tree.lookupByID("src")
+
+	// 1. allowed == DropNone silently cancels and closes any owned files.
+	spy1 := &extSpyFile{name: "drop-none.txt", path: "/tmp/drop-none.txt"}
+	payload = DataPackage{Files: []FileHandle{spy1}}
+	allowedRet = DropNone
+	raw, allowed, err := hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy))
+	if err != nil || allowed != 0 || !raw.(DataPackage).IsEmpty() {
+		t.Fatalf("DropNone trigger: raw=%+v allowed=%v err=%v, want empty, 0, nil", raw, allowed, err)
+	}
+	if spy1.closeCalls.Load() != 1 || endCalls != 0 || hc.app.hasActiveExternalDragOut() || hc.app.extDragOutStarting {
+		t.Fatalf("DropNone state: closed=%d endCalls=%d active=%v starting=%v",
+			spy1.closeCalls.Load(), endCalls, hc.app.hasActiveExternalDragOut(), hc.app.extDragOutStarting)
+	}
+
+	// 2. Unknown operation bits masked to DropNone also silently cancel and close files.
+	spy2 := &extSpyFile{name: "masked-none.txt", path: "/tmp/masked-none.txt"}
+	payload = DataPackage{Text: "masked", hasText: true, Files: []FileHandle{spy2}}
+	allowedRet = DropOperation(0x80)
+	raw, allowed, err = hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy))
+	if err != nil || allowed != 0 || !raw.(DataPackage).IsEmpty() || spy2.closeCalls.Load() != 1 || endCalls != 0 {
+		t.Fatalf("masked DropNone: raw=%+v allowed=%v err=%v closed=%d endCalls=%d",
+			raw, allowed, err, spy2.closeCalls.Load(), endCalls)
+	}
+
+	// 3. Empty DataPackage with non-empty allowed silently cancels.
+	payload = DataPackage{}
+	allowedRet = DropCopy
+	raw, allowed, err = hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy))
+	if err != nil || allowed != 0 || !raw.(DataPackage).IsEmpty() || endCalls != 0 {
+		t.Fatalf("empty DataPackage: raw=%+v allowed=%v err=%v endCalls=%d", raw, allowed, err, endCalls)
+	}
+
+	// 4. Malformed non-empty payload still surfaces prepareDataPackage error and closes files.
+	spy3 := &extSpyFile{name: "bad-img.txt", path: "/tmp/bad-img.txt"}
+	payload = DataPackage{
+		Image: image.NewRGBA(image.Rect(0, 0, 0, 0)),
+		Files: []FileHandle{spy3},
+	}
+	allowedRet = DropCopy
+	if _, _, err := hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("malformed payload err = %v, want ErrInvalidInput", err)
+	}
+	if spy3.closeCalls.Load() != 1 || endCalls != 0 {
+		t.Fatalf("malformed payload cleanup: closed=%d endCalls=%d, want 1, 0", spy3.closeCalls.Load(), endCalls)
+	}
+}

@@ -531,7 +531,7 @@ func buildDropPathHandles(paths []string) ([]FileHandle, []string, bool) {
 	return out, cleaned, true
 }
 
-func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) (DataPackage, bool) {
+func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) DataPackage {
 	var pkg DataPackage
 	pkg.Sensitive = filtered.Sensitive
 	if accept&DataFormatText != 0 && (filtered.HasText || filtered.Text != "") {
@@ -549,20 +549,16 @@ func buildDropBasePackage(filtered platform.ClipboardData, accept DataFormat) (D
 	}
 	if accept&DataFormatImage != 0 {
 		if len(filtered.ImageBytes) > 0 {
-			img, err := decodeClipboardImage(filtered.ImageBytes, filtered.ImageType)
-			if err != nil {
-				return DataPackage{}, false
+			if img, err := decodeClipboardImage(filtered.ImageBytes, filtered.ImageType); err == nil {
+				pkg.Image = img
 			}
-			pkg.Image = img
 		} else if filtered.Image != nil && filtered.Image.Image() != nil {
-			img, err := validateAndClonePackageImage(filtered.Image.Image())
-			if err != nil {
-				return DataPackage{}, false
+			if img, err := validateAndClonePackageImage(filtered.Image.Image()); err == nil {
+				pkg.Image = img
 			}
-			pkg.Image = img
 		}
 	}
-	return pkg, true
+	return pkg
 }
 
 // consumeAndPartitionDropFiles atomically consumes streamTr (making the caller's
@@ -823,7 +819,11 @@ func (w *Window) deliverExternalDrop(
 		actualFormats |= DataFormatFiles
 	}
 	allowed := resolveExternalDropAllowed(ev, r.extDrag)
-	target := findExternalDropTarget(r.tree(), pos, actualFormats, allowed)
+	matchAllowed := allowed
+	if ev.ConfirmedOp != platform.DragNone {
+		matchAllowed &= DropOperation(ev.ConfirmedOp)
+	}
+	target := findExternalDropTarget(r.tree(), pos, actualFormats, matchAllowed)
 	if target == nil {
 		completed = true
 		return platform.DragNone
@@ -836,7 +836,7 @@ func (w *Window) deliverExternalDrop(
 			return platform.DragNone
 		}
 		target = r.tree().arena.resolve(targetID)
-		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, actualFormats, allowed) {
+		if !nodeEligibleForExternalDrop(r.tree(), target) || !nodeMatchesExternalDrop(target, actualFormats, matchAllowed) {
 			completed = true
 			return platform.DragNone
 		}
@@ -848,11 +848,7 @@ func (w *Window) deliverExternalDrop(
 		return platform.DragNone
 	}
 	filtered := platform.FilterClipboardData(ev.Data, platform.ClipboardFormat(accept))
-	basePkg, imgOK := buildDropBasePackage(filtered, accept)
-	if !imgOK {
-		completed = true
-		return platform.DragNone
-	}
+	basePkg := buildDropBasePackage(filtered, accept)
 
 	var pathHandles []FileHandle
 	var pathClean []string
@@ -876,6 +872,10 @@ func (w *Window) deliverExternalDrop(
 			completed = true
 			return platform.DragNone
 		}
+		if r.externalDragDispatchAborted() || !w.isLiveVisibleForExternalDrag() {
+			completed = true
+			return platform.DragNone
+		}
 	}
 
 	pathHandlesHandedOff = true
@@ -887,14 +887,7 @@ func (w *Window) deliverExternalDrop(
 		completed = true
 		return platform.DragNone
 	}
-	effAllowed := constrainAllowedForFiles(allowed, len(pkg.Files) > 0)
-	if ev.ConfirmedOp != platform.DragNone {
-		effAllowed &= DropOperation(ev.ConfirmedOp)
-	}
-	if effAllowed == DropNone {
-		completed = true
-		return platform.DragNone
-	}
+	effAllowed := constrainAllowedForFiles(matchAllowed, len(pkg.Files) > 0)
 	var finalOp DropOperation
 	if r.extDrag.active && r.extDrag.targetID == targetID {
 		finalOp = constrainExternalDropOp(r.extDrag.negotiatedOp, effAllowed)

@@ -1153,3 +1153,88 @@ func TestWebFileStateConcurrentReleaseRemoteDialogFilesAndTeardownClear(t *testi
 		t.Fatalf("settledDialogs remained populated after teardown release: %v", td.settledDialogs)
 	}
 }
+
+func TestWebFileStateSettledDialogsBoundedFIFOEviction(t *testing.T) {
+	state := newWebFileState()
+
+	// Register a live Save handle for reqID=1 to verify hasLiveSaveHandleLocked
+	// remains authoritative regardless of settledDialogs FIFO eviction.
+	state.handles = map[uint64]*webFileHandle{
+		1: {
+			stateRef:  &state,
+			id:        1,
+			mode:      fileModeWrite,
+			backendID: 1,
+			state:     hStreamOpen,
+		},
+	}
+
+	// Fill up to exact capacity (cap = maxSettledDialogs).
+	for i := uint64(1); i <= maxSettledDialogs; i++ {
+		state.markDialogSettled(i, fileDialogOpen)
+	}
+	state.mu.Lock()
+	if len(state.settledDialogs) != maxSettledDialogs || len(state.settledRing) != maxSettledDialogs || state.settledHead != 0 {
+		t.Fatalf("at cap: map=%d ring=%d head=%d, want %d, %d, 0",
+			len(state.settledDialogs), len(state.settledRing), state.settledHead, maxSettledDialogs, maxSettledDialogs)
+	}
+	if !state.isDialogDuplicateLocked(1, fileDialogOpen) || !state.isDialogDuplicateLocked(maxSettledDialogs, fileDialogOpen) {
+		t.Fatal("expected oldest and newest keys marked settled at cap")
+	}
+	state.mu.Unlock()
+
+	// Re-marking existing keys must be a no-op without consuming extra ring slots or evicting.
+	state.markDialogSettled(1, fileDialogOpen)
+	state.markDialogSettled(maxSettledDialogs, fileDialogOpen)
+	state.mu.Lock()
+	if len(state.settledDialogs) != maxSettledDialogs || state.settledHead != 0 || !state.isDialogDuplicateLocked(1, fileDialogOpen) {
+		t.Fatalf("idempotent re-mark mutated ring: map=%d head=%d", len(state.settledDialogs), state.settledHead)
+	}
+	state.mu.Unlock()
+
+	// cap + 1 triggers FIFO eviction of the oldest key (reqID=1).
+	state.markDialogSettled(maxSettledDialogs+1, fileDialogOpen)
+	state.mu.Lock()
+	if len(state.settledDialogs) != maxSettledDialogs || len(state.settledRing) != maxSettledDialogs || state.settledHead != 1 {
+		t.Fatalf("at cap+1: map=%d ring=%d head=%d, want %d, %d, 1",
+			len(state.settledDialogs), len(state.settledRing), state.settledHead, maxSettledDialogs, maxSettledDialogs)
+	}
+	if state.isDialogDuplicateLocked(1, fileDialogOpen) {
+		t.Fatal("oldest key (reqID=1, Open) was not evicted at cap+1")
+	}
+	if !state.isDialogDuplicateLocked(2, fileDialogOpen) || !state.isDialogDuplicateLocked(maxSettledDialogs+1, fileDialogOpen) {
+		t.Fatal("expected reqID=2 and reqID=cap+1 to remain settled after eviction")
+	}
+	if !state.isDialogDuplicateLocked(1, fileDialogSave) {
+		t.Fatal("live Save handle must remain duplicate-protected independent of settledDialogs eviction")
+	}
+	state.mu.Unlock()
+
+	// Wrap around the full ring buffer and verify bounded length and exact window.
+	const total = maxSettledDialogs*2 + 5
+	for i := uint64(maxSettledDialogs + 2); i <= total; i++ {
+		state.markDialogSettled(i, fileDialogOpen)
+	}
+	state.mu.Lock()
+	if len(state.settledDialogs) != maxSettledDialogs || len(state.settledRing) != maxSettledDialogs || state.settledHead != 5 {
+		t.Fatalf("after wrap-around: map=%d ring=%d head=%d, want %d, %d, 5",
+			len(state.settledDialogs), len(state.settledRing), state.settledHead, maxSettledDialogs, maxSettledDialogs)
+	}
+	oldestRetained := uint64(total - maxSettledDialogs + 1)
+	if state.isDialogDuplicateLocked(oldestRetained-1, fileDialogOpen) {
+		t.Fatalf("key %d should have been evicted after wrap-around", oldestRetained-1)
+	}
+	if !state.isDialogDuplicateLocked(oldestRetained, fileDialogOpen) || !state.isDialogDuplicateLocked(total, fileDialogOpen) {
+		t.Fatalf("expected [%d..%d] retained after wrap-around", oldestRetained, total)
+	}
+	state.mu.Unlock()
+
+	// Teardown clears map, ring, and head so state does not leak memory.
+	_, _, _ = state.drainForTeardown()
+	state.mu.Lock()
+	if state.settledDialogs != nil || state.settledRing != nil || state.settledHead != 0 {
+		t.Fatalf("drainForTeardown did not reset settled ring: map=%v ring=%v head=%d",
+			state.settledDialogs, state.settledRing, state.settledHead)
+	}
+	state.mu.Unlock()
+}

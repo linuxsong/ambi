@@ -374,6 +374,11 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 				wakeOnUnwindSafe(w, app, false)
 			}
 		}
+		if completed && app != nil && app.windowRunDepth == 0 && ffiOutboundAllowed() {
+			if h := app.host.Load(); h != nil {
+				h.flushDeferredZeroWindowSettle()
+			}
+		}
 	}()
 	fn(cbCx)
 	completed = true

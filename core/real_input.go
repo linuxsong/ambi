@@ -119,9 +119,9 @@ func (wh *realWindowHost) handlePointer(e platform.PointerEvent) {
 	if !e.Time.IsZero() {
 		wh.noteInputTime(e.Time)
 	}
-	wh.beginTx()
-	defer wh.endTx()
-	wh.win.sendPointer(ev)
+	wh.runTx(func() {
+		wh.win.sendPointer(ev)
+	})
 }
 
 func (wh *realWindowHost) handleScroll(e platform.ScrollEvent) {
@@ -134,12 +134,12 @@ func (wh *realWindowHost) handleScroll(e platform.ScrollEvent) {
 	if !e.Time.IsZero() {
 		wh.noteInputTime(e.Time)
 	}
-	wh.beginTx()
-	defer wh.endTx()
-	wh.win.sendWheel(WheelEvent{
-		Position:  Point{X: e.X, Y: e.Y},
-		Delta:     Point{X: e.DX, Y: e.DY},
-		Modifiers: mapPlatformModifiers(e.Mods),
+	wh.runTx(func() {
+		wh.win.sendWheel(WheelEvent{
+			Position:  Point{X: e.X, Y: e.Y},
+			Delta:     Point{X: e.DX, Y: e.DY},
+			Modifiers: mapPlatformModifiers(e.Mods),
+		})
 	})
 }
 
@@ -153,25 +153,28 @@ func (wh *realWindowHost) handleKey(e platform.KeyEvent) bool {
 	if !e.Time.IsZero() {
 		wh.noteInputTime(e.Time)
 	}
-	wh.beginTx()
-	defer wh.endTx()
-	ke := KeyEvent{
-		Key:       KeyName(e.Key),
-		Text:      e.Text,
-		Modifiers: mapPlatformModifiers(e.Mods),
-		Repeat:    e.Repeat,
-	}
-	if !e.TextInputCandidate {
-		return wh.win.sendKey(ke)
-	}
-	return wh.win.sendKeyWithFallback(ke, e.Text, true)
+	var handled bool
+	wh.runTx(func() {
+		ke := KeyEvent{
+			Key:       KeyName(e.Key),
+			Text:      e.Text,
+			Modifiers: mapPlatformModifiers(e.Mods),
+			Repeat:    e.Repeat,
+		}
+		if !e.TextInputCandidate {
+			handled = wh.win.sendKey(ke)
+			return
+		}
+		handled = wh.win.sendKeyWithFallback(ke, e.Text, true)
+	})
+	return handled
 }
 
 func (wh *realWindowHost) handleText(s string) {
 	if s == "" || !wh.canDispatchEvent() {
 		return
 	}
-	wh.beginTx()
-	defer wh.endTx()
-	wh.win.sendText(s)
+	wh.runTx(func() {
+		wh.win.sendText(s)
+	})
 }

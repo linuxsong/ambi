@@ -550,13 +550,34 @@ func newApp() *App {
 	return a
 }
 
+// closeStoppingChLocked idempotently closes a.stoppingCh without mutating
+// a.lifeState or a.closedCh. Callers must hold a.postMu.
+func (a *App) closeStoppingChLocked() {
+	select {
+	case <-a.stoppingCh:
+	default:
+		close(a.stoppingCh)
+	}
+}
+
 // enterAppClosingLocked is the sole transition point from appAlive to appClosing.
 // Callers must hold a.postMu.
 func (a *App) enterAppClosingLocked() {
 	if a.lifeState == appAlive {
 		a.lifeState = appClosing
-		close(a.stoppingCh)
+		a.closeStoppingChLocked()
 	}
+}
+
+// canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
+func (a *App) canAcceptExternalPostLocked() bool {
+	if a.lifeState != appAlive {
+		return false
+	}
+	if h := a.host.Load(); h != nil && !h.acceptingPosts.Load() {
+		return false
+	}
+	return true
 }
 
 // NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
@@ -1158,13 +1179,17 @@ func (a *App) runPostBatch(batch []func()) {
 		a.postQueue = rem
 	}()
 	for idx = range batch {
+		if !a.admitUserCallback() {
+			completed = true
+			return
+		}
 		batch[idx]()
 	}
 	completed = true
 }
 
 func (a *App) drainPostQueue() {
-	for len(a.postQueue) > 0 {
+	for len(a.postQueue) > 0 && a.admitUserCallback() {
 		batch := a.postQueue
 		a.postQueue = nil
 		a.runPostBatch(batch)
@@ -1193,6 +1218,10 @@ func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 		a.pendingEffects = rem
 	}()
 	for idx = range batch {
+		if !a.admitUserCallback() {
+			completed = true
+			return
+		}
 		r := batch[idx]
 		if r == nil {
 			continue
@@ -1226,7 +1255,7 @@ func (a *App) clearPendingEffectsAndSelectors() {
 
 func (a *App) drainPendingEffects() {
 	depth := 0
-	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
+	for (len(a.pendingEffects) > 0 || len(a.pendingSel) > 0) && a.admitUserCallback() {
 		if depth >= maxEffectFlushDepth {
 			a.clearPendingEffectsAndSelectors()
 			// Clear runaway queues before dispatching OnError so a panicking handler cannot wedge queued flags.

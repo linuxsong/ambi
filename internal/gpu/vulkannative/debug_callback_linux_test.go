@@ -9,9 +9,9 @@ import (
 )
 
 func TestVKDebugUtilsCallbackGuardsFFIPanic(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 

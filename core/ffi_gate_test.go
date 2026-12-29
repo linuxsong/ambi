@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,8 +17,21 @@ import (
 )
 
 // TestFFIGateASTClosure ensures core/ffi_gate.go is the sole consumer of
-// platform FFI fatal state across all non-test core/*.go files.
+// platform FFI fatal state across all non-test core/*.go files (including
+// aliased or dot-imported platform references).
 func TestFFIGateASTClosure(t *testing.T) {
+	const platformImportPath = "github.com/linuxsong/ambi/internal/platform"
+	forbiddenPlatformSyms := map[string]bool{
+		"ActiveFFITripped":            true,
+		"ActiveFFIGuard":              true,
+		"BeginActiveFFIGuard":         true,
+		"EndActiveFFIGuard":           true,
+		"HandleUnscopedFFIPanic":      true,
+		"ResetProcessFFIFatalForTest": true,
+		"NewFFIGuard":                 true,
+		"CatchActiveFFIPanic":         true,
+	}
+
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("ReadDir(.): %v", err)
@@ -32,23 +46,41 @@ func TestFFIGateASTClosure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseFile(%s): %v", name, err)
 		}
+		platIdents := make(map[string]bool)
+		dotImported := false
+		for _, imp := range f.Imports {
+			path, uerr := strconv.Unquote(imp.Path.Value)
+			if uerr != nil || path != platformImportPath {
+				continue
+			}
+			if imp.Name == nil {
+				platIdents["platform"] = true
+			} else if imp.Name.Name == "." {
+				dotImported = true
+				t.Errorf("%s: dot-import of %s is forbidden in core/", fset.Position(imp.Pos()), platformImportPath)
+			} else if imp.Name.Name != "_" {
+				platIdents[imp.Name.Name] = true
+			}
+		}
+
 		ast.Inspect(f, func(n ast.Node) bool {
+			if dotImported {
+				if id, ok := n.(*ast.Ident); ok && forbiddenPlatformSyms[id.Name] {
+					t.Errorf("%s: dot-imported %s is forbidden; route through core/ffi_gate.go",
+						fset.Position(id.Pos()), id.Name)
+				}
+			}
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			selName := sel.Sel.Name
-			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "platform" {
-				switch selName {
-				case "ActiveFFITripped", "ActiveFFIGuard":
-					t.Errorf("%s: direct reference to platform.%s is forbidden; route through core/ffi_gate.go",
-						fset.Position(sel.Pos()), selName)
-				case "CatchActiveFFIPanic":
-					if name != "real_app.go" {
-						t.Errorf("%s: platform.CatchActiveFFIPanic may only be wired in core/real_app.go",
-							fset.Position(sel.Pos()))
-					}
+			if id, ok := sel.X.(*ast.Ident); ok && platIdents[id.Name] && forbiddenPlatformSyms[selName] {
+				if selName == "CatchActiveFFIPanic" && name == "real_app.go" {
+					return true
 				}
+				t.Errorf("%s: direct reference to %s.%s is forbidden; route through core/ffi_gate.go",
+					fset.Position(sel.Pos()), id.Name, selName)
 			}
 			if selName == "Tripped" || selName == "Fatal" {
 				t.Errorf("%s: direct .%s() call is forbidden outside core/ffi_gate.go",

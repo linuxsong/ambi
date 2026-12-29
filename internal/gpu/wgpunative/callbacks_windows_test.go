@@ -27,9 +27,9 @@ func TestWindowsCallbacksNilMessageAndPanicGuard(t *testing.T) {
 		t.Fatalf("wgpuUncapturedErrorCB(nil) = %d, want 0", got)
 	}
 
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 

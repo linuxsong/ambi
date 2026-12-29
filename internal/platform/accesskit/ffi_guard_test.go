@@ -22,9 +22,9 @@ func TestGuardedFactoryReturnsMinimalUpdateOnTripAndPanic(t *testing.T) {
 		return 0xBEEF
 	}
 
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -60,9 +60,9 @@ func TestGuardedFactoryReturnsMinimalUpdateOnTripAndPanic(t *testing.T) {
 }
 
 func TestGuardedFactoryHandlesNilLibraryGracefully(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -73,9 +73,9 @@ func TestGuardedFactoryHandlesNilLibraryGracefully(t *testing.T) {
 
 func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -100,10 +100,11 @@ func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
 
 	// Windows uintptr action path.
 	platform.EndActiveFFIGuard(g)
+	g.DisarmWatchdog()
 	platform.ResetProcessFFIFatalForTest()
+	defer platform.ResetProcessFFIFatalForTest()
 	g2 := platform.NewFFIGuard(nil)
 	defer g2.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g2)
 	defer platform.EndActiveFFIGuard(g2)
 
@@ -127,9 +128,9 @@ func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
 
 func TestGuardedLifecycleCallbacks(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -149,10 +150,11 @@ func TestGuardedLifecycleCallbacks(t *testing.T) {
 	}
 
 	platform.EndActiveFFIGuard(g)
+	g.DisarmWatchdog()
 	platform.ResetProcessFFIFatalForTest()
+	defer platform.ResetProcessFFIFatalForTest()
 	g2 := platform.NewFFIGuard(nil)
 	defer g2.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g2)
 	defer platform.EndActiveFFIGuard(g2)
 	guardedVoidCallback(4, func(uintptr) { panic("deactivate-boom") })

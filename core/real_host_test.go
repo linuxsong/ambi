@@ -1487,7 +1487,7 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 					triggered = true
 					plat.getAppHandler().Terminate()
 					assertDeferredInPlace(a, gpuBE.surfaces[0])
-					w.host.endTx()
+					w.host.endTx(true)
 
 				case "nestedTxFocusInOnActiveChange":
 					var w *Window
@@ -2063,7 +2063,7 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		if fw.requestFrameCnt != req {
 			t.Fatalf("nested finishFrameTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
 		}
-		w.host.endTx()
+		w.host.endTx(true)
 		if fw.requestFrameCnt != req+1 {
 			t.Fatalf("outer endTx did not flush merged deferred wake once: got %d, want %d", fw.requestFrameCnt, req+1)
 		}
@@ -2074,11 +2074,11 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		w.host.beginTx()
 		w.host.beginTx()
 		rootSig.Set(5)
-		w.host.endTx()
+		w.host.endTx(true)
 		if fw.requestFrameCnt != req {
 			t.Fatalf("inner endTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
 		}
-		w.host.endTx()
+		w.host.endTx(true)
 		if fw.requestFrameCnt != req+1 {
 			t.Fatalf("outer endTx did not coalesce to 1 RequestFrame: got %d, want %d", fw.requestFrameCnt, req+1)
 		}
@@ -2111,7 +2111,7 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 			t.Fatalf("nested Frame due-timer wake propagation mismatch: req=%d->%d deferred=%v",
 				req, fw.requestFrameCnt, w.host.needsDeferredWake)
 		}
-		w.host.endTx()
+		w.host.endTx(true)
 		if fw.requestFrameCnt != req+1 {
 			t.Fatalf("outer endTx did not flush propagated due-timer wake: got %d, want %d", fw.requestFrameCnt, req+1)
 		}

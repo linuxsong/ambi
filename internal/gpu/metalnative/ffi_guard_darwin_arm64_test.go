@@ -21,9 +21,9 @@ func TestMetalNativeCompletionCallbacksGuardFFIPanics(t *testing.T) {
 		deviceRegistry.mu.Unlock()
 		defer unregisterDevice(id)
 
+		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
-		defer platform.ResetProcessFFIFatalForTest()
 		platform.BeginActiveFFIGuard(g)
 		defer platform.EndActiveFFIGuard(g)
 
@@ -57,9 +57,9 @@ func TestMetalNativeCompletionCallbacksGuardFFIPanics(t *testing.T) {
 		deviceRegistry.mu.Unlock()
 		defer unregisterDevice(id)
 
+		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
-		defer platform.ResetProcessFFIFatalForTest()
 		platform.BeginActiveFFIGuard(g)
 		defer platform.EndActiveFFIGuard(g)
 

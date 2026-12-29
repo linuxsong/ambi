@@ -10,9 +10,9 @@ import (
 
 func TestGuardedGetPreeditZeroesOutputsOnPanicAndTrip(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -62,9 +62,9 @@ func TestGuardedGetPreeditZeroesOutputsOnPanicAndTrip(t *testing.T) {
 
 func TestGuardedWPECapturesPanicAndShortCircuits(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 

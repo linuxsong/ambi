@@ -554,6 +554,9 @@ func (s fileDialogStartSpec) validateOptions() (corebridge.FileDialogRequestDTO,
 }
 
 func (a *App) startFileDialog(spec fileDialogStartSpec) {
+	if !ffiOutboundAllowed() {
+		return
+	}
 	parentWin := spec.parentWin()
 	validParent := parentWin
 	if validParent != nil && (validParent.app != a || validParent.closed) {
@@ -912,7 +915,7 @@ func (a *App) onFileDialogSavePathCallback(entry *activeFilePanel, path string, 
 
 func (a *App) postFileDialogImmediateResult(entry *activeFilePanel, err error) {
 	a.postExternal(func() {
-		if !a.canAcceptWindow() {
+		if !a.canAcceptWindow() || !a.admitUserCallback() {
 			return
 		}
 		a.deliverFileDialogResult(entry, nil, err)
@@ -947,15 +950,18 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	entry.cancelPanel()
 	a.removeFilePanel(entry)
 
-	// 3. Silence ONLY on whole-App shutdown (D4474 #2).
-	if !a.canAcceptWindow() || cause == cancelByAppClose {
+	// 3. Silence ONLY on whole-App shutdown (D4474 #2) or FFI fatal unwind.
+	if !a.canAcceptWindow() || !a.admitUserCallback() || cause == cancelByAppClose {
 		return
 	}
 	releaseAndDeliverErr := func(err error) {
+		if !ffiOutboundAllowed() {
+			return
+		}
 		closePanic := callRecover(func() {
 			tr.releaseQueuedWith(closeFilesIgnoredErr)
 		})
-		if !a.canAcceptWindow() {
+		if !a.canAcceptWindow() || !a.admitUserCallback() {
 			if closePanic != nil {
 				panic(closePanic)
 			}
@@ -981,9 +987,11 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		releaseAndDeliverErr(err)
 		return
 	}
-	if !a.canAcceptWindow() {
+	if !a.canAcceptWindow() || !a.admitUserCallback() {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByAppClose))
-		tr.releaseQueuedWith(closeFilesIgnoredErr)
+		if ffiOutboundAllowed() {
+			tr.releaseQueuedWith(closeFilesIgnoredErr)
+		}
 		return
 	}
 	if (entry.callerCtx != nil && entry.callerCtx.Err() != nil) ||
@@ -999,7 +1007,7 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 }
 
 func (a *App) deliverFileDialogResult(entry *activeFilePanel, files []FileHandle, err error) {
-	if entry == nil {
+	if entry == nil || !a.admitUserCallback() {
 		return
 	}
 	var single FileHandle

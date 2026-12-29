@@ -39,9 +39,9 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 			{h: &ffiTestHandler{onClosed: func() { closed = true }}},
 		},
 	}
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(p.abortFromFFI)
 	defer g.DisarmWatchdog()
-	defer platform.ResetProcessFFIFatalForTest()
 	p.ffi = g
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)

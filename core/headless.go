@@ -219,11 +219,18 @@ func (w *Window) notifyOnActiveChange(active bool) {
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
 	if w.host != nil && w.host.appHost != nil {
-		h := w.host.appHost
+		wh := w.host
+		h := wh.appHost
 		h.hostCallbackDepth++
+		completed := false
 		defer func() {
 			h.hostCallbackDepth--
+			wh.flushZeroWindowSettleAtSafepoint(completed)
 		}()
+		cx := w.windowEventCx()
+		fn(cx, active)
+		completed = true
+		return
 	}
 	cx := w.windowEventCx()
 	fn(cx, active)
@@ -244,15 +251,15 @@ func (w *Window) windowEventCx() *Cx {
 }
 
 func (w *Window) drainAppWork() bool {
-	if w == nil || w.closed {
+	if w == nil || w.closed || !w.app.admitUserCallback() {
 		return false
 	}
 	w.app.drainExternalPosts()
-	if w.closed {
+	if w.closed || !w.app.admitUserCallback() {
 		return false
 	}
 	w.app.drainPost()
-	return !w.closed
+	return !w.closed && w.app.admitUserCallback()
 }
 
 func (w *Window) onAppThemeChanged() {

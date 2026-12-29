@@ -108,7 +108,7 @@ func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
+	if !a.canAcceptExternalPostLocked() {
 		a.postMu.Unlock()
 		return false
 	}
@@ -126,7 +126,7 @@ func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 // before enqueuing. allow MUST NOT acquire any lock or invoke user code.
 func (a *App) postExternalIfAliveAndCondWithDrop(win *Window, allow func() bool, fn func(), onDrop func()) bool {
 	a.postMu.Lock()
-	if a.lifeState != appAlive || (win != nil && win.async.closedAtomic.Load()) || (allow != nil && !allow()) {
+	if !a.canAcceptExternalPostLocked() || (win != nil && win.async.closedAtomic.Load()) || (allow != nil && !allow()) {
 		a.postMu.Unlock()
 		return false
 	}
@@ -153,7 +153,7 @@ func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive || w.async.closedAtomic.Load() {
+	if !a.canAcceptExternalPostLocked() || w.async.closedAtomic.Load() {
 		a.postMu.Unlock()
 		return false
 	}
@@ -175,7 +175,7 @@ func (a *App) postExternalCxForWindow(w *Window, slot *componentSlot, ownerNodeI
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive || w.async.closedAtomic.Load() || (slot != nil && slot.dead.Load()) {
+	if !a.canAcceptExternalPostLocked() || w.async.closedAtomic.Load() || (slot != nil && slot.dead.Load()) {
 		a.postMu.Unlock()
 		return false
 	}
@@ -198,7 +198,7 @@ func (a *App) postBackgroundDiagnostic(fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive || a.drainableWinCount <= 0 {
+	if !a.canAcceptExternalPostLocked() || a.drainableWinCount <= 0 {
 		a.postMu.Unlock()
 		return false
 	}
@@ -330,7 +330,11 @@ func (h *appBridgeHandle) Alive() bool {
 	if h == nil || h.app == nil {
 		return false
 	}
-	return h.app.isAlive()
+	a := h.app
+	a.postMu.Lock()
+	ok := a.canAcceptExternalPostLocked()
+	a.postMu.Unlock()
+	return ok
 }
 
 func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach func(), err error) {
@@ -466,6 +470,9 @@ func (a *App) runSingleDropCallback(item extPostItem) any {
 func (a *App) runDropCallbacksCollectPanic(items []extPostItem) any {
 	var merged any
 	for i := range items {
+		if !a.admitUserCallback() {
+			break
+		}
 		item := items[i]
 		items[i] = extPostItem{}
 		merged = mergePanic(merged, a.runSingleDropCallback(item))
@@ -520,7 +527,7 @@ func (a *App) finishDrainExternalPostsLocked() []extPostItem {
 	a.extPosts.draining = false
 	if head < len(batch) {
 		rem := batch[head:]
-		if a.lifeState != appAlive {
+		if !a.canAcceptExternalPostLocked() {
 			toDrop = collectDropCallbacks(rem)
 		} else {
 			toDrop = a.requeueLiveExternalItemsLocked(rem)
@@ -587,7 +594,7 @@ func (a *App) drainExternalPosts() {
 
 func (a *App) drainExternalPostsOnce() (completed bool) {
 	a.postMu.Lock()
-	if a.lifeState != appAlive || a.extPosts.draining || len(a.extPosts.queue) == 0 {
+	if !a.canAcceptExternalPostLocked() || a.extPosts.draining || len(a.extPosts.queue) == 0 {
 		a.postMu.Unlock()
 		return false
 	}
@@ -688,6 +695,9 @@ func (a *App) snapshotHooks() []agentHookEntry {
 
 func (a *App) notifyWindowAdded(w *Window) {
 	for _, entry := range a.snapshotHooks() {
+		if !a.admitUserCallback() {
+			return
+		}
 		entry.hook.OnWindowAdded(w)
 	}
 }
@@ -695,6 +705,9 @@ func (a *App) notifyWindowAdded(w *Window) {
 func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
 	var merged any
 	for _, entry := range a.snapshotHooks() {
+		if !a.admitUserCallback() {
+			break
+		}
 		merged = mergePanic(merged, callRecover(func() {
 			entry.hook.OnWindowRemoved(w)
 		}))
@@ -704,6 +717,9 @@ func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
 
 func (a *App) notifyResolveWaiters(w *Window) {
 	for _, entry := range a.snapshotHooks() {
+		if !a.admitUserCallback() {
+			return
+		}
 		entry.hook.OnResolveWaiters(w)
 	}
 }

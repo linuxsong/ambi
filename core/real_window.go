@@ -78,12 +78,27 @@ func snapshotWindowPhysSize(pw platform.Window, width, height, scale float32) (i
 func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, error) {
 	a := h.app
 	h.openingWinDepth++
+	completed := false
 	defer func() {
 		h.openingWinDepth--
-		if h.openingWinDepth == 0 && ffiOutboundAllowed() {
+		if h.openingWinDepth != 0 || !ffiOutboundAllowed() {
+			return
+		}
+		if completed {
 			h.flushDeferredZeroWindowSettle()
+			return
+		}
+		if len(a.windows) == 0 {
+			_ = callRecover(h.releaseGPUAndRaster)
 		}
 	}()
+	w, err := h.openWindowBody(opts, root)
+	completed = true
+	return w, err
+}
+
+func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window, error) {
+	a := h.app
 	fonts, err := a.ensureFonts(true, "")
 	if err != nil {
 		return nil, err
@@ -318,9 +333,9 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 }
 
-func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) {
+func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) bool {
 	if wh == nil || wh.appHost == nil || !ffiOutboundAllowed() || wh.surface == nil {
-		return
+		return false
 	}
 	h := wh.appHost
 	surf := wh.surface
@@ -354,6 +369,7 @@ func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) {
 	}()
 	fn(surf)
 	completed = true
+	return true
 }
 
 func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, releaseHold func()) {
@@ -378,8 +394,8 @@ func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, re
 		} else {
 			surf.Close()
 		}
+		closeReturned = true
 	})
-	closeReturned = true
 }
 
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
@@ -435,6 +451,13 @@ func (wh *realWindowHost) shutdownCloseWindow() {
 	}
 }
 
+func (wh *realWindowHost) flushZeroWindowSettleAtSafepoint(completed bool) {
+	if !completed || wh == nil || wh.appHost == nil || wh.appHost.hostCallbackDepth != 0 || !ffiOutboundAllowed() {
+		return
+	}
+	wh.appHost.flushDeferredZeroWindowSettle()
+}
+
 func (wh *realWindowHost) handleCloseRequested() bool {
 	if wh == nil || wh.state != realWinOpen || wh.win == nil || wh.win.closed || !wh.win.app.admitUserCallback() {
 		return true
@@ -445,12 +468,17 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	}
 	tok := pushActiveUIApp(wh.win.app)
 	defer popActiveUIApp(tok)
-	wh.appHost.hostCallbackDepth++
+	h := wh.appHost
+	h.hostCallbackDepth++
+	completed := false
 	defer func() {
-		wh.appHost.hostCallbackDepth--
+		h.hostCallbackDepth--
+		wh.flushZeroWindowSettleAtSafepoint(completed)
 	}()
 	cx := wh.win.windowEventCx()
-	return fn(cx)
+	res := fn(cx)
+	completed = true
+	return res
 }
 
 func (wh *realWindowHost) handleClosed() {
@@ -519,6 +547,7 @@ func (wh *realWindowHost) handleClosed() {
 		if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
 			h.requestZeroWindowSettle(a.quitOnLast, snapGen)
 		}
+		wh.flushZeroWindowSettleAtSafepoint(true)
 	}
 
 	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
@@ -579,6 +608,16 @@ func (wh *realWindowHost) requestNativeFrame() {
 	pw.RequestFrame()
 }
 
+func (wh *realWindowHost) runTx(fn func()) {
+	wh.beginTx()
+	completed := false
+	defer func() {
+		wh.endTx(completed)
+	}()
+	fn()
+	completed = true
+}
+
 func (wh *realWindowHost) beginTx() {
 	wh.txDepth++
 	if wh.appHost != nil {
@@ -586,7 +625,7 @@ func (wh *realWindowHost) beginTx() {
 	}
 }
 
-func (wh *realWindowHost) endTx() {
+func (wh *realWindowHost) endTx(completed bool) {
 	wh.txDepth--
 	if wh.appHost != nil {
 		wh.appHost.hostCallbackDepth--
@@ -596,16 +635,22 @@ func (wh *realWindowHost) endTx() {
 	}
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		wh.needsDeferredWake = false
+		wh.flushZeroWindowSettleAtSafepoint(completed)
 		return
 	}
 	if wh.needsDeferredWake {
 		wh.needsDeferredWake = false
 		wh.requestNativeFrame()
 	}
+	wh.flushZeroWindowSettleAtSafepoint(completed)
 }
 
 func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	if !wh.canDispatchEvent() {
+		return
+	}
+	pw, permit := wh.win.acquireWindowOutbound()
+	if permit != outboundNative {
 		return
 	}
 	p := wh.win.pipeline
@@ -623,7 +668,10 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 		p.viewScale = ns
 		changed = true
 	}
-	physW, physH := snapshotWindowPhysSize(wh.win.plat, p.viewWidth, p.viewHeight, p.viewScale)
+	physW, physH := snapshotWindowPhysSize(pw, p.viewWidth, p.viewHeight, p.viewScale)
+	if !ffiOutboundAllowed() {
+		return
+	}
 	if physW != wh.physWidth || physH != wh.physHeight {
 		wh.physWidth, wh.physHeight = physW, physH
 		p.physWidth, p.physHeight = physW, physH
@@ -662,9 +710,9 @@ func (wh *realWindowHost) handleFocusChanged(focused bool) {
 	if !wh.canDispatchEvent() {
 		return
 	}
-	wh.beginTx()
-	defer wh.endTx()
-	wh.win.setActive(focused)
+	wh.runTx(func() {
+		wh.win.setActive(focused)
+	})
 }
 
 func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
@@ -678,8 +726,15 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	}
 
 	wh.beginTx()
-	defer wh.finishFrameTx()
+	completed := false
+	defer func() {
+		wh.finishFrameTx(completed)
+	}()
+	wh.runFrameBody(h)
+	completed = true
+}
 
+func (wh *realWindowHost) runFrameBody(h *realAppHost) {
 	w := wh.win
 	p := w.pipeline
 
@@ -718,13 +773,14 @@ func (wh *realWindowHost) shouldAbortFrame() bool {
 	return !wh.isOpen() || wh.appHost.isStopping()
 }
 
-func (wh *realWindowHost) finishFrameTx() {
+func (wh *realWindowHost) finishFrameTx(completed bool) {
 	wh.txDepth--
 	if wh.appHost != nil {
 		wh.appHost.hostCallbackDepth--
 	}
 	if wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
+		wh.flushZeroWindowSettleAtSafepoint(completed)
 		return
 	}
 	w := wh.win
@@ -743,6 +799,7 @@ func (wh *realWindowHost) finishFrameTx() {
 	if needMore {
 		wh.requestNativeFrame()
 	}
+	wh.flushZeroWindowSettleAtSafepoint(completed)
 }
 
 func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {

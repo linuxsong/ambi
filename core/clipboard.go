@@ -949,7 +949,11 @@ func (a *App) queryClipboardFormatsRaw() DataFormat {
 	case outboundNative:
 	}
 	if cb, ok := plat.(platform.Clipboard); ok {
-		return DataFormat(cb.ClipboardFormats())
+		formats := DataFormat(cb.ClipboardFormats())
+		if !ffiOutboundAllowed() {
+			return 0
+		}
+		return formats
 	}
 	// Plain-text fallback platforms cannot probe formats without reading content.
 	return 0
@@ -985,24 +989,31 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	}
 	// 2. Native rich clipboard backend.
 	if cb, ok := plat.(platform.Clipboard); ok {
-		return a.writeNativeRichClipboard(cb, prep)
+		_, isAsync := plat.(platform.AsyncClipboard)
+		return a.writeNativeRichClipboard(cb, isAsync, prep)
 	}
 	// 3. Plain-text fallback platform: reject non-text formats, never write last.
 	if prep.formats != DataFormatText {
 		return ErrUnsupported
 	}
 	plat.WriteClipboard(prep.text)
+	if !ffiOutboundAllowed() {
+		return nil
+	}
 	a.notifyClipboardChange()
 	return nil
 }
 
-func (a *App) writeNativeRichClipboard(cb platform.Clipboard, prep preparedDataPackage) error {
+func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep preparedDataPackage) error {
 	// Plain-text fast path is strictly forbidden when Sensitive == true.
 	if prep.formats == DataFormatText && !prep.sensitive {
 		if err := cb.WriteClipboardText(prep.text); err != nil {
 			return err
 		}
-		if !a.isAsyncClipboardBackend() {
+		if !ffiOutboundAllowed() {
+			return nil
+		}
+		if !isAsync {
 			a.clipboard.last = clipboardSnapshot{text: prep.text, hasText: true}
 			a.clipboard.hasLast = true
 			a.clipboard.lastPendingImg = nil
@@ -1032,7 +1043,10 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, prep preparedDataP
 		a.cancelClipboardImageOnUI(ci)
 		return err
 	}
-	if !a.isAsyncClipboardBackend() {
+	if !ffiOutboundAllowed() {
+		return nil
+	}
+	if !isAsync {
 		a.clipboard.last = snapshotFromPrepared(prep, fileEntries)
 		a.clipboard.hasLast = true
 		a.clipboard.lastPendingImg = ci
@@ -1065,19 +1079,23 @@ func (a *App) clearClipboardInternal() error {
 	case outboundNative:
 	}
 	if cb, ok := plat.(platform.Clipboard); ok {
+		_, isAsync := plat.(platform.AsyncClipboard)
 		if err := cb.ClearClipboard(); err != nil {
 			return err
 		}
 		if !ffiOutboundAllowed() {
 			return nil
 		}
-		if !a.isAsyncClipboardBackend() {
+		if !isAsync {
 			a.clipboard.clearLast()
 			a.notifyClipboardChange()
 		}
 		return nil
 	}
 	plat.WriteClipboard("")
+	if !ffiOutboundAllowed() {
+		return nil
+	}
 	a.notifyClipboardChange()
 	return nil
 }
@@ -1137,12 +1155,24 @@ func (a *App) startClipboardRead(op *clipboardReadOp) {
 
 	// 2. Native rich clipboard backend.
 	if cb, ok := plat.(platform.Clipboard); ok {
-		if !a.isAsyncClipboardBackend() && cb.OwnsClipboard() && a.clipboard.canServeLastFastPath(op.want) {
-			pkg := a.clipboard.last.toDataPackage(op.want)
-			tok := newInboundOwnership(pkg)
-			defer tok.releaseWith(closeDataPackageIgnoredErr)
-			op.postResult(tok, nil)
-			return
+		_, isAsync := plat.(platform.AsyncClipboard)
+		if !isAsync {
+			if !ffiOutboundAllowed() {
+				op.abortLifecycle()
+				return
+			}
+			owned := cb.OwnsClipboard()
+			if !ffiOutboundAllowed() {
+				op.abortLifecycle()
+				return
+			}
+			if owned && a.clipboard.canServeLastFastPath(op.want) {
+				pkg := a.clipboard.last.toDataPackage(op.want)
+				tok := newInboundOwnership(pkg)
+				defer tok.releaseWith(closeDataPackageIgnoredErr)
+				op.postResult(tok, nil)
+				return
+			}
 		}
 		if !ffiOutboundAllowed() {
 			op.abortLifecycle()
@@ -1264,7 +1294,11 @@ func (a *App) OwnsClipboard() bool {
 	case outboundNative:
 	}
 	if cb, ok := plat.(platform.Clipboard); ok {
-		return cb.OwnsClipboard()
+		owned := cb.OwnsClipboard()
+		if !ffiOutboundAllowed() {
+			return false
+		}
+		return owned
 	}
 	return false
 }

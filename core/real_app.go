@@ -113,7 +113,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	aborted := false
 	skippedNoPres := false
 
-	wh.withSurfaceOp(func(surf renderSurface) {
+	ran := wh.withSurfaceOp(func(surf renderSurface) {
 		var pc platform.PresentationController
 		var pf platform.PresentationFrame
 		pw, permit := wh.win.acquireWindowOutbound()
@@ -174,7 +174,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		wh.needsDeferredWake = false
 		return
 	}
-	if skippedNoPres {
+	if !ran || skippedNoPres {
 		return
 	}
 	if cfgErr != nil {
@@ -329,10 +329,11 @@ func (h *realAppHost) isStopping() bool {
 	return h == nil || h.stopPhase != hostRunning || h.fatalShown || !ffiOutboundAllowed()
 }
 
-// requestDeferredTerminate rejects new external posts, cancels any pending
-// zero-window settle, and monotonically advances stopPhase from hostRunning to
-// hostTerminateDeferred under postMu before unlocking so callers may invoke
-// a.Quit() lock-free.
+// requestDeferredTerminate rejects new external posts, idempotently closes
+// stoppingCh (without changing lifeState/closedCh per D4671), cancels any
+// pending zero-window settle, and monotonically advances stopPhase from
+// hostRunning to hostTerminateDeferred under postMu before unlocking so
+// callers may invoke a.Quit() lock-free.
 func (h *realAppHost) requestDeferredTerminate() {
 	if h == nil || h.app == nil {
 		return
@@ -340,6 +341,7 @@ func (h *realAppHost) requestDeferredTerminate() {
 	a := h.app
 	a.postMu.Lock()
 	h.acceptingPosts.Store(false)
+	a.closeStoppingChLocked()
 	h.clearZeroWindowSettleLocked()
 	if h.stopPhase == hostRunning {
 		h.stopPhase = hostTerminateDeferred
@@ -357,6 +359,16 @@ func (h *realAppHost) hasResourceLease() bool {
 	return h == nil || h.openingWinDepth > 0 || h.gpuOpDepth > 0 || h.zeroWinSettling
 }
 
+func (h *realAppHost) canRunZeroWindowSettleNow() bool {
+	if h == nil || h.app == nil || h.hasResourceLease() || h.hostCallbackDepth != 0 {
+		return false
+	}
+	a := h.app
+	return !a.isEngineBusyForSideEffects() &&
+		a.effectivePhase() == phaseIdle &&
+		!a.hasAnyWindowInTx()
+}
+
 func (h *realAppHost) requestZeroWindowSettle(quit bool, gen uint64) {
 	if h == nil || h.isStopping() {
 		return
@@ -370,13 +382,13 @@ func (h *realAppHost) requestZeroWindowSettle(quit bool, gen uint64) {
 	} else if want > h.zeroWinSettle.state {
 		h.zeroWinSettle.state = want
 	}
-	if !h.hasResourceLease() {
+	if h.canRunZeroWindowSettleNow() {
 		h.flushDeferredZeroWindowSettle()
 	}
 }
 
 func (h *realAppHost) flushDeferredZeroWindowSettle() {
-	if h == nil || h.zeroWinSettle.state == zeroWinSettleNone || h.hasResourceLease() {
+	if h == nil || h.zeroWinSettle.state == zeroWinSettleNone || !h.canRunZeroWindowSettleNow() {
 		return
 	}
 	req := h.zeroWinSettle
@@ -444,6 +456,9 @@ func (h *realAppHost) drainUIPump() {
 	if h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
 		h.enqueueUIPump()
 	}
+	if ffiOutboundAllowed() {
+		h.flushDeferredZeroWindowSettle()
+	}
 }
 
 func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
@@ -498,6 +513,7 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 	a.postMu.Lock()
 	h.fatalShown = true
 	h.acceptingPosts.Store(false)
+	a.closeStoppingChLocked()
 	h.clearZeroWindowSettleLocked()
 	a.postMu.Unlock()
 	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
@@ -666,11 +682,8 @@ func (a *App) Post(fn func()) bool {
 	if a == nil || fn == nil {
 		return false
 	}
-	if h := a.host.Load(); h != nil && !h.acceptingPosts.Load() {
-		return false
-	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
+	if !a.canAcceptExternalPostLocked() {
 		a.postMu.Unlock()
 		return false
 	}

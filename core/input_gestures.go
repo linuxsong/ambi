@@ -165,6 +165,9 @@ func nodeHasContextMenuHandler(n *RenderNode) bool {
 }
 
 func nodeVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	if n != nil && n.isTransparentHost() {
+		return nodeVisualUnionWindowRect(tree, n)
+	}
 	return nodeWindowVisibleRect(tree, n)
 }
 

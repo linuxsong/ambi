@@ -179,6 +179,11 @@ type envScopeSpec struct {
 	equal func(a, b any) bool
 }
 
+type selWrapMeta struct {
+	outerExcluded bool
+	innerScope    bool
+}
+
 type elemMeta struct {
 	key                 string
 	hasKey              bool
@@ -196,6 +201,7 @@ type elemMeta struct {
 	roving              RovingOptions
 	ignorePointer       bool
 	rovingActive        bool
+	selWrap             selWrapMeta
 	semantics           *semanticsSpec
 }
 
@@ -661,6 +667,15 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc = rc.withFlowDepth()
 			rc.meta.rovingActive = true
 			el = v.child
+		case *SelectionScopeElement:
+			rc = rc.withFlowDepth()
+			rc.meta.selWrap.innerScope = true
+			el = v.child
+		case *selectionExcludedElement:
+			rc = rc.withFlowDepth()
+			rc.meta.selWrap.outerExcluded = true
+			rc.meta.selWrap.innerScope = false
+			el = v.child
 		case *envElement:
 			rc = rc.withFlowDepth()
 			rc.meta.envScopes = append(slices.Clone(rc.meta.envScopes), envScopeSpec{
@@ -820,7 +835,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *SelectionScopeElement, *selectionExcludedElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -1325,6 +1340,14 @@ func (t *treeStore) applyNodeCommon(
 		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
 		t.markDirty(n, dirtySummary)
 	}
+	if (n.flags&flagSelectionExcluded != 0) != rc.meta.selWrap.outerExcluded {
+		updateFlag(&n.flags, flagSelectionExcluded, rc.meta.selWrap.outerExcluded)
+		t.markDirty(n, dirtySummary|dirtyPaint|dirtySemantics)
+	}
+	if (n.flags&flagSelectionScope != 0) != rc.meta.selWrap.innerScope {
+		updateFlag(&n.flags, flagSelectionScope, rc.meta.selWrap.innerScope)
+		t.markDirty(n, dirtySummary|dirtyPaint|dirtySemantics)
+	}
 
 	hasElemInteract := elemInteract.hasInteractCallbacks()
 	if n.cold == nil && !needMetaCold(rc) && ref == nil && !hasElemInteract {
@@ -1817,6 +1840,10 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 		node = st.allocNode(kindText)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, false, false, nil, migrated)
+	if (node.flags&flagSelectableText != 0) != elem.selectable {
+		updateFlag(&node.flags, flagSelectableText, elem.selectable)
+		t.markDirty(node, dirtySummary|dirtyPaint|dirtySemantics)
+	}
 	c := node.ensureCold()
 	if len(elem.spans) == 0 {
 		t.reconcilePlainTextCold(st, node, c, elem.content)

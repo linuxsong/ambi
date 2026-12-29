@@ -114,8 +114,11 @@ func TestTextSpanSizeAndPtrData(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[TextSpan]()); got != 24 {
 		t.Fatalf("ptrdata(TextSpan) = %d, want 24", got)
 	}
-	if got := unsafe.Sizeof(TextElement{}); got > 144 {
-		t.Fatalf("sizeof(TextElement) = %d, want <= 144", got)
+	if got := unsafe.Sizeof(TextElement{}); got != 144 {
+		t.Fatalf("sizeof(TextElement) = %d, want 144", got)
+	}
+	if got := typePtrData(reflect.TypeFor[TextElement]()); got != 120 {
+		t.Fatalf("ptrdata(TextElement) = %d, want 120", got)
 	}
 
 	// Plain Text must stay on the zero-overhead path with nil richTextCold and no link children.
@@ -195,6 +198,9 @@ func TestStyleHotStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(resolvedStyle{}); got != 312 {
 		t.Fatalf("sizeof(resolvedStyle) = %d, want 312", got)
 	}
+	if got := typePtrData(reflect.TypeFor[resolvedStyle]()); got != 312 {
+		t.Fatalf("ptrdata(resolvedStyle) = %d, want 312", got)
+	}
 	if got := unsafe.Sizeof(paintRareStyle{}); got != 56 {
 		t.Fatalf("sizeof(paintRareStyle) = %d, want 56", got)
 	}
@@ -233,6 +239,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(DivElement{}); got != 144 {
 		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
+	}
+	if got := typePtrData(reflect.TypeFor[DivElement]()); got != 144 {
+		t.Fatalf("ptrdata(DivElement) = %d, want 144", got)
 	}
 	if got := unsafe.Sizeof(CanvasElement{}); got > 144 {
 		t.Fatalf("sizeof(CanvasElement) = %d, want <= 144", got)

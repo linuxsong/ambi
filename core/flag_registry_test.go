@@ -248,6 +248,10 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagBlockActivation", flagBlockActivation, 1 << 25},
 			{"flagOwnFocusExcluded", flagOwnFocusExcluded, 1 << 26},
 			{"flagFocusExcluded", flagFocusExcluded, 1 << 27},
+			// bit 28 reserved for M1.4h-1 / M1.6c-2 flagHasDragOver.
+			{"flagSelectableText", flagSelectableText, 1 << 29},
+			{"flagSelectionScope", flagSelectionScope, 1 << 30},
+			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
 		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
@@ -262,11 +266,44 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		if nodeUnion&(1<<20) != 0 || nodeUnion&(1<<28) != 0 {
 			t.Fatalf("reserved bits 20 or 28 must remain unassigned in nodeUnion %#x", nodeUnion)
 		}
-		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 {
-			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive)
+		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
+			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)
 		}
 		if divFlagInteractionScope != 1<<0 || divFlagInheritInteraction != 1<<1 || divFlagBlockActivation != 1<<2 || divFlagExcludeFocus != 1<<3 {
 			t.Fatalf("divFlag drift: %#x %#x %#x %#x", divFlagInteractionScope, divFlagInheritInteraction, divFlagBlockActivation, divFlagExcludeFocus)
+		}
+	})
+
+	t.Run("semActionMask bit positions and semActionNames cap", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			bit  semActionMask
+			want semActionMask
+		}{
+			{"semActActivate", semActActivate, 1 << 0},
+			{"semActToggle", semActToggle, 1 << 1},
+			{"semActFocus", semActFocus, 1 << 2},
+			{"semActSetValue", semActSetValue, 1 << 3},
+			{"semActIncrement", semActIncrement, 1 << 4},
+			{"semActDecrement", semActDecrement, 1 << 5},
+			{"semActExpand", semActExpand, 1 << 6},
+			{"semActCollapse", semActCollapse, 1 << 7},
+			{"semActContextMenu", semActContextMenu, 1 << 8},
+			{"semActFocusEligible", semActFocusEligible, 1 << 9},
+		}
+		var union semActionMask
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier semActionMask bit", e.name)
+			}
+			union |= e.bit
+		}
+		if len(semActionNames) != 9 {
+			t.Fatalf("len(semActionNames) = %d, want 9 (semActFocusEligible folds into focus)", len(semActionNames))
 		}
 	})
 

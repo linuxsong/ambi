@@ -95,6 +95,7 @@ const (
 	semActExpand
 	semActCollapse
 	semActContextMenu
+	semActFocusEligible
 )
 
 var semActionNames = [...]string{
@@ -143,11 +144,18 @@ func init() {
 	}
 }
 
+func semVisibleActionMask(m semActionMask) semActionMask {
+	if m&semActFocusEligible != 0 {
+		m = (m &^ semActFocusEligible) | semActFocus
+	}
+	return m
+}
+
 func semMaskToAXMask(m semActionMask) uint8 {
 	// Bits 0..7 align 1:1 with axActionNames (activate->press, toggle, focus,
 	// set_value, increment, decrement, expand, collapse). Bit 8 (context_menu)
-	// is explicitly downgraded/omitted.
-	return uint8(m &^ semActContextMenu)
+	// and bit 9 (focus_eligible for read-only selection) are omitted from AX.
+	return uint8(m &^ (semActContextMenu | semActFocusEligible))
 }
 
 func parseSemanticActionOp(op string) (semActionMask, bool) {
@@ -206,7 +214,7 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
 		return false
 	}
-	if op == semActFocus && n.flags&flagFocusExcluded != 0 {
+	if op&(semActFocus|semActFocusEligible) != 0 && n.flags&flagFocusExcluded != 0 {
 		return false
 	}
 	if op&(semActActivate|semActToggle) != 0 && nodeActivationBlocked(n) {
@@ -261,6 +269,8 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 	}
 	if n.flags&flagFocusable != 0 {
 		raw |= semActFocus
+	} else if isFocusEligibleNode(n) {
+		raw |= semActFocusEligible
 	}
 	if spec != nil {
 		if spec.onSetValue != nil {
@@ -284,7 +294,7 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 		return 0
 	}
 	var out semActionMask
-	for bit := semActionMask(1); bit <= semActContextMenu; bit <<= 1 {
+	for bit := semActionMask(1); bit <= semActFocusEligible; bit <<= 1 {
 		if raw&bit != 0 && semanticActionAllowed(t, n, bit) {
 			out |= bit
 		}
@@ -705,9 +715,10 @@ func (s SemNode) ActionCount() int {
 	if s.n == nil || s.n.actionMask == 0 {
 		return 0
 	}
+	mask := semVisibleActionMask(s.n.actionMask)
 	count := 0
 	for i := range semActionNames {
-		if s.n.actionMask&(1<<i) != 0 {
+		if mask&(1<<i) != 0 {
 			count++
 		}
 	}
@@ -720,9 +731,10 @@ func (s SemNode) Action(i int) string {
 	if s.n == nil || i < 0 || s.n.actionMask == 0 {
 		return ""
 	}
+	mask := semVisibleActionMask(s.n.actionMask)
 	idx := 0
 	for bit, name := range semActionNames {
-		if s.n.actionMask&(1<<bit) == 0 {
+		if mask&(1<<bit) == 0 {
 			continue
 		}
 		if idx == i {
@@ -738,9 +750,10 @@ func (s SemNode) HasAction(action string) bool {
 	if s.n == nil || s.n.actionMask == 0 {
 		return false
 	}
+	mask := semVisibleActionMask(s.n.actionMask)
 	for bit, name := range semActionNames {
 		if name == action {
-			return s.n.actionMask&(1<<bit) != 0
+			return mask&(1<<bit) != 0
 		}
 	}
 	return false
@@ -752,8 +765,9 @@ func (s SemNode) Actions() iter.Seq[string] {
 		if s.n == nil || s.n.actionMask == 0 {
 			return
 		}
+		mask := semVisibleActionMask(s.n.actionMask)
 		for bit, name := range semActionNames {
-			if s.n.actionMask&(1<<bit) != 0 {
+			if mask&(1<<bit) != 0 {
 				if !yield(name) {
 					return
 				}
@@ -2443,7 +2457,7 @@ func appendHashString(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
-func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id string) []byte {
+func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id string, actionMask uint16) []byte {
 	buf = appendHashString(buf, id)
 	buf = appendHashString(buf, string(sn.role))
 	buf = appendHashString(buf, sn.label)
@@ -2454,7 +2468,7 @@ func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id str
 	buf = appendHashString(buf, sn.activeDescendantID)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.present))
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(flags))
-	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.actionMask))
+	buf = binary.LittleEndian.AppendUint16(buf, actionMask)
 	buf = append(buf, byte(sn.checked), byte(sn.hasPopup), byte(sn.orientation), byte(sn.sortDirection), byte(sn.live))
 	r := sn.rare
 	if sn.present&semHasRange != 0 && r != nil {
@@ -2502,7 +2516,7 @@ func appendSemNodeCommonHash(buf []byte, sn *semNode, flags semNodeFlags, id str
 }
 
 func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
-	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags&^semHashExcludedFlags, sn.id)
+	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags&^semHashExcludedFlags, sn.id, uint16(semVisibleActionMask(sn.actionMask)))
 	var inlineSpans []InlineSemanticSpan
 	if sn.rare != nil {
 		inlineSpans = sn.rare.inlineSemantics
@@ -2522,7 +2536,7 @@ func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
 }
 
 func (b *semBuilder) computeAXHash(sn *semNode, kids []semEntry) uint64 {
-	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags, effectiveAXID(sn, b.anonAXIDByNode))
+	buf := appendSemNodeCommonHash(b.buf[:0], sn, sn.flags, effectiveAXID(sn, b.anonAXIDByNode), uint16(semMaskToAXMask(sn.actionMask)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))
@@ -2536,7 +2550,7 @@ func (b *semBuilder) computeAXHash(sn *semNode, kids []semEntry) uint64 {
 }
 
 func computeAXHashStandalone(buf []byte, sn *semNode, anonMap map[NodeID]string, childAXHashes []uint64) (uint64, []byte) {
-	buf = appendSemNodeCommonHash(buf[:0], sn, sn.flags, effectiveAXID(sn, anonMap))
+	buf = appendSemNodeCommonHash(buf[:0], sn, sn.flags, effectiveAXID(sn, anonMap), uint16(semMaskToAXMask(sn.actionMask)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))

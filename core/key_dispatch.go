@@ -109,7 +109,7 @@ func (r *inputRouter) invokeNodeKeyDown(t *treeStore, n *RenderNode, ev KeyEvent
 }
 
 func keyActivatable(t *treeStore, n *RenderNode) bool {
-	if !canReceiveFocus(t, n) || n.cold == nil || n.cold.interact == nil {
+	if !isTabStop(t, n) || n.cold == nil || n.cold.interact == nil {
 		return false
 	}
 	ic := n.cold.interact
@@ -398,30 +398,28 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
+	stops, matchedIdx, insertIdx := collectAllTabStopsWithCursor(t, t.rootNode(), focusedID, buf[:0])
 	if len(stops) == 0 {
 		return
 	}
-	idx := indexOfNodeID(stops, focusedID)
-	if idx < 0 {
-		if owner := rovingTabOwner(t.arena.resolve(focusedID)); owner != nil {
-			for i, id := range stops {
-				if isSameLayerDescendantOrSelf(t.arena.resolve(id), owner) {
-					idx = i
-					break
-				}
-			}
+	var nextIdx int
+	switch {
+	case matchedIdx >= 0:
+		if reverse {
+			nextIdx = (matchedIdx - 1 + len(stops)) % len(stops)
+		} else {
+			nextIdx = (matchedIdx + 1) % len(stops)
 		}
-	}
-	nextIdx := 0
-	if idx < 0 {
+	case insertIdx >= 0:
+		if reverse {
+			nextIdx = (insertIdx - 1 + len(stops)) % len(stops)
+		} else {
+			nextIdx = insertIdx % len(stops)
+		}
+	default:
 		if reverse {
 			nextIdx = len(stops) - 1
 		}
-	} else if reverse {
-		nextIdx = (idx - 1 + len(stops)) % len(stops)
-	} else {
-		nextIdx = (idx + 1) % len(stops)
 	}
 	w.requestFocusNode(stops[nextIdx])
 }

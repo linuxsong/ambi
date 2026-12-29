@@ -111,7 +111,7 @@ func subtreeHasUnblockedFocusable(n *RenderNode) bool {
 	if skipFocusTraversalNode(n) {
 		return false
 	}
-	if canReceiveFocusUnblockedByModal(n) {
+	if isTabStopUnblockedByModal(n) {
 		return true
 	}
 	return slices.ContainsFunc(n.children, subtreeHasUnblockedFocusable)

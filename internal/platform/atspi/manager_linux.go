@@ -209,8 +209,10 @@ func (m *busManager) enqueueAnnouncement(winID, policyGen, winEpoch uint64, mess
 			path = formatNodePath(winEpoch, ws.rootID)
 		}
 	}
-	m.pubMu.Unlock()
+	// Hold pubMu across enqueueOrdered (lock order mu -> pubMu -> sender.mu) so
+	// announcements never land after a concurrent withdrawPublication snapshot.
 	accepted, _ := sender.enqueueOrdered(makeAnnouncementSignal(winID, path, message, assertive))
+	m.pubMu.Unlock()
 	return accepted
 }
 
@@ -326,11 +328,18 @@ func (m *busManager) storeSnapshotWithoutEpochsLocked(removed []uint64) {
 	m.storeSnapshotLocked(cur.connGen, nextWindows)
 }
 
-func (m *busManager) storeSnapshotLocked(connGen uint64, windows map[uint64]*winSnapshot) {
-	m.storeSnapshotModeLocked(connGen, windows, false)
+type fallbackBarrierMeta struct {
+	active   bool
+	winID    uint64
+	winEpoch uint64
+	slotID   uint64
 }
 
-func (m *busManager) storeSnapshotModeLocked(connGen uint64, windows map[uint64]*winSnapshot, preserveStep bool) {
+func (m *busManager) storeSnapshotLocked(connGen uint64, windows map[uint64]*winSnapshot) {
+	m.storeSnapshotBarrierLocked(connGen, windows, false, fallbackBarrierMeta{})
+}
+
+func (m *busManager) storeSnapshotBarrierLocked(connGen uint64, windows map[uint64]*winSnapshot, hasTextChange bool, fb fallbackBarrierMeta) {
 	rootEpochs, sortedEpochs := computeSnapshotOrders(windows)
 	nextSnap := &busSnapshot{
 		connGen:      connGen,
@@ -339,13 +348,21 @@ func (m *busManager) storeSnapshotModeLocked(connGen uint64, windows map[uint64]
 		sortedEpochs: sortedEpochs,
 	}
 	m.snapshot.Store(nextSnap)
-	if m.pubSender != nil && m.pubSender.connGen == connGen {
-		if preserveStep {
-			m.pubSender.publishOrderedSnapshot(nextSnap)
-		} else {
-			m.pubSender.publishSnapshot(nextSnap)
-		}
+	if m.pubSender == nil || m.pubSender.connGen != connGen {
+		return
 	}
+	if !hasTextChange && !fb.active {
+		m.pubSender.publishSnapshot(nextSnap)
+		return
+	}
+	sig := busSignal{kind: sigSnapshotBarrier, snap: nextSnap}
+	if fb.active {
+		sig.fallbackWinID = fb.winID
+		sig.fallbackEpoch = fb.winEpoch
+		sig.fallbackSlotID = fb.slotID
+		sig.fallbackOnly = !hasTextChange
+	}
+	m.pubSender.publishOrderedSnapshotBarrier(sig)
 }
 
 func computeSnapshotOrders(windows map[uint64]*winSnapshot) (rootEpochs, sortedEpochs []uint64) {
@@ -401,10 +418,10 @@ func (m *busManager) windowTarget(winID uint64) (active bool, winEpoch, policyGe
 }
 
 func (m *busManager) commitWindowSnapshot(winID, policyGen, winEpoch uint64, ws *winSnapshot) bool {
-	return m.commitWindowSnapshotMode(winID, policyGen, winEpoch, ws, false)
+	return m.commitWindowSnapshotWithFallback(winID, policyGen, winEpoch, ws, fallbackBarrierMeta{})
 }
 
-func (m *busManager) commitWindowSnapshotMode(winID, policyGen, winEpoch uint64, ws *winSnapshot, preserveStep bool) bool {
+func (m *busManager) commitWindowSnapshotWithFallback(winID, policyGen, winEpoch uint64, ws *winSnapshot, fb fallbackBarrierMeta) bool {
 	m.pubMu.Lock()
 	defer m.pubMu.Unlock()
 	b, ok := m.allowedEpochs[winEpoch]
@@ -420,11 +437,9 @@ func (m *busManager) commitWindowSnapshotMode(winID, policyGen, winEpoch uint64,
 		maps.Copy(nextWindows, cur.windows)
 		prevWS = cur.windows[winEpoch]
 	}
-	if !preserveStep && windowHasTextChange(prevWS, ws) {
-		preserveStep = true
-	}
+	hasTextChange := windowHasTextChange(prevWS, ws)
 	nextWindows[winEpoch] = ws
-	m.storeSnapshotModeLocked(m.pubConnGen, nextWindows, preserveStep)
+	m.storeSnapshotBarrierLocked(m.pubConnGen, nextWindows, hasTextChange, fb)
 	return true
 }
 

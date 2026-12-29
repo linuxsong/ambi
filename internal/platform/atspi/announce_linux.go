@@ -92,7 +92,9 @@ func (a *WindowAdapter) Announce(message string, assertive bool) {
 			a.publishCurrentTree()
 			return
 		}
-		a.flushDirectAnnouncements()
+		if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
+			a.publishCurrentTree()
+		}
 		return
 	}
 	a.publishCurrentTree()
@@ -116,25 +118,29 @@ func (a *WindowAdapter) ClearAnnouncements() {
 	}
 }
 
-func (a *WindowAdapter) flushDirectAnnouncements() {
-	if len(a.announceQueue) == 0 || !a.mgr.hasAnnounceListener.Load() {
-		return
+func (a *WindowAdapter) flushDirectAnnouncements() bool {
+	if len(a.announceQueue) == 0 {
+		return true
+	}
+	if !a.mgr.hasAnnounceListener.Load() {
+		return false
 	}
 	items := a.announceQueue
 	a.announceQueue = nil
 	for _, item := range items {
 		a.mgr.enqueueAnnouncement(a.winID, a.policyGen, a.winEpoch, item.message, item.assertive)
 	}
+	return true
 }
 
 // applyFallbackAnnouncementForBuild prepares the next single-frame fallback
 // Status node step for ws (if !hasAnnounceListener) and returns the updated
-// fallback state plus whether another step remains queued.
-func (a *WindowAdapter) applyFallbackAnnouncementForBuild(ws *winSnapshot) (fallbackAnnounceState, int, bool) {
+// fallback state and number of consumed queue items.
+func (a *WindowAdapter) applyFallbackAnnouncementForBuild(ws *winSnapshot) (fallbackAnnounceState, int) {
 	next := a.fallbackAnnounce
 	if ws == nil || ws.rootID == 0 || a.mgr.hasAnnounceListener.Load() {
 		next.reset()
-		return next, 0, false
+		return next, 0
 	}
 	consumed := 0
 	if len(a.announceQueue) > 0 {
@@ -159,8 +165,7 @@ func (a *WindowAdapter) applyFallbackAnnouncementForBuild(ws *winSnapshot) (fall
 	if next.attached {
 		attachFallbackNode(ws, next.slotID, next.publishedMsg, next.liveMode)
 	}
-	morePending := len(a.announceQueue) > consumed
-	return next, consumed, morePending
+	return next, consumed
 }
 
 func attachFallbackNode(ws *winSnapshot, slotID uint64, message, liveMode string) {

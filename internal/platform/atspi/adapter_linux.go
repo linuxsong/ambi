@@ -144,7 +144,9 @@ func (a *WindowAdapter) syncFromManager() {
 		return
 	}
 	if a.fallbackAnnounce.slotID == 0 && a.mgr.hasAnnounceListener.Load() && len(a.announceQueue) > 0 && !a.dirty {
-		a.flushDirectAnnouncements()
+		if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
+			a.publishCurrentTree()
+		}
 		return
 	}
 }
@@ -210,9 +212,7 @@ func (a *WindowAdapter) Update() {
 	a.detachFallbackIfListenerOnline()
 	if !a.dirty {
 		if len(a.announceQueue) > 0 && a.root != nil {
-			if a.mgr.hasAnnounceListener.Load() {
-				a.flushDirectAnnouncements()
-			} else {
+			if !a.flushDirectAnnouncements() && len(a.announceQueue) > 0 && a.root != nil {
 				a.publishCurrentTree()
 			}
 			return
@@ -261,9 +261,18 @@ func (a *WindowAdapter) publishCurrentTree() {
 	if aborted || abort() {
 		return
 	}
-	nextFallback, consumed, morePending := a.applyFallbackAnnouncementForBuild(ws)
+	nextFallback, consumed := a.applyFallbackAnnouncementForBuild(ws)
 	preserveStep := nextFallback.attached && (nextFallback.publishedMsg != a.fallbackAnnounce.publishedMsg || nextFallback.liveMode != a.fallbackAnnounce.liveMode)
-	if a.mgr.commitWindowSnapshotMode(a.winID, snapPolicyGen, snapWinEpoch, ws, preserveStep) {
+	fb := fallbackBarrierMeta{}
+	if preserveStep {
+		fb = fallbackBarrierMeta{
+			active:   true,
+			winID:    a.winID,
+			winEpoch: snapWinEpoch,
+			slotID:   nextFallback.slotID,
+		}
+	}
+	if a.mgr.commitWindowSnapshotWithFallback(a.winID, snapPolicyGen, snapWinEpoch, ws, fb) {
 		a.byKey = nextKeys
 		a.focusedFieldID = focusedFieldID
 		a.textCache = nextTextCache
@@ -276,9 +285,7 @@ func (a *WindowAdapter) publishCurrentTree() {
 		}
 		a.dirty = false
 		a.stateSeq++
-		if a.mgr.hasAnnounceListener.Load() {
-			a.flushDirectAnnouncements()
-		} else if morePending && a.post != nil {
+		if !a.flushDirectAnnouncements() && ws.rootID != 0 && len(a.announceQueue) > 0 && a.post != nil {
 			a.post(func() {
 				if !a.closed && a.active && a.winEpoch == snapWinEpoch && len(a.announceQueue) > 0 && !a.dirty {
 					a.Update()

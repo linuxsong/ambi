@@ -3,6 +3,8 @@
 package atspi
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/godbus/dbus/v5"
@@ -39,6 +41,7 @@ type signalSender struct {
 	latestSnap     *busSnapshot
 	hasLatestSnap  bool
 	ordered        []busSignal
+	cancelGen      map[uint64]uint64
 	overflow       bool
 	overflowReason string
 	overflowOnce   sync.Once
@@ -73,6 +76,7 @@ func newSignalSender(
 		onOverflow:  onOverflow,
 		onWriteFail: onWriteFail,
 		emitFn:      emitFn,
+		cancelGen:   make(map[uint64]uint64),
 		wakeCh:      make(chan struct{}, 1),
 		done:        make(chan struct{}),
 	}
@@ -94,7 +98,7 @@ func (s *signalSender) markReady() {
 		return
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.overflow {
 		s.mu.Unlock()
 		return
 	}
@@ -139,6 +143,17 @@ func (s *signalSender) appendOrderedLocked(sig busSignal) (accepted, overflowed 
 		s.latestSnap = nil
 		s.hasLatestSnap = false
 	}
+	switch sig.kind {
+	case sigAnnouncement:
+		if sig.winID != 0 {
+			sig.cancelGen = s.cancelGen[sig.winID]
+		}
+	case sigSnapshotBarrier:
+		if sig.fallbackWinID != 0 {
+			sig.cancelGen = s.cancelGen[sig.fallbackWinID]
+		}
+	case sigCacheReady, sigCacheAdd, sigCacheRemove, sigEvent:
+	}
 	s.ordered = append(s.ordered, sig)
 	return true, false, ""
 }
@@ -147,11 +162,16 @@ func (s *signalSender) appendOrderedLocked(sig busSignal) (accepted, overflowed 
 // edit or a legacy fallback Status slot step) without letting a subsequent
 // latestSnap overwrite coalesce it away. It remains strictly bounded by orderedCap.
 func (s *signalSender) publishOrderedSnapshot(snap *busSnapshot) {
+	s.publishOrderedSnapshotBarrier(busSignal{kind: sigSnapshotBarrier, snap: snap})
+}
+
+func (s *signalSender) publishOrderedSnapshotBarrier(sig busSignal) {
 	if s == nil {
 		return
 	}
+	sig.kind = sigSnapshotBarrier
 	s.mu.Lock()
-	_, overflowed, reason := s.appendOrderedLocked(busSignal{kind: sigSnapshotBarrier, snap: snap})
+	_, overflowed, reason := s.appendOrderedLocked(sig)
 	s.mu.Unlock()
 	notifyWake(s.wakeCh)
 	if overflowed {
@@ -176,28 +196,47 @@ func (s *signalSender) enqueueOrdered(sig busSignal) (accepted, overflowed bool)
 	return accepted, overflowed
 }
 
-// cancelWindowAnnouncements drops queued direct Announcement signals belonging
-// to winID before they leave the sender goroutine.
+// cancelWindowAnnouncements advances winID's cancellation generation and drops
+// queued direct Announcement signals and fallback-only barriers belonging to winID.
 func (s *signalSender) cancelWindowAnnouncements(winID uint64) {
 	if s == nil || winID == 0 {
 		return
 	}
 	s.mu.Lock()
-	if !s.closed && len(s.ordered) > 0 {
-		dst := 0
-		for i := range s.ordered {
-			if s.ordered[i].kind == sigAnnouncement && s.ordered[i].winID == winID {
-				continue
-			}
-			if dst != i {
-				s.ordered[dst] = s.ordered[i]
-			}
-			dst++
+	if !s.closed {
+		if s.cancelGen == nil {
+			s.cancelGen = make(map[uint64]uint64)
 		}
-		clear(s.ordered[dst:])
-		s.ordered = s.ordered[:dst]
+		s.cancelGen[winID]++
+		if len(s.ordered) > 0 {
+			dst := 0
+			for i := range s.ordered {
+				sig := &s.ordered[i]
+				dropDirect := sig.kind == sigAnnouncement && sig.winID == winID
+				dropFallback := sig.kind == sigSnapshotBarrier && sig.fallbackWinID == winID && sig.fallbackOnly
+				if dropDirect || dropFallback {
+					continue
+				}
+				if dst != i {
+					s.ordered[dst] = *sig
+				}
+				dst++
+			}
+			clear(s.ordered[dst:])
+			s.ordered = s.ordered[:dst]
+		}
 	}
 	s.mu.Unlock()
+}
+
+func (s *signalSender) isAnnouncementCanceled(winID, gen uint64) bool {
+	if winID == 0 {
+		return false
+	}
+	s.mu.Lock()
+	cur := s.cancelGen[winID]
+	s.mu.Unlock()
+	return cur != gen
 }
 
 func (s *signalSender) beginClose() {
@@ -287,13 +326,17 @@ func (s *signalSender) processBatch(batch senderBatch) bool {
 	// Replay ordered items in strict arrival order (snapshot barriers interleaved
 	// with announcements), then flush the newest coalesced latestSnap last.
 	for i := range batch.ordered {
-		if batch.ordered[i].kind == sigSnapshotBarrier {
-			if !s.emitSnapshotDiff(batch.ordered[i].snap) {
+		sig := &batch.ordered[i]
+		if sig.kind == sigSnapshotBarrier {
+			if !s.processSnapshotBarrier(sig) {
 				return false
 			}
 			continue
 		}
-		if !s.emitSignal(batch.ordered[i]) {
+		if sig.kind == sigAnnouncement && s.isAnnouncementCanceled(sig.winID, sig.cancelGen) {
+			continue
+		}
+		if !s.emitSignal(*sig) {
 			return false
 		}
 	}
@@ -301,6 +344,46 @@ func (s *signalSender) processBatch(batch senderBatch) bool {
 		return false
 	}
 	return true
+}
+
+func (s *signalSender) processSnapshotBarrier(sig *busSignal) bool {
+	snap := sig.snap
+	if sig.fallbackWinID != 0 && s.isAnnouncementCanceled(sig.fallbackWinID, sig.cancelGen) {
+		if sig.fallbackOnly {
+			return true
+		}
+		snap = cloneSnapshotWithoutFallbackNode(snap, sig.fallbackEpoch, sig.fallbackSlotID)
+	}
+	return s.emitSnapshotDiff(snap)
+}
+
+func cloneSnapshotWithoutFallbackNode(snap *busSnapshot, winEpoch, slotID uint64) *busSnapshot {
+	if snap == nil || slotID == 0 {
+		return snap
+	}
+	ws := snap.windows[winEpoch]
+	if ws == nil || ws.nodes[slotID] == nil {
+		return snap
+	}
+	nextNodes := maps.Clone(ws.nodes)
+	delete(nextNodes, slotID)
+	if root := nextNodes[ws.rootID]; root != nil {
+		if idx := slices.Index(root.children, slotID); idx >= 0 {
+			nextRoot := *root
+			nextRoot.children = slices.Delete(slices.Clone(root.children), idx, idx+1)
+			nextNodes[ws.rootID] = &nextRoot
+		}
+	}
+	nextWS := *ws
+	nextWS.nodes = nextNodes
+	if idx := slices.Index(ws.sortedIDs, slotID); idx >= 0 {
+		nextWS.sortedIDs = slices.Delete(slices.Clone(ws.sortedIDs), idx, idx+1)
+	}
+	nextWindows := maps.Clone(snap.windows)
+	nextWindows[winEpoch] = &nextWS
+	nextSnap := *snap
+	nextSnap.windows = nextWindows
+	return &nextSnap
 }
 
 func (s *signalSender) emitSnapshotDiff(next *busSnapshot) bool {

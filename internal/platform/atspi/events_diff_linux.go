@@ -21,18 +21,23 @@ const (
 )
 
 type busSignal struct {
-	kind      signalKind
-	winID     uint64
-	path      dbus.ObjectPath
-	iface     string
-	member    string
-	cacheItem cacheItem
-	cacheRef  objectRef
-	detail    string
-	detail1   int32
-	detail2   int32
-	anyData   dbus.Variant
-	snap      *busSnapshot
+	kind           signalKind
+	winID          uint64
+	cancelGen      uint64
+	fallbackWinID  uint64
+	fallbackEpoch  uint64
+	fallbackSlotID uint64
+	fallbackOnly   bool
+	path           dbus.ObjectPath
+	iface          string
+	member         string
+	cacheItem      cacheItem
+	cacheRef       objectRef
+	detail         string
+	detail1        int32
+	detail2        int32
+	anyData        dbus.Variant
+	snap           *busSnapshot
 }
 
 var (
@@ -656,6 +661,9 @@ func tableSelectionChanged(pt, ct *pubTable) bool {
 }
 
 func passwordTextChanged(oldT, newT *pubText) bool {
+	if oldT.secure != newT.secure {
+		return true
+	}
 	if oldT.runeCount != newT.runeCount {
 		return true
 	}
@@ -687,11 +695,17 @@ func windowHasTextChange(prevWS, curWS *winSnapshot) bool {
 	}
 	for _, id := range curWS.sortedIDs {
 		cNode := curWS.nodes[id]
-		if cNode == nil || !cNode.ifaces.has(ifaceText) {
+		if cNode == nil {
 			continue
 		}
 		pNode := prevWS.nodes[id]
-		if pNode != nil && pNode != cNode && textContentDiffers(pNode.text, cNode.text) {
+		if pNode == nil || pNode == cNode {
+			continue
+		}
+		if !pNode.ifaces.has(ifaceText) && !cNode.ifaces.has(ifaceText) {
+			continue
+		}
+		if textContentDiffers(pNode.text, cNode.text) {
 			return true
 		}
 	}

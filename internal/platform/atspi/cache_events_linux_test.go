@@ -498,6 +498,30 @@ func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
 		}
 	}
 
+	// Plaintext to secure with EQUAL length (3 -> 3): MUST emit masked delete+insert (zero plaintext leak).
+	var eqSecureSigs []busSignal
+	emitTextChangedForNode(&eqSecureSigs, pwPath, &pubText{secure: false, text: "abc", runeCount: 3}, &pubText{secure: true, runeCount: 3})
+	if len(eqSecureSigs) != 2 || eqSecureSigs[0].detail != "delete" || eqSecureSigs[1].detail != "insert" {
+		t.Fatalf("equal-length plaintext->secure signals = %+v, want masked delete+insert", eqSecureSigs)
+	}
+	for _, s := range eqSecureSigs {
+		if s.detail2 != 1 || s.anyData.Value() != passwordBullet {
+			t.Fatalf("equal-length plaintext->secure leaked payload: %+v", s)
+		}
+	}
+	// Verify windowHasTextChange catches a surviving node losing ifaceText.
+	losePrev := &winSnapshot{winEpoch: 9, rootID: 1, sortedIDs: []uint64{1, 2}, nodes: map[uint64]*pubNode{
+		1: {id: 1, role: RoleFrame},
+		2: {id: 2, parentID: 1, role: RoleEntry, ifaces: ifaceAccessible | ifaceText, text: &pubText{text: "bye", runeCount: 3}},
+	}}
+	loseCur := &winSnapshot{winEpoch: 9, rootID: 1, sortedIDs: []uint64{1, 2}, nodes: map[uint64]*pubNode{
+		1: {id: 1, role: RoleFrame},
+		2: {id: 2, parentID: 1, role: RoleLabel, ifaces: ifaceAccessible},
+	}}
+	if !windowHasTextChange(losePrev, loseCur) {
+		t.Fatal("windowHasTextChange missed surviving node losing ifaceText")
+	}
+
 	// Case 3b: Multi-window removal emits ChildrenChanged:remove in descending index order [2, 1, 0] / [1, 0].
 	mwPrev := &busSnapshot{
 		connGen:    1,
@@ -734,9 +758,11 @@ print(json.dumps({"ok": True, "events": received}), flush=True)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	readerDone := make(chan struct{})
 	readyCh := make(chan bool, 1)
 	var rest bytes.Buffer
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 4096)
 		seenReady := false
 		for {
@@ -757,6 +783,7 @@ print(json.dumps({"ok": True, "events": received}), flush=True)
 		}
 	}()
 	if !<-readyCh {
+		<-readerDone
 		_ = cmd.Wait()
 		t.Fatalf("python listener failed before READY:\nstdout:\n%s\nstderr:\n%s", rest.String(), stderr.String())
 	}
@@ -769,6 +796,7 @@ print(json.dumps({"ok": True, "events": received}), flush=True)
 	})
 	w.Update()
 	w.Announce("Saved!", true)
+	<-readerDone
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("python Cache E2E failed: %v\nstdout:\n%s\nstderr:\n%s", err, rest.String(), stderr.String())
 	}

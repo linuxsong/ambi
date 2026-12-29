@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,21 +28,20 @@ func TestOrderedQueueCapOverflowAndSnapshotCoalescing(t *testing.T) {
 	s := newSignalSender(
 		1,
 		nil,
-		nil,
+		func(_ dbus.ObjectPath, _ string, _ ...any) error {
+			select {
+			case enteredCh <- struct{}{}:
+			default:
+			}
+			<-blockCh
+			emitted.Add(1)
+			return nil
+		},
 		":1.10",
 		defaultOrderedEventCap,
 		func(uint64, string) { overflowCalls.Add(1) },
 		func(uint64) { writeFailCalls.Add(1) },
 	)
-	s.emitFn = func(_ dbus.ObjectPath, _ string, _ ...any) error {
-		select {
-		case enteredCh <- struct{}{}:
-		default:
-		}
-		<-blockCh
-		emitted.Add(1)
-		return nil
-	}
 
 	// Block the sender goroutine inside emitFn using one initial announcement.
 	if ok, ov := s.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "blocker", false)); !ok || ov {
@@ -68,11 +68,19 @@ func TestOrderedQueueCapOverflowAndSnapshotCoalescing(t *testing.T) {
 	if overflowCalls.Load() != 1 {
 		t.Fatalf("overflowCalls = %d, want 1", overflowCalls.Load())
 	}
-	// Post-overflow enqueues and publishSnapshot are rejected cleanly.
+	// Post-overflow enqueues, markReady, and publishSnapshot are rejected cleanly with !hasLatestSnap.
 	if ok2, ov2 := s.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "after", false)); ok2 || ov2 {
 		t.Fatalf("post-overflow enqueue = (%v, %v), want (false, false)", ok2, ov2)
 	}
+	s.markReady()
 	s.publishSnapshot(&busSnapshot{connGen: 1})
+	s.mu.Lock()
+	hasSnapAfterOverflow := s.hasLatestSnap
+	readyAfterOverflow := s.readyPending
+	s.mu.Unlock()
+	if hasSnapAfterOverflow || readyAfterOverflow {
+		t.Fatalf("post-overflow state mutated: hasLatestSnap=%v readyPending=%v", hasSnapAfterOverflow, readyAfterOverflow)
+	}
 	close(blockCh)
 	s.waitDone()
 
@@ -83,23 +91,22 @@ func TestOrderedQueueCapOverflowAndSnapshotCoalescing(t *testing.T) {
 	s2 := newSignalSender(
 		2,
 		nil,
-		nil,
+		func(_ dbus.ObjectPath, name string, _ ...any) error {
+			if name == eventObjectIface+".Announcement" {
+				select {
+				case entered2 <- struct{}{}:
+				default:
+				}
+				<-block2
+			}
+			snapEmits.Add(1)
+			return nil
+		},
 		":1.11",
 		4,
 		func(uint64, string) { overflowCalls.Add(1) },
 		func(uint64) { writeFailCalls.Add(1) },
 	)
-	s2.emitFn = func(_ dbus.ObjectPath, name string, _ ...any) error {
-		if name == eventObjectIface+".Announcement" {
-			select {
-			case entered2 <- struct{}{}:
-			default:
-			}
-			<-block2
-		}
-		snapEmits.Add(1)
-		return nil
-	}
 	s2.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "hold", false))
 	<-entered2
 	for i := range 200 {
@@ -123,20 +130,19 @@ func TestOrderedQueueCapOverflowAndSnapshotCoalescing(t *testing.T) {
 	s2b := newSignalSender(
 		22,
 		nil,
-		nil,
+		func(_ dbus.ObjectPath, _ string, _ ...any) error {
+			select {
+			case entered3 <- struct{}{}:
+			default:
+			}
+			<-block3
+			return nil
+		},
 		":1.11",
 		4,
 		func(uint64, string) { overflowCalls.Add(1) },
 		func(uint64) { writeFailCalls.Add(1) },
 	)
-	s2b.emitFn = func(_ dbus.ObjectPath, _ string, _ ...any) error {
-		select {
-		case entered3 <- struct{}{}:
-		default:
-		}
-		<-block3
-		return nil
-	}
 	s2b.enqueueOrdered(makeAnnouncementSignal(22, appRootPath, "hold2", false))
 	<-entered3
 	for range 4 {
@@ -153,8 +159,7 @@ func TestOrderedQueueCapOverflowAndSnapshotCoalescing(t *testing.T) {
 	s2.waitDone()
 
 	// 3) Write failure invokes onWriteFail and exits cleanly.
-	s3 := newSignalSender(3, nil, nil, ":1.12", 4, nil, func(uint64) { writeFailCalls.Add(1) })
-	s3.emitFn = func(_ dbus.ObjectPath, _ string, _ ...any) error { return errors.New("broken pipe") }
+	s3 := newSignalSender(3, nil, func(_ dbus.ObjectPath, _ string, _ ...any) error { return errors.New("broken pipe") }, ":1.12", 4, nil, func(uint64) { writeFailCalls.Add(1) })
 	s3.markReady()
 	s3.waitDone()
 	if writeFailCalls.Load() != 1 {
@@ -558,4 +563,218 @@ func TestFiveThousandNodeConcurrentMultiClient60Hz(t *testing.T) {
 	if got := mgr.overflowRecoveries.Load(); got != 0 {
 		t.Fatalf("5000-node 60Hz run triggered unexpected overflow recoveries: %d", got)
 	}
+}
+
+func TestCancelInFlightDirectAndFallbackAnnouncements(t *testing.T) {
+	// 1) In-flight batch direct Announcement cancellation via cancelGen while sender is blocked.
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var log []string
+	s := newSignalSender(1, nil, func(_ dbus.ObjectPath, name string, values ...any) error {
+		if name == eventObjectIface+".Announcement" && len(values) >= 4 {
+			v, _ := values[3].(dbus.Variant)
+			msg := fmt.Sprint(v.Value())
+			if msg == "hold" {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-gate
+				return nil
+			}
+			mu.Lock()
+			log = append(log, "ann:"+msg)
+			mu.Unlock()
+			return nil
+		}
+		if name == eventObjectIface+".PropertyChange" && len(values) >= 4 && values[0] == "accessible-name" {
+			v, _ := values[3].(dbus.Variant)
+			mu.Lock()
+			log = append(log, "name:"+fmt.Sprint(v.Value()))
+			mu.Unlock()
+		}
+		if name == eventObjectIface+".TextChanged" && len(values) >= 4 {
+			det, _ := values[0].(string)
+			v, _ := values[3].(dbus.Variant)
+			mu.Lock()
+			log = append(log, "text:"+det+":"+fmt.Sprint(v.Value()))
+			mu.Unlock()
+		}
+		return nil
+	}, ":1.30", 16, nil, nil)
+
+	const slotID = fallbackSlotBase + 77
+	makeSnap := func(label, txt, slotMsg string) *busSnapshot {
+		nodes := map[uint64]*pubNode{
+			1: {id: 1, children: []uint64{2, slotID}, role: RoleFrame, name: label},
+			2: {id: 2, parentID: 1, indexInParent: 0, role: RoleEntry, ifaces: ifaceAccessible | ifaceText, text: &pubText{text: txt, runeCount: len(txt)}},
+			slotID: buildFallbackStatusNode(slotID, 1, 1, slotMsg, func() string {
+				if slotMsg == "" {
+					return "off"
+				}
+				return "polite"
+			}()),
+		}
+		return &busSnapshot{
+			connGen: 1, rootEpochs: []uint64{1},
+			windows: map[uint64]*winSnapshot{1: {winID: 1, winEpoch: 1, rootID: 1, nodes: nodes, sortedIDs: []uint64{1, 2, slotID}}},
+		}
+	}
+	baseSnap := makeSnap("W", "a", "")
+	// Seed initial baseline snapshot.
+	s.publishSnapshot(baseSnap)
+	waitUntil(t, "baseline flushed", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.hasLatestSnap && len(s.ordered) == 0
+	})
+	mu.Lock()
+	log = nil
+	mu.Unlock()
+
+	// Block sender inside an in-flight batch containing:
+	// hold -> canceled direct Announcement (win1) -> kept direct Announcement (win2)
+	// -> fallback-only barrier (win1, must be skipped) -> mixed fallback+text barrier (win1, must strip slot but keep TextChanged).
+	s.enqueueOrdered(makeAnnouncementSignal(99, appRootPath, "hold", false))
+	<-entered
+	s.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "cancel-w1", false))
+	s.enqueueOrdered(makeAnnouncementSignal(2, appRootPath, "keep-w2", false))
+	s.publishOrderedSnapshotBarrier(busSignal{
+		kind: sigSnapshotBarrier, snap: makeSnap("W", "a", "stale-only"),
+		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: true,
+	})
+	s.publishOrderedSnapshotBarrier(busSignal{
+		kind: sigSnapshotBarrier, snap: makeSnap("W", "ab", "stale-mixed"),
+		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: false,
+	})
+	// Force takeBatch race simulation on a fresh synchronous sender to also verify
+	// cancellation AFTER takeBatch popped the batch from s.ordered!
+	s.cancelWindowAnnouncements(1)
+	close(gate)
+	waitUntil(t, "mixed text change emitted", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(log, "text:insert:b")
+	})
+	mu.Lock()
+	gotLog := append([]string(nil), log...)
+	mu.Unlock()
+	for _, entry := range gotLog {
+		if entry == "ann:cancel-w1" || entry == "name:stale-only" || entry == "name:stale-mixed" {
+			t.Fatalf("canceled announcement leaked: %v", gotLog)
+		}
+	}
+	s.beginClose()
+	s.waitDone()
+
+	// 2) Cancel AFTER takeBatch already drained s.ordered (in-flight batch).
+	var inFlightLog []string
+	sIF := &signalSender{connGen: 1, busName: ":1.31", orderedCap: 16, cancelGen: make(map[uint64]uint64), sent: baseSnap}
+	sIF.emitFn = func(_ dbus.ObjectPath, name string, values ...any) error {
+		if name == eventObjectIface+".Announcement" && len(values) >= 4 {
+			v, _ := values[3].(dbus.Variant)
+			inFlightLog = append(inFlightLog, "ann:"+fmt.Sprint(v.Value()))
+		}
+		if name == eventObjectIface+".PropertyChange" && len(values) >= 4 && values[0] == "accessible-name" {
+			v, _ := values[3].(dbus.Variant)
+			inFlightLog = append(inFlightLog, "name:"+fmt.Sprint(v.Value()))
+		}
+		if name == eventObjectIface+".TextChanged" && len(values) >= 4 {
+			det, _ := values[0].(string)
+			v, _ := values[3].(dbus.Variant)
+			inFlightLog = append(inFlightLog, "text:"+det+":"+fmt.Sprint(v.Value()))
+		}
+		return nil
+	}
+	sIF.enqueueOrdered(makeAnnouncementSignal(1, appRootPath, "drop-inflight", false))
+	sIF.publishOrderedSnapshotBarrier(busSignal{
+		kind: sigSnapshotBarrier, snap: makeSnap("W", "a", "drop-fb-only"),
+		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: true,
+	})
+	sIF.publishOrderedSnapshotBarrier(busSignal{
+		kind: sigSnapshotBarrier, snap: makeSnap("W", "ac", "drop-fb-mixed"),
+		fallbackWinID: 1, fallbackEpoch: 1, fallbackSlotID: slotID, fallbackOnly: false,
+	})
+	batch, ok, _ := sIF.takeBatch()
+	if !ok {
+		t.Fatal("expected non-empty batch")
+	}
+	// Cancel win1 AFTER takeBatch popped the batch from sIF.ordered.
+	sIF.cancelWindowAnnouncements(1)
+	if !sIF.processBatch(batch) {
+		t.Fatal("processBatch failed")
+	}
+	if !reflectEqualStrings(inFlightLog, []string{"text:insert:c"}) {
+		t.Fatalf("in-flight cancel log = %v, want [text:insert:c]", inFlightLog)
+	}
+}
+
+func TestStaleSessionOverflowDoesNotAffectNewSession(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regConn := dialPrivateBus(t, addr)
+	regSrv := &fakeSocketRegistry{}
+	if err := regConn.Export(regSrv, appRootPath, socketIface); err != nil {
+		t.Fatal(err)
+	}
+	regOwner := regConn.Names()[0]
+
+	var mu sync.Mutex
+	var overflowFns []func(uint64, string)
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		orderedCap:    4,
+		backoffFn:     func(int) time.Duration { return 10 * time.Millisecond },
+		onExternal:    func() {},
+		dialFn:        DialManagedUnix,
+	})
+	posted := make(chan func(), 64)
+	w := newWindowAdapter(mgr, nil, 1, func(fn func()) { posted <- fn }, func() {})
+	defer w.Close()
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "StaleOv", W: 100, H: 80, Checked: -1})
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	waitUntil(t, "session 1 embedded", func() bool { return regSrv.embedCount() == 1 })
+	mgr.pubMu.Lock()
+	s1 := mgr.pubSender
+	mgr.pubMu.Unlock()
+	if s1 == nil {
+		t.Fatal("expected session 1 sender")
+	}
+	mu.Lock()
+	overflowFns = append(overflowFns, s1.onOverflow)
+	mu.Unlock()
+
+	// Trigger overflow on session 1 to move manager onto session 2.
+	s1.onOverflow(1, "s1 overflow")
+	waitUntil(t, "session 2 embedded", func() bool { return regSrv.embedCount() == 2 })
+	waitUntil(t, "session 1 recovery counted", func() bool { return mgr.overflowRecoveries.Load() == 1 })
+	gen2 := mgr.nextConnGen.Load()
+
+	// Re-invoke retired session 1's overflow callback (writes into retired s1.overflowCh):
+	// session 2 MUST stay healthy with overflowRecoveries == 1.
+	mu.Lock()
+	staleFn := overflowFns[0]
+	mu.Unlock()
+	staleFn(1, "late s1 overflow")
+	staleFn(gen2, "late spoofed gen")
+	time.Sleep(80 * time.Millisecond)
+	if mgr.nextConnGen.Load() != gen2 || mgr.overflowRecoveries.Load() != 1 || regSrv.embedCount() != 2 {
+		t.Fatalf("stale session overflow disturbed session 2: gen=%d/%d recoveries=%d embeds=%d",
+			mgr.nextConnGen.Load(), gen2, mgr.overflowRecoveries.Load(), regSrv.embedCount())
+	}
+
+	// Verify session 2's own overflowCh is still empty and triggers recovery cleanly.
+	mgr.pubMu.Lock()
+	s2 := mgr.pubSender
+	mgr.pubMu.Unlock()
+	if s2 == nil {
+		t.Fatal("expected session 2 sender")
+	}
+	s2.onOverflow(s2.connGen, "s2 overflow")
+	waitUntil(t, "session 2 overflow triggers recovery", func() bool {
+		return mgr.overflowRecoveries.Load() == 2 && regSrv.embedCount() == 3
+	})
 }

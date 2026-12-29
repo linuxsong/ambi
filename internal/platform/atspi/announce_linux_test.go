@@ -190,12 +190,6 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	waitUntil(t, "hasAnnounceListener=false", func() bool {
 		return !mgr.hasAnnounceListener.Load()
 	})
-	// Verify ClearAnnouncements while dirty marks dirty without premature publish;
-	// and listener coming online while dirty waits for Update() instead of jumping ahead.
-	statusBus.push(linuxdesktop.ATSPIStatus{
-		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
-	})
-	waitUntil(t, "hasAnnounceListener=false for dirty test", func() bool { return !mgr.hasAnnounceListener.Load() })
 	w.Announce("Temp", false)
 	if !w.fallbackAnnounce.attached {
 		t.Fatal("expected fallback slot attached")
@@ -204,6 +198,7 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	if w.fallbackAnnounce.attached || len(w.announceQueue) != 0 {
 		t.Fatalf("ClearAnnouncements did not reset state: fallback=%+v queue=%v", w.fallbackAnnounce, w.announceQueue)
 	}
+	// ClearAnnouncements while dirty marks dirty without premature publish.
 	w.Announce("Temp2", false)
 	if !w.fallbackAnnounce.attached {
 		t.Fatal("expected second fallback slot attached")
@@ -214,6 +209,47 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 		t.Fatalf("ClearAnnouncements while dirty = (dirty:%v attached:%v)", w.dirty, w.fallbackAnnounce.attached)
 	}
 	w.Update()
+
+	// Listener coming online while dirty (wasDirty == true) must NOT preemptively
+	// publish newRoot in syncFromManager; Update() flushes newRoot and detaches slot together.
+	w.Announce("MountedBeforeDirty", false)
+	if !w.fallbackAnnounce.attached {
+		t.Fatal("expected fallback slot mounted before dirty listener transition")
+	}
+	prevSnap := mgr.snapshot.Load()
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnListenerWhileDirty", W: 200, H: 100, Checked: -1})
+	if !w.dirty {
+		t.Fatal("expected w.dirty=true after SetRoot")
+	}
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	waitUntil(t, "hasAnnounceListener=true while dirty", mgr.hasAnnounceListener.Load)
+	drainPosted()
+	if !w.dirty || !w.fallbackAnnounce.attached || mgr.snapshot.Load() != prevSnap {
+		t.Fatalf("syncFromManager preemptively published while dirty: dirty=%v attached=%v snapChanged=%v",
+			w.dirty, w.fallbackAnnounce.attached, mgr.snapshot.Load() != prevSnap)
+	}
+	w.Update()
+	if w.dirty || w.fallbackAnnounce.attached {
+		t.Fatalf("Update did not publish newRoot and detach fallback: dirty=%v attached=%v", w.dirty, w.fallbackAnnounce.attached)
+	}
+	wsAfter := mgr.snapshot.Load().windows[w.winEpoch]
+	if wsAfter == nil || wsAfter.nodes[wsAfter.rootID].name != "AnnListenerWhileDirty" {
+		t.Fatalf("snapshot missing newRoot after Update: %+v", wsAfter)
+	}
+	// Verify Update() falls back to publishCurrentTree() when hasAnnounceListener flipped false
+	// with a queued item on a non-dirty adapter.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "hasAnnounceListener=false for fallback Update", func() bool { return !mgr.hasAnnounceListener.Load() })
+	w.enqueueAnnounceItem(announceItem{message: "FallbackFromUpdate", assertive: false})
+	w.Update()
+	if !w.fallbackAnnounce.attached || w.fallbackAnnounce.publishedMsg != "FallbackFromUpdate" {
+		t.Fatalf("Update did not fall back to Status slot: %+v", w.fallbackAnnounce)
+	}
+	w.ClearAnnouncements()
 
 	// 5) Dirty tree defers direct Announcement until Update() completes (phase 9 ordering).
 	statusBus.push(linuxdesktop.ATSPIStatus{

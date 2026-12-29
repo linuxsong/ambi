@@ -533,6 +533,60 @@ func TestIMESyncTextInputRevalidatesAfterCallbacks(t *testing.T) {
 			t.Fatalf("reentrant SetTextInput during switch: field=%q enables=%d ops=%v", s.field, enables, *ops)
 		}
 	})
+
+	t.Run("afterResetPreedit/reentrantSetTextInputSameFieldWins", func(t *testing.T) {
+		h := newReentrantIMEHandler("hello", 0)
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 10, CaretY: 10, CaretH: 16})
+		*ops = nil
+
+		reentered := false
+		h.onPreedit = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			h.id = "b"
+			w.SetTextInput(&platform.TextInput{ID: "b", CaretX: 80, CaretY: 90, CaretH: 16})
+		}
+		w.SetTextInput(&platform.TextInput{ID: "b", CaretX: 10, CaretY: 20, CaretH: 16})
+		enables := 0
+		for _, op := range *ops {
+			if op == 1 {
+				enables++
+			}
+		}
+		wantRect := [4]int32{80, 90, 1, 16}
+		if !reentered || enables != 1 || s.sent.rect != wantRect {
+			t.Fatalf("same-field reentrant SetTextInput clobbered: reentered=%v enables=%d rect=%v", reentered, enables, s.sent.rect)
+		}
+	})
+
+	t.Run("afterTextState/reentrantSetTextInputSameFieldWins", func(t *testing.T) {
+		h := newReentrantIMEHandler("hello", 0)
+		_, w, s, ops := newTestIMESeat(h)
+		h.id = "b"
+
+		reentered := false
+		h.onTextState = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			w.SetTextInput(&platform.TextInput{ID: "b", CaretX: 80, CaretY: 90, CaretH: 16})
+		}
+		w.SetTextInput(&platform.TextInput{ID: "b", CaretX: 10, CaretY: 20, CaretH: 16})
+		enables := 0
+		for _, op := range *ops {
+			if op == 1 {
+				enables++
+			}
+		}
+		wantRect := [4]int32{80, 90, 1, 16}
+		if !reentered || enables != 1 || s.sent.rect != wantRect {
+			t.Fatalf("afterTextState same-field reentrant SetTextInput clobbered: reentered=%v enables=%d rect=%v", reentered, enables, s.sent.rect)
+		}
+	})
 }
 
 func TestIMELeaveMatchesSurfaceWithoutPlatformWindowLookup(t *testing.T) {
@@ -1056,6 +1110,23 @@ func TestWaylandR3CauseSequenceAndMatchesReentrancy(t *testing.T) {
 		h.onSessionActive = nil
 		if len(h.events) != 0 || s.fieldKey != 88 {
 			t.Fatalf("batch leaked after matchesTextField reentrancy: events=%v fieldKey=%d", h.events, s.fieldKey)
+		}
+	})
+
+	// 4. R4 P0: Reentrant Close inside matchesTextField during resetTextInputForWindow
+	//    must suppress Preedit({}) even when TextInputSessionActive returns true.
+	t.Run("resetTextInputReentrantCloseSkipsPreedit", func(t *testing.T) {
+		w, s, h, _, _ := newSeat()
+		w.SetTextInput(&platform.TextInput{FieldKey: 77, Text: "old", SelStart: 3, SelEnd: 3, CaretH: 16})
+		h.events = nil
+		h.onSessionActive = func(uint64) bool {
+			w.closed = true
+			return true
+		}
+		s.resetTextInput(true)
+		h.onSessionActive = nil
+		if len(h.events) != 0 {
+			t.Fatalf("resetTextInputForWindow emitted Preedit after reentrant Close: events=%v", h.events)
 		}
 	})
 }

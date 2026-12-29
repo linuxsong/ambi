@@ -159,6 +159,10 @@ func (s *inputSeat) resetTextInput(disable bool) {
 }
 
 func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bool) {
+	var tiSeq uint64
+	if w != nil {
+		tiSeq = w.textInputSeq
+	}
 	prevSession := s.session()
 	prevField := s.field
 	// Clear internal state before protocol disable and synchronous Preedit
@@ -172,9 +176,13 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bo
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if notifyPreedit && s.matchesTextField(w, prevSession, prevField, false) {
-		w.handler.Preedit(platform.PreeditEvent{})
+	if !notifyPreedit || !s.matchesTextField(w, prevSession, prevField, false) {
+		return
 	}
+	if w == nil || w.closed || w.hidden || w.retiringInput || w.handler == nil || w.textInputSeq != tiSeq || s.session().Active() {
+		return
+	}
+	w.handler.Preedit(platform.PreeditEvent{})
 }
 
 func (s *inputSeat) commitTextInput(reason string) {
@@ -208,6 +216,7 @@ func (s *inputSeat) syncTextInput() {
 	if w == nil || s.textInputProxy == 0 {
 		return
 	}
+	entrySeq := w.textInputSeq
 	value := w.textInput
 	mode := waylandSyncAction(s.session(), s.resetSeq, value)
 	if mode == waylandSyncDisable || w.closed || w.hidden {
@@ -217,19 +226,19 @@ func (s *inputSeat) syncTextInput() {
 	switch mode {
 	case waylandSyncSwitchSession:
 		s.resetTextInput(true)
-		if !s.canSyncTextInput(w, value) {
+		if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
 			return
 		}
 	case waylandSyncResetSameSession:
 		// Same-session CompositionResetSeq resets native IME silently without
 		// echoing Preedit("") back into Handler (P1-2).
 		s.resetTextInputForWindow(w, true, false)
-		if !s.canSyncTextInput(w, value) {
+		if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
 			return
 		}
 	case waylandSyncUpdate, waylandSyncDisable:
 	}
-	if !s.canSyncTextInput(w, value) {
+	if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
 		return
 	}
 	value = w.textInput

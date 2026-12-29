@@ -324,16 +324,18 @@ func (p *plat) deliverPreedit() {
 		if !w.preeditDirty || w.closed {
 			continue
 		}
-		fromXIM := w.preeditFromXIM
-		w.preeditDirty = false
-		w.preeditFromXIM = false
 		s, caret := string(w.preedit), len(string(w.preedit[:w.preeditCaret]))
+		fromXIM := w.preeditFromXIM
+		gen := w.imSessionGen
 		if (s != "" || fromXIM) && !w.acceptsIMCommit() {
 			imTrace("preedit window=%d dropped (inactive or stale field)", w.id)
-			w.preedit = nil
-			w.preeditCaret = 0
+			if !w.closed && w.imSessionGen == gen {
+				w.clearPreeditSilent()
+			}
 			continue
 		}
+		w.preeditDirty = false
+		w.preeditFromXIM = false
 		imTrace("preedit window=%d text=%q caret=%d", w.id, s, caret)
 		w.h.Preedit(x11PreeditEvent(s, caret))
 	}

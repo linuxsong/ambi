@@ -177,6 +177,7 @@ type window struct {
 	textFieldKey uint64 // non-zero monotonic IME session key (D4672)
 	textResetSeq uint32 // last CompositionResetSeq within session
 	textInputSeq uint64 // monotonic revision incremented on every SetTextInput
+	imSessionGen uint64 // monotonic IME session generation (session switch/reset, FocusOut, IC recreate/destroy)
 	secure       bool   // the active field is a password field: keys bypass the input method
 	icFocused    bool
 	spotValid    bool   // spot has been sent to the current ic
@@ -584,6 +585,7 @@ func (w *window) reconcileHintsWith(work x11Rect, frame platform.FrameInsets) {
 // (SetTextInput); a recreated context (reopenIM) picks both up again.
 func (w *window) createIC() {
 	p := w.p
+	w.imSessionGen++
 	w.icFocused, w.spotValid = false, false
 	w.clearPreedit()
 	if p.im == 0 {
@@ -620,6 +622,7 @@ func (w *window) createIC() {
 
 // destroyIC releases the window's input context.
 func (w *window) destroyIC() {
+	w.imSessionGen++
 	if w.ic != 0 {
 		if !w.p.skipNativeCleanup() && w.p.x != nil && w.p.x.destroyIC != nil {
 			w.p.imCall("destroy context", func() { w.p.x.destroyIC(w.ic) })
@@ -1082,6 +1085,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		if w.closed || w.textInputSeq != seq {
 			return
 		}
+		w.imSessionGen++
 		w.resetPending = w.ic != 0
 		if checked && !live {
 			w.clearPreeditSilent()
@@ -1093,6 +1097,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		// Preedit("") back into Handler (P1-2).
 		imTrace("reset-same-session window=%d key=%d resetSeq=%d->%d",
 			w.id, fieldKey, w.textResetSeq, resetSeq)
+		w.imSessionGen++
 		w.resetPending = w.ic != 0
 		w.clearPreeditSilent()
 	case x11IMResetNone:
@@ -1826,6 +1831,9 @@ func (w *window) focusChange(e *xFocusChangeEvent) {
 		return
 	}
 	w.focused = focused
+	if !focused {
+		w.imSessionGen++
+	}
 	w.syncAccessibilityFocus()
 	w.updateICFocus()
 	if w.panel != nil && !focused {
@@ -1934,9 +1942,9 @@ func (w *window) acceptsIMCommit() bool {
 	if !w.imCommitEligible() {
 		return false
 	}
-	seq := w.textInputSeq
+	gen := w.imSessionGen
 	live, _ := platform.CheckTextInputSession(w.h, w.textSession(), w.textID)
-	return live && w.textInputSeq == seq && w.imCommitEligible()
+	return live && w.imSessionGen == gen && w.imCommitEligible()
 }
 
 func (w *window) keyPress(ev *xEvent) {

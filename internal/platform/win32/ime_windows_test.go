@@ -20,14 +20,22 @@ func (h resultHandler) TextInputFocused(id string) bool      { return h.focus ==
 
 type sessionResultHandler struct {
 	platform.Handler
-	activeKey uint64
-	commits   []platform.IMECommitEvent
-	preedits  []platform.PreeditEvent
-	onCommit  func(platform.IMECommitEvent)
-	onPreedit func(platform.PreeditEvent)
+	activeKey          uint64
+	sessionActiveCalls int
+	onSessionActive    func(uint64) bool
+	commits            []platform.IMECommitEvent
+	preedits           []platform.PreeditEvent
+	onCommit           func(platform.IMECommitEvent)
+	onPreedit          func(platform.PreeditEvent)
 }
 
-func (h *sessionResultHandler) TextInputSessionActive(key uint64) bool { return h.activeKey == key }
+func (h *sessionResultHandler) TextInputSessionActive(key uint64) bool {
+	h.sessionActiveCalls++
+	if h.onSessionActive != nil {
+		return h.onSessionActive(key)
+	}
+	return h.activeKey == key
+}
 func (h *sessionResultHandler) IMECommit(ev platform.IMECommitEvent) {
 	h.commits = append(h.commits, ev)
 	if h.onCommit != nil {
@@ -244,10 +252,168 @@ func TestWin32R3DropSilentReentrancyAndCommitSeqFallback(t *testing.T) {
 	}
 	w.commitCompositionWith(func() {
 		w.imeResult("今日", true, "は", len("は"))
-	})
+	}, w.cancelComposition)
 	if len(h.commits) != 1 || h.commits[0].Text != "今日" || !h.commits[0].HasNextPreedit ||
 		h.commits[0].NextPreedit.Text != "は" || w.ime.stale || w.ime.preedit != "は" {
 		t.Fatalf("CPS_COMPLETE sync follow-up preedit corrupted by fallback: commits=%+v stale=%v preedit=%q",
 			h.commits, w.ime.stale, w.ime.preedit)
 	}
+}
+
+func TestWin32R4DualSeqReentrancyAndEndCompGuards(t *testing.T) {
+	// 1. P1: CheckTextInputSession inside SetTextInput reentering same-session
+	//    FieldKey 7 (win32SessionKeep, generation unchanged) must win via textInputSeq.
+	t.Run("setTextInputReentrantSameSessionWins", func(t *testing.T) {
+		h := &sessionResultHandler{activeKey: 7}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:  true,
+				focused:  true,
+				field:    true,
+				fieldKey: 7,
+			},
+		}
+		innerTI := &platform.TextInput{FieldKey: 7, CaretX: 80, CaretY: 20, CaretH: 16}
+		reentered := false
+		h.onSessionActive = func(uint64) bool {
+			if reentered {
+				return true
+			}
+			reentered = true
+			w.SetTextInput(innerTI)
+			return true
+		}
+		w.SetTextInput(&platform.TextInput{FieldKey: 8, CaretX: 10, CaretY: 10, CaretH: 16})
+		h.onSessionActive = nil
+		if !reentered || w.ime.fieldKey != 7 || w.ime.spot != spotOf(innerTI) {
+			t.Fatalf("same-session reentrant SetTextInput clobbered: reentered=%v fieldKey=%d spot=%+v",
+				reentered, w.ime.fieldKey, w.ime.spot)
+		}
+	})
+
+	// 2. P1: CheckTextInputSession inside SetTextInput reentering FieldKey 9 + preedit "新"
+	//    must not have its preedit dropped or fieldKey clobbered by outer SetTextInput(8).
+	t.Run("setTextInputReentrantNewFieldPreeditPreserved", func(t *testing.T) {
+		h := &sessionResultHandler{activeKey: 7}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:  true,
+				focused:  true,
+				field:    true,
+				fieldKey: 7,
+				preedit:  "旧",
+			},
+		}
+		reentered := false
+		h.onSessionActive = func(uint64) bool {
+			if reentered {
+				return false
+			}
+			reentered = true
+			h.activeKey = 9
+			w.SetTextInput(&platform.TextInput{FieldKey: 9})
+			w.ime.preedit = "新"
+			w.ime.preeditCaret = len("新")
+			return true
+		}
+		w.SetTextInput(&platform.TextInput{FieldKey: 8})
+		h.onSessionActive = nil
+		if !reentered || w.ime.fieldKey != 9 || w.ime.preedit != "新" || len(h.preedits) != 0 {
+			t.Fatalf("new field clobbered by outer SetTextInput: reentered=%v key=%d preedit=%q preedits=%+v",
+				reentered, w.ime.fieldKey, w.ime.preedit, h.preedits)
+		}
+	})
+
+	// 3. P1: imeTargetCurrent returning false after reentering FieldKey 9 + preedit "新"
+	//    must NOT drop the new field's preedit.
+	t.Run("imeTargetCurrentReentrantFalsePreservesNewPreedit", func(t *testing.T) {
+		h := &sessionResultHandler{activeKey: 7}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:  true,
+				focused:  true,
+				field:    true,
+				fieldKey: 7,
+				preedit:  "旧",
+			},
+		}
+		reentered := false
+		h.onSessionActive = func(uint64) bool {
+			if reentered {
+				return false
+			}
+			reentered = true
+			h.activeKey = 9
+			w.SetTextInput(&platform.TextInput{FieldKey: 9})
+			w.ime.preedit = "新"
+			w.ime.preeditCaret = len("新")
+			return false
+		}
+		if w.imeTargetCurrent(w.ime.generation) {
+			t.Fatal("imeTargetCurrent returned true after reentrant session switch")
+		}
+		h.onSessionActive = nil
+		if w.ime.fieldKey != 9 || w.ime.preedit != "新" {
+			t.Fatalf("imeTargetCurrent wiped new field preedit: key=%d preedit=%q", w.ime.fieldKey, w.ime.preedit)
+		}
+	})
+
+	// 4. P2: wmIMEEndComposition with empty preedit skips CheckTextInputSession.
+	t.Run("endCompositionEmptyPreeditSkipsSessionCheck", func(t *testing.T) {
+		h := &sessionResultHandler{activeKey: 7}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:  true,
+				focused:  true,
+				field:    true,
+				fieldKey: 7,
+				started:  true,
+			},
+		}
+		w.imeMessage(wmIMEEndComposition, 0, 0)
+		if h.sessionActiveCalls != 0 || w.ime.started {
+			t.Fatalf("empty preedit WM_IME_ENDCOMPOSITION queried session: calls=%d started=%v",
+				h.sessionActiveCalls, w.ime.started)
+		}
+	})
+
+	// 5. P2: commitCompositionWith rechecking generation after cancel does not pollute new field's stale.
+	t.Run("commitCompositionCancelReentrantSwitchDoesNotSetStale", func(t *testing.T) {
+		h := &sessionResultHandler{activeKey: 1}
+		w := &window{
+			h: h,
+			ime: imeState{
+				enabled:  true,
+				focused:  true,
+				field:    true,
+				fieldKey: 1,
+				preedit:  "词",
+			},
+		}
+		w.commitCompositionWith(func() {}, func() {
+			h.activeKey = 2
+			w.SetTextInput(&platform.TextInput{FieldKey: 2})
+		})
+		if w.ime.fieldKey != 2 || w.ime.stale {
+			t.Fatalf("cancel reentrant switch polluted stale: key=%d stale=%v", w.ime.fieldKey, w.ime.stale)
+		}
+	})
+
+	// 6. P1: releaseIME clears local preedit and preeditCaret.
+	t.Run("releaseIMEClearsLocalPreedit", func(t *testing.T) {
+		w := &window{
+			ime: imeState{
+				preedit:      "旧",
+				preeditCaret: len("旧"),
+			},
+		}
+		w.releaseIME()
+		if w.ime.preedit != "" || w.ime.preeditCaret != 0 {
+			t.Fatalf("releaseIME left local preedit: preedit=%q caret=%d", w.ime.preedit, w.ime.preeditCaret)
+		}
+	})
 }

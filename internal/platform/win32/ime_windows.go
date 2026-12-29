@@ -15,16 +15,17 @@ import (
 // but not its composition window: the composition goes to
 // Handler.Preedit and the ui draws it in the field.
 type imeState struct {
-	focused    bool     // The framework HWND, rather than a native child, has keyboard focus.
-	enabled    bool     // the window has its input context
-	field      bool     // a text field is focused
-	id         string   // its accessibility ID
-	fieldKey   uint64   // non-zero monotonic IME session key (D4672)
-	resetSeq   uint32   // last CompositionResetSeq within session
-	secure     bool     // it is a password field
-	generation uint64   // changes with the field or input context, including a switch back
-	commitSeq  uint64   // monotonic counter incremented on each delivered IMECommit
-	spot       textSpot // where it is, as last told to the input method
+	focused      bool     // The framework HWND, rather than a native child, has keyboard focus.
+	enabled      bool     // the window has its input context
+	field        bool     // a text field is focused
+	id           string   // its accessibility ID
+	fieldKey     uint64   // non-zero monotonic IME session key (D4672)
+	resetSeq     uint32   // last CompositionResetSeq within session
+	secure       bool     // it is a password field
+	generation   uint64   // changes with the field or input context, including a switch back
+	textInputSeq uint64   // monotonic revision incremented on every SetTextInput
+	commitSeq    uint64   // monotonic counter incremented on each delivered IMECommit
+	spot         textSpot // where it is, as last told to the input method
 
 	started      bool   // between WM_IME_STARTCOMPOSITION and WM_IME_ENDCOMPOSITION
 	preedit      string // the composition last reported to Handler.Preedit
@@ -64,10 +65,13 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 	case wmIMEEndComposition:
 		w.ime.started, w.ime.stale = false, false
 		w.destroyCaret()
-		if w.imeTargetCurrent(w.ime.generation) {
-			w.setPreedit("", 0)
-		} else {
-			w.ime.preedit, w.ime.preeditCaret = "", 0
+		if w.ime.preedit != "" {
+			gen := w.ime.generation
+			if w.imeTargetCurrent(gen) {
+				w.setPreedit("", 0)
+			} else if !w.closed && w.ime.generation == gen {
+				w.ime.preedit, w.ime.preeditCaret = "", 0
+			}
 		}
 		if w.closed {
 			return 0
@@ -119,7 +123,9 @@ func (w *window) imeTargetCurrent(generation uint64) bool {
 	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
 		// Target already changed between frames: cancel silently without
 		// sending Preedit("") to the newly focused field (P1-4).
-		w.dropCompositionSilent()
+		if !w.closed && w.ime.generation == generation {
+			w.dropCompositionSilent()
+		}
 		return false
 	}
 	return !w.closed && w.ime.enabled && !w.ime.stale && w.ime.generation == generation
@@ -201,10 +207,10 @@ func (w *window) CommitComposition() {
 // separators). One that does not at once has the shown text committed,
 // its composition canceled and what it reports about it ignored.
 func (w *window) commitComposition() {
-	w.commitCompositionWith(w.completeComposition)
+	w.commitCompositionWith(w.completeComposition, w.cancelComposition)
 }
 
-func (w *window) commitCompositionWith(complete func()) {
+func (w *window) commitCompositionWith(complete, cancel func()) {
 	if !w.composing() {
 		return
 	}
@@ -234,13 +240,15 @@ func (w *window) commitCompositionWith(complete func()) {
 			w.p.leaveUI()
 		}
 		if !w.closed && w.ime.generation == gen {
-			w.cancelComposition()
-			w.ime.stale = true
+			cancel()
+			if !w.closed && w.ime.generation == gen {
+				w.ime.stale = true
+			}
 		}
 		return
 	}
 	if w.ime.generation == gen && w.ime.preedit == "" && w.ime.started {
-		w.cancelComposition()
+		cancel()
 	}
 }
 
@@ -277,6 +285,7 @@ func (w *window) dropComposition() {
 // composition still held when ImmNotifyIME returns makes the window
 // ignore what follows.
 func (w *window) cancelComposition() {
+	gen := w.ime.generation
 	w.ime.started, w.ime.stale = false, false
 	w.destroyCaret()
 	himc := call(procImmGetContext, w.hwnd)
@@ -285,7 +294,9 @@ func (w *window) cancelComposition() {
 	}
 	w.ime.stale = true
 	call(procImmNotifyIME, himc, niCompositionStr, cpsCancel, 0)
-	w.ime.stale = !w.closed && int32(call(procImmGetCompositionStringW, himc, gcsCompStr, 0, 0)) > 0
+	if !w.closed && w.ime.generation == gen {
+		w.ime.stale = int32(call(procImmGetCompositionStringW, himc, gcsCompStr, 0, 0)) > 0
+	}
 	call(procImmReleaseContext, w.hwnd, himc)
 }
 
@@ -314,7 +325,9 @@ func (w *window) createCaret() {
 // WM_KILLFOCUS commit does not run: the composition would otherwise
 // carry over to the next window that focuses a text field.
 func (w *window) releaseIME() {
-	if w.composing() || w.ime.stale {
+	hadComp := w.composing() || w.ime.stale
+	w.ime.preedit, w.ime.preeditCaret = "", 0
+	if hadComp {
 		w.cancelComposition()
 	}
 	w.destroyCaret()
@@ -398,6 +411,8 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
+	w.ime.textInputSeq++
+	seq := w.ime.textInputSeq
 	field := ti != nil
 	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
 	if field {
@@ -408,20 +423,22 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	switch win32SessionResetKindFor(w.ime.field, prevSession, w.ime.secure, w.ime.resetSeq, ti) {
 	case win32SessionChanged:
 		w.ime.generation++
-		gen := w.ime.generation
-		if live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID); checked && !live {
+		live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID)
+		if w.closed || w.ime.textInputSeq != seq {
+			return
+		}
+		if checked && !live {
 			w.dropCompositionSilent()
 		} else {
 			w.dropComposition()
 		}
-		if w.closed || w.ime.generation != gen {
+		if w.closed || w.ime.textInputSeq != seq {
 			return
 		}
 	case win32SessionResetSame:
 		w.ime.generation++
-		gen := w.ime.generation
 		w.dropCompositionSilent()
-		if w.closed || w.ime.generation != gen {
+		if w.closed || w.ime.textInputSeq != seq {
 			return
 		}
 	case win32SessionKeep:

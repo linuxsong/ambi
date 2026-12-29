@@ -17,6 +17,7 @@ type commitRecorder struct {
 	onSessionActive func(uint64) bool
 	text            string
 	preedits        int
+	preeditLog      []platform.PreeditEvent
 	commits         []platform.IMECommitEvent
 }
 
@@ -30,7 +31,10 @@ func (h *commitRecorder) TextInputSessionActive(key uint64) bool {
 	}
 	return key == h.activeKey
 }
-func (h *commitRecorder) Preedit(platform.PreeditEvent) { h.preedits++ }
+func (h *commitRecorder) Preedit(ev platform.PreeditEvent) {
+	h.preedits++
+	h.preeditLog = append(h.preeditLog, ev)
+}
 func (h *commitRecorder) IMECommit(e platform.IMECommitEvent) {
 	h.commits = append(h.commits, e)
 	h.text += e.Text
@@ -256,6 +260,94 @@ func TestX11R3CheckSessionReentrancyAndXIMEmptyPreeditEcho(t *testing.T) {
 	p.deliverPreedit()
 	if h.preedits != 1 || len(w.preedit) != 0 {
 		t.Fatalf("active session XIM preeditDone dropped: preedits=%d rem=%q", h.preedits, string(w.preedit))
+	}
+}
+
+func TestX11R4DualGenIsolationAndDeliverPreeditAtomicity(t *testing.T) {
+	p := &plat{scale: 1, x: &xlibAPI{
+		utf8LookupString: func(_ uintptr, _ *xEvent, buf *byte, _ int32, _ *uint64, status *int32) int32 {
+			*buf, *status = 'z', lookupChars
+			return 1
+		},
+		mbResetIC:    func(uintptr) unsafe.Pointer { return nil },
+		eventsQueued: func(uintptr, int32) int32 { return 0 },
+	}}
+	h := &commitRecorder{useKey: true, activeKey: 7}
+	// ic == 0 keeps resetPending == false so imSessionGen is tested in isolation (P2-2).
+	w := &window{p: p, h: h, ic: 0, focused: true}
+	p.order = []*window{w}
+	w.SetTextInput(&platform.TextInput{FieldKey: 7})
+
+	// 1. ic == 0 cross-session reentrancy inside acceptsIMCommit is rejected solely by imSessionGen.
+	reentered := false
+	h.onSessionActive = func(uint64) bool {
+		if reentered {
+			return false
+		}
+		reentered = true
+		h.activeKey = 10
+		w.SetTextInput(&platform.TextInput{FieldKey: 10})
+		return true
+	}
+	if w.acceptsIMCommit() || w.resetPending {
+		t.Fatalf("ic==0 cross-session reentrancy bypassed imSessionGen: resetPending=%v", w.resetPending)
+	}
+	h.onSessionActive = nil
+	if !reentered || w.textFieldKey != 10 {
+		t.Fatalf("unexpected post-reentrancy state: reentered=%v fieldKey=%d", reentered, w.textFieldKey)
+	}
+
+	// 2. Same-session CaretX refresh (x11IMResetNone) inside acceptsIMCommit must NOT bump
+	//    imSessionGen, so deliverPreedit delivers pending non-empty preedit "新".
+	rawNew := []byte("新\x00")
+	w.drawPreedit(&ximPreeditDraw{
+		caret: 1,
+		text:  &ximText{length: 1, str: unsafe.Pointer(&rawNew[0])},
+	})
+	h.preedits, h.preeditLog = 0, nil
+	h.onSessionActive = func(uint64) bool {
+		w.SetTextInput(&platform.TextInput{FieldKey: 10, CaretX: 80, CaretY: 20, CaretH: 16})
+		return true
+	}
+	p.deliverPreedit()
+	h.onSessionActive = nil
+	if h.preedits != 1 || len(h.preeditLog) != 1 || h.preeditLog[0].Text != "新" {
+		t.Fatalf("same-session CaretX refresh dropped preedit: preedits=%d log=%+v", h.preedits, h.preeditLog)
+	}
+
+	// 3. Reentrant session switch writing a new preedit inside acceptsIMCommit must NOT
+	//    be erased by outer deliverPreedit; the next deliverPreedit delivers the new preedit.
+	rawOld := []byte("旧\x00")
+	rawNext := []byte("新会话\x00")
+	w.clearPreeditSilent()
+	w.drawPreedit(&ximPreeditDraw{
+		caret: 1,
+		text:  &ximText{length: 1, str: unsafe.Pointer(&rawOld[0])},
+	})
+	h.preedits, h.preeditLog = 0, nil
+	switched := false
+	h.onSessionActive = func(uint64) bool {
+		if switched {
+			return false
+		}
+		switched = true
+		h.activeKey = 11
+		w.SetTextInput(&platform.TextInput{FieldKey: 11})
+		w.drawPreedit(&ximPreeditDraw{
+			caret: 3,
+			text:  &ximText{length: 3, str: unsafe.Pointer(&rawNext[0])},
+		})
+		return true
+	}
+	p.deliverPreedit()
+	h.onSessionActive = nil
+	if h.preedits != 0 || string(w.preedit) != "新会话" || !w.preeditDirty {
+		t.Fatalf("outer deliverPreedit erased new session preedit: preedits=%d preedit=%q dirty=%v",
+			h.preedits, string(w.preedit), w.preeditDirty)
+	}
+	p.deliverPreedit()
+	if h.preedits != 1 || len(h.preeditLog) != 1 || h.preeditLog[0].Text != "新会话" {
+		t.Fatalf("new session preedit failed to deliver on next tick: preedits=%d log=%+v", h.preedits, h.preeditLog)
 	}
 }
 

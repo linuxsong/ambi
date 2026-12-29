@@ -1098,8 +1098,7 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 	}
 	s := normalizeScale(scale)
 	curPt := winPos
-	for i := len(path) - 1; i >= 0; i-- {
-		cur := path[i]
+	for _, cur := range slices.Backward(path) {
 		if cur != target {
 			if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
 				return Point{}, false
@@ -1388,8 +1387,12 @@ func (w *Window) applyReadOnlySelectionEndpoints(scopeRoot *RenderNode, anchor, 
 	w.wakeIfNeedsNextFrame()
 }
 
+func (w *Window) hasLiveSelectionTree() bool {
+	return w != nil && !w.closed && w.pipeline != nil && w.pipeline.tree != nil
+}
+
 func (w *Window) updateReadOnlySelectionDragAt(winPos Point) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+	if !w.hasLiveSelectionTree() {
 		return
 	}
 	d := &w.textSel.drag
@@ -1442,7 +1445,7 @@ type readOnlyDownProbe struct {
 	scopeNode *RenderNode
 }
 
-func (r *inputRouter) probeReadOnlySelectionDown(chain []NodeID, ev PointerEvent) readOnlyDownProbe {
+func (r *inputRouter) probeReadOnlySelectionDown(chain []NodeID) readOnlyDownProbe {
 	t := r.tree()
 	if t == nil || len(chain) == 0 || !treeHasSelectionScope(t) {
 		return readOnlyDownProbe{}
@@ -1814,20 +1817,19 @@ func (w *Window) dispatchKeyL16ReadOnlySelectionForOS(t *treeStore, focusedID No
 	return w.handleReadOnlySelectionExtendKey(scopeRoot, ev, mod, word, goos)
 }
 
-func (w *Window) selectAllInScope(scopeRoot *RenderNode) bool {
+func (w *Window) selectAllInScope(scopeRoot *RenderNode) {
 	if w == nil || w.pipeline == nil || scopeRoot == nil {
-		return false
+		return
 	}
 	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
 	if len(parts) == 0 {
-		return false
+		return
 	}
 	first := parts[0]
 	last := parts[len(parts)-1]
 	anchor := makeReadOnlySelectionPoint(first, 0)
 	focus := makeReadOnlySelectionPoint(last, len(last.cold.text.content))
 	w.applyReadOnlySelectionEndpoints(scopeRoot, anchor, focus)
-	return true
 }
 
 func (w *Window) executeReadOnlyCopy() {
@@ -1958,7 +1960,8 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 
 	keepGoal := false
 	goalX := w.textSel.goalXPx
-	nextIdx, nextOff, aff := focusIdx, focusOff, text.AffinityStrong
+	nextIdx, aff := focusIdx, text.AffinityStrong
+	var nextOff int
 	switch move {
 	case roKeyMoveCharLeft:
 		nextIdx, nextOff = stepReadOnlyChar(parts, focusIdx, focusOff, -1)
@@ -2202,7 +2205,7 @@ func validateUTF8Boundary(s string, offset int) error {
 }
 
 func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor, focus TextSelectionBoundary) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+	if !w.hasLiveSelectionTree() {
 		return
 	}
 	t := w.pipeline.tree
@@ -2245,7 +2248,7 @@ func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor
 }
 
 func (w *Window) selectAllTextProgrammatic(scopeNodeID NodeID) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+	if !w.hasLiveSelectionTree() {
 		return
 	}
 	t := w.pipeline.tree

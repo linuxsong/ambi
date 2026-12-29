@@ -1,0 +1,2634 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+func newROSelHC(root Element, w, h, scale float32, verify bool) *headlessCore {
+	return newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 root,
+		Width:                w,
+		Height:               h,
+		Scale:                scale,
+		ManualClock:          true,
+		VerifyIncremental:    verify,
+		VerifyIncrementalSet: true,
+	})
+}
+
+func roLookupNode(t *testing.T, hc *headlessCore, id string) *RenderNode {
+	t.Helper()
+	nid, err := hc.win.pipeline.tree.lookupByID(id)
+	if err != nil {
+		t.Fatalf("node %q not found: %v", id, err)
+	}
+	n := hc.win.pipeline.tree.arena.resolve(nid)
+	if n == nil {
+		t.Fatalf("node %q (id=%d) resolved nil", id, nid)
+	}
+	return n
+}
+
+func roCenter(n *RenderNode) Point {
+	return Point{X: n.bounds.X + n.bounds.Width/2, Y: n.bounds.Y + n.bounds.Height/2}
+}
+
+func roSendPointer(hc *headlessCore, ev PointerEvent) {
+	hc.win.sendPointer(ev)
+}
+
+func roSendMouseDown(hc *headlessCore, pos Point, mods Modifiers, clicks int) {
+	roSendPointer(hc, PointerEvent{
+		Phase:     PointerDown,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Button:    PointerButtonPrimary,
+		Buttons:   PointerButtonsPrimary,
+		Modifiers: mods,
+		Clicks:    clicks,
+		Position:  pos,
+	})
+}
+
+func roSendMouseMove(hc *headlessCore, pos Point, buttons PointerButtons) {
+	roSendPointer(hc, PointerEvent{
+		Phase:     PointerMove,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Buttons:   buttons,
+		Position:  pos,
+	})
+}
+
+func roSendMouseUp(hc *headlessCore, pos Point) {
+	roSendPointer(hc, PointerEvent{
+		Phase:     PointerUp,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Primary:   true,
+		Button:    PointerButtonPrimary,
+		Position:  pos,
+	})
+}
+
+func roSendKey(hc *headlessCore, key KeyName, mods Modifiers, repeat bool) {
+	hc.win.sendKey(KeyEvent{
+		Key:       key,
+		Modifiers: mods,
+		Repeat:    repeat,
+	})
+}
+
+func roFindMouseSession(hc *headlessCore) *pointerSession {
+	idx := hc.win.input.findSessionIdx(MousePointerID, PointerMouse)
+	if idx < 0 {
+		return nil
+	}
+	return &hc.win.input.pointers[idx]
+}
+
+func assertExactSig[T any](T) {}
+
+func roSemTree(hc *headlessCore) *SemanticTree {
+	st, _ := hc.SemanticTree().(*SemanticTree)
+	return st
+}
+
+// T02: SelectionScope/SelectionExcluded composition, 3 hard guards, transparent host geometry, and overlay interaction.
+func TestReadOnlySelectionScopeCompositionAndOverlay(t *testing.T) {
+	// 1. SelectionScope(nil) returns non-nil element preserving ADR-131 slot occupancy;
+	// external typed-nil *SelectionScopeElement is safe and nilCheckable.
+	nilChildScope := SelectionScope(nil)
+	if nilChildScope == nil || nilChildScope.isNilElem() {
+		t.Fatal("SelectionScope(nil) must return a non-nil *SelectionScopeElement")
+	}
+	var typedNilScope *SelectionScopeElement
+	if !typedNilScope.isNilElem() || typedNilScope.wrappedChild() != nil {
+		t.Fatal("typed-nil *SelectionScopeElement must report isNilElem()==true and wrappedChild()==nil")
+	}
+	var typedNilExcl *selectionExcludedElement
+	if !typedNilExcl.isNilElem() || typedNilExcl.wrappedChild() != nil {
+		t.Fatal("typed-nil *selectionExcludedElement must report isNilElem()==true and wrappedChild()==nil")
+	}
+
+	// Hard guard: *SelectionScopeElement intentionally exposes no Style/ID/Key/Ref/Focusable methods.
+	scopeType := reflect.TypeFor[*SelectionScopeElement]()
+	for _, forbidden := range []string{"Style", "ID", "Key", "Ref", "Focusable", "GlobalKey"} {
+		if _, ok := scopeType.MethodByName(forbidden); ok {
+			t.Fatalf("*SelectionScopeElement must not expose method %q", forbidden)
+		}
+	}
+
+	// Hard guard: SelectionExcluded(nil) returns emptySlotSingleton with 0 allocations.
+	if got := SelectionExcluded(nil); got != emptySlotSingleton {
+		t.Fatalf("SelectionExcluded(nil) = %#v, want emptySlotSingleton", got)
+	}
+	if allocs := testing.AllocsPerRun(20, func() { _ = SelectionExcluded(nil) }); allocs != 0 {
+		t.Fatalf("SelectionExcluded(nil) allocated %v, want 0", allocs)
+	}
+
+	// Slot occupancy check with SelectionScope(nil) and typedNilScope.
+	hcSlot := newROSelHC(Div(SelectionScope(nil), typedNilScope, Text("after").ID("after_txt")), 200, 80, 1, true)
+	afterNode := roLookupNode(t, hcSlot, "after_txt")
+	if afterNode.cold == nil || !afterNode.cold.hasSlotIndex || afterNode.cold.slotIndex != 2 {
+		t.Fatalf("slot occupancy broken: after_txt slotIndex=%+v", afterNode.cold)
+	}
+	hcSlot.Close()
+
+	// Hard guard: transparentWrapper penetration panics on GlobalKeyed(SelectionScope(Fragment(...))).
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		hcBad := newROSelHC(
+			GlobalKeyed(NewGlobalKey(), SelectionScope(Fragment(Text("a"), Text("b")))),
+			200, 80, 1, false,
+		)
+		hcBad.Close()
+	}()
+	if !didPanic {
+		t.Fatal("expected GlobalKeyed(SelectionScope(Fragment(...))) to panic")
+	}
+
+	// 2. Nested/interleaved SelectionExcluded + reconcileContainerChild swap + direct Overlay wrap ignored.
+	toggle := NewState(false)
+	showOv := NewState(true)
+	hc := newROSelHC(Func(func(cx *Cx) Element {
+		toggled := toggle.Get(cx)
+		var dynChild Element = SelectionScope(Text("dyn_in").ID("dyn_txt"))
+		if toggled {
+			dynChild = SelectionExcluded(Text("dyn_out").ID("dyn_txt"))
+		}
+		return Column(
+			SelectionScope(
+				Column(
+					Text("a").ID("t_a"),
+					SelectionExcluded(
+						Column(
+							Text("b").ID("t_b"),
+							SelectionScope(Text("c").ID("t_c")),
+						),
+					),
+					Text("d").ID("t_d"),
+				).ID("outer_scope"),
+			),
+			Div().ID("swap_host").Child(dynChild),
+			SelectionScope(Div(Text("non_tab")).ID("scope_nontab")),
+			SelectionScope(Div(Text("yes_tab")).ID("scope_tab").Focusable(true)),
+			When(showOv.Get(cx), SelectionScope(Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content: func(*Cx) Element {
+					return Div(Text("ov_plain")).ID("ov_body")
+				},
+			}))),
+		)
+	}), 400, 300, 1, true)
+	defer hc.Close()
+
+	tr := hc.win.pipeline.tree
+	outer := roLookupNode(t, hc, "outer_scope")
+	parts := collectScopeParticipants(tr, outer, nil)
+	if len(parts) != 2 || parts[0].id != roLookupNode(t, hc, "t_a").id || parts[1].id != roLookupNode(t, hc, "t_d").id {
+		t.Fatalf("outer scope participants mismatch: got %d", len(parts))
+	}
+	innerC := roLookupNode(t, hc, "t_c")
+	if enc := enclosingSelectionScopeRoot(tr, innerC); enc == nil || enc.id != innerC.id {
+		t.Fatalf("nested SelectionScope inside SelectionExcluded failed: enc=%v", enc)
+	}
+	if enclosingSelectionScopeRoot(tr, roLookupNode(t, hc, "t_b")) != nil {
+		t.Fatal("excluded text t_b must not participate in any scope")
+	}
+
+	// Direct SelectionScope(Overlay(...)) must be ignored on the overlay host.
+	if len(tr.overlays) != 1 {
+		t.Fatalf("expected 1 overlay, got %d", len(tr.overlays))
+	}
+	ovHost := tr.arena.resolve(tr.overlays[0])
+	if ovHost.flags&flagSelectionScope != 0 {
+		t.Fatal("SelectionScope directly wrapping Overlay must be ignored on overlay host")
+	}
+
+	// SelectionScope(Div) is NOT in FocusOrder, whereas SelectionScope(Div.Focusable(true)) IS.
+	order := hc.FocusOrder()
+	nonTabID := uint64(roLookupNode(t, hc, "scope_nontab").id)
+	yesTabID := uint64(roLookupNode(t, hc, "scope_tab").id)
+	var hasNonTab, hasYesTab bool
+	for _, id := range order {
+		if id == nonTabID {
+			hasNonTab = true
+		}
+		if id == yesTabID {
+			hasYesTab = true
+		}
+	}
+	if hasNonTab || !hasYesTab {
+		t.Fatalf("FocusOrder mismatch: hasNonTab=%v hasYesTab=%v order=%v", hasNonTab, hasYesTab, order)
+	}
+
+	// reconcileContainerChild swap from SelectionScope to SelectionExcluded updates flags cleanly.
+	if roLookupNode(t, hc, "dyn_txt").flags&flagSelectionScope == 0 {
+		t.Fatal("dyn_txt expected flagSelectionScope before toggle")
+	}
+	toggle.Set(true)
+	hc.Settle()
+	dynAfter := roLookupNode(t, hc, "dyn_txt")
+	if dynAfter.flags&flagSelectionScope != 0 || dynAfter.flags&flagSelectionExcluded == 0 {
+		t.Fatalf("dyn_txt flags after toggle wrong: %b", dynAfter.flags)
+	}
+
+	// 3. Overlay-only SelectionScope sets treeHasSelectionScope via overlay subHasSelectionScope.
+	hcOvOnly := newROSelHC(Div(
+		Text("main_plain"),
+		Overlay(OverlaySpec{
+			Position: &Point{X: 20, Y: 20},
+			Content: func(*Cx) Element {
+				return SelectionScope(Column(Text("ov_selectable").ID("ov_sel_txt")).ID("ov_scope"))
+			},
+		}),
+	), 300, 200, 1, true)
+	defer hcOvOnly.Close()
+	if !treeHasSelectionScope(hcOvOnly.win.pipeline.tree) {
+		t.Fatal("overlay-only SelectionScope must make treeHasSelectionScope true")
+	}
+	if hcOvOnly.win.pipeline.tree.rootNode().sub&subHasSelectionScope != 0 {
+		t.Fatal("main root must not claim subHasSelectionScope when scope lives only in overlay")
+	}
+
+	// 4. Transparent host (SelectionScope(Func)) inside a non-zero scrolled ScrollView + multi-child hidden-first union:
+	// verify nodeVisualUnionWindowRect, nodeVisualUnionBounds, & private focus ring quad + mask.
+	ctrl := NewScrollController()
+	hcTrans := newROSelHC(Div(
+		Div(
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child: Column(
+					Div().ID("hidden_lead").Style(NewStyle().Width(50).Height(50).Hidden(true).Build()),
+					Div().Style(NewStyle().Width(120).Height(30).Build()),
+					WithID("trans_host", SelectionScope(
+						Func(func(*Cx) Element {
+							return Column(
+								Text("line1").ID("sv_t1").Style(NewStyle().Width(120).Height(40).Build()),
+								Text("line2").ID("sv_t2").Style(NewStyle().Width(120).Height(40).Build()),
+							).ID("trans_body")
+						}),
+					)),
+				),
+			}).ID("trans_sv").Style(NewStyle().Width(140).Height(60).Build()),
+		).Private().Style(NewStyle().Padding(10).Build()),
+	).Style(NewStyle().SizeFull().Build()), 260, 160, 1, true)
+	defer hcTrans.Close()
+
+	ctrl.ScrollTo(&Cx{app: hcTrans.win.app, win: hcTrans.win}, Point{Y: 20}, ScrollOptions{})
+	hcTrans.Settle()
+
+	hostNode := roLookupNode(t, hcTrans, "trans_host")
+	bodyNode := roLookupNode(t, hcTrans, "trans_body")
+	hiddenLead := &RenderNode{kind: kindDiv, flags: flagHidden, bounds: Rect{X: 0, Y: 0, Width: 50, Height: 50}}
+	unionWin := nodeVisualUnionWindowRect(hcTrans.win.pipeline.tree, hostNode)
+	wantBodyWin := nodeWindowVisibleRect(hcTrans.win.pipeline.tree, bodyNode)
+	if unionWin.Empty() || unionWin != wantBodyWin {
+		t.Fatalf("transparent host union window rect = %+v, want scrolled body visible rect %+v", unionWin, wantBodyWin)
+	}
+	// Multi-child transparent host with hidden first child skips hidden child cleanly.
+	synthHost := &RenderNode{kind: kindFunc, children: []*RenderNode{hiddenLead, bodyNode}}
+	if got := nodeVisualUnionBounds(synthHost); got != bodyNode.bounds {
+		t.Fatalf("multi-child transparent host union bounds = %+v, want %+v", got, bodyNode.bounds)
+	}
+	if gotWin := nodeVisualUnionWindowRect(hcTrans.win.pipeline.tree, synthHost); gotWin != wantBodyWin {
+		t.Fatalf("multi-child transparent host union window rect = %+v, want %+v", gotWin, wantBodyWin)
+	}
+
+	// Programmatically focus transparent host (focusVisible=true) and verify both ring Quad and private mask exist.
+	hcTrans.Focus(uint64(hostNode.id))
+	hcTrans.Settle()
+	sc := hcTrans.win.pipeline.render.presentedScene()
+	red := sc.Redacted()
+	if red == nil || !sc.HasRedaction() {
+		t.Fatal("expected redacted scene for private transparent host")
+	}
+	foundRing := false
+	for _, q := range sc.Quads {
+		if q.BorderWidth == focusRingWidth && q.Bounds.W >= bodyNode.bounds.Width {
+			foundRing = true
+			break
+		}
+	}
+	if !foundRing {
+		t.Fatal("expected transparent host focus ring quad in presented scene")
+	}
+}
+
+// T03: Focus isolation across RovingGroup, Overlay/Fault close, 3-path Tab cursor, lost-focus recovery, and semActFocusEligible.
+func TestReadOnlySelectionFocusRovingOverlayFaultAndAXIsolation(t *testing.T) {
+	// 1. RovingGroup ignores SelectionScope; recordRovingFocus does not record read-only scope.
+	hcRov := newROSelHC(
+		RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+			Row(
+				Div(Text("R1")).ID("r1").Focusable(true).Style(NewStyle().Width(40).Height(24).Build()),
+				SelectionScope(Div(Text("Mid")).ID("r_mid").Style(NewStyle().Width(40).Height(24).Build())),
+				Div(Text("R2")).ID("r2").Focusable(true).Style(NewStyle().Width(40).Height(24).Build()),
+			),
+		),
+		300, 120, 1, true,
+	)
+	defer hcRov.Close()
+	r1 := roLookupNode(t, hcRov, "r1")
+	rMid := roLookupNode(t, hcRov, "r_mid")
+	r2 := roLookupNode(t, hcRov, "r2")
+
+	// Focus r1 then ArrowRight -> must jump directly to r2, skipping r_mid.
+	hcRov.Focus(uint64(r1.id))
+	hcRov.Settle()
+	roSendKey(hcRov, KeyRight, ModifierNone, false)
+	hcRov.Settle()
+	if hcRov.FocusedNode() != uint64(r2.id) {
+		t.Fatalf("RovingGroup ArrowRight = %d, want r2 (%d), skipping r_mid (%d)", hcRov.FocusedNode(), r2.id, rMid.id)
+	}
+	// Focusing r_mid must not overwrite RovingGroup.lastFocused with non-tab-stop r_mid.
+	hcRov.Focus(uint64(rMid.id))
+	hcRov.Settle()
+	rovingNode := r1.parentPtr.parentPtr
+	if rovingNode != nil && rovingNode.cold != nil && rovingNode.cold.roving != nil && rovingNode.cold.roving.lastFocused == rMid.id {
+		t.Fatal("recordRovingFocus must not record non-tab-stop SelectionScope")
+	}
+
+	// 2. firstOverlayDescendantFocusTarget(tabStopOnly=true) prefers real controls & fault close over read-only scope;
+	// pure read-only overlay falls back to tabStopOnly=false.
+	hcOv := newROSelHC(
+		Column(
+			Div(Text("Main")).ID("main_btn").Focusable(true),
+			Overlay(OverlaySpec{
+				Position:    &Point{X: 10, Y: 10},
+				FocusOnOpen: true,
+				Content: func(*Cx) Element {
+					return SelectionScope(Column(
+						Text("Read-only intro"),
+						Div(Text("DeepAction")).ID("deep_btn").Focusable(true),
+					).ID("ov_scope_with_btn"))
+				},
+			}),
+		),
+		300, 200, 1, true,
+	)
+	deepBtn := roLookupNode(t, hcOv, "deep_btn")
+	if hcOv.FocusedNode() != uint64(deepBtn.id) {
+		t.Fatalf("FocusOnOpen with nested Focusable inside SelectionScope focused %d, want deep_btn (%d)", hcOv.FocusedNode(), deepBtn.id)
+	}
+	hcOv.Close()
+
+	// Pure read-only Overlay without Focusable descendants falls back to SelectionScope (tabStopOnly=false).
+	hcOvPure := newROSelHC(
+		Column(
+			Div(Text("Main")).ID("main_btn").Focusable(true),
+			Overlay(OverlaySpec{
+				Position:    &Point{X: 10, Y: 10},
+				FocusOnOpen: true,
+				Content: func(*Cx) Element {
+					return SelectionScope(Column(Text("Only read-only")).ID("ov_pure_scope"))
+				},
+			}),
+		),
+		300, 200, 1, true,
+	)
+	pureScope := roLookupNode(t, hcOvPure, "ov_pure_scope")
+	if hcOvPure.FocusedNode() != uint64(pureScope.id) {
+		t.Fatalf("FocusOnOpen on pure read-only overlay focused %d, want ov_pure_scope (%d)", hcOvPure.FocusedNode(), pureScope.id)
+	}
+	hcOvPure.Close()
+
+	// Fault modal overlay (Topology A: failed ErrorBoundary inside Modal content) containing only
+	// a non-tab-stop SelectionScope must synthesize the fault escape close button and prefer it.
+	hcFault := newROSelHC(
+		Column(
+			Div(Text("Main")).ID("main_btn").Focusable(true),
+			Overlay(OverlaySpec{
+				Modal:       true,
+				FocusOnOpen: true,
+				Position:    &Point{X: 10, Y: 10},
+				Content: func(*Cx) Element {
+					return ErrorBoundary(
+						func(*Cx) Element { panic("trigger-fault-modal") },
+						func(error, func()) Element {
+							return SelectionScope(Column(Text("Fault modal without real controls")).ID("fault_scope"))
+						},
+					)
+				},
+			}),
+		),
+		300, 200, 1, true,
+	)
+	faultOv := hcFault.win.pipeline.tree.arena.resolve(hcFault.win.pipeline.tree.overlays[0])
+	faultClose := overlayFaultCloseChild(faultOv)
+	if faultClose == nil {
+		t.Fatal("fault modal overlay containing only non-tab-stop SelectionScope must synthesize fault close button")
+	}
+	if first := firstOverlayFocusTarget(hcFault.win.pipeline.tree, faultOv, nil); first != faultClose.id {
+		t.Fatalf("firstOverlayFocusTarget on fault modal = %d, want faultClose (%d)", first, faultClose.id)
+	}
+	hcFault.Close()
+
+	// 3. 3-path Tab cursor: plain / overlayTabPlan / Modal, matchedIdx, insertIdx, and double -1 fallback.
+	showPop := NewState(false)
+	showModal := NewState(false)
+	var trigRef Ref
+	hcTab := newROSelHC(Func(func(cx *Cx) Element {
+		return Column(
+			Div(Text("A")).ID("tab_a").Focusable(true),
+			SelectionScope(Div(Text("S")).ID("tab_s")),
+			Div(Text("B")).ID("tab_b").Focusable(true).Ref(&trigRef),
+			When(showPop.Get(cx), Overlay(OverlaySpec{
+				Position:   &Point{X: 10, Y: 80},
+				TriggerRef: &trigRef,
+				Content: func(*Cx) Element {
+					return Column(
+						SelectionScope(Div(Text("PopS")).ID("pop_s")),
+						Div(Text("PopBtn")).ID("pop_btn").Focusable(true),
+					)
+				},
+			})),
+			When(showModal.Get(cx), Overlay(OverlaySpec{
+				Modal:    true,
+				Position: &Point{X: 10, Y: 120},
+				Content: func(*Cx) Element {
+					return Column(
+						Div(Text("M1")).ID("m1").Focusable(true),
+						SelectionScope(Div(Text("MS")).ID("m_s")),
+						Div(Text("M2")).ID("m2").Focusable(true),
+					)
+				},
+			})),
+		)
+	}), 320, 240, 1, true)
+	defer hcTab.Close()
+
+	tabA := roLookupNode(t, hcTab, "tab_a")
+	tabS := roLookupNode(t, hcTab, "tab_s")
+	tabB := roLookupNode(t, hcTab, "tab_b")
+
+	// Plain path: matchedIdx A -> B -> A.
+	hcTab.Focus(uint64(tabA.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierNone, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(tabB.id) {
+		t.Fatalf("Tab from A focused %d, want B (%d)", hcTab.FocusedNode(), tabB.id)
+	}
+	// Plain path: insertIdx from non-tab-stop S -> Tab to B, Shift+Tab to A.
+	hcTab.Focus(uint64(tabS.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierNone, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(tabB.id) {
+		t.Fatalf("Tab from non-tab-stop S focused %d, want B (%d)", hcTab.FocusedNode(), tabB.id)
+	}
+	hcTab.Focus(uint64(tabS.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierShift, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(tabA.id) {
+		t.Fatalf("Shift+Tab from non-tab-stop S focused %d, want A (%d)", hcTab.FocusedNode(), tabA.id)
+	}
+	// Double -1 fallback when no focus (or unmapped cursorID): Tab -> first (A), Shift+Tab -> last (B).
+	hcTab.Blur()
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierNone, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(tabA.id) {
+		t.Fatalf("Tab with no focus focused %d, want first A (%d)", hcTab.FocusedNode(), tabA.id)
+	}
+	hcTab.Blur()
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierShift, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(tabB.id) {
+		t.Fatalf("Shift+Tab with no focus focused %d, want last B (%d)", hcTab.FocusedNode(), tabB.id)
+	}
+
+	// overlayTabPlan path: focus PopS inside anchored non-modal overlay -> Tab reaches PopBtn.
+	showPop.Set(true)
+	hcTab.Settle()
+	popS := roLookupNode(t, hcTab, "pop_s")
+	popBtn := roLookupNode(t, hcTab, "pop_btn")
+	hcTab.Focus(uint64(popS.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierNone, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(popBtn.id) {
+		t.Fatalf("overlayTabPlan Tab from pop_s focused %d, want pop_btn (%d)", hcTab.FocusedNode(), popBtn.id)
+	}
+	showPop.Set(false)
+	hcTab.Settle()
+
+	// Modal path: focus M_S -> Tab to M2, Shift+Tab to M1.
+	showModal.Set(true)
+	hcTab.Settle()
+	m1 := roLookupNode(t, hcTab, "m1")
+	mS := roLookupNode(t, hcTab, "m_s")
+	m2 := roLookupNode(t, hcTab, "m2")
+	hcTab.Focus(uint64(mS.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierNone, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(m2.id) {
+		t.Fatalf("modal Tab from m_s focused %d, want m2 (%d)", hcTab.FocusedNode(), m2.id)
+	}
+	hcTab.Focus(uint64(mS.id))
+	hcTab.Settle()
+	roSendKey(hcTab, KeyTab, ModifierShift, false)
+	hcTab.Settle()
+	if hcTab.FocusedNode() != uint64(m1.id) {
+		t.Fatalf("modal Shift+Tab from m_s focused %d, want m1 (%d)", hcTab.FocusedNode(), m1.id)
+	}
+	showModal.Set(false)
+	hcTab.Settle()
+
+	// 4. recoverSequentialNeighborAt exact truth table for [A, B, C] at 4 insertion slots -> [A, B, C, C].
+	A, B, C := NodeID(11), NodeID(22), NodeID(33)
+	prev := []NodeID{A, B, C}
+	cur := []NodeID{A, B, C}
+	wantByInsert := []NodeID{A, B, C, C}
+	for idx, want := range wantByInsert {
+		if got := recoverSequentialNeighborAt(prev, cur, NodeID(999), idx); got != want {
+			t.Fatalf("recoverSequentialNeighborAt([A,B,C], insertIdx=%d) = %d, want %d", idx, got, want)
+		}
+	}
+
+	// Live lost-focus recovery for main tree, Overlay, and RovingGroup when a focused SelectionScope unmounts.
+	showLostScope := NewState(true)
+	hcLost := newROSelHC(Func(func(cx *Cx) Element {
+		return Column(
+			Div(Text("L1")).ID("l1").Focusable(true),
+			When(showLostScope.Get(cx), SelectionScope(Div(Text("LostS")).ID("lost_s"))),
+			Div(Text("L2")).ID("l2").Focusable(true),
+		)
+	}), 240, 120, 1, true)
+	defer hcLost.Close()
+	lostS := roLookupNode(t, hcLost, "lost_s")
+	l2 := roLookupNode(t, hcLost, "l2")
+	hcLost.Focus(uint64(lostS.id))
+	hcLost.Settle()
+	showLostScope.Set(false)
+	hcLost.Settle()
+	if hcLost.FocusedNode() != uint64(l2.id) {
+		t.Fatalf("lost non-tab-stop scope recovery focused %d, want next neighbor l2 (%d)", hcLost.FocusedNode(), l2.id)
+	}
+
+	// 5. semActFocusEligible: bit2-only, bit9-only, and bit2|bit9 all export single "focus";
+	// bit9-only leaves AXTree axHash unchanged.
+	hcAX := newROSelHC(
+		Column(
+			Div(Text("OnlyBit2")).ID("only_b2").Focusable(true),
+			SelectionScope(Div(Text("OnlyBit9")).ID("only_b9")),
+			SelectionScope(Div(Text("BothBits")).ID("both_b2_b9").Focusable(true)),
+		),
+		300, 200, 1, true,
+	)
+	defer hcAX.Close()
+	_ = hcAX.win.pipeline.tree.ensureAXExported()
+	st := roSemTree(hcAX)
+	for _, id := range []string{"only_b2", "only_b9", "both_b2_b9"} {
+		sn, ok := st.Find(id)
+		if !ok {
+			t.Fatalf("semantic node %q missing", id)
+		}
+		acts := sn.Actions()
+		focusCount := 0
+		for a := range acts {
+			if a == "focus" {
+				focusCount++
+			}
+		}
+		if focusCount != 1 {
+			t.Fatalf("node %q Actions()=%v, want exactly 1 \"focus\"", id, acts)
+		}
+	}
+	// Compare AX export hash of identical plain Div vs SelectionScope(Div) (pure bit9 must not change axHash).
+	hcAXPlain := newROSelHC(Div(Text("Same")).ID("ax_same"), 200, 100, 1, true)
+	defer hcAXPlain.Close()
+	_ = hcAXPlain.win.pipeline.tree.ensureAXExported()
+	hcAXScoped := newROSelHC(SelectionScope(Div(Text("Same")).ID("ax_same")), 200, 100, 1, true)
+	defer hcAXScoped.Close()
+	_ = hcAXScoped.win.pipeline.tree.ensureAXExported()
+	if hcAXPlain.win.pipeline.tree.sem.axHash != hcAXScoped.win.pipeline.tree.sem.axHash {
+		t.Fatalf("pure bit9 changed axHash: plain=%d scoped=%d",
+			hcAXPlain.win.pipeline.tree.sem.axHash, hcAXScoped.win.pipeline.tree.sem.axHash)
+	}
+}
+
+// T04: Frame transaction focus prediction, 2-frame settle, 4a fallback topology restart, empty root, shallow clone, and waiters.
+func TestReadOnlySelectionFrameTxFocusPredictionRestartAndWaiters(t *testing.T) {
+	// 1. Same-frame mutual exclusion zero split-brain across 3 entry points:
+	// (a) Cx.Focus(editable), (b) newly mounted EditableText().Ref(r)+r.Focus(cx), (c) Overlay FocusOnOpen(editable).
+	mode := NewState(0)
+	edExistState := NewTextFieldState("edit exist")
+	edNewState := NewTextFieldState("edit new")
+	edOvState := NewTextFieldState("edit ov")
+	var edNewRef Ref
+	var scopeRef Ref
+	var trigger func(*Cx)
+	hc := newROSelHC(Func(func(cx *Cx) Element {
+		m := mode.Get(cx)
+		return Column(
+			SelectionScope(Column(
+				Text("Alpha beta gamma").ID("t1").Style(NewStyle().Height(22).Build()),
+			).ID("scope").Ref(&scopeRef)),
+			EditableText(EditableTextSpec{State: edExistState}).ID("ed_exist").Style(NewStyle().Width(140).Height(26).Build()),
+			Div(Text("OtherBtn")).ID("other_btn").Focusable(true).Style(NewStyle().Height(22).Build()),
+			Div(Text("Run")).ID("run_btn").Focusable(true).OnClick(func(cx *Cx) {
+				if trigger != nil {
+					trigger(cx)
+				}
+			}),
+			When(m == 1, EditableText(EditableTextSpec{State: edNewState}).ID("ed_new").Ref(&edNewRef).Style(NewStyle().Width(140).Height(26).Build())),
+			When(m == 2, Overlay(OverlaySpec{
+				FocusOnOpen: true,
+				Position:    &Point{X: 10, Y: 100},
+				Content: func(*Cx) Element {
+					return EditableText(EditableTextSpec{State: edOvState}).ID("ed_ov").Style(NewStyle().Width(140).Height(26).Build())
+				},
+			})),
+		)
+	}), 360, 260, 1, true)
+	defer hc.Close()
+
+	checkClearedSingleFrame := func(label string) {
+		t.Helper()
+		hc.Frame()
+		if hc.win.textSel.active {
+			t.Fatalf("%s: w.textSel.active still true after single Frame()", label)
+		}
+		if _, ok := roSemTree(hc).TextSelection(); ok {
+			t.Fatalf("%s: SemanticTree.TextSelection still active after single Frame()", label)
+		}
+		if _, ok := roSemTree(hc).Redacted().TextSelection(); ok {
+			t.Fatalf("%s: Redacted.TextSelection still active after single Frame()", label)
+		}
+		for _, sess := range hc.win.input.pointers {
+			if sess.capture.isReadOnlySelection() {
+				t.Fatalf("%s: read-only selection capture leaked after clearing", label)
+			}
+		}
+	}
+
+	// (a) Cx.Focus(existing editable) while read-only drag capture is also active.
+	t1 := roLookupNode(t, hc, "t1")
+	roSendMouseDown(hc, Point{X: t1.bounds.X + 4, Y: t1.bounds.Y + 8}, ModifierNone, 1)
+	roSendMouseMove(hc, Point{X: t1.bounds.X + 50, Y: t1.bounds.Y + 8}, PointerButtonsPrimary)
+	hc.Frame()
+	if !hc.win.textSel.active {
+		t.Fatal("expected active selection from drag before focusing editable")
+	}
+	edExist := roLookupNode(t, hc, "ed_exist")
+	hc.Focus(uint64(edExist.id))
+	checkClearedSingleFrame("Cx.Focus(editable)")
+
+	// (b) Same-frame newly mounted EditableText().Ref(&edNewRef) + edNewRef.Focus(cx).
+	hc.Run(func(any) {
+		cx := &Cx{app: hc.win.app, win: hc.win}
+		scopeRef.SelectAllText(cx)
+	})
+	hc.Settle()
+	hc.Run(func(any) {
+		mode.Set(1)
+		edNewRef.Focus(&Cx{app: hc.win.app, win: hc.win})
+	})
+	checkClearedSingleFrame("same-frame new EditableText().Ref + r.Focus")
+	mode.Set(0)
+	hc.Settle()
+
+	// (c) Overlay FocusOnOpen(editable).
+	hc.Run(func(any) {
+		scopeRef.SelectAllText(&Cx{app: hc.win.app, win: hc.win})
+	})
+	hc.Settle()
+	mode.Set(2)
+	checkClearedSingleFrame("Overlay FocusOnOpen(editable)")
+	mode.Set(0)
+	hc.Settle()
+
+	// 2. Cx.Focus(otherBtn) obeys ADR-100 §12 Q7 2-frame settle:
+	// Frame 1 keeps old committed focus for paintActive & semFlagFocused; Frame 2 switches both together.
+	scopeNode := roLookupNode(t, hc, "scope")
+	otherBtn := roLookupNode(t, hc, "other_btn")
+	hc.Focus(uint64(scopeNode.id))
+	hc.Settle()
+	hc.Run(func(any) {
+		scopeRef.SelectAllText(&Cx{app: hc.win.app, win: hc.win})
+	})
+	hc.Settle()
+	if !hc.win.pipeline.resolveIdleMainTextSelection().paintActive {
+		t.Fatal("expected paintActive=true while scope focused")
+	}
+	hc.Focus(uint64(otherBtn.id))
+	// Frame 1: committed focus during paint/semantics was scopeNode; settleFocusOnCommit updates to otherBtn and marks visualStale.
+	hc.Frame()
+	if sn, ok := roSemTree(hc).Find("scope"); !ok || !sn.Focused() {
+		t.Fatalf("Frame 1 semantic focus must still match committed focus (scope): ok=%v focused=%v", ok, sn.Focused())
+	}
+	if !hc.win.pipeline.render.visualStale {
+		t.Fatal("Frame 1 focus settlement with active selection must mark visualStale=true for Frame 2")
+	}
+	// Frame 2: converged to otherBtn focused & paintActive=false.
+	hc.Frame()
+	if sn, ok := roSemTree(hc).Find("other_btn"); !ok || !sn.Focused() {
+		t.Fatalf("Frame 2 semantic focus must converge to other_btn: ok=%v focused=%v", ok, sn.Focused())
+	}
+	if hc.win.pipeline.resolveIdleMainTextSelection().paintActive {
+		t.Fatal("Frame 2 must report paintActive=false after focus moved to otherBtn")
+	}
+
+	// 3. cloneSemanticTreeForSelection shares semNode pointers (0 AX rebuild) and clones exported Segments.
+	_ = hc.win.pipeline.tree.ensureAXExported()
+	stBefore := roSemTree(hc)
+	t1Before, _ := stBefore.Find("t1")
+	hc.Run(func(any) {
+		cx := &Cx{app: hc.win.app, win: hc.win}
+		scopeRef.SetReadOnlyTextSelection(cx,
+			TextSelectionBoundary{NodeID: t1.id, Offset: 0},
+			TextSelectionBoundary{NodeID: t1.id, Offset: 5},
+		)
+	})
+	hc.Frame()
+	stAfter := roSemTree(hc)
+	if stAfter == stBefore {
+		t.Fatal("selection-only change must publish a new *SemanticTree")
+	}
+	t1After, _ := stAfter.Find("t1")
+	if t1Before.n != t1After.n {
+		t.Fatal("cloneSemanticTreeForSelection must share unchanged semNode pointers")
+	}
+	snap1, ok := stAfter.TextSelection()
+	if !ok || len(snap1.Segments) != 1 || snap1.Segments[0].Text != "Alpha" {
+		t.Fatalf("unexpected selection snapshot: %+v ok=%v", snap1, ok)
+	}
+	snap1.Segments[0].Text = "TAMPERED"
+	snap2, _ := stAfter.TextSelection()
+	if snap2.Segments[0].Text != "Alpha" {
+		t.Fatal("SemanticTree.TextSelection must clone Segments slice")
+	}
+
+	// 4. 4a fallback topology restart: paint panic inside ErrorBoundary replaces B with C and bumps selTopoGen.
+	failPaint := false
+	hc4a := newROSelHC(Func(func(*Cx) Element {
+		return SelectionScope(
+			Column(
+				Text("Head").ID("fb_head"),
+				ErrorBoundary(
+					func(*Cx) Element {
+						return Div(Text("FragileB").ID("fb_b")).ID("fb_box")
+					},
+					func(error, func()) Element {
+						return Div(Text("SafeC").ID("fb_c"))
+					},
+				),
+			).ID("fb_scope"),
+		)
+	}), 300, 160, 1, false)
+	defer hc4a.Close()
+	fbScope := roLookupNode(t, hc4a, "fb_scope")
+	fbB := roLookupNode(t, hc4a, "fb_b")
+	fbBox := roLookupNode(t, hc4a, "fb_box")
+	hc4a.Run(func(any) {
+		(&Cx{app: hc4a.win.app, win: hc4a.win}).SetReadOnlyTextSelection(fbScope.id,
+			TextSelectionBoundary{NodeID: fbB.id, Offset: 0},
+			TextSelectionBoundary{NodeID: fbB.id, Offset: 5},
+		)
+	})
+	hc4a.Settle()
+	topoBefore := hc4a.win.pipeline.tree.selTopoGen
+	hc4a.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if failPaint && n.id == fbBox.id {
+			panic("boom-in-paint")
+		}
+	}
+	failPaint = true
+	hc4a.win.pipeline.tree.markDirty(fbBox, dirtyPaint)
+	hc4a.Frame()
+	if hc4a.win.pipeline.tree.selTopoGen <= topoBefore {
+		t.Fatalf("4a fallback topology restart did not bump selTopoGen: before=%d after=%d", topoBefore, hc4a.win.pipeline.tree.selTopoGen)
+	}
+	if hc4a.win.textSel.active {
+		t.Fatal("selection referencing replaced node B must clear after 4a fallback restart")
+	}
+	hc4a.win.pipeline.tree.beforePaintNode = nil
+	if err := hc4a.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after 4a fallback failed: %v", err)
+	}
+
+	// 5. Empty root clears w.textSel and resets lastPaintedSelSig = 0.
+	showRoot := NewState(true)
+	hcEmpty := newROSelHC(Func(func(cx *Cx) Element {
+		if !showRoot.Get(cx) {
+			return nil
+		}
+		return SelectionScope(Column(Text("Ephemeral").ID("eph_t")).ID("eph_s"))
+	}), 240, 120, 1, true)
+	defer hcEmpty.Close()
+	ephS := roLookupNode(t, hcEmpty, "eph_s")
+	hcEmpty.Run(func(any) {
+		(&Cx{app: hcEmpty.win.app, win: hcEmpty.win}).SelectAllText(ephS.id)
+	})
+	hcEmpty.Settle()
+	if hcEmpty.win.pipeline.lastPaintedSelSig == 0 {
+		t.Fatal("expected non-zero lastPaintedSelSig when selection is painted")
+	}
+	showRoot.Set(false)
+	hcEmpty.Frame()
+	if hcEmpty.win.textSel.active || hcEmpty.win.pipeline.lastPaintedSelSig != 0 {
+		t.Fatalf("empty root must clear selection and lastPaintedSelSig: active=%v sig=%d",
+			hcEmpty.win.textSel.active, hcEmpty.win.pipeline.lastPaintedSelSig)
+	}
+
+	// 6. Out-of-batch waiters: runSyncFrame notifies on selection publish; runFrameWithTimerBudget skipPaint does 0 spurious wakes.
+	hcWait := newROSelHC(SelectionScope(Column(Text("Waiter text").ID("w_t")).ID("w_s")), 240, 100, 1, true)
+	defer hcWait.Close()
+	waiterHook := &oracleTestWaiterHook{}
+	detachWaiter, err := corebridge.AppBridge(hcWait.win.app).AttachAgentHook(waiterHook)
+	if err != nil {
+		t.Fatalf("AttachAgentHook: %v", err)
+	}
+	defer detachWaiter()
+	wS := roLookupNode(t, hcWait, "w_s")
+	resolvesBefore := waiterHook.resolves
+	hcWait.win.selectAllTextProgrammatic(wS.id)
+	hcWait.Frame() // runSyncFrame publishes selection -> notifies waiter
+	if waiterHook.resolves <= resolvesBefore {
+		t.Fatal("runSyncFrame failed to notify resolveWaiters after selection publishSeq bump")
+	}
+	// Hidden window skipPaint with no selection/tree changes must cause 0 spurious wakes in runFrameWithTimerBudget.
+	hcWait.win.hide()
+	hcWait.Settle()
+	resolvesBefore = waiterHook.resolves
+	hcWait.win.pipeline.runFrameWithTimerBudget(nil, false)
+	if waiterHook.resolves != resolvesBefore {
+		t.Fatalf("runFrameWithTimerBudget skipPaint caused %d spurious waiter wakes, want 0", waiterHook.resolves-resolvesBefore)
+	}
+}
+
+// T05: 4-path Oracle (normal frame, skipPaint, runIdleOracleCheck, VerifyIncremental) with AX on/off,
+// empty-root transitions, mainID != refID, skipPaint unmount preSelUnmappable, verify=false commit, and broken candidate.
+func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
+	for _, axOn := range []bool{false, true} {
+		name := "ax_off"
+		if axOn {
+			name = "ax_on"
+		}
+		t.Run(name, func(t *testing.T) {
+			phase := NewState(0) // 0=normal, 1=empty, 2=rebuilt (shifts mainID != refID), 3=unmount scopeA
+			hc := newROSelHC(Func(func(cx *Cx) Element {
+				p := phase.Get(cx)
+				if p == 1 {
+					return nil
+				}
+				if p == 3 {
+					return Column(Text("Fallback only").ID("only_txt"))
+				}
+				var extra Element
+				if p == 2 {
+					extra = Div(Text("Filler1"), Text("Filler2"), Text("Filler3"))
+				}
+				return Column(
+					extra,
+					SelectionScope(Column(
+						Text("Oracle line one").ID("o1"),
+						Text("Oracle line two").ID("o2"),
+					).ID("o_scope")),
+				)
+			}), 320, 200, 1, true)
+			defer hc.Close()
+
+			if axOn {
+				_ = hc.win.pipeline.tree.ensureAXExported()
+			}
+			// Path 4: VerifyIncremental on first frame.
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("first frame VerifyIncremental: %v", err)
+			}
+
+			// Select and exercise normal frame + runIdleOracleCheck + VerifyIncremental.
+			oScope := roLookupNode(t, hc, "o_scope")
+			hc.Run(func(any) {
+				(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(oScope.id)
+			})
+			hc.Frame()
+			// Path 3: runIdleOracleCheck via Advance with no visual changes.
+			hc.Advance(100 * time.Millisecond)
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("active selection VerifyIncremental: %v", err)
+			}
+
+			// Non-empty -> empty root -> idle VerifyIncremental -> non-empty (forces mainID != refID).
+			phase.Set(1)
+			hc.Frame()
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("empty root idle VerifyIncremental: %v", err)
+			}
+			phase.Set(2)
+			hc.Frame()
+			oScope2 := roLookupNode(t, hc, "o_scope")
+			hc.Run(func(any) {
+				(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(oScope2.id)
+			})
+			hc.Frame()
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("rebuilt mainID!=refID VerifyIncremental: %v", err)
+			}
+
+			// Path 2: skipPaint unmount of scope A while hidden, then show & paint next frame (preSelUnmappable = zero false positives).
+			hc.win.hide()
+			phase.Set(3)
+			hc.Frame() // skipPaint frame unmounts scope A while pre-frame selection existed
+			hc.win.show()
+			hc.Frame() // painted frame after unmapped pre-selection
+			if hc.win.textSel.active {
+				t.Fatal("selection must be cleared after scope A unmounted during skipPaint")
+			}
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("post-skipPaint-unmount VerifyIncremental: %v", err)
+			}
+		})
+	}
+
+	// Verify=false: commitTextSelectionAfterOracle still runs outside `if verify` in both runSyncFrame and runFrameWithTimerBudget.
+	showScope := NewState(true)
+	hcNoVer := newROSelHC(Func(func(cx *Cx) Element {
+		if !showScope.Get(cx) {
+			return Div(Text("Gone"))
+		}
+		return SelectionScope(Column(Text("Alive").ID("nv_t")).ID("nv_s"))
+	}), 240, 120, 1, false)
+	defer hcNoVer.Close()
+	nvS := roLookupNode(t, hcNoVer, "nv_s")
+	hcNoVer.Run(func(any) {
+		(&Cx{app: hcNoVer.win.app, win: hcNoVer.win}).SelectAllText(nvS.id)
+	})
+	hcNoVer.Frame()
+	if !hcNoVer.win.textSel.active {
+		t.Fatal("expected active selection with verify=false")
+	}
+	showScope.Set(false)
+	hcNoVer.Frame()
+	if hcNoVer.win.textSel.active {
+		t.Fatal("verify=false runSyncFrame failed to commit cleared selection")
+	}
+	// Repeat via runFrameWithTimerBudget.
+	showScope.Set(true)
+	hcNoVer.Frame()
+	nvS2 := roLookupNode(t, hcNoVer, "nv_s")
+	hcNoVer.Run(func(any) {
+		(&Cx{app: hcNoVer.win.app, win: hcNoVer.win}).SelectAllText(nvS2.id)
+	})
+	hcNoVer.Frame()
+	showScope.Set(false)
+	hcNoVer.win.pipeline.runFrameWithTimerBudget(nil, false)
+	if hcNoVer.win.textSel.active {
+		t.Fatal("verify=false runFrameWithTimerBudget failed to commit cleared selection")
+	}
+
+	// Broken candidate must be detected as a mismatch by compareResolvedTextSelection and compareSemanticExports.
+	hcBroken := newROSelHC(SelectionScope(Column(Text("Check").ID("bk_t")).ID("bk_s")), 240, 120, 1, true)
+	defer hcBroken.Close()
+	bkS := roLookupNode(t, hcBroken, "bk_s")
+	hcBroken.Run(func(any) {
+		(&Cx{app: hcBroken.win.app, win: hcBroken.win}).SelectAllText(bkS.id)
+	})
+	hcBroken.Settle()
+	good := hcBroken.win.pipeline.resolveIdleMainTextSelection()
+	bad := *good
+	bad.plainText = "CORRUPTED"
+	idMap := map[NodeID]NodeID{bkS.id: bkS.id, roLookupNode(t, hcBroken, "bk_t").id: roLookupNode(t, hcBroken, "bk_t").id}
+	if err := compareResolvedTextSelection(good, &bad, idMap); err == nil {
+		t.Fatal("compareResolvedTextSelection failed to detect corrupted candidate")
+	}
+}
+
+// T06: Multi-click separation, link 1/2/3-click, cross-frame 4px promotion, Move-consumed guard,
+// cancelDownNotifiedForReadOnlyCapture, nested Text.Selectable focus redirect, macOS Ctrl+Click, EditableText clear.
+func TestReadOnlySelectionMultiClickLink4pxCrossFrameAndDragArbitration(t *testing.T) {
+	var btnClicks, btnDblClicks int
+	var linkAClicks, linkBClicks int
+	var outerClicks, outerDrags, outerDowns, outerCancels int
+	edState := NewTextFieldState("editable box")
+	consumeNextMove := false
+
+	hc := newROSelHC(
+		Column(
+			Div(Text("RegularBtn")).ID("reg_btn").Focusable(true).
+				Style(NewStyle().Width(120).Height(24).Build()).
+				OnClick(func(*Cx) { btnClicks++ }).
+				OnDoubleClick(func(*Cx) { btnDblClicks++ }),
+			Div(
+				SelectionScope(
+					Column(
+						Rich(
+							Span("LinkA").Link(func(*Cx) { linkAClicks++ }),
+							Span(" "),
+							Span("LinkB").Link(func(*Cx) { linkBClicks++ }),
+						).ID("links_line").Style(NewStyle().Height(24).Build()),
+						Text("Hello world paragraph").ID("plain_para").Style(NewStyle().Height(24).Build()),
+						Text("Nested selectable child").Selectable().ID("nested_sel").Style(NewStyle().Height(24).Build()),
+					).ID("arb_scope"),
+				),
+			).ID("outer_wrap").
+				Style(NewStyle().Width(280).Padding(4).Build()).
+				OnClick(func(*Cx) { outerClicks++ }).
+				OnDrag(func(*Cx, DragEvent) { outerDrags++ }).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					switch ev.Phase {
+					case PointerDown:
+						outerDowns++
+					case PointerCancel:
+						outerCancels++
+					case PointerMove:
+						if consumeNextMove {
+							return true
+						}
+					}
+					return false
+				}),
+			EditableText(EditableTextSpec{State: edState}).ID("ed_box").Style(NewStyle().Width(160).Height(26).Build()),
+		),
+		340, 260, 1, true,
+	)
+	defer hc.Close()
+
+	// 1. Regular button OnClick / OnDoubleClick zero regression.
+	regBtn := roLookupNode(t, hc, "reg_btn")
+	ptBtn := roCenter(regBtn)
+	roSendMouseDown(hc, ptBtn, ModifierNone, 0)
+	roSendMouseUp(hc, ptBtn)
+	roSendMouseDown(hc, ptBtn, ModifierNone, 0)
+	roSendMouseUp(hc, ptBtn)
+	hc.Settle()
+	if btnClicks != 2 || btnDblClicks != 1 {
+		t.Fatalf("regular button regression: clicks=%d dbl=%d, want 2/1", btnClicks, btnDblClicks)
+	}
+
+	// Locate LinkA, LinkB, plain_para, nested_sel, ed_box.
+	linksNode := roLookupNode(t, hc, "links_line")
+	if len(linksNode.children) < 2 {
+		t.Fatalf("expected 2 link children, got %d", len(linksNode.children))
+	}
+	linkANode := linksNode.children[0]
+	linkBNode := linksNode.children[1]
+	ptA := Point{X: linksNode.bounds.X + 10, Y: linksNode.bounds.Y + 10}
+	ptB := Point{X: linksNode.bounds.X + 60, Y: linksNode.bounds.Y + 10}
+	// Resolve center hit coordinates for LinkA and LinkB so small drags stay inside bounds.
+	var aMinX, aMaxX, bMinX, bMaxX float32
+	for x := linksNode.bounds.X + 1; x < linksNode.bounds.X+linksNode.bounds.Width; x++ {
+		if id, ok := hc.HitTest(x, linksNode.bounds.Y+10); ok {
+			if NodeID(id) == linkANode.id {
+				if aMinX == 0 {
+					aMinX = x
+				}
+				aMaxX = x
+			}
+			if NodeID(id) == linkBNode.id {
+				if bMinX == 0 {
+					bMinX = x
+				}
+				bMaxX = x
+			}
+		}
+	}
+	if aMaxX > aMinX {
+		ptA = Point{X: (aMinX + aMaxX) * 0.5, Y: linksNode.bounds.Y + 10}
+	}
+	if bMaxX > bMinX {
+		ptB = Point{X: (bMinX + bMaxX) * 0.5, Y: linksNode.bounds.Y + 10}
+	}
+
+	// 2. Adjacent link A -> B rapid clicks do not cross-chain as double-click (both fire 1st-click link activation).
+	hc.Advance(600 * time.Millisecond)
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseUp(hc, ptA)
+	roSendMouseDown(hc, ptB, ModifierNone, 0)
+	roSendMouseUp(hc, ptB)
+	hc.Settle()
+	if linkAClicks != 1 || linkBClicks != 1 {
+		t.Fatalf("adjacent link click chaining bug: linkA=%d linkB=%d, want 1/1", linkAClicks, linkBClicks)
+	}
+
+	// Plain text -> LinkA rapid clicks also do not cross-chain (LinkA still fires 1st click).
+	plainPara := roLookupNode(t, hc, "plain_para")
+	ptPlain := Point{X: plainPara.bounds.X + 12, Y: plainPara.bounds.Y + 10}
+	hc.Advance(600 * time.Millisecond)
+	roSendMouseDown(hc, ptPlain, ModifierNone, 0)
+	roSendMouseUp(hc, ptPlain)
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseUp(hc, ptA)
+	hc.Settle()
+	if linkAClicks != 2 {
+		t.Fatalf("plain->link click chained unexpectedly: linkAClicks=%d, want 2", linkAClicks)
+	}
+
+	// 3. Same link 1/2/3-click: 1st activates link, 2nd selects word (no link), 3rd selects paragraph (no link).
+	hc.Advance(600 * time.Millisecond)
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseUp(hc, ptA) // 1st
+	hc.Frame()
+	if linkAClicks != 3 {
+		t.Fatalf("same link 1st click did not fire: %d", linkAClicks)
+	}
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseUp(hc, ptA) // 2nd -> word select
+	hc.Frame()
+	if linkAClicks != 3 {
+		t.Fatalf("same link 2nd click erroneously fired link: %d", linkAClicks)
+	}
+	snap2, ok2 := roSemTree(hc).TextSelection()
+	if !ok2 || snap2.PlainText != "LinkA" {
+		t.Fatalf("same link 2nd click selection = %q (ok=%v), want LinkA", snap2.PlainText, ok2)
+	}
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseUp(hc, ptA) // 3rd -> paragraph select
+	hc.Frame()
+	if linkAClicks != 3 {
+		t.Fatalf("same link 3rd click erroneously fired link: %d", linkAClicks)
+	}
+	snap3, ok3 := roSemTree(hc).TextSelection()
+	if !ok3 || snap3.PlainText != "LinkA LinkB" {
+		t.Fatalf("same link 3rd click selection = %q (ok=%v), want 'LinkA LinkB'", snap3.PlainText, ok3)
+	}
+
+	// 4. Plain text cross-frame triple-click (with Frame() between clicks) selects full paragraph.
+	hc.Advance(600 * time.Millisecond)
+	roSendMouseDown(hc, ptPlain, ModifierNone, 0)
+	roSendMouseUp(hc, ptPlain)
+	hc.Frame()
+	roSendMouseDown(hc, ptPlain, ModifierNone, 0)
+	roSendMouseUp(hc, ptPlain)
+	hc.Frame()
+	snapW, okW := roSemTree(hc).TextSelection()
+	if !okW || snapW.PlainText != "Hello" {
+		t.Fatalf("plain cross-frame 2nd click = %q (ok=%v), want Hello", snapW.PlainText, okW)
+	}
+	roSendMouseDown(hc, ptPlain, ModifierNone, 0)
+	roSendMouseUp(hc, ptPlain)
+	hc.Frame()
+	snapP, okP := roSemTree(hc).TextSelection()
+	if !okP || snapP.PlainText != "Hello world paragraph" {
+		t.Fatalf("plain cross-frame 3rd click = %q (ok=%v), want full paragraph", snapP.PlainText, okP)
+	}
+
+	// 5. SelectionScope wrapping Text.Selectable(): drag redirects focus to scopeID (not child) & blocks outer OnClick/OnDrag/:active.
+	outerClicks, outerDrags, outerDowns, outerCancels = 0, 0, 0, 0
+	nestedSel := roLookupNode(t, hc, "nested_sel")
+	arbScope := roLookupNode(t, hc, "arb_scope")
+	outerWrap := roLookupNode(t, hc, "outer_wrap")
+	hc.Advance(600 * time.Millisecond)
+	roSendMouseDown(hc, Point{X: nestedSel.bounds.X + 4, Y: nestedSel.bounds.Y + 10}, ModifierNone, 0)
+	roSendMouseMove(hc, Point{X: nestedSel.bounds.X + 60, Y: nestedSel.bounds.Y + 10}, PointerButtonsPrimary)
+	roSendMouseUp(hc, Point{X: nestedSel.bounds.X + 60, Y: nestedSel.bounds.Y + 10})
+	hc.Settle()
+	if hc.FocusedNode() != uint64(arbScope.id) {
+		t.Fatalf("nested Text.Selectable drag focused %d, want arb_scope (%d)", hc.FocusedNode(), arbScope.id)
+	}
+	if outerClicks != 0 || outerDrags != 0 {
+		t.Fatalf("outer OnClick/OnDrag leaked during read-only capture: clicks=%d drags=%d", outerClicks, outerDrags)
+	}
+	if outerWrap.flags&flagHasActive != 0 {
+		t.Fatal("outer wrapper retained :active after read-only capture")
+	}
+	if outerDowns == 0 || outerCancels != outerDowns {
+		t.Fatalf("downNotified cancel contract broken on direct install: downs=%d cancels=%d", outerDowns, outerCancels)
+	}
+
+	// 6. Cross-frame 4px link lock:
+	// (a) distSq < 16 (dx=3, dy=2 -> 13) across Frame() activates link.
+	hc.Advance(600 * time.Millisecond)
+	beforeLinkA := linkAClicks
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	hc.Frame()
+	roSendMouseMove(hc, Point{X: ptA.X + 3, Y: ptA.Y + 2}, PointerButtonsPrimary)
+	hc.Frame()
+	roSendMouseUp(hc, Point{X: ptA.X + 3, Y: ptA.Y + 2})
+	hc.Settle()
+	if linkAClicks != beforeLinkA+1 {
+		t.Fatalf("link drag distSq=13 (<16) failed to activate link: got %d want %d", linkAClicks, beforeLinkA+1)
+	}
+
+	// (b) distSq == 16 (dx=4, dy=0) promotes to read-only capture, cancels downNotified, does NOT activate link.
+	hc.Advance(600 * time.Millisecond)
+	outerDowns, outerCancels = 0, 0
+	beforeLinkA = linkAClicks
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	hc.Frame()
+	roSendMouseMove(hc, Point{X: ptA.X + 4, Y: ptA.Y}, PointerButtonsPrimary)
+	roSendMouseMove(hc, Point{X: ptA.X + 40, Y: ptA.Y}, PointerButtonsPrimary)
+	roSendMouseUp(hc, Point{X: ptA.X + 40, Y: ptA.Y})
+	hc.Settle()
+	if linkAClicks != beforeLinkA {
+		t.Fatalf("link drag distSq=16 erroneously activated link: %d -> %d", beforeLinkA, linkAClicks)
+	}
+	if outerDowns == 0 || outerCancels != outerDowns {
+		t.Fatalf("downNotified cancel contract broken on 4px promotion: downs=%d cancels=%d", outerDowns, outerCancels)
+	}
+	if !hc.win.textSel.active {
+		t.Fatal("expected active selection after 4px link drag promotion")
+	}
+
+	// (c) Move consumed by outer handler while crossing >=4px, then Up unconsumed: must NOT activate link!
+	hc.Advance(600 * time.Millisecond)
+	beforeLinkA = linkAClicks
+	consumeNextMove = true
+	roSendMouseDown(hc, ptA, ModifierNone, 0)
+	roSendMouseMove(hc, Point{X: ptA.X + 10, Y: ptA.Y}, PointerButtonsPrimary)
+	consumeNextMove = false
+	roSendMouseUp(hc, Point{X: ptA.X + 10, Y: ptA.Y})
+	hc.Settle()
+	if linkAClicks != beforeLinkA {
+		t.Fatalf("consumed Move past 4px must prevent Up from activating link: %d -> %d", beforeLinkA, linkAClicks)
+	}
+
+	// 7. macOS Ctrl+Click yields to context menu (no read-only capture installed).
+	hc.Advance(600 * time.Millisecond)
+	hc.win.clearTextSelection()
+	hc.Settle()
+	hc.win.input.ctrlPrimaryContextMenu = true
+	roSendMouseDown(hc, ptPlain, ModifierControl, 0)
+	for _, sess := range hc.win.input.pointers {
+		if sess.capture.isReadOnlySelection() {
+			t.Fatal("macOS Ctrl+Click must yield to context menu instead of installing read-only capture")
+		}
+	}
+	roSendMouseUp(hc, ptPlain)
+	hc.win.input.ctrlPrimaryContextMenu = false
+	hc.Settle()
+
+	// 8. Clicking EditableText immediately clears active read-only selection.
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(arbScope.id)
+	})
+	hc.Settle()
+	if !hc.win.textSel.active {
+		t.Fatal("expected active selection before clicking EditableText")
+	}
+	edBox := roLookupNode(t, hc, "ed_box")
+	roSendMouseDown(hc, roCenter(edBox), ModifierNone, 0)
+	if hc.win.textSel.active {
+		t.Fatal("clicking EditableText must clear active read-only selection immediately")
+	}
+	roSendMouseUp(hc, roCenter(edBox))
+	hc.Settle()
+}
+
+// T07: Every clearSessionCapture exit reason, capturePointer non-overwrite & pending link cleanup,
+// secondary button non-interference, multi-pointer T1/T2 conflict, panic retention, and Escape/Clear capture cleanup.
+func TestReadOnlySelectionEveryCaptureExitMultiPointerAndPanicRetention(t *testing.T) {
+	showScope := NewState(true)
+	showConsumeOv := NewState(false)
+	var linkClicks int
+	var outerDowns, outerCancels int
+	panicOnMove := false
+
+	var hc *headlessCore
+	hc = newROSelHC(Func(func(cx *Cx) Element {
+		return Column(
+			When(showScope.Get(cx),
+				Div(
+					SelectionScope(Column(
+						Rich(Span("CapLink").Link(func(*Cx) { linkClicks++ })).ID("cap_link").Style(NewStyle().Height(24).Build()),
+						Text("Capture body text here").ID("cap_txt").Style(NewStyle().Height(24).Build()),
+					).ID("cap_scope")),
+				).ID("cap_outer").OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						outerDowns++
+					}
+					if ev.Phase == PointerCancel {
+						outerCancels++
+					}
+					if ev.Phase == PointerMove && panicOnMove {
+						panic("move-panic-test")
+					}
+					return false
+				}),
+			),
+			Div(Text("ExplicitBox")).ID("exp_box").Style(NewStyle().Width(100).Height(24).Build()).
+				OnPointer(func(cx *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						cx.CapturePointer(roLookupNode(t, hc, "exp_box").id, ev.PointerID, nil)
+						return true
+					}
+					if ev.Phase == PointerMove && panicOnMove {
+						panic("explicit-move-panic")
+					}
+					return false
+				}),
+			When(showConsumeOv.Get(cx), Overlay(OverlaySpec{
+				Position:              &Point{X: 200, Y: 10},
+				DismissOnOutsideClick: true,
+				ConsumeOutsideClick:   true,
+				Content: func(*Cx) Element {
+					return Div(Text("Pop")).Style(NewStyle().Width(60).Height(30).Build())
+				},
+			})),
+		)
+	}), 340, 220, 1, true)
+	defer hc.Close()
+
+	capTxt := roLookupNode(t, hc, "cap_txt")
+	capLink := roLookupNode(t, hc, "cap_link")
+	ptTxt := Point{X: capTxt.bounds.X + 8, Y: capTxt.bounds.Y + 10}
+	ptLink := Point{X: capLink.bounds.X + 8, Y: capLink.bounds.Y + 10}
+
+	hasROCapture := func() bool {
+		for _, s := range hc.win.input.pointers {
+			if s.capture.isReadOnlySelection() {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Reason 1: captureClearUp.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	if !hasROCapture() {
+		t.Fatal("expected read-only capture on Down")
+	}
+	roSendMouseMove(hc, Point{X: ptTxt.X + 40, Y: ptTxt.Y}, PointerButtonsPrimary)
+	roSendMouseUp(hc, Point{X: ptTxt.X + 40, Y: ptTxt.Y})
+	if hasROCapture() {
+		t.Fatal("captureClearUp failed to clear read-only capture")
+	}
+
+	// Reason 2: captureClearConsumedOutsideUp.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	showConsumeOv.Set(true)
+	hc.Settle()
+	roSendMouseUp(hc, ptTxt)
+	if hasROCapture() {
+		t.Fatal("captureClearConsumedOutsideUp failed to clear read-only capture")
+	}
+	showConsumeOv.Set(false)
+	hc.Settle()
+
+	// Reason 3: captureClearFullCancel (operates on real session, refreshes cursor from CursorText back to default, clears pendingReadOnlyLink).
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	if Cursor(hc.Cursor()) != CursorText {
+		t.Fatalf("cursor during RO capture = %v, want CursorText", Cursor(hc.Cursor()))
+	}
+	roSendPointer(hc, PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Primary: true})
+	if hasROCapture() || Cursor(hc.Cursor()) == CursorText {
+		t.Fatalf("captureClearFullCancel broken: hasRO=%v cursor=%v", hasROCapture(), Cursor(hc.Cursor()))
+	}
+
+	// Reason 4: captureClearSingleButtonCancel (for both read-only capture and pendingReadOnlyLink).
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	// Move mouse out of text bounds while still captured so cursor stays CursorText only because of capture.
+	roSendMouseMove(hc, Point{X: 330, Y: 210}, PointerButtonsPrimary)
+	if Cursor(hc.Cursor()) != CursorText {
+		t.Fatalf("cursor while RO captured outside text = %v, want CursorText", Cursor(hc.Cursor()))
+	}
+	roSendPointer(hc, PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary})
+	if hasROCapture() || Cursor(hc.Cursor()) == CursorText {
+		t.Fatalf("captureClearSingleButtonCancel (RO capture) broken: hasRO=%v cursor=%v", hasROCapture(), Cursor(hc.Cursor()))
+	}
+	roSendMouseDown(hc, ptLink, ModifierNone, 1)
+	if !hc.win.input.pointers[0].pendingReadOnlyLink.active {
+		t.Fatal("expected pendingReadOnlyLink on link Down")
+	}
+	roSendPointer(hc, PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary})
+	if hc.win.input.pointers[0].pendingReadOnlyLink.active {
+		t.Fatal("captureClearSingleButtonCancel failed to clear pendingReadOnlyLink")
+	}
+
+	// Reason 5: captureClearRetireCommit (unmounting scope while captured).
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	showScope.Set(false)
+	hc.Settle()
+	if hasROCapture() {
+		t.Fatal("captureClearRetireCommit failed to clear capture when scope unmounted")
+	}
+	showScope.Set(true)
+	hc.Settle()
+	capTxt = roLookupNode(t, hc, "cap_txt")
+	capLink = roLookupNode(t, hc, "cap_link")
+	ptTxt = Point{X: capTxt.bounds.X + 8, Y: capTxt.bounds.Y + 10}
+	ptLink = Point{X: capLink.bounds.X + 8, Y: capLink.bounds.Y + 10}
+
+	// Reason 6: captureClearRetireAll (window deactivate).
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	hc.SetWindowActive(false)
+	if hasROCapture() {
+		t.Fatal("captureClearRetireAll failed to clear capture on window deactivate")
+	}
+	hc.SetWindowActive(true)
+
+	// Reason 7: captureClearFlushAbort.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	hc.win.input.retireForFlushAbort()
+	if hasROCapture() {
+		t.Fatal("captureClearFlushAbort failed to clear read-only capture")
+	}
+
+	// Reason 8: captureClearMovePanic clears read-only capture ONLY, preserving explicit capture!
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	if sess := roFindMouseSession(hc); sess != nil {
+		hc.win.input.clearSessionCapture(sess, captureClearMovePanic)
+	}
+	if hasROCapture() {
+		t.Fatal("captureClearMovePanic failed to clear read-only capture")
+	}
+	roSendMouseUp(hc, ptTxt)
+	// Explicit capture must survive move panic!
+	expBox := roLookupNode(t, hc, "exp_box")
+	ptExp := roCenter(expBox)
+	roSendMouseDown(hc, ptExp, ModifierNone, 1)
+	panicOnMove = true
+	func() {
+		defer func() { _ = recover() }()
+		roSendMouseMove(hc, Point{X: ptExp.X + 10, Y: ptExp.Y}, PointerButtonsPrimary)
+	}()
+	panicOnMove = false
+	if sess := roFindMouseSession(hc); sess == nil || !sess.capture.isExplicit() {
+		t.Fatal("explicit capture must be preserved on move panic")
+	}
+	// Reason 9: captureClearExplicitRelease.
+	if sess := roFindMouseSession(hc); sess != nil {
+		hc.win.input.clearSessionCapture(sess, captureClearExplicitRelease)
+	}
+	roSendMouseUp(hc, ptExp)
+
+	// Reason 10: captureClearSelectionCleared via Escape & ClearTextSelection resets capture and cursor.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	roSendMouseMove(hc, Point{X: ptTxt.X + 40, Y: ptTxt.Y}, PointerButtonsPrimary)
+	hc.Frame()
+	if Cursor(hc.Cursor()) != CursorText {
+		t.Fatalf("cursor during RO drag = %v, want CursorText", Cursor(hc.Cursor()))
+	}
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).ClearTextSelection()
+	})
+	if hasROCapture() {
+		t.Fatal("ClearTextSelection must clear active read-only capture")
+	}
+	roSendMouseUp(hc, Point{X: ptTxt.X + 40, Y: ptTxt.Y})
+
+	// capturePointer refuses to overwrite active read-only capture, AND clears pendingReadOnlyLink when installing explicit capture.
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	hc.win.input.enterInputDispatch(MousePointerID, PointerMouse, PointerMove, PointerButtonPrimary)
+	hRefused := hc.win.capturePointer(roLookupNode(t, hc, "cap_outer").id, MousePointerID, nil)
+	hc.win.input.leaveInputDispatch()
+	if hRefused.Valid() {
+		t.Fatal("capturePointer must refuse to overwrite active read-only capture")
+	}
+	roSendMouseUp(hc, ptTxt)
+
+	roSendMouseDown(hc, ptLink, ModifierNone, 1)
+	sess0 := roFindMouseSession(hc)
+	if sess0 == nil || !sess0.pendingReadOnlyLink.active {
+		t.Fatal("expected pendingReadOnlyLink before explicit capture test")
+	}
+	hc.win.input.enterInputDispatch(MousePointerID, PointerMouse, PointerMove, PointerButtonPrimary)
+	hExp := hc.win.capturePointer(roLookupNode(t, hc, "cap_outer").id, MousePointerID, nil)
+	hc.win.input.leaveInputDispatch()
+	if !hExp.Valid() {
+		t.Fatal("expected explicit capturePointer to succeed while only pendingReadOnlyLink was active")
+	}
+	if sess0.pendingReadOnlyLink.active {
+		t.Fatal("capturePointer installing explicit capture must clear pendingReadOnlyLink")
+	}
+	hc.win.input.clearSessionCapture(sess0, captureClearExplicitRelease)
+	roSendMouseUp(hc, ptLink)
+
+	// Secondary button consumedOutside / suppressedUp must not clear primary pendingReadOnlyLink.
+	roSendMouseDown(hc, ptLink, ModifierNone, 1)
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+		Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptLink,
+	})
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+		Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary, Position: ptLink,
+	})
+	if !roFindMouseSession(hc).pendingReadOnlyLink.active {
+		t.Fatal("secondary button Up must not clear primary pendingReadOnlyLink")
+	}
+	roSendMouseUp(hc, ptLink)
+	hc.Settle()
+
+	// Multi-pointer T1/T2 conflict (concurrent primary mouse + primary touch competing for single w.textSel.drag):
+	// (a) T1 holds read-only drag; T2 down on scope text is rejected AND cancels downNotified (0 unpaired Down).
+	outerDowns, outerCancels = 0, 0
+	roSendMouseDown(hc, ptTxt, ModifierNone, 1)
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerDown, Type: PointerTouch, PointerID: 102, Primary: true,
+		Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptTxt,
+	})
+	if outerDowns != 2 || outerCancels != 2 {
+		t.Fatalf("multi-pointer T2 rejection leaked unpaired Down: downs=%d cancels=%d", outerDowns, outerCancels)
+	}
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerUp, Type: PointerTouch, PointerID: 102, Primary: true,
+		Button: PointerButtonPrimary, Position: ptTxt,
+	})
+	roSendMouseUp(hc, ptTxt)
+
+	// (b) T1 (mouse) presses link (pendingReadOnlyLink), T2 (touch) grabs read-only drag on plain text,
+	// then T1 moves > 4px and releases -> T1 must NOT activate link!
+	beforeLinks := linkClicks
+	roSendMouseDown(hc, ptLink, ModifierNone, 1)
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerDown, Type: PointerTouch, PointerID: 202, Primary: true,
+		Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: ptTxt,
+	})
+	roSendMouseMove(hc, Point{X: ptLink.X + 12, Y: ptLink.Y}, PointerButtonsPrimary)
+	roSendMouseUp(hc, Point{X: ptLink.X + 12, Y: ptLink.Y})
+	roSendPointer(hc, PointerEvent{
+		Phase: PointerUp, Type: PointerTouch, PointerID: 202, Primary: true,
+		Button: PointerButtonPrimary, Position: ptTxt,
+	})
+	hc.Settle()
+	if linkClicks != beforeLinks {
+		t.Fatalf("T1 link moved past 4px while T2 held drag erroneously fired link: %d -> %d", beforeLinks, linkClicks)
+	}
+}
+
+// T08: Single-node loIdx==hiIdx==0, nested Disabled pruning, bidirectional prefix append,
+// strict-mid mutation clear, non-prefix clear+stale, combining-mark inward collapse, and AlternativeText.
+func TestReadOnlySelectionSingleNodeDisabledPrefixAppendStrictMidAndAltText(t *testing.T) {
+	// 1. Single node loIdx == hiIdx == 0 + bidirectional prefix append + combining-mark collapse.
+	singleText := NewState("Hello")
+	hcSingle := newROSelHC(Func(func(cx *Cx) Element {
+		return SelectionScope(Column(
+			Text(singleText.Get(cx)).ID("s_txt"),
+		).ID("s_scope"))
+	}), 260, 100, 1, true)
+	defer hcSingle.Close()
+	sScope := roLookupNode(t, hcSingle, "s_scope")
+	sTxt := roLookupNode(t, hcSingle, "s_txt")
+	hcSingle.Run(func(any) {
+		(&Cx{app: hcSingle.win.app, win: hcSingle.win}).SetReadOnlyTextSelection(sScope.id,
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 0},
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 5},
+		)
+	})
+	hcSingle.Settle()
+	// Forward pure prefix append survives without setting drag.stale.
+	hcSingle.win.textSel.drag.active = true
+	hcSingle.win.textSel.drag.stale = false
+	singleText.Set("Hello world")
+	hcSingle.Settle()
+	snap, ok := roSemTree(hcSingle).TextSelection()
+	if !ok || snap.PlainText != "Hello" || hcSingle.win.textSel.drag.stale {
+		t.Fatalf("forward single-node prefix append broken: snap=%+v ok=%v stale=%v", snap, ok, hcSingle.win.textSel.drag.stale)
+	}
+	// Reversed single-node selection [5 -> 0] also survives pure prefix append.
+	hcSingle.Run(func(any) {
+		(&Cx{app: hcSingle.win.app, win: hcSingle.win}).SetReadOnlyTextSelection(sScope.id,
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 5},
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 0},
+		)
+	})
+	hcSingle.Settle()
+	singleText.Set("Hello world!!!")
+	hcSingle.Settle()
+	snapRev, okRev := roSemTree(hcSingle).TextSelection()
+	if !okRev || snapRev.PlainText != "Hello" {
+		t.Fatalf("reversed single-node prefix append broken: snap=%+v ok=%v", snapRev, okRev)
+	}
+
+	// Trailing combining mark collapses [0, 1] on "a" when appended with U+0301 -> "a\u0301" (single grapheme).
+	singleText.Set("a")
+	hcSingle.Settle()
+	hcSingle.Run(func(any) {
+		(&Cx{app: hcSingle.win.app, win: hcSingle.win}).SetReadOnlyTextSelection(sScope.id,
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 0},
+			TextSelectionBoundary{NodeID: sTxt.id, Offset: 1},
+		)
+	})
+	hcSingle.Settle()
+	singleText.Set("a\u0301")
+	hcSingle.Settle()
+	if hcSingle.win.textSel.active {
+		t.Fatal("trailing combining mark collapsing selection to empty must clear selection safely")
+	}
+
+	// 2. Multi-node: nested Disabled pruning, bidirectional high-end prefix append, strict-mid change, non-prefix clear+stale.
+	loTxt := NewState("First")
+	midTxt := NewState("Middle")
+	hiTxt := NewState("Tail")
+	showMid := NewState(true)
+	hcMulti := newROSelHC(Func(func(cx *Cx) Element {
+		return SelectionScope(Column(
+			Text(loTxt.Get(cx)).ID("m_lo"),
+			Div(Text("DisabledInsideDiv").ID("m_dis_div")).Disabled(true),
+			Div(Text("DisabledText").ID("m_dis_txt")).Disabled(true),
+			When(showMid.Get(cx), Text(midTxt.Get(cx)).ID("m_mid")),
+			Text(hiTxt.Get(cx)).ID("m_hi"),
+		).ID("m_scope"))
+	}), 280, 160, 1, true)
+	defer hcMulti.Close()
+
+	mScope := roLookupNode(t, hcMulti, "m_scope")
+	parts := collectScopeParticipants(hcMulti.win.pipeline.tree, mScope, nil)
+	if len(parts) != 3 {
+		t.Fatalf("Disabled nodes not pruned: got %d participants, want 3", len(parts))
+	}
+	mLo := roLookupNode(t, hcMulti, "m_lo")
+	mHi := roLookupNode(t, hcMulti, "m_hi")
+
+	// Forward multi-node [m_lo@1 -> m_hi@4] survives pure prefix append on m_hi without drag.stale.
+	hcMulti.Run(func(any) {
+		(&Cx{app: hcMulti.win.app, win: hcMulti.win}).SetReadOnlyTextSelection(mScope.id,
+			TextSelectionBoundary{NodeID: mLo.id, Offset: 1},
+			TextSelectionBoundary{NodeID: mHi.id, Offset: 4},
+		)
+	})
+	hcMulti.Settle()
+	hcMulti.win.textSel.drag.active = true
+	hcMulti.win.textSel.drag.stale = false
+	hiTxt.Set("Tail+more")
+	hcMulti.Settle()
+	if snapM, okM := roSemTree(hcMulti).TextSelection(); !okM || snapM.PlainText != "irst\nMiddle\nTail" || hcMulti.win.textSel.drag.stale {
+		t.Fatalf("forward multi-node high-end prefix append failed: snap=%+v ok=%v stale=%v", snapM, okM, hcMulti.win.textSel.drag.stale)
+	}
+
+	// Reversed multi-node [m_hi@4 -> m_lo@1] also survives high-end prefix append on m_hi.
+	hcMulti.Run(func(any) {
+		(&Cx{app: hcMulti.win.app, win: hcMulti.win}).SetReadOnlyTextSelection(mScope.id,
+			TextSelectionBoundary{NodeID: mHi.id, Offset: 4},
+			TextSelectionBoundary{NodeID: mLo.id, Offset: 1},
+		)
+	})
+	hcMulti.Settle()
+	hiTxt.Set("Tail+more+evenmore")
+	hcMulti.Settle()
+	if snapMR, okMR := roSemTree(hcMulti).TextSelection(); !okMR || snapMR.PlainText != "irst\nMiddle\nTail" {
+		t.Fatalf("reversed multi-node high-end prefix append failed: snap=%+v ok=%v", snapMR, okMR)
+	}
+
+	// Strict middle node text change clears selection.
+	midTxt.Set("MiddleChanged")
+	hcMulti.Settle()
+	if hcMulti.win.textSel.active {
+		t.Fatal("strict-mid text change must clear selection")
+	}
+
+	// Strict middle node removal also clears selection.
+	hcMulti.Run(func(any) {
+		(&Cx{app: hcMulti.win.app, win: hcMulti.win}).SelectAllText(mScope.id)
+	})
+	hcMulti.Settle()
+	showMid.Set(false)
+	hcMulti.Settle()
+	if hcMulti.win.textSel.active {
+		t.Fatal("strict-mid node removal must clear selection")
+	}
+
+	// Non-prefix mutation on low node clears selection and marks drag.stale = true.
+	hcMulti.Run(func(any) {
+		(&Cx{app: hcMulti.win.app, win: hcMulti.win}).SelectAllText(mScope.id)
+	})
+	hcMulti.Settle()
+	hcMulti.win.textSel.drag.active = true
+	hcMulti.win.textSel.drag.stale = false
+	loTxt.Set("First+appended") // low node does not allow prefix append in multi-node selection
+	hcMulti.Settle()
+	if hcMulti.win.textSel.active || !hcMulti.win.textSel.drag.stale {
+		t.Fatalf("non-prefix / low-node mutation must clear and set stale: active=%v stale=%v",
+			hcMulti.win.textSel.active, hcMulti.win.textSel.drag.stale)
+	}
+
+	// 3. AlternativeText projection: partial front/mid/back cut vs full inclusion, plus literal U+FFFC without AlternativeText.
+	hcAlt := newROSelHC(
+		SelectionScope(Column(
+			Rich(
+				Span("A"),
+				Span("1234").AlternativeText("[ALT]"),
+				Span("B"),
+				Span("\uFFFC").AlternativeText("[IMG]"),
+				Span("C"),
+				Span("\uFFFC"),
+			).ID("alt_rich"),
+		).ID("alt_scope")),
+		300, 120, 1, true,
+	)
+	defer hcAlt.Close()
+	altScope := roLookupNode(t, hcAlt, "alt_scope")
+	altNode := roLookupNode(t, hcAlt, "alt_rich")
+	// Content layout: "A"(0..1), "1234"(1..5, alt="[ALT]"), "B"(5..6), "\uFFFC"(6..9, alt="[IMG]"), "C"(9..10), "\uFFFC"(10..13, no alt)
+	altCases := []struct {
+		name string
+		sa   int
+		sb   int
+		want string
+	}{
+		{"front_cut_alt_span", 0, 3, "A12"},
+		{"mid_cut_alt_span", 2, 4, "23"},
+		{"back_cut_alt_span", 3, 6, "34B"},
+		{"full_alt_span", 1, 5, "[ALT]"},
+		{"full_img_alt", 5, 10, "B[IMG]C"},
+		{"literal_obj_without_alt", 9, 13, "C\uFFFC"},
+		{"full_all", 0, 13, "A[ALT]B[IMG]C\uFFFC"},
+	}
+	for _, tc := range altCases {
+		hcAlt.Run(func(any) {
+			(&Cx{app: hcAlt.win.app, win: hcAlt.win}).SetReadOnlyTextSelection(altScope.id,
+				TextSelectionBoundary{NodeID: altNode.id, Offset: tc.sa},
+				TextSelectionBoundary{NodeID: altNode.id, Offset: tc.sb},
+			)
+		})
+		hcAlt.Settle()
+		gotSnap, gotOK := roSemTree(hcAlt).TextSelection()
+		if !gotOK || gotSnap.PlainText != tc.want {
+			t.Fatalf("AlternativeText case %s [%d,%d]: got %q (ok=%v), want %q", tc.name, tc.sa, tc.sb, gotSnap.PlainText, gotOK, tc.want)
+		}
+	}
+}
+
+// T09: Content-coordinate geometry (Padding+Border+Align+scale+RTL+nested ScrollView),
+// transparent text col.A==0 highlight, rounded clip & cross-gap drag, Q6=A opacity<=0,
+// non-bottomed wheel scroll drag extension, and Cursor FSM.
+func TestReadOnlySelectionGeometryCoordsScaleClipZeroOpacityScrollAndCursor(t *testing.T) {
+	// 1. Padding(16)+Border(4)+Center/Right+scale=1.5/2.0+RTL+nested ScrollView hit-testing.
+	for _, sc := range []float32{1.5, 2.0} {
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		hcGeom := newROSelHC(
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: SelectionScope(Column(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: innerCtrl,
+						Child: Column(
+							Text("Centered Alpha Beta").ID("g_center").
+								Style(NewStyle().Width(240).Padding(16).Border(4, ColorBorder).TextAlign(Center).Build()),
+							Text("RightAligned Gamma").ID("g_right").
+								Style(NewStyle().Width(240).Padding(16).Border(4, ColorBorder).TextAlign(End).Build()),
+							Text("مرحبا بالعالم").ID("g_rtl").
+								Style(NewStyle().Width(240).Padding(16).Border(4, ColorBorder).LayoutDirection(LayoutDirectionRightToLeft).Build()),
+							Div().Style(NewStyle().Height(120).Build()),
+						),
+					}).Style(NewStyle().Width(260).Height(180).Build()),
+					Div().Style(NewStyle().Height(120).Build()),
+				).ID("g_scope")),
+			}).Style(NewStyle().Width(280).Height(200).Build()),
+			320, 240, sc, true,
+		)
+		outerCtrl.ScrollTo(&Cx{app: hcGeom.win.app, win: hcGeom.win}, Point{Y: 12}, ScrollOptions{})
+		innerCtrl.ScrollTo(&Cx{app: hcGeom.win.app, win: hcGeom.win}, Point{Y: 10}, ScrollOptions{})
+		hcGeom.Settle()
+
+		gScope := roLookupNode(t, hcGeom, "g_scope")
+		for _, id := range []string{"g_center", "g_right", "g_rtl"} {
+			n := roLookupNode(t, hcGeom, id)
+			rects := textSelectionLineRectsInContentCoords(n, 0, len(n.cold.text.content), sc, nil)
+			if len(rects) == 0 {
+				t.Fatalf("scale=%v %s produced 0 line rects", sc, id)
+			}
+			shift := nodeScrollShiftFromAncestors(hcGeom.win.pipeline.tree, n, sc)
+			r := rects[0]
+			// Convert content-space line midpoint to window coordinates and verify hit lands on n with interior offset.
+			winPt := Point{X: r.X + r.Width*0.5 - shift.X, Y: r.Y + r.Height*0.5 - shift.Y}
+			hit := hcGeom.win.pipeline.hitTestScopeParticipants(gScope, winPt)
+			if !hit.found || hit.node.id != n.id || hit.offset <= 0 || hit.offset >= len(n.cold.text.content) {
+				t.Fatalf("scale=%v %s midpoint hit wrong: found=%v node=%v(want %v) off=%d len=%d",
+					sc, id, hit.found, hit.node, n.id, hit.offset, len(n.cold.text.content))
+			}
+		}
+		hcGeom.Close()
+	}
+
+	// 2. Transparent text (col.A == 0) still paints selection highlight quad; Q6=A opacity<=0 denies standalone Text.Selectable().
+	hcVis := newROSelHC(
+		Column(
+			SelectionScope(
+				Div(
+					Text("Invisible ink text").ID("alpha0_txt").
+						Style(NewStyle().Width(180).Height(26).TextColor(RGBA(0x000000, 0)).Build()),
+					Div().Style(NewStyle().Height(20).Build()), // cross-gap spacing
+					Text("Second clipped block").ID("gap_txt").
+						Style(NewStyle().Width(180).Height(26).Build()),
+				).ID("round_clip_box").Style(NewStyle().Width(200).OverflowHidden().Radius(16).Build()),
+			),
+			Text("SelfZero").Selectable().ID("self_op0").Style(NewStyle().Opacity(0).Build()),
+			Div(
+				Text("AncZero").Selectable().ID("anc_op0"),
+			).Style(NewStyle().Opacity(0).Build()),
+		),
+		280, 200, 1, true,
+	)
+	defer hcVis.Close()
+
+	clipScope := roLookupNode(t, hcVis, "round_clip_box")
+	alpha0Txt := roLookupNode(t, hcVis, "alpha0_txt")
+	quadsBefore := len(hcVis.win.pipeline.render.presentedScene().Quads)
+	hcVis.Run(func(any) {
+		(&Cx{app: hcVis.win.app, win: hcVis.win}).SetReadOnlyTextSelection(clipScope.id,
+			TextSelectionBoundary{NodeID: alpha0Txt.id, Offset: 0},
+			TextSelectionBoundary{NodeID: alpha0Txt.id, Offset: len("Invisible")},
+		)
+	})
+	hcVis.Settle()
+	quadsAfter := len(hcVis.win.pipeline.render.presentedScene().Quads)
+	if quadsAfter <= quadsBefore {
+		t.Fatalf("transparent text (col.A==0) did not paint selection highlight quad: before=%d after=%d", quadsBefore, quadsAfter)
+	}
+
+	// Rounded corner outside point + cross-gap projection still resolves nearest visible line continuously.
+	cornerOutside := Point{X: clipScope.bounds.X + 0.5, Y: clipScope.bounds.Y + 0.5}
+	if _, inside := pointInNodeRoundedAndClips(hcVis.win.pipeline.tree, alpha0Txt, cornerOutside, 1); inside {
+		t.Fatal("corner point outside rounded clip must not report inside=true")
+	}
+	gapPt := Point{X: alpha0Txt.bounds.X + 20, Y: alpha0Txt.bounds.Y + alpha0Txt.bounds.Height + 10}
+	gapHit := hcVis.win.pipeline.hitTestScopeParticipants(clipScope, gapPt)
+	if !gapHit.found {
+		t.Fatal("cross-gap Pass 2 continuous hit test failed to find nearest visible line")
+	}
+
+	// Q6=A: standalone Text.Selectable() with self opacity<=0 or ancestor opacity<=0 is rejected.
+	selfOp0 := roLookupNode(t, hcVis, "self_op0")
+	ancOp0 := roLookupNode(t, hcVis, "anc_op0")
+	if isValidSelectionScopeRoot(hcVis.win.pipeline.tree, selfOp0) || enclosingSelectionScopeRoot(hcVis.win.pipeline.tree, selfOp0) != nil {
+		t.Fatal("Q6=A: standalone Text.Selectable with self opacity<=0 must be rejected")
+	}
+	if isValidSelectionScopeRoot(hcVis.win.pipeline.tree, ancOp0) || enclosingSelectionScopeRoot(hcVis.win.pipeline.tree, ancOp0) != nil {
+		t.Fatal("Q6=A: standalone Text.Selectable with ancestor opacity<=0 must be rejected")
+	}
+
+	// 3. Wheel scroll during active read-only drag (without hitting bottom -> hits scroll_input.go break) extends selection immediately.
+	wheelCtrl := NewScrollController()
+	var lines []Element
+	for i := range 20 {
+		lines = append(lines, Text(fmt.Sprintf("Scrollable line number %02d here", i)).
+			ID(fmt.Sprintf("wl_%02d", i)).Style(NewStyle().Width(240).Height(22).Build()))
+	}
+	hcWheel := newROSelHC(
+		ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: wheelCtrl,
+			Child:      SelectionScope(Column(lines...).ID("w_scope")),
+		}).ID("w_sv").Style(NewStyle().Width(260).Height(100).Build()),
+		280, 140, 1, true,
+	)
+	defer hcWheel.Close()
+
+	// Focus w_scope first and reset scroll to Y=0 so pointer down does not enqueue RevealFocus
+	// jumping the tall scope to max.Y before SendWheel (same pattern as editable_pointer_test.go).
+	wScope := roLookupNode(t, hcWheel, "w_scope")
+	hcWheel.Focus(uint64(wScope.id))
+	hcWheel.Settle()
+	wheelCtrl.ScrollTo(&Cx{app: hcWheel.win.app, win: hcWheel.win}, Point{Y: 0}, ScrollOptions{})
+	hcWheel.Settle()
+
+	wl0 := roLookupNode(t, hcWheel, "wl_00")
+	wl2 := roLookupNode(t, hcWheel, "wl_02")
+	startPt := Point{X: wl0.bounds.X + 6, Y: wl0.bounds.Y + 8}
+	dragPt := Point{X: wl2.bounds.X + 40, Y: wl2.bounds.Y + 8}
+	roSendMouseDown(hcWheel, startPt, ModifierNone, 1)
+	roSendMouseMove(hcWheel, dragPt, PointerButtonsPrimary)
+	hcWheel.Settle()
+	snapPreWheel, okPre := roSemTree(hcWheel).TextSelection()
+	if !okPre {
+		t.Fatal("expected active selection before wheel")
+	}
+	// Wheel down (partial scroll 66 < max.Y 340, hitting break path in dispatchWheelEvent).
+	hcWheel.SendWheel(corebridge.WheelInput{PositionX: dragPt.X, PositionY: dragPt.Y, DeltaY: 66})
+	hcWheel.Settle()
+	svSc := roLookupNode(t, hcWheel, "w_sv").scrollCold()
+	if svSc.offset.Y != 66 {
+		t.Fatalf("expected non-bottomed scroll offset 66, got %v (max=%v)", svSc.offset.Y, svSc.max.Y)
+	}
+	snapPostWheel, okPost := roSemTree(hcWheel).TextSelection()
+	if !okPost || snapPostWheel.Focus.ParticipantIndex <= snapPreWheel.Focus.ParticipantIndex {
+		t.Fatalf("wheel scroll during drag did not extend selection: before=%+v after=%+v offset=%+v max=%+v",
+			snapPreWheel.Focus, snapPostWheel.Focus, svSc.offset, svSc.max)
+	}
+	roSendMouseUp(hcWheel, dragPt)
+	hcWheel.Settle()
+
+	// 4. Cursor FSM: participating text -> CursorText, link -> CursorPointer, disabled -> CursorDefault.
+	hcCur := newROSelHC(
+		SelectionScope(Column(
+			Text("Hover selectable").ID("c_txt").Style(NewStyle().Width(160).Height(24).Build()),
+			Rich(Span("HoverLink").Link(func(*Cx) {})).ID("c_link").Style(NewStyle().Width(160).Height(24).Build()),
+			Div(Text("Hover disabled").ID("c_dis").Style(NewStyle().Width(160).Height(24).Build())).Disabled(true),
+		).ID("c_scope")),
+		220, 120, 1, true,
+	)
+	defer hcCur.Close()
+
+	cTxt := roLookupNode(t, hcCur, "c_txt")
+	cLink := roLookupNode(t, hcCur, "c_link")
+	cDis := roLookupNode(t, hcCur, "c_dis")
+
+	roSendMouseMove(hcCur, Point{X: cTxt.bounds.X + 10, Y: cTxt.bounds.Y + 10}, PointerButtonsNone)
+	hcCur.Settle()
+	if Cursor(hcCur.Cursor()) != CursorText {
+		t.Fatalf("hover participating text cursor = %v, want CursorText", Cursor(hcCur.Cursor()))
+	}
+	roSendMouseMove(hcCur, Point{X: cLink.bounds.X + 10, Y: cLink.bounds.Y + 10}, PointerButtonsNone)
+	hcCur.Settle()
+	if Cursor(hcCur.Cursor()) != CursorPointer {
+		t.Fatalf("hover link inside SelectionScope cursor = %v, want CursorPointer", Cursor(hcCur.Cursor()))
+	}
+	roSendMouseMove(hcCur, Point{X: cDis.bounds.X + 10, Y: cDis.bounds.Y + 10}, PointerButtonsNone)
+	hcCur.Settle()
+	if Cursor(hcCur.Cursor()) != CursorDefault {
+		t.Fatalf("hover disabled text cursor = %v, want CursorDefault", Cursor(hcCur.Cursor()))
+	}
+}
+
+// T10: Keyboard L16 (scopeRoot / kindTextLink / flagSelectableText, no-anchor start at 0,
+// Repeat filter, empty plain no-overwrite, SelectionInactive no-steal), 100 soft-line reveal + scrollUndo, and stateless L5 Escape.
+func TestReadOnlySelectionKeyboardL16L5EscapeAndLineBoxReveal(t *testing.T) {
+	// 1. L16 across scopeRoot, same-scope kindTextLink, and same-scope flagSelectableText + L5 Escape + L3.5 Overlay priority.
+	showEscOv := NewState(false)
+	hc := newROSelHC(Func(func(cx *Cx) Element {
+		return Column(
+			SelectionScope(Column(
+				Text("Alpha beta gamma").ID("k_t1").Style(NewStyle().Width(240).Height(24).Build()),
+				Rich(Span("MidLink").Link(func(*Cx) {})).ID("k_link_txt").Style(NewStyle().Width(240).Height(24).Build()),
+				Text("Delta epsilon").Selectable().ID("k_sel_child").Style(NewStyle().Width(240).Height(24).Build()),
+			).ID("k_scope")),
+			Div(Text("OutsideBtn")).ID("k_other").Focusable(true).Style(NewStyle().Height(24).Build()),
+			When(showEscOv.Get(cx), Overlay(OverlaySpec{
+				Position:        &Point{X: 10, Y: 100},
+				DismissOnEscape: true,
+				OnDismiss:       func(*Cx) { showEscOv.Set(false) },
+				Content: func(*Cx) Element {
+					return Div(Text("EscOv"))
+				},
+			})),
+		)
+	}), 300, 200, 1, true)
+	defer hc.Close()
+
+	kScope := roLookupNode(t, hc, "k_scope")
+	kLink := roLookupNode(t, hc, "k_link_txt").children[0]
+	kSelChild := roLookupNode(t, hc, "k_sel_child")
+	kOther := roLookupNode(t, hc, "k_other")
+	mod := modKeyForOS(runtime.GOOS)
+
+	// (a) Focus on scopeRoot: no-anchor Shift+Right starts at (parts[0], 0) -> selects "A".
+	hc.Focus(uint64(kScope.id))
+	hc.Settle()
+	roSendKey(hc, KeyRight, ModifierShift, false)
+	hc.Settle()
+	if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "A" {
+		t.Fatalf("no-anchor Shift+Right = %q (ok=%v), want 'A'", snap.PlainText, ok)
+	}
+	// Word & line/doc extend for both darwin and linux keymaps via dispatchKeyL16ReadOnlySelectionForOS.
+	tr := hc.win.pipeline.tree
+	dispatchL16OS := func(ev KeyEvent, goos string) bool {
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		defer hc.win.input.leaveInputDispatch()
+		return hc.win.dispatchKeyL16ReadOnlySelectionForOS(tr, kScope.id, hc.win.focus.pendingSeq, ev, goos)
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyRight, Modifiers: ModifierAlt | ModifierShift}, "darwin") {
+		t.Fatal("darwin Alt+Shift+Right not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
+		t.Fatal("linux Shift+End not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyLeft, Modifiers: ModifierControl | ModifierShift}, "linux") {
+		t.Fatal("linux Ctrl+Shift+Left not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyDown, Modifiers: ModifierShift}, "linux") {
+		t.Fatal("Shift+Down not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyUp, Modifiers: ModifierShift}, "linux") {
+		t.Fatal("Shift+Up not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyHome, Modifiers: ModifierShift}, "linux") {
+		t.Fatal("Shift+Home not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyDown, Modifiers: ModifierCommand | ModifierShift}, "darwin") {
+		t.Fatal("darwin Cmd+Shift+Down (doc end) not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyUp, Modifiers: ModifierCommand | ModifierShift}, "darwin") {
+		t.Fatal("darwin Cmd+Shift+Up (doc start) not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyRight, Modifiers: ModifierCommand | ModifierShift}, "darwin") {
+		t.Fatal("darwin Cmd+Shift+Right (line end) not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyLeft, Modifiers: ModifierCommand | ModifierShift}, "darwin") {
+		t.Fatal("darwin Cmd+Shift+Left (line start) not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift}, "linux") {
+		t.Fatal("linux Ctrl+Shift+End (doc end) not handled")
+	}
+	if !dispatchL16OS(KeyEvent{Key: KeyHome, Modifiers: ModifierControl | ModifierShift}, "linux") {
+		t.Fatal("linux Ctrl+Shift+Home (doc start) not handled")
+	}
+	hc.Settle()
+
+	// (b) Mod+A Repeat=true is filtered; Repeat=false selects all.
+	hc.win.clearTextSelection()
+	hc.Settle()
+	roSendKey(hc, "a", mod, true) // Repeat must not select
+	hc.Settle()
+	if hc.win.textSel.active {
+		t.Fatal("Mod+A with Repeat=true must be ignored")
+	}
+	roSendKey(hc, "a", mod, false)
+	hc.Settle()
+	if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "Alpha beta gamma\nMidLink\nDelta epsilon" {
+		t.Fatalf("Mod+A PlainText = %q (ok=%v)", snap.PlainText, ok)
+	}
+
+	// (c) Mod+C Repeat=true does not overwrite clipboard; Repeat=false copies.
+	_ = hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "KEEP_ME", HasText: true})
+	roSendKey(hc, "c", mod, true)
+	hc.Settle()
+	if got := hc.ClipboardData().Text; got != "KEEP_ME" {
+		t.Fatalf("Mod+C Repeat=true overwrote clipboard: %q", got)
+	}
+	roSendKey(hc, "c", mod, false)
+	hc.Settle()
+	if got := hc.ClipboardData().Text; got != "Alpha beta gamma\nMidLink\nDelta epsilon" {
+		t.Fatalf("Mod+C failed to copy selection: %q", got)
+	}
+
+	// (d) Focus on same-scope kindTextLink & flagSelectableText both keep L16 working.
+	hc.Focus(uint64(kLink.id))
+	hc.Settle()
+	hc.win.clearTextSelection()
+	hc.Settle()
+	roSendKey(hc, "a", mod, false)
+	hc.Settle()
+	if !hc.win.textSel.active {
+		t.Fatal("L16 Mod+A failed while focus was on same-scope kindTextLink")
+	}
+	hc.Focus(uint64(kSelChild.id))
+	hc.Settle()
+	hc.win.clearTextSelection()
+	hc.Settle()
+	roSendKey(hc, "a", mod, false)
+	hc.Settle()
+	if !hc.win.textSel.active {
+		t.Fatal("L16 Mod+A failed while focus was on same-scope flagSelectableText")
+	}
+
+	// (e) SelectionInactive (focus on k_other) must NOT steal Mod+C.
+	hc.Focus(uint64(kOther.id))
+	hc.Settle()
+	_ = hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "STILL_KEEP", HasText: true})
+	roSendKey(hc, "c", mod, false)
+	hc.Settle()
+	if got := hc.ClipboardData().Text; got != "STILL_KEEP" {
+		t.Fatalf("SelectionInactive stole Mod+C: clipboard became %q", got)
+	}
+
+	// (f) Plain == "" (e.g. AlternativeText("")) must NOT overwrite clipboard on Mod+C.
+	hcEmptyPlain := newROSelHC(
+		SelectionScope(Column(
+			Rich(Span("x").AlternativeText("")).ID("ep_t"),
+		).ID("ep_s")),
+		200, 100, 1, true,
+	)
+	epS := roLookupNode(t, hcEmptyPlain, "ep_s")
+	hcEmptyPlain.Focus(uint64(epS.id))
+	hcEmptyPlain.Settle()
+	_ = hcEmptyPlain.SetClipboardData(corebridge.ClipboardDataDTO{Text: "DO_NOT_OVERWRITE", HasText: true})
+	roSendKey(hcEmptyPlain, "a", mod, false)
+	hcEmptyPlain.Settle()
+	roSendKey(hcEmptyPlain, "c", mod, false)
+	hcEmptyPlain.Settle()
+	if got := hcEmptyPlain.ClipboardData().Text; got != "DO_NOT_OVERWRITE" {
+		t.Fatalf("empty projected PlainText overwrote clipboard with %q", got)
+	}
+	hcEmptyPlain.Close()
+
+	// (g) Stateless L5 Escape two-step + L3.5 Overlay DismissOnEscape priority.
+	hc.Focus(uint64(kScope.id))
+	hc.Settle()
+	roSendKey(hc, "a", mod, false)
+	hc.Settle()
+	showEscOv.Set(true)
+	hc.Settle()
+	// Escape #1 dismisses L3.5 overlay first without clearing selection.
+	roSendKey(hc, KeyEscape, ModifierNone, false)
+	hc.Settle()
+	if showEscOv.Get(nil) || !hc.win.textSel.active || hc.FocusedNode() != uint64(kScope.id) {
+		t.Fatalf("L3.5 overlay Escape priority broken: ov=%v sel=%v focus=%d", showEscOv.Get(nil), hc.win.textSel.active, hc.FocusedNode())
+	}
+	// Escape #2 (L5 step 1): clears selection, keeps focus on k_scope.
+	roSendKey(hc, KeyEscape, ModifierNone, false)
+	hc.Settle()
+	if hc.win.textSel.active || hc.FocusedNode() != uint64(kScope.id) {
+		t.Fatalf("L5 Escape step 1 broken: sel=%v focus=%d(want %d)", hc.win.textSel.active, hc.FocusedNode(), kScope.id)
+	}
+	// Escape #3 (L5 step 2): blurs k_scope.
+	roSendKey(hc, KeyEscape, ModifierNone, false)
+	hc.Settle()
+	if hc.FocusedNode() != 0 {
+		t.Fatalf("L5 Escape step 2 failed to blur: focus=%d", hc.FocusedNode())
+	}
+
+	// 2. 100 soft-line reveal + Padding/Border + scale=2 + empty text fallback + OnScroll panic scrollUndo.
+	var sb strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&sb, "Soft line %03d with enough words to wrap cleanly.\n", i)
+	}
+	svCtrl := NewScrollController()
+	hcScroll := newROSelHC(
+		ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: svCtrl,
+			Child: SelectionScope(Column(
+				Text("").ID("empty_line_txt").Style(NewStyle().Width(180).Build()),
+				Text(sb.String()).ID("long_100_txt").
+					Style(NewStyle().Width(180).Padding(12).Border(4, ColorBorder).Build()),
+			).ID("sv_scope")),
+		}).ID("sv_100").Style(NewStyle().Width(220).Height(90).Build()),
+		260, 140, 2.0, true,
+	)
+	defer hcScroll.Close()
+
+	svScope := roLookupNode(t, hcScroll, "sv_scope")
+	emptyLineTxt := roLookupNode(t, hcScroll, "empty_line_txt")
+	longTxt := roLookupNode(t, hcScroll, "long_100_txt")
+
+	// Empty text line-box fallback produces finite positive height (both with normal empty paragraph and nil/0-line fallback).
+	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, 2.0); !ok || r.Height <= 0 {
+		t.Fatalf("empty text soft-line fallback failed: rect=%+v ok=%v", r, ok)
+	}
+	origPara := emptyLineTxt.cold.text.para
+	emptyLineTxt.cold.text.para = &text.Paragraph{} // 0-line paragraph exercises fallbackEmptyTextLineHeight directly
+	if r, ok := hcScroll.win.pipeline.textOffsetLineRectInContentCoords(emptyLineTxt, 0, text.AffinityStrong, 2.0); !ok || r.Height <= 0 {
+		t.Fatalf("0-line paragraph fallbackEmptyTextLineHeight failed: rect=%+v ok=%v", r, ok)
+	}
+	emptyLineTxt.cold.text.para = origPara
+
+	// Reveal bottom soft line via Mod+Shift+End (Linux) -> scrolls viewport down.
+	hcScroll.Focus(uint64(svScope.id))
+	hcScroll.Settle()
+	hcScroll.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	handledEnd := hcScroll.win.dispatchKeyL16ReadOnlySelectionForOS(hcScroll.win.pipeline.tree, svScope.id, hcScroll.win.focus.pendingSeq, KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift}, "linux")
+	hcScroll.win.input.leaveInputDispatch()
+	if !handledEnd {
+		t.Fatal("expected Ctrl+Shift+End handled")
+	}
+	hcScroll.Settle()
+	svNode := roLookupNode(t, hcScroll, "sv_100")
+	scrolledY := svNode.scrollCold().offset.Y
+	if scrolledY <= 100 {
+		t.Fatalf("100-soft-line reveal did not scroll sufficiently: scrollY=%v", scrolledY)
+	}
+
+	// Frame-pipeline panic after Phase 3b reveal must roll back scrollOffset via scrollUndo!
+	svCtrl.ScrollTo(&Cx{app: hcScroll.win.app, win: hcScroll.win}, Point{Y: 0}, ScrollOptions{})
+	hcScroll.Settle()
+	hcScroll.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if n.id == longTxt.id {
+			panic("paint-panic-rollback-scroll")
+		}
+	}
+	func() {
+		defer func() { _ = recover() }()
+		hcScroll.win.enqueueRevealTextSelectionFocusRect(longTxt.id, len(longTxt.cold.text.content), text.AffinityBefore)
+		hcScroll.Frame()
+	}()
+	hcScroll.win.pipeline.tree.beforePaintNode = nil
+	if gotY := svNode.scrollCold().offset.Y; gotY != 0 {
+		t.Fatalf("scrollUndo failed to roll back scrollY after pre-commit paint panic: got %v want 0", gotY)
+	}
+}
+
+// T11: Local redaction across [Public A, Private P, Redacted R, Public B], zero-width private endpoint
+// redaction, rich platform Sensitive propagation, and plain fallback independent `if prep.sensitive` ErrUnsupported.
+func TestReadOnlySelectionLocalRedactionThreePlanesAndClipboard(t *testing.T) {
+	// 1. Mixed [Public A, Private P, Redacted R (via ErrorBoundary under Private), Public B].
+	hc := newROSelHC(
+		SelectionScope(Column(
+			Text("PublicA").ID("pub_a"),
+			Text("SecretP").Private().ID("priv_p"),
+			Div(
+				ErrorBoundary(
+					func(*Cx) Element { panic("trigger-private-redacted") },
+					func(error, func()) Element { return Text("RedactedR").ID("red_r") },
+				),
+			).Private(),
+			Text("PublicB").ID("pub_b"),
+		).ID("mix_scope")),
+		300, 180, 1, true,
+	)
+	defer hc.Close()
+
+	mixScope := roLookupNode(t, hc, "mix_scope")
+	pubA := roLookupNode(t, hc, "pub_a")
+	privP := roLookupNode(t, hc, "priv_p")
+	redR := roLookupNode(t, hc, "red_r")
+	pubB := roLookupNode(t, hc, "pub_b")
+
+	// (i) Redacted R is excluded from participants.
+	parts := collectScopeParticipants(hc.win.pipeline.tree, mixScope, nil)
+	for _, p := range parts {
+		if p.id == redR.id {
+			t.Fatal("Redacted node R must not participate in selection")
+		}
+	}
+
+	// (ii) Selecting ONLY Public A while Private P exists in the same window: Redacted() keeps A and Redacted==false.
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(mixScope.id,
+			TextSelectionBoundary{NodeID: pubA.id, Offset: 0},
+			TextSelectionBoundary{NodeID: pubA.id, Offset: len("PublicA")},
+		)
+	})
+	hc.Settle()
+	redOnlyA, okA := roSemTree(hc).Redacted().TextSelection()
+	if !okA || redOnlyA.PlainText != "PublicA" || redOnlyA.Redacted || redOnlyA.HasPrivate {
+		t.Fatalf("public-only selection in window with unselected Private broken: %+v ok=%v", redOnlyA, okA)
+	}
+
+	// (iii) Zero-width private endpoint [P@len, B@end]: raw HasPrivate==false,
+	// Redacted() MUST scrub Anchor to {Offset:0, Redacted:true} and set Redacted==true, HasPrivate==false!
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(mixScope.id,
+			TextSelectionBoundary{NodeID: privP.id, Offset: len("SecretP")},
+			TextSelectionBoundary{NodeID: pubB.id, Offset: len("PublicB")},
+		)
+	})
+	hc.Settle()
+	rawZW, okRawZW := roSemTree(hc).TextSelection()
+	if !okRawZW || rawZW.HasPrivate || rawZW.Anchor.Offset != len("SecretP") {
+		t.Fatalf("raw zero-width private endpoint wrong: %+v ok=%v", rawZW, okRawZW)
+	}
+	redZW, okRedZW := roSemTree(hc).Redacted().TextSelection()
+	if !okRedZW || !redZW.Redacted || redZW.HasPrivate ||
+		redZW.Anchor.Offset != 0 || !redZW.Anchor.Redacted ||
+		redZW.Focus.Offset != len("PublicB") || redZW.Focus.Redacted ||
+		redZW.PlainText != "PublicB" {
+		t.Fatalf("Redacted zero-width private endpoint leaked or mis-scrubbed: %+v ok=%v", redZW, okRedZW)
+	}
+
+	// Reversed zero-width private endpoint [B@end -> P@len] scrubs Focus to {Offset:0, Redacted:true} too.
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(mixScope.id,
+			TextSelectionBoundary{NodeID: pubB.id, Offset: len("PublicB")},
+			TextSelectionBoundary{NodeID: privP.id, Offset: len("SecretP")},
+		)
+	})
+	hc.Settle()
+	redZWRev, okRedZWRev := roSemTree(hc).Redacted().TextSelection()
+	if !okRedZWRev || !redZWRev.Redacted || redZWRev.HasPrivate ||
+		redZWRev.Focus.Offset != 0 || !redZWRev.Focus.Redacted ||
+		redZWRev.Anchor.Offset != len("PublicB") || redZWRev.Anchor.Redacted ||
+		redZWRev.PlainText != "PublicB" {
+		t.Fatalf("Redacted reversed zero-width private Focus endpoint leaked or mis-scrubbed: %+v ok=%v", redZWRev, okRedZWRev)
+	}
+
+	// (iv) Spanning A + P + B: Redacted keeps A & B, scrubs P segment to {0,0,"",false,Private:true,Redacted:true}, PlainText="PublicA\nPublicB".
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(mixScope.id)
+	})
+	hc.Settle()
+	rawAll, okRawAll := roSemTree(hc).TextSelection()
+	if !okRawAll || !rawAll.HasPrivate || rawAll.Redacted || rawAll.PlainText != "PublicA\nSecretP\nPublicB" {
+		t.Fatalf("raw A+P+B selection wrong: %+v ok=%v", rawAll, okRawAll)
+	}
+	redAll, okRedAll := roSemTree(hc).Redacted().TextSelection()
+	// D4663 #S5: Redacted and HasPrivate coexist orthogonally (spanning Private P has both Redacted=true and HasPrivate=true).
+	if !okRedAll || !redAll.Redacted || !redAll.HasPrivate || redAll.PlainText != "PublicA\nPublicB" || len(redAll.Segments) != 3 {
+		t.Fatalf("Redacted A+P+B selection wrong: %+v ok=%v", redAll, okRedAll)
+	}
+	pSeg := redAll.Segments[1]
+	if pSeg.Start != 0 || pSeg.End != 0 || pSeg.Text != "" || pSeg.Full || !pSeg.Private || !pSeg.Redacted {
+		t.Fatalf("Redacted private segment P wrong: %+v", pSeg)
+	}
+
+	// (v) Rich platform clipboard preserves Sensitive=true/false accurately;
+	// plain fallback stubPlainPlatform hits independent `if prep.sensitive` -> ErrUnsupported & WriteClipboard 0 calls!
+	richPlat := &stubRichPlatform{}
+	richApp := NewApp()
+	richApp.attachPlatform(richPlat)
+	pkgPub := TextPackage("public-copy")
+	if err := richApp.writeClipboardInternal(pkgPub); err != nil {
+		t.Fatalf("rich platform public copy failed: %v", err)
+	}
+	if richPlat.lastWriteData.Sensitive {
+		t.Fatal("rich platform public copy erroneously set Sensitive=true")
+	}
+	pkgSens := TextPackage("secret-copy")
+	pkgSens.Sensitive = true
+	if err := richApp.writeClipboardInternal(pkgSens); err != nil {
+		t.Fatalf("rich platform sensitive copy failed: %v", err)
+	}
+	if !richPlat.lastWriteData.Sensitive {
+		t.Fatal("rich platform sensitive copy failed to forward Sensitive=true")
+	}
+
+	plainPlat := &stubPlainPlatform{}
+	plainApp := NewApp()
+	plainApp.attachPlatform(plainPlat)
+	if err := plainApp.writeClipboardInternal(pkgSens); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("plain fallback sensitive write err = %v, want ErrUnsupported", err)
+	}
+	if plainPlat.writeCalls.Load() != 0 {
+		t.Fatalf("plain fallback sensitive write called WriteClipboard %d times, want 0", plainPlat.writeCalls.Load())
+	}
+	// Non-sensitive plain text succeeds on plain fallback (confirming only prep.sensitive rejected above).
+	if err := plainApp.writeClipboardInternal(pkgPub); err != nil {
+		t.Fatalf("plain fallback public write failed: %v", err)
+	}
+	if plainPlat.writeCalls.Load() != 1 || plainPlat.text != "public-copy" {
+		t.Fatalf("plain fallback public write wrong: calls=%d text=%q", plainPlat.writeCalls.Load(), plainPlat.text)
+	}
+}
+
+// T12: Programmatic Cx/Ref API compile-time signature assertions, dual-return, cross-scope Ref.ClearTextSelection no-op,
+// standalone Text.Selectable(), phase guard, invalid offset retention, and Segments clone safety.
+func TestReadOnlySelectionProgrammaticAPIsAndCloneSafety(t *testing.T) {
+	// Compile-time exact public signature assertions (D4663 / D4665).
+	assertExactSig[func(*Cx) (TextSelectionSnapshot, bool)]((*Cx).TextSelectionSnapshot)
+	assertExactSig[func(*Cx, NodeID) string]((*Cx).SelectedText)
+	assertExactSig[func(*Cx, NodeID)]((*Cx).SelectAllText)
+	assertExactSig[func(*Cx)]((*Cx).ClearTextSelection)
+	assertExactSig[func(*Cx, NodeID, TextSelectionBoundary, TextSelectionBoundary)]((*Cx).SetReadOnlyTextSelection)
+
+	assertExactSig[func(*Ref, *Cx) string]((*Ref).SelectedText)
+	assertExactSig[func(*Ref, *Cx)]((*Ref).SelectAllText)
+	assertExactSig[func(*Ref, *Cx)]((*Ref).ClearTextSelection)
+	assertExactSig[func(*Ref, *Cx, TextSelectionBoundary, TextSelectionBoundary)]((*Ref).SetReadOnlyTextSelection)
+
+	var scopeARef, scopeBRef, soloRef, a1Ref, a2Ref Ref
+	var phaseGuardPanicked bool
+	checkRenderPhaseGuard := false
+	rerenderTick := NewState(0)
+
+	hc := newROSelHC(Func(func(cx *Cx) Element {
+		_ = rerenderTick.Get(cx)
+		if checkRenderPhaseGuard {
+			func() {
+				defer func() {
+					if recover() != nil {
+						phaseGuardPanicked = true
+					}
+				}()
+				cx.ClearTextSelection()
+			}()
+		}
+		return Column(
+			SelectionScope(Column(
+				Text("Hello 世界").ID("p_a1").Ref(&a1Ref),
+				Text("Second").ID("p_a2").Ref(&a2Ref),
+			).ID("p_scope_a").Ref(&scopeARef)),
+			SelectionScope(Column(
+				Text("Other scope").ID("p_b1"),
+			).ID("p_scope_b").Ref(&scopeBRef)),
+			Text("Standalone selectable").Selectable().ID("p_solo").Ref(&soloRef),
+		)
+	}), 320, 180, 1, true)
+	defer hc.Close()
+
+	scopeA := roLookupNode(t, hc, "p_scope_a")
+	a1 := roLookupNode(t, hc, "p_a1")
+	a2 := roLookupNode(t, hc, "p_a2")
+	b1 := roLookupNode(t, hc, "p_b1")
+	solo := roLookupNode(t, hc, "p_solo")
+
+	cx := &Cx{app: hc.win.app, win: hc.win}
+	if _, ok := cx.TextSelectionSnapshot(); ok {
+		t.Fatal("expected initial TextSelectionSnapshot ok=false")
+	}
+
+	// Set selection on scope A via Cx & verify Cx/Ref getters.
+	hc.Run(func(any) {
+		cx.SetReadOnlyTextSelection(scopeA.id,
+			TextSelectionBoundary{NodeID: a1.id, Offset: 0},
+			TextSelectionBoundary{NodeID: a2.id, Offset: 3},
+		)
+	})
+	hc.Settle()
+
+	snap, ok := cx.TextSelectionSnapshot()
+	if !ok || snap.PlainText != "Hello 世界\nSec" || snap.Redacted {
+		t.Fatalf("Cx.TextSelectionSnapshot = %+v ok=%v", snap, ok)
+	}
+	if got := cx.SelectedText(a1.id); got != "Hello 世界" {
+		t.Fatalf("Cx.SelectedText(a1) = %q", got)
+	}
+	if got := cx.SelectedText(scopeA.id); got != "Hello 世界\nSec" {
+		t.Fatalf("Cx.SelectedText(scopeA) = %q", got)
+	}
+	if got := a2Ref.SelectedText(cx); got != "Sec" {
+		t.Fatalf("Ref.SelectedText(a2) = %q", got)
+	}
+	if got := scopeARef.SelectedText(cx); got != "Hello 世界\nSec" {
+		t.Fatalf("Ref.SelectedText(scopeA) = %q", got)
+	}
+
+	// Clone safety on Cx.TextSelectionSnapshot.
+	snap.Segments[0].Text = "MUTATED"
+	snapCheck, _ := cx.TextSelectionSnapshot()
+	if snapCheck.Segments[0].Text != "Hello 世界" {
+		t.Fatal("Cx.TextSelectionSnapshot failed to isolate Segments slice")
+	}
+
+	// Cross-scope Ref.ClearTextSelection must be a no-op!
+	hc.Run(func(any) {
+		scopeBRef.ClearTextSelection(cx)
+	})
+	hc.Settle()
+	if _, okStill := cx.TextSelectionSnapshot(); !okStill {
+		t.Fatal("cross-scope Ref.ClearTextSelection erroneously cleared scope A selection")
+	}
+
+	// Invalid offsets (out of range, mid-UTF8 rune in "世", cross-scope endpoint) report ErrInvalidInput and preserve existing selection.
+	for _, tc := range []struct {
+		name string
+		anc  TextSelectionBoundary
+		foc  TextSelectionBoundary
+	}{
+		{"negative_offset", TextSelectionBoundary{NodeID: a1.id, Offset: -1}, TextSelectionBoundary{NodeID: a1.id, Offset: 3}},
+		{"beyond_len", TextSelectionBoundary{NodeID: a1.id, Offset: 0}, TextSelectionBoundary{NodeID: a1.id, Offset: 999}},
+		{"mid_utf8_rune", TextSelectionBoundary{NodeID: a1.id, Offset: 7}, TextSelectionBoundary{NodeID: a1.id, Offset: len("Hello 世界")}},
+		{"cross_scope_endpoint", TextSelectionBoundary{NodeID: a1.id, Offset: 0}, TextSelectionBoundary{NodeID: b1.id, Offset: 3}},
+	} {
+		errBefore := len(hc.Errors())
+		hc.Run(func(any) {
+			cx.SetReadOnlyTextSelection(scopeA.id, tc.anc, tc.foc)
+		})
+		hc.Settle()
+		errs := hc.Errors()
+		if len(errs) <= errBefore || !errors.Is(errs[len(errs)-1], ErrInvalidInput) {
+			t.Fatalf("invalid case %s did not report ErrInvalidInput: errs=%v", tc.name, errs)
+		}
+		if cur, okCur := cx.TextSelectionSnapshot(); !okCur || cur.PlainText != "Hello 世界\nSec" {
+			t.Fatalf("invalid case %s corrupted existing selection: %+v ok=%v", tc.name, cur, okCur)
+		}
+	}
+
+	// Standalone Text.Selectable() supports full programmatic Cx/Ref lifecycle.
+	hc.Run(func(any) {
+		soloRef.SelectAllText(cx)
+	})
+	hc.Settle()
+	if got := soloRef.SelectedText(cx); got != "Standalone selectable" {
+		t.Fatalf("standalone Ref.SelectAllText got %q", got)
+	}
+	hc.Run(func(any) {
+		soloRef.SetReadOnlyTextSelection(cx,
+			TextSelectionBoundary{NodeID: solo.id, Offset: 0},
+			TextSelectionBoundary{NodeID: solo.id, Offset: 10},
+		)
+	})
+	hc.Settle()
+	if got := cx.SelectedText(solo.id); got != "Standalone" {
+		t.Fatalf("standalone SetReadOnlyTextSelection got %q", got)
+	}
+	hc.Run(func(any) {
+		soloRef.ClearTextSelection(cx)
+	})
+	hc.Settle()
+	if _, ok := cx.TextSelectionSnapshot(); ok {
+		t.Fatal("standalone Ref.ClearTextSelection failed to clear")
+	}
+
+	// Phase guard: calling write API during render phase is rejected.
+	checkRenderPhaseGuard = true
+	rerenderTick.Set(1)
+	hc.Frame()
+	checkRenderPhaseGuard = false
+	if !phaseGuardPanicked && len(hc.Errors()) == 0 {
+		t.Fatal("expected phase guard to reject Cx.ClearTextSelection during render phase")
+	}
+}
+
+// T13: D3612 inline cap slow-path boundaries (participants 32 vs 33, segments 16 vs 17, cross-frame reuse),
+// and >=8 nested BiDi levels producing >=9 visual fragments for AppendRangeExtents growth.
+func TestReadOnlySelectionInlineCapSlowPathsAndBiDiExtents(t *testing.T) {
+	// 1. Participants cap=32 vs 33 & segments cap=16 vs 17 & cross-frame reuse without leakage.
+	countSig := NewState(32)
+	hc := newROSelHC(Func(func(cx *Cx) Element {
+		n := countSig.Get(cx)
+		items := make([]Element, n)
+		for i := range n {
+			items[i] = Text(fmt.Sprintf("P%02d", i)).ID(fmt.Sprintf("p_%02d", i)).Style(NewStyle().Height(14).Build())
+		}
+		return SelectionScope(Column(items...).ID("cap_scope"))
+	}), 240, 600, 1, true)
+	defer hc.Close()
+
+	// Exactly 32 participants (hits cap=32 boundary) and 16 segments (hits cap=16 boundary).
+	capScope := roLookupNode(t, hc, "cap_scope")
+	p00 := roLookupNode(t, hc, "p_00")
+	p15 := roLookupNode(t, hc, "p_15")
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(capScope.id,
+			TextSelectionBoundary{NodeID: p00.id, Offset: 0},
+			TextSelectionBoundary{NodeID: p15.id, Offset: 3},
+		)
+	})
+	hc.Settle()
+	if snap16, ok := roSemTree(hc).TextSelection(); !ok || len(snap16.Segments) != 16 {
+		t.Fatalf("16-segment boundary failed: len=%d ok=%v", len(snap16.Segments), ok)
+	}
+
+	// Grow to 33 participants (hits appendSelectionParticipant heap fallback > 32)
+	// and select 17 segments (hits appendResolvedSegment heap fallback > 16), then all 33.
+	countSig.Set(33)
+	hc.Settle()
+	p00 = roLookupNode(t, hc, "p_00")
+	p16 := roLookupNode(t, hc, "p_16")
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(capScope.id,
+			TextSelectionBoundary{NodeID: p00.id, Offset: 0},
+			TextSelectionBoundary{NodeID: p16.id, Offset: 3},
+		)
+	})
+	hc.Settle()
+	if snap17, ok := roSemTree(hc).TextSelection(); !ok || len(snap17.Segments) != 17 {
+		t.Fatalf("17-segment slow path failed: len=%d ok=%v", len(snap17.Segments), ok)
+	}
+
+	// Select all 33 participants.
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SelectAllText(capScope.id)
+	})
+	hc.Settle()
+	if snap33, ok := roSemTree(hc).TextSelection(); !ok || len(snap33.Segments) != 33 || snap33.Segments[32].Text != "P32" {
+		t.Fatalf("33-participant slow path failed: len=%d ok=%v", len(snap33.Segments), ok)
+	}
+
+	// Cross-frame reuse: shrink to 2 segments then expand back to 17 with 0 stale segments.
+	p01 := roLookupNode(t, hc, "p_01")
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(capScope.id,
+			TextSelectionBoundary{NodeID: p00.id, Offset: 0},
+			TextSelectionBoundary{NodeID: p01.id, Offset: 3},
+		)
+	})
+	hc.Settle()
+	if snap2, ok := roSemTree(hc).TextSelection(); !ok || len(snap2.Segments) != 2 {
+		t.Fatalf("cross-frame shrink to 2 failed: len=%d ok=%v", len(snap2.Segments), ok)
+	}
+	hc.Run(func(any) {
+		(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(capScope.id,
+			TextSelectionBoundary{NodeID: p00.id, Offset: 0},
+			TextSelectionBoundary{NodeID: p16.id, Offset: 3},
+		)
+	})
+	hc.Settle()
+	if snap17Again, ok := roSemTree(hc).TextSelection(); !ok || len(snap17Again.Segments) != 17 {
+		t.Fatalf("cross-frame re-expand to 17 failed: len=%d ok=%v", len(snap17Again.Segments), ok)
+	}
+
+	// 2. >=8 nested BiDi embeddings producing >=9 disjoint visual fragments on one line (AppendRangeExtents > [8]text.Extent).
+	// Selecting the logical prefix [0..endOf(M)] through 5 nested (RLI, LRI) pairs yields 11 disjoint visual runs.
+	const (
+		rli = "\u2067"
+		lri = "\u2066"
+		pdi = "\u2069"
+	)
+	rtlPre := []string{"ب", "ث", "ح", "د", "ر"}
+	rtlSuf := []string{"ت", "ج", "خ", "ذ", "ز"}
+	ltrPre := []string{"A", "B", "C", "D", "E"}
+	ltrSuf := []string{"v", "w", "x", "y", "z"}
+	inner := "M"
+	for i := 4; i >= 0; i-- {
+		inner = lri + ltrPre[i] + " " + inner + " " + ltrSuf[i] + pdi
+		inner = rli + rtlPre[i] + " " + inner + " " + rtlSuf[i] + pdi
+	}
+	bidi := "S " + inner + " e"
+	hcBiDi := newROSelHC(
+		SelectionScope(Column(
+			Text(bidi).ID("bidi_txt").Style(NewStyle().Width(800).Build()),
+		).ID("bidi_scope")),
+		840, 120, 1, true,
+	)
+	defer hcBiDi.Close()
+	bidiNode := roLookupNode(t, hcBiDi, "bidi_txt")
+	bidiScope := roLookupNode(t, hcBiDi, "bidi_scope")
+	startIdx := 0
+	endIdx := strings.Index(bidi, "M") + 1
+	hcBiDi.Run(func(any) {
+		(&Cx{app: hcBiDi.win.app, win: hcBiDi.win}).SetReadOnlyTextSelection(bidiScope.id,
+			TextSelectionBoundary{NodeID: bidiNode.id, Offset: startIdx},
+			TextSelectionBoundary{NodeID: bidiNode.id, Offset: endIdx},
+		)
+	})
+	hcBiDi.Settle()
+	rects := textSelectionLineRectsInContentCoords(bidiNode, startIdx, endIdx, 1, nil)
+	if len(rects) < 9 {
+		t.Fatalf("expected >= 9 visual BiDi fragments to exercise AppendRangeExtents growth, got %d", len(rects))
+	}
+	for i, r := range rects {
+		if r.Width <= 0 || r.Height <= 0 || math.IsNaN(float64(r.X)) || math.IsNaN(float64(r.Width)) {
+			t.Fatalf("BiDi fragment %d has invalid geometry: %+v", i, r)
+		}
+	}
+}

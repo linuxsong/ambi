@@ -364,7 +364,11 @@ func (r *inputRouter) clearSessionCapture(sess *pointerSession, reason captureCl
 	sess.capture = pointerCapture{}
 	if capInfo.isReadOnlySelection() && r.win != nil {
 		if r.win.textSel.drag.ownedBy(sess.id, sess.typ, capInfo.gen) {
-			r.win.textSel.drag = readOnlySelectionDrag{}
+			stale := false
+			if reason == captureClearSelectionCleared {
+				stale = r.win.textSel.drag.stale
+			}
+			r.win.textSel.drag = readOnlySelectionDrag{stale: stale}
 		}
 	}
 	return capInfo, true
@@ -381,7 +385,7 @@ func (r *inputRouter) clearActiveReadOnlySelectionCapture() {
 		}
 	}
 	if r.win != nil && r.win.textSel.drag.active {
-		r.win.textSel.drag = readOnlySelectionDrag{}
+		r.win.textSel.drag = readOnlySelectionDrag{stale: r.win.textSel.drag.stale}
 		clearedAny = true
 	}
 	if clearedAny && r.win != nil {
@@ -1528,7 +1532,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	clickTarget := r.findClickTarget(chain)
 	var ro readOnlyDownProbe
 	if ev.Button == PointerButtonPrimary && !r.isContextMenuTrigger(ev) {
-		ro = r.probeReadOnlySelectionDown(chain, ev)
+		ro = r.probeReadOnlySelectionDown(chain)
 	}
 	clickKey := clickTarget
 	if ro.won {

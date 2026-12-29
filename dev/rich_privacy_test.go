@@ -139,3 +139,170 @@ func TestHeadlessScreenshotPrivateRichCoversAllModesAndOverhang(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlySelectionRedactedPixelsAndTransparentHostRing(t *testing.T) {
+	// 1. Mixed [Public A, Private P, Public B] under 0% / 50% / 100% selection of P:
+	//    - Public A/B highlights stay visible in ScreenshotRedacted.
+	//    - Private P highlight is removed and P's redacted black block stays pixel-identical
+	//      across 0%, 50%, and 100% selection (zero side channel).
+	renderWithPrivRatio := func(selectA bool, privPct int, selectB bool) []byte {
+		var scopeRef core.Ref
+		var trigger func(*core.Cx)
+		root := core.Div(
+			core.SelectionScope(
+				core.Column(
+					core.Text("PUBLIC-AAA").ID("pub_a").Style(core.NewStyle().Height(24).Build()),
+					core.Text("SECRET-123456").Private().ID("priv_p").Style(core.NewStyle().Height(24).Build()),
+					core.Text("PUBLIC-BBB").ID("pub_b").Style(core.NewStyle().Height(24).Build()),
+				).ID("mix_scope").Ref(&scopeRef),
+			),
+			core.Div(core.Text("Go")).ID("btn_go").Focusable(true).OnClick(func(cx *core.Cx) {
+				if trigger != nil {
+					trigger(cx)
+				}
+			}),
+		).Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Padding(8).Build())
+
+		h := dev.NewHeadless(root, dev.WithSize(260, 140), dev.WithManualClock(), dev.WithVerifyIncremental(true))
+		defer h.Close()
+
+		aInfo, _ := dev.Inspect(h, "pub_a")
+		pInfo, _ := dev.Inspect(h, "priv_p")
+		bInfo, _ := dev.Inspect(h, "pub_b")
+
+		if selectA || privPct > 0 || selectB {
+			trigger = func(cx *core.Cx) {
+				var anc, foc core.TextSelectionBoundary
+				switch {
+				case selectA && selectB:
+					anc = core.TextSelectionBoundary{NodeID: aInfo.NodeID, Offset: 0}
+					foc = core.TextSelectionBoundary{NodeID: bInfo.NodeID, Offset: len("PUBLIC-BBB")}
+				case privPct == 50:
+					anc = core.TextSelectionBoundary{NodeID: pInfo.NodeID, Offset: 0}
+					foc = core.TextSelectionBoundary{NodeID: pInfo.NodeID, Offset: 6}
+				case privPct == 100:
+					anc = core.TextSelectionBoundary{NodeID: pInfo.NodeID, Offset: 0}
+					foc = core.TextSelectionBoundary{NodeID: pInfo.NodeID, Offset: len("SECRET-123456")}
+				case selectA:
+					anc = core.TextSelectionBoundary{NodeID: aInfo.NodeID, Offset: 0}
+					foc = core.TextSelectionBoundary{NodeID: aInfo.NodeID, Offset: len("PUBLIC-AAA")}
+				}
+				scopeRef.SetReadOnlyTextSelection(cx, anc, foc)
+			}
+			if err := h.Click("btn_go"); err != nil {
+				t.Fatal(err)
+			}
+			h.Settle()
+		}
+		img, err := h.ScreenshotRedacted()
+		if err != nil {
+			t.Fatalf("ScreenshotRedacted failed: %v", err)
+		}
+		return decodePNG(t, img).Pix
+	}
+
+	pix0 := renderWithPrivRatio(false, 0, false)
+	pix50 := renderWithPrivRatio(false, 50, false)
+	pix100 := renderWithPrivRatio(false, 100, false)
+	if !bytes.Equal(pix0, pix50) || !bytes.Equal(pix0, pix100) {
+		t.Fatal("private text redacted pixels changed across 0%/50%/100% selection (side channel leak)")
+	}
+
+	pixPub := renderWithPrivRatio(true, 0, false)
+	if bytes.Equal(pix0, pixPub) {
+		t.Fatal("public A selection highlight must remain visible in ScreenshotRedacted")
+	}
+
+	pixAll := renderWithPrivRatio(true, 100, true)
+	if bytes.Equal(pixPub, pixAll) {
+		t.Fatal("public B selection highlight must remain visible in ScreenshotRedacted when spanning A+P+B")
+	}
+
+	// 2. Private transparent host focus ring must render in normal Screenshot
+	// and be completely masked (0 non-black/white leaked pixels) in ScreenshotRedacted.
+	var focusHost func(*core.Cx)
+	hPrivHost := dev.NewHeadless(
+		core.Column(
+			core.Div(
+				core.WithID("priv_func_host", core.SelectionScope(
+					core.Func(func(*core.Cx) core.Element {
+						return core.Column(
+							core.Text("SECRET-RING").Style(core.NewStyle().Width(140).Height(22).Build()),
+						)
+					}),
+				)),
+			).Private().Style(core.NewStyle().Padding(10).Height(50).Build()),
+			core.Div(core.Text("Trigger")).ID("btn_trig").Focusable(true).Style(core.NewStyle().MarginTop(20).Height(24).Build()).OnClick(func(cx *core.Cx) {
+				if focusHost != nil {
+					focusHost(cx)
+				}
+			}),
+		).Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Padding(10).Build()),
+		dev.WithSize(240, 140),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer hPrivHost.Close()
+
+	beforeRaw, err := hPrivHost.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot before focus: %v", err)
+	}
+	hostInfo, err := dev.Inspect(hPrivHost, "priv_func_host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	focusHost = func(cx *core.Cx) {
+		cx.Focus(hostInfo.NodeID)
+	}
+	if err := hPrivHost.Click("btn_trig"); err != nil {
+		t.Fatal(err)
+	}
+	hPrivHost.Settle()
+
+	rawRingImg, err := hPrivHost.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot(priv_func_host): %v", err)
+	}
+	if bytes.Equal(beforeRaw.Pix, rawRingImg.Pix) {
+		t.Fatal("focusing private transparent host produced no visual change in Screenshot")
+	}
+	rawRingPix := rawRingImg.Pix
+	hasFocusBlue := false
+	for y := 0; y < 68 && !hasFocusBlue; y++ {
+		for x := range 240 {
+			off := (y*240 + x) * 4
+			if int(rawRingPix[off+2])-int(rawRingPix[off]) > 40 {
+				hasFocusBlue = true
+				break
+			}
+		}
+	}
+	if !hasFocusBlue {
+		t.Fatal("expected visible focus ring around private transparent host in unredacted Screenshot")
+	}
+
+	ringImg, err := hPrivHost.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("ScreenshotRedacted(priv_func_host): %v", err)
+	}
+	ringPix := decodePNG(t, ringImg).Pix
+	hasBlackMask := false
+	for y := range 68 {
+		for x := range 240 {
+			off := (y*240 + x) * 4
+			r, g, b, a := ringPix[off], ringPix[off+1], ringPix[off+2], ringPix[off+3]
+			isWhite := r == 255 && g == 255 && b == 255 && a == 255
+			isBlack := r == 0 && g == 0 && b == 0 && a == 255
+			if isBlack {
+				hasBlackMask = true
+			}
+			if !isWhite && !isBlack {
+				t.Fatalf("private transparent host focus ring leaked pixel %v at (%d,%d)", ringPix[off:off+4], x, y)
+			}
+		}
+	}
+	if !hasBlackMask {
+		t.Fatal("expected opaque black redaction mask over private transparent host")
+	}
+}

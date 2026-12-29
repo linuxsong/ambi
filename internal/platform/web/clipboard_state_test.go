@@ -620,3 +620,26 @@ func TestClipboardStateAsyncWriteResultsAndHasText(t *testing.T) {
 		t.Fatal("beginTeardown did not clear writeHandler")
 	}
 }
+
+func TestWebClipboardSensitiveLocalState(t *testing.T) {
+	s := newWebClipboardState()
+	disp, err := s.prepareWrite(platform.ClipboardData{
+		Text:      "secret-token",
+		HasText:   true,
+		Sensitive: true,
+	}, true)
+	if err != nil || !disp.sendNow || !disp.snap.sensitive {
+		t.Fatalf("prepareWrite(Sensitive=true) = (disp=%+v, err=%v)", disp, err)
+	}
+	wr, ok := s.settleWriteResult(disp.gen, true, platform.ClipboardText, ClipErrNone)
+	if !ok || wr.result.Err != nil || wr.result.Formats != platform.ClipboardText {
+		t.Fatalf("settleWriteResult(Sensitive=true) = (wr=%+v, ok=%t)", wr, ok)
+	}
+	if !s.ownsClipboard() || s.confirmed == nil || !s.confirmed.sensitive {
+		t.Fatalf("confirmed local state did not preserve Sensitive=true: owns=%t confirmed=%+v", s.ownsClipboard(), s.confirmed)
+	}
+	out := s.confirmed.toClipboardData(platform.ClipboardText, nil)
+	if !out.Sensitive || !out.HasText || out.Text != "secret-token" {
+		t.Fatalf("toClipboardData = %+v, want Sensitive=true text=secret-token", out)
+	}
+}

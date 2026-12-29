@@ -496,6 +496,9 @@ func validateSurfaceConfig(cfg webgpu.SurfaceConfiguration) (dxgiFmt, dxgiUsage 
 	if cfg.AlphaMode != webgpu.AlphaModeAuto && cfg.AlphaMode != webgpu.AlphaModeOpaque {
 		return 0, 0, fmt.Errorf("d3d11native: unsupported surface alpha mode %d", cfg.AlphaMode)
 	}
+	if cfg.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
+		return 0, 0, fmt.Errorf("d3d11native: unsupported surface color space %v", cfg.ColorSpace)
+	}
 	if cfg.Usage&webgpu.TextureUsageRenderAttachment == 0 || (cfg.Usage&^allowedSurfaceUsage) != 0 {
 		return 0, 0, fmt.Errorf("d3d11native: invalid surface usage %#x", cfg.Usage)
 	}
@@ -544,8 +547,9 @@ func (d *Device) SurfaceCapabilities(h webgpu.Surface) webgpu.SurfaceCapabilitie
 		return webgpu.SurfaceCapabilities{}
 	}
 	return webgpu.SurfaceCapabilities{
-		Formats:    []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
-		AlphaModes: []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
+		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
+		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
+		ColorSpaces: []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB},
 	}
 }
 

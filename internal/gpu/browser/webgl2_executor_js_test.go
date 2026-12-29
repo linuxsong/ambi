@@ -409,6 +409,9 @@ func TestWebGL2ExecutorSurfaceLifecycleAndBoundaries(t *testing.T) {
 	if len(caps.Formats) != 1 || caps.Formats[0] != webgpu.TextureFormatRGBA8Unorm {
 		t.Fatalf("SurfaceCapabilities.Formats = %v, want [RGBA8Unorm]", caps.Formats)
 	}
+	if len(caps.ColorSpaces) != 1 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB {
+		t.Fatalf("SurfaceCapabilities.ColorSpaces = %v, want [srgb]", caps.ColorSpaces)
+	}
 
 	// Before ConfigureSurface: CurrentTexture and Present return SurfaceStatusError without poisoning Fault().
 	if tx, st := d.CurrentTexture(surf); tx != 0 || st != webgpu.SurfaceStatusError || d.Fault() != nil {

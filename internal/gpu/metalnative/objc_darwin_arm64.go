@@ -205,9 +205,14 @@ type mtlRuntime struct {
 	selBegin, selCurrentState, selSetDisableActions, selFlush             uintptr
 	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount          uintptr
 	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque         uintptr
+	selSetColorspace                                                      uintptr
 	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState uintptr
 	selNextDrawable, selTexture, selWidth, selHeight, selPixelFormat      uintptr
 	selPresentDrawable, selWaitUntilScheduled, selPresent                 uintptr
+	cgColorSpaceCreateWithName                                            func(name uintptr) uintptr
+	cgColorSpaceRelease                                                   func(cs uintptr)
+	cgColorSpaceSRGB                                                      uintptr
+	cgColorSpaceDisplayP3                                                 uintptr
 	hasCurrentState                                                       bool
 }
 
@@ -245,10 +250,25 @@ func initMetalRuntime() {
 		mtlErr = fmt.Errorf("gpu: load QuartzCore framework: %w", err)
 		return
 	}
+	libCG, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", flags)
+	if err != nil {
+		mtlErr = fmt.Errorf("gpu: load CoreGraphics framework: %w", err)
+		return
+	}
 	libSystem, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", flags)
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: load libSystem: %w", err)
 		return
+	}
+	var memcpyFn func(dst unsafe.Pointer, src uintptr, n uintptr) uintptr
+	purego.RegisterLibFunc(&memcpyFn, libSystem, "memcpy")
+	purego.RegisterLibFunc(&mtlRT.cgColorSpaceCreateWithName, libCG, "CGColorSpaceCreateWithName")
+	purego.RegisterLibFunc(&mtlRT.cgColorSpaceRelease, libCG, "CGColorSpaceRelease")
+	if sym, serr := purego.Dlsym(libCG, "kCGColorSpaceSRGB"); serr == nil && sym != 0 {
+		memcpyFn(unsafe.Pointer(&mtlRT.cgColorSpaceSRGB), sym, unsafe.Sizeof(mtlRT.cgColorSpaceSRGB))
+	}
+	if sym, serr := purego.Dlsym(libCG, "kCGColorSpaceDisplayP3"); serr == nil && sym != 0 {
+		memcpyFn(unsafe.Pointer(&mtlRT.cgColorSpaceDisplayP3), sym, unsafe.Sizeof(mtlRT.cgColorSpaceDisplayP3))
 	}
 	msgSendSym, err := purego.Dlsym(libObjc, "objc_msgSend")
 	if err != nil {
@@ -438,6 +458,7 @@ func initMetalRuntime() {
 		{&mtlRT.selSetDisplaySyncEnabled, "setDisplaySyncEnabled:"},
 		{&mtlRT.selSetFramebufferOnly, "setFramebufferOnly:"},
 		{&mtlRT.selSetOpaque, "setOpaque:"},
+		{&mtlRT.selSetColorspace, "setColorspace:"},
 		{&mtlRT.selPresentsWithTransaction, "presentsWithTransaction"},
 		{&mtlRT.selDelegate, "delegate"},
 		{&mtlRT.selWindow, "window"},

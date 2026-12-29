@@ -262,26 +262,85 @@ func TestProtocolDescriptorValidationAndSyncABI(t *testing.T) {
 		t.Fatalf("encodeSyncTwoU64 = (%d, %x)", n, twoH)
 	}
 
-	var cfgBuf [32]byte
+	var cfgBuf [syncSurfaceConfigSize]byte
 	n := encodeSyncConfigureSurface(&cfgBuf, 9, webgpu.SurfaceConfiguration{
-		Format:    webgpu.TextureFormatBGRA8Unorm,
-		AlphaMode: webgpu.AlphaModeOpaque,
-		Usage:     webgpu.TextureUsageRenderAttachment,
-		Width:     800,
-		Height:    600,
+		Format:     webgpu.TextureFormatBGRA8Unorm,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      800,
+		Height:     600,
+		ColorSpace: webgpu.SurfaceColorSpaceDisplayP3,
 	})
-	if n != 32 || binary.LittleEndian.Uint64(cfgBuf[0:8]) != 9 || binary.LittleEndian.Uint32(cfgBuf[24:28]) != 800 || binary.LittleEndian.Uint32(cfgBuf[28:32]) != 600 {
+	if n != 36 || binary.LittleEndian.Uint64(cfgBuf[0:8]) != 9 ||
+		binary.LittleEndian.Uint32(cfgBuf[24:28]) != 800 ||
+		binary.LittleEndian.Uint32(cfgBuf[28:32]) != 600 ||
+		binary.LittleEndian.Uint32(cfgBuf[32:36]) != uint32(webgpu.SurfaceColorSpaceDisplayP3) {
 		t.Fatalf("unexpected sync configure bytes: %x", cfgBuf[:n])
 	}
 
+	if err := decodeSyncConfigureResult(nil); err != nil {
+		t.Fatalf("decodeSyncConfigureResult(nil) = %v, want nil", err)
+	}
+	if err := decodeSyncConfigureResult([]byte{1, 0}); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("decodeSyncConfigureResult(short) = %v, want errShortSyncResponse", err)
+	}
+	var rejBuf [64]byte
+	binary.LittleEndian.PutUint32(rejBuf[0:4], syncSurfaceConfigRejected)
+	if err := decodeSyncConfigureResult(rejBuf[:4]); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+		t.Fatalf("decodeSyncConfigureResult(rejected empty) = %v", err)
+	}
+	msgLen := copy(rejBuf[4:], "unsupported p3")
+	if err := decodeSyncConfigureResult(rejBuf[:4+msgLen]); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+		t.Fatalf("decodeSyncConfigureResult(rejected msg) = %v", err)
+	}
+	binary.LittleEndian.PutUint32(rejBuf[0:4], syncSurfaceConfigRecoveryFailed)
+	if err := decodeSyncConfigureResult(rejBuf[:4]); !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("decodeSyncConfigureResult(recovery failed empty) = %v", err)
+	}
+	if err := decodeSyncConfigureResult(rejBuf[:4+msgLen]); !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("decodeSyncConfigureResult(recovery failed msg) = %v", err)
+	}
+	binary.LittleEndian.PutUint32(rejBuf[0:4], 99)
+	if err := decodeSyncConfigureResult(rejBuf[:4]); err == nil || errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("decodeSyncConfigureResult(99) = %v, want non-rejection error", err)
+	}
+	if err := decodeSyncConfigureResult(rejBuf[:4+msgLen]); err == nil || errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("decodeSyncConfigureResult(99 msg) = %v, want non-rejection error", err)
+	}
+
+	// Legacy 2-section response defaults ColorSpaces to [SRGB].
 	var capsRaw [16]byte
 	binary.LittleEndian.PutUint32(capsRaw[0:4], 1)
 	binary.LittleEndian.PutUint32(capsRaw[4:8], uint32(webgpu.TextureFormatBGRA8Unorm))
 	binary.LittleEndian.PutUint32(capsRaw[8:12], 1)
 	binary.LittleEndian.PutUint32(capsRaw[12:16], uint32(webgpu.AlphaModeOpaque))
 	caps, err := decodeSurfaceCapabilities(capsRaw[:])
-	if err != nil || len(caps.Formats) != 1 || caps.Formats[0] != webgpu.TextureFormatBGRA8Unorm || len(caps.AlphaModes) != 1 || caps.AlphaModes[0] != webgpu.AlphaModeOpaque {
-		t.Fatalf("decodeSurfaceCapabilities = (%+v, %v)", caps, err)
+	if err != nil || len(caps.Formats) != 1 || caps.Formats[0] != webgpu.TextureFormatBGRA8Unorm ||
+		len(caps.AlphaModes) != 1 || caps.AlphaModes[0] != webgpu.AlphaModeOpaque ||
+		len(caps.ColorSpaces) != 1 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB {
+		t.Fatalf("decodeSurfaceCapabilities(legacy) = (%+v, %v)", caps, err)
+	}
+	// 3-section response decodes ColorSpaces including DisplayP3.
+	var capsV2 [28]byte
+	copy(capsV2[0:16], capsRaw[:])
+	binary.LittleEndian.PutUint32(capsV2[16:20], 2)
+	binary.LittleEndian.PutUint32(capsV2[20:24], uint32(webgpu.SurfaceColorSpaceSRGB))
+	binary.LittleEndian.PutUint32(capsV2[24:28], uint32(webgpu.SurfaceColorSpaceDisplayP3))
+	caps2, err := decodeSurfaceCapabilities(capsV2[:])
+	if err != nil || len(caps2.ColorSpaces) != 2 || caps2.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 {
+		t.Fatalf("decodeSurfaceCapabilities(v2) = (%+v, %v)", caps2, err)
+	}
+	if _, err := decodeSurfaceCapabilities(capsV2[:18]); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("expected truncated colorSpace count error, got %v", err)
+	}
+	if _, err := decodeSurfaceCapabilities(capsV2[:24]); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("expected truncated colorSpace items error, got %v", err)
+	}
+	var overflowCS [20]byte
+	copy(overflowCS[0:16], capsRaw[:])
+	binary.LittleEndian.PutUint32(overflowCS[16:20], 0x40000000)
+	if _, err := decodeSurfaceCapabilities(overflowCS[:]); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("expected overflow colorSpace error, got %v", err)
 	}
 	if _, err := decodeSurfaceCapabilities(capsRaw[:3]); !errors.Is(err, errShortSyncResponse) {
 		t.Fatalf("expected short response error, got %v", err)

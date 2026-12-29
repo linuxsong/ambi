@@ -34,6 +34,8 @@ _Static_assert(SLOT(IDXGIAdapter1, GetDesc1) == 10, "IDXGIAdapter1.GetDesc1");
 _Static_assert(SLOT(IDXGIDevice, GetAdapter) == 7, "IDXGIDevice.GetAdapter");
 _Static_assert(SLOT(IDXGISwapChain, GetBuffer) == 9, "IDXGISwapChain.GetBuffer");
 _Static_assert(SLOT(IDXGISwapChain, ResizeBuffers) == 13, "IDXGISwapChain.ResizeBuffers");
+_Static_assert(SLOT(IDXGISwapChain, GetFrameStatistics) == 16, "IDXGISwapChain.GetFrameStatistics");
+_Static_assert(SLOT(IDXGISwapChain, GetLastPresentCount) == 17, "IDXGISwapChain.GetLastPresentCount");
 _Static_assert(SLOT(IDXGISwapChain1, Present1) == 22, "IDXGISwapChain1.Present1");
 _Static_assert(SLOT(IDXGISwapChain2, SetMaximumFrameLatency) == 31, "IDXGISwapChain2.SetMaximumFrameLatency");
 _Static_assert(SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject) == 33, "IDXGISwapChain2.GetFrameLatencyWaitableObject");
@@ -90,7 +92,7 @@ _Static_assert(SLOT(ID3D11DeviceContext4, Wait) == 148, "ID3D11DeviceContext4.Wa
 _Static_assert(SLOT(ID3D11Fence, GetCompletedValue) == 8, "ID3D11Fence.GetCompletedValue");
 _Static_assert(SLOT(ID3D11Fence, SetEventOnCompletion) == 9, "ID3D11Fence.SetEventOnCompletion");
 
-/* Compile-time struct layout assertions for all non-padding fields (22 structs). */
+/* Compile-time struct layout assertions for all non-padding fields (23 structs). */
 #define CHECK_FIELD(S, F, Off) _Static_assert(offsetof(S, F) == (Off), #S "." #F)
 
 _Static_assert(sizeof(LUID) == 8, "LUID size");
@@ -277,6 +279,13 @@ CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pDirtyRects, 8);
 CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pScrollRect, 16);
 CHECK_FIELD(DXGI_PRESENT_PARAMETERS, pScrollOffset, 24);
 
+_Static_assert(sizeof(DXGI_FRAME_STATISTICS) == 32, "DXGI_FRAME_STATISTICS size");
+CHECK_FIELD(DXGI_FRAME_STATISTICS, PresentCount, 0);
+CHECK_FIELD(DXGI_FRAME_STATISTICS, PresentRefreshCount, 4);
+CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncRefreshCount, 8);
+CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncQPCTime, 16);
+CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncGPUTime, 24);
+
 /* Critical SDK constants. */
 _Static_assert(D3D11_CREATE_DEVICE_BGRA_SUPPORT == 0x20, "D3D11_CREATE_DEVICE_BGRA_SUPPORT");
 _Static_assert(D3D11_FEATURE_D3D11_OPTIONS == 5, "D3D11_FEATURE_D3D11_OPTIONS");
@@ -287,6 +296,7 @@ _Static_assert(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0x40, "DXGI
 _Static_assert(DXGI_MWA_NO_ALT_ENTER == 0x2, "DXGI_MWA_NO_ALT_ENTER");
 _Static_assert(DXGI_PRESENT_TEST == 0x1, "DXGI_PRESENT_TEST");
 _Static_assert(DXGI_STATUS_OCCLUDED == 0x087A0001, "DXGI_STATUS_OCCLUDED");
+_Static_assert((uint32_t)DXGI_ERROR_FRAME_STATISTICS_DISJOINT == 0x887A000Bu, "DXGI_ERROR_FRAME_STATISTICS_DISJOINT");
 
 /* Compile-time function pointer signature checks for whitelisted COM methods and DLL exports. */
 #define CHECK_VTBL_SIG(Iface, Method, ExpectedFnType) \
@@ -314,6 +324,8 @@ CHECK_VTBL_SIG(IDXGIAdapter1, GetDesc1, HRESULT (STDMETHODCALLTYPE *)(IDXGIAdapt
 CHECK_VTBL_SIG(IDXGIDevice, GetAdapter, HRESULT (STDMETHODCALLTYPE *)(IDXGIDevice*, IDXGIAdapter**));
 CHECK_VTBL_SIG(IDXGISwapChain, GetBuffer, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, UINT, REFIID, void**));
 CHECK_VTBL_SIG(IDXGISwapChain, ResizeBuffers, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT));
+CHECK_VTBL_SIG(IDXGISwapChain, GetFrameStatistics, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, DXGI_FRAME_STATISTICS*));
+CHECK_VTBL_SIG(IDXGISwapChain, GetLastPresentCount, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain*, UINT*));
 CHECK_VTBL_SIG(IDXGISwapChain1, Present1, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*));
 CHECK_VTBL_SIG(IDXGISwapChain2, SetMaximumFrameLatency, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain2*, UINT));
 CHECK_VTBL_SIG(IDXGISwapChain2, GetFrameLatencyWaitableObject, HANDLE (STDMETHODCALLTYPE *)(IDXGISwapChain2*));
@@ -400,6 +412,8 @@ int main(void) {
 	printf("    \"IDXGIDevice.GetAdapter\": %zu,\n", SLOT(IDXGIDevice, GetAdapter));
 	printf("    \"IDXGISwapChain.GetBuffer\": %zu,\n", SLOT(IDXGISwapChain, GetBuffer));
 	printf("    \"IDXGISwapChain.ResizeBuffers\": %zu,\n", SLOT(IDXGISwapChain, ResizeBuffers));
+	printf("    \"IDXGISwapChain.GetFrameStatistics\": %zu,\n", SLOT(IDXGISwapChain, GetFrameStatistics));
+	printf("    \"IDXGISwapChain.GetLastPresentCount\": %zu,\n", SLOT(IDXGISwapChain, GetLastPresentCount));
 	printf("    \"IDXGISwapChain1.Present1\": %zu,\n", SLOT(IDXGISwapChain1, Present1));
 	printf("    \"IDXGISwapChain2.SetMaximumFrameLatency\": %zu,\n", SLOT(IDXGISwapChain2, SetMaximumFrameLatency));
 	printf("    \"IDXGISwapChain2.GetFrameLatencyWaitableObject\": %zu,\n", SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject));
@@ -561,12 +575,19 @@ int main(void) {
 		offsetof(DXGI_SWAP_CHAIN_DESC1, BufferCount), offsetof(DXGI_SWAP_CHAIN_DESC1, Scaling),
 		offsetof(DXGI_SWAP_CHAIN_DESC1, SwapEffect), offsetof(DXGI_SWAP_CHAIN_DESC1, AlphaMode),
 		offsetof(DXGI_SWAP_CHAIN_DESC1, Flags));
-	printf("    \"DXGI_PRESENT_PARAMETERS\": {\"size\": %zu, \"offsets\": {\"DirtyRectsCount\": %zu, \"pDirtyRects\": %zu, \"pScrollRect\": %zu, \"pScrollOffset\": %zu}}\n",
+	printf("    \"DXGI_PRESENT_PARAMETERS\": {\"size\": %zu, \"offsets\": {\"DirtyRectsCount\": %zu, \"pDirtyRects\": %zu, \"pScrollRect\": %zu, \"pScrollOffset\": %zu}},\n",
 		sizeof(DXGI_PRESENT_PARAMETERS),
 		offsetof(DXGI_PRESENT_PARAMETERS, DirtyRectsCount),
 		offsetof(DXGI_PRESENT_PARAMETERS, pDirtyRects),
 		offsetof(DXGI_PRESENT_PARAMETERS, pScrollRect),
 		offsetof(DXGI_PRESENT_PARAMETERS, pScrollOffset));
+	printf("    \"DXGI_FRAME_STATISTICS\": {\"size\": %zu, \"offsets\": {\"PresentCount\": %zu, \"PresentRefreshCount\": %zu, \"SyncRefreshCount\": %zu, \"SyncQPCTime\": %zu, \"SyncGPUTime\": %zu}}\n",
+		sizeof(DXGI_FRAME_STATISTICS),
+		offsetof(DXGI_FRAME_STATISTICS, PresentCount),
+		offsetof(DXGI_FRAME_STATISTICS, PresentRefreshCount),
+		offsetof(DXGI_FRAME_STATISTICS, SyncRefreshCount),
+		offsetof(DXGI_FRAME_STATISTICS, SyncQPCTime),
+		offsetof(DXGI_FRAME_STATISTICS, SyncGPUTime));
 	printf("  },\n");
 
 	printf("  \"iids\": {\n");
@@ -594,7 +615,8 @@ int main(void) {
 	printf("    \"DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT\": %u,\n", (unsigned)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
 	printf("    \"DXGI_MWA_NO_ALT_ENTER\": %u,\n", (unsigned)DXGI_MWA_NO_ALT_ENTER);
 	printf("    \"DXGI_PRESENT_TEST\": %u,\n", (unsigned)DXGI_PRESENT_TEST);
-	printf("    \"DXGI_STATUS_OCCLUDED\": %u\n", (unsigned)DXGI_STATUS_OCCLUDED);
+	printf("    \"DXGI_STATUS_OCCLUDED\": %u,\n", (unsigned)DXGI_STATUS_OCCLUDED);
+	printf("    \"DXGI_ERROR_FRAME_STATISTICS_DISJOINT\": %u\n", (unsigned)DXGI_ERROR_FRAME_STATISTICS_DISJOINT);
 	printf("  }\n");
 	printf("}\n");
 	return 0;

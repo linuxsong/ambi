@@ -71,6 +71,8 @@
     "IDXGIFactory6.EnumAdapterByGpuPreference": 29,
     "IDXGIObject.GetParent": 6,
     "IDXGISwapChain.GetBuffer": 9,
+    "IDXGISwapChain.GetFrameStatistics": 16,
+    "IDXGISwapChain.GetLastPresentCount": 17,
     "IDXGISwapChain.ResizeBuffers": 13,
     "IDXGISwapChain1.Present1": 22,
     "IDXGISwapChain2.GetFrameLatencyWaitableObject": 33,
@@ -290,6 +292,16 @@
         "VendorId": 256
       }
     },
+    "DXGI_FRAME_STATISTICS": {
+      "size": 32,
+      "offsets": {
+        "PresentCount": 0,
+        "PresentRefreshCount": 4,
+        "SyncGPUTime": 24,
+        "SyncQPCTime": 16,
+        "SyncRefreshCount": 8
+      }
+    },
     "DXGI_PRESENT_PARAMETERS": {
       "size": 32,
       "offsets": {
@@ -356,6 +368,7 @@
     "D3D11_SDK_VERSION": 7,
     "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768,
     "D3DCOMPILER_STRIP_FLAGS_MASK": 11,
+    "DXGI_ERROR_FRAME_STATISTICS_DISJOINT": 2289696779,
     "DXGI_MWA_NO_ALT_ENTER": 2,
     "DXGI_PRESENT_TEST": 1,
     "DXGI_STATUS_OCCLUDED": 142213121,

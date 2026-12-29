@@ -712,7 +712,7 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 		sPep := &overlayScratch{}
 		sPep.ensureMaps()
 		txPep := &presentRestartState{}
-		hcPep.win.pipeline.recoverPostLayoutPanic(nil, nil, phaseErrorPanic{nodeID: ebPepNode.id, err: errors.New("pep-live-eb")}, sPep, txPep)
+		hcPep.win.pipeline.recoverPostLayoutPanic(nil, nil, nil, phaseErrorPanic{nodeID: ebPepNode.id, err: errors.New("pep-live-eb")}, sPep, txPep)
 		hcPep.Frame()
 		if pepCaught == nil || !strings.Contains(pepCaught.Error(), "pep-live-eb") {
 			t.Fatalf("expected recoverPostLayoutPanic to resolve live pep.nodeID inclusive onto pep-eb, got %v", pepCaught)

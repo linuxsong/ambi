@@ -690,7 +690,11 @@ func (p *framePipeline) handleSingleContainerPhaseAPanic(
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	p.recoverPostLayoutPanic(vsNode.parentPtr, nil, caught, s, st)
+	var seedSnap *phase3bSeedSnap
+	if p.postLayoutScratch.domainHandlesReady {
+		seedSnap = clonePhase3bSeedSnap(p.postLayoutScratch.domainHandles)
+	}
+	p.recoverPostLayoutPanic(vsNode.parentPtr, nil, seedSnap, caught, s, st)
 	pass.needMainRestart = true
 }
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 )
 
@@ -220,6 +221,96 @@ func (u *domainHandleUndoLog) undoDeleteOvPendingScrollCtrlIfMatch(k *ScrollCont
 		return
 	}
 	undoDeleteMapEntryIfMatch(&u.ovPendingScroll, u.dm.ovPendingScroll, k, id)
+}
+
+type domainHandleUndoMark struct {
+	gks             int
+	frameGKs        int
+	refs            int
+	ovPendingRefs   int
+	overflows       int
+	texts           int
+	scrollCtrls     int
+	ovPendingScroll int
+}
+
+type phase3bSeedSnap struct {
+	frameGKs      map[GlobalKey]NodeID
+	frameRefs     map[*Ref]NodeID
+	frameOverflow map[*OverflowState]NodeID
+	frameText     map[*TextFieldState]NodeID
+	frameScroll   map[*ScrollController]NodeID
+}
+
+func clonePhase3bSeedSnap(dm domainHandleMaps) *phase3bSeedSnap {
+	return &phase3bSeedSnap{
+		frameGKs:      maps.Clone(dm.frameGKs),
+		frameRefs:     maps.Clone(dm.frameRefs),
+		frameOverflow: maps.Clone(dm.frameOverflow),
+		frameText:     maps.Clone(dm.frameText),
+		frameScroll:   maps.Clone(dm.frameScroll),
+	}
+}
+
+func (s *phase3bSeedSnap) asDomainMaps() domainHandleMaps {
+	if s == nil {
+		return domainHandleMaps{}
+	}
+	return domainHandleMaps{
+		frameGKs:      s.frameGKs,
+		frameRefs:     s.frameRefs,
+		frameOverflow: s.frameOverflow,
+		frameText:     s.frameText,
+		frameScroll:   s.frameScroll,
+	}
+}
+
+func (u *domainHandleUndoLog) mark() domainHandleUndoMark {
+	if u == nil {
+		return domainHandleUndoMark{}
+	}
+	return domainHandleUndoMark{
+		gks:             len(u.gks),
+		frameGKs:        len(u.frameGKs),
+		refs:            len(u.refs),
+		ovPendingRefs:   len(u.ovPendingRefs),
+		overflows:       len(u.overflows),
+		texts:           len(u.texts),
+		scrollCtrls:     len(u.scrollCtrls),
+		ovPendingScroll: len(u.ovPendingScroll),
+	}
+}
+
+func replayMapUndoSliceTo[K comparable](log *[]mapUndoEntry[K], target map[K]NodeID, mark int) {
+	s := *log
+	if mark < 0 {
+		mark = 0
+	}
+	if mark >= len(s) {
+		return
+	}
+	for i := len(s) - 1; i >= mark; i-- {
+		e := s[i]
+		restoreNodeIDMap(target, e.key, e.prev, e.existed)
+	}
+	clear(s[mark:])
+	*log = s[:mark]
+}
+
+func (u *domainHandleUndoLog) replayTo(t *treeStore, m domainHandleUndoMark) {
+	if u == nil {
+		return
+	}
+	if t != nil {
+		replayMapUndoSliceTo(&u.gks, t.globalKeys, m.gks)
+	}
+	replayMapUndoSliceTo(&u.frameGKs, u.dm.frameGKs, m.frameGKs)
+	replayMapUndoSliceTo(&u.refs, u.dm.frameRefs, m.refs)
+	replayMapUndoSliceTo(&u.ovPendingRefs, u.dm.ovPendingRefs, m.ovPendingRefs)
+	replayMapUndoSliceTo(&u.overflows, u.dm.frameOverflow, m.overflows)
+	replayMapUndoSliceTo(&u.texts, u.dm.frameText, m.texts)
+	replayMapUndoSliceTo(&u.scrollCtrls, u.dm.frameScroll, m.scrollCtrls)
+	replayMapUndoSliceTo(&u.ovPendingScroll, u.dm.ovPendingScroll, m.ovPendingScroll)
 }
 
 func (u *domainHandleUndoLog) replay(t *treeStore) {
@@ -921,6 +1012,7 @@ func (p *framePipeline) auditContainerReadOnlyAndCommit(
 	}
 
 	failingNode := host
+	lastGoodMark := sc.handleUndo.mark()
 	var caught any
 	func() {
 		defer func() {
@@ -929,23 +1021,28 @@ func (p *framePipeline) auditContainerReadOnlyAndCommit(
 			}
 		}()
 		for i := range vc.mountedRows {
+			lastGoodMark = sc.handleUndo.mark()
 			rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-			p.auditSubtreeHandlesReadOnly(dm, rowNode, penetrateNestedVirtual, &sc.handleUndo, incAudit, &failingNode)
+			p.auditSubtreeHandlesReadOnly(dm, rowNode, penetrateNestedVirtual, &sc.handleUndo, incAudit, &failingNode, &lastGoodMark)
 		}
 	}()
 	if caught != nil {
-		sc.handleUndo.replay(p.tree)
-		sc.handleUndo.clear()
 		if isUncatchablePanic(caught) {
+			sc.handleUndo.replay(p.tree)
+			sc.handleUndo.clear()
 			panic(caught)
 		}
+		sc.handleUndo.replayTo(p.tree, lastGoodMark)
+		seedSnap := clonePhase3bSeedSnap(dm)
+		sc.handleUndo.replay(p.tree)
+		sc.handleUndo.clear()
 		// Type B: handle conflict on failingNode uses exclusive failingNode.parentPtr
 		// and NEVER rolls back the clean container host.
 		var start *RenderNode
 		if failingNode != nil {
 			start = failingNode.parentPtr
 		}
-		p.recoverPostLayoutPanic(start, nil, caught, s, st)
+		p.recoverPostLayoutPanic(start, nil, seedSnap, caught, s, st)
 		pass.needMainRestart = true
 		return true
 	}
@@ -960,10 +1057,12 @@ func (p *framePipeline) auditSubtreeHandlesReadOnly(
 	u *domainHandleUndoLog,
 	incAudit *vsIncrementalAuditCtx,
 	failingNode **RenderNode,
+	lastGoodMark *domainHandleUndoMark,
 ) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	*lastGoodMark = u.mark()
 	*failingNode = n
 	p.checkAndRecordNodeHandlesInDomain(dm, n, u, incAudit)
 	if n.isOverlayHost() {
@@ -979,7 +1078,7 @@ func (p *framePipeline) auditSubtreeHandlesReadOnly(
 			incAudit.host = n
 		}
 		for _, ch := range n.children {
-			p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode)
+			p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode, lastGoodMark)
 		}
 		if incAudit != nil {
 			incAudit.host = prevHost
@@ -987,6 +1086,6 @@ func (p *framePipeline) auditSubtreeHandlesReadOnly(
 		return
 	}
 	for _, ch := range n.children {
-		p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode)
+		p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode, lastGoodMark)
 	}
 }

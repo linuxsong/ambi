@@ -1231,7 +1231,8 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 	if plan.node != nil {
 		start = plan.node.parentPtr
 	}
-	p.recoverPostLayoutPanic(start, extraPurged, caught, s, st)
+	seedSnap := clonePhase3bSeedSnap(dm)
+	p.recoverPostLayoutPanic(start, extraPurged, seedSnap, caught, s, st)
 }
 
 func collectVirtualScrollEscapePurgedMeta(
@@ -1436,6 +1437,7 @@ func (p *framePipeline) recordSubtreePostLayoutTombstones(
 func (p *framePipeline) recoverPostLayoutPanic(
 	start *RenderNode,
 	extraPurged *purgedFaultMeta,
+	seedSnap *phase3bSeedSnap,
 	caught any,
 	s *overlayScratch,
 	tx *presentRestartState,
@@ -1449,5 +1451,5 @@ func (p *framePipeline) recoverPostLayoutPanic(
 	} else {
 		err = recoveredToError(caught)
 	}
-	p.recoverBoundaryCascadeTx(start, err, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), s, tx, extraPurged)
+	p.recoverBoundaryCascadeTxWithSeed(start, err, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), s, tx, extraPurged, seedSnap)
 }

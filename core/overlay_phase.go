@@ -2871,6 +2871,10 @@ func overlayInheritedCtxWithFallback(ov *overlayCold, baseTheme *Theme, baseDir 
 }
 
 func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection, s *overlayScratch, tx *presentRestartState, extraPurged *purgedFaultMeta) {
+	p.recoverBoundaryCascadeTxWithSeed(start, err, baseTheme, baseDir, s, tx, extraPurged, nil)
+}
+
+func (p *framePipeline) recoverBoundaryCascadeTxWithSeed(start *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection, s *overlayScratch, tx *presentRestartState, extraPurged *purgedFaultMeta, seedSnap *phase3bSeedSnap) {
 	curNode := start
 	curErr := err
 	for {
@@ -2882,7 +2886,7 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMainOnly, s, tx, extraPurged); fbErr != nil {
+		if fbErr := p.recoverBoundaryTxWithSeed(bn, routedErr, baseTheme, baseDir, seedMainOnly, s, tx, extraPurged, seedSnap); fbErr != nil {
 			extraPurged = nil
 			curNode = bn.parentPtr
 			curErr = fbErr

@@ -122,6 +122,20 @@ func (p *framePipeline) recoverBoundaryTx(
 	tx *presentRestartState,
 	extraPurged *purgedFaultMeta,
 ) error {
+	return p.recoverBoundaryTxWithSeed(bn, err, baseTheme, baseDir, seedMode, s, tx, extraPurged, nil)
+}
+
+func (p *framePipeline) recoverBoundaryTxWithSeed(
+	bn *RenderNode,
+	err error,
+	baseTheme *Theme,
+	baseDir LayoutDirection,
+	seedMode boundarySeedMode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	extraPurged *purgedFaultMeta,
+	seedSnap *phase3bSeedSnap,
+) error {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
@@ -148,6 +162,9 @@ func (p *framePipeline) recoverBoundaryTx(
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
 		p.purgeSubtreeFromOverlayMaps(bn.children, s)
+	}
+	if seedSnap != nil {
+		purgeSubtreeFromDomainMaps(bn.children, seedSnap.asDomainMaps(), nil)
 	}
 	p.stageSubtreeUnmount(bn.children)
 	bn.children = nil
@@ -177,7 +194,11 @@ func (p *framePipeline) recoverBoundaryTx(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	p.seedBoundaryMaps(st, seedMode, s, tx)
+	if seedSnap != nil {
+		p.seedBoundaryMapsFromPhase3bSnap(st, tx, seedSnap)
+	} else {
+		p.seedBoundaryMaps(st, seedMode, s, tx)
+	}
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
@@ -199,6 +220,9 @@ func (p *framePipeline) recoverBoundaryTx(
 		if s != nil {
 			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
 			syncOverlayScratchScrollControllersAfterRecovery(p.tree, bn, st, s)
+		}
+		if seedSnap != nil {
+			syncPhase3bSeedSnapAfterRecovery(p.tree, st, seedSnap)
 		}
 		tx.importPhase1FaultTracking(st)
 		if tx != nil {
@@ -274,6 +298,86 @@ func syncOverlayScratchScrollControllersAfterRecovery(t *treeStore, bn *RenderNo
 			s.ovPendingScrollControllers[c] = id
 		}
 	}
+}
+
+func (p *framePipeline) seedBoundaryMapsFromPhase3bSnap(st *phase1State, tx *presentRestartState, snap *phase3bSeedSnap) {
+	t := p.tree
+	for gk, id := range snap.frameGKs {
+		if id == 0 || t.arena.resolve(id) != nil {
+			st.seenGlobalKeys[gk] = id
+		}
+	}
+	for r, id := range snap.frameRefs {
+		if t.arena.resolve(id) != nil {
+			st.recordSeenRef(r, id)
+		}
+	}
+	for os, id := range snap.frameOverflow {
+		if t.arena.resolve(id) != nil {
+			st.recordSeenOverflowState(os, id)
+		}
+	}
+	for ts, id := range snap.frameText {
+		if t.arena.resolve(id) != nil {
+			st.recordSeenTextState(ts, id)
+		}
+	}
+	for c, id := range snap.frameScroll {
+		if t.arena.resolve(id) != nil {
+			st.recordSeenScrollController(c, id)
+		}
+	}
+	if tx != nil {
+		for gk := range tx.tombstoneGKs {
+			st.seenGlobalKeys[gk] = 0
+		}
+	}
+}
+
+func syncSeedSnapMap[K comparable](t *treeStore, dst *map[K]NodeID, seen map[K]NodeID, active map[NodeID]struct{}) {
+	for k, id := range seen {
+		if t.arena.resolve(id) == nil {
+			if *dst != nil {
+				delete(*dst, k)
+			}
+			continue
+		}
+		if _, isActive := active[id]; !isActive {
+			continue
+		}
+		if *dst == nil {
+			*dst = make(map[K]NodeID, 4)
+		}
+		(*dst)[k] = id
+	}
+}
+
+func syncPhase3bSeedSnapAfterRecovery(t *treeStore, st *phase1State, snap *phase3bSeedSnap) {
+	for gk, id := range st.seenGlobalKeys {
+		if id == 0 {
+			if snap.frameGKs == nil {
+				snap.frameGKs = make(map[GlobalKey]NodeID, 4)
+			}
+			snap.frameGKs[gk] = 0
+			continue
+		}
+		if t.arena.resolve(id) == nil {
+			if snap.frameGKs != nil && snap.frameGKs[gk] == id {
+				delete(snap.frameGKs, gk)
+			}
+			continue
+		}
+		if _, isActive := st.activeNodes[id]; isActive {
+			if snap.frameGKs == nil {
+				snap.frameGKs = make(map[GlobalKey]NodeID, 4)
+			}
+			snap.frameGKs[gk] = id
+		}
+	}
+	syncSeedSnapMap(t, &snap.frameRefs, st.seenRefs, st.activeNodes)
+	syncSeedSnapMap(t, &snap.frameOverflow, st.seenOverflowStates, st.activeNodes)
+	syncSeedSnapMap(t, &snap.frameText, st.seenTextStates, st.activeNodes)
+	syncSeedSnapMap(t, &snap.frameScroll, st.seenScrollControllers, st.activeNodes)
 }
 
 func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {

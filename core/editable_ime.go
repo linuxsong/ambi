@@ -369,6 +369,63 @@ func (w *Window) isIMEComposingNode(id NodeID) bool {
 	return w.focus.nodeID == id && !w.hasPendingFocusLeaving(id)
 }
 
+type imeCompView struct {
+	active   bool
+	text     string
+	selStart int
+	selEnd   int
+	rev      uint64
+	clauses  []imeClause
+}
+
+func imeCaretAnchorView(state *TextFieldState, comp imeCompView) (int, text.Affinity) {
+	if state == nil {
+		return 0, text.AffinityStrong
+	}
+	if comp.active {
+		return state.sel.Range().Start + comp.selEnd, text.AffinityStrong
+	}
+	return state.sel.Focus, state.affinity
+}
+
+func (p *framePipeline) activeIMEView(n *RenderNode) imeCompView {
+	if p == nil || p.tree == nil || n == nil {
+		return imeCompView{}
+	}
+	if p.verifyOnly {
+		v := &p.tree.verifyIME
+		if !v.active || v.nodeID != n.id || n.flags&flagHasFocus == 0 {
+			return imeCompView{}
+		}
+		if !canAcceptIME(p.tree, n) || n.cold.editable.state != v.statePtr {
+			return imeCompView{}
+		}
+		return imeCompView{
+			active:   true,
+			text:     v.text,
+			selStart: v.selStart,
+			selEnd:   v.selEnd,
+			rev:      v.rev,
+			clauses:  v.clauses,
+		}
+	}
+	if p.win == nil {
+		return imeCompView{}
+	}
+	comp := p.win.activeIMEForNode(p.tree, n)
+	if comp == nil {
+		return imeCompView{}
+	}
+	return imeCompView{
+		active:   true,
+		text:     comp.text,
+		selStart: comp.selStart,
+		selEnd:   comp.selEnd,
+		rev:      comp.rev,
+		clauses:  comp.clauses(),
+	}
+}
+
 func (w *Window) activeIMEForNode(t *treeStore, n *RenderNode) *imeComposition {
 	if w == nil || w.closed || t == nil || n == nil || !w.ime.comp.active {
 		return nil
@@ -1460,15 +1517,36 @@ func (w *Window) tryMainTreePreeditLayout(
 	scale float32,
 	rtl, multi bool,
 ) (imeQueryLayout, bool) {
-	// Commit 3 connects editableCold.preedit here.
-	_ = ec
-	_ = state
-	_ = comp
-	_ = wantKey
-	_ = scale
-	_ = rtl
-	_ = multi
-	return imeQueryLayout{}, false
+	pe := ec.preedit
+	if pe == nil || pe.baseRev != state.textRev || pe.baseSel != state.sel || pe.preeditRev != comp.rev || pe.layoutKey != wantKey {
+		return imeQueryLayout{}, false
+	}
+	if multi {
+		if pe.blocks == nil {
+			return imeQueryLayout{}, false
+		}
+		return imeQueryLayout{
+			doc:    pe.doc,
+			blocks: pe.blocks,
+			multi:  true,
+			scale:  scale,
+			rtl:    rtl,
+			comp:   comp,
+		}, true
+	}
+	if pe.para == nil {
+		return imeQueryLayout{}, false
+	}
+	return imeQueryLayout{
+		doc:      pe.doc,
+		para:     pe.para,
+		breakMap: pe.breakMap,
+		scrollX:  pe.committedScrollX,
+		multi:    false,
+		scale:    scale,
+		rtl:      rtl,
+		comp:     comp,
+	}, true
 }
 
 func (w *Window) buildQueryLayoutFromCache(
@@ -1568,6 +1646,30 @@ func (w *Window) fallbackMainTreeIMELayout(
 	scale float32,
 	rtl, multi bool,
 ) (imeQueryLayout, bool) {
+	if comp != nil && ec.preedit != nil {
+		if multi && ec.preedit.blocks != nil {
+			return imeQueryLayout{
+				doc:    ec.preedit.doc,
+				blocks: ec.preedit.blocks,
+				multi:  true,
+				scale:  scale,
+				rtl:    rtl,
+				comp:   comp,
+			}, true
+		}
+		if !multi && ec.preedit.para != nil {
+			return imeQueryLayout{
+				doc:      ec.preedit.doc,
+				para:     ec.preedit.para,
+				breakMap: ec.preedit.breakMap,
+				scrollX:  ec.preedit.committedScrollX,
+				multi:    false,
+				scale:    scale,
+				rtl:      rtl,
+				comp:     comp,
+			}, true
+		}
+	}
 	if multi {
 		if ec.blocks == nil {
 			return imeQueryLayout{}, false

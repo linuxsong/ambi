@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 // ScrollAxis selects which axes a ScrollView allows scrolling along.
@@ -1815,18 +1816,29 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 	sc := n.scrollCold()
 	scale := normalizeScale(p.tree.presentedScale)
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
+	comp := p.activeIMEView(n)
+	preeditActive := comp.active && ec.preedit != nil && ec.preedit.blocks != nil
 	var caretTop, caretBottom float32
-	if ec.state.text == "" {
+	if ec.state.text == "" && !preeditActive {
 		caretTop = 0
 		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft)
 	} else {
-		placedPx := editableWrapWidthPx(contentRect.Width, scale)
-		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+		var blocks *text.Blocks
+		var caretOff int
+		var caretAff text.Affinity
+		if preeditActive {
+			blocks = ec.preedit.blocks
+			caretOff, caretAff = imeCaretAnchorView(ec.state, comp)
+		} else {
+			placedPx := editableWrapWidthPx(contentRect.Width, scale)
+			rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+			blocks = ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+			caretOff, caretAff = ec.state.sel.Focus, ec.state.affinity
+		}
 		if blocks == nil {
 			return false
 		}
-		topPx, hPx := blocks.CaretLine(ec.state.sel.Focus, ec.state.affinity)
+		topPx, hPx := blocks.CaretLine(caretOff, caretAff)
 		caretTop = topPx / scale
 		caretBottom = (topPx + hPx) / scale
 	}

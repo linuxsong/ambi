@@ -712,6 +712,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if root == nil {
 			continue
 		}
+		p.resolveEditableInSubtree(root, st.scale)
 		p.processScrollCommandsForDomain(st, nil, 0)
 		needOverlay := st.forceOverlays ||
 			st.phase1Ran ||
@@ -745,6 +746,9 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				st.mainRecovered = false
 			}
 		}
+		if !needOverlay && len(p.tree.overlays) > 0 {
+			p.resolveEditableOverlays(st.scale)
+		}
 		p.processEditableCaretReveals(root, st)
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}
@@ -753,7 +757,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
-		p.resolveEditableFrames(root, st.scale)
 		if st.skipPaint {
 			p.render.visualStale = true
 			finalRoot := p.tree.rootNode()
@@ -943,6 +946,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				didLayout = true
 			}
 		}
+		p.resolveEditableOverlay(ovNode, ctx.scale)
 		p.processScrollCommandsForDomain(st, nil, ovNode.id)
 		if didLayout || ctx.vpChanged || ov.ovDirty&ovDirtySummary != 0 {
 			p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, false)
@@ -1429,6 +1433,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		return ovStepRejectedOrInactive
 	}
 
+	p.resolveEditableOverlay(ovNode, ctx.scale)
 	p.processScrollCommandsForDomain(tx, s, ovNode.id)
 	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, didLayout || ctx.vpChanged || needBuild || ctx.forceAll)
 	if ov.ovDirty&ovDirtyPaint != 0 || needBuild || !prevActive || didLayout {

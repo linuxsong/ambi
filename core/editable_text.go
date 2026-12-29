@@ -224,20 +224,53 @@ type editableLayoutKey struct {
 }
 
 type editableResolvedSig struct {
-	state          *TextFieldState
-	textRev        uint64
-	sel            TextSelection
-	aff            text.Affinity
-	activeFocus    bool
-	contentW       float32
-	contentH       float32
-	scale          float32
-	textAlign      Align
-	rtl            bool
-	hidden         bool
-	redacted       bool
-	multiLine      bool
-	hasPlaceholder bool
+	state           *TextFieldState
+	textRev         uint64
+	sel             TextSelection
+	aff             text.Affinity
+	activeFocus     bool
+	contentW        float32
+	contentH        float32
+	padBoxW         float32
+	padBoxH         float32
+	padV            float32
+	scale           float32
+	textAlign       Align
+	rtl             bool
+	hidden          bool
+	redacted        bool
+	multiLine       bool
+	hasPlaceholder  bool
+	preeditActive   bool
+	preeditRev      uint64
+	preeditSelStart int
+	preeditSelEnd   int
+}
+
+type editablePreeditLayout struct {
+	doc              string
+	baseRev          uint64
+	baseSel          TextSelection
+	preeditRev       uint64
+	layoutKey        editableLayoutKey
+	para             *text.Paragraph
+	breakMap         []lineBreakEntry
+	blocks           *text.Blocks
+	committedScrollX float32
+	frameScrollX     float32
+}
+
+func (pe *editablePreeditLayout) matches(state *TextFieldState, comp imeCompView, wantKey editableLayoutKey, multi bool) bool {
+	if pe == nil || state == nil || !comp.active {
+		return false
+	}
+	if pe.baseRev != state.textRev || pe.baseSel != state.sel || pe.preeditRev != comp.rev || pe.layoutKey != wantKey {
+		return false
+	}
+	if multi {
+		return pe.blocks != nil
+	}
+	return pe.para != nil
 }
 
 type editablePreferredX struct {
@@ -276,6 +309,7 @@ type editableCold struct {
 	placeholderKey  editableLayoutKey
 	placeholderText string
 	leaf            *editableLeaf
+	preedit         *editablePreeditLayout
 
 	// committedScrollX is published solely by commitEditableFrames (and reset
 	// symmetrically when swapping state in reconcileEditableText).
@@ -333,6 +367,7 @@ func (ec *editableCold) clearLayoutCache() {
 	ec.placeholderPara = nil
 	ec.blocks = nil
 	ec.breakMap = nil
+	ec.preedit = nil
 	ec.layoutTextRev = 0
 	ec.layoutKey = editableLayoutKey{}
 	ec.placeholderKey = editableLayoutKey{}
@@ -502,8 +537,8 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 	return ec.blocks
 }
 
-func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool) *text.Paragraph {
-	if fonts == nil || ec.state == nil || ec.state.text != "" || ec.spec.Placeholder == "" {
+func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl, preeditActive bool) *text.Paragraph {
+	if fonts == nil || ec.state == nil || ec.state.text != "" || preeditActive || ec.spec.Placeholder == "" {
 		ec.placeholderPara = nil
 		ec.placeholderText = ""
 		ec.placeholderKey = editableLayoutKey{}
@@ -823,24 +858,27 @@ func singleLineOriginX(line *text.Line, contentRect Rect, scale float32, textAli
 	return contentRect.X - extentMin - frameScrollX
 }
 
-func (p *framePipeline) resolveEditableFrames(root *RenderNode, scale float32) {
-	if !p.hasEditableNodes() {
+func (p *framePipeline) resolveEditableOverlay(ovNode *RenderNode, scale float32) {
+	if !p.hasEditableNodes() || ovNode == nil || ovNode.flags&flagDead != 0 {
+		return
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil || ov.state != overlayActive {
 		return
 	}
 	scale = normalizeScale(scale)
-	p.resolveEditableInSubtree(root, scale)
+	for _, ch := range ovNode.children {
+		p.resolveEditableInSubtree(ch, scale)
+	}
+}
+
+func (p *framePipeline) resolveEditableOverlays(scale float32) {
+	if !p.hasEditableNodes() || len(p.tree.overlays) == 0 {
+		return
+	}
+	scale = normalizeScale(scale)
 	for _, ovID := range p.tree.overlays {
-		ovNode := p.tree.arena.resolve(ovID)
-		if ovNode == nil || ovNode.flags&flagDead != 0 {
-			continue
-		}
-		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive {
-			continue
-		}
-		for _, ch := range ovNode.children {
-			p.resolveEditableInSubtree(ch, scale)
-		}
+		p.resolveEditableOverlay(p.tree.arena.resolve(ovID), scale)
 	}
 }
 
@@ -873,45 +911,84 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		ec.resolvedSig = editableResolvedSig{}
 		return
 	}
-	contentRect := editableContentRect(n)
+	scale = normalizeScale(scale)
+	padBox, contentRect, pad := editablePaddingAndContentRect(n)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	focused := n.flags&flagHasFocus != 0
 	activeFocus := focused && p.windowActive()
 	multi := ec.effectiveMultiLine()
-	hasPlaceholder := ec.state.text == "" && ec.spec.Placeholder != ""
+	comp := p.activeIMEView(n)
+	preeditActive := comp.active
+	hasPlaceholder := ec.state.text == "" && !preeditActive && ec.spec.Placeholder != ""
 	maxWidthPx := float32(0)
 	if multi {
 		maxWidthPx = editableWrapWidthPx(contentRect.Width, scale)
 	}
 	wantKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi)
 	sig := editableResolvedSig{
-		state:          ec.state,
-		textRev:        ec.state.textRev,
-		sel:            ec.state.sel,
-		aff:            ec.state.affinity,
-		activeFocus:    activeFocus,
-		contentW:       contentRect.Width,
-		contentH:       contentRect.Height,
-		scale:          scale,
-		textAlign:      ec.textAlign,
-		rtl:            rtl,
-		hidden:         hidden,
-		redacted:       ec.redacted,
-		multiLine:      multi,
-		hasPlaceholder: hasPlaceholder,
+		state:           ec.state,
+		textRev:         ec.state.textRev,
+		sel:             ec.state.sel,
+		aff:             ec.state.affinity,
+		activeFocus:     activeFocus,
+		contentW:        contentRect.Width,
+		contentH:        contentRect.Height,
+		padBoxW:         padBox.Width,
+		padBoxH:         padBox.Height,
+		padV:            pad[0] + pad[2],
+		scale:           scale,
+		textAlign:       ec.textAlign,
+		rtl:             rtl,
+		hidden:          hidden,
+		redacted:        ec.redacted,
+		multiLine:       multi,
+		hasPlaceholder:  hasPlaceholder,
+		preeditActive:   preeditActive,
+		preeditRev:      comp.rev,
+		preeditSelStart: comp.selStart,
+		preeditSelEnd:   comp.selEnd,
 	}
 	layoutFresh := ec.layoutTextRev == ec.state.textRev && ec.layoutKey == wantKey &&
 		((multi && ec.blocks != nil) || (!multi && ec.para != nil))
 	placeholderFresh := (!hasPlaceholder && ec.placeholderPara == nil) ||
 		(hasPlaceholder && ec.placeholderPara != nil && ec.placeholderText == ec.spec.Placeholder && ec.placeholderKey == wantKey)
-	if ec.resolved && ec.resolvedSig == sig && layoutFresh && placeholderFresh {
+	preeditFresh := (!preeditActive && ec.preedit == nil) ||
+		(preeditActive && ec.preedit.matches(ec.state, comp, wantKey, multi))
+	scrollFresh := !multi || n.flags&flagScrollable == 0 ||
+		(n.scrollCold() != nil && n.scrollCold().hasPrevMax && n.scrollCold().prevScale == scale)
+	if ec.resolved && ec.resolvedSig == sig && layoutFresh && placeholderFresh && preeditFresh && scrollFresh {
 		return
 	}
 	if multi {
 		ec.ensureMultiLineLayout(p.fonts, maxWidthPx, scale, rtl)
 		ec.frameScrollX = 0
+		if preeditActive {
+			p.resolveMultiLinePreedit(ec, comp, wantKey, maxWidthPx, scale, rtl)
+		} else {
+			ec.preedit = nil
+		}
+		if n.flags&flagScrollable != 0 {
+			p.syncPlacedEditableScrollMetrics(n, scale)
+		}
 	} else {
-		para := ec.ensureSingleLineLayout(p.fonts, scale, rtl)
+		p.resolveSingleLineEditable(ec, comp, wantKey, contentRect, scale, rtl, activeFocus, hidden)
+	}
+	ec.ensurePlaceholderLayout(p.fonts, maxWidthPx, scale, rtl, preeditActive)
+	ec.resolved = true
+	ec.resolvedSig = sig
+}
+
+func (p *framePipeline) resolveSingleLineEditable(
+	ec *editableCold,
+	comp imeCompView,
+	wantKey editableLayoutKey,
+	contentRect Rect,
+	scale float32,
+	rtl, activeFocus, hidden bool,
+) {
+	para := ec.ensureSingleLineLayout(p.fonts, scale, rtl)
+	if !comp.active {
+		ec.preedit = nil
 		if para != nil && len(para.Lines) > 0 {
 			projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
 			_, ec.frameScrollX = computeSingleLineScrollX(
@@ -929,10 +1006,100 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		} else {
 			ec.frameScrollX = 0
 		}
+		return
 	}
-	ec.ensurePlaceholderLayout(p.fonts, maxWidthPx, scale, rtl)
-	ec.resolved = true
-	ec.resolvedSig = sig
+	// Preserve committed frameScrollX untouched while computing preedit scroll independently.
+	ec.frameScrollX = ec.committedScrollX
+	pe := ec.preedit
+	if pe == nil {
+		pe = &editablePreeditLayout{committedScrollX: ec.committedScrollX}
+		ec.preedit = pe
+	}
+	if !pe.matches(ec.state, comp, wantKey, false) {
+		doc := composeIMEText(ec.state.text, ec.state.sel, comp.text)
+		proj, bm := projectSingleLine(doc)
+		st := ec.buildTextStyle(scale, rtl)
+		opt := text.LayoutOptions{
+			MaxWidth:            0,
+			Wrap:                false,
+			NoHangTrailingSpace: true,
+			LineHeight:          ec.lineHeightPx(scale),
+		}
+		pe.doc = doc
+		pe.baseRev = ec.state.textRev
+		pe.baseSel = ec.state.sel
+		pe.preeditRev = comp.rev
+		pe.layoutKey = wantKey
+		pe.para = p.fonts.Layout(proj, st, opt)
+		pe.breakMap = bm
+		pe.blocks = nil
+	}
+	if pe.para != nil && len(pe.para.Lines) > 0 {
+		caretOff := ec.state.sel.Range().Start + comp.selEnd
+		projFocus := origToProjOffset(caretOff, pe.breakMap)
+		_, pe.frameScrollX = computeSingleLineScrollX(
+			&pe.para.Lines[0],
+			projFocus,
+			text.AffinityStrong,
+			pe.committedScrollX,
+			contentRect,
+			scale,
+			ec.textAlign,
+			activeFocus,
+			hidden,
+			ec.redacted,
+		)
+	} else {
+		pe.frameScrollX = 0
+	}
+}
+
+func (p *framePipeline) resolveMultiLinePreedit(
+	ec *editableCold,
+	comp imeCompView,
+	wantKey editableLayoutKey,
+	maxWidthPx, scale float32,
+	rtl bool,
+) {
+	if p.fonts == nil {
+		return
+	}
+	doc := composeIMEText(ec.state.text, ec.state.sel, comp.text)
+	rng := ec.state.sel.Range()
+	pe := ec.preedit
+	if pe != nil && pe.baseRev == ec.state.textRev && pe.baseSel == ec.state.sel && pe.layoutKey == wantKey && pe.blocks != nil {
+		if pe.preeditRev == comp.rev {
+			return
+		}
+		oldPreeditLen := len(pe.doc) - (len(ec.state.text) - (rng.End - rng.Start))
+		if oldPreeditLen >= 0 && rng.Start+oldPreeditLen <= len(pe.doc) {
+			pe.blocks.Update(doc, nil, rng.Start, rng.Start+oldPreeditLen, rng.Start+len(comp.text))
+			pe.doc = doc
+			pe.preeditRev = comp.rev
+			return
+		}
+	}
+	var blocks *text.Blocks
+	if ec.blocks != nil && ec.layoutTextRev == ec.state.textRev && ec.layoutKey == wantKey {
+		blocks = ec.blocks.Clone()
+		blocks.Update(doc, nil, rng.Start, rng.End, rng.Start+len(comp.text))
+	} else {
+		st := ec.buildTextStyle(scale, rtl)
+		opt := text.LayoutOptions{
+			MaxWidth:   maxWidthPx,
+			Wrap:       true,
+			LineHeight: ec.lineHeightPx(scale),
+		}
+		blocks = p.fonts.NewBlocks(doc, nil, st, opt)
+	}
+	ec.preedit = &editablePreeditLayout{
+		doc:        doc,
+		baseRev:    ec.state.textRev,
+		baseSel:    ec.state.sel,
+		preeditRev: comp.rev,
+		layoutKey:  wantKey,
+		blocks:     blocks,
+	}
 }
 
 // commitEditableFrames is the sole publisher of editableCold.committedScrollX
@@ -952,6 +1119,9 @@ func (p *framePipeline) commitEditableFrames() {
 		}
 		ec := n.cold.editable
 		ec.committedScrollX = ec.frameScrollX
+		if ec.preedit != nil {
+			ec.preedit.committedScrollX = ec.preedit.frameScrollX
+		}
 	}
 }
 
@@ -1010,6 +1180,7 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 	scale = normalizeScale(scale)
 	invScale := 1 / scale
 	focused := n.flags&flagHasFocus != 0 && p.windowActive()
+	comp := p.activeIMEView(n)
 	if ec.effectiveMultiLine() {
 		padBox, contentRect, pad := editablePaddingAndContentRect(n)
 		if padBox.Empty() {
@@ -1022,7 +1193,7 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 		if scroll := n.scrollCold(); scroll != nil {
 			scrollY = scroll.presentedScrollShift(scale).Y
 		}
-		p.paintEditableMultiLine(sc, ec, padBox, contentRect, pad, scrollY, scale, invScale, focused)
+		p.paintEditableMultiLine(sc, ec, comp, padBox, contentRect, pad, scrollY, scale, invScale, focused)
 		return
 	}
 	contentRect := editableContentRect(n)
@@ -1034,7 +1205,7 @@ func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, sc
 	if n.flags&flagPrivate != 0 && sc.PrivateDepth() > 0 {
 		sc.AddPrivateMask(toSceneRect(contentRect))
 	}
-	p.paintEditableSingleLine(sc, ec, contentRect, scale, invScale, focused)
+	p.paintEditableSingleLine(sc, ec, comp, contentRect, scale, invScale, focused)
 }
 
 func emptyEditableCaretX(contentRect Rect, align Align, para *text.Paragraph, fallbackRTL bool) float32 {
@@ -1046,8 +1217,9 @@ func emptyEditableCaretX(contentRect Rect, align Align, para *text.Paragraph, fa
 	return contentRect.X + alignedLineOffsetX(avail, 0, align, rtl)
 }
 
-func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCold, contentRect Rect, scale, invScale float32, focused bool) {
-	if ec.state.text == "" {
+func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCold, comp imeCompView, contentRect Rect, scale, invScale float32, focused bool) {
+	preeditActive := comp.active && ec.preedit != nil && ec.preedit.para != nil && len(ec.preedit.para.Lines) > 0
+	if ec.state.text == "" && !preeditActive {
 		if ec.placeholderPara != nil {
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, max(0, contentRect.Width-1), ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
@@ -1061,35 +1233,40 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 		}
 		return
 	}
-	if ec.para == nil || len(ec.para.Lines) == 0 {
-		return
+	var line *text.Line
+	var breakMap []lineBreakEntry
+	var scrollX float32
+	if preeditActive {
+		line = &ec.preedit.para.Lines[0]
+		breakMap = ec.preedit.breakMap
+		scrollX = ec.preedit.frameScrollX
+	} else {
+		if ec.para == nil || len(ec.para.Lines) == 0 {
+			return
+		}
+		line = &ec.para.Lines[0]
+		breakMap = ec.breakMap
+		scrollX = ec.frameScrollX
 	}
-	line := &ec.para.Lines[0]
-	projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
-	originX := singleLineOriginX(line, contentRect, scale, ec.textAlign, focused, ec.frameScrollX)
+	originX := singleLineOriginX(line, contentRect, scale, ec.textAlign, focused, scrollX)
 	topY := contentRect.Y + line.Top()*invScale
 	lineH := line.Height * invScale
-	if !ec.state.sel.Collapsed() && ec.selectionColor.A > 0 {
+	if preeditActive {
+		paintSingleLinePreeditHighlights(sc, ec, comp, line, breakMap, originX, topY, lineH, invScale)
+	} else if !ec.state.sel.Collapsed() && ec.selectionColor.A > 0 {
 		rng := ec.state.sel.Range()
-		ps := origToProjOffset(rng.Start, ec.breakMap)
-		pe := origToProjOffset(rng.End, ec.breakMap)
-		selCol := toSceneColor(ec.selectionColor)
-		var extBuf [16]text.Extent
-		for _, ext := range line.AppendRangeExtents(extBuf[:0], ps, pe) {
-			sc.AddQuad(scene.Quad{
-				Bounds: scene.Rect{
-					X: originX + ext.Left*invScale,
-					Y: topY,
-					W: (ext.Right - ext.Left) * invScale,
-					H: lineH,
-				},
-				Fill: selCol,
-			})
-		}
+		ps := origToProjOffset(rng.Start, breakMap)
+		pe := origToProjOffset(rng.End, breakMap)
+		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, toSceneColor(ec.selectionColor))
 	}
 	paintLineGlyphs(sc, line, originX, contentRect.Y+line.Baseline*invScale, invScale, toSceneColor(ec.color))
+	if preeditActive {
+		paintSingleLinePreeditUnderlines(sc, ec, comp, line, breakMap, originX, topY, lineH, invScale)
+	}
 	if focused && ec.caretColor.A > 0 {
-		caretX := originX + line.CaretXAffinity(projFocus, ec.state.affinity)*invScale
+		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
+		projFocus := origToProjOffset(caretOff, breakMap)
+		caretX := originX + line.CaretXAffinity(projFocus, caretAff)*invScale
 		sc.AddQuad(scene.Quad{
 			Bounds: scene.Rect{X: caretX, Y: topY, W: 1, H: lineH},
 			Fill:   toSceneColor(ec.caretColor),
@@ -1097,11 +1274,84 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 	}
 }
 
-func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold, padBox, contentRect Rect, pad [4]float32, scrollY, scale, invScale float32, focused bool) {
+func paintLineRangeQuads(sc *scene.Scene, line *text.Line, ps, pe int, originX, topY, h, invScale float32, col scene.Color) {
+	if ps >= pe || col.A <= 0 {
+		return
+	}
+	var extBuf [16]text.Extent
+	for _, ext := range line.AppendRangeExtents(extBuf[:0], ps, pe) {
+		sc.AddQuad(scene.Quad{
+			Bounds: scene.Rect{
+				X: originX + ext.Left*invScale,
+				Y: topY,
+				W: (ext.Right - ext.Left) * invScale,
+				H: h,
+			},
+			Fill: col,
+		})
+	}
+}
+
+func paintSingleLinePreeditHighlights(sc *scene.Scene, ec *editableCold, comp imeCompView, line *text.Line, breakMap []lineBreakEntry, originX, topY, lineH, invScale float32) {
+	if ec.selectionColor.A <= 0 {
+		return
+	}
+	markStart := ec.state.sel.Range().Start
+	selCol := toSceneColor(ec.selectionColor)
+	paintedSelected := false
+	for _, cl := range comp.clauses {
+		if cl.style != imeClauseSelected {
+			continue
+		}
+		ps := origToProjOffset(markStart+cl.start, breakMap)
+		pe := origToProjOffset(markStart+cl.end, breakMap)
+		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, selCol)
+		paintedSelected = true
+	}
+	if !paintedSelected && comp.selStart < comp.selEnd {
+		ps := origToProjOffset(markStart+comp.selStart, breakMap)
+		pe := origToProjOffset(markStart+comp.selEnd, breakMap)
+		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, selCol)
+	}
+}
+
+func preeditClauseUnderlineThickness(style imeClauseStyle) float32 {
+	switch style {
+	case imeClauseSelected:
+		return 2
+	case imeClauseConverted:
+		return 1.5
+	default:
+		return 1
+	}
+}
+
+func paintSingleLinePreeditUnderlines(sc *scene.Scene, ec *editableCold, comp imeCompView, line *text.Line, breakMap []lineBreakEntry, originX, topY, lineH, invScale float32) {
+	if ec.color.A <= 0 || comp.text == "" {
+		return
+	}
+	markStart := ec.state.sel.Range().Start
+	col := toSceneColor(ec.color)
+	if len(comp.clauses) == 0 {
+		ps := origToProjOffset(markStart, breakMap)
+		pe := origToProjOffset(markStart+len(comp.text), breakMap)
+		paintLineRangeQuads(sc, line, ps, pe, originX, topY+max(0, lineH-1), 1, invScale, col)
+		return
+	}
+	for _, cl := range comp.clauses {
+		thick := preeditClauseUnderlineThickness(cl.style)
+		ps := origToProjOffset(markStart+cl.start, breakMap)
+		pe := origToProjOffset(markStart+cl.end, breakMap)
+		paintLineRangeQuads(sc, line, ps, pe, originX, topY+max(0, lineH-thick), thick, invScale, col)
+	}
+}
+
+func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold, comp imeCompView, padBox, contentRect Rect, pad [4]float32, scrollY, scale, invScale float32, focused bool) {
 	textOriginY := padBox.Y + pad[0] - scrollY
 	viewTopY := padBox.Y
 	viewBottomY := padBox.Y + padBox.Height
-	if ec.state.text == "" {
+	preeditActive := comp.active && ec.preedit != nil && ec.preedit.blocks != nil
+	if ec.state.text == "" && !preeditActive {
 		if ec.placeholderPara != nil {
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, textOriginY, contentRect.Width, ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
@@ -1117,18 +1367,21 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 		}
 		return
 	}
-	if ec.blocks == nil {
+	blocks := ec.blocks
+	if preeditActive {
+		blocks = ec.preedit.blocks
+	}
+	if blocks == nil {
 		return
 	}
 	selRng := ec.state.sel.Range()
-	hasSel := !ec.state.sel.Collapsed() && ec.selectionColor.A > 0
+	hasSel := !preeditActive && !ec.state.sel.Collapsed() && ec.selectionColor.A > 0
 	selCol := toSceneColor(ec.selectionColor)
 	fgCol := toSceneColor(ec.color)
 	availW := max(contentRect.Width, 0)
 	startPx := max(float32(0), (viewTopY-textOriginY)*scale)
-	startK, startLi := ec.blocks.LineAtY(startPx)
-	var extBuf [16]text.Extent
-	for bl := range ec.blocks.LinesFrom(startK, startLi) {
+	startK, startLi := blocks.LineAtY(startPx)
+	for bl := range blocks.LinesFrom(startK, startLi) {
 		topY := textOriginY + bl.Top*invScale
 		if topY >= viewBottomY {
 			break
@@ -1136,37 +1389,76 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 		l := bl.Line
 		lineH := l.Height * invScale
 		originX := contentRect.X + alignedLineOffsetX(availW, l.Width*invScale, ec.textAlign, l.RightToLeft)
-		if hasSel {
+		if preeditActive {
+			paintMultiLinePreeditHighlights(sc, ec, comp, bl, originX, topY, lineH, invScale)
+		} else if hasSel {
 			ls := bl.Start + l.Start
 			le := bl.Start + l.End
 			s := max(selRng.Start, ls) - bl.Start
 			e := min(selRng.End, le) - bl.Start
-			if s < e {
-				for _, ext := range l.AppendRangeExtents(extBuf[:0], s, e) {
-					sc.AddQuad(scene.Quad{
-						Bounds: scene.Rect{
-							X: originX + ext.Left*invScale,
-							Y: topY,
-							W: (ext.Right - ext.Left) * invScale,
-							H: lineH,
-						},
-						Fill: selCol,
-					})
-				}
-			}
+			paintLineRangeQuads(sc, l, s, e, originX, topY, lineH, invScale, selCol)
 		}
 		paintLineGlyphs(sc, l, originX, textOriginY+bl.Baseline*invScale, invScale, fgCol)
+		if preeditActive {
+			paintMultiLinePreeditUnderlines(sc, ec, comp, bl, originX, topY, lineH, invScale)
+		}
 	}
 	if focused && ec.caretColor.A > 0 {
-		paintEditableMultiLineCaret(sc, ec, contentRect.X, availW, textOriginY, viewTopY, viewBottomY, scale, invScale)
+		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
+		paintEditableMultiLineCaret(sc, ec, blocks, caretOff, caretAff, contentRect.X, availW, textOriginY, viewTopY, viewBottomY, scale, invScale)
 	}
 }
 
-func paintEditableMultiLineCaret(sc *scene.Scene, ec *editableCold, contentX, availW, textOriginY, viewTopY, viewBottomY, scale, invScale float32) {
-	focus := ec.state.sel.Focus
-	aff := ec.state.affinity
-	k, li, virtual := ec.blocks.LineOf(focus, aff)
-	caretTopPx, caretHPx := ec.blocks.CaretLine(focus, aff)
+func paintMultiLinePreeditHighlights(sc *scene.Scene, ec *editableCold, comp imeCompView, bl text.BlockLine, originX, topY, lineH, invScale float32) {
+	if ec.selectionColor.A <= 0 {
+		return
+	}
+	markStart := ec.state.sel.Range().Start
+	ls := bl.Start + bl.Line.Start
+	le := bl.Start + bl.Line.End
+	selCol := toSceneColor(ec.selectionColor)
+	paintedSelected := false
+	for _, cl := range comp.clauses {
+		if cl.style != imeClauseSelected {
+			continue
+		}
+		s := max(markStart+cl.start, ls) - bl.Start
+		e := min(markStart+cl.end, le) - bl.Start
+		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY, lineH, invScale, selCol)
+		paintedSelected = true
+	}
+	if !paintedSelected && comp.selStart < comp.selEnd {
+		s := max(markStart+comp.selStart, ls) - bl.Start
+		e := min(markStart+comp.selEnd, le) - bl.Start
+		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY, lineH, invScale, selCol)
+	}
+}
+
+func paintMultiLinePreeditUnderlines(sc *scene.Scene, ec *editableCold, comp imeCompView, bl text.BlockLine, originX, topY, lineH, invScale float32) {
+	if ec.color.A <= 0 || comp.text == "" {
+		return
+	}
+	markStart := ec.state.sel.Range().Start
+	ls := bl.Start + bl.Line.Start
+	le := bl.Start + bl.Line.End
+	col := toSceneColor(ec.color)
+	if len(comp.clauses) == 0 {
+		s := max(markStart, ls) - bl.Start
+		e := min(markStart+len(comp.text), le) - bl.Start
+		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY+max(0, lineH-1), 1, invScale, col)
+		return
+	}
+	for _, cl := range comp.clauses {
+		thick := preeditClauseUnderlineThickness(cl.style)
+		s := max(markStart+cl.start, ls) - bl.Start
+		e := min(markStart+cl.end, le) - bl.Start
+		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY+max(0, lineH-thick), thick, invScale, col)
+	}
+}
+
+func paintEditableMultiLineCaret(sc *scene.Scene, ec *editableCold, blocks *text.Blocks, focus int, aff text.Affinity, contentX, availW, textOriginY, viewTopY, viewBottomY, scale, invScale float32) {
+	k, li, virtual := blocks.LineOf(focus, aff)
+	caretTopPx, caretHPx := blocks.CaretLine(focus, aff)
 	topY := textOriginY + caretTopPx*invScale
 	caretH := caretHPx * invScale
 	if topY+caretH <= viewTopY || topY >= viewBottomY {
@@ -1174,9 +1466,9 @@ func paintEditableMultiLineCaret(sc *scene.Scene, ec *editableCold, contentX, av
 	}
 	var cxPx float32
 	if virtual {
-		cxPx = alignedLineOffsetX(availW, 0, ec.textAlign, ec.blocks.EmptyRightToLeft()) * scale
+		cxPx = alignedLineOffsetX(availW, 0, ec.textAlign, blocks.EmptyRightToLeft()) * scale
 	} else {
-		para, paraStart, _ := ec.blocks.Paragraph(k)
+		para, paraStart, _ := blocks.Paragraph(k)
 		l := &para.Lines[li]
 		lineOff := alignedLineOffsetX(availW, l.Width*invScale, ec.textAlign, l.RightToLeft) * scale
 		cxPx = lineOff + l.CaretXAffinity(focus-paraStart, aff)
@@ -1221,7 +1513,7 @@ func paintLineGlyphs(sc *scene.Scene, line *text.Line, originX, baseY, invScale 
 }
 
 func buildInspectEditableText(n *RenderNode, ec *editableCold) *corebridge.InspectText {
-	redacted := ec.redacted || (n != nil && n.flags&flagRedacted != 0)
+	redacted := ec.redacted || (n != nil && n.flags&flagRedacted != 0) || editableIsSecure(n)
 	out := &corebridge.InspectText{
 		Redacted: redacted,
 		FontSize: ec.fontSize,

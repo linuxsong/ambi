@@ -43,9 +43,17 @@ func (h *harness) loadPinyin() (layout uintptr) {
 	return layout
 }
 
-// imeField is a one-line text field with its caret near its start.
+// imeField is a one-line text field with its caret near its start and a stable
+// non-zero Session derived from id (D4676).
 func imeField(id string) *platform.TextInput {
-	return &platform.TextInput{ID: id, X: 20, Y: 30, W: 200, H: 24, CaretX: 40, CaretY: 33, CaretH: 18}
+	var sess uint64 = 1
+	for i := 0; i < len(id); i++ {
+		sess = sess*131 + uint64(id[i])
+	}
+	if sess == 0 {
+		sess = 1
+	}
+	return &platform.TextInput{Session: sess, ID: id, X: 20, Y: 30, W: 200, H: 24, CaretX: 40, CaretY: 33, CaretH: 18}
 }
 
 // inputContext runs fn on the UI thread with w's input context, 0 when w
@@ -223,12 +231,12 @@ func TestWin32InputMethod(t *testing.T) {
 			t.Errorf("composition %q left after the click", s)
 		}
 
-		// Another field drops it without committing; the input method
-		// can compose again.
+		// Another field drops it silently without committing or echoing Preedit("");
+		// the input method can compose again.
 		startComposition(w, "hao")
 		mark = h.mark(r)
 		h.do(func() { w.SetTextInput(imeField("b")) })
-		h.checkLog(r, mark, "field change while composing", `preedit "" 0`)
+		h.checkLog(r, mark, "field change while composing")
 		if s := h.pendingComposition(w); s != "" {
 			t.Logf("composition %q left after canceling it", s)
 		}

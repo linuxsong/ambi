@@ -699,15 +699,11 @@ type Window interface {
 	SetCursor(c Cursor)
 	// SetTextInput declares the focused self-drawn text field (nil when none)
 	// so the platform can position the IME candidate window, update secure
-	// keyboard input and notify assistive technologies.
+	// keyboard input and notify assistive technologies. Implementations must
+	// copy all needed fields by value before returning and never retain ti.
+	// Transitioning Session (including nil, Session == 0, or Secure) retires
+	// or cancels any previous native composition silently without committing.
 	SetTextInput(ti *TextInput)
-	// CommitsCompositionOnBlur reports the platform's convention for an
-	// input method composition in a field the user leaves (for example by
-	// clicking another field): true commits it to the field it was typed in
-	// (macOS), false discards it (X11). The ui runtime applies it when it
-	// moves focus; the platform then drops the composition from its input
-	// method without reporting it.
-	CommitsCompositionOnBlur() bool
 	// SetKeyCapture asks for every key press to reach Handler.Key while on,
 	// including those the platform would handle itself (macOS menu key
 	// equivalents), for recording shortcuts. Keys the system keeps
@@ -812,6 +808,11 @@ const (
 
 // HostIMEEvent carries committed text or IME composition state forwarded from
 // ui's text input pipeline into a composited host.
+//
+// Forwarding boundary (D4676): HostIMEEvent is outbound-only to an embedded
+// host view and may only be dispatched synchronously inside a callback stack
+// whose inbound IME Session has already been verified; it must never introduce
+// sessionless inbound side effects across asynchronous or focus-change paths.
 type HostIMEEvent struct {
 	Kind  HostIMEKind
 	Text  string
@@ -940,10 +941,12 @@ type OffThreadSurfaceOwner interface {
 
 // CompositionController is optionally implemented by platform.Window
 // implementations whose native IME can synchronously flush and commit active
-// composition before Hide/deactivate. Implementations must deliver committed
-// text atomically via Handler.IMECommit.
+// composition for an explicit non-zero session (Darwin and Win32 only;
+// Wayland, X11, and Web intentionally omit it). Calling with session == 0 or a
+// session that does not match the current active IME session must be a no-op
+// (D4676).
 type CompositionController interface {
-	CommitComposition()
+	CommitComposition(session uint64)
 }
 
 // NativeSignal is a cross-thread wakeup signal whose WaitOnUIThread method
@@ -1028,21 +1031,31 @@ type PreeditClause struct {
 	Style PreeditClauseStyle
 }
 
-// PreeditEvent updates or clears (when Text == "") the active IME composition.
-// HasSelection == false hides the caret (e.g. Wayland cursor_begin=cursor_end=-1).
+// PreeditEvent updates or clears (when Text == "") the active IME composition
+// for a non-zero Session (D4676). HasSelection == false hides the caret (e.g.
+// Wayland cursor_begin=cursor_end=-1). HasReplaceRange marks an explicit
+// reconversion replacement range on initial entry from non-composing state.
 type PreeditEvent struct {
-	Text         string
-	SelStart     int
-	SelEnd       int
-	HasSelection bool
-	Clauses      []PreeditClause // nil when platform provides no clause styling
+	Session         uint64
+	Text            string
+	SelStart        int
+	SelEnd          int
+	HasSelection    bool
+	HasReplaceRange bool
+	ReplaceStart    int
+	ReplaceEnd      int
+	Clauses         []PreeditClause // nil when platform provides no clause styling
 }
 
-// IMECommitEvent atomically finalizes any active composition, optionally deletes
-// surrounding bytes or replaces an explicit committed range, inserts committed
-// Text (with IMECommit origin), and optionally starts an immediate follow-up
-// composition (Wayland done, Windows WM_IME_COMPOSITION GCS_RESULTSTR|GCS_COMPSTR).
+// IMECommitEvent atomically finalizes any active composition for a non-zero
+// Session, optionally deletes surrounding bytes or replaces an explicit
+// committed range, inserts committed Text, and optionally starts an immediate
+// follow-up composition (Wayland done, Windows WM_IME_COMPOSITION
+// GCS_RESULTSTR|GCS_COMPSTR). When HasNextPreedit is true, Session must be
+// non-zero and NextPreedit.Session must equal Session (D4676).
 type IMECommitEvent struct {
+	Session         uint64
+	FromComposition bool
 	DeleteBefore    int
 	DeleteAfter     int
 	HasReplaceRange bool
@@ -1051,6 +1064,47 @@ type IMECommitEvent struct {
 	Text            string
 	HasNextPreedit  bool
 	NextPreedit     PreeditEvent
+}
+
+// IMESelectEvent requests selecting committed UTF-8 byte range [Start, End)
+// within an explicit non-zero IME Session (D4676).
+type IMESelectEvent struct {
+	Session uint64
+	Start   int
+	End     int
+}
+
+// IMEBatchOpKind classifies one atomic step inside IMEBatchEditEvent.
+type IMEBatchOpKind uint8
+
+const (
+	IMEBatchOpPreedit IMEBatchOpKind = iota + 1
+	IMEBatchOpCommit
+	IMEBatchOpSelect
+)
+
+// IMEBatchOp is one step of an atomic IMEBatchEditEvent.
+type IMEBatchOp struct {
+	Kind    IMEBatchOpKind
+	Preedit PreeditEvent
+	Commit  IMECommitEvent
+	Select  IMESelectEvent
+}
+
+// IMEBatchEditEvent groups multiple IME edit operations that must be validated
+// and applied atomically for one non-zero Session (D4676). Any step whose
+// session is zero or mismatches Session, or any unknown Kind, rejects the
+// entire batch with zero partial effects.
+type IMEBatchEditEvent struct {
+	Session uint64
+	Ops     []IMEBatchOp
+}
+
+// IMESessionEditHandler is optionally implemented by Handler values to accept
+// session-scoped selection and atomic batch edits (e.g. mobile IMEs, D4676).
+type IMESessionEditHandler interface {
+	IMESelect(ev IMESelectEvent)
+	IMEBatchEdit(ev IMEBatchEditEvent)
 }
 
 // Handler receives window events on the UI thread.
@@ -1321,17 +1375,26 @@ type KeyEvent struct {
 	Command            EditCommand
 }
 
-// TextInputFocusHandler checks the live IME target between frames. Focus can
-// change during an input callback, before the next SetTextInput update.
+// TextInputFocusHandler checks the focused accessibility target by semantic ID.
+// Retained strictly for existing D4640 accessibility bridges; IME backends do
+// not consult it (D4676).
 type TextInputFocusHandler interface {
 	TextInputFocused(id string) bool
 }
 
-// TextInputSessionHandler checks live IME session identity between frames by
-// non-zero FieldKey (immune to anonymous empty semantic IDs).
-// TextInputFocusHandler remains intact for D4640 accessibility bridges.
-type TextInputSessionHandler interface {
-	TextInputSessionActive(fieldKey uint64) bool
+// TextInputSessionReader provides pure, session-scoped read queries for an
+// active IME session. Implementations must return (zero, false) or -1 when
+// session == 0 or does not match the currently focused IME session (D4676).
+type TextInputSessionReader interface {
+	TextStateFor(session uint64) (st TextState, ok bool)
+	TextRectFor(session uint64, start, end int) (x, y, w, h float32, ok bool)
+	TextIndexAtFor(session uint64, x, y float32) int
+}
+
+// TextInputSessionRangeReader optionally provides first-visual-interval range
+// geometry for session-scoped IME queries (D4676).
+type TextInputSessionRangeReader interface {
+	TextRectRangeFor(session uint64, start, end int) (box Rect, first, last int, ok bool)
 }
 
 // TextChangeCause classifies why the focused field's committed document or
@@ -1351,7 +1414,10 @@ type TextRectRangeHandler interface {
 }
 
 // TextInput describes the focused self-drawn text field for SetTextInput.
+// Platforms must copy all needed fields by value before SetTextInput returns.
 type TextInput struct {
+	// ID is the optional accessibility semantic identifier. It does not
+	// participate in IME session equality (D4676).
 	ID         string
 	X, Y, W, H float32 // logical rect of the field's text area
 	Text       string
@@ -1378,15 +1444,13 @@ type TextInput struct {
 	// leaves it unset: each one is told as it is selected, as NSTextView
 	// does.
 	Selecting bool
-	// FieldKey is a non-zero monotonic IME session identifier decoupled from
-	// the optional accessibility semantic ID.
-	FieldKey uint64
+	// Session is a process-wide monotonic non-zero IME session token (D4676).
+	// Zero strictly means no active IME session (never falls back to ID).
+	// Authorities must fail closed rather than wrap past math.MaxUint64.
+	Session uint64
 	// TextRev increments only when committed text changes (selection-only
 	// updates leave TextRev unchanged).
 	TextRev uint64
-	// CompositionResetSeq increments when the runtime explicitly cancels an
-	// active composition within the same FieldKey session without blurring.
-	CompositionResetSeq uint32
 	// ChangeCause classifies the origin of the latest committed document or
 	// selection update (IME vs external change).
 	ChangeCause TextChangeCause
@@ -1401,8 +1465,11 @@ type TextState struct {
 	Text               string
 	SelStart, SelEnd   int
 	MarkStart, MarkEnd int
-	// During composition the caret in the committed selection is at
-	// TextInput.SelStart when reversed, at TextInput.SelEnd otherwise.
+	// SelectionReversed applies to every selection (both non-composing and
+	// composing, D4676): when true, the logical caret is at SelStart and the
+	// anchor is at SelEnd; otherwise the caret is at SelEnd and the anchor is
+	// at SelStart (and during composition, committed selection uses
+	// TextInput.SelStart / TextInput.SelEnd accordingly).
 	SelectionReversed bool
 }
 

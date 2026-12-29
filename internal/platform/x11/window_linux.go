@@ -173,9 +173,8 @@ type window struct {
 	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
 	textActive   bool
-	textID       string // accessibility / legacy ID of the active text field
-	textFieldKey uint64 // non-zero monotonic IME session key (D4672)
-	textResetSeq uint32 // last CompositionResetSeq within session
+	textID       string // optional accessibility semantic ID
+	textSession  uint64 // process-wide monotonic non-zero IME session token (D4676)
 	textInputSeq uint64 // monotonic revision incremented on every SetTextInput
 	imSessionGen uint64 // monotonic IME session generation (session switch/reset, FocusOut, IC recreate/destroy)
 	secure       bool   // the active field is a password field: keys bypass the input method
@@ -1057,58 +1056,36 @@ func (w *window) SetCursor(c platform.Cursor) {
 // key events are neither filtered by it nor decoded through it, so the
 // input method never sees the keystrokes and shows no preedit or
 // candidates. The reset and the spot are sent by syncIM.
-func (w *window) textSession() platform.TextInputSession {
-	return platform.NewTextInputSession(w.textFieldKey, w.textID)
-}
-
+// SetTextInput implements platform.Window. It copies needed fields by value,
+// places the IME spot below the caret (or, unknown, the bottom-left of the
+// field), focuses the input context for non-zero non-secure sessions, and
+// silently retires any previous composition when the session changes (D4676).
 func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
 	w.textInputSeq++
-	seq := w.textInputSeq
-	prevSession := w.textSession()
-	prevID := w.textID
-	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
+	id, secure := "", false
+	session := platform.ActiveIMESession(ti)
 	if ti != nil {
-		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
+		id, secure = ti.ID, ti.Secure
 	}
-	switch x11IMResetKindFor(prevSession, w.secure, w.textResetSeq, ti) {
-	case x11IMResetSessionChanged:
-		// Drop a composition in progress so it cannot commit into the
-		// next field. When the previous session is already reported inactive
-		// by TextInputSessionHandler/TextInputFocusHandler, drop silently to
-		// avoid echoing Preedit("") into the newly focused field.
-		imTrace("reset window=%d field=%q->%q key=%d->%d secure=%v resetSeq=%d->%d",
-			w.id, w.textID, id, w.textFieldKey, fieldKey, secure, w.textResetSeq, resetSeq)
-		live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID)
-		if w.closed || w.textInputSeq != seq {
-			return
-		}
-		w.imSessionGen++
-		w.resetPending = w.ic != 0
-		if checked && !live {
-			w.clearPreeditSilent()
-		} else {
-			w.clearPreedit()
-		}
-	case x11IMResetSameSession:
-		// Same-session CompositionResetSeq resets XIC silently without echoing
-		// Preedit("") back into Handler (P1-2).
-		imTrace("reset-same-session window=%d key=%d resetSeq=%d->%d",
-			w.id, fieldKey, w.textResetSeq, resetSeq)
+	if x11IMResetKindFor(w.textSession, w.secure, ti) == x11IMResetSessionChanged {
+		imTrace("reset window=%d field=%q->%q session=%d->%d secure=%v",
+			w.id, w.textID, id, w.textSession, session, secure)
 		w.imSessionGen++
 		w.resetPending = w.ic != 0
 		w.clearPreeditSilent()
-	case x11IMResetNone:
 	}
-	w.textActive = ti != nil
-	w.textID, w.textFieldKey, w.secure, w.textResetSeq = id, fieldKey, secure, resetSeq
-	switch {
-	case ti != nil && ti.CaretH > 0:
-		w.setSpot(ti.CaretX, ti.CaretY+ti.CaretH)
-	case ti != nil:
-		w.setSpot(ti.X, ti.Y+ti.H)
+	w.textActive = session != 0
+	w.textID, w.textSession, w.secure = id, session, secure
+	if session != 0 {
+		switch {
+		case ti.CaretH > 0:
+			w.setSpot(ti.CaretX, ti.CaretY+ti.CaretH)
+		default:
+			w.setSpot(ti.X, ti.Y+ti.H)
+		}
 	}
 	w.updateICFocus()
 }
@@ -1213,10 +1190,6 @@ func (w *window) applyICFocus() {
 		}
 	})
 }
-
-// CommitsCompositionOnBlur implements platform.Window: leaving a field
-// discards its composition (D047).
-func (w *window) CommitsCompositionOnBlur() bool { return false }
 
 // SetKeyCapture implements platform.Window: X11 has no native menu
 // shortcuts, so every key the window manager lets through arrives anyway.
@@ -1935,16 +1908,11 @@ func (p *plat) baseKeysym(e *xKeyEvent) uint32 {
 }
 
 func (w *window) imCommitEligible() bool {
-	return !w.closed && w.focused && w.textActive && !w.secure && !w.resetPending && !w.resetDraining
+	return !w.closed && w.focused && w.textActive && w.textSession != 0 && !w.secure && !w.resetPending && !w.resetDraining
 }
 
 func (w *window) acceptsIMCommit() bool {
-	if !w.imCommitEligible() {
-		return false
-	}
-	gen := w.imSessionGen
-	live, _ := platform.CheckTextInputSession(w.h, w.textSession(), w.textID)
-	return live && w.imSessionGen == gen && w.imCommitEligible()
+	return w.imCommitEligible()
 }
 
 func (w *window) keyPress(ev *xEvent) {
@@ -1969,10 +1937,11 @@ func (w *window) keyPress(ev *xEvent) {
 			if len(w.preedit) > 0 || w.preeditDirty {
 				w.clearPreeditSilent()
 			}
+			session := w.textSession
 			if platform.MeasureInputTime {
 				platform.NoteInputTime(w.h, inputTime(e.Time))
 			}
-			w.h.IMECommit(x11IMECommitEvent(text))
+			w.h.IMECommit(x11IMECommitEvent(session, text))
 			if platform.MeasureInputTime {
 				platform.NoteInputTime(w.h, time.Time{})
 			}

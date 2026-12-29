@@ -184,7 +184,25 @@ func (r *recorder) TextRect(start, end int) (x, y, w, h float32, ok bool) {
 	return x, y, 0, h, ok
 }
 func (r *recorder) TextIndexAt(float32, float32) int { return -1 }
-func (r *recorder) HostEvent(string, any)            {}
+func (r *recorder) TextStateFor(session uint64) (platform.TextState, bool) {
+	if session == 0 {
+		return platform.TextState{}, false
+	}
+	return r.TextState()
+}
+func (r *recorder) TextRectFor(session uint64, start, end int) (x, y, w, h float32, ok bool) {
+	if session == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return r.TextRect(start, end)
+}
+func (r *recorder) TextIndexAtFor(session uint64, x, y float32) int {
+	if session == 0 {
+		return -1
+	}
+	return r.TextIndexAt(x, y)
+}
+func (r *recorder) HostEvent(string, any) {}
 func (r *recorder) Closed() {
 	r.closed++
 	if r.onClosed != nil {

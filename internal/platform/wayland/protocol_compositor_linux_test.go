@@ -201,6 +201,15 @@ type protocolIMEWindow struct {
 }
 
 func (h *protocolIMEWindow) TextState() (platform.TextState, bool) { return h.record.TextState() }
+func (h *protocolIMEWindow) TextStateFor(session uint64) (platform.TextState, bool) {
+	return h.record.TextStateFor(session)
+}
+func (h *protocolIMEWindow) TextRectFor(session uint64, start, end int) (float32, float32, float32, float32, bool) {
+	return h.record.TextRectFor(session, start, end)
+}
+func (h *protocolIMEWindow) TextIndexAtFor(session uint64, x, y float32) int {
+	return h.record.TextIndexAtFor(session, x, y)
+}
 func (h *protocolIMEWindow) TextLines(id string) (platform.AccessibleText, bool) {
 	return h.record.TextLines(id)
 }
@@ -259,7 +268,7 @@ func TestWaylandCompositorTextInput(t *testing.T) {
 			Text: original, SelStart: len(original) - 1, SelEnd: len(original) - 1, MarkStart: -1, MarkEnd: -1,
 		}},
 	}
-	field := &platform.TextInput{ID: "first", Multiline: true, CaretX: 100, CaretY: 56, CaretH: 18}
+	field := &platform.TextInput{Session: 1, ID: "first", Multiline: true, CaretX: 100, CaretY: 56, CaretH: 18}
 	var sentRectangle [4]int32
 	if err := protocolCall(t, app, func() error {
 		native := *app.client

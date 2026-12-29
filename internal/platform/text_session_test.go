@@ -2,159 +2,246 @@ package platform
 
 import "testing"
 
-type testSessionHandler struct {
+type testSessionReader struct {
 	Handler
-	activeKey uint64
+	activeSession uint64
+	state         TextState
+	rect          Rect
+	indexAt       int
 }
 
-func (h *testSessionHandler) TextInputSessionActive(fieldKey uint64) bool {
-	return h.activeKey == fieldKey
+func (r *testSessionReader) TextStateFor(session uint64) (TextState, bool) {
+	if session == 0 || session != r.activeSession {
+		return TextState{}, false
+	}
+	return r.state, true
 }
 
-type testFocusHandler struct {
+func (r *testSessionReader) TextRectFor(session uint64, _, _ int) (float32, float32, float32, float32, bool) {
+	if session == 0 || session != r.activeSession {
+		return 0, 0, 0, 0, false
+	}
+	return r.rect.X, r.rect.Y, r.rect.W, r.rect.H, true
+}
+
+func (r *testSessionReader) TextIndexAtFor(session uint64, _, _ float32) int {
+	if session == 0 || session != r.activeSession {
+		return -1
+	}
+	return r.indexAt
+}
+
+type testSessionRangeReader struct {
+	testSessionReader
+	first, last int
+}
+
+func (r *testSessionRangeReader) TextRectRangeFor(session uint64, _, _ int) (Rect, int, int, bool) {
+	if session == 0 || session != r.activeSession {
+		return Rect{}, 0, 0, false
+	}
+	return r.rect, r.first, r.last, true
+}
+
+// testLegacyOnlyHandler implements only sessionless Handler + TextRectRangeHandler
+// to prove QueryText* fail closed and never fall back to sessionless methods.
+type testLegacyOnlyHandler struct {
 	Handler
-	focusedID string
 }
 
-func (h *testFocusHandler) TextInputFocused(id string) bool {
-	return h.focusedID == id
+func (*testLegacyOnlyHandler) TextState() (TextState, bool) {
+	return TextState{Text: "legacy"}, true
 }
 
-type testDualHandler struct {
-	Handler
-	activeKey uint64
-	focusedID string
+func (*testLegacyOnlyHandler) TextRect(int, int) (float32, float32, float32, float32, bool) {
+	return 1, 2, 3, 4, true
 }
 
-func (h *testDualHandler) TextInputSessionActive(fieldKey uint64) bool {
-	return h.activeKey == fieldKey
+func (*testLegacyOnlyHandler) TextIndexAt(float32, float32) int { return 5 }
+
+func (*testLegacyOnlyHandler) TextRectRange(int, int) (Rect, int, int, bool) {
+	return Rect{X: 1, Y: 2, W: 3, H: 4}, 0, 1, true
 }
 
-func (h *testDualHandler) TextInputFocused(id string) bool {
-	return h.focusedID == id
-}
-
-type testPlainHandler struct {
-	Handler
-}
-
-func TestTextInputComparableAndSessionOf(t *testing.T) {
-	// TextInput must remain a pure comparable value type (D4672).
-	a := TextInput{FieldKey: 1, TextRev: 2, ChangeCause: TextChangeIME, CompositionResetSeq: 3}
-	b := TextInput{FieldKey: 1, TextRev: 2, ChangeCause: TextChangeIME, CompositionResetSeq: 3}
+func TestTextInputComparableAndActiveIMESession(t *testing.T) {
+	a := TextInput{Session: 1, ID: "a", TextRev: 2, ChangeCause: TextChangeIME}
+	b := TextInput{Session: 1, ID: "a", TextRev: 2, ChangeCause: TextChangeIME}
 	if a != b {
 		t.Fatal("identical TextInput values compared unequal")
 	}
 
-	if got := TextInputSessionOf(nil); got.Active() || got != (TextInputSession{}) {
-		t.Fatalf("nil session = %+v, want inactive zero", got)
+	if got := ActiveIMESession(nil); got != 0 {
+		t.Fatalf("ActiveIMESession(nil) = %d, want 0", got)
 	}
-	if got := TextInputSessionOf(&TextInput{}); got.Active() {
-		t.Fatalf("empty TextInput session = %+v, want inactive", got)
+	// Session == 0 must never fall back to non-empty accessibility ID (D4676).
+	if got := ActiveIMESession(&TextInput{ID: "named-only", Session: 0}); got != 0 {
+		t.Fatalf("ActiveIMESession(Session=0, ID=named) = %d, want 0", got)
 	}
-
-	anonA := TextInputSessionOf(&TextInput{FieldKey: 7, ID: ""})
-	anonAWithAX := TextInputSessionOf(&TextInput{FieldKey: 7, ID: "ax-alias"})
-	anonB := TextInputSessionOf(&TextInput{FieldKey: 8, ID: ""})
-	if !anonA.Active() || anonA != anonAWithAX || anonA == anonB {
-		t.Fatalf("FieldKey session identity mismatch: A=%+v A_ax=%+v B=%+v", anonA, anonAWithAX, anonB)
+	if got := ActiveIMESession(&TextInput{Session: 7, Secure: true}); got != 0 {
+		t.Fatalf("ActiveIMESession(Secure=true) = %d, want 0", got)
 	}
-
-	legacyA := TextInputSessionOf(&TextInput{ID: "a"})
-	legacyB := TextInputSessionOf(&TextInput{ID: "b"})
-	if !legacyA.Active() || legacyA == legacyB || legacyA == anonA {
-		t.Fatalf("legacy ID session identity mismatch: a=%+v b=%+v", legacyA, legacyB)
+	if got := ActiveIMESession(&TextInput{Session: 7, ID: ""}); got != 7 {
+		t.Fatalf("ActiveIMESession(Session=7) = %d, want 7", got)
 	}
 }
 
-func TestCheckTextInputSession(t *testing.T) {
-	cases := []struct {
-		name        string
-		h           Handler
-		session     TextInputSession
-		id          string
-		wantLive    bool
-		wantChecked bool
+func TestQueryTextSessionFailClosed(t *testing.T) {
+	// 1. nil handler, session == 0, and legacy-only handler all fail closed.
+	legacy := &testLegacyOnlyHandler{}
+	zeroSessReader := &testSessionRangeReader{}
+	zeroSessReader.activeSession = 1
+	for _, tc := range []struct {
+		name    string
+		h       Handler
+		session uint64
 	}{
-		{
-			name:        "fieldKey_prefers_session_handler_true",
-			h:           &testDualHandler{activeKey: 42, focusedID: "other"},
-			session:     TextInputSession{FieldKey: 42},
-			id:          "email",
-			wantLive:    true,
-			wantChecked: true,
-		},
-		{
-			name:        "fieldKey_prefers_session_handler_false",
-			h:           &testDualHandler{activeKey: 99, focusedID: "email"},
-			session:     TextInputSession{FieldKey: 42},
-			id:          "email",
-			wantLive:    false,
-			wantChecked: true,
-		},
-		{
-			name:        "fieldKey_anonymous_session_handler",
-			h:           &testSessionHandler{activeKey: 7},
-			session:     TextInputSession{FieldKey: 7},
-			id:          "",
-			wantLive:    true,
-			wantChecked: true,
-		},
-		{
-			name:        "fieldKey_named_fallback_to_focus_handler",
-			h:           &testFocusHandler{focusedID: "email"},
-			session:     TextInputSession{FieldKey: 7},
-			id:          "email",
-			wantLive:    true,
-			wantChecked: true,
-		},
-		{
-			name:        "fieldKey_named_fallback_rejects_mismatch",
-			h:           &testFocusHandler{focusedID: "other"},
-			session:     TextInputSession{FieldKey: 7},
-			id:          "email",
-			wantLive:    false,
-			wantChecked: true,
-		},
-		{
-			name:        "fieldKey_anonymous_does_not_query_empty_focus_handler",
-			h:           &testFocusHandler{focusedID: "other"},
-			session:     TextInputSession{FieldKey: 7},
-			id:          "",
-			wantLive:    true,
-			wantChecked: false,
-		},
-		{
-			name:        "legacy_id_session_focus_handler_true",
-			h:           &testFocusHandler{focusedID: "fieldA"},
-			session:     TextInputSession{ID: "fieldA"},
-			id:          "fieldA",
-			wantLive:    true,
-			wantChecked: true,
-		},
-		{
-			name:        "legacy_id_fallback_from_arg_when_session_zero",
-			h:           &testFocusHandler{focusedID: "tf"},
-			session:     TextInputSession{},
-			id:          "tf",
-			wantLive:    true,
-			wantChecked: true,
-		},
-		{
-			name:        "legacy_plain_handler_unchecked",
-			h:           &testPlainHandler{},
-			session:     TextInputSession{ID: "fieldA"},
-			id:          "fieldA",
-			wantLive:    true,
-			wantChecked: false,
-		},
+		{"nil_handler", nil, 1},
+		{"zero_session", zeroSessReader, 0},
+		{"legacy_only_no_fallback", legacy, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := QueryTextState(tc.h, tc.session); ok {
+				t.Fatal("QueryTextState unexpectedly succeeded")
+			}
+			if _, _, _, _, ok := QueryTextRect(tc.h, tc.session, 0, 1); ok {
+				t.Fatal("QueryTextRect unexpectedly succeeded")
+			}
+			if got := QueryTextIndexAt(tc.h, tc.session, 1, 1); got != -1 {
+				t.Fatalf("QueryTextIndexAt = %d, want -1", got)
+			}
+			if _, _, _, ok := QueryTextRectRange(tc.h, tc.session, 0, 1); ok {
+				t.Fatal("QueryTextRectRange unexpectedly succeeded")
+			}
+		})
 	}
 
-	for _, tc := range cases {
+	// 2. Layered interface: implementing TextInputSessionReader without
+	//    TextInputSessionRangeReader serves State/Rect/IndexAt while
+	//    QueryTextRectRange fails closed.
+	readerOnly := &testSessionReader{
+		activeSession: 42,
+		state:         TextState{Text: "hi", SelStart: 1, SelEnd: 2, SelectionReversed: true},
+		rect:          Rect{X: 10, Y: 20, W: 30, H: 16},
+		indexAt:       2,
+	}
+	if st, ok := QueryTextState(readerOnly, 42); !ok || st.Text != "hi" || !st.SelectionReversed {
+		t.Fatalf("QueryTextState(42) = (%+v, %v)", st, ok)
+	}
+	if _, ok := QueryTextState(readerOnly, 99); ok {
+		t.Fatal("QueryTextState with mismatched session succeeded")
+	}
+	if x, y, w, h, ok := QueryTextRect(readerOnly, 42, 0, 2); !ok || x != 10 || y != 20 || w != 30 || h != 16 {
+		t.Fatalf("QueryTextRect(42) = (%v,%v,%v,%v,%v)", x, y, w, h, ok)
+	}
+	if idx := QueryTextIndexAt(readerOnly, 42, 10, 20); idx != 2 {
+		t.Fatalf("QueryTextIndexAt(42) = %d, want 2", idx)
+	}
+	if _, _, _, ok := QueryTextRectRange(readerOnly, 42, 0, 2); ok {
+		t.Fatal("QueryTextRectRange succeeded without TextInputSessionRangeReader")
+	}
+
+	// 3. Handler implementing both interfaces serves QueryTextRectRange too.
+	full := &testSessionRangeReader{
+		testSessionReader: *readerOnly,
+		first:             0,
+		last:              2,
+	}
+	if box, first, last, ok := QueryTextRectRange(full, 42, 0, 2); !ok || box != readerOnly.rect || first != 0 || last != 2 {
+		t.Fatalf("QueryTextRectRange(42) = (%+v, %d, %d, %v)", box, first, last, ok)
+	}
+	if _, _, _, ok := QueryTextRectRange(full, 99, 0, 2); ok {
+		t.Fatal("QueryTextRectRange with mismatched session succeeded")
+	}
+}
+
+func TestValidateIMECommitSelectAndBatchEvents(t *testing.T) {
+	// Commit validation.
+	if ValidateIMECommitEvent(IMECommitEvent{Session: 0, Text: "x"}) {
+		t.Fatal("zero session commit accepted")
+	}
+	if !ValidateIMECommitEvent(IMECommitEvent{Session: 5, FromComposition: true, Text: "x"}) {
+		t.Fatal("valid commit rejected")
+	}
+	if ValidateIMECommitEvent(IMECommitEvent{Session: 5, Text: "x", HasNextPreedit: true, NextPreedit: PreeditEvent{Session: 0, Text: "p"}}) {
+		t.Fatal("commit with zero NextPreedit.Session accepted")
+	}
+	if ValidateIMECommitEvent(IMECommitEvent{Session: 5, Text: "x", HasNextPreedit: true, NextPreedit: PreeditEvent{Session: 6, Text: "p"}}) {
+		t.Fatal("commit with mismatched NextPreedit.Session accepted")
+	}
+	if !ValidateIMECommitEvent(IMECommitEvent{Session: 5, Text: "x", HasNextPreedit: true, NextPreedit: PreeditEvent{Session: 5, Text: "p"}}) {
+		t.Fatal("valid commit+nextPreedit rejected")
+	}
+
+	// Select validation.
+	if ValidateIMESelectEvent(IMESelectEvent{Session: 0}, 0) {
+		t.Fatal("zero session select accepted")
+	}
+	if ValidateIMESelectEvent(IMESelectEvent{Session: 4}, 5) {
+		t.Fatal("mismatched session select accepted")
+	}
+	if !ValidateIMESelectEvent(IMESelectEvent{Session: 5, Start: 1, End: 2}, 5) {
+		t.Fatal("valid select rejected")
+	}
+
+	// Batch validation: valid multi-op batch passes; any bad step or unknown kind rejects whole batch.
+	validBatch := IMEBatchEditEvent{
+		Session: 9,
+		Ops: []IMEBatchOp{
+			{Kind: IMEBatchOpSelect, Select: IMESelectEvent{Session: 9, Start: 0, End: 1}},
+			{Kind: IMEBatchOpCommit, Commit: IMECommitEvent{Session: 9, Text: "ok", HasNextPreedit: true, NextPreedit: PreeditEvent{Session: 9, Text: "p"}}},
+			{Kind: IMEBatchOpPreedit, Preedit: PreeditEvent{Session: 9, Text: "pp"}},
+		},
+	}
+	if !ValidateIMEBatchEditEvent(validBatch, 9) {
+		t.Fatal("valid batch rejected")
+	}
+	if ValidateIMEBatchEditEvent(validBatch, 0) || ValidateIMEBatchEditEvent(validBatch, 10) {
+		t.Fatal("mismatched or zero activeSession accepted batch")
+	}
+	badBatches := []struct {
+		name  string
+		batch IMEBatchEditEvent
+	}{
+		{
+			name:  "zero_batch_session",
+			batch: IMEBatchEditEvent{Session: 0},
+		},
+		{
+			name: "bad_preedit_step_session",
+			batch: IMEBatchEditEvent{Session: 9, Ops: []IMEBatchOp{
+				{Kind: IMEBatchOpPreedit, Preedit: PreeditEvent{Session: 8, Text: "p"}},
+			}},
+		},
+		{
+			name: "bad_commit_step_session",
+			batch: IMEBatchEditEvent{Session: 9, Ops: []IMEBatchOp{
+				{Kind: IMEBatchOpCommit, Commit: IMECommitEvent{Session: 8, Text: "x"}},
+			}},
+		},
+		{
+			name: "bad_commit_next_preedit_session",
+			batch: IMEBatchEditEvent{Session: 9, Ops: []IMEBatchOp{
+				{Kind: IMEBatchOpCommit, Commit: IMECommitEvent{Session: 9, Text: "x", HasNextPreedit: true, NextPreedit: PreeditEvent{Session: 8, Text: "p"}}},
+			}},
+		},
+		{
+			name: "bad_select_step_session",
+			batch: IMEBatchEditEvent{Session: 9, Ops: []IMEBatchOp{
+				{Kind: IMEBatchOpSelect, Select: IMESelectEvent{Session: 0, Start: 0, End: 1}},
+			}},
+		},
+		{
+			name: "unknown_op_kind_rejected_atomically",
+			batch: IMEBatchEditEvent{Session: 9, Ops: []IMEBatchOp{
+				{Kind: IMEBatchOpSelect, Select: IMESelectEvent{Session: 9, Start: 0, End: 1}},
+				{Kind: IMEBatchOpKind(99)},
+			}},
+		},
+	}
+	for _, tc := range badBatches {
 		t.Run(tc.name, func(t *testing.T) {
-			live, checked := CheckTextInputSession(tc.h, tc.session, tc.id)
-			if live != tc.wantLive || checked != tc.wantChecked {
-				t.Fatalf("CheckTextInputSession = (%v, %v), want (%v, %v)", live, checked, tc.wantLive, tc.wantChecked)
+			if ValidateIMEBatchEditEvent(tc.batch, 9) {
+				t.Fatalf("invalid batch %q was accepted", tc.name)
 			}
 		})
 	}

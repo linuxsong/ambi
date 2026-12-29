@@ -63,14 +63,17 @@ func TestIMECommandTabRefreshesKeyboardAccessBeforeDelivery(t *testing.T) {
 
 type firstRectHandler struct{ platform.Handler }
 
-func (firstRectHandler) TextRectRange(start, end int) (platform.Rect, int, int, bool) {
-	return platform.Rect{W: 20}, start, start + len("😀"), start == len("中") && end == len("中😀\nx")
+func (firstRectHandler) TextRectRangeFor(session uint64, start, end int) (platform.Rect, int, int, bool) {
+	return platform.Rect{W: 20}, start, start + len("😀"), session == 7 && start == len("中") && end == len("中😀\nx")
 }
 
 func TestFirstTextRectActualUTF16Range(t *testing.T) {
-	box, actual, ok := firstTextRect(firstRectHandler{}, "中😀\nx", nsRange{Location: 1, Length: 4})
+	box, actual, ok := firstTextRect(firstRectHandler{}, 7, "中😀\nx", nsRange{Location: 1, Length: 4})
 	if !ok || box.W != 20 || actual != (nsRange{Location: 1, Length: 2}) {
 		t.Fatalf("first rect = %+v, actual = %+v, ok = %v", box, actual, ok)
+	}
+	if _, _, ok := firstTextRect(firstRectHandler{}, 0, "中😀\nx", nsRange{Location: 1, Length: 4}); ok {
+		t.Fatal("firstTextRect with zero session must fail closed")
 	}
 }
 
@@ -245,22 +248,13 @@ func TestClusterWindowLargeDocAllocations(t *testing.T) {
 	}
 }
 
-type darwinSessionOnlyHandler struct {
-	recorder
-	activeKey uint64
+type darwinLegacyOnlyHandler struct {
+	platform.Handler
+	state platform.TextState
 }
 
-func (h *darwinSessionOnlyHandler) TextInputSessionActive(fieldKey uint64) bool {
-	return h.activeKey == fieldKey
-}
-
-type darwinFocusOnlyHandler struct {
-	recorder
-	focusedID string
-}
-
-func (h *darwinFocusOnlyHandler) TextInputFocused(id string) bool {
-	return h.focusedID == id
+func (h *darwinLegacyOnlyHandler) TextState() (platform.TextState, bool) {
+	return h.state, true
 }
 
 func TestDarwinPreeditEventSelectionRange(t *testing.T) {
@@ -274,37 +268,37 @@ func TestDarwinPreeditEventSelectionRange(t *testing.T) {
 			name:     "empty_clears",
 			text:     "",
 			selected: nsRange{Location: 0, Length: 0},
-			want:     platform.PreeditEvent{},
+			want:     platform.PreeditEvent{Session: 5},
 		},
 		{
 			name:     "nsnotfound_hides_caret",
 			text:     "你好",
 			selected: nsRange{Location: nsNotFound, Length: 0},
-			want:     platform.PreeditEvent{Text: "你好", HasSelection: false},
+			want:     platform.PreeditEvent{Session: 5, Text: "你好", HasSelection: false},
 		},
 		{
 			name:     "caret_only_surrogate_does_not_expand",
 			text:     "😀x",
 			selected: nsRange{Location: 1, Length: 0},
-			want:     platform.PreeditEvent{Text: "😀x", SelStart: 0, SelEnd: 0, HasSelection: true},
+			want:     platform.PreeditEvent{Session: 5, Text: "😀x", SelStart: 0, SelEnd: 0, HasSelection: true},
 		},
 		{
 			name:     "selection_range_preserves_length_utf8",
 			text:     "a你好b",
 			selected: nsRange{Location: 1, Length: 2},
-			want:     platform.PreeditEvent{Text: "a你好b", SelStart: 1, SelEnd: 7, HasSelection: true},
+			want:     platform.PreeditEvent{Session: 5, Text: "a你好b", SelStart: 1, SelEnd: 7, HasSelection: true},
 		},
 		{
 			name:     "selection_range_surrogate_widens_end",
 			text:     "a😀b",
 			selected: nsRange{Location: 1, Length: 1},
-			want:     platform.PreeditEvent{Text: "a😀b", SelStart: 1, SelEnd: 5, HasSelection: true},
+			want:     platform.PreeditEvent{Session: 5, Text: "a😀b", SelStart: 1, SelEnd: 5, HasSelection: true},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := darwinPreeditEvent(tc.text, tc.selected); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("darwinPreeditEvent(%q, %+v) = %+v, want %+v", tc.text, tc.selected, got, tc.want)
+			if got := darwinPreeditEvent(5, tc.text, tc.selected); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("darwinPreeditEvent(5, %q, %+v) = %+v, want %+v", tc.text, tc.selected, got, tc.want)
 			}
 		})
 	}
@@ -315,20 +309,23 @@ type darwinZeroMarkHandler struct {
 	state platform.TextState
 }
 
-func (h *darwinZeroMarkHandler) TextState() (platform.TextState, bool) {
+func (h *darwinZeroMarkHandler) TextStateFor(session uint64) (platform.TextState, bool) {
+	if session == 0 {
+		return platform.TextState{}, false
+	}
 	return h.state, true
 }
 
 func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
-	// Compile-time assertion for platform.CompositionController (D4672).
+	// Compile-time assertion for platform.CompositionController (D4676).
 	var ctrl platform.CompositionController = (*window)(nil)
 	if ctrl != (*window)(nil) {
 		t.Fatal("unexpected nil interface assertion")
 	}
 
 	doc := &fakeDoc{text: "a😀b", caret: len("a😀b")}
-	rec := &recorder{doc: doc}
-	w := &window{ready: true, h: rec, ime: imeState{drawn: true, fieldKey: 1}}
+	rec := &recorder{doc: doc, activeSession: 1}
+	w := &window{ready: true, h: rec, ime: imeState{drawn: true, session: 1}}
 
 	// 1. Marked text with non-empty selected.Length reports UTF-8 byte range.
 	w.imeSetMarkedText("你好x", nsRange{Location: 1, Length: 1}, noRange)
@@ -348,14 +345,14 @@ func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
 		t.Fatalf("after replacementRange commit: doc=%q", doc.text)
 	}
 
-	// 4. Plain typing without composition or replacementRange keeps Handler.Text.
+	// 4. Plain non-composition insertText delivers Session-bound IMECommit (D4676).
 	w.imeInsertText("!", noRange)
-	wantLog(t, rec, "plain typing", "text:!")
+	wantLog(t, rec, "non-composition insertText via IMECommit", "imecommit:!")
 	if doc.text != "aZ!b世界" {
-		t.Fatalf("after plain text: doc=%q", doc.text)
+		t.Fatalf("after non-composition IMECommit: doc=%q", doc.text)
 	}
 
-	// 5. Empty insertText while composing cancels via PreeditEvent{} (not empty IMECommit, P2-1).
+	// 5. Empty insertText while composing cancels via PreeditEvent{Session} (not empty IMECommit).
 	w.imeSetMarkedText("取消", nsRange{Location: 2}, noRange)
 	wantLog(t, rec, "preedit before empty insertText cancel", "preedit:取消@6")
 	w.imeInsertText("", noRange)
@@ -364,27 +361,29 @@ func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
 		t.Fatalf("after empty insertText cancel: state=%+v", doc.state())
 	}
 
-	// 6. Zero-length marked range in commitComposition cancels via PreeditEvent{} (P2-1).
+	// 6. Zero-length marked range in commitComposition cancels via PreeditEvent{Session}.
 	zm := &darwinZeroMarkHandler{
 		state: platform.TextState{Text: "abc", SelStart: 1, SelEnd: 1, MarkStart: 1, MarkEnd: 1},
 	}
-	wZero := &window{ready: true, h: zm, ime: imeState{drawn: true, fieldKey: 2}}
+	wZero := &window{ready: true, h: zm, ime: imeState{drawn: true, session: 2}}
 	if !wZero.commitComposition() {
 		t.Fatal("commitComposition with zero-length mark returned false")
 	}
 	wantLog(t, &zm.recorder, "zero-length commitComposition uses Preedit", "preedit:@0")
 
-	// 7. Exported CommitComposition commits active composition atomically via IMECommit.
+	// 7. Exported CommitComposition(session) commits matching session only.
 	w.imeSetMarkedText("拼", nsRange{Location: 1}, noRange)
 	wantLog(t, rec, "preedit before CommitComposition", "preedit:拼@3")
 	if err := loadRuntime(); err != nil {
 		t.Fatal(err)
 	}
 	onAnyMain(t, func() {
-		w.CommitComposition()
+		w.CommitComposition(0)
+		w.CommitComposition(99)
+		w.CommitComposition(1)
 		// Closed window is a safe no-op.
 		w.closed = true
-		w.CommitComposition()
+		w.CommitComposition(1)
 	})
 	wantLog(t, rec, "CommitComposition atomic", "imecommit:拼")
 	if doc.text != "aZ!拼b世界" || composing(doc.state()) {
@@ -392,101 +391,80 @@ func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
 	}
 }
 
-func TestDarwinSessionFieldKeyResetSeqAndFrameChecks(t *testing.T) {
-	// Discard predicate covers anonymous FieldKey switching, CompositionResetSeq, and no-op selection moves.
-	anon1 := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 0, SelEnd: 0, CompositionResetSeq: 0}
-	anon1Sel := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 2, SelEnd: 4, CompositionResetSeq: 0}
-	anon1AX := &platform.TextInput{FieldKey: 10, ID: "ax-10", SelStart: 2, SelEnd: 4, CompositionResetSeq: 0}
-	anon1Reset := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 2, SelEnd: 4, CompositionResetSeq: 1}
-	anon2 := &platform.TextInput{FieldKey: 11, ID: "", SelStart: 0, SelEnd: 0, CompositionResetSeq: 0}
+func TestDarwinSessionAndFailClosedQueries(t *testing.T) {
+	// Discard predicate covers Session switching, ID-only updates within the same Session, and clearing.
+	anon1 := &platform.TextInput{Session: 10, ID: "", SelStart: 0, SelEnd: 0}
+	anon1Sel := &platform.TextInput{Session: 10, ID: "", SelStart: 2, SelEnd: 4}
+	anon1AX := &platform.TextInput{Session: 10, ID: "ax-10", SelStart: 2, SelEnd: 4}
+	anon2 := &platform.TextInput{Session: 11, ID: "", SelStart: 0, SelEnd: 0}
 
-	s1 := platform.TextInputSessionOf(anon1)
-	if darwinSessionShouldDiscard(false, platform.TextInputSession{}, 0, anon1) {
+	if darwinSessionShouldDiscard(false, 0, anon1) {
 		t.Fatal("undrawn initial focus should not discard")
 	}
-	if darwinSessionShouldDiscard(true, s1, 0, anon1Sel) {
-		t.Fatal("selection-only update within same FieldKey must not discard")
+	if darwinSessionShouldDiscard(true, 10, anon1Sel) {
+		t.Fatal("selection-only update within same Session must not discard")
 	}
-	if darwinSessionShouldDiscard(true, s1, 0, anon1AX) {
-		t.Fatal("adding AX ID to same FieldKey must not discard")
+	if darwinSessionShouldDiscard(true, 10, anon1AX) {
+		t.Fatal("adding AX ID to same Session must not discard")
 	}
-	if !darwinSessionShouldDiscard(true, s1, 0, anon1Reset) {
-		t.Fatal("CompositionResetSeq bump within same FieldKey must discard")
+	if !darwinSessionShouldDiscard(true, 10, anon2) {
+		t.Fatal("switching Session must discard")
 	}
-	if !darwinSessionShouldDiscard(true, s1, 0, anon2) {
-		t.Fatal("switching anonymous FieldKey must discard")
+	if !darwinSessionShouldDiscard(true, 10, &platform.TextInput{ID: "ax-only"}) {
+		t.Fatal("switching from active Session to Session 0 must discard")
 	}
-	if !darwinSessionShouldDiscard(true, s1, 0, nil) {
+	if !darwinSessionShouldDiscard(true, 10, nil) {
 		t.Fatal("clearing TextInput to nil must discard")
 	}
 
-	// setDrawn updates session, resetSeq, and keeps anonymous fields working cleanly without view.
+	// setDrawn copies fields by value and tracks Session cleanly.
 	w := &window{ready: true, h: &recorder{}}
-	if toggled, applied := w.setDrawn(anon1); !toggled || !applied || w.ime.session() != s1 || w.ime.resetSeq != 0 {
+	if toggled, applied := w.setDrawn(anon1); !toggled || !applied || w.ime.session != 10 {
 		t.Fatalf("initial setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
-	if toggled, applied := w.setDrawn(anon1Reset); toggled || !applied || w.ime.session() != s1 || w.ime.resetSeq != 1 {
-		t.Fatalf("resetSeq setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
+	if toggled, applied := w.setDrawn(anon1AX); toggled || !applied || w.ime.session != 10 || w.ime.id != "ax-10" {
+		t.Fatalf("same-session AX ID update mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
-	if toggled, applied := w.setDrawn(nil); !toggled || !applied || w.ime.drawn || w.ime.session().Active() {
+	if toggled, applied := w.setDrawn(nil); !toggled || !applied || w.ime.drawn || w.ime.session != 0 {
 		t.Fatalf("nil setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
 
-	// Frame-intervening check prefers TextInputSessionHandler when FieldKey != 0.
-	sh := &darwinSessionOnlyHandler{activeKey: 10}
-	sh.doc = &fakeDoc{text: "ok", caret: 2}
-	wSess := &window{ready: true, h: sh}
+	// imeTextState queries TextInputSessionReader strictly with no fallback.
+	rec := &recorder{doc: &fakeDoc{text: "ok", caret: 2}, activeSession: 10}
+	wSess := &window{ready: true, h: rec}
 	wSess.setDrawn(anon1)
-	if _, ok := wSess.textState(); !ok {
-		t.Fatal("active FieldKey session should return TextState")
+	if _, sess, ok := wSess.imeTextState(); !ok || sess != 10 {
+		t.Fatalf("active Session should return TextState, got sess=%d ok=%v", sess, ok)
 	}
-	sh.activeKey = 99
-	if _, ok := wSess.textState(); ok {
-		t.Fatal("inactive FieldKey session must reject TextState")
+	rec.activeSession = 99
+	if _, _, ok := wSess.imeTextState(); ok {
+		t.Fatal("mismatched Session must reject imeTextState")
 	}
 
-	// Fallback to TextInputFocusHandler for legacy ID-only callers.
-	fh := &darwinFocusOnlyHandler{focusedID: "legacy"}
-	fh.doc = &fakeDoc{text: "ok", caret: 2}
-	wLegacy := &window{ready: true, h: fh}
+	// Session == 0 never falls back to ID, and legacy Handler without TextInputSessionReader fails closed.
+	legacy := &darwinLegacyOnlyHandler{state: platform.TextState{Text: "ok", SelStart: 2, SelEnd: 2, MarkStart: -1, MarkEnd: -1}}
+	wLegacy := &window{ready: true, h: legacy}
 	wLegacy.setDrawn(&platform.TextInput{ID: "legacy"})
-	if _, ok := wLegacy.textState(); !ok {
-		t.Fatal("focused legacy ID should return TextState")
+	if _, _, ok := wLegacy.imeTextState(); ok {
+		t.Fatal("Session == 0 must fail closed on imeTextState")
 	}
-	fh.focusedID = "other"
-	if _, ok := wLegacy.textState(); ok {
-		t.Fatal("unfocused legacy ID must reject TextState")
+	wLegacy.setDrawn(&platform.TextInput{Session: 12, ID: "legacy"})
+	if _, _, ok := wLegacy.imeTextState(); ok {
+		t.Fatal("handler without TextInputSessionReader must fail closed on imeTextState")
 	}
 }
 
 type darwinReentrantIMEHandler struct {
 	recorder
-	activeKey       uint64
-	onSessionActive func(uint64) bool
-	onTextState     func()
-	onSelectText    func()
-	onIMECommit     func(platform.IMECommitEvent)
+	onTextState func()
+	onIMECommit func(platform.IMECommitEvent)
 }
 
-func (h *darwinReentrantIMEHandler) TextInputSessionActive(key uint64) bool {
-	if h.onSessionActive != nil {
-		return h.onSessionActive(key)
-	}
-	return h.activeKey == key
-}
-
-func (h *darwinReentrantIMEHandler) TextState() (platform.TextState, bool) {
+func (h *darwinReentrantIMEHandler) TextStateFor(session uint64) (platform.TextState, bool) {
 	if h.onTextState != nil {
 		h.onTextState()
 	}
-	return h.recorder.TextState()
-}
-
-func (h *darwinReentrantIMEHandler) SelectText(start, end int) {
-	h.recorder.SelectText(start, end)
-	if h.onSelectText != nil {
-		h.onSelectText()
-	}
+	return h.recorder.TextStateFor(session)
 }
 
 func (h *darwinReentrantIMEHandler) IMECommit(ev platform.IMECommitEvent) {
@@ -549,40 +527,27 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		view := send(objc.ID(viewCls), "new")
 		defer send(view, "release")
 
-		// 1. textState rejects reentrant close or session switch inside CheckTextInputSession or TextState.
-		h := &darwinReentrantIMEHandler{activeKey: 1}
+		// 1. imeTextState rejects reentrant close or session switch inside TextStateFor.
+		h := &darwinReentrantIMEHandler{}
+		h.activeSession = 1
 		h.doc = &fakeDoc{text: "abc", caret: 3}
 		w := &window{ready: true, h: h, view: view}
-		w.setDrawn(&platform.TextInput{FieldKey: 1})
-		h.onSessionActive = func(uint64) bool {
-			w.setDrawn(&platform.TextInput{FieldKey: 2})
-			return true
+		w.setDrawn(&platform.TextInput{Session: 1})
+		h.onTextState = func() {
+			w.setDrawn(&platform.TextInput{Session: 2})
 		}
-		if _, ok := w.textState(); ok {
-			t.Error("textState succeeded after reentrant setDrawn inside TextInputSessionActive")
+		if _, _, ok := w.imeTextState(); ok {
+			t.Error("imeTextState succeeded after reentrant setDrawn inside TextStateFor")
 		}
-		h.onSessionActive = nil
-		h.activeKey = 2
+		h.onTextState = nil
+		h.activeSession = 2
 		h.onTextState = func() { w.closed = true }
-		if _, ok := w.textState(); ok {
-			t.Error("textState succeeded after reentrant close inside TextState")
+		if _, _, ok := w.imeTextState(); ok {
+			t.Error("imeTextState succeeded after reentrant close inside TextStateFor")
 		}
 		h.onTextState = nil
 
-		// 2. imeSetMarkedText aborts Preedit when SelectText reentrantly switches session.
-		w = &window{ready: true, h: h, view: view}
-		h.activeKey = 1
-		h.doc = &fakeDoc{text: "abc", caret: 3}
-		w.setDrawn(&platform.TextInput{FieldKey: 1})
-		h.takeLog()
-		h.onSelectText = func() {
-			w.setDrawn(&platform.TextInput{FieldKey: 2})
-		}
-		w.imeSetMarkedText("ni", nsRange{Location: 2}, nsRange{Location: 0, Length: 1})
-		h.onSelectText = nil
-		wantLog(t, &h.recorder, "reentrant SelectText aborts Preedit", "select:0-1")
-
-		// 3. Recursive CommitComposition commits once; normal CommitComposition with w.view != 0 runs withPool + discardInput.
+		// 2. Recursive CommitComposition commits once; normal CommitComposition with w.view != 0 runs withPool + discardInput.
 		discards := 0
 		var sawMuted bool
 		activeICDiscard = func() {
@@ -590,89 +555,75 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 			sawMuted = w.ime.muted
 		}
 		w = &window{ready: true, h: h, view: view}
-		h.activeKey = 10
+		h.activeSession = 10
 		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "拼", preeditCaret: 3}
-		w.setDrawn(&platform.TextInput{FieldKey: 10})
+		w.setDrawn(&platform.TextInput{Session: 10})
 		h.takeLog()
 		reenteredCommit := false
 		h.onIMECommit = func(platform.IMECommitEvent) {
 			if !reenteredCommit {
 				reenteredCommit = true
-				w.CommitComposition()
+				w.CommitComposition(10)
 			}
 		}
-		w.CommitComposition()
+		w.CommitComposition(10)
 		h.onIMECommit = nil
 		wantLog(t, &h.recorder, "recursive CommitComposition single delivery", "imecommit:拼")
 		if discards != 1 || !sawMuted || w.ime.muted {
 			t.Errorf("CommitComposition discard state: discards=%d sawMuted=%v postMuted=%v", discards, sawMuted, w.ime.muted)
 		}
 
-		// 4. endComposition skips discardInput when IMECommit reentrantly switches session.
+		// 3. endComposition skips discardInput when IMECommit reentrantly switches session.
 		discards = 0
 		activeICDiscard = func() { discards++ }
 		w = &window{ready: true, h: h, view: view}
-		h.activeKey = 20
+		h.activeSession = 20
 		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "词", preeditCaret: 3}
-		w.setDrawn(&platform.TextInput{FieldKey: 20})
+		w.setDrawn(&platform.TextInput{Session: 20})
 		h.takeLog()
 		h.onIMECommit = func(platform.IMECommitEvent) {
-			// Reentrant switch into FieldKey 21 triggers its own discard during setDrawn (1);
-			// endComposition must NOT fire a second discard against FieldKey 21 after returning.
-			w.setDrawn(&platform.TextInput{FieldKey: 21})
+			// Reentrant switch into Session 21 triggers its own discard during setDrawn (1);
+			// endComposition must NOT fire a second discard against Session 21 after returning.
+			w.setDrawn(&platform.TextInput{Session: 21})
 		}
 		w.endComposition()
 		h.onIMECommit = nil
-		if discards != 1 || w.ime.fieldKey != 21 {
-			t.Errorf("endComposition discarded new session: discards=%d fieldKey=%d", discards, w.ime.fieldKey)
+		if discards != 1 || w.ime.session != 21 {
+			t.Errorf("endComposition discarded new session: discards=%d session=%d", discards, w.ime.session)
 		}
 
-		// 5. setDrawn aborts stale writeback when discardInput reentrantly invokes setDrawn.
+		// 4. setDrawn aborts stale writeback when discardInput reentrantly invokes setDrawn.
 		w = &window{ready: true, h: h, view: view}
-		w.setDrawn(&platform.TextInput{FieldKey: 30})
+		w.setDrawn(&platform.TextInput{Session: 30})
 		reenteredSet := false
 		activeICDiscard = func() {
 			if !reenteredSet {
 				reenteredSet = true
-				w.setDrawn(&platform.TextInput{FieldKey: 32})
+				w.setDrawn(&platform.TextInput{Session: 32})
 			}
 		}
-		toggled, applied := w.setDrawn(&platform.TextInput{FieldKey: 31})
-		if toggled || applied || w.ime.fieldKey != 32 {
-			t.Errorf("reentrant setDrawn clobbered: toggled=%v applied=%v fieldKey=%d", toggled, applied, w.ime.fieldKey)
+		toggled, applied := w.setDrawn(&platform.TextInput{Session: 31})
+		if toggled || applied || w.ime.session != 32 {
+			t.Errorf("reentrant setDrawn clobbered: toggled=%v applied=%v session=%d", toggled, applied, w.ime.session)
 		}
 
-		// 6. CommitComposition/endComposition still calls discardInput once when
-		//    IMECommit synchronously refreshes same-session TextInput metadata (P1-1).
+		// 5. CommitComposition/endComposition still calls discardInput once when
+		//    IMECommit synchronously refreshes same-session TextInput metadata.
 		discards = 0
 		activeICDiscard = func() { discards++ }
 		w = &window{ready: true, h: h, view: view}
-		h.activeKey = 40
+		h.activeSession = 40
 		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "词", preeditCaret: 3}
-		w.setDrawn(&platform.TextInput{FieldKey: 40, CaretX: 10, CaretY: 10, CaretH: 16})
+		w.setDrawn(&platform.TextInput{Session: 40, CaretX: 10, CaretY: 10, CaretH: 16})
 		h.takeLog()
 		h.onIMECommit = func(platform.IMECommitEvent) {
-			w.setDrawn(&platform.TextInput{FieldKey: 40, SelStart: 4, SelEnd: 4, CaretX: 30, CaretY: 10, CaretH: 16})
+			w.setDrawn(&platform.TextInput{Session: 40, SelStart: 4, SelEnd: 4, CaretX: 30, CaretY: 10, CaretH: 16})
 		}
-		w.CommitComposition()
+		w.CommitComposition(40)
 		h.onIMECommit = nil
 		wantLog(t, &h.recorder, "same-session refresh during CommitComposition", "imecommit:词")
 		if discards != 1 {
 			t.Errorf("same-session setDrawn inside CommitComposition skipped discardInput: discards=%d, want 1", discards)
 		}
-
-		// 7. imeSetMarkedText still delivers Preedit when SelectText synchronously
-		//    refreshes same-session TextInput metadata (P1-1).
-		w = &window{ready: true, h: h, view: view}
-		h.activeKey = 50
-		h.doc = &fakeDoc{text: "abc", caret: 3}
-		w.setDrawn(&platform.TextInput{FieldKey: 50, CaretX: 10, CaretY: 10, CaretH: 16})
-		h.takeLog()
-		h.onSelectText = func() {
-			w.setDrawn(&platform.TextInput{FieldKey: 50, SelStart: 0, SelEnd: 1, CaretX: 20, CaretY: 10, CaretH: 16})
-		}
-		w.imeSetMarkedText("ni", nsRange{Location: 2}, nsRange{Location: 0, Length: 1})
-		h.onSelectText = nil
-		wantLog(t, &h.recorder, "same-session refresh during imeSetMarkedText delivers Preedit", "select:0-1", "preedit:ni@2")
 	})
 }

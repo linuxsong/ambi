@@ -334,9 +334,13 @@ func (p *plat) deliverPreedit() {
 			}
 			continue
 		}
+		session := w.textSession
 		w.preeditDirty = false
 		w.preeditFromXIM = false
+		if session == 0 {
+			continue
+		}
 		imTrace("preedit window=%d text=%q caret=%d", w.id, s, caret)
-		w.h.Preedit(x11PreeditEvent(s, caret))
+		w.h.Preedit(x11PreeditEvent(session, s, caret))
 	}
 }

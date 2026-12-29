@@ -18,9 +18,8 @@ type imeState struct {
 	focused      bool     // The framework HWND, rather than a native child, has keyboard focus.
 	enabled      bool     // the window has its input context
 	field        bool     // a text field is focused
-	id           string   // its accessibility ID
-	fieldKey     uint64   // non-zero monotonic IME session key (D4672)
-	resetSeq     uint32   // last CompositionResetSeq within session
+	id           string   // optional accessibility semantic ID
+	session      uint64   // process-wide monotonic non-zero IME session token (D4676)
 	secure       bool     // it is a password field
 	generation   uint64   // changes with the field or input context, including a switch back
 	textInputSeq uint64   // monotonic revision incremented on every SetTextInput
@@ -112,23 +111,8 @@ func (w *window) imeComposition(lParam uintptr) {
 	w.applyIMEComposition(hasResult, resultText, hasComp, compText, compCaret)
 }
 
-func (m imeState) session() platform.TextInputSession {
-	return platform.NewTextInputSession(m.fieldKey, m.id)
-}
-
 func (w *window) imeTargetCurrent(generation uint64) bool {
-	if w.closed || !w.ime.enabled || w.ime.stale || w.ime.generation != generation {
-		return false // SetTextInput already dropped the old composition.
-	}
-	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
-		// Target already changed between frames: cancel silently without
-		// sending Preedit("") to the newly focused field (P1-4).
-		if !w.closed && w.ime.generation == generation {
-			w.dropCompositionSilent()
-		}
-		return false
-	}
-	return !w.closed && w.ime.enabled && !w.ime.stale && w.ime.generation == generation
+	return !w.closed && w.ime.focused && w.ime.enabled && !w.ime.stale && w.ime.session != 0 && w.ime.generation == generation
 }
 
 // applyIMEComposition atomically delivers a WM_IME_COMPOSITION payload
@@ -139,7 +123,8 @@ func (w *window) applyIMEComposition(hasResult bool, resultText string, hasComp 
 	if !w.imeTargetCurrent(generation) {
 		return false
 	}
-	plan := win32PlanComposition(hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
+	session := w.ime.session
+	plan := win32PlanComposition(session, hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
 	switch plan.action {
 	case win32IMECommit:
 		w.ime.commitSeq++
@@ -186,18 +171,19 @@ func (w *window) deliverPreedit(s string, caret int, ev platform.PreeditEvent) {
 
 // setPreedit reports the composition if it changed.
 func (w *window) setPreedit(s string, caret int) {
-	w.deliverPreedit(s, caret, win32PreeditEvent(s, caret))
+	w.deliverPreedit(s, caret, win32PreeditEvent(w.ime.session, s, caret))
 }
 
 func (w *window) composing() bool { return w.ime.started || w.ime.preedit != "" }
 
 var _ platform.CompositionController = (*window)(nil)
 
-// CommitComposition completes any active native composition before hiding.
-func (w *window) CommitComposition() {
-	if !w.closed {
-		w.commitComposition()
+// CommitComposition completes any active native composition for session (D4676).
+func (w *window) CommitComposition(session uint64) {
+	if session == 0 || w.closed || !w.ime.focused || !w.ime.enabled || w.ime.stale || w.ime.session != session {
+		return
 	}
+	w.commitComposition()
 }
 
 // commitComposition ends the composition as committed text, when the user
@@ -215,6 +201,7 @@ func (w *window) commitCompositionWith(complete, cancel func()) {
 		return
 	}
 	gen := w.ime.generation
+	session := w.ime.session
 	commitSeq := w.ime.commitSeq
 	complete()
 	if w.closed {
@@ -232,11 +219,15 @@ func (w *window) commitCompositionWith(complete, cancel func()) {
 		if pre = sanitizeText(pre); pre != "" {
 			w.ime.commitSeq++
 			w.p.enterUI()
-			w.h.IMECommit(platform.IMECommitEvent{Text: pre})
+			w.h.IMECommit(platform.IMECommitEvent{
+				Session:         session,
+				FromComposition: true,
+				Text:            pre,
+			})
 			w.p.leaveUI()
 		} else {
 			w.p.enterUI()
-			w.h.Preedit(platform.PreeditEvent{})
+			w.h.Preedit(platform.PreeditEvent{Session: session})
 			w.p.leaveUI()
 		}
 		if !w.closed && w.ime.generation == gen {
@@ -267,16 +258,10 @@ func (w *window) dropCompositionSilentWith(cancel func()) {
 	cancel()
 }
 
-// dropComposition ends the composition without committing it, when the
-// focused field changes: the ui has already committed or dropped what it
-// showed (CommitsCompositionOnBlur), so nothing may land in the next
-// field.
+// dropComposition cancels the native composition without committing or
+// echoing Preedit({}) when the IME session changes (D4676).
 func (w *window) dropComposition() {
-	if !w.composing() {
-		return
-	}
-	w.cancelComposition()
-	w.setPreedit("", 0)
+	w.dropCompositionSilent()
 }
 
 // cancelComposition makes the input method drop its composition. Input
@@ -377,15 +362,16 @@ func (w *window) placeIME() {
 // the box of a character of the composition in a multi-line editor
 // (TextState and TextRect), otherwise the caret.
 func (w *window) queryCharPosition(q *imeCharPosition) bool {
-	if !w.ime.enabled || q.size < uint32(unsafe.Sizeof(*q)) {
+	if !w.ime.enabled || w.ime.session == 0 || q.size < uint32(unsafe.Sizeof(*q)) {
 		return false
 	}
+	session := w.ime.session
 	s := w.scale()
 	c := w.ime.spot.caretRect(s)
 	w.p.enterUI()
-	if st, ok := w.h.TextState(); ok && !w.closed {
+	if st, ok := platform.QueryTextState(w.h, session); ok && !w.closed {
 		if at, ok := markedOffset(st, int(q.charPos)); ok {
-			if x, y, _, height, ok := w.h.TextRect(at, at); ok && height > 0 {
+			if x, y, _, height, ok := platform.QueryTextRect(w.h, session, at, at); ok && height > 0 {
 				c = caretBox(x, y, height, s)
 			}
 		}
@@ -403,50 +389,37 @@ func (w *window) queryCharPosition(q *imeCharPosition) bool {
 	return true
 }
 
-// SetTextInput implements platform.Window. The window has its input
-// context only for a focused text field that is not a password field;
-// the input method's windows follow the field's caret, and a composition
-// is dropped when the focused field changes.
+// SetTextInput implements platform.Window. It copies needed fields by value,
+// attaches the default input context only for a non-zero non-secure Session,
+// and silently retires any previous composition when the session changes
+// (D4676).
 func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
 	w.ime.textInputSeq++
 	seq := w.ime.textInputSeq
-	field := ti != nil
-	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
-	if field {
-		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
+	id, secure := "", false
+	session := platform.ActiveIMESession(ti)
+	if ti != nil {
+		id, secure = ti.ID, ti.Secure
 	}
-	prevSession := w.ime.session()
-	prevID := w.ime.id
-	switch win32SessionResetKindFor(w.ime.field, prevSession, w.ime.secure, w.ime.resetSeq, ti) {
-	case win32SessionChanged:
-		w.ime.generation++
-		live, checked := platform.CheckTextInputSession(w.h, prevSession, prevID)
-		if w.closed || w.ime.textInputSeq != seq {
-			return
-		}
-		if checked && !live {
-			w.dropCompositionSilent()
-		} else {
-			w.dropComposition()
-		}
-		if w.closed || w.ime.textInputSeq != seq {
-			return
-		}
-	case win32SessionResetSame:
+	field := session != 0
+	var spot textSpot
+	if field {
+		spot = spotOf(ti)
+	}
+	if win32SessionResetKindFor(w.ime.session, w.ime.secure, ti) == win32SessionChanged {
 		w.ime.generation++
 		w.dropCompositionSilent()
 		if w.closed || w.ime.textInputSeq != seq {
 			return
 		}
-	case win32SessionKeep:
 	}
-	w.ime.field, w.ime.id, w.ime.fieldKey, w.ime.secure, w.ime.resetSeq = field, id, fieldKey, secure, resetSeq
+	w.ime.field, w.ime.id, w.ime.session, w.ime.secure = field, id, session, secure
 	changed := w.syncIMEContext()
 	if !w.closed && field && !secure {
-		if spot := spotOf(ti); changed || spot != w.ime.spot {
+		if changed || spot != w.ime.spot {
 			w.ime.spot = spot
 			w.placeIME()
 		}
@@ -459,7 +432,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 // syncIMEContext keeps the default context on the focused framework HWND.
 // A WebView2 child manages its own keyboard focus and input context.
 func (w *window) syncIMEContext() bool {
-	enabled := w.ime.focused && w.ime.field && !w.ime.secure
+	enabled := w.ime.focused && w.ime.session != 0 && !w.ime.secure
 	if enabled == w.ime.enabled {
 		return false
 	}
@@ -472,7 +445,3 @@ func (w *window) syncIMEContext() bool {
 	call(procImmAssociateContextEx, w.hwnd, 0, flags)
 	return true
 }
-
-// CommitsCompositionOnBlur implements platform.Window: a composition the
-// user leaves is committed, as native edit controls do.
-func (w *window) CommitsCompositionOnBlur() bool { return true }

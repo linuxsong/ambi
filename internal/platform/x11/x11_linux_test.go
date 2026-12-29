@@ -661,7 +661,7 @@ func TestX11Input(t *testing.T) {
 		tx.setFocus(tx.dpy, w.id, 2 /* RevertToParent */, 0)
 		tx.sync()
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "field", X: 10, Y: 20, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 1, ID: "field", X: 10, Y: 20, W: 120, H: 24}) })
 		// The event loop focuses the context and sends the spot (syncIM).
 		h.waitFor("input context synced", func() bool { return w.ic == 0 || !w.focusPending && !w.spotPending })
 		h.do(func() {
@@ -943,7 +943,7 @@ func TestX11ScaledWindow(t *testing.T) {
 			if !moved {
 				t.Errorf("no PointerMove at 50,30: %+v", r.pointers)
 			}
-			w.SetTextInput(&platform.TextInput{X: 20, Y: 10, W: 50, H: 30})
+			w.SetTextInput(&platform.TextInput{Session: 1, X: 20, Y: 10, W: 50, H: 30})
 			if w.ic != 0 && w.spot != (xPoint{40, 80}) {
 				t.Errorf("spot %+v, want {40 80}", w.spot)
 			}

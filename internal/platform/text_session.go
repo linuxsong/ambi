@@ -1,63 +1,117 @@
 package platform
 
-// TextInputSession identifies a focused IME session independently of whether
-// the field carries an accessibility semantic ID (D4672).
-// When FieldKey != 0, FieldKey is authoritative and ID is ignored for equality
-// so anonymous fields (ID == "") have a stable identity and dynamically
-// assigned accessibility IDs do not spuriously interrupt active compositions.
-// When FieldKey == 0, non-empty ID acts as a compatibility fallback for legacy
-// callers and tests that do not assign FieldKey.
-type TextInputSession struct {
-	FieldKey uint64
-	ID       string
-}
-
-// NewTextInputSession builds the canonical IME session identity from (fieldKey, id).
-func NewTextInputSession(fieldKey uint64, id string) TextInputSession {
-	if fieldKey != 0 {
-		return TextInputSession{FieldKey: fieldKey}
+// ActiveIMESession returns the non-zero IME session token declared by ti, or 0
+// when ti is nil, marked Secure, or has Session == 0 (never falls back to ID,
+// D4676).
+func ActiveIMESession(ti *TextInput) uint64 {
+	if ti == nil || ti.Secure {
+		return 0
 	}
-	return TextInputSession{ID: id}
+	return ti.Session
 }
 
-// TextInputSessionOf returns the canonical IME session identity for ti.
-// A nil ti or one with both FieldKey == 0 and ID == "" yields the zero value.
-func TextInputSessionOf(ti *TextInput) TextInputSession {
-	if ti == nil {
-		return TextInputSession{}
+// QueryTextState performs a fail-closed, session-scoped TextState read via
+// TextInputSessionReader. It returns (zero, false) when h is nil, session == 0,
+// or h does not implement TextInputSessionReader (never falls back to
+// sessionless Handler.TextState, D4676).
+func QueryTextState(h Handler, session uint64) (TextState, bool) {
+	if h == nil || session == 0 {
+		return TextState{}, false
 	}
-	return NewTextInputSession(ti.FieldKey, ti.ID)
+	r, ok := h.(TextInputSessionReader)
+	if !ok {
+		return TextState{}, false
+	}
+	return r.TextStateFor(session)
 }
 
-// Active reports whether s identifies a focused IME session.
-func (s TextInputSession) Active() bool {
-	return s.FieldKey != 0 || s.ID != ""
+// QueryTextRect performs a fail-closed, session-scoped TextRect read via
+// TextInputSessionReader (never falls back to sessionless Handler.TextRect,
+// D4676).
+func QueryTextRect(h Handler, session uint64, start, end int) (x, y, w, hOut float32, ok bool) {
+	if h == nil || session == 0 {
+		return 0, 0, 0, 0, false
+	}
+	r, has := h.(TextInputSessionReader)
+	if !has {
+		return 0, 0, 0, 0, false
+	}
+	return r.TextRectFor(session, start, end)
 }
 
-// CheckTextInputSession verifies whether (session, id) is still live on h
-// between frames. When session.FieldKey != 0, TextInputSessionHandler is
-// authoritative; if h does not implement it and id is non-empty,
-// TextInputFocusHandler is consulted as a compatibility fallback.
-// When session.FieldKey == 0, TextInputFocusHandler is consulted if present.
-// checked is false when h implements no applicable verification interface.
-func CheckTextInputSession(h Handler, session TextInputSession, id string) (live bool, checked bool) {
-	if session.FieldKey != 0 {
-		if sh, ok := h.(TextInputSessionHandler); ok {
-			return sh.TextInputSessionActive(session.FieldKey), true
-		}
-		if id != "" {
-			if fh, ok := h.(TextInputFocusHandler); ok {
-				return fh.TextInputFocused(id), true
+// QueryTextIndexAt performs a fail-closed, session-scoped TextIndexAt read via
+// TextInputSessionReader (never falls back to sessionless Handler.TextIndexAt,
+// D4676).
+func QueryTextIndexAt(h Handler, session uint64, x, y float32) int {
+	if h == nil || session == 0 {
+		return -1
+	}
+	r, ok := h.(TextInputSessionReader)
+	if !ok {
+		return -1
+	}
+	return r.TextIndexAtFor(session, x, y)
+}
+
+// QueryTextRectRange performs a fail-closed, session-scoped range geometry read
+// via TextInputSessionRangeReader (never falls back to sessionless
+// TextRectRangeHandler or Handler.TextRect, D4676).
+func QueryTextRectRange(h Handler, session uint64, start, end int) (box Rect, first, last int, ok bool) {
+	if h == nil || session == 0 {
+		return Rect{}, 0, 0, false
+	}
+	r, has := h.(TextInputSessionRangeReader)
+	if !has {
+		return Rect{}, 0, 0, false
+	}
+	return r.TextRectRangeFor(session, start, end)
+}
+
+// ValidateIMECommitEvent verifies the D4676 session invariants on ev: Session
+// must be non-zero, and when HasNextPreedit is true, NextPreedit.Session must
+// match ev.Session.
+func ValidateIMECommitEvent(ev IMECommitEvent) bool {
+	if ev.Session == 0 {
+		return false
+	}
+	if ev.HasNextPreedit && ev.NextPreedit.Session != ev.Session {
+		return false
+	}
+	return true
+}
+
+// ValidateIMESelectEvent verifies that ev carries a non-zero session matching
+// activeSession (D4676).
+func ValidateIMESelectEvent(ev IMESelectEvent, activeSession uint64) bool {
+	return activeSession != 0 && ev.Session == activeSession
+}
+
+// ValidateIMEBatchEditEvent atomically validates batch and every step against
+// activeSession (D4676). A zero session, session mismatch on the batch or any
+// step (including Commit.NextPreedit), or any unknown IMEBatchOpKind rejects
+// the entire batch.
+func ValidateIMEBatchEditEvent(batch IMEBatchEditEvent, activeSession uint64) bool {
+	if activeSession == 0 || batch.Session != activeSession {
+		return false
+	}
+	for i := range batch.Ops {
+		op := &batch.Ops[i]
+		switch op.Kind {
+		case IMEBatchOpPreedit:
+			if op.Preedit.Session != batch.Session {
+				return false
 			}
+		case IMEBatchOpCommit:
+			if op.Commit.Session != batch.Session || !ValidateIMECommitEvent(op.Commit) {
+				return false
+			}
+		case IMEBatchOpSelect:
+			if op.Select.Session != batch.Session {
+				return false
+			}
+		default:
+			return false
 		}
-		return true, false
 	}
-	checkID := session.ID
-	if checkID == "" {
-		checkID = id
-	}
-	if fh, ok := h.(TextInputFocusHandler); ok {
-		return fh.TextInputFocused(checkID), true
-	}
-	return true, false
+	return true
 }

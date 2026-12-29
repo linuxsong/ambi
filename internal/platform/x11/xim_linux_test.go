@@ -620,7 +620,7 @@ func TestX11InputMethodServer(t *testing.T) {
 		tx.setFocus(tx.dpy, w.id, 2 /* RevertToParent */, 0)
 		tx.sync()
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "field", X: 10, Y: 20, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 1, ID: "field", X: 10, Y: 20, W: 120, H: 24}) })
 		wantSpot := xPoint{clampInt16(10 * p.scale), clampInt16(44 * p.scale)}
 
 		// waitIC waits until the server has a focused context for the
@@ -671,7 +671,7 @@ func TestX11InputMethodServer(t *testing.T) {
 		commit(ic, "back")
 
 		// Moving to another field resets the context (drops a composition).
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "field2", X: 10, Y: 20, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 2, ID: "field2", X: 10, Y: 20, W: 120, H: 24}) })
 		h.waitFor("reset on field change", func() bool { return srv.received(ximResetIC) })
 
 		// Losing window focus unfocuses the context.
@@ -716,7 +716,7 @@ func TestX11OnTheSpotPreedit(t *testing.T) {
 		tx.sync()
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
 		h.do(func() {
-			w.SetTextInput(&platform.TextInput{ID: "field", X: 10, Y: 20, W: 120, H: 24, CaretX: 30, CaretY: 22, CaretH: 20})
+			w.SetTextInput(&platform.TextInput{Session: 1, ID: "field", X: 10, Y: 20, W: 120, H: 24, CaretX: 30, CaretY: 22, CaretH: 20})
 		})
 		wantSpot := xPoint{clampInt16(30 * p.scale), clampInt16(42 * p.scale)}
 		var ic fakeIC
@@ -765,11 +765,10 @@ func TestX11OnTheSpotPreedit(t *testing.T) {
 		srv.commit(ic, "ok")
 		h.waitFor("commit", func() bool { return slices.Contains(r.texts, "ok") })
 
-		// Changing fields drops a composition in progress.
+		// Changing Session silently retires a composition in progress and resets XIC (D4676).
 		srv.preeditDraw(ic, 1, 0, 0, str("x"))
 		want("second composition", "x", 1)
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "field2", X: 10, Y: 60, W: 120, H: 24}) })
-		want("dropped on field change", "", 0)
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 2, ID: "field2", X: 10, Y: 60, W: 120, H: 24}) })
 		h.waitFor("reset on field change", func() bool { return srv.received(ximResetIC) })
 
 		// ibus-x11 commits without clearing the preedit (no PREEDIT_DRAW
@@ -821,7 +820,16 @@ func TestX11SecureFieldBypassesIM(t *testing.T) {
 		tx.sync()
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
 		field := func(id string, secure bool) {
-			h.do(func() { w.SetTextInput(&platform.TextInput{ID: id, X: 10, Y: 20, W: 120, H: 24, Secure: secure}) })
+			var sess uint64
+			if !secure {
+				sess = 1
+				for i := 0; i < len(id); i++ {
+					sess = sess*131 + uint64(id[i])
+				}
+			}
+			h.do(func() {
+				w.SetTextInput(&platform.TextInput{Session: sess, ID: id, X: 10, Y: 20, W: 120, H: 24, Secure: secure})
+			})
 		}
 		focused := func(want bool) func() bool {
 			return func() bool { ic, ok := srv.ic(w.id); return ok && ic.focused == want }
@@ -896,10 +904,10 @@ func TestX11SyncCommitDuringReset(t *testing.T) {
 		tx.setFocus(tx.dpy, w.id, 2 /* RevertToParent */, 0)
 		tx.sync()
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "a", X: 10, Y: 20, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 1, ID: "a", X: 10, Y: 20, W: 120, H: 24}) })
 		h.waitFor("context with spot", func() bool { ic, ok := srv.ic(w.id); return ok && ic.focused && ic.spotSet })
 		srv.do(func() { srv.syncCommit = "x" })
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "b", X: 10, Y: 60, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 2, ID: "b", X: 10, Y: 60, W: 120, H: 24}) })
 		wantSpot := xPoint{clampInt16(10 * p.scale), clampInt16(84 * p.scale)}
 		h.waitFor("spot of the new field", func() bool { ic, _ := srv.ic(w.id); return ic.spot == wantSpot })
 		srv.mu.Lock()
@@ -935,7 +943,7 @@ func TestX11StalledServerIsWoken(t *testing.T) {
 		h.waitFor("FocusChanged(true)", func() bool { return len(r.focus) > 0 && r.focus[len(r.focus)-1] })
 		h.waitFor("context", func() bool { _, ok := srv.ic(w.id); return ok })
 		srv.do(func() { srv.stallValues = true })
-		h.do(func() { w.SetTextInput(&platform.TextInput{ID: "a", X: 10, Y: 20, W: 120, H: 24}) })
+		h.do(func() { w.SetTextInput(&platform.TextInput{Session: 1, ID: "a", X: 10, Y: 20, W: 120, H: 24}) })
 		wantSpot := xPoint{clampInt16(10 * p.scale), clampInt16(44 * p.scale)}
 		h.waitFor("spot answered", func() bool {
 			ic, _ := srv.ic(w.id)

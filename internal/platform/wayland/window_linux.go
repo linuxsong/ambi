@@ -107,7 +107,8 @@ type window struct {
 	panel         *trayPanel
 	options       platform.WindowOptions
 	title         string
-	textInput     *platform.TextInput
+	textInput     platform.TextInput
+	hasTextInput  bool
 	textInputSeq  uint64 // monotonic revision incremented on every SetTextInput
 	accessibility *windowAccessibility
 	webHosts      *linuxwpe.WindowHosts
@@ -1611,8 +1612,7 @@ func (w *window) destroyObjects() {
 		}
 	}
 }
-func (*window) CommitsCompositionOnBlur() bool { return false }
-func (*window) SetKeyCapture(bool)             {}
+func (*window) SetKeyCapture(bool) {}
 
 func (w *window) StandardTitleBarHeight() float32 {
 	if w.panel == nil && w.current.csd && !w.current.fullscreen {

@@ -214,37 +214,13 @@ func (w *Window) textActive() bool {
 	return w.acceptsInput() && w.plat.latestGeom.focused
 }
 
-func (w *Window) sessionStillFocused(session platform.TextInputSession, id string) bool {
-	live, _ := platform.CheckTextInputSession(w.handler, session, id)
-	return live
-}
-
-func (w *Window) matchesTextSession(session platform.TextInputSession, fieldID string) bool {
-	if session.FieldKey != 0 {
-		return w.text.session() == session
-	}
-	return w.text.session() == session && w.text.fieldID == fieldID
-}
-
-func (w *Window) textMsgValid(sessionGen uint64, session platform.TextInputSession, fieldID string, cancelGen uint64) bool {
-	return !w.inputStepAborted(cancelGen) &&
-		w.text.mode == textModeIME &&
-		w.text.sessionGen == sessionGen &&
-		w.matchesTextSession(session, fieldID)
-}
-
-func (w *Window) checkTextTarget(sessionGen uint64, session platform.TextInputSession, fieldID string, cancelGen uint64) bool {
-	return w.textMsgValid(sessionGen, session, fieldID, cancelGen) &&
-		w.sessionStillFocused(session, fieldID) &&
-		w.textMsgValid(sessionGen, session, fieldID, cancelGen)
-}
-
 // reconcileTextInput updates the effective text-input state, bumps sessionGen
 // when required, resolves any read-only AX link peek, handles link overflow
 // terminal clear before emitting setTextInput, and only then emits a single
-// idempotent Preedit("") clear if a session change ended an active composition.
-func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged bool, prevSession platform.TextInputSession, prevFieldID string) {
-	w.reconcileTextInputWithForce(emitPreeditClear, isFieldSwitch, metaChanged, prevSession, prevFieldID, false)
+// idempotent Preedit({Session: prevSession}) clear when a non-SetTextInput
+// deactivation (blur/hide/suspend) ended an active composition (D4676).
+func (w *Window) reconcileTextInput(emitPreeditClear, metaChanged bool, prevSession uint64) {
+	w.reconcileTextInputWithForce(emitPreeditClear, metaChanged, prevSession, false)
 }
 
 // repushActiveTextInput idempotently resends the active IME snapshot with the
@@ -253,16 +229,14 @@ func (w *Window) repushActiveTextInput() {
 	if w.closed || w.plat.quitRequested.Load() || !w.textActive() {
 		return
 	}
-	w.reconcileTextInputWithForce(false, false, false, w.text.session(), w.text.fieldID, true)
+	w.reconcileTextInputWithForce(false, false, w.text.session, true)
 }
 
 func (w *Window) reconcileTextInputWithForce(
-	emitPreeditClear, isFieldSwitch, metaChanged bool,
-	prevSession platform.TextInputSession,
-	prevFieldID string,
+	emitPreeditClear, metaChanged bool,
+	prevSession uint64,
 	forceSend bool,
 ) {
-	cancelGen := w.input.cancelGen
 	sessionChanged, prevComposing, snap, shouldSend, linkOverflow := w.text.applyTransitionWithLink(
 		w.textActive(),
 		metaChanged,
@@ -271,7 +245,6 @@ func (w *Window) reconcileTextInputWithForce(
 		},
 		forceSend,
 	)
-	nextGen, nextMode, nextSession, nextFieldID := w.text.sessionGen, w.text.mode, w.text.session(), w.text.fieldID
 	if linkOverflow {
 		w.deactivateAXTerminal()
 	}
@@ -281,22 +254,17 @@ func (w *Window) reconcileTextInputWithForce(
 		}
 		w.plat.callHostSafe("setTextInput", snap.toJSMap())
 	}
-	if !sessionChanged || !emitPreeditClear || !prevComposing {
+	if !sessionChanged || !emitPreeditClear || !prevComposing || prevSession == 0 {
 		return
 	}
-	if isFieldSwitch && !w.sessionStillFocused(prevSession, prevFieldID) {
+	if w.closed || w.plat.quitRequested.Load() {
 		return
 	}
-	if w.closed || w.plat.quitRequested.Load() || w.input.cancelGen != cancelGen ||
-		w.text.sessionGen != nextGen || w.text.mode != nextMode ||
-		!w.matchesTextSession(nextSession, nextFieldID) {
-		return
-	}
-	w.handler.Preedit(platform.PreeditEvent{})
+	w.handler.Preedit(platform.PreeditEvent{Session: prevSession})
 }
 
 func (w *Window) acceptsTextSession(sessionGen uint64) bool {
-	return w.acceptsInput() && w.text.mode == textModeIME && w.text.sessionGen == sessionGen
+	return w.acceptsInput() && w.text.mode == textModeIME && w.text.session != 0 && w.text.sessionGen == sessionGen
 }
 
 func (w *Window) handleTextPreedit(msg ControlMessage) {
@@ -306,14 +274,9 @@ func (w *Window) handleTextPreedit(msg ControlMessage) {
 	if msg.TextData == "" && !w.text.composing {
 		return
 	}
-	session := w.text.session()
-	fieldID := w.text.fieldID
-	cancelGen := w.input.cancelGen
-	if !w.checkTextTarget(msg.TextSessionGen, session, fieldID, cancelGen) {
-		return
-	}
+	session := w.text.session
 	at := w.plat.inputEventTime(msg.TimestampMs)
-	ev := platform.PreeditEvent{Text: msg.TextData}
+	ev := platform.PreeditEvent{Session: session, Text: msg.TextData}
 	if msg.TextData != "" {
 		caret := utf16OffsetToUTF8(msg.TextData, msg.TextCaretU16)
 		w.text.composing = true
@@ -330,15 +293,10 @@ func (w *Window) handleTextCommit(msg ControlMessage) {
 	if !w.acceptsTextSession(msg.TextSessionGen) {
 		return
 	}
-	session := w.text.session()
-	fieldID := w.text.fieldID
-	cancelGen := w.input.cancelGen
-	if !w.checkTextTarget(msg.TextSessionGen, session, fieldID, cancelGen) {
-		return
-	}
 	if w.text.consumeSuppressedKey(msg.OriginKeySeq) {
 		return
 	}
+	session := w.text.session
 	at := w.plat.inputEventTime(msg.TimestampMs)
 	wasComposing := w.text.composing
 	if wasComposing {
@@ -347,15 +305,15 @@ func (w *Window) handleTextCommit(msg ControlMessage) {
 	sanitized := sanitizeCommitText(msg.TextData, w.text.multiline)
 	if sanitized == "" {
 		if wasComposing {
-			deliverPreedit(w.handler, platform.PreeditEvent{}, at)
+			deliverPreedit(w.handler, platform.PreeditEvent{Session: session}, at)
 		}
 		return
 	}
-	if wasComposing || msg.TextFromComposition {
-		deliverIMECommit(w.handler, platform.IMECommitEvent{Text: sanitized}, at)
-		return
-	}
-	deliverText(w.handler, sanitized, at)
+	deliverIMECommit(w.handler, platform.IMECommitEvent{
+		Session:         session,
+		FromComposition: wasComposing || msg.TextFromComposition,
+		Text:            sanitized,
+	}, at)
 }
 
 func (w *Window) handleKey(msg ControlMessage) {
@@ -397,22 +355,21 @@ func (w *Window) handlePaste(msg webPasteMsg) {
 	}
 	gen := w.input.cancelGen
 	mode := w.text.mode
-	session := w.text.session()
-	fieldID := w.text.fieldID
+	session := w.text.session
+	sessionGen := w.text.sessionGen
 	ok := w.plat.clip.acceptPasteTarget(
 		msg,
 		mode,
-		w.text.sessionGen,
+		session,
+		sessionGen,
 		w.text.composing,
-		fieldID,
 		w.input.syncPolicyGen,
-		func(id string) bool { return w.sessionStillFocused(session, id) },
 		func() bool {
 			return !w.inputStepAborted(gen) &&
 				w.plat.latestGeom.focused &&
 				w.text.mode == mode &&
-				(mode != textModeIME || (w.text.sessionGen == msg.sessionGen && !w.text.composing)) &&
-				w.matchesTextSession(session, fieldID) &&
+				w.text.sessionGen == sessionGen &&
+				(mode != textModeIME || (session != 0 && w.text.session == session && w.text.sessionGen == msg.sessionGen && !w.text.composing)) &&
 				msg.policyGen == w.input.syncPolicyGen
 		},
 	)
@@ -539,20 +496,18 @@ func (w *Window) SetCursor(c platform.Cursor) {
 	w.plat.callHostSafe("setCursor", CursorCSS(c))
 }
 
-// SetTextInput updates the declared focused self-drawn field metadata without
-// retaining document text or selection offsets, then reconciles the effective
-// TextBridge mode and session generation on the main thread.
+// SetTextInput copies declared focused self-drawn field metadata by value
+// without retaining the caller pointer or document plaintext, then reconciles
+// the effective TextBridge mode and session generation on the main thread.
+// Session transitions retire any previous composition silently without echoing
+// Preedit({}) back into Handler (D4676).
 func (w *Window) SetTextInput(in *platform.TextInput) {
 	if w.closed {
 		return
 	}
 	res := w.text.setDeclared(in)
-	w.reconcileTextInputWithForce(!res.resetChanged, res.fieldSwitch, res.metaChanged, res.prevSession, res.prevFieldID, res.axLinkDirty)
+	w.reconcileTextInputWithForce(false, res.metaChanged, res.prevSession, res.axLinkDirty)
 }
-
-// CommitsCompositionOnBlur reports false because the stateless TextBridge
-// clears active preedit rather than committing on blur.
-func (w *Window) CommitsCompositionOnBlur() bool { return false }
 
 // SetKeyCapture persistently records the sticky key-capture intent and pushes
 // the unidirectional SyncPolicy bitmask to the main thread with a monotonic
@@ -852,7 +807,7 @@ func (w *Window) Activate() {
 		w.syncFocus()
 	}
 	if !w.closed && w.shown {
-		w.reconcileTextInput(false, false, false, w.text.session(), w.text.fieldID)
+		w.reconcileTextInput(false, false, w.text.session)
 	}
 	if !w.closed && w.shown {
 		w.flushAXResetIfPresentable()
@@ -873,7 +828,7 @@ func (w *Window) Hide() {
 		return
 	}
 	w.shown = false
-	w.reconcileTextInput(true, false, false, w.text.session(), w.text.fieldID)
+	w.reconcileTextInput(true, false, w.text.session)
 	if w.closed || w.shown || w.input.visGen != gen {
 		return
 	}
@@ -916,7 +871,7 @@ func (w *Window) Close() {
 	w.input.keyCapture = false
 	w.pushSyncPolicy(0)
 	res := w.text.setDeclared(nil)
-	w.reconcileTextInput(false, false, res.metaChanged, res.prevSession, res.prevFieldID)
+	w.reconcileTextInput(false, res.metaChanged, res.prevSession)
 	w.pendingResumeFrame = false
 	w.frameState = frameIdle
 	w.rafTicket++

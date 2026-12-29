@@ -78,12 +78,13 @@ func TestReconversionPreservesCommittedText(t *testing.T) {
 			const original = "a😀b"
 			doc := &fakeDoc{text: original, caret: len(original)}
 			rec := &recorder{doc: doc}
-			w := &window{ready: true, h: rec, ime: imeState{drawn: true}}
+			w := &window{ready: true, h: rec, ime: imeState{drawn: true, session: 1}}
 			// A replacement starting inside the surrogate pair selects the
-			// whole rune. Updates must not move the replacement target.
+			// whole rune atomically in PreeditEvent. Updates inside the active
+			// composition must keep HasReplaceRange false.
 			w.imeSetMarkedText("ka", nsRange{Location: 2}, nsRange{Location: 2, Length: 1})
 			w.imeSetMarkedText("か", nsRange{Location: 1}, nsRange{Length: 1})
-			wantLog(t, rec, "reconversion", "select:1-5", "preedit:ka@2", "preedit:か@3")
+			wantLog(t, rec, "reconversion", "preedit:1-5:ka@2", "preedit:か@3")
 			if st := doc.state(); doc.text != original || st.Text != "aかb" || st.MarkStart != 1 || st.MarkEnd != 4 {
 				t.Fatalf("committed = %q, composing = %+v", doc.text, st)
 			}
@@ -159,8 +160,20 @@ func loadTextInputTest() {
 	})
 }
 
+func drawnInputSession(id string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(id); i++ {
+		h ^= uint64(id[i])
+		h *= 1099511628211
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
 func drawnInput(id string) *platform.TextInput {
-	return &platform.TextInput{ID: id, X: 20, Y: 40, W: 300, H: 20}
+	return &platform.TextInput{Session: drawnInputSession(id), ID: id, X: 20, Y: 40, W: 300, H: 20}
 }
 
 // openDrawn opens a hidden window whose focused field is a Drawn one holding
@@ -382,12 +395,12 @@ func TestGUITextInputClientEditing(t *testing.T) {
 	onMain(t, func() { insertText(w, nsString("Z"), nsRange{Location: 2, Length: 1}) })
 	wantLog(t, rec, "replacementRange inside a surrogate pair", "imecommit:1-5:Z")
 	onMain(t, func() { setMarked(w, nsString("ka"), nsRange{Location: 2}, nsRange{Length: 1}) })
-	wantLog(t, rec, "setMarkedText over committed text", "select:0-1", "preedit:ka@2")
+	wantLog(t, rec, "setMarkedText over committed text", "preedit:0-1:ka@2")
 	// With a composition, insertText replaces it whatever the range says.
 	onMain(t, func() { insertText(w, nsString("か"), nsRange{Location: 9, Length: 9}) })
 	wantLog(t, rec, "insertText with a composition", "imecommit:か")
 	onMain(t, func() { insertText(w, attributed("!"), noRange) })
-	wantLog(t, rec, "insertText NSAttributedString", "text:!")
+	wantLog(t, rec, "insertText NSAttributedString", "imecommit:!")
 	rec.get(func() {
 		if rec.doc.text != "か!Z하你好x" || len(rec.keys) != 0 {
 			t.Errorf("document %q, keys %+v", rec.doc.text, rec.keys)
@@ -694,23 +707,24 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 	wantLog(t, rec, "click", "imecommit:wo", "pointer-down")
 }
 
-// TestGUIDrawnCommitCompositionControllerAndResetSeq verifies the real NSView
-// CommitComposition (withPool + discardMarkedText) path and silent same-session
-// CompositionResetSeq reset (P2-6).
-func TestGUIDrawnCommitCompositionControllerAndResetSeq(t *testing.T) {
+// TestGUIDrawnCommitCompositionControllerAndSessionSwitch verifies the real NSView
+// CommitComposition(session) (withPool + discardMarkedText) path and silent
+// session-switch discard (D4676).
+func TestGUIDrawnCommitCompositionControllerAndSessionSwitch(t *testing.T) {
 	requireGUI(t)
-	w, rec := openDrawn(t, "ambi commit controller and reset seq", "abc")
+	w, rec := openDrawn(t, "ambi commit controller and session switch", "abc")
 	onMain(t, func() {
-		w.SetTextInput(&platform.TextInput{FieldKey: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20})
+		w.SetTextInput(&platform.TextInput{Session: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20})
 	})
 	rec.takeLog()
 
-	// 1. Exported CommitComposition flushes active marked text atomically via IMECommit.
+	// 1. Exported CommitComposition(session) flushes active marked text atomically via IMECommit.
 	var ctrl platform.CompositionController = w
 	var hasMarkedAfter bool
 	onMain(t, func() {
 		setMarked(w, nsString("你好"), nsRange{Location: 2}, noRange)
-		ctrl.CommitComposition()
+		ctrl.CommitComposition(99) // mismatched session is no-op
+		ctrl.CommitComposition(1)
 		hasMarkedAfter = sendBool(w.view, "hasMarkedText")
 	})
 	wantLog(t, rec, "CommitComposition real view", "preedit:你好@6", "imecommit:你好")
@@ -718,13 +732,13 @@ func TestGUIDrawnCommitCompositionControllerAndResetSeq(t *testing.T) {
 		t.Error("hasMarkedText remained true after CommitComposition")
 	}
 
-	// 2. Same-session CompositionResetSeq bump silently discards marked text without Preedit echo.
+	// 2. Switching to a new Session silently discards marked text without Preedit echo.
 	onMain(t, func() {
 		setMarked(w, nsString("拼"), nsRange{Location: 1}, noRange)
 	})
 	rec.takeLog()
 	onMain(t, func() {
-		w.SetTextInput(&platform.TextInput{FieldKey: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20, CompositionResetSeq: 1})
+		w.SetTextInput(&platform.TextInput{Session: 2, ID: "query", X: 20, Y: 40, W: 300, H: 20})
 	})
-	wantLog(t, rec, "same-session CompositionResetSeq silent discard")
+	wantLog(t, rec, "session switch silent discard")
 }

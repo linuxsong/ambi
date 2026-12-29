@@ -560,10 +560,6 @@ func (w *window) SetTitle(title string) {
 	w.scheduleTitleBarUpdate()
 }
 
-// CommitsCompositionOnBlur implements platform.Window: like NSTextView,
-// leaving a field commits its composition.
-func (w *window) CommitsCompositionOnBlur() bool { return true }
-
 // SetKeyCapture implements platform.Window: while on, the content view
 // takes key equivalents before the main menu (see performKeyEquivalent:).
 func (w *window) SetKeyCapture(on bool) {

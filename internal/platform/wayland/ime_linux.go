@@ -13,9 +13,8 @@ import (
 type seatTextInput struct {
 	textInputProxy    uintptr
 	textWindow        *window
-	field             string // accessibility / legacy semantic ID
-	fieldKey          uint64 // non-zero monotonic IME session key (D4672)
-	resetSeq          uint32 // last CompositionResetSeq within session
+	field             string // optional accessibility semantic ID
+	session           uint64 // process-wide monotonic non-zero IME session token (D4676)
 	commits           uint32
 	enabledAt         uint32
 	waitForDone       bool
@@ -27,17 +26,20 @@ type seatTextInput struct {
 	batch             textInputBatch
 }
 
-func (s seatTextInput) session() platform.TextInputSession {
-	return platform.NewTextInputSession(s.fieldKey, s.field)
-}
-
 func (s *seatTextInput) clearLocalState() {
-	s.field, s.fieldKey, s.resetSeq = "", 0, 0
+	s.field, s.session = "", 0
 	s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
 	s.pendingSurround, s.commitSurroundSeq = surroundingText{}, 0
 	s.waitForDone = false
 	s.preeditActive = false
 	s.cause = imeChangeOther
+}
+
+func (w *window) currentTextInput() *platform.TextInput {
+	if w == nil || !w.hasTextInput {
+		return nil
+	}
+	return &w.textInput
 }
 
 type textInputSnapshot struct {
@@ -55,7 +57,13 @@ func (s *inputSeat) bindTextInput() {
 }
 
 func (w *window) SetTextInput(value *platform.TextInput) {
-	w.textInput = value
+	if value != nil {
+		w.textInput = *value
+		w.hasTextInput = true
+	} else {
+		w.textInput = platform.TextInput{}
+		w.hasTextInput = false
+	}
 	w.textInputSeq++
 	if w.closed || w.p == nil || w.p.input == nil {
 		return
@@ -126,36 +134,8 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 	}
 }
 
-// The runtime's text queries see its current focus before the next
-// SetTextInput call. TextInputSessionHandler (by FieldKey) takes precedence
-// when available, falling back to TextInputFocusHandler / TextLinesHandler.
-func (s *inputSeat) matchesTextField(w *window, session platform.TextInputSession, fieldID string, allowHidden bool) bool {
-	if !session.Active() || w == nil || w.closed || (!allowHidden && w.hidden) || w.handler == nil {
-		return false
-	}
-	if allowHidden {
-		// hideSurface marks w.hidden = true before clearing the final preedit,
-		// so production focus/session handlers return false.
-		// Verify against the window's active text-input binding instead.
-		return w.textInput != nil && platform.TextInputSessionOf(w.textInput) == session
-	}
-	if live, checked := platform.CheckTextInputSession(w.handler, session, fieldID); checked {
-		return live
-	}
-	if fieldID != "" {
-		if w.textInput != nil && w.textInput.ID == fieldID && w.hasWebHost(fieldID) {
-			return true
-		}
-		if text, ok := w.handler.(platform.TextLinesHandler); ok {
-			_, found := text.TextLines(fieldID)
-			return found
-		}
-	}
-	return true
-}
-
 func (s *inputSeat) resetTextInput(disable bool) {
-	s.resetTextInputForWindow(s.textWindow, disable, true)
+	s.resetTextInputForWindow(s.textWindow, disable, false)
 }
 
 func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bool) {
@@ -163,26 +143,29 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bo
 	if w != nil {
 		tiSeq = w.textInputSeq
 	}
-	prevSession := s.session()
-	prevField := s.field
+	prevSession := s.session
+	prevPreedit := s.preeditActive
 	// Clear internal state before protocol disable and synchronous Preedit
 	// dispatch so reentrant SetTextInput/Close never observes stale state or
 	// gets overwritten when Preedit returns.
 	s.clearLocalState()
-	if !prevSession.Active() {
+	if prevSession == 0 {
 		return
 	}
 	if disable && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if !notifyPreedit || !s.matchesTextField(w, prevSession, prevField, false) {
+	if !notifyPreedit || !prevPreedit {
 		return
 	}
-	if w == nil || w.closed || w.hidden || w.retiringInput || w.handler == nil || w.textInputSeq != tiSeq || s.session().Active() {
+	if w == nil || w.closed || w.hidden || w.retiringInput || w.handler == nil || w.textInputSeq != tiSeq || s.session != 0 {
 		return
 	}
-	w.handler.Preedit(platform.PreeditEvent{})
+	if platform.ActiveIMESession(w.currentTextInput()) != prevSession {
+		return
+	}
+	w.handler.Preedit(platform.PreeditEvent{Session: prevSession})
 }
 
 func (s *inputSeat) commitTextInput(reason string) {
@@ -193,12 +176,8 @@ func (s *inputSeat) commitTextInput(reason string) {
 	}
 }
 
-func (s *inputSeat) canSyncTextInput(w *window, value *platform.TextInput) bool {
-	if w == nil || value == nil || value.Secure || w.closed || w.hidden || w.handler == nil {
-		return false
-	}
-	want := platform.TextInputSessionOf(value)
-	if !want.Active() {
+func (s *inputSeat) canSyncTextInput(w *window, want uint64) bool {
+	if w == nil || want == 0 || w.closed || w.hidden || w.handler == nil {
 		return false
 	}
 	if s.textWindow != w || s.textInputProxy == 0 || s.waitForDone {
@@ -207,8 +186,7 @@ func (s *inputSeat) canSyncTextInput(w *window, value *platform.TextInput) bool 
 	if s.p != nil && s.p.skipNativeCleanup() {
 		return false
 	}
-	cur := w.textInput
-	return cur != nil && !cur.Secure && platform.TextInputSessionOf(cur) == want
+	return platform.ActiveIMESession(w.currentTextInput()) == want
 }
 
 func (s *inputSeat) syncTextInput() {
@@ -217,51 +195,40 @@ func (s *inputSeat) syncTextInput() {
 		return
 	}
 	entrySeq := w.textInputSeq
-	value := w.textInput
-	mode := waylandSyncAction(s.session(), s.resetSeq, value)
+	value := w.currentTextInput()
+	mode := waylandSyncAction(s.session, value)
 	if mode == waylandSyncDisable || w.closed || w.hidden {
 		s.resetTextInput(true)
 		return
 	}
-	switch mode {
-	case waylandSyncSwitchSession:
+	want := platform.ActiveIMESession(value)
+	if mode == waylandSyncSwitchSession {
 		s.resetTextInput(true)
-		if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
+		if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, want) {
 			return
 		}
-	case waylandSyncResetSameSession:
-		// Same-session CompositionResetSeq resets native IME silently without
-		// echoing Preedit("") back into Handler (P1-2).
-		s.resetTextInputForWindow(w, true, false)
-		if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
-			return
-		}
-	case waylandSyncUpdate, waylandSyncDisable:
 	}
-	if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, value) {
+	if w.textInputSeq != entrySeq || !s.canSyncTextInput(w, want) {
 		return
 	}
-	value = w.textInput
+	ti := *value
 	tiSeq := w.textInputSeq
-	want := platform.TextInputSessionOf(value)
-	enable := !s.session().Active()
+	enable := s.session == 0
 	commitsBefore := s.commits
-	next := textSnapshot(w, value)
+	next := textSnapshot(w, want, &ti)
 	// Re-verify liveness, binding, and session generation after synchronous
 	// handler queries before sending enable/update + commit.
-	if !s.canSyncTextInput(w, value) || s.commits != commitsBefore || w.textInputSeq != tiSeq {
+	if !s.canSyncTextInput(w, want) || s.commits != commitsBefore || w.textInputSeq != tiSeq {
 		return
 	}
-	curSession := s.session()
-	if (enable && curSession.Active()) || (!enable && curSession != want) {
+	if (enable && s.session != 0) || (!enable && s.session != want) {
 		return
 	}
-	latest := w.textInput
 	fallbackCause := s.cause
 	if enable {
 		fallbackCause = imeChangeOther
 	}
-	cause := waylandChangeCause(latest, fallbackCause)
+	cause := waylandChangeCause(&ti, fallbackCause)
 	s.sendTextInput(next, enable, cause)
 	s.cause = imeChangeOther
 	if enable {
@@ -269,47 +236,33 @@ func (s *inputSeat) syncTextInput() {
 	}
 	s.pendingSurround = surroundingText{}
 	s.commitSurroundSeq = tiSeq
-	s.field = latest.ID
-	s.fieldKey = latest.FieldKey
-	s.resetSeq = latest.CompositionResetSeq
+	s.field = ti.ID
+	s.session = want
 }
 
-func textSnapshot(w *window, value *platform.TextInput) textInputSnapshot {
-	return textSnapshotWithFallback(w, value, surroundingText{}, false)
+func textSnapshot(w *window, session uint64, value *platform.TextInput) textInputSnapshot {
+	return textSnapshotWithFallback(w, session, value, surroundingText{}, false)
 }
 
-func textSnapshotWithFallback(w *window, value *platform.TextInput, fallback surroundingText, afterCommit bool) textInputSnapshot {
-	doc, ok := w.handler.TextState()
+func textSnapshotWithFallback(w *window, session uint64, value *platform.TextInput, fallback surroundingText, afterCommit bool) textInputSnapshot {
+	doc, ok := platform.QueryTextState(w.handler, session)
 	var surround surroundingText
 	if ok {
-		surround = waylandCommittedSurrounding(doc, value, fallback, afterCommit, func() (int, int) {
-			return selectionOffsets(w.handler, value.ID, doc)
-		})
+		surround = waylandCommittedSurrounding(doc, value, fallback, afterCommit)
 	}
-	rect := textInputRectangle(w, value, doc.SelEnd)
+	rect := textInputRectangle(w, session, value, doc.SelEnd)
 	hint := uint32(0)
-	if value.Multiline {
+	if value != nil && value.Multiline {
 		hint = 0x200
 	}
 	return textInputSnapshot{surround: surround, rect: rect, hint: hint}
 }
 
-func selectionOffsets(h platform.Handler, id string, doc platform.TextState) (cursor, anchor int) {
-	if doc.SelStart != doc.SelEnd {
-		if provider, ok := h.(platform.TextLinesHandler); ok {
-			if live, ok := provider.TextLines(id); ok && live.Text == doc.Text && live.Caret >= 0 && live.Anchor >= 0 {
-				return live.Caret, live.Anchor
-			}
-		}
-	}
-	return doc.SelEnd, doc.SelStart
-}
-
-func textInputRectangle(w *window, value *platform.TextInput, offset int) [4]int32 {
+func textInputRectangle(w *window, session uint64, value *platform.TextInput, offset int) [4]int32 {
 	x, y, width, height := value.CaretX, value.CaretY, float32(1), value.CaretH
 	if height <= 0 {
 		var ok bool
-		x, y, width, height, ok = w.handler.TextRect(offset, offset)
+		x, y, width, height, ok = platform.QueryTextRect(w.handler, session, offset, offset)
 		if !ok || height <= 0 {
 			x, y, width, height = value.X, value.Y, value.W, value.H
 		}
@@ -357,23 +310,12 @@ func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uin
 func (s *inputSeat) applyTextInput(serial uint32) {
 	batch := s.batch
 	s.batch = textInputBatch{}
-	w, session, fieldID, enabledAt := s.textWindow, s.session(), s.field, s.enabledAt
-	// Edits can synchronously change focus or enable a new generation,
-	// even for the same field. Never deliver the rest of the old batch there.
-	localCurrent := func() bool {
-		return w != nil && !w.closed && !w.hidden && !w.retiringInput &&
-			s.textWindow == w && s.session() == session && s.enabledAt == enabledAt &&
-			w.textInput != nil && !w.textInput.Secure && platform.TextInputSessionOf(w.textInput) == session &&
-			(s.keyboard == 0 || s.focused == w)
-	}
+	w, session, enabledAt := s.textWindow, s.session, s.enabledAt
 	current := func() bool {
-		if !localCurrent() {
-			return false
-		}
-		if !s.matchesTextField(w, session, fieldID, false) {
-			return false
-		}
-		return localCurrent()
+		return session != 0 && w != nil && !w.closed && !w.hidden && !w.retiringInput &&
+			w.handler != nil && s.textWindow == w && s.session == session && s.enabledAt == enabledAt &&
+			platform.ActiveIMESession(w.currentTextInput()) == session &&
+			(s.keyboard == 0 || s.focused == w)
 	}
 	if int32(serial-enabledAt) < 0 || !current() {
 		return
@@ -381,12 +323,12 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	h := w.handler
 	s.waitForDone = serial != s.commits
 	commitsBefore := s.commits
-	commitEv, isCommit := waylandIMECommitEvent(batch, s.sent.surround.valid)
+	commitEv, isCommit := waylandIMECommitEvent(session, batch, s.sent.surround.valid)
 	if isCommit {
 		s.preeditActive = commitEv.HasNextPreedit && commitEv.NextPreedit.Text != ""
 		h.IMECommit(commitEv)
 	} else {
-		ev := waylandPreeditEvent(batch.preedit, batch.cursorBegin, batch.cursorEnd)
+		ev := waylandPreeditEvent(session, batch.preedit, batch.cursorBegin, batch.cursorEnd)
 		if ev.Text != "" || s.preeditActive {
 			s.preeditActive = ev.Text != ""
 			h.Preedit(ev)
@@ -395,9 +337,10 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	if !current() || s.commits != commitsBefore {
 		return
 	}
-	ti, tiSeq := w.textInput, w.textInputSeq
+	tiVal := *w.currentTextInput()
+	tiSeq := w.textInputSeq
 	fallback := waylandPreeditFallback(tiSeq, s.commitSurroundSeq, s.pendingSurround, s.sent.surround)
-	next := textSnapshotWithFallback(w, ti, fallback, isCommit)
+	next := textSnapshotWithFallback(w, session, &tiVal, fallback, isCommit)
 	if !current() || s.commits != commitsBefore || w.textInputSeq != tiSeq {
 		return
 	}
@@ -409,7 +352,7 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 		}
 	}
 	if !s.waitForDone && s.commits == commitsBefore && s.textInputProxy != 0 {
-		cause := waylandDoneChangeCause(isCommit, tiSeq, s.commitSurroundSeq, ti, s.cause)
+		cause := waylandDoneChangeCause(isCommit, tiSeq, s.commitSurroundSeq, &tiVal, s.cause)
 		s.sendTextInput(next, false, cause)
 		s.cause = imeChangeOther
 		s.pendingSurround = surroundingText{}

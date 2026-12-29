@@ -27,15 +27,16 @@ type textInputBatch struct {
 }
 
 // waylandPreeditEvent converts zwp_text_input_v3::preedit_string arguments into
-// a structured PreeditEvent. Negative cursor_begin or cursor_end hides the
-// caret (HasSelection == false); otherwise [cursorBegin, cursorEnd] is clamped
-// and normalized to an ordered UTF-8 byte interval.
-func waylandPreeditEvent(text string, cursorBegin, cursorEnd int32) platform.PreeditEvent {
+// a structured PreeditEvent for a non-zero session (D4676). Negative
+// cursor_begin or cursor_end hides the caret (HasSelection == false);
+// otherwise [cursorBegin, cursorEnd] is clamped and normalized to an ordered
+// UTF-8 byte interval.
+func waylandPreeditEvent(session uint64, text string, cursorBegin, cursorEnd int32) platform.PreeditEvent {
 	if text == "" {
-		return platform.PreeditEvent{}
+		return platform.PreeditEvent{Session: session}
 	}
 	if cursorBegin < 0 || cursorEnd < 0 {
-		return platform.PreeditEvent{Text: text}
+		return platform.PreeditEvent{Session: session, Text: text}
 	}
 	rawStart, rawEnd := int(cursorBegin), int(cursorEnd)
 	if rawStart > rawEnd {
@@ -47,6 +48,7 @@ func waylandPreeditEvent(text string, cursorBegin, cursorEnd int32) platform.Pre
 		end = textRuneCeil(text, rawEnd)
 	}
 	return platform.PreeditEvent{
+		Session:      session,
 		Text:         text,
 		SelStart:     start,
 		SelEnd:       end,
@@ -55,23 +57,27 @@ func waylandPreeditEvent(text string, cursorBegin, cursorEnd int32) platform.Pre
 }
 
 // waylandIMECommitEvent packs a zwp_text_input_v3::done batch that carries a
-// commit_string or delete_surrounding_text into one atomic IMECommitEvent.
-// When neither is present it returns (zero, false) so the caller delivers a
-// pure PreeditEvent update instead.
-func waylandIMECommitEvent(batch textInputBatch, surroundValid bool) (platform.IMECommitEvent, bool) {
+// commit_string or delete_surrounding_text into one atomic IMECommitEvent for
+// a non-zero session (D4676). When neither is present it returns (zero, false)
+// so the caller delivers a pure PreeditEvent update instead.
+func waylandIMECommitEvent(session uint64, batch textInputBatch, surroundValid bool) (platform.IMECommitEvent, bool) {
 	hasDelete := (batch.before != 0 || batch.after != 0) && surroundValid
 	hasCommit := batch.commit != ""
-	if !hasDelete && !hasCommit {
+	if session == 0 || (!hasDelete && !hasCommit) {
 		return platform.IMECommitEvent{}, false
 	}
-	ev := platform.IMECommitEvent{Text: batch.commit}
+	ev := platform.IMECommitEvent{
+		Session:         session,
+		FromComposition: true,
+		Text:            batch.commit,
+	}
 	if hasDelete {
 		ev.DeleteBefore = int(min(batch.before, math.MaxInt32))
 		ev.DeleteAfter = int(min(batch.after, math.MaxInt32))
 	}
 	if batch.preedit != "" {
 		ev.HasNextPreedit = true
-		ev.NextPreedit = waylandPreeditEvent(batch.preedit, batch.cursorBegin, batch.cursorEnd)
+		ev.NextPreedit = waylandPreeditEvent(session, batch.preedit, batch.cursorBegin, batch.cursorEnd)
 	}
 	return ev, true
 }
@@ -98,41 +104,37 @@ const (
 	waylandSyncUpdate waylandSyncMode = iota
 	waylandSyncDisable
 	waylandSyncSwitchSession
-	waylandSyncResetSameSession
 )
 
 // waylandSyncAction determines whether SetTextInput(value) should disable
-// text-input, switch sessions, silently reset the current session for an
-// explicit CompositionResetSeq bump, or perform an in-place update.
-func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32, value *platform.TextInput) waylandSyncMode {
-	want := platform.TextInputSessionOf(value)
-	if value == nil || value.Secure || !want.Active() {
+// text-input, switch sessions, or perform an in-place update (D4676).
+// Session == 0 never falls back to ID.
+func waylandSyncAction(curSession uint64, value *platform.TextInput) waylandSyncMode {
+	want := platform.ActiveIMESession(value)
+	if want == 0 {
 		return waylandSyncDisable
 	}
-	if !curSession.Active() {
+	if curSession == 0 {
 		return waylandSyncUpdate
 	}
 	if curSession != want {
 		return waylandSyncSwitchSession
 	}
-	if value.CompositionResetSeq != curResetSeq {
-		return waylandSyncResetSameSession
-	}
 	return waylandSyncUpdate
 }
 
 // waylandPreeditFallback selects the committed surrounding fallback for a
-// pure-preedit zwp_text_input_v3::done event. While w.textInputSeq still
-// matches commitSeq recorded at the last commit or sync, pending (from a
+// pure-preedit zwp_text_input_v3::done event. While the window revision still
+// matches commitRev recorded at the last commit or sync, pending (from a
 // commit deferred under waitForDone) takes precedence over sent so deferred
-// committed text is neither lost nor rolled back by stale curTI.Text. Once a
-// newer SetTextInput arrives (curSeq != commitSeq), returning an invalid
+// committed text is neither lost nor rolled back by stale TextInput.Text. Once
+// a newer SetTextInput arrives (curRev != commitRev), returning an invalid
 // fallback lets waylandCommittedSurrounding read the newer TextInput.Text.
 func waylandPreeditFallback(
-	curSeq, commitSeq uint64,
+	curRev, commitRev uint64,
 	pending, sent surroundingText,
 ) surroundingText {
-	if curSeq != commitSeq {
+	if curRev != commitRev {
 		return surroundingText{}
 	}
 	if pending.valid {
@@ -143,43 +145,44 @@ func waylandPreeditFallback(
 
 // waylandDoneChangeCause chooses zwp_text_input_v3::change_cause when flushing
 // surrounding_text at the end of applyTextInput. For a commit batch or a
-// pure-preedit batch still on the same TextInput revision (curSeq ==
-// commitSeq), pendingCause is preserved so a stale TextChangeExternal carried
-// on an earlier TextInput cannot overwrite a deferred imeChangeInputMethod.
-// Only when a newer TextInput revision arrived (curSeq != commitSeq) does
+// pure-preedit batch still on the same revision (curRev == commitRev),
+// pendingCause is preserved so a stale TextChangeExternal carried on an
+// earlier TextInput cannot overwrite a deferred imeChangeInputMethod. Only
+// when a newer TextInput revision arrived (curRev != commitRev) does
 // value.ChangeCause take effect (defaulting to imeChangeOther).
 func waylandDoneChangeCause(
 	isCommit bool,
-	curSeq, commitSeq uint64,
+	curRev, commitRev uint64,
 	value *platform.TextInput,
 	pendingCause uint32,
 ) uint32 {
-	if isCommit || curSeq == commitSeq {
+	if isCommit || curRev == commitRev {
 		return pendingCause
 	}
 	return waylandChangeCause(value, imeChangeOther)
 }
 
+// waylandSelectionOffsets returns the directed (cursor, anchor) UTF-8 byte
+// offsets for doc using TextState.SelectionReversed (D4676, applies to all
+// selections, removing the sessionless TextLines(id) dependency).
+func waylandSelectionOffsets(doc platform.TextState) (cursor, anchor int) {
+	if doc.SelectionReversed {
+		return doc.SelStart, doc.SelEnd
+	}
+	return doc.SelEnd, doc.SelStart
+}
+
 // waylandCommittedSurrounding derives the committed surrounding text to report
-// to the compositor from Handler.TextState and the latest TextInput metadata.
-// Immediately after an atomic IMECommit that also started a follow-up preedit
-// (afterCommit == true && doc.MarkStart >= 0), the marked range is stripped
-// from doc.Text so surrounding reflects the newly committed text before the
-// next SetTextInput frame arrives. Subsequent pure preedit updates in the same
-// frame preserve fallback when valid so stale value.Text never rolls back the
-// compositor's surrounding text.
+// to the compositor from TextInputSessionReader.TextStateFor and the latest
+// TextInput value copy.
 func waylandCommittedSurrounding(
 	doc platform.TextState,
 	value *platform.TextInput,
 	fallback surroundingText,
 	afterCommit bool,
-	selectionFn func() (cursor, anchor int),
 ) surroundingText {
 	if doc.MarkStart < 0 {
-		cursor, anchor := doc.SelEnd, doc.SelStart
-		if selectionFn != nil {
-			cursor, anchor = selectionFn()
-		}
+		cursor, anchor := waylandSelectionOffsets(doc)
 		return trimSurrounding(doc.Text, cursor, anchor)
 	}
 	if afterCommit && doc.MarkStart <= doc.MarkEnd && doc.MarkEnd <= len(doc.Text) {

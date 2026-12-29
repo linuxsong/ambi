@@ -213,8 +213,7 @@ type seatRetireSnapshot struct {
 	mouseLeave      retireMouseLeave
 	retiredTouch    []wlTouchContact
 	tabletPlans     []tabletRetirePlan
-	prevTextSession platform.TextInputSession
-	prevTextField   string
+	prevTextSession uint64
 }
 
 func (i *input) windowClosed(w *window) {
@@ -250,7 +249,7 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	for idx := range snaps {
 		sn := &snaps[idx]
 		s := sn.seat
-		if sn.prevTextSession.Active() && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
+		if sn.prevTextSession != 0 && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
 			s.p.send(s.textInputProxy, 2)
 			s.commitTextInput("disable")
 		}
@@ -318,8 +317,7 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 		s.directWindowClosed(w)
 	}
 	if s.textWindow == w {
-		snap.prevTextSession = s.session()
-		snap.prevTextField = s.field
+		snap.prevTextSession = s.session
 		s.clearLocalState()
 		if mode == retireClose {
 			s.textWindow = nil
@@ -391,8 +389,9 @@ func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	for _, plan := range sn.tabletPlans {
 		s.deliverTabletRetire(plan)
 	}
-	if sn.prevTextSession.Active() && !s.session().Active() && !s.inputStopped() && s.matchesTextField(w, sn.prevTextSession, sn.prevTextField, true) {
-		w.handler.Preedit(platform.PreeditEvent{})
+	if sn.prevTextSession != 0 && s.session == 0 && !s.inputStopped() && w != nil && !w.closed && w.handler != nil &&
+		platform.ActiveIMESession(w.currentTextInput()) == sn.prevTextSession {
+		w.handler.Preedit(platform.PreeditEvent{Session: sn.prevTextSession})
 	}
 }
 

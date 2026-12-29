@@ -47,9 +47,8 @@ func sameBaseTextWireSnap(a, b webTextWireSnap) bool {
 type webTextState struct {
 	// Declared field state persists across focus/visibility/hide loss.
 	declared  bool
-	fieldID   string
-	fieldKey  uint64
-	resetSeq  uint32
+	session   uint64 // process-wide non-zero IME session token (D4676)
+	fieldID   string // optional accessibility semantic ID (orthogonal to session)
 	secure    bool
 	multiline bool
 	rect      [4]float32 // x, y, w, h
@@ -108,6 +107,9 @@ func (s *webTextState) desiredMode(active bool) webTextMode {
 	if s.secure {
 		return textModeSecure
 	}
+	if s.session == 0 {
+		return textModeOff
+	}
 	return textModeIME
 }
 
@@ -155,42 +157,28 @@ func (s *webTextState) resetComposition() {
 	s.preeditCaret = 0
 }
 
-func (s webTextState) session() platform.TextInputSession {
-	return platform.NewTextInputSession(s.fieldKey, s.fieldID)
-}
-
 type webTextSetResult struct {
-	metaChanged  bool
-	fieldSwitch  bool
-	resetChanged bool
-	axLinkDirty  bool
-	prevSession  platform.TextInputSession
-	prevFieldID  string
+	metaChanged bool
+	axLinkDirty bool
+	prevSession uint64
 }
 
-// setDeclared updates only the declared metadata from in without copying
-// document text or selection offsets (guaranteeing zero plaintext retention
-// for Secure fields). Selection-only or text-only updates within the same
-// session leave sessionGen intact; FieldKey switches or CompositionResetSeq
-// increments mark metaChanged to rotate the session cleanly (D4672).
-// Changing only the accessibility ID within an active FieldKey session marks
-// axLinkDirty so the bridge refreshes textBridgeNodeID under the same sessionGen.
+// setDeclared copies only declared metadata by value from in without retaining
+// the caller pointer or document plaintext (D4676). Non-secure inputs require
+// a non-zero Session; Session == 0 never falls back to ID. Multiline changes
+// rotate sessionGen to rebuild the EditHost silently; changing only the
+// accessibility ID within the same non-zero Session sets axLinkDirty without
+// rotating sessionGen or disturbing active composition.
 func (s *webTextState) setDeclared(in *platform.TextInput) webTextSetResult {
-	prevSession := s.session()
-	prevFieldID := s.fieldID
-	res := webTextSetResult{
-		prevSession: prevSession,
-		prevFieldID: prevFieldID,
-	}
-	if in == nil {
+	res := webTextSetResult{prevSession: s.session}
+	if in == nil || (!in.Secure && in.Session == 0) {
 		if !s.declared {
 			return res
 		}
 		res.metaChanged = s.mode == textModeIME
 		s.declared = false
+		s.session = 0
 		s.fieldID = ""
-		s.fieldKey = 0
-		s.resetSeq = 0
 		s.secure = false
 		s.multiline = false
 		s.rect = [4]float32{}
@@ -198,16 +186,16 @@ func (s *webTextState) setDeclared(in *platform.TextInput) webTextSetResult {
 		return res
 	}
 	rect, caret := sanitizeTextRect(in.X, in.Y, in.W, in.H, in.CaretX, in.CaretY, in.CaretH)
-	nextSession := platform.TextInputSessionOf(in)
-	sameSession := s.declared && prevSession == nextSession
-	res.fieldSwitch = s.declared && prevSession != nextSession
-	res.resetChanged = sameSession && s.resetSeq != in.CompositionResetSeq
+	nextSession := in.Session
+	if in.Secure {
+		nextSession = 0
+	}
+	sameSession := s.declared && !s.secure && !in.Secure && s.session == nextSession
 	res.axLinkDirty = sameSession && s.fieldID != in.ID && s.mode == textModeIME
-	res.metaChanged = s.mode == textModeIME && (prevSession != nextSession || res.resetChanged || s.multiline != in.Multiline || s.secure != in.Secure)
+	res.metaChanged = s.mode == textModeIME && (!sameSession || s.multiline != in.Multiline || s.secure != in.Secure)
 	s.declared = true
+	s.session = nextSession
 	s.fieldID = in.ID
-	s.fieldKey = in.FieldKey
-	s.resetSeq = in.CompositionResetSeq
 	s.secure = in.Secure
 	s.multiline = in.Multiline
 	s.rect = rect

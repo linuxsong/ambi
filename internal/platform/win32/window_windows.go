@@ -71,6 +71,7 @@ type window struct {
 	restoringAncestors bool
 	inSizeMove         bool // in the system's move/resize loop
 	inFrame            bool
+	dpiChange          win32DPIChangeState
 	activateGen        uint32
 
 	frameCadence
@@ -449,42 +450,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmDPIChanged:
-		w.dpi = uint32(wParam & 0xffff)
-		w.p.monitorRefresh.invalidate()
-		if w.panel != nil {
-			w.panel.handleDPIChanged()
-			return 0
-		}
-		if w.geomPhase == win32PhaseInitializing {
-			return 0
-		}
-		if w.geomPhase.isFullScreen() {
-			w.syncFullScreenBounds()
-		} else {
-			r := (*rect)(addrPointer(lParam))
-			flags := uintptr(swpNoZOrder | swpNoActivate)
-			if w.overlay() {
-				flags |= swpFrameChanged
-			}
-			call(procSetWindowPos, w.hwnd, 0, uintptr(r.left), uintptr(r.top), uintptr(r.width()), uintptr(r.height()), flags)
-			if w.ready && !w.closed {
-				w.updateNormalSizeAfterDPI(clientRect(w.hwnd), w.currentState())
-			}
-		}
-		w.refreshPlacement()
-		w.queueDisplayOwnershipSync()
-		w.reportSize() // the client size may not have changed
-		if !w.closed {
-			w.placeIME()
-			w.webViewDPIChanged()
-			w.loadWindowIcons()
-			w.accessibilityScaleChanged()
-			if w.overlayActive() {
-				w.p.enterUI()
-				w.h.TitleBarChanged()
-				w.p.leaveUI()
-			}
-		}
+		w.handleDPIChanged(wParam, lParam)
 		return 0
 	case wmNCHitTest:
 		if w.overlayActive() {
@@ -803,6 +769,81 @@ func (w *window) minMaxInfo(mmi *minMaxInfo) {
 		w.scale(), refWidth, work, w.outer)
 }
 
+func (w *window) handleDPIChanged(wParam, lParam uintptr) {
+	w.dpi = uint32(wParam & 0xffff)
+	w.p.monitorRefresh.invalidate()
+	if w.panel != nil {
+		w.panel.handleDPIChanged()
+		return
+	}
+	if w.geomPhase == win32PhaseInitializing {
+		return
+	}
+	pending, outermost := w.applyDPIChanged(lParam)
+	if !outermost {
+		return
+	}
+	w.flushDPIChangeNotifications(pending)
+}
+
+func (w *window) applyDPIChanged(lParam uintptr) (pending win32DPIChangeState, outermost bool) {
+	w.dpiChange.begin()
+	defer func() {
+		pending, outermost = w.dpiChange.end()
+	}()
+	if w.geomPhase.isFullScreen() {
+		w.syncFullScreenBounds()
+	} else {
+		r := (*rect)(addrPointer(lParam))
+		flags := uintptr(swpNoZOrder | swpNoActivate)
+		if w.overlay() {
+			flags |= swpFrameChanged
+		}
+		call(procSetWindowPos, w.hwnd, 0, uintptr(r.left), uintptr(r.top), uintptr(r.width()), uintptr(r.height()), flags)
+		if w.ready && !w.closed {
+			w.updateNormalSizeAfterDPI(clientRect(w.hwnd), w.currentState())
+		}
+	}
+	w.refreshPlacement()
+	w.queueDisplayOwnershipSync()
+	if !w.closed {
+		w.placeIME()
+		w.webViewDPIChanged()
+		w.loadWindowIcons()
+		w.accessibilityScaleChanged()
+		if w.dpiChange.sawSize {
+			w.resizeDirectManipulation()
+		}
+	}
+	return
+}
+
+func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
+	win32FlushDPIChange(pending, win32DPIChangeActions{
+		skip:                 func() bool { return w.closed || (w.panel != nil && w.hidden) },
+		closed:               func() bool { return w.closed },
+		reportStateIfChanged: w.reportStateIfChanged,
+		reportTitleBarMax:    w.reportTitleBarMaximized,
+		shouldNotifyTitleBar: func() bool { return w.overlayActive() && !w.geomPhase.suppressingCallbacks() },
+		notifyTitleBarChanged: func() {
+			w.p.enterUI()
+			w.h.TitleBarChanged()
+			w.p.leaveUI()
+		},
+		reportSize:           w.reportSize,
+		requestFrame:         w.RequestFrame,
+		canDeliverSyncResize: w.canDeliverSyncResize,
+		deliverSyncResizeFrame: func() {
+			w.frameRequested = false
+			w.deliverFrame(platform.FrameInfo{SyncResize: true})
+		},
+	})
+}
+
+func (w *window) canDeliverSyncResize() bool {
+	return w.inSizeMove && w.frameRequested && !w.inFrame && !w.minimized && w.p.uiBusy == 0 && !w.closed && !(w.panel != nil && w.hidden)
+}
+
 // resized handles WM_SIZE. While the user moves or resizes the window, a
 // requested frame is delivered right after Resized, so the content keeps up
 // with the window edge inside the system's resize loop.
@@ -810,6 +851,10 @@ func (w *window) resized(wParam, lParam uintptr) {
 	if wParam == sizeMinimized {
 		w.minimized = true // the client area is 0×0; keep the last size
 		if w.ready && !w.geomPhase.suppressingCallbacks() {
+			if w.dpiChange.active() {
+				w.dpiChange.recordSize(false, false)
+				return
+			}
 			w.reportStateIfChanged()
 			w.reportTitleBarMaximized()
 		}
@@ -829,6 +874,10 @@ func (w *window) resized(wParam, lParam uintptr) {
 		s := w.logicalSize()
 		w.normalWidth, w.normalHeight = s[0], s[1]
 	}
+	if w.dpiChange.active() {
+		w.dpiChange.recordSize(true, restored)
+		return
+	}
 	if restored && w.geomPhase.isFullScreen() && !w.closed {
 		w.syncFullScreenBounds()
 	}
@@ -843,7 +892,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 	if restored && !w.closed {
 		w.RequestFrame() // Occlusion: the window may be visible again
 	}
-	if w.inSizeMove && w.frameRequested && !w.inFrame && w.p.uiBusy == 0 && !w.closed {
+	if w.canDeliverSyncResize() {
 		w.frameRequested = false
 		w.deliverFrame(platform.FrameInfo{SyncResize: true}) // not on a frame tick: no prediction
 	}
@@ -1384,6 +1433,12 @@ func (w *window) Size() (width, height, scale float32) {
 	return s[0], s[1], s[2]
 }
 
+// BufferSize implements platform.BufferSizer with the window's authoritative
+// physical client pixel dimensions. A minimized window keeps its last size.
+func (w *window) BufferSize() (width, height int) {
+	return int(w.width), int(w.height)
+}
+
 // SetTitle implements platform.Window.
 func (w *window) SetTitle(title string) {
 	if !w.closed {
@@ -1728,6 +1783,7 @@ func (w *window) VisibleRect() (x, y, width, height float32, ok bool) {
 }
 
 var (
+	_ platform.BufferSizer     = (*window)(nil)
 	_ platform.Occlusion       = (*window)(nil)
 	_ platform.VisibleArea     = (*window)(nil)
 	_ platform.DeferredDestroy = (*window)(nil)

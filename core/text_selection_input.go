@@ -257,10 +257,15 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 	seqBefore uint64,
 ) {
 	// Only one pointer owns window-level read-only selection drag at a time.
-	// A rejected second primary pointer cancels its own downNotified obligations
-	// without redirecting focus away from the active drag's scope.
+	// A rejected second primary pointer cancels its own downNotified obligations,
+	// suppresses its matching PointerUp to preserve PointerDown->PointerCancel
+	// terminal semantics, and returns without redirecting focus away from the
+	// active drag's scope.
 	if r.win.textSel.drag.active {
 		r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
+		if mask, ok := ev.Button.Mask(); ok {
+			sess.secondary.suppressedUpButtons |= mask
+		}
 		return
 	}
 	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
@@ -357,9 +362,7 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 			r.syncInteractionFlags(oldTarget)
 		}
 	}
-	for b := range sess.presses {
-		r.cancelDownNotifiedForReadOnlyCapture(sess, b, PointerButtonPrimary+PointerButton(b), ev.Position)
-	}
+	r.cancelAndSuppressButtonsForLinkPromotion(sess, pl.owningBtn, ev.Position)
 	sess.secondary.clearAllPending()
 	if sess.drag.state == dragPending {
 		sess.drag = pointerDrag{}
@@ -406,6 +409,20 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 		r.win.updateReadOnlySelectionDragAt(ev.Position)
 	}
 	return true
+}
+
+func (r *inputRouter) cancelAndSuppressButtonsForLinkPromotion(sess *pointerSession, owningBtn PointerButton, pos Point) {
+	for b := range sess.presses {
+		btn := PointerButtonPrimary + PointerButton(b)
+		r.cancelDownNotifiedForReadOnlyCapture(sess, b, btn, pos)
+		if btn == owningBtn {
+			continue
+		}
+		r.clearPressSlot(sess, b)
+		if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
+			sess.secondary.suppressedUpButtons |= mask
+		}
+	}
 }
 
 func (r *inputRouter) hasMultiClickTarget(t *treeStore, n *RenderNode) bool {
@@ -609,8 +626,12 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 		focusAff = w.textSel.focusAffinity
 	}
 	if !anchor.nodeID.Valid() || focusIdx < 0 {
-		anchor = makeReadOnlySelectionPoint(parts[0], 0)
-		focusIdx = 0
+		firstIdx := firstNonEmptySelectionParticipant(parts)
+		if firstIdx < 0 {
+			return true
+		}
+		anchor = makeReadOnlySelectionPoint(parts[firstIdx], 0)
+		focusIdx = firstIdx
 		focusOff = 0
 		focusAff = text.AffinityStrong
 	}
@@ -641,7 +662,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	case roKeyMoveLineUp, roKeyMoveLineDown:
 		keepGoal = true
 		if !w.textSel.hasGoalX {
-			goalX = w.pipeline.readOnlyCaretContentX(parts[focusIdx], focusOff, focusAff)
+			goalX = w.pipeline.readOnlyCaretWindowX(parts[focusIdx], focusOff, focusAff)
 		}
 		dir := 1
 		if move == roKeyMoveLineUp {
@@ -654,12 +675,30 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 
 	nextFocus := makeReadOnlySelectionPoint(parts[nextIdx], nextOff)
 	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, nextFocus, aff)
-	if keepGoal {
+	if keepGoal && w.textSel.active {
 		w.textSel.hasGoalX = true
 		w.textSel.goalXPx = goalX
 	}
 	w.enqueueRevealTextSelectionFocusRect(nextFocus.nodeID, nextFocus.offset, aff)
 	return true
+}
+
+func firstNonEmptySelectionParticipant(parts []*RenderNode) int {
+	for i, p := range parts {
+		if len(p.cold.text.content) > 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func nextNonEmptySelectionParticipant(parts []*RenderNode, from, dir int) int {
+	for i := from + dir; i >= 0 && i < len(parts); i += dir {
+		if len(parts[i].cold.text.content) > 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 func stepReadOnlyChar(parts []*RenderNode, idx, off, dir int) (int, int) {
@@ -669,17 +708,17 @@ func stepReadOnlyChar(parts []*RenderNode, idx, off, dir int) (int, int) {
 		if off > 0 {
 			return idx, text.PrevGrapheme(s, off)
 		}
-		if idx > 0 {
-			prev := parts[idx-1].cold.text.content
-			return idx - 1, len(prev)
+		if prevIdx := nextNonEmptySelectionParticipant(parts, idx, -1); prevIdx >= 0 {
+			prev := parts[prevIdx].cold.text.content
+			return prevIdx, len(prev)
 		}
 		return idx, 0
 	}
 	if off < len(s) {
 		return idx, text.NextGrapheme(s, off)
 	}
-	if idx+1 < len(parts) {
-		return idx + 1, 0
+	if nextIdx := nextNonEmptySelectionParticipant(parts, idx, 1); nextIdx >= 0 {
+		return nextIdx, 0
 	}
 	return idx, len(s)
 }
@@ -691,18 +730,18 @@ func stepReadOnlyWord(parts []*RenderNode, idx, off, dir int) (int, int) {
 		if off > 0 {
 			return idx, text.PrevWordStart(s, off)
 		}
-		if idx > 0 {
-			prev := parts[idx-1].cold.text.content
-			return idx - 1, text.PrevWordStart(prev, len(prev))
+		if prevIdx := nextNonEmptySelectionParticipant(parts, idx, -1); prevIdx >= 0 {
+			prev := parts[prevIdx].cold.text.content
+			return prevIdx, text.PrevWordStart(prev, len(prev))
 		}
 		return idx, 0
 	}
 	if off < len(s) {
 		return idx, text.NextWordEnd(s, off)
 	}
-	if idx+1 < len(parts) {
-		next := parts[idx+1].cold.text.content
-		return idx + 1, text.NextWordEnd(next, 0)
+	if nextIdx := nextNonEmptySelectionParticipant(parts, idx, 1); nextIdx >= 0 {
+		next := parts[nextIdx].cold.text.content
+		return nextIdx, text.NextWordEnd(next, 0)
 	}
 	return idx, len(s)
 }

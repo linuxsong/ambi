@@ -158,7 +158,22 @@ func hitTestTextNodeLines(
 	line := &para.Lines[bestLineIdx]
 	lineLocalPhysX := (contentPt.X - bestOriginX) * scale
 	off, aff := line.IndexAtX(lineLocalPhysX)
+	aff = normalizeSoftWrapLineEndAffinity(para, bestLineIdx, off, aff)
 	return off, aff, bestDY, bestDX, true
+}
+
+// normalizeSoftWrapLineEndAffinity converts AffinityStrong at the trailing edge
+// of a soft-wrapped line (where nextLine.Start == line.End) to AffinityBefore
+// so subsequent line-index lookups remain on lineIdx instead of jumping to lineIdx+1.
+func normalizeSoftWrapLineEndAffinity(para *text.Paragraph, lineIdx, off int, aff text.Affinity) text.Affinity {
+	if para == nil || lineIdx < 0 || lineIdx+1 >= len(para.Lines) {
+		return aff
+	}
+	line := &para.Lines[lineIdx]
+	if off == line.End && para.Lines[lineIdx+1].Start == line.End && aff == text.AffinityStrong {
+		return text.AffinityBefore
+	}
+	return aff
 }
 
 func axisDist(v, lo, hi float32) float32 {
@@ -315,22 +330,23 @@ func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affini
 	return line.Start, text.AffinityStrong
 }
 
-func (p *framePipeline) readOnlyCaretContentX(n *RenderNode, off int, aff text.Affinity) float32 {
+func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Affinity) float32 {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
 	contentX, contentY, availW := textContentBox(n)
+	shiftX := nodeScrollShiftFromAncestors(p.tree, n, scale).X
 	if tc.para == nil || len(tc.para.Lines) == 0 {
-		return contentX
+		return contentX - shiftX
 	}
 	invScale := 1 / scale
 	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff)
 	line := &tc.para.Lines[li]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
-	return originX + line.CaretXAffinity(off, aff)*invScale
+	return originX + line.CaretXAffinity(off, aff)*invScale - shiftX
 }
 
-func (p *framePipeline) readOnlyLineOffsetAtContentX(n *RenderNode, lineIdx int, goalContentX float32) (int, text.Affinity) {
+func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, goalWinX float32) (int, text.Affinity) {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
@@ -339,12 +355,14 @@ func (p *framePipeline) readOnlyLineOffsetAtContentX(n *RenderNode, lineIdx int,
 	}
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
+	goalContentX := goalWinX + nodeScrollShiftFromAncestors(p.tree, n, scale).X
 	line := &tc.para.Lines[lineIdx]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
-	return line.IndexAtX((goalContentX - originX) * scale)
+	off, aff := line.IndexAtX((goalContentX - originX) * scale)
+	return off, normalizeSoftWrapLineEndAffinity(tc.para, lineIdx, off, aff)
 }
 
-func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off int, aff text.Affinity, goalX float32, dir int) (int, int, text.Affinity) {
+func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off int, aff text.Affinity, goalWinX float32, dir int) (int, int, text.Affinity) {
 	scale := normalizeScale(p.tree.presentedScale)
 	cur := parts[idx]
 	p.ensureTextParagraphForBounds(cur, scale)
@@ -353,17 +371,16 @@ func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off i
 		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff)
 		nextLine := li + dir
 		if nextLine >= 0 && nextLine < len(tc.para.Lines) {
-			nextOff, nextAff := p.readOnlyLineOffsetAtContentX(cur, nextLine, goalX)
+			nextOff, nextAff := p.readOnlyLineOffsetAtWindowX(cur, nextLine, goalWinX)
 			return idx, nextOff, nextAff
 		}
 	}
-	nextIdx := idx + dir
+	nextIdx := nextNonEmptySelectionParticipant(parts, idx, dir)
 	if nextIdx < 0 {
-		return 0, 0, text.AffinityStrong
-	}
-	if nextIdx >= len(parts) {
-		last := parts[len(parts)-1]
-		return len(parts) - 1, len(last.cold.text.content), text.AffinityBefore
+		if dir < 0 {
+			return idx, 0, text.AffinityStrong
+		}
+		return idx, len(tc.content), text.AffinityBefore
 	}
 	target := parts[nextIdx]
 	p.ensureTextParagraphForBounds(target, scale)
@@ -375,6 +392,6 @@ func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off i
 	if dir < 0 {
 		lineIdx = len(targetTC.para.Lines) - 1
 	}
-	nextOff, aff := p.readOnlyLineOffsetAtContentX(target, lineIdx, goalX)
-	return nextIdx, nextOff, aff
+	nextOff, nextAff := p.readOnlyLineOffsetAtWindowX(target, lineIdx, goalWinX)
+	return nextIdx, nextOff, nextAff
 }

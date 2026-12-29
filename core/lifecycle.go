@@ -763,6 +763,16 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 	st.pendingMount = st.pendingMount[:0]
 }
 
+func (p *framePipeline) drainArenaPendingFree() {
+	if p == nil || p.tree == nil {
+		return
+	}
+	if len(p.tree.arena.pendingFree) > 0 {
+		p.selScopeCache = selScopeCacheEntry{}
+	}
+	p.tree.arena.drainPendingFree(nil)
+}
+
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
@@ -776,7 +786,7 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	if root != nil && layoutsChanged {
 		commitPrevBounds(root)
 	}
-	p.tree.arena.drainPendingFree(nil)
+	p.drainArenaPendingFree()
 	p.producingFrame = false
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0

@@ -377,7 +377,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	if len(p.tree.arena.pendingFree) > 0 {
-		p.tree.arena.drainPendingFree(nil)
+		p.drainArenaPendingFree()
 	}
 	p.producingFrame = false
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
@@ -1363,6 +1363,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
+		p.tree.selTopoGen++
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
@@ -1377,6 +1378,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 		return fbErr
 	}
+	p.tree.selTopoGen++
 	ov := enclosingOverlay(n)
 	if ov != nil {
 		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
@@ -1392,7 +1394,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return errOverlayTopologyRestart
 	}
 	if tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active {
-		p.tree.selTopoGen++
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true

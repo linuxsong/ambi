@@ -388,6 +388,10 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 		return
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
+		if !ev.Repeat && w.hasLiveReadOnlySelectionDrag() {
+			w.clearTextSelection()
+			return
+		}
 		focused := w.input.resolveLiveKeyTarget(focusedID)
 		if focused == nil {
 			return

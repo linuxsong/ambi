@@ -874,6 +874,7 @@ func (t *treeStore) clearOverlays() {
 		return
 	}
 	if len(t.overlays) > 0 {
+		t.selTopoGen++
 		t.sem.dirty = true
 		t.ids.dirty = true
 	}
@@ -894,6 +895,7 @@ func (t *treeStore) removeOverlayID(id NodeID) {
 	if t.activeModalID == id {
 		t.recomputeActiveModalID()
 	}
+	t.selTopoGen++
 	t.sem.dirty = true
 	t.ids.dirty = true
 }

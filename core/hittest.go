@@ -25,6 +25,9 @@ func nodeVisualUnionBounds(n *RenderNode) Rect {
 		return Rect{}
 	}
 	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
 		return n.bounds
 	}
 	var out Rect
@@ -45,6 +48,9 @@ func nodeVisualUnionWindowRect(tree *treeStore, n *RenderNode) Rect {
 		return Rect{}
 	}
 	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
 		return nodeWindowVisibleRect(tree, n)
 	}
 	var out Rect

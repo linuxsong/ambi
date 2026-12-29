@@ -747,7 +747,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				res := p.runOverlayPhase(root, st, mainLayoutsRan)
 				if res.layoutsChanged {
 					st.overlayLayoutsChanged = true
-					p.tree.selTopoGen++
 				}
 				if res.mainRecovered {
 					st.mainRecovered = true
@@ -1384,6 +1383,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 			s.ovProcessed[ovNode.id] = struct{}{}
 			return ovStepRejectedOrInactive
 		}
+		p.tree.selTopoGen++
 		if tx != nil {
 			tx.hadOverlayReconcile = true
 		}
@@ -2167,11 +2167,13 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		}
 		p.stageSubtreeUnmount(ovNode.children)
 		ovNode.children = nil
+		p.tree.selTopoGen++
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 	}
 	if wasActive || wasReady {
 		p.tree.removeOverlayID(ovNode.id)
+		p.tree.selTopoGen++
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 		p.render.visualStale = true
@@ -2619,15 +2621,10 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if len(s.dfs) == 0 {
-		if len(p.tree.overlays) > 0 {
-			p.tree.sem.dirty = true
-			p.tree.ids.dirty = true
-			if tx != nil {
-				tx.overlayOrderPublished = true
-			}
+		if len(p.tree.overlays) > 0 && tx != nil {
+			tx.overlayOrderPublished = true
 		}
-		p.tree.overlays = nil
-		p.tree.activeModalID = 0
+		p.tree.clearOverlays()
 		if prevHadOverlays || prevScrimHost.Valid() {
 			p.render.visualStale = true
 		}
@@ -2667,6 +2664,7 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if orderChanged || p.tree.activeModalID != prevActiveModal {
+		p.tree.selTopoGen++
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
 	}

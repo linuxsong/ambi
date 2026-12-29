@@ -194,6 +194,10 @@ func (s *readOnlyTextSelectionState) resetActive() {
 	s.goalXPx = 0
 }
 
+func (w *Window) hasLiveReadOnlySelectionDrag() bool {
+	return w != nil && w.textSel.drag.active && !w.textSel.drag.stale
+}
+
 func (w *Window) hasActiveSelectionOrDragForScope(scopeID NodeID) bool {
 	if w == nil || !scopeID.Valid() {
 		return false
@@ -201,7 +205,7 @@ func (w *Window) hasActiveSelectionOrDragForScope(scopeID NodeID) bool {
 	if w.textSel.active && w.textSel.scopeID == scopeID {
 		return true
 	}
-	return w.textSel.drag.active && !w.textSel.drag.stale && w.textSel.drag.scopeID == scopeID
+	return w.hasLiveReadOnlySelectionDrag() && w.textSel.drag.scopeID == scopeID
 }
 
 type pendingReadOnlyLink struct {
@@ -1335,15 +1339,15 @@ func (r *Ref) SelectAllText(cx *Cx) {
 	w.selectAllTextProgrammatic(id)
 }
 
-// ClearTextSelection clears the active read-only text selection ONLY if it
-// belongs to the scope bound to r; cross-scope calls are a no-op.
+// ClearTextSelection clears the active read-only text selection (or live drag)
+// ONLY if it belongs to the scope bound to r; cross-scope calls are a no-op.
 func (r *Ref) ClearTextSelection(cx *Cx) {
 	w := resolveFocusWriteWindow(cx, "Ref.ClearTextSelection")
 	if w == nil || r == nil || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
 	id := w.pipeline.tree.refs[r]
-	if !id.Valid() || !w.textSel.active || w.textSel.scopeID != id {
+	if !id.Valid() || !w.hasActiveSelectionOrDragForScope(id) {
 		return
 	}
 	w.clearTextSelection()

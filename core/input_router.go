@@ -370,6 +370,11 @@ func (r *inputRouter) clearSessionCapture(sess *pointerSession, reason captureCl
 			}
 			r.win.textSel.drag = readOnlySelectionDrag{stale: stale}
 		}
+		if reason == captureClearSelectionCleared || reason == captureClearMovePanic || reason == captureClearRetireCommit {
+			if mask, ok := capInfo.owningBtn.Mask(); ok && sess.downButtons&mask != 0 {
+				sess.secondary.suppressedUpButtons |= mask
+			}
+		}
 	}
 	return capInfo, true
 }
@@ -1670,13 +1675,17 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	isReadOnly := sess.capture.isReadOnlySelection()
 	capTarget := sess.capture.targetID
 	sess.downButtons |= mask
-	sess.secondary.suppressedUpButtons &^= mask
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	r.clearEditableClickRecord()
 	if isReadOnly {
+		// Secondary/chorded presses absorbed under read-only capture never deliver
+		// PointerDown to underlying nodes, so suppress their matching PointerUp even
+		// if the primary capture ends first.
+		sess.secondary.suppressedUpButtons |= mask
 		return
 	}
+	sess.secondary.suppressedUpButtons &^= mask
 	if ev.Button == PointerButtonPrimary {
 		if sess.drag.state != dragIdle {
 			r.abortExistingDrag(sess)

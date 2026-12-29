@@ -45,6 +45,9 @@ type textTestHandler struct {
 	useFocusHandler  bool
 	onTextLines      func(id string)
 	onUnfocusedLines func(id string)
+	onAXTextTarget   func(id string)
+	onTextState      func()
+	onFocusCheck     func(id string)
 	onReplace        func(start, end int, text string)
 	onSelect         func(start, end int)
 	onSetValue       func(id, val string)
@@ -59,42 +62,63 @@ func newTextTestHandler() *textTestHandler {
 
 func (h *textTestHandler) TextInputFocused(id string) bool {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	cb := h.onFocusCheck
+	var focused bool
 	if !h.useFocusHandler {
 		if f := h.fields[id]; f != nil {
-			return f.focused
+			focused = f.focused
 		}
-		return false
+	} else {
+		focused = h.focusedID == id
 	}
-	return h.focusedID == id
+	h.mu.Unlock()
+	if cb != nil {
+		cb(id)
+	}
+	return focused
 }
 
 func (h *textTestHandler) AXTextTarget(id string) bool {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	cb := h.onAXTextTarget
 	f := h.fields[id]
-	return f != nil && f.axTextTarget && f.markStart < 0
+	ok := f != nil && f.axTextTarget && f.markStart < 0
+	h.mu.Unlock()
+	if cb != nil {
+		cb(id)
+	}
+	return ok
 }
 
 func (h *textTestHandler) TextState() (platform.TextState, bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	cb := h.onTextState
 	f := h.fields[h.focusedID]
 	if f == nil {
+		h.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
 		return platform.TextState{}, false
 	}
 	s, e := min(f.anchor, f.caret), max(f.anchor, f.caret)
 	if s < 0 {
 		s, e = 0, 0
 	}
-	return platform.TextState{
-		Text:              f.text,
-		SelStart:          s,
-		SelEnd:            e,
-		MarkStart:         f.markStart,
-		MarkEnd:           f.markEnd,
-		SelectionReversed: f.anchor > f.caret,
-	}, true
+	st := platform.TextState{
+		Text:      f.text,
+		SelStart:  s,
+		SelEnd:    e,
+		MarkStart: f.markStart,
+		MarkEnd:   f.markEnd,
+		// Per platform.go:1320, SelectionReversed is only defined during composition.
+		SelectionReversed: f.markStart >= 0 && f.anchor > f.caret,
+	}
+	h.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return st, true
 }
 
 func (h *textTestHandler) TextLines(id string) (platform.AccessibleText, bool) {
@@ -277,7 +301,7 @@ func makeSimpleLine(text string, x, y, h float32, rtl bool) platform.TextLine {
 	}
 }
 
-func startTextTestServer(t *testing.T, root *platform.AXNode, h platform.Handler, scale float64, hasBounds bool, inner image.Rectangle) (busName string, mgr *busManager, w *WindowAdapter, client *dbus.Conn, posted chan func()) {
+func startTextTestServer(t *testing.T, root *platform.AXNode, h platform.Handler) (busName string, mgr *busManager, w *WindowAdapter, client *dbus.Conn, posted chan func()) {
 	t.Helper()
 	addr := startIsolatedBus(t)
 	regConn := dialPrivateBus(t, addr)
@@ -292,10 +316,7 @@ func startTextTestServer(t *testing.T, root *platform.AXNode, h platform.Handler
 		onExternal:    func() {},
 	})
 	posted = make(chan func(), 128)
-	w = newWindowAdapter(mgr, h, scale, func(fn func()) { posted <- fn }, nil)
-	if hasBounds {
-		w.SetWindowBounds(inner, inner)
-	}
+	w = newWindowAdapter(mgr, h, 1, func(fn func()) { posted <- fn }, nil)
 	w.SetFocused(true)
 	w.SetRoot(root)
 
@@ -696,7 +717,7 @@ func TestTextUpdateReuseSelectingAndReentrancy(t *testing.T) {
 			{ID: "", Role: "textfield", Label: "Anon", X: 10, Y: 90, W: 200, H: 30, Checked: -1},
 		},
 	}
-	_, mgr, w, _, _ := startTextTestServer(t, root, h, 1, false, image.Rectangle{})
+	_, mgr, w, _, _ := startTextTestServer(t, root, h)
 	defer w.Close()
 
 	// Unchanged Update() reuses exact *pubText pointer.
@@ -788,7 +809,7 @@ func TestTextAndEditableTextDBusWireAndWrites(t *testing.T) {
 			{ID: "pw", Role: "textfield", Label: "PW", Secure: true, X: 10, Y: 130, W: 200, H: 30, Checked: -1, Actions: []string{"focus", "set_value"}},
 		},
 	}
-	busName, mgr, w, client, posted := startTextTestServer(t, root, h, 1, false, image.Rectangle{})
+	busName, mgr, w, client, posted := startTextTestServer(t, root, h)
 	defer w.Close()
 
 	lblObj := client.Object(busName, nodePathByRawID(t, mgr, w.winEpoch, "lbl"))
@@ -1164,7 +1185,7 @@ func TestTextR1Regressions(t *testing.T) {
 			{ID: "tf2", Role: "textfield", Label: "T2", X: 10, Y: 50, W: 200, H: 30, Checked: -1, Actions: []string{"focus", "set_value"}},
 		},
 	}
-	busName, mgr, w, client, posted := startTextTestServer(t, root, h, 1, false, image.Rectangle{})
+	busName, mgr, w, client, posted := startTextTestServer(t, root, h)
 	tfObj := client.Object(busName, nodePathByRawID(t, mgr, w.winEpoch, "tf"))
 
 	// Same-pointer SetRoot inside TextLines aborts stale publish and leaves dirty=true.
@@ -1283,5 +1304,292 @@ func TestTextR1Regressions(t *testing.T) {
 	w.Update()
 	if calls != 1 {
 		t.Fatalf("Close inside first text callback invoked %d callbacks, want 1", calls)
+	}
+}
+
+type noFocusHandler struct {
+	platform.Handler
+	markStart int
+	setCalls  int
+}
+
+func (h *noFocusHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{Text: "abc", MarkStart: h.markStart, MarkEnd: 1}, true
+}
+
+func (h *noFocusHandler) AXSetValue(string, string) {
+	h.setCalls++
+}
+
+func TestTextR2Regressions(t *testing.T) {
+	in := textBuildInput{fieldRect: fieldRectDefault(), fieldWinRect: rectI32{0, 0, 400, 40}, scale: 1}
+
+	// P2: double trailing empty line rejected; CJK chained punctuation and ellipsis split cleanly.
+	doubleTrail := platform.AccessibleText{
+		ID: "dt", Text: "ab\n",
+		Lines: []platform.TextLine{
+			{Start: 0, End: 3, Clusters: ones(3)},
+			{Start: 3, End: 3},
+			{Start: 3, End: 3},
+		},
+	}
+	if _, ok := validateTextLines(doubleTrail); ok {
+		t.Fatal("double trailing empty line must be rejected")
+	}
+	for _, tc := range []struct {
+		text  string
+		want0 string
+		want1 string
+	}{
+		{"你好！？下一句", "你好！？", "下一句"},
+		{"你好……下一句", "你好……", "下一句"},
+		{"v1.2 release", "v1.2 release", ""},
+	} {
+		pt := buildStaticPubText(tc.text, in)
+		s0, _, _ := pt.stringAtOffset(0, TextGranularitySentence)
+		s1, _, _ := pt.textAtBoundary(0, TextBoundarySentenceStart, 1)
+		if s0 != tc.want0 || s1 != tc.want1 {
+			t.Fatalf("sentence split %q = (%q, %q), want (%q, %q)", tc.text, s0, s1, tc.want0, tc.want1)
+		}
+	}
+
+	// P1-1: SetFocused / SetWindowBounds set dirty=true before publishCurrentTree so
+	// callback panic or reentrant Update() keeps dirty=true until committed.
+	h := newTextTestHandler()
+	h.fields["tf"] = &textTestField{
+		text: "abc", anchor: 0, caret: 2, markStart: -1, focused: true, axTextTarget: true, returnOK: true,
+		lines: []platform.TextLine{makeSimpleLine("abc", 10, 10, 20, false)},
+	}
+	h.focusedID = "tf"
+	root := &platform.AXNode{
+		ID: "win", Role: "window", Label: "W", W: 400, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tf", Role: "textfield", Label: "T1", X: 10, Y: 10, W: 200, H: 30, Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
+		},
+	}
+	busName, mgr, w, client, posted := startTextTestServer(t, root, h)
+	tfObj := client.Object(busName, nodePathByRawID(t, mgr, w.winEpoch, "tf"))
+
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		panic("bounds boom")
+	}
+	h.mu.Unlock()
+	func() {
+		defer func() { _ = recover() }()
+		w.SetWindowBounds(image.Rect(2, 2, 402, 202), image.Rect(2, 2, 402, 202))
+	}()
+	if !w.dirty {
+		t.Fatal("SetWindowBounds panic must preserve dirty=true")
+	}
+	w.Update()
+	if w.dirty {
+		t.Fatal("Update after SetWindowBounds panic must clear dirty")
+	}
+
+	h.mu.Lock()
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.Update()
+	}
+	h.mu.Unlock()
+	w.SetFocused(false)
+	if w.dirty {
+		t.Fatal("reentrant Update inside SetFocused should commit cleanly")
+	}
+
+	// P1-2: TextLines returning false after SetRoot or Close must NOT call UnfocusedTextLines.
+	ufCalls := 0
+	h.mu.Lock()
+	h.fields["tf"].returnOK = false
+	h.onUnfocusedLines = func(string) { ufCalls++ }
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.SetRoot(root)
+	}
+	h.mu.Unlock()
+	w.SetRoot(root)
+	w.Update()
+	if ufCalls != 0 {
+		t.Fatalf("SetRoot inside TextLines must suppress UnfocusedTextLines, got %d", ufCalls)
+	}
+	h.mu.Lock()
+	h.fields["tf"].returnOK = true
+	h.onUnfocusedLines = nil
+	h.mu.Unlock()
+	w.Update()
+
+	// P1-3: Reentrant mutation inside TextInputFocused/TextState/AXTextTarget/TextLines aborts writes.
+	mutateCases := []struct {
+		name   string
+		hook   string
+		method string
+		args   []any
+		mutate func()
+	}{
+		{"SetTextContents_focus_readonly", "focus", editableTextIface + ".SetTextContents", []any{"x"}, func() {
+			ro := *root
+			c := *root.Children[0]
+			c.ReadOnly = true
+			ro.Children = []*platform.AXNode{&c}
+			w.SetRoot(&ro)
+		}},
+		{"InsertText_axtarget_disabled", "axtarget", editableTextIface + ".InsertText", []any{int32(0), "z", int32(-1)}, func() {
+			ro := *root
+			c := *root.Children[0]
+			c.Disabled = true
+			ro.Children = []*platform.AXNode{&c}
+			w.SetRoot(&ro)
+		}},
+		{"EmptyDelete_textstate_secure", "textstate", editableTextIface + ".DeleteText", []any{int32(0), int32(0)}, func() {
+			ro := *root
+			c := *root.Children[0]
+			c.Secure = true
+			ro.Children = []*platform.AXNode{&c}
+			w.SetRoot(&ro)
+		}},
+		{"RemoveSelection_textlines_removed", "textlines", textIface + ".RemoveSelection", []any{int32(0)}, func() {
+			ro := *root
+			ro.Children = nil
+			w.SetRoot(&ro)
+		}},
+		{"SetCaret_textstate_aba", "textstate", textIface + ".SetCaretOffset", []any{int32(1)}, func() {
+			w.byKey[nodeKey{hasRawID: true, rawID: "tf"}] = nodeEntry{id: 999999, incarnation: 999999}
+		}},
+	}
+	for _, tc := range mutateCases {
+		outbound := 0
+		h.mu.Lock()
+		h.fields["tf"].anchor, h.fields["tf"].caret = 0, 2
+		h.onFocusCheck = nil
+		h.onAXTextTarget = nil
+		h.onTextState = nil
+		h.onTextLines = nil
+		h.onReplace = func(int, int, string) { outbound++ }
+		h.onSelect = func(int, int) { outbound++ }
+		h.onSetValue = func(string, string) { outbound++ }
+		fired := false
+		trigger := func() {
+			if !fired {
+				fired = true
+				tc.mutate()
+			}
+		}
+		switch tc.hook {
+		case "focus":
+			h.onFocusCheck = func(string) { trigger() }
+		case "axtarget":
+			h.onAXTextTarget = func(string) { trigger() }
+		case "textstate":
+			h.onTextState = trigger
+		case "textlines":
+			h.onTextLines = func(string) { trigger() }
+		}
+		h.mu.Unlock()
+		var ok bool
+		callAsync(t, posted, func() {
+			if err := tfObj.Call(tc.method, 0, tc.args...).Store(&ok); err != nil || ok {
+				t.Fatalf("%s = (%v,%v), want (false,nil)", tc.name, ok, err)
+			}
+		})
+		if outbound != 0 {
+			t.Fatalf("%s executed %d outbound writes after reentrant mutation", tc.name, outbound)
+		}
+		// Restore clean snapshot for next subcase.
+		h.mu.Lock()
+		h.onFocusCheck = nil
+		h.onAXTextTarget = nil
+		h.onTextState = nil
+		h.onTextLines = nil
+		h.onReplace = nil
+		h.onSelect = nil
+		h.onSetValue = nil
+		h.mu.Unlock()
+		w.byKey = nil
+		w.SetRoot(root)
+		w.Update()
+		tfObj = client.Object(busName, nodePathByRawID(t, mgr, w.winEpoch, "tf"))
+	}
+
+	// DE-1 A1: RemoveSelection reads live directed Caret from TextLines (ignoring non-composing SelectionReversed=false).
+	h.mu.Lock()
+	h.fields["tf"].anchor, h.fields["tf"].caret = 3, 1
+	h.mu.Unlock()
+	var ok bool
+	callAsync(t, posted, func() {
+		if err := tfObj.Call(textIface+".RemoveSelection", 0, int32(0)).Store(&ok); err != nil || !ok {
+			t.Fatalf("DE-1 RemoveSelection = (%v,%v), want (true,nil)", ok, err)
+		}
+	})
+	if h.fields["tf"].anchor != 1 || h.fields["tf"].caret != 1 {
+		t.Fatalf("DE-1 RemoveSelection folded to (%d,%d), want live.Caret (1,1)", h.fields["tf"].anchor, h.fields["tf"].caret)
+	}
+	// Fallback to st.SelEnd when TextLines returns false.
+	h.mu.Lock()
+	h.fields["tf"].anchor, h.fields["tf"].caret = 0, 2
+	h.mu.Unlock()
+	w.Update()
+	h.mu.Lock()
+	h.fields["tf"].anchor, h.fields["tf"].caret = 3, 1
+	h.fields["tf"].returnOK = false
+	h.mu.Unlock()
+	callAsync(t, posted, func() {
+		if err := tfObj.Call(textIface+".RemoveSelection", 0, int32(0)).Store(&ok); err != nil || !ok {
+			t.Fatalf("DE-1 fallback RemoveSelection = (%v,%v), want (true,nil)", ok, err)
+		}
+	})
+	if h.fields["tf"].anchor != 3 || h.fields["tf"].caret != 3 {
+		t.Fatalf("DE-1 fallback folded to (%d,%d), want st.SelEnd (3,3)", h.fields["tf"].anchor, h.fields["tf"].caret)
+	}
+
+	// P1-2 (Close branch): Close inside TextLines returning false suppresses UnfocusedTextLines.
+	ufCalls = 0
+	h.mu.Lock()
+	h.onUnfocusedLines = func(string) { ufCalls++ }
+	h.onTextLines = func(string) {
+		h.onTextLines = nil
+		w.Close()
+	}
+	h.mu.Unlock()
+	w.SetRoot(root)
+	w.Update()
+	if ufCalls != 0 {
+		t.Fatalf("Close inside TextLines must suppress UnfocusedTextLines, got %d", ufCalls)
+	}
+
+	// P1-4: Staged SetRoot before Update() without TextInputFocusHandler uses live node.Focused.
+	nfh := &noFocusHandler{markStart: 0}
+	mgr2 := newBusManager(busManagerConfig{onExternal: func() {}})
+	w2 := newWindowAdapter(mgr2, nfh, 1, func(func()) {}, nil)
+	defer w2.Close()
+	w2.active = true
+	w2.winEpoch = 1
+	w2.pubEpoch = 1
+	w2.root = root
+	w2.byKey = map[nodeKey]nodeEntry{{hasRawID: true, rawID: "tf"}: {id: 1, incarnation: 1}}
+	w2.focusedFieldID = "" // stale before Update()
+	q2 := newEpochWriteQueue(1, 1)
+	_, slFocused, _ := q2.reserve()
+	q2.submit(slFocused.seq, writeRequest{kind: writeSetTextContents, actionNodeID: "tf", valueStr: "x", nodeID: 1, incarnation: 1, pubEpoch: 1, winEpoch: 1, fp: captureFingerprint(root.Children[0])})
+	clFocused := q2.drainReady()
+	w2.executeWriteSlot(q2, clFocused)
+	if res := <-clFocused.resultCh; res.status != outcomeFalse || nfh.setCalls != 0 {
+		t.Fatalf("staged focused composing field must reject SetTextContents: res=%+v calls=%d", res, nfh.setCalls)
+	}
+	unfocusedRoot := &platform.AXNode{
+		ID: "win", Role: "window", Label: "W", W: 400, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "tf", Role: "textfield", Label: "T1", X: 10, Y: 10, W: 200, H: 30, Focused: false, Checked: -1, Actions: []string{"focus", "set_value"}},
+		},
+	}
+	w2.root = unfocusedRoot
+	w2.focusedFieldID = "tf" // stale before Update()
+	_, slUnfocused, _ := q2.reserve()
+	q2.submit(slUnfocused.seq, writeRequest{kind: writeSetTextContents, actionNodeID: "tf", valueStr: "ok", nodeID: 1, incarnation: 1, pubEpoch: 1, winEpoch: 1, fp: captureFingerprint(unfocusedRoot.Children[0])})
+	clUnfocused := q2.drainReady()
+	w2.executeWriteSlot(q2, clUnfocused)
+	if res := <-clUnfocused.resultCh; res.status != outcomeTrue || nfh.setCalls != 1 {
+		t.Fatalf("staged unfocused field must allow SetTextContents: res=%+v calls=%d", res, nfh.setCalls)
 	}
 }

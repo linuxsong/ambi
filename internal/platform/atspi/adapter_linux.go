@@ -158,6 +158,7 @@ func (a *WindowAdapter) SetFocused(focused bool) {
 	a.focused = focused
 	a.stateSeq++
 	if a.active && a.root != nil && !a.dirty {
+		a.dirty = true
 		a.publishCurrentTree()
 	}
 }
@@ -176,6 +177,7 @@ func (a *WindowAdapter) SetWindowBounds(outer, inner image.Rectangle) {
 	a.inner = inner
 	a.stateSeq++
 	if a.active && a.root != nil && !a.dirty {
+		a.dirty = true
 		a.publishCurrentTree()
 	}
 }

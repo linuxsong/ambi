@@ -207,11 +207,17 @@ func isSentenceClosingRune(r rune) bool {
 }
 
 func isCJKSentenceEndRune(r rune) bool {
-	return r == '。' || r == '！' || r == '？'
+	return r == '。' || r == '！' || r == '？' || r == '…'
 }
 
 func (t *pubText) advanceSentenceEnd(i int, allowNoSpace bool) (next int, split bool) {
 	j := i + 1
+	for j < t.runeCount && isSentenceEndRune(t.runeAt(j)) {
+		if isCJKSentenceEndRune(t.runeAt(j)) {
+			allowNoSpace = true
+		}
+		j++
+	}
 	for j < t.runeCount && isSentenceClosingRune(t.runeAt(j)) {
 		j++
 	}

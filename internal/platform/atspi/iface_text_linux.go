@@ -641,9 +641,93 @@ func populateEditableTextRequest(win *winSnapshot, node *pubNode, t *pubText, me
 	return true
 }
 
+type textWriteMode uint8
+
+const (
+	textWriteWholeValue textWriteMode = iota
+	textWriteLocalEdit
+	textWriteSelect
+)
+
+func canPerformTextWriteMode(node *platform.AXNode, req writeRequest, mode textWriteMode) bool {
+	switch mode {
+	case textWriteWholeValue:
+		return axplan.CanAXSetValue(node)
+	case textWriteLocalEdit:
+		return axplan.IsTextFieldLike(node) && axplan.CanAXSetValue(node) && !node.Secure && !req.secure
+	case textWriteSelect:
+		return axplan.IsTextFieldLike(node) && !node.Disabled && !node.Busy && !axplan.IsDerivedReadOnly(node) && node.Secure == req.secure
+	default:
+		return false
+	}
+}
+
+func (a *WindowAdapter) revalidateTextWriteTarget(
+	q *epochWriteQueue,
+	slot *writeSlot,
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch uint64,
+	mode textWriteMode,
+) *platform.AXNode {
+	if !a.writeSlotActive(q, slot) || a.publishBarrierChanged(snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch) {
+		return nil
+	}
+	live := a.liveActionNode(slot.req)
+	if live == nil || !canPerformTextWriteMode(live, slot.req, mode) {
+		return nil
+	}
+	return live
+}
+
+func matchesLiveRemoveSelection(live platform.AccessibleText, liveOK bool, reqActionID string, st platform.TextState) bool {
+	return liveOK && live.ID == reqActionID && live.Text == st.Text &&
+		live.Anchor >= 0 && live.Caret >= 0 &&
+		min(live.Anchor, live.Caret) == st.SelStart &&
+		max(live.Anchor, live.Caret) == st.SelEnd
+}
+
+func (a *WindowAdapter) resolveLiveRemoveCaret(
+	q *epochWriteQueue,
+	slot *writeSlot,
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch uint64,
+	th platform.AXTextTargetHandler,
+	st platform.TextState,
+) (int, bool) {
+	req := slot.req
+	if st.SelStart == st.SelEnd {
+		return 0, false
+	}
+	tlh, hasLines := a.handler.(platform.TextLinesHandler)
+	if !hasLines {
+		return st.SelEnd, validByteBoundary(st.Text, st.SelEnd)
+	}
+	live, liveOK := tlh.TextLines(req.actionNodeID)
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteSelect) == nil {
+		return 0, false
+	}
+	if !th.AXTextTarget(req.actionNodeID) {
+		return 0, false
+	}
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteSelect) == nil {
+		return 0, false
+	}
+	st2, ok := a.handler.TextState()
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteSelect) == nil {
+		return 0, false
+	}
+	if !ok || st2.MarkStart >= 0 || !matchesTextDocument(st2, req) || st2.SelStart == st2.SelEnd {
+		return 0, false
+	}
+	caret := st2.SelEnd
+	if matchesLiveRemoveSelection(live, liveOK, req.actionNodeID, st2) {
+		caret = live.Caret
+	}
+	return caret, validByteBoundary(st2.Text, caret)
+}
+
 func (a *WindowAdapter) executeTextWriteSlot(q *epochWriteQueue, slot *writeSlot, node *platform.AXNode) {
 	req := slot.req
-	if !axplan.IsTextFieldLike(node) || node.Disabled || node.Busy || axplan.IsDerivedReadOnly(node) || node.Secure != req.secure {
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.stateSeq, a.winEpoch, a.policyGen, a.pubEpoch
+	if !canPerformTextWriteMode(node, req, textWriteSelect) {
 		q.settle(slot.seq, false)
 		return
 	}
@@ -652,24 +736,28 @@ func (a *WindowAdapter) executeTextWriteSlot(q *epochWriteQueue, slot *writeSlot
 		q.settle(slot.seq, false)
 		return
 	}
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteSelect) == nil {
+		q.settle(slot.seq, false)
+		return
+	}
 	st, ok := a.handler.TextState()
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteSelect) == nil {
+		q.settle(slot.seq, false)
+		return
+	}
 	if !ok || st.MarkStart >= 0 || !matchesTextDocument(st, req) {
 		q.settle(slot.seq, false)
 		return
 	}
 	startByte, endByte := req.textStartByte, req.textEndByte
 	if req.kind == writeRemoveSelection {
-		if st.SelStart == st.SelEnd {
+		caret, ok := a.resolveLiveRemoveCaret(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, th, st)
+		if !ok {
 			q.settle(slot.seq, false)
 			return
 		}
-		caret := st.SelEnd
-		if st.SelectionReversed {
-			caret = st.SelStart
-		}
 		startByte, endByte = caret, caret
-	}
-	if !validByteBoundary(st.Text, startByte) || !validByteBoundary(st.Text, endByte) {
+	} else if !validByteBoundary(st.Text, startByte) || !validByteBoundary(st.Text, endByte) {
 		q.settle(slot.seq, false)
 		return
 	}
@@ -679,25 +767,42 @@ func (a *WindowAdapter) executeTextWriteSlot(q *epochWriteQueue, slot *writeSlot
 	q.settle(slot.seq, true)
 }
 
+func (a *WindowAdapter) executeSetTextContentsSlot(q *epochWriteQueue, slot *writeSlot, node *platform.AXNode) {
+	req := slot.req
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.stateSeq, a.winEpoch, a.policyGen, a.pubEpoch
+	vh, ok := a.handler.(platform.AXValueHandler)
+	if !ok || !canPerformTextWriteMode(node, req, textWriteWholeValue) {
+		q.settle(slot.seq, false)
+		return
+	}
+	// Derive knownFocusedFieldID from the validated live node so a staged SetRoot
+	// before Update() cannot consult a stale a.focusedFieldID (darwin/win32 parity).
+	knownFocused := ""
+	if node.Focused && axplan.IsTextFieldLike(node) {
+		knownFocused = req.actionNodeID
+	}
+	if axplan.TargetIsComposing(req.actionNodeID, a.handler, knownFocused) {
+		q.settle(slot.seq, false)
+		return
+	}
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteWholeValue) == nil {
+		q.settle(slot.seq, false)
+		return
+	}
+	a.mgr.noteExternal()
+	vh.AXSetValue(req.actionNodeID, req.valueStr)
+	a.refreshTextAfterWrite(q.winEpoch)
+	q.settle(slot.seq, true)
+}
+
 func (a *WindowAdapter) executeEditableTextWriteSlot(q *epochWriteQueue, slot *writeSlot, node *platform.AXNode) {
 	req := slot.req
 	if req.kind == writeSetTextContents {
-		vh, ok := a.handler.(platform.AXValueHandler)
-		if !ok || !axplan.CanAXSetValue(node) {
-			q.settle(slot.seq, false)
-			return
-		}
-		if axplan.TargetIsComposing(req.actionNodeID, a.handler, a.focusedFieldID) {
-			q.settle(slot.seq, false)
-			return
-		}
-		a.mgr.noteExternal()
-		vh.AXSetValue(req.actionNodeID, req.valueStr)
-		a.refreshTextAfterWrite(q.winEpoch)
-		q.settle(slot.seq, true)
+		a.executeSetTextContentsSlot(q, slot, node)
 		return
 	}
-	if !axplan.IsTextFieldLike(node) || !axplan.CanAXSetValue(node) || req.secure {
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.stateSeq, a.winEpoch, a.policyGen, a.pubEpoch
+	if !canPerformTextWriteMode(node, req, textWriteLocalEdit) {
 		q.settle(slot.seq, false)
 		return
 	}
@@ -706,7 +811,15 @@ func (a *WindowAdapter) executeEditableTextWriteSlot(q *epochWriteQueue, slot *w
 		q.settle(slot.seq, false)
 		return
 	}
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteLocalEdit) == nil {
+		q.settle(slot.seq, false)
+		return
+	}
 	st, ok := a.handler.TextState()
+	if a.revalidateTextWriteTarget(q, slot, snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch, textWriteLocalEdit) == nil {
+		q.settle(slot.seq, false)
+		return
+	}
 	if !ok || st.MarkStart >= 0 || st.Text != req.docText {
 		q.settle(slot.seq, false)
 		return
@@ -766,8 +879,8 @@ func (a *WindowAdapter) refreshTextSnapshots() {
 			return
 		}
 		focused := prev.input.rawID != "" && prev.input.rawID == a.focusedFieldID
-		pt, st := sampleFieldText(prev.input, focused, prev, a.handler)
-		if abort() {
+		pt, st, aborted := sampleFieldText(prev.input, focused, prev, a.handler, abort)
+		if aborted || abort() {
 			return
 		}
 		nextCache[id] = st

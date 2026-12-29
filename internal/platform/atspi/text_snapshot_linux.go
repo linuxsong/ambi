@@ -333,7 +333,7 @@ func validateTextLines(at platform.AccessibleText) ([]platform.TextLine, bool) {
 	offset := 0
 	for i := range count {
 		l := at.Line(i)
-		if !validateSingleLine(l, at.Text, offset) {
+		if !validateSingleLine(l, at.Text, offset, i == count-1) {
 			return nil, false
 		}
 		lines = append(lines, l)
@@ -345,11 +345,11 @@ func validateTextLines(at platform.AccessibleText) ([]platform.TextLine, bool) {
 	return lines, true
 }
 
-func validateSingleLine(l platform.TextLine, text string, expectedStart int) bool {
+func validateSingleLine(l platform.TextLine, text string, expectedStart int, isLast bool) bool {
 	if l.Start != expectedStart || l.End < l.Start || l.End > len(text) {
 		return false
 	}
-	if l.Start == l.End && text != "" && (l.Start != len(text) || text[len(text)-1] != '\n') {
+	if l.Start == l.End && text != "" && (!isLast || l.Start != len(text) || text[len(text)-1] != '\n') {
 		return false
 	}
 	if l.End < len(text) && !utf8.RuneStart(text[l.End]) {
@@ -729,44 +729,68 @@ func canReuseSecurePubText(prev, next *fieldTextState, pt *pubText) bool {
 	return samePubTextMeta(prev.pub, pt) && sameTextInputGeo(prev.input, next.input)
 }
 
-func sampleUnfocusedFieldText(in textBuildInput, prev *fieldTextState, handler platform.Handler) (*pubText, *fieldTextState, bool) {
+func sampleUnfocusedFieldText(
+	in textBuildInput,
+	prev *fieldTextState,
+	handler platform.Handler,
+	abort func() bool,
+) (pt *pubText, st *fieldTextState, ok, aborted bool) {
 	uh, ok := handler.(platform.UnfocusedTextLinesHandler)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	var prevUF platform.UnfocusedText
 	if prev != nil {
 		prevUF = prev.unfocused
 	}
 	read, ok := uh.UnfocusedTextLines(in.rawID, prevUF)
+	if abort != nil && abort() {
+		return nil, nil, false, true
+	}
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if in.secure {
-		pt, st := buildUnfocusedSecurePubText(in, read.MaskedLength, prev)
-		return pt, st, true
+		pt, st = buildUnfocusedSecurePubText(in, read.MaskedLength, prev)
+		return pt, st, true, false
 	}
 	snap := platform.AccessibleText{ID: in.rawID, Text: read.Text, Source: read.Source, Anchor: -1, Caret: -1}
-	pt, st := buildPubText(in, snap, false, prev)
+	pt, st = buildPubText(in, snap, false, prev)
 	st.unfocused = read
-	return pt, st, true
+	return pt, st, true, false
 }
 
-func sampleFieldText(in textBuildInput, focused bool, prev *fieldTextState, handler platform.Handler) (*pubText, *fieldTextState) {
+func sampleFieldText(
+	in textBuildInput,
+	focused bool,
+	prev *fieldTextState,
+	handler platform.Handler,
+	abort func() bool,
+) (*pubText, *fieldTextState, bool) {
 	if in.rawID != "" && focused {
 		if th, ok := handler.(platform.TextLinesHandler); ok {
-			if snap, ok := th.TextLines(in.rawID); ok && snap.ID == in.rawID {
-				return buildPubText(in, snap, true, prev)
+			snap, ok := th.TextLines(in.rawID)
+			if abort != nil && abort() {
+				return nil, nil, true
+			}
+			if ok && snap.ID == in.rawID {
+				pt, st := buildPubText(in, snap, true, prev)
+				return pt, st, false
 			}
 		}
 	}
 	if in.rawID != "" {
-		if pt, st, ok := sampleUnfocusedFieldText(in, prev, handler); ok {
-			return pt, st
+		pt, st, ok, aborted := sampleUnfocusedFieldText(in, prev, handler, abort)
+		if aborted {
+			return nil, nil, true
+		}
+		if ok {
+			return pt, st, false
 		}
 	}
 	if in.secure {
-		return buildUnfocusedSecurePubText(in, 0, prev)
+		pt, st := buildUnfocusedSecurePubText(in, 0, prev)
+		return pt, st, false
 	}
 	pt := buildStaticPubText(in.fallbackValue, in)
 	st := &fieldTextState{input: in, pub: pt}
@@ -774,7 +798,7 @@ func sampleFieldText(in textBuildInput, focused bool, prev *fieldTextState, hand
 		prev.rawSource == nil && prev.pub.text == pt.text && samePubTextMeta(prev.pub, pt) {
 		st.pub = prev.pub
 	}
-	return st.pub, st
+	return st.pub, st, false
 }
 
 type textTarget struct {
@@ -870,8 +894,8 @@ func populateTextSnapshots(
 			return nil, true
 		}
 		tgt := &targets[i]
-		pt, st := sampleFieldText(tgt.input, tgt.focused, prevCache[tgt.input.pubNodeID], handler)
-		if abort != nil && abort() {
+		pt, st, aborted := sampleFieldText(tgt.input, tgt.focused, prevCache[tgt.input.pubNodeID], handler, abort)
+		if aborted || (abort != nil && abort()) {
 			return nil, true
 		}
 		tgt.pubNode.text = pt

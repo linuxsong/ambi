@@ -221,6 +221,16 @@ func exemptRovingAncestor(t *treeStore, g, node *RenderNode) *RenderNode {
 	return nil
 }
 
+func directActiveSubRovingGroup(g, node *RenderNode) *RenderNode {
+	var directSub *RenderNode
+	for cur := node; cur != nil && cur != g; cur = cur.parentPtr {
+		if isActiveRovingGroup(cur) {
+			directSub = cur
+		}
+	}
+	return directSub
+}
+
 func rovingStopForFKAWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	stop := rovingStopWithLookup(t, g, resolveRef)
 	if stop == nil {
@@ -231,6 +241,11 @@ func rovingStopForFKAWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Re
 	}
 	if anc := exemptRovingAncestor(t, g, stop); anc != nil {
 		return anc
+	}
+	if directSub := directActiveSubRovingGroup(g, stop); directSub != nil {
+		if subStop := rovingStopForFKAWithLookup(t, directSub, resolveRef); subStop != nil {
+			return subStop
+		}
 	}
 	return firstRovingSlotForFKAWithLookup(t, g, g, resolveRef)
 }
@@ -260,13 +275,7 @@ func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) Nod
 		}
 	}
 	if cand := t.arena.resolve(rc.lastFocused); cand != nil && isSameLayerDescendantOrSelf(cand, g) {
-		var directSub *RenderNode
-		for cur := cand; cur != nil && cur != g; cur = cur.parentPtr {
-			if isActiveRovingGroup(cur) {
-				directSub = cur
-			}
-		}
-		if directSub != nil {
+		if directSub := directActiveSubRovingGroup(g, cand); directSub != nil {
 			if stop := rovingStopWithLookup(t, directSub, resolveRef); stop != nil {
 				return stop
 			}
@@ -427,6 +436,15 @@ type rovingSlotCollector struct {
 	fka      bool
 }
 
+func recordFKALostSlot(t *treeStore, g *RenderNode, sc *rovingSlotCollector) {
+	if anc := exemptRovingAncestor(t, g, sc.focused); anc != nil {
+		sc.lostSlot = anc.id
+		return
+	}
+	sc.items = append(sc.items, sc.focused.id)
+	sc.lostSlot = sc.focused.id
+}
+
 func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, resolveRef func(*Ref) NodeID) {
 	if rovingScanSkip(cur) {
 		return
@@ -437,6 +455,8 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 			if stop == sc.focused || (sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur)) {
 				sc.lostSlot = stop.id
 			}
+		} else if !sc.fka && sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur) {
+			recordFKALostSlot(t, g, sc)
 		}
 		return
 	}
@@ -447,9 +467,7 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 				sc.lostSlot = cur.id
 			}
 		} else if cur == sc.focused {
-			if anc := exemptRovingAncestor(t, g, cur); anc != nil {
-				sc.lostSlot = anc.id
-			}
+			recordFKALostSlot(t, g, sc)
 		}
 	}
 	for _, ch := range cur.children {

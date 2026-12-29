@@ -1050,6 +1050,240 @@ func TestInteractionPrefsFKASharedPredicatePhaseGuardsAndHotStructs(t *testing.T
 			t.Fatalf("deleting nested roving group restored %d (midBtn=%d), want row2 %d",
 				hcRov.FocusedNode(), midBtnRef.NodeID(), row2Ref.NodeID())
 		}
+
+		// 4. R3 P1-2: FKA=false removing focused non-exempt control preserves its position sentinel
+		// across main tree (middle & end), overlay (middle & end), mixed roving group, and nested non-exempt subgroup.
+		clickRefCenter := func(hc *headlessCore, ref *Ref) {
+			t.Helper()
+			n := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
+			if n == nil {
+				t.Fatalf("missing node for ref %v", ref.NodeID())
+			}
+			b, ok := nodeWindowBounds(hc.win.pipeline.tree, n)
+			if !ok {
+				t.Fatalf("missing bounds for node %d", n.id)
+			}
+			pos := Point{X: b.X + b.Width/2, Y: b.Y + b.Height/2}
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: pos})
+			hc.Settle()
+		}
+
+		// 4a. Main tree: [input0, input1, midBtn(focused), input2, endBtn(focused)]
+		appMainSent := NewApp()
+		defer appMainSent.closeApp()
+		appMainSent.SetFullKeyboardAccessOverride(false)
+		showMidBtn := NewState(true)
+		showEndBtn := NewState(true)
+		mIn0, mIn1, mMidBtn, mIn2, mEndBtn := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hcMainSent := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appMainSent,
+			Width:  420,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				kids := []Element{
+					withRole(RoleTextField, Div().Key("in0").Ref(mIn0).Focusable(true).Style(NewStyle().Width(60).Height(30).Build())),
+					withRole(RoleTextField, Div().Key("in1").Ref(mIn1).Focusable(true).Style(NewStyle().Width(60).Height(30).Build())),
+				}
+				if showMidBtn.Get(cx) {
+					kids = append(kids, withRole(RoleButton, Div().Key("mid-btn").Ref(mMidBtn).Focusable(true).Style(NewStyle().Width(60).Height(30).Build())))
+				}
+				kids = append(kids, withRole(RoleTextField, Div().Key("in2").Ref(mIn2).Focusable(true).Style(NewStyle().Width(60).Height(30).Build())))
+				if showEndBtn.Get(cx) {
+					kids = append(kids, withRole(RoleButton, Div().Key("end-btn").Ref(mEndBtn).Focusable(true).Style(NewStyle().Width(60).Height(30).Build())))
+				}
+				return Row(kids...).Style(NewStyle().Width(420).Height(80).Build())
+			}),
+		})
+		defer hcMainSent.Close()
+		hcMainSent.Frame()
+		clickRefCenter(hcMainSent, mMidBtn)
+		if hcMainSent.FocusedNode() != uint64(mMidBtn.NodeID()) {
+			t.Fatalf("main sentinel click midBtn focused %d, want %d", hcMainSent.FocusedNode(), mMidBtn.NodeID())
+		}
+		showMidBtn.Set(false)
+		hcMainSent.Settle()
+		if err := hcMainSent.VerifyIncremental(); err != nil {
+			t.Fatalf("main sentinel middle remove VerifyIncremental: %v", err)
+		}
+		if hcMainSent.FocusedNode() != uint64(mIn2.NodeID()) {
+			t.Fatalf("main removing focused midBtn under FKA=false restored %d (in0=%d), want successor in2 %d",
+				hcMainSent.FocusedNode(), mIn0.NodeID(), mIn2.NodeID())
+		}
+		clickRefCenter(hcMainSent, mEndBtn)
+		showEndBtn.Set(false)
+		hcMainSent.Settle()
+		if err := hcMainSent.VerifyIncremental(); err != nil {
+			t.Fatalf("main sentinel end remove VerifyIncremental: %v", err)
+		}
+		if hcMainSent.FocusedNode() != uint64(mIn2.NodeID()) {
+			t.Fatalf("main removing trailing focused endBtn under FKA=false restored %d, want predecessor in2 %d",
+				hcMainSent.FocusedNode(), mIn2.NodeID())
+		}
+
+		// 4b. Overlay: [ovIn0, ovIn1, ovMidBtn(focused), ovIn2, ovEndBtn(focused)]
+		appOvSent := NewApp()
+		defer appOvSent.closeApp()
+		appOvSent.SetFullKeyboardAccessOverride(false)
+		showOvMidBtn := NewState(true)
+		showOvEndBtn := NewState(true)
+		ovIn0, ovIn1, ovMidBtn, ovIn2, ovEndBtn := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hcOvSent := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appOvSent,
+			Width:  420,
+			Height: 160,
+			Root: Div().Style(NewStyle().Width(420).Height(160).Build()).Children(
+				Overlay(OverlaySpec{
+					AnchorRect: &Rect{X: 10, Y: 10, Width: 40, Height: 20},
+					Placement:  OverlayBelow,
+					Content: func(cx *Cx) Element {
+						kids := []Element{
+							withRole(RoleTextField, Div().Key("ov-in0").Ref(ovIn0).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+							withRole(RoleTextField, Div().Key("ov-in1").Ref(ovIn1).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+						}
+						if showOvMidBtn.Get(cx) {
+							kids = append(kids, withRole(RoleButton, Div().Key("ov-mid-btn").Ref(ovMidBtn).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())))
+						}
+						kids = append(kids, withRole(RoleTextField, Div().Key("ov-in2").Ref(ovIn2).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())))
+						if showOvEndBtn.Get(cx) {
+							kids = append(kids, withRole(RoleButton, Div().Key("ov-end-btn").Ref(ovEndBtn).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())))
+						}
+						return Row(kids...).Style(NewStyle().Width(340).Height(40).Build())
+					},
+				}),
+			),
+		})
+		defer hcOvSent.Close()
+		hcOvSent.Frame()
+		clickRefCenter(hcOvSent, ovMidBtn)
+		showOvMidBtn.Set(false)
+		hcOvSent.Settle()
+		if err := hcOvSent.VerifyIncremental(); err != nil {
+			t.Fatalf("overlay sentinel middle remove VerifyIncremental: %v", err)
+		}
+		if hcOvSent.FocusedNode() != uint64(ovIn2.NodeID()) {
+			t.Fatalf("overlay removing focused ovMidBtn under FKA=false restored %d (ovIn0=%d), want ovIn2 %d",
+				hcOvSent.FocusedNode(), ovIn0.NodeID(), ovIn2.NodeID())
+		}
+		clickRefCenter(hcOvSent, ovEndBtn)
+		showOvEndBtn.Set(false)
+		hcOvSent.Settle()
+		if err := hcOvSent.VerifyIncremental(); err != nil {
+			t.Fatalf("overlay sentinel end remove VerifyIncremental: %v", err)
+		}
+		if hcOvSent.FocusedNode() != uint64(ovIn2.NodeID()) {
+			t.Fatalf("overlay removing trailing focused ovEndBtn under FKA=false restored %d, want ovIn2 %d",
+				hcOvSent.FocusedNode(), ovIn2.NodeID())
+		}
+
+		// 4c. Mixed RovingGroup: [row0, row1, midBtn(focused), subToolbar(tbBtn), row2]
+		appRovSent := NewApp()
+		defer appRovSent.closeApp()
+		appRovSent.SetFullKeyboardAccessOverride(false)
+		showRovMidBtn := NewState(true)
+		showRovSubTB := NewState(true)
+		rRow0, rRow1, rMidBtn, rSubTBBtn, rRow2 := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hcRovSent := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appRovSent,
+			Width:  300,
+			Height: 260,
+			Root: Func(func(cx *Cx) Element {
+				items := []Element{
+					withRole(RoleListItem, Div().Key("r0").Ref(rRow0).Focusable(true).Style(NewStyle().Width(200).Height(28).Build())),
+					withRole(RoleListItem, Div().Key("r1").Ref(rRow1).Focusable(true).Style(NewStyle().Width(200).Height(28).Build())),
+				}
+				if showRovMidBtn.Get(cx) {
+					items = append(items, withRole(RoleButton, Div().Key("r-mid").Ref(rMidBtn).Focusable(true).Style(NewStyle().Width(80).Height(24).Build())))
+				}
+				if showRovSubTB.Get(cx) {
+					items = append(items, RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						withRole(RoleToolbar, Div().Key("r-subtb").Style(NewStyle().Row().Width(160).Height(24).Build()).Children(
+							withRole(RoleButton, Div().Key("r-subtb-btn").Ref(rSubTBBtn).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())),
+						)),
+					))
+				}
+				items = append(items, withRole(RoleListItem, Div().Key("r2").Ref(rRow2).Focusable(true).Style(NewStyle().Width(200).Height(28).Build())))
+				return RovingGroup(RovingOptions{Orientation: RovingVertical},
+					withRole(RoleList, Div().Style(NewStyle().Column().Width(220).Height(220).Build()).Children(items...)),
+				)
+			}),
+		})
+		defer hcRovSent.Close()
+		hcRovSent.Frame()
+		clickRefCenter(hcRovSent, rMidBtn)
+		showRovMidBtn.Set(false)
+		hcRovSent.Settle()
+		if err := hcRovSent.VerifyIncremental(); err != nil {
+			t.Fatalf("roving midBtn sentinel remove VerifyIncremental: %v", err)
+		}
+		if hcRovSent.FocusedNode() != uint64(rRow2.NodeID()) {
+			t.Fatalf("roving removing focused midBtn under FKA=false restored %d (row0=%d), want row2 %d",
+				hcRovSent.FocusedNode(), rRow0.NodeID(), rRow2.NodeID())
+		}
+		clickRefCenter(hcRovSent, rSubTBBtn)
+		showRovSubTB.Set(false)
+		hcRovSent.Settle()
+		if err := hcRovSent.VerifyIncremental(); err != nil {
+			t.Fatalf("roving nested non-exempt subgroup remove VerifyIncremental: %v", err)
+		}
+		if hcRovSent.FocusedNode() != uint64(rRow2.NodeID()) {
+			t.Fatalf("roving removing focused nested toolbar subgroup under FKA=false restored %d (row0=%d), want row2 %d",
+				hcRovSent.FocusedNode(), rRow0.NodeID(), rRow2.NodeID())
+		}
+
+		// 5. R3 P2-1: rovingStopForFKAWithLookup checks direct active subgroup before falling back to outer first slot.
+		appSub := NewApp()
+		defer appSub.closeApp()
+		appSub.SetFullKeyboardAccessOverride(false)
+		subBefore := NewRef()
+		subRow0 := NewRef()
+		subRow1Btn := NewRef()
+		subRow1Cell := NewRef()
+		subTBBtn := NewRef()
+		hcSub := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    appSub,
+			Width:  320,
+			Height: 220,
+			Root: Div().Style(NewStyle().Column().Width(320).Height(220).Build()).Children(
+				withRole(RoleTextField, Div().Ref(subBefore).Focusable(true).Style(NewStyle().Width(120).Height(24).Build())),
+				RovingGroup(RovingOptions{Orientation: RovingVertical},
+					withRole(RoleList, Div().Style(NewStyle().Column().Width(240).Height(160).Build()).Children(
+						withRole(RoleListItem, Div().Ref(subRow0).Focusable(true).Style(NewStyle().Width(200).Height(28).Build())),
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							withRole(RoleRow, Div().Style(NewStyle().Row().Width(200).Height(28).Build()).Children(
+								withRole(RoleButton, Div().Ref(subRow1Btn).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+								withRole(RoleCell, Div().Ref(subRow1Cell).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+							)),
+						),
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							withRole(RoleToolbar, Div().Style(NewStyle().Row().Width(200).Height(28).Build()).Children(
+								withRole(RoleButton, Div().Ref(subTBBtn).Focusable(true).Style(NewStyle().Width(60).Height(24).Build())),
+							)),
+						),
+					)),
+				),
+			),
+		})
+		defer hcSub.Close()
+		hcSub.Frame()
+		// Focus non-exempt button inside nested exempt-capable subgroup -> Tab from subBefore lands on subRow1Cell (not subRow0).
+		clickRefCenter(hcSub, subRow1Btn)
+		clickRefCenter(hcSub, subBefore)
+		hcSub.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcSub.Settle()
+		if hcSub.FocusedNode() != uint64(subRow1Cell.NodeID()) {
+			t.Fatalf("Tab into outer roving group with lastFocused in mixed subgroup focused %d (row0=%d), want subRow1Cell %d",
+				hcSub.FocusedNode(), subRow0.NodeID(), subRow1Cell.NodeID())
+		}
+		// Focus non-exempt button inside pure-button subgroup -> subgroup has no FKA stop -> falls back to outer subRow0.
+		clickRefCenter(hcSub, subTBBtn)
+		clickRefCenter(hcSub, subBefore)
+		hcSub.SendKey(corebridge.KeyInput{Key: string(KeyTab)})
+		hcSub.Settle()
+		if hcSub.FocusedNode() != uint64(subRow0.NodeID()) {
+			t.Fatalf("Tab into outer roving group with lastFocused in pure-toolbar subgroup focused %d, want outer subRow0 %d",
+				hcSub.FocusedNode(), subRow0.NodeID())
+		}
 	})
 
 	t.Run("live_override_matrix_ReducedMotion_and_FullKeyboardAccess", func(t *testing.T) {

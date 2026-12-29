@@ -45,8 +45,7 @@ func toBridgeSystemPreferencesDTO(p core.SystemPreferences) corebridge.SystemPre
 
 // SetSystemPreferences injects host system preferences into the headless App
 // without forcing a frame render. Semantic or transparent accent colors clear
-// HasAccentColor; ReducedMotion maps deterministically to MotionFull or
-// MotionWithoutMovement.
+// HasAccentColor.
 func (h *Headless) SetSystemPreferences(p core.SystemPreferences) {
 	if h.isNil() {
 		return

@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 const focusRingWidth float32 = 2
@@ -544,7 +545,7 @@ func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 	s := &w.focus.snap
 	s.prevActiveModalID = tree.activeModalID
 	if w.focus.nodeID != 0 {
-		s.tabOrder = collectEffectiveTabStopsWithLookup(tree, tree.rootNode(), s.tabOrder[:0], nil)
+		eff := collectEffectiveTabStopsForAnchor(tree, tree.rootNode(), w.focus.nodeID, s.tabOrder[:0], nil)
 		focused := tree.arena.resolve(w.focus.nodeID)
 		s.rovingScopes = capturePreFrameRovingScopes(tree, focused, s.rovingScopes[:0])
 		var ovBuf [maxActiveOverlays]NodeID
@@ -558,6 +559,10 @@ func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 				s.tabAnchor = stop.id
 			}
 		}
+		if eff.anchorIdx >= 0 && !eff.anchorExact {
+			eff.stops = slices.Insert(eff.stops, eff.anchorIdx, s.tabAnchor)
+		}
+		s.tabOrder = eff.stops
 	}
 	s.hasSnapshot = true
 }

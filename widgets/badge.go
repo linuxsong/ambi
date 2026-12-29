@@ -267,14 +267,18 @@ func buildBadgeVisualStyle(cx *core.Cx, p *badgeProps, displayText string, attac
 		sb.Apply(badgeDotBaseStyle).Background(bg)
 		return sb.Build()
 	}
-	m := resolveControlMetrics(cx.Theme(), cx.ControlSize())
+	m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	fontSize := max(m.fontSize-3, 11)
-	sb.Row().AlignItems(core.Center).JustifyContent(core.Center).
-		MinHeight(18).MinWidth(18).PaddingX(5).Radius(999).Shrink(0).
-		Background(bg).TextColor(fg).FontSize(fontSize).Bold()
-	if displayText == "" {
-		sb.PaddingX(0)
+	padX := float32(5)
+	if p.kind == badgeKindText {
+		padX = 6
 	}
+	if displayText == "" {
+		padX = 0
+	}
+	sb.Row().AlignItems(core.Center).JustifyContent(core.Center).
+		MinHeight(m.badgeMinSize).MinWidth(m.badgeMinSize).PaddingX(padX).Radius(999).Shrink(0).
+		Background(bg).TextColor(fg).FontSize(fontSize).Bold()
 	return sb.Build()
 }
 

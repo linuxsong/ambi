@@ -65,8 +65,12 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 					Paint(core.PaintBindings{}).Style(core.NewStyle().Opacity(0.95).Build()).Element(),
 				widgets.BadgeText("").ID("txt-empty").Element(),
 				widgets.BadgeText("Hidden").ID("txt-suppressed").Label("").Element(),
+				core.Row(
+					widgets.BadgeCount(99).ID("pad-cnt").Element(),
+					widgets.BadgeText("99").ID("pad-txt").Element(),
+				),
 			),
-			dev.WithSize(240, 320),
+			dev.WithSize(240, 360),
 			dev.WithVerifyIncremental(true),
 		)
 		defer h.Close()
@@ -144,6 +148,20 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			}
 		}
 
+		// Verify BadgeText uses PaddingX(6) vs BadgeCount PaddingX(5) (ADR-074 §4.5: +2 px total width for identical text).
+		padCnt, err := dev.Inspect(h, "pad-cnt")
+		if err != nil {
+			t.Fatalf("Inspect(pad-cnt): %v", err)
+		}
+		padTxt, err := dev.Inspect(h, "pad-txt")
+		if err != nil {
+			t.Fatalf("Inspect(pad-txt): %v", err)
+		}
+		if padTxt.Bounds.Width != padCnt.Bounds.Width+2 {
+			t.Fatalf("BadgeText PaddingX(6) vs BadgeCount PaddingX(5) width mismatch: text=%v count=%v (want diff +2)",
+				padTxt.Bounds.Width, padCnt.Bounds.Width)
+		}
+
 		// Anonymous BadgeText("New") splices to a single RoleText("New").
 		foundAnonNew := false
 		for node := range st.Root().Descendants() {
@@ -210,11 +228,21 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
 						shellBadgeB,
 					).ID("badged-shell-b").ScopeID("bwrap2").Element(),
-					widgets.Badged(core.Div().Style(core.NewStyle().Width(20).Height(20).Build()), nil).
-						Placement(widgets.BadgePlacement(99)).Offset(float32(math.NaN()), float32(math.Inf(1))).Element(),
-				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(260).Build())
+					// Visible non-nil badges comparing default TopEnd(0,0) vs out-of-range placement + NaN/+Inf offset.
+					widgets.Badged(
+						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
+						widgets.BadgeCount(3).ID("def-place-b"),
+					).ID("def-place-w").ScopeID("dpw").Element(),
+					widgets.Badged(
+						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
+						widgets.BadgeCount(3).ID("bad-place-b"),
+					).ID("bad-place-w").ScopeID("bpw").
+						Placement(widgets.BadgePlacement(99)).
+						Offset(float32(math.NaN()), float32(math.Inf(1))).Element(),
+					widgets.Badged(core.Div().Style(core.NewStyle().Width(20).Height(20).Build()), nil).Element(),
+				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(320).Build())
 			}),
-			dev.WithSize(240, 260),
+			dev.WithSize(240, 320),
 			dev.WithVerifyIncremental(true),
 		)
 		defer h.Close()
@@ -296,6 +324,29 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 		}
 		if nonFinite.Bounds != topEndLTR {
 			t.Fatalf("Offset(NaN,+Inf) bounds = %+v, want normalized (0,0) bounds %+v", nonFinite.Bounds, topEndLTR)
+		}
+		// Out-of-range Placement(99) + Offset(NaN, +Inf) on a real visible badge matches default TopEnd + (0, 0).
+		defWrap, err := dev.InspectPath(h, "dpw/def-place-w")
+		if err != nil {
+			t.Fatalf("InspectPath(dpw/def-place-w): %v", err)
+		}
+		defBadge, err := dev.InspectPath(h, "dpw/def-place-b")
+		if err != nil {
+			t.Fatalf("InspectPath(dpw/def-place-b): %v", err)
+		}
+		badWrap, err := dev.InspectPath(h, "bpw/bad-place-w")
+		if err != nil {
+			t.Fatalf("InspectPath(bpw/bad-place-w): %v", err)
+		}
+		badBadge, err := dev.InspectPath(h, "bpw/bad-place-b")
+		if err != nil {
+			t.Fatalf("InspectPath(bpw/bad-place-b): %v", err)
+		}
+		if (badBadge.Bounds.X-badWrap.Bounds.X) != (defBadge.Bounds.X-defWrap.Bounds.X) ||
+			(badBadge.Bounds.Y-badWrap.Bounds.Y) != (defBadge.Bounds.Y-defWrap.Bounds.Y) {
+			t.Fatalf("invalid Placement(99)+Offset(NaN,+Inf) relative offset = (%v,%v), want default TopEnd (%v,%v)",
+				badBadge.Bounds.X-badWrap.Bounds.X, badBadge.Bounds.Y-badWrap.Bounds.Y,
+				defBadge.Bounds.X-defWrap.Bounds.X, defBadge.Bounds.Y-defWrap.Bounds.Y)
 		}
 
 		// Attached Badge preserves ScopeID / Key / GlobalKey via applyShellIdentity,

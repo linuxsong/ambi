@@ -57,7 +57,7 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 	if !core.IsComparable(p.selected) {
 		return core.Fail(ErrRadioUncomparableValue)
 	}
-	m := resolveControlMetrics(cx.Theme(), cx.ControlSize())
+	m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
 	d := core.Div(p.children...).Disabled(p.disabled)
 	if p.action != nil && p.action.Name() != "" {
@@ -93,7 +93,10 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 	return core.WithEnvironment[any](radioGroupEnvKey, binding, roving)
 }
 
-// RadioGroupElement configures a roving-focus group of mutually exclusive Radio[T] options.
+// RadioGroupElement configures a roving-focus group of controlled Radio[T]
+// options. Per D4673, option values should be unique within a group; each Radio
+// evaluates selection statelessly via value == selected without cross-subtree
+// duplicate tracking, while core.RovingGroup guarantees a single tab stop.
 type RadioGroupElement[T comparable] struct {
 	common   commonConfig
 	selected T
@@ -485,8 +488,10 @@ func buildRadioCircle(cx *core.Cx, m controlMetrics, checked, readOnly, invalid 
 	return circle
 }
 
+func radioCheckedNoop(*core.Cx) {}
+
 func buildRadioItem[T comparable](cx *core.Cx, p *radioProps[T], binding typedRadioBinding[T]) core.Element {
-	m := resolveControlMetrics(cx.Theme(), cx.ControlSize())
+	m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	checked := p.value == binding.selected
 	effDisabled := p.disabled || binding.disabled
 	readOnly := binding.readOnly
@@ -518,11 +523,15 @@ func buildRadioItem[T comparable](cx *core.Cx, p *radioProps[T], binding typedRa
 		InteractionScope(true).
 		BlockActivation(readOnly)
 	val := p.value
-	if binding.hasOnSelect {
-		d.OnClick(func(ecx *core.Cx) { binding.comp.selectOption(ecx, val) })
-	}
-	if binding.action != nil && binding.action.Name() != "" {
-		d.Action(binding.action.With(val))
+	if !checked {
+		if binding.hasOnSelect {
+			d.OnClick(func(ecx *core.Cx) { binding.comp.selectOption(ecx, val) })
+		}
+		if binding.action != nil && binding.action.Name() != "" {
+			d.Action(binding.action.With(val))
+		}
+	} else if !readOnly {
+		d.OnClick(radioCheckedNoop)
 	}
 	applyRootVisual(d, rootSB.Build(), p.common)
 

@@ -98,7 +98,7 @@
       "verification_tests": [
         "widgets/radio_test.go:TestRadioGroupFreshClosureValueSafetyRovingAndActions"
       ],
-      "notes": "Radio option item consuming RovingGroup and WithSemantics"
+      "notes": "Radio option item consuming RovingGroup and WithSemantics (stateless value == selected per D4673)"
     },
     {
       "legacy_type": "*RadioGroupElement[T]",
@@ -112,7 +112,7 @@
       "verification_tests": [
         "widgets/radio_test.go:TestRadioGroupFreshClosureValueSafetyRovingAndActions"
       ],
-      "notes": "Radio group container consuming RovingGroup"
+      "notes": "Radio group container consuming RovingGroup (no engine duplicate tracking per D4673)"
     },
     {
       "legacy_type": "*SliderElement",

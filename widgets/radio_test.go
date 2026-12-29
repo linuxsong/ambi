@@ -519,4 +519,100 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
+
+	t.Run("checked_radio_reclick_and_space_do_not_redispatch_or_bubble", func(t *testing.T) {
+		t.Parallel()
+		actSel := core.NewActionOf[string]("radio.reclick", core.Mutate)
+		var events []string
+		spaceBubbled := 0
+		selected := core.NewState("a")
+		readOnly := core.NewState(false)
+
+		app := core.NewApp()
+		app.On(actSel.Handle(func(_ *core.Cx, v string) error {
+			events = append(events, "action:"+v)
+			return nil
+		}))
+
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(260, 200),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.RadioGroup(selected.Get(cx),
+						widgets.Radio("a").ID("rc-a").Text("Alpha").Element(),
+						widgets.Radio("b").ID("rc-b").Text("Beta").Element(),
+					).ReadOnly(readOnly.Get(cx)).
+						OnSelect(func(_ *core.Cx, v string) {
+							events = append(events, "select:"+v)
+							selected.Set(v)
+						}).
+						Action(actSel).Element(),
+				).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					if ev.Key == core.KeySpace {
+						spaceBubbled++
+					}
+					return false
+				})
+			})),
+		)
+		defer h.Close()
+
+		// Clicking already-selected "a" fires neither OnSelect nor Action (D2381 / ADR-060 §4.8).
+		if err := h.Click("rc-a"); err != nil {
+			t.Fatalf("Click(rc-a): %v", err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("re-clicking already-selected Radio fired callbacks: %v", events)
+		}
+
+		// Pressing Space on focused already-selected "a" consumes Space without bubbling and fires 0 callbacks.
+		aInfo, err := dev.Inspect(h, "rc-a")
+		if err != nil {
+			t.Fatalf("Inspect(rc-a): %v", err)
+		}
+		h.Focus(aInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeySpace)
+		if len(events) != 0 || spaceBubbled != 0 {
+			t.Fatalf("Space on already-selected Radio: events=%v spaceBubbled=%d, want [] / 0", events, spaceBubbled)
+		}
+
+		// Control: clicking unselected "b" fires OnSelect -> Action and switches selection to "b".
+		if err := h.Click("rc-b"); err != nil {
+			t.Fatalf("Click(rc-b): %v", err)
+		}
+		if !slices.Equal(events, []string{"select:b", "action:b"}) {
+			t.Fatalf("selecting unselected rc-b events = %v, want [select:b action:b]", events)
+		}
+
+		// Re-clicking newly selected "b" and pressing Space again both fire 0 callbacks without bubbling.
+		events = nil
+		if err := h.Click("rc-b"); err != nil {
+			t.Fatalf("re-Click(rc-b): %v", err)
+		}
+		bInfo, err := dev.Inspect(h, "rc-b")
+		if err != nil {
+			t.Fatalf("Inspect(rc-b): %v", err)
+		}
+		h.Focus(bInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeySpace)
+		if len(events) != 0 || spaceBubbled != 0 {
+			t.Fatalf("re-activating rc-b: events=%v spaceBubbled=%d, want [] / 0", events, spaceBubbled)
+		}
+
+		// ReadOnly on already-selected "b" also suppresses callbacks and Space bubbling.
+		readOnly.Set(true)
+		h.Frame()
+		h.Press(core.KeySpace)
+		if len(events) != 0 || spaceBubbled != 0 {
+			t.Fatalf("ReadOnly Space on selected rc-b: events=%v spaceBubbled=%d, want [] / 0", events, spaceBubbled)
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

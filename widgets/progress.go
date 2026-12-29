@@ -407,7 +407,7 @@ func (e *SpinnerElement) Element() core.Element {
 		hasLabel: e.hasLabel,
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
-		m := resolveControlMetrics(cx.Theme(), cx.ControlSize())
+		m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 		sz := m.spinnerSize
 		if p.hasSize && isPositiveFinite(p.size) {
 			sz = p.size

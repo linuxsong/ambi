@@ -401,7 +401,7 @@ func (e *ButtonElement) Element() core.Element {
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
 		th := cx.Theme()
-		m := resolveControlMetrics(th, cx.ControlSize())
+		m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 		body := buildButtonBody(&p)
 
 		var d *core.DivElement

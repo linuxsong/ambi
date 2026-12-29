@@ -398,3 +398,115 @@ func TestNilReceiversSnapshotFreezeAnonIDsAndOracleParity(t *testing.T) {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
 }
+
+func TestTextScaleControlMetricsAndNoDoubleFontScale(t *testing.T) {
+	t.Parallel()
+
+	h := dev.NewHeadless(
+		core.Column(
+			core.WithControlSize(core.ControlSizeCompact, core.Row(
+				widgets.Button("C").ID("ts-btn-c").Element(),
+				widgets.Checkbox(false).ID("ts-cb-c").Element(),
+				widgets.Spinner().ID("ts-sp-c").Element(),
+			)),
+			core.WithControlSize(core.ControlSizeRegular, core.Row(
+				widgets.Button("Regular").ID("ts-btn-r").ScopeID("tsbr").Element(),
+				widgets.Checkbox(false).ID("ts-cb-r").ScopeID("tscbr").Text("CB").Element(),
+				widgets.Switch(false).ID("ts-sw-r").ScopeID("tsswr").Text("SW").Element(),
+				widgets.RadioGroup("a",
+					widgets.Radio("a").ID("ts-rad-r").ScopeID("tsradr").Text("RD").Element(),
+				).Element(),
+				widgets.Spinner().ID("ts-sp-r").Element(),
+				widgets.BadgeCount(5).ID("ts-badge-cnt").Element(),
+				widgets.BadgeText("Hi").ID("ts-badge-txt").Element(),
+			)),
+			core.WithControlSize(core.ControlSizeLarge, core.Row(
+				widgets.Button("L").ID("ts-btn-l").Element(),
+				widgets.Checkbox(false).ID("ts-cb-l").Element(),
+				widgets.Spinner().ID("ts-sp-l").Element(),
+			)),
+		),
+		dev.WithSize(640, 420),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	assertHeight := func(stage, id string, want float32) {
+		t.Helper()
+		info, err := dev.Inspect(h, id)
+		if err != nil {
+			t.Fatalf("%s Inspect(%s): %v", stage, id, err)
+		}
+		if info.Bounds.Height != want {
+			t.Fatalf("%s %s height = %v, want %v", stage, id, info.Bounds.Height, want)
+		}
+	}
+	assertTextSize := func(stage, path string, want float32) {
+		t.Helper()
+		info, err := dev.InspectPath(h, path)
+		if err != nil {
+			t.Fatalf("%s InspectPath(%s): %v", stage, path, err)
+		}
+		if info.Text == nil || info.Text.FontSize != want {
+			t.Fatalf("%s %s Text.FontSize = %+v, want %v", stage, path, info.Text, want)
+		}
+	}
+
+	// Baseline TextScale == 1.0.
+	assertHeight("scale=1.0", "ts-btn-c", 24)
+	assertHeight("scale=1.0", "ts-btn-r", 30)
+	assertHeight("scale=1.0", "ts-btn-l", 38)
+	assertHeight("scale=1.0", "ts-cb-c", 18)
+	assertHeight("scale=1.0", "ts-cb-r", 20)
+	assertHeight("scale=1.0", "ts-cb-l", 24)
+	assertHeight("scale=1.0", "ts-sw-r", 20)
+	assertHeight("scale=1.0", "ts-rad-r", 20)
+	assertHeight("scale=1.0", "ts-sp-c", 12)
+	assertHeight("scale=1.0", "ts-sp-r", 14)
+	assertHeight("scale=1.0", "ts-sp-l", 16)
+	assertHeight("scale=1.0", "ts-badge-cnt", 18)
+	assertHeight("scale=1.0", "ts-badge-txt", 18)
+	assertTextSize("scale=1.0", "tsbr/~text[0]", 14)
+	assertTextSize("scale=1.0", "tscbr/~text[0]", 14)
+	assertTextSize("scale=1.0", "tsswr/~text[0]", 14)
+	assertTextSize("scale=1.0", "tsradr/~text[0]", 14)
+
+	// Raise TextScale to 1.5: heights/spinners/badges scale by round(base * 1.5),
+	// while text FontSize scales ONCE (14 * 1.5 = 21, never double-scaled to 31.5).
+	h.SetSystemPreferences(core.SystemPreferences{TextScale: 1.5})
+	h.Frame()
+	assertHeight("scale=1.5", "ts-btn-c", 36)
+	assertHeight("scale=1.5", "ts-btn-r", 45)
+	assertHeight("scale=1.5", "ts-btn-l", 57)
+	assertHeight("scale=1.5", "ts-cb-c", 27)
+	assertHeight("scale=1.5", "ts-cb-r", 30)
+	assertHeight("scale=1.5", "ts-cb-l", 36)
+	assertHeight("scale=1.5", "ts-sw-r", 30)
+	assertHeight("scale=1.5", "ts-rad-r", 30)
+	assertHeight("scale=1.5", "ts-sp-c", 18)
+	assertHeight("scale=1.5", "ts-sp-r", 21)
+	assertHeight("scale=1.5", "ts-sp-l", 24)
+	assertHeight("scale=1.5", "ts-badge-cnt", 27)
+	assertHeight("scale=1.5", "ts-badge-txt", 27)
+	assertTextSize("scale=1.5", "tsbr/~text[0]", 21)
+	assertTextSize("scale=1.5", "tscbr/~text[0]", 21)
+	assertTextSize("scale=1.5", "tsswr/~text[0]", 21)
+	assertTextSize("scale=1.5", "tsradr/~text[0]", 21)
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("scale=1.5 VerifyIncremental: %v", err)
+	}
+
+	// Lower TextScale to 0.75: control heights floor at scale=1.0 (max(1, textScale)),
+	// while text FontSize scales down cleanly to 14 * 0.75 = 10.5.
+	h.SetSystemPreferences(core.SystemPreferences{TextScale: 0.75})
+	h.Frame()
+	assertHeight("scale=0.75", "ts-btn-r", 30)
+	assertHeight("scale=0.75", "ts-cb-r", 20)
+	assertHeight("scale=0.75", "ts-sp-r", 14)
+	assertHeight("scale=0.75", "ts-badge-cnt", 18)
+	assertTextSize("scale=0.75", "tsbr/~text[0]", 10.5)
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("scale=0.75 VerifyIncremental: %v", err)
+	}
+}

@@ -208,7 +208,7 @@ func (e *GroupBoxElement) Element() core.Element {
 		hasLabel:          e.hasLabel,
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
-		m := resolveControlMetrics(cx.Theme(), cx.ControlSize())
+		m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
 		var header core.Element
 		if p.title != "" || p.description != "" || p.hasHeaderTrailing {

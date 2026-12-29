@@ -8,6 +8,7 @@ import (
 
 var (
 	_ func(*core.Cx) core.ControlSize                                      = (*core.Cx).ControlSize
+	_ func(*core.Cx) float32                                               = (*core.Cx).TextScale
 	_ func(*core.Cx) *core.ComponentStyles                                 = (*core.Cx).ComponentStyles
 	_ core.PartStyleFlags                                                  = core.PartSkipHoverActive
 	_ func(core.PartStyle, core.PartStyle, core.PartStyleFlags) core.Style = core.PreparePartStyle

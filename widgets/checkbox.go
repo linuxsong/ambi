@@ -304,7 +304,7 @@ func (e *CheckboxElement) Element() core.Element {
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
 		th := cx.Theme()
-		m := resolveControlMetrics(th, cx.ControlSize())
+		m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 
 		cursor := core.CursorPointer
 		if p.readOnly || p.disabled {

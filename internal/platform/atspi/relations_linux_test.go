@@ -389,6 +389,32 @@ func TestSnapshotRelationsPreservedAcrossTextRefresh(t *testing.T) {
 	})
 }
 
+type wantRelation struct {
+	rel       Relation
+	targetIDs []uint64
+}
+
+func assertRelationSetExact(t *testing.T, got []relationEntry, wantBus string, wantEpoch uint64, want []wantRelation) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("GetRelationSet len = %d, want %d: got=%+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if Relation(got[i].Relation) != w.rel {
+			t.Fatalf("rels[%d].Relation = %d, want %d (all=%+v)", i, got[i].Relation, w.rel, got)
+		}
+		if len(got[i].Targets) != len(w.targetIDs) {
+			t.Fatalf("rels[%d].Targets len = %d, want %d: %+v", i, len(got[i].Targets), len(w.targetIDs), got[i].Targets)
+		}
+		for j, tid := range w.targetIDs {
+			wantRef := objectRef{Name: wantBus, Path: formatNodePath(wantEpoch, tid)}
+			if got[i].Targets[j] != wantRef {
+				t.Fatalf("rels[%d].Targets[%d] = %+v, want %+v", i, j, got[i].Targets[j], wantRef)
+			}
+		}
+	}
+}
+
 func TestGetRelationSetWireAndDynamicBusName(t *testing.T) {
 	// Direct helper checks for nil/empty/dangling guards (zero-target entries omitted).
 	if got := buildRelationSet(":1.1", nil, nil); len(got) != 0 {
@@ -401,11 +427,13 @@ func TestGetRelationSetWireAndDynamicBusName(t *testing.T) {
 	}
 
 	var nextID, nextInc atomic.Uint64
-	// Build a snapshot containing all 4 relation kinds on one node to verify exact wire order.
+	// Build a snapshot containing all 4 relation kinds on one node pointing to distinct
+	// targets (including same-named peers) to verify exact order and objectRef paths.
 	all4Root := &platform.AXNode{
 		ID: "win", Role: "window", Label: "W", Checked: -1,
 		Children: []*platform.AXNode{
 			{ID: "lbl", Role: "statictext", Label: "L", Checked: -1},
+			{ID: "lblFor", Role: "textfield", Label: "L", Checked: -1},
 			{
 				ID: "four", Role: "textfield",
 				Label: "L", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true,
@@ -413,19 +441,22 @@ func TestGetRelationSetWireAndDynamicBusName(t *testing.T) {
 				Checked: -1,
 			},
 			{ID: "desc", Role: "statictext", Label: "Desc", Checked: -1},
+			{ID: "descFor", Role: "textfield", Label: "Desc", Checked: -1},
 			{ID: "plain", Role: "statictext", Label: "Plain", Checked: -1},
 		},
 	}
 	ws4, _, _ := buildWindowSnapshot(1, 10, 1, 1, all4Root, true, 1, false, wsEmptyRect, nil, &nextID, &nextInc)
 	fourNode := findPubByID(ws4, "four")
 	lblNode := findPubByID(ws4, "lbl")
+	lblForNode := findPubByID(ws4, "lblFor")
 	descNode := findPubByID(ws4, "desc")
-	// Add synthetic reverse links via snapshot copy to verify exact 4-kind wire order.
+	descForNode := findPubByID(ws4, "descFor")
+	// Add synthetic reverse links via snapshot copy to verify exact 4-kind wire order and distinct targets.
 	fourWithAll := *fourNode
 	fourWithAll.relations = &nodeRelations{
-		labelFor:       []uint64{lblNode.id},
+		labelFor:       []uint64{lblForNode.id},
 		labelledBy:     []uint64{lblNode.id},
-		descriptionFor: []uint64{descNode.id},
+		descriptionFor: []uint64{descForNode.id},
 		describedBy:    []uint64{descNode.id},
 	}
 	ws4.nodes[fourNode.id] = &fourWithAll
@@ -447,31 +478,25 @@ func TestGetRelationSetWireAndDynamicBusName(t *testing.T) {
 
 	client := dialPrivateBus(t, addr)
 	fourPath := formatNodePath(10, fourNode.id)
+	want := []wantRelation{
+		{rel: RelationLabelFor, targetIDs: []uint64{lblForNode.id}},
+		{rel: RelationLabelledBy, targetIDs: []uint64{lblNode.id}},
+		{rel: RelationDescriptionFor, targetIDs: []uint64{descForNode.id}},
+		{rel: RelationDescribedBy, targetIDs: []uint64{descNode.id}},
+	}
 	var rels []relationEntry
 	if err := client.Object(busName1, fourPath).Call(accessibleIface+".GetRelationSet", 0).Store(&rels); err != nil {
 		t.Fatalf("GetRelationSet err = %v", err)
 	}
-	wantOrder := []Relation{RelationLabelFor, RelationLabelledBy, RelationDescriptionFor, RelationDescribedBy}
-	if len(rels) != 4 {
-		t.Fatalf("GetRelationSet len = %d, want 4: %+v", len(rels), rels)
-	}
-	for i, wantRel := range wantOrder {
-		if Relation(rels[i].Relation) != wantRel || len(rels[i].Targets) != 1 || rels[i].Targets[0].Name != busName1 {
-			t.Fatalf("rels[%d] = %+v, want rel=%d bus=%s", i, rels[i], wantRel, busName1)
-		}
-	}
+	assertRelationSetExact(t, rels, busName1, 10, want)
 
-	// Simulate reconnect busName change without rebuilding snapshot.
+	// Simulate reconnect busName change without rebuilding snapshot: reuse full exact assertion.
 	router.setBusName(":1.777")
 	rels = nil
 	if err := client.Object(busName1, fourPath).Call(accessibleIface+".GetRelationSet", 0).Store(&rels); err != nil {
 		t.Fatalf("GetRelationSet after busName change err = %v", err)
 	}
-	for i, entry := range rels {
-		if entry.Targets[0].Name != ":1.777" {
-			t.Fatalf("rels[%d] target busName = %q, want :1.777", i, entry.Targets[0].Name)
-		}
-	}
+	assertRelationSetExact(t, rels, ":1.777", 10, want)
 
 	// appRoot and plain node return empty relation sets; extra args return InvalidArgs.
 	for _, p := range []dbus.ObjectPath{appRootPath, formatNodePath(10, findPubByID(ws4, "plain").id)} {
@@ -483,6 +508,83 @@ func TestGetRelationSetWireAndDynamicBusName(t *testing.T) {
 	if err := dbusErrName(client.Object(busName1, fourPath).Call(accessibleIface+".GetRelationSet", 0, "extra").Err); err != errInvalidArgs {
 		t.Fatalf("GetRelationSet(extra) err = %s, want InvalidArgs", err)
 	}
+}
+
+func TestDualWindowRelationsIsolation(t *testing.T) {
+	var nextID, nextInc atomic.Uint64
+	winARoot := &platform.AXNode{
+		ID: "win", Role: "window", Label: "WinA", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "UserA", Checked: -1},
+			{
+				ID: "inp", Role: "textfield",
+				Label: "UserA", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true,
+				Checked: -1,
+			},
+			// References an ID that exists only in winB: must never cross window boundaries.
+			{
+				ID: "crossHost", Role: "textfield",
+				Label: "OnlyB", LabelledByIDs: []string{"onlyInB"}, LabelFromRelation: true,
+				Checked: -1,
+			},
+		},
+	}
+	winBRoot := &platform.AXNode{
+		ID: "win", Role: "window", Label: "WinB", Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "UserB", Checked: -1},
+			{
+				ID: "inp", Role: "textfield",
+				Label: "UserB", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true,
+				Checked: -1,
+			},
+			{ID: "onlyInB", Role: "statictext", Label: "OnlyB", Checked: -1},
+		},
+	}
+	wsA, _, _ := buildWindowSnapshot(1, 10, 1, 1, winARoot, true, 1, false, wsEmptyRect, nil, &nextID, &nextInc)
+	wsB, _, _ := buildWindowSnapshot(2, 20, 1, 2, winBRoot, false, 1, false, wsEmptyRect, nil, &nextID, &nextInc)
+
+	lblA, inpA, crossA := findPubByID(wsA, "lbl"), findPubByID(wsA, "inp"), findPubByID(wsA, "crossHost")
+	lblB, inpB, onlyB := findPubByID(wsB, "lbl"), findPubByID(wsB, "inp"), findPubByID(wsB, "onlyInB")
+
+	if crossA.relations != nil || onlyB.relations != nil {
+		t.Fatalf("cross-window relation leaked: crossA=%+v onlyB=%+v", crossA.relations, onlyB.relations)
+	}
+
+	addr := startIsolatedBus(t)
+	var snapPtr atomic.Pointer[busSnapshot]
+	snapPtr.Store(&busSnapshot{
+		connGen:    1,
+		rootEpochs: []uint64{10, 20},
+		windows:    map[uint64]*winSnapshot{10: wsA, 20: wsB},
+	})
+	router := newConnRouter(1, &snapPtr, nil, time.Second, nil)
+	mc, err := DialManagedUnix(t.Context(), addr, DialOptions{
+		Handler:             router,
+		IncomingInterceptor: router.IncomingInterceptor,
+	})
+	if err != nil {
+		t.Fatalf("DialManagedUnix err = %v", err)
+	}
+	t.Cleanup(func() { _ = mc.Close() })
+	busName := mc.Conn().Names()[0]
+	router.setBusName(busName)
+	client := dialPrivateBus(t, addr)
+
+	checkCall := func(epoch, srcID uint64, want []wantRelation) {
+		t.Helper()
+		var got []relationEntry
+		if err := client.Object(busName, formatNodePath(epoch, srcID)).Call(accessibleIface+".GetRelationSet", 0).Store(&got); err != nil {
+			t.Fatalf("GetRelationSet(e%d/%d) err = %v", epoch, srcID, err)
+		}
+		assertRelationSetExact(t, got, busName, epoch, want)
+	}
+	checkCall(10, lblA.id, []wantRelation{{rel: RelationLabelFor, targetIDs: []uint64{inpA.id}}})
+	checkCall(10, inpA.id, []wantRelation{{rel: RelationLabelledBy, targetIDs: []uint64{lblA.id}}})
+	checkCall(10, crossA.id, nil)
+	checkCall(20, lblB.id, []wantRelation{{rel: RelationLabelFor, targetIDs: []uint64{inpB.id}}})
+	checkCall(20, inpB.id, []wantRelation{{rel: RelationLabelledBy, targetIDs: []uint64{lblB.id}}})
+	checkCall(20, onlyB.id, nil)
 }
 
 func TestRegistryE2ERelations(t *testing.T) {
@@ -497,10 +599,21 @@ func TestRegistryE2ERelations(t *testing.T) {
 	}
 
 	statusBus := &fakeStatusBus{}
+	var busNamePtr atomic.Pointer[string]
 	mgr := newBusManager(busManagerConfig{
 		observeStatus: statusBus.observe,
 		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
 		onExternal:    func() {},
+		dialFn: func(ctx context.Context, rawAddr string, opts DialOptions) (*ManagedConn, error) {
+			mc, err := DialManagedUnix(ctx, rawAddr, opts)
+			if err == nil {
+				if names := mc.Conn().Names(); len(names) > 0 {
+					n := names[0]
+					busNamePtr.Store(&n)
+				}
+			}
+			return mc, err
+		},
 	})
 	posted := make(chan func(), 64)
 	post := func(fn func()) { posted <- fn }
@@ -518,6 +631,7 @@ func TestRegistryE2ERelations(t *testing.T) {
 				Description: "Work address", DescribedByIDs: []string{"hlp"}, DescFromRelation: true,
 				Checked: -1,
 			},
+			// Same-named explicit-label host and same-named sibling label/host pair verify exact identity routing.
 			{
 				ID: "exp", Role: "textfield",
 				Label: "Email", LabelledByIDs: []string{"lbl"}, LabelFromRelation: false,
@@ -526,6 +640,12 @@ func TestRegistryE2ERelations(t *testing.T) {
 			{
 				ID: "mis", Role: "textfield",
 				Label: "Mismatch", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true,
+				Checked: -1,
+			},
+			{ID: "lblSame", Role: "statictext", Label: "Email", Checked: -1},
+			{
+				ID: "inpSame", Role: "textfield",
+				Label: "Email", LabelledByIDs: []string{"lblSame"}, LabelFromRelation: true,
 				Checked: -1,
 			},
 		},
@@ -541,11 +661,34 @@ func TestRegistryE2ERelations(t *testing.T) {
 				fn()
 			default:
 				active, _, _ := mgr.windowTarget(w.winID)
-				return active
+				return active && busNamePtr.Load() != nil
 			}
 		}
 	})
 	w.Update()
+
+	appBus := *busNamePtr.Load()
+	probe := dialPrivateBus(t, addr)
+	snap1 := mgr.snapshot.Load().windows[w.winEpoch]
+	assertWireRels := func(rawID string, want []wantRelation) {
+		t.Helper()
+		var got []relationEntry
+		nodeID := findPubByID(snap1, rawID).id
+		if err := probe.Object(appBus, formatNodePath(w.winEpoch, nodeID)).Call(accessibleIface+".GetRelationSet", 0).Store(&got); err != nil {
+			t.Fatalf("wire GetRelationSet(%s) err = %v", rawID, err)
+		}
+		assertRelationSetExact(t, got, appBus, w.winEpoch, want)
+	}
+	assertWireRels("lbl", []wantRelation{{rel: RelationLabelFor, targetIDs: []uint64{findPubByID(snap1, "inp").id}}})
+	assertWireRels("hlp", []wantRelation{{rel: RelationDescriptionFor, targetIDs: []uint64{findPubByID(snap1, "inp").id}}})
+	assertWireRels("inp", []wantRelation{
+		{rel: RelationLabelledBy, targetIDs: []uint64{findPubByID(snap1, "lbl").id}},
+		{rel: RelationDescribedBy, targetIDs: []uint64{findPubByID(snap1, "hlp").id}},
+	})
+	assertWireRels("exp", nil)
+	assertWireRels("mis", nil)
+	assertWireRels("lblSame", []wantRelation{{rel: RelationLabelFor, targetIDs: []uint64{findPubByID(snap1, "inpSame").id}}})
+	assertWireRels("inpSame", []wantRelation{{rel: RelationLabelledBy, targetIDs: []uint64{findPubByID(snap1, "lblSame").id}}})
 
 	runPy := func(script string) {
 		t.Helper()
@@ -608,26 +751,30 @@ hlp = win.get_child_at_index(1)
 inp = win.get_child_at_index(2)
 exp = win.get_child_at_index(3)
 mis = win.get_child_at_index(4)
+lbl_same = win.get_child_at_index(5)
+inp_same = win.get_child_at_index(6)
 def dump_rels(obj):
     out = []
     for rel in obj.get_relation_set():
         rt = int(rel.get_relation_type())
-        targets = [rel.get_target(i).get_name() for i in range(rel.get_n_targets())]
+        targets = [(rel.get_target(i).get_name(), rel.get_target(i).get_index_in_parent()) for i in range(rel.get_n_targets())]
         out.append([rt, targets])
     return out
 `
 	runPy(prelude + `
 assert inp.get_name() == "Email"
 assert inp.get_description() == "Work address"
-assert dump_rels(lbl) == [[int(Atspi.RelationType.LABEL_FOR), ["Email"]]], dump_rels(lbl)
-assert dump_rels(hlp) == [[int(Atspi.RelationType.DESCRIPTION_FOR), ["Email"]]], dump_rels(hlp)
+assert dump_rels(lbl) == [[int(Atspi.RelationType.LABEL_FOR), [("Email", 2)]]], dump_rels(lbl)
+assert dump_rels(hlp) == [[int(Atspi.RelationType.DESCRIPTION_FOR), [("Email", 2)]]], dump_rels(hlp)
 assert dump_rels(inp) == [
-    [int(Atspi.RelationType.LABELLED_BY), ["Email"]],
-    [int(Atspi.RelationType.DESCRIBED_BY), ["Work address"]],
+    [int(Atspi.RelationType.LABELLED_BY), [("Email", 0)]],
+    [int(Atspi.RelationType.DESCRIBED_BY), [("Work address", 1)]],
 ], dump_rels(inp)
 assert dump_rels(exp) == [], dump_rels(exp)
 assert dump_rels(mis) == [], dump_rels(mis)
 assert mis.get_name() == "Mismatch"
+assert dump_rels(lbl_same) == [[int(Atspi.RelationType.LABEL_FOR), [("Email", 6)]]], dump_rels(lbl_same)
+assert dump_rels(inp_same) == [[int(Atspi.RelationType.LABELLED_BY), [("Email", 5)]]], dump_rels(inp_same)
 print(json.dumps({"ok": True}))
 `)
 
@@ -653,6 +800,12 @@ print(json.dumps({"ok": True}))
 				Label: "Mismatch", LabelledByIDs: []string{"lbl"}, LabelFromRelation: true,
 				Checked: -1,
 			},
+			{ID: "lblSame", Role: "statictext", Label: "Email", Checked: -1},
+			{
+				ID: "inpSame", Role: "textfield",
+				Label: "Email", LabelledByIDs: []string{"lblSame"}, LabelFromRelation: true,
+				Checked: -1,
+			},
 		},
 	})
 	w.Update()
@@ -660,9 +813,13 @@ print(json.dumps({"ok": True}))
 	runPy(prelude + `
 lbl.clear_cache()
 inp.clear_cache()
+lbl_same.clear_cache()
+inp_same.clear_cache()
 assert dump_rels(lbl) == [], dump_rels(lbl)
-assert dump_rels(inp) == [[int(Atspi.RelationType.DESCRIBED_BY), ["Work address"]]], dump_rels(inp)
+assert dump_rels(inp) == [[int(Atspi.RelationType.DESCRIBED_BY), [("Work address", 1)]]], dump_rels(inp)
 assert inp.get_name() == "Email"
+assert dump_rels(lbl_same) == [[int(Atspi.RelationType.LABEL_FOR), [("Email", 6)]]], dump_rels(lbl_same)
+assert dump_rels(inp_same) == [[int(Atspi.RelationType.LABELLED_BY), [("Email", 5)]]], dump_rels(inp_same)
 print(json.dumps({"ok": True}))
 `)
 

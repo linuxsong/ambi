@@ -240,12 +240,19 @@ func TestResolveRelationTargets(t *testing.T) {
 			wantIDs: []uint64{13}, wantOkay: true,
 		},
 		{
-			name: "nil parentOf skips ancestor check",
+			name: "nil parentOf fails closed",
 			req: axplan.RelationRequest{
 				SourceID: 3, RawIDs: []string{"group"}, Expected: "Section", Derived: true,
 				IDCounts: idCounts, Lookup: lookup,
 			},
-			wantIDs: []uint64{2}, wantOkay: true,
+		},
+		{
+			name: "unknown parent fails closed",
+			req: axplan.RelationRequest{
+				SourceID: 3, RawIDs: []string{"a"}, Expected: "First", Derived: true,
+				IDCounts: idCounts, Lookup: lookup,
+				ParentOf: func(uint64) (uint64, bool) { return 0, false },
+			},
 		},
 	}
 

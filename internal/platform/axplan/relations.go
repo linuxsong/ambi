@@ -57,12 +57,15 @@ func normalizeRelationText(s string, sanitize func(string) string) string {
 
 func isRelationAncestor(sourceID, targetID uint64, parentOf func(uint64) (uint64, bool)) bool {
 	if parentOf == nil {
-		return false
+		return true
 	}
 	cur := sourceID
 	for range MaxRelationAncestorDepth + 1 {
 		parentID, ok := parentOf(cur)
-		if !ok || parentID == 0 {
+		if !ok {
+			return true
+		}
+		if parentID == 0 {
 			return false
 		}
 		if parentID == targetID {
@@ -76,11 +79,12 @@ func isRelationAncestor(sourceID, targetID uint64, parentOf func(uint64) (uint64
 
 // ResolveRelationTargets validates and deduplicates a node's LabelledBy or
 // DescribedBy relation targets in declaration order. It returns (ids, true)
-// only when Derived is true, at least one valid unique direct-named non-self
-// non-ancestor target survives filtering, and the surviving target names joined
-// by a single ASCII space match Expected exactly.
+// only when Derived is true, ParentOf is provided and proves each target is
+// not an ancestor, at least one valid unique direct-named non-self non-ancestor
+// target survives filtering, and the surviving target names joined by a single
+// ASCII space match Expected exactly.
 func ResolveRelationTargets(req RelationRequest) ([]uint64, bool) {
-	if !req.Derived || req.SourceID == 0 || len(req.RawIDs) == 0 || req.Lookup == nil || len(req.IDCounts) == 0 {
+	if !req.Derived || req.SourceID == 0 || len(req.RawIDs) == 0 || req.Lookup == nil || req.ParentOf == nil || len(req.IDCounts) == 0 {
 		return nil, false
 	}
 	expected := normalizeRelationText(req.Expected, req.Sanitize)

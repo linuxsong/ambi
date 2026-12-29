@@ -434,9 +434,15 @@ func (a *App) syncAttachTextLayoutInvalidation(env *appSystemEnv, prevLayoutScal
 	if !a.canAcceptWindow() {
 		return
 	}
-	if a.layoutTextScale() != *prevLayoutScale || env.sysPrefs.BoldText != *prevBold {
+	nextLayoutScale := a.layoutTextScale()
+	if nextLayoutScale != *prevLayoutScale && env.prefSources.textScale.value != nextLayoutScale {
+		a.Batch(func() {
+			env.prefSources.textScale.Set(nextLayoutScale)
+		})
+	}
+	if nextLayoutScale != *prevLayoutScale || env.sysPrefs.BoldText != *prevBold {
 		a.invalidateWindowsTextLayoutForPreferencesDirty()
-		*prevLayoutScale = a.layoutTextScale()
+		*prevLayoutScale = nextLayoutScale
 		*prevBold = env.sysPrefs.BoldText
 	}
 }

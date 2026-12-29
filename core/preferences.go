@@ -60,7 +60,7 @@ type SystemPreferenceSources struct {
 	HighContrast        ReadSource[bool]
 	ForcedColors        ReadSource[bool]
 	BoldText            ReadSource[bool]
-	TextScale           ReadSource[float32] // effective value after SetTextScaleRange
+	TextScale           ReadSource[float32] // effective logical-coordinate scale E/B after SetTextScaleRange and startup baseline (D4675)
 	FullKeyboardAccess  ReadSource[bool]    // effective value (OS + override)
 	ScreenReaderActive  ReadSource[bool]
 }
@@ -371,7 +371,7 @@ func (a *App) syncPrefSourcesInBatch(s *appSystemEnv) {
 	s.prefSources.highContrast.Set(prefs.HighContrast)
 	s.prefSources.forcedColors.Set(prefs.ForcedColors)
 	s.prefSources.boldText.Set(prefs.BoldText)
-	s.prefSources.textScale.Set(a.effectiveTextScale())
+	s.prefSources.textScale.Set(a.layoutTextScale())
 	s.prefSources.fullKeyboardAccess.Set(a.effectiveFullKeyboardAccess())
 	s.prefSources.screenReaderActive.Set(prefs.ScreenReaderActive)
 }
@@ -829,15 +829,17 @@ func (cx *Cx) BoldText() bool {
 	return app.preferenceSourcesForRead().BoldText.Get(cx)
 }
 
-// TextScale returns the effective user text scaling factor (respecting
-// App.SetTextScaleRange) and subscribes cx when live.
+// TextScale returns the effective user text scaling factor relative to the
+// window's logical coordinate system (E/B after App.SetTextScaleRange and
+// platform startup baseline compensation, D4675) and subscribes cx when live.
+// Use App.SystemPreferences().TextScale to inspect the raw OS reading.
 func (cx *Cx) TextScale() float32 {
 	app, offline := cx.prepareEnvRead("Cx.TextScale")
 	if app == nil {
 		return defaultTextScale
 	}
 	if offline {
-		return app.effectiveTextScale()
+		return app.layoutTextScale()
 	}
 	return app.preferenceSourcesForRead().TextScale.Get(cx)
 }

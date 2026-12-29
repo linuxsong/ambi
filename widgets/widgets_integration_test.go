@@ -2,6 +2,7 @@ package widgets_test
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -448,7 +449,7 @@ func TestTextScaleControlMetricsAndNoDoubleFontScale(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s InspectPath(%s): %v", stage, path, err)
 		}
-		if info.Text == nil || info.Text.FontSize != want {
+		if info.Text == nil || math.Abs(float64(info.Text.FontSize-want)) > 1e-3 {
 			t.Fatalf("%s %s Text.FontSize = %+v, want %v", stage, path, info.Text, want)
 		}
 	}
@@ -508,5 +509,30 @@ func TestTextScaleControlMetricsAndNoDoubleFontScale(t *testing.T) {
 	assertTextSize("scale=0.75", "tsbr/~text[0]", 10.5)
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("scale=0.75 VerifyIncremental: %v", err)
+	}
+
+	// D4675: App.SetTextScaleRange clamps effective logical TextScale exposed via
+	// Cx.TextScale / PreferenceSources().TextScale (1.2) in lockstep with core text
+	// layout while App.SystemPreferences().TextScale preserves raw OS reading (1.5).
+	h.SetSystemPreferences(core.SystemPreferences{TextScale: 1.5})
+	h.App().SetTextScaleRange(0.5, 1.2)
+	h.Frame()
+	if got := h.App().SystemPreferences().TextScale; got != 1.5 {
+		t.Fatalf("SetTextScaleRange mutated raw SystemPreferences().TextScale = %v, want 1.5", got)
+	}
+	if got := h.App().PreferenceSources().TextScale.Peek(); got != 1.2 {
+		t.Fatalf("PreferenceSources().TextScale = %v, want clamped 1.2", got)
+	}
+	assertHeight("range=1.2", "ts-btn-r", 36)
+	assertHeight("range=1.2", "ts-cb-r", 24)
+	assertHeight("range=1.2", "ts-sw-r", 24)
+	assertHeight("range=1.2", "ts-rad-r", 24)
+	assertHeight("range=1.2", "ts-sp-r", 17)
+	assertHeight("range=1.2", "ts-badge-cnt", 22)
+	assertHeight("range=1.2", "ts-badge-txt", 22)
+	assertTextSize("range=1.2", "tsbr/~text[0]", 16.8)
+	assertTextSize("range=1.2", "tscbr/~text[0]", 16.8)
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("range=1.2 VerifyIncremental: %v", err)
 	}
 }

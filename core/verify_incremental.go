@@ -644,6 +644,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
 	refTree.verifyInsets = mainTree.win.currentWindowInsets()
+	refTree.verifyScale = mainTree.win.Scale()
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq
@@ -861,6 +862,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				lang:             sc.editable.lang,
 				family:           sc.editable.family,
 				redacted:         sc.editable.redacted,
+				textScaleFixed:   sc.editable.textScaleFixed,
 				committedScrollX: sc.editable.committedScrollX,
 				frameScrollX:     sc.editable.committedScrollX,
 				preferredX:       sc.editable.preferredX,
@@ -1066,6 +1068,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	}
 	app := p.tree.app
 	scale = normalizeScale(scale)
+	refTree.verifyScale = scale
 	refPipe := newVerifyFramePipeline(refTree, p.fonts)
 	seedVerifyScrollbarState(refPipe, scrollbarNow)
 	refPipe.now = now
@@ -2715,7 +2718,8 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 		mt.overflowWrap != rt.overflowWrap ||
 		mt.lang != rt.lang ||
 		mt.family != rt.family ||
-		mt.redacted != rt.redacted {
+		mt.redacted != rt.redacted ||
+		mt.textScaleFixed != rt.textScaleFixed {
 		return mismatchf("%s text semantics mismatch", path)
 	}
 	if !richTextColdEqual(mt.rich, rt.rich) {
@@ -2730,7 +2734,8 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 		!float32Equal(mt.lastMaxWidth, rt.lastMaxWidth) ||
 		mt.lastWrap != rt.lastWrap ||
 		mt.lastBreakWords != rt.lastBreakWords ||
-		mt.lastRTL != rt.lastRTL {
+		mt.lastRTL != rt.lastRTL ||
+		mt.lastEnv != rt.lastEnv {
 		return mismatchf("%s text layout cache mismatch", path)
 	}
 	if !paragraphsEqual(mt.para, rt.para) {
@@ -2881,7 +2886,8 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 		me.selectionColor != re.selectionColor ||
 		me.caretColor != re.caretColor ||
 		me.placeholderColor != re.placeholderColor ||
-		me.redacted != re.redacted {
+		me.redacted != re.redacted ||
+		me.textScaleFixed != re.textScaleFixed {
 		return mismatchf("%s editable style mismatch", path)
 	}
 	if !float32Equal(me.committedScrollX, re.committedScrollX) ||
@@ -2890,7 +2896,8 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 		(me.preferredX.valid && (!float32Equal(me.preferredX.x, re.preferredX.x) ||
 			me.preferredX.textRev != re.preferredX.textRev ||
 			me.preferredX.sel != re.preferredX.sel ||
-			me.preferredX.affinity != re.preferredX.affinity)) ||
+			me.preferredX.affinity != re.preferredX.affinity ||
+			me.preferredX.env != re.preferredX.env)) ||
 		me.resolved != re.resolved ||
 		me.resolvedSig != re.resolvedSig ||
 		me.layoutTextRev != re.layoutTextRev ||

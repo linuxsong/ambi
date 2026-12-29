@@ -346,6 +346,7 @@ type App struct {
 	extDragOuts            []*externalDragOutSession
 	extDragOutStarting     bool
 	sysOps                 atomic.Pointer[appSystemOps]
+	sysEnv                 atomic.Pointer[appSystemEnv]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
@@ -488,11 +489,13 @@ func newApp() *App {
 	return a
 }
 
-// NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
 func NewApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
-	a.layoutDir = LayoutDirectionLeftToRight
+	a.layoutDir = LayoutDirectionAutomatic
 	return a
 }
 
@@ -504,44 +507,7 @@ func (a *App) attachPlatform(p platform.Platform) {
 		return
 	}
 	a.checkUIThread("App.attachPlatform")
-	a.actBindGen.Add(1)
-	old := a.plat
-	a.clipboard.clearLast()
-	a.clipboard.watcherAttached = false
-	a.plat = p
-	if old != nil {
-		if w, ok := old.(platform.ClipboardWatcher); ok {
-			w.WatchClipboard(nil)
-		}
-		if ac, ok := old.(platform.AsyncClipboard); ok {
-			ac.SetClipboardWriteHandler(nil)
-		}
-		if ap, ok := old.(platform.ActivationPlatform); ok {
-			ap.SetActivationHandler(nil)
-		}
-	}
-	if a.plat != p || p == nil {
-		return
-	}
-	if ac, ok := p.(platform.AsyncClipboard); ok {
-		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
-	}
-	a.ensureClipboardWatcherAttached()
-	if ip, ok := p.(platform.IdentityPlatform); ok {
-		if id := a.Identity(); id != (AppIdentity{}) {
-			ip.SetIdentity(platform.AppIdentity{
-				ID:      id.ID,
-				Name:    id.Name,
-				Version: id.Version,
-			})
-		}
-	}
-	if ap, ok := p.(platform.ActivationPlatform); ok {
-		gen := a.actBindGen.Add(1)
-		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
-			a.enqueuePlatformActivation(gen, payload)
-		})
-	}
+	a.attachPlatformTx(p)
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.
@@ -556,13 +522,31 @@ func (a *App) Theme() *Theme {
 }
 
 // SetTheme updates the application default Theme after normalizing t.
-// A nil t normalizes to LightTheme. Guarded by UI-thread and writable-phase checks.
+// Passing a non-nil t locks a custom theme override so host preference changes
+// stop auto-updating the default theme; passing nil clears the override and
+// restores ThemeForPreferences(a.SystemPreferences()).
+// Guarded by UI-thread and writable-phase checks.
 func (a *App) SetTheme(t *Theme) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.SetTheme")
-	next := normalizeTheme(t)
+	if !a.canAcceptWindow() {
+		return
+	}
+	env := a.ensureSysEnv()
+	var next *Theme
+	if t != nil {
+		if env != nil {
+			env.customTheme = true
+		}
+		next = normalizeTheme(t)
+	} else {
+		if env != nil {
+			env.customTheme = false
+		}
+		next = normalizeTheme(ThemeForPreferences(a.storedSystemPreferences()))
+	}
 	if a.theme != nil && *a.theme == *next {
 		return
 	}
@@ -575,6 +559,7 @@ func (a *App) SetTheme(t *Theme) {
 			w.onAppThemeChanged()
 		}
 	})
+	a.wakeVisibleLiveWindows()
 }
 
 // setScrollbarAutoHide updates the application-wide scrollbar auto-hide policy
@@ -611,34 +596,50 @@ func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platfo
 	}
 }
 
-// LayoutDirection returns the application default layout direction.
-// LayoutDirectionAutomatic resolves to LayoutDirectionLeftToRight.
+func (a *App) effectiveLayoutDir() LayoutDirection {
+	if a == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if a.layoutDir == LayoutDirectionLeftToRight || a.layoutDir == LayoutDirectionRightToLeft {
+		return a.layoutDir
+	}
+	if env := a.sysEnv.Load(); env != nil && env.autoDir == LayoutDirectionRightToLeft {
+		return LayoutDirectionRightToLeft
+	}
+	return LayoutDirectionLeftToRight
+}
+
+// LayoutDirection returns the application's effective layout direction.
+// LayoutDirectionAutomatic resolves from the effective Locale's preferred
+// languages (defaulting to LayoutDirectionLeftToRight).
 func (a *App) LayoutDirection() LayoutDirection {
 	if a != nil {
 		checkNotDisposing(a, "App.LayoutDirection")
 	}
-	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
-		return LayoutDirectionLeftToRight
-	}
-	return a.layoutDir
+	return a.effectiveLayoutDir()
 }
 
 // SetLayoutDirection updates the application default layout direction.
-// Out-of-range values normalize to LayoutDirectionAutomatic.
+// LayoutDirectionAutomatic (and out-of-range values) follow the effective
+// Locale's preferred language direction.
 // Guarded by UI-thread and writable-phase checks.
 func (a *App) SetLayoutDirection(dir LayoutDirection) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.SetLayoutDirection")
+	if !a.canAcceptWindow() {
+		return
+	}
 	if dir > LayoutDirectionRightToLeft {
 		dir = LayoutDirectionAutomatic
 	}
+	prevEff := a.effectiveLayoutDir()
 	if a.layoutDir == dir {
 		return
 	}
 	a.layoutDir = dir
-	if len(a.windows) == 0 {
+	if a.effectiveLayoutDir() == prevEff || len(a.windows) == 0 {
 		return
 	}
 	a.Batch(func() {
@@ -646,6 +647,7 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 			w.onAppLayoutDirectionChanged()
 		}
 	})
+	a.wakeVisibleLiveWindows()
 }
 
 func effectiveAppControlSize(size ControlSize) ControlSize {
@@ -935,8 +937,12 @@ func (a *App) invokePostHook() {
 	defer func() {
 		a.inPostHook = false
 		if !completed {
+			orig := recover()
 			a.postScheduled = false
-			a.wakeWindowsWithPendingSideEffectsSafe()
+			wakePanic := a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
+			if merged := mergePanic(orig, wakePanic); merged != nil {
+				panic(merged)
+			}
 		}
 	}()
 	a.postHook()
@@ -994,6 +1000,9 @@ func (a *App) schedulePost(unwinding bool) {
 	a.clearPendingEffectsAndSelectors()
 	clear(a.postQueue)
 	a.postQueue = a.postQueue[:0]
+	if env := a.sysEnv.Load(); env != nil {
+		env.outboxPostScheduled = false
+	}
 	termErr := fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth)
 	a.errLedger.record(termErr)
 	if !a.hasHeadlessWindow() {

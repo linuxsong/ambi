@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-const defaultDragThresholdSq = 16.0
-
 type dragState uint8
 
 const (
@@ -267,7 +265,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
+		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)

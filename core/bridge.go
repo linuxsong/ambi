@@ -33,8 +33,9 @@ var nextAgentHookID atomic.Uint64
 
 func init() {
 	corebridge.Register(corebridge.Extractor{
-		AppBridge:   appBridgeFromAny,
-		NewHeadless: newHeadlessFromConfig,
+		AppBridge:    appBridgeFromAny,
+		NewHeadless:  newHeadlessFromConfig,
+		EncodeLocale: encodeLocaleToBridgeDTO,
 	})
 }
 
@@ -781,14 +782,13 @@ func (a *App) finishCloseApp(firstPanic any) {
 
 	a.offscreenRasterFactory = nil
 	firstPanic = mergePanic(firstPanic, a.abortSystemServicesOnClose())
+	firstPanic = mergePanic(firstPanic, callRecover(a.closeSystemEnvOnClose))
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))
 		}
 	}
-	firstPanic = mergePanic(firstPanic, callRecover(func() {
-		a.clipboard.closeAll(a)
-	}))
+	firstPanic = mergePanic(firstPanic, a.clipboard.closeAll(a))
 	firstPanic = mergePanic(firstPanic, a.abortAllFilePanelsOnAppClose())
 	firstPanic = mergePanic(firstPanic, a.abortAllExternalDragOutsOnAppClose())
 
@@ -806,7 +806,7 @@ func closeWindowResourcesCollectPanic(w *Window) any {
 	w.pendingInsets = nil
 	w.cursor.resetOnClose()
 	var merged any
-	merged = mergePanic(merged, callRecover(func() { _, _ = w.clearEnvValuesSilent() }))
+	merged = mergePanic(merged, callRecover(func() { _, _, _ = w.clearEnvValuesSilent() }))
 	merged = mergePanic(merged, callRecover(w.closeCanvasResources))
 	merged = mergePanic(merged, callRecover(w.closeScreenshot))
 	merged = mergePanic(merged, callRecover(w.timers.closeAll))

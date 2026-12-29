@@ -719,6 +719,7 @@ type treeStore struct {
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool
 	verifyInsets             WindowInsets
+	verifyScale              float32
 	verifyScrollbarAutoHide  bool
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState

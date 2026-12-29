@@ -1047,13 +1047,16 @@ func (b *uiaBridge) geometryVisible() bool {
 }
 
 func (n *uiaBridgeNode) boundingRect(out *uiaRect) uint32 {
-	b := n.bridge
+	b, rec, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
 	if !b.geometryVisible() {
 		*out = uiaRect{}
 		return 0
 	}
-	cb := n.rec.clientBounds
-	if cb.empty() && n.rec == b.tree.root {
+	cb := rec.clientBounds
+	if cb.empty() && rec == b.tree.root {
 		var rc rect
 		if call(procGetClientRect, b.w.hwnd, uintptr(unsafe.Pointer(&rc))) != 0 && rc.right > rc.left && rc.bottom > rc.top {
 			var origin point
@@ -1125,11 +1128,15 @@ func (n *uiaBridgeNode) elementProviderFromPoint(_ uintptr, x, y float64, out *u
 }
 
 func (n *uiaBridgeNode) getFocus(out *uintptr) uint32 {
-	if !n.bridge.focused {
+	b, _, ok := n.liveReady()
+	if !ok {
+		return hrUIAElementNotAvailable
+	}
+	if !b.focused {
 		*out = 0
 		return 0
 	}
-	return n.returnFragment(n.bridge.tree.focusTarget(), uiaSlotFragment, out)
+	return n.returnFragment(b.tree.focusTarget(), uiaSlotFragment, out)
 }
 
 func (n *uiaBridgeNode) liveReady() (*uiaBridge, *uiaNodeRecord, bool) {
@@ -1696,6 +1703,9 @@ func (n *uiaBridgeNode) windowSetVisualState(state int32) uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
+	if state < uiaWindowVisualNormal || state > uiaWindowVisualMinimized {
+		return uiaEInvalidArg
+	}
 	if rec != b.tree.root || b.w.panel != nil {
 		return uiaEInvalidOperation
 	}
@@ -1739,12 +1749,12 @@ func (n *uiaBridgeNode) windowWaitForInputIdle(milliseconds int32, out *int32) u
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	if rec != b.tree.root || b.w.panel != nil {
-		return uiaEInvalidOperation
-	}
 	idle, hr := uiaPlanWindowWaitForInputIdle(milliseconds, b.w.inFrame)
 	if hr != 0 {
 		return hr
+	}
+	if rec != b.tree.root || b.w.panel != nil {
+		return uiaEInvalidOperation
 	}
 	*out = boolToCOM(idle)
 	return 0

@@ -183,6 +183,9 @@ func TestUIALayoutTableMathAndWindowPlanners(t *testing.T) {
 	if _, hr := uiaPlanWindowSetVisualState(9, false, false, false, 0, true, true); hr != uiaEInvalidArg {
 		t.Fatalf("bad enum hr=%#x", hr)
 	}
+	if _, hr := uiaPlanWindowSetVisualState(9, true, true, true, 0, false, false); hr != uiaEInvalidArg {
+		t.Fatalf("bad enum must precede panel/hidden/modal L4: hr=%#x", hr)
+	}
 	if _, hr := uiaPlanWindowSetVisualState(1, true, false, false, 0, true, true); hr != uiaEInvalidOperation {
 		t.Fatalf("panel hr=%#x", hr)
 	}

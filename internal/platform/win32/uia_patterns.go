@@ -767,6 +767,7 @@ func uiaPendingTargetContext(root, targetNode *platform.AXNode) uiaPendingContex
 	var focusedNode *platform.AXNode
 	var focusedActive string
 	counts := make(map[*platform.AXNode]int)
+	containerMulti := make(map[*platform.AXNode]bool)
 	seen := make(map[*platform.AXNode]bool)
 	var walk func(n *platform.AXNode, parentCtx uiaCollectionContext, container *platform.AXNode, depth int)
 	walk = func(n *platform.AXNode, parentCtx uiaCollectionContext, container *platform.AXNode, depth int) {
@@ -783,6 +784,10 @@ func uiaPendingTargetContext(root, targetNode *platform.AXNode) uiaPendingContex
 			out.isRoot = depth == 0
 			out.parentCtx = parentCtx
 		}
+		if depth > 0 && container != nil && n.Multiselectable &&
+			(uiaIsTablePassthroughWrapper(n, parentCtx) || uiaIsNonTablePassthroughWrapper(n, parentCtx)) {
+			containerMulti[container] = true
+		}
 		if depth > 0 && container != nil && uiaRoleMatchesCollectionContainer(n.Role, parentCtx.kind) {
 			mask := uiaComputePatternMask(n, false, parentCtx)
 			if mask&(1<<uiaSlotSelectionItem) != 0 {
@@ -795,6 +800,9 @@ func uiaPendingTargetContext(root, targetNode *platform.AXNode) uiaPendingContex
 					out.hasContainer = true
 				}
 			}
+		}
+		if n.Role == "webview" {
+			return
 		}
 		nextCtx, isNew := uiaAdvanceCollection(n, parentCtx)
 		nextContainer := container
@@ -813,6 +821,9 @@ func uiaPendingTargetContext(root, targetNode *platform.AXNode) uiaPendingContex
 	}
 	if out.hasContainer {
 		out.selectedCount = counts[targetContainer]
+		if containerMulti[targetContainer] {
+			out.parentCtx.multiselectable = true
+		}
 	}
 	finalFocus := focusedNode
 	if finalFocus == nil {

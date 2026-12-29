@@ -1165,6 +1165,7 @@ func TestShouldShardPackage(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := tc.g.shouldShardPackage(tc.p, lp); got != tc.want {
 				t.Fatalf("shouldShardPackage() = %v, want %v", got, tc.want)
 			}
@@ -1200,6 +1201,7 @@ func TestShouldAutoShard(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			lp := listedPackage{ImportPath: "example.com/p", TestGoFiles: makeFiles(tc.files)}
 			if got := shouldAutoShard(lp, tc.hist, tc.sliceActive); got != tc.want {
 				t.Fatalf("shouldAutoShard(files=%d, slice=%v) = %v, want %v", tc.files, tc.sliceActive, got, tc.want)
@@ -1243,6 +1245,7 @@ func TestParseTest2JSONPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, ok := parseTest2JSONPath([]byte(tc.raw))
 			if ok != tc.wantOK || got != tc.want {
 				t.Fatalf("parseTest2JSONPath(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
@@ -1268,6 +1271,7 @@ func TestConvDrainTimeout(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := convDrainTimeout(tc.ctxErr, tc.budget, now); got != tc.want {
 				t.Fatalf("convDrainTimeout(%v, %v) = %v, want %v", tc.ctxErr, tc.budget, got, tc.want)
 			}

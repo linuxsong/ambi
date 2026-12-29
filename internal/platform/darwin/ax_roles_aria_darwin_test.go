@@ -848,11 +848,11 @@ func TestGUIAXRolesAndARIACrossProcess(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: title, Width: 480, Height: 360}, &recorder{})
 		if err != nil {
-			t.Fatalf("NewWindow: %v", err)
+			mainFatalf("NewWindow: %v", err)
 		}
 		w = pw.(*window)
 		if w.accessKit != nil {
-			t.Fatalf("expected native NSAccessibility backend")
+			mainFatalf("expected native NSAccessibility backend")
 		}
 		primary := send(send(class("NSScreen"), "screens"), "firstObject")
 		primaryHeight = msgRect(primary, sel("frame")).Size.H

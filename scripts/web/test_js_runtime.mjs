@@ -2743,8 +2743,154 @@ async function testFilesAndVisibility2A2b(hostMod, workerMod) {
     h.worker.onmessage({ data: { type: "setVisible", visible: true } });
     const beforeAfterVis = h.posted.length;
     h.winTarget.emit("keydown", makePreventableEvent({ key: "Escape", code: "Escape", repeat: true }));
-    assert.equal(h.posted.length > beforeAfterVis, true);
+    assert.equal(h.posted.length, beforeAfterVis + 1);
     h.ctrl.finalize(0, "");
+  }
+
+  // 3b. FOLLOWUPS #109 micro-edge regressions:
+  //     - synthetic Escape without ev.code uses symmetric relayEscapeKey() lookup/delete
+  //     - relayBar retry click throwing synchronously restores focus if landed on doc.body
+  //     - mountRelayBar source-level guard aborts on pageSuspended / cancelMode="relay" / monotonic "all"
+  //     - hostWriters cap (64) aligns both fallback and FSA paths to FILE_ERR_DATA_TOO_LARGE (5)
+  {
+    const h = makeFileHarness({ hasShowPicker: false });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 201, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+    const synDown = makePreventableEvent({ key: "Escape", code: "" });
+    delete synDown.code;
+    h.winTarget.emit("keydown", synDown);
+    assert.equal(synDown.defaultPrevented, true);
+    assert.equal(h.ctrl.getState().relayActive, false);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+    const beforeSynRepeat = h.posted.length;
+    const synRepeat = makePreventableEvent({ key: "Escape", repeat: true });
+    delete synRepeat.code;
+    h.winTarget.emit("keydown", synRepeat);
+    assert.equal(synRepeat.defaultPrevented, true);
+    assert.equal(h.posted.length, beforeSynRepeat);
+    const beforeSynUp = h.posted.length;
+    const synUp = makePreventableEvent({ key: "Escape" });
+    delete synUp.code;
+    h.winTarget.emit("keyup", synUp);
+    assert.equal(h.posted.length, beforeSynUp);
+    // Lost keyup: fresh non-repeat synthetic Escape clears stale entry and passes through.
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 202, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    h.winTarget.emit("keydown", { key: "Escape", preventDefault() {} });
+    const beforeSynFresh = h.posted.length;
+    h.winTarget.emit("keydown", makePreventableEvent({ key: "Escape", repeat: false }));
+    assert.equal(h.posted.length, beforeSynFresh + 1);
+    h.ctrl.finalize(0, "");
+  }
+  {
+    const h = makeFileHarness({
+      hasShowPicker: false,
+      onElClick(el) {
+        if (el.tagName === "BUTTON") {
+          h.doc.activeElement = h.doc.body;
+          h.canvas.focused = false;
+        }
+        if (el.tagName === "INPUT") {
+          throw new Error("retry click blocked");
+        }
+      },
+    });
+    h.canvas.focus = () => { h.canvas.focused = true; h.doc.activeElement = h.canvas; };
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 203, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    const retryBtn = h.createdElements.find((e) => e.tagName === "BUTTON" && e.textContent === "Choose file...");
+    retryBtn.click();
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 3);
+    assert.equal(h.doc.activeElement, h.canvas);
+    assert.equal(h.canvas.focused, true);
+    h.ctrl.finalize(0, "");
+  }
+  {
+    // pageSuspended before FSA NotAllowedError aborts mountRelayBar without mounting or stealing focus.
+    let rejectOpen = null;
+    const hSusp = makeFileHarness({
+      winExtra: {
+        showOpenFilePicker: () => new Promise((_, rej) => { rejectOpen = rej; }),
+      },
+    });
+    hSusp.worker.onmessage({ data: { type: "openFileDialog", reqID: 204, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: true } });
+    hSusp.doc.activeElement = hSusp.doc.body;
+    hSusp.canvas.focused = false;
+    hSusp.winTarget.emit("pagehide", { persisted: true });
+    rejectOpen(Object.assign(new Error("no activation"), { name: "NotAllowedError" }));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hSusp.ctrl.getState().relayActive, false);
+    assert.equal(hSusp.lastFileMsg("fileDialogResult").errCode, 2);
+    assert.equal(hSusp.canvas.focused, false);
+    hSusp.ctrl.finalize(0, "");
+
+    // cancelFileDialog(relayOnly=true) before FSA NotAllowedError aborts mountRelayBar without stealing focus.
+    let rejectRelay = null;
+    const hRelay = makeFileHarness({
+      winExtra: {
+        showOpenFilePicker: () => new Promise((_, rej) => { rejectRelay = rej; }),
+      },
+    });
+    hRelay.worker.onmessage({ data: { type: "openFileDialog", reqID: 205, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: true } });
+    hRelay.doc.activeElement = hRelay.doc.body;
+    hRelay.canvas.focused = false;
+    hRelay.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 205, relayOnly: true } });
+    rejectRelay(Object.assign(new Error("no activation"), { name: "NotAllowedError" }));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hRelay.ctrl.getState().relayActive, false);
+    assert.equal(hRelay.lastFileMsg("fileDialogResult").errCode, 2);
+    assert.equal(hRelay.canvas.focused, false);
+    hRelay.ctrl.finalize(0, "");
+
+    // Monotonic cancelMode: "all" followed by relayOnly=true never downgrades; mountRelayBar restores focus.
+    let rejectAll = null;
+    const hAll = makeFileHarness({
+      winExtra: {
+        showSaveFilePicker: () => new Promise((_, rej) => { rejectAll = rej; }),
+      },
+    });
+    hAll.canvas.focus = () => { hAll.canvas.focused = true; hAll.doc.activeElement = hAll.canvas; };
+    hAll.worker.onmessage({ data: { type: "saveFileDialog", reqID: 206, suggestedName: "m.bin", acceptSuffixes: [], fsaSuffixes: [], fsaLossless: true } });
+    hAll.doc.activeElement = hAll.doc.body;
+    hAll.canvas.focused = false;
+    hAll.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 206, relayOnly: false } });
+    hAll.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 206, relayOnly: true } });
+    rejectAll(Object.assign(new Error("no activation"), { name: "NotAllowedError" }));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hAll.ctrl.getState().relayActive, false);
+    assert.equal(hAll.lastFileMsg("fileDialogResult").errCode, 2);
+    assert.equal(hAll.doc.activeElement, hAll.canvas);
+    assert.equal(hAll.canvas.focused, true);
+    hAll.ctrl.finalize(0, "");
+  }
+  {
+    // hostWriters cap (64): both fallback and FSA return FILE_ERR_DATA_TOO_LARGE (5).
+    const hFb = makeFileHarness({});
+    for (let i = 0; i < 64; i += 1) {
+      hFb.worker.onmessage({ data: { type: "saveFileDialog", reqID: 300 + i, suggestedName: `fb${i}.bin`, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+      assert.equal(hFb.lastFileMsg("fileDialogResult").errCode, 0);
+    }
+    assert.equal(hFb.ctrl.getState().hostWritersCount, 64);
+    hFb.worker.onmessage({ data: { type: "saveFileDialog", reqID: 399, suggestedName: "fb65.bin", acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(hFb.lastFileMsg("fileDialogResult").errCode, 5);
+    hFb.ctrl.finalize(0, "");
+
+    const hFsa = makeFileHarness({
+      winExtra: {
+        showSaveFilePicker: async (opts) => ({
+          name: opts.suggestedName,
+          createWritable: async () => ({ write: async () => {}, close: async () => {}, abort: async () => {} }),
+        }),
+      },
+    });
+    for (let i = 0; i < 64; i += 1) {
+      hFsa.worker.onmessage({ data: { type: "saveFileDialog", reqID: 400 + i, suggestedName: `fsa${i}.bin`, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: true } });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(hFsa.lastFileMsg("fileDialogResult").errCode, 0);
+    }
+    assert.equal(hFsa.ctrl.getState().hostWritersCount, 64);
+    hFsa.worker.onmessage({ data: { type: "saveFileDialog", reqID: 499, suggestedName: "fsa65.bin", acceptSuffixes: [], fsaSuffixes: [], fsaLossless: true } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hFsa.lastFileMsg("fileDialogResult").errCode, 5);
+    hFsa.ctrl.finalize(0, "");
   }
 
   // 4. Missing oncancel fails closed with FILE_ERR_UNAVAILABLE (3); cancelFileDialog relayOnly vs canceled native absorption.
@@ -4186,6 +4332,92 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   assert.equal(cDoc.activeElement, cBody);
   assert.equal(ariaHiddenViolations, 0);
   cCtrl.finalize(0, "");
+
+  // FOLLOWUPS #118: out-of-order visibilitychange(visible) before pageshow(persisted=true)
+  // drops active setTextInput while pageSuspended=true, then repush after pageshow mounts
+  // EditHost with the same sessionGen and mirrors the linked AX node.
+  const bWinT = makeFakeTarget();
+  const bDocT = makeFakeTarget();
+  const bBody = makeRichEl("body");
+  const bCanvas = makeRichEl("canvas");
+  bCanvas._rect = { left: 0, top: 0, width: 400, height: 300 };
+  bBody.appendChild(bCanvas);
+  const bPosted = [];
+  const bWorker = { onmessage: null, onerror: null, postMessage(m) { bPosted.push(m); }, terminate() {} };
+  const bDoc = {
+    body: bBody,
+    documentElement: bBody,
+    activeElement: bCanvas,
+    visibilityState: "visible",
+    hasFocus: () => true,
+    createElement(tag) {
+      const el = makeRichEl(tag);
+      el.focus = () => { el.focused = true; bDoc.activeElement = el; };
+      return el;
+    },
+    addEventListener: bDocT.addEventListener.bind(bDocT),
+    emit: bDocT.emit.bind(bDocT),
+  };
+  activeDocRef = bDoc;
+  const bWin = {
+    devicePixelRatio: 1,
+    innerWidth: 400,
+    innerHeight: 300,
+    addEventListener: bWinT.addEventListener.bind(bWinT),
+    emit: bWinT.emit.bind(bWinT),
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+  const bCtrl = createHostController({
+    win: bWin,
+    doc: bDoc,
+    canvas: bCanvas,
+    container: bBody,
+    createWorker: () => bWorker,
+    createResizeObserver: () => ({ observe() {}, disconnect() {} }),
+  });
+  bCtrl.start();
+  bWorker.onmessage({ data: { type: "setVisible", visible: true } });
+  bBody.children.find((e) => e.className === "ambi-ax-sentinel").emit("click", {});
+  const bfPatch = (seq, linkSeq) => ({
+    type: "axApplyPatch",
+    patchSeq: seq,
+    fullReset: true,
+    focusNodeID: 2,
+    modalNodeID: 0,
+    textBridgeNodeID: 2,
+    textBridgeLinkSeq: linkSeq,
+    upserts: [
+      { id: 1, parentID: 0, tag: "div", role: "application", winX: 0, winY: 0, w: 400, h: 300, attrs: {}, childIDs: [2] },
+      { id: 2, parentID: 1, tag: "input", role: "textbox", winX: 10, winY: 20, w: 120, h: 28, focusable: true, attrs: { "aria-label": "BF Field" } },
+    ],
+    removes: [],
+  });
+  bWorker.onmessage({ data: bfPatch(1, 1) });
+  bWorker.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, textBridgeNodeID: 2, textBridgeLinkSeq: 1, x: 10, y: 20, w: 120, h: 28, caretX: 14, caretY: 22, caretH: 18 } });
+  assert.equal(bCtrl.getState().hasEditHost, true);
+
+  bWinT.emit("pagehide", { persisted: true });
+  bWorker.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 2, textBridgeNodeID: 0, textBridgeLinkSeq: 2, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  bWorker.onmessage({ data: { type: "axClear", patchSeq: 2, textBridgeLinkSeq: 2 } });
+
+  // Early visibilitychange(visible) before pageshow(persisted=true): active setTextInput dropped.
+  bDoc.visibilityState = "visible";
+  bDocT.emit("visibilitychange", {});
+  bWorker.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 3, textBridgeNodeID: 0, textBridgeLinkSeq: 2, x: 10, y: 20, w: 120, h: 28, caretX: 14, caretY: 22, caretH: 18 } });
+  assert.equal(bCtrl.getState().hasEditHost, false);
+  assert.equal(bCtrl.getState().textBridgeSessionGen, 2);
+
+  // pageshow(persisted=true) clears pageSuspended; worker sends fullReset patch then repushed setTextInput(gen=3).
+  bWinT.emit("pageshow", { persisted: true });
+  bWorker.onmessage({ data: bfPatch(3, 3) });
+  bWorker.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 3, textBridgeNodeID: 2, textBridgeLinkSeq: 3, x: 10, y: 20, w: 120, h: 28, caretX: 14, caretY: 22, caretH: 18 } });
+  const bHost = bBody.children.find((e) => e.className === "ambi-edit-host");
+  assert.ok(bHost, "expected EditHost mounted after BFCache repush");
+  assert.equal(bCtrl.getState().textBridgeActive, true);
+  assert.equal(bCtrl.getState().textBridgeSessionGen, 3);
+  assert.equal(bHost.getAttribute("aria-label"), "BF Field");
+  assert.equal(ariaHiddenViolations, 0);
+  bCtrl.finalize(0, "");
 }
 
 // Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
@@ -5140,14 +5372,14 @@ async function main() {
     ["host:sanitizeSaveFileName_retruncate", hostCov, hostSource, "name = trimTrailingSpaceAndDot(truncateUTF8Bytes(name, MAX_FILE_NAME_BYTES - suffixLen));", "export function sanitizeSaveFileName(raw, allowedSuffixes = []) {"],
     ["host:relayBar_escape_compose_guard", hostCov, hostSource, "const composingEscape = isComposingKey(ev) || Boolean(textBridge?.isComposing());", "function handleKeyDown(ev) {"],
     ["host:relay_escape_repeat_suppress", hostCov, hostSource, "if (ev?.repeat) {\n          if (typeof ev.preventDefault === \"function\") ev.preventDefault();\n          return;\n        }", "function handleKeyDown(ev) {", "return;"],
-    ["host:relay_escape_stale_clear", hostCov, hostSource, "suppressedRelayEscapeCodes.delete(kdCode);", "function handleKeyDown(ev) {"],
+    ["host:relay_escape_stale_clear", hostCov, hostSource, "suppressedRelayEscapeCodes.delete(escKey);", "function handleKeyDown(ev) {"],
     ["host:relayBar_escape_dismiss", hostCov, hostSource, "dismissRelayBar(FILE_ERR_USER_CANCEL);", "function handleKeyDown(ev) {"],
-    ["host:relayBar_keyup_suppress", hostCov, hostSource, "if (upCode !== \"\" && suppressedRelayEscapeCodes.delete(upCode)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
+    ["host:relayBar_keyup_suppress", hostCov, hostSource, "if (escKey !== \"\" && suppressedRelayEscapeCodes.delete(escKey)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
     ["host:input_no_oncancel_failclosed", hostCov, hostSource, 'if (!("oncancel" in input)) {\n      pendingDialogs.delete(rec.reqID);\n      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);\n      return;\n    }', "function openInputElement(rec, fromUserGesture) {"],
     ["host:input_no_showPicker_relay", hostCov, hostSource, "removeElementSafe(input);\n      if (!rec.retried) {\n        rec.retried = true;\n        mountRelayBar(rec, \"Choose file...\", () => openInputElement(rec, true));", "function openInputElement(rec, fromUserGesture) {", 'mountRelayBar(rec, "Choose file...", () => openInputElement(rec, true));'],
     ["host:input_showPicker_catch_relay", hostCov, hostSource, "cleanupInputChooser(rec);\n      physicalChooserOpen = false;", "function openInputElement(rec, fromUserGesture) {"],
     ["host:fsa_open_not_allowed_relay", hostCov, hostSource, 'mountRelayBar(rec, "Choose file...", () => { openViaFSA(rec); });', "async function openViaFSA(rec) {"],
-    ["host:openViaFSA_getFile_canceled", hostCov, hostSource, "const files = await Promise.all(handles.map((h) => h.getFile()));\n      if (rec.canceled || isFileHostStopped()) {\n        finishNativeDialog(rec, FILE_ERR_ABORTED);\n        return;\n      }", "async function openViaFSA(rec) {", "finishNativeDialog(rec, FILE_ERR_ABORTED);"],
+    ["host:openViaFSA_getFile_canceled", hostCov, hostSource, "const files = await Promise.all(handles.map((h) => h.getFile()));\n      if (rec.cancelMode === \"all\" || isFileHostStopped()) {\n        finishNativeDialog(rec, FILE_ERR_ABORTED);\n        return;\n      }", "async function openViaFSA(rec) {", "finishNativeDialog(rec, FILE_ERR_ABORTED);"],
     ["host:fsa_save_omit_types", hostCov, hostSource, "if (types) pickerOpts.types = types;", "async function saveViaFSA(rec, suggestedName) {", "pickerOpts.types = types;"],
     ["host:fsa_error_quota_exceeded", hostCov, hostSource, 'return err && err.name === "QuotaExceededError" ? FILE_ERR_DATA_TOO_LARGE : FILE_ERR_IO;', "function fsaErrorCode(err) {", "FILE_ERR_DATA_TOO_LARGE"],
     ["host:fsa_error_io_fallback", hostCov, hostSource, 'return err && err.name === "QuotaExceededError" ? FILE_ERR_DATA_TOO_LARGE : FILE_ERR_IO;', "function fsaErrorCode(err) {", "FILE_ERR_IO"],
@@ -5156,7 +5388,7 @@ async function main() {
     ["host:fallback_active_click_catch", hostCov, hostSource, "cleanupDownloadRecord(entry.id, false);\n        return FILE_ERR_IO;", "function commitFallbackDownload(rec) {", "return FILE_ERR_IO;"],
     ["host:downloadBar_click_abort_siblings", hostCov, hostSource, "ctrl.abort();", "function commitFallbackDownload(rec) {"],
     ["host:cancelFileDialog_relay", hostCov, hostSource, "if (rec.phase === \"relay\") {\n      dismissRelayBar(FILE_ERR_ABORTED, !relayOnly);\n      return;\n    }", "function handleCancelFileDialog(reqID, relayOnly) {"],
-    ["host:cancelFileDialog_relayOnly_ignore", hostCov, hostSource, "if (relayOnly) return;", "function handleCancelFileDialog(reqID, relayOnly) {", "return;"],
+    ["host:cancelFileDialog_relayOnly_ignore", hostCov, hostSource, "if (relayOnly) {\n      if (rec.cancelMode === \"none\") rec.cancelMode = \"relay\";\n      return;\n    }", "function handleCancelFileDialog(reqID, relayOnly) {", "return;"],
     ["host:fallback_quota_exceeded", hostCov, hostSource, 'replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_DATA_TOO_LARGE);', "function handleFileWriteChunk(msg) {"],
     ["host:download_slots_cap", hostCov, hostSource, "if (downloadRecords.size >= MAX_PENDING_DOWNLOAD_SLOTS) {\n      abortWriterRecord(rec);\n      return FILE_ERR_UNAVAILABLE;\n    }", "function commitFallbackDownload(rec) {", "return FILE_ERR_UNAVAILABLE;"],
     ["host:download_active_click", hostCov, hostSource, "a.click();", "function commitFallbackDownload(rec) {"],
@@ -5261,6 +5493,15 @@ async function main() {
     ["worker:5b2_boot_abort_branch", workerCov, workerSource, 'if (gateResult.kind === "aborted") {', "  deps = {},\n}) {"],
     ["worker:5b2_boot_post_import_abort", workerCov, workerSource, "if (signal?.aborted) {", "  deps = {},\n}) {"],
     ["worker:5b2_install_gpu_force_webgl2", workerCov, workerSource, "opts.forceWebGL2 = forceWebGL2;", "function installGPUFactory(createGPUExecutor, assets, forceWebGL2) {"],
+
+    // Wave 4-4A checks (FOLLOWUPS #118 + #109, D3612 precise coverage).
+    ["host:bfcache_early_visibility_repush_mount", hostCov, hostSource, "ariaBridge?.applyTextLink(msg.textBridgeNodeID, msg.textBridgeLinkSeq);\n          textBridge?.applySnapshot(msg);\n          ariaBridge?.reconcileEditHostMirror();", "function handleWorkerMessage(ev) {"],
+    ["host:relayBar_abort_pageSuspended", hostCov, hostSource, "if (isFileHostStopped() || pageSuspended || rec.cancelMode !== \"none\") {\n      pendingDialogs.delete(rec.reqID);\n      if (!isFileHostStopped()) {\n        replyFileDialog(rec.reqID, rec.kind, FILE_ERR_ABORTED);\n        if (!pageSuspended && rec.cancelMode === \"all\") {\n          restoreFocusIfOnBody();\n        }\n      }\n      return;\n    }", "function mountRelayBar(rec, labelText, retryThunk) {", "pendingDialogs.delete(rec.reqID);"],
+    ["host:relayBar_abort_cancelMode_relay", hostCov, hostSource, "if (rec.cancelMode === \"none\") rec.cancelMode = \"relay\";", "function handleCancelFileDialog(reqID, relayOnly) {", 'rec.cancelMode = "relay";'],
+    ["host:fallback_writer_cap_data_too_large", hostCov, hostSource, "replyFileDialog(rec.reqID, \"save\", FILE_ERR_DATA_TOO_LARGE);", "function registerFallbackWriter(rec, suggestedName) {"],
+    ["host:fsa_writer_cap_data_too_large", hostCov, hostSource, "finishNativeDialog(rec, FILE_ERR_DATA_TOO_LARGE);", "async function saveViaFSA(rec, suggestedName) {"],
+    ["host:relayBar_synthetic_escape_no_code", hostCov, hostSource, "return isEscapeKey(ev) ? \"Escape\" : \"\";", "function relayEscapeKey(ev) {", '"Escape"'],
+    ["host:relayBar_retry_click_throw_restore_focus", hostCov, hostSource, "replyFileDialog(rec.reqID, \"open\", FILE_ERR_UNAVAILABLE);\n      restoreFocusIfOnBody();", "function openInputElement(rec, fromUserGesture) {", "restoreFocusIfOnBody();"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

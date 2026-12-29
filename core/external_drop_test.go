@@ -1075,29 +1075,29 @@ func TestCursorFoldIncludesDragOverAndDisabledMask(t *testing.T) {
 		origFlags := target.flags
 		// 1. DragOver has highest specificity over Dragging.
 		target.flags = (origFlags &^ (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagDisabled)) | flagHasDragging | flagHasDragOver
-		gotC, hasC, _ := foldNodeCursorOnly(target, false, false, false)
+		gotC, hasC, _ := foldNodeCursorOnly(target, false, false, 0, false)
 		if !hasC || gotC != CursorGrab {
 			t.Fatalf("DragOver over Dragging cursor = (%v,%v), want (CursorGrab,true)", gotC, hasC)
 		}
 		var ref resolvedStyle
-		foldNodeCoreAndStates(target, computeCursorDesiredFlags(target, false, false, false), &ref)
+		foldNodeCoreAndStates(target, computeCursorDesiredFlags(target, false, false, 0, false), &ref)
 		if ref.cursor != gotC {
 			t.Fatalf("style cursor %v != cursor fold %v", ref.cursor, gotC)
 		}
 		// 2. effDisabled strips flagHasDragOver (via disabledStrippedStateFlags) while preserving flagHasDragging.
-		desiredDis := computeCursorDesiredFlags(target, true, false, false)
+		desiredDis := computeCursorDesiredFlags(target, true, false, 0, false)
 		if desiredDis&flagHasDragOver != 0 {
 			t.Fatalf("effDisabled must strip flagHasDragOver, got %#x", desiredDis)
 		}
 		if desiredDis&flagHasDragging == 0 {
 			t.Fatalf("effDisabled must preserve flagHasDragging, got %#x", desiredDis)
 		}
-		gotDisC, _, _ := foldNodeCursorOnly(target, true, false, false)
+		gotDisC, _, _ := foldNodeCursorOnly(target, true, false, 0, false)
 		if gotDisC != CursorGrabbing {
 			t.Fatalf("disabled+dragging+dragOver cursor = %v, want CursorGrabbing", gotDisC)
 		}
 		// 3. ctxHidden strips flagHasDragOver via transientPointerStateFlags.
-		desiredHid := computeCursorDesiredFlags(target, false, true, false)
+		desiredHid := computeCursorDesiredFlags(target, false, true, 0, false)
 		if desiredHid&flagHasDragOver != 0 {
 			t.Fatalf("ctxHidden must strip flagHasDragOver, got %#x", desiredHid)
 		}
@@ -2638,5 +2638,72 @@ func TestExternalDropPendingImageGetterCalledOnce(t *testing.T) {
 	})
 	if op != platform.DragCopy || drops != 3 || gotEv.Data.Text != "text-only" || gotEv.Data.Image != nil {
 		t.Fatalf("text-only on Text|Image target: op=%v drops=%d text=%q img=%v", op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+}
+
+func TestExternalDragOverPropagatesThroughInteractionScope(t *testing.T) {
+	t.Parallel()
+	disabled := NewState(false)
+	root := Func(func(cx *Cx) Element {
+		return Div().ID("scope").
+			InteractionScope(true).
+			Disabled(disabled.Get(cx)).
+			Style(NewStyle().Width(100).Height(100).Build()).
+			OnExternalDrop(DataFormatText, func(_ *Cx, _ ExternalDropEvent) bool { return true }).
+			Children(
+				Div().ID("child").
+					InheritInteractionState(true).
+					Style(NewStyle().Width(80).Height(80).
+						Background(ColorSurface).
+						DragOver(NewStyle().Background(ColorAccent).Cursor(CursorGrab).Build()).
+						Build()),
+			)
+	})
+	hc, _, _ := newExtTestHeadless(t, root)
+	childID, _ := hc.win.pipeline.tree.lookupByID("child")
+	childBg := func() ResolvedColor {
+		n := hc.win.pipeline.tree.arena.resolve(childID)
+		rs, _ := n.effectiveResolvedStyle()
+		return rs.bg
+	}
+	wantSurface := ColorSurface.Resolve(hc.app.Theme())
+	wantAccent := ColorAccent.Resolve(hc.app.Theme())
+
+	if got := childBg(); got != wantSurface {
+		t.Fatalf("initial child bg = %+v, want surface %+v", got, wantSurface)
+	}
+
+	// 1. External drag hover over static InteractionScope propagates flagHasDragOver to InheritInteractionState child.
+	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+		t.Fatalf("DragExternalAt op = %v, want DropCopy", DropOperation(op))
+	}
+	hc.Frame()
+	if got := childBg(); got != wantAccent {
+		t.Fatalf("dragOver child bg = %+v, want accent %+v", got, wantAccent)
+	}
+	childNode := hc.win.pipeline.tree.arena.resolve(childID)
+	if cur, hasCur, _ := foldNodeCursorOnly(childNode, false, false, flagHasDragOver, false); !hasCur || cur != CursorGrab {
+		t.Fatalf("dragOver inherited cursor = (%v, %v), want (CursorGrab, true)", cur, hasCur)
+	}
+
+	// 2. LeaveExternalDrag clears flagHasDragOver and propagates inhInteraction to restore base style.
+	hc.LeaveExternalDrag()
+	hc.Frame()
+	if got := childBg(); got != wantSurface {
+		t.Fatalf("after Leave child bg = %+v, want surface %+v", got, wantSurface)
+	}
+
+	// 3. Disabled InteractionScope strips flagHasDragOver even if set directly via helper.
+	scopeID, _ := hc.win.pipeline.tree.lookupByID("scope")
+	scopeNode := hc.win.pipeline.tree.arena.resolve(scopeID)
+	scopeNode.flags |= flagHasDragOver
+	if got := nodeScopeInteractionFlags(scopeNode, 0, true, false); got&flagHasDragOver != 0 {
+		t.Fatalf("disabled nodeScopeInteractionFlags kept flagHasDragOver: %#x", got)
+	}
+	scopeNode.flags &^= flagHasDragOver
+	disabled.Set(true)
+	hc.Frame()
+	if got := childBg(); got != wantSurface {
+		t.Fatalf("disabled scope child bg = %+v, want surface %+v", got, wantSurface)
 	}
 }

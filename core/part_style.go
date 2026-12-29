@@ -349,25 +349,16 @@ func (b *componentStylesLayerBuf) slice() []*ComponentStyles {
 }
 
 func unwrapNoopSingleSlot(child Element) Element {
-	if isEmptyElement(child) {
-		return emptySlotSingleton
-	}
-	resolved, hasContent, err := unwrapSingleSlot(child)
-	if err != nil {
-		return &singleSlotGuard{child: child}
-	}
-	if !hasContent {
-		return emptySlotSingleton
-	}
-	return resolved
+	el, _ := SingleSlot(child)
+	return el
 }
 
 func isEmptySingleSlot(child Element) bool {
 	if isEmptyElement(child) {
 		return true
 	}
-	_, hasContent, err := unwrapSingleSlot(child)
-	return err == nil && !hasContent
+	info := inspectSingleSlot(child)
+	return info.err == nil && !info.hasContent
 }
 
 // WithControlSize overrides the active ControlSize for descendants of child without creating a RenderNode.

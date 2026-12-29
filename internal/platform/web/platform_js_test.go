@@ -2596,3 +2596,206 @@ func TestWebFileDialogDoneOnce(t *testing.T) {
 		t.Fatalf("savedBytes = %q, want %q", string(savedBytes), "saved-once")
 	}
 }
+
+func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
+	t.Run("with_ax_and_ime", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+
+		var wireOrder []string
+		prevPatch := mh.obj.Get("axApplyPatch")
+		prevTI := mh.obj.Get("setTextInput")
+		wrapPatch := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			if args[0].Get("fullReset").Bool() {
+				wireOrder = append(wireOrder, "axApplyPatch:fullReset=true")
+			} else {
+				wireOrder = append(wireOrder, "axApplyPatch:fullReset=false")
+			}
+			return prevPatch.Invoke(args[0])
+		})
+		defer wrapPatch.Release()
+		wrapTI := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			if args[0].Get("active").Bool() {
+				wireOrder = append(wireOrder, "setTextInput:active=true")
+			} else {
+				wireOrder = append(wireOrder, "setTextInput:active=false")
+			}
+			return prevTI.Invoke(args[0])
+		})
+		defer wrapTI.Release()
+		mh.obj.Set("axApplyPatch", wrapPatch)
+		mh.obj.Set("setTextInput", wrapTI)
+
+		p := newWithHost(mh.obj)
+		h := &axTestHandler{allowText: true}
+		var genBefore, genAfterSuspend, genAfterVis, genAfterResume, genAfterFocus uint64
+		var nodeID uint32
+		var linkBefore, linkAfterVis uint64
+		var resumeWireOrder []string
+		var resumeTI map[string]any
+		var preeditsOnSuspend, preeditsAfterSuspend int
+
+		if err := p.Run(func() {
+			w, err := p.NewWindow(platform.WindowOptions{Title: "BFCache"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ww := w.(*Window)
+			mh.sendBytes(EncodeAXActivate(true))
+			p.Post(func() {
+				w.SetAccessibility(&platform.AXNode{
+					ID:   "root",
+					Role: "window",
+					Children: []*platform.AXNode{
+						{ID: "tf", Role: "textfield", Value: "hi", Focused: true, Actions: []string{"set_value"}},
+					},
+				})
+				nodeID = ww.ax.bySemanticID["tf"].id
+				w.SetTextInput(&platform.TextInput{ID: "tf", X: 10, Y: 20, W: 120, H: 28, CaretX: 14, CaretY: 22, CaretH: 18})
+				genBefore = ww.text.sessionGen
+				linkBefore = ww.ax.textBridgeLinkSeq
+				ww.text.composing = true
+				ww.text.preedit = "n"
+
+				mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+				p.Post(func() {
+					genAfterSuspend = ww.text.sessionGen
+					preeditsOnSuspend = len(h.preedits)
+					mh.sendBytes(EncodeVisibility(true))
+					p.Post(func() {
+						genAfterVis = ww.text.sessionGen
+						linkAfterVis = uint64(mh.axPatches[len(mh.axPatches)-1].Get("textBridgeLinkSeq").Float())
+						orderBefore := len(wireOrder)
+						mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+						p.Post(func() {
+							genAfterResume = ww.text.sessionGen
+							resumeWireOrder = append([]string(nil), wireOrder[orderBefore:]...)
+							resumeTI = mh.textInputs[len(mh.textInputs)-1]
+							mh.sendBytes(EncodeFocus(true))
+							p.Post(func() {
+								genAfterFocus = ww.text.sessionGen
+								preeditsAfterSuspend = len(h.preedits) - preeditsOnSuspend
+								w.Close()
+								p.Quit()
+							})
+						})
+					})
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if nodeID == 0 {
+			t.Fatal("expected non-zero AX nodeID for tf")
+		}
+		if genAfterSuspend != genBefore+1 || genAfterVis != genBefore+2 || genAfterResume != genBefore+2 || genAfterFocus != genBefore+2 {
+			t.Fatalf("sessionGen progression mismatch: before=%d suspend=%d vis=%d resume=%d focus=%d",
+				genBefore, genAfterSuspend, genAfterVis, genAfterResume, genAfterFocus)
+		}
+		if len(resumeWireOrder) != 2 || resumeWireOrder[0] != "axApplyPatch:fullReset=true" || resumeWireOrder[1] != "setTextInput:active=true" {
+			t.Fatalf("resume wire order = %v, want [axApplyPatch:fullReset=true setTextInput:active=true]", resumeWireOrder)
+		}
+		if !resumeTI["active"].(bool) ||
+			resumeTI["sessionGen"].(uint64) != genBefore+2 ||
+			resumeTI["textBridgeNodeID"].(uint32) != nodeID ||
+			resumeTI["textBridgeLinkSeq"].(uint64) != linkAfterVis ||
+			linkAfterVis <= linkBefore {
+			t.Fatalf("repushed setTextInput mismatch: %+v (want nodeID=%d linkSeq=%d > %d)", resumeTI, nodeID, linkAfterVis, linkBefore)
+		}
+		if preeditsOnSuspend != 1 || preeditsAfterSuspend != 0 {
+			t.Fatalf("preedit clears mismatch: onSuspend=%d afterSuspend=%d (want 1, 0)", preeditsOnSuspend, preeditsAfterSuspend)
+		}
+	})
+
+	t.Run("without_ax_still_repush_ime", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+		p := newWithHost(mh.obj)
+		h := &recordingHandler{}
+		var genBefore uint64
+		var resumeTI map[string]any
+		var tiCountBeforeResume, tiCountAfterResume int
+
+		if err := p.Run(func() {
+			w, err := p.NewWindow(platform.WindowOptions{Title: "BFCacheNoAX"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ww := w.(*Window)
+			w.SetTextInput(&platform.TextInput{ID: "tf", X: 4, Y: 6, W: 80, H: 20})
+			genBefore = ww.text.sessionGen
+			mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+			mh.sendBytes(EncodeVisibility(true))
+			p.Post(func() {
+				tiCountBeforeResume = len(mh.textInputs)
+				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+				p.Post(func() {
+					tiCountAfterResume = len(mh.textInputs)
+					resumeTI = mh.textInputs[len(mh.textInputs)-1]
+					w.Close()
+					p.Quit()
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(mh.axPatches) != 0 || len(h.preedits) != 0 {
+			t.Fatalf("unexpected axPatches=%d preedits=%d", len(mh.axPatches), len(h.preedits))
+		}
+		if tiCountAfterResume != tiCountBeforeResume+1 || !resumeTI["active"].(bool) || resumeTI["sessionGen"].(uint64) != genBefore+2 {
+			t.Fatalf("expected single repush setTextInput(gen=%d), count %d->%d snap=%+v",
+				genBefore+2, tiCountBeforeResume, tiCountAfterResume, resumeTI)
+		}
+	})
+
+	t.Run("secure_and_off_no_repush", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			secure    bool
+			unfocused bool
+		}{
+			{name: "off", secure: false},
+			{name: "secure", secure: true},
+			{name: "unfocused", unfocused: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mh := newMockHost(map[string]any{
+					"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+					"focused": !tc.unfocused, "docVisible": true,
+				})
+				defer mh.release()
+				p := newWithHost(mh.obj)
+				if err := p.Run(func() {
+					w, err := p.NewWindow(platform.WindowOptions{Title: tc.name}, &recordingHandler{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.secure {
+						w.SetTextInput(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 50, H: 20, Secure: true})
+					} else if tc.unfocused {
+						w.SetTextInput(&platform.TextInput{ID: "tf", X: 1, Y: 2, W: 50, H: 20})
+					}
+					mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+					mh.sendBytes(EncodeVisibility(true))
+					mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+					p.Post(func() {
+						w.Close()
+						p.Quit()
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if len(mh.textInputs) != 0 {
+					t.Fatalf("%s unexpectedly emitted setTextInput: %+v", tc.name, mh.textInputs)
+				}
+			})
+		}
+	})
+}

@@ -592,7 +592,6 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				c.ranges = append(c.ranges, cmdRange{kind: scene.CmdShadows, pass: t.pass, start: uint32(start), end: uint32(len(c.shadowData))})
 			}
 		case scene.CmdImages:
-			start := len(c.imageData)
 			for i := cmd.Start; i < cmd.End; i++ {
 				img := &sc.Images[i]
 				if img.Filter > scene.FilterNearest {
@@ -601,31 +600,9 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				if img.Extent().Empty() || !(img.Opacity > 0) {
 					continue
 				}
-				e, err := c.image(img)
-				if err != nil {
+				if err := c.buildImageCmd(&t, img, width, height); err != nil {
 					return false, err
 				}
-				if e == nil {
-					continue
-				}
-				inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeImageInstance(img, t.dx, t.dy, e, disableBatching)
-				if !ok {
-					continue
-				}
-				clipIndex, shown := c.clipForBatch(&t, clipBoxForMask, extraSlack, barrier, width, height)
-				if !shown {
-					continue
-				}
-				inst.params[1] = clipIndex
-				idx := uint32(len(c.imageData))
-				c.imageData = append(c.imageData, inst)
-				c.imageRefs = append(c.imageRefs, imageRef{entry: e, filter: img.Filter})
-				if !disableBatching {
-					c.batch.addItem(t.pass, batchImage, uint8(img.Filter), t.physScissor, uint64(e.texture), idx, idx+1, [4]float64{batchBox.x0, batchBox.y0, batchBox.x1, batchBox.y1}, extraSlack, barrier)
-				}
-			}
-			if disableBatching {
-				c.ranges = append(c.ranges, cmdRange{kind: scene.CmdImages, pass: t.pass, start: uint32(start), end: uint32(len(c.imageData))})
 			}
 		case scene.CmdMasks:
 			start := len(c.maskData)
@@ -850,47 +827,16 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 		return inst, clipBox{x0, y0, x1, y1}, rectBox(rect[0], rect[1], rect[2], rect[3], 1), 0, rBarrier, true
 	}
 
-	m := img.Affine
-	if !scene.ImageAffineSafe(scene.Rect{X: rect[0], Y: rect[1], W: rect[2], H: rect[3]}, m) {
+	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, img.Affine)
+	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
-	}
-	minX, minY := math.Inf(1), math.Inf(1)
-	maxX, maxY := math.Inf(-1), math.Inf(-1)
-	for _, corner := range [4][2]float32{{0, 0}, {b.W, 0}, {0, b.H}, {b.W, b.H}} {
-		px := float64(rect[0]) + float64(m[0])*float64(corner[0]) + float64(m[1])*float64(corner[1])
-		py := float64(rect[1]) + float64(m[2])*float64(corner[0]) + float64(m[3])*float64(corner[1])
-		minX, minY = min(minX, px), min(minY, py)
-		maxX, maxY = max(maxX, px), max(maxY, py)
-	}
-	box := clipBox{minX - 1, minY - 1, maxX + 1, maxY + 1}
-	if boxHasNaN(box) {
-		return inst, batchBox, clipBoxMask, 0, false, false
-	}
-	var aBarrier bool
-	if !boxCoordsSafe(box.x0, box.y0, box.x1, box.y1) ||
-		!boxCoordsSafe(float64(rect[0]), float64(rect[1]), float64(rect[0])+float64(b.W), float64(rect[1])+float64(b.H)) ||
-		math.Abs(float64(m[0])) > maxSafeLinearMatrix || math.Abs(float64(m[1])) > maxSafeLinearMatrix ||
-		math.Abs(float64(m[2])) > maxSafeLinearMatrix || math.Abs(float64(m[3])) > maxSafeLinearMatrix {
-		aBarrier = true
-	} else {
-		maxIn := max(
-			math.Abs(float64(rect[0])), math.Abs(float64(rect[1])),
-			math.Abs(float64(b.W)), math.Abs(float64(b.H)),
-			math.Abs(minX), math.Abs(minY), math.Abs(maxX), math.Abs(maxY), 1,
-		)
-		mNorm := math.Abs(float64(m[0])) + math.Abs(float64(m[1])) + math.Abs(float64(m[2])) + math.Abs(float64(m[3])) + 1
-		extraSlack = 8 * mNorm * ulp32(maxIn)
-		if math.IsNaN(extraSlack) || math.IsInf(extraSlack, 0) || extraSlack > maxSafeExtraSlack {
-			aBarrier = true
-			extraSlack = 0
-		}
 	}
 	inst = imageInstance{
 		rect:    rect,
 		params:  [4]float32{min(img.Opacity, 1), -1, nearestF, 1},
 		srcUV:   srcUV,
 		clampUV: clampUV,
-		xform:   m,
+		xform:   img.Affine,
 	}
 	return inst, box, box, extraSlack, aBarrier, true
 }

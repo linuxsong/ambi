@@ -398,6 +398,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		w.input.wakeIfNeeded(true)
 		return
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r := &w.input
 	r.queue.draining = true
 	completed := false

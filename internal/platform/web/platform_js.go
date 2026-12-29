@@ -691,9 +691,12 @@ func (p *Platform) applyPageLifecycle(msg ControlMessage) {
 		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
 		if msg.DocVisible && prevVisible {
-			if w := p.win; w != nil && !w.closed && w.ax.active {
-				w.ax.stageReset()
-				w.flushAXResetIfPresentable()
+			if w := p.win; w != nil && !w.closed {
+				if w.ax.active {
+					w.ax.stageReset()
+					w.flushAXResetIfPresentable()
+				}
+				w.repushActiveTextInput()
 			}
 		}
 	case LifecycleUnload:

@@ -50,10 +50,10 @@ func TestGUIAnnounceHiddenAndKVO(t *testing.T) {
 		workspace := send(class("NSWorkspace"), "sharedWorkspace")
 		actualVO := sendBool(workspace, "isVoiceOverEnabled")
 		if gui.voiceOverEnabled != actualVO {
-			t.Fatalf("cached voiceOverEnabled = %v, NSWorkspace.isVoiceOverEnabled = %v", gui.voiceOverEnabled, actualVO)
+			mainFatalf("cached voiceOverEnabled = %v, NSWorkspace.isVoiceOverEnabled = %v", gui.voiceOverEnabled, actualVO)
 		}
 		if !gui.observingVoiceOver {
-			t.Fatal("VoiceOver KVO observer not registered on app startup")
+			mainFail("VoiceOver KVO observer not registered on app startup")
 		}
 
 		// Invert cached state before triggering KVO notifications to prove the
@@ -62,7 +62,7 @@ func TestGUIAnnounceHiddenAndKVO(t *testing.T) {
 		send(workspace, "willChangeValueForKey:", nsString(voiceOverKeyPath))
 		send(workspace, "didChangeValueForKey:", nsString(voiceOverKeyPath))
 		if gui.voiceOverEnabled != actualVO {
-			t.Fatalf("post-KVO voiceOverEnabled = %v, want %v", gui.voiceOverEnabled, actualVO)
+			mainFatalf("post-KVO voiceOverEnabled = %v, want %v", gui.voiceOverEnabled, actualVO)
 		}
 
 		// Hidden window discards even if voiceOverEnabled is true.
@@ -71,7 +71,7 @@ func TestGUIAnnounceHiddenAndKVO(t *testing.T) {
 		defer func() { gui.voiceOverEnabled = origVO }()
 
 		if res := w.Announce("Hidden", false); res != platform.AnnounceNoListener {
-			t.Fatalf("hidden window Announce = %v, want AnnounceNoListener", res)
+			mainFatalf("hidden window Announce = %v, want AnnounceNoListener", res)
 		}
 	})
 }
@@ -111,16 +111,16 @@ func TestGUIAnnounceVisibleAndSecondWindow(t *testing.T) {
 			_ = send(w1.view, "accessibilityChildren")
 		})
 		if !w1.PublishesAccessibility() {
-			t.Fatal("w1.PublishesAccessibility() = false after accessibilityChildren")
+			mainFail("w1.PublishesAccessibility() = false after accessibilityChildren")
 		}
 		gui.voiceOverEnabled = false
 		allocs := testing.AllocsPerRun(100, func() {
 			if res := w1.Announce("Muted", false); res != platform.AnnounceNoListener {
-				t.Fatalf("VoiceOver-off Announce = %v, want AnnounceNoListener", res)
+				mainFatalf("VoiceOver-off Announce = %v, want AnnounceNoListener", res)
 			}
 		})
 		if allocs != 0 || len(calls) != 0 {
-			t.Fatalf("VoiceOver-off allocs=%v calls=%d, want 0/0", allocs, len(calls))
+			mainFatalf("VoiceOver-off allocs=%v calls=%d, want 0/0", allocs, len(calls))
 		}
 
 		// VoiceOver on: verify real AppKit FFI symbol call succeeds without crashing,
@@ -128,36 +128,36 @@ func TestGUIAnnounceVisibleAndSecondWindow(t *testing.T) {
 		nsAccessibilityPostNotificationWithUserInfo = origPost
 		gui.voiceOverEnabled = true
 		if res := w1.Announce("AppKit smoke", false); res != platform.AnnounceDelivered {
-			t.Fatalf("real w1 Announce = %v, want AnnounceDelivered", res)
+			mainFatalf("real w1 Announce = %v, want AnnounceDelivered", res)
 		}
 
 		nsAccessibilityPostNotificationWithUserInfo = hook
 
 		if res := w1.Announce("First polite", false); res != platform.AnnounceDelivered {
-			t.Fatalf("w1 Announce = %v, want AnnounceDelivered", res)
+			mainFatalf("w1 Announce = %v, want AnnounceDelivered", res)
 		}
 		if res := w2.Announce("Second urgent", true); res != platform.AnnounceDelivered {
-			t.Fatalf("w2 Announce = %v, want AnnounceDelivered", res)
+			mainFatalf("w2 Announce = %v, want AnnounceDelivered", res)
 		}
 		if len(calls) != 2 {
-			t.Fatalf("posted calls = %d, want 2", len(calls))
+			mainFatalf("posted calls = %d, want 2", len(calls))
 		}
 		if calls[0].element != gui.nsApp || calls[0].name != nsAccessibilityAnnouncementRequestedNotification ||
 			calls[0].message != "First polite" || calls[0].priority != nsAccessibilityPriorityMedium {
-			t.Fatalf("first call = %+v", calls[0])
+			mainFatalf("first call = %+v", calls[0])
 		}
 		if calls[1].element != gui.nsApp || calls[1].name != nsAccessibilityAnnouncementRequestedNotification ||
 			calls[1].message != "Second urgent" || calls[1].priority != nsAccessibilityPriorityHigh {
-			t.Fatalf("second call = %+v", calls[1])
+			mainFatalf("second call = %+v", calls[1])
 		}
 
 		// Hide second window -> skipped.
 		w2.Hide()
 		if res := w2.Announce("Hidden w2", false); res != platform.AnnounceNoListener {
-			t.Fatalf("hidden w2 Announce = %v, want AnnounceNoListener", res)
+			mainFatalf("hidden w2 Announce = %v, want AnnounceNoListener", res)
 		}
 		if len(calls) != 2 {
-			t.Fatalf("hidden window posted unexpected call: %+v", calls)
+			mainFatalf("hidden window posted unexpected call: %+v", calls)
 		}
 	})
 
@@ -185,16 +185,16 @@ func TestGUIAnnounceVisibleAndSecondWindow(t *testing.T) {
 
 		onMain(t, func() {
 			if akWin.accessKit == nil {
-				t.Fatal("expected AccessKit window under requireVisibleGUIAccessKit")
+				mainFail("expected AccessKit window under requireVisibleGUIAccessKit")
 			}
 			if akWin.PublishesAccessibility() {
-				t.Fatal("expected PublishesAccessibility() == false before accessibilityChildren query")
+				mainFail("expected PublishesAccessibility() == false before accessibilityChildren query")
 			}
 			withPool(func() {
 				_ = send(akWin.view, "accessibilityChildren")
 			})
 			if !akWin.PublishesAccessibility() {
-				t.Fatal("AccessKit window failed to activate on accessibilityChildren")
+				mainFail("AccessKit window failed to activate on accessibilityChildren")
 			}
 			origVO := gui.voiceOverEnabled
 			gui.voiceOverEnabled = false
@@ -202,11 +202,11 @@ func TestGUIAnnounceVisibleAndSecondWindow(t *testing.T) {
 
 			allocs := testing.AllocsPerRun(100, func() {
 				if res := akWin.Announce("MutedAK", false); res != platform.AnnounceNoListener {
-					t.Fatalf("AccessKit VoiceOver-off Announce = %v, want AnnounceNoListener", res)
+					mainFatalf("AccessKit VoiceOver-off Announce = %v, want AnnounceNoListener", res)
 				}
 			})
 			if allocs != 0 {
-				t.Fatalf("AccessKit VoiceOver-off allocs = %v, want 0", allocs)
+				mainFatalf("AccessKit VoiceOver-off allocs = %v, want 0", allocs)
 			}
 		})
 	})

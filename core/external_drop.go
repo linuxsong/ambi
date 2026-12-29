@@ -205,17 +205,10 @@ func (r *inputRouter) syncDragOverFlag(id NodeID) bool {
 	updateFlag(&n.flags, flagHasDragOver, want)
 	r.win.markCursorDirty()
 	if want {
-		if nodeEligibleForExternalDrop(t, n) && !n.hasStaticStyleOnly() {
-			t.markDirty(n, dirtyStyle)
-			return true
-		}
-		return false
+		needWake := r.markInteractionScopeOrStyleDirty(t, n, true, 0)
+		return needWake || (nodeEligibleForExternalDrop(t, n) && !n.hasStaticStyleOnly())
 	}
-	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasDragOver != 0 {
-		t.markDirty(n, dirtyStyle)
-		return true
-	}
-	return false
+	return r.markInteractionScopeOrStyleDirty(t, n, false, flagHasDragOver)
 }
 
 func (r *inputRouter) externalDragDispatchAborted() bool {

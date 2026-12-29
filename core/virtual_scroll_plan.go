@@ -423,10 +423,7 @@ func isPinnedFocusIdentityValid(vc *virtualScrollCold, entry virtualRowEntry) bo
 	if vc.itemKey == nil {
 		return entry.rowKind == vRowInt
 	}
-	if entry.rowKind == vRowTempIdx {
-		return true
-	}
-	if entry.rowKind != vRowKey {
+	if entry.rowKind != vRowKey && entry.rowKind != vRowTempIdx {
 		return false
 	}
 	return vc.itemKey(entry.index) == entry.rowKey
@@ -755,7 +752,7 @@ func (p *framePipeline) assignRowKeysSteadyWindow(
 				return false
 			}
 			proj.nextDiagSig.duplicateItemKey = true
-			items[i] = virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}
+			items[i] = virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, rowKey: key, oldPos: -1}
 			continue
 		}
 		sc.scratchKeyIdx[key] = i
@@ -774,16 +771,18 @@ func (p *framePipeline) assignRowKeysSteadyWindow(
 func (p *framePipeline) matchExistingTempIdxRow(
 	vc *virtualScrollCold,
 	idx int,
+	key string,
 	matchedOld []bool,
 ) (virtualRowPlanItem, bool) {
 	oldPos := vc.findMountedRowByIndex(idx)
-	if oldPos < 0 || matchedOld[oldPos] || vc.mountedRows[oldPos].rowKind != vRowTempIdx {
-		return virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}, false
+	if oldPos < 0 || matchedOld[oldPos] || vc.mountedRows[oldPos].rowKind != vRowTempIdx || vc.mountedRows[oldPos].rowKey != key {
+		return virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, rowKey: key, oldPos: -1}, false
 	}
 	matchedOld[oldPos] = true
 	return virtualRowPlanItem{
 		index:   idx,
 		rowKind: vRowTempIdx,
+		rowKey:  key,
 		oldPos:  oldPos,
 		oldNode: p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID),
 		oldSub:  vc.mountedRows[oldPos].rowSub,
@@ -803,12 +802,12 @@ func (p *framePipeline) assignRowKeysFull(
 		key := vc.itemKey(idx)
 		if _, dup := sc.scratchKeyIdx[key]; dup {
 			proj.nextDiagSig.duplicateItemKey = true
-			items[i], _ = p.matchExistingTempIdxRow(vc, idx, matchedOld)
+			items[i], _ = p.matchExistingTempIdxRow(vc, idx, key, matchedOld)
 			continue
 		}
 		sc.scratchKeyIdx[key] = i
 		if idx == focusedTempIdx {
-			if item, ok := p.matchExistingTempIdxRow(vc, idx, matchedOld); ok {
+			if item, ok := p.matchExistingTempIdxRow(vc, idx, key, matchedOld); ok {
 				items[i] = item
 				continue
 			}

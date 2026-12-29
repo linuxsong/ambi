@@ -2941,11 +2941,11 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 }
 
 func (p *framePipeline) runOverlayStylePhase(ovNode *RenderNode, ctx inheritedStyleCtx, s *overlayScratch, tx *presentRestartState, forceAll bool) (recovered, needMainRestart bool, err error) {
-	return p.runOverlayStylePhaseInternal(ovNode, nil, ctx, seedMainOnly, s, tx, forceAll)
+	return p.runOverlayStylePhaseInternal(ovNode, nil, ctx, seedMainOnly, s, tx, forceAll, nil)
 }
 
 func (p *framePipeline) runOverlayStylePhaseScoped(ovNode, stopAt *RenderNode, ctx inheritedStyleCtx, seedMode boundarySeedMode, tx *presentRestartState, forceAll bool) error {
-	_, _, err := p.runOverlayStylePhaseInternal(ovNode, stopAt, ctx, seedMode, nil, tx, forceAll)
+	_, _, err := p.runOverlayStylePhaseInternal(ovNode, stopAt, ctx, seedMode, nil, tx, forceAll, nil)
 	return err
 }
 
@@ -2968,7 +2968,7 @@ func (p *framePipeline) consumeFastPathPanic(tx *presentRestartState, ovNode *Re
 	return target, fp.pep, true
 }
 
-func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode, ctx inheritedStyleCtx, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState, forceAll bool) (recovered, needMainRestart bool, err error) {
+func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode, ctx inheritedStyleCtx, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState, forceAll bool, outCapCtx *faultModalCaptureCtx) (recovered, needMainRestart bool, err error) {
 	if ovNode == nil {
 		return false, false, nil
 	}
@@ -3004,9 +3004,11 @@ func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode,
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, stopAt, curErr)
 			if bn == nil {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return recovered, false, routedErr
 			}
 			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return recovered, false, p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++

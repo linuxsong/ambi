@@ -60,7 +60,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 				curErr = fbErr
 				continue
 			}
-			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMainOnly, tx); styleErr != nil {
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMainOnly, tx, nil); styleErr != nil {
 				panic(styleErr)
 			}
 			root = p.tree.rootNode()
@@ -120,7 +120,7 @@ func (p *framePipeline) computeSubtreeLayoutSafe(fbLID layout.NodeID, targetRect
 	return nil, nil
 }
 
-func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, seedMode boundarySeedMode, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
+func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, seedMode boundarySeedMode, tx *presentRestartState, outCapCtx *faultModalCaptureCtx) (fbLID layout.NodeID, didReset bool, err error) {
 	prevScale := p.layoutScale
 	p.layoutScale = normalizeScale(scale)
 	defer func() {
@@ -144,12 +144,17 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
 		var capCtx faultModalCaptureCtx
+		if ov := enclosingOverlay(bn); ov != nil {
+			capCtx = overlayFaultCaptureCtx(nil, ov)
+		}
 		for {
 			innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
 			if innerBN == nil {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return invalidLayoutID, didReset, routedErr
 			}
 			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
@@ -159,10 +164,10 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				continue
 			}
 			if ov := enclosingOverlay(bn); ov != nil {
-				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+				if _, _, styleErr := p.runOverlayStylePhaseInternal(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, nil, tx, false, outCapCtx); styleErr != nil {
 					return invalidLayoutID, didReset, styleErr
 				}
-			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMode, tx); styleErr != nil {
+			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMode, tx, outCapCtx); styleErr != nil {
 				return invalidLayoutID, didReset, styleErr
 			}
 			break

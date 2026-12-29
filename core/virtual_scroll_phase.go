@@ -736,10 +736,10 @@ func (p *framePipeline) planSingleContainerPhaseA(
 	tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.PhaseA")
 	completed := false
 	defer func() {
+		p.releasePhaseAROVRC()
 		if entered {
 			tok.leave(completed)
 		}
-		p.releasePhaseAROVRC()
 		if r := recover(); r != nil {
 			caught = r
 		}

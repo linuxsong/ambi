@@ -850,6 +850,7 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 
 func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, height, scale float32, tx *presentRestartState) (restarted bool) {
 	p.checkWritablePhase("runPaintPhase")
+	tx.takePaintCascadeCap()
 	if root == nil {
 		return false
 	}
@@ -885,6 +886,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	defer func() {
 		r := recover()
+		tx.takePaintCascadeCap()
 		p.pendingCheckPanic = nil
 		if !swapped {
 			p.render.visualStale = true
@@ -1201,7 +1203,9 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	p.frameRecoveryRounds++
 	capCtx := tx.takePaintCascadeCap()
 	if fbErr := p.runFallbackInPaintTxCascade(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx, &capCtx); fbErr != nil {
-		tx.setPaintCascadeCap(capCtx)
+		if !isOverlayTopologyRestart(fbErr) {
+			tx.setPaintCascadeCap(capCtx)
+		}
 		panic(fbErr)
 	}
 }
@@ -1374,7 +1378,7 @@ func (p *framePipeline) runFallbackInPaintTxCascade(
 	}
 	ov := enclosingOverlay(n)
 	if !inVirtualRow {
-		if styleErr := p.runFallbackStyleScoped(ov, n, appTheme, dir, seedMode, tx); styleErr != nil {
+		if styleErr := p.runFallbackStyleScoped(ov, n, appTheme, dir, seedMode, tx, capCtx); styleErr != nil {
 			return styleErr
 		}
 	}
@@ -1403,7 +1407,7 @@ func (p *framePipeline) runFallbackInPaintTxCascade(
 	if isWindowVisualRoot {
 		targetRect = viewport
 	}
-	fbLID, didReset, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale, seedMode, tx)
+	fbLID, didReset, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale, seedMode, tx, capCtx)
 	if layoutErr != nil {
 		return layoutErr
 	}
@@ -1433,11 +1437,7 @@ func (p *framePipeline) runFallbackInPaintTxCascade(
 		p.resolveEditableInSubtree(n, scale)
 		if fbLID != invalidLayoutID && !viewport.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, viewport, scale, false, Rect{}, tx); fbErr != nil {
-				if errors.Is(fbErr, errOverlayTopologyRestart) {
-					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
-					p.render.visualStale = true
-					committed = true
-				}
+				p.finishFallbackPaintSubtreeErr(tx, capCtx, n, fbErr, &committed)
 				return fbErr
 			}
 		}
@@ -1452,11 +1452,7 @@ func (p *framePipeline) runFallbackInPaintTxCascade(
 		p.resolveEditableInSubtree(n, scale)
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, fbClip, scale, true, targetRect, tx); fbErr != nil {
-				if errors.Is(fbErr, errOverlayTopologyRestart) {
-					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
-					p.render.visualStale = true
-					committed = true
-				}
+				p.finishFallbackPaintSubtreeErr(tx, capCtx, n, fbErr, &committed)
 				return fbErr
 			}
 		}
@@ -1499,6 +1495,22 @@ func clearWindowRootFallbackDirty(n *RenderNode) {
 	}
 }
 
+func (p *framePipeline) finishFallbackPaintSubtreeErr(
+	tx *presentRestartState,
+	capCtx *faultModalCaptureCtx,
+	n *RenderNode,
+	fbErr error,
+	committed *bool,
+) {
+	if errors.Is(fbErr, errOverlayTopologyRestart) {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		p.render.visualStale = true
+		*committed = true
+		return
+	}
+	mergeFaultCaptureCtx(capCtx, tx.takePaintCascadeCap())
+}
+
 func (p *framePipeline) runFallbackStyleScoped(
 	ov *RenderNode,
 	n *RenderNode,
@@ -1506,11 +1518,13 @@ func (p *framePipeline) runFallbackStyleScoped(
 	dir LayoutDirection,
 	seedMode boundarySeedMode,
 	tx *presentRestartState,
+	outCapCtx *faultModalCaptureCtx,
 ) error {
 	if ov != nil {
-		return p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false)
+		_, _, err := p.runOverlayStylePhaseInternal(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, nil, tx, false, outCapCtx)
+		return err
 	}
-	return p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx)
+	return p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx, outCapCtx)
 }
 
 func shadowMaskExtentRect(bounds Rect, sh BoxShadow, scale float32) (Rect, bool) {

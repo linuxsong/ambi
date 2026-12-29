@@ -778,6 +778,26 @@ func mergeCapCtxPurgedIntoMeta(capCtx faultModalCaptureCtx, dst *purgedFaultMeta
 	}
 }
 
+func mergeFaultCaptureCtx(dst *faultModalCaptureCtx, src faultModalCaptureCtx) {
+	if dst == nil {
+		return
+	}
+	if src.failingOverlay != nil && (dst.failingOverlay == nil || dst.failingOverlay == src.failingOverlay) {
+		dst.failingOverlay = src.failingOverlay
+		dst.failingPrivate = dst.failingPrivate || src.failingPrivate
+	}
+	if len(src.purgedRefs) == 0 && len(src.purgedNodeIDs) == 0 && len(src.deadBoundaryIDs) == 0 && len(src.deadOverlayIDs) == 0 {
+		return
+	}
+	var meta purgedFaultMeta
+	mergeCapCtxPurgedIntoMeta(*dst, &meta)
+	mergeCapCtxPurgedIntoMeta(src, &meta)
+	dst.purgedRefs = meta.refs
+	dst.purgedNodeIDs = meta.nodeIDs
+	dst.deadBoundaryIDs = meta.deadBoundaryIDs
+	dst.deadOverlayIDs = meta.deadOverlayIDs
+}
+
 func recordPurgedHostEntries(
 	refs []*Ref,
 	nodeIDs []NodeID,

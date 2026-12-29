@@ -1710,8 +1710,12 @@ func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivo
 	}
 }
 
+func inSameScrollLayerUntil(cur, stop *RenderNode) bool {
+	return cur != nil && cur != stop && !cur.isOverlayHost()
+}
+
 func hasSkippedVirtualAncestor(start, stop *RenderNode, skipped map[NodeID]struct{}) bool {
-	for cur := start; cur != nil && cur != stop && !cur.isOverlayHost(); cur = cur.parentPtr {
+	for cur := start; inSameScrollLayerUntil(cur, stop); cur = cur.parentPtr {
 		if cur.kind == kindVirtualScroll {
 			if _, ok := skipped[cur.id]; ok {
 				return true
@@ -1768,13 +1772,49 @@ func (p *framePipeline) scrollCmdHasDirtyVirtualAncestor(cmd scrollCommand, domN
 	return false
 }
 
-func appendScrollableAncestors(dst []NodeID, start *RenderNode) []NodeID {
-	for cur := start; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+func appendScrollableAncestorsUntil(dst []NodeID, start, stop *RenderNode) []NodeID {
+	for cur := start; inSameScrollLayerUntil(cur, stop); cur = cur.parentPtr {
 		if cur.flags&flagScrollable != 0 {
 			dst = appendUniqueNodeID(dst, cur.id)
 		}
 	}
 	return dst
+}
+
+func hasScrollableAncestorIn(start, stop *RenderNode, ids []NodeID) bool {
+	for cur := start; inSameScrollLayerUntil(cur, stop); cur = cur.parentPtr {
+		if cur.flags&flagScrollable != 0 && slices.Contains(ids, cur.id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) appendGeometricCmdScrollDeps(dst []NodeID, cmd scrollCommand, domNode *RenderNode) []NodeID {
+	if isIntoViewCmdKind(cmd.kind) {
+		return appendScrollableAncestorsUntil(dst, domNode.parentPtr, nil)
+	}
+	dst = appendUniqueNodeID(dst, domNode.id)
+	rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
+	if targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget); same {
+		dst = appendScrollableAncestorsUntil(dst, targetGeom.parentPtr, domNode)
+	}
+	return dst
+}
+
+func (p *framePipeline) geometricCmdIntersectsDeferred(cmd scrollCommand, domNode *RenderNode, deferredCtrls []NodeID) bool {
+	if len(deferredCtrls) == 0 {
+		return false
+	}
+	if isIntoViewCmdKind(cmd.kind) {
+		return hasScrollableAncestorIn(domNode.parentPtr, nil, deferredCtrls)
+	}
+	if slices.Contains(deferredCtrls, domNode.id) {
+		return true
+	}
+	rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
+	targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget)
+	return same && hasScrollableAncestorIn(targetGeom.parentPtr, domNode, deferredCtrls)
 }
 
 func (p *framePipeline) collectDeferredScrollCtrlNodes(
@@ -1783,49 +1823,37 @@ func (p *framePipeline) collectDeferredScrollCtrlNodes(
 	domainOverlayID NodeID,
 	dst []NodeID,
 ) []NodeID {
-	for i := range st.scrollBatch.cmds {
-		if st.scrollBatch.consumed[i] {
-			continue
+	for {
+		prevLen := len(dst)
+		for i := range st.scrollBatch.cmds {
+			if st.scrollBatch.consumed[i] {
+				continue
+			}
+			cmd := st.scrollBatch.cmds[i]
+			if !isIntoViewCmdKind(cmd.kind) && cmd.kind != scrollCmdToNode {
+				continue
+			}
+			domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
+			if !found || domID != domainOverlayID || domNode == nil {
+				continue
+			}
+			if p.scrollCmdHasDirtyVirtualAncestor(cmd, domNode) || p.geometricCmdIntersectsDeferred(cmd, domNode, dst) {
+				dst = p.appendGeometricCmdScrollDeps(dst, cmd, domNode)
+			}
 		}
-		cmd := st.scrollBatch.cmds[i]
-		if !isIntoViewCmdKind(cmd.kind) && cmd.kind != scrollCmdToNode {
-			continue
-		}
-		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
-		if !found || domID != domainOverlayID || domNode == nil {
-			continue
-		}
-		if !p.scrollCmdHasDirtyVirtualAncestor(cmd, domNode) {
-			continue
-		}
-		if cmd.kind == scrollCmdToNode {
-			dst = appendUniqueNodeID(dst, domNode.id)
-			continue
-		}
-		dst = appendScrollableAncestors(dst, domNode.parentPtr)
-	}
-	return dst
-}
-
-func (p *framePipeline) hasDeferredScrollAncestor(start *RenderNode, deferredCtrls []NodeID) bool {
-	if len(deferredCtrls) == 0 {
-		return false
-	}
-	for cur := start; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-		if cur.flags&flagScrollable != 0 && slices.Contains(deferredCtrls, cur.id) {
-			return true
+		if len(dst) == prevLen {
+			return dst
 		}
 	}
-	return false
 }
 
 func (p *framePipeline) shouldDeferScrollCmd(cmd scrollCommand, domNode *RenderNode, deferredCtrls []NodeID) bool {
 	if cmd.kind == scrollCmdFlash {
 		return false
 	}
-	if isIntoViewCmdKind(cmd.kind) {
+	if isIntoViewCmdKind(cmd.kind) || cmd.kind == scrollCmdToNode {
 		return p.scrollCmdHasDirtyVirtualAncestor(cmd, domNode) ||
-			p.hasDeferredScrollAncestor(domNode.parentPtr, deferredCtrls)
+			p.geometricCmdIntersectsDeferred(cmd, domNode, deferredCtrls)
 	}
 	return slices.Contains(deferredCtrls, domNode.id)
 }

@@ -46,12 +46,12 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx, nil); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState, outCapCtx *faultModalCaptureCtx) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -67,9 +67,11 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, stopAt, curErr)
 			if bn == nil {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return routedErr
 			}
 			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				mergeFaultCaptureCtx(outCapCtx, capCtx)
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++

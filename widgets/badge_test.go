@@ -1,0 +1,284 @@
+package widgets_test
+
+import (
+	"fmt"
+	"math"
+	"testing"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
+)
+
+type mountTrackerComp struct {
+	mounts   *int
+	unmounts *int
+}
+
+func (c *mountTrackerComp) OnMount(*core.Cx) { *c.mounts++ }
+func (c *mountTrackerComp) OnUnmount()       { *c.unmounts++ }
+func (c *mountTrackerComp) Build(*core.Cx) core.Element {
+	return core.Div().ID("target-box").Style(core.NewStyle().Width(40).Height(40).Background(core.ColorSurface).Build())
+}
+
+func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
+	t.Parallel()
+
+	// BadgeCount always returns a non-nil builder; visibility is decided at Element().
+	if b := widgets.BadgeCount(0); b == nil {
+		t.Fatal("BadgeCount(0) must return non-nil builder")
+	} else if b.Element() != nil {
+		t.Fatal("BadgeCount(0).Element() without ShowZero must return nil")
+	}
+	if b := widgets.BadgeCount(-5).ShowZero(true); b.Element() != nil {
+		t.Fatal("BadgeCount(-5).ShowZero(true).Element() must return nil")
+	}
+	if widgets.BadgeCount(0).ShowZero(true).Element() == nil {
+		t.Fatal("BadgeCount(0).ShowZero(true).Element() must be non-nil")
+	}
+	if widgets.Badged(nil, widgets.Badge()).Element() != nil {
+		t.Fatal("Badged(nil, ...) must return nil Element")
+	}
+
+	t.Run("standalone_tones_counts_semantics_never_role_status", func(t *testing.T) {
+		t.Parallel()
+		overflowStrings := widgets.NewStrings(widgets.Strings{
+			CountOverflow: func(limit int) string { return fmt.Sprintf(">%d", limit) },
+		})
+		emptyOverflowStrings := widgets.NewStrings(widgets.Strings{
+			CountOverflow: func(int) string { return "" },
+		})
+		bRef := core.NewRef()
+		gk := core.NewGlobalKey()
+
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.Badge().ID("dot-anon").Tone(widgets.BadgeDanger).Element(),
+				widgets.Badge().ID("dot-named").Tone(widgets.BadgeAccent).Label("Unread").Element(),
+				widgets.Badge().ID("dot-empty-lbl").Tone(widgets.BadgeTone(99)).Label("").Element(),
+				widgets.BadgeCount(0).ID("cnt-zero").ShowZero(true).Tone(widgets.BadgeSuccess).Element(),
+				widgets.BadgeCount(120).ID("cnt-default-max").Max(0).Tone(widgets.BadgeWarning).Element(),
+				widgets.WithStrings(overflowStrings, widgets.BadgeCount(150).ID("cnt-custom-overflow").Max(99).Tone(widgets.BadgeNeutral).Element()),
+				widgets.WithStrings(emptyOverflowStrings, widgets.BadgeCount(150).ID("cnt-empty-overflow").Max(50).Element()),
+				widgets.BadgeText("New").Element(), // anonymous with text -> spliced RoleText
+				widgets.BadgeText("Pro").ID("txt-id").Ref(bRef).Private().ScopeID("bs").Key("bk").GlobalKey(gk).
+					Paint(core.PaintBindings{}).Style(core.NewStyle().Opacity(0.95).Build()).Element(),
+				widgets.BadgeText("").ID("txt-empty").Element(),
+				widgets.BadgeText("Hidden").ID("txt-suppressed").Label("").Element(),
+			),
+			dev.WithSize(240, 320),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		st := h.SemanticTree()
+		// Never default to RoleStatus across the entire tree.
+		for node := range st.Root().Descendants() {
+			if node.Role() == core.RoleStatus {
+				t.Fatalf("Badge must never default to RoleStatus, found on %q (%q)", node.ID(), node.Label())
+			}
+		}
+
+		if _, ok := st.Find("dot-anon"); ok {
+			t.Fatal("anonymous dot badge must be hidden from SemanticTree")
+		}
+		if _, ok := st.Find("dot-empty-lbl"); ok {
+			t.Fatal("empty-label dot badge must be hidden from SemanticTree")
+		}
+		if _, ok := st.Find("txt-empty"); ok {
+			t.Fatal("empty BadgeText without Label must be hidden")
+		}
+		if _, ok := st.Find("txt-suppressed"); ok {
+			t.Fatal(`BadgeText with Label("") must be hidden`)
+		}
+
+		dotNamed, ok := st.Find("dot-named")
+		if !ok || dotNamed.Role() != core.RoleText || dotNamed.Label() != "Unread" || dotNamed.ChildCount() != 0 {
+			t.Fatalf("dot-named mismatch: ok=%v role=%q label=%q children=%d", ok, dotNamed.Role(), dotNamed.Label(), dotNamed.ChildCount())
+		}
+		cntZero, ok := st.Find("cnt-zero")
+		if !ok || cntZero.Role() != core.RoleText || cntZero.Label() != "0" {
+			t.Fatalf("cnt-zero mismatch: ok=%v role=%q label=%q", ok, cntZero.Role(), cntZero.Label())
+		}
+		cntDef, ok := st.Find("cnt-default-max")
+		if !ok || cntDef.Label() != "99+" {
+			t.Fatalf("cnt-default-max label = %q (ok=%v), want 99+", cntDef.Label(), ok)
+		}
+		cntCustom, ok := st.Find("cnt-custom-overflow")
+		if !ok || cntCustom.Label() != ">99" {
+			t.Fatalf("cnt-custom-overflow label = %q (ok=%v), want >99", cntCustom.Label(), ok)
+		}
+		cntEmptyOv, ok := st.Find("cnt-empty-overflow")
+		if !ok || cntEmptyOv.Label() != "50+" {
+			t.Fatalf("cnt-empty-overflow fallback label = %q (ok=%v), want 50+", cntEmptyOv.Label(), ok)
+		}
+		txtID, ok := st.Find("bs/txt-id")
+		if !ok || txtID.Role() != core.RoleText || txtID.Label() != "Pro" || !txtID.Private() {
+			t.Fatalf("txt-id mismatch: ok=%v role=%q label=%q priv=%v", ok, txtID.Role(), txtID.Label(), txtID.Private())
+		}
+		if !bRef.NodeID().Valid() {
+			t.Fatal("bRef must bind to badge root")
+		}
+
+		// Anonymous BadgeText("New") splices to a single RoleText("New").
+		foundAnonNew := false
+		for node := range st.Root().Descendants() {
+			if node.ID() == "" && node.Role() == core.RoleText && node.Label() == "New" {
+				foundAnonNew = true
+			}
+		}
+		if !foundAnonNew {
+			t.Fatal(`anonymous BadgeText("New") must splice to single RoleText("New")`)
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("badged_align_self_four_corners_rtl_offset_no_unmount_click_passthrough_and_d4475", func(t *testing.T) {
+		t.Parallel()
+		count := core.NewState(5)
+		placement := core.NewState(widgets.BadgeTopEnd)
+		dx := core.NewState(float32(0))
+		dy := core.NewState(float32(0))
+		namedBadge := core.NewState(false)
+		dir := core.NewState(core.LayoutDirectionLeftToRight)
+		mounts, unmounts, clicks := 0, 0, 0
+		bdRef := core.NewRef()
+		bdGK := core.NewGlobalKey()
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				badge := widgets.BadgeCount(count.Get(cx)).ID("attached-badge")
+				if namedBadge.Get(cx) {
+					badge.Label("5 unread")
+				}
+				target := core.Div(
+					core.Mount(func(*core.InitContext) *mountTrackerComp {
+						return &mountTrackerComp{mounts: &mounts, unmounts: &unmounts}
+					}),
+				).ID("click-target").OnClick(func(*core.Cx) { clicks++ })
+
+				return core.Column(
+					widgets.Badged(target, badge).
+						ID("badged-wrap").
+						Placement(placement.Get(cx)).
+						Offset(dx.Get(cx), dy.Get(cx)).
+						Ref(bdRef).Private().ScopeID("bd").Key("bdk").GlobalKey(bdGK).
+						Paint(core.PaintBindings{}).Style(core.NewStyle().Margin(20).Build()).
+						Element(),
+					widgets.Badged(core.Div().Style(core.NewStyle().Width(20).Height(20).Build()), nil).
+						Placement(widgets.BadgePlacement(99)).Offset(float32(math.NaN()), float32(math.Inf(1))).Element(),
+				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(200).Build())
+			}),
+			dev.WithSize(240, 200),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		// AlignSelf(Start) keeps Badged wrapper tight around 40x40 target inside 240 px Column.
+		wrapInfo, err := dev.InspectPath(h, "bd/badged-wrap")
+		if err != nil {
+			t.Fatalf("InspectPath(bd/badged-wrap): %v", err)
+		}
+		if wrapInfo.Bounds.Width != 40 || wrapInfo.Bounds.Height != 40 {
+			t.Fatalf("Badged wrapper bounds = %+v, want 40x40 (AlignSelf Start)", wrapInfo.Bounds)
+		}
+		if !bdRef.NodeID().Valid() {
+			t.Fatal("bdRef must bind to Badged wrapper root")
+		}
+
+		// D4475 #3: unnamed attached badge is hidden from SemanticTree.
+		if _, ok := h.SemanticTree().Find("bd/attached-badge"); ok {
+			t.Fatal("unnamed attached badge must be hidden from SemanticTree (D4475 #3)")
+		}
+
+		// Clicking directly on the attached badge passes through IgnorePointer to target OnClick.
+		badgeInfo, err := dev.InspectPath(h, "bd/attached-badge")
+		if err != nil {
+			t.Fatalf("InspectPath(bd/attached-badge): %v", err)
+		}
+		// Pick a point inside both badge and target overlap region (top-end corner of target).
+		overlapPt := core.Point{
+			X: wrapInfo.Bounds.X + wrapInfo.Bounds.Width - 2,
+			Y: wrapInfo.Bounds.Y + 2,
+		}
+		if overlapPt.X < badgeInfo.Bounds.X || overlapPt.X > badgeInfo.Bounds.X+badgeInfo.Bounds.Width ||
+			overlapPt.Y < badgeInfo.Bounds.Y || overlapPt.Y > badgeInfo.Bounds.Y+badgeInfo.Bounds.Height {
+			t.Fatalf("expected attached badge %+v to overlap target top-end %+v", badgeInfo.Bounds, overlapPt)
+		}
+		h.ClickAt(overlapPt)
+		if clicks != 1 {
+			t.Fatalf("click on attached badge did not pass through to target: clicks=%d, want 1", clicks)
+		}
+
+		// Check all 4 logical corners in LTR + Offset + RTL mirroring.
+		topEndLTR := badgeInfo.Bounds
+		placement.Set(widgets.BadgeTopStart)
+		h.Frame()
+		topStartLTR, _ := dev.InspectPath(h, "bd/attached-badge")
+		if topStartLTR.Bounds.X >= topEndLTR.X || topStartLTR.Bounds.Y != topEndLTR.Y {
+			t.Fatalf("BadgeTopStart LTR mismatch: start=%+v end=%+v", topStartLTR.Bounds, topEndLTR)
+		}
+
+		placement.Set(widgets.BadgeBottomEnd)
+		h.Frame()
+		botEndLTR, _ := dev.InspectPath(h, "bd/attached-badge")
+		if botEndLTR.Bounds.Y <= topEndLTR.Y || botEndLTR.Bounds.X != topEndLTR.X {
+			t.Fatalf("BadgeBottomEnd LTR mismatch: bot=%+v top=%+v", botEndLTR.Bounds, topEndLTR)
+		}
+
+		placement.Set(widgets.BadgeBottomStart)
+		h.Frame()
+		botStartLTR, _ := dev.InspectPath(h, "bd/attached-badge")
+		if botStartLTR.Bounds.Y <= topStartLTR.Bounds.Y || botStartLTR.Bounds.X != topStartLTR.Bounds.X {
+			t.Fatalf("BadgeBottomStart LTR mismatch: botStart=%+v topStart=%+v", botStartLTR.Bounds, topStartLTR.Bounds)
+		}
+
+		// Offset shifts badge deterministically.
+		placement.Set(widgets.BadgeTopEnd)
+		dx.Set(3)
+		dy.Set(5)
+		h.Frame()
+		shifted, _ := dev.InspectPath(h, "bd/attached-badge")
+		if shifted.Bounds.X != topEndLTR.X+3 || shifted.Bounds.Y != topEndLTR.Y+5 {
+			t.Fatalf("Offset(3,5) mismatch: got %+v want X=%v Y=%v", shifted.Bounds, topEndLTR.X+3, topEndLTR.Y+5)
+		}
+
+		// RTL mirrors TopEnd to the left (physical start) side of the target.
+		dx.Set(0)
+		dy.Set(0)
+		dir.Set(core.LayoutDirectionRightToLeft)
+		h.Frame()
+		topEndRTL, _ := dev.InspectPath(h, "bd/attached-badge")
+		wrapRTL, _ := dev.InspectPath(h, "bd/badged-wrap")
+		if topEndRTL.Bounds.X >= wrapRTL.Bounds.X+wrapRTL.Bounds.Width/2 {
+			t.Fatalf("RTL BadgeTopEnd must mirror to left edge: badge=%+v wrap=%+v", topEndRTL.Bounds, wrapRTL.Bounds)
+		}
+
+		// Named attached badge exports as a single RoleText node (D4475 #3).
+		namedBadge.Set(true)
+		h.Frame()
+		namedSem, ok := h.SemanticTree().Find("bd/attached-badge")
+		if !ok || namedSem.Role() != core.RoleText || namedSem.Label() != "5 unread" || namedSem.ChildCount() != 0 {
+			t.Fatalf("named attached badge mismatch: ok=%v role=%q label=%q children=%d",
+				ok, namedSem.Role(), namedSem.Label(), namedSem.ChildCount())
+		}
+
+		// Toggling badge visibility off and back on must NEVER unmount target.
+		count.Set(0)
+		h.Frame()
+		if _, err := dev.InspectPath(h, "bd/attached-badge"); err == nil {
+			t.Fatal("hidden count=0 attached badge should not be mounted")
+		}
+		count.Set(2)
+		h.Frame()
+		if mounts != 1 || unmounts != 0 {
+			t.Fatalf("Badged visibility toggle unmounted target: mounts=%d unmounts=%d, want 1/0", mounts, unmounts)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+}

@@ -1,6 +1,10 @@
 package widgets
 
-import "github.com/linuxsong/ambi/core"
+import (
+	"fmt"
+
+	"github.com/linuxsong/ambi/core"
+)
 
 // Strings configures localized fallback labels and formatters for widgets.
 type Strings struct {
@@ -91,4 +95,21 @@ func WithStrings(s StringSet, child core.Element) core.Element {
 		return resolved
 	}
 	return core.WithEnvironment(stringsEnvKey, s, resolved)
+}
+
+func readStrings(cx *core.Cx) *stringSetData {
+	s := core.ReadEnvironment(cx, stringsEnvKey)
+	if s.data == nil {
+		return defaultStringSet
+	}
+	return s.data
+}
+
+func formatBadgeOverflow(s *stringSetData, limit int) string {
+	if s != nil && s.countOverflow != nil {
+		if out := s.countOverflow(limit); out != "" {
+			return out
+		}
+	}
+	return fmt.Sprintf("%d+", limit)
 }

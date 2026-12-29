@@ -51,6 +51,7 @@ type flexItem struct {
 	marginIsAuto  Rect[bool]
 	padding       Rect[float32]
 	border        Rect[float32]
+	physBorder    Rect[int32]
 
 	flexBasis      float32
 	innerFlexBasis float32
@@ -157,7 +158,7 @@ func (t *Tree) computeFlexboxLayout(node NodeID, inputs layoutInput) layoutOutpu
 
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border := resolveRectOrZero(style.Border, parentSize.Width)
+	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if style.BoxSizing == ContentBox {
@@ -367,6 +368,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	for order, child := range t.childIDs(node) {
 		if t.nodes[child].style.Display == DisplayNone {
 			t.setUnroundedLayout(child, layoutWithOrder(uint32(order)))
+			t.setPhysBorder(child, Rect[int32]{})
 			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize, sizingModeContentSize)
 		}
 	}
@@ -434,7 +436,7 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border := resolveRectOrZero(style.Border, parentSize.Width)
+	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if style.BoxSizing == ContentBox {
@@ -554,7 +556,7 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 		}
 		aspectRatio := childStyle.aspectRatioOpt()
 		padding := resolveRectOrZero(childStyle.Padding, constants.nodeInnerSize.Width)
-		border := resolveRectOrZero(childStyle.Border, constants.nodeInnerSize.Width)
+		border, physBorder := resolveBorder(childStyle.Border, constants.nodeInnerSize.Width, t.activeRoundingScale)
 		var boxSizingAdjustment Size[float32]
 		if childStyle.BoxSizing == ContentBox {
 			boxSizingAdjustment = sumAxes(rectAdd(padding, border))
@@ -586,8 +588,9 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 				Top:    childStyle.Margin.Top.IsAuto(),
 				Bottom: childStyle.Margin.Bottom.IsAuto(),
 			},
-			padding: padding,
-			border:  border,
+			padding:    padding,
+			border:     border,
+			physBorder: physBorder,
 			alignSelf: resolveNormalAlignment(childStyle.AlignSelf.resolve(constants.alignItems)).
 				resolveSelfRelative(childStyle.Direction, constants.layoutDirection, constants.isColumn),
 			overflow:       childStyle.Overflow,
@@ -1953,6 +1956,7 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, totalOffsetMain *
 		border:                 item.border,
 		margin:                 item.margin,
 	})
+	t.setPhysBorder(item.node, item.physBorder)
 
 	if isRTLRow {
 		*totalOffsetMain -= item.offsetMain + mainAxisSum(item.margin, dir) + size.main(dir)

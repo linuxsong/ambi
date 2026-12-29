@@ -44,6 +44,8 @@ const (
 	uiaEventIDElementAddedToSelection    int32 = 20010
 	uiaEventIDElementRemovedFromSelected int32 = 20011
 	uiaEventIDElementSelected            int32 = 20012
+	uiaEventIDTextSelectionChanged       int32 = 20014 //nolint:unused // Used by Stage 3B UIA text COM bridge.
+	uiaEventIDTextChanged                int32 = 20015 //nolint:unused // Used by Stage 3B UIA text COM bridge.
 
 	uiaPropValueValue                 int32 = 30045
 	uiaPropValueIsReadOnly            int32 = 30046
@@ -61,6 +63,25 @@ const (
 	uiaPropWindowInteractionState     int32 = 30076
 	uiaPropSelectionItemIsSelect      int32 = 30079
 	uiaPropToggleState                int32 = 30086
+
+	uiaTextAttrIsHidden      int32 = 40013
+	uiaTextAttrIsReadOnly    int32 = 40015
+	uiaTextAttrCaretPosition int32 = 40038
+
+	uiaCaretPositionUnknown         int32 = 0
+	uiaCaretPositionEndOfLine       int32 = 1
+	uiaCaretPositionBeginningOfLine int32 = 2
+
+	uiaTextUnitCharacter int32 = 0
+	uiaTextUnitFormat    int32 = 1
+	uiaTextUnitWord      int32 = 2
+	uiaTextUnitLine      int32 = 3
+	uiaTextUnitParagraph int32 = 4
+	uiaTextUnitPage      int32 = 5
+	uiaTextUnitDocument  int32 = 6
+
+	uiaTextEndpointStart int32 = 0
+	uiaTextEndpointEnd   int32 = 1
 
 	uiaExpandStateCollapsed int32 = 0
 	uiaExpandStateExpanded  int32 = 1

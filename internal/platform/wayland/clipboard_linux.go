@@ -62,11 +62,12 @@ type seatClipboard struct {
 }
 
 type selectionOffer struct {
-	proxy         uintptr
-	types         map[string]string // lower-case MIME to its wire spelling
-	sourceActions uint32
-	action        uint32
-	destroyed     bool
+	proxy            uintptr
+	types            map[string]string // lower-case MIME to its wire spelling
+	sourceActions    uint32
+	hasSourceActions bool
+	action           uint32
+	destroyed        bool
 }
 
 func (o *selectionOffer) preferred(types []string) string {
@@ -115,6 +116,7 @@ func (s *inputSeat) dataDeviceEvent(op uint32, a []uintptr) {
 				typ := nativeString(args[0])
 				offer.types[strings.ToLower(typ)] = typ
 			case 1: // source_actions (v3)
+				offer.hasSourceActions = true
 				offer.sourceActions = uint32(args[0])
 				if s.drag.offer == offer {
 					s.evaluateDragMove()

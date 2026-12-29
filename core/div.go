@@ -275,6 +275,85 @@ func (d *DivElement) OnWheel(fn WheelHandler) *DivElement {
 	return d
 }
 
+func (d *DivElement) ensureExtDnd() *externalDnDSpec {
+	di := d.ensureInteract()
+	if di.extDnd == nil {
+		di.extDnd = &externalDnDSpec{}
+	}
+	return di.extDnd
+}
+
+func (d *DivElement) pruneExtDnd() {
+	if d.interact != nil && d.interact.extDnd != nil && d.interact.extDnd.isEmpty() {
+		d.interact.extDnd = nil
+	}
+	d.pruneInteract()
+}
+
+// OnExternalDrop registers an inbound external drop handler for the accepted formats.
+// Returning true transfers ownership of e.Data.Files to the caller; returning false
+// or panicking closes e.Data.Files and reports DropNone back to the host OS.
+// Passing nil clears the handler and accepted formats.
+func (d *DivElement) OnExternalDrop(accept DataFormat, fn func(cx *Cx, e ExternalDropEvent) bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.accept = 0
+			d.interact.extDnd.onDrop = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	ext := d.ensureExtDnd()
+	ext.accept = accept
+	ext.onDrop = fn
+	return d
+}
+
+// OnExternalDragOver registers an inbound external hover negotiation and Leave callback.
+// Passing nil clears the callback.
+func (d *DivElement) OnExternalDragOver(fn func(cx *Cx, e ExternalDropEvent) DropOperation) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.onDragOver = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	d.ensureExtDnd().onDragOver = fn
+	return d
+}
+
+// ExternalDraggable marks this container as an outbound OS drag source.
+// Returned DataPackage files are Framework-Owned until the OS drag session finishes
+// (or App closes), then closed before onEnd runs. Passing nil provider clears both
+// provider and onEnd. Cannot be combined with OnDrag on the same node.
+func (d *DivElement) ExternalDraggable(
+	provider func(cx *Cx) (DataPackage, DropOperation),
+	onEnd func(cx *Cx, chosen DropOperation),
+) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if provider == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.dragProvider = nil
+			d.interact.extDnd.dragOnEnd = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	ext := d.ensureExtDnd()
+	ext.dragProvider = provider
+	ext.dragOnEnd = onEnd
+	return d
+}
+
 func (d *DivElement) ensureScrollConfig() *divScrollConfig {
 	di := d.ensureInteract()
 	if di.scroll == nil {

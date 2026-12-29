@@ -152,7 +152,8 @@ func readDataObjectDIB(dataObj comObject, cf uint32) ([]byte, error) {
 }
 
 func isWinClipboardDataEmpty(d platform.ClipboardData) bool {
-	return d.Text == "" &&
+	return !d.HasText &&
+		d.Text == "" &&
 		d.HTML == "" &&
 		len(d.ImageBytes) == 0 &&
 		len(d.Files) == 0 &&
@@ -195,6 +196,7 @@ func readDataObject(dataObj comObject, formats platform.ClipboardFormat) (platfo
 				recordErr(platform.ErrDataTooLarge)
 			} else {
 				d.Text = s
+				d.HasText = true
 			}
 		}
 	}

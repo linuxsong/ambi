@@ -108,6 +108,7 @@ func (w *Window) hide() {
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
+	w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
@@ -727,6 +728,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}))
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
+	closePanic = mergePanic(closePanic, callRecover(win.onCloseSystemIntegration))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil {
 		if win.pipeline.tree != nil {
@@ -2321,4 +2323,9 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
-var _ corebridge.HeadlessHandle = (*headlessCore)(nil)
+var (
+	_ corebridge.HeadlessHandle    = (*headlessCore)(nil)
+	_ corebridge.FileDialogBridge  = (*headlessCore)(nil)
+	_ corebridge.WindowCloseBridge = (*headlessCore)(nil)
+	_ corebridge.ExternalDnDBridge = (*headlessCore)(nil)
+)

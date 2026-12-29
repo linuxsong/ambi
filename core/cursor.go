@@ -300,7 +300,7 @@ func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden bool, ctxIn
 		desired &^= transientPointerStateFlags
 	}
 	if effDisabled {
-		desired &^= flagHasHover | flagHasActive
+		desired &^= disabledStrippedStateFlags
 		desired |= flagDisabled
 	}
 	return desired
@@ -335,6 +335,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	}
 	if activeFlags&flagHasDragging != 0 {
 		applyCursorAndDisplay(st.dragging, cursor, hasCursor, hasDisp, hidden)
+	}
+	if activeFlags&flagHasDragOver != 0 {
+		applyCursorAndDisplay(st.dragOver, cursor, hasCursor, hasDisp, hidden)
 	}
 }
 
@@ -402,6 +405,7 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 	applyChainCursorStateSlot(c, activeFlags, flagHasActive, stateSlotActive, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasDragOver, stateSlotDragOver, &cursor, &hasCursor, &hasDisp, &hidden)
 	return cursor, hasCursor, hasDisp, hidden
 }
 

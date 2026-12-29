@@ -303,6 +303,18 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if d := Div().OnSizeChange(nil).OnVisibilityChange(VisibilityOptions{Threshold: -1}, nil); d.interact != nil {
 		t.Fatalf("nil observer registrations must keep DivElement.interact == nil")
 	}
+	if d := Div().OnExternalDrop(DataFormatFiles, nil).OnExternalDragOver(nil).ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("nil external DnD registrations must keep DivElement.interact == nil")
+	}
+	if d := Div().
+		OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }).
+		OnExternalDragOver(func(*Cx, ExternalDropEvent) DropOperation { return DropCopy }).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) { return DataPackage{}, DropCopy }, nil).
+		OnExternalDrop(0, nil).
+		OnExternalDragOver(nil).
+		ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("clearing external DnD registrations must prune DivElement.interact to nil")
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}

@@ -535,10 +535,14 @@ func decodeDropImage(filtered platform.ClipboardData) image.Image {
 	if filtered.Image == nil {
 		return nil
 	}
-	if rawImg := filtered.Image.Image(); rawImg != nil {
-		if img, err := validateAndClonePackageImage(rawImg); err == nil {
-			return img
-		}
+	var rawImg image.Image
+	if rec := callRecover(func() {
+		rawImg = filtered.Image.Image()
+	}); rec != nil || rawImg == nil {
+		return nil
+	}
+	if img, err := validateAndClonePackageImage(rawImg); err == nil {
+		return img
 	}
 	return nil
 }
@@ -846,6 +850,7 @@ func (w *Window) deliverExternalDrop(
 		}
 	}
 
+	seqBefore := r.extDrag.dropSeq
 	accept := target.cold.interact.extDnd.accept
 	if err := platform.ValidateReadableClipboardDataForFormats(ev.Data, platform.ClipboardFormat(accept)); err != nil {
 		completed = true
@@ -876,10 +881,10 @@ func (w *Window) deliverExternalDrop(
 			completed = true
 			return platform.DragNone
 		}
-		if r.externalDragDispatchAborted() || !w.isLiveVisibleForExternalDrag() {
-			completed = true
-			return platform.DragNone
-		}
+	}
+	if r.externalDragDispatchAborted() || !w.isLiveVisibleForExternalDrag() || r.extDrag.dropSeq != seqBefore {
+		completed = true
+		return platform.DragNone
 	}
 
 	pathHandlesHandedOff = true

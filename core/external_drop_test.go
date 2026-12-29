@@ -2707,3 +2707,170 @@ func TestExternalDragOverPropagatesThroughInteractionScope(t *testing.T) {
 		t.Fatalf("disabled scope child bg = %+v, want surface %+v", got, wantSurface)
 	}
 }
+
+type hookPendingImage struct {
+	readyPendingImage
+	onImage func() image.Image
+}
+
+func (h *hookPendingImage) Image() image.Image {
+	if h.onImage != nil {
+		return h.onImage()
+	}
+	return h.readyPendingImage.Image()
+}
+
+func TestExternalDropDecodeImagePanicRecoveredLocally(t *testing.T) {
+	t.Parallel()
+	var drops int
+	var gotEv ExternalDropEvent
+	root := Div().ID("zone").
+		Style(NewStyle().Width(100).Height(100).Build()).
+		OnExternalDrop(DataFormatText|DataFormatImage|DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+			drops++
+			gotEv = ev
+			_ = ev.Data.Close()
+			return true
+		})
+	hc, _, _ := newExtTestHeadless(t, root)
+
+	// 1. Panicking PendingImage.Image() alongside valid Text drops only the image and delivers Text.
+	panicImg := &hookPendingImage{
+		onImage: func() image.Image { panic("pending-image-boom") },
+	}
+	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardText | platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data: platform.ClipboardData{
+			Text:    "survived-panic",
+			HasText: true,
+			Image:   panicImg,
+		},
+	})
+	if op != platform.DragCopy || drops != 1 || gotEv.Data.Text != "survived-panic" || gotEv.Data.Image != nil {
+		t.Fatalf("panicking PendingImage + Text: op=%v drops=%d text=%q img=%v",
+			op, drops, gotEv.Data.Text, gotEv.Data.Image)
+	}
+
+	// 2. Panicking PendingImage.Image() alone yields DragNone without leaking handles or panicking.
+	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+		Kind:       platform.ExternalDragDrop,
+		X:          20,
+		Y:          20,
+		Formats:    platform.ClipboardImage,
+		Allowed:    platform.DragCopy,
+		AllowedSet: true,
+		Data:       platform.ClipboardData{Image: panicImg},
+	})
+	if op != platform.DragNone || drops != 1 {
+		t.Fatalf("panicking PendingImage alone: op=%v drops=%d, want DragNone, 1", op, drops)
+	}
+}
+
+func TestExternalDropAbortsWhenDropSeqAdvancesMidReentry(t *testing.T) {
+	t.Parallel()
+	t.Run("stream_path_reentry_leave_advances_drop_seq", func(t *testing.T) {
+		t.Parallel()
+		var hc *headlessCore
+		var drops int
+		root := Div().ID("zone").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+				return DropCopy
+			}).
+			OnExternalDrop(DataFormatFiles, func(_ *Cx, ev ExternalDropEvent) bool {
+				drops++
+				_ = ev.Data.Close()
+				return true
+			})
+		hc, _, _ = newExtTestHeadless(t, root)
+
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatFiles), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+			t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
+		}
+		seqBefore := hc.win.input.extDrag.dropSeq
+		reenterSpy := &extSpyFile{
+			name: "seq-leave.txt",
+			onPath: func(int32) string {
+				hc.LeaveExternalDrag()
+				return "/tmp/seq-leave.txt"
+			},
+		}
+		peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:        platform.ExternalDragDrop,
+			X:           20,
+			Y:           20,
+			Formats:     platform.ClipboardFiles,
+			Allowed:     platform.DragCopy,
+			AllowedSet:  true,
+			Data:        platform.ClipboardData{Files: []string{"/tmp/local-seq.txt"}},
+			FileHandles: []platform.FileHandle{reenterSpy, peerSpy},
+		})
+		if op != platform.DragNone || drops != 0 {
+			t.Fatalf("dropSeq advance during Path(): op=%v drops=%d, want DragNone, 0", op, drops)
+		}
+		if hc.win.input.extDrag.dropSeq == seqBefore {
+			t.Fatalf("expected dropSeq to advance from %d", seqBefore)
+		}
+		if reenterSpy.closeCalls.Load() != 1 || peerSpy.closeCalls.Load() != 1 {
+			t.Fatalf("handles not closed on dropSeq abort: reenter=%d peer=%d, want 1, 1",
+				reenterSpy.closeCalls.Load(), peerSpy.closeCalls.Load())
+		}
+	})
+
+	t.Run("image_getter_reentry_new_drop_advances_drop_seq", func(t *testing.T) {
+		t.Parallel()
+		var hc *headlessCore
+		var drops int
+		root := Div().ID("zone").
+			Style(NewStyle().Width(100).Height(100).Build()).
+			OnExternalDragOver(func(_ *Cx, _ ExternalDropEvent) DropOperation {
+				return DropCopy
+			}).
+			OnExternalDrop(DataFormatText|DataFormatImage, func(_ *Cx, _ ExternalDropEvent) bool {
+				drops++
+				return true
+			})
+		hc, _, _ = newExtTestHeadless(t, root)
+
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText|DataFormatImage), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+			t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
+		}
+		validImg := image.NewRGBA(image.Rect(0, 0, 2, 2))
+		reenterImg := &hookPendingImage{
+			onImage: func() image.Image {
+				_ = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+					Kind:       platform.ExternalDragDrop,
+					X:          20,
+					Y:          20,
+					Formats:    platform.ClipboardText,
+					Allowed:    platform.DragCopy,
+					AllowedSet: true,
+					Data:       platform.ClipboardData{Text: "nested", HasText: true},
+				})
+				return validImg
+			},
+		}
+		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:       platform.ExternalDragDrop,
+			X:          20,
+			Y:          20,
+			Formats:    platform.ClipboardText | platform.ClipboardImage,
+			Allowed:    platform.DragCopy,
+			AllowedSet: true,
+			Data: platform.ClipboardData{
+				Text:    "outer",
+				HasText: true,
+				Image:   reenterImg,
+			},
+		})
+		if op != platform.DragNone || drops != 0 {
+			t.Fatalf("dropSeq advance during Image(): op=%v drops=%d, want DragNone, 0", op, drops)
+		}
+	})
+}

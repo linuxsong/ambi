@@ -353,3 +353,11 @@ func TestPrepareDataPackageIsolatesFileHandlePathPanic(t *testing.T) {
 			peerSpy.closeCalls.Load(), dragPanicSpy.closeCalls.Load())
 	}
 }
+
+func TestPrepareDataPackageRejectsFileHandlePathWithNUL(t *testing.T) {
+	t.Parallel()
+	nulSpy := &extSpyFile{name: "bad.txt", path: "/tmp/bad\x00name.txt"}
+	if _, err := prepareDataPackage(FilesPackage(nulSpy)); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "NUL byte") {
+		t.Fatalf("prepareDataPackage NUL path err = %v, want ErrInvalidInput(NUL byte)", err)
+	}
+}

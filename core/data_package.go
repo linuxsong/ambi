@@ -7,6 +7,7 @@ import (
 	"image/draw"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -223,6 +224,10 @@ func prepareDataPackage(pkg DataPackage) (preparedDataPackage, error) {
 					continue
 				}
 				p := h.Path()
+				if p != "" && strings.IndexByte(p, 0) >= 0 {
+					pathErr = fmt.Errorf("%w: file handle path contains NUL byte", ErrInvalidInput)
+					return
+				}
 				if len(p) > platform.MaxDataPackageBytes || totalPathBytes > platform.MaxDataPackageBytes-len(p) {
 					pathErr = fmt.Errorf("%w: file path list exceeds %d bytes", ErrDataTooLarge, platform.MaxDataPackageBytes)
 					return

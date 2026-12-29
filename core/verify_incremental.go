@@ -20,9 +20,8 @@ import (
 )
 
 // oraclePreservedFlags carries pre-frame interactive and style-presentation flags
-// into the fresh Oracle reference tree (all surviving nodes recompute
-// flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagOwnPrivate | flagPrivate | flagStylePresented
+// into the fresh Oracle reference tree.
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagStylePresented
 
 type oracleMismatchError struct {
 	msg string

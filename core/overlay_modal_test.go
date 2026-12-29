@@ -2520,45 +2520,42 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 	cases := []phaseCase{
 		{name: "phase1_eb_body"},
 		{name: "phase1_overlay_content"},
+		{name: "phase2_main_style"},
 		{name: "phase2_style"},
 		{name: "phase3a_main_layout", useHook: true, hookLabel: "outer-eb-main-measure-armed"},
 		{name: "phase3c_overlay_layout", useHook: true, hookLabel: "outer-eb-modal-measure-armed"},
+		{name: "phase4a_main_paint"},
 		{name: "phase4a_paint"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			showModal := NewState(false)
-			crash := NewState(false)
-			tick := NewState(0)
-
-			triggerRef := NewRef()
-			bgScrollCtrl := NewScrollController()
-			bgClicks := 0
-			bgKeys := 0
-			dismissCalls := 0
-
-			styleCrashBg := NewComputed(func(rc ReadContext) Color {
-				if crash.Get(rc) {
-					panic("outer-eb-phase2-style-boom")
-				}
-				return ColorSurface
-			})
-
-			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-				Width:  400,
-				Height: 300,
-				Root: Func(func(cx *Cx) Element {
+			makeCaseRoot := func(
+				showModal, crash *State[bool],
+				tick *State[int],
+				triggerRef *Ref,
+				bgScrollCtrl *ScrollController,
+				onBgClick func(),
+				onBgSpace func(),
+				onDismiss func(),
+			) Element {
+				styleCrashBg := NewComputed(func(rc ReadContext) Color {
+					if crash.Get(rc) {
+						panic("outer-eb-phase2-style-boom")
+					}
+					return ColorSurface
+				})
+				return Func(func(cx *Cx) Element {
 					_ = tick.Get(cx)
 					open := showModal.Get(cx)
 					return Div().Style(NewStyle().Width(400).Height(300).Build()).Children(
 						Div().Ref(triggerRef).Focusable(true).ID("bg-trigger").
 							Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(28).Build()).
-							OnClick(func(*Cx) { bgClicks++ }).
+							OnClick(func(*Cx) { onBgClick() }).
 							OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
 								if ev.Key == KeySpace {
-									bgKeys++
+									onBgSpace()
 									return true
 								}
 								return false
@@ -2575,12 +2572,22 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 										panic("outer-eb-phase1-body-boom")
 									}
 									var mainProbe Element
-									if tc.name == "phase3a_main_layout" {
+									switch tc.name {
+									case "phase2_main_style":
+										mainProbe = Div().Style(NewStyle().Width(20).Height(20).Build()).
+											Paint(PaintBindings{Background: styleCrashBg})
+									case "phase3a_main_layout":
 										label := "outer-eb-main-measure-init"
 										if crash.Get(ebCx) {
 											label = tc.hookLabel
 										}
 										mainProbe = Text(label).ID("main-measure-probe")
+									case "phase4a_main_paint":
+										mainProbe = Canvas(func(p *Painter) {
+											if crash.Get(p) {
+												panic("outer-eb-phase4a-main-canvas-boom")
+											}
+										}).Style(NewStyle().Width(20).Height(20).Build())
 									}
 									var modalEl Element
 									if open {
@@ -2591,7 +2598,7 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 											RestoreFocus: true,
 											TriggerRef:   triggerRef,
 											OnDismiss: func(*Cx) {
-												dismissCalls++
+												onDismiss()
 											},
 											Content: func(ovCx *Cx) Element {
 												if tc.name == "phase1_overlay_content" && crash.Get(ovCx) {
@@ -2633,7 +2640,28 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 							),
 						),
 					)
-				}),
+				})
+			}
+
+			showModal := NewState(false)
+			crash := NewState(false)
+			tick := NewState(0)
+
+			triggerRef := NewRef()
+			bgScrollCtrl := NewScrollController()
+			bgClicks := 0
+			bgKeys := 0
+			dismissCalls := 0
+
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Width:  400,
+				Height: 300,
+				Root: makeCaseRoot(
+					showModal, crash, tick, triggerRef, bgScrollCtrl,
+					func() { bgClicks++ },
+					func() { bgKeys++ },
+					func() { dismissCalls++ },
+				),
 			})
 			assertNoVerifyErr(t, hc)
 
@@ -2680,6 +2708,171 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 
 			// 2. Trigger outer ErrorBoundary failure across the target phase.
 			if tc.useHook {
+				// Whitebox crash-frame Oracle parity: capture pre-crash tree snapshot, inject equivalent
+				// leafMeasureHook on both the incremental main pipeline and the full-rebuild reference
+				// pipeline, and verify zero compareTreesAndScenesWithMode mismatch on the crash frame itself.
+				wbShow := NewState(false)
+				wbCrash := NewState(false)
+				wbTick := NewState(0)
+				wbTrigRef := NewRef()
+				wbScroll := NewScrollController()
+				hcWB := newTestHeadless(t, corebridge.HeadlessConfig{
+					Width:                400,
+					Height:               300,
+					Scale:                1,
+					ManualClock:          true,
+					VerifyIncremental:    false,
+					VerifyIncrementalSet: true,
+					Root: makeCaseRoot(
+						wbShow, wbCrash, wbTick, wbTrigRef, wbScroll,
+						func() {}, func() {}, func() {},
+					),
+				})
+				t.Cleanup(hcWB.Close)
+				hcWB.win.sendKey(KeyEvent{Key: KeyTab})
+				hcWB.Settle()
+				wbShow.Set(true)
+				hcWB.Settle()
+
+				wbPipe := hcWB.win.pipeline
+				preTree := clonePreFrameTree(wbPipe.tree)
+				wbMainTripped := false
+				wbPipe.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+					n := wbPipe.tree.arena.resolve(id)
+					if wbCrash.Peek() && n != nil && n.cold != nil && n.cold.text != nil && n.cold.text.content == tc.hookLabel {
+						wbMainTripped = true
+						panic("outer-eb-" + tc.name + "-boom")
+					}
+					return layout.Size[float32]{}, false
+				}
+				wbRefTripped := false
+				preTree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+					n := preTree.arena.resolve(id)
+					if wbCrash.Peek() && n != nil && n.cold != nil && n.cold.text != nil && n.cold.text.content == tc.hookLabel {
+						wbRefTripped = true
+						panic("outer-eb-" + tc.name + "-boom")
+					}
+					return layout.Size[float32]{}, false
+				}
+
+				wbScale := normalizeScale(wbPipe.viewScale)
+				wbNow := wbPipe.oracleNow()
+				wbApp := wbPipe.tree.app
+				wbCrash.Set(true)
+				wbPipe.prepareFrameRecoveryState()
+				wbPipe.now = wbNow
+				wbTape := newVerifyBuildTape()
+				wbPipe.oracle = &frameOracleRun{tape: wbTape}
+				mainPresentSt := presentRestartState{
+					width:     wbPipe.viewWidth,
+					height:    wbPipe.viewHeight,
+					scale:     wbScale,
+					baseTheme: wbApp.Theme(),
+					baseDir:   wbPipe.tree.effectiveLayoutDir(),
+				}
+				if root := wbPipe.tree.rootNode(); root == nil || wbPipe.tree.rootSub.needsRun(wbApp) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+					mainBaseCx := wbPipe.tree.baseCx()
+					mainBaseCx.now = wbNow
+					stMain := wbPipe.tree.runRootPhase1WithOracle(wbPipe.rootEl, mainBaseCx, false, wbPipe.enqueueBoundaryError, wbPipe.oracle, false)
+					mainPresentSt.importPhase1Tombstones(stMain.seenGlobalKeys)
+					mainPresentSt.importPhase1FaultTracking(stMain)
+					mainPresentSt.phase1Refs = stMain.seenRefs
+					mainPresentSt.phase1RefsPending = true
+					mainPresentSt.phase1TextStates = stMain.seenTextStates
+					mainPresentSt.phase1TextPending = true
+					mainPresentSt.phase1ScrollControllers = stMain.seenScrollControllers
+					mainPresentSt.phase1ScrollPending = true
+					wbPipe.appendLifecycleFromPhase1(stMain)
+					mainPresentSt.phase1Ran = true
+					mainPresentSt.hadPhase1 = true
+				}
+				mainRoot := wbPipe.runPresentStagesWithRestart(&mainPresentSt)
+				wbPipe.oracle = nil
+				if wbPipe.tree.ids.dirty {
+					wbPipe.tree.rebuildIDIndex()
+				}
+				wbPipe.runSemanticsExportPhase(mainRoot, wbPipe.viewWidth, wbPipe.viewHeight, wbPipe.tree.sem.axEnabled)
+				if !wbMainTripped {
+					t.Fatalf("%s: expected main whitebox leafMeasureHook to fire", tc.name)
+				}
+
+				refPipe := newVerifyFramePipeline(preTree, wbPipe.fonts)
+				seedVerifyScrollbarState(refPipe, wbNow)
+				refPipe.now = wbNow
+				refPipe.viewWidth = wbPipe.viewWidth
+				refPipe.viewHeight = wbPipe.viewHeight
+				refPipe.viewScale = wbScale
+				refPipe.rootEl = wbPipe.rootEl
+				vrc := &verifyReadContext{
+					app:               wbApp,
+					now:               wbNow,
+					motionModeVal:     preTree.verifyMotionMode,
+					motionEpochVal:    preTree.verifyMotionEpoch,
+					hasMotionSnapshot: true,
+					noAnimClock:       preTree.verifyNoAnimClock,
+				}
+				replayTape := wbTape.cloneForReplay()
+				refPipe.oracle = &frameOracleRun{
+					tape:                   replayTape,
+					vrc:                    vrc,
+					canvasRecordingEnabled: true,
+					committedCanvas:        wbPipe.committedCanvasTape,
+					mainCanvasImages:       &wbPipe.canvasImages,
+				}
+				var wbCmpErr error
+				wbApp.withVerifyReadOnly(vrc, func() {
+					refPipe.beginStyleAnimTx()
+					refPipe.beginOverlayPublishTx()
+					refBaseCx := preTree.baseCx()
+					refBaseCx.now = wbNow
+					stRef := preTree.runRootPhase1WithOracle(wbPipe.rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
+					if len(stRef.pendingUnmount) > 0 {
+						refPipe.stageUnmountNodes(stRef.pendingUnmount)
+						stRef.pendingUnmount = stRef.pendingUnmount[:0]
+					}
+					refPresentSt := presentRestartState{
+						forceStyleAndLayout:     true,
+						forceSummary:            true,
+						forceOverlays:           true,
+						phase1Ran:               true,
+						hadPhase1:               true,
+						phase1Refs:              stRef.seenRefs,
+						phase1RefsPending:       true,
+						phase1TextStates:        stRef.seenTextStates,
+						phase1TextPending:       true,
+						phase1ScrollControllers: stRef.seenScrollControllers,
+						phase1ScrollPending:     true,
+						width:                   wbPipe.viewWidth,
+						height:                  wbPipe.viewHeight,
+						scale:                   wbScale,
+						baseTheme:               refBaseCx.theme,
+						baseDir:                 refBaseCx.layoutDir,
+						trackOracle:             true,
+					}
+					refPresentSt.importPhase1Tombstones(stRef.seenGlobalKeys)
+					refPresentSt.importPhase1FaultTracking(stRef)
+					refRoot := refPipe.runPresentStagesWithRestart(&refPresentSt)
+					if preTree.ids.dirty {
+						preTree.rebuildIDIndex()
+					}
+					refPipe.runSemanticsExportPhase(refRoot, wbPipe.viewWidth, wbPipe.viewHeight, wbPipe.tree.sem.axEnabled)
+					if rem := replayTape.unconsumedSummary(); rem != "" {
+						wbCmpErr = mismatchf("%s", rem)
+						return
+					}
+					wbCmpErr = compareTreesAndScenesWithMode(wbPipe, refPipe, vrc, false)
+				})
+				if !wbRefTripped {
+					t.Fatalf("%s: expected reference whitebox leafMeasureHook to fire", tc.name)
+				}
+				if wbCmpErr != nil {
+					t.Fatalf("%s: crash-frame whitebox Oracle mismatch: %v", tc.name, wbCmpErr)
+				}
+				if wbPipe.tree.activeModalID != 0 || len(wbPipe.tree.overlays) != 0 {
+					t.Fatalf("%s: whitebox crash frame did not unmount modal: active=%d overlays=%d",
+						tc.name, wbPipe.tree.activeModalID, len(wbPipe.tree.overlays))
+				}
+
 				hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
 					n := hc.win.pipeline.tree.arena.resolve(id)
 					if crash.Peek() && n != nil && n.cold != nil && n.cold.text != nil && n.cold.text.content == tc.hookLabel {
@@ -2687,8 +2880,6 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 					}
 					return layout.Size[float32]{}, false
 				}
-				// leafMeasureHook is main-tree-only, so disable per-frame Oracle only for the hook-injected crash frame,
-				// then immediately clear the hook and run full VerifyIncremental parity on the settled crash state.
 				hc.win.pipeline.verifyIncremental = false
 			}
 			crash.Set(true)
@@ -3360,6 +3551,113 @@ func TestTopologyARetainedFaultSeams(t *testing.T) {
 		if sibDDOv.overlayCold().isIndependentModal() || sibDDOv.overlayCold().ownerModalID != m1DDOv.id {
 			t.Fatalf("sib-defer-det must remain suppressed by live M1 (%d) via recoverBoundaryTx defer, got indep=%v owner=%d",
 				m1DDOv.id, sibDDOv.overlayCold().isIndependentModal(), sibDDOv.overlayCold().ownerModalID)
+		}
+	})
+
+	t.Run("phase1_detached_roots_and_sync_frame_purged_hosts", func(t *testing.T) {
+		t.Parallel()
+		// 1. Topology A Phase 1 reused container detaches Keyed("old", Div().Ref(rDet)) into
+		// st.detachedRoots[detachMark:] before a later sibling panics (hits core/reconcile.go detachedRoots loop).
+		rDet := NewRef()
+		phase2 := NewState(false)
+		m2Pt := Point{X: 20, Y: 20}
+		hcDet := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Column(
+				Overlay(OverlaySpec{
+					Modal: true,
+					Scrim: true,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(cx *Cx) Element {
+								if phase2.Get(cx) {
+									// Reuse the inner Div container so Keyed("old", rDet) is pushed into
+									// st.detachedRoots[detachMark:] during slot 0 before slot 1 panics!
+									return Column(
+										Div(Keyed("new", Div().Style(plain))),
+										Func(func(*Cx) Element { panic("topo-a-detached-root-boom") }),
+									)
+								}
+								return Column(
+									Div(Keyed("old", Div().Ref(rDet).Style(plain))),
+									Div().Style(plain),
+								)
+							},
+							func(error, func()) Element { return Div().ID("topo-a-det-fb").Style(plain) },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Modal:      true,
+					TriggerRef: rDet,
+					Position:   &m2Pt,
+					Content:    func(*Cx) Element { return Div().ID("topo-a-det-m2").Style(plain) },
+				}),
+			),
+		})
+		assertNoVerifyErr(t, hcDet)
+		phase2.Set(true)
+		hcDet.Frame()
+		assertNoVerifyErr(t, hcDet)
+		tDet := hcDet.win.pipeline.tree
+		fbDet, err := hcDet.Inspect("topo-a-det-fb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1Det := enclosingOverlay(tDet.arena.resolve(NodeID(fbDet.NodeID)))
+		m2DetInfo, err := hcDet.Inspect("topo-a-det-m2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2Det := enclosingOverlay(tDet.arena.resolve(NodeID(m2DetInfo.NodeID)))
+		if tDet.activeModalID != m1Det.id || !m1Det.overlayCold().faultActive ||
+			m2Det.overlayCold().isIndependentModal() || m2Det.overlayCold().ownerModalID != m1Det.id {
+			t.Fatalf("Topology A st.detachedRoots tombstone must keep M2 owned by M1 (%d): active=%d m2=(indep=%v owner=%d)",
+				m1Det.id, tDet.activeModalID, m2Det.overlayCold().isIndependentModal(), m2Det.overlayCold().ownerModalID)
+		}
+
+		// 2. Topology A under runSyncFrame imports purgedRefHosts cleanly (hits core/paint_phase.go importPhase1FaultTracking).
+		syncRef := NewRef()
+		syncCrash := NewState(false)
+		syncSibPt := Point{X: 16, Y: 16}
+		treeSync := newTreeStore(NewApp())
+		pipeSync := newFramePipeline(treeSync, nil)
+		rootSync := Func(func(cx *Cx) Element {
+			doCrash := syncCrash.Get(cx)
+			return Column(
+				Overlay(OverlaySpec{
+					Modal: true,
+					Scrim: true,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								if doCrash {
+									panic("topo-a-sync-frame-boom")
+								}
+								return Div().Ref(syncRef).Style(plain)
+							},
+							func(error, func()) Element { return Div().ID("topo-a-sync-fb").Style(plain) },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Modal:      true,
+					TriggerRef: syncRef,
+					Position:   &syncSibPt,
+					Content:    func(*Cx) Element { return Div().ID("topo-a-sync-sib").Style(plain) },
+				}),
+			)
+		})
+		pipeSync.runSyncFrame(rootSync, 400, 300, 1)
+		syncCrash.Set(true)
+		pipeSync.runSyncFrame(rootSync, 400, 300, 1)
+		m1Sync := enclosingOverlay(treeSync.arena.resolve(treeSync.ids.resolveByPath("topo-a-sync-fb")))
+		m2Sync := enclosingOverlay(treeSync.arena.resolve(treeSync.ids.resolveByPath("topo-a-sync-sib")))
+		if m1Sync == nil || m2Sync == nil || treeSync.activeModalID != m1Sync.id || !m1Sync.overlayCold().faultActive ||
+			m2Sync.overlayCold().isIndependentModal() || m2Sync.overlayCold().ownerModalID != m1Sync.id {
+			t.Fatalf("runSyncFrame Topology A purgedRefHosts failed: active=%d m1=%v m2=%v",
+				treeSync.activeModalID, m1Sync, m2Sync)
 		}
 	})
 }

@@ -2170,8 +2170,8 @@ func (p *framePipeline) deactivateNestedOverlays(nodes []*RenderNode, state over
 	}
 }
 
-func isOwnFaultModalLayer(t *treeStore, ovNode *RenderNode) bool {
-	if t == nil || ovNode == nil || ovNode.flags&flagDead != 0 {
+func isOwnFaultModalLayer(ovNode *RenderNode) bool {
+	if ovNode == nil || ovNode.flags&flagDead != 0 {
 		return false
 	}
 	ov := ovNode.overlayCold()
@@ -2424,7 +2424,7 @@ func (p *framePipeline) computeOverlayModalHierarchy(s *overlayScratch, tx *pres
 		ov.ownerModalID = 0
 		ov.modalRank = 0
 		ov.faultActive = false
-		ownFault[i] = ov.spec.modal && isOwnFaultModalLayer(p.tree, ovNode)
+		ownFault[i] = ov.spec.modal && isOwnFaultModalLayer(ovNode)
 	}
 
 	// Precompute conditional sticky fault edges before closure so multi-hop transitive

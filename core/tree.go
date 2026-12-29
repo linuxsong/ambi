@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -31,7 +33,65 @@ type nodeSubscriber struct {
 	nextReads readRecorder
 }
 
+type postFrameReconcileEntry struct {
+	nodeID NodeID
+	dirty  bool
+}
+
+func (t *treeStore) enqueuePostFrameReconcileDirty(nodeID NodeID, dirty bool) {
+	if t == nil || nodeID == 0 || t.arena.isVerifyArena || t.app.isVerifyReadOnly() {
+		return
+	}
+	for i := range t.postFrameReconcileDirty {
+		if t.postFrameReconcileDirty[i].nodeID == nodeID {
+			if dirty {
+				t.postFrameReconcileDirty[i].dirty = true
+			}
+			return
+		}
+	}
+	t.postFrameReconcileDirty = append(t.postFrameReconcileDirty, postFrameReconcileEntry{
+		nodeID: nodeID,
+		dirty:  dirty,
+	})
+}
+
+func (p *framePipeline) flushPostFrameReconcileDirty() {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return
+	}
+	t := p.tree
+	if t.postFrameRootDirty {
+		t.postFrameRootDirty = false
+		if t.rootSub != nil && t.rootSub.state != computedClean {
+			t.fullDirtySeq++
+		}
+	}
+	if len(t.postFrameReconcileDirty) == 0 {
+		return
+	}
+	for _, e := range t.postFrameReconcileDirty {
+		target := t.arena.resolve(e.nodeID)
+		if target == nil || target.flags&flagDead != 0 {
+			continue
+		}
+		if target.cold != nil && target.cold.buildSub != nil && target.cold.buildSub.state == computedClean {
+			continue
+		}
+		flag := subDirtyReconcile
+		if e.dirty {
+			flag = dirtyReconcile
+		}
+		t.markDirty(target, flag)
+	}
+	clear(t.postFrameReconcileDirty)
+	t.postFrameReconcileDirty = t.postFrameReconcileDirty[:0]
+}
+
 func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
+	if s.recording {
+		return
+	}
 	if dirty {
 		s.state = computedDirty
 	} else if s.state == computedClean {
@@ -40,11 +100,29 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	if s.tree == nil {
 		return
 	}
+	app := s.tree.app
+	otherTreeBuilding := app != nil && app.motion.activeBuildTree != nil && app.motion.activeBuildTree != s.tree
+	if otherTreeBuilding {
+		app.pendingOverflowWake = true
+	}
+	inBuild := app != nil && app.effectivePhase() == phaseBuild && !otherTreeBuilding
 	if s.isRoot {
+		if inBuild && app.motion.declarativeNotifyDepth > 0 {
+			if dirty {
+				s.tree.postFrameRootDirty = true
+			}
+			return
+		}
 		if dirty {
 			s.tree.fullDirtySeq++
 		}
 		return
+	}
+	if s.kind == subReconcile && inBuild {
+		s.tree.enqueuePostFrameReconcileDirty(s.nodeID, dirty)
+		if app.motion.declarativeNotifyDepth > 0 {
+			return
+		}
 	}
 	target := s.tree.arena.resolve(s.nodeID)
 	if target == nil {
@@ -91,6 +169,7 @@ func (s *nodeSubscriber) beginRecord() *readRecorder {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 	s.recording = true
 	return &s.nextReads
 }
@@ -121,7 +200,7 @@ func (s *nodeSubscriber) commitRecord() {
 		if s.nextReads.index != nil {
 			clear(s.nextReads.index)
 		}
-		s.state = computedClean
+		s.finishCommitDeps(s.deps)
 		return
 	}
 	for _, oldRec := range old {
@@ -140,7 +219,52 @@ func (s *nodeSubscriber) commitRecord() {
 	if s.nextReads.index != nil {
 		clear(s.nextReads.index)
 	}
-	s.state = computedClean
+	s.finishCommitDeps(s.deps)
+}
+
+func isColdComputedInitialEval(rec depRecord) bool {
+	if rec.version != 0 || rec.dep.depIsStale() {
+		return false
+	}
+	_, ok := rec.dep.(*computedCore)
+	return ok
+}
+
+func (s *nodeSubscriber) finishCommitDeps(recorded []depRecord) {
+	staleDirty := false
+	staleCheck := false
+	for _, rec := range recorded {
+		if rec.dep.depVersion() != rec.version && !isColdComputedInitialEval(rec) {
+			staleDirty = true
+			break
+		}
+		if rec.dep.depIsStale() {
+			staleCheck = true
+		}
+	}
+	if !staleDirty && !staleCheck {
+		s.state = computedClean
+		return
+	}
+	if staleDirty {
+		s.state = computedDirty
+	} else {
+		s.state = computedCheck
+	}
+	if s.tree == nil || s.tree.arena.isVerifyArena || s.tree.app.isVerifyReadOnly() {
+		return
+	}
+	if s.isRoot {
+		if staleDirty {
+			s.tree.postFrameRootDirty = true
+		}
+		return
+	}
+	if s.kind == subReconcile {
+		s.tree.enqueuePostFrameReconcileDirty(s.nodeID, staleDirty)
+		return
+	}
+	s.onInvalidate(nil, staleDirty)
 }
 
 // commitRecordMergeOnPanic preserves all existing subscriptions while merging
@@ -166,6 +290,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 			s.deps = append(s.deps, newRec)
 		}
 	}
+	s.finishCommitDeps(next)
 	clear(next)
 	s.nextReads.reads = next[:0]
 	if s.nextReads.index != nil {
@@ -173,7 +298,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
-	s.state = computedClean
+	s.nextReads.delayWakeAt = time.Time{}
 }
 
 func (s *nodeSubscriber) abortRecord() {
@@ -188,6 +313,7 @@ func (s *nodeSubscriber) abortRecord() {
 	}
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 }
 
 func (s *nodeSubscriber) clearDeps() {
@@ -201,6 +327,7 @@ func (s *nodeSubscriber) clearDeps() {
 	s.nextReads.index = nil
 	s.nextReads.readScope = false
 	s.nextReads.stillMoving = false
+	s.nextReads.delayWakeAt = time.Time{}
 	s.recording = false
 	s.state = computedDirty
 }
@@ -244,10 +371,83 @@ type idIndex struct {
 	byDisambigID     map[string]NodeID
 	semIDByNode      map[NodeID]string
 	semNodeByID      map[string]NodeID
-	prevSemIDByNode  map[NodeID]string
 	duplicateErrors  []error
 	rev              uint64
 	dirty            bool
+}
+
+type idIndexScratch struct {
+	staged        bool
+	idx           idIndex
+	semDirtyNodes map[NodeID]struct{}
+	semSubDirty   map[NodeID]struct{}
+	semDirtyOvs   map[NodeID]struct{}
+}
+
+func (s *idIndexScratch) reset() {
+	if s == nil {
+		return
+	}
+	s.staged = false
+	s.idx.reset()
+	clear(s.semDirtyNodes)
+	clear(s.semSubDirty)
+	clear(s.semDirtyOvs)
+}
+
+func (s *idIndexScratch) hasNodeSelfDirty(id NodeID) bool {
+	if s == nil || len(s.semDirtyNodes) == 0 {
+		return false
+	}
+	_, ok := s.semDirtyNodes[id]
+	return ok
+}
+
+func (s *idIndexScratch) hasNodeSubDirty(id NodeID) bool {
+	if s == nil || len(s.semSubDirty) == 0 {
+		return false
+	}
+	_, ok := s.semSubDirty[id]
+	return ok
+}
+
+// recordSemDirtyNode mirrors markSemanticsDirtyOnly's exact ancestor and
+// overlay-host closure without mutating live node or overlay dirty bits.
+func (s *idIndexScratch) recordSemDirtyNode(t *treeStore, n *RenderNode) {
+	if s == nil || t == nil || n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		if _, ok := isActiveVisibleOverlayHost(n); ok {
+			if s.semDirtyOvs == nil {
+				s.semDirtyOvs = make(map[NodeID]struct{}, 4)
+			}
+			s.semDirtyOvs[n.id] = struct{}{}
+		}
+		return
+	}
+	if s.semDirtyNodes == nil {
+		s.semDirtyNodes = make(map[NodeID]struct{}, 8)
+	}
+	s.semDirtyNodes[n.id] = struct{}{}
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.isOverlayHost() {
+			if _, ok := isActiveVisibleOverlayHost(p); ok {
+				if s.semDirtyOvs == nil {
+					s.semDirtyOvs = make(map[NodeID]struct{}, 4)
+				}
+				s.semDirtyOvs[p.id] = struct{}{}
+			}
+			return
+		}
+		if p.dirty&subDirtySemantics != 0 || s.hasNodeSubDirty(p.id) {
+			return
+		}
+		if s.semSubDirty == nil {
+			s.semSubDirty = make(map[NodeID]struct{}, 8)
+		}
+		s.semSubDirty[p.id] = struct{}{}
+	}
 }
 
 type idEntry struct {
@@ -344,9 +544,72 @@ func (idx *idIndex) reset() {
 	clear(idx.byDisambigID)
 	clear(idx.semIDByNode)
 	clear(idx.semNodeByID)
-	clear(idx.prevSemIDByNode)
+	clear(idx.duplicateErrors)
+	idx.duplicateErrors = idx.duplicateErrors[:0]
 	idx.rev = 0
 	idx.dirty = false
+}
+
+func (t *treeStore) stageIDIndexRebuild(s *idIndexScratch) *idIndex {
+	if t == nil {
+		return nil
+	}
+	if s == nil {
+		return &t.ids
+	}
+	if !t.ids.dirty {
+		s.staged = false
+		return &t.ids
+	}
+	s.reset()
+	s.idx.resetMaps()
+	s.idx.rev = t.ids.rev + 1
+	s.idx.dirty = false
+
+	root := t.rootNode()
+	if root != nil {
+		t.rebuildTrackA(root, &s.idx)
+		t.rebuildTrackB(root, &s.idx)
+	}
+	t.diffSemIDChanges(t.ids.semIDByNode, s.idx.semIDByNode, s)
+	s.staged = true
+	return &s.idx
+}
+
+// commitIDIndexRebuild atomically swaps the 7-map candidate index into t.ids
+// after PONR without heap allocation.
+func (t *treeStore) commitIDIndexRebuild(s *idIndexScratch) {
+	if t == nil || s == nil || !s.staged {
+		return
+	}
+	t.ids.pathByID, s.idx.pathByID = s.idx.pathByID, t.ids.pathByID
+	t.ids.idByPath, s.idx.idByPath = s.idx.idByPath, t.ids.idByPath
+	t.ids.explicitByBareID, s.idx.explicitByBareID = s.idx.explicitByBareID, t.ids.explicitByBareID
+	t.ids.disambigByID, s.idx.disambigByID = s.idx.disambigByID, t.ids.disambigByID
+	t.ids.byDisambigID, s.idx.byDisambigID = s.idx.byDisambigID, t.ids.byDisambigID
+	t.ids.semIDByNode, s.idx.semIDByNode = s.idx.semIDByNode, t.ids.semIDByNode
+	t.ids.semNodeByID, s.idx.semNodeByID = s.idx.semNodeByID, t.ids.semNodeByID
+	t.ids.duplicateErrors, s.idx.duplicateErrors = s.idx.duplicateErrors, t.ids.duplicateErrors
+	t.ids.rev = s.idx.rev
+	t.ids.dirty = false
+	for id := range s.semDirtyNodes {
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			n.dirty |= dirtySemantics
+		}
+	}
+	for id := range s.semSubDirty {
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			n.dirty |= subDirtySemantics
+		}
+	}
+	for id := range s.semDirtyOvs {
+		if ovNode := t.arena.resolve(id); ovNode != nil && ovNode.flags&flagDead == 0 {
+			if ov := ovNode.overlayCold(); ov != nil {
+				ov.ovDirty |= ovDirtySemantics
+			}
+		}
+	}
+	s.reset()
 }
 
 // rebuildIDIndex is the single authoritative entry point for rebuilding both
@@ -356,25 +619,13 @@ func (t *treeStore) rebuildIDIndex() {
 	if t == nil {
 		return
 	}
-	idx := &t.ids
-	idx.prevSemIDByNode, idx.semIDByNode = idx.semIDByNode, idx.prevSemIDByNode
-	idx.resetMaps()
-	clear(idx.duplicateErrors)
-	idx.duplicateErrors = idx.duplicateErrors[:0]
-	idx.rev++
-	idx.dirty = false
-
-	root := t.rootNode()
-	if root != nil {
-		t.rebuildTrackA(root)
-		t.rebuildTrackB(root)
-	}
-	t.diffSemIDChanges()
-	clear(idx.prevSemIDByNode)
+	var s idIndexScratch
+	t.ids.dirty = true
+	t.stageIDIndexRebuild(&s)
+	t.commitIDIndexRebuild(&s)
 }
 
-func (t *treeStore) rebuildTrackA(root *RenderNode) {
-	idx := &t.ids
+func (t *treeStore) rebuildTrackA(root *RenderNode, idx *idIndex) {
 	var entries []idEntry
 	reserved := make(map[string]struct{})
 	scopeCounts := make(map[string]map[nodeKind]int)
@@ -424,8 +675,7 @@ func (t *treeStore) rebuildTrackA(root *RenderNode) {
 	}
 }
 
-func (t *treeStore) rebuildTrackB(root *RenderNode) {
-	idx := &t.ids
+func (t *treeStore) rebuildTrackB(root *RenderNode, idx *idIndex) {
 	var semEntries []idEntry
 	semReserved := make(map[string]struct{})
 	collectSemIDEntries(root, idScope{}, false, false, false, &semEntries, semReserved)
@@ -466,19 +716,18 @@ func (t *treeStore) rebuildTrackB(root *RenderNode) {
 	}
 }
 
-func (t *treeStore) diffSemIDChanges() {
-	idx := &t.ids
-	for nid, nextID := range idx.semIDByNode {
-		if prevID, existed := idx.prevSemIDByNode[nid]; !existed || prevID != nextID {
+func (t *treeStore) diffSemIDChanges(prevSemID, nextSemID map[NodeID]string, s *idIndexScratch) {
+	for nid, nextID := range nextSemID {
+		if prevID, existed := prevSemID[nid]; !existed || prevID != nextID {
 			if n := t.arena.resolve(nid); n != nil {
-				t.markSemanticsDirtyOnly(n)
+				s.recordSemDirtyNode(t, n)
 			}
 		}
 	}
-	for nid := range idx.prevSemIDByNode {
-		if _, still := idx.semIDByNode[nid]; !still {
+	for nid := range prevSemID {
+		if _, still := nextSemID[nid]; !still {
 			if n := t.arena.resolve(nid); n != nil {
-				t.markSemanticsDirtyOnly(n)
+				s.recordSemDirtyNode(t, n)
 			}
 		}
 	}
@@ -719,10 +968,15 @@ type treeStore struct {
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool
 	verifyInsets             WindowInsets
+	verifyMotionMode         platform.MotionMode
+	verifyMotionEpoch        motionEpochState
+	verifyScale              float32
 	verifyScrollbarAutoHide  bool
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState
 	verifyPreInterruptTarget NodeID
+	postFrameReconcileDirty  []postFrameReconcileEntry
+	postFrameRootDirty       bool
 	ids                      idIndex
 	sem                      semExportState
 	observers                observerTreeState
@@ -735,6 +989,8 @@ type treeStore struct {
 	allowDuplicateIDs        bool
 	actionsDirty             bool
 	anim                     animClockState
+	presented                presentedStyleState
+	styleTx                  *styleFrameTx
 	leafMeasureHook          func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
 	beforePaintNode          func(*scene.Scene, *RenderNode)
 }
@@ -1395,25 +1651,20 @@ func (t *treeStore) commitRefs(nextRefs map[*Ref]NodeID) {
 	t.refs = nextRefs
 }
 
-func (t *treeStore) commitLiveRefs(root *RenderNode) {
-	if t == nil {
-		return
-	}
+func collectLiveRefsInto(root *RenderNode, dst *map[*Ref]NodeID) {
 	if root == nil {
-		t.commitRefs(nil)
 		return
 	}
-	var live map[*Ref]NodeID
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
 			return
 		}
 		if r := nodeRef(n); r != nil {
-			if live == nil {
-				live = make(map[*Ref]NodeID)
+			if *dst == nil {
+				*dst = make(map[*Ref]NodeID)
 			}
-			live[r] = n.id
+			(*dst)[r] = n.id
 		}
 		if n.isOverlayHost() {
 			ov := n.overlayCold()
@@ -1426,7 +1677,51 @@ func (t *treeStore) commitLiveRefs(root *RenderNode) {
 		}
 	}
 	walk(root)
-	t.commitRefs(live)
+}
+
+func (t *treeStore) collectLiveRefs(root *RenderNode) map[*Ref]NodeID {
+	if t == nil || root == nil {
+		return nil
+	}
+	var live map[*Ref]NodeID
+	collectLiveRefsInto(root, &live)
+	return live
+}
+
+func (t *treeStore) commitStagedRefs(staged *map[*Ref]NodeID) {
+	if t == nil || staged == nil || (len(t.refs) == 0 && len(*staged) == 0) {
+		return
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	for r, oldID := range t.refs {
+		if _, stillHere := (*staged)[r]; !stillHere && writeExternal && r.ownerTree == t && r.boundNode == oldID {
+			r.unbind()
+		}
+	}
+	if writeExternal {
+		for r, newID := range *staged {
+			r.bindToTree(t, newID)
+		}
+	}
+	if len(*staged) == 0 {
+		if t.refs != nil {
+			clear(t.refs)
+			if *staged == nil {
+				*staged = t.refs
+			}
+			t.refs = nil
+		}
+		return
+	}
+	t.refs, *staged = *staged, t.refs
+	clear(*staged)
+}
+
+func (t *treeStore) commitLiveRefs(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	t.commitRefs(t.collectLiveRefs(root))
 }
 
 func (t *treeStore) pruneDeadRefs() {
@@ -1561,25 +1856,20 @@ func (t *treeStore) commitTextFieldHosts(nextStates map[*TextFieldState]NodeID) 
 	t.textFieldHosts = nextHosts
 }
 
-func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
-	if t == nil {
-		return
-	}
+func collectLiveTextFieldHostsInto(root *RenderNode, dst *map[*TextFieldState]NodeID) {
 	if root == nil {
-		t.commitTextFieldHosts(nil)
 		return
 	}
-	var live map[*TextFieldState]NodeID
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
 			return
 		}
 		if st := nodeTextFieldState(n); st != nil {
-			if live == nil {
-				live = make(map[*TextFieldState]NodeID)
+			if *dst == nil {
+				*dst = make(map[*TextFieldState]NodeID)
 			}
-			live[st] = n.id
+			(*dst)[st] = n.id
 		}
 		if n.isOverlayHost() {
 			ov := n.overlayCold()
@@ -1592,7 +1882,149 @@ func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
 		}
 	}
 	walk(root)
-	t.commitTextFieldHosts(live)
+}
+
+func (t *treeStore) collectLiveTextFieldHosts(root *RenderNode) map[*TextFieldState]NodeID {
+	if t == nil || root == nil {
+		return nil
+	}
+	var live map[*TextFieldState]NodeID
+	collectLiveTextFieldHostsInto(root, &live)
+	return live
+}
+
+// validateTextFieldHostAppOwnership verifies cross-App ownership before PONR
+// without mutating any external TextFieldState field (no initDeps/bindApp).
+func (t *treeStore) validateTextFieldHostAppOwnership(nextStates map[*TextFieldState]NodeID) {
+	if t == nil || len(nextStates) == 0 {
+		return
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	if !writeExternal || t.app == nil {
+		return
+	}
+	for st, newID := range nextStates {
+		if oldEntry, ok := t.textFieldHosts[st]; ok && oldEntry.nodeID == newID {
+			continue
+		}
+		checkOwnerMatch(st.ownerApp, t.app, "EditableText")
+	}
+}
+
+func (t *treeStore) textFieldHostsEqual(nextStates map[*TextFieldState]NodeID) bool {
+	if len(t.textFieldHosts) != len(nextStates) {
+		return false
+	}
+	for st, newID := range nextStates {
+		oldEntry, ok := t.textFieldHosts[st]
+		if !ok || oldEntry.nodeID != newID {
+			return false
+		}
+	}
+	return true
+}
+
+// stageTextFieldHosts pre-allocates subscriber structs before PONR without
+// mutating external TextFieldState objects (st.initDeps/bindApp run after PONR).
+func (t *treeStore) stageTextFieldHosts(nextStates map[*TextFieldState]NodeID, nextHosts *map[*TextFieldState]textFieldHostEntry) (changed bool) {
+	if t == nil || nextHosts == nil {
+		return false
+	}
+	if (len(t.textFieldHosts) == 0 && len(nextStates) == 0) || t.textFieldHostsEqual(nextStates) {
+		clear(*nextHosts)
+		return false
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	clear(*nextHosts)
+	if len(nextStates) == 0 {
+		return true
+	}
+	if *nextHosts == nil {
+		*nextHosts = make(map[*TextFieldState]textFieldHostEntry, len(nextStates))
+	}
+	for st, newID := range nextStates {
+		if oldEntry, ok := t.textFieldHosts[st]; ok && oldEntry.nodeID == newID {
+			(*nextHosts)[st] = oldEntry
+			continue
+		}
+		entry := textFieldHostEntry{nodeID: newID}
+		if writeExternal {
+			entry.textSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableText,
+				state:  computedClean,
+			}
+			entry.selSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableSelection,
+				state:  computedClean,
+			}
+		}
+		(*nextHosts)[st] = entry
+	}
+	return true
+}
+
+func (t *treeStore) commitStagedTextFieldHosts(stagedStates *map[*TextFieldState]NodeID, stagedHosts *map[*TextFieldState]textFieldHostEntry) {
+	if t == nil || stagedStates == nil || stagedHosts == nil {
+		return
+	}
+	nextStates := *stagedStates
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	for st, oldEntry := range t.textFieldHosts {
+		if newID, keep := nextStates[st]; keep && newID == oldEntry.nodeID {
+			continue
+		}
+		if writeExternal {
+			st.breakUndoCoalescing()
+			if oldEntry.textSub != nil {
+				st.textDep.src.subs.remove(oldEntry.textSub)
+			}
+			if oldEntry.selSub != nil {
+				st.selDep.src.subs.remove(oldEntry.selSub)
+			}
+		}
+		if oldNode := t.arena.resolve(oldEntry.nodeID); oldNode != nil && oldNode.cold != nil && oldNode.cold.editable != nil {
+			if oldNode.cold.editable.committedState == st {
+				oldNode.cold.editable.committedState = nil
+			}
+		}
+	}
+	if len(nextStates) == 0 {
+		if t.textFieldHosts != nil {
+			clear(t.textFieldHosts)
+			if *stagedHosts == nil {
+				*stagedHosts = t.textFieldHosts
+			}
+			t.textFieldHosts = nil
+		}
+		return
+	}
+	for st, entry := range *stagedHosts {
+		if oldEntry, ok := t.textFieldHosts[st]; ok && oldEntry.nodeID == entry.nodeID {
+			continue
+		}
+		if writeExternal {
+			st.initDeps()
+			st.bindApp(t.app, "EditableText")
+			st.textDep.src.subs.add(entry.textSub)
+			st.selDep.src.subs.add(entry.selSub)
+			if newNode := t.arena.resolve(entry.nodeID); newNode != nil && newNode.cold != nil && newNode.cold.editable != nil {
+				newNode.cold.editable.committedState = st
+			}
+		}
+	}
+	t.textFieldHosts, *stagedHosts = *stagedHosts, t.textFieldHosts
+	clear(*stagedHosts)
+}
+
+func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	t.commitTextFieldHosts(t.collectLiveTextFieldHosts(root))
 }
 
 func (t *treeStore) pruneDeadTextFieldHosts() {
@@ -1619,16 +2051,17 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
-	if t.canTrackAnim() {
+	if t.canRecordAnimState() {
 		t.anim.clearNode(n.id)
-		if t.win != nil {
-			t.win.timers.cancelByOwner(n.id)
-			t.win.timers.cancelInternalByOwner(n.id)
-			t.win.async.cancelByOwner(n.id)
-			t.win.app.cancelSystemOpsByOwner(t.win, n.id)
-			t.win.cancelFilePanelsByOwnerNode(n.id)
-			t.win.onNodeDeadExternalDragOut(n.id)
-		}
+		delete(t.presented.prevMap, n.id)
+	}
+	if t.isLiveAnimTree() && t.win != nil {
+		t.win.timers.cancelByOwner(n.id)
+		t.win.timers.cancelInternalByOwner(n.id)
+		t.win.async.cancelByOwner(n.id)
+		t.win.app.cancelSystemOpsByOwner(t.win, n.id)
+		t.win.cancelFilePanelsByOwnerNode(n.id)
+		t.win.onNodeDeadExternalDragOut(n.id)
 	}
 	delete(t.sem.relationHosts, n.id)
 	if n.layoutID != invalidLayoutID {
@@ -1694,6 +2127,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		clear(c.envScopes)
 		c.envScopes = nil
 		c.theme = nil
+		c.anim = nil
 		clear(c.eachMap)
 		c.eachMap = nil
 		c.boundary = nil

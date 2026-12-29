@@ -83,7 +83,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -98,7 +98,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)

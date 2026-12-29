@@ -183,8 +183,8 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 					t.Helper()
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "txt")
 					mt := n.cold.text
-					st := mt.buildTextStyle(mt.lastScale, mt.lastRTL)
-					opt := mt.layoutOptions(mt.lastMaxWidth, mt.lastWrap, mt.lastBreakWords, mt.lastScale)
+					st := mt.buildTextStyle(mt.lastScale, mt.lastRTL, mt.lastEnv)
+					opt := mt.layoutOptions(mt.lastMaxWidth, mt.lastWrap, mt.lastBreakWords, mt.lastScale, mt.lastEnv)
 					altPara := hc.win.pipeline.fonts.Layout("hello\nother", st, opt)
 					assertParagraphPublicFieldsEqual(t, mt.para, altPara)
 					mt.para = altPara

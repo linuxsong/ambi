@@ -1009,7 +1009,7 @@ func (st *presentRestartState) allocExecutedExplicitScroll(cmd scrollCommand) *e
 
 // rollbackScrollFrameMutations restores scroll offsets and pendingSettlement slots
 // mutated during an aborted frame while leaving win.scroll.commands intact for replay.
-func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
+func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, skipOffsets []NodeID) {
 	if p == nil || p.verifyOnly || p.win == nil || st == nil {
 		return
 	}
@@ -1054,6 +1054,9 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 		restoreFlash(u.flashExt[i])
 	}
 	restoreOffset := func(o scrollOffsetUndo) {
+		if slices.Contains(skipOffsets, o.nodeID) {
+			return
+		}
 		n := p.tree.arena.resolve(o.nodeID)
 		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
 			return
@@ -1818,11 +1821,11 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 	var caretTop, caretBottom float32
 	if ec.state.text == "" {
 		caretTop = 0
-		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft)
+		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft, p.textLayoutEnv(ec.textScaleFixed))
 	} else {
 		placedPx := editableWrapWidthPx(contentRect.Width, scale)
 		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
 		if blocks == nil {
 			return false
 		}

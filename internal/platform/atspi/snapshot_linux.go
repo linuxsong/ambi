@@ -100,38 +100,39 @@ type nodeEntry struct {
 }
 
 type pubNode struct {
-	id            uint64
-	incarnation   uint64
-	parentID      uint64
-	indexInParent int32
-	children      []uint64
-	ifaces        ifaceMask
-	role          Role
-	rawRole       string
-	actionNodeID  string
-	accessibleID  string
-	name          string
-	description   string
-	states        [2]uint32
-	attrs         []attrKV
-	actions       []actionEntry
-	value         pubValue
-	table         *pubTable
-	tableCell     *pubTableCell
-	selection     *pubSelection
-	text          *pubText
-	fp            actionFingerprint
-	screenRect    rectI32
-	windowRect    rectI32
-	parentRect    rectI32
-	parentOriginX int64
-	parentOriginY int64
-	layer         ComponentLayer
-	mdiZOrder     int16
-	alpha         float64
-	focusable     bool
-	selected      bool
-	isHeaderRow   bool
+	id                 uint64
+	incarnation        uint64
+	parentID           uint64
+	indexInParent      int32
+	children           []uint64
+	ifaces             ifaceMask
+	role               Role
+	rawRole            string
+	actionNodeID       string
+	accessibleID       string
+	name               string
+	description        string
+	states             [2]uint32
+	attrs              []attrKV
+	actions            []actionEntry
+	value              pubValue
+	table              *pubTable
+	tableCell          *pubTableCell
+	selection          *pubSelection
+	text               *pubText
+	fp                 actionFingerprint
+	screenRect         rectI32
+	windowRect         rectI32
+	parentRect         rectI32
+	parentOriginX      int64
+	parentOriginY      int64
+	layer              ComponentLayer
+	mdiZOrder          int16
+	alpha              float64
+	focusable          bool
+	selected           bool
+	isHeaderRow        bool
+	activeDescendantID uint64
 }
 
 func (n *pubNode) rectForCoord(coord uint32) rectI32 {
@@ -148,14 +149,16 @@ func (n *pubNode) rectForCoord(coord uint32) rectI32 {
 }
 
 type winSnapshot struct {
-	winID     uint64
-	winEpoch  uint64
-	pubEpoch  uint64
-	order     uint64
-	rootID    uint64
-	queue     *epochWriteQueue
-	nodes     map[uint64]*pubNode
-	sortedIDs []uint64
+	winID          uint64
+	winEpoch       uint64
+	pubEpoch       uint64
+	order          uint64
+	rootID         uint64
+	fallbackSlotID uint64
+	windowActive   bool
+	queue          *epochWriteQueue
+	nodes          map[uint64]*pubNode
+	sortedIDs      []uint64
 }
 
 type busSnapshot struct {
@@ -699,6 +702,7 @@ func (bc *buildContext) projectActiveDescendants() {
 		container.states[1] &^= focusedBit[1]
 		container.states[0] |= managesBit[0]
 		container.states[1] |= managesBit[1]
+		container.activeDescendantID = targetID
 		target.states[0] |= focusedBit[0]
 		target.states[1] |= focusedBit[1]
 	}

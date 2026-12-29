@@ -3,7 +3,14 @@ package core_test
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"image"
+	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -415,4 +422,101 @@ func TestPublicAPIContracts(t *testing.T) {
 	_ = m16c1b.disposeFile(nil)
 	_ = m16c1b.disposeFiles(nil)
 	_ = m16c1b.disposePkg(nil)
+}
+
+func TestAnimatedPublicAPIContracts(t *testing.T) {
+	t.Parallel()
+
+	// Lock Source[T] conformance across all 5 allowed types.
+	var _ core.Source[float32] = (*core.Animated[float32])(nil)
+	var _ core.Source[core.Point] = (*core.Animated[core.Point])(nil)
+	var _ core.Source[core.Size] = (*core.Animated[core.Size])(nil)
+	var _ core.Source[core.Color] = (*core.Animated[core.Color])(nil)
+	var _ core.Source[core.Rect] = (*core.Animated[core.Rect])(nil)
+
+	// Ensure Animated[T] does NOT implement ReadSource[T].
+	var a any = (*core.Animated[float32])(nil)
+	if _, ok := a.(core.ReadSource[float32]); ok {
+		t.Fatal("Animated[T] must not implement ReadSource[T]")
+	}
+
+	// Compile-time exact signature lock (ADR-032:112).
+	sigs := struct {
+		value     func(*core.Animated[float32], core.FrameClock) float32
+		animating func(*core.Animated[float32], core.FrameClock) bool
+		target    func(*core.Animated[float32]) float32
+		animateTo func(*core.Animated[float32], *core.Cx, float32, core.Timing) *core.Animated[float32]
+		keyframes func(*core.Animated[float32], *core.Cx, core.Timing, ...float32) *core.Animated[float32]
+		loop      func(*core.Animated[float32], *core.Cx, core.Timing, ...float32) *core.Animated[float32]
+		set       func(*core.Animated[float32], float32)
+		onSettled func(*core.Animated[float32], func(*core.Cx))
+	}{
+		value:     (*core.Animated[float32]).Value,
+		animating: (*core.Animated[float32]).Animating,
+		target:    (*core.Animated[float32]).Target,
+		animateTo: (*core.Animated[float32]).AnimateTo,
+		keyframes: (*core.Animated[float32]).Keyframes,
+		loop:      (*core.Animated[float32]).Loop,
+		set:       (*core.Animated[float32]).Set,
+		onSettled: (*core.Animated[float32]).OnSettled,
+	}
+	if sigs.value == nil || sigs.animating == nil || sigs.target == nil || sigs.animateTo == nil ||
+		sigs.keyframes == nil || sigs.loop == nil || sigs.set == nil || sigs.onSettled == nil {
+		t.Fatal("Animated[T] exported signatures must be non-nil")
+	}
+
+	// Lock exact exported method count (8 methods).
+	rt := reflect.TypeFor[*core.Animated[float32]]()
+	wantMethods := map[string]bool{
+		"Value":     true,
+		"Animating": true,
+		"Target":    true,
+		"AnimateTo": true,
+		"Keyframes": true,
+		"Loop":      true,
+		"Set":       true,
+		"OnSettled": true,
+	}
+	if rt.NumMethod() != len(wantMethods) {
+		t.Fatalf("Animated[T] exported method count = %d, want %d", rt.NumMethod(), len(wantMethods))
+	}
+	for m := range rt.Methods() {
+		if !wantMethods[m.Name] {
+			t.Fatalf("unexpected exported method on Animated[T]: %s", m.Name)
+		}
+	}
+
+	// go/types negative compilation lock requires host go/importer (os/exec pipe), unavailable on js/wasm.
+	if runtime.GOOS == "js" {
+		return
+	}
+	typeCheck := func(src string) error {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "check.go", src, 0)
+		if err != nil {
+			return err
+		}
+		conf := types.Config{Importer: importer.ForCompiler(fset, "source", nil)}
+		_, err = conf.Check("p", fset, []*ast.File{f}, nil)
+		return err
+	}
+	const validSrc = `package p
+import "github.com/linuxsong/ambi/core"
+var (
+	_ core.Animated[float32]
+	_ core.Animated[core.Point]
+	_ core.Animated[core.Size]
+	_ core.Animated[core.Color]
+	_ core.Animated[core.Rect]
+)
+`
+	if err := typeCheck(validSrc); err != nil {
+		t.Fatalf("valid Animated instantiations failed type-check: %v", err)
+	}
+	for _, bad := range []string{"bool", "string"} {
+		src := "package p\nimport \"github.com/linuxsong/ambi/core\"\nvar _ core.Animated[" + bad + "]\n"
+		if err := typeCheck(src); err == nil {
+			t.Fatalf("Animated[%s] unexpectedly passed type-check", bad)
+		}
+	}
 }

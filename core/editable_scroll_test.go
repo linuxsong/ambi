@@ -555,7 +555,7 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 		if redNode.flags&(flagScrollable|flagClips) != 0 {
 			t.Fatalf("redacted multi-line must clear flagScrollable and flagClips, got %v", redNode.flags)
 		}
-		ins := buildInspectEditableText(redNode, redNode.editableCold())
+		ins := buildInspectEditableText(redNode, redNode.editableCold(), hcRed.win.pipeline.textLayoutEnv(redNode.editableCold().textScaleFixed))
 		if !ins.Redacted || ins.Content != "" {
 			t.Fatalf("redacted inspect leaked content: %+v", ins)
 		}

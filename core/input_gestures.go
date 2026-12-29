@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-const defaultDragThresholdSq = 16.0
-
 type dragState uint8
 
 const (
@@ -182,8 +180,11 @@ func (r *inputRouter) initPendingDragForTarget(sess *pointerSession, dragTarget 
 	t := r.tree()
 	var localStart Point
 	if t != nil {
-		if bounds, valid := nodeLiveBounds(t, t.arena.resolve(dragTarget)); valid {
-			localStart = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+		targetNode := t.arena.resolve(dragTarget)
+		if _, valid := nodeLiveBounds(t, targetNode); valid {
+			if local, ok := windowToNodeLocal(t, targetNode, pos); ok {
+				localStart = local
+			}
 		}
 	}
 	sess.drag = pointerDrag{
@@ -267,7 +268,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
+		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)
@@ -370,7 +371,9 @@ func (r *inputRouter) invokeDrag(
 	}
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, pos); ok {
+			ev.LocalPosition = local
+		}
 	}
 	if phase == DragStart {
 		ev.LocalPosition = localStart
@@ -529,7 +532,9 @@ func (r *inputRouter) deliverDeferredDragCancel(ob dragCancelObligation) {
 		if n := t.arena.resolve(ob.targetID); nodeCanReceiveDrag(t, n) {
 			if bounds, valid := nodeLiveBounds(t, n); valid {
 				ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-				ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+				if local, ok := windowToNodeLocal(t, n, ev.Position); ok {
+					ev.LocalPosition = local
+				}
 			}
 			fn := n.cold.interact.onDrag
 			cx, depth := r.pushEventCx(t, n, r.eventNow())
@@ -649,7 +654,13 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			Position:   pos,
 		}
 		if bounds, valid := nodeLiveBounds(t, n); valid {
-			ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+			if source == ContextMenuPointer {
+				if local, ok := windowToNodeLocal(t, n, pos); ok {
+					ev.LocalPosition = local
+				}
+			} else {
+				ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+			}
 		}
 		if r.invokeNodeContextMenu(t, n, ev, onMenu, wraps) {
 			return true

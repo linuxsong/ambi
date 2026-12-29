@@ -654,9 +654,12 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.unwindPresentFailure(&presentSt)
-		} else if !hiddenDismissEnqueued {
+			return
+		}
+		if !hiddenDismissEnqueued {
 			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
+		p.tree.clearMigratedPrevOps()
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
@@ -735,6 +738,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if !p.verifyOnly {
 		scrollChanged = len(p.dirtyScrollPrev) > 0
 		p.commitDirtyScrollPrev()
+		p.commitDirtyPinnedPrev()
 		if p.win != nil {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
@@ -747,6 +751,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
+	p.tree.clearMigratedPrevOps()
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
 

@@ -244,17 +244,27 @@ type paintAnimTxEntry struct {
 	delayAt time.Time
 }
 
+type pinnedRowTxEntry struct {
+	row            *RenderNode
+	prevSourceID   NodeID
+	prevGeom       pinnedRowGeom
+	wasInDirtyPrev bool
+}
+
 type styleFrameTx struct {
-	active           bool
-	dynEntries       []dynStyleTxEntry
-	dynIndex         map[NodeID]int
-	animEntries      []animTxEntry
-	animIndex        map[NodeID]int
-	paintAnimPool    map[NodeID]paintAnimTxEntry
-	presentedNodes   []NodeID
-	presentedSeen    map[NodeID]struct{}
-	themeShells      []*RenderNode
-	overlayTextHosts []*RenderNode
+	active              bool
+	effectActiveChanged bool
+	dynEntries          []dynStyleTxEntry
+	dynIndex            map[NodeID]int
+	animEntries         []animTxEntry
+	animIndex           map[NodeID]int
+	paintAnimPool       map[NodeID]paintAnimTxEntry
+	pinnedEntries       []pinnedRowTxEntry
+	pinnedIndex         map[NodeID]int
+	presentedNodes      []NodeID
+	presentedSeen       map[NodeID]struct{}
+	themeShells         []*RenderNode
+	overlayTextHosts    []*RenderNode
 }
 
 func (p *framePipeline) beforePublishStep(step int) {
@@ -283,6 +293,7 @@ func (p *framePipeline) clearStyleAnimTx() {
 	}
 	tx := &p.styleTx
 	tx.active = false
+	tx.effectActiveChanged = false
 	clear(tx.dynEntries)
 	tx.dynEntries = tx.dynEntries[:0]
 	clear(tx.dynIndex)
@@ -290,6 +301,9 @@ func (p *framePipeline) clearStyleAnimTx() {
 	tx.animEntries = tx.animEntries[:0]
 	clear(tx.animIndex)
 	clear(tx.paintAnimPool)
+	clear(tx.pinnedEntries)
+	tx.pinnedEntries = tx.pinnedEntries[:0]
+	clear(tx.pinnedIndex)
 	tx.presentedNodes = tx.presentedNodes[:0]
 	clear(tx.presentedSeen)
 	clear(tx.themeShells)
@@ -369,6 +383,44 @@ func (p *framePipeline) removeDirtyScrollPrev(n *RenderNode, sc *scrollCold) {
 	}
 }
 
+func (p *framePipeline) removeDirtyPinnedPrev(row *RenderNode, pr *pinnedRowCold) {
+	if !pr.inDirtyPrev {
+		return
+	}
+	pr.inDirtyPrev = false
+	for i := len(p.dirtyPinnedPrev) - 1; i >= 0; i-- {
+		if p.dirtyPinnedPrev[i] == row.id {
+			p.dirtyPinnedPrev = slices.Delete(p.dirtyPinnedPrev, i, i+1)
+			break
+		}
+	}
+}
+
+func (p *framePipeline) rollbackPinnedRowEntries(tx *styleFrameTx) {
+	if len(tx.pinnedEntries) == 0 {
+		return
+	}
+	p.pendingBindingsSync = true
+	for i := range tx.pinnedEntries {
+		e := &tx.pinnedEntries[i]
+		row := e.row
+		if row == nil || row.flags&flagDead != 0 {
+			continue
+		}
+		if pr := row.pinnedRowCold(); pr != nil {
+			pr.sourceID = e.prevSourceID
+			pr.geom = e.prevGeom
+			if !e.wasInDirtyPrev {
+				p.removeDirtyPinnedPrev(row, pr)
+			}
+		}
+		if p.tree != nil {
+			p.tree.markDirty(row, dirtySummary|dirtyPaint|dirtySemantics)
+			p.tree.observers.dirty = true
+		}
+	}
+}
+
 func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 	if p == nil || !p.styleTx.active {
 		return snapRestored
@@ -380,6 +432,7 @@ func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 			snapRestored = append(snapRestored, tx.dynEntries[i].node.id)
 		}
 	}
+	p.rollbackPinnedRowEntries(tx)
 	if p.tree != nil {
 		for i := range tx.dynEntries {
 			e := &tx.dynEntries[i]
@@ -443,6 +496,25 @@ func (tx *styleFrameTx) hasAnimEntry(id NodeID) bool {
 	}
 	_, ok := tx.animIndex[id]
 	return ok
+}
+
+func (tx *styleFrameTx) recordPinnedRowBaseline(row *RenderNode, pr *pinnedRowCold) {
+	if tx == nil || !tx.active || row == nil || pr == nil {
+		return
+	}
+	if _, exists := tx.pinnedIndex[row.id]; exists {
+		return
+	}
+	if tx.pinnedIndex == nil {
+		tx.pinnedIndex = make(map[NodeID]int, 4)
+	}
+	tx.pinnedIndex[row.id] = len(tx.pinnedEntries)
+	tx.pinnedEntries = append(tx.pinnedEntries, pinnedRowTxEntry{
+		row:            row,
+		prevSourceID:   pr.sourceID,
+		prevGeom:       pr.geom,
+		wasInDirtyPrev: pr.inDirtyPrev,
+	})
 }
 
 func (tx *styleFrameTx) recordScrollRuntimeBaseline(n *RenderNode, sc *scrollCold, wasScrollable bool) {
@@ -536,6 +608,9 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 			p.commitEmptyRootPublish(st)
 		} else if st.skipPaint {
 			p.render.visualStale = true
+			if p.tree != nil && len(p.tree.pinnedRowIDs) > 0 && len(p.dirtyScrollPrev) > 0 {
+				p.tree.sem.pinnedScrollPending = true
+			}
 		}
 	}
 

@@ -264,23 +264,27 @@ func (p *framePipeline) recordZeroOpacityChildrenOccluders(n *RenderNode, border
 	if pushedClip {
 		p.pushPresentedClipForNode(n, borderW, radii)
 	}
-	prevShiftLen := len(p.scrollbar.scrollShiftStack)
-	prevCurXF := p.scrollbar.curXF
-	pushedShift := false
-	if n.flags&flagScrollable != 0 {
-		if scCold := n.scrollCold(); scCold != nil {
-			sh := scCold.presentedScrollShift(scale)
-			p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, sh)
-			p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
-			pushedShift = true
+	if isPinnedRowActive(n) {
+		p.recordZeroOpacityPinnedRowOccluders(n, scale)
+	} else {
+		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		prevCurXF := p.scrollbar.curXF
+		pushedShift := false
+		if n.flags&flagScrollable != 0 {
+			if scCold := n.scrollCold(); scCold != nil {
+				sh := scCold.presentedScrollShift(scale)
+				p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, sh)
+				p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
+				pushedShift = true
+			}
 		}
-	}
-	for _, ch := range n.children {
-		p.recordZeroOpacityOccluders(ch, scale)
-	}
-	if pushedShift {
-		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
-		p.scrollbar.curXF = prevCurXF
+		for _, ch := range n.children {
+			p.recordZeroOpacityOccluders(ch, scale)
+		}
+		if pushedShift {
+			p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+			p.scrollbar.curXF = prevCurXF
+		}
 	}
 	if pushedClip {
 		p.popPresentedClip()
@@ -388,7 +392,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			active[axis] = hoverMatches || dragMatches
 		}
 	}
-	geoms := computeScrollbarGeometryWith(n, rs, s, active, p.paintWantScaleLayer)
+	geoms := computeScrollbarGeometryWith(p.tree, n, rs, s, active, p.paintWantScaleLayer)
 	now := p.scrollbarSampleNow()
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))

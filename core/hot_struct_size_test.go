@@ -234,6 +234,16 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(DivElement{}); got != 144 {
 		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
 	}
+	if got := unsafe.Sizeof(PinnedRowSpec{}); got != 48 {
+		t.Fatalf("sizeof(PinnedRowSpec) = %d, want 48", got)
+	}
+	if got := typePtrData(reflect.TypeFor[PinnedRowSpec]()); got != 8 {
+		t.Fatalf("ptrdata(PinnedRowSpec) = %d, want 8", got)
+	}
+	assertComparable[PinnedRowSpec]()
+	if got := unsafe.Sizeof(PinnedRowElement{}); got != 184 {
+		t.Fatalf("sizeof(PinnedRowElement) = %d, want 184 (<= 192 cap)", got)
+	}
 	if got := unsafe.Sizeof(CanvasElement{}); got > 144 {
 		t.Fatalf("sizeof(CanvasElement) = %d, want <= 144", got)
 	}

@@ -938,6 +938,9 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	clear(win.announcements)
 	win.announcements = nil
 	pipe.dirtyScrollPrev = nil
+	pipe.dirtyPinnedPrev = nil
+	tree.pinnedRowIDs = nil
+	tree.migratedPrevOps = nil
 	pipe.lifecycle = lifecycleHub{
 		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
 		onUnmountBatchDone: pipe.lifecycle.onUnmountBatchDone,

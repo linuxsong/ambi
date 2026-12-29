@@ -874,10 +874,12 @@ func computeNodeVisibility(t *treeStore, n *RenderNode, viewport Rect, opts Visi
 	return result
 }
 
-func nodePaddingBoxInWindow(a *RenderNode, shift Point) Rect {
-	rs, _ := a.effectiveResolvedStyle()
-	borderW := resolvedBorderWidths(rs, a.effectiveLayoutDir())
-	return shiftRect(paddingBoxRect(a.bounds, borderW), -shift.X, -shift.Y)
+func observerPaddingBoxInWindow(t *treeStore, a *RenderNode, shift Point, hasPinnedX bool, pinnedXF, innerShiftX, scale float32) Rect {
+	pb := nodePaddingBox(t, a, scale)
+	if pb.Empty() {
+		return Rect{}
+	}
+	return observerRectInWindow(pb, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
 }
 
 func accumulateStaticClip64(staticClip *rect64, hasStaticClip *bool, sc64 rect64) bool {
@@ -967,15 +969,18 @@ func computeNodeVisibilityFromAncestors(
 	hasStaticClip := false
 	var staticClip rect64
 	var shift Point
+	hasPinnedX := false
+	var pinnedXF, innerShiftX float32
+	var occluders pinnedOccluderSet
 	scale := normalizeScale(t.presentedScale)
 
 	// Single outer-to-inner streaming pass preserving exact nesting order of static clips and scroll viewports.
-	for _, a := range slices.Backward(anc) {
+	for i, a := range slices.Backward(anc) {
 		if a.flags&(flagDead|flagHidden) != 0 {
 			return VisibilityInfo{}
 		}
 		if a.flags&flagScrollable != 0 {
-			vp := nodePaddingBoxInWindow(a, shift)
+			vp := observerPaddingBoxInWindow(t, a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
 			if vp.Empty() {
 				return VisibilityInfo{}
 			}
@@ -985,13 +990,17 @@ func computeNodeVisibilityFromAncestors(
 			}
 			if sc := a.scrollCold(); sc != nil {
 				d := sc.presentedScrollShift(scale)
-				shift.X += d.X
+				if hasPinnedX {
+					innerShiftX += d.X
+				} else {
+					shift.X += d.X
+				}
 				shift.Y += d.Y
 			}
 			continue
 		}
 		if a.flags&flagClips != 0 {
-			scRect := nodePaddingBoxInWindow(a, shift)
+			scRect := observerPaddingBoxInWindow(t, a, shift, hasPinnedX, pinnedXF, innerShiftX, scale)
 			if scRect.Empty() {
 				return VisibilityInfo{}
 			}
@@ -1000,19 +1009,21 @@ func computeNodeVisibilityFromAncestors(
 				return VisibilityInfo{}
 			}
 		}
+		if isPinnedRowActive(a) {
+			directChild := n
+			if i > 0 {
+				directChild = anc[i-1]
+			}
+			applyObserverPinnedAncestor(t, a, directChild, scale, &occluders, &hasPinnedX, &pinnedXF, &innerShiftX)
+		}
 	}
 
 	// Project target rect preserving zero-area sentinel coordinates.
-	elem64, ok := toRect64(Rect{
-		X:      n.bounds.X - shift.X,
-		Y:      n.bounds.Y - shift.Y,
-		Width:  n.bounds.Width,
-		Height: n.bounds.Height,
-	})
+	elem64, ok := toRect64(observerRectInWindow(n.bounds, shift, hasPinnedX, pinnedXF, innerShiftX, scale))
 	if !ok {
 		return VisibilityInfo{}
 	}
-	return finalizeVisibilityIntersection(elem64, elemArea, isSentinel, hasStaticClip, staticClip, eff, opts.Threshold)
+	return finalizeVisibilityWithOccluders(elem64, elemArea, isSentinel, hasStaticClip, staticClip, eff, opts.Threshold, &occluders)
 }
 
 func (p *framePipeline) promotePendingVisRemovals() bool {

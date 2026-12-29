@@ -269,22 +269,93 @@ func TestWebTextStateTransitions(t *testing.T) {
 			t.Fatalf("want textModeIME, got %d", wantMode)
 		}
 		return 7, 1, false
-	})
+	}, false)
 	if !shouldSend || linkOv || peekCalls != 1 || snap.textBridgeNodeID != 7 || snap.textBridgeLinkSeq != 1 {
 		t.Fatalf("initial link peek mismatch: send=%t ov=%t calls=%d snap=%+v", shouldSend, linkOv, peekCalls, snap)
 	}
 	_, _, _, shouldSend, _ = lp.applyTransitionWithLink(true, false, func(webTextMode) (uint32, uint64, bool) {
 		peekCalls++
 		return 9, 2, false
-	})
+	}, false)
 	if shouldSend || peekCalls != 1 {
 		t.Fatalf("sameBaseTextWireSnap must short-circuit without peeking link: send=%t calls=%d", shouldSend, peekCalls)
 	}
 	lp.setDeclared(&platform.TextInput{ID: "f1", X: 5, Y: 6, W: 30, H: 20})
 	_, _, snap, shouldSend, linkOv = lp.applyTransitionWithLink(true, false, func(webTextMode) (uint32, uint64, bool) {
 		return 9, maxSafeJSInt, true
-	})
+	}, false)
 	if !shouldSend || !linkOv || snap.textBridgeNodeID != 0 || snap.textBridgeLinkSeq != maxSafeJSInt {
 		t.Fatalf("link overflow snap mismatch: send=%t ov=%t snap=%+v", shouldSend, linkOv, snap)
+	}
+}
+
+func TestWebTextStateForceSend(t *testing.T) {
+	cases := []struct {
+		name          string
+		input         *platform.TextInput
+		active        bool
+		wantMode      webTextMode
+		wantSend      bool
+		wantGen       uint64
+		wantPeekCalls int
+		wantNodeID    uint32
+		wantLinkSeq   uint64
+	}{
+		{
+			name:          "ime_resends_without_gen_bump",
+			input:         &platform.TextInput{ID: "tf", X: 1, Y: 2, W: 100, H: 24, CaretX: 3, CaretY: 4, CaretH: 18},
+			active:        true,
+			wantMode:      textModeIME,
+			wantSend:      true,
+			wantGen:       1,
+			wantPeekCalls: 1,
+			wantNodeID:    12,
+			wantLinkSeq:   7,
+		},
+		{
+			name:          "off_stays_silent",
+			input:         &platform.TextInput{ID: "tf", X: 1, Y: 2, W: 100, H: 24},
+			active:        false,
+			wantMode:      textModeOff,
+			wantSend:      false,
+			wantGen:       0,
+			wantPeekCalls: 0,
+		},
+		{
+			name:          "secure_stays_silent",
+			input:         &platform.TextInput{ID: "pw", X: 1, Y: 2, W: 100, H: 24, Secure: true},
+			active:        true,
+			wantMode:      textModeSecure,
+			wantSend:      false,
+			wantGen:       1,
+			wantPeekCalls: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var st webTextState
+			st.setDeclared(tc.input)
+			st.applyTransitionWithLink(tc.active, false, func(webTextMode) (uint32, uint64, bool) {
+				return 5, 2, false
+			}, false)
+			peekCalls := 0
+			sessionChanged, _, snap, shouldSend, linkOv := st.applyTransitionWithLink(tc.active, false, func(wantMode webTextMode) (uint32, uint64, bool) {
+				peekCalls++
+				if wantMode != textModeIME {
+					t.Fatalf("unexpected peekLink mode=%d", wantMode)
+				}
+				return 12, 7, false
+			}, true)
+			if sessionChanged || linkOv {
+				t.Fatalf("forceSend unexpected sessionChanged=%t linkOv=%t", sessionChanged, linkOv)
+			}
+			if st.mode != tc.wantMode || shouldSend != tc.wantSend || st.sessionGen != tc.wantGen ||
+				peekCalls != tc.wantPeekCalls || snap.textBridgeNodeID != tc.wantNodeID || snap.textBridgeLinkSeq != tc.wantLinkSeq {
+				t.Fatalf("got mode=%d send=%t gen=%d peeks=%d node=%d link=%d, want mode=%d send=%t gen=%d peeks=%d node=%d link=%d",
+					st.mode, shouldSend, st.sessionGen, peekCalls, snap.textBridgeNodeID, snap.textBridgeLinkSeq,
+					tc.wantMode, tc.wantSend, tc.wantGen, tc.wantPeekCalls, tc.wantNodeID, tc.wantLinkSeq)
+			}
+		})
 	}
 }

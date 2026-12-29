@@ -342,10 +342,65 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
 		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(ImageData{}); got != 24 {
+		t.Fatalf("sizeof(ImageData) = %d, want 24", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageData]()); got != 8 {
+		t.Fatalf("ptrdata(ImageData) = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(ImageBuffer{}); got != 32 {
+		t.Fatalf("sizeof(ImageBuffer) = %d, want 32", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageBuffer]()); got != 16 {
+		t.Fatalf("ptrdata(ImageBuffer) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(RovingOptions{}); got != 16 {
+		t.Fatalf("sizeof(RovingOptions) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(OverlaySpec{}); got != 104 {
+		t.Fatalf("sizeof(OverlaySpec) = %d, want 104", got)
+	}
+	// Cx has 121 B of pre-existing fields plus 8 B uint64 NodeID = 129 B (aligns to 136 B);
+	// keeping nodeID in the pointer-free tail preserves ptrdata(Cx) == 128 B (+0 B).
+	if got := unsafe.Sizeof(Cx{}); got != 136 {
+		t.Fatalf("sizeof(Cx) = %d, want 136", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Cx]()); got != 128 {
+		t.Fatalf("ptrdata(Cx) = %d, want 128 (+0 B)", got)
+	}
+	appType := reflect.TypeFor[App]()
+	sysOpsField, ok := appType.FieldByName("sysOps")
+	if !ok {
+		t.Fatal("App.sysOps field not found")
+	}
+	phaseField, ok := appType.FieldByName("exclusivePhase")
+	if !ok {
+		t.Fatal("App.exclusivePhase field not found")
+	}
+	wantAppPtrData := sysOpsField.Offset + sysOpsField.Type.Size()
+	if got := typePtrData(appType); got != wantAppPtrData {
+		t.Fatalf("ptrdata(App) = %d, want %d (sysOps end; scalar fields must remain in tail)", got, wantAppPtrData)
+	}
+	if phaseField.Offset < wantAppPtrData {
+		t.Fatalf("App.exclusivePhase offset %d < ptrdata %d; must remain in pointer-free tail", phaseField.Offset, wantAppPtrData)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)
 	if root := tree.rootNode(); root == nil || root.cold != nil {
 		t.Fatalf("static Div().Disabled(true) must keep cold == nil, got %+v", root)
+	}
+	pipe.runSyncFrame(
+		Column(
+			IgnorePointer(Div()),
+			RovingActive(Div()),
+			Div().InteractionScope(true).InheritInteractionState(true).BlockActivation(true).ExcludeFocus(true),
+		),
+		200, 100, 1,
+	)
+	for i, ch := range tree.rootNode().children {
+		if ch.cold != nil {
+			t.Fatalf("static wrapper/flag child[%d] must keep cold == nil, got %+v", i, ch.cold)
+		}
 	}
 }

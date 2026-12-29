@@ -349,7 +349,7 @@ func TestGUIAXWebViewClipAndClose(t *testing.T) {
 		w.SyncHosts([]platform.HostSpec{spec})
 		h := w.webHosts["web"]
 		if h == nil || h.view == 0 {
-			t.Fatalf("WKWebView host was not created")
+			mainFatalf("WKWebView host was not created")
 		}
 		// Hitting the visible WebView must forward to WKWebView without
 		// activating the native AX tree.
@@ -377,7 +377,7 @@ func TestGUIAXWebViewClipAndClose(t *testing.T) {
 	onMain(t, func() {
 		h := w.webHosts["web"]
 		if h == nil {
-			t.Fatal("WKWebView missing")
+			mainFail("WKWebView missing")
 		}
 		if got := send(w.view, "accessibilityFocusedUIElement"); got != h.view {
 			t.Errorf("focused element with active WebView = %#x, want %#x", got, h.view)
@@ -408,7 +408,7 @@ func TestGUIAXWebViewClipAndClose(t *testing.T) {
 			t.Errorf("restored WebView missing from native accessibility children")
 		}
 		if err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
-			t.Fatalf("WebViewCmdClose: %v", err)
+			mainFatalf("WebViewCmdClose: %v", err)
 		}
 		if kids := axArray(send(w.view, "accessibilityChildren")); slices.Contains(kids, h.view) {
 			t.Errorf("closed WebView remained in native accessibility children")

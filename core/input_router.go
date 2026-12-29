@@ -394,14 +394,25 @@ func (r *inputRouter) syncInteractionFlags(id NodeID) bool {
 		clearedMask |= flagHasDragging
 	}
 	added := (wantActive && !hadActive) || (wantDrag && !hadDrag)
+	return r.markInteractionScopeOrStyleDirty(t, n, added, clearedMask)
+}
+
+func (r *inputRouter) markInteractionScopeOrStyleDirty(t *treeStore, n *RenderNode, added bool, clearedMask nodeFlags) bool {
+	isScope := n.flags&flagInteractionScope != 0
+	needWake := false
 	if added && nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
 		t.markDirty(n, dirtyStyle)
 	}
 	if clearedMask != 0 && n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&clearedMask != 0 {
 		t.markDirty(n, dirtyStyle)
-		return true
+		needWake = true
 	}
-	return false
+	if (added || clearedMask != 0) && isScope {
+		n.addInhDirtyMask(inhInteraction)
+		t.markDirty(n, dirtyStyle)
+		needWake = true
+	}
+	return needWake
 }
 
 func (r *inputRouter) clearHoverFlag(id NodeID) bool {
@@ -419,11 +430,7 @@ func (r *inputRouter) clearHoverFlag(id NodeID) bool {
 		markTextLinkVisualDirty(t, n, false)
 		return true
 	}
-	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasHover != 0 {
-		t.markDirty(n, dirtyStyle)
-		return true
-	}
-	return false
+	return r.markInteractionScopeOrStyleDirty(t, n, false, flagHasHover)
 }
 
 func (r *inputRouter) setHoverFlag(id NodeID) {
@@ -437,15 +444,13 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 	}
 	n.flags |= flagHasHover
 	r.win.markCursorDirty()
-	if nodeEligibleForPointer(t, n) {
-		if n.kind == kindTextLink {
+	if n.kind == kindTextLink {
+		if nodeEligibleForPointer(t, n) {
 			markTextLinkVisualDirty(t, n, false)
-			return
 		}
-		if !n.hasStaticStyleOnly() {
-			t.markDirty(n, dirtyStyle)
-		}
+		return
 	}
+	_ = r.markInteractionScopeOrStyleDirty(t, n, true, 0)
 }
 
 func (r *inputRouter) appendActiveTargets(dst []NodeID) []NodeID {
@@ -599,6 +604,13 @@ func collectAncestors(n *RenderNode, buf *[nodeChainStackCap]*RenderNode) []*Ren
 	return anc
 }
 
+func nodeIDOrZero(n *RenderNode) NodeID {
+	if n == nil {
+		return 0
+	}
+	return n.id
+}
+
 func populateNodeCx(dst *Cx, envBuf *[eventEnvStackCap]envScope, tree *treeStore, n *RenderNode, now time.Time) {
 	var ancBuf [nodeChainStackCap]*RenderNode
 	anc := collectAncestors(n, &ancBuf)
@@ -647,6 +659,7 @@ func populateNodeCx(dst *Cx, envBuf *[eventEnvStackCap]envScope, tree *treeStore
 		layoutDir: dir,
 		now:       now,
 		scope:     scope,
+		nodeID:    nodeIDOrZero(n),
 	}
 }
 
@@ -720,15 +733,27 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 	return ic.onPointer != nil || hasNonNilPointerWrapper(ic.wrapPointers)
 }
 
+func nodeIgnorePointer(n *RenderNode) bool {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			return false
+		}
+		if cur.flags&flagIgnorePointer != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func nodeEligibleForPointer(t *treeStore, n *RenderNode) bool {
-	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeIgnorePointer(n) || nodeBlockedByOverlay(t, n) {
 		return false
 	}
 	if n.kind == kindTextLink && (n.cold == nil || n.cold.textLink == nil || len(n.cold.textLink.hits) == 0) {
 		return false
 	}
 	geom := eventGeometryNode(n)
-	return geom != nil && geom.flags&(flagDead|flagHidden|flagDisabled) == 0
+	return geom != nil && geom.flags&(flagDead|flagHidden|flagDisabled) == 0 && !nodeIgnorePointer(geom)
 }
 
 func styleSpecHasActive(sp *styleSpec) bool {
@@ -752,17 +777,26 @@ func nodeHasActiveStyle(n *RenderNode) bool {
 	return slices.ContainsFunc(*c.more, styleSpecHasActive)
 }
 
+func nodeHasClickCallbacks(n *RenderNode) bool {
+	if n == nil || n.cold == nil || n.cold.interact == nil {
+		return false
+	}
+	ic := n.cold.interact
+	return ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil || !isEmptyActionCall(ic.actionCall)
+}
+
 func hasClickOrActiveTarget(n *RenderNode) bool {
 	if n == nil {
 		return false
 	}
-	if n.cold != nil && n.cold.interact != nil {
-		ic := n.cold.interact
-		if ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil || !isEmptyActionCall(ic.actionCall) {
-			return true
-		}
+	if nodeHasClickCallbacks(n) {
+		return true
 	}
 	return nodeHasActiveStyle(n)
+}
+
+func nodeClickPressStillActive(t *treeStore, n *RenderNode) bool {
+	return nodeEligibleForPointer(t, n) && hasClickOrActiveTarget(n) && !nodeActivationBlocked(n)
 }
 
 func buttonIndex(b PointerButton) (int, bool) {
@@ -933,6 +967,8 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	if !ok {
 		return false
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
 	completed := false
 	defer func() {
@@ -1115,6 +1151,13 @@ func (r *inputRouter) copyNodeChain(src []NodeID, buf *[nodeChainStackCap]NodeID
 	return out
 }
 
+func nodeHasInteractiveClickAction(n *RenderNode) bool {
+	if nodeHasClickCallbacks(n) {
+		return true
+	}
+	return isToggleSemanticRole(exportSemanticRole(n))
+}
+
 func (r *inputRouter) findClickTarget(chain []NodeID) NodeID {
 	t := r.tree()
 	if t == nil {
@@ -1122,9 +1165,22 @@ func (r *inputRouter) findClickTarget(chain []NodeID) NodeID {
 	}
 	for _, id := range slices.Backward(chain) {
 		n := t.arena.resolve(id)
-		if nodeEligibleForPointer(t, n) && hasClickOrActiveTarget(n) {
-			return n.id
+		if !nodeEligibleForPointer(t, n) {
+			continue
 		}
+		if n.flags&flagBlockActivation != 0 {
+			return 0
+		}
+		if !hasClickOrActiveTarget(n) {
+			continue
+		}
+		if nodeActivationBlocked(n) {
+			if nodeHasInteractiveClickAction(n) {
+				return 0
+			}
+			continue
+		}
+		return n.id
 	}
 	return 0
 }
@@ -1775,7 +1831,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 	}
 	upHit := r.hitTestEnabled(ev.Position)
 	targetNode := t.arena.resolve(press.targetID)
-	if upHit == nil || !nodeEligibleForPointer(t, targetNode) || !isSameLayerDescendantOrSelf(upHit, targetNode) {
+	if upHit == nil || !nodeEligibleForPointer(t, targetNode) || nodeActivationBlocked(targetNode) || !isSameLayerDescendantOrSelf(upHit, targetNode) {
 		return
 	}
 	r.lastClick = clickRecord{
@@ -1791,7 +1847,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 		return
 	}
 	targetNode = t.arena.resolve(press.targetID)
-	if !nodeEligibleForPointer(t, targetNode) || targetNode.cold == nil || targetNode.cold.interact == nil || targetNode.cold.interact.onDoubleClick == nil {
+	if !nodeEligibleForPointer(t, targetNode) || nodeActivationBlocked(targetNode) || targetNode.cold == nil || targetNode.cold.interact == nil || targetNode.cold.interact.onDoubleClick == nil {
 		return
 	}
 	fn := targetNode.cold.interact.onDoubleClick
@@ -2356,7 +2412,7 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 			r.lastClick = clickRecord{}
 		} else {
 			n := t.arena.resolve(r.lastClick.targetID)
-			if !nodeEligibleForPointer(t, n) || !hasClickOrActiveTarget(n) {
+			if !nodeClickPressStillActive(t, n) {
 				r.lastClick = clickRecord{}
 			}
 		}
@@ -2467,7 +2523,7 @@ func (r *inputRouter) retireSessionPresses(batch retireBatch, s *pointerSession,
 		p := &s.presses[b]
 		if p.targetID.Valid() {
 			n := t.arena.resolve(p.targetID)
-			if !nodeEligibleForPointer(t, n) || !hasClickOrActiveTarget(n) {
+			if !nodeClickPressStillActive(t, n) {
 				batch.flags = appendUniqueID(batch.flags, p.targetID)
 				p.active = false
 				p.targetID = 0
@@ -2833,8 +2889,8 @@ func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
 	if plan := r.planOutsideClickDismiss(t, ev, 0, 0); plan.consumedOutside {
 		return
 	}
-	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
-	if !ok || !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
+	hit, _, _, ok := livePresentedScrollbarAxisAtPoint(t, ev.Position, hitTestTree(t, ev.Position))
+	if !ok {
 		return
 	}
 	r.win.interruptScrollForNode(t, hit.nodeID)
@@ -3089,25 +3145,28 @@ func scrollbarAxisLiveForInteraction(t *treeStore, id NodeID, axis scrollbarAxis
 	return ok
 }
 
+func livePresentedScrollbarAxisAtPoint(
+	t *treeStore,
+	pt Point,
+	rawHit *RenderNode,
+) (scrollbarTarget, *RenderNode, scrollbarAxisGeom, bool) {
+	return resolveLiveScrollbarTarget(t, rawHit, pt, true)
+}
+
 func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnIdx int, mask PointerButtons, ev PointerEvent) bool {
 	if r.win.scroll.drag.active() {
 		return false
 	}
-	hit, ok := hitTestPresentedScrollbar(r.win.pipeline.render.presentedScrollbars(), ev.Position)
+	t := r.tree()
+	target, n, geom, ok := livePresentedScrollbarAxisAtPoint(t, ev.Position, hitTestTree(t, ev.Position))
 	if !ok {
 		return false
 	}
-	t := r.tree()
-	if !scrollbarAxisLiveForInteraction(t, hit.nodeID, hit.axis) {
-		return false
-	}
-	n := t.arena.resolve(hit.nodeID)
 	sc := n.scrollCold()
-	target := scrollbarTarget{nodeID: hit.nodeID, axis: hit.axis}
-	inThumb := pointInScrollbarThumbBand(hit.axis, hit.winHitRect, hit.winThumbRect, ev.Position)
+	inThumb := pointInScrollbarThumbBand(target.axis, geom.winHitRect, geom.winThumbRect, ev.Position)
 	if inThumb {
 		ptrAxis, startOff := ev.Position.Y, sc.offset.Y
-		if hit.axis == scrollbarHorizontal {
+		if target.axis == scrollbarHorizontal {
 			ptrAxis, startOff = ev.Position.X, sc.offset.X
 		}
 		r.win.scroll.drag = scrollbarDragState{
@@ -3128,16 +3187,16 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 			owningButton: ev.Button,
 		}
 		next := sc.offset
-		if hit.axis == scrollbarHorizontal {
+		if target.axis == scrollbarHorizontal {
 			pageStep := max(float32(1), sc.viewport.Width*keyScrollPageRatio)
-			if ev.Position.X < hit.winThumbRect.X {
+			if ev.Position.X < geom.winThumbRect.X {
 				next.X = clampScrollAxis(sc.offset.X-pageStep, sc.min.X, sc.max.X)
 			} else {
 				next.X = clampScrollAxis(sc.offset.X+pageStep, sc.min.X, sc.max.X)
 			}
 		} else {
 			pageStep := max(float32(1), sc.viewport.Height*keyScrollPageRatio)
-			if ev.Position.Y < hit.winThumbRect.Y {
+			if ev.Position.Y < geom.winThumbRect.Y {
 				next.Y = clampScrollAxis(sc.offset.Y-pageStep, sc.min.Y, sc.max.Y)
 			} else {
 				next.Y = clampScrollAxis(sc.offset.Y+pageStep, sc.min.Y, sc.max.Y)
@@ -3146,7 +3205,7 @@ func (r *inputRouter) tryHandlePresentedScrollbarDown(sess *pointerSession, btnI
 		r.commitDirectScrollOffset(t, n, sc, next)
 	}
 	r.recordConsumedOutsideDown(sess, btnIdx, mask, ev, true)
-	r.win.interruptScrollForNode(t, hit.nodeID)
+	r.win.interruptScrollForNode(t, target.nodeID)
 	r.clearScrollbarHover(t, false)
 	t.markDirty(n, dirtyPaint)
 	r.win.markCursorDirty()

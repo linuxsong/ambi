@@ -1153,3 +1153,31 @@ func TestStrictCopyAlignmentAndDrawWithoutPipeline(t *testing.T) {
 		t.Fatalf("unexpected close violations: %v", d.Violations[beforeClose:])
 	}
 }
+
+func TestCreateTextureRespectsMaxTextureDimension2D(t *testing.T) {
+	d := New()
+	d.Strict = true
+	d.MaxTextureDimension2D = 256
+	if info := d.AdapterInfo(); info.MaxTextureDimension2D != 256 {
+		t.Fatalf("AdapterInfo().MaxTextureDimension2D = %d, want 256", info.MaxTextureDimension2D)
+	}
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageTextureBinding,
+		Size:   webgpu.Extent3D{Width: 256, Height: 256, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if tex == 0 || len(d.Violations) != 0 {
+		t.Fatalf("valid 256x256 texture rejected: tex=%d violations=%v", tex, d.Violations)
+	}
+	d.ReleaseTexture(tex)
+	assertViolation(t, d, "exceeds MaxTextureDimension2D 256", func() {
+		if got := d.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageTextureBinding,
+			Size:   webgpu.Extent3D{Width: 257, Height: 16, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		}); got != 0 {
+			t.Errorf("oversized texture returned handle %d, want 0", got)
+		}
+	})
+	d.Close()
+}

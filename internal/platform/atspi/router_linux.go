@@ -268,6 +268,14 @@ func isQueuedWriteCall(msg *dbus.Message) (parsedPath, bool) {
 		if iface == selectionIface || iface == "" {
 			return parsed, true
 		}
+	case "SetCaretOffset", "AddSelection", "RemoveSelection", "SetSelection":
+		if iface == textIface || iface == "" {
+			return parsed, true
+		}
+	case "SetTextContents", "InsertText", "DeleteText":
+		if iface == editableTextIface || iface == "" {
+			return parsed, true
+		}
 	}
 	return parsedPath{}, false
 }
@@ -454,6 +462,14 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 		if o.kind == pathWindowNode && o.ifaces.has(ifaceSelection) {
 			return routedInterface{obj: o, iface: name}, true
 		}
+	case textIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceText) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case editableTextIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceEditableText) {
+			return routedInterface{obj: o, iface: name}, true
+		}
 	}
 	return errInterface{
 		router: o.router,
@@ -494,7 +510,7 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 		return "", false
 	}
 	if kind == pathWindowNode {
-		candidates := [8]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, propsIface, introspectIface}
+		candidates := [10]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, textIface, editableTextIface, propsIface, introspectIface}
 		for _, cand := range candidates {
 			if hasMethod(kind, ifaces, cand, member) {
 				return cand, true
@@ -574,6 +590,28 @@ func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool
 		switch member {
 		case "GetSelectedChild", "IsChildSelected", "SelectChild", "DeselectChild",
 			"DeselectSelectedChild", "SelectAll", "ClearSelection":
+			return true
+		}
+	case textIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceText) {
+			return false
+		}
+		switch member {
+		case "GetText", "SetCaretOffset", "GetTextBeforeOffset", "GetTextAtOffset",
+			"GetTextAfterOffset", "GetStringAtOffset", "GetCharacterAtOffset",
+			"GetAttributeValue", "GetAttributes", "GetDefaultAttributes",
+			"GetDefaultAttributeSet", "GetCharacterExtents", "GetOffsetAtPoint",
+			"GetNSelections", "GetSelection", "AddSelection", "RemoveSelection",
+			"SetSelection", "GetRangeExtents", "GetBoundedRanges", "GetAttributeRun",
+			"ScrollSubstringTo", "ScrollSubstringToPoint":
+			return true
+		}
+	case editableTextIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceEditableText) {
+			return false
+		}
+		switch member {
+		case "SetTextContents", "InsertText", "CopyText", "CutText", "DeleteText", "PasteText":
 			return true
 		}
 	case propsIface:
@@ -662,6 +700,12 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 	if m.iface == selectionIface && isSelectionWriteMethod(m.method) {
 		return r.handleSelectionWrite(m.obj, m.method, env)
 	}
+	if m.iface == textIface && isTextWriteMethod(m.method) {
+		return r.handleTextWrite(m.obj, m.method, env)
+	}
+	if m.iface == editableTextIface && isEditableTextWriteMethod(m.method) {
+		return r.handleEditableTextWrite(m.obj, m.method, env)
+	}
 	r.cancelPending(env.msg)
 	switch m.iface {
 	case introspectIface:
@@ -682,6 +726,10 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleTableCell(m.obj, m.method, env.body)
 	case selectionIface:
 		return r.handleSelection(m.obj, m.method, env.body)
+	case textIface:
+		return r.handleText(m.obj, m.method, env.body)
+	case editableTextIface:
+		return r.handleEditableText(m.obj, m.method, env.body)
 	default:
 		return nil, makeDBusError(errUnknownInterface, m.iface)
 	}
@@ -759,6 +807,12 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 		if node.ifaces.has(ifaceTableCell) {
 			b.WriteString(xmlTableCellInterface)
 		}
+		if node.ifaces.has(ifaceText) {
+			b.WriteString(xmlTextInterface)
+		}
+		if node.ifaces.has(ifaceEditableText) {
+			b.WriteString(xmlEditableTextInterface)
+		}
 		b.WriteString(xmlStandardInterfaces)
 	default:
 		return nil, makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(obj.path)))
@@ -821,6 +875,10 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 		return kind == pathWindowNode && ifaces.has(ifaceTableCell)
 	case selectionIface:
 		return kind == pathWindowNode && ifaces.has(ifaceSelection)
+	case textIface:
+		return kind == pathWindowNode && ifaces.has(ifaceText)
+	case editableTextIface:
+		return kind == pathWindowNode && ifaces.has(ifaceEditableText)
 	default:
 		return false
 	}
@@ -866,6 +924,10 @@ func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Var
 		return getTableCellProperty(win, r.busNameString(), node, prop)
 	case selectionIface:
 		return getSelectionProperty(node, prop)
+	case textIface:
+		return getTextProperty(node, prop)
+	case editableTextIface:
+		return getEditableTextProperty(prop)
 	case accessibleIface:
 		return r.getAccessibleProperty(snap, win, node, prop)
 	default:
@@ -999,6 +1061,10 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 		return allTableCellProperties(win, r.busNameString(), node), nil
 	case selectionIface:
 		return allSelectionProperties(node), nil
+	case textIface:
+		return allTextProperties(node), nil
+	case editableTextIface:
+		return allEditableTextProperties(), nil
 	case accessibleIface:
 		return r.allAccessibleProperties(snap, win, node), nil
 	default:
@@ -1069,6 +1135,10 @@ func hasProperty(iface, prop string) bool {
 		}
 	case selectionIface:
 		return prop == "version" || prop == "NSelectedChildren"
+	case textIface:
+		return prop == "version" || prop == "CharacterCount" || prop == "CaretOffset"
+	case editableTextIface:
+		return prop == "version"
 	}
 	return false
 }

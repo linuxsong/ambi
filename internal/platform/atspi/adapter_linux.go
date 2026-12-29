@@ -42,6 +42,8 @@ type WindowAdapter struct {
 	dirty          bool
 	byKey          map[nodeKey]nodeEntry
 	focusedFieldID string
+	textCache      map[uint64]*fieldTextState
+	stateSeq       uint64
 }
 
 // NewWindowAdapter registers a window with the shared native AT-SPI2 manager.
@@ -72,6 +74,11 @@ func (a *WindowAdapter) notifyChanged() {
 	}
 }
 
+func (a *WindowAdapter) publishBarrierChanged(snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch uint64) bool {
+	return a.closed || !a.active || a.stateSeq != snapSeq ||
+		a.winEpoch != snapWinEpoch || a.policyGen != snapPolicyGen || a.pubEpoch != snapPubEpoch
+}
+
 func (a *WindowAdapter) syncFromManager() {
 	if a.closed {
 		return
@@ -86,7 +93,9 @@ func (a *WindowAdapter) syncFromManager() {
 			a.root = nil
 			a.byKey = nil
 			a.focusedFieldID = ""
+			a.textCache = nil
 			a.dirty = false
+			a.stateSeq++
 			a.notifyChanged()
 		}
 		return
@@ -98,7 +107,9 @@ func (a *WindowAdapter) syncFromManager() {
 		a.pubEpoch++
 		a.byKey = nil
 		a.focusedFieldID = ""
+		a.textCache = nil
 		a.dirty = a.root != nil
+		a.stateSeq++
 		a.notifyChanged()
 		return
 	}
@@ -107,15 +118,18 @@ func (a *WindowAdapter) syncFromManager() {
 		// rebuild on the next RequestFrame() -> Update() pass.
 		a.byKey = nil
 		a.focusedFieldID = ""
+		a.textCache = nil
 		a.winEpoch = targetEpoch
 		a.policyGen = targetPolicyGen
 		a.pubEpoch++
 		a.dirty = a.root != nil
+		a.stateSeq++
 		a.notifyChanged()
 		return
 	}
 	if targetPolicyGen != a.policyGen {
 		a.policyGen = targetPolicyGen
+		a.stateSeq++
 	}
 }
 
@@ -130,6 +144,7 @@ func (a *WindowAdapter) SetRoot(root *platform.AXNode) {
 		return
 	}
 	a.root = root
+	a.stateSeq++
 	if a.active {
 		a.dirty = true
 	}
@@ -141,7 +156,9 @@ func (a *WindowAdapter) SetFocused(focused bool) {
 		return
 	}
 	a.focused = focused
+	a.stateSeq++
 	if a.active && a.root != nil && !a.dirty {
+		a.dirty = true
 		a.publishCurrentTree()
 	}
 }
@@ -158,7 +175,9 @@ func (a *WindowAdapter) SetWindowBounds(outer, inner image.Rectangle) {
 	a.hasBounds = true
 	a.outer = outer
 	a.inner = inner
+	a.stateSeq++
 	if a.active && a.root != nil && !a.dirty {
+		a.dirty = true
 		a.publishCurrentTree()
 	}
 }
@@ -169,26 +188,40 @@ func (a *WindowAdapter) Announce(string, bool) {}
 // ClearAnnouncements is a no-op until ADR-135 stage 1C.
 func (a *WindowAdapter) ClearAnnouncements() {}
 
-// Update builds and publishes the latest staged tree if active and dirty.
+// Update builds and publishes the latest staged tree if active and dirty,
+// or refreshes live text snapshots when only text state changed.
 func (a *WindowAdapter) Update() {
-	if a == nil || a.closed || !a.active || !a.dirty {
+	if a == nil || a.closed || !a.active {
 		return
 	}
-	a.dirty = false
+	if !a.dirty {
+		if len(a.textCache) > 0 && a.root != nil {
+			a.refreshTextSnapshots()
+		}
+		return
+	}
 	if a.root == nil {
-		a.byKey = nil
-		a.focusedFieldID = ""
-		a.mgr.clearWindowTree(a.winID, a.policyGen, a.winEpoch)
+		if a.mgr.clearWindowTree(a.winID, a.policyGen, a.winEpoch) {
+			a.byKey = nil
+			a.focusedFieldID = ""
+			a.textCache = nil
+			a.dirty = false
+			a.stateSeq++
+		}
 		return
 	}
 	a.publishCurrentTree()
 }
 
 func (a *WindowAdapter) publishCurrentTree() {
-	ws, nextKeys, focusedFieldID := buildWindowSnapshot(
+	snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch := a.stateSeq, a.winEpoch, a.policyGen, a.pubEpoch
+	abort := func() bool {
+		return a.publishBarrierChanged(snapSeq, snapWinEpoch, snapPolicyGen, snapPubEpoch)
+	}
+	ws, nextKeys, focusedFieldID, nextTextCache, aborted := buildWindowSnapshotWithText(
 		a.winID,
-		a.winEpoch,
-		a.pubEpoch,
+		snapWinEpoch,
+		snapPubEpoch,
 		a.order,
 		a.root,
 		a.focused,
@@ -198,10 +231,19 @@ func (a *WindowAdapter) publishCurrentTree() {
 		a.byKey,
 		&a.mgr.nextID,
 		&a.mgr.nextIncarnation,
+		a.handler,
+		a.textCache,
+		abort,
 	)
-	if a.mgr.commitWindowSnapshot(a.winID, a.policyGen, a.winEpoch, ws) {
+	if aborted || abort() {
+		return
+	}
+	if a.mgr.commitWindowSnapshot(a.winID, snapPolicyGen, snapWinEpoch, ws) {
 		a.byKey = nextKeys
 		a.focusedFieldID = focusedFieldID
+		a.textCache = nextTextCache
+		a.dirty = false
+		a.stateSeq++
 	}
 }
 
@@ -296,6 +338,10 @@ func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 		a.executeBatchSelectionWrite(q, slot, node, true)
 	case writeClearSelection:
 		a.executeBatchSelectionWrite(q, slot, node, false)
+	case writeSetCaretOffset, writeSetSelection, writeAddSelection, writeRemoveSelection:
+		a.executeTextWriteSlot(q, slot, node)
+	case writeSetTextContents, writeInsertText, writeDeleteText:
+		a.executeEditableTextWriteSlot(q, slot, node)
 	default:
 		q.settle(slot.seq, false)
 	}
@@ -630,5 +676,7 @@ func (a *WindowAdapter) Close() {
 	a.dirty = false
 	a.byKey = nil
 	a.focusedFieldID = ""
+	a.textCache = nil
+	a.stateSeq++
 	a.mgr.unregisterWindow(a)
 }

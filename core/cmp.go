@@ -54,7 +54,8 @@ func typeContainsInterface(t reflect.Type) bool {
 	case reflect.Array:
 		return typeContainsInterface(t.Elem())
 	case reflect.Struct:
-		for f := range t.Fields() {
+		for i := range t.NumField() { //nolint:modernize // reflect.Type.Fields allocates an iterator closure on plain structs.
+			f := t.Field(i)
 			if f.Name == "_" {
 				continue
 			}
@@ -75,7 +76,8 @@ func typeContainsFloat(t reflect.Type) bool {
 	case reflect.Array:
 		return typeContainsFloat(t.Elem())
 	case reflect.Struct:
-		for f := range t.Fields() {
+		for i := range t.NumField() { //nolint:modernize // reflect.Type.Fields allocates an iterator closure on plain structs.
+			f := t.Field(i)
 			if f.Name == "_" {
 				continue
 			}
@@ -199,6 +201,23 @@ func equalSlow[T comparable](kind cmpKind, a, b T) bool {
 	default:
 		return valuesEqual(a, b)
 	}
+}
+
+// IsComparable reports whether v can be compared with Go's == operator at
+// runtime without panicking. Static uncomparable types (including structs
+// with uncomparable blank fields and zero-length arrays of uncomparable
+// elements) return false; comparable types without interface fields return
+// true with zero reflection allocations; interface-bearing values recursively
+// inspect dynamic concrete values while skipping blank struct fields.
+func IsComparable[T any](v T) bool {
+	t := reflect.TypeFor[T]()
+	if !t.Comparable() {
+		return false
+	}
+	if !typeContainsInterface(t) {
+		return true
+	}
+	return valueDynamicallyComparable(reflect.ValueOf(v))
 }
 
 // valuesEqual compares two arbitrary values without reflect.DeepEqual,

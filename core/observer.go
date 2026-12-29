@@ -631,6 +631,7 @@ func syncObserverCommittedCx(t *treeStore, n *RenderNode, oc *observerCold) {
 			env:       buildObserverEnvChain(anc),
 			theme:     wantTheme,
 			layoutDir: wantDir,
+			nodeID:    n.id,
 		}
 		oc.lastCommittedComp = wantComp
 	}

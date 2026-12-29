@@ -356,11 +356,18 @@ func nodeAndAncestorsWindowInnerClipContains(t *treeStore, node *RenderNode, pt 
 	return true
 }
 
-func resolveScrollbarHoverTarget(t *treeStore, rawHit *RenderNode, pt Point) (scrollbarTarget, bool) {
+func resolveLiveScrollbarTarget(
+	t *treeStore,
+	rawHit *RenderNode,
+	pt Point,
+	requireVisible bool,
+) (scrollbarTarget, *RenderNode, scrollbarAxisGeom, bool) {
 	if t == nil || rawHit == nil {
-		return scrollbarTarget{}, false
+		return scrollbarTarget{}, nil, scrollbarAxisGeom{}, false
 	}
 	var best scrollbarHitCandidate
+	var bestNode *RenderNode
+	var bestGeom scrollbarAxisGeom
 	found := false
 	scale := normalizeScale(t.presentedScale)
 	var depthOrder uint32
@@ -369,34 +376,45 @@ func resolveScrollbarHoverTarget(t *treeStore, rawHit *RenderNode, pt Point) (sc
 		if cur.flags&flagScrollable == 0 || !nodeEligibleForPointer(t, cur) || effectiveNodeOpacity(cur) <= 0 {
 			continue
 		}
-		if !nodeAndAncestorsWindowInnerClipContains(t, cur, pt) {
+		sc := cur.scrollCold()
+		if sc == nil || !nodeAndAncestorsWindowInnerClipContains(t, cur, pt) {
 			continue
 		}
 		rs, _ := cur.effectiveResolvedStyle()
 		geoms := computeScrollbarGeometry(t, cur, rs, scale, [2]bool{})
-		sc := cur.scrollCold()
 		for ax := range scrollbarAxis(2) {
 			geom := geoms[ax]
 			if !geom.ok || geom.trackSpan <= 0 || !geom.winHitRect.Contains(pt) {
+				continue
+			}
+			visible := sc.scrollbar[ax].lastOpacity > 0
+			if requireVisible && !visible {
 				continue
 			}
 			cand := scrollbarHitCandidate{
 				nodeID:     cur.id,
 				axis:       ax,
 				paintOrder: depthOrder,
-				visible:    sc != nil && sc.scrollbar[ax].lastOpacity > 0,
+				visible:    visible,
 				inThumb:    pointInScrollbarThumbBand(ax, geom.winHitRect, geom.winThumbRect, pt),
 			}
 			if !found || scrollbarCandidateBetter(cand, best) {
 				best = cand
+				bestNode = cur
+				bestGeom = geom
 				found = true
 			}
 		}
 	}
 	if !found {
-		return scrollbarTarget{}, false
+		return scrollbarTarget{}, nil, scrollbarAxisGeom{}, false
 	}
-	return scrollbarTarget{nodeID: best.nodeID, axis: best.axis}, true
+	return scrollbarTarget{nodeID: best.nodeID, axis: best.axis}, bestNode, bestGeom, true
+}
+
+func resolveScrollbarHoverTarget(t *treeStore, rawHit *RenderNode, pt Point) (scrollbarTarget, bool) {
+	target, _, _, ok := resolveLiveScrollbarTarget(t, rawHit, pt, false)
+	return target, ok
 }
 
 func verticalScrollbarTrack(winPB, winVisPB Rect, dir LayoutDirection) (Rect, bool) {

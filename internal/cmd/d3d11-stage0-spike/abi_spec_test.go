@@ -56,8 +56,8 @@ func TestCOMInterfaceHierarchyAndWhitelist(t *testing.T) {
 			t.Fatalf("scalar-float method %s must stay forbidden", m.key())
 		}
 	}
-	if len(expectedStructs) != 22 {
-		t.Fatalf("expectedStructs len=%d, want 22", len(expectedStructs))
+	if len(expectedStructs) != 23 {
+		t.Fatalf("expectedStructs len=%d, want 23", len(expectedStructs))
 	}
 }
 

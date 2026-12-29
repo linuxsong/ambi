@@ -269,6 +269,18 @@ func isToggleSemanticRole(role SemanticRole) bool {
 	}
 }
 
+// isFormToggleSemanticRole identifies form toggle controls whose Enter key
+// must bubble to enclosing Form/L3 handlers instead of toggling via L2 (DE-1=A).
+// Menu item checkboxes/radios intentionally remain activatable by both Enter and Space.
+func isFormToggleSemanticRole(role SemanticRole) bool {
+	switch role {
+	case RoleCheckbox, RoleSwitch, RoleRadio:
+		return true
+	default:
+		return false
+	}
+}
+
 func isLabelTextControlRole(role SemanticRole) bool {
 	switch role {
 	case RoleButton,

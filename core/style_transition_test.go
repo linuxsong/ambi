@@ -4967,3 +4967,143 @@ func TestResolveStaticNodeStyleScrollRollbackRestoresClipsFlag(t *testing.T) {
 		t.Fatalf("post-recovery node must retain flagScrollable & flagClips: flags=%v", box.flags)
 	}
 }
+
+func TestStyleRollbackHotFlagsFocusExcludedUnwindAndRestart(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	t.Run("unwindPresentFailure_restores_flagFocusExcluded", func(t *testing.T) {
+		t.Parallel()
+		exclude := NewState(false)
+		dynRef := NewRef()
+		leafRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					Div().Ref(leafRef).Focusable(true).Style(
+						NewStyle().Width(40).Height(20).Background(blue).Hover(NewStyle().Background(red).Build()).Build(),
+					),
+				).Ref(dynRef).Style(
+					NewStyle().Width(80).Height(40).Background(blue).Hover(NewStyle().Background(red).Build()).Build(),
+				),
+			).ExcludeFocus(exclude.Get(cx)).Style(NewStyle().Width(120).Height(80).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		dynNode := resolveNodeByRef(hc, dynRef)
+		leafNode := resolveNodeByRef(hc, leafRef)
+		if dynNode.flags&flagFocusExcluded != 0 || leafNode.flags&flagFocusExcluded != 0 {
+			t.Fatalf("precondition failed: expected flagFocusExcluded clear, dyn=%#x leaf=%#x", dynNode.flags, leafNode.flags)
+		}
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic after Phase 2 wrote flagFocusExcluded")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			exclude.Set(true)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		if dynNode.flags&flagFocusExcluded != 0 || leafNode.flags&flagFocusExcluded != 0 {
+			t.Fatalf("unwindPresentFailure must restore flagFocusExcluded via styleRollbackHotFlags: dyn=%#x leaf=%#x",
+				dynNode.flags, leafNode.flags)
+		}
+
+		// Reverting to false and then toggling to true must both converge cleanly with incremental Oracle.
+		exclude.Set(false)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if dynNode.flags&flagFocusExcluded != 0 || leafNode.flags&flagFocusExcluded != 0 {
+			t.Fatalf("expected flagFocusExcluded clear after revert, dyn=%#x leaf=%#x", dynNode.flags, leafNode.flags)
+		}
+		exclude.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if dynNode.flags&flagFocusExcluded == 0 || leafNode.flags&flagFocusExcluded == 0 {
+			t.Fatalf("expected flagFocusExcluded propagated after commit, dyn=%#x leaf=%#x", dynNode.flags, leafNode.flags)
+		}
+	})
+
+	t.Run("same_frame_restart_preserves_flagFocusExcluded_baseline_diff_and_inhFocusExcluded", func(t *testing.T) {
+		t.Parallel()
+		exclude := NewState(false)
+		boom := NewState(false)
+		dynRef := NewRef()
+		leafRef := NewRef()
+		panicSrc := NewComputed(func(rc ReadContext) Color {
+			if boom.Get(rc) {
+				panic(errors.New("phase2 paintBindings boom"))
+			}
+			return blue
+		})
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Background: panicSrc,
+							})
+						},
+						func(error, func()) Element {
+							return Div().Style(NewStyle().Width(20).Height(20).Background(red).Build())
+						},
+					),
+					Div().Ref(leafRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Background(blue).Build()),
+				).Ref(dynRef).ExcludeFocus(exclude.Get(cx)).Style(
+					NewStyle().Width(80).Height(40).Background(blue).Hover(NewStyle().Background(red).Build()).Build(),
+				),
+			).Style(NewStyle().Width(120).Height(80).Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		dynNode := resolveNodeByRef(hc, dynRef)
+		leafNode := resolveNodeByRef(hc, leafRef)
+		if dynNode.flags&flagFocusExcluded != 0 || leafNode.flags&flagFocusExcluded != 0 {
+			t.Fatalf("precondition failed: dyn=%#x leaf=%#x", dynNode.flags, leafNode.flags)
+		}
+
+		// Same frame: dynNode enters Phase 2 Pass 1 (sets flagFocusExcluded), then child ErrorBoundary panics
+		// in Phase 2 before leafNode is visited; recovery restarts Phase 2 over dynNode within the same styleTx.
+		exclude.Set(true)
+		boom.Set(true)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		if dynNode.flags&flagFocusExcluded == 0 || leafNode.flags&flagFocusExcluded == 0 {
+			t.Fatalf("same-frame restart must preserve flagFocusExcluded diff and inhFocusExcluded to leaf: dyn=%#x leaf=%#x",
+				dynNode.flags, leafNode.flags)
+		}
+
+		// Direct baseline check inside an active styleTx: mutating n.flags |= flagFocusExcluded after ensureDynEntry
+		// must still report pre-frame flagFocusExcluded == 0 via resolveDynamicPrevBaseline.
+		pipe := hc.pipeline()
+		dynNode.flags &^= flagFocusExcluded
+		pipe.beginStyleAnimTx()
+		entry := pipe.styleTx.ensureDynEntry(dynNode)
+		dynNode.flags |= flagFocusExcluded
+		_, _, _, _, _, _, _, prevFlags, _, _ := pipe.resolveDynamicPrevBaseline(dynNode, dynNode.cold.dynStyle, entry)
+		pipe.clearStyleAnimTx()
+		if prevFlags&flagFocusExcluded != 0 {
+			t.Fatalf("resolveDynamicPrevBaseline leaked Pass 1 flagFocusExcluded mutation: prevFlags=%#x", prevFlags)
+		}
+		dynNode.flags |= flagFocusExcluded
+	})
+}

@@ -184,7 +184,7 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 	d.lastStateFlags = s.lastStateFlags
 }
 
-const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque
+const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque | flagFocusExcluded
 
 type scrollRuntimeSnapshot struct {
 	hadScrollCold  bool

@@ -567,7 +567,7 @@ func collectSemIDEntries(
 			isExplicit: true,
 		})
 	}
-	if nodeSemExcludeDescendants(n) {
+	if nodeSemPrunesDescendants(n) {
 		return
 	}
 	for _, ch := range n.children {

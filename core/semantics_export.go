@@ -178,6 +178,8 @@ func parseSemanticActionOp(op string) (semActionMask, bool) {
 // nodeActivationBlocked is the single source of truth for activation blocking
 // across pointer click/press retirement, keyboard L2 activation, Ref.Activate,
 // async RovingOptions.ActivateOnMove, and semantic activate/toggle actions.
+// Semantic ReadOnly is intentionally pure semantic and does not block physical
+// activation (D4664 #Y2); controls enforce physical read-only via BlockActivation.
 func nodeActivationBlocked(n *RenderNode) bool {
 	if n == nil {
 		return false
@@ -193,9 +195,6 @@ func nodeActivationBlocked(n *RenderNode) bool {
 		return true
 	}
 	role := exportSemanticRole(n)
-	if spec.readOnly && isToggleSemanticRole(role) {
-		return true
-	}
 	return role == RoleRadio && spec.checked == TriStateTrue
 }
 
@@ -220,7 +219,8 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 		readOnly = n.cold.semantics.spec.readOnly
 		busy = n.cold.semantics.spec.busy
 	}
-	if readOnly && op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 {
+	if readOnly && (op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 ||
+		(op&semActActivate != 0 && isToggleSemanticRole(exportSemanticRole(n)))) {
 		return false
 	}
 	if busy && op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse) != 0 {
@@ -1149,12 +1149,36 @@ func advanceOpacityZero(n *RenderNode, parentOpacityZero bool) bool {
 	return parentOpacityZero || n.opacity <= 0
 }
 
+func nodeSemSpec(n *RenderNode) *semanticsSpec {
+	if n == nil || n.cold == nil || n.cold.semantics == nil {
+		return nil
+	}
+	return &n.cold.semantics.spec
+}
+
 func nodeSemHidden(n *RenderNode) bool {
-	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.hidden
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.hidden
 }
 
 func nodeSemExcludeDescendants(n *RenderNode) bool {
-	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.excludeDescendants
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.excludeDescendants
+}
+
+func nodeSemPresentationalDescendants(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.presentationalDescendants
+}
+
+func nodeSemPrunesDescendants(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && (sp.excludeDescendants || sp.presentationalDescendants)
+}
+
+func nodeUsesPresentationalCollectText(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.presentationalDescendants && !sp.excludeDescendants
 }
 
 func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReason) {
@@ -1243,7 +1267,7 @@ func semanticLabelBoundary(n *RenderNode) bool {
 	return sp.live != LiveUnset
 }
 
-func nodeShouldSkipCollectText(c, root *RenderNode) bool {
+func nodeShouldSkipCollectText(c, root *RenderNode, inPresentational bool) bool {
 	if c == nil || c.flags&flagDead != 0 || c.isOverlayHost() || c.kind == kindTextLink {
 		return true
 	}
@@ -1258,6 +1282,9 @@ func nodeShouldSkipCollectText(c, root *RenderNode) bool {
 	}
 	if c.kind == kindText && c.cold != nil && c.cold.text != nil && c.cold.text.redacted {
 		return true
+	}
+	if inPresentational {
+		return false
 	}
 	return semanticLabelBoundary(c)
 }
@@ -1281,15 +1308,17 @@ func textNodeSemanticText(c *RenderNode) (text string, hasExplicit bool, isRedac
 	return "", false, false
 }
 
-// collectText joins visible descendant text for label-bearing control roles,
-// skipping overlay hosts, hidden/zero-opacity/semHidden/redacted subtrees,
-// independent document/live boundaries, and children of excludeDescendants.
+// collectText joins visible descendant text for label-bearing control roles
+// and PresentationalDescendants hosts, skipping overlay hosts,
+// hidden/zero-opacity/semHidden/redacted subtrees, independent document/live
+// boundaries (unless inside PresentationalDescendants), and children of
+// excludeDescendants.
 func collectText(root *RenderNode) (label string, private bool) {
 	var first string
 	var parts []string
-	var walk func(c *RenderNode)
-	walk = func(c *RenderNode) {
-		if nodeShouldSkipCollectText(c, root) {
+	var walk func(c *RenderNode, inPresentational bool)
+	walk = func(c *RenderNode, inPresentational bool) {
+		if nodeShouldSkipCollectText(c, root, inPresentational) {
 			return
 		}
 		if c.kind == kindText {
@@ -1311,11 +1340,12 @@ func collectText(root *RenderNode) (label string, private bool) {
 		if nodeSemExcludeDescendants(c) {
 			return
 		}
+		childPresentational := inPresentational || nodeSemPresentationalDescendants(c)
 		for _, ch := range c.children {
-			walk(ch)
+			walk(ch, childPresentational)
 		}
 	}
-	walk(root)
+	walk(root, false)
 	if parts != nil {
 		return strings.Join(parts, " "), private
 	}
@@ -1373,7 +1403,8 @@ func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole Sem
 
 // canExportSemNode checks whether n will be exported by exportNode using the
 // exact same layer-boundary, visibility, label-scope, and strict-ancestor
-// ExcludeDescendants rules (allowing n itself to set ExcludeDescendants(true)).
+// ExcludeDescendants/PresentationalDescendants rules (allowing n itself to set
+// ExcludeDescendants(true) or PresentationalDescendants(true)).
 func canExportSemNode(t *treeStore, n *RenderNode) bool {
 	if t == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
@@ -1418,7 +1449,7 @@ func canExportSemNode(t *treeStore, n *RenderNode) bool {
 		if i == 0 {
 			return exportSelf
 		}
-		if nodeSemExcludeDescendants(node) {
+		if nodeSemPrunesDescendants(node) {
 			return false
 		}
 		anc = advanceSemAncCtx(node, anc, exportSelf, expRole)
@@ -1821,14 +1852,14 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 	semID := b.tree.ids.semIDByNode[n.id]
 	expRole := exportSemanticRole(n)
 	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
-	excludeDesc := nodeSemExcludeDescendants(n)
+	pruneDesc := nodeSemPrunesDescendants(n)
 
 	childAnc := advanceSemAncCtx(n, anc, exportSelf, expRole)
 
 	var childEntries []semEntry
 	anyChildActiveDesc := false
 	anyChildExternalRef := false
-	if excludeDesc {
+	if pruneDesc {
 		for _, ch := range n.children {
 			clearPrunedSemanticsDirty(b.tree, ch, semPruneLocal)
 		}
@@ -1971,7 +2002,7 @@ func nodeUsesCollectText(n *RenderNode, expRole SemanticRole) bool {
 	if role == RoleNone {
 		role = RoleGroup
 	}
-	return isLabelTextControlRole(role)
+	return isLabelTextControlRole(role) || nodeUsesPresentationalCollectText(n)
 }
 
 func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry, wantAX bool) bool {
@@ -2170,7 +2201,7 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		}
 		return
 	}
-	if isLabelTextControlRole(role) {
+	if isLabelTextControlRole(role) || nodeUsesPresentationalCollectText(n) {
 		lbl, fromPriv := collectText(n)
 		sn.label = lbl
 		if fromPriv {

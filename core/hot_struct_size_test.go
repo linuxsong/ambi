@@ -332,6 +332,12 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
 		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(semanticsSpec{}); got != 368 {
+		t.Fatalf("sizeof(semanticsSpec) = %d, want 368 (+0 B after D4664 #S7)", got)
+	}
+	if got := typePtrData(reflect.TypeFor[semanticsSpec]()); got != 368 {
+		t.Fatalf("ptrdata(semanticsSpec) = %d, want 368 (+0 B)", got)
+	}
 	if got := unsafe.Sizeof(ImageData{}); got != 24 {
 		t.Fatalf("sizeof(ImageData) = %d, want 24", got)
 	}

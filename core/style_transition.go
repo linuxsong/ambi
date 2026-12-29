@@ -152,6 +152,7 @@ func stepStyleTransitionChannel(
 		}
 	}
 	if ch.phase == animSettled {
+		*ch = animChannel{}
 		return vec4{}, animSettled, time.Time{}
 	}
 	val, _, ph := ch.sample(now)
@@ -171,7 +172,7 @@ func (p *framePipeline) applyStyleTransitions(
 	nextCtx *inheritedStyleCtx,
 	nextHasRaw bool,
 	nextRaw Color,
-) (effChanged bool, textTransColor Color, hasTextTrans bool) {
+) (textTransColor Color, hasTextTrans bool) {
 	dst := &dyn.resolved
 	tx := &p.styleTx
 	entry := tx.ensureDynEntry(n)
@@ -197,7 +198,7 @@ func (p *framePipeline) applyStyleTransitions(
 		if prevAnim != nil || tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
-		return false, Color{}, false
+		return Color{}, false
 	}
 
 	hasTransDur := dst.set[0]&sTransition != 0 && dst.transition > 0
@@ -208,7 +209,7 @@ func (p *framePipeline) applyStyleTransitions(
 		if tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
-		return false, Color{}, false
+		return Color{}, false
 	}
 
 	var oldTargets styleChannelTargets
@@ -277,9 +278,7 @@ func (p *framePipeline) applyStyleTransitions(
 		} else {
 			earliestDelay = minNonZeroTime(earliestDelay, startAt)
 		}
-		if applySampledChannelValue(n, dyn, k, val, &textTransColor, &hasTextTrans) {
-			effChanged = true
-		}
+		applySampledChannelValue(n, dyn, k, val, &textTransColor, &hasTextTrans)
 	}
 
 	nextAnim.styleAllMotionVer = epoch.allMotionVersion
@@ -292,7 +291,7 @@ func (p *framePipeline) applyStyleTransitions(
 		if prevAnim != nil || tx.hasAnimEntry(n.id) {
 			p.stageAnimClear(n)
 		}
-		return effChanged, textTransColor, hasTextTrans
+		return textTransColor, hasTextTrans
 	}
 	if tx.active {
 		e := tx.upsertAnimEntry(n)
@@ -305,7 +304,7 @@ func (p *framePipeline) applyStyleTransitions(
 			delayAt:     earliestDelay,
 		}
 	}
-	return effChanged, textTransColor, hasTextTrans
+	return textTransColor, hasTextTrans
 }
 
 func (tx *styleFrameTx) upsertAnimEntry(n *RenderNode) *animTxEntry {
@@ -340,7 +339,7 @@ func applySampledChannelValue(
 	val vec4,
 	textTransColor *Color,
 	hasTextTrans *bool,
-) (effChanged bool) {
+) {
 	dst := &dyn.resolved
 	switch k {
 	case animChBg:
@@ -370,7 +369,6 @@ func applySampledChannelValue(
 			dyn.hasEffOverride = true
 		}
 		dyn.effScale = val[0]
-		return true
 	case animChRotation:
 		if !dyn.hasEffOverride {
 			es, er := styleEffectiveScaleRotation(dst)
@@ -378,8 +376,6 @@ func applySampledChannelValue(
 			dyn.hasEffOverride = true
 		}
 		dyn.effRotation = val[0]
-		return true
 	default:
 	}
-	return false
 }

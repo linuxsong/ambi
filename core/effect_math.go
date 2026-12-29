@@ -55,9 +55,10 @@ func validEffectDomain(es, er float32) bool {
 }
 
 // validNodeEffectGeometry validates a node's 2.5D transform parameters, bounds
-// (allowing 0-width / 0-height containers), and resolved transform origin.
+// (allowing 0-width / 0-height containers), border/radius geometry, and resolved
+// transform origin.
 func validNodeEffectGeometry(n *RenderNode, es, er float32) (Point, bool) {
-	if n == nil || !validEffectDomain(es, er) || !rectInEffectCoordBox(n.bounds) {
+	if n == nil || !validEffectDomain(es, er) || !nodeEffectGeometryOK(n) {
 		return Point{}, false
 	}
 	origin := effectOriginPoint(n)

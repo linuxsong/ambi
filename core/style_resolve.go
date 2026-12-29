@@ -577,7 +577,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dyn.lastRawTextColor = rawText
 	dyn.lastStateFlags = desiredStateFlags
 
-	_, textTransColor, hasTextTrans := p.applyStyleTransitions(n, dyn, &p.styleScratch, hadResolved, &nextCtx, hasRawText, rawText)
+	textTransColor, hasTextTrans := p.applyStyleTransitions(n, dyn, &p.styleScratch, hadResolved, &nextCtx, hasRawText, rawText)
 	if hasTextTrans {
 		nextCtx.textColor = textTransColor
 	}

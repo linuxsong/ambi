@@ -4420,7 +4420,7 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 	red := testRGB(0.9, 0.1, 0.1)
 	blue := testRGB(0.1, 0.2, 0.9)
 
-	t.Run("delayAt_changed_while_nextAnim_equal", func(t *testing.T) {
+	t.Run("delay_boundary_and_desynced_delayAt_mark_dirtyStyle_on_skipPaint", func(t *testing.T) {
 		t.Parallel()
 		step := NewState(0)
 		boxRef := NewRef()
@@ -4461,9 +4461,45 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 			t.Fatalf("expected moving opacity + armed delayAt, got delayStart=%v moving=%v",
 				delayStart, hc.liveTree().anim.hasTransition(box.id))
 		}
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.channels[animChBg].phase != animDelayed {
+			t.Fatalf("expected committed animChBg phase == animDelayed, got %+v", box.cold.anim)
+		}
 
-		// Trigger skipPaint flush at exact now == delayStart: *n.cold.anim == e.nextAnim and
-		// hasTransition == e.moving == true, yet rec.transitionAt != e.delayAt (zero).
+		// Sub-case A: while now < delayStart (*n.cold.anim == e.nextAnim and hasTransition == e.moving == true),
+		// desyncing recorded transitionAt causes skipPaint deferStyleAnimTxForSkipPaint to detect
+		// !rec.transitionAt.Equal(e.delayAt) and re-mark dirtyStyle.
+		hc.liveTree().anim.setDelayWake(box.id, delaySlotTransition, time.Time{})
+		pipe.now = delayStart.Add(-10 * time.Millisecond)
+		pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
+		pipe.tree.markDirty(box, dirtyStyle)
+		pipe.verifyOnly = true
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		pipe.verifyOnly = false
+		if box.dirty&dirtyStyle == 0 {
+			t.Fatal("expected skipPaint to mark dirtyStyle when transitionAt differed with equal nextAnim")
+		}
+		hc.liveTree().anim.setDelayWake(box.id, delaySlotTransition, delayStart)
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseUp,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+
+		// Sub-case B: trigger skipPaint flush at exact now == delayStart. Staged animChBg advances
+		// from animDelayed to animMoving (and e.delayAt becomes zero), while skipPaint preserves the
+		// committed animDelayed snapshot and marks dirtyStyle so the next painted frame commits it.
 		pipe.now = delayStart
 		pipe.tree.markDirty(pipe.tree.rootNode(), dirtyLayout)
 		pipe.tree.markDirty(box, dirtyStyle)
@@ -4481,8 +4517,11 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 		if c1.Layouts != c0.Layouts+1 || c1.Paints != c0.Paints {
 			t.Fatalf("expected skipPaint flush: %+v -> %+v", c0, c1)
 		}
+		if box.cold.anim.channels[animChBg].phase != animDelayed {
+			t.Fatalf("skipPaint must preserve committed animDelayed phase, got %v", box.cold.anim.channels[animChBg].phase)
+		}
 		if box.dirty&dirtyStyle == 0 {
-			t.Fatal("expected skipPaint to mark dirtyStyle when delayAt changed with unchanged nextAnim")
+			t.Fatal("expected skipPaint to mark dirtyStyle when delayed channel reached start boundary")
 		}
 		if err := pipe.lastVerifyErr; err != nil {
 			t.Fatalf("skipPaint incremental verification failed: %v", err)
@@ -4495,6 +4534,131 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 		if !hc.liveTree().anim.delayWakes[box.id].transitionAt.IsZero() {
 			t.Fatalf("expected transitionAt cleared after delayed bg started, got %v",
 				hc.liveTree().anim.delayWakes[box.id].transitionAt)
+		}
+	})
+}
+
+func TestNonSpringZeroDisplacementSettlesWithoutPhantomMovingAndSpringKeepsVelocity(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	t.Run("non_spring_revert_during_delay_settles_with_zero_phantom_moving_or_layer", func(t *testing.T) {
+		t.Parallel()
+		scaleTarget := NewState(float32(1.5))
+		bgRed := NewState(false)
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			bg := blue
+			if bgRed.Get(cx) {
+				bg = red
+			}
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(60).Height(40).Background(bg).
+					ScaleEffect(scaleTarget.Get(cx)).
+					Transition(200 * time.Millisecond).Delay(60 * time.Millisecond).Ease(Linear).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start delayed scale transition 1.5 -> 2.0 (in animDelayed; no layer, not Animating).
+		scaleTarget.Set(2.0)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.channels[animChScale].phase != animDelayed {
+			t.Fatalf("expected delayed scale transition, got %+v", box.cold.anim)
+		}
+
+		// Still inside Delay (t=20ms): revert scale target back to 1.5 (from == to == 1.5).
+		hc.Advance(20 * time.Millisecond)
+		scaleTarget.Set(1.5)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		if box.cold != nil && box.cold.anim != nil {
+			t.Fatalf("non-spring zero-displacement revert during Delay must settle and clear anim, got %+v", box.cold.anim)
+		}
+		if nodeHasLiveMovingScale(box) || hc.Animating() || hasDedicatedDelayTimer(hc.win) {
+			t.Fatalf("zero-displacement revert must not leave phantom moving/layer/delay timer: moving=%v anim=%v timer=%v",
+				nodeHasLiveMovingScale(box), hc.Animating(), hasDedicatedDelayTimer(hc.win))
+		}
+		if sc := hc.pipeline().render.presentedScene(); len(sc.Layers) != 0 {
+			t.Fatalf("zero-displacement revert must not promote scale layer, got %+v", sc.Layers)
+		}
+
+		// Also verify multi-channel coexistence: bg stays moving while scale reverts during Delay
+		// so scale channel zeroes cleanly (matching full Oracle animChannelEqual).
+		bgRed.Set(true)
+		scaleTarget.Set(2.0)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.Advance(10 * time.Millisecond)
+		scaleTarget.Set(1.5)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if box.cold == nil || box.cold.anim == nil || box.cold.anim.channels[animChScale] != (animChannel{}) {
+			t.Fatalf("reverted scale channel alongside active bg must reset to zero animChannel, got %+v", box.cold.anim)
+		}
+		if nodeHasLiveMovingScale(box) {
+			t.Fatal("reverted scale channel alongside active bg must not report nodeHasLiveMovingScale")
+		}
+	})
+
+	t.Run("spring_nonzero_velocity_revert_to_current_value_preserves_momentum", func(t *testing.T) {
+		t.Parallel()
+		scaleTarget := NewState(float32(1.0))
+		boxRef := NewRef()
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			return Div().Ref(boxRef).Style(
+				NewStyle().Width(60).Height(40).Background(blue).
+					ScaleEffect(scaleTarget.Get(cx)).
+					Transition(200 * time.Millisecond).Ease(Spring).Build(),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Start spring 1.0 -> 2.0 and advance 40ms so channel has strong positive velocity.
+		scaleTarget.Set(2.0)
+		hc.Frame()
+		hc.Advance(40 * time.Millisecond)
+		assertVerifyClean(t, hc)
+
+		box := resolveNodeByRef(hc, boxRef)
+		midScale, _, _ := nodeVisualEffect(box)
+		if midScale <= 1.05 || midScale >= 1.95 {
+			t.Fatalf("precondition failed: expected mid-flight spring scale, got %v", midScale)
+		}
+
+		// Retarget spring to exact current sampled value (from == to == midScale, curVel > 0).
+		scaleTarget.Set(midScale)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		if !nodeHasLiveMovingScale(box) || !hc.Animating() {
+			t.Fatalf("spring with non-zero velocity at from==to must stay moving for inertia overshoot: liveMoving=%v animating=%v",
+				nodeHasLiveMovingScale(box), hc.Animating())
+		}
+
+		// Advance 30ms: spring momentum must carry scale strictly above midScale before settling back.
+		hc.Advance(30 * time.Millisecond)
+		assertVerifyClean(t, hc)
+		overshootScale, _, _ := nodeVisualEffect(box)
+		if overshootScale <= midScale {
+			t.Fatalf("expected spring velocity to overshoot midScale (%v), got %v", midScale, overshootScale)
+		}
+
+		// Settle completely back to midScale.
+		hc.Advance(2 * time.Second)
+		assertVerifyClean(t, hc)
+		finalScale, _, _ := nodeVisualEffect(box)
+		if !approxFloat32(finalScale, midScale, 1e-3) || nodeHasLiveMovingScale(box) {
+			t.Fatalf("spring must settle cleanly to %v, got scale=%v moving=%v", midScale, finalScale, nodeHasLiveMovingScale(box))
 		}
 	})
 }

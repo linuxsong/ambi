@@ -2233,3 +2233,91 @@ func TestEffect25DErrorBoundaryPaintFallbackConsistency(t *testing.T) {
 		}
 	})
 }
+
+// #29: TestEffect25DSingleNodeHugeBorderAndRadiusSummaryUnmapConsistency verifies R-P1-1:
+// validNodeEffectGeometry reuses nodeEffectGeometryOK so single 2.5D nodes with
+// BorderWidth > 1e10 or finite Radius > 1e10 synchronously fail closed across Summary,
+// rect-Unmap, Paint, HitTest, and Unmap (while preserving Radius(+Inf) pill sentinel).
+func TestEffect25DSingleNodeHugeBorderAndRadiusSummaryUnmapConsistency(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.2, 0.2)
+	green := testRGB(0.2, 0.8, 0.2)
+	posInf := float32(math.Inf(1))
+
+	for _, tc := range []struct {
+		name  string
+		style Style
+	}{
+		{
+			name:  "self_25d_border_1e11",
+			style: NewStyle().Absolute().Top(0).Left(0).Width(20).Height(20).Background(red).BorderWidth(1e11).ScaleEffect(1.5).Build(),
+		},
+		{
+			name:  "self_25d_radius_1e11",
+			style: NewStyle().Absolute().Top(0).Left(0).Width(20).Height(20).Background(red).Radius(1e11).ScaleEffect(1.5).Build(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			badRef := NewRef()
+			sibRef := NewRef()
+			badDraws := 0
+
+			hc := newAnimManualHeadless(t, Div(
+				Div().Ref(sibRef).Style(NewStyle().MarginLeft(80).Width(40).Height(40).Background(green).Build()),
+				Canvas(func(p *Painter) {
+					badDraws++
+					p.FillRect(0, 0, 20, 20, red)
+				}).Ref(badRef).Style(tc.style),
+			).Style(NewStyle().Width(200).Height(100).Build()), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+			assertSceneFinite(t, hc.pipeline().render.presentedScene())
+
+			bad := resolveNodeByRef(hc, badRef)
+			if !bad.inkBounds.Empty() || !bad.hitExtent.Empty() {
+				t.Fatalf("%s: Summary must clear ink/hit, got ink=%+v hit=%+v", tc.name, bad.inkBounds, bad.hitExtent)
+			}
+			if got := unmapRectByEffect(bad, 1.5, 0, Rect{Width: 100, Height: 100}); !got.Empty() {
+				t.Fatalf("%s: unmapRectByEffect must return empty, got %+v", tc.name, got)
+			}
+			if badDraws != 0 {
+				t.Fatalf("%s: Paint must skip out-of-domain node, draws=%d", tc.name, badDraws)
+			}
+			if hit := hitTestTree(hc.liveTree(), Point{X: 5, Y: 5}); hit == bad {
+				t.Fatalf("%s: HitTest must reject node", tc.name)
+			}
+			if _, ok := windowToNodeHitPoint(hc.liveTree(), bad, Point{X: 5, Y: 5}); ok {
+				t.Fatalf("%s: windowToNodeHitPoint must reject node", tc.name)
+			}
+			sib := resolveNodeByRef(hc, sibRef)
+			if hit := hitTestTree(hc.liveTree(), Point{X: 100, Y: 20}); hit != sib {
+				t.Fatalf("%s: sibling must remain unaffected, got %v want %d", tc.name, hit, sib.id)
+			}
+		})
+	}
+
+	// Direct 20x20-bounds unit check: BorderWidth(1e11) and finite Radius(1e11) fail closed in
+	// validNodeEffectGeometry / Summary / rect-Unmap even when bounds themselves fit in [-1e10, 1e10],
+	// while Radius(+Inf) pill sentinel passes.
+	inBox := Rect{X: 0, Y: 0, Width: 20, Height: 20}
+	for name, style := range map[string]Style{
+		"border_1e11_in_box": NewStyle().BorderWidth(1e11).ScaleEffect(1.5).Build(),
+		"radius_1e11_in_box": NewStyle().Radius(1e11).ScaleEffect(1.5).Build(),
+	} {
+		n := &RenderNode{kind: kindDiv, bounds: inBox, declaredStyle: style}
+		if _, ok := validNodeEffectGeometry(n, 1.5, 0); ok {
+			t.Fatalf("%s: validNodeEffectGeometry must fail closed", name)
+		}
+		if ink, hit, _ := applyNodeSummaryEffect(n, inBox, inBox, 0); !ink.Empty() || !hit.Empty() {
+			t.Fatalf("%s: applyNodeSummaryEffect must clear ink/hit, got (%+v, %+v)", name, ink, hit)
+		}
+		if got := unmapRectByEffect(n, 1.5, 0, Rect{Width: 100, Height: 100}); !got.Empty() {
+			t.Fatalf("%s: unmapRectByEffect must return empty, got %+v", name, got)
+		}
+	}
+	pillNode := &RenderNode{kind: kindDiv, bounds: inBox, declaredStyle: NewStyle().Radius(posInf).ScaleEffect(1.5).Build()}
+	if _, ok := validNodeEffectGeometry(pillNode, 1.5, 0); !ok {
+		t.Fatal("Radius(+Inf) pill sentinel must pass validNodeEffectGeometry")
+	}
+}

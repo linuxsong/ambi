@@ -222,7 +222,7 @@ func (ch *animChannel) startTo(from, to, curVel vec4, dims uint8, now time.Time,
 	if dims > 4 {
 		dims = 4
 	}
-	if dur <= 0 || dims == 0 {
+	if dur <= 0 || dims == 0 || (!ease.isSpring() && from == to) {
 		*ch = animChannel{from: to, to: to, dims: dims}
 		return false
 	}

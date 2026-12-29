@@ -214,6 +214,10 @@ func TestOutboundPermitZeroValueFailClosedAndGateCoverage(t *testing.T) {
 	}
 
 	t.Run("NotificationClipboardActivationShareAbortOnFFIFatal", func(t *testing.T) {
+		// Headless app registered before LIFO FFI cleanup so closeApp runs after DisarmWatchdog + Reset.
+		hApp := NewApp()
+		defer hApp.closeApp()
+
 		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
@@ -228,13 +232,6 @@ func TestOutboundPermitZeroValueFailClosedAndGateCoverage(t *testing.T) {
 		spy.watchClipboardCalls = 0
 		spy.setWriteHandlerCalls = 0
 
-		// Headless app should also refuse to fake capabilities or mutate headlessAsync after fatal.
-		hApp := NewApp()
-		defer func() {
-			platform.EndActiveFFIGuard(g)
-			platform.ResetProcessFFIFatalForTest()
-			hApp.closeApp()
-		}()
 		hApp.ensureSysOps().ensureHeadlessAsync().upsertNotification(notificationRecord{id: "keep-me"})
 
 		g.Catch("ffi-gate-abort")

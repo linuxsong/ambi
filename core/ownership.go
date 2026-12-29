@@ -417,13 +417,20 @@ func postWithOwnership[T any](
 		return false
 	}
 	dropFn := func() {
+		if !ffiOutboundAllowed() {
+			return
+		}
 		if onDropExtra != nil {
 			defer onDropExtra()
 		}
 		tok.releaseQueuedWith(closeFn)
 	}
 	runUI := func() {
-		defer tok.releaseQueuedWith(closeFn)
+		defer func() {
+			if ffiOutboundAllowed() {
+				tok.releaseQueuedWith(closeFn)
+			}
+		}()
 		onUI(tok)
 	}
 	var posted bool

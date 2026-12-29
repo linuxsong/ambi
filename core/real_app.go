@@ -258,16 +258,14 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 
 	normalExit := false
 	defer func() {
+		a.postMu.Lock()
 		h.acceptingPosts.Store(false)
-		a.postHook = nil
-		a.host.CompareAndSwap(h, nil)
-		if !normalExit {
-			// Pure Go panic or FFI fatal unwind: skip business callbacks and GPU/font teardown.
-			if ffiOutboundAllowed() {
-				text.SetFFIPanicGuard(nil)
-			}
-			return
+		if !normalExit || !ffiOutboundAllowed() {
+			a.closeStoppingChLocked()
 		}
+		a.host.CompareAndSwap(h, nil)
+		a.postMu.Unlock()
+		a.postHook = nil
 		if ffiOutboundAllowed() {
 			text.SetFFIPanicGuard(nil)
 		}
@@ -347,6 +345,31 @@ func (h *realAppHost) requestDeferredTerminate() {
 		h.stopPhase = hostTerminateDeferred
 	}
 	a.postMu.Unlock()
+}
+
+// runHostCallbackScope brackets a host-dispatched user callback with
+// hostCallbackDepth so zero-window settle waits until the outermost callback
+// returns normally (never on Go panic unwind).
+func (a *App) runHostCallbackScope(fn func()) {
+	if a == nil {
+		fn()
+		return
+	}
+	h := a.host.Load()
+	if h == nil {
+		fn()
+		return
+	}
+	h.hostCallbackDepth++
+	completed := false
+	defer func() {
+		h.hostCallbackDepth--
+		if completed && h.hostCallbackDepth == 0 && ffiOutboundAllowed() {
+			h.flushDeferredZeroWindowSettle()
+		}
+	}()
+	fn()
+	completed = true
 }
 
 func (h *realAppHost) clearZeroWindowSettleLocked() {

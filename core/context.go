@@ -571,8 +571,13 @@ func (a *App) enterAppClosingLocked() {
 
 // canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
 func (a *App) canAcceptExternalPostLocked() bool {
-	if a.lifeState != appAlive {
+	if a.lifeState != appAlive || !ffiOutboundAllowed() {
 		return false
+	}
+	select {
+	case <-a.stoppingCh:
+		return false
+	default:
 	}
 	if h := a.host.Load(); h != nil && !h.acceptingPosts.Load() {
 		return false

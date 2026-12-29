@@ -743,7 +743,7 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 		}
 	}()
 	w.app.withPhase(phaseDraining, func() {
-		for !w.closed && w.app.isAlive() && w.pipeline != nil {
+		for !w.closed && w.app.isAlive() && w.app.admitUserCallback() && w.pipeline != nil {
 			switch w.timers.nextEligibleDue(limitNow, hitMask) {
 			case dueTimerNone:
 				return

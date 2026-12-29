@@ -543,6 +543,7 @@ func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
 		}},
 	}
 	platform.EndActiveFFIGuard(g)
+	g.DisarmWatchdog()
 	platform.ResetProcessFFIFatalForTest()
 	for _, tc := range panicCases {
 		gp := platform.NewFFIGuard(nil)
@@ -596,6 +597,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		}
 
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
 		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()
@@ -658,6 +660,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		webDelegates[fakeDelegate] = h
 
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
 		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()
@@ -709,6 +712,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		}
 
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
 		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()

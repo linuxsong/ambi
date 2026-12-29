@@ -344,6 +344,9 @@ func (a *App) dispatchShellFile(
 	file FileHandle,
 	deliverUI func(*Cx, error),
 ) {
+	if !ffiOutboundAllowed() {
+		return
+	}
 	s := a.ensureSysOps()
 	opName, headlessKind, allowEarlyCancel, statFn := shellFileOpMeta(kind)
 	fail := func(err error) {
@@ -772,6 +775,9 @@ func resolveNativeShareTarget(a *App, w *Window, hasStreams bool) (platform.Shar
 
 func retainShareStreams(files []shareFileItem) error {
 	for i := range files {
+		if !ffiOutboundAllowed() {
+			return nil
+		}
 		if files[i].kind != shareFileDeferred {
 			continue
 		}
@@ -780,6 +786,9 @@ func retainShareStreams(files []shareFileItem) error {
 			continue
 		}
 		sf, err := retainer.RetainShareStream()
+		if !ffiOutboundAllowed() {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -1165,6 +1174,9 @@ func (a *App) shareFromWindow(
 	anchor Rect,
 	deliverUI func(*Cx, error),
 ) {
+	if !ffiOutboundAllowed() {
+		return
+	}
 	s := a.ensureSysOps()
 	fail := func(err error) {
 		a.failValidationAsync(s, failValidationSpec{
@@ -1202,7 +1214,13 @@ func (a *App) shareFromWindow(
 		}
 	}
 	if err := retainShareStreams(spec.files); err != nil {
+		if !ffiOutboundAllowed() {
+			return
+		}
 		fail(err)
+		return
+	}
+	if !ffiOutboundAllowed() {
 		return
 	}
 
@@ -1244,6 +1262,9 @@ func (a *App) shareFromWindow(
 				wl.release()
 			}
 		}()
+		if !ffiOutboundAllowed() {
+			return
+		}
 		prep, prepErr := prepareSharePayloadOffUI(op.ctx, spec)
 		if op.isSettled() {
 			return

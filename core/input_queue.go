@@ -488,6 +488,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		wakeOnUnwindSafe(w, w.app, true)
 	}()
 	for drained := 0; drained < maxPendingInputsPerTurn; {
+		if w.app != nil && !w.app.admitUserCallback() {
+			completed = true
+			return
+		}
 		if r.queue.overflow {
 			r.queue.overflow = false
 			r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)

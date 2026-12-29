@@ -852,6 +852,9 @@ func (a *App) flushDirtyCursors() {
 		}
 	}
 	completed = true
+	if h := a.host.Load(); h != nil && ffiOutboundAllowed() {
+		h.flushDeferredZeroWindowSettle()
+	}
 }
 
 func (w *Window) finishInputDispatch(completed bool) {

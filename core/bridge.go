@@ -237,6 +237,9 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 		return nil
 	}
 	if a.isSameGoroutineAsCreator() {
+		if !a.admitUserCallback() {
+			return errAppClosed
+		}
 		tok := pushActiveUIApp(a)
 		defer popActiveUIApp(tok)
 		fn()
@@ -347,7 +350,7 @@ func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach fun
 	a := h.app
 	id := nextAgentHookID.Add(1)
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
+	if !a.canAcceptExternalPostLocked() {
 		a.postMu.Unlock()
 		return nil, errAppClosed
 	}

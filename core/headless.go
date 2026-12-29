@@ -218,22 +218,9 @@ func (w *Window) notifyOnActiveChange(active bool) {
 	fn := w.meta.onActiveChange
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	if w.host != nil && w.host.appHost != nil {
-		wh := w.host
-		h := wh.appHost
-		h.hostCallbackDepth++
-		completed := false
-		defer func() {
-			h.hostCallbackDepth--
-			wh.flushZeroWindowSettleAtSafepoint(completed)
-		}()
-		cx := w.windowEventCx()
-		fn(cx, active)
-		completed = true
-		return
-	}
-	cx := w.windowEventCx()
-	fn(cx, active)
+	w.app.runHostCallbackScope(func() {
+		fn(w.windowEventCx(), active)
+	})
 }
 
 func (w *Window) windowEventCx() *Cx {
@@ -877,13 +864,13 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
 			merged = mergePanic(merged, app.drainPendingCloseAppAfterFinalize())
-			if len(unboundNotify) > 0 && app.canAcceptWindow() {
+			if len(unboundNotify) > 0 && app.canAcceptWindow() && app.admitUserCallback() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() && app.admitUserCallback() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
@@ -1702,6 +1689,10 @@ func (hc *headlessCore) Advance(d time.Duration) {
 	completed = true
 }
 
+func (hc *headlessCore) shouldStopAdvance() bool {
+	return hc.isClosed() || !hc.app.isAlive() || !hc.app.admitUserCallback()
+}
+
 func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {
 	if !win.drainAppWork() {
 		return
@@ -1710,7 +1701,7 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 	remaining := defaultAdvanceTimerBudgets()
 	if hc.hasPendingWorkIgnoringTimers() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
-		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+		if hit || aborted || hc.shouldStopAdvance() {
 			return
 		}
 	}
@@ -1725,23 +1716,23 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 		}
 		pipe.now = stepAt
 		if hitMask := win.drainDueTimers(stepAt, &remaining); hitMask != 0 {
-			if !hc.isClosed() {
+			if !hc.shouldStopAdvance() {
 				framesLeft := maxHeadlessSettleFrames
 				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)
 			}
 			return
 		}
-		if hc.isClosed() || !win.app.isAlive() {
+		if hc.shouldStopAdvance() {
 			return
 		}
 		if hc.hasPendingSettleWork() {
 			hit, aborted := hc.settleAtCurrentNow(&remaining)
-			if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+			if hit || aborted || hc.shouldStopAdvance() {
 				return
 			}
 		}
 	}
-	if hc.isClosed() || !win.app.isAlive() {
+	if hc.shouldStopAdvance() {
 		return
 	}
 	if target.After(pipe.now) {

@@ -88,7 +88,7 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 			h.flushDeferredZeroWindowSettle()
 			return
 		}
-		if len(a.windows) == 0 {
+		if len(a.windows) == 0 && !h.hasResourceLease() && !h.isStopping() {
 			_ = callRecover(h.releaseGPUAndRaster)
 		}
 	}()
@@ -468,16 +468,10 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	}
 	tok := pushActiveUIApp(wh.win.app)
 	defer popActiveUIApp(tok)
-	h := wh.appHost
-	h.hostCallbackDepth++
-	completed := false
-	defer func() {
-		h.hostCallbackDepth--
-		wh.flushZeroWindowSettleAtSafepoint(completed)
-	}()
-	cx := wh.win.windowEventCx()
-	res := fn(cx)
-	completed = true
+	var res bool
+	wh.win.app.runHostCallbackScope(func() {
+		res = fn(wh.win.windowEventCx())
+	})
 	return res
 }
 

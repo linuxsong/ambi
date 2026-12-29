@@ -884,8 +884,14 @@ func (a *App) onPlatformClipboardChanged() {
 		return
 	}
 	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-		if cb, ok := plat.(platform.Clipboard); ok && !cb.OwnsClipboard() {
-			a.clipboard.clearLast()
+		if cb, ok := plat.(platform.Clipboard); ok {
+			owns := cb.OwnsClipboard()
+			if !ffiOutboundAllowed() {
+				return
+			}
+			if !owns {
+				a.clipboard.clearLast()
+			}
 		}
 	}
 	if !a.admitUserCallback() {
@@ -925,15 +931,17 @@ func (a *App) notifyClipboardChange() {
 		return
 	}
 	snapshot := slices.Clone(a.clipboard.changeSubs)
-	for _, sub := range snapshot {
-		if !a.admitUserCallback() || !a.canAcceptWindow() {
-			return
+	a.runHostCallbackScope(func() {
+		for _, sub := range snapshot {
+			if !a.admitUserCallback() || !a.canAcceptWindow() {
+				return
+			}
+			if !a.hasActiveChangeSub(sub.id) {
+				continue
+			}
+			sub.fn(formats)
 		}
-		if !a.hasActiveChangeSub(sub.id) {
-			continue
-		}
-		sub.fn(formats)
-	}
+	})
 }
 
 func (a *App) queryClipboardFormatsRaw() DataFormat {
@@ -968,6 +976,9 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 		return ErrUnavailable
 	}
 	prep, err := prepareDataPackage(pkg)
+	if !ffiOutboundAllowed() {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1019,9 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep
 	// Plain-text fast path is strictly forbidden when Sensitive == true.
 	if prep.formats == DataFormatText && !prep.sensitive {
 		if err := cb.WriteClipboardText(prep.text); err != nil {
+			if !ffiOutboundAllowed() {
+				return nil
+			}
 			return err
 		}
 		if !ffiOutboundAllowed() {
@@ -1022,6 +1036,9 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep
 		return nil
 	}
 	paths, fileEntries, err := extractPlatformFilePaths(prep.files)
+	if !ffiOutboundAllowed() {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1040,6 +1057,9 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep
 		Sensitive: prep.sensitive,
 	}
 	if err := cb.WriteClipboardData(cd); err != nil {
+		if !ffiOutboundAllowed() {
+			return nil
+		}
 		a.cancelClipboardImageOnUI(ci)
 		return err
 	}
@@ -1081,6 +1101,9 @@ func (a *App) clearClipboardInternal() error {
 	if cb, ok := plat.(platform.Clipboard); ok {
 		_, isAsync := plat.(platform.AsyncClipboard)
 		if err := cb.ClearClipboard(); err != nil {
+			if !ffiOutboundAllowed() {
+				return nil
+			}
 			return err
 		}
 		if !ffiOutboundAllowed() {

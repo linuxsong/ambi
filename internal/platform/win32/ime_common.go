@@ -76,21 +76,33 @@ func win32PlanComposition(hasResult bool, resultText string, hasComp bool, compT
 	return win32IMEPlan{action: win32IMEPreedit}
 }
 
-// win32SessionShouldReset reports whether SetTextInput(ti) changes the active
-// IME session, toggles Secure mode, or increments CompositionResetSeq.
-func win32SessionShouldReset(
+type win32SessionResetKind uint8
+
+const (
+	win32SessionKeep win32SessionResetKind = iota
+	win32SessionChanged
+	win32SessionResetSame
+)
+
+// win32SessionResetKindFor classifies how SetTextInput(ti) affects the active
+// IME session: cross-session/secure transition (drop with Preedit clear),
+// same-session CompositionResetSeq bump (silent drop without Preedit echo),
+// or keep.
+func win32SessionResetKindFor(
 	curField bool,
 	curSession platform.TextInputSession,
 	curSecure bool,
 	curResetSeq uint32,
 	ti *platform.TextInput,
-) bool {
+) win32SessionResetKind {
 	field := ti != nil
 	session := platform.TextInputSessionOf(ti)
 	secure := field && ti.Secure
-	var resetSeq uint32
-	if field {
-		resetSeq = ti.CompositionResetSeq
+	if field != curField || session != curSession || secure != curSecure {
+		return win32SessionChanged
 	}
-	return field != curField || session != curSession || secure != curSecure || (field && resetSeq != curResetSeq)
+	if field && ti.CompositionResetSeq != curResetSeq {
+		return win32SessionResetSame
+	}
+	return win32SessionKeep
 }

@@ -693,3 +693,38 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 	})
 	wantLog(t, rec, "click", "imecommit:wo", "pointer-down")
 }
+
+// TestGUIDrawnCommitCompositionControllerAndResetSeq verifies the real NSView
+// CommitComposition (withPool + discardMarkedText) path and silent same-session
+// CompositionResetSeq reset (P2-6).
+func TestGUIDrawnCommitCompositionControllerAndResetSeq(t *testing.T) {
+	requireGUI(t)
+	w, rec := openDrawn(t, "ambi commit controller and reset seq", "abc")
+	onMain(t, func() {
+		w.SetTextInput(&platform.TextInput{FieldKey: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20})
+	})
+	rec.takeLog()
+
+	// 1. Exported CommitComposition flushes active marked text atomically via IMECommit.
+	var ctrl platform.CompositionController = w
+	var hasMarkedAfter bool
+	onMain(t, func() {
+		setMarked(w, nsString("你好"), nsRange{Location: 2}, noRange)
+		ctrl.CommitComposition()
+		hasMarkedAfter = sendBool(w.view, "hasMarkedText")
+	})
+	wantLog(t, rec, "CommitComposition real view", "preedit:你好@6", "imecommit:你好")
+	if hasMarkedAfter {
+		t.Error("hasMarkedText remained true after CommitComposition")
+	}
+
+	// 2. Same-session CompositionResetSeq bump silently discards marked text without Preedit echo.
+	onMain(t, func() {
+		setMarked(w, nsString("拼"), nsRange{Location: 1}, noRange)
+	})
+	rec.takeLog()
+	onMain(t, func() {
+		w.SetTextInput(&platform.TextInput{FieldKey: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20, CompositionResetSeq: 1})
+	})
+	wantLog(t, rec, "same-session CompositionResetSeq silent discard")
+}

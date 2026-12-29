@@ -100,26 +100,26 @@ func TestWaylandChangeCauseAndSyncAction(t *testing.T) {
 	anon2 := &platform.TextInput{FieldKey: 8, ID: "", CompositionResetSeq: 0}
 	s1 := platform.TextInputSessionOf(anon1)
 
-	if dis, rst := waylandSyncAction(platform.TextInputSession{}, 0, anon1); dis || rst {
-		t.Fatalf("initial anonymous field sync action = (%v, %v), want (false, false)", dis, rst)
+	if got := waylandSyncAction(platform.TextInputSession{}, 0, anon1); got != waylandSyncUpdate {
+		t.Fatalf("initial anonymous field sync action = %v, want waylandSyncUpdate", got)
 	}
-	if dis, rst := waylandSyncAction(s1, 0, anon1Same); dis || rst {
-		t.Fatalf("same anonymous field update = (%v, %v), want (false, false)", dis, rst)
+	if got := waylandSyncAction(s1, 0, anon1Same); got != waylandSyncUpdate {
+		t.Fatalf("same anonymous field update = %v, want waylandSyncUpdate", got)
 	}
-	if dis, rst := waylandSyncAction(s1, 0, anon1Reset); dis || !rst {
-		t.Fatalf("CompositionResetSeq bump = (%v, %v), want (false, true)", dis, rst)
+	if got := waylandSyncAction(s1, 0, anon1Reset); got != waylandSyncResetSameSession {
+		t.Fatalf("CompositionResetSeq bump = %v, want waylandSyncResetSameSession", got)
 	}
-	if dis, rst := waylandSyncAction(s1, 1, anon1Reset); dis || rst {
-		t.Fatalf("matching non-zero CompositionResetSeq = (%v, %v), want (false, false)", dis, rst)
+	if got := waylandSyncAction(s1, 1, anon1Reset); got != waylandSyncUpdate {
+		t.Fatalf("matching non-zero CompositionResetSeq = %v, want waylandSyncUpdate", got)
 	}
-	if dis, rst := waylandSyncAction(s1, 0, anon2); dis || !rst {
-		t.Fatalf("anonymous FieldKey switch = (%v, %v), want (false, true)", dis, rst)
+	if got := waylandSyncAction(s1, 0, anon2); got != waylandSyncSwitchSession {
+		t.Fatalf("anonymous FieldKey switch = %v, want waylandSyncSwitchSession", got)
 	}
-	if dis, _ := waylandSyncAction(s1, 0, &platform.TextInput{FieldKey: 7, Secure: true}); !dis {
-		t.Fatal("Secure field must disable")
+	if got := waylandSyncAction(s1, 0, &platform.TextInput{FieldKey: 7, Secure: true}); got != waylandSyncDisable {
+		t.Fatalf("Secure field = %v, want waylandSyncDisable", got)
 	}
-	if dis, _ := waylandSyncAction(s1, 0, &platform.TextInput{}); !dis {
-		t.Fatal("FieldKey==0 && ID==\"\" must disable")
+	if got := waylandSyncAction(s1, 0, &platform.TextInput{}); got != waylandSyncDisable {
+		t.Fatalf("FieldKey==0 && ID==\"\" = %v, want waylandSyncDisable", got)
 	}
 }
 
@@ -140,18 +140,24 @@ func TestWaylandCommittedSurrounding(t *testing.T) {
 		t.Fatalf("plain surrounding = %+v", got)
 	}
 
-	// 3. Pure preedit with empty value.Text preserves valid fallback surrounding.
-	fb := surroundingText{text: "abc", cursor: 3, anchor: 3, valid: true}
-	got = waylandCommittedSurrounding(doc, &platform.TextInput{FieldKey: 1}, fb, false, nil)
+	// 3. Pure preedit with valid fallback preserves fallback even when stale value.Text is non-empty (P1-1).
+	fb := surroundingText{text: "aéX", cursor: 4, anchor: 4, valid: true}
+	staleVal := &platform.TextInput{FieldKey: 1, Text: "stale-old-frame", SelStart: 0, SelEnd: 5}
+	got = waylandCommittedSurrounding(doc, staleVal, fb, false, nil)
 	if got != fb {
-		t.Fatalf("fallback surrounding = %+v, want %+v", got, fb)
+		t.Fatalf("fallback surrounding rolled back to stale value.Text: got %+v, want %+v", got, fb)
 	}
 
-	// 4. Marked text during syncTextInput uses value.Text and respects SelectionReversed.
+	// 4. Marked text during syncTextInput (fallback invalid) uses value.Text and respects SelectionReversed.
 	val := &platform.TextInput{FieldKey: 1, Text: "a中z", SelStart: 1, SelEnd: 4}
 	docRev := platform.TextState{Text: "axz", MarkStart: 1, MarkEnd: 2, SelectionReversed: true}
 	got = waylandCommittedSurrounding(docRev, val, surroundingText{}, false, nil)
 	if !got.valid || got.text != "a中z" || got.cursor != 1 || got.anchor != 4 {
 		t.Fatalf("reversed marked surrounding = %+v", got)
+	}
+
+	// 5. Marked text with neither valid fallback nor TextInput returns invalid zero surrounding.
+	if got := waylandCommittedSurrounding(docRev, nil, surroundingText{}, false, nil); got.valid {
+		t.Fatalf("nil value with invalid fallback = %+v, want invalid", got)
 	}
 }

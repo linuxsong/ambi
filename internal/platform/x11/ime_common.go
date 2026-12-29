@@ -21,16 +21,28 @@ func x11IMECommitEvent(text string) platform.IMECommitEvent {
 	return platform.IMECommitEvent{Text: text}
 }
 
-// x11ShouldResetIM reports whether SetTextInput(ti) requires resetting XIC via
-// XmbResetIC: field session switch, Secure mode change, or an explicit
-// CompositionResetSeq increment within the same session. Pure selection or
+type x11IMResetKind uint8
+
+const (
+	x11IMResetNone x11IMResetKind = iota
+	x11IMResetSessionChanged
+	x11IMResetSameSession
+)
+
+// x11IMResetKindFor classifies whether SetTextInput(ti) requires resetting XIC
+// via XmbResetIC: session/Secure transition (clears preedit via Handler),
+// same-session CompositionResetSeq increment (silently clears local preedit
+// without echoing Preedit("") back to Handler), or none. Pure selection or
 // committed text updates leave the session intact and never trigger a blocking
 // XmbResetIC.
-func x11ShouldResetIM(curSession platform.TextInputSession, curSecure bool, curResetSeq uint32, ti *platform.TextInput) bool {
+func x11IMResetKindFor(curSession platform.TextInputSession, curSecure bool, curResetSeq uint32, ti *platform.TextInput) x11IMResetKind {
 	nextSession := platform.TextInputSessionOf(ti)
 	nextSecure := ti != nil && ti.Secure
 	if nextSession != curSession || nextSecure != curSecure {
-		return true
+		return x11IMResetSessionChanged
 	}
-	return ti != nil && ti.CompositionResetSeq != curResetSeq
+	if ti != nil && ti.CompositionResetSeq != curResetSeq {
+		return x11IMResetSameSession
+	}
+	return x11IMResetNone
 }

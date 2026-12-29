@@ -1065,13 +1065,24 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if ti != nil {
 		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	if x11ShouldResetIM(w.textSession(), w.secure, w.textResetSeq, ti) {
+	switch x11IMResetKindFor(w.textSession(), w.secure, w.textResetSeq, ti) {
+	case x11IMResetSessionChanged:
 		// Drop a composition in progress so it cannot commit into the
-		// next field or survive an explicit programmatic reset.
+		// next field.
 		imTrace("reset window=%d field=%q->%q key=%d->%d secure=%v resetSeq=%d->%d",
 			w.id, w.textID, id, w.textFieldKey, fieldKey, secure, w.textResetSeq, resetSeq)
 		w.resetPending = w.ic != 0
 		w.clearPreedit()
+	case x11IMResetSameSession:
+		// Same-session CompositionResetSeq resets XIC silently without echoing
+		// Preedit("") back into Handler (P1-2).
+		imTrace("reset-same-session window=%d key=%d resetSeq=%d->%d",
+			w.id, fieldKey, w.textResetSeq, resetSeq)
+		w.resetPending = w.ic != 0
+		w.preedit = nil
+		w.preeditCaret = 0
+		w.preeditDirty = false
+	case x11IMResetNone:
 	}
 	w.textID, w.textFieldKey, w.secure, w.textResetSeq = id, fieldKey, secure, resetSeq
 	switch {

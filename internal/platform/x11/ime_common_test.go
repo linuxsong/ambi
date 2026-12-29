@@ -29,31 +29,31 @@ func TestX11ShouldResetIM(t *testing.T) {
 	anon1Secure := &platform.TextInput{FieldKey: 5, ID: "", Secure: true}
 
 	s1 := platform.TextInputSessionOf(anon1)
-	if !x11ShouldResetIM(platform.TextInputSession{}, false, 0, anon1) {
-		t.Fatal("entering first field should schedule reset")
+	if got := x11IMResetKindFor(platform.TextInputSession{}, false, 0, anon1); got != x11IMResetSessionChanged {
+		t.Fatalf("entering first field = %v, want x11IMResetSessionChanged", got)
 	}
-	if x11ShouldResetIM(s1, false, 0, anon1Sel) {
-		t.Fatal("selection/text update without CompositionResetSeq must not trigger blocking XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, anon1Sel); got != x11IMResetNone {
+		t.Fatalf("selection/text update without CompositionResetSeq = %v, want x11IMResetNone", got)
 	}
-	if x11ShouldResetIM(s1, false, 0, anon1AX) {
-		t.Fatal("attaching AX ID to same FieldKey must not trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, anon1AX); got != x11IMResetNone {
+		t.Fatalf("attaching AX ID to same FieldKey = %v, want x11IMResetNone", got)
 	}
-	if !x11ShouldResetIM(s1, false, 0, anon1Reset) {
-		t.Fatal("CompositionResetSeq increment must trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, anon1Reset); got != x11IMResetSameSession {
+		t.Fatalf("CompositionResetSeq increment = %v, want x11IMResetSameSession", got)
 	}
-	if x11ShouldResetIM(s1, false, 1, anon1Reset) {
-		t.Fatal("matching non-zero CompositionResetSeq must not trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 1, anon1Reset); got != x11IMResetNone {
+		t.Fatalf("matching non-zero CompositionResetSeq = %v, want x11IMResetNone", got)
 	}
-	if !x11ShouldResetIM(s1, false, 0, anon2) {
-		t.Fatal("anonymous FieldKey switch must trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, anon2); got != x11IMResetSessionChanged {
+		t.Fatalf("anonymous FieldKey switch = %v, want x11IMResetSessionChanged", got)
 	}
-	if !x11ShouldResetIM(s1, false, 0, anon1Secure) {
-		t.Fatal("Secure toggle on must trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, anon1Secure); got != x11IMResetSessionChanged {
+		t.Fatalf("Secure toggle on = %v, want x11IMResetSessionChanged", got)
 	}
-	if !x11ShouldResetIM(s1, true, 0, anon1) {
-		t.Fatal("Secure toggle off must trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, true, 0, anon1); got != x11IMResetSessionChanged {
+		t.Fatalf("Secure toggle off = %v, want x11IMResetSessionChanged", got)
 	}
-	if !x11ShouldResetIM(s1, false, 0, nil) {
-		t.Fatal("clearing TextInput to nil must trigger XmbResetIC")
+	if got := x11IMResetKindFor(s1, false, 0, nil); got != x11IMResetSessionChanged {
+		t.Fatalf("clearing TextInput to nil = %v, want x11IMResetSessionChanged", got)
 	}
 }

@@ -159,19 +159,34 @@ func (s webTextState) session() platform.TextInputSession {
 	return platform.NewTextInputSession(s.fieldKey, s.fieldID)
 }
 
+type webTextSetResult struct {
+	metaChanged  bool
+	fieldSwitch  bool
+	resetChanged bool
+	axLinkDirty  bool
+	prevSession  platform.TextInputSession
+	prevFieldID  string
+}
+
 // setDeclared updates only the declared metadata from in without copying
 // document text or selection offsets (guaranteeing zero plaintext retention
 // for Secure fields). Selection-only or text-only updates within the same
 // session leave sessionGen intact; FieldKey switches or CompositionResetSeq
 // increments mark metaChanged to rotate the session cleanly (D4672).
-func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fieldSwitch bool, prevSession platform.TextInputSession, prevFieldID string) {
-	prevSession = s.session()
-	prevFieldID = s.fieldID
+// Changing only the accessibility ID within an active FieldKey session marks
+// axLinkDirty so the bridge refreshes textBridgeNodeID under the same sessionGen.
+func (s *webTextState) setDeclared(in *platform.TextInput) webTextSetResult {
+	prevSession := s.session()
+	prevFieldID := s.fieldID
+	res := webTextSetResult{
+		prevSession: prevSession,
+		prevFieldID: prevFieldID,
+	}
 	if in == nil {
 		if !s.declared {
-			return false, false, prevSession, prevFieldID
+			return res
 		}
-		metaChanged = s.mode == textModeIME
+		res.metaChanged = s.mode == textModeIME
 		s.declared = false
 		s.fieldID = ""
 		s.fieldKey = 0
@@ -180,13 +195,15 @@ func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fi
 		s.multiline = false
 		s.rect = [4]float32{}
 		s.caret = [3]float32{}
-		return metaChanged, false, prevSession, prevFieldID
+		return res
 	}
 	rect, caret := sanitizeTextRect(in.X, in.Y, in.W, in.H, in.CaretX, in.CaretY, in.CaretH)
 	nextSession := platform.TextInputSessionOf(in)
-	fieldSwitch = s.declared && prevSession != nextSession
-	resetChanged := s.declared && prevSession == nextSession && s.resetSeq != in.CompositionResetSeq
-	metaChanged = s.mode == textModeIME && (prevSession != nextSession || resetChanged || s.multiline != in.Multiline || s.secure != in.Secure)
+	sameSession := s.declared && prevSession == nextSession
+	res.fieldSwitch = s.declared && prevSession != nextSession
+	res.resetChanged = sameSession && s.resetSeq != in.CompositionResetSeq
+	res.axLinkDirty = sameSession && s.fieldID != in.ID && s.mode == textModeIME
+	res.metaChanged = s.mode == textModeIME && (prevSession != nextSession || res.resetChanged || s.multiline != in.Multiline || s.secure != in.Secure)
 	s.declared = true
 	s.fieldID = in.ID
 	s.fieldKey = in.FieldKey
@@ -195,7 +212,7 @@ func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fi
 	s.multiline = in.Multiline
 	s.rect = rect
 	s.caret = caret
-	return metaChanged, fieldSwitch, prevSession, prevFieldID
+	return res
 }
 
 // applyTransition mutates the effective text-input state and produces the
@@ -203,7 +220,7 @@ func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fi
 // It remains pure with respect to AX state: callers supply an optional
 // read-only peekLink callback and handle any linkOverflow terminal clear or
 // linkSeq commit after applyTransition returns. Callers must deliver any
-// Preedit("", 0) clear only after this returns and only when sessionChanged is true.
+// Preedit(PreeditEvent{}) clear only after this returns and only when sessionChanged is true.
 func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool) {
 	sessionChanged, prevComposing, snap, shouldSend, _ = s.applyTransitionWithLink(active, metaChanged, nil, false)
 	return sessionChanged, prevComposing, snap, shouldSend

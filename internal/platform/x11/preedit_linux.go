@@ -285,7 +285,9 @@ func ximTextRunes(t *ximText) []rune {
 func (w *window) clearPreedit() { w.setPreedit(nil, 0) }
 
 // deliverPreedit reports changed compositions to the handlers. It runs
-// from the event loop, outside Xlib calls.
+// from the event loop, outside Xlib calls. Late non-empty preedit draws
+// after focus loss, field switch, or during XmbResetIC drain are dropped
+// consistently with acceptsIMCommit (P2-4).
 func (p *plat) deliverPreedit() {
 	for _, w := range p.order {
 		if !w.preeditDirty || w.closed {
@@ -293,6 +295,12 @@ func (p *plat) deliverPreedit() {
 		}
 		w.preeditDirty = false
 		s, caret := string(w.preedit), len(string(w.preedit[:w.preeditCaret]))
+		if s != "" && !w.acceptsIMCommit() {
+			imTrace("preedit window=%d dropped (inactive or stale field)", w.id)
+			w.preedit = nil
+			w.preeditCaret = 0
+			continue
+		}
 		imTrace("preedit window=%d text=%q caret=%d", w.id, s, caret)
 		w.h.Preedit(x11PreeditEvent(s, caret))
 	}

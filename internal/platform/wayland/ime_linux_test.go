@@ -650,14 +650,20 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 		*ops = nil
 		h.events = nil
 
-		h.onTextState = func() {
-			w.closed = true
+		textLinesCalls := 0
+		h.onTextLines = func() {
+			textLinesCalls++
+			// Call 1: initial current(), Call 2: post-Preedit current(),
+			// Call 3: selectionOffsets inside textSnapshotWithFallback.
+			if textLinesCalls == 3 {
+				w.closed = true
+			}
 		}
-		s.batch = textInputBatch{before: 1, after: 1, commit: "X"}
+		s.batch = textInputBatch{}
 		s.applyTextInput(s.commits)
 
-		if !slices.Equal(h.events, []string{`imecommit del=1,1 text="X"`}) || len(*ops) != 0 {
-			t.Fatalf("closed window during TextState still synced: events=%v ops=%v", h.events, *ops)
+		if textLinesCalls < 3 || !slices.Equal(h.events, []string{`preedit "" 0`}) || len(*ops) != 0 {
+			t.Fatalf("closed window during TextLines still synced: calls=%d events=%v ops=%v", textLinesCalls, h.events, *ops)
 		}
 	})
 
@@ -791,14 +797,34 @@ func TestWaylandAnonymousFieldKeyAndD4672Semantics(t *testing.T) {
 		t.Fatalf("causes = %v, want [%d %d]", causes, imeChangeInputMethod, imeChangeOther)
 	}
 
-	// 4. CompositionResetSeq bump within same FieldKey issues disable + enable.
+	// 4. CompositionResetSeq bump within same FieldKey silently issues disable + enable
+	//    without echoing Preedit("") back into Handler (P1-2).
+	s.batch = textInputBatch{preedit: "拼", cursorBegin: 3, cursorEnd: 3}
+	s.applyTextInput(s.commits)
+	h.events = nil
 	ops = nil
 	w.SetTextInput(&platform.TextInput{FieldKey: 77, ID: "", CaretX: 10, CaretY: 20, CaretH: 16, CompositionResetSeq: 1})
-	if !slices.Contains(ops, 2) || !slices.Contains(ops, 1) || s.resetSeq != 1 {
-		t.Fatalf("CompositionResetSeq did not disable+enable: ops=%v resetSeq=%d", ops, s.resetSeq)
+	if len(h.events) != 0 || !slices.Contains(ops, 2) || !slices.Contains(ops, 1) || s.resetSeq != 1 {
+		t.Fatalf("CompositionResetSeq did not silently disable+enable: events=%v ops=%v resetSeq=%d", h.events, ops, s.resetSeq)
 	}
 
-	// 5. TextInputSessionHandler rejects late commit after session changes between frames.
+	// 5. Consecutive atomic IMECommit(HasNextPreedit) followed by same-frame pure Preedit
+	//    must not roll back surrounding_text to stale w.textInput.Text (P1-1).
+	h.doc = platform.TextState{Text: "old", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1}
+	w.SetTextInput(&platform.TextInput{FieldKey: 77, ID: "", Text: "old", SelStart: 3, SelEnd: 3, CaretX: 10, CaretY: 20, CaretH: 16, CompositionResetSeq: 1})
+	s.batch = textInputBatch{commit: "NEW", preedit: "p1", cursorBegin: 2, cursorEnd: 2}
+	s.applyTextInput(s.commits)
+	if s.sent.surround.text != "oldNEW" {
+		t.Fatalf("after atomic commit+nextPreedit: sent.surround=%+v, want oldNEW", s.sent.surround)
+	}
+	ops = nil
+	s.batch = textInputBatch{preedit: "p12", cursorBegin: 3, cursorEnd: 3}
+	s.applyTextInput(s.commits)
+	if s.sent.surround.text != "oldNEW" || len(ops) != 0 {
+		t.Fatalf("same-frame follow-up pure Preedit rolled back surrounding: sent=%+v ops=%v", s.sent.surround, ops)
+	}
+
+	// 6. TextInputSessionHandler rejects late commit after session changes between frames.
 	h.events = nil
 	h.activeKey = 88
 	s.batch = textInputBatch{commit: "stale"}

@@ -1080,10 +1080,17 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 			t.Fatalf("control-only composing commit mismatch: preedits=%v imeCommits=%+v composing=%t",
 				h.preedits, h.imeCommits, w.text.composing)
 		}
-		// Plain key-paired commit (OriginKeySeq != 0, not composing) routes to Handler.Text.
+		// Plain key-paired commit (OriginKeySeq != 0, not composing) and soft-keyboard commit
+		// (OriginKeySeq == 0, TextFromComposition == false, not composing) both route to Handler.Text (P1-3).
 		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, OriginKeySeq: 77, TextData: "k"})
-		if len(h.texts) != 1 || h.texts[0] != "k" || len(h.imeCommits) != 1 {
-			t.Fatalf("plain key-paired commit mismatch: texts=%v imeCommits=%+v", h.texts, h.imeCommits)
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, OriginKeySeq: 0, TextFromComposition: false, TextData: "v"})
+		if len(h.texts) != 2 || h.texts[0] != "k" || h.texts[1] != "v" || len(h.imeCommits) != 1 {
+			t.Fatalf("plain/soft-keyboard commit mismatch: texts=%v imeCommits=%+v", h.texts, h.imeCommits)
+		}
+		// Non-composing commit with TextFromComposition == true (browser compositionend without prior preedit) routes to Handler.IMECommit.
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, OriginKeySeq: 0, TextFromComposition: true, TextData: "词"})
+		if len(h.imeCommits) != 2 || h.imeCommits[1].Text != "词" || len(h.texts) != 2 {
+			t.Fatalf("compositionend without prior preedit mismatch: texts=%v imeCommits=%+v", h.texts, h.imeCommits)
 		}
 
 		// 7. Re-entrant SetTextInput inside reconcileTextInput's Preedit("") clear keeps new fieldC intact.
@@ -1153,10 +1160,10 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 		if len(h.texts) != 1 || h.texts[0] != "e" {
 			t.Fatalf("in-flight cross-field Tab key lost first char: %v", h.texts)
 		}
-		// KeyCapture + IME delivers commit cleanly via IMECommit when OriginKeySeq == 0.
+		// KeyCapture + IME delivers compositionend commit cleanly via IMECommit when TextFromComposition == true.
 		imeBeforeKC := len(h.imeCommits)
 		w.SetKeyCapture(true)
-		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, OriginKeySeq: 0, TextData: "中"})
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, OriginKeySeq: 0, TextFromComposition: true, TextData: "中"})
 		w.SetKeyCapture(false)
 		if len(h.imeCommits) != imeBeforeKC+1 || h.imeCommits[imeBeforeKC].Text != "中" {
 			t.Fatalf("KeyCapture + IME commit failed: %+v", h.imeCommits)
@@ -1279,10 +1286,14 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 
 type sessionRecordingHandler struct {
 	recordingHandler
-	activeKey uint64
+	activeKey       uint64
+	onSessionActive func(uint64) bool
 }
 
 func (h *sessionRecordingHandler) TextInputSessionActive(fieldKey uint64) bool {
+	if h.onSessionActive != nil {
+		return h.onSessionActive(fieldKey)
+	}
 	return h.activeKey == fieldKey
 }
 
@@ -1315,19 +1326,47 @@ func TestPlatformTextInputSessionHandlerAndResetSeq(t *testing.T) {
 			t.Fatalf("selection update rotated session: gen=%d want=%d composing=%t", w.text.sessionGen, gen1, w.text.composing)
 		}
 
-		// CompositionResetSeq increment rotates sessionGen and emits Preedit("").
+		// CompositionResetSeq increment silently rotates sessionGen without echoing Preedit("") back into Handler (P1-2).
 		preBefore := len(h.preedits)
 		w.SetTextInput(&platform.TextInput{FieldKey: 55, ID: "", X: 10, Y: 20, W: 120, H: 30, CompositionResetSeq: 1})
 		gen2 := w.text.sessionGen
-		if gen2 <= gen1 || w.text.composing || len(h.preedits) != preBefore+1 || h.preedits[preBefore] != "" {
-			t.Fatalf("CompositionResetSeq did not reset: gen=%d->%d composing=%t pre=%v", gen1, gen2, w.text.composing, h.preedits[preBefore:])
+		if gen2 <= gen1 || w.text.composing || len(h.preedits) != preBefore {
+			t.Fatalf("CompositionResetSeq did not silently reset: gen=%d->%d composing=%t pre=%v", gen1, gen2, w.text.composing, h.preedits[preBefore:])
+		}
+
+		// Attaching an AX ID to the same FieldKey refreshes textBridgeNodeID under the same sessionGen
+		// without interrupting an active composition or rejecting in-flight events (P2-3).
+		p.applyControlMessage(ControlMessage{Type: MsgAXActivate, AXActive: true})
+		w.SetAccessibility(&platform.AXNode{
+			ID: "root", Role: "window",
+			Children: []*platform.AXNode{{ID: "ax-55", Role: "textfield", Focused: true, Actions: []string{"set_value"}, X: 10, Y: 20, W: 120, H: 30}},
+		})
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen2, TextCaretU16: 1, TextData: "好"})
+		snapsBeforeAX := len(mh.textInputs)
+		w.SetTextInput(&platform.TextInput{FieldKey: 55, ID: "ax-55", X: 10, Y: 20, W: 120, H: 30, CompositionResetSeq: 1})
+		if w.text.sessionGen != gen2 || !w.text.composing || len(mh.textInputs) != snapsBeforeAX+1 ||
+			mh.textInputs[snapsBeforeAX]["textBridgeNodeID"].(uint32) == 0 {
+			t.Fatalf("AX ID attach broke session or missed link push: gen=%d composing=%t snaps=%+v",
+				w.text.sessionGen, w.text.composing, mh.textInputs[snapsBeforeAX:])
+		}
+		// Re-entrant AX ID update inside TextInputSessionActive does not drop the in-flight commit for FieldKey 55.
+		h.onSessionActive = func(k uint64) bool {
+			if k == 55 && w.text.fieldID == "ax-55" {
+				w.text.fieldID = "ax-55-v2"
+			}
+			return k == h.activeKey
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: gen2, TextFromComposition: true, TextData: "好"})
+		h.onSessionActive = nil
+		if len(h.imeCommits) != 1 || h.imeCommits[0].Text != "好" {
+			t.Fatalf("AX ID change within same FieldKey dropped valid commit: %+v", h.imeCommits)
 		}
 
 		// TextInputSessionHandler rejects stale events when activeKey moves between frames.
-		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen2, TextCaretU16: 1, TextData: "好"})
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen2, TextCaretU16: 1, TextData: "再"})
 		h.activeKey = 99
-		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: gen2, OriginKeySeq: 0, TextData: "stale"})
-		if len(h.imeCommits) != 0 {
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: gen2, OriginKeySeq: 0, TextFromComposition: true, TextData: "stale"})
+		if len(h.imeCommits) != 1 {
 			t.Fatalf("inactive FieldKey accepted commit: %+v", h.imeCommits)
 		}
 

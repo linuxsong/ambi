@@ -71,31 +71,31 @@ func TestWin32SessionShouldReset(t *testing.T) {
 	anon1Secure := &platform.TextInput{FieldKey: 100, ID: "", Secure: true}
 
 	s1 := platform.TextInputSessionOf(anon1)
-	if !win32SessionShouldReset(false, platform.TextInputSession{}, false, 0, anon1) {
-		t.Fatal("entering first field must reset IME")
+	if got := win32SessionResetKindFor(false, platform.TextInputSession{}, false, 0, anon1); got != win32SessionChanged {
+		t.Fatalf("entering first field = %v, want win32SessionChanged", got)
 	}
-	if win32SessionShouldReset(true, s1, false, 0, anon1Sel) {
-		t.Fatal("selection/text update within same FieldKey must not reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, anon1Sel); got != win32SessionKeep {
+		t.Fatalf("selection/text update within same FieldKey = %v, want win32SessionKeep", got)
 	}
-	if win32SessionShouldReset(true, s1, false, 0, anon1AX) {
-		t.Fatal("attaching AX ID to same FieldKey must not reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, anon1AX); got != win32SessionKeep {
+		t.Fatalf("attaching AX ID to same FieldKey = %v, want win32SessionKeep", got)
 	}
-	if !win32SessionShouldReset(true, s1, false, 0, anon1Reset) {
-		t.Fatal("CompositionResetSeq bump must reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, anon1Reset); got != win32SessionResetSame {
+		t.Fatalf("CompositionResetSeq bump = %v, want win32SessionResetSame", got)
 	}
-	if win32SessionShouldReset(true, s1, false, 1, anon1Reset) {
-		t.Fatal("matching non-zero CompositionResetSeq must not reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 1, anon1Reset); got != win32SessionKeep {
+		t.Fatalf("matching non-zero CompositionResetSeq = %v, want win32SessionKeep", got)
 	}
-	if !win32SessionShouldReset(true, s1, false, 0, anon2) {
-		t.Fatal("anonymous FieldKey switch must reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, anon2); got != win32SessionChanged {
+		t.Fatalf("anonymous FieldKey switch = %v, want win32SessionChanged", got)
 	}
-	if !win32SessionShouldReset(true, s1, false, 0, anon1Secure) {
-		t.Fatal("Secure toggle on must reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, anon1Secure); got != win32SessionChanged {
+		t.Fatalf("Secure toggle on = %v, want win32SessionChanged", got)
 	}
-	if !win32SessionShouldReset(true, s1, true, 0, anon1) {
-		t.Fatal("Secure toggle off must reset IME")
+	if got := win32SessionResetKindFor(true, s1, true, 0, anon1); got != win32SessionChanged {
+		t.Fatalf("Secure toggle off = %v, want win32SessionChanged", got)
 	}
-	if !win32SessionShouldReset(true, s1, false, 0, nil) {
-		t.Fatal("clearing TextInput to nil must reset IME")
+	if got := win32SessionResetKindFor(true, s1, false, 0, nil); got != win32SessionChanged {
+		t.Fatalf("clearing TextInput to nil = %v, want win32SessionChanged", got)
 	}
 }

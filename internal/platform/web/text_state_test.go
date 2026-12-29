@@ -164,16 +164,16 @@ func TestWebTextStateTransitions(t *testing.T) {
 	var st webTextState
 
 	// Clearing undeclared state is a no-op with zero wire emission.
-	metaChanged, fieldSwitch, _, prevID := st.setDeclared(nil)
-	if metaChanged || fieldSwitch || prevID != "" {
-		t.Fatalf("undeclared nil setDeclared changed=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	res := st.setDeclared(nil)
+	if res.metaChanged || res.fieldSwitch || res.prevFieldID != "" {
+		t.Fatalf("undeclared nil setDeclared res=%+v", res)
 	}
 	if _, _, _, shouldSend := st.applyTransition(true, false); shouldSend {
 		t.Fatal("undeclared applyTransition must not send")
 	}
 
 	// CaretH <= 0 falls back to field rect (X, Y, W, H) with caretH=0.
-	metaChanged, fieldSwitch, _, prevID = st.setDeclared(&platform.TextInput{
+	res = st.setDeclared(&platform.TextInput{
 		ID:     "f1",
 		X:      -10,
 		Y:      20,
@@ -184,10 +184,10 @@ func TestWebTextStateTransitions(t *testing.T) {
 		CaretH: 0,
 		Text:   "secret-not-retained",
 	})
-	if metaChanged || fieldSwitch || prevID != "" {
-		t.Fatalf("initial declare unexpected flags: meta=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	if res.metaChanged || res.fieldSwitch || res.prevFieldID != "" {
+		t.Fatalf("initial declare unexpected res=%+v", res)
 	}
-	changed, _, snap, shouldSend := st.applyTransition(true, metaChanged)
+	changed, _, snap, shouldSend := st.applyTransition(true, res.metaChanged)
 	if !changed || !shouldSend || !snap.active || snap.sessionGen != 1 ||
 		snap.caretX != -10 || snap.caretY != 20 || snap.caretH != 0 || snap.w != 120 || snap.h != 30 {
 		t.Fatalf("unexpected initial snap: changed=%t send=%t snap=%+v", changed, shouldSend, snap)
@@ -206,8 +206,8 @@ func TestWebTextStateTransitions(t *testing.T) {
 	}
 
 	// Identical update suppresses duplicate send and does not change sessionGen.
-	metaChanged, _, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30})
-	changed, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30})
+	changed, _, _, shouldSend = st.applyTransition(true, res.metaChanged)
 	if changed || shouldSend {
 		t.Fatalf("identical update should not change or send: changed=%t send=%t", changed, shouldSend)
 	}
@@ -215,38 +215,38 @@ func TestWebTextStateTransitions(t *testing.T) {
 	// Multiline change bumps sessionGen and clears composing + ring.
 	st.composing = true
 	st.recordSuppressedKey(5)
-	metaChanged, _, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
-	changed, prevComp, snap, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
+	changed, prevComp, snap, shouldSend = st.applyTransition(true, res.metaChanged)
 	if !changed || !prevComp || !shouldSend || snap.sessionGen != 4 || !snap.multiline || st.composing || st.consumeSuppressedKey(5) {
 		t.Fatalf("multiline switch failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
 	}
 
 	// Switching to Secure returns prevFieldID, sends a single deactivate packet, and never emits coordinates.
-	metaChanged, fieldSwitch, _, prevID = st.setDeclared(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true})
-	if !fieldSwitch || prevID != "f1" {
-		t.Fatalf("fieldSwitch=%t prevID=%q, want true \"f1\"", fieldSwitch, prevID)
+	res = st.setDeclared(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	if !res.fieldSwitch || res.prevFieldID != "f1" {
+		t.Fatalf("fieldSwitch=%t prevID=%q, want true \"f1\"", res.fieldSwitch, res.prevFieldID)
 	}
-	changed, _, snap, shouldSend = st.applyTransition(true, metaChanged)
+	changed, _, snap, shouldSend = st.applyTransition(true, res.metaChanged)
 	if !changed || !shouldSend || snap.active || st.mode != textModeSecure || snap.sessionGen != 5 || snap.w != 0 {
 		t.Fatalf("secure transition failed: changed=%t send=%t mode=%d snap=%+v", changed, shouldSend, st.mode, snap)
 	}
 	// Updating coordinates on Secure emits zero wire packets.
-	metaChanged, _, _, _ = st.setDeclared(&platform.TextInput{ID: "pw", X: 50, Y: 60, W: 70, H: 80, Secure: true})
-	_, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{ID: "pw", X: 50, Y: 60, W: 70, H: 80, Secure: true})
+	_, _, _, shouldSend = st.applyTransition(true, res.metaChanged)
 	if shouldSend {
 		t.Fatal("Secure coordinate update must emit zero wire packets")
 	}
 
 	// Direct Secure declaration from Off emits zero wire packets; clearing it resets declared state cleanly.
 	var sec webTextState
-	metaChanged, _, _, _ = sec.setDeclared(&platform.TextInput{ID: "pw0", X: 1, Y: 2, W: 3, H: 4, Secure: true})
-	_, _, _, shouldSend = sec.applyTransition(true, metaChanged)
+	res = sec.setDeclared(&platform.TextInput{ID: "pw0", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	_, _, _, shouldSend = sec.applyTransition(true, res.metaChanged)
 	if shouldSend || sec.mode != textModeSecure {
 		t.Fatalf("fresh Secure field must emit zero packets: send=%t mode=%d", shouldSend, sec.mode)
 	}
-	metaChanged, _, _, prevID = sec.setDeclared(nil)
-	if metaChanged || prevID != "pw0" || sec.declared || sec.fieldID != "" || sec.secure {
-		t.Fatalf("clearing declared Secure field failed: meta=%t prev=%q decl=%t sec=%t", metaChanged, prevID, sec.declared, sec.secure)
+	res = sec.setDeclared(nil)
+	if res.metaChanged || res.prevFieldID != "pw0" || sec.declared || sec.fieldID != "" || sec.secure {
+		t.Fatalf("clearing declared Secure field failed: res=%+v decl=%t sec=%t", res, sec.declared, sec.secure)
 	}
 
 	// Overflow guard at maxSafeJSInt fails closed to textModeOff.
@@ -364,45 +364,59 @@ func TestWebTextStateFieldKeyAndCompositionResetSeq(t *testing.T) {
 	var st webTextState
 
 	// 1. Activate anonymous field (FieldKey=10, ID="").
-	metaChanged, fieldSwitch, _, _ := st.setDeclared(&platform.TextInput{FieldKey: 10, ID: "", X: 1, Y: 2, W: 100, H: 24})
-	changed, _, snap, shouldSend := st.applyTransition(true, metaChanged)
-	if metaChanged || fieldSwitch || !changed || !shouldSend || snap.sessionGen != 1 {
-		t.Fatalf("initial anonymous field failed: meta=%t sw=%t chg=%t send=%t snap=%+v", metaChanged, fieldSwitch, changed, shouldSend, snap)
+	res := st.setDeclared(&platform.TextInput{FieldKey: 10, ID: "", X: 1, Y: 2, W: 100, H: 24})
+	changed, _, snap, shouldSend := st.applyTransition(true, res.metaChanged)
+	if res.metaChanged || res.fieldSwitch || res.resetChanged || res.axLinkDirty || !changed || !shouldSend || snap.sessionGen != 1 {
+		t.Fatalf("initial anonymous field failed: res=%+v chg=%t send=%t snap=%+v", res, changed, shouldSend, snap)
 	}
 
 	// 2. Selection/text-only update (SelStart/SelEnd/TextRev/Text change, same FieldKey & ResetSeq)
 	//    must NOT bump sessionGen or rebuild the soft keyboard session.
 	st.composing = true
-	metaChanged, fieldSwitch, _, _ = st.setDeclared(&platform.TextInput{
+	res = st.setDeclared(&platform.TextInput{
 		FieldKey: 10, ID: "", X: 1, Y: 2, W: 100, H: 24,
 		Text: "abc", TextRev: 2, SelStart: 1, SelEnd: 3, ChangeCause: platform.TextChangeExternal,
 	})
-	changed, _, snap, shouldSend = st.applyTransition(true, metaChanged)
-	if metaChanged || fieldSwitch || changed || shouldSend || snap.sessionGen != 1 || !st.composing {
-		t.Fatalf("selection-only update disturbed session: meta=%t sw=%t chg=%t send=%t gen=%d comp=%t",
-			metaChanged, fieldSwitch, changed, shouldSend, snap.sessionGen, st.composing)
+	changed, _, snap, shouldSend = st.applyTransition(true, res.metaChanged)
+	if res.metaChanged || res.fieldSwitch || res.resetChanged || res.axLinkDirty || changed || shouldSend || snap.sessionGen != 1 || !st.composing {
+		t.Fatalf("selection-only update disturbed session: res=%+v chg=%t send=%t gen=%d comp=%t",
+			res, changed, shouldSend, snap.sessionGen, st.composing)
 	}
 
-	// 3. Explicit CompositionResetSeq increment within same FieldKey bumps sessionGen and clears composing.
-	metaChanged, fieldSwitch, prevSess, _ := st.setDeclared(&platform.TextInput{
-		FieldKey: 10, ID: "", X: 1, Y: 2, W: 100, H: 24, CompositionResetSeq: 1,
+	// 2b. Attaching or changing AX ID within the same FieldKey sets axLinkDirty (forceSend)
+	//     without rotating sessionGen or dropping composition (P2-3).
+	res = st.setDeclared(&platform.TextInput{
+		FieldKey: 10, ID: "ax-10", X: 1, Y: 2, W: 100, H: 24,
 	})
-	changed, prevComp, snap, shouldSend := st.applyTransition(true, metaChanged)
-	if !metaChanged || fieldSwitch || prevSess != (platform.TextInputSession{FieldKey: 10}) ||
+	changed, _, snap, shouldSend, _ = st.applyTransitionWithLink(true, res.metaChanged, func(webTextMode) (uint32, uint64, bool) {
+		return 42, 3, false
+	}, res.axLinkDirty)
+	if res.metaChanged || res.fieldSwitch || res.resetChanged || !res.axLinkDirty ||
+		changed || !shouldSend || snap.sessionGen != 1 || snap.textBridgeNodeID != 42 || !st.composing {
+		t.Fatalf("AX ID attach within same FieldKey failed: res=%+v chg=%t send=%t snap=%+v comp=%t",
+			res, changed, shouldSend, snap, st.composing)
+	}
+
+	// 3. Explicit CompositionResetSeq increment within same FieldKey marks resetChanged, bumps sessionGen, and clears composing.
+	res = st.setDeclared(&platform.TextInput{
+		FieldKey: 10, ID: "ax-10", X: 1, Y: 2, W: 100, H: 24, CompositionResetSeq: 1,
+	})
+	changed, prevComp, snap, shouldSend := st.applyTransition(true, res.metaChanged)
+	if !res.metaChanged || res.fieldSwitch || !res.resetChanged || res.prevSession != (platform.TextInputSession{FieldKey: 10}) ||
 		!changed || !prevComp || !shouldSend || snap.sessionGen != 2 || st.composing {
-		t.Fatalf("CompositionResetSeq did not rotate session: meta=%t sw=%t chg=%t prevComp=%t send=%t snap=%+v",
-			metaChanged, fieldSwitch, changed, prevComp, shouldSend, snap)
+		t.Fatalf("CompositionResetSeq did not rotate session: res=%+v chg=%t prevComp=%t send=%t snap=%+v",
+			res, changed, prevComp, shouldSend, snap)
 	}
 
 	// 4. Switching anonymous FieldKey (10 -> 11) sets fieldSwitch and bumps sessionGen.
 	st.composing = true
-	metaChanged, fieldSwitch, prevSess, _ = st.setDeclared(&platform.TextInput{
+	res = st.setDeclared(&platform.TextInput{
 		FieldKey: 11, ID: "", X: 1, Y: 2, W: 100, H: 24, CompositionResetSeq: 0,
 	})
-	changed, prevComp, snap, shouldSend = st.applyTransition(true, metaChanged)
-	if !metaChanged || !fieldSwitch || prevSess != (platform.TextInputSession{FieldKey: 10}) ||
+	changed, prevComp, snap, shouldSend = st.applyTransition(true, res.metaChanged)
+	if !res.metaChanged || !res.fieldSwitch || res.resetChanged || res.prevSession != (platform.TextInputSession{FieldKey: 10}) ||
 		!changed || !prevComp || !shouldSend || snap.sessionGen != 3 || st.composing {
-		t.Fatalf("anonymous FieldKey switch failed: meta=%t sw=%t prev=%+v chg=%t prevComp=%t send=%t snap=%+v",
-			metaChanged, fieldSwitch, prevSess, changed, prevComp, shouldSend, snap)
+		t.Fatalf("anonymous FieldKey switch failed: res=%+v chg=%t prevComp=%t send=%t snap=%+v",
+			res, changed, prevComp, shouldSend, snap)
 	}
 }

@@ -157,7 +157,7 @@ func (i *input) removeSeat(name uint32) {
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prevText, false)
+		s.resetTextInputForWindow(prevText, false, true)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()

@@ -938,9 +938,10 @@ type OffThreadSurfaceOwner interface {
 	SetOffThreadSurface(active bool)
 }
 
-// CompositionController is optionally implemented by Windows whose native IME
-// can synchronously flush and commit active composition before Hide/deactivate.
-// Implementations must deliver committed text atomically via Handler.IMECommit.
+// CompositionController is optionally implemented by platform.Window
+// implementations whose native IME can synchronously flush and commit active
+// composition before Hide/deactivate. Implementations must deliver committed
+// text atomically via Handler.IMECommit.
 type CompositionController interface {
 	CommitComposition()
 }

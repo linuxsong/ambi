@@ -63,7 +63,11 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 	case wmIMEEndComposition:
 		w.ime.started, w.ime.stale = false, false
 		w.destroyCaret()
-		w.setPreedit("", 0)
+		if w.imeTargetCurrent(w.ime.generation) {
+			w.setPreedit("", 0)
+		} else {
+			w.ime.preedit, w.ime.preeditCaret = "", 0
+		}
 		if w.closed {
 			return 0
 		}
@@ -100,16 +104,7 @@ func (w *window) imeComposition(lParam uintptr) {
 		compText, compCaret = compositionText(compositionString(himc, gcsCompStr), cursor)
 	}
 	call(procImmReleaseContext, w.hwnd, himc)
-
-	if hasResult {
-		w.imeResult(resultText, hasComp, compText, compCaret)
-		return
-	}
-	if hasComp {
-		w.setPreedit(compText, compCaret)
-		return
-	}
-	w.setPreedit("", 0)
+	w.applyIMEComposition(hasResult, resultText, hasComp, compText, compCaret)
 }
 
 func (m imeState) session() platform.TextInputSession {
@@ -121,21 +116,23 @@ func (w *window) imeTargetCurrent(generation uint64) bool {
 		return false // SetTextInput already dropped the old composition.
 	}
 	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
-		w.dropComposition()
+		// Target already changed between frames: cancel silently without
+		// sending Preedit("") to the newly focused field (P1-4).
+		w.dropCompositionSilent()
 		return false
 	}
 	return !w.closed && w.ime.enabled && !w.ime.stale && w.ime.generation == generation
 }
 
-// imeResult atomically delivers a WM_IME_COMPOSITION result (plus any
-// simultaneous follow-up composition) and reports whether the focused field
-// still matches after the callback.
-func (w *window) imeResult(text string, hasComp bool, compText string, compCaret int) bool {
+// applyIMEComposition atomically delivers a WM_IME_COMPOSITION payload
+// (GCS_RESULTSTR, GCS_COMPSTR, or cancel) through win32PlanComposition and
+// reports whether the focused field still matches afterward.
+func (w *window) applyIMEComposition(hasResult bool, resultText string, hasComp bool, compText string, compCaret int) bool {
 	generation := w.ime.generation
 	if !w.imeTargetCurrent(generation) {
 		return false
 	}
-	plan := win32PlanComposition(true, text, hasComp, compText, compCaret, w.ime.preedit != "")
+	plan := win32PlanComposition(hasResult, resultText, hasComp, compText, compCaret, w.ime.preedit != "")
 	switch plan.action {
 	case win32IMECommit:
 		w.ime.preedit, w.ime.preeditCaret = plan.nextPreedit, plan.nextCaret
@@ -143,9 +140,14 @@ func (w *window) imeResult(text string, hasComp bool, compText string, compCaret
 		w.h.IMECommit(plan.commit)
 		w.p.leaveUI()
 	case win32IMEPreedit:
-		w.setPreedit(plan.nextPreedit, plan.nextCaret)
+		w.deliverPreedit(plan.nextPreedit, plan.nextCaret, plan.preedit)
 	}
 	return w.imeTargetCurrent(generation)
+}
+
+// imeResult delivers a GCS_RESULTSTR (plus optional simultaneous GCS_COMPSTR).
+func (w *window) imeResult(text string, hasComp bool, compText string, compCaret int) bool {
+	return w.applyIMEComposition(true, text, hasComp, compText, compCaret)
 }
 
 // compositionString returns one of the strings of himc (GCS_COMPSTR,
@@ -163,15 +165,20 @@ func compositionString(himc, index uintptr) []uint16 {
 	return buf[:min(int(size/2), len(buf))]
 }
 
-// setPreedit reports the composition if it changed.
-func (w *window) setPreedit(s string, caret int) {
+// deliverPreedit reports ev if the tracked preedit string or caret changed.
+func (w *window) deliverPreedit(s string, caret int, ev platform.PreeditEvent) {
 	if w.closed || s == w.ime.preedit && caret == w.ime.preeditCaret {
 		return
 	}
 	w.ime.preedit, w.ime.preeditCaret = s, caret
 	w.p.enterUI()
-	w.h.Preedit(win32PreeditEvent(s, caret))
+	w.h.Preedit(ev)
 	w.p.leaveUI()
+}
+
+// setPreedit reports the composition if it changed.
+func (w *window) setPreedit(s string, caret int) {
+	w.deliverPreedit(s, caret, win32PreeditEvent(s, caret))
 }
 
 func (w *window) composing() bool { return w.ime.started || w.ime.preedit != "" }
@@ -219,6 +226,17 @@ func (w *window) commitComposition() {
 	if w.ime.started {
 		w.cancelComposition()
 	}
+}
+
+// dropCompositionSilent cancels the native IME and clears local preedit state
+// without notifying Handler.Preedit (used for same-session CompositionResetSeq
+// and stale-target rejection).
+func (w *window) dropCompositionSilent() {
+	if !w.composing() {
+		return
+	}
+	w.cancelComposition()
+	w.ime.preedit, w.ime.preeditCaret = "", 0
 }
 
 // dropComposition ends the composition without committing it, when the
@@ -364,12 +382,22 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if field {
 		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	if win32SessionShouldReset(w.ime.field, w.ime.session(), w.ime.secure, w.ime.resetSeq, ti) {
+	switch win32SessionResetKindFor(w.ime.field, w.ime.session(), w.ime.secure, w.ime.resetSeq, ti) {
+	case win32SessionChanged:
 		w.ime.generation++
+		gen := w.ime.generation
 		w.dropComposition()
-		if w.closed {
+		if w.closed || w.ime.generation != gen {
 			return
 		}
+	case win32SessionResetSame:
+		w.ime.generation++
+		gen := w.ime.generation
+		w.dropCompositionSilent()
+		if w.closed || w.ime.generation != gen {
+			return
+		}
+	case win32SessionKeep:
 	}
 	w.ime.field, w.ime.id, w.ime.fieldKey, w.ime.secure, w.ime.resetSeq = field, id, fieldKey, secure, resetSeq
 	changed := w.syncIMEContext()

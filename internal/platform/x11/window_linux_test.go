@@ -89,21 +89,29 @@ func TestX11AnonymousFieldKeyAndResetSeq(t *testing.T) {
 	if resets != 1 {
 		t.Fatalf("selection-only update triggered XmbResetIC: resets=%d", resets)
 	}
-	// Explicit CompositionResetSeq increment triggers XmbResetIC.
+	// Explicit CompositionResetSeq increment triggers XmbResetIC and clears
+	// local preedit silently without echoing Preedit("") back to Handler (P1-2).
+	w.preedit = []rune("拼")
+	w.preeditCaret = 1
+	w.preeditDirty = true
+	p.order = []*window{w}
 	w.SetTextInput(&platform.TextInput{FieldKey: 7, ID: "", CompositionResetSeq: 1})
+	p.deliverPreedit()
 	w.syncIM()
-	if resets != 2 {
-		t.Fatalf("CompositionResetSeq bump did not trigger XmbResetIC: resets=%d", resets)
+	if resets != 2 || h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("CompositionResetSeq bump failed: resets=%d preedits=%d rem=%q", resets, h.preedits, string(w.preedit))
 	}
-	// TextInputSessionHandler gates XIM commit by FieldKey.
+	// TextInputSessionHandler gates XIM commit and non-empty preedit by FieldKey (P2-4).
 	w.keyPress(&xEvent{})
 	if h.text != "y" || len(h.commits) != 1 {
 		t.Fatalf("active FieldKey commit failed: text=%q commits=%+v", h.text, h.commits)
 	}
 	h.activeKey = 8
 	w.keyPress(&xEvent{})
-	if len(h.commits) != 1 {
-		t.Fatalf("inactive FieldKey leaked commit: %+v", h.commits)
+	w.setPreedit([]rune("迟"), 1)
+	p.deliverPreedit()
+	if len(h.commits) != 1 || h.preedits != 0 || len(w.preedit) != 0 {
+		t.Fatalf("inactive FieldKey leaked commit or preedit: commits=%+v preedits=%d rem=%q", h.commits, h.preedits, string(w.preedit))
 	}
 }
 

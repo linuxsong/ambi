@@ -141,32 +141,36 @@ func TestWaylandIMECurrentTextFieldForWebView(t *testing.T) {
 	w := &window{p: p, handler: h, scale: 1}
 	seat := &inputSeat{input: &input{p: p}, seatTextInput: seatTextInput{textWindow: w}}
 
+	isCurrent := func() bool {
+		return seat.matchesTextField(seat.textWindow, seat.session(), seat.field, false)
+	}
+
 	// Regular self-drawn text field works via TextLinesHandler.
 	seat.field = "root/editor"
-	if !seat.currentTextField() {
-		t.Fatal("currentTextField = false for known TextLines field")
+	if !isCurrent() {
+		t.Fatal("matchesTextField = false for known TextLines field")
 	}
 	// Unknown ID is rejected when not a live WebView host.
 	seat.field = "root/wv"
 	w.textInput = &platform.TextInput{ID: "root/wv"}
-	if seat.currentTextField() {
-		t.Fatal("currentTextField = true before WebView host exists")
+	if isCurrent() {
+		t.Fatal("matchesTextField = true before WebView host exists")
 	}
 	// Live WebView host matching seat.field and w.textInput.ID is accepted.
 	w.ensureWebHosts().AddTestScaleHost("root/wv", 1, nil)
-	if !seat.currentTextField() {
-		t.Fatal("currentTextField = false for live matching WebView host")
+	if !isCurrent() {
+		t.Fatal("matchesTextField = false for live matching WebView host")
 	}
 	// Mismatched field ID is rejected even when WebView host exists.
 	seat.field = "root/other"
-	if seat.currentTextField() {
-		t.Fatal("currentTextField = true for mismatched field ID")
+	if isCurrent() {
+		t.Fatal("matchesTextField = true for mismatched field ID")
 	}
 	seat.field = "root/wv"
 	// Closed window is always rejected.
 	w.closed = true
-	if w.hasWebHost("root/wv") || seat.currentTextField() {
-		t.Fatal("closed window must report false for hasWebHost/currentTextField")
+	if w.hasWebHost("root/wv") || isCurrent() {
+		t.Fatal("closed window must report false for hasWebHost/matchesTextField")
 	}
 }
 

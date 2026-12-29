@@ -70,7 +70,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		}
 		prev := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prev, false)
+		s.resetTextInputForWindow(prev, false, true)
 		if s.textInputProxy == 0 || s.p == nil {
 			return
 		}
@@ -87,7 +87,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
 			prev := s.textWindow
 			s.textWindow = nil
-			s.resetTextInputForWindow(prev, false)
+			s.resetTextInputForWindow(prev, false, true)
 		}
 	case 2: // preedit_string
 		if len(a) < 3 {
@@ -141,15 +141,11 @@ func (s *inputSeat) matchesTextField(w *window, session platform.TextInputSessio
 	return true
 }
 
-func (s *inputSeat) currentTextField() bool {
-	return s.matchesTextField(s.textWindow, s.session(), s.field, false)
-}
-
 func (s *inputSeat) resetTextInput(disable bool) {
-	s.resetTextInputForWindow(s.textWindow, disable)
+	s.resetTextInputForWindow(s.textWindow, disable, true)
 }
 
-func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
+func (s *inputSeat) resetTextInputForWindow(w *window, disable, notifyPreedit bool) {
 	prevSession := s.session()
 	prevField := s.field
 	// Clear internal state before protocol disable and synchronous Preedit
@@ -166,7 +162,7 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if s.matchesTextField(w, prevSession, prevField, false) {
+	if notifyPreedit && s.matchesTextField(w, prevSession, prevField, false) {
 		w.handler.Preedit(platform.PreeditEvent{})
 	}
 }
@@ -203,16 +199,25 @@ func (s *inputSeat) syncTextInput() {
 		return
 	}
 	value := w.textInput
-	disableOnly, resetBeforeSync := waylandSyncAction(s.session(), s.resetSeq, value)
-	if disableOnly || w.closed || w.hidden {
+	mode := waylandSyncAction(s.session(), s.resetSeq, value)
+	if mode == waylandSyncDisable || w.closed || w.hidden {
 		s.resetTextInput(true)
 		return
 	}
-	if resetBeforeSync {
+	switch mode {
+	case waylandSyncSwitchSession:
 		s.resetTextInput(true)
 		if !s.canSyncTextInput(w, value) {
 			return
 		}
+	case waylandSyncResetSameSession:
+		// Same-session CompositionResetSeq resets native IME silently without
+		// echoing Preedit("") back into Handler (P1-2).
+		s.resetTextInputForWindow(w, true, false)
+		if !s.canSyncTextInput(w, value) {
+			return
+		}
+	case waylandSyncUpdate, waylandSyncDisable:
 	}
 	if !s.canSyncTextInput(w, value) {
 		return
@@ -231,14 +236,19 @@ func (s *inputSeat) syncTextInput() {
 	if (enable && curSession.Active()) || (!enable && curSession != want) {
 		return
 	}
-	cause := waylandChangeCause(value, s.cause)
+	latest := w.textInput
+	fallbackCause := s.cause
+	if enable {
+		fallbackCause = imeChangeOther
+	}
+	cause := waylandChangeCause(latest, fallbackCause)
 	s.sendTextInput(next, enable, cause)
 	if enable {
 		s.enabledAt = s.commits
 	}
-	s.field = value.ID
-	s.fieldKey = value.FieldKey
-	s.resetSeq = value.CompositionResetSeq
+	s.field = latest.ID
+	s.fieldKey = latest.FieldKey
+	s.resetSeq = latest.CompositionResetSeq
 }
 
 func textSnapshot(w *window, value *platform.TextInput) textInputSnapshot {
@@ -298,7 +308,6 @@ func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uin
 	p, proxy := s.p, s.textInputProxy
 	if enable {
 		p.send(proxy, 1)
-		cause = imeChangeOther
 	}
 	if enable || next.surround != s.sent.surround {
 		if next.surround.valid || (!enable && s.sent.surround.valid) {
@@ -356,7 +365,11 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 		s.cause = imeChangeInputMethod
 	}
 	if !s.waitForDone && s.commits == commitsBefore && s.textInputProxy != 0 {
-		s.sendTextInput(next, false, s.cause)
+		cause := s.cause
+		if !isCommit {
+			cause = waylandChangeCause(w.textInput, s.cause)
+		}
+		s.sendTextInput(next, false, cause)
 	}
 }
 

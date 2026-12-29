@@ -394,14 +394,14 @@ func TestDarwinSessionFieldKeyResetSeqAndFrameChecks(t *testing.T) {
 
 	// setDrawn updates session, resetSeq, and keeps anonymous fields working cleanly without view.
 	w := &window{ready: true, h: &recorder{}}
-	if !w.setDrawn(anon1) || w.ime.session() != s1 || w.ime.resetSeq != 0 {
-		t.Fatalf("initial setDrawn mismatch: ime=%+v", w.ime)
+	if toggled, applied := w.setDrawn(anon1); !toggled || !applied || w.ime.session() != s1 || w.ime.resetSeq != 0 {
+		t.Fatalf("initial setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
-	if w.setDrawn(anon1Reset) || w.ime.session() != s1 || w.ime.resetSeq != 1 {
-		t.Fatalf("resetSeq setDrawn mismatch: ime=%+v", w.ime)
+	if toggled, applied := w.setDrawn(anon1Reset); toggled || !applied || w.ime.session() != s1 || w.ime.resetSeq != 1 {
+		t.Fatalf("resetSeq setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
-	if !w.setDrawn(nil) || w.ime.drawn || w.ime.session().Active() {
-		t.Fatalf("nil setDrawn mismatch: ime=%+v", w.ime)
+	if toggled, applied := w.setDrawn(nil); !toggled || !applied || w.ime.drawn || w.ime.session().Active() {
+		t.Fatalf("nil setDrawn mismatch: toggled=%v applied=%v ime=%+v", toggled, applied, w.ime)
 	}
 
 	// Frame-intervening check prefers TextInputSessionHandler when FieldKey != 0.
@@ -429,4 +429,189 @@ func TestDarwinSessionFieldKeyResetSeqAndFrameChecks(t *testing.T) {
 	if _, ok := wLegacy.textState(); ok {
 		t.Fatal("unfocused legacy ID must reject TextState")
 	}
+}
+
+type darwinReentrantIMEHandler struct {
+	recorder
+	activeKey       uint64
+	onSessionActive func(uint64) bool
+	onTextState     func()
+	onSelectText    func()
+	onIMECommit     func(platform.IMECommitEvent)
+}
+
+func (h *darwinReentrantIMEHandler) TextInputSessionActive(key uint64) bool {
+	if h.onSessionActive != nil {
+		return h.onSessionActive(key)
+	}
+	return h.activeKey == key
+}
+
+func (h *darwinReentrantIMEHandler) TextState() (platform.TextState, bool) {
+	if h.onTextState != nil {
+		h.onTextState()
+	}
+	return h.recorder.TextState()
+}
+
+func (h *darwinReentrantIMEHandler) SelectText(start, end int) {
+	h.recorder.SelectText(start, end)
+	if h.onSelectText != nil {
+		h.onSelectText()
+	}
+}
+
+func (h *darwinReentrantIMEHandler) IMECommit(ev platform.IMECommitEvent) {
+	h.recorder.IMECommit(ev)
+	if h.onIMECommit != nil {
+		h.onIMECommit(ev)
+	}
+}
+
+func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+
+	var activeICDiscard func()
+	var activeICObj objc.ID
+
+	onAnyMain(t, func() {
+		const icName = "AmbiTestMockInputContext"
+		icCls := objc.GetClass(icName)
+		if icCls == 0 {
+			var err error
+			icCls, err = objc.RegisterClass(icName, objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+				{
+					Cmd: sel("discardMarkedText"),
+					Fn: func(objc.ID, objc.SEL) {
+						if activeICDiscard != nil {
+							activeICDiscard()
+						}
+					},
+				},
+				{
+					Cmd: sel("invalidateCharacterCoordinates"),
+					Fn:  func(objc.ID, objc.SEL) {},
+				},
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		const viewName = "AmbiTestMockIMEView"
+		viewCls := objc.GetClass(viewName)
+		if viewCls == 0 {
+			var err error
+			viewCls, err = objc.RegisterClass(viewName, objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{{
+				Cmd: sel("inputContext"),
+				Fn:  func(objc.ID, objc.SEL) objc.ID { return activeICObj },
+			}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+		}
+
+		ic := send(objc.ID(icCls), "new")
+		defer send(ic, "release")
+		activeICObj = ic
+		defer func() { activeICObj = 0; activeICDiscard = nil }()
+		view := send(objc.ID(viewCls), "new")
+		defer send(view, "release")
+
+		// 1. textState rejects reentrant close or session switch inside CheckTextInputSession or TextState.
+		h := &darwinReentrantIMEHandler{activeKey: 1}
+		h.doc = &fakeDoc{text: "abc", caret: 3}
+		w := &window{ready: true, h: h, view: view}
+		w.setDrawn(&platform.TextInput{FieldKey: 1})
+		h.onSessionActive = func(uint64) bool {
+			w.setDrawn(&platform.TextInput{FieldKey: 2})
+			return true
+		}
+		if _, ok := w.textState(); ok {
+			t.Error("textState succeeded after reentrant setDrawn inside TextInputSessionActive")
+		}
+		h.onSessionActive = nil
+		h.activeKey = 2
+		h.onTextState = func() { w.closed = true }
+		if _, ok := w.textState(); ok {
+			t.Error("textState succeeded after reentrant close inside TextState")
+		}
+		h.onTextState = nil
+
+		// 2. imeSetMarkedText aborts Preedit when SelectText reentrantly switches session.
+		w = &window{ready: true, h: h, view: view}
+		h.activeKey = 1
+		h.doc = &fakeDoc{text: "abc", caret: 3}
+		w.setDrawn(&platform.TextInput{FieldKey: 1})
+		h.takeLog()
+		h.onSelectText = func() {
+			w.setDrawn(&platform.TextInput{FieldKey: 2})
+		}
+		w.imeSetMarkedText("ni", nsRange{Location: 2}, nsRange{Location: 0, Length: 1})
+		h.onSelectText = nil
+		wantLog(t, &h.recorder, "reentrant SelectText aborts Preedit", "select:0-1")
+
+		// 3. Recursive CommitComposition commits once; normal CommitComposition with w.view != 0 runs withPool + discardInput.
+		discards := 0
+		var sawMuted bool
+		activeICDiscard = func() {
+			discards++
+			sawMuted = w.ime.muted
+		}
+		w = &window{ready: true, h: h, view: view}
+		h.activeKey = 10
+		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "拼", preeditCaret: 3}
+		w.setDrawn(&platform.TextInput{FieldKey: 10})
+		h.takeLog()
+		reenteredCommit := false
+		h.onIMECommit = func(platform.IMECommitEvent) {
+			if !reenteredCommit {
+				reenteredCommit = true
+				w.CommitComposition()
+			}
+		}
+		w.CommitComposition()
+		h.onIMECommit = nil
+		wantLog(t, &h.recorder, "recursive CommitComposition single delivery", "imecommit:拼")
+		if discards != 1 || !sawMuted || w.ime.muted {
+			t.Errorf("CommitComposition discard state: discards=%d sawMuted=%v postMuted=%v", discards, sawMuted, w.ime.muted)
+		}
+
+		// 4. endComposition skips discardInput when IMECommit reentrantly switches session.
+		discards = 0
+		activeICDiscard = func() { discards++ }
+		w = &window{ready: true, h: h, view: view}
+		h.activeKey = 20
+		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "词", preeditCaret: 3}
+		w.setDrawn(&platform.TextInput{FieldKey: 20})
+		h.takeLog()
+		h.onIMECommit = func(platform.IMECommitEvent) {
+			// Reentrant switch into FieldKey 21 triggers its own discard during setDrawn (1);
+			// endComposition must NOT fire a second discard against FieldKey 21 after returning.
+			w.setDrawn(&platform.TextInput{FieldKey: 21})
+		}
+		w.endComposition()
+		h.onIMECommit = nil
+		if discards != 1 || w.ime.fieldKey != 21 {
+			t.Errorf("endComposition discarded new session: discards=%d fieldKey=%d", discards, w.ime.fieldKey)
+		}
+
+		// 5. setDrawn aborts stale writeback when discardInput reentrantly invokes setDrawn.
+		w = &window{ready: true, h: h, view: view}
+		w.setDrawn(&platform.TextInput{FieldKey: 30})
+		reenteredSet := false
+		activeICDiscard = func() {
+			if !reenteredSet {
+				reenteredSet = true
+				w.setDrawn(&platform.TextInput{FieldKey: 32})
+			}
+		}
+		toggled, applied := w.setDrawn(&platform.TextInput{FieldKey: 31})
+		if toggled || applied || w.ime.fieldKey != 32 {
+			t.Errorf("reentrant setDrawn clobbered: toggled=%v applied=%v fieldKey=%d", toggled, applied, w.ime.fieldKey)
+		}
+	})
 }

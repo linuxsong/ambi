@@ -20,6 +20,7 @@ type imeState struct {
 	id       string     // its accessibility ID
 	fieldKey uint64     // non-zero monotonic IME session key (D4672)
 	resetSeq uint32     // last CompositionResetSeq within session
+	seq      uint64     // monotonic transition generation guarding reentrant callbacks (P1-5)
 	secure   bool       // it is a password field (secureinput_darwin.go)
 	geom     [7]float32 // its rect and caret, to tell the input method when characters move
 	sel      [2]int     // its selection assistive technologies were told of, or got with focus
@@ -27,11 +28,12 @@ type imeState struct {
 	// selection; assistive technologies get sel meanwhile (axTextOf).
 	selecting bool
 
-	key      objc.ID // key-down being passed through the input context, or 0
-	keyUsed  bool    // key already reached the ui as a command
-	reported bool    // the input context reported something to the ui while handling key
-	mouse    bool    // the input context took the left-button press in progress
-	muted    bool    // drop callbacks while the input context discards its composition
+	key        objc.ID // key-down being passed through the input context, or 0
+	keyUsed    bool    // key already reached the ui as a command
+	reported   bool    // the input context reported something to the ui while handling key
+	mouse      bool    // the input context took the left-button press in progress
+	muted      bool    // drop callbacks while the input context discards its composition
+	committing bool    // guards commitComposition against reentrant double commit (P1-5)
 }
 
 // textInputMethods are AmbiPlatformView's required NSTextInputClient
@@ -258,17 +260,23 @@ func (m imeState) session() platform.TextInputSession {
 	return platform.NewTextInputSession(m.fieldKey, m.id)
 }
 
+func (w *window) imeSeqCurrent(seq uint64) bool {
+	return w.live() && w.ime.drawn && w.ime.seq == seq
+}
+
 func (w *window) textState() (platform.TextState, bool) {
 	if !w.live() || !w.ime.drawn {
 		return platform.TextState{}, false
 	}
-	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
+	seq := w.ime.seq
+	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live || !w.imeSeqCurrent(seq) {
 		return platform.TextState{}, false
 	}
-	if !w.live() || !w.ime.drawn {
+	st, ok := w.h.TextState()
+	if !ok || !w.imeSeqCurrent(seq) {
 		return platform.TextState{}, false
 	}
-	return w.h.TextState()
+	return st, true
 }
 
 // composing reports whether st has a composition (with valid offsets).
@@ -387,6 +395,7 @@ func (w *window) imeInsertText(s string, replacement nsRange) {
 // Reconversion overlays the replacement range just like a selection.
 // Only a later commit may replace the underlying text.
 func (w *window) imeSetMarkedText(s string, selected, replacement nsRange) {
+	seq := w.ime.seq
 	st, ok := w.textState()
 	if !ok {
 		return
@@ -395,7 +404,7 @@ func (w *window) imeSetMarkedText(s string, selected, replacement nsRange) {
 	if s != "" && !composing(st) {
 		if start, end, ok := byteRange(st.Text, replacement); ok {
 			w.h.SelectText(start, end)
-			if !w.live() {
+			if !w.imeSeqCurrent(seq) {
 				return
 			}
 		}
@@ -441,6 +450,12 @@ func (w *window) CommitComposition() {
 // commitComposition makes the Drawn field's composition committed text as
 // shown and reports whether there was one.
 func (w *window) commitComposition() bool {
+	if w.ime.committing {
+		return false
+	}
+	w.ime.committing = true
+	defer func() { w.ime.committing = false }()
+
 	st, ok := w.textState()
 	if !ok || !composing(st) {
 		return false
@@ -457,7 +472,8 @@ func (w *window) commitComposition() bool {
 // then, so without the commit the view would keep marked text that the
 // input method no longer has and swallow later keys.
 func (w *window) endComposition() {
-	if w.commitComposition() {
+	seq := w.ime.seq
+	if w.commitComposition() && w.live() && w.ime.seq == seq {
 		w.discardInput()
 	}
 }
@@ -465,16 +481,17 @@ func (w *window) endComposition() {
 // discardInput makes the input method drop its composition without
 // reporting it (callbacks it makes meanwhile are dropped too).
 func (w *window) discardInput() {
-	if w.view == 0 {
+	if !w.live() || w.view == 0 {
 		return
 	}
 	ic := send(w.view, "inputContext")
 	if ic == 0 {
 		return
 	}
+	prev := w.ime.muted
 	w.ime.muted = true
+	defer func() { w.ime.muted = prev }()
 	send(ic, "discardMarkedText")
-	w.ime.muted = false
 }
 
 // imeKeyDown passes a key-down for the Drawn field through the input
@@ -549,12 +566,17 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 // drops the input method's composition silently: the ui has already
 // committed or dropped what it showed when it moved focus
 // (CommitsCompositionOnBlur), so nothing may land in the next field.
-func (w *window) setDrawn(ti *platform.TextInput) (toggled bool) {
+func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
+	w.ime.seq++
+	seq := w.ime.seq
 	drawn := ti != nil
 	curSession := w.ime.session()
 	nextSession := platform.TextInputSessionOf(ti)
 	if darwinSessionShouldDiscard(w.ime.drawn, curSession, w.ime.resetSeq, ti) {
 		w.discardInput()
+		if !w.live() || w.ime.seq != seq {
+			return false, false
+		}
 	}
 	var id string
 	var fieldKey uint64
@@ -596,5 +618,5 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled bool) {
 	if selected && w.accessKit == nil && id != "" {
 		w.axTextSelected(id)
 	}
-	return toggled
+	return toggled, true
 }

@@ -92,17 +92,33 @@ func waylandChangeCause(value *platform.TextInput, fallback uint32) uint32 {
 	return fallback
 }
 
+type waylandSyncMode uint8
+
+const (
+	waylandSyncUpdate waylandSyncMode = iota
+	waylandSyncDisable
+	waylandSyncSwitchSession
+	waylandSyncResetSameSession
+)
+
 // waylandSyncAction determines whether SetTextInput(value) should disable
-// text-input, or reset (disable + re-enable) before syncing an active session.
-func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32, value *platform.TextInput) (disableOnly, resetBeforeSync bool) {
+// text-input, switch sessions, silently reset the current session for an
+// explicit CompositionResetSeq bump, or perform an in-place update.
+func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32, value *platform.TextInput) waylandSyncMode {
 	want := platform.TextInputSessionOf(value)
 	if value == nil || value.Secure || !want.Active() {
-		return true, false
+		return waylandSyncDisable
 	}
-	if curSession.Active() && (curSession != want || value.CompositionResetSeq != curResetSeq) {
-		return false, true
+	if !curSession.Active() {
+		return waylandSyncUpdate
 	}
-	return false, false
+	if curSession != want {
+		return waylandSyncSwitchSession
+	}
+	if value.CompositionResetSeq != curResetSeq {
+		return waylandSyncResetSameSession
+	}
+	return waylandSyncUpdate
 }
 
 // waylandCommittedSurrounding derives the committed surrounding text to report
@@ -110,7 +126,9 @@ func waylandSyncAction(curSession platform.TextInputSession, curResetSeq uint32,
 // Immediately after an atomic IMECommit that also started a follow-up preedit
 // (afterCommit == true && doc.MarkStart >= 0), the marked range is stripped
 // from doc.Text so surrounding reflects the newly committed text before the
-// next SetTextInput frame arrives.
+// next SetTextInput frame arrives. Subsequent pure preedit updates in the same
+// frame preserve fallback when valid so stale value.Text never rolls back the
+// compositor's surrounding text.
 func waylandCommittedSurrounding(
 	doc platform.TextState,
 	value *platform.TextInput,
@@ -129,14 +147,17 @@ func waylandCommittedSurrounding(
 		committed := doc.Text[:doc.MarkStart] + doc.Text[doc.MarkEnd:]
 		return trimSurrounding(committed, doc.MarkStart, doc.MarkStart)
 	}
-	if value != nil && (value.Text != "" || !fallback.valid) {
+	if fallback.valid {
+		return fallback
+	}
+	if value != nil {
 		cursor, anchor := value.SelEnd, value.SelStart
 		if doc.SelectionReversed {
 			cursor, anchor = anchor, cursor
 		}
 		return trimSurrounding(value.Text, cursor, anchor)
 	}
-	return fallback
+	return surroundingText{}
 }
 
 func trimSurrounding(text string, cursor, anchor int) surroundingText {

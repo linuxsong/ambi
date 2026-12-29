@@ -219,12 +219,18 @@ func (w *Window) sessionStillFocused(session platform.TextInputSession, id strin
 	return live
 }
 
+func (w *Window) matchesTextSession(session platform.TextInputSession, fieldID string) bool {
+	if session.FieldKey != 0 {
+		return w.text.session() == session
+	}
+	return w.text.session() == session && w.text.fieldID == fieldID
+}
+
 func (w *Window) textMsgValid(sessionGen uint64, session platform.TextInputSession, fieldID string, cancelGen uint64) bool {
 	return !w.inputStepAborted(cancelGen) &&
 		w.text.mode == textModeIME &&
 		w.text.sessionGen == sessionGen &&
-		w.text.session() == session &&
-		w.text.fieldID == fieldID
+		w.matchesTextSession(session, fieldID)
 }
 
 func (w *Window) checkTextTarget(sessionGen uint64, session platform.TextInputSession, fieldID string, cancelGen uint64) bool {
@@ -283,7 +289,7 @@ func (w *Window) reconcileTextInputWithForce(
 	}
 	if w.closed || w.plat.quitRequested.Load() || w.input.cancelGen != cancelGen ||
 		w.text.sessionGen != nextGen || w.text.mode != nextMode ||
-		w.text.session() != nextSession || w.text.fieldID != nextFieldID {
+		!w.matchesTextSession(nextSession, nextFieldID) {
 		return
 	}
 	w.handler.Preedit(platform.PreeditEvent{})
@@ -345,7 +351,7 @@ func (w *Window) handleTextCommit(msg ControlMessage) {
 		}
 		return
 	}
-	if wasComposing || msg.OriginKeySeq == 0 {
+	if wasComposing || msg.TextFromComposition {
 		deliverIMECommit(w.handler, platform.IMECommitEvent{Text: sanitized}, at)
 		return
 	}
@@ -406,8 +412,7 @@ func (w *Window) handlePaste(msg webPasteMsg) {
 				w.plat.latestGeom.focused &&
 				w.text.mode == mode &&
 				(mode != textModeIME || (w.text.sessionGen == msg.sessionGen && !w.text.composing)) &&
-				w.text.session() == session &&
-				w.text.fieldID == fieldID &&
+				w.matchesTextSession(session, fieldID) &&
 				msg.policyGen == w.input.syncPolicyGen
 		},
 	)
@@ -541,8 +546,8 @@ func (w *Window) SetTextInput(in *platform.TextInput) {
 	if w.closed {
 		return
 	}
-	metaChanged, fieldSwitch, prevSession, prevFieldID := w.text.setDeclared(in)
-	w.reconcileTextInput(true, fieldSwitch, metaChanged, prevSession, prevFieldID)
+	res := w.text.setDeclared(in)
+	w.reconcileTextInputWithForce(!res.resetChanged, res.fieldSwitch, res.metaChanged, res.prevSession, res.prevFieldID, res.axLinkDirty)
 }
 
 // CommitsCompositionOnBlur reports false because the stateless TextBridge
@@ -910,8 +915,8 @@ func (w *Window) Close() {
 	w.input.pinch.reset()
 	w.input.keyCapture = false
 	w.pushSyncPolicy(0)
-	metaChanged, _, prevSession, prevFieldID := w.text.setDeclared(nil)
-	w.reconcileTextInput(false, false, metaChanged, prevSession, prevFieldID)
+	res := w.text.setDeclared(nil)
+	w.reconcileTextInput(false, false, res.metaChanged, res.prevSession, res.prevFieldID)
 	w.pendingResumeFrame = false
 	w.frameState = frameIdle
 	w.rafTicket++

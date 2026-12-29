@@ -293,12 +293,13 @@ func (p *framePipeline) textOffsetLineRectInContentCoords(
 }
 
 func fallbackEmptyTextLineHeight(p *framePipeline, n *RenderNode, tc *textCold, scale float32) float32 {
+	env := p.textLayoutEnv(tc.textScaleFixed)
 	if tc.lineHeight > 0 && isFinite(tc.lineHeight) && tc.fontSize > 0 && isFinite(tc.fontSize) {
-		return tc.fontSize * tc.lineHeight
+		return effectiveNodeFontSize(tc.fontSize, env) * tc.lineHeight
 	}
 	if p != nil && p.fonts != nil {
 		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-		m := p.fonts.Metrics(tc.buildTextStyle(scale, rtl))
+		m := p.fonts.Metrics(tc.buildTextStyle(scale, rtl, env))
 		if m.LineHeight > 0 {
 			return m.LineHeight / normalizeScale(scale)
 		}
@@ -307,7 +308,7 @@ func fallbackEmptyTextLineHeight(p *framePipeline, n *RenderNode, tc *textCold, 
 		return n.bounds.Height
 	}
 	if tc.fontSize > 0 && isFinite(tc.fontSize) {
-		return tc.fontSize
+		return effectiveNodeFontSize(tc.fontSize, env)
 	}
 	return defaultFontSize
 }

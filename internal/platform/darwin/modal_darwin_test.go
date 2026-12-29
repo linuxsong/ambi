@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -265,8 +266,8 @@ func TestResolveFilePanelCompletionState(t *testing.T) {
 	t.Run("normal completion", func(t *testing.T) {
 		var st atomic.Int32
 		runCancel, runOK := resolveFilePanelCompletionState(context.Background(), &st)
-		if runCancel || !runOK || st.Load() != 1 {
-			t.Fatalf("got (%v, %v, state=%d), want (false, true, 1)", runCancel, runOK, st.Load())
+		if runCancel || !runOK || st.Load() != panelStateDone {
+			t.Fatalf("got (%v, %v, state=%d), want (false, true, %d)", runCancel, runOK, st.Load(), panelStateDone)
 		}
 	})
 
@@ -275,23 +276,31 @@ func TestResolveFilePanelCompletionState(t *testing.T) {
 		cancel()
 		var st atomic.Int32
 		runCancel, runOK := resolveFilePanelCompletionState(ctx, &st)
-		if !runCancel || runOK || st.Load() != 2 {
-			t.Fatalf("got (%v, %v, state=%d), want (true, false, 2)", runCancel, runOK, st.Load())
+		if !runCancel || runOK || st.Load() != panelStateDone {
+			t.Fatalf("got (%v, %v, state=%d), want (true, false, %d)", runCancel, runOK, st.Load(), panelStateDone)
 		}
-		// Subsequent queued cancelNow check fails CAS cleanly without duplicate callback.
-		if st.CompareAndSwap(0, 2) {
-			t.Fatal("expected subsequent CAS to see canceled state")
+		if st.CompareAndSwap(panelStateOpen, panelStateCanceling) {
+			t.Fatal("expected subsequent CAS to see done state")
 		}
 	})
 
-	t.Run("window close already moved state to 2 avoids synchronous reentry", func(t *testing.T) {
+	t.Run("canceling state transitions to done and requests cancel delivery", func(t *testing.T) {
+		var st atomic.Int32
+		st.Store(panelStateCanceling)
+		runCancel, runOK := resolveFilePanelCompletionState(context.Background(), &st)
+		if !runCancel || runOK || st.Load() != panelStateDone {
+			t.Fatalf("got (%v, %v, state=%d), want (true, false, %d)", runCancel, runOK, st.Load(), panelStateDone)
+		}
+	})
+
+	t.Run("already done state avoids duplicate callback", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		var st atomic.Int32
-		st.Store(2)
+		st.Store(panelStateDone)
 		runCancel, runOK := resolveFilePanelCompletionState(ctx, &st)
-		if runCancel || runOK || st.Load() != 2 {
-			t.Fatalf("got (%v, %v, state=%d), want (false, false, 2)", runCancel, runOK, st.Load())
+		if runCancel || runOK || st.Load() != panelStateDone {
+			t.Fatalf("got (%v, %v, state=%d), want (false, false, %d)", runCancel, runOK, st.Load(), panelStateDone)
 		}
 	})
 }
@@ -315,6 +324,9 @@ var (
 	testPanelBeginSheet         int
 	testPanelBeginWindow        int
 	testPanelCancelCalls        int
+	testPanelBlocks             = map[objc.ID]objc.ID{}
+	testPanelSheetParents       = map[objc.ID]objc.ID{}
+	testPanelOnCancel           func(panel objc.ID)
 )
 
 func registerTestSheetHostSpy() objc.Class {
@@ -431,10 +443,26 @@ func registerTestFilePanelSpy() objc.Class {
 	testFilePanelOnce.Do(func() {
 		cls, err := objc.RegisterClass("AmbiTestFilePanelSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
 			{Cmd: sel("setAppearance:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
-			{Cmd: sel("sheetParent"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
-			{Cmd: sel("cancel:"), Fn: func(objc.ID, objc.SEL, objc.ID) { testPanelCancelCalls++ }},
-			{Cmd: sel("beginWithCompletionHandler:"), Fn: func(objc.ID, objc.SEL, objc.Block) { testPanelBeginWindow++ }},
-			{Cmd: sel("beginSheetModalForWindow:completionHandler:"), Fn: func(objc.ID, objc.SEL, objc.ID, objc.Block) { testPanelBeginSheet++ }},
+			{Cmd: sel("sheetParent"), Fn: func(self objc.ID, _ objc.SEL) objc.ID { return testPanelSheetParents[self] }},
+			{Cmd: sel("cancel:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
+				testPanelCancelCalls++
+				if testPanelOnCancel != nil {
+					testPanelOnCancel(self)
+				}
+			}},
+			{Cmd: sel("beginWithCompletionHandler:"), Fn: func(self objc.ID, _ objc.SEL, block objc.Block) {
+				testPanelBeginWindow++
+				if block != 0 {
+					testPanelBlocks[self] = send(objc.ID(block), "copy")
+				}
+			}},
+			{Cmd: sel("beginSheetModalForWindow:completionHandler:"), Fn: func(self objc.ID, _ objc.SEL, parent objc.ID, block objc.Block) {
+				testPanelBeginSheet++
+				testPanelSheetParents[self] = parent
+				if block != 0 {
+					testPanelBlocks[self] = send(objc.ID(block), "copy")
+				}
+			}},
 		})
 		if err != nil {
 			panic(err)
@@ -442,6 +470,36 @@ func registerTestFilePanelSpy() objc.Class {
 		testFilePanelClass = cls
 	})
 	return testFilePanelClass
+}
+
+func resetTestFilePanelSpyState() {
+	for id, blk := range testPanelBlocks {
+		if blk != 0 {
+			send(blk, "release")
+		}
+		delete(testPanelBlocks, id)
+	}
+	clear(testPanelSheetParents)
+	testPanelBeginSheet = 0
+	testPanelBeginWindow = 0
+	testPanelCancelCalls = 0
+	testPanelOnCancel = nil
+}
+
+func invokeTestFilePanelCompletion(panel objc.ID, response int64, releaseBlock bool) bool {
+	blk := testPanelBlocks[panel]
+	if blk == 0 {
+		return false
+	}
+	var ok bool
+	withPool(func() {
+		ok = invokeForeignBlock(uintptr(blk), uintptr(response))
+	})
+	if releaseBlock {
+		delete(testPanelBlocks, panel)
+		send(blk, "release")
+	}
+	return ok
 }
 
 func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
@@ -1144,11 +1202,10 @@ func TestResolveFilePanelParentHidden(t *testing.T) {
 
 	panelCls := registerTestFilePanelSpy()
 	onAnyMain(t, func() {
-		testPanelBeginSheet = 0
-		testPanelBeginWindow = 0
-		testPanelCancelCalls = 0
+		resetTestFilePanelSpyState()
 		var panels []objc.ID
 		defer withPool(func() {
+			resetTestFilePanelSpyState()
 			for _, p := range panels {
 				send(p, "release")
 			}
@@ -1156,26 +1213,27 @@ func TestResolveFilePanelParentHidden(t *testing.T) {
 		makePanel := func() objc.ID {
 			p := send(send(objc.ID(panelCls), "alloc"), "init")
 			panels = append(panels, p)
-			return send(p, "autorelease")
+			return p
 		}
 
-		// Independent parent==nil panel owns slot 0 without interfering with hidden parent slot.
-		var unownedCanceled int
-		a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil, nil, func() {
-			unownedCanceled++
-		}, nil)
-		// Hidden parent panel owns slot hidden.nsWindow while presenting as unattached window.
-		var hiddenCanceled int
+		// Part 1: Different non-nil parents are isolated; physical dismissal clears only the canceled slot.
+		otherHidden := &window{app: a, nsWindow: 16, hidden: true}
+		var hiddenCanceled, otherCanceled int
 		a.beginNativeFilePanel(context.Background(), hidden, 0, makePanel, nil, nil, func() {
 			hiddenCanceled++
 		}, nil)
+		a.beginNativeFilePanel(context.Background(), otherHidden, 0, makePanel, nil, nil, func() {
+			otherCanceled++
+		}, nil)
 		if testPanelBeginWindow != 2 || testPanelBeginSheet != 0 {
-			t.Errorf("expected both unowned and hidden-parent panels to use beginWithCompletionHandler: win=%d sheet=%d",
+			t.Errorf("expected both hidden-parent panels to use beginWithCompletionHandler: win=%d sheet=%d",
 				testPanelBeginWindow, testPanelBeginSheet)
 			return
 		}
-		if a.activeFilePanel(0) == 0 || a.activeFilePanel(hidden.nsWindow) == 0 || a.activeFilePanel(0) == a.activeFilePanel(hidden.nsWindow) {
-			t.Errorf("file panel slots collided: unowned=%#x hidden=%#x", a.activeFilePanel(0), a.activeFilePanel(hidden.nsWindow))
+		hiddenPanel := a.activeFilePanel(hidden.nsWindow)
+		otherPanel := a.activeFilePanel(otherHidden.nsWindow)
+		if hiddenPanel == 0 || otherPanel == 0 || hiddenPanel == otherPanel {
+			t.Errorf("file panel slots collided: hidden=%#x other=%#x", hiddenPanel, otherPanel)
 			return
 		}
 
@@ -1186,28 +1244,446 @@ func TestResolveFilePanelParentHidden(t *testing.T) {
 			dupErr = err
 		})
 		a.drainPostedBatch(func() {})
-		if !errors.Is(dupErr, errFilePanelShown) {
-			t.Errorf("duplicate file panel after parent unhide err = %v, want %v", dupErr, errFilePanelShown)
+		if !errors.Is(dupErr, errFilePanelShown) || !errors.Is(dupErr, platform.ErrUnavailable) {
+			t.Errorf("duplicate file panel after parent unhide err = %v, want %v (ErrUnavailable)", dupErr, errFilePanelShown)
 			return
 		}
 
-		// Closing hidden cancels only hidden's panel once, leaving slot 0 intact.
+		// An unowned panel request conflicts with any open window-scoped panel (total-order exclusion).
+		var unownedConflictErr error
+		a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil, nil, nil, func(err error) {
+			unownedConflictErr = err
+		})
+		a.drainPostedBatch(func() {})
+		if !errors.Is(unownedConflictErr, errFilePanelShown) || !errors.Is(unownedConflictErr, platform.ErrUnavailable) {
+			t.Errorf("unowned panel while window panel active err = %v, want errFilePanelShown", unownedConflictErr)
+			return
+		}
+
+		// Closing hidden sends cancel: and waits for physical completionHandler before releasing the slot.
 		a.cancelFilePanelForWindow(hidden)
 		a.drainPostedBatch(func() {})
-		if hiddenCanceled != 1 || unownedCanceled != 0 || testPanelCancelCalls != 1 {
-			t.Errorf("cancel isolation failed: hidden=%d unowned=%d cancelCalls=%d",
-				hiddenCanceled, unownedCanceled, testPanelCancelCalls)
+		if hiddenCanceled != 0 || otherCanceled != 0 || testPanelCancelCalls != 1 || a.activeFilePanel(hidden.nsWindow) == 0 {
+			t.Errorf("expected slot held until physical completion: hidden=%d other=%d cancelCalls=%d slot=%#x",
+				hiddenCanceled, otherCanceled, testPanelCancelCalls, a.activeFilePanel(hidden.nsWindow))
 			return
 		}
-		if a.activeFilePanel(hidden.nsWindow) != 0 || a.activeFilePanel(0) == 0 {
-			t.Errorf("slot state after closing hidden parent: hidden=%#x unowned=%#x",
-				a.activeFilePanel(hidden.nsWindow), a.activeFilePanel(0))
+		if !invokeTestFilePanelCompletion(hiddenPanel, 0, true) {
+			t.Error("failed to invoke hiddenPanel completion block")
+			return
+		}
+		a.drainPostedBatch(func() {})
+		if hiddenCanceled != 1 || otherCanceled != 0 || a.activeFilePanel(hidden.nsWindow) != 0 || a.activeFilePanel(otherHidden.nsWindow) == 0 {
+			t.Errorf("physical completion state mismatch: hidden=%d other=%d hiddenSlot=%#x otherSlot=%#x",
+				hiddenCanceled, otherCanceled, a.activeFilePanel(hidden.nsWindow), a.activeFilePanel(otherHidden.nsWindow))
+			return
+		}
+		a.cancelFilePanelForWindow(otherHidden)
+		if !invokeTestFilePanelCompletion(otherPanel, 0, true) {
+			t.Error("failed to invoke otherPanel completion block")
+			return
+		}
+		a.drainPostedBatch(func() {})
+		if otherCanceled != 1 || len(a.filePanels) != 0 {
+			t.Errorf("otherHidden completion failed: other=%d len=%d", otherCanceled, len(a.filePanels))
 			return
 		}
 
+		// Part 2: An active parent==nil unowned panel blocks subsequent window-scoped panels.
+		var unownedCanceled int
+		a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil, nil, func() {
+			unownedCanceled++
+		}, nil)
+		unownedPanel := a.activeFilePanel(0)
+		if unownedPanel == 0 {
+			t.Error("expected unowned panel in slot 0")
+			return
+		}
+		var winConflictErr error
+		a.beginNativeFilePanel(context.Background(), otherHidden, 0, makePanel, nil, nil, nil, func(err error) {
+			winConflictErr = err
+		})
+		a.drainPostedBatch(func() {})
+		if !errors.Is(winConflictErr, errFilePanelShown) || !errors.Is(winConflictErr, platform.ErrUnavailable) {
+			t.Errorf("window panel while unowned panel active err = %v, want errFilePanelShown", winConflictErr)
+			return
+		}
 		a.cancelAllFilePanels()
+		if !invokeTestFilePanelCompletion(unownedPanel, 0, true) {
+			t.Error("failed to invoke unownedPanel completion block")
+			return
+		}
 		if unownedCanceled != 1 || len(a.filePanels) != 0 {
 			t.Errorf("cancelAllFilePanels did not drain unowned slot: unowned=%d len=%d", unownedCanceled, len(a.filePanels))
+		}
+	})
+}
+
+func TestDarwinCancelWaitsForCompletionHandlerBeforeReleasingSlot(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		var panels []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return p
+		}
+
+		a := &app{running: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var cancelCount, okCount int
+		a.beginNativeFilePanel(ctx, nil, 0, makePanel, nil, func(objc.ID, int64) {
+			okCount++
+		}, func() {
+			cancelCount++
+		}, nil)
+		panel := a.activeFilePanel(0)
+		if panel == 0 {
+			t.Error("expected open panel in slot 0")
+			return
+		}
+
+		cancel()
+		// Drain AfterFunc posted cancelNow.
+		deadline := time.Now().Add(2 * time.Second)
+		for testPanelCancelCalls == 0 && time.Now().Before(deadline) {
+			a.drainPostedBatch(func() {})
+			time.Sleep(time.Millisecond)
+		}
+		if testPanelCancelCalls != 1 || cancelCount != 0 || a.activeFilePanel(0) != panel {
+			t.Errorf("while canceling: cancelCalls=%d cancelCount=%d slot=%#x", testPanelCancelCalls, cancelCount, a.activeFilePanel(0))
+			return
+		}
+		// A concurrent request while canceling must still be rejected as busy.
+		var busyErr error
+		a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil, nil, nil, func(err error) {
+			busyErr = err
+		})
+		a.drainPostedBatch(func() {})
+		if !errors.Is(busyErr, platform.ErrUnavailable) {
+			t.Errorf("re-request during cancel err = %v, want ErrUnavailable", busyErr)
+			return
+		}
+		// Invoke completion twice (even with NSModalResponseOK) to verify once-only cancel delivery.
+		if !invokeTestFilePanelCompletion(panel, 1, false) {
+			t.Error("first completion invocation failed")
+			return
+		}
+		if !invokeTestFilePanelCompletion(panel, 1, true) {
+			t.Error("second completion invocation failed")
+			return
+		}
+		if cancelCount != 1 || okCount != 0 || a.activeFilePanel(0) != 0 {
+			t.Errorf("after completion: cancelCount=%d okCount=%d slot=%#x", cancelCount, okCount, a.activeFilePanel(0))
+		}
+
+		// Sheet-attached panel: async cancel calls endSheet:, while synchronous completion inside cancel: skips endSheet:.
+		hostCls := registerTestSheetHostSpy()
+		var host objc.ID
+		withPool(func() { host = send(send(objc.ID(hostCls), "alloc"), "init") })
+		defer withPool(func() { send(host, "release") })
+
+		testEndSheetCalls = nil
+		visibleWin := &window{app: a, nsWindow: host}
+		var asyncSheetCancels int
+		a.beginNativeFilePanel(context.Background(), visibleWin, 0, makePanel, nil, nil, func() {
+			asyncSheetCancels++
+		}, nil)
+		sheetPanel1 := a.activeFilePanel(host)
+		a.cancelFilePanelForWindow(visibleWin)
+		if len(testEndSheetCalls) != 1 || testEndSheetCalls[0] != sheetPanel1 {
+			t.Errorf("async sheet cancel endSheet calls = %v, want [%#x]", testEndSheetCalls, sheetPanel1)
+			return
+		}
+		if !invokeTestFilePanelCompletion(sheetPanel1, 0, true) {
+			t.Error("sheetPanel1 completion failed")
+			return
+		}
+		a.drainPostedBatch(func() {})
+		if asyncSheetCancels != 1 || a.activeFilePanel(host) != 0 {
+			t.Errorf("sheetPanel1 completion mismatch: cancels=%d slot=%#x", asyncSheetCancels, a.activeFilePanel(host))
+			return
+		}
+
+		testEndSheetCalls = nil
+		var syncSheetCancels int
+		testPanelOnCancel = func(panel objc.ID) {
+			invokeTestFilePanelCompletion(panel, 0, true)
+		}
+		a.beginNativeFilePanel(context.Background(), visibleWin, 0, makePanel, nil, nil, func() {
+			syncSheetCancels++
+		}, nil)
+		a.cancelFilePanelForWindow(visibleWin)
+		testPanelOnCancel = nil
+		a.drainPostedBatch(func() {})
+		if len(testEndSheetCalls) != 0 || syncSheetCancels != 1 || a.activeFilePanel(host) != 0 {
+			t.Errorf("sync sheet cancel mismatch: endSheet=%v cancels=%d slot=%#x", testEndSheetCalls, syncSheetCancels, a.activeFilePanel(host))
+		}
+	})
+}
+
+func TestDarwinCancelThenShutdownSettlesOnce(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		var panels []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return p
+		}
+
+		a := &app{running: true}
+		w := &window{app: a, nsWindow: 21, hidden: true}
+		var cancelCount int
+		a.beginNativeFilePanel(context.Background(), w, 0, makePanel, nil, nil, func() {
+			cancelCount++
+		}, nil)
+		panel := a.activeFilePanel(w.nsWindow)
+		a.cancelFilePanelForWindow(w)
+		if cancelCount != 0 || a.activeFilePanel(w.nsWindow) != panel {
+			t.Errorf("before shutdown: cancelCount=%d slot=%#x", cancelCount, a.activeFilePanel(w.nsWindow))
+			return
+		}
+		a.shutdown()
+		if cancelCount != 1 || len(a.filePanels) != 0 {
+			t.Errorf("after shutdown: cancelCount=%d len=%d", cancelCount, len(a.filePanels))
+			return
+		}
+		// Late completion block after shutdown must not re-fire cancel.
+		if !invokeTestFilePanelCompletion(panel, 0, true) {
+			t.Error("late completion invocation failed")
+			return
+		}
+		if cancelCount != 1 {
+			t.Errorf("late completion fired duplicate cancel: count=%d", cancelCount)
+		}
+	})
+}
+
+func TestDarwinDeferredCancelDeliveredOnShutdownBeforePostDrain(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		var panels []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return p
+		}
+
+		a := &app{running: true}
+		w := &window{app: a, nsWindow: 22, hidden: true}
+		var cancelCount int
+		a.beginNativeFilePanel(context.Background(), w, 0, makePanel, nil, nil, func() {
+			cancelCount++
+		}, nil)
+		panel := a.activeFilePanel(w.nsWindow)
+		// Window close defers cancel callback; physical completion posts flushPendingFilePanelCancel.
+		a.cancelFilePanelForWindow(w)
+		if !invokeTestFilePanelCompletion(panel, 0, true) {
+			t.Error("completion invocation failed")
+			return
+		}
+		if cancelCount != 0 || len(a.pendingFilePanelCancels) != 1 {
+			t.Errorf("expected deferred cancel queued: cancelCount=%d pending=%d", cancelCount, len(a.pendingFilePanelCancels))
+			return
+		}
+		// Shutdown clears a.queue without draining Post, yet drainPendingFilePanelCancels delivers once.
+		a.shutdown()
+		if cancelCount != 1 || len(a.pendingFilePanelCancels) != 0 {
+			t.Errorf("after shutdown: cancelCount=%d pending=%d", cancelCount, len(a.pendingFilePanelCancels))
+		}
+	})
+}
+
+func TestDarwinShutdownFFITripSkipsPendingReleasesAndClearsPanels(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	onAnyMain(t, func() {
+		guard := platform.NewFFIGuard(func() {})
+		defer guard.DisarmWatchdog()
+		a := &app{
+			running: true,
+			ffi:     guard,
+			filePanels: map[objc.ID]*filePanelSlot{
+				99: {panel: 99},
+			},
+			// Non-zero bogus pointer would crash if send(id, "release") were reached.
+			pendingReleases: []objc.ID{objc.ID(0xdeadbeef)},
+		}
+		var firstCalls, secondCalls int
+		a.pendingFilePanelCancels = []*filePanelSlot{
+			{deliverCancel: func() {
+				firstCalls++
+				guard.Catch("boom")
+			}},
+			{deliverCancel: func() {
+				secondCalls++
+			}},
+		}
+		a.shutdown()
+		if firstCalls != 1 || secondCalls != 0 {
+			t.Errorf("FFI trip drain calls = (%d, %d), want (1, 0)", firstCalls, secondCalls)
+			return
+		}
+		if len(a.pendingFilePanelCancels) != 0 || len(a.filePanels) != 0 {
+			t.Errorf("minimalTeardownOnFatal did not clear panels: pending=%d panels=%d", len(a.pendingFilePanelCancels), len(a.filePanels))
+		}
+		if len(a.pendingReleases) != 1 {
+			t.Errorf("expected pendingReleases skipped on FFI trip, got len=%d", len(a.pendingReleases))
+		}
+	})
+}
+
+func TestDarwinShutdownCancelAllFilePanelsFFITripStopsRemainingSlots(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	hostCls := registerTestSheetHostSpy()
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		testEndSheetCalls = nil
+		var objs []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			testEndSheetCalls = nil
+			for _, o := range objs {
+				send(o, "release")
+			}
+		})
+		makeObj := func(cls objc.Class) objc.ID {
+			o := send(send(objc.ID(cls), "alloc"), "init")
+			objs = append(objs, o)
+			return o
+		}
+		makePanel := func() objc.ID { return makeObj(panelCls) }
+
+		guard := platform.NewFFIGuard(func() {})
+		defer guard.DisarmWatchdog()
+		a := &app{
+			running: true,
+			ffi:     guard,
+			// Non-zero bogus pointer would crash if send(id, "release") were reached.
+			pendingReleases: []objc.ID{objc.ID(0xdeadbeef)},
+		}
+		w1 := &window{app: a, nsWindow: makeObj(hostCls)}
+		w2 := &window{app: a, nsWindow: makeObj(hostCls)}
+		var cancelDelivered int
+		a.beginNativeFilePanel(context.Background(), w1, 0, makePanel, nil, nil, func() {
+			cancelDelivered++
+		}, nil)
+		a.beginNativeFilePanel(context.Background(), w2, 0, makePanel, nil, nil, func() {
+			cancelDelivered++
+		}, nil)
+		testPanelOnCancel = func(objc.ID) {
+			guard.Catch("cancel-ffi-boom")
+		}
+
+		a.shutdown()
+		testPanelOnCancel = nil
+
+		if testPanelCancelCalls != 1 {
+			t.Errorf("cancel: calls = %d, want 1 (remaining slot must be skipped after FFI trip)", testPanelCancelCalls)
+		}
+		if len(testEndSheetCalls) != 0 {
+			t.Errorf("endSheet: called after FFI trip: %v", testEndSheetCalls)
+		}
+		if cancelDelivered != 0 {
+			t.Errorf("deliverCancel ran %d times after FFI trip, want 0", cancelDelivered)
+		}
+		if len(a.filePanels) != 0 {
+			t.Errorf("minimalTeardownOnFatal did not clear filePanels: len=%d", len(a.filePanels))
+		}
+		if len(a.pendingReleases) != 1 {
+			t.Errorf("expected pendingReleases skipped on FFI trip, got len=%d", len(a.pendingReleases))
+		}
+	})
+}
+
+func TestDarwinWindowCloseWhileCancelingDefersCallback(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		resetTestFilePanelSpyState()
+		var panels []objc.ID
+		defer withPool(func() {
+			resetTestFilePanelSpyState()
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return p
+		}
+
+		a := &app{running: true}
+		w := &window{app: a, nsWindow: 23, hidden: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		var cancelCount int
+		a.beginNativeFilePanel(ctx, w, 0, makePanel, nil, nil, func() {
+			cancelCount++
+		}, nil)
+		panel := a.activeFilePanel(w.nsWindow)
+		// 1. Context cancel moves slot from Open -> Canceling with deferCancel == false.
+		cancel()
+		deadline := time.Now().Add(2 * time.Second)
+		for testPanelCancelCalls == 0 && time.Now().Before(deadline) {
+			a.drainPostedBatch(func() {})
+			time.Sleep(time.Millisecond)
+		}
+		if testPanelCancelCalls != 1 || cancelCount != 0 {
+			t.Errorf("after ctx cancel: cancelCalls=%d cancelCount=%d, want 1, 0", testPanelCancelCalls, cancelCount)
+			return
+		}
+		// 2. Window close while already Canceling must still mark deferCancel = true.
+		a.cancelFilePanelForWindow(w)
+		if !invokeTestFilePanelCompletion(panel, 0, true) {
+			t.Error("completion invocation failed")
+			return
+		}
+		if cancelCount != 0 || len(a.pendingFilePanelCancels) != 1 {
+			t.Errorf("window close during Canceling did not defer callback: cancelCount=%d pending=%d", cancelCount, len(a.pendingFilePanelCancels))
+			return
+		}
+		a.drainPostedBatch(func() {})
+		if cancelCount != 1 || len(a.pendingFilePanelCancels) != 0 {
+			t.Errorf("after drain: cancelCount=%d pending=%d, want 1, 0", cancelCount, len(a.pendingFilePanelCancels))
 		}
 	})
 }

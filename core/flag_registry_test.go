@@ -248,10 +248,13 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagBlockActivation", flagBlockActivation, 1 << 25},
 			{"flagOwnFocusExcluded", flagOwnFocusExcluded, 1 << 26},
 			{"flagFocusExcluded", flagFocusExcluded, 1 << 27},
-			// bit 28 reserved for M1.4h-1 / M1.6c-2 flagHasDragOver.
+			{"flagHasDragOver", flagHasDragOver, 1 << 28},
 			{"flagSelectableText", flagSelectableText, 1 << 29},
 			{"flagSelectionScope", flagSelectionScope, 1 << 30},
 			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
+		}
+		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
+			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
 		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
@@ -263,8 +266,9 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			nodeUnion |= e.bit
 		}
-		if nodeUnion&(1<<20) != 0 || nodeUnion&(1<<28) != 0 {
-			t.Fatalf("reserved bits 20 or 28 must remain unassigned in nodeUnion %#x", nodeUnion)
+		const reservedNodeBits nodeFlags = 1 << 20
+		if nodeUnion&reservedNodeBits != 0 {
+			t.Fatalf("nodeFlags union (%#x) overlaps reserved bits (%#x)", nodeUnion, reservedNodeBits)
 		}
 		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
 			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)

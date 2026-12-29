@@ -1167,7 +1167,36 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	return bits
 }
 
+func syncExternalDnDSpec(t *treeStore, ic *interactCold, hasElem bool, elemInteract *divInteract) {
+	if !hasElem || elemInteract.extDnd == nil || elemInteract.extDnd.isEmpty() {
+		ic.extDnd = nil
+		return
+	}
+	prevReported := ic.extDnd != nil && ic.extDnd.conflictReported
+	dst := ic.extDnd
+	if dst == nil {
+		dst = &externalDnDSpec{}
+		ic.extDnd = dst
+	}
+	*dst = *elemInteract.extDnd
+	dst.conflictReported = prevReported
+	if ic.onDrag == nil || dst.dragProvider == nil {
+		dst.conflictReported = false
+		return
+	}
+	if dst.conflictReported || t == nil || t.app == nil || t.app.isVerifyReadOnly() {
+		return
+	}
+	dst.conflictReported = true
+	if t.win != nil {
+		t.win.reportWindowError(errConflictDragAndExternalDrag)
+		return
+	}
+	t.app.recordAppError(errConflictDragAndExternalDrag)
+}
+
 func syncNodeInteract(
+	t *treeStore,
 	c *nodeCold,
 	elemInteract *divInteract,
 	wrapPointers []PointerHandler,
@@ -1234,6 +1263,7 @@ func syncNodeInteract(
 		ic.declaredAction = nil
 		ic.actionHandlers = nil
 	}
+	syncExternalDnDSpec(t, ic, hasElem, elemInteract)
 	if len(wrapPointers) == 0 {
 		ic.wrapPointers = nil
 	} else {
@@ -1385,6 +1415,7 @@ func (t *treeStore) applyNodeCommon(
 	syncNodeRoving(c, rc.meta)
 	syncNodeSemantics(t, n, c, rc.meta.semantics)
 	actionsChanged, semChanged := syncNodeInteract(
+		t,
 		c,
 		elemInteract,
 		rc.meta.pointerHandlers,

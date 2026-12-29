@@ -143,12 +143,28 @@ func installNodeExecutorHarness(t *testing.T) {
             configure(cfg) {
               stats.configureCalls++;
               if (opts.failConfigure) throw new Error('configure failed');
+              if (opts.failP3Configure && cfg.colorSpace === 'display-p3') {
+                c.sawP3Fail = true;
+                c.configured = false;
+                c.lastCfg = null;
+                throw new Error('p3 configure failed');
+              }
+              if (opts.failRestoreConfigure && c.sawP3Fail && cfg.colorSpace === 'srgb') {
+                c.configured = false;
+                c.lastCfg = null;
+                throw new Error('restore configure failed');
+              }
               c.configured = true;
-              c.lastCfg = cfg;
+              c.lastCfg = { ...cfg };
+            },
+            getConfiguration() {
+              if (!c.configured || !c.lastCfg) return null;
+              return { ...c.lastCfg };
             },
             unconfigure() {
               stats.unconfigureCalls++;
               c.configured = false;
+              c.lastCfg = null;
             },
             getCurrentTexture() {
               if (!c.configured) throw new Error('canvas not configured');
@@ -522,6 +538,9 @@ func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	if len(caps.Formats) != 1 || caps.Formats[0] != webgpu.TextureFormatRGBA8Unorm {
 		t.Fatalf("caps = %+v, want [RGBA8Unorm]", caps)
 	}
+	if len(caps.ColorSpaces) != 1 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB {
+		t.Fatalf("caps.ColorSpaces = %v, want [srgb]", caps.ColorSpaces)
+	}
 
 	d.ConfigureSurface(s, webgpu.SurfaceConfiguration{
 		Format: webgpu.TextureFormatRGBA8Unorm, Usage: webgpu.TextureUsageRenderAttachment,
@@ -579,6 +598,53 @@ func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	}
 	if !strings.Contains(dFail.Fault().Error(), "configure failed") || strings.Contains(dFail.Fault().Error(), "(truncated)") {
 		t.Fatalf("ConfigureSurface error truncated or missing detail: %v", dFail.Fault())
+	}
+
+	// Non-fatal DisplayP3 rejection rolls back without poisoning the shared Device.
+	_ = newMockEnv(t, map[string]any{"failP3Configure": true})
+	dP3 := openMockDevice(t)
+	defer dP3.Close()
+	sp, err := dP3.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srgbCfg := webgpu.SurfaceConfiguration{
+		Format: webgpu.TextureFormatRGBA8Unorm, Usage: webgpu.TextureUsageRenderAttachment,
+		Width: 64, Height: 64, AlphaMode: webgpu.AlphaModeOpaque, ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+	}
+	if err := dP3.ConfigureSurfaceColor(sp, srgbCfg); err != nil {
+		t.Fatalf("initial sRGB configure failed: %v", err)
+	}
+	p3Cfg := srgbCfg
+	p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+	err = dP3.ConfigureSurfaceColor(sp, p3Cfg)
+	if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+		t.Fatalf("P3 rejection err = %v, want ErrSurfaceConfigRejected", err)
+	}
+	if dP3.Fault() != nil || dP3.DeviceLost() {
+		t.Fatalf("P3 rejection poisoned shared device: fault=%v lost=%v", dP3.Fault(), dP3.DeviceLost())
+	}
+	if tx, st := dP3.CurrentTexture(sp); tx == 0 || st != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("CurrentTexture after P3 rollback = (%d, %v), want Optimal", tx, st)
+	}
+
+	// Double failure (P3 fails AND restore fails) returns ErrSurfaceConfigRecoveryFailed without poisoning Device.
+	_ = newMockEnv(t, map[string]any{"failP3Configure": true, "failRestoreConfigure": true})
+	dRec := openMockDevice(t)
+	defer dRec.Close()
+	sr, err := dRec.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dRec.ConfigureSurfaceColor(sr, srgbCfg); err != nil {
+		t.Fatalf("initial sRGB configure failed: %v", err)
+	}
+	err = dRec.ConfigureSurfaceColor(sr, p3Cfg)
+	if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("double failure err = %v, want ErrSurfaceConfigRecoveryFailed", err)
+	}
+	if dRec.Fault() != nil || dRec.DeviceLost() {
+		t.Fatalf("double failure poisoned shared device: fault=%v lost=%v", dRec.Fault(), dRec.DeviceLost())
 	}
 }
 

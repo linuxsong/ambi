@@ -3,6 +3,7 @@
 package metalnative
 
 import (
+	"errors"
 	"runtime"
 	"structs"
 	"sync"
@@ -1285,5 +1286,119 @@ func TestSurfaceConcurrentWaitIdleDeviceLostAndClose(t *testing.T) {
 func TestSurfaceTestCGRectLayout(t *testing.T) {
 	if unsafe.Sizeof(cgRect{}) != 32 || unsafe.Offsetof(cgRect{}.Size) != 16 {
 		t.Fatalf("unexpected cgRect layout: size=%d sizeOff=%d", unsafe.Sizeof(cgRect{}), unsafe.Offsetof(cgRect{}.Size))
+	}
+}
+
+func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
+	dev := openSurfaceDevice(t, 1)
+	defer dev.Close()
+	rt := dev.rt
+
+	layer := newBareMetalLayer(t, rt)
+	initSurfaceTestObjC(t, rt)
+
+	cgLib, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("dlopen CoreGraphics: %v", err)
+	}
+	cfLib, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("dlopen CoreFoundation: %v", err)
+	}
+	var (
+		cgCSGetName func(cs uintptr) uintptr
+		cfEqual     func(a, b uintptr) uint8
+	)
+	purego.RegisterLibFunc(&cgCSGetName, cgLib, "CGColorSpaceGetName")
+	purego.RegisterLibFunc(&cfEqual, cfLib, "CFEqual")
+
+	assertLayerColorSpace := func(label string, wantName uintptr) {
+		t.Helper()
+		gotCS := rt.msgID(layer, uintptr(surfObjC.selColorspace))
+		if gotCS == 0 {
+			t.Fatalf("%s: CAMetalLayer.colorspace is nil", label)
+		}
+		gotName := cgCSGetName(gotCS)
+		if gotName == 0 || cfEqual(gotName, wantName) == 0 {
+			t.Fatalf("%s: CAMetalLayer.colorspace name=%#x, want %#x", label, gotName, wantName)
+		}
+	}
+
+	surf, err := dev.CreateSurface(metalLayerTarget(layer))
+	if err != nil {
+		t.Fatalf("CreateSurface failed: %v", err)
+	}
+	defer dev.ReleaseSurface(surf)
+
+	caps := dev.SurfaceCapabilities(surf)
+	if len(caps.ColorSpaces) != 2 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB || caps.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 {
+		t.Fatalf("SurfaceCapabilities.ColorSpaces = %v, want [srgb display-p3]", caps.ColorSpaces)
+	}
+
+	baseCfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatBGRA8Unorm,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      64,
+		Height:     48,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+	}
+	if err := dev.ConfigureSurfaceColor(surf, baseCfg); err != nil {
+		t.Fatalf("initial SRGB ConfigureSurfaceColor failed: %v", err)
+	}
+	assertLayerColorSpace("initial SRGB", rt.cgColorSpaceSRGB)
+
+	// Switch SRGB -> DisplayP3 and confirm real CAMetalLayer.colorspace update.
+	p3Cfg := baseCfg
+	p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+	if err := dev.ConfigureSurfaceColor(surf, p3Cfg); err != nil {
+		t.Fatalf("DisplayP3 ConfigureSurfaceColor failed: %v", err)
+	}
+	assertLayerColorSpace("switched DisplayP3", rt.cgColorSpaceDisplayP3)
+
+	// Render a frame under DisplayP3 configuration.
+	if st := renderOneSurfaceFrame(t, dev, surf, webgpu.Color{Red: 1, Alpha: 1}, true); st != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("Present under DisplayP3 = %v, want Optimal", st)
+	}
+
+	// Switch back DisplayP3 -> SRGB.
+	if err := dev.ConfigureSurfaceColor(surf, baseCfg); err != nil {
+		t.Fatalf("restore SRGB ConfigureSurfaceColor failed: %v", err)
+	}
+	assertLayerColorSpace("restored SRGB", rt.cgColorSpaceSRGB)
+
+	// Simulated CGColorSpaceCreateWithName returning nil must reject without
+	// clearing existing kCGColorSpaceSRGB or poisoning the shared Device.
+	setSurfaceHooksForTest(t, &surfaceTestHooks{
+		createColorSpace: func(uintptr) uintptr { return 0 },
+	})
+	if err := dev.ConfigureSurfaceColor(surf, p3Cfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("nil CGColorSpace error = %v, want ErrSurfaceConfigRejected", err)
+	}
+	assertLayerColorSpace("after nil CGColorSpace rejection", rt.cgColorSpaceSRGB)
+	if dev.Fault() != nil || dev.DeviceLost() {
+		t.Fatalf("nil CGColorSpace poisoned shared device: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
+	}
+	testSurfaceHooks.Store(nil)
+
+	// Unsupported colorSpace enum (ExtendedLinearSRGB) must also reject cleanly without poisoning.
+	hdrCfg := baseCfg
+	hdrCfg.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	if err := dev.ConfigureSurfaceColor(surf, hdrCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("ExtendedLinearSRGB error = %v, want ErrSurfaceConfigRejected", err)
+	}
+	assertLayerColorSpace("after ExtendedLinearSRGB rejection", rt.cgColorSpaceSRGB)
+	if dev.Fault() != nil {
+		t.Fatalf("ExtendedLinearSRGB poisoned shared device: %v", dev.Fault())
+	}
+
+	// Direct ConfigureSurface with DisplayP3 still works cleanly after rejections.
+	dev.ConfigureSurface(surf, p3Cfg)
+	assertLayerColorSpace("direct ConfigureSurface DisplayP3", rt.cgColorSpaceDisplayP3)
+
+	// Closed device reports surface/device error rather than ErrSurfaceConfigRejected.
+	dev.Close()
+	if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err == nil || errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+		t.Fatalf("closed device ConfigureSurfaceColor = %v, want non-rejection error", err)
 	}
 }

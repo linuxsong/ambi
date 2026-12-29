@@ -183,7 +183,8 @@ func (t x11XDNDTransport) sendFinished(source uint64, accepted bool, op platform
 }
 
 func isX11ClipboardDataEmpty(d platform.ClipboardData) bool {
-	return d.Text == "" &&
+	return !d.HasText &&
+		d.Text == "" &&
 		d.HTML == "" &&
 		len(d.ImageBytes) == 0 &&
 		len(d.Files) == 0 &&
@@ -250,6 +251,7 @@ func (t x11XDNDTransport) readDroppedData(req xdndDropRequest, timestamp uint64)
 		case convTooLarge:
 			recordErr(platform.ErrDataTooLarge)
 		case convOK:
+			d.HasText = true
 			if len(data) > 0 {
 				if req.textTarget == xaString {
 					d.Text = latin1ToUTF8(data)

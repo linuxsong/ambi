@@ -135,6 +135,145 @@ func canReceiveFocus(t *treeStore, n *RenderNode) bool {
 	return canReceiveFocusUnblockedByModal(n) && !nodeBlockedByModalOverlay(t, n)
 }
 
+func isFullKeyboardAccessEnabled(t *treeStore) bool {
+	return t.app == nil || t.app.effectiveFullKeyboardAccess()
+}
+
+func isNodeSemanticallyEditable(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.editable
+}
+
+func isNodeFKAExempt(n *RenderNode) bool {
+	if n.kind == kindEditableText {
+		return true
+	}
+	switch exportSemanticRole(n) {
+	case RoleComboBox:
+		return isNodeSemanticallyEditable(n)
+	case RoleTextField, RoleSearchBox, RoleSpinButton,
+		RoleDateField, RoleTimeField, RoleDateRangeField, RoleWebView,
+		RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid,
+		RoleListItem, RoleRow, RoleOption, RoleTreeItem, RoleGridCell, RoleCell:
+		return true
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleSlider,
+		RoleLink, RoleColorWell, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio,
+		RoleTabList, RoleToolbar, RoleRadioGroup, RoleMenu, RoleMenuBar:
+		return false
+	default:
+	}
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		switch exportSemanticRole(cur) {
+		case RoleTabList, RoleToolbar, RoleRadioGroup, RoleMenu, RoleMenuBar:
+			return false
+		case RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func resolveTabStopForFKAWithLookup(t *treeStore, stopID NodeID, resolveRef func(*Ref) NodeID) NodeID {
+	n := t.arena.resolve(stopID)
+	if n == nil {
+		return 0
+	}
+	if isFullKeyboardAccessEnabled(t) || isNodeFKAExempt(n) {
+		return stopID
+	}
+	if owner := rovingTabOwner(n); owner != nil {
+		if fallback := rovingStopForFKAWithLookup(t, owner, resolveRef); fallback != nil {
+			return fallback.id
+		}
+	}
+	return 0
+}
+
+func resolveTabStopForFKA(t *treeStore, stopID NodeID) NodeID {
+	return resolveTabStopForFKAWithLookup(t, stopID, nil)
+}
+
+type effectiveTabStops struct {
+	stops       []NodeID
+	anchorIdx   int
+	anchorExact bool
+}
+
+func filterTabStopsForFKAWithAnchor(
+	t *treeStore,
+	stops []NodeID,
+	matchedIdx int,
+	insertIdx int,
+	resolveRef func(*Ref) NodeID,
+) effectiveTabStops {
+	if len(stops) == 0 {
+		return effectiveTabStops{stops: stops, anchorIdx: -1}
+	}
+	if isFullKeyboardAccessEnabled(t) {
+		if matchedIdx >= 0 {
+			return effectiveTabStops{stops: stops, anchorIdx: matchedIdx, anchorExact: true}
+		}
+		if insertIdx >= 0 {
+			return effectiveTabStops{stops: stops, anchorIdx: insertIdx, anchorExact: false}
+		}
+		return effectiveTabStops{stops: stops, anchorIdx: -1}
+	}
+	outLen := 0
+	anchorIdx := -1
+	anchorExact := false
+	for i, stopID := range stops {
+		if matchedIdx < 0 && i == insertIdx {
+			anchorIdx = outLen
+		}
+		resolved := resolveTabStopForFKAWithLookup(t, stopID, resolveRef)
+		if !resolved.Valid() {
+			if i == matchedIdx {
+				anchorIdx = outLen
+			}
+			continue
+		}
+		if i == matchedIdx {
+			anchorIdx = outLen
+			anchorExact = true
+		}
+		stops[outLen] = resolved
+		outLen++
+	}
+	if matchedIdx < 0 && insertIdx == len(stops) {
+		anchorIdx = outLen
+	}
+	return effectiveTabStops{
+		stops:       stops[:outLen],
+		anchorIdx:   anchorIdx,
+		anchorExact: anchorExact,
+	}
+}
+
+func collectEffectiveTabStopsForAnchor(
+	t *treeStore,
+	root *RenderNode,
+	anchorID NodeID,
+	dst []NodeID,
+	resolveRef func(*Ref) NodeID,
+) effectiveTabStops {
+	raw, matchedIdx, insertIdx := collectAllTabStopsWithCursorLookup(t, root, anchorID, dst, resolveRef)
+	return filterTabStopsForFKAWithAnchor(t, raw, matchedIdx, insertIdx, resolveRef)
+}
+
+func collectEffectiveTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
+	return collectEffectiveTabStopsForAnchor(t, root, 0, dst, resolveRef).stops
+}
+
+func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
+	return collectEffectiveTabStopsWithLookup(t, t.rootNode(), dst, nil)
+}
+
+func collectEffectiveOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
+	raw := collectOverlayOwnTabStops(t, ovNode, dst, resolveRef)
+	return filterTabStopsForFKAWithAnchor(t, raw, -1, -1, resolveRef).stops
+}
+
 type overlayTabPlanEntry struct {
 	ovID                   NodeID
 	ovNode                 *RenderNode
@@ -511,14 +650,14 @@ func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSna
 		focused := tree.arena.resolve(w.focus.nodeID)
 		dst.tabAnchor = w.focus.nodeID
 		if owner := rovingTabOwner(focused); owner != nil {
-			if stop := rovingStop(tree, owner); stop != nil {
+			if stop := effectiveRovingStopWithLookup(tree, owner, nil); stop != nil {
 				dst.tabAnchor = stop.id
 			}
 		}
-		var matchedIdx int
-		dst.tabOrder, matchedIdx, dst.tabAnchorInsertIdx = collectAllTabStopsWithCursor(tree, tree.rootNode(), dst.tabAnchor, dst.tabOrder[:0])
-		if matchedIdx >= 0 {
-			dst.tabAnchorInsertIdx = -1
+		eff := collectEffectiveTabStopsForAnchor(tree, tree.rootNode(), dst.tabAnchor, dst.tabOrder[:0], nil)
+		dst.tabOrder = eff.stops
+		if eff.anchorIdx >= 0 && !eff.anchorExact {
+			dst.tabAnchorInsertIdx = eff.anchorIdx
 		}
 		dst.rovingScopes = capturePreFrameRovingScopes(tree, focused, dst.rovingScopes[:0])
 		var ovBuf [maxActiveOverlays]NodeID
@@ -586,7 +725,7 @@ func recoverLostFocusFromSnapshot(tree *treeStore, root *RenderNode, snap *preFr
 		}
 	}
 	var curBuf [32]NodeID
-	curOrder := collectAllTabStopsWithLookup(tree, root, curBuf[:0], resolveRef)
+	curOrder := collectEffectiveTabStopsWithLookup(tree, root, curBuf[:0], resolveRef)
 	return recoverSequentialNeighborAt(snap.tabOrder, curOrder, snap.tabAnchor, snap.tabAnchorInsertIdx)
 }
 
@@ -596,7 +735,7 @@ func recoverLostFocusInOverlayFromSnapshot(tree *treeStore, snap *preFrameFocusS
 		return 0
 	}
 	var curBuf [32]NodeID
-	layerStops := collectOverlayOwnTabStops(tree, ovNode, curBuf[:0], resolveRef)
+	layerStops := collectEffectiveOverlayOwnTabStops(tree, ovNode, curBuf[:0], resolveRef)
 	if len(layerStops) > 0 {
 		return recoverSequentialNeighborAt(snap.tabOrder, layerStops, snap.tabAnchor, snap.tabAnchorInsertIdx)
 	}

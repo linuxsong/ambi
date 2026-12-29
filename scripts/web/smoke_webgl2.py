@@ -763,7 +763,8 @@ function setupScene(exec, mem, shaderCode, keys, draws = 300) {
   setU64Mem(syncArgOff + 16, 0x10);
   memDV.setUint32(syncArgOff + 24, 256, true);
   memDV.setUint32(syncArgOff + 28, 256, true);
-  if (exec.syncCall(3, syncArgOff, 32, syncOutOff, 64) < 0) throw new Error("ConfigureSurface failed");
+  memDV.setUint32(syncArgOff + 32, 0, true);
+  if (exec.syncCall(3, syncArgOff, 36, syncOutOff, 64) < 0) throw new Error("ConfigureSurface failed");
 
   cmd.reset();
   // Core resources: VBO(10), UBO(11), mask(12), r8(13), rgba(14), sampler(15), views(16,17,18), shader(20).

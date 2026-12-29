@@ -15,7 +15,7 @@ import (
 )
 
 type notifTestPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	caps         platform.NotificationCapabilities
 	onSend       func(ctx context.Context, spec platform.NotificationSpec, done func(error))
 	onDismiss    func(id string) error

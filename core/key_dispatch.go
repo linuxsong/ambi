@@ -410,30 +410,46 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
 	var buf [32]NodeID
-	stops, matchedIdx, insertIdx := collectAllTabStopsWithCursor(t, t.rootNode(), focusedID, buf[:0])
-	if len(stops) == 0 {
+	eff := collectEffectiveTabStopsForAnchor(t, t.rootNode(), focusedID, buf[:0], nil)
+	if len(eff.stops) == 0 {
 		return
 	}
-	var nextIdx int
-	switch {
-	case matchedIdx >= 0:
-		if reverse {
-			nextIdx = (matchedIdx - 1 + len(stops)) % len(stops)
-		} else {
-			nextIdx = (matchedIdx + 1) % len(stops)
-		}
-	case insertIdx >= 0:
-		if reverse {
-			nextIdx = (insertIdx - 1 + len(stops)) % len(stops)
-		} else {
-			nextIdx = insertIdx % len(stops)
-		}
-	default:
-		if reverse {
-			nextIdx = len(stops) - 1
+	w.requestFocusNode(pickNextTabStop(eff, reverse))
+}
+
+func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {
+	idx := indexOfNodeID(stops, focusedID)
+	if idx >= 0 {
+		return idx
+	}
+	owner := rovingTabOwner(t.arena.resolve(focusedID))
+	if owner == nil {
+		return -1
+	}
+	for pos, stopID := range stops {
+		if isSameLayerDescendantOrSelf(t.arena.resolve(stopID), owner) {
+			return pos
 		}
 	}
-	w.requestFocusNode(stops[nextIdx])
+	return -1
+}
+
+func pickNextTabStop(eff effectiveTabStops, reverse bool) NodeID {
+	count := len(eff.stops)
+	if eff.anchorIdx < 0 {
+		if reverse {
+			return eff.stops[count-1]
+		}
+		return eff.stops[0]
+	}
+	if reverse {
+		return eff.stops[(eff.anchorIdx-1+count)%count]
+	}
+	next := eff.anchorIdx
+	if eff.anchorExact {
+		next++
+	}
+	return eff.stops[next%count]
 }
 
 func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev KeyEvent) bool {

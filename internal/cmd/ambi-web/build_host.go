@@ -177,6 +177,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	return runServeContext(ctx, args, stdout, stderr)
 }
 
+// ServeOptions configures optional dev-only server bridges.
+type ServeOptions struct {
+	AgentEnabled bool
+	AgentSocket  string
+}
+
 func runServeContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ambi-web serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -184,6 +190,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	dir := fs.String("dir", "", "existing bundle directory to serve")
 	pkg := fs.String("pkg", "", "Go package to compile and serve directly")
 	title := fs.String("title", "ambi", "HTML document title when building from -pkg")
+	agentEnabled := fs.Bool("agent", false, "enable dev-only Agent SSE+POST relay (forbidden in prod mode)")
+	agentSocket := fs.String("agent-socket", "", "optional Unix socket path bridged to the dev Agent relay (requires -agent)")
 	bf := registerBuildFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -200,6 +208,14 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	mode, err := parseBundleMode(*bf.mode)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
+		return 2
+	}
+	if mode == ModeProd && (*agentEnabled || *agentSocket != "") {
+		_, _ = fmt.Fprintln(stderr, "ambi-web serve: -agent and -agent-socket are forbidden in -mode=prod")
+		return 2
+	}
+	if *agentSocket != "" && !*agentEnabled {
+		_, _ = fmt.Fprintln(stderr, "ambi-web serve: -agent-socket requires -agent")
 		return 2
 	}
 
@@ -220,7 +236,11 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		return 1
 	}
 
-	if err := serveBundleWithMode(ctx, *addr, files, mode, stdout); err != nil {
+	serveOpts := ServeOptions{
+		AgentEnabled: *agentEnabled,
+		AgentSocket:  *agentSocket,
+	}
+	if err := serveBundleWithOptions(ctx, *addr, files, mode, serveOpts, stdout); err != nil {
 		_, _ = fmt.Fprintf(stderr, "ambi-web serve: %v\n", err)
 		return 1
 	}
@@ -232,6 +252,39 @@ func serveBundle(ctx context.Context, addr string, files BundleFiles, stdout io.
 }
 
 func serveBundleWithMode(ctx context.Context, addr string, files BundleFiles, mode BundleMode, stdout io.Writer) error {
+	return serveBundleWithOptions(ctx, addr, files, mode, ServeOptions{}, stdout)
+}
+
+func serveBundleWithOptions(ctx context.Context, addr string, files BundleFiles, mode BundleMode, opts ServeOptions, stdout io.Writer) error {
+	if mode == ModeProd && (opts.AgentEnabled || opts.AgentSocket != "") {
+		return errors.New("ambi-web: -agent and -agent-socket are forbidden in prod mode")
+	}
+	if opts.AgentSocket != "" && !opts.AgentEnabled {
+		return errors.New("ambi-web: -agent-socket requires -agent")
+	}
+
+	var relay *agentRelay
+	var sockCleanup func()
+	var agentSocketPath string
+	if opts.AgentEnabled {
+		var err error
+		relay, err = newAgentRelay()
+		if err != nil {
+			return err
+		}
+		defer relay.Close()
+		if opts.AgentSocket != "" {
+			var agentLn net.Listener
+			agentLn, sockCleanup, err = listenAgentSocket(opts.AgentSocket)
+			if err != nil {
+				return err
+			}
+			defer sockCleanup()
+			agentSocketPath = agentLn.Addr().String()
+			relay.ServeSocket(ctx, agentLn)
+		}
+	}
+
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
@@ -239,7 +292,7 @@ func serveBundleWithMode(ctx context.Context, addr string, files BundleFiles, mo
 	defer func() { _ = ln.Close() }()
 
 	srv := &http.Server{
-		Handler:           NewHandlerWithMode(files, mode),
+		Handler:           newHandlerWithRelay(files, mode, relay),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -252,6 +305,12 @@ func serveBundleWithMode(ctx context.Context, addr string, files BundleFiles, mo
 		_ = srv.Close()
 		return err
 	}
+	if agentSocketPath != "" {
+		if _, err := io.WriteString(stdout, formatAgentSocketReadyLine(agentSocketPath)); err != nil {
+			_ = srv.Close()
+			return err
+		}
+	}
 
 	select {
 	case err := <-errCh:
@@ -260,6 +319,9 @@ func serveBundleWithMode(ctx context.Context, addr string, files BundleFiles, mo
 		}
 		return err
 	case <-ctx.Done():
+		if relay != nil {
+			relay.Close()
+		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)

@@ -158,6 +158,7 @@ func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 		entry.host.syncWebFocus()
 		entry.host.refreshSnapshot(entry.spec)
 	}
+	w.notifyUIAWebHostsChanged()
 }
 
 func webWindowFlags(visible bool) uintptr {

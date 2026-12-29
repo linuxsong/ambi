@@ -4,6 +4,7 @@ package win32
 
 import (
 	"log"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -503,13 +504,111 @@ func (b *uiaBridge) logicalClientSize() (float64, float64) {
 	return max(0, float64(b.w.width)/scale), max(0, float64(b.w.height)/scale)
 }
 
+func (b *uiaBridge) effectiveFocused() bool {
+	if b == nil || b.w == nil || b.w.closed {
+		return false
+	}
+	if b.w.webFocused != nil || b.w.webMenuFocus != menuWebFocusIdle {
+		return false
+	}
+	if b.w.ax != nil && b.w.ax.focusChanged {
+		return b.w.axFocused()
+	}
+	return b.focused
+}
+
+func webHostLiveVisibleForUIA(h *webHost) bool {
+	if h == nil || h.container == 0 || !h.session.isReady() || !h.placement.visible || h.placement.container.empty() {
+		return false
+	}
+	return call(procIsWindow, h.container) != 0 && call(procIsWindowVisible, h.container) != 0
+}
+
+func findWebHostByContainer(hosts map[string]*webHost, hwnd uintptr) *webHost {
+	if hwnd == 0 {
+		return nil
+	}
+	for _, h := range hosts {
+		if h != nil && h.container == hwnd {
+			return h
+		}
+	}
+	return nil
+}
+
+func (b *uiaBridge) collectUIAWebHosts() []uiaWebHostSnapshot {
+	if b == nil || b.w == nil || b.w.closed || len(b.w.webOrder) == 0 || len(b.w.webHosts) == 0 {
+		return nil
+	}
+	var out []uiaWebHostSnapshot
+	for _, hwnd := range b.w.webOrder {
+		h := findWebHostByContainer(b.w.webHosts, hwnd)
+		if !webHostLiveVisibleForUIA(h) {
+			continue
+		}
+		out = append(out, uiaWebHostSnapshot{
+			id:         h.spec.ID,
+			container:  h.container,
+			boundsPx:   h.placement.container,
+			holePx:     h.placement.hole,
+			holeRadius: h.placement.radius,
+			visible:    true,
+		})
+	}
+	return out
+}
+
+func (b *uiaBridge) liveWebHostIDSet() map[string]bool {
+	hosts := b.collectUIAWebHosts()
+	if len(hosts) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		if h.id != "" {
+			ids[h.id] = true
+		}
+	}
+	return ids
+}
+
+func (b *uiaBridge) activeRootSource() *platform.AXNode {
+	if b.tree.root == nil {
+		return nil
+	}
+	return b.tree.root.source
+}
+
+func (w *window) notifyUIAWebHostsChanged() {
+	if w == nil || w.closed || w.ax == nil {
+		return
+	}
+	b, ok := w.ax.adapter.(*uiaBridge)
+	if !ok || !b.Publishes() {
+		return
+	}
+	if w.ax.rootChanged || b.rootDirty {
+		w.scheduleAccessibilityFlush()
+		return
+	}
+	rootSrc := b.activeRootSource()
+	if !uiaTreeHasWebView(rootSrc) {
+		return
+	}
+	if !uiaWebViewNeedsResync(rootSrc, b.tree.nodes, b.liveWebHostIDSet()) {
+		return
+	}
+	b.setRootWithSeq(rootSrc, b.stagedSeq)
+	w.scheduleAccessibilityFlush()
+}
+
 func (b *uiaBridge) applyStagedRoot(promoteInvalidate, suppressEvents bool) {
 	root := b.stagedRoot
 	b.stagedRoot = nil
 	b.rootDirty = false
 	b.appliedSeq = b.stagedSeq
 	cw, ch := b.logicalClientSize()
-	retired, events := b.tree.apply(root, cw, ch, promoteInvalidate, suppressEvents)
+	retired, events := b.tree.applyWithWebHosts(root, cw, ch, b.liveWebHostIDSet(), promoteInvalidate, suppressEvents)
 	for _, rec := range retired {
 		b.retireNodeCOM(rec)
 	}
@@ -548,7 +647,7 @@ func (b *uiaBridge) Update() {
 	if b.state == uiaBridgeActive && !promoted && b.winState.dirty {
 		b.flushWindowStateEvents()
 	}
-	if b.state == uiaBridgeActive && b.focused {
+	if b.state == uiaBridgeActive && b.effectiveFocused() {
 		target := b.tree.focusTarget()
 		if target != nil && target.runtimeID != b.lastNotifiedFocusRID {
 			b.dropQueuedFocusEvents()
@@ -667,7 +766,7 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 			continue
 		}
 		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
-			if !b.focused || ev.sender != b.tree.focusTarget() {
+			if !b.effectiveFocused() || ev.sender != b.tree.focusTarget() {
 				continue
 			}
 		}
@@ -735,7 +834,7 @@ func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool
 		b.state = uiaBridgeActive
 		b.lockWindowStateBaseline()
 		b.applyStagedRoot(promoteInvalidate, !promoteInvalidate)
-		if b.focused {
+		if b.effectiveFocused() {
 			b.lastNotifiedFocusRID = b.tree.focusTarget().runtimeID
 		} else {
 			b.lastNotifiedFocusRID = -1
@@ -809,7 +908,7 @@ func (w *window) isIMETargetComposing(targetID string) bool {
 }
 
 func (b *uiaBridge) knownFocusedFieldID() string {
-	return b.knownFocusedFieldIDFor(b.focused)
+	return b.knownFocusedFieldIDFor(b.effectiveFocused())
 }
 
 func (b *uiaBridge) knownFocusedFieldIDFor(windowFocused bool) string {
@@ -885,10 +984,7 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 		}
 		liveMask = uiaComputePatternMask(liveSrc, ctx.isRoot, ctx.parentCtx)
 	}
-	windowFocused := b.focused
-	if w.ax.focusChanged {
-		windowFocused = w.axFocused()
-	}
+	windowFocused := b.effectiveFocused()
 	wantSlot, slotOK := uiaSlotForIntent(act.intent, act.fromRange)
 	if !slotOK || liveMask&(1<<wantSlot) == 0 {
 		return
@@ -973,7 +1069,7 @@ func (n *uiaBridgeNode) providerOptions() int32 {
 
 func (n *uiaBridgeNode) propertyValue(propID int32, out *uiaVariant) uint32 {
 	b := n.bridge
-	windowFocused := b.focused
+	windowFocused := b.effectiveFocused()
 	isFocusTarget := n.rec.key == b.tree.focusKey
 	forceOffscreen := b.w != nil && (b.w.hidden || b.w.minimized)
 	val := n.rec.props.lookup(propID, uiaProcessID, windowFocused, isFocusTarget, forceOffscreen)
@@ -1119,6 +1215,14 @@ func (n *uiaBridgeNode) elementProviderFromPoint(_ uintptr, x, y float64, out *u
 		*out = 0
 		return 0
 	}
+	fx := math.Floor(x) - float64(origin.x)
+	fy := math.Floor(y) - float64(origin.y)
+	if fx >= math.MinInt32 && fx <= math.MaxInt32 && fy >= math.MinInt32 && fy <= math.MaxInt32 {
+		if uiaAnyWebHostCoversPoint(b.collectUIAWebHosts(), int32(fx), int32(fy)) {
+			*out = 0
+			return 0
+		}
+	}
 	hit := b.tree.hitTest(cx, cy)
 	if hit == nil {
 		*out = 0
@@ -1132,7 +1236,7 @@ func (n *uiaBridgeNode) getFocus(out *uintptr) uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	if !b.focused {
+	if !b.effectiveFocused() {
 		*out = 0
 		return 0
 	}
@@ -1160,7 +1264,7 @@ func (n *uiaBridgeNode) fragmentSetFocus() uint32 {
 	if !ok {
 		return hrUIAElementNotAvailable
 	}
-	dispatch, noop, hr := uiaPlanSetFocus(&rec.pat, rec.key.id, b.focused, rec.key == b.tree.focusKey)
+	dispatch, noop, hr := uiaPlanSetFocus(&rec.pat, rec.key.id, b.effectiveFocused(), rec.key == b.tree.focusKey)
 	if hr != 0 || noop {
 		return hr
 	}
@@ -1448,10 +1552,7 @@ func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
 		p := w.p
 		if p != nil && !w.closed && !p.shuttingDown && !p.dead && !p.ffiTripped() &&
 			!w.inFrame && p.uiBusy == 0 && !p.axFlushing && w.h != nil {
-			windowFocused := b.focused
-			if w.ax != nil && w.ax.focusChanged {
-				windowFocused = w.axFocused()
-			}
+			windowFocused := b.effectiveFocused()
 			p.enterUI()
 			composing := axplan.TargetIsComposing(rec.key.id, w.h, b.knownFocusedFieldIDFor(windowFocused))
 			p.leaveUI()

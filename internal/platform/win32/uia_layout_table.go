@@ -260,3 +260,69 @@ func uiaPlanWindowWaitForInputIdle(ms int32, inFrame bool) (idle bool, hr uint32
 	}
 	return !inFrame, 0
 }
+
+// uiaWebHostSnapshot is a read-only point-in-time snapshot of a live, visible
+// WebView2 container HWND in window client physical pixels.
+type uiaWebHostSnapshot struct {
+	id         string
+	container  uintptr
+	boundsPx   rect
+	holePx     rect
+	holeRadius int32
+	visible    bool
+}
+
+// uiaPointInRoundedRect reports whether physical pixel (px, py) lies inside
+// half-open rect r with corner radius clamped like Win32 CreateRoundRectRgn.
+func uiaPointInRoundedRect(r rect, radius, px, py int32) bool {
+	if r.empty() || px < r.left || px >= r.right || py < r.top || py >= r.bottom {
+		return false
+	}
+	rad := min(radius, r.width()/2, r.height()/2)
+	if rad <= 0 {
+		return true
+	}
+	var cx, cy int32
+	switch {
+	case px < r.left+rad && py < r.top+rad:
+		cx, cy = r.left+rad, r.top+rad
+	case px >= r.right-rad && py < r.top+rad:
+		cx, cy = r.right-rad, r.top+rad
+	case px < r.left+rad && py >= r.bottom-rad:
+		cx, cy = r.left+rad, r.bottom-rad
+	case px >= r.right-rad && py >= r.bottom-rad:
+		cx, cy = r.right-rad, r.bottom-rad
+	default:
+		return true
+	}
+	dx := (float64(px) + 0.5) - float64(cx)
+	dy := (float64(py) + 0.5) - float64(cy)
+	rf := float64(rad)
+	return dx*dx+dy*dy <= rf*rf
+}
+
+// uiaPointCoveredByWebHost reports whether client physical pixel (px, py) hits
+// the opaque region of host (inside boundsPx and outside any rounded holePx).
+func uiaPointCoveredByWebHost(host uiaWebHostSnapshot, px, py int32) bool {
+	if !host.visible || host.boundsPx.empty() {
+		return false
+	}
+	if px < host.boundsPx.left || px >= host.boundsPx.right || py < host.boundsPx.top || py >= host.boundsPx.bottom {
+		return false
+	}
+	if !host.holePx.empty() && uiaPointInRoundedRect(host.holePx, host.holeRadius, px-host.boundsPx.left, py-host.boundsPx.top) {
+		return false
+	}
+	return true
+}
+
+// uiaAnyWebHostCoversPoint walks hosts in reverse Z-order (topmost first) and
+// reports whether any live host solidly covers client physical pixel (px, py).
+func uiaAnyWebHostCoversPoint(hosts []uiaWebHostSnapshot, px, py int32) bool {
+	for i := len(hosts) - 1; i >= 0; i-- {
+		if uiaPointCoveredByWebHost(hosts[i], px, py) {
+			return true
+		}
+	}
+	return false
+}

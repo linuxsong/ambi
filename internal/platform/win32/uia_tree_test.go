@@ -1062,3 +1062,141 @@ func TestUIAR1ClearSubtreeZeroClientClipAndMovedIntoNewParent(t *testing.T) {
 		}
 	}
 }
+
+func TestUIAWebViewRulesAndResync(t *testing.T) {
+	// W1: webview never expands semantic children and child IDs never collide
+	// with outer unique IDs.
+	// W2: matching liveWebHostIDs omits the node (retiring fallback Pane with ChildRemoved).
+	// W3: absent live host degrades to a leaf Pane.
+	makeRoot := func(wvFocused bool) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 600, H: 400, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "btn", Role: "button", Label: "OK", W: 80, H: 24, Checked: -1},
+				{
+					ID: "wv1", Role: "webview", Label: "Web1", W: 200, H: 150, Focused: wvFocused, Checked: -1,
+					Children: []*platform.AXNode{
+						{ID: "btn", Role: "button", Label: "Shadow", W: 40, H: 20, Checked: -1},
+					},
+				},
+				{ID: "after", Role: "button", Label: "After", W: 80, H: 24, Checked: -1},
+			},
+		}
+	}
+	root := makeRoot(true)
+	tree := newUIATree()
+	if !uiaTreeHasWebView(root) || uiaTreeHasWebView(nil) || uiaTreeHasWebView(&platform.AXNode{ID: "win", Role: "window"}) {
+		t.Fatal("uiaTreeHasWebView mismatch")
+	}
+
+	// Start with no live host: wv1 is a leaf Pane and outer "btn" remains unique.
+	tree.applyWithWebHosts(root, 600, 400, nil, false, true)
+	if wv := tree.nodes[uiaNodeKey{id: "wv1"}]; wv == nil || wv.props.controlType != uiaControlTypePane || len(wv.children) != 0 {
+		t.Fatalf("fallback webview leaf mismatch: %+v", wv)
+	}
+	if btn := tree.nodes[uiaNodeKey{id: "btn"}]; btn == nil || btn.props.name != "OK" {
+		t.Fatalf("webview child polluted outer unique ID btn: %+v", btn)
+	}
+	if uiaWebViewNeedsResync(root, tree.nodes, nil) {
+		t.Fatal("matching fallback state should not need resync")
+	}
+	if !uiaWebViewNeedsResync(root, tree.nodes, map[string]bool{"wv1": true}) {
+		t.Fatal("live host appearance should require resync")
+	}
+	if uiaWebViewNeedsResync(nil, tree.nodes, nil) {
+		t.Fatal("nil root should not need resync")
+	}
+
+	// Promote wv1 to liveVisible: omitted from tree, retired Pane emits ChildRemoved,
+	// siblings bridge cleanly, and focusKey does not stick to omitted wv1.
+	retired, evs := tree.applyWithWebHosts(root, 600, 400, map[string]bool{"wv1": true}, false, false)
+	if len(retired) != 1 || retired[0].key.id != "wv1" {
+		t.Fatalf("retired = %+v, want [wv1]", retired)
+	}
+	if tree.nodes[uiaNodeKey{id: "wv1"}] != nil {
+		t.Fatal("omitted webview lingered in tree.nodes")
+	}
+	if tree.focusKey != uiaRootKey {
+		t.Fatalf("omitted focused webview kept focusKey=%+v, want root", tree.focusKey)
+	}
+	btnRec := tree.nodes[uiaNodeKey{id: "btn"}]
+	afterRec := tree.nodes[uiaNodeKey{id: "after"}]
+	if tree.navigate(btnRec, uiaNavNextSibling) != afterRec || tree.navigate(afterRec, uiaNavPreviousSibling) != btnRec {
+		t.Fatal("siblings did not close around omitted webview")
+	}
+	var sawRemoved bool
+	for _, ev := range evs {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildRemoved && ev.removedRID == retired[0].runtimeID {
+			sawRemoved = true
+		}
+	}
+	if !sawRemoved {
+		t.Fatalf("missing ChildRemoved for omitted webview: %+v", evs)
+	}
+	if uiaWebViewNeedsResync(root, tree.nodes, map[string]bool{"wv1": true}) {
+		t.Fatal("matching live state should not need resync")
+	}
+	if !uiaWebViewNeedsResync(root, tree.nodes, nil) {
+		t.Fatal("disappearing live host should require resync back to Pane")
+	}
+
+	// Fall back again: wv1 returns as a leaf Pane and emits ChildAdded.
+	_, evs = tree.applyWithWebHosts(root, 600, 400, nil, false, false)
+	if wv := tree.nodes[uiaNodeKey{id: "wv1"}]; wv == nil || wv.props.controlType != uiaControlTypePane || len(wv.children) != 0 {
+		t.Fatalf("restored fallback webview mismatch: %+v", wv)
+	}
+	var sawAdded bool
+	for _, ev := range evs {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildAdded && ev.sender.key.id == "wv1" {
+			sawAdded = true
+		}
+	}
+	if !sawAdded {
+		t.Fatalf("missing ChildAdded when restoring fallback webview: %+v", evs)
+	}
+
+	// Duplicate-ID anonymous webviews and empty-ID webview.
+	dupRoot := &platform.AXNode{
+		ID: "win", Role: "window", W: 600, H: 400, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dup", Role: "webview", W: 100, H: 100, Checked: -1},
+			{ID: "dup", Role: "webview", W: 100, H: 100, Checked: -1},
+			{ID: "", Role: "webview", W: 50, H: 50, Checked: -1},
+		},
+	}
+	dupTree := newUIATree()
+	dupTree.applyWithWebHosts(dupRoot, 600, 400, nil, false, true)
+	if len(dupTree.root.children) != 3 {
+		t.Fatalf("dup/anon fallback children = %d, want 3", len(dupTree.root.children))
+	}
+	if uiaWebViewNeedsResync(dupRoot, dupTree.nodes, nil) {
+		t.Fatal("matching dup/anon fallback should not need resync")
+	}
+	if !uiaWebViewNeedsResync(dupRoot, dupTree.nodes, map[string]bool{"dup": true}) {
+		t.Fatal("dup live host should require resync")
+	}
+	dupRetired, dupEvs := dupTree.applyWithWebHosts(dupRoot, 600, 400, map[string]bool{"dup": true}, false, false)
+	// anonShape change retires both omitted dup nodes and replaces the surviving
+	// anonymous empty-ID webview record, leaving 1 live child Pane.
+	if len(dupRetired) != 3 || len(dupTree.root.children) != 1 || dupTree.root.children[0].props.controlType != uiaControlTypePane {
+		t.Fatalf("dup omitted: retired=%d children=%d, want (3,1 Pane)", len(dupRetired), len(dupTree.root.children))
+	}
+	var sawInvalidated bool
+	for _, ev := range dupEvs {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildrenInvalidated && ev.sender == dupTree.root {
+			sawInvalidated = true
+		}
+	}
+	if !sawInvalidated {
+		t.Fatalf("missing ChildrenInvalidated after dup anon webview omission: %+v", dupEvs)
+	}
+	if uiaWebViewNeedsResync(dupRoot, dupTree.nodes, map[string]bool{"dup": true}) {
+		t.Fatal("matching dup live state should not need resync")
+	}
+	if !uiaWebViewNeedsResync(dupRoot, dupTree.nodes, nil) {
+		t.Fatal("dup fallback return should require resync")
+	}
+	if uiaWebViewNodeMismatch(&platform.AXNode{ID: "", Role: "webview"}, dupTree.nodes, nil, nil) {
+		t.Fatal("empty-ID webview should never trigger mismatch")
+	}
+}

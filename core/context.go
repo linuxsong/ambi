@@ -933,8 +933,12 @@ func (a *App) invokePostHook() {
 	defer func() {
 		a.inPostHook = false
 		if !completed {
+			orig := recover()
 			a.postScheduled = false
-			a.wakeWindowsWithPendingSideEffectsSafe()
+			wakePanic := a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
+			if merged := mergePanic(orig, wakePanic); merged != nil {
+				panic(merged)
+			}
 		}
 	}()
 	a.postHook()

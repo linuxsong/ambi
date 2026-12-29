@@ -788,9 +788,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))
 		}
 	}
-	firstPanic = mergePanic(firstPanic, callRecover(func() {
-		a.clipboard.closeAll(a)
-	}))
+	firstPanic = mergePanic(firstPanic, a.clipboard.closeAll(a))
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any

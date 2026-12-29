@@ -614,7 +614,7 @@ func (a *App) closeSystemEnvOnClose() {
 	plat := a.plat
 	env.attachEpoch++
 	watchMask := env.installedServices & attachSvcAllWatchers
-	env.installedServices = 0
+	env.installedServices &^= attachSvcAllWatchers
 	env.pendingRebind = false
 	env.pendingRebindPlat = nil
 	env.onSysPrefs = nil

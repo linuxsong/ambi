@@ -1169,9 +1169,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			},
 		}
 		appCloseClip.attachPlatform(pCloseClip)
-		if pCloseClip.lastAsyncNonNil || pCloseClip.detachAsync < 1 || pCloseClip.identityCalls != 0 || pCloseClip.actCalls != 0 || pCloseClip.watchPrefsCalls != 0 {
-			t.Fatalf("closeApp inside SetClipboardWriteHandler leaked/continued: lastNonNil=%v detach=%d id=%d act=%d prefs=%d",
-				pCloseClip.lastAsyncNonNil, pCloseClip.detachAsync, pCloseClip.identityCalls, pCloseClip.actCalls, pCloseClip.watchPrefsCalls)
+		if pCloseClip.lastAsyncNonNil || pCloseClip.detachAsync != 2 || pCloseClip.detachAct != 0 || pCloseClip.identityCalls != 0 || pCloseClip.actCalls != 0 || pCloseClip.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetClipboardWriteHandler leaked/continued: lastNonNil=%v detachAsync=%d detachAct=%d id=%d act=%d prefs=%d",
+				pCloseClip.lastAsyncNonNil, pCloseClip.detachAsync, pCloseClip.detachAct, pCloseClip.identityCalls, pCloseClip.actCalls, pCloseClip.watchPrefsCalls)
 		}
 
 		// (a2) Reentrant attachPlatform(p2) inside SetClipboardWriteHandler aborts before clipboard watcher/identity/activation.
@@ -1199,9 +1199,9 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			},
 		}
 		appCloseID.attachPlatform(pCloseID)
-		if pCloseID.identityCalls != 1 || pCloseID.actCalls != 0 || pCloseID.watchPrefsCalls != 0 {
-			t.Fatalf("closeApp inside SetIdentity did not skip SetActivationHandler: id=%d act=%d prefs=%d",
-				pCloseID.identityCalls, pCloseID.actCalls, pCloseID.watchPrefsCalls)
+		if pCloseID.identityCalls != 1 || pCloseID.actCalls != 0 || pCloseID.detachAct != 0 || pCloseID.detachAsync != 1 || pCloseID.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetIdentity did not guard uninstalled ActivationPlatform: id=%d act=%d detachAct=%d detachAsync=%d prefs=%d",
+				pCloseID.identityCalls, pCloseID.actCalls, pCloseID.detachAct, pCloseID.detachAsync, pCloseID.watchPrefsCalls)
 		}
 
 		// (b) Reentrant closeApp inside SetActivationHandler immediately detaches nil and skips system watchers.
@@ -1213,9 +1213,45 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 			},
 		}
 		appCloseAct.attachPlatform(pCloseAct)
-		if pCloseAct.lastActNonNil || pCloseAct.detachAct < 1 || pCloseAct.watchPrefsCalls != 0 {
-			t.Fatalf("closeApp inside SetActivationHandler leaked handler or continued: lastNonNil=%v detach=%d prefs=%d",
-				pCloseAct.lastActNonNil, pCloseAct.detachAct, pCloseAct.watchPrefsCalls)
+		if pCloseAct.lastActNonNil || pCloseAct.detachAct != 2 || pCloseAct.detachAsync != 1 || pCloseAct.watchPrefsCalls != 0 {
+			t.Fatalf("closeApp inside SetActivationHandler detach mismatch: lastNonNil=%v detachAct=%d detachAsync=%d prefs=%d",
+				pCloseAct.lastActNonNil, pCloseAct.detachAct, pCloseAct.detachAsync, pCloseAct.watchPrefsCalls)
+		}
+
+		// (b2) P1-2: closeApp when WatchClipboard(nil) panics must still detach SetClipboardWriteHandler(nil) and merge panics.
+		appClipCloseBoom := NewApp()
+		unsubClipClose := appClipCloseBoom.OnClipboardChange(func(DataFormat) {})
+		defer unsubClipClose()
+		pClipCloseBoom := &sysEnvFullDetachPlatform{
+			panicOnClip: "close-watch-clip-boom",
+		}
+		appClipCloseBoom.attachPlatform(pClipCloseBoom)
+		pvClipClose := expectPanic(t, "closeApp WatchClipboard(nil) panic still detaches AsyncClipboard", func() {
+			appClipCloseBoom.closeApp()
+		})
+		if pvClipClose != "close-watch-clip-boom" {
+			t.Fatalf("closeApp panic = %v, want close-watch-clip-boom", pvClipClose)
+		}
+		if pClipCloseBoom.detachClip != 1 || pClipCloseBoom.detachAsync != 1 || pClipCloseBoom.lastAsyncNonNil || pClipCloseBoom.detachAct != 1 {
+			t.Fatalf("closeApp WatchClipboard panic leaked AsyncClipboard/Activation: clip=%d async=%d asyncNonNil=%v act=%d",
+				pClipCloseBoom.detachClip, pClipCloseBoom.detachAsync, pClipCloseBoom.lastAsyncNonNil, pClipCloseBoom.detachAct)
+		}
+
+		// Symmetric uncatchable upgrade: WatchClipboard(nil) catchable panic + SetClipboardWriteHandler(nil) uncatchable panic.
+		appClipUnc := NewApp()
+		unsubClipUnc := appClipUnc.OnClipboardChange(func(DataFormat) {})
+		defer unsubClipUnc()
+		errAsyncUnc := lifecyclePhaseError{op: "close-async-clip-uncatchable", phase: "test"}
+		pClipUnc := &sysEnvFullDetachPlatform{
+			panicOnClip:  "close-watch-clip-catchable",
+			panicOnAsync: errAsyncUnc,
+		}
+		appClipUnc.attachPlatform(pClipUnc)
+		pvClipUnc := expectPanic(t, "closeApp WatchClipboard catchable + AsyncClipboard uncatchable", func() {
+			appClipUnc.closeApp()
+		})
+		if pvClipUnc != errAsyncUnc || pClipUnc.detachClip != 1 || pClipUnc.detachAsync != 1 {
+			t.Fatalf("closeApp clipboard panic merge mismatch: pv=%#v clip=%d async=%d", pvClipUnc, pClipUnc.detachClip, pClipUnc.detachAsync)
 		}
 
 		// (c) Reentrant attachPlatform(p2) and closeApp() inside StartupTextScaleFactor / SystemPreferences / SystemLocale.
@@ -2294,7 +2330,8 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 			t.Fatalf("finishSystemOutboxOnUnwindCollectPanic panic = %#v, want %#v", pvFin, errFinCur)
 		}
 
-		// (h) P1-1: wakeOtherWindowsWithPendingSideEffectsCollectUncatchable breaks if first cursor.dirty wake closes App.
+		// (h) P1-1 & P2-1: wakeOtherWindowsWithPendingSideEffectsCollectUncatchable stops when first cursor.dirty wake
+		// closes App AND never wakes sibling windows during appClosing.
 		appCurClose := NewApp()
 		hcCC1 := newTestHeadless(t, corebridge.HeadlessConfig{
 			App:    appCurClose,
@@ -2312,22 +2349,69 @@ func TestSystemOutboxCoalesce32CapUnwindAndConstSources(t *testing.T) {
 		defer hcCC2.Close()
 		hcCC1.Frame()
 		hcCC2.Frame()
-		cc2WakesAfterClose := 0
-		closedApp := false
-		hcCC1.win.setOnNeedsFrame(func() {
-			appCurClose.closeApp()
-			closedApp = true
-		})
-		hcCC2.win.setOnNeedsFrame(func() {
-			if closedApp {
-				cc2WakesAfterClose++
-			}
-		})
+		cc2Wakes := 0
+		hcCC1.win.setOnNeedsFrame(func() { appCurClose.closeApp() })
+		hcCC2.win.setOnNeedsFrame(func() { cc2Wakes++ })
 		hcCC1.win.cursor.dirty = true
 		hcCC2.win.cursor.dirty = true
-		if got := appCurClose.wakeWindowsWithPendingSideEffectsCollectUncatchable(); got != nil || !closedApp || cc2WakesAfterClose != 0 {
-			t.Fatalf("cursor wake did not stop after closeApp: got=%v closedApp=%v cc2WakesAfterClose=%d",
-				got, closedApp, cc2WakesAfterClose)
+		if got := appCurClose.wakeWindowsWithPendingSideEffectsCollectUncatchable(); got != nil || cc2Wakes != 0 {
+			t.Fatalf("cursor wake did not stop during/after closeApp: got=%v cc2Wakes=%d", got, cc2Wakes)
+		}
+
+		// Explicit deferred appClosing state: wakeWindowsWithPendingSideEffectsCollectUncatchable returns nil with 0 wakes.
+		appClosingCur := NewApp()
+		hcClC := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    appClosingCur,
+			Width:  100,
+			Height: 60,
+			Root:   Div().Style(NewStyle().Width(100).Height(60).Build()),
+		})
+		hcClC.Frame()
+		closingWakes := 0
+		hcClC.win.setOnNeedsFrame(func() { closingWakes++ })
+		hcClC.win.cursor.dirty = true
+		appClosingCur.closeBarrier.finalizingWinDepth = 1
+		appClosingCur.closeApp()
+		if got := appClosingCur.wakeWindowsWithPendingSideEffectsCollectUncatchable(); got != nil || closingWakes != 0 {
+			t.Fatalf("appClosing woke sibling window unexpectedly: got=%v wakes=%d", got, closingWakes)
+		}
+		appClosingCur.closeBarrier.finalizingWinDepth = 0
+		_ = appClosingCur.drainPendingCloseAppAfterFinalize()
+
+		// (j) P1-1: invokePostHook catchable panic + cursor.dirty window uncatchable panic upgrades via mergePanic
+		// (both normal schedulePost(false) and unwinding schedulePost(true)), and preserves uncatchable postHook orig.
+		errInvokeWake := lifecyclePhaseError{op: "invoke-posthook-wake-uncatchable", phase: "test"}
+		errInvokeOrig := lifecyclePhaseError{op: "invoke-posthook-orig-uncatchable", phase: "test"}
+		for _, tc := range []struct {
+			name      string
+			unwinding bool
+			hookPanic any
+			wantPanic any
+		}{
+			{"normal_catchable_upgraded", false, "posthook-catchable", errInvokeWake},
+			{"unwind_catchable_upgraded", true, "posthook-unwind-catchable", errInvokeWake},
+			{"normal_uncatchable_preserved", false, errInvokeOrig, errInvokeOrig},
+		} {
+			appInv := NewApp()
+			hcInv := newTestHeadless(t, corebridge.HeadlessConfig{
+				App:    appInv,
+				Width:  100,
+				Height: 60,
+				Root:   Div().Style(NewStyle().Width(100).Height(60).Build()),
+			})
+			hcInv.Frame()
+			hcInv.win.cursor.dirty = true
+			hcInv.win.setOnNeedsFrame(func() { panic(errInvokeWake) })
+			appInv.postHook = func() { panic(tc.hookPanic) }
+			pvInv := expectPanic(t, tc.name, func() {
+				appInv.schedulePost(tc.unwinding)
+			})
+			if pvInv != tc.wantPanic {
+				t.Fatalf("%s: panic = %#v, want %#v", tc.name, pvInv, tc.wantPanic)
+			}
+			appInv.postHook = nil
+			hcInv.Close()
+			appInv.closeApp()
 		}
 
 		// (i) P1-1: drainSystemOutboxes postHook throws uncatchable lifecyclePhaseError ->

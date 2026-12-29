@@ -692,12 +692,12 @@ func (a *App) wakeWindowsWithPendingSideEffectsCollectUncatchable() any {
 }
 
 func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Window) any {
-	if a == nil || !a.isAlive() {
+	if a == nil || !a.canAcceptWindow() {
 		return nil
 	}
 	var uncatchable any
 	for _, win := range slices.Clone(a.windows) {
-		if !a.isAlive() {
+		if !a.canAcceptWindow() {
 			break
 		}
 		if win == nil || win == skip || win.closed || !win.hasPendingWindowSideEffects() {

@@ -112,14 +112,15 @@ func constSystemPreferenceSources(app *App) SystemPreferenceSources {
 }
 
 type appSystemEnv struct {
-	sysPrefs         SystemPreferences
-	sysMotionMode    platform.MotionMode
-	startupTextScale float32
-	motionPref       overrideMode
-	fkaPref          overrideMode
-	textScaleMin     float32
-	textScaleMax     float32
-	customTheme      bool
+	sysPrefs            SystemPreferences
+	sysMotionMode       platform.MotionMode
+	sysForcedMotionMode platform.MotionMode
+	startupTextScale    float32
+	motionPref          overrideMode
+	fkaPref             overrideMode
+	textScaleMin        float32
+	textScaleMax        float32
+	customTheme         bool
 
 	prefSources appPrefSources
 
@@ -342,6 +343,7 @@ func (a *App) clearPlatformBindingState(s *appSystemEnv) {
 	s.installedServices = 0
 	s.attachEpoch++
 	s.startupTextScale = defaultTextScale
+	s.sysForcedMotionMode = 0
 	a.actBindGen.Add(1)
 	a.clipboard.clearLast()
 	a.clipboard.watcherAttached = false
@@ -574,6 +576,10 @@ func (a *App) attachPlatformOnce(
 	if a.isAttachAborted(s, p) {
 		return
 	}
+	nextForcedMode := readPlatformForcedMotionMode(p)
+	if a.isAttachAborted(s, p) {
+		return
+	}
 	nextLocale := readPlatformLocale(p)
 	if a.isAttachAborted(s, p) {
 		return
@@ -588,13 +594,14 @@ func (a *App) attachPlatformOnce(
 	s.startupTextScale = nextBaseline
 	s.sysPrefs = nextPrefs
 	s.sysMotionMode = nextMotionMode
+	s.sysForcedMotionMode = nextForcedMode
 	s.prefsSeeded = true
 	s.sysLocale = normalizeLocale(nextLocale)
 	s.localeSeeded = true
 
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(s)
-		a.applyMotionMode(a.desiredMotionModeFromEnv(s), false)
+		a.applyMotionMode(desiredMotionModeFromEnv(s), false)
 		if !s.customTheme {
 			a.syncDefaultThemeInBatch(nextPrefs)
 		}

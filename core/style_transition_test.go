@@ -5628,12 +5628,22 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 
 type motionOverridePlatform struct {
 	sysEnvRichPlatform
-	forcedMode platform.MotionMode
+	forcedMode       platform.MotionMode
+	forcedProbeCalls int
+	onForcedMotion   func()
 }
 
 func (p *motionOverridePlatform) MotionMode(forceReduction bool) platform.MotionMode {
 	if forceReduction {
-		return p.forcedMode
+		p.mu.Lock()
+		p.forcedProbeCalls++
+		hook := p.onForcedMotion
+		mode := p.forcedMode
+		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		return mode
 	}
 	p.mu.Lock()
 	mode := p.snap.MotionMode
@@ -5928,5 +5938,259 @@ func TestExternalDropUnder25DEffectAndScrollHitAndLocalPosition(t *testing.T) {
 	assertVerifyClean(t, hc)
 	if !approxFloat32(dropNode.cold.dynStyle.resolved.bg.B, 0.9, 0.02) {
 		t.Fatalf("expected background restored to blue after drop leave, got %+v", dropNode.cold.dynStyle.resolved.bg)
+	}
+}
+
+func TestAttachPlatformForcedMotionModeTxIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("panic_in_forced_motion_probe_rolls_back_attach", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.SetReducedMotionOverride(true)
+
+		p := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+			onForcedMotion: func() {
+				panic("forced-motion-probe-boom")
+			},
+		}
+		p.snap = platform.SystemPreferencesSnapshot{
+			Dark:       true,
+			MotionMode: platform.MotionInstant,
+			TextScale:  1.5,
+		}
+
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r == "forced-motion-probe-boom" {
+					panicked = true
+				} else if r != nil {
+					panic(r)
+				}
+			}()
+			app.attachPlatform(p)
+		}()
+		if !panicked {
+			t.Fatal("expected attachPlatform to propagate panic from MotionMode(true)")
+		}
+		if app.plat != nil {
+			t.Fatal("failed attach must roll back app.plat to nil")
+		}
+		if p.detachPrefs != 1 || p.detachLoc != 1 {
+			t.Fatalf("failed attach must detach watchers cleanly: detachPrefs=%d detachLoc=%d", p.detachPrefs, p.detachLoc)
+		}
+		if sp := app.SystemPreferences(); sp.Appearance != AppearanceLight || sp.TextScale != defaultTextScale {
+			t.Fatalf("failed attach must not commit partial prefs: %+v", sp)
+		}
+		env := app.sysEnv.Load()
+		if env == nil || env.sysForcedMotionMode != 0 {
+			t.Fatalf("failed attach must keep sysForcedMotionMode=0, got %+v", env)
+		}
+		if !app.ReducedMotion() || app.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("failed attach must preserve prior override state without tearing: rm=%v mode=%v",
+				app.ReducedMotion(), app.motion.mode)
+		}
+	})
+
+	t.Run("reentrant_attachPlatform_in_forced_motion_probe_aborts_p1_and_commits_p2", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.SetReducedMotionOverride(true)
+
+		p2 := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+		}
+		p2.snap = platform.SystemPreferencesSnapshot{
+			Dark:       false,
+			MotionMode: platform.MotionFull,
+		}
+
+		p1 := &motionOverridePlatform{
+			forcedMode: platform.MotionWithoutMovement,
+		}
+		p1.snap = platform.SystemPreferencesSnapshot{
+			Dark:       true,
+			MotionMode: platform.MotionWithoutMovement,
+		}
+		p1.onForcedMotion = func() {
+			p1.onForcedMotion = nil
+			app.attachPlatform(p2)
+		}
+
+		app.attachPlatform(p1)
+		if app.plat != p2 {
+			t.Fatalf("expected reentrant p2 attached, got %T", app.plat)
+		}
+		if p1.detachPrefs != 1 || p1.detachLoc != 1 || p2.detachPrefs != 0 {
+			t.Fatalf("watcher detach mismatch: p1=(%d,%d) p2=%d", p1.detachPrefs, p1.detachLoc, p2.detachPrefs)
+		}
+		if sp := app.SystemPreferences(); sp.Appearance != AppearanceLight || sp.ReducedMotion {
+			t.Fatalf("p1 prefs leaked across reentrant attach to p2: %+v", sp)
+		}
+		if app.motion.mode != platform.MotionInstant || app.sysEnv.Load().sysForcedMotionMode != platform.MotionInstant {
+			t.Fatalf("p2 forced motion mode not committed: mode=%v cached=%v",
+				app.motion.mode, app.sysEnv.Load().sysForcedMotionMode)
+		}
+
+		// Detaching platform clears sysForcedMotionMode so subsequent overrides fall back cleanly.
+		app.attachPlatform(nil)
+		if app.sysEnv.Load().sysForcedMotionMode != 0 {
+			t.Fatalf("attachPlatform(nil) must clear sysForcedMotionMode, got %v", app.sysEnv.Load().sysForcedMotionMode)
+		}
+		app.SetReducedMotionOverride(false)
+		app.SetReducedMotionOverride(true)
+		if app.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("detached SetReducedMotionOverride(true) = %v, want MotionWithoutMovement", app.motion.mode)
+		}
+	})
+
+	t.Run("reentrant_closeApp_in_forced_motion_probe_rolls_back_cleanly", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		app.SetReducedMotionOverride(true)
+
+		p := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+			onForcedMotion: func() {
+				app.closeApp()
+			},
+		}
+		p.snap = platform.SystemPreferencesSnapshot{
+			Dark:       true,
+			MotionMode: platform.MotionInstant,
+		}
+
+		app.attachPlatform(p)
+		if app.isAlive() || app.plat != nil {
+			t.Fatalf("reentrant closeApp must leave app dead and plat nil: alive=%v plat=%v", app.isAlive(), app.plat)
+		}
+		if p.detachPrefs != 1 || p.detachLoc != 1 {
+			t.Fatalf("reentrant closeApp must detach watchers: detachPrefs=%d detachLoc=%d", p.detachPrefs, p.detachLoc)
+		}
+		if sp := app.storedSystemPreferences(); sp.Appearance != AppearanceLight {
+			t.Fatalf("reentrant closeApp must not commit p prefs: %+v", sp)
+		}
+	})
+
+	t.Run("onPlatformPreferencesChanged_stale_token_during_forced_motion_probe_discards_update", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		p1 := &motionOverridePlatform{
+			forcedMode: platform.MotionWithoutMovement,
+		}
+		p1.snap = platform.SystemPreferencesSnapshot{
+			Dark:       false,
+			MotionMode: platform.MotionFull,
+		}
+		p2 := &motionOverridePlatform{
+			forcedMode: platform.MotionWithoutMovement,
+		}
+		p2.snap = platform.SystemPreferencesSnapshot{
+			Dark:       false,
+			MotionMode: platform.MotionFull,
+		}
+
+		app.attachPlatform(p1)
+		app.SetReducedMotionOverride(true)
+
+		p1.mu.Lock()
+		p1.snap.Dark = true
+		p1.snap.MotionMode = platform.MotionInstant
+		p1.forcedMode = platform.MotionInstant
+		p1.onForcedMotion = func() {
+			p1.mu.Lock()
+			p1.onForcedMotion = nil
+			p1.mu.Unlock()
+			app.attachPlatform(p2)
+		}
+		p1.mu.Unlock()
+
+		p1.firePrefsWatcher()
+		app.drainPost()
+
+		if app.plat != p2 {
+			t.Fatalf("expected p2 active after rebind during prefs callback, got %T", app.plat)
+		}
+		if sp := app.SystemPreferences(); sp.Appearance != AppearanceLight || sp.ReducedMotion {
+			t.Fatalf("stale p1 preference update was not discarded: %+v", sp)
+		}
+		if app.motion.mode != platform.MotionWithoutMovement {
+			t.Fatalf("stale p1 forcedMotionMode leaked into app.motion.mode: got %v", app.motion.mode)
+		}
+	})
+
+	t.Run("SetReducedMotionOverride_makes_zero_platform_outbound_calls", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		p := &motionOverridePlatform{
+			forcedMode: platform.MotionInstant,
+		}
+		p.snap = platform.SystemPreferencesSnapshot{MotionMode: platform.MotionFull}
+		app.attachPlatform(p)
+
+		p.mu.Lock()
+		before := p.forcedProbeCalls
+		p.mu.Unlock()
+
+		app.SetReducedMotionOverride(true)
+		if app.motion.mode != platform.MotionInstant {
+			t.Fatalf("cached forced mode not applied: got %v, want MotionInstant", app.motion.mode)
+		}
+		app.SetReducedMotionOverride(false)
+		app.ClearReducedMotionOverride()
+		app.SetReducedMotionOverride(true)
+
+		p.mu.Lock()
+		after := p.forcedProbeCalls
+		p.mu.Unlock()
+		if after != before {
+			t.Fatalf("SetReducedMotionOverride/Clear made %d outbound platform MotionMode(true) calls, want 0", after-before)
+		}
+	})
+}
+
+func TestSnapshotToPreferencesOutOfRangeMotionModeNormalized(t *testing.T) {
+	t.Parallel()
+
+	if got := readPlatformForcedMotionMode(nil); got != 0 {
+		t.Fatalf("readPlatformForcedMotionMode(nil) = %v, want 0", got)
+	}
+	if got := desiredMotionModeFromEnv(nil); got != platform.MotionFull {
+		t.Fatalf("desiredMotionModeFromEnv(nil) = %v, want MotionFull", got)
+	}
+
+	snap := platform.SystemPreferencesSnapshot{
+		MotionMode: platform.MotionMode(99),
+	}
+	if prefs := snapshotToPreferences(snap); prefs.ReducedMotion {
+		t.Fatalf("snapshotToPreferences(MotionMode(99)).ReducedMotion = true, want false")
+	}
+
+	app := NewApp()
+	defer app.closeApp()
+	p := &motionOverridePlatform{
+		forcedMode: platform.MotionInstant,
+	}
+	p.snap = snap
+	app.attachPlatform(p)
+
+	if app.ReducedMotion() || app.SystemPreferences().ReducedMotion || app.motion.mode != platform.MotionFull {
+		t.Fatalf("out-of-range MotionMode(99) mismatch: effRM=%v rawRM=%v motionMode=%v",
+			app.ReducedMotion(), app.SystemPreferences().ReducedMotion, app.motion.mode)
+	}
+
+	// Headless applySystemPreferences must preserve cached platform sysForcedMotionMode.
+	app.applySystemPreferences(SystemPreferences{ReducedMotion: true}, false)
+	if app.sysEnv.Load().sysForcedMotionMode != platform.MotionInstant {
+		t.Fatalf("headless applySystemPreferences overwrote sysForcedMotionMode: got %v, want MotionInstant",
+			app.sysEnv.Load().sysForcedMotionMode)
 	}
 }

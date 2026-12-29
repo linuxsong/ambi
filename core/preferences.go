@@ -155,7 +155,7 @@ func snapshotToPreferences(snap platform.SystemPreferencesSnapshot) SystemPrefer
 		Appearance:          appearance,
 		AccentColor:         accent,
 		HasAccentColor:      snap.HasAccent,
-		ReducedMotion:       snap.MotionMode != platform.MotionFull,
+		ReducedMotion:       normalizeMotionMode(snap.MotionMode) != platform.MotionFull,
 		ReducedTransparency: snap.ReducedTransparency,
 		HighContrast:        snap.HighContrast,
 		ForcedColors:        snap.ForcedColors,
@@ -194,6 +194,16 @@ func readPlatformPreferencesAndMotion(plat platform.Platform) (SystemPreferences
 	prefs.ReducedMotion = mode != platform.MotionFull
 	prefs.DoubleClickInterval = plat.DoubleClickInterval()
 	return normalizeSystemPreferences(prefs), mode
+}
+
+func readPlatformForcedMotionMode(plat platform.Platform) platform.MotionMode {
+	if plat == nil {
+		return 0
+	}
+	if mode := normalizeMotionMode(plat.MotionMode(true)); mode != platform.MotionFull {
+		return mode
+	}
+	return platform.MotionWithoutMovement
 }
 
 func readPlatformPreferences(plat platform.Platform) SystemPreferences {
@@ -237,7 +247,7 @@ func (a *App) effectiveReducedMotion() bool {
 	}
 }
 
-func (a *App) desiredMotionModeFromEnv(env *appSystemEnv) platform.MotionMode {
+func desiredMotionModeFromEnv(env *appSystemEnv) platform.MotionMode {
 	if env == nil {
 		return platform.MotionFull
 	}
@@ -245,10 +255,8 @@ func (a *App) desiredMotionModeFromEnv(env *appSystemEnv) platform.MotionMode {
 	case overrideForceFalse:
 		return platform.MotionFull
 	case overrideForceTrue:
-		if a != nil && a.plat != nil {
-			if mode := normalizeMotionMode(a.plat.MotionMode(true)); mode != platform.MotionFull {
-				return mode
-			}
+		if mode := normalizeMotionMode(env.sysForcedMotionMode); mode != platform.MotionFull {
+			return mode
 		}
 		return platform.MotionWithoutMovement
 	default:
@@ -384,14 +392,24 @@ func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
 	if !a.isCurrentPlatformToken(p, epoch) {
 		return
 	}
-	a.applySystemPreferencesWithMotion(nextPrefs, nextMode, true)
+	nextForcedMode := readPlatformForcedMotionMode(p)
+	if !a.isCurrentPlatformToken(p, epoch) {
+		return
+	}
+	a.applySystemPreferencesWithMotion(nextPrefs, nextMode, nextForcedMode, true, true)
 }
 
 func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {
-	a.applySystemPreferencesWithMotion(next, motionModeForReducedBool(next.ReducedMotion), notify)
+	a.applySystemPreferencesWithMotion(next, motionModeForReducedBool(next.ReducedMotion), 0, false, notify)
 }
 
-func (a *App) applySystemPreferencesWithMotion(next SystemPreferences, nextMotionMode platform.MotionMode, notify bool) {
+func (a *App) applySystemPreferencesWithMotion(
+	next SystemPreferences,
+	nextMotionMode platform.MotionMode,
+	nextForcedMode platform.MotionMode,
+	updateForcedMode bool,
+	notify bool,
+) {
 	if a == nil {
 		return
 	}
@@ -411,6 +429,9 @@ func (a *App) applySystemPreferencesWithMotion(next SystemPreferences, nextMotio
 
 	env.sysPrefs = next
 	env.sysMotionMode = nextMotionMode
+	if updateForcedMode {
+		env.sysForcedMotionMode = normalizeMotionMode(nextForcedMode)
+	}
 	env.prefsSeeded = true
 
 	normalReturn := false
@@ -426,7 +447,7 @@ func (a *App) applySystemPreferencesWithMotion(next SystemPreferences, nextMotio
 	}()
 	a.Batch(func() {
 		a.syncPrefSourcesInBatch(env)
-		a.applyMotionMode(a.desiredMotionModeFromEnv(env), false)
+		a.applyMotionMode(desiredMotionModeFromEnv(env), false)
 		if !env.customTheme {
 			a.syncDefaultThemeInBatch(next)
 		}
@@ -537,7 +558,7 @@ func (a *App) SetReducedMotionOverride(reduced bool) {
 	prevEff := a.effectiveReducedMotion()
 	prevMotion := a.motion.mode
 	env.motionPref = nextMode
-	nextMotion := a.desiredMotionModeFromEnv(env)
+	nextMotion := desiredMotionModeFromEnv(env)
 	if a.effectiveReducedMotion() == prevEff && nextMotion == prevMotion {
 		return
 	}
@@ -565,7 +586,7 @@ func (a *App) ClearReducedMotionOverride() {
 	prevEff := a.effectiveReducedMotion()
 	prevMotion := a.motion.mode
 	env.motionPref = overrideFollowSystem
-	nextMotion := a.desiredMotionModeFromEnv(env)
+	nextMotion := desiredMotionModeFromEnv(env)
 	if a.effectiveReducedMotion() == prevEff && nextMotion == prevMotion {
 		return
 	}

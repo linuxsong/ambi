@@ -258,7 +258,7 @@ func TestDeviceImageCacheEviction(t *testing.T) {
 	// oversized image must still enforce the LRU image budget on healthy exits.
 	c.cache.budget = 2 * size
 	for k := uint64(10); k < 16; k++ {
-		bad := scene.Image{Bounds: scene.Rect{W: 16, H: 16}, Src: solidImage(maxImageSize+1, 1, rgba(red)), Key: k + 100, Opacity: 1}
+		bad := scene.Image{Bounds: scene.Rect{W: 16, H: 16}, Src: solidImage(maxSourceImageDim+1, 1, rgba(red)), Key: k + 100, Opacity: 1}
 		valid := scene.Image{Bounds: scene.Rect{W: 16, H: 16}, Src: solidImage(16, 16, rgba(red)), Key: k, Opacity: 1}
 		if err := c.prepare(imageScene(valid, bad), nil, 64, 64, webgpu.TextureFormatRGBA8Unorm); err == nil {
 			t.Fatalf("error frame k=%d unexpectedly succeeded", k)

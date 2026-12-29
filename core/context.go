@@ -34,6 +34,18 @@ type FrameClock interface {
 	stillMoving()
 }
 
+// AnimationTime returns the current frame timestamp from fc and marks the
+// active consumer as animating so the pipeline continues scheduling frames.
+// Returns the zero time when fc is nil.
+func AnimationTime(fc FrameClock) time.Time {
+	if fc == nil {
+		return time.Time{}
+	}
+	checkReadAllowed(fc, "AnimationTime")
+	fc.stillMoving()
+	return fc.frameTime()
+}
+
 // Source represents a reactive value source consumed by paint bindings and controls.
 type Source[T any] interface {
 	readSource(fc FrameClock) T
@@ -1166,13 +1178,14 @@ type Cx struct {
 	env            *envScope
 	theme          *Theme
 	themeDep       *sourceCore
-	layoutDir      LayoutDirection
 	layoutDirDep   *sourceCore
 	defaultEnvDeps map[uint32]*sourceCore
 	now            time.Time
 	scope          Scope
 	readTarget     *readRecorder
 	liveness       *ctxLiveness
+	nodeID         NodeID
+	layoutDir      LayoutDirection
 }
 
 func newCx(app *App) *Cx {

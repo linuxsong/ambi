@@ -59,12 +59,13 @@ type cxMethodTestCase struct {
 	verify func(cx *Cx)
 }
 
-func buildAll41CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestCase {
+func buildAll42CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestCase {
 	t.Helper()
 	rootID := win.pipeline.tree.rootNode().id
 	noopDoneErr := func(*Cx, error) {}
 	noopDoneClip := func(*Cx, DataPackage, error) {}
 	noopDonePerm := func(*Cx, PermissionStatus, error) {}
+	testAct := NewAction("cx.guard.ping", Interact)
 	var pkg DataPackage
 	var fileHandle FileHandle
 
@@ -348,6 +349,14 @@ func buildAll41CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestC
 				}
 			},
 		},
+		"Dispatch": {
+			invoke: func(cx *Cx) { _ = cx.Dispatch(testAct) },
+			verify: func(cx *Cx) {
+				if !errors.Is(cx.Dispatch(testAct), context.Canceled) {
+					t.Fatal("expired Cx.Dispatch() must return context.Canceled")
+				}
+			},
+		},
 	}
 }
 
@@ -363,10 +372,10 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 	hcA.Frame()
 	appB := NewApp()
 
-	cases := buildAll41CxMethodCases(t, hcA.win)
+	cases := buildAll42CxMethodCases(t, hcA.win)
 	cxType := reflect.TypeFor[*Cx]()
-	if cxType.NumMethod() != 41 {
-		t.Fatalf("exported *Cx method count = %d, want 41 (update 7-gate guards and this lock test)", cxType.NumMethod())
+	if cxType.NumMethod() != 42 {
+		t.Fatalf("exported *Cx method count = %d, want 42 (update 7-gate guards and this lock test)", cxType.NumMethod())
 	}
 	for m := range cxType.Methods() {
 		name := m.Name
@@ -444,6 +453,19 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 		})
 		hcA.app.phase = prev
 	}
+
+	// Ref.Activate must guard expired Cx in both phaseIdle and phaseBuild and panic cross-app.
+	actRef := NewRef()
+	for _, ph := range []framePhase{phaseIdle, phaseBuild} {
+		prev := hcA.app.phase
+		hcA.app.phase = ph
+		assertNoPanic(t, "expired-Ref.Activate", func() { actRef.Activate(expiredCx) })
+		hcA.app.phase = prev
+	}
+	appB.Batch(func() {
+		assertCrossAppPanic(t, "expired-crossApp:Ref.Activate", func() { actRef.Activate(expiredCx) })
+		assertCrossAppPanic(t, "live-crossApp:Ref.Activate", func() { actRef.Activate(liveCx) })
+	})
 
 	// P0-2: CustomState.UpdateWith must guard expired Cx (phaseIdle no-op, phaseBuild no-panic)
 	// and panic cross-app when invoked from another App's Batch with appA's rowCx.

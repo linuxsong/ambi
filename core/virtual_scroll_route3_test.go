@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -2248,4 +2249,139 @@ func TestVirtualScrollRoute3CompareTreeDFSOrderAndSlowPath33(t *testing.T) {
 	if got := compareTreeDFSOrder(root, orphan); got >= 0 {
 		t.Fatalf("expected disconnected root(1) < orphan(%d), got %d", orphan.id, got)
 	}
+}
+
+func TestVirtualScrollPrepB38aSeams(t *testing.T) {
+	t.Run("expired_virtual_scroll_cx_guards_dispatch_and_ref_activate", func(t *testing.T) {
+		act := NewAction("vs.seam.ping", Mutate)
+		btnRef := NewRef()
+		var staleCx *Cx
+		dispatched := 0
+		clicked := 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: OnAction(
+				act.Handle(func(*Cx) error {
+					dispatched++
+					return nil
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 30,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						if staleCx == nil {
+							staleCx = vc.Cx()
+						}
+						return Div().
+							ID("vs-btn").
+							Ref(btnRef).
+							Focusable(true).
+							OnClick(func(*Cx) { clicked++ }).
+							Style(vsBoxStyle(80, 30))
+					},
+				}).Style(vsBoxStyle(100, 40)),
+			),
+			Width:                120,
+			Height:               60,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		if staleCx == nil || !staleCx.isExpired() {
+			t.Fatal("expected captured BuildItem Cx to be non-nil and expired after frame")
+		}
+		var staleErr error
+		hc.Run(func(any) {
+			staleErr = staleCx.Dispatch(act)
+			btnRef.Activate(staleCx)
+		})
+		if !errors.Is(staleErr, context.Canceled) {
+			t.Fatalf("expired Cx.Dispatch err = %v, want context.Canceled", staleErr)
+		}
+		if dispatched != 0 || clicked != 0 {
+			t.Fatalf("expired Cx must not dispatch or activate: dispatched=%d clicked=%d", dispatched, clicked)
+		}
+
+		// Contrast: live Cx dispatches and activates cleanly.
+		var liveErr error
+		hc.Run(func(any) {
+			liveCx := hc.liveTree().baseCx()
+			liveErr = liveCx.Dispatch(act)
+			btnRef.Activate(liveCx)
+		})
+		if liveErr != nil {
+			t.Fatalf("live Cx.Dispatch err = %v, want nil", liveErr)
+		}
+		if dispatched != 1 || clicked != 1 {
+			t.Fatalf("live Cx expected dispatched=1 clicked=1, got dispatched=%d clicked=%d", dispatched, clicked)
+		}
+	})
+
+	t.Run("exclude_focus_and_interaction_scope_propagate_through_virtual_scroll_rows", func(t *testing.T) {
+		exclude := NewState(true)
+		rowRef := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+							el := Div().
+								ID("vs-row-" + strconv.Itoa(idx)).
+								Focusable(true).
+								InheritInteractionState(true).
+								Style(vsBoxStyle(80, 30))
+							if idx == 0 {
+								el = el.Ref(rowRef)
+							}
+							return el
+						},
+					}).ID("vs-host").Style(vsBoxStyle(100, 60)),
+				).ExcludeFocus(exclude.Get(cx)).InteractionScope(true).Style(vsBoxStyle(120, 80))
+			}),
+			Width:                140,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		row0ID, err := tr.lookupByID("vs-row-0")
+		if err != nil {
+			t.Fatalf("lookup vs-row-0: %v", err)
+		}
+		if tr.arena.resolve(row0ID).flags&flagFocusExcluded == 0 {
+			t.Fatal("expected ancestor ExcludeFocus(true) to propagate flagFocusExcluded into mounted VirtualScroll row")
+		}
+		hc.Run(func(any) {
+			rowRef.Focus(hc.liveTree().baseCx())
+		})
+		if hc.win.focus.nodeID.Valid() {
+			t.Fatalf("focus-excluded VirtualScroll row must not acquire focus, got %v", hc.win.focus.nodeID)
+		}
+
+		// Toggle ExcludeFocus(false): reused VirtualScroll row must clear flagFocusExcluded and accept focus.
+		hc.Run(func(any) {
+			exclude.Set(false)
+		})
+		if tr.arena.resolve(row0ID).flags&flagFocusExcluded != 0 {
+			t.Fatal("expected reused VirtualScroll row to clear flagFocusExcluded after ancestor toggle")
+		}
+		hc.Run(func(any) {
+			rowRef.Focus(hc.liveTree().baseCx())
+		})
+		if hc.win.focus.nodeID != row0ID {
+			t.Fatalf("expected row0 (%v) focused after ExcludeFocus cleared, got %v", row0ID, hc.win.focus.nodeID)
+		}
+		// Settle the focus-style dirty frame so VerifyIncremental runs on a clean post-focus tree.
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
 }

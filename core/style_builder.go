@@ -1404,6 +1404,10 @@ func (b *StyleBuilder) TextScaleFixed(fixed bool) *StyleBuilder {
 }
 
 // TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Setting a non-inherit role acts like a CSS font shorthand and clears any
+// earlier FontSize, LineHeight, and FontWeight declarations on this builder
+// (and earlier merged style layers); subsequent FontSize/LineHeight/FontWeight
+// calls override individual properties.
 func (b *StyleBuilder) TextRole(r TextRole) *StyleBuilder {
 	if r > TextRoleCaption {
 		r = TextRoleInherit
@@ -1411,6 +1415,12 @@ func (b *StyleBuilder) TextRole(r TextRole) *StyleBuilder {
 	s := b.ensureWritable()
 	s.textRole = r
 	s.set[1] |= sTextRole
+	if r != TextRoleInherit {
+		s.set[0] &^= sFontSize | sLineHeight | sWeight
+		s.fontSize = 0
+		s.lineHeight = 0
+		s.weight = 0
+	}
 	return b
 }
 
@@ -1591,5 +1601,19 @@ func (b *StyleBuilder) Elevation(level Elevation) *StyleBuilder {
 	p.elevation = level
 	s.setPaintRare(p)
 	s.set[1] |= sElevation
+	return b
+}
+
+// FocusRing controls whether the default focus ring is drawn when the element
+// has visible keyboard focus. Setting visible=false suppresses the ring, its
+// ink-bounds expansion, and its private redaction expansion without affecting
+// focusability or keyboard navigation. Passing true overrides an earlier
+// FocusRing(false) layer.
+func (b *StyleBuilder) FocusRing(visible bool) *StyleBuilder {
+	s := b.ensureWritable()
+	p := s.paintRareValues()
+	p.focusRingHidden = !visible
+	s.setPaintRare(p)
+	s.set[1] |= sFocusRing
 	return b
 }

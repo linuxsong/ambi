@@ -190,13 +190,14 @@ func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fi
 // linkSeq commit after applyTransition returns. Callers must deliver any
 // Preedit("", 0) clear only after this returns and only when sessionChanged is true.
 func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool) {
-	sessionChanged, prevComposing, snap, shouldSend, _ = s.applyTransitionWithLink(active, metaChanged, nil)
+	sessionChanged, prevComposing, snap, shouldSend, _ = s.applyTransitionWithLink(active, metaChanged, nil, false)
 	return sessionChanged, prevComposing, snap, shouldSend
 }
 
 func (s *webTextState) applyTransitionWithLink(
 	active, metaChanged bool,
 	peekLink func(wantMode webTextMode) (nodeID uint32, linkSeq uint64, overflow bool),
+	forceSend bool,
 ) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool, linkOverflow bool) {
 	prevComposing = s.composing
 	wantMode := s.desiredMode(active)
@@ -244,7 +245,7 @@ func (s *webTextState) applyTransitionWithLink(
 	if wantMode != textModeIME && !s.lastSentSnap.active {
 		return sessionChanged, prevComposing, snap, false, false
 	}
-	if sameBaseTextWireSnap(snap, s.lastSentSnap) {
+	if !(forceSend && wantMode == textModeIME) && sameBaseTextWireSnap(snap, s.lastSentSnap) {
 		return sessionChanged, prevComposing, snap, false, false
 	}
 	if peekLink != nil {

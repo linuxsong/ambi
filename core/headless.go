@@ -43,6 +43,7 @@ type Window struct {
 	closed          bool
 	headless        bool
 	hideGen         uint64
+	deactivateGen   uint64
 	onNeedsFrame    atomic.Pointer[func()]
 	input           inputRouter
 	cursor          windowCursorState
@@ -105,6 +106,7 @@ func (w *Window) hide() {
 	wasVisibleActive := w.active
 	w.hidden = true
 	w.hideGen++
+	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
@@ -173,6 +175,8 @@ func (w *Window) setActive(active bool) {
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
 	if !active {
+		w.deactivateGen++
+		w.focus.pendingRovingActivate.invalidate()
 		w.bumpActiveEditPasteEpoch()
 		if w.focus.activeEdit.state != nil {
 			w.focus.activeEdit.state.breakUndoCoalescing()
@@ -724,8 +728,12 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
 	win.scroll = scrollWindowState{}
-	if win.pipeline != nil && win.pipeline.tree != nil {
-		win.pipeline.tree.anim.reset()
+	if win.pipeline != nil {
+		if win.pipeline.tree != nil {
+			win.pipeline.tree.anim.reset()
+		}
+		clear(win.pipeline.lifecycle.pendingHiddenDismissals)
+		win.pipeline.lifecycle.pendingHiddenDismissals = nil
 	}
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {
@@ -1951,6 +1959,32 @@ func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
 		return false
 	}
 	return hc.app.clipboard.mem.settleAsyncWrite(err)
+}
+
+func (hc *headlessCore) Actions() []corebridge.AgentActionInfo {
+	if hc == nil {
+		return nil
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.Actions")
+	}
+	if hc.isClosed() {
+		return nil
+	}
+	return collectActiveBridgeActions(hc.app, "Headless.Actions", corebridge.AgentCapSensitive)
+}
+
+func (hc *headlessCore) PerformAction(id, action, value string) bool {
+	if hc == nil {
+		return false
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.PerformAction")
+	}
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.performSemanticAction(id, action, value)
 }
 
 func fromBridgeCapabilitySupport(v uint8) CapabilitySupport {

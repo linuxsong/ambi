@@ -3163,3 +3163,251 @@ func TestEditableUAX29WordNavigationAndDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestEditableCaretRevealRovingActiveBeforeSummaryPhase(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mount_roving_active_editable_reveals_caret_in_single_frame", func(t *testing.T) {
+		t.Parallel()
+		textVal := makeNumberedLines(30)
+		mountRoving := NewState(false)
+		edKey := NewGlobalKey()
+		outRef := NewRef()
+		edRef := NewRef()
+		st := NewTextFieldState(textVal)
+		ctrl := NewScrollController()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				edEl := GlobalKeyed(edKey,
+					EditableText(EditableTextSpec{
+						State:            st,
+						LineLimits:       MultiLine(3, 4),
+						ScrollController: ctrl,
+					}).ID("ed1").Ref(edRef).Style(NewStyle().Width(180).Height(70).Build()),
+				)
+				if !mountRoving.Get(cx) {
+					return Column(
+						Div().ID("outside").Ref(outRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+						edEl,
+					).Style(NewStyle().Width(240).Height(180).Build())
+				}
+				return Div().Style(NewStyle().Width(240).Height(180).Build()).Child(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Column(
+							Div().ID("btn0").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+							Div().Style(NewStyle().Width(200).Height(80).Build()).Child(
+								RovingActive(edEl),
+							),
+						),
+					),
+				)
+			}),
+		})
+		defer hc.Close()
+		hc.Frame()
+
+		liveCx := hc.win.pipeline.tree.baseCx()
+		outRef.Focus(liveCx)
+		hc.Frame()
+		if hc.win.focus.nodeID != outRef.NodeID() {
+			t.Fatalf("precondition failed: outside focus = %d, want %d", hc.win.focus.nodeID, outRef.NodeID())
+		}
+
+		edID := edRef.NodeID()
+		st.SetSelection(CollapsedSelection(len(textVal)))
+		mountRoving.Set(true)
+		hc.win.enqueueRevealEditableCaret(edID)
+		hc.Frame()
+
+		if hc.win.focus.nodeID != edRef.NodeID() {
+			t.Fatalf("mount focus = %d, want editable1 %d", hc.win.focus.nodeID, edRef.NodeID())
+		}
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("mount caret reveal dropped: scroll offset Y = %v, want > 0", ctrl.Offset().Y)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("mount VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("same_frame_toggle_roving_active_editable_reveals_caret", func(t *testing.T) {
+		t.Parallel()
+		textVal := makeNumberedLines(30)
+		hideOutside := NewState(false)
+		activeSecond := NewState(false)
+		outRef := NewRef()
+		edRef := NewRef()
+		st := NewTextFieldState(textVal)
+		ctrl := NewScrollController()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				var ed Element = EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: ctrl,
+				}).ID("ed1").Ref(edRef).Style(NewStyle().Width(180).Height(70).Build())
+				if activeSecond.Get(cx) {
+					ed = RovingActive(ed)
+				}
+				var outside Element
+				if !hideOutside.Get(cx) {
+					outside = Div().ID("outside").Ref(outRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+				}
+				return Column(
+					outside,
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+						Column(
+							Div().ID("btn0").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+							// Nested same-orientation subgroup wrapped in outer RovingActive tests
+							// nodeHasOwnRovingActive, subtreeHasOwnRovingActive, and firstRovingActiveSlot pre-summary.
+							RovingActive(
+								RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+									Column(
+										Div().ID("btnInner").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+										Div().Style(NewStyle().Width(200).Height(80).Build()).Child(ed),
+									),
+								),
+							),
+						),
+					),
+				).Style(NewStyle().Width(240).Height(180).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.Frame()
+
+		liveCx := hc.win.pipeline.tree.baseCx()
+		outRef.Focus(liveCx)
+		hc.Frame()
+		if hc.win.focus.nodeID != outRef.NodeID() {
+			t.Fatalf("precondition failed: outside focus = %d, want %d", hc.win.focus.nodeID, outRef.NodeID())
+		}
+
+		hideOutside.Set(true)
+		activeSecond.Set(true)
+		st.SetSelection(CollapsedSelection(len(textVal)))
+		hc.win.enqueueRevealEditableCaret(edRef.NodeID())
+		hc.Frame()
+
+		if hc.win.focus.nodeID != edRef.NodeID() {
+			t.Fatalf("toggle focus = %d, want editable1 %d", hc.win.focus.nodeID, edRef.NodeID())
+		}
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("toggle caret reveal dropped: scroll offset Y = %v, want > 0", ctrl.Offset().Y)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("toggle VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestEditableExcludeFocusPointerAndCursorGuard(t *testing.T) {
+	t.Parallel()
+
+	textVal := makeNumberedLines(30)
+	exclude := NewState(true)
+	clicks := 0
+	st := NewTextFieldState(textVal)
+	ctrl := NewScrollController()
+	edRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  240,
+		Height: 180,
+		Root: Func(func(cx *Cx) Element {
+			return Div().
+				OnClick(func(*Cx) { clicks++ }).
+				Style(NewStyle().Width(220).Height(140).Cursor(CursorPointer).Build()).
+				Child(
+					Div().
+						ExcludeFocus(exclude.Get(cx)).
+						Style(NewStyle().Width(200).Height(80).Build()).
+						Child(
+							EditableText(EditableTextSpec{
+								State:            st,
+								LineLimits:       MultiLine(3, 4),
+								ScrollController: ctrl,
+							}).ID("ed-ex").Ref(edRef).Style(NewStyle().Width(180).Height(70).Build()),
+						),
+				)
+		}),
+	})
+	defer hc.Close()
+	hc.Frame()
+
+	initSel := st.PeekSelection()
+	initOff := ctrl.Offset()
+
+	// Excluded EditableText must not force CursorText, mutate selection/scroll, start drag/edge-scroll, or swallow parent OnClick.
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 40, 30))
+	if hc.win.cursor.committed != CursorPointer {
+		t.Fatalf("cursor over ExcludeFocus EditableText = %v, want CursorPointer (not CursorText)", hc.win.cursor.committed)
+	}
+	hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 40, 30))
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonPrimary, 120, 120))
+	if hc.win.input.editable.drag.active {
+		t.Fatal("ExcludeFocus EditableText unexpectedly started editable.drag")
+	}
+	if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+		t.Fatal("ExcludeFocus EditableText unexpectedly armed edge-scroll timer")
+	}
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonPrimary, 60, 35))
+	hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 60, 35))
+	if st.PeekSelection() != initSel || ctrl.Offset() != initOff {
+		t.Fatalf("ExcludeFocus EditableText mutated state: sel=%+v (want %+v) off=%+v (want %+v)",
+			st.PeekSelection(), initSel, ctrl.Offset(), initOff)
+	}
+	if clicks != 1 {
+		t.Fatalf("parent OnClick count = %d, want 1", clicks)
+	}
+
+	// Dynamic toggle: enable editable interaction, populate lastClick + active drag + edge-scroll timer, then toggle ExcludeFocus(true).
+	exclude.Set(false)
+	hc.Frame()
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 40, 30))
+	if hc.win.cursor.committed != CursorText {
+		t.Fatalf("cursor over active EditableText = %v, want CursorText", hc.win.cursor.committed)
+	}
+	hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 40, 30))
+	hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 40, 30))
+	if !hc.win.input.editable.lastClick.targetID.Valid() {
+		t.Fatal("precondition failed: lastClick not recorded for active EditableText")
+	}
+	hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 40, 30))
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonPrimary, 120, 120))
+	if !hc.win.input.editable.drag.active {
+		t.Fatal("precondition failed: active drag did not start")
+	}
+	if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+		t.Fatal("precondition failed: edge-scroll timer not armed during drag below bounds")
+	}
+
+	exclude.Set(true)
+	hc.Frame()
+	if hc.win.input.editable.lastClick.targetID.Valid() {
+		t.Fatal("dynamic ExcludeFocus(true) did not clear editable lastClick")
+	}
+	if hc.win.input.editable.drag.active {
+		t.Fatal("dynamic ExcludeFocus(true) did not stop active editable drag")
+	}
+	if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+		t.Fatal("dynamic ExcludeFocus(true) did not disarm edge-scroll timer")
+	}
+	hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 120, 120))
+	hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 40, 30))
+	if hc.win.cursor.committed != CursorPointer {
+		t.Fatalf("cursor after dynamic ExcludeFocus(true) = %v, want CursorPointer", hc.win.cursor.committed)
+	}
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed after dynamic ExcludeFocus toggle: %v", err)
+	}
+}

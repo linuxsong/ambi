@@ -20,18 +20,20 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
-	unmountSlots        []*componentSlot
-	discardSlots        []*componentSlot
-	pendingOnError      []pendingBoundaryError
-	pendingMount        []NodeID
-	pendingScrollEvents []pendingScrollEvent
-	scrollHead          int
-	observerEvents      observerEventQueue
-	postEvents          []func()
-	postHead            int
-	drainingPostEvents  bool
-	drainingUnmounts    bool
-	onUnmountBatchDone  []func(outerPanicking bool)
+	unmountSlots            []*componentSlot
+	discardSlots            []*componentSlot
+	pendingOnError          []pendingBoundaryError
+	pendingMount            []NodeID
+	pendingScrollEvents     []pendingScrollEvent
+	scrollHead              int
+	observerEvents          observerEventQueue
+	postEvents              []func()
+	postHead                int
+	pendingHiddenDismissals []pendingHiddenDismiss
+	hiddenDismissFrameGen   uint64
+	drainingPostEvents      bool
+	drainingUnmounts        bool
+	onUnmountBatchDone      []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -637,7 +639,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.prepareAnimationConsumersForFrame()
 
-	normalReturn := false
+	presentCommitted := false
+	hiddenDismissEnqueued := false
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -649,14 +652,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
-			p.unwindVirtualScrollDirty()
+		if !presentCommitted {
+			p.cleanupFrameUnwind(&presentSt)
+		} else if !hiddenDismissEnqueued {
+			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
 	root := p.tree.rootNode()
@@ -678,7 +677,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
+	presentCommitted = true
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
@@ -719,7 +718,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	hiddenDismissEnqueued = true
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	p.commitPostLayoutPrevBoundsAfterOracle(&presentSt)
 	if !p.verifyOnly {
@@ -727,6 +728,20 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+}
+
+// cleanupFrameUnwind restores tree registries and converts any overlays that
+// already entered hiddenDismissPending before an uncaught panic into queued
+// post-events without invoking user callbacks or host wakes during unwind.
+func (p *framePipeline) cleanupFrameUnwind(st *presentRestartState) {
+	p.tree.pruneDeadRefs()
+	p.tree.pruneDeadTextFieldHosts()
+	p.tree.pruneDeadScrollControllers()
+	p.tree.pruneOrphanObservers()
+	p.unbindDeadOverflowStatesOnUnwind()
+	p.rollbackScrollFrameMutations(st)
+	p.unwindVirtualScrollDirty()
+	p.enqueueOverlayHiddenDismissEvents(st, false)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
@@ -782,6 +797,8 @@ func (p *framePipeline) drainCommitLifecycle(
 	canDrainPost bool,
 ) {
 	app := p.tree.app
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
 	phaseTok := app.enterPhase(phaseDraining)
 	completed := false
 	defer func() {
@@ -840,6 +857,8 @@ func (p *framePipeline) drainPostEvents() {
 	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
+	tok := pushActiveUIApp(treeApp(p.tree))
+	defer popActiveUIApp(tok)
 	l := &p.lifecycle
 	l.drainingPostEvents = true
 	defer func() {
@@ -850,6 +869,8 @@ func (p *framePipeline) drainPostEvents() {
 			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
+			clear(l.pendingHiddenDismissals)
+			l.pendingHiddenDismissals = nil
 			return
 		}
 		if l.scrollHead > 0 {

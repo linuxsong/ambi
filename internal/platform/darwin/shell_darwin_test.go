@@ -267,7 +267,7 @@ func TestGUIDarwinExternalDragDestination(t *testing.T) {
 		var err error
 		pw, err = gui.NewWindow(platform.WindowOptions{Title: "ambi ext drag", Width: 400, Height: 300, Hidden: true}, h)
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 		registeredTypes := send(w.view, "registeredDraggedTypes")
@@ -471,7 +471,7 @@ func TestGUIDarwinExternalDragMultiFormatAndPrivacy(t *testing.T) {
 		var err error
 		pw, err = gui.NewWindow(platform.WindowOptions{Title: "ambi rich drag", Width: 400, Height: 300, Hidden: true}, h)
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 		pb = send(class("NSPasteboard"), "pasteboardWithUniqueName")
@@ -685,7 +685,7 @@ func TestGUIDarwinShare(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: "ambi share", Width: 360, Height: 240, Hidden: true}, h)
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 	})
@@ -834,7 +834,7 @@ func TestGUIDarwinShareNewestWins(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: "ambi share order", Width: 360, Height: 240, Hidden: true}, &recorder{allowClose: true})
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 	})
@@ -904,7 +904,7 @@ func TestGUIDarwinSharePickerPresentsAndCancels(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: "ambi share picker", Width: 360, Height: 240, Hidden: true}, &recorder{allowClose: true})
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 	})

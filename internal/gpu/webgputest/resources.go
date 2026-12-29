@@ -355,6 +355,10 @@ func (d *Device) CreateTexture(descriptor webgpu.TextureDescriptor) webgpu.Textu
 			d.violation("CreateTexture requires non-zero usage and extent (usage=%#x, size=%+v)", uint64(descriptor.Usage), descriptor.Size)
 			return 0
 		}
+		if d.MaxTextureDimension2D > 0 && (descriptor.Size.Width > d.MaxTextureDimension2D || descriptor.Size.Height > d.MaxTextureDimension2D) {
+			d.violation("CreateTexture extent %dx%d exceeds MaxTextureDimension2D %d", descriptor.Size.Width, descriptor.Size.Height, d.MaxTextureDimension2D)
+			return 0
+		}
 	}
 	id := d.create("CreateTexture", "Texture", descriptor)
 	if id != 0 {

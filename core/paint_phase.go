@@ -264,7 +264,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		defer func() { p.oracle = nil }()
 	}
 	p.prepareAnimationConsumersForFrame()
-	normalReturn := false
+	presentCommitted := false
+	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
@@ -278,14 +279,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-			p.tree.pruneDeadScrollControllers()
-			p.tree.pruneOrphanObservers()
-			p.unbindDeadOverflowStatesOnUnwind()
-			p.rollbackScrollFrameMutations(&presentSt)
-			p.unwindVirtualScrollDirty()
+		if !presentCommitted {
+			p.cleanupFrameUnwind(&presentSt)
+		} else if !hiddenDismissEnqueued {
+			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
 	}()
 	root := p.tree.rootNode()
@@ -316,7 +313,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.hadPhase1 = true
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
-	normalReturn = true
+	presentCommitted = true
 	if p.tree.ids.dirty {
 		p.tree.rebuildIDIndex()
 	}
@@ -355,7 +352,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
 		p.enqueueOverlayPlacedEvents()
+		p.enqueueOverlayHiddenDismissEvents(&presentSt, true)
 	}
+	hiddenDismissEnqueued = true
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}

@@ -2341,6 +2341,8 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"inheritedStyleCtx.hidden":              clsCompared,
 		"inheritedStyleCtx.disabled":            clsCompared,
 		"inheritedStyleCtx.private":             clsCompared,
+		"inheritedStyleCtx.focusExcluded":       clsCompared,
+		"inheritedStyleCtx.interactionFlags":    clsCompared,
 		"inheritedStyleCtx.inErrorFallback":     clsCompared,
 
 		// nodeCold virtual-scroll fields
@@ -2465,6 +2467,24 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 					orig := refVS.virtualCold().inheritedCtx.fontSize
 					refVS.virtualCold().inheritedCtx.fontSize = orig + 1
 					return func() { refVS.virtualCold().inheritedCtx.fontSize = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "inheritedCtx.focusExcluded",
+				mutate: func() func() {
+					orig := refVS.virtualCold().inheritedCtx.focusExcluded
+					refVS.virtualCold().inheritedCtx.focusExcluded = !orig
+					return func() { refVS.virtualCold().inheritedCtx.focusExcluded = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "inheritedCtx.interactionFlags",
+				mutate: func() func() {
+					orig := refVS.virtualCold().inheritedCtx.interactionFlags
+					refVS.virtualCold().inheritedCtx.interactionFlags = orig ^ 1
+					return func() { refVS.virtualCold().inheritedCtx.interactionFlags = orig }
 				},
 				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
 			},

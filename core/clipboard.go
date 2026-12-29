@@ -909,6 +909,8 @@ func (a *App) notifyClipboardChange() {
 	if a == nil || !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
 		return
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	formats := a.queryClipboardFormatsRaw()
 	snapshot := slices.Clone(a.clipboard.changeSubs)
 	for _, sub := range snapshot {

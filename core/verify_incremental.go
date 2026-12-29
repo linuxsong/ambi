@@ -68,11 +68,11 @@ type frameOracleRun struct {
 	mainCanvasImages       *canvasImageTracker
 }
 
-func (o *frameOracleRun) deliveredImageVer(img *ImageData) (uint64, bool) {
-	if o == nil || o.mainCanvasImages == nil || img == nil {
+func (o *frameOracleRun) deliveredImageVer(buf *ImageBuffer) (uint64, bool) {
+	if o == nil || o.mainCanvasImages == nil || buf == nil {
 		return 0, false
 	}
-	entry, ok := o.mainCanvasImages.committed[img]
+	entry, ok := o.mainCanvasImages.committed[buf]
 	if !ok {
 		return 0, false
 	}
@@ -988,6 +988,9 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				faultDismiss:          sc.overlay.faultDismiss,
 				lastAnchorDir:         sc.overlay.lastAnchorDir,
 				lastInheritBesideFlip: sc.overlay.lastInheritBesideFlip,
+				hiddenDismiss:         sc.overlay.hiddenDismiss,
+				hiddenDismissKey:      sc.overlay.hiddenDismissKey,
+				dismissTicket:         cloneOverlayDismissTicket(sc.overlay.dismissTicket),
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -1724,12 +1727,17 @@ func compareNodeOverlay(
 		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated ||
 		mo.openSeq != ro.openSeq || mo.modalRank != ro.modalRank ||
 		mo.faultActive != ro.faultActive || mo.faultDismiss != ro.faultDismiss ||
-		mo.lastAnchorDir != ro.lastAnchorDir || mo.lastInheritBesideFlip != ro.lastInheritBesideFlip {
-		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v)",
+		mo.lastAnchorDir != ro.lastAnchorDir || mo.lastInheritBesideFlip != ro.lastInheritBesideFlip ||
+		mo.hiddenDismiss != ro.hiddenDismiss || mo.hiddenDismissKey != ro.hiddenDismissKey {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v hid=%d/%+v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d dir=%d inhFlip=%v hid=%d/%+v)",
 			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
-			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.lastAnchorDir, mo.lastInheritBesideFlip,
+			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.lastAnchorDir, mo.lastInheritBesideFlip, mo.hiddenDismiss, mo.hiddenDismissKey,
 			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated,
-			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.lastAnchorDir, ro.lastInheritBesideFlip)
+			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.lastAnchorDir, ro.lastInheritBesideFlip, ro.hiddenDismiss, ro.hiddenDismissKey)
+	}
+	if (mo.dismissTicket == nil) != (ro.dismissTicket == nil) ||
+		(mo.dismissTicket != nil && mo.dismissTicket.state != ro.dismissTicket.state) {
+		return mismatchf("%s overlayCold dismissTicket mismatch: main=%+v ref=%+v", path, mo.dismissTicket, ro.dismissTicket)
 	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)
@@ -1821,7 +1829,127 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 	if err := compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef); err != nil {
 		return err
 	}
+	if err := compareIgnorePointerHitProjections(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	return compareTextLinkHitProjections(mainTree, refTree, mainToRef)
+}
+
+func compareIgnorePointerHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	var sampled map[Point]struct{}
+	if err := compareIgnorePointerPair(mainTree, refTree, mainTree.rootNode(), refTree.rootNode(), mainToRef, &sampled); err != nil {
+		return err
+	}
+	for _, ovID := range mainTree.overlays {
+		ovNode := mainTree.arena.resolve(ovID)
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			if ch == nil {
+				continue
+			}
+			rch := refTree.arena.resolve(mainToRef[ch.id])
+			if err := compareIgnorePointerPair(mainTree, refTree, ch, rch, mainToRef, &sampled); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compareIgnorePointerPair(
+	mainTree, refTree *treeStore,
+	m, r *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if m == nil || m.flags&(flagDead|flagHidden) != 0 || m.isOverlayHost() {
+		return nil
+	}
+	mIgn := m.flags&flagIgnorePointer != 0
+	rIgn := r != nil && r.flags&(flagDead|flagHidden) == 0 && !r.isOverlayHost() && r.flags&flagIgnorePointer != 0
+	if mIgn || rIgn {
+		if _, err := sampleIgnorePointerNodeCenter(mainTree, refTree, eventGeometryNode(m), mainToRef, sampled); err != nil {
+			return err
+		}
+		_, err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, m, mainToRef, sampled)
+		return err
+	}
+	for _, ch := range m.children {
+		if ch == nil {
+			continue
+		}
+		rch := refTree.arena.resolve(mainToRef[ch.id])
+		if err := compareIgnorePointerPair(mainTree, refTree, ch, rch, mainToRef, sampled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func skipIgnorePointerSampleNode(n *RenderNode) bool {
+	return n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost()
+}
+
+func sampleIgnorePointerNodeCenter(
+	mainTree, refTree *treeStore,
+	n *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) (bool, error) {
+	if n == nil {
+		return false, nil
+	}
+	vis := nodeWindowVisibleRect(mainTree, n)
+	if vis.Empty() {
+		return false, nil
+	}
+	if err := sampleIgnorePointerPoint(mainTree, refTree, vis.Center(), mainToRef, sampled); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func sampleIgnorePointerSubtreeLeaves(
+	mainTree, refTree *treeStore,
+	n *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) (bool, error) {
+	if skipIgnorePointerSampleNode(n) {
+		return false, nil
+	}
+	sampledAny := false
+	for _, ch := range n.children {
+		childSampled, err := sampleIgnorePointerSubtreeLeaves(mainTree, refTree, ch, mainToRef, sampled)
+		if err != nil {
+			return false, err
+		}
+		if childSampled {
+			sampledAny = true
+		}
+	}
+	if !sampledAny && !n.isTransparentHost() {
+		return sampleIgnorePointerNodeCenter(mainTree, refTree, n, mainToRef, sampled)
+	}
+	return sampledAny, nil
+}
+
+func sampleIgnorePointerPoint(
+	mainTree, refTree *treeStore,
+	pt Point,
+	mainToRef map[NodeID]NodeID,
+	sampled *map[Point]struct{},
+) error {
+	if *sampled == nil {
+		*sampled = make(map[Point]struct{}, 8)
+	} else if _, seen := (*sampled)[pt]; seen {
+		return nil
+	}
+	(*sampled)[pt] = struct{}{}
+	return compareHitTestPoint("ignorePointer hitTestTree", mainTree, refTree, pt, mainToRef)
 }
 
 func compareTextLinkCount(mainTree, refTree *treeStore, mv oracleTreeView) error {
@@ -2157,6 +2285,8 @@ func inheritedStyleCtxEqual(a, b inheritedStyleCtx) bool {
 		a.hidden == b.hidden &&
 		a.disabled == b.disabled &&
 		a.private == b.private &&
+		a.focusExcluded == b.focusExcluded &&
+		a.interactionFlags == b.interactionFlags &&
 		a.inErrorFallback == b.inErrorFallback
 }
 
@@ -2485,7 +2615,24 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 	if err := compareActionHandlers(path, "wrapActionHandlers", mi.wrapActionHandlers, ri.wrapActionHandlers); err != nil {
 		return err
 	}
+	if err := compareDeclaredAction(path, mi.declaredAction, ri.declaredAction); err != nil {
+		return err
+	}
 	return compareActionCall(path, mi.actionCall, ri.actionCall)
+}
+
+func compareDeclaredAction(path string, ma, ra *actionMeta) error {
+	if (ma == nil) != (ra == nil) {
+		return mismatchf("%s declaredAction presence mismatch: main=%v ref=%v", path, ma != nil, ra != nil)
+	}
+	if ma == nil {
+		return nil
+	}
+	if ma != ra || ma.name != ra.name || ma.cap != ra.cap || ma.argTyp != ra.argTyp {
+		return mismatchf("%s declaredAction mismatch: main=(%q,%v,%p) ref=(%q,%v,%p)",
+			path, ma.name, ma.cap, ma, ra.name, ra.cap, ra)
+	}
+	return nil
 }
 
 func compareNodeObserver(path string, mn, rn *RenderNode) error {
@@ -2567,10 +2714,7 @@ func compareActionCall(path string, mc, rc ActionCall) error {
 }
 
 func actionArgEqual(a, b any) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return reflect.DeepEqual(a, b)
+	return oracleValuesEqual(a, b)
 }
 
 func compareNodeCanvas(path string, mn, rn *RenderNode) error {
@@ -3218,6 +3362,7 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 			mf.private != rf.private ||
 			mf.dismissOnOutsideClick != rf.dismissOnOutsideClick ||
 			mf.dismissOnEscape != rf.dismissOnEscape ||
+			mf.dismissOnHidden != rf.dismissOnHidden ||
 			mf.triggerRef != rf.triggerRef ||
 			mf.triggerNode != rf.triggerNode ||
 			(mf.onDismiss != nil) != (rf.onDismiss != nil) ||

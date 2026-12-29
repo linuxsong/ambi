@@ -1446,11 +1446,11 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 		rgba1.Set(0, 0, color.RGBA{R: 255, A: 255})
 		rgba2 := image.NewRGBA(image.Rect(0, 0, 2, 2))
 		rgba2.Set(0, 0, color.RGBA{G: 255, A: 255})
-		img := NewImage(rgba1)
+		img := NewImageBuffer(rgba1)
 
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: Canvas(func(p *Painter) {
-				p.DrawImage(img, Rect{Width: 10, Height: 10})
+				p.DrawImageBuffer(img, Rect{Width: 10, Height: 10})
 			}).ID("img-canvas").Style(vsBoxStyle(20, 20)),
 			Width:                40,
 			Height:               40,
